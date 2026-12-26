@@ -263,6 +263,7 @@ static void __RPC_STUB stub_netp_audit(PRPC_MESSAGE m)
     }
 }
 
+static BOOL g_netp_as_system = FALSE;
 static void test_netapi32_ext(void)
 {
     HMODULE hNet = LoadLibraryW(L"netapi32.dll");
@@ -337,8 +338,13 @@ static void test_netapi32_ext(void)
                         CHECK(cst == RPC_S_OK && msg.BufferLength >= 8, "RPC audit call st=%ld", cst);
                         if (cst == RPC_S_OK && msg.BufferLength >= 8) {
                             DWORD *out = (DWORD *)msg.Buffer;
-                            CHECK(out[0] == 0, "SIB-BA-26: NetpAccessCheckAndAudit allow r=%lu (want 0)", out[0]);
-                            CHECK(out[1] == ERROR_ACCESS_DENIED, "SIB-BA-26: NetpAccessCheckAndAudit deny r=%lu (want 5)", out[1]);
+                            if (g_netp_as_system) {
+                                CHECK(out[0] == 0, "SIB-BA-26: NetpAccessCheckAndAudit(SYSTEM) allow r=%lu (want 0)", out[0]);
+                                CHECK(out[1] == ERROR_ACCESS_DENIED, "SIB-BA-26: NetpAccessCheckAndAudit(SYSTEM) deny r=%lu (want 5)", out[1]);
+                            } else {
+                                CHECK(out[0] == ERROR_PRIVILEGE_NOT_HELD, "SIB-BA-26: NetpAccessCheckAndAudit without SeAuditPrivilege r=%lu (want 1314)", out[0]);
+                                CHECK(out[1] == ERROR_PRIVILEGE_NOT_HELD, "SIB-BA-26: NetpAccessCheckAndAudit deny without SeAuditPrivilege r=%lu (want 1314)", out[1]);
+                            }
                         }
                         if (cst == RPC_S_OK) I_RpcFreeBuffer(&msg);
                     }
@@ -775,9 +781,15 @@ static void test_dplay(void *nx_code)
     }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (argc > 1 && strcmp(argv[1], "as_system") == 0) {
+        g_netp_as_system = TRUE;
+        test_netapi32_ext();
+        CoUninitialize();
+        return g_fails != 0;
+    }
 
     /* Readable, non-executable page containing a 'ret' instruction to catch missing tt_code_callable */
     BYTE *nx_code = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -787,6 +799,25 @@ int main(void)
     /* Run non-crashing checks first so red-before reports all behavioral failures before guard/NX crashes */
     test_winhttp();
     test_netapi32_ext();
+    {
+        HANDLE stok = NULL;
+        STARTUPINFOA si; memset(&si, 0, sizeof si); si.cb = sizeof si;
+        PROCESS_INFORMATION pi; memset(&pi, 0, sizeof pi);
+        char self[MAX_PATH], cmd[] = "test_sib_net_http_1440.exe as_system";
+        DWORD code = 99;
+        GetModuleFileNameA(NULL, self, sizeof self);
+        CHECK(LogonUserA("SYSTEM", "NT AUTHORITY", NULL, LOGON32_LOGON_SERVICE, LOGON32_PROVIDER_DEFAULT, &stok) && stok &&
+              CreateProcessAsUserA(stok, self, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi),
+              "spawn SYSTEM child for NetpAccessCheckAndAudit: %lu", GetLastError());
+        if (pi.hProcess) {
+            CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0 &&
+                  GetExitCodeProcess(pi.hProcess, &code) && code == 0,
+                  "SYSTEM child NetpAccessCheckAndAudit exit=%lu", (unsigned long)code);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        if (stok) CloseHandle(stok);
+    }
     test_ws2_ext(nx_code);
     test_rasapi32();
     test_dplay(nx_code);

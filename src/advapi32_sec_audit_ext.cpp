@@ -302,7 +302,7 @@ static BOOL access_check_by_type_audit_alarm_impl(const SD_ *sd, void *self_sid,
                                                   DWORD *granted, BOOL *access_status,
                                                   BOOL *gen_on_close)
 {
-    (void)audit_type; (void)flags;
+    (void)audit_type;
     if (!granted || !access_status || !gen_on_close ||
         !tt_mem_writable(granted, sizeof(DWORD)) ||
         !tt_mem_writable(access_status, sizeof(BOOL)) ||
@@ -311,6 +311,14 @@ static BOOL access_check_by_type_audit_alarm_impl(const SD_ *sd, void *self_sid,
         return FALSE;
     }
     *gen_on_close = FALSE;
+    if (!TokRef((HANDLE)(LONG_PTR)-5)) {
+        tt_set_last_error(ERR_NO_TOKEN_);
+        return FALSE;
+    }
+    if (!(flags & 0x1u /* AUDIT_ALLOW_NO_PRIVILEGE */) && !token_priv_enabled(process_token(), 21 /* SeAuditPrivilege */)) {
+        tt_set_last_error(ERR_PRIVILEGE_NOT_HELD_);
+        return FALSE;
+    }
     *granted = 0;
     *access_status = FALSE;
 
@@ -380,7 +388,7 @@ static BOOL access_check_by_type_rl_audit_impl(HANDLE tok_h,
                                                DWORD *granted_list, DWORD *status_list,
                                                BOOL *gen_on_close)
 {
-    (void)audit_type; (void)flags;
+    (void)audit_type;
     if (!gen_on_close || !tt_mem_writable(gen_on_close, sizeof(BOOL))) {
         tt_set_last_error(gen_on_close ? ERR_NOACCESS_ : ERR_INVALID_PARAMETER_);
         return FALSE;
@@ -388,6 +396,14 @@ static BOOL access_check_by_type_rl_audit_impl(HANDLE tok_h,
     *gen_on_close = FALSE;
     if (!list || !nlist || nlist > 4096 || !granted_list || !status_list || !sd || !mapping) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    if (tok_h == (HANDLE)(LONG_PTR)-5 && !TokRef((HANDLE)(LONG_PTR)-5)) {
+        tt_set_last_error(ERR_NO_TOKEN_);
+        return FALSE;
+    }
+    if (!(flags & 0x1u /* AUDIT_ALLOW_NO_PRIVILEGE */) && !token_priv_enabled(process_token(), 21 /* SeAuditPrivilege */)) {
+        tt_set_last_error(ERR_PRIVILEGE_NOT_HELD_);
         return FALSE;
     }
     size_t out_bytes = 0;

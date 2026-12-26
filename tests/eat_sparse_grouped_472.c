@@ -298,7 +298,7 @@ static void test_sechost(void)
     US_ sname_us = { (USHORT)(wcslen(sname_w) * 2), (USHORT)((wcslen(sname_w) + 1) * 2), sname_w };
     /* Bad policy handle rejected */
     CHECK(pCreateSec((HANDLE)(uintptr_t)0x1234, &sname_us, 0xF0000, &sh) == (LONG)0xC0000008);
-    CHECK(pCreateSec(pol, &sname_us, 0xF0000, &sh) == 0 && sh != NULL);
+    CHECK(pCreateSec(pol, &sname_us, 0xF0003 /* SECRET_ALL_ACCESS */, &sh) == 0 && sh != NULL);
     /* Duplicate create returns STATUS_OBJECT_NAME_COLLISION */
     CHECK(pCreateSec(pol, &sname_us, 0xF0000, &sh_dup) == (LONG)0xC0000035 && sh_dup == NULL);
     /* Set secret via real LsaSetSecret */
@@ -308,7 +308,7 @@ static void test_sechost(void)
     US_ us_o = { (USHORT)(wcslen(sval_o) * 2), (USHORT)((wcslen(sval_o) + 1) * 2), sval_o };
     CHECK(pSetSec(sh, &us_c, &us_o) == 0);
     /* Open returns independent handle (sh2 != sh) */
-    CHECK(pOpenSec(pol, &sname_us, 0xF0000, &sh2) == 0 && sh2 != NULL && sh2 != sh);
+    CHECK(pOpenSec(pol, &sname_us, 0xF0003 /* SECRET_ALL_ACCESS */, &sh2) == 0 && sh2 != NULL && sh2 != sh);
     US_ *qcur = NULL, *qold = NULL; int64_t ct = 0, ot = 0;
     CHECK(pQuerySec(sh2, (void **)&qcur, &ct, (void **)&qold, &ot) == 0 && qcur != NULL && qold != NULL && ct > 0 && ot > 0);
     if (qcur) { CHECK(qcur->Length == us_c.Length && memcmp(qcur->Buffer, sval_c, us_c.Length) == 0); pLsaFreeMem(qcur); }

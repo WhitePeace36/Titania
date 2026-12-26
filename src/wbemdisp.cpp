@@ -1702,9 +1702,10 @@ public:
         static const disp_entry tab[] = {
             { "Path", DISPID_VALUE_ }, { "RelPath", 1 }, { "Server", 2 }, { "Namespace", 3 },
             { "ParentNamespace", 4 }, { "DisplayName", 5 }, { "Class", 6 }, { "IsClass", 7 },
-            { "IsSingleton", 9 }, { "Security_", 12 }, { "Locale", 13 }, { "Authority", 14 }
+            { "SetAsClass", 8 }, { "IsSingleton", 9 }, { "SetAsSingleton", 10 }, { "Keys", 11 },
+            { "Security_", 12 }, { "Locale", 13 }, { "Authority", 14 }
         };
-        return lookup_dispid(tab, 12, names, n, ids);
+        return lookup_dispid(tab, sizeof tab / sizeof *tab, names, n, ids);
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
     {
@@ -1746,7 +1747,10 @@ public:
         case 5:  hr = get_DisplayName(&b); break;
         case 6:  hr = get_Class(&b); break;
         case 7:  { VARIANT_BOOL v = 0; hr = get_IsClass(&v); if (SUCCEEDED(hr)) set_result_bool(res, v); return hr; }
+        case 8:  return SetAsClass();
         case 9:  { VARIANT_BOOL v = 0; hr = get_IsSingleton(&v); if (SUCCEEDED(hr)) set_result_bool(res, v); return hr; }
+        case 10: return SetAsSingleton();
+        case 11: { ISWbemNamedValueSet *k = nullptr; hr = get_Keys(&k); if (SUCCEEDED(hr)) set_result_disp(res, k); return hr; }
         case 12: { ISWbemSecurity *s = nullptr; hr = get_Security_(&s); if (SUCCEEDED(hr)) set_result_disp(res, s); return hr; }
         case 13: hr = get_Locale(&b); break;
         case 14: hr = get_Authority(&b); break;
@@ -2500,6 +2504,7 @@ HRESULT WINAPI SWbemObject::get_Methods_(ISWbemMethodSet **m)
 class SWbemObjectSet final : public tt::Com<SWbemObjectSet, ISWbemObjectSet> {
     std::vector<IWbemClassObject *> objs_;
     IWbemServices *svc_ = nullptr;
+    HRESULT err_ = S_OK;
 public:
     explicit SWbemObjectSet(IEnumWbemClassObject *en, IWbemServices *svc = nullptr) : svc_(svc)
     {
@@ -2508,7 +2513,8 @@ public:
         for (;;) {
             IWbemClassObject *o = nullptr; ULONG got = 0;
             HRESULT hr = en->Next(-1 /* WBEM_INFINITE */, 1, &o, &got);
-            if (FAILED(hr) || got == 0 || !o) break;
+            if (FAILED(hr)) { err_ = hr; break; }
+            if (got == 0 || !o) break;
             objs_.push_back(o);
             if (hr == WBEM_S_FALSE) break;
         }
@@ -2558,6 +2564,7 @@ public:
     {
         if (!unk) return E_POINTER;
         *unk = nullptr;
+        if (FAILED(err_)) return err_;
         std::vector<VARIANT> items;
         items.reserve(objs_.size());
         for (IWbemClassObject *o : objs_) {
@@ -2575,6 +2582,7 @@ public:
     {
         if (!path || !obj || flags != 0) return WBEM_E_INVALID_PARAMETER;
         *obj = nullptr;
+        if (FAILED(err_)) return err_;
         std::u16string target((const char16_t *)path);
         for (IWbemClassObject *o : objs_) {
             VARIANT v; tt_VariantInit(&v);
@@ -2589,12 +2597,13 @@ public:
         }
         return WBEM_E_NOT_FOUND;
     }
-    HRESULT WINAPI get_Count(LONG *count) override { if (!count) return E_POINTER; *count = (LONG)objs_.size(); return S_OK; }
+    HRESULT WINAPI get_Count(LONG *count) override { if (!count) return E_POINTER; if (FAILED(err_)) return err_; *count = (LONG)objs_.size(); return S_OK; }
     HRESULT WINAPI get_Security_(ISWbemSecurity **sec) override { if (!sec) return E_POINTER; *sec = new (std::nothrow) SWbemSecurity(); return *sec ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI ItemIndex(LONG idx, ISWbemObject **obj) override
     {
         if (!obj) return E_POINTER;
         *obj = nullptr;
+        if (FAILED(err_)) return err_;
         if (idx < 0 || (size_t)idx >= objs_.size()) return WBEM_E_NOT_FOUND;
         *obj = SWbemObject::create(objs_[(size_t)idx], svc_);
         return *obj ? S_OK : E_OUTOFMEMORY;

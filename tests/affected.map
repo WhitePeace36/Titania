@@ -14824,3 +14824,14 @@ src/wintrust_cat.cpp                 ^test_h15h_cry_1440\b
 src/crypt_asn1.cpp                   ^test_h15h_cry_1440\b
 src/cryptui.cpp                      ^test_h15h_cry_1440\b
 tests/test_h15h_cry_1440.c           ^test_h15h_cry_1440\b
+src/etw.cpp                          ^test_h15h_sec_1440\b
+src/wmi.cpp                          ^test_h15h_sec_1440\b
+src/wbemdisp.cpp                     ^test_h15h_sec_1440\b
+src/security_objects.cpp             ^test_h15h_sec_1440\b
+src/security_access.cpp              ^test_h15h_sec_1440\b
+src/advapi32_sec_audit_ext.cpp       ^test_h15h_sec_1440\b
+src/advapi32_ext.cpp                 ^test_h15h_sec_1440\b
+src/samlib.cpp                       ^test_h15h_sec_1440\b
+src/winbio.cpp                       ^test_h15h_sec_1440\b
+src/security_sd.cpp                  ^test_h15h_sec_1440\b
+tests/test_h15h_sec_1440.c           ^test_h15h_sec_1440\b

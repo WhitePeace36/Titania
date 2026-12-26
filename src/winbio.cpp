@@ -215,6 +215,7 @@ struct WbState {
     std::unordered_map<ULONG, WbFramework> frameworks;
     std::unordered_set<uintptr_t> ngc_sessions;
     std::unordered_set<void *> allocs;
+    std::unordered_map<void *, void *> child_allocs;
     std::map<WbCredKey, std::vector<BYTE>> creds;
     std::unordered_set<uintptr_t> service_monitors;
     ULONG next_session = 0x1001u;
@@ -241,14 +242,35 @@ static void *wb_alloc(size_t bytes)
     return p;
 }
 
+static void wb_link_child(void *parent, void *child)
+{
+    if (!parent || !child) return;
+    auto &st = wb_state();
+    tt::ScopedLock lk(st.mu);
+    st.child_allocs[parent] = child;
+}
+
 static bool wb_free(void *p)
 {
     bool owned = false;
+    void *child = nullptr;
     {
         auto &st = wb_state();
         tt::ScopedLock lk(st.mu);
         owned = st.allocs.erase(p) > 0;
+        if (owned) {
+            auto cit = st.child_allocs.find(p);
+            if (cit != st.child_allocs.end()) {
+                if (st.allocs.erase(cit->second) > 0) child = cit->second;
+                st.child_allocs.erase(cit);
+            }
+            for (auto it = st.child_allocs.begin(); it != st.child_allocs.end(); ) {
+                if (it->second == p) it = st.child_allocs.erase(it);
+                else ++it;
+            }
+        }
     }
+    if (child) tt_heap_free(child);
     if (owned) tt_heap_free(p);
     return owned;
 }
@@ -310,11 +332,7 @@ static WB_BSP_SCHEMA_ *alloc_default_bsp(ULONG factor, SIZE_T *cnt_out)
 static void invoke_async_cb(PFN_WB_ASYNC_COMPLETION cb, WB_ASYNC_RESULT_ *res)
 {
     if (!res || !tt_code_callable((const void *)cb)) {
-        if (res) {
-            if (res->Operation == WB_OP_ENUM_SERVICE_PROVIDERS && res->Parameters.EnumServiceProviders.BspSchemaArray)
-                wb_free(res->Parameters.EnumServiceProviders.BspSchemaArray);
-            wb_free(res);
-        }
+        if (res) wb_free(res);
         return;
     }
     tt::AppCall app;
@@ -497,6 +515,7 @@ static WINAPI HRESULT tt_WinBioAsyncEnumServiceProviders(ULONG FrameworkHandle, 
             wb_free(res);
             return E_OUTOFMEMORY;
         }
+        if (arr) wb_link_child(res, arr);
         res->SessionHandle = FrameworkHandle;
         res->Operation = WB_OP_ENUM_SERVICE_PROVIDERS;
         res->SequenceNumber = seq;

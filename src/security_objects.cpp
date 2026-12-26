@@ -161,14 +161,23 @@ bool tt_caller_is_system_service(void)
 }
 /* is the owner one a token may give an object: its user, a group it holds with SE_GROUP_OWNER
  * (Administrators, enabled), SYSTEM for LocalSystem, or anyone with SeRestorePrivilege enabled */
-static bool owner_allowed(const void *sid)
+static bool owner_allowed(const void *sid, token *tok = nullptr)
 {
-    if (sid_eq(sid, make_sid(5, { 18 }).b) && tt_caller_is_system_service()) return true;
-    TokRef t((HANDLE)(LONG_PTR)-6);
-    if (!t) return false;
-    sid_buf u = token_user_sid(t.t), ba = make_sid(5, { 32, 544 });
-    if (sid_eq(sid, u.b) || (sid_eq(sid, ba.b) && token_has_sid(t.t, ba.b, false))) return true;
-    return token_priv_enabled(t.t, 18 /* SeRestorePrivilege */);
+    if (!tok) {
+        if (sid_eq(sid, make_sid(5, { 18 }).b) && tt_caller_is_system_service()) return true;
+        TokRef t((HANDLE)(LONG_PTR)-6);
+        if (!t) return false;
+        sid_buf u = token_user_sid(t.t), ba = make_sid(5, { 32, 544 });
+        if (sid_eq(sid, u.b) || (sid_eq(sid, ba.b) && token_has_sid(t.t, ba.b, false))) return true;
+        return token_priv_enabled(t.t, 18 /* SeRestorePrivilege */);
+    }
+    if (sid_eq(sid, make_sid(5, { 18 }).b)) {
+        tt::ScopedLock l(tok->lock);
+        if (tok->acct == TOK_ACCT_SYSTEM) return true;
+    }
+    sid_buf u = token_user_sid(tok), ba = make_sid(5, { 32, 544 });
+    if (sid_eq(sid, u.b) || (sid_eq(sid, ba.b) && token_has_sid(tok, ba.b, false))) return true;
+    return token_priv_enabled(tok, 18 /* SeRestorePrivilege */);
 }
 /* a SACL of only mandatory labels needs no SeSecurityPrivilege; an empty or a NULL one does (bug: they did not) */
 static bool sacl_needs_privilege(const ACL_ *sacl)
@@ -1634,10 +1643,12 @@ static DWORD assign_sd(const SD_ *parent, const SD_ *creator, bool container, DW
     bool psinh = false; eff_dacl ps;
     if (parent && (p.ctrl & 0x10) && p.part[2]) { ps.acl.assign(p.part[2], p.part[2] + ((const ACL_ *)p.part[2])->AclSize); psinh = inherits_any(ps, container); }
     if ((c.ctrl & 0x10) && (!(c.ctrl & 0x20) || !psinh)) {
-        if (c.part[2] && !(flags & SEF_AVOID_PRIVILEGE_CHECK)) {
+        if (!(flags & SEF_AVOID_PRIVILEGE_CHECK)) {
             if (sacl_needs_privilege((const ACL_ *)c.part[2]) && !(t && token_priv_enabled(t.t, 8))) return ERROR_PRIVILEGE_NOT_HELD;
-            DWORD lim = t ? ([&]{ tt::ScopedLock l(t->lock); return t->acct == TOK_ACCT_SYSTEM && t->il < 0 ? 16384u : token_il(t.t); }()) : 12288u;
-            if (sacl_label_needs_relabel((const ACL_ *)c.part[2], lim) && !(t && token_priv_enabled(t.t, 32))) return ERROR_PRIVILEGE_NOT_HELD;
+            if (c.part[2]) {
+                DWORD lim = t ? ([&]{ tt::ScopedLock l(t->lock); return t->acct == TOK_ACCT_SYSTEM && t->il < 0 ? 16384u : token_il(t.t); }()) : 12288u;
+                if (sacl_label_needs_relabel((const ACL_ *)c.part[2], lim) && !(t && token_priv_enabled(t.t, 32))) return ERROR_PRIVILEGE_NOT_HELD;
+            }
         }
         if (c.part[2]) { sacl = mapped_acl((const ACL_ *)c.part[2], map); v.part[2] = sacl.data(); }
         v.ctrl |= 0x10 | (c.ctrl & 0x2000);
@@ -1684,15 +1695,47 @@ static WINAPI BOOL tt_GetPrivateObjectSecurity(SD_ *obj, DWORD what, BYTE *out, 
 }
 static WINAPI BOOL tt_SetPrivateObjectSecurityEx(DWORD what, SD_ *mod, void **obj, ULONG flags, GENERIC_MAPPING_ *map, HANDLE token)
 {
-    (void)flags; (void)token;
-    sd_snap in, cur;
-    void *old = obj ? *obj : nullptr;
+    if (!obj) { tt_set_last_error(ERROR_INVALID_SECURITY_DESCR); return FALSE; }
+    if (!tt_mem_writable(obj, sizeof *obj)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    void *old = nullptr;
+    if (!tt_peek_copy(&old, obj, sizeof old)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!old) { tt_set_last_error(ERROR_INVALID_SECURITY_DESCR); return FALSE; }
+    GENERIC_MAPPING_ gm{};
+    if (map) {
+        if (!tt_peek_copy(&gm, map, sizeof gm)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    } else {
+        gm = *object_mapping(nullptr);
+    }
+    TokRef t(token ? token : (HANDLE)(LONG_PTR)-6, 0x8);
+    if (token && !t) { tt_set_last_error(t.err ? t.err : ERROR_INVALID_HANDLE); return FALSE; }
+
+    sd_snap in, cur;
     auto fault = [](const sd_snap &v) { if (v.bad) (void)*(const volatile BYTE *)v.bad; };   /* on Windows this runs in the program and faults there */
     if (!sd_copy(cur, (const SD_ *)old)) { fault(cur); tt_set_last_error(ERROR_INVALID_SECURITY_DESCR); return FALSE; }
     bool label = (what & 0x10) && !(what & 8);
-    if (DWORD e = check_set_sd(mod, what & 0x1Fu, in)) { fault(in); tt_set_last_error(e); return FALSE; }
-    set_parts sp; prepare_parts(in, what & 0xF, map ? map : object_mapping(nullptr), false, sp);
+    if (!mod || !sd_copy(in, mod)) { fault(in); tt_set_last_error(mod ? in.err : ERROR_INVALID_SECURITY_DESCR); return FALSE; }
+    if ((what & 1) && !in.part[0]) { tt_set_last_error(ERROR_INVALID_SECURITY_DESCR); return FALSE; }
+    if ((what & 2) && !in.part[1]) { tt_set_last_error(ERROR_INVALID_SECURITY_DESCR); return FALSE; }
+    if (!(flags & SEF_AVOID_PRIVILEGE_CHECK)) {
+        if ((what & 8) && !(t && token_priv_enabled(t.t, 8 /* SeSecurityPrivilege */))) {
+            tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD);
+            return FALSE;
+        }
+        if ((what & 0x18) && (in.ctrl & 0x10)) {
+            DWORD lim = t ? ([&]{ tt::ScopedLock l(t->lock); return t->acct == TOK_ACCT_SYSTEM && t->il < 0 ? 16384u : token_il(t.t); }()) : 12288u;
+            if (!token) lim = std::max(caller_il_rid(), 12288u);
+            if (sacl_label_needs_relabel((const ACL_ *)in.part[2], lim) && !(t && token_priv_enabled(t.t, 32 /* SeRelabelPrivilege */))) {
+                tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD);
+                return FALSE;
+            }
+        }
+    }
+    if ((what & 1) && !(flags & SEF_AVOID_OWNER_CHECK) && !(token ? (t && owner_allowed(in.part[0], t.t)) : owner_allowed(in.part[0]))) {
+        tt_set_last_error(ERROR_INVALID_OWNER);
+        return FALSE;
+    }
+    set_parts sp; prepare_parts(in, what & 0xF, &gm, (flags & SEF_DACL_AUTO_INHERIT) != 0, sp);
+    if ((what & 8) && (flags & SEF_SACL_AUTO_INHERIT) && sp.v.part[2]) sp.v.ctrl |= 0x0800;
     for (int i = 0; i < 4; i++) if (what & info_bit(i)) { cur.part[i] = sp.v.part[i]; cur.ctrl = (WORD)((cur.ctrl & ~part_ctrl[i]) | (sp.v.ctrl & part_ctrl[i])); }
     std::vector<BYTE> lab;
     if (label) {
@@ -1703,8 +1746,8 @@ static WINAPI BOOL tt_SetPrivateObjectSecurityEx(DWORD what, SD_ *mod, void **ob
     }
     BYTE *n = heap_copy(build_sd(cur, 0xF));
     if (!n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    tt_heap_free(old);
     *obj = n;
+    tt_heap_free(old);
     return TRUE;
 }
 static WINAPI BOOL tt_SetPrivateObjectSecurity(DWORD what, SD_ *mod, void **obj, GENERIC_MAPPING_ *map, HANDLE token)

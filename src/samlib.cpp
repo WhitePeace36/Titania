@@ -723,6 +723,20 @@ static WINAPI NTSTATUS tt_SamFreeMemory(void *Buffer)
     return ST_SUCCESS;
 }
 
+static NTSTATUS sam_resolve_access(ACCESS_MASK desired, ACCESS_MASK all_access, ACCESS_MASK &out)
+{
+    if ((desired & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_sec::priv_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061u; /* STATUS_PRIVILEGE_NOT_HELD */
+    ACCESS_MASK g = desired ? (desired & (all_access | 0x01000000u)) : all_access;
+    if (desired & 0x80000000u) g |= 0x00020000u | (all_access & 0x0000FFFFu);
+    if (desired & 0x40000000u) g |= 0x00020000u | (all_access & 0x0000FFFFu);
+    if (desired & 0x20000000u) g |= 0x00020000u;
+    if (desired & 0x10000000u) g |= all_access;
+    if (desired & 0x02000000u) g |= all_access;
+    out = g;
+    return ST_SUCCESS;
+}
+
 static WINAPI NTSTATUS tt_SamConnect(UNICODE_STRING *ServerName, HANDLE *ServerHandle,
                                      ACCESS_MASK DesiredAccess, void *ObjectAttributes)
 {
@@ -735,6 +749,8 @@ static WINAPI NTSTATUS tt_SamConnect(UNICODE_STRING *ServerName, HANDLE *ServerH
         return ST_INVALID_PARAMETER;
     if (!is_local_server_name(sname)) return ST_RPC_SERVER_UNAVAILABLE;
 
+    ACCESS_MASK granted = 0;
+    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, 0x000F003Fu, granted)) return ast;
     HANDLE h = nullptr;
     {
         auto &st = sam_state();
@@ -742,7 +758,7 @@ static WINAPI NTSTATUS tt_SamConnect(UNICODE_STRING *ServerName, HANDLE *ServerH
         st.ensure_seeded_locked();
         SamHandleEntry e;
         e.kind = SAM_OBJ_SERVER;
-        e.access = DesiredAccess ? DesiredAccess : 0x000F003Fu;
+        e.access = granted;
         h = alloc_handle_locked(st, e);
     }
     *ServerHandle = h;
@@ -856,6 +872,8 @@ static WINAPI NTSTATUS tt_SamOpenDomain(HANDLE ServerHandle, ACCESS_MASK Desired
     *DomainHandle = nullptr;
     std::vector<BYTE> sid;
     if (!sid_bytes_from_guest(DomainId, sid)) return ST_INVALID_SID;
+    ACCESS_MASK granted = 0;
+    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, 0x000F07FFu, granted)) return ast;
 
     HANDLE h = nullptr;
     {
@@ -870,7 +888,7 @@ static WINAPI NTSTATUS tt_SamOpenDomain(HANDLE ServerHandle, ACCESS_MASK Desired
                 SamHandleEntry de;
                 de.kind = SAM_OBJ_DOMAIN;
                 de.domain_idx = d.index;
-                de.access = DesiredAccess ? DesiredAccess : 0x000F07FFu;
+                de.access = granted;
                 h = alloc_handle_locked(st, de);
                 break;
             }
@@ -1489,11 +1507,16 @@ static WINAPI NTSTATUS tt_SamCreateUser2InDomain(HANDLE DomainHandle, UNICODE_ST
         d.users[rid] = std::move(u);
         d.modified_count++;
 
+        ACCESS_MASK ug = 0;
+        if (NTSTATUS ast = sam_resolve_access(DesiredAccess, 0x000F07FFu, ug)) {
+            d.users.erase(rid);
+            return ast;
+        }
         SamHandleEntry ue;
         ue.kind = SAM_OBJ_USER;
         ue.domain_idx = e.domain_idx;
         ue.rid = rid;
-        ue.access = DesiredAccess ? DesiredAccess : 0x000F07FFu;
+        ue.access = ug;
         uh = alloc_handle_locked(st, ue);
         granted = ue.access;
     }
@@ -1516,6 +1539,8 @@ static WINAPI NTSTATUS tt_SamOpenUser(HANDLE DomainHandle, ACCESS_MASK DesiredAc
 {
     if (!UserHandle || !tt_mem_writable(UserHandle, sizeof(*UserHandle))) return ST_INVALID_PARAMETER;
     *UserHandle = nullptr;
+    ACCESS_MASK ug = 0;
+    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, 0x000F07FFu, ug)) return ast;
     HANDLE uh = nullptr;
     {
         auto &st = sam_state();
@@ -1529,7 +1554,7 @@ static WINAPI NTSTATUS tt_SamOpenUser(HANDLE DomainHandle, ACCESS_MASK DesiredAc
         ue.kind = SAM_OBJ_USER;
         ue.domain_idx = e.domain_idx;
         ue.rid = UserId;
-        ue.access = DesiredAccess ? DesiredAccess : 0x000F07FFu;
+        ue.access = ug;
         uh = alloc_handle_locked(st, ue);
     }
     *UserHandle = uh;
@@ -1849,11 +1874,16 @@ static WINAPI NTSTATUS tt_SamCreateGroupInDomain(HANDLE DomainHandle, UNICODE_ST
         d.groups[rid] = std::move(g);
         d.modified_count++;
 
+        ACCESS_MASK gg = 0;
+        if (NTSTATUS ast = sam_resolve_access(DesiredAccess, 0x000F001Fu, gg)) {
+            d.groups.erase(rid);
+            return ast;
+        }
         SamHandleEntry ge;
         ge.kind = SAM_OBJ_GROUP;
         ge.domain_idx = e.domain_idx;
         ge.rid = rid;
-        ge.access = DesiredAccess ? DesiredAccess : 0x000F001Fu;
+        ge.access = gg;
         gh = alloc_handle_locked(st, ge);
     }
     *GroupHandle = gh;
@@ -1866,6 +1896,8 @@ static WINAPI NTSTATUS tt_SamOpenGroup(HANDLE DomainHandle, ACCESS_MASK DesiredA
 {
     if (!GroupHandle || !tt_mem_writable(GroupHandle, sizeof(*GroupHandle))) return ST_INVALID_PARAMETER;
     *GroupHandle = nullptr;
+    ACCESS_MASK gg = 0;
+    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, 0x000F001Fu, gg)) return ast;
     HANDLE gh = nullptr;
     {
         auto &st = sam_state();
@@ -1878,7 +1910,7 @@ static WINAPI NTSTATUS tt_SamOpenGroup(HANDLE DomainHandle, ACCESS_MASK DesiredA
         ge.kind = SAM_OBJ_GROUP;
         ge.domain_idx = e.domain_idx;
         ge.rid = GroupId;
-        ge.access = DesiredAccess ? DesiredAccess : 0x000F001Fu;
+        ge.access = gg;
         gh = alloc_handle_locked(st, ge);
     }
     *GroupHandle = gh;
@@ -2169,11 +2201,16 @@ static WINAPI NTSTATUS tt_SamCreateAliasInDomain(HANDLE DomainHandle, UNICODE_ST
         d.aliases[rid] = std::move(a);
         d.modified_count++;
 
+        ACCESS_MASK ag = 0;
+        if (NTSTATUS ast = sam_resolve_access(DesiredAccess, 0x000F001Fu, ag)) {
+            d.aliases.erase(rid);
+            return ast;
+        }
         SamHandleEntry ae;
         ae.kind = SAM_OBJ_ALIAS;
         ae.domain_idx = e.domain_idx;
         ae.rid = rid;
-        ae.access = DesiredAccess ? DesiredAccess : 0x000F001Fu;
+        ae.access = ag;
         ah = alloc_handle_locked(st, ae);
     }
     *AliasHandle = ah;
@@ -2186,6 +2223,8 @@ static WINAPI NTSTATUS tt_SamOpenAlias(HANDLE DomainHandle, ACCESS_MASK DesiredA
 {
     if (!AliasHandle || !tt_mem_writable(AliasHandle, sizeof(*AliasHandle))) return ST_INVALID_PARAMETER;
     *AliasHandle = nullptr;
+    ACCESS_MASK ag = 0;
+    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, 0x000F001Fu, ag)) return ast;
     HANDLE ah = nullptr;
     {
         auto &st = sam_state();
@@ -2198,7 +2237,7 @@ static WINAPI NTSTATUS tt_SamOpenAlias(HANDLE DomainHandle, ACCESS_MASK DesiredA
         ae.kind = SAM_OBJ_ALIAS;
         ae.domain_idx = e.domain_idx;
         ae.rid = AliasId;
-        ae.access = DesiredAccess ? DesiredAccess : 0x000F001Fu;
+        ae.access = ag;
         ah = alloc_handle_locked(st, ae);
     }
     *AliasHandle = ah;
@@ -2563,20 +2602,26 @@ static WINAPI NTSTATUS tt_SamQuerySecurityObject(HANDLE ObjectHandle, DWORD Secu
         return ST_INVALID_PARAMETER;
     *SecurityDescriptor = nullptr;
 
+    DWORD what = SecurityInformation ? (SecurityInformation & 0x1Fu) : 0x7u;
     std::vector<BYTE> sd;
     {
         auto &st = sam_state();
         tt::ScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, ObjectHandle, e)) return ST_INVALID_HANDLE;
+        if ((what & 0x17u) && !(e.access & 0x00020000u /* READ_CONTROL */))
+            return ST_ACCESS_DENIED;
+        if ((what & 0x08u) && !(e.access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */))
+            return ST_ACCESS_DENIED;
         auto *p = object_sd_locked(st, e);
         if (!p) return ST_INVALID_HANDLE;
         sd = *p;
     }
+    if ((what & 0x08u) && !tt_sec::priv_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061u; /* STATUS_PRIVILEGE_NOT_HELD */
     if (sd.empty()) sd = make_default_sam_sd();
     sd_view v{};
     if (!tt_sec::view_sd((const SD_ *)sd.data(), sd.size(), v)) return ST_INVALID_SECURITY_DESCR;
-    DWORD what = SecurityInformation ? (SecurityInformation & 0x1Fu) : 0x7u;
     std::vector<BYTE> filtered = tt_sec::finish_sd(v, what, nullptr);
     if (filtered.empty()) return ST_NO_MEMORY;
     void *mem = sam_alloc(filtered.size());
@@ -2595,13 +2640,25 @@ static WINAPI NTSTATUS tt_SamSetSecurityObject(HANDLE ObjectHandle, DWORD Securi
     sd_snap in;
     if (!tt_sec::sd_copy(in, (const SD_ *)SecurityDescriptor, &probe_st))
         return probe_st ? probe_st : ST_INVALID_SECURITY_DESCR;
-    if (!(in.ctrl & 0x8000u) || in.used > 65536u - 20u) return ST_INVALID_SECURITY_DESCR;   /* self-relative, 64 KB at most */
+    if (in.used > 65536u - 20u) return ST_INVALID_SECURITY_DESCR;   /* 64 KB at most */
 
     DWORD what = SecurityInformation ? (SecurityInformation & 0x1Fu) : 0x7u;
+    if ((what & 0x01u) && !in.part[0]) return ST_INVALID_SECURITY_DESCR;
+    if ((what & 0x02u) && !in.part[1]) return ST_INVALID_SECURITY_DESCR;
+    DWORD need = 0;
+    if (what & 0x13u) need |= 0x00080000u; /* WRITE_OWNER (OWNER | GROUP | LABEL) */
+    if (what & 0x04u) need |= 0x00040000u; /* WRITE_DAC */
+    if (what & 0x08u) need |= 0x01000000u; /* ACCESS_SYSTEM_SECURITY */
+
+    bool need_sacl_priv = (what & 0x08u) != 0;
+    bool has_sacl_priv = need_sacl_priv ? tt_sec::priv_enabled(8 /* SeSecurityPrivilege */) : true;
+
     auto &st = sam_state();
     tt::ScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, ObjectHandle, e)) return ST_INVALID_HANDLE;
+    if ((e.access & need) != need) return ST_ACCESS_DENIED;
+    if (need_sacl_priv && !has_sacl_priv) return (NTSTATUS)0xC0000061u;
     auto *p = object_sd_locked(st, e);
     if (!p) return ST_INVALID_HANDLE;
     std::vector<BYTE> cur_blob = p->empty() ? make_default_sam_sd() : *p;

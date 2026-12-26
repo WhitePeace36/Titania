@@ -1876,6 +1876,7 @@ static NTSTATUS_S nt_NtDuplicateToken(HANDLE src, DWORD access, obj_attrs_ *oa, 
     case ERROR_INVALID_HANDLE:
     case ERROR_NO_TOKEN:
     case ERROR_ACCESS_DENIED: return token_err_to_nt(src, e);
+    case ERROR_PRIVILEGE_NOT_HELD: return (NTSTATUS_S)0xC0000061;
     case ERROR_BAD_IMPERSONATION_LEVEL_: return (NTSTATUS_S)0xC00000A5;
     case ERROR_NOT_ENOUGH_MEMORY: return (NTSTATUS_S)0xC000009A;
     default: return (NTSTATUS_S)0xC000000D;
@@ -2013,6 +2014,8 @@ static WINAPI NTSTATUS_S tt_NtAccessCheckAndAuditAlarm(const UNICODE_STRING *sub
     token *imp = thread_token(tt_current());
     if (!imp) return (NTSTATUS_S)0xC000005C; /* STATUS_NO_IMPERSONATION_TOKEN */
     token_unref(imp);
+    if (!token_priv_enabled(process_token(), 21 /* SeAuditPrivilege */))
+        return (NTSTATUS_S)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     BYTE priv_buf[64] = {};
     DWORD priv_len = sizeof priv_buf;
     NTSTATUS_S st = nt_access_check(sd, (HANDLE)(LONG_PTR)-5 /* NtCurrentThreadToken */, desired, map, nullptr, nullptr, 0,
@@ -2028,7 +2031,7 @@ static WINAPI NTSTATUS_S tt_NtAccessCheckByTypeAndAuditAlarm(const UNICODE_STRIN
                                                              const GENERIC_MAPPING_ *map, BOOLEAN creation,
                                                              DWORD *granted, NTSTATUS_S *access_status, BOOLEAN *on_close)
 {
-    (void)handle; (void)audit_type; (void)flags; (void)creation;
+    (void)handle; (void)audit_type; (void)creation;
     NTSTATUS pst = 0;
     if (subsystem && !tt_probe_read_range(subsystem, sizeof *subsystem, &pst)) return (NTSTATUS_S)pst;
     if (type_name && !tt_probe_read_range(type_name, sizeof *type_name, &pst)) return (NTSTATUS_S)pst;
@@ -2037,6 +2040,8 @@ static WINAPI NTSTATUS_S tt_NtAccessCheckByTypeAndAuditAlarm(const UNICODE_STRIN
     token *imp = thread_token(tt_current());
     if (!imp) return (NTSTATUS_S)0xC000005C; /* STATUS_NO_IMPERSONATION_TOKEN */
     token_unref(imp);
+    if (!(flags & 0x1u /* AUDIT_ALLOW_NO_PRIVILEGE */) && !token_priv_enabled(process_token(), 21 /* SeAuditPrivilege */))
+        return (NTSTATUS_S)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     BYTE priv_buf[64] = {};
     DWORD priv_len = sizeof priv_buf;
     NTSTATUS_S st = nt_access_check(sd, (HANDLE)(LONG_PTR)-5, desired, map, self_sid, list, nlist,

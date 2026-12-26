@@ -19,6 +19,7 @@
 #include "util/guest_probe.h"
 #include "util/reg_list.h"
 #include "util/str_conv.h"
+#include "util/unwind_undo.h"
 #include "util/tpm.h"
 #include "util/win_id.h"
 #include "com_server.h"
@@ -1971,6 +1972,7 @@ struct query {
     std::vector<std::string> props;
     std::unique_ptr<expr> where;
     bool is_assoc = false;
+    bool is_refs = false;
     std::string assoc_class;
     std::string result_class;
     std::string role;
@@ -2105,7 +2107,8 @@ static query parse_wql(const std::string &q)
         return true;
     };
     std::string first = word();
-    if (ieq(first, "ASSOCIATORS")) {
+    if (ieq(first, "ASSOCIATORS") || ieq(first, "REFERENCES")) {
+        bool is_refs = ieq(first, "REFERENCES");
         if (!ieq(word(), "OF")) return r;
         ws();
         if (i >= q.size() || q[i] != '{') return r;
@@ -2142,10 +2145,10 @@ static query parse_wql(const std::string &q)
                     got_clause = true;
                     continue;
                 }
-                if (!ieq(kw, "AssocClass") && !ieq(kw, "ResultClass") &&
-                    !ieq(kw, "Role") && !ieq(kw, "ResultRole") &&
-                    !ieq(kw, "RequiredQualifier") && !ieq(kw, "RequiredAssocQualifier"))
-                    return r;
+                bool valid_kw = ieq(kw, "ResultClass") || ieq(kw, "Role") || ieq(kw, "RequiredQualifier");
+                if (!is_refs)
+                    valid_kw = valid_kw || ieq(kw, "AssocClass") || ieq(kw, "ResultRole") || ieq(kw, "RequiredAssocQualifier");
+                if (!valid_kw) return r;
                 ws();
                 if (i >= q.size() || q[i] != '=') return r;
                 i++;
@@ -2176,7 +2179,8 @@ static query parse_wql(const std::string &q)
         ws();
         if (i < q.size() && q[i] == ';') { i++; ws(); }
         if (i < q.size()) return r;
-        r.is_assoc = true;
+        r.is_refs = is_refs;
+        r.is_assoc = !is_refs;
         r.ok = true;
         return r;
     }
@@ -3473,10 +3477,14 @@ public:
     }
     HRESULT WINAPI CompareTo(LONG flags, IWbemClassObject *other) override
     {
-        (void)flags;
         if (!other || !tt_probe_com_iface(other, 5, true)) return WBEM_E_INVALID_PARAMETER;
         if (other == static_cast<IWbemClassObject *>(this)) return WBEM_S_SAME;
-        struct prop_snap { std::string name; int cim; std::string s; long long n; bool null; double d; };
+        struct prop_snap {
+            std::string name; int cim; std::string s; long long n; bool null; double d;
+            std::vector<uint8_t> bytes;
+            std::vector<int32_t> i32s;
+            std::vector<std::string> strs;
+        };
         std::string my_cls;
         LONG my_genus;
         std::vector<prop_snap> my_props;
@@ -3484,7 +3492,8 @@ public:
         my_cls = o_.cls;
         my_genus = o_.genus;
         my_props.reserve(o_.props.size());
-        for (const prop &p : o_.props) my_props.push_back({ p.name, p.cim, p.s, p.n, p.null, p.d });
+        for (const prop &p : o_.props)
+            my_props.push_back({ p.name, p.cim, p.s, p.n, p.null, p.d, p.bytes, p.i32s, p.strs });
         unlock_obj();
 
         VARIANT vc; tt_VariantInit(&vc);
@@ -3510,8 +3519,52 @@ public:
             if (!match_c) return WBEM_S_DIFFERENT;
         }
 
+        auto bstr_eq = [](BSTR a, BSTR b) -> bool {
+            UINT la = tt_SysStringLen(a), lb = tt_SysStringLen(b);
+            return la == lb && (la == 0 || memcmp(a, b, (size_t)la * sizeof(WCHAR)) == 0);
+        };
+        auto sa_eq = [&](VARTYPE vt, SAFEARRAY *a, SAFEARRAY *b) -> bool {
+            if (a == b) return true;
+            if (!a || !b) return false;
+            typedef UINT (WINAPI *sadim_t)(SAFEARRAY *);
+            typedef HRESULT (WINAPI *sabnd_t)(SAFEARRAY *, UINT, LONG *);
+            typedef HRESULT (WINAPI *saget_t)(SAFEARRAY *, LONG *, void *);
+            static void *d_slot = nullptr, *lb_slot = nullptr, *ub_slot = nullptr, *g_slot = nullptr;
+            auto get_dim = (sadim_t)tt_cached_builtin(&d_slot, "oleaut32", "SafeArrayGetDim");
+            auto get_lb = (sabnd_t)tt_cached_builtin(&lb_slot, "oleaut32", "SafeArrayGetLBound");
+            auto get_ub = (sabnd_t)tt_cached_builtin(&ub_slot, "oleaut32", "SafeArrayGetUBound");
+            auto get_el = (saget_t)tt_cached_builtin(&g_slot, "oleaut32", "SafeArrayGetElement");
+            if (!get_dim || !get_lb || !get_ub || !get_el) return false;
+            if (get_dim(a) != 1 || get_dim(b) != 1) return false;
+            LONG la = 0, ua = -1, lb = 0, ub = -1;
+            if (FAILED(get_lb(a, 1, &la)) || FAILED(get_ub(a, 1, &ua)) ||
+                FAILED(get_lb(b, 1, &lb)) || FAILED(get_ub(b, 1, &ub))) return false;
+            if (la != lb || ua != ub) return false;
+            VARTYPE elem = vt & ~VT_ARRAY;
+            for (LONG idx = la; idx <= ua; idx++) {
+                LONG i = idx;
+                switch (elem) {
+                case VT_UI1: { BYTE ea = 0, eb = 0; if (FAILED(get_el(a, &i, &ea)) || FAILED(get_el(b, &i, &eb)) || ea != eb) return false; break; }
+                case VT_I2:  { SHORT ea = 0, eb = 0; if (FAILED(get_el(a, &i, &ea)) || FAILED(get_el(b, &i, &eb)) || ea != eb) return false; break; }
+                case VT_I4:  { LONG ea = 0, eb = 0; if (FAILED(get_el(a, &i, &ea)) || FAILED(get_el(b, &i, &eb)) || ea != eb) return false; break; }
+                case VT_BOOL:{ VARIANT_BOOL ea = 0, eb = 0; if (FAILED(get_el(a, &i, &ea)) || FAILED(get_el(b, &i, &eb)) || (ea != 0) != (eb != 0)) return false; break; }
+                case VT_R4:  { float ea = 0, eb = 0; if (FAILED(get_el(a, &i, &ea)) || FAILED(get_el(b, &i, &eb)) || ea != eb) return false; break; }
+                case VT_R8:  { double ea = 0, eb = 0; if (FAILED(get_el(a, &i, &ea)) || FAILED(get_el(b, &i, &eb)) || ea != eb) return false; break; }
+                case VT_BSTR:{
+                    BSTR ea = nullptr, eb = nullptr;
+                    bool ok = SUCCEEDED(get_el(a, &i, &ea)) && SUCCEEDED(get_el(b, &i, &eb)) && bstr_eq(ea, eb);
+                    tt_SysFreeString(ea); tt_SysFreeString(eb);
+                    if (!ok) return false;
+                    break;
+                }
+                default: return false;
+                }
+            }
+            return true;
+        };
+
         for (const prop_snap &ps : my_props) {
-            prop tmp = { ps.name, ps.cim, ps.s, ps.n, ps.null, ps.d, {} };
+            prop tmp = { ps.name, ps.cim, ps.s, ps.n, ps.null, ps.d, {}, 0, false, ps.bytes, ps.i32s, ps.strs };
             VARIANT ov; tt_VariantInit(&ov);
             std::u16string pn = u16(ps.name);
             { tt::AppCall app; ghr = other->Get((LPCWSTR)pn.c_str(), 0, &ov, nullptr, nullptr); }
@@ -3519,15 +3572,38 @@ public:
             VARIANT mv; fill_variant(tmp, &mv);
             bool same = (mv.vt == ov.vt);
             if (same) {
-                switch (mv.vt) {
-                case VT_EMPTY: case VT_NULL: break;
-                case VT_BSTR: same = u8(mv.bstrVal) == u8(ov.bstrVal); break;
-                case VT_I4:   same = mv.lVal == ov.lVal; break;
-                case VT_BOOL: same = (mv.boolVal != 0) == (ov.boolVal != 0); break;
-                case VT_UI1:  same = mv.bVal == ov.bVal; break;
-                case VT_R4:   same = mv.fltVal == ov.fltVal; break;
-                case VT_R8:   same = mv.dblVal == ov.dblVal; break;
-                default:      break;
+                if (mv.vt & VT_ARRAY) {
+                    same = sa_eq(mv.vt, mv.parray, ov.parray);
+                } else {
+                    switch (mv.vt) {
+                    case VT_EMPTY: case VT_NULL: break;
+                    case VT_BSTR: same = bstr_eq(mv.bstrVal, ov.bstrVal); break;
+                    case VT_I2:   same = mv.iVal == ov.iVal; break;
+                    case VT_I4:   same = mv.lVal == ov.lVal; break;
+                    case VT_BOOL: same = (mv.boolVal != 0) == (ov.boolVal != 0); break;
+                    case VT_UI1:  same = mv.bVal == ov.bVal; break;
+                    case VT_R4:   same = mv.fltVal == ov.fltVal; break;
+                    case VT_R8:   same = mv.dblVal == ov.dblVal; break;
+                    case VT_UNKNOWN: {
+                        if (mv.punkVal == ov.punkVal) { same = true; break; }
+                        if (!mv.punkVal || !ov.punkVal) { same = false; break; }
+                        IWbemClassObject *ma = nullptr, *oa = nullptr;
+                        HRESULT q1 = E_NOINTERFACE, q2 = E_NOINTERFACE;
+                        if (tt_probe_com_iface(mv.punkVal, 3, true)) { tt::AppCall app; q1 = mv.punkVal->QueryInterface(IID_IWbemClassObject, (void **)&ma); }
+                        if (tt_probe_com_iface(ov.punkVal, 3, true)) { tt::AppCall app; q2 = ov.punkVal->QueryInterface(IID_IWbemClassObject, (void **)&oa); }
+                        if (SUCCEEDED(q1) && SUCCEEDED(q2) && ma && oa && tt_probe_com_iface(ma, 17, true)) {
+                            HRESULT chr;
+                            { tt::AppCall app; chr = ma->CompareTo(flags, oa); }
+                            same = (chr == WBEM_S_SAME);
+                        } else {
+                            same = false;
+                        }
+                        if (ma && tt_probe_com_iface(ma, 3, true)) { tt::AppCall app; ma->Release(); }
+                        if (oa && tt_probe_com_iface(oa, 3, true)) { tt::AppCall app; oa->Release(); }
+                        break;
+                    }
+                    default:      same = false; break;
+                    }
                 }
             }
             tt_VariantClear(&mv); tt_VariantClear(&ov);
@@ -4371,9 +4447,53 @@ class Services final : public tt::Com<Services, IWbemServices> {
         }
         return S_OK;
     }
+    HRESULT run_refs(const query &q, std::vector<object> &out)
+    {
+        if (!cimv2_) return WBEM_E_INVALID_CLASS;
+        std::vector<object> src_all;
+        collect(q.cls, src_all);
+        if (src_all.size() == 1 && src_all[0].cls.empty()) {
+            TT_TRACE("wmi: unknown class %s\n", q.cls.c_str());
+            return WBEM_E_INVALID_CLASS;
+        }
+        std::vector<std::string> ref_paths;
+        for (auto &o : src_all) {
+            o.ns = ns_;
+            if (matches(o, q.where))
+                ref_paths.push_back("\\\\" + hostname_upper() + "\\root\\cimv2:" + make_relpath(o));
+        }
+        if (ref_paths.empty()) return S_OK;
+        static const char *const kAssocClasses[] = {
+            "Win32_DiskDriveToDiskPartition",
+            "Win32_LogicalDiskToPartition",
+            "Win32_NetworkAdapterSetting",
+        };
+        for (const char *ac : kAssocClasses) {
+            if (!q.result_class.empty() && !ieq(q.result_class, ac)) continue;
+            std::vector<object> assocs;
+            collect(ac, assocs);
+            for (auto &a : assocs) {
+                bool hit = false;
+                for (const prop &p : a.props) {
+                    if (p.cim != CIM_REFERENCE || p.null) continue;
+                    if (!q.role.empty() && !ieq(q.role, p.name)) continue;
+                    for (const auto &rp : ref_paths) {
+                        if (ieq(p.s, rp)) { hit = true; break; }
+                    }
+                    if (hit) break;
+                }
+                if (hit) {
+                    a.ns = ns_;
+                    out.push_back(std::move(a));
+                }
+            }
+        }
+        return S_OK;
+    }
     HRESULT run_objects(const query &q, std::vector<object> &out, bool check_keys = false)
     {
         if (q.is_assoc) return run_assoc(q, out);
+        if (q.is_refs) return run_refs(q, out);
         std::vector<object> all;
         if (ieq(q.cls, "__SystemSecurity")) {
             object o;
@@ -6185,74 +6305,137 @@ public:
         return found ? S_OK : WBEM_S_FALSE;
     }
 
-    HRESULT WINAPI Refresh(LONG flags) override
+    [[gnu::noinline, gnu::noipa]] HRESULT WINAPI Refresh(LONG flags) override
     {
         if (flags != WBEM_FLAG_REFRESH_AUTO_RECONNECT && flags != WBEM_FLAG_REFRESH_NO_AUTO_RECONNECT)
             return WBEM_E_INVALID_PARAMETER;
+        tt_undo_left();
         static thread_local std::vector<Refresher *> active_refreshers;
         for (Refresher *r : active_refreshers) if (r == this) return S_OK;
-        active_refreshers.push_back(this);
-        struct active_pop { std::vector<Refresher *> *v; ~active_pop() { v->pop_back(); } } pop_guard{ &active_refreshers };
-        com_hold<Refresher> self(this);
 
-        std::vector<obj_entry> snap_objs;
-        std::vector<enum_entry> snap_enums;
-        std::vector<child_entry> snap_children;
-        pthread_mutex_lock(&lock_);
-        snap_objs.reserve(objs_.size());
-        for (const auto &e : objs_) { e.ns->retain(); e.obj->retain(); snap_objs.push_back(e); }
-        snap_enums.reserve(enums_.size());
-        for (const auto &e : enums_) { e.ns->retain(); e.en->retain(); snap_enums.push_back(e); }
-        snap_children.reserve(children_.size());
-        for (const auto &e : children_) { e.child->retain(); snap_children.push_back(e); }
-        pthread_mutex_unlock(&lock_);
-
-        for (auto &e : snap_objs) {
-            if (!e.path.empty() && tt_probe_com_iface(e.ns->p, 7, true)) {
-                BSTR bp = bstr(e.path);
-                IWbemClassObject *fresh = nullptr;
-                HRESULT hr;
-                { tt::AppCall app; hr = e.ns->p->GetObject(bp, 0, nullptr, &fresh, nullptr); }
-                tt_SysFreeString(bp);
-                if (SUCCEEDED(hr) && fresh) {
-                    /* update every property on e.obj in-place so caller's existing pointer + handles stay valid */
-                    if (tt_probe_com_iface(fresh, 11, true)) {
-                        HRESULT bhr;
-                        { tt::AppCall app; bhr = fresh->BeginEnumeration(0); }
-                        if (SUCCEEDED(bhr)) {
-                            BSTR pn = nullptr; VARIANT v; LONG cim = 0;
-                            for (;;) {
-                                HRESULT nhr;
-                                { tt::AppCall app; nhr = fresh->Next(0, &pn, &v, &cim, nullptr); }
-                                if (nhr != S_OK) break;
-                                if (pn) {
-                                    if (tt_probe_com_iface(e.obj->p, 6, true)) {
-                                        tt::AppCall app;
-                                        e.obj->p->Put(pn, 0, &v, cim);
-                                    }
-                                    tt_SysFreeString(pn);
-                                    pn = nullptr;
-                                }
-                                tt_VariantClear(&v);
-                            }
-                            { tt::AppCall app; fresh->EndEnumeration(); }
+        struct RefreshState {
+            std::vector<Refresher *> *active = nullptr;
+            Refresher *self = nullptr;
+            std::vector<obj_entry> snap_objs;
+            std::vector<enum_entry> snap_enums;
+            std::vector<child_entry> snap_children;
+            BSTR bp = nullptr;
+            IWbemClassObject *fresh = nullptr;
+            BSTR pn = nullptr;
+            VARIANT v{};
+            bool has_v = false;
+            static void cleanup(void *p) {
+                auto *st = (RefreshState *)p;
+                if (st->active) {
+                    auto *av = st->active;
+                    st->active = nullptr;
+                    for (size_t i = av->size(); i-- > 0;) {
+                        if ((*av)[i] == st->self) {
+                            av->erase(av->begin() + (ptrdiff_t)i);
+                            break;
                         }
                     }
-                    if (tt_probe_com_iface(fresh, 3, true)) { tt::AppCall app; fresh->Release(); }
+                }
+                if (st->has_v) { st->has_v = false; tt_VariantClear(&st->v); }
+                if (st->pn) { BSTR x = st->pn; st->pn = nullptr; tt_SysFreeString(x); }
+                if (st->bp) { BSTR x = st->bp; st->bp = nullptr; tt_SysFreeString(x); }
+                if (st->fresh) {
+                    IWbemClassObject *f = st->fresh; st->fresh = nullptr;
+                    if (tt_probe_com_iface(f, 3, true)) { tt::AppCall app; f->Release(); }
+                }
+                for (auto &e : st->snap_objs) {
+                    auto *ns = e.ns; e.ns = nullptr; if (ns) ns->release();
+                    auto *ob = e.obj; e.obj = nullptr; if (ob) ob->release();
+                }
+                for (auto &e : st->snap_enums) {
+                    auto *ns = e.ns; e.ns = nullptr; if (ns) ns->release();
+                    auto *en = e.en; e.en = nullptr; if (en) en->release();
+                }
+                for (auto &e : st->snap_children) {
+                    auto *ch = e.child; e.child = nullptr; if (ch) ch->release();
+                }
+                Refresher *s = st->self; st->self = nullptr;
+                delete st;
+                if (s) s->Release();
+            }
+        };
+
+        auto *st = new (std::nothrow) RefreshState();
+        if (!st) return WBEM_E_OUT_OF_MEMORY;
+        tt_VariantInit(&st->v);
+        this->AddRef();
+        st->self = this;
+        tt::UnwindUndo undo(st, RefreshState::cleanup, false);
+        active_refreshers.push_back(this);
+        st->active = &active_refreshers;
+
+        pthread_mutex_lock(&lock_);
+        st->snap_objs.reserve(objs_.size());
+        for (const auto &e : objs_) { e.ns->retain(); e.obj->retain(); st->snap_objs.push_back(e); }
+        st->snap_enums.reserve(enums_.size());
+        for (const auto &e : enums_) { e.ns->retain(); e.en->retain(); st->snap_enums.push_back(e); }
+        st->snap_children.reserve(children_.size());
+        for (const auto &e : children_) { e.child->retain(); st->snap_children.push_back(e); }
+        pthread_mutex_unlock(&lock_);
+
+        for (auto &e : st->snap_objs) {
+            if (!e.path.empty() && tt_probe_com_iface(e.ns->p, 7, true)) {
+                st->bp = bstr(e.path);
+                HRESULT hr;
+                { tt::AppCall app; hr = e.ns->p->GetObject(st->bp, 0, nullptr, &st->fresh, nullptr); }
+                if (st->bp) { BSTR x = st->bp; st->bp = nullptr; tt_SysFreeString(x); }
+                if (SUCCEEDED(hr) && st->fresh) {
+                    /* update every property on e.obj in-place so caller's existing pointer + handles stay valid */
+                    if (tt_probe_com_iface(st->fresh, 11, true)) {
+                        HRESULT bhr;
+                        { tt::AppCall app; bhr = st->fresh->BeginEnumeration(0); }
+                        if (SUCCEEDED(bhr)) {
+                            for (;;) {
+                                st->pn = nullptr;
+                                tt_VariantInit(&st->v);
+                                st->has_v = false;
+                                LONG cim = 0;
+                                HRESULT nhr;
+                                { tt::AppCall app; nhr = st->fresh->Next(0, &st->pn, &st->v, &cim, nullptr); }
+                                if (nhr != S_OK) {
+                                    if (st->pn) { BSTR x = st->pn; st->pn = nullptr; tt_SysFreeString(x); }
+                                    tt_VariantClear(&st->v);
+                                    break;
+                                }
+                                st->has_v = true;
+                                if (st->pn) {
+                                    if (tt_probe_com_iface(e.obj->p, 6, true)) {
+                                        tt::AppCall app;
+                                        e.obj->p->Put(st->pn, 0, &st->v, cim);
+                                    }
+                                    BSTR x = st->pn; st->pn = nullptr; tt_SysFreeString(x);
+                                }
+                                st->has_v = false;
+                                tt_VariantClear(&st->v);
+                            }
+                            { tt::AppCall app; st->fresh->EndEnumeration(); }
+                        }
+                    }
+                    IWbemClassObject *f = st->fresh; st->fresh = nullptr;
+                    if (tt_probe_com_iface(f, 3, true)) { tt::AppCall app; f->Release(); }
+                } else {
+                    st->fresh = nullptr;
                 }
             }
-            e.ns->release();
-            e.obj->release();
+            auto *ns = e.ns; e.ns = nullptr; if (ns) ns->release();
+            auto *ob = e.obj; e.obj = nullptr; if (ob) ob->release();
         }
-        for (auto &e : snap_enums) {
+        for (auto &e : st->snap_enums) {
             populate_hiperf(e.ns->p, e.cls, e.en->p);
-            e.ns->release();
-            e.en->release();
+            auto *ns = e.ns; e.ns = nullptr; if (ns) ns->release();
+            auto *en = e.en; e.en = nullptr; if (en) en->release();
         }
-        for (auto &e : snap_children) {
+        for (auto &e : st->snap_children) {
             if (tt_probe_com_iface(e.child->p, 4, true)) { tt::AppCall app; e.child->p->Refresh(flags); }
-            e.child->release();
+            auto *ch = e.child; e.child = nullptr; if (ch) ch->release();
         }
+        undo.end();
+        RefreshState::cleanup(st);
         return S_OK;
     }
 };

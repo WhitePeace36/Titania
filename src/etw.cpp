@@ -1840,26 +1840,45 @@ static WINAPI ULONG tt_EventSetInformation(ULONGLONG h, int cls, void *info, ULO
     uint16_t size = 0;
     if (cls == 2) {
         if (!info || len < sizeof size) return ERROR_INVALID_PARAMETER;
-        memcpy(&size, info, sizeof size);
+        if (!tt_peek_copy(&size, info, sizeof size)) return ERROR_NOACCESS;
         if (size < sizeof size || size > len) return ERROR_INVALID_PARAMETER;
     }
-    if (cls == 3 && (!info || len < sizeof(BOOLEAN))) return ERROR_INVALID_PARAMETER;
+    if (cls == 3) {
+        if (!info || len < sizeof(BOOLEAN)) return ERROR_INVALID_PARAMETER;
+        BOOLEAN b = 0;
+        if (!tt_peek_copy(&b, info, sizeof b)) return ERROR_NOACCESS;
+    }
     uint32_t idx = 0, tag = 0;
     if (!reg_valid_fast(h, &idx, &tag)) return ERROR_INVALID_HANDLE;
     switch (cls) {
     case 0: return ERROR_SUCCESS;
     case 2: {
-        const char *ns = (const char *)info + sizeof size;
-        size_t max_n = size - sizeof size, n = 0;
-        while (n < max_n && ns[n]) n++;
-        tt::ScopedLock lock(etw_lock);
-        if (providers[idx].tag != tag) return ERROR_INVALID_HANDLE;
+        size_t max_n = size - sizeof size;
         char *copy = nullptr;
-        if (n) {
-            copy = (char *)malloc(n + 1);
-            if (!copy) return ERROR_NOT_ENOUGH_MEMORY;
-            memcpy(copy, ns, n);
-            copy[n] = '\0';
+        if (max_n) {
+            char stack_buf[512];
+            char *tmp = max_n <= sizeof stack_buf ? stack_buf : (char *)malloc(max_n);
+            if (!tmp) return ERROR_NOT_ENOUGH_MEMORY;
+            if (!tt_peek_copy(tmp, (const char *)info + sizeof size, max_n)) {
+                if (tmp != stack_buf) free(tmp);
+                return ERROR_NOACCESS;
+            }
+            size_t n = strnlen(tmp, max_n);
+            if (n) {
+                copy = (char *)malloc(n + 1);
+                if (!copy) {
+                    if (tmp != stack_buf) free(tmp);
+                    return ERROR_NOT_ENOUGH_MEMORY;
+                }
+                memcpy(copy, tmp, n);
+                copy[n] = '\0';
+            }
+            if (tmp != stack_buf) free(tmp);
+        }
+        tt::ScopedLock lock(etw_lock);
+        if (providers[idx].tag != tag) {
+            free(copy);
+            return ERROR_INVALID_HANDLE;
         }
         provider_clear_name_locked(providers[idx]);
         providers[idx].name = copy;

@@ -761,6 +761,14 @@ static void test_sysstack_nested_probes(void)
         }
     }
 #endif
+    (void)nt;
+    (void)bad_ptr;
+}
+
+static void test_sysstack_nested_probes_core(BOOL as_system)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    void *bad_ptr = (void *)(uintptr_t)0x1000;
 
     typedef LONG (WINAPI *ac_fn)(PSECURITY_DESCRIPTOR, HANDLE, ACCESS_MASK, PGENERIC_MAPPING,
                                  PPRIVILEGE_SET, PULONG, PACCESS_MASK, PLONG);
@@ -806,41 +814,73 @@ static void test_sysstack_nested_probes(void)
     LONG acc_st = -1;
     BOOLEAN on_close = TRUE;
     LONG st = pACAA(NULL, NULL, NULL, NULL, &sd, 0x1, &gm, FALSE, &granted, &acc_st, &on_close);
-    CHECK(st == 0 && acc_st == 0 && granted == 0x1 && !on_close,
-          "NtAccessCheckAndAuditAlarm st=0x%08lx acc=0x%08lx gr=0x%lx oc=%u",
-          (unsigned long)st, (unsigned long)acc_st, (unsigned long)granted, (unsigned)on_close);
+    if (as_system) {
+        CHECK(st == 0 && acc_st == 0 && granted == 0x1 && !on_close,
+              "NtAccessCheckAndAuditAlarm(SYSTEM) st=0x%08lx acc=0x%08lx gr=0x%lx oc=%u",
+              (unsigned long)st, (unsigned long)acc_st, (unsigned long)granted, (unsigned)on_close);
+    } else {
+        CHECK(st == (LONG)0xC0000061L, "NtAccessCheckAndAuditAlarm without SeAuditPrivilege st=0x%08lx", (unsigned long)st);
+    }
 
     granted = 0; acc_st = -1; on_close = TRUE;
-    st = pACBTAA(NULL, NULL, NULL, NULL, &sd, NULL, 0x1, 0, 0, &otl, 1, &gm, FALSE, &granted, &acc_st, &on_close);
+    st = pACBTAA(NULL, NULL, NULL, NULL, &sd, NULL, 0x1, 0, as_system ? 0u : 1u /* AUDIT_ALLOW_NO_PRIVILEGE */, &otl, 1, &gm, FALSE, &granted, &acc_st, &on_close);
     CHECK(st == 0 && acc_st == 0 && granted == 0x1 && !on_close,
           "NtAccessCheckByTypeAndAuditAlarm st=0x%08lx acc=0x%08lx gr=0x%lx oc=%u",
           (unsigned long)st, (unsigned long)acc_st, (unsigned long)granted, (unsigned)on_close);
 
-    granted = 0; acc_st = -1; on_close = TRUE;
-    st = pACBTRL(NULL, NULL, NULL, NULL, &sd, NULL, 0x1, 0, 0, &otl, 1, &gm, FALSE, &granted, &acc_st, &on_close);
-    CHECK(st == 0 && acc_st == 0 && granted == 0x1 && !on_close,
-          "NtAccessCheckByTypeResultListAndAuditAlarm st=0x%08lx acc=0x%08lx gr=0x%lx oc=%u",
-          (unsigned long)st, (unsigned long)acc_st, (unsigned long)granted, (unsigned)on_close);
+    if (!as_system) {
+        granted = 0; acc_st = -1; on_close = TRUE;
+        st = pACBTRL(NULL, NULL, NULL, NULL, &sd, NULL, 0x1, 0, 1u, &otl, 1, &gm, FALSE, &granted, &acc_st, &on_close);
+        CHECK(st == 0 && acc_st == 0 && granted == 0x1 && !on_close,
+              "NtAccessCheckByTypeResultListAndAuditAlarm st=0x%08lx acc=0x%08lx gr=0x%lx oc=%u",
+              (unsigned long)st, (unsigned long)acc_st, (unsigned long)granted, (unsigned)on_close);
 
-    granted = 0; acc_st = -1; on_close = TRUE;
-    st = pACBTRLH(NULL, NULL, htok, NULL, NULL, &sd, NULL, 0x1, 0, 0, &otl, 1, &gm, FALSE, &granted, &acc_st, &on_close);
-    CHECK(st == 0 && acc_st == 0 && granted == 0x1 && !on_close,
-          "NtAccessCheckByTypeResultListAndAuditAlarmByHandle st=0x%08lx acc=0x%08lx gr=0x%lx oc=%u",
-          (unsigned long)st, (unsigned long)acc_st, (unsigned long)granted, (unsigned)on_close);
+        granted = 0; acc_st = -1; on_close = TRUE;
+        st = pACBTRLH(NULL, NULL, htok, NULL, NULL, &sd, NULL, 0x1, 0, 1u, &otl, 1, &gm, FALSE, &granted, &acc_st, &on_close);
+        CHECK(st == 0 && acc_st == 0 && granted == 0x1 && !on_close,
+              "NtAccessCheckByTypeResultListAndAuditAlarmByHandle st=0x%08lx acc=0x%08lx gr=0x%lx oc=%u",
+              (unsigned long)st, (unsigned long)acc_st, (unsigned long)granted, (unsigned)on_close);
 
-    /* Security negative checks: bad guest pointers still fail STATUS_ACCESS_VIOLATION */
-    st = pACAA(NULL, NULL, NULL, NULL, &sd, 0x1, &gm, FALSE, &granted, &acc_st, (PBOOLEAN)bad_ptr);
-    CHECK(st == (LONG)0xC0000005L, "NtAccessCheckAndAuditAlarm bad on_close st=0x%08lx", (unsigned long)st);
-    st = pAC(&sd, htok, 0x1, &gm, (PPRIVILEGE_SET)bad_ptr, (PULONG)bad_ptr, &granted, &acc_st);
-    CHECK(st == (LONG)0xC0000005L, "NtAccessCheck bad privlen st=0x%08lx", (unsigned long)st);
+        /* Security negative checks: bad guest pointers still fail STATUS_ACCESS_VIOLATION */
+        st = pACAA(NULL, NULL, NULL, NULL, &sd, 0x1, &gm, FALSE, &granted, &acc_st, (PBOOLEAN)bad_ptr);
+        CHECK(st == (LONG)0xC0000005L, "NtAccessCheckAndAuditAlarm bad on_close st=0x%08lx", (unsigned long)st);
+        st = pAC(&sd, htok, 0x1, &gm, (PPRIVILEGE_SET)bad_ptr, (PULONG)bad_ptr, &granted, &acc_st);
+        CHECK(st == (LONG)0xC0000005L, "NtAccessCheck bad privlen st=0x%08lx", (unsigned long)st);
+    }
 
     if (htok) CloseHandle(htok);
     RevertToSelf();
 }
 
-int main(void)
+static void test_sysstack_nested_probes_tail(void)
+{
+    test_sysstack_nested_probes_core(FALSE);
+    HANDLE stok = NULL;
+    STARTUPINFOA si; memset(&si, 0, sizeof si); si.cb = sizeof si;
+    PROCESS_INFORMATION pi; memset(&pi, 0, sizeof pi);
+    char self[MAX_PATH], cmd[] = "test_p2_rwp29a_i386_wait_ctx_1440.exe as_system";
+    DWORD code = 99;
+    GetModuleFileNameA(NULL, self, sizeof self);
+    CHECK(LogonUserA("SYSTEM", "NT AUTHORITY", NULL, LOGON32_LOGON_SERVICE, LOGON32_PROVIDER_DEFAULT, &stok) && stok &&
+          CreateProcessAsUserA(stok, self, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi),
+          "spawn SYSTEM child for NtAccessCheckAndAuditAlarm: %lu", GetLastError());
+    if (pi.hProcess) {
+        CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0 &&
+              GetExitCodeProcess(pi.hProcess, &code) && code == 0,
+              "SYSTEM child exit=%lu", (unsigned long)code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    if (stok) CloseHandle(stok);
+}
+
+int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 1 && strcmp(argv[1], "as_system") == 0) {
+        test_sysstack_nested_probes_core(TRUE);
+        return fails != 0;
+    }
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
     pNtWaitForSingleObject = (wait_single_fn)GetProcAddress(ntdll, "NtWaitForSingleObject");
     pNtRemoveIoCompletion = (remove_iocp_fn)GetProcAddress(ntdll, "NtRemoveIoCompletion");
@@ -880,6 +920,7 @@ int main(void)
     test_fault_watermark_and_arg_guard();
 #endif
     test_sysstack_nested_probes();
+    test_sysstack_nested_probes_tail();
 
     CloseHandle(g_ev); CloseHandle(g_port); CloseHandle(g_landed_ev);
     CloseHandle(g_apc_ev1); CloseHandle(g_apc_ev2); CloseHandle(g_apc_done_ev);

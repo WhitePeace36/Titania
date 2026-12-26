@@ -226,23 +226,27 @@ int main(void)
         CHECK(!pAcW((LPCWSTR)bad_page, NULL, NULL, NULL, sd, NULL, 0x00020000, AuditEventObjectAccess, 0, NULL, 0, &gm, FALSE, &granted, &access_st, &gen_close), "AcW bad subsys");
         CHECK(!pAcA("Sub", NULL, NULL, NULL, (PSECURITY_DESCRIPTOR)bad_page, NULL, 0x00020000, AuditEventObjectAccess, 0, NULL, 0, &gm, FALSE, &granted, &access_st, &gen_close), "AcA bad sd");
 
-        /* With impersonation */
+        /* With impersonation: Win11 26100 (own-tests/classified.tsv:498-510) requires SeAuditPrivilege unless AUDIT_ALLOW_NO_PRIVILEGE (0x1) */
         CHECK(ImpersonateSelf(SecurityImpersonation), "ImpersonateSelf");
+        SetLastError(0);
+        CHECK(!pAcW(L"Sub", (LPVOID)1, L"File", L"C:\\test", sd, NULL, 0x00020000, AuditEventObjectAccess, 0, otl, 2, &gm, FALSE, &granted, &access_st, &gen_close) &&
+              GetLastError() == ERROR_PRIVILEGE_NOT_HELD, "AcW flags=0 without SeAuditPrivilege -> 1314");
+
         gen_close = TRUE; granted = 0; access_st = FALSE;
-        CHECK(pAcW(L"Sub", (LPVOID)1, L"File", L"C:\\test", sd, NULL, 0x00020000, AuditEventObjectAccess, 0, otl, 2, &gm, FALSE, &granted, &access_st, &gen_close), "AcW granted");
+        CHECK(pAcW(L"Sub", (LPVOID)1, L"File", L"C:\\test", sd, NULL, 0x00020000, AuditEventObjectAccess, 1 /* AUDIT_ALLOW_NO_PRIVILEGE */, otl, 2, &gm, FALSE, &granted, &access_st, &gen_close), "AcW granted");
         CHECK(access_st == TRUE && granted == 0x00020000 && gen_close == FALSE, "AcW result g=0x%lx st=%d gc=%d", granted, access_st, gen_close);
 
         gen_close = TRUE; granted = 99; access_st = TRUE;
-        CHECK(pAcA("Sub", (LPVOID)1, "File", "C:\\test", sd, NULL, 0x00040000, AuditEventObjectAccess, 0, NULL, 0, &gm, FALSE, &granted, &access_st, &gen_close), "AcA denied call succeeds");
+        CHECK(pAcA("Sub", (LPVOID)1, "File", "C:\\test", sd, NULL, 0x00040000, AuditEventObjectAccess, 1, NULL, 0, &gm, FALSE, &granted, &access_st, &gen_close), "AcA denied call succeeds");
         CHECK(access_st == FALSE && granted == 0 && gen_close == FALSE, "AcA denied result g=0x%lx st=%d", granted, access_st);
 
         gen_close = TRUE;
-        CHECK(pRlW(L"Sub", NULL, NULL, NULL, sd, NULL, 0x00020000, AuditEventObjectAccess, 0, otl, 2, &gm, FALSE, granted_arr, status_arr, &gen_close), "RlW granted");
+        CHECK(pRlW(L"Sub", NULL, NULL, NULL, sd, NULL, 0x00020000, AuditEventObjectAccess, 1, otl, 2, &gm, FALSE, granted_arr, status_arr, &gen_close), "RlW granted");
         CHECK(granted_arr[0] == 0x00020000 && status_arr[0] == 0 && granted_arr[1] == 0x00020000 && status_arr[1] == 0 && gen_close == FALSE,
               "RlW results g=%lx/%lx st=%lu/%lu", granted_arr[0], granted_arr[1], status_arr[0], status_arr[1]);
 
         gen_close = TRUE;
-        CHECK(pRlA("Sub", NULL, NULL, NULL, sd, NULL, 0x00040000, AuditEventObjectAccess, 0, otl, 2, &gm, FALSE, granted_arr, status_arr, &gen_close), "RlA denied");
+        CHECK(pRlA("Sub", NULL, NULL, NULL, sd, NULL, 0x00040000, AuditEventObjectAccess, 1, otl, 2, &gm, FALSE, granted_arr, status_arr, &gen_close), "RlA denied");
         CHECK(status_arr[0] == ERROR_ACCESS_DENIED && status_arr[1] == ERROR_ACCESS_DENIED && gen_close == FALSE, "RlA denied statuses");
 
         HANDLE hImpTok = NULL;
@@ -251,18 +255,18 @@ int main(void)
 
         /* ByHandle works even after RevertToSelf with explicit impersonation token */
         gen_close = TRUE;
-        CHECK(pRlhW(L"Sub", NULL, hImpTok, L"Obj", L"Name", sd, NULL, 0x00020000, AuditEventObjectAccess, 0, otl, 2, &gm, FALSE, granted_arr, status_arr, &gen_close), "RlhW granted");
+        CHECK(pRlhW(L"Sub", NULL, hImpTok, L"Obj", L"Name", sd, NULL, 0x00020000, AuditEventObjectAccess, 1, otl, 2, &gm, FALSE, granted_arr, status_arr, &gen_close), "RlhW granted");
         CHECK(granted_arr[0] == 0x00020000 && status_arr[0] == 0 && gen_close == FALSE, "RlhW results");
 
         gen_close = TRUE;
-        CHECK(pRlhA("Sub", NULL, hImpTok, "Obj", "Name", sd, NULL, 0x00020000, AuditEventObjectAccess, 0, otl, 2, &gm, FALSE, granted_arr, status_arr, &gen_close), "RlhA granted");
+        CHECK(pRlhA("Sub", NULL, hImpTok, "Obj", "Name", sd, NULL, 0x00020000, AuditEventObjectAccess, 1, otl, 2, &gm, FALSE, granted_arr, status_arr, &gen_close), "RlhA granted");
         CHECK(granted_arr[1] == 0x00020000 && status_arr[1] == 0 && gen_close == FALSE, "RlhA results");
 
-        /* Primary token must fail with ERROR_NO_IMPERSONATION_TOKEN */
+        /* Primary token must fail with ERROR_NO_IMPERSONATION_TOKEN (with AUDIT_ALLOW_NO_PRIVILEGE; flags=0 fails 1314 first per Win11) */
         HANDLE hPrimTok = NULL;
         CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hPrimTok), "OpenProcessToken");
         SetLastError(0);
-        CHECK(!pRlhW(L"Sub", NULL, hPrimTok, NULL, NULL, sd, NULL, 0x00020000, AuditEventObjectAccess, 0, otl, 2, &gm, FALSE, granted_arr, status_arr, &gen_close), "RlhW primary token fails");
+        CHECK(!pRlhW(L"Sub", NULL, hPrimTok, NULL, NULL, sd, NULL, 0x00020000, AuditEventObjectAccess, 1, otl, 2, &gm, FALSE, granted_arr, status_arr, &gen_close), "RlhW primary token fails");
         CHECK(GetLastError() == ERROR_NO_IMPERSONATION_TOKEN, "RlhW primary err=%lu", GetLastError());
         CloseHandle(hPrimTok);
         CloseHandle(hImpTok);

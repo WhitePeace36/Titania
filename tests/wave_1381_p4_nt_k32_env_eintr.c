@@ -1044,7 +1044,8 @@ static void test_item11_label_sec_info(void)
         fn_SamSetSecurityObject pSamS = (fn_SamSetSecurityObject)GetProcAddress(sam, "SamSetSecurityObject");
         if (pSamConn && pSamClose && pSamFree && pSamQ && pSamS) {
             HANDLE sh = NULL;
-            if (pSamConn(NULL, &sh, MAXIMUM_ALLOWED, NULL) == ST_OK && sh) {
+            set_priv(L"SeSecurityPrivilege", TRUE);
+            if (pSamConn(NULL, &sh, MAXIMUM_ALLOWED | ACCESS_SYSTEM_SECURITY, NULL) == ST_OK && sh) {
                 CHECK(pSamS(sh, SACL_SECURITY_INFORMATION, sd_both) == ST_OK, "SamSetSecurityObject(SACL)");
                 CHECK(pSamS(sh, LABEL_SECURITY_INFORMATION, sd_med) == ST_OK, "SamSetSecurityObject(LABEL)");
                 PSECURITY_DESCRIPTOR s_all = NULL, s_lbl = NULL;
@@ -1062,6 +1063,7 @@ static void test_item11_label_sec_info(void)
                 }
                 pSamClose(sh);
             }
+            set_priv(L"SeSecurityPrivilege", FALSE);
         }
     }
 

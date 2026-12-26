@@ -455,7 +455,18 @@ struct lsa_secret_record {
 };
 struct lsa_secret_obj {
     LsaRefPtr<lsa_secret_record> rec;
+    DWORD access = 0;
 };
+static DWORD map_secret_access(DWORD desired)
+{
+    DWORD g = desired & (0x000F0003u | 0x01000000u /* ACCESS_SYSTEM_SECURITY */);
+    if (desired & 0x80000000u) g |= 0x00020002u; /* SECRET_READ */
+    if (desired & 0x40000000u) g |= 0x00020001u; /* SECRET_WRITE */
+    if (desired & 0x20000000u) g |= 0x00020000u; /* SECRET_EXECUTE */
+    if (desired & 0x10000000u) g |= 0x000F0003u; /* SECRET_ALL_ACCESS */
+    if (desired & 0x02000000u) g |= 0x000F0003u; /* MAXIMUM_ALLOWED */
+    return g;
+}
 std::vector<LsaRefPtr<lsa_secret_record>> g_lsa_secret_records;
 static void lsa_secret_destroy(void *p) { delete (lsa_secret_obj *)p; }
 
@@ -2534,7 +2545,16 @@ static WINAPI LONG tt_LsaSetSecret(HANDLE secret_h, LSA_US_ *cur_val, LSA_US_ *o
     }
     tt::ScopedLock lk(lsa_ext_lock);
     auto *so = (lsa_secret_obj *)o->u.custom.data;
-    if (!so->rec) return ST_INVALID_HANDLE_;
+    if (!so->rec) {
+        if (!cv.empty()) explicit_bzero(cv.data(), cv.size());
+        if (!ov.empty()) explicit_bzero(ov.data(), ov.size());
+        return ST_INVALID_HANDLE_;
+    }
+    if (!(so->access & 0x00000001u /* SECRET_SET_VALUE */)) {
+        if (!cv.empty()) explicit_bzero(cv.data(), cv.size());
+        if (!ov.empty()) explicit_bzero(ov.data(), ov.size());
+        return ST_ACCESS_DENIED_;
+    }
     int64_t now = lsa_now_filetime();
     if (has_c) {
         if (!so->rec->cur_val.empty()) explicit_bzero(so->rec->cur_val.data(), so->rec->cur_val.size());
@@ -2574,7 +2594,7 @@ LONG tt_lsa_create_secret_impl(HANDLE pol, void *secret_name, DWORD access, HAND
         rec->name_lower = std::move(nl);
         g_lsa_secret_records.push_back(rec);
     }
-    auto *hobj = new (std::nothrow) lsa_secret_obj{ rec };
+    auto *hobj = new (std::nothrow) lsa_secret_obj{ rec, map_secret_access(access) };
     if (!hobj) {
         tt::ScopedLock lk(lsa_ext_lock);
         for (size_t i = 0; i < g_lsa_secret_records.size(); i++)
@@ -2613,7 +2633,7 @@ LONG tt_lsa_open_secret_impl(HANDLE pol, void *secret_name, DWORD access, HANDLE
         }
     }
     if (!rec) return ST_OBJECT_NAME_NOT_FOUND_;
-    auto *hobj = new (std::nothrow) lsa_secret_obj{ std::move(rec) };
+    auto *hobj = new (std::nothrow) lsa_secret_obj{ std::move(rec), map_secret_access(access) };
     if (!hobj) return ST_NO_MEMORY_;
     HANDLE h = lsa_alloc_custom_handle(LSA_KIND_SECRET, (intptr_t)hobj, lsa_secret_destroy);
     if (!h) { delete hobj; return ST_NO_MEMORY_; }
@@ -2655,6 +2675,7 @@ LONG tt_lsa_query_secret_impl(HANDLE secret_h, void **curr_val, int64_t *curr_ti
         tt::ScopedLock lk(lsa_ext_lock);
         auto *so = (lsa_secret_obj *)o->u.custom.data;
         if (!so->rec) return ST_INVALID_HANDLE_;
+        if (!(so->access & 0x00000002u /* SECRET_QUERY_VALUE */)) return ST_ACCESS_DENIED_;
         has_cur = curr_val && so->rec->has_cur;
         has_old = old_val && so->rec->has_old;
         if (has_cur) cur_v = so->rec->cur_val;
@@ -2690,6 +2711,12 @@ LONG tt_lsa_delete_impl(HANDLE obj_h)
         return ST_INVALID_HANDLE_;
     int kind = o->u.custom.kind;
     void *data = o->u.custom.data;
+    if (kind == LSA_KIND_SECRET) {
+        tt::ScopedLock lk(lsa_ext_lock);
+        auto *so = (lsa_secret_obj *)data;
+        if (!so->rec) return ST_INVALID_HANDLE_;
+        if (!(so->access & 0x00010000u /* DELETE */)) return ST_ACCESS_DENIED_;
+    }
     NTSTATUS cst = tt_handle_close_if_nt(obj_h, o.get());
     if (cst != 0) return (LONG)cst;
     if (kind == LSA_KIND_SECRET) {
@@ -4176,7 +4203,7 @@ bool lsa_handle_sd_get(HANDLE h, std::vector<BYTE> &out, DWORD *granted_out)
         tt::ScopedLock lk(lsa_ext_lock);
         auto *so = (lsa_secret_obj *)o->u.custom.data;
         if (!so->rec) return false;
-        if (granted_out) *granted_out = 0x000F0003u; /* SECRET_ALL_ACCESS */
+        if (granted_out) *granted_out = so->access;
         out = so->rec->sd_blob;
         return true;
     }
@@ -4206,7 +4233,7 @@ bool lsa_handle_sd_set(HANDLE h, const std::vector<BYTE> &sd, DWORD *granted_out
         tt::ScopedLock lk(lsa_ext_lock);
         auto *so = (lsa_secret_obj *)o->u.custom.data;
         if (!so->rec) return false;
-        if (granted_out) *granted_out = 0x000F0003u;
+        if (granted_out) *granted_out = so->access;
         so->rec->sd_blob = sd;
         return true;
     }

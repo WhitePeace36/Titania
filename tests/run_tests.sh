@@ -7015,6 +7015,7 @@ run "test_sib_h15_a_1440 (Hunt-15 P1-P3 Sibling Pack A: SIB-H15-2/3/5/12/13/16)"
 run "test_h15c_ds_1440 (Hunt-15 P2A DirectShow & WMVCore: H15C-6/7/10/11/12/16/20/21)" "TEST_H15C_DS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15c_ds_1440.exe
 run "test_h15c_mf_1440 (Hunt-15 P2A Media Foundation: H15C-1/3/8/10/17/18/19/22/23)" "TEST_H15C_MF_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15c_mf_1440.exe
 run "test_h15h_cry_1440 (Hunt-15 P4B Crypto/Cert/ASN1/WinTrust: H15H-2/4/12/13/14/15/16/18/19/23/24/25)" "TEST_H15H_CRY_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15h_cry_1440.exe
+run "test_h15h_sec_1440 (Hunt-15 P4B security/ETW/WMI/LSA/SAM/WinBio: H15H-1/3/5/7/8/9/10/11/20/21/22/26)" "TEST_H15H_SEC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15h_sec_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
