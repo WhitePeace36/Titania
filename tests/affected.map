@@ -15320,3 +15320,11 @@ src/pdh.cpp                          ^test_h16j_crt_1440\b
 src/dbghelp.cpp                      ^test_h16j_crt_1440\b
 src/spawn.cpp                        ^test_h16j_crt_1440\b
 tests/test_h16j_crt_1440.c           ^test_h16j_crt_1440\b
+src/msvcrt_str.cpp                   ^test_nw_perf_crt_1440\b
+src/crt_locale.cpp                   ^test_nw_perf_crt_1440\b
+src/msvcrt_extra.cpp                 ^test_nw_perf_crt_1440\b
+src/msvcrt_fenv.cpp                  ^test_nw_perf_crt_1440\b
+src/ntdll_crt.cpp                    ^test_nw_perf_crt_1440\b
+src/sync.cpp                         ^test_nw_perf_crt_1440\b
+src/frame_trace.cpp                  ^test_nw_perf_crt_1440\b
+tests/test_nw_perf_crt_1440.c        ^test_nw_perf_crt_1440\b

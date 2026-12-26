@@ -54,33 +54,34 @@ typedef WINAPI LONG (*upcase_mb_fn)(char *, DWORD, DWORD *, const WCHAR *, DWORD
 
 }  // namespace
 
-static CDECL int tt_iswctype(WCHAR c, WORD mask) { return wtype(c) & mask; }
-static CDECL int tt_iswalpha(WCHAR c) { return wtype(c) & (ALPHA | UPPER | LOWER); }
-static CDECL int tt_iswalnum(WCHAR c) { return wtype(c) & (ALPHA | UPPER | LOWER | DIGIT); }
-static CDECL int tt_iswgraph(WCHAR c) { return wtype(c) & (ALPHA | UPPER | LOWER | DIGIT | PUNCT); }
-static CDECL int tt_iswprint(WCHAR c) { return wtype(c) & (ALPHA | UPPER | LOWER | DIGIT | PUNCT | BLANK); }
-static CDECL int tt_iswdigit(WCHAR c) { return wtype(c) & DIGIT; }
-static CDECL int tt_iswlower(WCHAR c) { return wtype(c) & LOWER; }
-static CDECL int tt_iswspace(WCHAR c) { return wtype(c) & SPACE; }
-static CDECL int tt_iswxdigit(WCHAR c) { return wtype(c) & XDIGIT; }
-
-static CDECL int tt_isalnum(int c) { return ctype(c) & (DIGIT | UPPER | LOWER); }
-static CDECL int tt_isalpha(int c) { return ctype(c) & (UPPER | LOWER); }
-static CDECL int tt_iscntrl(int c) { return ctype(c) & CNTRL; }
-static CDECL int tt_isdigit(int c) { return ctype(c) & DIGIT; }
-static CDECL int tt_isgraph(int c) { return ctype(c) & (DIGIT | PUNCT | UPPER | LOWER); }
-static CDECL int tt_islower(int c) { return ctype(c) & LOWER; }
-static CDECL int tt_isprint(int c) { return ctype(c) & (DIGIT | BLANK | PUNCT | UPPER | LOWER); }
-static CDECL int tt_ispunct(int c) { return ctype(c) & PUNCT; }
-static CDECL int tt_isspace(int c) { return ctype(c) & SPACE; }
-static CDECL int tt_isupper(int c) { return ctype(c) & UPPER; }
-static CDECL int tt_isxdigit(int c) { return ctype(c) & XDIGIT; }
-
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
+
+static CDECL TT_NOSP int tt_iswctype(WCHAR c, WORD mask) { TT_LEAF(); return wtype(c) & mask; }
+static CDECL TT_NOSP int tt_iswalpha(WCHAR c) { TT_LEAF(); return wtype(c) & (ALPHA | UPPER | LOWER); }
+static CDECL TT_NOSP int tt_iswalnum(WCHAR c) { TT_LEAF(); return wtype(c) & (ALPHA | UPPER | LOWER | DIGIT); }
+static CDECL TT_NOSP int tt_iswgraph(WCHAR c) { TT_LEAF(); return wtype(c) & (ALPHA | UPPER | LOWER | DIGIT | PUNCT); }
+static CDECL TT_NOSP int tt_iswprint(WCHAR c) { TT_LEAF(); return wtype(c) & (ALPHA | UPPER | LOWER | DIGIT | PUNCT | BLANK); }
+static CDECL TT_NOSP int tt_iswdigit(WCHAR c) { TT_LEAF(); return wtype(c) & DIGIT; }
+static CDECL TT_NOSP int tt_iswlower(WCHAR c) { TT_LEAF(); return wtype(c) & LOWER; }
+static CDECL TT_NOSP int tt_iswspace(WCHAR c) { TT_LEAF(); return wtype(c) & SPACE; }
+static CDECL TT_NOSP int tt_iswxdigit(WCHAR c) { TT_LEAF(); return wtype(c) & XDIGIT; }
+
+static CDECL TT_NOSP int tt_isalnum(int c) { TT_LEAF(); return ctype(c) & (DIGIT | UPPER | LOWER); }
+static CDECL TT_NOSP int tt_isalpha(int c) { TT_LEAF(); return ctype(c) & (UPPER | LOWER); }
+static CDECL TT_NOSP int tt_iscntrl(int c) { TT_LEAF(); return ctype(c) & CNTRL; }
+static CDECL TT_NOSP int tt_isdigit(int c) { TT_LEAF(); return ctype(c) & DIGIT; }
+static CDECL TT_NOSP int tt_isgraph(int c) { TT_LEAF(); return ctype(c) & (DIGIT | PUNCT | UPPER | LOWER); }
+static CDECL TT_NOSP int tt_islower(int c) { TT_LEAF(); return ctype(c) & LOWER; }
+static CDECL TT_NOSP int tt_isprint(int c) { TT_LEAF(); return ctype(c) & (DIGIT | BLANK | PUNCT | UPPER | LOWER); }
+static CDECL TT_NOSP int tt_ispunct(int c) { TT_LEAF(); return ctype(c) & PUNCT; }
+static CDECL TT_NOSP int tt_isspace(int c) { TT_LEAF(); return ctype(c) & SPACE; }
+static CDECL TT_NOSP int tt_isupper(int c) { TT_LEAF(); return ctype(c) & UPPER; }
+static CDECL TT_NOSP int tt_isxdigit(int c) { TT_LEAF(); return ctype(c) & XDIGIT; }
+
 /* only the low byte decides, the rest of the int is kept (tolower(0x141) is 0x161) */
-static CDECL TT_NOSP int tt_tolower(int c) { return (char)c >= 'A' && (char)c <= 'Z' ? c + 32 : c; }
+static CDECL TT_NOSP int tt_tolower(int c) { TT_LEAF(); return (char)c >= 'A' && (char)c <= 'Z' ? c + 32 : c; }
 
 static CDECL __attribute__((noinline, cold)) int toupper_slow_ms(int c)
 {
@@ -106,65 +107,68 @@ static CDECL TT_NOSP int tt_toupper(int c)
     return toupper_slow_ms(c);
 }
 
-static CDECL WCHAR tt_towlower(WCHAR c)
+static CDECL TT_NOSP WCHAR tt_towlower(WCHAR c)
 {
+    TT_LEAF();
     return (c >= 'A' && c <= 'Z') || (c >= 0xc0 && c <= 0xde && c != 0xd7) ? c + 32 : c;
 }
-static CDECL WCHAR tt_towupper(WCHAR c)
+static CDECL TT_NOSP WCHAR tt_towupper(WCHAR c)
 {
     return tt_upcase16_hot(c);   /* RtlUpcaseUnicodeChar's mapping */
 }
 
 static CDECL TT_SCAN_FN int tt__wcsicmp(const WCHAR *a, const WCHAR *b)
 {
-    TT_LEAF();
     return tt_scan_wcsnicmp(a, b, SIZE_MAX);
 }
 static CDECL TT_SCAN_FN int tt__wcsnicmp(const WCHAR *a, const WCHAR *b, size_t n)
 {
-    TT_LEAF();
     return tt_scan_wcsnicmp(a, b, n);
 }
-static CDECL WCHAR *tt__wcslwr(WCHAR *s)
+static CDECL TT_NOSP WCHAR *tt__wcslwr(WCHAR *s)
 {
+    TT_LEAF();
     if (s) for (WCHAR *p = s, c; (c = rd16(p)); p++) if (c >= 'A' && c <= 'Z') wr16(p, c + 32);
     return s;
 }
-static CDECL WCHAR *tt__wcsupr(WCHAR *s)
+static CDECL TT_NOSP WCHAR *tt__wcsupr(WCHAR *s)
 {
+    TT_LEAF();
     if (s) for (WCHAR *p = s, c; (c = rd16(p)); p++) if (c >= 'a' && c <= 'z') wr16(p, c - 32);
     return s;
 }
 /* the _s forms: no terminator within len (0 included) empties the string, EINVAL (22) */
-static CDECL int tt__wcslwr_s(WCHAR *s, size_t len)
+static CDECL TT_NOSP int tt__wcslwr_s(WCHAR *s, size_t len)
 {
+    TT_LEAF();
     if (!s) return 22;
     size_t n = 0;
     while (n < len && rd16(s + n)) n++;
     if (n == len) { wr16(s, 0); return 22; }
-    tt__wcslwr(s);
+    for (WCHAR *p = s, c; (c = rd16(p)); p++) if (c >= 'A' && c <= 'Z') wr16(p, c + 32);
     return 0;
 }
-static CDECL int tt__wcsupr_s(WCHAR *s, size_t len)
+static CDECL TT_NOSP int tt__wcsupr_s(WCHAR *s, size_t len)
 {
+    TT_LEAF();
     if (!s) return 22;
     size_t n = 0;
     while (n < len && rd16(s + n)) n++;
     if (n == len) { wr16(s, 0); return 22; }
-    tt__wcsupr(s);
+    for (WCHAR *p = s, c; (c = rd16(p)); p++) if (c >= 'a' && c <= 'z') wr16(p, c - 32);
     return 0;
 }
 
 /* narrow compares and case mapping: ASCII only, whatever setlocale said (msvcrt's follow the locale) */
 static inline int lower8(unsigned char c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
-static CDECL int tt__memicmp(const void *a, const void *b, size_t n)
+static CDECL TT_NOSP int tt__memicmp(const void *a, const void *b, size_t n)
 {
     const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b;
     for (; n; n--, x++, y++) if (int d = lower8(*x) - lower8(*y)) return d;
     return 0;
 }
 /* the difference on 64-bit, its sign on 32-bit (as Windows' ntdll) */
-static CDECL int tt__strnicmp(const char *a, const char *b, size_t n)
+static CDECL TT_NOSP int tt__strnicmp(const char *a, const char *b, size_t n)
 {
     for (; n; n--, a++, b++) {
         int x = lower8((unsigned char)*a), y = lower8((unsigned char)*b);
@@ -173,15 +177,17 @@ static CDECL int tt__strnicmp(const char *a, const char *b, size_t n)
     }
     return 0;
 }
-static CDECL int tt__stricmp(const char *a, const char *b) { return tt__strnicmp(a, b, (size_t)-1); }
-static CDECL int tt__strcmpi(const char *a, const char *b) { return tt__strnicmp(a, b, (size_t)-1); }
-static CDECL char *tt__strlwr(char *s)
+static CDECL TT_NOSP int tt__stricmp(const char *a, const char *b) { TT_LEAF(); return tt__strnicmp(a, b, (size_t)-1); }
+static CDECL TT_NOSP int tt__strcmpi(const char *a, const char *b) { TT_LEAF(); return tt__strnicmp(a, b, (size_t)-1); }
+static CDECL TT_NOSP char *tt__strlwr(char *s)
 {
+    TT_LEAF();
     for (char *p = s; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32;
     return s;
 }
-static CDECL char *tt__strupr(char *s)
+static CDECL TT_NOSP char *tt__strupr(char *s)
 {
+    TT_LEAF();
     for (char *p = s; *p; p++) if (*p >= 'a' && *p <= 'z') *p -= 32;
     return s;
 }
@@ -216,20 +222,24 @@ static int nt_strnset_s(C *s, size_t size, C c, size_t n)
     return 22;
 }
 
-static CDECL int tt__strnset_s(char *s, size_t size, int c, size_t n)
+static CDECL TT_NOSP int tt__strnset_s(char *s, size_t size, int c, size_t n)
 {
+    TT_LEAF();
     return nt_strnset_s<char>(s, size, (char)c, n);
 }
-static CDECL int tt__strset_s(char *s, size_t size, int c)
+static CDECL TT_NOSP int tt__strset_s(char *s, size_t size, int c)
 {
+    TT_LEAF();
     return nt_strnset_s<char>(s, size, (char)c, (size_t)-1);
 }
-static CDECL int tt__wcsnset_s(WCHAR *s, size_t size, WCHAR c, size_t n)
+static CDECL TT_NOSP int tt__wcsnset_s(WCHAR *s, size_t size, WCHAR c, size_t n)
 {
+    TT_LEAF();
     return nt_strnset_s<WCHAR>(s, size, c, n);
 }
-static CDECL int tt__wcsset_s(WCHAR *s, size_t size, WCHAR c)
+static CDECL TT_NOSP int tt__wcsset_s(WCHAR *s, size_t size, WCHAR c)
 {
+    TT_LEAF();
     return nt_strnset_s<WCHAR>(s, size, c, (size_t)-1);
 }
 

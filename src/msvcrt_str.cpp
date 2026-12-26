@@ -49,17 +49,13 @@ static __attribute__((noinline, cold)) CDECL int strnicmp_map_ms(const char *a, 
     }
     return 0;
 }
-template <bool U> static __attribute__((noinline, cold)) CDECL int strnicmp_loc_ms(const char *a, const char *b, size_t n, void *l)
-{
-    return strnicmp_map_ms(a, b, n, crt_case_of(l, false, U));
-}
 static inline int ascii_stricmp(const char *a, const char *b)
 {
+    const unsigned char *m = crt_lower_ascii;
     for (;; a++, b++) {
         unsigned char x = (unsigned char)*a, y = (unsigned char)*b;
         if (x != y) {
-            if ((unsigned)(x - 'A') < 26u) x = (unsigned char)(x + 32);
-            if ((unsigned)(y - 'A') < 26u) y = (unsigned char)(y + 32);
+            x = m[x]; y = m[y];
             if (x != y) return TT_64 ? (int)x - (int)y : (x < y ? -1 : 1);
         }
         if (!x) return 0;
@@ -67,35 +63,65 @@ static inline int ascii_stricmp(const char *a, const char *b)
 }
 static inline int ascii_strnicmp(const char *a, const char *b, size_t n)
 {
+    const unsigned char *m = crt_lower_ascii;
     for (size_t i = 0; i < n; i++) {
         unsigned char x = (unsigned char)a[i], y = (unsigned char)b[i];
         if (x != y) {
-            if ((unsigned)(x - 'A') < 26u) x = (unsigned char)(x + 32);
-            if ((unsigned)(y - 'A') < 26u) y = (unsigned char)(y + 32);
+            x = m[x]; y = m[y];
             if (x != y) return TT_64 ? (int)x - (int)y : (x < y ? -1 : 1);
         }
         if (!x) return 0;
     }
     return 0;
 }
-template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL TT_NOSP int tt__stricmp_l(const char *a, const char *b, void *l)
+template <crt_dll D, bool U> static __attribute__((noinline, cold)) CDECL int stricmp_slow_ms(const char *a, const char *b, void *l)
 {
-    if (__builtin_expect(!a || !b, 0)) return stricmp_null<D>();
-    if (__builtin_expect(l != nullptr, 0)) return strnicmp_loc_ms<U>(a, b, (size_t)-1, l);
-    const unsigned char *m = crt_lower_cur<U>();
-    if (__builtin_expect(m != crt_lower_ascii, 0)) return strnicmp_map_ms(a, b, (size_t)-1, m);
-    return ascii_stricmp(a, b);
+    if (!a || !b) { crt_refuse<D>(EINVAL); return NLSCMPERROR; }
+    const unsigned char *m = l ? crt_case_of(l, false, U) : crt_lower_cur<U>();
+    if (m == crt_lower_ascii) return ascii_stricmp(a, b);
+    return strnicmp_map_ms(a, b, (size_t)-1, m);
 }
-template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL TT_NOSP int tt__strnicmp_l(const char *a, const char *b, size_t n, void *l)
+template <crt_dll D, bool U> static __attribute__((noinline, cold)) CDECL int strnicmp_slow_ms(const char *a, const char *b, size_t n, void *l)
 {
-    if (__builtin_expect(!a || !b || n > (size_t)INT_MAX, 0)) return stricmp_null<D>();
-    if (__builtin_expect(l != nullptr, 0)) return strnicmp_loc_ms<U>(a, b, n, l);
-    const unsigned char *m = crt_lower_cur<U>();
-    if (__builtin_expect(m != crt_lower_ascii, 0)) return strnicmp_map_ms(a, b, n, m);
-    return ascii_strnicmp(a, b, n);
+    if (!a || !b || n > (size_t)INT_MAX) { crt_refuse<D>(EINVAL); return NLSCMPERROR; }
+    const unsigned char *m = l ? crt_case_of(l, false, U) : crt_lower_cur<U>();
+    if (m == crt_lower_ascii) return ascii_strnicmp(a, b, n);
+    return strnicmp_map_ms(a, b, n, m);
 }
-template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL TT_NOSP int tt__stricmp(const char *a, const char *b) { return tt__stricmp_l<D, U>(a, b, NULL); }
-template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL TT_NOSP int tt__strnicmp(const char *a, const char *b, size_t n) { return tt__strnicmp_l<D, U>(a, b, n, NULL); }
+template <crt_dll D, bool U> static __attribute__((always_inline)) inline int stricmp_body(const char *a, const char *b, void *l)
+{
+    const unsigned char *m = __atomic_load_n(&crt_lower_fast[U ? 1 : 0], __ATOMIC_RELAXED);
+    if (__builtin_expect(!a || !b || l != nullptr || m != crt_lower_ascii, 0))
+        return stricmp_slow_ms<D, U>(a, b, l);
+    for (;; a++, b++) {
+        unsigned char x = (unsigned char)*a, y = (unsigned char)*b;
+        if (x != y) {
+            x = m[x]; y = m[y];
+            if (x != y) return TT_64 ? (int)x - (int)y : (x < y ? -1 : 1);
+        }
+        if (!x) return 0;
+    }
+}
+template <crt_dll D, bool U> static __attribute__((always_inline)) inline int strnicmp_body(const char *a, const char *b, size_t n, void *l)
+{
+    const unsigned char *m = __atomic_load_n(&crt_lower_fast[U ? 1 : 0], __ATOMIC_RELAXED);
+    if (__builtin_expect(!a || !b || n > (size_t)INT_MAX || l != nullptr || m != crt_lower_ascii, 0))
+        return strnicmp_slow_ms<D, U>(a, b, n, l);
+    uintptr_t pa = (uintptr_t)a, diff = (uintptr_t)b - pa, end = pa + n;
+    for (; pa != end; pa++) {
+        unsigned char x = *(const unsigned char *)pa, y = *(const unsigned char *)(pa + diff);
+        if (x != y) {
+            x = m[x]; y = m[y];
+            if (x != y) return TT_64 ? (int)x - (int)y : (x < y ? -1 : 1);
+        }
+        if (!x) return 0;
+    }
+    return 0;
+}
+template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL TT_NOSP int tt__stricmp_l(const char *a, const char *b, void *l) { return stricmp_body<D, U>(a, b, l); }
+template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL TT_NOSP int tt__strnicmp_l(const char *a, const char *b, size_t n, void *l) { return strnicmp_body<D, U>(a, b, n, l); }
+template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL TT_NOSP int tt__stricmp(const char *a, const char *b) { return stricmp_body<D, U>(a, b, nullptr); }
+template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL TT_NOSP int tt__strnicmp(const char *a, const char *b, size_t n) { return strnicmp_body<D, U>(a, b, n, nullptr); }
 /* long blocks go to glibc through functions of their own: only those save xmm6-15 */
 TT_BLOCK_LONG void crt_memmove_large_ms(void *d, const void *s, size_t n) { memmove(d, s, n); }
 TT_BLOCK_LONG void crt_memset_large_ms(void *d, int c, size_t n) { memset(d, c, n); }
@@ -298,28 +324,43 @@ int tt_crt::crt_case_compat(void *loc, const unsigned char *map, int c, bool upp
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
-template <bool U> static CDECL __attribute__((noinline, cold)) int crt_case_compat_slow_ms(const unsigned char *map, int c, bool upper)
+template <bool U, bool Upper> static CDECL __attribute__((noinline, cold)) int crt_case_cur_slow_ms(int c)
 {
-    return crt_case_compat(nullptr, map, c, upper, U);
+    const unsigned char *map = Upper ? crt_upper_cur<U>() : crt_lower_cur<U>();
+    return crt_case_compat(nullptr, map, c, Upper, U);
 }
 template <bool U> static CDECL TT_NOSP int tolower_(int c)
 {
-    const unsigned char *map = crt_lower_cur<U>();
-    if (__builtin_expect((unsigned)c < 256u, 1)) return map[c];
-    return crt_case_compat_slow_ms<U>(map, c, false);
+    const unsigned char *map = __atomic_load_n(&crt_lower_fast[U ? 1 : 0], __ATOMIC_RELAXED);
+    if (__builtin_expect(map != nullptr && (unsigned)c < 256u, 1)) return map[c];
+    return crt_case_cur_slow_ms<U, false>(c);
 }
 template <bool U> static CDECL TT_NOSP int toupper_(int c)
 {
-    const unsigned char *map = crt_upper_cur<U>();
-    if (__builtin_expect((unsigned)c < 256u, 1)) return map[c];
-    return crt_case_compat_slow_ms<U>(map, c, true);
+    const unsigned char *map = __atomic_load_n(&crt_upper_fast[U ? 1 : 0], __ATOMIC_RELAXED);
+    if (__builtin_expect(map != nullptr && (unsigned)c < 256u, 1)) return map[c];
+    return crt_case_cur_slow_ms<U, true>(c);
 }
-static CDECL int tt__tolower(int c) { return c - 'A' + 'a'; }
-static CDECL int tt__toupper(int c) { return c - 'a' + 'A'; }
+static CDECL TT_NOSP int tt__tolower(int c) { TT_LEAF(); return c - 'A' + 'a'; }
+static CDECL TT_NOSP int tt__toupper(int c) { TT_LEAF(); return c - 'a' + 'A'; }
 /* The classes come from LC_CTYPE's table (isalpha(0xE4) is true under German_Germany.1252), behind the window
    check of crt_ctype: c is the program's. Masks: _UPPER 1 _LOWER 2 _DIGIT 4 _SPACE 8 _PUNCT 0x10 _CONTROL 0x20
    _BLANK 0x40 _HEX 0x80 _ALPHA 0x100. */
-template <bool U = false> static inline int ct(int c, int m) { return crt_ctype(crt_pctype_cur<U>(), c, m); }
+template <bool U> static CDECL __attribute__((noinline, cold)) int ctype_slow_ms(int c, int m)
+{
+    return crt_ctype(crt_pctype_cur<U>(), c, m);
+}
+template <bool U> static CDECL __attribute__((noinline, cold)) int ctype_l_slow_ms(int c, void *loc, int m)
+{
+    const unsigned short *tab = loc ? crt_pctype_of(loc, U) : crt_pctype_cur<U>();
+    return crt_ctype(tab, c, m);
+}
+template <bool U = false> static inline __attribute__((always_inline)) int ct(int c, int m)
+{
+    const unsigned short *tab = __atomic_load_n(&crt_pctype_fast[U ? 1 : 0], __ATOMIC_RELAXED);
+    if (__builtin_expect(tab != nullptr, 1)) return crt_ctype(tab, c, m);
+    return ctype_slow_ms<U>(c, m);
+}
 template <bool U> static CDECL TT_NOSP int isalpha_(int c) { return ct<U>(c, 0x103); }
 template <bool U> static CDECL TT_NOSP int isdigit_(int c) { return ct<U>(c, 4); }
 template <bool U> static CDECL TT_NOSP int isalnum_(int c) { return ct<U>(c, 0x107); }
@@ -327,32 +368,32 @@ template <bool U> static CDECL TT_NOSP int isspace_(int c) { return ct<U>(c, 8);
 template <bool U> static CDECL TT_NOSP int isupper_(int c) { return ct<U>(c, 1); }
 template <bool U> static CDECL TT_NOSP int islower_(int c) { return ct<U>(c, 2); }
 template <bool U> static CDECL TT_NOSP int isxdigit_(int c) { return ct<U>(c, 0x80); }
-CDECL int tt_crt::tt_isalpha(int c) { return ct<false>(c, 0x103); }
-CDECL int tt_crt::tt_isdigit(int c) { return ct<false>(c, 4); }
-CDECL int tt_crt::tt_isalnum(int c) { return ct<false>(c, 0x107); }
-CDECL int tt_crt::tt_isspace(int c) { return ct<false>(c, 8); }
-CDECL int tt_crt::tt_isupper(int c) { return ct<false>(c, 1); }
-CDECL int tt_crt::tt_islower(int c) { return ct<false>(c, 2); }
-CDECL int tt_crt::tt_isxdigit(int c) { return ct<false>(c, 0x80); }
-template <bool U> static CDECL __attribute__((noinline, cold)) const unsigned short *crt_pctype_loc_str_ms(void *loc) { return crt_pctype_of(loc, U); }
+CDECL TT_NOSP int tt_crt::tt_isalpha(int c) { return ct<false>(c, 0x103); }
+CDECL TT_NOSP int tt_crt::tt_isdigit(int c) { return ct<false>(c, 4); }
+CDECL TT_NOSP int tt_crt::tt_isalnum(int c) { return ct<false>(c, 0x107); }
+CDECL TT_NOSP int tt_crt::tt_isspace(int c) { return ct<false>(c, 8); }
+CDECL TT_NOSP int tt_crt::tt_isupper(int c) { return ct<false>(c, 1); }
+CDECL TT_NOSP int tt_crt::tt_islower(int c) { return ct<false>(c, 2); }
+CDECL TT_NOSP int tt_crt::tt_isxdigit(int c) { return ct<false>(c, 0x80); }
 template <bool U> static inline __attribute__((always_inline)) int ct_l(int c, void *loc, int m)
 {
-    const unsigned short *tab = __builtin_expect(!loc, 1) ? crt_pctype_cur<U>() : crt_pctype_loc_str_ms<U>(loc);
-    return crt_ctype(tab, c, m);
+    const unsigned short *tab = __atomic_load_n(&crt_pctype_fast[U ? 1 : 0], __ATOMIC_RELAXED);
+    if (__builtin_expect(!loc && tab != nullptr, 1)) return crt_ctype(tab, c, m);
+    return ctype_l_slow_ms<U>(c, loc, m);
 }
 template <bool U> static CDECL TT_NOSP int ispunct_(int c) { return ct<U>(c, 0x10); }
 template <bool U> static CDECL TT_NOSP int ispunct_l_(int c, void *loc) { return ct_l<U>(c, loc, 0x10); }
 template <bool U> static CDECL TT_NOSP int isprint_(int c) { return ct<U>(c, 0x157); }
 template <bool U> static CDECL TT_NOSP int isgraph_(int c) { return ct<U>(c, 0x117); }
 template <bool U> static CDECL TT_NOSP int iscntrl_(int c) { return ct<U>(c, 0x20); }
-CDECL int tt_crt::tt_isprint(int c) { return ct<false>(c, 0x157); }
-CDECL int tt_crt::tt_isgraph(int c) { return ct<false>(c, 0x117); }
-CDECL int tt_crt::tt_iscntrl(int c) { return ct<false>(c, 0x20); }
+CDECL TT_NOSP int tt_crt::tt_isprint(int c) { return ct<false>(c, 0x157); }
+CDECL TT_NOSP int tt_crt::tt_isgraph(int c) { return ct<false>(c, 0x117); }
+CDECL TT_NOSP int tt_crt::tt_iscntrl(int c) { return ct<false>(c, 0x20); }
 template <bool U> static CDECL TT_NOSP int isblank_(int c) { return c == '\t' ? 0x40 : ct<U>(c, 0x40); }   /* the tab is no _BLANK in the "C" table */
 template <bool U> static CDECL TT_NOSP int isblank_l_(int c, void *loc) { return ct_l<U>(c, loc, 0x40); }   /* not the tab (Wine's ucrtbase misc test) */
 static CDECL int tt_iswalpha(WCHAR c);
-static CDECL int tt___iswcsym(WCHAR c) { return tt_iswalnum(c) || c == '_'; }
-static CDECL int tt___iswcsymf(WCHAR c) { return tt_iswalpha(c) || c == '_'; }
+static CDECL TT_NOSP int tt___iswcsym(WCHAR c);
+static CDECL TT_NOSP int tt___iswcsymf(WCHAR c);
 static CDECL unsigned short tt_wctrans(const char *prop)
 {
     if (!prop) return 0;
@@ -399,24 +440,24 @@ __attribute__((constructor)) static void wctype_init(void)
     }
 }
 WORD *tt_crt::pwctype_ptr = wctype_tab + 1;
-static CDECL WORD **tt___p__pctype(void) { return &ctype_ptr; }
-static CDECL WORD **tt___p__pwctype(void) { return &pwctype_ptr; }
-static CDECL const WORD *tt___pwctype_func(void) { return pwctype_ptr; }
+static CDECL TT_NOSP WORD **tt___p__pctype(void) { TT_LEAF(); return &ctype_ptr; }
+static CDECL TT_NOSP WORD **tt___p__pwctype(void) { TT_LEAF(); return &pwctype_ptr; }
+static CDECL TT_NOSP const WORD *tt___pwctype_func(void) { TT_LEAF(); return pwctype_ptr; }
 const WORD *tt_crt_pctype(void) { return ctype_tab + 1; }
 
 /* numbers: LLP64 semantics (long = 32-bit); the parsers are below (wparse_int) */
 template <class T> static inline __attribute__((always_inline)) T ato_wrap(const char *s);
-static CDECL int tt_abs(int x) { return abs(x); }
-static CDECL LONG tt_labs(LONG x) { return x < 0 ? -x : x; }
-static CDECL long long tt_llabs(long long x) { return llabs(x); }
-static CDECL int64_t tt__abs64(int64_t x) { return x < 0 ? -x : x; }
+static CDECL TT_NOSP int tt_abs(int x) { TT_LEAF(); return abs(x); }
+static CDECL TT_NOSP LONG tt_labs(LONG x) { TT_LEAF(); return x < 0 ? -x : x; }
+static CDECL TT_NOSP long long tt_llabs(long long x) { TT_LEAF(); return llabs(x); }
+static CDECL TT_NOSP int64_t tt__abs64(int64_t x) { TT_LEAF(); return x < 0 ? -x : x; }
 typedef struct { int q, r; } div_t32;
-static CDECL uint64_t tt_div(int a, int b) { div_t32 d = { a / b, a % b }; uint64_t r; memcpy(&r, &d, 8); return r; }
-static CDECL uint64_t tt_ldiv(LONG a, LONG b) { return tt_div(a, b); }
+static CDECL TT_NOSP uint64_t tt_div(int a, int b) { TT_LEAF(); div_t32 d = { a / b, a % b }; uint64_t r; memcpy(&r, &d, 8); return r; }
+static CDECL TT_NOSP uint64_t tt_ldiv(LONG a, LONG b) { TT_LEAF(); return tt_div(a, b); }
 
 static __thread uint32_t rand_state = 1;   /* per thread, as the CRT's _holdrand: each thread's sequence starts at seed 1 */
-static CDECL void tt_srand(unsigned s) { rand_state = s; }
-static CDECL int tt_rand(void) { rand_state = rand_state * 214013 + 2531011; return (rand_state >> 16) & 0x7FFF; }
+static CDECL TT_NOSP void tt_srand(unsigned s) { TT_LEAF(); rand_state = s; }
+static CDECL TT_NOSP int tt_rand(void) { TT_LEAF(); rand_state = rand_state * 214013 + 2531011; return (rand_state >> 16) & 0x7FFF; }
 template <crt_dll D> static CDECL int tt_rand_s(unsigned *v)
 {
     if (!v) { return crt_refuse<D>(EINVAL); }
@@ -1042,12 +1083,24 @@ static CDECL TT_SCAN_FN int tt_wcsncmp(const WCHAR *a, const WCHAR *b, size_t n)
     return (x > y) - (x < y);
 }
 /* _wcsicmp/_wcsnicmp: the "C" locale's case rule, A-Z */
-template <crt_dll D> static CDECL TT_SCAN_FN int wcsicmp_(const WCHAR *a, const WCHAR *b)
+CDECL __attribute__((noinline)) TT_SCAN_FN int tt_crt::tt__wcsicmp(const WCHAR *a, const WCHAR *b) { return tt_scan_wcsnicmp(a, b, SIZE_MAX); }
+template <crt_dll D> static CDECL __attribute__((noinline, cold)) int wcsicmp_slow_ms(const WCHAR *a, const WCHAR *b)
 {
-    if (__builtin_expect(!a || !b, 0)) return stricmp_null<D>();
-    return tt_scan_wcsnicmp(a, b, SIZE_MAX);
+    if (!a || !b) return stricmp_null<D>();
+    return tt_crt::tt__wcsicmp(a, b);
 }
-CDECL TT_SCAN_FN int tt_crt::tt__wcsicmp(const WCHAR *a, const WCHAR *b) { return tt_scan_wcsnicmp(a, b, SIZE_MAX); }
+template <crt_dll D> static CDECL TT_NOSP int wcsicmp_(const WCHAR *a, const WCHAR *b)
+{
+    if (__builtin_expect(a && b, 1)) {
+        unsigned x = rd16(a), y = rd16(b);
+        if (x != y) {
+            if (x - 'A' < 26u) x += 32;
+            if (y - 'A' < 26u) y += 32;
+            if (x != y) return (int)x - (int)y;
+        } else if (!x) return 0;
+    }
+    return wcsicmp_slow_ms<D>(a, b);
+}
 CDECL TT_SCAN_FN int tt_crt::tt__wcsnicmp(const WCHAR *a, const WCHAR *b, size_t n)
 {
     if (!n) return 0;
@@ -1088,9 +1141,9 @@ static CDECL TT_SCAN_FN WCHAR *tt_wcsstr(const WCHAR *s, const WCHAR *n)
         if (!rd16(n + i)) return (WCHAR *)s;
     }
 }
-static CDECL WCHAR *tt_wcspbrk(const WCHAR *s, const WCHAR *a) { for (; rd16(s); s++) for (const WCHAR *p = a; rd16(p); p++) if (rd16(s) == rd16(p)) return (WCHAR *)s; return NULL; }
-static CDECL size_t tt_wcsspn(const WCHAR *s, const WCHAR *a) { size_t n = 0; for (; rd16(s + n); n++) { const WCHAR *p = a; while (rd16(p) && rd16(p) != rd16(s + n)) p++; if (!rd16(p)) break; } return n; }
-static CDECL size_t tt_wcscspn(const WCHAR *s, const WCHAR *a) { size_t n = 0; for (; rd16(s + n); n++) for (const WCHAR *p = a; rd16(p); p++) if (rd16(p) == rd16(s + n)) return n; return n; }
+static CDECL TT_NOSP WCHAR *tt_wcspbrk(const WCHAR *s, const WCHAR *a) { TT_LEAF(); for (; rd16(s); s++) for (const WCHAR *p = a; rd16(p); p++) if (rd16(s) == rd16(p)) return (WCHAR *)s; return NULL; }
+static CDECL TT_NOSP size_t tt_wcsspn(const WCHAR *s, const WCHAR *a) { TT_LEAF(); size_t n = 0; for (; rd16(s + n); n++) { const WCHAR *p = a; while (rd16(p) && rd16(p) != rd16(s + n)) p++; if (!rd16(p)) break; } return n; }
+static CDECL TT_NOSP size_t tt_wcscspn(const WCHAR *s, const WCHAR *a) { TT_LEAF(); size_t n = 0; for (; rd16(s + n); n++) for (const WCHAR *p = a; rd16(p); p++) if (rd16(p) == rd16(s + n)) return n; return n; }
 /* _wcsdup(NULL) is NULL, errno untouched (bug: it read through the null pointer) */
 static CDECL WCHAR *tt__wcsdup(const WCHAR *s) { if (!s) return NULL; size_t l = tt_wcslen_impl(s); WCHAR *d = (WCHAR *)tt_heap_alloc((l + 1) * 2, false); if (d) tt_copy_measured(d, s, l); return d; }
 static __thread WCHAR *wcstok_tls;
@@ -1111,7 +1164,7 @@ static CDECL WCHAR *ucrt_wcstok(WCHAR *s, const WCHAR *d, WCHAR **ctx) { return 
 template <crt_dll D> static CDECL WCHAR *tt_wcstok_s(WCHAR *s, const WCHAR *d, WCHAR **ctx) { if (TOK_INVALID(s, d, ctx)) { crt_refuse<D>(); return NULL; } return wcstok_impl(s, d, ctx); }
 static CDECL __attribute__((no_stack_protector, no_icf)) WCHAR *tt_wmemcpy(WCHAR *d, const WCHAR *s, size_t n) { crt_move(d, s, n * 2); return d; }
 static CDECL __attribute__((no_stack_protector, no_icf)) WCHAR *tt_wmemmove(WCHAR *d, const WCHAR *s, size_t n) { crt_move(d, s, n * 2); return d; }
-static CDECL WCHAR *tt_wmemset(WCHAR *d, WCHAR c, size_t n) { for (size_t i = 0; i < n; i++) wr16(d + i, c); return d; }
+static CDECL TT_NOSP WCHAR *tt_wmemset(WCHAR *d, WCHAR c, size_t n) { TT_LEAF(); for (size_t i = 0; i < n; i++) wr16(d + i, c); return d; }
 static CDECL TT_SCAN_FN int tt_wmemcmp(const WCHAR *a, const WCHAR *b, size_t n)
 {
     TT_LEAF();
@@ -1144,28 +1197,39 @@ static WORD wide_cache[65536];
     __atomic_store_n(&wide_cache[c], (WORD)(t | 0x8000), __ATOMIC_RELAXED);
     return t & 0x1ff;
 }
-static inline WORD wide_mask(WCHAR c) {
-    if (c < 0x80) return ctype_tab[c + 1];
+[[gnu::noinline, gnu::cold]] static CDECL int wide_ct_slow(WCHAR c, WORD m) { return wide_mask_slow(c) & m; }
+[[gnu::noinline, gnu::cold]] static CDECL int wide_ct_bool_slow(WCHAR c, WORD m) { return (wide_mask_slow(c) & m) != 0; }
+static inline __attribute__((always_inline)) int wide_ct(WCHAR c, WORD m) {
+    if (__builtin_expect(c < 0x80, 1)) return ctype_tab[c + 1] & m;
     WORD v = __atomic_load_n(&wide_cache[c], __ATOMIC_RELAXED);
-    return __builtin_expect(v != 0, 1) ? v & 0x1ff : wide_mask_slow(c);
+    if (__builtin_expect(v != 0, 1)) return (v & 0x1ff) & m;
+    return wide_ct_slow(c, m);
 }
-static CDECL int tt_iswspace(WCHAR c) { return wide_mask(c) & 0x8; }
-static CDECL int tt_iswdigit(WCHAR c) { return wide_mask(c) & 0x4; }
-static CDECL int tt_iswalpha(WCHAR c) { return wide_mask(c) & 0x103; }
-CDECL int tt_crt::tt_iswalnum(WCHAR c) { return wide_mask(c) & 0x107; }
-static CDECL int tt_iswupper(WCHAR c) { return wide_mask(c) & 0x1; }
-static CDECL int tt_iswlower(WCHAR c) { return wide_mask(c) & 0x2; }
-static CDECL int tt_iswxdigit(WCHAR c) { return wide_mask(c) & 0x80; }
-static CDECL int tt_iswpunct(WCHAR c) { return wide_mask(c) & 0x10; }
-static CDECL int tt_iswprint(WCHAR c) { return c == ' ' || (wide_mask(c) & 0x117); }
-CDECL int tt_crt::tt_iswgraph(WCHAR c) { return wide_mask(c) & 0x117; }
-static CDECL int tt_iswcntrl(WCHAR c) { return wide_mask(c) & 0x20; }
-static CDECL int tt_iswblank(WCHAR c) { return c == '\t' || (wide_mask(c) & 0x40); }
-static CDECL int tt__iswblank_l(WCHAR c, void *) { return tt_iswblank(c); }
-static CDECL int tt_iswascii(WCHAR c) { return c < 0x80; }
-static CDECL int tt___isascii(int c) { return (unsigned)c < 0x80; }
-CDECL int tt_crt::tt_iswctype(WCHAR c, WORD m) { return wide_mask(c) & m; }
-static CDECL int tt_is_wctype(WCHAR c, WORD m) { return wide_mask(c) & m; }
+static inline __attribute__((always_inline)) int wide_ct_bool(WCHAR c, WORD m) {
+    if (__builtin_expect(c < 0x80, 1)) return (ctype_tab[c + 1] & m) != 0;
+    WORD v = __atomic_load_n(&wide_cache[c], __ATOMIC_RELAXED);
+    if (__builtin_expect(v != 0, 1)) return ((v & 0x1ff) & m) != 0;
+    return wide_ct_bool_slow(c, m);
+}
+static CDECL TT_NOSP int tt_iswspace(WCHAR c) { return wide_ct(c, 0x8); }
+static CDECL TT_NOSP int tt_iswdigit(WCHAR c) { return wide_ct(c, 0x4); }
+static CDECL TT_NOSP int tt_iswalpha(WCHAR c) { return wide_ct(c, 0x103); }
+CDECL TT_NOSP int tt_crt::tt_iswalnum(WCHAR c) { return wide_ct(c, 0x107); }
+static CDECL TT_NOSP int tt_iswupper(WCHAR c) { return wide_ct(c, 0x1); }
+static CDECL TT_NOSP int tt_iswlower(WCHAR c) { return wide_ct(c, 0x2); }
+static CDECL TT_NOSP int tt_iswxdigit(WCHAR c) { return wide_ct(c, 0x80); }
+static CDECL TT_NOSP int tt_iswpunct(WCHAR c) { return wide_ct(c, 0x10); }
+static CDECL TT_NOSP int tt_iswprint(WCHAR c) { return c == ' ' ? 1 : wide_ct_bool(c, 0x117); }
+CDECL TT_NOSP int tt_crt::tt_iswgraph(WCHAR c) { return wide_ct(c, 0x117); }
+static CDECL TT_NOSP int tt_iswcntrl(WCHAR c) { return wide_ct(c, 0x20); }
+static CDECL TT_NOSP int tt_iswblank(WCHAR c) { return c == '\t' ? 1 : wide_ct_bool(c, 0x40); }
+static CDECL TT_NOSP int tt__iswblank_l(WCHAR c, void *) { return c == '\t' ? 1 : wide_ct_bool(c, 0x40); }
+static CDECL TT_NOSP int tt___iswcsym(WCHAR c) { return c == '_' ? 1 : wide_ct_bool(c, 0x107); }
+static CDECL TT_NOSP int tt___iswcsymf(WCHAR c) { return c == '_' ? 1 : wide_ct_bool(c, 0x103); }
+static CDECL TT_NOSP int tt_iswascii(WCHAR c) { TT_LEAF(); return c < 0x80; }
+static CDECL TT_NOSP int tt___isascii(int c) { TT_LEAF(); return (unsigned)c < 0x80; }
+CDECL TT_NOSP int tt_crt::tt_iswctype(WCHAR c, WORD m) { return wide_ct(c, m); }
+static CDECL TT_NOSP int tt_is_wctype(WCHAR c, WORD m) { return wide_ct(c, m); }
 /* wctype() names -> masks, as in the UCRT (_ALPHA includes _UPPER|_LOWER) */
 static CDECL WORD tt_wctype(const char *name) {
     static const struct { const char *n; WORD m; } tab[] = {

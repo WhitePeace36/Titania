@@ -1601,6 +1601,7 @@ void tt_frame_thread_exit(void)
 }
 __attribute__((noinline, cold)) void tt_frame_zero_sleep(void)
 {
+    if (!__atomic_load_n(&late_active, __ATOMIC_RELAXED)) return;
     const uint32_t id = tid();
     for (sampled &s : samples) if (__atomic_load_n(&s.tid, __ATOMIC_RELAXED) == id) __atomic_fetch_add(&s.zero_sleeps, 1, __ATOMIC_RELAXED);
 }

@@ -14,6 +14,7 @@
 #include "crt_x87.h"
 #include "util/decimal_digits.h"
 #include "util/keep_errno.h"
+#include "util/leaf.h"
 #include "nls.h"
 #include "codepage.h"
 #include <string>
@@ -210,6 +211,40 @@ crt_lc_time_data *time_block(const std::vector<std::string> &u8strs, void *(*all
     d->ww_caltype = 1; d->refcount = 1;
     return d;
 }
+struct AsciiCaseMap {
+    unsigned char data[128 + 256];
+    constexpr AsciiCaseMap(bool upper) : data{} {
+        for (int c = 0; c < 256; c++) {
+            unsigned char v = (unsigned char)(upper ? (c >= 'a' && c <= 'z' ? c - 32 : c)
+                                                    : (c >= 'A' && c <= 'Z' ? c + 32 : c));
+            data[128 + c] = v;
+            if (c >= 0x80) data[128 + c - 256] = v;
+        }
+    }
+};
+static constexpr AsciiCaseMap g_ascii_lower_map(false);
+static constexpr AsciiCaseMap g_ascii_upper_map(true);
+
+struct CLocalePctype {
+    unsigned short data[128 + 256];
+    constexpr CLocalePctype() : data{} {
+        for (int c = 0; c < 256; c++) {
+            unsigned short r = 0;
+            if (c >= 'A' && c <= 'Z') r |= 1 | 0x100;
+            if (c >= 'a' && c <= 'z') r |= 2 | 0x100;
+            if (c >= '0' && c <= '9') r |= 4;
+            if ((c >= 0x09 && c <= 0x0d) || c == ' ') r |= 8;
+            if ((c >= 0x21 && c <= 0x2f) || (c >= 0x3a && c <= 0x40) ||
+                (c >= 0x5b && c <= 0x60) || (c >= 0x7b && c <= 0x7e)) r |= 0x10;
+            if ((c >= 0x00 && c <= 0x1f) || c == 0x7f) r |= 0x20;
+            if (c == ' ') r |= 0x40;
+            if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')) r |= 0x80;
+            data[128 + c] = r;
+        }
+    }
+};
+static constexpr CLocalePctype g_c_pctype_map{};
+
 /* pclmap, pcumap: a code page's bytes in lower or upper case (cp 0: the "C" locale's), from index -128 as in the UCRT */
 const unsigned char *case_map(unsigned cp, bool upper)
 {
@@ -271,8 +306,7 @@ crt_locinfo *intern(const cat_spec *spec)   /* spec[1..5] */
     bool utf8 = ct && ccp == 65001;   /* a UTF-8 locale: 0xC2..0xF4 start a sequence and are nothing else, the other high bytes nothing at all */
     li->pctype = tt_crt_pctype();
     if (ct && !utf8) { li->pclmap = case_map(ccp, false); li->pcumap = case_map(ccp, true); }
-    else {   /* (the first locale made is "C") */
-        if (!crt_lower_ascii) { crt_upper_ascii = case_map(0, true); __atomic_store_n(&crt_lower_ascii, case_map(0, false), __ATOMIC_RELEASE); }
+    else {
         li->pclmap = crt_lower_ascii; li->pcumap = crt_upper_ascii;
     }
     if (ct) {
@@ -641,8 +675,8 @@ void tt_crt_locale_startup(void)
     }
 }
 __attribute__((constructor)) static void crt_locale_init_globals(void) { tt_crt_locale_startup(); }
-template <bool U> static CDECL unsigned int setlc_active_func_(void) { return __atomic_load_n(&crt_setlc_active[U ? 1 : 0], __ATOMIC_ACQUIRE); }
-template <bool U> static CDECL unsigned int *unguarded_readlc_active_add_func_(void) { return &crt_unguarded_readlc_active[U ? 1 : 0]; }
+template <bool U> static CDECL unsigned int setlc_active_func_(void) { TT_LEAF(); return __atomic_load_n(&crt_setlc_active[U ? 1 : 0], __ATOMIC_ACQUIRE); }
+template <bool U> static CDECL unsigned int *unguarded_readlc_active_add_func_(void) { TT_LEAF(); return &crt_unguarded_readlc_active[U ? 1 : 0]; }
 static WCHAR *wsetlocale_(int cat, const WCHAR *s, bool ucrt)
 {
     if (cat < 0 || cat > 5) { crt_einval(); return nullptr; }
@@ -778,10 +812,13 @@ template <bool U> static CDECL WCHAR **lc_locale_name_func_(void) { return curre
 template <bool U> static CDECL unsigned *lc_handle_func_(void) { return current_fast_ms<U>()->lcid; }
 template <bool U> static CDECL const WORD *pctype_func_(void) { return current_fast_ms<U>()->pctype; }
 const unsigned short *crt_pctype_of(void *locale, bool ucrt) { return crt_locinfo_of(locale, ucrt)->pctype; }
-const unsigned short *crt_pctype_fast[2];
+const unsigned short *crt_pctype_fast[2] = { g_c_pctype_map.data + 128, g_c_pctype_map.data + 128 };
 CDECL const unsigned short *crt_pctype_slow(void) { return current(false)->pctype; }
 CDECL const unsigned short *ucrt_pctype_slow(void) { return current(true)->pctype; }
-const unsigned char *crt_lower_fast[2], *crt_upper_fast[2], *crt_lower_ascii, *crt_upper_ascii;
+const unsigned char *crt_lower_fast[2] = { g_ascii_lower_map.data + 128, g_ascii_lower_map.data + 128 };
+const unsigned char *crt_upper_fast[2] = { g_ascii_upper_map.data + 128, g_ascii_upper_map.data + 128 };
+const unsigned char *crt_lower_ascii = g_ascii_lower_map.data + 128;
+const unsigned char *crt_upper_ascii = g_ascii_upper_map.data + 128;
 CDECL const unsigned char *crt_lower_slow(void) { return current(false)->pclmap; }
 CDECL const unsigned char *crt_upper_slow(void) { return current(false)->pcumap; }
 CDECL const unsigned char *ucrt_lower_slow(void) { return current(true)->pclmap; }
@@ -926,6 +963,13 @@ template <bool U> static CDECL size_t wcsxfrm_l_(WCHAR *d, const WCHAR *s, size_
 template <bool U> static CDECL size_t wcsxfrm_cur_(WCHAR *d, const WCHAR *s, size_t n) { return wcsxfrm_<true, U>(d, s, n, nullptr); }
 
 /* ================================================================== wide case mapping: ASCII in "C", Unicode otherwise */
+template <bool U, bool Upper> static CDECL __attribute__((noinline, cold)) WCHAR wcase_slow_ms(WCHAR c, void *loc)
+{
+    if (!crt_locinfo_of(loc, U)->cat[CRT_LC_CTYPE]) return c;
+    WCHAR r = c;
+    tt_nls_case(nullptr, Upper, &c, 1, &r, 1);
+    return r;
+}
 static WCHAR wcase(WCHAR c, bool upper, void *loc, bool ucrt)
 {
     if (c < 0x80 || !crt_locinfo_of(loc, ucrt)->cat[CRT_LC_CTYPE]) {
@@ -936,10 +980,26 @@ static WCHAR wcase(WCHAR c, bool upper, void *loc, bool ucrt)
     tt_nls_case(nullptr, upper, &c, 1, &r, 1);
     return r;
 }
-template <bool U> static CDECL WCHAR towupper_(WCHAR c) { return wcase(c, true, nullptr, U); }
-template <bool U> static CDECL WCHAR towlower_(WCHAR c) { return wcase(c, false, nullptr, U); }
-template <bool U> static CDECL WCHAR towupper_l_(WCHAR c, void *l) { return wcase(c, true, l, U); }
-template <bool U> static CDECL WCHAR towlower_l_(WCHAR c, void *l) { return wcase(c, false, l, U); }
+template <bool U> static CDECL __attribute__((no_stack_protector)) WCHAR towupper_(WCHAR c)
+{
+    if (__builtin_expect(c < 0x80, 1)) return c >= 'a' && c <= 'z' ? (WCHAR)(c - 32) : c;
+    return wcase_slow_ms<U, true>(c, nullptr);
+}
+template <bool U> static CDECL __attribute__((no_stack_protector)) WCHAR towlower_(WCHAR c)
+{
+    if (__builtin_expect(c < 0x80, 1)) return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c;
+    return wcase_slow_ms<U, false>(c, nullptr);
+}
+template <bool U> static CDECL __attribute__((no_stack_protector)) WCHAR towupper_l_(WCHAR c, void *l)
+{
+    if (__builtin_expect(c < 0x80, 1)) return c >= 'a' && c <= 'z' ? (WCHAR)(c - 32) : c;
+    return wcase_slow_ms<U, true>(c, l);
+}
+template <bool U> static CDECL __attribute__((no_stack_protector)) WCHAR towlower_l_(WCHAR c, void *l)
+{
+    if (__builtin_expect(c < 0x80, 1)) return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c;
+    return wcase_slow_ms<U, false>(c, l);
+}
 template <crt_dll D> static int wcs_case(WCHAR *s, size_t n, bool upper, void *loc, bool secure, bool ucrt)
 {
     if (!s) return crt_refuse<D>();

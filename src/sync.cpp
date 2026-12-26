@@ -3743,7 +3743,7 @@ static WINAPI DWORD tt_QueueUserAPC(void (WINAPI *fn)(ULONG_PTR), HANDLE th, ULO
 
 /* ------------------------------------------------------------------ sleep */
 
-static WINAPI __attribute__((noinline)) void ms_sched_yield(void) { sched_yield(); }
+static WINAPI __attribute__((noinline)) DWORD ms_sched_yield(void) { sched_yield(); return 0; }
 static WINAPI __attribute__((noinline, cold)) DWORD sleep_ex_slow(DWORD ms, BOOL alertable)
 {
     if (!alertable && ms == 0) {
@@ -3848,29 +3848,48 @@ size_t tt_recent_sleeps_copy(const void **pcs, uint32_t *ms, uint32_t *repeats, 
     return n;
 }
 
-static __attribute__((always_inline)) inline DWORD sleep_ex_body(DWORD ms, BOOL alertable)
+static __attribute__((always_inline)) inline void fast_sched_yield(void)
 {
-    if (__builtin_expect(ms == 0, 1)) {
+#ifdef __x86_64__
+    long r = SYS_sched_yield;
+    __asm__ __volatile__("syscall" : "+a"(r) : : "rcx", "r11", "memory");
+#else
+    ms_sched_yield();
+#endif
+}
+static WINAPI __attribute__((noinline, cold)) DWORD sleep_ex_cold_ms(DWORD ms, BOOL alertable, const void *ra)
+{
+    if (__builtin_expect(tt_trace_gate, 0))
+        trace_sleep_caller(ra, ms);
+    if (ms == 0) {
         tt_thread *me = tt_current();
         if (!alertable) {
-            if (!me || !__builtin_expect(special_apc_pending(me), 0)) { ms_sched_yield(); return 0; }
+            if (!me || !__builtin_expect(special_apc_pending(me), 0)) { fast_sched_yield(); return 0; }
         } else if (me && !apc_pending(me) && !alert_pending(me) && !special_apc_pending(me)) {
-            ms_sched_yield(); return 0;
+            fast_sched_yield(); return 0;
         }
     }
     return sleep_ex_slow(ms, alertable);
 }
 static WINAPI TT_NOSP DWORD tt_SleepEx(DWORD ms, BOOL alertable)
 {
-    if (__builtin_expect(tt_trace_gate, 0))
-        trace_sleep_caller(__builtin_return_address(0), ms);
-    return sleep_ex_body(ms, alertable);
+    if (__builtin_expect(!tt_trace_gate && ms == 0, 1)) {
+        tt_thread *me = tt_current();
+        if (!alertable) {
+            if (!me || !__builtin_expect(special_apc_pending(me), 0)) { fast_sched_yield(); return 0; }
+        } else if (me && !apc_pending(me) && !alert_pending(me) && !special_apc_pending(me)) {
+            fast_sched_yield(); return 0;
+        }
+    }
+    return sleep_ex_cold_ms(ms, alertable, __builtin_return_address(0));
 }
 static WINAPI TT_NOSP void tt_Sleep(DWORD ms)
 {
-    if (__builtin_expect(tt_trace_gate, 0))
-        trace_sleep_caller(__builtin_return_address(0), ms);
-    sleep_ex_body(ms, FALSE);
+    if (__builtin_expect(!tt_trace_gate && ms == 0, 1)) {
+        tt_thread *me = tt_current();
+        if (!me || !__builtin_expect(special_apc_pending(me), 0)) { fast_sched_yield(); return; }
+    }
+    sleep_ex_cold_ms(ms, FALSE, __builtin_return_address(0));
 }
 
 /* NtDelayExecution: interval in 100ns, negative = relative. Used by games for precise sleeps. */
@@ -5789,16 +5808,18 @@ typedef struct {
 static inline DWORD cur_tid(void) { return (DWORD)*(ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)); }
 
 /* the Rtl* names return NTSTATUS (STATUS_SUCCESS in EAX/RAX); the kernel32 void forms share these bodies */
-static WINAPI NTSTATUS tt_InitializeCriticalSection(CRITICAL_SECTION *cs)
+static WINAPI TT_NOSP NTSTATUS tt_InitializeCriticalSection(CRITICAL_SECTION *cs)
 {
+    TT_LEAF();
     if (!cs) return 0;
     memset(cs, 0, sizeof *cs); cs->LockCount = -1; cs->DebugInfo = (void *)(LONG_PTR)-1; cs->SpinCount = 4000;
     return 0;
 }
-static WINAPI BOOL tt_InitializeCriticalSectionAndSpinCount(CRITICAL_SECTION *cs, DWORD spin)
+static WINAPI TT_NOSP BOOL tt_InitializeCriticalSectionAndSpinCount(CRITICAL_SECTION *cs, DWORD spin)
 {
+    TT_LEAF();
     if (!cs) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt_InitializeCriticalSection(cs);
+    memset(cs, 0, sizeof *cs); cs->LockCount = -1; cs->DebugInfo = (void *)(LONG_PTR)-1;
     cs->SpinCount = spin ? (spin & 0x00FFFFFF) : 4000;
     return TRUE;
 }
@@ -5893,7 +5914,7 @@ static WINAPI TT_NOSP NTSTATUS tt_DeleteCriticalSection(CRITICAL_SECTION *cs)
     cs->DebugInfo = NULL; cs->LockCount = -1; cs->RecursionCount = 0; cs->OwningThread = NULL;
     return 0;
 }
-static WINAPI DWORD tt_SetCriticalSectionSpinCount(CRITICAL_SECTION *cs, DWORD s) { if (!cs) return 0; DWORD o = (DWORD)cs->SpinCount; cs->SpinCount = s; return o; }
+static WINAPI TT_NOSP DWORD tt_SetCriticalSectionSpinCount(CRITICAL_SECTION *cs, DWORD s) { TT_LEAF(); if (!cs) return 0; DWORD o = (DWORD)cs->SpinCount; cs->SpinCount = s; return o; }
 
 static inline void teb_owned_cs_delta(LONG delta)
 {
@@ -6399,9 +6420,9 @@ void tt_srw_convert_excl_to_shared(void *lp)
     }
 }
 /* the calling thread owns the section */
-static WINAPI BOOL tt_RtlIsCriticalSectionLockedByThread(CRITICAL_SECTION *cs)
-{ return cs && (DWORD)(uintptr_t)__atomic_load_n(&cs->OwningThread, __ATOMIC_RELAXED) == cur_tid() && __atomic_load_n(&cs->RecursionCount, __ATOMIC_RELAXED) > 0; }
-static WINAPI BOOL tt_RtlIsCriticalSectionLocked(CRITICAL_SECTION *cs) { return cs && __atomic_load_n(&cs->RecursionCount, __ATOMIC_RELAXED) > 0; }
+static WINAPI TT_NOSP BOOL tt_RtlIsCriticalSectionLockedByThread(CRITICAL_SECTION *cs)
+{ TT_LEAF(); return cs && (DWORD)(uintptr_t)__atomic_load_n(&cs->OwningThread, __ATOMIC_RELAXED) == cur_tid() && __atomic_load_n(&cs->RecursionCount, __ATOMIC_RELAXED) > 0; }
+static WINAPI TT_NOSP BOOL tt_RtlIsCriticalSectionLocked(CRITICAL_SECTION *cs) { TT_LEAF(); return cs && __atomic_load_n(&cs->RecursionCount, __ATOMIC_RELAXED) > 0; }
 
 /* ------------------------------------------------------------------ Shared per-key FIFO waiter queues (CONDITION_VARIABLE & WaitOnAddress) */
 
@@ -6777,7 +6798,7 @@ relock:
     return woke;
 }
 
-static WINAPI TT_NOSP void tt_InitializeConditionVariable(CONDITION_VARIABLE *cv) { if (cv) cv->Ptr = NULL; }
+static WINAPI TT_NOSP void tt_InitializeConditionVariable(CONDITION_VARIABLE *cv) { TT_LEAF(); if (cv) cv->Ptr = NULL; }
 static WINAPI TT_NOSP BOOL tt_SleepConditionVariableSRW(CONDITION_VARIABLE *cv, SRWLOCK *l, DWORD ms, ULONG flags)
 {
     if (__builtin_expect(flags & ~1u, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -7094,7 +7115,7 @@ __attribute__((no_stack_protector)) static WINAPI BOOL tt_InitOnceExecuteOnce(IN
     init_once_call c = { once, fn, param, ctx };
     return (BOOL)TT_COLD_CALL(init_once_slow, &c, 0);
 }
-static WINAPI void tt_InitOnceInitialize(INIT_ONCE *once) { if (once) once->Ptr = NULL; }
+static WINAPI TT_NOSP void tt_InitOnceInitialize(INIT_ONCE *once) { TT_LEAF(); if (once) once->Ptr = NULL; }
 
 /* ------------------------------------------------------------------ TLS / FLS */
 

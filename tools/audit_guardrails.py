@@ -314,6 +314,8 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_CancelWaitableTimer",           # H9A-12-REST
         "timer_cancel_ms",                  # H9A-12-REST
         "tt_DuplicateHandle",               # H13K-1
+        "tt_InitializeConditionVariable",
+        "tt_InitOnceInitialize",
     ),
     "rtl_sync.o": (
         "tt_RtlInitBarrier",
@@ -861,6 +863,153 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_strtoull",
         "unsigned long strtoui64_<(crt_dll)1>",
         "unsigned long strtoui64_<(crt_dll)2>",
+        "int tolower_<false>",
+        "int tolower_<true>",
+        "int toupper_<false>",
+        "int toupper_<true>",
+        "int isalpha_<false>",
+        "int isalpha_<true>",
+        "int isdigit_<false>",
+        "int isdigit_<true>",
+        "int isalnum_<false>",
+        "int isalnum_<true>",
+        "int isspace_<false>",
+        "int isspace_<true>",
+        "int isupper_<false>",
+        "int isupper_<true>",
+        "int islower_<false>",
+        "int islower_<true>",
+        "int isxdigit_<false>",
+        "int isxdigit_<true>",
+        "int ispunct_<false>",
+        "int ispunct_<true>",
+        "int isprint_<false>",
+        "int isprint_<true>",
+        "int isgraph_<false>",
+        "int isgraph_<true>",
+        "int iscntrl_<false>",
+        "int iscntrl_<true>",
+        "int isblank_<false>",
+        "int isblank_<true>",
+        "int isctype_<false>",
+        "int isctype_<true>",
+        "int ispunct_l_<false>",
+        "int ispunct_l_<true>",
+        "int isblank_l_<false>",
+        "int isblank_l_<true>",
+        "int isctype_l_<false>",
+        "int isctype_l_<true>",
+        "tt_crt::tt_isalpha",
+        "tt_crt::tt_isdigit",
+        "tt_crt::tt_isalnum",
+        "tt_crt::tt_isspace",
+        "tt_crt::tt_isupper",
+        "tt_crt::tt_islower",
+        "tt_crt::tt_isxdigit",
+        "tt_crt::tt_isprint",
+        "tt_crt::tt_isgraph",
+        "tt_crt::tt_iscntrl",
+        "int wcsicmp_<(crt_dll)0>",
+        "int wcsicmp_<(crt_dll)1>",
+        "int wcsicmp_<(crt_dll)2>",
+        "tt__tolower",
+        "tt__toupper",
+        "tt_abs",
+        "tt_labs",
+        "tt_llabs",
+        "tt__abs64",
+        "tt_div",
+        "tt_ldiv",
+        "tt_srand",
+        "tt_rand",
+        "tt_iswascii",
+        "tt___isascii",
+        "tt_wmemset",
+        "tt_wcspbrk",
+        "tt_wcsspn",
+        "tt_wcscspn",
+        "tt___p__pctype",
+        "tt___p__pwctype",
+        "tt___pwctype_func",
+        "tt_iswspace",
+        "tt_iswdigit",
+        "tt_iswalpha",
+        "tt_crt::tt_iswalnum",
+        "tt_iswupper",
+        "tt_iswlower",
+        "tt_iswxdigit",
+        "tt_iswpunct",
+        "tt_iswprint",
+        "tt_crt::tt_iswgraph",
+        "tt_iswcntrl",
+        "tt_iswblank",
+        "tt__iswblank_l",
+        "tt___iswcsym",
+        "tt___iswcsymf",
+        "tt_crt::tt_iswctype",
+        "tt_is_wctype",
+    ),
+    "crt_locale.o": (
+        "unsigned short towlower_<false>",
+        "unsigned short towlower_<true>",
+        "unsigned short towupper_<false>",
+        "unsigned short towupper_<true>",
+        "unsigned short towlower_l_<false>",
+        "unsigned short towlower_l_<true>",
+        "unsigned short towupper_l_<false>",
+        "unsigned short towupper_l_<true>",
+        "unsigned int setlc_active_func_<false>",
+        "unsigned int setlc_active_func_<true>",
+        "unsigned int* unguarded_readlc_active_add_func_<false>",
+        "unsigned int* unguarded_readlc_active_add_func_<true>",
+    ),
+    "msvcrt_extra.o": (
+        "int tolower_l_<false>",
+        "int tolower_l_<true>",
+        "int toupper_l_<false>",
+        "int toupper_l_<true>",
+    ),
+    "ntdll_crt.o": (
+        "tt_iswctype",
+        "tt_iswalpha",
+        "tt_iswalnum",
+        "tt_iswgraph",
+        "tt_iswprint",
+        "tt_iswdigit",
+        "tt_iswlower",
+        "tt_iswspace",
+        "tt_iswxdigit",
+        "tt_isalnum",
+        "tt_isalpha",
+        "tt_iscntrl",
+        "tt_isdigit",
+        "tt_isgraph",
+        "tt_islower",
+        "tt_isprint",
+        "tt_ispunct",
+        "tt_isspace",
+        "tt_isupper",
+        "tt_isxdigit",
+        "tt_tolower",
+        "tt_toupper",
+        "tt_towlower",
+        "tt_towupper",
+        "tt__wcsicmp",
+        "tt__wcsnicmp",
+        "tt__wcslwr",
+        "tt__wcsupr",
+        "tt__wcslwr_s",
+        "tt__wcsupr_s",
+        "tt__memicmp",
+        "tt__strnicmp",
+        "tt__stricmp",
+        "tt__strcmpi",
+        "tt__strlwr",
+        "tt__strupr",
+        "tt__strnset_s",
+        "tt__strset_s",
+        "tt__wcsnset_s",
+        "tt__wcsset_s",
     ),
 }
 
@@ -888,6 +1037,203 @@ VECTOR_ENFORCED: Dict[str, Tuple[str, ...]] = {
 }
 # check 1 goes through XMM_ENFORCED: a name that is only here would pass unseen
 assert all(set(names) <= set(XMM_ENFORCED.get(obj, ())) for obj, names in VECTOR_ENFORCED.items()), "VECTOR_ENFORCED has names XMM_ENFORCED does not"
+
+# Hot WINAPI/CDECL exports that must NOT emit an unconditional `and $-16, %rsp` stack-realignment
+# prologue before the first branch/return (prevents missing TT_LEAF() and cold-call rejoin regressions).
+NO_REALIGN_ENFORCED: Dict[str, Tuple[str, ...]] = {
+    "sync.o": (
+        "tt_WaitOnAddress", "tt_RtlWaitOnAddress", "tt_WakeByAddressSingle", "tt_WakeByAddressAll",
+        "tt_AcquireSRWLockExclusive", "tt_ReleaseSRWLockExclusive", "tt_AcquireSRWLockShared", "tt_ReleaseSRWLockShared",
+        "tt_TryAcquireSRWLockExclusive", "tt_TryAcquireSRWLockShared", "tt_InitializeSRWLock",
+        "tt_EnterCriticalSection", "tt_LeaveCriticalSection", "tt_TryEnterCriticalSection",
+        "tt_InitializeCriticalSection", "tt_InitializeCriticalSectionAndSpinCount", "tt_InitializeCriticalSectionEx",
+        "tt_SetCriticalSectionSpinCount", "tt_RtlIsCriticalSectionLocked", "tt_RtlIsCriticalSectionLockedByThread",
+        "tt_Sleep", "tt_SleepEx", "tt_DeleteCriticalSection",
+        "tt_InitializeConditionVariable", "tt_InitOnceInitialize",
+    ),
+    "rtl_sync.o": (
+        "tt_RtlBarrier", "tt_DeleteSynchronizationBarrier", "tt_RtlRunOnceBeginInitialize",
+        "tt_RtlInitializeResource", "tt_RtlAcquireResourceShared", "tt_RtlAcquireResourceExclusive",
+        "tt_RtlReleaseResource", "tt_RtlConvertExclusiveToShared", "tt_RtlConvertSharedToExclusive",
+    ),
+    "iocp.o": ("tt_NtSetIoCompletionEx", "tt_NtQueryIoCompletion"),
+    "ntdll_obj.o": ("tt_NtWaitForAlertByThreadId",),
+    "ntdll_proc_rtl.o": ("tt_RtlGetSuiteMask", "tt_RtlGetActiveConsoleId", "tt_RtlEncodeRemotePointer", "tt_RtlDecodeRemotePointer"),
+    "cxx_eh64.o": ("tt_cxx_check_marks",),
+    "kernel32.o": (
+        "tt_NtQueryPerformanceCounter", "tt_GetSystemTimeAsFileTime", "tt_NtQuerySystemTime",
+        "tt_QueryInterruptTime", "tt_QueryUnbiasedInterruptTime", "tt_GetSystemTime", "tt_GetLocalTime",
+    ),
+    "kernel32_heap.o": ("tt_HeapAlloc", "tt_HeapFree", "tt_HeapSize"),
+    "nls.o": ("tt_GetUserDefaultLCID", "tt_GetSystemDefaultLCID", "tt_GetUserDefaultLangID", "tt_GetSystemDefaultLangID", "tt_SetThreadLocale"),
+    "user32_input.o": ("tt_GetKeyState", "tt_GetAsyncKeyState", "tt_GetCursorPos", "tt_GetPhysicalCursorPos", "tt_GetClipCursor"),
+    "user32_msg.o": ("tt_GetInputState", "tt_IsGUIThread"),
+    "xinput.o": ("tt_XInputGetCapabilities", "tt_XInputGetKeystroke"),
+    "audio.o": (
+        "AudioClient::GetCurrentPadding", "AudioClient::get_buffer", "CaptureClient::GetBuffer",
+        "CaptureClient::GetNextPacketSize", "Clock::GetPosition", "Clock2::GetDevicePosition",
+    ),
+    "audio_pw.o": ("PwStream::wake",),
+    "dsound.o": (
+        "tt_ds::Buffer::GetCaps", "tt_ds::Buffer::GetFrequency", "tt_ds::Buffer::GetPan",
+        "tt_ds::Buffer::GetStatus", "tt_ds::Buffer::GetVolume", "tt_ds::Buffer::SetCurrentPosition",
+        "tt_ds::Buffer::SetFrequency", "tt_ds::Buffer::SetPan", "tt_ds::Buffer::SetVolume",
+        "tt_ds::Buffer::play_cursor_locked", "tt_ds::Buffer::stop_locked",
+    ),
+    "dsound_ds.o": (
+        "tt_ds::Listener3D::SetAllParameters", "tt_ds::Listener3D::SetDistanceFactor",
+        "tt_ds::Listener3D::SetDopplerFactor", "tt_ds::Listener3D::SetRolloffFactor", "tt_ds::Listener3D::SetVelocity",
+        "tt_ds::Buffer3D::SetAllParameters", "tt_ds::Buffer3D::SetConeAngles", "tt_ds::Buffer3D::SetConeOrientation",
+        "tt_ds::Buffer3D::SetConeOutsideVolume", "tt_ds::Buffer3D::SetMaxDistance", "tt_ds::Buffer3D::SetMinDistance",
+        "tt_ds::Buffer3D::SetMode", "tt_ds::Buffer3D::SetVelocity",
+    ),
+    "dsound_fx.o": (
+        "tt_ds::DmoParams::GetParam",
+        "tt_ds::FxObj<tt_ds::CompressorCore, tt_ds::DSFXCompressor>::GetAllParameters",
+        "tt_ds::FxObj<tt_ds::CompressorCore, tt_ds::DSFXCompressor>::SetAllParameters",
+        "tt_ds::FxObj<tt_ds::DistortionCore, tt_ds::DSFXDistortion>::GetAllParameters",
+        "tt_ds::FxObj<tt_ds::DistortionCore, tt_ds::DSFXDistortion>::SetAllParameters",
+        "tt_ds::FxObj<tt_ds::EchoCore, tt_ds::DSFXEcho>::GetAllParameters",
+        "tt_ds::FxObj<tt_ds::EchoCore, tt_ds::DSFXEcho>::SetAllParameters",
+        "tt_ds::FxObj<tt_ds::GargleCore, tt_ds::DSFXGargle>::GetAllParameters",
+        "tt_ds::FxObj<tt_ds::GargleCore, tt_ds::DSFXGargle>::SetAllParameters",
+        "tt_ds::FxObj<tt_ds::ModCore<false>, tt_ds::DSFXChorus>::GetAllParameters",
+        "tt_ds::FxObj<tt_ds::ModCore<false>, tt_ds::DSFXChorus>::SetAllParameters",
+        "tt_ds::FxObj<tt_ds::ModCore<true>, tt_ds::DSFXChorus>::GetAllParameters",
+        "tt_ds::FxObj<tt_ds::ModCore<true>, tt_ds::DSFXChorus>::SetAllParameters",
+        "tt_ds::FxObj<tt_ds::ParamEqCore, tt_ds::DSFXParamEq>::GetAllParameters",
+        "tt_ds::FxObj<tt_ds::ParamEqCore, tt_ds::DSFXParamEq>::SetAllParameters",
+        "tt_ds::FxObj<tt_ds::WavesCore, tt_ds::DSFXWavesReverb>::GetAllParameters",
+        "tt_ds::FxObj<tt_ds::WavesCore, tt_ds::DSFXWavesReverb>::SetAllParameters",
+        "tt_ds::I3DL2Obj::GetAllParameters", "tt_ds::I3DL2Obj::GetPreset",
+        "tt_ds::I3DL2Obj::SetAllParameters", "tt_ds::I3DL2Obj::SetPreset",
+    ),
+    "xaudio2_voice.o": (
+        "tt_xa2::SourceVoice::GetState",
+        "tt_xa2::SourceVoiceT<tt_xa2::IXAudio2SourceVoice>::GetFrequencyRatio",
+        "tt_xa2::SourceVoiceT<tt_xa2::IXAudio2SourceVoice>::SubmitSourceBuffer",
+        "tt_xa2::SourceVoiceT<tt_xa2::IXAudio2SourceVoice>::Stop",
+        "tt_xa2::SourceVoiceT<tt_xa2::IXAudio2SourceVoice>::Start",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SourceVoice>::GetChannelVolumes",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SourceVoice>::SetChannelVolumes",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SourceVoice>::GetFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SourceVoice>::SetFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SourceVoice>::GetOutputFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SourceVoice>::SetOutputFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SourceVoice>::GetVolume",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SourceVoice>::SetVolume",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SubmixVoice>::GetChannelVolumes",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SubmixVoice>::SetChannelVolumes",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SubmixVoice>::GetFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SubmixVoice>::SetFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SubmixVoice>::GetOutputFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SubmixVoice>::SetOutputFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SubmixVoice>::GetVolume",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SubmixVoice>::SetVolume",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2MasteringVoice>::GetChannelVolumes",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2MasteringVoice>::SetChannelVolumes",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2MasteringVoice>::GetFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2MasteringVoice>::SetFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2MasteringVoice>::GetOutputFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2MasteringVoice>::SetOutputFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2MasteringVoice>::GetVolume",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2MasteringVoice>::SetVolume",
+    ),
+    "rtworkq.o": (
+        "tt_RtwqCreateAsyncResult", "tt_RtwqPutWorkItem", "tt_RtwqInvokeCallback",
+        "tt_RtwqLockWorkQueue", "tt_RtwqUnlockWorkQueue", "tt_rtworkq::AsyncResult::Release",
+    ),
+    "d3dkmt.o": (
+        "tt_D3DKMTGetScanLine", "tt_D3DKMTQueryAdapterInfo", "tt_D3DKMTWaitForVerticalBlankEvent",
+        "tt_D3DKMTWaitForVerticalBlankEvent2", "tt_D3DKMTSignalSynchronizationObjectFromCpu",
+        "tt_D3DKMTWaitForSynchronizationObjectFromCpu",
+    ),
+    "ddraw.o": (
+        "SurfIface::Release", "SurfIface::GetSurfaceDesc", "SurfIface::GetCaps", "SurfIface::GetPixelFormat",
+        "SurfIface::GetFlipStatus", "Tex1Iface::Release", "Tex2Iface::Release", "Palette::Release", "Palette::GetCaps",
+        "Device7::Release", "Device7::BeginScene", "Device7::SetViewport", "Device7::GetViewport",
+        "Device7::SetMaterial", "Device7::GetMaterial", "Device7::SetTexture", "Device7::GetTexture",
+        "tt_AcquireDDThreadLock", "tt_ReleaseDDThreadLock",
+    ),
+    "amd_ags.o": (
+        "tt_ags_is_old", "tt_ags_depth_entry", "tt_ags_uavbegin_entry", "tt_ags_uavend_entry",
+        "tt_ags_mdi_entry", "tt_ags_mdii_entry", "tt_ags_mdic_entry", "tt_ags_mdiic_entry",
+    ),
+    "hid.o": ("pp_valid", "get_bits"),
+    "vcruntime.o": ("tt_rt_dynamic_cast_m", "tt_rt_cast_to_void_m"),
+    "gdi.o": ("gdi_lock_ms", "gdi_unlock_ms", "gdi_shared_try_enter_ms"),
+    "gdi_dc.o": ("dc_fast_publish",),
+    "gdi_text.o": ("get_text_metrics_w", "realized_at"),
+    "user32_rawinput.o": ("tt_GetRawInputBuffer",),
+    "etw.o": ("tt_TraceEvent",),
+    "msvcrt.o": (
+        "tt_memcmp", "tt_memchr",
+        "tt_m_floor", "tt_m_floorf", "tt_m_ceil", "tt_m_ceilf", "tt_m_trunc", "tt_m_truncf",
+        "tt_m_round", "tt_m_roundf", "tt_m_nearbyint", "tt_m_nearbyintf", "tt_m_rint", "tt_m_rintf",
+        "ucrt_m_floor", "ucrt_m_floorf", "ucrt_m_ceil", "ucrt_m_ceilf",
+        "tt_m_sqrt", "tt_m_sqrtf", "tt_m_fabs", "tt_m_fabsf", "tt_m_copysign", "tt_m_copysignf",
+        "tt_m_fmin", "tt_m_fminf", "tt_m_fmax", "tt_m_fmaxf",
+    ),
+    "msvcrt_fenv.o": (
+        "tt__clearfp", "tt__fpreset", "tt__statusfp", "tt_feclearexcept", "tt_fegetround",
+        "tt_feraiseexcept", "tt_fesetround", "tt_fetestexcept", "ucrt_fegetenv",
+        "ucrt_fegetexceptflag", "ucrt_feholdexcept", "ucrt_fesetenv", "ucrt_fesetexceptflag",
+    ),
+    "msvcrt_str.o": (
+        "tt_strlen", "tt_strnlen", "tt_strchr", "tt_strrchr", "tt_strcmp", "tt_strncmp",
+        "tt_crt_wcslen", "tt_wcsnlen", "tt_wcscmp", "tt_wcsncmp", "tt_wcschr", "tt_wcsrchr",
+        "tt__wcsicmp", "tt__wcsnicmp", "ucrt_strncmp", "tt__atoi64",
+        "int tt__stricmp<(crt_dll)0, false>", "int tt__stricmp<(crt_dll)0, true>",
+        "int tt__stricmp<(crt_dll)1, false>", "int tt__stricmp<(crt_dll)2, true>",
+        "int tt__stricmp_l<(crt_dll)0, false>", "int tt__stricmp_l<(crt_dll)0, true>",
+        "int tt__strnicmp<(crt_dll)0, false>", "int tt__strnicmp<(crt_dll)0, true>",
+        "int tt__strnicmp<(crt_dll)1, false>", "int tt__strnicmp<(crt_dll)2, true>",
+        "int tt__strnicmp_l<(crt_dll)0, false>", "int tt__strnicmp_l<(crt_dll)0, true>",
+        "int tolower_<false>", "int tolower_<true>", "int toupper_<false>", "int toupper_<true>",
+        "int isalpha_<false>", "int isalpha_<true>", "int isdigit_<false>", "int isdigit_<true>",
+        "int isalnum_<false>", "int isalnum_<true>", "int isspace_<false>", "int isspace_<true>",
+        "int isupper_<false>", "int isupper_<true>", "int islower_<false>", "int islower_<true>",
+        "int isxdigit_<false>", "int isxdigit_<true>", "int ispunct_<false>", "int ispunct_<true>",
+        "int isprint_<false>", "int isprint_<true>", "int isgraph_<false>", "int isgraph_<true>",
+        "int iscntrl_<false>", "int iscntrl_<true>", "int isblank_<false>", "int isblank_<true>",
+        "int isctype_<false>", "int isctype_<true>",
+        "int ispunct_l_<false>", "int ispunct_l_<true>", "int isblank_l_<false>", "int isblank_l_<true>",
+        "int isctype_l_<false>", "int isctype_l_<true>",
+        "tt_crt::tt_isalpha", "tt_crt::tt_isdigit", "tt_crt::tt_isalnum", "tt_crt::tt_isspace",
+        "tt_crt::tt_isupper", "tt_crt::tt_islower", "tt_crt::tt_isxdigit",
+        "tt_crt::tt_isprint", "tt_crt::tt_isgraph", "tt_crt::tt_iscntrl",
+        "int wcsicmp_<(crt_dll)0>", "int wcsicmp_<(crt_dll)1>", "int wcsicmp_<(crt_dll)2>",
+        "tt__tolower", "tt__toupper", "tt_abs", "tt_labs", "tt_llabs", "tt__abs64", "tt_div", "tt_ldiv",
+        "tt_srand", "tt_rand", "tt_iswascii", "tt___isascii", "tt_wmemset", "tt_wcspbrk", "tt_wcsspn", "tt_wcscspn",
+        "tt___p__pctype", "tt___p__pwctype", "tt___pwctype_func",
+        "tt_iswspace", "tt_iswdigit", "tt_iswalpha", "tt_crt::tt_iswalnum", "tt_iswupper", "tt_iswlower",
+        "tt_iswxdigit", "tt_iswpunct", "tt_iswprint", "tt_crt::tt_iswgraph", "tt_iswcntrl",
+        "tt_iswblank", "tt__iswblank_l", "tt___iswcsym", "tt___iswcsymf", "tt_crt::tt_iswctype", "tt_is_wctype",
+    ),
+    "crt_locale.o": (
+        "unsigned short towlower_<false>", "unsigned short towlower_<true>",
+        "unsigned short towupper_<false>", "unsigned short towupper_<true>",
+        "unsigned short towlower_l_<false>", "unsigned short towlower_l_<true>",
+        "unsigned short towupper_l_<false>", "unsigned short towupper_l_<true>",
+        "unsigned int setlc_active_func_<false>", "unsigned int setlc_active_func_<true>",
+        "unsigned int* unguarded_readlc_active_add_func_<false>",
+        "unsigned int* unguarded_readlc_active_add_func_<true>",
+    ),
+    "msvcrt_extra.o": (
+        "int tolower_l_<false>", "int tolower_l_<true>", "int toupper_l_<false>", "int toupper_l_<true>",
+    ),
+    "ntdll_crt.o": (
+        "tt_iswctype", "tt_iswalpha", "tt_iswalnum", "tt_iswgraph", "tt_iswprint",
+        "tt_iswdigit", "tt_iswlower", "tt_iswspace", "tt_iswxdigit",
+        "tt_isalnum", "tt_isalpha", "tt_iscntrl", "tt_isdigit", "tt_isgraph",
+        "tt_islower", "tt_isprint", "tt_ispunct", "tt_isspace", "tt_isupper", "tt_isxdigit",
+        "tt_tolower", "tt_toupper", "tt_towlower", "tt_towupper",
+        "tt__wcsicmp", "tt__wcsnicmp", "tt__wcslwr", "tt__wcsupr", "tt__wcslwr_s", "tt__wcsupr_s",
+        "tt__memicmp", "tt__strnicmp", "tt__stricmp", "tt__strcmpi", "tt__strlwr", "tt__strupr",
+        "tt__strnset_s", "tt__strset_s", "tt__wcsnset_s", "tt__wcsset_s",
+    ),
+}
+assert all(set(names) <= set(XMM_ENFORCED.get(obj, ())) for obj, names in NO_REALIGN_ENFORCED.items()), "NO_REALIGN_ENFORCED has names XMM_ENFORCED does not"
 
 # Known pending hot-path symbols that currently spill XMM6-15 or emit a stack
 # canary on main. Reported under --strict; move each symbol into XMM_ENFORCED
@@ -1121,6 +1467,8 @@ def collect_source_files(root: str) -> List[Tuple[str, str]]:
 # ---------------------------------------------------------------------------
 
 _XMM_SPILL_RE = re.compile(r"\b(?:v?movaps|v?movups|v?movdqa|v?movdqu)\b.*%xmm(?:[6-9]|1[0-5])\b")
+_STACK_REALIGN_RE = re.compile(r"\band\s+\$(?:0xfffffffffffffff0|-0x10|-16),\s*%rsp\b")
+_INSN_MNEMONIC_RE = re.compile(r"^\s*[0-9a-f]+:\s+(?:(?:rep[a-z]*|lock|cs|ds|es|fs|gs|ss|notrack|bnd|data16|rex\S*)\s+)*([a-z][a-z0-9]*)")
 _OBJ_HDR_RE = re.compile(r"^[0-9a-f]+ <(.+)>:$")
 _CLONE_SUFFIX_RE = re.compile(r"(?:\[clone [^\]]+\]|\.(?:cold|part|isra|constprop)\b)")
 
@@ -1215,15 +1563,17 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
             continue
         disassembled_objs += 1
 
-        # Parse .text functions -> (xmm_spill_count, has_stack_chk, has_pmovmskb)
+        # Parse .text functions -> (xmm_spill_count, has_stack_chk, has_pmovmskb, uncond_realign)
         # Also track standalone TT_COLD_FN functions in .text.unlikely (excluding .cold fragments)
-        sym_stats: Dict[str, Tuple[int, bool, bool]] = {}
-        cold_sym_stats: Dict[str, Tuple[int, bool, bool]] = {}
+        sym_stats: Dict[str, Tuple[int, bool, bool, bool]] = {}
+        cold_sym_stats: Dict[str, Tuple[int, bool, bool, bool]] = {}
         cur_sym: Optional[str] = None
         cur_sec = ""
         spills = 0
         has_chk = False
         has_vec = False
+        seen_branch = False
+        uncond_realign = False
 
         def _flush():
             if cur_sym is None or cur_sym.startswith(".L"):
@@ -1234,13 +1584,13 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                     return
                 canon = _canonical_sym_name(cur_sym)
                 prev = sym_stats.get(canon)
-                sym_stats[canon] = (spills, has_chk, has_vec) if prev is None else (max(prev[0], spills), prev[1] or has_chk, prev[2] and has_vec)
+                sym_stats[canon] = (spills, has_chk, has_vec, uncond_realign) if prev is None else (max(prev[0], spills), prev[1] or has_chk, prev[2] and has_vec, prev[3] or uncond_realign)
             elif cur_sec == ".text.unlikely" or cur_sec.startswith(".text.unlikely."):
                 if ".cold" in cur_sym or ".part" in cur_sym:
                     return
                 canon = _canonical_sym_name(cur_sym)
                 prev = cold_sym_stats.get(canon)
-                cold_sym_stats[canon] = (spills, has_chk, has_vec) if prev is None else (max(prev[0], spills), prev[1] or has_chk, prev[2] and has_vec)
+                cold_sym_stats[canon] = (spills, has_chk, has_vec, uncond_realign) if prev is None else (max(prev[0], spills), prev[1] or has_chk, prev[2] and has_vec, prev[3] or uncond_realign)
 
         for line in proc.stdout.splitlines():
             if line.startswith("Disassembly of section "):
@@ -1255,6 +1605,8 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                 spills = 0
                 has_chk = False
                 has_vec = False
+                seen_branch = False
+                uncond_realign = False
                 continue
             if cur_sym is None:
                 continue
@@ -1264,9 +1616,16 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                 has_chk = True
             if "pmovmskb" in line:
                 has_vec = True
+            mi = _INSN_MNEMONIC_RE.match(line)
+            if mi:
+                if not seen_branch and _STACK_REALIGN_RE.search(line):
+                    uncond_realign = True
+                mn = mi.group(1)
+                if mn.startswith("j") or mn.startswith("ret"):
+                    seen_branch = True
         _flush()
 
-        def _lookup(target: str) -> Optional[Tuple[int, bool, bool]]:
+        def _lookup(target: str) -> Optional[Tuple[int, bool, bool, bool]]:
             for tbl in (sym_stats, cold_sym_stats):
                 if target in tbl:
                     return tbl[target]
@@ -1291,7 +1650,7 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                         message=f"enforced hot symbol `{sym}` not found in `{rel_obj}` (renamed, moved, or cloned?)",
                     ))
                 continue
-            n_spills, chk, vec = st
+            n_spills, chk, vec, realign = st
             if not vec and sym in VECTOR_ENFORCED.get(obj_name, ()):
                 findings.append(Finding(
                     check="xmm-spills-and-canary",
@@ -1299,6 +1658,14 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                     line=0,
                     key=f"{obj_name}:{sym}:vector",
                     message=f"hot WINAPI symbol `{sym}` goes one character at a time (no pmovmskb)",
+                ))
+            if realign and sym in NO_REALIGN_ENFORCED.get(obj_name, ()):
+                findings.append(Finding(
+                    check="xmm-spills-and-canary",
+                    path=rel_obj,
+                    line=0,
+                    key=f"{obj_name}:{sym}:realign",
+                    message=f"hot WINAPI symbol `{sym}` unconditionally realigns stack at entry (and $-16, %rsp before first branch)",
                 ))
             if n_spills > 0 or chk:
                 parts = []
@@ -1323,7 +1690,7 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                 if not allow_missing:
                     notes.append(f"xmm-spills-and-canary: pending baseline symbol `{obj_name}:{sym}` not found in `{rel_obj}` (moved or renamed?)")
                 continue
-            n_spills, chk, _ = st
+            n_spills, chk, _, _ = st
             if n_spills > 0 or chk:
                 parts = []
                 if n_spills > 0:
@@ -7201,6 +7568,34 @@ def run_self_test() -> int:
                 )
             else:
                 print(f"  [SKIP] check 1 vector compile failed: {p.stderr.strip()}")
+
+            # NO_REALIGN_ENFORCED: catches unconditional `and $-16, %rsp` before first branch while passing leaves and shrink-wrapped fast paths.
+            ra_dir = os.path.join(tmp, "obj_realign")
+            os.makedirs(ra_dir, exist_ok=True)
+            src_ra = os.path.join(tmp, "syn_realign.cpp")
+            with open(src_ra, "w", encoding="utf-8") as f:
+                f.write(
+                    'extern "C" __attribute__((ms_abi, noinline, cold)) void ext_cold_ms(void *p);\n'
+                    'extern "C" __attribute__((ms_abi, no_stack_protector)) int tt_InitializeCriticalSection(void *p) {\n'
+                    '    return p != 0;\n'
+                    '}\n'
+                    'extern "C" __attribute__((ms_abi, no_stack_protector)) void tt_ReleaseSRWLockExclusive(void *p) {\n'
+                    '    if (__builtin_expect(p != 0, 1)) return;\n'
+                    '    ext_cold_ms(p);\n'
+                    '}\n'
+                )
+            p = subprocess.run(
+                [gcc, "-O2", "-mincoming-stack-boundary=3", "-c", src_ra, "-o", os.path.join(ra_dir, "sync.o")],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+            )
+            if p.returncode == 0:
+                ra_f, _ = check_xmm_and_canary(ra_dir, explicit_obj=True, allow_missing=True)
+                expect(
+                    [x.key for x in ra_f] == ["sync.o:tt_InitializeCriticalSection:realign"],
+                    f"check 1 catches unconditional entry stack-realign while passing shrink-wrapped fast path (got: {[x.key for x in ra_f]})",
+                )
+            else:
+                print(f"  [SKIP] check 1 realign compile failed: {p.stderr.strip()}")
 
             expect(
                 _canonical_sym_name("int tt__controlfp_s<(crt_dll)0>(unsigned int*, unsigned int, unsigned int)")

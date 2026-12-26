@@ -14,6 +14,7 @@
 #include "crt_refuse.h"
 #include "crt_x87.h"
 #include "util/code_ptr.h"
+#include "util/leaf.h"
 #include "util/unwind_undo.h"
 #include <math.h>
 #ifndef TT_NOSP
@@ -33,8 +34,24 @@ constexpr unsigned DN_FLUSH = 0x01000000, DN_FLUSH_OPERANDS_SAVE_RESULTS = 0x020
 constexpr unsigned EM_AMBIGUOUS = 0x80000000;
 constexpr unsigned SW_INEXACT = 0x1, SW_UNDERFLOW = 0x2, SW_OVERFLOW = 0x4, SW_ZERODIVIDE = 0x8, SW_INVALID = 0x10, SW_DENORMAL = 0x80000;
 
-inline TT_NOSP unsigned get_mxcsr() { unsigned v; __asm__ __volatile__("stmxcsr %0" : "=m"(v)); return v; }
-inline TT_NOSP void set_mxcsr(unsigned v) { __asm__ __volatile__("ldmxcsr %0" : : "m"(v)); }
+inline TT_NOSP unsigned get_mxcsr() {
+    unsigned v;
+#ifdef __x86_64__
+    __asm__ __volatile__("sub $8, %%rsp\n\t.cfi_adjust_cfa_offset 8\n\tstmxcsr (%%rsp)\n\tmov (%%rsp), %0\n\tadd $8, %%rsp\n\t.cfi_adjust_cfa_offset -8"
+                         : "=r"(v) : : "memory");
+#else
+    __asm__ __volatile__("stmxcsr %0" : "=m"(v));
+#endif
+    return v;
+}
+inline TT_NOSP void set_mxcsr(unsigned v) {
+#ifdef __x86_64__
+    __asm__ __volatile__("sub $8, %%rsp\n\t.cfi_adjust_cfa_offset 8\n\tmov %0, (%%rsp)\n\tldmxcsr (%%rsp)\n\tadd $8, %%rsp\n\t.cfi_adjust_cfa_offset -8"
+                         : : "r"(v) : "memory");
+#else
+    __asm__ __volatile__("ldmxcsr %0" : : "m"(v));
+#endif
+}
 /* the x87 and SSE exception bits share an order: invalid, denormal, zero divide, overflow, underflow, precision */
 inline unsigned ms_em_from_hw(unsigned m /* 6 mask bits, invalid first */)
 {
@@ -183,7 +200,7 @@ static CDECL TT_NOSP int tt___control87_2(unsigned nw, unsigned mask, unsigned *
     return 1;
 }
 #endif
-static CDECL TT_NOSP unsigned tt__statusfp(void) { return status_hw(nullptr, nullptr); }
+static CDECL TT_NOSP unsigned tt__statusfp(void) { TT_LEAF(); return status_hw(nullptr, nullptr); }
 #ifndef __x86_64__
 static CDECL TT_NOSP void tt__statusfp2(unsigned *x87, unsigned *sse)
 {
@@ -193,26 +210,31 @@ static CDECL TT_NOSP void tt__statusfp2(unsigned *x87, unsigned *sse)
     if (sse) memcpy(sse, &s, sizeof s);
 }
 #endif
-static CDECL TT_NOSP unsigned tt__clearfp(void) { unsigned s = status_hw(nullptr, nullptr); clear_hw(); return s; }
+static CDECL TT_NOSP unsigned tt__clearfp(void) { TT_LEAF(); unsigned s = status_hw(nullptr, nullptr); clear_hw(); return s; }
 /* _fpreset: the state a Windows thread starts in (x87: all masked, 53-bit precision, 0x27F; MXCSR 0x1F80) */
 static CDECL TT_NOSP void tt__fpreset(void)
 {
-#ifndef __x86_64__
+    TT_LEAF();
+#ifdef __x86_64__
+    static const unsigned mxcsr_init = 0x1f80;
+    __asm__ __volatile__("ldmxcsr %0" : : "m"(mxcsr_init));
+#else
     __asm__ __volatile__("fninit");
     set_x87_cw(0x27f);
-#endif
     set_mxcsr(0x1f80);
+#endif
 }
 
 /* ---- the UCRT's <fenv.h>: FE_* use the _SW_/_RC_ values; fenv_t is { ULONG control, status } (8 bytes on x64 too) ---- */
 struct ms_fenv { ULONG ctl, stat; };
 static_assert(sizeof(ms_fenv) == 8);
 static const unsigned FE_ALL = SW_INEXACT | SW_UNDERFLOW | SW_OVERFLOW | SW_ZERODIVIDE | SW_INVALID;
-static CDECL TT_NOSP int tt_fegetround(void) { return (int)(tt__controlfp(0, 0) & MCW_RC); }
+static CDECL TT_NOSP int tt_fegetround(void) { TT_LEAF(); return (int)(tt__controlfp(0, 0) & MCW_RC); }
 static CDECL TT_NOSP int tt_fesetround(int r) { if ((unsigned)r & ~MCW_RC) return 1; tt__controlfp((unsigned)r, MCW_RC); return 0; }
-static CDECL TT_NOSP int tt_fetestexcept(int ex) { return (int)(tt__statusfp() & (unsigned)ex & FE_ALL); }
+static CDECL TT_NOSP int tt_fetestexcept(int ex) { TT_LEAF(); return (int)(tt__statusfp() & (unsigned)ex & FE_ALL); }
 static CDECL TT_NOSP int tt_feclearexcept(int ex)
 {
+    TT_LEAF();
     unsigned m = hw_from_ms_em((unsigned)ex & FE_ALL);
     set_mxcsr(get_mxcsr() & ~m);
 #ifndef __x86_64__
@@ -226,6 +248,18 @@ static CDECL TT_NOSP int tt_feclearexcept(int ex)
 /* feraiseexcept: an operation that raises each, so unmasked ones trap as on Windows */
 static CDECL TT_NOSP int tt_feraiseexcept(int ex)
 {
+    TT_LEAF();
+#ifdef __x86_64__
+    static const double k_zero = 0.0, k_one = 1.0, k_big = 1e308, k_tiny = 1e-308, k_three = 3.0;
+    auto pin = [](double v) { __asm__ __volatile__("" : "+x"(v)); return v; };
+    double r = 0.0;
+    if (ex & (int)SW_INVALID) r = pin(k_zero) / pin(k_zero);
+    if (ex & (int)SW_ZERODIVIDE) r = pin(k_one) / pin(k_zero);
+    if (ex & (int)SW_OVERFLOW) r = pin(k_big) * pin(k_big);
+    if (ex & (int)SW_UNDERFLOW) r = pin(k_tiny) * pin(k_tiny);
+    if (ex & (int)SW_INEXACT) r = pin(k_one) / pin(k_three);
+    __asm__ __volatile__("" : : "x"(r));
+#else
     volatile double zero = 0.0, one = 1.0, big = 1e308, tiny = 1e-308, r;
     if (ex & (int)SW_INVALID) r = zero / zero;
     if (ex & (int)SW_ZERODIVIDE) r = one / zero;
@@ -233,6 +267,7 @@ static CDECL TT_NOSP int tt_feraiseexcept(int ex)
     if (ex & (int)SW_UNDERFLOW) r = tiny * tiny;
     if (ex & (int)SW_INEXACT) r = one / 3.0;
     (void)r;
+#endif
     return 0;
 }
 
