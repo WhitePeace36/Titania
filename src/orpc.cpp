@@ -39,6 +39,7 @@
 #include "util/memory_fault.h"
 #include "util/oleaut_decl.h"
 #include "util/pe_view.h"
+#include "util/plain_lock.h"
 #include "util/random.h"
 #include "util/run_dir.h"
 #include "util/sent_messages.h"
@@ -2639,6 +2640,7 @@ struct StaCall {
     HANDLE done;
     HRESULT hr;
     LONG refs;
+    StaCall *retired_next;
     void unref()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
@@ -2647,6 +2649,55 @@ struct StaCall {
         }
     }
 };
+struct MtaCall {
+    void (*f)(void *);
+    void *arg;
+    HANDLE t;
+    bool finished;
+    bool waited;
+    LONG refs;
+    MtaCall *retired_next;
+    void close_thread()
+    {
+        HANDLE h = __atomic_exchange_n(&t, nullptr, __ATOMIC_ACQ_REL);
+        if (h) tt_handle_close(h);
+    }
+    void unref()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            close_thread();
+            delete this;
+        }
+    }
+};
+pthread_mutex_t retired_call_lock = PTHREAD_MUTEX_INITIALIZER;
+StaCall *retired_sta_head = nullptr;
+MtaCall *retired_mta_head = nullptr;
+void drain_retired_calls()
+{
+    if (!__atomic_load_n(&retired_sta_head, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&retired_mta_head, __ATOMIC_ACQUIRE))
+        return;
+    StaCall *sl = nullptr;
+    MtaCall *ml = nullptr;
+    {
+        tt::PlainLock l(retired_call_lock);
+        sl = retired_sta_head; retired_sta_head = nullptr;
+        ml = retired_mta_head; retired_mta_head = nullptr;
+    }
+    while (sl) {
+        StaCall *n = sl->retired_next;
+        if (sl->done) tt_handle_close(sl->done);
+        delete sl;
+        sl = n;
+    }
+    while (ml) {
+        MtaCall *n = ml->retired_next;
+        ml->close_thread();
+        delete ml;
+        ml = n;
+    }
+}
 void sta_call_run(void *p)
 {
     StaCall *c = (StaCall *)p;
@@ -2667,19 +2718,17 @@ void sta_call_wait_unwind(void *p)
     if (c->done) fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(c->done, INFINITE);
 }
 void sta_call_clean_unwind(void *p) { ((StaCall *)p)->unref(); }
-
-struct MtaCall {
-    void (*f)(void *);
-    void *arg;
-    HANDLE t;
-    bool finished;
-    bool waited;
-    LONG refs;
-    void unref()
-    {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this;
+void sta_call_end_unwind(void *p)
+{
+    if (!tt_unwind_ending) return;
+    StaCall *c = (StaCall *)p;
+    if (__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        tt::PlainLock l(retired_call_lock);
+        c->retired_next = retired_sta_head;
+        retired_sta_head = c;
     }
-};
+}
+
 void mta_call_wait_unwind(void *p)
 {
     MtaCall *c = (MtaCall *)p;
@@ -2689,8 +2738,18 @@ void mta_call_wait_unwind(void *p)
 void mta_call_clean_unwind(void *p)
 {
     MtaCall *c = (MtaCall *)p;
-    if (c->t) { tt_handle_close(c->t); c->t = nullptr; }
-    if (c->waited) delete c; else c->unref();
+    if (c->waited) { c->close_thread(); delete c; }
+    else c->unref();
+}
+void mta_call_end_unwind(void *p)
+{
+    if (!tt_unwind_ending) return;
+    MtaCall *c = (MtaCall *)p;
+    if (__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        tt::PlainLock l(retired_call_lock);
+        c->retired_next = retired_mta_head;
+        retired_mta_head = c;
+    }
 }
 DWORD WINAPI mta_call_thread(void *p)
 {
@@ -2706,19 +2765,21 @@ void restore_export_apt_override(void *p) { export_apt_override = (long)(intptr_
 }
 HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
 {
+    drain_retired_calls();
     long here = tt_com_apartment();
     if (apt == 0 && here > 0) {
         /* COMW-2: STA calling an MTA object in the same process runs on an MTA thread while the STA pumps via
          * CoWaitForMultipleHandles directly on the thread handle (survives ExitThread/TerminateThread/uncaught SEH). */
         if (!tt_com_mta_alive() || tt_process_only_exiter()) return RPC_E_DISCONNECTED_;
-        MtaCall *c = new (std::nothrow) MtaCall{ f, arg, nullptr, false, false, 2 };
+        MtaCall *c = new (std::nothrow) MtaCall{ f, arg, nullptr, false, false, 2, nullptr };
         if (!c) return E_OUTOFMEMORY;
         DWORD err = 0;
         HANDLE t = tt_thread_create_native((void *)mta_call_thread, c, &err);
         if (!t) { delete c; return E_OUTOFMEMORY; }
-        c->t = t;
+        __atomic_store_n(&c->t, t, __ATOMIC_RELEASE);
         {
-            tt::UnwindUndo clean_undo(c, mta_call_clean_unwind, true);
+            tt::UnwindUndo end_undo(c, mta_call_end_unwind, true);
+            tt::UnwindUndo clean_undo(c, mta_call_clean_unwind, false);
             tt::UnwindUndo wait_undo(c, mta_call_wait_unwind, false);
             DWORD index;
             if (fn<HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *)>("ole32", "CoWaitForMultipleHandles")(0, INFINITE, 1, &t, &index) >= 0)
@@ -2727,19 +2788,18 @@ HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
                 c->waited = (fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(t, INFINITE) == 0);
             wait_undo.end();
             clean_undo.end();
+            end_undo.end();
         }
         bool ok = __atomic_load_n(&c->finished, __ATOMIC_ACQUIRE);
         bool waited = c->waited;
-        tt_handle_close(t);
-        c->t = nullptr;
         /* Once thread t has exited, deleting c directly also reclaims it if ExitThread/TerminateThread skipped unref. */
-        if (waited) delete c; else c->unref();
+        if (waited) { c->close_thread(); delete c; } else c->unref();
         return ok ? S_OK : (HRESULT)0x800706BEu /* RPC_S_CALL_FAILED */;
     }
     if (here <= 0 || here == apt) return run_in(apt, f, arg);
     HANDLE done = fn<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, TRUE, FALSE, nullptr);
     if (!done) return E_OUTOFMEMORY;
-    StaCall *c = new (std::nothrow) StaCall{ f, arg, done, S_OK, 2 };
+    StaCall *c = new (std::nothrow) StaCall{ f, arg, done, S_OK, 2, nullptr };
     if (!c) { tt_handle_close(done); return E_OUTOFMEMORY; }
     if (!run_async(apt, sta_call_run, c, sta_call_fail)) {
         tt_handle_close(done);
@@ -2747,13 +2807,15 @@ HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
         return RPC_E_DISCONNECTED_;
     }
     {
-        tt::UnwindUndo clean_undo(c, sta_call_clean_unwind, true);
+        tt::UnwindUndo end_undo(c, sta_call_end_unwind, true);
+        tt::UnwindUndo clean_undo(c, sta_call_clean_unwind, false);
         tt::UnwindUndo wait_undo(c, sta_call_wait_unwind, false);
         DWORD index;
         if (fn<HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *)>("ole32", "CoWaitForMultipleHandles")(0, INFINITE, 1, &c->done, &index) < 0)
             fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(c->done, INFINITE);
         wait_undo.end();
         clean_undo.end();
+        end_undo.end();
     }
     HRESULT hr = c->hr;
     c->unref();

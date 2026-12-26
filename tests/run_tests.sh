@@ -7368,6 +7368,7 @@ run "test_alim_xwxml_1440 gdi_xhr_dom (H17H-11-GDI-BEGINPAINT + SIB-ALIM-6 mshtm
 run "test_alim_xwxml_1440 msxml_ws (SIB-ALIM-17 msxml + webservices + webservices_xml artificial limits)" "TEST_ALIM_XWXML_1440 msxml_ws OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_alim_xwxml_1440.exe msxml_ws
 run "test_alim_txttbl_1440 (SIB-ALIM-18/19/20: remove artificial caps in icu, normaliz, stdctrls, gdi_text, mlang, usp10, dirwatch, nvcuda, etw, pdh)" "TEST_ALIM_TXTTBL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_alim_txttbl_1440.exe
 run "test_alim_envldr_1440 (Hunt-17 H17E-3/H17E-7 loader hook-chain SEH + SIB-ALIM-9/10/11/13/15 artificial limit removals)" "TEST_ALIM_ENVLDR_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_alim_envldr_1440.exe
+run "test_p130_wrtal_1440 (Post-Push-130 Unlocked P1s: WinRT H17G-1/2/TT-FLAKE-DW, QMGR SIB-H17AE-21, ORPC SIB-H17AE-5, OLE H17G-7/8, Fusion/msdelta SIB-FCAP-8/11, Clipboard SIB-ALIM-11)" "TEST_P130_WRTAL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p130_wrtal_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

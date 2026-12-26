@@ -115,7 +115,8 @@ static bool read_file_bytes_w(const WCHAR *path, tt::TryBuf &out)
                   3u /* OPEN_EXISTING */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
     if (h == (HANDLE)(intptr_t)-1 || !h) return false;
     int64_t sz = 0;
-    if (!gs(h, &sz) || sz < 0 || sz > 256 * 1024 * 1024) { ch(h); return false; }
+    if (!gs(h, &sz) || sz < 0) { ch(h); return false; }
+    if ((uint64_t)sz > SIZE_MAX) { ch(h); tt_set_last_error(8u /* ERROR_NOT_ENOUGH_MEMORY */); return false; }
     if (sz == 0) { ch(h); return true; }
     size_t want = (size_t)sz;
     size_t chunk_cap = std::min<size_t>(want, 64u * 1024u);
@@ -1629,7 +1630,8 @@ static void build_delta_ops(const uint8_t *src, size_t slen,
     std::unordered_map<uint64_t, size_t> index;
     if (src && slen >= 8) {
         size_t step = (slen > 256 * 1024) ? 16 : 4;
-        for (size_t i = 0; i + 8 <= slen; i += step) {
+        size_t idx_lim = std::min<size_t>(slen - 8, (size_t)UINT32_MAX);
+        for (size_t i = 0; i <= idx_lim; i += step) {
             uint64_t k = 0;
             memcpy(&k, src + i, 8);
             index.emplace(k, i);
@@ -1638,12 +1640,14 @@ static void build_delta_ops(const uint8_t *src, size_t slen,
     size_t pos = 0;
     size_t lit_start = 0;
     auto flush_lit = [&](size_t end) {
-        if (end <= lit_start) return;
-        size_t n = end - lit_start;
-        payload.push_back(0x01u); /* OP_LITERAL */
-        encode_u32_le(payload, (uint32_t)n);
-        payload.insert(payload.end(), tgt + lit_start, tgt + end);
-        op_count++;
+        while (lit_start < end) {
+            size_t n = std::min<size_t>(end - lit_start, (size_t)UINT32_MAX);
+            payload.push_back(0x01u); /* OP_LITERAL */
+            encode_u32_le(payload, (uint32_t)n);
+            payload.insert(payload.end(), tgt + lit_start, tgt + lit_start + n);
+            op_count++;
+            lit_start += n;
+        }
     };
     while (pos < tlen) {
         if (!index.empty() && pos + 8 <= tlen) {
@@ -1653,7 +1657,7 @@ static void build_delta_ops(const uint8_t *src, size_t slen,
             if (it != index.end()) {
                 size_t soff = it->second;
                 size_t mlen = 0;
-                while (soff + mlen < slen && pos + mlen < tlen && src[soff + mlen] == tgt[pos + mlen])
+                while (mlen < (size_t)UINT32_MAX && soff + mlen < slen && pos + mlen < tlen && src[soff + mlen] == tgt[pos + mlen])
                     mlen++;
                 if (mlen >= 12) {
                     flush_lit(pos);
@@ -1683,7 +1687,7 @@ static bool apply_pa30_bytes(const uint8_t *src, size_t slen,
     }
     PA30_HDR_ hdr{};
     memcpy(&hdr, delta, sizeof(hdr));
-    if (hdr.version != 1u || hdr.target_size > 256u * 1024u * 1024u ||
+    if (hdr.version != 1u || hdr.target_size > SIZE_MAX ||
         (hdr.op_count == 0u && hdr.target_size > 0u)) {
         tt_set_last_error(ERR_INVALID_DATA_);
         return false;
@@ -2031,11 +2035,26 @@ static WINAPI BOOL tt_GetDeltaInfoW(const WCHAR *lpDeltaName, DELTA_HEADER_INFO_
         tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
-    tt::TryBuf d;
-    if (!read_file_bytes_w(lpDeltaName, d)) { tt_set_last_error(ERR_FILE_NOT_FOUND_); return FALSE; }
+    using cf_t = HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    using rf_t = BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *);
+    using ch_t = BOOL (WINAPI *)(HANDLE);
+    auto cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileW");
+    auto rf = (rf_t)tt_builtin_lookup("kernel32", "ReadFile");
+    auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    if (!cf || !rf || !ch) { tt_set_last_error(ERR_FILE_NOT_FOUND_); return FALSE; }
+    HANDLE h = cf(lpDeltaName, 0x80000000u, 1u, nullptr, 3u, 0x80u, nullptr);
+    if (h == (HANDLE)(intptr_t)-1 || !h) { tt_set_last_error(ERR_FILE_NOT_FOUND_); return FALSE; }
+    uint8_t hdr_bytes[sizeof(PA30_HDR_)];
+    DWORD total = 0;
+    while (total < sizeof(hdr_bytes)) {
+        DWORD got = 0;
+        if (!rf(h, hdr_bytes + total, (DWORD)(sizeof(hdr_bytes) - total), &got, nullptr) || got == 0) break;
+        total += got;
+    }
+    ch(h);
     DELTA_INPUT_ in{};
-    in.lpcStart = d.data();
-    in.uSize = d.size();
+    in.lpcStart = hdr_bytes;
+    in.uSize = total;
     return tt_GetDeltaInfoB(in, lpHeaderInfo);
 }
 
@@ -2053,6 +2072,86 @@ static WINAPI BOOL tt_GetDeltaInfoA(const char *lpDeltaName, DELTA_HEADER_INFO_ 
     return tt_GetDeltaInfoW((const WCHAR *)w.c_str(), lpHeaderInfo);
 }
 
+struct DeltaHashStream {
+    bool is_crc = false;
+    uint32_t crc = 0;
+    EVP_MD_CTX *ctx = nullptr;
+    uint64_t zero_off[2] = { UINT64_MAX, UINT64_MAX };
+    uint64_t pos = 0;
+
+    ~DeltaHashStream() { if (ctx) EVP_MD_CTX_free(ctx); }
+    bool init(DWORD alg_id)
+    {
+        if (alg_id == 0 || alg_id == 32u || alg_id == 0x8000u) {
+            is_crc = true;
+            crc = 0;
+            return true;
+        }
+        const EVP_MD *md = (alg_id == CALG_MD5_) ? EVP_md5() : (alg_id == CALG_SHA1_) ? EVP_sha1() : nullptr;
+        if (!md) return false;
+        ctx = EVP_MD_CTX_new();
+        if (!ctx || !EVP_DigestInit_ex(ctx, md, nullptr)) return false;
+        return true;
+    }
+    void set_pe_zeroes(const uint8_t *hdr, size_t hdr_len, uint64_t total_len, DELTA_FILE_TYPE_ file_type_set)
+    {
+        DELTA_FILE_TYPE_ ft = detect_pe_filetype(hdr, hdr_len, file_type_set);
+        if (ft == DELTA_FILE_TYPE_RAW_) return;
+        uint32_t pe_off = 0;
+        uint16_t opt_sz = 0;
+        if (!tt_pe_parse_coff(hdr, hdr_len, &pe_off, nullptr, nullptr, &opt_sz)) return;
+        zero_off[0] = (uint64_t)pe_off + 8ull;
+        if (opt_sz >= 68u && (uint64_t)pe_off + 24ull + 68ull <= total_len)
+            zero_off[1] = (uint64_t)pe_off + 24ull + 64ull;
+    }
+    bool update_raw(const uint8_t *p, size_t n)
+    {
+        if (!n) return true;
+        if (is_crc) { crc = tt_crc32_update(crc, p, n); return true; }
+        return EVP_DigestUpdate(ctx, p, n) == 1;
+    }
+    bool update(const uint8_t *p, size_t n)
+    {
+        uint64_t start = pos, end = pos + n;
+        pos = end;
+        bool overlaps = false;
+        for (int k = 0; k < 2; k++) {
+            if (zero_off[k] != UINT64_MAX && zero_off[k] < end && zero_off[k] + 4ull > start)
+                overlaps = true;
+        }
+        if (!overlaps) return update_raw(p, n);
+        uint8_t tmp[4096];
+        size_t off = 0;
+        while (off < n) {
+            size_t chunk = std::min<size_t>(n - off, sizeof tmp);
+            memcpy(tmp, p + off, chunk);
+            uint64_t cs = start + off, ce = cs + chunk;
+            for (int k = 0; k < 2; k++) {
+                if (zero_off[k] == UINT64_MAX) continue;
+                uint64_t zs = zero_off[k], ze = zs + 4ull;
+                uint64_t os = std::max(cs, zs), oe = std::min(ce, ze);
+                if (os < oe) memset(tmp + (os - cs), 0, (size_t)(oe - os));
+            }
+            if (!update_raw(tmp, chunk)) return false;
+            off += chunk;
+        }
+        return true;
+    }
+    bool finish(DELTA_HASH_ &out)
+    {
+        memset(&out, 0, sizeof(out));
+        if (is_crc) {
+            out.HashSize = 4;
+            memcpy(out.HashValue, &crc, 4);
+            return true;
+        }
+        unsigned int hlen = 0;
+        if (!EVP_DigestFinal_ex(ctx, out.HashValue, &hlen)) return false;
+        out.HashSize = (DWORD)hlen;
+        return true;
+    }
+};
+
 static WINAPI BOOL tt_GetDeltaSignatureB(DELTA_FILE_TYPE_ FileTypeSet, DWORD HashAlgId,
                                          DELTA_INPUT_ Source, DELTA_HASH_ *lpHash)
 {
@@ -2061,39 +2160,56 @@ static WINAPI BOOL tt_GetDeltaSignatureB(DELTA_FILE_TYPE_ FileTypeSet, DWORD Has
         tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
-    constexpr SIZE_T kMaxDeltaSigBytes = 256u * 1024u * 1024u;
-    if (Source.uSize > kMaxDeltaSigBytes) {
-        tt_set_last_error(8u /* ERROR_NOT_ENOUGH_MEMORY */);
-        return FALSE;
-    }
-    tt::TryBuf copy;
+    DeltaHashStream hs;
+    if (!hs.init(HashAlgId)) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
     if (Source.uSize) {
-        if (!copy.append(Source.lpcStart, Source.uSize)) {
-            tt_set_last_error(8u /* ERROR_NOT_ENOUGH_MEMORY */);
-            return FALSE;
-        }
-        uint8_t *buf = (uint8_t *)const_cast<char *>(copy.data());
-        DELTA_FILE_TYPE_ ft = detect_pe_filetype(buf, copy.size(), FileTypeSet);
-        normalize_pe_inplace(buf, copy.size(), ft);
+        const uint8_t *p = (const uint8_t *)Source.lpcStart;
+        hs.set_pe_zeroes(p, Source.uSize, Source.uSize, FileTypeSet);
+        if (!hs.update(p, Source.uSize)) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
     }
-    DWORD alg = HashAlgId;
-    if (!delta_compute_hash(alg, (const uint8_t *)copy.data(), copy.size(), *lpHash)) {
-        tt_set_last_error(ERR_INVALID_DATA_);
-        return FALSE;
-    }
+    if (!hs.finish(*lpHash)) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
     return TRUE;
 }
 
 static WINAPI BOOL tt_GetDeltaSignatureW(DELTA_FILE_TYPE_ FileTypeSet, DWORD HashAlgId,
                                          const WCHAR *lpSourceName, DELTA_HASH_ *lpHash)
 {
-    if (!lpSourceName || !lpHash) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
-    tt::TryBuf src;
-    if (!read_file_bytes_w(lpSourceName, src)) { tt_set_last_error(ERR_FILE_NOT_FOUND_); return FALSE; }
-    DELTA_INPUT_ in{};
-    in.lpcStart = src.data();
-    in.uSize = src.size();
-    return tt_GetDeltaSignatureB(FileTypeSet, HashAlgId, in, lpHash);
+    if (!FileTypeSet || !lpSourceName || !lpHash || !tt_mem_writable(lpHash, sizeof(DELTA_HASH_))) {
+        tt_set_last_error(ERR_INVALID_DATA_);
+        return FALSE;
+    }
+    using cf_t = HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    using rf_t = BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *);
+    using gs_t = BOOL (WINAPI *)(HANDLE, int64_t *);
+    using ch_t = BOOL (WINAPI *)(HANDLE);
+    auto cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileW");
+    auto rf = (rf_t)tt_builtin_lookup("kernel32", "ReadFile");
+    auto gs = (gs_t)tt_builtin_lookup("kernel32", "GetFileSizeEx");
+    auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    if (!cf || !rf || !gs || !ch) { tt_set_last_error(ERR_FILE_NOT_FOUND_); return FALSE; }
+    HANDLE h = cf(lpSourceName, 0x80000000u, 1u, nullptr, 3u, 0x80u, nullptr);
+    if (h == (HANDLE)(intptr_t)-1 || !h) { tt_set_last_error(ERR_FILE_NOT_FOUND_); return FALSE; }
+    int64_t fsz = 0;
+    if (!gs(h, &fsz) || fsz < 0) { ch(h); tt_set_last_error(ERR_FILE_NOT_FOUND_); return FALSE; }
+    DeltaHashStream hs;
+    if (!hs.init(HashAlgId)) { ch(h); tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
+    constexpr size_t CHUNK = 64u * 1024u;
+    std::unique_ptr<uint8_t[], decltype(&free)> buf((uint8_t *)malloc(CHUNK), free);
+    if (!buf) { ch(h); tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
+    bool first = true;
+    for (;;) {
+        DWORD got = 0;
+        if (!rf(h, buf.get(), (DWORD)CHUNK, &got, nullptr)) { ch(h); tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
+        if (got == 0) break;
+        if (first) {
+            hs.set_pe_zeroes(buf.get(), got, (uint64_t)fsz, FileTypeSet);
+            first = false;
+        }
+        if (!hs.update(buf.get(), got)) { ch(h); tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
+    }
+    ch(h);
+    if (!hs.finish(*lpHash)) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
+    return TRUE;
 }
 
 static WINAPI BOOL tt_GetDeltaSignatureA(DELTA_FILE_TYPE_ FileTypeSet, DWORD HashAlgId,
@@ -3817,11 +3933,43 @@ static WINAPI HRESULT tt_DownloadFile(const char *szUrl, const char *szFilename,
         return (HRESULT)0x800C0008; /* INET_E_DOWNLOAD_FAILURE */
     const std::u16string &first = is_file ? dec : raw;
     const std::u16string &second = is_file ? raw : dec;
-    tt::TryBuf data;
-    if ((first.empty() || !read_file_bytes_w(reinterpret_cast<const WCHAR *>(first.c_str()), data)) &&
-        (second.empty() || second == first || !read_file_bytes_w(reinterpret_cast<const WCHAR *>(second.c_str()), data)))
+    using cf_t = HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    using rf_t = BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *);
+    using wf_t = BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *);
+    using ch_t = BOOL (WINAPI *)(HANDLE);
+    auto cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileW");
+    auto rf = (rf_t)tt_builtin_lookup("kernel32", "ReadFile");
+    auto wf = (wf_t)tt_builtin_lookup("kernel32", "WriteFile");
+    auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    if (!cf || !rf || !wf || !ch) return E_FAIL_;
+    HANDLE hin = (HANDLE)(intptr_t)-1;
+    if (!first.empty())
+        hin = cf(reinterpret_cast<const WCHAR *>(first.c_str()), 0x80000000u, 1u, nullptr, 3u, 0x80u, nullptr);
+    if ((hin == (HANDLE)(intptr_t)-1 || !hin) && !second.empty() && second != first)
+        hin = cf(reinterpret_cast<const WCHAR *>(second.c_str()), 0x80000000u, 1u, nullptr, 3u, 0x80u, nullptr);
+    if (hin == (HANDLE)(intptr_t)-1 || !hin)
         return (HRESULT)0x800C0008; /* INET_E_DOWNLOAD_FAILURE */
-    return write_file_bytes_a(f.c_str(), (const uint8_t *)data.data(), data.size()) ? S_OK_ : E_FAIL_;
+    std::u16string dst_w = ansi_to_u16(f);
+    HANDLE hout = cf(reinterpret_cast<const WCHAR *>(dst_w.c_str()), 0x40000000u /* GENERIC_WRITE */, 0u, nullptr,
+                     2u /* CREATE_ALWAYS */, 0x80u, nullptr);
+    if (hout == (HANDLE)(intptr_t)-1 || !hout) { ch(hin); return E_FAIL_; }
+    constexpr DWORD CHUNK = 64u * 1024u;
+    std::unique_ptr<uint8_t[], decltype(&free)> buf((uint8_t *)malloc(CHUNK), free);
+    bool ok = (buf != nullptr);
+    while (ok) {
+        DWORD got = 0;
+        if (!rf(hin, buf.get(), CHUNK, &got, nullptr)) { ok = false; break; }
+        if (got == 0) break;
+        DWORD off = 0;
+        while (off < got) {
+            DWORD put = 0;
+            if (!wf(hout, buf.get() + off, got - off, &put, nullptr) || put == 0) { ok = false; break; }
+            off += put;
+        }
+    }
+    ch(hout);
+    ch(hin);
+    return ok ? S_OK_ : E_FAIL_;
 }
 
 static WINAPI HRESULT tt_PurgeDownloadDirectory(const char *szDownloadDir)

@@ -720,23 +720,23 @@ class DataAdviseHolder final : public tt::Com<DataAdviseHolder, IDataAdviseHolde
         if (!(sd.advf & ADVF_NODATA) && data) {
             if (!tt_probe_com_iface(data, 4, true)) return;
             struct MedGuard { STGMEDIUM_ m; bool owned; };
-            MedGuard *mg = new (std::nothrow) MedGuard{ {}, false };
+            MedGuard *mg = static_cast<MedGuard *>(tt_heap_alloc(sizeof(MedGuard), true));
             if (!mg) return;
             tt::UnwindUndo mg_u(mg, [](void *p) {
                 MedGuard *q = static_cast<MedGuard *>(p);
                 STGMEDIUM_ m = q->m;
                 bool owned = q->owned;
-                delete q;
+                tt_heap_free(q);
                 if (owned) api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&m);
             }, false);
             HRESULT ghr = E_FAIL;
             { tt::AppCall app; ghr = data->GetData(&f, &mg->m); }
-            if (ghr < 0) { mg_u.end(); delete mg; return; }
+            if (ghr < 0) { mg_u.end(); tt_heap_free(mg); return; }
             mg->owned = true;
             { tt::AppCall app; sd.pAdvSink->OnDataChange(&f, &mg->m); }
             STGMEDIUM_ done_m = mg->m;
             mg_u.end();
-            delete mg;
+            tt_heap_free(mg);
             api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&done_m);
         } else { STGMEDIUM_ m = {}; tt::AppCall app; sd.pAdvSink->OnDataChange(&f, &m); }
     }

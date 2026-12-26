@@ -26,6 +26,7 @@
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
 #include "util/locked_copy.h"
+#include "util/plain_lock.h"
 #include "util/guid.h"
 #include "util/live_com.h"
 #include "util/str_conv.h"
@@ -134,8 +135,9 @@ public:
         pthread_mutex_destroy(&mu_);
     }
     void adopt(T *owned) noexcept { ptr_ = owned; }
-    void set(T *incoming)
+    void set(tt::IUnknown *owner, T *incoming)
     {
+        SelfPin self_pin(owner);
         if (incoming) { tt::AppCall app; incoming->AddRef(); }
         T *to_rel = nullptr;
         {
@@ -147,10 +149,11 @@ public:
                 else to_rel = old;
             }
         }
-        if (to_rel) { tt::AppCall app; to_rel->Release(); }
+        if (to_rel) tt::com_release_safe(to_rel);
     }
-    T *get()
+    T *get(tt::IUnknown *owner)
     {
+        SelfPin self_pin(owner);
         T *p = nullptr;
         {
             tt::ScopedLock l(mu_);
@@ -166,8 +169,19 @@ public:
         end_read_cb(this);
         return p;
     }
-    T *detach()
+    HRESULT get_out(tt::IUnknown *owner, T **out)
     {
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        T *p = get(owner);
+        if (!tt_poke(out, p)) {
+            if (p) tt::com_release_safe(p);
+            return E_POINTER;
+        }
+        return S_OK;
+    }
+    T *detach(tt::IUnknown *owner = nullptr)
+    {
+        SelfPin self_pin(owner);
         T *p = nullptr;
         {
             tt::ScopedLock l(mu_);
@@ -189,6 +203,16 @@ public:
         }
         end_read_cb(this);
         return p;
+    }
+    HRESULT detach_out(tt::IUnknown *owner, T **out)
+    {
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        T *p = detach(owner);
+        if (!tt_poke(out, p)) {
+            if (p) tt::com_release_safe(p);
+            return E_POINTER;
+        }
+        return S_OK;
     }
 };
 
@@ -999,7 +1023,7 @@ class CompletedAsyncOp final : public IAsyncOperation_<T> {
         HRESULT WINAPI Close() override
         {
             __atomic_store_n(&outer->closed_, 1, __ATOMIC_RELEASE);
-            outer->handler_.set(nullptr);
+            outer->handler_.set(outer, nullptr);
             return S_OK;
         }
     };
@@ -1045,17 +1069,14 @@ public:
         if (handler && !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         if (__atomic_exchange_n(&assigned_, 1, __ATOMIC_ACQ_REL) != 0) return E_ILLEGAL_DELEGATE_ASSIGNMENT_;
         if (handler) {
-            handler_.set(handler);
+            SelfPin self_pin(static_cast<IAsyncOperation_<T> *>(this));
+            handler_.set(this, handler);
             /* Close() raced in before or while storing: it is closed, nothing is invoked */
-            if (__atomic_load_n(&closed_, __ATOMIC_ACQUIRE)) { handler_.set(nullptr); return E_ILLEGAL_METHOD_CALL_; }
+            if (__atomic_load_n(&closed_, __ATOMIC_ACQUIRE)) { handler_.set(this, nullptr); return E_ILLEGAL_METHOD_CALL_; }
             tt::UnwindUndo h_undo(nullptr, [](void *p) { tt::com_release_safe(static_cast<IAsyncOperationCompletedHandler_<T> *>(p)); });
             { tt::AppCall app; handler->AddRef(); }
             h_undo.held(handler);
-            AddRef();
-            tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) { static_cast<CompletedAsyncOp *>(p)->Release(); });
             { tt::AppCall app; handler->Invoke(this, hr_ >= 0 ? 1 : 3); }
-            self_undo.end();
-            Release();
             h_undo.end();
             tt::com_release_safe(handler);
         }
@@ -1065,8 +1086,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)handler)) return E_POINTER;
         if (__atomic_load_n(&closed_, __ATOMIC_ACQUIRE)) return E_ILLEGAL_METHOD_CALL_;
-        *handler = handler_.get();
-        return S_OK;
+        return handler_.get_out(this, handler);
     }
     HRESULT WINAPI GetResults(T *results) override
     {
@@ -2046,7 +2066,7 @@ class DataWriterImpl final : public IDataWriter_ {
                 outer->closed_ = true;
                 outer->buf_ = tt::TryBuf{};
             }
-            tt::IInspectable *to_rel = outer->stream_.detach();
+            tt::IInspectable *to_rel = outer->stream_.detach(outer);
             close_and_release_stream(to_rel);
             return S_OK;
         }
@@ -2322,7 +2342,8 @@ public:
     HRESULT WINAPI StoreAsync(IAsyncOperation_<uint32_t> **operation) override
     {
         if (!tt_probe_out_ptr((void **)operation)) return E_POINTER;
-        tt::IInspectable *stm = stream_.get();
+        SelfPin self_pin(static_cast<IDataWriter_ *>(this));
+        tt::IInspectable *stm = stream_.get(this);
         if (!stm) {
             tt::ScopedLock l(mu_);
             return closed_ ? RO_E_CLOSED_ : (HRESULT)0x800710DD /* HRESULT_FROM_WIN32(ERROR_INVALID_OPERATION) */;
@@ -2411,7 +2432,8 @@ public:
     HRESULT WINAPI FlushAsync(IAsyncOperation_<uint8_t> **operation) override
     {
         if (!tt_probe_out_ptr((void **)operation)) return E_POINTER;
-        tt::IInspectable *stm = stream_.get();
+        SelfPin self_pin(static_cast<IDataWriter_ *>(this));
+        tt::IInspectable *stm = stream_.get(this);
         if (!stm) {
             tt::ScopedLock l(mu_);
             return closed_ ? RO_E_CLOSED_ : (HRESULT)0x800710DD /* HRESULT_FROM_WIN32(ERROR_INVALID_OPERATION) */;
@@ -2491,9 +2513,7 @@ public:
             tt::ScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
         }
-        tt::IInspectable *s = stream_.detach();
-        *outputStream = s;
-        return S_OK;
+        return stream_.detach_out(this, outputStream);
     }
 };
 
@@ -5000,14 +5020,12 @@ public:
     HRESULT WINAPI put_ExpirationTime(tt::IInspectable *v) override
     {
         if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG;
-        expiration_.set(v);
+        expiration_.set(this, v);
         return S_OK;
     }
     HRESULT WINAPI get_ExpirationTime(tt::IInspectable **v) override
     {
-        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-        *v = expiration_.get();
-        return S_OK;
+        return expiration_.get_out(this, v);
     }
     HRESULT WINAPI add_Dismissed(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
     HRESULT WINAPI remove_Dismissed(EventRegistrationToken) override { return S_OK; }
@@ -7989,6 +8007,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         HANDLE worker_thread = nullptr;
         DWORD worker_tid = 0;
         bool worker_ready = false;
+        int32_t worker_cb_active = 0;
         int32_t status = 0; /* Created */
         bool stop_req = false;
         bool destroyed = false;
@@ -8092,6 +8111,36 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             refs.undo(b);
         }
     }
+    static void end_worker_cb_plain(void *p)
+    {
+        Core *c = static_cast<Core *>(p);
+        tt::PlainLock l(c->mu);
+        __atomic_store_n(&c->worker_cb_active, 0, __ATOMIC_RELEASE);
+        pthread_cond_broadcast(&c->cv);
+    }
+    static void fire_with_self(Core *core, std::vector<HandlerEntry> Core::*member, tt::IInspectable *arg)
+    {
+        {
+            tt::ScopedLock l(core->mu);
+            if (core->destroyed) return;
+            __atomic_store_n(&core->worker_cb_active, 1, __ATOMIC_RELEASE);
+        }
+        tt::UnwindUndo cb_undo(core, end_worker_cb_plain, true);
+        tt::IInspectable *sender = nullptr;
+        if (core->weak) (void)core->weak->Resolve(IID_IDeviceWatcher_, &sender);
+        if (sender) {
+            tt::UnwindUndo s_undo(sender, [](void *p) { static_cast<tt::IInspectable *>(p)->Release(); });
+            fire_handlers(core, member, sender, arg);
+            s_undo.end();
+            sender->Release();
+        }
+        {
+            tt::ScopedLock l(core->mu);
+            __atomic_store_n(&core->worker_cb_active, 0, __ATOMIC_RELEASE);
+            pthread_cond_broadcast(&core->cv);
+        }
+        cb_undo.end();
+    }
     static DWORD WINAPI worker_proc(void *ctx)
     {
         Core *core = static_cast<Core *>(ctx);
@@ -8120,12 +8169,6 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             stopped_early = core->stop_req || core->destroyed;
         }
 
-        auto resolve_self = [&]() -> tt::IInspectable * {
-            tt::IInspectable *self = nullptr;
-            if (core->weak) (void)core->weak->Resolve(IID_IDeviceWatcher_, &self);
-            return self;
-        };
-
         if (!stopped_early) {
             AqsParseResult pr = parse_aqs_filter(core->filter_str);
             std::vector<DeviceInformationImpl *> devs;
@@ -8137,13 +8180,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
                 for (auto *d : devs) {
                     bool abort = false;
                     { tt::ScopedLock l(core->mu); abort = core->stop_req || core->destroyed; }
-                    if (!abort) {
-                        if (tt::IInspectable *sender = resolve_self()) {
-                            drefs.hold(sender);
-                            fire_handlers(core, &Core::added, sender, d);
-                            drefs.undo(sender);
-                        }
-                    }
+                    if (!abort) fire_with_self(core, &Core::added, d);
                     drefs.undo(d);
                 }
             }
@@ -8155,14 +8192,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
                     do_enum_done = true;
                 }
             }
-            if (do_enum_done) {
-                if (tt::IInspectable *sender = resolve_self()) {
-                    tt::UnwindUndo s_undo(sender, [](void *p) { static_cast<tt::IInspectable *>(p)->Release(); });
-                    fire_handlers(core, &Core::enum_done, sender, nullptr);
-                    s_undo.end();
-                    sender->Release();
-                }
-            }
+            if (do_enum_done) fire_with_self(core, &Core::enum_done, nullptr);
             {
                 tt::ScopedLock l(core->mu);
                 while (!core->stop_req && !core->destroyed && !tt_process_only_exiter())
@@ -8176,14 +8206,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             core->status = 4; /* Stopped */
             fire_stop = !core->destroyed;
         }
-        if (fire_stop) {
-            if (tt::IInspectable *sender = resolve_self()) {
-                tt::UnwindUndo s_undo(sender, [](void *p) { static_cast<tt::IInspectable *>(p)->Release(); });
-                fire_handlers(core, &Core::stopped, sender, nullptr);
-                s_undo.end();
-                sender->Release();
-            }
-        }
+        if (fire_stop) fire_with_self(core, &Core::stopped, nullptr);
         core_undo.end();
         core->release();
         return 0;
@@ -8253,7 +8276,30 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override
+    {
+        Core *c = core_;
+        if (c) c->retain();
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            delete this;
+            if (c) c->release();
+            return 0;
+        }
+        if (c) {
+            if (r == 1 && __atomic_load_n(&c->worker_cb_active, __ATOMIC_ACQUIRE)) {
+                typedef DWORD (WINAPI *gtid_fn)(void);
+                auto pGTID = (gtid_fn)tt_builtin_lookup("kernel32", "GetCurrentThreadId");
+                DWORD me = pGTID ? pGTID() : 0;
+                tt::ScopedLock l(c->mu);
+                while (__atomic_load_n(&c->worker_cb_active, __ATOMIC_ACQUIRE) &&
+                       c->worker_tid != me && !tt_process_only_exiter())
+                    pthread_cond_wait(&c->cv, &c->mu);
+            }
+            c->release();
+        }
+        return (ULONG)r;
+    }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IDeviceWatcher_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Devices.Enumeration.DeviceWatcher", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -8989,14 +9035,14 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IBluetoothSignalStrengthFilter_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Devices.Bluetooth.BluetoothSignalStrengthFilter", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI get_InRangeThresholdInDBm(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = in_range_.get(); return S_OK; }
-    HRESULT WINAPI put_InRangeThresholdInDBm(tt::IInspectable *v) override { if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG; in_range_.set(v); return S_OK; }
-    HRESULT WINAPI get_OutOfRangeThresholdInDBm(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = out_of_range_.get(); return S_OK; }
-    HRESULT WINAPI put_OutOfRangeThresholdInDBm(tt::IInspectable *v) override { if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG; out_of_range_.set(v); return S_OK; }
-    HRESULT WINAPI get_OutOfRangeTimeout(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = timeout_.get(); return S_OK; }
-    HRESULT WINAPI put_OutOfRangeTimeout(tt::IInspectable *v) override { if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG; timeout_.set(v); return S_OK; }
-    HRESULT WINAPI get_SamplingInterval(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = interval_.get(); return S_OK; }
-    HRESULT WINAPI put_SamplingInterval(tt::IInspectable *v) override { if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG; interval_.set(v); return S_OK; }
+    HRESULT WINAPI get_InRangeThresholdInDBm(tt::IInspectable **v) override { return in_range_.get_out(this, v); }
+    HRESULT WINAPI put_InRangeThresholdInDBm(tt::IInspectable *v) override { if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG; in_range_.set(this, v); return S_OK; }
+    HRESULT WINAPI get_OutOfRangeThresholdInDBm(tt::IInspectable **v) override { return out_of_range_.get_out(this, v); }
+    HRESULT WINAPI put_OutOfRangeThresholdInDBm(tt::IInspectable *v) override { if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG; out_of_range_.set(this, v); return S_OK; }
+    HRESULT WINAPI get_OutOfRangeTimeout(tt::IInspectable **v) override { return timeout_.get_out(this, v); }
+    HRESULT WINAPI put_OutOfRangeTimeout(tt::IInspectable *v) override { if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG; timeout_.set(this, v); return S_OK; }
+    HRESULT WINAPI get_SamplingInterval(tt::IInspectable **v) override { return interval_.get_out(this, v); }
+    HRESULT WINAPI put_SamplingInterval(tt::IInspectable *v) override { if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG; interval_.set(this, v); return S_OK; }
 };
 
 TT_GUID(IID_IBluetoothLEAdvWatcherStoppedArgs_, 0xdd40f84d, 0xe7b9, 0x43e3, 0x9c,0x04, 0x06,0x85,0xd0,0x85,0xfd,0x8c);
@@ -9066,7 +9112,7 @@ public:
     {
         weak_.init(this, &refs_);
         auto *sf = new (std::nothrow) BluetoothSignalStrengthFilterImpl();
-        if (sf) { sig_filter_.set(sf); sf->Release(); }
+        if (sf) sig_filter_.adopt(sf);
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -9090,10 +9136,10 @@ public:
     HRESULT WINAPI get_Status(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = __atomic_load_n(&status_, __ATOMIC_ACQUIRE); return S_OK; }
     HRESULT WINAPI get_ScanningMode(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = __atomic_load_n(&mode_, __ATOMIC_ACQUIRE); return S_OK; }
     HRESULT WINAPI put_ScanningMode(int32_t v) override { __atomic_store_n(&mode_, v, __ATOMIC_RELEASE); return S_OK; }
-    HRESULT WINAPI get_SignalStrengthFilter(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = sig_filter_.get(); return S_OK; }
-    HRESULT WINAPI put_SignalStrengthFilter(tt::IInspectable *v) override { if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG; sig_filter_.set(v); return S_OK; }
-    HRESULT WINAPI get_AdvertisementFilter(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = adv_filter_.get(); return S_OK; }
-    HRESULT WINAPI put_AdvertisementFilter(tt::IInspectable *v) override { if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG; adv_filter_.set(v); return S_OK; }
+    HRESULT WINAPI get_SignalStrengthFilter(tt::IInspectable **v) override { return sig_filter_.get_out(this, v); }
+    HRESULT WINAPI put_SignalStrengthFilter(tt::IInspectable *v) override { if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG; sig_filter_.set(this, v); return S_OK; }
+    HRESULT WINAPI get_AdvertisementFilter(tt::IInspectable **v) override { return adv_filter_.get_out(this, v); }
+    HRESULT WINAPI put_AdvertisementFilter(tt::IInspectable *v) override { if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG; adv_filter_.set(this, v); return S_OK; }
     HRESULT WINAPI Start() override { __atomic_store_n(&status_, 1 /* Started */, __ATOMIC_RELEASE); return S_OK; }
     HRESULT WINAPI Stop() override
     {
@@ -10102,29 +10148,38 @@ public:
     {
         if (num_buffers <= 0 || size.Width <= 0 || size.Height <= 0 || size.Width > 7680 || size.Height > 4320) return E_INVALIDARG;
         if (device && !tt_probe_com_iface(device, 3, true)) return E_INVALIDARG;
-        if (device) { tt::AppCall app; device->AddRef(); }
+        SelfPin self_pin(static_cast<IDirect3D11CaptureFramePool_ *>(this));
+        tt::UnwindUndo dev_undo(nullptr, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
+        if (device) {
+            { tt::AppCall app; device->AddRef(); }
+            dev_undo.held(device);
+        }
         tt::IInspectable *old_dev = nullptr;
-        std::vector<Direct3D11CaptureFrameImpl *> drop_q;
         bool was_closed = false;
         {
-            tt::ScopedLock l(mu_);
-            if (closed_) {
-                was_closed = true;
-            } else {
-                old_dev = dev_;
-                dev_ = device;
-                fmt_ = pixel_format;
-                max_bufs_ = num_buffers > 16 ? 16 : num_buffers;
-                size_ = size;
-                drop_q.swap(queue_);
+            std::vector<Direct3D11CaptureFrameImpl *> drop_q;
+            {
+                tt::ScopedLock l(mu_);
+                if (closed_) {
+                    was_closed = true;
+                } else {
+                    old_dev = dev_;
+                    dev_ = device;
+                    fmt_ = pixel_format;
+                    max_bufs_ = num_buffers > 16 ? 16 : num_buffers;
+                    size_ = size;
+                    drop_q.swap(queue_);
+                }
             }
+            if (!was_closed) dev_undo.end();
+            for (auto *f : drop_q) if (f) f->Release();
         }
         if (was_closed) {
-            if (device) { tt::AppCall app; device->Release(); }
+            dev_undo.end();
+            if (device) tt::com_release_safe(device);
             return RO_E_CLOSED_;
         }
-        for (auto *f : drop_q) if (f) f->Release();
-        if (old_dev) { tt::AppCall app; old_dev->Release(); }
+        if (old_dev) tt::com_release_safe(old_dev);
         return S_OK;
     }
     HRESULT WINAPI TryGetNextFrame(IDirect3D11CaptureFrame_ **result) override
@@ -13303,8 +13358,8 @@ public:
     HRESULT WINAPI put_Type(int32_t v) override { if (v < 0 || v > 3) return E_INVALIDARG; __atomic_store_n(&type_, v, __ATOMIC_RELEASE); return S_OK; }
     HRESULT WINAPI get_AppMediaId(HSTRING *v) override { std::u16string s; { tt::ScopedLock l(mu_); s = app_id_; } return make_hstring_u16_out(s, v); }
     HRESULT WINAPI put_AppMediaId(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::ScopedLock l(mu_); app_id_ = std::move(s); return S_OK; }
-    HRESULT WINAPI get_Thumbnail(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = thumb_.get(); return S_OK; }
-    HRESULT WINAPI put_Thumbnail(tt::IInspectable *v) override { if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG; thumb_.set(v); return S_OK; }
+    HRESULT WINAPI get_Thumbnail(tt::IInspectable **v) override { return thumb_.get_out(this, v); }
+    HRESULT WINAPI put_Thumbnail(tt::IInspectable *v) override { if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG; thumb_.set(this, v); return S_OK; }
     HRESULT WINAPI get_MusicProperties(IMusicDisplayProperties_ **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
@@ -13339,7 +13394,7 @@ public:
     {
         __atomic_store_n(&type_, 0, __ATOMIC_RELEASE);
         { tt::ScopedLock l(mu_); app_id_.clear(); }
-        thumb_.set(nullptr);
+        thumb_.set(this, nullptr);
         if (music_) music_->clear();
         if (video_) video_->clear();
         if (image_) image_->clear();
@@ -14943,7 +14998,7 @@ public:
         closable_.outer = this;
         weak_.init(this, &refs_);
         auto *v = new (std::nothrow) VoiceInformationImpl();
-        if (v) { voice_.set(v); v->Release(); }
+        if (v) voice_.adopt(v);
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -14979,8 +15034,8 @@ public:
     {
         return SynthesizeTextToStreamAsync(nullptr, op);
     }
-    HRESULT WINAPI put_Voice(tt::IInspectable *v) override { if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG; voice_.set(v); return S_OK; }
-    HRESULT WINAPI get_Voice(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = voice_.get(); return S_OK; }
+    HRESULT WINAPI put_Voice(tt::IInspectable *v) override { if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG; voice_.set(this, v); return S_OK; }
+    HRESULT WINAPI get_Voice(tt::IInspectable **v) override { return voice_.get_out(this, v); }
 };
 
 class SpeechSynthesizerFactory final : public tt::IActivationFactory {
@@ -18082,7 +18137,7 @@ class DataReaderImpl final : public IDataReader_ {
                 outer->buf_ = tt::TryBuf{};
                 outer->pos_ = 0;
             }
-            close_and_release_stream(outer->stream_.detach());
+            close_and_release_stream(outer->stream_.detach(outer));
             return S_OK;
         }
     } closable_;
@@ -18284,7 +18339,7 @@ public:
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
-        tt::IInspectable *stm = stream_.get();
+        tt::IInspectable *stm = stream_.get(this);
         if (!stm) {
             tt::ScopedLock l(mu_);
             return closed_ ? RO_E_CLOSED_ : (HRESULT)0x800710DD;
@@ -18352,7 +18407,7 @@ public:
         refs.undo(tmp_buf);
         auto *op = new (std::nothrow) CompletedAsyncOp<uint32_t>(IID_IAsyncOp_UINT32, hr >= 0 ? nread : 0u, hr);
         if (!op) return E_OUTOFMEMORY;
-        *operation = op;
+        if (!tt_poke(operation, static_cast<IAsyncOperation_<uint32_t> *>(op))) { op->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI DetachBuffer(IBuffer_ **buffer) override
@@ -18382,8 +18437,7 @@ public:
             tt::ScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
         }
-        *inputStream = stream_.detach();
-        return S_OK;
+        return stream_.detach_out(this, inputStream);
     }
 };
 
@@ -21559,14 +21613,12 @@ public:
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI get_RootElement(tt::IInspectable **value) override
     {
-        if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
-        *value = root_.get();
-        return S_OK;
+        return root_.get_out(this, value);
     }
     HRESULT WINAPI put_RootElement(tt::IInspectable *value) override
     {
         if (value && !tt_probe_com_iface(value, 3, true)) return E_INVALIDARG;
-        root_.set(value);
+        root_.set(this, value);
         return S_OK;
     }
     HRESULT WINAPI get_ThemeKey(HSTRING *value) override

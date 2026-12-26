@@ -15962,3 +15962,13 @@ src/file_reparse.cpp                 ^test_alim_envldr_1440\b
 src/msvcrt_printf.cpp                ^test_alim_envldr_1440\b
 src/winsqlite3.cpp                   ^test_alim_envldr_1440\b
 src/opcservices.cpp                  ^test_alim_envldr_1440\b
+# test_p130_wrtal_1440: Post-Push-130 WinRT/QMGR/ORPC/OLE/Fusion/msdelta/Clipboard P1s
+tests/test_p130_wrtal_1440.c         ^test_p130_wrtal_1440\b
+src/winrt_classes_ext.cpp            ^test_p130_wrtal_1440\b
+src/qmgr.cpp                         ^test_p130_wrtal_1440\b
+src/orpc.cpp                         ^test_p130_wrtal_1440\b
+src/ole32_ole.cpp                    ^test_p130_wrtal_1440\b
+src/oleaut32_ext.cpp                 ^test_p130_wrtal_1440\b
+src/fusion.cpp                       ^test_p130_wrtal_1440\b
+src/p3_zero_empty.cpp                ^test_p130_wrtal_1440\b
+src/clipboard.cpp                    ^test_p130_wrtal_1440\b

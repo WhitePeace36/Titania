@@ -13,6 +13,7 @@
 #include "util/code_ptr.h"
 #include "util/com_box.h"
 #include "util/dir_rm.h"
+#include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/pe_view.h"
@@ -2597,50 +2598,98 @@ static bool read_heap_str(const uint8_t *buf, size_t sz, uint32_t heap_off, uint
     return true;
 }
 
+static bool rva_to_file_off64(const uint8_t *secs, uint16_t nsec, uint64_t fsz,
+                              uint32_t rva, uint32_t need, uint64_t &out_off)
+{
+    for (uint16_t i = 0; i < nsec; i++) {
+        const uint8_t *s = secs + (size_t)i * 40u;
+        uint32_t vsz = rd_u32(s + 8);
+        uint32_t va = rd_u32(s + 12);
+        uint32_t raw_sz = rd_u32(s + 16);
+        uint32_t raw_off = rd_u32(s + 20);
+        uint32_t span = vsz ? std::min(vsz, raw_sz) : raw_sz;
+        if (rva < va || rva - va >= span) continue;
+        uint32_t delta = rva - va;
+        if (delta > raw_sz || need > raw_sz - delta) return false;
+        uint64_t off = (uint64_t)raw_off + delta;
+        if (off > fsz || need > fsz - off) return false;
+        out_off = off;
+        return true;
+    }
+    return false;
+}
+
 static HRESULT parse_clr_assembly_fd(int fd, ParsedAssemblyMeta &meta)
 {
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return HR_FILE_NOT_FOUND;
-    constexpr long long max_asm_sz = TT_64 ? (128LL * 1024 * 1024) : (64LL * 1024 * 1024);
-    if (st.st_size < 64 || st.st_size > max_asm_sz) return COR_E_ASSEMBLYEXPECTED_;
-    if (lseek(fd, 0, SEEK_SET) < 0) return COR_E_ASSEMBLYEXPECTED_;
+    if (st.st_size < 64) return COR_E_ASSEMBLYEXPECTED_;
+    const uint64_t fsz = (uint64_t)st.st_size;
 
-    ByteBuf data;
-    if (!data.alloc((size_t)st.st_size)) return E_OUTOFMEMORY;
-    if (!read_all_fd(fd, data.data(), data.size())) return COR_E_ASSEMBLYEXPECTED_;
+    uint8_t dos[64];
+    if (!tt_pread_all(fd, dos, sizeof dos, 0)) return COR_E_ASSEMBLYEXPECTED_;
+    if (dos[0] != 'M' || dos[1] != 'Z') return COR_E_ASSEMBLYEXPECTED_;
+    uint32_t pe_off = rd_u32(dos + 60);
+    if ((uint64_t)pe_off + 24ull > fsz) return COR_E_ASSEMBLYEXPECTED_;
 
-    const uint8_t *b = data.data();
-    size_t sz = data.size();
+    uint8_t nt[24];
+    if (!tt_pread_all(fd, nt, sizeof nt, (off_t)pe_off)) return COR_E_ASSEMBLYEXPECTED_;
+    if (nt[0] != 'P' || nt[1] != 'E' || nt[2] != 0 || nt[3] != 0) return COR_E_ASSEMBLYEXPECTED_;
+    uint16_t machine = rd_u16(nt + 4);
+    uint16_t num_sections = rd_u16(nt + 6);
+    uint16_t opt_sz = rd_u16(nt + 20);
+    if (num_sections == 0 || opt_sz < 96) return COR_E_ASSEMBLYEXPECTED_;
 
-    tt_pe_view pe{};
-    if (!tt_pe_parse(b, sz, &pe) || pe.num_sections == 0) return COR_E_ASSEMBLYEXPECTED_;
-    uint16_t machine = pe.machine;
-    bool is_pe64 = pe.is_pe64;
-
-    uint32_t clr_rva = 0, clr_sz = 0;
-    if (!tt_pe_dir(&pe, 14, &clr_rva, &clr_sz) || !clr_rva || clr_sz < 72)
+    uint64_t hdr_off = (uint64_t)pe_off + 24ull;
+    uint64_t hdr_span = (uint64_t)opt_sz + (uint64_t)num_sections * 40ull;
+    if (hdr_off > fsz || hdr_span > fsz - hdr_off || hdr_span > SIZE_MAX)
         return COR_E_ASSEMBLYEXPECTED_;
 
-    size_t clr_off_sz = tt_pe_rva_to_off(&pe, clr_rva, 72);
-    if (clr_off_sz == TT_PE_NO_OFF) return COR_E_ASSEMBLYEXPECTED_;
-    uint32_t clr_off = static_cast<uint32_t>(clr_off_sz);
+    ByteBuf hdr_buf;
+    if (!hdr_buf.alloc((size_t)hdr_span)) return E_OUTOFMEMORY;
+    if (!tt_pread_all(fd, hdr_buf.data(), hdr_buf.size(), (off_t)hdr_off))
+        return COR_E_ASSEMBLYEXPECTED_;
 
-    uint16_t rt_maj = rd_u16(b + clr_off + 4);
-    uint16_t rt_min = rd_u16(b + clr_off + 6);
-    uint32_t md_rva = rd_u32(b + clr_off + 8);
-    uint32_t clr_flags = rd_u32(b + clr_off + 16);
+    const uint8_t *opt = hdr_buf.data();
+    uint16_t opt_magic = rd_u16(opt);
+    bool is_pe64 = (opt_magic == 0x020Bu);
+    if (!is_pe64 && opt_magic != 0x010Bu) return COR_E_ASSEMBLYEXPECTED_;
+    uint32_t dd_off = is_pe64 ? 112u : 96u;
+    uint32_t nrva_off = is_pe64 ? 108u : 92u;
+    if (opt_sz < dd_off + 15u * 8u) return COR_E_ASSEMBLYEXPECTED_;
+    uint32_t num_rva = rd_u32(opt + nrva_off);
+    if (num_rva <= 14u) return COR_E_ASSEMBLYEXPECTED_;
 
-    size_t md_off_sz = md_rva ? tt_pe_rva_to_off(&pe, md_rva, 16) : TT_PE_NO_OFF;
-    if (md_off_sz == TT_PE_NO_OFF) return COR_E_ASSEMBLYEXPECTED_;
-    uint32_t md_off = static_cast<uint32_t>(md_off_sz);
+    uint32_t clr_rva = rd_u32(opt + dd_off + 14u * 8u);
+    uint32_t clr_sz = rd_u32(opt + dd_off + 14u * 8u + 4u);
+    if (!clr_rva || clr_sz < 72u) return COR_E_ASSEMBLYEXPECTED_;
 
-    if (rd_u32(b + md_off) != 0x424A5342u) return COR_E_ASSEMBLYEXPECTED_; /* BSJB */
-    uint32_t ver_len = rd_u32(b + md_off + 12);
-    if (ver_len > 256 || (uint64_t)md_off + 16 + ver_len + 4 > sz) return COR_E_ASSEMBLYEXPECTED_;
-    {
-        const char *vp = (const char *)(b + md_off + 16);
-        meta.clr_version.assign(vp, strnlen(vp, ver_len));
-    }
+    const uint8_t *secs = opt + opt_sz;
+    uint64_t clr_off = 0;
+    if (!rva_to_file_off64(secs, num_sections, fsz, clr_rva, 72u, clr_off))
+        return COR_E_ASSEMBLYEXPECTED_;
+
+    uint8_t cor20[72];
+    if (!tt_pread_all(fd, cor20, sizeof cor20, (off_t)clr_off)) return COR_E_ASSEMBLYEXPECTED_;
+    uint16_t rt_maj = rd_u16(cor20 + 4);
+    uint16_t rt_min = rd_u16(cor20 + 6);
+    uint32_t md_rva = rd_u32(cor20 + 8);
+    uint32_t clr_flags = rd_u32(cor20 + 16);
+
+    uint64_t md_off = 0;
+    if (!md_rva || !rva_to_file_off64(secs, num_sections, fsz, md_rva, 16u, md_off))
+        return COR_E_ASSEMBLYEXPECTED_;
+
+    uint8_t bsjb[16];
+    if (!tt_pread_all(fd, bsjb, sizeof bsjb, (off_t)md_off)) return COR_E_ASSEMBLYEXPECTED_;
+    if (rd_u32(bsjb) != 0x424A5342u) return COR_E_ASSEMBLYEXPECTED_; /* BSJB */
+    uint32_t ver_len = rd_u32(bsjb + 12);
+    if (ver_len > 256 || (uint64_t)ver_len + 20ull > fsz - md_off) return COR_E_ASSEMBLYEXPECTED_;
+
+    uint8_t ver_tail[260];
+    if (!tt_pread_all(fd, ver_tail, (size_t)ver_len + 4u, (off_t)(md_off + 16ull)))
+        return COR_E_ASSEMBLYEXPECTED_;
+    meta.clr_version.assign((const char *)ver_tail, strnlen((const char *)ver_tail, ver_len));
 
     /* Route .NET 4.x assemblies into GAC_{64,32,MSIL} (never legacy GAC root). */
     bool is_v4 = (strncmp(meta.clr_version.c_str(), "v4.", 3) == 0);
@@ -2649,55 +2698,75 @@ static HRESULT parse_clr_assembly_fd(int fd, ParsedAssemblyMeta &meta)
     else if ((clr_flags & 1u) && !(clr_flags & 2u)) meta.arch = peMSIL_;
     else meta.arch = peI386_;
 
-    size_t st_pos = (size_t)md_off + 16 + ver_len;
     /* BSJB stores Flags(2) + Streams(2) right after the padded Version string */
-    if (st_pos + 4 > sz) return COR_E_ASSEMBLYEXPECTED_;
-    uint16_t nstreams = rd_u16(b + st_pos + 2);
-    st_pos += 4;
+    uint16_t nstreams = rd_u16(ver_tail + ver_len + 2u);
+    uint64_t st_pos = md_off + 16ull + ver_len + 4ull;
 
-    uint32_t tbl_off = 0, tbl_sz = 0;
-    uint32_t str_off = 0, str_sz = 0;
-    uint32_t blob_off = 0, blob_sz = 0;
+    uint64_t tbl_off = 0, str_off = 0, blob_off = 0;
+    uint32_t tbl_sz = 0, str_sz = 0, blob_sz = 0;
 
     for (uint16_t i = 0; i < nstreams; i++) {
-        if (st_pos + 8 >= sz) return COR_E_ASSEMBLYEXPECTED_;
-        uint32_t rel = rd_u32(b + st_pos);
-        uint32_t ssz = rd_u32(b + st_pos + 4);
-        st_pos += 8;
-        size_t name_start = st_pos;
-        while (st_pos < sz && b[st_pos] != 0) st_pos++;
-        if (st_pos >= sz) return COR_E_ASSEMBLYEXPECTED_;
-        std::string sname((const char *)(b + name_start), st_pos - name_start);
-        st_pos++;
+        if (st_pos >= fsz || fsz - st_pos <= 8ull) return COR_E_ASSEMBLYEXPECTED_;
+        uint8_t shdr[8];
+        if (!tt_pread_all(fd, shdr, 8u, (off_t)st_pos)) return COR_E_ASSEMBLYEXPECTED_;
+        uint32_t rel = rd_u32(shdr);
+        uint32_t ssz = rd_u32(shdr + 4);
+        st_pos += 8ull;
+        std::string sname;
+        bool found_nul = false;
+        while (st_pos < fsz) {
+            uint8_t chunk[64];
+            size_t want = (size_t)std::min<uint64_t>(sizeof chunk, fsz - st_pos);
+            if (!tt_pread_all(fd, chunk, want, (off_t)st_pos)) return COR_E_ASSEMBLYEXPECTED_;
+            size_t n = strnlen((const char *)chunk, want);
+            sname.append((const char *)chunk, n);
+            if (n < want) {
+                st_pos += n + 1u;
+                found_nul = true;
+                break;
+            }
+            st_pos += want;
+            if (sname.size() > 4096u) return COR_E_ASSEMBLYEXPECTED_;
+        }
+        if (!found_nul) return COR_E_ASSEMBLYEXPECTED_;
         /* Align stream-name end to 4-byte boundary relative to BSJB metadata root (ECMA-335 II.24.2.2). */
-        size_t rel_st = st_pos - (size_t)md_off;
-        st_pos = (size_t)md_off + ((rel_st + 3u) & ~(size_t)3u);
+        uint64_t rel_st = st_pos - md_off;
+        st_pos = md_off + ((rel_st + 3ull) & ~3ull);
 
         /* Stream Offset is relative to metadata root (64-bit arithmetic prevents uint32 wraparound). */
-        uint64_t abs64 = (uint64_t)md_off + (uint64_t)rel;
-        if (abs64 >= sz) return COR_E_ASSEMBLYEXPECTED_;
-        uint32_t abs_off = (uint32_t)abs64;
-        if ((uint64_t)abs_off + ssz > sz) ssz = (uint32_t)(sz - abs_off);
-        if (sname == "#~" || sname == "#-") { tbl_off = abs_off; tbl_sz = ssz; }
-        else if (sname == "#Strings" || sname == "Strings") { str_off = abs_off; str_sz = ssz; }
-        else if (sname == "#Blob" || sname == "Blob") { blob_off = abs_off; blob_sz = ssz; }
+        uint64_t abs64 = md_off + (uint64_t)rel;
+        if (abs64 >= fsz) return COR_E_ASSEMBLYEXPECTED_;
+        if ((uint64_t)ssz > fsz - abs64) ssz = (uint32_t)(fsz - abs64);
+        if (sname == "#~" || sname == "#-") { tbl_off = abs64; tbl_sz = ssz; }
+        else if (sname == "#Strings" || sname == "Strings") { str_off = abs64; str_sz = ssz; }
+        else if (sname == "#Blob" || sname == "Blob") { blob_off = abs64; blob_sz = ssz; }
     }
-    if (!tbl_off || !str_off || !blob_off || tbl_sz < 24 || (uint64_t)tbl_off + tbl_sz > sz)
+    if (!tbl_off || !str_off || !blob_off || tbl_sz < 24 || (uint64_t)tbl_sz > fsz - tbl_off)
         return COR_E_ASSEMBLYEXPECTED_;
-    size_t tbl_end = (size_t)tbl_off + tbl_sz;
 
-    uint8_t heap_sizes = b[tbl_off + 6];
-    uint64_t mask_valid = rd_u64(b + tbl_off + 8);
+    ByteBuf tbl_buf, str_buf, blob_buf;
+    if (!tbl_buf.alloc(tbl_sz) || !str_buf.alloc(str_sz) || (blob_sz && !blob_buf.alloc(blob_sz)))
+        return E_OUTOFMEMORY;
+    if (!tt_pread_all(fd, tbl_buf.data(), tbl_sz, (off_t)tbl_off) ||
+        !tt_pread_all(fd, str_buf.data(), str_sz, (off_t)str_off) ||
+        (blob_sz && !tt_pread_all(fd, blob_buf.data(), blob_sz, (off_t)blob_off)))
+        return COR_E_ASSEMBLYEXPECTED_;
+
+    const uint8_t *tb = tbl_buf.data();
+    size_t tbl_end = tbl_sz;
+
+    uint8_t heap_sizes = tb[6];
+    uint64_t mask_valid = rd_u64(tb + 8);
     uint32_t str_idx_sz  = (heap_sizes & 1) ? 4u : 2u;
     uint32_t guid_idx_sz = (heap_sizes & 2) ? 4u : 2u;
     uint32_t blob_idx_sz = (heap_sizes & 4) ? 4u : 2u;
 
-    size_t cur = (size_t)tbl_off + 24;
+    size_t cur = 24;
     uint32_t rows[64] = {};
     for (int t = 0; t < 64; t++) {
         if (mask_valid & (1ULL << t)) {
             if (cur + 4 > tbl_end) return COR_E_ASSEMBLYEXPECTED_;
-            rows[t] = rd_u32(b + cur);
+            rows[t] = rd_u32(tb + cur);
             cur += 4;
         }
     }
@@ -2723,24 +2792,24 @@ static HRESULT parse_clr_assembly_fd(int fd, ParsedAssemblyMeta &meta)
 
     if (!has_tbl[0x20] || rows[0x20] == 0) return COR_E_ASSEMBLYEXPECTED_;
     size_t aoff = tbl_offsets[0x20];
-    meta.version[0] = rd_u16(b + aoff + 4);
-    meta.version[1] = rd_u16(b + aoff + 6);
-    meta.version[2] = rd_u16(b + aoff + 8);
-    meta.version[3] = rd_u16(b + aoff + 10);
+    meta.version[0] = rd_u16(tb + aoff + 4);
+    meta.version[1] = rd_u16(tb + aoff + 6);
+    meta.version[2] = rd_u16(tb + aoff + 8);
+    meta.version[3] = rd_u16(tb + aoff + 10);
 
     size_t fld = aoff + 16; /* past HashAlgId(4) + Ver(8) + Flags(4) */
-    uint32_t pk_idx = (blob_idx_sz == 4) ? rd_u32(b + fld) : rd_u16(b + fld);
+    uint32_t pk_idx = (blob_idx_sz == 4) ? rd_u32(tb + fld) : rd_u16(tb + fld);
     fld += blob_idx_sz;
-    uint32_t name_idx = (str_idx_sz == 4) ? rd_u32(b + fld) : rd_u16(b + fld);
+    uint32_t name_idx = (str_idx_sz == 4) ? rd_u32(tb + fld) : rd_u16(tb + fld);
     fld += str_idx_sz;
-    uint32_t cult_idx = (str_idx_sz == 4) ? rd_u32(b + fld) : rd_u16(b + fld);
+    uint32_t cult_idx = (str_idx_sz == 4) ? rd_u32(tb + fld) : rd_u16(tb + fld);
 
-    if (!read_heap_str(b, sz, str_off, str_sz, name_idx, meta.name) || meta.name.empty())
+    if (!read_heap_str(str_buf.data(), str_sz, 0, str_sz, name_idx, meta.name) || meta.name.empty())
         return COR_E_ASSEMBLYEXPECTED_;
     if (!is_safe_path_component(meta.name))
         return FUSION_E_INVALID_NAME_;
     if (cult_idx != 0) {
-        if (!read_heap_str(b, sz, str_off, str_sz, cult_idx, meta.culture))
+        if (!read_heap_str(str_buf.data(), str_sz, 0, str_sz, cult_idx, meta.culture))
             return COR_E_ASSEMBLYEXPECTED_;
         if (!meta.culture.empty() && !is_safe_path_component(meta.culture, false))
             return FUSION_E_INVALID_NAME_;
@@ -2749,9 +2818,9 @@ static HRESULT parse_clr_assembly_fd(int fd, ParsedAssemblyMeta &meta)
     if (pk_idx != 0 && pk_idx < blob_sz) {
         uint32_t blen = 0;
         size_t bdata = 0;
-        if (decode_compressed_uint(b, sz, (size_t)blob_off + pk_idx, blen, bdata) &&
-            blen > 0 && bdata + blen <= sz) {
-            if (compute_pubkey_token(b + bdata, blen, meta.pubkey_token))
+        if (decode_compressed_uint(blob_buf.data(), blob_sz, pk_idx, blen, bdata) &&
+            blen > 0 && bdata + blen <= blob_sz) {
+            if (compute_pubkey_token(blob_buf.data() + bdata, blen, meta.pubkey_token))
                 meta.has_pubkey = true;
         }
     }
@@ -2761,9 +2830,9 @@ static HRESULT parse_clr_assembly_fd(int fd, ParsedAssemblyMeta &meta)
         uint32_t frow_sz = clr_table_row_size(0x26, rows, str_idx_sz, guid_idx_sz, blob_idx_sz);
         for (uint32_t i = 0; i < rows[0x26]; i++) {
             size_t rpos = foff + (size_t)i * frow_sz + 4;
-            uint32_t fidx = (str_idx_sz == 4) ? rd_u32(b + rpos) : rd_u16(b + rpos);
+            uint32_t fidx = (str_idx_sz == 4) ? rd_u32(tb + rpos) : rd_u16(tb + rpos);
             std::string fn;
-            if (!read_heap_str(b, sz, str_off, str_sz, fidx, fn) || fn.empty())
+            if (!read_heap_str(str_buf.data(), str_sz, 0, str_sz, fidx, fn) || fn.empty())
                 return COR_E_ASSEMBLYEXPECTED_;
             if (!is_safe_path_component(fn))
                 return FUSION_E_INVALID_NAME_;

@@ -2775,7 +2775,7 @@ HRESULT WINAPI OleFontPropBagTearOff::Load(tt::IUnknown *pPropBag, tt::IUnknown 
     if (!pPropBag || !tt_probe_com_iface(pPropBag, 4, true)) return E_POINTER;
     SelfPin self_pin(static_cast<IFont_ *>(o));
     struct VarPair { VARIANT v, t; };
-    VarPair *vp = new (std::nothrow) VarPair;
+    VarPair *vp = static_cast<VarPair *>(tt_heap_alloc(sizeof(VarPair), true));
     if (!vp) return E_OUTOFMEMORY;
     tt_VariantInit(&vp->v);
     tt_VariantInit(&vp->t);
@@ -2783,12 +2783,16 @@ HRESULT WINAPI OleFontPropBagTearOff::Load(tt::IUnknown *pPropBag, tt::IUnknown 
         auto *x = static_cast<VarPair *>(p);
         tt_VariantClear(&x->t);
         tt_VariantClear(&x->v);
-        delete x;
+        tt_heap_free(x);
     });
     HRESULT ret = S_OK;
     for (int i = 0; i < 7; i++) {
+        WCHAR pname[20];
+        size_t n = 0;
+        while (n < 19 && font_props[i].name[n]) { pname[n] = (WCHAR)font_props[i].name[n]; n++; }
+        pname[n] = 0;
         HRESULT hr;
-        { tt::AppCall app; hr = ((tt_oleaut_com::IPropertyBag_font *)pPropBag)->Read((const WCHAR *)font_props[i].name, &vp->v, pErrorLog); }
+        { tt::AppCall app; hr = ((tt_oleaut_com::IPropertyBag_font *)pPropBag)->Read(pname, &vp->v, pErrorLog); }
         if (hr == E_INVALIDARG) { tt_VariantClear(&vp->v); continue; }   /* a property the bag does not have keeps its value */
         if (hr < 0) { tt_VariantClear(&vp->v); ret = hr; break; }
         hr = tt_VariantChangeTypeEx(&vp->t, &vp->v, 0x0409, 0, font_props[i].vt);
@@ -2806,7 +2810,7 @@ HRESULT WINAPI OleFontPropBagTearOff::Load(tt::IUnknown *pPropBag, tt::IUnknown 
         if (hr < 0) { ret = hr; break; }
     }
     vp_undo.end();
-    delete vp;
+    tt_heap_free(vp);
     return ret;
 }
 HRESULT WINAPI OleFontPropBagTearOff::Save(tt::IUnknown *pPropBag, BOOL, BOOL)
@@ -2828,7 +2832,14 @@ HRESULT WINAPI OleFontPropBagTearOff::Save(tt::IUnknown *pPropBag, BOOL, BOOL)
     }
     {
         tt::UnwindUndo bstr_undo(static_cast<void *>(v[0].bstrVal), [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
-        for (int i = 0; i < 7 && hr >= 0; i++) { tt::AppCall app; hr = ((tt_oleaut_com::IPropertyBag_font *)pPropBag)->Write((const WCHAR *)font_props[i].name, &v[i]); }
+        for (int i = 0; i < 7 && hr >= 0; i++) {
+            WCHAR pname[20];
+            size_t n = 0;
+            while (n < 19 && font_props[i].name[n]) { pname[n] = (WCHAR)font_props[i].name[n]; n++; }
+            pname[n] = 0;
+            tt::AppCall app;
+            hr = ((tt_oleaut_com::IPropertyBag_font *)pPropBag)->Write(pname, &v[i]);
+        }
         bstr_undo.end();
     }
     tt_VariantClear(&v[0]);
@@ -2845,12 +2856,18 @@ static HRESULT read_picture_stream(IStream_ *stm, LONG lSize, uint8_t **out, siz
     constexpr size_t MAX_PIC_BYTES = 64u << 20;
     *out = nullptr; *total = 0;
     if (!stm || !tt_probe_com_iface(stm, 4, true)) return E_POINTER;
-    auto read_stm = [stm](uint8_t *dst, size_t len, size_t *done) {   /* up to len bytes; *done < len: the stream ended */
+    static constexpr size_t STAGE_SZ = 64u * 1024u;
+    uint8_t *stage = static_cast<uint8_t *>(tt_heap_alloc(STAGE_SZ, false));
+    if (!stage) return E_OUTOFMEMORY;
+    tt::UnwindUndo stage_undo(stage, tt_heap_free);
+    auto read_stm = [stm, stage](uint8_t *dst, size_t len, size_t *done) {   /* up to len bytes; *done < len: the stream ended */
         for (*done = 0; *done < len; ) {
+            ULONG want = (ULONG)std::min<size_t>(len - *done, STAGE_SZ);
             ULONG got = 0;
             HRESULT hr;
-            { tt::AppCall app; hr = stm->Read(dst + *done, (ULONG)(len - *done), &got); }
-            if (got > len - *done) return E_FAIL;
+            { tt::AppCall app; hr = stm->Read(stage, want, &got); }
+            if (got > want) return E_FAIL;
+            if (got) memcpy(dst + *done, stage, got);
             if (hr < 0 || got == 0) break;
             *done += got;
         }
@@ -2861,33 +2878,35 @@ static HRESULT read_picture_stream(IStream_ *stm, LONG lSize, uint8_t **out, siz
     for (unsigned headers = 0; ; headers++) {
         /* never past the size the caller named: the stream may hold more objects behind a tiny picture */
         size_t peek = lSize > 0 && (size_t)lSize < sizeof first ? (size_t)lSize : sizeof first;
-        if (read_stm(first, peek, &nfirst) < 0) return E_FAIL;
+        if (read_stm(first, peek, &nfirst) < 0) { stage_undo.end(); tt_heap_free(stage); return E_FAIL; }
         if (nfirst != sizeof first || memcmp(first, "lt\0\0", 4) != 0) break;
         uint32_t n = 0;
         memcpy(&n, first + 4, 4);
-        if (n > MAX_PIC_BYTES) return E_OUTOFMEMORY;
-        if (headers >= 4096) return E_FAIL;
-        if (!n) return S_OK;
+        if (n > MAX_PIC_BYTES) { stage_undo.end(); tt_heap_free(stage); return E_OUTOFMEMORY; }
+        if (headers >= 4096) { stage_undo.end(); tt_heap_free(stage); return E_FAIL; }
+        if (!n) { stage_undo.end(); tt_heap_free(stage); return S_OK; }
         lSize = (LONG)n;
     }
-    if (lSize > 0 && (size_t)lSize > MAX_PIC_BYTES) return E_OUTOFMEMORY;
+    if (lSize > 0 && (size_t)lSize > MAX_PIC_BYTES) { stage_undo.end(); tt_heap_free(stage); return E_OUTOFMEMORY; }
     size_t limit = lSize > 0 ? (size_t)lSize : MAX_PIC_BYTES, cap = lSize > 0 ? limit : 16384, n = nfirst;
     uint8_t *buf = (uint8_t *)malloc(cap);   /* nfirst <= cap: peek is bounded by lSize */
-    if (!buf) return E_OUTOFMEMORY;
+    if (!buf) { stage_undo.end(); tt_heap_free(stage); return E_OUTOFMEMORY; }
     tt::UnwindUndo buf_undo(buf, free);
     memcpy(buf, first, nfirst);
     for (;;) {
         size_t got = 0;
-        if (read_stm(buf + n, cap - n, &got) < 0) { buf_undo.end(); free(buf); return E_FAIL; }
+        if (read_stm(buf + n, cap - n, &got) < 0) { buf_undo.end(); free(buf); stage_undo.end(); tt_heap_free(stage); return E_FAIL; }
         n += got;
         if (n < cap || cap == limit) break;
         size_t ncap = std::min(cap * 2, limit);
         uint8_t *nb = (uint8_t *)realloc(buf, ncap);
-        if (!nb) { buf_undo.end(); free(buf); return E_OUTOFMEMORY; }
+        if (!nb) { buf_undo.end(); free(buf); stage_undo.end(); tt_heap_free(stage); return E_OUTOFMEMORY; }
         buf = nb; cap = ncap;
         buf_undo.held(buf);
     }
     buf_undo.end();
+    stage_undo.end();
+    tt_heap_free(stage);
     if (!n) { free(buf); return E_FAIL; }
     *out = buf; *total = n;
     return S_OK;
@@ -2896,6 +2915,7 @@ static HRESULT read_picture_stream(IStream_ *stm, LONG lSize, uint8_t **out, siz
 HRESULT WINAPI OlePicPersistTearOff::Load(IStream_ *pStm)
 {
     if (!pStm || !tt_probe_com_iface(pStm, 4, true)) return E_POINTER;
+    SelfPin self_pin(static_cast<IPicture_ *>(o));
     uint8_t *buf;
     size_t total;
     HRESULT hr = read_picture_stream(pStm, 0, &buf, &total);
@@ -2914,6 +2934,7 @@ HRESULT WINAPI OlePicPersistTearOff::Load(IStream_ *pStm)
 HRESULT WINAPI OlePicPersistTearOff::Save(IStream_ *pStm, BOOL)
 {
     if (!pStm || !tt_probe_com_iface(pStm, 5, true)) return E_POINTER;
+    SelfPin self_pin(static_cast<IPicture_ *>(o));
     auto csohg = ext_api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **)>("ole32", "CreateStreamOnHGlobal");
     if (!csohg) return E_FAIL;
     IStream_ *mem = nullptr;
@@ -2928,11 +2949,18 @@ HRESULT WINAPI OlePicPersistTearOff::Save(IStream_ *pStm, BOOL)
     hr = stream_write_exact(pStm, hdr, 8);
     if (hr >= 0 && sz > 0) {
         mem->Seek(0, 0, nullptr);
-        uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+        constexpr ULONG CHUNK = 64u * 1024u;
+        ULONG stage_sz = (ULONG)std::min<uint64_t>((uint64_t)sz, CHUNK);
+        uint8_t *buf = static_cast<uint8_t *>(tt_heap_alloc(stage_sz, false));
         if (!buf) return E_OUTOFMEMORY;
-        refs.hold(buf, free);
-        hr = stream_read_exact(mem, buf, (ULONG)sz);
-        if (hr >= 0) hr = stream_write_exact(pStm, buf, (ULONG)sz);
+        refs.hold(buf, tt_heap_free);
+        ULONG rem = (ULONG)sz;
+        while (rem > 0 && hr >= 0) {
+            ULONG chunk = rem < stage_sz ? rem : stage_sz;
+            hr = stream_read_exact(mem, buf, chunk);
+            if (hr >= 0) hr = stream_write_exact(pStm, buf, chunk);
+            rem -= chunk;
+        }
         refs.undo(buf);
     }
     return hr;

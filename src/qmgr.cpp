@@ -2700,20 +2700,33 @@ static TransferError transfer_file(Transfer &t, FileData &f)
 
 /* ---- the end of a job is told to the program: its interface, or if that fails the command line ---- */
 struct CallbackCall {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::shared_ptr<NotifyRef> iface;
     std::shared_ptr<JobData> job;
     std::shared_ptr<FileData> file;
     TransferError error;
+    std::u16string prog, params;
+    ~CallbackCall() { pthread_mutex_destroy(&mu); }
+    std::shared_ptr<NotifyRef> take_iface()
+    {
+        tt::ScopedLock l(mu);
+        return std::move(iface);
+    }
+};
+struct IfacePin {
+    std::shared_ptr<NotifyRef> iface;
 };
 static HRESULT WINAPI call_interface(void *p)
 {
     CallbackCall &c = *(CallbackCall *)p;
-    tt::UnwindUndo iface_undo(&c, [](void *x) { static_cast<CallbackCall *>(x)->iface.reset(); });
+    IfacePin *pin = new (std::nothrow) IfacePin{ c.take_iface() };
+    if (!pin) return E_OUTOFMEMORY;
+    tt::UnwindUndo pin_undo(pin, [](void *x) { delete static_cast<IfacePin *>(x); });
     IBackgroundCopyCallback_ *cb = nullptr;
     HRESULT hr = E_NOINTERFACE;
-    if (c.iface && tt_probe_com_slots(c.iface->p, { 0 }, false)) {
+    if (pin->iface && tt_probe_com_slots(pin->iface->p, { 0 }, false)) {
         tt::AppCall app;
-        hr = c.iface->p->QueryInterface(IID_IBackgroundCopyCallback_, (void **)&cb);
+        hr = pin->iface->p->QueryInterface(IID_IBackgroundCopyCallback_, (void **)&cb);
     }
     if (hr >= 0 && !tt_probe_com_iface(cb, 6, true)) hr = E_NOINTERFACE;
     if (hr >= 0) {
@@ -2729,50 +2742,55 @@ static HRESULT WINAPI call_interface(void *p)
             hr = c.error.code == S_OK ? cb->JobTransferred(job) : cb->JobError(job, err);
         }
     }
-    c.iface.reset();   /* its last Release belongs on this thread too */
-    iface_undo.end();
+    pin_undo.end();
+    delete pin;   /* its last Release belongs on this thread too */
     return hr;
 }
 static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
 {
-    CallbackCall c;
-    std::u16string prog, params;
+    CallbackCall *c = new (std::nothrow) CallbackCall();
+    if (!c) return;
+    tt::UnwindUndo c_undo(c, [](void *x) { delete static_cast<CallbackCall *>(x); });
     {
         tt::ScopedLock l(job->mu);
-        if (job->run != run) return;
+        if (job->run != run) { c_undo.end(); delete c; return; }
         const bool ok = job->state == BG_JOB_STATE_TRANSFERRED_;
-        if ((job->notify_flags & BG_NOTIFY_DISABLE_) || !(job->notify_flags & (ok ? BG_NOTIFY_JOB_TRANSFERRED_ : BG_NOTIFY_JOB_ERROR_))) return;
-        c.iface = job->notify_iface;
-        c.job = job;
-        if (!ok) { c.error = job->error; c.file = job->error_file; }
-        prog = job->notify_prog;
-        params = job->notify_params;
+        if ((job->notify_flags & BG_NOTIFY_DISABLE_) || !(job->notify_flags & (ok ? BG_NOTIFY_JOB_TRANSFERRED_ : BG_NOTIFY_JOB_ERROR_))) {
+            c_undo.end(); delete c; return;
+        }
+        c->iface = job->notify_iface;
+        c->job = job;
+        if (!ok) { c->error = job->error; c->file = job->error_file; }
+        c->prog = job->notify_prog;
+        c->params = job->notify_params;
     }
-    if (c.iface) {
+    if (c->iface) {
         /* in the apartment the program gave it in, as COM would; the apartment's thread has to dispatch messages for that */
         HRESULT in = api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
         tt::UnwindUndo uninit_undo(in >= 0 ? (void *)1 : nullptr, [](void *) {
             api<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
         });
-        tt::UnwindUndo iface_undo(&c, [](void *x) { static_cast<CallbackCall *>(x)->iface.reset(); });
         HRESULT hr;
         {
             tt::CallRefs home_refs;
-            IContextCallback_ *home = c.iface->home;
+            IContextCallback_ *home = c->iface->home;
             if (home) {
                 home->AddRef();
                 home_refs.hold(home, [](void *x) { static_cast<IContextCallback_ *>(x)->Release(); });
             }
-            hr = home ? home->ContextCallback(call_interface, &c, &IID_IBackgroundCopyCallback_, 5, nullptr) : call_interface(&c);
+            hr = home ? home->ContextCallback(call_interface, c, &IID_IBackgroundCopyCallback_, 5, nullptr) : call_interface(c);
         }
-        c.iface.reset();
-        iface_undo.end();
+        c->take_iface();
         if (in >= 0) {
             uninit_undo.end();
             api<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
         }
-        if (hr >= 0) return;
+        if (hr >= 0) { c_undo.end(); delete c; return; }
     }
+    std::u16string prog = std::move(c->prog);
+    std::u16string params = std::move(c->params);
+    c_undo.end();
+    delete c;
     if (prog.empty()) return;
     struct { DWORD cb; void *p[3]; DWORD d[8]; WORD w[2]; void *q[4]; } si = {};   /* STARTUPINFOW */
     static_assert(sizeof si == (sizeof(void *) == 8 ? 104 : 68), "STARTUPINFOW");
