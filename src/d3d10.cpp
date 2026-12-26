@@ -941,6 +941,7 @@ struct EffectVarImpl final : ID3D10EffectVariable_ {
     std::vector<void *> resources; /* AddRef'd COM objects (SRV/RTV/DSV) */
     void *d3d_buf = nullptr;       /* AddRef'd ID3D10Buffer for cbuffer */
     bool dirty = true;             /* cbuffer: data not yet in d3d_buf (Apply uploads it) */
+    bool user_managed = false;     /* SetConstantBuffer(non-null): app owns GPU buffer updates */
     void *d3d_tbuf = nullptr;      /* AddRef'd ID3D10ShaderResourceView for tbuffer */
     std::vector<EffectVarImpl *> annotations, members, elements;
 
@@ -1156,19 +1157,7 @@ struct EffectPassImpl final : ID3D10EffectPass_ {
         return invalid_var();
     }
     HRESULT WINAPI Apply(UINT) override;
-    HRESULT WINAPI ComputeStateBlockMask(void *m) override
-    {
-        if (!valid) return E_FAIL;
-        if (!m || !user_writable(m, sizeof(D3D10_STATE_BLOCK_MASK_))) return E_INVALIDARG;
-        auto *mask = (D3D10_STATE_BLOCK_MASK_ *)m;
-        if (has_shader[0]) mask->VS = 1;
-        if (has_shader[1]) mask->GS = 1;
-        if (has_shader[2]) mask->PS = 1;
-        if (has_blend || has_blend_factor || has_sample_mask) mask->OMBlendState = 1;
-        if (has_ds || has_stencil_ref) mask->OMDepthStencilState = 1;
-        if (has_rs) mask->RSRasterizerState = 1;
-        return S_OK;
-    }
+    HRESULT WINAPI ComputeStateBlockMask(void *m) override;
 };
 
 struct EffectTechniqueImpl final : ID3D10EffectTechnique_ {
@@ -1415,6 +1404,8 @@ HRESULT WINAPI CbView::SetConstantBuffer(void *buf)
     if (buf && !tt::com_addref_safe((tt::IUnknown *)buf)) return E_INVALIDARG;
     void *old = v->d3d_buf;
     v->d3d_buf = buf;
+    v->user_managed = (buf != nullptr);
+    if (!buf) v->dirty = true;
     if (old) tt::com_release_safe((tt::IUnknown *)old);
     return S_OK;
 }
@@ -2484,12 +2475,45 @@ HRESULT WINAPI EffectPassImpl::GetDesc(D3D10_PASS_DESC_ *d)
  * backing store or not USAGE_DEFAULT is left alone instead of over-reading. */
 static void upload_cb(tt::IUnknown *dev, EffectVarImpl *cb, void *buf)
 {
-    if (!cb->dirty) return;
+    if (cb->user_managed || !cb->dirty) return;
     D3D10_BUFFER_DESC_ bd{};
     dev_call((tt::IUnknown *)buf, 12 /* ID3D10Buffer::GetDesc */, &bd);
     if (bd.Usage != 0 /* DEFAULT */ || bd.ByteWidth > cb->data.size()) return;
     dev_call(dev, 34 /* UpdateSubresource */, buf, 0u, (const void *)nullptr, (const void *)cb->data.data(), 0u, 0u);
     cb->dirty = false;
+}
+HRESULT WINAPI EffectPassImpl::ComputeStateBlockMask(void *m)
+{
+    if (!valid) return E_FAIL;
+    if (!m || !user_writable(m, sizeof(D3D10_STATE_BLOCK_MASK_))) return E_INVALIDARG;
+    auto *mask = (D3D10_STATE_BLOCK_MASK_ *)m;
+    static constexpr UINT cb_dst[3]  = { 8, 12, 16 };
+    static constexpr UINT srv_dst[3] = { 7, 11, 15 };
+    static constexpr UINT smp_dst[3] = { 6, 10, 14 };
+    if (has_shader[0]) mask->VS = 1;
+    if (has_shader[1]) mask->GS = 1;
+    if (has_shader[2]) mask->PS = 1;
+    for (int st = 0; st < 3; st++) {
+        if (!has_shader[st] || !owner || !shader_var[st] || !shader_var[st]->owner || shader_var[st]->shader_base == 0xffffffffu) continue;
+        auto *so = shader_var[st]->owner;
+        uint64_t spos = (uint64_t)shader_var[st]->shader_base + cur_shader_idx(st);
+        if (spos >= so->shaders.size()) continue;
+        for (const auto &rb : so->shaders[(size_t)spos].rdef_binds) {
+            if (rb.rtype == 0 && rb.bpt < 14u) {
+                for (auto *cb : owner->cbuffers) if (cb->name == rb.name) { mask_capture(mask, cb_dst[st], rb.bpt, 1u, true); break; }
+            } else if (rb.rtype == 1 && rb.bpt < 128u) {
+                for (auto *cb : owner->cbuffers) if (cb->name == rb.name) { mask_capture(mask, srv_dst[st], rb.bpt, 1u, true); break; }
+            } else if (rb.rtype == 2 && rb.bpt < 128u) {
+                for (auto *g : owner->globals) if (g->name == rb.name) { mask_capture(mask, srv_dst[st], rb.bpt, std::min<UINT>(rb.bcnt ? rb.bcnt : 1u, 128u - rb.bpt), true); break; }
+            } else if (rb.rtype == 3 && rb.bpt < 16u) {
+                for (auto *g : owner->globals) if (g->name == rb.name) { mask_capture(mask, smp_dst[st], rb.bpt, std::min<UINT>(rb.bcnt ? rb.bcnt : 1u, 16u - rb.bpt), true); break; }
+            }
+        }
+    }
+    if (has_blend || has_blend_factor || has_sample_mask) mask->OMBlendState = 1;
+    if (has_ds || has_stencil_ref) mask->OMDepthStencilState = 1;
+    if (has_rs) mask->RSRasterizerState = 1;
+    return S_OK;
 }
 HRESULT WINAPI EffectPassImpl::Apply(UINT)
 {

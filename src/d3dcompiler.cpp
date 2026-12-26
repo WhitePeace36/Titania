@@ -406,7 +406,10 @@ HRESULT new_blob_impl(const void *src, size_t n, ID3DBlob_ **out)
     if (!b || !(b->p = calloc(1, n ? n : 1))) { if (b) b->Release(); return E_OUTOFMEMORY_; }
     b->n = n;
     if (src && n) memcpy(b->p, src, n);
-    *out = b;
+    if (!tt_poke(out, static_cast<ID3DBlob_ *>(b))) {
+        b->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -1042,6 +1045,8 @@ struct guest_include_state {
             }
         }
     }
+    ID3DBlob_ *loc_s = nullptr;
+    ID3DBlob_ *loc_e = nullptr;
     ~guest_include_state() { drain(false); }
 };
 
@@ -1049,6 +1054,8 @@ void guest_inc_unwind(void *p)
 {
     auto *st = (guest_include_state *)p;
     if (!st) return;
+    if (st->loc_s) { st->loc_s->Release(); st->loc_s = nullptr; }
+    if (st->loc_e) { st->loc_e->Release(); st->loc_e = nullptr; }
     st->drain(true);
     delete st;
 }
@@ -1197,8 +1204,9 @@ template <unsigned V> HRESULT compile2_impl(const void *data, SIZE_T size, const
     } else if (inc) {
         use_inc = &ginc;
     }
-    ID3DBlob_ *discard = nullptr;
-    ID3DBlob_ **out_shader = shader ? shader : &discard;
+    ID3DBlob_ *s_local = nullptr, *e_local = nullptr;
+    ID3DBlob_ **ps = gst ? &gst->loc_s : &s_local;
+    ID3DBlob_ **pe = errors ? (gst ? &gst->loc_e : &e_local) : nullptr;
     const void *use_data = size ? (const void *)data_snap.data() : (const void *)"";
     const void *use_sdata = ssize ? (const void *)sdata_snap.data() : nullptr;
     HRESULT hr = E_FAIL_;
@@ -1207,13 +1215,29 @@ template <unsigned V> HRESULT compile2_impl(const void *data, SIZE_T size, const
         hr = vk.compile2(use_data, size, file ? file_copy.c_str() : nullptr,
                          defs ? def_copy.data() : nullptr, use_inc,
                          entry ? entry_copy.c_str() : nullptr, target_copy.c_str(),
-                         flags, eff, sflags, use_sdata, ssize, out_shader, errors, V);
+                         flags, eff, sflags, use_sdata, ssize, ps, pe, V);
         ginc_undo.end();
     }
+    ID3DBlob_ *bs = *ps, *be = pe ? *pe : nullptr;
+    if (gst) { gst->loc_s = nullptr; gst->loc_e = nullptr; }
     delete gst;
-    if (discard) discard->Release();
     if (hr == E_NOTIMPL) hr = D3DERR_INVALIDCALL_;
-    if (hr >= 0 && shader && *shader) { fix_dxbc_uint_neg(shader); fix_dxbc_sig_masks(*shader); }
+    if (hr >= 0 && shader && bs) { fix_dxbc_uint_neg(&bs); fix_dxbc_sig_masks(bs); }
+    if (shader) {
+        if (bs && !tt_poke(shader, bs)) {
+            bs->Release();
+            if (be) be->Release();
+            return E_INVALIDARG_;
+        }
+    } else if (bs) {
+        bs->Release();
+        bs = nullptr;
+    }
+    if (errors && be && !tt_poke(errors, be)) {
+        be->Release();
+        if (shader && bs) { ID3DBlob_ *z = nullptr; tt_poke(shader, z); bs->Release(); }
+        return E_INVALIDARG_;
+    }
     return hr;
 }
 template <unsigned V> HRESULT compile2(const void *data, SIZE_T size, const char *file, const SHADER_MACRO *defs, ID3DInclude_ *inc,
@@ -1258,14 +1282,29 @@ template <unsigned V> HRESULT preprocess_impl(const void *d, SIZE_T n, const cha
     const char *use_f = file ? file_copy.c_str() : nullptr;
     const SHADER_MACRO *use_defs = defs ? def_copy.data() : nullptr;
     /* vkd3d before 2.1 preprocesses like 47 only; the preprocessor is the same for 46 */
+    ID3DBlob_ *o_local = nullptr, *e_local = nullptr;
+    ID3DBlob_ **po = gst ? &gst->loc_s : &o_local;
+    ID3DBlob_ **pe = err ? (gst ? &gst->loc_e : &e_local) : nullptr;
     HRESULT hr = E_FAIL_;
     {
         tt::UnwindUndo ginc_undo(gst, guest_inc_unwind);
-        hr = vk.preprocess ? vk.preprocess(use_d, n, use_f, use_defs, use_inc, out, err, V)
-                           : vk.preprocess47(use_d, n, use_f, use_defs, use_inc, out, err);
+        hr = vk.preprocess ? vk.preprocess(use_d, n, use_f, use_defs, use_inc, po, pe, V)
+                           : vk.preprocess47(use_d, n, use_f, use_defs, use_inc, po, pe);
         ginc_undo.end();
     }
+    ID3DBlob_ *bo = *po, *be = pe ? *pe : nullptr;
+    if (gst) { gst->loc_s = nullptr; gst->loc_e = nullptr; }
     delete gst;
+    if (bo && !tt_poke(out, bo)) {
+        bo->Release();
+        if (be) be->Release();
+        return E_INVALIDARG_;
+    }
+    if (err && be && !tt_poke(err, be)) {
+        be->Release();
+        if (bo) { ID3DBlob_ *z = nullptr; tt_poke(out, z); bo->Release(); }
+        return E_INVALIDARG_;
+    }
     return hr;
 }
 void append_comments(std::string &out, const char *comments);

@@ -1678,6 +1678,8 @@ wayland_tests() {  # compositor-label
         sh -c "out=\$(WAYLAND_DEBUG=1 TITANIA_STRICT=1 ../titania test_dwm_glass_1440.exe opaque 2>&1); rc=\$?; printf '%s\n' \"\$out\" | awk -f ../../tests/glass_wire.awk || exit 1; exit \$rc"
     run "test_h8_w1a_gfx_1440 glass (H8HP-9/H8-T-1: hook_glass_d3d preserves LastError without d3d9.dll & re-hooks reloaded dxgi.dll)" "TEST_H8_W1A_GFX_1440 GLASS OK" \
         env TITANIA_STRICT=1 ../titania test_h8_w1a_gfx_1440.exe glass
+    run "test_h16b_d2d_1440 glass (Hunt-16 P1B H16B-1: hook_glass_d3d tt_code_callable + AppCall + GuestScratch + UnwindUndo)" "TEST_H16B_D2D_1440 GLASS OK" \
+        env TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16b_d2d_1440.exe glass
     # another process's child window in a host window: its pixels on screen (the compositor's screenshot)
     if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "embedded child of another process on screen (its red and blue halves)"; then
         sd=$(mktemp -d)
@@ -7192,6 +7194,7 @@ run "test_h16h_sec_1440 (Hunt-16 P4B Security/Crypto/WMI/ETW: H16H-1..8, SIB-H16
 run "test_h16e_core_1440 (H16E-1..7 + SIB-H16SA-12: keyed_wait_slow UnwindUndo/heap waiter, RtlUpdateClonedSRWLock/CS, RtlRcu 2-epoch sync, guest heap allocs, i386 fiber reclaim, RtlGetPersistedStateLocation bounds/probes, tt_sa_copy TOCTOU)" "TEST_H16E_CORE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16e_core_1440.exe
 run "test_h16f_net_1440 (Hunt-16 P3B Net/HTTP/TLS/Winsock/FileMap: H16F-2..3/5..8/12..14)" "TEST_H16F_NET_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16f_net_1440.exe
 run "test_h16c_aud_1440 (Hunt-16 P2A Gaming Audio: H16C-1/3/5/6/7/8/9/10/11/12/14)" "TEST_H16C_AUD_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_VIRTUAL_MIDI=1 TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16c_aud_1440.exe
+run "test_h16b_d2d_1440 (Hunt-16 P1B D2D1/DComp/D3D10/D3DCompiler: H16B-3..6/8/9/11/12 ComPin, UnwindUndo, tt_poke, StateBlockMask, SetConstantBuffer, Curve COW, rounded-rect clamp)" "TEST_H16B_D2D_1440 OK" env -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16b_d2d_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

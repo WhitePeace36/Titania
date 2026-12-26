@@ -628,6 +628,21 @@ HRESULT image_source_bitmap(ID2D1Image *img, Factory *f, Bitmap **out)
     return S_OK;
 }
 
+static void safe_guest_rel(void *p)
+{
+    if (p && tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; ((tt::IUnknown *)p)->Release(); }
+}
+struct DevicePin {
+    Device *d;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit DevicePin(Device *x)
+        : d(x), undo(x, [](void *p) { if (p) ((Device *)p)->Release(); })
+    { if (d) d->AddRef(); }
+    __attribute__((always_inline)) ~DevicePin() { undo.end(); if (d) d->Release(); }
+    DevicePin(const DevicePin &) = delete;
+    DevicePin &operator=(const DevicePin &) = delete;
+};
+
 HRESULT image_source_create(Device *d, IWICBitmapSource_ *src, UINT32 options, UINT32 alpha, tt::IUnknown **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -636,6 +651,7 @@ HRESULT image_source_create(Device *d, IWICBitmapSource_ *src, UINT32 options, U
     if (!tt_probe_com_iface(src, 8, true) || options > (RELEASE_SOURCE | CACHE_ON_DEMAND) || options == (RELEASE_SOURCE | CACHE_ON_DEMAND) ||
         alpha > D2D1_ALPHA_MODE_IGNORE)
         return E_INVALIDARG;
+    DevicePin d_pin(d);
     /* straight pixels become premultiplied while they are read */
     D2D1_PIXEL_FORMAT pf = { DXGI_FORMAT_UNKNOWN_, alpha == D2D1_ALPHA_MODE_STRAIGHT ? (UINT32)D2D1_ALPHA_MODE_PREMULTIPLIED : alpha };
     tt::UnwindUndo src_undo(nullptr, [](void *p) {
@@ -730,16 +746,31 @@ HRESULT image_source_from_dxgi(Device *d, tt::IUnknown **surfaces, UINT32 n, UIN
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!n || n > 3 || options > 1 /* LOW_QUALITY_PRIMARY_CONVERSION */ || !readable(surfaces, n, sizeof *surfaces, sizeof *surfaces)) return E_INVALIDARG;
+    DevicePin d_pin(d);
+    tt::IUnknown *surfs[3] = {};
+    memcpy(surfs, surfaces, n * sizeof(*surfaces));
     void *tex[3] = {};
     UINT fmt[3] = {};
     HRESULT hr = S_OK;
+    tt::UnwindUndo u0(nullptr, safe_guest_rel), u1(nullptr, safe_guest_rel), u2(nullptr, safe_guest_rel);
+    auto set_u = [&](UINT32 i, void *p) { if (i == 0) u0.held(p); else if (i == 1) u1.held(p); else u2.held(p); };
+    auto end_u = [&](UINT32 i) { if (i == 0) u0.end(); else if (i == 1) u1.end(); else u2.end(); };
     for (UINT32 i = 0; i < n && SUCCEEDED(hr); i++) {
-        if (!safe_com_vtable(surfaces[i]) || FAILED(d3d::qi(surfaces[i], IID_ID3D11Texture2D_, &tex[i])) || !tex[i]) { hr = E_INVALIDARG; break; }
-        d3d::TEX2D_DESC td;
-        d3d::tex_desc(tex[i], &td);
+        if (!safe_com_vtable(surfs[i])) { hr = E_INVALIDARG; break; }
+        HRESULT qhr;
+        { tt::AppCall ac; qhr = d3d::qi(surfs[i], IID_ID3D11Texture2D_, &tex[i]); }
+        if (FAILED(qhr) || !tex[i]) { hr = E_INVALIDARG; break; }
+        set_u(i, tex[i]);
+        if (!tt_probe_com_iface(tex[i], 11, true)) { hr = E_INVALIDARG; break; }
+        d3d::TEX2D_DESC td = {};
+        void *dd = nullptr;
+        {
+            tt::AppCall ac;
+            d3d::tex_desc(tex[i], &td);
+            dd = d3d::device_of(tex[i]);
+        }
+        if (dd) safe_guest_rel(dd);   /* only compared */
         fmt[i] = td.Format;
-        void *dd = d3d::device_of(tex[i]);
-        d3d::release(dd);   /* only compared */
         if (dd != d->dev) hr = D2DERR_WRONG_RESOURCE_DOMAIN;
     }
     if (SUCCEEDED(hr) && n > 1) {
@@ -753,7 +784,12 @@ HRESULT image_source_from_dxgi(Device *d, tt::IUnknown **surfaces, UINT32 n, UIN
         if (fmt[0] == 103 /* NV12 */) hr = nv12_to_bitmap(d, tex[0], space, &b);
         else hr = bitmap_wrap(d, tex[0], { DXGI_FORMAT_UNKNOWN_, D2D1_ALPHA_MODE_UNKNOWN }, 96, 96, &b);
     }
-    for (void *t : tex) d3d::release(t);
+    tt::UnwindUndo b_undo(b, [](void *p) { if (p) ((Bitmap *)p)->Release(); });
+    for (UINT32 i = 0; i < 3; i++) {
+        end_u(i);
+        if (tex[i]) safe_guest_rel(tex[i]);
+    }
+    b_undo.end();
     if (FAILED(hr)) return hr;
     /* RGB: sRGB-encoded (G22) or scRGB (G10, half floats), what the bitmap's format already means */
     if (fmt[0] != 103 && space != (b->pf.format == FMT_RGBA16F ? 1u /* RGB_FULL_G10_NONE_P709 */ : 0u /* RGB_FULL_G22_NONE_P709 */)) hr = E_INVALIDARG;
@@ -763,7 +799,10 @@ HRESULT image_source_from_dxgi(Device *d, tt::IUnknown **surfaces, UINT32 n, UIN
     if (FAILED(hr)) { b->Release(); return hr; }
     s->cache = b;
     s->publish();
-    *out = static_cast<ID2D1ImageSource *>(s);
+    if (!tt_poke(out, static_cast<tt::IUnknown *>(static_cast<ID2D1ImageSource *>(s)))) {
+        s->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -815,6 +854,7 @@ HRESULT transformed_image_source_create(Device *d, tt::IUnknown *img, const D2D1
     if (p.orientation < 1 || p.orientation > 8 || !(p.scaleX > 0) || !(p.scaleY > 0) || !std::isfinite(p.scaleX) || !std::isfinite(p.scaleY) ||
         p.interpolationMode > 5 /* HIGH_QUALITY_CUBIC */ || p.options > 1 /* DISABLE_DPI_SCALE */)
         return E_INVALIDARG;
+    DevicePin d_pin(d);
     auto s = live_pin<ImageSource>(img, ObjKind::ImageSource);
     if (!s) return E_INVALIDARG;
     if (s->dev->factory != d->factory) return D2DERR_WRONG_FACTORY;   /* its cache is under that factory's lock */
@@ -824,7 +864,9 @@ HRESULT transformed_image_source_create(Device *d, tt::IUnknown *img, const D2D1
     { FLock l(d->factory); known = s->cache != nullptr; if (known) { w = s->cache->w; h = s->cache->h; } }
     if (!known) {   /* not decoded (CACHE_ON_DEMAND or trimmed): the source is kept then */
         HRESULT hr = D2DERR_WRONG_STATE;
+        tt::UnwindUndo s_undo(s.get(), [](void *p) { if (p) ((ImageSource *)p)->Release(); });
         if (s->src) { tt::AppCall ac; hr = s->src->GetSize(&w, &h); }
+        s_undo.end();
         if (FAILED(hr)) return hr;
     }
     /* x' = a x + c y, y' = b x + d y, moved so that the result starts at 0, 0 */
@@ -850,7 +892,10 @@ HRESULT transformed_image_source_create(Device *d, tt::IUnknown *img, const D2D1
     if (FAILED(hr)) { epin.reset(); if (fx) fx->Release(); return hr; }
     t->publish(epin.get());
     epin.reset();
-    *out = static_cast<ID2D1TransformedImageSource *>(t);
+    if (!tt_poke(out, static_cast<tt::IUnknown *>(static_cast<ID2D1TransformedImageSource *>(t)))) {
+        t->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 

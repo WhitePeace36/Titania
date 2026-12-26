@@ -2,11 +2,19 @@
 
 /* IDCompositionAnimation: builds a curve; a property that follows it keeps the curve as it was then */
 struct Animation final : Obj<IDCompAnimation, DCompKind::Animation> {
-    std::shared_ptr<Curve> c = std::make_shared<Curve>();
+    std::shared_ptr<Curve> c;
     using Obj::Obj;
     void destroy() override { delete this; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionAnimation }); }
-    Curve &edit() { if (c.use_count() > 1) c = std::make_shared<Curve>(*c); return *c; }   /* under the lock */
+    Curve *edit()   /* under the lock */
+    {
+        if (c.use_count() > 1) {
+            auto nc = tt::try_make_shared<Curve>(*c);
+            if (!nc) return nullptr;
+            c = std::move(nc);
+        }
+        return c.get();
+    }
     HRESULT add(Curve::Kind kind, double at, double a, double b = 0, double d = 0, double e = 0)
     {
         if (!isfinite(at) || !isfinite(a) || !isfinite(b) || !isfinite(d) || !isfinite(e) || at < 0) return E_INVALIDARG;
@@ -15,11 +23,27 @@ struct Animation final : Obj<IDCompAnimation, DCompKind::Animation> {
          * repeat needs something before it to repeat */
         if (!c->segs.empty() && (at < c->segs.back().at || (at == c->segs.back().at && kind != Curve::END) || c->segs.back().kind == Curve::END)) return E_INVALIDARG;
         if (kind == Curve::REPEAT && (c->segs.empty() || a <= 0 || a > at)) return E_INVALIDARG;
-        edit().segs.push_back({ at, kind, { a, b, d, e } });
+        Curve *cv = edit();
+        if (!cv) return E_OUTOFMEMORY;
+        cv->segs.push_back({ at, kind, { a, b, d, e } });
         return S_OK;
     }
-    HRESULT WINAPI Reset() override { Lock l; c = std::make_shared<Curve>(); return S_OK; }
-    HRESULT WINAPI SetAbsoluteBeginTime(int64_t qpc) override { Lock l; edit().begin = qpc; return S_OK; }
+    HRESULT WINAPI Reset() override
+    {
+        auto nc = tt::try_make_shared<Curve>();
+        if (!nc) return E_OUTOFMEMORY;
+        Lock l;
+        c = std::move(nc);
+        return S_OK;
+    }
+    HRESULT WINAPI SetAbsoluteBeginTime(int64_t qpc) override
+    {
+        Lock l;
+        Curve *cv = edit();
+        if (!cv) return E_OUTOFMEMORY;
+        cv->begin = qpc;
+        return S_OK;
+    }
     HRESULT WINAPI AddCubic(double at, float c0, float c1, float c2, float c3) override { return add(Curve::CUBIC, at, c0, c1, c2, c3); }
     HRESULT WINAPI AddSinusoidal(double at, float bias, float amplitude, float frequency, float phase) override { return add(Curve::SINUS, at, bias, amplitude, frequency, phase); }
     HRESULT WINAPI AddRepeat(double at, double duration) override { return add(Curve::REPEAT, at, duration); }
@@ -29,8 +53,11 @@ HRESULT core_animation(Core *c, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = NULL;
+    auto cv = tt::try_make_shared<Curve>();
+    if (!cv) return E_OUTOFMEMORY;
     auto *a = new (std::nothrow) Animation(c);
     if (!a) return E_OUTOFMEMORY;
+    a->c = std::move(cv);
     a->publish();
     *out = static_cast<IDCompAnimation *>(a);
     return S_OK;

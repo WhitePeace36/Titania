@@ -388,7 +388,8 @@ struct RT {
             if (!clip_info(ci, false)) return;
             memcpy(p.rect, &d, sizeof p.rect);
             p.mode[1] = aa == D2D1_ANTIALIAS_MODE_ALIASED ? 3 : 2;
-            IRect q = { (int)floorf(fmaxf(d.left, -1e8f)), (int)floorf(fmaxf(d.top, -1e8f)), (int)ceilf(fminf(d.right, 1e8f)), (int)ceilf(fminf(d.bottom, 1e8f)) };
+            auto clamp_f = [](float v) { return fminf(fmaxf(v, -1e8f), 1e8f); };
+            IRect q = { (int)floorf(clamp_f(d.left)), (int)floorf(clamp_f(d.top)), (int)ceilf(clamp_f(d.right)), (int)ceilf(clamp_f(d.bottom)) };
             draw_quad(p, srv, samp, ci, q);
             return;
         }
@@ -472,13 +473,15 @@ struct RT {
         Pt a = apply(m, { r.left, r.top }), c = apply(m, { r.right, r.bottom });
         float cx = (a.x + c.x) / 2, cy = (a.y + c.y) / 2, hx = fabsf(c.x - a.x) / 2, hy = fabsf(c.y - a.y) / 2;
         float rx = fminf(fabsf(rr.radiusX) * sx, hx), ry = fminf(fabsf(rr.radiusY) * sy, hy);
-        if (!isfinite(cx) || !isfinite(cy) || !isfinite(hx) || !isfinite(hy) || hx > 1e7f || hy > 1e7f) return false;
+        if (!isfinite(cx) || !isfinite(cy) || !isfinite(hx) || !isfinite(hy) || !isfinite(hw) || hx > 1e7f || hy > 1e7f) return false;
         if (stroke_w < 0 && (hx == 0 || hy == 0)) return true;
         /* under a pixel the first-order distance is far off (r = 0.25: 0.75 instead of 0.196) */
         if (hx < 1 || hy < 1) return false;
         /* the shader's corner distance is first order: off by about hw^2 / (2 * curvature radius),
          * so wide strokes on tight curves take the exact path */
         if (hw > 0 && rx > 0 && ry > 0 && hw > 0.25f * fminf(rx, ry) * fminf(rx, ry) / fmaxf(rx, ry) + 0.5f) return false;
+        float g = hw + 1;
+        if (!isfinite(g)) return false;
         Params p; void *srv, *samp;
         if (!setup_brush(b, p, &srv, &samp)) return true;
         ClipInfo ci;
@@ -487,8 +490,9 @@ struct RT {
         memcpy(p.shp0, s0, sizeof s0);
         memcpy(p.shp1, s1, sizeof s1);
         p.mode[1] = 4;
-        float g = hw + 1;
-        IRect q = { (int)floorf(cx - hx - g), (int)floorf(cy - hy - g), (int)ceilf(cx + hx + g), (int)ceilf(cy + hy + g) };
+        auto clamp_f = [](float v) { return fminf(fmaxf(v, -1e8f), 1e8f); };
+        IRect q = { (int)floorf(clamp_f(cx - hx - g)), (int)floorf(clamp_f(cy - hy - g)),
+                    (int)ceilf(clamp_f(cx + hx + g)), (int)ceilf(clamp_f(cy + hy + g)) };
         draw_quad(p, srv, samp, ci, q);
         return true;
     }
@@ -1599,6 +1603,10 @@ static bool probe_bitmap_data(D2D1_SIZE_U size, const void *data, UINT32 pitch, 
     uint64_t need = (uint64_t)(size.height - 1) * pitch + rb;
     return need <= (uint64_t)SIZE_MAX && tt_mem_readable(data, (size_t)need);
 }
+static void safe_guest_rel(void *p)
+{
+    if (p && tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; ((tt::IUnknown *)p)->Release(); }
+}
 struct ComPin {
     tt::IUnknown *u;
     tt::UnwindUndo undo;
@@ -1771,14 +1779,24 @@ template <class I> struct RTFront : I {
                 return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
             ComPin pin(r->self);
             void *tex = nullptr;
-            if (FAILED(d3d::qi(data, IID_ID3D11Texture2D_, &tex)) || !tex) return E_INVALIDARG;
+            HRESULT qhr;
+            { tt::AppCall ac; qhr = d3d::qi(data, IID_ID3D11Texture2D_, &tex); }
+            if (FAILED(qhr) || !tex) return E_INVALIDARG;
+            tt::UnwindUndo tex_undo(tex, safe_guest_rel);
             void *d = d3d::device_of(tex);
+            tt::UnwindUndo d_undo(d, safe_guest_rel);
             Bitmap *bm = nullptr;
             HRESULT hr;
             { RTL; hr = d == r->dev->dev ? bitmap_wrap(r->dev, tex, pf, dx, dy, &bm) : D2DERR_UNSUPPORTED_OPERATION; }
+            d_undo.end();
             d3d::release(d);
+            tex_undo.end();
             d3d::release(tex);
-            *out = bm;
+            if (FAILED(hr)) return hr;
+            if (!tt_poke(out, static_cast<ID2D1Bitmap *>(bm))) {
+                bm->Release();
+                return E_POINTER;
+            }
             return hr;
         }
         if (g == IID_IWICBitmapLock) {
@@ -1788,9 +1806,10 @@ template <class I> struct RTFront : I {
             { tt::AppCall ac; hr = ((tt::IUnknown *)data)->QueryInterface(IID_IWICBitmapLock, (void **)&lock); }
             if (FAILED(hr) || !lock) return E_INVALIDARG;
             if (!tt_probe_com_iface(lock, 7, true)) {
-                if (tt_probe_com_iface(lock, 3, true)) { tt::AppCall ac; lock->Release(); }
+                safe_guest_rel(lock);
                 return E_INVALIDARG;
             }
+            tt::UnwindUndo lock_undo(lock, safe_guest_rel);
             UINT w = 0, h = 0, stride = 0, bsz = 0;
             BYTE *bytes = nullptr;
             GUID sfmt = {};
@@ -1801,7 +1820,7 @@ template <class I> struct RTFront : I {
                 if (SUCCEEDED(hr)) hr = lock->GetDataPointer(&bsz, &bytes);
                 if (SUCCEEDED(hr)) hr = lock->GetPixelFormat(&sfmt);
             }
-            if (FAILED(hr)) { { tt::AppCall ac; lock->Release(); } return hr; }
+            if (FAILED(hr)) { lock_undo.end(); safe_guest_rel(lock); return hr; }
             D2D1_PIXEL_FORMAT def_pf = { DXGI_FORMAT_B8G8R8A8_UNORM_, D2D1_ALPHA_MODE_PREMULTIPLIED };
             if (sfmt == GUID_WICPixelFormat32bppPRGBA) def_pf = { DXGI_FORMAT_R8G8B8A8_UNORM_, D2D1_ALPHA_MODE_PREMULTIPLIED };
             else if (sfmt == GUID_WICPixelFormat32bppBGR) def_pf = { DXGI_FORMAT_B8G8R8A8_UNORM_, D2D1_ALPHA_MODE_IGNORE };
@@ -1811,12 +1830,16 @@ template <class I> struct RTFront : I {
             UINT bpp = pf.format == DXGI_FORMAT_A8_UNORM_ ? 1u : pf.format == FMT_RGBA16F ? 8u : 4u;
             hr = wic_lock_fits(w, h, stride, bsz, bytes, bpp);
             if (SUCCEEDED(hr) && !probe_bitmap_data({ w, h }, bytes, stride, pf)) hr = E_INVALIDARG;
-            if (FAILED(hr)) { { tt::AppCall ac; lock->Release(); } return hr; }
+            if (FAILED(hr)) { lock_undo.end(); safe_guest_rel(lock); return hr; }
             Bitmap *bm = nullptr;
             { RTL; hr = bitmap_create(r->dev, { w, h }, bytes, stride, pf, dx, dy, 0, &bm); }
-            if (FAILED(hr)) { { tt::AppCall ac; lock->Release(); } return hr; }
+            if (FAILED(hr)) { lock_undo.end(); safe_guest_rel(lock); return hr; }
             bm->shared_lock = lock;
-            *out = bm;
+            lock_undo.end();
+            if (!tt_poke(out, static_cast<ID2D1Bitmap *>(bm))) {
+                bm->Release();
+                return E_POINTER;
+            }
             return S_OK;
         }
         return E_INVALIDARG;
@@ -2377,11 +2400,14 @@ template <class I> struct DCFront : RTFront<I> {
         if (!safe_com_vtable(surface)) return E_INVALIDARG;
         if (pp && pp->pixelFormat.alphaMode == D2D1_ALPHA_MODE_UNKNOWN) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
         if (pp && (!std::isfinite(pp->dpiX) || !std::isfinite(pp->dpiY))) return E_INVALIDARG;
+        ComPin pin(r->self);
         void *tex = nullptr;
         HRESULT qhr;
         { tt::AppCall ac; qhr = d3d::qi(surface, IID_ID3D11Texture2D_, &tex); }
         if (FAILED(qhr) || !tex) return E_INVALIDARG;
+        tt::UnwindUndo tex_undo(tex, safe_guest_rel);
         void *d = d3d::device_of(tex);
+        tt::UnwindUndo d_undo(d, safe_guest_rel);
         float dx = pp ? pp->dpiX : 96.0f, dy = pp ? pp->dpiY : 96.0f;
         ID2D1Bitmap1 *bm_out = nullptr;
         HRESULT hr;
@@ -2408,10 +2434,16 @@ template <class I> struct DCFront : RTFront<I> {
                 if ((req & D2D1_BITMAP_OPTIONS_CANNOT_DRAW) && bm->srv) { d3d::release(bm->srv); bm->srv = nullptr; }
             }
         }
+        d_undo.end();
         d3d::release(d);
+        tex_undo.end();
         d3d::release(tex);
         hr = bitmap_color(hr, pp, &bm_out);
-        *out = bm_out;
+        if (FAILED(hr)) return hr;
+        if (!tt_poke(out, bm_out)) {
+            if (bm_out) bm_out->Release();
+            return E_POINTER;
+        }
         return hr;
     }
     HRESULT WINAPI CreateEffect(const GUID &clsid, tt::IUnknown **out) override { return effect_create(r->dev, clsid, out, r->vb_cache); }
@@ -3066,11 +3098,11 @@ template <class I> struct DCFront : RTFront<I> {
     HRESULT WINAPI CreateGradientMesh(const void *patches, UINT32 n, tt::IUnknown **out) override
     { return gradient_mesh_create(r->dev, (const D2D1_GRADIENT_MESH_PATCH *)patches, n, out); }
     HRESULT WINAPI CreateImageSourceFromWic(IWICBitmapSource_ *src, UINT32 options, UINT32 alpha, tt::IUnknown **out) override
-    { return image_source_create(r->dev, src, options, alpha, out); }
+    { ComPin pin(r->self); return image_source_create(r->dev, src, options, alpha, out); }
     HRESULT WINAPI CreateLookupTable3D(UINT32, const UINT32 *, const BYTE *, UINT32, const UINT32 *, tt::IUnknown **out) override
     { return not_made(out, "3D lookup tables"); }
     HRESULT WINAPI CreateImageSourceFromDxgi(tt::IUnknown **surfaces, UINT32 n, UINT32 space, UINT32 options, tt::IUnknown **out) override
-    { return image_source_from_dxgi(r->dev, surfaces, n, space, options, out); }
+    { ComPin pin(r->self); return image_source_from_dxgi(r->dev, surfaces, n, space, options, out); }
     HRESULT WINAPI GetGradientMeshWorldBounds(tt::IUnknown *mesh, D2D1_RECT_F *bounds) override
     {
         Mat xf;
@@ -3151,7 +3183,7 @@ template <class I> struct DCFront : RTFront<I> {
         if (FAILED(hr)) r->set_error(hr);
     }
     HRESULT WINAPI CreateTransformedImageSource(tt::IUnknown *src, const void *props, tt::IUnknown **out) override
-    { return transformed_image_source_create(r->dev, src, (const D2D1_TRANSFORMED_IMAGE_SOURCE_PROPERTIES *)props, out); }
+    { ComPin pin(r->self); return transformed_image_source_create(r->dev, src, (const D2D1_TRANSFORMED_IMAGE_SOURCE_PROPERTIES *)props, out); }
     HRESULT WINAPI CreateSpriteBatch(tt::IUnknown **out) override { return sprite_batch_create(r->dev, out); }
     /* each sprite: its part of the bitmap into its rectangle, under its transform, times its colour.
      * shortcut: CLAMP_TO_SOURCE_RECTANGLE is not applied (linear filtering at a sprite's edge reads the texels around
@@ -3884,17 +3916,20 @@ HRESULT WINAPI Factory::CreateDxgiSurfaceRenderTarget(tt::IUnknown *surface, con
     memcpy(&rp, p, sizeof rp);
     float dx, dy;
     if (!rt_props(&rp, &dx, &dy)) return E_INVALIDARG;
+    ComPin pin(static_cast<ID2D1Factory1 *>(this));
     void *tex = nullptr;
     HRESULT qhr;
     { tt::AppCall ac; qhr = d3d::qi(surface, IID_ID3D11Texture2D_, &tex); }
     if (FAILED(qhr) || !tex) return E_INVALIDARG;
+    tt::UnwindUndo tex_undo(tex, safe_guest_rel);
     bool need_gdi = (rp.usage & D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE) != 0;
     if (need_gdi) {
         d3d::TEX2D_DESC td = {};
         d3d::tex_desc(tex, &td);
-        if (!(td.MiscFlags & 0x200)) { d3d::release(tex); return E_INVALIDARG; }
+        if (!(td.MiscFlags & 0x200)) { tex_undo.end(); d3d::release(tex); return E_INVALIDARG; }
     }
     void *dd = d3d::device_of(tex);
+    tt::UnwindUndo dd_undo(dd, safe_guest_rel);
     HRESULT hr = S_OK;
     Device *dev = nullptr;
     Bitmap *b = nullptr;
@@ -3919,11 +3954,16 @@ HRESULT WINAPI Factory::CreateDxgiSurfaceRenderTarget(tt::IUnknown *surface, con
             }
         }
     }
+    dd_undo.end();
     d3d::release(dd);
+    tex_undo.end();
     d3d::release(tex);
     if (FAILED(hr)) { if (dev) dev->Release(); return hr; }
     o->publish();
-    *out = o;
+    if (!tt_poke(out, static_cast<ID2D1RenderTarget *>(o))) {
+        o->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 HRESULT WINAPI Factory::CreateHwndRenderTarget(const D2D1_RENDER_TARGET_PROPERTIES *p, const D2D1_HWND_RENDER_TARGET_PROPERTIES *hp, ID2D1HwndRenderTarget **out)
@@ -4101,7 +4141,10 @@ HRESULT WINAPI Factory::CreateWicBitmapRenderTarget(IWICBitmap_ *bmp, const D2D1
     if (dev) dev->Release();
     if (FAILED(hr)) { { tt::AppCall ac; bmp->Release(); } return hr; }
     o->publish();
-    *out = o;
+    if (!tt_poke(out, static_cast<ID2D1RenderTarget *>(o))) {
+        o->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 HRESULT WINAPI Device::CreateDeviceContext1(UINT32 options, ID2D1DeviceContext1 **out)
@@ -4132,14 +4175,23 @@ HRESULT WINAPI Factory::CreateDevice1(tt::IUnknown *dxgi_device, ID2D1Device1 **
     }
     /* the device is the program's object: no factory lock around its calls (shared_device makes devices unlocked too) */
     if (!safe_com_vtable(dxgi_device)) return E_INVALIDARG;
+    ComPin pin(static_cast<ID2D1Factory1 *>(this));
     void *d = nullptr;
     HRESULT hr;
     { tt::AppCall ac; hr = d3d::qi(dxgi_device, IID_ID3D11Device_, &d); }
     if (FAILED(hr) || !d) return E_INVALIDARG;
+    tt::UnwindUndo d_undo(d, safe_guest_rel);
     Device *dev = nullptr;
     hr = make_device(this, d, false, &dev);
-    { tt::AppCall ac; d3d::release(d); }
-    if (SUCCEEDED(hr)) *out = dev;
+    tt::UnwindUndo dev_undo(dev, [](void *p) { if (p) ((Device *)p)->Release(); });
+    d_undo.end();
+    safe_guest_rel(d);
+    dev_undo.end();
+    if (FAILED(hr)) return hr;
+    if (!tt_poke(out, static_cast<ID2D1Device1 *>(dev))) {
+        dev->Release();
+        return E_POINTER;
+    }
     return hr;
 }
 
