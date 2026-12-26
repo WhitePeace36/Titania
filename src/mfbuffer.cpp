@@ -1263,13 +1263,13 @@ public:
     }
     static void unlock_rect(void *s)
     {
-        if (tt_probe_com_slots(s, { 14 })) { tt::AppCall app; ((IDirect3DSurface9_ *)s)->UnlockRect(); }
+        if (s && tt_probe_com_slots(s, { 14 })) { tt::AppCall app; ((IDirect3DSurface9_ *)s)->UnlockRect(); }
     }
     bool bits_bounds_ok(const void *p, INT pitch) const
     {
         if (!p || pitch <= 0 || (UINT)pitch < width_) return false;
         uint64_t need = buffer_bytes64((UINT)pitch);
-        return need > 0 && need <= (uint64_t)SIZE_MAX;
+        return need > 0 && need < UINT64_MAX && need <= (uint64_t)(UINTPTR_MAX - (uintptr_t)p);
     }
     bool bits_accessible(const void *p, INT pitch, bool write) const
     {
@@ -1414,24 +1414,32 @@ public:
             }
         }
         if (need_lock) {
-            tt::CallRefs refs;
+            tt::UnwindUndo buf_undo(nullptr, free);
+            tt::UnwindUndo surf_undo(nullptr, unlock_rect);
             BYTE *buf = (BYTE *)malloc(plane_size_ ? plane_size_ : 1);
             HRESULT hr = buf ? S_OK : E_OUTOFMEMORY;
             if (buf) {
-                refs.hold(buf, free);
+                buf_undo.held(buf);
                 D3DLOCKED_RECT_ r = {};
                 { tt::AppCall app; hr = surface_->LockRect(&r, nullptr, 0); }
                 if (hr >= 0) {
-                    refs.hold(surface_, unlock_rect);
+                    surf_undo.held(surface_);
                     if (!bits_bounds_ok(r.pBits, r.Pitch)) hr = E_FAIL;
                     else copy_to_linear(buf, (const BYTE *)r.pBits, (UINT)r.Pitch);
-                    refs.undo(surface_);
+                    surf_undo.end();
+                    unlock_rect(surface_);
+                }
+                if (hr < 0) {
+                    buf_undo.end();
+                    free(buf);
+                    buf = nullptr;
                 }
             }
             {
                 tt::ScopedLock l(lock_);
                 if (hr >= 0) {
-                    refs.give(linear_ = buf);
+                    linear_ = buf;
+                    buf_undo.end();
                     locks_ = 1;
                     out_ptr = linear_;
                 }
@@ -1471,18 +1479,20 @@ public:
             ref_undo.held(this);
             map_undo.held(this);
         }
-        tt::CallRefs refs;
-        refs.hold(buf, free);
+        tt::UnwindUndo buf_undo(buf, free);
+        tt::UnwindUndo surf_undo(nullptr, unlock_rect);
         D3DLOCKED_RECT_ r = {};
         HRESULT hr;
         { tt::AppCall app; hr = surface_->LockRect(&r, nullptr, 0); }
         if (hr >= 0) {
-            refs.hold(surface_, unlock_rect);
+            surf_undo.held(surface_);
             if (bits_bounds_ok(r.pBits, r.Pitch)) copy_from_linear((BYTE *)r.pBits, (UINT)r.Pitch, buf);
             else hr = E_FAIL;
-            refs.undo(surface_);
+            surf_undo.end();
+            unlock_rect(surface_);
         }
-        refs.undo(buf);
+        buf_undo.end();
+        free(buf);
         {
             tt::ScopedLock l(lock_);
             mapping_ = false;

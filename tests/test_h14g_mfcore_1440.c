@@ -571,7 +571,17 @@ static void test_h14g12_13_allocator(void)
  * ================================================================== */
 typedef struct { DWORD Format, Type, Usage, Pool, MultiSampleType, MultiSampleQuality, Width, Height; } M_D3D9_DESC;
 typedef struct { INT Pitch; void *pBits; } M_D3D9_LRECT;
-typedef struct M_D3D9Surf { void **vt; LONG refs; void *bits; int unlocked; } M_D3D9Surf;
+typedef struct M_D3D9Surf {
+    void **vt; LONG refs; void *bits; int unlocked;
+    INT pitch;
+    void *parent_buf;
+    void *parent_b2d;
+    int drop_ext_in_lock;
+    int check_in_unlock;
+    LONG refs_in_unlock;
+    HRESULT reent_lock_hr;
+    HRESULT reent_lock2d_hr;
+} M_D3D9Surf;
 static HRESULT WINAPI m_s9_qi(M_D3D9Surf *s, const GUID *iid, void **out) {
     if (guid_eq(iid, &G_IUnknown) || guid_eq(iid, &G_IDirect3DSurface9)) { *out = s; InterlockedIncrement(&s->refs); return S_OK; }
     *out = NULL; return E_NOINTERFACE;
@@ -582,9 +592,28 @@ static HRESULT WINAPI m_s9_desc(M_D3D9Surf *s, M_D3D9_DESC *d) {
     (void)s; memset(d, 0, sizeof *d); d->Format = 21 /* D3DFMT_A8R8G8B8 */; d->Width = 4; d->Height = 4; return S_OK;
 }
 static HRESULT WINAPI m_s9_lock(M_D3D9Surf *s, M_D3D9_LRECT *r, const RECT *rc, DWORD fl) {
-    (void)rc; (void)fl; r->Pitch = 16; r->pBits = s->bits; return S_OK;
+    (void)rc; (void)fl;
+    if (s->drop_ext_in_lock && s->parent_buf) {
+        s->drop_ext_in_lock = 0;
+        com_release(s->parent_buf);
+    }
+    r->Pitch = s->pitch; r->pBits = s->bits; return S_OK;
 }
-static HRESULT WINAPI m_s9_unlock(M_D3D9Surf *s) { s->unlocked++; return S_OK; }
+static HRESULT WINAPI m_s9_unlock(M_D3D9Surf *s) {
+    s->unlocked++;
+    if (s->check_in_unlock) {
+        s->refs_in_unlock = s->refs;
+        if (s->parent_buf) {
+            BYTE *lp = NULL;
+            s->reent_lock_hr = ((HRESULT (WINAPI *)(void *, BYTE **, DWORD *, DWORD *))VT(s->parent_buf)[3])(s->parent_buf, &lp, NULL, NULL);
+        }
+        if (s->parent_b2d) {
+            BYTE *s0 = NULL; LONG p = 0;
+            s->reent_lock2d_hr = ((HRESULT (WINAPI *)(void *, BYTE **, LONG *))VT(s->parent_b2d)[3])(s->parent_b2d, &s0, &p);
+        }
+    }
+    return S_OK;
+}
 static void *g_s9_vt[16];
 
 typedef struct M_Bad2D { void **vt; LONG refs; } M_Bad2D;
@@ -656,6 +685,10 @@ static void d3d9_lock_seh_fn(void *p) {
     struct d3d9_lock_ctx *c = (struct d3d9_lock_ctx *)p;
     c->hr = ((HRESULT (WINAPI *)(void *, BYTE **, DWORD *, DWORD *))VT(c->buf)[3])(c->buf, &c->lp, NULL, NULL);
 }
+static void d3d9_unlock_seh_fn(void *p) {
+    struct d3d9_lock_ctx *c = (struct d3d9_lock_ctx *)p;
+    c->hr = ((HRESULT (WINAPI *)(void *))VT(c->buf)[4])(c->buf);
+}
 
 static void test_h14g14_buffers_and_grabber(void)
 {
@@ -690,33 +723,106 @@ static void test_h14g14_buffers_and_grabber(void)
         com_release(b);
     }
 
-    /* D3D9SurfaceBuffer Lock with NOACCESS r.pBits raises Win11 AV off lock_ without wedging */
+    /* D3D9SurfaceBuffer Lock/Unlock with NOACCESS r.pBits: Win11 AV off lock_, strict LIFO unwind, bounds checks */
     for (int i = 0; i < 16; i++) g_s9_vt[i] = (void *)m_noop;
     g_s9_vt[0] = (void *)m_s9_qi; g_s9_vt[1] = (void *)m_s9_addref; g_s9_vt[2] = (void *)m_s9_release;
     g_s9_vt[12] = (void *)m_s9_desc; g_s9_vt[13] = (void *)m_s9_lock; g_s9_vt[14] = (void *)m_s9_unlock;
-    M_D3D9Surf s9 = { g_s9_vt, 1, g_noaccess, 0 };
-    void *d9b = NULL;
+    M_D3D9Surf s9 = { g_s9_vt, 1, g_noaccess, 0, 16, NULL, NULL, 0, 1, 0, S_OK, S_OK };
+    void *d9b = NULL, *d9b2d = NULL;
     hr = pMFCreateDXSurfaceBuffer(&G_IDirect3DSurface9, &s9, FALSE, &d9b);
     CHECK(hr == S_OK && d9b, "MFCreateDXSurfaceBuffer hr=0x%lx", (unsigned long)hr);
     if (d9b) {
+        com_qi(d9b, &G_IMF2DBuffer2, &d9b2d);
+        s9.parent_buf = d9b;
+        s9.parent_b2d = d9b2d;
         struct d3d9_lock_ctx lctx = { d9b, NULL, S_OK };
         struct seh_node sn = { 0, 0 };
         int caught = mf14_seh_call(d3d9_lock_seh_fn, &lctx, &sn);
         CHECK(caught && sn.code == STATUS_ACCESS_VIOLATION && s9.unlocked == 1,
               "H14G-14 D3D9SurfaceBuffer Lock(NOACCESS pBits) caught=%d code=0x%lx unlocked=%d",
               caught, (unsigned long)sn.code, s9.unlocked);
+        CHECK(s9.reent_lock_hr == MF_E_UNEXPECTED && s9.reent_lock2d_hr == MF_E_UNEXPECTED,
+              "H14G-14 Lock AV unwind cleared mapping_ before UnlockRect! lock=0x%lx lock2d=0x%lx",
+              (unsigned long)s9.reent_lock_hr, (unsigned long)s9.reent_lock2d_hr);
+
+        /* Valid Lock -> Unlock(NOACCESS pBits): verify Unlock AV unwind ordering too */
         BYTE s9_buf[64];
         memset(s9_buf, 0x5A, sizeof s9_buf);
         s9.bits = s9_buf;
+        s9.check_in_unlock = 0;
         BYTE *lp = NULL;
         hr = ((HRESULT (WINAPI *)(void *, BYTE **, DWORD *, DWORD *))VT(d9b)[3])(d9b, &lp, NULL, NULL);
         CHECK(hr == S_OK && lp && lp[0] == 0x5A,
               "H14G-14 D3D9SurfaceBuffer Lock after AV wedged! hr=0x%lx", (unsigned long)hr);
         if (hr == S_OK) {
-            hr = ((HRESULT (WINAPI *)(void *))VT(d9b)[4])(d9b);
-            CHECK(hr == S_OK, "H14G-14 D3D9SurfaceBuffer Unlock after AV hr=0x%lx", (unsigned long)hr);
+            s9.bits = g_noaccess;
+            s9.check_in_unlock = 1;
+            s9.reent_lock_hr = S_OK;
+            s9.reent_lock2d_hr = S_OK;
+            sn.code = 0; sn.caught = 0;
+            caught = mf14_seh_call(d3d9_unlock_seh_fn, &lctx, &sn);
+            CHECK(caught && sn.code == STATUS_ACCESS_VIOLATION && s9.unlocked == 3,
+                  "H14G-14 D3D9SurfaceBuffer Unlock(NOACCESS pBits) caught=%d code=0x%lx unlocked=%d",
+                  caught, (unsigned long)sn.code, s9.unlocked);
+            CHECK(s9.reent_lock_hr == MF_E_UNEXPECTED && s9.reent_lock2d_hr == MF_E_UNEXPECTED,
+                  "H14G-14 Unlock AV unwind cleared mapping_ before UnlockRect! lock=0x%lx lock2d=0x%lx",
+                  (unsigned long)s9.reent_lock_hr, (unsigned long)s9.reent_lock2d_hr);
         }
+
+        /* bits_bounds_ok: reject negative pitch, pitch < width_, and pointer wraparound (E_FAIL, surface unlocked) */
+        s9.check_in_unlock = 0;
+        int u0 = s9.unlocked;
+        s9.bits = s9_buf; s9.pitch = -16;
+        hr = ((HRESULT (WINAPI *)(void *, BYTE **, DWORD *, DWORD *))VT(d9b)[3])(d9b, &lp, NULL, NULL);
+        CHECK(hr == E_FAIL && s9.unlocked == u0 + 1, "H14G-14 Lock(neg pitch) hr=0x%lx unlocked=%d", (unsigned long)hr, s9.unlocked - u0);
+        s9.bits = s9_buf; s9.pitch = 8;
+        hr = ((HRESULT (WINAPI *)(void *, BYTE **, DWORD *, DWORD *))VT(d9b)[3])(d9b, &lp, NULL, NULL);
+        CHECK(hr == E_FAIL && s9.unlocked == u0 + 2, "H14G-14 Lock(small pitch) hr=0x%lx unlocked=%d", (unsigned long)hr, s9.unlocked - u0);
+        s9.bits = (void *)(uintptr_t)(UINTPTR_MAX - 31u); s9.pitch = 16;
+        hr = ((HRESULT (WINAPI *)(void *, BYTE **, DWORD *, DWORD *))VT(d9b)[3])(d9b, &lp, NULL, NULL);
+        CHECK(hr == E_FAIL && s9.unlocked == u0 + 3, "H14G-14 Lock(wrap pitch) hr=0x%lx unlocked=%d", (unsigned long)hr, s9.unlocked - u0);
+
+        /* Follow-up valid Lock + Unlock still succeeds */
+        s9.bits = s9_buf; s9.pitch = 16;
+        hr = ((HRESULT (WINAPI *)(void *, BYTE **, DWORD *, DWORD *))VT(d9b)[3])(d9b, &lp, NULL, NULL);
+        CHECK(hr == S_OK && lp && lp[0] == 0x5A, "H14G-14 D3D9SurfaceBuffer final Lock hr=0x%lx", (unsigned long)hr);
+        if (hr == S_OK) {
+            hr = ((HRESULT (WINAPI *)(void *))VT(d9b)[4])(d9b);
+            CHECK(hr == S_OK, "H14G-14 D3D9SurfaceBuffer final Unlock hr=0x%lx", (unsigned long)hr);
+        }
+        if (d9b2d) com_release(d9b2d);
         com_release(d9b);
+    }
+
+    /* External ref drop inside LockRect before AV: surface_ stays alive during UnlockRect, then destroyed after */
+    for (int mode = 0; mode < 2; mode++) {
+        BYTE ok_buf[64];
+        memset(ok_buf, 0x33, sizeof ok_buf);
+        M_D3D9Surf sd = { g_s9_vt, 1, ok_buf, 0, 16, NULL, NULL, 0, 0, 0, S_OK, S_OK };
+        void *db = NULL;
+        hr = pMFCreateDXSurfaceBuffer(&G_IDirect3DSurface9, &sd, FALSE, &db);
+        CHECK(hr == S_OK && db && sd.refs == 2, "H14G-14 drop-ref[%d] create hr=0x%lx refs=%ld", mode, (unsigned long)hr, (long)sd.refs);
+        if (hr == S_OK && db) {
+            if (mode == 1) {
+                BYTE *lp = NULL;
+                hr = ((HRESULT (WINAPI *)(void *, BYTE **, DWORD *, DWORD *))VT(db)[3])(db, &lp, NULL, NULL);
+                CHECK(hr == S_OK, "H14G-14 drop-ref[1] pre-Lock hr=0x%lx", (unsigned long)hr);
+            }
+            sd.bits = g_noaccess;
+            sd.parent_buf = db;
+            sd.drop_ext_in_lock = 1;
+            sd.check_in_unlock = 1;
+            sd.unlocked = 0;
+            struct d3d9_lock_ctx dctx = { db, NULL, S_OK };
+            struct seh_node sn = { 0, 0 };
+            int caught = mf14_seh_call(mode == 0 ? d3d9_lock_seh_fn : d3d9_unlock_seh_fn, &dctx, &sn);
+            CHECK(caught && sn.code == STATUS_ACCESS_VIOLATION && sd.unlocked == 1,
+                  "H14G-14 drop-ref[%d] AV caught=%d code=0x%lx unlocked=%d", mode, caught, (unsigned long)sn.code, sd.unlocked);
+            CHECK(sd.refs_in_unlock == 2 && sd.reent_lock_hr == MF_E_UNEXPECTED,
+                  "H14G-14 drop-ref[%d] released surface_ before UnlockRect! refs_in_unlock=%ld reent=0x%lx",
+                  mode, (long)sd.refs_in_unlock, (unsigned long)sd.reent_lock_hr);
+            CHECK(sd.refs == 1, "H14G-14 drop-ref[%d] leaked surface_ ref after unwind! refs=%ld", mode, (long)sd.refs);
+        }
     }
 
     /* Grabber::render SEH inside OnProcessSample must still Unlock() and Release() buffer */
