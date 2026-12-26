@@ -58,6 +58,7 @@
 #include "amd_gpu.h"
 #include "util/boot_id.h"
 #include "util/fd_io.h"
+#include "util/runtime_exe.h"
 #include "util/fd_sync.h"
 #include "util/flock_ns.h"
 #include "util/fnv1a.h"
@@ -173,11 +174,16 @@ static void parse_libraryfolders_vdf(const std::string &path, std::vector<std::s
 std::string tt_bundled_path(const char *sub)
 {
     static const std::string self = [] {   /* the runtime's directory: it does not move */
-        static char b[4096];   /* once, under the static's guard: not on a small program thread stack */
-        ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1);
-        if (n <= 0) return std::string();
-        b[n] = 0;
-        return std::string(b, strrchr(b, '/') - b);
+        const char *bin = tt_runtime_binary_path();
+        static char b[PATH_MAX];   /* once, under the static's guard: not on a small program thread stack */
+        if (!strcmp(bin, "/proc/self/exe")) {
+            ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1);
+            if (n <= 0) return std::string();
+            b[n] = 0;
+            bin = b;
+        }
+        const char *sl = strrchr(bin, '/');
+        return sl ? std::string(bin, (size_t)(sl - bin)) : std::string();
     }();
     if (self.empty()) return "";
     for (const char *base : { "/../", "/../deps/" }) {
@@ -853,9 +859,15 @@ void tt_stage_files_at(int dirfd, const tt_stage_item *items, size_t count,
         else unlink(sp.c_str());
     }
 }
+static std::string bundled_ls_canon(void)
+{
+    if (bundled_ls.empty()) return "";
+    char real[PATH_MAX];
+    return realpath(bundled_ls.c_str(), real) ? std::string(real) : bundled_ls;
+}
 static uint64_t proton_cfg_hash(void)
 {
-    static const std::string self_sig = stage_sig_fmt(stage_stat_sig("/proc/self/exe", false));
+    static const std::string self_sig = stage_sig_fmt(stage_stat_sig(tt_runtime_binary_path(), false));
     uint64_t h = TT_FNV1A_64_OFFSET;
     h = stage_hash_str(h, TT_64 ? "64" : "32");
     h = stage_hash_str(h, self_sig.c_str());
@@ -864,7 +876,7 @@ static uint64_t proton_cfg_hash(void)
     h = stage_hash_str(h, bundled_vkd3d.c_str());
     h = stage_hash_str(h, bundled_nvapi.c_str());
     h = stage_hash_str(h, bundled_d7vk.c_str());
-    h = stage_hash_str(h, bundled_ls.c_str());
+    h = stage_hash_str(h, bundled_ls_canon().c_str());
     h = stage_hash_str(h, env_on("PROTON_NO_D3D11") ? "1" : "0");
     h = stage_hash_str(h, env_on("PROTON_NO_D3D10") ? "1" : "0");
     h = stage_hash_str(h, env_on("PROTON_NO_D7VK") ? "1" : "0");
@@ -888,7 +900,7 @@ static std::vector<std::string> proton_watched_dirs(void)
         size_t pos = d.rfind("-windows");
         if (pos != std::string::npos) add(d.substr(0, pos) + "-unix");
     };
-    add(bundled_dxvk); add(bundled_vkd3d); add(bundled_nvapi); add(bundled_d7vk); add_wine_pair(bundled_ls);
+    add(bundled_dxvk); add(bundled_vkd3d); add(bundled_nvapi); add(bundled_d7vk); add_wine_pair(bundled_ls_canon());
     if (!proton_root.empty()) {
         const char *arch = TT_64 ? "x86_64-windows" : "i386-windows";
         for (const char *comp : { "dxvk", "vkd3d-proton", "nvapi", "d7vk" }) {
@@ -897,7 +909,7 @@ static std::vector<std::string> proton_watched_dirs(void)
             else add(proton_root + "/lib/wine/" + comp + "/" + arch);
         }
         if (TT_64) add(proton_root + "/../contrib");
-        for (const std::string &d : tt_proton_wine_dirs()) add_wine_pair(d);
+        for (const std::string &d : tt_proton_wine_dirs()) if (d != bundled_ls) add_wine_pair(d);
     }
     return out;
 }

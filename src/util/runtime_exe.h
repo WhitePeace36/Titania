@@ -31,3 +31,7 @@ void tt_runtime_exe_init(void);
 /* 1: /proc/<pid>/exe matches a Titania runtime; 0: readable and not ours (writes link path into
  * out_path[PATH_MAX] if non-null); -1: stat failed (or readlink failed / empty list when out_path != NULL). */
 int tt_pid_is_runtime_exe(pid_t pid, char *out_path = nullptr);
+/* Path to this runtime's own titania ELF binary (implemented in src/unixlib.cpp): "/proc/self/exe" when not
+ * running under a static "*-preloader", else this architecture's canonical titania binary (falling back to
+ * wine64/wine or "/proc/self/exe"). Cached once per process; safe for prefix stamps and self-symbolization. */
+const char *tt_runtime_binary_path(void);

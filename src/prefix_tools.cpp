@@ -50,7 +50,6 @@ extern uint64_t tt_proc_start(pid_t pid);                                 /* src
 extern bool tt_proc_alive(pid_t pid, uint64_t start);                     /* src/hbroker.cpp */
 extern uint64_t tt_pidns_id(void);                                        /* src/hbroker.cpp */
 extern bool tt_proc_ours(void);                                           /* src/hbroker.cpp */
-extern bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);          /* src/process.cpp */
 
 #ifndef SYS_landlock_create_ruleset
 #define SYS_landlock_create_ruleset 444
@@ -403,50 +402,6 @@ int cmd_clone_prefix(const char *src_arg, const char *dst_arg)
 
 /* ------------------------------------------------------------------ --kill-prefix */
 
-struct RtIdentity {
-    dev_t dev = 0;
-    ino_t ino = 0;
-    std::string path;
-};
-
-std::vector<RtIdentity> own_runtimes(void)
-{
-    std::vector<RtIdentity> out;
-    auto add = [&](const char *p) {
-        if (!p || !*p) return;
-        struct stat st;
-        RtIdentity id;
-        id.path = p;
-        if (stat(p, &st) == 0 && S_ISREG(st.st_mode)) {
-            id.dev = st.st_dev;
-            id.ino = st.st_ino;
-        }
-        out.push_back(std::move(id));
-    };
-    char self[PATH_MAX];
-    if (tt_exe_link_path("/proc/self/exe", self)) add(self);
-    char cands[4][PATH_MAX];
-    if (tt_other_runtime_candidates(cands)) {
-        for (int i = 0; i < 4; i++) if (cands[i][0]) add(cands[i]);
-    }
-    return out;
-}
-
-bool proc_is_titania_runtime(pid_t pid, const std::vector<RtIdentity> &rts)
-{
-    char lp[64];
-    snprintf(lp, sizeof lp, "/proc/%d/exe", (int)pid);
-    struct stat st;
-    bool have_st = (stat(lp, &st) == 0);
-    char target[PATH_MAX] = "";
-    const bool named = tt_exe_link_path(lp, target);
-    for (const auto &rt : rts) {
-        if (have_st && rt.ino && st.st_dev == rt.dev && st.st_ino == rt.ino) return true;
-        if (named && !rt.path.empty() && rt.path == target) return true;
-    }
-    return false;
-}
-
 /* The TITANIA_PREFIX of a running Titania process from /proc/<pid>/environ, as a path in that process's own mount namespace. */
 std::string proc_prefix_of(pid_t pid)
 {
@@ -628,7 +583,7 @@ int kill_prefix_impl(const std::string &canon_pfx)
     }
 
     /* 2. Scan /proc for any live Titania runtime belonging to canon_pfx (catches early-startup or service processes). */
-    std::vector<RtIdentity> rts = own_runtimes();
+    tt_runtime_exe_init();
     if (DIR *pd = tt_proc_ours() ? opendir("/proc") : nullptr) {   /* (else: its numbers are another namespace's) */
         while (struct dirent *de = readdir(pd)) {
             if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
@@ -643,7 +598,7 @@ int kill_prefix_impl(const std::string &canon_pfx)
             snprintf(ppath, sizeof ppath, "/proc/%d", (int)pid);
             struct stat pst;
             if (stat(ppath, &pst) != 0 || pst.st_uid != my_uid) continue;
-            if (!proc_is_titania_runtime(pid, rts)) continue;
+            if (tt_pid_is_runtime_exe(pid) != 1) continue;
             const Prefix p = proc_prefix(pid, canon_pfx, own);
             if (p == Prefix::UNPROVEN) unsure.push_back({ pid, start, -1 });
             else if (p == Prefix::SAME) add_target(pid, start);

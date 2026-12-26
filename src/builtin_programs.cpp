@@ -33,6 +33,7 @@
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
 #include "util/pe_view.h"
+#include "util/runtime_exe.h"
 #include "util/stale_temp.h"
 #include "util/unwind_undo.h"
 #include <errno.h>
@@ -1092,7 +1093,7 @@ void tt_builtin_programs_install(const char *prefix)
 {
     char p[4096], key[160] = "";
     struct stat st;
-    if (!stat("/proc/self/exe", &st))
+    if (!stat(tt_runtime_binary_path(), &st))
         snprintf(key, sizeof key, "%llx:%llx:%llx:%lld.%09ld", (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
                  (unsigned long long)st.st_size, (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
     char stamp[4200];
@@ -1192,7 +1193,7 @@ static void images_key(char (&key)[160])
     extern bool tt_syscall_stubs_native(void);
     struct stat st;
     key[0] = 0;
-    if (!stat("/proc/self/exe", &st))
+    if (!stat(tt_runtime_binary_path(), &st))
         snprintf(key, sizeof key, "%llx:%llx:%llx:%lld.%09ld:%lld.%09ld:n%d", (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
                  (unsigned long long)st.st_size, (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
                  (long long)st.st_ctim.tv_sec, st.st_ctim.tv_nsec,

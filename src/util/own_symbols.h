@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "runtime_exe.h"
 
 namespace tt {
 
@@ -45,7 +46,7 @@ static inline size_t own_functions(const uintptr_t *pc, size_t n, own_function *
     ElfW(Ehdr) e;
     ElfW(Shdr) table = {}, names;
     size_t have = 0;
-    const int fd = n && want && !_dl_find_object((void *)own_functions, &self) ? open("/proc/self/exe", O_RDONLY | O_CLOEXEC) : -1;
+    const int fd = n && want && !_dl_find_object((void *)own_functions, &self) ? open(tt_runtime_binary_path(), O_RDONLY | O_CLOEXEC) : -1;
     if (fd < 0) return 0;
     auto get = [fd](void *to, size_t size, uint64_t from) { return pread64(fd, to, size, (off64_t)from) == (ssize_t)size; };
     bool ok = get(&e, sizeof e, 0) && !memcmp(&e, self.dlfo_map_start, sizeof e);   /* (another file: started through ld.so) */

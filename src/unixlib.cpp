@@ -32,6 +32,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/host_name.h"
+#include "util/runtime_exe.h"
 #include "module_lookup.h"
 #include "util/unwind_undo.h"
 #include <dirent.h>
@@ -89,17 +90,22 @@ std::string dir_of(const std::string &p) { size_t s = p.find_last_of('/'); retur
  * docs/ANTICHEAT.md), where ntdll.so is the 32-bit one (bug: no unix library loaded in that game, "wrong ELF class").
  * So the directory is the one whose "titania" is this file; else (a copy) the first whose ntdll.so is of this
  * runtime's ELF class (review 207 M1). The 32-bit runtime runs only from its own directory. */
-static bool ntdll_class_ok(const std::string &d)
+static bool elf_class_ok(const std::string &p)
 {
     unsigned char id[EI_NIDENT];
-    int fd = open((d + "/ntdll.so").c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = open(p.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return false;
-    ssize_t n;
-    do { n = read(fd, id, sizeof id); } while (n < 0 && errno == EINTR);
-    bool ok = n == (ssize_t)sizeof id && !memcmp(id, ELFMAG, SELFMAG) && id[EI_CLASS] == (TT_64 ? ELFCLASS64 : ELFCLASS32);
+    struct stat st;
+    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode);
+    if (ok) {
+        ssize_t n;
+        do { n = read(fd, id, sizeof id); } while (n < 0 && errno == EINTR);
+        ok = n == (ssize_t)sizeof id && !memcmp(id, ELFMAG, SELFMAG) && id[EI_CLASS] == (TT_64 ? ELFCLASS64 : ELFCLASS32);
+    }
     close(fd);
     return ok;
 }
+static bool ntdll_class_ok(const std::string &d) { return elf_class_ok(d + "/ntdll.so"); }
 } // namespace
 std::string tt_runtime_dir()
 {
@@ -124,6 +130,32 @@ std::string tt_runtime_dir()
     for (auto &d : cands)
         if (!d.empty() && ntdll_class_ok(d)) return d;
     return dir;
+}
+const char *tt_runtime_binary_path(void)
+{
+    static const std::string path = []() -> std::string {
+        char self[PATH_MAX];
+        if (!tt_exe_link_path("/proc/self/exe", self)) return "/proc/self/exe";
+        const char *base = strrchr(self, '/');
+        base = base ? base + 1 : self;
+        const size_t blen = strlen(base);
+        constexpr size_t plen = sizeof("-preloader") - 1;
+        if (blen < plen || strcmp(base + blen - plen, "-preloader")) return "/proc/self/exe";
+        auto resolve = [](const std::string &cand) -> std::string {
+            if (!elf_class_ok(cand)) return "";
+            char rp[PATH_MAX];
+            return realpath(cand.c_str(), rp) ? std::string(rp) : cand;
+        };
+        std::string rtd = tt_runtime_dir();
+        if (!rtd.empty()) {
+            std::string p = resolve(rtd + "/titania");
+            if (!p.empty()) return p;
+        }
+        std::string p = resolve(dir_of(self) + (TT_64 ? "/wine64" : "/wine"));
+        if (!p.empty()) return p;
+        return "/proc/self/exe";
+    }();
+    return path.c_str();
 }
 namespace {
 int shim_state;                      /* 0 untried, 1 ok, -1 failed (under libs_lock) */

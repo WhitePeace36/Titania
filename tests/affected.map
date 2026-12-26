@@ -15993,3 +15993,10 @@ src/user32_rawpads.cpp               ^test_hades_ctrl_map_1440\b
 src/wgi.cpp                          ^test_hades_ctrl_map_1440\b
 src/xinput.cpp                       ^test_hades_ctrl_map_1440\b
 tests/test_hades_ctrl_map_1440.c     ^test_hades_ctrl_map_1440\b
+src/unixlib.cpp                      ^test_bbit_preloader_1440\b
+src/util/runtime_exe.h               ^test_bbit_preloader_1440\b
+src/builtin_programs.cpp             ^test_bbit_preloader_1440\b
+src/proton.cpp                       ^test_bbit_preloader_1440\b
+src/prefix_tools.cpp                 ^test_bbit_preloader_1440\b
+src/util/own_symbols.h               ^test_bbit_preloader_1440\b
+tests/test_bbit_preloader_1440.sh    ^test_bbit_preloader_1440\b
