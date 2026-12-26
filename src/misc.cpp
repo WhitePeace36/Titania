@@ -1241,6 +1241,7 @@ static WINAPI LONG tt_CoGetObjectContext(const GUID *iid, void **out)
 static WINAPI LONG tt_CoWaitForMultipleHandles(DWORD flags, DWORD ms, ULONG n, const HANDLE *hs, DWORD *index)
 {
     if (!index) return E_INVALIDARG;
+    if (!tt_mem_writable(index, sizeof *index)) return E_POINTER;
     /* argument errors clear *index; a timeout gives WAIT_TIMEOUT in the MTA and leaves it as it was in an STA */
     if (!hs) { *index = 0; return E_INVALIDARG; }
     if (!n) { *index = 0; return (LONG)0x80010120; }   /* RPC_E_NO_SYNC */
@@ -1286,12 +1287,14 @@ static WINAPI LONG tt_CoWaitForMultipleHandles(DWORD flags, DWORD ms, ULONG n, c
             r = WAIT_TIMEOUT;
         }
     }
-    if (r == WAIT_TIMEOUT) { if (!sta) *index = WAIT_TIMEOUT; return (LONG)0x80010115; }   /* RPC_S_CALLPENDING */
-    if (r == WAIT_IO_COMPLETION) { *index = WAIT_IO_COMPLETION; return S_OK; }
+    if (r == WAIT_TIMEOUT) {
+        if (!sta && !tt_poke(index, (DWORD)WAIT_TIMEOUT)) return E_POINTER;
+        return (LONG)0x80010115;   /* RPC_S_CALLPENDING */
+    }
+    if (r == WAIT_IO_COMPLETION) return tt_poke(index, (DWORD)WAIT_IO_COMPLETION) ? S_OK : E_POINTER;
     if (r == WAIT_FAILED) { DWORD e = tt_get_last_error(); return e ? (LONG)(0x80070000u | (e & 0xFFFF)) : E_FAIL; }   /* HRESULT_FROM_WIN32 */
-    if (r >= WAIT_ABANDONED_0 && r < WAIT_ABANDONED_0 + n) { *index = r; return S_OK; }   /* the wait value tells the caller it was abandoned */
-    *index = r - WAIT_OBJECT_0;
-    return S_OK;
+    DWORD out_idx = (r >= WAIT_ABANDONED_0 && r < WAIT_ABANDONED_0 + n) ? r : (r - WAIT_OBJECT_0);
+    return tt_poke(index, out_idx) ? S_OK : E_POINTER;
 }
 /* CoWaitForMultipleObjects (Windows 8+): CWMO_DEFAULT 0, CWMO_DISPATCH_CALLS 1, CWMO_DISPATCH_WINDOW_MESSAGES 2 */
 static WINAPI LONG tt_CoWaitForMultipleObjects(DWORD flags, DWORD ms, ULONG n, const HANDLE *hs, DWORD *index)
@@ -2583,16 +2586,21 @@ static __attribute__((noinline)) WINAPI BOOL fsctl_via_nt(void *fn, HANDLE h, DW
     if (ov && !tt_mem_writable(ov, sizeof(ov_t))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     tt::GuestScratch<iosb_t> sc;
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo sc_undo(sc.heap ? (void *)sc.ptr : nullptr, [](void *p) { if (p) tt_heap_free(p); });
     ov_t *ovp = (ov_t *)ov;
-    HANDLE ev = ovp ? (HANDLE)((uintptr_t)ovp->hEvent & ~(uintptr_t)1) : NULL;
-    void *apc_ctx = (ovp && !((uintptr_t)ovp->hEvent & 1)) ? ovp : NULL;
+    HANDLE raw_ev = ovp ? ovp->hEvent : NULL;
+    HANDLE ev = (HANDLE)((uintptr_t)raw_ev & ~(uintptr_t)1);
+    void *apc_ctx = (ovp && !((uintptr_t)raw_ev & 1)) ? ovp : NULL;
     iosb_t *iop = ovp ? (iosb_t *)ovp : sc.get();
     if (ovp) ovp->Internal = 0x103 /* STATUS_PENDING */;
     NTSTATUS st = tt_hooked_nt(fn, h, ev, NULL, apc_ctx, iop, c, i, in, o, on);
     if (st == (NTSTATUS)0x103) {
         if (ovp) {   /* (a warning that completed at once has its count already: sweep111 x64 725) */
             uint32_t high;   /* (pending: the program may have freed its OVERLAPPED already) */
-            if (tt_peek_u32(&ovp->InternalHigh, &high) && r) *r = high;
+            if (tt_peek_u32(&ovp->InternalHigh, &high) && r && !tt_poke(r, high)) {
+                tt_set_last_error(ERROR_NOACCESS);
+                return FALSE;
+            }
             tt_set_last_error(ERROR_IO_PENDING);
             return FALSE;
         }
@@ -2600,12 +2608,24 @@ static __attribute__((noinline)) WINAPI BOOL fsctl_via_nt(void *fn, HANDLE h, DW
         if (void *wfso = tt_ntdll_export_in_image(&s_wfso, "NtWaitForSingleObject")) tt_hooked_nt(wfso, h, FALSE, NULL);
         st = sc->Status;
     }
+    auto write_info = [&]() -> bool {
+        if (!r) return true;
+        ULONG_PTR info = 0;
+        if (ovp) {
+            if (!tt_peek_copy(&info, &iop->Information, sizeof info)) return false;
+        } else {
+            info = iop->Information;
+        }
+        return tt_poke(r, (DWORD)info);
+    };
     if (st < 0) {
-        if (r && ((ULONG)st >> 30) == 2 /* warning, e.g. STATUS_BUFFER_OVERFLOW */) *r = (DWORD)iop->Information;
+        if (((ULONG)st >> 30) == 2 /* warning, e.g. STATUS_BUFFER_OVERFLOW */) {
+            if (!write_info()) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        }
         tt_set_last_nt_error(st);
         return FALSE;
     }
-    if (r) *r = (DWORD)iop->Information;
+    if (!write_info()) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void *o, DWORD on, DWORD *r, void *ov)

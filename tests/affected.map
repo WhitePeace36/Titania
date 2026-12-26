@@ -15880,3 +15880,7 @@ src/oleaut32_record.cpp              ^test_h17_incscr_1440\b
 src/gdiplus_metafile.cpp             ^test_h17_incscr_1440\b
 src/qedit.cpp                        ^test_h17_incscr_1440\b
 tests/test_h17_incscr_1440.c         ^test_h17_incscr_1440\b
+# test_h16_p6cj_1440: Hunt-16 P6C misc H16P-3 + chakra JSRT SIB-H16HC-3/H16P-6/H16P-24
+tests/test_h16_p6cj_1440.c           ^test_h16_p6cj_1440\b
+src/misc.cpp                         ^test_h16_p6cj_1440\b
+src/p3_nobuiltin_c.cpp               ^test_h16_p6cj_1440\b

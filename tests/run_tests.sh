@@ -7358,6 +7358,7 @@ run "test_h17_ktmwrt_1440 (Hunt-17 SIB-H17HR-2/3 KTM/TXF handle pin, H17E-7 LdrG
 run "test_h17_p5ui_1440 (Hunt-17 P5 UI/Controls/WebServices/Cabinet/COM-Sat/SxS: H17H-3/4/6/7/11/13)" "TEST_H17_P5UI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h17_p5ui_1440.exe
 run "test_h17_ibtail_1440 (Hunt-17 Host-Box/Post-AppCall/at_end: SIB-H17IB-2/3/4, H17H-9/H16P-12/24, SIB-H17AE-20)" "TEST_H17_IBTAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h17_ibtail_1440.exe
 run "test_h17_incscr_1440 (Hunt-17 .inc/UIA/Host-Box/Script/TaskSchd: SIB-H17IB-2/6/7/8/9/10, H17H-8/10, SIB-H16IO-2)" "TEST_H17_INCSCR_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h17_incscr_1440.exe
+run "test_h16_p6cj_1440 (Hunt-16 P6C: misc H16P-3 CoWaitForMultipleHandles/fsctl_via_nt + chakra JSRT SIB-H16HC-3/H16P-6/H16P-24)" "TEST_H16_P6CJ_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16_p6cj_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
