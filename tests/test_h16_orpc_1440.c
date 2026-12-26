@@ -434,11 +434,19 @@ typedef struct {
     LONG refs;
     LONG releases;
     IUnknown *release_on_addref;
+    IUnknown *release_on_join;
+    IUnknown *release_on_qi_clk;
     void *unmap_on_addref;
 } EvilQuartzObj;
 
 static HRESULT WINAPI qobj_qi(void *self, REFIID riid, void **ppv)
 {
+    EvilQuartzObj *o = (EvilQuartzObj *)self;
+    if (o->release_on_qi_clk) {
+        IUnknown *u = o->release_on_qi_clk;
+        o->release_on_qi_clk = NULL;
+        IUnknown_Release(u);
+    }
     if (IsEqualIID(riid, &IID_IUnknown)) { *ppv = self; ((ULONG (WINAPI *)(void *))(*(void ***)self)[1])(self); return S_OK; }
     *ppv = NULL;
     return E_NOINTERFACE;
@@ -466,7 +474,18 @@ static ULONG WINAPI qobj_release(void *self)
 }
 static HRESULT WINAPI qobj_stub_ok(void *self) { (void)self; return S_OK; }
 static HRESULT WINAPI qobj_stub_2(void *self, void *a) { (void)self; (void)a; return S_OK; }
-static HRESULT WINAPI qobj_stub_3(void *self, void *a, void *b) { (void)self; (void)a; (void)b; return S_OK; }
+static HRESULT WINAPI qobj_stub_3(void *self, void *a, void *b)
+{
+    EvilQuartzObj *o = (EvilQuartzObj *)self;
+    (void)a; (void)b;
+    if (!a && o->release_on_join) {
+        IUnknown *u = o->release_on_join;
+        o->release_on_join = NULL;
+        IUnknown_Release(u);
+    }
+    return S_OK;
+}
+static HRESULT WINAPI qobj_enum_pins(void *self, void **pp) { (void)self; if (pp) *pp = NULL; return E_NOTIMPL; }
 static HRESULT WINAPI qobj_get_state(void *self, DWORD ms, DWORD *st) { (void)self; (void)ms; if (st) *st = 0; return S_OK; }
 static HRESULT WINAPI qobj_run(void *self, int64_t t) { (void)self; (void)t; return S_OK; }
 
@@ -475,8 +494,37 @@ static void *g_qobj_vtbl[16] = {
     (void *)qobj_qi, (void *)qobj_addref, (void *)qobj_release,
     (void *)qobj_stub_2, (void *)qobj_stub_ok, (void *)qobj_stub_ok,
     (void *)qobj_run, (void *)qobj_get_state, (void *)qobj_stub_2,
-    (void *)qobj_stub_2, (void *)qobj_stub_2, (void *)qobj_stub_3,
+    (void *)qobj_stub_2, (void *)qobj_enum_pins, (void *)qobj_stub_3,
     (void *)qobj_stub_2, (void *)qobj_stub_3, (void *)qobj_stub_2, NULL
+};
+
+typedef struct {
+    void **lpVtbl;
+    LONG refs;
+    IUnknown *release_on_qdir;
+} EvilQuartzPin;
+
+static HRESULT WINAPI qpin_qi(void *s, REFIID r, void **p) { (void)s;(void)r;*p=NULL; return E_NOINTERFACE; }
+static ULONG WINAPI qpin_ar(void *s) { return (ULONG)InterlockedIncrement(&((EvilQuartzPin *)s)->refs); }
+static ULONG WINAPI qpin_rel(void *s) { return (ULONG)InterlockedDecrement(&((EvilQuartzPin *)s)->refs); }
+static HRESULT WINAPI qpin_qdir(void *s, int *dir)
+{
+    EvilQuartzPin *p = (EvilQuartzPin *)s;
+    if (p->release_on_qdir) {
+        IUnknown *u = p->release_on_qdir;
+        p->release_on_qdir = NULL;
+        IUnknown_Release(u);
+    }
+    *dir = 1; /* PINDIR_OUTPUT */
+    return S_OK;
+}
+static HRESULT WINAPI qpin_qinfo(void *s, void *info) { (void)s;(void)info; return E_NOTIMPL; }
+static HRESULT WINAPI qpin_stub(void *s) { (void)s; return E_NOTIMPL; }
+/* IPin: 0-2 IUnknown, 3 Connect, 4 ReceiveConnection, 5 Disconnect, 6 ConnectedTo, 7 ConnectionMediaType, 8 QueryPinInfo, 9 QueryDirection */
+static void *g_qpin_vtbl[11] = {
+    (void *)qpin_qi, (void *)qpin_ar, (void *)qpin_rel,
+    (void *)qpin_stub, (void *)qpin_stub, (void *)qpin_stub,
+    (void *)qpin_stub, (void *)qpin_stub, (void *)qpin_qinfo, (void *)qpin_qdir, NULL
 };
 
 static void test_quartz_selfpin(void)
@@ -595,6 +643,50 @@ static void test_quartz_selfpin(void)
         CHECK(hr == S_OK && site.release_on_addref == NULL && site.releases >= 1 && site.refs == 1,
               "IObjectWithSite::SetSite SelfPin failed hr=0x%lx rel=%ld refs=%ld",
               (unsigned long)hr, (long)site.releases, (long)site.refs);
+    }
+
+    /* 5e: FilterGraph::RemoveFilter SelfPin (slot 4) */
+    fg = NULL;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_FilterGraphNoThread_t, NULL, CLSCTX_INPROC_SERVER, &IID_IFilterGraph_t, (void **)&fg)) && fg) {
+        typedef HRESULT (WINAPI *rem_flt_t)(void *, void *);
+        EvilQuartzObj flt3;
+        memset(&flt3, 0, sizeof(flt3));
+        flt3.lpVtbl = g_qobj_vtbl;
+        flt3.refs = 1;
+        hr = ((add_flt_t)(*(void ***)fg)[3])(fg, &flt3, L"RemPinFilter");
+        CHECK(hr == S_OK, "AddFilter for RemoveFilter SelfPin hr=0x%lx", (unsigned long)hr);
+        flt3.release_on_join = fg;
+        hr = ((rem_flt_t)(*(void ***)fg)[4])(fg, &flt3);
+        CHECK(hr == S_OK && flt3.release_on_join == NULL && flt3.refs == 1,
+              "FilterGraph::RemoveFilter SelfPin failed hr=0x%lx refs=%ld", (unsigned long)hr, (long)flt3.refs);
+    }
+
+    /* 5f: FilterGraph::SetDefaultSyncSource SelfPin (slot 10) */
+    fg = NULL;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_FilterGraphNoThread_t, NULL, CLSCTX_INPROC_SERVER, &IID_IFilterGraph_t, (void **)&fg)) && fg) {
+        typedef HRESULT (WINAPI *set_def_clk_t)(void *);
+        EvilQuartzObj flt4;
+        memset(&flt4, 0, sizeof(flt4));
+        flt4.lpVtbl = g_qobj_vtbl;
+        flt4.refs = 1;
+        hr = ((add_flt_t)(*(void ***)fg)[3])(fg, &flt4, L"DefClkPinFilter");
+        CHECK(hr == S_OK, "AddFilter for SetDefaultSyncSource SelfPin hr=0x%lx", (unsigned long)hr);
+        flt4.release_on_qi_clk = fg;
+        /* IFilterGraph: 0-2 IUnknown, 3 AddFilter, 4 RemoveFilter, 5 EnumFilters, 6 FindFilterByName, 7 ConnectDirect, 8 Reconnect, 9 Disconnect, 10 SetDefaultSyncSource */
+        hr = ((set_def_clk_t)(*(void ***)fg)[10])(fg);
+        CHECK(hr == S_OK && flt4.release_on_qi_clk == NULL && flt4.refs == 1,
+              "FilterGraph::SetDefaultSyncSource SelfPin failed hr=0x%lx refs=%ld", (unsigned long)hr, (long)flt4.refs);
+    }
+
+    /* 5g: FilterGraph::ConnectDirect SelfPin (slot 7) */
+    fg = NULL;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_FilterGraphNoThread_t, NULL, CLSCTX_INPROC_SERVER, &IID_IFilterGraph_t, (void **)&fg)) && fg) {
+        typedef HRESULT (WINAPI *conn_dir_t)(void *, void *, void *, const void *);
+        EvilQuartzPin pin1 = { g_qpin_vtbl, 1, fg };
+        EvilQuartzPin pin2 = { g_qpin_vtbl, 1, NULL };
+        hr = ((conn_dir_t)(*(void ***)fg)[7])(fg, &pin1, &pin2, NULL);
+        CHECK(FAILED(hr) && pin1.release_on_qdir == NULL,
+              "FilterGraph::ConnectDirect SelfPin failed hr=0x%lx", (unsigned long)hr);
     }
 }
 
@@ -802,6 +894,7 @@ typedef struct {
     void *unmap_on_hash;
     void *unmap_on_inverse;
     void *unmap_on_display;
+    IUnknown *release_on_hash;
 } EvilMk;
 
 static HRESULT STDMETHODCALLTYPE emk_qi(IMoniker *m, REFIID r, void **p)
@@ -846,6 +939,7 @@ static HRESULT STDMETHODCALLTYPE emk_hash(IMoniker *m, DWORD *h)
 {
     EvilMk *e = (EvilMk *)m;
     *h = 0x55AA1234u;
+    if (e->release_on_hash) { IUnknown *u = e->release_on_hash; e->release_on_hash = NULL; IUnknown_Release(u); }
     if (e->unmap_on_hash) { VirtualFree(e->unmap_on_hash, 0, MEM_RELEASE); e->unmap_on_hash = NULL; }
     return S_OK;
 }
@@ -908,6 +1002,38 @@ static HRESULT STDMETHODCALLTYPE ebc_revparam(IBindCtx *b, LPOLESTR k) { (void)b
 static const IBindCtxVtbl g_ebc_vtbl = {
     ebc_qi, ebc_ar, ebc_rel, ebc_regobj, ebc_revobj, ebc_relall,
     ebc_setbo, ebc_getbo, ebc_getrot, ebc_regparam, ebc_getparam, ebc_enumparam, ebc_revparam
+};
+
+typedef struct {
+    const IMarshalVtbl *lpVtbl;
+    LONG refs;
+    void *unmap_on_size;
+} EvilMarshalTarget;
+
+static HRESULT STDMETHODCALLTYPE emt_qi(IMarshal *m, REFIID r, void **p)
+{
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IMarshal)) { *p = m; InterlockedIncrement(&((EvilMarshalTarget *)m)->refs); return S_OK; }
+    *p = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE emt_ar(IMarshal *m) { return (ULONG)InterlockedIncrement(&((EvilMarshalTarget *)m)->refs); }
+static ULONG STDMETHODCALLTYPE emt_rel(IMarshal *m) { return (ULONG)InterlockedDecrement(&((EvilMarshalTarget *)m)->refs); }
+static HRESULT STDMETHODCALLTYPE emt_cls(IMarshal *m, REFIID r, void *p, DWORD c, void *pv, DWORD f, CLSID *cl) { (void)m;(void)r;(void)p;(void)c;(void)pv;(void)f; memset(cl,0,sizeof(*cl)); return S_OK; }
+static HRESULT STDMETHODCALLTYPE emt_sz(IMarshal *m, REFIID r, void *p, DWORD c, void *pv, DWORD f, DWORD *sz)
+{
+    (void)r;(void)p;(void)c;(void)pv;(void)f;
+    EvilMarshalTarget *e = (EvilMarshalTarget *)m;
+    *sz = 128;
+    if (e->unmap_on_size) { VirtualFree(e->unmap_on_size, 0, MEM_RELEASE); e->unmap_on_size = NULL; }
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE emt_mi(IMarshal *m, IStream *s, REFIID r, void *p, DWORD c, void *pv, DWORD f) { (void)m;(void)s;(void)r;(void)p;(void)c;(void)pv;(void)f; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE emt_ui(IMarshal *m, IStream *s, REFIID r, void **p) { (void)m;(void)s;(void)r;*p=NULL; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE emt_rmd(IMarshal *m, IStream *s) { (void)m;(void)s; return S_OK; }
+static HRESULT STDMETHODCALLTYPE emt_disc(IMarshal *m, DWORD r) { (void)m;(void)r; return S_OK; }
+
+static const IMarshalVtbl g_emt_vtbl = {
+    emt_qi, emt_ar, emt_rel, emt_cls, emt_sz, emt_mi, emt_ui, emt_rmd, emt_disc
 };
 
 static void test_ole32_moniker_postio(void)
@@ -994,6 +1120,95 @@ static void test_ole32_moniker_postio(void)
         }
 
         IMoniker_Release(comp);
+    }
+
+    /* 8d: MonikerEnum::Next k=1 out-unmap & fetched-unmap must NOT leak k=0 item and must roll back `at` */
+    EvilMk emk1, emk2;
+    memset(&emk1, 0, sizeof(emk1)); emk1.lpVtbl = &g_emk_vtbl; emk1.refs = 1;
+    memset(&emk2, 0, sizeof(emk2)); emk2.lpVtbl = &g_emk_vtbl; emk2.refs = 1;
+    IMoniker *comp2 = NULL;
+    hr = CreateGenericComposite((IMoniker *)&emk1, (IMoniker *)&emk2, &comp2);
+    CHECK(SUCCEEDED(hr) && comp2 != NULL, "CreateGenericComposite(emk1, emk2) hr=0x%lx", (unsigned long)hr);
+    if (comp2) {
+        /* Upfront bad-out probe checks */
+        void *bad = (void *)(uintptr_t)0x10000;
+        CHECK(IMoniker_CommonPrefixWith(comp2, (IMoniker *)&emk1, (IMoniker **)bad) == E_POINTER, "Composite::CommonPrefixWith(bad out)");
+        CHECK(IMoniker_Inverse(comp2, (IMoniker **)bad) == E_POINTER, "Composite::Inverse(bad out)");
+        CHECK(IMoniker_RelativePathTo(comp2, (IMoniker *)&emk1, (IMoniker **)bad) == E_POINTER, "Composite::RelativePathTo(bad out)");
+        IBindCtx *bc0 = NULL;
+        if (SUCCEEDED(CreateBindCtx(0, &bc0)) && bc0) {
+            CHECK(IMoniker_GetDisplayName(comp2, bc0, NULL, (LPOLESTR *)bad) == E_POINTER, "Composite::GetDisplayName(bad out)");
+            IMoniker *amk = NULL;
+            if (SUCCEEDED(CreateAntiMoniker(&amk)) && amk) {
+                CHECK(IMoniker_GetDisplayName(amk, bc0, NULL, (LPOLESTR *)bad) == E_POINTER, "AntiMoniker::GetDisplayName(bad out)");
+                IMoniker_Release(amk);
+            }
+            IBindCtx_Release(bc0);
+        }
+
+        IEnumMoniker *en2 = NULL;
+        hr = IMoniker_Enum(comp2, TRUE, &en2);
+        CHECK(SUCCEEDED(hr) && en2 != NULL, "comp2::Enum hr=0x%lx", (unsigned long)hr);
+        if (en2) {
+            LONG r1_before = emk1.refs, r2_before = emk2.refs;
+            IMoniker **nxt_page = (IMoniker **)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (nxt_page) {
+                emk2.unmap_on_addref = nxt_page;
+                ULONG got = 99;
+                hr = IEnumMoniker_Next(en2, 2, nxt_page, &got);
+                CHECK(hr == E_POINTER && emk1.refs == r1_before && emk2.refs == r2_before,
+                      "MonikerEnum::Next(k=1 out unmap) leaked/mismatched: hr=0x%lx r1=%ld/%ld r2=%ld/%ld",
+                      (unsigned long)hr, (long)emk1.refs, (long)r1_before, (long)emk2.refs, (long)r2_before);
+            }
+            ULONG *fetch_page = (ULONG *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (fetch_page) {
+                IMoniker *arr[2] = { NULL, NULL };
+                emk2.unmap_on_addref = fetch_page;
+                hr = IEnumMoniker_Next(en2, 2, arr, fetch_page);
+                CHECK(hr == E_POINTER && arr[0] == NULL && arr[1] == NULL &&
+                      emk1.refs == r1_before && emk2.refs == r2_before,
+                      "MonikerEnum::Next(fetched unmap) leaked/mismatched: hr=0x%lx r1=%ld/%ld r2=%ld/%ld",
+                      (unsigned long)hr, (long)emk1.refs, (long)r1_before, (long)emk2.refs, (long)r2_before);
+            }
+            /* Verify cursor `at` was rolled back to 0 so Next(1) still yields emk1 */
+            IMoniker *first = NULL;
+            ULONG got1 = 0;
+            hr = IEnumMoniker_Next(en2, 1, &first, &got1);
+            CHECK(hr == S_OK && got1 == 1 && first == (IMoniker *)&emk1,
+                  "MonikerEnum::Next rollback failed: hr=0x%lx got=%lu first=%p", (unsigned long)hr, (unsigned long)got1, (void *)first);
+            if (first) IMoniker_Release(first);
+            IEnumMoniker_Release(en2);
+        }
+
+        /* 8e: CompositeMoniker SelfPin across Hash() releasing last ref on comp2 */
+        emk1.release_on_hash = (IUnknown *)comp2;
+        DWORD hv = 0;
+        hr = IMoniker_Hash(comp2, &hv);
+        CHECK(hr == S_OK && emk1.release_on_hash == NULL && emk1.refs == 1 && emk2.refs == 1,
+              "CompositeMoniker::Hash SelfPin failed: hr=0x%lx r1=%ld r2=%ld",
+              (unsigned long)hr, (long)emk1.refs, (long)emk2.refs);
+    }
+
+    /* 8f: PointerMoniker::Marshal::GetMarshalSizeMax post-AppCall *sz unmap */
+    EvilMarshalTarget emt = { &g_emt_vtbl, 1, NULL };
+    IMoniker *pmk = NULL;
+    hr = CreatePointerMoniker((IUnknown *)&emt, &pmk);
+    CHECK(SUCCEEDED(hr) && pmk != NULL, "CreatePointerMoniker hr=0x%lx", (unsigned long)hr);
+    if (pmk) {
+        IMarshal *pm = NULL;
+        hr = IMoniker_QueryInterface(pmk, &IID_IMarshal, (void **)&pm);
+        CHECK(SUCCEEDED(hr) && pm != NULL, "PointerMoniker QI IMarshal hr=0x%lx", (unsigned long)hr);
+        if (pm) {
+            DWORD *sz_page = (DWORD *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (sz_page) {
+                emt.unmap_on_size = sz_page;
+                hr = IMarshal_GetMarshalSizeMax(pm, &IID_IMoniker, pmk, MSHCTX_LOCAL, NULL, MSHLFLAGS_NORMAL, sz_page);
+                CHECK(hr == E_POINTER, "PointerMoniker::GetMarshalSizeMax(unmap sz) expected E_POINTER got 0x%lx", (unsigned long)hr);
+            }
+            IMarshal_Release(pm);
+        }
+        IMoniker_Release(pmk);
+        CHECK(emt.refs == 1, "PointerMoniker cleanup emt.refs=%ld expected 1", (long)emt.refs);
     }
 
     /* 8c: MkParseDisplayName post-AppCall *out unmap */

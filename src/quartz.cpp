@@ -954,12 +954,12 @@ public:
             }
         }
         const WCHAR *safe_name = name_snap[0] ? name_snap : nullptr;
-        FilterBox *box = new (std::nothrow) FilterBox(filter);
-        if (!box) return E_OUTOFMEMORY;
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
-        if (!tt::com_addref_safe(filter)) { delete box; return E_POINTER; }
+        if (!tt::com_addref_safe(filter)) return E_POINTER;
+        FilterBox *box = new (std::nothrow) FilterBox(filter);
+        if (!box) { tt::com_release_safe(filter); return E_OUTOFMEMORY; }
         refs.hold(box, unpin_filter_box_undo);
         HRESULT ret = S_OK;
         bool already = false;
@@ -1067,6 +1067,8 @@ public:
     {
         if (!filter) return E_POINTER;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         FilterBox *pin_box = nullptr;
         {
             tt::CallLock l(&lock_);
@@ -1146,6 +1148,9 @@ public:
     HRESULT WINAPI ConnectDirect(IPin_ *out, IPin_ *in, const AM_MEDIA_TYPE *mt) override
     {
         if (!out || !in) return E_POINTER;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
         PIN_DIRECTION d1 = PINDIR_OUTPUT, d2 = PINDIR_INPUT;
         if (out->QueryDirection(&d1) < 0 || in->QueryDirection(&d2) < 0) return VFW_E_INVALID_DIRECTION;
         if (d1 == d2) return VFW_E_INVALID_DIRECTION;
@@ -1210,6 +1215,9 @@ public:
     }
     HRESULT WINAPI SetDefaultSyncSource() override
     {
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         IReferenceClock_ *c = nullptr;
         {
             BoxList boxes;
@@ -1224,8 +1232,7 @@ public:
         if (!c) hr = create_system_clock(IID_IReferenceClock, (void **)&c);
         if (hr < 0 || !c) return hr < 0 ? hr : E_FAIL;
         ComBoxQ *nb = new (std::nothrow) ComBoxQ(c);
-        if (!nb) { c->Release(); return E_OUTOFMEMORY; }
-        tt::CallRefs refs;
+        if (!nb) { tt::com_release_safe(c); return E_OUTOFMEMORY; }
         refs.hold(nb, unpin_com_box_q_undo);
         ComBoxQ *old = nullptr;
         bool changed = false;
@@ -3048,9 +3055,9 @@ HRESULT GraphMediaFilter::SetSyncSource(IReferenceClock_ *clock)
     refs.hold(g);
     ComBoxQ *nb = nullptr;
     if (clock) {
+        if (!tt::com_addref_safe(clock)) return E_POINTER;
         nb = new (std::nothrow) ComBoxQ(clock);
-        if (!nb) return E_OUTOFMEMORY;
-        if (!tt::com_addref_safe(clock)) { delete nb; return E_POINTER; }
+        if (!nb) { tt::com_release_safe(clock); return E_OUTOFMEMORY; }
         refs.hold(nb, unpin_com_box_q_undo);
     }
     ComBoxQ *old = nullptr;
@@ -3807,9 +3814,9 @@ HRESULT GraphObjectWithSite::SetSite(tt::IUnknown *pUnkSite)
     refs.hold(g);
     ComBoxQ *nb = nullptr;
     if (pUnkSite) {
+        if (!tt::com_addref_safe(pUnkSite)) return E_POINTER;
         nb = new (std::nothrow) ComBoxQ(pUnkSite);
-        if (!nb) return E_OUTOFMEMORY;
-        if (!tt::com_addref_safe(pUnkSite)) { delete nb; return E_POINTER; }
+        if (!nb) { tt::com_release_safe(pUnkSite); return E_OUTOFMEMORY; }
         refs.hold(nb, unpin_com_box_q_undo);
     }
     ComBoxQ *old = nullptr;
@@ -4223,9 +4230,9 @@ HRESULT GraphConfigImpl::AddFilterToCache(IBaseFilter_ *pFilter)
         HRESULT hr = g->RemoveFilter(pFilter);
         if (hr < 0) return hr;
     }
+    if (!tt::com_addref_safe(pFilter)) return E_POINTER;
     auto *box = new (std::nothrow) FilterBox(pFilter);
-    if (!box) return E_OUTOFMEMORY;
-    if (!tt::com_addref_safe(pFilter)) { delete box; return E_POINTER; }
+    if (!box) { tt::com_release_safe(pFilter); return E_OUTOFMEMORY; }
     grefs.hold(box, unpin_filter_box_undo);
     bool dup = false;
     {

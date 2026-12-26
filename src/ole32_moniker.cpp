@@ -1003,7 +1003,7 @@ public:
     HRESULT WINAPI Inverse(IMoniker **out) override { if (out) *out = nullptr; return MK_E_NOINVERSE; }
     HRESULT WINAPI GetDisplayName(IBindCtx *bc, IMoniker *, WCHAR **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (!bc) return E_INVALIDARG;
         ustr d;
@@ -1045,6 +1045,8 @@ HRESULT anti_create(DWORD n, IMoniker **out)
 
 /* ------------------------------------------------------------------ generic composite */
 
+void rel_moniker_safe(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+
 class MonikerEnum final : public tt::Com<MonikerEnum, IEnumMoniker> {
 public:
     std::vector<IMoniker *> list;
@@ -1065,17 +1067,28 @@ public:
         tt::CallRefs self;
         AddRef();
         self.hold(this);
+        tt::CallRefs item_refs;
+        size_t start_at = at;
         ULONG k = 0;
         for (; k < n && at < list.size(); k++, at++) {
             IMoniker *item = list[at];
-            if (tt_probe_com_iface(item, 3, true)) { tt::AppCall app; item->AddRef(); }
+            if (tt_probe_com_iface(item, 3, true)) {
+                { tt::AppCall app; item->AddRef(); }
+                item_refs.hold(item, rel_moniker_safe);
+            }
             if (!tt_poke(out + k, item)) {
-                tt::com_release_safe(item);
-                if (fetched) tt_poke(fetched, k);
+                at = start_at;
+                for (ULONG j = 0; j < k; j++) tt_poke(out + j, (IMoniker *)nullptr);
+                if (fetched) tt_poke(fetched, (ULONG)0);
                 return E_POINTER;
             }
         }
-        if (fetched && !tt_poke(fetched, k)) return E_POINTER;
+        if (fetched && !tt_poke(fetched, k)) {
+            at = start_at;
+            for (ULONG j = 0; j < k; j++) tt_poke(out + j, (IMoniker *)nullptr);
+            return E_POINTER;
+        }
+        for (ULONG j = 0; j < k; j++) item_refs.give(list[start_at + j]);
         return k == n ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override { size_t left = list.size() - at; if (n > left) { at = list.size(); return S_FALSE; } at += n; return S_OK; }
@@ -1090,7 +1103,6 @@ public:
 
 thread_local int comp_load_depth = 0;
 thread_local int comp_unm_depth = 0;
-void rel_moniker_safe(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
 
 class CompositeMoniker final : public MonikerBase<CompositeMoniker> {
 public:
@@ -1146,6 +1158,9 @@ public:
     {
         if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
         if (parts.size() < 2) return E_OUTOFMEMORY;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(static_cast<IMoniker *>(this));
         ULONGLONG total = sizeof(GUID) + sizeof(DWORD);
         for (IMoniker *m : parts) {
             if (!tt_probe_com_iface(m, 8, true)) return E_UNEXPECTED_;
@@ -1162,11 +1177,13 @@ public:
         if (!sz) return E_INVALIDARG;
         if (!tt_mem_writable(sz, sizeof(*sz))) return E_POINTER;
         if (parts.size() < 2) return E_OUTOFMEMORY;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
         typedef HRESULT (WINAPI *cgmsm_t)(ULONG *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD);
         cgmsm_t cgmsm = api<cgmsm_t>("ole32", "CoGetMarshalSizeMax");
         IMoniker *left = rest();
         if (!left) return E_OUTOFMEMORY;
-        tt::CallRefs refs;
         refs.hold(left, rel_moniker_safe);
         ULONG s1 = 0, s2 = 0;
         HRESULT hr = cgmsm(&s1, &IID_IMoniker, left, ctx, pvctx, flags);
@@ -1182,11 +1199,13 @@ public:
     HRESULT marshal_interface(void *pstm, DWORD ctx, void *pvctx, DWORD flags)
     {
         if (!pstm || parts.size() < 2) return E_INVALIDARG;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
         typedef HRESULT (WINAPI *cmi_t)(void *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD);
         cmi_t cmi = api<cmi_t>("ole32", "CoMarshalInterface");
         IMoniker *left = rest();
         if (!left) return E_OUTOFMEMORY;
-        tt::CallRefs refs;
         refs.hold(left, rel_moniker_safe);
         HRESULT hr = cmi(pstm, &IID_IMoniker, left, ctx, pvctx, flags);
         refs.undo(left);
@@ -1327,6 +1346,8 @@ public:
         if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
         std::vector<IMoniker *> kept;
         kept.reserve(parts.size());
         for (size_t i = 0; i < parts.size(); i++) {
@@ -1349,6 +1370,9 @@ public:
         if (!other) return E_INVALIDARG;
         auto o = ours<CompositeMoniker>(other);
         if (!o || o->parts.size() != parts.size()) return S_FALSE;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(static_cast<IMoniker *>(this));
         for (size_t i = 0; i < parts.size(); i++) {
             if (!tt_probe_com_iface(parts[i], 14, true)) return S_FALSE;
             HRESULT eq = S_FALSE;
@@ -1361,6 +1385,9 @@ public:
     {
         if (!h || !tt_mem_writable(h, sizeof(*h))) return E_POINTER;
         if (parts.size() < 2) return E_UNEXPECTED_;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(static_cast<IMoniker *>(this));
         DWORD v = 0;
         for (IMoniker *m : parts) {
             if (!tt_probe_com_iface(m, 15, true)) return E_UNEXPECTED_;
@@ -1385,11 +1412,14 @@ public:
     HRESULT WINAPI CommonPrefixWith(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (!other || !tt_probe_com_iface(other, 3, true)) return E_INVALIDARG;
         if (parts.size() < 2) return E_UNEXPECTED_;
         if (moniker_cp_depth >= 32) return MK_E_NOPREFIX;
         tt::CallRefs cp_refs;
+        AddRef();
+        cp_refs.hold(static_cast<IMoniker *>(this));
         std::vector<IMoniker *> b;
         tt::ComPtr<CompositeMoniker> oc = ours<CompositeMoniker>(other);
         if (oc) {
@@ -1526,9 +1556,12 @@ public:
     HRESULT WINAPI Inverse(IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (parts.size() < 2) return E_UNEXPECTED_;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
         IMoniker *acc = nullptr;
         for (IMoniker *m : parts) {
             if (!tt_probe_com_iface(m, 18, true)) return E_UNEXPECTED_;
@@ -1556,6 +1589,7 @@ public:
     HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (!other || !tt_probe_com_iface(other, 3, true)) return E_INVALIDARG;
         if (parts.empty() || !tt_probe_com_iface(parts[0], 20, true)) return E_UNEXPECTED_;
@@ -1571,8 +1605,12 @@ public:
     {
         (void)left;
         if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (!bc || parts.size() < 2) return E_INVALIDARG;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(static_cast<IMoniker *>(this));
         ustr d;
         for (IMoniker *m : parts) {
             if (!tt_probe_com_iface(m, 21, true)) return E_INVALIDARG;
@@ -1619,14 +1657,16 @@ public:
     }
     HRESULT get_comparison_data(BYTE *data, ULONG max, ULONG *got)
     {
-        if (!got) return E_POINTER;
+        if (!got || !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
         *got = 0;
         if (!data) return E_INVALIDARG;
         if (parts.size() < 2) return E_UNEXPECTED_;
         if (max < sizeof(GUID)) { *got = sizeof(GUID); return E_OUTOFMEMORY; }
-        memcpy(data, &CLSID_CompositeMoniker, sizeof(GUID));
+        if (!tt_poke_copy(data, &CLSID_CompositeMoniker, sizeof(GUID))) return E_POINTER;
         ULONG pos = sizeof(GUID);
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
         for (IMoniker *m : parts) {
             if (!tt_probe_com_iface(m, 3, true)) { tt_poke(got, (ULONG)0); return E_INVALIDARG; }
             IROTData *rd = nullptr;
@@ -1831,11 +1871,15 @@ class PointerMoniker final : public IMoniker {
         HRESULT WINAPI GetMarshalSizeMax(const GUID &, void *, DWORD ctx, void *pvctx, DWORD flags, DWORD *sz) override
         {
             if (!sz) return E_INVALIDARG;
+            if (!tt_mem_writable(sz, sizeof(*sz))) return E_POINTER;
             if (!owner->obj_) { *sz = 64; return S_OK; }
+            tt::CallRefs self;
+            owner->AddRef();
+            self.hold(static_cast<IMoniker *>(owner));
             typedef HRESULT (WINAPI *f_t)(ULONG *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD);
             ULONG s = 64;
             HRESULT hr = api<f_t>("ole32", "CoGetMarshalSizeMax")(&s, &IID_IUnknown, owner->obj_, ctx, pvctx, flags);
-            *sz = s;
+            if (!tt_poke(sz, (DWORD)s)) return E_POINTER;
             return hr;
         }
         HRESULT WINAPI MarshalInterface(void *pstm, const GUID &, void *, DWORD ctx, void *pvctx, DWORD flags) override
@@ -1847,7 +1891,11 @@ class PointerMoniker final : public IMoniker {
         HRESULT WINAPI UnmarshalInterface(void *pstm, const GUID &iid, void **out) override
         {
             if (!pstm || !out) return E_INVALIDARG;
+            if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
             *out = nullptr;
+            tt::CallRefs self;
+            owner->AddRef();
+            self.hold(static_cast<IMoniker *>(owner));
             typedef HRESULT (WINAPI *f_t)(void *, const GUID *, void **);
             tt::IUnknown *u = nullptr;
             HRESULT hr = api<f_t>("ole32", "CoUnmarshalInterface")(pstm, &IID_IUnknown, (void **)&u);
@@ -1855,7 +1903,11 @@ class PointerMoniker final : public IMoniker {
             tt::IUnknown *old = owner->obj_;
             owner->obj_ = (u && tt_probe_com_iface(u, 3, true)) ? u : nullptr;
             if (old) tt::com_release_safe(old);
-            return owner->QueryInterface(iid, out);
+            void *res = nullptr;
+            hr = owner->QueryInterface(iid, &res);
+            if (hr < 0) return hr;
+            if (!tt_poke(out, res)) { tt::com_release_safe(static_cast<tt::IUnknown *>(res)); return E_POINTER; }
+            return hr;
         }
         HRESULT WINAPI ReleaseMarshalData(void *pstm) override
         {
