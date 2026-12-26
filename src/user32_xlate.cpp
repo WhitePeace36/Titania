@@ -1,6 +1,7 @@
 /* user32_xlate.cpp: A/W message translation, window procedures, SendMessage to other threads (split from user32.cpp) */
 #include "user32_internal.h"
 #include "module_lookup.h"
+#include "util/code_ptr.h"
 #include "util/nosuspend.h"
 #include <unordered_map>
 #include <vector>
@@ -972,8 +973,8 @@ void tt_user32::process_sent(struct tt_msgq *q)
             SENDASYNCPROC_ cb = s->cb; HWND sh = s->hwnd; UINT sm = s->msg; ULONG_PTR cd = s->cb_data; LRESULT sr = s->result;
             free(s);
             taken.leave();
-            if (cb) {
-                cb(sh, sm, cd, sr);
+            if (cb && tt_code_callable((const void *)cb)) {
+                { tt::AppCall app; cb(sh, sm, cd, sr); }
                 tt_undo_left_below();   /* drain stale entries left by cb() while preserving same-frame kernel */
             }
             continue;

@@ -64,6 +64,37 @@ void set_erf(FDI *f, int oper)
     if (!f || f->destroyed || !f->erf || !tt_mem_writable(f->erf, sizeof(ERF_))) return;
     f->erf->oper = oper; f->erf->type = 0; f->erf->error = TRUE;
 }
+/* Guest-addressable (< 2 GiB on non-LAA i386), SEH-unwind-safe staging buffer. */
+struct CabGuestBuf {
+    void *p_ = nullptr;
+    size_t cap_ = 0;
+    tt::UnwindUndo undo_;
+    __attribute__((always_inline)) CabGuestBuf()
+        : undo_(nullptr, [](void *q) { tt_heap_free(q); }) {}
+    __attribute__((always_inline)) ~CabGuestBuf() { undo_.end(); tt_heap_free(p_); }
+    void *reserve(size_t bytes, bool zero = false) {
+        size_t need = bytes ? bytes : 1;
+        if (need > cap_) {
+            void *np = tt_heap_alloc(need, zero);
+            if (!np) return nullptr;
+            undo_.held(np);
+            tt_heap_free(p_);
+            p_ = np;
+            cap_ = need;
+        } else if (zero) {
+            memset(p_, 0, need);
+        }
+        return p_;
+    }
+    char *copy_a(const std::string &s) {
+        char *dst = (char *)reserve(s.size() + 1);
+        if (dst) { memcpy(dst, s.data(), s.size()); dst[s.size()] = '\0'; }
+        return dst;
+    }
+    CabGuestBuf(const CabGuestBuf &) = delete;
+    CabGuestBuf &operator=(const CabGuestBuf &) = delete;
+};
+
 /* a cabinet read through the caller's handle (offsets relative to where it was positioned) */
 void cab_on_handle(tt_cab &c, seek_t sk, rw_t rd, INT_PTR hf, LONG base)
 {
@@ -73,13 +104,17 @@ void cab_on_handle(tt_cab &c, seek_t sk, rw_t rd, INT_PTR hf, LONG base)
         LONG spos;
         { tt::AppCall ac; spos = sk(hf, (LONG)((uint64_t)base + off), 0 /* SEEK_SET */); }
         if (spos == -1) return false;
+        CabGuestBuf gbuf;
         uint8_t *p = (uint8_t *)buf;
         while (n) {
             UINT chunk = n > 0x10000 ? 0x10000 : (UINT)n;
+            void *gp = gbuf.reserve(chunk);
+            if (!gp) return false;
             UINT r;
-            { tt::AppCall ac; r = rd(hf, p, chunk); }
+            { tt::AppCall ac; r = rd(hf, gp, chunk); }
             /* a short read is the end of the program's data: no read at it (bug: one more, the GW2 crash class) */
             if (r == 0 || r == (UINT)-1 || r > chunk) return false;
+            memcpy(p, gp, r);
             p += r; n -= r;
             if (r < chunk && n) return false;
         }
@@ -212,8 +247,11 @@ static CDECL BOOL tt_FDICopy(void *h, char *cabinet, char *cabpath, int flags, n
         return FALSE;
     }
     std::string path = cab_dir + cab_name;
+    CabGuestBuf g_s1, g_s2, g_s3, g_notif, g_chunk;
+    char *g_path = g_s1.copy_a(path);
+    if (!g_path) { set_erf(f, FDIERROR_ALLOC_FAIL); return FALSE; }
     INT_PTR hf;
-    { tt::AppCall ac; hf = op((char *)path.c_str(), 0x8000 /* _O_BINARY | _O_RDONLY */, 0x0180 /* _S_IREAD | _S_IWRITE */); }
+    { tt::AppCall ac; hf = op(g_path, 0x8000 /* _O_BINARY | _O_RDONLY */, 0x0180 /* _S_IREAD | _S_IWRITE */); }
     if (hf == -1) { set_erf(f, FDIERROR_CABINET_NOT_FOUND); return FALSE; }
     auto *cc = new (std::nothrow) FdiCopyCleanup();
     if (!cc) {
@@ -232,12 +270,20 @@ static CDECL BOOL tt_FDICopy(void *h, char *cabinet, char *cabpath, int flags, n
         set_erf(f, FDIERROR_NOT_A_CABINET);
         return FALSE;
     }
-    FDINOTIFICATION_ n = {};
-    std::string next = c.next_cab, cpath = cab_dir, empty;
-    n.psz1 = (char *)next.c_str(); n.psz2 = (char *)empty.c_str(); n.psz3 = (char *)cpath.c_str();
-    n.pv = user; n.setID = c.set_id; n.iCabinet = c.index;
+    auto *gn = (FDINOTIFICATION_ *)g_notif.reserve(sizeof(FDINOTIFICATION_), true);
+    char *g_next = g_s1.copy_a(c.next_cab);
+    char *g_empty = g_s2.copy_a(std::string());
+    char *g_cpath = g_s3.copy_a(cab_dir);
+    if (!gn || !g_next || !g_empty || !g_cpath) {
+        copy_undo.end();
+        fdi_unwind_copy(cc);
+        set_erf(f, FDIERROR_ALLOC_FAIL);
+        return FALSE;
+    }
+    gn->psz1 = g_next; gn->psz2 = g_empty; gn->psz3 = g_cpath;
+    gn->pv = user; gn->setID = c.set_id; gn->iCabinet = c.index;
     INT_PTR nr;
-    { tt::AppCall ac; nr = notify(fdintCABINET_INFO, &n); }
+    { tt::AppCall ac; nr = notify(fdintCABINET_INFO, gn); }
     if (nr == -1) {
         copy_undo.end();
         fdi_unwind_copy(cc);
@@ -251,11 +297,13 @@ static CDECL BOOL tt_FDICopy(void *h, char *cabinet, char *cabpath, int flags, n
         started[i] = true;
         const tt_cab_file &cf = c.files[i];
         std::string disp_name = (cf.attribs & 0x80) ? cf.name : std::string(tt::UA(cf.name.c_str(), tt_file_cp()).c_str());
-        FDINOTIFICATION_ m = {};
-        m.cb = (LONG)cf.size; m.psz1 = (char *)disp_name.c_str(); m.pv = user;
-        m.date = cf.date; m.time = cf.time; m.attribs = cf.attribs; m.iFolder = cf.folder; m.setID = c.set_id; m.iCabinet = c.index;
+        auto *gm = (FDINOTIFICATION_ *)g_notif.reserve(sizeof(FDINOTIFICATION_), true);
+        char *g_disp = g_s1.copy_a(disp_name);
+        if (!gm || !g_disp) { abort = true; return; }
+        gm->cb = (LONG)cf.size; gm->psz1 = g_disp; gm->pv = user;
+        gm->date = cf.date; gm->time = cf.time; gm->attribs = cf.attribs; gm->iFolder = cf.folder; gm->setID = c.set_id; gm->iCabinet = c.index;
         INT_PTR r;
-        { tt::AppCall ac; r = notify(fdintCOPY_FILE, &m); }
+        { tt::AppCall ac; r = notify(fdintCOPY_FILE, gm); }
         TT_TRACE("FDICopy: %s (%u bytes) -> handle %p\n", cf.name.c_str(), cf.size, (void *)r);
         if (r == -1) { abort = true; return; }
         cc->handles[i] = r;
@@ -265,20 +313,25 @@ static CDECL BOOL tt_FDICopy(void *h, char *cabinet, char *cabpath, int flags, n
         INT_PTR fh = cc->handles[i];
         if (fh && len) {
             if (!tt_code_callable((const void *)wr)) { target_error = true; return false; }
+            void *gd = g_chunk.reserve(len);
+            if (!gd) { target_error = true; return false; }
+            memcpy(gd, d, len);
             UINT w;
-            { tt::AppCall ac; w = wr(fh, (void *)d, (UINT)len); }
+            { tt::AppCall ac; w = wr(fh, gd, (UINT)len); }
             if (w != (UINT)len) { target_error = true; return false; }
         }
         if (last && fh) {
             const tt_cab_file &cf = c.files[i];
             std::string disp_name = (cf.attribs & 0x80) ? cf.name : std::string(tt::UA(cf.name.c_str(), tt_file_cp()).c_str());
-            FDINOTIFICATION_ m = {};
-            m.cb = 0; m.psz1 = (char *)disp_name.c_str(); m.pv = user; m.hf = fh;
-            m.date = cf.date; m.time = cf.time; m.attribs = cf.attribs & ~0x80; m.iFolder = cf.folder; m.setID = c.set_id; m.iCabinet = c.index;
-            if (cf.attribs & 0x80) m.cb = 1;   /* _A_NAME_IS_UTF: cb is TRUE when the name is UTF-8 */
+            auto *gm = (FDINOTIFICATION_ *)g_notif.reserve(sizeof(FDINOTIFICATION_), true);
+            char *g_disp = g_s1.copy_a(disp_name);
+            if (!gm || !g_disp) { abort = true; return false; }
+            gm->cb = 0; gm->psz1 = g_disp; gm->pv = user; gm->hf = fh;
+            gm->date = cf.date; gm->time = cf.time; gm->attribs = cf.attribs & ~0x80; gm->iFolder = cf.folder; gm->setID = c.set_id; gm->iCabinet = c.index;
+            if (cf.attribs & 0x80) gm->cb = 1;   /* _A_NAME_IS_UTF: cb is TRUE when the name is UTF-8 */
             cc->handles[i] = 0;   /* callback owns closing m.hf */
             INT_PTR cr;
-            { tt::AppCall ac; cr = notify(fdintCLOSE_FILE_INFO, &m); }
+            { tt::AppCall ac; cr = notify(fdintCLOSE_FILE_INFO, gm); }
             if (!cr) { abort = true; return false; }
         }
         return true;
@@ -449,7 +502,9 @@ struct FciOpenHandle {
     fci_close_t close_fn = nullptr;
     INT_PTR hf = -1;
     void *pv = nullptr;
-    std::vector<uint8_t> rbuf;
+    uint8_t *rbuf = nullptr;
+    size_t rbuf_sz = 0;
+    ~FciOpenHandle() { tt_heap_free(rbuf); }
 };
 static void fci_unwind_close(void *p)
 {
@@ -516,15 +571,24 @@ static void fci_finish_destroy(FCIState *st)
     auto *fc = new (std::nothrow) FciFreeCleanup{ fn_free, fh };
     {
         tt::UnwindUndo free_undo(fc, fci_unwind_free);
+        CabGuestBuf g_del, g_err;
+        int *p_err = (int *)g_err.reserve(sizeof(int), true);
         if (temp_hf != -1 && tt_code_callable((const void *)fn_close)) {
             int io_err = 0;
+            int *ep = p_err ? p_err : &io_err;
+            *ep = 0;
             tt::AppCall ac;
-            fn_close(temp_hf, &io_err, pv);
+            fn_close(temp_hf, ep, pv);
         }
         if (!temp_path.empty() && tt_code_callable((const void *)fn_del)) {
-            int io_err = 0;
-            tt::AppCall ac;
-            fn_del((char *)temp_path.c_str(), &io_err, pv);
+            char *g_tmp = g_del.copy_a(temp_path);
+            if (g_tmp) {
+                int io_err = 0;
+                int *ep = p_err ? p_err : &io_err;
+                *ep = 0;
+                tt::AppCall ac;
+                fn_del(g_tmp, ep, pv);
+            }
         }
         free_undo.end();
     }
@@ -728,9 +792,15 @@ static bool fci_flush_folder_impl(FCIState *st, fci_get_next_cab_t pfnfcignc, fc
             fci_set_erf(st, FCIERR_USER_ABORT, 0);
             return false;
         }
+        CabGuestBuf g_ccab_buf, g_name_buf;
+        auto *g_ccab = (CCAB_ *)g_ccab_buf.reserve(sizeof(CCAB_));
+        if (!g_ccab) { fci_set_erf(st, FCIERR_ALLOC_FAIL, 0); return false; }
+        *g_ccab = st->ccab;
         for (const auto &fe : st->cur_folder.files) {
+            char *g_name = g_name_buf.copy_a(fe.name);
+            if (!g_name) { fci_set_erf(st, FCIERR_ALLOC_FAIL, 0); return false; }
             int pr;
-            { tt::AppCall ac; pr = st->file_placed(&st->ccab, (char *)fe.name.c_str(), (LONG)fe.size, FALSE, st->pv); }
+            { tt::AppCall ac; pr = st->file_placed(g_ccab, g_name, (LONG)fe.size, FALSE, st->pv); }
             if (pr == -1) {
                 fci_set_erf(st, FCIERR_USER_ABORT, 0);
                 return false;
@@ -768,12 +838,17 @@ static bool fci_emit_one_cabinet(FCIState *st, BOOL fGetNextCab, fci_get_next_ca
                 fci_set_erf(st, FCIERR_USER_ABORT, 0);
                 return false;
             }
+            CabGuestBuf g_next_buf;
+            auto *g_next = (CCAB_ *)g_next_buf.reserve(sizeof(CCAB_));
+            if (!g_next) { fci_set_erf(st, FCIERR_ALLOC_FAIL, 0); return false; }
+            *g_next = next_ccab;
             BOOL gr;
-            { tt::AppCall ac; gr = pfnfcignc(&next_ccab, 0, st->pv); }
+            { tt::AppCall ac; gr = pfnfcignc(g_next, 0, st->pv); }
             if (!gr) {
                 fci_set_erf(st, FCIERR_USER_ABORT, 0);
                 return false;
             }
+            next_ccab = *g_next;
         }
         if (next_ccab.cbReserveCFHeader > 60000u ||
             next_ccab.cbReserveCFFolder > 255u ||
@@ -926,19 +1001,25 @@ static bool fci_emit_one_cabinet(FCIState *st, BOOL fGetNextCab, fci_get_next_ca
         return false;
     }
 
-    int io_err = 0;
+    CabGuestBuf g_path_buf, g_io_buf, g_err_buf;
+    char *g_full_path = g_path_buf.copy_a(full_path);
+    int *g_err = (int *)g_err_buf.reserve(sizeof(int), true);
+    if (!g_full_path || !g_err) {
+        fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+        return false;
+    }
     /* _O_RDWR | _O_CREAT | _O_TRUNC | _O_BINARY = 0x8302; _S_IREAD | _S_IWRITE = 0x0180 */
     INT_PTR hf;
-    { tt::AppCall ac; hf = st->open((char *)full_path.c_str(), 0x8302, 0x0180, &io_err, st->pv); }
+    { tt::AppCall ac; hf = st->open(g_full_path, 0x8302, 0x0180, g_err, st->pv); }
     if (hf == -1) {
-        fci_set_erf(st, FCIERR_CAB_FILE, io_err);
+        fci_set_erf(st, FCIERR_CAB_FILE, *g_err);
         return false;
     }
 
     auto *oh = new (std::nothrow) FciOpenHandle{ st->close, hf, st->pv };
     if (!oh) {
-        int cerr = 0;
-        { tt::AppCall ac; st->close(hf, &cerr, st->pv); }
+        *g_err = 0;
+        { tt::AppCall ac; st->close(hf, g_err, st->pv); }
         fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
         return false;
     }
@@ -947,12 +1028,21 @@ static bool fci_emit_one_cabinet(FCIState *st, BOOL fGetNextCab, fci_get_next_ca
     size_t written_total = 0;
     while (written_total < cab.size()) {
         UINT chunk = (cab.size() - written_total > 65536u) ? 65536u : (UINT)(cab.size() - written_total);
+        void *g_chunk = g_io_buf.reserve(chunk);
+        if (!g_chunk) {
+            hf_undo.end();
+            fci_unwind_close(oh);
+            fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+            return false;
+        }
+        memcpy(g_chunk, cab.data() + written_total, chunk);
+        *g_err = 0;
         UINT w;
-        { tt::AppCall ac; w = st->write(hf, cab.data() + written_total, chunk, &io_err, st->pv); }
+        { tt::AppCall ac; w = st->write(hf, g_chunk, chunk, g_err, st->pv); }
         if (w != chunk) {
             hf_undo.end();
             fci_unwind_close(oh);
-            fci_set_erf(st, FCIERR_CAB_FILE, io_err);
+            fci_set_erf(st, FCIERR_CAB_FILE, *g_err);
             return false;
         }
         written_total += w;
@@ -960,10 +1050,11 @@ static bool fci_emit_one_cabinet(FCIState *st, BOOL fGetNextCab, fci_get_next_ca
 
     hf_undo.end();
     delete oh;
+    *g_err = 0;
     int cr;
-    { tt::AppCall ac; cr = st->close(hf, &io_err, st->pv); }
+    { tt::AppCall ac; cr = st->close(hf, g_err, st->pv); }
     if (cr != 0) {
-        fci_set_erf(st, FCIERR_CAB_FILE, io_err);
+        fci_set_erf(st, FCIERR_CAB_FILE, *g_err);
         return false;
     }
 
@@ -1178,14 +1269,15 @@ static CDECL BOOL tt_FCIAddFile(void *hfci, char *pszSourceFile, char *pszFileNa
         return FALSE;
     }
 
-    auto *oh = new (std::nothrow) FciOpenHandle{ st->close, hf_src, st->pv, {} };
-    if (!oh) {
+    auto *oh = new (std::nothrow) FciOpenHandle{ st->close, hf_src, st->pv, nullptr, 0 };
+    if (!oh || !(oh->rbuf = (uint8_t *)tt_heap_alloc(FCI_MAX_CHUNK, false))) {
+        delete oh;
         int cerr = 0;
         { tt::AppCall ac; st->close(hf_src, &cerr, st->pv); }
         fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
         return FALSE;
     }
-    oh->rbuf.resize(FCI_MAX_CHUNK);
+    oh->rbuf_sz = FCI_MAX_CHUNK;
     tt::UnwindUndo src_undo(oh, fci_unwind_close);
 
     fattribs = (USHORT)((fattribs & 0x00A7u) | (fExecute ? 0x0040u : 0u));
@@ -1201,8 +1293,8 @@ static CDECL BOOL tt_FCIAddFile(void *hfci, char *pszSourceFile, char *pszFileNa
 
     for (;;) {
         UINT r;
-        { tt::AppCall ac; r = st->read(hf_src, oh->rbuf.data(), (UINT)oh->rbuf.size(), &io_err, st->pv); }
-        if (r == (UINT)-1 || r > oh->rbuf.size()) {
+        { tt::AppCall ac; r = st->read(hf_src, oh->rbuf, (UINT)oh->rbuf_sz, &io_err, st->pv); }
+        if (r == (UINT)-1 || r > oh->rbuf_sz) {
             src_undo.end();
             fci_unwind_close(oh);
             fci_set_erf(st, FCIERR_READ_SRC, io_err);
@@ -1221,7 +1313,7 @@ static CDECL BOOL tt_FCIAddFile(void *hfci, char *pszSourceFile, char *pszFileNa
         }
         file_size = next_fsize;
         st->cur_folder.uncomp_bytes = next_folder_bytes;
-        st->cur_folder.pending.insert(st->cur_folder.pending.end(), oh->rbuf.data(), oh->rbuf.data() + r);
+        st->cur_folder.pending.insert(st->cur_folder.pending.end(), oh->rbuf, oh->rbuf + r);
 
         while (st->cur_folder.pending.size() >= FCI_MAX_CHUNK) {
             if (!fci_emit_block(st, st->cur_folder.pending.data(), (uint16_t)FCI_MAX_CHUNK, pfnfcis)) {

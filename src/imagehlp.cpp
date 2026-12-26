@@ -1087,19 +1087,19 @@ static void merge_ranges(std::vector<FileRange> &ranges)
 
 static bool stream_fd_range(int fd, uint64_t start, uint64_t end,
                             DIGEST_FUNCTION_ fn, DIGEST_HANDLE_ handle,
-                            std::vector<uint8_t> &scratch)
+                            uint8_t *scratch, size_t scratch_sz)
 {
     if (end <= start) return true;
     uint64_t pos = start;
     while (pos < end) {
-        size_t chunk = (size_t)std::min<uint64_t>(end - pos, scratch.size());
-        if (!pread_exact(fd, pos, scratch.data(), chunk)) {
+        size_t chunk = (size_t)std::min<uint64_t>(end - pos, scratch_sz);
+        if (!pread_exact(fd, pos, scratch, chunk)) {
             tt_set_last_error(ERROR_INVALID_DATA);
             return false;
         }
         /* Strictly unlocked guest callback */
         BOOL cb_ok = FALSE;
-        { tt::AppCall app; cb_ok = fn(handle, scratch.data(), (DWORD)chunk); }
+        { tt::AppCall app; cb_ok = fn(handle, scratch, (DWORD)chunk); }
         if (!cb_ok) return false;
         pos += chunk;
     }
@@ -1109,19 +1109,19 @@ static bool stream_fd_range(int fd, uint64_t start, uint64_t end,
 static bool stream_fd_excluding(int fd, uint64_t start, uint64_t end,
                                 const std::vector<FileRange> &excl,
                                 DIGEST_FUNCTION_ fn, DIGEST_HANDLE_ handle,
-                                std::vector<uint8_t> &scratch)
+                                uint8_t *scratch, size_t scratch_sz)
 {
     uint64_t cur = start;
     for (const auto &ex : excl) {
         if (ex.end <= cur) continue;
         if (ex.start >= end) break;
         if (ex.start > cur) {
-            if (!stream_fd_range(fd, cur, ex.start, fn, handle, scratch)) return false;
+            if (!stream_fd_range(fd, cur, ex.start, fn, handle, scratch, scratch_sz)) return false;
         }
         if (ex.end > cur) cur = ex.end;
     }
     if (cur < end) {
-        if (!stream_fd_range(fd, cur, end, fn, handle, scratch)) return false;
+        if (!stream_fd_range(fd, cur, end, fn, handle, scratch, scratch_sz)) return false;
     }
     return true;
 }
@@ -1196,11 +1196,15 @@ struct DigestState {
     tt::Ref ref;
     PeInfo pe;
     std::vector<CertEntry> certs;
-    std::vector<uint8_t> scratch;
+    uint8_t *scratch = nullptr;
     std::vector<FileRange> hdr_excl;
-    std::vector<uint8_t> nt_buf;
+    uint8_t *nt_buf = nullptr;
     std::vector<FileRange> excl;
     std::vector<size_t> order;
+    ~DigestState() {
+        tt_heap_free(scratch);
+        tt_heap_free(nt_buf);
+    }
 };
 
 static WINAPI BOOL tt_ImageGetDigestStream(HANDLE FileHandle, DWORD DigestLevel,
@@ -1225,8 +1229,9 @@ static WINAPI BOOL tt_ImageGetDigestStream(HANDLE FileHandle, DWORD DigestLevel,
     if (!walk_certs_fd(fd, pe, st->certs))
         return fail(ERROR_INVALID_DATA);
 
-    std::vector<uint8_t> &scratch = st->scratch;
-    scratch.resize(STREAM_CHUNK_BYTES);
+    st->scratch = (uint8_t *)tt_heap_alloc(STREAM_CHUNK_BYTES, false);
+    if (!st->scratch) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    uint8_t *scratch = st->scratch;
 
     /* 1. Headers:
      *    - When CERT_PE_IMAGE_DIGEST_NON_PE_INFO is set (full Authenticode PE digest), stream
@@ -1256,23 +1261,24 @@ static WINAPI BOOL tt_ImageGetDigestStream(HANDLE FileHandle, DWORD DigestLevel,
         if (!(DigestLevel & CERT_PE_IMAGE_DIGEST_RESOURCES_)) omit_dir(DIR_RESOURCE_);
         if (!(DigestLevel & CERT_PE_IMAGE_DIGEST_DEBUG_INFO_)) omit_dir(DIR_DEBUG_);
         merge_ranges(hdr_excl);
-        if (!stream_fd_excluding(fd, 0, header_end, hdr_excl, DigestFunction, DigestHandle, scratch))
+        if (!stream_fd_excluding(fd, 0, header_end, hdr_excl, DigestFunction, DigestHandle, scratch, STREAM_CHUNK_BYTES))
             return FALSE;
     } else {
-        if (pe.e_lfanew > 0 && !stream_fd_range(fd, 0, pe.e_lfanew, DigestFunction, DigestHandle, scratch))
+        if (pe.e_lfanew > 0 && !stream_fd_range(fd, 0, pe.e_lfanew, DigestFunction, DigestHandle, scratch, STREAM_CHUNK_BYTES))
             return FALSE;
 
         if (pe.sections_off < pe.e_lfanew || pe.sections_off > fsize)
             return fail(ERROR_INVALID_DATA);
         uint32_t nt_len = pe.sections_off - pe.e_lfanew;
-        std::vector<uint8_t> &nt_buf = st->nt_buf;
-        nt_buf.resize(nt_len);
-        if (!pread_exact(fd, pe.e_lfanew, nt_buf.data(), nt_len))
+        st->nt_buf = (uint8_t *)tt_heap_alloc(nt_len ? nt_len : 1, false);
+        if (!st->nt_buf) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        uint8_t *nt_buf = st->nt_buf;
+        if (!pread_exact(fd, pe.e_lfanew, nt_buf, nt_len))
             return fail(ERROR_INVALID_DATA);
 
         auto zero_nt_field = [&](uint32_t file_off, uint32_t len) {
             if (file_off >= pe.e_lfanew && (uint64_t)(file_off - pe.e_lfanew) + len <= nt_len)
-                memset(nt_buf.data() + (file_off - pe.e_lfanew), 0, len);
+                memset(nt_buf + (file_off - pe.e_lfanew), 0, len);
         };
         zero_nt_field(pe.opt_off + 8u, 4u);   /* SizeOfInitializedData */
         zero_nt_field(pe.opt_off + 56u, 4u);  /* SizeOfImage */
@@ -1292,12 +1298,12 @@ static WINAPI BOOL tt_ImageGetDigestStream(HANDLE FileHandle, DWORD DigestLevel,
             zero_dir(DIR_DEBUG_);
         }
         BOOL nt_ok = FALSE;
-        { tt::AppCall app; nt_ok = DigestFunction(DigestHandle, nt_buf.data(), (DWORD)nt_buf.size()); }
+        { tt::AppCall app; nt_ok = DigestFunction(DigestHandle, nt_buf, (DWORD)nt_len); }
         if (!nt_ok)
             return FALSE;
 
         if (sections_end > pe.sections_off && sections_end <= fsize) {
-            if (!stream_fd_range(fd, pe.sections_off, sections_end, DigestFunction, DigestHandle, scratch))
+            if (!stream_fd_range(fd, pe.sections_off, sections_end, DigestFunction, DigestHandle, scratch, STREAM_CHUNK_BYTES))
                 return FALSE;
         }
     }
@@ -1352,7 +1358,7 @@ static WINAPI BOOL tt_ImageGetDigestStream(HANDLE FileHandle, DWORD DigestLevel,
             s.VirtualAddress == pe.dirs[DIR_RESOURCE_].VirtualAddress) {
             continue;
         }
-        if (!stream_fd_excluding(fd, s_start, s_end, excl, DigestFunction, DigestHandle, scratch))
+        if (!stream_fd_excluding(fd, s_start, s_end, excl, DigestFunction, DigestHandle, scratch, STREAM_CHUNK_BYTES))
             return FALSE;
     }
 
@@ -1361,14 +1367,14 @@ static WINAPI BOOL tt_ImageGetDigestStream(HANDLE FileHandle, DWORD DigestLevel,
      *    so unsigned and signed digests are identical even when fsize % 8 != 0. */
     if (DigestLevel & CERT_PE_IMAGE_DIGEST_NON_PE_INFO_) {
         if (highest_end < fsize) {
-            if (!stream_fd_excluding(fd, highest_end, fsize, excl, DigestFunction, DigestHandle, scratch))
+            if (!stream_fd_excluding(fd, highest_end, fsize, excl, DigestFunction, DigestHandle, scratch, STREAM_CHUNK_BYTES))
                 return FALSE;
         }
         if ((!pe.has_sec_dir || pe.sec_table_size == 0) && (fsize & 7u) != 0) {
-            BYTE pad[7] = {};
             DWORD pad_len = (DWORD)(8u - (fsize & 7u));
+            memset(scratch, 0, pad_len);
             BOOL pad_ok = FALSE;
-            { tt::AppCall app; pad_ok = DigestFunction(DigestHandle, pad, pad_len); }
+            { tt::AppCall app; pad_ok = DigestFunction(DigestHandle, scratch, pad_len); }
             if (!pad_ok)
                 return FALSE;
         }
@@ -1916,7 +1922,25 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
         HMODULE dep_mod = nullptr;
         bool dep_loaded = false;
         PeInfo pe;
+        char *g_dll = nullptr;
+        size_t g_dll_cap = 0;
+        char *g_sym = nullptr;
+        size_t g_sym_cap = 0;
+        static char *stage(char *&buf, size_t &cap, const char *s) {
+            size_t n = strlen(s) + 1;
+            if (n > cap) {
+                char *np = (char *)tt_heap_alloc(n, false);
+                if (!np) return nullptr;
+                tt_heap_free(buf);
+                buf = np;
+                cap = n;
+            }
+            memcpy(buf, s, n);
+            return buf;
+        }
         ~BindState() {
+            tt_heap_free(g_dll);
+            tt_heap_free(g_sym);
             if (dep_loaded && dep_mod) {
                 if (auto fl = (BOOL (WINAPI *)(HMODULE))tt_builtin_lookup("kernel32", "FreeLibrary"))
                     fl(dep_mod);
@@ -1983,7 +2007,9 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
                     continue;
 
                 /* BindImportModule = 5 */
-                { tt::AppCall app; StatusRoutine(5, li.ModuleName, bs->dll_name.c_str(), 0, 0); }
+                const char *g_dll_name = BindState::stage(bs->g_dll, bs->g_dll_cap, bs->dll_name.c_str());
+                if (!g_dll_name) return fail(ERROR_NOT_ENOUGH_MEMORY);
+                { tt::AppCall app; StatusRoutine(5, li.ModuleName, g_dll_name, 0, 0); }
 
                 bs->resolved_dll.clear();
                 if (!resolve_image_path(bs->dll_name.c_str(), dll_path_c, true, bs->resolved_dll))
@@ -2067,7 +2093,10 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
                         if (sym_name) {
                             if (!bound_va) bound_va = (ULONG_PTR)(pe.image_base + (d.FirstThunk ? d.FirstThunk : thunk_rva) + idx * thunk_size);
                             /* BindImportProcedure = 6 */
-                            { tt::AppCall app; StatusRoutine(6, li.ModuleName, bs->resolved_dll.c_str(), bound_va, (ULONG_PTR)sym_name); }
+                            const char *g_res = BindState::stage(bs->g_dll, bs->g_dll_cap, bs->resolved_dll.c_str());
+                            const char *g_sym = BindState::stage(bs->g_sym, bs->g_sym_cap, sym_name);
+                            if (!g_res || !g_sym) return fail(ERROR_NOT_ENOUGH_MEMORY);
+                            { tt::AppCall app; StatusRoutine(6, li.ModuleName, g_res, bound_va, (ULONG_PTR)g_sym); }
                         }
                         idx++;
                     }

@@ -4,6 +4,7 @@
 #include "proclist.h"
 #include "util/rwlock.h"
 #include "util/k32_alloc.h"
+#include "util/code_ptr.h"
 #include "util/take_msg.h"
 #include "util/win_id.h"
 #include <list>
@@ -355,6 +356,7 @@ bool tt_user32::xcall(HWND h, uint32_t op, uint64_t wp, uint64_t lp, uint64_t a0
 static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data, int kind, uint8_t from, bool broadcast = false)
 {
     if (m > MSG_LAST) return refuse_message(m);
+    if (cb && !tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (is_broadcast_hwnd(h)) {                   /* HWND_BROADCAST / HWND_TOPMOST: every top-level window */
         if (!is_broadcast_msg(m)) return TRUE;
         std::vector<HWND> list;
@@ -380,7 +382,7 @@ static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, UL
     if ((!win->thread || win->thread == me) && !(broadcast && kind == SENT_CALLBACK) && !force_queue) {
         tt::KernelCallback kernel;
         LRESULT r = call_wndproc_from(win, m, w, l, from == 2, MAP_SEND);
-        if (cb) cb(h, m, data, r);
+        if (cb && tt_code_callable((const void *)cb)) { tt::AppCall app; cb(h, m, data, r); }
         return TRUE;
     }
     if (!win->thread) return TRUE;

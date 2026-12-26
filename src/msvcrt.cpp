@@ -47,18 +47,30 @@ CDECL __attribute__((no_stack_protector)) int *tt_crt::tt__errno(void)
 }
 int tt_crt::crt_einval(int e) { tt_crt_invalid_parameter(); errno = e; return e; }
 template <crt_dll D> static CDECL __attribute__((noinline, cold)) int crt_invalid_param_einval_ms(void) { crt_invalid<D>(); return EINVAL; }
+template <crt_dll D> static CDECL __attribute__((noinline, cold)) int get_errno_slow_ms(int *e)
+{
+    if (!e) { crt_invalid<D>(); return EINVAL; }
+    int *p = (int *)errno_init_cold(0, 0);
+    *e = *p;
+    return 0;
+}
+static CDECL __attribute__((noinline, cold)) int set_errno_init_ms(int e)
+{
+    int *p = (int *)errno_init_cold(0, 0);
+    *p = e;
+    return 0;
+}
 template <crt_dll D> static CDECL __attribute__((no_stack_protector)) int tt__get_errno(int *e)
 {
-    if (__builtin_expect(!e, 0)) return crt_invalid_param_einval_ms<D>();
     int *p = tls_errno;
-    if (__builtin_expect(!p, 0)) p = (int *)TT_COLD_CALL(errno_init_cold, 0, 0);
+    if (__builtin_expect(!e || !p, 0)) return get_errno_slow_ms<D>(e);
     *e = *p;
     return 0;   /* NULL: errno is kept */
 }
 static CDECL __attribute__((no_stack_protector)) int tt__set_errno(int e)
 {
     int *p = tls_errno;
-    if (__builtin_expect(!p, 0)) p = (int *)TT_COLD_CALL(errno_init_cold, 0, 0);
+    if (__builtin_expect(!p, 0)) return set_errno_init_ms(e);
     *p = e;
     return 0;
 }
@@ -66,14 +78,15 @@ static __thread ULONG crt_doserrno;
 extern "C" ULONG *tt_crt_doserrno(void) { return &crt_doserrno; }
 /* kernel32's export as msvcrt's imports reach it: a program's inline hooks there (and on kernelbase) run */
 extern WINAPI void *tt_builtin_export_hookable(void **slot, const char *dll, const char *name);   /* loader.cpp */
-static CDECL ULONG *tt___doserrno(void) { return &crt_doserrno; }
-template <crt_dll D> static CDECL int tt__get_doserrno(ULONG *e)
+static CDECL ULONG *tt___doserrno(void) { TT_LEAF(); return &crt_doserrno; }
+template <crt_dll D> static CDECL __attribute__((no_stack_protector)) int tt__get_doserrno(ULONG *e)
 {
-    if (!e) { crt_invalid<D>(); return EINVAL; }   /* errno is kept */
+    if constexpr (D == CRT_MSVCRT) TT_LEAF();
+    if (__builtin_expect(!e, 0)) return crt_invalid_param_einval_ms<D>();   /* errno is kept */
     *e = crt_doserrno;
     return 0;
 }
-static CDECL int tt__set_doserrno(ULONG e) { crt_doserrno = e; return 0; }
+static CDECL int tt__set_doserrno(ULONG e) { TT_LEAF(); crt_doserrno = e; return 0; }
 /* a host (Linux) errno as the Windows CRT's: 1-34 are the same numbers except the two Linux-only ones; above that the
  * numbering differs (Linux's ENOTEMPTY 39 is Windows' ENOLCK, Windows' ENOTEMPTY is 41) and the POSIX supplement
  * lives at 100-140. Host codes Windows has no name for become EIO (the call failed in the
@@ -248,9 +261,9 @@ static CDECL int tt___wgetmainargs(int *argc, WCHAR ***argv, WCHAR ***env, int g
     pthread_mutex_lock(&args_lock); parse_args(false, glob != 0); pthread_mutex_unlock(&args_lock);
     *argc = crt_argc; *argv = crt_wargv; *env = crt_wenviron; return 0;
 }
-static CDECL void tt___set_app_type(int t) { __atomic_store_n(&crt_app_type, (unsigned)t, __ATOMIC_RELEASE); }
-static CDECL void tt__set_app_type(int t) { __atomic_store_n(&crt_app_type, (unsigned)t, __ATOMIC_RELEASE); }
-static CDECL int tt___get_app_type(void) { return (int)__atomic_load_n(&crt_app_type, __ATOMIC_ACQUIRE); }   /* what __set_app_type stored (msvcrt) */
+static CDECL void tt___set_app_type(int t) { TT_LEAF(); __atomic_store_n(&crt_app_type, (unsigned)t, __ATOMIC_RELEASE); }
+static CDECL void tt__set_app_type(int t) { TT_LEAF(); __atomic_store_n(&crt_app_type, (unsigned)t, __ATOMIC_RELEASE); }
+static CDECL int tt___get_app_type(void) { TT_LEAF(); return (int)__atomic_load_n(&crt_app_type, __ATOMIC_ACQUIRE); }   /* what __set_app_type stored (msvcrt) */
 struct ms_math_exception { int type; char *name; double arg1, arg2, retval; };
 static_assert(offsetof(ms_math_exception, arg1) == (TT_64 ? 16 : 8));
 typedef int (CDECL *matherr_fn)(ms_math_exception *);
@@ -279,8 +292,8 @@ static double crt_math_error(int type, const char *name, double arg1, double arg
     }
     return ex.retval;
 }
-static CDECL void tt___setusermatherr(matherr_fn f) { __atomic_store_n(&crt_matherr_func, f, __ATOMIC_RELEASE); }
-static CDECL void tt__setusermatherr(matherr_fn f) { __atomic_store_n(&crt_matherr_func, f, __ATOMIC_RELEASE); }
+static CDECL void tt___setusermatherr(matherr_fn f) { TT_LEAF(); __atomic_store_n(&crt_matherr_func, f, __ATOMIC_RELEASE); }
+static CDECL void tt__setusermatherr(matherr_fn f) { TT_LEAF(); __atomic_store_n(&crt_matherr_func, f, __ATOMIC_RELEASE); }
 typedef void (CDECL *vfn)(void);
 typedef int (CDECL *ifn)(void);
 static CDECL void tt__initterm(vfn *b, vfn *e) { for (; b < e; b++) if (*b) (*b)(); }
@@ -298,7 +311,7 @@ static CDECL void tt__amsg_exit(int n)
     tt_exit_process(255);
 }
 static CDECL char ***tt___p__environ(void) { if (!crt_environ) env_init(false); return &crt_environ; }   /* UCRT programs come here for every use of environ */
-static CDECL WCHAR ***tt___p__wenviron(void) { return &crt_wenviron; }
+static CDECL WCHAR ***tt___p__wenviron(void) { TT_LEAF(); return &crt_wenviron; }
 static CDECL int *tt___p___argc(void) { build_args(); return &crt_argc; }
 static CDECL char ***tt___p___argv(void) { build_args(); return &crt_argv; }
 static CDECL WCHAR ***tt___p___wargv(void) { build_args(); return &crt_wargv; }
@@ -363,17 +376,17 @@ static CDECL char **tt___p__pgmptr(void) { build_pgmptr(); return &crt_pgmptr; }
 static CDECL WCHAR **tt___p__wpgmptr(void) { build_pgmptr(); return &crt_wpgmptr; }
 static CDECL int tt__get_pgmptr(char **p) { if (!p) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } build_pgmptr(); *p = crt_pgmptr; return 0; }
 static CDECL int tt__get_wpgmptr(WCHAR **p) { if (!p) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } build_pgmptr(); *p = crt_wpgmptr; return 0; }
-static CDECL unsigned *tt___p__winver(void) { return &crt_winver; }
-static CDECL unsigned *tt___p__winmajor(void) { return &crt_winmajor; }
-static CDECL unsigned *tt___p__winminor(void) { return &crt_winminor; }
-static CDECL unsigned *tt___p__osver(void) { return &crt_osver; }
+static CDECL unsigned *tt___p__winver(void) { TT_LEAF(); return &crt_winver; }
+static CDECL unsigned *tt___p__winmajor(void) { TT_LEAF(); return &crt_winmajor; }
+static CDECL unsigned *tt___p__winminor(void) { TT_LEAF(); return &crt_winminor; }
+static CDECL unsigned *tt___p__osver(void) { TT_LEAF(); return &crt_osver; }
 #define CRT_GETTER(name, var) static CDECL int tt_##name(unsigned *v) { if (!v) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } *v = var; return 0; }
 CRT_GETTER(_get_winver, crt_winver) CRT_GETTER(_get_winmajor, crt_winmajor) CRT_GETTER(_get_winminor, crt_winminor)
 CRT_GETTER(_get_osver, crt_osver) CRT_GETTER(_get_osplatform, crt_osplatform)
 #undef CRT_GETTER
 static CDECL char ***tt___p___initenv(void) { env_init(false); return &crt_initenv; }
-static CDECL WCHAR ***tt___p___winitenv(void) { return &crt_winitenv; }
-static CDECL int *tt___p___mb_cur_max(void) { return &mb_cur_max_var; }
+static CDECL WCHAR ***tt___p___winitenv(void) { TT_LEAF(); return &crt_winitenv; }
+static CDECL int *tt___p___mb_cur_max(void) { TT_LEAF(); return &mb_cur_max_var; }
 /* _get_environ/_get_wenviron: the current environment block pointer */
 static CDECL int tt__get_environ(char ***p) { if (!p) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } if (!crt_environ) env_init(false); *p = crt_environ; return 0; }
 static CDECL int tt__get_wenviron(WCHAR ***p) { if (!p) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } *p = crt_wenviron; return 0; }
@@ -392,8 +405,8 @@ template <crt_dll D> static CDECL int tt__set_error_mode(int m)
 typedef void (CDECL *ip_handler_t)(const WCHAR *, const WCHAR *, const WCHAR *, unsigned, uintptr_t);
 static void *crt_ip_handler;
 extern "C" void *tt_crt_tl_ip_handler(void);
-static CDECL void *tt__set_invalid_parameter_handler(void *h) { return __atomic_exchange_n(&crt_ip_handler, h, __ATOMIC_ACQ_REL); }
-static CDECL void *tt__get_invalid_parameter_handler(void) { return __atomic_load_n(&crt_ip_handler, __ATOMIC_ACQUIRE); }
+static CDECL void *tt__set_invalid_parameter_handler(void *h) { TT_LEAF(); return __atomic_exchange_n(&crt_ip_handler, h, __ATOMIC_ACQ_REL); }
+static CDECL void *tt__get_invalid_parameter_handler(void) { TT_LEAF(); return __atomic_load_n(&crt_ip_handler, __ATOMIC_ACQUIRE); }
 /* the UCRT's only: msvcrt.dll exports neither (Win11 26100; mingw-w64's msvcrt-os emulates them), its checks report here too */
 TT_EXPORTS("ucrtbase", ucrt_iph_exp, TT_X(_set_invalid_parameter_handler), TT_X(_get_invalid_parameter_handler))
 static CDECL void tt__invoke_watson(const WCHAR *a, const WCHAR *b, const WCHAR *c, unsigned l, uintptr_t r);
@@ -430,10 +443,10 @@ extern "C" void tt_crt_invalid_or_end(void)
 static CDECL void ucrt__invalid_parameter_noinfo(void) { tt_crt_invalid_or_end(); }   /* (sweep406 set.raise.*) */
 TT_EXPORTS("ucrtbase", ucrt_noinfo, { "_invalid_parameter_noinfo", (void *)ucrt__invalid_parameter_noinfo })
 extern "C" void tt_crt_end(void) { tt__invoke_watson(NULL, NULL, NULL, 0, 0); __builtin_unreachable(); }
-static CDECL int tt__crt_debugger_hook(int x) { return x; }
-static CDECL int tt__fpclass(double x) { switch (fpclassify(x)) { case FP_NAN: return 2; case FP_INFINITE: return signbit(x) ? 4 : 0x200; case FP_ZERO: return signbit(x) ? 0x20 : 0x40; case FP_SUBNORMAL: return signbit(x) ? 0x10 : 0x80; default: return signbit(x) ? 8 : 0x100; } }
-static CDECL int tt__isnan(double x) { return isnan(x); }
-static CDECL int tt__finite(double x) { return isfinite(x); }
+static CDECL int tt__crt_debugger_hook(int x) { TT_LEAF(); return x; }
+static CDECL int tt__fpclass(double x) { TT_LEAF(); switch (fpclassify(x)) { case FP_NAN: return 2; case FP_INFINITE: return signbit(x) ? 4 : 0x200; case FP_ZERO: return signbit(x) ? 0x20 : 0x40; case FP_SUBNORMAL: return signbit(x) ? 0x10 : 0x80; default: return signbit(x) ? 8 : 0x100; } }
+static CDECL int tt__isnan(double x) { TT_LEAF(); return isnan(x); }
+static CDECL int tt__finite(double x) { TT_LEAF(); return isfinite(x); }
 
 /* exit handling */
 static vfn *exit_fns; static int n_exit_fns, cap_exit_fns;
@@ -580,7 +593,7 @@ static CDECL void __attribute__((noreturn)) ucrt__assert(const char *m, const ch
 static CDECL void __attribute__((noreturn)) ucrt__wassert(const WCHAR *m, const WCHAR *f, unsigned l) { crt_wassert(m, f, l, true); }
 typedef void (CDECL *terminate_t)(void);
 static terminate_t terminate_handler;
-static CDECL terminate_t tt__get_terminate(void) { return __atomic_load_n(&terminate_handler, __ATOMIC_ACQUIRE); }
+static CDECL terminate_t tt__get_terminate(void) { TT_LEAF(); return __atomic_load_n(&terminate_handler, __ATOMIC_ACQUIRE); }
 /* terminate(): the set_terminate handler first, then abort, as the C++ runtime does */
 static void __attribute__((noreturn)) crt_terminate(bool ucrt)
 {
@@ -695,17 +708,18 @@ static CDECL int tt__execute_onexit_table(onexit_table *t)
 }
 static CDECL void tt__register_thread_local_exe_atexit_callback(tls_atexit_cb_t cb)
 {
+    TT_LEAF();
     __atomic_store_n(&crt_tls_atexit_cb, cb, __ATOMIC_RELEASE);
 }
 
 static void *sig_handlers[32];
 static __thread int crt_fpecode;
 static __thread void *crt_xcpt_info_ptr;
-static CDECL int *tt___fpecode(void) { return &crt_fpecode; }
-static CDECL void *tt___pxcptinfoptrs(void) { return &crt_xcpt_info_ptr; }
+static CDECL int *tt___fpecode(void) { TT_LEAF(); return &crt_fpecode; }
+static CDECL void *tt___pxcptinfoptrs(void) { TT_LEAF(); return &crt_xcpt_info_ptr; }
 #ifdef __x86_64__
 /* x64 code gets AbnormalTermination() as the __finally funclet's argument and never calls this; i386: src/msvcrt_eh32.cpp */
-static CDECL int tt___intrinsic_abnormal_termination(void) { return 0; }
+static CDECL int tt___intrinsic_abnormal_termination(void) { TT_LEAF(); return 0; }
 #endif
 static void *claim_sig_handler(int sig)
 {
@@ -869,14 +883,14 @@ static CDECL int tt__callnewh(size_t n)
     tt_crt_o_pause pause;
     return h && h(n) ? 1 : 0;
 }
-static CDECL int tt__query_new_mode(void) { return __atomic_load_n(&new_mode, __ATOMIC_RELAXED); }
+static CDECL int tt__query_new_mode(void) { TT_LEAF(); return __atomic_load_n(&new_mode, __ATOMIC_RELAXED); }
 static CDECL int tt__set_new_mode(int m)
 {
     if (m != 0 && m != 1) { tt_crt_invalid_parameter(); errno = EINVAL; return -1; }
     return __atomic_exchange_n(&new_mode, m, __ATOMIC_ACQ_REL);
 }
-static CDECL new_handler_t tt__set_new_handler(new_handler_t h) { return __atomic_exchange_n(&new_handler, h, __ATOMIC_ACQ_REL); }
-static CDECL new_handler_t tt__query_new_handler(void) { return __atomic_load_n(&new_handler, __ATOMIC_ACQUIRE); }
+static CDECL new_handler_t tt__set_new_handler(new_handler_t h) { TT_LEAF(); return __atomic_exchange_n(&new_handler, h, __ATOMIC_ACQ_REL); }
+static CDECL new_handler_t tt__query_new_handler(void) { TT_LEAF(); return __atomic_load_n(&new_handler, __ATOMIC_ACQUIRE); }
 /* the cold path of a failed allocation: the new handler under new mode 1, else ENOMEM */
 static __attribute__((noinline)) CDECL void *alloc_failed(void *old, size_t n, bool zero)
 {
@@ -947,7 +961,7 @@ static WINAPI __attribute__((noinline, cold)) void *new_failed_ms(size_t n)
 static CDECL __attribute__((no_stack_protector)) void *tt__malloc_base(size_t n) { return tt_malloc(n); }
 static CDECL __attribute__((no_stack_protector)) void *tt__calloc_base(size_t a, size_t b) { return tt_calloc(a, b); }
 static CDECL __attribute__((no_stack_protector)) void *tt__realloc_base(void *p, size_t n) { return tt_realloc(p, n); }
-static CDECL int tt__heapchk(void) { return -2; /* _HEAPOK */ }
+static CDECL int tt__heapchk(void) { TT_LEAF(); return -2; /* _HEAPOK */ }
 /* _resetstkoflw: puts the stack's guard back after a handled stack overflow (kernel32.cpp); 0 while still too deep */
 extern int tt_stack_guard_reset(void);
 static CDECL int tt__resetstkoflw(void) { return tt_stack_guard_reset(); }
@@ -993,20 +1007,37 @@ static CDECL TT_SCAN_FN void *tt_memchr(const void *s, int c, size_t n)
     size_t i = tt_scan((const uint8_t *)s, n, [k](__m128i v) TT_SCAN_FN { return _mm_cmpeq_epi8(v, k); });
     return i < n ? (uint8_t *)s + i : nullptr;
 }
-template <bool U> static CDECL TT_SCAN_FN int memicmp_l_(const void *a, const void *b, size_t n, void *l)
+template <bool U> static CDECL __attribute__((noinline)) TT_SCAN_FN int memicmp_slow_ms(const void *a, const void *b, size_t n, void *l)
 {
-    if (__builtin_expect((!a || !b) && n, 0)) { tt_crt_invalid_parameter(); errno = EINVAL; return 2147483647 /* _NLSCMPERROR */; }
+    if ((!a || !b) && n) { tt_crt_invalid_parameter(); errno = EINVAL; return 2147483647 /* _NLSCMPERROR */; }
     const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b, *m = l ? crt_case_of(l, false, U) : crt_lower_cur<U>();
     size_t i = m != crt_lower_ascii ? 0 : tt_mismatch(x, y, n, [](__m128i u, __m128i v) TT_SCAN_FN { return _mm_cmpeq_epi8(tt_scan_lower<uint8_t>(u), tt_scan_lower<uint8_t>(v)); });
     for (; i < n; i++) { int c = m[x[i]] - m[y[i]]; if (c) return c; }
     return 0;
 }
-template <bool U> static CDECL int memicmp_(const void *a, const void *b, size_t n) { return memicmp_l_<U>(a, b, n, NULL); }
+template <bool U> static inline __attribute__((always_inline)) TT_SCAN_FN int memicmp_fast(const void *a, const void *b, size_t n, void *l)
+{
+    if (__builtin_expect(!n, 0)) return 0;
+    const unsigned char *m = __atomic_load_n(&crt_lower_fast[U ? 1 : 0], __ATOMIC_RELAXED);
+    if (__builtin_expect(!a || !b || l != nullptr || !m || m != crt_lower_ascii, 0))
+        return memicmp_slow_ms<U>(a, b, n, l);
+    const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b;
+    size_t i = x[0] != y[0] ? 0 : tt_mismatch(x, y, n, [](__m128i u, __m128i v) TT_SCAN_FN { return _mm_cmpeq_epi8(u, v); });
+    if (i >= n) return 0;
+    unsigned char cx = x[i], cy = y[i];
+    if ((unsigned)(cx - 'A') < 26u) cx += 32;
+    if ((unsigned)(cy - 'A') < 26u) cy += 32;
+    if (cx != cy) return (int)cx - (int)cy;
+    if (++i >= n) return 0;
+    return memicmp_slow_ms<U>(x + i, y + i, n - i, nullptr);
+}
+template <bool U> static CDECL TT_SCAN_FN int memicmp_l_(const void *a, const void *b, size_t n, void *l) { return memicmp_fast<U>(a, b, n, l); }
+template <bool U> static CDECL TT_SCAN_FN int memicmp_(const void *a, const void *b, size_t n) { return memicmp_fast<U>(a, b, n, nullptr); }
 
 template <crt_dll D> static CDECL WCHAR *tt__wgetcwd(WCHAR *b, int n);
 
 /* ---- smaller CRT functions ---- */
-static CDECL terminate_t tt_set_terminate(terminate_t h) { return __atomic_exchange_n(&terminate_handler, h, __ATOMIC_ACQ_REL); }
+static CDECL terminate_t tt_set_terminate(terminate_t h) { TT_LEAF(); return __atomic_exchange_n(&terminate_handler, h, __ATOMIC_ACQ_REL); }
 
 /* C++ operator new/delete as msvcrt.dll exports them: new calls the _set_new_handler handler
  * until it gives up and then returns NULL (msvcrt.dll does not throw) */
@@ -1026,8 +1057,8 @@ static CDECL void __attribute__((noreturn)) tt__purecall(void)
     tt_log("R6025: pure virtual function call\n");
     tt_exit_process(3);
 }
-static CDECL purecall_t tt__set_purecall_handler(purecall_t h) { return __atomic_exchange_n(&purecall_handler, h, __ATOMIC_ACQ_REL); }
-static CDECL purecall_t tt__get_purecall_handler(void) { return __atomic_load_n(&purecall_handler, __ATOMIC_ACQUIRE); }
+static CDECL purecall_t tt__set_purecall_handler(purecall_t h) { TT_LEAF(); return __atomic_exchange_n(&purecall_handler, h, __ATOMIC_ACQ_REL); }
+static CDECL purecall_t tt__get_purecall_handler(void) { TT_LEAF(); return __atomic_load_n(&purecall_handler, __ATOMIC_ACQUIRE); }
 /* msvcr100-120 internals that vcruntime-style startup code imports when the DLL is served by Titania */
 static CDECL __attribute__((no_stack_protector)) void *tt__calloc_crt(size_t n, size_t s)
 {
@@ -1036,9 +1067,9 @@ static CDECL __attribute__((no_stack_protector)) void *tt__calloc_crt(size_t n, 
     return tt_heap_alloc_ms(b ? b : 1, true);
 }
 static CDECL void *tt__encoded_null(void) { static void *s; return ((void *(WINAPI *)(void *))tt_builtin_export_hookable(&s, "kernel32", "EncodePointer"))(nullptr); }
-static CDECL void tt___clean_type_info_names_internal(void *list) { (void)list; }
-static CDECL void tt_type_info_dtor_internal(void *self) { (void)self; }   /* thiscall on i386: 'this' arrives in ecx, no stack arguments */
-static CDECL int tt___CppXcptFilter(DWORD code, void *ptrs) { (void)ptrs; return code == 0xE06D7363 ? 1 /* EXECUTE_HANDLER */ : 0 /* CONTINUE_SEARCH */; }
+static CDECL void tt___clean_type_info_names_internal(void *list) { TT_LEAF(); (void)list; }
+static CDECL void tt_type_info_dtor_internal(void *self) { TT_LEAF(); (void)self; }   /* thiscall on i386: 'this' arrives in ecx, no stack arguments */
+static CDECL int tt___CppXcptFilter(DWORD code, void *ptrs) { TT_LEAF(); (void)ptrs; return code == 0xE06D7363 ? 1 /* EXECUTE_HANDLER */ : 0 /* CONTINUE_SEARCH */; }
 static CDECL LONG tt___crtUnhandledException(void *ptrs) { static void *s; return ((LONG (WINAPI *)(void *))tt_builtin_export_hookable(&s, "kernel32", "UnhandledExceptionFilter"))(ptrs); }
 static CDECL void tt___crtTerminateProcess(UINT code)
 {
@@ -1108,8 +1139,8 @@ static CDECL BOOL tt___crtIsPackagedApp(void)
 }
 /* capture-here: the export walks i386 EBP, and this host frame has none */
 static CDECL void tt___crtCaptureCurrentContext(void *ctx) { tt_capture_context_self((CONTEXT *)ctx); }
-static CDECL void tt___crt_debugger_hook(int reserved) { (void)reserved; }
-static CDECL size_t tt___strncnt(const char *s, size_t n) { size_t i = 0; while (i < n && s[i]) i++; return i; }
+static CDECL void tt___crt_debugger_hook(int reserved) { TT_LEAF(); (void)reserved; }
+static CDECL size_t tt___strncnt(const char *s, size_t n) { TT_LEAF(); size_t i = 0; while (i < n && s[i]) i++; return i; }
 template <crt_dll D> CDECL int tt_memmove_s(void *d, size_t dn, const void *s, size_t n);   /* msvcrt_str.cpp */
 template <crt_dll D> static CDECL __attribute__((noinline, cold)) int wmemmove_s_overflow_ms(int e) { return crt_refuse<D>(e); }
 template <crt_dll D> static CDECL __attribute__((no_stack_protector)) int tt_wmemmove_s(WCHAR *d, size_t dn, const WCHAR *s, size_t n)
@@ -1483,7 +1514,7 @@ FAST1(sqrt, double, ROOT_AS, to_bits(x) <= to_bits(__builtin_inf()), sse_sqrt(x)
 FAST1(sqrt, double, M1_AS, __builtin_isgreaterequal(x, 0.0), sse_sqrt(x)) FAST1(sqrtf, float, M1F_AS, __builtin_isgreaterequal(x, 0.0f), sse_sqrt(x))
 #endif
 FAST1(fabs, double, M1_AS, !bits_nan(x), __builtin_fabs(x)) FAST1(fabsf, float, M1F_AS, !bits_nan(x), __builtin_fabsf(x))
-static CDECL TT_NOSP double ucrt_m_fabs(double x) { return __builtin_fabs(x); }
+static CDECL TT_NOSP double ucrt_m_fabs(double x) { TT_LEAF(); return __builtin_fabs(x); }
 FAST2(copysign, double, M2_AS, x == x, __builtin_copysign(x, y)) FAST2(copysignf, float, M2F_AS, x == x, __builtin_copysignf(x, y))
 /* two zeros of different sign: which one comes back is left to the host's */
 #define PICKS(x, y) (__builtin_islessgreater(x, y) || (x == y && x != 0))
@@ -1534,6 +1565,7 @@ static CDECL double tt__scalb(double x, LONG e) { return tt_ldexp(x, (int)e); }
 static int crt_sse2_enabled = 1;
 static CDECL int tt__set_SSE2_enable(int flag)
 {
+    TT_LEAF();
     int v = flag ? 1 : 0;
     __atomic_store_n(&crt_sse2_enabled, v, __ATOMIC_RELEASE);
     return v;
@@ -1542,6 +1574,7 @@ static CDECL int tt__set_SSE2_enable(int flag)
 static CDECL float tt__scalbf(float x, LONG e) { return tt_ldexpf(x, (int)e); }
 static CDECL int tt__fpclassf(float x)
 {
+    TT_LEAF();
     uint32_t u;
     memcpy(&u, &x, sizeof u);
     int e = (int)((u >> 23) & 0xff);
@@ -1558,9 +1591,10 @@ static CDECL int tt__fpclassf(float x)
 }
 static int crt_fma3_enabled;
 static bool crt_fma3_supported(void) { return __builtin_cpu_supports("fma") != 0; }
-static CDECL int tt__get_FMA3_enable(void) { return __atomic_load_n(&crt_fma3_enabled, __ATOMIC_ACQUIRE); }
+static CDECL int tt__get_FMA3_enable(void) { TT_LEAF(); return __atomic_load_n(&crt_fma3_enabled, __ATOMIC_ACQUIRE); }
 static CDECL int tt__set_FMA3_enable(int flag)
 {
+    TT_LEAF();
     int v = (flag && crt_fma3_supported()) ? 1 : 0;
     __atomic_store_n(&crt_fma3_enabled, v, __ATOMIC_RELEASE);
     return v;
@@ -1582,7 +1616,7 @@ static CDECL LONG tt_lrintf(float x) { TT_LEAF(); return crt_long_or_0(crt_rint(
 static CDECL long long tt_llroundf(float x) { return crt_llong_or_0(roundf(x)); }
 static CDECL long long tt_llrintf(float x) { TT_LEAF(); return crt_llong_or_0(crt_rint(x)); }
 static CDECL double tt__copysign(double x, double y) { TT_LEAF(); return copysign(x, y); }
-static CDECL double tt__chgsign(double x) { return -x; }
+static CDECL double tt__chgsign(double x) { TT_LEAF(); return -x; }
 static CDECL double tt__hypot(double x, double y) { X87LibmPrecision p; return p.out(hypot(p.in(x), p.in(y))); }
 static CDECL float tt__hypotf(float x, float y) { X87LibmPrecision p; return p.out(hypotf(p.in(x), p.in(y))); }
 /* _logb: a NaN is a domain error (EDOM, _matherr), an infinity comes back unchanged (Win11 26100: _logb(-Inf) -Inf) */
@@ -1594,24 +1628,29 @@ static CDECL double tt__logb(double x)
 }
 static CDECL double tt__nextafter(double x, double y) { return nextafter(x, y); }
 static CDECL int tt__fdclass(float x);
-static CDECL int tt__dclass(double x) { return fpclassify(x) == FP_NAN ? 2 : fpclassify(x) == FP_INFINITE ? 1 : fpclassify(x) == FP_ZERO ? 0 : fpclassify(x) == FP_SUBNORMAL ? -2 : -1; }
-static CDECL int tt__fdclass(float x) { return fpclassify(x) == FP_NAN ? 2 : fpclassify(x) == FP_INFINITE ? 1 : fpclassify(x) == FP_ZERO ? 0 : fpclassify(x) == FP_SUBNORMAL ? -2 : -1; }   /* in float: 1e-40f is subnormal */
-static CDECL int tt__dsign(double x) { return signbit(x) ? 0x8000 : 0; }
-static CDECL int tt__fdsign(float x) { return signbit(x) ? 0x8000 : 0; }
+static CDECL int tt__dclass(double x) { TT_LEAF(); return fpclassify(x) == FP_NAN ? 2 : fpclassify(x) == FP_INFINITE ? 1 : fpclassify(x) == FP_ZERO ? 0 : fpclassify(x) == FP_SUBNORMAL ? -2 : -1; }
+static CDECL int tt__fdclass(float x) { TT_LEAF(); return fpclassify(x) == FP_NAN ? 2 : fpclassify(x) == FP_INFINITE ? 1 : fpclassify(x) == FP_ZERO ? 0 : fpclassify(x) == FP_SUBNORMAL ? -2 : -1; }   /* in float: 1e-40f is subnormal */
+static CDECL int tt__dsign(double x) { TT_LEAF(); return signbit(x) ? 0x8000 : 0; }
+static CDECL int tt__fdsign(float x) { TT_LEAF(); return signbit(x) ? 0x8000 : 0; }
 /* MSVC's long double is double: the _ld* forms take and point to doubles. _dtest classifies through
  * a pointer, _dpcomp compares: _FP_LT 1, _FP_EQ 2, _FP_GT 4, 0 when unordered (NaN) */
-static CDECL int tt__dtest(const double *x) { return tt__dclass(*x); }
-static CDECL int tt__fdtest(const float *x) { return tt__fdclass(*x); }
-static CDECL int tt__dpcomp(double x, double y) { return x < y ? 1 : x == y ? 2 : x > y ? 4 : 0; }
-static CDECL int tt__fdpcomp(float x, float y) { return tt__dpcomp(x, y); }
+static CDECL int tt__dtest(const double *x) { TT_LEAF(); return tt__dclass(*x); }
+static CDECL int tt__fdtest(const float *x) { TT_LEAF(); return tt__fdclass(*x); }
+static CDECL int tt__dpcomp(double x, double y) { TT_LEAF(); return x < y ? 1 : x == y ? 2 : x > y ? 4 : 0; }
+static CDECL int tt__fdpcomp(float x, float y) { TT_LEAF(); return tt__dpcomp(x, y); }
 static double crt_huge = HUGE_VAL;
 
 /* ---- smaller msvcrt.dll exports Wine has and Titania lacked; the _l forms read the given locale's class table
  * (masks: msvcrt_str.cpp) ---- */
-template <bool U> static CDECL __attribute__((noinline, cold)) const unsigned short *crt_pctype_loc_ms(void *l) { return crt_pctype_of(l, U); }
+template <bool U> static CDECL __attribute__((noinline, cold)) int crt_ctype_l_slow_ms(int c, void *l, int m)
+{
+    const unsigned short *tab = l ? crt_pctype_of(l, U) : crt_pctype_cur<U>();
+    return crt_ctype(tab, c, m);
+}
 template <bool U> static inline __attribute__((always_inline)) int crt_ctype_l(int c, void *l, int m)
 {
-    const unsigned short *tab = __builtin_expect(!l, 1) ? crt_pctype_cur<U>() : crt_pctype_loc_ms<U>(l);
+    const unsigned short *tab = __atomic_load_n(&crt_pctype_fast[U ? 1 : 0], __ATOMIC_RELAXED);
+    if (__builtin_expect(l != nullptr || !tab, 0)) return crt_ctype_l_slow_ms<U>(c, l, m);
     return crt_ctype(tab, c, m);
 }
 template <bool U> static CDECL __attribute__((no_stack_protector)) int isalnum_l_(int c, void *l) { return crt_ctype_l<U>(c, l, 0x107); }
@@ -1627,18 +1666,28 @@ template <bool U> static CDECL __attribute__((no_stack_protector)) int isxdigit_
 static CDECL int tt__iswalnum_l(WCHAR c, void *) { return tt_iswalnum(c); }
 static CDECL int tt__iswgraph_l(WCHAR c, void *) { return tt_iswgraph(c); }
 static CDECL int tt__iswctype_l(WCHAR c, WORD m, void *) { return tt_iswctype(c, m); }
-template <bool U> static CDECL __attribute__((no_stack_protector)) int iscsym_(int c) { return c == '_' || crt_ctype(crt_pctype_cur<U>(), c, 0x107); }
-template <bool U> static CDECL __attribute__((no_stack_protector)) int iscsymf_(int c) { return c == '_' || crt_ctype(crt_pctype_cur<U>(), c, 0x103); }
-static CDECL int tt___toascii(int c) { return c & 0x7f; }
+template <bool U> static CDECL __attribute__((noinline, cold)) int crt_iscsym_slow_ms(int c, int m)
+{
+    return c == '_' || crt_ctype(crt_pctype_cur<U>(), c, m);
+}
+template <bool U> static inline __attribute__((always_inline)) int crt_iscsym(int c, int m)
+{
+    const unsigned short *tab = __atomic_load_n(&crt_pctype_fast[U ? 1 : 0], __ATOMIC_RELAXED);
+    if (__builtin_expect(!tab, 0)) return crt_iscsym_slow_ms<U>(c, m);
+    return c == '_' || crt_ctype(tab, c, m);
+}
+template <bool U> static CDECL __attribute__((no_stack_protector)) int iscsym_(int c) { return crt_iscsym<U>(c, 0x107); }
+template <bool U> static CDECL __attribute__((no_stack_protector)) int iscsymf_(int c) { return crt_iscsym<U>(c, 0x103); }
+static CDECL int tt___toascii(int c) { TT_LEAF(); return c & 0x7f; }
 static CDECL int tt__wcsicmp_l(const WCHAR *a, const WCHAR *b, void *) { return tt__wcsicmp(a, b); }
 static CDECL int tt__wcsnicmp_l(const WCHAR *a, const WCHAR *b, size_t n, void *) { return tt__wcsnicmp(a, b, n); }
 /* _memccpy: copies up to n bytes, stopping after the first c; the byte after it in dst, or NULL */
 static CDECL void *tt__memccpy(void *d, const void *s, int c, size_t n) { return memccpy(d, s, c, n); }
 /* _strset/_strnset and the wide forms: the first n (all) characters become c */
-static CDECL char *tt__strset(char *s, int c) { for (char *p = s; *p; p++) *p = (char)c; return s; }
-static CDECL char *tt__strnset(char *s, int c, size_t n) { for (char *p = s; n && *p; p++, n--) *p = (char)c; return s; }
-static CDECL WCHAR *tt__wcsset(WCHAR *s, WCHAR c) { for (WCHAR *p = s; *p; p++) *p = c; return s; }
-static CDECL WCHAR *tt__wcsnset(WCHAR *s, WCHAR c, size_t n) { for (WCHAR *p = s; n && *p; p++, n--) *p = c; return s; }
+static CDECL char *tt__strset(char *s, int c) { TT_LEAF(); for (char *p = s; *p; p++) *p = (char)c; return s; }
+static CDECL char *tt__strnset(char *s, int c, size_t n) { TT_LEAF(); for (char *p = s; n && *p; p++, n--) *p = (char)c; return s; }
+static CDECL WCHAR *tt__wcsset(WCHAR *s, WCHAR c) { TT_LEAF(); for (WCHAR *p = s; *p; p++) *p = c; return s; }
+static CDECL WCHAR *tt__wcsnset(WCHAR *s, WCHAR c, size_t n) { TT_LEAF(); for (WCHAR *p = s; n && *p; p++, n--) *p = c; return s; }
 /* the _s forms: the string must end within size (else it is emptied: invalid parameter, EINVAL) */
 template <crt_dll D, class C> static int strnset_s(C *s, size_t size, C c, size_t n)
 {
@@ -1654,9 +1703,9 @@ template <crt_dll D, class C> static int strnset_s(C *s, size_t size, C c, size_
 template <crt_dll D> static CDECL int tt__strnset_s(char *s, size_t size, int c, size_t n) { return strnset_s<D, char>(s, size, (char)c, n); }
 template <crt_dll D> static CDECL int tt__wcsnset_s(WCHAR *s, size_t size, WCHAR c, size_t n) { return strnset_s<D, WCHAR>(s, size, c, n); }
 template <crt_dll D> static CDECL int tt__wcsset_s(WCHAR *s, size_t size, WCHAR c) { return strnset_s<D, WCHAR>(s, size, c, (size_t)-1); }
-static CDECL ULONG tt__lrotl(ULONG v, int s) { s &= 31; return (v << s) | (v >> ((32 - s) & 31)); }
-static CDECL ULONG tt__lrotr(ULONG v, int s) { s &= 31; return (v >> s) | (v << ((32 - s) & 31)); }
-static CDECL uint64_t tt__rotr64(uint64_t v, int s) { s &= 63; return (v >> s) | (v << ((64 - s) & 63)); }
+static CDECL ULONG tt__lrotl(ULONG v, int s) { TT_LEAF(); s &= 31; return (v << s) | (v >> ((32 - s) & 31)); }
+static CDECL ULONG tt__lrotr(ULONG v, int s) { TT_LEAF(); s &= 31; return (v >> s) | (v << ((32 - s) & 31)); }
+static CDECL uint64_t tt__rotr64(uint64_t v, int s) { TT_LEAF(); s &= 63; return (v >> s) | (v << ((64 - s) & 63)); }
 struct crt_complex { double x, y; };
 static CDECL double tt__cabs(crt_complex z) { X87LibmPrecision p; z = p.in(z); return p.out(hypot(z.x, z.y)); }
 /* Bessel functions: the C library's, EDOM for the second kind at x < 0 (and NaN) */
@@ -1692,12 +1741,12 @@ TT_SEH_PASS_API(void *, tt__lfind_s, (const void *k, const void *b, unsigned *nu
 }
 
 /* misc */
-static CDECL unsigned tt__rotl(unsigned v, int s) { s &= 31; return (v << s) | (v >> ((32 - s) & 31)); }
-static CDECL unsigned tt__rotr(unsigned v, int s) { s &= 31; return (v >> s) | (v << ((32 - s) & 31)); }
-static CDECL uint64_t tt__rotl64(uint64_t v, int s) { s &= 63; return (v << s) | (v >> ((64 - s) & 63)); }
-static CDECL unsigned short tt__byteswap_ushort(unsigned short v) { return __builtin_bswap16(v); }
-static CDECL ULONG tt__byteswap_ulong(ULONG v) { return __builtin_bswap32(v); }
-static CDECL uint64_t tt__byteswap_uint64(uint64_t v) { return __builtin_bswap64(v); }
+static CDECL unsigned tt__rotl(unsigned v, int s) { TT_LEAF(); s &= 31; return (v << s) | (v >> ((32 - s) & 31)); }
+static CDECL unsigned tt__rotr(unsigned v, int s) { TT_LEAF(); s &= 31; return (v >> s) | (v << ((32 - s) & 31)); }
+static CDECL uint64_t tt__rotl64(uint64_t v, int s) { TT_LEAF(); s &= 63; return (v << s) | (v >> ((64 - s) & 63)); }
+static CDECL unsigned short tt__byteswap_ushort(unsigned short v) { TT_LEAF(); return __builtin_bswap16(v); }
+static CDECL ULONG tt__byteswap_ulong(ULONG v) { TT_LEAF(); return __builtin_bswap32(v); }
+static CDECL uint64_t tt__byteswap_uint64(uint64_t v) { TT_LEAF(); return __builtin_bswap64(v); }
 static CDECL __attribute__((no_stack_protector)) int tt__getpid(void) { return (int)tt_win_id(tt_self_pid()); }   /* the Windows PID (GetCurrentProcessId), not the host's */
 CDECL unsigned tt_crt::tt__getdrive(void)
 {
@@ -1737,7 +1786,7 @@ static CDECL __attribute__((no_stack_protector)) void tt__ZdlPv(void *p) { tt_he
 
 /* data exports */
 static int crt_argc_data;
-static CDECL int *tt___p__dummy(void) { return &crt_argc_data; }
+static CDECL int *tt___p__dummy(void) { TT_LEAF(); return &crt_argc_data; }
 
 TT_EXPORTS("msvcrt", crt, TT_X(_set_new_handler), TT_X(_query_new_handler),
 #ifdef __x86_64__
@@ -1889,10 +1938,10 @@ static CDECL int tt__fstat64i32(int fd, ms_stat64i32 *m)
     return 0;
 }
 /* timezone data (above, with _tzset): _timezone is seconds west of UTC, _tzname the standard/daylight names */
-static CDECL int32_t *tt___p__timezone(void) { return &crt_timezone; }
-static CDECL int32_t *tt___p__daylight(void) { return &crt_daylight; }
-static CDECL int32_t *tt___p__dstbias(void) { return &crt_dstbias; }
-static CDECL char **tt___p__tzname(void) { return crt_tzname; }
+static CDECL int32_t *tt___p__timezone(void) { TT_LEAF(); return &crt_timezone; }
+static CDECL int32_t *tt___p__daylight(void) { TT_LEAF(); return &crt_daylight; }
+static CDECL int32_t *tt___p__dstbias(void) { TT_LEAF(); return &crt_dstbias; }
+static CDECL char **tt___p__tzname(void) { TT_LEAF(); return crt_tzname; }
 
 TT_EXPORTS("ucrtbase", crt_args_ucrt, { "__p___argc", (void *)tt_ucrt___p___argc }, { "__p___argv", (void *)tt_ucrt___p___argv },
     { "__p___wargv", (void *)tt_ucrt___p___wargv })
@@ -2091,8 +2140,8 @@ template <crt_dll D> static CDECL WCHAR *tt__wfullpath(WCHAR *buf, const WCHAR *
 extern void crt_lconv_init_unsigned(void);
 static CDECL int tt___lconv_init(void) { crt_lconv_init_unsigned(); return 0; }
 static CDECL int tt___initialize_lconv_for_unsigned_char(void) { crt_lconv_init_unsigned(); return 0; }
-static CDECL void tt__lock_locales(void) {}
-static CDECL void tt__unlock_locales(void) {}
+static CDECL void tt__lock_locales(void) { TT_LEAF(); }
+static CDECL void tt__unlock_locales(void) { TT_LEAF(); }
 /* sys_errlist: the CRT's messages, which follow the C library errno values. _sys_nerr is 43: the trailing "Unknown
  * error" slot is not counted (review 221 nit: 44) */
 static const int CRT_NERR = 43;
@@ -2130,8 +2179,8 @@ const char *tt_crt::crt_strerror(int e, bool ucrt)
     const char *m = crt_sys_errlist[e];
     return m ? m : unknown;
 }
-static CDECL int *tt___sys_nerr(void) { return &crt_sys_nerr; }
-static CDECL char **tt___sys_errlist(void) { return crt_sys_errlist; }
+static CDECL int *tt___sys_nerr(void) { TT_LEAF(); return &crt_sys_nerr; }
+static CDECL char **tt___sys_errlist(void) { TT_LEAF(); return crt_sys_errlist; }
 /* lpCmdLine as WinMain receives it: the command line after the program name */
 template <class C> static C *after_program(C *s)
 {
@@ -2141,13 +2190,19 @@ template <class C> static C *after_program(C *s)
     while (*s == ' ' || *s == '\t') s++;
     return s;
 }
-static CDECL WCHAR *tt__get_wide_winmain_command_line(void) { return after_program(tt_cmdline_w); }
+static CDECL WCHAR *tt__get_wide_winmain_command_line(void) { TT_LEAF(); return after_program(tt_cmdline_w); }
 static CDECL char *tt__get_narrow_winmain_command_line(void) { extern char *tt_cmdline_acp(void); return after_program(tt_cmdline_acp()); }
 /* FLT_ROUNDS: 0 toward zero, 1 nearest, 2 up, 3 down (read MXCSR directly so _controlfp/fesetround match) */
-static CDECL int tt___fpe_flt_rounds(void)
+static CDECL TT_NOSP int tt___fpe_flt_rounds(void)
 {
+    TT_LEAF();
+#ifdef __x86_64__
+    uint64_t mx;
+    __asm__ __volatile__("subq $8, %%rsp\n\tstmxcsr (%%rsp)\n\tmovl (%%rsp), %k0\n\taddq $8, %%rsp" : "=r"(mx) : : "memory");
+#else
     unsigned mx = 0;
     __asm__ __volatile__("stmxcsr %0" : "=m"(mx));
+#endif
     switch ((mx >> 13) & 3u) { case 3: return 0; case 2: return 2; case 1: return 3; default: return 1; }
 }
 /* the UCRT's abort fast-fails (crt_abort); msvcrt.dll's ends with 3 */
@@ -2199,10 +2254,10 @@ TT_EXPORTS("msvcrt", crt_find,
     TT_X(__fpe_flt_rounds))
 
 /* ---- UCRT accessors for the timezone globals (the UCRT exports functions, not data) ---- */
-static CDECL int32_t *tt___timezone(void) { return &crt_timezone; }
-static CDECL int32_t *tt___daylight(void) { return &crt_daylight; }
-static CDECL int32_t *tt___dstbias(void) { return &crt_dstbias; }
-static CDECL char **tt___tzname(void) { return crt_tzname; }
+static CDECL int32_t *tt___timezone(void) { TT_LEAF(); return &crt_timezone; }
+static CDECL int32_t *tt___daylight(void) { TT_LEAF(); return &crt_daylight; }
+static CDECL int32_t *tt___dstbias(void) { TT_LEAF(); return &crt_dstbias; }
+static CDECL char **tt___tzname(void) { TT_LEAF(); return crt_tzname; }
 template <crt_dll D> static CDECL int tt__get_timezone(int32_t *v) { if (!v) return crt_refuse<D>(); *v = crt_timezone; return 0; }
 template <crt_dll D> static CDECL int tt__get_daylight(int32_t *v) { if (!v) return crt_refuse<D>(); *v = crt_daylight; return 0; }
 template <crt_dll D> static CDECL int tt__get_dstbias(int32_t *v) { if (!v) return crt_refuse<D>(); *v = crt_dstbias; return 0; }
@@ -2222,8 +2277,8 @@ template <crt_dll D> static CDECL int tt__get_tzname(size_t *ret, char *buf, siz
 /* per-thread invalid parameter handlers (the handler is never called: Titania's CRT reports errors through errno) */
 static thread_local void *crt_tl_ip_handler;
 extern "C" void *tt_crt_tl_ip_handler(void) { return crt_tl_ip_handler; }
-static CDECL void *tt__set_thread_local_invalid_parameter_handler(void *h) { void *o = crt_tl_ip_handler; crt_tl_ip_handler = h; return o; }
-static CDECL void *tt__get_thread_local_invalid_parameter_handler(void) { return crt_tl_ip_handler; }
+static CDECL void *tt__set_thread_local_invalid_parameter_handler(void *h) { TT_LEAF(); void *o = crt_tl_ip_handler; crt_tl_ip_handler = h; return o; }
+static CDECL void *tt__get_thread_local_invalid_parameter_handler(void) { TT_LEAF(); return crt_tl_ip_handler; }
 TT_EXPORTS("ucrtbase", ucrt_tzname, TT_UCRT(_get_tzname), TT_UCRT(_get_timezone), TT_UCRT(_get_daylight), TT_UCRT(_get_dstbias),
     TT_O(_get_tzname), TT_O(_get_timezone), TT_O(_get_daylight), TT_O(_get_dstbias))
 TT_EXPORTS("msvcrt", crt_tz_ucrt,

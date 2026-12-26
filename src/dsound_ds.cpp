@@ -443,13 +443,32 @@ HRESULT enumerate(int flow, DSENUMCALLBACKW cb, void *ctx)
         return DS_OK_;
     }
     struct Dev { GUID guid; WCHAR *name, *id; };
-    auto *list = new (std::nothrow) std::vector<Dev>();
-    if (!list) { c->Release(); en->Release(); return DSERR_OUTOFMEMORY; }
-    auto free_list = [](void *p) {
-        auto *v = (std::vector<Dev> *)p;
-        for (Dev &e : *v) { tt_CoTaskMemFree(e.name); tt_CoTaskMemFree(e.id); }
-        delete v;
+    struct EnumState {
+        std::vector<Dev> list;
+        GUID *g_guid = nullptr;
+        WCHAR *g_primary = nullptr;
+        WCHAR *g_empty = nullptr;
+        ~EnumState() {
+            for (Dev &e : list) { tt_CoTaskMemFree(e.name); tt_CoTaskMemFree(e.id); }
+            tt_heap_free(g_guid);
+            tt_heap_free(g_primary);
+            tt_heap_free(g_empty);
+        }
     };
+    auto *st = new (std::nothrow) EnumState();
+    if (!st) { c->Release(); en->Release(); return DSERR_OUTOFMEMORY; }
+    auto free_state = [](void *p) { delete (EnumState *)p; };
+    const WCHAR *primary_src = flow ? (const WCHAR *)u"Primary Sound Capture Driver" : (const WCHAR *)u"Primary Sound Driver";
+    size_t primary_len = 0;
+    while (primary_src[primary_len]) primary_len++;
+    st->g_guid = (GUID *)tt_heap_alloc(sizeof(GUID), true);
+    st->g_primary = (WCHAR *)tt_heap_alloc((primary_len + 1) * sizeof(WCHAR), false);
+    st->g_empty = (WCHAR *)tt_heap_alloc(sizeof(WCHAR), true);
+    if (!st->g_guid || !st->g_primary || !st->g_empty) {
+        delete st; c->Release(); en->Release();
+        return DSERR_OUTOFMEMORY;
+    }
+    memcpy(st->g_primary, primary_src, (primary_len + 1) * sizeof(WCHAR));
     IMMDevice_ *def = nullptr;
     GUID defguid = {};
     bool have_def = en->GetDefaultAudioEndpoint(flow, 1 /* eMultimedia */, &def) == S_OK && endpoint_guid(def, &defguid, nullptr);
@@ -458,44 +477,53 @@ HRESULT enumerate(int flow, DSENUMCALLBACKW cb, void *ctx)
         Dev e = {};
         if (c->Item(i, &d) != S_OK) continue;
         if (endpoint_guid(d, &e.guid, &e.name) && d->GetId(&e.id) == S_OK) {
-            if (have_def && e.guid == defguid) list->insert(list->begin(), e);   /* the default device comes first */
-            else list->push_back(e);
+            if (have_def && e.guid == defguid) st->list.insert(st->list.begin(), e);   /* the default device comes first */
+            else st->list.push_back(e);
         } else tt_CoTaskMemFree(e.name);
         d->Release();
     }
     if (def) def->Release();
     c->Release();
     en->Release();
-    tt::UnwindUndo undo(list, free_list);
-    const WCHAR *primary_w = (const WCHAR *)u"Primary Sound Driver", *capture_w = (const WCHAR *)u"Primary Sound Capture Driver", *empty = (const WCHAR *)u"";
+    tt::UnwindUndo undo(st, free_state);
     bool is_internal = (cb == enum_a);
     BOOL go;
-    if (is_internal) go = cb(nullptr, flow ? capture_w : primary_w, empty, ctx);
-    else { tt::AppCall app; go = cb(nullptr, flow ? capture_w : primary_w, empty, ctx); }
-    for (size_t i = 0; go && i < list->size(); i++) {
-        Dev &e = (*list)[i];
-        if (is_internal) go = cb(&e.guid, e.name ? e.name : empty, e.id, ctx);
-        else { tt::AppCall app; go = cb(&e.guid, e.name ? e.name : empty, e.id, ctx); }
+    if (is_internal) go = cb(nullptr, st->g_primary, st->g_empty, ctx);
+    else { tt::AppCall app; go = cb(nullptr, st->g_primary, st->g_empty, ctx); }
+    for (size_t i = 0; go && i < st->list.size(); i++) {
+        Dev &e = st->list[i];
+        *st->g_guid = e.guid;
+        if (is_internal) go = cb(st->g_guid, e.name ? e.name : st->g_empty, e.id ? e.id : st->g_empty, ctx);
+        else { tt::AppCall app; go = cb(st->g_guid, e.name ? e.name : st->g_empty, e.id ? e.id : st->g_empty, ctx); }
     }
     undo.end();
-    free_list(list);
+    free_state(st);
     return DS_OK_;
 }
 
 BOOL WINAPI enum_a(GUID *guid, const WCHAR *desc, const WCHAR *module, void *ctx)
 {
     EnumA *e = (EnumA *)ctx;
-    char d[512] = {}, m[512] = {};
+    char *d = (char *)tt_heap_alloc(512, true);
+    char *m = (char *)tt_heap_alloc(512, true);
+    if (!d || !m) { tt_heap_free(d); tt_heap_free(m); return FALSE; }
+    tt::UnwindUndo du(d, tt_heap_free);
+    tt::UnwindUndo mu(m, tt_heap_free);
     if (desc) {
-        int n = k32().WideCharToMultiByte(0 /* CP_ACP */, 0, desc, -1, d, (int)sizeof(d) - 1, nullptr, nullptr);
-        if (n <= 0) d[sizeof(d) - 1] = 0;
+        int n = k32().WideCharToMultiByte(0 /* CP_ACP */, 0, desc, -1, d, 511, nullptr, nullptr);
+        if (n <= 0) d[511] = 0;
     }
     if (module) {
-        int n = k32().WideCharToMultiByte(0 /* CP_ACP */, 0, module, -1, m, (int)sizeof(m) - 1, nullptr, nullptr);
-        if (n <= 0) m[sizeof(m) - 1] = 0;
+        int n = k32().WideCharToMultiByte(0 /* CP_ACP */, 0, module, -1, m, 511, nullptr, nullptr);
+        if (n <= 0) m[511] = 0;
     }
-    tt::AppCall app;
-    return e->cb(guid, d, m, e->ctx);
+    BOOL go;
+    { tt::AppCall app; go = e->cb(guid, d, m, e->ctx); }
+    mu.end();
+    du.end();
+    tt_heap_free(m);
+    tt_heap_free(d);
+    return go;
 }
 
 } // namespace tt_ds
