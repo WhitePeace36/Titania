@@ -25,6 +25,7 @@
 #include <wctype.h>
 #include <algorithm>
 #include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -401,7 +402,8 @@ static HANDLE hsz_intern_locked(DWORD inst_id, const std::u16string &text, bool 
         if (strings_by_handle.find(cand) == strings_by_handle.end()) { hval = cand; break; }
     }
     if (!hval) return nullptr;
-    auto entry = std::make_unique<DdeString>();
+    std::unique_ptr<DdeString> entry(new (std::nothrow) DdeString());
+    if (!entry) return nullptr;
     entry->handle = (HANDLE)hval;
     entry->text = text;
     entry->lower = low;
@@ -430,7 +432,8 @@ static HANDLE data_alloc_locked(DWORD inst_id, const void *src, size_t cb, size_
         if (data_handles.find(cand) == data_handles.end()) { hval = cand; break; }
     }
     if (!hval) return nullptr;
-    auto d = std::make_unique<DdeData>();
+    std::unique_ptr<DdeData> d(new (std::nothrow) DdeData());
+    if (!d) return nullptr;
     d->handle = (HANDLE)hval;
     d->owner_inst = inst_id;
     d->fmt = fmt;
@@ -714,7 +717,13 @@ static HANDLE establish_single_conv(DWORD client_inst_id, DWORD server_inst_id, 
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
-    auto c_cli = std::make_unique<DdeConv>();
+    std::unique_ptr<DdeConv> c_cli(new (std::nothrow) DdeConv());
+    if (!c_cli) {
+        hsz_release_internal_ref_locked(hszService);
+        hsz_release_internal_ref_locked(hszTopic);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
     c_cli->handle = hCli;
     convs[(uintptr_t)hCli] = std::move(c_cli);
     hSrv = alloc_conv_handle_locked();
@@ -725,7 +734,14 @@ static HANDLE establish_single_conv(DWORD client_inst_id, DWORD server_inst_id, 
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
-    auto c_srv = std::make_unique<DdeConv>();
+    std::unique_ptr<DdeConv> c_srv(new (std::nothrow) DdeConv());
+    if (!c_srv) {
+        convs.erase((uintptr_t)hCli);
+        hsz_release_internal_ref_locked(hszService);
+        hsz_release_internal_ref_locked(hszTopic);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
     c_srv->handle = hSrv;
 
     DdeConv *pc = convs[(uintptr_t)hCli].get();
@@ -1013,23 +1029,25 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
                 HANDLE hConv = nullptr;
                 pthread_mutex_lock(&dde_lock);
                 if (find_inst_locked(inst_id)) {
-                    hConv = alloc_conv_handle_locked();
-                    auto c = std::make_unique<DdeConv>();
-                    c->handle = hConv;
-                    c->inst_id = inst_id;
-                    c->is_client = false;
-                    c->hsz_svc_partner = hszSvc;
-                    c->hsz_service_req = hszSvc;
-                    c->hsz_topic = hszTop;
-                    c->status = ST_CONNECTED_;
-                    c->convst = XST_CONNECTED_;
-                    c->ctx = cc;
-                    c->raw_client = cli;
-                    c->raw_server = h;
-                    hsz_add_internal_ref_locked(hszSvc);
-                    hsz_add_internal_ref_locked(hszSvc);
-                    hsz_add_internal_ref_locked(hszTop);
-                    convs[(uintptr_t)hConv] = std::move(c);
+                    std::unique_ptr<DdeConv> c(new (std::nothrow) DdeConv());
+                    if (c) hConv = alloc_conv_handle_locked();
+                    if (c && hConv) {
+                        c->handle = hConv;
+                        c->inst_id = inst_id;
+                        c->is_client = false;
+                        c->hsz_svc_partner = hszSvc;
+                        c->hsz_service_req = hszSvc;
+                        c->hsz_topic = hszTop;
+                        c->status = ST_CONNECTED_;
+                        c->convst = XST_CONNECTED_;
+                        c->ctx = cc;
+                        c->raw_client = cli;
+                        c->raw_server = h;
+                        hsz_add_internal_ref_locked(hszSvc);
+                        hsz_add_internal_ref_locked(hszSvc);
+                        hsz_add_internal_ref_locked(hszTop);
+                        convs[(uintptr_t)hConv] = std::move(c);
+                    }
                 }
                 pthread_mutex_unlock(&dde_lock);
                 if (hConv) {
@@ -1425,7 +1443,12 @@ static HANDLE establish_raw_conv(DWORD client_inst_id, HANDLE hszService, HANDLE
         dw(cli);
         return nullptr;
     }
-    auto c = std::make_unique<DdeConv>();
+    std::unique_ptr<DdeConv> c(new (std::nothrow) DdeConv());
+    if (!c) {
+        pthread_mutex_unlock(&dde_lock);
+        dw(cli);
+        return nullptr;
+    }
     c->handle = hCli;
     c->inst_id = client_inst_id;
     c->is_client = true;
@@ -1674,7 +1697,11 @@ static UINT dde_init_common(DWORD *pidInst, PFNCALLBACK_ pfnCallback, DWORD afCm
         return DMLERR_MEMORY_ERROR_;
     }
 
-    auto in = std::make_unique<DdeInstance>();
+    std::unique_ptr<DdeInstance> in(new (std::nothrow) DdeInstance());
+    if (!in) {
+        pthread_mutex_unlock(&dde_lock);
+        return DMLERR_MEMORY_ERROR_;
+    }
     in->id = id;
     in->cb = pfnCallback;
     in->af_cmd = afCmd;
@@ -2529,9 +2556,9 @@ static WINAPI HANDLE tt_DdeConnectList(DWORD idInst, HANDLE hszService, HANDLE h
     HANDLE list_h = hConvList;
     if (!list_h) {
         pthread_mutex_lock(&dde_lock);
-        list_h = alloc_list_handle_locked();
-        if (list_h) {
-            auto cl = std::make_unique<DdeConvList>();
+        std::unique_ptr<DdeConvList> cl(new (std::nothrow) DdeConvList());
+        if (cl) list_h = alloc_list_handle_locked();
+        if (cl && list_h) {
             cl->handle = list_h;
             cl->inst_id = idInst;
             conv_lists[(uintptr_t)list_h] = std::move(cl);

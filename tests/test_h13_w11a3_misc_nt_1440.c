@@ -300,19 +300,25 @@ static void test_memstream_unwind(HMODULE ntdll)
 
 /* ================================================================== H13T-17: PropSet & RXact */
 
+#ifdef __x86_64__
+#define PMA_CALL WINAPI
+#else
+#define PMA_CALL __attribute__((thiscall))
+#endif
+
 struct my_pma;
 struct my_pma_vtbl {
-    void *(WINAPI *Allocate)(struct my_pma *, ULONG);
-    void  (WINAPI *Free)(struct my_pma *, void *);
+    void *(PMA_CALL *Allocate)(struct my_pma *, ULONG);
+    void  (PMA_CALL *Free)(struct my_pma *, void *);
 };
 struct my_pma { const struct my_pma_vtbl *lpVtbl; };
 
-static void *WINAPI ro_alloc(struct my_pma *self, ULONG cb)
+static void *PMA_CALL ro_alloc(struct my_pma *self, ULONG cb)
 {
     (void)self; (void)cb;
     return g_ro;
 }
-static void WINAPI ro_free(struct my_pma *self, void *p) { (void)self; (void)p; }
+static void PMA_CALL ro_free(struct my_pma *self, void *p) { (void)self; (void)p; }
 static const struct my_pma_vtbl g_ro_pma_vtbl = { ro_alloc, ro_free };
 
 struct my_propvariant {

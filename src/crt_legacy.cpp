@@ -18,6 +18,7 @@ extern void tt_rt_throw(int what, const char *msg);   /* src/msvcrt_cxx.cpp */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "util/code_ptr.h"
 #include "util/measured_copy.h"
 #include "util/unwind_undo.h"
 
@@ -1294,8 +1295,12 @@ static CDECL sec_err_handler_t tt__set_security_error_handler(sec_err_handler_t 
 static CDECL void __attribute__((noreturn)) tt___security_error_handler(int code, void *data)
 {
     sec_err_handler_t fn = __atomic_load_n(&crt_sec_err_handler, __ATOMIC_ACQUIRE);
-    if (fn) fn(code, data);
-    else tt_log("CRT security error handler invoked (code=%d, data=%p)\n", code, data);
+    if (fn && tt_code_callable((const void *)fn)) {
+        tt::AppCall app;
+        fn(code, data);
+    } else {
+        tt_log("CRT security error handler invoked (code=%d, data=%p)\n", code, data);
+    }
     auto exit_fn = msvcrt_fn<void (CDECL *)(int)>("_exit");
     if (exit_fn) exit_fn(3);
     tt_exit_process(3);

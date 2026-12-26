@@ -1557,7 +1557,22 @@ static WINAPI NTSTATUS tt_RtlLoadString(HMODULE mod, ULONG id, const WCHAR *lang
                                         const WCHAR **str_out, USHORT *len_out, WCHAR *buf, ULONG *buf_len)
 {
     (void)lang; (void)flags;
+    NTSTATUS pst = 0;
     if (!mod || !str_out) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(str_out, sizeof(*str_out), &pst)) return pst;
+    if (len_out && !tt_probe_write_range(len_out, sizeof(*len_out), &pst)) return pst;
+    ULONG cap = 0;
+    if (buf_len) {
+        if (!tt_probe_read_val(buf_len, &cap, &pst) || !tt_probe_write_range(buf_len, sizeof(*buf_len), &pst))
+            return pst;
+    }
+    if (buf) {
+        if (!buf_len) return ST_INVALID_PARAMETER;
+        size_t buf_bytes = 0;
+        if (cap > 0 && (__builtin_mul_overflow((size_t)cap, sizeof(WCHAR), &buf_bytes) ||
+                        !tt_probe_write_range(buf, buf_bytes, &pst)))
+            return pst ? pst : ST_INVALID_PARAMETER;
+    }
     *str_out = nullptr;
     if (len_out) *len_out = 0;
     static void *find_s_, *acc_s_;
@@ -1573,7 +1588,7 @@ static WINAPI NTSTATUS tt_RtlLoadString(HMODULE mod, ULONG id, const WCHAR *lang
     NTSTATUS st = pFind(mod, sc->path, 3, &sc->entry);
     if (st) return st;
     st = pAcc(mod, sc->entry, &sc->data, &sc->size);
-    if (st || !sc->data) return st ? st : ST_NOT_FOUND_N;
+    if (st || !sc->data || sc->size < 2 || !tt_mem_readable(sc->data, sc->size)) return st ? st : ST_NOT_FOUND_N;
     const WCHAR *p = (const WCHAR *)sc->data;
     const WCHAR *end = p + (sc->size / 2);
     ULONG idx = id & 15u;
@@ -1585,9 +1600,17 @@ static WINAPI NTSTATUS tt_RtlLoadString(HMODULE mod, ULONG id, const WCHAR *lang
             *str_out = p;
             if (len_out) *len_out = slen;
             if (buf && buf_len) {
-                ULONG copy = (*buf_len > 0 && slen < *buf_len) ? slen : (*buf_len ? *buf_len - 1 : 0);
-                if (copy) memcpy(buf, p, copy * 2);
-                if (*buf_len) buf[copy] = 0;
+                if (cap < (ULONG)slen + 1u) {
+                    if (cap > 0) {
+                        ULONG copy = cap - 1u;
+                        if (copy) memcpy(buf, p, (size_t)copy * sizeof(WCHAR));
+                        buf[copy] = 0;
+                    }
+                    *buf_len = (ULONG)slen + 1u;
+                    return ST_BUFFER_TOO_SMALL;
+                }
+                if (slen) memcpy(buf, p, (size_t)slen * sizeof(WCHAR));
+                buf[slen] = 0;
                 *buf_len = slen;
             }
             return ST_SUCCESS;

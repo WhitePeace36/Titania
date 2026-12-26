@@ -2195,21 +2195,33 @@ static std::unordered_map<DWORD, NLS_LOCALE_DESC_ *> g_nls_descs;
 
 static const NLS_LOCALE_DESC_ *get_nls_desc(DWORD lcid)
 {
-    tt::ScopedLock lk(g_nls_desc_lock);
-    auto it = g_nls_descs.find(lcid);
-    if (it != g_nls_descs.end()) return it->second;
-    auto *d = new (std::nothrow) NLS_LOCALE_DESC_{ NLS_DESC_MAGIC, lcid };
+    {
+        tt::ScopedLock lk(g_nls_desc_lock);
+        auto it = g_nls_descs.find(lcid);
+        if (it != g_nls_descs.end()) return it->second;
+    }
+    auto *d = (NLS_LOCALE_DESC_ *)tt_heap_alloc(sizeof(NLS_LOCALE_DESC_), false);
     if (!d) return nullptr;
-    g_nls_descs[lcid] = d;
-    return d;
+    d->magic = NLS_DESC_MAGIC;
+    d->lcid = lcid;
+    NLS_LOCALE_DESC_ *res = nullptr;
+    {
+        tt::ScopedLock lk(g_nls_desc_lock);
+        auto it = g_nls_descs.find(lcid);
+        if (it != g_nls_descs.end()) res = it->second;
+        else { g_nls_descs[lcid] = d; res = d; }
+    }
+    if (res != d) tt_heap_free(d);
+    return res;
 }
 
 static DWORD resolve_lcid_from_desc(const void *p)
 {
-    if (!p || !tt_probe_read(p, sizeof(NLS_LOCALE_DESC_))) return 0;
-    const auto *d = (const NLS_LOCALE_DESC_ *)p;
+    NTSTATUS pst = 0;
+    NLS_LOCALE_DESC_ d{};
+    if (!p || !tt_probe_read_val((const NLS_LOCALE_DESC_ *)p, &d, &pst)) return 0;
     /* L4: return 0 on wrong magic instead of permissive 0x0409 fallback. */
-    return (d->magic == NLS_DESC_MAGIC) ? d->lcid : 0;
+    return (d.magic == NLS_DESC_MAGIC) ? d.lcid : 0;
 }
 
 static WINAPI const void *tt_NlsValidateLocale(DWORD *lcid, ULONG flags)
@@ -2471,7 +2483,9 @@ struct FILEMUIINFO_ {
 
 static WINAPI BOOL tt_GetFileMUIInfo(DWORD flags, const WCHAR *path, FILEMUIINFO_ *info, DWORD *size)
 {
-    if (!path || !size || !tt_probe_write(size, sizeof(*size))) {
+    NTSTATUS pst = 0;
+    DWORD in_size = 0;
+    if (!path || !size || !tt_probe_write(size, sizeof(*size)) || !tt_probe_read_val(size, &in_size, &pst)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -2482,25 +2496,25 @@ static WINAPI BOOL tt_GetFileMUIInfo(DWORD flags, const WCHAR *path, FILEMUIINFO
         tt_set_last_error(perr ? perr : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (*size && !info) {
+    if (in_size && !info) {
         *size = 0;
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (info && *size < sizeof(*info)) {
+    if (info && in_size < sizeof(*info)) {
         *size = sizeof(*info);
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
     DWORD saved_size = 0, saved_ver = 0;
     if (info) {
-        if (!tt_probe_write(info, *size)) {
+        if (!tt_probe_write(info, in_size)) {
             tt_set_last_error(ERROR_NOACCESS);
             return FALSE;
         }
-        saved_size = info->dwSize;
-        saved_ver = info->dwVersion;
-        if (saved_size != *size || saved_ver != 0x001u /* MUI_FILEINFO_VERSION */) {
+        if (!tt_probe_read_val(&info->dwSize, &saved_size, &pst) ||
+            !tt_probe_read_val(&info->dwVersion, &saved_ver, &pst) ||
+            saved_size != in_size || saved_ver != 0x001u /* MUI_FILEINFO_VERSION */) {
             *size = 0;
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
@@ -2636,7 +2650,7 @@ static WINAPI BOOL tt_GetFileMUIInfo(DWORD flags, const WCHAR *path, FILEMUIINFO
     }
 
     DWORD need = std::max<DWORD>((DWORD)sizeof(FILEMUIINFO_), HDR_BASE + (DWORD)tail.size());
-    if (!info || *size < need) {
+    if (!info || saved_size < need) {
         *size = need;
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;

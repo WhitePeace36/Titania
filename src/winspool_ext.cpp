@@ -3254,26 +3254,25 @@ static WINAPI void tt_PrintUIEntryW(HWND hwnd, HINSTANCE hinst, LPCWSTR cmdline,
         typedef BOOL (WINAPI *sdp_t)(LPCWSTR);
         auto fn = (sdp_t)tt_builtin_lookup("winspool.drv", "SetDefaultPrinterW");
         if (fn) fn(printer_name.c_str());
-    } else if (del_local) {
+    } else if (del_local || props) {
         typedef BOOL (WINAPI *op_t)(LPWSTR, HANDLE *, void *);
         typedef BOOL (WINAPI *cp_t)(HANDLE);
         auto op = (op_t)tt_builtin_lookup("winspool.drv", "OpenPrinterW");
         auto cp = (cp_t)tt_builtin_lookup("winspool.drv", "ClosePrinter");
-        HANDLE h = nullptr;
-        if (op && op(&printer_name[0], &h, nullptr) && h) {
-            tt_DeletePrinter(h);
-            if (cp) cp(h);
+        tt::GuestScratch<HANDLE> h_sc;
+        size_t nbytes = (printer_name.size() + 1) * sizeof(WCHAR);
+        WCHAR *name_g = (WCHAR *)tt_heap_alloc(nbytes, false);
+        if (op && h_sc && name_g) {
+            memcpy(name_g, printer_name.c_str(), nbytes);
+            *h_sc.get() = nullptr;
+            if (op(name_g, h_sc.get(), nullptr) && *h_sc.get()) {
+                HANDLE h = *h_sc.get();
+                if (del_local) tt_DeletePrinter(h);
+                else tt_PrinterProperties(hwnd, h);
+                if (cp) cp(h);
+            }
         }
-    } else if (props) {
-        typedef BOOL (WINAPI *op_t)(LPWSTR, HANDLE *, void *);
-        typedef BOOL (WINAPI *cp_t)(HANDLE);
-        auto op = (op_t)tt_builtin_lookup("winspool.drv", "OpenPrinterW");
-        auto cp = (cp_t)tt_builtin_lookup("winspool.drv", "ClosePrinter");
-        HANDLE h = nullptr;
-        if (op && op(&printer_name[0], &h, nullptr) && h) {
-            tt_PrinterProperties(hwnd, h);
-            if (cp) cp(h);
-        }
+        if (name_g) tt_heap_free(name_g);
     }
 }
 
@@ -4582,8 +4581,11 @@ static WINAPI BOOL pui_bFolderGetPrinter(HANDLE hfolder, LPCWSTR name, DWORD lvl
 {
     (void)hfolder;
     if (!name) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-    HANDLE hp = nullptr;
-    if (!spl_OpenPrinterW((LPWSTR)name, &hp, nullptr) || !hp) return FALSE;
+    tt::GuestScratch<HANDLE> hp_sc;
+    if (!hp_sc) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
+    *hp_sc.get() = nullptr;
+    if (!spl_OpenPrinterW((LPWSTR)name, hp_sc.get(), nullptr) || !*hp_sc.get()) return FALSE;
+    HANDLE hp = *hp_sc.get();
     BOOL ok = spl_GetPrinterW(hp, lvl, buf, cb, need);
     DWORD e = tt_get_last_error();
     spl_ClosePrinter(hp);
@@ -4629,9 +4631,22 @@ static WINAPI BOOL pui_bPrinterSetup(HWND hwnd, UINT action, UINT cch, LPWSTR na
             tt_set_last_error(ERR_INVALID_PARAM_);
             return FALSE;
         }
-        tt_wstr pname(name, nlen);
-        HANDLE hp = nullptr;
-        if (!spl_OpenPrinterW(&pname[0], &hp, nullptr) || !hp) return FALSE;
+        size_t nbytes = (nlen + 1) * sizeof(WCHAR);
+        WCHAR *name_g = (WCHAR *)tt_heap_alloc(nbytes, false);
+        tt::GuestScratch<HANDLE> hp_sc;
+        if (!name_g || !hp_sc) {
+            if (name_g) tt_heap_free(name_g);
+            tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+            return FALSE;
+        }
+        memcpy(name_g, name, nlen * sizeof(WCHAR));
+        name_g[nlen] = 0;
+        *hp_sc.get() = nullptr;
+        BOOL opened = spl_OpenPrinterW(name_g, hp_sc.get(), nullptr);
+        DWORD open_err = tt_get_last_error();
+        tt_heap_free(name_g);
+        if (!opened || !*hp_sc.get()) { tt_set_last_error(open_err); return FALSE; }
+        HANDLE hp = *hp_sc.get();
         BOOL ok = tt_DeletePrinter(hp);
         DWORD e = tt_get_last_error();
         spl_ClosePrinter(hp);
@@ -4691,9 +4706,12 @@ static WINAPI void tt_DeviceMode(HWND hwnd, HANDLE hmod, LPSTR dev, LPSTR port)
 {
     (void)hmod; (void)port;
     auto open = ws_drv_fn<BOOL (WINAPI *)(LPSTR, HANDLE *, void *)>("OpenPrinterA");
-    HANDLE hp = nullptr;
     if (!dev) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return; }   /* not the print server */
-    if (!open || !open(dev, &hp, nullptr) || !hp) return;
+    tt::GuestScratch<HANDLE> hp_sc;
+    if (!hp_sc) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return; }
+    *hp_sc.get() = nullptr;
+    if (!open || !open(dev, hp_sc.get(), nullptr) || !*hp_sc.get()) return;
+    HANDLE hp = *hp_sc.get();
     BOOL ok = tt_PrinterProperties(hwnd, hp);
     DWORD e = tt_get_last_error();
     spl_ClosePrinter(hp);

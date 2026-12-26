@@ -14,9 +14,11 @@
 #include "titania.h"
 #include "nt_internal.h"
 #include "etw_int.h"
+#include "util/code_ptr.h"
 #include "util/unwind_undo.h"
 #include "util/guest_copy.h"
 #include <memory>
+#include <new>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -454,13 +456,54 @@ struct TraceDbRef {
     TraceDbRef &operator=(const TraceDbRef &) = delete;
 };
 
-ULONG compute_trace_hash(RTL_TRACE_DATABASE_ *db, ULONG count, void **trace)
+bool compute_trace_hash_staged(RTL_TRACE_DATABASE_ *db, ULONG count, void **local_trace,
+                               size_t trace_bytes, void *heap_p, ULONG *out_hash)
 {
-    if (db->HashFunction) {
-        tt::AppCall app;
-        return db->HashFunction(count, trace);
+    RTL_TRACE_HASH_FN hfn = db->HashFunction;
+    if (!hfn) {
+        *out_hash = default_trace_hash(count, local_trace);
+        return true;
     }
-    return default_trace_hash(count, trace);
+    if (!tt_code_callable((const void *)hfn)) return false;
+
+    if (count <= 64u) {
+        tt::GuestScratch<void *[64]> g_sc;
+        if (!g_sc) return false;
+        void **guest_trace = *g_sc.get();
+        memcpy(guest_trace, local_trace, trace_bytes);
+        tt::UnwindUndo db_guard(db, release_trace_db_undo, true);
+        tt::UnwindUndo heap_guard(heap_p, trace_free_undo, true);
+        tt::UnwindUndo guest_guard(g_sc.heap ? (void *)g_sc.get() : nullptr,
+                                   [](void *p) { if (p) tt_heap_free(p); }, false);
+        ULONG h;
+        {
+            tt::AppCall app;
+            h = hfn(count, guest_trace);
+        }
+        guest_guard.end();
+        heap_guard.end();
+        db_guard.end();
+        *out_hash = h;
+        return true;
+    }
+
+    void *guest_heap = tt_heap_alloc(trace_bytes, false);
+    if (!guest_heap) return false;
+    memcpy(guest_heap, local_trace, trace_bytes);
+    tt::UnwindUndo db_guard(db, release_trace_db_undo, true);
+    tt::UnwindUndo heap_guard(heap_p, trace_free_undo, true);
+    tt::UnwindUndo guest_guard(guest_heap, [](void *p) { if (p) tt_heap_free(p); }, false);
+    ULONG h;
+    {
+        tt::AppCall app;
+        h = hfn(count, (void **)guest_heap);
+    }
+    guest_guard.end();
+    heap_guard.end();
+    db_guard.end();
+    tt_heap_free(guest_heap);
+    *out_hash = h;
+    return true;
 }
 
 } // namespace
@@ -558,14 +601,9 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseAdd(RTL_TRACE_DATABASE_ *db, ULONG coun
         local_trace = (void **)heap_trace.p;
     }
     memcpy(local_trace, trace, trace_bytes);
-    ULONG h;
-    {
-        tt::UnwindUndo db_guard(db, release_trace_db_undo, true);
-        tt::UnwindUndo heap_guard(heap_trace.p, trace_free_undo, true);
-        h = compute_trace_hash(db, count, local_trace);
-        heap_guard.end();
-        db_guard.end();
-    }
+    ULONG h = 0;
+    if (!compute_trace_hash_staged(db, count, local_trace, trace_bytes, heap_trace.p, &h))
+        return FALSE;
 
     pthread_mutex_lock(&db->Lock);
     if (__atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic) {
@@ -632,14 +670,9 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseFind(RTL_TRACE_DATABASE_ *db, ULONG cou
         local_trace = (void **)heap_trace.p;
     }
     memcpy(local_trace, trace, trace_bytes);
-    ULONG h;
-    {
-        tt::UnwindUndo db_guard(db, release_trace_db_undo, true);
-        tt::UnwindUndo heap_guard(heap_trace.p, trace_free_undo, true);
-        h = compute_trace_hash(db, count, local_trace);
-        heap_guard.end();
-        db_guard.end();
-    }
+    ULONG h = 0;
+    if (!compute_trace_hash_staged(db, count, local_trace, trace_bytes, heap_trace.p, &h))
+        return FALSE;
 
     pthread_mutex_lock(&db->Lock);
     if (__atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic) {
@@ -854,7 +887,6 @@ struct EVENT_INSTANCE_INFO_T_ {
 static WINAPI ULONG tt_EtwCreateTraceInstanceId(HANDLE reg_h, void *inst_info)
 {
     if (!reg_h || !inst_info || !tt_mem_writable(inst_info, sizeof(EVENT_INSTANCE_INFO_T_))) {
-        tt_set_last_error(87);
         return 87;
     }
     pthread_mutex_lock(&g_etw_mu);
@@ -1015,6 +1047,7 @@ static WINAPI ULONG tt_EvtIntReportAuthzEventAndSourceAsync(ULONG64 handle, cons
 namespace {
 
 struct AlpcCompletionListObj {
+    LONG refs = 1;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     HANDLE port = nullptr;
     void *buffer = nullptr;
@@ -1025,11 +1058,41 @@ struct AlpcCompletionListObj {
     ULONG last_msg_id = 0;
     ULONG last_cb_id = 0;
     bool rundown = false;
+    void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this; }
     ~AlpcCompletionListObj() { pthread_mutex_destroy(&mu); }
 };
+struct AlpcClRef {
+    AlpcCompletionListObj *p = nullptr;
+    AlpcClRef() = default;
+    explicit AlpcClRef(AlpcCompletionListObj *raw) : p(raw) {}
+    AlpcClRef(const AlpcClRef &o) : p(o.p) { if (p) p->addref(); }
+    AlpcClRef(AlpcClRef &&o) noexcept : p(o.p) { o.p = nullptr; }
+    AlpcClRef &operator=(const AlpcClRef &o) {
+        if (this != &o) {
+            AlpcCompletionListObj *old = p;
+            p = o.p;
+            if (p) p->addref();
+            if (old) old->release();
+        }
+        return *this;
+    }
+    AlpcClRef &operator=(AlpcClRef &&o) noexcept {
+        if (this != &o) {
+            if (p) p->release();
+            p = o.p;
+            o.p = nullptr;
+        }
+        return *this;
+    }
+    ~AlpcClRef() { if (p) p->release(); }
+    AlpcCompletionListObj *operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+    bool operator==(const AlpcClRef &o) const { return p == o.p; }
+};
 pthread_mutex_t g_alpc_cl_mu = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<uintptr_t, std::shared_ptr<AlpcCompletionListObj>> g_alpc_cl_by_port;
-std::unordered_map<uintptr_t, std::shared_ptr<AlpcCompletionListObj>> g_alpc_cl_by_buf;
+std::unordered_map<uintptr_t, AlpcClRef> g_alpc_cl_by_port;
+std::unordered_map<uintptr_t, AlpcClRef> g_alpc_cl_by_buf;
 
 } // namespace
 
@@ -1042,13 +1105,15 @@ static WINAPI NTSTATUS tt_AlpcRegisterCompletionList(HANDLE port, void *buf, ULO
     if (!port) return ST_INVALID_HANDLE_;
     if (!buf || size < 64u) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(buf, size, &pst)) return pst;
-    auto cl = std::make_shared<AlpcCompletionListObj>();
+    auto *raw_cl = new (std::nothrow) AlpcCompletionListObj();
+    if (!raw_cl) return ST_NO_MEMORY;
+    AlpcClRef cl(raw_cl);
     cl->port = port;
     cl->buffer = buf;
     cl->size = size;
     cl->concurrency = concurrency;
     cl->attr_flags = attr_flags;
-    std::shared_ptr<AlpcCompletionListObj> old_port_cl, old_buf_cl;
+    AlpcClRef old_port_cl, old_buf_cl;
     pthread_mutex_lock(&g_alpc_cl_mu);
     auto pit = g_alpc_cl_by_port.find((uintptr_t)port);
     if (pit != g_alpc_cl_by_port.end()) {
@@ -1073,7 +1138,7 @@ static WINAPI NTSTATUS tt_AlpcRegisterCompletionList(HANDLE port, void *buf, ULO
 static WINAPI NTSTATUS tt_AlpcUnregisterCompletionList(HANDLE port)
 {
     if (!port) return ST_INVALID_HANDLE_;
-    std::shared_ptr<AlpcCompletionListObj> cl;
+    AlpcClRef cl;
     pthread_mutex_lock(&g_alpc_cl_mu);
     auto it = g_alpc_cl_by_port.find((uintptr_t)port);
     if (it != g_alpc_cl_by_port.end()) {
@@ -1090,7 +1155,7 @@ static WINAPI NTSTATUS tt_AlpcUnregisterCompletionList(HANDLE port)
 static WINAPI NTSTATUS tt_AlpcRundownCompletionList(HANDLE port)
 {
     if (!port) return ST_INVALID_HANDLE_;
-    std::shared_ptr<AlpcCompletionListObj> cl;
+    AlpcClRef cl;
     pthread_mutex_lock(&g_alpc_cl_mu);
     auto it = g_alpc_cl_by_port.find((uintptr_t)port);
     if (it != g_alpc_cl_by_port.end()) cl = it->second;
@@ -1105,7 +1170,7 @@ static WINAPI NTSTATUS tt_AlpcRundownCompletionList(HANDLE port)
 static WINAPI NTSTATUS tt_AlpcAdjustCompletionListConcurrencyCount(HANDLE port, ULONG count)
 {
     if (!port) return ST_INVALID_HANDLE_;
-    std::shared_ptr<AlpcCompletionListObj> cl;
+    AlpcClRef cl;
     pthread_mutex_lock(&g_alpc_cl_mu);
     auto it = g_alpc_cl_by_port.find((uintptr_t)port);
     if (it != g_alpc_cl_by_port.end()) cl = it->second;
@@ -1120,7 +1185,7 @@ static WINAPI NTSTATUS tt_AlpcAdjustCompletionListConcurrencyCount(HANDLE port, 
 static WINAPI NTSTATUS tt_AlpcRegisterCompletionListWorkerThread(void *cl_buf)
 {
     if (!cl_buf) return ST_INVALID_PARAMETER;
-    std::shared_ptr<AlpcCompletionListObj> cl;
+    AlpcClRef cl;
     pthread_mutex_lock(&g_alpc_cl_mu);
     auto it = g_alpc_cl_by_buf.find((uintptr_t)cl_buf);
     if (it != g_alpc_cl_by_buf.end()) cl = it->second;
@@ -1136,7 +1201,7 @@ static WINAPI NTSTATUS tt_AlpcRegisterCompletionListWorkerThread(void *cl_buf)
 static WINAPI NTSTATUS tt_AlpcUnregisterCompletionListWorkerThread(void *cl_buf)
 {
     if (!cl_buf) return ST_INVALID_PARAMETER;
-    std::shared_ptr<AlpcCompletionListObj> cl;
+    AlpcClRef cl;
     pthread_mutex_lock(&g_alpc_cl_mu);
     auto it = g_alpc_cl_by_buf.find((uintptr_t)cl_buf);
     if (it != g_alpc_cl_by_buf.end()) cl = it->second;
@@ -1157,7 +1222,7 @@ static WINAPI BOOLEAN tt_AlpcGetCompletionListLastMessageInformation(void *cl_bu
     if (last_msg) *last_msg = 0;
     if (last_cb) *last_cb = 0;
     if (!cl_buf) return FALSE;
-    std::shared_ptr<AlpcCompletionListObj> cl;
+    AlpcClRef cl;
     pthread_mutex_lock(&g_alpc_cl_mu);
     auto it = g_alpc_cl_by_buf.find((uintptr_t)cl_buf);
     if (it != g_alpc_cl_by_buf.end()) cl = it->second;
@@ -1210,7 +1275,7 @@ struct TpExtObj {
 };
 pthread_mutex_t g_tp_ext_mu = PTHREAD_MUTEX_INITIALIZER;
 uintptr_t g_tp_ext_next_id = 0x7A000002u;
-std::unordered_map<uintptr_t, std::shared_ptr<TpExtObj>> g_tp_ext_map;
+std::unordered_map<uintptr_t, std::unique_ptr<TpExtObj>> g_tp_ext_map;
 
 ULONG g_tp_default_max_threads = 500;
 SIZE_T g_tp_default_stack_reserve = 0;
@@ -1228,7 +1293,8 @@ static WINAPI NTSTATUS tt_TpAllocAlpcCompletionEx(void **out, HANDLE port, void 
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
     *out = nullptr;
     if (!port) return ST_INVALID_HANDLE_;
-    auto o = std::make_shared<TpExtObj>();
+    std::unique_ptr<TpExtObj> o(new (std::nothrow) TpExtObj());
+    if (!o) return ST_NO_MEMORY;
     o->kind = 1;
     o->handle = port;
     o->callback = cb;
@@ -1249,7 +1315,7 @@ static WINAPI NTSTATUS tt_TpAllocAlpcCompletion(void **out, HANDLE port, void *c
 static WINAPI void tt_TpReleaseAlpcCompletion(void *alpc)
 {
     if (!alpc) return;
-    std::shared_ptr<TpExtObj> o;
+    std::unique_ptr<TpExtObj> o;
     pthread_mutex_lock(&g_tp_ext_mu);
     auto it = g_tp_ext_map.find((uintptr_t)alpc);
     if (it != g_tp_ext_map.end() && it->second->kind == 1) { o = std::move(it->second); g_tp_ext_map.erase(it); }
@@ -1284,7 +1350,8 @@ static WINAPI NTSTATUS tt_TpAllocJobNotification(void **out, HANDLE job, void *c
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
     *out = nullptr;
     if (!job) return ST_INVALID_HANDLE_;
-    auto o = std::make_shared<TpExtObj>();
+    std::unique_ptr<TpExtObj> o(new (std::nothrow) TpExtObj());
+    if (!o) return ST_NO_MEMORY;
     o->kind = 2;
     o->handle = job;
     o->callback = cb;
@@ -1300,7 +1367,7 @@ static WINAPI NTSTATUS tt_TpAllocJobNotification(void **out, HANDLE job, void *c
 static WINAPI void tt_TpReleaseJobNotification(void *job_notif)
 {
     if (!job_notif) return;
-    std::shared_ptr<TpExtObj> o;
+    std::unique_ptr<TpExtObj> o;
     pthread_mutex_lock(&g_tp_ext_mu);
     auto it = g_tp_ext_map.find((uintptr_t)job_notif);
     if (it != g_tp_ext_map.end() && it->second->kind == 2) { o = std::move(it->second); g_tp_ext_map.erase(it); }

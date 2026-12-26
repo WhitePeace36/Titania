@@ -13,6 +13,7 @@
 #include "titania.h"
 #include "nt_internal.h"
 #include "com.h"
+#include "util/code_ptr.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
 #include <stdint.h>
@@ -341,7 +342,7 @@ static WINAPI ULONG tt_RtlReleaseMemoryStream(RtlIStream_ *This)
         if (cb == tt_RtlFinalReleaseOutOfProcessMemoryStream ||
             (oop_final && cb == oop_final)) {
             tt_RtlFinalReleaseOutOfProcessMemoryStream(s);
-        } else if (cb) {
+        } else if (cb && tt_code_callable((const void *)cb)) {
             tt::AppCall app;
             cb(s);
         }
@@ -483,7 +484,10 @@ static WINAPI HRESULT tt_RtlCopyMemoryStreamTo(RtlIStream_ *This, RtlIStream_ *T
 
     const RtlIStreamVtbl_ *tvtbl = nullptr;
     if (!tt_probe_read_val(&Target->lpVtbl, &tvtbl, &pst) || !tvtbl ||
-        !tt_probe_read_range(tvtbl, sizeof(*tvtbl), &pst) || !tvtbl->Write)
+        !tt_probe_read_range(tvtbl, sizeof(*tvtbl), &pst))
+        return HR_INVALIDARG;
+    HRESULT (WINAPI *write_fn)(RtlIStream_ *, const void *, ULONG, ULONG *) = nullptr;
+    if (!tt_probe_read_val(&tvtbl->Write, &write_fn, &pst) || !tt_code_callable((const void *)write_fn))
         return HR_INVALIDARG;
 
     auto *s = reinterpret_cast<RTL_MEMORY_STREAM_ *>(This);
@@ -494,21 +498,43 @@ static WINAPI HRESULT tt_RtlCopyMemoryStreamTo(RtlIStream_ *This, RtlIStream_ *T
     uint64_t total_read = 0, total_written = 0;
     HRESULT hr = HR_OK;
 
+    tt::GuestScratch<ULONG> written_sc;
+    if (!written_sc) return E_OUTOFMEMORY;
+    tt::UnwindUndo free_w(written_sc.heap ? (void *)written_sc.get() : nullptr,
+                          [](void *p) { if (p) tt_heap_free(p); });
+
     while (remaining > 0) {
+        if (!stream_bounds_ok(s)) { hr = HR_INVALIDARG; break; }
+        uint64_t cur_avail = (uint64_t)((uintptr_t)s->End - (uintptr_t)s->Current);
+        if (cur_avail == 0) break;
+        if (remaining > cur_avail) remaining = cur_avail;
         ULONG chunk = (remaining > 0x10000u) ? 0x10000u : (ULONG)remaining;
-        if (!tt_probe_read_range(s->Current, chunk, &pst)) {
+        BYTE *cur = s->Current;
+        if (!tt_probe_read_range(cur, chunk, &pst)) {
             hr = hresult_from_nt(pst);
             break;
         }
-        ULONG written = 0;
+        *written_sc.get() = 0;
         {
             tt::AppCall app;
-            hr = tvtbl->Write(Target, s->Current, chunk, &written);
+            hr = write_fn(Target, cur, chunk, written_sc.get());
         }
-        s->Current += chunk;
+        ULONG got_written = *written_sc.get();
         total_read += chunk;
-        total_written += written;
+        total_written += got_written;
         remaining -= chunk;
+        if (!stream_bounds_ok(s)) {
+            if (hr >= 0) hr = HR_INVALIDARG;
+            break;
+        }
+        uint64_t post_avail = (uint64_t)((uintptr_t)s->End - (uintptr_t)s->Current);
+        if ((uint64_t)chunk <= post_avail) {
+            s->Current += chunk;
+        } else {
+            s->Current = s->End;
+            if (hr >= 0) hr = HR_INVALIDARG;
+            break;
+        }
         if (hr < 0) break;
     }
 
@@ -536,7 +562,10 @@ static WINAPI HRESULT tt_RtlCopyOutOfProcessMemoryStreamTo(RtlIStream_ *This, Rt
 
     const RtlIStreamVtbl_ *tvtbl = nullptr;
     if (!tt_probe_read_val(&Target->lpVtbl, &tvtbl, &pst) || !tvtbl ||
-        !tt_probe_read_range(tvtbl, sizeof(*tvtbl), &pst) || !tvtbl->Write)
+        !tt_probe_read_range(tvtbl, sizeof(*tvtbl), &pst))
+        return HR_INVALIDARG;
+    HRESULT (WINAPI *write_fn)(RtlIStream_ *, const void *, ULONG, ULONG *) = nullptr;
+    if (!tt_probe_read_val(&tvtbl->Write, &write_fn, &pst) || !tt_code_callable((const void *)write_fn))
         return HR_INVALIDARG;
 
     auto *s = reinterpret_cast<RTL_MEMORY_STREAM_ *>(This);
@@ -562,7 +591,7 @@ static WINAPI HRESULT tt_RtlCopyOutOfProcessMemoryStreamTo(RtlIStream_ *This, Rt
             HRESULT write_hr = HR_OK;
             {
                 tt::AppCall app;
-                write_hr = tvtbl->Write(Target, sc->buf, got, &sc->written);
+                write_hr = write_fn(Target, sc->buf, got, &sc->written);
             }
             total_written += sc->written;
             remaining -= got;

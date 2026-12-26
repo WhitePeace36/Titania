@@ -14,6 +14,7 @@
 #include "titania.h"
 #include "nt_internal.h"
 #include "com.h"
+#include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
@@ -31,8 +32,17 @@
 namespace tt_ntdll_propset {
 
 struct PMemoryAllocator_ {
-    virtual void *WINAPI Allocate(ULONG cbSize) = 0;
-    virtual void  WINAPI Free(void *pv) = 0;
+    void *vtbl;
+};
+
+struct PMemoryAllocatorVtbl_ {
+#if TT_64
+    void *(WINAPI *Allocate)(void *This, ULONG cbSize);
+    void  (WINAPI *Free)(void *This, void *pv);
+#else
+    void *(__attribute__((thiscall)) *Allocate)(void *This, ULONG cbSize);
+    void  (__attribute__((thiscall)) *Free)(void *This, void *pv);
+#endif
 };
 
 struct SERIALIZEDPROPERTYVALUE_ {
@@ -214,12 +224,14 @@ void *pma_alloc(PMemoryAllocator_ *pma, ULONG cb)
         void *vtbl = nullptr;
         void *alloc_fn = nullptr;
         if (!tt_probe_read_val((void *const *)pma, &vtbl, &pst) || !vtbl ||
-            !tt_probe_read_val((void *const *)vtbl, &alloc_fn, &pst) || !alloc_fn)
+            !tt_probe_read_val((void *const *)vtbl, &alloc_fn, &pst) ||
+            !tt_code_callable(alloc_fn))
             return nullptr;
+        auto fn = reinterpret_cast<decltype(PMemoryAllocatorVtbl_::Allocate)>(alloc_fn);
         void *p = nullptr;
         {
             tt::AppCall app;
-            p = pma->Allocate(cb);
+            p = fn(pma, cb);
         }
         if (!p || !tt_mem_writable(p, cb)) return nullptr;
         return p;

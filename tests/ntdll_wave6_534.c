@@ -244,10 +244,16 @@ static const IStreamVtblT g_sink_vtbl = {
 
 /* ================================================================== Custom PMemoryAllocator */
 
+#ifdef __x86_64__
+#define PMA_CALL WINAPI
+#else
+#define PMA_CALL __attribute__((thiscall))
+#endif
+
 struct GuestAlloc;
 typedef struct {
-    void *(WINAPI *Allocate)(struct GuestAlloc *This, ULONG cb);
-    void  (WINAPI *Free)(struct GuestAlloc *This, void *p);
+    void *(PMA_CALL *Allocate)(struct GuestAlloc *This, ULONG cb);
+    void  (PMA_CALL *Free)(struct GuestAlloc *This, void *p);
 } GuestAllocVtbl;
 
 typedef struct GuestAlloc {
@@ -255,12 +261,12 @@ typedef struct GuestAlloc {
     int alloc_calls;
 } GuestAlloc;
 
-static void *WINAPI guest_alloc(GuestAlloc *This, ULONG cb)
+static void *PMA_CALL guest_alloc(GuestAlloc *This, ULONG cb)
 {
     This->alloc_calls++;
     return malloc(cb ? cb : 1);
 }
-static void WINAPI guest_free(GuestAlloc *This, void *p)
+static void PMA_CALL guest_free(GuestAlloc *This, void *p)
 {
     (void)This;
     free(p);

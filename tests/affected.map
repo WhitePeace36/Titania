@@ -14607,3 +14607,14 @@ src/winscard.cpp                     ^test_h14_p6b_sec2_1440\b
 src/p2_security_ext.cpp              ^test_h14_p6b_sec2_1440\b
 src/credman.cpp                      ^test_h14_p6b_sec2_1440\b
 tests/test_h14_p6b_sec2_1440.c       ^test_h14_p6b_sec2_1440\b
+# test_h14_p6c_rem_1440: Hunt-14 P6C/P6A remaining owned slice (H14P6A-2/20, H14P6C-2/3/4/5/6/7/9/12/14/16)
+src/atl.cpp                          ^test_h14_p6c_rem_1440\b
+src/dde.cpp                          ^test_h14_p6c_rem_1440\b
+src/kernelbase_p3_ext.cpp            ^test_h14_p6c_rem_1440\b
+src/winspool_ext.cpp                 ^test_h14_p6c_rem_1440\b
+src/ntdll_memstream.cpp              ^test_h14_p6c_rem_1440\b
+src/ntdll_propset.cpp                ^test_h14_p6c_rem_1440\b
+src/ntdll_trace_ext.cpp              ^test_h14_p6c_rem_1440\b
+src/crt_legacy.cpp                   ^test_h14_p6c_rem_1440\b
+src/ntdll_nls_ext.cpp                ^test_h14_p6c_rem_1440\b
+tests/test_h14_p6c_rem_1440.c        ^test_h14_p6c_rem_1440\b
