@@ -16,7 +16,6 @@
 #include "util/guest_probe.h"
 #include "util/read_once.h"
 #include "util/str_conv.h"
-#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "com.h"
 #include "nls.h"
@@ -3205,25 +3204,35 @@ struct FeRawCallState {
     size_t hdr_sz = 0;
 };
 
-static void fe_raw_cleanup(void *p)
+static void fe_raw_free_buf(void *p)
 {
     auto *st = static_cast<FeRawCallState *>(p);
     if (!st) return;
-    if (st->buf) { explicit_bzero(st->buf, st->buf_sz); tt_heap_free(st->buf); }
+    size_t sz = st->buf_sz;
+    BYTE *b = __atomic_exchange_n(&st->buf, (BYTE *)nullptr, __ATOMIC_ACQ_REL);
+    if (b) {
+        tt_poke_zero(b, sz);
+        tt_heap_free(b);
+    }
+}
+
+static void fe_raw_cleanup_host(void *p)
+{
+    auto *st = static_cast<FeRawCallState *>(p);
+    if (!st) return;
+    size_t sz = st->buf_sz;
+    BYTE *b = __atomic_exchange_n(&st->buf, (BYTE *)nullptr, __ATOMIC_ACQ_REL);
+    if (b) tt_poke_zero(b, sz);
     if (st->hdr) { explicit_bzero(st->hdr, st->hdr_sz); free(st->hdr); }
     if (st->fd >= 0) close(st->fd);
     delete st;
 }
 
-static void fe_raw_cleanup_end(void *p)
+static void fe_raw_cleanup(FeRawCallState *st)
 {
-    if (!tt_unwind_ending) return;
-    auto *st = static_cast<FeRawCallState *>(p);
     if (!st) return;
-    if (st->buf) tt_poke_zero(st->buf, st->buf_sz);
-    if (st->hdr) { explicit_bzero(st->hdr, st->hdr_sz); free(st->hdr); }
-    if (st->fd >= 0) close(st->fd);
-    delete st;
+    fe_raw_free_buf(st);
+    fe_raw_cleanup_host(st);
 }
 
 static bool fe_write_all_fd(int fd, const BYTE *p, size_t len)
@@ -3261,8 +3270,8 @@ static WINAPI DWORD tt_EfsClientReadFileRaw(fe_export_cb_t pfnExport, void *pvCb
     if (!st->buf) { fe_raw_cleanup(st); return kErrNotEnoughMemory; }
     st->buf_sz = 65536;
     DWORD res = kErrSuccess;
-    tt::UnwindUndo undo_end(st, fe_raw_cleanup_end, true);
-    tt::UnwindUndo undo(st, fe_raw_cleanup);
+    tt::UnwindUndo undo_host(st, fe_raw_cleanup_host, true);
+    tt::UnwindUndo undo_buf(st, fe_raw_free_buf);
     for (;;) {
         ssize_t n = read(st->fd, st->buf, st->buf_sz);
         if (n < 0 && errno == EINTR) continue;
@@ -3275,8 +3284,8 @@ static WINAPI DWORD tt_EfsClientReadFileRaw(fe_export_cb_t pfnExport, void *pvCb
         if (rc != kErrSuccess) { res = rc; break; }
         if (n == 0) break;
     }
-    undo.end();
-    undo_end.end();
+    undo_buf.end();
+    undo_host.end();
     fe_raw_cleanup(st);
     return res;
 }
@@ -3320,8 +3329,8 @@ static DWORD fe_write_raw_common(fe_import_cb_t pfnImport, void *pvCbCtx, void *
     st->buf_sz = 65536;
     ULONG *len_p = reinterpret_cast<ULONG *>(st->buf + 65536);
     DWORD res = kErrSuccess;
-    tt::UnwindUndo undo_end(st, fe_raw_cleanup_end, true);
-    tt::UnwindUndo undo(st, fe_raw_cleanup);
+    tt::UnwindUndo undo_host(st, fe_raw_cleanup_host, true);
+    tt::UnwindUndo undo_buf(st, fe_raw_free_buf);
     for (;;) {
         *len_p = (ULONG)st->buf_sz;
         DWORD rc = kErrSuccess;
@@ -3335,8 +3344,8 @@ static DWORD fe_write_raw_common(fe_import_cb_t pfnImport, void *pvCbCtx, void *
         if (len > st->buf_sz) { res = kErrInvalidParameter; break; }
         if (!fe_write_all_fd(st->fd, st->buf, len)) { res = kErrWriteFault; break; }
     }
-    undo.end();
-    undo_end.end();
+    undo_buf.end();
+    undo_host.end();
     fe_raw_cleanup(st);
     return res;
 }

@@ -358,6 +358,7 @@ typedef struct MockMapiStream {
     IStreamVtbl *lpVtbl;
     int read_calls;
     int write_calls;
+    int seek_calls;
 } MockMapiStream;
 static HRESULT WINAPI mms_qi(IStream *s, REFIID r, void **p) { (void)s; (void)r; *p = NULL; return E_NOINTERFACE; }
 static ULONG   WINAPI mms_ar(IStream *s) { (void)s; return 1; }
@@ -380,7 +381,17 @@ static HRESULT WINAPI mms_write(IStream *s, const void *pv, ULONG cb, ULONG *pcb
     if (pcbWritten) *pcbWritten = cb;
     return S_OK;
 }
-static HRESULT WINAPI mms_seek(IStream *s, LARGE_INTEGER d, DWORD o, ULARGE_INTEGER *n) { (void)s; (void)d; (void)o; (void)n; return S_OK; }
+static HRESULT WINAPI mms_seek(IStream *s, LARGE_INTEGER d, DWORD o, ULARGE_INTEGER *n)
+{
+    MockMapiStream *m = (MockMapiStream *)s;
+    (void)d; (void)o;
+    m->seek_calls++;
+    if (n) {
+        check_in_guest_heap(n, "flush_rtf_ctx raw->Seek plibNewPosition");
+        n->QuadPart = 0;
+    }
+    return S_OK;
+}
 static HRESULT WINAPI mms_setsize(IStream *s, ULARGE_INTEGER n) { (void)s; (void)n; return S_OK; }
 static HRESULT WINAPI mms_copyto(IStream *s, IStream *p, ULARGE_INTEGER c, ULARGE_INTEGER *r, ULARGE_INTEGER *w) { (void)s; (void)p; (void)c; (void)r; (void)w; return E_NOTIMPL; }
 static HRESULT WINAPI mms_commit(IStream *s, DWORD f) { (void)s; (void)f; return S_OK; }
@@ -417,12 +428,6 @@ static void mapi_seh_inner(void *vp)
         struct { ULONG c; ULONG tags[1]; } nc = { 1, { 0x3002001Eu } };
         a->pAddCols(a->tbl, (MapiSPropTagArray *)&nc, custom_mapi_alloc, custom_mapi_free, NULL);
     }
-}
-
-static void mapi_seh_outer(void *vp)
-{
-    struct seh_node inner = {0, 0};
-    mapiui_seh_call(mapi_seh_inner, vp, &inner);
 }
 
 static DWORD WINAPI mapi_atend_worker(void *vp)
@@ -566,7 +571,7 @@ static void test_mapi32(void)
         IStream_Write(fstm, msg, (ULONG)sizeof(msg), &wr);
         LARGE_INTEGER z = {{0}};
         IStream_Seek(fstm, z, STREAM_SEEK_SET, NULL);
-        MockMapiStream dst = { &g_mms_vtbl, 0, 0 };
+        MockMapiStream dst = { &g_mms_vtbl, 0, 0, 0 };
         ULARGE_INTEGER cb; cb.QuadPart = sizeof(msg);
         hr = IStream_CopyTo(fstm, (IStream *)&dst, cb, NULL, NULL);
         CHECK(hr == S_OK && dst.write_calls == 1, "MapiMemoryStream::CopyTo hr=%#lx w=%d", (unsigned long)hr, dst.write_calls);
@@ -574,12 +579,29 @@ static void test_mapi32(void)
     }
     DeleteFileA(tmpfile);
 
-    MockMapiStream rsrc = { &g_mms_vtbl, 0, 0 };
+    MockMapiStream rsrc = { &g_mms_vtbl, 0, 0, 0 };
     IStream *uncomp = NULL;
     hr = pWrapRtf(&rsrc, 0, (void **)&uncomp);
     CHECK(hr == S_OK && rsrc.read_calls == 1 && uncomp != NULL,
           "WrapCompressedRTFStream hr=%#lx r=%d", (unsigned long)hr, rsrc.read_calls);
     if (uncomp) IStream_Release(uncomp);
+
+    /* 1d. WrapCompressedRTFStream(MAPI_MODIFY) + Commit: flush_rtf_ctx hdr/newp/wr/data on guest heap */
+    MockMapiStream wback = { &g_mms_vtbl, 0, 0, 0 };
+    IStream *rw = NULL;
+    hr = pWrapRtf(&wback, 1 /* MAPI_MODIFY */, (void **)&rw);
+    CHECK(hr == S_OK && rw != NULL, "WrapCompressedRTFStream(MAPI_MODIFY) hr=%#lx", (unsigned long)hr);
+    if (rw) {
+        ULONG wr = 0;
+        const char rtf[] = "{\\rtf1 test}";
+        CHECK(IStream_Write(rw, rtf, (ULONG)(sizeof(rtf) - 1), &wr) == S_OK && wr == sizeof(rtf) - 1,
+              "WrapCompressedRTFStream Write");
+        hr = IStream_Commit(rw, 0);
+        CHECK(hr == S_OK && wback.seek_calls == 1 && wback.write_calls == 2,
+              "WrapCompressedRTFStream Commit hr=%#lx seek=%d write=%d",
+              (unsigned long)hr, wback.seek_calls, wback.write_calls);
+        IStream_Release(rw);
+    }
 
     FreeLibrary(hm);
 }
@@ -818,6 +840,7 @@ typedef void  (WINAPI *pfn_EfsClose)(void *);
 static int g_efs_imp_calls = 0;
 static int g_efs_exp_calls = 0;
 static HANDLE g_efs_term_ready = NULL;
+static BYTE *g_efs_ro_page = NULL;
 
 static DWORD WINAPI efs_import_check_cb(BYTE *pb, void *ctx, ULONG *plen)
 {
@@ -845,6 +868,12 @@ static DWORD WINAPI efs_export_cb(BYTE *pb, void *ctx, ULONG len)
     if (mode == 2) {
         SetEvent(g_efs_term_ready);
         Sleep(5000);
+    }
+    if (mode == 3) {
+        DWORD oldp = 0;
+        g_efs_ro_page = pb + 4096;
+        VirtualProtect(g_efs_ro_page, 4096, PAGE_READONLY, &oldp);
+        RaiseException(0xE0001713u, 0, 0, NULL);
     }
     return 0;
 }
@@ -938,6 +967,19 @@ static void test_p3_nobuiltin_a(void)
                 int caught = mapiui_seh_call(efs_seh_fn, &rarg, &sn);
                 CHECK(caught && sn.code == 0xE0001711u, "EfsClientReadFileRaw SEH caught=%d", caught);
                 check_current_thread_suspendable("SIB-H17AE-20 EfsRead SEH");
+
+                /* Protected st->buf interior page before SEH unwind: tt_poke_zero must not crash */
+                g_efs_ro_page = NULL;
+                EfsSehArg parg = { pRead, pWrite, rctx, 0, 3 };
+                struct seh_node snp = {0, 0};
+                caught = mapiui_seh_call(efs_seh_fn, &parg, &snp);
+                if (g_efs_ro_page) {
+                    DWORD oldp = 0;
+                    VirtualProtect(g_efs_ro_page, 4096, PAGE_READWRITE, &oldp);
+                    g_efs_ro_page = NULL;
+                }
+                CHECK(caught && snp.code == 0xE0001713u, "EfsClientReadFileRaw protected-buf SEH caught=%d", caught);
+                check_current_thread_suspendable("SIB-H17AE-20 EfsRead RO-buf SEH");
 
                 g_efs_term_ready = CreateEventA(NULL, TRUE, FALSE, NULL);
                 EfsSehArg targ = { pRead, pWrite, rctx, 0, 2 };

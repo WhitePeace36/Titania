@@ -1806,10 +1806,16 @@ struct MapiMemoryStream final : IStream_ {
     bool rtf_dirty_ = false;
     uint64_t rtf_gen_ = 0;
 
+    struct RtfFlushBuf {
+        uint32_t hdr[4];
+        ULONGLONG newp;
+        ULONG wr;
+        uint8_t data[1];
+    };
     struct RtfFlushCtx {
         std::vector<uint8_t> copy;
         tt::ComBox<IStream_> back;
-        uint8_t *gbuf = nullptr;
+        RtfFlushBuf *gbuf = nullptr;
         ~RtfFlushCtx() { if (gbuf) tt_heap_free(gbuf); }
     };
 
@@ -1824,25 +1830,30 @@ struct MapiMemoryStream final : IStream_ {
                 return E_POINTER;
             }
             uint32_t raw_sz = (uint32_t)ctx->copy.size();
-            if (raw_sz) {
-                ctx->gbuf = static_cast<uint8_t *>(tt_heap_alloc(raw_sz, false));
-                if (!ctx->gbuf) {
-                    undo.end();
-                    delete ctx;
-                    return E_OUTOFMEMORY;
-                }
-                memcpy(ctx->gbuf, ctx->copy.data(), raw_sz);
+            size_t total_sz = 0;
+            if (__builtin_add_overflow(offsetof(RtfFlushBuf, data), (size_t)raw_sz, &total_sz)) {
+                undo.end();
+                delete ctx;
+                return E_OUTOFMEMORY;
             }
+            ctx->gbuf = static_cast<RtfFlushBuf *>(tt_heap_alloc(total_sz, true));
+            if (!ctx->gbuf) {
+                undo.end();
+                delete ctx;
+                return E_OUTOFMEMORY;
+            }
+            ctx->gbuf->hdr[0] = raw_sz + 12u;
+            ctx->gbuf->hdr[1] = raw_sz;
+            ctx->gbuf->hdr[2] = 0x414C454Du; /* 'MELA' */
+            ctx->gbuf->hdr[3] = 0u;
+            if (raw_sz) memcpy(ctx->gbuf->data, ctx->copy.data(), raw_sz);
             std::vector<uint8_t>().swap(ctx->copy);
-            uint32_t hdr[4] = { raw_sz + 12u, raw_sz, 0x414C454Du /* 'MELA' */, 0u };
-            ULONGLONG newp = 0;
-            { tt::AppCall app; hr = raw->Seek(0, 0, &newp); }
-            ULONG wr = 0;
-            if (SUCCEEDED(hr)) { tt::AppCall app; hr = raw->Write(hdr, sizeof(hdr), &wr); }
-            if (SUCCEEDED(hr) && raw_sz) { tt::AppCall app; hr = raw->Write(ctx->gbuf, raw_sz, &wr); }
+            { tt::AppCall app; hr = raw->Seek(0, 0, &ctx->gbuf->newp); }
+            if (SUCCEEDED(hr)) { tt::AppCall app; hr = raw->Write(ctx->gbuf->hdr, sizeof(ctx->gbuf->hdr), &ctx->gbuf->wr); }
+            if (SUCCEEDED(hr) && raw_sz) { tt::AppCall app; hr = raw->Write(ctx->gbuf->data, raw_sz, &ctx->gbuf->wr); }
             if (SUCCEEDED(hr) && tt_probe_com_slots(raw, {6}, false)) {
                 tt::AppCall app;
-                (void)raw->SetSize((ULONGLONG)sizeof(hdr) + raw_sz);
+                (void)raw->SetSize((ULONGLONG)sizeof(ctx->gbuf->hdr) + raw_sz);
             }
         }
         undo.end();
