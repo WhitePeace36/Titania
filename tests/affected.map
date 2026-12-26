@@ -15043,3 +15043,15 @@ src/p123_com_classes.cpp             ^test_h15m_com_1440\b
 src/p2_launcher_ui_classes.cpp       ^test_h15m_com_1440\b
 src/p4_com_classes.cpp               ^test_h15m_com_1440\b
 tests/test_h15m_com_1440.c           ^test_h15m_com_1440\b
+src/misc.cpp                         ^test_h15p_a_1440\b
+src/hlink.cpp                        ^test_h15p_a_1440\b
+src/mf_video_classes.cpp             ^test_h15p_a_1440\b
+src/mfformat.cpp                     ^test_h15p_a_1440\b
+src/mf_dxva_ifaces.cpp               ^test_h15p_a_1440\b
+src/mf_ext.cpp                       ^test_h15p_a_1440\b
+src/ntdll_sysadmin_syscalls.cpp      ^test_h15p_a_1440\b
+src/dialog.cpp                       ^test_h15p_a_1440\b
+src/menu.cpp                         ^test_h15p_a_1440\b
+src/p3_com_sat.cpp                   ^test_h15p_a_1440\b
+src/listview.cpp                     ^test_h15p_a_1440\b
+tests/test_h15p_a_1440.c             ^test_h15p_a_1440\b

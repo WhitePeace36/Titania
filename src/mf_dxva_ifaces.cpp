@@ -30,6 +30,7 @@
 #include "mf_dxva_ifaces.h"
 #include "util/try_shared.h"
 #include "util/com_box.h"
+#include "util/call_refs.h"
 #include "util/guest_array.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
@@ -635,11 +636,11 @@ public:
             e.task_id = assigned;
             e.priority = priority;
         }
+        tt::CallRefs refs;
         TaskIdObj *tok = new (std::nothrow) TaskIdObj(assigned);
         if (!tok) return E_OUTOFMEMORY;
-        HRESULT hr = fire_async(cb, state, tok, S_OK);
-        tok->Release();
-        return hr;
+        refs.hold(tok, [](void *q) { static_cast<TaskIdObj *>(q)->Release(); });
+        return fire_async(cb, state, tok, S_OK);
     }
     HRESULT WINAPI GetPlatformWorkQueueMMCSSPriority(DWORD platform_queue, LONG *priority) override
     {
@@ -688,12 +689,21 @@ public:
         if (!attr_updates || !tt_mem_readable(attr_updates, (size_t)count * sizeof(*attr_updates)))
             return E_POINTER;
         std::vector<MFTOPONODE_ATTRIBUTE_UPDATE_> updates(attr_updates, attr_updates + count);
-        tt::ComBox<IMFTopology_> tr;
+        tt::CallRefs refs;
+        auto hold_c = [&](void *p) { if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); }); };
         IMFTopology_ *topo = owned_topo_;
         if (!topo) {
-            tt::ScopedLock l(lock_);
-            tr = topo_;
-            topo = tr.get();
+            tt::ComBox<IMFTopology_> tr;
+            {
+                tt::ScopedLock l(lock_);
+                tr = topo_;
+            }
+            if (tr) {
+                auto *hb = new (std::nothrow) tt::ComBox<IMFTopology_>(std::move(tr));
+                if (!hb) return E_OUTOFMEMORY;
+                refs.hold(hb, [](void *q) { delete static_cast<tt::ComBox<IMFTopology_> *>(q); });
+                topo = hb->get();
+            }
         }
         if (!topo) return MF_E_NOT_FOUND;
         if (!tt_probe_com_iface(topo, 41, true)) return E_INVALIDARG;
@@ -706,8 +716,9 @@ public:
             IMFTopologyNode_ *node = nullptr;
             { tt::AppCall app; hr = topo->GetNodeByID(u.NodeId, &node); }
             if (hr < 0 || !node) { hr = hr < 0 ? hr : MF_E_NOT_FOUND; break; }
+            hold_c(node);
             if (!tt_probe_com_iface(node, 24, true)) {
-                tt::com_release_safe(node);
+                refs.undo(node);
                 hr = E_INVALIDARG;
                 break;
             }
@@ -720,7 +731,7 @@ public:
                 default: hr = E_INVALIDARG; break;
                 }
             }
-            tt::com_release_safe(node);
+            refs.undo(node);
             if (hr < 0) break;
         }
         return hr;
@@ -788,9 +799,12 @@ public:
         auto fn_topo = (create_topo_t)tt_builtin_lookup("mf", "MFCreateTopology");
         auto fn_node = (create_node_t)tt_builtin_lookup("mf", "MFCreateTopologyNode");
         if (!fn_topo || !fn_node) return E_UNEXPECTED_;
+        tt::CallRefs refs;
+        auto hold_c = [&](void *p) { if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); }); };
         IMFTopology_ *t = nullptr;
         HRESULT hr = fn_topo(&t);
         if (hr < 0 || !t) return hr < 0 ? hr : E_OUTOFMEMORY;
+        hold_c(t);
         DWORD n = 0;
         { tt::AppCall app; hr = pd->GetStreamDescriptorCount(&n); }
         if (hr >= 0) {
@@ -801,20 +815,23 @@ public:
                 HRESULT shr;
                 { tt::AppCall app; shr = pd->GetStreamDescriptorByIndex(i, &sel, &sd); }
                 if (shr < 0 || !sd) continue;
-                if (!tt_probe_com_iface(sd, 3, true)) { tt::com_release_safe(sd); continue; }
+                hold_c(sd);
+                if (!tt_probe_com_iface(sd, 3, true)) { refs.undo(sd); continue; }
                 if (sel) {
                     IMFTopologyNode_ *node = nullptr;
                     if (fn_node(MF_TOPOLOGY_SOURCESTREAM_NODE, &node) >= 0 && node) {
+                        hold_c(node);
                         if (src_) node->SetUnknown(MF_TOPONODE_SOURCE, src_);
                         node->SetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, pd);
                         node->SetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, sd);
                         t->AddNode(node);
-                        node->Release();
+                        refs.undo(node);
                     }
                 }
-                tt::com_release_safe(sd);
+                refs.undo(sd);
             }
         }
+        refs.give(t);
         *topology = t;
         return S_OK;
     }
@@ -972,23 +989,25 @@ public:
                 res = nullptr;
             }
         }
+        tt::CallRefs refs;
+        auto hold_c = [&](void *p) { if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); }); };
         if (res) {
+            hold_c(res);
             HRESULT r;
             {
                 tt::AppCall app;
                 res->SetStatus(hr);
                 r = inner_->Invoke(res);
             }
-            tt::com_release_safe(res);
             return r;
         }
         HRESULT ahr;
         { tt::AppCall app; ahr = tt_mf_create_async_result(pRemoteResult, inner_, nullptr, &res); }
         if (ahr >= 0 && res) {
+            hold_c(res);
             res->SetStatus(hr);
             HRESULT r;
             { tt::AppCall app; r = inner_->Invoke(res); }
-            res->Release();
             return r;
         }
         return S_OK;
@@ -1615,8 +1634,17 @@ public:
             }
         }
         if (!found) return MF_E_NOT_FOUND;
-        if (auto n = snap_notify()) {
-            if (tt_probe_com_iface(n.get(), 10, true)) { tt::AppCall app; n->TrackSelected(id, selected); }
+        tt::CallRefs refs;
+        auto snap_n = [&]() -> IMFTimedTextNotify_ * {
+            auto nb = snap_notify();
+            if (!nb) return nullptr;
+            auto *hb = new (std::nothrow) tt::ComBox<IMFTimedTextNotify_>(std::move(nb));
+            if (!hb) return nullptr;
+            refs.hold(hb, [](void *q) { delete static_cast<tt::ComBox<IMFTimedTextNotify_> *>(q); });
+            return hb->get();
+        };
+        if (auto *n = snap_n()) {
+            if (tt_probe_com_iface(n, 10, true)) { tt::AppCall app; n->TrackSelected(id, selected); }
         }
         return S_OK;
     }
@@ -1638,11 +1666,15 @@ public:
             tracks_.push_back(trk);
         }
         if (id) *id = tid;
-        if (auto n = snap_notify()) {
-            if (tt_probe_com_iface(n.get(), 10, true)) {
-                tt::AppCall app;
-                n->TrackAdded(tid);
-                n->TrackReadyStateChanged(tid);
+        tt::CallRefs refs;
+        if (auto nb = snap_notify()) {
+            if (auto *hb = new (std::nothrow) tt::ComBox<IMFTimedTextNotify_>(std::move(nb))) {
+                refs.hold(hb, [](void *q) { delete static_cast<tt::ComBox<IMFTimedTextNotify_> *>(q); });
+                if (tt_probe_com_iface(hb->get(), 10, true)) {
+                    tt::AppCall app;
+                    hb->get()->TrackAdded(tid);
+                    hb->get()->TrackReadyStateChanged(tid);
+                }
             }
         }
         return S_OK;
@@ -1666,11 +1698,15 @@ public:
             tracks_.push_back(trk);
         }
         if (id) *id = tid;
-        if (auto n = snap_notify()) {
-            if (tt_probe_com_iface(n.get(), 10, true)) {
-                tt::AppCall app;
-                n->TrackAdded(tid);
-                n->TrackReadyStateChanged(tid);
+        tt::CallRefs refs;
+        if (auto nb = snap_notify()) {
+            if (auto *hb = new (std::nothrow) tt::ComBox<IMFTimedTextNotify_>(std::move(nb))) {
+                refs.hold(hb, [](void *q) { delete static_cast<tt::ComBox<IMFTimedTextNotify_> *>(q); });
+                if (tt_probe_com_iface(hb->get(), 10, true)) {
+                    tt::AppCall app;
+                    hb->get()->TrackAdded(tid);
+                    hb->get()->TrackReadyStateChanged(tid);
+                }
             }
         }
         return S_OK;
@@ -1694,8 +1730,12 @@ public:
             t->grab_ref();
         }
         *track = t;
-        if (auto n = snap_notify()) {
-            if (tt_probe_com_iface(n.get(), 10, true)) { tt::AppCall app; n->TrackAdded(tid); }
+        tt::CallRefs refs;
+        if (auto nb = snap_notify()) {
+            if (auto *hb = new (std::nothrow) tt::ComBox<IMFTimedTextNotify_>(std::move(nb))) {
+                refs.hold(hb, [](void *q) { delete static_cast<tt::ComBox<IMFTimedTextNotify_> *>(q); });
+                if (tt_probe_com_iface(hb->get(), 10, true)) { tt::AppCall app; hb->get()->TrackAdded(tid); }
+            }
         }
         return S_OK;
     }
@@ -1717,8 +1757,12 @@ public:
         }
         if (!removed) return MF_E_NOT_FOUND;
         removed->Release();
-        if (auto n = snap_notify()) {
-            if (tt_probe_com_iface(n.get(), 10, true)) { tt::AppCall app; n->TrackRemoved(tid); }
+        tt::CallRefs refs;
+        if (auto nb = snap_notify()) {
+            if (auto *hb = new (std::nothrow) tt::ComBox<IMFTimedTextNotify_>(std::move(nb))) {
+                refs.hold(hb, [](void *q) { delete static_cast<tt::ComBox<IMFTimedTextNotify_> *>(q); });
+                if (tt_probe_com_iface(hb->get(), 10, true)) { tt::AppCall app; hb->get()->TrackRemoved(tid); }
+            }
         }
         return S_OK;
     }
@@ -1874,8 +1918,15 @@ public:
             updating_ = true;
             upd_undo.held(this);
         }
-        auto n = snap_notify();
-        if (n && tt_probe_com_iface(n.get(), 8, true)) { tt::AppCall app; n->OnUpdateStart(); }
+        tt::CallRefs refs;
+        IMFSourceBufferNotify_ *n = nullptr;
+        if (auto nb = snap_notify()) {
+            if (auto *hb = new (std::nothrow) tt::ComBox<IMFSourceBufferNotify_>(std::move(nb))) {
+                refs.hold(hb, [](void *q) { delete static_cast<tt::ComBox<IMFSourceBufferNotify_> *>(q); });
+                n = hb->get();
+            }
+        }
+        if (n && tt_probe_com_iface(n, 8, true)) { tt::AppCall app; n->OnUpdateStart(); }
         {
             tt::ScopedLock l(lock_);
             total_bytes_ += len;
@@ -1900,7 +1951,7 @@ public:
             updating_ = false;
             upd_undo.end();
         }
-        if (n && tt_probe_com_iface(n.get(), 8, true)) {
+        if (n && tt_probe_com_iface(n, 8, true)) {
             tt::AppCall app;
             n->OnUpdate();
             n->OnUpdateEnd();
@@ -1934,8 +1985,12 @@ public:
             tt::ScopedLock l(lock_);
             updating_ = false;
         }
-        if (auto n = snap_notify()) {
-            if (tt_probe_com_iface(n.get(), 8, true)) { tt::AppCall app; n->OnAbort(); }
+        tt::CallRefs refs;
+        if (auto nb = snap_notify()) {
+            if (auto *hb = new (std::nothrow) tt::ComBox<IMFSourceBufferNotify_>(std::move(nb))) {
+                refs.hold(hb, [](void *q) { delete static_cast<tt::ComBox<IMFSourceBufferNotify_> *>(q); });
+                if (tt_probe_com_iface(hb->get(), 8, true)) { tt::AppCall app; hb->get()->OnAbort(); }
+            }
         }
         return S_OK;
     }
@@ -1951,8 +2006,15 @@ public:
             updating_ = true;
             upd_undo.held(this);
         }
-        auto n = snap_notify();
-        if (n && tt_probe_com_iface(n.get(), 8, true)) { tt::AppCall app; n->OnUpdateStart(); }
+        tt::CallRefs refs;
+        IMFSourceBufferNotify_ *n = nullptr;
+        if (auto nb = snap_notify()) {
+            if (auto *hb = new (std::nothrow) tt::ComBox<IMFSourceBufferNotify_>(std::move(nb))) {
+                refs.hold(hb, [](void *q) { delete static_cast<tt::ComBox<IMFSourceBufferNotify_> *>(q); });
+                n = hb->get();
+            }
+        }
+        if (n && tt_probe_com_iface(n, 8, true)) { tt::AppCall app; n->OnUpdateStart(); }
         {
             tt::ScopedLock l(lock_);
             std::vector<std::pair<double, double>> kept;
@@ -1968,7 +2030,7 @@ public:
             updating_ = false;
             upd_undo.end();
         }
-        if (n && tt_probe_com_iface(n.get(), 8, true)) {
+        if (n && tt_probe_com_iface(n, 8, true)) {
             tt::AppCall app;
             n->OnUpdate();
             n->OnUpdateEnd();
@@ -2266,9 +2328,10 @@ public:
             static const BYTE kReq[] = { '{', '}' };
             const BYTE *msg = (init_data && init_data_len) ? init_data : kReq;
             DWORD msg_len = (init_data && init_data_len) ? init_data_len : (DWORD)sizeof(kReq);
+            tt::CallRefs refs;
             BSTR dst = tt_SysAllocString((const WCHAR *)u"");
+            if (dst) refs.hold(dst, [](void *q) { tt_SysFreeString(static_cast<BSTR>(q)); });
             { tt::AppCall app; notify->KeyMessage(dst, msg, msg_len); }
-            if (dst) tt_SysFreeString(dst);
         }
         return S_OK;
     }
@@ -2330,14 +2393,14 @@ public:
         std::u16string u;
         if (!read_wstr_opt(url, u)) return E_POINTER;
         if (type > 1) return E_INVALIDARG;
+        tt::CallRefs refs;
         IMFAsyncResult_ *res = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = tt_mf_create_async_result(bytestream, callback, state, &res); }
-        if (hr < 0) return hr;
+        if (hr < 0 || !res) return hr < 0 ? hr : E_OUTOFMEMORY;
+        refs.hold(res, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); });
         res->SetStatus(bytestream ? S_OK : MF_E_UNSUPPORTED_SCHEME);
-        hr = tt_mf_invoke(res);
-        res->Release();
-        return hr;
+        return tt_mf_invoke(res);
     }
     HRESULT WINAPI CancelObjectCreation(tt::IUnknown *) override { return S_OK; }
     HRESULT WINAPI EndCreateObject(IMFAsyncResult_ *result, tt::IUnknown **object) override
@@ -2555,17 +2618,21 @@ public:
             tt::ScopedLock l(lock_);
             if (closed_) return MF_E_SHUTDOWN;
         }
+        tt::CallRefs refs;
+        auto hold_c = [&](void *p) { if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); }); };
         HRESULT write_hr = S_OK;
         IMFMediaBuffer_ *buf = nullptr;
         HRESULT chr;
         { tt::AppCall app; chr = sample->ConvertToContiguousBuffer(&buf); }
         if (chr >= 0 && buf) {
+            hold_c(buf);
             if (tt_probe_com_iface(buf, 5, true)) {
                 BYTE *data = nullptr;
                 DWORD cur = 0;
                 HRESULT lhr;
                 { tt::AppCall app; lhr = buf->Lock(&data, nullptr, &cur); }
                 if (lhr >= 0) {
+                    refs.hold(buf, [](void *q) { tt::AppCall a; static_cast<IMFMediaBuffer_ *>(q)->Unlock(); });
                     if (bs_ && data && cur > 0) {
                         if (!tt_mem_readable(data, cur)) {
                             write_hr = E_POINTER;
@@ -2575,19 +2642,18 @@ public:
                             write_hr = bs_->Write(data, cur, &written);
                         }
                     }
-                    { tt::AppCall app; buf->Unlock(); }
+                    refs.undo(buf);
                 }
             }
-            tt::com_release_safe(buf);
+            refs.undo(buf);
         }
         IMFAsyncResult_ *res = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = tt_mf_create_async_result(nullptr, callback, state, &res); }
-        if (hr < 0) return hr;
+        if (hr < 0 || !res) return hr < 0 ? hr : E_OUTOFMEMORY;
+        hold_c(res);
         res->SetStatus(write_hr);
-        hr = tt_mf_invoke(res);
-        res->Release();
-        return hr;
+        return tt_mf_invoke(res);
     }
     HRESULT WINAPI EndWriteSample(IMFAsyncResult_ *result) override
     {

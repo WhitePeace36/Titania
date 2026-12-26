@@ -3082,19 +3082,20 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         POINT pt{};
         if (!pt_in || !im || !tt_mem_readable(pt_in, sizeof pt) || !tt_peek_copy(&pt, pt_in, sizeof pt) ||
             !tt_mem_writable(im, sizeof *im) || im->cbSize != sizeof(LVINSERTMARK_)) return FALSE;
-        int best = -1; long bestd = 0x7FFFFFFF;
+        int best = -1; int64_t bestd = INT64_MAX;
         bool rows = view(v) == LV_REPORT || view(v) == LV_LIST;
         for (int i = 0; i < count(v); i++) {
             RECT b = bounds(v, i);
             if (v->dead) return FALSE;
-            long cx = (b.left + b.right) / 2 - pt.x, cy = (b.top + b.bottom) / 2 - pt.y, d = cx * cx + cy * cy;
+            int64_t cx = ((int64_t)b.left + b.right) / 2 - pt.x, cy = ((int64_t)b.top + b.bottom) / 2 - pt.y;
+            int64_t d = cx * cx + cy * cy;
             if (d < bestd) { bestd = d; best = i; }
         }
         im->iItem = best; im->dwFlags = 0;
         if (best >= 0 && valid(v, best)) {
             RECT b = bounds(v, best);
             if (v->dead) return FALSE;
-            if (rows ? pt.y >= (b.top + b.bottom) / 2 : pt.x >= (b.left + b.right) / 2) im->dwFlags = 1;
+            if (rows ? pt.y >= ((int64_t)b.top + b.bottom) / 2 : pt.x >= ((int64_t)b.left + b.right) / 2) im->dwFlags = 1;
         }
         return best >= 0;
     }

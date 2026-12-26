@@ -17,6 +17,7 @@
 #include "nls.h"
 #include "xwindow.h"
 #include "util/acp_cut.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/kernel_callback.h"
 #include "util/nosuspend.h"
@@ -526,17 +527,17 @@ static WINAPI BOOL tt_CheckMenuRadioItem(HMENU h, UINT first, UINT last, UINT ch
 /* failure (Win11): an empty buffer, ERROR_INVALID_PARAMETER for a bad menu, ERROR_MENU_ITEM_NOT_FOUND for a bad item */
 template <class C> static int menu_string_fail(C *buf, int n, DWORD err)
 {
-    if (buf && n > 0) buf[0] = 0;
+    if (buf && n > 0) { C z = 0; tt_poke_copy(buf, &z, sizeof z); }
     tt_set_last_error(err);
     return 0;
 }
 static WINAPI int tt_GetMenuStringW(HMENU h, UINT pos, LPWSTR buf, int n, UINT flags)
 {
-    MenuRef m = get_menu(h);
-    if (!m) return menu_string_fail(buf, n, ERROR_INVALID_PARAMETER);
     std::u16string text;
     bool found = false;
     {
+        MenuRef m = get_menu(h);
+        if (!m) return menu_string_fail(buf, n, ERROR_INVALID_PARAMETER);
         tt::ScopedLock l(menu_lock);
         item *i = find_item(m.get(), pos, flags & MF_BYPOSITION_);
         if (i) { found = true; text = i->text; }
@@ -545,7 +546,11 @@ static WINAPI int tt_GetMenuStringW(HMENU h, UINT pos, LPWSTR buf, int n, UINT f
     int len = (int)text.size();
     if (!buf || n <= 0) return len;
     if (len > n - 1) len = n - 1;
-    memcpy(buf, text.data(), (size_t)len * 2); buf[len] = 0;
+    WCHAR nul = 0;
+    if ((len && !tt_poke_copy(buf, text.data(), (size_t)len * 2)) || !tt_poke_copy(buf + len, &nul, sizeof nul)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
     return len;
 }
 static WINAPI BOOL tt_SetMenuDefaultItem(HMENU h, UINT pos, UINT bypos)
@@ -676,7 +681,7 @@ static void insert_item(menu *m, size_t at, const item &it) { m->items.insert(m-
 /* the old flags of AppendMenu, InsertMenu and ModifyMenu as item information (Wine's MENU_mnu2mnuii): a text clears
  * the bitmap and the other way round, a string item without text is a separator, a separator is grayed and
  * disabled, the ID of an item that opens a submenu is its handle */
-static MII flags_info(UINT flags, UINT_PTR id, const WCHAR *text)
+static bool flags_info(UINT flags, UINT_PTR id, const WCHAR *text, MII *out)
 {
     MII mi = {};
     mi.cbSize = sizeof mi;
@@ -689,13 +694,14 @@ static MII flags_info(UINT flags, UINT_PTR id, const WCHAR *text)
     }
     if (flags & MF_POPUP_) {
         if (get_menu((HMENU)id)) { mi.fMask |= MIIM_SUBMENU_; mi.hSubMenu = (HMENU)id; }
-        else tt_set_last_error(1401 /* ERROR_INVALID_MENU_HANDLE */);
+        else { tt_set_last_error(1401 /* ERROR_INVALID_MENU_HANDLE */); return false; }
     }
     if (flags & MF_SEPARATOR_) flags |= 0x3;   /* MF_GRAYED | MF_DISABLED */
     mi.fState = flags & MF_STATEMASK_ & ~0x1000u;
     mi.fType = flags;
     mi.wID = (UINT)id;
-    return mi;
+    *out = mi;
+    return true;
 }
 static bool insert_flags(menu *m, UINT pos, UINT flags, UINT_PTR id, const WCHAR *text)
 {
@@ -706,7 +712,8 @@ static bool insert_flags(menu *m, UINT pos, UINT flags, UINT_PTR id, const WCHAR
         if (flags & MF_BYPOSITION_) at = std::min((size_t)pos, at);
         else if (find_item(m, pos, false, &o, &k)) at = (size_t)k;
     }
-    MII mi = flags_info(flags, id, text);
+    MII mi;
+    if (!flags_info(flags, id, text, &mi)) return false;
     item it;
     if (!set_info_host(o, &it, &mi)) return false;
     insert_item(o, at, it);
@@ -728,7 +735,8 @@ static WINAPI BOOL tt_ModifyMenuW(HMENU h, UINT pos, UINT flags, UINT_PTR id, LP
             if (!(flags & MF_BYPOSITION_) && pos == 0xF130 /* SC_TASKLIST */) return TRUE;
             tt_set_last_error(1456 /* ERROR_MENU_ITEM_NOT_FOUND */); return FALSE;
         }
-        MII mi = flags_info(flags, id, tptr);
+        MII mi;
+        if (!flags_info(flags, id, tptr, &mi)) return FALSE;
         new_sub = mi.hSubMenu;
         item &i = o->items[k];
         old = i.sub;
@@ -749,7 +757,7 @@ static WINAPI BOOL tt_ModifyMenuW(HMENU h, UINT pos, UINT flags, UINT_PTR id, LP
  * owner-drawn item or separator NULL, both with cch 0 and nothing written through the caller's pointer (bug: the
  * text was copied through whatever dwTypeData held, a bitmap handle after an earlier call). A text that was
  * never set gives an empty string; cch is the length copied, or the whole length when no buffer was given */
-static void get_info(const item *i, MII *mi, bool ansi)
+static bool get_info(const item *i, MII *mi, bool ansi)
 {
     UINT f = mi->fMask;
     bool skip_str_copy = false;
@@ -776,7 +784,10 @@ static void get_info(const item *i, MII *mi, bool ansi)
     if ((f & MIIM_STRING_) || ((f & MIIM_TYPE_) && !skip_str_copy)) {
         bool buf = mi->dwTypeData && mi->cch;
         if (!i->has_text) {
-            if (buf) { if (ansi) *(char *)mi->dwTypeData = 0; else *mi->dwTypeData = 0; }
+            if (buf) {
+                if (ansi) { char z = 0; if (!tt_poke_copy(mi->dwTypeData, &z, sizeof z)) { tt_set_last_error(ERROR_NOACCESS); return false; } }
+                else { WCHAR z = 0; if (!tt_poke_copy(mi->dwTypeData, &z, sizeof z)) { tt_set_last_error(ERROR_NOACCESS); return false; } }
+            }
             mi->cch = 0;
         } else {
             std::string a; if (ansi) { tt::A8 s((const WCHAR *)i->text.c_str()); a = s.c_str(); }
@@ -787,12 +798,15 @@ static void get_info(const item *i, MII *mi, bool ansi)
                     std::string tmp(cap, '\0');
                     tt_utf16_to_acp_cut((const WCHAR *)i->text.data(), i->text.size(), tmp.data(), cap);
                     size_t n = strlen(tmp.c_str());
-                    memcpy(mi->dwTypeData, tmp.c_str(), n + 1);
+                    if (!tt_poke_copy(mi->dwTypeData, tmp.c_str(), n + 1)) { tt_set_last_error(ERROR_NOACCESS); return false; }
                     mi->cch = (UINT)n;
                 } else {
                     UINT n = len < mi->cch - 1 ? len : mi->cch - 1;
-                    memcpy(mi->dwTypeData, i->text.data(), (size_t)n * 2);
-                    mi->dwTypeData[n] = 0;
+                    WCHAR nul = 0;
+                    if ((n && !tt_poke_copy(mi->dwTypeData, i->text.data(), (size_t)n * 2)) ||
+                        !tt_poke_copy(mi->dwTypeData + n, &nul, sizeof nul)) {
+                        tt_set_last_error(ERROR_NOACCESS); return false;
+                    }
                     mi->cch = n;
                 }
             } else mi->cch = len;
@@ -805,6 +819,7 @@ static void get_info(const item *i, MII *mi, bool ansi)
     if (f & MIIM_CHECKMARKS_) { mi->hbmpChecked = i->checked; mi->hbmpUnchecked = i->unchecked; }
     if (f & MIIM_DATA_) mi->dwItemData = i->data;
     if (f & MIIM_BITMAP_) mi->hbmpItem = i->bmp;
+    return true;
 }
 /* MENUITEMINFO: Windows takes the current size and the pre-Windows 2000 one without hbmpItem (80/72 bytes, 48/44 on
  * i386, A and W alike); any other cbSize is ERROR_INVALID_PARAMETER before the menu is looked at, and a GET writes
@@ -832,21 +847,19 @@ static BOOL mii_get(HMENU h, UINT pos, BOOL bypos, MII *mi, bool ansi)
     MII t;
     UINT cb = 0;
     if (!mii_in(mi, &t, false, &cb)) return FALSE;
-    MenuRef m = get_menu(h);
-    if (!m) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     item snap;
     {
+        MenuRef m = get_menu(h);
+        if (!m) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         tt::ScopedLock l(menu_lock);
         item *i = find_item(m.get(), pos, bypos);
         if (!i) { tt_set_last_error(1456); return FALSE; }
         snap = *i;
         snap.sub_ref = nullptr;
     }
-    get_info(&snap, &t, ansi);
+    if (!get_info(&snap, &t, ansi)) return FALSE;
     t.cbSize = cb;
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(mi, cb, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    memcpy(mi, &t, cb);
+    if (!tt_poke_copy(mi, &t, cb)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static BOOL mii_insert(HMENU h, UINT pos, BOOL bypos, const MII *mi, bool ansi)
@@ -898,19 +911,23 @@ typedef struct { DWORD cbSize, fMask, dwStyle; UINT cyMax; HANDLE hbrBack; DWORD
  * with a NULL menu are ERROR_INVALID_PARAMETER). Bug: cbSize was ignored, NULL gave ERROR_INVALID_MENU_HANDLE */
 static WINAPI BOOL tt_GetMenuInfo(HMENU h, MENUINFO_ *mi)
 {
-    if (!mi || mi->cbSize != sizeof *mi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    MenuRef m = get_menu(h);
-    if (!m) { tt_set_last_error(1401); return FALSE; }
+    if (!mi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    MENUINFO_ snap{};
+    if (!tt_peek_copy(&snap, mi, sizeof snap)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (snap.cbSize != sizeof snap) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD style, help; UINT maxheight; HANDLE back; ULONG_PTR mdata;
     {
+        MenuRef m = get_menu(h);
+        if (!m) { tt_set_last_error(1401); return FALSE; }
         tt::ScopedLock l(menu_lock);
         style = m->style; maxheight = m->maxheight; back = m->back; help = m->help; mdata = m->mdata;
     }
-    if (mi->fMask & 0x10) mi->dwStyle = style;          /* MIM_STYLE */
-    if (mi->fMask & 0x01) mi->cyMax = maxheight;        /* MIM_MAXHEIGHT */
-    if (mi->fMask & 0x02) mi->hbrBack = back;           /* MIM_BACKGROUND */
-    if (mi->fMask & 0x04) mi->dwContextHelpID = help;   /* MIM_HELPID */
-    if (mi->fMask & 0x08) mi->dwMenuData = mdata;       /* MIM_MENUDATA */
+    if (snap.fMask & 0x10) snap.dwStyle = style;          /* MIM_STYLE */
+    if (snap.fMask & 0x01) snap.cyMax = maxheight;        /* MIM_MAXHEIGHT */
+    if (snap.fMask & 0x02) snap.hbrBack = back;           /* MIM_BACKGROUND */
+    if (snap.fMask & 0x04) snap.dwContextHelpID = help;   /* MIM_HELPID */
+    if (snap.fMask & 0x08) snap.dwMenuData = mdata;       /* MIM_MENUDATA */
+    if (!tt_poke_copy(mi, &snap, sizeof snap)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_SetMenuInfo(HMENU h, const MENUINFO_ *mi)
@@ -2672,11 +2689,11 @@ static WINAPI BOOL tt_SetMenuItemBitmaps(HMENU h, UINT pos, UINT flags, HANDLE u
 }
 static WINAPI int tt_GetMenuStringA(HMENU h, UINT pos, LPSTR buf, int n, UINT flags)
 {
-    MenuRef m = get_menu(h);
-    if (!m) return menu_string_fail(buf, n, ERROR_INVALID_PARAMETER);
     std::u16string text;
     bool found = false;
     {
+        MenuRef m = get_menu(h);
+        if (!m) return menu_string_fail(buf, n, ERROR_INVALID_PARAMETER);
         tt::ScopedLock l(menu_lock);
         item *i = find_item(m.get(), pos, flags & MF_BYPOSITION_);
         if (i) { found = true; text = i->text; }
@@ -2690,7 +2707,10 @@ static WINAPI int tt_GetMenuStringA(HMENU h, UINT pos, LPSTR buf, int n, UINT fl
     std::string tmp(cap, '\0');
     tt_utf16_to_acp_cut((const WCHAR *)text.data(), text.size(), tmp.data(), cap);
     size_t len = strlen(tmp.c_str());
-    memcpy(buf, tmp.c_str(), len + 1);
+    if (!tt_poke_copy(buf, tmp.c_str(), len + 1)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
     return (int)len;
 }
 static WINAPI BOOL tt_ModifyMenuA(HMENU h, UINT pos, UINT flags, UINT_PTR id, LPCSTR text)

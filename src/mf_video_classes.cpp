@@ -20,6 +20,7 @@
 #include "mf_ffmpeg.h"
 #include "mf_d3d.h"
 #include "util/com_box.h"
+#include "util/call_refs.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/file_save.h"
@@ -603,57 +604,61 @@ public:
         if (attrs && !probe_obj(attrs)) return E_INVALIDARG;
 
         if (*pclsid == CLSID_MFSourceReader_) {
+            tt::CallRefs refs;
+            auto hold_c = [&](void *p) { if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); }); };
             IMFByteStream_ *bs = nullptr;
             IMFMediaSource_ *ms = nullptr;
             HRESULT hr;
             { tt::AppCall app; hr = unk->QueryInterface(IID_IMFByteStream, (void **)&bs); }
             if (hr < 0 || !bs) { bs = nullptr; tt::AppCall app; hr = unk->QueryInterface(IID_IMFMediaSource, (void **)&ms); }
             if (hr < 0 || (!bs && !ms)) return E_NOINTERFACE;
+            if (bs) hold_c(bs);
+            if (ms) hold_c(ms);
 
             IMFSourceReader_ *sr = nullptr;
             if (bs) {
-                if (!probe_obj(bs, 17)) { tt::com_release_safe(bs); return E_NOINTERFACE; }
+                if (!probe_obj(bs, 17)) return E_NOINTERFACE;
                 typedef HRESULT (WINAPI *fn_t)(IMFByteStream_ *, IMFAttributes_ *, IMFSourceReader_ **);
                 fn_t fn = (fn_t)tt_builtin_lookup("mfreadwrite", "MFCreateSourceReaderFromByteStream");
                 hr = fn ? fn(bs, attrs, &sr) : E_NOTIMPL;
-                tt::com_release_safe(bs);
             } else {
-                if (!probe_obj(ms, 13)) { tt::com_release_safe(ms); return E_NOINTERFACE; }
+                if (!probe_obj(ms, 13)) return E_NOINTERFACE;
                 typedef HRESULT (WINAPI *fn_t)(tt::IUnknown *, IMFAttributes_ *, IMFSourceReader_ **);
                 fn_t fn = (fn_t)tt_builtin_lookup("mfreadwrite", "MFCreateSourceReaderFromMediaSource");
                 hr = fn ? fn(ms, attrs, &sr) : E_NOTIMPL;
-                tt::com_release_safe(ms);
             }
             if (hr < 0 || !sr) return hr < 0 ? hr : E_FAIL;
+            hold_c(sr);
             hr = sr->QueryInterface(*priid, out);
-            sr->Release();
             return hr;
         }
         if (*pclsid == CLSID_MFSinkWriter_) {
+            tt::CallRefs refs;
+            auto hold_c = [&](void *p) { if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); }); };
             IMFByteStream_ *bs = nullptr;
             IMFMediaSink_ *sink = nullptr;
             HRESULT hr;
             { tt::AppCall app; hr = unk->QueryInterface(IID_IMFByteStream, (void **)&bs); }
             if (hr < 0 || !bs) { bs = nullptr; tt::AppCall app; hr = unk->QueryInterface(IID_IMFMediaSink, (void **)&sink); }
             if (hr < 0 || (!bs && !sink)) return E_NOINTERFACE;
+            if (bs) hold_c(bs);
+            if (sink) hold_c(sink);
 
             tt::IUnknown *sw = nullptr;
             if (bs) {
-                if (!probe_obj(bs, 17)) { tt::com_release_safe(bs); return E_NOINTERFACE; }
+                if (!probe_obj(bs, 17)) return E_NOINTERFACE;
                 typedef HRESULT (WINAPI *fn_t)(const WCHAR *, IMFByteStream_ *, IMFAttributes_ *, tt::IUnknown **);
                 fn_t fn = (fn_t)tt_builtin_lookup("mfreadwrite", "MFCreateSinkWriterFromURL");
                 hr = fn ? fn(nullptr, bs, attrs, &sw) : E_NOTIMPL;
-                tt::com_release_safe(bs);
             } else {
-                if (!probe_obj(sink, 10)) { tt::com_release_safe(sink); return E_NOINTERFACE; }
+                if (!probe_obj(sink, 10)) return E_NOINTERFACE;
                 typedef HRESULT (WINAPI *fn_t)(IMFMediaSink_ *, IMFAttributes_ *, tt::IUnknown **);
                 fn_t fn = (fn_t)tt_builtin_lookup("mfreadwrite", "MFCreateSinkWriterFromMediaSink");
                 hr = fn ? fn(sink, attrs, &sw) : E_NOTIMPL;
-                tt::com_release_safe(sink);
             }
             if (hr < 0 || !sw) return hr < 0 ? hr : E_FAIL;
+            hold_c(sw);
             hr = sw->QueryInterface(*priid, out);
-            sw->Release();
             return hr;
         }
         return CLASS_E_CLASSNOTAVAILABLE_v;
@@ -1037,8 +1042,11 @@ public:
             if (flags & 0x1u /* MFT_SET_TYPE_TEST_ONLY */) return S_OK;
             HRESULT hr = tt_mf_create_media_type(&cloned);
             if (hr < 0 || !cloned) return hr < 0 ? hr : E_OUTOFMEMORY;
+            tt::CallRefs crefs;
+            crefs.hold(cloned, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); });
             { tt::AppCall app; hr = type->CopyAllItems(cloned); }
-            if (hr < 0) { cloned->Release(); return hr; }
+            if (hr < 0) return hr;
+            crefs.give(cloned);
         } else if (flags & 0x1u) {
             return S_OK;
         }
@@ -1075,8 +1083,11 @@ public:
             if (flags & 0x1u /* MFT_SET_TYPE_TEST_ONLY */) return S_OK;
             HRESULT hr = tt_mf_create_media_type(&cloned);
             if (hr < 0 || !cloned) return hr < 0 ? hr : E_OUTOFMEMORY;
+            tt::CallRefs crefs;
+            crefs.hold(cloned, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); });
             { tt::AppCall app; hr = type->CopyAllItems(cloned); }
-            if (hr < 0) { cloned->Release(); return hr; }
+            if (hr < 0) return hr;
+            crefs.give(cloned);
         } else if (flags & 0x1u) {
             return S_OK;
         }
@@ -1269,6 +1280,11 @@ public:
         if (bufs[0].dwStreamID != 0) return MF_E_INVALIDSTREAMNUMBER;
         if (bufs[0].pSample && !probe_obj(bufs[0].pSample, 43)) return E_INVALIDARG;
 
+        tt::CallRefs refs;
+        auto hold_c = [&](void *p) { if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); }); };
+        auto hold_ul = [&](IMFMediaBuffer_ *b) { if (b) refs.hold(b, [](void *q) { tt::AppCall a; static_cast<IMFMediaBuffer_ *>(q)->Unlock(); }); };
+        auto hold_box = [&](MtBox *b) { if (b) refs.hold(b, [](void *q) { static_cast<MtBox *>(q)->unpin(); }); };
+
         /* Minimal valid H.264 Annex-B AUD NAL unit (00 00 00 01 09 10) preserving timestamp/duration */
         static const BYTE aud_nal[6] = { 0x00, 0x00, 0x00, 0x01, 0x09, 0x10 };
         IMFSample_ *out_sample = bufs[0].pSample;
@@ -1281,13 +1297,12 @@ public:
             if (bc > 0) {
                 { tt::AppCall app; bhr = out_sample->GetBufferByIndex(0, &caller_buf); }
                 if (bhr < 0 || !caller_buf) return bhr < 0 ? bhr : E_FAIL;
-                if (!probe_obj(caller_buf, 8)) { tt::com_release_safe(caller_buf); return E_INVALIDARG; }
+                hold_c(caller_buf);
+                if (!probe_obj(caller_buf, 8)) return E_INVALIDARG;
                 DWORD max_len = 0;
                 { tt::AppCall app; bhr = caller_buf->GetMaxLength(&max_len); }
-                if (bhr < 0 || max_len < sizeof(aud_nal)) {
-                    tt::com_release_safe(caller_buf);
+                if (bhr < 0 || max_len < sizeof(aud_nal))
                     return bhr < 0 ? bhr : MF_E_BUFFERTOOSMALL;
-                }
             }
         }
 
@@ -1322,14 +1337,11 @@ public:
                 }
             }
         }
-        if (lock_hr < 0) {
-            tt::com_release_safe(caller_buf);
-            return lock_hr;
-        }
-        if (!in_sample && payload.size() == 0) {
-            tt::com_release_safe(caller_buf);
-            return MF_E_TRANSFORM_NEED_MORE_INPUT;
-        }
+        if (in_sample) hold_c(in_sample);
+        if (in_box) hold_box(in_box);
+        if (out_box) hold_box(out_box);
+        if (lock_hr < 0) return lock_hr;
+        if (!in_sample && payload.size() == 0) return MF_E_TRANSFORM_NEED_MORE_INPUT;
         if (in_sample) {
             {
                 tt::AppCall app;
@@ -1354,24 +1366,26 @@ public:
             HRESULT chr = E_FAIL;
             if (w > 0 && h > 0) { tt::AppCall app; chr = in_sample->ConvertToContiguousBuffer(&ib); }
             if (chr >= 0 && ib) {
+                hold_c(ib);
                 tt::TryBuf in_copy;
                 DWORD in_slen = 0;
                 if (probe_obj(ib, 5)) {
                     BYTE *sp = nullptr; DWORD slen = 0;
                     HRESULT lhr;
                     { tt::AppCall app; lhr = ib->Lock(&sp, nullptr, &slen); }
-                    if (lhr >= 0 && sp) {
-                        if (slen > 0 && slen <= 64u * 1024u * 1024u && tt_mem_readable(sp, slen)) {
+                    if (lhr >= 0) {
+                        hold_ul(ib);
+                        if (sp && slen > 0 && slen <= 64u * 1024u * 1024u && tt_mem_readable(sp, slen)) {
                             static const BYTE zpad[TT_OVERREAD] = {};
                             if (in_copy.append(sp, slen) && in_copy.append(zpad, sizeof(zpad)))
                                 in_slen = slen;
                             else
                                 in_copy = tt::TryBuf();
                         }
-                        { tt::AppCall app; ib->Unlock(); }
+                        refs.undo(ib);
                     }
                 }
-                tt::com_release_safe(ib);
+                refs.undo(ib);
                 if (in_slen > 0) {
                     tt::ScopedLock l(lock_);
                     if (encode_sample_locked((const BYTE *)in_copy.data(), in_slen, in_sub, w, h, fps_n, fps_d, (int)br, out_ts, out_dur) && !encoded_q_.empty()) {
@@ -1382,16 +1396,13 @@ public:
                 }
             }
 #endif
-            if (in_box) in_box->unpin();
-            if (out_box) out_box->unpin();
-            tt::com_release_safe(in_sample);
+            if (out_box) { refs.undo(out_box); out_box = nullptr; }
+            if (in_box) { refs.undo(in_box); in_box = nullptr; }
+            refs.undo(in_sample);
             in_sample = nullptr;
         }
         if (payload.size() == 0) {
-            if (!payload.append(aud_nal, sizeof(aud_nal))) {
-                tt::com_release_safe(caller_buf);
-                return E_OUTOFMEMORY;
-            }
+            if (!payload.append(aud_nal, sizeof(aud_nal))) return E_OUTOFMEMORY;
         }
         if (caller_buf) {
             DWORD max_len = 0;
@@ -1405,7 +1416,6 @@ public:
                     encoded_ts_.push_front({ (int64_t)out_ts, (int64_t)out_dur });
                 }
 #endif
-                tt::com_release_safe(caller_buf);
                 return bhr < 0 ? bhr : MF_E_BUFFERTOOSMALL;
             }
         }
@@ -1413,7 +1423,8 @@ public:
         bool created = false;
         if (!out_sample) {
             HRESULT hr = tt_mf_create_sample(&out_sample);
-            if (hr < 0 || !out_sample) { tt::com_release_safe(caller_buf); return hr < 0 ? hr : E_OUTOFMEMORY; }
+            if (hr < 0 || !out_sample) return hr < 0 ? hr : E_OUTOFMEMORY;
+            hold_c(out_sample);
             created = true;
         }
 
@@ -1421,31 +1432,33 @@ public:
         bool added_buf = false;
         if (!buf) {
             HRESULT hr = tt_mf_create_memory_buffer((DWORD)payload.size(), &buf);
-            if (hr < 0 || !buf) {
-                if (created) out_sample->Release();
-                return hr < 0 ? hr : E_OUTOFMEMORY;
-            }
+            if (hr < 0 || !buf) return hr < 0 ? hr : E_OUTOFMEMORY;
+            hold_c(buf);
             added_buf = true;
         }
         BYTE *dst = nullptr;
+        DWORD lock_max = 0;
         HRESULT hr;
-        { tt::AppCall app; hr = buf->Lock(&dst, nullptr, nullptr); }
-        if (hr >= 0 && dst) {
-            if (tt_mem_writable(dst, payload.size())) {
-                memcpy(dst, payload.data(), payload.size());
-                { tt::AppCall app; buf->Unlock(); }
-                { tt::AppCall app; hr = buf->SetCurrentLength((DWORD)payload.size()); }
-            } else {
-                { tt::AppCall app; buf->Unlock(); }
+        { tt::AppCall app; hr = buf->Lock(&dst, &lock_max, nullptr); }
+        if (hr >= 0) {
+            hold_ul(buf);
+            bool unlocked = false;
+            if (!dst) {
                 hr = E_POINTER;
+            } else if (lock_max < payload.size()) {
+                hr = MF_E_BUFFERTOOSMALL;
+            } else if (!tt_mem_writable(dst, payload.size())) {
+                hr = E_POINTER;
+            } else {
+                memcpy(dst, payload.data(), payload.size());
+                refs.undo(buf);   /* unlocks buf before SetCurrentLength */
+                unlocked = true;
+                { tt::AppCall app; hr = buf->SetCurrentLength((DWORD)payload.size()); }
             }
+            if (!unlocked) refs.undo(buf);
         }
         if (hr >= 0 && added_buf) { tt::AppCall app; hr = out_sample->AddBuffer(buf); }
-        tt::com_release_safe(buf);
-        if (hr < 0) {
-            if (created) out_sample->Release();
-            return hr;
-        }
+        if (hr < 0) return hr;
         {
             tt::AppCall app;
             if (has_ts) out_sample->SetSampleTime(out_ts);
@@ -1453,7 +1466,10 @@ public:
         }
         bufs[0].dwStatus = 0;
         bufs[0].pEvents = nullptr;
-        if (created) bufs[0].pSample = out_sample;
+        if (created) {
+            refs.give(out_sample);
+            bufs[0].pSample = out_sample;
+        }
         return S_OK;
     }
 };

@@ -2100,13 +2100,12 @@ static bool hl_com_inited()
 
 static bool hl_valid_com(const void *p)
 {
-    if (!p || !tt_mem_readable(p, sizeof(void *))) return false;
-    void *vt = nullptr;
-    memcpy(&vt, p, sizeof(vt));
-    if (!vt || !tt_mem_readable(vt, 3 * sizeof(void *))) return false;
-    void *slots[3] = {};
-    memcpy(slots, vt, sizeof(slots));
-    return slots[0] && slots[1] && slots[2];
+    return tt_probe_com_iface(p, 3, true);
+}
+
+static void hold_co_hl(tt::CallRefs &refs, void *p)
+{
+    if (p) refs.hold(p, co_free_hl);
 }
 
 static WINAPI HRESULT tt_HlinkCreateFromMoniker(ttcom::IMoniker *pimkTrgt, const WCHAR *pwzLocation,
@@ -2117,18 +2116,21 @@ static WINAPI HRESULT tt_HlinkCreateFromMoniker(ttcom::IMoniker *pimkTrgt, const
     if (!ppvObj || !tt_mem_writable(ppvObj, sizeof(void *))) return E_INVALIDARG_;
     *ppvObj = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+    if (pimkTrgt && !hl_valid_com(pimkTrgt)) return E_INVALIDARG_;
+    if (pihlsite && !hl_valid_com(pihlsite)) return E_INVALIDARG_;
     if (!hl_com_inited()) return (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
     if (piunkOuter) return CLASS_E_NOAGG_;
     GUID iid;
     memcpy(&iid, riid, sizeof iid);
 
+    tt::CallRefs refs;
     StdHlink *hl = new (std::nothrow) StdHlink();
     if (!hl) return E_OUTOFMEMORY;
+    hold_com_hl(refs, hl);
     HRESULT hr = hl->SetMonikerReference(HLINKSETF_TARGET_ | HLINKSETF_LOCATION_, pimkTrgt, pwzLocation);
     if (SUCCEEDED(hr) && pwzFriendlyName) hr = hl->SetFriendlyName(pwzFriendlyName);
     if (SUCCEEDED(hr) && pihlsite) hr = hl->SetHlinkSite(pihlsite, dwSiteData);
     if (SUCCEEDED(hr)) hr = hl->QueryInterface(iid, ppvObj);
-    hl->Release();
     return hr;
 }
 
@@ -2140,6 +2142,7 @@ static WINAPI HRESULT tt_HlinkCreateFromString(const WCHAR *pwzTarget, const WCH
     if (!ppvObj || !tt_mem_writable(ppvObj, sizeof(void *))) return E_INVALIDARG_;
     *ppvObj = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+    if (pihlsite && !hl_valid_com(pihlsite)) return E_INVALIDARG_;
     if (!hl_com_inited()) return (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
     if (piunkOuter) return CLASS_E_NOAGG_;
     GUID iid;
@@ -2170,21 +2173,22 @@ static WINAPI HRESULT tt_HlinkCreateFromString(const WCHAR *pwzTarget, const WCH
         has_loc = true;
     }
 
+    tt::CallRefs refs;
     StdHlink *hl = new (std::nothrow) StdHlink();
     if (!hl) return E_OUTOFMEMORY;
+    hold_com_hl(refs, hl);
     HRESULT hr = hl->SetStringReference(HLINKSETF_TARGET_ | HLINKSETF_LOCATION_,
                                         has_tgt ? (const WCHAR *)tgt_s.c_str() : nullptr,
                                         has_loc ? (const WCHAR *)loc_s.c_str() : nullptr);
     if (SUCCEEDED(hr) && pwzFriendlyName) hr = hl->SetFriendlyName(pwzFriendlyName);
     if (SUCCEEDED(hr) && pihlsite) hr = hl->SetHlinkSite(pihlsite, dwSiteData);
     if (SUCCEEDED(hr)) hr = hl->QueryInterface(iid, ppvObj);
-    hl->Release();
     return hr;
 }
 
 static bool extract_url_from_data_object(IDataObject_hl *pDataObj, std::u16string &url_out)
 {
-    if (!pDataObj) return false;
+    if (!pDataObj || !tt_probe_com_slots(pDataObj, {3})) return false;
     auto regcf = api_hl<UINT (WINAPI *)(const char *)>("user32", "RegisterClipboardFormatA");
     auto relstg = api_hl<void (WINAPI *)(STGMEDIUM_hl *)>("ole32", "ReleaseStgMedium");
 
@@ -2196,7 +2200,9 @@ static bool extract_url_from_data_object(IDataObject_hl *pDataObj, std::u16strin
         if (!cf) continue;
         FORMATETC_hl fe = { cf, nullptr, 1 /* DVASPECT_CONTENT */, -1, 1 /* TYMED_HGLOBAL */ };
         STGMEDIUM_hl stg = {};
-        if (SUCCEEDED(pDataObj->GetData(&fe, &stg))) {
+        HRESULT ghr;
+        { tt::AppCall app; ghr = pDataObj->GetData(&fe, &stg); }
+        if (SUCCEEDED(ghr)) {
             bool ok = false;
             if (stg.tymed == 1 && stg.h) {
                 SIZE_T sz = tt_GlobalSize(stg.h);
@@ -2237,7 +2243,7 @@ static bool extract_url_from_data_object(IDataObject_hl *pDataObj, std::u16strin
 
 static WINAPI HRESULT tt_HlinkQueryCreateFromData(IDataObject_hl *piDataObj)
 {
-    if (!piDataObj) return E_INVALIDARG_;
+    if (!piDataObj || !tt_probe_com_slots(piDataObj, {5})) return E_INVALIDARG_;
     auto regcf = api_hl<UINT (WINAPI *)(const char *)>("user32", "RegisterClipboardFormatA");
     WORD cf_urlw = regcf ? (WORD)regcf("UniformResourceLocatorW") : 0;
     WORD cf_urla = regcf ? (WORD)regcf("UniformResourceLocator") : 0;
@@ -2245,7 +2251,9 @@ static WINAPI HRESULT tt_HlinkQueryCreateFromData(IDataObject_hl *piDataObj)
     for (WORD cf : fmts) {
         if (!cf) continue;
         FORMATETC_hl fe = { cf, nullptr, 1, -1, 1 };
-        if (piDataObj->QueryGetData(&fe) == S_OK) return S_OK;
+        HRESULT qhr;
+        { tt::AppCall app; qhr = piDataObj->QueryGetData(&fe); }
+        if (qhr == S_OK) return S_OK;
     }
     return S_FALSE;
 }
@@ -2256,7 +2264,8 @@ static WINAPI HRESULT tt_HlinkCreateFromData(IDataObject_hl *piDataObj, IHlinkSi
 {
     if (!ppvObj || !tt_mem_writable(ppvObj, sizeof(void *))) return E_INVALIDARG_;
     *ppvObj = nullptr;
-    if (!piDataObj || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+    if (!piDataObj || !tt_probe_com_slots(piDataObj, {3}) || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+    if (pihlsite && !hl_valid_com(pihlsite)) return E_INVALIDARG_;
     std::u16string url;
     if (!extract_url_from_data_object(piDataObj, url)) return (HRESULT)0x80040064; /* DV_E_FORMATETC */
     return tt_HlinkCreateFromString((const WCHAR *)url.c_str(), nullptr, nullptr, pihlsite, dwSiteData, piunkOuter, riid, ppvObj);
@@ -2279,56 +2288,56 @@ static WINAPI HRESULT tt_HlinkClone(IHlink_hl *pihl, const GUID *riid, IHlinkSit
 {
     if (!ppvObj || !tt_mem_writable(ppvObj, sizeof(void *))) return E_INVALIDARG_;
     *ppvObj = nullptr;
-    if (!pihl || !hl_valid_com(pihl) || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+    if (!pihl || !tt_probe_com_slots(pihl, {6, 10, 12, 16}) || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
     if (pihlsiteForClone && !hl_valid_com(pihlsiteForClone)) return E_INVALIDARG_;
 
+    tt::CallRefs refs;
     ttcom::IMoniker *mk = nullptr, *clone_mk = nullptr;
     WCHAR *loc = nullptr, *fn = nullptr, *frame = nullptr, *params = nullptr;
-    HRESULT hr = pihl->GetMonikerReference(HLINKGETREF_DEFAULT_, &mk, &loc);
+    HRESULT hr;
+    { tt::AppCall app; hr = pihl->GetMonikerReference(HLINKGETREF_DEFAULT_, &mk, &loc); }
     if (FAILED(hr)) return hr;
+    if (mk) hold_com_hl(refs, mk);
+    if (loc) hold_co_hl(refs, loc);
 
     if (mk) {
         auto csh = api_hl<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_hl **)>("ole32", "CreateStreamOnHGlobal");
         auto save = api_hl<HRESULT (WINAPI *)(tt::IUnknown *, IStream_hl *)>("ole32", "OleSaveToStream");
         auto load = api_hl<HRESULT (WINAPI *)(IStream_hl *, const GUID *, void **)>("ole32", "OleLoadFromStream");
         HRESULT chr = E_FAIL_;
-        if (csh && save && load) {
+        if (csh && save && load && hl_valid_com(mk)) {
             IStream_hl *stm = nullptr;
             chr = csh(nullptr, TRUE, &stm);
             if (SUCCEEDED(chr) && stm) {
+                hold_com_hl(refs, stm);
                 chr = save(mk, stm);
-                if (SUCCEEDED(chr)) chr = stm->Seek(0, 0, nullptr);
+                if (SUCCEEDED(chr)) { tt::AppCall app; chr = stm->Seek(0, 0, nullptr); }
                 if (SUCCEEDED(chr)) chr = load(stm, &IID_IMoniker_hl, (void **)&clone_mk);
-                stm->Release();
+                if (SUCCEEDED(chr) && clone_mk) hold_com_hl(refs, clone_mk);
+                refs.undo(stm);
             }
         }
-        mk->Release();
-        if (FAILED(chr)) {
-            co_free_hl(loc);
-            return chr;
-        }
+        refs.undo(mk);
+        if (FAILED(chr)) return chr;
     }
 
-    pihl->GetFriendlyName(0, &fn);
-    pihl->GetTargetFrameName(&frame);
-    pihl->GetAdditionalParams(&params);
+    { tt::AppCall app; pihl->GetFriendlyName(0, &fn); }
+    if (fn) hold_co_hl(refs, fn);
+    { tt::AppCall app; pihl->GetTargetFrameName(&frame); }
+    if (frame) hold_co_hl(refs, frame);
+    { tt::AppCall app; pihl->GetAdditionalParams(&params); }
+    if (params) hold_co_hl(refs, params);
 
     IHlink_hl *nhl = nullptr;
     hr = tt_HlinkCreateFromMoniker(clone_mk, loc, fn, pihlsiteForClone, dwSiteData, nullptr, &IID_IHlink_hl, (void **)&nhl);
     if (SUCCEEDED(hr) && nhl) {
+        hold_com_hl(refs, nhl);
         if (frame) nhl->SetTargetFrameName(frame);
         if (params) nhl->SetAdditionalParams(params);
         GUID iid;
         memcpy(&iid, riid, sizeof iid);
         hr = nhl->QueryInterface(iid, ppvObj);
-        nhl->Release();
     }
-
-    if (clone_mk) clone_mk->Release();
-    co_free_hl(loc);
-    co_free_hl(fn);
-    co_free_hl(frame);
-    co_free_hl(params);
     return hr;
 }
 
@@ -2336,8 +2345,16 @@ static WINAPI HRESULT tt_HlinkNavigate(IHlink_hl *pihl, IHlinkFrame_hl *pihlfram
                                        ttcom::IBindCtx *pbc, IBindStatusCallback_hl *pibsc,
                                        IHlinkBrowseContext_hl *pihlbc)
 {
-    if (pihlframe) return pihlframe->Navigate(grfHLNF, pbc, pibsc, pihl);
-    if (pihl) return pihl->Navigate(grfHLNF, pbc, pibsc, pihlbc);
+    if (pihlframe) {
+        if (!tt_probe_com_slots(pihlframe, {5})) return E_INVALIDARG_;
+        tt::AppCall app;
+        return pihlframe->Navigate(grfHLNF, pbc, pibsc, pihl);
+    }
+    if (pihl) {
+        if (!tt_probe_com_slots(pihl, {14})) return E_INVALIDARG_;
+        tt::AppCall app;
+        return pihl->Navigate(grfHLNF, pbc, pibsc, pihlbc);
+    }
     return S_OK;
 }
 
@@ -2348,16 +2365,17 @@ static WINAPI HRESULT tt_HlinkNavigateToStringReference(const WCHAR *pwzTarget, 
                                                         IHlinkBrowseContext_hl *pihlbc)
 {
     if (!hl_com_inited()) return (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
-    if ((pihlsite && !hl_valid_com(pihlsite)) || (pihlframe && !hl_valid_com(pihlframe)) ||
+    if ((pihlsite && !hl_valid_com(pihlsite)) || (pihlframe && !tt_probe_com_slots(pihlframe, {5})) ||
         (pibc && !hl_valid_com(pibc)) || (pibsc && !hl_valid_com(pibsc)) ||
         (pihlbc && !hl_valid_com(pihlbc)))
         return E_INVALIDARG_;
+    tt::CallRefs refs;
     IHlink_hl *hl = nullptr;
     HRESULT hr = tt_HlinkCreateFromString(pwzTarget, pwzLocation, nullptr, pihlsite, dwSiteData, nullptr,
                                           &IID_IHlink_hl, (void **)&hl);
     if (SUCCEEDED(hr) && hl) {
+        hold_com_hl(refs, hl);
         hr = tt_HlinkNavigate(hl, pihlframe, grfHLNF, pibc, pibsc, pihlbc);
-        hl->Release();
     }
     return hr;
 }
@@ -2366,9 +2384,11 @@ static WINAPI HRESULT tt_HlinkOnNavigate(IHlinkFrame_hl *pihlframe, IHlinkBrowse
                                          DWORD grfHLNF, ttcom::IMoniker *pimkTarget, const WCHAR *pwzLocation,
                                          const WCHAR *pwzFriendlyName, ULONG *puHLID)
 {
-    if (!pihlbc) return E_INVALIDARG_;
-    HRESULT hr = pihlbc->OnNavigateHlink(grfHLNF, pimkTarget, pwzLocation, pwzFriendlyName, puHLID);
-    if (SUCCEEDED(hr) && pihlframe) hr = pihlframe->OnNavigate(grfHLNF, pimkTarget, pwzLocation, pwzFriendlyName, 0);
+    if (!pihlbc || !tt_probe_com_slots(pihlbc, {9})) return E_INVALIDARG_;
+    if (pihlframe && !tt_probe_com_slots(pihlframe, {6})) return E_INVALIDARG_;
+    HRESULT hr;
+    { tt::AppCall app; hr = pihlbc->OnNavigateHlink(grfHLNF, pimkTarget, pwzLocation, pwzFriendlyName, puHLID); }
+    if (SUCCEEDED(hr) && pihlframe) { tt::AppCall app; hr = pihlframe->OnNavigate(grfHLNF, pimkTarget, pwzLocation, pwzFriendlyName, 0); }
     return hr;
 }
 
@@ -2377,7 +2397,13 @@ static WINAPI HRESULT tt_HlinkUpdateStackItem(IHlinkFrame_hl *pihlframe, IHlinkB
                                               const WCHAR *pwzLocation, const WCHAR *pwzFriendlyName)
 {
     if (!pihlframe && !pihlbc) return E_INVALIDARG_;
-    if (pihlframe) return pihlframe->UpdateHlink(uHLID, pimkTrgt, pwzLocation, pwzFriendlyName);
+    if (pihlframe) {
+        if (!tt_probe_com_slots(pihlframe, {7})) return E_INVALIDARG_;
+        tt::AppCall app;
+        return pihlframe->UpdateHlink(uHLID, pimkTrgt, pwzLocation, pwzFriendlyName);
+    }
+    if (!tt_probe_com_slots(pihlbc, {10})) return E_INVALIDARG_;
+    tt::AppCall app;
     return pihlbc->UpdateHlink(uHLID, pimkTrgt, pwzLocation, pwzFriendlyName);
 }
 
@@ -2816,7 +2842,7 @@ static WINAPI HRESULT tt_HlinkCreateShortcutFromMoniker(DWORD grfHLSHORTCUTF, tt
 {
     if (!ppwzShortcutFile || !tt_mem_writable(ppwzShortcutFile, sizeof(WCHAR *))) return E_INVALIDARG_;
     *ppwzShortcutFile = nullptr;
-    if (!pimkTarget || !tt_mem_readable(pimkTarget, sizeof(void *))) return E_INVALIDARG_;
+    if (!pimkTarget || !hl_valid_com(pimkTarget)) return E_INVALIDARG_;
     std::u16string target = moniker_display_name(pimkTarget);
     if (target.empty()) return E_FAIL_;
     return tt_HlinkCreateShortcutFromString(grfHLSHORTCUTF, (const WCHAR *)target.c_str(),
@@ -2829,19 +2855,16 @@ static WINAPI HRESULT tt_HlinkCreateShortcut(DWORD grfHLSHORTCUTF, IHlink_hl *pi
 {
     if (!ppwzShortcutFile || !tt_mem_writable(ppwzShortcutFile, sizeof(WCHAR *))) return E_INVALIDARG_;
     *ppwzShortcutFile = nullptr;
-    if (!pihl || !tt_mem_readable(pihl, sizeof(void *))) return E_INVALIDARG_;
+    if (!pihl || !tt_probe_com_slots(pihl, {8})) return E_INVALIDARG_;
+    tt::CallRefs refs;
     WCHAR *tgt = nullptr;
     WCHAR *loc = nullptr;
-    HRESULT hr = pihl->GetStringReference(HLINKGETREF_DEFAULT_, &tgt, &loc);
-    if (FAILED(hr) || !tgt) {
-        if (tgt) co_free_hl(tgt);
-        if (loc) co_free_hl(loc);
-        return FAILED(hr) ? hr : E_FAIL_;
-    }
-    hr = tt_HlinkCreateShortcutFromString(grfHLSHORTCUTF, tgt, loc, pwzDir, pwzFileName, ppwzShortcutFile, dwReserved);
-    co_free_hl(tgt);
-    if (loc) co_free_hl(loc);
-    return hr;
+    HRESULT hr;
+    { tt::AppCall app; hr = pihl->GetStringReference(HLINKGETREF_DEFAULT_, &tgt, &loc); }
+    if (tgt) hold_co_hl(refs, tgt);
+    if (loc) hold_co_hl(refs, loc);
+    if (FAILED(hr) || !tgt) return FAILED(hr) ? hr : E_FAIL_;
+    return tt_HlinkCreateShortcutFromString(grfHLSHORTCUTF, tgt, loc, pwzDir, pwzFileName, ppwzShortcutFile, dwReserved);
 }
 
 static WINAPI HRESULT tt_HlinkResolveShortcutToString(const WCHAR *pwzShortcutFileName,
@@ -2964,14 +2987,14 @@ static WINAPI HRESULT tt_HlinkResolveShortcut(const WCHAR *pwzShortcutFileName, 
     if (!ppvObj || !tt_mem_writable(ppvObj, sizeof(void *))) return E_INVALIDARG_;
     *ppvObj = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+    tt::CallRefs refs;
     WCHAR *tgt = nullptr;
     WCHAR *loc = nullptr;
     HRESULT hr = tt_HlinkResolveShortcutToString(pwzShortcutFileName, &tgt, &loc);
     if (FAILED(hr)) return hr;
-    hr = tt_HlinkCreateFromString(tgt, loc, nullptr, pihlsite, dwSiteData, piunkOuter, riid, ppvObj);
-    if (tgt) co_free_hl(tgt);
-    if (loc) co_free_hl(loc);
-    return hr;
+    if (tgt) hold_co_hl(refs, tgt);
+    if (loc) hold_co_hl(refs, loc);
+    return tt_HlinkCreateFromString(tgt, loc, nullptr, pihlsite, dwSiteData, piunkOuter, riid, ppvObj);
 }
 
 static WINAPI HRESULT tt_hlink_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)

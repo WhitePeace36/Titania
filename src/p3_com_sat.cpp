@@ -16,6 +16,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/call_refs.h"
 #include "util/unwind_undo.h"
 #include "util/endian.h"
 #include "util/pe_view.h"
@@ -2307,21 +2308,28 @@ struct RoPropertySetViewImpl final : IMapView_PropertySet_wt_ {
         *second = nullptr;
         if (entries.size() < 2) return S_OK;
         size_t mid = entries.size() / 2;
+        tt::CallRefs refs;
         std::map<std::u16string, tt::IInspectable *> left, right;
         size_t idx = 0;
         for (const auto &kv : entries) {
-            if (kv.second) tt::com_addref_safe(kv.second);
-            if (idx < mid) left.emplace(kv.first, kv.second);
-            else right.emplace(kv.first, kv.second);
+            tt::IInspectable *val = nullptr;
+            if (kv.second && tt::com_addref_safe(kv.second)) {
+                val = kv.second;
+                refs.hold(val, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
+            }
+            if (idx < mid) left.emplace(kv.first, val);
+            else right.emplace(kv.first, val);
             idx++;
         }
         RoPropertySetViewImpl *v1 = new (std::nothrow) RoPropertySetViewImpl(std::move(left));
         RoPropertySetViewImpl *v2 = new (std::nothrow) RoPropertySetViewImpl(std::move(right));
         if (!v1 || !v2) {
-            if (v1) v1->Release(); else for (auto &kv : left) tt::com_release_safe(kv.second);
-            if (v2) v2->Release(); else for (auto &kv : right) tt::com_release_safe(kv.second);
+            if (v1) { v1->entries.clear(); v1->Release(); }
+            if (v2) { v2->entries.clear(); v2->Release(); }
             return E_OUTOFMEMORY;
         }
+        for (const auto &kv : v1->entries) if (kv.second) refs.give(kv.second);
+        for (const auto &kv : v2->entries) if (kv.second) refs.give(kv.second);
         *first = v1;
         *second = v2;
         return S_OK;
@@ -2441,23 +2449,29 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
     {
         if (!view || !tt_mem_writable(view, sizeof(*view))) return E_POINTER;
         *view = nullptr;
-        std::vector<std::pair<std::u16string, InspRef>> items;
+        tt::CallRefs refs;
+        using ItemVec = std::vector<std::pair<std::u16string, InspRef>>;
+        auto *items = new (std::nothrow) ItemVec();
+        if (!items) return E_OUTOFMEMORY;
+        refs.hold(items, [](void *p) { delete static_cast<ItemVec *>(p); });
         {
             tt::ScopedLock l(lock);
-            items.reserve(entries.size());
-            for (const auto &kv : entries) items.emplace_back(kv.first, kv.second);
+            items->reserve(entries.size());
+            for (const auto &kv : entries) items->emplace_back(kv.first, kv.second);
         }
         std::map<std::u16string, tt::IInspectable *> snap;
-        for (const auto &it : items) {
+        for (const auto &it : *items) {
             tt::IInspectable *p = it.second ? it.second->p : nullptr;
-            if (p) tt::com_addref_safe(p);
-            snap.emplace(it.first, p);
+            tt::IInspectable *val = nullptr;
+            if (p && tt::com_addref_safe(p)) {
+                val = p;
+                refs.hold(val, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
+            }
+            snap.emplace(it.first, val);
         }
         RoPropertySetViewImpl *v = new (std::nothrow) RoPropertySetViewImpl(std::move(snap));
-        if (!v) {
-            for (auto &kv : snap) tt::com_release_safe(kv.second);
-            return E_OUTOFMEMORY;
-        }
+        if (!v) return E_OUTOFMEMORY;
+        for (const auto &kv : v->entries) if (kv.second) refs.give(kv.second);
         *view = v;
         return S_OK;
     }
@@ -2643,7 +2657,7 @@ struct DtcTransactionImpl final : ITransaction_ {
     }
     HRESULT WINAPI GetTransactionInfo(XACTTRANSINFO_ *pinfo) override
     {
-        if (!pinfo) return E_INVALIDARG;
+        if (!tt_probe_write_obj(pinfo)) return E_INVALIDARG;
         *pinfo = info;
         return S_OK;
     }
@@ -2700,7 +2714,7 @@ struct DtcDispenserImpl final : ITransactionDispenser_ {
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetOptionsObject(ITransactionOptions_ **ppOptions) override
     {
-        if (!ppOptions) return E_INVALIDARG;
+        if (!tt_probe_out_ptr((void **)ppOptions)) return E_INVALIDARG;
         *ppOptions = new (std::nothrow) DtcOptionsImpl();
         return *ppOptions ? S_OK : E_OUTOFMEMORY;
     }
@@ -2708,7 +2722,7 @@ struct DtcDispenserImpl final : ITransactionDispenser_ {
                                     ITransactionOptions_ *, ITransaction_ **ppTx) override
     {
         if (punkOuter) return (HRESULT)0x80040110; /* CLASS_E_NOAGGREGATION */
-        if (!ppTx) return E_INVALIDARG;
+        if (!tt_probe_out_ptr((void **)ppTx)) return E_INVALIDARG;
         *ppTx = new (std::nothrow) DtcTransactionImpl(isoLevel, isoFlags);
         return *ppTx ? S_OK : E_OUTOFMEMORY;
     }
@@ -2718,11 +2732,11 @@ static CDECL HRESULT tt_DtcGetTransactionManager(const char *pszHost, const char
                                                  DWORD dwReserved1, WORD wcbReserved2, void *pvReserved2, void **ppv)
 {
     (void)pszHost; (void)pszTmName; (void)dwReserved1; (void)wcbReserved2; (void)pvReserved2;
-    if (!riid || !ppv) return E_INVALIDARG;
-    *ppv = nullptr;
+    GUID iid{};
+    if (!tt_probe_read_guid(riid, &iid) || !tt_probe_out_ptr(ppv)) return E_INVALIDARG;
     DtcDispenserImpl *d = new (std::nothrow) DtcDispenserImpl();
     if (!d) return E_OUTOFMEMORY;
-    HRESULT hr = d->QueryInterface(*riid, ppv);
+    HRESULT hr = d->QueryInterface(iid, ppv);
     d->Release();
     return hr;
 }
@@ -2748,8 +2762,10 @@ static const void *const g_actxprxy_pfi_list[] = { nullptr };
 
 static WINAPI void tt_GetProxyDllInfo(const void ***ppProxyFileInfo, const GUID **ppClsid)
 {
-    if (ppProxyFileInfo) *ppProxyFileInfo = (const void **)g_actxprxy_pfi_list;
-    if (ppClsid) *ppClsid = &CLSID_ActxPrxyPSFactory_;
+    if (ppProxyFileInfo && tt_probe_write_obj(ppProxyFileInfo))
+        *ppProxyFileInfo = (const void **)g_actxprxy_pfi_list;
+    if (ppClsid && tt_probe_write_obj(ppClsid))
+        *ppClsid = &CLSID_ActxPrxyPSFactory_;
 }
 
 /* ================================================================== mtxdm (1 CDECL export) */
@@ -2774,7 +2790,7 @@ struct MtxHolderImpl final : IHolder_ {
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI AllocResource(ULONG_PTR, ULONG_PTR *resid) override
     {
-        if (!resid) return E_INVALIDARG;
+        if (!tt_probe_write_obj(resid)) return E_INVALIDARG;
         static volatile ULONG_PTR next_id = 1;
         *resid = __atomic_add_fetch(&next_id, 1, __ATOMIC_RELAXED);
         return S_OK;
@@ -2810,6 +2826,7 @@ struct MtxDispenserManagerImpl final : IDispenserManager_ {
     }
     HRESULT WINAPI GetContext(ULONG_PTR *instId, ULONG_PTR *txId) override
     {
+        if ((instId && !tt_probe_write_obj(instId)) || (txId && !tt_probe_write_obj(txId))) return E_POINTER;
         if (instId) *instId = (ULONG_PTR)(uintptr_t)this;
         if (txId) *txId = 0;
         return S_OK;
@@ -2818,7 +2835,7 @@ struct MtxDispenserManagerImpl final : IDispenserManager_ {
 
 static CDECL HRESULT tt_GetDispenserManager(void **ppDispenserManager)
 {
-    if (!ppDispenserManager) return E_INVALIDARG;
+    if (!tt_probe_out_ptr(ppDispenserManager)) return E_INVALIDARG;
     *ppDispenserManager = new (std::nothrow) MtxDispenserManagerImpl();
     return *ppDispenserManager ? S_OK : E_OUTOFMEMORY;
 }

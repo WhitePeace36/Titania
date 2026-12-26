@@ -661,10 +661,15 @@ std::u16string temp_hive_name(void)
 
 NTSTATUS copy_temp_to_handle(const std::u16string &tmp, HANDLE file)
 {
+    struct Ov_ { ULONG_PTR Internal, InternalHigh; DWORD Offset, OffsetHigh; HANDLE hEvent; };
     typedef HANDLE (WINAPI *CreateFileW_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *ReadFile_t)(HANDLE, void *, DWORD, DWORD *, void *);
     typedef BOOL (WINAPI *WriteFile_t)(HANDLE, const void *, DWORD, DWORD *, void *);
-    static void *s1, *s2, *s3;
+    typedef HANDLE (WINAPI *CreateEventW_t)(void *, BOOL, BOOL, const WCHAR *);
+    typedef BOOL (WINAPI *GetOverlappedResult_t)(HANDLE, Ov_ *, DWORD *, BOOL);
+    typedef BOOL (WINAPI *SetFilePointerEx_t)(HANDLE, int64_t, int64_t *, DWORD);
+    typedef BOOL (WINAPI *CloseHandle_t)(HANDLE);
+    static void *s1, *s2, *s3, *s4, *s5, *s6, *s7;
     CreateFileW_t cf = (CreateFileW_t)tt_cached_builtin(&s1, "kernel32", "CreateFileW");
     ReadFile_t rf = (ReadFile_t)tt_cached_builtin(&s2, "kernel32", "ReadFile");
     WriteFile_t wf = (WriteFile_t)tt_cached_builtin(&s3, "kernel32", "WriteFile");
@@ -672,6 +677,30 @@ NTSTATUS copy_temp_to_handle(const std::u16string &tmp, HANDLE file)
     HANDLE h = cf((const WCHAR *)tmp.c_str(), 0x80000000u /* GENERIC_READ */, 1, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (h == (HANDLE)(LONG_PTR)-1) return ST_UNSUCCESSFUL;
     tt::Ref h_ref = tt::handle(h, 0);
+    tt::Ref f_ref = tt::handle(file, TT_OBJ_FILE);
+    bool is_ov = f_ref && f_ref->u.file.overlapped;
+    HANDLE ev = nullptr;
+    int64_t ov_pos = 0;
+    bool seekable = false;
+    GetOverlappedResult_t gor = nullptr;
+    SetFilePointerEx_t sfpe = nullptr;
+    CloseHandle_t ch = nullptr;
+    if (is_ov) {
+        auto ce = (CreateEventW_t)tt_cached_builtin(&s4, "kernel32", "CreateEventW");
+        gor = (GetOverlappedResult_t)tt_cached_builtin(&s5, "kernel32", "GetOverlappedResult");
+        sfpe = (SetFilePointerEx_t)tt_cached_builtin(&s6, "kernel32", "SetFilePointerEx");
+        ch = (CloseHandle_t)tt_cached_builtin(&s7, "kernel32", "CloseHandle");
+        if (!ce || !gor || !ch) {
+            if (h_ref) tt_handle_close_if(h, h_ref.get());
+            return ST_UNSUCCESSFUL;
+        }
+        ev = ce(nullptr, TRUE, FALSE, nullptr);
+        if (!ev) {
+            if (h_ref) tt_handle_close_if(h, h_ref.get());
+            return ST_UNSUCCESSFUL;
+        }
+        if (sfpe && sfpe(file, 0, &ov_pos, 1 /* FILE_CURRENT */)) seekable = true;
+    }
     std::vector<char> b(65536);
     DWORD got = 0, put = 0;
     NTSTATUS st = ST_OK;
@@ -682,12 +711,27 @@ NTSTATUS copy_temp_to_handle(const std::u16string &tmp, HANDLE file)
             break;
         }
         if (!got) break;
-        if (!wf(file, b.data(), got, &put, nullptr) || put != got) {
+        BOOL wok;
+        if (is_ov) {
+            Ov_ ov{};
+            ov.Offset = (DWORD)ov_pos;
+            ov.OffsetHigh = (DWORD)((uint64_t)ov_pos >> 32);
+            ov.hEvent = ev;
+            wok = wf(file, b.data(), got, &put, &ov);
+            if (!wok && tt_get_last_error() == 997 /* ERROR_IO_PENDING */)
+                wok = gor(file, &ov, &put, TRUE);
+            if (wok) ov_pos += put;
+        } else {
+            wok = wf(file, b.data(), got, &put, nullptr);
+        }
+        if (!wok || put != got) {
             DWORD err = tt_get_last_error();
             st = err ? reg_error_status((LONG)err) : ST_UNSUCCESSFUL;
             break;
         }
     }
+    if (is_ov && seekable && sfpe) sfpe(file, ov_pos, nullptr, 0 /* FILE_BEGIN */);
+    if (ev && ch) ch(ev);
     if (h_ref) tt_handle_close_if(h, h_ref.get());
     return st;
 }

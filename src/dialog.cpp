@@ -21,6 +21,7 @@
 #include "user.h"
 extern "C" void tt_set_real_class(HWND h, const char *cls);
 #include "controls_ref.h"
+#include "util/code_ptr.h"
 #include "util/unwind_undo.h"
 #include <mutex>
 #include <new>
@@ -594,7 +595,12 @@ void cleanup_dialog(HWND h)
     tt::ctl_release(d);
 }
 
-INT_PTR call_dlgproc(DLGPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp) { return p ? p(h, m, wp, lp) : 0; }
+INT_PTR call_dlgproc(DLGPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (!p || !tt_code_callable((const void *)p)) return 0;
+    tt::AppCall app;
+    return p(h, m, wp, lp);
+}
 
 struct dlg_create_undo {
     dialog *d = nullptr;
@@ -926,6 +932,7 @@ static LRESULT def_dlg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
     tt_set_real_class(h, "#32770");
     if (!tw->is_dialog) { tw->is_dialog = true; tw->dlgproc_unicode = !ansi; }
     dlg_ref dr = info(h);
+    tt::UnwindUndo dr_undo(dr.get(), dlg_ref_unwind);
     extern void *tt_dlgproc_raw(HWND h);
     DLGPROC p = (DLGPROC)tt_dlgproc_raw(h);
     set_long(h, DWLP_MSGRESULT, 0);
@@ -937,6 +944,8 @@ static LRESULT def_dlg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
         return r ? get_long(h, DWLP_MSGRESULT) : dialog_default(h, m, wp, lp, ansi);
     }
     if ((dr && dr->dead) || !is_window(h)) return returns_directly(m) ? r : 0;
+    dr_undo.end();
+    dr.reset();
     if (!r) return dialog_default(h, m, wp, lp, ansi);
     return returns_directly(m) ? r : get_long(h, DWLP_MSGRESULT);
 }

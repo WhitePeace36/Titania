@@ -21,6 +21,7 @@
 #include "istream.h"
 #include "nls.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/com_identity.h"
 #include "util/random.h"
 #include "util/guest_copy.h"
@@ -801,26 +802,36 @@ template <class F> static void tell_spies(F fn)
     if (!init_spies) [[likely]] return;
     struct snap_spy { DWORD id; IInitializeSpy *spy; };
     std::vector<snap_spy> v;
-    for (init_spy *s = init_spies; s; s = s->next) { s->spy->AddRef(); v.push_back({ s->id, s->spy }); }
+    for (init_spy *s = init_spies; s; s = s->next) {
+        if (tt::com_addref_safe(s->spy)) v.push_back({ s->id, s->spy });
+    }
     for (const snap_spy &it : v) {
         bool alive = false;
         for (init_spy *s = init_spies; s; s = s->next) if (s->id == it.id && s->spy == it.spy) { alive = true; break; }
-        if (alive) fn(it.spy);
-        it.spy->Release();
+        if (alive && tt_probe_com_iface(it.spy, 7, true)) { tt::AppCall app; fn(it.spy); }
+        tt::com_release_safe(it.spy);
     }
 }
 static WINAPI HRESULT tt_CoRegisterInitializeSpy(tt::IUnknown *spy, uint64_t *cookie)
 {
-    if (!spy || !cookie) return E_INVALIDARG;
+    if (!spy || !cookie || !tt_mem_writable(cookie, sizeof *cookie)) return E_INVALIDARG;
+    if (!tt_probe_com_iface(spy, 3, true)) return E_INVALIDARG;
     IInitializeSpy *s = nullptr;
-    HRESULT hr = spy->QueryInterface(IID_IInitializeSpy, (void **)&s);
-    if (hr < 0) return hr;
+    HRESULT hr;
+    { tt::AppCall app; hr = spy->QueryInterface(IID_IInitializeSpy, (void **)&s); }
+    if (hr < 0 || !s) return hr < 0 ? hr : E_NOINTERFACE;
+    if (!tt_probe_com_iface(s, 3, true)) { tt::com_release_safe(s); return E_NOINTERFACE; }
     DWORD id = 0;   /* the lowest free one */
     for (init_spy *e = init_spies; e;) if (e->id == id) { id++; e = init_spies; } else e = e->next;
     init_spy *node = new (std::nothrow) init_spy{ init_spies, id, s };
-    if (!node) { s->Release(); return E_OUTOFMEMORY; }
+    if (!node) { tt::com_release_safe(s); return E_OUTOFMEMORY; }
+    uint64_t out_cookie = (uint64_t)tt_win_id((uint32_t)syscall(SYS_gettid)) << 32 | id;
+    if (!tt_poke_copy(cookie, &out_cookie, sizeof out_cookie)) {
+        delete node;
+        tt::com_release_safe(s);
+        return E_POINTER;
+    }
     init_spies = node;
-    *cookie = (uint64_t)tt_win_id((uint32_t)syscall(SYS_gettid)) << 32 | id;
     return S_OK;
 }
 static WINAPI HRESULT tt_CoRevokeInitializeSpy(uint64_t cookie)
@@ -942,7 +953,7 @@ void tt_com_mta_usage(int d)
 struct mta_cookie { DWORD magic; };
 static WINAPI LONG tt_CoIncrementMTAUsage(void **cookie)
 {
-    if (!cookie) return E_INVALIDARG;
+    if (!cookie || !tt_mem_writable(cookie, sizeof *cookie)) return E_INVALIDARG;
     mta_cookie *c = (mta_cookie *)tt_heap_alloc(sizeof *c, false);
     if (!c) return E_OUTOFMEMORY;
     c->magic = 0x4d544143;
@@ -953,8 +964,10 @@ static WINAPI LONG tt_CoIncrementMTAUsage(void **cookie)
 static WINAPI LONG tt_CoDecrementMTAUsage(void *cookie)
 {
     mta_cookie *c = (mta_cookie *)cookie;
-    if (!c || c->magic != 0x4d544143) return E_INVALIDARG;
-    tt::kill_magic(c->magic);
+    if (!c || ((uintptr_t)c & (alignof(DWORD) - 1)) != 0 || !tt_mem_writable(c, sizeof *c)) return E_INVALIDARG;
+    DWORD exp = 0x4d544143u;
+    if (!__atomic_compare_exchange_n(&c->magic, &exp, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return E_INVALIDARG;
     tt_heap_free(c);
     tt_com_mta_usage(-1);
     return S_OK;
@@ -1092,10 +1105,14 @@ struct ContextCall {
     static void run(void *p)
     {
         ContextCall *c = (ContextCall *)p;
+        if (!tt_code_callable((const void *)c->cb)) {
+            c->hr = (HRESULT)0x80010105;   /* RPC_E_SERVERFAULT */
+            return;
+        }
         GUID &id = tt_com_logical_tid(), save = id;
         id = c->logical;   /* the caller's causality, also on the context's own thread */
         DWORD code = 0;
-        if (!tt_seh_guard([](void *a) { ContextCall *c = (ContextCall *)a; c->hr = c->cb(c->param); }, c, nullptr, nullptr, &code))
+        if (!tt_seh_guard([](void *a) { ContextCall *c = (ContextCall *)a; tt::AppCall app; c->hr = c->cb(c->param); }, c, nullptr, nullptr, &code))
             c->hr = (HRESULT)0x80010105;   /* RPC_E_SERVERFAULT */
         tt_com_logical_tid() = save;
     }
@@ -1106,20 +1123,65 @@ HRESULT WINAPI ComContext::ContextCallback(HRESULT (WINAPI *cb)(void *), void *p
     if (!cb) return E_INVALIDARG;
     bool implicit;
     if (current_apartment(&implicit) < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
-    ContextCall c = { cb, param, iid && *iid == IID_IEnterActivityWithNoLock_ ? *iid : tt_com_logical_tid(), S_OK };
+    GUID logical = tt_com_logical_tid();
+    if (iid) {
+        GUID g{};
+        if (!tt_probe_read_guid(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IEnterActivityWithNoLock_) logical = g;
+    }
+    ContextCall c = { cb, param, logical, S_OK };
     if (this == current_context()) ContextCall::run(&c);
     else if (apt) {
         HRESULT hr = orpc::call_sta(apt, ContextCall::run, &c);
         if (hr < 0) return hr;
     } else {   /* from an STA into the MTA: Windows calls on this thread, in the MTA for the time being */
-        int was = com_apt, init = com_init;
-        uint8_t imm = imm_apt;
+        struct MtaFrame {
+            int was, init;
+            uint8_t imm;
+            DWORD tls_flags, tls_inits;
+            bool has_tls;
+            bool active;
+            static void restore(void *p) {
+                auto *f = (MtaFrame *)p;
+                if (!f || !f->active) return;
+                f->active = false;
+                bool in = com_init && com_apt == APT_MTA;
+                com_apt = f->was; com_init = f->init; imm_apt = f->imm;
+                if (f->has_tls) {
+                    if (OleTls *o = ole_tls(false)) {
+                        o->flags = f->tls_flags;
+                        o->com_inits = f->tls_inits;
+                    }
+                }
+                if (in) {
+                    __atomic_sub_fetch(&g_com_apt_count, 1, __ATOMIC_ACQ_REL);
+                    tt_com_mta_usage(-1);
+                }
+            }
+        };
+        MtaFrame *mf = new (std::nothrow) MtaFrame{};
+        if (!mf) return E_OUTOFMEMORY;
+        mf->was = com_apt; mf->init = com_init; mf->imm = imm_apt;
+        OleTls *o = ole_tls(true);
+        mf->has_tls = (o != nullptr);
+        if (o) { mf->tls_flags = o->flags; mf->tls_inits = o->com_inits; }
+        mf->active = true;
+        tt::UnwindUndo undo(mf, [](void *p) {
+            MtaFrame::restore(p);
+            delete (MtaFrame *)p;
+        });
         com_apt = APT_MTA; com_init = 1; imm_apt = 0;
+        __atomic_add_fetch(&g_com_apt_count, 1, __ATOMIC_ACQ_REL);
         tt_com_mta_usage(1);
+        if (o) {
+            o->flags = (o->flags & ~(OLETLS_APARTMENTTHREADED | OLETLS_MULTITHREADED | OLETLS_DISABLE_OLE1DDE)) |
+                       (OLETLS_MULTITHREADED | OLETLS_DISABLE_OLE1DDE);
+            o->com_inits = 1;
+        }
         ContextCall::run(&c);
-        bool in = com_init && com_apt == APT_MTA;   /* the callback may have called CoUninitialize */
-        com_apt = was; com_init = init; imm_apt = imm;
-        if (in) tt_com_mta_usage(-1);
+        undo.end();
+        MtaFrame::restore(mf);
+        delete mf;
     }
     return c.hr;
 }
@@ -1646,11 +1708,16 @@ static WINAPI LONG tt_CoRegisterMessageFilter(tt::IUnknown *filter, tt::IUnknown
     bool implicit = false;
     int apt = current_apartment(&implicit);
     if (apt < 0 || apt == APT_MTA) return (LONG)0x80004021;   /* CO_E_NOT_SUPPORTED (Win11: uninitialized and MTA both return CO_E_NOT_SUPPORTED) */
-    if (filter) filter->AddRef();
+    if (prev && !tt_mem_writable(prev, sizeof *prev)) return E_POINTER;
+    if (filter && !tt_probe_com_iface(filter, 3, true)) return E_INVALIDARG;
+    if (filter) { tt::AppCall app; filter->AddRef(); }
     tt::IUnknown *old = com_msg_filter;
+    if (prev && !tt_poke_copy(prev, &old, sizeof old)) {
+        if (filter) tt::com_release_safe(filter);
+        return E_POINTER;
+    }
     com_msg_filter = filter;
-    if (prev) *prev = old;
-    else if (old) old->Release();
+    if (!prev && old) tt::com_release_safe(old);
     return S_OK;
 }
 /* COM server security. A thread that runs an incoming cross-process call (src/orpc.cpp sets
@@ -1857,7 +1924,10 @@ static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID
     if (out && tt_mem_writable(out, sizeof(void *))) *out = NULL;
     if (!name || !iid || !out) return E_INVALIDARG;
     if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-    std::u16string n((const char16_t *)name);
+    GUID want_iid{};
+    if (!tt_probe_read_guid(iid, &want_iid)) return E_INVALIDARG;
+    std::u16string n;
+    if (!tt_read_guest_wstr(name, n)) return E_INVALIDARG;
     auto starts = [&](const char16_t *p) { size_t l = std::char_traits<char16_t>::length(p); if (n.size() < l) return false; for (size_t i = 0; i < l; i++) if (tt_upcase16_hot(n[i]) != tt_upcase16_hot(p[i])) return false; return true; };
     bool elevation = starts(u"Elevation:");
     if (elevation) {
@@ -1874,7 +1944,7 @@ static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID
         }
         auto cci = TT_BUILTIN_FN("ole32", CoCreateInstance, LONG, const GUID &, void *, DWORD, const GUID &, void **);
         if (!cci) return (LONG)0x800401E4;
-        LONG hr = cci(clsid, NULL, 0x17 /* CLSCTX_ALL */, *iid, out);
+        LONG hr = cci(clsid, NULL, 0x17 /* CLSCTX_ALL */, want_iid, out);
         if (elevation && hr >= 0 && *out)
             __atomic_store_n(&elevated_objects[__atomic_fetch_add(&elevated_next, 1, __ATOMIC_RELAXED) % 8], (void *)tt::com_identity((tt::IUnknown *)*out), __ATOMIC_RELAXED);
         return hr;
@@ -1884,21 +1954,24 @@ static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID
     auto cbc = (cbc_t)tt_builtin_lookup("ole32", "CreateBindCtx");
     auto mpdn = (mpdn_t)tt_builtin_lookup("ole32", "MkParseDisplayName");
     if (!cbc || !mpdn) return (LONG)0x800401E4;
+    tt::CallRefs refs;
     ttcom::IBindCtx *bc = nullptr;
     ttcom::IMoniker *mk = nullptr;
     HRESULT hr = cbc(0, &bc);
-    if (hr < 0) return hr;
+    if (hr < 0 || !bc) return hr < 0 ? hr : E_OUTOFMEMORY;
+    refs.hold(bc, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     if (bind_opts) {
-        hr = bc->SetBindOptions((ttcom::BIND_OPTS3 *)bind_opts);
-        if (hr < 0) { bc->Release(); return hr; }
+        { tt::AppCall app; hr = bc->SetBindOptions((ttcom::BIND_OPTS3 *)bind_opts); }
+        if (hr < 0) return hr;
     }
     ULONG eaten = 0;
     hr = mpdn(bc, (const WCHAR *)n.c_str(), &eaten, &mk);
     if (hr >= 0 && mk) {
-        hr = mk->BindToObject(bc, nullptr, *iid, out);
-        mk->Release();
+        refs.hold(mk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+        if (!tt_probe_com_slots(mk, { 8 })) return (HRESULT)0x8000FFFF;
+        tt::AppCall app;
+        hr = mk->BindToObject(bc, nullptr, want_iid, out);
     }
-    bc->Release();
     return hr;
 }
 
@@ -2710,7 +2783,13 @@ __attribute__((visibility("hidden"))) WINAPI BOOL tt_set_thread_context_entry(HA
         return true;
     }
     volatile int applied = 0;
-    CONTEXT cur{};
+    tt::GuestScratch<CONTEXT> cur_sc;
+    if (!cur_sc) {
+        if (nt_st_out) *nt_st_out = (NTSTATUS)0xC0000017u;
+        else tt_set_last_nt_error((NTSTATUS)0xC0000017u);
+        return true;
+    }
+    CONTEXT &cur = *cur_sc.ptr;
     tt_capture_context_self(&cur);
     if (applied) {
         if (nt_st_out) *nt_st_out = 0;
@@ -2720,8 +2799,10 @@ __attribute__((visibility("hidden"))) WINAPI BOOL tt_set_thread_context_entry(HA
     extern void tt_capture_fp_context32(CONTEXT *ctx);
     tt_capture_fp_context32(&cur);
     /* (bug: EBX, ESI, EDI and the XMM registers as the runtime's own code had left them) */
-    cur.Ebx = caller->Ebx; cur.Esi = caller->Esi; cur.Edi = caller->Edi; cur.Ecx = caller->Ecx; cur.Edx = caller->Edx;
-    cur.Eax = 0;   /* STATUS_SUCCESS */
+    if (eff_regs & 1u) {
+        cur.Ebx = caller->Ebx; cur.Esi = caller->Esi; cur.Edi = caller->Edi; cur.Ecx = caller->Ecx; cur.Edx = caller->Edx;
+        cur.Eax = 0;   /* STATUS_SUCCESS */
+    }
     memcpy(cur.ExtendedRegisters + 24, caller->ExtendedRegisters + 24, 4);
     memcpy(cur.ExtendedRegisters + 160, caller->ExtendedRegisters + 160, 128);
     cur.ContextFlags = CONTEXT_ARCH | 0x2Fu;
@@ -2730,9 +2811,11 @@ __attribute__((visibility("hidden"))) WINAPI BOOL tt_set_thread_context_entry(HA
     cur.ContextFlags = CONTEXT_ARCH | 0x2Fu;
     typedef NTSTATUS (WINAPI *nt_cont_t)(CONTEXT *, BOOLEAN);
     static void *s_ntc;
+    NTSTATUS ntc_st = 0;
     if (auto pNtContinue = (nt_cont_t)tt_cached_builtin(&s_ntc, "ntdll", "NtContinue"))
-        pNtContinue(&cur, FALSE);
-    if (nt_st_out) *nt_st_out = 0;
+        ntc_st = pNtContinue(&cur, FALSE);
+    if (nt_st_out) *nt_st_out = ntc_st;
+    else if (ntc_st) tt_set_last_nt_error(ntc_st);
     return true;
 }
 static WINAPI BOOL tt_GetThreadContext(HANDLE h, CONTEXT *c) { return get_thread_context(h, c, NULL); }

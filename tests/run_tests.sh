@@ -7036,6 +7036,7 @@ run "test_sib_h15_p46b_1440 (Hunt-15 P6 post-block memcpy siblings: WorkerFactor
 run "test_sib_h15_p46a_1440 (Hunt-15 P4/P5/P6 Sibling Pack A: ole32_storage, controls, hotkey, propsheet, shlwapi_ui, amd_ags, threadpool, dxva2, kernelbase_state_ext, mscms)" "TEST_SIB_H15_P46A_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_h15_p46a_1440.exe
 run "test_t3_d2dp_1440 (Tier 3 D2D1/Pipe + Post-Push-119 remainder: SIB-H15P6-16 NX vtable, H15L-2/11/16/28/30 msxml, H15C-21 dshow_base PassThruPosition)" "TEST_T3_D2DP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_t3_d2dp_1440.exe
 run "test_h15m_com_1440 (Hunt-15 P5C COM & OLEAut32: H15G-19 SetOaNoCache, H15M-16/17/18/19/21/22/23/31/35)" "TEST_H15M_COM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15m_com_1440.exe
+run "test_h15p_a_1440 (H15P-1/2/3/5/6/7/8/9/11/12/13/16/23/25/26, SIB-H15P6-23)" "TEST_H15P_A_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15p_a_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
