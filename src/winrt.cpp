@@ -480,12 +480,16 @@ static WINAPI HRESULT tt_GetRestrictedErrorInfo(IRestrictedErrorInfo_ **out)
     tt::IUnknown *u = nullptr;
     if (api<HRESULT (WINAPI *)(ULONG, tt::IUnknown **)>("ole32", "GetErrorInfo")(0, &u) != S_OK || !u) return S_FALSE;
     HRESULT hr;
-    {
-        tt::UnwindUndo u_undo(u, tt_com_safe_release);
-        { tt::AppCall call; hr = u->QueryInterface(IID_IRestrictedErrorInfo_, (void **)out); }
+    tt::UnwindUndo u_undo(u, tt_com_safe_release);
+    { tt::AppCall call; hr = u->QueryInterface(IID_IRestrictedErrorInfo_, (void **)out); }
+    if (hr != S_OK || !*out) {
+        *out = nullptr;
+        set_error_slot(u);
         u_undo.end();
+        tt_com_safe_release(u);
+        return S_FALSE;
     }
-    if (hr != S_OK || !*out) { *out = nullptr; set_error_slot(u); tt_com_safe_release(u); return S_FALSE; }
+    u_undo.end();
     tt_com_safe_release(u);
     return S_OK;
 }

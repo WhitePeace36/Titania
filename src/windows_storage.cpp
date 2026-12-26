@@ -2638,9 +2638,9 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
     {
         if (!token || !tt_mem_writable(token, sizeof(*token))) return E_POINTER;
         *token = nullptr;
+        std::u16string meta = read_opt_hstr(metadata);
         std::u16string path;
         if (!extract_item_path(file, path)) return E_INVALIDARG;
-        std::u16string meta = read_opt_hstr(metadata);
         char buf[32];
         snprintf(buf, sizeof(buf), "tok_%u", next_tok.fetch_add(1));
         std::u16string t;
@@ -2828,7 +2828,9 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
         refs.hold(this);
         auto create_item = (HRESULT (WINAPI *)(const void *, const GUID *, void **))tt_builtin_lookup("shell32", "SHCreateItemFromIDList");
         auto il_free = (void (WINAPI *)(void *))tt_builtin_lookup("shell32", "ILFree");
-        ULONG got = 0;
+        auto *items = new (std::nothrow) std::vector<IShellItem_ws *>;
+        if (!items) return E_OUTOFMEMORY;
+        refs.hold(items, [](void *p) { delete static_cast<std::vector<IShellItem_ws *> *>(p); });
         for (ULONG i = 0; i < celt; i++) {
             void *pidl = nullptr;
             ULONG f = 0;
@@ -2840,9 +2842,14 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
             if (il_free) il_free(pidl);
             if (!si) continue;
             refs.hold(si, [](void *p) { tt::com_release_safe(static_cast<IShellItem_ws *>(p)); });
-            rgelt[got++] = si;
+            items->push_back(si);
         }
-        for (ULONG i = 0; i < got; i++) refs.give(rgelt[i]);
+        ULONG got = (ULONG)items->size();
+        for (ULONG i = 0; i < got; i++) {
+            IShellItem_ws *si = (*items)[i];
+            rgelt[i] = si;
+            refs.give(si);
+        }
         if (pceltFetched) *pceltFetched = got;
         return got == celt ? S_OK : S_FALSE;
     }

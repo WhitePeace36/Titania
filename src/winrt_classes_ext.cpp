@@ -188,14 +188,20 @@ static inline HRESULT make_hstring_out(const char16_t *s, HSTRING *out)
     return tt_hstring_create(s, out);
 }
 
-static inline HRESULT make_hstring_u16_out(const std::u16string &s, HSTRING *out)
+static inline HRESULT make_hstring_u16_buf_out(const char16_t *ptr, size_t len, HSTRING *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(HSTRING))) return E_POINTER;
     *out = nullptr;
-    if (s.empty()) return S_OK;
+    if (!len) return S_OK;
+    if (len > UINT32_MAX) return E_OUTOFMEMORY;
     auto fn = lookup_api<HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING *)>("combase", "WindowsCreateString");
     if (!fn) return E_UNEXPECTED_;
-    return fn((const WCHAR *)s.data(), (uint32_t)s.size(), out);
+    return fn((const WCHAR *)ptr, (uint32_t)len, out);
+}
+
+static inline HRESULT make_hstring_u16_out(const std::u16string &s, HSTRING *out)
+{
+    return make_hstring_u16_buf_out(s.data(), s.size(), out);
 }
 
 static inline HRESULT dup_hstring_out(HSTRING h, HSTRING *out)
@@ -592,14 +598,6 @@ static HRESULT read_ibuffer_bytes(IBuffer_ *buf, tt::TryBuf &out)
     return read_ibuffer_bytes_into(buf, [&](const uint8_t *ptr, uint32_t len) -> HRESULT {
         out = tt::TryBuf{};
         return (!len || out.append(ptr, len)) ? S_OK : E_OUTOFMEMORY;
-    });
-}
-static HRESULT read_ibuffer_bytes(IBuffer_ *buf, std::vector<uint8_t> &out)
-{
-    return read_ibuffer_bytes_into(buf, [&](const uint8_t *ptr, uint32_t len) -> HRESULT {
-        out.clear();
-        if (len) out.assign(ptr, ptr + len);
-        return S_OK;
     });
 }
 
@@ -2642,8 +2640,10 @@ class PropertyValueImpl final : public IPropertyValue_ {
     HSTRING hstr_ = nullptr;
     tt::TryBuf raw_arr_;
     uint32_t arr_count_ = 0;
-    std::vector<HSTRING> hstr_arr_;
-    std::vector<tt::IInspectable *> obj_arr_;
+    HSTRING *hstr_arr_ = nullptr;
+    uint32_t hstr_count_ = 0;
+    tt::IInspectable **obj_arr_ = nullptr;
+    uint32_t obj_count_ = 0;
 
     struct RefTearOff final : IReferenceRaw_ {
         PropertyValueImpl *outer;
@@ -2725,8 +2725,10 @@ class PropertyValueImpl final : public IPropertyValue_ {
     ~PropertyValueImpl()
     {
         if (hstr_) tt_hstring_delete(hstr_);
-        for (HSTRING h : hstr_arr_) if (h) tt_hstring_delete(h);
-        for (auto *o : obj_arr_) if (o) { tt::AppCall app; o->Release(); }
+        for (uint32_t i = 0; i < hstr_count_; ++i) if (hstr_arr_[i]) tt_hstring_delete(hstr_arr_[i]);
+        free(hstr_arr_);
+        for (uint32_t i = 0; i < obj_count_; ++i) if (obj_arr_[i]) tt::com_release_safe(obj_arr_[i]);
+        free(obj_arr_);
     }
 public:
     explicit PropertyValueImpl(int32_t t = PT_Empty) : type_(t) { ref_if_.outer = this; }
@@ -2775,7 +2777,10 @@ public:
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)count, sizeof(HSTRING), &bytes) || count > 1000000u) return E_OUTOFMEMORY;
         if (!src || !tt_mem_readable(src, bytes)) return E_POINTER;
-        hstr_arr_.reserve(count);
+        auto *dst = (HSTRING *)calloc(count, sizeof(HSTRING));
+        if (!dst) return E_OUTOFMEMORY;
+        hstr_arr_ = dst;
+        hstr_count_ = 0;
         size_t total_bytes = 0;
         for (uint32_t i = 0; i < count; ++i) {
             std::u16string s;
@@ -2786,7 +2791,7 @@ public:
             HSTRING dup = nullptr;
             HRESULT hr = dup_hstring_out(src[i], &dup);
             if (hr < 0) return hr;
-            hstr_arr_.push_back(dup);
+            hstr_arr_[hstr_count_++] = dup;
         }
         arr_count_ = count;
         return S_OK;
@@ -2803,15 +2808,13 @@ public:
         for (uint32_t i = 0; i < count; ++i) {
             if (snap[i] && !tt_probe_com_iface(snap[i], 3, true)) { free(snap); return E_INVALIDARG; }
         }
-        tt::UnwindUndo snap_undo(snap, free);
-        obj_arr_.reserve(count);
+        obj_arr_ = snap;
+        obj_count_ = 0;
         for (uint32_t i = 0; i < count; ++i) {
-            tt::IInspectable *el = snap[i];
+            tt::IInspectable *el = obj_arr_[i];
             if (el) { tt::AppCall app; el->AddRef(); }
-            obj_arr_.push_back(el);
+            obj_count_ = i + 1;
         }
-        snap_undo.end();
-        free(snap);
         arr_count_ = count;
         return S_OK;
     }
@@ -2974,21 +2977,21 @@ public:
         if (!tt_probe_write_obj(sz) || !tt_probe_out_ptr((void **)v)) return E_POINTER;
         *sz = 0;
         if (type_ != PT_StringArray) return TYPE_E_TYPEMISMATCH_;
-        if (hstr_arr_.empty()) return S_OK;
+        if (hstr_count_ == 0) return S_OK;
         size_t bytes = 0;
-        if (!tt::checked_mul(hstr_arr_.size(), sizeof(HSTRING), &bytes)) return E_OUTOFMEMORY;
+        if (!tt::checked_mul((size_t)hstr_count_, sizeof(HSTRING), &bytes)) return E_OUTOFMEMORY;
         HSTRING *dst = (HSTRING *)tt_CoTaskMemAlloc(bytes);
         if (!dst) return E_OUTOFMEMORY;
         memset(dst, 0, bytes);
-        for (size_t i = 0; i < hstr_arr_.size(); ++i) {
+        for (uint32_t i = 0; i < hstr_count_; ++i) {
             HRESULT hr = dup_hstring_out(hstr_arr_[i], &dst[i]);
             if (hr < 0) {
-                for (size_t j = 0; j < i; ++j) tt_hstring_delete(dst[j]);
+                for (uint32_t j = 0; j < i; ++j) tt_hstring_delete(dst[j]);
                 tt_CoTaskMemFree(dst);
                 return hr;
             }
         }
-        *sz = (uint32_t)hstr_arr_.size();
+        *sz = hstr_count_;
         *v = dst;
         return S_OK;
     }
@@ -2997,15 +3000,15 @@ public:
         if (!tt_probe_write_obj(sz) || !tt_probe_out_ptr((void **)v)) return E_POINTER;
         *sz = 0;
         if (type_ != PT_InspectableArray) return TYPE_E_TYPEMISMATCH_;
-        if (obj_arr_.empty()) return S_OK;
+        if (obj_count_ == 0) return S_OK;
         size_t bytes = 0;
-        if (!tt::checked_mul(obj_arr_.size(), sizeof(void *), &bytes)) return E_OUTOFMEMORY;
+        if (!tt::checked_mul((size_t)obj_count_, sizeof(void *), &bytes)) return E_OUTOFMEMORY;
         auto **dst = (tt::IInspectable **)tt_CoTaskMemAlloc(bytes);
         if (!dst) return E_OUTOFMEMORY;
         memset(dst, 0, bytes);
         tt::CallRefs refs;
         refs.hold(dst, [](void *p) { tt_CoTaskMemFree(p); });
-        for (size_t i = 0; i < obj_arr_.size(); ++i) {
+        for (uint32_t i = 0; i < obj_count_; ++i) {
             tt::IInspectable *el = obj_arr_[i];
             if (el) {
                 { tt::AppCall app; el->AddRef(); }
@@ -3013,9 +3016,9 @@ public:
             }
             dst[i] = el;
         }
-        for (size_t i = 0; i < obj_arr_.size(); ++i) if (dst[i]) refs.give(dst[i]);
+        for (uint32_t i = 0; i < obj_count_; ++i) if (obj_arr_[i]) refs.give(obj_arr_[i]);
         refs.give(dst);
-        *sz = (uint32_t)obj_arr_.size();
+        *sz = obj_count_;
         *v = dst;
         return S_OK;
     }
@@ -3173,14 +3176,16 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
         {
             if (!tt_probe_write_obj(isEqual)) return E_POINTER;
             *isEqual = 0;
-            std::vector<uint8_t> a, b;
+            tt::TryBuf a, b;
             HRESULT hr = read_ibuffer_bytes(obj1, a);
             if (hr < 0) return hr;
             hr = read_ibuffer_bytes(obj2, b);
             if (hr < 0) return hr;
             if (a.size() != b.size()) { *isEqual = 0; return S_OK; }
+            const auto *ap = reinterpret_cast<const uint8_t *>(a.data());
+            const auto *bp = reinterpret_cast<const uint8_t *>(b.data());
             uint8_t diff = 0;
-            for (size_t i = 0; i < a.size(); ++i) diff |= (uint8_t)(a[i] ^ b[i]);
+            for (size_t i = 0; i < a.size(); ++i) diff |= (uint8_t)(ap[i] ^ bp[i]);
             *isEqual = (diff == 0) ? 1 : 0;
             return S_OK;
         }
@@ -3257,15 +3262,21 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
             tt::TryBuf data;
             HRESULT hr = read_ibuffer_bytes(buffer, data);
             if (hr < 0) return hr;
+            if (!data.size()) return S_OK;
+            size_t nchars = 0, bytes = 0;
+            if (!tt::checked_mul(data.size(), (size_t)2, &nchars) ||
+                !tt::checked_mul(nchars, sizeof(char16_t), &bytes)) return E_OUTOFMEMORY;
+            auto *raw = (char16_t *)malloc(bytes);
+            if (!raw) return E_OUTOFMEMORY;
             static const char16_t hex[] = u"0123456789abcdef";
-            std::u16string out;
-            out.reserve(data.size() * 2);
             const auto *dp = reinterpret_cast<const uint8_t *>(data.data());
             for (size_t i = 0; i < data.size(); ++i) {
-                out.push_back(hex[dp[i] >> 4]);
-                out.push_back(hex[dp[i] & 0x0F]);
+                raw[i * 2]     = hex[dp[i] >> 4];
+                raw[i * 2 + 1] = hex[dp[i] & 0x0F];
             }
-            return make_hstring_u16_out(out, value);
+            hr = make_hstring_u16_buf_out(raw, nchars, value);
+            free(raw);
+            return hr;
         }
         HRESULT WINAPI DecodeFromBase64String(HSTRING value, IBuffer_ **buffer) override
         {
@@ -3273,10 +3284,36 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
             std::u16string s;
             if (!read_hstring_u16(value, s)) return E_INVALIDARG;
             constexpr HRESULT NTE_BAD_DATA_ = (HRESULT)0x80090005;
-            std::vector<uint8_t> data;
-            if (!tt_base64_decode_u16(s.data(), s.size(), data, TT_B64_SKIP_WS)) return NTE_BAD_DATA_;
-            if (data.empty()) return S_OK;   /* *buffer already NULL (Win26100) */
-            auto *b = BufferImpl::make(data);
+            tt::TryBuf data;
+            size_t i = 0;
+            bool pad_seen = false;
+            auto is_ws = [](uint32_t c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+            while (i < s.size()) {
+                uint32_t q[4];
+                size_t k = 0;
+                while (i < s.size() && k < 4u) {
+                    uint32_t c = (uint32_t)s[i++];
+                    if (is_ws(c)) continue;
+                    q[k++] = c;
+                }
+                if (k == 0u) break;
+                if (pad_seen || k == 1u) return NTE_BAD_DATA_;
+                int v0 = tt_base64_val(q[0]), v1 = tt_base64_val(q[1]);
+                if (v0 < 0 || v1 < 0) return NTE_BAD_DATA_;
+                bool p2 = (k < 3u) || (k == 4u && q[2] == '=');
+                bool p3 = (k < 4u) || (k == 4u && q[3] == '=');
+                if (p2 && !p3) return NTE_BAD_DATA_;
+                if (p2 || p3) pad_seen = true;
+                int v2 = p2 ? 0 : tt_base64_val(q[2]);
+                int v3 = p3 ? 0 : tt_base64_val(q[3]);
+                if (v2 < 0 || v3 < 0) return NTE_BAD_DATA_;
+                uint32_t tr = ((uint32_t)v0 << 18) | ((uint32_t)v1 << 12) | ((uint32_t)v2 << 6) | (uint32_t)v3;
+                uint8_t out3[3] = { (uint8_t)((tr >> 16) & 0xFFu), (uint8_t)((tr >> 8) & 0xFFu), (uint8_t)(tr & 0xFFu) };
+                size_t n = 1u + (!p2 ? 1u : 0u) + (!p3 ? 1u : 0u);
+                if (!data.append(out3, n)) return E_OUTOFMEMORY;
+            }
+            if (!data.size()) return S_OK;   /* *buffer already NULL (Win26100) */
+            auto *b = BufferImpl::make((uint32_t)data.size(), data.data(), (uint32_t)data.size());
             if (!b) return E_OUTOFMEMORY;
             *buffer = b;
             return S_OK;
@@ -3289,7 +3326,29 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
             tt::TryBuf data;
             HRESULT hr = read_ibuffer_bytes(buffer, data);
             if (hr < 0) return hr;
-            return make_hstring_u16_out(tt_base64_encode_u16(reinterpret_cast<const uint8_t *>(data.data()), data.size()), value);
+            if (!data.size()) return S_OK;
+            size_t groups = (data.size() + 2u) / 3u;
+            size_t nchars = 0, bytes = 0;
+            if (!tt::checked_mul(groups, (size_t)4, &nchars) ||
+                !tt::checked_mul(nchars, sizeof(char16_t), &bytes)) return E_OUTOFMEMORY;
+            auto *raw = (char16_t *)malloc(bytes);
+            if (!raw) return E_OUTOFMEMORY;
+            static const char16_t b64[] = u"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            const auto *dp = reinterpret_cast<const uint8_t *>(data.data());
+            size_t o = 0;
+            for (size_t i = 0; i < data.size(); i += 3) {
+                uint32_t b0 = dp[i];
+                uint32_t b1 = (i + 1 < data.size()) ? dp[i + 1] : 0u;
+                uint32_t b2 = (i + 2 < data.size()) ? dp[i + 2] : 0u;
+                uint32_t tr = (b0 << 16) | (b1 << 8) | b2;
+                raw[o++] = b64[(tr >> 18) & 0x3Fu];
+                raw[o++] = b64[(tr >> 12) & 0x3Fu];
+                raw[o++] = (i + 1 < data.size()) ? b64[(tr >> 6) & 0x3Fu] : u'=';
+                raw[o++] = (i + 2 < data.size()) ? b64[tr & 0x3Fu] : u'=';
+            }
+            hr = make_hstring_u16_buf_out(raw, o, value);
+            free(raw);
+            return hr;
         }
         HRESULT WINAPI ConvertStringToBinary(HSTRING value, int32_t encoding, IBuffer_ **buffer) override
         {
@@ -3326,25 +3385,30 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
             HRESULT hr = read_ibuffer_bytes(buffer, data);
             if (hr < 0) return hr;
             const auto *dp = reinterpret_cast<const uint8_t *>(data.data());
-            std::u16string out;
             if (encoding == 0 /* Utf8 */) {
-                out = tt_utf8_to_u16(dp, data.size());
-            } else if (encoding == 1 /* Utf16LE */) {
-                if ((data.size() & 1u) != 0) return E_INVALIDARG;
-                out.reserve(data.size() / 2);
-                for (size_t i = 0; i < data.size(); i += 2) {
-                    out.push_back((char16_t)((uint16_t)dp[i] | ((uint16_t)dp[i + 1] << 8)));
-                }
-            } else if (encoding == 2 /* Utf16BE */) {
-                if ((data.size() & 1u) != 0) return E_INVALIDARG;
-                out.reserve(data.size() / 2);
-                for (size_t i = 0; i < data.size(); i += 2) {
-                    out.push_back((char16_t)(((uint16_t)dp[i] << 8) | (uint16_t)dp[i + 1]));
-                }
-            } else {
-                return E_INVALIDARG;
+                std::u16string out = tt_utf8_to_u16(dp, data.size());
+                return make_hstring_u16_out(out, value);
             }
-            return make_hstring_u16_out(out, value);
+            if (encoding == 1 /* Utf16LE */ || encoding == 2 /* Utf16BE */) {
+                if ((data.size() & 1u) != 0) return E_INVALIDARG;
+                size_t nchars = data.size() / 2;
+                if (!nchars) return S_OK;
+                size_t bytes = 0;
+                if (!tt::checked_mul(nchars, sizeof(char16_t), &bytes)) return E_OUTOFMEMORY;
+                auto *raw = (char16_t *)malloc(bytes);
+                if (!raw) return E_OUTOFMEMORY;
+                if (encoding == 1) {
+                    for (size_t i = 0; i < nchars; ++i)
+                        raw[i] = (char16_t)((uint16_t)dp[i * 2] | ((uint16_t)dp[i * 2 + 1] << 8));
+                } else {
+                    for (size_t i = 0; i < nchars; ++i)
+                        raw[i] = (char16_t)(((uint16_t)dp[i * 2] << 8) | (uint16_t)dp[i * 2 + 1]);
+                }
+                hr = make_hstring_u16_buf_out(raw, nchars, value);
+                free(raw);
+                return hr;
+            }
+            return E_INVALIDARG;
         }
     };
     StaticsTearOff statics_;
@@ -4709,21 +4773,21 @@ struct ThreadPoolWorkCtx {
 static WINAPI DWORD tp_worker_proc(void *param)
 {
     auto *ctx = static_cast<ThreadPoolWorkCtx *>(param);
-    static tt_com_mta_hold mta;   /* Windows' thread pool threads are in the MTA, and keep it */
-    tt::UnwindUndo ctx_undo(ctx, [](void *p) {
-        auto *c = static_cast<ThreadPoolWorkCtx *>(p);
-        tt::com_release_safe(c->handler);
-        c->action->Complete(E_FAIL);
-        c->action->Release();
-        delete c;
-    });
-    HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = ctx->handler->Invoke(ctx->action); }
-    ctx_undo.end();
-    tt::com_release_safe(ctx->handler);
-    ctx->action->Complete(hr);
-    ctx->action->Release();
+    CompletedAsyncAction *action = ctx->action;
+    IWorkItemHandler_ *handler = ctx->handler;
     delete ctx;
+    static tt_com_mta_hold mta;   /* Windows' thread pool threads are in the MTA, and keep it */
+    tt::UnwindUndo act_rel(action, [](void *p) { static_cast<CompletedAsyncAction *>(p)->Release(); });
+    tt::UnwindUndo act_comp(action, [](void *p) { static_cast<CompletedAsyncAction *>(p)->Complete(E_FAIL); });
+    tt::UnwindUndo h_rel(handler, [](void *p) { tt::com_release_safe(static_cast<IWorkItemHandler_ *>(p)); });
+    HRESULT hr = E_FAIL;
+    { tt::AppCall app; hr = handler->Invoke(action); }
+    h_rel.end();
+    tt::com_release_safe(handler);
+    act_comp.end();
+    action->Complete(hr);
+    act_rel.end();
+    action->Release();
     return 0;
 }
 
@@ -13950,27 +14014,30 @@ public:
     HRESULT WINAPI ReplaceAll(uint32_t count, tt::IInspectable *const *items) override
     {
         if (count > kMaxCollectionItems) return E_OUTOFMEMORY;
-        std::vector<tt::IInspectable *> fresh;
+        tt::CallRefs refs;
+        tt::IInspectable **snap = nullptr;
         if (count > 0) {
             size_t bytes = 0;
             if (!tt::checked_mul((size_t)count, sizeof(void *), &bytes) || !items || !tt_mem_readable(items, bytes)) return E_POINTER;
-            auto **snap = (tt::IInspectable **)malloc(bytes);
+            snap = (tt::IInspectable **)malloc(bytes);
             if (!snap) return E_OUTOFMEMORY;
             if (!tt_peek_copy(snap, items, bytes)) { free(snap); return E_POINTER; }
             for (uint32_t i = 0; i < count; ++i)
                 if (snap[i] && !tt_probe_com_iface(snap[i], 3, true)) { free(snap); return E_INVALIDARG; }
-            tt::CallRefs refs;
             refs.hold(snap, free);
-            fresh.reserve(count);
             for (uint32_t i = 0; i < count; ++i) {
                 tt::IInspectable *el = snap[i];
                 if (el) {
                     { tt::AppCall app; el->AddRef(); }
                     refs.hold(el, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
                 }
-                fresh.push_back(el);
             }
-            for (auto *p : fresh) if (p) refs.give(p);
+        }
+        std::vector<tt::IInspectable *> fresh;
+        if (count > 0) {
+            fresh.assign(snap, snap + count);
+            for (uint32_t i = 0; i < count; ++i) if (snap[i]) refs.give(snap[i]);
+            refs.undo(snap);
         }
         std::vector<tt::IInspectable *> old;
         { tt::ScopedLock l(mu_); old.swap(items_); items_.swap(fresh); for (auto *&p : old) if (retire_locked(p)) p = nullptr; }
@@ -17987,7 +18054,6 @@ public:
                 IBuffer_ *res_buf = nullptr;
                 HRESULT ghr = E_FAIL;
                 { tt::AppCall app; ghr = rop->GetResults(&res_buf); }
-                refs.undo(rop);
                 if (ghr < 0) { hr = ghr; }
                 else if (res_buf) {
                     refs.hold(res_buf, [](void *p) { tt::com_release_safe(static_cast<IBuffer_ *>(p)); });

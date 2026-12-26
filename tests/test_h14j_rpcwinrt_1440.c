@@ -420,6 +420,60 @@ static void test_h14j_10_rpcproxy(void)
     CHECK(dhr == CO_E_OBJNOTCONNECTED && srv == NULL && sb.pvServerObject == NULL,
           "H14J-10 dirty pvServerObject not stored (dhr=0x%lx srv=%p pv=%p)",
           (unsigned long)dhr, srv, sb.pvServerObject);
+
+    /* H14J-15: rpcproxy deleg_connect / deleg_disconnect / deleg_countrefs with This == NULL */
+    typedef HRESULT (WINAPI *fn_NdrDllGetClassObject_T)(const CLSID *, const IID *, void **, const ProxyFileInfo **, const CLSID *, CStdPSFactoryBuffer *);
+    typedef ULONG (WINAPI *fn_NdrCStdStubBuffer2_Release_T)(IRpcStubBuffer *, IPSFactoryBuffer *);
+    fn_NdrDllGetClassObject_T pDllGco = (fn_NdrDllGetClassObject_T)(void *)GetProcAddress(rpc, "NdrDllGetClassObject");
+    fn_NdrCStdStubBuffer2_Release_T pRel2 = (fn_NdrCStdStubBuffer2_Release_T)(void *)GetProcAddress(rpc, "NdrCStdStubBuffer2_Release");
+    CHECK(pDllGco && pRel2, "delegating rpcproxy exports");
+    if (pDllGco && pRel2) {
+        static const GUID IID_DelegStub1440 = { 0x14402222, 0x3333, 0x4444, { 0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc } };
+        static struct {
+            CInterfaceProxyHeader header;
+            void *Vtbl[3];
+        } dp_vtbl;
+        memset(&dp_vtbl, 0, sizeof(dp_vtbl));
+        dp_vtbl.header.piid = &IID_DelegStub1440;
+        static struct {
+            CInterfaceStubHeader header;
+            IRpcStubBufferVtbl Vtbl;
+        } ds_vtbl;
+        memset(&ds_vtbl, 0, sizeof(ds_vtbl));
+        ds_vtbl.header.piid = &IID_DelegStub1440;
+        ds_vtbl.header.DispatchTableCount = 3;
+        static const void *const dp_list[2] = { &dp_vtbl, NULL };
+        static const CInterfaceStubVtbl *const ds_list[2] = { (const CInterfaceStubVtbl *)&ds_vtbl, NULL };
+        static const PCInterfaceName dnames[2] = { "IH14J15Deleg", NULL };
+        static const IID *deleg_iids[2] = { &IID_IUnknown, NULL };
+        static const ProxyFileInfo dpfi = {
+            (const PCInterfaceProxyVtblList *)dp_list,
+            (const PCInterfaceStubVtblList *)ds_list,
+            dnames, deleg_iids, NULL, 1, 1, NULL, 0, 0, 0
+        };
+        static const ProxyFileInfo *dpfi_list[2] = { &dpfi, NULL };
+        static CStdPSFactoryBuffer dfac;
+        memset(&dfac, 0, sizeof(dfac));
+        IPSFactoryBuffer *dpsf = NULL;
+        HRESULT dghr = pDllGco(&IID_DelegStub1440, &IID_IPSFactoryBuffer, (void **)&dpsf, dpfi_list, &IID_DelegStub1440, &dfac);
+        CHECK(SUCCEEDED(dghr) && dpsf != NULL, "H14J-15 deleg NdrDllGetClassObject hr=0x%lx", (unsigned long)dghr);
+        if (dpsf) {
+            CHECK(ds_vtbl.Vtbl.Connect != NULL && ds_vtbl.Vtbl.Disconnect != NULL && ds_vtbl.Vtbl.CountRefs != NULL,
+                  "H14J-15 deleg stub vtable patched");
+            if (ds_vtbl.Vtbl.Connect) {
+                HRESULT chr = ds_vtbl.Vtbl.Connect(NULL, NULL);
+                CHECK(chr == E_INVALIDARG, "H14J-15 deleg_connect(NULL) hr=0x%lx (want E_INVALIDARG)", (unsigned long)chr);
+            }
+            if (ds_vtbl.Vtbl.Disconnect)
+                ds_vtbl.Vtbl.Disconnect(NULL);
+            if (ds_vtbl.Vtbl.CountRefs) {
+                ULONG cr = ds_vtbl.Vtbl.CountRefs(NULL);
+                CHECK(cr == 0, "H14J-15 deleg_countrefs(NULL)=%lu (want 0)", (unsigned long)cr);
+            }
+            CHECK(pRel2(NULL, NULL) == 0, "H14J-15 NdrCStdStubBuffer2_Release(NULL) == 0");
+            IPSFactoryBuffer_Release(dpsf);
+        }
+    }
 }
 
 /* =========================================================================
@@ -830,7 +884,76 @@ typedef struct {
     HRESULT (WINAPI *Remove)(void *, HSTRING_T);
     HRESULT (WINAPI *ContainsItem)(void *, HSTRING_T, uint8_t *);
     HRESULT (WINAPI *Clear)(void *);
+    HRESULT (WINAPI *CheckAccess)(void *, void *, uint8_t *);
+    HRESULT (WINAPI *get_Entries)(void *, void **);
 } IAccessListVtbl_T;
+
+typedef struct {
+    HSTRING_T Token;
+    HSTRING_T Metadata;
+} AccessListEntry_T;
+
+typedef struct {
+    void **vtbl;
+    LONG refs;
+    int calls;
+    int raise_on_second;
+} MockEnumIDList;
+
+static HRESULT WINAPI meil_qi(void *T, REFIID r, void **p)
+{
+    (void)r;
+    InterlockedIncrement(&((MockEnumIDList *)T)->refs);
+    *p = T;
+    return S_OK;
+}
+static ULONG WINAPI meil_ar(void *T) { return (ULONG)InterlockedIncrement(&((MockEnumIDList *)T)->refs); }
+static ULONG WINAPI meil_rl(void *T) { return (ULONG)InterlockedDecrement(&((MockEnumIDList *)T)->refs); }
+static HRESULT WINAPI meil_next(void *T, ULONG celt, void **rgelt, ULONG *fetched)
+{
+    MockEnumIDList *m = (MockEnumIDList *)T;
+    (void)celt;
+    m->calls++;
+    if (m->raise_on_second && m->calls == 2) {
+        RaiseException(0xE000144Bu, 0, 0, NULL);
+    }
+    if (m->calls > 1 && !m->raise_on_second) {
+        if (fetched) *fetched = 0;
+        return S_FALSE;
+    }
+    HMODULE sh = LoadLibraryA("shell32.dll");
+    typedef void *(WINAPI *fn_ILCreateFromPathW)(LPCWSTR);
+    fn_ILCreateFromPathW pIL = sh ? (fn_ILCreateFromPathW)(void *)GetProcAddress(sh, "ILCreateFromPathW") : NULL;
+    void *pidl = pIL ? pIL(L"C:\\Windows") : NULL;
+    if (!pidl) {
+        if (fetched) *fetched = 0;
+        return S_FALSE;
+    }
+    rgelt[0] = pidl;
+    if (fetched) *fetched = 1;
+    return S_OK;
+}
+static HRESULT WINAPI meil_skip(void *T, ULONG c) { (void)T; (void)c; return S_OK; }
+static HRESULT WINAPI meil_reset(void *T) { ((MockEnumIDList *)T)->calls = 0; return S_OK; }
+static HRESULT WINAPI meil_clone(void *T, void **p) { (void)T; *p = NULL; return E_NOTIMPL; }
+static void *g_meil_vtbl[7] = {
+    (void *)meil_qi, (void *)meil_ar, (void *)meil_rl,
+    (void *)meil_next, (void *)meil_skip, (void *)meil_reset, (void *)meil_clone
+};
+
+struct esi_next_arg {
+    HRESULT (WINAPI *fn)(void *, ULONG, void **, ULONG *);
+    void *obj;
+    ULONG celt;
+    void **rgelt;
+    ULONG *fetched;
+};
+static void run_esi_next(void *a)
+{
+    struct esi_next_arg *x = (struct esi_next_arg *)a;
+    x->fn(x->obj, x->celt, x->rgelt, x->fetched);
+}
+static const GUID IID_IEnumShellItems_T = { 0x70629033, 0xe363, 0x4a28, { 0xa5,0x67,0x0d,0xb7,0x80,0x06,0xe6,0xd7 } };
 
 typedef struct {
     HRESULT (WINAPI *QI)(void *, REFIID, void **);
@@ -871,7 +994,71 @@ static void test_h14j_7_windows_storage(void)
     av->Remove(fal, tok2);
     pWinDeleteStr(tok2);
     if (tok) pWinDeleteStr(tok);
+
+    /* R1 #6: StorageItemAccessList::Add with metadata HSTRING deleted inside get_Path */
+    HSTRING_T meta = mk_hstr(L"h14j7_add_metadata_keep_me");
+    MockStorageItem item_add = { g_msi_vtbl, 1, &meta };
+    HSTRING_T out_tok = NULL;
+    hr = av->Add(fal, &item_add, meta, &out_tok);
+    CHECK(hr == S_OK && out_tok != NULL && meta == NULL,
+          "H14J-7 Add with deleted metadata hr=0x%lx tok=%p meta=%p", (unsigned long)hr, out_tok, meta);
+    void *entries_view = NULL;
+    hr = av->get_Entries(fal, &entries_view);
+    CHECK(hr == S_OK && entries_view != NULL, "H14J-7 get_Entries hr=0x%lx", (unsigned long)hr);
+    if (entries_view) {
+        void **ev = *(void ***)entries_view;
+        typedef HRESULT (WINAPI *fn_GetAt)(void *, uint32_t, AccessListEntry_T *);
+        fn_GetAt pGetAt = (fn_GetAt)ev[6];
+        ULONG (WINAPI *pERel)(void *) = (ULONG (WINAPI *)(void *))ev[2];
+        AccessListEntry_T ent = { NULL, NULL };
+        hr = pGetAt(entries_view, 0, &ent);
+        UINT32 mlen = 0;
+        LPCWSTR mraw = ent.Metadata ? pWinGetRaw(ent.Metadata, &mlen) : NULL;
+        CHECK(hr == S_OK && mraw != NULL && wcscmp(mraw, L"h14j7_add_metadata_keep_me") == 0,
+              "H14J-7 Add preserved metadata before get_Path hr=0x%lx", (unsigned long)hr);
+        if (ent.Token) pWinDeleteStr(ent.Token);
+        if (ent.Metadata) pWinDeleteStr(ent.Metadata);
+        pERel(entries_view);
+    }
+    if (out_tok) { av->Remove(fal, out_tok); pWinDeleteStr(out_tok); }
     av->RL(fal);
+
+    /* R1 #4 (H14J-22): EnumShellItemsFromEnumFullIdList Next SEH unwind & host-local ownership */
+    typedef HRESULT (WINAPI *fn_EnumShellItems)(void *, REFIID, void **);
+    fn_EnumShellItems pEnumSI = (fn_EnumShellItems)(void *)GetProcAddress(hws, "EnumShellItemsFromEnumFullIdList");
+    CHECK(pEnumSI != NULL, "EnumShellItemsFromEnumFullIdList export");
+    if (pEnumSI) {
+        MockEnumIDList me = { g_meil_vtbl, 1, 0, 1 };
+        void *esi = NULL;
+        hr = pEnumSI(&me, &IID_IEnumShellItems_T, &esi);
+        CHECK(hr == S_OK && esi != NULL, "EnumShellItemsFromEnumFullIdList hr=0x%lx", (unsigned long)hr);
+        if (esi) {
+            void **sv = *(void ***)esi;
+            typedef HRESULT (WINAPI *fn_Next)(void *, ULONG, void **, ULONG *);
+            fn_Next pNext = (fn_Next)sv[3];
+            ULONG (WINAPI *pSRel)(void *) = (ULONG (WINAPI *)(void *))sv[2];
+
+            void *arr[2] = { NULL, NULL };
+            ULONG fetched = 99;
+            struct esi_next_arg arg = { pNext, esi, 2, arr, &fetched };
+            struct seh_ctx ctx = { 0 };
+            int caught = seh_call(run_esi_next, &arg, &ctx);
+            CHECK(caught && ctx.code == 0xE000144Bu, "H14J-22 EnumShellItems::Next SEH caught=%d code=0x%lx", caught, (unsigned long)ctx.code);
+            CHECK(arr[0] == NULL && arr[1] == NULL, "H14J-22 rgelt not prematurely written on SEH (arr[0]=%p)", arr[0]);
+
+            /* Normal Next(1) must transfer ownership cleanly from host list */
+            me.calls = 0;
+            me.raise_on_second = 0;
+            fetched = 0;
+            hr = pNext(esi, 1, arr, &fetched);
+            CHECK(hr == S_OK && fetched == 1 && arr[0] != NULL, "H14J-22 EnumShellItems::Next normal hr=0x%lx f=%lu", (unsigned long)hr, (unsigned long)fetched);
+            if (arr[0]) {
+                ULONG (WINAPI *pIRel)(void *) = (ULONG (WINAPI *)(void *))(*(void ***)arr[0])[2];
+                pIRel(arr[0]);
+            }
+            pSRel(esi);
+        }
+    }
 }
 
 /* =========================================================================
@@ -1258,6 +1445,323 @@ static void test_h14j_23_calendar_loop(void)
     pRel(fac);
 }
 
+/* =========================================================================
+ * 9. H14J-35: coremessaging DispatcherQueueController/ShutdownDeferral SEH
+ * ========================================================================= */
+typedef struct {
+    void **vtbl;
+    LONG refs;
+    int raise_seh;
+    void *deferral;
+} MockDqHandler;
+
+static HRESULT WINAPI mdqh_qi(void *T, REFIID r, void **p)
+{
+    (void)r;
+    InterlockedIncrement(&((MockDqHandler *)T)->refs);
+    *p = T;
+    return S_OK;
+}
+static ULONG WINAPI mdqh_ar(void *T) { return (ULONG)InterlockedIncrement(&((MockDqHandler *)T)->refs); }
+static ULONG WINAPI mdqh_rl(void *T) { return (ULONG)InterlockedDecrement(&((MockDqHandler *)T)->refs); }
+static HRESULT WINAPI mdqh_invoke(void *T, void *sender, void *args)
+{
+    MockDqHandler *m = (MockDqHandler *)T;
+    (void)sender;
+    if (m->raise_seh) {
+        RaiseException(0xE000144Au, 0, 0, NULL);
+    }
+    if (args) {
+        typedef HRESULT (WINAPI *fn_GetDef)(void *, void **);
+        fn_GetDef pGetDef = (fn_GetDef)(*(void ***)args)[6];
+        pGetDef(args, &m->deferral);
+    }
+    return S_OK;
+}
+static void *g_mdqh_vtbl[4] = { (void *)mdqh_qi, (void *)mdqh_ar, (void *)mdqh_rl, (void *)mdqh_invoke };
+
+static void run_com_release(void *p)
+{
+    ULONG (WINAPI *pRel)(void *) = (ULONG (WINAPI *)(void *))(*(void ***)p)[2];
+    pRel(p);
+}
+
+static DWORD WINAPI dq_seh_worker(LPVOID arg)
+{
+    (void)arg;
+    HMODULE cm = LoadLibraryA("coremessaging.dll");
+    typedef HRESULT (WINAPI *fn_CreateCur)(void **);
+    fn_CreateCur pCreate = cm ? (fn_CreateCur)(void *)GetProcAddress(cm, "CreateDispatcherQueueForCurrentThread") : NULL;
+    CHECK(pCreate != NULL, "H14J-35 CreateDispatcherQueueForCurrentThread export");
+    if (!pCreate) return 0;
+
+    void *ctrl = NULL;
+    HRESULT hr = pCreate(&ctrl);
+    CHECK(hr == S_OK && ctrl != NULL, "H14J-35 CreateDispatcherQueueForCurrentThread hr=0x%lx", (unsigned long)hr);
+    if (!ctrl) return 0;
+
+    void *dq = NULL;
+    typedef HRESULT (WINAPI *fn_GetDQ)(void *, void **);
+    hr = ((fn_GetDQ)(*(void ***)ctrl)[6])(ctrl, &dq);
+    CHECK(hr == S_OK && dq != NULL, "H14J-35 get_DispatcherQueue hr=0x%lx", (unsigned long)hr);
+    if (dq) {
+        void **dqv = *(void ***)dq;
+        typedef HRESULT (WINAPI *fn_AddEvt)(void *, void *, INT64 *);
+        fn_AddEvt pAddStart = (fn_AddEvt)dqv[9];
+        fn_AddEvt pAddComp  = (fn_AddEvt)dqv[11];
+
+        MockDqHandler h_start = { g_mdqh_vtbl, 1, 0, NULL };
+        MockDqHandler h_comp  = { g_mdqh_vtbl, 1, 1, NULL };
+        INT64 tok1 = 0, tok2 = 0;
+        CHECK(pAddStart(dq, &h_start, &tok1) == S_OK, "H14J-35 add_ShutdownStarting");
+        CHECK(pAddComp(dq, &h_comp, &tok2) == S_OK, "H14J-35 add_ShutdownCompleted");
+
+        /* Release controller -> fires ShutdownStarting (which takes deferral) */
+        ((ULONG (WINAPI *)(void *))(*(void ***)ctrl)[2])(ctrl);
+        ctrl = NULL;
+        CHECK(h_start.deferral != NULL, "H14J-35 ShutdownStarting took deferral");
+
+        /* Release deferral inside seh_call -> ShutdownCompleted raises SEH; unwind must still finalize shutdown */
+        if (h_start.deferral) {
+            struct seh_ctx ctx = { 0 };
+            int caught = seh_call(run_com_release, h_start.deferral, &ctx);
+            CHECK(caught && ctx.code == 0xE000144Au,
+                  "H14J-35 deferral Release ShutdownCompleted SEH caught=%d code=0x%lx", caught, (unsigned long)ctx.code);
+        }
+        ((ULONG (WINAPI *)(void *))dqv[2])(dq);
+
+        /* Thread's queue entry must be cleaned up so creating a new controller succeeds */
+        void *ctrl2 = NULL;
+        hr = pCreate(&ctrl2);
+        CHECK(hr == S_OK && ctrl2 != NULL, "H14J-35 recreate controller after SEH shutdown hr=0x%lx", (unsigned long)hr);
+        if (ctrl2) ((ULONG (WINAPI *)(void *))(*(void ***)ctrl2)[2])(ctrl2);
+    }
+    if (ctrl) ((ULONG (WINAPI *)(void *))(*(void ***)ctrl)[2])(ctrl);
+    return 0;
+}
+
+static void test_h14j_35_coremessaging(void)
+{
+    HANDLE th = CreateThread(NULL, 0, dq_seh_worker, NULL, 0, NULL);
+    CHECK(th != NULL, "CreateThread dq_seh_worker");
+    if (th) {
+        WaitForSingleObject(th, 5000);
+        CloseHandle(th);
+    }
+}
+
+/* =========================================================================
+ * 10. R1 #1 & #5: ThreadPool::RunAsync + CryptographicBuffer + PropVal SEH
+ * ========================================================================= */
+static const GUID IID_IThreadPoolStatics_T = { 0xb6bf67dd, 0x84bd, 0x44f8, { 0xac,0x1c,0x93,0xeb,0xcb,0x9d,0xba,0x91 } };
+static const GUID IID_IAsyncInfo_T         = { 0x00000036, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+
+typedef struct {
+    void **vtbl;
+    LONG refs;
+    LONG releases;
+    HANDLE done_ev;
+} MockWorkItem;
+
+static HRESULT WINAPI mwi_qi(void *T, REFIID r, void **p) { (void)r; InterlockedIncrement(&((MockWorkItem *)T)->refs); *p = T; return S_OK; }
+static ULONG WINAPI mwi_ar(void *T) { return (ULONG)InterlockedIncrement(&((MockWorkItem *)T)->refs); }
+static ULONG WINAPI mwi_rl(void *T)
+{
+    MockWorkItem *m = (MockWorkItem *)T;
+    InterlockedIncrement(&m->releases);
+    return (ULONG)InterlockedDecrement(&m->refs);
+}
+static HRESULT WINAPI mwi_invoke(void *T, void *op)
+{
+    MockWorkItem *m = (MockWorkItem *)T;
+    (void)op;
+    if (m->done_ev) SetEvent(m->done_ev);
+    return S_OK;
+}
+static void *g_mwi_vtbl[4] = { (void *)mwi_qi, (void *)mwi_ar, (void *)mwi_rl, (void *)mwi_invoke };
+
+typedef struct {
+    void **vtbl;
+    LONG refs;
+    LONG releases;
+} RaisingCompHandler;
+static ULONG WINAPI rch_ar(void *T) { return (ULONG)InterlockedIncrement(&((RaisingCompHandler *)T)->refs); }
+static ULONG WINAPI rch_rl(void *T)
+{
+    RaisingCompHandler *m = (RaisingCompHandler *)T;
+    InterlockedIncrement(&m->releases);
+    return (ULONG)InterlockedDecrement(&m->refs);
+}
+static HRESULT WINAPI rch_invoke(void *T, void *a, int32_t st)
+{
+    (void)T; (void)a; (void)st;
+    RaiseException(0xE000144Cu, 0, 0, NULL);
+    return S_OK;
+}
+static void *g_rch_vtbl[4] = { (void *)mwi_qi, (void *)rch_ar, (void *)rch_rl, (void *)rch_invoke };
+
+struct put_comp_arg {
+    HRESULT (WINAPI *fn)(void *, void *);
+    void *act;
+    void *handler;
+};
+static void run_put_comp(void *a)
+{
+    struct put_comp_arg *x = (struct put_comp_arg *)a;
+    x->fn(x->act, x->handler);
+}
+
+struct cia_arg {
+    HRESULT (WINAPI *fn)(void *, uint32_t, void **, void **);
+    void *stat;
+    uint32_t count;
+    void **arr;
+    void **out;
+};
+static void run_cia(void *a)
+{
+    struct cia_arg *x = (struct cia_arg *)a;
+    x->fn(x->stat, x->count, x->arr, x->out);
+}
+
+static void test_r2_winrt_classes(void)
+{
+    /* A: ThreadPool::RunAsync + CompletedAsyncAction::put_Completed SEH unwind */
+    {
+        HSTRING_T cls = mk_hstr(L"Windows.System.Threading.ThreadPool");
+        void *tp = NULL;
+        HRESULT hr = pRoGetAF(cls, &IID_IThreadPoolStatics_T, &tp);
+        pWinDeleteStr(cls);
+        CHECK(hr == S_OK && tp != NULL, "ThreadPool factory hr=0x%lx", (unsigned long)hr);
+        if (tp) {
+            void **tv = *(void ***)tp;
+            typedef HRESULT (WINAPI *fn_RunAsync)(void *, void *, void **);
+            fn_RunAsync pRun = (fn_RunAsync)tv[6];
+            ULONG (WINAPI *pRel)(void *) = (ULONG (WINAPI *)(void *))tv[2];
+
+            HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+            MockWorkItem wi = { g_mwi_vtbl, 1, 0, ev };
+            void *act = NULL;
+            hr = pRun(tp, &wi, &act);
+            CHECK(hr == S_OK && act != NULL, "ThreadPool::RunAsync hr=0x%lx", (unsigned long)hr);
+            if (act) {
+                CHECK(WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0, "ThreadPool work item ran");
+                /* Poll IAsyncInfo::get_Status until Completed (1) */
+                void *ai = NULL;
+                HRESULT (WINAPI *pQI)(void *, REFIID, void **) = (HRESULT (WINAPI *)(void *, REFIID, void **))(*(void ***)act)[0];
+                hr = pQI(act, &IID_IAsyncInfo_T, &ai);
+                if (SUCCEEDED(hr) && ai) {
+                    typedef HRESULT (WINAPI *fn_GetSt)(void *, int32_t *);
+                    fn_GetSt pSt = (fn_GetSt)(*(void ***)ai)[7];
+                    int32_t st = 0;
+                    for (int i = 0; i < 200; i++) {
+                        pSt(ai, &st);
+                        if (st != 0) break;
+                        Sleep(5);
+                    }
+                    CHECK(st == 1, "ThreadPool action Completed (status=%d)", st);
+                    ((ULONG (WINAPI *)(void *))(*(void ***)ai)[2])(ai);
+                }
+                /* put_Completed with raising handler must release handler on SEH unwind */
+                RaisingCompHandler rch = { g_rch_vtbl, 1, 0 };
+                struct put_comp_arg pa = { (HRESULT (WINAPI *)(void *, void *))(*(void ***)act)[6], act, &rch };
+                struct seh_ctx ctx = { 0 };
+                int caught = seh_call(run_put_comp, &pa, &ctx);
+                CHECK(caught && ctx.code == 0xE000144Cu, "CompletedAsyncAction put_Completed SEH caught=%d", caught);
+                CHECK(rch.releases == 1 && rch.refs == 1, "CompletedAsyncAction released handler on SEH (refs=%ld rel=%ld)", (long)rch.refs, (long)rch.releases);
+                ((ULONG (WINAPI *)(void *))(*(void ***)act)[2])(act);
+            }
+            CloseHandle(ev);
+            pRel(tp);
+        }
+    }
+
+    /* B: CryptographicBuffer fallible Compare / Hex / Base64 / UTF-16LE/BE roundtrip */
+    {
+        HSTRING_T cls = mk_hstr(L"Windows.Security.Cryptography.CryptographicBuffer");
+        void *stat = NULL;
+        HRESULT hr = pRoGetAF(cls, &IID_ICryptographicBufferStatics_T, &stat);
+        pWinDeleteStr(cls);
+        if (hr == S_OK && stat) {
+            void **sv = *(void ***)stat;
+            typedef HRESULT (WINAPI *fn_Compare)(void *, void *, void *, uint8_t *);
+            typedef HRESULT (WINAPI *fn_CreateBA)(void *, uint32_t, const uint8_t *, void **);
+            typedef HRESULT (WINAPI *fn_EncHex)(void *, void *, HSTRING_T *);
+            typedef HRESULT (WINAPI *fn_DecB64)(void *, HSTRING_T, void **);
+            typedef HRESULT (WINAPI *fn_EncB64)(void *, void *, HSTRING_T *);
+            typedef HRESULT (WINAPI *fn_Bin2Str)(void *, int32_t, void *, HSTRING_T *);
+            fn_Compare pCmp = (fn_Compare)sv[6];
+            fn_CreateBA pCBA = (fn_CreateBA)sv[9];
+            fn_EncHex pHex = (fn_EncHex)sv[12];
+            fn_DecB64 pDB64 = (fn_DecB64)sv[13];
+            fn_EncB64 pEB64 = (fn_EncB64)sv[14];
+            fn_Bin2Str pB2S = (fn_Bin2Str)sv[16];
+            ULONG (WINAPI *pRel)(void *) = (ULONG (WINAPI *)(void *))sv[2];
+
+            static const uint8_t u16le[4] = { 'A', 0x00, 'B', 0x00 };
+            static const uint8_t u16be[4] = { 0x00, 'A', 0x00, 'B' };
+            void *b1 = NULL, *b2 = NULL, *b3 = NULL;
+            CHECK(pCBA(stat, 4, u16le, &b1) == S_OK && b1 != NULL, "CreateFromByteArray b1");
+            CHECK(pCBA(stat, 4, u16be, &b2) == S_OK && b2 != NULL, "CreateFromByteArray b2");
+            if (b1 && b2) {
+                uint8_t eq = 0;
+                CHECK(pCmp(stat, b1, b1, &eq) == S_OK && eq == 1, "CryptoBuf Compare eq");
+                CHECK(pCmp(stat, b1, b2, &eq) == S_OK && eq == 0, "CryptoBuf Compare neq");
+
+                HSTRING_T hs = NULL, b64 = NULL, s1 = NULL, s2 = NULL;
+                CHECK(pHex(stat, b1, &hs) == S_OK && hs != NULL, "EncodeToHexString");
+                if (hs) {
+                    UINT32 l = 0;
+                    CHECK(wcscmp(pWinGetRaw(hs, &l), L"41004200") == 0, "Hex output matches");
+                    pWinDeleteStr(hs);
+                }
+                CHECK(pEB64(stat, b1, &b64) == S_OK && b64 != NULL, "EncodeToBase64String");
+                if (b64) {
+                    CHECK(pDB64(stat, b64, &b3) == S_OK && b3 != NULL, "DecodeFromBase64String");
+                    if (b3) {
+                        eq = 0;
+                        CHECK(pCmp(stat, b1, b3, &eq) == S_OK && eq == 1, "Base64 roundtrip equal");
+                        ((ULONG (WINAPI *)(void *))(*(void ***)b3)[2])(b3);
+                    }
+                    pWinDeleteStr(b64);
+                }
+                CHECK(pB2S(stat, 1 /* Utf16LE */, b1, &s1) == S_OK && s1 != NULL, "ConvertBinaryToString Utf16LE");
+                CHECK(pB2S(stat, 2 /* Utf16BE */, b2, &s2) == S_OK && s2 != NULL, "ConvertBinaryToString Utf16BE");
+                if (s1) { UINT32 l = 0; CHECK(wcscmp(pWinGetRaw(s1, &l), L"AB") == 0, "Utf16LE matches AB"); pWinDeleteStr(s1); }
+                if (s2) { UINT32 l = 0; CHECK(wcscmp(pWinGetRaw(s2, &l), L"AB") == 0, "Utf16BE matches AB"); pWinDeleteStr(s2); }
+            }
+            if (b1) ((ULONG (WINAPI *)(void *))(*(void ***)b1)[2])(b1);
+            if (b2) ((ULONG (WINAPI *)(void *))(*(void ***)b2)[2])(b2);
+            pRel(stat);
+        }
+    }
+
+    /* C: PropertyValue::CreateInspectableArray SEH unwind releases prefix objects */
+    {
+        HSTRING_T cls = mk_hstr(L"Windows.Foundation.PropertyValue");
+        void *stat = NULL;
+        HRESULT hr = pRoGetAF(cls, &IID_IPropertyValueStatics_T, &stat);
+        pWinDeleteStr(cls);
+        if (hr == S_OK && stat) {
+            void **sv = *(void ***)stat;
+            typedef HRESULT (WINAPI *fn_CreateInspArr)(void *, uint32_t, void **, void **);
+            fn_CreateInspArr pCIA = (fn_CreateInspArr)sv[38];
+            ULONG (WINAPI *pRel)(void *) = (ULONG (WINAPI *)(void *))sv[2];
+
+            MockJsonVal v0 = { g_mjv_vtbl, 1, 0, 0 };
+            MockJsonVal v1 = { g_mjv_vtbl, 1, 0, 1 }; /* raises SEH in AddRef */
+            void *arr[2] = { &v0, &v1 };
+            void *pv = NULL;
+            struct cia_arg ca = { pCIA, stat, 2, arr, &pv };
+            struct seh_ctx ctx = { 0 };
+            int caught = seh_call(run_cia, &ca, &ctx);
+            CHECK(caught && ctx.code == 0xE0001448u, "PropVal CreateInspectableArray SEH caught=%d", caught);
+            CHECK(v0.releases == 1 && v0.refs == 1, "PropVal SEH released prefix v0 (refs=%ld rel=%ld)", (long)v0.refs, (long)v0.releases);
+            pRel(stat);
+        }
+    }
+}
+
 int main(void)
 {
     g_combase = LoadLibraryA("combase.dll");
@@ -1293,6 +1797,8 @@ int main(void)
     test_h14j_21_json_and_ibuffer();
     test_h14j_21b_ibuffer_uaf();
     test_h14j_23_calendar_loop();
+    test_h14j_35_coremessaging();
+    test_r2_winrt_classes();
 
     pRoUninit();
 

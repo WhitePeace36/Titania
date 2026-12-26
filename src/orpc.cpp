@@ -26,6 +26,7 @@
 #include "titania.h"
 #include "orpc.h"
 #include "ndr.h"
+#include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -967,26 +968,26 @@ void ei_write_wire(Wr &w, tt::IUnknown *u)
     GUID g{};
     WCHAR *src = nullptr, *desc = nullptr, *help = nullptr;
     DWORD ctx = 0;
+    auto free_bstr = [](void *p) { tt_SysFreeString(static_cast<WCHAR *>(p)); };
     {
-        tt::UnwindUndo ei_undo(ei, [](void *p) { safe_release((tt::IUnknown *)p); });
-        tt::AppCall app;
-        if (ei->GetGUID(&g) < 0) g = {};
-        if (ei->GetSource(&src) < 0) src = nullptr;
-        if (ei->GetDescription(&desc) < 0) desc = nullptr;
-        if (ei->GetHelpFile(&help) < 0) help = nullptr;
-        if (ei->GetHelpContext(&ctx) < 0) ctx = 0;
-        ei_undo.end();
+        tt::CallRefs refs;
+        refs.hold(ei, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
+        { tt::AppCall app; if (ei->GetGUID(&g) < 0) g = {}; }
+        { tt::AppCall app; if (ei->GetSource(&src) < 0) src = nullptr; }
+        if (src) refs.hold(src, free_bstr);
+        { tt::AppCall app; if (ei->GetDescription(&desc) < 0) desc = nullptr; }
+        if (desc) refs.hold(desc, free_bstr);
+        { tt::AppCall app; if (ei->GetHelpFile(&help) < 0) help = nullptr; }
+        if (help) refs.hold(help, free_bstr);
+        { tt::AppCall app; if (ei->GetHelpContext(&ctx) < 0) ctx = 0; }
+        refs.undo(ei);
+        w.v<uint8_t>(1);
+        w.v(g);
+        w.v(ctx);
+        ei_put_bstr(w, src);
+        ei_put_bstr(w, desc);
+        ei_put_bstr(w, help);
     }
-    safe_release(ei);
-    w.v<uint8_t>(1);
-    w.v(g);
-    w.v(ctx);
-    ei_put_bstr(w, src);
-    ei_put_bstr(w, desc);
-    ei_put_bstr(w, help);
-    if (src) tt_SysFreeString(src);
-    if (desc) tt_SysFreeString(desc);
-    if (help) tt_SysFreeString(help);
 }
 void ei_read_and_set(Rd &r)
 {
@@ -1792,7 +1793,7 @@ void exec_ndr(CallJob &j)
     }
     if (stub) {
         tt::UnwindUndo pin_undo(j.e, [](void *p) { unpin_export((Export *)p, pthread_self()); });
-        if (!tt_probe_com_slots(stub, { 1, 2 }, false)) {
+        if (!tt_probe_com_slots(stub, { 1, 2, 5 }, false)) {
             pin_undo.end();
             unpin_export(j.e, self);
             j.st = (HRESULT)0x80010108;
@@ -1830,7 +1831,11 @@ void exec_ndr(CallJob &j)
         }
         safe_release(itf);
         if (hr < 0 || !s) { j.st = hr < 0 ? hr : E_NOINTERFACE; return; }
-        if (!tt_probe_com_slots(s, { 1, 2 }, false)) { j.st = E_NOINTERFACE; return; }
+        if (!tt_probe_com_slots(s, { 1, 2, 5 }, false)) {
+            if (tt_probe_com_slots(s, { 2 }, false)) safe_release(s);
+            j.st = E_NOINTERFACE;
+            return;
+        }
         /* take an extra ref unlocked so installing x->stub needs no AddRef under exp_lock */
         {
             tt::UnwindUndo s_undo(s, [](void *p) { safe_release((tt::IUnknown *)p); });
@@ -1851,19 +1856,26 @@ void exec_ndr(CallJob &j)
             }
         }
         if (existing) {
-            tt::UnwindUndo s_undo(s, [](void *p) { safe_disconnect((tt::IUnknown *)p); safe_release((tt::IUnknown *)p); safe_release((tt::IUnknown *)p); });
+            tt::CallRefs crefs;
+            crefs.hold(s, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
+            crefs.hold(s, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
+            crefs.hold(s, [](void *p) { safe_disconnect(static_cast<tt::IUnknown *>(p)); });
             {
                 tt::UnwindUndo pin_undo(j.e, [](void *p) { unpin_export((Export *)p, pthread_self()); });
-                if (tt_probe_com_slots(existing, { 1, 2 }, false)) { tt::AppCall app; existing->AddRef(); }
-                else existing = nullptr;
+                if (tt_probe_com_slots(existing, { 1, 2, 5 }, false)) {
+                    { tt::AppCall app; existing->AddRef(); }
+                    crefs.hold(existing, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
+                } else {
+                    existing = nullptr;
+                }
                 pin_undo.end();
             }
             unpin_export(j.e, self);
-            s_undo.end();
-            safe_disconnect(s);
-            safe_release(s);
-            safe_release(s);
+            crefs.undo(s);
+            crefs.undo(s);
+            crefs.undo(s);
             if (!existing) { j.st = (HRESULT)0x80010108; return; }
+            crefs.give(existing);
             stub = existing;
         } else {
             if (release_extra) { safe_release(s); disconnect_stub = true; }
@@ -1894,11 +1906,14 @@ void exec_ndr(CallJob &j)
     tt::IUnknown *saved_ei = tt_com_ei_take();
     typedef HRESULT (WINAPI *invoke_t)(tt::IUnknown *, RPCOLEMESSAGE_ *, IRpcChannelBuffer_ *);
     struct NdrInvokeArg { invoke_t fn; tt::IUnknown *stub; RPCOLEMESSAGE_ *msg; IRpcChannelBuffer_ *chan; HRESULT hr; };
-    NdrInvokeArg nia = { (invoke_t)(*(void ***)stub)[5], stub, &msg, &chan, S_OK };
-    DWORD code = 0;
-    if (!tt_seh_guard([](void *arg) { NdrInvokeArg *a = (NdrInvokeArg *)arg; tt::AppCall app; a->hr = a->fn(a->stub, a->msg, a->chan); }, &nia, tt_com_seh_filter, nullptr, &code))
-        nia.hr = tt_com_seh_hresult(code);
-    HRESULT hr = nia.hr;
+    HRESULT hr = E_FAIL;
+    if (tt_probe_com_slots(stub, { 5 }, false)) {
+        NdrInvokeArg nia = { (invoke_t)(*(void ***)stub)[5], stub, &msg, &chan, S_OK };
+        DWORD code = 0;
+        if (!tt_seh_guard([](void *arg) { NdrInvokeArg *a = (NdrInvokeArg *)arg; tt::AppCall app; a->hr = a->fn(a->stub, a->msg, a->chan); }, &nia, tt_com_seh_filter, nullptr, &code))
+            nia.hr = tt_com_seh_hresult(code);
+        hr = nia.hr;
+    }
     tt::IUnknown *call_ei = tt_com_ei_take();
     tt_com_ei_set(saved_ei);
     if (saved_ei) safe_release(saved_ei);
@@ -1955,6 +1970,12 @@ void qi_job(void *a)
     export_itf_add(q.e, q.iid, &q.hr);
 }
 
+void export_unhold_cb(void *p)
+{
+    pthread_mutex_lock(&exp_lock);
+    unhold_locked((Export *)p);
+}
+
 void serve(Conn &c, DWORD client)
 {
     Hdr h; Rd r;
@@ -1988,6 +2009,7 @@ void serve(Conn &c, DWORD client)
             bool was_disc = !e && disc_oids.count(h.oid) != 0;
             if (e) hold_locked(e);   /* kept for the call */
             pthread_mutex_unlock(&exp_lock);
+            tt::UnwindUndo hold_undo(e, export_unhold_cb);
             bool replied = false;
             if (x && (x->desc->ps != nullptr) != (h.aux == 1 /* AUX_NDR */)) st = (HRESULT)0x8001000F;   /* RPC_E_INVALID_DATA: the peer marshals otherwise */
             else if (x) {
@@ -2000,7 +2022,7 @@ void serve(Conn &c, DWORD client)
                 if (st < 0) msg_start(w);
                 send_msg(c.fd, w, M_REPLY, h.oid, h.iid, h.method, 0, st);
             }
-            if (e) { pthread_mutex_lock(&exp_lock); unhold_locked(e); }
+            if (e) { pthread_mutex_lock(&exp_lock); hold_undo.end(); unhold_locked(e); }
             break;
         }
         case M_RELEASE: case M_RELEASE_SYNC: {   /* method: the process whose references go (0: marshal data), aux: how many */
@@ -2044,7 +2066,7 @@ void serve(Conn &c, DWORD client)
                     hold_locked(e);
                     long apt = e->apt;
                     pthread_mutex_unlock(&exp_lock);
-                    tt::UnwindUndo hold_undo(e, [](void *p) { pthread_mutex_lock(&exp_lock); unhold_locked((Export *)p); });
+                    tt::UnwindUndo hold_undo(e, export_unhold_cb);
                     QiJob q{ e, h.iid, S_OK };
                     HRESULT hr = run_in(apt, qi_job, &q);   /* QueryInterface in the object's apartment */
                     st = hr < 0 ? hr : q.hr;
@@ -2070,11 +2092,6 @@ ProxyMgr *find_proxy_locked(DWORD pid, uint64_t oid, long apt)
 {
     auto it = proxies.find(ProxyKey{ pid, oid, apt });
     return it != proxies.end() ? it->second : nullptr;
-}
-void export_unhold_cb(void *p)
-{
-    pthread_mutex_lock(&exp_lock);
-    unhold_locked((Export *)p);
 }
 }
 

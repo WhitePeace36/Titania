@@ -18,6 +18,7 @@
 #include "ndr_engine.h"
 #include "istream.h"
 #include "util/com_box.h"
+#include "util/unwind_undo.h"
 
 namespace ndr {
 
@@ -983,8 +984,10 @@ void Eng::get_flat(uint8_t *mem, size_t n, const uint8_t *pp, uint32_t count)
         if (!old) { fail(RPC_S_OUT_OF_MEMORY); return; }
         memcpy(old, mem, n);
     }
+    tt::UnwindUndo old_undo(old, free);
     get(mem, n);
     if (!err && pp) pointer_layout(pp, mem, w, count, keep ? old : nullptr, keep ? n : 0);
+    old_undo.end();
     free(old);
 }
 void Eng::pointer_layout(const uint8_t *pp, uint8_t *mem, uint8_t *wire, uint32_t count, const uint8_t *old, size_t old_len)
