@@ -15244,3 +15244,5 @@ src/hid.h                           ^test_hades_hid_1440\b
 src/user32_rawpads.cpp              ^test_hades_hid_1440\b
 tests/test_hades_hid_1440.c         ^test_hades_hid_1440\b
 tests/fake_dinput.py                ^test_hades_hid_1440\b
+src/marshal.cpp                      ^test_h16_marshal_1440\b
+tests/test_h16_marshal_1440.c        ^test_h16_marshal_1440\b
