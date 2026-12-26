@@ -854,12 +854,18 @@ HRESULT create_stroke_style(Factory *f, const D2D1_STROKE_STYLE_PROPERTIES1 &p, 
     if (p.dashStyle == D2D1_DASH_STYLE_CUSTOM) {
         size_t dbytes = 0;
         if (!dashes || !n || !tt::checked_mul((size_t)n, sizeof(*dashes), &dbytes) || !tt_mem_readable(dashes, dbytes)) return E_INVALIDARG;
+        if ((size_t)n > std::vector<float>().max_size()) return E_OUTOFMEMORY;
     } else if (dashes) return E_INVALIDARG;
+    tt::guest_array<FLOAT, 64> dcopy(p.dashStyle == D2D1_DASH_STYLE_CUSTOM ? n : 0);
+    if (p.dashStyle == D2D1_DASH_STYLE_CUSTOM) {
+        if (!dcopy.p) return E_OUTOFMEMORY;
+        if (!dcopy.read(dashes, n)) return E_INVALIDARG;
+    }
     auto *s = new (std::nothrow) StrokeStyle(f);
     if (!s) return E_OUTOFMEMORY;
     s->p.start_cap = p.startCap; s->p.end_cap = p.endCap; s->p.dash_cap = p.dashCap; s->p.join = p.lineJoin;
     s->p.miter_limit = p.miterLimit; s->p.dash_style = p.dashStyle; s->p.dash_offset = p.dashOffset; s->p.transform_type = p.transformType;
-    if (p.dashStyle == D2D1_DASH_STYLE_CUSTOM && dashes) s->p.dashes.assign(dashes, dashes + n);
+    if (p.dashStyle == D2D1_DASH_STYLE_CUSTOM && dcopy.p) s->p.dashes.assign(dcopy.p, dcopy.p + n);
     s->publish();
     *out = s;
     return S_OK;
@@ -1407,15 +1413,24 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
             if (!closed && error == S_OK) error = E_INVALIDARG;
             return;
         }
-        tt::guest_array<D2D1_POINT_2F, 64> tmp(n);
-        if (!tmp.p || !tmp.read(pts, n)) {
+        const UINT32 chunk_cap = n < 4096u ? n : 4096u;
+        tt::guest_array<D2D1_POINT_2F, 64> tmp(chunk_cap);
+        if (!tmp.p) {
             FLock l(factory);
-            if (!closed && error == S_OK) error = !tmp.p ? E_OUTOFMEMORY : E_INVALIDARG;
+            if (!closed && error == S_OK) error = E_OUTOFMEMORY;
             return;
         }
-        FLock l(factory);
-        if (!check_open()) return;
-        for (UINT32 i = 0; i < n; i++) { fig().pts.push_back({ tmp.p[i].x, tmp.p[i].y }); fig().segs.push_back(SEG_LINE | flag()); segments++; }
+        for (UINT32 off = 0; off < n; off += chunk_cap) {
+            UINT32 k = (n - off < chunk_cap) ? (n - off) : chunk_cap;
+            if (!tmp.read(pts + off, k)) {
+                FLock l(factory);
+                if (!closed && error == S_OK) error = E_INVALIDARG;
+                return;
+            }
+            FLock l(factory);
+            if (!check_open()) return;
+            for (UINT32 i = 0; i < k; i++) { fig().pts.push_back({ tmp.p[i].x, tmp.p[i].y }); fig().segs.push_back(SEG_LINE | flag()); segments++; }
+        }
     }
     void WINAPI AddBeziers(const D2D1_BEZIER_SEGMENT *b, UINT32 n) override
     {
@@ -1431,15 +1446,24 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
             if (!closed && error == S_OK) error = E_INVALIDARG;
             return;
         }
-        tt::guest_array<D2D1_BEZIER_SEGMENT, 32> tmp(n);
-        if (!tmp.p || !tmp.read(b, n)) {
+        const UINT32 chunk_cap = n < 4096u ? n : 4096u;
+        tt::guest_array<D2D1_BEZIER_SEGMENT, 32> tmp(chunk_cap);
+        if (!tmp.p) {
             FLock l(factory);
-            if (!closed && error == S_OK) error = !tmp.p ? E_OUTOFMEMORY : E_INVALIDARG;
+            if (!closed && error == S_OK) error = E_OUTOFMEMORY;
             return;
         }
-        FLock l(factory);
-        if (!check_open()) return;
-        for (UINT32 i = 0; i < n; i++) add_bezier_locked(tmp.p[i]);
+        for (UINT32 off = 0; off < n; off += chunk_cap) {
+            UINT32 k = (n - off < chunk_cap) ? (n - off) : chunk_cap;
+            if (!tmp.read(b + off, k)) {
+                FLock l(factory);
+                if (!closed && error == S_OK) error = E_INVALIDARG;
+                return;
+            }
+            FLock l(factory);
+            if (!check_open()) return;
+            for (UINT32 i = 0; i < k; i++) add_bezier_locked(tmp.p[i]);
+        }
     }
     void WINAPI EndFigure(UINT32 end) override
     {
@@ -1466,19 +1490,28 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
             if (!closed && error == S_OK) error = E_INVALIDARG;
             return;
         }
-        tt::guest_array<D2D1_QUADRATIC_BEZIER_SEGMENT, 32> tmp(n);
-        if (!tmp.p || !tmp.read(q, n)) {
+        const UINT32 chunk_cap = n < 4096u ? n : 4096u;
+        tt::guest_array<D2D1_QUADRATIC_BEZIER_SEGMENT, 32> tmp(chunk_cap);
+        if (!tmp.p) {
             FLock l(factory);
-            if (!closed && error == S_OK) error = !tmp.p ? E_OUTOFMEMORY : E_INVALIDARG;
+            if (!closed && error == S_OK) error = E_OUTOFMEMORY;
             return;
         }
-        FLock l(factory);
-        if (!check_open()) return;
-        for (UINT32 i = 0; i < n; i++) {
-            Pt p0 = fig().pts.back(), p1 = { tmp.p[i].point1.x, tmp.p[i].point1.y }, p2 = { tmp.p[i].point2.x, tmp.p[i].point2.y };
-            Pt c1 = p0 + (p1 - p0) * (2.0f / 3), c2 = p2 + (p1 - p2) * (2.0f / 3);
-            D2D1_BEZIER_SEGMENT b = { { c1.x, c1.y }, { c2.x, c2.y }, { p2.x, p2.y } };
-            add_bezier_locked(b);
+        for (UINT32 off = 0; off < n; off += chunk_cap) {
+            UINT32 k = (n - off < chunk_cap) ? (n - off) : chunk_cap;
+            if (!tmp.read(q + off, k)) {
+                FLock l(factory);
+                if (!closed && error == S_OK) error = E_INVALIDARG;
+                return;
+            }
+            FLock l(factory);
+            if (!check_open()) return;
+            for (UINT32 i = 0; i < k; i++) {
+                Pt p0 = fig().pts.back(), p1 = { tmp.p[i].point1.x, tmp.p[i].point1.y }, p2 = { tmp.p[i].point2.x, tmp.p[i].point2.y };
+                Pt c1 = p0 + (p1 - p0) * (2.0f / 3), c2 = p2 + (p1 - p2) * (2.0f / 3);
+                D2D1_BEZIER_SEGMENT b = { { c1.x, c1.y }, { c2.x, c2.y }, { p2.x, p2.y } };
+                add_bezier_locked(b);
+            }
         }
     }
     void WINAPI AddQuadraticBezier(const D2D1_QUADRATIC_BEZIER_SEGMENT *q) override { AddQuadraticBeziers(q, 1); }

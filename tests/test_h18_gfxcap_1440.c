@@ -143,6 +143,54 @@ static void test_d2d1_caps(void)
         }
     }
 
+    /* 1b2. Chunked Sink::AddBeziers & AddQuadraticBeziers (>4096 chunks) + CreateStrokeStyle custom dashes */
+    {
+        const UINT32 NB = 5000u;
+        D2D1_BEZIER_SEGMENT *bz = (D2D1_BEZIER_SEGMENT *)calloc(NB, sizeof(D2D1_BEZIER_SEGMENT));
+        D2D1_QUADRATIC_BEZIER_SEGMENT *qb = (D2D1_QUADRATIC_BEZIER_SEGMENT *)calloc(NB, sizeof(D2D1_QUADRATIC_BEZIER_SEGMENT));
+        CHECK(bz && qb, "calloc 5000 bezier/quad segments");
+        if (bz && qb) {
+            for (UINT32 i = 0; i < NB; i++) {
+                bz[i].point1.x = 1.0f; bz[i].point2.x = 2.0f; bz[i].point3.x = (FLOAT)(i + 1);
+                qb[i].point1.x = 1.0f; qb[i].point2.x = (FLOAT)(i + 1);
+            }
+            ID2D1PathGeometry *pg = NULL;
+            ID2D1GeometrySink *sink = NULL;
+            if (ID2D1Factory_CreatePathGeometry(fac, &pg) == S_OK && pg) {
+                if (ID2D1PathGeometry_Open(pg, &sink) == S_OK && sink) {
+                    D2D1_POINT_2F p0 = { 0.0f, 0.0f };
+                    ID2D1GeometrySink_BeginFigure(sink, p0, D2D1_FIGURE_BEGIN_HOLLOW);
+                    ID2D1GeometrySink_AddBeziers(sink, bz, NB);
+                    ID2D1GeometrySink_AddQuadraticBeziers(sink, qb, NB);
+                    ID2D1GeometrySink_EndFigure(sink, D2D1_FIGURE_END_OPEN);
+                    hr = ID2D1GeometrySink_Close(sink);
+                    UINT32 segs = 0;
+                    if (hr == S_OK) ID2D1PathGeometry_GetSegmentCount(pg, &segs);
+                    CHECK(hr == S_OK && segs == NB * 2u, "Chunked AddBeziers+AddQuadraticBeziers: hr=%#lx segs=%u", (unsigned long)hr, segs);
+                    REL(sink);
+                }
+                REL(pg);
+            }
+        }
+        free(bz); free(qb);
+
+        /* CreateStrokeStyle custom dashes >64 elements (heap guest_array path) + bogus huge count */
+        FLOAT dashes[128];
+        for (int i = 0; i < 128; i++) dashes[i] = 1.0f;
+        D2D1_STROKE_STYLE_PROPERTIES sp = {
+            D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
+            D2D1_LINE_JOIN_MITER, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f
+        };
+        ID2D1StrokeStyle *ss = NULL;
+        hr = ID2D1Factory_CreateStrokeStyle(fac, &sp, dashes, 128, &ss);
+        CHECK(hr == S_OK && ss && ID2D1StrokeStyle_GetDashesCount(ss) == 128u,
+              "CreateStrokeStyle(128 custom dashes) hr=%#lx", (unsigned long)hr);
+        REL(ss);
+        hr = ID2D1Factory_CreateStrokeStyle(fac, &sp, dashes, 0x7fffffffu, &ss);
+        CHECK(hr == E_INVALIDARG || hr == E_OUTOFMEMORY, "CreateStrokeStyle(huge unreadable dashes) hr=%#lx", (unsigned long)hr);
+        REL(ss);
+    }
+
     /* 1c. MAX_GROUP_GEOMS (65536): CreateGeometryGroup with 65,540 geometries */
     {
         const UINT32 N = 65540u;
@@ -378,6 +426,25 @@ static void test_d3dcompiler_caps(void)
             void *node = NULL;
             hr = pSetIn(flg, params, 132, &node);
             CHECK(hr == S_OK && node != NULL, "FLG::SetInputSignature(132 > 128): hr=%#lx", (unsigned long)hr);
+            if (node) {
+                /* Overlong (>4096) invalid swizzle via PassValueWithSwizzle exercises GuestCStr fallible path */
+                typedef HRESULT (WINAPI *pPassSw_t)(void *, void *, INT, const char *, void *, INT, const char *);
+                void *out_node = NULL;
+                pSetSig_t pSetOut = (pSetSig_t)vtbl[5];
+                hr = pSetOut(flg, params, 1, &out_node);
+                CHECK(hr == S_OK && out_node != NULL, "FLG::SetOutputSignature(1): hr=%#lx", (unsigned long)hr);
+                if (out_node) {
+                    char *big_sw = (char *)malloc(5000);
+                    if (big_sw) {
+                        memset(big_sw, 'x', 4999);
+                        big_sw[4999] = '\0';
+                        hr = ((pPassSw_t)vtbl[8])(flg, node, 0, big_sw, out_node, 0, NULL);
+                        CHECK(hr == E_INVALIDARG, "FLG::PassValueWithSwizzle(5000-char swizzle) hr=%#lx", (unsigned long)hr);
+                        free(big_sw);
+                    }
+                    REL(out_node);
+                }
+            }
             REL(node);
             REL(flg);
         }
@@ -501,6 +568,23 @@ static void test_d3dcompiler_caps(void)
                         memset(&pd, 0, sizeof(pd));
                         CHECK(p259 && ((pGetPDesc_t)(*(void ***)p259)[0])(p259, &pd) == S_OK,
                               "LFS0 param 259 reflected");
+                        /* Exercise GuestCStr lookup on GetConstantBufferByName with valid + >4096-char miss */
+                        typedef void *(WINAPI *pGetByName_t)(void *, const char *);
+                        typedef HRESULT (WINAPI *pGetDesc_t)(void *, void *);
+                        void *cb_ok = ((pGetByName_t)fvt[2])(fnr, "cb");
+                        unsigned char cb_desc[64];
+                        memset(cb_desc, 0, sizeof(cb_desc));
+                        CHECK(cb_ok && ((pGetDesc_t)(*(void ***)cb_ok)[0])(cb_ok, cb_desc) == S_OK,
+                              "FunctionReflection::GetConstantBufferByName(cb)");
+                        char *long_nm = (char *)malloc(5000);
+                        if (long_nm) {
+                            memset(long_nm, 'a', 4999);
+                            long_nm[4999] = '\0';
+                            void *cb_miss = ((pGetByName_t)fvt[2])(fnr, long_nm);
+                            CHECK(cb_miss && ((pGetDesc_t)(*(void ***)cb_miss)[0])(cb_miss, cb_desc) == E_FAIL,
+                                  "FunctionReflection::GetConstantBufferByName(5000-char miss)");
+                            free(long_nm);
+                        }
                     }
                     REL(lr);
                 }
@@ -558,6 +642,16 @@ static void test_gdi_draw_caps(void)
         CHECK(Polyline(hdc, tiny, 0x7fffffff) == FALSE, "Polyline huge bogus count fails");
         CHECK(GetLastError() == 0x13572468u || GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
               "Polyline huge bogus gle=%#lx", (unsigned long)GetLastError());
+        /* PolyBezierTo n=0xFFFFFFFF (divisible by 3) & PolyBezier n=0xFFFFFFFD must fail cleanly without wraparound */
+        CHECK(PolyBezierTo(hdc, tiny, 0xFFFFFFFFu) == FALSE, "PolyBezierTo 0xFFFFFFFF fails cleanly");
+        CHECK(PolyBezier(hdc, tiny, 0xFFFFFFFDu) == FALSE, "PolyBezier 0xFFFFFFFD fails cleanly");
+        HDC emf_dc = CreateEnhMetaFileA(hdc, NULL, NULL, NULL);
+        if (emf_dc) {
+            CHECK(PolylineTo(emf_dc, tiny, 0x80000001u) == FALSE, "PolylineTo EMF >INT_MAX fails cleanly");
+            CHECK(PolyBezierTo(emf_dc, tiny, 0xFFFFFFFFu) == FALSE, "PolyBezierTo EMF 0xFFFFFFFF fails cleanly");
+            HENHMETAFILE hemf = CloseEnhMetaFile(emf_dc);
+            if (hemf) DeleteEnhMetaFile(hemf);
+        }
     }
     if (pts) VirtualFree(pts, 0, MEM_RELEASE);
     if (types) VirtualFree(types, 0, MEM_RELEASE);
@@ -706,6 +800,17 @@ static void test_gdi_font_emf_caps(void)
             wr32_le(emr + 8, EMR_SZ - 12u);
             CHECK(fnValidEmr(NULL, emr) == TRUE, "IsValidEnhMetaRecord >64MiB gle=%lu", (unsigned long)GetLastError());
             VirtualFree(emr, 0, MEM_RELEASE);
+        }
+
+        /* 4f. GetStringBitmapW & GetStringBitmapA via fallible GuestStrBuf/acp_to_u16_buf */
+        typedef UINT (WINAPI *pGetStrBmpW_t)(HDC, LPCWSTR, BOOL, UINT, BYTE *);
+        typedef UINT (WINAPI *pGetStrBmpA_t)(HDC, LPCSTR, BOOL, UINT, BYTE *);
+        pGetStrBmpW_t fnSbw = (pGetStrBmpW_t)(void *)GetProcAddress(gdi, "GetStringBitmapW");
+        pGetStrBmpA_t fnSba = (pGetStrBmpA_t)(void *)GetProcAddress(gdi, "GetStringBitmapA");
+        if (fnSbw && fnSba) {
+            UINT sw = fnSbw(hdc, L"Hi", TRUE, 0, NULL);
+            UINT sa = fnSba(hdc, "Hi", TRUE, 0, NULL);
+            CHECK(sw > 8u && sa == sw, "GetStringBitmapW/A size query sw=%u sa=%u", sw, sa);
         }
     }
 

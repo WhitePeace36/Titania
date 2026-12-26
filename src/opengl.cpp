@@ -4199,7 +4199,7 @@ static BOOL use_font_bitmaps_gdi(HDC dc, DWORD first, DWORD count, DWORD base)
         if (gw <= 0) {
             p_glBitmap(0, 0, 0, 0, (GLfloat)sz.cx, 0, nullptr);
         } else {
-            size_t pitch = ((size_t)(gw + 31) / 32u) * 4u;
+            size_t pitch = (((size_t)gw + 31u) / 32u) * 4u;
             size_t need = 0;
             if (!tt::checked_mul(pitch, (size_t)cell_h, &need)) {
                 p_glEndList();

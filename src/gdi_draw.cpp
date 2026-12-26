@@ -631,43 +631,21 @@ static figure points_figure(gdi_dc *dc, const POINT *pts, size_t n)
     for (size_t i = 0; i < n; i++) { double x, y; dev(dc, pts[i].x, pts[i].y, &x, &y); f.x.push_back(x); f.y.push_back(y); }
     return f;
 }
-/* a drawing call's own copy of the program's points: unreadable ones fail with the last error as it was (sweep112,
- * gdiptr.Polyline.points) */
-struct guest_points {
-    POINT fixed[64];
-    std::unique_ptr<POINT[]> heap;
-    POINT *p = nullptr;
-    bool take(const POINT **pts, size_t n)
-    {
-        if (!n) { p = fixed; *pts = p; return true; }
-        size_t bytes = 0;
-        if (!tt::checked_mul(n, sizeof(POINT), &bytes)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
-        if (!tt_mem_readable(*pts, bytes)) return false;
-        if (n <= 64) p = fixed;
-        else {
-            heap.reset(new (std::nothrow) POINT[n]);
-            p = heap.get();
-            if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
-        }
-        if (!tt_peek_copy(p, *pts, bytes)) return false;
-        *pts = p;
-        return true;
-    }
-};
-/* the polygons' point counts, read once without throwing STL allocation */
+/* a drawing call's own copy of the program's points/counts, read once without throwing STL allocation:
+ * unreadable ones fail with the last error as it was (sweep112, gdiptr.Polyline.points) */
 template <class T> struct guest_counts_buf {
     T fixed[64];
     std::unique_ptr<T[]> heap;
     T *p = nullptr;
-    bool read(const T *counts, DWORD n, bool set_err_on_oom = true)
+    bool read(const T *src, size_t n, bool set_err_on_oom = true)
     {
         if (!n) { p = fixed; return true; }
         size_t bytes = 0;
-        if (!tt::checked_mul((size_t)n, sizeof(T), &bytes)) {
+        if (!tt::checked_mul(n, sizeof(T), &bytes)) {
             if (set_err_on_oom) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return false;
         }
-        if (!tt_mem_readable(counts, bytes)) return false;
+        if (!tt_mem_readable(src, bytes)) return false;
         if (n <= 64) p = fixed;
         else {
             heap.reset(new (std::nothrow) T[n]);
@@ -677,9 +655,16 @@ template <class T> struct guest_counts_buf {
                 return false;
             }
         }
-        return tt_peek_copy(p, counts, bytes);
+        return tt_peek_copy(p, src, bytes);
+    }
+    bool take(const T **src, size_t n, bool set_err_on_oom = true)
+    {
+        if (!read(*src, n, set_err_on_oom)) return false;
+        *src = p;
+        return true;
     }
 };
+using guest_points = guest_counts_buf<POINT>;
 static WINAPI BOOL tt_Polyline(HDC h, const POINT *pts, int n)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
@@ -697,6 +682,7 @@ static WINAPI BOOL tt_PolylineTo(HDC h, const POINT *pts, DWORD n)
     guest_points copy;
     if (!copy.take(&pts, (size_t)n)) return FALSE;
     if (dc->mf) {
+        if (n > (DWORD)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         if (dc->type == G_ENHMETADC && n) tt_mf_grow(dc, rnd(dc->s.cur_x), rnd(dc->s.cur_y));
         tt_mf_poly(dc, MF_POLYLINETO, pts, (int)n);
         if (!recording(dc)) { if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; } return TRUE; }
@@ -790,7 +776,11 @@ static WINAPI BOOL tt_PolyBezier(HDC h, const POINT *pts, DWORD n)
     if (n < 4 || (n - 1) % 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* not 3n+1 points with n >= 1 (Win11: a single point fails) */
     guest_points copy;
     if (!copy.take(&pts, (size_t)n)) return FALSE;
-    if (dc->mf) { tt_mf_poly(dc, MF_POLYBEZIER, pts, (int)n); if (!recording(dc)) return TRUE; }
+    if (dc->mf) {
+        if (n > (DWORD)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        tt_mf_poly(dc, MF_POLYBEZIER, pts, (int)n);
+        if (!recording(dc)) return TRUE;
+    }
     if (recording(dc)) {
         for (DWORD i = 0; i < n; i++) {
             double x, y; dev(dc, pts[i].x, pts[i].y, &x, &y);
@@ -801,7 +791,7 @@ static WINAPI BOOL tt_PolyBezier(HDC h, const POINT *pts, DWORD n)
         return TRUE;
     }
     figure f; double x, y; dev(dc, pts[0].x, pts[0].y, &x, &y); f.x.push_back(x); f.y.push_back(y);
-    for (DWORD i = 1; i + 2 < n; i += 3) {
+    for (size_t i = 1; i + 2 < (size_t)n; i += 3) {
         double p[6]; for (int k = 0; k < 3; k++) dev(dc, pts[i + k].x, pts[i + k].y, &p[k * 2], &p[k * 2 + 1]);
         bezier(f.x, f.y, f.x.back(), f.y.back(), p[0], p[1], p[2], p[3], p[4], p[5]);
     }
@@ -815,6 +805,7 @@ static WINAPI BOOL tt_PolyBezierTo(HDC h, const POINT *pts, DWORD n)
     guest_points copy;
     if (!copy.take(&pts, (size_t)n)) return FALSE;
     if (dc->mf) {
+        if (n > (DWORD)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         if (dc->type == G_ENHMETADC && n) tt_mf_grow(dc, rnd(dc->s.cur_x), rnd(dc->s.cur_y));
         tt_mf_poly(dc, MF_POLYBEZIERTO, pts, (int)n);
         if (!recording(dc)) { if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; } return TRUE; }
@@ -828,7 +819,7 @@ static WINAPI BOOL tt_PolyBezierTo(HDC h, const POINT *pts, DWORD n)
         }
     } else {
         figure f; double x, y; dev(dc, dc->s.cur_x, dc->s.cur_y, &x, &y); f.x.push_back(x); f.y.push_back(y);
-        for (DWORD i = 0; i + 2 < n; i += 3) {
+        for (size_t i = 0; i + 2 < (size_t)n; i += 3) {
             double p[6]; for (int k = 0; k < 3; k++) dev(dc, pts[i + k].x, pts[i + k].y, &p[k * 2], &p[k * 2 + 1]);
             bezier(f.x, f.y, f.x.back(), f.y.back(), p[0], p[1], p[2], p[3], p[4], p[5]);
         }

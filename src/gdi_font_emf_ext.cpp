@@ -244,9 +244,17 @@ DWORD probe_err(NTSTATUS st)
 }
 
 /* ---- Safe guest string snapshot helpers (unbounded, fallible) ---- */
-bool read_guest_cstr(LPCSTR s, std::string &out, bool allow_null = false)
+template <class Ch> struct GuestStrBuf {
+    std::unique_ptr<Ch[]> buf;
+    size_t len = 0;
+    const Ch *c_str() const { static const Ch z = 0; return buf ? buf.get() : &z; }
+    bool empty() const { return len == 0; }
+};
+
+template <class Ch> bool read_guest_str_buf(const Ch *s, GuestStrBuf<Ch> &out, bool allow_null = false)
 {
-    out.clear();
+    out.buf.reset();
+    out.len = 0;
     if (!s) {
         if (allow_null) return true;
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -257,86 +265,117 @@ bool read_guest_cstr(LPCSTR s, std::string &out, bool allow_null = false)
         tt_set_last_error(ERR_NOACCESS_);
         return false;
     }
-    if (!len) return true;
-    size_t need = 0;
-    if (!tt::checked_add(len, (size_t)1u, &need)) {
+    size_t bytes = 0, need = 0;
+    if (!tt::checked_mul(len, sizeof(Ch), &bytes) || !tt::checked_add(len, (size_t)1u, &need)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return false;
     }
-    if (len > out.capacity()) {
-        void *probe = malloc(need);
-        if (!probe) {
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return false;
-        }
-        free(probe);
+    std::unique_ptr<Ch[]> tmp(new (std::nothrow) Ch[need]);
+    if (!tmp) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
     }
-    out.resize(len);
-    if (!tt_peek_copy(&out[0], s, len)) {
-        out.clear();
+    if (len && !tt_peek_copy(tmp.get(), s, bytes)) {
         tt_set_last_error(ERR_NOACCESS_);
         return false;
     }
+    tmp[len] = 0;
+    out.buf = std::move(tmp);
+    out.len = len;
+    return true;
+}
+
+bool read_guest_cstr(LPCSTR s, std::string &out, bool allow_null = false)
+{
+    out.clear();
+    GuestStrBuf<char> tmp;
+    if (!read_guest_str_buf(s, tmp, allow_null)) return false;
+    if (tmp.len > out.max_size()) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    if (tmp.len) out.assign(tmp.buf.get(), tmp.len);
     return true;
 }
 
 bool read_guest_wstr(LPCWSTR s, std::u16string &out, bool allow_null = false)
 {
     out.clear();
-    if (!s) {
-        if (allow_null) return true;
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return false;
-    }
-    size_t len = 0;
-    if (!tt_peek_len(s, &len)) {
-        tt_set_last_error(ERR_NOACCESS_);
-        return false;
-    }
-    if (!len) return true;
-    size_t bytes = 0, need = 0;
-    if (!tt::checked_mul(len, sizeof(char16_t), &bytes) || !tt::checked_add(bytes, sizeof(char16_t), &need)) {
+    GuestStrBuf<WCHAR> tmp;
+    if (!read_guest_str_buf(s, tmp, allow_null)) return false;
+    if (tmp.len > out.max_size()) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return false;
     }
-    if (len > out.capacity()) {
-        void *probe = malloc(need);
-        if (!probe) {
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return false;
-        }
-        free(probe);
-    }
-    out.resize(len);
-    if (!tt_peek_copy(&out[0], s, bytes)) {
-        out.clear();
-        tt_set_last_error(ERR_NOACCESS_);
+    if (tmp.len) out.assign((const char16_t *)tmp.buf.get(), tmp.len);
+    return true;
+}
+
+bool acp_to_u16_buf(const char *a, size_t len, GuestStrBuf<WCHAR> &out)
+{
+    out.buf.reset();
+    out.len = 0;
+    if (!a || !len) return true;
+    if (len > (size_t)INT_MAX) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return false;
     }
+    int need = tt_acp_to_utf16(a, (int)len, nullptr, 0);
+    if (need <= 0) return true;
+    size_t alloc_n = 0;
+    if (!tt::checked_add((size_t)need, (size_t)1u, &alloc_n)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    std::unique_ptr<WCHAR[]> tmp(new (std::nothrow) WCHAR[alloc_n]);
+    if (!tmp) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    int got = tt_acp_to_utf16(a, (int)len, tmp.get(), need);
+    if (got < 0) return false;
+    tmp[(size_t)got] = 0;
+    out.buf = std::move(tmp);
+    out.len = (size_t)got;
     return true;
 }
 
 std::u16string acp_to_u16(const std::string &a)
 {
     if (a.empty()) return {};
-    int need = tt_acp_to_utf16(a.data(), (int)a.size(), nullptr, 0);
-    if (need <= 0) return {};
-    std::u16string w((size_t)need, u'\0');
-    int got = tt_acp_to_utf16(a.data(), (int)a.size(), (WCHAR *)w.data(), need);
-    if (got < 0) return {};
-    w.resize((size_t)got);
+    GuestStrBuf<WCHAR> tmp;
+    if (!acp_to_u16_buf(a.data(), a.size(), tmp) || !tmp.len) return {};
+    std::u16string w;
+    if (tmp.len > w.max_size()) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return {};
+    }
+    w.assign((const char16_t *)tmp.buf.get(), tmp.len);
     return w;
 }
 
 std::string u16_to_acp(const std::u16string &w)
 {
     if (w.empty()) return {};
+    if (w.size() > (size_t)INT_MAX) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return {};
+    }
     int need = tt_utf16_to_acp((const WCHAR *)w.data(), (int)w.size(), nullptr, 0);
     if (need <= 0) return {};
-    std::string a((size_t)need, '\0');
-    int got = tt_utf16_to_acp((const WCHAR *)w.data(), (int)w.size(), a.data(), need);
-    if (got < 0) return {};
-    a.resize((size_t)got);
+    std::unique_ptr<char[]> tmp(new (std::nothrow) char[(size_t)need]);
+    if (!tmp) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return {};
+    }
+    int got = tt_utf16_to_acp((const WCHAR *)w.data(), (int)w.size(), tmp.get(), need);
+    if (got <= 0) return {};
+    std::string a;
+    if ((size_t)got > a.max_size()) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return {};
+    }
+    a.assign(tmp.get(), (size_t)got);
     return a;
 }
 
@@ -650,14 +689,18 @@ std::vector<UNIVERSAL_FONT_ID_> collect_system_font_ufis()
 }
 
 /* ---- Shared GetStringBitmap implementation (host UTF-16 input, guest output) ---- */
-UINT get_string_bitmap_impl(HDC hdc, const std::u16string &text, UINT cjSize, BYTE *lpSB)
+UINT get_string_bitmap_impl(HDC hdc, const WCHAR *text, size_t text_len, UINT cjSize, BYTE *lpSB)
 {
     if (!dc_identity(hdc)) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     }
-    if (text.empty()) {
+    if (!text || text_len == 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (text_len > (size_t)INT_MAX) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
     typedef BOOL (WINAPI *gtep_t)(HDC, LPCWSTR, int, SIZE *);
@@ -672,7 +715,7 @@ UINT get_string_bitmap_impl(HDC hdc, const std::u16string &text, UINT cjSize, BY
     static void *s_gtep, *s_ccd, *s_ddc, *s_so, *s_do, *s_cdib, *s_eto, *s_stc, *s_sbc, *s_sbm;
     auto pGtep = cached_fn<gtep_t>(&s_gtep, "gdi32", "GetTextExtentPoint32W");
     SIZE sz = {};
-    if (!pGtep || !pGtep(hdc, (LPCWSTR)text.c_str(), (int)text.size(), &sz)) {
+    if (!pGtep || !pGtep(hdc, text, (int)text_len, &sz)) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     }
@@ -748,7 +791,7 @@ UINT get_string_bitmap_impl(HDC hdc, const std::u16string &text, UINT cjSize, BY
                     pSbc(mdc, 0x00000000u);
                     pStc(mdc, 0x00FFFFFFu);
                     RECT rc = { 0, 0, w, h };
-                    pEto(mdc, 0, 0, 2 /* ETO_OPAQUE */, &rc, (LPCWSTR)text.c_str(), (UINT)text.size(), nullptr);
+                    pEto(mdc, 0, 0, 2 /* ETO_OPAQUE */, &rc, text, (UINT)text_len, nullptr);
                     const uint32_t *px = (const uint32_t *)bits;
                     uint8_t *dst = out.get() + sizeof(STRINGBITMAP_HDR_);
                     for (int y = 0; y < h; y++) {
@@ -1925,19 +1968,20 @@ static WINAPI DWORD tt_GetProcessSessionFonts(ULONG_PTR dwSessionOrProc, ULONG_P
 static WINAPI UINT tt_GetStringBitmapW(HDC hdc, LPCWSTR pwsz, BOOL bDoCall, UINT cjSize, BYTE *lpSB)
 {
     if (!bDoCall) return 0;
-    std::u16string w;
-    if (!read_guest_wstr(pwsz, w, false)) return 0;
-    return get_string_bitmap_impl(hdc, w, cjSize, lpSB);
+    GuestStrBuf<WCHAR> w;
+    if (!read_guest_str_buf(pwsz, w, false)) return 0;
+    return get_string_bitmap_impl(hdc, w.c_str(), w.len, cjSize, lpSB);
 }
 
 /* _GetStringBitmapA@20 */
 static WINAPI UINT tt_GetStringBitmapA(HDC hdc, LPCSTR psz, BOOL bDoCall, UINT cjSize, BYTE *lpSB)
 {
     if (!bDoCall) return 0;
-    std::string a;
-    if (!read_guest_cstr(psz, a, false)) return 0;
-    std::u16string w = acp_to_u16(a);
-    return get_string_bitmap_impl(hdc, w, cjSize, lpSB);
+    GuestStrBuf<char> a;
+    if (!read_guest_str_buf(psz, a, false)) return 0;
+    GuestStrBuf<WCHAR> w;
+    if (!acp_to_u16_buf(a.c_str(), a.len, w)) return 0;
+    return get_string_bitmap_impl(hdc, w.c_str(), w.len, cjSize, lpSB);
 }
 
 /* _GetTextExtentExPointWPri@28 */
@@ -2962,14 +3006,15 @@ static WINAPI DWORD tt_gdiPlaySpoolStream(LPCSTR pPrinter, LPCSTR pOutput, LPCST
                                           DWORD dwPage, DWORD dwFlags, HANDLE hPrinter)
 {
     (void)dwPage; (void)dwFlags; (void)hPrinter;
-    std::string printer, output, spool_file;
-    if (!read_guest_cstr(pPrinter, printer, true)) return 0;
-    if (!read_guest_cstr(pOutput, output, true)) return 0;
-    if (!read_guest_cstr(pSpoolFile, spool_file, false) || spool_file.empty()) {
+    GuestStrBuf<char> printer, output, spool_file;
+    if (!read_guest_str_buf(pPrinter, printer, true)) return 0;
+    if (!read_guest_str_buf(pOutput, output, true)) return 0;
+    if (!read_guest_str_buf(pSpoolFile, spool_file, false) || spool_file.empty()) {
         if (pSpoolFile && spool_file.empty()) tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    std::u16string wpath = acp_to_u16(spool_file);
+    GuestStrBuf<WCHAR> wpath;
+    if (!acp_to_u16_buf(spool_file.c_str(), spool_file.len, wpath)) return 0;
     typedef HGDIOBJ (WINAPI *gemfw_t)(LPCWSTR);
     typedef UINT (WINAPI *gemfh_t)(HGDIOBJ, UINT, void *);
     typedef HDC (WINAPI *ccd_t)(HDC);
