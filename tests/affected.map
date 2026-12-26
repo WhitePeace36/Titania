@@ -15187,3 +15187,9 @@ src/xps.cpp ^test_h15_cln_g_1440\b
 src/dmusic.cpp ^test_h15_cln_g_1440\b
 src/d3drm.cpp ^test_h15_cln_g_1440\b
 src/mf_ext.cpp ^test_h15_cln_g_1440\b
+# test_h15_cln_e_1440: Hunt-15 Sibling Cleanup E (SIB-H15P5-2, SIB-H15P5-9, SIB-H15P5-14, SIB-H15P6-12)
+src/power_events.cpp                 ^test_h15_cln_e_1440\b
+src/taskschd.cpp                     ^test_h15_cln_e_1440\b
+src/ieframe_webbrowser.cpp           ^test_h15_cln_e_1440\b
+src/shell32_ui.cpp                   ^test_h15_cln_e_1440\b
+tests/test_h15_cln_e_1440.c          ^test_h15_cln_e_1440\b

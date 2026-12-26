@@ -16,7 +16,9 @@
 #include "fingerprint.h"
 #include "com.h"
 #include "oleauto.h"
+#include "util/call_refs.h"
 #include "util/com_alloc.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/str_conv.h"
@@ -454,12 +456,27 @@ template <class F> F fn(const char *dll, const char *n) { return (F)tt_builtin_l
 std::string u8(const WCHAR *w) { if (!w) return ""; char *s = tt_w2u(w, -1); std::string r = s ? s : ""; free(s); return r; }
 BSTR bstr(const std::string &s) { tt::U16 w(s.c_str()); return tt_SysAllocString(w.c_str()); }
 HRESULT out_str(const std::string &s, BSTR *out) { if (!out) return E_POINTER; *out = bstr(s); return S_OK; }
+bool read_bstr_u8(BSTR b, std::string *out, bool wipe = false)
+{
+    out->clear();
+    if (!b) return true;
+    std::u16string w;
+    if (!tt_read_guest_wstr(b, w, 1u << 20)) return false;
+    *out = tt_u16_to_utf8(w);
+    if (wipe) tt_wipe(w);
+    return true;
+}
 /* a VARIANT that names a string (VT_BSTR, by reference too); empty for VT_EMPTY / VT_NULL */
 bool var_str(const VARIANT &v, std::string *s)
 {
     s->clear();
-    if (v.vt == VT_BSTR) { *s = u8(v.bstrVal); return true; }
-    if (v.vt == (VT_BSTR | VT_BYREF) && v.pbstrVal) { *s = u8(*v.pbstrVal); return true; }
+    if (v.vt == VT_BSTR) return read_bstr_u8(v.bstrVal, s);
+    if (v.vt == (VT_BSTR | VT_BYREF)) {
+        if (!v.pbstrVal) return false;
+        BSTR b = nullptr;
+        if (!tt_peek_copy(&b, v.pbstrVal, sizeof(b))) return false;
+        return read_bstr_u8(b, s);
+    }
     /* a parameter a script left out (VBScript's RegisterTaskDefinition(path, def, 6, , , 3)) is VT_ERROR
      * DISP_E_PARAMNOTFOUND, as ITypeInfo::Invoke fills an optional or skipped argument: empty, as on Windows */
     if (v.vt == VT_ERROR && v.scode == (SCODE)0x80020004) return true;
@@ -807,8 +824,35 @@ HRESULT copy_part(tt::IUnknown *src, Node *dst_root, const char *elem)
 /* ------------------------------------------------------------------ IEnumVARIANT over dispatch objects */
 struct EnumVariant final : tt::Com<EnumVariant, IEnumVARIANT_> {
     std::vector<IDispatch *> items; ULONG at = 0;
-    explicit EnumVariant(const std::vector<IDispatch *> &v) : items(v) { for (auto *i : items) { tt::AppCall app; i->AddRef(); } }
-    ~EnumVariant() { for (auto *i : items) { tt::AppCall app; i->Release(); } }
+    struct AdoptTag {};
+    EnumVariant(AdoptTag, std::vector<IDispatch *> &&v, ULONG start = 0) : items(std::move(v)), at(start) {}
+    ~EnumVariant() { for (auto *i : items) if (i) { tt::AppCall app; i->Release(); } }
+    static void release_disp(void *p) { if (p) { tt::AppCall app; static_cast<IDispatch *>(p)->Release(); } }
+    static EnumVariant *create(const std::vector<IDispatch *> &v, ULONG start = 0)
+    {
+        tt::CallRefs refs;
+        std::vector<IDispatch *> owned;
+        owned.reserve(v.size());
+        for (auto *i : v) {
+            if (!i) continue;
+            { tt::AppCall app; i->AddRef(); }
+            refs.hold(i, release_disp);
+            owned.push_back(i);
+        }
+        auto *e = new (std::nothrow) EnumVariant(AdoptTag{}, std::move(owned), start);
+        if (!e) return nullptr;
+        for (auto *i : e->items) refs.give(i);
+        return e;
+    }
+    static EnumVariant *adopt(std::vector<IDispatch *> &v)
+    {
+        auto *e = new (std::nothrow) EnumVariant(AdoptTag{}, std::move(v));
+        if (!e) {
+            for (auto *i : v) release_disp(i);
+            v.clear();
+        }
+        return e;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumVARIANT_ }); }
     HRESULT WINAPI Next(ULONG n, VARIANT *v, ULONG *got) override
     {
@@ -825,13 +869,13 @@ struct EnumVariant final : tt::Com<EnumVariant, IEnumVARIANT_> {
     }
     HRESULT WINAPI Skip(ULONG n) override { ULONG left = (ULONG)items.size() - at; if (n > left) { at = (ULONG)items.size(); return S_FALSE; } at += n; return S_OK; }
     HRESULT WINAPI Reset() override { at = 0; return S_OK; }
-    HRESULT WINAPI Clone(IEnumVARIANT_ **out) override { if (!out) return E_POINTER; auto *c = new (std::nothrow) EnumVariant(items); if (!c) { *out = nullptr; return E_OUTOFMEMORY; } c->at = at; *out = c; return S_OK; }
+    HRESULT WINAPI Clone(IEnumVARIANT_ **out) override { if (!out) return E_POINTER; auto *c = EnumVariant::create(items, at); if (!c) { *out = nullptr; return E_OUTOFMEMORY; } *out = c; return S_OK; }
 };
 /* a collection's index: 1-based numbers, or a name (folders, tasks) */
 HRESULT index_of(const VARIANT &v, LONG *i, std::string *name)
 {
     name->clear(); *i = 0;
-    if (v.vt == VT_BSTR) { *name = u8(v.bstrVal); return S_OK; }
+    if (v.vt == VT_BSTR) return read_bstr_u8(v.bstrVal, name) ? S_OK : E_INVALIDARG;
     VARIANT t; tt_VariantInit(&t);
     if (tt_VariantChangeType(&t, &v, 0, VT_I4)) return E_INVALIDARG;
     *i = t.lVal;
@@ -841,7 +885,7 @@ template <class Item, class I> HRESULT enum_of(const std::vector<Item *> &items,
 {
     if (!out) return E_POINTER;
     std::vector<IDispatch *> d(items.begin(), items.end());
-    EnumVariant *e = new (std::nothrow) EnumVariant(d);
+    EnumVariant *e = EnumVariant::create(d);
     if (!e) { *out = nullptr; return E_OUTOFMEMORY; }
     *out = e;
     return S_OK;
@@ -1286,8 +1330,7 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
             tt::ScopedLock l(tree_lock);
             if (Node *t = find(p.root, "Triggers")) for (Node *k : t->kids) v.push_back(wrap_trigger(k));
         }
-        EnumVariant *ev = new (std::nothrow) EnumVariant(v);
-        for (auto *d : v) { tt::AppCall app; d->Release(); }
+        EnumVariant *ev = EnumVariant::adopt(v);
         if (!ev) { *out = nullptr; return E_OUTOFMEMORY; }
         *out = ev;
         return S_OK;
@@ -1424,8 +1467,7 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
             tt::ScopedLock l(tree_lock);
             if (Node *t = find(p.root, "Actions")) for (Node *k : t->kids) v.push_back(wrap_action(k));
         }
-        EnumVariant *ev = new (std::nothrow) EnumVariant(v);
-        for (auto *d : v) { tt::AppCall app; d->Release(); }
+        EnumVariant *ev = EnumVariant::adopt(v);
         if (!ev) { *out = nullptr; return E_OUTOFMEMORY; }
         *out = ev;
         return S_OK;
@@ -1713,12 +1755,23 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
         std::vector<std::string> args;
         std::string s;
         if (params.vt == (VT_ARRAY | VT_BSTR) || params.vt == (VT_ARRAY | VT_VARIANT)) {
-            SAFEARRAY *sa = params.parray;
-            if (sa && sa->cDims == 1)
-                for (ULONG i = 0; i < sa->rgsabound[0].cElements && i < 32; i++) {
-                    if (params.vt == (VT_ARRAY | VT_BSTR)) args.push_back(u8(((BSTR *)sa->pvData)[i]));
-                    else { VARIANT &e = ((VARIANT *)sa->pvData)[i]; std::string x; if (var_str(e, &x)) args.push_back(x); }
+            SAFEARRAY sa{};
+            if (params.parray && tt_peek_copy(&sa, params.parray, sizeof(sa)) && sa.cDims == 1 && sa.pvData) {
+                for (ULONG i = 0; i < sa.rgsabound[0].cElements && i < 32; i++) {
+                    if (params.vt == (VT_ARRAY | VT_BSTR)) {
+                        BSTR b = nullptr;
+                        if (!tt_peek_copy(&b, (const BSTR *)sa.pvData + i, sizeof(b))) return E_INVALIDARG;
+                        std::string x;
+                        if (!read_bstr_u8(b, &x)) return E_INVALIDARG;
+                        args.push_back(std::move(x));
+                    } else {
+                        VARIANT e{};
+                        if (!tt_peek_copy(&e, (const VARIANT *)sa.pvData + i, sizeof(e))) return E_INVALIDARG;
+                        std::string x;
+                        if (var_str(e, &x)) args.push_back(std::move(x));
+                    }
                 }
+            }
         } else if (var_str(params, &s)) { if (params.vt == VT_BSTR) args.push_back(s); }
         else return E_INVALIDARG;
         Instance in; in.path = path(); in.start = time(nullptr);
@@ -2376,9 +2429,18 @@ HRESULT TaskFolder::register_tree(BSTR name, Node *task, LONG flags, const VARIA
     if (!var_str(user, &usr) || !var_str(sddl, &sd)) return E_INVALIDARG;
     bool has_pw = false;
     if (password.vt == VT_BSTR) {
-        if (password.bstrVal) { has_pw = true; pw = tt_u16_to_utf8((const char16_t *)password.bstrVal); }
-    } else if (password.vt == (VT_BSTR | VT_BYREF) && password.pbstrVal) {
-        if (*password.pbstrVal) { has_pw = true; pw = tt_u16_to_utf8((const char16_t *)*password.pbstrVal); }
+        if (password.bstrVal) {
+            if (!read_bstr_u8(password.bstrVal, &pw, true)) return E_INVALIDARG;
+            has_pw = true;
+        }
+    } else if (password.vt == (VT_BSTR | VT_BYREF)) {
+        if (!password.pbstrVal) return E_INVALIDARG;
+        BSTR b = nullptr;
+        if (!tt_peek_copy(&b, password.pbstrVal, sizeof(b))) return E_INVALIDARG;
+        if (b) {
+            if (!read_bstr_u8(b, &pw, true)) return E_INVALIDARG;
+            has_pw = true;
+        }
     } else if (!(password.vt == VT_EMPTY || password.vt == VT_NULL || (password.vt == VT_ERROR && password.scode == (SCODE)0x80020004))) {
         return E_INVALIDARG;
     }

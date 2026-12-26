@@ -24,6 +24,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/file_url.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/locked_copy.h"
 #include "util/disp_table.h"
@@ -5581,11 +5582,14 @@ public:
             OLECMD_ie cmd{ (ULONG)cmdID, 0 };
             HRESULT hr;
             { tt::AppCall app; hr = ct_p->QueryStatus(nullptr, 1, &cmd, nullptr); }
-            if (SUCCEEDED(hr)) *pcmdf = (int)cmd.cmdf;
+            if (SUCCEEDED(hr)) {
+                int out_cmdf = (int)cmd.cmdf;
+                if (!tt_poke_copy(pcmdf, &out_cmdf, sizeof(out_cmdf))) return E_POINTER;
+            }
             return hr;
         }
-        *pcmdf = ((DWORD)cmdID == OLECMDID_STOP_ie || (DWORD)cmdID == OLECMDID_REFRESH_ie) ? (int)OLECMDF_ENABLED_ie : 0;
-        return S_OK;
+        int out_cmdf = ((DWORD)cmdID == OLECMDID_STOP_ie || (DWORD)cmdID == OLECMDID_REFRESH_ie) ? (int)OLECMDF_ENABLED_ie : 0;
+        return tt_poke_copy(pcmdf, &out_cmdf, sizeof(out_cmdf)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI ExecWB(int cmdID, int cmdexecopt, VAR_ie *pvaIn, VAR_ie *pvaOut) override
     {

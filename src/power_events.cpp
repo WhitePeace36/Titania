@@ -192,7 +192,9 @@ void tt_power_unlisten(uint32_t id)
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         if ((ts.tv_nsec += 10000000) >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
         pthread_cond_clockwait(&changed, &lock, CLOCK_MONOTONIC, &ts);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
     }
 }
 

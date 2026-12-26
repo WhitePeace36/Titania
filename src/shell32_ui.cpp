@@ -1261,7 +1261,34 @@ public:
         return def ? def(hwnd, msg, wp, lp) : 0;
     }
 
-    explicit ShellFolderViewImpl(tt::IUnknown *psf) : psf_(psf) { if (psf_) tt::com_addref_safe(psf_); }
+    explicit ShellFolderViewImpl(tt::IUnknown *psf) : psf_(psf) {}
+    static ShellFolderViewImpl *create(tt::IUnknown *psf)
+    {
+        tt::UnwindUndo undo_psf(nullptr, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+        if (psf) {
+            if (!tt::com_addref_safe(psf)) return nullptr;
+            undo_psf.held(psf);
+        }
+        auto *v = new (std::nothrow) ShellFolderViewImpl(psf);
+        undo_psf.end();
+        if (!v && psf) tt::com_release_safe(psf);
+        return v;
+    }
+    void destroy_created_hwnd(HWND hw)
+    {
+        bool mine = false;
+        {
+            tt::ScopedLock l(view_mtx_);
+            if (view_hwnd_ == hw) {
+                view_hwnd_ = nullptr;
+                list_hwnd_ = nullptr;
+                mine = true;
+            }
+        }
+        if (mine) {
+            if (auto dw = TT_BUILTIN_FN("user32", DestroyWindow, BOOL, HWND)) dw(hw);
+        }
+    }
     ~ShellFolderViewImpl()
     {
         for (auto &vp : view_props_) if (vp.box) vp.box->unpin();
@@ -1393,7 +1420,10 @@ public:
             tt::ScopedLock l(view_mtx_);
             if (view_hwnd_ == hw) list_hwnd_ = lhw;
         }
-        *phWnd = hw;
+        if (!tt_poke_copy(phWnd, &hw, sizeof(hw))) {
+            destroy_created_hwnd(hw);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI DestroyViewWindow() override
@@ -1444,6 +1474,7 @@ public:
     }
     HRESULT WINAPI CreateViewWindow2(void *lpParams) override
     {
+        SelfPin pin(this);
         if (!lpParams || !tt_mem_readable(lpParams, sizeof(DWORD))) return E_INVALIDARG;
         DWORD cb = 0;
         memcpy(&cb, lpParams, sizeof(DWORD));
@@ -1454,7 +1485,10 @@ public:
         HWND hw = nullptr;
         HRESULT hr = CreateViewWindow(p.psvPrev, p.pfs, p.psbOwner, p.prcView, &hw);
         p.hwndView = hw;
-        memcpy(lpParams, &p, sizeof(p));
+        if (!tt_poke_copy(lpParams, &p, sizeof(p))) {
+            if (hr >= 0 && hw) destroy_created_hwnd(hw);
+            return E_POINTER;
+        }
         return hr;
     }
     HRESULT WINAPI HandleRename(const void *pidlNew) override
@@ -1565,7 +1599,14 @@ public:
                         cur = view_dual_;
                     }
                 }
-                if (cur && tt::com_addref_safe(cur.get())) { *ppv = cur.get(); return S_OK; }
+                if (cur && tt::com_addref_safe(cur.get())) {
+                    tt::IUnknown *out_p = cur.get();
+                    if (!tt_poke_copy(ppv, &out_p, sizeof(out_p))) {
+                        tt::com_release_safe(out_p);
+                        return E_POINTER;
+                    }
+                    return S_OK;
+                }
                 return E_FAIL;
             }
             static const GUID IID_IPersistHistory_u32 = { 0x91a565c1, 0xe38f, 0x11d0, { 0x94, 0xbf, 0x00, 0xa0, 0xc9, 0x05, 0x5c, 0xbf } };
@@ -3032,9 +3073,16 @@ static WINAPI HRESULT tt_SHCreateShellFolderView(const SFV_CREATE_u32 *pcsfv, IS
     *ppsv = nullptr;
     if (!pcsfv || !tt_mem_readable(pcsfv, sizeof(*pcsfv)) || pcsfv->cbSize != sizeof(SFV_CREATE_u32))
         return E_INVALIDARG;
-    if (!pcsfv->pshf || !tt_probe_com_iface(pcsfv->pshf, 3, true)) return (HRESULT)0x8000FFFF /* E_UNEXPECTED */;
-    *ppsv = new (std::nothrow) ShellFolderViewImpl(pcsfv->pshf);
-    return *ppsv ? S_OK : E_OUTOFMEMORY;
+    tt::IUnknown *pshf = pcsfv->pshf;
+    if (!pshf || !tt_probe_com_iface(pshf, 3, true)) return (HRESULT)0x8000FFFF /* E_UNEXPECTED */;
+    ShellFolderViewImpl *v = ShellFolderViewImpl::create(pshf);
+    if (!v) return E_OUTOFMEMORY;
+    IShellView_u32 *out_v = v;
+    if (!tt_poke_copy(ppsv, &out_v, sizeof(out_v))) {
+        v->Release();
+        return E_POINTER;
+    }
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_SHCreateShellFolderViewEx(CSFV_u32 *pcsfv, IShellView_u32 **ppsv)
@@ -3043,9 +3091,16 @@ static WINAPI HRESULT tt_SHCreateShellFolderViewEx(CSFV_u32 *pcsfv, IShellView_u
     *ppsv = nullptr;
     if (!pcsfv || !tt_mem_readable(pcsfv, sizeof(*pcsfv)) || (pcsfv->cbSize != 0 && pcsfv->cbSize < sizeof(CSFV_u32)))
         return E_INVALIDARG;
-    if (!pcsfv->pshf || !tt_probe_com_iface(pcsfv->pshf, 3, true)) return (HRESULT)0x8000FFFF /* E_UNEXPECTED */;
-    *ppsv = new (std::nothrow) ShellFolderViewImpl(pcsfv->pshf);
-    return *ppsv ? S_OK : E_OUTOFMEMORY;
+    tt::IUnknown *pshf = pcsfv->pshf;
+    if (!pshf || !tt_probe_com_iface(pshf, 3, true)) return (HRESULT)0x8000FFFF /* E_UNEXPECTED */;
+    ShellFolderViewImpl *v = ShellFolderViewImpl::create(pshf);
+    if (!v) return E_OUTOFMEMORY;
+    IShellView_u32 *out_v = v;
+    if (!tt_poke_copy(ppsv, &out_v, sizeof(out_v))) {
+        v->Release();
+        return E_POINTER;
+    }
+    return S_OK;
 }
 
 static WINAPI LRESULT tt_SHShellFolderView_Message(HWND hwndCabinet, UINT uMessage, LPARAM lParam)
@@ -4473,7 +4528,7 @@ static WINAPI HRESULT tt_SHOpenOrGetFolderView(const void *pidl, DWORD flags, co
     ShellFolderViewImpl *view = nullptr;
     {
         tt::UnwindUndo undo_sf(sf, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
-        view = new (std::nothrow) ShellFolderViewImpl(sf);
+        view = ShellFolderViewImpl::create(sf);
         undo_sf.end();
     }
     tt::com_release_safe(sf);
