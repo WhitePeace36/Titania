@@ -288,19 +288,23 @@ void ssl_extract_randoms(const NCryptBufferDesc_ *desc, std::vector<BYTE> &clien
 {
     constexpr ULONG NCRYPTBUFFER_SSL_CLIENT_RANDOM_ = 20u;
     constexpr ULONG NCRYPTBUFFER_SSL_SERVER_RANDOM_ = 21u;
-    if (!desc || !tt_mem_readable(desc, sizeof(*desc)) || desc->cBuffers == 0 || desc->cBuffers > 64 || !desc->pBuffers)
+    NCryptBufferDesc_ d{};
+    if (!desc || !tt_peek_copy(&d, desc, sizeof(d)) || d.cBuffers == 0 || d.cBuffers > 64 || !d.pBuffers)
         return;
-    size_t bbytes = 0;
-    if (!tt::checked_mul((size_t)desc->cBuffers, sizeof(NCryptBuffer_), &bbytes) ||
-        !tt_mem_readable(desc->pBuffers, bbytes))
+    NCryptBuffer_ bufs[64];
+    if (!tt_peek_copy(bufs, d.pBuffers, (size_t)d.cBuffers * sizeof(NCryptBuffer_)))
         return;
-    for (ULONG i = 0; i < desc->cBuffers; i++) {
-        const NCryptBuffer_ &b = desc->pBuffers[i];
-        if (!b.pvBuffer || b.cbBuffer == 0 || b.cbBuffer > 4096 || !tt_mem_readable(b.pvBuffer, b.cbBuffer))
+    for (ULONG i = 0; i < d.cBuffers; i++) {
+        const NCryptBuffer_ &b = bufs[i];
+        if (!b.pvBuffer || b.cbBuffer == 0 || b.cbBuffer > 4096)
             continue;
-        const BYTE *p = (const BYTE *)b.pvBuffer;
-        if (b.BufferType == NCRYPTBUFFER_SSL_CLIENT_RANDOM_) client_rnd.assign(p, p + b.cbBuffer);
-        else if (b.BufferType == NCRYPTBUFFER_SSL_SERVER_RANDOM_) server_rnd.assign(p, p + b.cbBuffer);
+        if (b.BufferType != NCRYPTBUFFER_SSL_CLIENT_RANDOM_ && b.BufferType != NCRYPTBUFFER_SSL_SERVER_RANDOM_)
+            continue;
+        std::vector<BYTE> tmp(b.cbBuffer);
+        if (!tt_peek_copy(tmp.data(), b.pvBuffer, b.cbBuffer))
+            continue;
+        if (b.BufferType == NCRYPTBUFFER_SSL_CLIENT_RANDOM_) client_rnd = std::move(tmp);
+        else server_rnd = std::move(tmp);
     }
 }
 }

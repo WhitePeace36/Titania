@@ -322,43 +322,68 @@ struct kdf_params {
 NTSTATUS_ kdf_parse(const bc_buffer_desc *d, kdf_params *k)
 {
     if (!d) return ST_OK;
-    if (!tt_mem_readable(d, sizeof *d)) return ST_INVALID_PARAMETER;
-    if (d->cBuffers && !d->pBuffers) return ST_INVALID_PARAMETER;   /* ulVersion is not checked (Windows) */
-    if (d->cBuffers) {
+    bc_buffer_desc desc{};
+    if (!tt_peek_copy(&desc, d, sizeof desc)) return ST_INVALID_PARAMETER;
+    if (desc.cBuffers && !desc.pBuffers) return ST_INVALID_PARAMETER;   /* ulVersion is not checked (Windows) */
+    std::vector<bc_buffer> bufs;
+    if (desc.cBuffers) {
         size_t arr_bytes = 0;
-        if (__builtin_mul_overflow((size_t)d->cBuffers, sizeof(bc_buffer), &arr_bytes) ||
-            !tt_mem_readable(d->pBuffers, arr_bytes))
+        if (__builtin_mul_overflow((size_t)desc.cBuffers, sizeof(bc_buffer), &arr_bytes) ||
+            arr_bytes > (16u << 20) ||
+            !tt_mem_readable(desc.pBuffers, arr_bytes))
+            return ST_INVALID_PARAMETER;
+        bufs.resize(desc.cBuffers);
+        if (!tt_peek_copy(bufs.data(), desc.pBuffers, arr_bytes))
             return ST_INVALID_PARAMETER;
     }
     std::vector<unsigned char> ids[5];   /* SP 800-56A OtherInfo: AlgorithmID, PartyUInfo, PartyVInfo, SuppPubInfo, SuppPrivInfo */
-    for (ULONG i = 0; i < d->cBuffers; i++) {
-        const bc_buffer &b = d->pBuffers[i];
+    for (const bc_buffer &b : bufs) {
         const unsigned char *p = (const unsigned char *)b.pvBuffer;
-        if (b.cbBuffer && (!p || !tt_mem_readable(p, b.cbBuffer))) return ST_INVALID_PARAMETER;
-        auto add = [&](std::vector<unsigned char> &v) { v.insert(v.end(), p, p + b.cbBuffer); };
+        const ULONG cb = b.cbBuffer;
+        if (cb && (!p || cb > (64u << 20) || !tt_mem_readable(p, cb))) return ST_INVALID_PARAMETER;
+        auto add = [&](std::vector<unsigned char> &v) -> bool {
+            if (!cb) return true;
+            size_t old = v.size();
+            v.resize(old + cb);
+            if (!tt_peek_copy(v.data() + old, p, cb)) { v.resize(old); return false; }
+            return true;
+        };
         if (b.BufferType < 21) k->seen[b.BufferType] = true;
         switch (b.BufferType) {
-        case KDF_HASH_ALGORITHM:
+        case KDF_HASH_ALGORITHM: {
             /* read within cbBuffer (bug: up to a NUL past it); cbBuffer 0: a NUL-terminated name of at most
              * 64 characters, as main and Wine took it from sloppy callers */
-            if (!p || b.cbBuffer == 1) return ST_INVALID_PARAMETER;
-            if (!b.cbBuffer && !tt_safe_cwcsnlen((const WCHAR *)p, 64, nullptr)) return ST_INVALID_PARAMETER;
-            k->hash = hash_from_wname((const WCHAR *)p, b.cbBuffer ? b.cbBuffer : 128); k->hash_set = true;
+            if (!p || cb == 1) return ST_INVALID_PARAMETER;
+            WCHAR wbuf[65] = {};
+            ULONG used = 0;
+            if (cb) {
+                used = cb < 128 ? cb : 128;
+                if (!tt_peek_copy(wbuf, p, used)) return ST_INVALID_PARAMETER;
+            } else {
+                size_t len = 0;
+                if (!tt_safe_cwcsnlen((const WCHAR *)p, 64, &len)) return ST_INVALID_PARAMETER;
+                used = (ULONG)(len * sizeof(WCHAR));
+                if (used && !tt_peek_copy(wbuf, p, used)) return ST_INVALID_PARAMETER;
+                wbuf[len] = 0;
+            }
+            k->hash = hash_from_wname(wbuf, used ? used : 2); k->hash_set = true;
             if (!k->hash) return ST_NOT_SUPPORTED;
             break;
-        case KDF_SECRET_PREPEND: add(k->prepend); break;
-        case KDF_SECRET_APPEND: add(k->append); break;
-        case KDF_HMAC_KEY: add(k->hmac_key); k->hmac_key_set = true; break;
-        case KDF_TLS_PRF_LABEL: add(k->label); break;
-        case KDF_LABEL: add(k->label); break;
-        case KDF_TLS_PRF_SEED: add(k->seed); break;
-        case KDF_CONTEXT: add(k->context); break;
-        case KDF_SALT: case KDF_HKDF_SALT: add(k->salt); k->salt_set = true; break;
-        case KDF_HKDF_INFO: add(k->info); break;
-        case KDF_ITERATION_COUNT: if (b.cbBuffer != 8) return ST_INVALID_PARAMETER; memcpy(&k->iter, p, 8); k->iter_set = true; break;
-        case KDF_TLS_PRF_PROTOCOL: if (b.cbBuffer != 4) return ST_INVALID_PARAMETER; memcpy(&k->proto, p, 4); break;
+        }
+        case KDF_SECRET_PREPEND: if (!add(k->prepend)) return ST_INVALID_PARAMETER; break;
+        case KDF_SECRET_APPEND: if (!add(k->append)) return ST_INVALID_PARAMETER; break;
+        case KDF_HMAC_KEY: if (!add(k->hmac_key)) return ST_INVALID_PARAMETER; k->hmac_key_set = true; break;
+        case KDF_TLS_PRF_LABEL: if (!add(k->label)) return ST_INVALID_PARAMETER; break;
+        case KDF_LABEL: if (!add(k->label)) return ST_INVALID_PARAMETER; break;
+        case KDF_TLS_PRF_SEED: if (!add(k->seed)) return ST_INVALID_PARAMETER; break;
+        case KDF_CONTEXT: if (!add(k->context)) return ST_INVALID_PARAMETER; break;
+        case KDF_SALT: case KDF_HKDF_SALT: if (!add(k->salt)) return ST_INVALID_PARAMETER; k->salt_set = true; break;
+        case KDF_HKDF_INFO: if (!add(k->info)) return ST_INVALID_PARAMETER; break;
+        case KDF_ITERATION_COUNT: if (cb != 8 || !tt_peek_copy(&k->iter, p, 8)) return ST_INVALID_PARAMETER; k->iter_set = true; break;
+        case KDF_TLS_PRF_PROTOCOL: if (cb != 4 || !tt_peek_copy(&k->proto, p, 4)) return ST_INVALID_PARAMETER; break;
         case KDF_ALGORITHMID: case KDF_PARTYUINFO: case KDF_PARTYVINFO: case KDF_SUPPPUBINFO: case KDF_SUPPPRIVINFO:
-            add(ids[b.BufferType - KDF_ALGORITHMID]); break;
+            if (!add(ids[b.BufferType - KDF_ALGORITHMID])) return ST_INVALID_PARAMETER;
+            break;
         default: break;   /* other KDFs' parameters */
         }
     }
@@ -1275,15 +1300,20 @@ static WINAPI NTSTATUS_ tt_BCryptDeriveKey(void *secret, const WCHAR *kdf, void 
     if (__builtin_expect(tt_debug, 0)) {   /* the parameter list: buffer types and sizes, the hash name; no key material */
         std::string pl;
         const bc_buffer_desc *d = (const bc_buffer_desc *)params;
-        if (d && tt_mem_readable(d, sizeof *d) && d->pBuffers && d->cBuffers) {
-            ULONG cnt = d->cBuffers < 16u ? d->cBuffers : 16u;
-            if (tt_mem_readable(d->pBuffers, (size_t)cnt * sizeof(bc_buffer))) {
+        bc_buffer_desc ds{};
+        if (d && tt_peek_copy(&ds, d, sizeof ds) && ds.pBuffers && ds.cBuffers) {
+            ULONG cnt = ds.cBuffers < 16u ? ds.cBuffers : 16u;
+            bc_buffer xb[16];
+            if (tt_peek_copy(xb, ds.pBuffers, (size_t)cnt * sizeof(bc_buffer))) {
                 for (ULONG i = 0; i < cnt; i++) {
                     char b[96];
-                    const bc_buffer &x = d->pBuffers[i];
+                    const bc_buffer &x = xb[i];
+                    size_t wlen = 0;
+                    WCHAR wtmp[65] = {};
                     if (x.BufferType == KDF_HASH_ALGORITHM && x.pvBuffer &&
-                        tt_safe_cwcsnlen((const WCHAR *)x.pvBuffer, 64, nullptr))
-                        snprintf(b, sizeof b, " [hash %s]", wstr8((const WCHAR *)x.pvBuffer).c_str());
+                        tt_safe_cwcsnlen((const WCHAR *)x.pvBuffer, 64, &wlen) &&
+                        tt_peek_copy(wtmp, x.pvBuffer, wlen * sizeof(WCHAR)))
+                        snprintf(b, sizeof b, " [hash %s]", wstr8(wtmp).c_str());
                     else
                         snprintf(b, sizeof b, " [type %u, %u bytes]", x.BufferType, x.cbBuffer);
                     pl += b;
@@ -1296,16 +1326,32 @@ static WINAPI NTSTATUS_ tt_BCryptDeriveKey(void *secret, const WCHAR *kdf, void 
 }
 
 /* ---- BCryptKeyDerivation on a key of a KDF provider */
-static NTSTATUS_ key_derivation(cng_key *k, const bc_buffer_desc *params, BYTE *out, ULONG cb, ULONG *res, ULONG flags)
+static NTSTATUS_ key_derivation(cng_key *k, const kdf_params &p, BYTE *out, ULONG cb, ULONG *res, ULONG flags)
 {
     if (!res) return ST_INVALID_PARAMETER;
     (void)flags;   /* reserved */
     if (!out || !cb) return ST_INVALID_PARAMETER;   /* the caller chooses the length */
-    kdf_params p;
-    if (NTSTATUS_ st = kdf_parse(params, &p)) return st;
-    const BYTE *key = k->key.data(); size_t ck = k->key.size();
+    std::vector<BYTE> key_snap, prk_snap;
+    int kdf_kind = 0, hkdf_hash = 0;
+    bool hkdf_final = false;
+    {
+        obj_lock l(k);
+        kdf_kind = k->d->kdf;
+        key_snap = k->key;
+        hkdf_final = k->hkdf_final;
+        hkdf_hash = k->hkdf_hash;
+        if (kdf_kind == K_HKDF) prk_snap = k->prk;
+    }
+    struct KeyCleanse {
+        std::vector<BYTE> &a, &b;
+        ~KeyCleanse() {
+            if (!a.empty()) OPENSSL_cleanse(a.data(), a.size());
+            if (!b.empty()) OPENSSL_cleanse(b.data(), b.size());
+        }
+    } cleanse{ key_snap, prk_snap };
+    const BYTE *key = key_snap.data(); size_t ck = key_snap.size();
     bool ok;
-    switch (k->d->kdf) {
+    switch (kdf_kind) {
     case K_PBKDF2:
         if (!p.hash_set || !p.iter_set || !p.iter) return ST_INVALID_PARAMETER;
         ok = pbkdf2(p.hash, key, ck, p.salt.data(), p.salt.size(), p.iter, out, cb);
@@ -1329,7 +1375,7 @@ static NTSTATUS_ key_derivation(cng_key *k, const bc_buffer_desc *params, BYTE *
     case K_TLS11: case K_TLS12: {
         if (p.seed.empty()) return ST_INVALID_PARAMETER;   /* the label is optional */
         const char *dig = "MD5-SHA1";
-        if (k->d->kdf == K_TLS12) {
+        if (kdf_kind == K_TLS12) {
             if (!p.hash_set) return ST_INVALID_PARAMETER;
             if (!(dig = ossl_md_name(p.hash))) return ST_NOT_SUPPORTED;
         }
@@ -1337,8 +1383,8 @@ static NTSTATUS_ key_derivation(cng_key *k, const bc_buffer_desc *params, BYTE *
         break;
     }
     case K_HKDF:
-        if (!k->hkdf_final || !k->hkdf_hash) return ST_INVALID_PARAMETER;   /* BCRYPT_HKDF_SALT_AND_FINALIZE / PRK_AND_FINALIZE first */
-        ok = hkdf_expand(k->hkdf_hash, k->prk, p.info, out, cb);
+        if (!hkdf_final || !hkdf_hash) return ST_INVALID_PARAMETER;   /* BCRYPT_HKDF_SALT_AND_FINALIZE / PRK_AND_FINALIZE first */
+        ok = hkdf_expand(hkdf_hash, prk_snap, p.info, out, cb);
         if (!ok) return ST_INVALID_PARAMETER;
         break;
     default: return ST_INVALID_HANDLE;
@@ -1353,7 +1399,11 @@ static WINAPI NTSTATUS_ tt_BCryptKeyDerivation(void *key, void *params, BYTE *ou
     ref<cng_key> k(key_get(key));
     NTSTATUS_ st;
     if (!k || k->d->cls != CLS_KDF) st = ST_INVALID_HANDLE;
-    else { obj_lock l(k.get()); st = key_derivation(k.get(), (const bc_buffer_desc *)params, out, cb, res, flags); }
+    else {
+        kdf_params p;
+        st = kdf_parse((const bc_buffer_desc *)params, &p);
+        if (!st) st = key_derivation(k.get(), p, out, cb, res, flags);
+    }
     if (__builtin_expect(tt_debug, 0)) TT_TRACE("BCryptKeyDerivation(%s, %u) -> %#x\n", k ? k->d->name : "?", cb, (unsigned)st);
     return st;
 }

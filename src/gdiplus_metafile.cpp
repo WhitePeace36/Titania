@@ -961,21 +961,29 @@ GpStatus read_stream(IStream_ *s, wic_buf &v)
     size_t n = (size_t)st.cbSize, head = std::min<size_t>(n, 44);
     if (!v.alloc(n)) return OutOfMemory;
     tt::UnwindUndo buf_undo(v.p, [](void *p) { free(p); });
+    size_t chunk_sz = std::min<size_t>(n, 64u << 10);
+    BYTE *chunk = (BYTE *)tt_heap_alloc(chunk_sz, false);
+    if (!chunk) return OutOfMemory;
+    tt::UnwindUndo chunk_undo(chunk, tt_heap_free);
     ULONG got = 0;
-    { tt::AppCall app; hr = s->Read(v.p, (ULONG)head, &got); }
-    if (hr < 0 || got != head) return GenericError;
+    { tt::AppCall app; hr = s->Read(chunk, (ULONG)head, &got); }
+    if (hr < 0 || got != head) { chunk_undo.end(); tt_heap_free(chunk); return GenericError; }
+    memcpy(v.p, chunk, head);
     const BYTE *p = v.p;
     bool emf = n >= 88 && p[0] == 1 && !p[1] && !p[2] && !p[3] && !memcmp(p + 40, " EMF", 4);
     bool apm = p[0] == 0xd7 && p[1] == 0xcd && p[2] == 0xc6 && p[3] == 0x9a;
     bool wmf = (p[0] == 1 || p[0] == 2) && !p[1] && p[2] == 9 && !p[3];
-    if (!emf && !apm && !wmf) return GenericError;
+    if (!emf && !apm && !wmf) { chunk_undo.end(); tt_heap_free(chunk); return GenericError; }
     for (size_t o = head; o < n;) {
-        ULONG want = (ULONG)std::min<size_t>(n - o, 1u << 20);
+        ULONG want = (ULONG)std::min<size_t>(n - o, chunk_sz);
         got = 0;
-        { tt::AppCall app; hr = s->Read(v.p + o, want, &got); }
-        if (hr < 0 || !got || got > want) return GenericError;
+        { tt::AppCall app; hr = s->Read(chunk, want, &got); }
+        if (hr < 0 || !got || got > want) { chunk_undo.end(); tt_heap_free(chunk); return GenericError; }
+        memcpy(v.p + o, chunk, got);
         o += got;
     }
+    chunk_undo.end();
+    tt_heap_free(chunk);
     return Ok;
 }
 
@@ -2214,7 +2222,7 @@ static void unwind_enumerate(void *p)
     __atomic_store_n(&m->enum_owner, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&m->enumerating, false, __ATOMIC_RELEASE);
     __atomic_sub_fetch(&b->busy, 1, __ATOMIC_ACQ_REL);
-    free(bits);
+    tt_heap_free(bits);
 }
 static GpStatus enumerate(GpGraphics *g, GpImage *img, const GpPointF *dst, INT count, const GpRectF *src, INT unit, EnumProc cb, void *user, const GpImageAttributes *ia)
 {
@@ -2242,17 +2250,17 @@ static GpStatus enumerate(GpGraphics *g, GpImage *img, const GpPointF *dst, INT 
     const Gdi &gd = gdi();
     UINT n = gd.GetEnhMetaFileBits(m->emf, 0, nullptr);
     if (n < 88) return GenericError;
-    BYTE *bits = (BYTE *)malloc(n);
+    BYTE *bits = (BYTE *)tt_heap_alloc(n, false);
     if (!bits) return OutOfMemory;
-    if (gd.GetEnhMetaFileBits(m->emf, n, bits) != n) { free(bits); return GenericError; }
+    if (gd.GetEnhMetaFileBits(m->emf, n, bits) != n) { tt_heap_free(bits); return GenericError; }
     DWORD hsize = tt_rd32_le(&bits[4]);
-    if (hsize < 88 || hsize > n) { free(bits); return GenericError; }
+    if (hsize < 88 || hsize > n) { tt_heap_free(bits); return GenericError; }
     bool is_ep = (m->hdr.Type == MetafileTypeEmfPlusOnly || m->hdr.Type == MetafileTypeEmfPlusDual);
     bool gdi_active = !is_ep;
     tt::UnwindUndo enum_undo(nullptr, unwind_enumerate);
     bool expected = false;
     if (!__atomic_compare_exchange_n(&m->enumerating, &expected, true, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-        free(bits);
+        tt_heap_free(bits);
         return ObjectBusy;
     }
     __atomic_store_n(&m->enum_owner, (uintptr_t)&gp::lock_tag, __ATOMIC_RELEASE);
@@ -2295,7 +2303,7 @@ static GpStatus enumerate(GpGraphics *g, GpImage *img, const GpPointF *dst, INT 
     __atomic_store_n(&m->enum_owner, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&m->enumerating, false, __ATOMIC_RELEASE);
     __atomic_sub_fetch(&((GpBitmap *)img)->busy, 1, __ATOMIC_ACQ_REL);
-    free(bits);
+    tt_heap_free(bits);
     return st;
 }
 

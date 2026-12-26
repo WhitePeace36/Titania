@@ -21,6 +21,7 @@
 #include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/k32_alloc.h"
 #include "util/str_conv.h"
 #include "util/time64.h"
@@ -456,13 +457,25 @@ const char *const DEFAULT_SDDL = "D:(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;AU)";
 template <class F> F fn(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 std::string u8(const WCHAR *w) { if (!w) return ""; char *s = tt_w2u(w, -1); std::string r = s ? s : ""; free(s); return r; }
 BSTR bstr(const std::string &s) { tt::U16 w(s.c_str()); return tt_SysAllocString(w.c_str()); }
-HRESULT out_str(const std::string &s, BSTR *out) { if (!out) return E_POINTER; *out = bstr(s); return S_OK; }
+template <class T> bool out_ok(T *p) { return p && tt_mem_writable(p, sizeof(*p)); }
+HRESULT out_str(const std::string &s, BSTR *out)
+{
+    if (!out_ok(out)) return E_POINTER;
+    BSTR b = bstr(s);
+    if (!tt_poke(out, b)) { tt_SysFreeString(b); return E_POINTER; }
+    return S_OK;
+}
 bool read_bstr_u8(BSTR b, std::string *out, bool wipe = false)
 {
     out->clear();
     if (!b) return true;
-    std::u16string w;
-    if (!tt_read_guest_wstr(b, w, 1u << 20)) return false;
+    size_t len = 0;
+    if (!tt_peek_len(b, &len)) return false;
+    std::u16string w(len, 0);
+    if (len && !tt_peek_copy(&w[0], b, len * sizeof(WCHAR))) {
+        if (wipe) tt_wipe(w);
+        return false;
+    }
     *out = tt_u16_to_utf8(w);
     if (wipe) tt_wipe(w);
     return true;
@@ -642,19 +655,21 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     std::string path(const char *leaf) const { return p.pre + leaf; }
     HRESULT gs(const char *leaf, BSTR *out)
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         bool has = false;
         std::string text;
         {
             tt::ScopedLock l(tree_lock);
             if (Node *n = find(p.root, path(leaf))) { has = true; text = n->text; }
         }
-        *out = has ? bstr(text) : nullptr;
+        BSTR b = has ? bstr(text) : nullptr;
+        if (!tt_poke(out, b)) { tt_SysFreeString(b); return E_POINTER; }
         return S_OK;
     }
     HRESULT ps(const char *leaf, BSTR v)
     {
-        std::string s = v ? u8(v) : "";
+        std::string s;
+        if (v && !read_bstr_u8(v, &s)) return E_INVALIDARG;
         tt::ScopedLock l(tree_lock);
         if (!v) remove(p.root, path(leaf));
         else set_text(p.root, path(leaf), s);
@@ -662,7 +677,7 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     }
     HRESULT gb(const char *leaf, bool def, VARIANT_BOOL *out)
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         bool v = def;
         {
             tt::ScopedLock l(tree_lock);
@@ -674,7 +689,7 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     HRESULT pb(const char *leaf, VARIANT_BOOL v) { tt::ScopedLock l(tree_lock); set_text(p.root, path(leaf), v ? "true" : "false"); return S_OK; }
     template <class T> HRESULT gi(const char *leaf, int def, T *out)
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         T val;
         {
             tt::ScopedLock l(tree_lock);
@@ -688,7 +703,7 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     /* an enumeration: the value's index in names */
     template <class T> HRESULT ge(const char *leaf, const char *const *names, int n, int def, T *out)
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         int v = def;
         {
             tt::ScopedLock l(tree_lock);
@@ -708,7 +723,7 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     /* id attributes (triggers, actions, the principal) */
     HRESULT gattr(const char *a, BSTR *out)
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         bool has = false;
         std::string text;
         {
@@ -717,12 +732,14 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
             const std::string *v = n ? attr(n, a) : nullptr;
             if (v) { has = true; text = *v; }
         }
-        *out = has ? bstr(text) : nullptr;
+        BSTR b = has ? bstr(text) : nullptr;
+        if (!tt_poke(out, b)) { tt_SysFreeString(b); return E_POINTER; }
         return S_OK;
     }
     HRESULT pattr(const char *a, BSTR v)
     {
-        std::string s = v ? u8(v) : "";
+        std::string s;
+        if (v && !read_bstr_u8(v, &s)) return E_INVALIDARG;
         tt::ScopedLock l(tree_lock);
         Node *n = p.pre.empty() ? p.root : find(p.root, p.pre.substr(0, p.pre.size() - 1), true);
         if (!v) { for (size_t i = 0; i < n->attrs.size(); i++) if (n->attrs[i].first == a) { n->attrs.erase(n->attrs.begin() + (long)i); break; } }
@@ -732,7 +749,7 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     /* a bit mask as child elements (days of the week, months, ...) */
     HRESULT gmask(const char *leaf, const char *const *names, int n, short *out)
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         int m = 0;
         {
             tt::ScopedLock l(tree_lock);
@@ -762,21 +779,24 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     std::string epath(const char *elem) const { return p.pre.empty() ? std::string(elem) : p.pre.substr(0, p.pre.size() - 1); }
     HRESULT gxml(const char *elem, BSTR *out)
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         std::string xml;
         {
             tt::ScopedLock l(tree_lock);
             Node *n = find(p.root, epath(elem));
             xml = n ? write_xml(n, false) : "<" + std::string(elem) + " />";
         }
-        *out = bstr(xml);
+        BSTR b = bstr(xml);
+        if (!tt_poke(out, b)) { tt_SysFreeString(b); return E_POINTER; }
         return S_OK;
     }
     HRESULT pxml(const char *elem, BSTR xml)
     {
         if (!xml) return E_INVALIDARG;
+        std::string xs;
+        if (!read_bstr_u8(xml, &xs)) return E_INVALIDARG;
         Node *n;
-        if (HRESULT hr = parse_fragment(u8(xml), elem, &n)) return hr;
+        if (HRESULT hr = parse_fragment(xs, elem, &n)) return hr;
         tt::ScopedLock l(tree_lock);
         std::string ep = epath(elem);
         remove(p.root, ep);
@@ -968,10 +988,11 @@ struct RegistrationInfo final : Part<RegistrationInfo, IRegistrationInfo_> {
     HRESULT WINAPI put_URI(BSTR v) override { return ps("URI", v); }
     HRESULT WINAPI get_SecurityDescriptor(VARIANT *v) override
     {
-        if (!v) return E_POINTER;
-        BSTR s; gs("SecurityDescriptor", &s);
-        tt_VariantInit(v);
-        if (s) { v->vt = VT_BSTR; v->bstrVal = s; }
+        if (!out_ok(v)) return E_POINTER;
+        BSTR s = nullptr; gs("SecurityDescriptor", &s);
+        VARIANT tmp; tt_VariantInit(&tmp);
+        if (s) { tmp.vt = VT_BSTR; tmp.bstrVal = s; }
+        if (!tt_poke_copy(v, &tmp, sizeof tmp)) { tt_SysFreeString(s); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI put_SecurityDescriptor(VARIANT v) override
@@ -990,7 +1011,15 @@ struct IdleSettings final : Part<IdleSettings, IIdleSettings_> {
     static const GUID &iid() { return IID_IIdleSettings_; }
     using Part::Part;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_IIdleSettings_ }); }
-    HRESULT gsd(const char *leaf, const char *def, BSTR *out) { HRESULT hr = gs(leaf, out); if (!hr && !*out) *out = bstr(def); return hr; }
+    HRESULT gsd(const char *leaf, const char *def, BSTR *out)
+    {
+        if (!out_ok(out)) return E_POINTER;
+        BSTR b = nullptr;
+        HRESULT hr = gs(leaf, &b);
+        if (!hr && !b) b = bstr(def);
+        if (!hr && !tt_poke(out, b)) { tt_SysFreeString(b); return E_POINTER; }
+        return hr;
+    }
     HRESULT WINAPI get_IdleDuration(BSTR *v) override { return gsd("Duration", "PT10M", v); }
     HRESULT WINAPI put_IdleDuration(BSTR v) override { return ps("Duration", v); }
     HRESULT WINAPI get_WaitTimeout(BSTR *v) override { return gsd("WaitTimeout", "PT1H", v); }
@@ -1035,7 +1064,15 @@ struct TaskSettings final : Part<TaskSettings, ITaskSettings_> {
     HRESULT WINAPI put_XmlText(BSTR v) override { return pxml("Settings", v); }
     HRESULT WINAPI get_RunOnlyIfNetworkAvailable(VARIANT_BOOL *v) override { return gb("RunOnlyIfNetworkAvailable", false, v); }
     HRESULT WINAPI put_RunOnlyIfNetworkAvailable(VARIANT_BOOL v) override { return pb("RunOnlyIfNetworkAvailable", v); }
-    HRESULT WINAPI get_ExecutionTimeLimit(BSTR *v) override { HRESULT hr = gs("ExecutionTimeLimit", v); if (!hr && !*v) *v = bstr("PT72H"); return hr; }
+    HRESULT WINAPI get_ExecutionTimeLimit(BSTR *v) override
+    {
+        if (!out_ok(v)) return E_POINTER;
+        BSTR b = nullptr;
+        HRESULT hr = gs("ExecutionTimeLimit", &b);
+        if (!hr && !b) b = bstr("PT72H");
+        if (!hr && !tt_poke(v, b)) { tt_SysFreeString(b); return E_POINTER; }
+        return hr;
+    }
     HRESULT WINAPI put_ExecutionTimeLimit(BSTR v) override { return ps("ExecutionTimeLimit", v); }
     HRESULT WINAPI get_Enabled(VARIANT_BOOL *v) override { return gb("Enabled", true, v); }
     HRESULT WINAPI put_Enabled(VARIANT_BOOL v) override { return pb("Enabled", v); }
@@ -1045,7 +1082,7 @@ struct TaskSettings final : Part<TaskSettings, ITaskSettings_> {
     HRESULT WINAPI put_Priority(INT v) override { if (v < 0 || v > 10) return E_INVALIDARG; return pi("Priority", v); }
     HRESULT WINAPI get_Compatibility(int *v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         int val;
         {
             tt::ScopedLock l(tree_lock);
@@ -1064,13 +1101,13 @@ struct TaskSettings final : Part<TaskSettings, ITaskSettings_> {
     }
     HRESULT WINAPI get_Hidden(VARIANT_BOOL *v) override { return gb("Hidden", false, v); }
     HRESULT WINAPI put_Hidden(VARIANT_BOOL v) override { return pb("Hidden", v); }
-    HRESULT WINAPI get_IdleSettings(IIdleSettings_ **out) override { if (!out) return E_POINTER; auto *s = make_part<IdleSettings>(p.root, "Settings/IdleSettings/"); if (!s) { *out = nullptr; return E_OUTOFMEMORY; } *out = s; return S_OK; }
+    HRESULT WINAPI get_IdleSettings(IIdleSettings_ **out) override { if (!out_ok(out)) return E_POINTER; auto *s = make_part<IdleSettings>(p.root, "Settings/IdleSettings/"); if (!s) { *out = nullptr; return E_OUTOFMEMORY; } *out = s; return S_OK; }
     HRESULT WINAPI put_IdleSettings(IIdleSettings_ *s) override { return copy_part(s, p.root, "Settings/IdleSettings"); }
     HRESULT WINAPI get_RunOnlyIfIdle(VARIANT_BOOL *v) override { return gb("RunOnlyIfIdle", false, v); }
     HRESULT WINAPI put_RunOnlyIfIdle(VARIANT_BOOL v) override { return pb("RunOnlyIfIdle", v); }
     HRESULT WINAPI get_WakeToRun(VARIANT_BOOL *v) override { return gb("WakeToRun", false, v); }
     HRESULT WINAPI put_WakeToRun(VARIANT_BOOL v) override { return pb("WakeToRun", v); }
-    HRESULT WINAPI get_NetworkSettings(INetworkSettings_ **out) override { if (!out) return E_POINTER; auto *s = make_part<NetworkSettings>(p.root, "Settings/NetworkSettings/"); if (!s) { *out = nullptr; return E_OUTOFMEMORY; } *out = s; return S_OK; }
+    HRESULT WINAPI get_NetworkSettings(INetworkSettings_ **out) override { if (!out_ok(out)) return E_POINTER; auto *s = make_part<NetworkSettings>(p.root, "Settings/NetworkSettings/"); if (!s) { *out = nullptr; return E_OUTOFMEMORY; } *out = s; return S_OK; }
     HRESULT WINAPI put_NetworkSettings(INetworkSettings_ *s) override { return copy_part(s, p.root, "Settings/NetworkSettings"); }
 };
 
@@ -1110,7 +1147,7 @@ template <class Self, class Base> struct TriggerT : Part<Self, Base> {
     HRESULT tqi(const GUID &iid, void **out, const GUID *own) { return this->part_qi(iid, out, { &IID_IDispatch_, &IID_ITrigger_, own }); }
     HRESULT WINAPI get_Type(int *v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         int t;
         {
             tt::ScopedLock l(tree_lock);
@@ -1121,7 +1158,7 @@ template <class Self, class Base> struct TriggerT : Part<Self, Base> {
     }
     HRESULT WINAPI get_Id(BSTR *v) override { return this->gattr("id", v); }
     HRESULT WINAPI put_Id(BSTR v) override { return this->pattr("id", v); }
-    HRESULT WINAPI get_Repetition(IRepetitionPattern_ **out) override { if (!out) return E_POINTER; auto *r = make_part<RepetitionPattern>(this->p.root, "Repetition/"); if (!r) { *out = nullptr; return E_OUTOFMEMORY; } *out = r; return S_OK; }
+    HRESULT WINAPI get_Repetition(IRepetitionPattern_ **out) override { if (!out_ok(out)) return E_POINTER; auto *r = make_part<RepetitionPattern>(this->p.root, "Repetition/"); if (!r) { *out = nullptr; return E_OUTOFMEMORY; } *out = r; return S_OK; }
     HRESULT WINAPI put_Repetition(IRepetitionPattern_ *r) override { return copy_part(r, this->p.root, "Repetition"); }
     HRESULT WINAPI get_ExecutionTimeLimit(BSTR *v) override { return this->gs("ExecutionTimeLimit", v); }
     HRESULT WINAPI put_ExecutionTimeLimit(BSTR v) override { return this->ps("ExecutionTimeLimit", v); }
@@ -1179,7 +1216,7 @@ struct EventTrigger final : TriggerT<EventTrigger, IEventTrigger_> {
     HRESULT WINAPI put_Subscription(BSTR v) override { return ps("Subscription", v); }
     DELAY_PROPS
     /* the named XPath queries are kept in the XML (round trip) but have no object model yet */
-    HRESULT WINAPI get_ValueQueries(void **out) override { if (out) *out = nullptr; TT_FIXME("IEventTrigger::get_ValueQueries\n"); return E_NOTIMPL; }
+    HRESULT WINAPI get_ValueQueries(void **out) override { if (out_ok(out)) *out = nullptr; TT_FIXME("IEventTrigger::get_ValueQueries\n"); return E_NOTIMPL; }
     HRESULT WINAPI put_ValueQueries(void *) override { TT_FIXME("IEventTrigger::put_ValueQueries\n"); return E_NOTIMPL; }
 };
 struct TimeTrigger final : TriggerT<TimeTrigger, ITimeTrigger_> {
@@ -1212,7 +1249,7 @@ struct MonthlyTrigger final : TriggerT<MonthlyTrigger, IMonthlyTrigger_> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return tqi(iid, out, &IID_IMonthlyTrigger_); }
     HRESULT WINAPI get_DaysOfMonth(LONG *v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         int m = 0;
         {
             tt::ScopedLock l(tree_lock);
@@ -1227,7 +1264,7 @@ struct MonthlyTrigger final : TriggerT<MonthlyTrigger, IMonthlyTrigger_> {
     HRESULT WINAPI put_MonthsOfYear(short v) override { return pmask("ScheduleByMonth/Months", MONTH_NAMES, 12, v); }
     HRESULT WINAPI get_RunOnLastDayOfMonth(VARIANT_BOOL *v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         bool last = false;
         {
             tt::ScopedLock l(tree_lock);
@@ -1256,7 +1293,7 @@ struct MonthlyDOWTrigger final : TriggerT<MonthlyDOWTrigger, IMonthlyDOWTrigger_
     /* <Weeks><Week>1</Week>...</Weeks> */
     HRESULT WINAPI get_WeeksOfMonth(short *v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         int m = 0;
         {
             tt::ScopedLock l(tree_lock);
@@ -1279,7 +1316,7 @@ struct MonthlyDOWTrigger final : TriggerT<MonthlyDOWTrigger, IMonthlyDOWTrigger_
     HRESULT WINAPI put_MonthsOfYear(short v) override { return pmask("ScheduleByMonthDayOfWeek/Months", MONTH_NAMES, 12, v); }
     HRESULT WINAPI get_RunOnLastWeekOfMonth(VARIANT_BOOL *v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         bool last = false;
         {
             tt::ScopedLock l(tree_lock);
@@ -1345,7 +1382,7 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_ITriggerCollection_ }); }
     HRESULT WINAPI get_Count(LONG *v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         LONG cnt = 0;
         {
             tt::ScopedLock l(tree_lock);
@@ -1357,7 +1394,7 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
     }
     HRESULT WINAPI get_Item(LONG i, IDispatch **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         if (i < 1) return E_INVALIDARG;
         IDispatch *item = nullptr;
         {
@@ -1371,7 +1408,7 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
     }
     HRESULT WINAPI get__NewEnum(tt::IUnknown **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         std::vector<IDispatch *> v;
         {
             tt::ScopedLock l(tree_lock);
@@ -1384,7 +1421,8 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
     }
     HRESULT WINAPI Create(int type, IDispatch **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
+        *out = nullptr;
         const char *name; const char *sched = nullptr;
         switch (type) {
         case TT_EVENT: name = "EventTrigger"; break;
@@ -1398,26 +1436,26 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
         case TT_BOOT: name = "BootTrigger"; break;
         case TT_LOGON: name = "LogonTrigger"; break;
         case TT_SESSION: name = "SessionStateChangeTrigger"; break;
-        default: *out = nullptr; return E_INVALIDARG;
+        default: return E_INVALIDARG;
         }
         IDispatch *item = nullptr;
         {
             tt::ScopedLock l(tree_lock);
             Node *n = node_new(name);
-            if (!n) { *out = nullptr; return E_OUTOFMEMORY; }
+            if (!n) return E_OUTOFMEMORY;
             if (sched) {
                 Node *s = find(n, sched, true);
-                if (!s) { node_unref(n); *out = nullptr; return E_OUTOFMEMORY; }
+                if (!s) { node_unref(n); return E_OUTOFMEMORY; }
                 if (type == TT_DAILY) set_text(s, "DaysInterval", "1");
                 if (type == TT_WEEKLY) set_text(s, "WeeksInterval", "1");
             }
             Node *trigs = find(p.root, "Triggers", true);
-            if (!trigs) { node_unref(n); *out = nullptr; return E_OUTOFMEMORY; }
+            if (!trigs) { node_unref(n); return E_OUTOFMEMORY; }
             insert(trigs, n);
             item = wrap_trigger(n);
         }
-        if (!item) { *out = nullptr; return E_OUTOFMEMORY; }
-        *out = item;
+        if (!item) return E_OUTOFMEMORY;
+        if (!tt_poke(out, item)) { item->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Remove(VARIANT index) override
@@ -1440,7 +1478,7 @@ template <class Self, class Base> struct ActionT : Part<Self, Base> {
     ActionT(Node *n) : Part<Self, Base>(n, "") {}
     HRESULT WINAPI get_Id(BSTR *v) override { return this->gattr("id", v); }
     HRESULT WINAPI put_Id(BSTR v) override { return this->pattr("id", v); }
-    HRESULT WINAPI get_Type(int *v) override { if (!v) return E_POINTER; *v = action_type(this->p.root); return S_OK; }
+    HRESULT WINAPI get_Type(int *v) override { if (!out_ok(v)) return E_POINTER; *v = action_type(this->p.root); return S_OK; }
 };
 struct ExecAction final : ActionT<ExecAction, IExecAction_> {
     static const GUID &iid() { return IID_IExecAction_; }
@@ -1482,7 +1520,7 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_IActionCollection_ }); }
     HRESULT WINAPI get_Count(LONG *v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         LONG cnt = 0;
         {
             tt::ScopedLock l(tree_lock);
@@ -1494,7 +1532,7 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
     }
     HRESULT WINAPI get_Item(LONG i, IDispatch **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         if (i < 1) return E_INVALIDARG;
         IDispatch *item = nullptr;
         {
@@ -1508,7 +1546,7 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
     }
     HRESULT WINAPI get__NewEnum(tt::IUnknown **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         std::vector<IDispatch *> v;
         {
             tt::ScopedLock l(tree_lock);
@@ -1523,27 +1561,28 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
     HRESULT WINAPI put_XmlText(BSTR v) override { return pxml("Actions", v); }
     HRESULT WINAPI Create(int type, IDispatch **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
+        *out = nullptr;
         const char *name = type == ACTION_EXEC ? "Exec" : type == ACTION_COM ? "ComHandler" : type == ACTION_EMAIL ? "SendEmail" : type == ACTION_MESSAGE ? "ShowMessage" : nullptr;
-        if (!name) { *out = nullptr; return E_INVALIDARG; }
+        if (!name) return E_INVALIDARG;
         IDispatch *item = nullptr;
         bool too_many = false;
         {
             tt::ScopedLock l(tree_lock);
             Node *list = find(p.root, "Actions", true);
-            if (!list) { *out = nullptr; return E_OUTOFMEMORY; }
+            if (!list) return E_OUTOFMEMORY;
             if (list->kids.size() >= 32) {
                 too_many = true;
             } else {
                 Node *n = node_new(name);
-                if (!n) { *out = nullptr; return E_OUTOFMEMORY; }
+                if (!n) return E_OUTOFMEMORY;
                 list->kids.push_back(n); n->parent = list;
                 item = wrap_action(n);
             }
         }
-        if (too_many) { *out = nullptr; return (HRESULT)0x8004131D; }   /* SCHED_E_TOO_MANY_NODES */
-        if (!item) { *out = nullptr; return E_OUTOFMEMORY; }
-        *out = item;
+        if (too_many) return (HRESULT)0x8004131D;   /* SCHED_E_TOO_MANY_NODES */
+        if (!item) return E_OUTOFMEMORY;
+        if (!tt_poke(out, item)) { item->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Remove(VARIANT index) override
@@ -1560,7 +1599,7 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
     /* the Context attribute of <Actions> */
     HRESULT WINAPI get_Context(BSTR *v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         bool has = false;
         std::string text;
         {
@@ -1569,12 +1608,14 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
             const std::string *c = a ? attr(a, "Context") : nullptr;
             if (c) { has = true; text = *c; }
         }
-        *v = has ? bstr(text) : nullptr;
+        BSTR b = has ? bstr(text) : nullptr;
+        if (!tt_poke(v, b)) { tt_SysFreeString(b); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI put_Context(BSTR v) override
     {
-        std::string s = v ? u8(v) : "";
+        std::string s;
+        if (v && !read_bstr_u8(v, &s)) return E_INVALIDARG;
         tt::ScopedLock l(tree_lock);
         Node *a = find(p.root, "Actions", true);
         if (!a) return E_OUTOFMEMORY;
@@ -1604,11 +1645,11 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
     explicit TaskDefinition(Node *task) : Part(task, "") { node_unref(task); }   /* adopts the tree's reference */
     ~TaskDefinition() { if (triggers_) { tt::AppCall app; triggers_->Release(); } }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_ITaskDefinition_ }); }
-    HRESULT WINAPI get_RegistrationInfo(IRegistrationInfo_ **out) override { if (!out) return E_POINTER; auto *r = make_part<RegistrationInfo>(p.root, "RegistrationInfo/"); if (!r) { *out = nullptr; return E_OUTOFMEMORY; } *out = r; return S_OK; }
+    HRESULT WINAPI get_RegistrationInfo(IRegistrationInfo_ **out) override { if (!out_ok(out)) return E_POINTER; auto *r = make_part<RegistrationInfo>(p.root, "RegistrationInfo/"); if (!r) { *out = nullptr; return E_OUTOFMEMORY; } *out = r; return S_OK; }
     HRESULT WINAPI put_RegistrationInfo(IRegistrationInfo_ *v) override { return copy_part(v, p.root, "RegistrationInfo"); }
     HRESULT WINAPI get_Triggers(ITriggerCollection_ **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         TriggerCollection *tc = nullptr;
         {
             tt::ScopedLock l(tree_lock);
@@ -1617,7 +1658,7 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
         }
         if (!tc) { *out = nullptr; return E_OUTOFMEMORY; }
         { tt::AppCall app; tc->AddRef(); }
-        *out = tc;
+        if (!tt_poke(out, static_cast<ITriggerCollection_ *>(tc))) { tt::com_release_safe(tc); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI put_Triggers(ITriggerCollection_ *v) override
@@ -1636,20 +1677,20 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
         }
         return S_OK;
     }
-    HRESULT WINAPI get_Settings(ITaskSettings_ **out) override { if (!out) return E_POINTER; auto *s = make_part<TaskSettings>(p.root, "Settings/"); if (!s) { *out = nullptr; return E_OUTOFMEMORY; } *out = s; return S_OK; }
+    HRESULT WINAPI get_Settings(ITaskSettings_ **out) override { if (!out_ok(out)) return E_POINTER; auto *s = make_part<TaskSettings>(p.root, "Settings/"); if (!s) { *out = nullptr; return E_OUTOFMEMORY; } *out = s; return S_OK; }
     HRESULT WINAPI put_Settings(ITaskSettings_ *v) override { return copy_part(v, p.root, "Settings"); }
     HRESULT WINAPI get_Data(BSTR *v) override { return gs("Data", v); }
     HRESULT WINAPI put_Data(BSTR v) override { return ps("Data", v); }
     HRESULT WINAPI get_Principal(IPrincipal_ **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         auto *pr = make_part<Principal>(p.root, "Principals/Principal/");
         if (!pr) { *out = nullptr; return E_OUTOFMEMORY; }
         *out = pr;
         return S_OK;
     }
     HRESULT WINAPI put_Principal(IPrincipal_ *v) override { return copy_part(v, p.root, "Principals/Principal"); }
-    HRESULT WINAPI get_Actions(IActionCollection_ **out) override { if (!out) return E_POINTER; auto *a = make_part<ActionCollection>(p.root, ""); if (!a) { *out = nullptr; return E_OUTOFMEMORY; } *out = a; return S_OK; }
+    HRESULT WINAPI get_Actions(IActionCollection_ **out) override { if (!out_ok(out)) return E_POINTER; auto *a = make_part<ActionCollection>(p.root, ""); if (!a) { *out = nullptr; return E_OUTOFMEMORY; } *out = a; return S_OK; }
     HRESULT WINAPI put_Actions(IActionCollection_ *v) override
     {
         if (!v) return E_POINTER;
@@ -1668,20 +1709,23 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
     }
     HRESULT WINAPI get_XmlText(BSTR *v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         std::string xml;
         {
             tt::ScopedLock l(tree_lock);
             xml = write_xml(p.root);
         }
-        *v = bstr(xml);
+        BSTR b = bstr(xml);
+        if (!tt_poke(v, b)) { tt_SysFreeString(b); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI put_XmlText(BSTR xml) override
     {
         if (!xml) return E_INVALIDARG;
+        std::string xs;
+        if (!read_bstr_u8(xml, &xs)) return E_INVALIDARG;
         Node *n;
-        if (HRESULT hr = parse_task(u8(xml), &n)) return hr;
+        if (HRESULT hr = parse_task(xs, &n)) return hr;
         tt::ScopedLock l(tree_lock);
         /* the tree's root stays (the parts of this definition hold it); its content is replaced */
         for (Node *k : p.root->kids) { k->parent = nullptr; node_unref(k); }
@@ -1703,7 +1747,7 @@ struct RunningTask final : Disp<RunningTask, IRunningTask_> {
     HRESULT WINAPI get_Name(BSTR *v) override { size_t s = in.path.rfind('\\'); return out_str(in.path.substr(s + 1), v); }
     HRESULT WINAPI get_InstanceGuid(BSTR *v) override { return out_str(in.guid, v); }
     HRESULT WINAPI get_Path(BSTR *v) override { return out_str(in.path, v); }
-    HRESULT WINAPI get_State(int *v) override { if (!v) return E_POINTER; *v = live() ? TASK_STATE_RUNNING : TASK_STATE_READY; return S_OK; }
+    HRESULT WINAPI get_State(int *v) override { if (!out_ok(v)) return E_POINTER; *v = live() ? TASK_STATE_RUNNING : TASK_STATE_READY; return S_OK; }
     HRESULT WINAPI get_CurrentAction(BSTR *v) override { return out_str(in.action, v); }
     HRESULT WINAPI Stop() override
     {
@@ -1712,7 +1756,7 @@ struct RunningTask final : Disp<RunningTask, IRunningTask_> {
         return r.empty() ? SCHED_E_SERVICE_NOT_RUNNING : r.compare(0, 2, "ok") ? (HRESULT)strtoul(r.c_str() + 4, nullptr, 16) : S_OK;
     }
     HRESULT WINAPI Refresh() override { return live() ? S_OK : SCHED_E_TASK_NOT_RUNNING; }
-    HRESULT WINAPI get_EnginePID(DWORD *v) override { if (!v) return E_POINTER; *v = tt_win_id(in.pid); return S_OK; }
+    HRESULT WINAPI get_EnginePID(DWORD *v) override { if (!out_ok(v)) return E_POINTER; *v = tt_win_id(in.pid); return S_OK; }
 };
 struct RunningTaskCollection final : Disp<RunningTaskCollection, IRunningTaskCollection_> {
     static const GUID &iid() { return IID_IRunningTaskCollection_; }
@@ -1731,13 +1775,15 @@ struct RunningTaskCollection final : Disp<RunningTaskCollection, IRunningTaskCol
     }
     ~RunningTaskCollection() { for (auto *i : items) { tt::AppCall app; i->Release(); } }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IRunningTaskCollection_ }); }
-    HRESULT WINAPI get_Count(LONG *v) override { if (!v) return E_POINTER; *v = (LONG)items.size(); return S_OK; }
+    HRESULT WINAPI get_Count(LONG *v) override { if (!out_ok(v)) return E_POINTER; *v = (LONG)items.size(); return S_OK; }
     HRESULT WINAPI get_Item(VARIANT index, IRunningTask_ **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         LONG i; std::string name;
         if (index_of(index, &i, &name) || !name.empty() || i < 1 || (size_t)i > items.size()) return E_INVALIDARG;
-        *out = items[(size_t)i - 1]; { tt::AppCall app; (*out)->AddRef(); }
+        IRunningTask_ *it = items[(size_t)i - 1];
+        { tt::AppCall app; it->AddRef(); }
+        if (!tt_poke(out, it)) { tt::com_release_safe(it); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get__NewEnum(tt::IUnknown **out) override { return enum_of<RunningTask, IDispatch>(items, out); }
@@ -1764,7 +1810,7 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
     HRESULT WINAPI get_Path(BSTR *v) override { return out_str(path(), v); }
     HRESULT WINAPI get_State(int *v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         Node *t;
         if (HRESULT hr = load(&t)) { *v = TASK_STATE_UNKNOWN; return hr; }
         *v = !enabled(t) ? TASK_STATE_DISABLED : !instances(path()).empty() ? TASK_STATE_RUNNING : TASK_STATE_READY;
@@ -1773,7 +1819,7 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
     }
     HRESULT WINAPI get_Enabled(VARIANT_BOOL *v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         Node *t;
         if (HRESULT hr = load(&t)) return hr;
         *v = enabled(t) ? VARIANT_TRUE : VARIANT_FALSE;
@@ -1797,7 +1843,10 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
     HRESULT WINAPI RunEx(VARIANT params, LONG flags, LONG session, BSTR user, IRunningTask_ **out) override
     {
         (void)session; (void)user;
-        if (out) *out = nullptr;
+        if (out) {
+            if (!out_ok(out)) return E_POINTER;
+            *out = nullptr;
+        }
         /* $(Arg0)...$(Arg31): a string or an array of strings */
         std::vector<std::string> args;
         std::string s;
@@ -1839,7 +1888,7 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
     }
     HRESULT WINAPI GetInstances(LONG flags, IRunningTaskCollection_ **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         *out = nullptr;
         if (flags) return E_INVALIDARG;   /* reserved */
         RunningTaskCollection *c = RunningTaskCollection::create(instances(path()));
@@ -1849,14 +1898,14 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
     }
     HRESULT WINAPI get_LastRunTime(DATE *v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         TaskState s = load_state(path());
         if (!s.last_run) { *v = 0; return SCHED_S_TASK_HAS_NOT_RUN; }
         *v = to_date(s.last_run);
         return S_OK;
     }
-    HRESULT WINAPI get_LastTaskResult(LONG *v) override { if (!v) return E_POINTER; *v = load_state(path()).result; return S_OK; }
-    HRESULT WINAPI get_NumberOfMissedRuns(LONG *v) override { if (!v) return E_POINTER; *v = load_state(path()).missed; return S_OK; }
+    HRESULT WINAPI get_LastTaskResult(LONG *v) override { if (!out_ok(v)) return E_POINTER; *v = load_state(path()).result; return S_OK; }
+    HRESULT WINAPI get_NumberOfMissedRuns(LONG *v) override { if (!out_ok(v)) return E_POINTER; *v = load_state(path()).missed; return S_OK; }
     /* its time triggers, each with its next run (INT64_MIN: not looked for yet); disabled ones too: for the run times Windows
      * reports they count (sweep169 runs.*.disabled_daily) */
     static std::vector<std::pair<Node *, int64_t>> timed(Node *t)
@@ -1867,7 +1916,7 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
     }
     HRESULT WINAPI get_NextRunTime(DATE *v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         Node *t;
         if (HRESULT hr = load(&t)) return hr;
         const auto each = timed(t);
@@ -1879,7 +1928,7 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
     }
     HRESULT WINAPI get_Definition(ITaskDefinition_ **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         Node *t;
         if (HRESULT hr = load(&t)) return hr;
         TaskDefinition *td = make_part<TaskDefinition>(t);
@@ -1889,17 +1938,18 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
     }
     HRESULT WINAPI get_Xml(BSTR *v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         Node *t;
         if (HRESULT hr = load(&t)) return hr;
-        *v = bstr(write_xml(t));
+        BSTR b = bstr(write_xml(t));
         node_unref(t);
+        if (!tt_poke(v, b)) { tt_SysFreeString(b); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetSecurityDescriptor(LONG info, BSTR *v) override
     {
         (void)info;
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         std::string sd = load_state(path()).sd;
         return out_str(sd.empty() ? DEFAULT_SDDL : sd, v);
     }
@@ -1907,7 +1957,8 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
     {
         (void)flags;
         if (!sddl) return E_INVALIDARG;
-        std::string sd = u8(sddl);
+        std::string sd;
+        if (!read_bstr_u8(sddl, &sd)) return E_INVALIDARG;
         if (sd.empty() || !valid_sddl(sd)) return E_INVALIDARG;
         Node *t;
         if (HRESULT hr = load(&t)) return hr;
@@ -1926,15 +1977,20 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
     }
     HRESULT WINAPI GetRunTimes(const SYSTEMTIME_ *start, const SYSTEMTIME_ *end, DWORD *count, SYSTEMTIME_ **times) override
     {
-        if (!count || !times) return E_POINTER;
+        if (!out_ok(count) || !out_ok(times)) return E_POINTER;
         *times = nullptr;
+        SYSTEMTIME_ start_snap{}, end_snap{};
+        if (start && !tt_peek_copy(&start_snap, start, sizeof start_snap)) { *count = 0; return E_POINTER; }
+        if (end && !tt_peek_copy(&end_snap, end, sizeof end_snap)) { *count = 0; return E_POINTER; }
+        const SYSTEMTIME_ *ps = start ? &start_snap : nullptr;
+        const SYSTEMTIME_ *pe = end ? &end_snap : nullptr;
         /* (Windows 26100, sweep156 and sweep169 runs.*) the runs after start, up to and with end. A start of the year 0 is none:
          * the runs from the first on; such an end is before them all. count 0: 4062 at most (65,000 bytes). S_FALSE: there are
          * more up to the end. bug: the end was -1 after January 2038 on i386 (no runs), without an end 2038 was one */
         const int64_t first = wall_time(1601, 1, 1, 0, 0, 0) - 1, last = wall_time(30828, 1, 1, 0, 0, 0) - 1;   /* (a SYSTEMTIME's years) */
         int64_t a = first, b = last;
         auto bad = [&](const SYSTEMTIME_ *s, int64_t *at) { if (s && !s->y) *at = first; return s && s->y && !parse_systime(&s->y, at); };
-        if (bad(start, &a) || bad(end, &b)) { *count = 0; return E_INVALIDARG; }
+        if (bad(ps, &a) || bad(pe, &b)) { *count = 0; return E_INVALIDARG; }
         Node *t;
         if (HRESULT hr = load(&t)) return hr;
         const size_t want = *count ? std::min<size_t>(*count, 100000) : 65000 / sizeof(SYSTEMTIME_);   /* shortcut: Titania's own limit of 100,000, a task without an end has no last run */
@@ -1973,14 +2029,19 @@ struct RegisteredTaskCollection final : Disp<RegisteredTaskCollection, IRegister
     std::vector<RegisteredTask *> items;
     ~RegisteredTaskCollection() { for (auto *i : items) { tt::AppCall app; i->Release(); } }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IRegisteredTaskCollection_ }); }
-    HRESULT WINAPI get_Count(LONG *v) override { if (!v) return E_POINTER; *v = (LONG)items.size(); return S_OK; }
+    HRESULT WINAPI get_Count(LONG *v) override { if (!out_ok(v)) return E_POINTER; *v = (LONG)items.size(); return S_OK; }
     HRESULT WINAPI get_Item(VARIANT index, IRegisteredTask_ **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         LONG i; std::string name;
         if (index_of(index, &i, &name)) return E_INVALIDARG;
         for (size_t k = 0; k < items.size(); k++)
-            if (name.empty() ? (LONG)k + 1 == i : !strcasecmp(items[k]->parts.back().c_str(), name.c_str())) { *out = items[k]; { tt::AppCall app; items[k]->AddRef(); } return S_OK; }
+            if (name.empty() ? (LONG)k + 1 == i : !strcasecmp(items[k]->parts.back().c_str(), name.c_str())) {
+                IRegisteredTask_ *it = items[k];
+                { tt::AppCall app; it->AddRef(); }
+                if (!tt_poke(out, it)) { tt::com_release_safe(it); return E_POINTER; }
+                return S_OK;
+            }
         return name.empty() ? E_INVALIDARG : ERR_FILE_NOT_FOUND;
     }
     HRESULT WINAPI get__NewEnum(tt::IUnknown **out) override { return enum_of<RegisteredTask, IDispatch>(items, out); }
@@ -2099,10 +2160,15 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
     HRESULT WINAPI GetFolders(LONG flags, ITaskFolderCollection_ **out) override;
     HRESULT WINAPI CreateFolder(BSTR name, VARIANT sddl, ITaskFolder_ **out) override
     {
-        if (out) *out = nullptr;
+        if (out) {
+            if (!out_ok(out)) return E_POINTER;
+            *out = nullptr;
+        }
         if (!name) return E_INVALIDARG;
+        std::string nm;
+        if (!read_bstr_u8(name, &nm)) return E_INVALIDARG;
         std::vector<std::string> p;
-        if (HRESULT hr = split_path(path(), u8(name), &p)) return hr;
+        if (HRESULT hr = split_path(path(), nm, &p)) return hr;
         if (p.empty()) return E_INVALIDARG;
         std::string sd;
         if (!var_str(sddl, &sd) || !valid_sddl(sd)) return E_INVALIDARG;
@@ -2123,8 +2189,10 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
     {
         (void)flags;
         if (!name) return E_ACCESSDENIED_;
+        std::string nm;
+        if (!read_bstr_u8(name, &nm)) return E_INVALIDARG;
         std::vector<std::string> p;
-        if (HRESULT hr = split_path(path(), u8(name), &p)) return hr;
+        if (HRESULT hr = split_path(path(), nm, &p)) return hr;
         if (p.empty()) return E_ACCESSDENIED_;   /* the root */
         bool dir; std::string h = host_path(p, &dir);
         if (h.empty() || !dir) return ERR_FILE_NOT_FOUND;
@@ -2138,10 +2206,12 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
     HRESULT WINAPI GetTask(BSTR name, IRegisteredTask_ **out) override
     {
         if (!name) return E_INVALIDARG;
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         *out = nullptr;
+        std::string nm;
+        if (!read_bstr_u8(name, &nm)) return E_INVALIDARG;
         std::vector<std::string> p;
-        if (HRESULT hr = split_path(path(), u8(name), &p)) return hr;
+        if (HRESULT hr = split_path(path(), nm, &p)) return hr;
         if (p.empty()) return ERR_PATH_NOT_FOUND;
         bool dir; std::string h = host_path(p, &dir);
         if (h.empty()) {
@@ -2160,7 +2230,7 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
     }
     HRESULT WINAPI GetTasks(LONG flags, IRegisteredTaskCollection_ **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         *out = nullptr;
         std::string h = here();
         if (h.empty()) return ERR_FILE_NOT_FOUND;
@@ -2186,15 +2256,22 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
     HRESULT WINAPI DeleteTask(BSTR name, LONG flags) override
     {
         (void)flags;
-        return delete_task(path(), name ? u8(name) : "");
+        std::string nm;
+        if (name && !read_bstr_u8(name, &nm)) return E_INVALIDARG;
+        return delete_task(path(), nm);
     }
     HRESULT register_tree(BSTR name, Node *task, LONG flags, const VARIANT &user, const VARIANT &password, LONG logon, const VARIANT &sddl, IRegisteredTask_ **out);
     HRESULT WINAPI RegisterTask(BSTR name, BSTR xml, LONG flags, VARIANT user, VARIANT password, int logon, VARIANT sddl, IRegisteredTask_ **out) override
     {
-        if (out) *out = nullptr;
+        if (out) {
+            if (!out_ok(out)) return E_POINTER;
+            *out = nullptr;
+        }
         if (!xml) return TS_HR_WIN32(1780);   /* RPC_X_NULL_REF_POINTER */
+        std::string xs;
+        if (!read_bstr_u8(xml, &xs)) return E_INVALIDARG;
         Node *t;
-        if (HRESULT hr = parse_task(u8(xml), &t)) return hr;
+        if (HRESULT hr = parse_task(xs, &t)) return hr;
         HRESULT hr = register_tree(name, t, flags, user, password, logon, sddl, out);
         node_unref(t);
         return hr;
@@ -2202,7 +2279,10 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
     HRESULT WINAPI RegisterTaskDefinition(BSTR name, ITaskDefinition_ *def, LONG flags, VARIANT user, VARIANT password, int logon, VARIANT sddl,
                                           IRegisteredTask_ **out) override
     {
-        if (out) *out = nullptr;
+        if (out) {
+            if (!out_ok(out)) return E_POINTER;
+            *out = nullptr;
+        }
         if (!def) return E_INVALIDARG;
         PartGuard sp = acquire_part(def);
         if (!sp) return E_INVALIDARG;
@@ -2220,7 +2300,7 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
     HRESULT WINAPI GetSecurityDescriptor(LONG info, BSTR *v) override
     {
         (void)info;
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         if (here().empty()) return ERR_FILE_NOT_FOUND;
         std::string sd = folder_sd(path());
         return out_str(sd.empty() ? DEFAULT_SDDL : sd, v);
@@ -2229,7 +2309,8 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
     {
         (void)flags;
         if (!sddl) return E_INVALIDARG;
-        std::string sd = u8(sddl);
+        std::string sd;
+        if (!read_bstr_u8(sddl, &sd)) return E_INVALIDARG;
         if (sd.empty() || !valid_sddl(sd)) return E_INVALIDARG;
         if (here().empty()) return ERR_FILE_NOT_FOUND;
         if (!set_folder_sd(path(), sd)) return TS_HR_WIN32(5);
@@ -2242,15 +2323,18 @@ struct FolderCollection final : Disp<FolderCollection, ITaskFolderCollection_> {
     std::vector<TaskFolder *> items;
     ~FolderCollection() { for (auto *i : items) { tt::AppCall app; i->Release(); } }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_ITaskFolderCollection_ }); }
-    HRESULT WINAPI get_Count(LONG *v) override { if (!v) return E_POINTER; *v = (LONG)items.size(); return S_OK; }
+    HRESULT WINAPI get_Count(LONG *v) override { if (!out_ok(v)) return E_POINTER; *v = (LONG)items.size(); return S_OK; }
     HRESULT WINAPI get_Item(VARIANT index, ITaskFolder_ **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         LONG i; std::string name;
         if (index_of(index, &i, &name)) return E_INVALIDARG;
         for (size_t k = 0; k < items.size(); k++)
             if (name.empty() ? (LONG)k + 1 == i : !strcasecmp(items[k]->parts.back().c_str(), name.c_str()) || !strcasecmp(items[k]->path().c_str(), name.c_str())) {
-                *out = items[k]; { tt::AppCall app; items[k]->AddRef(); } return S_OK;
+                ITaskFolder_ *it = items[k];
+                { tt::AppCall app; it->AddRef(); }
+                if (!tt_poke(out, it)) { tt::com_release_safe(it); return E_POINTER; }
+                return S_OK;
             }
         return name.empty() ? E_INVALIDARG : ERR_FILE_NOT_FOUND;
     }
@@ -2259,10 +2343,11 @@ struct FolderCollection final : Disp<FolderCollection, ITaskFolderCollection_> {
 
 HRESULT WINAPI TaskFolder::GetFolder(BSTR name, ITaskFolder_ **out)
 {
-    if (!out) return E_POINTER;
+    if (!out_ok(out)) return E_POINTER;
     *out = nullptr;
     if (!name) return E_INVALIDARG;
-    std::string n = u8(name);
+    std::string n;
+    if (!read_bstr_u8(name, &n)) return E_INVALIDARG;
     if (n.empty()) {
         if (here().empty()) return ERR_FILE_NOT_FOUND;
         TaskFolder *tf = new (std::nothrow) TaskFolder(parts, rooted);
@@ -2292,7 +2377,7 @@ HRESULT WINAPI TaskFolder::GetFolder(BSTR name, ITaskFolder_ **out)
 }
 HRESULT WINAPI TaskFolder::GetFolders(LONG flags, ITaskFolderCollection_ **out)
 {
-    if (!out) return E_POINTER;
+    if (!out_ok(out)) return E_POINTER;
     *out = nullptr;
     if (flags) return E_INVALIDARG;   /* reserved */
     std::string h = here();
@@ -2497,7 +2582,9 @@ HRESULT TaskFolder::register_tree(BSTR name, Node *task, LONG flags, const VARIA
     } else if (!(password.vt == VT_EMPTY || password.vt == VT_NULL || (password.vt == VT_ERROR && password.scode == (SCODE)0x80020004))) {
         return E_INVALIDARG;
     }
-    HRESULT hr = register_task(path(), name ? u8(name) : "", task, flags, usr, (int)logon, sd, &tp, true, has_pw, pw);
+    std::string nm;
+    if (name && !read_bstr_u8(name, &nm)) return E_INVALIDARG;
+    HRESULT hr = register_task(path(), nm, task, flags, usr, (int)logon, sd, &tp, true, has_pw, pw);
     if (hr || !out || (flags & 1)) return hr;
     std::vector<std::string> p;
     split_path("\\", tp, &p);
@@ -2517,21 +2604,23 @@ struct TaskService final : Disp<TaskService, ITaskService_> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_ITaskService_ }); }
     HRESULT WINAPI GetFolder(BSTR path, ITaskFolder_ **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         *out = nullptr;
         if (!connected) return ERR_ONLY_IF_CONNECTED;
-        if (!path || !*path) {
+        WCHAR first = 0;
+        if (path && !tt_peek_copy(&first, path, sizeof first)) return E_INVALIDARG;
+        if (!path || !first) {
             TaskFolder *tf = new (std::nothrow) TaskFolder({}, true);
             if (!tf) return E_OUTOFMEMORY;
             *out = tf;
             return S_OK;
         }
-        TaskFolder root({}, path[0] == u'\\');
+        TaskFolder root({}, first == u'\\');
         return root.GetFolder(path, out);
     }
     HRESULT WINAPI GetRunningTasks(LONG flags, IRunningTaskCollection_ **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         *out = nullptr;
         if (!connected) return ERR_ONLY_IF_CONNECTED;
         std::vector<Instance> all = instances(""), shown;
@@ -2551,7 +2640,7 @@ struct TaskService final : Disp<TaskService, ITaskService_> {
     }
     HRESULT WINAPI NewTask(DWORD flags, ITaskDefinition_ **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out_ok(out)) return E_POINTER;
         *out = nullptr;
         if (flags) return E_INVALIDARG;   /* reserved */
         Node *t = new_task_tree();
@@ -2579,17 +2668,17 @@ struct TaskService final : Disp<TaskService, ITaskService_> {
         free(env);
         return S_OK;
     }
-    HRESULT WINAPI get_Connected(VARIANT_BOOL *v) override { if (!v) return E_POINTER; *v = connected ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
-    HRESULT WINAPI get_TargetServer(BSTR *v) override { if (!v) return E_POINTER; if (!connected) return ERR_ONLY_IF_CONNECTED; return out_str(server, v); }
-    HRESULT WINAPI get_ConnectedUser(BSTR *v) override { if (!v) return E_POINTER; if (!connected) return ERR_ONLY_IF_CONNECTED; return out_str(user, v); }
-    HRESULT WINAPI get_ConnectedDomain(BSTR *v) override { if (!v) return E_POINTER; if (!connected) return ERR_ONLY_IF_CONNECTED; return out_str(domain, v); }
-    HRESULT WINAPI get_HighestVersion(DWORD *v) override { if (!v) return E_POINTER; if (!connected) return ERR_ONLY_IF_CONNECTED; *v = 0x00010004; return S_OK; }
+    HRESULT WINAPI get_Connected(VARIANT_BOOL *v) override { if (!out_ok(v)) return E_POINTER; *v = connected ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI get_TargetServer(BSTR *v) override { if (!out_ok(v)) return E_POINTER; if (!connected) return ERR_ONLY_IF_CONNECTED; return out_str(server, v); }
+    HRESULT WINAPI get_ConnectedUser(BSTR *v) override { if (!out_ok(v)) return E_POINTER; if (!connected) return ERR_ONLY_IF_CONNECTED; return out_str(user, v); }
+    HRESULT WINAPI get_ConnectedDomain(BSTR *v) override { if (!out_ok(v)) return E_POINTER; if (!connected) return ERR_ONLY_IF_CONNECTED; return out_str(domain, v); }
+    HRESULT WINAPI get_HighestVersion(DWORD *v) override { if (!out_ok(v)) return E_POINTER; if (!connected) return ERR_ONLY_IF_CONNECTED; *v = 0x00010004; return S_OK; }
 };
 
 HRESULT create_service(const GUID &iid, void **out)
 {
     TaskService *s = new (std::nothrow) TaskService;
-    if (!s) { if (out) *out = nullptr; return E_OUTOFMEMORY; }
+    if (!s) { if (out_ok(out)) *out = nullptr; return E_OUTOFMEMORY; }
     HRESULT hr;
     { tt::AppCall app; hr = s->QueryInterface(iid, out); s->Release(); }
     return hr;
@@ -2661,9 +2750,9 @@ __attribute__((constructor)) static void taskschd_progids(void)
 HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 static WINAPI HRESULT tt_taskschd_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out_ok(out)) return E_POINTER;
     *out = nullptr;
-    if (!clsid || !iid) return E_INVALIDARG;
+    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
     if (!(*clsid == CLSID_TaskScheduler_)) return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
     return tt_com_builtin_class_object(*clsid, *iid, out);
 }

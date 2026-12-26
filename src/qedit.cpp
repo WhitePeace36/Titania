@@ -415,7 +415,8 @@ HRESULT GrabOut::on_connect(IPin_ *peer)
         refs.hold(up_alloc, [](void *p) { tt::com_release_safe(static_cast<IMemAllocator_ *>(p)); });
         IMemInputPin_ *in = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = peer->QueryInterface(IID_IMemInputPin, (void **)&in); }
+        GUID iid_mem = IID_IMemInputPin;
+        { tt::AppCall app; qhr = peer->QueryInterface(iid_mem, (void **)&in); }
         if (qhr < 0 || !in) return E_NOINTERFACE;
         refs.hold(in, [](void *p) { tt::com_release_safe(static_cast<IMemInputPin_ *>(p)); });
         if (!tt_probe_com_slots(in, { 4 })) return E_NOINTERFACE;
@@ -479,9 +480,9 @@ HRESULT WINAPI GrabOut::Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
     if (g->in_->ConnectedTo(&in_peer) >= 0 && in_peer) {
         tt::CallRefs in_refs;
         in_refs.hold(in_peer, [](void *p) { tt::com_release_safe(static_cast<IPin_ *>(p)); });
-        auto *out_mt = new (std::nothrow) AM_MEDIA_TYPE{};
-        auto *in_mt = new (std::nothrow) AM_MEDIA_TYPE{};
-        auto free_mt_box = [](void *p) { auto *m = static_cast<AM_MEDIA_TYPE *>(p); AM_MEDIA_TYPE tmp = *m; delete m; mt_free(&tmp); };
+        auto *out_mt = static_cast<AM_MEDIA_TYPE *>(tt_heap_alloc(sizeof(AM_MEDIA_TYPE), true));
+        auto *in_mt = static_cast<AM_MEDIA_TYPE *>(tt_heap_alloc(sizeof(AM_MEDIA_TYPE), true));
+        auto free_mt_box = [](void *p) { auto *m = static_cast<AM_MEDIA_TYPE *>(p); AM_MEDIA_TYPE tmp = *m; tt_heap_free(m); mt_free(&tmp); };
         if (out_mt) in_refs.hold(out_mt, free_mt_box);
         if (in_mt) in_refs.hold(in_mt, free_mt_box);
         if (out_mt && in_mt && ConnectionMediaType(out_mt) >= 0 && g->in_->ConnectionMediaType(in_mt) >= 0) {

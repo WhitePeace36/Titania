@@ -102,7 +102,7 @@ public:
     {
         auto *h = static_cast<RecHold *>(p);
         IRecordInfo *sub = h->sub; void *r = h->r;
-        delete h;
+        tt_heap_free(h);
         if (r && sub && tt_probe_com_iface(sub, 19, true)) { tt::AppCall app; sub->RecordDestroy(r); }
     }
     struct Field { std::basic_string<WCHAR> name; ULONG off, size; VARTYPE vt; IRecordInfo *sub; };
@@ -309,23 +309,24 @@ public:
         }
         if (f->vt == VT_RECORD) {
             if (!f->sub || !tt_probe_com_iface(f->sub, 19, true)) return E_FAIL;
-            auto *rh = new (std::nothrow) RecHold{ f->sub, nullptr };
+            auto *rh = static_cast<RecHold *>(tt_heap_alloc(sizeof(RecHold), true));
             if (!rh) return E_OUTOFMEMORY;
+            rh->sub = f->sub;
             tt::UnwindUndo rh_u(rh, free_rec_hold);
             { tt::AppCall app; hr = f->sub->RecordCreateCopy(const_cast<uint8_t *>(p), &rh->r); }
-            if (hr < 0) { rh_u.end(); delete rh; return hr; }
+            if (hr < 0) { rh_u.end(); tt_heap_free(rh); return hr; }
             { tt::AppCall app; f->sub->AddRef(); }
             VARIANT out_v; tt_VariantInit(&out_v);
             out_v.rec.pvRecord = rh->r; out_v.rec.pRecInfo = (tt::IUnknown *)f->sub; out_v.vt = VT_RECORD;
             if (!tt_poke_copy(v, &out_v, sizeof out_v)) {
                 tt::com_release_safe(f->sub);
                 void *r = rh->r;
-                rh_u.end(); delete rh;
+                rh_u.end(); tt_heap_free(rh);
                 if (r && tt_probe_com_iface(f->sub, 19, true)) { tt::AppCall app; f->sub->RecordDestroy(r); }
                 return E_POINTER;
             }
             rh_u.end();
-            delete rh;
+            tt_heap_free(rh);
             return S_OK;
         }
         if (f->vt == VT_PTR || f->vt == VT_CARRAY || f->vt == VT_LPSTR || f->vt == VT_LPWSTR) return DISP_E_BADVARTYPE;
@@ -500,18 +501,19 @@ public:
         SelfPin pin(this);
         void *dst = RecordCreate();
         if (!dst) return E_OUTOFMEMORY;
-        auto *rh = new (std::nothrow) RecHold{ this, dst };
+        auto *rh = static_cast<RecHold *>(tt_heap_alloc(sizeof(RecHold), true));
         if (!rh) { RecordDestroy(dst); return E_OUTOFMEMORY; }
+        rh->sub = this; rh->r = dst;
         tt::UnwindUndo rh_u(rh, free_rec_hold);
         HRESULT hr = RecordCopy(src, dst);
         if (hr < 0 || !tt_poke(out, dst)) {
-            rh_u.end(); delete rh;
+            rh_u.end(); tt_heap_free(rh);
             RecordDestroy(dst);
             if (hr < 0) tt_poke(out, (void *)nullptr);
             return hr < 0 ? hr : E_POINTER;
         }
         rh_u.end();
-        delete rh;
+        tt_heap_free(rh);
         return S_OK;
     }
     HRESULT WINAPI RecordDestroy(void *p) override

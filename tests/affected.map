@@ -15870,3 +15870,13 @@ src/wic_meta.cpp                     ^test_h17_ibtail_1440\b
 src/p4_tail_w4.cpp                   ^test_h17_ibtail_1440\b
 src/kernel32_ext.cpp                 ^test_h17_ibtail_1440\b
 tests/test_h17_ibtail_1440.c         ^test_h17_ibtail_1440\b
+# test_h17_incscr_1440: Hunt-17 .inc/UIA/Host-Box/Script/TaskSchd (SIB-H17IB-2/6/7/8/9/10, H17H-8/10, SIB-H16IO-2)
+src/uia_patterns.inc                 ^test_h17_incscr_1440\b
+src/crypto_cng_asym.inc              ^test_h17_incscr_1440\b
+src/crypto_ssl.inc                   ^test_h17_incscr_1440\b
+src/p2_web_script_classes.cpp        ^test_h17_incscr_1440\b
+src/taskschd.cpp                     ^test_h17_incscr_1440\b
+src/oleaut32_record.cpp              ^test_h17_incscr_1440\b
+src/gdiplus_metafile.cpp             ^test_h17_incscr_1440\b
+src/qedit.cpp                        ^test_h17_incscr_1440\b
+tests/test_h17_incscr_1440.c         ^test_h17_incscr_1440\b

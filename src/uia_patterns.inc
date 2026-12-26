@@ -6,12 +6,73 @@
  * All COM classes live inside `namespace tt_uia` (external linkage per Check 10).
  */
 
+#include "util/call_refs.h"
+
 namespace tt_uia {
 
 static IUIAutomationElementArray_ *uia_make_elem_array(std::vector<IUIAutomationElement_ *> &&elems);
 static IUIAutomationElement_ *uia_wrap_raw_prov(IRawElementProviderSimple_ *prov, bool is_v8);
 static IRawElementProviderSimple_ *uia_extract_raw_prov(IUIAutomationElement_ *el);
 static HRESULT uia_prov_sa_to_elem_array(SAFEARRAY *sa, bool is_v8, IUIAutomationElementArray_ **out);
+
+/* ---- Shared guest COM call / staging helpers ---- */
+
+static void uia_release_com(void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); }
+static void uia_destroy_sa(void *p) { if (p) sa_destroy(static_cast<SAFEARRAY *>(p)); }
+static void uia_free_bstr(void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); }
+static void uia_free_var_box(void *p)
+{
+    auto *v = static_cast<VARIANT *>(p);
+    if (!v) return;
+    { tt::AppCall app; tt_VariantClear(v); }
+    tt_heap_free(v);
+}
+
+static HRESULT uia_qi_safe(IUnknown *unk, const GUID &iid, void **out)
+{
+    *out = nullptr;
+    if (!tt_probe_com_slots(unk, { 0 })) return E_NOINTERFACE;
+    tt::GuestScratch<GUID> giid;
+    if (!giid) return E_OUTOFMEMORY;
+    tt::UnwindUndo giid_u(giid.heap ? (void *)giid.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+    *giid.get() = iid;
+    HRESULT hr;
+    { tt::AppCall app; hr = unk->QueryInterface(*giid.get(), out); }
+    giid_u.end();
+    return hr;
+}
+
+template <class Self, class Prov, class Fn>
+static HRESULT uia_prov_call(Self *self, Prov *prov, size_t slot, Fn &&fn)
+{
+    if (!prov) return UIA_E_NOTSUPPORTED_;
+    if (!tt_probe_com_slots(prov, { slot })) return E_FAIL;
+    UiaSelfPin<Self> pin(self);
+    tt::AppCall app;
+    return fn(prov);
+}
+
+static HRESULT uia_wrap_elem_out(IRawElementProviderSimple_ *rp, bool is_v8, IUIAutomationElement_ **out)
+{
+    tt::CallRefs refs;
+    refs.hold(rp, uia_release_com);
+    IUIAutomationElement_ *el = uia_wrap_raw_prov(rp, is_v8);
+    refs.undo(rp);
+    if (!el) return E_OUTOFMEMORY;
+    if (!uia_poke(out, el)) { el->Release(); return E_POINTER; }
+    return S_OK;
+}
+
+static HRESULT uia_wrap_tr_out(ITextRangeProvider_ *trp, bool is_v8, IUIAutomationTextRange_ **out)
+{
+    tt::CallRefs refs;
+    refs.hold(trp, uia_release_com);
+    IUIAutomationTextRange_ *r = make_com_text_range(trp, is_v8);
+    refs.undo(trp);
+    if (!r) return E_OUTOFMEMORY;
+    if (!uia_poke(out, r)) { r->Release(); return E_POINTER; }
+    return S_OK;
+}
 
 /* ---- Live tracking for ComTextRange & ComEventHandlerGroup ---- */
 
@@ -28,7 +89,35 @@ class ComTextRange final : public IUIAutomationTextRange2_ {
     ITextRangeProvider_ *prov_ = nullptr;
     ITextRangeProvider2_ *prov2_ = nullptr;
     bool is_v8_ = false;
+    /* Adopts already-retained provider references (zero guest calls inside ctor). */
+    ComTextRange(ITextRangeProvider_ *p, ITextRangeProvider2_ *p2, bool is_v8)
+        : prov_(p), prov2_(p2), is_v8_(is_v8)
+    {
+        pthread_mutex_lock(&g_uia_lock);
+        g_live_com_textranges.insert(this);
+        pthread_mutex_unlock(&g_uia_lock);
+    }
 public:
+    static ComTextRange *create(ITextRangeProvider_ *p, bool is_v8)
+    {
+        tt::CallRefs refs;
+        ITextRangeProvider_ *p1 = nullptr;
+        ITextRangeProvider2_ *p2 = nullptr;
+        if (p) {
+            if (!tt::com_addref_safe(p)) return nullptr;
+            p1 = p;
+            refs.hold(p1, uia_release_com);
+            if (uia_qi_safe(p1, IID_ITextRangeProvider2_, (void **)&p2) == S_OK && p2)
+                refs.hold(p2, uia_release_com);
+            else
+                p2 = nullptr;
+        }
+        auto *obj = new (std::nothrow) ComTextRange(p1, p2, is_v8);
+        if (!obj) return nullptr;
+        if (p2) refs.give(p2);
+        if (p1) refs.give(p1);
+        return obj;
+    }
     bool try_addref()
     {
         LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
@@ -58,20 +147,10 @@ public:
         }
         return (ULONG)r;
     }
-    ComTextRange(ITextRangeProvider_ *p, bool is_v8) : prov_(p), is_v8_(is_v8)
-    {
-        if (prov_) {
-            prov_->AddRef();
-            prov_->QueryInterface(IID_ITextRangeProvider2_, (void **)&prov2_);
-        }
-        pthread_mutex_lock(&g_uia_lock);
-        g_live_com_textranges.insert(this);
-        pthread_mutex_unlock(&g_uia_lock);
-    }
     ~ComTextRange()
     {
-        if (prov2_) prov2_->Release();
-        if (prov_) prov_->Release();
+        tt::com_release_safe(prov2_);
+        tt::com_release_safe(prov_);
     }
     ITextRangeProvider_ *provider() const { return prov_; }
 
@@ -85,9 +164,10 @@ public:
             held = cand;
         pthread_mutex_unlock(&g_uia_lock);
         if (!held) return nullptr;
+        tt::CallRefs refs;
+        refs.hold(held, [](void *p) { static_cast<ComTextRange *>(p)->Release(); });
         ITextRangeProvider_ *ret = held->prov_;
-        if (ret) ret->AddRef();
-        held->Release();
+        if (ret && !tt::com_addref_safe(ret)) ret = nullptr;
         return ret;
     }
 
@@ -109,13 +189,11 @@ public:
     {
         if (!cloned || !tt_mem_writable(cloned, sizeof *cloned)) return E_POINTER;
         *cloned = nullptr;
-        if (!prov_) return UIA_E_NOTSUPPORTED_;
+        UiaSelfPin<ComTextRange> self_pin(this);
         ITextRangeProvider_ *cp = nullptr;
-        HRESULT hr = prov_->Clone(&cp);
+        HRESULT hr = uia_prov_call(this, prov_, 3, [&](auto *p) { return p->Clone(&cp); });
         if (hr < 0 || !cp) return hr;
-        *cloned = new (std::nothrow) ComTextRange(cp, is_v8_);
-        cp->Release();
-        return *cloned ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_tr_out(cp, is_v8_, cloned);
     }
     HRESULT WINAPI Compare(IUIAutomationTextRange_ *range, BOOL *areSame) override
     {
@@ -123,11 +201,12 @@ public:
         *areSame = FALSE;
         if (!range) return E_INVALIDARG;
         if (!prov_) return UIA_E_NOTSUPPORTED_;
+        UiaSelfPin<ComTextRange> self_pin(this);
         ITextRangeProvider_ *tp = extract_provider(range);
         if (!tp) return E_INVALIDARG;
-        HRESULT hr = prov_->Compare(tp, areSame);
-        tp->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(tp, uia_release_com);
+        return uia_prov_call(this, prov_, 4, [&](auto *p) { return p->Compare(tp, areSame); });
     }
     HRESULT WINAPI CompareEndpoints(int srcEndPoint, IUIAutomationTextRange_ *range, int targetEndPoint, int *compValue) override
     {
@@ -135,123 +214,119 @@ public:
         *compValue = 0;
         if (!range) return E_INVALIDARG;
         if (!prov_) return UIA_E_NOTSUPPORTED_;
+        UiaSelfPin<ComTextRange> self_pin(this);
         ITextRangeProvider_ *tp = extract_provider(range);
         if (!tp) return E_INVALIDARG;
-        HRESULT hr = prov_->CompareEndpoints(srcEndPoint, tp, targetEndPoint, compValue);
-        tp->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(tp, uia_release_com);
+        return uia_prov_call(this, prov_, 5, [&](auto *p) { return p->CompareEndpoints(srcEndPoint, tp, targetEndPoint, compValue); });
     }
     HRESULT WINAPI ExpandToEnclosingUnit(int textUnit) override
     {
-        return prov_ ? prov_->ExpandToEnclosingUnit(textUnit) : UIA_E_NOTSUPPORTED_;
+        return uia_prov_call(this, prov_, 6, [&](auto *p) { return p->ExpandToEnclosingUnit(textUnit); });
     }
     HRESULT WINAPI FindAttribute(int attr, VARIANT val, BOOL backward, IUIAutomationTextRange_ **found) override
     {
         if (!found || !tt_mem_writable(found, sizeof *found)) return E_POINTER;
         *found = nullptr;
-        if (!prov_) return UIA_E_NOTSUPPORTED_;
+        UiaSelfPin<ComTextRange> self_pin(this);
         ITextRangeProvider_ *fp = nullptr;
-        HRESULT hr = prov_->FindAttribute(attr, val, backward, &fp);
+        HRESULT hr = uia_prov_call(this, prov_, 7, [&](auto *p) { return p->FindAttribute(attr, val, backward, &fp); });
         if (hr < 0 || !fp) return hr;
-        *found = new (std::nothrow) ComTextRange(fp, is_v8_);
-        fp->Release();
-        return *found ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_tr_out(fp, is_v8_, found);
     }
     HRESULT WINAPI FindText(BSTR text, BOOL backward, BOOL ignoreCase, IUIAutomationTextRange_ **found) override
     {
         if (!found || !tt_mem_writable(found, sizeof *found)) return E_POINTER;
         *found = nullptr;
-        if (!prov_) return UIA_E_NOTSUPPORTED_;
+        UiaSelfPin<ComTextRange> self_pin(this);
         ITextRangeProvider_ *fp = nullptr;
-        HRESULT hr = prov_->FindText(text, backward, ignoreCase, &fp);
+        HRESULT hr = uia_prov_call(this, prov_, 8, [&](auto *p) { return p->FindText(text, backward, ignoreCase, &fp); });
         if (hr < 0 || !fp) return hr;
-        *found = new (std::nothrow) ComTextRange(fp, is_v8_);
-        fp->Release();
-        return *found ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_tr_out(fp, is_v8_, found);
     }
     HRESULT WINAPI GetAttributeValue(int attr, VARIANT *value) override
     {
         if (!value || !tt_mem_writable(value, sizeof *value)) return E_POINTER;
         tt_VariantInit(value);
-        return prov_ ? prov_->GetAttributeValue(attr, value) : UIA_E_NOTSUPPORTED_;
+        return uia_prov_call(this, prov_, 9, [&](auto *p) { return p->GetAttributeValue(attr, value); });
     }
     HRESULT WINAPI GetBoundingRectangles(SAFEARRAY **boundingRects) override
     {
         if (!boundingRects || !tt_mem_writable(boundingRects, sizeof *boundingRects)) return E_POINTER;
         *boundingRects = nullptr;
-        return prov_ ? prov_->GetBoundingRectangles(boundingRects) : UIA_E_NOTSUPPORTED_;
+        return uia_prov_call(this, prov_, 10, [&](auto *p) { return p->GetBoundingRectangles(boundingRects); });
     }
     HRESULT WINAPI GetEnclosingElement(IUIAutomationElement_ **enclosingElement) override
     {
         if (!enclosingElement || !tt_mem_writable(enclosingElement, sizeof *enclosingElement)) return E_POINTER;
         *enclosingElement = nullptr;
-        if (!prov_) return UIA_E_NOTSUPPORTED_;
+        UiaSelfPin<ComTextRange> self_pin(this);
         IRawElementProviderSimple_ *ep = nullptr;
-        HRESULT hr = prov_->GetEnclosingElement(&ep);
+        HRESULT hr = uia_prov_call(this, prov_, 11, [&](auto *p) { return p->GetEnclosingElement(&ep); });
         if (hr < 0 || !ep) return hr;
-        *enclosingElement = uia_wrap_raw_prov(ep, is_v8_);
-        ep->Release();
-        return *enclosingElement ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_elem_out(ep, is_v8_, enclosingElement);
     }
     HRESULT WINAPI GetText(int maxLength, BSTR *text) override
     {
         if (!text || !tt_mem_writable(text, sizeof *text)) return E_POINTER;
         *text = nullptr;
-        return prov_ ? prov_->GetText(maxLength, text) : UIA_E_NOTSUPPORTED_;
+        return uia_prov_call(this, prov_, 12, [&](auto *p) { return p->GetText(maxLength, text); });
     }
     HRESULT WINAPI Move(int unit, int count, int *moved) override
     {
         if (!moved || !tt_mem_writable(moved, sizeof *moved)) return E_POINTER;
         *moved = 0;
-        return prov_ ? prov_->Move(unit, count, moved) : UIA_E_NOTSUPPORTED_;
+        return uia_prov_call(this, prov_, 13, [&](auto *p) { return p->Move(unit, count, moved); });
     }
     HRESULT WINAPI MoveEndpointByUnit(int endpoint, int unit, int count, int *moved) override
     {
         if (!moved || !tt_mem_writable(moved, sizeof *moved)) return E_POINTER;
         *moved = 0;
-        return prov_ ? prov_->MoveEndpointByUnit(endpoint, unit, count, moved) : UIA_E_NOTSUPPORTED_;
+        return uia_prov_call(this, prov_, 14, [&](auto *p) { return p->MoveEndpointByUnit(endpoint, unit, count, moved); });
     }
     HRESULT WINAPI MoveEndpointByRange(int srcEndPoint, IUIAutomationTextRange_ *range, int targetEndPoint) override
     {
         if (!range) return E_INVALIDARG;
         if (!prov_) return UIA_E_NOTSUPPORTED_;
+        UiaSelfPin<ComTextRange> self_pin(this);
         ITextRangeProvider_ *tp = extract_provider(range);
         if (!tp) return E_INVALIDARG;
-        HRESULT hr = prov_->MoveEndpointByRange(srcEndPoint, tp, targetEndPoint);
-        tp->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(tp, uia_release_com);
+        return uia_prov_call(this, prov_, 15, [&](auto *p) { return p->MoveEndpointByRange(srcEndPoint, tp, targetEndPoint); });
     }
-    HRESULT WINAPI Select() override { return prov_ ? prov_->Select() : UIA_E_NOTSUPPORTED_; }
-    HRESULT WINAPI AddToSelection() override { return prov_ ? prov_->AddToSelection() : UIA_E_NOTSUPPORTED_; }
-    HRESULT WINAPI RemoveFromSelection() override { return prov_ ? prov_->RemoveFromSelection() : UIA_E_NOTSUPPORTED_; }
-    HRESULT WINAPI ScrollIntoView(BOOL alignToTop) override { return prov_ ? prov_->ScrollIntoView(alignToTop) : UIA_E_NOTSUPPORTED_; }
+    HRESULT WINAPI Select() override { return uia_prov_call(this, prov_, 16, [](auto *p) { return p->Select(); }); }
+    HRESULT WINAPI AddToSelection() override { return uia_prov_call(this, prov_, 17, [](auto *p) { return p->AddToSelection(); }); }
+    HRESULT WINAPI RemoveFromSelection() override { return uia_prov_call(this, prov_, 18, [](auto *p) { return p->RemoveFromSelection(); }); }
+    HRESULT WINAPI ScrollIntoView(BOOL alignToTop) override { return uia_prov_call(this, prov_, 19, [&](auto *p) { return p->ScrollIntoView(alignToTop); }); }
     HRESULT WINAPI GetChildren(IUIAutomationElementArray_ **children) override
     {
         if (!children || !tt_mem_writable(children, sizeof *children)) return E_POINTER;
         *children = nullptr;
-        if (!prov_) return UIA_E_NOTSUPPORTED_;
+        UiaSelfPin<ComTextRange> self_pin(this);
         SAFEARRAY *sa = nullptr;
-        HRESULT hr = prov_->GetChildren(&sa);
+        HRESULT hr = uia_prov_call(this, prov_, 20, [&](auto *p) { return p->GetChildren(&sa); });
         if (hr < 0) return hr;
         return uia_prov_sa_to_elem_array(sa, is_v8_, children);
     }
     /* IUIAutomationTextRange2 */
     HRESULT WINAPI ShowContextMenu() override
     {
-        return prov2_ ? prov2_->ShowContextMenu() : UIA_E_NOTSUPPORTED_;
+        return uia_prov_call(this, prov2_, 21, [](auto *p) { return p->ShowContextMenu(); });
     }
 };
 
 static IUIAutomationTextRange_ *make_com_text_range(ITextRangeProvider_ *p, bool is_v8)
 {
-    return p ? new (std::nothrow) ComTextRange(p, is_v8) : nullptr;
+    return p ? ComTextRange::create(p, is_v8) : nullptr;
 }
 
 class ComTextRangeArray final : public tt::Com<ComTextRangeArray, IUIAutomationTextRangeArray_> {
     std::vector<IUIAutomationTextRange_ *> items_;
 public:
     explicit ComTextRangeArray(std::vector<IUIAutomationTextRange_ *> items) : items_(std::move(items)) {}
-    ~ComTextRangeArray() { for (auto *r : items_) if (r) r->Release(); }
+    ~ComTextRangeArray() { for (auto *r : items_) tt::com_release_safe(r); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -269,15 +344,27 @@ public:
         if (!element || !tt_mem_writable(element, sizeof *element)) return E_POINTER;
         *element = nullptr;
         if (index < 0 || (size_t)index >= items_.size()) return E_INVALIDARG;
-        *element = items_[(size_t)index];
-        if (*element) (*element)->AddRef();
+        IUIAutomationTextRange_ *r = items_[(size_t)index];
+        if (r) {
+            UiaSelfPin<ComTextRangeArray> self_pin(this);
+            if (!tt::com_addref_safe(r)) return E_FAIL;
+            if (!uia_poke(element, r)) { tt::com_release_safe(r); return E_POINTER; }
+        }
         return S_OK;
     }
 };
 
 static HRESULT uia_prov_sa_to_tr_array(SAFEARRAY *sa, bool is_v8, IUIAutomationTextRangeArray_ **out)
 {
-    std::vector<IUIAutomationTextRange_ *> ranges;
+    tt::CallRefs refs;
+    if (sa) refs.hold(sa, uia_destroy_sa);
+    auto *ranges = new (std::nothrow) std::vector<IUIAutomationTextRange_ *>();
+    if (!ranges) return E_OUTOFMEMORY;
+    refs.hold(ranges, [](void *p) {
+        auto *v = static_cast<std::vector<IUIAutomationTextRange_ *> *>(p);
+        for (auto *r : *v) tt::com_release_safe(r);
+        delete v;
+    });
     if (sa) {
         VARTYPE vt = VT_EMPTY;
         LONG lb = 0, ub = -1;
@@ -289,37 +376,53 @@ static HRESULT uia_prov_sa_to_tr_array(SAFEARRAY *sa, bool is_v8, IUIAutomationT
                 LONG idx = lb + (LONG)i;
                 IUnknown *unk = nullptr;
                 if (vt == VT_VARIANT) {
-                    VARIANT v = {};
-                    if (sa_get_elem(sa, &idx, &v) == S_OK) {
-                        if ((v.vt == VT_UNKNOWN || v.vt == VT_DISPATCH) && v.punkVal) {
-                            unk = v.punkVal;
-                            unk->AddRef();
+                    auto *v = static_cast<VARIANT *>(tt_heap_alloc(sizeof(VARIANT), true));
+                    if (!v) return E_OUTOFMEMORY;
+                    refs.hold(v, uia_free_var_box);
+                    if (sa_get_elem(sa, &idx, v) == S_OK) {
+                        if ((v->vt == VT_UNKNOWN || v->vt == VT_DISPATCH) && v->punkVal && tt::com_addref_safe(v->punkVal)) {
+                            unk = v->punkVal;
+                            refs.hold(unk, uia_release_com);
                         }
-                        tt_VariantClear(&v);
                     }
+                    refs.undo(v);
                 } else if (vt == VT_UNKNOWN || vt == VT_DISPATCH) {
-                    sa_get_elem(sa, &idx, &unk);
+                    if (sa_get_elem(sa, &idx, &unk) == S_OK && unk)
+                        refs.hold(unk, uia_release_com);
+                    else
+                        unk = nullptr;
                 }
                 if (unk) {
                     ITextRangeProvider_ *trp = nullptr;
-                    if (unk->QueryInterface(IID_ITextRangeProvider_, (void **)&trp) == S_OK && trp) {
-                        if (auto *r = new (std::nothrow) ComTextRange(trp, is_v8)) ranges.push_back(r);
-                        trp->Release();
+                    if (uia_qi_safe(unk, IID_ITextRangeProvider_, (void **)&trp) == S_OK && trp) {
+                        refs.hold(trp, uia_release_com);
+                        if (auto *r = ComTextRange::create(trp, is_v8)) ranges->push_back(r);
+                        refs.undo(trp);
                     }
-                    unk->Release();
+                    refs.undo(unk);
                 }
             }
         }
-        sa_destroy(sa);
+        refs.undo(sa);
     }
-    *out = new (std::nothrow) ComTextRangeArray(std::move(ranges));
-    if (!*out) { for (auto *r : ranges) if (r) r->Release(); return E_OUTOFMEMORY; }
+    IUIAutomationTextRangeArray_ *arr = new (std::nothrow) ComTextRangeArray(std::move(*ranges));
+    if (!arr) return E_OUTOFMEMORY;
+    ranges->clear();
+    if (!uia_poke(out, arr)) { arr->Release(); return E_POINTER; }
     return S_OK;
 }
 
 static HRESULT uia_prov_sa_to_elem_array(SAFEARRAY *sa, bool is_v8, IUIAutomationElementArray_ **out)
 {
-    std::vector<IUIAutomationElement_ *> elems;
+    tt::CallRefs refs;
+    if (sa) refs.hold(sa, uia_destroy_sa);
+    auto *elems = new (std::nothrow) std::vector<IUIAutomationElement_ *>();
+    if (!elems) return E_OUTOFMEMORY;
+    refs.hold(elems, [](void *p) {
+        auto *v = static_cast<std::vector<IUIAutomationElement_ *> *>(p);
+        for (auto *e : *v) tt::com_release_safe(e);
+        delete v;
+    });
     if (sa) {
         VARTYPE vt = VT_EMPTY;
         LONG lb = 0, ub = -1;
@@ -331,35 +434,43 @@ static HRESULT uia_prov_sa_to_elem_array(SAFEARRAY *sa, bool is_v8, IUIAutomatio
                 LONG idx = lb + (LONG)i;
                 IUnknown *unk = nullptr;
                 if (vt == VT_VARIANT) {
-                    VARIANT v = {};
-                    if (sa_get_elem(sa, &idx, &v) == S_OK) {
-                        if ((v.vt == VT_UNKNOWN || v.vt == VT_DISPATCH) && v.punkVal) {
-                            unk = v.punkVal;
-                            unk->AddRef();
+                    auto *v = static_cast<VARIANT *>(tt_heap_alloc(sizeof(VARIANT), true));
+                    if (!v) return E_OUTOFMEMORY;
+                    refs.hold(v, uia_free_var_box);
+                    if (sa_get_elem(sa, &idx, v) == S_OK) {
+                        if ((v->vt == VT_UNKNOWN || v->vt == VT_DISPATCH) && v->punkVal && tt::com_addref_safe(v->punkVal)) {
+                            unk = v->punkVal;
+                            refs.hold(unk, uia_release_com);
                         }
-                        tt_VariantClear(&v);
                     }
+                    refs.undo(v);
                 } else if (vt == VT_UNKNOWN || vt == VT_DISPATCH) {
-                    sa_get_elem(sa, &idx, &unk);
+                    if (sa_get_elem(sa, &idx, &unk) == S_OK && unk)
+                        refs.hold(unk, uia_release_com);
+                    else
+                        unk = nullptr;
                 }
                 if (unk) {
                     IRawElementProviderSimple_ *rp = nullptr;
-                    if (unk->QueryInterface(IID_IRawElementProviderSimple_, (void **)&rp) == S_OK && rp) {
-                        if (IUIAutomationElement_ *el = uia_wrap_raw_prov(rp, is_v8)) elems.push_back(el);
-                        rp->Release();
+                    if (uia_qi_safe(unk, IID_IRawElementProviderSimple_, (void **)&rp) == S_OK && rp) {
+                        refs.hold(rp, uia_release_com);
+                        if (IUIAutomationElement_ *el = uia_wrap_raw_prov(rp, is_v8)) elems->push_back(el);
+                        refs.undo(rp);
                     }
-                    unk->Release();
+                    refs.undo(unk);
                 }
             }
         }
-        sa_destroy(sa);
+        refs.undo(sa);
     }
-    *out = uia_make_elem_array(std::move(elems));
-    if (!*out) { for (auto *e : elems) if (e) e->Release(); return E_OUTOFMEMORY; }
+    IUIAutomationElementArray_ *arr = uia_make_elem_array(std::move(*elems));
+    if (!arr) return E_OUTOFMEMORY;
+    elems->clear();
+    if (!uia_poke(out, arr)) { arr->Release(); return E_POINTER; }
     return S_OK;
 }
 
-/* ---- Client Pattern Wrappers ---- */
+/* ---- Client Pattern Wrappers (ctors adopt already-retained provider refs) ---- */
 
 #define UIA_PAT_PROLOG(out, zero_val) \
     if (!(out) || !tt_mem_writable((out), sizeof *(out))) return E_POINTER; \
@@ -369,47 +480,47 @@ static HRESULT uia_prov_sa_to_elem_array(SAFEARRAY *sa, bool is_v8, IUIAutomatio
 class ComInvokePattern final : public tt::Com<ComInvokePattern, IUIAutomationInvokePattern_> {
     IInvokeProvider_ *prov_;
 public:
-    explicit ComInvokePattern(IInvokeProvider_ *p) : prov_(p) { if (prov_) prov_->AddRef(); }
-    ~ComInvokePattern() { if (prov_) prov_->Release(); }
+    explicit ComInvokePattern(IInvokeProvider_ *p) : prov_(p) {}
+    ~ComInvokePattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         HRESULT hr = qi(iid, out, { &IID_IUIAutomationInvokePattern_ });
         return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
-    HRESULT WINAPI Invoke() override { return prov_ ? prov_->Invoke() : UIA_E_NOTSUPPORTED_; }
+    HRESULT WINAPI Invoke() override { return uia_prov_call(this, prov_, 3, [](auto *p) { return p->Invoke(); }); }
 };
 
 class ComDockPattern final : public tt::Com<ComDockPattern, IUIAutomationDockPattern_> {
     IDockProvider_ *prov_;
 public:
-    explicit ComDockPattern(IDockProvider_ *p) : prov_(p) { if (prov_) prov_->AddRef(); }
-    ~ComDockPattern() { if (prov_) prov_->Release(); }
+    explicit ComDockPattern(IDockProvider_ *p) : prov_(p) {}
+    ~ComDockPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         HRESULT hr = qi(iid, out, { &IID_IUIAutomationDockPattern_ });
         return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
-    HRESULT WINAPI SetDockPosition(int dockPos) override { return prov_ ? prov_->SetDockPosition(dockPos) : UIA_E_NOTSUPPORTED_; }
-    HRESULT WINAPI get_CurrentDockPosition(int *r) override { UIA_PAT_PROLOG(r, 5); return prov_->get_DockPosition(r); }
+    HRESULT WINAPI SetDockPosition(int dockPos) override { return uia_prov_call(this, prov_, 3, [&](auto *p) { return p->SetDockPosition(dockPos); }); }
+    HRESULT WINAPI get_CurrentDockPosition(int *r) override { UIA_PAT_PROLOG(r, 5); return uia_prov_call(this, prov_, 4, [&](auto *p) { return p->get_DockPosition(r); }); }
     HRESULT WINAPI get_CachedDockPosition(int *r) override { return get_CurrentDockPosition(r); }
 };
 
 class ComExpandCollapsePattern final : public tt::Com<ComExpandCollapsePattern, IUIAutomationExpandCollapsePattern_> {
     IExpandCollapseProvider_ *prov_;
 public:
-    explicit ComExpandCollapsePattern(IExpandCollapseProvider_ *p) : prov_(p) { if (prov_) prov_->AddRef(); }
-    ~ComExpandCollapsePattern() { if (prov_) prov_->Release(); }
+    explicit ComExpandCollapsePattern(IExpandCollapseProvider_ *p) : prov_(p) {}
+    ~ComExpandCollapsePattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         HRESULT hr = qi(iid, out, { &IID_IUIAutomationExpandCollapsePattern_ });
         return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
-    HRESULT WINAPI Expand() override { return prov_ ? prov_->Expand() : UIA_E_NOTSUPPORTED_; }
-    HRESULT WINAPI Collapse() override { return prov_ ? prov_->Collapse() : UIA_E_NOTSUPPORTED_; }
-    HRESULT WINAPI get_CurrentExpandCollapseState(int *r) override { UIA_PAT_PROLOG(r, 0); return prov_->get_ExpandCollapseState(r); }
+    HRESULT WINAPI Expand() override { return uia_prov_call(this, prov_, 3, [](auto *p) { return p->Expand(); }); }
+    HRESULT WINAPI Collapse() override { return uia_prov_call(this, prov_, 4, [](auto *p) { return p->Collapse(); }); }
+    HRESULT WINAPI get_CurrentExpandCollapseState(int *r) override { UIA_PAT_PROLOG(r, 0); return uia_prov_call(this, prov_, 5, [&](auto *p) { return p->get_ExpandCollapseState(r); }); }
     HRESULT WINAPI get_CachedExpandCollapseState(int *r) override { return get_CurrentExpandCollapseState(r); }
 };
 
@@ -417,8 +528,8 @@ class ComGridPattern final : public tt::Com<ComGridPattern, IUIAutomationGridPat
     IGridProvider_ *prov_;
     bool is_v8_;
 public:
-    ComGridPattern(IGridProvider_ *p, bool v8) : prov_(p), is_v8_(v8) { if (prov_) prov_->AddRef(); }
-    ~ComGridPattern() { if (prov_) prov_->Release(); }
+    ComGridPattern(IGridProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
+    ~ComGridPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -428,15 +539,14 @@ public:
     HRESULT WINAPI GetItem(int row, int col, IUIAutomationElement_ **el) override
     {
         UIA_PAT_PROLOG(el, nullptr);
+        UiaSelfPin<ComGridPattern> self_pin(this);
         IRawElementProviderSimple_ *rp = nullptr;
-        HRESULT hr = prov_->GetItem(row, col, &rp);
+        HRESULT hr = uia_prov_call(this, prov_, 3, [&](auto *p) { return p->GetItem(row, col, &rp); });
         if (hr < 0 || !rp) return hr;
-        *el = uia_wrap_raw_prov(rp, is_v8_);
-        rp->Release();
-        return *el ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_elem_out(rp, is_v8_, el);
     }
-    HRESULT WINAPI get_CurrentRowCount(int *r) override { UIA_PAT_PROLOG(r, 0); return prov_->get_RowCount(r); }
-    HRESULT WINAPI get_CurrentColumnCount(int *r) override { UIA_PAT_PROLOG(r, 0); return prov_->get_ColumnCount(r); }
+    HRESULT WINAPI get_CurrentRowCount(int *r) override { UIA_PAT_PROLOG(r, 0); return uia_prov_call(this, prov_, 4, [&](auto *p) { return p->get_RowCount(r); }); }
+    HRESULT WINAPI get_CurrentColumnCount(int *r) override { UIA_PAT_PROLOG(r, 0); return uia_prov_call(this, prov_, 5, [&](auto *p) { return p->get_ColumnCount(r); }); }
     HRESULT WINAPI get_CachedRowCount(int *r) override { return get_CurrentRowCount(r); }
     HRESULT WINAPI get_CachedColumnCount(int *r) override { return get_CurrentColumnCount(r); }
 };
@@ -445,8 +555,8 @@ class ComGridItemPattern final : public tt::Com<ComGridItemPattern, IUIAutomatio
     IGridItemProvider_ *prov_;
     bool is_v8_;
 public:
-    ComGridItemPattern(IGridItemProvider_ *p, bool v8) : prov_(p), is_v8_(v8) { if (prov_) prov_->AddRef(); }
-    ~ComGridItemPattern() { if (prov_) prov_->Release(); }
+    ComGridItemPattern(IGridItemProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
+    ~ComGridItemPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -456,17 +566,16 @@ public:
     HRESULT WINAPI get_CurrentContainingGrid(IUIAutomationElement_ **r) override
     {
         UIA_PAT_PROLOG(r, nullptr);
+        UiaSelfPin<ComGridItemPattern> self_pin(this);
         IRawElementProviderSimple_ *rp = nullptr;
-        HRESULT hr = prov_->get_ContainingGrid(&rp);
+        HRESULT hr = uia_prov_call(this, prov_, 7, [&](auto *p) { return p->get_ContainingGrid(&rp); });
         if (hr < 0 || !rp) return hr;
-        *r = uia_wrap_raw_prov(rp, is_v8_);
-        rp->Release();
-        return *r ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_elem_out(rp, is_v8_, r);
     }
-    HRESULT WINAPI get_CurrentRow(int *r) override { UIA_PAT_PROLOG(r, 0); return prov_->get_Row(r); }
-    HRESULT WINAPI get_CurrentColumn(int *r) override { UIA_PAT_PROLOG(r, 0); return prov_->get_Column(r); }
-    HRESULT WINAPI get_CurrentRowSpan(int *r) override { UIA_PAT_PROLOG(r, 1); return prov_->get_RowSpan(r); }
-    HRESULT WINAPI get_CurrentColumnSpan(int *r) override { UIA_PAT_PROLOG(r, 1); return prov_->get_ColumnSpan(r); }
+    HRESULT WINAPI get_CurrentRow(int *r) override { UIA_PAT_PROLOG(r, 0); return uia_prov_call(this, prov_, 3, [&](auto *p) { return p->get_Row(r); }); }
+    HRESULT WINAPI get_CurrentColumn(int *r) override { UIA_PAT_PROLOG(r, 0); return uia_prov_call(this, prov_, 4, [&](auto *p) { return p->get_Column(r); }); }
+    HRESULT WINAPI get_CurrentRowSpan(int *r) override { UIA_PAT_PROLOG(r, 1); return uia_prov_call(this, prov_, 5, [&](auto *p) { return p->get_RowSpan(r); }); }
+    HRESULT WINAPI get_CurrentColumnSpan(int *r) override { UIA_PAT_PROLOG(r, 1); return uia_prov_call(this, prov_, 6, [&](auto *p) { return p->get_ColumnSpan(r); }); }
     HRESULT WINAPI get_CachedContainingGrid(IUIAutomationElement_ **r) override { return get_CurrentContainingGrid(r); }
     HRESULT WINAPI get_CachedRow(int *r) override { return get_CurrentRow(r); }
     HRESULT WINAPI get_CachedColumn(int *r) override { return get_CurrentColumn(r); }
@@ -477,18 +586,18 @@ public:
 class ComMultipleViewPattern final : public tt::Com<ComMultipleViewPattern, IUIAutomationMultipleViewPattern_> {
     IMultipleViewProvider_ *prov_;
 public:
-    explicit ComMultipleViewPattern(IMultipleViewProvider_ *p) : prov_(p) { if (prov_) prov_->AddRef(); }
-    ~ComMultipleViewPattern() { if (prov_) prov_->Release(); }
+    explicit ComMultipleViewPattern(IMultipleViewProvider_ *p) : prov_(p) {}
+    ~ComMultipleViewPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         HRESULT hr = qi(iid, out, { &IID_IUIAutomationMultipleViewPattern_ });
         return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
-    HRESULT WINAPI GetViewName(int view, BSTR *name) override { UIA_PAT_PROLOG(name, nullptr); return prov_->GetViewName(view, name); }
-    HRESULT WINAPI SetCurrentView(int view) override { return prov_ ? prov_->SetCurrentView(view) : UIA_E_NOTSUPPORTED_; }
-    HRESULT WINAPI get_CurrentCurrentView(int *r) override { UIA_PAT_PROLOG(r, 0); return prov_->get_CurrentView(r); }
-    HRESULT WINAPI GetCurrentSupportedViews(SAFEARRAY **r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->GetSupportedViews(r); }
+    HRESULT WINAPI GetViewName(int view, BSTR *name) override { UIA_PAT_PROLOG(name, nullptr); return uia_prov_call(this, prov_, 3, [&](auto *p) { return p->GetViewName(view, name); }); }
+    HRESULT WINAPI SetCurrentView(int view) override { return uia_prov_call(this, prov_, 4, [&](auto *p) { return p->SetCurrentView(view); }); }
+    HRESULT WINAPI get_CurrentCurrentView(int *r) override { UIA_PAT_PROLOG(r, 0); return uia_prov_call(this, prov_, 5, [&](auto *p) { return p->get_CurrentView(r); }); }
+    HRESULT WINAPI GetCurrentSupportedViews(SAFEARRAY **r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 6, [&](auto *p) { return p->GetSupportedViews(r); }); }
     HRESULT WINAPI get_CachedCurrentView(int *r) override { return get_CurrentCurrentView(r); }
     HRESULT WINAPI GetCachedSupportedViews(SAFEARRAY **r) override { return GetCurrentSupportedViews(r); }
 };
@@ -496,35 +605,35 @@ public:
 class ComObjectModelPattern final : public tt::Com<ComObjectModelPattern, IUIAutomationObjectModelPattern_> {
     IObjectModelProvider_ *prov_;
 public:
-    explicit ComObjectModelPattern(IObjectModelProvider_ *p) : prov_(p) { if (prov_) prov_->AddRef(); }
-    ~ComObjectModelPattern() { if (prov_) prov_->Release(); }
+    explicit ComObjectModelPattern(IObjectModelProvider_ *p) : prov_(p) {}
+    ~ComObjectModelPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         HRESULT hr = qi(iid, out, { &IID_IUIAutomationObjectModelPattern_ });
         return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
-    HRESULT WINAPI GetUnderlyingObjectModel(IUnknown **r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->GetUnderlyingObjectModel(r); }
+    HRESULT WINAPI GetUnderlyingObjectModel(IUnknown **r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 3, [&](auto *p) { return p->GetUnderlyingObjectModel(r); }); }
 };
 
 class ComRangeValuePattern final : public tt::Com<ComRangeValuePattern, IUIAutomationRangeValuePattern_> {
     IRangeValueProvider_ *prov_;
 public:
-    explicit ComRangeValuePattern(IRangeValueProvider_ *p) : prov_(p) { if (prov_) prov_->AddRef(); }
-    ~ComRangeValuePattern() { if (prov_) prov_->Release(); }
+    explicit ComRangeValuePattern(IRangeValueProvider_ *p) : prov_(p) {}
+    ~ComRangeValuePattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         HRESULT hr = qi(iid, out, { &IID_IUIAutomationRangeValuePattern_ });
         return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
-    HRESULT WINAPI SetValue(double val) override { return prov_ ? prov_->SetValue(val) : UIA_E_NOTSUPPORTED_; }
-    HRESULT WINAPI get_CurrentValue(double *r) override { UIA_PAT_PROLOG(r, 0.0); return prov_->get_Value(r); }
-    HRESULT WINAPI get_CurrentIsReadOnly(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return prov_->get_IsReadOnly(r); }
-    HRESULT WINAPI get_CurrentMaximum(double *r) override { UIA_PAT_PROLOG(r, 0.0); return prov_->get_Maximum(r); }
-    HRESULT WINAPI get_CurrentMinimum(double *r) override { UIA_PAT_PROLOG(r, 0.0); return prov_->get_Minimum(r); }
-    HRESULT WINAPI get_CurrentLargeChange(double *r) override { UIA_PAT_PROLOG(r, 0.0); return prov_->get_LargeChange(r); }
-    HRESULT WINAPI get_CurrentSmallChange(double *r) override { UIA_PAT_PROLOG(r, 0.0); return prov_->get_SmallChange(r); }
+    HRESULT WINAPI SetValue(double val) override { return uia_prov_call(this, prov_, 3, [&](auto *p) { return p->SetValue(val); }); }
+    HRESULT WINAPI get_CurrentValue(double *r) override { UIA_PAT_PROLOG(r, 0.0); return uia_prov_call(this, prov_, 4, [&](auto *p) { return p->get_Value(r); }); }
+    HRESULT WINAPI get_CurrentIsReadOnly(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return uia_prov_call(this, prov_, 5, [&](auto *p) { return p->get_IsReadOnly(r); }); }
+    HRESULT WINAPI get_CurrentMaximum(double *r) override { UIA_PAT_PROLOG(r, 0.0); return uia_prov_call(this, prov_, 6, [&](auto *p) { return p->get_Maximum(r); }); }
+    HRESULT WINAPI get_CurrentMinimum(double *r) override { UIA_PAT_PROLOG(r, 0.0); return uia_prov_call(this, prov_, 7, [&](auto *p) { return p->get_Minimum(r); }); }
+    HRESULT WINAPI get_CurrentLargeChange(double *r) override { UIA_PAT_PROLOG(r, 0.0); return uia_prov_call(this, prov_, 8, [&](auto *p) { return p->get_LargeChange(r); }); }
+    HRESULT WINAPI get_CurrentSmallChange(double *r) override { UIA_PAT_PROLOG(r, 0.0); return uia_prov_call(this, prov_, 9, [&](auto *p) { return p->get_SmallChange(r); }); }
     HRESULT WINAPI get_CachedValue(double *r) override { return get_CurrentValue(r); }
     HRESULT WINAPI get_CachedIsReadOnly(BOOL *r) override { return get_CurrentIsReadOnly(r); }
     HRESULT WINAPI get_CachedMaximum(double *r) override { return get_CurrentMaximum(r); }
@@ -536,22 +645,22 @@ public:
 class ComScrollPattern final : public tt::Com<ComScrollPattern, IUIAutomationScrollPattern_> {
     IScrollProvider_ *prov_;
 public:
-    explicit ComScrollPattern(IScrollProvider_ *p) : prov_(p) { if (prov_) prov_->AddRef(); }
-    ~ComScrollPattern() { if (prov_) prov_->Release(); }
+    explicit ComScrollPattern(IScrollProvider_ *p) : prov_(p) {}
+    ~ComScrollPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         HRESULT hr = qi(iid, out, { &IID_IUIAutomationScrollPattern_ });
         return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
-    HRESULT WINAPI Scroll(int h, int v) override { return prov_ ? prov_->Scroll(h, v) : UIA_E_NOTSUPPORTED_; }
-    HRESULT WINAPI SetScrollPercent(double h, double v) override { return prov_ ? prov_->SetScrollPercent(h, v) : UIA_E_NOTSUPPORTED_; }
-    HRESULT WINAPI get_CurrentHorizontalScrollPercent(double *r) override { UIA_PAT_PROLOG(r, -1.0); return prov_->get_HorizontalScrollPercent(r); }
-    HRESULT WINAPI get_CurrentVerticalScrollPercent(double *r) override { UIA_PAT_PROLOG(r, -1.0); return prov_->get_VerticalScrollPercent(r); }
-    HRESULT WINAPI get_CurrentHorizontalViewSize(double *r) override { UIA_PAT_PROLOG(r, 100.0); return prov_->get_HorizontalViewSize(r); }
-    HRESULT WINAPI get_CurrentVerticalViewSize(double *r) override { UIA_PAT_PROLOG(r, 100.0); return prov_->get_VerticalViewSize(r); }
-    HRESULT WINAPI get_CurrentHorizontallyScrollable(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return prov_->get_HorizontallyScrollable(r); }
-    HRESULT WINAPI get_CurrentVerticallyScrollable(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return prov_->get_VerticallyScrollable(r); }
+    HRESULT WINAPI Scroll(int h, int v) override { return uia_prov_call(this, prov_, 3, [&](auto *p) { return p->Scroll(h, v); }); }
+    HRESULT WINAPI SetScrollPercent(double h, double v) override { return uia_prov_call(this, prov_, 4, [&](auto *p) { return p->SetScrollPercent(h, v); }); }
+    HRESULT WINAPI get_CurrentHorizontalScrollPercent(double *r) override { UIA_PAT_PROLOG(r, -1.0); return uia_prov_call(this, prov_, 5, [&](auto *p) { return p->get_HorizontalScrollPercent(r); }); }
+    HRESULT WINAPI get_CurrentVerticalScrollPercent(double *r) override { UIA_PAT_PROLOG(r, -1.0); return uia_prov_call(this, prov_, 6, [&](auto *p) { return p->get_VerticalScrollPercent(r); }); }
+    HRESULT WINAPI get_CurrentHorizontalViewSize(double *r) override { UIA_PAT_PROLOG(r, 100.0); return uia_prov_call(this, prov_, 7, [&](auto *p) { return p->get_HorizontalViewSize(r); }); }
+    HRESULT WINAPI get_CurrentVerticalViewSize(double *r) override { UIA_PAT_PROLOG(r, 100.0); return uia_prov_call(this, prov_, 8, [&](auto *p) { return p->get_VerticalViewSize(r); }); }
+    HRESULT WINAPI get_CurrentHorizontallyScrollable(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return uia_prov_call(this, prov_, 9, [&](auto *p) { return p->get_HorizontallyScrollable(r); }); }
+    HRESULT WINAPI get_CurrentVerticallyScrollable(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return uia_prov_call(this, prov_, 10, [&](auto *p) { return p->get_VerticallyScrollable(r); }); }
     HRESULT WINAPI get_CachedHorizontalScrollPercent(double *r) override { return get_CurrentHorizontalScrollPercent(r); }
     HRESULT WINAPI get_CachedVerticalScrollPercent(double *r) override { return get_CurrentVerticalScrollPercent(r); }
     HRESULT WINAPI get_CachedHorizontalViewSize(double *r) override { return get_CurrentHorizontalViewSize(r); }
@@ -563,23 +672,23 @@ public:
 class ComScrollItemPattern final : public tt::Com<ComScrollItemPattern, IUIAutomationScrollItemPattern_> {
     IScrollItemProvider_ *prov_;
 public:
-    explicit ComScrollItemPattern(IScrollItemProvider_ *p) : prov_(p) { if (prov_) prov_->AddRef(); }
-    ~ComScrollItemPattern() { if (prov_) prov_->Release(); }
+    explicit ComScrollItemPattern(IScrollItemProvider_ *p) : prov_(p) {}
+    ~ComScrollItemPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         HRESULT hr = qi(iid, out, { &IID_IUIAutomationScrollItemPattern_ });
         return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
-    HRESULT WINAPI ScrollIntoView() override { return prov_ ? prov_->ScrollIntoView() : UIA_E_NOTSUPPORTED_; }
+    HRESULT WINAPI ScrollIntoView() override { return uia_prov_call(this, prov_, 3, [](auto *p) { return p->ScrollIntoView(); }); }
 };
 
 class ComSelectionPattern final : public tt::Com<ComSelectionPattern, IUIAutomationSelectionPattern_> {
     ISelectionProvider_ *prov_;
     bool is_v8_;
 public:
-    ComSelectionPattern(ISelectionProvider_ *p, bool v8) : prov_(p), is_v8_(v8) { if (prov_) prov_->AddRef(); }
-    ~ComSelectionPattern() { if (prov_) prov_->Release(); }
+    ComSelectionPattern(ISelectionProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
+    ~ComSelectionPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -589,13 +698,14 @@ public:
     HRESULT WINAPI GetCurrentSelection(IUIAutomationElementArray_ **r) override
     {
         UIA_PAT_PROLOG(r, nullptr);
+        UiaSelfPin<ComSelectionPattern> self_pin(this);
         SAFEARRAY *sa = nullptr;
-        HRESULT hr = prov_->GetSelection(&sa);
+        HRESULT hr = uia_prov_call(this, prov_, 3, [&](auto *p) { return p->GetSelection(&sa); });
         if (hr < 0) return hr;
         return uia_prov_sa_to_elem_array(sa, is_v8_, r);
     }
-    HRESULT WINAPI get_CurrentCanSelectMultiple(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return prov_->get_CanSelectMultiple(r); }
-    HRESULT WINAPI get_CurrentIsSelectionRequired(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return prov_->get_IsSelectionRequired(r); }
+    HRESULT WINAPI get_CurrentCanSelectMultiple(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return uia_prov_call(this, prov_, 4, [&](auto *p) { return p->get_CanSelectMultiple(r); }); }
+    HRESULT WINAPI get_CurrentIsSelectionRequired(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return uia_prov_call(this, prov_, 5, [&](auto *p) { return p->get_IsSelectionRequired(r); }); }
     HRESULT WINAPI GetCachedSelection(IUIAutomationElementArray_ **r) override { return GetCurrentSelection(r); }
     HRESULT WINAPI get_CachedCanSelectMultiple(BOOL *r) override { return get_CurrentCanSelectMultiple(r); }
     HRESULT WINAPI get_CachedIsSelectionRequired(BOOL *r) override { return get_CurrentIsSelectionRequired(r); }
@@ -605,27 +715,26 @@ class ComSelectionItemPattern final : public tt::Com<ComSelectionItemPattern, IU
     ISelectionItemProvider_ *prov_;
     bool is_v8_;
 public:
-    ComSelectionItemPattern(ISelectionItemProvider_ *p, bool v8) : prov_(p), is_v8_(v8) { if (prov_) prov_->AddRef(); }
-    ~ComSelectionItemPattern() { if (prov_) prov_->Release(); }
+    ComSelectionItemPattern(ISelectionItemProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
+    ~ComSelectionItemPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         HRESULT hr = qi(iid, out, { &IID_IUIAutomationSelectionItemPattern_ });
         return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
-    HRESULT WINAPI Select() override { return prov_ ? prov_->Select() : UIA_E_NOTSUPPORTED_; }
-    HRESULT WINAPI AddToSelection() override { return prov_ ? prov_->AddToSelection() : UIA_E_NOTSUPPORTED_; }
-    HRESULT WINAPI RemoveFromSelection() override { return prov_ ? prov_->RemoveFromSelection() : UIA_E_NOTSUPPORTED_; }
-    HRESULT WINAPI get_CurrentIsSelected(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return prov_->get_IsSelected(r); }
+    HRESULT WINAPI Select() override { return uia_prov_call(this, prov_, 3, [](auto *p) { return p->Select(); }); }
+    HRESULT WINAPI AddToSelection() override { return uia_prov_call(this, prov_, 4, [](auto *p) { return p->AddToSelection(); }); }
+    HRESULT WINAPI RemoveFromSelection() override { return uia_prov_call(this, prov_, 5, [](auto *p) { return p->RemoveFromSelection(); }); }
+    HRESULT WINAPI get_CurrentIsSelected(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return uia_prov_call(this, prov_, 6, [&](auto *p) { return p->get_IsSelected(r); }); }
     HRESULT WINAPI get_CurrentSelectionContainer(IUIAutomationElement_ **r) override
     {
         UIA_PAT_PROLOG(r, nullptr);
+        UiaSelfPin<ComSelectionItemPattern> self_pin(this);
         IRawElementProviderSimple_ *rp = nullptr;
-        HRESULT hr = prov_->get_SelectionContainer(&rp);
+        HRESULT hr = uia_prov_call(this, prov_, 7, [&](auto *p) { return p->get_SelectionContainer(&rp); });
         if (hr < 0 || !rp) return hr;
-        *r = uia_wrap_raw_prov(rp, is_v8_);
-        rp->Release();
-        return *r ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_elem_out(rp, is_v8_, r);
     }
     HRESULT WINAPI get_CachedIsSelected(BOOL *r) override { return get_CurrentIsSelected(r); }
     HRESULT WINAPI get_CachedSelectionContainer(IUIAutomationElement_ **r) override { return get_CurrentSelectionContainer(r); }
@@ -634,24 +743,24 @@ public:
 class ComSynchronizedInputPattern final : public tt::Com<ComSynchronizedInputPattern, IUIAutomationSynchronizedInputPattern_> {
     ISynchronizedInputProvider_ *prov_;
 public:
-    explicit ComSynchronizedInputPattern(ISynchronizedInputProvider_ *p) : prov_(p) { if (prov_) prov_->AddRef(); }
-    ~ComSynchronizedInputPattern() { if (prov_) prov_->Release(); }
+    explicit ComSynchronizedInputPattern(ISynchronizedInputProvider_ *p) : prov_(p) {}
+    ~ComSynchronizedInputPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         HRESULT hr = qi(iid, out, { &IID_IUIAutomationSynchronizedInputPattern_ });
         return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
-    HRESULT WINAPI StartListening(int inputType) override { return prov_ ? prov_->StartListening(inputType) : UIA_E_NOTSUPPORTED_; }
-    HRESULT WINAPI Cancel() override { return prov_ ? prov_->Cancel() : UIA_E_NOTSUPPORTED_; }
+    HRESULT WINAPI StartListening(int inputType) override { return uia_prov_call(this, prov_, 3, [&](auto *p) { return p->StartListening(inputType); }); }
+    HRESULT WINAPI Cancel() override { return uia_prov_call(this, prov_, 4, [](auto *p) { return p->Cancel(); }); }
 };
 
 class ComTablePattern final : public tt::Com<ComTablePattern, IUIAutomationTablePattern_> {
     ITableProvider_ *prov_;
     bool is_v8_;
 public:
-    ComTablePattern(ITableProvider_ *p, bool v8) : prov_(p), is_v8_(v8) { if (prov_) prov_->AddRef(); }
-    ~ComTablePattern() { if (prov_) prov_->Release(); }
+    ComTablePattern(ITableProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
+    ~ComTablePattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -661,20 +770,22 @@ public:
     HRESULT WINAPI GetCurrentRowHeaders(IUIAutomationElementArray_ **r) override
     {
         UIA_PAT_PROLOG(r, nullptr);
+        UiaSelfPin<ComTablePattern> self_pin(this);
         SAFEARRAY *sa = nullptr;
-        HRESULT hr = prov_->GetRowHeaders(&sa);
+        HRESULT hr = uia_prov_call(this, prov_, 3, [&](auto *p) { return p->GetRowHeaders(&sa); });
         if (hr < 0) return hr;
         return uia_prov_sa_to_elem_array(sa, is_v8_, r);
     }
     HRESULT WINAPI GetCurrentColumnHeaders(IUIAutomationElementArray_ **r) override
     {
         UIA_PAT_PROLOG(r, nullptr);
+        UiaSelfPin<ComTablePattern> self_pin(this);
         SAFEARRAY *sa = nullptr;
-        HRESULT hr = prov_->GetColumnHeaders(&sa);
+        HRESULT hr = uia_prov_call(this, prov_, 4, [&](auto *p) { return p->GetColumnHeaders(&sa); });
         if (hr < 0) return hr;
         return uia_prov_sa_to_elem_array(sa, is_v8_, r);
     }
-    HRESULT WINAPI get_CurrentRowOrColumnMajor(int *r) override { UIA_PAT_PROLOG(r, 2); return prov_->get_RowOrColumnMajor(r); }
+    HRESULT WINAPI get_CurrentRowOrColumnMajor(int *r) override { UIA_PAT_PROLOG(r, 2); return uia_prov_call(this, prov_, 5, [&](auto *p) { return p->get_RowOrColumnMajor(r); }); }
     HRESULT WINAPI GetCachedRowHeaders(IUIAutomationElementArray_ **r) override { return GetCurrentRowHeaders(r); }
     HRESULT WINAPI GetCachedColumnHeaders(IUIAutomationElementArray_ **r) override { return GetCurrentColumnHeaders(r); }
     HRESULT WINAPI get_CachedRowOrColumnMajor(int *r) override { return get_CurrentRowOrColumnMajor(r); }
@@ -684,8 +795,8 @@ class ComTableItemPattern final : public tt::Com<ComTableItemPattern, IUIAutomat
     ITableItemProvider_ *prov_;
     bool is_v8_;
 public:
-    ComTableItemPattern(ITableItemProvider_ *p, bool v8) : prov_(p), is_v8_(v8) { if (prov_) prov_->AddRef(); }
-    ~ComTableItemPattern() { if (prov_) prov_->Release(); }
+    ComTableItemPattern(ITableItemProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
+    ~ComTableItemPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -695,16 +806,18 @@ public:
     HRESULT WINAPI GetCurrentRowHeaderItems(IUIAutomationElementArray_ **r) override
     {
         UIA_PAT_PROLOG(r, nullptr);
+        UiaSelfPin<ComTableItemPattern> self_pin(this);
         SAFEARRAY *sa = nullptr;
-        HRESULT hr = prov_->GetRowHeaderItems(&sa);
+        HRESULT hr = uia_prov_call(this, prov_, 3, [&](auto *p) { return p->GetRowHeaderItems(&sa); });
         if (hr < 0) return hr;
         return uia_prov_sa_to_elem_array(sa, is_v8_, r);
     }
     HRESULT WINAPI GetCurrentColumnHeaderItems(IUIAutomationElementArray_ **r) override
     {
         UIA_PAT_PROLOG(r, nullptr);
+        UiaSelfPin<ComTableItemPattern> self_pin(this);
         SAFEARRAY *sa = nullptr;
-        HRESULT hr = prov_->GetColumnHeaderItems(&sa);
+        HRESULT hr = uia_prov_call(this, prov_, 4, [&](auto *p) { return p->GetColumnHeaderItems(&sa); });
         if (hr < 0) return hr;
         return uia_prov_sa_to_elem_array(sa, is_v8_, r);
     }
@@ -715,16 +828,16 @@ public:
 class ComTogglePattern final : public tt::Com<ComTogglePattern, IUIAutomationTogglePattern_> {
     IToggleProvider_ *prov_;
 public:
-    explicit ComTogglePattern(IToggleProvider_ *p) : prov_(p) { if (prov_) prov_->AddRef(); }
-    ~ComTogglePattern() { if (prov_) prov_->Release(); }
+    explicit ComTogglePattern(IToggleProvider_ *p) : prov_(p) {}
+    ~ComTogglePattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         HRESULT hr = qi(iid, out, { &IID_IUIAutomationTogglePattern_ });
         return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
-    HRESULT WINAPI Toggle() override { return prov_ ? prov_->Toggle() : UIA_E_NOTSUPPORTED_; }
-    HRESULT WINAPI get_CurrentToggleState(int *r) override { UIA_PAT_PROLOG(r, 0); return prov_->get_ToggleState(r); }
+    HRESULT WINAPI Toggle() override { return uia_prov_call(this, prov_, 3, [](auto *p) { return p->Toggle(); }); }
+    HRESULT WINAPI get_CurrentToggleState(int *r) override { UIA_PAT_PROLOG(r, 0); return uia_prov_call(this, prov_, 4, [&](auto *p) { return p->get_ToggleState(r); }); }
     HRESULT WINAPI get_CachedToggleState(int *r) override { return get_CurrentToggleState(r); }
 };
 
@@ -734,15 +847,8 @@ class ComTransformPattern final : public tt::Com<ComTransformPattern, IUIAutomat
     bool expose_v2_ = false;
 public:
     ComTransformPattern(ITransformProvider_ *p, ITransformProvider2_ *p2, bool v2)
-        : prov_(p), prov2_(p2), expose_v2_(v2 || p2 != nullptr)
-    {
-        if (prov_) prov_->AddRef();
-        if (prov2_) prov2_->AddRef();
-        if (!prov_ && prov2_) { prov_ = prov2_; prov_->AddRef(); }
-        if (!prov2_ && prov_) prov_->QueryInterface(IID_ITransformProvider2_, (void **)&prov2_);
-        if (prov2_) expose_v2_ = true;
-    }
-    ~ComTransformPattern() { if (prov2_) prov2_->Release(); if (prov_) prov_->Release(); }
+        : prov_(p), prov2_(p2), expose_v2_(v2 || p2 != nullptr) {}
+    ~ComTransformPattern() { tt::com_release_safe(prov2_); tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -751,44 +857,44 @@ public:
             : qi(iid, out, { &IID_IUIAutomationTransformPattern_ });
         return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
-    HRESULT WINAPI Move(double x, double y) override { return prov_ ? prov_->Move(x, y) : UIA_E_NOTSUPPORTED_; }
-    HRESULT WINAPI Resize(double w, double h) override { return prov_ ? prov_->Resize(w, h) : UIA_E_NOTSUPPORTED_; }
-    HRESULT WINAPI Rotate(double deg) override { return prov_ ? prov_->Rotate(deg) : UIA_E_NOTSUPPORTED_; }
-    HRESULT WINAPI get_CurrentCanMove(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return prov_->get_CanMove(r); }
-    HRESULT WINAPI get_CurrentCanResize(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return prov_->get_CanResize(r); }
-    HRESULT WINAPI get_CurrentCanRotate(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return prov_->get_CanRotate(r); }
+    HRESULT WINAPI Move(double x, double y) override { return uia_prov_call(this, prov_, 3, [&](auto *p) { return p->Move(x, y); }); }
+    HRESULT WINAPI Resize(double w, double h) override { return uia_prov_call(this, prov_, 4, [&](auto *p) { return p->Resize(w, h); }); }
+    HRESULT WINAPI Rotate(double deg) override { return uia_prov_call(this, prov_, 5, [&](auto *p) { return p->Rotate(deg); }); }
+    HRESULT WINAPI get_CurrentCanMove(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return uia_prov_call(this, prov_, 6, [&](auto *p) { return p->get_CanMove(r); }); }
+    HRESULT WINAPI get_CurrentCanResize(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return uia_prov_call(this, prov_, 7, [&](auto *p) { return p->get_CanResize(r); }); }
+    HRESULT WINAPI get_CurrentCanRotate(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return uia_prov_call(this, prov_, 8, [&](auto *p) { return p->get_CanRotate(r); }); }
     HRESULT WINAPI get_CachedCanMove(BOOL *r) override { return get_CurrentCanMove(r); }
     HRESULT WINAPI get_CachedCanResize(BOOL *r) override { return get_CurrentCanResize(r); }
     HRESULT WINAPI get_CachedCanRotate(BOOL *r) override { return get_CurrentCanRotate(r); }
     /* IUIAutomationTransformPattern2 */
-    HRESULT WINAPI Zoom(double z) override { return prov2_ ? prov2_->Zoom(z) : UIA_E_NOTSUPPORTED_; }
-    HRESULT WINAPI ZoomByUnit(int u) override { return prov2_ ? prov2_->ZoomByUnit(u) : UIA_E_NOTSUPPORTED_; }
+    HRESULT WINAPI Zoom(double z) override { return uia_prov_call(this, prov2_, 9, [&](auto *p) { return p->Zoom(z); }); }
+    HRESULT WINAPI ZoomByUnit(int u) override { return uia_prov_call(this, prov2_, 14, [&](auto *p) { return p->ZoomByUnit(u); }); }
     HRESULT WINAPI get_CurrentCanZoom(BOOL *r) override
     {
         if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
         *r = FALSE;
-        return prov2_ ? prov2_->get_CanZoom(r) : UIA_E_NOTSUPPORTED_;
+        return uia_prov_call(this, prov2_, 10, [&](auto *p) { return p->get_CanZoom(r); });
     }
     HRESULT WINAPI get_CachedCanZoom(BOOL *r) override { return get_CurrentCanZoom(r); }
     HRESULT WINAPI get_CurrentZoomLevel(double *r) override
     {
         if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
         *r = 1.0;
-        return prov2_ ? prov2_->get_ZoomLevel(r) : UIA_E_NOTSUPPORTED_;
+        return uia_prov_call(this, prov2_, 11, [&](auto *p) { return p->get_ZoomLevel(r); });
     }
     HRESULT WINAPI get_CachedZoomLevel(double *r) override { return get_CurrentZoomLevel(r); }
     HRESULT WINAPI get_CurrentZoomMinimum(double *r) override
     {
         if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
         *r = 1.0;
-        return prov2_ ? prov2_->get_ZoomMinimum(r) : UIA_E_NOTSUPPORTED_;
+        return uia_prov_call(this, prov2_, 12, [&](auto *p) { return p->get_ZoomMinimum(r); });
     }
     HRESULT WINAPI get_CachedZoomMinimum(double *r) override { return get_CurrentZoomMinimum(r); }
     HRESULT WINAPI get_CurrentZoomMaximum(double *r) override
     {
         if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
         *r = 1.0;
-        return prov2_ ? prov2_->get_ZoomMaximum(r) : UIA_E_NOTSUPPORTED_;
+        return uia_prov_call(this, prov2_, 13, [&](auto *p) { return p->get_ZoomMaximum(r); });
     }
     HRESULT WINAPI get_CachedZoomMaximum(double *r) override { return get_CurrentZoomMaximum(r); }
 };
@@ -796,8 +902,8 @@ public:
 class ComValuePattern final : public tt::Com<ComValuePattern, IUIAutomationValuePattern_> {
     IValueProvider_ *prov_;
 public:
-    explicit ComValuePattern(IValueProvider_ *p) : prov_(p) { if (prov_) prov_->AddRef(); }
-    ~ComValuePattern() { if (prov_) prov_->Release(); }
+    explicit ComValuePattern(IValueProvider_ *p) : prov_(p) {}
+    ~ComValuePattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -807,10 +913,10 @@ public:
     HRESULT WINAPI SetValue(BSTR val) override
     {
         if (val && !tt_mem_readable(val, sizeof(WCHAR))) return E_INVALIDARG;
-        return prov_ ? prov_->SetValue(val) : UIA_E_NOTSUPPORTED_;
+        return uia_prov_call(this, prov_, 3, [&](auto *p) { return p->SetValue(val); });
     }
-    HRESULT WINAPI get_CurrentValue(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->get_Value(r); }
-    HRESULT WINAPI get_CurrentIsReadOnly(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return prov_->get_IsReadOnly(r); }
+    HRESULT WINAPI get_CurrentValue(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 4, [&](auto *p) { return p->get_Value(r); }); }
+    HRESULT WINAPI get_CurrentIsReadOnly(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return uia_prov_call(this, prov_, 5, [&](auto *p) { return p->get_IsReadOnly(r); }); }
     HRESULT WINAPI get_CachedValue(BSTR *r) override { return get_CurrentValue(r); }
     HRESULT WINAPI get_CachedIsReadOnly(BOOL *r) override { return get_CurrentIsReadOnly(r); }
 };
@@ -818,23 +924,23 @@ public:
 class ComWindowPattern final : public tt::Com<ComWindowPattern, IUIAutomationWindowPattern_> {
     IWindowProvider_ *prov_;
 public:
-    explicit ComWindowPattern(IWindowProvider_ *p) : prov_(p) { if (prov_) prov_->AddRef(); }
-    ~ComWindowPattern() { if (prov_) prov_->Release(); }
+    explicit ComWindowPattern(IWindowProvider_ *p) : prov_(p) {}
+    ~ComWindowPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         HRESULT hr = qi(iid, out, { &IID_IUIAutomationWindowPattern_ });
         return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
-    HRESULT WINAPI Close() override { return prov_ ? prov_->Close() : UIA_E_NOTSUPPORTED_; }
-    HRESULT WINAPI WaitForInputIdle(int ms, BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return prov_->WaitForInputIdle(ms, r); }
-    HRESULT WINAPI SetWindowVisualState(int st) override { return prov_ ? prov_->SetVisualState(st) : UIA_E_NOTSUPPORTED_; }
-    HRESULT WINAPI get_CurrentCanMaximize(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return prov_->get_CanMaximize(r); }
-    HRESULT WINAPI get_CurrentCanMinimize(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return prov_->get_CanMinimize(r); }
-    HRESULT WINAPI get_CurrentIsModal(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return prov_->get_IsModal(r); }
-    HRESULT WINAPI get_CurrentIsTopmost(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return prov_->get_IsTopmost(r); }
-    HRESULT WINAPI get_CurrentWindowVisualState(int *r) override { UIA_PAT_PROLOG(r, 0); return prov_->get_WindowVisualState(r); }
-    HRESULT WINAPI get_CurrentWindowInteractionState(int *r) override { UIA_PAT_PROLOG(r, 0); return prov_->get_WindowInteractionState(r); }
+    HRESULT WINAPI Close() override { return uia_prov_call(this, prov_, 4, [](auto *p) { return p->Close(); }); }
+    HRESULT WINAPI WaitForInputIdle(int ms, BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return uia_prov_call(this, prov_, 5, [&](auto *p) { return p->WaitForInputIdle(ms, r); }); }
+    HRESULT WINAPI SetWindowVisualState(int st) override { return uia_prov_call(this, prov_, 3, [&](auto *p) { return p->SetVisualState(st); }); }
+    HRESULT WINAPI get_CurrentCanMaximize(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return uia_prov_call(this, prov_, 6, [&](auto *p) { return p->get_CanMaximize(r); }); }
+    HRESULT WINAPI get_CurrentCanMinimize(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return uia_prov_call(this, prov_, 7, [&](auto *p) { return p->get_CanMinimize(r); }); }
+    HRESULT WINAPI get_CurrentIsModal(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return uia_prov_call(this, prov_, 8, [&](auto *p) { return p->get_IsModal(r); }); }
+    HRESULT WINAPI get_CurrentIsTopmost(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return uia_prov_call(this, prov_, 11, [&](auto *p) { return p->get_IsTopmost(r); }); }
+    HRESULT WINAPI get_CurrentWindowVisualState(int *r) override { UIA_PAT_PROLOG(r, 0); return uia_prov_call(this, prov_, 9, [&](auto *p) { return p->get_WindowVisualState(r); }); }
+    HRESULT WINAPI get_CurrentWindowInteractionState(int *r) override { UIA_PAT_PROLOG(r, 0); return uia_prov_call(this, prov_, 10, [&](auto *p) { return p->get_WindowInteractionState(r); }); }
     HRESULT WINAPI get_CachedCanMaximize(BOOL *r) override { return get_CurrentCanMaximize(r); }
     HRESULT WINAPI get_CachedCanMinimize(BOOL *r) override { return get_CurrentCanMinimize(r); }
     HRESULT WINAPI get_CachedIsModal(BOOL *r) override { return get_CurrentIsModal(r); }
@@ -850,15 +956,8 @@ class ComTextPattern final : public tt::Com<ComTextPattern, IUIAutomationTextPat
     bool is_v8_ = false;
 public:
     ComTextPattern(ITextProvider_ *p, ITextProvider2_ *p2, bool v2, bool is_v8)
-        : prov_(p), prov2_(p2), expose_v2_(v2 || p2 != nullptr), is_v8_(is_v8)
-    {
-        if (prov_) prov_->AddRef();
-        if (prov2_) prov2_->AddRef();
-        if (!prov_ && prov2_) { prov_ = prov2_; prov_->AddRef(); }
-        if (!prov2_ && prov_) prov_->QueryInterface(IID_ITextProvider2_, (void **)&prov2_);
-        if (prov2_) expose_v2_ = true;
-    }
-    ~ComTextPattern() { if (prov2_) prov2_->Release(); if (prov_) prov_->Release(); }
+        : prov_(p), prov2_(p2), expose_v2_(v2 || p2 != nullptr), is_v8_(is_v8) {}
+    ~ComTextPattern() { tt::com_release_safe(prov2_); tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -870,57 +969,58 @@ public:
     HRESULT WINAPI RangeFromPoint(POINT pt, IUIAutomationTextRange_ **range) override
     {
         UIA_PAT_PROLOG(range, nullptr);
+        UiaSelfPin<ComTextPattern> self_pin(this);
         ITextRangeProvider_ *trp = nullptr;
         UiaPoint_ up = { (double)pt.x, (double)pt.y };
-        HRESULT hr = prov_->RangeFromPoint(up, &trp);
+        HRESULT hr = uia_prov_call(this, prov_, 6, [&](auto *p) { return p->RangeFromPoint(up, &trp); });
         if (hr < 0 || !trp) return hr;
-        *range = new (std::nothrow) ComTextRange(trp, is_v8_);
-        trp->Release();
-        return *range ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_tr_out(trp, is_v8_, range);
     }
     HRESULT WINAPI RangeFromChild(IUIAutomationElement_ *child, IUIAutomationTextRange_ **range) override
     {
         UIA_PAT_PROLOG(range, nullptr);
+        UiaSelfPin<ComTextPattern> self_pin(this);
         IRawElementProviderSimple_ *cp = child ? uia_extract_raw_prov(child) : nullptr;
         if (child && !cp) return E_INVALIDARG;
+        tt::CallRefs refs;
+        if (cp) refs.hold(cp, uia_release_com);
         ITextRangeProvider_ *trp = nullptr;
-        HRESULT hr = prov_->RangeFromChild(cp, &trp);
-        if (cp) cp->Release();
+        HRESULT hr = uia_prov_call(this, prov_, 5, [&](auto *p) { return p->RangeFromChild(cp, &trp); });
+        if (cp) refs.undo(cp);
         if (hr < 0 || !trp) return hr;
-        *range = new (std::nothrow) ComTextRange(trp, is_v8_);
-        trp->Release();
-        return *range ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_tr_out(trp, is_v8_, range);
     }
     HRESULT WINAPI GetSelection(IUIAutomationTextRangeArray_ **ranges) override
     {
         UIA_PAT_PROLOG(ranges, nullptr);
+        UiaSelfPin<ComTextPattern> self_pin(this);
         SAFEARRAY *sa = nullptr;
-        HRESULT hr = prov_->GetSelection(&sa);
+        HRESULT hr = uia_prov_call(this, prov_, 3, [&](auto *p) { return p->GetSelection(&sa); });
         if (hr < 0) return hr;
         return uia_prov_sa_to_tr_array(sa, is_v8_, ranges);
     }
     HRESULT WINAPI GetVisibleRanges(IUIAutomationTextRangeArray_ **ranges) override
     {
         UIA_PAT_PROLOG(ranges, nullptr);
+        UiaSelfPin<ComTextPattern> self_pin(this);
         SAFEARRAY *sa = nullptr;
-        HRESULT hr = prov_->GetVisibleRanges(&sa);
+        HRESULT hr = uia_prov_call(this, prov_, 4, [&](auto *p) { return p->GetVisibleRanges(&sa); });
         if (hr < 0) return hr;
         return uia_prov_sa_to_tr_array(sa, is_v8_, ranges);
     }
     HRESULT WINAPI get_DocumentRange(IUIAutomationTextRange_ **range) override
     {
         UIA_PAT_PROLOG(range, nullptr);
+        UiaSelfPin<ComTextPattern> self_pin(this);
         ITextRangeProvider_ *trp = nullptr;
-        HRESULT hr = prov_->get_DocumentRange(&trp);
+        HRESULT hr = uia_prov_call(this, prov_, 7, [&](auto *p) { return p->get_DocumentRange(&trp); });
         if (hr < 0 || !trp) return hr;
-        *range = new (std::nothrow) ComTextRange(trp, is_v8_);
-        trp->Release();
-        return *range ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_tr_out(trp, is_v8_, range);
     }
     HRESULT WINAPI get_SupportedTextSelection(int *r) override
     {
         UIA_PAT_PROLOG(r, 0);
-        return prov_->get_SupportedTextSelection(r);
+        return uia_prov_call(this, prov_, 8, [&](auto *p) { return p->get_SupportedTextSelection(r); });
     }
     /* IUIAutomationTextPattern2 */
     HRESULT WINAPI RangeFromAnnotation(IUIAutomationElement_ *annotation, IUIAutomationTextRange_ **range) override
@@ -928,15 +1028,16 @@ public:
         if (!range || !tt_mem_writable(range, sizeof *range)) return E_POINTER;
         *range = nullptr;
         if (!prov2_) return UIA_E_NOTSUPPORTED_;
+        UiaSelfPin<ComTextPattern> self_pin(this);
         IRawElementProviderSimple_ *ap = annotation ? uia_extract_raw_prov(annotation) : nullptr;
         if (annotation && !ap) return E_INVALIDARG;
+        tt::CallRefs refs;
+        if (ap) refs.hold(ap, uia_release_com);
         ITextRangeProvider_ *trp = nullptr;
-        HRESULT hr = prov2_->RangeFromAnnotation(ap, &trp);
-        if (ap) ap->Release();
+        HRESULT hr = uia_prov_call(this, prov2_, 9, [&](auto *p) { return p->RangeFromAnnotation(ap, &trp); });
+        if (ap) refs.undo(ap);
         if (hr < 0 || !trp) return hr;
-        *range = new (std::nothrow) ComTextRange(trp, is_v8_);
-        trp->Release();
-        return *range ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_tr_out(trp, is_v8_, range);
     }
     HRESULT WINAPI GetCaretRange(BOOL *isActive, IUIAutomationTextRange_ **range) override
     {
@@ -945,12 +1046,11 @@ public:
         if (!isActive || !range || !tt_mem_writable(isActive, sizeof *isActive) || !tt_mem_writable(range, sizeof *range))
             return E_POINTER;
         if (!prov2_) return UIA_E_NOTSUPPORTED_;
+        UiaSelfPin<ComTextPattern> self_pin(this);
         ITextRangeProvider_ *trp = nullptr;
-        HRESULT hr = prov2_->GetCaretRange(isActive, &trp);
+        HRESULT hr = uia_prov_call(this, prov2_, 10, [&](auto *p) { return p->GetCaretRange(isActive, &trp); });
         if (hr < 0 || !trp) return hr;
-        *range = new (std::nothrow) ComTextRange(trp, is_v8_);
-        trp->Release();
-        return *range ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_tr_out(trp, is_v8_, range);
     }
 };
 
@@ -958,8 +1058,8 @@ class ComTextEditPattern final : public tt::Com<ComTextEditPattern, IUIAutomatio
     ITextEditProvider_ *prov_;
     bool is_v8_;
 public:
-    ComTextEditPattern(ITextEditProvider_ *p, bool v8) : prov_(p), is_v8_(v8) { if (prov_) prov_->AddRef(); }
-    ~ComTextEditPattern() { if (prov_) prov_->Release(); }
+    ComTextEditPattern(ITextEditProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
+    ~ComTextEditPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -969,72 +1069,72 @@ public:
     HRESULT WINAPI RangeFromPoint(POINT pt, IUIAutomationTextRange_ **range) override
     {
         UIA_PAT_PROLOG(range, nullptr);
+        UiaSelfPin<ComTextEditPattern> self_pin(this);
         ITextRangeProvider_ *trp = nullptr;
-        HRESULT hr = prov_->RangeFromPoint(UiaPoint_{ (double)pt.x, (double)pt.y }, &trp);
+        UiaPoint_ up = { (double)pt.x, (double)pt.y };
+        HRESULT hr = uia_prov_call(this, prov_, 6, [&](auto *p) { return p->RangeFromPoint(up, &trp); });
         if (hr < 0 || !trp) return hr;
-        *range = new (std::nothrow) ComTextRange(trp, is_v8_);
-        trp->Release();
-        return *range ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_tr_out(trp, is_v8_, range);
     }
     HRESULT WINAPI RangeFromChild(IUIAutomationElement_ *child, IUIAutomationTextRange_ **range) override
     {
         UIA_PAT_PROLOG(range, nullptr);
+        UiaSelfPin<ComTextEditPattern> self_pin(this);
         IRawElementProviderSimple_ *cp = child ? uia_extract_raw_prov(child) : nullptr;
         if (child && !cp) return E_INVALIDARG;
+        tt::CallRefs refs;
+        if (cp) refs.hold(cp, uia_release_com);
         ITextRangeProvider_ *trp = nullptr;
-        HRESULT hr = prov_->RangeFromChild(cp, &trp);
-        if (cp) cp->Release();
+        HRESULT hr = uia_prov_call(this, prov_, 5, [&](auto *p) { return p->RangeFromChild(cp, &trp); });
+        if (cp) refs.undo(cp);
         if (hr < 0 || !trp) return hr;
-        *range = new (std::nothrow) ComTextRange(trp, is_v8_);
-        trp->Release();
-        return *range ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_tr_out(trp, is_v8_, range);
     }
     HRESULT WINAPI GetSelection(IUIAutomationTextRangeArray_ **ranges) override
     {
         UIA_PAT_PROLOG(ranges, nullptr);
+        UiaSelfPin<ComTextEditPattern> self_pin(this);
         SAFEARRAY *sa = nullptr;
-        HRESULT hr = prov_->GetSelection(&sa);
+        HRESULT hr = uia_prov_call(this, prov_, 3, [&](auto *p) { return p->GetSelection(&sa); });
         if (hr < 0) return hr;
         return uia_prov_sa_to_tr_array(sa, is_v8_, ranges);
     }
     HRESULT WINAPI GetVisibleRanges(IUIAutomationTextRangeArray_ **ranges) override
     {
         UIA_PAT_PROLOG(ranges, nullptr);
+        UiaSelfPin<ComTextEditPattern> self_pin(this);
         SAFEARRAY *sa = nullptr;
-        HRESULT hr = prov_->GetVisibleRanges(&sa);
+        HRESULT hr = uia_prov_call(this, prov_, 4, [&](auto *p) { return p->GetVisibleRanges(&sa); });
         if (hr < 0) return hr;
         return uia_prov_sa_to_tr_array(sa, is_v8_, ranges);
     }
     HRESULT WINAPI get_DocumentRange(IUIAutomationTextRange_ **range) override
     {
         UIA_PAT_PROLOG(range, nullptr);
+        UiaSelfPin<ComTextEditPattern> self_pin(this);
         ITextRangeProvider_ *trp = nullptr;
-        HRESULT hr = prov_->get_DocumentRange(&trp);
+        HRESULT hr = uia_prov_call(this, prov_, 7, [&](auto *p) { return p->get_DocumentRange(&trp); });
         if (hr < 0 || !trp) return hr;
-        *range = new (std::nothrow) ComTextRange(trp, is_v8_);
-        trp->Release();
-        return *range ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_tr_out(trp, is_v8_, range);
     }
-    HRESULT WINAPI get_SupportedTextSelection(int *r) override { UIA_PAT_PROLOG(r, 0); return prov_->get_SupportedTextSelection(r); }
+    HRESULT WINAPI get_SupportedTextSelection(int *r) override { UIA_PAT_PROLOG(r, 0); return uia_prov_call(this, prov_, 8, [&](auto *p) { return p->get_SupportedTextSelection(r); }); }
     HRESULT WINAPI GetActiveComposition(IUIAutomationTextRange_ **range) override
     {
         UIA_PAT_PROLOG(range, nullptr);
+        UiaSelfPin<ComTextEditPattern> self_pin(this);
         ITextRangeProvider_ *trp = nullptr;
-        HRESULT hr = prov_->GetActiveComposition(&trp);
+        HRESULT hr = uia_prov_call(this, prov_, 9, [&](auto *p) { return p->GetActiveComposition(&trp); });
         if (hr < 0 || !trp) return hr;
-        *range = new (std::nothrow) ComTextRange(trp, is_v8_);
-        trp->Release();
-        return *range ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_tr_out(trp, is_v8_, range);
     }
     HRESULT WINAPI GetConversionTarget(IUIAutomationTextRange_ **range) override
     {
         UIA_PAT_PROLOG(range, nullptr);
+        UiaSelfPin<ComTextEditPattern> self_pin(this);
         ITextRangeProvider_ *trp = nullptr;
-        HRESULT hr = prov_->GetConversionTarget(&trp);
+        HRESULT hr = uia_prov_call(this, prov_, 10, [&](auto *p) { return p->GetConversionTarget(&trp); });
         if (hr < 0 || !trp) return hr;
-        *range = new (std::nothrow) ComTextRange(trp, is_v8_);
-        trp->Release();
-        return *range ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_tr_out(trp, is_v8_, range);
     }
 };
 
@@ -1042,8 +1142,8 @@ class ComCustomNavigationPattern final : public tt::Com<ComCustomNavigationPatte
     ICustomNavigationProvider_ *prov_;
     bool is_v8_;
 public:
-    ComCustomNavigationPattern(ICustomNavigationProvider_ *p, bool v8) : prov_(p), is_v8_(v8) { if (prov_) prov_->AddRef(); }
-    ~ComCustomNavigationPattern() { if (prov_) prov_->Release(); }
+    ComCustomNavigationPattern(ICustomNavigationProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
+    ~ComCustomNavigationPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -1053,12 +1153,11 @@ public:
     HRESULT WINAPI Navigate(int dir, IUIAutomationElement_ **r) override
     {
         UIA_PAT_PROLOG(r, nullptr);
+        UiaSelfPin<ComCustomNavigationPattern> self_pin(this);
         IRawElementProviderSimple_ *rp = nullptr;
-        HRESULT hr = prov_->Navigate(dir, &rp);
+        HRESULT hr = uia_prov_call(this, prov_, 3, [&](auto *p) { return p->Navigate(dir, &rp); });
         if (hr < 0 || !rp) return hr;
-        *r = uia_wrap_raw_prov(rp, is_v8_);
-        rp->Release();
-        return *r ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_elem_out(rp, is_v8_, r);
     }
 };
 
@@ -1066,38 +1165,39 @@ class ComLegacyIAccessiblePattern final : public tt::Com<ComLegacyIAccessiblePat
     ILegacyIAccessibleProvider_ *prov_;
     bool is_v8_;
 public:
-    ComLegacyIAccessiblePattern(ILegacyIAccessibleProvider_ *p, bool v8) : prov_(p), is_v8_(v8) { if (prov_) prov_->AddRef(); }
-    ~ComLegacyIAccessiblePattern() { if (prov_) prov_->Release(); }
+    ComLegacyIAccessiblePattern(ILegacyIAccessibleProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
+    ~ComLegacyIAccessiblePattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         HRESULT hr = qi(iid, out, { &IID_IUIAutomationLegacyIAccessiblePattern_ });
         return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
-    HRESULT WINAPI Select(LONG flagsSelect) override { return prov_ ? prov_->Select(flagsSelect) : UIA_E_NOTSUPPORTED_; }
-    HRESULT WINAPI DoDefaultAction() override { return prov_ ? prov_->DoDefaultAction() : UIA_E_NOTSUPPORTED_; }
+    HRESULT WINAPI Select(LONG flagsSelect) override { return uia_prov_call(this, prov_, 3, [&](auto *p) { return p->Select(flagsSelect); }); }
+    HRESULT WINAPI DoDefaultAction() override { return uia_prov_call(this, prov_, 4, [](auto *p) { return p->DoDefaultAction(); }); }
     HRESULT WINAPI SetValue(const WCHAR *szValue) override
     {
         if (szValue && !tt_mem_readable(szValue, sizeof(WCHAR))) return E_INVALIDARG;
-        return prov_ ? prov_->SetValue(szValue) : UIA_E_NOTSUPPORTED_;
+        return uia_prov_call(this, prov_, 5, [&](auto *p) { return p->SetValue(szValue); });
     }
-    HRESULT WINAPI get_CurrentChildId(int *r) override { UIA_PAT_PROLOG(r, 0); return prov_->get_ChildId(r); }
-    HRESULT WINAPI get_CurrentName(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->get_Name(r); }
-    HRESULT WINAPI get_CurrentValue(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->get_Value(r); }
-    HRESULT WINAPI get_CurrentDescription(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->get_Description(r); }
-    HRESULT WINAPI get_CurrentRole(DWORD *r) override { UIA_PAT_PROLOG(r, 0); return prov_->get_Role(r); }
-    HRESULT WINAPI get_CurrentState(DWORD *r) override { UIA_PAT_PROLOG(r, 0); return prov_->get_State(r); }
-    HRESULT WINAPI get_CurrentHelp(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->get_Help(r); }
-    HRESULT WINAPI get_CurrentKeyboardShortcut(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->get_KeyboardShortcut(r); }
+    HRESULT WINAPI get_CurrentChildId(int *r) override { UIA_PAT_PROLOG(r, 0); return uia_prov_call(this, prov_, 7, [&](auto *p) { return p->get_ChildId(r); }); }
+    HRESULT WINAPI get_CurrentName(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 8, [&](auto *p) { return p->get_Name(r); }); }
+    HRESULT WINAPI get_CurrentValue(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 9, [&](auto *p) { return p->get_Value(r); }); }
+    HRESULT WINAPI get_CurrentDescription(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 10, [&](auto *p) { return p->get_Description(r); }); }
+    HRESULT WINAPI get_CurrentRole(DWORD *r) override { UIA_PAT_PROLOG(r, 0); return uia_prov_call(this, prov_, 11, [&](auto *p) { return p->get_Role(r); }); }
+    HRESULT WINAPI get_CurrentState(DWORD *r) override { UIA_PAT_PROLOG(r, 0); return uia_prov_call(this, prov_, 12, [&](auto *p) { return p->get_State(r); }); }
+    HRESULT WINAPI get_CurrentHelp(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 13, [&](auto *p) { return p->get_Help(r); }); }
+    HRESULT WINAPI get_CurrentKeyboardShortcut(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 14, [&](auto *p) { return p->get_KeyboardShortcut(r); }); }
     HRESULT WINAPI GetCurrentSelection(IUIAutomationElementArray_ **r) override
     {
         UIA_PAT_PROLOG(r, nullptr);
+        UiaSelfPin<ComLegacyIAccessiblePattern> self_pin(this);
         SAFEARRAY *sa = nullptr;
-        HRESULT hr = prov_->GetSelection(&sa);
+        HRESULT hr = uia_prov_call(this, prov_, 15, [&](auto *p) { return p->GetSelection(&sa); });
         if (hr < 0) return hr;
         return uia_prov_sa_to_elem_array(sa, is_v8_, r);
     }
-    HRESULT WINAPI get_CurrentDefaultAction(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->get_DefaultAction(r); }
+    HRESULT WINAPI get_CurrentDefaultAction(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 16, [&](auto *p) { return p->get_DefaultAction(r); }); }
     HRESULT WINAPI get_CachedChildId(int *r) override { return get_CurrentChildId(r); }
     HRESULT WINAPI get_CachedName(BSTR *r) override { return get_CurrentName(r); }
     HRESULT WINAPI get_CachedValue(BSTR *r) override { return get_CurrentValue(r); }
@@ -1108,15 +1208,15 @@ public:
     HRESULT WINAPI get_CachedKeyboardShortcut(BSTR *r) override { return get_CurrentKeyboardShortcut(r); }
     HRESULT WINAPI GetCachedSelection(IUIAutomationElementArray_ **r) override { return GetCurrentSelection(r); }
     HRESULT WINAPI get_CachedDefaultAction(BSTR *r) override { return get_CurrentDefaultAction(r); }
-    HRESULT WINAPI GetIAccessible(IAccessible_uia_ **r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->GetIAccessible(r); }
+    HRESULT WINAPI GetIAccessible(IAccessible_uia_ **r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 6, [&](auto *p) { return p->GetIAccessible(r); }); }
 };
 
 class ComItemContainerPattern final : public tt::Com<ComItemContainerPattern, IUIAutomationItemContainerPattern_> {
     IItemContainerProvider_ *prov_;
     bool is_v8_;
 public:
-    ComItemContainerPattern(IItemContainerProvider_ *p, bool v8) : prov_(p), is_v8_(v8) { if (prov_) prov_->AddRef(); }
-    ~ComItemContainerPattern() { if (prov_) prov_->Release(); }
+    ComItemContainerPattern(IItemContainerProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
+    ~ComItemContainerPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -1126,57 +1226,57 @@ public:
     HRESULT WINAPI FindItemByProperty(IUIAutomationElement_ *startAfter, int propId, VARIANT val, IUIAutomationElement_ **found) override
     {
         UIA_PAT_PROLOG(found, nullptr);
+        UiaSelfPin<ComItemContainerPattern> self_pin(this);
         IRawElementProviderSimple_ *sp = startAfter ? uia_extract_raw_prov(startAfter) : nullptr;
         if (startAfter && !sp) return E_INVALIDARG;
+        tt::CallRefs refs;
+        if (sp) refs.hold(sp, uia_release_com);
         IRawElementProviderSimple_ *fp = nullptr;
-        HRESULT hr = prov_->FindItemByProperty(sp, propId, val, &fp);
-        if (sp) sp->Release();
+        HRESULT hr = uia_prov_call(this, prov_, 3, [&](auto *p) { return p->FindItemByProperty(sp, propId, val, &fp); });
+        if (sp) refs.undo(sp);
         if (hr < 0 || !fp) return hr;
-        *found = uia_wrap_raw_prov(fp, is_v8_);
-        fp->Release();
-        return *found ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_elem_out(fp, is_v8_, found);
     }
 };
 
 class ComVirtualizedItemPattern final : public tt::Com<ComVirtualizedItemPattern, IUIAutomationVirtualizedItemPattern_> {
     IVirtualizedItemProvider_ *prov_;
 public:
-    explicit ComVirtualizedItemPattern(IVirtualizedItemProvider_ *p) : prov_(p) { if (prov_) prov_->AddRef(); }
-    ~ComVirtualizedItemPattern() { if (prov_) prov_->Release(); }
+    explicit ComVirtualizedItemPattern(IVirtualizedItemProvider_ *p) : prov_(p) {}
+    ~ComVirtualizedItemPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         HRESULT hr = qi(iid, out, { &IID_IUIAutomationVirtualizedItemPattern_ });
         return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
-    HRESULT WINAPI Realize() override { return prov_ ? prov_->Realize() : UIA_E_NOTSUPPORTED_; }
+    HRESULT WINAPI Realize() override { return uia_prov_call(this, prov_, 3, [](auto *p) { return p->Realize(); }); }
 };
 
 class ComAnnotationPattern final : public tt::Com<ComAnnotationPattern, IUIAutomationAnnotationPattern_> {
     IAnnotationProvider_ *prov_;
     bool is_v8_;
 public:
-    ComAnnotationPattern(IAnnotationProvider_ *p, bool v8) : prov_(p), is_v8_(v8) { if (prov_) prov_->AddRef(); }
-    ~ComAnnotationPattern() { if (prov_) prov_->Release(); }
+    ComAnnotationPattern(IAnnotationProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
+    ~ComAnnotationPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         HRESULT hr = qi(iid, out, { &IID_IUIAutomationAnnotationPattern_ });
         return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
-    HRESULT WINAPI get_CurrentAnnotationTypeId(int *r) override { UIA_PAT_PROLOG(r, 60000); return prov_->get_AnnotationTypeId(r); }
-    HRESULT WINAPI get_CurrentAnnotationTypeName(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->get_AnnotationTypeName(r); }
-    HRESULT WINAPI get_CurrentAuthor(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->get_Author(r); }
-    HRESULT WINAPI get_CurrentDateTime(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->get_DateTime(r); }
+    HRESULT WINAPI get_CurrentAnnotationTypeId(int *r) override { UIA_PAT_PROLOG(r, 60000); return uia_prov_call(this, prov_, 3, [&](auto *p) { return p->get_AnnotationTypeId(r); }); }
+    HRESULT WINAPI get_CurrentAnnotationTypeName(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 4, [&](auto *p) { return p->get_AnnotationTypeName(r); }); }
+    HRESULT WINAPI get_CurrentAuthor(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 5, [&](auto *p) { return p->get_Author(r); }); }
+    HRESULT WINAPI get_CurrentDateTime(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 6, [&](auto *p) { return p->get_DateTime(r); }); }
     HRESULT WINAPI get_CurrentTarget(IUIAutomationElement_ **r) override
     {
         UIA_PAT_PROLOG(r, nullptr);
+        UiaSelfPin<ComAnnotationPattern> self_pin(this);
         IRawElementProviderSimple_ *rp = nullptr;
-        HRESULT hr = prov_->get_Target(&rp);
+        HRESULT hr = uia_prov_call(this, prov_, 7, [&](auto *p) { return p->get_Target(&rp); });
         if (hr < 0 || !rp) return hr;
-        *r = uia_wrap_raw_prov(rp, is_v8_);
-        rp->Release();
-        return *r ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_elem_out(rp, is_v8_, r);
     }
     HRESULT WINAPI get_CachedAnnotationTypeId(int *r) override { return get_CurrentAnnotationTypeId(r); }
     HRESULT WINAPI get_CachedAnnotationTypeName(BSTR *r) override { return get_CurrentAnnotationTypeName(r); }
@@ -1188,33 +1288,39 @@ public:
 class ComStylesPattern final : public tt::Com<ComStylesPattern, IUIAutomationStylesPattern_> {
     IStylesProvider_ *prov_;
 public:
-    explicit ComStylesPattern(IStylesProvider_ *p) : prov_(p) { if (prov_) prov_->AddRef(); }
-    ~ComStylesPattern() { if (prov_) prov_->Release(); }
+    explicit ComStylesPattern(IStylesProvider_ *p) : prov_(p) {}
+    ~ComStylesPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         HRESULT hr = qi(iid, out, { &IID_IUIAutomationStylesPattern_ });
         return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
-    HRESULT WINAPI get_CurrentStyleId(int *r) override { UIA_PAT_PROLOG(r, 70000); return prov_->get_StyleId(r); }
-    HRESULT WINAPI get_CurrentStyleName(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->get_StyleName(r); }
-    HRESULT WINAPI get_CurrentFillColor(int *r) override { UIA_PAT_PROLOG(r, 0); return prov_->get_FillColor(r); }
-    HRESULT WINAPI get_CurrentFillPatternStyle(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->get_FillPatternStyle(r); }
-    HRESULT WINAPI get_CurrentShape(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->get_Shape(r); }
-    HRESULT WINAPI get_CurrentFillPatternColor(int *r) override { UIA_PAT_PROLOG(r, 0); return prov_->get_FillPatternColor(r); }
-    HRESULT WINAPI get_CurrentExtendedProperties(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->get_ExtendedProperties(r); }
+    HRESULT WINAPI get_CurrentStyleId(int *r) override { UIA_PAT_PROLOG(r, 70000); return uia_prov_call(this, prov_, 3, [&](auto *p) { return p->get_StyleId(r); }); }
+    HRESULT WINAPI get_CurrentStyleName(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 4, [&](auto *p) { return p->get_StyleName(r); }); }
+    HRESULT WINAPI get_CurrentFillColor(int *r) override { UIA_PAT_PROLOG(r, 0); return uia_prov_call(this, prov_, 5, [&](auto *p) { return p->get_FillColor(r); }); }
+    HRESULT WINAPI get_CurrentFillPatternStyle(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 6, [&](auto *p) { return p->get_FillPatternStyle(r); }); }
+    HRESULT WINAPI get_CurrentShape(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 7, [&](auto *p) { return p->get_Shape(r); }); }
+    HRESULT WINAPI get_CurrentFillPatternColor(int *r) override { UIA_PAT_PROLOG(r, 0); return uia_prov_call(this, prov_, 8, [&](auto *p) { return p->get_FillPatternColor(r); }); }
+    HRESULT WINAPI get_CurrentExtendedProperties(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 9, [&](auto *p) { return p->get_ExtendedProperties(r); }); }
     HRESULT WINAPI GetCurrentExtendedPropertiesAsArray(ExtendedProperty_ **arr, int *cnt) override
     {
         if (arr && tt_mem_writable(arr, sizeof *arr)) *arr = nullptr;
         if (cnt && tt_mem_writable(cnt, sizeof *cnt)) *cnt = 0;
         if (!arr || !cnt || !tt_mem_writable(arr, sizeof *arr) || !tt_mem_writable(cnt, sizeof *cnt)) return E_POINTER;
         if (!prov_) return UIA_E_NOTSUPPORTED_;
+        UiaSelfPin<ComStylesPattern> self_pin(this);
         BSTR raw = nullptr;
-        HRESULT hr = prov_->get_ExtendedProperties(&raw);
+        HRESULT hr = uia_prov_call(this, prov_, 9, [&](auto *p) { return p->get_ExtendedProperties(&raw); });
         if (hr < 0) return hr;
-        if (!raw || !raw[0]) { if (raw) tt_SysFreeString(raw); return S_OK; }
+        if (!raw) return S_OK;
+        std::u16string text;
+        bool ok_str = tt_read_guest_wstr(raw, text, 65536);
+        tt_SysFreeString(raw);
+        if (!ok_str) return E_FAIL;
+        if (text.empty()) return S_OK;
         std::vector<std::pair<std::u16string, std::u16string>> pairs;
-        const char16_t *p = reinterpret_cast<const char16_t *>(raw);
+        const char16_t *p = text.c_str();
         while (*p && pairs.size() < 4096) {
             const char16_t *semi = p;
             while (*semi && *semi != u';') ++semi;
@@ -1224,18 +1330,32 @@ public:
                 pairs.emplace_back(std::u16string(p, eq), std::u16string(eq + 1, semi));
             p = *semi ? (semi + 1) : semi;
         }
-        tt_SysFreeString(raw);
         if (pairs.empty()) return S_OK;
         size_t nb = pairs.size() * sizeof(ExtendedProperty_);
         auto *buf = (ExtendedProperty_ *)tt_CoTaskMemAlloc(nb);
         if (!buf) return E_OUTOFMEMORY;
         memset(buf, 0, nb);
+        auto free_buf = [&]() {
+            for (size_t j = 0; j < pairs.size(); ++j) {
+                tt_SysFreeString(buf[j].PropertyName);
+                tt_SysFreeString(buf[j].PropertyValue);
+            }
+            tt_CoTaskMemFree(buf);
+        };
         for (size_t i = 0; i < pairs.size(); ++i) {
             buf[i].PropertyName = tt_SysAllocString(reinterpret_cast<const WCHAR *>(pairs[i].first.c_str()));
             buf[i].PropertyValue = tt_SysAllocString(reinterpret_cast<const WCHAR *>(pairs[i].second.c_str()));
+            if (!buf[i].PropertyName || !buf[i].PropertyValue) { free_buf(); return E_OUTOFMEMORY; }
         }
-        *arr = buf;
-        *cnt = (int)pairs.size();
+        int n = (int)pairs.size();
+        if (!uia_poke(arr, buf) || !uia_poke(cnt, n)) {
+            ExtendedProperty_ *z = nullptr;
+            int zc = 0;
+            uia_poke(arr, z);
+            uia_poke(cnt, zc);
+            free_buf();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI get_CachedStyleId(int *r) override { return get_CurrentStyleId(r); }
@@ -1252,8 +1372,8 @@ class ComSpreadsheetPattern final : public tt::Com<ComSpreadsheetPattern, IUIAut
     ISpreadsheetProvider_ *prov_;
     bool is_v8_;
 public:
-    ComSpreadsheetPattern(ISpreadsheetProvider_ *p, bool v8) : prov_(p), is_v8_(v8) { if (prov_) prov_->AddRef(); }
-    ~ComSpreadsheetPattern() { if (prov_) prov_->Release(); }
+    ComSpreadsheetPattern(ISpreadsheetProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
+    ~ComSpreadsheetPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -1264,12 +1384,11 @@ public:
     {
         UIA_PAT_PROLOG(el, nullptr);
         if (name && !tt_mem_readable(name, sizeof(WCHAR))) return E_INVALIDARG;
+        UiaSelfPin<ComSpreadsheetPattern> self_pin(this);
         IRawElementProviderSimple_ *rp = nullptr;
-        HRESULT hr = prov_->GetItemByName(name, &rp);
+        HRESULT hr = uia_prov_call(this, prov_, 3, [&](auto *p) { return p->GetItemByName(name, &rp); });
         if (hr < 0 || !rp) return hr;
-        *el = uia_wrap_raw_prov(rp, is_v8_);
-        rp->Release();
-        return *el ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_elem_out(rp, is_v8_, el);
     }
 };
 
@@ -1277,24 +1396,25 @@ class ComSpreadsheetItemPattern final : public tt::Com<ComSpreadsheetItemPattern
     ISpreadsheetItemProvider_ *prov_;
     bool is_v8_;
 public:
-    ComSpreadsheetItemPattern(ISpreadsheetItemProvider_ *p, bool v8) : prov_(p), is_v8_(v8) { if (prov_) prov_->AddRef(); }
-    ~ComSpreadsheetItemPattern() { if (prov_) prov_->Release(); }
+    ComSpreadsheetItemPattern(ISpreadsheetItemProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
+    ~ComSpreadsheetItemPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         HRESULT hr = qi(iid, out, { &IID_IUIAutomationSpreadsheetItemPattern_ });
         return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
-    HRESULT WINAPI get_CurrentFormula(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->get_Formula(r); }
+    HRESULT WINAPI get_CurrentFormula(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 3, [&](auto *p) { return p->get_Formula(r); }); }
     HRESULT WINAPI GetCurrentAnnotationObjects(IUIAutomationElementArray_ **r) override
     {
         UIA_PAT_PROLOG(r, nullptr);
+        UiaSelfPin<ComSpreadsheetItemPattern> self_pin(this);
         SAFEARRAY *sa = nullptr;
-        HRESULT hr = prov_->GetAnnotationObjects(&sa);
+        HRESULT hr = uia_prov_call(this, prov_, 4, [&](auto *p) { return p->GetAnnotationObjects(&sa); });
         if (hr < 0) return hr;
         return uia_prov_sa_to_elem_array(sa, is_v8_, r);
     }
-    HRESULT WINAPI GetCurrentAnnotationTypes(SAFEARRAY **r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->GetAnnotationTypes(r); }
+    HRESULT WINAPI GetCurrentAnnotationTypes(SAFEARRAY **r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 5, [&](auto *p) { return p->GetAnnotationTypes(r); }); }
     HRESULT WINAPI get_CachedFormula(BSTR *r) override { return get_CurrentFormula(r); }
     HRESULT WINAPI GetCachedAnnotationObjects(IUIAutomationElementArray_ **r) override { return GetCurrentAnnotationObjects(r); }
     HRESULT WINAPI GetCachedAnnotationTypes(SAFEARRAY **r) override { return GetCurrentAnnotationTypes(r); }
@@ -1304,8 +1424,8 @@ class ComTextChildPattern final : public tt::Com<ComTextChildPattern, IUIAutomat
     ITextChildProvider_ *prov_;
     bool is_v8_;
 public:
-    ComTextChildPattern(ITextChildProvider_ *p, bool v8) : prov_(p), is_v8_(v8) { if (prov_) prov_->AddRef(); }
-    ~ComTextChildPattern() { if (prov_) prov_->Release(); }
+    ComTextChildPattern(ITextChildProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
+    ~ComTextChildPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -1315,22 +1435,20 @@ public:
     HRESULT WINAPI get_TextContainer(IUIAutomationElement_ **r) override
     {
         UIA_PAT_PROLOG(r, nullptr);
+        UiaSelfPin<ComTextChildPattern> self_pin(this);
         IRawElementProviderSimple_ *rp = nullptr;
-        HRESULT hr = prov_->get_TextContainer(&rp);
+        HRESULT hr = uia_prov_call(this, prov_, 3, [&](auto *p) { return p->get_TextContainer(&rp); });
         if (hr < 0 || !rp) return hr;
-        *r = uia_wrap_raw_prov(rp, is_v8_);
-        rp->Release();
-        return *r ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_elem_out(rp, is_v8_, r);
     }
     HRESULT WINAPI get_TextRange(IUIAutomationTextRange_ **r) override
     {
         UIA_PAT_PROLOG(r, nullptr);
+        UiaSelfPin<ComTextChildPattern> self_pin(this);
         ITextRangeProvider_ *trp = nullptr;
-        HRESULT hr = prov_->get_TextRange(&trp);
+        HRESULT hr = uia_prov_call(this, prov_, 4, [&](auto *p) { return p->get_TextRange(&trp); });
         if (hr < 0 || !trp) return hr;
-        *r = new (std::nothrow) ComTextRange(trp, is_v8_);
-        trp->Release();
-        return *r ? S_OK : E_OUTOFMEMORY;
+        return uia_wrap_tr_out(trp, is_v8_, r);
     }
 };
 
@@ -1338,25 +1456,26 @@ class ComDragPattern final : public tt::Com<ComDragPattern, IUIAutomationDragPat
     IDragProvider_ *prov_;
     bool is_v8_;
 public:
-    ComDragPattern(IDragProvider_ *p, bool v8) : prov_(p), is_v8_(v8) { if (prov_) prov_->AddRef(); }
-    ~ComDragPattern() { if (prov_) prov_->Release(); }
+    ComDragPattern(IDragProvider_ *p, bool v8) : prov_(p), is_v8_(v8) {}
+    ~ComDragPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         HRESULT hr = qi(iid, out, { &IID_IUIAutomationDragPattern_ });
         return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
-    HRESULT WINAPI get_CurrentIsGrabbed(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return prov_->get_IsGrabbed(r); }
+    HRESULT WINAPI get_CurrentIsGrabbed(BOOL *r) override { UIA_PAT_PROLOG(r, FALSE); return uia_prov_call(this, prov_, 3, [&](auto *p) { return p->get_IsGrabbed(r); }); }
     HRESULT WINAPI get_CachedIsGrabbed(BOOL *r) override { return get_CurrentIsGrabbed(r); }
-    HRESULT WINAPI get_CurrentDropEffect(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->get_DropEffect(r); }
+    HRESULT WINAPI get_CurrentDropEffect(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 4, [&](auto *p) { return p->get_DropEffect(r); }); }
     HRESULT WINAPI get_CachedDropEffect(BSTR *r) override { return get_CurrentDropEffect(r); }
-    HRESULT WINAPI get_CurrentDropEffects(SAFEARRAY **r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->get_DropEffects(r); }
+    HRESULT WINAPI get_CurrentDropEffects(SAFEARRAY **r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 5, [&](auto *p) { return p->get_DropEffects(r); }); }
     HRESULT WINAPI get_CachedDropEffects(SAFEARRAY **r) override { return get_CurrentDropEffects(r); }
     HRESULT WINAPI GetCurrentGrabbedItems(IUIAutomationElementArray_ **r) override
     {
         UIA_PAT_PROLOG(r, nullptr);
+        UiaSelfPin<ComDragPattern> self_pin(this);
         SAFEARRAY *sa = nullptr;
-        HRESULT hr = prov_->GetGrabbedItems(&sa);
+        HRESULT hr = uia_prov_call(this, prov_, 6, [&](auto *p) { return p->GetGrabbedItems(&sa); });
         if (hr < 0) return hr;
         return uia_prov_sa_to_elem_array(sa, is_v8_, r);
     }
@@ -1366,17 +1485,17 @@ public:
 class ComDropTargetPattern final : public tt::Com<ComDropTargetPattern, IUIAutomationDropTargetPattern_> {
     IDropTargetProvider_ *prov_;
 public:
-    explicit ComDropTargetPattern(IDropTargetProvider_ *p) : prov_(p) { if (prov_) prov_->AddRef(); }
-    ~ComDropTargetPattern() { if (prov_) prov_->Release(); }
+    explicit ComDropTargetPattern(IDropTargetProvider_ *p) : prov_(p) {}
+    ~ComDropTargetPattern() { tt::com_release_safe(prov_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         HRESULT hr = qi(iid, out, { &IID_IUIAutomationDropTargetPattern_ });
         return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
-    HRESULT WINAPI get_CurrentDropTargetEffect(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->get_DropTargetEffect(r); }
+    HRESULT WINAPI get_CurrentDropTargetEffect(BSTR *r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 3, [&](auto *p) { return p->get_DropTargetEffect(r); }); }
     HRESULT WINAPI get_CachedDropTargetEffect(BSTR *r) override { return get_CurrentDropTargetEffect(r); }
-    HRESULT WINAPI get_CurrentDropTargetEffects(SAFEARRAY **r) override { UIA_PAT_PROLOG(r, nullptr); return prov_->get_DropTargetEffects(r); }
+    HRESULT WINAPI get_CurrentDropTargetEffects(SAFEARRAY **r) override { UIA_PAT_PROLOG(r, nullptr); return uia_prov_call(this, prov_, 4, [&](auto *p) { return p->get_DropTargetEffects(r); }); }
     HRESULT WINAPI get_CachedDropTargetEffects(SAFEARRAY **r) override { return get_CurrentDropTargetEffects(r); }
 };
 
@@ -1387,31 +1506,40 @@ public:
 template <class ProvIface, class WrapClass, const GUID *ProvIID>
 static HRESULT wrap_simple_pat(IUnknown *prov_pat, IUnknown **out)
 {
+    tt::CallRefs refs;
     ProvIface *tp = nullptr;
-    if (prov_pat->QueryInterface(*ProvIID, (void **)&tp) != S_OK || !tp) return S_FALSE;
+    if (uia_qi_safe(prov_pat, *ProvIID, (void **)&tp) != S_OK || !tp) return S_FALSE;
+    refs.hold(tp, uia_release_com);
     auto *w = new (std::nothrow) WrapClass(tp);
-    tp->Release();
     if (!w) return E_OUTOFMEMORY;
-    *out = static_cast<IUnknown *>(w);
+    refs.give(tp);
+    IUnknown *res = static_cast<IUnknown *>(w);
+    if (!uia_poke(out, res)) { w->Release(); return E_POINTER; }
     return S_OK;
 }
 
 template <class ProvIface, class WrapClass, const GUID *ProvIID>
 static HRESULT wrap_v8_pat(IUnknown *prov_pat, bool is_v8, IUnknown **out)
 {
+    tt::CallRefs refs;
     ProvIface *tp = nullptr;
-    if (prov_pat->QueryInterface(*ProvIID, (void **)&tp) != S_OK || !tp) return S_FALSE;
+    if (uia_qi_safe(prov_pat, *ProvIID, (void **)&tp) != S_OK || !tp) return S_FALSE;
+    refs.hold(tp, uia_release_com);
     auto *w = new (std::nothrow) WrapClass(tp, is_v8);
-    tp->Release();
     if (!w) return E_OUTOFMEMORY;
-    *out = static_cast<IUnknown *>(w);
+    refs.give(tp);
+    IUnknown *res = static_cast<IUnknown *>(w);
+    if (!uia_poke(out, res)) { w->Release(); return E_POINTER; }
     return S_OK;
 }
 
 static HRESULT wrap_pattern_provider(int pid, IUnknown *prov_pat, bool is_v8, IUnknown **out)
 {
-    *out = nullptr;
+    IUnknown *z = nullptr;
+    if (!out || !uia_poke(out, z)) { tt::com_release_safe(prov_pat); return E_POINTER; }
     if (!prov_pat) return S_OK;
+    tt::CallRefs refs;
+    refs.hold(prov_pat, uia_release_com);
     HRESULT hr = S_FALSE;
     switch (pid) {
     case 10000: hr = wrap_simple_pat<IInvokeProvider_, ComInvokePattern, &IID_IInvokeProvider_>(prov_pat, out); break;
@@ -1432,14 +1560,23 @@ static HRESULT wrap_pattern_provider(int pid, IUnknown *prov_pat, bool is_v8, IU
     case 10024: {
         ITextProvider_ *p1 = nullptr;
         ITextProvider2_ *p2 = nullptr;
-        prov_pat->QueryInterface(IID_ITextProvider2_, (void **)&p2);
-        if (!p2) prov_pat->QueryInterface(IID_ITextProvider_, (void **)&p1);
+        if (uia_qi_safe(prov_pat, IID_ITextProvider2_, (void **)&p2) == S_OK && p2) {
+            refs.hold(p2, uia_release_com);
+            if (tt::com_addref_safe(p2)) { p1 = p2; refs.hold(p1, uia_release_com); }
+        } else {
+            p2 = nullptr;
+            if (uia_qi_safe(prov_pat, IID_ITextProvider_, (void **)&p1) == S_OK && p1)
+                refs.hold(p1, uia_release_com);
+            else
+                p1 = nullptr;
+        }
         if (p1 || p2) {
             auto *w = new (std::nothrow) ComTextPattern(p1, p2, pid == 10024, is_v8);
-            if (p1) p1->Release();
-            if (p2) p2->Release();
             if (!w) return E_OUTOFMEMORY;
-            *out = static_cast<IUnknown *>(w);
+            if (p1) refs.give(p1);
+            if (p2) refs.give(p2);
+            IUnknown *res = static_cast<IUnknown *>(w);
+            if (!uia_poke(out, res)) { w->Release(); return E_POINTER; }
             hr = S_OK;
         }
         break;
@@ -1449,14 +1586,23 @@ static HRESULT wrap_pattern_provider(int pid, IUnknown *prov_pat, bool is_v8, IU
     case 10028: {
         ITransformProvider_ *p1 = nullptr;
         ITransformProvider2_ *p2 = nullptr;
-        prov_pat->QueryInterface(IID_ITransformProvider2_, (void **)&p2);
-        if (!p2) prov_pat->QueryInterface(IID_ITransformProvider_, (void **)&p1);
+        if (uia_qi_safe(prov_pat, IID_ITransformProvider2_, (void **)&p2) == S_OK && p2) {
+            refs.hold(p2, uia_release_com);
+            if (tt::com_addref_safe(p2)) { p1 = p2; refs.hold(p1, uia_release_com); }
+        } else {
+            p2 = nullptr;
+            if (uia_qi_safe(prov_pat, IID_ITransformProvider_, (void **)&p1) == S_OK && p1)
+                refs.hold(p1, uia_release_com);
+            else
+                p1 = nullptr;
+        }
         if (p1 || p2) {
             auto *w = new (std::nothrow) ComTransformPattern(p1, p2, pid == 10028);
-            if (p1) p1->Release();
-            if (p2) p2->Release();
             if (!w) return E_OUTOFMEMORY;
-            *out = static_cast<IUnknown *>(w);
+            if (p1) refs.give(p1);
+            if (p2) refs.give(p2);
+            IUnknown *res = static_cast<IUnknown *>(w);
+            if (!uia_poke(out, res)) { w->Release(); return E_POINTER; }
             hr = S_OK;
         }
         break;
@@ -1478,16 +1624,10 @@ static HRESULT wrap_pattern_provider(int pid, IUnknown *prov_pat, bool is_v8, IU
     case 10033: hr = wrap_v8_pat<ICustomNavigationProvider_, ComCustomNavigationPattern, &IID_ICustomNavigationProvider_>(prov_pat, is_v8, out); break;
     default: break;
     }
-    if (hr == S_OK) {
-        prov_pat->Release();
-        return S_OK;
-    }
-    if (hr < 0) {
-        prov_pat->Release();
-        return hr;
-    }
+    if (hr == S_OK || hr < 0) return hr;
     /* Custom pattern or already-client-wrapped provider: pass through owned reference */
-    *out = prov_pat;
+    if (!uia_poke(out, prov_pat)) return E_POINTER;
+    refs.give(prov_pat);
     return S_OK;
 }
 
@@ -1507,11 +1647,30 @@ class ComProxyFactoryEntry final : public tt::Com<ComProxyFactoryEntry, IUIAutom
     {
         return ((uint64_t)(uint32_t)eventId << 32) | (uint32_t)propId;
     }
+    static bool read_bounded_wstr(const WCHAR *s, std::u16string &val)
+    {
+        if (!s) return true;
+        if (!tt_mem_readable(s, sizeof(WCHAR))) return false;
+        WCHAR ch = 0;
+        for (size_t i = 0; i < 4096; ++i) {
+            if (!tt_peek_copy(&ch, s + i, sizeof(ch))) break;
+            if (!ch) break;
+            val.push_back((char16_t)ch);
+        }
+        return true;
+    }
 public:
-    explicit ComProxyFactoryEntry(IUIAutomationProxyFactory_ *f) : factory_(f) { if (factory_) factory_->AddRef(); }
+    explicit ComProxyFactoryEntry(IUIAutomationProxyFactory_ *f) : factory_(nullptr)
+    {
+        if (f) {
+            tt::UnwindUndo self_u(this, [](void *p) { delete static_cast<ComProxyFactoryEntry *>(p); });
+            if (tt::com_addref_safe(f)) factory_ = f;
+            self_u.end();
+        }
+    }
     ~ComProxyFactoryEntry()
     {
-        if (factory_) factory_->Release();
+        tt::com_release_safe(factory_);
         pthread_mutex_destroy(&mu_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1523,8 +1682,11 @@ public:
     HRESULT WINAPI get_ProxyFactory(IUIAutomationProxyFactory_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = factory_;
-        if (factory_) factory_->AddRef();
+        *out = nullptr;
+        if (!factory_) return S_OK;
+        UiaSelfPin<ComProxyFactoryEntry> self_pin(this);
+        if (!tt::com_addref_safe(factory_)) return E_FAIL;
+        if (!uia_poke(out, factory_)) { tt::com_release_safe(factory_); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_ClassName(BSTR *out) override
@@ -1533,8 +1695,10 @@ public:
         pthread_mutex_lock(&mu_);
         std::u16string copy = class_name_;
         pthread_mutex_unlock(&mu_);
-        *out = tt_SysAllocString(reinterpret_cast<const WCHAR *>(copy.c_str()));
-        return *out ? S_OK : E_OUTOFMEMORY;
+        BSTR b = tt_SysAllocString(reinterpret_cast<const WCHAR *>(copy.c_str()));
+        if (!b) return E_OUTOFMEMORY;
+        if (!uia_poke(out, b)) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI get_ImageName(BSTR *out) override
     {
@@ -1542,8 +1706,10 @@ public:
         pthread_mutex_lock(&mu_);
         std::u16string copy = image_name_;
         pthread_mutex_unlock(&mu_);
-        *out = tt_SysAllocString(reinterpret_cast<const WCHAR *>(copy.c_str()));
-        return *out ? S_OK : E_OUTOFMEMORY;
+        BSTR b = tt_SysAllocString(reinterpret_cast<const WCHAR *>(copy.c_str()));
+        if (!b) return E_OUTOFMEMORY;
+        if (!uia_poke(out, b)) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI get_AllowSubstringMatch(BOOL *out) override
     {
@@ -1569,24 +1735,14 @@ public:
     HRESULT WINAPI put_ClassName(const WCHAR *s) override
     {
         std::u16string val;
-        if (s) {
-            if (!tt_mem_readable(s, sizeof(WCHAR))) return E_INVALIDARG;
-            size_t len = 0;
-            while (len < 4096 && tt_mem_readable(s + len, sizeof(WCHAR)) && s[len]) ++len;
-            val.assign(reinterpret_cast<const char16_t *>(s), len);
-        }
+        if (!read_bounded_wstr(s, val)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); class_name_ = std::move(val); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI put_ImageName(const WCHAR *s) override
     {
         std::u16string val;
-        if (s) {
-            if (!tt_mem_readable(s, sizeof(WCHAR))) return E_INVALIDARG;
-            size_t len = 0;
-            while (len < 4096 && tt_mem_readable(s + len, sizeof(WCHAR)) && s[len]) ++len;
-            val.assign(reinterpret_cast<const char16_t *>(s), len);
-        }
+        if (!read_bounded_wstr(s, val)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); image_name_ = std::move(val); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -1614,12 +1770,14 @@ public:
                 return E_INVALIDARG;
             if (cnt > 0) {
                 UINT *data = nullptr;
-                if (sa_access(winEvents, (void **)&data) < 0 || !data || !tt_mem_readable(data, bytes)) {
+                if (sa_access(winEvents, (void **)&data) < 0 || !data) {
                     if (data) sa_unaccess(winEvents);
                     return E_INVALIDARG;
                 }
-                evs.assign(data, data + cnt);
+                evs.resize(cnt);
+                bool ok = tt_peek_copy(evs.data(), data, bytes);
                 sa_unaccess(winEvents);
+                if (!ok) return E_INVALIDARG;
             }
         }
         pthread_mutex_lock(&mu_);
@@ -1646,7 +1804,7 @@ public:
                 sa_unaccess(sa);
             }
         }
-        *winEvents = sa;
+        if (!uia_poke(winEvents, sa)) { sa_destroy(sa); return E_POINTER; }
         return S_OK;
     }
 };
@@ -1666,9 +1824,18 @@ class ComProxyFactoryMapping final : public tt::Com<ComProxyFactoryMapping, IUIA
             }
         }
     };
+    static void drop_slot_vec(void *p)
+    {
+        auto *v = static_cast<std::vector<EntrySlot *> *>(p);
+        for (auto *s : *v) if (s) s->dec();
+        delete v;
+    }
+    static void drop_slot_one(void *p) { if (p) static_cast<EntrySlot *>(p)->dec(); }
+
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<EntrySlot *> entries_;
 
+    /* Snapshot SAFEARRAY pointers and immediately unlock BEFORE any guest QI. */
     static HRESULT extract_entries(SAFEARRAY *sa, std::vector<EntrySlot *> &out)
     {
         if (!sa) return S_OK;
@@ -1676,30 +1843,32 @@ class ComProxyFactoryMapping final : public tt::Com<ComProxyFactoryMapping, IUIA
         if (!sa_validate_1d(sa, sizeof(IUnknown *), VT_EMPTY, true, 1024, &cnt, &bytes))
             return E_INVALIDARG;
         if (cnt == 0) return S_OK;
+        tt::CallRefs refs;
+        auto *raw_ptrs = new (std::nothrow) std::vector<IUnknown *>(cnt);
+        auto *staged = new (std::nothrow) std::vector<EntrySlot *>();
+        if (!raw_ptrs || !staged) { delete raw_ptrs; delete staged; return E_OUTOFMEMORY; }
+        refs.hold(raw_ptrs, [](void *p) { delete static_cast<std::vector<IUnknown *> *>(p); });
+        refs.hold(staged, drop_slot_vec);
         IUnknown **data = nullptr;
-        if (sa_access(sa, (void **)&data) < 0 || !data || !tt_mem_readable(data, bytes)) {
+        if (sa_access(sa, (void **)&data) < 0 || !data) {
             if (data) sa_unaccess(sa);
             return E_INVALIDARG;
         }
-        for (size_t i = 0; i < cnt; ++i) {
-            IUIAutomationProxyFactoryEntry_ *e = nullptr;
-            if (!data[i] || data[i]->QueryInterface(IID_IUIAutomationProxyFactoryEntry_, (void **)&e) != S_OK || !e) {
-                sa_unaccess(sa);
-                for (auto *x : out) x->dec();
-                out.clear();
-                return E_INVALIDARG;
-            }
-            EntrySlot *s = new (std::nothrow) EntrySlot(e);
-            if (!s) {
-                e->Release();
-                sa_unaccess(sa);
-                for (auto *x : out) x->dec();
-                out.clear();
-                return E_OUTOFMEMORY;
-            }
-            out.push_back(s);
-        }
+        bool ok_copy = tt_peek_copy(raw_ptrs->data(), data, bytes);
         sa_unaccess(sa);
+        if (!ok_copy) return E_INVALIDARG;
+        for (size_t i = 0; i < cnt; ++i) {
+            IUnknown *elem = (*raw_ptrs)[i];
+            IUIAutomationProxyFactoryEntry_ *e = nullptr;
+            if (!elem || uia_qi_safe(elem, IID_IUIAutomationProxyFactoryEntry_, (void **)&e) != S_OK || !e)
+                return E_INVALIDARG;
+            refs.hold(e, uia_release_com);
+            EntrySlot *s = new (std::nothrow) EntrySlot(e);
+            if (!s) return E_OUTOFMEMORY;
+            refs.give(e);
+            staged->push_back(s);
+        }
+        out.swap(*staged);
         return S_OK;
     }
 public:
@@ -1725,25 +1894,35 @@ public:
     {
         if (!table || !tt_mem_writable(table, sizeof *table)) return E_POINTER;
         *table = nullptr;
-        std::vector<EntrySlot *> snap;
+        UiaSelfPin<ComProxyFactoryMapping> self_pin(this);
+        tt::CallRefs refs;
+        auto *snap = new (std::nothrow) std::vector<EntrySlot *>();
+        if (!snap) return E_OUTOFMEMORY;
+        refs.hold(snap, drop_slot_vec);
         pthread_mutex_lock(&mu_);
-        snap = entries_;
-        for (auto *s : snap) if (s) s->inc();
+        *snap = entries_;
+        for (auto *s : *snap) if (s) s->inc();
         pthread_mutex_unlock(&mu_);
-        SAFEARRAY *sa = sa_create_vec(VT_UNKNOWN, 0, (ULONG)snap.size());
-        if (!sa) { for (auto *s : snap) if (s) s->dec(); return E_OUTOFMEMORY; }
-        for (size_t i = 0; i < snap.size(); ++i) {
+        SAFEARRAY *sa = sa_create_vec(VT_UNKNOWN, 0, (ULONG)snap->size());
+        if (!sa) return E_OUTOFMEMORY;
+        refs.hold(sa, uia_destroy_sa);
+        for (size_t i = 0; i < snap->size(); ++i) {
             LONG idx = (LONG)i;
-            sa_put_elem(sa, &idx, snap[i]->e);
-            snap[i]->dec();
+            EntrySlot *s = (*snap)[i];
+            if (s) {
+                HRESULT phr = sa_put_elem(sa, &idx, s->e);
+                if (phr < 0) return phr;
+            }
         }
-        *table = sa;
+        if (!uia_poke(table, sa)) return E_POINTER;
+        refs.give(sa);
         return S_OK;
     }
     HRESULT WINAPI GetEntry(UINT index, IUIAutomationProxyFactoryEntry_ **entry) override
     {
         if (!entry || !tt_mem_writable(entry, sizeof *entry)) return E_POINTER;
         *entry = nullptr;
+        UiaSelfPin<ComProxyFactoryMapping> self_pin(this);
         EntrySlot *slot = nullptr;
         pthread_mutex_lock(&mu_);
         if (index >= entries_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
@@ -1751,56 +1930,72 @@ public:
         if (slot) slot->inc();
         pthread_mutex_unlock(&mu_);
         if (slot) {
-            *entry = slot->e;
-            if (*entry) (*entry)->AddRef();
-            slot->dec();
+            tt::CallRefs refs;
+            refs.hold(slot, drop_slot_one);
+            IUIAutomationProxyFactoryEntry_ *e = slot->e;
+            if (e) {
+                if (!tt::com_addref_safe(e)) return E_FAIL;
+                if (!uia_poke(entry, e)) { tt::com_release_safe(e); return E_POINTER; }
+            }
         }
         return S_OK;
     }
     HRESULT WINAPI SetTable(SAFEARRAY *factoryList) override
     {
+        UiaSelfPin<ComProxyFactoryMapping> self_pin(this);
+        tt::CallRefs refs;
+        auto *old = new (std::nothrow) std::vector<EntrySlot *>();
+        if (!old) return E_OUTOFMEMORY;
+        refs.hold(old, drop_slot_vec);
         std::vector<EntrySlot *> incoming;
         HRESULT hr = extract_entries(factoryList, incoming);
         if (hr < 0) return hr;
-        std::vector<EntrySlot *> old;
         pthread_mutex_lock(&mu_);
-        old.swap(entries_);
+        old->swap(entries_);
         entries_ = std::move(incoming);
         pthread_mutex_unlock(&mu_);
-        for (auto *s : old) if (s) s->dec();
         return S_OK;
     }
     HRESULT WINAPI InsertEntries(UINT before, SAFEARRAY *factoryList) override
     {
-        std::vector<EntrySlot *> incoming;
-        HRESULT hr = extract_entries(factoryList, incoming);
+        UiaSelfPin<ComProxyFactoryMapping> self_pin(this);
+        tt::CallRefs refs;
+        auto *incoming = new (std::nothrow) std::vector<EntrySlot *>();
+        if (!incoming) return E_OUTOFMEMORY;
+        refs.hold(incoming, drop_slot_vec);
+        HRESULT hr = extract_entries(factoryList, *incoming);
         if (hr < 0) return hr;
         pthread_mutex_lock(&mu_);
         if (before > entries_.size()) {
             pthread_mutex_unlock(&mu_);
-            for (auto *s : incoming) if (s) s->dec();
             return E_INVALIDARG;
         }
-        entries_.insert(entries_.begin() + (ptrdiff_t)before, incoming.begin(), incoming.end());
+        entries_.insert(entries_.begin() + (ptrdiff_t)before, incoming->begin(), incoming->end());
+        incoming->clear();
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI InsertEntry(UINT before, IUIAutomationProxyFactoryEntry_ *factory) override
     {
         if (!factory) return E_INVALIDARG;
+        UiaSelfPin<ComProxyFactoryMapping> self_pin(this);
+        tt::CallRefs refs;
         IUIAutomationProxyFactoryEntry_ *qi_e = nullptr;
-        if (factory->QueryInterface(IID_IUIAutomationProxyFactoryEntry_, (void **)&qi_e) != S_OK || !qi_e)
+        if (uia_qi_safe(factory, IID_IUIAutomationProxyFactoryEntry_, (void **)&qi_e) != S_OK || !qi_e)
             return E_INVALIDARG;
+        refs.hold(qi_e, uia_release_com);
         EntrySlot *slot = new (std::nothrow) EntrySlot(qi_e);
-        if (!slot) { qi_e->Release(); return E_OUTOFMEMORY; }
+        if (!slot) return E_OUTOFMEMORY;
+        refs.give(qi_e);
+        refs.hold(slot, drop_slot_one);
         pthread_mutex_lock(&mu_);
         if (before > entries_.size()) {
             pthread_mutex_unlock(&mu_);
-            slot->dec();
             return E_INVALIDARG;
         }
         entries_.insert(entries_.begin() + (ptrdiff_t)before, slot);
         pthread_mutex_unlock(&mu_);
+        refs.give(slot);
         return S_OK;
     }
     HRESULT WINAPI RemoveEntry(UINT index) override
@@ -1816,11 +2011,13 @@ public:
     }
     HRESULT WINAPI ClearTable() override
     {
-        std::vector<EntrySlot *> old;
+        tt::CallRefs refs;
+        auto *old = new (std::nothrow) std::vector<EntrySlot *>();
+        if (!old) return E_OUTOFMEMORY;
+        refs.hold(old, drop_slot_vec);
         pthread_mutex_lock(&mu_);
-        old.swap(entries_);
+        old->swap(entries_);
         pthread_mutex_unlock(&mu_);
-        for (auto *s : old) if (s) s->dec();
         return S_OK;
     }
     HRESULT WINAPI RestoreDefaultTable() override
@@ -1878,13 +2075,13 @@ public:
     }
     ~ComEventHandlerGroup()
     {
-        for (auto &x : ev_items) if (x.h) x.h->Release();
-        for (auto &x : prop_items) if (x.h) x.h->Release();
-        for (auto &x : struct_items) if (x.h) x.h->Release();
-        for (auto &x : textedit_items) if (x.h) x.h->Release();
-        for (auto &x : changes_items) if (x.h) x.h->Release();
-        for (auto &x : notif_items) if (x.h) x.h->Release();
-        for (auto &x : activetext_items) if (x.h) x.h->Release();
+        for (auto &x : ev_items) tt::com_release_safe(x.h);
+        for (auto &x : prop_items) tt::com_release_safe(x.h);
+        for (auto &x : struct_items) tt::com_release_safe(x.h);
+        for (auto &x : textedit_items) tt::com_release_safe(x.h);
+        for (auto &x : changes_items) tt::com_release_safe(x.h);
+        for (auto &x : notif_items) tt::com_release_safe(x.h);
+        for (auto &x : activetext_items) tt::com_release_safe(x.h);
         pthread_mutex_destroy(&mu);
     }
     static ComEventHandlerGroup *acquire_group(IUIAutomationEventHandlerGroup_ *g)
@@ -1916,7 +2113,8 @@ public:
                                                             IUIAutomationActiveTextPositionChangedEventHandler_ *h) override
     {
         if (!h) return E_POINTER;
-        h->AddRef();
+        UiaSelfPin<ComEventHandlerGroup> self_pin(this);
+        if (!tt::com_addref_safe(h)) return E_INVALIDARG;
         pthread_mutex_lock(&mu);
         activetext_items.push_back({ scope, h });
         pthread_mutex_unlock(&mu);
@@ -1927,7 +2125,8 @@ public:
     {
         if (!h) return E_POINTER;
         if (eventId == EVT_AutomationFocusChanged) return E_INVALIDARG;
-        h->AddRef();
+        UiaSelfPin<ComEventHandlerGroup> self_pin(this);
+        if (!tt::com_addref_safe(h)) return E_INVALIDARG;
         pthread_mutex_lock(&mu);
         ev_items.push_back({ eventId, scope, h });
         pthread_mutex_unlock(&mu);
@@ -1942,19 +2141,27 @@ public:
         if (changesCount < 0 || changesCount > 512 ||
             (changesCount > 0 && (__builtin_mul_overflow((size_t)changesCount, sizeof(int), &bytes) || !changeTypes || !tt_mem_readable(changeTypes, bytes))))
             return E_INVALIDARG;
+        UiaSelfPin<ComEventHandlerGroup> self_pin(this);
+        if (!tt::com_addref_safe(h)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        refs.hold(h, uia_release_com);
         std::vector<int> tv;
-        if (changesCount > 0) { tv.resize((size_t)changesCount); memcpy(tv.data(), changeTypes, bytes); }
-        h->AddRef();
+        if (changesCount > 0) {
+            tv.resize((size_t)changesCount);
+            if (!tt_peek_copy(tv.data(), changeTypes, bytes)) return E_INVALIDARG;
+        }
         pthread_mutex_lock(&mu);
         changes_items.push_back({ scope, std::move(tv), h });
         pthread_mutex_unlock(&mu);
+        refs.give(h);
         return S_OK;
     }
     HRESULT WINAPI AddNotificationEventHandler(int scope, IUIAutomationCacheRequest_ *,
                                                IUIAutomationNotificationEventHandler_ *h) override
     {
         if (!h) return E_POINTER;
-        h->AddRef();
+        UiaSelfPin<ComEventHandlerGroup> self_pin(this);
+        if (!tt::com_addref_safe(h)) return E_INVALIDARG;
         pthread_mutex_lock(&mu);
         notif_items.push_back({ scope, h });
         pthread_mutex_unlock(&mu);
@@ -1969,19 +2176,27 @@ public:
         if (cnt < 0 || cnt > 512 ||
             (cnt > 0 && (__builtin_mul_overflow((size_t)cnt, sizeof(int), &bytes) || !props || !tt_mem_readable(props, bytes))))
             return E_INVALIDARG;
+        UiaSelfPin<ComEventHandlerGroup> self_pin(this);
+        if (!tt::com_addref_safe(h)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        refs.hold(h, uia_release_com);
         std::vector<int> pv;
-        if (cnt > 0) { pv.resize((size_t)cnt); memcpy(pv.data(), props, bytes); }
-        h->AddRef();
+        if (cnt > 0) {
+            pv.resize((size_t)cnt);
+            if (!tt_peek_copy(pv.data(), props, bytes)) return E_INVALIDARG;
+        }
         pthread_mutex_lock(&mu);
         prop_items.push_back({ scope, h, std::move(pv) });
         pthread_mutex_unlock(&mu);
+        refs.give(h);
         return S_OK;
     }
     HRESULT WINAPI AddStructureChangedEventHandler(int scope, IUIAutomationCacheRequest_ *,
                                                    IUIAutomationStructureChangedEventHandler_ *h) override
     {
         if (!h) return E_POINTER;
-        h->AddRef();
+        UiaSelfPin<ComEventHandlerGroup> self_pin(this);
+        if (!tt::com_addref_safe(h)) return E_INVALIDARG;
         pthread_mutex_lock(&mu);
         struct_items.push_back({ scope, h });
         pthread_mutex_unlock(&mu);
@@ -1991,7 +2206,8 @@ public:
                                                       IUIAutomationTextEditTextChangedEventHandler_ *h) override
     {
         if (!h) return E_POINTER;
-        h->AddRef();
+        UiaSelfPin<ComEventHandlerGroup> self_pin(this);
+        if (!tt::com_addref_safe(h)) return E_INVALIDARG;
         pthread_mutex_lock(&mu);
         textedit_items.push_back({ scope, changeType, h });
         pthread_mutex_unlock(&mu);
@@ -2004,16 +2220,32 @@ public:
 class ComPatternInstance final : public tt::Com<ComPatternInstance, IUIAutomationPatternInstance_> {
     IUnknown *target_ = nullptr;
     IUIAutomationPatternHandler_ *handler_ = nullptr;
-public:
-    ComPatternInstance(IUnknown *target, IUIAutomationPatternHandler_ *handler) : target_(target), handler_(handler)
+    static size_t uia_type_size(int type)
     {
-        if (target_) target_->AddRef();
-        if (handler_) handler_->AddRef();
+        if (type & 0x00010000 /* Array */) return sizeof(SAFEARRAY *);
+        switch (type & 0xFFFF) {
+        case 0x1: /* Int */
+        case 0x2: /* Bool */ return sizeof(int);
+        case 0x3: /* String */
+        case 0x7: /* Element */ return sizeof(void *);
+        case 0x4: /* Double */ return sizeof(double);
+        case 0x5: /* Point */ return sizeof(UiaPoint_);
+        case 0x6: /* Rect */ return 4 * sizeof(double);
+        default: return sizeof(int);
+        }
+    }
+public:
+    ComPatternInstance(IUnknown *target, IUIAutomationPatternHandler_ *handler)
+    {
+        tt::UnwindUndo self_u(this, [](void *p) { delete static_cast<ComPatternInstance *>(p); });
+        if (target && tt::com_addref_safe(target)) target_ = target;
+        if (handler && tt::com_addref_safe(handler)) handler_ = handler;
+        self_u.end();
     }
     ~ComPatternInstance()
     {
-        if (handler_) handler_->Release();
-        if (target_) target_->Release();
+        tt::com_release_safe(handler_);
+        tt::com_release_safe(target_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2024,10 +2256,16 @@ public:
     HRESULT WINAPI GetProperty(UINT index, BOOL cached, int type, void *pPtr) override
     {
         (void)cached;
-        if (!pPtr || !tt_mem_writable(pPtr, sizeof(int))) return E_POINTER;
+        if (!pPtr || !tt_mem_writable(pPtr, uia_type_size(type))) return E_POINTER;
         if (!handler_ || !target_) return UIA_E_NOTSUPPORTED_;
-        UIAutomationParameter_ param = { type | 0x00020000 /* Out */, pPtr };
-        return handler_->Dispatch(target_, index, &param, 1);
+        tt::GuestScratch<UIAutomationParameter_> param;
+        if (!param) return E_OUTOFMEMORY;
+        tt::UnwindUndo p_u(param.heap ? (void *)param.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+        param.get()->type = type | 0x00020000 /* Out */;
+        param.get()->pData = pPtr;
+        HRESULT hr = uia_prov_call(this, handler_, 4, [&](auto *h) { return h->Dispatch(target_, index, param.get(), 1); });
+        p_u.end();
+        return hr;
     }
     HRESULT WINAPI CallMethod(UINT index, const UIAutomationParameter_ *pParams, UINT cParams) override
     {
@@ -2036,7 +2274,7 @@ public:
                             !pParams || !tt_mem_readable(pParams, bytes)))
             return E_INVALIDARG;
         if (!handler_ || !target_) return UIA_E_NOTSUPPORTED_;
-        return handler_->Dispatch(target_, index, pParams, cParams);
+        return uia_prov_call(this, handler_, 4, [&](auto *h) { return h->Dispatch(target_, index, pParams, cParams); });
     }
 };
 
