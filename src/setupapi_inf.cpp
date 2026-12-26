@@ -1950,6 +1950,12 @@ bool make_dirs(const ustr &win)
  * operation is in the prefix's own trust domain. */
 bool in_drive_c(const ustr &win, bool allow_leaf_symlink = false)
 {
+    /* Check raw win before tt_win_to_unix(), which strips trailing slashes and normalizes ./.. */
+    if (allow_leaf_symlink) {
+        size_t wsl = win.find_last_of(u"\\/");
+        ustr wleaf = (wsl == ustr::npos) ? win : win.substr(wsl + 1);
+        if (wleaf.empty() || wleaf == u"." || wleaf == u"..") allow_leaf_symlink = false;
+    }
     char *u = tt_win_to_unix(u8(win).c_str());
     if (!u) return false;
     std::string p = u;
@@ -1961,9 +1967,7 @@ bool in_drive_c(const ustr &win, bool allow_leaf_symlink = false)
         p = std::string(cwd) + "/" + p;
         free(cwd);
     }
-    bool trailing_slash = p.size() > 1 && p.back() == '/';
     while (p.size() > 1 && p.back() == '/') p.pop_back();
-    if (trailing_slash) allow_leaf_symlink = false;
 
     char *dc = realpath((std::string(tt_prefix) + "/drive_c").c_str(), nullptr);
     if (!dc) return false;
@@ -1998,22 +2002,33 @@ bool in_drive_c(const ustr &win, bool allow_leaf_symlink = false)
         ok = resolve_path(p, full) && under_dc(full, false);
     } else {
         /* Validate the parent directory resolves strictly inside drive_c (never traversing escaping
-         * or dangling directory symlinks); a leaf symlink is allowed because callers unlink it first. */
+         * or dangling directory symlinks); a leaf file/dangling symlink is allowed because callers
+         * unlink it first, while a symlink to a directory must resolve strictly inside drive_c. */
         size_t sl = p.find_last_of('/');
         if (sl != std::string::npos && sl > 0) {
             std::string leaf = p.substr(sl + 1);
             if (!leaf.empty() && leaf != "." && leaf != "..") {
                 std::string rparent;
-                ok = resolve_path(p.substr(0, sl), rparent) && under_dc(rparent, true);
+                if (resolve_path(p.substr(0, sl), rparent) && under_dc(rparent, true)) {
+                    std::string lp = rparent + "/" + leaf;
+                    struct stat lst{}, tst{};
+                    if (!lstat(lp.c_str(), &lst) && S_ISLNK(lst.st_mode) && !stat(lp.c_str(), &tst) && S_ISDIR(tst.st_mode)) {
+                        std::string full;
+                        ok = resolve_path(lp, full) && under_dc(full, false);
+                    } else {
+                        ok = true;
+                    }
+                }
             }
         }
     }
     free(dc);
     return ok;
 }
-/* Prepare an overwrite target strictly inside drive_c: unlink any leaf symlink (e.g. Proton/Wine
- * builtin symlinks) so writes never follow outside drive_c, and clear FILE_ATTRIBUTE_READONLY on
- * existing regular files so CREATE_ALWAYS / tt_copy_file_over succeeds. */
+/* Prepare an overwrite target strictly inside drive_c: unlink any leaf file/dangling symlink
+ * (e.g. Proton/Wine builtin symlinks, never directory symlinks) so writes never follow outside
+ * drive_c, and clear FILE_ATTRIBUTE_READONLY on existing regular files so CREATE_ALWAYS /
+ * tt_copy_file_over succeeds. */
 void prepare_overwrite(const ustr &dst, bool clear_readonly = true)
 {
     if (!in_drive_c(dst, true)) return;
@@ -2022,7 +2037,10 @@ void prepare_overwrite(const ustr &dst, bool clear_readonly = true)
     struct stat st;
     if (!lstat(u, &st)) {
         if (S_ISLNK(st.st_mode)) {
-            if (unlink(u) == 0) tt_ci_cache_invalidate_dir(u);
+            struct stat ts{};
+            if (stat(u, &ts) != 0 || !S_ISDIR(ts.st_mode)) {
+                if (unlink(u) == 0) tt_ci_cache_invalidate_dir(u);
+            }
         } else if (clear_readonly && S_ISREG(st.st_mode)) {
             if (!(st.st_mode & 0200)) chmod(u, (st.st_mode | 0200) & 07777);
             DWORD a = k32<DWORD (WINAPI *)(const WCHAR *)>("GetFileAttributesW")(wc(dst));
@@ -2176,7 +2194,14 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
             while (r == FILEOP_DOIT) {
                 if (!in_drive_c(s, true) || !in_drive_c(t, true)) set_error(ERR_ACCESS_DENIED);
                 else {
-                    if (!ieq(full_path(s), full_path(t))) prepare_overwrite(t, false);
+                    char *us = tt_win_to_unix(u8(s).c_str());
+                    char *ut = tt_win_to_unix(u8(t).c_str());
+                    struct stat ss{}, ts{};
+                    bool can_unlink_dst = us && ut && !lstat(us, &ss) &&
+                                          (lstat(ut, &ts) != 0 || ss.st_dev != ts.st_dev || ss.st_ino != ts.st_ino);
+                    free(us);
+                    free(ut);
+                    if (can_unlink_dst) prepare_overwrite(t, false);
                     if (k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *)>("MoveFileW")(wc(s), wc(t))) break;
                 }
                 DWORD e = last_error();
@@ -7476,6 +7501,7 @@ WINAPI LONG tt_DriverStoreFindDriverPackageA(const char *inf_path, void *unk1, v
             typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
             typedef BOOL (WINAPI *ch_t)(HANDLE);
             auto wf = k32<wf_t>("WriteFile");
+            prepare_overwrite(dst_file);
             HANDLE hf = k32<cf_t>("CreateFileW")(wc(dst_file), 0x40000000u, 0, nullptr, 2 /* CREATE_ALWAYS */, 0x80, nullptr);
             if (hf == (HANDLE)-1) {
                 err = last_error() ? last_error() : ERR_ACCESS_DENIED;

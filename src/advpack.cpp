@@ -1252,7 +1252,9 @@ void prepare_overwrite_adv(const ustr &win, bool unlink_symlink)
     struct stat st;
     if (!lstat(u, &st)) {
         if (S_ISLNK(st.st_mode)) {
-            if (unlink_symlink && tt_in_drive_c_w(wc(win), true) && unlink(u) == 0)
+            struct stat ts{};
+            if (unlink_symlink && (stat(u, &ts) != 0 || !S_ISDIR(ts.st_mode)) &&
+                tt_in_drive_c_w(wc(win), true) && unlink(u) == 0)
                 tt_ci_cache_invalidate_dir(u);
         } else if (S_ISREG(st.st_mode)) {
             if (!(st.st_mode & 0200) && tt_in_drive_c_w(wc(win), true)) chmod(u, (st.st_mode | 0200) & 07777);

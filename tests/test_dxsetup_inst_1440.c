@@ -82,6 +82,7 @@ typedef BOOL   (WINAPI *pSetupCommitFileQueueA)(HWND, HANDLE, PSP_FILE_CALLBACK_
 typedef BOOL   (WINAPI *pSetupIterateCabinetW)(PCWSTR, DWORD, PSP_FILE_CALLBACK_W_T, PVOID);
 typedef BOOL   (WINAPI *pSetupInstallFileExW)(HANDLE, PVOID, PCWSTR, PCWSTR, PCWSTR, DWORD, PSP_FILE_CALLBACK_W_T, PVOID, PBOOL);
 typedef DWORD  (WINAPI *ppSetupInstallCatalog)(PCWSTR, PCWSTR, PWSTR);
+typedef DWORD  (WINAPI *ppSetupMakeSurePathExists)(PCWSTR);
 
 /* ---- advpack types & constants ---- */
 #define AIF_QUIET                   0x20000000u
@@ -295,6 +296,7 @@ int main(int argc, char **argv)
     pSetupIterateCabinetW       f_IterCab    = (pSetupIterateCabinetW)GetProcAddress(hsp, "SetupIterateCabinetW");
     pSetupInstallFileExW        f_InstFileEx = (pSetupInstallFileExW)GetProcAddress(hsp, "SetupInstallFileExW");
     ppSetupInstallCatalog       f_InstCat    = (ppSetupInstallCatalog)GetProcAddress(hsp, "pSetupInstallCatalog");
+    ppSetupMakeSurePathExists   f_MakePath   = (ppSetupMakeSurePathExists)GetProcAddress(hsp, "pSetupMakeSurePathExists");
     PSP_FILE_CALLBACK_W_T       f_DefCbW     = (PSP_FILE_CALLBACK_W_T)GetProcAddress(hsp, "SetupDefaultQueueCallbackW");
 
     pAdvInstallFileW            f_AdvInst    = (pAdvInstallFileW)GetProcAddress(hadv, "AdvInstallFileW");
@@ -302,7 +304,7 @@ int main(int argc, char **argv)
     pFileSaveRestoreW           f_SaveRest   = (pFileSaveRestoreW)GetProcAddress(hadv, "FileSaveRestoreW");
 
     CHECK(f_OpenInf && f_CloseInf && f_InstInf && f_OpenQ && f_CloseQ && f_QCopy && f_QDel && f_QRen &&
-          f_CommitW && f_CommitA && f_IterCab && f_InstFileEx && f_InstCat && f_DefCbW &&
+          f_CommitW && f_CommitA && f_IterCab && f_InstFileEx && f_InstCat && f_MakePath && f_DefCbW &&
           f_AdvInst && f_ExtFiles && f_SaveRest);
     if (g_fail) return 1;
 
@@ -407,6 +409,46 @@ int main(int argc, char **argv)
         CHECK(!ok && gle == ERROR_ACCESS_DENIED);
         wfmt(host_p, MAX_PATH, outside_dir, L"evil_ren.dll");
         CHECK(!file_exists_w(host_p));
+
+        /* R1 regression checks: trailing-slash escaping/dangling dir symlinks in pSetupMakeSurePathExists,
+         * directory symlink target protection in SetupInstallFileExW / SetupQueueCopyW, and failed/aliased rename
+         * leaving target leaf symlink intact */
+        CHECK(f_MakePath(L"C:\\windows\\escaped_dir\\") == ERROR_ACCESS_DENIED);
+        CHECK(f_MakePath(L"C:\\windows\\dangling_dir\\") == ERROR_ACCESS_DENIED);
+
+        SetLastError(0);
+        ok = f_InstFileEx(NULL, NULL, L"payload.dll", tmp_src,
+                          L"C:\\windows\\escaped_dir", 0, NULL, NULL, NULL);
+        CHECK(!ok && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0);
+        ok = f_InstFileEx(NULL, NULL, L"payload.dll", tmp_src,
+                          L"C:\\windows\\escaped_dir\\", 0, NULL, NULL, NULL);
+        CHECK(!ok && GetLastError() == ERROR_ACCESS_DENIED);
+
+        q = f_OpenQ();
+        CHECK(f_QCopy(q, tmp_src, NULL, L"payload.dll", NULL, NULL, L"C:\\windows", L"escaped_dir", 0));
+        SetLastError(0);
+        ok = f_CommitW(NULL, q, f_DefCbW, NULL);
+        gle = GetLastError();
+        f_CloseQ(q);
+        CHECK(!ok && gle == ERROR_ACCESS_DENIED);
+
+        /* Failed rename (missing source) must NOT unlink existing target leaf symlink */
+        q = f_OpenQ();
+        CHECK(f_QRen(q, tmp_src, L"no_such_src_1440.dll", syswow, L"ren_keep_link.dll"));
+        SetLastError(0);
+        ok = f_CommitW(NULL, q, f_DefCbW, NULL);
+        gle = GetLastError();
+        f_CloseQ(q);
+        CHECK(!ok && gle == ERROR_FILE_NOT_FOUND);
+        CHECK(read_eq_w(L"C:\\windows\\SysWOW64\\ren_keep_link.dll", "HOST_REN_KEEP_ORIG"));
+
+        /* Self-aliased rename (same target) must NOT unlink the leaf symlink */
+        q = f_OpenQ();
+        CHECK(f_QRen(q, syswow, L"ren_keep_link.dll", syswow, L"ren_keep_link.dll"));
+        f_CommitW(NULL, q, f_DefCbW, NULL);
+        f_CloseQ(q);
+        CHECK(read_eq_w(L"C:\\windows\\SysWOW64\\ren_keep_link.dll", "HOST_REN_KEEP_ORIG"));
     }
 
     /* ==== 3. DXS-2: Overwriting read-only files (SetFileAttributesW READONLY + host chmod 0444) ==== */
