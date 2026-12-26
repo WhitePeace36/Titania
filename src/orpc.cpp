@@ -1313,14 +1313,18 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
         return 0;
     }
     if (!m.ok) return (uintptr_t)E_NOTIMPL;
+    ProxyMgr *mgr = self->mgr;
+    mgr_addref(mgr);
+    tt::UnwindUndo mgr_undo(mgr, [](void *p) { mgr_release(static_cast<ProxyMgr *>(p)); });
     if (TT_64 && fregs) for (uint16_t i = 0; i < m.n; i++) if (m.p[i].fp && m.p[i].off <= 24) memcpy(args + m.p[i].off, &fregs[m.p[i].off / 8], 8);
     Ctx c; c.frame = args; c.m = &m; c.client = true;
     Wr w;
     TConns *tc = tconns_here();
     bool own_buf = !tc->buf_busy;   /* the thread's buffer, not a fresh one per call (a nested call makes its own) */
     if (own_buf) { tc->buf_busy = true; w.b.swap(tc->buf); }
+    tt::UnwindUndo buf_undo(own_buf ? tc : nullptr, [](void *p) { if (p) static_cast<TConns *>(p)->buf_busy = false; });
     msg_start(w);
-    w.peer = self->mgr->pid;
+    w.peer = mgr->pid;
     std::vector<ObjRef> exported;
     w.exported = &exported;
     HRESULT err = S_OK;
@@ -1334,12 +1338,13 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
         else if (pointer || p.t->kind == K_DISPPARAMS) w.v<uint8_t>(*(void **)slot != nullptr);
         err = w.err;
     }
-    Hdr h; Rd r; r.peer = self->mgr->pid;
+    Hdr h; Rd r; r.peer = mgr->pid;
     ConnGuard used_conn;
     HRESULT st = err;
     if (err < 0)   /* never sent: the references of our objects exported for it go again (review 103 F11) */
-        for (const ObjRef &ref : exported) unexport_ref(ref, self->mgr->pid);
-    else st = rpc(self->mgr->pid, w, M_CALL, self->mgr->oid, self->iid, idx, 0, &h, &r, &used_conn.c);
+        for (const ObjRef &ref : exported) unexport_ref(ref, mgr->pid);
+    else st = rpc(mgr->pid, w, M_CALL, mgr->oid, self->iid, idx, 0, &h, &r, &used_conn.c);
+    buf_undo.end();
     if (own_buf) { if (w.b.capacity() <= (1u << 20)) w.b.swap(tc->buf); tc->buf_busy = false; }
     if (st < 0) {
         tt_com_ei_set(nullptr);
@@ -1349,6 +1354,8 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
                 tt_mem_writable(*(void **)(args + p.off), p.t->sub->mem))
                 memset(*(void **)(args + p.off), 0, p.t->sub->mem);
         }
+        mgr_undo.end();
+        mgr_release(mgr);
         return (uintptr_t)(intptr_t)st;
     }
     HRESULT ret = r.v<int32_t>();
@@ -1397,8 +1404,10 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
     if (r.err >= 0) ei_read_and_set(r);
     else tt_com_ei_set(nullptr);
     used_conn.release();
-    if (r.err < 0) return (uintptr_t)(intptr_t)r.err;
-    return (uintptr_t)(intptr_t)ret;
+    HRESULT out_hr = (r.err < 0) ? r.err : ret;
+    mgr_undo.end();
+    mgr_release(mgr);
+    return (uintptr_t)(intptr_t)out_hr;
 }
 }
 extern "C" {

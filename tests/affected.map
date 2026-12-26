@@ -15409,3 +15409,17 @@ src/shobj.cpp                        ^test_h16_sib_core_1440\b
 src/debugapi.cpp                     ^test_h16_sib_core_1440\b
 src/dsound_capture.cpp               ^test_h16_sib_core_1440\b
 tests/test_h16_sib_core_1440.c       ^test_h16_sib_core_1440\b
+# test_h16_sib_mal_1440: Hunt-16 H16S-HOST-MALLOC-GUEST (11 files) + H16I-BONUS-ORPC1
+tests/test_h16_sib_mal_1440.c        ^test_h16_sib_mal_1440\b
+src/orpc.cpp                         ^test_h16_sib_mal_1440\b
+src/advapi32_ext.cpp                 ^test_h16_sib_mal_1440\b
+src/ddraw.cpp                        ^test_h16_sib_mal_1440\b
+src/ntdll_trace_ext.cpp              ^test_h16_sib_mal_1440\b
+src/perflib.cpp                      ^test_h16_sib_mal_1440\b
+src/p3_adsldpc.cpp                   ^test_h16_sib_mal_1440\b
+src/p3_kernel_sat.cpp                ^test_h16_sib_mal_1440\b
+src/p3_nobuiltin_a.cpp               ^test_h16_sib_mal_1440\b
+src/p3_zero_empty.cpp                ^test_h16_sib_mal_1440\b
+src/p4_tail_w2.cpp                   ^test_h16_sib_mal_1440\b
+src/wldap32.cpp                      ^test_h16_sib_mal_1440\b
+src/wpcap.cpp                        ^test_h16_sib_mal_1440\b

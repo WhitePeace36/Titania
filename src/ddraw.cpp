@@ -7094,7 +7094,7 @@ static HRESULT WINAPI tt_D3DMalloc(void **p_return, size_t size)
     if (!p_return || !tt_mem_writable(p_return, sizeof(void *))) return DDERR_OUTOFMEMORY;
     *p_return = nullptr;
     size_t alloc_sz = size ? size : 1;
-    void *p = calloc(1, alloc_sz);
+    void *p = tt_heap_alloc(alloc_sz, true);
     if (!p) return DDERR_OUTOFMEMORY;
     {
         tt::ScopedLock l(g_d3dim_alloc_mu);
@@ -7112,7 +7112,7 @@ static void WINAPI tt_D3DFree(void *p)
         tt::ScopedLock l(g_d3dim_alloc_mu);
         owned = g_d3dim_allocs.erase(p) > 0;
     }
-    if (owned) free(p);
+    if (owned) tt_heap_free(p);
 }
 
 static HRESULT WINAPI tt_D3DRealloc(void **p_return, size_t size)
@@ -7131,7 +7131,7 @@ static HRESULT WINAPI tt_D3DRealloc(void **p_return, size_t size)
         auto it = g_d3dim_allocs.find(old_p);
         if (it == g_d3dim_allocs.end()) return DDERR_INVALIDPARAMS;
         size_t old_sz = it->second;
-        np = realloc(old_p, size);
+        np = tt_heap_realloc(old_p, size, true);
         if (!np) return DDERR_OUTOFMEMORY;
         if (size > old_sz) memset((BYTE *)np + old_sz, 0, size - old_sz);
         g_d3dim_allocs.erase(it);

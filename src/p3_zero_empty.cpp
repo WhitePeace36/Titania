@@ -385,7 +385,7 @@ struct DdThkSurface {
     HDC active_dc = nullptr;
     HBITMAP_ active_bmp = nullptr;
     HGDIOBJ_ prev_bmp = nullptr;
-    std::unique_ptr<uint8_t[], decltype(&free)> pixels{nullptr, free};
+    std::unique_ptr<uint8_t[], decltype(&tt_heap_free)> pixels{nullptr, tt_heap_free};
     size_t pixels_size = 0;
     std::vector<HANDLE> attached;
 };
@@ -524,7 +524,7 @@ static WINAPI HANDLE tt_OsThunkDdCreateSurfaceObject(HANDLE hDirectDrawLocal, HA
     }
     surf->dd = hDirectDrawLocal;
     constexpr size_t kDefSurfBytes = 64u * 64u * 4u;
-    surf->pixels.reset((uint8_t *)calloc(1, kDefSurfBytes));
+    surf->pixels.reset((uint8_t *)tt_heap_alloc(kDefSurfBytes, true));
     if (!surf->pixels) {
         pthread_mutex_unlock(&g_ddthk_mu);
         return nullptr;
@@ -604,7 +604,7 @@ static WINAPI DWORD tt_OsThunkDdCreateSurface(HANDLE hDirectDraw, HANDLE *hSurfa
     surf->pitch = w * 4;
     size_t bytes = (size_t)w * (size_t)h * 4;
     if (bytes > 64u * 1024u * 1024u) bytes = 64u * 1024u * 1024u;
-    surf->pixels.reset((uint8_t *)calloc(1, bytes));
+    surf->pixels.reset((uint8_t *)tt_heap_alloc(bytes, true));
     if (!surf->pixels) {
         pthread_mutex_unlock(&g_ddthk_mu);
         puCreateSurfaceData->ddRVal = DDERR_OUTOFMEMORY_;
@@ -1576,7 +1576,7 @@ static std::unordered_set<void *> g_delta_allocs;
 
 static void *delta_alloc(size_t sz)
 {
-    void *p = malloc(sz ? sz : 1);
+    void *p = tt_heap_alloc(sz ? sz : 1, false);
     if (p) {
         pthread_mutex_lock(&g_delta_alloc_mu);
         g_delta_allocs.insert(p);
@@ -1597,7 +1597,7 @@ static WINAPI BOOL tt_DeltaFree(void *lpMemory)
     }
     g_delta_allocs.erase(it);
     pthread_mutex_unlock(&g_delta_alloc_mu);
-    free(lpMemory);
+    tt_heap_free(lpMemory);
     return TRUE;
 }
 

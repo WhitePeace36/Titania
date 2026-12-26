@@ -309,7 +309,7 @@ static bool wds_write_guest_data(const WdsDataStored &src, void *pData)
     case WDS_DATA_STRINGW: {
         g.cbSize = (DWORD)src.bytes.size();
         if (!src.bytes.empty()) {
-            void *dup = malloc(src.bytes.size());
+            void *dup = tt_heap_alloc(src.bytes.size(), false);
             if (!dup) return false;
             memcpy(dup, src.bytes.data(), src.bytes.size());
             {
@@ -459,18 +459,34 @@ static WINAPI BOOL tt_EndMajorTask(void)
     return TRUE;
 }
 
-thread_local std::u16string tl_wds_major_w;
-thread_local std::string tl_wds_major_a;
-thread_local std::u16string tl_wds_minor_w;
-thread_local std::string tl_wds_minor_a;
+struct TlGuestBuf {
+    void *p = nullptr;
+    size_t cap = 0;
+    ~TlGuestBuf() { if (p) tt_heap_free(p); }
+    void *assign(const void *src, size_t n) {
+        if (n > cap || !p) {
+            void *np = p ? tt_heap_realloc(p, n, false) : tt_heap_alloc(n, false);
+            if (!np) return p;
+            p = np;
+            cap = n;
+        }
+        memcpy(p, src, n);
+        return p;
+    }
+};
+thread_local TlGuestBuf tl_wds_major_w;
+thread_local TlGuestBuf tl_wds_major_a;
+thread_local TlGuestBuf tl_wds_minor_w;
+thread_local TlGuestBuf tl_wds_minor_a;
 
 static WINAPI const WCHAR *tt_GetMajorTask(void)
 {
+    std::u16string top;
     {
         tt::ScopedLock lk(g_wds_lock);
-        tl_wds_major_w = g_wds_major_tasks.empty() ? std::u16string() : g_wds_major_tasks.back();
+        if (!g_wds_major_tasks.empty()) top = g_wds_major_tasks.back();
     }
-    return reinterpret_cast<const WCHAR *>(tl_wds_major_w.c_str());
+    return reinterpret_cast<const WCHAR *>(tl_wds_major_w.assign(top.c_str(), (top.size() + 1) * sizeof(WCHAR)));
 }
 
 static WINAPI const char *tt_GetMajorTaskA(void)
@@ -480,8 +496,8 @@ static WINAPI const char *tt_GetMajorTaskA(void)
         tt::ScopedLock lk(g_wds_lock);
         if (!g_wds_major_tasks.empty()) top = g_wds_major_tasks.back();
     }
-    tl_wds_major_a = tt_u16_to_acp(top);
-    return tl_wds_major_a.c_str();
+    std::string a = tt_u16_to_acp(top);
+    return reinterpret_cast<const char *>(tl_wds_major_a.assign(a.c_str(), a.size() + 1));
 }
 
 static WINAPI BOOL tt_StartMinorTask(const WCHAR *pwszName)
@@ -511,11 +527,12 @@ static WINAPI BOOL tt_EndMinorTask(void)
 
 static WINAPI const WCHAR *tt_GetMinorTask(void)
 {
+    std::u16string top;
     {
         tt::ScopedLock lk(g_wds_lock);
-        tl_wds_minor_w = g_wds_minor_tasks.empty() ? std::u16string() : g_wds_minor_tasks.back();
+        if (!g_wds_minor_tasks.empty()) top = g_wds_minor_tasks.back();
     }
-    return reinterpret_cast<const WCHAR *>(tl_wds_minor_w.c_str());
+    return reinterpret_cast<const WCHAR *>(tl_wds_minor_w.assign(top.c_str(), (top.size() + 1) * sizeof(WCHAR)));
 }
 
 static WINAPI const char *tt_GetMinorTaskA(void)
@@ -525,8 +542,8 @@ static WINAPI const char *tt_GetMinorTaskA(void)
         tt::ScopedLock lk(g_wds_lock);
         if (!g_wds_minor_tasks.empty()) top = g_wds_minor_tasks.back();
     }
-    tl_wds_minor_a = tt_u16_to_acp(top);
-    return tl_wds_minor_a.c_str();
+    std::string a = tt_u16_to_acp(top);
+    return reinterpret_cast<const char *>(tl_wds_minor_a.assign(a.c_str(), a.size() + 1));
 }
 
 static WINAPI BOOL tt_WdsEnableDiagnosticMode(BOOL bEnable)
@@ -598,7 +615,7 @@ static WINAPI void *tt_WdsSeqAlloc(SIZE_T cb, DWORD dwFlags)
         tt_set_last_error(kErrInvalidParameter);
         return nullptr;
     }
-    void *p = calloc(1, cb);
+    void *p = tt_heap_alloc(cb, true);
     if (!p) { tt_set_last_error(kErrNotEnoughMemory); return nullptr; }
     tt::ScopedLock lk(g_wds_lock);
     g_wds_seq_allocs.insert(p);
@@ -618,7 +635,7 @@ static WINAPI BOOL tt_WdsSeqFree(void *pv)
         }
     }
     if (!owned) { tt_set_last_error(kErrInvalidParameter); return FALSE; }
-    free(pv);
+    tt_heap_free(pv);
     return TRUE;
 }
 
@@ -715,7 +732,7 @@ static WINAPI BOOL tt_WdsFreeData(void *pData)
             g_wds_data_allocs.erase(it);
         }
     }
-    free(to_free);
+    tt_heap_free(to_free);
     memset(pData, 0, sizeof(WdsDataGuest));
 #if TT_64
     return TRUE;
@@ -1814,7 +1831,7 @@ static void wds_free_owned_ptr(void *ptr)
             g_wds_data_allocs.erase(it);
         }
     }
-    free(to_free);
+    tt_heap_free(to_free);
 }
 
 static void *wds_guest_owned_ptr(const WdsDataGuest &g)
@@ -2322,10 +2339,10 @@ static WINAPI DWORD tt_RegQueryUtilityCommandList(DWORD *pdwCount, WCHAR ***pppL
     *pppList = nullptr;
     if (!tt_mem_writable(pdwCount, sizeof(DWORD))) return kErrInvalidParameter;
     *pdwCount = 0;
-    WCHAR **arr = static_cast<WCHAR **>(calloc(2, sizeof(WCHAR *)));
+    WCHAR **arr = static_cast<WCHAR **>(tt_heap_alloc(2 * sizeof(WCHAR *), true));
     if (!arr) return kErrNotEnoughMemory;
-    WCHAR *cmd = static_cast<WCHAR *>(calloc(8, sizeof(WCHAR)));
-    if (!cmd) { free(arr); return kErrNotEnoughMemory; }
+    WCHAR *cmd = static_cast<WCHAR *>(tt_heap_alloc(8 * sizeof(WCHAR), true));
+    if (!cmd) { tt_heap_free(arr); return kErrNotEnoughMemory; }
     static const char16_t kCmd[] = u"cmd.exe";
     memcpy(cmd, kCmd, sizeof(kCmd));
     arr[0] = cmd;
@@ -2353,8 +2370,8 @@ static WINAPI DWORD tt_RegFreeUtilityCommandList(WCHAR **ppList)
         }
     }
     if (!owned) return kErrInvalidParameter;
-    free(saved_cmd);
-    free(ppList);
+    tt_heap_free(saved_cmd);
+    tt_heap_free(ppList);
     return kErrSuccess;
 }
 
@@ -3045,7 +3062,7 @@ DWORD g_edp_cred_svc_state = 1;
 static WCHAR *edp_dup_wstr(const std::u16string &s)
 {
     size_t cb = (s.size() + 1) * sizeof(WCHAR);
-    auto *p = static_cast<WCHAR *>(malloc(cb));
+    auto *p = static_cast<WCHAR *>(tt_heap_alloc(cb, false));
     if (!p) return nullptr;
     memcpy(p, s.c_str(), cb);
     tt::ScopedLock lk(g_fe_lock);
@@ -3151,7 +3168,7 @@ static void fe_raw_cleanup(void *p)
 {
     auto *st = static_cast<FeRawCallState *>(p);
     if (!st) return;
-    if (st->buf) { explicit_bzero(st->buf, st->buf_sz); free(st->buf); }
+    if (st->buf) { explicit_bzero(st->buf, st->buf_sz); tt_heap_free(st->buf); }
     if (st->hdr) { explicit_bzero(st->hdr, st->hdr_sz); free(st->hdr); }
     if (st->fd >= 0) close(st->fd);
     delete st;
@@ -3188,7 +3205,7 @@ static WINAPI DWORD tt_EfsClientReadFileRaw(fe_export_cb_t pfnExport, void *pvCb
     auto *st = new (std::nothrow) FeRawCallState();
     if (!st) { close(fd); return kErrNotEnoughMemory; }
     st->fd = fd;
-    st->buf = static_cast<BYTE *>(malloc(65536));
+    st->buf = static_cast<BYTE *>(tt_heap_alloc(65536, true));
     if (!st->buf) { fe_raw_cleanup(st); return kErrNotEnoughMemory; }
     st->buf_sz = 65536;
     DWORD res = kErrSuccess;
@@ -3244,7 +3261,7 @@ static DWORD fe_write_raw_common(fe_import_cb_t pfnImport, void *pvCbCtx, void *
         st->hdr_sz = 0;
         if (!ok) { fe_raw_cleanup(st); return kErrWriteFault; }
     }
-    st->buf = static_cast<BYTE *>(malloc(65536));
+    st->buf = static_cast<BYTE *>(tt_heap_alloc(65536, true));
     if (!st->buf) { fe_raw_cleanup(st); return kErrNotEnoughMemory; }
     st->buf_sz = 65536;
     DWORD res = kErrSuccess;
@@ -3340,7 +3357,7 @@ static WINAPI void tt_EfsClientFreeProtectorList(void *pProtectors)
         tt::ScopedLock lk(g_fe_lock);
         owned = g_fe_edp_allocs.erase(pProtectors) != 0;
     }
-    if (owned) free(pProtectors);
+    if (owned) tt_heap_free(pProtectors);
 }
 
 static WINAPI DWORD tt_EfsClientGetKeyInfo(const WCHAR *pwszFile, DWORD dwInfoClass, void **ppKeyInfo)

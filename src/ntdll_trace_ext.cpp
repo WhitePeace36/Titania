@@ -431,7 +431,7 @@ void release_trace_db(RTL_TRACE_DATABASE_ *db, bool plain = false)
     else pthread_mutex_unlock(&g_trace_db_lock);
     if (destroy_now) {
         pthread_mutex_destroy(&db->Lock);
-        free(db);
+        tt_heap_free(db);
     }
 }
 
@@ -517,11 +517,11 @@ static WINAPI RTL_TRACE_DATABASE_ *tt_RtlTraceDatabaseCreate(ULONG buckets, SIZE
     if (__builtin_add_overflow(sizeof(RTL_TRACE_DATABASE_), bucket_bytes, &init_bytes)) return nullptr;
     if (max_size && max_size < init_bytes) return nullptr;
 
-    RTL_TRACE_DATABASE_ *db = (RTL_TRACE_DATABASE_ *)calloc(1, sizeof(RTL_TRACE_DATABASE_));
+    RTL_TRACE_DATABASE_ *db = (RTL_TRACE_DATABASE_ *)tt_heap_alloc(sizeof(RTL_TRACE_DATABASE_), true);
     if (!db) return nullptr;
-    db->Buckets = (RTL_TRACE_BLOCK_ **)calloc(buckets, sizeof(RTL_TRACE_BLOCK_ *));
+    db->Buckets = (RTL_TRACE_BLOCK_ **)tt_heap_alloc(bucket_bytes, true);
     if (!db->Buckets) {
-        free(db);
+        tt_heap_free(db);
         return nullptr;
     }
 
@@ -530,8 +530,8 @@ static WINAPI RTL_TRACE_DATABASE_ *tt_RtlTraceDatabaseCreate(ULONG buckets, SIZE
     pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
     if (pthread_mutex_init(&db->Lock, &attr) != 0) {
         pthread_mutexattr_destroy(&attr);
-        free(db->Buckets);
-        free(db);
+        tt_heap_free(db->Buckets);
+        tt_heap_free(db);
         return nullptr;
     }
     pthread_mutexattr_destroy(&attr);
@@ -577,7 +577,7 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseDestroy(RTL_TRACE_DATABASE_ *db)
                 b = nxt;
             }
         }
-        free(buckets);
+        tt_heap_free(buckets);
     }
     release_trace_db(db);
     return TRUE;

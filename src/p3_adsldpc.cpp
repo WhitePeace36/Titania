@@ -18,6 +18,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/k32_alloc.h"
 #include "util/sid.h"
 #include "util/str_conv.h"
 #include "security_internal.h"
@@ -333,7 +334,7 @@ static WINAPI void *tt_AllocADsMem(DWORD cb)
     using fn_t = void *(WINAPI *)(DWORD);
     auto fn = (fn_t)tt_builtin_lookup("activeds", "AllocADsMem");
     if (fn) return fn(cb);
-    return calloc(1, cb ? cb : 1);
+    return tt_local_alloc(cb ? cb : 1, true);
 }
 
 static WINAPI BOOL tt_FreeADsMem(void *pMem)
@@ -342,8 +343,7 @@ static WINAPI BOOL tt_FreeADsMem(void *pMem)
     auto fn = (fn_t)tt_builtin_lookup("activeds", "FreeADsMem");
     if (fn) return fn(pMem);
     if (!pMem) return TRUE;
-    free(pMem);
-    return TRUE;
+    return !tt_LocalFree(pMem);
 }
 
 static WINAPI void *tt_ReallocADsMem(void *pOldMem, DWORD cbOld, DWORD cbNew)

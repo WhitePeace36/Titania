@@ -470,7 +470,7 @@ static WINAPI ULONG tt_PerfStopProvider(HANDLE h)
     if (!p) return ERR_INVALID_HANDLE;
     for (size_t i = 0; i < providers.size(); i++) if (providers[i] == p) { providers.erase(providers.begin() + i); break; }
     for (Counterset *s : p->sets) delete s;
-    for (InstEntry &ie : p->instances) free(ie.inst);
+    for (InstEntry &ie : p->instances) tt_heap_free(ie.inst);
     tt::kill_magic(p->magic);
     delete p;
     return 0;
@@ -533,7 +533,7 @@ static WINAPI PerfCountersetInstance *tt_PerfCreateInstance(HANDLE h, const GUID
     }
     size_t name_size = ((nl + 1) * 2 + 7) & ~(size_t)7;
     size_t total = sizeof(PerfCountersetInstance) + s->data_size + name_size;
-    PerfCountersetInstance *i = (PerfCountersetInstance *)calloc(1, total);
+    PerfCountersetInstance *i = (PerfCountersetInstance *)tt_heap_alloc(total, true);
     if (!i) { tt_set_last_error(ERR_OUTOFMEMORY); return nullptr; }
     i->CounterSetGuid = set_g;
     i->dwSize = (ULONG)total;
@@ -551,7 +551,7 @@ static WINAPI ULONG tt_PerfDeleteInstance(HANDLE h, PerfCountersetInstance *inst
     Provider *p = provider_locked(h);
     if (!p) return ERR_INVALID_PARAMETER;
     for (size_t k = 0; k < p->instances.size(); k++)
-        if (p->instances[k].inst == inst) { p->instances.erase(p->instances.begin() + k); free(inst); return 0; }
+        if (p->instances[k].inst == inst) { p->instances.erase(p->instances.begin() + k); tt_heap_free(inst); return 0; }
     return ERR_NOT_FOUND;
 }
 static WINAPI PerfCountersetInstance *tt_PerfQueryInstance(HANDLE h, const GUID *set, const WCHAR *name, ULONG id)

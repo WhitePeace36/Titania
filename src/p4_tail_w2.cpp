@@ -85,7 +85,7 @@ static bool valid_opt_hwnd(HWND hwnd)
 static WCHAR *alloc_wstr_copy(const std::u16string &s)
 {
     size_t bytes = (s.size() + 1) * sizeof(WCHAR);
-    auto *p = (WCHAR *)malloc(bytes);
+    auto *p = (WCHAR *)tt_heap_alloc(bytes, false);
     if (!p) return nullptr;
     memcpy(p, s.c_str(), bytes);
     return p;
@@ -314,7 +314,7 @@ static void ntprint_populate_defaults(std::vector<NtPrintDriverEntry> &out)
 
 static NtPrintSelectedDrvInfo *ntprint_alloc_selected(const NtPrintDriverEntry &e)
 {
-    auto *si = (NtPrintSelectedDrvInfo *)calloc(1, sizeof(NtPrintSelectedDrvInfo));
+    auto *si = (NtPrintSelectedDrvInfo *)tt_heap_alloc(sizeof(NtPrintSelectedDrvInfo), true);
     if (!si) return nullptr;
     si->cbSize = sizeof(NtPrintSelectedDrvInfo);
     si->pszModelName = alloc_wstr_copy(e.model);
@@ -326,9 +326,9 @@ static NtPrintSelectedDrvInfo *ntprint_alloc_selected(const NtPrintDriverEntry &
     si->is_oem = e.is_oem;
     if (!si->pszModelName || !si->pszInfName || !si->pszDriverSection ||
         !si->pszHardwareID || !si->pszManufacturer || !si->pszProvider) {
-        free(si->pszModelName); free(si->pszInfName); free(si->pszDriverSection);
-        free(si->pszHardwareID); free(si->pszManufacturer); free(si->pszProvider);
-        free(si);
+        tt_heap_free(si->pszModelName); tt_heap_free(si->pszInfName); tt_heap_free(si->pszDriverSection);
+        tt_heap_free(si->pszHardwareID); tt_heap_free(si->pszManufacturer); tt_heap_free(si->pszProvider);
+        tt_heap_free(si);
         return nullptr;
     }
     NtPrintSelRecord rec;
@@ -809,8 +809,8 @@ static WINAPI void tt_PSetupDestroySelectedDriverInfo(void *pSelectedDrvInfo)
         memcpy(ptrs, it->second.ptrs, sizeof(ptrs));
         g_ntprint_selinfos.erase(it);
     }
-    for (WCHAR *p : ptrs) free(p);
-    free(si);
+    for (WCHAR *p : ptrs) tt_heap_free(p);
+    tt_heap_free(si);
 }
 
 static WINAPI BOOL tt_PSetupPreSelectDriver(HANDLE hDevInfo, LPCWSTR pszManufacturer, LPCWSTR pszModel)
@@ -868,7 +868,7 @@ static WINAPI void *tt_PSetupGetDriverInfo3(void *pDriverInfo)
         }
         entry = it->second.entry;
     }
-    auto *di3 = (NtPrintDriverInfo3W *)calloc(1, sizeof(NtPrintDriverInfo3W));
+    auto *di3 = (NtPrintDriverInfo3W *)tt_heap_alloc(sizeof(NtPrintDriverInfo3W), true);
     if (!di3) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return nullptr; }
     di3->cVersion = entry.version ? entry.version : 3;
     di3->pName = alloc_wstr_copy(entry.model);
@@ -881,15 +881,15 @@ static WINAPI void *tt_PSetupGetDriverInfo3(void *pDriverInfo)
     di3->pDefaultDataType = alloc_wstr_copy(u"RAW");
     if (!di3->pName || !di3->pEnvironment || !di3->pDriverPath || !di3->pDataFile ||
         !di3->pConfigFile || !di3->pHelpFile || !di3->pMonitorName || !di3->pDefaultDataType) {
-        free(di3->pName);
-        free(di3->pEnvironment);
-        free(di3->pDriverPath);
-        free(di3->pDataFile);
-        free(di3->pConfigFile);
-        free(di3->pHelpFile);
-        free(di3->pMonitorName);
-        free(di3->pDefaultDataType);
-        free(di3);
+        tt_heap_free(di3->pName);
+        tt_heap_free(di3->pEnvironment);
+        tt_heap_free(di3->pDriverPath);
+        tt_heap_free(di3->pDataFile);
+        tt_heap_free(di3->pConfigFile);
+        tt_heap_free(di3->pHelpFile);
+        tt_heap_free(di3->pMonitorName);
+        tt_heap_free(di3->pDefaultDataType);
+        tt_heap_free(di3);
         tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
         return nullptr;
     }
@@ -914,8 +914,8 @@ static WINAPI void tt_PSetupDestroyDriverInfo3(void *pDriverInfo3)
         rec = it->second;
         g_ntprint_di3s.erase(it);
     }
-    for (WCHAR *p : rec.ptrs) free(p);
-    free(di3);
+    for (WCHAR *p : rec.ptrs) tt_heap_free(p);
+    tt_heap_free(di3);
 }
 
 static WINAPI void tt_PSetupFreeDrvField(void *pDrvField)
@@ -925,7 +925,7 @@ static WINAPI void tt_PSetupFreeDrvField(void *pDrvField)
         tt::ScopedLock lk(g_ntprint_mu);
         if (!g_ntprint_drv_fields.erase(pDrvField)) return;
     }
-    free(pDrvField);
+    tt_heap_free(pDrvField);
 }
 
 static WINAPI BOOL tt_PSetupGetLocalDataField(void *pLocalData, DWORD dwField, void *pBuffer)

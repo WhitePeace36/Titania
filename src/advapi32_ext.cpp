@@ -3708,10 +3708,10 @@ static WINAPI DWORD tt_ReadEncryptedFileRaw(fe_export_cb cb, void *cb_ctx, void 
     if (wrong_mode) return ERR_INVALID_PARAMETER_;
     if (fd < 0) return ERR_INVALID_HANDLE_;
     constexpr size_t kEfsBufSz = 65536;
-    BYTE *buf = (BYTE *)calloc(1, kEfsBufSz);
+    BYTE *buf = (BYTE *)tt_heap_alloc(kEfsBufSz, true);
     if (!buf) { close(fd); return ERR_NOT_ENOUGH_MEMORY_; }
     tt::UnwindUndo fd_undo((void *)(intptr_t)fd, [](void *p) { close((int)(intptr_t)p); }, true);
-    tt::UnwindUndo buf_undo(buf, [](void *p) { explicit_bzero(p, kEfsBufSz); free(p); }, true);
+    tt::UnwindUndo buf_undo(buf, [](void *p) { explicit_bzero(p, kEfsBufSz); tt_heap_free(p); }, true);
     DWORD res = ERR_SUCCESS_;
     for (;;) {
         ssize_t n = read(fd, buf, kEfsBufSz);
@@ -3724,7 +3724,7 @@ static WINAPI DWORD tt_ReadEncryptedFileRaw(fe_export_cb cb, void *cb_ctx, void 
     }
     buf_undo.end();
     explicit_bzero(buf, kEfsBufSz);
-    free(buf);
+    tt_heap_free(buf);
     fd_undo.end();
     close(fd);
     return res;
@@ -3748,10 +3748,10 @@ static WINAPI DWORD tt_WriteEncryptedFileRaw(fe_import_cb cb, void *cb_ctx, void
     if (wrong_mode) return ERR_INVALID_PARAMETER_;
     if (fd < 0) return ERR_INVALID_HANDLE_;
     constexpr size_t kEfsBufSz = 65536;
-    BYTE *buf = (BYTE *)calloc(1, kEfsBufSz);
+    BYTE *buf = (BYTE *)tt_heap_alloc(kEfsBufSz, true);
     if (!buf) { close(fd); return ERR_NOT_ENOUGH_MEMORY_; }
     tt::UnwindUndo fd_undo((void *)(intptr_t)fd, [](void *p) { close((int)(intptr_t)p); }, true);
-    tt::UnwindUndo buf_undo(buf, [](void *p) { explicit_bzero(p, kEfsBufSz); free(p); }, true);
+    tt::UnwindUndo buf_undo(buf, [](void *p) { explicit_bzero(p, kEfsBufSz); tt_heap_free(p); }, true);
     DWORD res = ERR_SUCCESS_;
     for (;;) {
         ULONG len = (ULONG)kEfsBufSz;
@@ -3771,7 +3771,7 @@ static WINAPI DWORD tt_WriteEncryptedFileRaw(fe_import_cb cb, void *cb_ctx, void
     }
     buf_undo.end();
     explicit_bzero(buf, kEfsBufSz);
-    free(buf);
+    tt_heap_free(buf);
     fd_undo.end();
     close(fd);
     return res;

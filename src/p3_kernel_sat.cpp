@@ -2532,6 +2532,28 @@ public:
     { return qi(iid, out, {}); }
 };
 
+struct VssGuestVols {
+    const WCHAR **ptrs = nullptr;
+    UINT count = 0;
+    VssGuestVols() = default;
+    ~VssGuestVols() { clear(); }
+    VssGuestVols(const VssGuestVols &) = delete;
+    VssGuestVols &operator=(const VssGuestVols &) = delete;
+    VssGuestVols(VssGuestVols &&o) noexcept : ptrs(o.ptrs), count(o.count) { o.ptrs = nullptr; o.count = 0; }
+    VssGuestVols &operator=(VssGuestVols &&o) noexcept {
+        if (this != &o) { clear(); ptrs = o.ptrs; count = o.count; o.ptrs = nullptr; o.count = 0; }
+        return *this;
+    }
+    void clear() {
+        if (ptrs) {
+            for (UINT i = 0; i < count; i++) tt_heap_free(const_cast<WCHAR *>(ptrs[i]));
+            tt_heap_free(ptrs);
+            ptrs = nullptr;
+        }
+        count = 0;
+    }
+};
+
 struct VssWriterState {
     GUID id = {};
     std::u16string name;
@@ -2549,7 +2571,7 @@ struct VssWriterState {
     GUID snapshot_set_id = {};
     std::vector<GUID> alt_writers;
     std::vector<std::u16string> volumes;
-    std::vector<const WCHAR *> volume_ptrs;
+    VssGuestVols volume_ptrs;
     HRESULT last_failure = S_OK;
     bool initialized = false;
     bool subscribed = false;
@@ -2717,15 +2739,15 @@ static WINAPI const WCHAR *const *vss_writer_get_vol_array(const void *self)
     if (!self) return nullptr;
     tt::ScopedLock lk(g_vss_lock);
     auto it = g_vss_writers.find(const_cast<void *>(self));
-    if (it == g_vss_writers.end() || it->second.volume_ptrs.empty()) return nullptr;
-    return it->second.volume_ptrs.data();
+    if (it == g_vss_writers.end() || !it->second.volume_ptrs.count) return nullptr;
+    return it->second.volume_ptrs.ptrs;
 }
 static WINAPI UINT vss_writer_get_vol_count(const void *self)
 {
     if (!self) return 0;
     tt::ScopedLock lk(g_vss_lock);
     auto it = g_vss_writers.find(const_cast<void *>(self));
-    return (it != g_vss_writers.end()) ? (UINT)it->second.volume_ptrs.size() : 0u;
+    return (it != g_vss_writers.end()) ? it->second.volume_ptrs.count : 0u;
 }
 static WINAPI HRESULT vss_writer_get_snap_dev_name(const void *self, const WCHAR *orig, const WCHAR **snap)
 {

@@ -476,15 +476,27 @@ static std::string wide_to_utf8_safe(const WCHAR *w, bool *ok = nullptr)
 static char *utf8_to_acp_raw(const std::string &u)
 {
     WCHAR *w = tt_a2w(u.c_str(), -1, 65001);
-    if (!w) return strdup(u.c_str());
-    char *a = tt_w2acp(w, -1);
+    char *a = w ? tt_w2acp(w, -1) : nullptr;
     free(w);
-    return a ? a : strdup(u.c_str());
+    const char *src = a ? a : u.c_str();
+    size_t n = strlen(src) + 1;
+    char *p = (char *)tt_heap_alloc(n, false);
+    if (p) memcpy(p, src, n);
+    free(a);
+    return p;
 }
 
 static WCHAR *utf8_to_wide_raw(const std::string &u)
 {
-    return tt_a2w(u.c_str(), -1, 65001);
+    WCHAR *w = tt_a2w(u.c_str(), -1, 65001);
+    if (!w) return nullptr;
+    size_t len = 0;
+    while (w[len]) len++;
+    size_t bytes = (len + 1) * sizeof(WCHAR);
+    WCHAR *p = (WCHAR *)tt_heap_alloc(bytes, false);
+    if (p) memcpy(p, w, bytes);
+    free(w);
+    return p;
 }
 
 static char *utf8_to_acp_tracked(const std::string &u)
@@ -503,7 +515,7 @@ static WCHAR *utf8_to_wide_tracked(const std::string &u)
 
 static char *dup_cstr_raw(const std::string &s)
 {
-    char *p = (char *)malloc(s.size() + 1);
+    char *p = (char *)tt_heap_alloc(s.size() + 1, false);
     if (!p) return nullptr;
     if (!s.empty()) memcpy(p, s.data(), s.size());
     p[s.size()] = '\0';
@@ -513,7 +525,7 @@ static char *dup_cstr_raw(const std::string &s)
 static char *alloc_str_tracked(const void *data, size_t len)
 {
     if (len > BER_MAX_BYTES) return nullptr;
-    char *p = (char *)malloc(len + 1);
+    char *p = (char *)tt_heap_alloc(len + 1, false);
     if (!p) return nullptr;
     if (len && data) memcpy(p, data, len);
     p[len] = '\0';
@@ -524,11 +536,11 @@ static char *alloc_str_tracked(const void *data, size_t len)
 static BERVAL_ *alloc_berval(const void *data, size_t len)
 {
     if (len > BER_MAX_BYTES || (len && !data)) return nullptr;
-    BERVAL_ *bv = (BERVAL_ *)calloc(1, sizeof(BERVAL_));
+    BERVAL_ *bv = (BERVAL_ *)tt_heap_alloc(sizeof(BERVAL_), true);
     if (!bv) return nullptr;
     bv->bv_len = (ULONG)len;
-    bv->bv_val = (char *)malloc(len + 1);
-    if (!bv->bv_val) { free(bv); return nullptr; }
+    bv->bv_val = (char *)tt_heap_alloc(len + 1, false);
+    if (!bv->bv_val) { tt_heap_free(bv); return nullptr; }
     if (len) memcpy(bv->bv_val, data, len);
     bv->bv_val[len] = '\0';
     track_add(g_allocs.bervals, bv);
@@ -563,7 +575,7 @@ static BerImpl *ber_impl(BerElement_ *ber)
 static BerElement_ *ber_wrap(BerImpl *impl)
 {
     if (!impl) return nullptr;
-    BerElement_ *b = (BerElement_ *)calloc(1, sizeof(BerElement_));
+    BerElement_ *b = (BerElement_ *)tt_heap_alloc(sizeof(BerElement_), true);
     if (!b) { delete impl; return nullptr; }
     b->opaque = (char *)impl;
     track_add(g_allocs.bers, b);
@@ -802,7 +814,7 @@ static MsgDataRef msg_data_acquire(LDAPMessage_ *entry)
 
 static LDAPMessage_ *alloc_ldap_msg(LDAP_ *ld, MsgData *data)
 {
-    LDAPMessage_ *m = (LDAPMessage_ *)calloc(1, sizeof(LDAPMessage_));
+    LDAPMessage_ *m = (LDAPMessage_ *)tt_heap_alloc(sizeof(LDAPMessage_), true);
     if (!m) { msg_data_release(data); return nullptr; }
     m->lm_msgid = data->msgid;
     m->lm_msgtype = data->msgtype;
@@ -831,7 +843,7 @@ static void free_ldap_msg_chain_untracked(LDAPMessage_ *m, bool plain = false)
         if (plain) tt_mutex_unlock_plain(&g_allocs.lock);
         else pthread_mutex_unlock(&g_allocs.lock);
         msg_data_release(md);
-        free(m);
+        tt_heap_free(m);
         m = next;
     }
 }
@@ -1023,11 +1035,11 @@ static void session_release_locked(LdapSession *s)
 static void session_destroy_final(LdapSession *s, bool flush_tls = true)
 {
     session_close_transport_locked(s, flush_tls);
-    free(s->pub.ld_host);
-    free(s->pub.ld_matched);
-    free(s->pub.ld_error);
-    free(s->cached_host_a);
-    free(s->cached_host_w);
+    tt_heap_free(s->pub.ld_host);
+    tt_heap_free(s->pub.ld_matched);
+    tt_heap_free(s->pub.ld_error);
+    tt_heap_free(s->cached_host_a);
+    tt_heap_free(s->cached_host_w);
     pthread_cond_destroy(&s->cond);
     pthread_mutex_destroy(&s->lock);
     delete s;
@@ -1095,11 +1107,11 @@ static SessionRef session_acquire(LDAP_ *ld)
 
 static void session_update_host_pub_locked(LdapSession *s)
 {
-    free(s->pub.ld_host);
+    tt_heap_free(s->pub.ld_host);
     s->pub.ld_host = s->host.empty() ? nullptr : dup_cstr_raw(s->host);
-    free(s->cached_host_a);
+    tt_heap_free(s->cached_host_a);
     s->cached_host_a = s->host.empty() ? nullptr : utf8_to_acp_raw(s->host);
-    free(s->cached_host_w);
+    tt_heap_free(s->cached_host_w);
     s->cached_host_w = s->host.empty() ? nullptr : utf8_to_wide_raw(s->host);
 }
 
@@ -2384,9 +2396,9 @@ static LDAPMessage_ *session_take_locked(LdapSession *s, LdapWaiter &w)
     w.got.pop_front();
     if (w.done && w.got.empty()) {
         s->server_error = md->error_msg;
-        free(s->pub.ld_error);
+        tt_heap_free(s->pub.ld_error);
         s->pub.ld_error = md->error_msg.empty() ? nullptr : dup_cstr_raw(md->error_msg);
-        free(s->pub.ld_matched);
+        tt_heap_free(s->pub.ld_matched);
         s->pub.ld_matched = md->matched_dn.empty() ? nullptr : dup_cstr_raw(md->matched_dn);
         set_ldap_err(&s->pub, md->result_code);
     }
@@ -2607,16 +2619,16 @@ static std::string escape_filter_bytes(const char *src, ULONG srclen)
 
 static LDAPControlA_ *make_control_a(const std::string &oid, const std::vector<uint8_t> &val, BOOLEAN crit)
 {
-    LDAPControlA_ *c = (LDAPControlA_ *)calloc(1, sizeof(LDAPControlA_));
+    LDAPControlA_ *c = (LDAPControlA_ *)tt_heap_alloc(sizeof(LDAPControlA_), true);
     if (!c) return nullptr;
     c->ldctl_oid = utf8_to_acp_raw(oid);
     c->ldctl_iscritical = crit;
     c->ldctl_value.bv_len = (ULONG)val.size();
-    c->ldctl_value.bv_val = (char *)malloc(val.size() + 1);
+    c->ldctl_value.bv_val = (char *)tt_heap_alloc(val.size() + 1, false);
     if (!c->ldctl_oid || !c->ldctl_value.bv_val) {
-        free(c->ldctl_oid);
-        free(c->ldctl_value.bv_val);
-        free(c);
+        tt_heap_free(c->ldctl_oid);
+        tt_heap_free(c->ldctl_value.bv_val);
+        tt_heap_free(c);
         return nullptr;
     }
     if (!val.empty()) memcpy(c->ldctl_value.bv_val, val.data(), val.size());
@@ -2627,16 +2639,16 @@ static LDAPControlA_ *make_control_a(const std::string &oid, const std::vector<u
 
 static LDAPControlW_ *make_control_w(const std::string &oid, const std::vector<uint8_t> &val, BOOLEAN crit)
 {
-    LDAPControlW_ *c = (LDAPControlW_ *)calloc(1, sizeof(LDAPControlW_));
+    LDAPControlW_ *c = (LDAPControlW_ *)tt_heap_alloc(sizeof(LDAPControlW_), true);
     if (!c) return nullptr;
     c->ldctl_oid = utf8_to_wide_raw(oid);
     c->ldctl_iscritical = crit;
     c->ldctl_value.bv_len = (ULONG)val.size();
-    c->ldctl_value.bv_val = (char *)malloc(val.size() + 1);
+    c->ldctl_value.bv_val = (char *)tt_heap_alloc(val.size() + 1, false);
     if (!c->ldctl_oid || !c->ldctl_value.bv_val) {
-        free(c->ldctl_oid);
-        free(c->ldctl_value.bv_val);
-        free(c);
+        tt_heap_free(c->ldctl_oid);
+        tt_heap_free(c->ldctl_value.bv_val);
+        tt_heap_free(c);
         return nullptr;
     }
     if (!val.empty()) memcpy(c->ldctl_value.bv_val, val.data(), val.size());
@@ -3054,21 +3066,21 @@ static CDECL void tt_ber_free(BerElement_ *ber, INT freebuf)
     if (!track_take(g_allocs.bers, ber)) return;
     delete (BerImpl *)ber->opaque;
     ber->opaque = nullptr;
-    free(ber);
+    tt_heap_free(ber);
 }
 
 static CDECL void tt_ber_bvfree(BERVAL_ *bv)
 {
     if (!track_take(g_allocs.bervals, bv)) return;
-    free(bv->bv_val);
-    free(bv);
+    tt_heap_free(bv->bv_val);
+    tt_heap_free(bv);
 }
 
 static CDECL void tt_ber_bvecfree(BERVAL_ **bvec)
 {
     if (!track_take(g_allocs.bvecs, bvec)) return;
     for (size_t i = 0; bvec[i]; i++) tt_ber_bvfree(bvec[i]);
-    free(bvec);
+    tt_heap_free(bvec);
 }
 
 static CDECL BERVAL_ *tt_ber_bvdup(BERVAL_ *bv)
@@ -3444,13 +3456,13 @@ static CDECL ULONG tt_ber_scanf(BerElement_ *ber, const char *fmt, ...)
             std::vector<char *> items;
             while (b->pos < lim) {
                 if (!ber_read_tag_len(b->buf.data(), lim, b->pos, &tag, &elen, &vpos)) {
-                    for (char *q : items) free(q);
+                    for (char *q : items) tt_heap_free(q);
                     last_tag = LBER_ERROR_VAL;
                     goto done;
                 }
-                char *s = (char *)malloc(elen + 1);
+                char *s = (char *)tt_heap_alloc(elen + 1, false);
                 if (!s) {
-                    for (char *q : items) free(q);
+                    for (char *q : items) tt_heap_free(q);
                     last_tag = LBER_ERROR_VAL;
                     goto done;
                 }
@@ -3461,13 +3473,13 @@ static CDECL ULONG tt_ber_scanf(BerElement_ *ber, const char *fmt, ...)
                 last_tag = tag;
             }
             if (out) {
-                char **arr = (char **)calloc(items.size() + 1, sizeof(char *));
-                if (!arr) { for (char *q : items) free(q); last_tag = LBER_ERROR_VAL; goto done; }
+                char **arr = (char **)tt_heap_alloc((items.size() + 1) * sizeof(char *), true);
+                if (!arr) { for (char *q : items) tt_heap_free(q); last_tag = LBER_ERROR_VAL; goto done; }
                 for (size_t i = 0; i < items.size(); i++) arr[i] = items[i];
                 track_add(g_allocs.strvec_a, arr);
                 *out = arr;
             } else {
-                for (char *q : items) free(q);
+                for (char *q : items) tt_heap_free(q);
             }
             break;
         }
@@ -3492,7 +3504,7 @@ static CDECL ULONG tt_ber_scanf(BerElement_ *ber, const char *fmt, ...)
                 last_tag = tag;
             }
             if (out) {
-                BERVAL_ **arr = (BERVAL_ **)calloc(items.size() + 1, sizeof(BERVAL_ *));
+                BERVAL_ **arr = (BERVAL_ **)tt_heap_alloc((items.size() + 1) * sizeof(BERVAL_ *), true);
                 if (!arr) { for (BERVAL_ *q : items) tt_ber_bvfree(q); last_tag = LBER_ERROR_VAL; goto done; }
                 for (size_t i = 0; i < items.size(); i++) arr[i] = items[i];
                 track_add(g_allocs.bvecs, arr);
@@ -3615,15 +3627,17 @@ static CDECL char *tt_ldap_err2stringA(ULONG err) { return (char *)ldap_err_text
 static CDECL WCHAR *tt_ldap_err2stringW(ULONG err)
 {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    static std::unordered_map<ULONG, std::u16string> cache;
+    static std::unordered_map<ULONG, WCHAR *> cache;
     tt::ScopedLock l(lock);
     auto it = cache.find(err);
-    if (it != cache.end()) return (WCHAR *)it->second.c_str();
+    if (it != cache.end()) return it->second;
     const char *s = ldap_err_text_a(err);
-    std::u16string w;
-    for (const char *p = s; *p; p++) w.push_back((char16_t)(unsigned char)*p);
-    auto ins = cache.emplace(err, std::move(w));
-    return (WCHAR *)ins.first->second.c_str();
+    size_t n = strlen(s);
+    WCHAR *w = (WCHAR *)tt_heap_alloc((n + 1) * sizeof(WCHAR), false);
+    if (!w) return nullptr;
+    for (size_t i = 0; i <= n; i++) w[i] = (WCHAR)(unsigned char)s[i];
+    cache.emplace(err, w);
+    return w;
 }
 
 static CDECL void tt_ldap_perror(LDAP_ *ld, const char *msg)
@@ -3638,19 +3652,19 @@ static CDECL void tt_ldap_perror(LDAP_ *ld, const char *msg)
 /* H1: ownership-tracked free helpers */
 static CDECL void tt_ldap_memfreeA(char *p)
 {
-    if (track_take(g_allocs.str_a, p)) free(p);
+    if (track_take(g_allocs.str_a, p)) tt_heap_free(p);
 }
 
 static CDECL void tt_ldap_memfreeW(WCHAR *p)
 {
-    if (track_take(g_allocs.str_w, p)) free(p);
+    if (track_take(g_allocs.str_w, p)) tt_heap_free(p);
 }
 
 static CDECL ULONG tt_ldap_value_freeA(char **vals)
 {
     if (track_take(g_allocs.strvec_a, vals)) {
-        for (size_t i = 0; vals[i]; i++) free(vals[i]);
-        free(vals);
+        for (size_t i = 0; vals[i]; i++) tt_heap_free(vals[i]);
+        tt_heap_free(vals);
     }
     return LDAP_SUCCESS;
 }
@@ -3658,8 +3672,8 @@ static CDECL ULONG tt_ldap_value_freeA(char **vals)
 static CDECL ULONG tt_ldap_value_freeW(WCHAR **vals)
 {
     if (track_take(g_allocs.strvec_w, vals)) {
-        for (size_t i = 0; vals[i]; i++) free(vals[i]);
-        free(vals);
+        for (size_t i = 0; vals[i]; i++) tt_heap_free(vals[i]);
+        tt_heap_free(vals);
     }
     return LDAP_SUCCESS;
 }
@@ -3697,9 +3711,9 @@ static CDECL ULONG tt_ldap_count_values_len(BERVAL_ **vals)
 static CDECL ULONG tt_ldap_control_freeA(LDAPControlA_ *ctrl)
 {
     if (track_take(g_allocs.ctrl_a, ctrl)) {
-        free(ctrl->ldctl_oid);
-        free(ctrl->ldctl_value.bv_val);
-        free(ctrl);
+        tt_heap_free(ctrl->ldctl_oid);
+        tt_heap_free(ctrl->ldctl_value.bv_val);
+        tt_heap_free(ctrl);
     }
     return LDAP_SUCCESS;
 }
@@ -3707,9 +3721,9 @@ static CDECL ULONG tt_ldap_control_freeA(LDAPControlA_ *ctrl)
 static CDECL ULONG tt_ldap_control_freeW(LDAPControlW_ *ctrl)
 {
     if (track_take(g_allocs.ctrl_w, ctrl)) {
-        free(ctrl->ldctl_oid);
-        free(ctrl->ldctl_value.bv_val);
-        free(ctrl);
+        tt_heap_free(ctrl->ldctl_oid);
+        tt_heap_free(ctrl->ldctl_value.bv_val);
+        tt_heap_free(ctrl);
     }
     return LDAP_SUCCESS;
 }
@@ -3718,7 +3732,7 @@ static CDECL ULONG tt_ldap_controls_freeA(LDAPControlA_ **ctrls)
 {
     if (track_take(g_allocs.ctrls_a, ctrls)) {
         for (size_t i = 0; ctrls[i]; i++) tt_ldap_control_freeA(ctrls[i]);
-        free(ctrls);
+        tt_heap_free(ctrls);
     }
     return LDAP_SUCCESS;
 }
@@ -3727,7 +3741,7 @@ static CDECL ULONG tt_ldap_controls_freeW(LDAPControlW_ **ctrls)
 {
     if (track_take(g_allocs.ctrls_w, ctrls)) {
         for (size_t i = 0; ctrls[i]; i++) tt_ldap_control_freeW(ctrls[i]);
-        free(ctrls);
+        tt_heap_free(ctrls);
     }
     return LDAP_SUCCESS;
 }
@@ -4980,7 +4994,7 @@ static CDECL char **tt_ldap_get_valuesA(LDAP_ *ld, LDAPMessage_ *entry, char *at
     if (!ok || !attr || !md) return nullptr;
     const ParsedAttr *pa = find_attr_ci(md.get(), a);
     if (!pa || pa->vals.empty()) return nullptr;
-    char **arr = (char **)calloc(pa->vals.size() + 1, sizeof(char *));
+    char **arr = (char **)tt_heap_alloc((pa->vals.size() + 1) * sizeof(char *), true);
     if (!arr) return nullptr;
     for (size_t i = 0; i < pa->vals.size(); i++) {
         std::string u((const char *)pa->vals[i].data(), pa->vals[i].size());
@@ -4999,7 +5013,7 @@ static CDECL WCHAR **tt_ldap_get_valuesW(LDAP_ *ld, LDAPMessage_ *entry, WCHAR *
     if (!ok || !attr || !md) return nullptr;
     const ParsedAttr *pa = find_attr_ci(md.get(), a);
     if (!pa || pa->vals.empty()) return nullptr;
-    WCHAR **arr = (WCHAR **)calloc(pa->vals.size() + 1, sizeof(WCHAR *));
+    WCHAR **arr = (WCHAR **)tt_heap_alloc((pa->vals.size() + 1) * sizeof(WCHAR *), true);
     if (!arr) return nullptr;
     for (size_t i = 0; i < pa->vals.size(); i++) {
         std::string u((const char *)pa->vals[i].data(), pa->vals[i].size());
@@ -5018,7 +5032,7 @@ static CDECL BERVAL_ **tt_ldap_get_values_lenA(LDAP_ *ld, LDAPMessage_ *entry, c
     if (!ok || !attr || !md) return nullptr;
     const ParsedAttr *pa = find_attr_ci(md.get(), a);
     if (!pa || pa->vals.empty()) return nullptr;
-    BERVAL_ **arr = (BERVAL_ **)calloc(pa->vals.size() + 1, sizeof(BERVAL_ *));
+    BERVAL_ **arr = (BERVAL_ **)tt_heap_alloc((pa->vals.size() + 1) * sizeof(BERVAL_ *), true);
     if (!arr) return nullptr;
     for (size_t i = 0; i < pa->vals.size(); i++)
         arr[i] = alloc_berval(pa->vals[i].empty() ? nullptr : pa->vals[i].data(), pa->vals[i].size());
@@ -5035,7 +5049,7 @@ static CDECL BERVAL_ **tt_ldap_get_values_lenW(LDAP_ *ld, LDAPMessage_ *entry, W
     if (!ok || !attr || !md) return nullptr;
     const ParsedAttr *pa = find_attr_ci(md.get(), a);
     if (!pa || pa->vals.empty()) return nullptr;
-    BERVAL_ **arr = (BERVAL_ **)calloc(pa->vals.size() + 1, sizeof(BERVAL_ *));
+    BERVAL_ **arr = (BERVAL_ **)tt_heap_alloc((pa->vals.size() + 1) * sizeof(BERVAL_ *), true);
     if (!arr) return nullptr;
     for (size_t i = 0; i < pa->vals.size(); i++)
         arr[i] = alloc_berval(pa->vals[i].empty() ? nullptr : pa->vals[i].data(), pa->vals[i].size());
@@ -5101,7 +5115,7 @@ static CDECL ULONG tt_ldap_parse_resultA(LDAP_ *ld, LDAPMessage_ *res, ULONG *re
     if (referrals) {
         if (md->referrals.empty()) *referrals = nullptr;
         else {
-            char **arr = (char **)calloc(md->referrals.size() + 1, sizeof(char *));
+            char **arr = (char **)tt_heap_alloc((md->referrals.size() + 1) * sizeof(char *), true);
             if (arr) {
                 for (size_t i = 0; i < md->referrals.size(); i++) arr[i] = utf8_to_acp_raw(md->referrals[i]);
                 track_add(g_allocs.strvec_a, arr);
@@ -5112,7 +5126,7 @@ static CDECL ULONG tt_ldap_parse_resultA(LDAP_ *ld, LDAPMessage_ *res, ULONG *re
     if (sctrls) {
         if (md->controls.empty()) *sctrls = nullptr;
         else {
-            auto **arr = (LDAPControlA_ **)calloc(md->controls.size() + 1, sizeof(LDAPControlA_ *));
+            auto **arr = (LDAPControlA_ **)tt_heap_alloc((md->controls.size() + 1) * sizeof(LDAPControlA_ *), true);
             if (arr) {
                 for (size_t i = 0; i < md->controls.size(); i++)
                     arr[i] = make_control_a(md->controls[i].oid, md->controls[i].value, md->controls[i].critical ? 1 : 0);
@@ -5158,7 +5172,7 @@ static CDECL ULONG tt_ldap_parse_resultW(LDAP_ *ld, LDAPMessage_ *res, ULONG *re
     if (referrals) {
         if (md->referrals.empty()) *referrals = nullptr;
         else {
-            WCHAR **arr = (WCHAR **)calloc(md->referrals.size() + 1, sizeof(WCHAR *));
+            WCHAR **arr = (WCHAR **)tt_heap_alloc((md->referrals.size() + 1) * sizeof(WCHAR *), true);
             if (arr) {
                 for (size_t i = 0; i < md->referrals.size(); i++) arr[i] = utf8_to_wide_raw(md->referrals[i]);
                 track_add(g_allocs.strvec_w, arr);
@@ -5169,7 +5183,7 @@ static CDECL ULONG tt_ldap_parse_resultW(LDAP_ *ld, LDAPMessage_ *res, ULONG *re
     if (sctrls) {
         if (md->controls.empty()) *sctrls = nullptr;
         else {
-            auto **arr = (LDAPControlW_ **)calloc(md->controls.size() + 1, sizeof(LDAPControlW_ *));
+            auto **arr = (LDAPControlW_ **)tt_heap_alloc((md->controls.size() + 1) * sizeof(LDAPControlW_ *), true);
             if (arr) {
                 for (size_t i = 0; i < md->controls.size(); i++)
                     arr[i] = make_control_w(md->controls[i].oid, md->controls[i].value, md->controls[i].critical ? 1 : 0);
@@ -5192,7 +5206,7 @@ static CDECL ULONG tt_ldap_parse_referenceA(LDAP_ *ld, LDAPMessage_ *msg, char *
         return LDAP_PARAM_ERROR;
     }
     if (md->referrals.empty()) { *referrals = nullptr; set_ldap_err(&s->pub, LDAP_SUCCESS); return LDAP_SUCCESS; }
-    char **arr = (char **)calloc(md->referrals.size() + 1, sizeof(char *));
+    char **arr = (char **)tt_heap_alloc((md->referrals.size() + 1) * sizeof(char *), true);
     if (!arr) { set_ldap_err(&s->pub, LDAP_NO_MEMORY); return LDAP_NO_MEMORY; }
     for (size_t i = 0; i < md->referrals.size(); i++) arr[i] = utf8_to_acp_raw(md->referrals[i]);
     track_add(g_allocs.strvec_a, arr);
@@ -5210,7 +5224,7 @@ static CDECL ULONG tt_ldap_parse_referenceW(LDAP_ *ld, LDAPMessage_ *msg, WCHAR 
         return LDAP_PARAM_ERROR;
     }
     if (md->referrals.empty()) { *referrals = nullptr; set_ldap_err(&s->pub, LDAP_SUCCESS); return LDAP_SUCCESS; }
-    WCHAR **arr = (WCHAR **)calloc(md->referrals.size() + 1, sizeof(WCHAR *));
+    WCHAR **arr = (WCHAR **)tt_heap_alloc((md->referrals.size() + 1) * sizeof(WCHAR *), true);
     if (!arr) { set_ldap_err(&s->pub, LDAP_NO_MEMORY); return LDAP_NO_MEMORY; }
     for (size_t i = 0; i < md->referrals.size(); i++) arr[i] = utf8_to_wide_raw(md->referrals[i]);
     track_add(g_allocs.strvec_w, arr);
@@ -5278,7 +5292,7 @@ static CDECL char **tt_ldap_explode_dnA(char *dn, ULONG notypes)
     std::string u = acp_to_utf8_safe(dn, &ok);
     if (!ok) return nullptr;
     auto parts = split_dn_utf8(u, notypes != 0);
-    char **arr = (char **)calloc(parts.size() + 1, sizeof(char *));
+    char **arr = (char **)tt_heap_alloc((parts.size() + 1) * sizeof(char *), true);
     if (!arr) return nullptr;
     for (size_t i = 0; i < parts.size(); i++) arr[i] = utf8_to_acp_raw(parts[i]);
     track_add(g_allocs.strvec_a, arr);
@@ -5296,7 +5310,7 @@ static CDECL WCHAR **tt_ldap_explode_dnW(WCHAR *dn, ULONG notypes)
     std::string u = wide_to_utf8_safe(dn, &ok);
     if (!ok || u.empty() || u.find('=') == std::string::npos) return nullptr;
     auto parts = split_dn_utf8(u, notypes != 0);
-    WCHAR **arr = (WCHAR **)calloc(parts.size() + 1, sizeof(WCHAR *));
+    WCHAR **arr = (WCHAR **)tt_heap_alloc((parts.size() + 1) * sizeof(WCHAR *), true);
     if (!arr) return nullptr;
     for (size_t i = 0; i < parts.size(); i++) arr[i] = utf8_to_wide_raw(parts[i]);
     track_add(g_allocs.strvec_w, arr);
@@ -5610,10 +5624,10 @@ static CDECL ULONG tt_ldap_encode_sort_controlA(LDAP_ *ld, LDAPSortKeyA_ **keys,
         return LDAP_PARAM_ERROR;
     }
     char *oid = utf8_to_acp_raw(OID_SORT_REQ);
-    char *bv = (char *)malloc(val.size() + 1);
+    char *bv = (char *)tt_heap_alloc(val.size() + 1, false);
     if (!oid || !bv) {
-        free(oid);
-        free(bv);
+        tt_heap_free(oid);
+        tt_heap_free(bv);
         ctrl->ldctl_oid = nullptr;
         ctrl->ldctl_value.bv_val = nullptr;
         ctrl->ldctl_value.bv_len = 0;
@@ -5639,10 +5653,10 @@ static CDECL ULONG tt_ldap_encode_sort_controlW(LDAP_ *ld, LDAPSortKeyW_ **keys,
         return LDAP_PARAM_ERROR;
     }
     WCHAR *oid = utf8_to_wide_raw(OID_SORT_REQ);
-    char *bv = (char *)malloc(val.size() + 1);
+    char *bv = (char *)tt_heap_alloc(val.size() + 1, false);
     if (!oid || !bv) {
-        free(oid);
-        free(bv);
+        tt_heap_free(oid);
+        tt_heap_free(bv);
         ctrl->ldctl_oid = nullptr;
         ctrl->ldctl_value.bv_val = nullptr;
         ctrl->ldctl_value.bv_len = 0;
