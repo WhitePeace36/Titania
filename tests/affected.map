@@ -15750,3 +15750,5 @@ src/video_device_handles.cpp         ^test_h17_aecore_1440\b
 src/ntdll_vm.cpp                     ^test_h17_aecore_1440\b
 src/process_env.cpp                  ^test_h17_aecore_1440\b
 tests/test_h17_aecore_1440.c         ^test_h17_aecore_1440\b
+src/kernel32_more.cpp                ^test_open_sibs_1440\b
+tests/test_open_sibs_1440.c          ^test_open_sibs_1440\b

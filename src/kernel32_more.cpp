@@ -16,6 +16,7 @@
 #include "util/guest_copy.h"
 #include "util/handle_rights.h"
 #include "util/host_move.h"
+#include "util/leaf.h"
 #include "util/wow64_mirror.h"
 #include "util/sig_entry.h"
 #include "util/str_conv.h"
@@ -401,11 +402,16 @@ static WINAPI UINT tt_GetSystemWow64Directory2A(char *buf, UINT n, WORD machine)
 }
 static WINAPI BOOL tt_SetSystemTime(const void *st)
 {
+    TT_LEAF();
     if (!st) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD_);                     /* the host clock is not the program's to set */
     return FALSE;
 }
-static WINAPI BOOL tt_SetLocalTime(const void *st) { return tt_SetSystemTime(st); }
+static WINAPI BOOL tt_SetLocalTime(const void *st)
+{
+    TT_LEAF();
+    return tt_SetSystemTime(st);
+}
 
 /* ------------------------------------------------------------------ ntdll */
 #ifndef TT_NOSP
@@ -414,6 +420,7 @@ static WINAPI BOOL tt_SetLocalTime(const void *st) { return tt_SetSystemTime(st)
 namespace { struct STRING_ { USHORT Length, MaximumLength; char *Buffer; }; struct USTRING_ { USHORT Length, MaximumLength; WCHAR *Buffer; }; }
 static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) void tt_RtlInitString(STRING_ *s, const char *src)
 {
+    TT_LEAF();
     if (__builtin_expect(!s, 0)) return;
     size_t n = 0;
     if (src) {
@@ -423,7 +430,7 @@ static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"
 }
 extern "C" WINAPI bool tt_thread_has_teb_ms(void);
 extern "C" WINAPI DWORD tt_ntstatus_to_dos_error_ms(NTSTATUS s);
-static WINAPI TT_NOSP void tt_RtlSetLastWin32Error(DWORD e) { tt_set_last_error(e); }
+static WINAPI TT_NOSP void tt_RtlSetLastWin32Error(DWORD e) { TT_LEAF(); tt_set_last_error(e); }
 static WINAPI TT_NOSP ULONG tt_RtlSetLastWin32ErrorAndNtStatusFromNtStatus(NTSTATUS st)
 {
     DWORD e = tt_ntstatus_to_dos_error_ms(st);
@@ -433,9 +440,9 @@ static WINAPI TT_NOSP ULONG tt_RtlSetLastWin32ErrorAndNtStatusFromNtStatus(NTSTA
     }
     return e;
 }
-static WINAPI DWORD tt_RtlGetLastWin32Error(void) { return tt_get_last_error(); }
+static WINAPI TT_NOSP DWORD tt_RtlGetLastWin32Error(void) { TT_LEAF(); return tt_get_last_error(); }
 /* the NTSTATUS behind the last error: RtlNtStatusToDosError records it in the TEB (LastStatusValue) */
-static WINAPI LONG tt_RtlGetLastNtStatus(void) { return TEB_FIELD(LONG, TT_64 ? 0x1250 : 0xBF4); }
+static WINAPI TT_NOSP LONG tt_RtlGetLastNtStatus(void) { TT_LEAF(); return TEB_FIELD(LONG, TT_64 ? 0x1250 : 0xBF4); }
 namespace {
 struct KeepLastError_ {
     DWORD saved;
@@ -526,16 +533,18 @@ static uint32_t kd_mask[DPFLTR_COMPONENTS];
 static uint32_t kd_win2000_mask = 1;       /* DPFLTR_ERROR_LEVEL */
 static uint32_t level_bits(ULONG level) { return (level < 32 ? 1u << level : level) & ~0x80000000u; }   /* DPFLTR_MASK */
 /* TRUE/FALSE, or STATUS_INVALID_PARAMETER_1 for a component past the table (-1: DPFLTR_DEFAULT_ID's mask) */
-static WINAPI NTSTATUS tt_NtQueryDebugFilterState(ULONG component, ULONG level)
+static WINAPI TT_NOSP NTSTATUS tt_NtQueryDebugFilterState(ULONG component, ULONG level)
 {
+    TT_LEAF();
     if (component == ~0u) component = DPFLTR_DEFAULT_ID_;
     if (component >= DPFLTR_COMPONENTS) return (NTSTATUS)0xC00000EF;
     uint32_t bits = level_bits(level);
     return ((__atomic_load_n(&kd_win2000_mask, __ATOMIC_RELAXED) | __atomic_load_n(&kd_mask[component], __ATOMIC_RELAXED)) & bits) ? 1 : 0;
 }
 /* the component's mask (Windows: SeDebugPrivilege, which a Titania process holds) */
-static WINAPI NTSTATUS tt_NtSetDebugFilterState(ULONG component, ULONG level, BOOLEAN state)
+static WINAPI TT_NOSP NTSTATUS tt_NtSetDebugFilterState(ULONG component, ULONG level, BOOLEAN state)
 {
+    TT_LEAF();
     if (component == ~0u) component = DPFLTR_DEFAULT_ID_;
     if (component >= DPFLTR_COMPONENTS) return (NTSTATUS)0xC00000EF;
     uint32_t bits = level_bits(level);
