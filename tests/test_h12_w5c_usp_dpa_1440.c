@@ -108,14 +108,14 @@ static void test_h12t11_usp10(void)
     hr = fnGetCMap(hdc, &sc, in_small, 0x7FFFFFFF, 0, out_small);
     CHECK(hr == E_INVALIDARG, "ScriptGetCMap huge unmapped hr=0x%lx", (unsigned long)hr);
 
-    /* Sparse large committed buffer exceeding cap ((1 << 24) + 1 WCHARs = ~32 MiB) */
+    /* Large committed buffer exceeding old 16M cap ((1 << 24) + 1 WCHARs = ~32 MiB) must succeed */
     int big_n = (1 << 24) + 1;
     size_t big_bytes = (size_t)big_n * sizeof(WCHAR);
     WCHAR *big = (WCHAR *)VirtualAlloc(NULL, big_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     CHECK(big != NULL, "VirtualAlloc big usp10 (%lu bytes)", (unsigned long)big_bytes);
     if (big) {
         hr = fnGetCMap(hdc, &sc, big, big_n, 0, (WORD *)big);
-        CHECK(hr == E_OUTOFMEMORY, "ScriptGetCMap >16M chars got hr=0x%lx want E_OUTOFMEMORY", (unsigned long)hr);
+        CHECK(hr == S_OK || hr == S_FALSE, "ScriptGetCMap >16M chars got hr=0x%lx want S_OK/S_FALSE", (unsigned long)hr);
         VirtualFree(big, 0, MEM_RELEASE);
     }
 
@@ -154,7 +154,7 @@ static void test_h12t11_mlang(void)
     hr = fnU16ToMb(NULL, 1200, wbuf, &wlen, NULL, &mlen);
     CHECK(hr == E_POINTER, "mlang u16->mb huge unmapped hr=0x%lx", (unsigned long)hr);
 
-    /* Sparse 65 MiB buffer exceeding 64 MiB cap */
+    /* Large 65 MiB buffer exceeding old 64 MiB cap must succeed */
     size_t big_bytes = 65u * 1024u * 1024u;
     void *big = VirtualAlloc(NULL, big_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     CHECK(big != NULL, "VirtualAlloc big mlang");
@@ -162,12 +162,14 @@ static void test_h12t11_mlang(void)
         int u16_n = (32 * 1024 * 1024) + 1;
         int out_n = 0;
         hr = fnU16ToMb(NULL, 1200, (const WCHAR *)big, &u16_n, NULL, &out_n);
-        CHECK(hr == E_OUTOFMEMORY, "mlang u16->mb >64MiB got hr=0x%lx want E_OUTOFMEMORY", (unsigned long)hr);
+        CHECK(hr == S_OK && out_n == u16_n * 2,
+              "mlang u16->mb >64MiB got hr=0x%lx out=%d", (unsigned long)hr, out_n);
 
         int mb_n = (64 * 1024 * 1024) + 2;
         out_n = 0;
         hr = fnMbToU16(NULL, 1200, (const char *)big, &mb_n, NULL, &out_n);
-        CHECK(hr == E_OUTOFMEMORY, "mlang mb->u16 >64MiB got hr=0x%lx want E_OUTOFMEMORY", (unsigned long)hr);
+        CHECK(hr == S_OK && out_n == mb_n / 2,
+              "mlang mb->u16 >64MiB got hr=0x%lx out=%d", (unsigned long)hr, out_n);
 
         VirtualFree(big, 0, MEM_RELEASE);
     }

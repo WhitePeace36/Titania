@@ -6,9 +6,24 @@
  *     exports across gdi32, user32, and win32u (both x64 and i386).
  */
 #include <windows.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+static jmp_buf g_eto_jb;
+static volatile DWORD g_eto_exc = 0;
+static volatile int g_eto_armed = 0;
+static LONG CALLBACK eto_veh(EXCEPTION_POINTERS *ep)
+{
+    if (g_eto_armed && ep && ep->ExceptionRecord &&
+        ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+        g_eto_exc = ep->ExceptionRecord->ExceptionCode;
+        g_eto_armed = 0;
+        longjmp(g_eto_jb, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 
 static int g_fails = 0;
 #define CHECK(cond, msg) do { \
@@ -152,8 +167,28 @@ static void test_gdi_safety(void)
     CHECK(!GetTextExtentPointA(dc, small_a, 0x7FFFFFFF, &sz), "GetTextExtentPointA huge n");
     CHECK(!GetTextExtentExPointA(dc, small_a, 0x7FFFFFFF, 100, NULL, NULL, &sz), "GetTextExtentExPointA huge n");
     CHECK(GetGlyphIndicesA(dc, small_a, 0x7FFFFFFF, gi, 0) == GDI_ERROR, "GetGlyphIndicesA huge n");
-    CHECK(!ExtTextOutA(dc, 0, 0, 0, NULL, small_a, 0x7FFFFFFFu, NULL), "ExtTextOutA huge n");
-    CHECK(!TextOutA(dc, 0, 0, small_a, 0x7FFFFFFF), "TextOutA huge n");
+    /* Win11 26100 (own-tests/classified.tsv:21927-21928, sweep112:1131-1132):
+     * ExtTextOutA/TextOutA with n=0x7FFFFFFF on small_a raises C0000005 on x64 and returns FALSE on x86 */
+    {
+        PVOID veh = AddVectoredExceptionHandler(1, eto_veh);
+        BOOL ok = TRUE;
+        g_eto_exc = 0;
+        if (setjmp(g_eto_jb) == 0) {
+            g_eto_armed = 1;
+            ok = ExtTextOutA(dc, 0, 0, 0, NULL, small_a, 0x7FFFFFFFu, NULL);
+            g_eto_armed = 0;
+        }
+        CHECK(!ok || g_eto_exc == EXCEPTION_ACCESS_VIOLATION, "ExtTextOutA huge n");
+        ok = TRUE;
+        g_eto_exc = 0;
+        if (setjmp(g_eto_jb) == 0) {
+            g_eto_armed = 1;
+            ok = TextOutA(dc, 0, 0, small_a, 0x7FFFFFFF);
+            g_eto_armed = 0;
+        }
+        CHECK(!ok || g_eto_exc == EXCEPTION_ACCESS_VIOLATION, "TextOutA huge n");
+        if (veh) RemoveVectoredExceptionHandler(veh);
+    }
     CHECK(GetCharacterPlacementA(dc, small_a, 0x7FFFFFFF, 0, &gcpa, 0) == 0, "GetCharacterPlacementA huge n");
     CHECK(GetCharacterPlacementW(dc, small_w, 0x7FFFFFFF, 0, &gcpw, 0) == 0, "GetCharacterPlacementW huge n");
 

@@ -23,6 +23,7 @@
 #include "util/guest_copy.h"
 #include "util/k32_alloc.h"
 #include "util/unwind_undo.h"
+#include <climits>
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -766,7 +767,7 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!lp) b->note.clear();
         else {
             size_t len = 0;
-            if (!tt_safe_cwcsnlen((const WCHAR *)lp, 65536, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            if (!tt_safe_cwcsnlen((const WCHAR *)lp, (size_t)INT_MAX, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
             b->note.assign((const char16_t *)lp, len);
         }
         b->has_note = true;
@@ -867,7 +868,7 @@ HANDLE static_prepare_bitmap(HANDLE bmp, bool *out_created)
     if (!GetObjectW_ || !CreateCompatibleDC_ || !DeleteDC_ || !GetDIBits_ || !CreateDIBSection_) return bmp;
     if (!GetObjectW_(bmp, sizeof bm, &bm) || bm.bpp != 32 || bm.w <= 0 || bm.h <= 0) return bmp;
     size_t npix = 0, nbytes = 0;
-    if (!tt::checked_mul((size_t)bm.w, (size_t)bm.h, &npix) || !tt::checked_mul(npix, (size_t)4, &nbytes) || nbytes > 256u * 1024u * 1024u)
+    if (!tt::checked_mul((size_t)bm.w, (size_t)bm.h, &npix) || !tt::checked_mul(npix, (size_t)4, &nbytes) || nbytes > UINT32_MAX)
         return bmp;
     struct { DWORD size; LONG w, h; WORD planes, bpp; DWORD comp, img; LONG xp, yp; DWORD clr, imp; } bih = {};
     bih.size = sizeof bih; bih.w = bm.w; bih.h = bm.h; bih.planes = 1; bih.bpp = 32; bih.comp = 0; bih.img = (DWORD)nbytes;
@@ -1036,9 +1037,10 @@ LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                 if (lo || hi) { WCHAR ord[3] = { 0xFFFF, (WCHAR)(lo | (hi << 8)), 0 }; static_load_image(h, s, cs.inst, ord); }
             } else if (tt_mem_readable(a, 1)) {
                 size_t alen = 0;
-                while (alen < 4096 && tt_mem_readable(a + alen, 1) && a[alen]) alen++;
-                std::string astr((const char *)a, alen);
-                if (WCHAR *n = tt_acp2w(astr.c_str(), -1)) { static_load_image(h, s, cs.inst, n); free(n); }
+                if (tt_safe_cstrnlen((const char *)a, INT_MAX, &alen)) {
+                    std::string astr((const char *)a, alen);
+                    if (WCHAR *n = tt_acp2w(astr.c_str(), -1)) { static_load_image(h, s, cs.inst, n); free(n); }
+                }
             }
         }
         /* Windows themed (comctl32 v6) Static enables dialog texture on its parent at creation (ETDT_ENABLE) */
@@ -1445,7 +1447,7 @@ bool replace_sel(HWND h, edit *e, std::u16string ins, bool undoable, bool notify
 std::u16string from_lparam(HWND h, LPARAM lp)
 {
     if (!lp) return {};
-    constexpr size_t MAX_EDIT_STR = 1u << 24;
+    constexpr size_t MAX_EDIT_STR = 0x7FFFFFFEu;
     tt_window *w = tt_window_get(h);
     size_t len = 0;
     if (w && w->unicode) {

@@ -90,7 +90,6 @@ enum : DWORD {
 };
 static const NTSTATUS ST_CANCELLED = (NTSTATUS)0xC0000120, ST_NOTIFY_CLEANUP = 0x0000010B, ST_PENDING_ = 0x103, ST_NOTIFY_ENUM_DIR_ = 0x0000010C,
                       ST_DELETE_PENDING = (NTSTATUS)0xC0000056;
-static const size_t MAX_SUBDIRS = 8192;
 static const size_t MAX_GONE = 512;            /* watches kept for directories that left the tree */
 static const size_t LATER = 8192;              /* bytes of events that may wait until many new directories are listed */
 static const size_t LIST_AT_ONCE = 64;         /* new directories listed before others may have the drain lock (add_missed) */
@@ -333,8 +332,8 @@ static void blind_locked(tt_dirwatch *w)
     if (w->blind) return;
     w->blind = true;
     static bool said;   /* dw_lock */
-    if (!std::exchange(said, true)) tt_log("folder watch: more folders below %s than can be watched (limit %zu here, fs.inotify.max_user_watches for all programs): "
-           "the rest is looked at from time to time\n", w->root.c_str(), MAX_SUBDIRS);
+    if (!std::exchange(said, true)) tt_log("folder watch: more folders below %s than inotify can watch (fs.inotify.max_user_watches): "
+           "the rest is looked at from time to time\n", w->root.c_str());
     if (w->id) scanner_start_locked();
 }
 static uint32_t watch_mask(DWORD filter);
@@ -446,26 +445,49 @@ static void come_back(tt_dirwatch *w, const std::string &rel)
 
 static int add_watches(tt_dirwatch *w, const std::string &rel, int depth)   /* its descriptor, -1: none (errno) */
 {
-    std::string path = rel.empty() ? w->at : w->at + "/" + rel;
-    int wd;
+    (void)depth;
+    std::string root_path = rel.empty() ? w->at : w->at + "/" + rel;
+    int root_wd;
     {
         tt::ScopedLock l(dw_lock);
-        wd = watch_add_locked(w, path.c_str());
-        if (wd >= 0 && w->subtree && (depth > 64 || w->wds.size() + 1 >= MAX_SUBDIRS)) blind_locked(w);
+        root_wd = watch_add_locked(w, root_path.c_str());
     }
-    if (wd < 0) return -1;
-    w->wds[wd] = rel;
-    if (!w->subtree || depth > 64 || w->wds.size() >= MAX_SUBDIRS) return wd;
-    DIR *d = opendir(path.c_str());
-    if (!d) { w->unlisted.insert(wd); return wd; }
-    while (dirent *e = readdir(d)) {
-        if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2]))) continue;
-        bool dir = e->d_type == DT_DIR;
-        if (e->d_type == DT_UNKNOWN) { struct stat st; dir = !fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) && S_ISDIR(st.st_mode); }
-        if (dir && add_watches(w, join(rel, e->d_name), depth + 1) < 0 && errno == EACCES) w->unwatched[{ wd, e->d_name }] = false;
+    if (root_wd < 0) return -1;
+    w->wds[root_wd] = rel;
+    if (!w->subtree) return root_wd;
+    std::vector<std::pair<std::string, int>> stack;
+    stack.push_back({ rel, root_wd });
+    while (!stack.empty()) {
+        auto [cur_rel, cur_wd] = std::move(stack.back());
+        stack.pop_back();
+        std::string path = cur_rel.empty() ? w->at : w->at + "/" + cur_rel;
+        DIR *d = opendir(path.c_str());
+        if (!d) { w->unlisted.insert(cur_wd); continue; }
+        std::vector<std::string> children;
+        while (dirent *e = readdir(d)) {
+            if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2]))) continue;
+            bool dir = e->d_type == DT_DIR;
+            if (e->d_type == DT_UNKNOWN) { struct stat st; dir = !fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) && S_ISDIR(st.st_mode); }
+            if (dir) children.push_back(e->d_name);
+        }
+        closedir(d);
+        for (const std::string &name : children) {
+            std::string crel = join(cur_rel, name);
+            std::string cpath = w->at + "/" + crel;
+            int wd;
+            {
+                tt::ScopedLock l(dw_lock);
+                wd = watch_add_locked(w, cpath.c_str());
+            }
+            if (wd < 0) {
+                if (errno == EACCES) w->unwatched[{ cur_wd, name }] = false;
+                continue;
+            }
+            w->wds[wd] = crel;
+            stack.push_back({ std::move(crel), wd });
+        }
     }
-    closedir(d);
-    return wd;
+    return root_wd;
 }
 /* Watches the directories in to_watch (drain lock held, dw_lock not); the known ones among them are to be scanned. */
 static std::vector<dw_dir> watch_new_dirs_unlocked(uint64_t id, char *buf, size_t bufsz)
@@ -481,7 +503,7 @@ static std::vector<dw_dir> watch_new_dirs_unlocked(uint64_t id, char *buf, size_
         pthread_mutex_lock(&dw_lock);
         auto it = live.find(id);
         tt_dirwatch *w = it == live.end() ? nullptr : it->second;
-        if (!w || w->wds.size() + got.size() >= MAX_SUBDIRS) { if (w) blind_locked(w); pthread_mutex_unlock(&dw_lock); break; }
+        if (!w) { pthread_mutex_unlock(&dw_lock); break; }
         if (auto dir = w->wds.find(name.first); dir != w->wds.end() && w->unwatched.count(name)) {
             const std::string rel = join(dir->second, name.second);
             const int wd = watch_add_locked(w, (w->at + "/" + rel).c_str());
@@ -525,7 +547,7 @@ static void add_subdirs_unlocked(uint64_t id, const std::string &root, std::vect
     while (!stack.empty()) {
         auto [rel, depth, dir_wd] = std::move(stack.back());
         stack.pop_back();
-        if (depth > 64) continue;
+        (void)depth;
         std::string path = rel.empty() ? root : root + "/" + rel;
         std::vector<std::string> subdirs;
         bool whole = true;   /* false: a subdirectory was not where it was listed, or this one was renamed meanwhile */
@@ -558,20 +580,18 @@ static void add_subdirs_unlocked(uint64_t id, const std::string &root, std::vect
             std::string cpath = root + "/" + crel;
             pthread_mutex_lock(&dw_lock);
             auto it = live.find(id);
-            if (it == live.end() || !it->second->subtree || it->second->wds.size() >= MAX_SUBDIRS) {
-                if (it != live.end() && it->second->subtree) blind_locked(it->second);
+            if (it == live.end() || !it->second->subtree) {
                 pthread_mutex_unlock(&dw_lock);
                 return;
             }
             tt_dirwatch *w = it->second;
             int wd = watch_add_locked(w, cpath.c_str());
-            if (depth + 1 > 64) blind_locked(w);
             /* a known descriptor under another path: the directory was moved here before its parent was watched */
             if (wd >= 0) set_path(w, wd, crel);
             else { whole = false; if (errno == EACCES) w->unwatched[{ dir_wd, name }] = false; }
             bool enter = wd >= 0 && w->unlisted.count(wd) && !w->fresh.count(wd);
             pthread_mutex_unlock(&dw_lock);
-            if (enter && depth + 1 <= 64) stack.push_back({ crel, depth + 1, wd });
+            if (enter) stack.push_back({ crel, depth + 1, wd });
         }
         pthread_mutex_lock(&dw_lock);
         if (auto it = live.find(id); whole && it != live.end()) it->second->unlisted.erase(dir_wd);
@@ -1455,7 +1475,7 @@ static void watch_discard(tt_dirwatch *w)
     if (fd >= 0) close(fd);
     delete w;
 }
-/* build a watch tree outside dw_lock (may recurse up to MAX_SUBDIRS dirs). fd: of the directory, which its handle keeps open; -1: none does, and none may be kept (its IN_DELETE_SELF comes with the last) */
+/* build a watch tree outside dw_lock (iterates subdirectories until inotify reaches ENOSPC). fd: of the directory, which its handle keeps open; -1: none does, and none may be kept (its IN_DELETE_SELF comes with the last) */
 static tt_dirwatch *watch_build(const char *root, int fd, bool subtree, DWORD filter)
 {
     if (!start()) return nullptr;

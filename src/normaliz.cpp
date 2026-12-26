@@ -253,12 +253,14 @@ static int idn(bool to_ascii, DWORD flags, const WCHAR *src, int srclen, WCHAR *
     if (!srclen) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
     size_t probed = 0;
     if (srclen < 0) {
-        if (!tt_safe_wcsnlen(src, 65536, &probed) || probed >= 65536) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+        if (!tt_safe_cwcsnlen(src, (size_t)INT_MAX, &probed)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     } else {
-        if (srclen > 65536 || !tt_mem_readable(src, (size_t)srclen * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+        size_t sbytes = 0;
+        if (!tt::checked_mul((size_t)srclen, sizeof(WCHAR), &sbytes) || !tt_mem_readable(src, sbytes)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
         probed = (size_t)srclen;
     }
-    if (dstlen && (dstlen > 65536 || !tt_mem_writable(dst, (size_t)dstlen * sizeof(WCHAR)))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    size_t dbytes = 0;
+    if (dstlen && (!tt::checked_mul((size_t)dstlen, sizeof(WCHAR), &dbytes) || !tt_mem_writable(dst, dbytes))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     int n = (int)probed, term = srclen < 0 ? 1 : 0, out = 0;
     /* a length that counts the terminator keeps it as the result's (Windows; bug: it became part of the last label,
      * "xn--test\0-jib"); a NUL inside the name is invalid */
@@ -483,12 +485,14 @@ static WINAPI int tt_IdnToNameprepUnicode(DWORD f, const WCHAR *s, int n, WCHAR 
     if (!n) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
     size_t probed = 0;
     if (n < 0) {
-        if (!tt_safe_wcsnlen(s, 65536, &probed) || probed >= 65536) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+        if (!tt_safe_cwcsnlen(s, (size_t)INT_MAX, &probed)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     } else {
-        if (n > 65536 || !tt_mem_readable(s, (size_t)n * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+        size_t sbytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &sbytes) || !tt_mem_readable(s, sbytes)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
         probed = (size_t)n;
     }
-    if (dn && (dn > 65536 || !tt_mem_writable(d, (size_t)dn * sizeof(WCHAR)))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    size_t dbytes = 0;
+    if (dn && (!tt::checked_mul((size_t)dn, sizeof(WCHAR), &dbytes) || !tt_mem_writable(d, dbytes))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     int len = n < 0 ? (int)probed + 1 : n;
     std::vector<WCHAR> tmp((size_t)std::max(len * 2, 64));
     DWORD err;
@@ -559,12 +563,14 @@ static WINAPI int tt_FoldStringW(DWORD flags, const WCHAR *src, int srclen, WCHA
     if (!src || !srclen || dstlen < 0 || (dstlen && !dst) || (dst && dst == src)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     size_t probed = 0;
     if (srclen < 0) {
-        if (!tt_safe_cwcsnlen(src, 1u << 20, &probed) || probed >= (1u << 20)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+        if (!tt_safe_cwcsnlen(src, (size_t)INT_MAX, &probed)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     } else {
-        if (srclen > (1 << 20) || !tt_mem_readable(src, (size_t)srclen * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+        size_t sbytes = 0;
+        if (!tt::checked_mul((size_t)srclen, sizeof(WCHAR), &sbytes) || !tt_mem_readable(src, sbytes)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
         probed = (size_t)srclen;
     }
-    if (dstlen && (dstlen > (1 << 20) || !tt_mem_writable(dst, (size_t)dstlen * sizeof(WCHAR)))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    size_t dbytes = 0;
+    if (dstlen && (!tt::checked_mul((size_t)dstlen, sizeof(WCHAR), &dbytes) || !tt_mem_writable(dst, dbytes))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     const DWORD valid = 0x10 | 0x20 | 0x40 | 0x80 | 0x2000;
     if (!flags || (flags & ~valid) || ((flags & 0x20) && (flags & 0x40)) || ((flags & 0x2000) && (flags & (0x20 | 0x40)))) {
         tt_set_last_error(ERROR_INVALID_FLAGS_); return 0;
@@ -625,11 +631,11 @@ static WINAPI int tt_FoldStringA(DWORD flags, const char *src, int srclen, char 
     if (!src || !srclen || dstlen < 0 || (dstlen && !dst) || (dst && dst == src)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     size_t probed = 0;
     if (srclen < 0) {
-        if (!tt_safe_cstrnlen(src, 1u << 20, &probed) || probed >= (1u << 20)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+        if (!tt_safe_cstrnlen(src, (size_t)INT_MAX, &probed)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     } else {
-        if (srclen > (1 << 20) || !tt_mem_readable(src, (size_t)srclen)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+        if (!tt_mem_readable(src, (size_t)srclen)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     }
-    if (dstlen && (dstlen > (1 << 20) || !tt_mem_writable(dst, (size_t)dstlen))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    if (dstlen && !tt_mem_writable(dst, (size_t)dstlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     /* Preserve explicit lengths including embedded NULs and 1-byte NUL inputs (no tt_wcslen truncation). */
     int wn = tt_acp_to_utf16(src, srclen, nullptr, 0);
     if (wn <= 0) { tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION_); return 0; }
@@ -659,7 +665,7 @@ static NTSTATUS rtl_idn_wrap(int (WINAPI *fn)(DWORD, const WCHAR *, int, WCHAR *
     if (!s || n == 0 || n < -1 || cap < 0 || (cap > 0 && !d)) return (NTSTATUS)0xC000000D;
     if (n == -1) {
         size_t slen = 0;
-        if (!tt_safe_cwcsnlen(s, 32768, &slen)) return (NTSTATUS)0xC0000005;
+        if (!tt_safe_cwcsnlen(s, (size_t)INT_MAX, &slen)) return (NTSTATUS)0xC0000005;
     } else {
         if ((size_t)n > SIZE_MAX / sizeof(WCHAR)) return (NTSTATUS)0xC000000D;
         if (!tt_probe_read_range(s, (size_t)n * sizeof(WCHAR), &pst)) return pst;

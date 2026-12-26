@@ -28,6 +28,7 @@
 #include <sys/syscall.h>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <time.h>
 #include <unistd.h>
 #include <vector>
@@ -327,11 +328,10 @@ typedef void (WINAPI *etw_record_cb_t)(etw_event_record *EventRecord);
 struct etw_filetime { DWORD dwLowDateTime, dwHighDateTime; };
 
 constexpr ULONG ETP_SIZE = sizeof(etw_trace_properties);
-constexpr ULONG MAX_PROVIDERS = 2048;
+constexpr ULONG MAX_PROVIDERS = 2048;           /* Win11 per-process EventRegister limit (ERROR_NO_SYSTEM_RESOURCES) */
 constexpr ULONG MAX_SESSIONS = 64;
-constexpr ULONG MAX_CONSUMERS = 64;
+constexpr ULONG MAX_PROCESS_TRACE_HANDLES = 64; /* Win11 ProcessTrace documented per-call limit */
 constexpr ULONG MAX_EVENT_DATA_DESCRIPTORS = 128;
-constexpr size_t MAX_BUFFERED_EVENTS = 4096;
 constexpr ULONG64 INVALID_PROCESSTRACE = ~0ull;
 
 constexpr ULONG ETW_REAL_TIME_MODE = 0x00000100;
@@ -556,7 +556,7 @@ struct TraceConsumer {
     bool active;
     uint32_t closing;         /* atomic: 1 = CloseTrace requested while ProcessTrace active */
     uint32_t in_process;      /* under etw_lock: count of active ProcessTrace calls */
-    ULONG64 handle;           /* ((0x80000000 | gen) << 16) | (slot + 1) */
+    ULONG64 handle;           /* ((0x80000000 | gen) << 32) | (slot + 1) */
     ULONG64 session_handle;
     std::string logger_name;
     std::vector<WCHAR> owned_logger_w;
@@ -572,7 +572,7 @@ struct TraceConsumer {
     etw_trace_logfile logfile_copy;
     std::deque<BufferedEvent> final_events;
 };
-TraceConsumer consumers[MAX_CONSUMERS];
+std::deque<TraceConsumer> consumers;
 uint32_t consumer_next_gen;
 
 struct PendingCallback {
@@ -753,8 +753,8 @@ static TraceSession *find_session_by_name_locked(const std::string &name)
 static TraceConsumer *find_consumer_by_handle_locked(ULONG64 h)
 {
     if (!h || h == INVALID_PROCESSTRACE) return nullptr;
-    ULONG idx = (ULONG)(h & 0xFFFFu);
-    if (idx < 1 || idx > MAX_CONSUMERS) return nullptr;
+    uint32_t idx = (uint32_t)(h & 0xFFFFFFFFu);
+    if (idx < 1 || idx > consumers.size()) return nullptr;
     TraceConsumer &c = consumers[idx - 1];
     return (c.active && !c.closing && c.handle == h) ? &c : nullptr;
 }
@@ -1138,10 +1138,6 @@ static ULONG write_event_impl(ULONGLONG h, const etw_event_descriptor *desc, con
         if (!matched) continue;
         sess.events_written++;
         if (!(sess.log_file_mode & ETW_REAL_TIME_MODE)) continue;
-        if (sess.events.size() >= MAX_BUFFERED_EVENTS) {
-            sess.events_lost++;
-            continue;
-        }
         if (!got_meta) {
             ts = now_filetime();
             pid = current_pid();
@@ -1359,12 +1355,11 @@ static ULONG control_trace_impl(ULONG64 h, const std::string &name_u8, bool has_
             std::vector<ProviderEnable> old_enables = std::move(s->enables);
             ULONG64 sh = s->handle;
             if (!s->events.empty()) {
-                for (ULONG i = 0; i < MAX_CONSUMERS; i++) {
-                    if (consumers[i].active && consumers[i].session_handle == sh &&
-                        !__atomic_load_n(&consumers[i].closing, __ATOMIC_ACQUIRE)) {
+                for (auto &c : consumers) {
+                    if (c.active && c.session_handle == sh &&
+                        !__atomic_load_n(&c.closing, __ATOMIC_ACQUIRE)) {
                         for (const auto &ev : s->events) {
-                            if (consumers[i].final_events.size() < MAX_BUFFERED_EVENTS)
-                                consumers[i].final_events.push_back(ev);
+                            c.final_events.push_back(ev);
                         }
                     }
                 }
@@ -1567,7 +1562,7 @@ static ULONG64 open_trace_impl(etw_trace_logfile *lf, bool wide)
             if (u) { lname = u; free(u); }
             if (lf->LogFileName) {
                 size_t fl = 0;
-                if (!tt_safe_cwcsnlen((const WCHAR *)lf->LogFileName, 4096, &fl)) {
+                if (!tt_safe_cwcsnlen((const WCHAR *)lf->LogFileName, 32768, &fl)) {
                     tt_set_last_error(ERROR_INVALID_PARAMETER);
                     return INVALID_PROCESSTRACE;
                 }
@@ -1584,7 +1579,7 @@ static ULONG64 open_trace_impl(etw_trace_logfile *lf, bool wide)
             lname = acp_to_u8(owned_logger_a.c_str(), -1);
             if (lf->LogFileName) {
                 size_t fl = 0;
-                if (!tt_safe_cstrnlen((const char *)lf->LogFileName, 4096, &fl)) {
+                if (!tt_safe_cstrnlen((const char *)lf->LogFileName, 32768, &fl)) {
                     tt_set_last_error(ERROR_INVALID_PARAMETER);
                     return INVALID_PROCESSTRACE;
                 }
@@ -1597,17 +1592,20 @@ static ULONG64 open_trace_impl(etw_trace_logfile *lf, bool wide)
             tt_set_last_error(ERROR_WMI_INSTANCE_NOT_FOUND);
             return INVALID_PROCESSTRACE;
         }
-        ULONG slot = MAX_CONSUMERS;
-        for (ULONG i = 0; i < MAX_CONSUMERS; i++) {
+        size_t slot = consumers.size();
+        for (size_t i = 0; i < consumers.size(); i++) {
             if (!consumers[i].active && consumers[i].in_process == 0) { slot = i; break; }
         }
-        if (slot == MAX_CONSUMERS) {
-            tt_set_last_error(ERROR_NO_SYSTEM_RESOURCES);
-            return INVALID_PROCESSTRACE;
+        if (slot == consumers.size()) {
+            if (consumers.size() >= UINT32_MAX - 1u) {
+                tt_set_last_error(ERROR_NO_SYSTEM_RESOURCES);
+                return INVALID_PROCESSTRACE;
+            }
+            consumers.emplace_back();
         }
         uint32_t gen;
-        do { gen = __atomic_add_fetch(&consumer_next_gen, 1, __ATOMIC_RELAXED) & 0x7FFFu; } while (!gen);
-        ULONG64 ch = ((ULONG64)(0x80000000u | gen) << 16) | (slot + 1);
+        do { gen = __atomic_add_fetch(&consumer_next_gen, 1, __ATOMIC_RELAXED) & 0x7FFFFFFFu; } while (!gen);
+        ULONG64 ch = ((ULONG64)(0x80000000u | gen) << 32) | (uint32_t)(slot + 1u);
 
         long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
         lf->LogfileHeader.BufferSize = s->buffer_size * 1024u;
@@ -1911,7 +1909,8 @@ static WINAPI ULONG tt_EventActivityIdControl(ULONG code, GUID *id)
 
 static ULONG register_trace_guids(void *cb, void *ctx, const GUID *control, ULONG n, trace_guid_reg_ *regs, ULONG64 *h)
 {
-    if (!cb || !control || !h || (n && (!regs || n > 65536 || !tt_mem_writable(regs, (size_t)n * sizeof(*regs)))))
+    size_t rbytes = 0;
+    if (!cb || !control || !h || (n && (!regs || !tt::checked_mul((size_t)n, sizeof(*regs), &rbytes) || !tt_mem_writable(regs, rbytes))))
         return ERROR_INVALID_PARAMETER;
     ULONG e = register_provider(control, true, cb, ctx, h);
     if (e) return e;
@@ -2351,12 +2350,12 @@ static WINAPI ULONG64 tt_OpenTraceA(etw_trace_logfile *lf) { return open_trace_i
 
 static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_filetime *start, const etw_filetime *end)
 {
-    if (!count || count > MAX_CONSUMERS) return ERROR_BAD_LENGTH;   /* documented; checked before the array */
+    if (!count || count > MAX_PROCESS_TRACE_HANDLES) return ERROR_BAD_LENGTH;   /* documented; checked before the array */
     if (!handles) return ERROR_INVALID_PARAMETER;
     if (!tt_mem_readable(handles, (size_t)count * sizeof(ULONG64))) return ERROR_NOACCESS;
     if (start && !tt_mem_readable(start, sizeof *start)) return ERROR_NOACCESS;
     if (end && !tt_mem_readable(end, sizeof *end)) return ERROR_NOACCESS;
-    ULONG64 hcopy[MAX_CONSUMERS];
+    ULONG64 hcopy[MAX_PROCESS_TRACE_HANDLES];
     memcpy(hcopy, handles, count * sizeof(ULONG64));
     LONGLONG ts_start = 0, ts_end = 0;
     if (start) {
@@ -3067,12 +3066,11 @@ NTSTATUS tt_etw_nt_trace_control(ULONG code, const void *in_buf, ULONG in_len,
                 std::vector<ProviderEnable> old_enables = std::move(s->enables);
                 ULONG64 sh = s->handle;
                 if (!s->events.empty()) {
-                    for (ULONG i = 0; i < MAX_CONSUMERS; i++) {
-                        if (consumers[i].active && consumers[i].session_handle == sh &&
-                            !__atomic_load_n(&consumers[i].closing, __ATOMIC_ACQUIRE)) {
+                    for (auto &c : consumers) {
+                        if (c.active && c.session_handle == sh &&
+                            !__atomic_load_n(&c.closing, __ATOMIC_ACQUIRE)) {
                             for (const auto &ev : s->events) {
-                                if (consumers[i].final_events.size() < MAX_BUFFERED_EVENTS)
-                                    consumers[i].final_events.push_back(ev);
+                                c.final_events.push_back(ev);
                             }
                         }
                     }
@@ -3161,18 +3159,16 @@ static WINAPI ULONG tt_RemoveTraceCallback(const GUID *guid)
 
 /* ------------------------------------------------------------------ legacy WMI data-block APIs (advapi32 + wmi) */
 
-static const ULONG MAX_WMI_BLOCKS = 512;
-static uint32_t wmi_block_tags[MAX_WMI_BLOCKS];
-static uint32_t wmi_block_seq;
-static uint32_t wmi_block_next_hint;
+static pthread_mutex_t wmi_block_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<uintptr_t> wmi_blocks;
+static uintptr_t wmi_block_next = 0x574D0001u;
 
 static bool wmi_block_valid(HANDLE h)
 {
     uintptr_t v = (uintptr_t)h;
-    if (!v || ((uint64_t)v >> 31) != 0) return false;
-    uint32_t idx = (uint32_t)(v & 0xFFFFu);
-    uint32_t tag = (uint32_t)(v >> 16);
-    return idx < MAX_WMI_BLOCKS && tag && __atomic_load_n(&wmi_block_tags[idx], __ATOMIC_ACQUIRE) == tag;
+    if (!v) return false;
+    tt::ScopedLock lock(wmi_block_lock);
+    return wmi_blocks.count(v) != 0;
 }
 static WINAPI ULONG tt_WmiOpenBlock(GUID *guid, ULONG access, HANDLE *handle)
 {
@@ -3181,32 +3177,24 @@ static WINAPI ULONG tt_WmiOpenBlock(GUID *guid, ULONG access, HANDLE *handle)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return ERROR_INVALID_PARAMETER;
     }
-    uint32_t tag;
-    do { tag = __atomic_add_fetch(&wmi_block_seq, 1, __ATOMIC_RELAXED) & 0x7FFF; } while (!tag);
-    uint32_t start = __atomic_load_n(&wmi_block_next_hint, __ATOMIC_RELAXED) % MAX_WMI_BLOCKS;
-    for (uint32_t k = 0; k < MAX_WMI_BLOCKS; k++) {
-        uint32_t i = (start + k) % MAX_WMI_BLOCKS;
-        uint32_t zero = 0;
-        if (__atomic_compare_exchange_n(&wmi_block_tags[i], &zero, tag, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-            __atomic_store_n(&wmi_block_next_hint, (i + 1) % MAX_WMI_BLOCKS, __ATOMIC_RELAXED);
-            *handle = (HANDLE)(uintptr_t)(((uintptr_t)tag << 16) | i);
-            return ERROR_SUCCESS;
-        }
+    uintptr_t v = 0;
+    {
+        tt::ScopedLock lock(wmi_block_lock);
+        do {
+            v = wmi_block_next++;
+            if (!v) v = wmi_block_next++;
+        } while (wmi_blocks.count(v));
+        wmi_blocks.insert(v);
     }
-    *handle = nullptr;
-    return ERROR_NO_SYSTEM_RESOURCES;
+    *handle = (HANDLE)v;
+    return ERROR_SUCCESS;
 }
 static WINAPI ULONG tt_WmiCloseBlock(HANDLE h)
 {
     uintptr_t v = (uintptr_t)h;
-    if (!v || ((uint64_t)v >> 31) != 0) return ERROR_INVALID_HANDLE;
-    uint32_t idx = (uint32_t)(v & 0xFFFFu);
-    uint32_t tag = (uint32_t)(v >> 16);
-    if (idx >= MAX_WMI_BLOCKS || !tag) return ERROR_INVALID_HANDLE;
-    if (!__atomic_compare_exchange_n(&wmi_block_tags[idx], &tag, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-        return ERROR_INVALID_HANDLE;
-    __atomic_store_n(&wmi_block_next_hint, idx, __ATOMIC_RELAXED);
-    return ERROR_SUCCESS;
+    if (!v) return ERROR_INVALID_HANDLE;
+    tt::ScopedLock lock(wmi_block_lock);
+    return wmi_blocks.erase(v) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
 static WINAPI void tt_WmiFreeBuffer(void *buf) { if (buf) tt_heap_free(buf); }
 static WINAPI ULONG tt_WmiQueryAllDataA(HANDLE h, ULONG *size, void *buf)
@@ -3359,17 +3347,20 @@ static std::unordered_map<uintptr_t, uint32_t> g_etw_buf_refs;
 static ULONG64 etw_alloc_consumer_slot(bool buffer_stream, const std::vector<WCHAR> &name_w, bool is_logger)
 {
     tt::ScopedLock lock(etw_lock);
-    ULONG slot = MAX_CONSUMERS;
-    for (ULONG i = 0; i < MAX_CONSUMERS; i++) {
+    size_t slot = consumers.size();
+    for (size_t i = 0; i < consumers.size(); i++) {
         if (!consumers[i].active && consumers[i].in_process == 0) { slot = i; break; }
     }
-    if (slot == MAX_CONSUMERS) {
-        tt_set_last_error(ERROR_NO_SYSTEM_RESOURCES);
-        return INVALID_PROCESSTRACE;
+    if (slot == consumers.size()) {
+        if (consumers.size() >= UINT32_MAX - 1u) {
+            tt_set_last_error(ERROR_NO_SYSTEM_RESOURCES);
+            return INVALID_PROCESSTRACE;
+        }
+        consumers.emplace_back();
     }
     uint32_t gen;
-    do { gen = __atomic_add_fetch(&consumer_next_gen, 1, __ATOMIC_RELAXED) & 0x7FFFu; } while (!gen);
-    ULONG64 ch = ((ULONG64)(0x80000000u | gen) << 16) | (slot + 1);
+    do { gen = __atomic_add_fetch(&consumer_next_gen, 1, __ATOMIC_RELAXED) & 0x7FFFFFFFu; } while (!gen);
+    ULONG64 ch = ((ULONG64)(0x80000000u | gen) << 32) | (uint32_t)(slot + 1u);
     TraceConsumer &c = consumers[slot];
     c = TraceConsumer{};
     c.active = true;
@@ -3388,7 +3379,7 @@ static WINAPI ULONG64 tt_OpenTraceFromFile(const WCHAR *file, const void *opts, 
 {
     (void)opts; (void)ctx;
     size_t n = 0;
-    if (!file || !tt_safe_cwcsnlen(file, 4096, &n) || !n) {
+    if (!file || !tt_safe_cwcsnlen(file, 32768, &n) || !n) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_PROCESSTRACE;
     }
@@ -3431,9 +3422,8 @@ static WINAPI ULONG tt_ProcessTraceAddBufferToBufferStream(ULONG64 handle, const
 {
     if (!buf || !len || !tt_mem_readable(buf, len)) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lock(etw_lock);
-    ULONG slot = (ULONG)((handle & 0xFFFFu) - 1u);
-    if (handle == INVALID_PROCESSTRACE || slot >= MAX_CONSUMERS ||
-        !consumers[slot].active || consumers[slot].handle != handle || !consumers[slot].is_buffer_stream)
+    TraceConsumer *c = find_consumer_by_handle_locked(handle);
+    if (!c || !c->is_buffer_stream)
         return ERROR_INVALID_HANDLE;
     return ERROR_SUCCESS;
 }
@@ -3442,9 +3432,8 @@ static WINAPI ULONG tt_ProcessTraceBufferIncrementReference(ULONG64 handle, cons
 {
     if (!buf || !tt_mem_readable(buf, sizeof(ULONG))) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lock(etw_lock);
-    ULONG slot = (ULONG)((handle & 0xFFFFu) - 1u);
-    if (handle == INVALID_PROCESSTRACE || slot >= MAX_CONSUMERS ||
-        !consumers[slot].active || consumers[slot].handle != handle)
+    TraceConsumer *c = find_consumer_by_handle_locked(handle);
+    if (!c)
         return ERROR_INVALID_HANDLE;
     g_etw_buf_refs[(uintptr_t)buf]++;
     return ERROR_SUCCESS;

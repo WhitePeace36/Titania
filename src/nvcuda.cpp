@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <string>
+#include <climits>
 #include <vector>
 
 extern void tt_set_driver_exe_name(void); /* opengl.cpp */
@@ -882,7 +883,7 @@ static WINAPI CUresult tt_cuModuleLoad(CUmodule *module, const char *fname)
 {
     if (!tt_probe_write_obj(module)) return CUDA_ERROR_INVALID_VALUE;
     std::string win_path;
-    if (!tt_read_guest_astr(fname, win_path, 4096) || win_path.empty())
+    if (!tt_read_guest_astr(fname, win_path, (size_t)INT_MAX) || win_path.empty())
         return CUDA_ERROR_INVALID_VALUE;
     cu_ensure_host();
     if (!host_cuModuleLoad) return cu_no_host_err();
@@ -912,8 +913,6 @@ static WINAPI CUresult tt_cuModuleLoadDataEx(CUmodule *module, const void *image
                                              unsigned int numOptions, int *options, void **optionValues)
 {
     if (!tt_probe_write_obj(module) || !image || !tt_mem_readable(image, 4))
-        return CUDA_ERROR_INVALID_VALUE;
-    if (numOptions > 1024u)
         return CUDA_ERROR_INVALID_VALUE;
     std::vector<int> opts;
     std::vector<void *> vals;
@@ -975,7 +974,6 @@ static WINAPI CUresult tt_cuModuleLoadDataEx(CUmodule *module, const void *image
                 return CUDA_ERROR_INVALID_VALUE;
         }
         if (sym_cnt > 0) {
-            if (sym_cnt > 65536u) return CUDA_ERROR_INVALID_VALUE;
             if (sym_names) {
                 if (!tt_probe_read_array(sym_names, sym_cnt, sizeof(const char *)))
                     return CUDA_ERROR_INVALID_VALUE;
@@ -983,7 +981,7 @@ static WINAPI CUresult tt_cuModuleLoadDataEx(CUmodule *module, const void *image
                     const char *s = nullptr;
                     memcpy(&s, sym_names + j, sizeof(s));
                     size_t slen = 0;
-                    if (!s || !tt_safe_strnlen(s, 1, 4096, &slen) || slen == 0 || slen >= 4096)
+                    if (!s || !tt_safe_cstrnlen(s, (size_t)INT_MAX, &slen) || slen == 0)
                         return CUDA_ERROR_INVALID_VALUE;
                 }
             }
@@ -1018,7 +1016,7 @@ static WINAPI CUresult tt_cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, 
 {
     if (!tt_probe_write_obj(hfunc)) return CUDA_ERROR_INVALID_VALUE;
     std::string fn_name;
-    if (!tt_read_guest_astr(name, fn_name, 4096) || fn_name.empty())
+    if (!tt_read_guest_astr(name, fn_name, (size_t)INT_MAX) || fn_name.empty())
         return CUDA_ERROR_INVALID_VALUE;
     if (!hmod) return CUDA_ERROR_INVALID_HANDLE;
     cu_ensure_host();
@@ -1034,7 +1032,7 @@ static WINAPI CUresult tt_cuModuleGetGlobal_v2(CUdeviceptr *dptr, size_t *bytes,
     if ((dptr && !tt_probe_write_obj(dptr)) || (bytes && !tt_probe_write_obj(bytes)))
         return CUDA_ERROR_INVALID_VALUE;
     std::string sym_name;
-    if (!tt_read_guest_astr(name, sym_name, 4096) || sym_name.empty())
+    if (!tt_read_guest_astr(name, sym_name, (size_t)INT_MAX) || sym_name.empty())
         return CUDA_ERROR_INVALID_VALUE;
     if (!hmod) return CUDA_ERROR_INVALID_HANDLE;
     cu_ensure_host();
@@ -1360,7 +1358,7 @@ static WINAPI CUresult tt_cuGetProcAddress_v2(const char *symbol, void **pfn, in
     if (!tt_probe_out_ptr(pfn)) return CUDA_ERROR_INVALID_VALUE;
     if (symbolStatus && !tt_probe_write_obj(symbolStatus)) return CUDA_ERROR_INVALID_VALUE;
     std::string sym;
-    if (!tt_read_guest_astr(symbol, sym, 256) || sym.empty())
+    if (!tt_read_guest_astr(symbol, sym, (size_t)INT_MAX) || sym.empty())
         return CUDA_ERROR_INVALID_VALUE;
     if (cudaVersion <= 0 || (flags & ~CU_GET_PROC_ADDRESS_VALID_FLAGS) != 0)
         return CUDA_ERROR_INVALID_VALUE;

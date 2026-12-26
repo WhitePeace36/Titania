@@ -21,6 +21,7 @@
 #include <new>
 #include <vector>
 #include <string>
+#include <unordered_map>
 #define U_SHOW_CPLUSPLUS_API 0
 #define U_HIDE_OBSOLETE_UTF_OLD_H 1
 #define ICU_HEADERS
@@ -549,7 +550,6 @@ size_t count_utrace_args(const char *fmt)
 /* Bounded guest string probers for ICU variadic/v* functions */
 bool probe_icu_uchar(const UChar *s, int32_t len, tt::TryBuf &copy, const UChar *&out_p, int32_t &out_len, UErrorCode *err)
 {
-    static constexpr size_t MAX_ICU_UCHARS = 16u * 1024u * 1024u;
     static const UChar kEmpty = 0;
     if (!s) {
         out_p = nullptr;
@@ -563,10 +563,9 @@ bool probe_icu_uchar(const UChar *s, int32_t len, tt::TryBuf &copy, const UChar 
     size_t n = 0;
     if (len > 0) {
         n = (size_t)len;
-        if (n > MAX_ICU_UCHARS) { *err = U_MEMORY_ALLOCATION_ERROR; return false; }
         if (!tt_probe_read_array(s, n, sizeof(UChar))) { *err = U_ILLEGAL_ARGUMENT_ERROR; return false; }
     } else {
-        if (!tt_safe_cwcsnlen((const WCHAR *)s, 65536, &n)) { *err = U_ILLEGAL_ARGUMENT_ERROR; return false; }
+        if (!tt_safe_cwcsnlen((const WCHAR *)s, (size_t)INT32_MAX, &n)) { *err = U_ILLEGAL_ARGUMENT_ERROR; return false; }
     }
     UChar z = 0;
     if ((n && !copy.append(s, n * sizeof(UChar))) || !copy.append(&z, sizeof(UChar))) {
@@ -709,7 +708,7 @@ template <> struct icu_thunk<&utrace_vformat> {
     static CDECL int32_t call(char *outBuf, int32_t capacity, int32_t indent, const char *fmt, tt_va_list ap)
     {
         std::string fmt_c; const char *fmt_p = nullptr;
-        if (!fmt || !probe_icu_cstr(fmt, 4096, fmt_c, fmt_p)) return 0;
+        if (!fmt || !probe_icu_cstr(fmt, (size_t)INT32_MAX, fmt_c, fmt_p)) return 0;
         if (capacity < 0 || (capacity > 0 && (!outBuf || !tt_mem_writable(outBuf, (size_t)capacity)))) return 0;
         size_t n = count_utrace_args(fmt_p);
         std::vector<bool> is_fp(n, false);
@@ -973,7 +972,7 @@ static CDECL void tt_umsg_parse(const UMessageFormat *fmt, const UChar *source, 
 static CDECL int32_t tt_utrace_format(char *outBuf, int32_t capacity, int32_t indent, const char *fmt, ...)
 {
     std::string fmt_c; const char *fmt_p = nullptr;
-    if (!fmt || !probe_icu_cstr(fmt, 4096, fmt_c, fmt_p)) return 0;
+    if (!fmt || !probe_icu_cstr(fmt, (size_t)INT32_MAX, fmt_c, fmt_p)) return 0;
     if (capacity < 0 || (capacity > 0 && (!outBuf || !tt_mem_writable(outBuf, (size_t)capacity)))) return 0;
     tt_va_list ap;
     tt_va_start(ap, fmt);
@@ -999,30 +998,25 @@ constexpr DWORD ICU_ERR_INSUFFICIENT_BUF_   = 122u;
 constexpr DWORD ICU_ERR_NOACCESS_           = 998u;
 constexpr DWORD ICU_ERR_INVALID_FLAGS_      = 1004u;
 constexpr DWORD ICU_LCMAP_SORTKEY_          = 0x00000400u;
-constexpr uint32_t ICU_SORT_HANDLE_TAG_     = 0x53490000u; /* 'SI' */
-constexpr uint32_t ICU_GROUP_HANDLE_TAG_    = 0x47490000u; /* 'GI' */
-constexpr size_t ICU_MAX_HANDLES_           = 1024u;
 
 struct IcuSortSlot {
     HANDLE handle = nullptr;
     UCollator *coll = nullptr;
     DWORD flags = 0;
-    uint16_t gen = 0;
     bool in_use = false;
 };
 
 struct IcuGroupSlot {
     HANDLE handle = nullptr;
     std::string locale;
-    uint16_t gen = 0;
     bool in_use = false;
 };
 
 pthread_mutex_t g_icu_ext_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<IcuSortSlot> g_icu_sort_slots;
-std::vector<size_t> g_icu_sort_free_slots;
-std::vector<IcuGroupSlot> g_icu_group_slots;
-std::vector<size_t> g_icu_group_free_slots;
+std::unordered_map<uintptr_t, IcuSortSlot> g_icu_sort_slots;
+std::unordered_map<uintptr_t, IcuGroupSlot> g_icu_group_slots;
+uintptr_t g_icu_next_sort_handle = 0x53490001u;
+uintptr_t g_icu_next_group_handle = 0x47490001u;
 
 static bool read_icu_locale_arg(const WCHAR *wloc, std::string &out_ascii, DWORD *err_out)
 {
@@ -1080,29 +1074,17 @@ static WINAPI HANDLE icu_SortGetHandle(const WCHAR *lpLocaleName, DWORD dwFlags,
         ucol_setStrength(coll, UCOL_SECONDARY);
 
     pthread_mutex_lock(&g_icu_ext_lock);
-    size_t idx = 0;
-    if (!g_icu_sort_free_slots.empty()) {
-        idx = g_icu_sort_free_slots.back();
-        g_icu_sort_free_slots.pop_back();
-    } else {
-        idx = g_icu_sort_slots.size();
-        if (idx >= ICU_MAX_HANDLES_) {
-            pthread_mutex_unlock(&g_icu_ext_lock);
-            ucol_close(coll);
-            tt_set_last_error(ICU_ERR_OUTOFMEMORY_);
-            return nullptr;
-        }
-        g_icu_sort_slots.push_back({});
-    }
-    IcuSortSlot &s = g_icu_sort_slots[idx];
-    s.gen = (uint16_t)((s.gen + 1u) & 0x0Fu);
-    if (s.gen == 0) s.gen = 1;
-    uint32_t raw = ICU_SORT_HANDLE_TAG_ | (((uint32_t)s.gen & 0x0Fu) << 12) | (uint32_t)(idx & 0x0FFFu);
-    s.handle = (HANDLE)(uintptr_t)raw;
+    uintptr_t raw = 0;
+    do {
+        raw = g_icu_next_sort_handle++;
+        if (!raw) raw = g_icu_next_sort_handle++;
+    } while (g_icu_sort_slots.count(raw));
+    HANDLE h = (HANDLE)raw;
+    IcuSortSlot &s = g_icu_sort_slots[raw];
+    s.handle = h;
     s.coll = coll;
     s.flags = dwFlags;
     s.in_use = true;
-    HANDLE h = s.handle;
     pthread_mutex_unlock(&g_icu_ext_lock);
     return h;
 }
@@ -1111,23 +1093,16 @@ static WINAPI BOOL icu_SortCloseHandle(HANDLE hSortHandle)
 {
     if (!hSortHandle) return TRUE; /* Win11 26100: NULL handle succeeds without changing LastError */
     uintptr_t raw = (uintptr_t)hSortHandle;
-    if (raw > 0xFFFFFFFFu || ((uint32_t)raw & 0xFFFF0000u) != ICU_SORT_HANDLE_TAG_) {
-        tt_set_last_error(ICU_ERR_INVALID_HANDLE_);
-        return FALSE;
-    }
-    size_t idx = (size_t)((uint32_t)raw & 0x0FFFu);
     UCollator *coll = nullptr;
     pthread_mutex_lock(&g_icu_ext_lock);
-    if (idx >= g_icu_sort_slots.size() || !g_icu_sort_slots[idx].in_use || g_icu_sort_slots[idx].handle != hSortHandle) {
+    auto it = g_icu_sort_slots.find(raw);
+    if (it == g_icu_sort_slots.end() || !it->second.in_use) {
         pthread_mutex_unlock(&g_icu_ext_lock);
         tt_set_last_error(ICU_ERR_INVALID_HANDLE_);
         return FALSE;
     }
-    coll = g_icu_sort_slots[idx].coll;
-    g_icu_sort_slots[idx].in_use = false;
-    g_icu_sort_slots[idx].handle = nullptr;
-    g_icu_sort_slots[idx].coll = nullptr;
-    g_icu_sort_free_slots.push_back(idx);
+    coll = it->second.coll;
+    g_icu_sort_slots.erase(it);
     pthread_mutex_unlock(&g_icu_ext_lock);
     if (coll) ucol_close(coll);
     return TRUE;
@@ -1147,15 +1122,11 @@ static WINAPI int icu_SortGetSearchKey(HANDLE hSortHandle, DWORD dwFlags, const 
     }
     size_t src_len = 0;
     if (cchSrc == -1) {
-        if (!tt_safe_wcsnlen(lpSrcStr, 65536, &src_len)) {
+        if (!tt_safe_cwcsnlen(lpSrcStr, (size_t)INT32_MAX, &src_len)) {
             tt_set_last_error(ICU_ERR_NOACCESS_);
             return -1;
         }
     } else {
-        if (cchSrc > 16 * 1024 * 1024) {
-            tt_set_last_error(ICU_ERR_INVALID_PARAMETER_);
-            return -1;
-        }
         src_len = (size_t)cchSrc;
         size_t src_bytes = 0;
         NTSTATUS pst = 0;
@@ -1174,11 +1145,10 @@ static WINAPI int icu_SortGetSearchKey(HANDLE hSortHandle, DWORD dwFlags, const 
     }
 
     uintptr_t raw = (uintptr_t)hSortHandle;
-    if (!raw || raw > 0xFFFFFFFFu || ((uint32_t)raw & 0xFFFF0000u) != ICU_SORT_HANDLE_TAG_) {
+    if (!raw) {
         tt_set_last_error(ICU_ERR_INVALID_HANDLE_);
         return -1;
     }
-    size_t idx = (size_t)((uint32_t)raw & 0x0FFFu);
     tt::TryBuf src_copy;
     if (src_len > 0 && !src_copy.append(lpSrcStr, src_len * sizeof(UChar))) {
         tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
@@ -1186,13 +1156,13 @@ static WINAPI int icu_SortGetSearchKey(HANDLE hSortHandle, DWORD dwFlags, const 
     }
 
     pthread_mutex_lock(&g_icu_ext_lock);
-    if (idx >= g_icu_sort_slots.size() || !g_icu_sort_slots[idx].in_use ||
-        g_icu_sort_slots[idx].handle != hSortHandle || !g_icu_sort_slots[idx].coll) {
+    auto it = g_icu_sort_slots.find(raw);
+    if (it == g_icu_sort_slots.end() || !it->second.in_use || !it->second.coll) {
         pthread_mutex_unlock(&g_icu_ext_lock);
         tt_set_last_error(ICU_ERR_INVALID_HANDLE_);
         return -1;
     }
-    UCollator *coll = g_icu_sort_slots[idx].coll;
+    UCollator *coll = it->second.coll;
     UColAttributeValue prev_strength = ucol_getStrength(coll);
     if (dwFlags & 0x00000001u /* NORM_IGNORECASE */)
         ucol_setStrength(coll, UCOL_SECONDARY);
@@ -1240,27 +1210,16 @@ static WINAPI HANDLE icu_GetDefaultICUGroupingLetters(const WCHAR *lpLocaleName)
     if (loc.empty()) loc = "en_US";
 
     pthread_mutex_lock(&g_icu_ext_lock);
-    size_t idx = 0;
-    if (!g_icu_group_free_slots.empty()) {
-        idx = g_icu_group_free_slots.back();
-        g_icu_group_free_slots.pop_back();
-    } else {
-        idx = g_icu_group_slots.size();
-        if (idx >= ICU_MAX_HANDLES_) {
-            pthread_mutex_unlock(&g_icu_ext_lock);
-            tt_set_last_error(ICU_ERR_OUTOFMEMORY_);
-            return nullptr;
-        }
-        g_icu_group_slots.push_back({});
-    }
-    IcuGroupSlot &s = g_icu_group_slots[idx];
-    s.gen = (uint16_t)((s.gen + 1u) & 0x0Fu);
-    if (s.gen == 0) s.gen = 1;
-    uint32_t raw = ICU_GROUP_HANDLE_TAG_ | (((uint32_t)s.gen & 0x0Fu) << 12) | (uint32_t)(idx & 0x0FFFu);
-    s.handle = (HANDLE)(uintptr_t)raw;
+    uintptr_t raw = 0;
+    do {
+        raw = g_icu_next_group_handle++;
+        if (!raw) raw = g_icu_next_group_handle++;
+    } while (g_icu_group_slots.count(raw));
+    HANDLE h = (HANDLE)raw;
+    IcuGroupSlot &s = g_icu_group_slots[raw];
+    s.handle = h;
     s.locale = std::move(loc);
     s.in_use = true;
-    HANDLE h = s.handle;
     pthread_mutex_unlock(&g_icu_ext_lock);
     return h;
 }
@@ -1269,21 +1228,14 @@ static WINAPI BOOL icu_CloseDefaultICUGroupingLetters(HANDLE hGrouping)
 {
     if (!hGrouping) return TRUE; /* Win11 26100: NULL handle succeeds without changing LastError */
     uintptr_t raw = (uintptr_t)hGrouping;
-    if (raw > 0xFFFFFFFFu || ((uint32_t)raw & 0xFFFF0000u) != ICU_GROUP_HANDLE_TAG_) {
-        tt_set_last_error(ICU_ERR_INVALID_HANDLE_);
-        return FALSE;
-    }
-    size_t idx = (size_t)((uint32_t)raw & 0x0FFFu);
     pthread_mutex_lock(&g_icu_ext_lock);
-    if (idx >= g_icu_group_slots.size() || !g_icu_group_slots[idx].in_use || g_icu_group_slots[idx].handle != hGrouping) {
+    auto it = g_icu_group_slots.find(raw);
+    if (it == g_icu_group_slots.end() || !it->second.in_use) {
         pthread_mutex_unlock(&g_icu_ext_lock);
         tt_set_last_error(ICU_ERR_INVALID_HANDLE_);
         return FALSE;
     }
-    g_icu_group_slots[idx].in_use = false;
-    g_icu_group_slots[idx].handle = nullptr;
-    g_icu_group_slots[idx].locale.clear();
-    g_icu_group_free_slots.push_back(idx);
+    g_icu_group_slots.erase(it);
     pthread_mutex_unlock(&g_icu_ext_lock);
     return TRUE;
 }
@@ -1302,7 +1254,7 @@ static WINAPI int icu_GetICUGroupingLetter(HANDLE hGrouping, const WCHAR *lpSrcS
     }
     size_t src_len = 0;
     if (cchSrc == -1) {
-        if (!tt_safe_wcsnlen(lpSrcStr, 4096, &src_len)) {
+        if (!tt_safe_cwcsnlen(lpSrcStr, (size_t)INT32_MAX, &src_len)) {
             tt_set_last_error(ICU_ERR_NOACCESS_);
             return 0;
         }
@@ -1326,13 +1278,9 @@ static WINAPI int icu_GetICUGroupingLetter(HANDLE hGrouping, const WCHAR *lpSrcS
     }
 
     uintptr_t raw = (uintptr_t)hGrouping;
-    if (!raw || raw > 0xFFFFFFFFu || ((uint32_t)raw & 0xFFFF0000u) != ICU_GROUP_HANDLE_TAG_) {
-        tt_set_last_error(ICU_ERR_INVALID_HANDLE_);
-        return 0;
-    }
-    size_t idx = (size_t)((uint32_t)raw & 0x0FFFu);
     pthread_mutex_lock(&g_icu_ext_lock);
-    bool valid = idx < g_icu_group_slots.size() && g_icu_group_slots[idx].in_use && g_icu_group_slots[idx].handle == hGrouping;
+    auto it = g_icu_group_slots.find(raw);
+    bool valid = it != g_icu_group_slots.end() && it->second.in_use;
     pthread_mutex_unlock(&g_icu_ext_lock);
     if (!valid) {
         tt_set_last_error(ICU_ERR_INVALID_HANDLE_);

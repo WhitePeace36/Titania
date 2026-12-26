@@ -15939,3 +15939,15 @@ src/mshtml_text.h                    ^test_alim_xwxml_1440\b
 src/msxml.cpp                        ^test_alim_xwxml_1440\b
 src/webservices.cpp                  ^test_alim_xwxml_1440\b
 src/webservices_xml.cpp              ^test_alim_xwxml_1440\b
+# test_alim_txttbl_1440: SIB-ALIM-18/19/20 remove artificial caps (10 files)
+tests/test_alim_txttbl_1440.c        ^test_alim_txttbl_1440\b
+src/gdi_text.cpp                     ^test_alim_txttbl_1440\b
+src/icu.cpp                          ^test_alim_txttbl_1440\b
+src/mlang.cpp                        ^test_alim_txttbl_1440\b
+src/normaliz.cpp                     ^test_alim_txttbl_1440\b
+src/stdctrls.cpp                     ^test_alim_txttbl_1440\b
+src/usp10.cpp                        ^test_alim_txttbl_1440\b
+src/dirwatch.cpp                     ^test_alim_txttbl_1440\b
+src/nvcuda.cpp                       ^test_alim_txttbl_1440\b
+src/etw.cpp                          ^test_alim_txttbl_1440\b
+src/pdh.cpp                          ^test_alim_txttbl_1440\b

@@ -220,7 +220,7 @@ static_assert(sizeof(PDH_COUNTER_INFO_T<char>) == (TT_64 ? 112 : 72), "PDH_COUNT
 static_assert(sizeof(PDH_COUNTER_INFO_T<WCHAR>) == (TT_64 ? 112 : 72), "PDH_COUNTER_INFO_W");
 
 /* ---- Guest pointer/string probing helpers: texts are UTF-8 in here, the A functions take and give them in the ANSI code page ---- */
-constexpr size_t PDH_MAX_STR = 4096;
+constexpr size_t PDH_MAX_STR = (size_t)INT_MAX;
 
 bool read_guest_str_a(const char *p, std::string &out)
 {
@@ -948,11 +948,9 @@ bool read_single_proc(const tt_procinfo &listed, proc_info &pi)
 /* the processes a program can see, Idle and System first (bug, topic 581: every process of the host was an instance) */
 std::vector<proc_info> enumerate_procs()
 {
-    const size_t max_procs = 2048;
     std::vector<proc_info> out;
     std::unordered_map<std::string, int> name_counts;
     for (const tt_procinfo &p : tt_visible_processes()) {
-        if (out.size() >= max_procs) break;
         proc_info pi;
         if (!read_single_proc(p, pi)) continue;
         std::string lower = pi.name;
@@ -991,7 +989,6 @@ std::vector<disk_stat> read_diskstats()
             ds.in_flight = infl;
             ds.io_ms = iot;
             out.push_back(std::move(ds));
-            if (out.size() >= 32) break;
         }
     }
     fclose(f);
@@ -1026,7 +1023,6 @@ std::vector<net_stat> read_netdev()
             ns.rx_bytes = rx_b;
             ns.tx_bytes = tx_b;
             out.push_back(std::move(ns));
-            if (out.size() >= 32) break;
         }
     }
     fclose(f);
@@ -4129,7 +4125,6 @@ static PDH_STATUS pla_create_impl(const std::string &name, const std::string &ma
     std::string key = pla_key(name);
     tt::ScopedLock l(pdh_lock);
     if (g_pla_collections.count(key)) return PDH_PLA_ERROR_ALREADY_EXISTS_;
-    if (g_pla_collections.size() >= 1024) return PDH_INVALID_ARGUMENT_;
     PlaCollection col;
     col.name = name;
     col.log_filename = "C:\\PerfLogs\\" + name + ".blg";
@@ -4166,7 +4161,6 @@ static PDH_STATUS pla_add_item_impl(const std::string &name, const std::string &
     tt::ScopedLock l(pdh_lock);
     auto it = g_pla_collections.find(pla_key(name));
     if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
-    if (it->second.items.size() >= 4096) return PDH_INVALID_ARGUMENT_;
     it->second.items.emplace_back(type, item);
     return PDH_CSTATUS_VALID_DATA_;
 }
@@ -4597,7 +4591,7 @@ static WINAPI PDH_STATUS tt_PdhiPlaFormatBlanksA(const char *machine, char *buf)
     if (!read_opt_guest_str_a(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
     if (!buf) return PDH_INVALID_ARGUMENT_;
     size_t len = 0;
-    if (!tt_safe_cstrnlen(buf, 4096, &len) || !tt_mem_writable(buf, len + 1)) return PDH_INVALID_ARGUMENT_;
+    if (!tt_safe_cstrnlen(buf, PDH_MAX_STR, &len) || !tt_mem_writable(buf, len + 1)) return PDH_INVALID_ARGUMENT_;
     size_t s = 0;
     while (s < len && (buf[s] == ' ' || buf[s] == '\t')) s++;
     size_t e = len;
@@ -4613,7 +4607,8 @@ static WINAPI PDH_STATUS tt_PdhiPlaFormatBlanksW(const WCHAR *machine, WCHAR *bu
     if (!read_opt_guest_str_w(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
     if (!buf) return PDH_INVALID_ARGUMENT_;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(buf, 4096, &len) || !tt_mem_writable(buf, (len + 1) * sizeof(WCHAR))) return PDH_INVALID_ARGUMENT_;
+    size_t wbytes = 0;
+    if (!tt_safe_wcsnlen(buf, PDH_MAX_STR, &len) || !tt::checked_mul(len + 1, sizeof(WCHAR), &wbytes) || !tt_mem_writable(buf, wbytes)) return PDH_INVALID_ARGUMENT_;
     size_t s = 0;
     while (s < len && (buf[s] == u' ' || buf[s] == u'\t')) s++;
     size_t e = len;

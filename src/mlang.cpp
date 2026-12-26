@@ -706,8 +706,7 @@ static void jis_to_sjis(uint8_t j1, uint8_t j2, uint8_t &s1, uint8_t &s2)
     s2 = c2;
 }
 
-static constexpr size_t MAX_CONV_BYTES = 64u * 1024u * 1024u;
-static constexpr size_t MAX_CONV_OUT_BYTES = 128u * 1024u * 1024u;
+static constexpr size_t MAX_CONV_BYTES = (size_t)INT_MAX;
 
 template <class T> struct mlang_buf {
     T *p_ = nullptr;
@@ -726,7 +725,7 @@ template <class T> struct mlang_buf {
     {
         if (need <= cap_) return true;
         size_t bytes = 0;
-        if (!tt::checked_mul(need, sizeof(T), &bytes) || bytes > MAX_CONV_OUT_BYTES) return false;
+        if (!tt::checked_mul(need, sizeof(T), &bytes)) return false;
         T *q = (T *)realloc(p_, bytes);
         if (!q) return false;
         p_ = q; cap_ = need;
@@ -743,8 +742,6 @@ template <class T> struct mlang_buf {
         if (n_ == cap_) {
             size_t next = cap_ ? cap_ + cap_ / 2 : 64u;
             if (next <= cap_) next = n_ + 1;
-            size_t max_elems = MAX_CONV_OUT_BYTES / sizeof(T);
-            if (next > max_elems) next = max_elems;
             if (next <= n_ || !reserve(next)) return false;
         }
         p_[n_++] = v;
@@ -946,7 +943,7 @@ static HRESULT u16_to_mb_vec(UINT cp, const WCHAR *src, size_t len, mlang_buf<ui
     out.clear();
     if (!len) return S_OK;
     size_t in_bytes = 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &in_bytes) || in_bytes > MAX_CONV_BYTES) return E_OUTOFMEMORY;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &in_bytes)) return E_OUTOFMEMORY;
     if (cp == CP_UNICODE_) {
         if (!out.resize(in_bytes)) return E_OUTOFMEMORY;
         memcpy(out.data(), src, in_bytes);
@@ -973,16 +970,10 @@ static HRESULT u16_to_mb_vec(UINT cp, const WCHAR *src, size_t len, mlang_buf<ui
 
 static bool probe_utf16_bytes_len(const char *src, size_t *out_bytes)
 {
-    static constexpr size_t MAX_BYTES = 64u * 1024u * 1024u;
-    size_t off = 0;
-    while (off < MAX_BYTES) {
-        if (!tt_mem_readable(src + off, 2)) return false;
-        uint16_t w = 0;
-        memcpy(&w, src + off, 2);
-        if (w == 0) { *out_bytes = off; return true; }
-        off += 2;
-    }
-    return false;
+    size_t wlen = 0;
+    if (!tt_safe_cwcsnlen((const WCHAR *)src, (size_t)(INT_MAX / 2), &wlen)) return false;
+    *out_bytes = wlen * 2;
+    return true;
 }
 
 static HRESULT convert_mb_to_unicode(DWORD *pdwMode, DWORD enc, const char *src, int *psrc_len,
@@ -1004,7 +995,7 @@ static HRESULT convert_mb_to_unicode(DWORD *pdwMode, DWORD enc, const char *src,
         if (enc == CP_UNICODE_ || enc == 1201) {
             if (!probe_utf16_bytes_len(src, &n)) return E_POINTER;
         } else {
-            if (!tt_safe_cstrnlen(src, 64u * 1024u * 1024u, &n)) return E_POINTER;
+            if (!tt_safe_cstrnlen(src, (size_t)INT_MAX, &n)) return E_POINTER;
         }
         slen = (int)n;
     } else if (slen > 0) {
@@ -1061,7 +1052,7 @@ static HRESULT convert_unicode_to_mb(DWORD *pdwMode, DWORD enc, const WCHAR *src
     int slen = psrc_len ? *psrc_len : -1;
     if (slen < 0) {
         size_t n = 0;
-        if (!tt_safe_cwcsnlen(src, 32u * 1024u * 1024u, &n)) return E_POINTER;
+        if (!tt_safe_cwcsnlen(src, (size_t)INT_MAX, &n)) return E_POINTER;
         slen = (int)n;
     } else if (slen > 0) {
         size_t sbytes = 0;
@@ -1118,7 +1109,7 @@ static HRESULT convert_inet_string(DWORD *pdwMode, DWORD src_enc, DWORD dst_enc,
         if (src_enc == CP_UNICODE_ || src_enc == 1201) {
             if (!probe_utf16_bytes_len(src, &n)) return E_POINTER;
         } else {
-            if (!tt_safe_cstrnlen(src, 64u * 1024u * 1024u, &n)) return E_POINTER;
+            if (!tt_safe_cstrnlen(src, (size_t)INT_MAX, &n)) return E_POINTER;
         }
         slen = (int)n;
     } else if (slen > 0) {
@@ -2033,7 +2024,6 @@ public:
     {
         if (!pstmIn || !pstmOut) return E_INVALIDARG;
         if (!tt_probe_com_iface(pstmIn, 4, true) || !tt_probe_com_iface(pstmOut, 5, true)) return E_INVALIDARG;
-        static constexpr size_t MAX_STREAM_BYTES = 64u * 1024u * 1024u;
         auto *in = new (std::nothrow) tt::TryBuf();
         if (!in) return E_OUTOFMEMORY;
         tt::UnwindUndo in_undo(in, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, true);
@@ -2046,13 +2036,13 @@ public:
             if (hr < 0) { free_in(); return hr; }
             if (got > sizeof buf) { free_in(); return E_FAIL; }
             if (!got) break;
-            if (got > MAX_STREAM_BYTES - in->size() || !in->append(buf, got)) { free_in(); return E_OUTOFMEMORY; }
+            if ((size_t)got > (size_t)INT_MAX - in->size() || !in->append(buf, got)) { free_in(); return E_OUTOFMEMORY; }
         }
         if (!in->size()) { free_in(); return S_OK; }
         int slen = (int)in->size(), dlen = 0;
         HRESULT hr = convert_inet_string(pdwMode, dwSrcEncoding, dwDstEncoding, in->data(), &slen, nullptr, &dlen);
         if (hr != S_OK) { free_in(); return hr; }
-        if (dlen < 0 || (size_t)dlen > 128u * 1024u * 1024u) { free_in(); return E_OUTOFMEMORY; }
+        if (dlen < 0) { free_in(); return E_OUTOFMEMORY; }
         char *out = dlen ? (char *)malloc((size_t)dlen) : nullptr;
         if (dlen && !out) { free_in(); return E_OUTOFMEMORY; }
         hr = convert_inet_string(pdwMode, dwSrcEncoding, dwDstEncoding, in->data(), &slen, out, &dlen);
@@ -2209,7 +2199,7 @@ public:
         size_t wlen = 0;
         if (cchWideChar == (UINT)-1) {
             if (!lpWideCharStr) return E_INVALIDARG;
-            if (!tt_safe_cwcsnlen(lpWideCharStr, 16u * 1024u * 1024u, &wlen)) return E_POINTER;
+            if (!tt_safe_cwcsnlen(lpWideCharStr, (size_t)INT_MAX, &wlen)) return E_POINTER;
         } else if (cchWideChar > 0) {
             size_t wbytes = 0;
             if (!lpWideCharStr || !tt::checked_mul((size_t)cchWideChar, sizeof(WCHAR), &wbytes) ||

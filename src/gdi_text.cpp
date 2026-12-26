@@ -155,7 +155,7 @@ std::string trunc_utf8_wchars(const std::string &s, size_t max_wchars)
 void load_vert_subst(FT_Face face, std::unordered_map<uint16_t, uint16_t> &out)
 {
     FT_ULong len = 0;
-    if (!face || FT_Load_Sfnt_Table(face, FT_MAKE_TAG('G', 'S', 'U', 'B'), 0, nullptr, &len) || len < 10 || len > 16 * 1024 * 1024)
+    if (!face || FT_Load_Sfnt_Table(face, FT_MAKE_TAG('G', 'S', 'U', 'B'), 0, nullptr, &len) || len < 10)
         return;
     std::vector<uint8_t> buf(len);
     if (FT_Load_Sfnt_Table(face, FT_MAKE_TAG('G', 'S', 'U', 'B'), 0, buf.data(), &len)) return;
@@ -280,7 +280,7 @@ char_range font_char_range(ft_file *file)
     TT_OS2 *os2 = FT_IS_SFNT(face) ? (TT_OS2 *)FT_Get_Sfnt_Table(face, FT_SFNT_OS2) : nullptr;
     FT_ULong len = 0;
     std::vector<uint8_t> cmap;
-    if (os2 && !FT_Load_Sfnt_Table(face, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, nullptr, &len) && len >= 4 && len < (64u << 20)) {
+    if (os2 && !FT_Load_Sfnt_Table(face, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, nullptr, &len) && len >= 4) {
         cmap.resize(len);
         if (FT_Load_Sfnt_Table(face, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, cmap.data(), &len)) cmap.clear();
     }
@@ -654,10 +654,16 @@ template <class F> void enum_hklm_values(const char16_t *path, F fn)
     HANDLE k;
     if (!open || !enumv || !close || open((HANDLE)(LONG_PTR)(LONG)0x80000002, (const WCHAR *)path, 0, 0x20019 /* KEY_READ */, &k)) return;
     std::vector<WCHAR> name(16384), data(4096);   /* value names are at most 16383 characters */
-    for (DWORD i = 0; i < 100000; i++) {
+    for (DWORD i = 0;; i++) {
         DWORD nl = (DWORD)name.size(), dl = (DWORD)(data.size() * 2 - 2), type = 0;
         LONG r = enumv(k, i, name.data(), &nl, nullptr, &type, (BYTE *)data.data(), &dl);
-        if (r == 234 /* ERROR_MORE_DATA */ && data.size() < (1u << 20)) { data.resize(data.size() * 4); i--; continue; }
+        if (r == 234 /* ERROR_MORE_DATA */) {
+            size_t need = (size_t)(dl / 2) + 2;
+            if (need <= data.size()) need = data.size() * 2;
+            data.resize(need);
+            i--;
+            continue;
+        }
         if (r) break;
         name[std::min<size_t>(nl, name.size() - 1)] = 0;
         size_t chars = std::min<size_t>(dl / 2, data.size() - 1);
@@ -847,7 +853,7 @@ bool find_file(const std::string &family, int weight, bool italic, int pitch, st
 bool vdmx_lookup(FT_Face face, int ppem, int height_target, int *out_ppem, int *out_ymax, int *out_ymin)
 {
     FT_ULong len = 0;
-    if (FT_Load_Sfnt_Table(face, FT_MAKE_TAG('V', 'D', 'M', 'X'), 0, nullptr, &len) || len < 6 || len > 4 * 1024 * 1024)
+    if (FT_Load_Sfnt_Table(face, FT_MAKE_TAG('V', 'D', 'M', 'X'), 0, nullptr, &len) || len < 6)
         return false;
     std::vector<uint8_t> buf(len);
     if (FT_Load_Sfnt_Table(face, FT_MAKE_TAG('V', 'D', 'M', 'X'), 0, buf.data(), &len)) return false;
@@ -1976,9 +1982,9 @@ static BOOL extent(HDC h, const WCHAR *s, int n, bool gi, int max_extent, int *f
 {
     if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!gdi_get_shared(h, G_DC)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (n < 0 || n > 16 * 1024 * 1024) return FALSE;
-    /* a fault under the GDI lock ends the process, and one after str would leak it */
-    if (!tt_mem_readable(s, (size_t)n * sizeof *s)) { if (user) tt_raise_av(false, s); return FALSE; }
+    if (n < 0) return FALSE;
+    size_t sbytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof *s, &sbytes) || !tt_mem_readable(s, sbytes)) { if (user) tt_raise_av(false, s); return FALSE; }
     tt::guest_array<WCHAR> str((size_t)n); tt::guest_array<int> ldx(dx ? (size_t)n : 0);
     if (!str.p || !ldx.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (n) memcpy(str.p, s, (size_t)n * sizeof *s);
@@ -1999,7 +2005,7 @@ static BOOL extent(HDC h, const WCHAR *s, int n, bool gi, int max_extent, int *f
     if (!tt_mem_writable(sz, sizeof *sz)) return FALSE;
     *sz = lsz;
     if (fit) { if (!tt_mem_writable(fit, sizeof *fit)) return FALSE; *fit = lfit; }
-    if (dx && n) { if (!tt_mem_writable(dx, (size_t)n * sizeof *dx)) return FALSE; memcpy(dx, ldx.p, (size_t)n * sizeof *dx); }
+    if (dx && n) { size_t dxb = 0; if (!tt::checked_mul((size_t)n, sizeof *dx, &dxb) || !tt_mem_writable(dx, dxb)) return FALSE; memcpy(dx, ldx.p, dxb); }
     return TRUE;
 }
 /* 64-bit Windows measures a TrueType font without a system call: a bad size is the program's fault and the last error stays */
@@ -2018,7 +2024,7 @@ static WINAPI BOOL tt_GetTextExtentPoint32W(HDC h, LPCWSTR s, int n, SIZE *sz)
 static WINAPI BOOL tt_GetTextExtentPoint32A(HDC h, LPCSTR s, int n, SIZE *sz)
 {
     if (!sz || !tt_mem_writable(sz, sizeof(*sz))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (n < 0 || n > 16 * 1024 * 1024) { if (!h) tt_set_last_error(ERROR_INVALID_PARAMETER); else gdi_has_dc(h, true); return FALSE; }
+    if (n < 0) { if (!h) tt_set_last_error(ERROR_INVALID_PARAMETER); else gdi_has_dc(h, true); return FALSE; }
     if (n > 0 && (!s || !tt_mem_readable(s, (size_t)n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (n == 0) return tt_GetTextExtentPoint32W(h, (LPCWSTR)u"", 0, sz);
     tt::guest_array<char> a((size_t)n);
@@ -2042,7 +2048,7 @@ static WINAPI BOOL tt_GetTextExtentExPointW(HDC h, LPCWSTR s, int n, int max, in
 static WINAPI BOOL tt_GetTextExtentExPointA(HDC h, LPCSTR s, int n, int max, int *fit, int *dx, SIZE *sz)
 {
     if (!sz || !tt_mem_writable(sz, sizeof(*sz))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (n < 0 || n > 16 * 1024 * 1024) { if (!h) tt_set_last_error(ERROR_INVALID_PARAMETER); else gdi_has_dc(h, true); return FALSE; }
+    if (n < 0) { if (!h) tt_set_last_error(ERROR_INVALID_PARAMETER); else gdi_has_dc(h, true); return FALSE; }
     if (fit && max < -1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (n > 0 && (!s || !tt_mem_readable(s, (size_t)n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (n == 0) return extent(h, (LPCWSTR)u"", 0, false, fit ? max : -1, fit, dx, sz, true);
@@ -2082,8 +2088,9 @@ static WINAPI BOOL tt_GetTextExtentExPointA(HDC h, LPCSTR s, int n, int max, int
         *fit = j;
     }
     if (dx) {
-        if (!tt_mem_writable(dx, (size_t)n * sizeof *dx)) return FALSE;
-        memcpy(dx, ldx.p, (size_t)n * sizeof *dx);
+        size_t dxb = 0;
+        if (!tt::checked_mul((size_t)n, sizeof *dx, &dxb) || !tt_mem_writable(dx, dxb)) return FALSE;
+        memcpy(dx, ldx.p, dxb);
     }
     return TRUE;
 }
@@ -2180,10 +2187,24 @@ static WINAPI BOOL tt_GetCharWidth32A(HDC h, UINT first, UINT last, int *out)
 /* GetCharWidthI and GetCharABCWidthsI: one() for each glyph index, the program's arrays used without the lock */
 template <class T, class F> static BOOL glyph_widths(HDC h, UINT first, UINT n, const WORD *gis, T *out, F one)
 {
+    if (n && !gis && (first > 0xFFFFu || (uint64_t)n > 0x10000u - (uint64_t)first)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    size_t gi_bytes = 0, out_bytes = 0;
+    if (n && ((gis && !tt::checked_mul((size_t)n, sizeof(WORD), &gi_bytes)) ||
+              !tt::checked_mul((size_t)n, sizeof *out, &out_bytes))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (n && ((gis && !tt_mem_readable(gis, gi_bytes)) || (out && !tt_mem_writable(out, out_bytes)))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     tt::guest_array<WORD> gi(gis ? n : 0);
     tt::guest_array<T> w(n);
     if (!gi.p || !w.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    if (n && ((gis && !gi.read(gis, n)) || (out && !tt_mem_writable(out, n * sizeof *out)))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (n && gis && !gi.read(gis, n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     {
         gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
         if (!dc_font(h, &dc, &font, &f)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -2198,7 +2219,6 @@ template <class T, class F> static BOOL glyph_widths(HDC h, UINT first, UINT n, 
 }
 static WINAPI BOOL tt_GetCharWidthI(HDC h, UINT first, UINT n, const WORD *gis, int *out)
 {
-    if (n > 65536u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return glyph_widths<int>(h, first, n, gis, out, [](double sx, gdi_face *f, FT_UInt gi, int *w) { int adv = render(f->main, gi, f).adv; *w = (int)lround(sx ? adv / sx : adv); });
 }
 static BOOL get_char_width_float_w(HDC h, UINT first, UINT last, float *out)
@@ -2287,7 +2307,6 @@ static WINAPI BOOL tt_GetCharABCWidthsA(HDC h, UINT first, UINT last, ABC_ *out)
 }
 static WINAPI BOOL tt_GetCharABCWidthsI(HDC h, UINT first, UINT n, const WORD *gis, ABC_ *out)
 {
-    if (n > 65536u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return glyph_widths<ABC_>(h, first, n, gis, out, [](double sx, gdi_face *f, FT_UInt gi, ABC_ *abc) { abc_of(sx, f, f->main, gi, abc); });
 }
 typedef struct { float A, B, C; } ABCFLOAT_;
@@ -2303,7 +2322,7 @@ static WINAPI BOOL tt_GetCharABCWidthsFloatW(HDC h, UINT first, UINT last, ABCFL
 static bool glyph_indices(HDC h, const WCHAR *s, int n, WORD *out, DWORD flags);
 static DWORD get_glyph_indices_w(HDC h, LPCWSTR s, int n, WORD *out, DWORD flags)
 {
-    if (!s || !out || n < 0 || n > 16 * 1024 * 1024) return 0xFFFFFFFF;
+    if (!s || !out || n < 0) return 0xFFFFFFFF;
     tt::guest_array<WCHAR> str((size_t)n);
     tt::guest_array<WORD> gi((size_t)n);
     if (!str.p || !gi.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0xFFFFFFFF; }
@@ -2345,7 +2364,7 @@ static bool glyph_indices(HDC h, const WCHAR *s, int n, WORD *out, DWORD flags)
 static WINAPI DWORD tt_GetGlyphIndicesW(HDC h, LPCWSTR s, int n, WORD *out, DWORD flags) { return get_glyph_indices_w(h, s, n, out, flags); }
 static WINAPI DWORD tt_GetGlyphIndicesA(HDC h, LPCSTR s, int n, WORD *out, DWORD flags)
 {
-    if (n < 0 || n > 16 * 1024 * 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0xFFFFFFFF; }
+    if (n < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0xFFFFFFFF; }
     if (n > 0 && (!s || !tt_mem_readable(s, (size_t)n))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0xFFFFFFFF;
@@ -2372,7 +2391,7 @@ static WINAPI DWORD tt_GetGlyphIndicesA(HDC h, LPCSTR s, int n, WORD *out, DWORD
 static bool build_aliased_name_table(FT_Face face, const std::string &fam, const std::string &style, std::vector<uint8_t> *out)
 {
     FT_ULong len = 0;
-    if (FT_Load_Sfnt_Table(face, FT_MAKE_TAG('n', 'a', 'm', 'e'), 0, nullptr, &len) || len < 6 || len > 4 * 1024 * 1024)
+    if (FT_Load_Sfnt_Table(face, FT_MAKE_TAG('n', 'a', 'm', 'e'), 0, nullptr, &len) || len < 6)
         return false;
     std::vector<uint8_t> src(len);
     if (FT_Load_Sfnt_Table(face, FT_MAKE_TAG('n', 'a', 'm', 'e'), 0, src.data(), &len)) return false;
@@ -2586,7 +2605,7 @@ static void kerning_pairs(gdi_face_impl &m, std::vector<KERNINGPAIR_> &out)
     out.clear();
     tt::ScopedLock fl(m.file->mu);
     FT_ULong len = 0;
-    if (FT_Load_Sfnt_Table(m.face, FT_MAKE_TAG('k', 'e', 'r', 'n'), 0, nullptr, &len) || len < 4 || len > 16u * 1024u * 1024u) return;
+    if (FT_Load_Sfnt_Table(m.face, FT_MAKE_TAG('k', 'e', 'r', 'n'), 0, nullptr, &len) || len < 4) return;
     std::vector<uint8_t> t(len);
     if (FT_Load_Sfnt_Table(m.face, FT_MAKE_TAG('k', 'e', 'r', 'n'), 0, t.data(), &len)) return;
     auto be16 = [&](size_t o) { return o + 2 <= t.size() ? (unsigned)(t[o] << 8 | t[o + 1]) : 0u; };
@@ -2596,13 +2615,13 @@ static void kerning_pairs(gdi_face_impl &m, std::vector<KERNINGPAIR_> &out)
     long upem = m.face->units_per_EM ? m.face->units_per_EM : 2048, ppem = m.em;
     unsigned ntables = be16(2);
     size_t at = 4;
-    for (unsigned i = 0; i < ntables && at + 6 <= t.size() && out.size() < (1u << 20); i++) {
+    for (unsigned i = 0; i < ntables && at + 6 <= t.size(); i++) {
         unsigned sublen = be16(at + 2), coverage = be16(at + 4);
         if (sublen < 6) break;
         size_t sub_end = std::min(t.size(), at + (size_t)sublen);
         if ((coverage >> 8) == 0 && (coverage & 1) /* horizontal */ && !(coverage & 4) /* not cross-stream */ && at + 14 <= sub_end) {
             unsigned n = be16(at + 6);
-            for (unsigned k = 0; k < n && out.size() < (1u << 20); k++) {
+            for (unsigned k = 0; k < n; k++) {
                 size_t r = at + 14 + (size_t)k * 6;
                 if (r + 6 > sub_end) break;
                 long v = (short)be16(r + 4) * ppem;   /* Windows' rounding (as Wine found it) */
@@ -3211,15 +3230,19 @@ static bool text_args(HDC h, const RECT *&rc, UINT opts, const void *s, size_t n
 }
 static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR *s, int n, const int *dx)
 {
-    if (n < 0 || n > 16 * 1024 * 1024) return FALSE;
+    if (n < 0) return FALSE;
     bool gi = opts & 0x10 /* ETO_GLYPH_INDEX */, pdy = opts & 0x2000 /* ETO_PDY */;
     if (pdy && !dx && n > 0) return FALSE;
-    if (!text_args(h, rc, opts, s, (size_t)n, (size_t)n * sizeof *s, dx, (size_t)n * (pdy ? 2 : 1))) return FALSE;
-    tt::guest_array<WCHAR> str((size_t)n); tt::guest_array<int, 2 * max_shared_text> ldx(dx ? (size_t)n * (pdy ? 2 : 1) : 0);
+    size_t sbytes = 0, ndx = 0, dxbytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof *s, &sbytes) ||
+        !tt::checked_mul((size_t)n, pdy ? 2u : 1u, &ndx) ||
+        (dx && !tt::checked_mul(ndx, sizeof *dx, &dxbytes))) return FALSE;
+    if (!text_args(h, rc, opts, s, (size_t)n, sbytes, dx, ndx)) return FALSE;
+    tt::guest_array<WCHAR> str((size_t)n); tt::guest_array<int, 2 * max_shared_text> ldx(dx ? ndx : 0);
     if (!str.p || !ldx.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     RECT lrc = {};
-    if (n) { memcpy(str.p, s, (size_t)n * sizeof *s); s = str.p; }
-    if (n && dx) { memcpy(ldx.p, dx, (size_t)n * (pdy ? 2 : 1) * sizeof *dx); dx = ldx.p; }
+    if (n) { memcpy(str.p, s, sbytes); s = str.p; }
+    if (n && dx) { memcpy(ldx.p, dx, dxbytes); dx = ldx.p; }
     if (rc) { lrc = *rc; rc = &lrc; }
     if (n <= max_shared_text)
         if (int r = text_out_shared(h, x, y, opts, rc, s, n, dx); r >= 0) return r;
@@ -3489,10 +3512,13 @@ static WINAPI BOOL tt_ExtTextOutW(HDC h, int x, int y, UINT opts, const RECT *rc
 static WINAPI BOOL tt_ExtTextOutA(HDC h, int x, int y, UINT opts, const RECT *rc, LPCSTR s, UINT n, const INT *dx)
 {
     if (!gdi_has_dc(h, true)) return FALSE;
-    if (n > 16u * 1024u * 1024u) return FALSE;
+    if (n > (UINT)INT_MAX) return FALSE;
     if (!s && n) return FALSE;
     if (opts & 0x10 /* ETO_GLYPH_INDEX */) return text_done(text_out(h, x, y, opts, rc, (const WCHAR *)s, (int)n, dx), n);
-    if (!text_args(h, rc, opts, s, n, n, dx, (size_t)n * ((opts & 0x2000u) ? 2u : 1u))) return FALSE;
+    size_t ndx = 0, dxbytes = 0;
+    if (!tt::checked_mul((size_t)n, (opts & 0x2000u) ? 2u : 1u, &ndx) ||
+        (dx && !tt::checked_mul(ndx, sizeof *dx, &dxbytes))) return FALSE;
+    if (!text_args(h, rc, opts, s, n, n, dx, ndx)) return FALSE;
     const size_t alen = s ? (size_t)n : 0u;
     tt::guest_array<char> a(alen + 1u);
     if (!a.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -3560,8 +3586,9 @@ typedef struct { DWORD lStructSize; LPWSTR lpOutString; UINT *lpOrder; int *lpDx
 static WINAPI DWORD tt_GetCharacterPlacementW(HDC h, LPCWSTR s, int n, int max, GCP_RESULTSW_ *r, DWORD flags)
 {
     if (!h || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* Win11: no characters too */
-    if (n < 0 || n > 16 * 1024 * 1024) { gdi_has_dc(h, true); return 0; }
-    if (!s || !tt_mem_readable(s, (size_t)n * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (n < 0) { gdi_has_dc(h, true); return 0; }
+    size_t sbytes = 0;
+    if (!s || !tt::checked_mul((size_t)n, sizeof(WCHAR), &sbytes) || !tt_mem_readable(s, sbytes)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     GCP_RESULTSW_ snap{};
     if (r) {
         if (!tt_mem_writable(r, sizeof *r)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
@@ -4656,7 +4683,7 @@ static WINAPI int tt_AddFontResourceExW(LPCWSTR name, DWORD flags, void *res)
 {
     if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     size_t len = 0;
-    if (!tt_safe_cwcsnlen(name, 4096, &len)) return 0;
+    if (!tt_safe_cwcsnlen(name, 32768, &len)) return 0;
     if (len == 0 || (flags & ~(FR_PRIVATE_ | FR_NOT_ENUM_)) || res != nullptr) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
@@ -4673,7 +4700,7 @@ static WINAPI int tt_AddFontResourceW(LPCWSTR name) { return tt_AddFontResourceE
 static WINAPI int tt_AddFontResourceA(LPCSTR name)
 {
     size_t len = 0;
-    if (!name || !tt_safe_cstrnlen(name, 4096, &len)) return 0;
+    if (!name || !tt_safe_cstrnlen(name, 32768, &len)) return 0;
     tt::A16 w(name, (int)len);
     if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     return tt_AddFontResourceExW(w.c_str(), 0, nullptr);
@@ -4681,7 +4708,7 @@ static WINAPI int tt_AddFontResourceA(LPCSTR name)
 static WINAPI int tt_AddFontResourceExA(LPCSTR name, DWORD flags, void *res)
 {
     size_t len = 0;
-    if (!name || !tt_safe_cstrnlen(name, 4096, &len)) return 0;
+    if (!name || !tt_safe_cstrnlen(name, 32768, &len)) return 0;
     tt::A16 w(name, (int)len);
     if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     return tt_AddFontResourceExW(w.c_str(), flags, res);
@@ -4690,7 +4717,7 @@ static WINAPI int tt_AddFontResourceExA(LPCSTR name, DWORD flags, void *res)
 static WINAPI BOOL tt_RemoveFontResourceExW(LPCWSTR name, DWORD flags, void *res)
 {
     size_t len = 0;
-    if (!name || !tt_safe_cwcsnlen(name, 4096, &len)) return FALSE;
+    if (!name || !tt_safe_cwcsnlen(name, 32768, &len)) return FALSE;
     if (len == 0 || (flags & ~(FR_PRIVATE_ | FR_NOT_ENUM_)) || res != nullptr) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -4709,7 +4736,7 @@ static WINAPI BOOL tt_RemoveFontResourceW(LPCWSTR name) { return tt_RemoveFontRe
 static WINAPI BOOL tt_RemoveFontResourceA(LPCSTR name)
 {
     size_t len = 0;
-    if (!name || !tt_safe_cstrnlen(name, 4096, &len)) return FALSE;
+    if (!name || !tt_safe_cstrnlen(name, 32768, &len)) return FALSE;
     tt::A16 w(name, (int)len);
     if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return tt_RemoveFontResourceExW(w.c_str(), 0, nullptr);
@@ -4717,7 +4744,7 @@ static WINAPI BOOL tt_RemoveFontResourceA(LPCSTR name)
 static WINAPI BOOL tt_RemoveFontResourceExA(LPCSTR name, DWORD flags, void *res)
 {
     size_t len = 0;
-    if (!name || !tt_safe_cstrnlen(name, 4096, &len)) return FALSE;
+    if (!name || !tt_safe_cstrnlen(name, 32768, &len)) return FALSE;
     tt::A16 w(name, (int)len);
     if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return tt_RemoveFontResourceExW(w.c_str(), flags, res);
@@ -4727,7 +4754,7 @@ static WINAPI HANDLE tt_AddFontMemResourceEx(void *data, DWORD size, void *res, 
 {
     (void)res;
     if (!data || !size || !count) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    if (size > 256u * 1024u * 1024u || !tt_mem_readable(data, size) || !tt_mem_writable(count, sizeof(DWORD))) {
+    if (!tt_mem_readable(data, size) || !tt_mem_writable(count, sizeof(DWORD))) {
         tt_set_last_error(ERROR_INVALID_DATA);
         return nullptr;
     }
@@ -4829,7 +4856,6 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
     /* Win11: a string or a rectangle it cannot read is the program's access violation (sweep112) */
     if (!rc || !tt_mem_readable(rc, sizeof *rc)) { tt_raise_av(false, rc); return 0; }
     if ((fmt & DT_CALCRECT) && !tt_mem_writable(rc, sizeof *rc)) { tt_raise_av(true, rc); return 0; }
-    if (n > 16 * 1024 * 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (n == 0) {
         if (str[0]) return lh;
     }
@@ -4840,9 +4866,10 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
     }
     size_t slen = 0;
     if (n < 0) {
-        if (!tt_safe_wcsnlen(str, 16 * 1024 * 1024, &slen)) { tt_raise_av(false, str); return 0; }
+        if (!tt_safe_cwcsnlen(str, (size_t)INT_MAX, &slen)) { tt_raise_av(false, str); return 0; }
     } else if (n > 0) {
-        if (!tt_mem_readable(str, (size_t)n * sizeof(WCHAR))) { tt_raise_av(false, str); return 0; }
+        size_t sbytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &sbytes) || !tt_mem_readable(str, sbytes)) { tt_raise_av(false, str); return 0; }
         slen = (size_t)n;
     }
     tt::guest_array<WCHAR> text_buf(slen);
@@ -5025,12 +5052,10 @@ static int draw_text_ex_a(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPAR
     TEXTMETRICW_ tm;
     if (!get_text_metrics_w(h, &tm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!n || (!s && n > 0)) return 0;
-    if (n > 16 * 1024 * 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     bool nul_term = (n < 0);
     if (n < 0) {
         size_t sl = 0;
-        if (s && !tt_safe_strnlen(s, 1, 0x1000000, &sl)) { tt_raise_av(false, s); return 0; }
-        if (sl >= 0x1000000) return 0;
+        if (s && !tt_safe_cstrnlen(s, (size_t)INT_MAX, &sl)) { tt_raise_av(false, s); return 0; }
         n = (int)sl;
     } else if (!tt_mem_readable(s, (size_t)n)) {
         tt_raise_av(false, s);
@@ -5060,9 +5085,9 @@ static WINAPI int tt_DrawTextA(HDC h, LPCSTR s, int n, RECT *rc, UINT fmt) { tab
 static int tab_extent(HDC h, int x, int y, const WCHAR *s, int n, int ntabs, const INT *tabs, int origin, bool draw)
 {
     if (n <= 0) return 0;
-    if (n > 16 * 1024 * 1024 || ntabs > 16 * 1024 * 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (!tt_mem_readable(s, (size_t)n * sizeof(WCHAR))) { tt_raise_av(false, s); return 0; }
-    if (ntabs > 0 && tabs && !tt_mem_readable(tabs, (size_t)ntabs * sizeof(INT))) { tt_raise_av(false, tabs); return 0; }
+    size_t sbytes = 0, tbytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &sbytes) || !tt_mem_readable(s, sbytes)) { tt_raise_av(false, s); return 0; }
+    if (ntabs > 0 && tabs && (!tt::checked_mul((size_t)ntabs, sizeof(INT), &tbytes) || !tt_mem_readable(tabs, tbytes))) { tt_raise_av(false, tabs); return 0; }
     TEXTMETRICW_ tm;
     if (!get_text_metrics_w(h, &tm)) return 0;
     tt::guest_array<WCHAR> sbuf((size_t)n);
@@ -5138,7 +5163,6 @@ static int tab_extent(HDC h, int x, int y, const WCHAR *s, int n, int ntabs, con
 static LONG tabbed_text_out_w(HDC h, int x, int y, LPCWSTR s, int n, int ntabs, const INT *tabs, int origin)
 {
     if (!s || n <= 0) return 0;
-    if (n > 16 * 1024 * 1024 || ntabs > 16 * 1024 * 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     TEXTMETRICW_ tm;
     if (!get_text_metrics_w(h, &tm)) return 0;
     int w = tab_extent(h, x, y, s, n, ntabs, tabs, origin, true);
@@ -5147,7 +5171,6 @@ static LONG tabbed_text_out_w(HDC h, int x, int y, LPCWSTR s, int n, int ntabs, 
 static DWORD get_tabbed_text_extent_w(HDC h, LPCWSTR s, int n, int ntabs, const INT *tabs)
 {
     if (!s || n <= 0) return 0;
-    if (n > 16 * 1024 * 1024 || ntabs > 16 * 1024 * 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     TEXTMETRICW_ tm;
     if (!get_text_metrics_w(h, &tm)) return 0;
     int w = tab_extent(h, 0, 0, s, n, ntabs, tabs, 0, false);
@@ -5256,7 +5279,7 @@ static WINAPI UINT tt_GetOutlineTextMetricsA(HDC h, UINT n, void *out)
 static WINAPI DWORD tt_GetCharacterPlacementA(HDC h, LPCSTR s, int n, int max, GCP_RESULTSA_ *r, DWORD flags)
 {
     if (!h || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (n < 0 || !s || n > 16 * 1024 * 1024) { gdi_has_dc(h, true); return 0; }
+    if (n < 0 || !s) { gdi_has_dc(h, true); return 0; }
     if (!tt_mem_readable(s, (size_t)n)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     GCP_RESULTSA_ ra{};
     if (r) {

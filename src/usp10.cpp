@@ -363,8 +363,9 @@ bool bidi_levels(const WCHAR *s, int n, const SCRIPT_STATE_ *st, bool override, 
 WCHAR native_zero(int lang);
 HRESULT itemize(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, const SCRIPT_STATE_ *st, SCRIPT_ITEM_ *items, ULONG *tags, int *count)
 {
-    if (!s || n <= 0 || n > (1 << 20) || !items || max < 2) return E_INVALIDARG;
-    if (!tt_mem_readable(s, (size_t)n * sizeof(WCHAR))) return E_INVALIDARG;
+    if (!s || n <= 0 || !items || max < 2) return E_INVALIDARG;
+    size_t sbytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &sbytes) || !tt_mem_readable(s, sbytes)) return E_INVALIDARG;
     if ((ctl && !tt_mem_readable(ctl, sizeof(*ctl))) || (st && !tt_mem_readable(st, sizeof(*st)))) return E_INVALIDARG;
     if (count && !tt_mem_writable(count, sizeof(*count))) return E_INVALIDARG;
     if (!tt_mem_writable(items, 2 * sizeof(*items))) return E_INVALIDARG;
@@ -646,11 +647,13 @@ static WINAPI HRESULT tt_ScriptItemize(const WCHAR *s, int n, int max, const SCR
 /* UAX #9 rule L2: reverse every run at or above each level, from the highest to the lowest odd one */
 static WINAPI HRESULT tt_ScriptLayout(int runs, const BYTE *levels, int *v2l, int *l2v)
 {
-    if (!levels || (!v2l && !l2v) || runs == 0 || runs > (1 << 20)) return E_INVALIDARG;
+    if (!levels || (!v2l && !l2v) || runs == 0) return E_INVALIDARG;
     if (runs < 0) { tt_set_last_error(0); return S_OK; }
     if (!tt_mem_readable(levels, (size_t)runs)) return E_INVALIDARG;
-    if (v2l && !tt_mem_writable(v2l, (size_t)runs * sizeof(int))) return E_INVALIDARG;
-    if (l2v && !tt_mem_writable(l2v, (size_t)runs * sizeof(int))) return E_INVALIDARG;
+    size_t obytes = 0;
+    if (!tt::checked_mul((size_t)runs, sizeof(int), &obytes)) return E_INVALIDARG;
+    if (v2l && !tt_mem_writable(v2l, obytes)) return E_INVALIDARG;
+    if (l2v && !tt_mem_writable(l2v, obytes)) return E_INVALIDARG;
     std::vector<int> order((size_t)runs);
     int top = 0, low = 255;
     for (int i = 0; i < runs; i++) { order[i] = i; top = std::max<int>(top, levels[i]); low = std::min<int>(low, levels[i]); }
@@ -1102,7 +1105,7 @@ usp_cache *create_cache(HDC hdc, const LOGFONT_RAW &lf, const TEXTMETRICW_ &tm)
         TAG('v','h','e','a'), TAG('v','m','t','x'), TAG('m','o','r','x'), TAG('k','e','r','x') };
     for (ULONG tag : want) {
         DWORD len = gdi.GetFontData ? gdi.GetFontData(hdc, tag, 0, nullptr, 0) : 0xFFFFFFFF;
-        if (len == 0xFFFFFFFF || !len || len > (64u << 20)) continue;
+        if (len == 0xFFFFFFFF || !len) continue;
         std::vector<uint8_t> &t = c->tables[tag];
         t.resize(len);
         if (gdi.GetFontData(hdc, tag, 0, t.data(), len) != len) c->tables.erase(tag);
@@ -1302,9 +1305,9 @@ HRESULT emit(usp_cache *c, const SCRIPT_ANALYSIS_ *psa, const WCHAR *chars, int 
 }
 
 namespace {
-constexpr int USP_MAX_CHARS = 1 << 20;
-constexpr int USP_MAX_RANGES = 65536;
-constexpr int USP_MAX_FEATURES = 65536;
+constexpr int USP_MAX_CHARS = INT_MAX;
+constexpr int USP_MAX_RANGES = INT_MAX;
+constexpr int USP_MAX_FEATURES = INT_MAX;
 struct range_features { int start, end; std::vector<OPENTYPE_FEATURE_RECORD_> recs; };
 
 /* the run's characters as they are shaped: digit substitution, mirroring (fallback shaper only) */
@@ -1781,7 +1784,6 @@ static WINAPI HRESULT tt_ScriptGetCMap(HDC hdc, void **psc, const WCHAR *chars, 
         if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) ||
             !tt_mem_readable(chars, bytes) || !tt_mem_writable(out, bytes))
             return E_INVALIDARG;
-        if (n > (1 << 24)) return E_OUTOFMEMORY;
     }
     tt::guest_array<WCHAR, 256> in_chars((size_t)n);
     tt::guest_array<WORD, 256> glyphs((size_t)n);
@@ -1827,7 +1829,6 @@ static WINAPI HRESULT tt_ScriptTextOut(HDC hdc, void **psc, int x, int y, UINT o
         if (!usp_buf_r(glyphs, n, sizeof(WORD)) || !usp_buf_r(src_adv, n, sizeof(int)) ||
             (off && !usp_buf_r(off, n, sizeof(*off))))
             return E_INVALIDARG;
-        if (n > (1 << 24)) return E_OUTOFMEMORY;
     }
     usp_cache *c;
     HRESULT hr = get_cache(hdc, psc, &c);
@@ -1918,10 +1919,9 @@ static WINAPI HRESULT tt_ScriptCPtoX(int cp, BOOL trailing, int nch, int ngl, co
 {
     if (!lc || !adv || !psa || !x) return E_INVALIDARG;
     tt_set_last_error(0);
-    if (nch <= 0 || ngl < 0 || nch > (1 << 20) || ngl > (1 << 20)) return E_INVALIDARG;
+    if (nch <= 0 || ngl < 0) return E_INVALIDARG;
     if (!tt_mem_readable(psa, sizeof(*psa)) || !tt_mem_writable(x, sizeof(*x)) ||
-        !tt_mem_readable(lc, (size_t)nch * sizeof(WORD)) ||
-        (ngl && !tt_mem_readable(adv, (size_t)ngl * sizeof(int))))
+        !usp_buf_r(lc, nch, sizeof(WORD)) || !usp_buf_r(adv, ngl, sizeof(int)))
         return E_INVALIDARG;
     bool rtl = psa->fRTL && !psa->fLogicalOrder;
     std::vector<cluster> cl; int total;
@@ -1940,10 +1940,9 @@ static WINAPI HRESULT tt_ScriptXtoCP(int x, int nch, int ngl, const WORD *lc, co
 {
     if (!lc || !adv || !psa || !cp || !trailing) return E_INVALIDARG;
     tt_set_last_error(0);
-    if (nch <= 0 || ngl < 0 || nch > (1 << 20) || ngl > (1 << 20)) return E_INVALIDARG;
+    if (nch <= 0 || ngl < 0) return E_INVALIDARG;
     if (!tt_mem_readable(psa, sizeof(*psa)) || !tt_mem_writable(cp, sizeof(*cp)) || !tt_mem_writable(trailing, sizeof(*trailing)) ||
-        !tt_mem_readable(lc, (size_t)nch * sizeof(WORD)) ||
-        (ngl && !tt_mem_readable(adv, (size_t)ngl * sizeof(int))))
+        !usp_buf_r(lc, nch, sizeof(WORD)) || !usp_buf_r(adv, ngl, sizeof(int)))
         return E_INVALIDARG;
     bool rtl = psa->fRTL && !psa->fLogicalOrder;
     bool caret = sc_caret(sc_clamp(psa->eScript));
@@ -1985,11 +1984,10 @@ static WINAPI HRESULT tt_ScriptXtoCP(int x, int nch, int ngl, const WORD *lc, co
 static WINAPI HRESULT tt_ScriptGetLogicalWidths(const SCRIPT_ANALYSIS_ *psa, int nch, int ngl, const int *adv, const WORD *lc,
                                                 const SCRIPT_VISATTR_ *va, int *dx)
 {
-    if (!psa || !adv || !lc || !dx || nch <= 0 || ngl < 0 || nch > (1 << 20) || ngl > (1 << 20)) return E_INVALIDARG;
-    if (!tt_mem_readable(psa, sizeof(*psa)) || !tt_mem_readable(lc, (size_t)nch * sizeof(WORD)) ||
-        !tt_mem_writable(dx, (size_t)nch * sizeof(int)) ||
-        (ngl && !tt_mem_readable(adv, (size_t)ngl * sizeof(int))) ||
-        (va && ngl && !tt_mem_readable(va, (size_t)ngl * sizeof(*va))))
+    if (!psa || !adv || !lc || !dx || nch <= 0 || ngl < 0) return E_INVALIDARG;
+    if (!tt_mem_readable(psa, sizeof(*psa)) || !usp_buf_r(lc, nch, sizeof(WORD)) ||
+        !usp_buf_w(dx, nch, sizeof(int)) || !usp_buf_r(adv, ngl, sizeof(int)) ||
+        (va && !usp_buf_r(va, ngl, sizeof(*va))))
         return E_INVALIDARG;
     bool rtl = psa->fRTL && !psa->fLogicalOrder;
     std::vector<cluster> cl; int total;
@@ -2043,7 +2041,6 @@ static WINAPI HRESULT tt_ScriptApplyLogicalWidth(const int *dx, int nch, int ngl
 static WINAPI HRESULT tt_ScriptJustify(const SCRIPT_VISATTR_ *va, const int *adv, int n, int dx, int min_kashida, int *justify)
 {
     if (!va || !adv || !justify || n <= 0) return E_INVALIDARG;
-    if (n > (1 << 20)) return E_OUTOFMEMORY;
     if (!usp_buf_r(va, n, sizeof(*va)) || !usp_buf_r(adv, n, sizeof(int)) || !usp_buf_w(justify, n, sizeof(int))) return E_INVALIDARG;
     int64_t sum = 0;
     for (int i = 0; i < n; i++) { justify[i] = adv[i]; sum += (int64_t)adv[i]; }
@@ -2309,7 +2306,7 @@ static WINAPI HRESULT tt_ScriptStringAnalyse(HDC hdc, const void *str, int n, in
                                              void **pssa)
 {
     if (!str || !pssa) return E_INVALIDARG;
-    if (n <= 0 || n > (1 << 20) || !tt_mem_writable(pssa, sizeof(*pssa))) { tt_set_last_error(0); return E_INVALIDARG; }
+    if (n <= 0 || !tt_mem_writable(pssa, sizeof(*pssa))) { tt_set_last_error(0); return E_INVALIDARG; }
     if (charset != -1) {
         pthread_once(&gdi_once, gdi_load);
         if (charset < -1 || charset > 255 || !hdc || !gdi.GetCurrentObject || !gdi.GetCurrentObject(hdc, 6 /* OBJ_FONT */)) {
@@ -2318,7 +2315,9 @@ static WINAPI HRESULT tt_ScriptStringAnalyse(HDC hdc, const void *str, int n, in
         }
     }
     size_t elem = (charset != -1) ? 1u : sizeof(WCHAR);
-    size_t need = (flags & SSA_PASSWORD) ? elem : (size_t)n * elem;
+    size_t need = 0;
+    if (flags & SSA_PASSWORD) need = elem;
+    else if (!tt::checked_mul((size_t)n, elem, &need)) return E_INVALIDARG;
     if (!tt_mem_readable(str, need)) return E_INVALIDARG;
     if ((ctl && !tt_mem_readable(ctl, sizeof(*ctl))) || (st && !tt_mem_readable(st, sizeof(*st)))) return E_INVALIDARG;
     SCRIPT_CONTROL_ ctl_copy = {};
@@ -2331,7 +2330,6 @@ static WINAPI HRESULT tt_ScriptStringAnalyse(HDC hdc, const void *str, int n, in
         SCRIPT_TABDEF_ tab_copy = {};
         tt_read_once(tab_copy, tabs);
         if (tab_copy.cTabStops > 0 && tab_copy.pTabStops) {
-            if (tab_copy.cTabStops > 65536) return E_OUTOFMEMORY;
             if (!usp_buf_r(tab_copy.pTabStops, tab_copy.cTabStops, sizeof(int))) return E_INVALIDARG;
             tab_stops.assign(tab_copy.pTabStops, tab_copy.pTabStops + tab_copy.cTabStops);
         }
@@ -2679,7 +2677,7 @@ static WINAPI HRESULT tt_UspAllocCache(int size, void **ptr)
 {
     if (!ptr || !tt_mem_writable(ptr, sizeof(*ptr))) return (HRESULT)0x80070057; /* E_INVALIDARG */
     *ptr = nullptr;
-    if (size < 0 || size > (64 << 20)) return (HRESULT)0x80070057;
+    if (size < 0) return (HRESULT)0x80070057;
     void *p = calloc(1, size > 0 ? (size_t)size : 1u);
     if (!p) return (HRESULT)0x8007000E; /* E_OUTOFMEMORY */
     pthread_mutex_lock(&g_usp_alloc_lock);
@@ -2692,7 +2690,7 @@ static WINAPI HRESULT tt_UspAllocTemp(int size, void **ptr)
 {
     if (!ptr || !tt_mem_writable(ptr, sizeof(*ptr))) return (HRESULT)0x80070057;
     *ptr = nullptr;
-    if (size < 0 || size > (64 << 20)) return (HRESULT)0x80070057;
+    if (size < 0) return (HRESULT)0x80070057;
     void *p = calloc(1, size > 0 ? (size_t)size : 1u);
     if (!p) return (HRESULT)0x8007000E;
     pthread_mutex_lock(&g_usp_alloc_lock);

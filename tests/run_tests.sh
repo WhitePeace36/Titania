@@ -7366,6 +7366,7 @@ run "test_p128_drmmsi_1440 (Push-128 sibling fixes: d3drm/dmusic/msi/mshtml Self
 run "test_alim_vmgfx_1440 (Wave 1440 SIB-ALIM-4/5/8 + SIB-FCAP-12: dynamic hguard/hnoacc/ws_evict, uncapped CreateVirtualBuffer, streaming WIC FILEFD, uncapped GDI/D3DCompiler/D3D10/Metafile/D2D1)" "TEST_ALIM_VMGFX_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_alim_vmgfx_1440.exe
 run "test_alim_xwxml_1440 gdi_xhr_dom (H17H-11-GDI-BEGINPAINT + SIB-ALIM-6 mshtml_xhr + SIB-ALIM-17 mshtml_dom)" "TEST_ALIM_XWXML_1440 gdi_xhr_dom OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_alim_xwxml_1440.exe gdi_xhr_dom
 run "test_alim_xwxml_1440 msxml_ws (SIB-ALIM-17 msxml + webservices + webservices_xml artificial limits)" "TEST_ALIM_XWXML_1440 msxml_ws OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_alim_xwxml_1440.exe msxml_ws
+run "test_alim_txttbl_1440 (SIB-ALIM-18/19/20: remove artificial caps in icu, normaliz, stdctrls, gdi_text, mlang, usp10, dirwatch, nvcuda, etw, pdh)" "TEST_ALIM_TXTTBL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_alim_txttbl_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
