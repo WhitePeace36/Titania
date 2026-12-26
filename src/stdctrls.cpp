@@ -20,6 +20,7 @@
 #include "user.h"
 #include "controls_ref.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/k32_alloc.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
@@ -1589,8 +1590,13 @@ void edit_paint(HWND h, edit *e)
     } else draw_line(text_origin(h, e, g), (c.bottom - c.top - lh) / 2 > 0 ? (c.bottom - c.top - lh) / 2 : 0, 0, (int)e->text.size());
     if (e->focused && sel_lo(e) == sel_hi(e)) {                      /* the caret, drawn by the control */
         FN("user32", BOOL (WINAPI *)(POINT *), GetCaretPos);
+        tt::GuestScratch<POINT> cp_s;
         POINT cp = {};
-        GetCaretPos_(&cp);
+        if (cp_s) {
+            tt::UnwindUndo undo_cp(cp_s.heap ? (void *)cp_s.ptr : nullptr, tt_heap_free);
+            if (GetCaretPos_(cp_s.get())) cp = *cp_s.get();
+            undo_cp.end();
+        }
         int y0 = multiline(h) ? cp.y : ((c.bottom - c.top - lh) / 2 > 0 ? (c.bottom - c.top - lh) / 2 : 0);
         RECT cr = { cp.x, y0, cp.x + 1, y0 + lh };
         g.fill(cr, sysbrush(COLOR_WINDOWTEXT));
@@ -1884,6 +1890,10 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!CreatePopupMenu_ || !AppendMenuW_ || !TrackPopupMenu_ || !DestroyMenu_) return 0;
         HMENU hm = CreatePopupMenu_();
         if (!hm) return 0;
+        tt::UnwindUndo hm_undo(hm, [](void *p) {
+            FN("user32", BOOL (WINAPI *)(HMENU), DestroyMenu);
+            if (DestroyMenu_) DestroyMenu_((HMENU)p);
+        });
         DWORD st = style_of(h);
         bool ro = (st & ES_READONLY) != 0, pw = (st & ES_PASSWORD) != 0;
         bool has_sel = sel_lo(e) != sel_hi(e);
@@ -1903,6 +1913,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             x = wr.left; y = wr.top;
         }
         UINT cmd = (UINT)TrackPopupMenu_(hm, 0x0100u /* TPM_RETURNCMD */ | 0x0002u, x, y, 0, h, nullptr);
+        hm_undo.end();
         DestroyMenu_(hm);
         if (e->dead) return 0;
         if (cmd == 0x00B1) send(h, 0x00B1, 0, -1);
@@ -2067,16 +2078,22 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             if ((int)wp < 0 || (int)wp >= (int)ls.size()) return 0;
             ls0 = ls[wp]; le = line_end(e->text, ls, (int)wp);
         }
-        WORD cap = *(WORD *)lp;
+        WORD cap = 0;
+        if (!tt_peek_copy(&cap, (const void *)lp, sizeof cap)) return 0;
         int n = le - ls0 < cap ? le - ls0 : cap;
         tt_window *w = tt_window_get(h);
-        if (w && w->unicode) { memcpy((void *)lp, e->text.c_str() + ls0, (size_t)n * 2); return n; }
+        if (w && w->unicode) {
+            if (n > 0 && !tt_poke_copy((void *)lp, e->text.c_str() + ls0, (size_t)n * 2)) return 0;
+            return n;
+        }
         std::u16string s = e->text.substr(ls0, le - ls0);
         char *a = tt_w2acp((const WCHAR *)s.c_str(), -1);
-        int an = (int)strlen(a) < cap ? (int)strlen(a) : cap;
-        memcpy((void *)lp, a, (size_t)an);
+        if (!a) return 0;
+        int alen = (int)strlen(a);
+        int an = alen < cap ? alen : cap;
+        bool ok = an == 0 || tt_poke_copy((void *)lp, a, (size_t)an);
         free(a);
-        return an;
+        return ok ? an : 0;
     }
     case 0x00C5: {                                                                           /* EM_(SET)LIMITTEXT */
         UINT lim = (UINT)wp;

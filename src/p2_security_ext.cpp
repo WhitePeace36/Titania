@@ -10,6 +10,7 @@
 #include "titania.h"
 #include "security_internal.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
 #include "util/unwind_undo.h"
@@ -430,8 +431,17 @@ static WINAPI BOOL tt_AuthzInitializeContextFromSid(DWORD flags, void *sid, HAND
         tt_set_last_error(err);
         return FALSE;
     }
+    if (!tt_poke_copy(client_context, &h, sizeof(h))) {
+        {
+            auto &st = authz_state();
+            tt::ScopedLock lk(st.mu);
+            st.ctxs.erase(h);
+            ctx_undo.end();
+        }
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     ctx_undo.end();
-    *client_context = h;
     return TRUE;
 }
 
@@ -540,8 +550,17 @@ static WINAPI BOOL tt_AuthzInitializeContextFromToken(DWORD flags, HANDLE token_
         tt_set_last_error(err);
         return FALSE;
     }
+    if (!tt_poke_copy(client_context, &h, sizeof(h))) {
+        {
+            auto &st = authz_state();
+            tt::ScopedLock lk(st.mu);
+            st.ctxs.erase(h);
+            ctx_undo.end();
+        }
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     ctx_undo.end();
-    *client_context = h;
     return TRUE;
 }
 
@@ -720,10 +739,14 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
     }
 
     finish_acs();
+    DWORD zero_sacl = 0;
     for (DWORD i = 0; i < rep.ResultListLength; i++) {
-        rep.GrantedAccessMask[i] = granted;
-        rep.Error[i] = err;
-        if (rep.SaclEvaluationResults) rep.SaclEvaluationResults[i] = 0;
+        if (!tt_poke_copy(&rep.GrantedAccessMask[i], &granted, sizeof(granted)) ||
+            !tt_poke_copy(&rep.Error[i], &err, sizeof(err)) ||
+            (rep.SaclEvaluationResults && !tt_poke_copy(&rep.SaclEvaluationResults[i], &zero_sacl, sizeof(zero_sacl)))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
     }
     if (access_check_result) {
         HANDLE hr;
@@ -737,7 +760,13 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
             hr = (HANDLE)(st.next_id++);
             st.results[hr] = granted;
         }
-        *access_check_result = hr;
+        if (!tt_poke_copy(access_check_result, &hr, sizeof(hr))) {
+            auto &st = authz_state();
+            tt::ScopedLock lk(st.mu);
+            st.results.erase(hr);
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
     }
     return TRUE;
 }

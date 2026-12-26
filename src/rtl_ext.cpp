@@ -301,7 +301,13 @@ static WINAPI LONG tt_RtlCompareUnicodeStrings(const WCHAR *a, SIZE_T la, const 
         if (ci && x != y) { x = tt_upcase16_hot(x); y = tt_upcase16_hot(y); }
         if (x != y) return (LONG)x - (LONG)y;
     }
-    return (LONG)(la - lb);
+    if (la == lb) return 0;
+    if (la < lb) {
+        SIZE_T d = lb - la;
+        return d >= 0x80000000u ? (LONG)0x80000000 : -(LONG)d;
+    }
+    SIZE_T d = la - lb;
+    return d > 0x7FFFFFFFu ? (LONG)0x7FFFFFFF : (LONG)d;
 }
 static WINAPI BOOLEAN tt_RtlPrefixUnicodeString(const UNICODE_STRING *a, const UNICODE_STRING *b, BOOLEAN ci)
 {

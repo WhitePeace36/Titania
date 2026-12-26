@@ -21,6 +21,7 @@
 #include "titania.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 extern "C" bool tt_ws2_tcp_ep_in_use(int family, uint32_t addr4, const uint8_t addr6[16], uint16_t port_host);
 
 #include <arpa/inet.h>
@@ -4256,15 +4257,33 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
 
     bool fill = (flags & HTTP_RECV_BODY_FILL_BUFFER) != 0;
     size_t pre_written = 0;
+    tt::TryBuf taken_copy;
+    auto restore_consumed = [&]() {
+        if (taken_copy.size() > 0) {
+            if (conn->decoded_off >= taken_copy.size()) {
+                conn->decoded_off -= taken_copy.size();
+                memcpy(&conn->decoded_body[conn->decoded_off], taken_copy.data(), taken_copy.size());
+            } else {
+                conn->decoded_body.insert(conn->decoded_off, taken_copy.data(), taken_copy.size());
+            }
+        }
+    };
 
     /* Only consume directly when no earlier body_ops are queued (preserves FIFO ordering, M4) */
     if (conn->body_ops.empty()) {
         while (conn->decoded_avail() > 0 && pre_written < buf_len) {
             size_t take = std::min<size_t>(conn->decoded_avail(), buf_len - pre_written);
             if (!tt_poke_copy((BYTE *)buf + pre_written, conn->decoded_data(), take)) {
+                restore_consumed();
                 wake_io_locked();
                 unlock_and_flush_done(done);
                 return ERR_NOACCESS;
+            }
+            if (fill && !taken_copy.append(conn->decoded_data(), take)) {
+                restore_consumed();
+                wake_io_locked();
+                unlock_and_flush_done(done);
+                return ERR_OUTOFMEMORY;
             }
             conn->decoded_consume(take);
             pre_written += take;
@@ -4303,6 +4322,7 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
     /* Wait for more body bytes from the client socket (incremental FILL_BUFFER keeps pre_written, H2) */
     if (ov) {
         if (!init_pending_ov_locked(ov)) {
+            restore_consumed();
             wake_io_locked();
             unlock_and_flush_done(done);
             return ERR_NOACCESS;

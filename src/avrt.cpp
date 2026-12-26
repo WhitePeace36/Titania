@@ -16,6 +16,7 @@
  */
 #include "titania.h"
 #include "util/reg_internal.h"
+#include "util/guest_copy.h"
 #include "util/guest_raise.h"
 #include "util/random.h"
 #include "util/unwind_undo.h"
@@ -171,12 +172,26 @@ HANDLE set_characteristics(const WCHAR *name, const Task &t, DWORD *index)
     return (HANDLE)h;
 }
 
-WCHAR *to_wide(const char *s)
+WCHAR *to_wide(const char *s, DWORD *err_out = nullptr)
 {
+    size_t slen = 0;
+    if (!tt_safe_cstrnlen(s, 520, &slen)) {
+        if (err_out) *err_out = ERROR_NOACCESS;
+        return nullptr;
+    }
+    std::string copy(slen, '\0');
+    if (slen && !tt_peek_copy(copy.data(), s, slen)) {
+        if (err_out) *err_out = ERROR_NOACCESS;
+        return nullptr;
+    }
     auto mb = api<int (WINAPI *)(UINT, DWORD, LPCSTR, int, LPWSTR, int)>("kernel32", "MultiByteToWideChar");
-    int n = mb(0 /* CP_ACP */, 0, s, -1, nullptr, 0);
+    int n = mb(0 /* CP_ACP */, 0, copy.c_str(), -1, nullptr, 0);
     WCHAR *w = (WCHAR *)calloc(n > 0 ? n : 1, sizeof(WCHAR));
-    if (w && n > 0) mb(0, 0, s, -1, w, n);
+    if (!w) {
+        if (err_out) *err_out = ERR_OUTOFMEMORY;
+        return nullptr;
+    }
+    if (n > 0) mb(0, 0, copy.c_str(), -1, w, n);
     return w;
 }
 
@@ -219,16 +234,24 @@ void tt_mmcss_end(void *token)
 static WINAPI HANDLE tt_AvSetMmThreadCharacteristicsW(LPCWSTR name, DWORD *index)
 {
     if (!name) { tt_set_last_error(ERR_INVALID_TASK_NAME); return nullptr; }
+    size_t nlen = 0;
+    if (!tt_safe_cwcsnlen(name, 260, &nlen)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
+    std::u16string safe_name(nlen, u'\0');
+    if (nlen && !tt_peek_copy(safe_name.data(), name, nlen * sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return nullptr;
+    }
     if (!index) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     Task t;
-    if (!read_task(name, &t)) { tt_set_last_error(ERR_INVALID_TASK_NAME); return nullptr; }
-    return set_characteristics(name, t, index);
+    if (!read_task((const WCHAR *)safe_name.c_str(), &t)) { tt_set_last_error(ERR_INVALID_TASK_NAME); return nullptr; }
+    return set_characteristics((const WCHAR *)safe_name.c_str(), t, index);
 }
 static WINAPI HANDLE tt_AvSetMmThreadCharacteristicsA(LPCSTR name, DWORD *index)
 {
     if (!name) return tt_AvSetMmThreadCharacteristicsW(nullptr, index);
-    WCHAR *w = to_wide(name);
-    if (!w) { tt_set_last_error(ERR_OUTOFMEMORY); return nullptr; }
+    DWORD err = ERR_OUTOFMEMORY;
+    WCHAR *w = to_wide(name, &err);
+    if (!w) { tt_set_last_error(err); return nullptr; }
     tt::UnwindUndo w_undo(w, free);
     HANDLE h = tt_AvSetMmThreadCharacteristicsW(w, index);
     w_undo.end();
@@ -239,17 +262,36 @@ static WINAPI HANDLE tt_AvSetMmThreadCharacteristicsA(LPCSTR name, DWORD *index)
 static WINAPI HANDLE tt_AvSetMmMaxThreadCharacteristicsW(LPCWSTR first, LPCWSTR second, DWORD *index)
 {
     if (!first || !second) { tt_set_last_error(ERR_INVALID_TASK_NAME); return nullptr; }
+    size_t flen = 0, slen = 0;
+    if (!tt_safe_cwcsnlen(first, 260, &flen) || !tt_safe_cwcsnlen(second, 260, &slen)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return nullptr;
+    }
+    std::u16string sfirst(flen, u'\0'), ssecond(slen, u'\0');
+    if ((flen && !tt_peek_copy(sfirst.data(), first, flen * sizeof(WCHAR))) ||
+        (slen && !tt_peek_copy(ssecond.data(), second, slen * sizeof(WCHAR)))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return nullptr;
+    }
     if (!index) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     Task a, b;
-    if (!read_task(first, &a) || !read_task(second, &b)) { tt_set_last_error(ERR_INVALID_TASK_NAME); return nullptr; }
+    if (!read_task((const WCHAR *)sfirst.c_str(), &a) || !read_task((const WCHAR *)ssecond.c_str(), &b)) {
+        tt_set_last_error(ERR_INVALID_TASK_NAME);
+        return nullptr;
+    }
     bool take_b = b.rt != a.rt ? b.rt : win_priority(b, 0) > win_priority(a, 0);
-    return take_b ? set_characteristics(second, b, index) : set_characteristics(first, a, index);
+    return take_b ? set_characteristics((const WCHAR *)ssecond.c_str(), b, index)
+                  : set_characteristics((const WCHAR *)sfirst.c_str(), a, index);
 }
 static WINAPI HANDLE tt_AvSetMmMaxThreadCharacteristicsA(LPCSTR first, LPCSTR second, DWORD *index)
 {
-    WCHAR *a = first ? to_wide(first) : nullptr, *b = second ? to_wide(second) : nullptr;
-    if ((first && !a) || (second && !b)) { free(a); free(b); tt_set_last_error(ERR_OUTOFMEMORY); return nullptr; }
-    tt::UnwindUndo a_undo(a, free), b_undo(b, free);
+    DWORD err = ERR_OUTOFMEMORY;
+    WCHAR *a = first ? to_wide(first, &err) : nullptr;
+    if (first && !a) { tt_set_last_error(err); return nullptr; }
+    tt::UnwindUndo a_undo(a, free);
+    WCHAR *b = second ? to_wide(second, &err) : nullptr;
+    if (second && !b) { a_undo.end(); free(a); tt_set_last_error(err); return nullptr; }
+    tt::UnwindUndo b_undo(b, free);
     HANDLE h = tt_AvSetMmMaxThreadCharacteristicsW(a, b, index);
     b_undo.end(); a_undo.end();
     free(a); free(b);
@@ -285,12 +327,14 @@ static WINAPI BOOL tt_AvQuerySystemResponsiveness(HANDLE h, ULONG *value)
         if (!find(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     }
     if (!value) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(value, sizeof(*value))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     DWORD v = 20, size = sizeof v, type = 0;
     if (tt_reg_internal_get_value((HANDLE)(LONG_PTR)(LONG)0x80000002,
             u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile",
             u"SystemResponsiveness", 0x10 /* RRF_RT_REG_DWORD */ | 0x10000 /* RRF_SUBKEY_WOW6464KEY: the service's view */,
             &type, &v, &size)) v = 20;
-    *value = v < 10 || v > 100 ? 20 : v / 10 * 10;
+    ULONG out_v = v < 10 || v > 100 ? 20 : v / 10 * 10;
+    if (!tt_poke_copy(value, &out_v, sizeof out_v)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 

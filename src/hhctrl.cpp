@@ -9,6 +9,7 @@
  * HH_GET_LAST_ERROR, HH_PRETRANSLATEMESSAGE, and HH_SET_GLOBAL_PROPERTY.
  */
 #include "titania.h"
+#include "util/guest_copy.h"
 #include "util/oleaut_decl.h"
 #include <algorithm>
 #include <ctype.h>
@@ -109,6 +110,18 @@ struct HhLastError {
 };
 static_assert(sizeof(HhLastError) == (TT_64 ? 16 : 12), "HH_LAST_ERROR");
 
+/* Immutable snapshot handed out to callers of HH_GET_WIN_TYPE so later HH_SET_WIN_TYPE mutations
+ * never invalidate string pointers or race with readers. */
+struct WinTypeView {
+    std::u16string s_type, s_caption, s_toc, s_index, s_file, s_home;
+    std::u16string s_jump1, s_jump2, s_url1, s_url2, s_custom;
+    std::string a_type, a_caption, a_toc, a_index, a_file, a_home;
+    std::string a_jump1, a_jump2, a_url1, a_url2, a_custom;
+    HhWinType<WCHAR> wt_w = {};
+    HhWinType<char> wt_a = {};
+    bool handed_out = false;
+};
+
 struct HelpWinState {
     std::string key;
     std::string file;
@@ -117,7 +130,7 @@ struct HelpWinState {
     HANDLE hwnd = nullptr;
     HANDLE caller = nullptr;
 
-    /* Owned string backing for stable HH_WINTYPEW / HH_WINTYPEA pointers */
+    /* Owned string backing for internal state */
     std::u16string s_type, s_caption, s_toc, s_index, s_file, s_home;
     std::u16string s_jump1, s_jump2, s_url1, s_url2, s_custom;
     std::string a_type, a_caption, a_toc, a_index, a_file, a_home;
@@ -126,12 +139,71 @@ struct HelpWinState {
     HhWinType<WCHAR> wt_w = {};
     HhWinType<char> wt_a = {};
 
+    WinTypeView *pub_view = nullptr;
+    std::vector<WinTypeView *> retired_views;
+
+    void invalidate_pub_view()
+    {
+        if (!pub_view) return;
+        if (pub_view->handed_out) retired_views.push_back(pub_view);
+        else delete pub_view;
+        pub_view = nullptr;
+    }
+
+    WinTypeView *ensure_pub_view()
+    {
+        if (pub_view) return pub_view;
+        auto *v = new (std::nothrow) WinTypeView;
+        if (!v) return nullptr;
+        v->s_type = s_type; v->s_caption = s_caption; v->s_toc = s_toc;
+        v->s_index = s_index; v->s_file = s_file; v->s_home = s_home;
+        v->s_jump1 = s_jump1; v->s_jump2 = s_jump2; v->s_url1 = s_url1;
+        v->s_url2 = s_url2; v->s_custom = s_custom;
+        v->a_type = a_type; v->a_caption = a_caption; v->a_toc = a_toc;
+        v->a_index = a_index; v->a_file = a_file; v->a_home = a_home;
+        v->a_jump1 = a_jump1; v->a_jump2 = a_jump2; v->a_url1 = a_url1;
+        v->a_url2 = a_url2; v->a_custom = a_custom;
+        v->wt_w = wt_w;
+        v->wt_a = wt_a;
+        auto wptr = [](const std::u16string &s) -> const WCHAR * {
+            return s.empty() ? nullptr : (const WCHAR *)s.c_str();
+        };
+        auto aptr = [](const std::string &s) -> const char * {
+            return s.empty() ? nullptr : s.c_str();
+        };
+        v->wt_w.pszType = wptr(v->s_type);
+        v->wt_w.pszCaption = wptr(v->s_caption);
+        v->wt_w.pszToc = wptr(v->s_toc);
+        v->wt_w.pszIndex = wptr(v->s_index);
+        v->wt_w.pszFile = wptr(v->s_file);
+        v->wt_w.pszHome = wptr(v->s_home);
+        v->wt_w.pszJump1 = wptr(v->s_jump1);
+        v->wt_w.pszJump2 = wptr(v->s_jump2);
+        v->wt_w.pszUrlJump1 = wptr(v->s_url1);
+        v->wt_w.pszUrlJump2 = wptr(v->s_url2);
+        v->wt_w.pszCustomTabs = wptr(v->s_custom);
+        v->wt_a.pszType = aptr(v->a_type);
+        v->wt_a.pszCaption = aptr(v->a_caption);
+        v->wt_a.pszToc = aptr(v->a_toc);
+        v->wt_a.pszIndex = aptr(v->a_index);
+        v->wt_a.pszFile = aptr(v->a_file);
+        v->wt_a.pszHome = aptr(v->a_home);
+        v->wt_a.pszJump1 = aptr(v->a_jump1);
+        v->wt_a.pszJump2 = aptr(v->a_jump2);
+        v->wt_a.pszUrlJump1 = aptr(v->a_url1);
+        v->wt_a.pszUrlJump2 = aptr(v->a_url2);
+        v->wt_a.pszCustomTabs = aptr(v->a_custom);
+        pub_view = v;
+        return v;
+    }
+
     void sync_hwnds()
     {
         wt_w.hwndHelp = hwnd;
         wt_w.hwndCaller = caller;
         wt_a.hwndHelp = hwnd;
         wt_a.hwndCaller = caller;
+        invalidate_pub_view();
     }
 
     void sync_views()
@@ -217,6 +289,7 @@ struct HelpWinState {
         wt_a.pszUrlJump1 = aptr(a_url1);
         wt_a.pszUrlJump2 = aptr(a_url2);
         wt_a.pszCustomTabs = aptr(a_custom);
+        invalidate_pub_view();
     }
 };
 
@@ -581,11 +654,21 @@ HANDLE html_help_core(HANDLE caller, const std::string &raw_file, UINT cmd, DWOR
             return (HANDLE)(intptr_t)-1;
         }
         HelpWinState *st = it->second;
-        void *wt_ptr = ansi_caller ? (void *)&st->wt_a : (void *)&st->wt_w;
+        WinTypeView *view = st->ensure_pub_view();
+        if (!view) {
+            set_hh_error_locked((HRESULT)0x8007000Eu /* E_OUTOFMEMORY */, u"Out of memory");
+            pthread_mutex_unlock(&g_hh_mu);
+            void *nullp = nullptr;
+            (void)tt_poke_copy((void *)data, &nullp, sizeof nullp);
+            return (HANDLE)(intptr_t)-1;
+        }
+        view->handed_out = true;
+        void *wt_ptr = ansi_caller ? (void *)&view->wt_a : (void *)&view->wt_w;
         HANDLE hwnd = st->hwnd;
         set_hh_error_locked(0, nullptr);
         pthread_mutex_unlock(&g_hh_mu);
-        *(void **)data = wt_ptr;
+        if (!tt_poke_copy((void *)data, &wt_ptr, sizeof wt_ptr))
+            return (HANDLE)(intptr_t)-1;
         return hwnd;
     }
     case HH_GET_WIN_HANDLE: {

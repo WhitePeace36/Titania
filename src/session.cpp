@@ -7,6 +7,7 @@
 #include "util/filetime.h"
 #include "util/clock_sync.h"
 #include "util/guest_copy.h"
+#include "util/unwind_undo.h"
 #include "util/guest_probe.h"
 #include "util/random.h"
 #include "util/win_id.h"
@@ -1712,49 +1713,68 @@ WINAPI DWORD wts_box_thread(void *p)
 static WINAPI BOOL tt_WTSSendMessageW(HANDLE srv, DWORD session, LPWSTR title, DWORD title_len, LPWSTR msg, DWORD msg_len,
                                       DWORD style, DWORD timeout, DWORD *response, BOOL wait)
 {
+    constexpr DWORD kMaxWtsMsgBytes = 16u * 1024u * 1024u;
     if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!response || !tt_mem_writable(response, sizeof *response) || (title_len && (!title || !tt_mem_readable(title, title_len)))
-        || (msg_len && (!msg || !tt_mem_readable(msg, msg_len)))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!response || !tt_mem_writable(response, sizeof *response) ||
+        title_len > kMaxWtsMsgBytes || msg_len > kMaxWtsMsgBytes ||
+        (title_len && (!title || !tt_mem_readable(title, title_len))) ||
+        (msg_len && (!msg || !tt_mem_readable(msg, msg_len)))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!wts_is_valid_session(session)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
     if (session == 0) {
         typedef void (WINAPI *sleep_t)(DWORD);
         if (wait && timeout) ((sleep_t)tt_builtin_lookup("kernel32", "Sleep"))(timeout > 0xFFFFFFFEu / 1000 ? 0xFFFFFFFEu : timeout * 1000);
-        *response = wait ? 32000 /* IDTIMEOUT */ : 32001 /* IDASYNC */;
+        DWORD resp = wait ? 32000 /* IDTIMEOUT */ : 32001 /* IDASYNC */;
+        if (!tt_poke_copy(response, &resp, sizeof resp)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         return TRUE;
     }
     wts_msg *m = new (std::nothrow) wts_msg{ std::u16string((const char16_t *)title, title_len / 2), std::u16string((const char16_t *)msg, msg_len / 2),
                               style, timeout ? (timeout > 0xFFFFFFFEu / 1000 ? 0xFFFFFFFEu : timeout * 1000) : 0xFFFFFFFFu };
     if (!m) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo m_undo(m, [](void *p) { delete static_cast<wts_msg *>(p); });
     for (std::u16string *s : { &m->title, &m->text }) { size_t z = s->find(u'\0'); if (z != std::u16string::npos) s->resize(z); }
     if (wait) {
         int r = wts_show(*m);
+        m_undo.end();
         delete m;
         if (!r) return FALSE;   /* MessageBox's error (an unknown style) */
-        *response = (DWORD)r;
+        DWORD resp = (DWORD)r;
+        if (!tt_poke_copy(response, &resp, sizeof resp)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         return TRUE;
     }
     typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
     HANDLE t = ((ct_t)tt_builtin_lookup("kernel32", "CreateThread"))(nullptr, 0, wts_box_thread, m, 0, nullptr);
-    if (!t) { delete m; return FALSE; }
+    if (!t) { m_undo.end(); delete m; return FALSE; }
+    m_undo.end();
     ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle"))(t);
-    *response = 32001;   /* IDASYNC */
+    DWORD resp = 32001;   /* IDASYNC */
+    if (!tt_poke_copy(response, &resp, sizeof resp)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_WTSSendMessageA(HANDLE srv, DWORD session, LPSTR title, DWORD title_len, LPSTR msg, DWORD msg_len,
                                       DWORD style, DWORD timeout, DWORD *response, BOOL wait)
 {
+    constexpr DWORD kMaxWtsMsgBytes = 16u * 1024u * 1024u;
     /* checked before the buffers below are sized from the lengths */
-    if ((title_len && (!title || !tt_mem_readable(title, title_len))) || (msg_len && (!msg || !tt_mem_readable(msg, msg_len)))) {
+    if (title_len > kMaxWtsMsgBytes || msg_len > kMaxWtsMsgBytes ||
+        (title_len && (!title || !tt_mem_readable(title, title_len))) ||
+        (msg_len && (!msg || !tt_mem_readable(msg, msg_len)))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
     /* the ANSI code page, as Windows converts */
     typedef int (WINAPI *mb_t)(UINT, DWORD, LPCSTR, int, LPWSTR, int);
     mb_t mb = (mb_t)tt_builtin_lookup("kernel32", "MultiByteToWideChar");
-    std::u16string wt(title_len, u'\0'), wx(msg_len, u'\0');
-    int nt = title_len ? mb(0 /* CP_ACP */, 0, title, (int)title_len, (LPWSTR)wt.data(), (int)title_len) : 0;
-    int nx = msg_len ? mb(0, 0, msg, (int)msg_len, (LPWSTR)wx.data(), (int)msg_len) : 0;
-    return tt_WTSSendMessageW(srv, session, (LPWSTR)wt.data(), (DWORD)nt * 2, (LPWSTR)wx.data(),
-                              (DWORD)nx * 2, style, timeout, response, wait);
+    WCHAR *wt = title_len ? (WCHAR *)calloc(title_len, sizeof(WCHAR)) : nullptr;
+    if (title_len && !wt) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo wt_undo(wt, free);
+    WCHAR *wx = msg_len ? (WCHAR *)calloc(msg_len, sizeof(WCHAR)) : nullptr;
+    if (msg_len && !wx) { wt_undo.end(); free(wt); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo wx_undo(wx, free);
+    int nt = title_len ? mb(0 /* CP_ACP */, 0, title, (int)title_len, wt, (int)title_len) : 0;
+    int nx = msg_len ? mb(0, 0, msg, (int)msg_len, wx, (int)msg_len) : 0;
+    BOOL ok = tt_WTSSendMessageW(srv, session, wt, (DWORD)nt * 2, wx, (DWORD)nx * 2, style, timeout, response, wait);
+    wx_undo.end(); free(wx);
+    wt_undo.end(); free(wt);
+    return ok;
 }
 
 /* the sessions: 0 (services, no user: WTSDisconnected) and 1 (the user's console, WTSActive), as on a
@@ -2419,14 +2439,22 @@ const WCHAR empty_w[1] = { 0 };
 }
 static HRESULT make_hstring(const WCHAR *s, uint32_t n, hstr **out)
 {
+    if (!out || !tt_mem_writable(out, sizeof *out)) return (HRESULT)0x80004003;   /* E_POINTER */
     if (n > 0x7FFFFFF0u / sizeof(WCHAR)) return (HRESULT)0x8007000E;
+    if (n && (!s || !tt_mem_readable(s, (size_t)n * sizeof(WCHAR)))) return (HRESULT)0x80004003;
     hstr *h = (hstr *)tt_heap_alloc(offsetof(hstr, refs) + sizeof(int) + (n + 1) * sizeof(WCHAR), false);   /* the process heap, as Windows */
     if (!h) return (HRESULT)0x8007000E;
     WCHAR *d = (WCHAR *)((char *)h + offsetof(hstr, refs) + sizeof(int));
-    if (n) memcpy(d, s, n * sizeof(WCHAR));
+    if (n && !tt_peek_copy(d, s, (size_t)n * sizeof(WCHAR))) {
+        tt_heap_free(h);
+        return (HRESULT)0x80004003;
+    }
     d[n] = 0;
     h->flags = 0; h->len = n; h->reserved[0] = h->reserved[1] = 0; h->buf = d; h->refs = 1;
-    *out = h;
+    if (!tt_poke_copy(out, &h, sizeof h)) {
+        tt_heap_free(h);
+        return (HRESULT)0x80004003;
+    }
     return 0;
 }
 static WINAPI HRESULT tt_WindowsCreateString(const WCHAR *s, uint32_t n, hstr **out)
@@ -2434,6 +2462,7 @@ static WINAPI HRESULT tt_WindowsCreateString(const WCHAR *s, uint32_t n, hstr **
     /* Windows (Wine's tests): no out is E_INVALIDARG, no characters for a length E_POINTER (both were the
      * 16-bit E_INVALIDARG 0x80000003) */
     if (!out) return (HRESULT)0x80070057;
+    if (!tt_mem_writable(out, sizeof *out)) return (HRESULT)0x80004003;
     *out = nullptr;
     if (!s && n) return (HRESULT)0x80004003;
     if (!n) return 0;   /* the empty string is NULL */
@@ -2520,12 +2549,19 @@ static std::vector<WCHAR> restart_cmd;   /* with the terminator */
 static DWORD restart_flags;
 static WINAPI HRESULT tt_RegisterApplicationRestart(const WCHAR *cmd, DWORD flags)
 {
-    size_t n = cmd ? tt_wcslen(cmd) : 0;
-    if (n >= 1024 /* RESTART_MAX_CMD_LINE */ || (flags & ~0xFu)) return (HRESULT)0x80070057;   /* E_INVALIDARG */
+    std::vector<WCHAR> local_cmd;
+    if (cmd) {
+        size_t n = 0;
+        if (!tt_safe_cwcsnlen(cmd, 1024, &n)) return (HRESULT)0x80004003;   /* E_POINTER */
+        if (n >= 1024 /* RESTART_MAX_CMD_LINE */) return (HRESULT)0x80070057;   /* E_INVALIDARG */
+        local_cmd.resize(n + 1, 0);
+        if (n && !tt_peek_copy(local_cmd.data(), cmd, n * sizeof(WCHAR))) return (HRESULT)0x80004003;
+    } else {
+        local_cmd.push_back(0);
+    }
+    if (flags & ~0xFu) return (HRESULT)0x80070057;   /* E_INVALIDARG */
     pthread_mutex_lock(&restart_lock);
-    static const WCHAR empty[1] = { 0 };
-    const WCHAR *c = cmd ? cmd : empty;
-    restart_cmd.assign(c, c + n + 1);
+    restart_cmd = std::move(local_cmd);
     restart_flags = flags;
     restart_registered = true;
     pthread_mutex_unlock(&restart_lock);

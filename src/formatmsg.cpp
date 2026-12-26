@@ -18,6 +18,7 @@
 #include "titania.h"
 #include "module_lookup.h"
 #include "nls.h"
+#include "util/guest_copy.h"
 #include <limits.h>
 #include <string>
 #include <unordered_map>
@@ -305,11 +306,39 @@ struct args_t {
     const ULONG_PTR **va_ptr;       /* va_list mode: cursor advanced as args are pulled */
     std::vector<ULONG_PTR> cache;   /* va_list mode: 1-based cached insert values */
     bool is_array;
-    ULONG_PTR pull_va() { return *(*va_ptr)++; }
-    ULONG_PTR get_insert(unsigned n)
+    bool safe_probe = false;        /* RtlFormatMessageEx: return STATUS_ACCESS_VIOLATION on bad guest memory */
+    bool faulted = false;
+    bool read_slot(size_t idx, ULONG_PTR *out)
     {
-        while (cache.size() < n) cache.push_back(pull_va());
-        return cache[n - 1];
+        if (!safe_probe) { *out = slots[idx]; return true; }
+        if (!tt_peek_copy(out, slots + idx, sizeof *out)) { faulted = true; return false; }
+        return true;
+    }
+    bool pull_va(ULONG_PTR *out)
+    {
+        if (!safe_probe) { *out = *(*va_ptr)++; return true; }
+        const ULONG_PTR *cur = nullptr;
+        if (!tt_peek_copy(&cur, va_ptr, sizeof cur) || !cur ||
+            !tt_peek_copy(out, cur, sizeof *out)) {
+            faulted = true;
+            return false;
+        }
+        const ULONG_PTR *next = cur + 1;
+        if (!tt_poke_copy(va_ptr, &next, sizeof next)) {
+            faulted = true;
+            return false;
+        }
+        return true;
+    }
+    bool get_insert(unsigned n, ULONG_PTR *out)
+    {
+        while (cache.size() < n) {
+            ULONG_PTR val = 0;
+            if (!pull_va(&val)) return false;
+            cache.push_back(val);
+        }
+        *out = cache[n - 1];
+        return true;
     }
 };
 
@@ -410,21 +439,46 @@ bool format_insert(const char16_t *&p, unsigned n, args_t &a, unsigned *last, bo
         if (!tail.empty()) *o += tail;
         return true;
     }
-    if (a.is_array ? !a.slots : (!a.va_ptr || !*a.va_ptr)) return false;
+    if (a.is_array) {
+        if (!a.slots) return false;
+    } else {
+        if (!a.va_ptr) return false;
+        const ULONG_PTR *cur = nullptr;
+        if (a.safe_probe) {
+            if (!tt_peek_copy(&cur, a.va_ptr, sizeof cur)) { a.faulted = true; return false; }
+        } else {
+            cur = *a.va_ptr;
+        }
+        if (!cur) return false;
+    }
     bool is_float = conv == 'e' || conv == 'E' || conv == 'f' || conv == 'g' || conv == 'G';
     ULONG_PTR v = 0;
     unsigned long long v64 = 0;
     if (a.is_array) {
         /* arguments: the first at n, '*' extras and the value after the furthest one used so far */
         unsigned idx = n;
-        auto next = [&](bool first) -> ULONG_PTR { if (!first) { idx = (idx > *last ? idx : *last) + 1; } *last = idx > *last ? idx : *last; return a.slots[idx - 1]; };
+        auto next = [&](bool first, ULONG_PTR *out) -> bool {
+            if (!first) idx = (idx > *last ? idx : *last) + 1;
+            *last = idx > *last ? idx : *last;
+            return a.read_slot(idx - 1, out);
+        };
         bool first = true;
-        if (star_w) { width = (int)next(first); first = false; if (width < 0) { if (fl.find('-') == std::string::npos) fl += '-'; width = width == INT_MIN ? 0 : -width; } }
-        if (star_p) { prec = (int)next(first); first = false; }
-        v = next(first);
+        if (star_w) {
+            ULONG_PTR wv = 0;
+            if (!next(first, &wv)) return false;
+            width = (int)wv; first = false;
+            if (width < 0) { if (fl.find('-') == std::string::npos) fl += '-'; width = width == INT_MIN ? 0 : -width; }
+        }
+        if (star_p) {
+            ULONG_PTR pv = 0;
+            if (!next(first, &pv)) return false;
+            prec = (int)pv; first = false;
+        }
+        if (!next(first, &v)) return false;
         v64 = v;
         if ((len == "ll" || is_float) && sizeof(ULONG_PTR) == 4) {
-            ULONG_PTR hi = a.slots[idx];
+            ULONG_PTR hi = 0;
+            if (!a.read_slot(idx, &hi)) return false;
             if (idx + 1 > *last) *last = idx + 1;
             v64 = (unsigned long long)hi << 32 | v;
         }
@@ -433,18 +487,36 @@ bool format_insert(const char16_t *&p, unsigned n, args_t &a, unsigned *last, bo
          * into the next cache slot; the formatted value after any '*' pulls directly from va_list. */
         bool first = true;
         if (star_w) {
-            width = (int)a.get_insert(n);
+            ULONG_PTR wv = 0;
+            if (!a.get_insert(n, &wv)) return false;
+            width = (int)wv;
             first = false;
             if (width < 0) { if (fl.find('-') == std::string::npos) fl += '-'; width = width == INT_MIN ? 0 : -width; }
         }
         if (star_p) {
-            if (first) { prec = (int)a.get_insert(n); first = false; }
-            else { ULONG_PTR pv = a.pull_va(); a.cache.push_back(pv); prec = (int)pv; }
+            if (first) {
+                ULONG_PTR pv = 0;
+                if (!a.get_insert(n, &pv)) return false;
+                prec = (int)pv; first = false;
+            } else {
+                ULONG_PTR pv = 0;
+                if (!a.pull_va(&pv)) return false;
+                a.cache.push_back(pv); prec = (int)pv;
+            }
         }
-        v = first ? a.get_insert(n) : a.pull_va();
+        if (first) {
+            if (!a.get_insert(n, &v)) return false;
+        } else {
+            if (!a.pull_va(&v)) return false;
+        }
         v64 = v;
         if ((len == "ll" || is_float) && sizeof(ULONG_PTR) == 4) {
-            ULONG_PTR hi = first ? a.get_insert(n + 1) : a.pull_va();
+            ULONG_PTR hi = 0;
+            if (first) {
+                if (!a.get_insert(n + 1, &hi)) return false;
+            } else {
+                if (!a.pull_va(&hi)) return false;
+            }
             v64 = (unsigned long long)hi << 32 | v;
         }
     }
@@ -456,6 +528,22 @@ bool format_insert(const char16_t *&p, unsigned n, args_t &a, unsigned *last, bo
         if (len == "h") wide = false;
         std::u16string s;
         if (!v) s = u"(null)";
+        else if (a.safe_probe) {
+            if (wide) {
+                size_t slen = 0;
+                if (!tt_safe_cwcsnlen((const WCHAR *)v, 0x3FFFFFFF, &slen)) { a.faulted = true; return false; }
+                s.resize(slen);
+                if (slen && !tt_peek_copy(s.data(), (const void *)v, slen * sizeof(WCHAR))) { a.faulted = true; return false; }
+            } else {
+                size_t slen = 0;
+                if (!tt_safe_cstrnlen((const char *)v, 0x3FFFFFFF, &slen)) { a.faulted = true; return false; }
+                std::string nb(slen, '\0');
+                if (slen && !tt_peek_copy(nb.data(), (const void *)v, slen)) { a.faulted = true; return false; }
+                WCHAR *w = tt_acp2w(nb.c_str(), (int)slen);
+                for (WCHAR *t = w; t && *t; t++) s.push_back(*t);
+                free(w);
+            }
+        }
         else if (wide) for (const char16_t *w = (const char16_t *)v; *w; w++) s.push_back(*w);
         else { WCHAR *w = tt_acp2w((const char *)v, -1); for (WCHAR *t = w; t && *t; t++) s.push_back(*t); free(w); }   /* the ANSI code page */
         put_str(o, s, left, width, have_p ? prec : -1);
@@ -620,7 +708,11 @@ bool format(const std::u16string &msg, DWORD flags, args_t *a, bool narrow, std:
             while (*p >= u'0' && *p <= u'9') p++;   /* Win11: "%100" is insert 10 with no trailing "0" printed */
             if (!a) { *res = em.done(); *err = ERROR_INVALID_PARAMETER; return false; }
             std::u16string ins;
-            if (!format_insert(p, n, *a, &last, narrow, &ins)) { *res = em.done(); *err = ERROR_INVALID_PARAMETER; return false; }
+            if (!format_insert(p, n, *a, &last, narrow, &ins)) {
+                *res = em.done();
+                *err = a->faulted ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
+                return false;
+            }
             em.insert(ins);
             if (stop_limit && em.out.size() + em.line.size() >= stop_limit) {
                 if (overflow_from_insert) *overflow_from_insert = true;
@@ -852,7 +944,7 @@ static WINAPI NTSTATUS tt_RtlFormatMessageEx(LPCWSTR src, ULONG max_width, BOOLE
     if (!tt_safe_cwcsnlen(src, 0x3FFFFFFF, &slen)) return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
     std::u16string msg((const char16_t *)src, slen);
     DWORD fm_flags = (ignore_inserts ? 0x200u : 0u) | (is_array ? 0x2000u : 0u);
-    args_t a = { nullptr, nullptr, {}, is_array != 0 };
+    args_t a = { nullptr, nullptr, {}, is_array != 0, true, false };
     args_t *ap = nullptr;
     if (args) {
         if (is_array) {
@@ -871,6 +963,7 @@ static WINAPI NTSTATUS tt_RtlFormatMessageEx(LPCWSTR src, ULONG max_width, BOOLE
     size_t stop_limit = cap_w ? cap_w : 1;
     bool overflow = false, from_insert = false;
     if (!format(msg, fm_flags, ap, ansi != 0, &res, &err, true, max_width, stop_limit, &from_insert)) {
+        if (err == ERROR_NOACCESS) return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
         if (err == ERROR_INSUFFICIENT_BUFFER) {
             overflow = true;
         } else {

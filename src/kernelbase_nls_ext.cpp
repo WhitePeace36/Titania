@@ -2866,6 +2866,7 @@ struct IoRingObj {
     std::vector<IORING_BUFFER_INFO_W> reg_bufs;
     std::deque<IoRingSqe> sq;
     std::deque<IORING_CQE_W> cq;
+    size_t cq_reserved = 0;
     void add_ref() { refs.fetch_add(1, std::memory_order_relaxed); }
     void release() { if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this; }
     ~IoRingObj() { pthread_mutex_destroy(&mu); }
@@ -2979,6 +2980,11 @@ static WINAPI HRESULT_W705 tt_SetIoRingCompletionEvent(HANDLE h, HANDLE hEvent)
 {
     auto o = ioring_get(h);
     if (!o) return (HRESULT_W705)0x80070006;
+    if (hEvent) {
+        tt_object *ev_obj = tt_handle_get(hEvent, TT_OBJ_EVENT);
+        if (!ev_obj) return (HRESULT_W705)0x80070006; /* E_HANDLE */
+        tt_object_release(ev_obj);
+    }
     pthread_mutex_lock(&o->mu);
     o->comp_event = hEvent;
     pthread_mutex_unlock(&o->mu);
@@ -3090,8 +3096,27 @@ static WINAPI HRESULT_W705 tt_SubmitIoRing(HANDLE h, UINT32 waitOps, UINT32 msTi
 
     std::deque<IoRingSqe> batch;
     HANDLE ev = nullptr;
+    size_t reserved = 0;
     pthread_mutex_lock(&o->mu);
-    batch.swap(o->sq);
+    if (!o->sq.empty()) {
+        size_t used = o->cq.size() + o->cq_reserved;
+        size_t room = used < o->cq_cap ? (o->cq_cap - used) : 0;
+        if (room == 0) {
+            pthread_mutex_unlock(&o->mu);
+            return (HRESULT_W705)0x80460002; /* IORING_E_SUBMISSION_QUEUE_FULL */
+        }
+        size_t take = std::min<size_t>(o->sq.size(), room);
+        if (take == o->sq.size()) {
+            batch.swap(o->sq);
+        } else {
+            for (size_t i = 0; i < take; i++) {
+                batch.push_back(std::move(o->sq.front()));
+                o->sq.pop_front();
+            }
+        }
+        o->cq_reserved += take;
+        reserved = take;
+    }
     ev = o->comp_event;
     pthread_mutex_unlock(&o->mu);
 
@@ -3188,7 +3213,11 @@ static WINAPI HRESULT_W705 tt_SubmitIoRing(HANDLE h, UINT32 waitOps, UINT32 msTi
     }
 
     pthread_mutex_lock(&o->mu);
-    for (const auto &c : done) o->cq.push_back(c);
+    if (o->cq_reserved >= reserved) o->cq_reserved -= reserved;
+    else o->cq_reserved = 0;
+    for (const auto &c : done) {
+        if (o->cq.size() < o->cq_cap) o->cq.push_back(c);
+    }
     pthread_mutex_unlock(&o->mu);
     if (!done.empty() && ev && pSE) pSE(ev);
     if (submitted) *submitted = count;

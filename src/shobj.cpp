@@ -25,6 +25,7 @@
 #include "security_internal.h"
 #include "util/sa_copy.h"
 #include "util/flock_ns.h"
+#include "util/guest_copy.h"
 #include "util/named_object.h"
 #include "util/random.h"
 #include "util/run_dir.h"
@@ -1202,9 +1203,19 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
         if (!ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
         bd = bd_snap.data();
     }
-    if (!alias_optional && (!alias || !*alias)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    std::vector<WCHAR> alias_buf;
+    if (alias) {
+        size_t alen = 0;
+        if (!tt_safe_cwcsnlen(alias, 0x8000, &alen)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
+        alias_buf.resize(alen + 1, 0);
+        if (alen && !tt_peek_copy(alias_buf.data(), alias, alen * sizeof(WCHAR))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return NULL;
+        }
+    }
+    if (!alias_optional && (alias_buf.empty() || !alias_buf[0])) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     static const WCHAR no_alias[1] = { 0 };   /* ntdll's namespaces are reached through RootDirectory */
-    tt::U8 a(alias ? alias : no_alias);
+    tt::U8 a(alias_buf.empty() ? no_alias : alias_buf.data());
     if (strchr(a.c_str(), '\\')) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* (ntdll: STATUS_OBJECT_NAME_INVALID) */
     std::string key = bd_key((const bd_head *)bd), path = ns_dir() + "/n." + key;
     bool fresh; DWORD err = 0;
@@ -1346,12 +1357,19 @@ char *tt_pns_prefix(tt_object *o)
 static WINAPI HANDLE tt_CreateBoundaryDescriptorW(LPCWSTR name, ULONG flags)
 {
     if (!name || (flags & ~1u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    size_t len = 0;
+    if (!tt_safe_cwcsnlen(name, 0x8000, &len)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
+    if (len > 0x7FFF) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    std::vector<WCHAR> name_copy(len);
+    if (len && !tt_peek_copy(name_copy.data(), name, len * sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return NULL;
+    }
     void *bd = malloc(sizeof(bd_head));
     if (!bd) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     *(bd_head *)bd = { BD_MAGIC, 0, (uint32_t)sizeof(bd_head), flags };
     { tt::ScopedLock l(g_bd_lock); g_bds.insert((uintptr_t)bd); }
-    size_t len = 0; while (name[len]) len++;
-    if (len > 0x7FFF || !bd_add(&bd, BD_NAME, name, (uint32_t)(len * sizeof(WCHAR)))) {
+    if (!bd_add(&bd, BD_NAME, name_copy.data(), (uint32_t)(len * sizeof(WCHAR)))) {
         { tt::ScopedLock l(g_bd_lock); g_bds.erase((uintptr_t)bd); }
         free(bd);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -1361,8 +1379,15 @@ static WINAPI HANDLE tt_CreateBoundaryDescriptorW(LPCWSTR name, ULONG flags)
 }
 static WINAPI HANDLE tt_CreateBoundaryDescriptorA(LPCSTR name, ULONG flags)
 {
-    WCHAR *w = name ? tt_acp2w(name, -1) : NULL;
-    HANDLE h = tt_CreateBoundaryDescriptorW(name ? w : NULL, flags);
+    if (!name) return tt_CreateBoundaryDescriptorW(NULL, flags);
+    size_t len = 0;
+    if (!tt_safe_cstrnlen(name, 0x8000, &len)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
+    if (len > 0x7FFF) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    std::string copy(len, '\0');
+    if (len && !tt_peek_copy(copy.data(), name, len)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
+    WCHAR *w = tt_acp2w(copy.c_str(), (int)len);
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = tt_CreateBoundaryDescriptorW(w, flags);
     free(w);
     return h;
 }

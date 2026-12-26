@@ -577,9 +577,15 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
     case VT_CLSID_: {
         if (!tt_probe_read_range(d, sizeof(GUID), &pst)) { pvar->vt = VT_EMPTY_; return FALSE; }
         auto *g = static_cast<GUID *>(pma_alloc(pma, sizeof(GUID)));
-        if (!g) { pvar->vt = VT_EMPTY_; return FALSE; }
-        memcpy(g, d, sizeof(GUID));
-        pvar->puuid = g;
+        USHORT empty_vt = VT_EMPTY_;
+        GUID tmp = {};
+        if (!g || !tt_mem_writable(g, sizeof(GUID)) ||
+            !tt_peek_copy(&tmp, d, sizeof(GUID)) ||
+            !tt_poke_copy(g, &tmp, sizeof(GUID)) ||
+            !tt_poke_copy(&pvar->puuid, &g, sizeof(g))) {
+            (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
+            return FALSE;
+        }
         return TRUE;
     }
     case VT_LPSTR_: {
@@ -590,11 +596,28 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
             pvar->vt = VT_EMPTY_;
             return FALSE;
         }
-        auto *s = static_cast<char *>(pma_alloc(pma, n ? n : 1));
-        if (!s) { pvar->vt = VT_EMPTY_; return FALSE; }
-        if (n) memcpy(s, d + 4, n);
-        s[n ? n - 1 : 0] = '\0';
-        pvar->pszVal = s;
+        ULONG alloc_sz = n ? n : 1u;
+        auto *s = static_cast<char *>(pma_alloc(pma, alloc_sz));
+        USHORT empty_vt = VT_EMPTY_;
+        if (!s || !tt_mem_writable(s, alloc_sz)) {
+            (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
+            return FALSE;
+        }
+        BYTE tmp[4096];
+        for (DWORD off = 0; off < n; ) {
+            DWORD ch = std::min<DWORD>((DWORD)sizeof(tmp), n - off);
+            if (!tt_peek_copy(tmp, d + 4 + off, ch) || !tt_poke_copy(s + off, tmp, ch)) {
+                (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
+                return FALSE;
+            }
+            off += ch;
+        }
+        char nul = '\0';
+        if (!tt_poke_copy(s + (n ? n - 1 : 0), &nul, sizeof(nul)) ||
+            !tt_poke_copy(&pvar->pszVal, &s, sizeof(s))) {
+            (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
+            return FALSE;
+        }
         return TRUE;
     }
     case VT_LPWSTR_: {
@@ -605,11 +628,29 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
             pvar->vt = VT_EMPTY_;
             return FALSE;
         }
-        auto *s = static_cast<WCHAR *>(pma_alloc(pma, (n ? n : 1) * (ULONG)sizeof(WCHAR)));
-        if (!s) { pvar->vt = VT_EMPTY_; return FALSE; }
-        if (n) memcpy(s, d + 4, (size_t)n * sizeof(WCHAR));
-        s[n ? n - 1 : 0] = 0;
-        pvar->pwszVal = s;
+        ULONG alloc_bytes = (n ? n : 1u) * (ULONG)sizeof(WCHAR);
+        auto *s = static_cast<WCHAR *>(pma_alloc(pma, alloc_bytes));
+        USHORT empty_vt = VT_EMPTY_;
+        if (!s || !tt_mem_writable(s, alloc_bytes)) {
+            (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
+            return FALSE;
+        }
+        size_t total_b = (size_t)n * sizeof(WCHAR);
+        BYTE tmp[4096];
+        for (size_t off = 0; off < total_b; ) {
+            size_t ch = std::min<size_t>(sizeof(tmp), total_b - off);
+            if (!tt_peek_copy(tmp, d + 4 + off, ch) || !tt_poke_copy((BYTE *)s + off, tmp, ch)) {
+                (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
+                return FALSE;
+            }
+            off += ch;
+        }
+        WCHAR nul = 0;
+        if (!tt_poke_copy(s + (n ? n - 1 : 0), &nul, sizeof(nul)) ||
+            !tt_poke_copy(&pvar->pwszVal, &s, sizeof(s))) {
+            (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
+            return FALSE;
+        }
         return TRUE;
     }
     case VT_BLOB_: {
@@ -621,10 +662,25 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
             return FALSE;
         }
         BYTE *b = n ? static_cast<BYTE *>(pma_alloc(pma, n)) : nullptr;
-        if (n && !b) { pvar->vt = VT_EMPTY_; return FALSE; }
-        if (n) memcpy(b, d + 4, n);
-        pvar->blob.cb = n;
-        pvar->blob.p = b;
+        USHORT empty_vt = VT_EMPTY_;
+        if (n && (!b || !tt_mem_writable(b, n))) {
+            (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
+            return FALSE;
+        }
+        BYTE tmp[4096];
+        for (DWORD off = 0; off < n; ) {
+            DWORD ch = std::min<DWORD>((DWORD)sizeof(tmp), n - off);
+            if (!tt_peek_copy(tmp, d + 4 + off, ch) || !tt_poke_copy(b + off, tmp, ch)) {
+                (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
+                return FALSE;
+            }
+            off += ch;
+        }
+        if (!tt_poke_copy(&pvar->blob.cb, &n, sizeof(n)) ||
+            !tt_poke_copy(&pvar->blob.p, &b, sizeof(b))) {
+            (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
+            return FALSE;
+        }
         return TRUE;
     }
     case VT_BSTR_: {

@@ -15137,3 +15137,23 @@ src/usrmarshal.cpp                   ^test_h15n_b_1440\b
 src/opcservices.cpp                  ^test_h15n_b_1440\b
 src/ndr_ext.cpp                      ^test_h15n_b_1440\b
 tests/test_h15n_b_1440.c             ^test_h15n_b_1440\b
+# test_h15o_b_1440: Hunt-15 P6B Satellites Fix Worker B (20 findings across 18 files)
+src/stdctrls.cpp                     ^test_h15o_b_1440\b
+src/p4_satellites.cpp                ^test_h15o_b_1440\b
+src/session.cpp                      ^test_h15o_b_1440\b
+src/shobj.cpp                        ^test_h15o_b_1440\b
+src/httpapi.cpp                      ^test_h15o_b_1440\b
+src/hhctrl.cpp                       ^test_h15o_b_1440\b
+src/avrt.cpp                         ^test_h15o_b_1440\b
+src/qmgr.cpp                         ^test_h15o_b_1440\b
+src/p4_doc_satellites.cpp            ^test_h15o_b_1440\b
+src/p2_security_ext.cpp              ^test_h15o_b_1440\b
+src/amd_adl.cpp                      ^test_h15o_b_1440\b
+src/ntdll_propset.cpp                ^test_h15o_b_1440\b
+src/formatmsg.cpp                    ^test_h15o_b_1440\b
+src/ndr.cpp                          ^test_h15o_b_1440\b
+src/directml.cpp                     ^test_h15o_b_1440\b
+src/ntdll_rtl_str_ext.cpp            ^test_h15o_b_1440\b
+src/kernelbase_nls_ext.cpp           ^test_h15o_b_1440\b
+src/rtl_ext.cpp                      ^test_h15o_b_1440\b
+tests/test_h15o_b_1440.c             ^test_h15o_b_1440\b

@@ -220,11 +220,10 @@ static inline const GUID *sat_probe_qi(const GUID &riid, void **ppv, HRESULT *er
 static inline bool sat_stream_vtable_ok(const void *pStm, size_t slot)
 {
     void *vptr = nullptr, *fn = nullptr;
-    uint8_t b = 0;
     if (!pStm || !tt_peek_ptr(pStm, &vptr) || !vptr) return false;
     size_t need = (slot < 4 ? 5 : slot + 1) * sizeof(void *);
     if (!tt_mem_readable(vptr, need)) return false;
-    return tt_peek_ptr((const char *)vptr + slot * sizeof(void *), &fn) && fn && tt_peek_u8(fn, &b);
+    return tt_peek_ptr((const char *)vptr + slot * sizeof(void *), &fn) && fn && tt_code_callable(fn);
 }
 
 static inline bool sat_unk_vtable_ok(const void *pUnk)
@@ -234,8 +233,7 @@ static inline bool sat_unk_vtable_ok(const void *pUnk)
     if (!tt_mem_readable(vptr, 3 * sizeof(void *))) return false;
     for (size_t slot = 0; slot < 3; ++slot) {
         void *fn = nullptr;
-        uint8_t b = 0;
-        if (!tt_peek_ptr((const char *)vptr + slot * sizeof(void *), &fn) || !fn || !tt_peek_u8(fn, &b))
+        if (!tt_peek_ptr((const char *)vptr + slot * sizeof(void *), &fn) || !fn || !tt_code_callable(fn))
             return false;
     }
     return true;
@@ -257,10 +255,49 @@ static inline bool sat_com_slots_callable(const void *obj, std::initializer_list
     return true;
 }
 
+struct SatFallibleBuf {
+    uint8_t *p_ = nullptr;
+    size_t n_ = 0, cap_ = 0;
+    SatFallibleBuf() = default;
+    SatFallibleBuf(SatFallibleBuf &&o) noexcept : p_(o.p_), n_(o.n_), cap_(o.cap_) { o.p_ = nullptr; o.n_ = o.cap_ = 0; }
+    SatFallibleBuf &operator=(SatFallibleBuf &&o) noexcept {
+        if (this != &o) { free(p_); p_ = o.p_; n_ = o.n_; cap_ = o.cap_; o.p_ = nullptr; o.n_ = o.cap_ = 0; }
+        return *this;
+    }
+    SatFallibleBuf(const SatFallibleBuf &) = delete;
+    SatFallibleBuf &operator=(const SatFallibleBuf &) = delete;
+    ~SatFallibleBuf() { free(p_); }
+    uint8_t *data() { return p_; }
+    const uint8_t *data() const { return p_; }
+    size_t size() const { return n_; }
+    bool empty() const { return n_ == 0; }
+    bool resize(size_t sz) {
+        if (sz > cap_) {
+            size_t nc = sz;
+            if (cap_ && nc < cap_ + cap_ / 2) nc = cap_ + cap_ / 2;
+            uint8_t *q = (uint8_t *)realloc(p_, nc);
+            if (!q && nc > sz) q = (uint8_t *)realloc(p_, nc = sz);
+            if (!q) return false;
+            p_ = q; cap_ = nc;
+        }
+        if (sz > n_) memset(p_ + n_, 0, sz - n_);
+        n_ = sz;
+        return true;
+    }
+    bool copy_bytes(const void *src, size_t len) {
+        if (!resize(len)) return false;
+        if (len && src) memcpy(p_, src, len);
+        return true;
+    }
+    bool copy_from(const SatFallibleBuf &o) {
+        return copy_bytes(o.p_, o.n_);
+    }
+};
+
 struct VirtualStreamImpl final : IStream_sat {
     std::atomic<ULONG> ref_{1};
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<uint8_t> buf_;
+    SatFallibleBuf buf_;
     size_t pos_ = 0;
     bool body_ = false;   /* the data of a body: whether that has a Clone on Windows is not recorded, so it keeps the one it had */
 
@@ -310,7 +347,10 @@ struct VirtualStreamImpl final : IStream_sat {
             return (HRESULT)0x80030070; /* STG_E_MEDIUMFULL */
         }
         size_t old_sz = buf_.size();
-        if (end_pos > old_sz) buf_.resize(end_pos);
+        if (end_pos > old_sz && !buf_.resize(end_pos)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         if (cb && !tt_peek_copy(buf_.data() + pos_, pv, cb)) {
             buf_.resize(old_sz);
             pthread_mutex_unlock(&mu_);
@@ -340,9 +380,9 @@ struct VirtualStreamImpl final : IStream_sat {
     HRESULT WINAPI SetSize(ULONGLONG sz) override {
         if (sz > MAX_SAT_STREAM_BYTES) return (HRESULT)0x80030070; /* STG_E_MEDIUMFULL */
         pthread_mutex_lock(&mu_);
-        buf_.resize((size_t)sz);
+        bool ok = buf_.resize((size_t)sz);
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return ok ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI CopyTo(IStream_sat *pstm, ULONGLONG cb, ULONGLONG *pcbR, ULONGLONG *pcbW) override {
         if (pcbR && !tt_mem_writable(pcbR, sizeof(ULONGLONG))) return E_POINTER;
@@ -371,9 +411,11 @@ struct VirtualStreamImpl final : IStream_sat {
             tw += w;
             if (FAILED(hr) || w < r) break;
         }
-        if (pcbR) *pcbR = tr;
-        if (pcbW) *pcbW = tw;
-        return FAILED(hr) ? hr : S_OK;
+        bool out_ok = true;
+        if (pcbR && !tt_poke_copy(pcbR, &tr, sizeof(tr))) out_ok = false;
+        if (pcbW && !tt_poke_copy(pcbW, &tw, sizeof(tw))) out_ok = false;
+        if (FAILED(hr)) return hr;
+        return out_ok ? S_OK : E_POINTER;
     }
     HRESULT WINAPI Commit(DWORD) override { return S_OK; }
     HRESULT WINAPI Revert() override { return S_OK; }
@@ -395,10 +437,11 @@ struct VirtualStreamImpl final : IStream_sat {
         VirtualStreamImpl *c = new (std::nothrow) VirtualStreamImpl();
         if (!c) { *ppstm = nullptr; return E_OUTOFMEMORY; }
         pthread_mutex_lock(&mu_);
-        c->buf_ = buf_;
+        bool ok = c->buf_.copy_from(buf_);
         c->pos_ = pos_;
         c->body_ = true;
         pthread_mutex_unlock(&mu_);
+        if (!ok) { delete c; *ppstm = nullptr; return E_OUTOFMEMORY; }
         *ppstm = c;
         return S_OK;
     }
@@ -914,7 +957,7 @@ struct MimeSubStreamImpl final : IStream_sat {
         if (got > want) got = want;
         if (SUCCEEDED(hr)) {
             pthread_mutex_lock(&mu_); pos_ = cur + got; pthread_mutex_unlock(&mu_);
-            if (pcbRead) *pcbRead = got;
+            if (pcbRead && !tt_poke_copy(pcbRead, &got, sizeof(got))) return E_POINTER;
         }
         return hr;
     }
@@ -951,18 +994,27 @@ struct MimeSubStreamImpl final : IStream_sat {
             ULONG chunk = (ULONG)std::min<ULONGLONG>(sizeof(buf), cb - total_r);
             ULONG got = 0;
             HRESULT hr = Read(buf, chunk, &got);
-            if (FAILED(hr)) { if (pcbRead) *pcbRead = total_r; if (pcbWritten) *pcbWritten = total_w; return hr; }
+            if (FAILED(hr)) {
+                if (pcbRead) (void)tt_poke_copy(pcbRead, &total_r, sizeof(total_r));
+                if (pcbWritten) (void)tt_poke_copy(pcbWritten, &total_w, sizeof(total_w));
+                return hr;
+            }
             if (got == 0) break;
             total_r += got;
             ULONG wr = 0;
             { tt::AppCall app; hr = pstm->Write(buf, got, &wr); }
             total_w += wr;
-            if (FAILED(hr)) { if (pcbRead) *pcbRead = total_r; if (pcbWritten) *pcbWritten = total_w; return hr; }
+            if (FAILED(hr)) {
+                if (pcbRead) (void)tt_poke_copy(pcbRead, &total_r, sizeof(total_r));
+                if (pcbWritten) (void)tt_poke_copy(pcbWritten, &total_w, sizeof(total_w));
+                return hr;
+            }
             if (wr < got) break;
         }
-        if (pcbRead) *pcbRead = total_r;
-        if (pcbWritten) *pcbWritten = total_w;
-        return S_OK;
+        bool out_ok = true;
+        if (pcbRead && !tt_poke_copy(pcbRead, &total_r, sizeof(total_r))) out_ok = false;
+        if (pcbWritten && !tt_poke_copy(pcbWritten, &total_w, sizeof(total_w))) out_ok = false;
+        return out_ok ? S_OK : E_POINTER;
     }
     HRESULT WINAPI Commit(DWORD) override { return S_OK; }
     HRESULT WINAPI Revert() override { return S_OK; }
@@ -2296,7 +2348,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         }
         auto *vs = new (std::nothrow) VirtualStreamImpl();
         if (!vs) return E_OUTOFMEMORY;
-        vs->buf_ = std::move(out);
+        if (!vs->buf_.copy_bytes(out.data(), out.size())) { vs->Release(); return E_OUTOFMEMORY; }
         vs->body_ = true;
         *pp = vs;
         return S_OK;
@@ -2884,11 +2936,16 @@ struct MimeEnumMessagePartsImpl final : IMimeEnumMessageParts_sat {
             }
             out.push_back(u);
         }
+        ULONG fetched = (ULONG)out.size();
+        if (pcFetched && !tt_poke_copy(pcFetched, &fetched, sizeof(fetched))) return E_INVALIDARG;
+        if (!out.empty() && !tt_poke_copy(prgpMessage, out.data(), out.size() * sizeof(tt::IUnknown *))) {
+            ULONG z = 0;
+            if (pcFetched) (void)tt_poke_copy(pcFetched, &z, sizeof(z));
+            return E_INVALIDARG;
+        }
         for (size_t i = 0; i < out.size(); i++) {
             if (out[i]) refs.give(out[i]);
-            prgpMessage[i] = out[i];
         }
-        if (pcFetched) *pcFetched = (ULONG)out.size();
         return out.size() == cParts ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG cParts) override {
@@ -2920,7 +2977,11 @@ struct MimeEnumMessagePartsImpl final : IMimeEnumMessageParts_sat {
         if (!c) return E_OUTOFMEMORY;
         for (auto *p : snap) if (p) refs.give(p);
         c->idx_ = cur;
-        *ppEnum = c;
+        IMimeEnumMessageParts_sat *out_e = c;
+        if (!tt_poke_copy(ppEnum, &out_e, sizeof(out_e))) {
+            c->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI Count(ULONG *pcParts) override {
@@ -2970,7 +3031,10 @@ struct MimeMessagePartsImpl final : IMimeMessageParts_sat {
         tt::CallRefs refs;
         AddRef(); refs.hold(this);
         if (!tt::com_addref_safe(first)) return E_FAIL;
-        *ppMessage = first;
+        refs.hold(first, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+        void *out_p = first;
+        if (!tt_poke_copy(ppMessage, &out_p, sizeof(out_p))) return E_INVALIDARG;
+        refs.give(first);
         return S_OK;
     }
     HRESULT WINAPI AddPart(void *pPart) override {
@@ -3683,7 +3747,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
             if (!ok) return (HRESULT)0x80070002u; /* ERROR_FILE_NOT_FOUND */
             owned = new (std::nothrow) VirtualStreamImpl();
             if (!owned) return E_OUTOFMEMORY;
-            owned->buf_ = std::move(bytes);
+            if (!owned->buf_.copy_bytes(bytes.data(), bytes.size())) { owned->Release(); return E_OUTOFMEMORY; }
             use_stm = owned;
         }
         HANDLE bh = nullptr;
@@ -4665,7 +4729,7 @@ static std::string pstore_key_str(DWORD key, const GUID *t, const GUID *st, LPCW
 static constexpr size_t MAX_PSTORE_ITEM_BYTES = 16u * 1024u * 1024u;
 
 static pthread_mutex_t g_pstore_mu = PTHREAD_MUTEX_INITIALIZER;
-static std::map<std::string, std::vector<uint8_t>> g_pstore_items;
+static std::map<std::string, SatFallibleBuf> g_pstore_items;
 
 struct PStoreImpl final : IPStore_sat {
     std::atomic<ULONG> ref_{1};
@@ -4753,8 +4817,10 @@ struct PStoreImpl final : IPStore_sat {
         pthread_mutex_lock(&g_pstore_mu);
         auto it = g_pstore_items.find(k);
         if (it == g_pstore_items.end()) { pthread_mutex_unlock(&g_pstore_mu); return (HRESULT)0x800C0008; }
-        std::vector<uint8_t> data = it->second;
+        SatFallibleBuf data;
+        bool copy_ok = data.copy_from(it->second);
         pthread_mutex_unlock(&g_pstore_mu);
+        if (!copy_ok) return E_OUTOFMEMORY;
         BYTE *out = (BYTE *)tt_CoTaskMemAlloc(data.size() ? data.size() : 1);
         if (!out) return E_OUTOFMEMORY;
         if (!data.empty()) memcpy(out, data.data(), data.size());
@@ -4768,8 +4834,9 @@ struct PStoreImpl final : IPStore_sat {
         if (cb > MAX_PSTORE_ITEM_BYTES || (cb && (!pb || !tt_mem_readable(pb, cb))))
             return E_INVALIDARG;
         std::string k = pstore_key_str(key, t, st, name);
-        std::vector<uint8_t> val(cb);
-        if (cb) memcpy(val.data(), pb, cb);
+        SatFallibleBuf val;
+        if (!val.resize(cb)) return E_OUTOFMEMORY;
+        if (cb && !tt_peek_copy(val.data(), pb, cb)) return E_INVALIDARG;
         pthread_mutex_lock(&g_pstore_mu);
         g_pstore_items[k] = std::move(val);
         pthread_mutex_unlock(&g_pstore_mu);

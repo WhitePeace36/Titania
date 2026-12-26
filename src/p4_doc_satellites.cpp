@@ -10,8 +10,10 @@
 #include "util/ascii.h"
 #include "util/base64.h"
 #include "util/fnv1a.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include <stdint.h>
 #include <string.h>
 #include <algorithm>
@@ -651,12 +653,11 @@ static std::u16string drm_serialize_issuance_xml(const DrmIssuanceObj &il, bool 
 }
 
 /* Deterministic reversible XOR keystream (splitmix64 over key_seed + byte offset) for DRMEncrypt/DRMDecrypt. */
-static void drm_xor_cipher(uint64_t key_seed, UINT pos, const BYTE *in, BYTE *out, UINT len)
+static void drm_xor_cipher(uint64_t key_seed, uint64_t pos, const BYTE *in, BYTE *out, UINT len)
 {
-    uint64_t block = (uint64_t)pos;
     UINT i = 0;
     while (i < len) {
-        uint64_t z = key_seed ^ ((block + i / 8u) * 0x9E3779B97F4A7C15ull);
+        uint64_t z = key_seed ^ ((pos + i / 8u) * 0x9E3779B97F4A7C15ull);
         z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
         z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
         z = z ^ (z >> 31);
@@ -1479,11 +1480,31 @@ static HRESULT drm_run_crypto(DRMHANDLE_ hCryptoProvider, UINT iPosition, UINT c
     }
     if (cNumInBytes > 0 && !tt_mem_writable(pbOutData, cNumInBytes)) return E_INVALIDARG;
     if (cNumInBytes > 0) {
-        std::vector<BYTE> in_buf(cNumInBytes);
-        std::vector<BYTE> out_buf(cNumInBytes);
-        memcpy(in_buf.data(), pbInData, cNumInBytes);
-        drm_xor_cipher(cr->key_seed, iPosition, in_buf.data(), out_buf.data(), cNumInBytes);
-        memcpy(pbOutData, out_buf.data(), cNumInBytes);
+        constexpr UINT kChunk = 4096u; /* multiple of 8 for exact splitmix64 block alignment */
+        BYTE in_chunk[kChunk];
+        BYTE out_chunk[kChunk];
+        uintptr_t in_a = (uintptr_t)pbInData, out_a = (uintptr_t)pbOutData;
+        bool rev = out_a > in_a && out_a < in_a + cNumInBytes;
+        if (!rev) {
+            for (UINT off = 0; off < cNumInBytes; ) {
+                UINT n = std::min<UINT>(kChunk, cNumInBytes - off);
+                if (!tt_peek_copy(in_chunk, pbInData + off, n)) return E_INVALIDARG;
+                drm_xor_cipher(cr->key_seed, (uint64_t)iPosition + (uint64_t)(off / 8u), in_chunk, out_chunk, n);
+                if (!tt_poke_copy(pbOutData + off, out_chunk, n)) return E_INVALIDARG;
+                off += n;
+            }
+        } else {
+            UINT off = (cNumInBytes / kChunk) * kChunk;
+            if (off == cNumInBytes) off -= kChunk;
+            for (;;) {
+                UINT n = std::min<UINT>(kChunk, cNumInBytes - off);
+                if (!tt_peek_copy(in_chunk, pbInData + off, n)) return E_INVALIDARG;
+                drm_xor_cipher(cr->key_seed, (uint64_t)iPosition + (uint64_t)(off / 8u), in_chunk, out_chunk, n);
+                if (!tt_poke_copy(pbOutData + off, out_chunk, n)) return E_INVALIDARG;
+                if (off == 0) break;
+                off -= kChunk;
+            }
+        }
     }
     memcpy(pcNumOutBytes, &cNumInBytes, sizeof(cNumInBytes));
     return S_OK;
@@ -2792,16 +2813,85 @@ static WINAPI HRESULT tt_DRMEncode(WCHAR *wszAlgID, UINT uDataLen, BYTE *pbDecod
                                    UINT *puEncodedStringLen, WCHAR *wszEncodedString)
 {
     std::u16string alg;
-    if (!tt_read_guest_wstr(wszAlgID, alg, 128, false) || alg.empty() || !puEncodedStringLen)
+    if (!tt_read_guest_wstr(wszAlgID, alg, 128, false) || alg.empty() ||
+        !puEncodedStringLen || !tt_mem_writable(puEncodedStringLen, sizeof(UINT)))
         return E_INVALIDARG;
     if (!tt_u16_ieq(alg, u"base64")) return E_DRM_INVALID_ALGORITHM_TYPE_;
     if (uDataLen > 16u * 1024u * 1024u) return E_INVALIDARG;
     if (uDataLen > 0 && (!pbDecodedData || !tt_mem_readable(pbDecodedData, uDataLen)))
         return E_INVALIDARG;
-    std::vector<uint8_t> in_buf(uDataLen);
-    if (uDataLen > 0) memcpy(in_buf.data(), pbDecodedData, uDataLen);
-    std::u16string enc = tt_base64_encode_u16(in_buf.data(), in_buf.size());
-    return drm_write_wstr(enc, puEncodedStringLen, wszEncodedString);
+    const UINT enc_chars = uDataLen ? (((uDataLen + 2u) / 3u) * 4u) : 0u;
+    const UINT need = enc_chars + 1u;
+    UINT cap = 0;
+    memcpy(&cap, puEncodedStringLen, sizeof(cap));
+    if (!wszEncodedString) {
+        memcpy(puEncodedStringLen, &need, sizeof(need));
+        return S_OK;
+    }
+    size_t out_bytes = 0;
+    if (!tt::checked_mul((size_t)cap, sizeof(WCHAR), &out_bytes) ||
+        (cap > 0 && !tt_mem_writable(wszEncodedString, out_bytes)))
+        return E_INVALIDARG;
+    if (cap < need) {
+        memcpy(puEncodedStringLen, &need, sizeof(need));
+        return E_DRM_INSUFFICIENT_BUFFER_;
+    }
+    /* Stream base64 in 3 KiB chunks (multiple of 3 -> 4 KiB WCHARs); only snapshot if in/out overlap. */
+    tt::TryBuf overlap_snap;
+    const BYTE *src_ptr = pbDecodedData;
+    bool from_guest = true;
+    if (uDataLen > 0) {
+        uintptr_t in_s = (uintptr_t)pbDecodedData, in_e = in_s + uDataLen;
+        uintptr_t out_s = (uintptr_t)wszEncodedString, out_e = out_s + (size_t)need * sizeof(WCHAR);
+        if (in_s < out_e && out_s < in_e) {
+            BYTE tmp[4096];
+            for (UINT off = 0; off < uDataLen; ) {
+                UINT n = std::min<UINT>((UINT)sizeof(tmp), uDataLen - off);
+                if (!tt_peek_copy(tmp, pbDecodedData + off, n)) return E_INVALIDARG;
+                if (!overlap_snap.append(tmp, n)) return E_OUTOFMEMORY;
+                off += n;
+            }
+            src_ptr = reinterpret_cast<const BYTE *>(overlap_snap.data());
+            from_guest = false;
+        }
+    }
+    constexpr UINT kInChunk = 3072u; /* 1024 * 3 bytes -> 4096 WCHARs */
+    BYTE in_chunk[kInChunk];
+    WCHAR out_chunk[4096];
+    UINT out_pos = 0;
+    for (UINT off = 0; off < uDataLen; ) {
+        UINT n = std::min<UINT>(kInChunk, uDataLen - off);
+        const BYTE *p = src_ptr + off;
+        if (from_guest) {
+            if (!tt_peek_copy(in_chunk, p, n)) return E_INVALIDARG;
+            p = in_chunk;
+        }
+        UINT o = 0, i = 0;
+        while (i + 3u <= n) {
+            uint32_t v = ((uint32_t)p[i] << 16) | ((uint32_t)p[i + 1] << 8) | (uint32_t)p[i + 2];
+            out_chunk[o++] = (WCHAR)TT_BASE64_TABLE[(v >> 18) & 63u];
+            out_chunk[o++] = (WCHAR)TT_BASE64_TABLE[(v >> 12) & 63u];
+            out_chunk[o++] = (WCHAR)TT_BASE64_TABLE[(v >> 6) & 63u];
+            out_chunk[o++] = (WCHAR)TT_BASE64_TABLE[v & 63u];
+            i += 3u;
+        }
+        if (i < n) {
+            uint32_t v = (uint32_t)p[i] << 16;
+            if (i + 1u < n) v |= (uint32_t)p[i + 1] << 8;
+            out_chunk[o++] = (WCHAR)TT_BASE64_TABLE[(v >> 18) & 63u];
+            out_chunk[o++] = (WCHAR)TT_BASE64_TABLE[(v >> 12) & 63u];
+            out_chunk[o++] = (WCHAR)(i + 1u < n ? TT_BASE64_TABLE[(v >> 6) & 63u] : '=');
+            out_chunk[o++] = (WCHAR)'=';
+        }
+        if (!tt_poke_copy(wszEncodedString + out_pos, out_chunk, (size_t)o * sizeof(WCHAR)))
+            return E_INVALIDARG;
+        out_pos += o;
+        off += n;
+    }
+    WCHAR nul = 0;
+    if (!tt_poke_copy(wszEncodedString + out_pos, &nul, sizeof(nul))) return E_INVALIDARG;
+    if (!tt_poke_copy(puEncodedStringLen, &need, sizeof(need))) return E_INVALIDARG;
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_DRMDecode(WCHAR *wszAlgID, WCHAR *wszEncodedString,

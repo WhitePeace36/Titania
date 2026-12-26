@@ -735,12 +735,13 @@ void Eng::iface_data(uint8_t *slot, const uint8_t *f, uint8_t *sbase)
         }
         IStream_ *st = tt_create_memory_stream();
         if (!st) { fail(RPC_S_OUT_OF_MEMORY); return; }
+        tt::UnwindUndo st_undo(st, [](void *x) { static_cast<IStream_ *>(x)->Release(); });
         static void *cmi;
         HRESULT hr = ((marshal_fn)tt_cached_builtin(&cmi, "ole32", "CoMarshalInterface"))(st, iid, p, ctx, m->pvDestContext, 0);
         uint64_t end = 0;
         if (hr >= 0) st->Seek(0, 1 /* STREAM_SEEK_CUR */, &end);
         if (hr >= 0 && end > 0x7FFFFFFF) hr = E_OUTOFMEMORY;
-        if (hr < 0) { st->Release(); fail((DWORD)hr); return; }
+        if (hr < 0) { st_undo.end(); st->Release(); fail((DWORD)hr); return; }
         uint32_t n = (uint32_t)end;
         align(4); put(&n, 4); put(&n, 4);
         if (!err && left() < n) fail(RPC_S_INTERNAL_ERROR);
@@ -750,6 +751,7 @@ void Eng::iface_data(uint8_t *slot, const uint8_t *f, uint8_t *sbase)
             st->Read(m->Buffer, n, &got);
             m->Buffer += n;
         }
+        st_undo.end();
         st->Release();
         return;
     }
@@ -759,14 +761,16 @@ void Eng::iface_data(uint8_t *slot, const uint8_t *f, uint8_t *sbase)
     if (conf != n || n > left() || n < 16) { fail(RPC_X_BAD_STUB_DATA); return; }
     IStream_ *st = tt_create_memory_stream();
     if (!st) { fail(RPC_S_OUT_OF_MEMORY); return; }
+    tt::UnwindUndo st_undo(st, [](void *x) { static_cast<IStream_ *>(x)->Release(); });
     ULONG w = 0;
     st->Write(m->Buffer, n, &w);
     st->Seek(0, 0, nullptr);
     m->Buffer += n;
-    if (trial) { st->Release(); return; }
+    if (trial) { st_undo.end(); st->Release(); return; }
     void *out = nullptr;
     static void *cui;
     HRESULT hr = ((unmarshal_fn)tt_cached_builtin(&cui, "ole32", "CoUnmarshalInterface"))(st, iid, &out);
+    st_undo.end();
     st->Release();
     if (hr < 0) { fail(RPC_X_BAD_STUB_DATA); return; }
     tt::IUnknown *old = *(tt::IUnknown **)slot;

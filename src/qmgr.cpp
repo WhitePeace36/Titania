@@ -11,6 +11,7 @@
 #include "orpc.h"
 #include "util/ascii.h"
 #include "util/boot_id.h"
+#include "util/call_refs.h"
 #include "util/close_error.h"
 #include "util/com_alloc.h"
 #include "util/crc32.h"
@@ -25,6 +26,7 @@
 #include "util/io_threads.h"
 #include "util/random.h"
 #include "util/str_conv.h"
+#include "util/unwind_undo.h"
 #include "util/wipe.h"
 #include "util/copy_over.h"
 #include <dirent.h>
@@ -1605,6 +1607,7 @@ public:
     HRESULT WINAPI GetNotifyInterface(IUnknown **pVal) override
     {
         if (!pVal || !tt_mem_writable(pVal, sizeof(*pVal))) return E_POINTER;
+        *pVal = nullptr;
         std::shared_ptr<NotifyRef> sp;
         {
             tt::ScopedLock l(data_->mu);
@@ -1615,7 +1618,10 @@ public:
             tt::AppCall app;
             ni->AddRef();
         }
-        *pVal = ni;
+        if (!tt_poke_copy(pVal, &ni, sizeof(ni))) {
+            if (ni) { tt::AppCall app; ni->Release(); }
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI SetMinimumRetryDelay(ULONG Seconds) override
@@ -2694,23 +2700,26 @@ struct CallbackCall {
 static HRESULT WINAPI call_interface(void *p)
 {
     CallbackCall &c = *(CallbackCall *)p;
+    tt::UnwindUndo iface_undo(&c, [](void *x) { static_cast<CallbackCall *>(x)->iface.reset(); });
     IBackgroundCopyCallback_ *cb = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = c.iface->p->QueryInterface(IID_IBackgroundCopyCallback_, (void **)&cb); }
     if (hr >= 0 && !tt_probe_com_iface(cb, 6, true)) hr = E_NOINTERFACE;
     if (hr >= 0) {
+        tt::CallRefs refs;
+        refs.hold(cb, [](void *x) { tt::AppCall app; static_cast<IBackgroundCopyCallback_ *>(x)->Release(); });
         auto *job = new (std::nothrow) BackgroundCopyJobImpl(c.job);
+        if (job) refs.hold(job, [](void *x) { static_cast<BackgroundCopyJobImpl *>(x)->Release(); });
         auto *err = new (std::nothrow) BackgroundCopyErrorImpl(c.job, c.file, c.error);
+        if (err) refs.hold(err, [](void *x) { static_cast<BackgroundCopyErrorImpl *>(x)->Release(); });
         hr = E_OUTOFMEMORY;
-        {
+        if (job && err) {
             tt::AppCall app;
-            if (job && err) hr = c.error.code == S_OK ? cb->JobTransferred(job) : cb->JobError(job, err);
-            cb->Release();
+            hr = c.error.code == S_OK ? cb->JobTransferred(job) : cb->JobError(job, err);
         }
-        if (job) job->Release();
-        if (err) err->Release();
     }
     c.iface.reset();   /* its last Release belongs on this thread too */
+    iface_undo.end();
     return hr;
 }
 static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
@@ -2731,12 +2740,26 @@ static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
     if (c.iface) {
         /* in the apartment the program gave it in, as COM would; the apartment's thread has to dispatch messages for that */
         HRESULT in = api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
-        IContextCallback_ *home = c.iface->home;
-        if (home) home->AddRef();
-        HRESULT hr = home ? home->ContextCallback(call_interface, &c, &IID_IBackgroundCopyCallback_, 5, nullptr) : call_interface(&c);
-        if (home) home->Release();
+        tt::UnwindUndo uninit_undo(in >= 0 ? (void *)1 : nullptr, [](void *) {
+            api<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
+        });
+        tt::UnwindUndo iface_undo(&c, [](void *x) { static_cast<CallbackCall *>(x)->iface.reset(); });
+        HRESULT hr;
+        {
+            tt::CallRefs home_refs;
+            IContextCallback_ *home = c.iface->home;
+            if (home) {
+                home->AddRef();
+                home_refs.hold(home, [](void *x) { static_cast<IContextCallback_ *>(x)->Release(); });
+            }
+            hr = home ? home->ContextCallback(call_interface, &c, &IID_IBackgroundCopyCallback_, 5, nullptr) : call_interface(&c);
+        }
         c.iface.reset();
-        if (in >= 0) api<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
+        iface_undo.end();
+        if (in >= 0) {
+            uninit_undo.end();
+            api<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
+        }
         if (hr >= 0) return;
     }
     if (prog.empty()) return;

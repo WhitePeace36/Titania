@@ -5,6 +5,7 @@
  */
 #include "titania.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include "nls.h"
 #include "fingerprint.h"
@@ -510,13 +511,16 @@ static WINAPI NTSTATUS tt_RtlpApplyLengthFunction(ULONG flags, ULONG struct_size
     }
     undo_nc.end();
     if (st != ST_SUCCESS) return st;
-    ULONG nc = *new_chars.ptr;
+    ULONG nc = 0;
+    if (!tt_peek_copy(&nc, new_chars.ptr, sizeof nc)) return ST_ACCESS_VIOLATION;
     if (nc > 0x7FFFu) return ST_NAME_TOO_LONG;
+    UNICODE_STRING us_snap = {};
+    if (!tt_peek_copy(&us_snap, us, sizeof us_snap)) return ST_ACCESS_VIOLATION;
     USHORT new_bytes = (USHORT)(nc * sizeof(WCHAR));
-    if (new_bytes > us->MaximumLength) return ST_BUFFER_TOO_SMALL;
-    us->Length = new_bytes;
-    if (us->Buffer && (SIZE_T)new_bytes + sizeof(WCHAR) <= us->MaximumLength) {
-        if (!tt_probe_write_val(us->Buffer + nc, (WCHAR)0, &st)) return st;
+    if (new_bytes > us_snap.MaximumLength) return ST_BUFFER_TOO_SMALL;
+    if (!tt_probe_write_val(&us->Length, new_bytes, &st)) return st;
+    if (us_snap.Buffer && (SIZE_T)new_bytes + sizeof(WCHAR) <= us_snap.MaximumLength) {
+        if (!tt_probe_write_val(us_snap.Buffer + nc, (WCHAR)0, &st)) return st;
     }
     return ST_SUCCESS;
 }

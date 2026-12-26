@@ -758,6 +758,7 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
         memcpy(&c, d, sizeof(c));
         TensorInfo in, out;
         if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
+        if (in.sizes != out.sizes) return false;
         if (!parse_scale_bias(c.ScaleBias, spec)) return false;
         spec->inputs.push_back(std::move(in));
         spec->outputs.push_back(std::move(out));
@@ -776,6 +777,7 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
         TensorInfo a, b, out;
         if (!parse_tensor_desc(c.ATensor, &a) || !parse_tensor_desc(c.BTensor, &b) ||
             !parse_tensor_desc(c.OutputTensor, &out)) return false;
+        if (a.sizes != out.sizes || b.sizes != out.sizes) return false;
         spec->inputs.push_back(std::move(a));
         spec->inputs.push_back(std::move(b));
         spec->outputs.push_back(std::move(out));
@@ -789,6 +791,7 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
         if (c.Min > c.Max) return false;
         TensorInfo in, out;
         if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
+        if (in.sizes != out.sizes) return false;
         if (!parse_scale_bias(c.ScaleBias, spec)) return false;
         spec->clip_min = c.Min;
         spec->clip_max = c.Max;
@@ -806,6 +809,7 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
         memcpy(&c, d, sizeof(c));
         TensorInfo in, out;
         if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
+        if (in.sizes != out.sizes) return false;
         spec->inputs.push_back(std::move(in));
         spec->outputs.push_back(std::move(out));
         return true;
@@ -817,6 +821,7 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
         memcpy(&c, d, sizeof(c));
         TensorInfo in, out;
         if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
+        if (in.sizes != out.sizes) return false;
         spec->alpha = c.Alpha;
         spec->beta = c.Beta;
         spec->inputs.push_back(std::move(in));
@@ -830,6 +835,7 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
         memcpy(&c, d, sizeof(c));
         TensorInfo in, out;
         if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
+        if (in.sizes != out.sizes) return false;
         spec->alpha = c.Alpha;
         spec->inputs.push_back(std::move(in));
         spec->outputs.push_back(std::move(out));
