@@ -769,7 +769,7 @@ static char *resolve_ci_ex(const char *path, size_t keep, char *sbo_buf, size_t 
             }
         }
         if (clean_prefix) {
-            char dir_stack[PATH_MAX];
+            char dir_stack[512];
             size_t dpath_len = dir_len ? dir_len : 1;
             char *dir_buf = dpath_len < sizeof dir_stack ? dir_stack : (char *)malloc(dpath_len + 1);
             if (dir_buf) {
@@ -859,14 +859,12 @@ const char *tt_prefix_path(char *buf, size_t n, const char *prefix, const char *
     if (!prefix) prefix = tt_prefix;
     if (!prefix || !rel) return buf;
     while (*rel == '/') rel++;
-    char tmp[PATH_MAX];
-    if ((size_t)snprintf(tmp, sizeof tmp, "%s/%s", prefix, rel) >= sizeof tmp) return buf;
-    size_t l = strlen(tmp);
-    while (l > 1 && tmp[l - 1] == '/') tmp[--l] = 0;
+    std::string tmp = std::string(prefix) + "/" + rel;
+    while (tmp.size() > 1 && tmp.back() == '/') tmp.pop_back();
     /* only rel's components: the prefix is the directory named, never a case variant of it beside it (review 220 L2) */
     size_t pl = strlen(prefix);
     while (pl > 1 && prefix[pl - 1] == '/') pl--;
-    char *r = resolve_ci(tmp, pl <= l ? pl : 0);
+    char *r = resolve_ci(tmp.c_str(), pl <= tmp.size() ? pl : 0);
     if (r && strlen(r) < n) strcpy(buf, r);
     free(r);
     return buf;
@@ -1041,14 +1039,15 @@ static char *cwd_short_parts(char *win, const char *host)
 }
 static char *cwd_get_host(void)
 {
-    char cwd[PATH_MAX];
-    if (!getcwd(cwd, sizeof cwd)) return NULL;
+    char *cwd = getcwd(nullptr, 0);
+    if (!cwd) return NULL;
     char *r = NULL;
     {
         tt::ScopedRdLock l(cwd_lock);
         if (cwd_host && !strcmp(cwd, cwd_host)) r = strdup(cwd_win);
     }
     char *w = cwd_short_parts(r ? r : tt_unix_to_win(cwd), cwd);
+    free(cwd);
     if (w && tt_no_z_drive() && (w[0] == 'Z' || w[0] == 'z') && w[1] == ':') {
         free(w);
         return strdup("C:\\");
@@ -1232,7 +1231,7 @@ char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct s
     /* Detect verbatim prefix and raw backslash root BEFORE converting '\\' -> '/'. */
     bool verbatim = (!strncmp(win, "\\\\?\\", 4) || !strncmp(win, "\\??\\", 4));
     bool raw_backslash_root = (win[0] == '\\' && win[1] != '\\' && !verbatim);
-    char tmp_stack[PATH_MAX];
+    char tmp_stack[512];
     char *tmp = wlen < sizeof tmp_stack ? tmp_stack : (char *)malloc(wlen + 1);
     if (!tmp) return NULL;
     auto free_tmp = [&]() { if (tmp != tmp_stack) free(tmp); };
@@ -1324,7 +1323,7 @@ char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct s
         free(f);
         if (full) { free_tmp(); char *r = tt_win_to_unix_ex(full, sbo_buf, sbo_cap, out_st, out_state); free(full); return r; }
     }
-    char res_stack[PATH_MAX];
+    char res_stack[512];
     char *res = res_stack;
     auto alloc_res = [&](size_t need) -> char * { return need <= sizeof res_stack ? res_stack : (char *)malloc(need); };
     size_t l = 0, keep = 0;
@@ -1389,7 +1388,7 @@ char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct s
         char *rest = s + 2;
         while (*rest == '/') rest++;
         static __thread int dosdev_depth = 0;
-        char dos_tgt[PATH_MAX];
+        char dos_tgt[1024];
         if (dosdev_depth < 8 && tt_dos_device_lookup_drive(drive, dos_tgt, sizeof dos_tgt)) {
             std::string mapped = dos_tgt;
             if (!mapped.empty() && mapped.back() != '\\' && mapped.back() != '/' && *rest) mapped += '\\';
@@ -1418,9 +1417,9 @@ char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct s
          * published, resolve relative paths against that single fault-safe snapshot instead of Linux's host cwd. */
         static __thread int peb_rel_depth = 0;
         if (!verbatim && s[0] != '/' && *s && peb_rel_depth == 0) {
-            WCHAR sbuf[512], *buf = NULL;
+            WCHAR sbuf[128], *buf = NULL;
             size_t nch = 0;
-            if (tt_peb_cwd_snapshot(sbuf, 512, &buf, &nch)) {
+            if (tt_peb_cwd_snapshot(sbuf, 128, &buf, &nch)) {
                 bool diverged = false;
                 {
                     tt::ScopedRdLock rl(cwd_lock);
@@ -1511,8 +1510,7 @@ char *tt_unix_to_win(const char *up)
     if (!up) return NULL;
     std::string abs;
     if (up[0] != '/') {
-        char cwd[PATH_MAX];
-        if (getcwd(cwd, sizeof cwd)) { abs = cwd; abs += '/'; }
+        if (char *cwd = getcwd(nullptr, 0)) { abs = cwd; abs += '/'; free(cwd); }
         abs += up;
     } else {
         abs = up;
@@ -1553,10 +1551,10 @@ char *tt_unix_to_win(const char *up)
             std::vector<dosdev_target> targets;
         };
         static dosdev_cache &cache = *new dosdev_cache;
-        char dd_dir[PATH_MAX];
-        if ((size_t)snprintf(dd_dir, sizeof dd_dir, "%s/dosdevices", tt_prefix) < sizeof dd_dir) {
+        std::string dd_dir = std::string(tt_prefix) + "/dosdevices";
+        {
             struct stat dst = {};
-            bool have_dir = (stat(dd_dir, &dst) == 0 && S_ISDIR(dst.st_mode));
+            bool have_dir = (stat(dd_dir.c_str(), &dst) == 0 && S_ISDIR(dst.st_mode));
             auto match_targets = [&](const std::vector<dosdev_target> &tgts) {
                 for (const auto &e : tgts) {
                     size_t tl = e.target.size();
@@ -1597,15 +1595,15 @@ char *tt_unix_to_win(const char *up)
                     const uint32_t links = tt_drive_links();
                     for (char d = 'a'; d <= 'y'; d++) {
                         if (d == 'c' || !(links >> (d - 'a') & 1)) continue;
-                        char link[PATH_MAX];
-                        if ((size_t)snprintf(link, sizeof link, "%s/%c:", dd_dir, d) >= sizeof link) continue;
+                        std::string link = dd_dir + "/" + d + ":";
                         struct stat lst;
-                        if (lstat(link, &lst) != 0) continue;
-                        char tgt[PATH_MAX];
-                        if (!realpath(link, tgt)) continue;
+                        if (lstat(link.c_str(), &lst) != 0) continue;
+                        char *tgt = realpath(link.c_str(), nullptr);
+                        if (!tgt) continue;
                         size_t tl = strlen(tgt);
                         while (tl > 1 && tgt[tl - 1] == '/') tgt[--tl] = '\0';
                         if (tl > 1) scanned.push_back({ (char)(d - 'a' + 'A'), std::string(tgt, tl) });
+                        free(tgt);
                     }
                 }
                 match_targets(scanned);
@@ -1638,12 +1636,13 @@ char *tt_unix_to_win(const char *up)
 /* false: not there and cannot be made, errno says why (of the first folder on the way that could not) */
 bool tt_process::mkdirs(const char *path)
 {
-    char tmp[PATH_MAX]; snprintf(tmp, sizeof tmp, "%s", path);
-    if (!mkdir(tmp, 0755) || errno == EEXIST) return true;   /* (each start asks for a dozen that are there) */
+    if (!path) { errno = EINVAL; return false; }
+    std::string tmp(path);
+    if (!mkdir(tmp.c_str(), 0755) || errno == EEXIST) return true;   /* (each start asks for a dozen that are there) */
     if (errno != ENOENT) return false;
     int first = 0;
-    for (char *p = tmp + 1; *p; p++) if (*p == '/') { *p = 0; if (mkdir(tmp, 0755) && errno != EEXIST && !first) first = errno; *p = '/'; }
-    if (!mkdir(tmp, 0755) || errno == EEXIST) return true;
+    for (size_t i = 1; i < tmp.size(); i++) if (tmp[i] == '/') { tmp[i] = 0; if (mkdir(tmp.c_str(), 0755) && errno != EEXIST && !first) first = errno; tmp[i] = '/'; }
+    if (!mkdir(tmp.c_str(), 0755) || errno == EEXIST) return true;
     if (first) errno = first;
     return false;
 }
@@ -1663,7 +1662,7 @@ static bool passwd_name_for_uid(uid_t uid, char *out, size_t out_sz)
     int fd;
     do { fd = open("/etc/passwd", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
-    char buf[4096];
+    char buf[1536];
     size_t carry = 0;
     bool skip_long = false, found = false;
     auto check_line = [&](const char *line, size_t len) -> bool {
@@ -3779,11 +3778,9 @@ bool tt_pfr_record_rename(const char *src_nt_u8, const char *dst_nt_u8)
     tt::ScopedFlockFd fl;
     const char *rdir = tt_prefix_run_dir();
     if (rdir && *rdir) {
-        char lp[PATH_MAX];
-        if ((size_t)snprintf(lp, sizeof lp, "%s/pfr-reg.lock", rdir) < sizeof lp) {
-            int fd = open(lp, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-            if (fd >= 0) { fl.reset(fd); fl.lock(LOCK_EX); }
-        }
+        std::string lp = std::string(rdir) + "/pfr-reg.lock";
+        int fd = open(lp.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd >= 0) { fl.reset(fd); fl.lock(LOCK_EX); }
     }
 
     static const char16_t sm_key[] = u"SYSTEM\\CurrentControlSet\\Control\\Session Manager";
@@ -3853,9 +3850,9 @@ void tt_prefix_live_hold_shared(void)
     if (tt_service_name || getenv("TITANIA_SERVICE_LOCKFD") || prefix_live_fd >= 0) return;
     const char *rdir = tt_prefix_run_dir();
     if (!rdir || !*rdir) return;
-    char lp[PATH_MAX];
-    if ((size_t)snprintf(lp, sizeof lp, "%s/prefix-live.lock", rdir) >= sizeof lp) return;
-    int fd = open(lp, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    std::unique_ptr<char[]> lp(new (std::nothrow) char[PATH_MAX]);
+    if (!lp || (size_t)snprintf(lp.get(), PATH_MAX, "%s/prefix-live.lock", rdir) >= PATH_MAX) return;
+    int fd = open(lp.get(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return;
     tt_flock_eintr_blocked(fd, LOCK_SH);
     prefix_live_fd = fd;

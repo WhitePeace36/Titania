@@ -278,7 +278,7 @@ bool read_win_handle(HANDLE hFile, std::vector<uint8_t> &out, size_t max_bytes)
     typedef BOOL (WINAPI *readfile_t)(HANDLE, void *, DWORD, DWORD *, void *);
     auto rf = (readfile_t)tt_builtin_lookup("kernel32", "ReadFile");
     if (!rf) return false;
-    uint8_t chunk[8192];
+    uint8_t chunk[2048];
     for (;;) {
         DWORD got = 0;
         if (!rf(hFile, chunk, sizeof chunk, &got, nullptr)) {
@@ -654,7 +654,7 @@ bool probe_and_copy_attrs(const ATTRS *src, SafeAttrSet &dst)
         !tt_mem_readable(attrs_s.rgAttr, attr_bytes))
         return false;
     size_t total_bytes = 0;
-    BYTE chunk[4096];
+    BYTE chunk[2048];
     for (DWORD i = 0; i < attrs_s.cAttr; i++) {
         ATTR a{};
         if (!tt_peek_copy(&a, attrs_s.rgAttr + i, sizeof a)) return false;

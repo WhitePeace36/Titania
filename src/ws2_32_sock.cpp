@@ -13,6 +13,8 @@
 #include <spawn.h>
 #include <sys/mman.h>
 #include <netinet/icmp6.h>
+#include <memory>
+#include <new>
 #include <sys/un.h>
 
 /* ---- the BSD-style API */
@@ -551,7 +553,9 @@ static void snd_rest_run(int chan, std::vector<snd_rest> v)
 /* starts it; the process's end of the channel or -1. It holds nothing else of the process: no descriptor, no directory, no terminal */
 static int snd_rest_helper()
 {
-    int c[2]; char self[PATH_MAX]; pid_t pid;
+    std::unique_ptr<char[]> self(new (std::nothrow) char[PATH_MAX]);
+    if (!self) return -1;
+    int c[2]; pid_t pid;
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, c)) return -1;
     if (const int small = 1; snd_rest_hook("TITANIA_TEST_SEND_LATE", 0)) setsockopt(c[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof small);
     const char *argv[] = { "titania", "--send-rest", nullptr };
@@ -564,7 +568,7 @@ static int snd_rest_helper()
     sigset_t none, all; sigemptyset(&none); sigfillset(&all);
     posix_spawnattr_setsigmask(&at, &none); posix_spawnattr_setsigdefault(&at, &all);
     posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
-    const int r = posix_spawn(&pid, tt_runtime_exec(self), &fa, &at, (char *const *)argv, environ);
+    const int r = posix_spawn(&pid, tt_runtime_exec(self.get()), &fa, &at, (char *const *)argv, environ);
     posix_spawn_file_actions_destroy(&fa); posix_spawnattr_destroy(&at);
     close(c[1]);
     TT_TRACE("the rest of a send after closesocket: titania --send-rest: %s\n", r ? strerror(r) : "started");
@@ -2338,12 +2342,12 @@ WINAPI int tt_ws2::tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
                         int zero = 0;
                         setsockopt(r.fd, SOL_SOCKET, SO_PEEK_OFF, &zero, sizeof zero);
                     }
-                    mmsghdr v[64];
+                    mmsghdr v[16];
                     int sum = 0, pkts = 0;
-                    for (int round = 0; round < 64; round++) {
+                    for (int round = 0; round < 256; round++) {
                         memset(v, 0, sizeof v);
                         int got;
-                        while ((got = recvmmsg(r.fd, v, 64, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT, nullptr)) < 0 && errno != EAGAIN) {
+                        while ((got = recvmmsg(r.fd, v, 16, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT, nullptr)) < 0 && errno != EAGAIN) {
                             if (errno == EINTR) continue;
                             int e = errno;
                             udp_note(r.s, udp_errq_take(r.fd, e).cls | (e == ECONNREFUSED ? UE_RESET : 0));
@@ -2355,7 +2359,7 @@ WINAPI int tt_ws2::tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
                             if (sum > INT_MAX - (int)v[i].msg_len) { sum = INT_MAX; break; }
                             sum += (int)v[i].msg_len;
                         }
-                        if (got < 64 || sum == INT_MAX) break;
+                        if (got < 16 || sum == INT_MAX) break;
                     }
                     bool next_dirty = (pkts > 1) || (pkts == 1 && sum > 0);
                     bool next_maybe_empty = maybe_empty || saw_empty;
@@ -2389,8 +2393,8 @@ WINAPI int tt_ws2::tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
         if (n == 0 && urg_at_zero) {
             /* Linux SIOCINQ returns urg_seq - copied_seq (= 0) while TCP_URG_READ sits at offset 0
              * even when normal bytes follow it; peek to report those readable normal bytes. */
-            char pb[4096];
-            ssize_t pk = recv(r.fd, pb, sizeof pb, MSG_PEEK | MSG_DONTWAIT);
+            std::unique_ptr<char[]> pb(new (std::nothrow) char[4096]);
+            ssize_t pk = pb ? recv(r.fd, pb.get(), 4096, MSG_PEEK | MSG_DONTWAIT) : -1;
             if (pk > 0) n = (int)pk;
         }
         n = (n > ghosts) ? (n - ghosts) : 0;

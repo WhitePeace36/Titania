@@ -46,6 +46,8 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <memory>
+#include <new>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -1229,22 +1231,23 @@ template <typename C> static DWORD set_entry_props(const C *book, const C *entry
             return 0;
         }
         /* an older, smaller RASENTRY changes what it has fields and flags for; the rest stays as the file has it */
-        rasentry<C> old, full;
-        entry_from_lines(l, &old, sizeof old);
-        full = old;
-        memcpy(&full, e, s);
-        full.dwSize = sizeof full;
+        std::unique_ptr<rasentry<C>> full(new (std::nothrow) rasentry<C>());
+        if (!full) return ERROR_NOT_ENOUGH_MEMORY;
+        entry_from_lines(l, full.get(), sizeof *full);
+        DWORD old_opts = full->dwfOptions, old_nets = full->dwfNetProtocols;
+        memcpy(full.get(), e, s);
+        full->dwSize = sizeof *full;
         DWORD own = s > offsetof(rasentry<C>, dwType) ? ~0u : s > offsetof(rasentry<C>, dwSubEntries) ? 0x1FFFFu : 0xFFFFu;
-        full.dwfOptions = (e->dwfOptions & own) | (old.dwfOptions & ~own);
+        full->dwfOptions = (e->dwfOptions & own) | (old_opts & ~own);
         DWORD nets = net_mask<C>(s);
-        full.dwfNetProtocols = (e->dwfNetProtocols & nets) | (old.dwfNetProtocols & ~nets);
+        full->dwfNetProtocols = (e->dwfNetProtocols & nets) | (old_nets & ~nets);
         /* a password-scheme flag it clears takes the protocols that would bring it back with it */
-        DWORD cleared = old.dwfOptions & ~e->dwfOptions & own & (EO_EncryptedPw | EO_MsEncryptedPw);
-        if (own != ~0u && (cleared & EO_EncryptedPw)) full.dwfOptions &= ~(DWORD)(EO_CHAP | EO_MsCHAP | EO_MsCHAP2 | EO_W95MsCHAP);
-        else if (own != ~0u && (cleared & EO_MsEncryptedPw)) full.dwfOptions &= ~(DWORD)(EO_MsCHAP | EO_MsCHAP2 | EO_W95MsCHAP);
-        if (s <= offsetof(rasentry<C>, dwType) && ((e->dwfOptions ^ old.dwfOptions) & EO_DataEncryption))
-            full.dwEncryptionType = (e->dwfOptions & EO_DataEncryption) ? 1 /* ET_Require */ : 3 /* ET_Optional */;
-        entry_to_lines(l, &full, sizeof full, alts, false);
+        DWORD cleared = old_opts & ~e->dwfOptions & own & (EO_EncryptedPw | EO_MsEncryptedPw);
+        if (own != ~0u && (cleared & EO_EncryptedPw)) full->dwfOptions &= ~(DWORD)(EO_CHAP | EO_MsCHAP | EO_MsCHAP2 | EO_W95MsCHAP);
+        else if (own != ~0u && (cleared & EO_MsEncryptedPw)) full->dwfOptions &= ~(DWORD)(EO_MsCHAP | EO_MsCHAP2 | EO_W95MsCHAP);
+        if (s <= offsetof(rasentry<C>, dwType) && ((e->dwfOptions ^ old_opts) & EO_DataEncryption))
+            full->dwEncryptionType = (e->dwfOptions & EO_DataEncryption) ? 1 /* ET_Require */ : 3 /* ET_Optional */;
+        entry_to_lines(l, full.get(), sizeof *full, alts, false);
         return 0;
     });
 }

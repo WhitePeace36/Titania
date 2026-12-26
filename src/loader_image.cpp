@@ -7,6 +7,8 @@
 #include "util/fnv1a.h"
 #include "util/pe_view.h"
 #include "util/pe_image.h"
+#include <memory>
+#include <new>
 
 extern WCHAR *tt_ldr_dup_win_path(const char *utf8);
 
@@ -161,9 +163,10 @@ static std::string normalize_unix_logical(const char *path)
     if (!path || !*path) return full;
     if (path[0] == '/') full = path;
     else {
-        char cwd[PATH_MAX];
-        if (!getcwd(cwd, sizeof cwd)) return path;
+        char *cwd = getcwd(nullptr, 0);
+        if (!cwd) return path;
         full = std::string(cwd) + "/" + path;
+        free(cwd);
     }
     std::vector<std::string> parts;
     for (size_t i = 0; i < full.size(); ) {
@@ -331,17 +334,17 @@ struct img_sec { size_t va, off, len; };
 static const char *image_cache_dir(void)
 {
     static const char *const dir = []() -> const char * {   /* once: images are mapped with and without the loader lock */
-        char d[4096];
+        std::string d;
         const char *x = getenv("XDG_CACHE_HOME"), *h = getenv("HOME");
-        if (x && *x) { mkdir(x, 0700); snprintf(d, sizeof d, "%s/titania", x); }
-        else if (h && *h) snprintf(d, sizeof d, "%s/.cache/titania", h);
+        if (x && *x) { mkdir(x, 0700); d = std::string(x) + "/titania"; }
+        else if (h && *h) d = std::string(h) + "/.cache/titania";
         else return NULL;
-        mkdir(d, 0700);
-        strncat(d, "/images", sizeof d - strlen(d) - 1);
-        mkdir(d, 0700);
+        mkdir(d.c_str(), 0700);
+        d += "/images";
+        mkdir(d.c_str(), 0700);
         struct statvfs vs;
-        if (statvfs(d, &vs) || (vs.f_flag & ST_NOEXEC)) return NULL;
-        return strdup(d);
+        if (statvfs(d.c_str(), &vs) || (vs.f_flag & ST_NOEXEC)) return NULL;
+        return strdup(d.c_str());
     }();
     return dir;
 }
@@ -417,14 +420,16 @@ static void *image_cache_keep(void *arg)
 {
     const img_job j = *(img_job *)arg;
     free(arg);
-    char fresh[4200], kept[4200];
-    snprintf(fresh, sizeof fresh, "%s/%016llx.new", j.dir, (unsigned long long)j.fresh);
-    snprintf(kept, sizeof kept, "%s/%016llx.img", j.dir, (unsigned long long)j.kept);
+    char suf_f[32], suf_k[32];
+    snprintf(suf_f, sizeof suf_f, "/%016llx.new", (unsigned long long)j.fresh);
+    snprintf(suf_k, sizeof suf_k, "/%016llx.img", (unsigned long long)j.kept);
+    std::string fresh = std::string(j.dir) + suf_f;
+    std::string kept = std::string(j.dir) + suf_k;
     sleep(1);   /* not beside the program's own start; a program that ends sooner leaves it to the next one */
-    int fd = tt_open_regular_ro(fresh);
+    int fd = tt_open_regular_ro(fresh.c_str());
     if (fd < 0) return NULL;   /* another process was first */
-    if (tt_fd_sync(fd, true)) unlink(fresh);
-    else rename(fresh, kept);
+    if (tt_fd_sync(fd, true)) unlink(fresh.c_str());
+    else rename(fresh.c_str(), kept.c_str());
     close(fd);
     return NULL;
 }
@@ -440,32 +445,35 @@ static int image_cache_map(const char *path, int src, const struct stat *st, con
     if (size < min) return 0;
     const char *dir = image_cache_dir();
     if (!dir) return 0;
-    char real[4096];
-    if (!realpath(path, real)) snprintf(real, sizeof real, "%s", path);
+    char *rp = realpath(path, nullptr);
+    std::string real = rp ? rp : path;
+    free(rp);
     uint64_t h = TT_FNV1A_64_OFFSET;
     auto mix = [&h](const void *p, size_t n) { h = tt_fnv1a_64_update(h, p, n); };
     static const char layout[] = "titania-image-v3";
-    mix(layout, sizeof layout); mix(real, strlen(real));
+    mix(layout, sizeof layout); mix(real.data(), real.size());
     mix(&st->st_dev, sizeof st->st_dev); mix(&st->st_ino, sizeof st->st_ino); mix(&st->st_size, sizeof st->st_size);
     mix(&st->st_mtim, sizeof st->st_mtim); mix(&st->st_ctim, sizeof st->st_ctim); mix(&size, sizeof size);
-    char name[4200];
-    snprintf(name, sizeof name, "%s/%016llx.img", dir, (unsigned long long)h);
-    int fd = image_cache_open(name, size);
+    char suf[32];
+    snprintf(suf, sizeof suf, "/%016llx.img", (unsigned long long)h);
+    std::string name = std::string(dir) + suf;
+    int fd = image_cache_open(name.c_str(), size);
     const bool kept = fd >= 0;
     const uint64_t kept_hash = h;
     if (!kept) {
         char boot[37];
         if (!tt_ctime_proof(src, *st) || !tt_boot_id(boot)) return 0;
         mix(boot, sizeof boot);
-        snprintf(name, sizeof name, "%s/%016llx.new", dir, (unsigned long long)h);
-        fd = image_cache_open(name, size);
+        snprintf(suf, sizeof suf, "/%016llx.new", (unsigned long long)h);
+        name = std::string(dir) + suf;
+        fd = image_cache_open(name.c_str(), size);
     }
     if (fd < 0) {
         /* lay the image out: headers at 0, every section at its address, holes read as zeros */
         int t;
         do { t = open(dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600); } while (t < 0 && errno == EINTR);
-        char tmpname[4300] = "";
-        if (t < 0) { snprintf(tmpname, sizeof tmpname, "%s/.tmp-XXXXXX", dir); t = mkostemp(tmpname, O_CLOEXEC); }
+        std::string tmpname;
+        if (t < 0) { tmpname = std::string(dir) + "/.tmp-XXXXXX"; t = mkostemp(tmpname.data(), O_CLOEXEC); }
         if (t < 0) return 0;
         int ft;
         do { ft = ftruncate(t, (off_t)size); } while (ft < 0 && errno == EINTR);
@@ -483,21 +491,21 @@ static int image_cache_map(const char *path, int src, const struct stat *st, con
             ok = tt_pwrite_all(t, file + secs[i].off, len, secs[i].va);
         }
         if (ok) {
-            if (tmpname[0]) ok = rename(tmpname, name) == 0;
+            if (!tmpname.empty()) ok = rename(tmpname.c_str(), name.c_str()) == 0;
             else {
                 char proc[64]; snprintf(proc, sizeof proc, "/proc/self/fd/%d", t);
-                ok = linkat(AT_FDCWD, proc, AT_FDCWD, name, AT_SYMLINK_FOLLOW) == 0 || errno == EEXIST;
+                ok = linkat(AT_FDCWD, proc, AT_FDCWD, name.c_str(), AT_SYMLINK_FOLLOW) == 0 || errno == EEXIST;
             }
         }
         if (!ok) {
-            if (tmpname[0]) unlink(tmpname);
+            if (!tmpname.empty()) unlink(tmpname.c_str());
             close(t);
             return 0;
         }
         fd = t;   /* the same contents, whichever name won */
         const char *cm = getenv("TITANIA_IMAGE_CACHE_MB");
         image_cache_trim(dir, (cm ? strtoull(cm, NULL, 0) : 4096ull) << 20);
-        TT_TRACE("image cache: %s laid out as %s\n", path, name);
+        TT_TRACE("image cache: %s laid out as %s\n", path, name.c_str());
     }
     struct statvfs vs;
     if (fstatvfs(fd, &vs) || (vs.f_flag & ST_NOEXEC)) { close(fd); return 0; }
@@ -533,18 +541,19 @@ static int image_cache_map(const char *path, int src, const struct stat *st, con
  * whichever is further; the whole file when its headers cannot be read (map_pe's checks then reject it) */
 static off_t pe_mapped_length(int fd, off_t size)
 {
-    uint8_t h[4096];
-    ssize_t rn = tt_pread_some(fd, h, sizeof h, 0);
+    std::unique_ptr<uint8_t[]> h(new (std::nothrow) uint8_t[4096]);
+    if (!h) return size;
+    ssize_t rn = tt_pread_some(fd, h.get(), 4096, 0);
     if (rn < 0x40) return size;
     size_t n = (size_t)rn;
     uint32_t pe = 0; uint16_t nsec = 0, optsz = 0;
-    if (!tt_pe_parse_coff(h, n, &pe, nullptr, &nsec, &optsz)) return size;
+    if (!tt_pe_parse_coff(h.get(), n, &pe, nullptr, &nsec, &optsz)) return size;
     uint64_t sec = (uint64_t)pe + 24 + optsz;
     if (sec + 40ull * nsec > (uint64_t)n || (uint64_t)pe + 24 + 64 > (uint64_t)n) return size;
-    uint32_t hdrs = tt_pe_rd32(h + pe + 24 + 60);   /* SizeOfHeaders: the same offset in PE32 and PE32+ */
+    uint32_t hdrs = tt_pe_rd32(h.get() + pe + 24 + 60);   /* SizeOfHeaders: the same offset in PE32 and PE32+ */
     uint64_t end = hdrs > sec + 40ull * nsec ? hdrs : sec + 40ull * nsec;
     for (unsigned i = 0; i < nsec; i++) {
-        uint32_t raw = tt_pe_rd32(h + sec + 40 * i + 16), ptr = tt_pe_rd32(h + sec + 40 * i + 20);
+        uint32_t raw = tt_pe_rd32(h.get() + sec + 40 * i + 16), ptr = tt_pe_rd32(h.get() + sec + 40 * i + 20);
         if (raw && (uint64_t)ptr + raw > end) end = (uint64_t)ptr + raw;
     }
     end = (end + 0xFFF) & ~0xFFFull;

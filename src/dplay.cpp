@@ -2482,6 +2482,9 @@ static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool
                                     std::vector<DP4Obj::CachedSession> &out, std::vector<int> *keep_peers = nullptr,
                                     DP4Obj *live_owner = nullptr)
 {
+    constexpr size_t buf_cap = 8192;
+    std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[buf_cap]);
+    if (!buf) return;
     int64_t deadline = dp_now_ms() + wait_ms;
     for (;;) {
         if ((stop_flag && stop_flag->load(std::memory_order_acquire)) ||
@@ -2505,19 +2508,18 @@ static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool
         }
         if (csock < 0) { if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) usleep(10000); continue; }
 
-        uint8_t buf[8192];
         size_t got = 0;
         bool peer_closed = false;
         int64_t idle_ms = keep_peers ? 25 : 80;
         int64_t rdead = dp_now_ms() + idle_ms;
-        while (got < sizeof(buf)) {
+        while (got < buf_cap) {
             if ((stop_flag && stop_flag->load(std::memory_order_acquire)) ||
                 __atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) break;
             int64_t rrem = rdead - dp_now_ms();
             if (rrem <= 0) break;
             int rpr = tt_poll_fd_eintr(csock, POLLIN, rrem > INT_MAX ? INT_MAX : (int)rrem);
             if (rpr <= 0) break;
-            ssize_t n = recv(csock, buf + got, sizeof(buf) - got, 0);
+            ssize_t n = recv(csock, buf.get() + got, buf_cap - got, 0);
             if (n < 0) {
                 if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
                 peer_closed = true;
@@ -2534,13 +2536,13 @@ static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool
         size_t off = 0;
         while (off + sizeof(DP_SpHeader_) + sizeof(DP_EnumReply_) <= got) {
             DP_SpHeader_ sp_hdr{};
-            memcpy(&sp_hdr, buf + off, sizeof(sp_hdr));
+            memcpy(&sp_hdr, buf.get() + off, sizeof(sp_hdr));
             size_t msg_len = (size_t)(sp_hdr.mixed & 0xFFFFFu);
             if (msg_len < sizeof(DP_SpHeader_) + sizeof(DP_EnumReply_) || off + msg_len > got)
                 msg_len = got - off;
 
             DP_EnumReply_ rep{};
-            memcpy(&rep, buf + off + sizeof(DP_SpHeader_), sizeof(rep));
+            memcpy(&rep, buf.get() + off + sizeof(DP_SpHeader_), sizeof(rep));
             if (rep.header.magic != 0x79616c70u || rep.header.command != 1) {
                 off += msg_len;
                 continue;
@@ -2562,7 +2564,7 @@ static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool
                 size_t avail = (payload_len - (size_t)rep.nameOffset) / 2;
                 for (size_t i = 0; i < avail && i < 255; i++) {
                     WCHAR c = 0;
-                    memcpy(&c, buf + name_off + i * 2, 2);
+                    memcpy(&c, buf.get() + name_off + i * 2, 2);
                     if (!c) break;
                     cs.name_w.push_back(c);
                     cs.name_a.push_back(c < 0x80 ? (char)c : '?');

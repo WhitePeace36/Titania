@@ -45,7 +45,9 @@
 #include <stdarg.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <climits>
 #include <vector>
@@ -109,11 +111,12 @@ static bool ntdll_class_ok(const std::string &d) { return elf_class_ok(d + "/ntd
 } // namespace
 std::string tt_runtime_dir()
 {
-    char self[4096];
-    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    std::unique_ptr<char[]> self(new (std::nothrow) char[PATH_MAX]);
+    if (!self) return "";
+    ssize_t n = readlink("/proc/self/exe", self.get(), PATH_MAX - 1);
     if (n <= 0) return "";
     self[n] = 0;
-    std::string dir = dir_of(self);
+    std::string dir = dir_of(self.get());
     if (!TT_64) return dir;
     std::string base = dir.substr(dir.find_last_of('/') + 1);
     std::string cands[3] = { dir, dir + "/../x86_64" };
@@ -134,24 +137,27 @@ std::string tt_runtime_dir()
 const char *tt_runtime_binary_path(void)
 {
     static const std::string path = []() -> std::string {
-        char self[PATH_MAX];
-        if (!tt_exe_link_path("/proc/self/exe", self)) return "/proc/self/exe";
-        const char *base = strrchr(self, '/');
-        base = base ? base + 1 : self;
+        std::unique_ptr<char[]> self(new (std::nothrow) char[PATH_MAX]);
+        if (!self || !tt_exe_link_path("/proc/self/exe", self.get())) return "/proc/self/exe";
+        const char *base = strrchr(self.get(), '/');
+        base = base ? base + 1 : self.get();
         const size_t blen = strlen(base);
         constexpr size_t plen = sizeof("-preloader") - 1;
         if (blen < plen || strcmp(base + blen - plen, "-preloader")) return "/proc/self/exe";
         auto resolve = [](const std::string &cand) -> std::string {
             if (!elf_class_ok(cand)) return "";
-            char rp[PATH_MAX];
-            return realpath(cand.c_str(), rp) ? std::string(rp) : cand;
+            char *rp = realpath(cand.c_str(), nullptr);
+            if (!rp) return cand;
+            std::string out(rp);
+            free(rp);
+            return out;
         };
         std::string rtd = tt_runtime_dir();
         if (!rtd.empty()) {
             std::string p = resolve(rtd + "/titania");
             if (!p.empty()) return p;
         }
-        std::string p = resolve(dir_of(self) + (TT_64 ? "/wine64" : "/wine"));
+        std::string p = resolve(dir_of(self.get()) + (TT_64 ? "/wine64" : "/wine"));
         if (!p.empty()) return p;
         return "/proc/self/exe";
     }();

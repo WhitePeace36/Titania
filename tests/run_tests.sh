@@ -7552,6 +7552,7 @@ run "test_p4story_xa2mta_1440 (P4STORY-XA2-MTA-1 XAudio2 implicit MTA lifetime +
 run "test_h18_xmlrtf_1440 (Hunt-18 Slice 6: H18F-12 msxml .rodata/host-heap GUIDs + H18F-14 richedit/mshtml/shelllink/winspool cap removals)" "TEST_H18_XMLRTF_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h18_xmlrtf_1440.exe
 run "test_p137_stk64k_1440 (H19C-1 + SIB-STK64K-4/6: 4 KiB-commit thread stack guard-page safety for LSA/Audit/NCrypt/CryptXML/ESENT/MSHTML-XHR)" "TEST_P137_STK64K_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p137_stk64k_1440.exe
 run "test_p136_k32file_1440 (Push-136 SIB-STK64K-23 file/sync/services/dstorage/heap/kernelbase <4 KiB frames + uncapped limits)" "TEST_P136_K32FILE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p136_k32file_1440.exe
+run "test_stk64k_p2c_1440 (SIB-STK64K-23/24: <4KiB guest-callable stack frames on 4KiB-commit threads across core/path/net/rasapi)" "TEST_STK64K_P2C_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_stk64k_p2c_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

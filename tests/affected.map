@@ -16372,3 +16372,14 @@ src/dstorage.cpp                 ^test_p136_k32file_1440\b
 src/kernel32_heap.cpp            ^test_p136_k32file_1440\b
 src/kernelbase_internal_ext.cpp  ^test_p136_k32file_1440\b
 tests/test_p136_k32file_1440.c   ^test_p136_k32file_1440\b
+# test_stk64k_p2c_1440: SIB-STK64K-23 & SIB-STK64K-24 (<4KiB stack frames in core/path/net/crypto)
+src/process_env.cpp                  ^test_stk64k_p2c_1440\b
+src/file_path.cpp                    ^test_stk64k_p2c_1440\b
+src/loader_image.cpp                 ^test_stk64k_p2c_1440\b
+src/kernel32_ext.cpp                 ^test_stk64k_p2c_1440\b
+src/unixlib.cpp                      ^test_stk64k_p2c_1440\b
+src/rasapi32.cpp                     ^test_stk64k_p2c_1440\b
+src/ws2_32_sock.cpp                  ^test_stk64k_p2c_1440\b
+src/dplay.cpp                        ^test_stk64k_p2c_1440\b
+src/mssign32.cpp                     ^test_stk64k_p2c_1440\b
+tests/test_stk64k_p2c_1440.c         ^test_stk64k_p2c_1440\b

@@ -28,6 +28,7 @@
 #include <linux/magic.h>
 #include <set>
 #include <unordered_map>
+#include <memory>
 #include <new>
 #include "util/dos_device.h"
 #include "util/traced.h"
@@ -525,7 +526,7 @@ static bool drive_root_refused(const char *w, const char *u)
 /* W19-98 (RUN20 DJ): parse mandatory integrity label from user.wine.sd (default Medium 0x2000, NO_WRITE_UP = 1). */
 static bool file_mic_blocks_delete(const char *upath, DWORD caller_il, bool *has_sd_out)
 {
-    BYTE sbuf[4096];
+    BYTE sbuf[1024];
     std::vector<BYTE> big;
     const BYTE *b = sbuf;
     ssize_t n = getxattr(upath, "user.wine.sd", sbuf, sizeof sbuf);
@@ -544,12 +545,10 @@ static bool file_mic_blocks_delete(const char *upath, DWORD caller_il, bool *has
     *has_sd_out = true;
     /* LONG_SD ref: "TSD\x01" + 32-byte SHA-256 stored in <tt_prefix>/security/<hex> */
     if (n == 36 && b[0] == 'T' && b[1] == 'S' && b[2] == 'D' && b[3] == 1 && tt_prefix && *tt_prefix) {
-        char sp[PATH_MAX];
-        int k = snprintf(sp, sizeof sp, "%s/security/", tt_prefix);
-        if (k > 0 && (size_t)k + 65 < sizeof sp) {
-            for (int i = 0; i < 32; i++) snprintf(sp + k + i * 2, 3, "%02x", b[4 + i]);
-            if (tt_read_regular_file(sp, big, 65536) && !big.empty()) { b = big.data(); n = (ssize_t)big.size(); }
-        }
+        char hex[65];
+        for (int i = 0; i < 32; i++) snprintf(hex + i * 2, 3, "%02x", b[4 + i]);
+        std::string sp = std::string(tt_prefix) + "/security/" + hex;
+        if (tt_read_regular_file(sp.c_str(), big, 65536) && !big.empty()) { b = big.data(); n = (ssize_t)big.size(); }
     }
     DWORD label = 0x2000u, policy = 1u;
     if (n >= 22 && b[0] == 1 && b[1] == 0) {
@@ -851,7 +850,7 @@ static DWORD u8_GetFileAttributes(LPCSTR p)
         char dev[8];
         if (tt_path_device(p + 4, dev) == TT_PATH_DEVICE) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_FILE_ATTRIBUTES; }
     }
-    char u_sbo[PATH_MAX];
+    char u_sbo[512];
     char *u = nullptr;
     struct stat st;
     int res_state = 0;
@@ -1015,7 +1014,7 @@ static BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA 
         if (tt_path_device(p + 4, dev) == TT_PATH_DEVICE) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
     if (!strcmp(p, "\\\\?\\") || !strcmp(p, "\\??\\")) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
-    char u_sbo[PATH_MAX];
+    char u_sbo[512];
     char *u = nullptr;
     int res_state = 0;
     if (DWORD err = tt_ads_resolve_unix_ex(p, u_sbo, sizeof u_sbo, &u, nullptr, nullptr, nullptr, &res_state)) { tt_set_last_error(err); return FALSE; }
@@ -1179,12 +1178,13 @@ static bool backup_stays(const char *ub, const char *ud, const char *us)
 /* p, or a link on the way from p to its file, is the entry b */
 static bool leads_to(std::string p, const char *b)
 {
-    char t[PATH_MAX];
+    std::unique_ptr<char[]> t(new (std::nothrow) char[PATH_MAX]);
+    if (!t) return false;
     for (int i = 0; i < 40 /* the kernel's limit */; i++) {
         if (tt_same_entry(p.c_str(), b)) return true;
-        ssize_t n = readlink(p.c_str(), t, sizeof t);
+        ssize_t n = readlink(p.c_str(), t.get(), PATH_MAX);
         if (n <= 0) return false;
-        p.replace(*t == '/' ? 0 : p.rfind('/') + 1, std::string::npos, t, (size_t)n);
+        p.replace(t[0] == '/' ? 0 : p.rfind('/') + 1, std::string::npos, t.get(), (size_t)n);
     }
     return false;
 }
@@ -1596,16 +1596,6 @@ static bool peb_cwd_w(std::u16string &out)
     return true;
 }
 
-static DWORD u8_GetCurrentDirectory(DWORD n, LPSTR buf)
-{
-    std::u16string ws;
-    char *w = peb_cwd_w(ws) ? tt_w2u((const WCHAR *)ws.c_str(), (int)ws.size()) : tt_cwd_get();
-    if (!w) return 0;
-    DWORD l = (DWORD)strlen(w);
-    if (l >= n) { free(w); return l + 1; }
-    memcpy(buf, w, l + 1); free(w);
-    return l;
-}
 static WINAPI DWORD tt_GetCurrentDirectoryW(DWORD n, LPWSTR buf)
 {
     std::u16string ws;
@@ -1617,11 +1607,12 @@ static WINAPI DWORD tt_GetCurrentDirectoryW(DWORD n, LPWSTR buf)
         buf[l] = 0;
         return l;
     }
-    char tmp[PATH_MAX + 8]; DWORD l = u8_GetCurrentDirectory(sizeof tmp, tmp);
-    if (!l) return 0;
+    char *tmp = tt_cwd_get();
+    if (!tmp) return 0;
     WCHAR *w = tt_u2w(tmp, -1);
+    free(tmp);
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    l = (DWORD)tt_wcslen(w);
+    DWORD l = (DWORD)tt_wcslen(w);
     if (l >= n) { free(w); return l + 1; }
     if (!buf || !tt_mem_writable(buf, (size_t)(l + 1) * 2)) { free(w); tt_set_last_error(buf ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return 0; }
     memcpy(buf, w, (l + 1) * 2); free(w);
@@ -1629,7 +1620,6 @@ static WINAPI DWORD tt_GetCurrentDirectoryW(DWORD n, LPWSTR buf)
 }
 DWORD tt_cwd_w(DWORD n, WCHAR *buf) { return tt_GetCurrentDirectoryW(n, buf); }   /* (rtl_path.cpp) */
 DWORD tt_rtl_full_path(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_part, ULONG *type_out);   /* rtl_path.cpp */
-static void full_path(const char *in, char *out, size_t n);
 static std::string full_path_str(const char *in);
 /* the process keeps the Windows string, as given ("c:\\" stays lowercase, Win11), and a 32-bit one does not report
  * C:\windows\system32 as the SysWOW64 that redirection made of it (relative names resolve through the string with
@@ -1642,11 +1632,16 @@ static BOOL u8_SetCurrentDirectory(LPCSTR p)
     if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && p[2] == '\0') {
         int drv = (p[0] >= 'a' ? p[0] - 'a' : p[0] - 'A');
         if (!drive_present(drv)) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
-        char cur[PATH_MAX * 2] = "";
-        if (u8_GetCurrentDirectory(sizeof cur, cur) >= 2 && cur[1] == ':' &&
-            ((cur[0] >= 'a' ? cur[0] - 'a' : cur[0] - 'A') == drv)) {
-            return TRUE;
+        std::u16string ws;
+        char cur_drv = 0;
+        if (peb_cwd_w(ws)) {
+            if (ws.size() >= 2 && ws[1] == u':') cur_drv = (char)ws[0];
+        } else if (char *cw = tt_cwd_get()) {
+            if (cw[0] && cw[1] == ':') cur_drv = cw[0];
+            free(cw);
         }
+        if (cur_drv && ((cur_drv >= 'a' ? cur_drv - 'a' : cur_drv - 'A') == drv))
+            return TRUE;
         char ev[4] = { '=', (char)('A' + drv), ':', 0 };
         if (char *ed = tt_env_get(ev)) {
             bool bare_drive = ((ed[0] >= 'A' && ed[0] <= 'Z') || (ed[0] >= 'a' && ed[0] <= 'z')) && ed[1] == ':' && !ed[2];
@@ -1683,8 +1678,7 @@ static BOOL u8_SetCurrentDirectory(LPCSTR p)
                     cw.erase(0, 4);
                 if (cw.size() >= 2 && cw[1] == ':') {
                     while (cw.size() > 3 && cw.back() == '\\') cw.pop_back();
-                    char host[PATH_MAX];
-                    if (getcwd(host, sizeof host)) tt_cwd_set(cw.c_str(), host);   /* also the same directory in another case (Win11 26100) */
+                    if (char *host = getcwd(nullptr, 0)) { tt_cwd_set(cw.c_str(), host); free(host); }   /* also the same directory in another case (Win11 26100) */
                 }
             }
         }
@@ -1716,13 +1710,13 @@ static DWORD copy_out_w(const char *s, LPWSTR buf, DWORD n)
 /* GetTempPath: the first of TMP, TEMP, USERPROFILE that is set, else the Windows directory; as a full path
  * ("C:" is the current directory of C:) with one trailing backslash. A variable set to "" is taken too: the
  * result is "\\" alone (Windows 11; libuv tmpdir; bug: the next variable was used) */
-static DWORD u8_GetTempPath(DWORD n, LPSTR buf, DWORD *need_w = nullptr)
+static std::string u8_GetTempPath(DWORD *need_w = nullptr)
 {
     char *t = nullptr;
     for (const char *v : { "TMP", "TEMP", "USERPROFILE" })
         if ((t = tt_env_get(v))) break;
-    char p[PATH_MAX * 2] = "";
-    if (!t || *t) full_path(t ? t : "C:\\windows", p, sizeof p - 1);
+    std::string p;
+    if (!t || *t) p = full_path_str(t ? t : "C:\\windows");
     if (need_w) {
         /* the W size Windows asks for when the buffer is too small: the variable as written plus a backslash and the
          * terminator, even when the full path is shorter ("C:\\a\\..\\b" asks for 11, not 6) */
@@ -1732,20 +1726,19 @@ static DWORD u8_GetTempPath(DWORD n, LPSTR buf, DWORD *need_w = nullptr)
         free(w);
     }
     free(t);
-    size_t l = strlen(p);
-    if (!l || p[l - 1] != '\\') { p[l] = '\\'; p[l + 1] = 0; }
-    return copy_out_u8(p, buf, n);
+    if (p.empty() || p.back() != '\\') p.push_back('\\');
+    return p;
 }
 /* The W function clears what it does not use (Windows): all n characters when the path does not fit, else from
  * the path's end up to n, at most 32767 characters. The A function leaves the rest alone. */
 static WINAPI DWORD tt_GetTempPathW(DWORD n, LPWSTR buf)
 {
-    char p[PATH_MAX * 2]; DWORD need = 0; u8_GetTempPath(sizeof p, p, &need);
-    DWORD r = copy_out_w(p, buf, n), cap = n < 32767 ? n : 32767;
+    DWORD need = 0; std::string p = u8_GetTempPath(&need);
+    DWORD r = copy_out_w(p.c_str(), buf, n), cap = n < 32767 ? n : 32767;
     if (buf && n) {
         if (r == n + 1) {
             /* Win11: when cap == L (1 WCHAR short of trailing '\' + NUL), writes L-1 chars + NUL */
-            WCHAR *w = tt_u2w(p, -1);
+            WCHAR *w = tt_u2w(p.c_str(), -1);
             if (w) { memcpy(buf, w, (size_t)(n - 1) * sizeof(WCHAR)); buf[n - 1] = 0; free(w); }
         } else {
             DWORD from = r < n ? r : 0;
@@ -1753,7 +1746,7 @@ static WINAPI DWORD tt_GetTempPathW(DWORD n, LPWSTR buf)
         }
     }
     if (r > n && need > r) return need;
-    return p[0] == '\\' && !p[1] ? 2 : r;   /* a variable set to "": "\\" and 2, also when it fits (Win11) */
+    return p == "\\" ? 2 : r;   /* a variable set to "": "\\" and 2, also when it fits (Win11) */
 }
 static WINAPI DWORD tt_GetTempPath2W(DWORD n, LPWSTR buf) { return tt_GetTempPathW(n, buf); }
 /* GetTempFileName (B2): the name is built in a MAX_PATH buffer: a directory longer than MAX_PATH - 14
@@ -1886,12 +1879,6 @@ static std::string full_path_str(const char *in)
     std::string r = u ? u : "";
     free(u); free(f); free(w);
     return r;
-}
-static void full_path(const char *in, char *out, size_t n)
-{
-    out[0] = 0;
-    std::string s = full_path_str(in);
-    if (!s.empty() && s.size() < n) memcpy(out, s.c_str(), s.size() + 1);
 }
 /* in the file functions' code page: a backslash may be a DBCS trail byte, so the file part is found
  * by character */
@@ -2141,18 +2128,17 @@ bool tt_file::drive_present(int i)
     if (i == 2) return true;
     if (i == 25) return !tt_no_z_drive();
     if (tt_no_z_exe_drive_root((char)('a' + i))) return true;
-    char link[PATH_MAX]; struct stat st;
-    snprintf(link, sizeof link, "%s/dosdevices/%c:", tt_prefix, 'a' + i);
-    return !stat(link, &st) && S_ISDIR(st.st_mode);
+    std::string link = std::string(tt_prefix) + "/dosdevices/" + (char)('a' + i) + ":";
+    struct stat st;
+    return !stat(link.c_str(), &st) && S_ISDIR(st.st_mode);
 }
 uint32_t tt_drive_lists;   /* atomic: how often the drives or the disks (fingerprint.cpp) were listed, for the hook below */
 /* the letters with a link in dosdevices (bit 0: A), read at once and not a look at each of 24 names; all when it cannot be read */
 uint32_t tt_drive_links(void)
 {
     uint32_t links = 0;
-    char dir[PATH_MAX];
-    snprintf(dir, sizeof dir, "%s/dosdevices", tt_prefix);
-    if (DIR *d = opendir(dir)) {
+    std::string dir = std::string(tt_prefix) + "/dosdevices";
+    if (DIR *d = opendir(dir.c_str())) {
         while (dirent *e = tt_readdir(d)) {
             char l = e->d_name[0] | 0x20;   /* ("D:" where the host's file system ignores case) */
             if (l >= 'a' && l <= 'z' && e->d_name[1] == ':' && !e->d_name[2]) links |= 1u << (l - 'a');
@@ -2212,10 +2198,10 @@ static UINT unix_drive_type(const char *u)
  * DRIVE_REMOVABLE), as Windows answers per mounted volume. The other drives (dosdevices links) get their volume's type. */
 static bool cur_dir_w(std::u16string &out)
 {
-    WCHAR stk[MAX_PATH * 4];
-    DWORD n = tt_GetCurrentDirectoryW(MAX_PATH * 4, stk);
+    WCHAR stk[512];
+    DWORD n = tt_GetCurrentDirectoryW(512, stk);
     if (!n) return false;
-    if (n < MAX_PATH * 4) { out.assign((const char16_t *)stk, n); return true; }
+    if (n < 512) { out.assign((const char16_t *)stk, n); return true; }
     for (int tries = 0; tries < 4; tries++) {
         out.resize(n);
         DWORD n2 = tt_GetCurrentDirectoryW(n, (LPWSTR)out.data());
@@ -2227,10 +2213,10 @@ static bool cur_dir_w(std::u16string &out)
 }
 static bool full_path_w(LPCWSTR p, std::u16string &out)
 {
-    WCHAR stk[MAX_PATH * 4];
-    DWORD n = tt_GetFullPathNameW(p, MAX_PATH * 4, stk, NULL);
+    WCHAR stk[512];
+    DWORD n = tt_GetFullPathNameW(p, 512, stk, NULL);
     if (!n) return false;
-    if (n < MAX_PATH * 4) { out.assign((const char16_t *)stk, n); return true; }
+    if (n < 512) { out.assign((const char16_t *)stk, n); return true; }
     for (int tries = 0; tries < 4; tries++) {
         out.resize(n);
         DWORD n2 = tt_GetFullPathNameW(p, n, (LPWSTR)out.data(), NULL);
@@ -2425,11 +2411,11 @@ __attribute__((noinline)) bool tt_volume_root(LPCWSTR r, int *drive)   /* false:
                     return false;
                 }
                 char *lu = tt_win_to_unix(rp.substr(0, rp.size() - 1).c_str());
-                char lt[PATH_MAX];
-                ssize_t ln = lu ? readlink(lu, lt, sizeof lt - 1) : -1;
+                std::unique_ptr<char[]> lt(lu ? new (std::nothrow) char[PATH_MAX] : nullptr);
+                ssize_t ln = lt ? readlink(lu, lt.get(), PATH_MAX - 1) : -1;
                 if (ln <= 0) { free(lu); break; }
                 lt[ln] = 0;
-                std::string abs = lt[0] == '/' ? std::string(lt) : std::string(lu).substr(0, std::string(lu).rfind('/') + 1) + lt;
+                std::string abs = lt[0] == '/' ? std::string(lt.get()) : std::string(lu).substr(0, std::string(lu).rfind('/') + 1) + lt.get();
                 free(lu);
                 char *lw = tt_unix_to_win(abs.c_str());
                 if (!lw) break;
@@ -2523,8 +2509,13 @@ static bool case_alias_target(const char *full, const char *name)
 bool tt_dir_case_alias(const char *dir, const struct dirent *e)
 {
     if (e->d_type != DT_LNK && e->d_type != DT_UNKNOWN) return false;
-    char full[PATH_MAX];
-    snprintf(full, sizeof full, "%s/%s", dir, e->d_name);
+    char full_sbo[512];
+    std::string full_heap;
+    const char *full = full_sbo;
+    if ((size_t)snprintf(full_sbo, sizeof full_sbo, "%s/%s", dir, e->d_name) >= sizeof full_sbo) {
+        full_heap = std::string(dir) + "/" + e->d_name;
+        full = full_heap.c_str();
+    }
     struct stat st;
     if (e->d_type == DT_UNKNOWN && (lstat(full, &st) || !S_ISLNK(st.st_mode))) return false;   /* no d_type (some FUSE, NFS) */
     return case_alias_target(full, e->d_name) && !stat(full, &st);   /* a dangling pair (Foo -> foo, foo -> Foo) stays */
@@ -3589,18 +3580,20 @@ static WINAPI BOOL tt_ReplaceFileA(LPCSTR replaced, LPCSTR replacement, LPCSTR b
 static WINAPI BOOL tt_CopyFileA(LPCSTR a, LPCSTR b, BOOL fail) { tt::AU x(a, FCP), y(b, FCP); return u8_CopyFile(x, y, fail); }
 static WINAPI DWORD tt_GetCurrentDirectoryA(DWORD n, LPSTR buf)
 {
-    char tmp[PATH_MAX + 8];
-    DWORD l = u8_GetCurrentDirectory(sizeof tmp, tmp);
-    if (!l || l >= sizeof tmp) return 0;
+    std::u16string ws;
+    char *tmp = peb_cwd_w(ws) ? tt_w2u((const WCHAR *)ws.c_str(), (int)ws.size()) : tt_cwd_get();
+    if (!tmp) return 0;
     tt::UA a(tmp, tt_file_cp());
+    if (!a.c_str()) { free(tmp); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     DWORD al = (DWORD)strlen(a);
-    if (al >= n || !buf) return al + 1;
-    if (!tt_mem_writable(buf, al + 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (al >= n || !buf) { free(tmp); return al + 1; }
+    if (!tt_mem_writable(buf, al + 1)) { free(tmp); tt_set_last_error(ERROR_NOACCESS); return 0; }
     memcpy(buf, a, al + 1);
+    free(tmp);
     return al;
 }
 static WINAPI BOOL tt_SetCurrentDirectoryA(LPCSTR p) { return u8_SetCurrentDirectory(tt::AU(p, FCP)); }
-static WINAPI DWORD tt_GetTempPathA(DWORD n, LPSTR buf) { char p[PATH_MAX * 2]; u8_GetTempPath(sizeof p, p); return copy_out_a(p, buf, n); }
+static WINAPI DWORD tt_GetTempPathA(DWORD n, LPSTR buf) { std::string p = u8_GetTempPath(); return copy_out_a(p.c_str(), buf, n); }
 /* GetTempPath2: SYSTEM processes get C:\Windows\SystemTemp; a program's process never runs as SYSTEM */
 static WINAPI DWORD tt_GetTempPath2A(DWORD n, LPSTR buf) { return tt_GetTempPathA(n, buf); }
 static WINAPI UINT tt_GetTempFileNameA(LPCSTR dir, LPCSTR pre, UINT unique, LPSTR out)

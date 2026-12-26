@@ -62,6 +62,7 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cp
 #include <errno.h>
 #include <signal.h>
 #include <unistd.h>
+#include <memory>
 #include <new>
 
 namespace {
@@ -1636,13 +1637,18 @@ static bool collect_remote_modules_h(HANDLE hp, DWORD pid, std::vector<remote_mo
     if (tt_vm_target_nt(hp, 0x10 /* PROCESS_VM_READ */, &vpid)) { *err_out = ERROR_PARTIAL_COPY; return false; }
     if (hold) pidfd = hold->u.process.pidfd;
     /* one system call for the pieces; one by one through ReadProcessMemory, which knows more kinds of memory, if that fails */
+    std::unique_ptr<iovec[]> iov_buf(new (std::nothrow) iovec[2 * TT_LDR_PARTS]);
     auto gather = [&](const tt_ldr_part *part, int n) -> bool {
-        struct iovec l[TT_LDR_PARTS], r[TT_LDR_PARTS]; size_t sum = 0;
+        size_t sum = 0;
         for (int i = 0; i < n; i++) {
             if (!part[i].at || part[i].at > ~(uintptr_t)0 - part[i].n) return false;
-            l[i] = { part[i].to, part[i].n }; r[i] = { (void *)(uintptr_t)part[i].at, part[i].n }; sum += part[i].n;
+            sum += part[i].n;
         }
-        if (vpid && process_vm_readv(vpid, l, (unsigned long)n, r, (unsigned long)n, 0) == (ssize_t)sum) return true;
+        if (vpid && iov_buf && n <= TT_LDR_PARTS) {
+            iovec *l = iov_buf.get(), *r = l + TT_LDR_PARTS;
+            for (int i = 0; i < n; i++) { l[i] = { part[i].to, part[i].n }; r[i] = { (void *)(uintptr_t)part[i].at, part[i].n }; }
+            if (process_vm_readv(vpid, l, (unsigned long)n, r, (unsigned long)n, 0) == (ssize_t)sum) return true;
+        }
         for (int i = 0; i < n; i++) if (!rread((uintptr_t)part[i].at, part[i].to, part[i].n)) return false;
         return true;
     };
@@ -2377,15 +2383,20 @@ static bool wow64_host_rpm(HANDLE p, pid_t pid, const void *addr, void *buf, SIZ
         }
         /* Copy via process_vm_writev(getpid(), ...) so bad/PAGE_GUARD/concurrently-unmapped guest buf
          * never faults and never strips PAGE_GUARD before tt_ReadProcessMemory's single check. */
-        uint8_t hdr[0x1000];
-        if (off < sizeof hdr) wow64_build_pe64_hdr(hdr, base, (uint32_t)msz);
+        constexpr size_t hdr_sz = 0x1000;
+        std::unique_ptr<uint8_t[]> hdr;
+        if (off < hdr_sz) {
+            hdr.reset(new (std::nothrow) uint8_t[hdr_sz]);
+            if (!hdr) { *got_out = -1; *err_out = ENOMEM; return true; }
+            wow64_build_pe64_hdr(hdr.get(), base, (uint32_t)msz);
+        }
         static const uint8_t zero_page[0x1000] = {};
         size_t done_b = 0;
         while (done_b < take) {
             size_t cur_off = off + done_b;
-            const uint8_t *src = cur_off < sizeof hdr ? (hdr + cur_off) : zero_page;
-            size_t chunk = cur_off < sizeof hdr
-                ? std::min<size_t>(take - done_b, sizeof hdr - cur_off)
+            const uint8_t *src = cur_off < hdr_sz ? (hdr.get() + cur_off) : zero_page;
+            size_t chunk = cur_off < hdr_sz
+                ? std::min<size_t>(take - done_b, hdr_sz - cur_off)
                 : std::min<size_t>(take - done_b, sizeof zero_page);
             struct iovec li = { (void *)src, chunk }, ri = { (uint8_t *)buf + done_b, chunk };
             ssize_t w = process_vm_writev(getpid(), &li, 1, &ri, 1, 0);
@@ -2571,8 +2582,17 @@ static WINAPI DWORD tt_K32GetModuleFileNameExW(HANDLE p, HMODULE h, WCHAR *buf, 
     if (!len) { tt_set_last_nt_error((NTSTATUS)0xC0000023u /* STATUS_BUFFER_TOO_SMALL */); return 0; }
     if (!psapi_check_proc(p, h ? 0x400 : 0x1400, h ? 0x10 : 0)) return 0;
     DWORD saved = tt_get_last_error();
-    WCHAR w[2048];
-    DWORD n = psapi_module_filename_w(p, h, w, 2048);
+    WCHAR w_sbo[512];
+    std::unique_ptr<WCHAR[]> w_dyn;
+    WCHAR *w = w_sbo;
+    DWORD cap = 512;
+    if (len > 512) {
+        w_dyn.reset(new (std::nothrow) WCHAR[2048]);
+        if (!w_dyn) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+        w = w_dyn.get();
+        cap = 2048;
+    }
+    DWORD n = psapi_module_filename_w(p, h, w, cap);
     if (!n) return 0;
     if (!buf || !tt_mem_writable(buf, (size_t)std::min<DWORD>(n + 1, len) * sizeof(WCHAR)))
         return set_error_ret(buf ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER, 0);
@@ -2587,8 +2607,16 @@ static WINAPI DWORD tt_K32GetModuleFileNameExA(HANDLE p, HMODULE h, char *buf, D
     if (!len) { tt_set_last_nt_error((NTSTATUS)0xC0000023u /* STATUS_BUFFER_TOO_SMALL */); return 0; }
     if (!psapi_check_proc(p, h ? 0x400 : 0x1400, h ? 0x10 : 0)) return 0;
     DWORD saved = tt_get_last_error();
-    WCHAR w[2048];
-    DWORD n = psapi_module_filename_w(p, h, w, 2048);
+    WCHAR w_sbo[512];
+    std::unique_ptr<WCHAR[]> w_dyn;
+    WCHAR *w = w_sbo;
+    DWORD n = psapi_module_filename_w(p, h, w, 512);
+    if (n == 511) {
+        w_dyn.reset(new (std::nothrow) WCHAR[2048]);
+        if (!w_dyn) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+        w = w_dyn.get();
+        n = psapi_module_filename_w(p, h, w, 2048);
+    }
     if (!n) return 0;
     if (len == 1) { tt_set_last_error(saved); return 0; }
     if (!buf) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
@@ -3522,14 +3550,16 @@ static bool remote_read_limits(tt_object *o, pid_t pid, uint64_t *tmax_out, uint
     {
         char mp[48]; snprintf(mp, sizeof mp, "/proc/%d/maps", (int)pid);
         if (FILE *f = fopen(mp, "re")) {
-            char line[4096 + 128];
-            while (fgets(line, sizeof line, f)) {
+            char *line = nullptr;
+            size_t lcap = 0;
+            while (getline(&line, &lcap, f) > 0) {
                 unsigned long long lo, hi; char perms[5];
                 if (sscanf(line, "%llx-%llx %4s", &lo, &hi, perms) != 3) continue;
                 if (hi > UINT64_C(0x100000000)) has_above_4g = true;
                 if (lo <= 0x7FFF0000ull && hi > 0x7FFF0000ull && perms[0] == '-' && perms[1] == '-' && perms[2] == '-') has_high_seal = true;
                 if (strstr(line, "[stack]") && hi > lo) { slo = lo; shi = hi; }
             }
+            free(line);
             fclose(f);
         }
     }
@@ -3712,11 +3742,12 @@ static int maps_class(pid_t pid, uintptr_t a, size_t n, size_t *wr, uint64_t tma
     char p[48]; snprintf(p, sizeof p, "/proc/%d/maps", (int)pid);
     FILE *f = fopen(p, "re");
     if (!f) return 0;
-    char line[4096 + 128];
+    char *line = nullptr;
+    size_t lcap = 0;
     uintptr_t at = a, end = a + n < a ? UINTPTR_MAX : a + n;
     if (tmax && tmax < UINTPTR_MAX && end > (uintptr_t)(tmax + 1)) end = (uintptr_t)(tmax + 1);
     int cls = 0;
-    while (fgets(line, sizeof line, f)) {
+    while (getline(&line, &lcap, f) > 0) {
         unsigned long long lo, hi; char perms[5];
         if (sscanf(line, "%llx-%llx %4s", &lo, &hi, perms) != 3 || lo > UINTPTR_MAX) continue;
         if (strstr(line, "[stack]") || strstr(line, "[heap]") || strstr(line, "[vdso]") || strstr(line, "[vvar")) continue;
@@ -3730,6 +3761,7 @@ static int maps_class(pid_t pid, uintptr_t a, size_t n, size_t *wr, uint64_t tma
         at = h;
         if (at >= end) break;
     }
+    free(line);
     fclose(f);
     if (cls) *wr = at >= end ? (size_t)(end - a) : (size_t)(at - a);
     return cls;
@@ -5396,18 +5428,22 @@ NTSTATUS tt_local_mapped_filename(const void *addr, std::u16string *out)
     });
     if (unix_path.empty() && win_path.empty() && !tt_image_view_win_path(addr, &win_path)) {
         extern int tt_procmap_query_path(uintptr_t addr, char *out, size_t out_sz, uint64_t *ino_out);
-        char path[4096] = "";
-        int pr = tt_procmap_query_path((uintptr_t)addr, path, sizeof path, nullptr);
+        std::unique_ptr<char[]> path(new (std::nothrow) char[4096]);
+        if (!path) return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
+        path[0] = 0;
+        int pr = tt_procmap_query_path((uintptr_t)addr, path.get(), 4096, nullptr);
         if (pr > 0) {
-            if (path[0] == '/') unix_path = path;
+            if (path[0] == '/') unix_path = path.get();
         } else if (pr < 0) {
             FILE *f = fopen("/proc/self/maps", "re");
-            char line[4096];
-            while (f && fgets(line, sizeof line, f)) {
+            char *line = nullptr;
+            size_t lcap = 0;
+            while (f && getline(&line, &lcap, f) > 0) {
                 unsigned long lo, hi;
                 path[0] = 0;
-                if (sscanf(line, "%lx-%lx %*s %*s %*s %*s %4095[^\n]", &lo, &hi, path) >= 2 && (uintptr_t)addr >= lo && (uintptr_t)addr < hi) { if (path[0] == '/') unix_path = path; break; }
+                if (sscanf(line, "%lx-%lx %*s %*s %*s %*s %4095[^\n]", &lo, &hi, path.get()) >= 2 && (uintptr_t)addr >= lo && (uintptr_t)addr < hi) { if (path[0] == '/') unix_path = path.get(); break; }
             }
+            free(line);
             if (f) fclose(f);
         }
         extern bool tt_shobj_host_path(const char *path);   /* shobj.cpp */
@@ -5437,15 +5473,16 @@ NTSTATUS tt_local_mapped_filename(const void *addr, std::u16string *out)
 static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, DWORD size)
 {
     if (!size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0);
-    union { UNICODE_STRING us; char raw[sizeof(UNICODE_STRING) + 2048 * sizeof(WCHAR)]; } q;
+    union { UNICODE_STRING us; char raw[sizeof(UNICODE_STRING) + 512 * sizeof(WCHAR)]; } q;
     SIZE_T ret = 0;
     NTSTATUS st = tt_nt_query_virtual_memory_internal(p, addr, 2 /* MemoryMappedFilenameInformation */, &q, sizeof q, &ret);
-    std::vector<char> dyn;
+    std::unique_ptr<char[]> dyn;
     const UNICODE_STRING *us = &q.us;
-    if (st == (NTSTATUS)0x80000005 /* STATUS_BUFFER_OVERFLOW */ && ret > sizeof q && ret <= 131072) {
-        dyn.resize(ret);
-        st = tt_nt_query_virtual_memory_internal(p, addr, 2, dyn.data(), dyn.size(), &ret);
-        us = (const UNICODE_STRING *)dyn.data();
+    if (st == (NTSTATUS)0x80000005 /* STATUS_BUFFER_OVERFLOW */ && ret > sizeof q) {
+        dyn.reset(new (std::nothrow) char[ret]);
+        if (!dyn) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+        st = tt_nt_query_virtual_memory_internal(p, addr, 2, dyn.get(), ret, &ret);
+        us = (const UNICODE_STRING *)dyn.get();
     }
     if (st) {
         tt_set_last_nt_error(st); return 0;
@@ -5467,10 +5504,23 @@ static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, D
 static WINAPI DWORD tt_K32GetMappedFileNameA(HANDLE p, void *addr, char *buf, DWORD size)
 {
     if (!size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0);
-    WCHAR w[2048]; DWORD n = tt_K32GetMappedFileNameW(p, addr, w, 2048);
+    WCHAR w_sbo[512];
+    std::unique_ptr<WCHAR[]> w_dyn;
+    WCHAR *w = w_sbo;
+    DWORD cap = 512;
+    DWORD n = tt_K32GetMappedFileNameW(p, addr, w, cap);
+    while (n == cap && tt_get_last_error() == ERROR_INSUFFICIENT_BUFFER && cap <= (DWORD)(SIZE_MAX / (2 * sizeof(WCHAR)))) {
+        cap *= 2;
+        w_dyn.reset(new (std::nothrow) WCHAR[cap]);
+        if (!w_dyn) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+        w = w_dyn.get();
+        n = tt_K32GetMappedFileNameW(p, addr, w, cap);
+    }
     if (!n) return 0;
     if (!buf) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    char *u = tt_w2acp(w, -1); DWORD l = (DWORD)strlen(u);
+    char *u = tt_w2acp(w, -1);
+    if (!u) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+    DWORD l = (DWORD)strlen(u);
     if (l >= size) {
         memcpy(buf, u, size - 1); buf[size - 1] = 0;
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
