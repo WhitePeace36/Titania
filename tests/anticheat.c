@@ -157,14 +157,19 @@ static void cmd_eos_boot(int on, int own_dir)
     }
 #endif
     /* the game, started without CreateProcess: fork + execve of this process's Linux program with the Linux
-     * environment; argv[1] is this program's Linux path */
+     * environment; argv[1] is this program's Linux path (or cmdline[0] when Titania rewrote argv in place) */
     DWORD clen, elen;
     char *cmdl = slurp("Z:\\proc\\self\\cmdline", &clen), *env = slurp("Z:\\proc\\self\\environ", &elen);
     CHECK(cmdl && env && clen > strlen(cmdl) + 1);
     if (!cmdl || !env) return;
-    static char mode[] = "eos-game", flag[2];
+    static char mode[] = "eos-game", flag[2], modpath[MAX_PATH];
     flag[0] = on ? '1' : '0';
-    char *argv[] = { cmdl, cmdl + strlen(cmdl) + 1, mode, flag, NULL };
+    size_t c0len = strlen(cmdl);
+    int rewritten = (c0len >= 4 && !memcmp(cmdl + c0len - 4, ".exe", 4));
+    if (rewritten) CHECK(GetModuleFileNameA(NULL, modpath, sizeof modpath) > 0);
+    char *argv[] = { rewritten ? "/proc/self/exe" : cmdl,
+                     rewritten ? modpath : cmdl + c0len + 1,
+                     mode, flag, NULL };
     static char *envp[1024]; int n = 0;
     for (char *p = env; p < env + elen && n < 1023; p += strlen(p) + 1) envp[n++] = p;
     envp[n] = NULL;

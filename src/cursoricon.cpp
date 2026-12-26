@@ -1510,6 +1510,71 @@ bool tt_cursoricon_is_application(HICON h)
     icon_obj *o = i < icons.size() ? icons[i] : nullptr;
     return o && o->is_icon && !o->module && o->res_id == 32512;
 }
+namespace {
+struct exe_grp_ctx { bool found; WORD id; wstring16 name; };
+}
+static WINAPI BOOL exe_grp_enum_cb(HMODULE, LPCWSTR, LPCWSTR name, LONG_PTR lp)
+{
+    auto *c = (exe_grp_ctx *)lp;
+    c->found = true;
+    if ((uintptr_t)name < 0x10000) c->id = (WORD)(uintptr_t)name;
+    else c->name = name;
+    return FALSE;
+}
+/* Decode all distinct native sizes from the main .exe's first RT_GROUP_ICON resource (premultiplied
+ * ARGB, highest bpp per size) without allocating HICON handles or clobbering LastError. */
+void tt_cursoricon_exe_icons(void (*cb)(int w, int h, const uint32_t *px, void *ctx), void *ctx)
+{
+    if (!cb) return;
+    DWORD saved_err = tt_get_last_error();
+    HMODULE mod = api<HMODULE (WINAPI *)(LPCWSTR)>("kernel32", "GetModuleHandleW")(nullptr);
+    if (!mod) { tt_set_last_error(saved_err); return; }
+    exe_grp_ctx gc = { false, 0, {} };
+    typedef BOOL (WINAPI *enum_fn_t)(HMODULE, LPCWSTR, BOOL (WINAPI *)(HMODULE, LPCWSTR, LPCWSTR, LONG_PTR), LONG_PTR);
+    api<enum_fn_t>("kernel32", "EnumResourceNamesW")(mod, (LPCWSTR)(uintptr_t)14 /* RT_GROUP_ICON */, exe_grp_enum_cb, (LONG_PTR)&gc);
+    if (gc.found) {
+        LPCWSTR gname = gc.name.empty() ? (LPCWSTR)(uintptr_t)gc.id : gc.name.c_str();
+        DWORD gsize = 0;
+        const BYTE *grp = resource(mod, gname, (LPCWSTR)(uintptr_t)14, &gsize);
+        if (grp && gsize >= sizeof(icondir) && tt_mem_readable(grp, gsize)) {
+            icondir hdr;
+            memcpy(&hdr, grp, sizeof hdr);
+            if (!hdr.reserved && hdr.type == 1 && hdr.count > 0) {
+                size_t max_entries = (gsize - sizeof(icondir)) / sizeof(grpiconentry);
+                size_t cnt = std::min<size_t>(hdr.count, std::min<size_t>(max_entries, 64u));
+                struct cand { grpiconentry e; int bpp; };
+                std::vector<cand> cands;
+                cands.reserve(cnt);
+                for (size_t i = 0; i < cnt; i++) {
+                    grpiconentry e;
+                    memcpy(&e, grp + sizeof(icondir) + i * sizeof(grpiconentry), sizeof e);
+                    int bpp = e.bpp ? e.bpp : (e.colors == 2 ? 1 : e.colors == 16 ? 4 : 8);
+                    cands.push_back({ e, bpp });
+                }
+                std::stable_sort(cands.begin(), cands.end(), [](const cand &a, const cand &b) {
+                    if (a.bpp != b.bpp) return a.bpp > b.bpp;
+                    return a.e.bytes > b.e.bytes;
+                });
+                std::vector<int> seen_sizes;
+                for (const cand &c : cands) {
+                    DWORD isz = 0;
+                    const BYTE *img = resource(mod, (LPCWSTR)(uintptr_t)c.e.id, (LPCWSTR)(uintptr_t)3 /* RT_ICON */, &isz);
+                    if (!img || isz < 12u || !tt_mem_readable(img, isz)) continue;
+                    icon_obj o;
+                    o.is_icon = true;
+                    if (!decode_image(img, isz, &o) || o.w <= 0 || o.h <= 0 || o.w > 1024 || o.h > 1024) continue;
+                    if (o.argb.size() != (size_t)o.w * (size_t)o.h || o.and_mask.size() < o.argb.size()) continue;
+                    int sq = std::max(o.w, o.h);
+                    if (std::find(seen_sizes.begin(), seen_sizes.end(), sq) != seen_sizes.end()) continue;
+                    seen_sizes.push_back(sq);
+                    std::vector<uint32_t> pm = premultiplied(&o);
+                    cb(o.w, o.h, pm.data(), ctx);
+                }
+            }
+        }
+    }
+    tt_set_last_error(saved_err);
+}
 uint64_t tt_cursoricon_epoch(void) { return icon_epoch.load(std::memory_order_acquire); }
 uint64_t tt_cursoricon_gen(HCURSOR c)
 {

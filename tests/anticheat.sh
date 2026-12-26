@@ -344,9 +344,9 @@ fi
 out=$(run "$EMPTY" EAC_LAUNCHERDIR=/nowhere -- anticheat.exe comm | tr -d '\r')
 ck "EOS game, no variable set: named after its program" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$"'
 out=$(run "$EMPTY" TITANIA_EAC=0 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe comm | tr -d '\r')
-ck "EOS game with TITANIA_EAC=0: the runtime's name" 'printf "%s" "$out" | grep -q "^COMM titania$"'
+ck "EOS game with TITANIA_EAC=0: named after its program without EOS EAC sequence" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$"'
 out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 -- anticheat.exe comm | tr -d '\r')
-ck "a program the bootstrapper did not start keeps the runtime's name" 'printf "%s" "$out" | grep -q "^COMM titania$"'
+ck "ordinary program: named after its program (ananicy-cpp identity)" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$"'
 LC_ALL=C sed 's/KERNEL32\.dll/NOSUCH32.dll/g' "$B/tests/anticheat.exe" >"$T/noload.exe"   # an import that is nowhere
 out=$(cd "$B/tests" && timeout 30 env HOME="$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere "$R" "$T/noload.exe" comm 2>"$T/err"; echo "rc=$?")
 ck "EOS game whose image does not load: it ends (STATUS_DLL_NOT_FOUND), nothing waits for the name" 'printf "%s" "$out" | grep -q "^rc=53$"'
@@ -386,10 +386,10 @@ if [ $X = x64 ]; then
     ck "EOS game on fresh prefix: zero pre-TEB dlopen on original thread, ntdll.so preloaded, and Fonts still synced" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$" && ! grep -q "^EARLY_DLOPEN " "$T/dlhook.log" && [ "$(head -n 1 "$T/dlhook.log")" = "DLHOOK ntdll.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=0" ] && grep -q "^DLHOOK kernel32.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=1$" "$T/dlhook.log" && grep -q "^DLHOOK kernelbase.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=1$" "$T/dlhook.log" && [ -d "$T/prefix-fresh-dl/drive_c/windows/Fonts" ]'
     rm -f "$T/dlhook.log"
     out=$(run "$EMPTY" LD_PRELOAD="$FIX/dlopen_hook.so" TT_DLHOOK_LOG="$T/dlhook.log" -- anticheat.exe comm | tr -d '\r')
-    ck "ordinary process: no dlopen on the original thread" 'printf "%s" "$out" | grep -q "^COMM titania$" && [ ! -s "$T/dlhook.log" ]'
+    ck "ordinary process: no dlopen on the original thread" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$" && [ ! -s "$T/dlhook.log" ]'
     rm -f "$T/dlhook.log"
     out=$(run "$EMPTY" TITANIA_EAC=0 EAC_LAUNCHERDIR=/nowhere LD_PRELOAD="$FIX/dlopen_hook.so" TT_DLHOOK_LOG="$T/dlhook.log" -- anticheat.exe comm | tr -d '\r')
-    ck "EOS game with TITANIA_EAC=0: no dlopen on the original thread" 'printf "%s" "$out" | grep -q "^COMM titania$" && [ ! -s "$T/dlhook.log" ]'
+    ck "EOS game with TITANIA_EAC=0: no dlopen on the original thread" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$" && [ ! -s "$T/dlhook.log" ]'
 else
     rm -f "$T/dlhook.log"
     out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere LD_PRELOAD="$FIX/dlopen_hook.so" TT_DLHOOK_LOG="$T/dlhook.log" -- anticheat.exe comm | tr -d '\r')

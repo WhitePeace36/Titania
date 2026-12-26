@@ -6,6 +6,8 @@
 #include "user_focus.h"
 #include <algorithm>
 #include <math.h>
+#include <pthread.h>
+#include <string>
 
 template <class F> static F u32(const char *n) { return (F)tt_builtin_lookup("user32", n); }
 
@@ -47,7 +49,35 @@ static tt_wl_icon_image scaled(const tt_wl_icon_image &s, int d)
     return r;
 }
 bool tt_cursoricon_is_application(HICON h);   /* cursoricon.cpp */
-/* the images for the toplevel from its icons (none: the default icon) */
+void tt_cursoricon_exe_icons(void (*cb)(int w, int h, const uint32_t *px, void *ctx), void *ctx);   /* cursoricon.cpp */
+extern std::string tt_wl_app_id(void);   /* wayland_surface.cpp */
+extern int tt_wl_test_h17b12(void);      /* wayland_surface.cpp */
+
+static pthread_once_t exe_icon_once = PTHREAD_ONCE_INIT;
+static std::vector<tt_wl_icon_image> *exe_icon_cache;
+static void exe_icon_collect(int w, int h, const uint32_t *px, void *ctx)
+{
+    auto *v = (std::vector<tt_wl_icon_image> *)ctx;
+    if (w <= 0 || h <= 0 || w > 1024 || h > 1024 || !px) return;
+    src_image s{ w, h, std::vector<uint32_t>(px, px + (size_t)w * (size_t)h) };
+    tt_wl_icon_image q = squared(s);
+    for (const tt_wl_icon_image &o : *v) if (o.size == q.size) return;
+    v->push_back(std::move(q));
+}
+static void exe_icon_init(void)
+{
+    auto *v = new (std::nothrow) std::vector<tt_wl_icon_image>;
+    if (!v) return;
+    tt_cursoricon_exe_icons(exe_icon_collect, v);
+    exe_icon_cache = v;
+}
+static const std::vector<tt_wl_icon_image> &exe_fallback_icons(void)
+{
+    pthread_once(&exe_icon_once, exe_icon_init);
+    static const std::vector<tt_wl_icon_image> empty;
+    return exe_icon_cache ? *exe_icon_cache : empty;
+}
+/* the images for the toplevel from its icons, falling back to the main .exe's embedded RT_GROUP_ICON */
 static std::vector<tt_wl_icon_image> icon_images(tt_window *w)
 {
     HICON big = w->icon_big ? w->icon_big : w->cls ? w->cls->icon : nullptr;
@@ -56,7 +86,7 @@ static std::vector<tt_wl_icon_image> icon_images(tt_window *w)
     std::vector<tt_wl_icon_image> out;
     for (HICON h : { big, small }) {
         src_image s;
-        /* the system's "some application" picture says less than the program's desktop entry */
+        /* the system's "some application" picture says less than the program's embedded or desktop icon */
         if (h && tt_cursoricon_is_application(h)) continue;
         if (h && tt_cursoricon_pixels(h, s.px, &s.w, &s.h) && s.w <= 1024 && s.h <= 1024) {
             tt_wl_icon_image q = squared(s);
@@ -65,6 +95,7 @@ static std::vector<tt_wl_icon_image> icon_images(tt_window *w)
             if (!dup) out.push_back(std::move(q));
         }
     }
+    if (out.empty()) out = exe_fallback_icons();
     if (out.empty()) return out;
     std::sort(out.begin(), out.end(), [](const tt_wl_icon_image &a, const tt_wl_icon_image &b) { return a.size < b.size; });
     size_t native = out.size();
@@ -230,6 +261,14 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
     if (what == 0x4F) return hooks_on() ? tt_wl_test_keyboard(nullptr, false) : -1;
     if (what == 0x50) return hooks_on() ? tt_imm_test_text_input_wanted(h) : -1;
     if (what == 0x51) return hooks_on() ? tt_wl_test_text_input(w ? w->wl : nullptr) : -1;
+    if (what == 0x64) return hooks_on() ? tt_wl_test_h17b12() : -1;
+    if (what == 0x60 && w) return (int)icon_images(w).size();
+    if (what >= 0x200 && what < 0x600 && w) {
+        int want = what - 0x200;
+        for (const tt_wl_icon_image &i : icon_images(w))
+            if (i.size == want) return (int)i.px[(size_t)(i.size / 2) * i.size + i.size / 2];
+        return 0;
+    }
     if (what == 0x30 && w) { tt_user_on_pointer_enter(w, true); return 0; }   /* as the backend's wl_pointer.enter on h */
     if (!w || !w->wl) return -1;
     switch (what) {
@@ -270,4 +309,16 @@ static WINAPI DWORD tt_TitaniaWlTestHotplug(int op, int x, int y)
     return tt_wl_test_hotplug(op, x, y);
 }
 
-TT_EXPORTS("user32", user32_wlhints, TT_X(TitaniaWlTestHotplug), TT_X(TitaniaWlTestFakePointer), TT_X(TitaniaWlTestWarps), TT_X(TitaniaWlTestHints))
+static WINAPI int tt_TitaniaWlTestAppId(char *buf, int cap)
+{
+    if (!hooks_on() || !buf || cap <= 0) return -1;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(buf, (size_t)cap, &pst)) return -1;
+    std::string id = tt_wl_app_id();
+    size_t n = std::min<size_t>(id.size(), (size_t)cap - 1);
+    memcpy(buf, id.data(), n);
+    buf[n] = 0;
+    return (int)n;
+}
+
+TT_EXPORTS("user32", user32_wlhints, TT_X(TitaniaWlTestHotplug), TT_X(TitaniaWlTestFakePointer), TT_X(TitaniaWlTestWarps), TT_X(TitaniaWlTestHints), TT_X(TitaniaWlTestAppId))

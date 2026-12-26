@@ -1647,9 +1647,79 @@ int tt_wl_test_inhibit_deactivate(struct tt_wl_window *ww, bool leave)
  * window switcher. user32 hands over square premultiplied images, at their own sizes and the sizes
  * the compositor prefers (icon_size events); they are kept, and every mapping of the toplevel (its
  * role objects are made again) carries them again. Without the global the default icon stays. */
+static bool parse_positive_u64(const char *s, uint64_t *out)
+{
+    if (!s || !*s) return false;
+    for (const char *p = s; *p; p++) if (*p < '0' || *p > '9') return false;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno == ERANGE || !end || *end != 0 || v == 0) return false;
+    *out = (uint64_t)v;
+    return true;
+}
+static bool env_positive_u64(const char *name, uint64_t *out)
+{
+    if (char *v = tt_env_get(name)) {
+        bool ok = parse_positive_u64(v, out);
+        free(v);
+        return ok;
+    }
+    return parse_positive_u64(getenv(name), out);
+}
+/* Per-program Wayland app_id: "steam_app_<id>" when SteamAppId/SteamGameId is a positive integer,
+ * else the sanitized running .exe basename, falling back to "titania". */
+std::string tt_wl_app_id(void)
+{
+    uint64_t sid = 0;
+    if (env_positive_u64("SteamAppId", &sid) || env_positive_u64("SteamGameId", &sid)) {
+        char buf[64];
+        snprintf(buf, sizeof buf, "steam_app_%llu", (unsigned long long)sid);
+        return buf;
+    }
+    const char *exe = (tt_argv && tt_argv[0]) ? tt_argv[0] : NULL;
+    if (exe && *exe) {
+        const char *base = exe;
+        for (const char *p = exe; *p; p++) if (*p == '/' || *p == '\\') base = p + 1;
+        std::string out;
+        out.reserve(64);
+        bool has_alnum = false;
+        for (const char *p = base; *p && out.size() < 200; p++) {
+            unsigned char c = (unsigned char)*p;
+            if (c <= 0x20 || c == 0x7f || c == '/' || c == '\\') out.push_back('_');
+            else {
+                if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c >= 0x80) has_alnum = true;
+                out.push_back((char)c);
+            }
+        }
+        if (has_alnum && !out.empty()) return out;
+    }
+    return "titania";
+}
+
 struct tt_wl_ti_icon_t tt_wl::ti_icon;
+static void apply_icon(struct tt_wl_window *ww);
 static void icon_size(void *d, struct xdg_toplevel_icon_manager_v1 *m, int32_t size) { (void)d; (void)m; if (size > 0 && size <= 1024) ti_icon.pending.push_back(size); }
-static void icon_done(void *d, struct xdg_toplevel_icon_manager_v1 *m) { (void)d; (void)m; tt_wl_lock(); ti_icon.sizes = ti_icon.pending; ti_icon.pending.clear(); tt_wl_unlock(); }
+static void icon_done(void *d, struct xdg_toplevel_icon_manager_v1 *m)
+{
+    (void)d; (void)m;
+    tt_wl_lock();
+    bool changed = (ti_icon.sizes != ti_icon.pending);
+    ti_icon.sizes = ti_icon.pending;
+    ti_icon.pending.clear();
+    bool reapplied = false;
+    if (wl.ok) {
+        for (struct tt_wl_window *ww : wl.toplevels) {
+            if (ww && ww->win && ww->top && !ww->is_popup && ww->icon_images && !ww->icon_images->empty() &&
+                (changed || !ww->icon_on_top)) {
+                apply_icon(ww);
+                reapplied = true;
+            }
+        }
+    }
+    tt_wl_unlock();
+    if (reapplied) wl_mark_flush();
+}
 const struct xdg_toplevel_icon_manager_v1_listener tt_wl::icon_manager_listener = { icon_size, icon_done };
 bool tt_wl_icon_supported(void) { return tt_wl_available() && ti_icon.mgr; }
 std::vector<int> tt_wl_icon_sizes(void) { tt_wl_lock(); std::vector<int> v = ti_icon.sizes; tt_wl_unlock(); return v; }
@@ -1722,6 +1792,7 @@ void tt_wl_set_icon(struct tt_wl_window *ww, const std::vector<tt_wl_icon_image>
 {
     if (!ww || !wl.ok) return;
     tt_wl_lock();
+    if (!ww->win) { tt_wl_unlock(); return; }
     if (!ww->icon_images) { ww->icon_images = new std::vector<tt_wl_icon_image>; icon_sets++; }
     *ww->icon_images = images;
     apply_icon(ww);
@@ -1827,6 +1898,8 @@ void tt_wl_set_owner(struct tt_wl_window *ww, struct tt_wl_window *owner, bool d
 {
     if (!ww) return;
     tt_wl_lock();
+    if (!ww->win) { tt_wl_unlock(); return; }
+    if (owner && !owner->win) owner = NULL;
     ww->owner_ww = owner; ww->want_dialog = dialog; ww->want_modal = modal;
     auto it = std::find(dlg.owned.begin(), dlg.owned.end(), ww);
     if (owner) {
@@ -1837,6 +1910,33 @@ void tt_wl_set_owner(struct tt_wl_window *ww, struct tt_wl_window *owner, bool d
     if (wl.ok) apply_dialog(ww);
     tt_wl_unlock();
     if (wl.ok) flush();
+}
+/* Test hook (TITANIA_TEST_HOOKS=1): H17B-12 destroyed ww guard in tt_wl_set_icon & tt_wl_set_owner. */
+int tt_wl_test_h17b12(void)
+{
+    struct tt_wl_window dead = {};
+    struct tt_wl_window dummy_owner = {};
+    dummy_owner.win = (tt_window *)(uintptr_t)1;
+    tt_wl_lock();
+    int before_sets = icon_sets;
+    size_t before_owned = dlg.owned.size();
+    bool saved_ok = wl.ok;
+    wl.ok = true;
+    tt_wl_unlock();
+
+    std::vector<tt_wl_icon_image> imgs(1);
+    imgs[0].size = 2;
+    imgs[0].px.assign(4, 0xFF112233u);
+    tt_wl_set_icon(&dead, imgs);
+    tt_wl_set_owner(&dead, &dummy_owner, true, true);
+
+    tt_wl_lock();
+    wl.ok = saved_ok;
+    bool ok = (dead.icon_images == NULL) && (icon_sets == before_sets) &&
+              (dlg.owned.size() == before_owned) &&
+              (std::find(dlg.owned.begin(), dlg.owned.end(), &dead) == dlg.owned.end());
+    tt_wl_unlock();
+    return ok ? 1 : 0;
 }
 /* test hooks: bit 0 a parent is set, bit 1 an xdg_dialog_v1 exists, bit 2 it is modal */
 int tt_wl_test_dialog(struct tt_wl_window *ww)
@@ -1876,7 +1976,8 @@ static bool attention_locked(struct tt_wl_window *ww)
         ww->attn = a;
         xdg_activation_token_v1_add_listener(a->token, &attn_listener, a);
         xdg_activation_token_v1_set_surface(a->token, ww->surface);
-        xdg_activation_token_v1_set_app_id(a->token, "titania");   /* the toplevels' app_id */
+        std::string app_id = tt_wl_app_id();
+        xdg_activation_token_v1_set_app_id(a->token, app_id.c_str());   /* the toplevels' app_id */
         xdg_activation_token_v1_commit(a->token);
     }
     return ok;
@@ -2021,7 +2122,8 @@ bool tt_wl::focus_request(struct tt_wl_window *ww)
     xdg_activation_token_v1_add_listener(a->token, &attn_listener, a);
     xdg_activation_token_v1_set_serial(a->token, wl.last_serial, wl.seat);
     xdg_activation_token_v1_set_surface(a->token, f->surface);
-    xdg_activation_token_v1_set_app_id(a->token, "titania");
+    std::string app_id = tt_wl_app_id();
+    xdg_activation_token_v1_set_app_id(a->token, app_id.c_str());
     xdg_activation_token_v1_commit(a->token);
     return true;
 }
@@ -2124,7 +2226,8 @@ void *tt_wl_child_token_begin(void)
                     xdg_activation_token_v1_add_listener(t, &child_token_listener, c);
                     xdg_activation_token_v1_set_serial(t, wl.last_serial, wl.seat);
                     xdg_activation_token_v1_set_surface(t, f->surface);
-                    xdg_activation_token_v1_set_app_id(t, "titania");
+                    std::string app_id = tt_wl_app_id();
+                    xdg_activation_token_v1_set_app_id(t, app_id.c_str());
                     xdg_activation_token_v1_commit(t);
                     __atomic_add_fetch(&child_requests, 1, __ATOMIC_RELAXED);
                 } else {
@@ -2525,7 +2628,7 @@ void tt_wl::create_roles(struct tt_wl_window *ww)
     if (!ww->top) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; return; }
     ww->surf_role = 1;
     xdg_toplevel_add_listener(ww->top, &toplevel_listener, ww);
-    xdg_toplevel_set_app_id(ww->top, "titania");
+    { std::string app_id = tt_wl_app_id(); xdg_toplevel_set_app_id(ww->top, app_id.c_str()); }
     if (wl.deco_mgr) {
         ww->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(wl.deco_mgr, ww->top);
         if (ww->deco) {

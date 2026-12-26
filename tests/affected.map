@@ -15712,3 +15712,10 @@ src/kernel32.cpp                     ^test_nw_perf_k32_1440\b
 src/kernel32_heap.cpp                ^test_nw_perf_k32_1440\b
 src/ntdll.cpp                        ^test_nw_perf_k32_1440\b
 tests/test_nw_perf_k32_1440.c        ^test_nw_perf_k32_1440\b
+# test_ananicy_icon_1440: ananicy-cpp-lunar cmdline/comm, Wayland app_id, PE RT_GROUP_ICON fallback, H17B-12
+src/process.cpp                      ^(test_ananicy_icon_1440|anticheat|detach|process)\b
+src/wlhints.cpp                      ^(test_ananicy_icon_1440|wlhints)\b
+src/wayland_surface.cpp              ^(test_ananicy_icon_1440|wlhints)\b
+src/wayland_internal.h               ^(test_ananicy_icon_1440|wlhints)\b
+src/cursoricon.cpp                   ^(test_ananicy_icon_1440|cursoricon|wlhints)\b
+tests/test_ananicy_icon_1440.c       ^test_ananicy_icon_1440\b
