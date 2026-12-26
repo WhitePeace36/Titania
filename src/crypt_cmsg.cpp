@@ -456,8 +456,9 @@ static std::unordered_set<void *> *msg_handles;
 void msg_register(msg_t *m)
 {
     tt::ScopedLock l(msg_lock);
-    if (!msg_handles) msg_handles = new (std::nothrow) std::unordered_set<void *>();
-    if (msg_handles) msg_handles->insert(m);
+    alignas(std::unordered_set<void *>) static unsigned char buf[sizeof(std::unordered_set<void *>)];
+    if (!msg_handles) msg_handles = new (buf) std::unordered_set<void *>();
+    msg_handles->insert(m);
 }
 msg_t *msg_get(void *h)
 {

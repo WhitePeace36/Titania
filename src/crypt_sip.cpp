@@ -266,8 +266,13 @@ HANDLE open_subject_rw(const SIP_SUBJECTINFO_ *si, bool *opened)
         tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
         return nullptr;
     }
+    std::vector<WCHAR> path_snap(fn_len + 1, 0);
+    if (!tt_peek_copy(path_snap.data(), si->pwsFileName, fn_len * sizeof(WCHAR))) {
+        tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
+        return nullptr;
+    }
     typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    HANDLE h = ((cf_t)tt_builtin_lookup("kernel32", "CreateFileW"))(si->pwsFileName, 0xC0000000 /* GENERIC_READ|GENERIC_WRITE */,
+    HANDLE h = ((cf_t)tt_builtin_lookup("kernel32", "CreateFileW"))(path_snap.data(), 0xC0000000 /* GENERIC_READ|GENERIC_WRITE */,
                                                                     3 /* FILE_SHARE_READ|FILE_SHARE_WRITE */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (!h || h == (HANDLE)(intptr_t)-1) return nullptr;
     *opened = true;
@@ -287,8 +292,7 @@ bool compute_subject_digest(const SIP_SUBJECTINFO_ *si, Bytes f, const EVP_MD *m
                             std::vector<unsigned char> &digest, const char **data_oid_out)
 {
     GUID_ subj{};
-    bool has_subj = si->pgSubjectType && tt_mem_readable(si->pgSubjectType, sizeof *si->pgSubjectType);
-    if (has_subj) subj = *si->pgSubjectType;
+    bool has_subj = si->pgSubjectType && tt_peek_copy(&subj, si->pgSubjectType, sizeof subj);
 
     bool want_pe   = (has_subj && guid_eq(subj, GUID_SIP_PE)) || (!has_subj && is_pe_file(f));
     bool want_cab  = (has_subj && guid_eq(subj, GUID_SIP_CAB)) || (!has_subj && is_cab_file(f));
@@ -654,7 +658,7 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
     bool is_pe = false;
     uint32_t pe_entry_len = 0;
     FileView f;
-    bool has_file = read_subject_bytes(pSubjectInfo, f);
+    bool has_file = read_subject_bytes(&sis, f);
     if (has_file) {
         if (is_pe_file(f)) {
             is_pe = true;
@@ -730,7 +734,7 @@ static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
     }
 
     bool opened = false;
-    HANDLE target_h = open_subject_rw(pSubjectInfo, &opened);
+    HANDLE target_h = open_subject_rw(&sis, &opened);
     if (!target_h) return FALSE;
     FileView f;
     if (!map_handle(target_h, f)) {
@@ -834,7 +838,7 @@ static WINAPI BOOL tt_CryptSIPRemoveSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo
     /* in place, as ImageRemoveCertificate, on the file it reads: the entries after it move down, the file ends
      * with the table, the security directory entry changes last (no copy of the file) */
     bool opened = false;
-    HANDLE h = open_subject_rw(pSubjectInfo, &opened);
+    HANDLE h = open_subject_rw(&sis, &opened);
     if (!h) return fail(tt_get_last_error() == ERROR_ACCESS_DENIED ? ERROR_ACCESS_DENIED : ERROR_FILE_NOT_FOUND_);
     FileView f;
     DWORD err = 0;
@@ -903,11 +907,11 @@ static WINAPI BOOL tt_CryptSIPCreateIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
     if (!md) return fail(NTE_BAD_ALGID_);
 
     FileView f;
-    if (!read_subject_bytes(pSubjectInfo, f)) return fail(ERROR_FILE_NOT_FOUND_);
+    if (!read_subject_bytes(&sis, f)) return fail(ERROR_FILE_NOT_FOUND_);
 
     std::vector<unsigned char> digest;
     const char *data_oid = nullptr;
-    if (!compute_subject_digest(pSubjectInfo, f, md, digest, &data_oid)) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
+    if (!compute_subject_digest(&sis, f, md, digest, &data_oid)) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
 
     static const BYTE der_null[2] = { 0x05, 0x00 };
     auto build = [&](packer &pk) -> size_t {
@@ -978,10 +982,10 @@ static WINAPI BOOL tt_CryptSIPVerifyIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
     if (!md) return fail(NTE_BAD_ALGID_);
 
     FileView f;
-    if (!read_subject_bytes(pSubjectInfo, f)) return fail(ERROR_FILE_NOT_FOUND_);
+    if (!read_subject_bytes(&sis, f)) return fail(ERROR_FILE_NOT_FOUND_);
 
     std::vector<unsigned char> digest;
-    if (!compute_subject_digest(pSubjectInfo, f, md, digest, nullptr)) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
+    if (!compute_subject_digest(&sis, f, md, digest, nullptr)) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
 
     if (digest.size() != ids.Digest.cbData ||
         memcmp(digest.data(), ids.Digest.pbData, digest.size()) != 0)

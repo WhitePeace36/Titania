@@ -68,6 +68,7 @@ bool small_handle(const void *h) { return (uintptr_t)h < 0x10000; }
 struct alignas(64) CngShard {
     pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
     std::unordered_set<void *> *set = nullptr;
+    alignas(std::unordered_set<void *>) unsigned char set_buf[sizeof(std::unordered_set<void *>)];
 };
 CngShard cng_shards[64];
 static inline CngShard &cng_shard(const void *p)
@@ -80,8 +81,7 @@ void publish(cng_obj *o, DWORD magic)
 {
     CngShard &sh = cng_shard(o);
     CryptoWrLock l(sh.lock);
-    if (!sh.set) sh.set = new (std::nothrow) std::unordered_set<void *>();
-    if (!sh.set) return;
+    if (!sh.set) sh.set = new (sh.set_buf) std::unordered_set<void *>();
     o->magic.store(magic, std::memory_order_release);
     sh.set->insert(o);
 }

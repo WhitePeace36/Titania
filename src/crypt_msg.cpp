@@ -2336,8 +2336,8 @@ wvt_state *wvt_make_from_sig(HWND hwnd, Bytes sig, void *data, const GUID *actio
     }
     {
         tt::ScopedLock lk(wvt_lock);
-        if (!wvt_states) wvt_states = new (std::nothrow) std::vector<wvt_state *>();
-        if (!wvt_states) { delete s; return nullptr; }
+        alignas(std::vector<wvt_state *>) static unsigned char buf[sizeof(std::vector<wvt_state *>)];
+        if (!wvt_states) wvt_states = new (buf) std::vector<wvt_state *>();
         wvt_states->push_back(s);
     }
     return s;
@@ -2426,8 +2426,8 @@ wvt_state *wvt_make_from_cert(HWND hwnd, const CERT_CONTEXT *cert, void *extra_s
     }
     {
         tt::ScopedLock lk(wvt_lock);
-        if (!wvt_states) wvt_states = new (std::nothrow) std::vector<wvt_state *>();
-        if (!wvt_states) { delete s; return nullptr; }
+        alignas(std::vector<wvt_state *>) static unsigned char buf[sizeof(std::vector<wvt_state *>)];
+        if (!wvt_states) wvt_states = new (buf) std::vector<wvt_state *>();
         wvt_states->push_back(s);
     }
     return s;
@@ -2550,7 +2550,10 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
             wvt_state *s = is_catalog
                 ? wvt_make_from_sig(hwnd, sig_or_file, d, action_p, 2, verified_signer_der, nullptr, nullptr, 0, 1, sig_settings, verified_ts, chain_flags)
                 : wvt_make(hwnd, sig_or_file, d, action_p, verified_signer_der, sig_settings);
-            if (s) {
+            if (!s) {
+                d->hWVTStateData = nullptr;
+                r = (LONG)0x8007000Eu; /* E_OUTOFMEMORY */
+            } else {
                 s->pd.dwFinalError = (DWORD)r;
                 d->hWVTStateData = s;
             }
@@ -2723,7 +2726,10 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
             tt_mem_writable(&d->hWVTStateData, sizeof(d->hWVTStateData))) {
             wvt_state *s = wvt_make_from_cert(hwnd, leaf_cert, extra_store, d, action_p, ts, cf);
             extra_store = nullptr;   /* ownership transferred to wvt_state */
-            if (s) {
+            if (!s) {
+                d->hWVTStateData = nullptr;
+                r = (LONG)0x8007000Eu; /* E_OUTOFMEMORY */
+            } else {
                 s->pd.dwFinalError = (DWORD)r;
                 d->hWVTStateData = s;
             }
@@ -2816,7 +2822,10 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
     }
     if (dsnap.dwStateAction == 1 /* WTD_STATEACTION_VERIFY */ && tt_mem_writable(&d->hWVTStateData, sizeof(d->hWVTStateData))) {
         wvt_state *s = wvt_make_from_sig(hwnd, *chosen_sig, d, action_p, 1, &verified_signer_der, &primary_sig, &secondary_sigs, verified_idx, attempt_count, sig_settings, verified_ts, cf);
-        if (s) {
+        if (!s) {
+            d->hWVTStateData = nullptr;
+            r = (LONG)0x8007000Eu; /* E_OUTOFMEMORY */
+        } else {
             s->pd.dwFinalError = (DWORD)r;
             d->hWVTStateData = s;
         }
@@ -2834,18 +2843,38 @@ static WINAPI void *tt_WTHelperGetProvSignerFromChain(void *pd, DWORD idx, BOOL 
     PROV_DATA ps{};
     if (!tt_peek_copy(&ps, pd, sizeof ps)) return nullptr;
     if (idx >= ps.csSigners || !ps.pasSigners) return nullptr;
-    PROV_SGNR *s = &ps.pasSigners[idx];
+    size_t off = 0;
+    uintptr_t addr = 0;
+    if (!tt::checked_mul((size_t)idx, sizeof(PROV_SGNR), &off) ||
+        !tt::checked_add((uintptr_t)ps.pasSigners, (uintptr_t)off, &addr))
+        return nullptr;
+    PROV_SGNR *s = (PROV_SGNR *)addr;
     PROV_SGNR ss{};
     if (!tt_peek_copy(&ss, s, sizeof ss)) return nullptr;
-    if (counter) return cidx < ss.csCounterSigners && ss.pasCounterSigners ? &ss.pasCounterSigners[cidx] : nullptr;
+    if (counter) {
+        if (cidx >= ss.csCounterSigners || !ss.pasCounterSigners) return nullptr;
+        size_t coff = 0;
+        uintptr_t caddr = 0;
+        if (!tt::checked_mul((size_t)cidx, sizeof(PROV_SGNR), &coff) ||
+            !tt::checked_add((uintptr_t)ss.pasCounterSigners, (uintptr_t)coff, &caddr) ||
+            !tt_mem_readable((const void *)caddr, sizeof(PROV_SGNR)))
+            return nullptr;
+        return (void *)caddr;
+    }
     return s;
 }
 static WINAPI void *tt_WTHelperGetProvCertFromChain(void *sgnr, DWORD idx)
 {
-    if (!sgnr || !tt_mem_readable(sgnr, sizeof(PROV_SGNR))) return nullptr;
-    PROV_SGNR *s = (PROV_SGNR *)sgnr;
-    if (idx >= s->csCertChain || !s->pasCertChain) return nullptr;
-    return &s->pasCertChain[idx];
+    PROV_SGNR ss{};
+    if (!sgnr || !tt_peek_copy(&ss, sgnr, sizeof ss)) return nullptr;
+    if (idx >= ss.csCertChain || !ss.pasCertChain) return nullptr;
+    size_t off = 0;
+    uintptr_t addr = 0;
+    if (!tt::checked_mul((size_t)idx, sizeof(PROV_CERT), &off) ||
+        !tt::checked_add((uintptr_t)ss.pasCertChain, (uintptr_t)off, &addr) ||
+        !tt_mem_readable((const void *)addr, sizeof(PROV_CERT)))
+        return nullptr;
+    return (void *)addr;
 }
 
 TT_EXPORTS("crypt32", crypt32_msg,

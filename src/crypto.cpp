@@ -380,6 +380,7 @@ capi_hash::~capi_hash()
 struct alignas(64) CapiShard {
     pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
     std::unordered_set<const void *> *set = nullptr;
+    alignas(std::unordered_set<const void *>) unsigned char set_buf[sizeof(std::unordered_set<const void *>)];
 };
 CapiShard capi_shards[64];
 static inline CapiShard &capi_shard(const void *p)
@@ -393,8 +394,8 @@ template <class T> T *capi_reg(T *o)
     if (!o) return nullptr;
     CapiShard &sh = capi_shard(o);
     CryptoWrLock l(sh.lock);
-    if (!sh.set) sh.set = new (std::nothrow) std::unordered_set<const void *>();
-    if (sh.set) sh.set->insert(o);
+    if (!sh.set) sh.set = new (sh.set_buf) std::unordered_set<const void *>();
+    sh.set->insert(o);
     return o;
 }
 template <class T> struct capi_ref {
@@ -1172,6 +1173,7 @@ static WINAPI BOOL tt_CryptSetHashParam(ULONG_PTR hh, DWORD param, const BYTE *d
     if (!h) return fail(ERROR_INVALID_PARAMETER);
     if (flags) return fail(NTE_BAD_FLAGS);
     if (param == 6 /* HP_TLS1PRF_LABEL */ || param == 7 /* HP_TLS1PRF_SEED */) {
+        if (h->algid != 0x800A) return fail(NTE_BAD_TYPE);
         struct CRYPT_DATA_BLOB_ { DWORD cbData; const BYTE *pbData; };
         CRYPT_DATA_BLOB_ b{};
         if (!data || !tt_peek_copy(&b, data, sizeof b)) return fail(ERROR_INVALID_PARAMETER);
@@ -1183,12 +1185,12 @@ static WINAPI BOOL tt_CryptSetHashParam(ULONG_PTR hh, DWORD param, const BYTE *d
             if (!tt_peek_copy(staged.data(), b.pbData, b.cbData)) return fail(ERROR_INVALID_PARAMETER);
         }
         obj_lock hl(h.get());
-        if (h->algid != 0x800A) return fail(NTE_BAD_TYPE);
         auto &dst = (param == 6) ? h->tls_label : h->tls_seed;
         dst = std::move(staged);
         return TRUE;
     }
     if (param == 5 /* HP_HMAC_INFO: { ALG_ID HashAlgid, BYTE *pbInnerString, DWORD cbInnerString, BYTE *pbOuterString, DWORD cbOuterString } */) {
+        if (h->algid != 0x8009) return fail(NTE_BAD_TYPE);
         struct HMAC_INFO_ { DWORD HashAlgid; const BYTE *pbInnerString; DWORD cbInnerString; const BYTE *pbOuterString; DWORD cbOuterString; };
         HMAC_INFO_ hi{};
         if (!data || !tt_peek_copy(&hi, data, sizeof hi)) return fail(ERROR_INVALID_PARAMETER);
@@ -1206,7 +1208,6 @@ static WINAPI BOOL tt_CryptSetHashParam(ULONG_PTR hh, DWORD param, const BYTE *d
             if (!tt_peek_copy(outer.data(), hi.pbOuterString, hi.cbOuterString)) return fail(ERROR_INVALID_PARAMETER);
         }
         obj_lock hl(h.get());
-        if (h->algid != 0x8009) return fail(NTE_BAD_TYPE);
         if (h->started) return fail(0x8009000C /* NTE_BAD_HASH_STATE */);
         h->hmac_algid = hi.HashAlgid;
         h->has_hmac_info = true;

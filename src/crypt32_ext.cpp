@@ -2425,8 +2425,13 @@ static WINAPI BOOL tt_CertEnumSubjectInSortedCTL(const CTL_CONTEXT *ctl, void **
         return fail(ERROR_INVALID_PARAMETER);
     uintptr_t idx = (uintptr_t)*state;
     if (idx >= ci.cCTLEntry || !ci.rgCTLEntry) return fail(E_NOT_FOUND);
+    size_t off = 0;
+    uintptr_t addr = 0;
+    if (!tt::checked_mul((size_t)idx, sizeof(CTL_ENTRY), &off) ||
+        !tt::checked_add((uintptr_t)ci.rgCTLEntry, (uintptr_t)off, &addr))
+        return fail(ERROR_INVALID_PARAMETER);
     CTL_ENTRY e{};
-    if (!tt_peek_copy(&e, ci.rgCTLEntry + idx, sizeof e)) return fail(ERROR_INVALID_PARAMETER);
+    if (!tt_peek_copy(&e, (const void *)addr, sizeof e)) return fail(ERROR_INVALID_PARAMETER);
     if (enc_id && tt_mem_writable(enc_id, sizeof *enc_id)) *enc_id = e.SubjectIdentifier;
     if (enc_attr && tt_mem_writable(enc_attr, sizeof *enc_attr)) { enc_attr->cbData = 0; enc_attr->pbData = nullptr; }
     *state = (void *)(idx + 1);

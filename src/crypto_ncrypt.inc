@@ -83,7 +83,13 @@ void nc_put(nc_obj *o)
     else if (m == NC_KEY_MAGIC) delete (nc_key *)o;
     else if (m == NC_SECRET_MAGIC) delete (nc_secret *)o;
 }
-void nc_register(nc_obj *o) { tt::ScopedWrLock l(nc_lock); if (!nc_handles) nc_handles = new (std::nothrow) std::unordered_set<void *>(); if (nc_handles) nc_handles->insert(o); }
+void nc_register(nc_obj *o)
+{
+    tt::ScopedWrLock l(nc_lock);
+    alignas(std::unordered_set<void *>) static unsigned char buf[sizeof(std::unordered_set<void *>)];
+    if (!nc_handles) nc_handles = new (buf) std::unordered_set<void *>();
+    nc_handles->insert(o);
+}
 /* a counted reference to the live object of that type behind h */
 template <class T> T *nc_get(ULONG_PTR h, DWORD magic)
 {

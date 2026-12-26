@@ -1215,19 +1215,22 @@ static WINAPI LONG tt_SoftpubLoadMessage(PROV_DATA *pd)
         if (!fn_ret || !fn_ret(fi->pcwszFilePath, fi->hFile, &subj))
             return set_err(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
-    if (pd->pPDSip && tt_mem_writable(pd->pPDSip, sizeof(PROVDATA_SIP_)))
-        ((PROVDATA_SIP_ *)pd->pPDSip)->gSubject = subj;
+    PROV_DATA pds_msg{};
+    if (!tt_peek_copy(&pds_msg, pd, sizeof pds_msg))
+        return set_err(TRUST_E_SUBJECT_FORM_UNKNOWN_);
+    if (pds_msg.pPDSip && tt_mem_writable(pds_msg.pPDSip, sizeof(PROVDATA_SIP_)))
+        ((PROVDATA_SIP_ *)pds_msg.pPDSip)->gSubject = subj;
     typedef BOOL (WINAPI *sip_load_t)(const GUID_ *, DWORD, void *);
     auto fn_load = (sip_load_t)tt_builtin_lookup("crypt32", "CryptSIPLoad");
     SIP_DISPATCH_LOCAL_ disp{};
     disp.cbSize = sizeof(disp);
     if (!fn_load || !fn_load(&subj, 0, &disp))
         return set_err(has_known ? TRUST_E_PROVIDER_UNKNOWN_ : TRUST_E_SUBJECT_FORM_UNKNOWN_);
-    if (pd->pPDSip && pd->psPfns && tt_mem_writable(pd->pPDSip, sizeof(PROVDATA_SIP_)) &&
-        tt_mem_readable(pd->psPfns, offsetof(CRYPT_PROVIDER_FUNCTIONS_, pfnFree))) {
-        PROVDATA_SIP_ *sip = (PROVDATA_SIP_ *)pd->pPDSip;
+    if (pds_msg.pPDSip && pds_msg.psPfns && tt_mem_writable(pds_msg.pPDSip, sizeof(PROVDATA_SIP_)) &&
+        tt_mem_readable(pds_msg.psPfns, offsetof(CRYPT_PROVIDER_FUNCTIONS_, pfnFree))) {
+        PROVDATA_SIP_ *sip = (PROVDATA_SIP_ *)pds_msg.pPDSip;
         void *(WINAPI *pfn_alloc)(DWORD) = nullptr;
-        const CRYPT_PROVIDER_FUNCTIONS_ *pf = (const CRYPT_PROVIDER_FUNCTIONS_ *)pd->psPfns;
+        const CRYPT_PROVIDER_FUNCTIONS_ *pf = (const CRYPT_PROVIDER_FUNCTIONS_ *)pds_msg.psPfns;
         if (tt_peek_copy(&pfn_alloc, &pf->pfnAlloc, sizeof pfn_alloc) && tt_code_callable((const void *)pfn_alloc)) {
             if (!sip->pSip) {
                 void *p;
@@ -1280,13 +1283,23 @@ static WINAPI BOOL tt_SoftpubCheckCert(PROV_DATA *pd, DWORD idx, BOOL counter, D
         return TRUE;
     if (idx >= pds.csSigners || !pds.pasSigners)
         return fail(ERROR_INVALID_PARAMETER);
+    size_t off = 0;
+    uintptr_t addr = 0;
+    if (!tt::checked_mul((size_t)idx, sizeof(PROV_SGNR), &off) ||
+        !tt::checked_add((uintptr_t)pds.pasSigners, (uintptr_t)off, &addr))
+        return fail(ERROR_INVALID_PARAMETER);
     PROV_SGNR s{};
-    if (!tt_peek_copy(&s, pds.pasSigners + idx, sizeof s))
+    if (!tt_peek_copy(&s, (const void *)addr, sizeof s))
         return fail(ERROR_INVALID_PARAMETER);
     if (counter) {
         if (cidx >= s.csCounterSigners || !s.pasCounterSigners) return fail(ERROR_INVALID_PARAMETER);
+        size_t coff = 0;
+        uintptr_t caddr = 0;
+        if (!tt::checked_mul((size_t)cidx, sizeof(PROV_SGNR), &coff) ||
+            !tt::checked_add((uintptr_t)s.pasCounterSigners, (uintptr_t)coff, &caddr))
+            return fail(ERROR_INVALID_PARAMETER);
         PROV_SGNR cs{};
-        if (!tt_peek_copy(&cs, s.pasCounterSigners + cidx, sizeof cs)) return fail(ERROR_INVALID_PARAMETER);
+        if (!tt_peek_copy(&cs, (const void *)caddr, sizeof cs)) return fail(ERROR_INVALID_PARAMETER);
         return cs.dwError == 0;
     }
     return s.dwError == 0;
@@ -1299,13 +1312,14 @@ static WINAPI LONG tt_SoftpubDefCertInit(PROV_DATA *pd)
 }
 static WINAPI LONG tt_SoftpubCleanup(PROV_DATA *pd)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof *pd)) { tt_raise_av(0, pd); return (LONG)E_INVALIDARG_; }
-    if (pd->cbStruct < sizeof *pd || pd->cbStruct > sizeof *pd + 256) return 1; /* S_FALSE */
-    if (pd->pPDSip && pd->psPfns && tt_mem_writable(pd->pPDSip, sizeof(PROVDATA_SIP_)) &&
-        tt_mem_readable(pd->psPfns, offsetof(CRYPT_PROVIDER_FUNCTIONS_, pfnFree) + sizeof(void *))) {
-        PROVDATA_SIP_ *sip = (PROVDATA_SIP_ *)pd->pPDSip;
+    PROV_DATA pds{};
+    if (!pd || !tt_peek_copy(&pds, pd, sizeof pds)) { tt_raise_av(0, pd); return (LONG)E_INVALIDARG_; }
+    if (pds.cbStruct < sizeof pds || pds.cbStruct > sizeof pds + 256) return 1; /* S_FALSE */
+    if (pds.pPDSip && pds.psPfns && tt_mem_writable(pds.pPDSip, sizeof(PROVDATA_SIP_)) &&
+        tt_mem_readable(pds.psPfns, offsetof(CRYPT_PROVIDER_FUNCTIONS_, pfnFree) + sizeof(void *))) {
+        PROVDATA_SIP_ *sip = (PROVDATA_SIP_ *)pds.pPDSip;
         void (WINAPI *pfn_free)(void *) = nullptr;
-        const CRYPT_PROVIDER_FUNCTIONS_ *pf = (const CRYPT_PROVIDER_FUNCTIONS_ *)pd->psPfns;
+        const CRYPT_PROVIDER_FUNCTIONS_ *pf = (const CRYPT_PROVIDER_FUNCTIONS_ *)pds.psPfns;
         if (tt_peek_copy(&pfn_free, &pf->pfnFree, sizeof pfn_free) && tt_code_callable((const void *)pfn_free)) {
             if (sip->pSip) { void *p = sip->pSip; sip->pSip = nullptr; tt::AppCall app; pfn_free(p); }
             if (sip->psSipSubjectInfo) { void *p = sip->psSipSubjectInfo; sip->psSipSubjectInfo = nullptr; tt::AppCall app; pfn_free(p); }
@@ -1611,7 +1625,7 @@ static WINAPI BOOL tt_WintrustGetDefaultForUsage(DWORD dwAction, const char *psz
             HANDLE mod = fn_load(dll_w);
             if (!mod) return fail(ERROR_MOD_NOT_FOUND);
             auto cb = (defusage_cb_t)fn_proc(mod, fn_u.c_str());
-            if (!cb) {
+            if (!cb || !tt_code_callable((const void *)cb)) {
                 if (fn_free) fn_free(mod);
                 return fail(ERROR_PROC_NOT_FOUND);
             }

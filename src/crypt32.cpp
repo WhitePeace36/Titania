@@ -146,8 +146,9 @@ struct store {
     store()
     {
         tt::ScopedWrLock l(store_table_lock);
-        if (!live_stores) live_stores = new (std::nothrow) std::unordered_set<void *>();
-        if (live_stores) live_stores->insert(this);
+        alignas(std::unordered_set<void *>) static unsigned char buf[sizeof(std::unordered_set<void *>)];
+        if (!live_stores) live_stores = new (buf) std::unordered_set<void *>();
+        live_stores->insert(this);
     }
 };
 

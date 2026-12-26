@@ -347,50 +347,126 @@ static void call_open_store_pkcs7_bad(void *p)
 }
 
 typedef BOOL (WINAPI *pfn_SoftpubCheckCert_t)(void *, DWORD, BOOL, DWORD);
+typedef LONG (WINAPI *pfn_SoftpubCleanup_t)(void *);
+typedef void *(WINAPI *pfn_WTHelperGetProvSignerFromChain_t)(void *, DWORD, BOOL, DWORD);
+typedef void *(WINAPI *pfn_WTHelperGetProvCertFromChain_t)(void *, DWORD);
 static pfn_SoftpubCheckCert_t fn_SoftpubCheckCert;
+static pfn_SoftpubCleanup_t fn_SoftpubCleanup;
+static pfn_WTHelperGetProvSignerFromChain_t fn_WTHelperGetProvSigner;
+static pfn_WTHelperGetProvCertFromChain_t fn_WTHelperGetProvCert;
+
+typedef struct {
+    DWORD cbStruct;
+    void *pWintrustData;
+    BOOL fOpenedFile;
+    HWND hWndParent;
+    GUID *pgActionID;
+    HCRYPTPROV hProv;
+    DWORD dwError;
+    DWORD dwRegSecuritySettings;
+    DWORD dwRegPolicySettings;
+    void *psPfns;
+    DWORD cdwTrustStepErrors;
+    DWORD *padwTrustStepErrors;
+    DWORD chStores;
+    HCERTSTORE *pahStores;
+    DWORD dwEncoding;
+    HCRYPTMSG hMsg;
+    DWORD csSigners;
+    void *pasSigners;
+    DWORD csProvPrivData;
+    void *pasProvPrivData;
+    DWORD dwSubjectChoice;
+    void *pPDSip;
+    char *pszUsageOID;
+    BOOL fRecallWithState;
+    FILETIME sftSystemTime;
+    char *pszCTLSignerUsageOID;
+    DWORD dwProvFlags;
+    DWORD dwFinalError;
+    void *pRequestUsage;
+    DWORD dwTrustPubSettings;
+    DWORD dwUIStateFlags;
+} PROV_DATA_T;
+
 static void call_softpub_check_cert_bad(void *p)
 {
     struct cb_res *r = (struct cb_res *)p;
-    /* Match CRYPT_PROVIDER_DATA layout through pasSigners */
-    struct {
-        DWORD cbStruct;
-        void *pWintrustData;
-        BOOL fOpenedFile;
-        HWND hWndParent;
-        GUID *pgActionID;
-        HCRYPTPROV hProv;
-        DWORD dwError;
-        DWORD dwRegSecuritySettings;
-        DWORD dwRegPolicySettings;
-        void *psPfns;
-        DWORD cdwTrustStepErrors;
-        DWORD *padwTrustStepErrors;
-        DWORD chStores;
-        HCERTSTORE *pahStores;
-        DWORD dwEncoding;
-        HCRYPTMSG hMsg;
-        DWORD csSigners;
-        void *pasSigners;
-        DWORD csProvPrivData;
-        void *pasProvPrivData;
-        DWORD dwSubjectChoice;
-        void *pPDSip;
-        char *pszUsageOID;
-        BOOL fRecallWithState;
-        FILETIME sftSystemTime;
-        char *pszCTLSignerUsageOID;
-        DWORD dwProvFlags;
-        DWORD dwFinalError;
-        void *pRequestUsage;
-        DWORD dwTrustPubSettings;
-        DWORD dwUIStateFlags;
-    } pd;
+    PROV_DATA_T pd;
     memset(&pd, 0, sizeof(pd));
     pd.cbStruct = sizeof(pd);
     pd.csSigners = 1;
     pd.pasSigners = g_noaccess;
     SetLastError(0);
     r->ok = fn_SoftpubCheckCert(&pd, 0, FALSE, 0);
+    r->err = GetLastError();
+}
+
+static void call_softpub_check_cert_wrap(void *p)
+{
+    struct cb_res *r = (struct cb_res *)p;
+    PROV_DATA_T pd;
+    memset(&pd, 0, sizeof(pd));
+    pd.cbStruct = sizeof(pd);
+    pd.csSigners = 0xFFFFFFFFu;
+    pd.pasSigners = (void *)(~(uintptr_t)0xFu);
+    SetLastError(0);
+    r->ok = fn_SoftpubCheckCert(&pd, 0x40000000u, FALSE, 0);
+    r->err = GetLastError();
+}
+
+static void call_softpub_cleanup_nx(void *p)
+{
+    struct cb_res *r = (struct cb_res *)p;
+    struct {
+        DWORD cbStruct;
+        GUID gSubject;
+        void *pSip;
+        void *pCATSip;
+        void *psSipSubjectInfo;
+        void *psSipCATSubjectInfo;
+        void *psIndirectData;
+    } sip;
+    memset(&sip, 0, sizeof(sip));
+    sip.cbStruct = sizeof(sip);
+    sip.pSip = (void *)(uintptr_t)0x1234;
+    struct {
+        DWORD cbStruct;
+        void *(WINAPI *pfnAlloc)(DWORD);
+        void (WINAPI *pfnFree)(void *);
+    } pfns;
+    memset(&pfns, 0, sizeof(pfns));
+    pfns.cbStruct = sizeof(pfns);
+    pfns.pfnFree = (void (WINAPI *)(void *))g_rw_cb;
+    PROV_DATA_T pd;
+    memset(&pd, 0, sizeof(pd));
+    pd.cbStruct = sizeof(pd);
+    pd.pPDSip = &sip;
+    pd.psPfns = &pfns;
+    r->status = fn_SoftpubCleanup(&pd);
+}
+
+static void call_wthelper_cert_bad(void *p)
+{
+    struct cb_res *r = (struct cb_res *)p;
+    r->ptr = fn_WTHelperGetProvCert(g_noaccess, 0);
+}
+
+static void call_enum_sorted_ctl_wrap(void *p)
+{
+    struct cb_res *r = (struct cb_res *)p;
+    CTL_INFO info;
+    memset(&info, 0, sizeof(info));
+    info.cCTLEntry = 0xFFFFFFFFu;
+    info.rgCTLEntry = (PCTL_ENTRY)(~(uintptr_t)0xFu);
+    CTL_CONTEXT ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.dwMsgAndCertEncodingType = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+    ctx.pCtlInfo = &info;
+    void *state = (void *)(uintptr_t)0x40000000u;
+    CRYPT_DATA_BLOB eid = { 0, NULL };
+    SetLastError(0);
+    r->ok = CertEnumSubjectInSortedCTL(&ctx, &state, &eid, NULL);
     r->err = GetLastError();
 }
 
@@ -635,11 +711,16 @@ static void test_probes_and_bounds(void)
     struct seh_ctx sctx;
     struct cb_res r;
 
-    /* 1. CertEnumSubjectInSortedCTL unprobed rgCTLEntry */
+    /* 1. CertEnumSubjectInSortedCTL unprobed rgCTLEntry + huge-index wraparound */
     memset(&r, 0, sizeof(r));
     CHECK(!seh_call(call_enum_sorted_ctl_bad, &r, &sctx),
           "CertEnumSubjectInSortedCTL(bad rgCTLEntry) faulted code=%#lx", (unsigned long)sctx.code);
     CHECK(!r.ok, "CertEnumSubjectInSortedCTL(bad rgCTLEntry) returned TRUE");
+    memset(&r, 0, sizeof(r));
+    CHECK(!seh_call(call_enum_sorted_ctl_wrap, &r, &sctx),
+          "CertEnumSubjectInSortedCTL(wrap idx) faulted code=%#lx", (unsigned long)sctx.code);
+    CHECK(!r.ok && r.err == ERROR_INVALID_PARAMETER,
+          "CertEnumSubjectInSortedCTL(wrap idx) ok=%d err=%lu", r.ok, (unsigned long)r.err);
 
     /* 2. CertOpenStore(SERIALIZED / PKCS7) unprobed BLOB & pbData */
     memset(&r, 0, sizeof(r));
@@ -657,15 +738,75 @@ static void test_probes_and_bounds(void)
           "CertOpenStore(PKCS7, bad pbData) faulted code=%#lx", (unsigned long)sctx.code);
     CHECK(r.ptr == NULL, "CertOpenStore(PKCS7, bad pbData) non-null");
 
-    /* 3. SoftpubCheckCert unprobed pasSigners */
+    /* 3. SoftpubCheckCert, SoftpubCleanup, WTHelperGetProvSigner/CertFromChain probes & wraparound */
     HMODULE hwt = LoadLibraryA("wintrust.dll");
     fn_SoftpubCheckCert = hwt ? (pfn_SoftpubCheckCert_t)GetProcAddress(hwt, "SoftpubCheckCert") : NULL;
+    fn_SoftpubCleanup = hwt ? (pfn_SoftpubCleanup_t)GetProcAddress(hwt, "SoftpubCleanup") : NULL;
+    fn_WTHelperGetProvSigner = hwt ? (pfn_WTHelperGetProvSignerFromChain_t)GetProcAddress(hwt, "WTHelperGetProvSignerFromChain") : NULL;
+    fn_WTHelperGetProvCert = hwt ? (pfn_WTHelperGetProvCertFromChain_t)GetProcAddress(hwt, "WTHelperGetProvCertFromChain") : NULL;
     if (fn_SoftpubCheckCert) {
         memset(&r, 0, sizeof(r));
         CHECK(!seh_call(call_softpub_check_cert_bad, &r, &sctx),
               "SoftpubCheckCert(bad pasSigners) faulted code=%#lx", (unsigned long)sctx.code);
         CHECK(!r.ok && r.err == ERROR_INVALID_PARAMETER,
               "SoftpubCheckCert(bad pasSigners) ok=%d err=%lu", r.ok, (unsigned long)r.err);
+        memset(&r, 0, sizeof(r));
+        CHECK(!seh_call(call_softpub_check_cert_wrap, &r, &sctx),
+              "SoftpubCheckCert(wrap idx) faulted code=%#lx", (unsigned long)sctx.code);
+        CHECK(!r.ok && r.err == ERROR_INVALID_PARAMETER,
+              "SoftpubCheckCert(wrap idx) ok=%d err=%lu", r.ok, (unsigned long)r.err);
+    }
+    if (fn_SoftpubCleanup) {
+        memset(&r, 0, sizeof(r));
+        CHECK(!seh_call(call_softpub_cleanup_nx, &r, &sctx),
+              "SoftpubCleanup(RW pfnFree) faulted code=%#lx", (unsigned long)sctx.code);
+        CHECK(r.status == 0, "SoftpubCleanup(RW pfnFree) st=%#lx", (unsigned long)r.status);
+    }
+    if (fn_WTHelperGetProvSigner) {
+        PROV_DATA_T wpd;
+        memset(&wpd, 0, sizeof(wpd));
+        wpd.cbStruct = sizeof(wpd);
+        wpd.csSigners = 0xFFFFFFFFu;
+        wpd.pasSigners = (void *)(~(uintptr_t)0xFu);
+        CHECK(fn_WTHelperGetProvSigner(&wpd, 0x40000000u, FALSE, 0) == NULL,
+              "WTHelperGetProvSignerFromChain(wrap idx) non-null");
+    }
+    if (fn_WTHelperGetProvCert) {
+        memset(&r, 0, sizeof(r));
+        CHECK(!seh_call(call_wthelper_cert_bad, &r, &sctx),
+              "WTHelperGetProvCertFromChain(bad sgnr) faulted code=%#lx", (unsigned long)sctx.code);
+        CHECK(r.ptr == NULL, "WTHelperGetProvCertFromChain(bad sgnr) non-null");
+        struct {
+            DWORD cbStruct;
+            FILETIME sftVerifyAsOf;
+            DWORD csCertChain;
+            void *pasCertChain;
+            DWORD dwSignerType;
+            void *psSigner;
+            DWORD dwError;
+            DWORD csCounterSigners;
+            void *pasCounterSigners;
+            void *pChainContext;
+        } sgnr;
+        memset(&sgnr, 0, sizeof(sgnr));
+        sgnr.cbStruct = sizeof(sgnr);
+        sgnr.csCertChain = 0xFFFFFFFFu;
+        sgnr.pasCertChain = (void *)(~(uintptr_t)0xFu);
+        CHECK(fn_WTHelperGetProvCert(&sgnr, 0x40000000u) == NULL,
+              "WTHelperGetProvCertFromChain(wrap idx) non-null");
+    }
+
+    /* 3b. CryptSIPGetSignedDataMsg with bad psBlob snapshot */
+    {
+        SIP_SUBJECTINFO si;
+        memset(&si, 0, sizeof(si));
+        si.cbSize = sizeof(si);
+        si.dwUnionChoice = MSSIP_ADDINFO_BLOB;
+        si.psBlob = (MS_ADDINFO_BLOB *)g_noaccess;
+        DWORD enc = 0, cb = 0;
+        SetLastError(0);
+        CHECK(!CryptSIPGetSignedDataMsg(&si, &enc, 0, &cb, NULL),
+              "CryptSIPGetSignedDataMsg(bad psBlob) returned TRUE");
     }
 
     /* 4. CryptGetObjectUrl(URL_OID_CTL_NEXT_UPDATE) unprobed ext.pszObjId */
@@ -728,11 +869,17 @@ static void test_probes_and_bounds(void)
                             CERT_QUERY_FORMAT_FLAG_ALL, 0, NULL, NULL, NULL, NULL, NULL, NULL),
           "CryptQueryObject bad blob");
 
-    /* 8. CryptSetHashParam sanity (off-lock snapshot) */
+    /* 8. CryptSetHashParam sanity (off-lock snapshot + NTE_BAD_TYPE precedence) */
     HCRYPTPROV hprov = 0;
     if (CryptAcquireContextW(&hprov, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) {
         HCRYPTHASH hhash = 0;
         if (CryptCreateHash(hprov, CALG_SHA_256, 0, 0, &hhash)) {
+            SetLastError(0);
+            CHECK(!CryptSetHashParam(hhash, HP_HMAC_INFO, NULL, 0) && GetLastError() == (DWORD)NTE_BAD_TYPE,
+                  "CryptSetHashParam(SHA256, HP_HMAC_INFO, NULL) err=%#lx (want NTE_BAD_TYPE)", (unsigned long)GetLastError());
+            SetLastError(0);
+            CHECK(!CryptSetHashParam(hhash, 6 /* HP_TLS1PRF_LABEL */, NULL, 0) && GetLastError() == (DWORD)NTE_BAD_TYPE,
+                  "CryptSetHashParam(SHA256, HP_TLS1PRF_LABEL, NULL) err=%#lx (want NTE_BAD_TYPE)", (unsigned long)GetLastError());
             BYTE bad_hash[32] = { 0 };
             CHECK(!CryptSetHashParam(hhash, HP_HASHVAL, (const BYTE *)g_noaccess, 0),
                   "CryptSetHashParam(bad HP_HASHVAL)");
