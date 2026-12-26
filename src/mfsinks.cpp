@@ -1474,12 +1474,16 @@ HRESULT WINAPI ClockSink::OnClockStart(LONGLONG system, LONGLONG offset)
     tt::CallRefs refs;
     sink->AddRef();
     refs.hold(sink);
+    for (auto &i : dropped) {
+        if (i.sample) refs.hold(i.sample, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
+        else prop_clear(&i.context);
+    }
+    dropped.clear();
     auto *tb = hold_comref(refs, t);
     auto *kb = hold_comref(refs, k);
     if (tb && kb) { tt::AppCall app; tb->ptr->CancelTimer(kb->ptr); }
     if (kb) refs.undo(kb);
     if (tb) refs.undo(tb);
-    if (!dropped.empty()) sink->drop_items(dropped, E_ABORT_, false);
     sink->schedule_timer();
     if (!sink->r_->time_source()) sink->r_->clock_start(system, offset);
     return S_OK;
@@ -1513,12 +1517,16 @@ HRESULT WINAPI ClockSink::OnClockStop(LONGLONG)
     tt::CallRefs refs;
     sink->AddRef();
     refs.hold(sink);
+    for (auto &i : dropped) {
+        if (i.sample) refs.hold(i.sample, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
+        else sink->marker_done(i, E_ABORT_);
+    }
+    dropped.clear();
     auto *tb = hold_comref(refs, t);
     auto *kb = hold_comref(refs, k);
     if (tb && kb) { tt::AppCall app; tb->ptr->CancelTimer(kb->ptr); }
     if (kb) refs.undo(kb);
     if (tb) refs.undo(tb);
-    sink->drop_items(dropped, E_ABORT_);
     sink->stream_.event(MEStreamSinkStopped);
     if (!sink->r_->time_source()) sink->r_->clock_stop();
     return S_OK;
@@ -4029,19 +4037,21 @@ public:
             if (out) AddRef();
         }
         if (out && !tt_poke(out, static_cast<IMFStreamSink_ *>(s))) {
-            ArchiveStreamSink *rollback = nullptr;
+            ComRef<IMFMediaEventQueue_> q;
             {
                 tt::ScopedLock l(lock_);
                 for (size_t i = 0; i < streams_.size(); i++) {
                     if (streams_[i] == s) {
-                        rollback = s;
+                        s->removed_ = true;
+                        q = s->qref_;
                         streams_.erase(streams_.begin() + (ptrdiff_t)i);
                         for (size_t j = i; j < streams_.size(); j++) streams_[j]->idx_ = j;
+                        removed_streams_.push_back(s);
                         break;
                     }
                 }
             }
-            delete rollback;
+            if (q) q.get()->Shutdown();
             Release();
             return E_POINTER;
         }

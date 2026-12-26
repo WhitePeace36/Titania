@@ -2124,9 +2124,8 @@ class MediaSourceExtension final : public tt::Com<MediaSourceExtension, IMFMedia
         return notify_;
     }
 public:
-    explicit MediaSourceExtension(IMFMediaSourceExtensionNotify_ *notify)
-        : notify_(notify ? tt::ComBox<IMFMediaSourceExtensionNotify_>::retain(notify) : tt::ComBox<IMFMediaSourceExtensionNotify_>{}) {}
-    bool init_ok(IMFMediaSourceExtensionNotify_ *notify) const { return !notify || (bool)notify_; }
+    explicit MediaSourceExtension(tt::ComBox<IMFMediaSourceExtensionNotify_> notify)
+        : notify_(std::move(notify)) {}
     ~MediaSourceExtension()
     {
         for (auto *b : bufs_) b->Release();
@@ -2170,15 +2169,17 @@ public:
         *source_buffer = nullptr;
         if (!type) return E_INVALIDARG;
         if (notify && !probe_vtable(notify, 8)) return E_INVALIDARG;
-        std::u16string mime;
-        if (!read_wstr_opt(type, mime)) return E_POINTER;
-        if (!mime_is_supported(mime)) return MF_E_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED_;
         tt::CallRefs self;
         AddRef();
         self.hold(this);
+        auto *mime = new (std::nothrow) std::u16string();
+        if (!mime) return E_OUTOFMEMORY;
+        self.hold(mime, [](void *q) { delete static_cast<std::u16string *>(q); });
+        if (!read_wstr_opt(type, *mime)) return E_POINTER;
+        if (!mime_is_supported(*mime)) return MF_E_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED_;
         tt::ComBox<IMFSourceBufferNotify_> nb = notify ? tt::ComBox<IMFSourceBufferNotify_>::retain(notify) : tt::ComBox<IMFSourceBufferNotify_>{};
         if (notify && !nb) return E_OUTOFMEMORY;
-        SourceBuffer *sb = new (std::nothrow) SourceBuffer(std::move(mime), std::move(nb));
+        SourceBuffer *sb = new (std::nothrow) SourceBuffer(std::move(*mime), std::move(nb));
         if (!sb) return E_OUTOFMEMORY;
         {
             tt::ScopedLock l(lock_);
@@ -3568,10 +3569,12 @@ HRESULT create_media_source_extension(DWORD, IMFAttributes_ *attrs, const GUID &
             if (!tt_probe_com_iface(notify, 6, true)) return E_INVALIDARG;
         }
     }
-    MediaSourceExtension *mse = new (std::nothrow) MediaSourceExtension(notify);
-    if (notify) refs.undo(notify);
-    if (!mse || !mse->init_ok(notify)) { if (mse) mse->Release(); return E_OUTOFMEMORY; }
+    tt::ComBox<IMFMediaSourceExtensionNotify_> nb = notify ? tt::ComBox<IMFMediaSourceExtensionNotify_>::retain(notify) : tt::ComBox<IMFMediaSourceExtensionNotify_>{};
+    if (notify && !nb) return E_OUTOFMEMORY;
+    MediaSourceExtension *mse = new (std::nothrow) MediaSourceExtension(std::move(nb));
+    if (!mse) return E_OUTOFMEMORY;
     refs.hold(mse);
+    if (notify) refs.undo(notify);
     HRESULT hr = mse->QueryInterface(iid_g, out);
     if (hr >= 0) mse->fire_open();
     return hr;

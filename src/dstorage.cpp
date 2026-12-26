@@ -2064,7 +2064,11 @@ public:
     {
         LONG r = __atomic_sub_fetch(&com_refs_, 1, __ATOMIC_ACQ_REL);
         if (!r) {
-            Close();
+            tt::UnwindUndo drop_undo(this, [](void *p) {
+                if (p && !tt_unwind_ending) static_cast<DsQueue *>(p)->drop_alive_ref();
+            });
+            close_impl(false);
+            drop_undo.end();
             drop_alive_ref();
         }
         return (ULONG)r;
@@ -2284,11 +2288,12 @@ public:
                 }
                 cont.end();
             }
-            cs->q->join_worker();
-            if (cs->cleanup_here) {
-                cs->cleanup_here = false;
-                cs->q->uploader_.cleanup();
-            }
+            DsQueue *q = cs->q;
+            bool cleanup = cs->cleanup_here;
+            delete cs;
+            q->join_worker();
+            if (cleanup) q->uploader_.cleanup();
+            return;
         }
         delete cs;
     }
@@ -2321,18 +2326,19 @@ public:
             if (gstate().active_queues > 0) gstate().active_queues--;
         }
         if (cs) {
-            tt::UnwindUndo cs_undo(cs, close_state_drain);
-            while (cs->idx < cs->leftover.size()) {
-                size_t i = cs->idx++;
-                release_cmd_refs(cs->leftover[i]);
+            bool cleanup = false;
+            {
+                tt::UnwindUndo cs_undo(cs, close_state_drain);
+                while (cs->idx < cs->leftover.size()) {
+                    size_t i = cs->idx++;
+                    release_cmd_refs(cs->leftover[i]);
+                }
+                cleanup = cs->cleanup_here;
+                cs_undo.end();
+                delete cs;
             }
             join_worker();
-            if (cs->cleanup_here) {
-                cs->cleanup_here = false;
-                uploader_.cleanup();
-            }
-            cs_undo.end();
-            delete cs;
+            if (cleanup) uploader_.cleanup();
         } else {
             join_worker();
         }

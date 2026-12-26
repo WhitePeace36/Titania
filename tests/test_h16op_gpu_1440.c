@@ -740,6 +740,46 @@ static void test_dstorage_h16o2_o11(void)
         }
     }
 
+    /* 5. R1 #1: DsQueue::Release() SEH unwind inside fence Release still calls drop_alive_ref() */
+    {
+        ULONG base_refs = fac->lpVtbl->AddRef(fac);
+        fac->lpVtbl->Release(fac);
+        base_refs--;
+
+        T_DS_QUEUE_DESC desc;
+        memset(&desc, 0, sizeof(desc));
+        desc.SourceType = 1;
+        desc.Capacity = 0x80;
+        T_IDStorageQueue *q = NULL;
+        CHECK(fac->lpVtbl->CreateQueue(fac, &desc, &T_IID_IDStorageQueue, (void **)&q) == S_OK && q, "CreateQueue rel-seh");
+        if (q) {
+            MockD3DObj f1, f2;
+            memset(&f1, 0, sizeof(f1)); f1.lpVtbl = &g_md3d_vtbl; f1.refs = 1; f1.throw_on_release = 1;
+            memset(&f2, 0, sizeof(f2)); f2.lpVtbl = &g_md3d_vtbl; f2.refs = 1;
+            q->lpVtbl->EnqueueSignal(q, (IUnknown *)&f1, 1);
+            q->lpVtbl->EnqueueSignal(q, (IUnknown *)&f2, 2);
+
+            SehCtx ctx;
+            memset(&ctx, 0, sizeof(ctx));
+            TlsSetValue(g_seh_tls, &ctx);
+            InterlockedExchange(&ctx.armed, 1);
+            if (setjmp(ctx.jb) == 0) {
+                q->lpVtbl->Release(q);
+                InterlockedExchange(&ctx.armed, 0);
+            }
+            TlsSetValue(g_seh_tls, NULL);
+            CHECK(ctx.caught == TEST_SEH_CODE, "DsQueue::Release() fence SEH caught");
+            CHECK(f1.refs == 1 && f2.refs == 1, "DsQueue::Release() SEH drained fences: f1=%ld f2=%ld",
+                  (long)f1.refs, (long)f2.refs);
+
+            ULONG after_refs = fac->lpVtbl->AddRef(fac);
+            fac->lpVtbl->Release(fac);
+            after_refs--;
+            CHECK(after_refs == base_refs, "DsQueue::Release() SEH drop_alive_ref factory refs: after=%lu base=%lu",
+                  (unsigned long)after_refs, (unsigned long)base_refs);
+        }
+    }
+
     fac->lpVtbl->Release(fac);
 }
 
@@ -757,6 +797,7 @@ typedef struct {
     IUnknown *release_on_call;
     void *lock_page_on_call;
     void *lock_page_on_addref;
+    void *lock_page_on_release;
     GUID major;
     GUID sub;
     int fail_get_guid;
@@ -786,6 +827,11 @@ static ULONG STDMETHODCALLTYPE mmf_addref(void *self)
 static ULONG STDMETHODCALLTYPE mmf_release(void *self)
 {
     MockMfObj *o = (MockMfObj *)self;
+    if (o->lock_page_on_release) {
+        void *p = o->lock_page_on_release;
+        o->lock_page_on_release = NULL;
+        lock_page_noaccess(p);
+    }
     return (ULONG)InterlockedDecrement(&o->refs);
 }
 static HRESULT STDMETHODCALLTYPE mmf_get_guid(void *self, REFGUID key, GUID *val)
@@ -846,13 +892,98 @@ static BigVtbl g_mock_mt_vtbl;
 static BigVtbl g_mock_smp_vtbl;
 static BigVtbl g_mock_bs_vtbl;
 
+static const GUID T_IID_IMFGetService = { 0xfa993888, 0x4383, 0x415a, { 0xa9,0x30,0xdd,0x47,0x2a,0x8c,0xf6,0xf7 } };
+static const GUID T_IID_IMFASFProfile = { 0xd267bf6a, 0x028b, 0x4e0d, { 0x90,0x3d,0x43,0xf0,0xef,0x82,0xd0,0xd4 } };
+static const GUID T_TEST_SVC_GUID     = { 0x11223344, 0x5566, 0x7788, { 0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff,0x01 } };
+
+typedef struct {
+    void *slots[4];
+} MockGetSvcVtbl;
+typedef struct {
+    MockGetSvcVtbl *lpVtbl;
+    volatile LONG refs;
+    IUnknown *ret_obj;
+    void *lock_page;
+    int ptr_bad;
+    int guid_ok;
+} MockGetSvc;
+
+static HRESULT STDMETHODCALLTYPE mgs_qi(void *self, REFIID riid, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    if (IsEqualGUID(riid, &T_IID_IMFGetService) || IsEqualGUID(riid, &IID_IUnknown)) {
+        *ppv = self;
+        InterlockedIncrement(&((MockGetSvc *)self)->refs);
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE mgs_addref(void *self) { return (ULONG)InterlockedIncrement(&((MockGetSvc *)self)->refs); }
+static ULONG STDMETHODCALLTYPE mgs_release(void *self) { return (ULONG)InterlockedDecrement(&((MockGetSvc *)self)->refs); }
+static HRESULT STDMETHODCALLTYPE mgs_get_svc(void *self, REFGUID svc, REFIID riid, void **ppv)
+{
+    MockGetSvc *o = (MockGetSvc *)self;
+#if !defined(_WIN64)
+    if ((uintptr_t)svc >= 0x80000000u || (uintptr_t)riid >= 0x80000000u) o->ptr_bad++;
+#else
+    if (!svc || !riid) o->ptr_bad++;
+#endif
+    if (svc && riid && IsEqualGUID(svc, &T_TEST_SVC_GUID) && IsEqualGUID(riid, &IID_IUnknown))
+        o->guid_ok++;
+    if (o->lock_page) {
+        void *p = o->lock_page;
+        o->lock_page = NULL;
+        lock_page_noaccess(p);
+    }
+    if (!ppv) return E_POINTER;
+    *ppv = o->ret_obj;
+    if (o->ret_obj) o->ret_obj->lpVtbl->AddRef(o->ret_obj);
+    return S_OK;
+}
+static MockGetSvcVtbl g_mgs_vtbl = { { (void *)mgs_qi, (void *)mgs_addref, (void *)mgs_release, (void *)mgs_get_svc } };
+
+typedef struct {
+    BigVtbl *lpVtbl;
+    volatile LONG refs;
+    int throw_on_release;
+} MockAsfProf;
+
+static HRESULT STDMETHODCALLTYPE map_qi(void *self, REFIID riid, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    if (IsEqualGUID(riid, &T_IID_IMFASFProfile) || IsEqualGUID(riid, &IID_IUnknown)) {
+        *ppv = self;
+        InterlockedIncrement(&((MockAsfProf *)self)->refs);
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE map_addref(void *self) { return (ULONG)InterlockedIncrement(&((MockAsfProf *)self)->refs); }
+static ULONG STDMETHODCALLTYPE map_release(void *self)
+{
+    MockAsfProf *o = (MockAsfProf *)self;
+    ULONG r = (ULONG)InterlockedDecrement(&o->refs);
+    if (o->throw_on_release) {
+        o->throw_on_release = 0;
+        RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    }
+    return r;
+}
+static BigVtbl g_map_vtbl;
+
 static void init_mf_vtbls(void)
 {
     for (int i = 0; i < 48; i++) {
         g_mock_mt_vtbl.slots[i] = (void *)mmf_ok;
         g_mock_smp_vtbl.slots[i] = (void *)mmf_ok;
         g_mock_bs_vtbl.slots[i] = (void *)mmf_ok;
+        g_map_vtbl.slots[i] = (void *)mmf_ok;
     }
+    g_map_vtbl.slots[0] = (void *)map_qi;
+    g_map_vtbl.slots[1] = (void *)map_addref;
+    g_map_vtbl.slots[2] = (void *)map_release;
     g_mock_mt_vtbl.slots[0] = (void *)mmf_qi;
     g_mock_mt_vtbl.slots[1] = (void *)mmf_addref;
     g_mock_mt_vtbl.slots[2] = (void *)mmf_release;
@@ -966,6 +1097,109 @@ static void test_mf_video_h16p7(void)
             IMFTransform_Release(mft);
         }
     }
+
+    /* 3b. R1 #9: ProcessOutput checks status before writing newly-created out_sample into bufs */
+    {
+        IMFTransform *mft = NULL;
+        HRESULT hr = CoCreateInstance(&T_CLSID_CMSH264EncoderMFT, NULL, CLSCTX_INPROC_SERVER, &IID_IMFTransform, (void **)&mft);
+        void *pg_bufs = alloc_guard_page();
+        void *pg_stat = alloc_guard_page();
+        if (mft && pg_bufs && pg_stat) {
+            IMFMediaType *in_t = NULL, *out_t = NULL;
+            MFCreateMediaType(&in_t);
+            IMFAttributes_SetGUID((IMFAttributes *)in_t, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+            IMFAttributes_SetGUID((IMFAttributes *)in_t, &MF_MT_SUBTYPE, &MFVideoFormat_NV12);
+            MFCreateMediaType(&out_t);
+            IMFAttributes_SetGUID((IMFAttributes *)out_t, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+            IMFAttributes_SetGUID((IMFAttributes *)out_t, &MF_MT_SUBTYPE, &MFVideoFormat_H264);
+            IMFTransform_SetInputType(mft, 0, in_t, 0);
+            IMFTransform_SetOutputType(mft, 0, out_t, 0);
+
+            MockMfObj in_s;
+            memset(&in_s, 0, sizeof(in_s));
+            in_s.lpVtbl = &g_mock_smp_vtbl;
+            in_s.refs = 1;
+            IMFTransform_ProcessInput(mft, 0, (IMFSample *)&in_s, 0);
+            in_s.lock_page_on_release = pg_stat;
+
+            MFT_OUTPUT_DATA_BUFFER *bufs = (MFT_OUTPUT_DATA_BUFFER *)pg_bufs;
+            DWORD *status = (DWORD *)pg_stat;
+            memset(bufs, 0, sizeof(*bufs));
+            bufs[0].dwStreamID = 0;
+            bufs[0].pSample = NULL;
+            *status = 0;
+
+            hr = IMFTransform_ProcessOutput(mft, 0, 1, bufs, status);
+            CHECK(hr == E_POINTER && bufs[0].pSample == NULL,
+                  "R1 #9 ProcessOutput status-first: hr=0x%lx pSample=%p", (unsigned long)hr, (void *)bufs[0].pSample);
+
+            IMFMediaType_Release(in_t);
+            IMFMediaType_Release(out_t);
+            IMFTransform_Release(mft);
+        }
+        if (pg_stat) { unlock_page_rw(pg_stat); VirtualFree(pg_stat, 0, MEM_RELEASE); }
+        if (pg_bufs) { unlock_page_rw(pg_bufs); VirtualFree(pg_bufs, 0, MEM_RELEASE); }
+    }
+
+    /* 4. R1 #5: MFGetMultipleServiceProviders passes guest-range guidService & riid (< 2GiB on i386) + rollback */
+    {
+        HMODULE mf = LoadLibraryA("mf.dll");
+        typedef HRESULT (WINAPI *pfn_MFGetMulti)(IUnknown *, DWORD, const GUID *, IUnknown **);
+        pfn_MFGetMulti pMulti = mf ? (pfn_MFGetMulti)GetProcAddress(mf, "MFGetMultipleServiceProviders") : NULL;
+        CHECK(pMulti != NULL, "MFGetMultipleServiceProviders export");
+        if (pMulti) {
+            LockPageUnk ret_u = { &g_lpunk_vtbl, 1, NULL, 0 };
+            MockGetSvc gs = { &g_mgs_vtbl, 1, (IUnknown *)&ret_u, NULL, 0, 0 };
+            GUID svcs[1] = { T_TEST_SVC_GUID };
+            IUnknown *provs[1] = { NULL };
+            HRESULT hr = pMulti((IUnknown *)&gs, 1, svcs, provs);
+            CHECK(hr == S_OK && provs[0] == (IUnknown *)&ret_u && gs.ptr_bad == 0 && gs.guid_ok == 1,
+                  "R1 #5 MFGetMultipleServiceProviders guest ptrs: hr=0x%lx bad=%d ok=%d",
+                  (unsigned long)hr, gs.ptr_bad, gs.guid_ok);
+            if (provs[0]) provs[0]->lpVtbl->Release(provs[0]);
+            CHECK(ret_u.refs == 1, "R1 #5 MFGetMultipleServiceProviders normal refcount: %ld", (long)ret_u.refs);
+
+            void *pg = alloc_guard_page();
+            if (pg) {
+                gs.lock_page = pg;
+                hr = pMulti((IUnknown *)&gs, 1, svcs, (IUnknown **)pg);
+                CHECK(hr == E_POINTER && ret_u.refs == 1,
+                      "R1 #5 MFGetMultipleServiceProviders locked providers rollback: hr=0x%lx refs=%ld",
+                      (unsigned long)hr, (long)ret_u.refs);
+                unlock_page_rw(pg);
+                VirtualFree(pg, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    /* 5. R1 #6: ASFCreateStreamSelector holds sel in refs across refs.undo(asf_prof) SEH unwind */
+    {
+        HMODULE wmasf = LoadLibraryA("wmasf.dll");
+        typedef HRESULT (WINAPI *pfn_AsfCreateSel)(void *, void **);
+        pfn_AsfCreateSel pSel = wmasf ? (pfn_AsfCreateSel)GetProcAddress(wmasf, "ASFCreateStreamSelector") : NULL;
+        CHECK(pSel != NULL, "ASFCreateStreamSelector export");
+        if (pSel) {
+            MockAsfProf prof;
+            memset(&prof, 0, sizeof(prof));
+            prof.lpVtbl = &g_map_vtbl;
+            prof.refs = 1;
+            prof.throw_on_release = 1;
+
+            SehCtx ctx;
+            memset(&ctx, 0, sizeof(ctx));
+            TlsSetValue(g_seh_tls, &ctx);
+            void *sel = NULL;
+            InterlockedExchange(&ctx.armed, 1);
+            if (setjmp(ctx.jb) == 0) {
+                pSel(&prof, &sel);
+                InterlockedExchange(&ctx.armed, 0);
+            }
+            TlsSetValue(g_seh_tls, NULL);
+            CHECK(ctx.caught == TEST_SEH_CODE && sel == NULL && prof.refs == 1,
+                  "R1 #6 ASFCreateStreamSelector SEH unwind: caught=0x%lx sel=%p refs=%ld",
+                  (unsigned long)ctx.caught, sel, (long)prof.refs);
+        }
+    }
 }
 
 /* ================================================================== 5. MF DXVA Ifaces (H16P-8, H16P-22, SIB-H16CB-8/27, SIB-H16IO-25) */
@@ -975,6 +1209,45 @@ static const GUID T_IID_IMFWorkQueueServices = { 0x35fe1bb8, 0xa3a9, 0x40fe, { 0
 static const GUID T_IID_IMFClockConsumer     = { 0x6ef2a662, 0x47c0, 0x4666, { 0xb1,0x3d,0xcb,0xb7,0x17,0xf2,0xfa,0x2c } };
 static const GUID T_CLSID_MFMediaEngineClassFactory = { 0xb44392da, 0x499b, 0x446b, { 0xa4,0xcb,0x00,0x5f,0xea,0xd0,0xe6,0xd5 } };
 static const GUID T_IID_IMFMediaEngineClassFactory  = { 0x4d645ace, 0x26aa, 0x4688, { 0x9b,0xe1,0xdf,0x35,0x16,0x99,0x0b,0x93 } };
+static const GUID T_MF_MEDIA_ENGINE_CALLBACK        = { 0xc60381b8, 0x83a4, 0x41f8, { 0xa3,0xd0,0xde,0x05,0x07,0x68,0x49,0xa9 } };
+static const GUID T_IID_IMFMediaSourceExtensionNotify = { 0xa7901327, 0x05dd, 0x4469, { 0xa7,0xb7,0x0e,0x01,0x97,0x9e,0x36,0x1d } };
+
+typedef struct {
+    void *slots[6];
+} MockMseNotifyVtbl;
+typedef struct {
+    MockMseNotifyVtbl *lpVtbl;
+    volatile LONG refs;
+    int throw_on_release;
+} MockMseNotify;
+
+static HRESULT STDMETHODCALLTYPE mmn_qi(void *self, REFIID riid, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    if (IsEqualGUID(riid, &T_IID_IMFMediaSourceExtensionNotify) || IsEqualGUID(riid, &IID_IUnknown)) {
+        *ppv = self;
+        InterlockedIncrement(&((MockMseNotify *)self)->refs);
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE mmn_addref(void *self) { return (ULONG)InterlockedIncrement(&((MockMseNotify *)self)->refs); }
+static ULONG STDMETHODCALLTYPE mmn_release(void *self)
+{
+    MockMseNotify *o = (MockMseNotify *)self;
+    ULONG r = (ULONG)InterlockedDecrement(&o->refs);
+    if (o->throw_on_release) {
+        o->throw_on_release = 0;
+        RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    }
+    return r;
+}
+static void STDMETHODCALLTYPE mmn_void(void *self) { (void)self; }
+static MockMseNotifyVtbl g_mmn_vtbl = {
+    { (void *)mmn_qi, (void *)mmn_addref, (void *)mmn_release,
+      (void *)mmn_void, (void *)mmn_void, (void *)mmn_void }
+};
 
 typedef struct T_IMFWorkQueueServices T_IMFWorkQueueServices;
 typedef struct {
@@ -1181,6 +1454,33 @@ static void test_mf_dxva_h16p8(void)
             }
             SysFreeString(mime);
             SysFreeString(ks);
+
+            /* 4. R1 #7: CreateMediaSourceExtension holds mse in refs before refs.undo(notify) SEH unwind */
+            {
+                IMFAttributes *attrs = NULL;
+                CHECK(MFCreateAttributes(&attrs, 1) == S_OK && attrs, "MFCreateAttributes for MSE");
+                if (attrs) {
+                    MockMseNotify mn = { &g_mmn_vtbl, 1, 0 };
+                    CHECK(IMFAttributes_SetUnknown(attrs, &T_MF_MEDIA_ENGINE_CALLBACK, (IUnknown *)&mn) == S_OK, "SetUnknown MSE notify");
+                    mn.throw_on_release = 1;
+
+                    SehCtx ctx;
+                    memset(&ctx, 0, sizeof(ctx));
+                    TlsSetValue(g_seh_tls, &ctx);
+                    void *mse = NULL;
+                    InterlockedExchange(&ctx.armed, 1);
+                    if (setjmp(ctx.jb) == 0) {
+                        mec->lpVtbl->CreateMediaSourceExtension(mec, 0, attrs, &mse);
+                        InterlockedExchange(&ctx.armed, 0);
+                    }
+                    TlsSetValue(g_seh_tls, NULL);
+                    IMFAttributes_Release(attrs);
+                    CHECK(ctx.caught == TEST_SEH_CODE && mse == NULL && mn.refs == 1,
+                          "R1 #7 CreateMediaSourceExtension SEH unwind: caught=0x%lx mse=%p notify.refs=%ld",
+                          (unsigned long)ctx.caught, mse, (long)mn.refs);
+                }
+            }
+
             mec->lpVtbl->Release(mec);
         }
     }

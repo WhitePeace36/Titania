@@ -1975,14 +1975,18 @@ static BOOL enum_wmf(HDC h, HGDIOBJ hmf, mfenumproc_t fn, LPARAM lp, bool put_ba
     auto *s = new (std::nothrow) wmf_enum_state();
     if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     {
-        gdi_guard g;
-        mf_obj *m = get_mf(hmf, G_METAFILE);
-        if (!m) { delete s; return FALSE; }
-        s->d_len = m->data.size();
+        bytes tmp;
+        {
+            gdi_guard g;
+            mf_obj *m = get_mf(hmf, G_METAFILE);
+            if (!m) { delete s; return FALSE; }
+            tmp = m->data;
+        }
+        s->d_len = tmp.size();
         if (s->d_len) {
             s->d = (uint8_t *)tt_heap_alloc(s->d_len, false);
             if (!s->d) { delete s; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-            memcpy(s->d, m->data.data(), s->d_len);
+            memcpy(s->d, tmp.data(), s->d_len);
         }
     }
     if (s->d_len < 18) { wmf_enum_cleanup(s); return FALSE; }
@@ -2400,14 +2404,18 @@ static BOOL enum_emf(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPARAM lp, const REC
     auto *s = new (std::nothrow) emf_enum_state();
     if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     {
-        gdi_guard g;
-        mf_obj *m = get_mf(hemf, G_ENHMETAFILE);
-        if (!m) { delete s; tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        s->d_len = m->data.size();
+        bytes tmp;
+        {
+            gdi_guard g;
+            mf_obj *m = get_mf(hemf, G_ENHMETAFILE);
+            if (!m) { delete s; tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+            tmp = m->data;
+        }
+        s->d_len = tmp.size();
         if (s->d_len) {
             s->d = (uint8_t *)tt_heap_alloc(s->d_len, false);
             if (!s->d) { delete s; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-            memcpy(s->d, m->data.data(), s->d_len);
+            memcpy(s->d, tmp.data(), s->d_len);
         }
     }
     if (s->d_len < 88) { emf_enum_unwind(s); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }

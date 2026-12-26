@@ -1486,7 +1486,7 @@ public:
         out_buf.dwStatus = 0;
         out_buf.pEvents = nullptr;
         if (created) out_buf.pSample = out_sample;
-        if (!tt_poke_copy(bufs, &out_buf, sizeof(out_buf)) || !tt_poke(status, (DWORD)0)) return E_POINTER;
+        if (!tt_poke(status, (DWORD)0) || !tt_poke_copy(bufs, &out_buf, sizeof(out_buf))) return E_POINTER;
         if (created) refs.give(out_sample);
         return S_OK;
     }
@@ -1781,17 +1781,19 @@ static WINAPI HRESULT tt_MFGetMultipleServiceProviders(tt::IUnknown *obj, DWORD 
     if (!obj || !tt_mf_video::probe_obj(obj)) return E_INVALIDARG;
     if (count == 0) return S_OK;
     if (!services || !providers) return E_POINTER;
-    size_t guids_bytes = 0, ptrs_bytes = 0;
+    size_t guids_bytes = 0, alloc_bytes = 0, ptrs_bytes = 0;
     if (!tt::checked_mul<size_t>(count, sizeof(GUID), &guids_bytes) ||
+        !tt::checked_add<size_t>(guids_bytes, sizeof(GUID), &alloc_bytes) ||
         !tt::checked_mul<size_t>(count, sizeof(tt::IUnknown *), &ptrs_bytes))
         return E_INVALIDARG;
     if (!tt_mem_readable(services, guids_bytes) || !tt_mem_writable(providers, ptrs_bytes))
         return E_POINTER;
-    GUID *svc_snap = (GUID *)malloc(guids_bytes);
+    GUID *svc_snap = (GUID *)tt_heap_alloc(alloc_bytes, false);
     if (!svc_snap) return E_OUTOFMEMORY;
     tt::CallRefs refs;
-    refs.hold(svc_snap, free);
+    refs.hold(svc_snap, tt_heap_free);
     if (!tt_peek_copy(svc_snap, services, guids_bytes)) return E_POINTER;
+    svc_snap[count] = IID_IUnknown;
     memset(providers, 0, ptrs_bytes);
     typedef HRESULT (WINAPI *get_svc_t)(tt::IUnknown *, const GUID *, const GUID *, void **);
     get_svc_t get_svc = (get_svc_t)tt_builtin_lookup("mf", "MFGetService");
@@ -1799,7 +1801,7 @@ static WINAPI HRESULT tt_MFGetMultipleServiceProviders(tt::IUnknown *obj, DWORD 
     DWORD found = 0;
     for (DWORD i = 0; i < count; i++) {
         void *p = nullptr;
-        HRESULT hr = get_svc(obj, &svc_snap[i], &IID_IUnknown, &p);
+        HRESULT hr = get_svc(obj, &svc_snap[i], &svc_snap[count], &p);
         if (hr >= 0 && p) {
             if (!tt_poke(&providers[i], (tt::IUnknown *)p)) {
                 tt::com_release_safe((tt::IUnknown *)p);
@@ -2300,9 +2302,11 @@ static WINAPI HRESULT tt_ASFCreateStreamSelector(void *pProfile, void **ppSelect
             fn_t fn = (fn_t)tt_builtin_lookup("mf", "MFCreateASFStreamSelector");
             void *sel = nullptr;
             HRESULT hr = fn ? fn(asf_prof, &sel) : E_NOTIMPL;
+            if (hr >= 0 && sel) refs.hold(sel, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); });
             refs.undo(asf_prof);
             if (hr >= 0 && sel) {
-                if (!tt_poke(ppSelector, sel)) { tt::com_release_safe((tt::IUnknown *)sel); return E_POINTER; }
+                if (!tt_poke(ppSelector, sel)) return E_POINTER;
+                refs.give(sel);
                 return hr;
             }
         }
