@@ -15490,3 +15490,10 @@ src/d3drm.cpp               ^test_h16m_dmus_1440\b
 src/dplay.cpp               ^test_h16m_dmus_1440\b
 src/avifil32.cpp            ^test_h16m_dmus_1440\b
 src/msvfw32.cpp             ^test_h16m_dmus_1440\b
+# test_h16l_xml_1440: Hunt-16 P5B XML/WebSocket/MSXML/WWS (H16L-1..11, H16L-13..15, H16L-24..25)
+tests/test_h16l_xml_1440.c ^test_h16l_xml_1440\b
+src/msxml_http.cpp        ^(test_h16l_xml_1440|msxml)\b
+src/websocket.cpp         ^(test_h16l_xml_1440|WinHTTP)\b
+src/xmllite.cpp           ^(test_h16l_xml_1440|p2_web_436|msxml)\b
+src/msxml.cpp             ^(test_h16l_xml_1440|msxml)\b
+src/webservices_xml.cpp   ^(test_h16l_xml_1440|webservices)\b

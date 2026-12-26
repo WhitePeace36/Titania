@@ -7217,6 +7217,7 @@ run "test_h16_urlmon_sh_1440 (Hunt-16 urlmon/msi/shdocvw/d3dkmt: H16I-5 UriObj t
 run "test_h16k_wic_1440 (Hunt-16 P5A WIC/Print/t2embed/usp10: H16K-1/2/9/12/13)" "TEST_H16K_WIC_1440 OK" env TITANIA_PRINT_CUPS=0 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16k_wic_1440.exe
 run "test_h16m_ado_1440 (Hunt-16 P5C ADO/OLEDB/Speech/COM/UI/MAPI/SCard/ODBC: H16M-3/4/5/6/7/10/12/13/14/15/16)" "TEST_H16M_ADO_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16m_ado_1440.exe
 run "test_h16m_dmus_1440 (Hunt-16 P5C H16M-1/2/8/9/10/11: dmusic/d3drm SelfPin & ComBox/unwind leaks, dplay/avifil32/msvfw32 non-LAA i386 guest staging)" "TEST_H16M_DMUS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16m_dmus_1440.exe
+run "test_h16l_xml_1440 (Hunt-16 P5B XML/WebSocket/MSXML/WWS: H16L-1..11, H16L-13..15, H16L-24..25)" "TEST_H16L_XML_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16l_xml_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -13,6 +13,8 @@
 #include "util/disp_table.h"
 #include "http.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
+#include "util/io_threads.h"
 #include "util/take_msg.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -585,9 +587,13 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
         if (!r) {
             IDispatch *s = sink;
+            SiteBox *sb = site;
             sink = NULL;
+            site = NULL;
+            tt::CallRefs refs;
+            if (s) refs.hold(s, [](void *p) { tt::AppCall app; static_cast<IDispatch *>(p)->Release(); });
+            if (sb) refs.hold(sb, [](void *p) { static_cast<SiteBox *>(p)->drop(); });
             delete this;
-            if (s) { tt::AppCall app; s->Release(); }
         }
         return (ULONG)r;
     }
@@ -1347,7 +1353,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             tt::ScopedLock l(mu);
             st = state;
         }
-        *s = st;
+        if (!tt_poke_copy(s, &st, sizeof(st))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI put_onreadystatechange(IDispatch *d) override
@@ -1373,7 +1379,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                         if (p->disp == old && !pthread_equal(p->tid, self)) { busy = true; break; }
                     }
                     if (!busy) break;
-                    pthread_cond_wait(&sink_cv, &mu);
+                    tt_cond_wait_look(&sink_cv, &mu);
                 }
             }
         }
@@ -1404,20 +1410,24 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             if (tt_VariantChangeType(&c, &timeout, 0, VT_I4) < 0) return E_INVALIDARG;
             secs = c.lVal;
         }
-        pthread_mutex_lock(&mu);
-        if (state == UNINITIALIZED) { pthread_mutex_unlock(&mu); return E_FAIL; }
-        if (state == LOADING && xfer_done && !completed) { pthread_mutex_unlock(&mu); return S_OK; }   /* not sent */
-        struct timespec until;
-        clock_gettime(CLOCK_MONOTONIC, &until);
-        bool unbounded = (secs < 0) ||
-            ((int64_t)secs > (int64_t)std::numeric_limits<time_t>::max() - (int64_t)until.tv_sec);
-        if (!unbounded) until.tv_sec += (time_t)secs;
-        while (!xfer_done && !tt_process_only_exiter()) {
-            if (unbounded) pthread_cond_wait(&done_cv, &mu);
-            else if (pthread_cond_clockwait(&done_cv, &mu, CLOCK_MONOTONIC, &until) == ETIMEDOUT) break;
+        bool done = false;
+        {
+            tt::ScopedLock l(mu);
+            if (state == UNINITIALIZED) return E_FAIL;
+            if (state == LOADING && xfer_done && !completed) return S_OK;   /* not sent */
+            int64_t deadline_ns = -1;
+            if (secs >= 0) {
+                struct timespec now_ts;
+                clock_gettime(CLOCK_MONOTONIC, &now_ts);
+                int64_t now_ns = (int64_t)now_ts.tv_sec * 1000000000LL + now_ts.tv_nsec;
+                if ((int64_t)secs <= (INT64_MAX - now_ns) / 1000000000LL)
+                    deadline_ns = now_ns + (int64_t)secs * 1000000000LL;
+            }
+            while (!xfer_done && !tt_process_only_exiter()) {
+                if (!tt_cond_wait_look(&done_cv, &mu, deadline_ns)) break;
+            }
+            done = xfer_done;
         }
-        bool done = xfer_done;
-        pthread_mutex_unlock(&mu);
         if (done) deliver_if_polled();   /* the changes on their way to this thread arrive now */
         bool ready = false;
         {
@@ -1425,7 +1435,8 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             /* another thread than the sender sees the transfer done before the change is delivered */
             ready = done && (state == COMPLETE || completed);
         }
-        if (ok && tt_mem_writable(ok, sizeof *ok)) *ok = ready ? VARIANT_TRUE : VARIANT_FALSE;
+        VARIANT_BOOL vb = ready ? VARIANT_TRUE : VARIANT_FALSE;
+        if (ok && !tt_poke_copy(ok, &vb, sizeof vb)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI getOption(int opt, VARIANT *v) override

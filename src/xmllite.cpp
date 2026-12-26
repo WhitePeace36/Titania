@@ -270,6 +270,7 @@ constexpr HRESULT NC_E_QNAMECOLON_          = (HRESULT)0xC00CEE62;
 constexpr HRESULT NC_E_NAMECOLON_           = (HRESULT)0xC00CEE63;
 constexpr HRESULT NC_E_UNDECLAREDPREFIX_    = (HRESULT)0xC00CEE65;
 constexpr HRESULT SC_E_MAXELEMENTDEPTH_     = (HRESULT)0xC00CEE81;
+constexpr HRESULT SC_E_MAXENTITYEXPANSION_  = (HRESULT)0xC00CEE82;
 constexpr HRESULT WR_E_NONWHITESPACE_          = (HRESULT)0xC00CEF01;
 constexpr HRESULT WR_E_NSPREFIXDECLARED_       = (HRESULT)0xC00CEF02;
 constexpr HRESULT WR_E_NSPREFIXWITHEMPTYNSURI_ = (HRESULT)0xC00CEF03;
@@ -520,7 +521,14 @@ public:
         LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
         if (!r) {
             unpublish();
+            tt::IUnknown *in = input_;
+            IMalloc_xl *mal = malloc_;
+            input_ = nullptr;
+            malloc_ = nullptr;
             delete this;
+            tt::CallRefs refs;
+            if (mal) refs.hold(mal, [](void *p) { release_xl((tt::IUnknown *)p); });
+            if (in) refs.hold(in, [](void *p) { release_xl((tt::IUnknown *)p); });
         }
         return (ULONG)r;
     }
@@ -624,7 +632,14 @@ public:
         LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
         if (!r) {
             unpublish();
+            tt::IUnknown *out = output_;
+            IMalloc_xl *mal = malloc_;
+            output_ = nullptr;
+            malloc_ = nullptr;
             delete this;
+            tt::CallRefs refs;
+            if (mal) refs.hold(mal, [](void *p) { release_xl((tt::IUnknown *)p); });
+            if (out) refs.hold(out, [](void *p) { release_xl((tt::IUnknown *)p); });
         }
         return (ULONG)r;
     }
@@ -729,6 +744,7 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
         size_t ns_base = 0;
     };
 
+    LONG live_refs_ = 1;
     IMalloc_xl *malloc_ = nullptr;
     IXmlResolver_ *resolver_ = nullptr;
     tt::IUnknown *multi_lang_ = nullptr;
@@ -776,12 +792,53 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
 
     std::vector<ElemFrame> elem_stack_;
     std::vector<std::pair<std::u16string, std::u16string>> entities_;   /* the internal subset's general entities */
+    size_t entity_exp_count_ = 0;
+    size_t entity_exp_chars_ = 0;
     std::vector<NsBinding> ns_stack_;
     std::u16string base_uri_;
     std::u16string empty_str_;
+    WCHAR *guest_empty_ = nullptr;
+    WCHAR *guest_base_uri_ = nullptr;
+    std::unordered_map<const std::u16string *, WCHAR *> node_guest_strs_;
+
+    void clear_node_guest_strs()
+    {
+        for (auto &kv : node_guest_strs_) tt_heap_free(kv.second);
+        node_guest_strs_.clear();
+    }
+
+    const WCHAR *guest_str_for(const std::u16string &s, bool is_base_uri)
+    {
+        if (s.empty()) {
+            if (!guest_empty_) guest_empty_ = (WCHAR *)tt_heap_alloc(sizeof(WCHAR), true);
+            return guest_empty_;
+        }
+        if (is_base_uri) {
+            if (guest_base_uri_) return guest_base_uri_;
+            size_t bytes = 0;
+            if (!tt::checked_mul(s.size() + 1, sizeof(WCHAR), &bytes)) return nullptr;
+            WCHAR *p = (WCHAR *)tt_heap_alloc(bytes, false);
+            if (!p) return nullptr;
+            memcpy(p, s.data(), s.size() * sizeof(WCHAR));
+            p[s.size()] = 0;
+            guest_base_uri_ = p;
+            return p;
+        }
+        auto it = node_guest_strs_.find(&s);
+        if (it != node_guest_strs_.end()) return it->second;
+        size_t bytes = 0;
+        if (!tt::checked_mul(s.size() + 1, sizeof(WCHAR), &bytes)) return nullptr;
+        WCHAR *p = (WCHAR *)tt_heap_alloc(bytes, false);
+        if (!p) return nullptr;
+        memcpy(p, s.data(), s.size() * sizeof(WCHAR));
+        p[s.size()] = 0;
+        node_guest_strs_.emplace(&s, p);
+        return p;
+    }
 
     void clear_node()
     {
+        clear_node_guest_strs();
         node_type_ = XMLNODE_None;
         cur_qname_.clear();
         cur_prefix_.clear();
@@ -822,7 +879,11 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
         elem_stack_.clear();
         ns_stack_.clear();
         entities_.clear();
+        entity_exp_count_ = 0;
+        entity_exp_chars_ = 0;
         base_uri_.clear();
+        tt_heap_free(guest_base_uri_);
+        guest_base_uri_ = nullptr;
         clear_node();
     }
 
@@ -981,7 +1042,24 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
             }
             return S_OK;
         }
-        for (const auto &e : entities_) if (e.first == ent) { out += e.second; return S_OK; }
+        for (const auto &e : entities_) {
+            if (e.first == ent) {
+                constexpr size_t kMaxExpandedChars = 64u * 1024u * 1024u;
+                if (max_entity_exp_ > 0) {
+                    if (entity_exp_count_ >= (size_t)max_entity_exp_)
+                        return SC_E_MAXENTITYEXPANSION_;
+                    entity_exp_count_++;
+                }
+                if (entity_exp_chars_ > kMaxExpandedChars ||
+                    e.second.size() > kMaxExpandedChars - entity_exp_chars_ ||
+                    out.size() > kMaxExpandedChars ||
+                    e.second.size() > kMaxExpandedChars - out.size())
+                    return max_entity_exp_ > 0 ? SC_E_MAXENTITYEXPANSION_ : E_OUTOFMEMORY_;
+                entity_exp_chars_ += e.second.size();
+                out += e.second;
+                return S_OK;
+            }
+        }
         return WC_E_UNDECLAREDENTITY_;
     }
 
@@ -1092,17 +1170,28 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
     HRESULT read_one_chunk()
     {
         if (stream_eof_) return S_OK;
-        if (!stream_) return E_FAIL_;
-        uint8_t chunk[16384];
+        ISequentialStream_xl *stm = stream_;
+        if (!stm) return E_FAIL_;
+        tt::CallRefs refs;
+        if (tt_probe_com_iface(stm, 3, true)) {
+            { tt::AppCall app; stm->AddRef(); }
+            refs.hold(stm, [](void *p) { release_xl((tt::IUnknown *)p); });
+        }
+        if (stream_ != stm) return E_FAIL_;
+        constexpr ULONG kChunkSz = 16384;
+        uint8_t *chunk = (uint8_t *)tt_heap_alloc(kChunkSz, false);
+        if (!chunk) return E_OUTOFMEMORY_;
+        refs.hold(chunk, tt_heap_free);
         ULONG got = 0;
         HRESULT hr;
-        { tt::AppCall app; hr = stream_->Read(chunk, sizeof chunk, &got); }
+        { tt::AppCall app; hr = stm->Read(chunk, kChunkSz, &got); }
         if (FAILED(hr)) return hr;
+        if (stream_ != stm) return E_FAIL_;
         if (got == 0) {
             stream_eof_ = true;
             return S_OK;
         }
-        if (got > sizeof chunk) got = sizeof chunk;
+        if (got > kChunkSz) got = kChunkSz;
         size_t next_sz = 0;
         if (!tt::checked_add(raw_bytes_.size(), (size_t)got, &next_sz) || next_sz > MAX_XML_STREAM_SZ)
             return E_OUTOFMEMORY_;
@@ -1155,6 +1244,8 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
         if (text.find(u"--") != std::u16string::npos || (!text.empty() && text.back() == '-'))
             return fail_with(WC_E_COMMENT_);
         advance_n(end - pos_ + 3);
+        auto g_it = node_guest_strs_.find(&cur_value_);
+        if (g_it != node_guest_strs_.end()) { tt_heap_free(g_it->second); node_guest_strs_.erase(g_it); }
         cur_value_ = std::move(text);
         comment_pending_ = false;
         return S_OK;
@@ -1170,17 +1261,19 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
         return hr;
     }
 
-    HRESULT return_str(const std::u16string &s, const WCHAR **ppwsz, UINT *pcch)
+    HRESULT return_str(const std::u16string &s, const WCHAR **ppwsz, UINT *pcch, bool is_base_uri = false)
     {
         const std::u16string &src = s.empty() ? empty_str_ : s;
+        if (ppwsz && !tt_mem_writable(ppwsz, sizeof(const WCHAR *))) return E_POINTER;
+        if (pcch && !tt_mem_writable(pcch, sizeof(UINT))) return E_POINTER;
         if (ppwsz) {
-            if (!tt_mem_writable(ppwsz, sizeof(const WCHAR *))) return E_POINTER;
-            *ppwsz = (const WCHAR *)src.c_str();
+            const WCHAR *ptr = guest_str_for(src, is_base_uri);
+            if (!ptr) return E_OUTOFMEMORY_;
+            if (!tt_poke_copy(ppwsz, &ptr, sizeof ptr)) return E_POINTER;
         }
         if (pcch) {
-            if (!tt_mem_writable(pcch, sizeof(UINT))) return E_POINTER;
             UINT n = (UINT)src.size();
-            memcpy(pcch, &n, sizeof n);
+            if (!tt_poke_copy(pcch, &n, sizeof n)) return E_POINTER;
         }
         return S_OK;
     }
@@ -1194,10 +1287,36 @@ public:
     }
     ~XmlReaderObj()
     {
+        clear_node_guest_strs();
+        tt_heap_free(guest_base_uri_);
+        guest_base_uri_ = nullptr;
+        tt_heap_free(guest_empty_);
+        guest_empty_ = nullptr;
         reset_stream_state();
         release_xl(resolver_);
         release_xl(multi_lang_);
         release_xl(malloc_);
+    }
+
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            ISequentialStream_xl *stm = stream_; stream_ = nullptr;
+            XmlReaderInputObj *in_obj = input_obj_; input_obj_ = nullptr;
+            IXmlResolver_ *res = resolver_; resolver_ = nullptr;
+            tt::IUnknown *ml = multi_lang_; multi_lang_ = nullptr;
+            IMalloc_xl *mal = malloc_; malloc_ = nullptr;
+            delete this;
+            tt::CallRefs refs;
+            if (mal) refs.hold(mal, [](void *p) { release_xl((tt::IUnknown *)p); });
+            if (ml) refs.hold(ml, [](void *p) { release_xl((tt::IUnknown *)p); });
+            if (res) refs.hold(res, [](void *p) { release_xl((tt::IUnknown *)p); });
+            if (in_obj) refs.hold(in_obj, [](void *p) { static_cast<XmlReaderInputObj *>(p)->Release(); });
+            if (stm) refs.hold(stm, [](void *p) { release_xl((tt::IUnknown *)p); });
+        }
+        return (ULONG)r;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1221,38 +1340,48 @@ public:
         if (XmlReaderInputObj *obj = XmlReaderInputObj::try_acquire(input)) {
             input_obj_ = obj; /* transfer CAS-acquired owning ref */
             base_uri_ = obj->base_uri();
+            tt_heap_free(guest_base_uri_);
+            guest_base_uri_ = nullptr;
             tt::IUnknown *inner = obj->raw_input();
             if (!inner || !tt_probe_com_iface(inner, 3, true)) {
                 read_state_ = XMLREADSTATE_Closed;
                 return inner ? E_INVALIDARG_ : E_NOINTERFACE;
             }
+            /* Pin wrapper obj so re-entrant SetInput(nullptr) inside QI cannot free inner before fallback QI */
+            tt::CallRefs refs;
+            obj->AddRef();
+            refs.hold(obj, [](void *p) { static_cast<XmlReaderInputObj *>(p)->Release(); });
             IStream_xl *stm = nullptr;
             HRESULT shr;
             { tt::AppCall app; shr = inner->QueryInterface(IID_IStream_xl, (void **)&stm); }
+            ISequentialStream_xl *new_stm = nullptr;
             if (SUCCEEDED(shr) && stm) {
                 if (!tt_probe_com_iface(stm, 4, true)) {
                     if (tt_probe_com_iface(stm, 3, true)) { tt::AppCall app; stm->Release(); }
                     read_state_ = XMLREADSTATE_Closed;
                     return E_INVALIDARG_;
                 }
-                stream_ = stm;
+                new_stm = stm;
             } else {
-                { tt::AppCall app; shr = inner->QueryInterface(IID_ISequentialStream_xl, (void **)&stream_); }
-                if (SUCCEEDED(shr) && stream_) {
-                    if (!tt_probe_com_iface(stream_, 4, true)) {
-                        ISequentialStream_xl *bad = stream_;
-                        stream_ = nullptr;
-                        if (tt_probe_com_iface(bad, 3, true)) { tt::AppCall app; bad->Release(); }
+                { tt::AppCall app; shr = inner->QueryInterface(IID_ISequentialStream_xl, (void **)&new_stm); }
+                if (SUCCEEDED(shr) && new_stm) {
+                    if (!tt_probe_com_iface(new_stm, 4, true)) {
+                        if (tt_probe_com_iface(new_stm, 3, true)) { tt::AppCall app; new_stm->Release(); }
                         read_state_ = XMLREADSTATE_Closed;
                         return E_INVALIDARG_;
                     }
                 } else {
                     /* Win7+/Win11 retains input_obj_ ref even when inner stream QI fails */
+                    ISequentialStream_xl *prev = stream_;
                     stream_ = nullptr;
+                    if (prev) release_xl(prev);
                     read_state_ = XMLREADSTATE_Closed;
                     return E_NOINTERFACE;
                 }
             }
+            ISequentialStream_xl *prev = stream_;
+            stream_ = new_stm;
+            if (prev) release_xl(prev);
             read_state_ = XMLREADSTATE_Initial;
             return S_OK;
         }
@@ -1269,29 +1398,33 @@ public:
         IStream_xl *stm = nullptr;
         HRESULT shr;
         { tt::AppCall app; shr = input->QueryInterface(IID_IStream_xl, (void **)&stm); }
+        ISequentialStream_xl *new_stm = nullptr;
         if (SUCCEEDED(shr) && stm) {
             if (!tt_probe_com_iface(stm, 4, true)) {
                 if (tt_probe_com_iface(stm, 3, true)) { tt::AppCall app; stm->Release(); }
                 read_state_ = XMLREADSTATE_Closed;
                 return E_INVALIDARG_;
             }
-            stream_ = stm;
+            new_stm = stm;
         } else {
-            { tt::AppCall app; shr = input->QueryInterface(IID_ISequentialStream_xl, (void **)&stream_); }
-            if (SUCCEEDED(shr) && stream_) {
-                if (!tt_probe_com_iface(stream_, 4, true)) {
-                    ISequentialStream_xl *bad = stream_;
-                    stream_ = nullptr;
-                    if (tt_probe_com_iface(bad, 3, true)) { tt::AppCall app; bad->Release(); }
+            { tt::AppCall app; shr = input->QueryInterface(IID_ISequentialStream_xl, (void **)&new_stm); }
+            if (SUCCEEDED(shr) && new_stm) {
+                if (!tt_probe_com_iface(new_stm, 4, true)) {
+                    if (tt_probe_com_iface(new_stm, 3, true)) { tt::AppCall app; new_stm->Release(); }
                     read_state_ = XMLREADSTATE_Closed;
                     return E_INVALIDARG_;
                 }
             } else {
+                ISequentialStream_xl *prev = stream_;
                 stream_ = nullptr;
+                if (prev) release_xl(prev);
                 read_state_ = XMLREADSTATE_Closed;
                 return E_NOINTERFACE;
             }
         }
+        ISequentialStream_xl *prev = stream_;
+        stream_ = new_stm;
+        if (prev) release_xl(prev);
         read_state_ = XMLREADSTATE_Initial;
         return S_OK;
     }
@@ -1382,9 +1515,17 @@ public:
     HRESULT WINAPI Read(UINT *pNodeType) override
     {
         if (pNodeType && !tt_mem_writable(pNodeType, sizeof(UINT))) return E_POINTER;
+        UINT out_nt = XMLNODE_None;
+        HRESULT hr = read_impl(&out_nt);
+        if (pNodeType && !tt_poke_copy(pNodeType, &out_nt, sizeof out_nt)) return E_POINTER;
+        return hr;
+    }
+
+    HRESULT read_impl(UINT *pNodeType)
+    {
         SelfPin<XmlReaderObj> pin(this);
         auto set_nt = [&](UINT nt) {
-            if (pNodeType) memcpy(pNodeType, &nt, sizeof nt);
+            *pNodeType = nt;
         };
 
         if (read_state_ == XMLREADSTATE_Closed || read_state_ == XMLREADSTATE_EndOfFile) {
@@ -1864,30 +2005,41 @@ public:
         if (comment_pending_) {
             HRESULT hr = finish_pending_comment();
             if (FAILED(hr)) {
-                if (value && tt_mem_writable(value, sizeof(const WCHAR *))) *value = nullptr;
-                if (value_length && tt_mem_writable(value_length, sizeof(UINT))) { UINT z = 0; memcpy(value_length, &z, sizeof z); }
+                const WCHAR *nullp = nullptr;
+                UINT z = 0;
+                if (value) tt_poke_copy(value, &nullp, sizeof nullp);
+                if (value_length) tt_poke_copy(value_length, &z, sizeof z);
                 return hr;
             }
         }
         if (FAILED(deferred_error_)) {
             HRESULT hr = deferred_error_;
-            if (value && tt_mem_writable(value, sizeof(const WCHAR *))) *value = nullptr;
-            if (value_length && tt_mem_writable(value_length, sizeof(UINT))) { UINT z = 0; memcpy(value_length, &z, sizeof z); }
+            const WCHAR *nullp = nullptr;
+            UINT z = 0;
+            if (value) tt_poke_copy(value, &nullp, sizeof nullp);
+            if (value_length) tt_poke_copy(value_length, &z, sizeof z);
             return fail_with(hr);
         }
         value_locked_ = true;
         const std::u16string &src = (attr_idx_ >= 0) ? attrs_[(size_t)attr_idx_].value : cur_value_;
         size_t off = (value_chunk_pos_ <= src.size()) ? value_chunk_pos_ : src.size();
         size_t rem = src.size() - off;
-        const WCHAR *ptr = (rem == 0) ? (const WCHAR *)empty_str_.c_str() : (const WCHAR *)(src.c_str() + off);
+        if (value && !tt_mem_writable(value, sizeof(const WCHAR *))) return E_POINTER;
+        if (value_length && !tt_mem_writable(value_length, sizeof(UINT))) return E_POINTER;
         if (value) {
-            if (!tt_mem_writable(value, sizeof(const WCHAR *))) return E_POINTER;
-            *value = ptr;
+            const WCHAR *ptr = nullptr;
+            if (rem == 0) {
+                ptr = guest_str_for(empty_str_, false);
+            } else {
+                const WCHAR *base = guest_str_for(src, false);
+                if (base) ptr = base + off;
+            }
+            if (!ptr) return E_OUTOFMEMORY_;
+            if (!tt_poke_copy(value, &ptr, sizeof ptr)) return E_POINTER;
         }
         if (value_length) {
-            if (!tt_mem_writable(value_length, sizeof(UINT))) return E_POINTER;
             UINT n = (UINT)rem;
-            memcpy(value_length, &n, sizeof n);
+            if (!tt_poke_copy(value_length, &n, sizeof n)) return E_POINTER;
         }
         return S_OK;
     }
@@ -1895,11 +2047,8 @@ public:
     HRESULT WINAPI ReadValueChunk(WCHAR *buffer, UINT chunk_size, UINT *read) override
     {
         SelfPin<XmlReaderObj> pin(this);
-        if (read) {
-            if (!tt_mem_writable(read, sizeof(UINT))) return E_POINTER;
-            UINT z = 0;
-            memcpy(read, &z, sizeof z);
-        }
+        UINT z = 0;
+        if (read && !tt_poke_copy(read, &z, sizeof z)) return E_POINTER;
         if (chunk_size == 0) return S_OK;
         size_t bytes = 0;
         if (!buffer || !tt::checked_mul((size_t)chunk_size, sizeof(WCHAR), &bytes) || !tt_mem_writable(buffer, bytes))
@@ -1914,15 +2063,16 @@ public:
         if (value_chunk_pos_ >= src.size()) return S_FALSE;
         size_t avail = src.size() - value_chunk_pos_;
         UINT n = (chunk_size < avail) ? chunk_size : (UINT)avail;
-        if (n > 0) memcpy(buffer, src.data() + value_chunk_pos_, n * sizeof(WCHAR));
+        if (n > 0 && !tt_poke_copy(buffer, src.data() + value_chunk_pos_, (size_t)n * sizeof(WCHAR)))
+            return E_POINTER;
         value_chunk_pos_ += n;
-        if (read) memcpy(read, &n, sizeof n);
+        if (read && !tt_poke_copy(read, &n, sizeof n)) return E_POINTER;
         return S_OK;
     }
 
     HRESULT WINAPI GetBaseUri(const WCHAR **baseUri, UINT *baseUri_length) override
     {
-        return return_str(base_uri_, baseUri, baseUri_length);
+        return return_str(base_uri_, baseUri, baseUri_length, true);
     }
 
     BOOL WINAPI IsDefault() override { return FALSE; }
@@ -2248,41 +2398,32 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
         return false;
     }
 
-    HRESULT flush_buf()
+    static HRESULT write_bytes_to_stream(ISequentialStream_xl *stm, const std::vector<uint8_t> &bytes,
+                                         ISequentialStream_xl *const *live_slot)
     {
-        ISequentialStream_xl *stm = stream_;
-        if (!stm || encoding_invalid_) return S_OK;
-        if (!out_buf_.empty()) wrote_any_ = true;
-        std::vector<uint8_t> bytes;
-        if (!bom_written_) {
-            bom_written_ = true;
-            if (bom_) {
-                if (codepage_ == 1200) { bytes.push_back(0xFF); bytes.push_back(0xFE); }
-                else if (codepage_ == 1201) { bytes.push_back(0xFE); bytes.push_back(0xFF); }
-            }
-        }
-        if (!encode_u16_to_bytes(out_buf_, codepage_, bytes)) return E_FAIL_;
-        out_buf_.clear();
         tt::CallRefs refs;
-        if (tt_probe_com_iface(stm, 3, true)) {
-            { tt::AppCall app; stm->AddRef(); }
-            refs.hold(stm, [](void *p) { release_xl((tt::IUnknown *)p); });
-        }
-        if (stream_ != stm) return E_FAIL_;
         if (bytes.empty()) {
-            uint8_t zero = 0;
+            uint8_t *zero = (uint8_t *)tt_heap_alloc(1, true);
+            if (!zero) return E_OUTOFMEMORY_;
+            refs.hold(zero, tt_heap_free);
             ULONG wr = 0;
             HRESULT hr;
-            { tt::AppCall app; hr = stm->Write(&zero, 0, &wr); }
+            { tt::AppCall app; hr = stm->Write(zero, 0, &wr); }
             return FAILED(hr) ? hr : S_OK;
         }
+        constexpr size_t kStageMax = 65536;
+        size_t stage_sz = bytes.size() < kStageMax ? bytes.size() : kStageMax;
+        uint8_t *stage = (uint8_t *)tt_heap_alloc(stage_sz, false);
+        if (!stage) return E_OUTOFMEMORY_;
+        refs.hold(stage, tt_heap_free);
         size_t off = 0;
         while (off < bytes.size()) {
-            if (stream_ != stm) return E_FAIL_;
-            ULONG chunk = (bytes.size() - off > 0x100000) ? 0x100000 : (ULONG)(bytes.size() - off);
+            if (live_slot && *live_slot != stm) return E_FAIL_;
+            ULONG chunk = (bytes.size() - off > stage_sz) ? (ULONG)stage_sz : (ULONG)(bytes.size() - off);
+            memcpy(stage, bytes.data() + off, chunk);
             ULONG wr = 0;
             HRESULT hr;
-            { tt::AppCall app; hr = stm->Write(bytes.data() + off, chunk, &wr); }
+            { tt::AppCall app; hr = stm->Write(stage, chunk, &wr); }
             if (FAILED(hr)) return hr;
             if (wr == 0) return E_FAIL_;
             if (wr > chunk) wr = chunk;
@@ -2290,6 +2431,34 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
         }
         return S_OK;
     }
+
+    HRESULT flush_buf()
+    {
+        ISequentialStream_xl *stm = stream_;
+        if (!stm || encoding_invalid_) return S_OK;
+        if (!out_buf_.empty()) wrote_any_ = true;
+        auto *bytes = new (std::nothrow) std::vector<uint8_t>();
+        if (!bytes) return E_OUTOFMEMORY_;
+        tt::CallRefs refs;
+        refs.hold(bytes, [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); });
+        if (!bom_written_) {
+            bom_written_ = true;
+            if (bom_) {
+                if (codepage_ == 1200) { bytes->push_back(0xFF); bytes->push_back(0xFE); }
+                else if (codepage_ == 1201) { bytes->push_back(0xFE); bytes->push_back(0xFF); }
+            }
+        }
+        if (!encode_u16_to_bytes(out_buf_, codepage_, *bytes)) return E_FAIL_;
+        out_buf_.clear();
+        if (tt_probe_com_iface(stm, 3, true)) {
+            { tt::AppCall app; stm->AddRef(); }
+            refs.hold(stm, [](void *p) { release_xl((tt::IUnknown *)p); });
+        }
+        if (stream_ != stm) return E_FAIL_;
+        return write_bytes_to_stream(stm, *bytes, &stream_);
+    }
+
+    LONG live_refs_ = 1;
 
 public:
     XmlWriterObj()
@@ -2303,15 +2472,51 @@ public:
     }
     ~XmlWriterObj()
     {
-        if (stream_) {
-            while (!stack_.empty()) {
-                if (FAILED(WriteEndElement())) break;
-            }
-            flush_buf();
-        }
         reset_output();
         release_xl(multi_lang_);
         release_xl(malloc_);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            std::vector<uint8_t> *flush_bytes = nullptr;
+            bool do_flush = false;
+            if (stream_) {
+                while (!stack_.empty()) {
+                    if (FAILED(WriteEndElement())) break;
+                }
+                if (!encoding_invalid_) {
+                    flush_bytes = new (std::nothrow) std::vector<uint8_t>();
+                    if (flush_bytes) {
+                        if (!out_buf_.empty()) wrote_any_ = true;
+                        if (!bom_written_) {
+                            bom_written_ = true;
+                            if (bom_) {
+                                if (codepage_ == 1200) { flush_bytes->push_back(0xFF); flush_bytes->push_back(0xFE); }
+                                else if (codepage_ == 1201) { flush_bytes->push_back(0xFE); flush_bytes->push_back(0xFF); }
+                            }
+                        }
+                        do_flush = encode_u16_to_bytes(out_buf_, codepage_, *flush_bytes);
+                        out_buf_.clear();
+                    }
+                }
+            }
+            ISequentialStream_xl *stm = stream_; stream_ = nullptr;
+            XmlWriterOutputObj *out_obj = output_obj_; output_obj_ = nullptr;
+            tt::IUnknown *ml = multi_lang_; multi_lang_ = nullptr;
+            IMalloc_xl *mal = malloc_; malloc_ = nullptr;
+            delete this;
+            tt::CallRefs refs;
+            if (flush_bytes) refs.hold(flush_bytes, [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); });
+            if (mal) refs.hold(mal, [](void *p) { release_xl((tt::IUnknown *)p); });
+            if (ml) refs.hold(ml, [](void *p) { release_xl((tt::IUnknown *)p); });
+            if (out_obj) refs.hold(out_obj, [](void *p) { static_cast<XmlWriterOutputObj *>(p)->Release(); });
+            if (stm) refs.hold(stm, [](void *p) { release_xl((tt::IUnknown *)p); });
+            if (stm && do_flush && flush_bytes) write_bytes_to_stream(stm, *flush_bytes, nullptr);
+        }
+        return (ULONG)r;
     }
 
     struct LiteTearOff final : IXmlWriterLite_ {
@@ -2515,32 +2720,37 @@ public:
                 reset_output();
                 return inner ? E_INVALIDARG_ : E_NOINTERFACE;
             }
+            /* Pin wrapper obj so re-entrant SetOutput(nullptr) inside QI cannot free inner before fallback QI */
+            tt::CallRefs refs;
+            obj->AddRef();
+            refs.hold(obj, [](void *p) { static_cast<XmlWriterOutputObj *>(p)->Release(); });
             IStream_xl *stm = nullptr;
             HRESULT shr;
             { tt::AppCall app; shr = inner->QueryInterface(IID_IStream_xl, (void **)&stm); }
+            ISequentialStream_xl *new_stm = nullptr;
             if (SUCCEEDED(shr) && stm) {
                 if (!tt_probe_com_slots(stm, {4})) {
                     if (tt_probe_com_iface(stm, 3, true)) { tt::AppCall app; stm->Release(); }
                     reset_output();
                     return E_INVALIDARG_;
                 }
-                stream_ = stm;
+                new_stm = stm;
             } else {
-                { tt::AppCall app; shr = inner->QueryInterface(IID_ISequentialStream_xl, (void **)&stream_); }
-                if (SUCCEEDED(shr) && stream_) {
-                    if (!tt_probe_com_slots(stream_, {4})) {
-                        ISequentialStream_xl *bad = stream_;
-                        stream_ = nullptr;
-                        if (tt_probe_com_iface(bad, 3, true)) { tt::AppCall app; bad->Release(); }
+                { tt::AppCall app; shr = inner->QueryInterface(IID_ISequentialStream_xl, (void **)&new_stm); }
+                if (SUCCEEDED(shr) && new_stm) {
+                    if (!tt_probe_com_slots(new_stm, {4})) {
+                        if (tt_probe_com_iface(new_stm, 3, true)) { tt::AppCall app; new_stm->Release(); }
                         reset_output();
                         return E_INVALIDARG_;
                     }
                 } else {
-                    stream_ = nullptr;
                     reset_output();
                     return E_NOINTERFACE;
                 }
             }
+            ISequentialStream_xl *prev = stream_;
+            stream_ = new_stm;
+            if (prev) release_xl(prev);
             return S_OK;
         }
 
@@ -2556,26 +2766,30 @@ public:
         IStream_xl *stm = nullptr;
         HRESULT shr;
         { tt::AppCall app; shr = pOutput->QueryInterface(IID_IStream_xl, (void **)&stm); }
+        ISequentialStream_xl *new_stm = nullptr;
         if (SUCCEEDED(shr) && stm) {
             if (!tt_probe_com_slots(stm, {4})) {
                 if (tt_probe_com_iface(stm, 3, true)) { tt::AppCall app; stm->Release(); }
                 return E_INVALIDARG_;
             }
-            stream_ = stm;
+            new_stm = stm;
         } else {
-            { tt::AppCall app; shr = pOutput->QueryInterface(IID_ISequentialStream_xl, (void **)&stream_); }
-            if (SUCCEEDED(shr) && stream_) {
-                if (!tt_probe_com_slots(stream_, {4})) {
-                    ISequentialStream_xl *bad = stream_;
-                    stream_ = nullptr;
-                    if (tt_probe_com_iface(bad, 3, true)) { tt::AppCall app; bad->Release(); }
+            { tt::AppCall app; shr = pOutput->QueryInterface(IID_ISequentialStream_xl, (void **)&new_stm); }
+            if (SUCCEEDED(shr) && new_stm) {
+                if (!tt_probe_com_slots(new_stm, {4})) {
+                    if (tt_probe_com_iface(new_stm, 3, true)) { tt::AppCall app; new_stm->Release(); }
                     return E_INVALIDARG_;
                 }
             } else {
+                ISequentialStream_xl *prev = stream_;
                 stream_ = nullptr;
+                if (prev) release_xl(prev);
                 return E_NOINTERFACE;
             }
         }
+        ISequentialStream_xl *prev = stream_;
+        stream_ = new_stm;
+        if (prev) release_xl(prev);
         return S_OK;
     }
 
@@ -3397,7 +3611,8 @@ static WINAPI HRESULT tt_CreateXmlReaderInputWithEncodingCodePage(tt::IUnknown *
     refs.hold(obj);
     obj->init(pInputStream, pMalloc);
     obj->publish();
-    *ppInput = obj;
+    tt::IUnknown *out_val = obj;
+    if (!tt_poke_copy(ppInput, &out_val, sizeof out_val)) return E_INVALIDARG_;
     refs.give(obj);
     return S_OK;
 }
@@ -3420,7 +3635,8 @@ static WINAPI HRESULT tt_CreateXmlReaderInputWithEncodingName(tt::IUnknown *pInp
     refs.hold(obj);
     obj->init(pInputStream, pMalloc);
     obj->publish();
-    *ppInput = obj;
+    tt::IUnknown *out_val = obj;
+    if (!tt_poke_copy(ppInput, &out_val, sizeof out_val)) return E_INVALIDARG_;
     refs.give(obj);
     return S_OK;
 }
@@ -3457,7 +3673,8 @@ static WINAPI HRESULT tt_CreateXmlWriterOutputWithEncodingCodePage(tt::IUnknown 
     refs.hold(obj);
     obj->init(pOutputStream, pMalloc);
     obj->publish();
-    *ppOutput = obj;
+    tt::IUnknown *out_val = obj;
+    if (!tt_poke_copy(ppOutput, &out_val, sizeof out_val)) return E_INVALIDARG_;
     refs.give(obj);
     return S_OK;
 }
@@ -3478,7 +3695,8 @@ static WINAPI HRESULT tt_CreateXmlWriterOutputWithEncodingName(tt::IUnknown *pOu
     refs.hold(obj);
     obj->init(pOutputStream, pMalloc);
     obj->publish();
-    *ppOutput = obj;
+    tt::IUnknown *out_val = obj;
+    if (!tt_poke_copy(ppOutput, &out_val, sizeof out_val)) return E_INVALIDARG_;
     refs.give(obj);
     return S_OK;
 }

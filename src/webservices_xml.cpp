@@ -8,6 +8,7 @@
 #include "util/base64.h"
 #include "util/code_ptr.h"
 #include "util/filetime.h"
+#include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/try_alloc.h"
 #include <string_view>
@@ -1940,12 +1941,27 @@ static void reader_reset_read_offsets(WS_XML_READER *r) {
     r->decodedBytesCache.clear();
 }
 
+static HRESULT call_write_cb_guest(WS_WRITE_CALLBACK cb, void *state, const void *data, size_t len, WS_ERROR *error) {
+    if (!tt_code_callable((const void *)cb)) return E_INVALIDARG;
+    size_t total = 0;
+    if (!tt::checked_add<size_t>(sizeof(WS_BYTES), len, &total)) return E_OUTOFMEMORY;
+    auto *blk = (WS_BYTES *)tt_heap_alloc(total, false);
+    if (!blk) return E_OUTOFMEMORY;
+    tt::UnwindUndo blk_u(blk, tt_heap_free);
+    BYTE *payload = (BYTE *)(blk + 1);
+    if (len) memcpy(payload, data, len);
+    blk->length = (ULONG)len;
+    blk->bytes = len ? payload : nullptr;
+    HRESULT hr;
+    { tt::AppCall app; hr = cb(state, blk, 1, nullptr, error); }
+    blk_u.end();
+    tt_heap_free(blk);
+    return hr;
+}
+
 static HRESULT reader_emit_canon_chunk(WS_XML_READER *r, const std::string &s, WS_ERROR *error) {
     if (!r->canonActive || s.empty() || !r->canonCb) return S_OK;
-    if (!tt_code_callable((const void *)r->canonCb)) return E_INVALIDARG;
-    WS_BYTES b{ (ULONG)s.size(), (BYTE *)s.data() };
-    tt::AppCall app;
-    return r->canonCb(r->canonState, &b, 1, nullptr, error);
+    return call_write_cb_guest(r->canonCb, r->canonState, s.data(), s.size(), error);
 }
 
 static std::string xml_escape_text(const std::string &in, bool forAttr, char quoteChar = '"') {
@@ -2240,9 +2256,9 @@ static HRESULT reader_fill_stream(WS_XML_READER *r, ULONG minSize, bool drainAll
     ULONG bufSz = r->streamBufferSize ? r->streamBufferSize : kDefaultStreamBufSize;
     if (minSize > bufSz) bufSz = minSize;
     if (bufSz > kMaxXmlInputBytes) return WS_E_QUOTA_EXCEEDED;
-    uint8_t *tmp = (uint8_t *)malloc(bufSz);
+    uint8_t *tmp = (uint8_t *)tt_heap_alloc(bufSz, false);
     if (!tmp) return E_OUTOFMEMORY;
-    tt::UnwindUndo tmp_u(tmp, [](void *p) { free(p); });
+    tt::UnwindUndo tmp_u(tmp, tt_heap_free);
     bool appended = false;
     HRESULT loopHr = S_OK;
     while (!r->streamEof) {
@@ -2264,7 +2280,7 @@ static HRESULT reader_fill_stream(WS_XML_READER *r, ULONG minSize, bool drainAll
         appended = true;
     }
     tmp_u.end();
-    free(tmp);
+    tt_heap_free(tmp);
     if (FAILED(loopHr)) return loopHr;
     if (!appended && !r->streamEof) return S_OK;
     return reader_parse_raw_bytes(r);
@@ -3033,12 +3049,11 @@ HRESULT WINAPI WsReadCharsUtf8(WS_XML_READER *reader, BYTE *bytes, ULONG maxByte
         size_t avail = txt.size() - reader->textReadOffset;
         ULONG copy = (ULONG)std::min<size_t>(avail, maxByteCount);
         if (copy > 0) {
-            if (!bytes) return E_INVALIDARG;
-            memcpy(bytes, txt.data() + reader->textReadOffset, copy);
+            if (!bytes || !tt_poke_copy(bytes, txt.data() + reader->textReadOffset, copy)) return E_INVALIDARG;
         }
         reader->textReadOffset += copy;
         if (copy < maxByteCount && reader->textReadOffset >= txt.size()) reader->attrTextConsumed = true;
-        *actualByteCount = copy;
+        if (!tt_poke_copy(actualByteCount, &copy, sizeof(copy))) return E_INVALIDARG;
         return S_OK;
     }
 
@@ -3055,8 +3070,7 @@ HRESULT WINAPI WsReadCharsUtf8(WS_XML_READER *reader, BYTE *bytes, ULONG maxByte
         size_t avail = (reader->textReadOffset < txt.size()) ? (txt.size() - reader->textReadOffset) : 0;
         ULONG copy = (ULONG)std::min<size_t>(avail, (size_t)(maxByteCount - total));
         if (copy > 0) {
-            if (!bytes) return E_INVALIDARG;
-            memcpy(bytes + total, txt.data() + reader->textReadOffset, copy);
+            if (!bytes || !tt_poke_copy(bytes + total, txt.data() + reader->textReadOffset, copy)) return E_INVALIDARG;
             total += copy;
             reader->textReadOffset += copy;
         }
@@ -3068,7 +3082,7 @@ HRESULT WINAPI WsReadCharsUtf8(WS_XML_READER *reader, BYTE *bytes, ULONG maxByte
             break;
         }
     }
-    *actualByteCount = total;
+    if (!tt_poke_copy(actualByteCount, &total, sizeof(total))) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -3095,12 +3109,12 @@ HRESULT WINAPI WsReadChars(WS_XML_READER *reader, WCHAR *chars, ULONG maxCharCou
         if (reader->textReadOffset >= u16.size()) { reader->attrTextConsumed = true; return S_OK; }
         ULONG copy = (ULONG)std::min<size_t>(u16.size() - reader->textReadOffset, maxCharCount);
         if (copy > 0) {
-            if (!chars) return E_INVALIDARG;
-            memcpy(chars, u16.data() + reader->textReadOffset, (size_t)copy * sizeof(WCHAR));
+            if (!chars || !tt_poke_copy(chars, u16.data() + reader->textReadOffset, (size_t)copy * sizeof(WCHAR)))
+                return E_INVALIDARG;
         }
         reader->textReadOffset += copy;
         if (copy < maxCharCount && reader->textReadOffset >= u16.size()) reader->attrTextConsumed = true;
-        *actualCharCount = copy;
+        if (!tt_poke_copy(actualCharCount, &copy, sizeof(copy))) return E_INVALIDARG;
         return S_OK;
     }
 
@@ -3118,8 +3132,8 @@ HRESULT WINAPI WsReadChars(WS_XML_READER *reader, WCHAR *chars, ULONG maxCharCou
         size_t avail = (reader->textReadOffset < u16.size()) ? (u16.size() - reader->textReadOffset) : 0;
         ULONG copy = (ULONG)std::min<size_t>(avail, (size_t)(maxCharCount - total));
         if (copy > 0) {
-            if (!chars) return E_INVALIDARG;
-            memcpy(chars + total, u16.data() + reader->textReadOffset, (size_t)copy * sizeof(WCHAR));
+            if (!chars || !tt_poke_copy(chars + total, u16.data() + reader->textReadOffset, (size_t)copy * sizeof(WCHAR)))
+                return E_INVALIDARG;
             total += copy;
             reader->textReadOffset += copy;
         }
@@ -3131,7 +3145,7 @@ HRESULT WINAPI WsReadChars(WS_XML_READER *reader, WCHAR *chars, ULONG maxCharCou
             break;
         }
     }
-    *actualCharCount = total;
+    if (!tt_poke_copy(actualCharCount, &total, sizeof(total))) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -3188,8 +3202,8 @@ HRESULT WINAPI WsReadBytes(WS_XML_READER *reader, void *bytes, ULONG maxByteCoun
             ? (reader->decodedBytesCache.size() - reader->bytesReadOffset) : 0;
         ULONG copy = (ULONG)std::min<size_t>(avail, (size_t)(maxByteCount - total));
         if (copy > 0) {
-            if (!bytes) return E_INVALIDARG;
-            memcpy((BYTE *)bytes + total, reader->decodedBytesCache.data() + reader->bytesReadOffset, copy);
+            if (!bytes || !tt_poke_copy((BYTE *)bytes + total, reader->decodedBytesCache.data() + reader->bytesReadOffset, copy))
+                return E_INVALIDARG;
             total += copy;
             reader->bytesReadOffset += copy;
         }
@@ -3204,7 +3218,7 @@ HRESULT WINAPI WsReadBytes(WS_XML_READER *reader, void *bytes, ULONG maxByteCoun
         HRESULT hr = WsReadNode(reader, error);
         if (FAILED(hr)) return hr;
     }
-    *actualByteCount = total;
+    if (!tt_poke_copy(actualByteCount, &total, sizeof(total))) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -3402,8 +3416,12 @@ HRESULT WINAPI WsReadValue(WS_XML_READER *reader, WS_VALUE_TYPE valueType, void 
     std::string txt;
     HRESULT hr = reader_collect_text_utf8(reader, txt, true, error);
     if (FAILED(hr)) return hr;
-    hr = parse_value_from_text(valueType, txt, value, valueSize);
+    alignas(16) uint8_t localVal[64] = {};
+    static_assert(sizeof(WS_DURATION) <= sizeof(localVal) && sizeof(WS_DECIMAL) <= sizeof(localVal) && sizeof(GUID) <= sizeof(localVal));
+    if (valueSize > sizeof(localVal)) return E_INVALIDARG;
+    hr = parse_value_from_text(valueType, txt, localVal, valueSize);
     if (hr == WS_E_INVALID_FORMAT) reader->faulted = true;   /* until the next WsSetInput */
+    if (SUCCEEDED(hr) && !tt_poke_copy(value, localVal, valueSize)) return E_INVALIDARG;
     return hr;
 }
 
@@ -3462,19 +3480,23 @@ HRESULT WINAPI WsReadQualifiedName(WS_XML_READER *reader, WS_HEAP *heap, WS_XML_
     WS_XML_STRING resolvedNsWs = make_xml_string_view(resolvedNsStr);
 
     WS_XML_STRING locWs = make_xml_string_view(loc);
-    hr = heap_dup_xml_string(heap, locWs, localName);
+    WS_XML_STRING locOut{}, nsOut{}, pfxOut{};
+    hr = heap_dup_xml_string(heap, locWs, &locOut);
     if (FAILED(hr)) return hr;
-    if (!localName->bytes) localName->bytes = (BYTE *)heap_alloc(heap, 0);
+    if (!locOut.bytes) locOut.bytes = (BYTE *)heap_alloc(heap, 0);
     if (ns) {
-        hr = heap_dup_xml_string(heap, resolvedNsWs, ns);
+        hr = heap_dup_xml_string(heap, resolvedNsWs, &nsOut);
         if (FAILED(hr)) return hr;
-        if (!ns->bytes) ns->bytes = (BYTE *)heap_alloc(heap, 0);
+        if (!nsOut.bytes) nsOut.bytes = (BYTE *)heap_alloc(heap, 0);
     }
     if (prefix) {
-        hr = heap_dup_xml_string(heap, pfxWs, prefix);
+        hr = heap_dup_xml_string(heap, pfxWs, &pfxOut);
         if (FAILED(hr)) return hr;
-        if (!prefix->bytes) prefix->bytes = (BYTE *)heap_alloc(heap, 0);
+        if (!pfxOut.bytes) pfxOut.bytes = (BYTE *)heap_alloc(heap, 0);
     }
+    if (!tt_poke_copy(localName, &locOut, sizeof(locOut))) return E_INVALIDARG;
+    if (ns && !tt_poke_copy(ns, &nsOut, sizeof(nsOut))) return E_INVALIDARG;
+    if (prefix && !tt_poke_copy(prefix, &pfxOut, sizeof(pfxOut))) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -3511,7 +3533,7 @@ HRESULT WINAPI WsReadArray(WS_XML_READER *reader, const WS_XML_STRING *localName
         if (FAILED(hr)) return hr;
         ++count;
     }
-    *actualItemCount = count;
+    if (!tt_poke_copy(actualItemCount, &count, sizeof(count))) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -4531,9 +4553,8 @@ HRESULT WINAPI WsFlushWriter(WS_XML_WRITER *writer, ULONG minSize, const WS_ASYN
     if (FAILED(hr)) return hr;
     if (writer->outputType == WS_XML_WRITER_OUTPUT_TYPE_STREAM && writer->streamWriteCb) {
         if (!writer->outBytes.empty() && writer->outBytes.size() >= minSize) {
-            if (!tt_code_callable((const void *)writer->streamWriteCb)) return E_INVALIDARG;
-            WS_BYTES b{ (ULONG)writer->outBytes.size(), writer->outBytes.data() };
-            { tt::AppCall app; hr = writer->streamWriteCb(writer->streamWriteState, &b, 1, nullptr, error); }
+            hr = call_write_cb_guest(writer->streamWriteCb, writer->streamWriteState,
+                                     writer->outBytes.data(), writer->outBytes.size(), error);
             if (SUCCEEDED(hr)) {
                 writer->outBytes.clear();
                 xmlnode_free_subtree(writer->ownedBof);
@@ -4700,22 +4721,29 @@ HRESULT WINAPI WsWriteStartElement(WS_XML_WRITER *writer, const WS_XML_STRING *p
             return WS_E_INVALID_FORMAT;
     }
 
+    /* Snapshot guest string bytes BEFORE any dynStringCb AppCall can unmap/protect them */
+    std::string pfxStr = (prefix && prefixCopy.bytes) ? std::string((const char *)prefixCopy.bytes, prefixCopy.length) : std::string();
+    std::string locStr(localNameCopy.bytes ? (const char *)localNameCopy.bytes : "", localNameCopy.length);
+    std::string nsStr = (nsCopy.bytes && nsCopy.length) ? std::string((const char *)nsCopy.bytes, nsCopy.length) : std::string();
+    localNameCopy.bytes = locStr.empty() ? nullptr : (BYTE *)locStr.data();
+    nsCopy.bytes = nsStr.empty() ? nullptr : (BYTE *)nsStr.data();
+
     HRESULT closeHr = writer_close_start_tag(writer);
     if (FAILED(closeHr)) return closeHr;
 
     /* Resolve dynamic dictionary callbacks before allocating XmlNode so SEH unwind cannot leak */
     bool hasLocalDictRaw = false, hasNsDictRaw = false;
     uint32_t localDictRaw = 0, nsDictRaw = 0;
-    resolve_writer_xml_str_dict(writer, localName, ownName, &hasLocalDictRaw, &localDictRaw);
-    resolve_writer_xml_str_dict(writer, ns, ownNs, &hasNsDictRaw, &nsDictRaw);
+    resolve_writer_xml_str_dict(writer, &localNameCopy, ownName, &hasLocalDictRaw, &localDictRaw);
+    resolve_writer_xml_str_dict(writer, &nsCopy, ownNs, &hasNsDictRaw, &nsDictRaw);
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput || writer->inAttribute || writer->inCData) return WS_E_INVALID_OPERATION;
 
     XmlNode *elem = xmlnode_create(WS_XML_NODE_TYPE_ELEMENT);
     if (!elem) return E_OUTOFMEMORY;
-    elem->prefixStr = (prefix && prefix->bytes) ? std::string((const char *)prefix->bytes, prefix->length) : "";
-    elem->localNameStr.assign((const char *)localName->bytes, localName->length);
-    elem->nsStr = (ns->bytes && ns->length) ? std::string((const char *)ns->bytes, ns->length) : "";
+    elem->prefixStr = std::move(pfxStr);
+    elem->localNameStr = std::move(locStr);
+    elem->nsStr = std::move(nsStr);
     elem->hasLocalDictRaw = hasLocalDictRaw;
     elem->localDictRaw = localDictRaw;
     elem->hasNsDictRaw = hasNsDictRaw;
@@ -4802,9 +4830,7 @@ HRESULT WINAPI WsWriteEndElement(WS_XML_WRITER *writer, WS_ERROR *error) {
     writer->serializedDirty = true;
 
     if (canonCb) {
-        WS_BYTES b{ (ULONG)c14n->size(), (BYTE *)c14n->data() };
-        HRESULT chr;
-        { tt::AppCall app; chr = canonCb(canonState, &b, 1, nullptr, error); }
+        HRESULT chr = call_write_cb_guest(canonCb, canonState, c14n->data(), c14n->size(), error);
         c14n_u.end();
         delete c14n;
         if (FAILED(chr)) return chr;
@@ -4827,10 +4853,17 @@ HRESULT WINAPI WsWriteStartAttribute(WS_XML_WRITER *writer, const WS_XML_STRING 
         return WS_E_INVALID_OPERATION;
     if (writer->curElem->attrs.size() >= writer->maxAttributes) return WS_E_QUOTA_EXCEEDED;
 
+    /* Snapshot guest string bytes BEFORE any dynStringCb AppCall can unmap/protect them */
+    std::string pfxStr = (prefix && prefixCopy.bytes) ? std::string((const char *)prefixCopy.bytes, prefixCopy.length) : std::string();
+    std::string locStr(localNameCopy.bytes ? (const char *)localNameCopy.bytes : "", localNameCopy.length);
+    std::string nsStr = (nsCopy.bytes && nsCopy.length) ? std::string((const char *)nsCopy.bytes, nsCopy.length) : std::string();
+    localNameCopy.bytes = locStr.empty() ? nullptr : (BYTE *)locStr.data();
+    nsCopy.bytes = nsStr.empty() ? nullptr : (BYTE *)nsStr.data();
+
     bool hasLocalDictRaw = false, hasNsDictRaw = false;
     uint32_t localDictRaw = 0, nsDictRaw = 0;
-    resolve_writer_xml_str_dict(writer, localName, ownName, &hasLocalDictRaw, &localDictRaw);
-    resolve_writer_xml_str_dict(writer, ns, ownNs, &hasNsDictRaw, &nsDictRaw);
+    resolve_writer_xml_str_dict(writer, &localNameCopy, ownName, &hasLocalDictRaw, &localDictRaw);
+    resolve_writer_xml_str_dict(writer, &nsCopy, ownNs, &hasNsDictRaw, &nsDictRaw);
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput || !writer->startTagOpen || writer->inAttribute || !writer->curElem)
         return WS_E_INVALID_OPERATION;
@@ -4839,9 +4872,9 @@ HRESULT WINAPI WsWriteStartAttribute(WS_XML_WRITER *writer, const WS_XML_STRING 
     if (!a) return E_OUTOFMEMORY;
     a->pub.singleQuote = singleQuote ? 1 : 0;
     a->pub.isXmlNs = 0;
-    a->prefixStr = (prefix && prefix->bytes) ? std::string((const char *)prefix->bytes, prefix->length) : "";
-    a->localNameStr.assign(localName->bytes ? (const char *)localName->bytes : "", localName->length);
-    a->nsStr = (ns->bytes && ns->length) ? std::string((const char *)ns->bytes, ns->length) : "";
+    a->prefixStr = std::move(pfxStr);
+    a->localNameStr = std::move(locStr);
+    a->nsStr = std::move(nsStr);
     a->hasLocalDictRaw = hasLocalDictRaw;
     a->localDictRaw = localDictRaw;
     a->hasNsDictRaw = hasNsDictRaw;
@@ -5349,17 +5382,22 @@ HRESULT WINAPI WsPullBytes(WS_XML_WRITER *writer, WS_PULL_BYTES_CALLBACK callbac
     auto *accum = new (std::nothrow) tt::TryBuf();
     if (!accum) return E_OUTOFMEMORY;
     tt::UnwindUndo accum_u(accum, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
-    uint8_t chunk[4096];
+    constexpr ULONG kPullChunkSz = 4096;
+    uint8_t *chunk = (uint8_t *)tt_heap_alloc(kPullChunkSz, false);
+    if (!chunk) { accum_u.end(); delete accum; return E_OUTOFMEMORY; }
+    tt::UnwindUndo chunk_u(chunk, tt_heap_free);
     HRESULT hr = S_OK;
     while (true) {
         ULONG got = 0;
-        { tt::AppCall app; hr = callback(callbackState, chunk, (ULONG)sizeof(chunk), &got, nullptr, error); }
+        { tt::AppCall app; hr = callback(callbackState, chunk, kPullChunkSz, &got, nullptr, error); }
         if (FAILED(hr)) break;
         if (got == 0) break;
-        if (got > sizeof(chunk)) got = (ULONG)sizeof(chunk);
+        if (got > kPullChunkSz) got = kPullChunkSz;
         if (accum->size() > kMaxXmlInputBytes - got) { hr = WS_E_QUOTA_EXCEEDED; break; }
         if (!accum->append(chunk, got)) { hr = E_OUTOFMEMORY; break; }
     }
+    chunk_u.end();
+    tt_heap_free(chunk);
     if (SUCCEEDED(hr))
         hr = WsWriteBytes(writer, accum->size() ? (const BYTE *)accum->data() : nullptr, (ULONG)accum->size(), error);
     accum_u.end();
@@ -5494,7 +5532,7 @@ HRESULT WINAPI WsReadXmlBuffer(WS_XML_READER *reader, WS_HEAP *heap,
     if (SUCCEEDED(hr)) hr = WsCopyNode(w, reader, error);
     w_u.end();
     if (w) WsFreeWriter(w);
-    if (SUCCEEDED(hr)) *xmlBuffer = buf;
+    if (SUCCEEDED(hr) && !tt_poke_copy(xmlBuffer, &buf, sizeof(buf))) return E_INVALIDARG;
     return hr;
 }
 
@@ -6081,7 +6119,7 @@ static HRESULT read_union_content(WS_XML_READER *reader, const WS_UNION_DESCRIPT
     if (recDepth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
     if (!field_in_bounds(ud->size, ud->enumOffset, sizeof(int))) return E_INVALIDARG;
     if (ud->fieldCount > 0 && (!ud->fields || !probe_read_t(ud->fields, ud->fieldCount))) return E_INVALIDARG;
-    memcpy((BYTE *)dst + ud->enumOffset, &ud->noneEnumValue, sizeof(int));
+    if (!tt_poke_copy((BYTE *)dst + ud->enumOffset, &ud->noneEnumValue, sizeof(int))) return E_INVALIDARG;
     for (ULONG i = 0; i < ud->fieldCount; ++i) {
         WS_UNION_FIELD_DESCRIPTION ufCopy;
         if (!ws_take_at(ud->fields, i, &ufCopy)) return E_INVALIDARG;
@@ -6093,7 +6131,7 @@ static HRESULT read_union_content(WS_XML_READER *reader, const WS_UNION_DESCRIPT
             bool isPtr = ((uf->field.options & WS_FIELD_POINTER) != 0) || uf->field.type == WS_WSZ_TYPE;
             ULONG fsz = isPtr ? (ULONG)sizeof(void *) : ws_type_size(uf->field.type, uf->field.typeDescription);
             if (!field_in_bounds(ud->size, uf->field.offset, fsz)) return E_INVALIDARG;
-            memcpy((BYTE *)dst + ud->enumOffset, &uf->value, sizeof(int));
+            if (!tt_poke_copy((BYTE *)dst + ud->enumOffset, &uf->value, sizeof(int))) return E_INVALIDARG;
             WS_ELEMENT_DESCRIPTION ed{ uf->field.localName, uf->field.ns, uf->field.type, uf->field.typeDescription };
             WS_READ_OPTION ropt = isPtr
                 ? ((uf->field.options & WS_FIELD_NILLABLE) ? WS_READ_NILLABLE_POINTER : WS_READ_REQUIRED_POINTER)
@@ -6110,7 +6148,7 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
     if (sd->fieldCount > 0 && !probe_read_t(sd->fields, sd->fieldCount)) return E_INVALIDARG;
 
     /* Zero-init struct and apply defaults */
-    memset(dst, 0, sd->size);
+    if (!tt_poke_zero(dst, sd->size)) return E_INVALIDARG;
     std::vector<WS_FIELD_DESCRIPTION> attrFields, elemFields;
     WS_FIELD_DESCRIPTION textField, anyAttrField;
     bool hasText = false, hasAnyAttr = false;
@@ -6120,7 +6158,7 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
         const auto *f = &fc;
         if (f->mapping == WS_TYPE_ATTRIBUTE_FIELD_MAPPING) {
             if (f->type == WS_DESCRIPTION_TYPE && field_in_bounds(sd->size, f->offset, sizeof(const WS_STRUCT_DESCRIPTION *))) {
-                memcpy((BYTE *)dst + f->offset, &own, sizeof(own));
+                if (!tt_poke_copy((BYTE *)dst + f->offset, &own, sizeof(own))) return E_INVALIDARG;
             }
         } else if (f->mapping == WS_ATTRIBUTE_FIELD_MAPPING || f->mapping == WS_XML_ATTRIBUTE_FIELD_MAPPING)
             attrFields.push_back(fc);
@@ -6155,7 +6193,7 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
                     void *alloc = heap_alloc_zero(heap, fsz);
                     if (!alloc) { WsReadEndAttribute(reader, nullptr); return WS_E_QUOTA_EXCEEDED; }
                     hr = read_content_value(reader, f->type, f->typeDescription, heap, alloc, fsz, error, recDepth + 1);
-                    memcpy(target, &alloc, sizeof(void *));
+                    if (SUCCEEDED(hr) && !tt_poke_copy(target, &alloc, sizeof(void *))) hr = E_INVALIDARG;
                 } else {
                     hr = read_content_value(reader, f->type, f->typeDescription, heap, target, fsz, error, recDepth + 1);
                 }
@@ -6166,7 +6204,7 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
             } else if (WS_DEFAULT_VALUE dv; ws_take(f->defaultValue, &dv)) {
                 if (dv.value && field_in_bounds(sd->size, f->offset, dv.valueSize) &&
                     probe_read(dv.value, dv.valueSize)) {
-                    memcpy((BYTE *)dst + f->offset, dv.value, dv.valueSize);
+                    if (!tt_poke_copy((BYTE *)dst + f->offset, dv.value, dv.valueSize)) return E_INVALIDARG;
                 }
             }
         }
@@ -6191,11 +6229,12 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
                 size_t aaBytes = 0;
                 if (!tt::checked_mul(collected.size(), sizeof(WS_ANY_ATTRIBUTE), &aaBytes))
                     return WS_E_QUOTA_EXCEEDED;
-                WS_ANY_ATTRIBUTES *out = (WS_ANY_ATTRIBUTES *)((BYTE *)dst + anyAttrField.offset);
-                out->attributeCount = (ULONG)collected.size();
-                out->attributes = (WS_ANY_ATTRIBUTE *)heap_alloc_zero(heap, aaBytes);
-                if (!out->attributes) return WS_E_QUOTA_EXCEEDED;
-                memcpy(out->attributes, collected.data(), aaBytes);
+                WS_ANY_ATTRIBUTES aaOut{};
+                aaOut.attributeCount = (ULONG)collected.size();
+                aaOut.attributes = (WS_ANY_ATTRIBUTE *)heap_alloc_zero(heap, aaBytes);
+                if (!aaOut.attributes) return WS_E_QUOTA_EXCEEDED;
+                memcpy(aaOut.attributes, collected.data(), aaBytes);
+                if (!tt_poke_copy((BYTE *)dst + anyAttrField.offset, &aaOut, sizeof(aaOut))) return E_INVALIDARG;
             }
         }
     }
@@ -6218,7 +6257,7 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
             if (!alloc) return WS_E_QUOTA_EXCEEDED;
             HRESULT hr = read_content_value(reader, f->type, f->typeDescription, heap, alloc, fsz, error, recDepth + 1);
             if (FAILED(hr)) return hr;
-            memcpy(target, &alloc, sizeof(void *));
+            if (!tt_poke_copy(target, &alloc, sizeof(void *))) return E_INVALIDARG;
         } else {
             HRESULT hr = read_content_value(reader, f->type, f->typeDescription, heap, target, fsz, error, recDepth + 1);
             if (FAILED(hr)) return hr;
@@ -6240,7 +6279,7 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
                             if (!field_in_bounds(sd->size, f->offset, dv.valueSize) ||
                                 !probe_read(dv.value, dv.valueSize))
                                 return E_INVALIDARG;
-                            memcpy((BYTE *)dst + f->offset, dv.value, dv.valueSize);
+                            if (!tt_poke_copy((BYTE *)dst + f->offset, dv.value, dv.valueSize)) return E_INVALIDARG;
                         }
                     }
                     continue;
@@ -6315,7 +6354,7 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
             }
             if (hasRange && (count < range.minItemCount || (range.maxItemCount && count > range.maxItemCount)))
                 return WS_E_INVALID_FORMAT;
-            memcpy((BYTE *)dst + f->countOffset, &count, sizeof(ULONG));
+            if (!tt_poke_copy((BYTE *)dst + f->countOffset, &count, sizeof(ULONG))) return E_INVALIDARG;
             void *arrPtr = nullptr;
             if (count > 0) {
                 arrPtr = heap_dup_bytes(heap, itemsBuf.data(), (ULONG)itemsBuf.size());
@@ -6323,7 +6362,7 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
             } else {
                 arrPtr = heap_alloc(heap, 0);
             }
-            memcpy((BYTE *)dst + f->offset, &arrPtr, sizeof(void *));
+            if (!tt_poke_copy((BYTE *)dst + f->offset, &arrPtr, sizeof(void *))) return E_INVALIDARG;
         } else if (f->mapping == WS_ANY_ELEMENT_FIELD_MAPPING) {
             HRESULT hr = reader_skip_trivia(reader, error);
             if (FAILED(hr)) return hr;
@@ -6335,7 +6374,7 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
                 WS_XML_BUFFER *buf = nullptr;
                 hr = xml_reader_read_element_to_buffer(reader, heap, &buf);
                 if (FAILED(hr)) return hr;
-                memcpy((BYTE *)dst + f->offset, &buf, sizeof(buf));
+                if (!tt_poke_copy((BYTE *)dst + f->offset, &buf, sizeof(buf))) return E_INVALIDARG;
             }
         } else if (f->mapping == WS_ELEMENT_CHOICE_FIELD_MAPPING) {
             if (f->type != WS_UNION_TYPE || (f->options & (WS_FIELD_NILLABLE | WS_FIELD_POINTER))) return E_INVALIDARG;
@@ -6396,7 +6435,7 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
                 if (count < range.minItemCount || (range.maxItemCount && count > range.maxItemCount))
                     return WS_E_INVALID_FORMAT;
             }
-            memcpy((BYTE *)dst + f->countOffset, &count, sizeof(ULONG));
+            if (!tt_poke_copy((BYTE *)dst + f->countOffset, &count, sizeof(ULONG))) return E_INVALIDARG;
             void *arrPtr = nullptr;
             if (count > 0) {
                 arrPtr = heap_dup_bytes(heap, itemsBuf.data(), (ULONG)itemsBuf.size());
@@ -6404,7 +6443,7 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
             } else {
                 arrPtr = heap_alloc(heap, 0);
             }
-            memcpy((BYTE *)dst + f->offset, &arrPtr, sizeof(void *));
+            if (!tt_poke_copy((BYTE *)dst + f->offset, &arrPtr, sizeof(void *))) return E_INVALIDARG;
         }
     }
 
@@ -6463,7 +6502,7 @@ static HRESULT read_content_value(WS_XML_READER *reader, WS_TYPE type, const voi
             out.length = (ULONG)u16.size();
             out.chars = heap_dup_wstr(heap, (const WCHAR *)u16.data(), out.length, false);
             if (!out.chars && out.length > 0) return WS_E_QUOTA_EXCEEDED;
-            memcpy(dst, &out, sizeof(out));
+            if (!tt_poke_copy(dst, &out, sizeof(out))) return E_INVALIDARG;
             return S_OK;
         }
         case WS_WSZ_TYPE: {
@@ -6479,7 +6518,7 @@ static HRESULT read_content_value(WS_XML_READER *reader, WS_TYPE type, const voi
             }
             WCHAR *p = heap_dup_wstr(heap, (const WCHAR *)u16.data(), (ULONG)u16.size(), true);
             if (!p) return WS_E_QUOTA_EXCEEDED;
-            memcpy(dst, &p, sizeof(p));
+            if (!tt_poke_copy(dst, &p, sizeof(p))) return E_INVALIDARG;
             return S_OK;
         }
         case WS_XML_STRING_TYPE: {
@@ -6495,7 +6534,7 @@ static HRESULT read_content_value(WS_XML_READER *reader, WS_TYPE type, const voi
                 out.bytes = (BYTE *)heap_alloc_zero(heap, 1);
                 if (!out.bytes) return WS_E_QUOTA_EXCEEDED;
             }
-            memcpy(dst, &out, sizeof(out));
+            if (!tt_poke_copy(dst, &out, sizeof(out))) return E_INVALIDARG;
             return S_OK;
         }
         case WS_BYTES_TYPE: {
@@ -6513,7 +6552,7 @@ static HRESULT read_content_value(WS_XML_READER *reader, WS_TYPE type, const voi
             out.length = (ULONG)accum.size();
             out.bytes = accum.empty() ? (BYTE *)heap_alloc_zero(heap, 1) : heap_dup_bytes(heap, accum.data(), out.length);
             if (!out.bytes) return WS_E_QUOTA_EXCEEDED;
-            memcpy(dst, &out, sizeof(out));
+            if (!tt_poke_copy(dst, &out, sizeof(out))) return E_INVALIDARG;
             return S_OK;
         }
         case WS_UNIQUE_ID_TYPE: {
@@ -6531,7 +6570,7 @@ static HRESULT read_content_value(WS_XML_READER *reader, WS_TYPE type, const voi
                 uid.uri.chars = heap_dup_wstr(heap, (const WCHAR *)u16.data(), uid.uri.length, true);
                 if (!uid.uri.chars && uid.uri.length > 0) return WS_E_QUOTA_EXCEEDED;
             }
-            memcpy(dst, &uid, sizeof(uid));
+            if (!tt_poke_copy(dst, &uid, sizeof(uid))) return E_INVALIDARG;
             return S_OK;
         }
         case WS_XML_QNAME_TYPE: {
@@ -6539,7 +6578,7 @@ static HRESULT read_content_value(WS_XML_READER *reader, WS_TYPE type, const voi
             WS_XML_QNAME qn{};
             HRESULT hr = WsReadQualifiedName(reader, heap, nullptr, &qn.localName, &qn.ns, error);
             if (FAILED(hr)) return hr;
-            memcpy(dst, &qn, sizeof(qn));
+            if (!tt_poke_copy(dst, &qn, sizeof(qn))) return E_INVALIDARG;
             return S_OK;
         }
         case WS_ENUM_TYPE: {
@@ -6559,7 +6598,7 @@ static HRESULT read_content_value(WS_XML_READER *reader, WS_TYPE type, const voi
                 const WS_XML_STRING *name = ev.name;
                 WS_XML_STRING nameCopy;
                 if (name && take_xml_string(name, nameCopy) && xml_str_eq(name, &sv)) {
-                    memcpy(dst, &ev.value, sizeof(int));
+                    if (!tt_poke_copy(dst, &ev.value, sizeof(int))) return E_INVALIDARG;
                     return S_OK;
                 }
             }
@@ -6570,7 +6609,7 @@ static HRESULT read_content_value(WS_XML_READER *reader, WS_TYPE type, const voi
             WS_XML_BUFFER *buf = nullptr;
             HRESULT hr = xml_reader_read_element_to_buffer(reader, heap, &buf);
             if (FAILED(hr)) return hr;
-            memcpy(dst, &buf, sizeof(buf));
+            if (!tt_poke_copy(dst, &buf, sizeof(buf))) return E_INVALIDARG;
             return S_OK;
         }
         case WS_ENDPOINT_ADDRESS_TYPE: {
@@ -6578,7 +6617,7 @@ static HRESULT read_content_value(WS_XML_READER *reader, WS_TYPE type, const voi
             WS_ENDPOINT_ADDRESS ep{};
             HRESULT hr = xml_read_endpoint_address_internal(reader, WS_ADDRESSING_VERSION_1_0, heap, &ep, error);
             if (FAILED(hr)) return hr;
-            memcpy(dst, &ep, sizeof(ep));
+            if (!tt_poke_copy(dst, &ep, sizeof(ep))) return E_INVALIDARG;
             return S_OK;
         }
         case WS_FAULT_TYPE: {
@@ -6589,7 +6628,7 @@ static HRESULT read_content_value(WS_XML_READER *reader, WS_TYPE type, const voi
             WS_FAULT f{};
             HRESULT hr = xml_read_fault_internal(reader, env, heap, &f, error);
             if (FAILED(hr)) return hr;
-            memcpy(dst, &f, sizeof(f));
+            if (!tt_poke_copy(dst, &f, sizeof(f))) return E_INVALIDARG;
             return S_OK;
         }
         case WS_STRUCT_TYPE: {
@@ -6601,7 +6640,7 @@ static HRESULT read_content_value(WS_XML_READER *reader, WS_TYPE type, const voi
         case WS_UNION_TYPE: {
             WS_UNION_DESCRIPTION ud;
             if (!ws_take((const WS_UNION_DESCRIPTION *)typeDesc, &ud) || dstSize != ud.size) return E_INVALIDARG;
-            memset(dst, 0, ud.size);
+            if (!tt_poke_zero(dst, ud.size)) return E_INVALIDARG;
             return read_union_content(reader, &ud, true, heap, dst, error, recDepth + 1);
         }
         case WS_CUSTOM_TYPE: {
@@ -7033,18 +7072,20 @@ static HRESULT xml_read_type_internal_depth(WS_XML_READER *reader, WS_TYPE_MAPPI
         if (FAILED(hr)) return hr;
         if (node->nodeType != WS_XML_NODE_TYPE_ELEMENT) {
             if (readOpt == WS_READ_OPTIONAL_POINTER) {
-                void *nullp = nullptr; memcpy(value, &nullp, sizeof(void *));
+                void *nullp = nullptr;
+                if (!tt_poke_copy(value, &nullp, sizeof(void *))) return E_INVALIDARG;
                 return S_OK;
             }
             return WS_E_INVALID_FORMAT;
         }
         if (reader_current_elem_is_nil(reader)) {
             if (readOpt == WS_READ_NILLABLE_POINTER || readOpt == WS_READ_OPTIONAL_POINTER) {
-                void *nullp = nullptr; memcpy(value, &nullp, sizeof(void *));
+                void *nullp = nullptr;
+                if (!tt_poke_copy(value, &nullp, sizeof(void *))) return E_INVALIDARG;
                 return WsSkipNode(reader, error);
             }
             if (readOpt == WS_READ_NILLABLE_VALUE) {
-                memset(value, 0, valueSize);
+                if (!tt_poke_zero(value, valueSize)) return E_INVALIDARG;
                 return WsSkipNode(reader, error);
             }
             return WS_E_INVALID_FORMAT;
@@ -7057,9 +7098,9 @@ static HRESULT xml_read_type_internal_depth(WS_XML_READER *reader, WS_TYPE_MAPPI
                 void *alloc = heap_alloc_zero(heap, sizeof(WS_XML_BUFFER *));
                 if (!alloc) return WS_E_QUOTA_EXCEEDED;
                 memcpy(alloc, &buf, sizeof(buf));
-                memcpy(value, &alloc, sizeof(void *));
+                if (!tt_poke_copy(value, &alloc, sizeof(void *))) return E_INVALIDARG;
             } else {
-                memcpy(value, &buf, sizeof(buf));
+                if (!tt_poke_copy(value, &buf, sizeof(buf))) return E_INVALIDARG;
             }
             return S_OK;
         }
@@ -7073,7 +7114,7 @@ static HRESULT xml_read_type_internal_depth(WS_XML_READER *reader, WS_TYPE_MAPPI
             if (!alloc) return WS_E_QUOTA_EXCEEDED;
             hr = read_content_value(reader, type, typeDesc, heap, alloc, innerSize, error, recDepth);
             if (SUCCEEDED(hr)) hr = WsReadEndElement(reader, error);
-            if (SUCCEEDED(hr)) memcpy(value, &alloc, sizeof(void *));
+            if (SUCCEEDED(hr) && !tt_poke_copy(value, &alloc, sizeof(void *))) return E_INVALIDARG;
             return hr;
         }
         hr = read_content_value(reader, type, typeDesc, heap, value, valueSize, error, recDepth);
@@ -7085,7 +7126,7 @@ static HRESULT xml_read_type_internal_depth(WS_XML_READER *reader, WS_TYPE_MAPPI
         void *alloc = heap_alloc_zero(heap, innerSize ? innerSize : 1);
         if (!alloc) return WS_E_QUOTA_EXCEEDED;
         HRESULT hr = read_content_value(reader, type, typeDesc, heap, alloc, innerSize, error, recDepth, false);
-        if (SUCCEEDED(hr)) memcpy(value, &alloc, sizeof(void *));
+        if (SUCCEEDED(hr) && !tt_poke_copy(value, &alloc, sizeof(void *))) return E_INVALIDARG;
         return hr;
     }
     return read_content_value(reader, type, typeDesc, heap, value, valueSize, error, recDepth, false);
@@ -7201,7 +7242,8 @@ static HRESULT read_element_internal(WS_XML_READER *reader, const WS_ELEMENT_DES
     if (!found) {
         if (readOption == WS_READ_OPTIONAL_POINTER) {
             if (valueSize != sizeof(void *)) return E_INVALIDARG;
-            void *nullp = nullptr; memcpy(value, &nullp, sizeof(void *));
+            void *nullp = nullptr;
+            if (!tt_poke_copy(value, &nullp, sizeof(void *))) return E_INVALIDARG;
             return S_OK;
         }
         return WS_E_INVALID_FORMAT;
@@ -7267,7 +7309,8 @@ HRESULT WINAPI WsReadAttribute(WS_XML_READER *reader, const WS_ATTRIBUTE_DESCRIP
     if (hr == S_FALSE) {
         if (readOption == WS_READ_OPTIONAL_POINTER) {
             if (valueSize != sizeof(void *)) return E_INVALIDARG;
-            void *nullp = nullptr; memcpy(value, &nullp, sizeof(void *));
+            void *nullp = nullptr;
+            if (!tt_poke_copy(value, &nullp, sizeof(void *))) return E_INVALIDARG;
             return S_OK;
         }
         return WS_E_INVALID_FORMAT;
