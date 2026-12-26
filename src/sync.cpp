@@ -6212,6 +6212,17 @@ TT_COLD_FN static uintptr_t cold_srw_wait_shared(uintptr_t a, uintptr_t v)
     tt_wait_syscall(SYS_futex, (uint32_t *)a, FUTEX_WAIT_BITSET_PRIVATE, (uint32_t)v, NULL, NULL, SRW_BIT_SHARED);
     return 0;
 }
+/* H18D-2: brief (100 us bounded) futex yield while only SRW_WBARRIER is set (preserving SRW_SWAIT invariant) */
+TT_COLD_FN static uintptr_t cold_srw_wait_shared_yield(uintptr_t a, uintptr_t v)
+{
+    srw_shutdown_look();
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ts.tv_nsec += 100000;
+    if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+    tt_wait_syscall(SYS_futex, (uint32_t *)a, FUTEX_WAIT_BITSET_PRIVATE, (uint32_t)v, &ts, NULL, SRW_BIT_SHARED);
+    return 0;
+}
 TT_COLD_FN static uintptr_t cold_srw_wake_excl(uintptr_t a, uintptr_t)
 {
     tt_wake_syscall(SYS_futex, (uint32_t *)a, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, NULL, SRW_BIT_EXCL);
@@ -6325,7 +6336,12 @@ TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_shared_slow(uintptr_t lp, uintpt
         }
         if (spin < spin_lim && !(v & (SRW_SWAIT | SRW_WWAIT_MASK))) { __builtin_ia32_pause(); continue; }
         if (srw_waiter_stopped(s, v)) {
-            if (__atomic_compare_exchange_n(s, &v, v + SRW_SHARED_ONE, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+            if (__atomic_compare_exchange_n(s, &v, (v & ~SRW_WBARRIER) + SRW_SHARED_ONE, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+            continue;
+        }
+        /* Preserve SRW_SWAIT != 0 ==> (SRW_EXCL != 0 || SRW_WWAIT != 0): never set SRW_SWAIT while only SRW_WBARRIER is set. */
+        if (!(v & (SRW_EXCL | SRW_WWAIT_MASK))) {
+            TT_COLD_CALL(cold_srw_wait_shared_yield, s, v);
             continue;
         }
         if (!(v & SRW_SWAIT)) {
@@ -6399,7 +6415,7 @@ static WINAPI BOOLEAN tt_TryAcquireSRWLockExclusive(SRWLOCK *l)
 TT_COLD_FN static uintptr_t cold_srw_try_shared_stopped(uintptr_t a, uintptr_t v0)
 {
     uint32_t *s = (uint32_t *)a, v = (uint32_t)v0;
-    return srw_waiter_stopped(s, v) && __atomic_compare_exchange_n(s, &v, v + SRW_SHARED_ONE, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+    return srw_waiter_stopped(s, v) && __atomic_compare_exchange_n(s, &v, (v & ~SRW_WBARRIER) + SRW_SHARED_ONE, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
 static WINAPI TT_NOSP BOOLEAN tt_TryAcquireSRWLockShared(SRWLOCK *l)
 {

@@ -2065,10 +2065,10 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
         if (ov && eof) { set_file_err(38 /* ERROR_HANDLE_EOF */, (NTSTATUS)0xC0000011); return FALSE; }
         return TRUE;
     }
-    if (ov) tt_overlapped_start(ov);
     if (__builtin_expect(!ov && o->u.file.overlapped, 0) && fd > 2 && seekable(o.get(), fd)) { set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }   /* (no file pointer) */
     bool seek = ov && seekable(o.get(), fd);
     if (o->u.file.unbuffered && unbuffered_misaligned(fd, ov, n, false)) { if (nread) *nread = 0; set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (ov) tt_overlapped_start(ov);
     if (io_locked(o.get(), fd, ov, seek, n, false, key)) return read_refused(o.get(), nread, ov, ERROR_LOCK_VIOLATION, (NTSTATUS)0xC0000054, true);
     if (ov && o->u.file.overlapped && (__atomic_load_n(&o->u.file.waits, __ATOMIC_RELAXED) & FILE_SEEK_MASK) == FILE_SEEK_NULL) {
         if (nread) *nread = 0;
@@ -2289,7 +2289,7 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
     if (fd > 2 && !o->u.file.pipe) {   /* handle without write rights (metadata-only open or restricted duplicate) */
         if (ha && !(ha & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */)) { TT_TRACE("WriteFile(%p): handle without write access (%#x)\n", h, ha); if (written) *written = 0; set_file_win_err(ERROR_ACCESS_DENIED); return FALSE; }
     }
-    if (o->u.file.is_dir) { if (written) *written = 0; set_file_err(ERROR_INVALID_FUNCTION, (NTSTATUS)0xC0000010); return FALSE; }   /* as a read */
+    if (o->u.file.is_dir) { if (ov) tt_overlapped_start(ov); if (written) *written = 0; set_file_err(ERROR_INVALID_FUNCTION, (NTSTATUS)0xC0000010); return FALSE; }   /* as a read */
     if (!o->u.file.is_dir && o->u.file.link == TT_FILE_LINK) {
         if (__builtin_expect(!ov && o->u.file.overlapped, 0)) { set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }
         extern bool tt_reparse_link_write(tt_object *o, const void *buf, DWORD n, int64_t off, bool has_off, DWORD *done);
@@ -2301,11 +2301,11 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
         if (ov) tt_overlapped_complete(o.get(), ov, 0, got, true);
         return TRUE;
     }
-    if (ov) tt_overlapped_start(ov);
     if (__builtin_expect(!ov && o->u.file.overlapped, 0) && fd > 2 && seekable(o.get(), fd)) { set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }   /* (no file pointer) */
     bool seek = ov && fd > 2 && seekable(o.get(), fd);
     bool to_end = seek && (ov->Offset & ov->OffsetHigh) == ~0u;   /* FILE_WRITE_TO_END_OF_FILE (bug: pwrite(-1) EINVAL, or offset 0 via io_uring) */
     if (o->u.file.unbuffered && unbuffered_misaligned(fd, ov, n, true, o->u.file.append)) { if (written) *written = 0; set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (ov) tt_overlapped_start(ov);
     if (io_locked(o.get(), fd, ov, seek, n, true, key)) { if (written) *written = 0; set_file_win_err(ERROR_LOCK_VIOLATION); return FALSE; }
     if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, (void *)buf, n, true, written) == 1;
     if (ov && seek && o->u.file.overlapped && !o->u.file.append && !to_end && !file_is_dyn_wt(o.get())) { int u = tt_uring_file_io(h, o.get(), ov, (void *)buf, n, true, written, NULL); if (u != -2) return u == 1; }
@@ -3074,6 +3074,7 @@ static WINAPI DWORD tt_GetCompressedFileSizeA(const char *f, DWORD *hi) { return
 /* GetVolumePathName: Win11 drive root ("C:\\"), extended-length ("\\\\?\\C:\\"), or UNC share. */
 extern bool tt_lookup_custom_vol_mount(const char *mount_path, std::string &vol_out);
 std::string tt_resolve_mount_path(const WCHAR *mount);
+static bool full_path_name_w(const WCHAR *p, std::u16string &out);
 template <class C> static BOOL volume_path(const C *p, C *out, DWORD n)
 {
     if (!p || !out || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -3122,15 +3123,11 @@ template <class C> static BOOL volume_path(const C *p, C *out, DWORD n)
     }
     /* Check if any prefix of the normalized path is a mounted folder (SetVolumeMountPoint). */
     if (!is_ext && !((p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/'))) {
-        typedef DWORD (WINAPI *gfp_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
-        static gfp_t gfp = (gfp_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
         std::u16string wp;
         if constexpr (sizeof(C) == 2) wp.assign((const char16_t *)p);
         else { WCHAR *w = tt_a2w((const char *)p, -1, tt_file_cp()); if (w) { wp.assign((const char16_t *)w); free(w); } }
-        WCHAR full[MAX_PATH * 4];
-        DWORD fl = (gfp && !wp.empty()) ? gfp((const WCHAR *)wp.c_str(), MAX_PATH * 4, full, NULL) : 0;
-        if (fl > 3 && fl < MAX_PATH * 4 && full[1] == ':' && full[2] == '\\') {
-            std::u16string norm((const char16_t *)full, fl);
+        std::u16string norm;
+        if (!wp.empty() && full_path_name_w((const WCHAR *)wp.c_str(), norm) && norm.size() > 3 && norm[1] == u':' && norm[2] == u'\\') {
             while (norm.size() > 3 && norm.back() == u'\\') norm.pop_back();
             for (size_t cut = norm.size(); cut > 3; ) {
                 std::u16string cand = norm.substr(0, cut) + u"\\";
@@ -3167,14 +3164,29 @@ template <class C> static BOOL volume_path(const C *p, C *out, DWORD n)
  * (src/fingerprint.cpp; bug: Volume{7174616e-6961-40xx-...}, the same on every machine). No such drive: ERROR_FILE_NOT_FOUND. */
 /* the path a mount point query means (Windows): "." and ".." resolved, then the volume mount points
  * (SetVolumeMountPoint) and symbolic links among its parent directories followed; "" when it cannot be resolved */
-std::string tt_resolve_mount_path(const WCHAR *mount)
+static bool full_path_name_w(const WCHAR *p, std::u16string &out)
 {
     typedef DWORD (WINAPI *gfp_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
     static gfp_t gfp = (gfp_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
-    WCHAR full[MAX_PATH * 4];
-    DWORD fl = gfp ? gfp(mount, MAX_PATH * 4, full, NULL) : 0;
-    if (!fl || fl >= MAX_PATH * 4) return {};
-    tt::U8 fu(full);
+    if (!gfp || !p) return false;
+    WCHAR stk[MAX_PATH * 4];
+    DWORD n = gfp(p, MAX_PATH * 4, stk, NULL);
+    if (!n) return false;
+    if (n < MAX_PATH * 4) { out.assign((const char16_t *)stk, n); return true; }
+    for (int tries = 0; tries < 4; tries++) {
+        out.resize(n);
+        DWORD n2 = gfp(p, n, (WCHAR *)out.data(), NULL);
+        if (!n2) return false;
+        if (n2 < n) { out.resize(n2); return true; }
+        n = n2;
+    }
+    return false;
+}
+std::string tt_resolve_mount_path(const WCHAR *mount)
+{
+    std::u16string full;
+    if (!full_path_name_w(mount, full)) return {};
+    tt::U8 fu((const WCHAR *)full.c_str());
     std::string p = fu.c_str() ? fu.c_str() : "";
     for (int hops = 0; hops < 32; hops++) {   /* a loop of links ends here */
         bool moved = false;
