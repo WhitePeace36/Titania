@@ -1116,6 +1116,9 @@ int main(int argc, char **argv)
         };
         VkSubmitInfo sib = { VK_STRUCTURE_TYPE_SUBMIT_INFO, &kmb, 0, NULL, NULL, 0, NULL, 0, NULL };
         CHECK(vkQueueSubmit(q2, 1, &sib, VK_NULL_HANDLE) == VK_SUCCESS);
+        /* Batched submitCount=2 immediate handoff (0 -> 5 -> 0 with timeout=0) */
+        VkSubmitInfo si_pair[2] = { sia, sib };
+        CHECK(vkQueueSubmit(q2, 2, si_pair, VK_NULL_HANDLE) == VK_SUCCESS);
 
         vkDestroyImage(dev2, img_imp, NULL);
         vkFreeMemory(dev2, mem_imp, NULL);

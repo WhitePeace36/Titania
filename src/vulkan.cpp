@@ -4572,6 +4572,19 @@ static void submit_release_kms(const std::vector<submit_km_rel> &rels)
         tt_kmt_vk_keyed_mutex_release(r.km, r.key);
 }
 
+/* True when every released mutex was acquired in this same submit (no prior GPU work touched it). */
+static bool km_rels_all_acquired(const std::vector<submit_km_acq> &acqs, const std::vector<submit_km_rel> &rels)
+{
+    for (const auto &r : rels) {
+        bool found = false;
+        for (const auto &a : acqs) {
+            if (a.km == r.km) { found = true; break; }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
 /* A submission that releases keyed mutexes: a thread of its queue waits until the card has finished it and releases them, the
  * submit returns at once. The program may have to signal first what the submission waits for. The queue's submissions end in
  * their order. The next acquire waits for the release (tt_kmt_vk_keyed_mutex_acquire). */
@@ -4795,7 +4808,12 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
         VkFence sub_fence = is_last ? fence : VK_NULL_HANDLE;
         VkFence tmp_fence = VK_NULL_HANDLE;
         bool need_rel = !per_rels[i].empty();
-        if (need_rel && sub_fence == VK_NULL_HANDLE && fence_dev != VK_NULL_HANDLE && cf) {
+        bool immediate_rel = need_rel && subs[i].pNext == NULL &&
+                             subs[i].waitSemaphoreCount == 0 &&
+                             subs[i].commandBufferCount == 0 &&
+                             subs[i].signalSemaphoreCount == 0 &&
+                             km_rels_all_acquired(per_acqs[i], per_rels[i]);
+        if (need_rel && !immediate_rel && sub_fence == VK_NULL_HANDLE && fence_dev != VK_NULL_HANDLE && cf) {
             VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0 };
             vk_nosuspend ns;
             if (cf(fence_dev, &fci, NULL, &tmp_fence) != VK_SUCCESS) tmp_fence = VK_NULL_HANDLE;
@@ -4807,7 +4825,9 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
             submit_rollback_kms(per_acqs[i]);
             return sr;
         }
-        if (need_rel) {
+        if (immediate_rel) {
+            submit_release_kms(per_rels[i]);
+        } else if (need_rel) {
             sr = km_release_when_done(q, fence_dev, tmp_fence, real_fn, NULL, per_rels[i]);
             if (sr != VK_SUCCESS) return sr;
         }
@@ -4895,7 +4915,12 @@ static __attribute__((noinline)) VkResult vk_queue_submit2_win32_slow(
         VkFence sub_fence = is_last ? fence : VK_NULL_HANDLE;
         VkFence tmp_fence = VK_NULL_HANDLE;
         bool need_rel = !per_rels[i].empty();
-        if (need_rel && sub_fence == VK_NULL_HANDLE && fence_dev != VK_NULL_HANDLE && cf) {
+        bool immediate_rel = need_rel && subs[i].pNext == NULL &&
+                             subs[i].waitSemaphoreInfoCount == 0 &&
+                             subs[i].commandBufferInfoCount == 0 &&
+                             subs[i].signalSemaphoreInfoCount == 0 &&
+                             km_rels_all_acquired(per_acqs[i], per_rels[i]);
+        if (need_rel && !immediate_rel && sub_fence == VK_NULL_HANDLE && fence_dev != VK_NULL_HANDLE && cf) {
             VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0 };
             vk_nosuspend ns;
             if (cf(fence_dev, &fci, NULL, &tmp_fence) != VK_SUCCESS) tmp_fence = VK_NULL_HANDLE;
@@ -4907,7 +4932,9 @@ static __attribute__((noinline)) VkResult vk_queue_submit2_win32_slow(
             submit_rollback_kms(per_acqs[i]);
             return sr;
         }
-        if (need_rel) {
+        if (immediate_rel) {
+            submit_release_kms(per_rels[i]);
+        } else if (need_rel) {
             sr = km_release_when_done(q, fence_dev, tmp_fence, NULL, real_fn, per_rels[i]);
             if (sr != VK_SUCCESS) return sr;
         }

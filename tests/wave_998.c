@@ -221,11 +221,11 @@ static void test_winhttp_websocket(void *noaccess, void *readonly)
         /* Bad input buffer -> ERROR_INVALID_PARAMETER */
         e = WinHttpWebSocketSend(ws, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, noaccess, 16);
         CHECK(e == ERROR_INVALID_PARAMETER, "Send noaccess got=%lu", e);
-        /* Oversized length (> 64 MiB) -> ERROR_NOT_ENOUGH_MEMORY */
+        /* Huge unmapped lengths on 2-byte literal -> ERROR_INVALID_PARAMETER (Push 135 lifted artificial 64 MiB cap) */
         e = WinHttpWebSocketSend(ws, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, (void *)"x", 128u << 20);
-        CHECK(e == ERROR_NOT_ENOUGH_MEMORY, "Send 128MiB got=%lu", e);
+        CHECK(e == ERROR_INVALID_PARAMETER, "Send 128MiB unmapped got=%lu", e);
         e = WinHttpWebSocketSend(ws, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, (void *)"x", 0x80000000u);
-        CHECK(e == ERROR_NOT_ENOUGH_MEMORY, "Send 2GiB got=%lu", e);
+        CHECK(e == ERROR_INVALID_PARAMETER, "Send 2GiB unmapped got=%lu", e);
 
         /* Bad Receive buffers/outputs -> ERROR_INVALID_PARAMETER, no ws_use / recv_pending leak */
         char okbuf[64];

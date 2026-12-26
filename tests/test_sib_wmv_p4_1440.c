@@ -764,12 +764,12 @@ static const ILockBytesVtbl g_hlb_vtbl = {
 
 static void test_cfb_oom(void)
 {
-    /* v4 (4096B sectors), fsize = 4 GiB, nfat = 100000 -> 400 MiB FAT (< 1 GiB old cap, > 256/64 MiB cap) */
-    huge_fat_lb lb = { &g_hlb_vtbl, 4ULL << 30, 100000u, 0 };
+    /* v4 (4096B sectors, 1024 entries/sector): fsize = 32 GiB, nfat = 4194305 (> 2^32 [MS-CFB] FAT entries) */
+    huge_fat_lb lb = { &g_hlb_vtbl, 32ULL << 30, 4194305u, 0 };
     IStorage *stg = NULL;
     HRESULT hr = StgOpenStorageOnILockBytes((ILockBytes *)&lb, NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &stg);
     CHECK(hr == STG_E_INSUFFICIENTMEMORY && lb.read_calls == 1,
-          "SIB-OOM-5 400MiB FAT rejected upfront hr=0x%08lx read_calls=%d", (unsigned long)hr, lb.read_calls);
+          "SIB-OOM-5 >2^32-entry FAT rejected upfront hr=0x%08lx read_calls=%d", (unsigned long)hr, lb.read_calls);
     if (stg) IStorage_Release(stg);
 
     /* Valid compound file create + reopen round-trip */

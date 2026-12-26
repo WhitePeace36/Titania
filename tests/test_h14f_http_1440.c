@@ -669,10 +669,10 @@ static void test_h14f9_wininet_websocket(void)
     HINTERNET ws = pUpgrade(r, 0);
     CHECK(ws != NULL, "H14F-9 HttpWebSocketCompleteUpgrade failed gle=%lu", GetLastError());
     if (ws) {
-        /* Invalid buffer type and >64 MiB frame length rejected before scanning pages */
+        /* Invalid buffer type and huge unmapped frame length rejected cleanly (Push 135 lifted artificial 64 MiB cap) */
         CHECK(pSend(ws, 99u, "x", 1) == ERROR_INVALID_PARAMETER, "H14F-9 invalid type must fail");
-        CHECK(pSend(ws, WS_BUF_BINARY_MESSAGE, (void *)"x", 0x80000000u) == ERROR_NOT_ENOUGH_MEMORY,
-              "H14F-9 huge len must return ERROR_NOT_ENOUGH_MEMORY");
+        CHECK(pSend(ws, WS_BUF_BINARY_MESSAGE, (void *)"x", 0x80000000u) == ERROR_INVALID_PARAMETER,
+              "H14F-9 huge unmapped len must return ERROR_INVALID_PARAMETER");
 
         /* 1. Send masked TEXT message "hello-ws" */
         CHECK(pSend(ws, WS_BUF_UTF8_MESSAGE, (void *)"hello-ws", 8) == 0, "H14F-9 send hello-ws");

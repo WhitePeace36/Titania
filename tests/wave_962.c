@@ -428,8 +428,8 @@ static void test_http_hardening(WORD port)
           "WinHttpSendRequest unmapped opt -> %lu", GetLastError());
     CHECK(!WinHttpSendRequest(req, (LPCWSTR)noaccess, 8, NULL, 0, 0, 0) && GetLastError() == ERROR_INVALID_PARAMETER,
           "WinHttpSendRequest unmapped headers -> %lu", GetLastError());
-    CHECK(!WinHttpSendRequest(req, NULL, 0, readonly, 300u * 1024u * 1024u, 300u * 1024u * 1024u, 0) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
-          "WinHttpSendRequest >256MiB upload cap -> %lu", GetLastError());
+    CHECK(!WinHttpSendRequest(req, NULL, 0, readonly, 300u * 1024u * 1024u, 300u * 1024u * 1024u, 0) && GetLastError() == ERROR_INVALID_PARAMETER,
+          "WinHttpSendRequest 300MiB unmapped tail -> %lu", GetLastError());
 
     /* Valid send followed by bad WinHttpWriteData calls */
     CHECK(WinHttpSendRequest(req, NULL, 0, (LPVOID)"hi", 2, 4, 0), "WinHttpSendRequest valid POST");
@@ -440,8 +440,8 @@ static void test_http_hardening(WORD port)
           "WinHttpWriteData unmapped buf -> %lu", GetLastError());
     CHECK(!WinHttpWriteData(req, "ok", 2, (DWORD *)noaccess) && GetLastError() == ERROR_INVALID_PARAMETER,
           "WinHttpWriteData unmapped written -> %lu", GetLastError());
-    CHECK(!WinHttpWriteData(req, readonly, 300u * 1024u * 1024u, &written) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
-          "WinHttpWriteData >256MiB cap -> %lu", GetLastError());
+    CHECK(!WinHttpWriteData(req, readonly, 300u * 1024u * 1024u, &written) && GetLastError() == ERROR_INVALID_PARAMETER,
+          "WinHttpWriteData 300MiB unmapped tail -> %lu", GetLastError());
     CHECK(WinHttpWriteData(req, "!!", 2, &written) && written == 2, "WinHttpWriteData valid finish");
     CHECK(WinHttpReceiveResponse(req, NULL), "WinHttpReceiveResponse POST");
     WinHttpCloseHandle(req);
@@ -569,8 +569,8 @@ static void test_http_hardening(WORD port)
         ib.dwStructSize = sizeof ib;
         ib.dwBufferTotal = 4;
         CHECK(pHttpSendRequestExA(ireq, &ib, NULL, 0, 0), "HttpSendRequestExA valid");
-        CHECK(!pInternetWriteFile(ireq, readonly, 300u * 1024u * 1024u, &written) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
-              "InternetWriteFile >256MiB cap -> %lu", GetLastError());
+        CHECK(!pInternetWriteFile(ireq, readonly, 300u * 1024u * 1024u, &written) && GetLastError() == ERROR_INVALID_PARAMETER,
+              "InternetWriteFile 300MiB unmapped tail -> %lu", GetLastError());
         CHECK(pInternetWriteFile(ireq, "test", 4, &written) && written == 4, "InternetWriteFile valid");
         CHECK(pHttpEndRequestA(ireq, NULL, 0, 0), "HttpEndRequestA valid");
         pInternetCloseHandle(ireq);
