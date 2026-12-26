@@ -1913,12 +1913,30 @@ static WINAPI void *tt_RpcSmGetThreadHandle(LONG *st)
 static WINAPI LONG tt_RpcSmSetThreadHandle(void *id) { tt_RpcSsSetThreadHandle(id); return RPC_S_OK_LOCAL; }
 static WINAPI LONG tt_RpcSmSetClientAllocFree(void *(WINAPI *af)(SIZE_T), void (WINAPI *ff)(void *))
 {
-    tt_RpcSsSetClientAllocFree(af, ff); return RPC_S_OK_LOCAL;
+    auto st = rpcss_cur();
+    if (!st) return (LONG)RPC_S_OUT_OF_MEMORY_;
+    tt::ScopedLock l(st->mu);
+    st->alloc_fn = af;
+    st->free_fn = ff;
+    return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_RpcSmSwapClientAllocFree(void *(WINAPI *af)(SIZE_T), void (WINAPI *ff)(void *),
                                                void *(WINAPI **old_af)(SIZE_T), void (WINAPI **old_ff)(void *))
 {
-    tt_RpcSsSwapClientAllocFree(af, ff, old_af, old_ff); return RPC_S_OK_LOCAL;
+    auto st = rpcss_cur();
+    if (!st) return (LONG)RPC_S_OUT_OF_MEMORY_;
+    void *(WINAPI *prev_a)(SIZE_T) = default_rpcss_alloc;
+    void (WINAPI *prev_f)(void *) = default_rpcss_free;
+    {
+        tt::ScopedLock l(st->mu);
+        prev_a = st->alloc_fn ? st->alloc_fn : default_rpcss_alloc;
+        prev_f = st->free_fn ? st->free_fn : default_rpcss_free;
+        st->alloc_fn = af;
+        st->free_fn = ff;
+    }
+    if (old_af && tt_mem_writable(old_af, sizeof(void *))) *old_af = prev_a;
+    if (old_ff && tt_mem_writable(old_ff, sizeof(void *))) *old_ff = prev_f;
+    return RPC_S_OK_LOCAL;
 }
 static WINAPI void *tt_NdrRpcSmClientAllocate(SIZE_T sz) { return tt_RpcSsAllocate(sz); }
 static WINAPI void tt_NdrRpcSmClientFree(void *p) { tt_RpcSsFree(p); }

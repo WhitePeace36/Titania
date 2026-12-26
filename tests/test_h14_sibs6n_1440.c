@@ -588,6 +588,18 @@ typedef struct _TT_RPC_SERVER_IF {
     UINT Flags;
 } TT_RPC_SERVER_IF;
 
+static int g_custom_rpc_allocs = 0, g_custom_rpc_frees = 0;
+static void *WINAPI custom_rpc_alloc(SIZE_T sz)
+{
+    g_custom_rpc_allocs++;
+    return HeapAlloc(GetProcessHeap(), 0, sz ? sz : 1);
+}
+static void WINAPI custom_rpc_free(void *p)
+{
+    g_custom_rpc_frees++;
+    if (p) HeapFree(GetProcessHeap(), 0, p);
+}
+
 static void test_rpc(void)
 {
     HMODULE rpc = LoadLibraryA("rpcrt4.dll");
@@ -603,6 +615,9 @@ static void test_rpc(void)
     typedef LONG (WINAPI *pRpcSmDisable)(void);
     typedef void *(WINAPI *pRpcSmAlloc)(SIZE_T, LONG *);
     typedef void *(WINAPI *pRpcSmGetTh)(LONG *);
+    typedef LONG (WINAPI *pRpcSmSetAF)(void *(WINAPI *)(SIZE_T), void (WINAPI *)(void *));
+    typedef LONG (WINAPI *pRpcSmSwapAF)(void *(WINAPI *)(SIZE_T), void (WINAPI *)(void *),
+                                        void *(WINAPI **)(SIZE_T), void (WINAPI **)(void *));
     typedef void (WINAPI *pIRpcReqMu)(void **);
     typedef void (WINAPI *pIRpcClrMu)(void *);
     typedef void (WINAPI *pIRpcDelMu)(void *);
@@ -618,6 +633,8 @@ static void test_rpc(void)
     pRpcSmDisable fSmDis = (pRpcSmDisable)(void *)GetProcAddress(rpc, "RpcSmDisableAllocate");
     pRpcSmAlloc fSmAl = (pRpcSmAlloc)(void *)GetProcAddress(rpc, "RpcSmAllocate");
     pRpcSmGetTh fSmTh = (pRpcSmGetTh)(void *)GetProcAddress(rpc, "RpcSmGetThreadHandle");
+    pRpcSmSetAF fSmSetAF = (pRpcSmSetAF)(void *)GetProcAddress(rpc, "RpcSmSetClientAllocFree");
+    pRpcSmSwapAF fSmSwapAF = (pRpcSmSwapAF)(void *)GetProcAddress(rpc, "RpcSmSwapClientAllocFree");
     pIRpcReqMu fReqMu = (pIRpcReqMu)(void *)GetProcAddress(rpc, "I_RpcRequestMutex");
     pIRpcClrMu fClrMu = (pIRpcClrMu)(void *)GetProcAddress(rpc, "I_RpcClearMutex");
     pIRpcDelMu fDelMu = (pIRpcDelMu)(void *)GetProcAddress(rpc, "I_RpcDeleteMutex");
@@ -639,6 +656,19 @@ static void test_rpc(void)
         CHECK(fSmTh(&st) != NULL && st == 0, "RpcSmGetThreadHandle failed: %ld", (long)st);
         void *p = fSmAl(32, &st);
         CHECK(p != NULL && st == 0, "RpcSmAllocate failed: %ld", (long)st);
+        if (fSmSetAF && fSmSwapAF) {
+            g_custom_rpc_allocs = 0;
+            g_custom_rpc_frees = 0;
+            CHECK(fSmSetAF(custom_rpc_alloc, custom_rpc_free) == 0, "RpcSmSetClientAllocFree failed");
+            void *cp = fSmAl(48, &st);
+            CHECK(cp != NULL && st == 0 && g_custom_rpc_allocs == 1, "custom RpcSmAllocate failed");
+            if (cp) fSsFr(cp);
+            CHECK(g_custom_rpc_frees == 1, "custom RpcSsFree not invoked (got %d)", g_custom_rpc_frees);
+            void *(WINAPI *old_a)(SIZE_T) = NULL;
+            void (WINAPI *old_f)(void *) = NULL;
+            CHECK(fSmSwapAF(NULL, NULL, &old_a, &old_f) == 0, "RpcSmSwapClientAllocFree failed");
+            CHECK(old_a == custom_rpc_alloc && old_f == custom_rpc_free, "RpcSmSwapClientAllocFree old pointers mismatch");
+        }
         CHECK(fSmDis() == 0, "RpcSmDisableAllocate failed");
     }
     CHECK(fReqMu && fClrMu && fDelMu, "I_Rpc*Mutex exports missing");
@@ -761,6 +791,22 @@ static void test_toolbar(void)
     bi.cchText = 64;
     CHECK(SendMessageW(tb, TB_GETBUTTONINFOW, 101, (LPARAM)&bi) >= 0 && wcscmp(got, L"UpdatedBtn") == 0,
           "TB_GETBUTTONINFOW mismatch");
+
+    /* Combined TBIF_COMMAND | TBIF_TEXT update */
+    memset(&bi, 0, sizeof(bi));
+    bi.cbSize = sizeof(bi);
+    bi.dwMask = TBIF_COMMAND | TBIF_TEXT;
+    bi.idCommand = 201;
+    bi.pszText = (LPWSTR)L"RenamedBtn";
+    CHECK(SendMessageW(tb, TB_SETBUTTONINFOW, 101, (LPARAM)&bi) != 0, "combined TBIF_COMMAND|TBIF_TEXT failed");
+    memset(got, 0, sizeof(got));
+    memset(&bi, 0, sizeof(bi));
+    bi.cbSize = sizeof(bi);
+    bi.dwMask = TBIF_TEXT;
+    bi.pszText = got;
+    bi.cchText = 64;
+    CHECK(SendMessageW(tb, TB_GETBUTTONINFOW, 201, (LPARAM)&bi) >= 0 && wcscmp(got, L"RenamedBtn") == 0,
+          "combined TBIF_COMMAND|TBIF_TEXT get mismatch");
     DestroyWindow(tb);
 }
 

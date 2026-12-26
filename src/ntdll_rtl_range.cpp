@@ -1514,9 +1514,9 @@ template <class T> struct MemRefPtr {
     MemRefPtr(const MemRefPtr &o) : p(o.p) { if (p) p->refs.n.fetch_add(1, std::memory_order_relaxed); }
     MemRefPtr(MemRefPtr &&o) noexcept : p(o.p) { o.p = nullptr; }
     ~MemRefPtr() { reset(); }
-    MemRefPtr &operator=(const MemRefPtr &o) { if (this != &o) { reset(); p = o.p; if (p) p->refs.n.fetch_add(1, std::memory_order_relaxed); } return *this; }
-    MemRefPtr &operator=(MemRefPtr &&o) noexcept { if (this != &o) { reset(); p = o.p; o.p = nullptr; } return *this; }
-    void reset(T *raw = nullptr) { if (p && p->refs.n.fetch_sub(1, std::memory_order_acq_rel) == 1) delete p; p = raw; }
+    MemRefPtr &operator=(const MemRefPtr &o) noexcept { T *np = o.p; if (np) np->refs.n.fetch_add(1, std::memory_order_relaxed); reset(np); return *this; }
+    MemRefPtr &operator=(MemRefPtr &&o) noexcept { if (this != &o) { T *np = o.p; o.p = nullptr; reset(np); } return *this; }
+    void reset(T *raw = nullptr) noexcept { T *old = p; p = raw; if (old && old->refs.n.fetch_sub(1, std::memory_order_acq_rel) == 1) delete old; }
     T *get() const { return p; }
     T *operator->() const { return p; }
     T &operator*() const { return *p; }

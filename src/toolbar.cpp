@@ -880,14 +880,14 @@ LRESULT set_button_info(toolbar *t, WPARAM id, const TBBUTTONINFO_ *bi, bool ans
     if (snap.cbSize != sizeof(TBBUTTONINFO_)) return FALSE;
     int i = index_of(t, (int)id, snap.dwMask & TBIF_BYINDEX);
     if (i < 0) return FALSE;
-    if ((snap.dwMask & TBIF_COMMAND) && (i = set_id(t, i, snap.idCommand)) < 0) return TRUE;
-    if (t->dead || i >= (int)t->buttons.size()) return TRUE;
-    button &b = t->buttons[(size_t)i];
     std::unique_ptr<std::u16string> new_text;
     if ((snap.dwMask & TBIF_TEXT) && snap.pszText && snap.pszText != LPSTR_TEXTCALLBACK_) {
         new_text.reset(new (std::nothrow) std::u16string(tb_text_in(snap.pszText, ansi)));
         if (!new_text) return FALSE;
     }
+    if ((snap.dwMask & TBIF_COMMAND) && (i = set_id(t, i, snap.idCommand)) < 0) return TRUE;
+    if (t->dead || i >= (int)t->buttons.size()) return TRUE;
+    button &b = t->buttons[(size_t)i];
     bool relayout_needed = false;
     if (snap.dwMask & TBIF_IMAGE) b.image = snap.iImage;
     if (snap.dwMask & TBIF_LPARAM) b.data = snap.lParam;
