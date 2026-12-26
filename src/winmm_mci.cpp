@@ -1527,9 +1527,13 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
     }
     if (msg == MCI_SOUND) {
         const SOUND_PARMS *sp = (const SOUND_PARMS *)param;
+        HWND cb = ((flags & MCI_NOTIFY) && sp) ? (HWND)sp->dwCallback : nullptr;
         std::vector<WCHAR> name = to_w(sp && (flags & MCI_SOUND_NAME) && sp->lpstrSoundName ? (cx.wide ? from_w((const WCHAR *)sp->lpstrSoundName) : from_a((const char *)sp->lpstrSoundName)) : str("SystemDefault"));
-        api<BOOL (WINAPI *)(const WCHAR *, HMODULE, DWORD)>("winmm", "PlaySoundW")(name.data(), nullptr, 0x10000 /* SND_ALIAS */ | (flags & MCI_WAIT ? 0 : 1 /* SND_ASYNC */));
-        if ((flags & MCI_NOTIFY) && param) post_notify((HWND)sp->dwCallback, MCI_NOTIFY_SUCCESSFUL, 0);
+        {
+            CmdUnlock u(cx.lk);
+            api<BOOL (WINAPI *)(const WCHAR *, HMODULE, DWORD)>("winmm", "PlaySoundW")(name.data(), nullptr, 0x10000 /* SND_ALIAS */ | (flags & MCI_WAIT ? 0 : 1 /* SND_ASYNC */));
+        }
+        if ((flags & MCI_NOTIFY) && param) post_notify(cb, MCI_NOTIFY_SUCCESSFUL, 0);
         return 0;
     }
     if (id == MCI_ALL_DEVICE_ID) {

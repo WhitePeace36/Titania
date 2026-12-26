@@ -1,6 +1,7 @@
 /* xaudio2_fx.cpp: the builtin XAPOs, xapofx, X3DAudio and the exports (split from xaudio2.cpp) */
 #include "xaudio2_internal.h"
 #include "util/com_alloc.h"
+#include "util/guest_copy.h"
 #include "util/read_once.h"
 #include <cfloat>
 #include <new>
@@ -130,7 +131,7 @@ public:
     void WINAPI GetParameters(void *p, UINT32 n) override { d_->get_params(p, n); }
 };
 
-constexpr UINT32 FX_CHUNK = 1024;   /* samples an effect processes per bounce copy: a 10 ms stereo period at 48 kHz fits */
+constexpr UINT32 FX_CHUNK = 256;   /* samples an effect processes per bounce copy (keeps Process stack frames < 4 KiB) */
 
 /* Test-only hook (TITANIA_TEST_HOOKS=1 + TITANIA_TEST_FX_HOLD_MS=<ms>): holds parameter lock_
  * on the game thread inside set_params() to prove RT Process() never blocks on it. Zero cost off. */
@@ -1028,10 +1029,8 @@ X3DVEC scale(X3DVEC a, float s) { return { a.x * s, a.y * s, a.z * s }; }
 X3DVEC norm(X3DVEC a) { float l = len(a); return l > 1e-7f ? scale(a, 1.0f / l) : X3DVEC{ 0, 0, 0 }; }
 
 /* piecewise linear in distance / scaler; the default volume curve is the inverse law */
-float curve(const X3DAUDIO_DISTANCE_CURVE *c, float nd, const X3DAUDIO_DISTANCE_CURVE_POINT *def, UINT32 ndef)
+float curve_pts(const X3DAUDIO_DISTANCE_CURVE_POINT *p, UINT32 n, float nd)
 {
-    const X3DAUDIO_DISTANCE_CURVE_POINT *p = c && c->pPoints && c->PointCount ? c->pPoints : def;
-    UINT32 n = c && c->pPoints && c->PointCount ? c->PointCount : ndef;
     if (!p || !n) return 1.0f;
     if (nd <= p[0].Distance) return p[0].DSPSetting;
     for (UINT32 i = 1; i < n; i++)
@@ -1092,13 +1091,39 @@ static HRESULT x3d_init(UINT32 mask, float speed, BYTE *handle)
 }
 static CDECL HRESULT tt_X3DAudioInitialize(UINT32 mask, float speed, BYTE *handle) { return x3d_init(mask, speed, handle); }
 
-static bool x3d_curve_ok(const X3DAUDIO_DISTANCE_CURVE *c)
+static bool x3d_eval_guest_curve(const X3DAUDIO_DISTANCE_CURVE *c, float nd, float *out)
 {
+    if (!c) return false;
+    X3DAUDIO_DISTANCE_CURVE snap = {};
+    if (!tt_peek_copy(&snap, c, sizeof(snap))) return false;
     size_t bytes = 0;
-    return c && tt_mem_readable(c, sizeof(*c)) && c->pPoints && c->PointCount &&
-           c->PointCount <= 4096u &&
-           tt::checked_mul((size_t)c->PointCount, sizeof(X3DAUDIO_DISTANCE_CURVE_POINT), &bytes) &&
-           tt_mem_readable(c->pPoints, bytes);
+    if (!snap.pPoints || !snap.PointCount || snap.PointCount > 4096u ||
+        !tt::checked_mul((size_t)snap.PointCount, sizeof(X3DAUDIO_DISTANCE_CURVE_POINT), &bytes) ||
+        !tt_mem_readable(snap.pPoints, bytes))
+        return false;
+    X3DAUDIO_DISTANCE_CURVE_POINT pts[32], prev = {};
+    for (UINT32 base = 0; base < snap.PointCount; base += 32u) {
+        UINT32 m = snap.PointCount - base < 32u ? snap.PointCount - base : 32u;
+        if (!tt_peek_copy(pts, snap.pPoints + base, (size_t)m * sizeof(pts[0]))) return false;
+        UINT32 start = 0;
+        if (base == 0) {
+            if (nd <= pts[0].Distance) { *out = pts[0].DSPSetting; return true; }
+            prev = pts[0];
+            start = 1;
+        }
+        for (UINT32 j = start; j < m; j++) {
+            if (nd <= pts[j].Distance) {
+                float span = pts[j].Distance - prev.Distance;
+                if (span <= 0.0f) { *out = pts[j].DSPSetting; return true; }
+                float t = (nd - prev.Distance) / span;
+                *out = prev.DSPSetting + t * (pts[j].DSPSetting - prev.DSPSetting);
+                return true;
+            }
+            prev = pts[j];
+        }
+    }
+    *out = prev.DSPSetting;
+    return true;
 }
 
 static CDECL __attribute__((no_stack_protector)) void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTENER *l, const X3DAUDIO_EMITTER *e, UINT32 flags, X3DAUDIO_DSP_SETTINGS *dsp)
@@ -1124,8 +1149,8 @@ static CDECL __attribute__((no_stack_protector)) void tt_X3DAudioCalculate(const
     static const X3DAUDIO_DISTANCE_CURVE_POINT lpf_direct[] = { { 0, 1.0f }, { 1, 0.75f } }, lpf_reverb[] = { { 0, 0.75f }, { 1, 0.75f } },
                                                reverb[] = { { 0, 1.0f }, { 1, 0.0f } };
     float att;
-    if (x3d_curve_ok(es.pVolumeCurve)) att = curve(es.pVolumeCurve, nd, nullptr, 0);
-    else att = nd <= 1.0f ? 1.0f : 1.0f / nd;   /* inverse square law (intensity), as amplitude */
+    if (!x3d_eval_guest_curve(es.pVolumeCurve, nd, &att))
+        att = nd <= 1.0f ? 1.0f : 1.0f / nd;   /* inverse square law (intensity), as amplitude */
     /* listener and emitter cones */
     X3DVEC to_listener = norm(scale(d, -1.0f)), to_emitter = norm(d);
     float cone_vol = 1, cone_lpf = 1, cone_rev = 1;
@@ -1155,13 +1180,15 @@ static CDECL __attribute__((no_stack_protector)) void tt_X3DAudioCalculate(const
             tt_mem_writable(mat, mat_bytes)) {
             for (UINT32 i = 0; i < n; i++) skip[i] = lfe[i] || ((flags & X3D_ZEROCENTER) && az[i] == 0 && (h.mask & 4) && i == (h.mask & 1) + (h.mask >> 1 & 1));
             memset(mat, 0, mat_bytes);
-            float lfe_gain = x3d_curve_ok(es.pLFECurve) ? curve(es.pLFECurve, nd, nullptr, 0) : att;
+            float lfe_gain = att;
+            x3d_eval_guest_curve(es.pLFECurve, nd, &lfe_gain);
             X3DVEC etop = norm(es.OrientTop), efront = norm(es.OrientFront), eright = cross(etop, efront);
             bool az_ok = es.pChannelAzimuths && tt_mem_readable(es.pChannelAzimuths, (size_t)src * sizeof(float));
             for (UINT32 s = 0; s < src; s++) {
                 X3DVEC p = d;
                 if (src > 1) {   /* multichannel emitters: channels on a circle around the emitter */
-                    float ca = az_ok ? es.pChannelAzimuths[s] : 0, sn, cs;
+                    float ca = 0, sn, cs;
+                    if (az_ok && !tt_peek_copy(&ca, &es.pChannelAzimuths[s], sizeof(ca))) { az_ok = false; ca = 0; }
                     sincos_(ca, &sn, &cs);
                     p = { d.x + (eright.x * sn + efront.x * cs) * es.ChannelRadius, d.y + (eright.y * sn + efront.y * cs) * es.ChannelRadius,
                           d.z + (eright.z * sn + efront.z * cs) * es.ChannelRadius };
@@ -1195,9 +1222,21 @@ static CDECL __attribute__((no_stack_protector)) void tt_X3DAudioCalculate(const
             delays[x > 0 ? 0 : 1] = isfinite(itd) ? itd : 0.0f;   /* the ear away from the source hears it later */
         }
     }
-    if (flags & X3D_LPF_DIRECT) dsp->LPFDirectCoefficient = curve(x3d_curve_ok(es.pLPFDirectCurve) ? es.pLPFDirectCurve : nullptr, nd, lpf_direct, 2) * cone_lpf;
-    if (flags & X3D_LPF_REVERB) dsp->LPFReverbCoefficient = curve(x3d_curve_ok(es.pLPFReverbCurve) ? es.pLPFReverbCurve : nullptr, nd, lpf_reverb, 2) * cone_lpf;
-    if (flags & X3D_REVERB) dsp->ReverbLevel = curve(x3d_curve_ok(es.pReverbCurve) ? es.pReverbCurve : nullptr, nd, reverb, 2) * cone_rev;
+    if (flags & X3D_LPF_DIRECT) {
+        float v;
+        if (!x3d_eval_guest_curve(es.pLPFDirectCurve, nd, &v)) v = curve_pts(lpf_direct, 2, nd);
+        dsp->LPFDirectCoefficient = v * cone_lpf;
+    }
+    if (flags & X3D_LPF_REVERB) {
+        float v;
+        if (!x3d_eval_guest_curve(es.pLPFReverbCurve, nd, &v)) v = curve_pts(lpf_reverb, 2, nd);
+        dsp->LPFReverbCoefficient = v * cone_lpf;
+    }
+    if (flags & X3D_REVERB) {
+        float v;
+        if (!x3d_eval_guest_curve(es.pReverbCurve, nd, &v)) v = curve_pts(reverb, 2, nd);
+        dsp->ReverbLevel = v * cone_rev;
+    }
     if (flags & X3D_DOPPLER) {
         float c = h.speed_of_sound;
         float ds_val = es.DopplerScaler >= 0.0f ? es.DopplerScaler : 0.0f;

@@ -264,55 +264,60 @@ static WINAPI HRESULT tt_ActivateAudioInterfaceAsync(const WCHAR *path, const GU
     if (!tt_mem_readable(path, sizeof(WCHAR)) || !tt_mem_readable(iid, sizeof(GUID)) ||
         !tt_mem_readable(handler, sizeof(void *)))
         return E_POINTER;
-    char16_t path_buf[4096];
-    size_t plen = 0;
-    while (plen < 4096) {
+    std::u16string path_str;
+    while (path_str.size() < 4096) {
         WCHAR ch = 0;
-        if (!tt_peek_copy(&ch, path + plen, sizeof(ch))) return E_POINTER;
+        if (!tt_peek_copy(&ch, path + path_str.size(), sizeof(ch))) return E_POINTER;
         if (!ch) break;
-        path_buf[plen++] = (char16_t)ch;
+        path_str.push_back((char16_t)ch);
     }
-    if (plen == 4096) return E_INVALIDARG;
+    if (path_str.size() == 4096) return E_INVALIDARG;
     if (!tt_probe_com_slots(handler, { 1, 2, 3 }, false)) return E_POINTER;
-    if (params && !tt_mem_readable(params, sizeof(PROPVARIANT))) return E_POINTER;
-    auto hbox = tt::ComBox<IActivateAudioInterfaceCompletionHandler>::retain(handler);
-    if (!hbox) return E_OUTOFMEMORY;
-    GUID iid_copy;
-    memcpy(&iid_copy, iid, sizeof(iid_copy));
-    AsyncOp *op = new (std::nothrow) AsyncOp(std::u16string(path_buf, plen), iid_copy, std::move(hbox));
-    if (!op) return E_OUTOFMEMORY;
+    GUID iid_copy = {};
+    if (!tt_peek_copy(&iid_copy, iid, sizeof(iid_copy))) return E_POINTER;
+    PROPVARIANT params_copy = {};
+    bool has_params = false;
+    BYTE *blob_copy = nullptr;
     if (params) {
-        /* the activation runs later: keep a copy of the parameters (a blob, such as
-         * AUDIOCLIENT_ACTIVATION_PARAMS, or a plain value); snapshot once to prevent TOCTOU */
-        memcpy(&op->params, params, sizeof(op->params));
-        asm volatile("" : "+m"(op->params));   /* prevent GCC from reloading live guest *params */
-        if (op->params.vt == VT_BLOB) {
-            BYTE *src = op->params.blob.pBlobData;
-            ULONG cb = op->params.blob.cbSize;
-            op->params.blob.pBlobData = nullptr;
+        if (!tt_peek_copy(&params_copy, params, sizeof(params_copy))) return E_POINTER;
+        has_params = true;
+        if (params_copy.vt == VT_BLOB) {
+            BYTE *src = params_copy.blob.pBlobData;
+            ULONG cb = params_copy.blob.cbSize;
+            params_copy.blob.pBlobData = nullptr;
             if (cb) {
-                if (!src || !tt_mem_readable(src, cb)) {
-                    op->params.vt = VT_EMPTY; op->Release();
-                    return E_POINTER;
-                }
-                if (!(op->params.blob.pBlobData = (BYTE *)malloc(cb))) {
-                    op->params.vt = VT_EMPTY; op->Release();
-                    return E_OUTOFMEMORY;
-                }
-                memcpy(op->params.blob.pBlobData, src, cb);
+                if (!src || !tt_mem_readable(src, cb)) return E_POINTER;
+                blob_copy = (BYTE *)malloc(cb);
+                if (!blob_copy) return E_OUTOFMEMORY;
+                if (!tt_peek_copy(blob_copy, src, cb)) { free(blob_copy); return E_POINTER; }
+                params_copy.blob.pBlobData = blob_copy;
             }
-        } else if (op->params.vt != VT_EMPTY && !(op->params.vt >= VT_I2 && op->params.vt <= VT_R8) && op->params.vt != VT_BOOL &&
-                   op->params.vt != VT_ERROR && !(op->params.vt >= VT_I1 && op->params.vt <= VT_UINT) && op->params.vt != VT_HRESULT)
-            op->params.vt = VT_EMPTY;   /* no pointers into the program's memory are kept (no interface takes one) */
+        } else if (params_copy.vt != VT_EMPTY && !(params_copy.vt >= VT_I2 && params_copy.vt <= VT_R8) && params_copy.vt != VT_BOOL &&
+                   params_copy.vt != VT_ERROR && !(params_copy.vt >= VT_I1 && params_copy.vt <= VT_UINT) && params_copy.vt != VT_HRESULT) {
+            params_copy.vt = VT_EMPTY;   /* no pointers into the program's memory are kept (no interface takes one) */
+        }
+    }
+    tt::UnwindUndo blob_undo(blob_copy, free, true);
+    auto hbox = tt::ComBox<IActivateAudioInterfaceCompletionHandler>::retain(handler);
+    if (!hbox) { blob_undo.end(); free(blob_copy); return E_OUTOFMEMORY; }
+    AsyncOp *op = new (std::nothrow) AsyncOp(std::move(path_str), iid_copy, std::move(hbox));
+    if (!op) { blob_undo.end(); free(blob_copy); return E_OUTOFMEMORY; }
+    blob_undo.end();
+    if (has_params) {
+        op->params = params_copy;
         op->params_p = &op->params;
+    }
+    if (!tt_poke(op_out, static_cast<IActivateAudioInterfaceAsyncOperation *>(op))) {
+        op->Release();
+        return E_POINTER;
     }
     op->AddRef();   /* the work item's */
     typedef BOOL (WINAPI *quwi_fn)(DWORD (WINAPI *)(void *), void *, ULONG);
     if (!api<quwi_fn>("kernel32", "QueueUserWorkItem")(activate_work, op, 0)) {
+        tt_poke(op_out, (IActivateAudioInterfaceAsyncOperation *)nullptr);
         op->Release(); op->Release();
         return E_OUTOFMEMORY;
     }
-    *op_out = op;
     return S_OK;
 }
 
@@ -355,10 +360,13 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMMDeviceActivator_ }); }
     HRESULT WINAPI Activate(const GUID &iid, IMMDevice_ *dev, PROPVARIANT *params, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (!dev) return E_POINTER;
-        return dev->Activate(iid, 0x17 /* CLSCTX_ALL */, params, out);
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !dev || !tt_probe_com_slots(dev, { 3 }, false)) return E_POINTER;
+        GUID g = *piid;
+        tt::AppCall app;
+        return dev->Activate(g, 0x17 /* CLSCTX_ALL */, params, out);
     }
 };
 class AudioSesFactory final : public tt::Com<AudioSesFactory, IClassFactory_> {
@@ -583,7 +591,7 @@ static WINAPI DWORD tt_midMessage(UINT dev, UINT msg, DWORD_PTR user, DWORD_PTR 
         DWORD r = api<UINT (WINAPI *)(HANDLE *, UINT, DWORD_PTR, DWORD_PTR, DWORD)>("winmm", "midiInOpen")(
             &m->out, dev, (DWORD_PTR)drv_midi_cb, (DWORD_PTR)m, CALLBACK_FUNCTION_ | (DWORD)(p2 & ~(DWORD_PTR)CALLBACK_TYPEMASK_));
         m_undo.end();
-        if (r) { *(DWORD_PTR *)user = 0; drv_midi_drop_open(m); }
+        if (r) { tt_poke((DWORD_PTR *)user, (DWORD_PTR)0); drv_midi_drop_open(m); }
         else drv_midi_release(m);
         return r;
     }
@@ -639,7 +647,7 @@ static WINAPI DWORD tt_modMessage(UINT dev, UINT msg, DWORD_PTR user, DWORD_PTR 
         DWORD r = api<UINT (WINAPI *)(HANDLE *, UINT, DWORD_PTR, DWORD_PTR, DWORD)>("winmm", "midiOutOpen")(
             &m->out, dev, (DWORD_PTR)drv_midi_cb, (DWORD_PTR)m, CALLBACK_FUNCTION_ | (DWORD)(p2 & ~(DWORD_PTR)CALLBACK_TYPEMASK_));
         m_undo.end();
-        if (r) { *(DWORD_PTR *)user = 0; drv_midi_drop_open(m); }
+        if (r) { tt_poke((DWORD_PTR *)user, (DWORD_PTR)0); drv_midi_drop_open(m); }
         else drv_midi_release(m);
         return r;
     }
@@ -858,7 +866,16 @@ HRESULT add_handler(int flow, ITypedEventHandler *h, EventRegistrationToken *t)
         token = next_token++;
         handlers[flow].push_back({ token, box });
     }
-    t->value = token;   /* the program's memory: never under ev_lock */
+    if (!tt_poke_copy(&t->value, &token, sizeof(token))) {
+        EvBox *drop = nullptr;
+        {
+            tt::ScopedLock l(ev_lock);
+            auto &v = handlers[flow];
+            for (size_t i = 0; i < v.size(); i++) if (v[i].first == token) { drop = v[i].second; v.erase(v.begin() + (long)i); break; }
+        }
+        if (drop) drop->unpin();
+        return E_POINTER;
+    }
     return S_OK;
 }
 HRESULT remove_handler(int flow, EventRegistrationToken t)

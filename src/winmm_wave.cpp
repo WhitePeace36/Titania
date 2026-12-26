@@ -669,6 +669,7 @@ DWORD WINAPI worker(void *arg)
         k32_wait_single(w->event, w->keep.active() ? 10 : ms);
         bool lost;
         {
+            tt::ScopedLock cl_guard(w->ctrl_lock);
             tt::ScopedLock l(w->lock);
             if (w->quit) break;
             pump(w, done);
@@ -687,10 +688,11 @@ DWORD WINAPI worker(void *arg)
     w->client->Release();
     w->client = nullptr;
     if (w->self_close) {
-        callback(w, WOM_CLOSE, 0);
+        CbInfo cb = { (HANDLE)w, w->cb_type, w->cb, w->inst };
         k32_close_handle(w->thread); k32_close_handle(w->event);
         tt::kill_magic(w->magic);
         delete w;
+        fire_cb(cb, WOM_CLOSE, 0);
     }
     if (co_hr == S_OK || co_hr == S_FALSE) api<void (WINAPI *)()>("ole32", "CoUninitialize")();
     return 0;
@@ -906,10 +908,11 @@ static WINAPI MMRESULT tt_waveOutClose(HANDLE h)
     k32_set_event(w->event);
     if (self) return MMSYSERR_NOERROR;
     k32_wait_single(w->thread, 0xFFFFFFFF);
-    callback(w, WOM_CLOSE, 0);
+    CbInfo cb = { (HANDLE)w, w->cb_type, w->cb, w->inst };
     k32_close_handle(w->thread); k32_close_handle(w->event);
     tt::kill_magic(w->magic);
     delete w;
+    fire_cb(cb, WOM_CLOSE, 0);
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_waveOutPrepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size)
@@ -1307,10 +1310,11 @@ DWORD WINAPI in_worker(void *arg)
     w->client->Release();
     w->client = nullptr;
     if (w->self_close) {
-        in_callback(w, WIM_CLOSE, 0);
+        CbInfo cb = { (HANDLE)w, w->cb_type, w->cb, w->inst };
         k32_close_handle(w->thread); k32_close_handle(w->event);
         tt::kill_magic(w->magic);
         delete w;
+        fire_cb(cb, WIM_CLOSE, 0);
     }
     if (co_hr == S_OK || co_hr == S_FALSE) api<void (WINAPI *)()>("ole32", "CoUninitialize")();
     return 0;
@@ -1480,10 +1484,11 @@ static WINAPI MMRESULT tt_waveInClose(HANDLE h)
     k32_set_event(w->event);
     if (self) return MMSYSERR_NOERROR;
     k32_wait_single(w->thread, 0xFFFFFFFF);
-    in_callback(w, WIM_CLOSE, 0);
+    CbInfo cb = { (HANDLE)w, w->cb_type, w->cb, w->inst };
     k32_close_handle(w->thread); k32_close_handle(w->event);
     tt::kill_magic(w->magic);
     delete w;
+    fire_cb(cb, WIM_CLOSE, 0);
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_waveInPrepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size)
@@ -1897,13 +1902,14 @@ bool read_file(const WCHAR *name, tt::TryBuf &out)
     auto create = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
     HANDLE h = create(name, 0x80000000 /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (h == (HANDLE)(LONG_PTR)-1) {   /* not in the current directory: the search path, like Windows */
-        WCHAR path[1024];
+        WCHAR *path = (WCHAR *)malloc(1024 * sizeof(WCHAR));
+        if (!path) return false;
         /* a name without an extension gets ".wav" (Windows; Wine's wave.c; bug: not found); one that
          * ends with a dot has an (empty) extension and does not */
         const WCHAR wav[] = { '.', 'w', 'a', 'v', 0 };
-        if (!api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "SearchPathW")(nullptr, name, wav, 1024, path, nullptr))
-            return false;
-        h = create(path, 0x80000000, 1, nullptr, 3, 0, nullptr);
+        DWORD n = api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "SearchPathW")(nullptr, name, wav, 1024, path, nullptr);
+        if (n) h = create(path, 0x80000000, 1, nullptr, 3, 0, nullptr);
+        free(path);
         if (h == (HANDLE)(LONG_PTR)-1) return false;
     }
     int64_t fsz = 0;
@@ -1911,7 +1917,7 @@ bool read_file(const WCHAR *name, tt::TryBuf &out)
               fsz >= 0 && fsz <= (int64_t)(256u << 20);
     if (ok) {
         auto rf = api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
-        BYTE chunk[8192];
+        BYTE chunk[2048];
         uint64_t rem = (uint64_t)fsz;
         while (rem > 0) {
             DWORD want = rem > sizeof(chunk) ? (DWORD)sizeof(chunk) : (DWORD)rem;
@@ -1931,7 +1937,7 @@ bool read_file(const WCHAR *name, tt::TryBuf &out)
 bool read_alias(const WCHAR *alias, tt::TryBuf &out)
 {
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
-    WCHAR key[256], val[1024], exp[1024];
+    WCHAR key[256];
     const char *pre = "AppEvents\\Schemes\\Apps\\.Default\\";
     size_t k = 0;
     for (; pre[k]; k++) key[k] = (WCHAR)pre[k];
@@ -1939,13 +1945,17 @@ bool read_alias(const WCHAR *alias, tt::TryBuf &out)
     const char *post = "\\.Current";
     for (size_t i = 0; post[i]; i++) key[k++] = (WCHAR)post[i];
     key[k] = 0;
-    DWORD size = sizeof val;
-    if (api<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW")(
-            (HANDLE)(LONG_PTR)(LONG)0x80000001 /* HKEY_CURRENT_USER */, key, nullptr, 0x2 | 0x4 | 0x10000000 /* RRF_RT_REG_SZ | EXPAND_SZ | NOEXPAND */,
-            nullptr, val, &size) || !val[0])
-        return false;
-    if (!api<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "ExpandEnvironmentStringsW")(val, exp, 1024)) return false;
-    return read_file(exp, out);
+    WCHAR *buf = (WCHAR *)malloc(2048 * sizeof(WCHAR));
+    if (!buf) return false;
+    WCHAR *val = buf, *exp = buf + 1024;
+    DWORD size = 1024 * sizeof(WCHAR);
+    bool ok = !api<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW")(
+                  (HANDLE)(LONG_PTR)(LONG)0x80000001 /* HKEY_CURRENT_USER */, key, nullptr, 0x2 | 0x4 | 0x10000000 /* RRF_RT_REG_SZ | EXPAND_SZ | NOEXPAND */,
+                  nullptr, val, &size) && val[0] &&
+              api<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "ExpandEnvironmentStringsW")(val, exp, 1024) &&
+              read_file(exp, out);
+    free(buf);
+    return ok;
 }
 bool load_sound(const WCHAR *name, HMODULE mod, DWORD flags, tt::TryBuf &out)
 {

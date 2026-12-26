@@ -52,7 +52,9 @@
 #include "util/call_refs.h"
 #include "util/clock_sync.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/muldiv64.h"
@@ -67,13 +69,70 @@ namespace {
 thread_local Device *t_mixer_dev;   /* this thread's device if it is a mixer thread (application effects run on it) */
 inline void release_fx_ref(FxRef &r)
 {
-    if (r && !r->core) { tt::AppCall a; r.reset(); }
-    else r.reset();
+    if (!r) return;
+    if (!r->core) {
+        FxBox *b = r.b;
+        r.b = nullptr;
+        if (__atomic_sub_fetch(&b->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            tt::IUnknown *ip = b->inplace;
+            tt::IUnknown *ob = b->obj;
+            delete b;
+            tt_program_call prog;
+            tt::UnwindUndo ob_undo(ob, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            if (ip) tt::com_release_safe(ip);
+            ob_undo.end();
+            if (ob) tt::com_release_safe(ob);
+        }
+        return;
+    }
+    r.reset();
+}
+template <class T> struct SelfPin {
+    T *self;
+    tt::UnwindUndo undo;
+    static void rel(void *p) { if (p) static_cast<T *>(p)->Release(); }
+    __attribute__((always_inline)) explicit SelfPin(T *p) : self(p), undo(nullptr, rel) { self->AddRef(); undo.held(self); }
+    __attribute__((always_inline)) ~SelfPin() { undo.back(); undo.end(); self->Release(); }
+    SelfPin(const SelfPin &) = delete;
+    SelfPin &operator=(const SelfPin &) = delete;
+};
+struct BufferPin {
+    Buffer *b;
+    tt::UnwindUndo undo;
+    static void rel(void *p) { if (p) static_cast<Buffer *>(p)->iface_down(); }
+    __attribute__((always_inline)) explicit BufferPin(Buffer *p) : b(p), undo(nullptr, rel) { b->iface_up(); undo.held(b); }
+    __attribute__((always_inline)) ~BufferPin() { undo.back(); undo.end(); b->iface_down(); }
+    BufferPin(const BufferPin &) = delete;
+    BufferPin &operator=(const BufferPin &) = delete;
+};
+static void release_fx_vec_unwind(void *p)
+{
+    auto *v = static_cast<std::vector<FxSlot> *>(p);
+    if (!v) return;
+    if (tt_unwind_ending) { delete v; return; }
+    tt::UnwindUndo undo(v, release_fx_vec_unwind, true);
+    while (!v->empty()) {
+        FxRef box = std::move(v->back().box);
+        v->pop_back();
+        release_fx_ref(box);
+    }
+    undo.end();
+    delete v;
 }
 inline void release_fx_slots(std::vector<FxSlot> &v)
 {
-    for (FxSlot &s : v) release_fx_ref(s.box);
-    v.clear();
+    if (v.empty()) return;
+    auto *heap = new (std::nothrow) std::vector<FxSlot>();
+    if (heap) {
+        heap->swap(v);
+        release_fx_vec_unwind(heap);
+        return;
+    }
+    while (!v.empty()) {
+        FxRef box = std::move(v.back().box);
+        v.pop_back();
+        release_fx_ref(box);
+    }
 }
 }
 
@@ -797,6 +856,21 @@ void Device::run_app_fx(UINT32 frames)
         fx_jobs.push_back(j);
     }
     if (fx_jobs.empty()) return;
+    auto fx_unwind = [](void *p) {
+        Device *d = static_cast<Device *>(p);
+        if (!d) return;
+        std::vector<FxJob> local;
+        local.swap(d->fx_jobs);
+        for (FxJob &j : local) {
+            j.b->pins = 0;
+            __atomic_store_n(&j.b->fx_pending, (uint64_t)0, __ATOMIC_RELEASE);
+        }
+        if (__atomic_exchange_n(&d->fx_inflight, 0u, __ATOMIC_ACQ_REL) == 2u)
+            tt_futex_wake(&d->fx_inflight, INT32_MAX);
+        if (!tt_unwind_ending)
+            for (FxJob &j : local) j.b->iface_down();
+    };
+    tt::UnwindUndo inflight_undo(this, fx_unwind, /*at_end=*/true);
     __atomic_store_n(&fx_inflight, 1u, __ATOMIC_RELEASE);
     lock.unlock();
     {
@@ -805,6 +879,7 @@ void Device::run_app_fx(UINT32 frames)
             for (int k = 0; k < 2 && j.bytes[k]; k++)
                 for (FxSlot &s : j.b->fx) if (s.inplace()) app_dmo_process(s.inplace(), j.p[k], j.bytes[k]);
     }
+    inflight_undo.end();
     lock.lock();
     for (FxJob &j : fx_jobs) {
         if (j.gen == j.b->fx_gen) j.b->fx_count += j.frames;
@@ -1420,6 +1495,7 @@ HRESULT WINAPI TT_NOSP Buffer::Restore()
 
 HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
 {
+    BufferPin pin(this);
     if (primary) return DSERR_CONTROLUNAVAIL;
     if ((count && !desc) || (!count && (desc || results))) return DSERR_INVALIDPARAM;
     if (!(flags & DSBCAPS_CTRLFX)) return DSERR_CONTROLUNAVAIL;
@@ -1493,7 +1569,14 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
          * reason; the buffer is left without effects, its previous ones are gone too (Windows; bug: they stayed) */
         for (DWORD i = 0; i < count; i++) if (st->res_buf[i] == DSFXR_LOCSOFTWARE) st->res_buf[i] = DSFXR_PRESENT;
     }
-    if (results && count) memcpy(results, st->res_buf, res_bytes);
+    if (results && count && !tt_poke_copy(results, st->res_buf, res_bytes)) {
+        undo.end();
+        std::vector<FxSlot> local;
+        local.swap(st->slots);
+        delete st;
+        release_fx_slots(local);
+        return DSERR_INVALIDPARAM;
+    }
     undo.end();
     std::vector<FxSlot> slots;
     slots.swap(st->slots);
@@ -1699,12 +1782,13 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
     }
     HRESULT WINAPI Load(IStream_ds *stm) override
     {
-        if (!stm || !tt_probe_com_iface(stm, 4, true)) return E_POINTER;
+        if (!stm || !tt_probe_com_slots(stm, { 3 }, false)) return E_POINTER;
+        SelfPin<BufferConfig> pin(this);
         constexpr size_t MAX_CFG_BYTES = 16u * 1024u * 1024u;
         auto *loaded = new (std::nothrow) tt::TryBuf();
         if (!loaded) return E_OUTOFMEMORY;
         tt::UnwindUndo drop_loaded(loaded, [](void *p) { delete (tt::TryBuf *)p; }, true);
-        BYTE buf[4096];
+        BYTE buf[2048];
         HRESULT out_hr = S_OK;
         for (;;) {
             ULONG got = 0;
@@ -1730,7 +1814,8 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
     }
     HRESULT WINAPI Save(IStream_ds *stm, BOOL clear_dirty) override
     {
-        if (!stm || !tt_probe_com_iface(stm, 5, true)) return E_POINTER;
+        if (!stm || !tt_probe_com_slots(stm, { 4 }, false)) return E_POINTER;
+        SelfPin<BufferConfig> pin(this);
         auto *snap = new (std::nothrow) tt::TryBuf();
         if (!snap) return E_OUTOFMEMORY;
         {

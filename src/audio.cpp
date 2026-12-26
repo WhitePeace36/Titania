@@ -45,10 +45,12 @@ extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "com_server.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/random.h"
+#include "util/unwind_lock.h"
 #include "util/win_id.h"
 #include <initializer_list>
 #include <emmintrin.h>
@@ -281,7 +283,7 @@ struct {
     pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
     pthread_cond_t done_cond = PTHREAD_COND_INITIALIZER;
     Job *head, *tail;
-    bool started, busy, tid_set;
+    bool started, busy, tid_set, crashed;
     pthread_t tid;
     uint64_t seq;
     unsigned drain_waiters;
@@ -299,6 +301,9 @@ DWORD WINAPI notify_main(void *)
         {
             tt::PlainLock l(nq.lock);
             nq.busy = false;
+            nq.started = false;
+            nq.tid_set = false;
+            nq.crashed = true;
             if (nq.drain_waiters) pthread_cond_broadcast(&nq.done_cond);
         }
         delete static_cast<Job *>(p);
@@ -340,6 +345,7 @@ bool notify_start()
     pthread_mutex_lock(&nq.lock);
     bool start = !nq.started;
     nq.started = true;
+    nq.crashed = false;
     pthread_mutex_unlock(&nq.lock);
     if (!start) return true;
     HANDLE h = test_thread_fails() ? nullptr : api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, notify_main, nullptr, 0, nullptr);
@@ -361,12 +367,31 @@ template <class F> bool notify_post(F f)
 {
     Job *j = new (std::nothrow) FnJob<F>(f);
     if (!j) return false;
+    bool need_restart = false;
     pthread_mutex_lock(&nq.lock);
-    if (!nq.started) { pthread_mutex_unlock(&nq.lock); delete j; return false; }   /* nobody listens */
+    if (!nq.started) {
+        if (!nq.crashed || !tt_thread_has_teb()) {
+            pthread_mutex_unlock(&nq.lock);
+            delete j;
+            return false;   /* nobody listens, or TEB-less thread cannot restart */
+        }
+        nq.started = true;
+        nq.crashed = false;
+        need_restart = true;
+    }
     if (nq.tail) nq.tail->next = j; else nq.head = j;
     nq.tail = j;
     pthread_cond_signal(&nq.cond);
     pthread_mutex_unlock(&nq.lock);
+    if (need_restart) {
+        HANDLE h = test_thread_fails() ? nullptr : api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, notify_main, nullptr, 0, nullptr);
+        if (h) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+        else {
+            tt::ScopedLock l(nq.lock);
+            nq.started = false;
+            nq.crashed = true;
+        }
+    }
     return true;
 }
 
@@ -447,6 +472,31 @@ public:
     AudioComBox<T> *operator->() const { return b_; }
 };
 
+template <class T> struct SelfPin {
+    T *self;
+    tt::UnwindUndo undo;
+    static void rel(void *p) { if (p) static_cast<T *>(p)->Release(); }
+    __attribute__((always_inline)) explicit SelfPin(T *p) : self(p), undo(nullptr, rel) { self->AddRef(); undo.held(self); }
+    __attribute__((always_inline)) ~SelfPin() { undo.back(); undo.end(); self->Release(); }
+    SelfPin(const SelfPin &) = delete;
+    SelfPin &operator=(const SelfPin &) = delete;
+};
+
+template <class T> void drain_audio_boxes(void *p)
+{
+    auto *v = static_cast<std::vector<AudioComBox<T> *> *>(p);
+    if (!v) return;
+    if (tt_unwind_ending) { delete v; return; }
+    tt::UnwindUndo self(v, drain_audio_boxes<T>, true);
+    while (!v->empty()) {
+        AudioComBox<T> *b = v->back();
+        v->pop_back();
+        b->unpin();
+    }
+    self.end();
+    delete v;
+}
+
 struct Backend {
     pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;    /* device lists and callback lists */
@@ -522,6 +572,7 @@ void post_device_event(int kind, const std::string &id, DWORD state, int flow)
             return false;
         };
         WCHAR *w = id.empty() ? nullptr : tt_u2w(id.c_str(), -1);
+        tt::UnwindUndo w_undo(w, free, true);
         for (auto *c : cbs) {
             if (!still_registered(c)) continue;
             switch (kind) {
@@ -537,6 +588,7 @@ void post_device_event(int kind, const std::string &id, DWORD state, int flow)
             case 3: { tt::AppCall app; c->OnPropertyValueChanged(w, PKEY_AudioEngine_DeviceFormat); break; }
             }
         }
+        w_undo.end();
         free(w);
     });
 }
@@ -1440,12 +1492,18 @@ template <class F> void session_notify(Session *s, F f)
     }
     session_addref(s);
     if (!notify_post([s, f]() {
-        std::vector<AudioComRef<IAudioSessionEvents>> cbs;
+        tt::UnwindUndo s_undo(s, [](void *p) { session_release(static_cast<Session *>(p)); }, true);
+        auto *cbs = new (std::nothrow) std::vector<AudioComBox<IAudioSessionEvents> *>();
+        if (!cbs) { s_undo.end(); session_release(s); return; }
+        tt::UnwindUndo cbs_undo(cbs, drain_audio_boxes<IAudioSessionEvents>, true);
         pthread_mutex_lock(&sess_lock);
-        cbs.reserve(s->events.size());
-        for (auto *b : s->events) { b->pin(); cbs.emplace_back(b); }
+        cbs->reserve(s->events.size());
+        for (auto *b : s->events) { b->pin(); cbs->push_back(b); }
         pthread_mutex_unlock(&sess_lock);
-        for (auto &b : cbs) { tt::AppCall app; f(b->p); }
+        for (auto *b : *cbs) { tt::AppCall app; f(b->p); }
+        cbs_undo.end();
+        drain_audio_boxes<IAudioSessionEvents>(cbs);
+        s_undo.end();
         session_release(s);
     })) session_release(s);
 }
@@ -1763,10 +1821,13 @@ public:
     {
         if (!props) return E_POINTER;
         struct ACP { UINT32 cbSize; BOOL bIsOffload; int eCategory; int Options; };
-        const ACP *p = (const ACP *)props;
-        if (p->cbSize != 12 && p->cbSize != sizeof(ACP)) return E_INVALIDARG;
-        if (p->bIsOffload) return AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE;
-        int options = p->cbSize == sizeof(ACP) ? p->Options : 0;
+        UINT32 cb = 0;
+        if (!tt_peek_copy(&cb, props, sizeof(cb))) return E_POINTER;
+        if (cb != 12 && cb != sizeof(ACP)) return E_INVALIDARG;
+        ACP snap = {};
+        if (!tt_peek_copy(&snap, props, cb)) return E_POINTER;
+        if (snap.bIsOffload) return AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE;
+        int options = cb == sizeof(ACP) ? snap.Options : 0;
         ClientGuard l(lock_);
         options_ = options;   /* read by Initialize */
         return S_OK;
@@ -3537,11 +3598,12 @@ public:
     }
     HRESULT WINAPI RegisterAudioSessionNotification(IAudioSessionEvents *cb) override
     {
-        if (!cb) return E_POINTER;
+        if (!cb || !tt_probe_com_slots(cb, { 1, 2, 3, 4, 5, 6, 7, 8, 9 }, false)) return E_POINTER;
+        SelfPin<SessionControl> pin(this);
         if (!notify_start()) return E_OUTOFMEMORY;
-        cb->AddRef();
+        if (!tt::com_addref_safe(cb)) return E_POINTER;
         auto *box = new (std::nothrow) AudioComBox<IAudioSessionEvents>(cb);
-        if (!box) { cb->Release(); return E_OUTOFMEMORY; }
+        if (!box) { tt::com_release_safe(cb); return E_OUTOFMEMORY; }
         tt::ScopedLock l(sess_lock);
         s_->events.push_back(box);
         return S_OK;
@@ -3604,13 +3666,17 @@ public:
         if (!params) return E_POINTER;
         P pv = {};
         if (size != sizeof(P)) return E_INVALIDARG;
-        memcpy(&pv, params, sizeof(P));
+        if (!tt_peek_copy(&pv, params, sizeof(P))) return E_POINTER;
         if (pv.size != sizeof(P) || pv.version != 1 /* AMBISONICS_PARAM_VERSION_1 */) return E_INVALIDARG;
         if (pv.type != 0 /* FULL3D */ || pv.ordering != 0 /* ACN */ || pv.normalization > 1 /* SN3D, N3D */) return E_INVALIDARG;
         if (pv.order < 1 || pv.order > 3 || pv.channels != (pv.order + 1) * (pv.order + 1)) return E_INVALIDARG;
         UINT32 map[16];
+        if (pv.map) {
+            if (!tt_peek_copy(map, pv.map, (size_t)pv.channels * sizeof(UINT32))) return E_POINTER;
+        } else {
+            for (UINT32 i = 0; i < pv.channels; i++) map[i] = i;
+        }
         for (UINT32 i = 0; i < pv.channels; i++) {
-            map[i] = pv.map ? pv.map[i] : i;
             if (map[i] >= pv.channels) return E_INVALIDARG;
             for (UINT32 j = 0; j < i; j++) if (map[j] == map[i]) return E_INVALIDARG;   /* each ACN index once */
         }
@@ -3725,9 +3791,11 @@ void post_volume_event(Device *d, const GUID &ctx)
         if (!any) return;
     }
     notify_post([d, ctx]() {
-        std::vector<AudioComRef<IAudioEndpointVolumeCallback>> cbs;
+        auto *cbs = new (std::nothrow) std::vector<AudioComBox<IAudioEndpointVolumeCallback> *>();
+        if (!cbs) return;
+        tt::UnwindUndo cbs_undo(cbs, drain_audio_boxes<IAudioEndpointVolumeCallback>, true);
         pthread_mutex_lock(&be.lock);
-        for (auto &p : be.vol_cbs) if (p.first == d) { p.second->pin(); cbs.emplace_back(p.second); }
+        for (auto &p : be.vol_cbs) if (p.first == d) { p.second->pin(); cbs->push_back(p.second); }
         pthread_mutex_unlock(&be.lock);
         unsigned char buf[sizeof(AUDIO_VOLUME_NOTIFICATION_DATA) + 32 * sizeof(float)];
         auto *n = (AUDIO_VOLUME_NOTIFICATION_DATA *)buf;
@@ -3738,7 +3806,9 @@ void post_volume_event(Device *d, const GUID &ctx)
         n->fMasterVolume = scalar_of(vol_max(d->vol));
         for (unsigned c = 0; c < d->vol.channels; c++) n->afChannelVolumes[c] = scalar_of(d->vol.v[c]);
         pthread_mutex_unlock(&be.vlock);
-        for (auto &b : cbs) { tt::AppCall app; b->p->OnNotify(n); }
+        for (auto *b : *cbs) { tt::AppCall app; b->p->OnNotify(n); }
+        cbs_undo.end();
+        drain_audio_boxes<IAudioEndpointVolumeCallback>(cbs);
     });
 }
 
@@ -3875,11 +3945,12 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAudioEndpointVolume, &IID_IAudioEndpointVolumeEx }); }
     HRESULT WINAPI RegisterControlChangeNotify(IAudioEndpointVolumeCallback *cb) override
     {
-        if (!cb) return E_POINTER;
+        if (!cb || !tt_probe_com_slots(cb, { 1, 2, 3 }, false)) return E_POINTER;
+        SelfPin<EndpointVolume> pin(this);
         if (!notify_start()) return E_OUTOFMEMORY;
-        cb->AddRef();
+        if (!tt::com_addref_safe(cb)) return E_POINTER;
         auto *box = new (std::nothrow) AudioComBox<IAudioEndpointVolumeCallback>(cb);
-        if (!box) { cb->Release(); return E_OUTOFMEMORY; }
+        if (!box) { tt::com_release_safe(cb); return E_OUTOFMEMORY; }
         tt::ScopedLock l(be.lock);
         be.vol_cbs.emplace_back(d_, box);
         return S_OK;
@@ -4093,9 +4164,10 @@ public:
     }
     HRESULT WINAPI RegisterSessionNotification(IAudioSessionNotification *cb) override
     {
-        if (!cb) return E_POINTER;
+        if (!cb || !tt_probe_com_slots(cb, { 1, 2, 3 }, false)) return E_POINTER;
+        SelfPin<SessionManager> pin(this);
         if (!notify_start()) return E_OUTOFMEMORY;
-        cb->AddRef();
+        if (!tt::com_addref_safe(cb)) return E_POINTER;
         tt::ScopedLock sl(sess_lock);
         sess_cbs.emplace_back(d_, cb);
         return S_OK;
@@ -4103,6 +4175,7 @@ public:
     HRESULT WINAPI UnregisterSessionNotification(IAudioSessionNotification *cb) override
     {
         if (!cb) return E_POINTER;
+        SelfPin<SessionManager> pin(this);
         IAudioSessionNotification *found = nullptr;
         {
             tt::ScopedLock sl(sess_lock);
@@ -4110,7 +4183,7 @@ public:
                 if (sess_cbs[i].first == d_ && sess_cbs[i].second == cb) { found = cb; sess_cbs.erase(sess_cbs.begin() + i); break; }
         }
         if (!found) return E_INVALIDARG;
-        found->Release();
+        tt::com_release_safe(found);
         return S_OK;
     }
     /* ducking (communications streams lowering others) does not exist on the desktop servers */
@@ -4906,12 +4979,7 @@ public:
             return E_INVALIDARG;
         if (ap.MinDynamicObjectCount > ap.MaxDynamicObjectCount) return E_INVALIDARG;
         if (ap.MaxDynamicObjectCount > SPATIAL_MAX_DYNAMIC_OBJECTS) return AUDCLNT_E_UNSUPPORTED_FORMAT;
-        if (ap.NotifyObject) {
-            if (!tt_mem_readable(ap.NotifyObject, sizeof(void *))) return E_POINTER;
-            void *vt = nullptr;
-            memcpy(&vt, ap.NotifyObject, sizeof(vt));
-            if (!vt || !tt_mem_readable(vt, sizeof(void *) * 4)) return E_POINTER;
-        }
+        if (ap.NotifyObject && !tt_probe_com_slots(ap.NotifyObject, { 1, 2, 3 }, false)) return E_POINTER;
         Device *target_dev = d_;
         AudioClient *ac;
         {
@@ -4964,8 +5032,13 @@ public:
             stream_undo.end();
             stream->set_notify(ap.NotifyObject);
         }
-        hr = stream->QueryInterface(target_iid, out);
+        void *res = nullptr;
+        hr = stream->QueryInterface(target_iid, &res);
         stream->Release();
+        if (hr == S_OK && !tt_poke(out, res)) {
+            static_cast<tt::IUnknown *>(res)->Release();
+            return E_POINTER;
+        }
         return hr;
     }
     HRESULT WINAPI IsOffloadCapable(int, BOOL *capable) override
@@ -5001,13 +5074,22 @@ class EndpointTopology final : public tt::Com<EndpointTopology, IDeviceTopology>
         HRESULT WINAPI GetDataFlow(int *flow) override { if (!flow) return E_POINTER; *flow = t_->flow(); return S_OK; }
         HRESULT WINAPI ConnectTo(IConnector *to) override
         {
-            if (!to) return E_POINTER;
+            if (!to || !tt_probe_com_slots(to, { 0 }, false)) return E_POINTER;
+            SelfPin<EndpointTopology> pin(t_);
             IConnector *c = nullptr;
+            HRESULT qhr;
+            { tt::AppCall app; qhr = to->QueryInterface(IID_IConnector, (void **)&c); }
+            if (qhr != S_OK || !c) return E_NOINTERFACE;
+            tt::UnwindUndo c_undo(c, [](void *p) { tt::com_release_safe(static_cast<IConnector *>(p)); });
+            if (!tt_probe_com_slots(c, { 4 }, false)) {
+                c_undo.end();
+                tt::com_release_safe(c);
+                return E_POINTER;
+            }
             int flow = -1;
-            tt::AppCall app;
-            if (to->QueryInterface(IID_IConnector, (void **)&c) != S_OK || !c) return E_NOINTERFACE;
-            c->GetDataFlow(&flow);
-            c->Release();
+            { tt::AppCall app; c->GetDataFlow(&flow); }
+            c_undo.end();
+            tt::com_release_safe(c);
             return flow == t_->flow() ? E_INVALIDARG : (HRESULT)0x80070224 /* ERROR_DEVICE_ALREADY_ATTACHED */;
         }
         HRESULT WINAPI Disconnect() override { return (HRESULT)0x80071779; /* ERROR_FILE_READ_ONLY: a permanent connection */ }
@@ -5096,14 +5178,16 @@ public:
     HRESULT WINAPI GetDeviceId(LPWSTR *id) override { return id ? dup(d_->id, id) : E_POINTER; }
     HRESULT WINAPI GetSignalPath(IPart *from, IPart *to, BOOL, tt::IUnknown **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (!from || !to) return E_POINTER;
-        tt::AppCall app;
+        if (!from || !to || !tt_probe_com_slots(from, { 0 }, false) || !tt_probe_com_slots(to, { 0 }, false))
+            return E_POINTER;
         for (IPart *p : { from, to }) {
             IPart *q = nullptr;
-            if (p->QueryInterface(IID_IPart, (void **)&q) != S_OK || !q) return E_NOINTERFACE;
-            q->Release();
+            HRESULT qhr;
+            { tt::AppCall app; qhr = p->QueryInterface(IID_IPart, (void **)&q); }
+            if (qhr != S_OK || !q) return E_NOINTERFACE;
+            tt::com_release_safe(q);
         }
         return E_NOTFOUND;   /* one part: nothing links it to another */
     }
@@ -5131,10 +5215,13 @@ class MMDevice final : public tt::Com<MMDevice, IMMDevice> {
         ULONG WINAPI Release() override { return dev_->Release(); }
         HRESULT WINAPI Activate(const GUID &iid, IMMDevice *dev, PROPVARIANT *params, void **out) override
         {
-            if (!out) return E_POINTER;
+            if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
             *out = nullptr;
-            if (!dev) return E_POINTER;
-            return dev->Activate(iid, 0x17 /* CLSCTX_ALL */, params, out);
+            const GUID *piid = tt_refiid_ptr(iid);
+            if (!piid || !dev || !tt_probe_com_slots(dev, { 3 }, false)) return E_POINTER;
+            GUID g = *piid;
+            tt::AppCall app;
+            return dev->Activate(g, 0x17 /* CLSCTX_ALL */, params, out);
         }
     } activator_{ this };
 public:
@@ -5414,10 +5501,7 @@ public:
     }
     HRESULT WINAPI RegisterEndpointNotificationCallback(IMMNotificationClient *cb) override
     {
-        if (!cb || !tt_mem_readable(cb, sizeof(void *))) return E_POINTER;
-        void *vt = nullptr;
-        memcpy(&vt, cb, sizeof(vt));
-        if (!vt || !tt_mem_readable(vt, sizeof(void *) * 8)) return E_POINTER;
+        if (!cb || !tt_probe_com_slots(cb, { 3, 4, 5, 6, 7 }, false)) return E_POINTER;
         if (!notify_start()) return E_OUTOFMEMORY;
         /* Windows/MSDN: IMMDeviceEnumerator does NOT AddRef/Release IMMNotificationClient. */
         tt::ScopedLock lk(be.lock);

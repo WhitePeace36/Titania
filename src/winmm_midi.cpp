@@ -1706,7 +1706,9 @@ static WINAPI MMRESULT tt_midiOutLongMsg(HANDLE h, MIDIHDR_ *hdr, UINT size)
     } else {
         copy.reset();
     }
-    hdr->dwFlags = (hdr->dwFlags & ~MHDR_INQUEUE) | (r ? 0 : MHDR_DONE);
+    uint32_t f = 0;
+    if (tt_peek_u32(&hdr->dwFlags, &f))
+        tt_poke<true>(&hdr->dwFlags, (DWORD)((f & ~MHDR_INQUEUE) | (r ? 0 : MHDR_DONE)));
     if (r) return r;
     fire_cb(cb, MOM_DONE, (DWORD_PTR)hdr);
     return MMSYSERR_NOERROR;

@@ -15276,3 +15276,12 @@ src/ws2_32_afd.cpp                   ^test_h16f_net_1440\b
 src/ws2_32_ws1.cpp                   ^test_h16f_net_1440\b
 src/file_map.cpp                     ^test_h16f_net_1440\b
 tests/test_h16f_net_1440.c           ^test_h16f_net_1440\b
+src/audio.cpp                        ^test_h16c_aud_1440\b
+src/mmdevapi.cpp                     ^test_h16c_aud_1440\b
+src/xaudio2_fx.cpp                   ^test_h16c_aud_1440\b
+src/xaudio2_voice.cpp                ^test_h16c_aud_1440\b
+src/dsound.cpp                       ^test_h16c_aud_1440\b
+src/winmm_wave.cpp                   ^test_h16c_aud_1440\b
+src/winmm_mci.cpp                    ^test_h16c_aud_1440\b
+src/winmm_midi.cpp                   ^test_h16c_aud_1440\b
+tests/test_h16c_aud_1440.c           ^test_h16c_aud_1440\b
