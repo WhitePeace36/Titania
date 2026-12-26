@@ -14141,3 +14141,17 @@ src/ws2_32_afd.cpp                   ^test_h14f_ws2_1440\b
 src/ws2_32_sock.cpp                  ^test_h14f_ws2_1440\b
 src/ws2_32_dns.cpp                   ^test_h14f_ws2_1440\b
 tests/test_h14f_ws2_1440.c           ^test_h14f_ws2_1440\b
+# test_h14k_uspgdip_1440: Hunt-14 P5B usp10, gdiplus, dwrite (H14K-3/4/13..18/31..33/60)
+src/usp10.cpp                        ^test_h14k_uspgdip_1440\b
+src/gdiplus.cpp                      ^test_h14k_uspgdip_1440\b
+src/gdiplus_brush.cpp                ^test_h14k_uspgdip_1440\b
+src/gdiplus_draw.cpp                 ^test_h14k_uspgdip_1440\b
+src/gdiplus_metafile.cpp             ^test_h14k_uspgdip_1440\b
+src/gdiplus_path.cpp                 ^test_h14k_uspgdip_1440\b
+src/gdiplus_text.cpp                 ^test_h14k_uspgdip_1440\b
+src/dwrite.cpp                       ^test_h14k_uspgdip_1440\b
+src/dwrite_layout.cpp                ^test_h14k_uspgdip_1440\b
+src/dwrite_analysis.cpp              ^test_h14k_uspgdip_1440\b
+src/dwrite_fallback.cpp              ^test_h14k_uspgdip_1440\b
+src/dwrite_text.cpp                  ^test_h14k_uspgdip_1440\b
+tests/test_h14k_uspgdip_1440.c       ^test_h14k_uspgdip_1440\b

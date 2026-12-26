@@ -7,6 +7,7 @@
  * Status codes follow Windows as Wine's tests record them (brush.c, pen.c, matrix.c, graphics.c, image.c).
  */
 #include "gdiplus_draw.h"
+#include "util/read_once.h"
 #include <new>
 
 using namespace gp;
@@ -663,9 +664,16 @@ static WINAPI GpStatus tt_GdipResetImageAttributes(GpImageAttributes *a, INT typ
 /* ColorPalette { UINT Flags, Count; ARGB Entries[] } through the type's adjustments */
 static WINAPI GpStatus tt_GdipGetImageAttributesAdjustedPalette(GpImageAttributes *a, UINT *pal, INT type)
 {
-    if (!a || !pal || !pal[1] || !adj_type_ok(type) || type == 0) return InvalidParameter;
+    if (!a || !pal || !adj_type_ok(type) || type == 0 || !tt_mem_readable(pal, 8)) return InvalidParameter;
+    UINT cnt = 0;
+    tt_read_once(cnt, pal + 1);
+    if (!cnt || cnt > (1u << 20) || !tt_mem_writable(pal + 2, 4 * (size_t)cnt)) return InvalidParameter;
     const GpAdjust &d = a->get(type);
-    for (UINT i = 0; i < pal[1]; i++) pal[2 + i] = gp_adjust_color(d, pal[2 + i]);
+    for (UINT i = 0; i < cnt; i++) {
+        UINT v = 0;
+        tt_read_once(v, pal + 2 + i);
+        pal[2 + i] = gp_adjust_color(d, v);
+    }
     return Ok;
 }
 

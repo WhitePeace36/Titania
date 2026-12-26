@@ -14,6 +14,7 @@
 #include "util/guest_probe.h"
 #include "util/read_once.h"
 #include "util/rwlock.h"
+#include "util/unwind_undo.h"
 #include <limits.h>
 #include <math.h>
 #include <unordered_map>
@@ -653,15 +654,19 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromScan0(INT w, INT h, INT stride, Pi
     return Ok;
 }
 
+static WINAPI GpStatus tt_GdipDisposeImage(GpImage *img);
+
 static WINAPI GpStatus tt_GdipLoadImageFromStream(IStream_ *s, GpImage **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!s || !out) return InvalidParameter;
+    if (!s || !out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     GpBitmap *b = nullptr;
     GpStatus st = load_stream(s, &b);
     if (st == Ok) {
+        tt::UnwindUndo b_undo(b, [](void *p) { tt_GdipDisposeImage((GpImage *)p); });
         { tt::AppCall app; s->AddRef(); }
         b->src_stream = s;
+        b_undo.end();
     } else if (((GpStatus (WINAPI *)(IStream_ *, GpBitmap **))gp_api("gdiplus", "GdipCreateMetafileFromStream"))(s, &b) == Ok) {
         st = Ok;   /* EMF/WMF */
     }
@@ -671,12 +676,14 @@ static WINAPI GpStatus tt_GdipLoadImageFromStream(IStream_ *s, GpImage **out)
 static WINAPI GpStatus tt_GdipCreateBitmapFromStream(IStream_ *s, GpBitmap **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!s || !out) return InvalidParameter;
+    if (!s || !out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     GpBitmap *b = nullptr;
     GpStatus st = load_stream(s, &b);
     if (st == Ok) {
+        tt::UnwindUndo b_undo(b, [](void *p) { tt_GdipDisposeImage((GpImage *)p); });
         { tt::AppCall app; s->AddRef(); }
         b->src_stream = s;
+        b_undo.end();
     }
     *out = st == Ok ? b : nullptr;
     return st;
@@ -874,11 +881,14 @@ static WINAPI GpStatus tt_GdipGetImagePalette(GpImage *img, UINT *pal, INT size)
 }
 static WINAPI GpStatus tt_GdipSetImagePalette(GpImage *img, const UINT *pal)
 {
-    if (!gp_obj_valid(img, GP_KIND_IMAGE) || !pal || !tt_mem_readable(pal, 8) || pal[1] > 256 ||
-        !tt_mem_readable(pal, 8 + 4 * (size_t)pal[1])) return InvalidParameter;
+    if (!gp_obj_valid(img, GP_KIND_IMAGE) || !pal || !tt_mem_readable(pal, 8)) return InvalidParameter;
+    UINT flags = 0, cnt = 0;
+    tt_read_once(flags, pal);
+    tt_read_once(cnt, pal + 1);
+    if (cnt > 256 || (cnt && !tt_mem_readable(pal + 2, 4 * (size_t)cnt))) return InvalidParameter;
     GpBitmap *b = (GpBitmap *)img;
-    b->pal.assign(pal + 2, pal + 2 + pal[1]);
-    b->palflags = pal[0];
+    b->pal.assign(pal + 2, pal + 2 + cnt);
+    b->palflags = flags;
     b->dirty();
     return Ok;
 }

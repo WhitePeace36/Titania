@@ -12,6 +12,7 @@
  */
 #include "gdiplus_draw.h"
 #include "istream.h"
+#include "util/code_ptr.h"
 #include "util/endian.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
@@ -618,7 +619,8 @@ void ser_rgn_node(Buf &b, const RTree &t)
         if (n->kind == RN_RECT) { b.u32(0x10000000u); b.f32(n->rc.X); b.f32(n->rc.Y); b.f32(n->rc.Width); b.f32(n->rc.Height); continue; }
         if (n->kind == RN_PATH) { Buf pb; ser_path(pb, n->path); b.u32(0x10000001u); b.u32((uint32_t)pb.v.size()); b.bytes(pb.v.data(), pb.v.size()); continue; }
         if (n->kind == RN_COMBINE) {
-            uint32_t op = (uint32_t)n->op;   /* CombineModeIntersect=1..Complement=5 */
+            uint32_t op = (uint32_t)(!n->swapped ? n->op : n->op == CombineModeExclude ? CombineModeComplement :
+                                     n->op == CombineModeComplement ? CombineModeExclude : n->op);
             b.u32(op);
             if (n->swapped) { stk.push_back(n->a.get()); stk.push_back(n->b.get()); }
             else { stk.push_back(n->b.get()); stk.push_back(n->a.get()); }
@@ -2185,7 +2187,7 @@ static GpStatus enumerate(GpGraphics *g, GpImage *img, const GpPointF *dst, INT 
     if (!gp_obj_valid(g, GP_KIND_GRAPHICS) || !gp_obj_valid(img, GP_KIND_IMAGE) || !dst || count != 3 || !src) return InvalidParameter;
     if (!m || !m->emf) return InvalidParameter;
     if (m->enumerating) return ObjectBusy;
-    if (!cb) return InvalidParameter;
+    if (!cb || !tt_code_callable((const void *)cb)) return InvalidParameter;
     if (play_depth >= 16) return GenericError;
     int saved_depth = 0;
     tt::UnwindUndo depth_undo(

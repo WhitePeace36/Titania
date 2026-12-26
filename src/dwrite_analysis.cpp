@@ -759,19 +759,31 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetJustifiedGlyphs(IDWriteFontFace *face, FL
     const DWRITE_GLYPH_OFFSET_ *justified_offsets, const DWRITE_SHAPING_GLYPH_PROPERTIES_ *props, UINT32 *actual_count,
     UINT16 *out_clusters, UINT16 *out_glyphs, FLOAT *out_advances, DWRITE_GLYPH_OFFSET_ *out_offsets)
 {
-    if (!actual_count) return E_INVALIDARG;
+    if (!actual_count || !tt_mem_writable(actual_count, sizeof(*actual_count))) return E_INVALIDARG;
     *actual_count = 0;
     const ScriptInfo *si = script_info(sa.script);
-    if (!si || (len && (!clusters || !out_clusters))) return E_INVALIDARG;
-    if (glyph_count && (!glyphs || !advances || !justified_advances || !justified_offsets || !props || !out_glyphs || !out_advances || !out_offsets))
+    if (!si) return E_INVALIDARG;
+    if (len > DWRITE_MAX_TEXT) return E_OUTOFMEMORY;
+    if (len && (!clusters || !out_clusters ||
+        !tt_mem_readable(clusters, (size_t)len * sizeof(UINT16)) ||
+        !tt_mem_writable(out_clusters, (size_t)len * sizeof(UINT16))))
         return E_INVALIDARG;
     if (glyph_count > 0xFFFF) return E_INVALIDARG;   /* the cluster map holds 16-bit glyph positions */
-    std::vector<UINT16> map;   /* the program's font face, called below, may change its own: each entry is read once */
+    if (glyph_count && (!glyphs || !advances || !justified_advances || !justified_offsets || !props ||
+        !out_glyphs || !out_advances || !out_offsets ||
+        !tt_mem_readable(glyphs, (size_t)glyph_count * sizeof(UINT16)) ||
+        !tt_mem_readable(advances, (size_t)glyph_count * sizeof(FLOAT)) ||
+        !tt_mem_readable(justified_advances, (size_t)glyph_count * sizeof(FLOAT)) ||
+        !tt_mem_readable(justified_offsets, (size_t)glyph_count * sizeof(DWRITE_GLYPH_OFFSET_)) ||
+        !tt_mem_readable(props, (size_t)glyph_count * sizeof(DWRITE_SHAPING_GLYPH_PROPERTIES_))))
+        return E_INVALIDARG;
+    tt::guest_array<UINT16, 256> map(len);   /* the program's font face, called below, may change its own: each entry is read once */
+    if (len && !map.p) return E_OUTOFMEMORY;
     for (UINT32 i = 0; i < len; i++) {
         UINT16 c;
         tt_read_once(c, clusters + i);
-        if (c >= glyph_count || (i && c < map[i - 1])) return E_INVALIDARG;
-        map.push_back(c);
+        if (c >= glyph_count || (i && c < map.p[i - 1])) return E_INVALIDARG;
+        map.p[i] = c;
     }
     /* kashidas for the stretched joins of connected scripts, when the font has one */
     UINT16 kashida = 0;
@@ -801,6 +813,11 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetJustifiedGlyphs(IDWriteFontFace *face, FL
     }
     *actual_count = total;
     if (total > max_glyphs) return E_NOT_SUFFICIENT_BUFFER_;
+    if (total && (!out_glyphs || !out_advances || !out_offsets ||
+        !tt_mem_writable(out_glyphs, (size_t)total * sizeof(UINT16)) ||
+        !tt_mem_writable(out_advances, (size_t)total * sizeof(FLOAT)) ||
+        !tt_mem_writable(out_offsets, (size_t)total * sizeof(DWRITE_GLYPH_OFFSET_))))
+        return E_INVALIDARG;
     /* back to front: the outputs may be the inputs */
     for (UINT32 g = glyph_count, o = total; g-- > 0;) {
         for (UINT32 k = 0; k < insert[g]; k++) { --o; out_glyphs[o] = kashida; out_advances[o] = (FLOAT)width; out_offsets[o] = {}; }
@@ -811,8 +828,8 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetJustifiedGlyphs(IDWriteFontFace *face, FL
     }
     UINT32 shift = 0, g = 0;
     for (UINT32 i = 0; i < len; i++) {
-        for (; g < map[i]; g++) shift += insert[g];
-        out_clusters[i] = (UINT16)(map[i] + shift);
+        for (; g < map.p[i]; g++) shift += insert[g];
+        out_clusters[i] = (UINT16)(map.p[i] + shift);
     }
     return S_OK;
 }

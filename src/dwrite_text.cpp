@@ -30,6 +30,7 @@
 #include "util/guest_array.h"
 #include "util/guest_probe.h"
 #include "util/read_once.h"
+#include "util/unwind_undo.h"
 #include FT_TRUETYPE_TABLES_H
 #include <dlfcn.h>
 #include <math.h>
@@ -436,10 +437,14 @@ HRESULT simple_shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out)
         void *p = NULL; HRESULT qhr;
         { tt::CallOut app; qhr = face->QueryInterface(IID_IDWriteFontFace1, &p); }
         if (qhr == S_OK && p) {
+            tt::UnwindUndo p_undo(p, [](void *q) {
+                if (tt_probe_com_iface(q, 3, true)) { tt::CallOut app; static_cast<tt::IUnknown *>(q)->Release(); }
+            });
             if (tt_probe_com_iface(p, 30, true)) {
                 auto *f1 = static_cast<IDWriteFontFace1 *>(p);
                 { tt::CallOut app; f1->GetVerticalGlyphVariants((UINT32)out.glyphs.size(), out.glyphs.data(), out.glyphs.data()); }
             }
+            p_undo.end();
             if (tt_probe_com_iface(p, 3, true)) { tt::CallOut app; static_cast<tt::IUnknown *>(p)->Release(); }
         }
     }
@@ -767,8 +772,12 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
                 if (s && !tt_probe_com_iface(s, 3, true)) return E_INVALIDARG;
                 UINT32 j = i + 1;
                 while (j < end && j - i < n && t[j] >= u'0' && t[j] <= u'9') j++;
-                if (s && subst_zero(s, r.script)) { tt::CallOut app; hr = sink->SetNumberSubstitution(pos + i, j - i, s); }
-                if (s) { tt::CallOut app; s->Release(); }
+                if (s) {
+                    tt::UnwindUndo s_undo(s, [](void *q) { tt::CallOut app; static_cast<IDWriteNumberSubstitution *>(q)->Release(); });
+                    if (subst_zero(s, r.script)) { tt::CallOut app; hr = sink->SetNumberSubstitution(pos + i, j - i, s); }
+                    s_undo.end();
+                    { tt::CallOut app; s->Release(); }
+                }
                 if (FAILED(hr)) return hr;
                 i = j;
             }
@@ -1086,7 +1095,9 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
 HRESULT dwrite_create_text_analyzer(void **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = static_cast<IDWriteTextAnalyzer *>(new TextAnalyzer());
+    auto *ta = new (std::nothrow) TextAnalyzer();
+    if (!ta) return E_OUTOFMEMORY;
+    *out = static_cast<IDWriteTextAnalyzer *>(ta);
     return S_OK;
 }
 
@@ -1106,7 +1117,8 @@ HRESULT dwrite_create_number_substitution(int method, const WCHAR *locale, BOOL 
         if (ivln && !ivln((const WCHAR *)loc.c_str())) return E_INVALIDARG;
     }
     std::string tag = loc.empty() ? std::string() : utf8((const WCHAR *)loc.c_str());
-    auto *s = new NumberSubst();
+    auto *s = new (std::nothrow) NumberSubst();
+    if (!s) return E_OUTOFMEMORY;
     s->method = method; s->locale = tag; s->ignore = ignore;
     s->publish();
     *out = static_cast<IDWriteNumberSubstitution *>(s);
@@ -1116,6 +1128,8 @@ HRESULT dwrite_create_number_substitution(int method, const WCHAR *locale, BOOL 
 HRESULT dwrite_create_typography(void **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = static_cast<IDWriteTypography *>(new Typography());
+    auto *ty = new (std::nothrow) Typography();
+    if (!ty) return E_OUTOFMEMORY;
+    *out = static_cast<IDWriteTypography *>(ty);
     return S_OK;
 }

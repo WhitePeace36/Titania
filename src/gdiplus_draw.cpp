@@ -13,6 +13,7 @@
 #include "gdiplus_draw.h"
 #include "util/east_asian_fonts.h"
 #include "util/endian.h"
+#include "util/guest_array.h"
 #include <new>
 
 using namespace gp;
@@ -2959,13 +2960,18 @@ bool layout_text(HDC dc, const WCHAR *s, INT n, REAL lx, REAL ly, REAL lw, REAL 
 
 static WINAPI GpStatus tt_GdipDrawString(GpGraphics *g, const WCHAR *s, INT n, const GpFont *font, const GpRectF *rect, const GpStringFormat *fmt, const GpBrush *brush)
 {
-    if (!g || !s || !font || !rect || !brush) return InvalidParameter;
+    if (!g || !s || !font || !rect || !brush || !tt_mem_readable(rect, sizeof(*rect)) || !rect_finite(rect)) return InvalidParameter;
+    if (n == -1) {
+        size_t slen = 0;
+        if (!tt_safe_wcsnlen(s, 1 << 20, &slen)) return InvalidParameter;
+        n = (INT)slen;
+    }
+    if (n < 0 || n > (1 << 20)) return InvalidParameter;
+    if (n && !tt_mem_readable(s, (size_t)n * sizeof(WCHAR))) return InvalidParameter;
     GP_LOCK(g);
     if (!gp_obj_valid(font, GP_KIND_FONT) || !gp_obj_valid(brush, GP_KIND_BRUSH) ||
-        (fmt && !gp_obj_valid(fmt, GP_KIND_STRFMT)) || !tt_mem_readable(rect, sizeof(*rect)) || !rect_finite(rect))
+        (fmt && !gp_obj_valid(fmt, GP_KIND_STRFMT)))
         return InvalidParameter;
-    if (n == -1) { n = 0; while (s[n]) n++; }
-    if (n < 0) return InvalidParameter;
     if (!n) return Ok;
     bool noclip = fmt && (fmt->flags & 0x4000);
     if (!noclip && ((rect->Width < 0 && rect->Height != 0) || (rect->Height < 0 && rect->Width > 0))) return Ok;
@@ -3132,10 +3138,17 @@ static WINAPI GpStatus tt_GdipDrawDriverString(GpGraphics *g, const WORD *text, 
 static WINAPI GpStatus tt_GdipMeasureString(GpGraphics *g, const WCHAR *s, INT n, const GpFont *font, const GpRectF *rect, const GpStringFormat *fmt,
                                             GpRectF *bounds, INT *fitted, INT *lines)
 {
-    if (!g || !s || !font || !rect || !bounds || !rect_finite(rect)) return InvalidParameter;
+    if (!g || !s || !font || !rect || !bounds || !tt_mem_readable(rect, sizeof(*rect)) || !rect_finite(rect)) return InvalidParameter;
+    if (!tt_mem_writable(bounds, sizeof(*bounds)) || (fitted && !tt_mem_writable(fitted, sizeof(*fitted))) ||
+        (lines && !tt_mem_writable(lines, sizeof(*lines)))) return InvalidParameter;
+    if (n == -1) {
+        size_t slen = 0;
+        if (!tt_safe_wcsnlen(s, 1 << 20, &slen)) return InvalidParameter;
+        n = (INT)slen;
+    }
+    if (n < 0 || n > (1 << 20)) return InvalidParameter;
+    if (n && !tt_mem_readable(s, (size_t)n * sizeof(WCHAR))) return InvalidParameter;
     GP_LOCK(g);
-    if (n == -1) { n = 0; while (s[n]) n++; }
-    if (n < 0) return InvalidParameter;
     GpMatrix dm = device_matrix(g);
     REAL scale, em = font_px(g, font, &scale);
     REAL sy = hypotf(dm.m[2], dm.m[3]);
@@ -3159,11 +3172,12 @@ static WINAPI GpStatus tt_GdipMeasureString(GpGraphics *g, const WCHAR *s, INT n
         if (nowrap && lw > 0 && f.GetTextExtentExPointW) {
             REAL pad = fmt && fmt->typographic ? 0 : em / 6;
             REAL inner = lw - 2 * pad;
-            std::vector<int> adv((size_t)n);
+            tt::guest_array<int, 256> adv((size_t)n);
+            if (!adv.p) { f.SelectObject(dc, oldf); if (hf) f.DeleteObject(hf); f.DeleteDC(dc); return OutOfMemory; }
             SIZE_ sz = {}; int gf = 0;
-            f.GetTextExtentExPointW(dc, s, n, 0, &gf, adv.data(), &sz);
+            f.GetTextExtentExPointW(dc, s, n, 0, &gf, adv.p, &sz);
             INT k = 0;
-            while (k < n && (REAL)adv[k] <= inner + 0.005f * sy) k++;
+            while (k < n && (REAL)adv.p[k] <= inner + 0.005f * sy) k++;
             fit_n = std::max(k, 1);
             if (inner <= 0) fit_n = 1;
         }

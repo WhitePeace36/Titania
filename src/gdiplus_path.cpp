@@ -1240,8 +1240,8 @@ static WINAPI GpStatus tt_GdipPathIterEnumerate(GpPathIterator *it, INT *res, Gp
  * WarpModePerspective (0): a projective map; WarpModeBilinear (1): bilinear interpolation. */
 static WINAPI GpStatus tt_GdipWarpPath(GpPath *p, GpMatrix *m, const GpPointF *pts, INT n, REAL x, REAL y, REAL w, REAL h, INT mode, REAL flatness)
 {
-    if (!gp_obj_valid(p, GP_KIND_PATH) || (m && !gp_obj_valid(m, GP_KIND_MATRIX)) || !pts || n < 1 || n > 4) return InvalidParameter;
-    if (!tt_mem_readable(pts, (size_t)(n == 4 ? 4 : 3) * sizeof(*pts))) return InvalidParameter;
+    if (!gp_obj_valid(p, GP_KIND_PATH) || (m && !gp_obj_valid(m, GP_KIND_MATRIX)) || !pts || (n != 3 && n != 4)) return InvalidParameter;
+    if (!tt_mem_readable(pts, (size_t)n * sizeof(*pts))) return InvalidParameter;
     if (mode != 0 && mode != 1) return InvalidParameter;
     if (p->pts.empty()) return Ok;
     tt_fp_mask fp_guard;

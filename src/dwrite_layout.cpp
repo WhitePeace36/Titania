@@ -208,7 +208,7 @@ template <class I> struct FormatImpl : I {
         }
         *t = tv;
         IDWriteInlineObject *raw = s.get();
-        if (raw) raw->AddRef();
+        addref(raw);
         *sign = raw;
         return S_OK;
     }
@@ -255,7 +255,7 @@ template <class I> struct FormatImpl : I {
             fc = fd.coll ? fd.coll : ref(dwrite_system_collection());
         }
         IDWriteFontCollection *raw = fc.get();
-        if (raw) raw->AddRef();
+        addref(raw);
         *c = raw;
         return S_OK;
     }
@@ -680,17 +680,17 @@ struct Laid : LaidData {
 class LaidRef {
     Laid *p_;
 public:
-    LaidRef() : p_(new Laid()) {}
+    LaidRef() : p_(new (std::nothrow) Laid()) {}
     explicit LaidRef(Laid *p) : p_(p) {}
-    LaidRef(const LaidRef &o) : p_(o.p_) { p_->refs.fetch_add(1, std::memory_order_relaxed); }
+    LaidRef(const LaidRef &o) : p_(o.p_) { if (p_) p_->refs.fetch_add(1, std::memory_order_relaxed); }
     LaidRef &operator=(const LaidRef &) = delete;
     ~LaidRef() { drop(p_); }
-    static void drop(Laid *p) { if (p->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete p; }
+    static void drop(Laid *p) { if (p && p->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete p; }
     Laid *operator->() const { return p_; }
     Laid *get() const { return p_; }
     Laid **place() { return &p_; }
     void reset(Laid *p) { Laid *o = p_; p_ = p; drop(o); }
-    bool shared() const { return p_->refs.load(std::memory_order_acquire) > 1; }
+    bool shared() const { return p_ && p_->refs.load(std::memory_order_acquire) > 1; }
 };
 
 /* a layout is also an IDWriteTextFormat3 (a second vtable: FormatImpl's methods implement both) */
@@ -758,15 +758,18 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     static __attribute__((noinline, cold)) void WINAPI let_go(TextLayout *t) { t->Release(); }   /* (WINAPI: see analyze_changed) */
     /* before the first call of the program in the middle of the work on L: from now on L stays as it is for this call, and nested
      * ones that analyse do so in another one (LayoutLock::busy) */
-    void enter()
+    bool enter()
     {
-        if (mu.busy == mu.depth) return;
-        AddRef();
+        if (mu.busy == mu.depth) return true;
         if (mu.busy) {
-            L->refs.fetch_add(1, std::memory_order_relaxed);
-            mu.outer = new LayoutLock::Outer{ mu.outer, L.get(), L.place(), &dirty, mu.busy, mu.depth };
+            auto *o = new (std::nothrow) LayoutLock::Outer{ mu.outer, L.get(), L.place(), &dirty, mu.busy, mu.depth };
+            if (!o) return false;
+            if (L.get()) L->refs.fetch_add(1, std::memory_order_relaxed);
+            mu.outer = o;
         }
+        AddRef();
         mu.busy = mu.depth;
+        return true;
     }
     /* its end. The last Release of an object that only a nested call's analysis holds waits for the end of the first call */
     __attribute__((noinline, cold)) void WINAPI leave()
@@ -1002,8 +1005,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         if (p.kern) feats.push_back({ 0x6e72656b /* 'kern' */, 1 });   /* first: the range's typography may turn it off again */
         if (p.typo)
         {
-            UINT32 n;
+            UINT32 n = 0;
             { tt::CallOut app; n = p.typo->GetFontFeatureCount(); }
+            if (n > 4096) n = 4096;
             for (UINT32 i = 0; i < n; i++) {
                 DWRITE_FONT_FEATURE_ f = {}; HRESULT fhr;
                 { tt::CallOut app; fhr = p.typo->GetFontFeature(i, &f); }
@@ -1059,9 +1063,13 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             L->runs.insert(L->runs.begin() + (long)ri + 1, std::move(tail));
         }
     }
-    void relayout_lines(FLOAT w, FLOAT h)
+    HRESULT relayout_lines(FLOAT w, FLOAT h)
     {
-        if (L.shared()) L.reset(new Laid(static_cast<const LaidData &>(*L.get())));   /* being drawn: lay out a copy */
+        if (L.shared()) {
+            Laid *nl = new (std::nothrow) Laid(static_cast<const LaidData &>(*L.get()));   /* being drawn: lay out a copy */
+            if (!nl) return E_OUTOFMEMORY;
+            L.reset(nl);
+        }
         L->tm.layoutWidth = w; L->tm.layoutHeight = h;
         L->sign = fd.sign;
         L->sign_m = L->sign && fd.trim.granularity ? object_metrics(L->sign.get()) : DWRITE_INLINE_OBJECT_METRICS_{};   /* it may change the box */
@@ -1069,6 +1077,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         for (Cluster &c : L->cl) c.width = c.natural;   /* tabs and justification change widths in place */
         break_lines();
         place_lines();
+        return S_OK;
     }
     /* text and formatting changes redo everything; the box, alignment, wrapping, trimming and line
      * spacing only the lines (runs and clusters are kept) */
@@ -1086,7 +1095,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     /* WINAPI: else the callers save XMM6 to 15, also when nothing has changed */
     __attribute__((noinline)) HRESULT WINAPI analyze_changed()
     {
-        enter();
+        if (!enter()) return E_OUTOFMEMORY;
         const bool all = dirty || lost;
         const FLOAT w = maxw, h = maxh;   /* the metrics give the box as it is now, whatever the lines are made for (q1440.effect.GetMetrics.AddRef.SetMaxWidth_60) */
         std::vector<Span> now;
@@ -1099,7 +1108,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         }
         HRESULT hr = S_OK;
         if (all) hr = analyze_all(now, w, h);
-        else relayout_lines(w, h);
+        else hr = relayout_lines(w, h);
         lost = dirty != AT_WORK;
         dirty = hr != S_OK; relayout = false;
         return hr;
@@ -1121,7 +1130,11 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     }
     HRESULT analyze_all(std::vector<Span> &now, FLOAT w, FLOAT h)
     {
-        if (L.shared()) L.reset(new Laid());   /* being drawn: analyse into a new one */
+        if (L.shared()) {
+            Laid *nl = new (std::nothrow) Laid();   /* being drawn: analyse into a new one */
+            if (!nl) return E_OUTOFMEMORY;
+            L.reset(nl);
+        }
         L->reading = fd.reading; L->flow = fd.flow;
         AppPtr<IDWriteFontFallback> own_fallback = fd.fallback;   /* the program's code it calls may take it from the format */
         L->runs.clear(); L->cl.clear(); L->lines.clear(); L->max_level = 0;
@@ -1132,7 +1145,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         a.text = &text; a.para_dir = rtl_para() ? 1 : 0; a.locale = &fd.locale;
         a.script.assign(n, { 0, 0 }); a.level.assign(n, rtl_para() ? 1 : 0); a.breaks.assign(n, {});
         IDWriteTextAnalyzer *an = NULL;
-        dwrite_create_text_analyzer((void **)&an);
+        if (FAILED(dwrite_create_text_analyzer((void **)&an)) || !an) return E_OUTOFMEMORY;
         tt::ComPtr<IDWriteTextAnalyzer> an_ref(an);
         if (n) {
             an->AnalyzeScript(&a, 0, n, &sink);
@@ -1982,7 +1995,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 if (run.inline_obj || g1 <= g0 || (run.sa.shapes & 1)) continue;   /* no visual: Draw gives none either (inferred for Windows) */
                 DWRITE_FONT_METRICS_ fm; HRESULT ghr;
                 gm.assign(g1 - g0, {});
-                enter();
+                if (!enter()) return;
                 { tt::CallOut app; run.face->GetMetrics(&fm); }
                 { tt::CallOut app; ghr = run.face->GetDesignGlyphMetrics(run.glyphs.data() + g0, g1 - g0, gm.data(), FALSE); }
                 if (ghr) { all = false; continue; }
@@ -2019,7 +2032,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         /* an object's box and what it says to stick out of that (Win11 26100 ignores its HRESULT: layout.c:1199) */
         auto add_object = [&](IDWriteInlineObject *o, FLOAT x, FLOAT baseline) {
             DWRITE_INLINE_OBJECT_METRICS_ om = {}; DWRITE_OVERHANG_METRICS_ oo = {};
-            enter();
+            if (!enter()) return;
             HRESULT ohr;
             { tt::CallOut app; ohr = o->GetMetrics(&om); }
             if (FAILED(ohr)) om = {};
@@ -2334,7 +2347,7 @@ HRESULT dwrite_create_text_layout(const WCHAR *s, UINT32 len, void *format, FLOA
     *out = NULL;
     if (!format || !s || !(w >= 0) || !(h >= 0)) return E_INVALIDARG;
     auto *l = new (std::nothrow) TextLayout();
-    if (!l) return E_OUTOFMEMORY;
+    if (!l || !l->L.get()) { if (l) l->Release(); return E_OUTOFMEMORY; }
     if (HRESULT hr = read_format((IDWriteTextFormat *)format, l->fd)) { l->Release(); return hr; }
     if (len && !dwrite_copy_text(l->text, s, len)) { l->Release(); return E_OUTOFMEMORY; }
     l->maxw = w; l->maxh = h; l->mode = mode; l->ppd = ppd > 0 ? ppd : 1;

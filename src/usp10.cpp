@@ -24,6 +24,8 @@
 #include "titania.h"
 #include "com.h"
 #include "ui.h"
+#include "util/guest_array.h"
+#include "util/read_once.h"
 #include <dlfcn.h>
 #include <math.h>
 #include <limits.h>
@@ -1060,7 +1062,8 @@ HRESULT gdi_glyph_lookup(HDC hdc, usp_cache *c, uint32_t ch, WORD *out)
 
 usp_cache *create_cache(HDC hdc, const LOGFONT_RAW &lf, const TEXTMETRICW_ &tm)
 {
-    usp_cache *c = new usp_cache();
+    usp_cache *c = new (std::nothrow) usp_cache();
+    if (!c) return nullptr;
     c->lf = lf; c->tm = tm;
     c->ppem = tm.tmHeight - tm.tmInternalLeading;
     static const ULONG want[] = { TAG('c','m','a','p'), TAG('h','e','a','d'), TAG('h','h','e','a'), TAG('h','m','t','x'), TAG('m','a','x','p'),
@@ -1268,7 +1271,10 @@ HRESULT emit(usp_cache *c, const SCRIPT_ANALYSIS_ *psa, const WCHAR *chars, int 
 }
 
 namespace {
-struct range_features { int start, end; const OPENTYPE_FEATURE_RECORD_ *rec; int n; };
+constexpr int USP_MAX_CHARS = 1 << 20;
+constexpr int USP_MAX_RANGES = 65536;
+constexpr int USP_MAX_FEATURES = 65536;
+struct range_features { int start, end; std::vector<OPENTYPE_FEATURE_RECORD_> recs; };
 
 /* the run's characters as they are shaped: digit substitution, mirroring (fallback shaper only) */
 void prepare_chars(const SCRIPT_ANALYSIS_ *psa, const WCHAR *in, int n, std::vector<WCHAR> &out)
@@ -1408,8 +1414,8 @@ void shape_hb(usp_cache *c, const SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULONG
         feats.push_back({ HB_TAG('r','c','l','t'), 0, 0, (unsigned)-1 });
     }
     for (const range_features &r : ranges)
-        for (int i = 0; i < r.n; i++)
-            feats.push_back({ hbtag(r.rec[i].tagFeature), (uint32_t)r.rec[i].lParameter, (unsigned)r.start, (unsigned)r.end });
+        for (const OPENTYPE_FEATURE_RECORD_ &rec : r.recs)
+            feats.push_back({ hbtag(rec.tagFeature), (uint32_t)rec.lParameter, (unsigned)r.start, (unsigned)r.end });
     hb.shape(c->font, b, feats.data(), (unsigned)feats.size());
     unsigned cnt = 0, pcnt = 0;
     hb_glyph_info_t *info = hb.buffer_get_glyph_infos(b, &cnt);
@@ -1441,135 +1447,179 @@ void shape_hb(usp_cache *c, const SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULONG
 }
 #endif
 
-/* the common part of ScriptShape and ScriptShapeOpenType */
-HRESULT shape(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULONG lang_tag, const std::vector<range_features> &ranges,
-              const WCHAR *chars, int n, int max, WORD *out, WORD *logclust, SCRIPT_VISATTR_ *va, int *count)
-{
-    usp_cache *c;
-    HRESULT hr = get_cache(hdc, psc, &c);
-    if (hr != S_OK) return hr;
-    if (n > max) return E_OUTOFMEMORY;
-    psa->eScript = (WORD)sc_clamp(psa->eScript);
-    tt::ScopedLock l(c->lock);
-    if (!c->sfnt && !psa->fNoGlyphIndex && !gdi.GetGlyphIndicesW) psa->fNoGlyphIndex = 1;
-    std::vector<WCHAR> s;
-    prepare_chars(psa, chars, n, s);
-    std::vector<sglyph> gl;
-    if (psa->fNoGlyphIndex) {
-        for (int i = 0; i < n; i++) {
-            WCHAR ch = s[i];
-            if (psa->fRTL && !psa->s.fInhibitSymSwap) ch = (WCHAR)u_charMirror(ch);
-            gl.push_back({ ch, i, false, 0, 0, 0, 0 });
-        }
-    } else {
-        /* Latin, Greek, Cyrillic, CJK...: no kerning (HarfBuzz) and the same ligatures without HarfBuzz */
-        bool plain = !sc_complex(psa->eScript);
-#ifdef USP_HB
-        if (c->font) shape_hb(c, psa, script_tag, lang_tag, s.data(), n, ranges, plain, gl);
-        else
-#endif
-        {
-            if ((hr = shape_simple(hdc, c, psa, s.data(), n, gl)) != S_OK) return hr;
-            if (plain && c->sfnt && !psa->s.fInhibitLigate) gsub_ligate(c, script_tag ? script_tag : scripts[psa->eScript].tag, gl);
-        }
-        /* a complex script the font has no glyphs for: the caller falls back to another font */
-        if (sc_complex(psa->eScript) && psa->eScript != SC_CONTROL && psa->eScript != SC_SURROGATES) {
-            bool any = false, real = false;
-            for (auto &g : gl) {
-                uint32_t ch = s[std::min(std::max(g.cluster, 0), n - 1)];
-                if (zero_width_char(ch) || ch == 0x20) continue;
-                real = true;
-                if (g.gid) { any = true; break; }
-            }
-            if (real && !any) return USP_E_SCRIPT_NOT_IN_FONT;
-        }
-    }
-    if ((int)gl.size() > max) return E_OUTOFMEMORY;
-    hr = emit(c, psa, s.data(), n, gl, max, out, logclust, va, count);
-    if (hr != S_OK) return hr;
-    /* remember the GPOS adjustments for ScriptPlace on these glyphs */
-    bool pos = false;
-    for (auto &g : gl) if (g.dadv || g.du || g.dv) { pos = true; break; }
-    if (pos && !psa->fNoGlyphIndex) {
-        if (c->runs.size() >= 4096 || c->runs_glyphs >= (1u << 20)) { c->runs_old.swap(c->runs); c->runs.clear(); c->runs_glyphs = 0; }
-        uint64_t key = run_key(out, *count, psa->fRTL);
-        c->runs_old.erase(key);
-        place_run &r = c->runs[key];
-        c->runs_glyphs += (size_t)*count;
-        r.glyphs.assign(out, out + *count);
-        r.dadv.resize(gl.size()); r.du.resize(gl.size()); r.dv.resize(gl.size());
-        for (size_t k = 0; k < gl.size(); k++) { r.dadv[k] = gl[k].dadv; r.du[k] = gl[k].du; r.dv[k] = gl[k].dv; }
-        r.rtl = psa->fRTL;
-    } else if (!psa->fNoGlyphIndex && (!c->runs.empty() || !c->runs_old.empty())) {
-        /* the same glyphs shaped again without adjustments (other features): no stale ones */
-        uint64_t key = run_key(out, *count, psa->fRTL);
-        c->runs.erase(key); c->runs_old.erase(key);
-    }
-    return S_OK;
-}
-
-HRESULT place(HDC hdc, void **psc, const WORD *glyphs, int n, const SCRIPT_VISATTR_ *va, size_t va_stride, SCRIPT_ANALYSIS_ *psa,
-              int *adv, GOFFSET_ *off, ABC_ *abc_out)
-{
-    usp_cache *c;
-    HRESULT hr = get_cache(hdc, psc, &c);
-    if (hr != S_OK) return hr;
-    tt::ScopedLock l(c->lock);
-    std::vector<ABC_> abc((size_t)n);
-    if (psa->fNoGlyphIndex) {
-        for (int i = 0; i < n; i++) if ((hr = char_abc(hdc, c, glyphs[i], &abc[i])) != S_OK) return hr;
-    } else if (n && (hr = glyph_abcs(hdc, c, glyphs, n, abc.data())) != S_OK) return hr;
-    const place_run *run = nullptr;
-    if (n && !psa->fNoGlyphIndex) {
-        uint64_t key = run_key(glyphs, n, psa->fRTL);
-        for (auto *m : { &c->runs, &c->runs_old }) {
-            auto it = m->find(key);
-            if (it != m->end() && (int)it->second.glyphs.size() == n && !memcmp(it->second.glyphs.data(), glyphs, (size_t)n * sizeof(WORD))) { run = &it->second; break; }
-        }
-    }
-    double scale = c->upem ? (double)c->ppem / c->upem : 0;
-    ABC_ total = {};
-    for (int i = 0; i < n; i++) {
-        const SCRIPT_VISATTR_ *v = (const SCRIPT_VISATTR_ *)((const BYTE *)va + i * va_stride);
-        int a = abc[i].abcA + (int)abc[i].abcB + abc[i].abcC;
-        off[i].du = off[i].dv = 0;
-        if (run) {
-            a += (int)lround(run->dadv[i] * scale);
-            off[i].du = lround(run->du[i] * scale);
-            off[i].dv = lround(run->dv[i] * scale);
-        }
-        if (v->fZeroWidth) { a = 0; abc[i] = {}; }
-        adv[i] = a;
-        if (abc_out) { total.abcA += abc[i].abcA; total.abcB += abc[i].abcB; total.abcC += abc[i].abcC; }
-    }
-    if (abc_out) *abc_out = total;
-    return S_OK;
-}
-}
-
-static bool usp_buf_r(const void *p, int n, size_t elem)
+bool usp_buf_r(const void *p, int n, size_t elem)
 {
     if (n == 0) return true;
     if (!p || n < 0 || (size_t)n > SIZE_MAX / elem) return false;
     return tt_mem_readable(p, (size_t)n * elem);
 }
-static bool usp_buf_w(void *p, int n, size_t elem)
+bool usp_buf_w(void *p, int n, size_t elem)
 {
     if (n == 0) return true;
     if (!p || n < 0 || (size_t)n > SIZE_MAX / elem) return false;
     return tt_mem_writable(p, (size_t)n * elem);
 }
 
+/* the common part of ScriptShape and ScriptShapeOpenType (guest I/O stays off c->lock) */
+HRESULT shape(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULONG lang_tag, const std::vector<range_features> &ranges,
+              const WCHAR *chars_local, int n, int max, WORD *out, WORD *logclust, SCRIPT_VISATTR_ *va_guest,
+              std::vector<SCRIPT_VISATTR_> *va_local_out, int *count)
+{
+    usp_cache *c;
+    HRESULT hr = get_cache(hdc, psc, &c);
+    if (hr != S_OK) return hr;
+    if (n > max) return E_OUTOFMEMORY;
+    SCRIPT_ANALYSIS_ sa_local = {};
+    tt_read_once(sa_local, psa);
+    sa_local.eScript = (WORD)sc_clamp(sa_local.eScript);
+    std::vector<WORD> local_out, local_logclust;
+    std::vector<SCRIPT_VISATTR_> local_va;
+    int ng = 0;
+    {
+        tt::ScopedLock l(c->lock);
+        if (!c->sfnt && !sa_local.fNoGlyphIndex && !gdi.GetGlyphIndicesW) sa_local.fNoGlyphIndex = 1;
+        std::vector<WCHAR> s;
+        prepare_chars(&sa_local, chars_local, n, s);
+        std::vector<sglyph> gl;
+        if (sa_local.fNoGlyphIndex) {
+            for (int i = 0; i < n; i++) {
+                WCHAR ch = s[i];
+                if (sa_local.fRTL && !sa_local.s.fInhibitSymSwap) ch = (WCHAR)u_charMirror(ch);
+                gl.push_back({ ch, i, false, 0, 0, 0, 0 });
+            }
+        } else {
+            /* Latin, Greek, Cyrillic, CJK...: no kerning (HarfBuzz) and the same ligatures without HarfBuzz */
+            bool plain = !sc_complex(sa_local.eScript);
+#ifdef USP_HB
+            if (c->font) shape_hb(c, &sa_local, script_tag, lang_tag, s.data(), n, ranges, plain, gl);
+            else
+#endif
+            {
+                if ((hr = shape_simple(hdc, c, &sa_local, s.data(), n, gl)) != S_OK) { l.unlock(); *psa = sa_local; return hr; }
+                if (plain && c->sfnt && !sa_local.s.fInhibitLigate) gsub_ligate(c, script_tag ? script_tag : scripts[sa_local.eScript].tag, gl);
+            }
+            /* a complex script the font has no glyphs for: the caller falls back to another font */
+            if (sc_complex(sa_local.eScript) && sa_local.eScript != SC_CONTROL && sa_local.eScript != SC_SURROGATES) {
+                bool any = false, real = false;
+                for (auto &g : gl) {
+                    uint32_t ch = s[std::min(std::max(g.cluster, 0), n - 1)];
+                    if (zero_width_char(ch) || ch == 0x20) continue;
+                    real = true;
+                    if (g.gid) { any = true; break; }
+                }
+                if (real && !any) { l.unlock(); *psa = sa_local; return USP_E_SCRIPT_NOT_IN_FONT; }
+            }
+        }
+        if ((int)gl.size() > max || gl.size() > 65536) { l.unlock(); *psa = sa_local; return E_OUTOFMEMORY; }
+        local_out.resize(gl.size());
+        local_logclust.resize((size_t)n);
+        local_va.resize(gl.size());
+        hr = emit(c, &sa_local, s.data(), n, gl, max, local_out.data(), local_logclust.data(), local_va.data(), &ng);
+        if (hr != S_OK) { l.unlock(); *psa = sa_local; return hr; }
+        /* remember the GPOS adjustments for ScriptPlace on these glyphs */
+        bool pos = false;
+        for (auto &g : gl) if (g.dadv || g.du || g.dv) { pos = true; break; }
+        if (pos && !sa_local.fNoGlyphIndex) {
+            if (c->runs.size() >= 4096 || c->runs_glyphs >= (1u << 20)) { c->runs_old.swap(c->runs); c->runs.clear(); c->runs_glyphs = 0; }
+            uint64_t key = run_key(local_out.data(), ng, sa_local.fRTL);
+            c->runs_old.erase(key);
+            place_run &r = c->runs[key];
+            c->runs_glyphs += (size_t)ng;
+            r.glyphs.assign(local_out.data(), local_out.data() + ng);
+            r.dadv.resize(gl.size()); r.du.resize(gl.size()); r.dv.resize(gl.size());
+            for (size_t k = 0; k < gl.size(); k++) { r.dadv[k] = gl[k].dadv; r.du[k] = gl[k].du; r.dv[k] = gl[k].dv; }
+            r.rtl = sa_local.fRTL;
+        } else if (!sa_local.fNoGlyphIndex && (!c->runs.empty() || !c->runs_old.empty())) {
+            /* the same glyphs shaped again without adjustments (other features): no stale ones */
+            uint64_t key = run_key(local_out.data(), ng, sa_local.fRTL);
+            c->runs.erase(key); c->runs_old.erase(key);
+        }
+    }
+    *psa = sa_local;
+    if (!usp_buf_w(out, ng, sizeof(WORD)) || !usp_buf_w(logclust, n, sizeof(WORD)) ||
+        (va_guest && !usp_buf_w(va_guest, ng, sizeof(*va_guest))))
+        return E_INVALIDARG;
+    if (ng) memcpy(out, local_out.data(), (size_t)ng * sizeof(WORD));
+    if (n) memcpy(logclust, local_logclust.data(), (size_t)n * sizeof(WORD));
+    if (va_guest && ng) memcpy(va_guest, local_va.data(), (size_t)ng * sizeof(*va_guest));
+    if (va_local_out) *va_local_out = std::move(local_va);
+    *count = ng;
+    return S_OK;
+}
+
+HRESULT place(HDC hdc, void **psc, const WORD *glyphs, int n, const SCRIPT_VISATTR_ *va, size_t va_stride, SCRIPT_ANALYSIS_ *psa,
+              int *adv, GOFFSET_ *off, ABC_ *abc_out)
+{
+    if (n > USP_MAX_CHARS) return E_OUTOFMEMORY;
+    usp_cache *c;
+    HRESULT hr = get_cache(hdc, psc, &c);
+    if (hr != S_OK) return hr;
+    SCRIPT_ANALYSIS_ sa_local = {};
+    tt_read_once(sa_local, psa);
+    tt::guest_array<WORD, 64> gl_local((size_t)n);
+    tt::guest_array<uint8_t, 64> zw_local((size_t)n);
+    tt::guest_array<ABC_, 64> abc((size_t)n);
+    tt::guest_array<int, 64> adv_local((size_t)n);
+    tt::guest_array<GOFFSET_, 64> off_local((size_t)n);
+    if (n && (!gl_local.p || !zw_local.p || !abc.p || !adv_local.p || !off_local.p)) return E_OUTOFMEMORY;
+    if (n) {
+        memcpy(gl_local.p, glyphs, (size_t)n * sizeof(WORD));
+        for (int i = 0; i < n; i++) {
+            const SCRIPT_VISATTR_ *v = (const SCRIPT_VISATTR_ *)((const BYTE *)va + (size_t)i * va_stride);
+            zw_local.p[i] = v->fZeroWidth ? 1 : 0;
+        }
+    }
+    ABC_ total = {};
+    {
+        tt::ScopedLock l(c->lock);
+        if (sa_local.fNoGlyphIndex) {
+            for (int i = 0; i < n; i++) if ((hr = char_abc(hdc, c, gl_local.p[i], &abc.p[i])) != S_OK) return hr;
+        } else if (n && (hr = glyph_abcs(hdc, c, gl_local.p, n, abc.p)) != S_OK) return hr;
+        const place_run *run = nullptr;
+        if (n && !sa_local.fNoGlyphIndex) {
+            uint64_t key = run_key(gl_local.p, n, sa_local.fRTL);
+            for (auto *m : { &c->runs, &c->runs_old }) {
+                auto it = m->find(key);
+                if (it != m->end() && (int)it->second.glyphs.size() == n && !memcmp(it->second.glyphs.data(), gl_local.p, (size_t)n * sizeof(WORD))) { run = &it->second; break; }
+            }
+        }
+        double scale = c->upem ? (double)c->ppem / c->upem : 0;
+        for (int i = 0; i < n; i++) {
+            int a = abc.p[i].abcA + (int)abc.p[i].abcB + abc.p[i].abcC;
+            off_local.p[i].du = off_local.p[i].dv = 0;
+            if (run) {
+                a += (int)lround(run->dadv[i] * scale);
+                off_local.p[i].du = lround(run->du[i] * scale);
+                off_local.p[i].dv = lround(run->dv[i] * scale);
+            }
+            if (zw_local.p[i]) { a = 0; abc.p[i] = {}; }
+            adv_local.p[i] = a;
+            if (abc_out) { total.abcA += abc.p[i].abcA; total.abcB += abc.p[i].abcB; total.abcC += abc.p[i].abcC; }
+        }
+    }
+    if (n) {
+        memcpy(adv, adv_local.p, (size_t)n * sizeof(int));
+        memcpy(off, off_local.p, (size_t)n * sizeof(GOFFSET_));
+    }
+    if (abc_out) *abc_out = total;
+    return S_OK;
+}
+}
+
 static WINAPI HRESULT tt_ScriptShape(HDC hdc, void **psc, const WCHAR *chars, int n, int max, SCRIPT_ANALYSIS_ *psa, WORD *out, WORD *logclust,
                                      SCRIPT_VISATTR_ *va, int *count)
 {
     if (!psc || !psa || !chars || n <= 0 || max < 0 || !out || !va || !count) return E_INVALIDARG;
+    if (n > USP_MAX_CHARS) return E_OUTOFMEMORY;
     if (!tt_mem_writable(psc, sizeof(*psc)) || !tt_mem_writable(psa, sizeof(*psa)) || !tt_mem_writable(count, sizeof(*count))) return E_INVALIDARG;
     if (!usp_buf_r(chars, n, sizeof(WCHAR))) return E_INVALIDARG;
     if (!logclust) { usp_cache *c; HRESULT hr = get_cache(hdc, psc, &c); return hr != S_OK ? hr : E_FAIL_; }
     int min_out = std::min(max, n);
     if (!usp_buf_w(logclust, n, sizeof(WORD)) || !usp_buf_w(out, min_out, sizeof(WORD)) || !usp_buf_w(va, min_out, sizeof(*va))) return E_INVALIDARG;
-    return shape(hdc, psc, psa, 0, 0, {}, chars, n, max, out, logclust, va, count);
+    tt::guest_array<WCHAR, 256> in_chars((size_t)n);
+    if (!in_chars.p) return E_OUTOFMEMORY;
+    memcpy(in_chars.p, chars, (size_t)n * sizeof(WCHAR));
+    return shape(hdc, psc, psa, 0, 0, {}, in_chars.p, n, max, out, logclust, va, nullptr, count);
 }
 static WINAPI HRESULT tt_ScriptShapeOpenType(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG tag_script, ULONG tag_lang, int *range_chars,
                                              TEXTRANGE_PROPERTIES_ **range_props, int nranges, const WCHAR *chars, int n, int max, WORD *logclust,
@@ -1577,40 +1627,61 @@ static WINAPI HRESULT tt_ScriptShapeOpenType(HDC hdc, void **psc, SCRIPT_ANALYSI
 {
     if (!psc || !tt_mem_writable(psc, sizeof(*psc))) return E_INVALIDARG;
     if (!psa || !chars || n <= 0 || max < 0 || !out || !char_props || !glyph_props || !count || nranges < 0) { tt_set_last_error(0); return E_INVALIDARG; }
+    if (n > USP_MAX_CHARS || nranges > USP_MAX_RANGES) return E_OUTOFMEMORY;
     if (!tt_mem_writable(psa, sizeof(*psa)) || !tt_mem_writable(count, sizeof(*count)) || !usp_buf_r(chars, n, sizeof(WCHAR)) || !usp_buf_w(char_props, n, sizeof(*char_props))) { tt_set_last_error(0); return E_INVALIDARG; }
     if (!logclust) { usp_cache *c; HRESULT hr = get_cache(hdc, psc, &c); return hr != S_OK ? hr : E_FAIL_; }
     int min_out = std::min(max, n);
     if (!usp_buf_w(logclust, n, sizeof(WORD)) || !usp_buf_w(out, min_out, sizeof(WORD)) || !usp_buf_w(glyph_props, min_out, sizeof(*glyph_props))) { tt_set_last_error(0); return E_INVALIDARG; }
     if (nranges && (!usp_buf_r(range_chars, nranges, sizeof(int)) || !usp_buf_r(range_props, nranges, sizeof(*range_props)))) { tt_set_last_error(0); return E_INVALIDARG; }
     std::vector<range_features> ranges;
+    int total_feats = 0;
     for (int i = 0, at = 0; i < nranges; i++) {
-        int len = range_chars[i];
-        if (len < 0) return E_INVALIDARG;
-        if (range_props[i]) {
-            if (!tt_mem_readable(range_props[i], sizeof(*range_props[i]))) return E_INVALIDARG;
-            if (range_props[i]->cotfRecords > 0 && range_props[i]->potfRecords) {
-                if (!usp_buf_r(range_props[i]->potfRecords, range_props[i]->cotfRecords, sizeof(*range_props[i]->potfRecords))) return E_INVALIDARG;
-                ranges.push_back({ at, at + len, range_props[i]->potfRecords, range_props[i]->cotfRecords });
+        int len = 0;
+        tt_read_once(len, range_chars + i);
+        if (len < 0 || len > INT_MAX - at) return E_INVALIDARG;
+        TEXTRANGE_PROPERTIES_ *rp_ptr = nullptr;
+        tt_read_once(rp_ptr, range_props + i);
+        if (rp_ptr) {
+            if (!tt_mem_readable(rp_ptr, sizeof(*rp_ptr))) return E_INVALIDARG;
+            TEXTRANGE_PROPERTIES_ rp = {};
+            tt_read_once(rp, rp_ptr);
+            if (rp.cotfRecords > 0 && rp.potfRecords) {
+                if (rp.cotfRecords > USP_MAX_FEATURES - total_feats) return E_OUTOFMEMORY;
+                if (!usp_buf_r(rp.potfRecords, rp.cotfRecords, sizeof(*rp.potfRecords))) return E_INVALIDARG;
+                range_features rf;
+                rf.start = at;
+                rf.end = at + len;
+                rf.recs.assign(rp.potfRecords, rp.potfRecords + rp.cotfRecords);
+                total_feats += rp.cotfRecords;
+                ranges.push_back(std::move(rf));
             }
         }
         at += len;
     }
-    size_t va_cap = (size_t)std::min<uint64_t>((uint64_t)std::max(max, 0), (uint64_t)n * 16 + 256);
-    std::vector<SCRIPT_VISATTR_> va(va_cap + 1);
-    HRESULT hr = shape(hdc, psc, psa, tag_script, tag_lang, ranges, chars, n, (int)va_cap, out, logclust, va.data(), count);
+    tt::guest_array<WCHAR, 256> in_chars((size_t)n);
+    if (!in_chars.p) return E_OUTOFMEMORY;
+    memcpy(in_chars.p, chars, (size_t)n * sizeof(WCHAR));
+    std::vector<SCRIPT_VISATTR_> va;
+    int ng = 0;
+    HRESULT hr = shape(hdc, psc, psa, tag_script, tag_lang, ranges, in_chars.p, n, max, out, logclust, nullptr, &va, &ng);
     if (hr != S_OK) return hr;
-    for (int k = 0; k < *count; k++) { glyph_props[k].sva = va[k]; glyph_props[k].reserved = 0; }
+    if (!usp_buf_w(glyph_props, ng, sizeof(*glyph_props))) return E_INVALIDARG;
+    for (int k = 0; k < ng; k++) { glyph_props[k].sva = va[(size_t)k]; glyph_props[k].reserved = 0; }
     /* Windows marks the spaces of complex scripts (outside Arabic) as able to stand alone */
+    SCRIPT_ANALYSIS_ sa_cur = {};
+    tt_read_once(sa_cur, psa);
     for (int i = 0; i < n; i++) {
-        char_props[i].fCanGlyphAlone = chars[i] == 0x20 && sc_complex(psa->eScript) && psa->eScript != SC_ARABIC && psa->eScript != SC_CONTROL;
+        char_props[i].fCanGlyphAlone = in_chars.p[i] == 0x20 && sc_complex(sa_cur.eScript) && sa_cur.eScript != SC_ARABIC && sa_cur.eScript != SC_CONTROL;
         char_props[i].reserved = 0;
     }
+    *count = ng;
     return S_OK;
 }
 static WINAPI HRESULT tt_ScriptPlace(HDC hdc, void **psc, const WORD *glyphs, int n, const SCRIPT_VISATTR_ *va, SCRIPT_ANALYSIS_ *psa,
                                      int *adv, GOFFSET_ *off, ABC_ *abc)
 {
     if (!psc || !psa || !va || !adv || !off || n < 0 || (n && !glyphs)) return E_INVALIDARG;
+    if (n > USP_MAX_CHARS) return E_OUTOFMEMORY;
     if (!tt_mem_writable(psc, sizeof(*psc)) || !tt_mem_readable(psa, sizeof(*psa)) || !usp_buf_r(glyphs, n, sizeof(WORD)) ||
         !usp_buf_r(va, n, sizeof(*va)) || !usp_buf_w(adv, n, sizeof(int)) || !usp_buf_w(off, n, sizeof(*off)) ||
         (abc && !tt_mem_writable(abc, sizeof(*abc))))
@@ -1624,6 +1695,7 @@ static WINAPI HRESULT tt_ScriptPlaceOpenType(HDC hdc, void **psc, SCRIPT_ANALYSI
 {
     if (!psc || !tt_mem_writable(psc, sizeof(*psc))) return E_INVALIDARG;
     if (!psa || !glyph_props || !adv || !off || n < 0 || (n && !glyphs)) { tt_set_last_error(0); return E_INVALIDARG; }
+    if (n > USP_MAX_CHARS) return E_OUTOFMEMORY;
     if (!tt_mem_readable(psa, sizeof(*psa)) || !usp_buf_r(glyphs, n, sizeof(WORD)) || !usp_buf_r(glyph_props, n, sizeof(*glyph_props)) ||
         !usp_buf_w(adv, n, sizeof(int)) || !usp_buf_w(off, n, sizeof(*off)) || (abc && !tt_mem_writable(abc, sizeof(*abc)))) {
         tt_set_last_error(0);
@@ -1913,6 +1985,11 @@ static WINAPI HRESULT tt_ScriptApplyLogicalWidth(const int *dx, int nch, int ngl
                                                  const SCRIPT_ANALYSIS_ *psa, ABC_ *abc, int *justify)
 {
     if (!dx || !lc || !va || !adv || !psa || !justify || nch <= 0 || ngl <= 0) return E_INVALIDARG;
+    if (nch > USP_MAX_CHARS || ngl > USP_MAX_CHARS) return E_OUTOFMEMORY;
+    if (!tt_mem_readable(psa, sizeof(*psa)) || !usp_buf_r(dx, nch, sizeof(int)) || !usp_buf_r(lc, nch, sizeof(WORD)) ||
+        !usp_buf_r(va, ngl, sizeof(*va)) || !usp_buf_r(adv, ngl, sizeof(int)) || !usp_buf_w(justify, ngl, sizeof(int)) ||
+        (abc && !tt_mem_writable(abc, sizeof(*abc))))
+        return E_INVALIDARG;
     bool rtl = psa->fRTL && !psa->fLogicalOrder;
     for (int g = 0; g < ngl; g++) justify[g] = adv[g];
     std::vector<cluster> cl; int total;
@@ -1977,7 +2054,8 @@ break_its *thread_breaks()
 {
     if (!tls_breaks) {
         pthread_once(&breaks_once, breaks_key_init);
-        tls_breaks = new break_its();
+        tls_breaks = new (std::nothrow) break_its();
+        if (!tls_breaks) return nullptr;
         pthread_setspecific(breaks_key, tls_breaks);
     }
     return tls_breaks;
@@ -1996,12 +2074,12 @@ static WINAPI HRESULT tt_ScriptBreak(const WCHAR *chars, int n, const SCRIPT_ANA
     if (n < 0 || !chars || !psa || !la) return E_INVALIDARG;
     if (!n) return E_FAIL_;
     if (!tt_mem_readable(psa, sizeof(*psa)) || !usp_buf_r(chars, n, sizeof(WCHAR)) || !usp_buf_w(la, n, sizeof(*la))) return E_INVALIDARG;
-    thread_breaks();
+    break_its *tb = thread_breaks();
     const UChar *u = (const UChar *)chars;
     memset(la, 0, (size_t)n);
-    UBreakIterator *ci = break_it(UBRK_CHARACTER, &tls_breaks->ch, u, n);
-    UBreakIterator *wi = break_it(UBRK_WORD, &tls_breaks->word, u, n);
-    UBreakIterator *li = break_it(UBRK_LINE, &tls_breaks->line, u, n);
+    UBreakIterator *ci = tb ? break_it(UBRK_CHARACTER, &tb->ch, u, n) : nullptr;
+    UBreakIterator *wi = tb ? break_it(UBRK_WORD, &tb->word, u, n) : nullptr;
+    UBreakIterator *li = tb ? break_it(UBRK_LINE, &tb->line, u, n) : nullptr;
     for (int i = 0; i < n; i++) {
         WCHAR c = chars[i];
         la[i].fWhiteSpace = c == 0x20 || c == 0xA0 || c == 0x3000 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F;
@@ -2197,6 +2275,22 @@ static WINAPI HRESULT tt_ScriptStringAnalyse(HDC hdc, const void *str, int n, in
     size_t elem = (charset != -1) ? 1u : sizeof(WCHAR);
     size_t need = (flags & SSA_PASSWORD) ? elem : (size_t)n * elem;
     if (!tt_mem_readable(str, need)) return E_INVALIDARG;
+    if ((ctl && !tt_mem_readable(ctl, sizeof(*ctl))) || (st && !tt_mem_readable(st, sizeof(*st)))) return E_INVALIDARG;
+    SCRIPT_CONTROL_ ctl_copy = {};
+    SCRIPT_STATE_ st_copy = {};
+    if (ctl) tt_read_once(ctl_copy, ctl);
+    if (st) tt_read_once(st_copy, st);
+    std::vector<int> tab_stops;
+    if ((flags & SSA_TAB) && (flags & SSA_GLYPHS) && tabs) {
+        if (!tt_mem_readable(tabs, sizeof(*tabs))) return E_INVALIDARG;
+        SCRIPT_TABDEF_ tab_copy = {};
+        tt_read_once(tab_copy, tabs);
+        if (tab_copy.cTabStops > 0 && tab_copy.pTabStops) {
+            if (tab_copy.cTabStops > 65536) return E_OUTOFMEMORY;
+            if (!usp_buf_r(tab_copy.pTabStops, tab_copy.cTabStops, sizeof(int))) return E_INVALIDARG;
+            tab_stops.assign(tab_copy.pTabStops, tab_copy.pTabStops + tab_copy.cTabStops);
+        }
+    }
     if ((flags & SSA_GLYPHS) && !hdc) return E_PENDING_;
     ssa_data *d = new (std::nothrow) ssa_data();
     if (!d) { *pssa = nullptr; return E_OUTOFMEMORY; }
@@ -2207,7 +2301,7 @@ static WINAPI HRESULT tt_ScriptStringAnalyse(HDC hdc, const void *str, int n, in
         if (charset != -1) {
             const char *a = (const char *)str;
             WCHAR w[2] = {};
-            int len = n > 1 && tt_acp_lead((unsigned char)a[0]) ? 2 : 1;
+            int len = n > 1 && tt_acp_lead((unsigned char)a[0]) && tt_mem_readable(a, 2) ? 2 : 1;
             if (tt_acp_to_utf16(a, len, w, 2) > 0) pw = w[0];
         } else pw = *(const WCHAR *)str;
         d->text.assign((size_t)n, pw);
@@ -2218,6 +2312,7 @@ static WINAPI HRESULT tt_ScriptStringAnalyse(HDC hdc, const void *str, int n, in
     } else d->text.assign((const WCHAR *)str, (const WCHAR *)str + n);
     n = (int)d->text.size();
     if (!n) { delete d; return E_INVALIDARG; }
+    if (dx && (flags & SSA_GLYPHS) && !usp_buf_r(dx, n, sizeof(int))) { delete d; return E_INVALIDARG; }
     const WCHAR *s = d->text.data();
     /* items */
     SCRIPT_CONTROL_ c0 = {}; SCRIPT_STATE_ s0 = {};
@@ -2226,7 +2321,7 @@ static WINAPI HRESULT tt_ScriptStringAnalyse(HDC hdc, const void *str, int n, in
     int count = 0;
     HRESULT hr;
     for (;;) {
-        hr = itemize(s, n, (int)items.size(), ctl ? ctl : ((flags & SSA_RTL) ? &c0 : nullptr), st ? st : ((flags & SSA_RTL) ? &s0 : nullptr),
+        hr = itemize(s, n, (int)items.size(), ctl ? &ctl_copy : ((flags & SSA_RTL) ? &c0 : nullptr), st ? &st_copy : ((flags & SSA_RTL) ? &s0 : nullptr),
                      items.data(), nullptr, &count);
         if (hr != E_OUTOFMEMORY || items.size() > (size_t)n * 4 + 16) break;
         items.resize(items.size() * 2);
@@ -2272,9 +2367,9 @@ static WINAPI HRESULT tt_ScriptStringAnalyse(HDC hdc, const void *str, int n, in
                     }
                     while (prev_g < g) pos += it.adv[prev_g++];
                     int stop = 0;
-                    if (tabs && tabs->cTabStops > 0 && tabs->pTabStops) {
-                        for (int t = 0; t < tabs->cTabStops; t++) if (tabs->pTabStops[t] > pos) { stop = tabs->pTabStops[t]; break; }
-                        if (!stop) { int last = tabs->pTabStops[tabs->cTabStops - 1], step = tabs->cTabStops == 1 ? std::max(1, last) : def; stop = (pos / step + 1) * step; }
+                    if (!tab_stops.empty()) {
+                        for (int ts : tab_stops) if (ts > pos) { stop = ts; break; }
+                        if (!stop) { int last = tab_stops.back(), step = tab_stops.size() == 1 ? std::max(1, last) : def; stop = (pos / step + 1) * step; }
                     } else stop = (pos / def + 1) * def;
                     it.adv[g] = stop - pos;
                 }

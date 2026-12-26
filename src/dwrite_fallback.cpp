@@ -15,6 +15,8 @@
 #include "util/com_slots.h"
 #include "util/guest_probe.h"
 #include "util/read_once.h"
+#include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
 #define U_SHOW_CPLUSPLUS_API 0
 #define U_HIDE_OBSOLETE_UTF_OLD_H 1
@@ -38,12 +40,30 @@ bool locale_fits(const ws &mapping, const ws &text)
     return n <= text.size() && ieq(mapping.data(), text.data(), n) && (n == text.size() || text[n] == u'-');
 }
 
+struct CollPtr {
+    IDWriteFontCollection *p_ = nullptr;
+    CollPtr() = default;
+    explicit CollPtr(IDWriteFontCollection *p) : p_(p) {}   /* adopts the reference */
+    CollPtr(const CollPtr &) = delete;
+    CollPtr &operator=(const CollPtr &) = delete;
+    CollPtr(CollPtr &&o) noexcept : p_(o.p_) { o.p_ = nullptr; }
+    CollPtr &operator=(CollPtr &&o) noexcept { std::swap(p_, o.p_); return *this; }
+    ~CollPtr()
+    {
+        if (IDWriteFontCollection *p = p_) {
+            p_ = nullptr;
+            if (tt_probe_com_slots(p, { 2 }, false)) { tt::CallOut app; p->Release(); }
+        }
+    }
+    IDWriteFontCollection *get() const { return p_; }
+};
+
 struct Mapping {
     bool system = false;              /* the system fallback; the rest is unused then */
     std::unique_ptr<DWRITE_UNICODE_RANGE_[]> ranges;
     UINT32 range_count = 0;
     std::vector<ws> families;
-    tt::ComPtr<IDWriteFontCollection> coll;   /* null: the system collection */
+    CollPtr coll;                     /* null: the system collection */
     ws locale, base_family;           /* empty: any */
     FLOAT scale = 1;
     bool covers(UINT32 cp) const
@@ -341,8 +361,10 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
         size_t loc_len = 0, base_len = 0;
         if (locale && !tt_safe_cwcsnlen(locale, MAX_NAME_CHARS, &loc_len)) return E_INVALIDARG;
         if (base_family && !tt_safe_cwcsnlen(base_family, MAX_NAME_CHARS, &base_len)) return E_INVALIDARG;
-        auto added = std::make_shared<Mapping>();
-        Mapping &m = *added;
+        Mapping *raw = new (std::nothrow) Mapping();
+        if (!raw) return E_OUTOFMEMORY;
+        std::unique_ptr<Mapping> guard(raw);
+        Mapping &m = *raw;
         m.families.reserve(family_count);
         for (UINT32 i = 0; i < family_count; i++) {
             const WCHAR *fam = nullptr;
@@ -359,10 +381,13 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
         if (base_family) m.base_family.assign((const char16_t *)base_family, base_len);
         m.scale = scale;
         if (coll) {
-            if (!tt_probe_com_slots(coll, { 4, 5 })) return E_INVALIDARG;
-            { tt::AppCall app; coll->AddRef(); }
-            m.coll = tt::ComPtr<IDWriteFontCollection>(coll);
+            if (!tt_probe_com_slots(coll, { 2, 4, 5 })) return E_INVALIDARG;
+            tt::UnwindUndo raw_undo(raw, [](void *p) { delete (Mapping *)p; });
+            { tt::CallOut app; coll->AddRef(); }
+            raw_undo.end();
+            m.coll = CollPtr(coll);
         }
+        std::shared_ptr<const Mapping> added(guard.release());
         bool full = false;
         {
             tt::ScopedLock l(lock);
