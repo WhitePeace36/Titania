@@ -211,7 +211,7 @@ static WINAPI HMODULE tt_LoadLibraryW(LPCWSTR name)
         if (handled) return h;
     }
     char *s = tt_w2u(name, -1);
-    HMODULE h = u8_LoadLibrary(s, nullptr, 0, __builtin_return_address(0));
+    HMODULE h = u8_LoadLibrary(s, nullptr, 0, tt_ntb_caller(__builtin_return_address(0)));
     free(s);
     return h;
 }
@@ -616,7 +616,7 @@ static WINAPI HMODULE tt_LoadLibraryExW(LPCWSTR name, HANDLE f, DWORD flags)
         HMODULE h = ldr_load_dll_via_hook(name, f, flags, &handled);
         if (handled) return h;
     }
-    return tt_load_library_ex_w_internal(name, f, flags, __builtin_return_address(0));
+    return tt_load_library_ex_w_internal(name, f, flags, tt_ntb_caller(__builtin_return_address(0)));
 }
 /* LdrRegisterDllNotification: callbacks for DLLs loaded (after mapping and imports, before
  * DllMain) and unloaded (after DLL_PROCESS_DETACH, before the unmap), called with the loader lock
@@ -1428,7 +1428,7 @@ static TT_COLD_FN HMODULE gmh_w_slow_or_chained(LPCWSTR name, const void *ra)
     HMODULE h = gmh_w_via_hooked_ldr(name, &handled);
     if (!handled) h = name ? gmh_w_named(name) : peb_image_base();
     if (__builtin_expect(tt_syscall_record, 0))
-        trace_gmh("GetModuleHandleW", name ? tt::U8(name).c_str() : NULL, h, ra);
+        trace_gmh("GetModuleHandleW", name ? tt::U8(name).c_str() : NULL, h, tt_ntb_caller(ra));
     return h;
 }
 HMODULE tt_gmh_w_internal(LPCWSTR name) { return name ? gmh_w_named(name) : peb_image_base(); }
@@ -1443,6 +1443,7 @@ void tt_trace_builtin_probe(const char *api, const void *addr, const void *calle
  * the module for good */
 static WINAPI __attribute__((noinline)) BOOL module_handle_ex_slow(DWORD flags, const void *name, bool wide, HMODULE *out, const void *caller)
 {
+    caller = tt_ntb_caller(caller);
     if (!out || (flags & ~7u) || (flags & 3) == 3 || ((flags & 4) && !name)) {
         if (out && tt_mem_writable(out, sizeof *out)) *out = NULL;
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1506,6 +1507,7 @@ BOOL tt_gmh_ex_w_internal(DWORD flags, LPCWSTR name, HMODULE *out)
 }
 static TT_COLD_FN BOOL module_handle_ex_chained(DWORD flags, const void *name, bool wide, HMODULE *out, const void *caller)
 {
+    caller = tt_ntb_caller(caller);
     if (!out || (flags & ~7u) || (flags & 3) == 3 || ((flags & 4) && !name)) {
         if (out) (void)tt_poke(out, (HMODULE)NULL);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1585,7 +1587,7 @@ static TT_COLD_FN BOOL module_handle_ex_chained(DWORD flags, const void *name, b
                 tt::GuestScratch<PVOID> base;
                 if (!base) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                 *base.get() = nullptr;
-                ((PVOID (WINAPI *)(PVOID, PVOID *))fn)((PVOID)name, base.get());
+                (void)tt_hooked_nt(fn, (PVOID)name, base.get());
                 if (!*base.get()) {
                     tt_set_last_error(ERROR_MOD_NOT_FOUND);
                     return FALSE;
@@ -1675,7 +1677,7 @@ static WINAPI HMODULE tt_LoadLibraryA(LPCSTR name)
         HMODULE h = load_library_a_chained(name, nullptr, 0, false, &handled);
         if (handled) return h;
     }
-    return u8_LoadLibrary(tt::AU(name), nullptr, 0, __builtin_return_address(0));
+    return u8_LoadLibrary(tt::AU(name), nullptr, 0, tt_ntb_caller(__builtin_return_address(0)));
 }
 static WINAPI HMODULE tt_LoadLibraryExA(LPCSTR name, HANDLE f, DWORD flags)
 {
@@ -1685,7 +1687,7 @@ static WINAPI HMODULE tt_LoadLibraryExA(LPCSTR name, HANDLE f, DWORD flags)
         HMODULE h = load_library_a_chained(name, f, flags, true, &handled);
         if (handled) return h;
     }
-    return u8_LoadLibraryEx(tt::AU(name), f, flags, __builtin_return_address(0));
+    return u8_LoadLibraryEx(tt::AU(name), f, flags, tt_ntb_caller(__builtin_return_address(0)));
 }
 static WINAPI __attribute__((noinline)) HMODULE gmh_a_named(LPCSTR name) { return u8_GetModuleHandle(tt::AU(name)); }
 HMODULE tt_gmh_a_internal(LPCSTR name) { return name ? gmh_a_named(name) : peb_image_base(); }
@@ -1721,7 +1723,7 @@ static TT_COLD_FN HMODULE gmh_a_slow_or_chained(LPCSTR name, const void *ra)
     }
     if (!handled) h = name ? gmh_a_named(name) : peb_image_base();
     if (__builtin_expect(tt_syscall_record, 0))
-        trace_gmh("GetModuleHandleA", name ? (const char *)tt::AU(name) : NULL, h, ra);
+        trace_gmh("GetModuleHandleA", name ? (const char *)tt::AU(name) : NULL, h, tt_ntb_caller(ra));
     return h;
 }
 static WINAPI __attribute__((noinline, no_stack_protector)) HMODULE tt_GetModuleHandleA(LPCSTR name)
@@ -3538,11 +3540,87 @@ static WINAPI BOOL tt_FreeResource(HANDLE h)
 #else
 #define GPA_EXPORT { "GetProcAddress", (void *)tt_gpa_entry32 }   /* the wine-name test in front (seh_asm.S) */
 #endif
+#ifdef __x86_64__
+/* Gate TT_NT_BRIDGE for loader exports that may invoke guest code directly (kernelbase hooks, DllMain,
+ * TLS/DLL notifications) when their ntdll target is NOT hooked: only switch to tt_ntb_stack when pred()
+ * confirms the call will route through tt_hooked_nt (which switches %rsp back to the guest stack). */
+__asm__(".pushsection .text\n\t.globl tt_ldr_ntb_gate\n\t.hidden tt_ldr_ntb_gate\n\t"
+        ".type tt_ldr_ntb_gate, @function\ntt_ldr_ntb_gate:\n\t.cfi_startproc\n\t"
+        "subq $0x48, %rsp\n\t.cfi_adjust_cfa_offset 0x48\n\t"
+        "movq %rax, 0x20(%rsp)\n\tmovq %rcx, 0x28(%rsp)\n\tmovq %rdx, 0x30(%rsp)\n\t"
+        "movq %r8, 0x38(%rsp)\n\tmovq %r9, 0x40(%rsp)\n\t"
+        "call *%r10\n\tmovzbl %al, %r10d\n\t"
+        "movq 0x40(%rsp), %r9\n\tmovq 0x38(%rsp), %r8\n\tmovq 0x30(%rsp), %rdx\n\t"
+        "movq 0x28(%rsp), %rcx\n\tmovq 0x20(%rsp), %rax\n\t"
+        "addq $0x48, %rsp\n\t.cfi_adjust_cfa_offset -0x48\n\t"
+        "testl %r10d, %r10d\n\tjnz tt_ntb_bridge\n\tjmp *%rax\n\t"
+        ".cfi_endproc\n\t.size tt_ldr_ntb_gate, .-tt_ldr_ntb_gate\n\t.popsection");
+#define TT_NT_BRIDGE_IF(n, pred)                                                                                 \
+    extern "C" void *const tt_ntb_##n##_impl = (void *)tt_##n;                                                   \
+    extern "C" void *const tt_ntb_##n##_pred = (void *)pred;                                                     \
+    extern "C" void tt_ntb_##n(void);                                                                            \
+    __asm__(".pushsection .text\n\t.globl tt_ntb_" #n "\n\t.type tt_ntb_" #n ", @function\ntt_ntb_" #n ":\n\t"   \
+            ".cfi_startproc\n\tcmpb $0, tt_ntdll_patched(%rip)\n\tjne 1f\n\tjmp *tt_ntb_" #n "_impl(%rip)\n"     \
+            "1:\tmovq tt_ntb_" #n "_impl(%rip), %rax\n\tmovq tt_ntb_" #n "_pred(%rip), %r10\n\t"                 \
+            "jmp tt_ldr_ntb_gate\n\t.cfi_endproc\n\t.size tt_ntb_" #n ", .-tt_ntb_" #n "\n\t.popsection");
+static WINAPI bool ntb_need_LoadLibraryA(LPCSTR name)
+{
+    static void *s_llea = nullptr, *s_llew = nullptr, *s_lld = nullptr;
+    return name && !tt_kb_hooked(&s_llea, "LoadLibraryExA") && !tt_kb_hooked(&s_llew, "LoadLibraryExW") &&
+           tt_ntdll_hooked(&s_lld, "LdrLoadDll") != nullptr;
+}
+static WINAPI bool ntb_need_LoadLibraryW(LPCWSTR name)
+{
+    static void *s_llew = nullptr, *s_lld = nullptr;
+    return name && !tt_kb_hooked(&s_llew, "LoadLibraryExW") && tt_ntdll_hooked(&s_lld, "LdrLoadDll") != nullptr;
+}
+static WINAPI bool ntb_need_LoadLibraryExA(LPCSTR name, HANDLE f, DWORD flags)
+{
+    static void *s_llew = nullptr, *s_lld = nullptr;
+    return name && !f && !(flags & 0xFFFF0066u) && !tt_kb_hooked(&s_llew, "LoadLibraryExW") &&
+           tt_ntdll_hooked(&s_lld, "LdrLoadDll") != nullptr;
+}
+static WINAPI bool ntb_need_LoadLibraryExW(LPCWSTR name, HANDLE f, DWORD flags)
+{
+    static void *s_lld = nullptr;
+    return name && !f && !(flags & 0xFFFF0066u) && tt_ntdll_hooked(&s_lld, "LdrLoadDll") != nullptr;
+}
+static WINAPI bool ntb_need_FreeLibrary(HMODULE h)
+{
+    static void *s_lud = nullptr;
+    return !((uintptr_t)h & 3) && tt_ntdll_hooked(&s_lud, "LdrUnloadDll") != nullptr;
+}
+static WINAPI bool ntb_need_GetModuleHandleA(LPCSTR name)
+{
+    static void *s_gmhw = nullptr, *s_ldh = nullptr, *s_ldhe = nullptr;
+    return name && !tt_kb_hooked(&s_gmhw, "GetModuleHandleW") &&
+           (tt_ntdll_hooked(&s_ldh, "LdrGetDllHandle") || tt_ntdll_hooked(&s_ldhe, "LdrGetDllHandleEx"));
+}
+static WINAPI bool ntb_need_GetModuleHandleExA(DWORD flags, LPCSTR name, HMODULE *out)
+{
+    (void)out;
+    static void *s_gmhexw = nullptr, *s_ldhe = nullptr, *s_pcfh = nullptr;
+    if (tt_kb_hooked(&s_gmhexw, "GetModuleHandleExW") || !name) return false;
+    return (flags & 4) ? tt_ntdll_hooked(&s_pcfh, "RtlPcToFileHeader") != nullptr
+                       : tt_ntdll_hooked(&s_ldhe, "LdrGetDllHandleEx") != nullptr;
+}
+#else
+#define TT_NT_BRIDGE_IF(n, pred)
+#endif
+TT_NT_BRIDGE_IF(LoadLibraryA, ntb_need_LoadLibraryA)
+TT_NT_BRIDGE_IF(LoadLibraryW, ntb_need_LoadLibraryW)
+TT_NT_BRIDGE_IF(LoadLibraryExA, ntb_need_LoadLibraryExA)
+TT_NT_BRIDGE_IF(LoadLibraryExW, ntb_need_LoadLibraryExW)
+TT_NT_BRIDGE_IF(FreeLibrary, ntb_need_FreeLibrary)
+TT_NT_BRIDGE_IF(GetModuleHandleA, ntb_need_GetModuleHandleA)
+TT_NT_BRIDGE(GetModuleHandleW)
+TT_NT_BRIDGE_IF(GetModuleHandleExA, ntb_need_GetModuleHandleExA)
+TT_NT_BRIDGE(GetModuleHandleExW)
 TT_NT_BRIDGE(QueryFullProcessImageNameA)
 TT_NT_BRIDGE(QueryFullProcessImageNameW)
-TT_EXPORTS("kernel32", loader, TT_X(LoadLibraryA), TT_X(LoadLibraryW), TT_X(LoadLibraryExA), TT_X(LoadLibraryExW), TT_X(FreeLibrary),
-    TT_X(ResolveDelayLoadedAPI), TT_X(DelayLoadFailureHook), TT_X(GetModuleHandleA), TT_X(GetModuleHandleW), TT_X(GetModuleHandleExA),
-    TT_X(GetModuleHandleExW), GPA_EXPORT, TT_X(GetModuleFileNameA), TT_X(GetModuleFileNameW), TT_XNT(QueryFullProcessImageNameA),
+TT_EXPORTS("kernel32", loader, TT_XNT(LoadLibraryA), TT_XNT(LoadLibraryW), TT_XNT(LoadLibraryExA), TT_XNT(LoadLibraryExW), TT_XNT(FreeLibrary),
+    TT_X(ResolveDelayLoadedAPI), TT_X(DelayLoadFailureHook), TT_XNT(GetModuleHandleA), TT_XNT(GetModuleHandleW), TT_XNT(GetModuleHandleExA),
+    TT_XNT(GetModuleHandleExW), GPA_EXPORT, TT_X(GetModuleFileNameA), TT_X(GetModuleFileNameW), TT_XNT(QueryFullProcessImageNameA),
     TT_XNT(QueryFullProcessImageNameW), TT_X(DisableThreadLibraryCalls), TT_X(RtlPcToFileHeader), TT_X(FindResourceA),
     TT_X(FindResourceW), TT_X(FindResourceExA), TT_X(FindResourceExW), TT_X(LoadResource), TT_X(LockResource), TT_X(EnumResourceTypesW), TT_X(EnumResourceTypesA),
     TT_X(EnumResourceNamesW), TT_X(EnumResourceNamesA), TT_X(EnumResourceLanguagesW), TT_X(EnumResourceLanguagesA), TT_X(EnumResourceLanguagesExW),

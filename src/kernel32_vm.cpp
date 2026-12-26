@@ -3955,15 +3955,15 @@ static void *map_low(size_t size, int prot, uintptr_t prefer_start = 0)
         const uintptr_t a = vm_low_place(span, tries || size != span, &n, prefer_start);   /* (the mapping itself tells whether all of its units are free) */
         if (!a) return NULL;
         if (!vm_cut(n, a, a + span)) return NULL;
-        tt_nosuspend_enter();
-        mem_lock_leave();
+        bool pinned = vm_busy_add_locked(a, a + span);
+        if (pinned) { tt_nosuspend_enter(); mem_lock_leave(); }
         void *p = mmap((void *)a, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE, -1, 0);
         int e = errno;
-        mem_lock_enter();
-        tt_nosuspend_leave();
-        if (p == (void *)a) return p;
-        if (p != MAP_FAILED) { munmap(p, size); vm_low_freed(a, a + span); return NULL; }   /* a kernel without MAP_FIXED_NOREPLACE */
-        if (e != EEXIST) { vm_low_freed(a, a + span); return NULL; }
+        if (pinned) { mem_lock_enter(); tt_nosuspend_leave(); }
+        if (p == (void *)a) { if (pinned) vm_busy_remove_locked(a, a + span); return p; }
+        if (p != MAP_FAILED) { munmap(p, size); vm_low_freed(a, a + span); if (pinned) vm_busy_remove_locked(a, a + span); return NULL; }   /* a kernel without MAP_FIXED_NOREPLACE */
+        if (e != EEXIST) { vm_low_freed(a, a + span); if (pinned) vm_busy_remove_locked(a, a + span); return NULL; }
+        if (pinned) vm_busy_remove_locked(a, a + span);
     }
     return NULL;
 }
@@ -3993,6 +3993,7 @@ static void *vm_map_locked(void *addr, size_t size, int prot, bool top_down, uin
     uintptr_t a = (uintptr_t)addr, span = up64k(size);
     bool bounded = lo || hi;
     if (span < size) { errno = ENOMEM; return NULL; }
+    if (a && a + span > a) vm_busy_wait_locked(a, a + span);
     if (vm_npool) {
         vm_free_node *fn = NULL;
         if (a) {
@@ -4061,15 +4062,26 @@ static void *vm_map_locked(void *addr, size_t size, int prot, bool top_down, uin
              * across mprotect/madvise so concurrent vm_read readers are not starved while [a, a + span) stays cut from
              * vm_free under tt_nosuspend. */
             if (prot != PROT_NONE || huge_madv >= 0) {
-                tt_nosuspend_enter();
-                mem_lock_leave();
+                bool pinned = vm_busy_add_locked(a, a + span);
+                if (pinned) {
+                    tt_nosuspend_enter();
+                    mem_lock_leave();
+                }
                 int r = prot != PROT_NONE ? mprotect((void *)a, size, prot) : 0;
                 int e = errno;
                 if (r == 0 && huge_madv >= 0 && madvise((void *)a, size, huge_madv) == 0 && huge_madv_ok)
                     *huge_madv_ok = true;
-                mem_lock_enter();
-                tt_nosuspend_leave();
-                if (r != 0) { vm_give(a, a + span); errno = e == EEXIST ? ENOMEM : e; return NULL; }
+                if (pinned) {
+                    mem_lock_enter();
+                    tt_nosuspend_leave();
+                }
+                if (r != 0) {
+                    vm_give(a, a + span);
+                    if (pinned) vm_busy_remove_locked(a, a + span);
+                    errno = e == EEXIST ? ENOMEM : e;
+                    return NULL;
+                }
+                if (pinned) vm_busy_remove_locked(a, a + span);
             }
             return (void *)a;
         }
@@ -4370,22 +4382,29 @@ static void vm_release_subrange_locked(uint8_t *a, size_t sz, bool anon, bool sk
             vm_give(u_lo, u_hi);
             return;
         }
+        bool pinned = vm_busy_add_locked(u_lo, u_hi);
         vm_unmap_gen++;
         vm_changed();
-        tt_nosuspend_enter();
-        mem_lock_leave();
+        if (pinned) {
+            tt_nosuspend_enter();
+            mem_lock_leave();
+        }
         bool remapped = !__builtin_expect(vm_test_remap_fail, 0) &&
                         mmap(a, sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
         bool ok = remapped || (anon && mprotect(a, sz, PROT_NONE) == 0 && madvise(a, sz, MADV_DONTNEED) == 0);
         if (!ok) mprotect(a, sz, PROT_NONE);
-        mem_lock_enter();
-        tt_nosuspend_leave();
+        if (pinned) {
+            mem_lock_enter();
+            tt_nosuspend_leave();
+        }
         if (!ok) {
             region_insert((region){ a, a, sz, 0, MEM_PRIVATE, 1, MEM_RESERVE, 16 });
+            if (pinned) vm_busy_remove_locked(u_lo, u_hi);
             return;
         }
         vm_low_freed(lo, hi);
         vm_give(u_lo, u_hi);
+        if (pinned) vm_busy_remove_locked(u_lo, u_hi);
         return;
     }
     /* slow path: straddles a pool boundary, or shares a 64 KiB unit with a surviving region.
@@ -4432,26 +4451,33 @@ static void vm_unmap_locked(void *addr, size_t size, bool anon = false)
          * failed re-reservation (ENOMEM: the kernel's limit on the number of mappings, when the range has to be cut
          * out of a larger one) was ignored, and the range went back to the pool with its old contents and access:
          * the next VirtualAlloc there returned memory that was not zero, a reservation there was accessible. */
+        bool pinned = vm_busy_add_locked(a, e);
         vm_unmap_gen++;
         vm_changed();
-        tt_nosuspend_enter();
-        mem_lock_leave();
+        if (pinned) {
+            tt_nosuspend_enter();
+            mem_lock_leave();
+        }
         bool remapped = !__builtin_expect(vm_test_remap_fail, 0) &&
                         mmap(addr, e - a, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
         /* anonymous memory: blocking access before dropping pages prevents concurrent dirtying between madvise and mprotect */
         bool ok = remapped || (anon && mprotect(addr, e - a, PROT_NONE) == 0 && madvise(addr, e - a, MADV_DONTNEED) == 0);
         if (!ok) mprotect(addr, e - a, PROT_NONE);
-        mem_lock_enter();
-        tt_nosuspend_leave();
+        if (pinned) {
+            mem_lock_enter();
+            tt_nosuspend_leave();
+        }
         if (!ok) {   /* neither: the range is never handed out again (the address space is lost, not the program's data integrity) */
             static int said;
             if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 4 && !mem_warn_kind) {
                 mem_warn_kind = 2; mem_warn_lo = a; mem_warn_hi = e;
             }
+            if (pinned) vm_busy_remove_locked(a, e);
             return;
         }
         vm_low_freed(a, e);
         vm_give(a, e);
+        if (pinned) vm_busy_remove_locked(a, e);
     } else {
         bool pinned = vm_busy_add_locked(a, a + size);
         vm_unmap_gen++;
@@ -5780,10 +5806,13 @@ vfree_retry:
                 bool use_madv = all_kprot_none && anon && n_away == 0 &&
                                 !(rflags & (REG_F_HUGE_HINT | REG_F_WRITE_WATCH | 2u | 8u)) &&
                                 !__atomic_load_n(&tt_vm_any_locked, __ATOMIC_RELAXED);
+                bool pinned = vm_busy_add_locked(u_lo, u_hi);
                 vm_unmap_gen++;
                 vm_changed();
-                tt_nosuspend_enter();
-                mem_lock_leave();
+                if (pinned) {
+                    tt_nosuspend_enter();
+                    mem_lock_leave();
+                }
                 bool filled = was_watched ? huge_filled(ab, total) : false;
                 if (rflags & REG_F_WRITE_WATCH) {
                     extern void tt_write_watch_remove(void *base);
@@ -5794,8 +5823,10 @@ vfree_retry:
                           mmap(ab, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED ||
                           (anon && mprotect(ab, total, PROT_NONE) == 0 && madvise(ab, total, MADV_DONTNEED) == 0);
                 if (!ok) mprotect(ab, total, PROT_NONE);
-                mem_lock_enter();
-                tt_nosuspend_leave();
+                if (pinned) {
+                    mem_lock_enter();
+                    tt_nosuspend_leave();
+                }
                 if (was_watched) huge_freed_finish_locked(total, filled);
                 if (ok) {
                     vm_low_freed(lo, hi);
@@ -5803,6 +5834,7 @@ vfree_retry:
                 } else {
                     region_insert((region){ ab, ab, total, 0, MEM_PRIVATE, 1, MEM_RESERVE, 16 });
                 }
+                if (pinned) vm_busy_remove_locked(u_lo, u_hi);
                 return;
             }
             if (!vm_npool) {
@@ -8094,6 +8126,14 @@ static SIZE_T virtual_query_impl(const void *addr, void *mbi_, SIZE_T len, DWORD
             kind = 1;
             return true;
         }
+        /* Do not report phantom MEM_FREE while an off-lock pool/unmap syscall owns [page, page + 4096). */
+        if (__builtin_expect(__atomic_load_n(&nvm_busy, __ATOMIC_RELAXED) != 0, 0)) {
+            if (!locked) {
+                if (vm_busy_overlaps_locked(page, page + 4096)) return false;
+            } else if (vm_busy_wait_locked(page, page + 4096)) {
+                goto again;
+            }
+        }
         /* inside a pool and no region: free, up to the next region or the pool's end (coalesced with any adjacent
          * MEM_FREE span across the pool boundary). */
         hit_reg = false; next_reg = ~(uintptr_t)0;
@@ -8340,10 +8380,21 @@ int tt_virtual_query_region(const void *addr, void **alloc_base, DWORD *alloc_pr
     void *ab = nullptr; DWORD ap = 0, tp = 0; SIZE_T rsz = 0, csz = 0;
     uint64_t g_snap = 0;
     auto look = [&](bool locked) -> bool {
+    again:
         kind = 0; ab = nullptr; ap = 0; tp = 0; rsz = 0; csz = 0;
         if (!locked) g_snap = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
         region_node *n = region_find(addr);
-        if (!n) return true;
+        if (!n) {
+            if (__builtin_expect(__atomic_load_n(&nvm_busy, __ATOMIC_RELAXED) != 0, 0)) {
+                uintptr_t pg = a & ~(uintptr_t)0xFFF;
+                if (!locked) {
+                    if (vm_busy_overlaps_locked(pg, pg + 4096)) return false;
+                } else if (vm_busy_wait_locked(pg, pg + 4096)) {
+                    goto again;
+                }
+            }
+            return true;
+        }
         region nr = rload(n->r);
         if (nr.flags & 16) { kind = 2; return true; }
         if (nr.flags & REG_F_RVIEW) return true;

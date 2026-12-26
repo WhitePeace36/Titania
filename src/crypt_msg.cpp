@@ -1681,11 +1681,15 @@ bool read_reg_wstr(HANDLE key, const WCHAR *val_name, WCHAR *buf, size_t cap_cha
 }
 FileView::~FileView()
 {
-    if (mapped_) munmap((void *)data(), size());
+    if (mapped_) {
+        tt_vm_unhide_range(data(), size());
+        munmap((void *)data(), size());
+    }
 }
 bool FileView::map_fd(int fd, size_t max)
 {
     if (mapped_) {
+        tt_vm_unhide_range(data(), size());
         munmap((void *)data(), size());
         static_cast<Bytes &>(*this) = Bytes();
         mapped_ = false;
@@ -1701,6 +1705,7 @@ bool FileView::map_fd(int fd, size_t max)
      * demand-zero anonymous pages costing zero RSS. */
     void *p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) return false;
+    tt_vm_hide_range(p, n);
     bool ok = false;
     if (n <= (4u << 20)) {
         ok = tt_pread_all(fd, p, n, 0);
@@ -1758,6 +1763,7 @@ bool FileView::map_fd(int fd, size_t max)
         }
     }
     if (!ok) {
+        tt_vm_unhide_range(p, n);
         munmap(p, n);
         return false;
     }
@@ -2322,7 +2328,7 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
     bool stream_pe = false;
     if (t == 1 /* CERT_QUERY_OBJECT_FILE */) {
         size_t olen = 0;
-        if (!o || !tt_safe_cwcsnlen((const WCHAR *)o, 4096, &olen)) {
+        if (!o || !tt_safe_cwcsnlen((const WCHAR *)o, 32768, &olen)) {
             tt_set_last_error(E_INVALIDARG_);
             return FALSE;
         }
@@ -2905,7 +2911,7 @@ static WINAPI LONG tt_WinVerifyTrust(HWND h, const GUID *action, void *data)
                     subj = "(handle)";
                 } else {
                     std::u16string fp;
-                    subj = tt_read_guest_wstr(fi->pcwszFilePath, fp, 4096) ? wstr8((const WCHAR *)fp.c_str()) : "(unreadable)";
+                    subj = tt_read_guest_wstr(fi->pcwszFilePath, fp, 32768) ? wstr8((const WCHAR *)fp.c_str()) : "(unreadable)";
                 }
             } else subj = "union choice " + std::to_string(d->dwUnionChoice) + (d->dwUnionChoice == 2 ? " (catalog)" : "");
         }
@@ -3016,7 +3022,7 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
                 got_cat = true;
             }
         }
-        if (!got_cat && cis.pcwszCatalogFilePath && tt_safe_cwcsnlen(cis.pcwszCatalogFilePath, 4096, nullptr) &&
+        if (!got_cat && cis.pcwszCatalogFilePath && tt_safe_cwcsnlen(cis.pcwszCatalogFilePath, 32768, nullptr) &&
             map_file_w(cis.pcwszCatalogFilePath, cat)) {
             got_cat = true;
         }
@@ -3037,12 +3043,12 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         } else {
             bool ok = (cis.hMemberFile && cis.hMemberFile != (HANDLE)(intptr_t)-1)
                           ? map_handle(cis.hMemberFile, member_bytes)
-                          : (cis.pcwszMemberFilePath && tt_safe_cwcsnlen(cis.pcwszMemberFilePath, 4096, nullptr) &&
+                          : (cis.pcwszMemberFilePath && tt_safe_cwcsnlen(cis.pcwszMemberFilePath, 32768, nullptr) &&
                              map_file_w(cis.pcwszMemberFilePath, member_bytes));
             if (!ok) return finish((LONG)0x800B0003, kEmptyBytes, true, nullptr); /* TRUST_E_SUBJECT_FORM_UNKNOWN */
             member_ptr = &member_bytes;
         }
-        const WCHAR *member_tag = (cis.pcwszMemberTag && tt_safe_cwcsnlen(cis.pcwszMemberTag, 4096, nullptr)) ? cis.pcwszMemberTag : nullptr;
+        const WCHAR *member_tag = (cis.pcwszMemberTag && tt_safe_cwcsnlen(cis.pcwszMemberTag, 32768, nullptr)) ? cis.pcwszMemberTag : nullptr;
 
         LONG r = 0;
         std::vector<unsigned char> verified_signer_der;
@@ -3178,7 +3184,7 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         return finish((LONG)0x80070057, kEmptyBytes, false, nullptr);
     WINTRUST_FILE_INFO_ fis = {};
     memcpy(&fis, fi, MIN_FI_SZ);
-    const WCHAR *fi_path = (fis.pcwszFilePath && tt_safe_cwcsnlen(fis.pcwszFilePath, 4096, nullptr)) ? fis.pcwszFilePath : nullptr;
+    const WCHAR *fi_path = (fis.pcwszFilePath && tt_safe_cwcsnlen(fis.pcwszFilePath, 32768, nullptr)) ? fis.pcwszFilePath : nullptr;
     SubjectFd sf;
     bool ok = fis.hFile && fis.hFile != (HANDLE)(intptr_t)-1 ? sf.open_handle(fis.hFile) : fi_path && sf.open_w(fi_path);
     if (!ok) return finish((LONG)0x80092003, kEmptyBytes, false, nullptr);   /* CRYPT_E_FILE_ERROR */

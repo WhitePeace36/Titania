@@ -7455,6 +7455,7 @@ run "test_dxsetup_inst_1440 (DXS-1/2/3 + H18E-1: setupapi_inf/advpack leaf-symli
 run "test_dxsetup_dlg_1440 (DXSETUP Wizard97 PSH_WATERMARK/DS_SETFONT DLU/header_h/PSH_USEHICON + multiline Edit word-wrap/CS_PARENTDC clip/WS_VSCROLL/PgUp-PgDn + painter UnwindUndo)" "TEST_DXSETUP_DLG_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_dxsetup_dlg_1440.exe
 run "test_aion2_stubs_1440 (Aion2 WinSxS comctl32 v6 PE, SIB-DLL-3/4/6 unsecapp/image_dlls, H18B-2/5/6, H17E-9-DISPATCH-FRAMES)" "TEST_AION2_STUBS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_aion2_stubs_1440.exe
 run "test_h18_vkwsi_1440 (Bug Hunt 18 P1 Vulkan/Wayland WSI/D3DKMT/DComp: H18A-1..9)" "TEST_H18_VKWSI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h18_vkwsi_1440.exe
+run "test_h18_vmac_1440 (Bug Hunt 18 P1 Anti-Cheat/VM/Suspend/Loader/Authenticode: H18B-1/2/3/4/7)" "TEST_H18_VMAC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h18_vmac_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

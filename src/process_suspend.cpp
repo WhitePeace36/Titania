@@ -2701,6 +2701,7 @@ bool tt_process::suspend_signal(tt_thread *t)
 extern bool tt_dbg_waits_for_event(const tt_thread *t);   /* debugapi.cpp */
 void tt_process::suspend_wait(tt_thread *t, uint32_t gen, uint64_t start, uint64_t seen, bool event)
 {
+    uint64_t last_kick = start;
     for (uint32_t a; (int32_t)((a = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE)) - gen) < 0 && !t->finished; ) {
         uint32_t st = __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE);
         uint64_t now = tt_monotonic_100ns();
@@ -2715,13 +2716,23 @@ void tt_process::suspend_wait(tt_thread *t, uint32_t gen, uint64_t start, uint64
             __atomic_compare_exchange_n(&t->susp_in, &busy, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
             if (now - start > 50000000) stop_signal(t, true);   /* 5 s inside libc: stuck there */
             else suspend_signal(t);
+            last_kick = now;
             continue;
         }
         if (st == 2 && event && tt_dbg_waits_for_event(t)) break;
         if (st == 2) { if (!seen) seen = now; else if (now - seen > 2500000) break; }
-        if ((st == 0 || st == TT_SUSP_IN_SLEEP) && now - start > 10000 &&
-            !(__atomic_load_n(&t->susp_sig_pending, __ATOMIC_ACQUIRE) & 3u))
-            suspend_signal(t);
+        if ((st == 0 || st == TT_SUSP_IN_SLEEP) && now - start > 10000) {
+            if (!(__atomic_load_n(&t->susp_sig_pending, __ATOMIC_ACQUIRE) & 3u)) {
+                suspend_signal(t);
+                last_kick = now;
+            } else if (now - last_kick > 50000) {
+                /* 5 ms without ack: clear potentially stuck susp_sig_pending bit (dropped SIG_SUSPEND or early return) */
+                __atomic_and_fetch(&t->susp_sig_pending, ~3u, __ATOMIC_SEQ_CST);
+                if (now - start > 50000000) stop_signal(t, true);
+                else suspend_signal(t);
+                last_kick = now;
+            }
+        }
         struct timespec ts = { 0, st == 2 ? 5000000 : 100000 };
         futex_op(&t->susp_ack, FUTEX_WAIT_PRIVATE, a, &ts);
     }
@@ -3006,6 +3017,11 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
         return 0;
     }
     if (op == 65) { extern int tt_ds_result_pause_ms; __atomic_store_n(&tt_ds_result_pause_ms, (int)arg, __ATOMIC_RELAXED); return 0; }
+    if (op == 66) {
+        if (!tt_thread_has_teb()) return -1;
+        __atomic_fetch_or(&tt_current()->susp_sig_pending, arg & 3u, __ATOMIC_SEQ_CST);
+        return 0;
+    }
     if (op == 2) return (LONG)__atomic_load_n(&susp_ret_stops, __ATOMIC_RELAXED);
     if (op == 3) return (LONG)__atomic_load_n(&susp_busy_answers, __ATOMIC_RELAXED);
     if (op == 10) return __atomic_load_n(&tt_current()->susp_ctx, __ATOMIC_ACQUIRE) ? (LONG)tt_susp_ret_probe() : -2;   /* (a stop needs the thread's context buffer) */
@@ -3584,6 +3600,13 @@ WINAPI void __attribute__((noreturn)) tt_process::tt_ExitThread(DWORD code)
     tt_special_run = 0;   /* (called by the routine of one: it is over) */
     if (__builtin_expect(t->special_apcs != NULL, 0)) tt_run_special_apcs();   /* (its call does not return, where they would run) */
     tt_seh_thread_exit();   /* drain VEH call refs & top-level filter guard if ExitThread ran inside a VEH/filter */
+#ifdef __x86_64__
+    /* Abandon any enclosing tt_ntb_bridge frames (e.g. ExitThread from a hooked Nt* export) before siglongjmp
+     * so thread teardown (FLS/TLS/DLL_THREAD_DETACH) cannot collide with a stale tt_ntb_host_rec. */
+    tt_ntb_frame = nullptr;
+    tt_ntb_host_rec = nullptr;
+    if (!tt_ntb_fiber_parked && tt_ntb_stack_top) tt_ntb_stack_cur = tt_ntb_stack_top;
+#endif
     if (void *ej = t->exit_jmp) {
         t->exit_jmp = nullptr;
         if (struct tt_fiber_park *park = tt_fiber_thread_exiting_off_stack(t, (uintptr_t)__builtin_frame_address(0)))
@@ -3611,6 +3634,20 @@ static WINAPI void __attribute__((noreturn)) tt_ExitThread_program(DWORD code)
     if (!tt_process_in_exit_process() && !tt_tp_runs_own_callback()) tt_tp_check_terminate(NULL);
     tt_ExitThread(code);
 }
+#ifdef __x86_64__
+/* Restore the Win32 caller's guest stack and non-volatile registers from tt_ntb_bridge's guest_rec
+ * (matching tt_ntb_bridge_ret) and tail-jump to tt_ExitThread_program(code) on the guest stack. */
+extern "C" void __attribute__((noreturn)) tt_ntb_pivot_exit(void *grec, DWORD code, void *exit_fn);
+__asm__(".pushsection .text\n\t.globl tt_ntb_pivot_exit\n\t.hidden tt_ntb_pivot_exit\n\t"
+        ".type tt_ntb_pivot_exit, @function\ntt_ntb_pivot_exit:\n\t.cfi_startproc\n\t"
+        "movq %rdi, %rsp\n\tmovl %esi, %ecx\n\tmovq %rdx, %rax\n\t"
+        "movups 0x00(%rsp), %xmm6\n\tmovups 0x10(%rsp), %xmm7\n\tmovups 0x20(%rsp), %xmm8\n\t"
+        "movups 0x30(%rsp), %xmm9\n\tmovups 0x40(%rsp), %xmm10\n\tmovups 0x50(%rsp), %xmm11\n\t"
+        "movups 0x60(%rsp), %xmm12\n\tmovups 0x70(%rsp), %xmm13\n\tmovups 0x80(%rsp), %xmm14\n\t"
+        "movups 0x90(%rsp), %xmm15\n\taddq $0xa8, %rsp\n\t"
+        "popq %r15\n\tpopq %r14\n\tpopq %r13\n\tpopq %r12\n\tpopq %rdi\n\tpopq %rsi\n\tpopq %rbx\n\tpopq %rbp\n\t"
+        "jmp *%rax\n\t.cfi_endproc\n\t.size tt_ntb_pivot_exit, .-tt_ntb_pivot_exit\n\t.popsection");
+#endif
 /* Worker threads of a DLL end with this (VKD3D-Proton does): it must never return */
 static WINAPI void __attribute__((noreturn)) tt_FreeLibraryAndExitThread(HMODULE h, DWORD code)
 {
@@ -3618,6 +3655,18 @@ static WINAPI void __attribute__((noreturn)) tt_FreeLibraryAndExitThread(HMODULE
         static void *s_lud = nullptr;
         if (void *fn = tt_ntdll_hooked(&s_lud, "LdrUnloadDll")) {
             (void)tt_hooked_nt(fn, h);
+#ifdef __x86_64__
+            tt_ntb_host_frame *hf = tt_ntb_host_rec;
+            uintptr_t cur_sp = (uintptr_t)__builtin_frame_address(0);
+            if (tt_ntb_on_stack(cur_sp) && hf && hf->guest_rec && !((uintptr_t)hf->guest_rec & 1)) {
+                void *grec = hf->guest_rec;
+                tt_ntb_frame = hf->prev_ntb_frame;
+                tt_ntb_host_rec = hf->prev_host;
+                if (!tt_ntb_fiber_parked)
+                    tt_ntb_stack_cur = hf->prev_host ? hf->prev_stack_cur : tt_ntb_stack_top;
+                tt_ntb_pivot_exit(grec, code, (void *)tt_ExitThread_program);
+            }
+#endif
             tt_ExitThread_program(code);
         }
     }
@@ -3684,6 +3733,25 @@ static WINAPI DWORD tt_GetProcessId(HANDLE h)
     return tt_win_id(pid);
 }
 
+#ifdef __x86_64__
+static WINAPI bool ntb_need_FreeLibraryAndExitThread(HMODULE h, DWORD code)
+{
+    (void)code;
+    static void *s_lud = nullptr;
+    return !((uintptr_t)h & 3) && tt_ntdll_hooked(&s_lud, "LdrUnloadDll") != nullptr;
+}
+extern "C" void *const tt_ntb_FreeLibraryAndExitThread_impl = (void *)tt_FreeLibraryAndExitThread;
+extern "C" void *const tt_ntb_FreeLibraryAndExitThread_pred = (void *)ntb_need_FreeLibraryAndExitThread;
+extern "C" void tt_ntb_FreeLibraryAndExitThread(void);
+__asm__(".pushsection .text\n\t.globl tt_ntb_FreeLibraryAndExitThread\n\t"
+        ".type tt_ntb_FreeLibraryAndExitThread, @function\ntt_ntb_FreeLibraryAndExitThread:\n\t"
+        ".cfi_startproc\n\tcmpb $0, tt_ntdll_patched(%rip)\n\tjne 1f\n\t"
+        "jmp *tt_ntb_FreeLibraryAndExitThread_impl(%rip)\n"
+        "1:\tmovq tt_ntb_FreeLibraryAndExitThread_impl(%rip), %rax\n\t"
+        "movq tt_ntb_FreeLibraryAndExitThread_pred(%rip), %r10\n\t"
+        "jmp tt_ldr_ntb_gate\n\t.cfi_endproc\n\t"
+        ".size tt_ntb_FreeLibraryAndExitThread, .-tt_ntb_FreeLibraryAndExitThread\n\t.popsection");
+#endif
 TT_EXPORTS("kernel32", process_suspend, TT_X(ResumeThread), TT_X(SuspendThread), TT_X(TitaniaRegionTest), TT_X(GetThreadPriorityBoost),
-    { "ExitThread", (void *)tt_ExitThread_program }, TT_X(FreeLibraryAndExitThread), TT_X(GetExitCodeThread), TT_X(GetThreadId), TT_X(GetCurrentThreadId), TT_X(GetCurrentProcessId),
+    { "ExitThread", (void *)tt_ExitThread_program }, TT_XNT(FreeLibraryAndExitThread), TT_X(GetExitCodeThread), TT_X(GetThreadId), TT_X(GetCurrentThreadId), TT_X(GetCurrentProcessId),
     TT_X(GetCurrentThread), TT_X(GetCurrentProcess), TT_X(GetProcessId))
