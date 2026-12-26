@@ -2309,7 +2309,12 @@ struct RoPropertySetViewImpl final : IMapView_PropertySet_wt_ {
         if (entries.size() < 2) return S_OK;
         size_t mid = entries.size() / 2;
         tt::CallRefs refs;
-        std::map<std::u16string, tt::IInspectable *> left, right;
+        using EntryMap = std::map<std::u16string, tt::IInspectable *>;
+        auto *left = new (std::nothrow) EntryMap();
+        if (left) refs.hold(left, [](void *p) { delete static_cast<EntryMap *>(p); });
+        auto *right = new (std::nothrow) EntryMap();
+        if (right) refs.hold(right, [](void *p) { delete static_cast<EntryMap *>(p); });
+        if (!left || !right) return E_OUTOFMEMORY;
         size_t idx = 0;
         for (const auto &kv : entries) {
             tt::IInspectable *val = nullptr;
@@ -2317,12 +2322,12 @@ struct RoPropertySetViewImpl final : IMapView_PropertySet_wt_ {
                 val = kv.second;
                 refs.hold(val, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
             }
-            if (idx < mid) left.emplace(kv.first, val);
-            else right.emplace(kv.first, val);
+            if (idx < mid) left->emplace(kv.first, val);
+            else right->emplace(kv.first, val);
             idx++;
         }
-        RoPropertySetViewImpl *v1 = new (std::nothrow) RoPropertySetViewImpl(std::move(left));
-        RoPropertySetViewImpl *v2 = new (std::nothrow) RoPropertySetViewImpl(std::move(right));
+        RoPropertySetViewImpl *v1 = new (std::nothrow) RoPropertySetViewImpl(std::move(*left));
+        RoPropertySetViewImpl *v2 = new (std::nothrow) RoPropertySetViewImpl(std::move(*right));
         if (!v1 || !v2) {
             if (v1) { v1->entries.clear(); v1->Release(); }
             if (v2) { v2->entries.clear(); v2->Release(); }
@@ -2459,7 +2464,10 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
             items->reserve(entries.size());
             for (const auto &kv : entries) items->emplace_back(kv.first, kv.second);
         }
-        std::map<std::u16string, tt::IInspectable *> snap;
+        using EntryMap = std::map<std::u16string, tt::IInspectable *>;
+        auto *snap = new (std::nothrow) EntryMap();
+        if (!snap) return E_OUTOFMEMORY;
+        refs.hold(snap, [](void *p) { delete static_cast<EntryMap *>(p); });
         for (const auto &it : *items) {
             tt::IInspectable *p = it.second ? it.second->p : nullptr;
             tt::IInspectable *val = nullptr;
@@ -2467,9 +2475,9 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
                 val = p;
                 refs.hold(val, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
             }
-            snap.emplace(it.first, val);
+            snap->emplace(it.first, val);
         }
-        RoPropertySetViewImpl *v = new (std::nothrow) RoPropertySetViewImpl(std::move(snap));
+        RoPropertySetViewImpl *v = new (std::nothrow) RoPropertySetViewImpl(std::move(*snap));
         if (!v) return E_OUTOFMEMORY;
         for (const auto &kv : v->entries) if (kv.second) refs.give(kv.second);
         *view = v;

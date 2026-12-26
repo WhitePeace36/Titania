@@ -934,6 +934,9 @@ static WINAPI void tt_CoUninitialize(void)
 }
 /* a thread that ends in an apartment leaves it, as ole32 does it at DLL_THREAD_DETACH: an MTA thread would keep the
  * MTA for ever, and a later thread with its id would find its class registrations */
+#if !TT_64
+static __thread CONTEXT *i386_self_ctx_buf;
+#endif
 void tt_com_thread_exit(void)
 {
     imm_apt = 0;
@@ -944,6 +947,9 @@ void tt_com_thread_exit(void)
     {
         while (init_spy *e = init_spies) { init_spies = e->next; tt_com_safe_release(e->spy); delete e; }
     }
+#if !TT_64
+    if (CONTEXT *sc = i386_self_ctx_buf) { i386_self_ctx_buf = nullptr; tt_heap_free(sc); }
+#endif
 }
 void tt_com_mta_usage(int d)
 {
@@ -2783,13 +2789,21 @@ __attribute__((visibility("hidden"))) WINAPI BOOL tt_set_thread_context_entry(HA
         return true;
     }
     volatile int applied = 0;
-    tt::GuestScratch<CONTEXT> cur_sc;
-    if (!cur_sc) {
-        if (nt_st_out) *nt_st_out = (NTSTATUS)0xC0000017u;
-        else tt_set_last_nt_error((NTSTATUS)0xC0000017u);
-        return true;
+    CONTEXT local_cur{};
+    CONTEXT *curp = &local_cur;
+    uintptr_t umax = tt_probe_user_max();
+    uintptr_t lp = (uintptr_t)curp;
+    if (lp > umax || umax - lp < sizeof(CONTEXT) - 1u) {
+        if (!i386_self_ctx_buf) i386_self_ctx_buf = (CONTEXT *)tt_heap_alloc(sizeof(CONTEXT), true);
+        curp = i386_self_ctx_buf;
+        if (!curp) {
+            if (nt_st_out) *nt_st_out = (NTSTATUS)0xC0000017u;
+            else tt_set_last_nt_error((NTSTATUS)0xC0000017u);
+            return true;
+        }
+        memset(curp, 0, sizeof(CONTEXT));
     }
-    CONTEXT &cur = *cur_sc.ptr;
+    CONTEXT &cur = *curp;
     tt_capture_context_self(&cur);
     if (applied) {
         if (nt_st_out) *nt_st_out = 0;

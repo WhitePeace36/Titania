@@ -131,18 +131,23 @@ static const GUID MY_MFVideoFormat_H264          = { 0x34363248, 0x0000, 0x0010,
 static const GUID MY_MFVideoFormat_RGB32         = { 0x00000016, 0x0000, 0x0010, { 0x80,0x00,0x00,0xaa,0x00,0x38,0x9b,0x71 } };
 static const GUID MY_IID_IMap_HSTRING_Object     = { 0x1b0d3570, 0x0877, 0x5ec2, { 0x8a,0x2c,0x3b,0x95,0x39,0x50,0x6a,0xca } };
 static const GUID MY_IID_IHlink                  = { 0x79eac9c3, 0xbaf9, 0x11ce, { 0x8c,0x82,0x00,0xaa,0x00,0x4b,0xa9,0x0b } };
+static const GUID MY_IID_IMFMediaSource          = { 0x279a808d, 0xaec7, 0x40c8, { 0x9c,0x6b,0xa6,0xb4,0x92,0xc7,0x8a,0x66 } };
+static const GUID MY_MF_TRANSCODE_CONTAINERTYPE  = { 0x150ff23f, 0x4abc, 0x478b, { 0xac,0x4f,0xe1,0x91,0x6f,0xba,0x1c,0xca } };
+static const GUID MY_MFTranscodeContainerType_ASF= { 0x430f6f6e, 0xb6bf, 0x4fc1, { 0xa0,0xbd,0x9e,0xe4,0x6e,0xee,0x2a,0xfb } };
 
 /* ============================================================================
- * 1. H15P-1: SetThreadContext self-context sanity (i386 GuestScratch + PIC)
+ * 1. H15P-1: SetThreadContext self-context sanity (i386 per-thread buf + PIC)
  * ============================================================================ */
 static void test_h15p1_self_context(void)
 {
     g_step = "H15P-1";
-    CONTEXT ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.ContextFlags = CONTEXT_FLOATING_POINT;
-    CHECK(GetThreadContext(GetCurrentThread(), &ctx), "GetThreadContext(FP) failed err=%lu", GetLastError());
-    CHECK(SetThreadContext(GetCurrentThread(), &ctx), "SetThreadContext(FP) failed err=%lu", GetLastError());
+    for (int i = 0; i < 4; i++) {
+        CONTEXT ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.ContextFlags = CONTEXT_FLOATING_POINT;
+        CHECK(GetThreadContext(GetCurrentThread(), &ctx), "GetThreadContext(FP) iter=%d failed err=%lu", i, GetLastError());
+        CHECK(SetThreadContext(GetCurrentThread(), &ctx), "SetThreadContext(FP) iter=%d failed err=%lu", i, GetLastError());
+    }
 }
 
 /* ============================================================================
@@ -902,10 +907,104 @@ typedef HRESULT (WINAPI *pfn_MFAppendCollection)(void *, void *);
 struct app_col_arg { pfn_MFAppendCollection fn; void *dst; void *src; };
 static void call_app_col(void *p) { struct app_col_arg *a = (struct app_col_arg *)p; a->fn(a->dst, a->src); }
 
+/* Review #3 mocks: MFCreateAggregateSource, copy_attributes, type_from_attributes SEH unwind */
+typedef HRESULT (WINAPI *pfn_MFCreatePD)(DWORD, void **, void **);
+static pfn_MFCreatePD g_create_pd;
+typedef struct {
+    void **vtbl;
+    volatile LONG refs;
+    int throw_pd;
+} MockMediaSrc;
+static HRESULT WINAPI mms_qi(MockMediaSrc *s, REFIID r, void **o)
+{
+    if (IsEqualGUID(r, &IID_IUnknown) || IsEqualGUID(r, &MY_IID_IMFMediaSource)) {
+        InterlockedIncrement(&s->refs); *o = s; return S_OK;
+    }
+    if (o) *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI mms_ar(MockMediaSrc *s) { return (ULONG)InterlockedIncrement(&s->refs); }
+static ULONG WINAPI mms_rel(MockMediaSrc *s) { return (ULONG)InterlockedDecrement(&s->refs); }
+static HRESULT WINAPI mms_stub(MockMediaSrc *s) { (void)s; return E_NOTIMPL; }
+static HRESULT WINAPI mms_create_pd(MockMediaSrc *s, void **ppd)
+{
+    if (s->throw_pd) RaiseException(0xE000158Au, 0, 0, NULL);
+    return g_create_pd ? g_create_pd(0, NULL, ppd) : E_FAIL;
+}
+static void *g_mms_vtbl[13] = {
+    (void *)mms_qi, (void *)mms_ar, (void *)mms_rel,
+    (void *)mms_stub, (void *)mms_stub, (void *)mms_stub, (void *)mms_stub,
+    (void *)mms_stub, (void *)mms_create_pd,
+    (void *)mms_stub, (void *)mms_stub, (void *)mms_stub, (void *)mms_stub
+};
+
+static IUnknown *g_copy_dest;
+static HRESULT WINAPI ta_stub(void *s) { (void)s; return E_NOTIMPL; }
+static HRESULT WINAPI ta_copy_throw(void *s, IUnknown *dest)
+{
+    (void)s;
+    if (dest) { dest->lpVtbl->AddRef(dest); g_copy_dest = dest; }
+    RaiseException(0xE000158Bu, 0, 0, NULL);
+    return E_FAIL;
+}
+static void *g_ta_vtbl[33];
+static void init_ta_vtbl(void)
+{
+    g_ta_vtbl[0] = (void *)stub_qi_e;
+    g_ta_vtbl[1] = (void *)stub_ar_1;
+    g_ta_vtbl[2] = (void *)stub_rel_1;
+    for (int i = 3; i < 32; i++) g_ta_vtbl[i] = (void *)ta_stub;
+    g_ta_vtbl[32] = (void *)ta_copy_throw;
+}
+
+typedef struct {
+    void **vtbl;
+    void *cont_attrs;
+    void *audio_attrs;
+} MockProfile;
+static HRESULT WINAPI mp_stub(MockProfile *p) { (void)p; return E_NOTIMPL; }
+static HRESULT WINAPI mp_get_audio(MockProfile *p, void **o) { *o = p->audio_attrs; return S_OK; }
+static HRESULT WINAPI mp_get_video(MockProfile *p, void **o) { (void)p; *o = NULL; return S_OK; }
+static HRESULT WINAPI mp_get_cont(MockProfile *p, void **o)
+{
+    *o = p->cont_attrs;
+    if (p->cont_attrs) ((IUnknown *)p->cont_attrs)->lpVtbl->AddRef((IUnknown *)p->cont_attrs);
+    return S_OK;
+}
+static void *g_mp_vtbl[9] = {
+    (void *)stub_qi_e, (void *)stub_ar_1, (void *)stub_rel_1,
+    (void *)mp_stub, (void *)mp_get_audio,
+    (void *)mp_stub, (void *)mp_get_video,
+    (void *)mp_stub, (void *)mp_get_cont
+};
+
+typedef HRESULT (WINAPI *pfn_MFAgg)(void *, void **);
+struct agg_arg { pfn_MFAgg fn; void *col; };
+static void call_agg(void *p) { struct agg_arg *a = (struct agg_arg *)p; void *o = NULL; a->fn(a->col, &o); }
+
+struct set_aud_arg { void *prof; void *attrs; };
+static void call_set_aud(void *p)
+{
+    struct set_aud_arg *a = (struct set_aud_arg *)p;
+    typedef HRESULT (WINAPI *sa_t)(void *, void *);
+    ((sa_t)((RawCom *)a->prof)->vtbl[3])(a->prof, a->attrs);
+}
+
+typedef HRESULT (WINAPI *pfn_MFTransTopo)(void *, const WCHAR *, void *, void **);
+struct ttopo_arg { pfn_MFTransTopo fn; void *src; void *prof; };
+static void call_ttopo(void *p)
+{
+    struct ttopo_arg *a = (struct ttopo_arg *)p;
+    void *o = NULL;
+    a->fn(a->src, L"C:\\h15_dummy.asf", a->prof, &o);
+}
+
 static void test_h15p8_sib23_h15p26(void)
 {
     HMODULE hmf = LoadLibraryA("mfplat.dll");
+    HMODULE hmf_dll = LoadLibraryA("mf.dll");
     if (!hmf) return;
+    init_ta_vtbl();
+    g_create_pd = (pfn_MFCreatePD)GetProcAddress(hmf, "MFCreatePresentationDescriptor");
 
     /* SIB-H15P6-23: TwoDOnOneDBuffer::lock_base skips Unlock() when inner Lock returns S_OK + NULL */
     g_step = "SIB-H15P6-23";
@@ -954,7 +1053,74 @@ static void test_h15p8_sib23_h15p26(void)
         }
     }
 
-    /* H15P-26a: MFCreateFileFromHandle on FILE_FLAG_OVERLAPPED handle */
+    /* H15P-8 review #3: MFCreateAggregateSource, copy_attributes, type_from_attributes SEH unwind */
+    if (hmf_dll && pCc && g_create_pd) {
+        pfn_MFAgg pAgg = (pfn_MFAgg)GetProcAddress(hmf_dll, "MFCreateAggregateSource");
+        if (pAgg) {
+            void *col = NULL;
+            if (SUCCEEDED(pCc(&col)) && col) {
+                MockMediaSrc s1 = { g_mms_vtbl, 1, 0 };
+                MockMediaSrc s2 = { g_mms_vtbl, 1, 1 };
+                typedef HRESULT (WINAPI *add_el_t)(void *, void *);
+                ((add_el_t)((RawCom *)col)->vtbl[5])(col, &s1);
+                ((add_el_t)((RawCom *)col)->vtbl[5])(col, &s2);
+                LONG refs_before = s1.refs;
+                struct agg_arg aa = { pAgg, col };
+                struct seh_node sn = { 0, 0 };
+                h15pa_seh_call(call_agg, &aa, &sn);
+                CHECK(sn.caught && sn.code == 0xE000158Au, "MFCreateAggregateSource SEH not caught");
+                CHECK(s1.refs == refs_before, "MFCreateAggregateSource SEH leaked s1 ref: before=%ld after=%ld",
+                      refs_before, s1.refs);
+                ((IUnknown *)col)->lpVtbl->Release((IUnknown *)col);
+            }
+        }
+        typedef HRESULT (WINAPI *pfn_CreateProf)(void **);
+        pfn_CreateProf pCtp = (pfn_CreateProf)GetProcAddress(hmf_dll, "MFCreateTranscodeProfile");
+        RawCom throw_attrs = { g_ta_vtbl };
+        if (pCtp) {
+            void *prof = NULL;
+            if (SUCCEEDED(pCtp(&prof)) && prof) {
+                g_copy_dest = NULL;
+                struct set_aud_arg sa = { prof, &throw_attrs };
+                struct seh_node sn = { 0, 0 };
+                h15pa_seh_call(call_set_aud, &sa, &sn);
+                CHECK(sn.caught && sn.code == 0xE000158Bu, "copy_attributes SEH not caught");
+                CHECK(g_copy_dest != NULL, "copy_attributes did not invoke CopyAllItems");
+                if (g_copy_dest) {
+                    ULONG rem = g_copy_dest->lpVtbl->Release(g_copy_dest);
+                    CHECK(rem == 0, "copy_attributes SEH leaked dest attrs: rem=%lu", rem);
+                    g_copy_dest = NULL;
+                }
+                ((IUnknown *)prof)->lpVtbl->Release((IUnknown *)prof);
+            }
+        }
+        pfn_MFTransTopo pTt = (pfn_MFTransTopo)GetProcAddress(hmf_dll, "MFCreateTranscodeTopology");
+        typedef HRESULT (WINAPI *pfn_CreateAttrs)(void **, UINT32);
+        pfn_CreateAttrs pCa = (pfn_CreateAttrs)GetProcAddress(hmf, "MFCreateAttributes");
+        if (pTt && pCa) {
+            void *cont = NULL;
+            if (SUCCEEDED(pCa(&cont, 1)) && cont) {
+                typedef HRESULT (WINAPI *set_guid_t)(void *, const GUID *, const GUID *);
+                ((set_guid_t)((RawCom *)cont)->vtbl[24])(cont, &MY_MF_TRANSCODE_CONTAINERTYPE, &MY_MFTranscodeContainerType_ASF);
+                MockMediaSrc dummy_src = { g_mms_vtbl, 1, 0 };
+                MockProfile mp = { g_mp_vtbl, cont, &throw_attrs };
+                g_copy_dest = NULL;
+                struct ttopo_arg ta = { pTt, &dummy_src, &mp };
+                struct seh_node sn = { 0, 0 };
+                h15pa_seh_call(call_ttopo, &ta, &sn);
+                CHECK(sn.caught && sn.code == 0xE000158Bu, "type_from_attributes SEH not caught");
+                CHECK(g_copy_dest != NULL, "type_from_attributes did not invoke CopyAllItems");
+                if (g_copy_dest) {
+                    ULONG rem = g_copy_dest->lpVtbl->Release(g_copy_dest);
+                    CHECK(rem == 0, "type_from_attributes SEH leaked media type: rem=%lu", rem);
+                    g_copy_dest = NULL;
+                }
+                ((IUnknown *)cont)->lpVtbl->Release((IUnknown *)cont);
+            }
+        }
+    }
+
+    /* H15P-26a: MFCreateFileFromHandle on IOCP-bound FILE_FLAG_OVERLAPPED handle */
     g_step = "H15P-26a";
     typedef HRESULT (WINAPI *pfn_FileFromHandle)(DWORD, DWORD, DWORD, HANDLE, void *, void **);
     pfn_FileFromHandle pFfh = (pfn_FileFromHandle)GetProcAddress(hmf, "MFCreateFileFromHandle");
@@ -967,6 +1133,8 @@ static void test_h15p8_sib23_h15p26(void)
                                 NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, NULL);
         CHECK(hf != INVALID_HANDLE_VALUE, "CreateFileW(OVERLAPPED) failed err=%lu", GetLastError());
         if (hf != INVALID_HANDLE_VALUE) {
+            HANDLE iocp = CreateIoCompletionPort(hf, NULL, 0x26Au, 0);
+            CHECK(iocp != NULL, "CreateIoCompletionPort(H15P-26a) failed err=%lu", GetLastError());
             void *bs = NULL;
             HRESULT hr = pFfh(3 /* READWRITE */, 0, 0, hf, NULL, &bs);
             CHECK(SUCCEEDED(hr) && bs != NULL, "MFCreateFileFromHandle(OVERLAPPED) failed: 0x%08lx", (unsigned long)hr);
@@ -987,12 +1155,20 @@ static void test_h15p8_sib23_h15p26(void)
                       "HandleByteStream::Read(OVERLAPPED) failed hr=0x%08lx rd=%lu", (unsigned long)hr, rd);
                 ((IUnknown *)bs)->lpVtbl->Release((IUnknown *)bs);
             }
+            if (iocp) {
+                DWORD cb = 0; ULONG_PTR key = 0; OVERLAPPED *pov = NULL;
+                BOOL qok = GetQueuedCompletionStatus(iocp, &cb, &key, &pov, 0);
+                CHECK(!qok && GetLastError() == WAIT_TIMEOUT,
+                      "HandleByteStream posted spurious IOCP packet! qok=%d err=%lu pov=%p",
+                      qok, GetLastError(), (void *)pov);
+                CloseHandle(iocp);
+            }
             CloseHandle(hf);
         }
         DeleteFileW(tmpfile);
     }
 
-    /* H15P-26b: NtSaveMergedKeys to FILE_FLAG_OVERLAPPED file handle */
+    /* H15P-26b: NtSaveMergedKeys to IOCP-bound FILE_FLAG_OVERLAPPED file handle */
     g_step = "H15P-26b";
     HMODULE hnt = GetModuleHandleA("ntdll.dll");
     typedef LONG (WINAPI *pfn_NtSaveMergedKeys)(HANDLE, HANDLE, HANDLE);
@@ -1012,11 +1188,21 @@ static void test_h15p8_sib23_h15p26(void)
                                 NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, NULL);
         CHECK(hf != INVALID_HANDLE_VALUE, "CreateFileW(OVERLAPPED hive) failed");
         if (hf != INVALID_HANDLE_VALUE) {
+            HANDLE iocp = CreateIoCompletionPort(hf, NULL, 0x26Bu, 0);
+            CHECK(iocp != NULL, "CreateIoCompletionPort(H15P-26b) failed err=%lu", GetLastError());
             LONG st = pSmg((HANDLE)kh, (HANDLE)kl, hf);
             CHECK(st == 0, "NtSaveMergedKeys(OVERLAPPED) failed status=0x%08lx", (unsigned long)st);
             LARGE_INTEGER sz = { 0 };
             GetFileSizeEx(hf, &sz);
             CHECK(sz.QuadPart >= 4096, "NtSaveMergedKeys(OVERLAPPED) hive too small: %lld", (long long)sz.QuadPart);
+            if (iocp) {
+                DWORD cb = 0; ULONG_PTR key = 0; OVERLAPPED *pov = NULL;
+                BOOL qok = GetQueuedCompletionStatus(iocp, &cb, &key, &pov, 0);
+                CHECK(!qok && GetLastError() == WAIT_TIMEOUT,
+                      "NtSaveMergedKeys posted spurious IOCP packet! qok=%d err=%lu pov=%p",
+                      qok, GetLastError(), (void *)pov);
+                CloseHandle(iocp);
+            }
             CloseHandle(hf);
         }
         DeleteFileW(tmpfile);

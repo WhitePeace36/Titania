@@ -662,6 +662,7 @@ std::u16string temp_hive_name(void)
 NTSTATUS copy_temp_to_handle(const std::u16string &tmp, HANDLE file)
 {
     struct Ov_ { ULONG_PTR Internal, InternalHigh; DWORD Offset, OffsetHigh; HANDLE hEvent; };
+    struct IoSc_ { Ov_ ov; int64_t ov_pos; DWORD got, put; };
     typedef HANDLE (WINAPI *CreateFileW_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *ReadFile_t)(HANDLE, void *, DWORD, DWORD *, void *);
     typedef BOOL (WINAPI *WriteFile_t)(HANDLE, const void *, DWORD, DWORD *, void *);
@@ -680,56 +681,69 @@ NTSTATUS copy_temp_to_handle(const std::u16string &tmp, HANDLE file)
     tt::Ref f_ref = tt::handle(file, TT_OBJ_FILE);
     bool is_ov = f_ref && f_ref->u.file.overlapped;
     HANDLE ev = nullptr;
-    int64_t ov_pos = 0;
     bool seekable = false;
     GetOverlappedResult_t gor = nullptr;
     SetFilePointerEx_t sfpe = nullptr;
     CloseHandle_t ch = nullptr;
+    tt::GuestScratch<IoSc_> io_sc;
+    constexpr DWORD kBufSz = 65536;
+    char *buf = (char *)tt_heap_alloc(kBufSz, false);
+    if (!io_sc || !buf) {
+        if (buf) tt_heap_free(buf);
+        if (h_ref) tt_handle_close_if(h, h_ref.get());
+        return (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
+    }
     if (is_ov) {
         auto ce = (CreateEventW_t)tt_cached_builtin(&s4, "kernel32", "CreateEventW");
         gor = (GetOverlappedResult_t)tt_cached_builtin(&s5, "kernel32", "GetOverlappedResult");
         sfpe = (SetFilePointerEx_t)tt_cached_builtin(&s6, "kernel32", "SetFilePointerEx");
         ch = (CloseHandle_t)tt_cached_builtin(&s7, "kernel32", "CloseHandle");
         if (!ce || !gor || !ch) {
+            tt_heap_free(buf);
             if (h_ref) tt_handle_close_if(h, h_ref.get());
             return ST_UNSUCCESSFUL;
         }
         ev = ce(nullptr, TRUE, FALSE, nullptr);
         if (!ev) {
+            tt_heap_free(buf);
             if (h_ref) tt_handle_close_if(h, h_ref.get());
             return ST_UNSUCCESSFUL;
         }
-        if (sfpe && sfpe(file, 0, &ov_pos, 1 /* FILE_CURRENT */)) seekable = true;
+        if (sfpe && sfpe(file, 0, &io_sc->ov_pos, 1 /* FILE_CURRENT */)) seekable = true;
     }
-    std::vector<char> b(65536);
-    DWORD got = 0, put = 0;
+    int64_t ov_pos = io_sc->ov_pos;
     NTSTATUS st = ST_OK;
     for (;;) {
-        if (!rf(h, b.data(), (DWORD)b.size(), &got, nullptr)) {
+        io_sc->got = 0;
+        if (!rf(h, buf, kBufSz, &io_sc->got, nullptr)) {
             DWORD err = tt_get_last_error();
             st = err ? reg_error_status((LONG)err) : ST_UNSUCCESSFUL;
             break;
         }
+        DWORD got = io_sc->got;
         if (!got) break;
+        io_sc->put = 0;
         BOOL wok;
         if (is_ov) {
-            Ov_ ov{};
-            ov.Offset = (DWORD)ov_pos;
-            ov.OffsetHigh = (DWORD)((uint64_t)ov_pos >> 32);
-            ov.hEvent = ev;
-            wok = wf(file, b.data(), got, &put, &ov);
+            io_sc->ov = {};
+            io_sc->ov.Offset = (DWORD)ov_pos;
+            io_sc->ov.OffsetHigh = (DWORD)((uint64_t)ov_pos >> 32);
+            /* bit 0 suppresses IOCP posting so internal sync I/O never posts a dead OVERLAPPED* */
+            io_sc->ov.hEvent = (HANDLE)((uintptr_t)ev | 1u);
+            wok = wf(file, buf, got, &io_sc->put, &io_sc->ov);
             if (!wok && tt_get_last_error() == 997 /* ERROR_IO_PENDING */)
-                wok = gor(file, &ov, &put, TRUE);
-            if (wok) ov_pos += put;
+                wok = gor(file, &io_sc->ov, &io_sc->put, TRUE);
+            if (wok) ov_pos += io_sc->put;
         } else {
-            wok = wf(file, b.data(), got, &put, nullptr);
+            wok = wf(file, buf, got, &io_sc->put, nullptr);
         }
-        if (!wok || put != got) {
+        if (!wok || io_sc->put != got) {
             DWORD err = tt_get_last_error();
             st = err ? reg_error_status((LONG)err) : ST_UNSUCCESSFUL;
             break;
         }
     }
+    tt_heap_free(buf);
     if (is_ov && seekable && sfpe) sfpe(file, ov_pos, nullptr, 0 /* FILE_BEGIN */);
     if (ev && ch) ch(ev);
     if (h_ref) tt_handle_close_if(h, h_ref.get());

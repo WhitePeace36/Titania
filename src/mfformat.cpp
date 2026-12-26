@@ -2471,24 +2471,7 @@ public:
                 HRESULT ohr = E_NOINTERFACE;
                 if (tt_probe_com_iface(dm9, 10, true)) {
                     { tt::AppCall app; ohr = dm9->OpenDeviceHandle(&h); }
-                    if (ohr >= 0 && h) {
-                        using DevHandle = std::pair<IDirect3DDeviceManager9_evr *, HANDLE>;
-                        auto *dh = new (std::nothrow) DevHandle(dm9, h);
-                        if (dh) {
-                            refs.hold(dh, [](void *q) {
-                                auto *p = static_cast<DevHandle *>(q);
-                                IDirect3DDeviceManager9_evr *d = p->first;
-                                HANDLE hh = p->second;
-                                delete p;
-                                tt::AppCall a;
-                                d->CloseDeviceHandle(hh);
-                            });
-                            refs.undo(dh);
-                        } else {
-                            tt::AppCall app;
-                            dm9->CloseDeviceHandle(h);
-                        }
-                    }
+                    if (ohr >= 0 && h) { tt::AppCall app; dm9->CloseDeviceHandle(h); }
                 }
                 refs.undo(dm9);
                 if (ohr < 0) return ohr;

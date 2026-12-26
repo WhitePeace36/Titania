@@ -1957,10 +1957,14 @@ HRESULT copy_attributes(IMFAttributes_ *src, IMFAttributes_ **out)
     *out = nullptr;
     if (!src) return S_OK;
     if (!tt_probe_com_iface(src, 33, true)) return E_INVALIDARG;
+    tt::CallRefs refs;
     IMFAttributes_ *a = nullptr;
     HRESULT hr = tt_mf_create_attributes(&a);
-    if (hr >= 0) { tt::AppCall app; hr = src->CopyAllItems(a); }
-    if (hr < 0) { if (a) a->Release(); return hr; }
+    if (hr < 0 || !a) return hr < 0 ? hr : E_OUTOFMEMORY;
+    refs.hold(a, [](void *q) { static_cast<IMFAttributes_ *>(q)->Release(); });
+    { tt::AppCall app; hr = src->CopyAllItems(a); }
+    if (hr < 0) return hr;
+    refs.give(a);
     *out = a;
     return S_OK;
 }
@@ -2020,11 +2024,15 @@ HRESULT type_from_attributes(IMFAttributes_ *attrs, const GUID &major, IMFMediaT
     *out = nullptr;
     if (!attrs) return S_OK;
     if (!tt_probe_com_iface(attrs, 33, true)) return E_INVALIDARG;
+    tt::CallRefs refs;
     IMFMediaType_ *t = nullptr;
     HRESULT hr = tt_mf_create_media_type(&t);
-    if (hr >= 0) { tt::AppCall app; hr = attrs->CopyAllItems(t); }
+    if (hr < 0 || !t) return hr < 0 ? hr : E_OUTOFMEMORY;
+    refs.hold(t, [](void *q) { static_cast<IMFMediaType_ *>(q)->Release(); });
+    { tt::AppCall app; hr = attrs->CopyAllItems(t); }
     if (hr >= 0) hr = t->SetGUID(MF_MT_MAJOR_TYPE, major);
-    if (hr < 0) { if (t) t->Release(); return hr; }
+    if (hr < 0) return hr;
+    refs.give(t);
     *out = t;
     return S_OK;
 }
@@ -2785,10 +2793,13 @@ static WINAPI HRESULT tt_MFCreateAggregateSource(IMFCollection_ *sources, IMFMed
     *out = nullptr;
     if (!sources) return E_POINTER;
     if (!tt_probe_com_iface(sources, 5, true)) return E_INVALIDARG;
+    tt::CallRefs refs;
     AggregateSource *s = new (std::nothrow) AggregateSource;
     if (!s) return E_OUTOFMEMORY;
+    refs.hold(s, [](void *q) { static_cast<AggregateSource *>(q)->Release(); });
     HRESULT hr = s->init(sources);
-    if (hr < 0) { s->Release(); return hr; }   /* do not shut down caller's valid member sources */
+    if (hr < 0) return hr;   /* do not shut down caller's valid member sources */
+    refs.give(s);
     *out = s;
     return S_OK;
 }
@@ -3685,40 +3696,44 @@ public:
         tt::Ref fref = tt::handle(dup, TT_OBJ_FILE);
         bool is_ov = fref && fref->u.file.overlapped;
         HANDLE ev = nullptr;
-        LONGLONG ov_pos = 0;
         bool seekable = false;
         struct Ov_ { ULONG_PTR Internal, InternalHigh; DWORD Offset, OffsetHigh; HANDLE hEvent; };
+        struct IoSc_ { Ov_ ov; LONGLONG ov_pos; DWORD xfer; BYTE chunk[8192]; };
+        tt::GuestScratch<IoSc_> io_sc;
+        if (!io_sc) { ch(dup); return E_OUTOFMEMORY; }
         auto gor = (BOOL (WINAPI *)(HANDLE, Ov_ *, DWORD *, BOOL))tt_mfx_fn("kernel32", "GetOverlappedResult");
         auto sfpe = (BOOL (WINAPI *)(HANDLE, LONGLONG, LONGLONG *, DWORD))tt_mfx_fn("kernel32", "SetFilePointerEx");
         if (is_ov) {
             auto ce = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))tt_mfx_fn("kernel32", "CreateEventW");
             if (!ce || !gor || !(ev = ce(nullptr, TRUE, FALSE, nullptr))) { ch(dup); return E_FAIL; }
-            if (sfpe && sfpe(dup, 0, &ov_pos, 1 /* FILE_CURRENT */)) seekable = true;
+            if (sfpe && sfpe(dup, 0, &io_sc->ov_pos, 1 /* FILE_CURRENT */)) seekable = true;
         }
-        BYTE chunk[8192];
+        LONGLONG ov_pos = io_sc->ov_pos;
         ULONG total = 0;
         HRESULT hr = S_OK;
         while (total < n) {
             if (__atomic_load_n(&closed_, __ATOMIC_ACQUIRE)) { hr = total ? S_OK : E_HANDLE_; break; }
-            DWORD step = (n - total) > sizeof(chunk) ? (DWORD)sizeof(chunk) : (DWORD)(n - total);
-            DWORD rd = 0;
+            DWORD step = (n - total) > sizeof(io_sc->chunk) ? (DWORD)sizeof(io_sc->chunk) : (DWORD)(n - total);
+            io_sc->xfer = 0;
             BOOL ok;
             if (is_ov) {
-                Ov_ ov{};
-                ov.Offset = (DWORD)ov_pos;
-                ov.OffsetHigh = (DWORD)((uint64_t)ov_pos >> 32);
-                ov.hEvent = ev;
-                ok = rf(dup, chunk, step, &rd, &ov);
+                io_sc->ov = {};
+                io_sc->ov.Offset = (DWORD)ov_pos;
+                io_sc->ov.OffsetHigh = (DWORD)((uint64_t)ov_pos >> 32);
+                /* bit 0 suppresses IOCP posting so internal sync I/O never posts a dead OVERLAPPED* */
+                io_sc->ov.hEvent = (HANDLE)((uintptr_t)ev | 1u);
+                ok = rf(dup, io_sc->chunk, step, &io_sc->xfer, &io_sc->ov);
                 if (!ok && tt_get_last_error() == 997 /* ERROR_IO_PENDING */)
-                    ok = gor(dup, &ov, &rd, TRUE);
-                if (!ok && tt_get_last_error() == 38 /* ERROR_HANDLE_EOF */) { rd = 0; break; }
-                if (ok) ov_pos += rd;
+                    ok = gor(dup, &io_sc->ov, &io_sc->xfer, TRUE);
+                if (!ok && tt_get_last_error() == 38 /* ERROR_HANDLE_EOF */) { io_sc->xfer = 0; break; }
+                if (ok) ov_pos += io_sc->xfer;
             } else {
-                ok = rf(dup, chunk, step, &rd, nullptr);
+                ok = rf(dup, io_sc->chunk, step, &io_sc->xfer, nullptr);
             }
             if (!ok) { hr = total ? S_OK : E_FAIL; break; }
+            DWORD rd = io_sc->xfer;
             if (rd == 0) break;
-            memcpy(buf + total, chunk, rd);
+            memcpy(buf + total, io_sc->chunk, rd);
             total += rd;
             if (rd < step) break;
         }
@@ -3778,38 +3793,42 @@ public:
         tt::Ref fref = tt::handle(dup, TT_OBJ_FILE);
         bool is_ov = fref && fref->u.file.overlapped;
         HANDLE ev = nullptr;
-        LONGLONG ov_pos = 0;
         bool seekable = false;
         struct Ov_ { ULONG_PTR Internal, InternalHigh; DWORD Offset, OffsetHigh; HANDLE hEvent; };
+        struct IoSc_ { Ov_ ov; LONGLONG ov_pos; DWORD xfer; BYTE chunk[8192]; };
+        tt::GuestScratch<IoSc_> io_sc;
+        if (!io_sc) { ch(dup); return E_OUTOFMEMORY; }
         auto gor = (BOOL (WINAPI *)(HANDLE, Ov_ *, DWORD *, BOOL))tt_mfx_fn("kernel32", "GetOverlappedResult");
         auto sfpe = (BOOL (WINAPI *)(HANDLE, LONGLONG, LONGLONG *, DWORD))tt_mfx_fn("kernel32", "SetFilePointerEx");
         if (is_ov) {
             auto ce = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))tt_mfx_fn("kernel32", "CreateEventW");
             if (!ce || !gor || !(ev = ce(nullptr, TRUE, FALSE, nullptr))) { ch(dup); return E_FAIL; }
-            if (sfpe && sfpe(dup, 0, &ov_pos, 1 /* FILE_CURRENT */)) seekable = true;
+            if (sfpe && sfpe(dup, 0, &io_sc->ov_pos, 1 /* FILE_CURRENT */)) seekable = true;
         }
-        BYTE chunk[8192];
+        LONGLONG ov_pos = io_sc->ov_pos;
         ULONG total = 0;
         HRESULT hr = S_OK;
         while (total < n) {
             if (__atomic_load_n(&closed_, __ATOMIC_ACQUIRE)) { hr = total ? S_OK : E_HANDLE_; break; }
-            DWORD step = (n - total) > sizeof(chunk) ? (DWORD)sizeof(chunk) : (DWORD)(n - total);
-            memcpy(chunk, buf + total, step);
-            DWORD wrote = 0;
+            DWORD step = (n - total) > sizeof(io_sc->chunk) ? (DWORD)sizeof(io_sc->chunk) : (DWORD)(n - total);
+            memcpy(io_sc->chunk, buf + total, step);
+            io_sc->xfer = 0;
             BOOL ok;
             if (is_ov) {
-                Ov_ ov{};
-                ov.Offset = (DWORD)ov_pos;
-                ov.OffsetHigh = (DWORD)((uint64_t)ov_pos >> 32);
-                ov.hEvent = ev;
-                ok = wf(dup, chunk, step, &wrote, &ov);
+                io_sc->ov = {};
+                io_sc->ov.Offset = (DWORD)ov_pos;
+                io_sc->ov.OffsetHigh = (DWORD)((uint64_t)ov_pos >> 32);
+                /* bit 0 suppresses IOCP posting so internal sync I/O never posts a dead OVERLAPPED* */
+                io_sc->ov.hEvent = (HANDLE)((uintptr_t)ev | 1u);
+                ok = wf(dup, io_sc->chunk, step, &io_sc->xfer, &io_sc->ov);
                 if (!ok && tt_get_last_error() == 997 /* ERROR_IO_PENDING */)
-                    ok = gor(dup, &ov, &wrote, TRUE);
-                if (ok) ov_pos += wrote;
+                    ok = gor(dup, &io_sc->ov, &io_sc->xfer, TRUE);
+                if (ok) ov_pos += io_sc->xfer;
             } else {
-                ok = wf(dup, chunk, step, &wrote, nullptr);
+                ok = wf(dup, io_sc->chunk, step, &io_sc->xfer, nullptr);
             }
             if (!ok) { hr = total ? S_OK : E_FAIL; break; }
+            DWORD wrote = io_sc->xfer;
             total += wrote;
             if (wrote < step) break;
         }
