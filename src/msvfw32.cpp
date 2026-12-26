@@ -2995,10 +2995,10 @@ static WINAPI HANDLE tt_ICImageDecompress(HANDLE hic, UINT uiFlags, BITMAPINFO_ 
         std::vector<uint8_t> tmp = dib_header_copy(lpbiIn);
         if (tmp.empty()) return nullptr;
         in_hdr_sz = tmp.size();
-        in_hdr = (uint8_t *)malloc(in_hdr_sz);
+        in_hdr = (uint8_t *)tt_heap_alloc(in_hdr_sz, false);
         if (!in_hdr) return nullptr;
         memcpy(in_hdr, tmp.data(), in_hdr_sz);
-        refs.hold(in_hdr, free);
+        refs.hold(in_hdr, [](void *p) { tt_heap_free(p); });
     }
     if (!lpBits) lpBits = (uint8_t *)lpbiIn + in_hdr_sz;
     auto *in_bi = (BITMAPINFOHEADER_ *)in_hdr;
@@ -3009,10 +3009,10 @@ static WINAPI HANDLE tt_ICImageDecompress(HANDLE hic, UINT uiFlags, BITMAPINFO_ 
         std::vector<uint8_t> tmp = dib_header_copy(lpbiOut);
         if (tmp.empty()) return nullptr;
         out_hdr_sz = tmp.size();
-        out_hdr_buf = (uint8_t *)malloc(out_hdr_sz);
+        out_hdr_buf = (uint8_t *)tt_heap_alloc(out_hdr_sz, false);
         if (!out_hdr_buf) return nullptr;
         memcpy(out_hdr_buf, tmp.data(), out_hdr_sz);
-        refs.hold(out_hdr_buf, free);
+        refs.hold(out_hdr_buf, [](void *p) { tt_heap_free(p); });
     }
     bool opened_here = false;
     if (!hic) {
@@ -3026,9 +3026,9 @@ static WINAPI HANDLE tt_ICImageDecompress(HANDLE hic, UINT uiFlags, BITMAPINFO_ 
         LRESULT sz = tt_ICSendMessage(hic, ICM_DECOMPRESS_GET_FORMAT_, (DWORD_PTR)in_bi, 0);
         if (sz < (LRESULT)sizeof(BITMAPINFOHEADER_) || sz > 65536) return nullptr;
         out_hdr_sz = (size_t)sz;
-        out_hdr_buf = (uint8_t *)calloc(1, out_hdr_sz);
+        out_hdr_buf = (uint8_t *)tt_heap_alloc(out_hdr_sz, true);
         if (!out_hdr_buf) return nullptr;
-        refs.hold(out_hdr_buf, free);
+        refs.hold(out_hdr_buf, [](void *p) { tt_heap_free(p); });
         if (tt_ICSendMessage(hic, ICM_DECOMPRESS_GET_FORMAT_, (DWORD_PTR)in_bi, (DWORD_PTR)out_hdr_buf) != ICERR_OK_)
             return nullptr;
     }
@@ -3080,10 +3080,10 @@ static WINAPI HANDLE tt_ICImageCompress(HANDLE hic, UINT uiFlags, BITMAPINFO_ *l
         std::vector<uint8_t> tmp = dib_header_copy(lpbiIn);
         if (tmp.empty()) return nullptr;
         in_hdr_sz = tmp.size();
-        in_hdr = (uint8_t *)malloc(in_hdr_sz);
+        in_hdr = (uint8_t *)tt_heap_alloc(in_hdr_sz, false);
         if (!in_hdr) return nullptr;
         memcpy(in_hdr, tmp.data(), in_hdr_sz);
-        refs.hold(in_hdr, free);
+        refs.hold(in_hdr, [](void *p) { tt_heap_free(p); });
     }
     if (!lpBits) lpBits = (uint8_t *)lpbiIn + in_hdr_sz;
     auto *in_bi = (BITMAPINFOHEADER_ *)in_hdr;
@@ -3094,17 +3094,17 @@ static WINAPI HANDLE tt_ICImageCompress(HANDLE hic, UINT uiFlags, BITMAPINFO_ *l
         std::vector<uint8_t> tmp = dib_header_copy(lpbiOut);
         if (tmp.empty()) return nullptr;
         out_hdr_sz = tmp.size();
-        out_hdr_buf = (uint8_t *)malloc(out_hdr_sz);
+        out_hdr_buf = (uint8_t *)tt_heap_alloc(out_hdr_sz, false);
         if (!out_hdr_buf) return nullptr;
         memcpy(out_hdr_buf, tmp.data(), out_hdr_sz);
-        refs.hold(out_hdr_buf, free);
+        refs.hold(out_hdr_buf, [](void *p) { tt_heap_free(p); });
     } else {
         LRESULT sz = tt_ICSendMessage(hic, ICM_COMPRESS_GET_FORMAT_, (DWORD_PTR)in_bi, 0);
         if (sz < (LRESULT)sizeof(BITMAPINFOHEADER_) || sz > 65536) return nullptr;
         out_hdr_sz = (size_t)sz;
-        out_hdr_buf = (uint8_t *)calloc(1, out_hdr_sz);
+        out_hdr_buf = (uint8_t *)tt_heap_alloc(out_hdr_sz, true);
         if (!out_hdr_buf) return nullptr;
-        refs.hold(out_hdr_buf, free);
+        refs.hold(out_hdr_buf, [](void *p) { tt_heap_free(p); });
         if (tt_ICSendMessage(hic, ICM_COMPRESS_GET_FORMAT_, (DWORD_PTR)in_bi, (DWORD_PTR)out_hdr_buf) != ICERR_OK_)
             return nullptr;
     }
@@ -3392,16 +3392,20 @@ static BOOL drawdib_begin_locked(DrawDibState *dd, HDC hdc, int dxDst, int dyDst
         /* a codec whose only output has 8 bits writes its colours too (bug: behind a bare header on our stack) */
         tt::CallRefs hic_refs;
         size_t out_cap = sizeof(BITMAPINFOHEADER_) + 256 * sizeof(RGBQUAD_);
-        uint8_t *out_raw = (uint8_t *)calloc(1, out_cap);
-        if (!out_raw) return FALSE;
-        hic_refs.hold(out_raw, free);
+        size_t in_aligned = (in_hdr_sz + 7u) & ~size_t(7u);
+        uint8_t *g_hdrs = (uint8_t *)tt_heap_alloc(in_aligned + out_cap, true);
+        if (!g_hdrs) return FALSE;
+        hic_refs.hold(g_hdrs, [](void *p) { tt_heap_free(p); });
+        memcpy(g_hdrs, lpbi, in_hdr_sz);
+        auto *g_in_bi = (BITMAPINFOHEADER_ *)g_hdrs;
+        uint8_t *out_raw = g_hdrs + in_aligned;
         auto *out_bi = (BITMAPINFOHEADER_ *)out_raw;
-        { tt::CallOut app; new_hic = tt_ICGetDisplayFormat(nullptr, lpbi, out_bi, 32, 0, 0); }
+        { tt::CallOut app; new_hic = tt_ICGetDisplayFormat(nullptr, g_in_bi, out_bi, 32, 0, 0); }
         if (!new_hic) return FALSE;
         hic_refs.hold(new_hic, [](void *p) { tt_ICClose((HANDLE)p); });
         out_bi->biSize = sizeof(BITMAPINFOHEADER_);
         LRESULT begun;
-        { tt::CallOut app; begun = tt_ICSendMessage(new_hic, ICM_DECOMPRESS_BEGIN_, (DWORD_PTR)lpbi, (DWORD_PTR)out_bi); }
+        { tt::CallOut app; begun = tt_ICSendMessage(new_hic, ICM_DECOMPRESS_BEGIN_, (DWORD_PTR)g_in_bi, (DWORD_PTR)out_bi); }
         if (begun != ICERR_OK_) return FALSE;
         new_hic_begun = true;
         const size_t n = dib_header_bytes(out_bi);
@@ -3576,24 +3580,33 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
             if (!dib_image_bytes(out_bi, &out_img_bytes)) break;
 
             tt::CallRefs draw_refs;
-            uint8_t *frame_raw = (uint8_t *)calloc(1, out_img_bytes);
+            uint8_t *frame_raw = (uint8_t *)tt_heap_alloc(out_img_bytes, true);
             if (!frame_raw) break;
-            draw_refs.hold(frame_raw, free);
+            draw_refs.hold(frame_raw, [](void *p) { tt_heap_free(p); });
             int64_t t_decomp = 0;
             if (dd->hic) {
                 /* the codec works on a copy; without a size (0) on the program's picture itself */
                 const size_t in_size = eff_bi->biSizeImage;
                 if (in_size > MAX_DIB_BYTES || !tt_mem_readable(lpBits, in_size ? in_size : 1u)) break;
-                uint8_t *data_raw = in_size ? (uint8_t *)malloc(in_size) : nullptr;
+                uint8_t *data_raw = in_size ? (uint8_t *)tt_heap_alloc(in_size, false) : nullptr;
                 if (in_size && !data_raw) break;
-                if (data_raw) draw_refs.hold(data_raw, free);
+                if (data_raw) draw_refs.hold(data_raw, [](void *p) { tt_heap_free(p); });
                 if (in_size && !tt_peek_copy(data_raw, lpBits, in_size)) break;
+                size_t eff_hdr_sz = !bi_snap.empty() ? bi_snap.size() : in_hdr.size();
+                size_t eff_aligned = (eff_hdr_sz + 7u) & ~size_t(7u);
+                uint8_t *g_hdrs = (uint8_t *)tt_heap_alloc(eff_aligned + out_hdr.size(), false);
+                if (!g_hdrs) break;
+                draw_refs.hold(g_hdrs, [](void *p) { tt_heap_free(p); });
+                memcpy(g_hdrs, eff_bi, eff_hdr_sz);
+                memcpy(g_hdrs + eff_aligned, out_bi, out_hdr.size());
+                auto *g_in_bi = (BITMAPINFOHEADER_ *)g_hdrs;
+                auto *g_out_bi = (BITMAPINFOHEADER_ *)(g_hdrs + eff_aligned);
                 int64_t td0 = monotonic_ms();
                 DWORD ic_flags = 0;
                 if (wFlags & DDF_HURRYUP_) ic_flags |= ICDECOMPRESS_HURRYUP_;
                 if (wFlags & DDF_NOTKEYFRAME_) ic_flags |= ICDECOMPRESS_NOTKEYFRAME_;
                 DWORD dr;
-                { tt::CallOut app; dr = tt_ICDecompress(dd->hic, ic_flags, eff_bi, in_size ? data_raw : lpBits, out_bi, frame_raw); }
+                { tt::CallOut app; dr = tt_ICDecompress(dd->hic, ic_flags, g_in_bi, in_size ? data_raw : lpBits, g_out_bi, frame_raw); }
                 t_decomp = monotonic_ms() - td0;
                 if (dr == (DWORD)ICERR_DONTDRAW_) {
                     dd->timing.timeCount++;

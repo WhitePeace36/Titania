@@ -15482,3 +15482,11 @@ src/p2_launcher_ui_classes.cpp  ^test_h16m_ado_1440\b
 src/mapi32.cpp                  ^test_h16m_ado_1440\b
 src/winscard.cpp                ^test_h16m_ado_1440\b
 src/odbc32.cpp                  ^test_h16m_ado_1440\b
+
+# test_h16m_dmus_1440: Hunt-16 P5C (H16M-1/2/8/9/10/11: dmusic, d3drm, dplay, avifil32, msvfw32)
+tests/test_h16m_dmus_1440.c ^test_h16m_dmus_1440\b
+src/dmusic.cpp              ^test_h16m_dmus_1440\b
+src/d3drm.cpp               ^test_h16m_dmus_1440\b
+src/dplay.cpp               ^test_h16m_dmus_1440\b
+src/avifil32.cpp            ^test_h16m_dmus_1440\b
+src/msvfw32.cpp             ^test_h16m_dmus_1440\b

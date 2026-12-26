@@ -1306,14 +1306,36 @@ static HRESULT WINAPI dp8net_EnumHosts(DP8NetObj *s, void *pAppDesc, void *pHost
         }
     }
     if (match_desc.valid && handler && tt_code_callable((const void *)handler)) {
-        auto *desc_copy = new (std::nothrow) DP8AppDescCopy(std::move(match_desc));
-        if (desc_copy) {
-            desc_copy->fixup();
+        auto align8 = [](size_t n) -> size_t { return (n + 7u) & ~size_t(7u); };
+        size_t off_sn   = align8(sizeof(DPN_APPLICATION_DESC_));
+        size_t sn_bytes = match_desc.session_name.size() * sizeof(WCHAR);
+        size_t off_pw   = align8(off_sn + sn_bytes);
+        size_t pw_bytes = match_desc.password.size() * sizeof(WCHAR);
+        size_t off_res  = align8(off_pw + pw_bytes);
+        size_t res_bytes = match_desc.reserved_data.size();
+        size_t off_ares = align8(off_res + res_bytes);
+        size_t ares_bytes = match_desc.app_reserved_data.size();
+        BYTE *gdesc_raw = (BYTE *)tt_heap_alloc(off_ares + ares_bytes, true);
+        if (gdesc_raw) {
+            auto *gdesc = (DPN_APPLICATION_DESC_ *)gdesc_raw;
+            *gdesc = match_desc.desc;
+            gdesc->pwszSessionName = nullptr;
+            gdesc->pwszPassword = nullptr;
+            gdesc->pvReservedData = nullptr;
+            gdesc->pvApplicationReservedData = nullptr;
+            if (sn_bytes) { memcpy(gdesc_raw + off_sn, match_desc.session_name.data(), sn_bytes); gdesc->pwszSessionName = (WCHAR *)(gdesc_raw + off_sn); }
+            if (pw_bytes) { memcpy(gdesc_raw + off_pw, match_desc.password.data(), pw_bytes); gdesc->pwszPassword = (WCHAR *)(gdesc_raw + off_pw); }
+            if (res_bytes) { memcpy(gdesc_raw + off_res, match_desc.reserved_data.data(), res_bytes); gdesc->pvReservedData = gdesc_raw + off_res; }
+            if (ares_bytes) { memcpy(gdesc_raw + off_ares, match_desc.app_reserved_data.data(), ares_bytes); gdesc->pvApplicationReservedData = gdesc_raw + off_ares; }
+            match_desc.session_name.clear(); match_desc.session_name.shrink_to_fit();
+            match_desc.password.clear(); match_desc.password.shrink_to_fit();
+            match_desc.reserved_data.clear(); match_desc.reserved_data.shrink_to_fit();
+            match_desc.app_reserved_data.clear(); match_desc.app_reserved_data.shrink_to_fit();
             DP8AddressObj *sender = dp8addr_create_obj();
             DP8AddressObj *dev = dp8addr_create_obj();
             dp8net_AddRef(s);
             tt::UnwindUndo self_undo(s, [](void *p) { dp8net_Release((DP8NetObj *)p); });
-            tt::UnwindUndo desc_undo(desc_copy, [](void *p) { delete static_cast<DP8AppDescCopy *>(p); }, true);
+            tt::UnwindUndo desc_undo(gdesc_raw, [](void *p) { tt_heap_free(p); }, true);
             tt::UnwindUndo snd_undo(sender, [](void *p) { if (p) dp8addr_Release((DP8AddressObj *)p); });
             tt::UnwindUndo dev_undo(dev, [](void *p) { if (p) dp8addr_Release((DP8AddressObj *)p); });
             if (sender && dev) {
@@ -1325,7 +1347,7 @@ static HRESULT WINAPI dp8net_EnumHosts(DP8NetObj *s, void *pAppDesc, void *pHost
                 resp.dwSize = sizeof(resp);
                 resp.pAddressSender = sender;
                 resp.pAddressDevice = dev;
-                resp.pApplicationDescription = &desc_copy->desc;
+                resp.pApplicationDescription = gdesc;
                 resp.pvUserContext = pvUserContext;
                 int reps = sync ? (dwEnumCount >= 2 ? 2 : 1) : 1;
                 for (int i = 0; i < reps; i++) {
@@ -1338,7 +1360,7 @@ static HRESULT WINAPI dp8net_EnumHosts(DP8NetObj *s, void *pAppDesc, void *pHost
             desc_undo.end();
             if (dev) dp8addr_Release(dev);
             if (sender) dp8addr_Release(sender);
-            delete desc_copy;
+            tt_heap_free(gdesc_raw);
             self_undo.end();
             dp8net_Release(s);
         }
@@ -2133,26 +2155,44 @@ static HRESULT dp4_enum_group_players_impl(DP4Obj *s, DWORD groupId, GUID *, voi
             snap->push_back(pit->second);
         }
     }
+    size_t name_cap = 0;
+    for (const auto &p : *snap) {
+        size_t s1 = ansi ? (p.short_name.empty() ? 0u : p.short_name.size() + 1u)
+                         : (p.short_name_w.empty() ? 0u : p.short_name_w.size() * sizeof(WCHAR));
+        size_t s2 = ansi ? (p.long_name.empty() ? 0u : p.long_name.size() + 1u)
+                         : (p.long_name_w.empty() ? 0u : p.long_name_w.size() * sizeof(WCHAR));
+        size_t need = ((s1 + 7u) & ~size_t(7u)) + s2;
+        if (need > name_cap) name_cap = need;
+    }
+    BYTE *gbuf = name_cap ? (BYTE *)tt_heap_alloc(name_cap, false) : nullptr;
+    if (name_cap && !gbuf) { delete snap; return E_OUTOFMEMORY; }
     tt::UnwindUndo self_undo(s, [](void *p) { dp4_Release((DP4Obj *)p); });
     dp4_AddRef(s);
     tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<std::vector<DPPlayer> *>(p); }, true);
+    tt::UnwindUndo gbuf_undo(gbuf, [](void *p) { if (p) tt_heap_free(p); }, true);
     using EnumPlayersCb = BOOL (WINAPI *)(DWORD, DWORD, const DPNAME_ *, DWORD, void *);
     auto cb = (EnumPlayersCb)cb_ptr;
     for (auto &p : *snap) {
         DPNAME_ dn{};
         dn.dwSize = sizeof(dn);
         if (ansi) {
-            dn.lpszShortNameA = p.short_name.empty() ? nullptr : const_cast<char *>(p.short_name.c_str());
-            dn.lpszLongNameA = p.long_name.empty() ? nullptr : const_cast<char *>(p.long_name.c_str());
+            size_t s1 = p.short_name.empty() ? 0u : p.short_name.size() + 1u;
+            size_t s2 = p.long_name.empty() ? 0u : p.long_name.size() + 1u;
+            if (s1) { memcpy(gbuf, p.short_name.c_str(), s1); dn.lpszShortNameA = (char *)gbuf; }
+            if (s2) { size_t off2 = (s1 + 7u) & ~size_t(7u); memcpy(gbuf + off2, p.long_name.c_str(), s2); dn.lpszLongNameA = (char *)(gbuf + off2); }
         } else {
-            dn.lpszShortName = p.short_name_w.empty() ? nullptr : p.short_name_w.data();
-            dn.lpszLongName = p.long_name_w.empty() ? nullptr : p.long_name_w.data();
+            size_t s1 = p.short_name_w.empty() ? 0u : p.short_name_w.size() * sizeof(WCHAR);
+            size_t s2 = p.long_name_w.empty() ? 0u : p.long_name_w.size() * sizeof(WCHAR);
+            if (s1) { memcpy(gbuf, p.short_name_w.data(), s1); dn.lpszShortName = (WCHAR *)gbuf; }
+            if (s2) { size_t off2 = (s1 + 7u) & ~size_t(7u); memcpy(gbuf + off2, p.long_name_w.data(), s2); dn.lpszLongName = (WCHAR *)(gbuf + off2); }
         }
         DWORD cb_flags = p.is_local ? p.flags : ((p.flags & ~0x8u) | 0x10u);
         BOOL cont;
         { tt::AppCall app; cont = cb(p.id, 1u /* DPPLAYERTYPE_PLAYER */, &dn, cb_flags, ctx); }
         if (!cont) break;
     }
+    gbuf_undo.end();
+    if (gbuf) tt_heap_free(gbuf);
     snap_undo.end();
     delete snap;
     self_undo.end();
@@ -2181,20 +2221,36 @@ static HRESULT dp4_enum_players_or_groups_impl(DP4Obj *s, GUID *, void *cb_ptr, 
             snap->push_back(kv.second);
         }
     }
+    size_t name_cap = 0;
+    for (const auto &p : *snap) {
+        size_t s1 = ansi ? (p.short_name.empty() ? 0u : p.short_name.size() + 1u)
+                         : (p.short_name_w.empty() ? 0u : p.short_name_w.size() * sizeof(WCHAR));
+        size_t s2 = ansi ? (p.long_name.empty() ? 0u : p.long_name.size() + 1u)
+                         : (p.long_name_w.empty() ? 0u : p.long_name_w.size() * sizeof(WCHAR));
+        size_t need = ((s1 + 7u) & ~size_t(7u)) + s2;
+        if (need > name_cap) name_cap = need;
+    }
+    BYTE *gbuf = name_cap ? (BYTE *)tt_heap_alloc(name_cap, false) : nullptr;
+    if (name_cap && !gbuf) { delete snap; return E_OUTOFMEMORY; }
     tt::UnwindUndo self_undo(s, [](void *p) { dp4_Release((DP4Obj *)p); });
     dp4_AddRef(s);
     tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<std::vector<DPPlayer> *>(p); }, true);
+    tt::UnwindUndo gbuf_undo(gbuf, [](void *p) { if (p) tt_heap_free(p); }, true);
     using EnumPlayersCb = BOOL (WINAPI *)(DWORD, DWORD, const DPNAME_ *, DWORD, void *);
     auto cb = (EnumPlayersCb)cb_ptr;
     for (auto &p : *snap) {
         DPNAME_ dn{};
         dn.dwSize = sizeof(dn);
         if (ansi) {
-            dn.lpszShortNameA = p.short_name.empty() ? nullptr : const_cast<char *>(p.short_name.c_str());
-            dn.lpszLongNameA = p.long_name.empty() ? nullptr : const_cast<char *>(p.long_name.c_str());
+            size_t s1 = p.short_name.empty() ? 0u : p.short_name.size() + 1u;
+            size_t s2 = p.long_name.empty() ? 0u : p.long_name.size() + 1u;
+            if (s1) { memcpy(gbuf, p.short_name.c_str(), s1); dn.lpszShortNameA = (char *)gbuf; }
+            if (s2) { size_t off2 = (s1 + 7u) & ~size_t(7u); memcpy(gbuf + off2, p.long_name.c_str(), s2); dn.lpszLongNameA = (char *)(gbuf + off2); }
         } else {
-            dn.lpszShortName = p.short_name_w.empty() ? nullptr : p.short_name_w.data();
-            dn.lpszLongName = p.long_name_w.empty() ? nullptr : p.long_name_w.data();
+            size_t s1 = p.short_name_w.empty() ? 0u : p.short_name_w.size() * sizeof(WCHAR);
+            size_t s2 = p.long_name_w.empty() ? 0u : p.long_name_w.size() * sizeof(WCHAR);
+            if (s1) { memcpy(gbuf, p.short_name_w.data(), s1); dn.lpszShortName = (WCHAR *)gbuf; }
+            if (s2) { size_t off2 = (s1 + 7u) & ~size_t(7u); memcpy(gbuf + off2, p.long_name_w.data(), s2); dn.lpszLongName = (WCHAR *)(gbuf + off2); }
         }
         DWORD cb_flags = p.is_local ? p.flags : ((p.flags & ~0x8u) | 0x10u);
         BOOL cont;
@@ -2202,6 +2258,8 @@ static HRESULT dp4_enum_players_or_groups_impl(DP4Obj *s, GUID *, void *cb_ptr, 
         if (!cont)
             break;
     }
+    gbuf_undo.end();
+    if (gbuf) tt_heap_free(gbuf);
     snap_undo.end();
     delete snap;
     self_undo.end();
@@ -2652,19 +2710,36 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
         }
         pw_u16.clear();
         pw_u16.shrink_to_fit();
+        size_t name_cap = 0;
+        for (const auto &cs : *snap) {
+            size_t sz = ansi ? (cs.name_a.size() + 1u)
+                             : (cs.name_w.empty() ? sizeof(WCHAR) : cs.name_w.size() * sizeof(WCHAR));
+            if (sz > name_cap) name_cap = sz;
+        }
+        BYTE *gname = name_cap ? (BYTE *)tt_heap_alloc(name_cap, false) : nullptr;
+        if (name_cap && !gname) { delete snap; return E_OUTOFMEMORY; }
         tt::UnwindUndo self_undo(s, [](void *p) { dp4_Release((DP4Obj *)p); });
         dp4_AddRef(s);
         tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<std::vector<DP4Obj::CachedSession> *>(p); }, true);
+        tt::UnwindUndo gname_undo(gname, [](void *p) { if (p) tt_heap_free(p); }, true);
         bool stopped = false;
         for (auto &cs : *snap) {
             DPSESSIONDESC2_ sd = cs.sd;
-            if (ansi) sd.lpszSessionNameA = (char *)cs.name_a.c_str();
-            else sd.lpszSessionName = cs.name_w.data();
+            if (ansi) {
+                memcpy(gname, cs.name_a.c_str(), cs.name_a.size() + 1u);
+                sd.lpszSessionNameA = (char *)gname;
+            } else {
+                if (!cs.name_w.empty()) memcpy(gname, cs.name_w.data(), cs.name_w.size() * sizeof(WCHAR));
+                else memset(gname, 0, sizeof(WCHAR));
+                sd.lpszSessionName = (WCHAR *)gname;
+            }
             BOOL cont;
             { tt::AppCall app; cont = cb(&sd, &cb_timeout, 0, ctx); }
             if (!cont) { stopped = true; break; }
         }
         if (!stopped) { tt::AppCall app; cb(nullptr, &cb_timeout, 1 /* DPESC_TIMEDOUT */, ctx); }
+        gname_undo.end();
+        if (gname) tt_heap_free(gname);
         snap_undo.end();
         delete snap;
         self_undo.end();
@@ -2707,19 +2782,36 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
     pkt.clear(); pkt.shrink_to_fit();
     pw_u16.clear(); pw_u16.shrink_to_fit();
 
+    size_t name_cap = 0;
+    for (const auto &cs : *found) {
+        size_t sz = ansi ? (cs.name_a.size() + 1u)
+                         : (cs.name_w.empty() ? sizeof(WCHAR) : cs.name_w.size() * sizeof(WCHAR));
+        if (sz > name_cap) name_cap = sz;
+    }
+    BYTE *gname = name_cap ? (BYTE *)tt_heap_alloc(name_cap, false) : nullptr;
+    if (name_cap && !gname) { delete found; return E_OUTOFMEMORY; }
     tt::UnwindUndo self_undo(s, [](void *p) { dp4_Release((DP4Obj *)p); });
     dp4_AddRef(s);
     tt::UnwindUndo found_undo(found, [](void *p) { delete static_cast<std::vector<DP4Obj::CachedSession> *>(p); }, true);
+    tt::UnwindUndo gname_undo(gname, [](void *p) { if (p) tt_heap_free(p); }, true);
     bool stopped = false;
     for (auto &cs : *found) {
         DPSESSIONDESC2_ sd = cs.sd;
-        if (ansi) sd.lpszSessionNameA = (char *)cs.name_a.c_str();
-        else sd.lpszSessionName = cs.name_w.data();
+        if (ansi) {
+            memcpy(gname, cs.name_a.c_str(), cs.name_a.size() + 1u);
+            sd.lpszSessionNameA = (char *)gname;
+        } else {
+            if (!cs.name_w.empty()) memcpy(gname, cs.name_w.data(), cs.name_w.size() * sizeof(WCHAR));
+            else memset(gname, 0, sizeof(WCHAR));
+            sd.lpszSessionName = (WCHAR *)gname;
+        }
         BOOL cont;
         { tt::AppCall app; cont = cb(&sd, &cb_timeout, 0, ctx); }
         if (!cont) { stopped = true; break; }
     }
     if (!stopped) { tt::AppCall app; cb(nullptr, &cb_timeout, 1 /* DPESC_TIMEDOUT */, ctx); }
+    gname_undo.end();
+    if (gname) tt_heap_free(gname);
     found_undo.end();
     delete found;
     self_undo.end();

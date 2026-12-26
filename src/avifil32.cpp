@@ -4943,9 +4943,9 @@ HRESULT WINAPI AviGetFrameImpl::SetFormat(BITMAPINFOHEADER_ *lpbi, void *lpBits,
     if (hr != AVIERR_OK_ || fmt_sz < (LONG)sizeof(BITMAPINFOHEADER_) || (size_t)fmt_sz > MAX_FORMAT_SIZE)
         return AVIERR_BADFORMAT_;
     const LONG alloc_sz = fmt_sz;
-    uint8_t *fmt_raw = (uint8_t *)malloc((size_t)alloc_sz);
+    uint8_t *fmt_raw = (uint8_t *)tt_heap_alloc((size_t)alloc_sz, false);
     if (!fmt_raw) return AVIERR_MEMORY_;
-    self_refs.hold(fmt_raw, free);
+    self_refs.hold(fmt_raw, [](void *p) { tt_heap_free(p); });
     { tt::AppCall app; hr = st->ReadFormat((LONG)si.dwStart, fmt_raw, &fmt_sz); }
     if (hr != AVIERR_OK_ || fmt_sz < (LONG)sizeof(BITMAPINFOHEADER_) || fmt_sz > alloc_sz)
         return hr != AVIERR_OK_ ? hr : AVIERR_BADFORMAT_;
@@ -6163,9 +6163,9 @@ static HRESULT WINAPI tt_AVISaveVW(const WCHAR *szFile, GUID *pclsidHandler, AVI
 
     IAVIStream_ *src_streams[MAX_STREAMS] = {};
     IAVIStream_ *dst_streams[MAX_STREAMS] = {};
-    AVISTREAMINFOW_ *infos = (AVISTREAMINFOW_ *)calloc((size_t)nStreams, sizeof(AVISTREAMINFOW_));
+    AVISTREAMINFOW_ *infos = (AVISTREAMINFOW_ *)tt_heap_alloc((size_t)nStreams * sizeof(AVISTREAMINFOW_), true);
     if (!infos) return AVIERR_MEMORY_;
-    save_refs.hold(infos, free);
+    save_refs.hold(infos, [](void *p) { tt_heap_free(p); });
 
     for (int i = 0; i < nStreams && hr == AVIERR_OK_; i++) {
         AVICOMPRESSOPTIONS_ opt_snap{};
@@ -6192,22 +6192,22 @@ static HRESULT WINAPI tt_AVISaveVW(const WCHAR *szFile, GUID *pclsidHandler, AVI
             hr = AVIERR_BADFORMAT_;
             break;
         }
-        uint8_t *fmt = (uint8_t *)malloc((size_t)fmt_sz);
+        uint8_t *fmt = (uint8_t *)tt_heap_alloc((size_t)fmt_sz, false);
         if (!fmt) {
             hr = AVIERR_MEMORY_;
             break;
         }
-        tt::UnwindUndo fmt_undo(fmt, free);
+        tt::UnwindUndo fmt_undo(fmt, [](void *p) { tt_heap_free(p); }, true);
         LONG got_fmt_sz = fmt_sz;
         { tt::AppCall app; hr = src_streams[i]->ReadFormat((LONG)infos[i].dwStart, fmt, &got_fmt_sz); }
         if (hr != AVIERR_OK_) {
             fmt_undo.end();
-            free(fmt);
+            tt_heap_free(fmt);
             break;
         }
         if (got_fmt_sz <= 0 || (size_t)got_fmt_sz > (size_t)fmt_sz) {
             fmt_undo.end();
-            free(fmt);
+            tt_heap_free(fmt);
             hr = AVIERR_BADFORMAT_;
             break;
         }
@@ -6218,26 +6218,26 @@ static HRESULT WINAPI tt_AVISaveVW(const WCHAR *szFile, GUID *pclsidHandler, AVI
         hr = out_file->CreateStream(&dst_streams[i], &out_si);
         if (hr != AVIERR_OK_) {
             fmt_undo.end();
-            free(fmt);
+            tt_heap_free(fmt);
             break;
         }
         save_refs.hold(dst_streams[i]);
 
         hr = dst_streams[i]->SetFormat(0, fmt, got_fmt_sz);
         fmt_undo.end();
-        free(fmt);
+        tt_heap_free(fmt);
     }
 
     uint8_t *buf = nullptr;
     size_t buf_cap = 0;
     auto ensure_buf = [&](size_t need) -> bool {
         if (need <= buf_cap) return true;
-        uint8_t *nb = (uint8_t *)malloc(need);
+        uint8_t *nb = (uint8_t *)tt_heap_alloc(need, false);
         if (!nb) return false;
         if (buf) save_refs.undo(buf);
         buf = nb;
         buf_cap = need;
-        save_refs.hold(buf, free);
+        save_refs.hold(buf, [](void *p) { tt_heap_free(p); });
         return true;
     };
     for (int i = 0; i < nStreams && hr == AVIERR_OK_; i++) {
