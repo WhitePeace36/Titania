@@ -675,7 +675,7 @@ public:
                 memcpy(&wm, data, sizeof(wm));
                 flow = wm.DataFlow;
                 std::string a;
-                if (!wm.DeviceName || !tt_probe_copy_astr(wm.DeviceName, a, 4096)) return DSERR_INVALIDPARAM;
+                if (!wm.DeviceName || !tt_read_guest_astr(wm.DeviceName, a, 4096)) return DSERR_INVALIDPARAM;
                 int n = k32().MultiByteToWideChar(0, 0, a.c_str(), -1, nullptr, 0);
                 name.resize(n > 0 ? n : 1);
                 if (n > 0) k32().MultiByteToWideChar(0, 0, a.c_str(), -1, name.data(), n);
@@ -684,7 +684,7 @@ public:
                 memcpy(&wm, data, sizeof(wm));
                 flow = wm.DataFlow;
                 std::u16string w;
-                if (!wm.DeviceName || !tt_probe_copy_wstr(wm.DeviceName, w, 4096)) return DSERR_INVALIDPARAM;
+                if (!wm.DeviceName || !tt_read_guest_wstr(wm.DeviceName, w, 4096)) return DSERR_INVALIDPARAM;
                 name.assign(w.begin(), w.end());
                 name.push_back(0);
             }

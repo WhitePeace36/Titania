@@ -8709,14 +8709,16 @@ static WINAPI LONG tt_RegCloseKey(HANDLE k);
  * itself, which has answers of its own for a descriptor it refuses (sweep165, q1440.regcreate.*) */
 static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp, bool win32)
 {
-    const DWORD e = tt_sa_check(sa);
-    const bool denied = e == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ && !tt_sa_refuses_new(e, sa);   /* also a key that exists (sweep190, q1440.exists.*) */
+    tt_sa_copy own;
+    const void *sa_p = sa;
+    const DWORD e = own.check(sa_p);
+    const bool denied = e == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ && !tt_sa_refuses_new(e, sa_p);   /* also a key that exists (sweep190, q1440.exists.*) */
     /* refused for a NULL SACL alone: one new key is made nevertheless, with the rest of the descriptor (q1440.kept.RegCreateKeyExW.*.SACL_NULL) */
     tt_sa_copy rest;
-    const void *without = sa;
+    const void *without = sa_p;
     const bool made = denied && win32 && !(opt & REG_OPTION_VOLATILE) /* not recorded */ && !rest.check(without, false, true);
-    if (made) { sa = (void *)without; opt |= OPT_NO_PARENTS; }
-    else if (e == 1314) opt |= OPT_NO_NEW;
+    if (made) { sa_p = without; opt |= OPT_NO_PARENTS; }
+    else if (e == 1314) { sa_p = &own.own; opt |= OPT_NO_NEW; }
     else if (e) {
         if (!win32) return (LONG)e;
         if (e != 1307 /* ERROR_INVALID_OWNER */) return ERROR_INVALID_PARAMETER;
@@ -8727,7 +8729,7 @@ static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD o
     if (opt & REG_OPTION_BACKUP_RESTORE) sam = (sam & (KEY_WOW64_32KEY | KEY_WOW64_64KEY)) | 0x02000000 /* MAXIMUM_ALLOWED */;
     std::vector<uint8_t> init_sd;
     bool init_sd_dyn = false;
-    bool has_sd = sa && tt_key_creation_sd(sa, &init_sd, &init_sd_dyn);
+    bool has_sd = sa_p && tt_key_creation_sd(sa_p, &init_sd, &init_sd_dyn);
     LONG r = open_key(k, sub, true, out, denied ? NULL : disp, opt, sam, has_sd ? &init_sd : nullptr, init_sd_dyn, &cls);
     if (denied && !r) { tt_RegCloseKey(*out); *out = NULL; return ERROR_ACCESS_DENIED; }
     if (made && r == ERROR_FILE_NOT_FOUND) return ERROR_ACCESS_DENIED;
@@ -8735,8 +8737,8 @@ static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD o
         if (denied) return ERROR_ACCESS_DENIED;
         if (disp) *disp = 2;
     }
-    if (r || !out || !*out || !sa) return r;
-    if (tt_sa_inherit(sa) && !is_predefined(*out)) tt_handle_set_flags(*out, 1, 1);
+    if (r || !out || !*out || !sa_p) return r;
+    if (tt_sa_inherit(sa_p) && !is_predefined(*out)) tt_handle_set_flags(*out, 1, 1);
     return r;
 }
 static WINAPI LONG tt_RegCreateKeyExW(HANDLE k, LPCWSTR sub, DWORD r, LPWSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)

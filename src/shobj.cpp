@@ -1182,8 +1182,14 @@ void pns_destroy(void *d)
 }
 HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool alias_optional = false, DWORD access = 0, bool inherit = false, bool bd_probed = false)
 {
-    const DWORD refused = create ? tt_sa_check(sa) : 0;
-    if (refused && !tt_sa_refuses_new(refused, sa)) { tt_set_last_error(refused); return NULL; }
+    tt_sa_copy own;
+    const void *sa_p = sa;
+    const DWORD refused = create ? own.check(sa_p) : 0;
+    if (refused && !(refused == 1307 ? (!own.sacl || tt_privilege_enabled(8 /* SeSecurityPrivilege */)) : tt_sa_refuses_new(refused, sa_p))) {
+        tt_set_last_error(refused);
+        return NULL;
+    }
+    if (refused) sa_p = &own.own;
     std::vector<uint8_t> bd_snap;
     if (!bd_probed) {
         bool ok = false;
@@ -1223,7 +1229,7 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
     int fd;
     uint8_t id[16];
     std::vector<BYTE> init_sd;
-    bool have_init_sd = create && sa && tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, PNS_KIND, sa, &init_sd);
+    bool have_init_sd = create && !refused && sa_p && tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, PNS_KIND, sa_p, &init_sd);
     {
         NoSuspend region;
         fd = ns_open(path, create && !refused, &fresh, &err, pns_ready);
@@ -1274,9 +1280,9 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
     pthread_mutex_unlock(&pns_lock);
     HANDLE h;
     if (final_access) {
-        h = tt_handle_alloc_counted(o, final_access, inherit || (create && tt_sa_inherit(sa)), false);
+        h = tt_handle_alloc_counted(o, final_access, inherit || (create && tt_sa_inherit(sa_p)), false);
     } else {
-        h = create ? tt_handle_alloc_sa(o, sa) : tt_handle_alloc(o);
+        h = create ? tt_handle_alloc_sa(o, sa_p) : tt_handle_alloc(o);
     }
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     if (!create || !sa) tt_set_last_error(0);   /* CreatePrivateNamespaceW with attributes keeps it (sweep182, q1440.sacl.CreatePrivateNamespaceW.*; without: not recorded) */

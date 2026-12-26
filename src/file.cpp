@@ -1452,10 +1452,13 @@ static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DW
 {
     int refused = 0;
     const int err = errno;   /* the program's too: an open that succeeds leaves it (bug: ENODATA of the attributes a file does not have) */
-    if (sa && *(void *const *)((const BYTE *)sa + sizeof(void *))) {
-        if (DWORD e = tt_sa_check(sa)) {
+    tt_sa_copy own;
+    if (sa) {
+        if (DWORD e = own.check(sa)) {
             if (e != 1314 /* ERROR_PRIVILEGE_NOT_HELD */ && e != 1307 /* ERROR_INVALID_OWNER */) { tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
-            refused = tt_sa_refuses_new(e, sa) ? (e == 1307 ? 3 : 1) : 2;
+            bool only_new = (e == 1307) ? (!own.sacl || tt_privilege_enabled(8 /* SeSecurityPrivilege */)) : tt_sa_refuses_new(e, sa);
+            refused = only_new ? (e == 1307 ? 3 : 1) : 2;
+            sa = &own.own;   /* own.own.sd == nullptr, own.own.inherit == snap.inherit */
         }
     }
     /* (NtCreateFile comes with strict_trunc false: nothing of it is recorded) */
@@ -1484,13 +1487,15 @@ static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DW
 HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWORD share, const void *sa, DWORD flags)
 {
     if (!up || !*up) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    tt_sa_copy own;
+    bool sa_inh = false;
     if (sa) {
-        void *sd = NULL;
-        memcpy(&sd, (const BYTE *)sa + sizeof(void *), sizeof sd);
-        if (sd) {
-            DWORD e = tt_sa_check(sa);
-            if (e && !tt_sa_refuses_new(e, sa)) { tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
+        DWORD e = own.check(sa);
+        if (e && !(e == 1307 ? (!own.sacl || tt_privilege_enabled(8 /* SeSecurityPrivilege */)) : tt_sa_refuses_new(e, sa))) {
+            tt_set_last_error(e);
+            return INVALID_HANDLE_VALUE;
         }
+        sa_inh = own.own.inherit != 0;
     }
     if (acc & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) {
         extern bool tt_privilege_enabled(DWORD luid);
@@ -1540,7 +1545,7 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
             tt_set_last_error(0);
             HANDLE h = tt_handle_alloc_access(o, granted);
             if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-            if (sa && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
+            if (sa_inh) tt_handle_set_flags(h, 1, 1);
             return h;
         }
     }
@@ -1567,7 +1572,7 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
         tt_set_last_error(0);
         HANDLE h = tt_handle_alloc_access(o, granted);
         if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-        if (sa && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
+        if (sa_inh) tt_handle_set_flags(h, 1, 1);
         return h;
     }
     bool max_allow = (acc & 0x02000000u /* MAXIMUM_ALLOWED */) != 0;
@@ -1609,7 +1614,7 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
     tt_set_last_error(0);
     HANDLE h = tt_handle_alloc_access(o, granted);
     if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-    if (sa && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
+    if (sa_inh) tt_handle_set_flags(h, 1, 1);
     return h;
 }
 static WINAPI HANDLE tt_CreateFileA(LPCSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t)

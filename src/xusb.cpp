@@ -47,6 +47,7 @@
 #include "util/completing.h"
 #include "util/apc_hold.h"
 #include "util/io_closed.h"
+#include "util/unwind_undo.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -82,7 +83,7 @@ struct tt_xusbh {
      * to the event and, for an APC, the issuing thread's object) */
     struct pend { void *ov; uint8_t *out; DWORD out_len; WORD ver; Wait w; uint64_t issuer; bool is_nt; xusb_nt nt; tt_object *thread; bool busy = false; };
     std::vector<pend> pending;
-    struct sync { uint64_t issuer; bool cancelled; };   /* a synchronous wait (on its caller's stack) */
+    struct sync { tt_object *obj; tt_xusbh *h; uint64_t issuer; bool cancelled; bool linked; int refs; };   /* heap-allocated refcounted synchronous wait */
     std::vector<sync *> syncs;
     tt_completing completing;
 };
@@ -250,26 +251,69 @@ void unlist_sync(tt_xusbh *h, tt_xusbh::sync *me)
 {
     for (size_t i = 0; i < h->syncs.size(); i++) if (h->syncs[i] == me) { h->syncs.erase(h->syncs.begin() + (long)i); break; }
 }
+void sync_undo(void *p)
+{
+    auto *s = (tt_xusbh::sync *)p;
+    if (!s) return;
+    tt_object *drop = nullptr;
+    {
+        tt::ScopedLock l(xs.lock);
+        if (s->linked) {
+            unlist_sync(s->h, s);
+            s->linked = false;
+            s->refs--;
+        }
+        if (--s->refs == 0) {
+            drop = s->obj;
+            delete s;
+        }
+    }
+    if (drop) tt_object_release(drop);
+}
 BOOL wait_sync(tt_xusbh *h, Wait w, WORD ver, uint8_t *out, DWORD out_len, DWORD *ret)
 {
-    tt_xusbh::sync me = { tt_issuer(), false };
-    { tt::ScopedLock l(xs.lock); me.cancelled = tt_io_closed(h->obj); h->syncs.push_back(&me); }
+    auto *me = new (std::nothrow) tt_xusbh::sync{ h->obj, h, tt_issuer(), false, true, 2 };
+    if (!me) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    tt::UnwindUndo undo(nullptr, sync_undo, true);
+    {
+        tt::ScopedLock l(xs.lock);
+        __atomic_add_fetch(&h->obj->refs, 1, __ATOMIC_ACQ_REL);
+        me->cancelled = tt_io_closed(h->obj);
+        h->syncs.push_back(me);
+        undo.held(me);
+    }
     for (;;) {
         pthread_mutex_lock(&xs.wake);
         uint64_t g = xs.gen;
         pthread_mutex_unlock(&xs.wake);
         tt_joy_pad s;
         bool ok = tt_joy_gamepad(h->joy, &s);
+        tt_object *drop = nullptr;
         pthread_mutex_lock(&xs.lock);
-        bool cancelled = me.cancelled, done = cancelled || wait_done(h, w, ok, s);
+        bool cancelled = me->cancelled, done = cancelled || wait_done(h, w, ok, s);
         if (done && !cancelled && ok && w == W_INPUT) { h->have_last = true; h->last = s.packet; }
-        if (done) unlist_sync(h, &me);
+        if (done) {
+            if (me->linked) {
+                unlist_sync(h, me);
+                me->linked = false;
+                me->refs--;
+            }
+            undo.end();
+            if (--me->refs == 0) {
+                drop = me->obj;
+                delete me;
+            }
+        }
         pthread_mutex_unlock(&xs.lock);
+        if (drop) tt_object_release(drop);
         if (done) {
             if (cancelled) return fail(995 /* ERROR_OPERATION_ABORTED */);
             if (!ok) return fail(ERROR_DEVICE_NOT_CONNECTED_);
             if (w == W_EVENT || out_len < state_size(ver)) return fail(ERROR_DEVICE_NOT_CONNECTED_);   /* (not reached: see wait_done) */
-            *ret = fill_state(out, ver, s);
+            uint8_t tmp[32];
+            DWORD n = fill_state(tmp, ver, s);
+            if (!tt_poke_copy(out, tmp, n)) return fail(998 /* ERROR_NOACCESS */);
+            *ret = n;
             return TRUE;
         }
         pthread_mutex_lock(&xs.wake);
@@ -590,11 +634,19 @@ void tt_xusb_thread_gone(uint64_t thread)
      * xs.lock, a self-deadlock); a handle already being destroyed completes its own in tt_xusb_release */
     std::vector<std::pair<tt_object *, tt_xusbh::pend>> hit;
     std::vector<tt_object *> to_drain;
+    std::vector<tt_object *> sync_drops;
     {
         tt::ScopedLock l(xs.lock);
         for (tt_xusbh *h : xs.handles) {
-            for (size_t i = 0; i < h->syncs.size(); )
-                if (h->syncs[i]->issuer == thread) h->syncs.erase(h->syncs.begin() + (long)i); else i++;
+            for (size_t i = 0; i < h->syncs.size(); ) {
+                tt_xusbh::sync *s = h->syncs[i];
+                if (s->issuer == thread) {
+                    s->cancelled = true;
+                    s->linked = false;
+                    h->syncs.erase(h->syncs.begin() + (long)i);
+                    if (--s->refs == 0) { sync_drops.push_back(s->obj); delete s; }
+                } else i++;
+            }
             if (__atomic_load_n(&h->obj->port, __ATOMIC_ACQUIRE)) continue;
             for (size_t i = 0; i < h->pending.size(); ) {
                 if (h->pending[i].issuer != thread) { i++; continue; }
@@ -626,6 +678,7 @@ void tt_xusb_thread_gone(uint64_t thread)
         }
         tt_object_release(o);
     }
+    for (tt_object *o : sync_drops) tt_object_release(o);
 }
 
 BOOL tt_xusb_ioctl(tt_object *o, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *ret, void *ov)

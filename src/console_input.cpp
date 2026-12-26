@@ -20,6 +20,8 @@
 #include "util/nosuspend.h"
 #include "util/poll_eintr.h"
 #include "util/sig_entry.h"
+#include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include <errno.h>
 #include <limits.h>
 #include <linux/futex.h>
@@ -748,9 +750,15 @@ struct Read {
     bool text = false;                         /* ReadFile, ReadConsole */
     bool ended = false;                        /* the terminal hung up */
     bool done = false;
+    bool linked = false;                       /* currently in readers (qlock) */
+    bool waiting = false;                      /* counted in readers_waiting (qlock) */
+    bool owns_fd0 = false;                     /* holds fd0_busy for this thread (qlock) */
+    int refs = 1;                              /* qlock: 1 (waiter/undo) + 1 while linked */
     int efd = -1;                              /* done, or it is this thread's turn to read the terminal */
+    tt_sio_on *sio = nullptr;                  /* heap-owned CancelIoEx registration (survives SetThreadContext) */
     tt_thread *const thread = tt_current();
     tt_object *obj = nullptr;                  /* the handle's: CancelIoEx */
+    virtual ~Read() = default;
     virtual bool attempt() = 0;                /* takes its data; false: it has to wait. qlock held */
 };
 std::vector<Read *> readers;                   /* qlock; the oldest first */
@@ -760,10 +768,50 @@ void serve_readers()
         Read *r = readers[i];
         if (!r->attempt()) { i++; continue; }
         r->done = true;
-        efd_signal(r->efd);
+        if (r->efd >= 0) efd_signal(r->efd);
+        r->linked = false;
         readers.erase(readers.begin() + (ptrdiff_t)i);
+        if (--r->refs == 0) delete r;
         i = 0;                                 /* (what it left may be for an older one) */
     }
+}
+void pass_on();
+void read_undo(void *p)
+{
+    Read *r = (Read *)p;
+    if (!r) return;
+    tt::ScopedLock l(qlock);
+    if (r->sio) {
+        /* On ExitThread (THREAD_PARKS), tt_io_thread_exit already unlinked r->sio in sio_on_thread_gone
+         * without clearing sio->t; clear sio->t before delete to avoid double-unlinking sio_on_head. */
+        if (tt_unwind_ending && tt_thread_has_teb() && r->thread == tt_current())
+            r->sio->t = nullptr;
+        delete r->sio;
+        r->sio = nullptr;
+    }
+    if (r->linked) {
+        auto it = std::find(readers.begin(), readers.end(), r);
+        if (it != readers.end()) readers.erase(it);
+        r->linked = false;
+        r->refs--;
+    }
+    if (r->waiting) {
+        r->waiting = false;
+        __atomic_sub_fetch(&readers_waiting, 1u, __ATOMIC_SEQ_CST);
+    }
+    if (r->efd >= 0) {
+        close(r->efd);
+        r->efd = -1;
+    }
+    if (r->owns_fd0 && fd0_busy && fd0_thread == r->thread) {
+        tt_tty_claim(TT_TTY_NONE);
+        fd0_busy = false;
+        fd0_watch = false;
+        fd0_thread = nullptr;
+    }
+    r->owns_fd0 = false;
+    if (--r->refs == 0) delete r;
+    pass_on();
 }
 /* nobody reads the terminal now: the oldest read does, or the thread for waits. qlock held */
 void pass_on()
@@ -796,7 +844,7 @@ bool pump_locked(Read *r, bool there = false)   /* there: tt_tty_look said so al
     const bool term = drive && !(r && r->ended) && (pcon || (!headless() && (fg || r->text)));
     if (!term && !r) return true;
     if (r && fd0_busy && fd0_watch) watch_kick();   /* (it passes the terminal on) */
-    if (drive) { fd0_busy = true; fd0_watch = false; fd0_thread = r ? r->thread : nullptr; }
+    if (drive) { fd0_busy = true; fd0_watch = false; fd0_thread = r ? r->thread : nullptr; if (r) r->owns_fd0 = true; }
     const bool is_tty = term && !pcon && fg && tt_tty_claim(line ? TT_TTY_LINE : TT_TTY_KEYS);
     pthread_mutex_unlock(&qlock);
     flush_echo();
@@ -837,7 +885,7 @@ bool pump_locked(Read *r, bool there = false)   /* there: tt_tty_look said so al
     }
 
     pthread_mutex_lock(&qlock);
-    if (r) efd_drain(r->efd);
+    if (r && r->efd >= 0) efd_drain(r->efd);
     if (r && drive && pr > 0 && (pf[nfds - 1].revents & POLLIN)) efd_drain(wake);
     if (!pcon) shown = drop_answers(chunk, shown);
     if (line) pending.append(chunk, 0, shown);
@@ -867,7 +915,7 @@ bool pump_locked(Read *r, bool there = false)   /* there: tt_tty_look said so al
     if (line && shown < chunk.size()) { pending.append(chunk, shown); take_pending(false, true); }
     window_event_if_resized();
     if (is_tty) tt_tty_claim(TT_TTY_NONE);
-    if (drive) { fd0_busy = fd0_watch = false; fd0_thread = nullptr; }
+    if (drive) { fd0_busy = fd0_watch = false; fd0_thread = nullptr; if (r) r->owns_fd0 = false; }
     if (r && ended) r->ended = true;
     if (!r) {
         serve_readers();
@@ -876,26 +924,48 @@ bool pump_locked(Read *r, bool there = false)   /* there: tt_tty_look said so al
     return !cancelled;
 }
 /* r's data, waiting for it. qlock held (not across the wait). false: *err */
-bool read_wait(Read &r, DWORD *err)
+bool read_wait(Read *r, tt::UnwindUndo &undo, DWORD *err)
 {
-    if (!r.text) reads_keys = true;
-    if (r.attempt()) return true;
-    tt_sio_on on(r.obj);
-    r.efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (r.efd < 0) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
-    /* on purpose: CloseHandle does not wait for this read (sweep148 con2.cancelled_line_read.CloseHandle.ReadConsoleW hangs) */
-    readers.push_back(&r);
-    __atomic_add_fetch(&readers_waiting, 1u, __ATOMIC_SEQ_CST);
-    inq_watch_kick();
-    while (!r.done && pump_locked(&r)) serve_readers();
-    __atomic_sub_fetch(&readers_waiting, 1u, __ATOMIC_SEQ_CST);
-    close(r.efd);
-    if (!r.done) {
-        readers.erase(std::find(readers.begin(), readers.end(), &r));
-        *err = 995 /* ERROR_OPERATION_ABORTED */;
+    if (!r->text) reads_keys = true;
+    if (r->attempt()) return true;
+    r->sio = new (std::nothrow) tt_sio_on(r->obj);
+    if (!r->sio) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    r->efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (r->efd < 0) {
+        delete r->sio;
+        r->sio = nullptr;
+        *err = ERROR_NOT_ENOUGH_MEMORY;
+        return false;
     }
+    /* on purpose: CloseHandle does not wait for this read (sweep148 con2.cancelled_line_read.CloseHandle.ReadConsoleW hangs) */
+    r->linked = true;
+    r->waiting = true;
+    r->refs = 2;   /* 1 for readers + 1 for waiter/undo */
+    readers.push_back(r);
+    __atomic_add_fetch(&readers_waiting, 1u, __ATOMIC_SEQ_CST);
+    undo.held(r);
+    inq_watch_kick();
+    while (!r->done && pump_locked(r)) serve_readers();
+    if (r->waiting) {
+        r->waiting = false;
+        __atomic_sub_fetch(&readers_waiting, 1u, __ATOMIC_SEQ_CST);
+    }
+    if (r->efd >= 0) {
+        close(r->efd);
+        r->efd = -1;
+    }
+    if (r->linked) {
+        auto it = std::find(readers.begin(), readers.end(), r);
+        if (it != readers.end()) readers.erase(it);
+        r->linked = false;
+        r->refs--;
+    }
+    delete r->sio;
+    r->sio = nullptr;
+    undo.held(nullptr);
+    if (!r->done) *err = 995 /* ERROR_OPERATION_ABORTED */;
     pass_on();
-    return r.done;
+    return r->done;
 }
 /* Is there input for a wait: in the queue, or in the terminal, where it stays: another process of the console may be the one
  * that reads it (bug: a parent that waited for its child and stdin took the child's input). qlock held */
@@ -1103,10 +1173,10 @@ void take_events(Records &out, DWORD n, bool remove, bool ansi)
     publish_locked();
 }
 struct EventRead : Read {                      /* ReadConsoleInput */
-    Records &out;
+    Records out;
     const DWORD n;
     const bool ansi;
-    EventRead(Records &o, DWORD count, bool a) : out(o), n(count), ansi(a) {}
+    EventRead(DWORD count, bool a) : n(count), ansi(a) {}
     bool attempt() override
     {
         if (q_empty() && (!ansi || ansi_rem.empty())) return ended;   /* (the terminal is closed) */
@@ -1129,11 +1199,17 @@ BOOL read_events(HANDLE h, INPUT_RECORD_ *buf, DWORD n, DWORD *got, bool remove,
         if (!n) {}                             /* (success with a null buffer too: sweep118 296-302) */
         else if (bad) err = ERROR_NOACCESS;
         else {
+            tt::UnwindUndo r_undo(nullptr, read_undo, true);
             QueueLock l;
             if (remove) {
-                EventRead r(out, n, ansi);
-                r.obj = obj;
-                if (read_wait(r, &err) && !out.n) err = ERROR_INVALID_HANDLE;   /* the terminal was closed: as in every later call (bug: it waited for ever) */
+                auto *r = new (std::nothrow) EventRead(n, ansi);
+                if (!r) { err = ERROR_NOT_ENOUGH_MEMORY; }
+                else {
+                    r->obj = obj;
+                    if (read_wait(r, r_undo, &err) && !r->out.n) err = ERROR_INVALID_HANDLE;   /* the terminal was closed: as in every later call (bug: it waited for ever) */
+                    out = std::move(r->out);
+                    delete r;
+                }
             } else {
                 reads_keys = true;
                 pump_locked(nullptr);
@@ -1417,9 +1493,9 @@ struct TextRead : Read {
         if (line_rem.empty() && ended && !headless()) { line_rem.swap(line_cur); line_init = 0; return true; }
         return !line_rem.empty();
     }
-    bool run(DWORD *err)
+    bool run(tt::UnwindUndo &undo, DWORD *err)
     {
-        if (read_wait(*this, err)) return true;
+        if (read_wait(this, undo, err)) return true;
         /* what was typed stays for the next read. On purpose: conhost goes on with the cancelled read, which swallows the next
          * line (sweep148 con2.cancelled_line_read.*) */
         if (mode & ENABLE_LINE_INPUT) {
@@ -1434,9 +1510,9 @@ struct TextRead : Read {
 /* up to n bytes in the input code page. A character that does not fit gives its first bytes and leaves the others to the
  * next read of bytes */
 struct ByteRead : TextRead {
-    std::string &out;
+    std::string out;
     const unsigned cp = tt_console_cp(false);
-    ByteRead(std::string &o, DWORD count) : TextRead(count), out(o) {}
+    explicit ByteRead(DWORD count) : TextRead(count) {}
     bool attempt() override
     {
         if (mb_rem.empty() && !ready()) return false;
@@ -1469,8 +1545,8 @@ struct ByteRead : TextRead {
     }
 };
 struct WideRead : TextRead {
-    std::vector<WCHAR> &out;
-    WideRead(std::vector<WCHAR> &o, DWORD count, DWORD wakeup_mask) : TextRead(count), out(o) { wake.mask = wakeup_mask; if (wakeup_mask) line = false; /* (the terminal gives an edited line only at Enter) */ }
+    std::vector<WCHAR> out;
+    WideRead(DWORD count, DWORD wakeup_mask) : TextRead(count) { wake.mask = wakeup_mask; if (wakeup_mask) line = false; /* (the terminal gives an edited line only at Enter) */ }
     bool attempt() override
     {
         if (!ready()) return false;
@@ -1495,10 +1571,16 @@ ssize_t tt_console_read_bytes(tt_object *o, void *buf, DWORD n, bool file)
     std::string s;   /* (the program's buffer is written after the lock) */
     DWORD err = 0;
     {
+        tt::UnwindUndo r_undo(nullptr, read_undo, true);
         QueueLock l;
-        ByteRead r(s, n);
-        r.obj = o;
-        r.run(&err);
+        auto *r = new (std::nothrow) ByteRead(n);
+        if (!r) { err = ERROR_NOT_ENOUGH_MEMORY; }
+        else {
+            r->obj = o;
+            r->run(r_undo, &err);
+            s = std::move(r->out);
+            delete r;
+        }
     }
     if (err) { errno = err == ERROR_NOT_ENOUGH_MEMORY ? ENOMEM : ECANCELED; return -1; }
     if (file && !s.empty() && s[0] == 0x1A) return 0;
@@ -1539,11 +1621,23 @@ bool tt_console_tty_claim(bool take)
 void tt_console_thread_gone(tt_thread *t)
 {
     tt::ScopedLock l(qlock);
-    for (size_t i = readers.size(); i-- > 0;)
-        if (readers[i]->thread == t) { close(readers[i]->efd); readers.erase(readers.begin() + (ptrdiff_t)i); }
+    for (size_t i = readers.size(); i-- > 0;) {
+        Read *r = readers[i];
+        if (r->thread == t) {
+            if (r->waiting) {
+                r->waiting = false;
+                __atomic_sub_fetch(&readers_waiting, 1u, __ATOMIC_SEQ_CST);
+            }
+            if (r->efd >= 0) { close(r->efd); r->efd = -1; }
+            r->linked = false;
+            r->owns_fd0 = false;
+            readers.erase(readers.begin() + (ptrdiff_t)i);
+            if (--r->refs == 0) delete r;
+        }
+    }
     if (!fd0_busy || fd0_thread != t) return;
     tt_tty_claim(TT_TTY_NONE);
-    fd0_busy = false; fd0_thread = nullptr;
+    fd0_busy = false; fd0_watch = false; fd0_thread = nullptr;
     pass_on();
 }
 /* the codes _getch gives for a key without a character, first | second << 8 (0: none): keys with ENHANCED_KEY and function
@@ -1573,6 +1667,7 @@ static unsigned key_codes(const KEY_EVENT_RECORD_ &k)
 int64_t tt_console_getch(bool wide, bool look)
 {
     if (!tt_console_attached()) return -2;
+    tt::UnwindUndo r_undo(nullptr, read_undo, true);
     QueueLock l;
     if (headless() && q_empty() && ansi_rem.empty()) return -2;
     auto has_key = [](const INPUT_RECORD_ &r) { return r.EventType == KEY_EVENT && r.Event.Key.bKeyDown && (r.Event.Key.uChar.UnicodeChar || key_codes(r.Event.Key)); };
@@ -1603,10 +1698,13 @@ int64_t tt_console_getch(bool wide, bool look)
         return found;
     }
     for (;;) {
-        Records one;
         DWORD err = 0;
-        EventRead r(one, 1, !wide);
-        if (!read_wait(r, &err) || !one.n) return -1;
+        auto *r = new (std::nothrow) EventRead(1, !wide);
+        if (!r) return -1;
+        bool ok = read_wait(r, r_undo, &err);
+        Records one = std::move(r->out);
+        delete r;
+        if (!ok || !one.n) return -1;
         if (!has_key(*one.data())) continue;
         const KEY_EVENT_RECORD_ &k = one.data()->Event.Key;
         if (!k.uChar.UnicodeChar) return (int64_t)1 << 31 | key_codes(k);
@@ -1734,14 +1832,20 @@ static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, 
     if (!n) return TRUE;
     std::vector<WCHAR> out;
     const std::vector<WCHAR> init(buf, buf + crc.nInitialChars);
-    DWORD err = 0, state;
+    DWORD err = 0, state = 0;
     {
+        tt::UnwindUndo r_undo(nullptr, read_undo, true);
         QueueLock l;
-        WideRead r(out, n, crc.dwCtrlWakeupMask);
-        r.obj = o.get();
-        if ((r.mode & ENABLE_LINE_INPUT) && line_rem.empty() && line_cur.empty()) { line_cur = init; line_init = init.size(); }
-        r.run(&err);
-        state = r.wake.state;
+        auto *r = new (std::nothrow) WideRead(n, crc.dwCtrlWakeupMask);
+        if (!r) { err = ERROR_NOT_ENOUGH_MEMORY; }
+        else {
+            r->obj = o.get();
+            if ((r->mode & ENABLE_LINE_INPUT) && line_rem.empty() && line_cur.empty()) { line_cur = init; line_init = init.size(); }
+            r->run(r_undo, &err);
+            state = r->wake.state;
+            out = std::move(r->out);
+            delete r;
+        }
     }
     /* a cancelled read succeeds without a character, in line and raw mode (sweep158 cancel.*.ReadConsoleW: 1/995/0) */
     if (err) { tt_set_last_error(err); return err == 995 /* ERROR_OPERATION_ABORTED */; }

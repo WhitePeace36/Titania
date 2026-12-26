@@ -290,7 +290,7 @@ static bool tx_copy_file_unix(const char *src, const char *dst, int *err_out = n
         if (err_out) *err_out = e;
         return false;
     }
-    char buf[16384];
+    char buf[2048];
     /* what the commit puts in the file's place is protected as it was (bug: it had lost its descriptor, attributes and times) */
     int copy_err = tt_sd_file_copy(in_fd, out_fd);
     bool ok = !copy_err;
@@ -2039,10 +2039,14 @@ struct mailslot_pending {
     void *nt_apc_ctx;
 };
 
+struct mailslot_core;
 struct mailslot_sync_wait {
+    mailslot_core *core;
     uint64_t issuer;
     tt_object *slot_obj;
     bool cancelled;
+    bool linked;
+    int refs;   /* protected by core->mu */
 };
 
 static constexpr uint32_t MAILSLOT_SHM_MAGIC = 0x4D534C54u; /* "MSLT" */
@@ -2625,10 +2629,18 @@ void tt_mailslot_thread_gone(tt_thread *t)
     }
     for (mailslot_core *c : cores) {
         std::vector<mailslot_pending> hit;
+        std::vector<mailslot_core *> drop_cores;
         pthread_mutex_lock(&c->mu);
         for (auto it = c->sync_waits.begin(); it != c->sync_waits.end(); ) {
-            if ((*it)->issuer == serial) it = c->sync_waits.erase(it);
-            else ++it;
+            mailslot_sync_wait *sw = *it;
+            if (sw->issuer == serial) {
+                sw->cancelled = true;
+                sw->linked = false;
+                it = c->sync_waits.erase(it);
+                if (--sw->refs == 0) { drop_cores.push_back(sw->core); delete sw; }
+            } else {
+                ++it;
+            }
         }
         for (auto it = c->pending_reads.begin(); it != c->pending_reads.end(); ) {
             if (it->issuer == serial) {
@@ -2640,6 +2652,7 @@ void tt_mailslot_thread_gone(tt_thread *t)
         }
         if (!hit.empty()) mailslot_wake(c);
         mailslot_finish_cancelled(c, hit);
+        for (mailslot_core *dc : drop_cores) mailslot_core_release(dc);
         mailslot_core_release(c);
     }
 }
@@ -3170,6 +3183,28 @@ static void mailslot_nt_complete_sync(tt_object *o, void *iosb_ptr, tt_object *e
     if (port) tt_iocp_post_announced(port, key, nt_apc_ctx, 0, bytes);
 }
 
+static void mailslot_sync_undo(void *p)
+{
+    auto *sw = (mailslot_sync_wait *)p;
+    if (!sw) return;
+    mailslot_core *c = sw->core;
+    mailslot_core *drop = nullptr;
+    pthread_mutex_lock(&c->mu);
+    if (sw->linked) {
+        for (auto it = c->sync_waits.begin(); it != c->sync_waits.end(); ++it) {
+            if (*it == sw) { c->sync_waits.erase(it); break; }
+        }
+        sw->linked = false;
+        sw->refs--;
+    }
+    if (--sw->refs == 0) {
+        drop = sw->core;
+        delete sw;
+    }
+    pthread_mutex_unlock(&c->mu);
+    if (drop) mailslot_core_release(drop);
+}
+
 static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_core *c, void *buf, ULONG len,
                                    DWORD *done, bool nt, void *iosb_ptr, tt_object *ev, void *win32_ov = nullptr,
                                    mailslot_apc_t apc = nullptr, tt_thread *apc_th = nullptr,
@@ -3181,6 +3216,7 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
     if (nt && nt_apc && o && __atomic_load_n(&o->port, __ATOMIC_ACQUIRE)) return (NTSTATUS)0xC000000D;
     if (nt && ev) tt_event_reset(ev);
 
+    tt::UnwindUndo sw_undo(nullptr, mailslot_sync_undo, true);
     std::vector<BYTE> msg;
     NTSTATUS pop_st = 0;
     pthread_mutex_lock(&c->mu);
@@ -3246,10 +3282,19 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
     }
 
     int64_t to = c->hdr->read_timeout;
-    mailslot_sync_wait sw = { tt_issuer(), o, false };
+    bool was_cancelled = false;
     bool have_msg = false;
+    mailslot_core *drop_core = nullptr;
     if (to != 0 && alive) {
-        c->sync_waits.push_back(&sw);
+        auto *sw = new (std::nothrow) mailslot_sync_wait{ c, tt_issuer(), o, false, true, 2 };
+        if (!sw) {
+            mailslot_file_unlock(c);
+            pthread_mutex_unlock(&c->mu);
+            return (NTSTATUS)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */
+        }
+        mailslot_core_ref(c);
+        c->sync_waits.push_back(sw);
+        sw_undo.held(sw);
         bool inf = (to == -1 || to == INT64_MIN);
         struct timespec dl = {};
         bool has_dl = false;
@@ -3279,7 +3324,7 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
         for (;;) {
             if (mailslot_pop_msg_locked(c, len, msg, &pop_st)) { have_msg = true; break; }
             alive = mailslot_server_alive_fd(c->io_fd);
-            if (!alive || sw.cancelled) break;
+            if (!alive || sw->cancelled) break;
             if (has_dl) {
                 struct timespec now = {};
                 clock_gettime(CLOCK_MONOTONIC, &now);
@@ -3302,27 +3347,40 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
                 break;
             }
         }
-        for (size_t i = 0; i < c->sync_waits.size(); i++) {
-            if (c->sync_waits[i] == &sw) { c->sync_waits.erase(c->sync_waits.begin() + (long)i); break; }
+        was_cancelled = sw->cancelled;
+        if (sw->linked) {
+            for (size_t i = 0; i < c->sync_waits.size(); i++) {
+                if (c->sync_waits[i] == sw) { c->sync_waits.erase(c->sync_waits.begin() + (long)i); break; }
+            }
+            sw->linked = false;
+            sw->refs--;
+        }
+        sw_undo.end();
+        if (--sw->refs == 0) {
+            drop_core = sw->core;
+            delete sw;
         }
     }
     if (have_msg) {
         mailslot_file_unlock(c);
         pthread_mutex_unlock(&c->mu);
+        if (drop_core) mailslot_core_release(drop_core);
         if (pop_st != 0) return pop_st;
         if (!msg.empty() && !tt_poke_copy(buf, msg.data(), msg.size())) return (NTSTATUS)0xC0000005;
         if (done) *done = (DWORD)msg.size();
         if (nt && iosb_ptr) mailslot_nt_complete_sync(o, iosb_ptr, ev, nt_apc, nt_apc_ctx, (ULONG_PTR)msg.size());
         return 0;
     }
-    if (sw.cancelled || !alive) {
+    if (was_cancelled || !alive) {
         mailslot_file_unlock(c);
         pthread_mutex_unlock(&c->mu);
+        if (drop_core) mailslot_core_release(drop_core);
         return (NTSTATUS)0xC0000120; /* STATUS_CANCELLED */
     }
     int64_t final_to = c->hdr->read_timeout;
     mailslot_file_unlock(c);
     pthread_mutex_unlock(&c->mu);
+    if (drop_core) mailslot_core_release(drop_core);
     /* ReadFile without a time limit leaves STATUS_PENDING; after a limit its status stands there (sweep387 q1440.slot.timeout_0, _200;
      * shortcut: Windows says 997 and lets it run out later, we wait in the call: OVA-6) */
     if (win32_ov && !apc) tt_poke((ULONG_PTR *)win32_ov, (ULONG_PTR)(final_to ? 0xC00000B5u : 0x103u));
