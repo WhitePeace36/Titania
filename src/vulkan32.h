@@ -26,7 +26,9 @@ static vk32_arena *vk32_deferred_begin(VkDevice dev, VkDeferredOperationKHR op, 
 static void vk32_deferred_end(VkDevice dev, VkDeferredOperationKHR op, vk32_arena *a, vk32_arena *stack, VkResult r);
 static void vk32_deferred_forget(VkDevice dev, VkDeferredOperationKHR op);
 static void vk32_deferred_forget_device(VkDevice dev);
+static inline uint32_t vk32_read_out_u32(vk32_arena *a, uint32_t *p);
 static void *vk32_in(vk32_arena *a, int s, const void *win, uint32_t count);
+static void *vk32_in_out(vk32_arena *a, int s, void *win, uint32_t count);
 static void vk32_out(int s, void *win, const void *host, uint32_t count);
 static void *vk32_to_win(vk32_arena *a, int s, const void *host, uint32_t count);
 static __thread VkDevice vk32_cur_dev;
@@ -655,8 +657,32 @@ static void *vk32_in_d(vk32_arena *a, int s, const void *win, uint32_t count, in
     }
     return h;
 }
+static inline uint32_t vk32_read_out_u32(vk32_arena *a, uint32_t *p)
+{
+    if (!p) return 0;
+    NTSTATUS pst = 0;
+    uint32_t v = 0;
+    if (!tt_probe_write_range(p, sizeof *p, &pst) || !tt_peek_copy(&v, p, sizeof v)) {
+        a->oom = true;
+        return 0;
+    }
+    return v;
+}
 static void *vk32_in(vk32_arena *a, int s, const void *win, uint32_t count)
 {
+    return vk32_in_d(a, s, win, count, 0);
+}
+static void *vk32_in_out(vk32_arena *a, int s, void *win, uint32_t count)
+{
+    if (!win || !count) return win;
+    const vk32_struct *st = &vk32_structs[s];
+    size_t wbytes = 0;
+    NTSTATUS pst = 0;
+    if (__builtin_mul_overflow((size_t)st->wsize, (size_t)count, &wbytes) ||
+        !tt_probe_write_range(win, wbytes, &pst)) {
+        a->oom = true;
+        return NULL;
+    }
     return vk32_in_d(a, s, win, count, 0);
 }
 static void vk32_out_d(int s, void *win, const void *host, uint32_t count, int depth);
@@ -699,12 +725,20 @@ static void vk32_conv_out(int s, char *w, const char *h, int depth = 0, bool wal
             memcpy(&wn, w + m->woff, sizeof wn);
             memcpy(&hn, h + m->hoff, sizeof hn);
             int wsteps = 0;
+            NTSTATUS pst = 0;
             for (int steps = 0; wn && hn && steps < 1024; steps++) {
-                while (wn && wn->sType != hn->sType && wsteps < 1024) { wn = (vk32_base *)wn->pNext; wsteps++; }
+                vk32_base whdr;
+                while (wn && wsteps < 1024) {
+                    if (!tt_probe_read_val(wn, &whdr, &pst)) { wn = NULL; break; }
+                    if (whdr.sType == hn->sType) break;
+                    wn = (vk32_base *)whdr.pNext;
+                    wsteps++;
+                }
                 if (!wn || wsteps >= 1024) break;
                 int t = vk32_lookup(hn->sType, NULL);
-                if (t >= 0) vk32_conv_out(t, (char *)wn, (const char *)hn, depth + 1, false);
-                wn = (vk32_base *)wn->pNext;
+                if (t >= 0 && tt_probe_write_range(wn, vk32_structs[t].wsize, &pst))
+                    vk32_conv_out(t, (char *)wn, (const char *)hn, depth + 1, false);
+                wn = (vk32_base *)whdr.pNext;
                 hn = (const vk32_base *)hn->pNext;
                 wsteps++;
             }
@@ -742,6 +776,11 @@ static void vk32_out_d(int s, void *win, const void *host, uint32_t count, int d
 {
     if (!win || !host || win == host || depth >= 64) return;
     const vk32_struct *st = &vk32_structs[s];
+    size_t wbytes = 0;
+    NTSTATUS pst = 0;
+    if (__builtin_mul_overflow((size_t)st->wsize, (size_t)count, &wbytes) ||
+        !tt_probe_write_range(win, wbytes, &pst))
+        return;
     for (uint32_t i = 0; i < count; i++) vk32_conv_out(s, (char *)win + i * st->wsize, (const char *)host + i * st->hsize, depth, true);
 }
 static void vk32_out(int s, void *win, const void *host, uint32_t count)

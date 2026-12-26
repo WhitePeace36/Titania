@@ -350,7 +350,9 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
             } else {
                 before_attach(ww->vk_surface, &ww->remote_opaque, b);
                 struct wl_callback *cb = frame_done ? wl_surface_frame(wl_cb_wrap(ww->vk_surface)) : NULL;
-                if (frame_done && !cb) {
+                remote_frame *rf = cb ? new (std::nothrow) remote_frame{ frame_done, data } : NULL;
+                if (frame_done && (!cb || !rf)) {
+                    if (cb) wl_callback_destroy(cb);
                     on = false;
                 } else {
                     own_tearing(ww, true);
@@ -362,12 +364,17 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
                     }
                     wl_surface_attach(ww->vk_surface, b, 0, 0);
                     wl_surface_damage_buffer(ww->vk_surface, 0, 0, bw, bh);
-                    if (cb) wl_callback_add_listener(cb, &remote_frame_listener, new remote_frame{ frame_done, data });
+                    if (cb) wl_callback_add_listener(cb, &remote_frame_listener, rf);
                     if (f && f->shown && wl.presentation) {
                         struct wp_presentation_feedback *pfb = wp_presentation_feedback(wl_cb_wrap(wl.presentation), ww->vk_surface);
                         if (pfb) {
-                            wp_presentation_feedback_add_listener(pfb, &remote_shown_listener, new remote_shown{ f->shown, f->shown_data });
-                            told = true;
+                            remote_shown *rs = new (std::nothrow) remote_shown{ f->shown, f->shown_data };
+                            if (rs) {
+                                wp_presentation_feedback_add_listener(pfb, &remote_shown_listener, rs);
+                                told = true;
+                            } else {
+                                wp_presentation_feedback_destroy(pfb);
+                            }
                         }
                     }
                     wl_surface_commit(ww->vk_surface);
@@ -692,7 +699,11 @@ struct wl_buffer *tt_wl_shm_create(int fd, int w, int h, int stride, uint32_t fo
     struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)bytes);
     struct wl_buffer *b = pool ? wl_shm_pool_create_buffer(pool, 0, w, h, stride, format) : NULL;
     if (pool) wl_shm_pool_destroy(pool);
-    if (b) wl_buffer_add_listener(b, &dmabuf_buffer_listener, new dmabuf_rel{ release, data, format == WL_SHM_FORMAT_ARGB8888 });
+    if (b) {
+        dmabuf_rel *rel = new (std::nothrow) dmabuf_rel{ release, data, format == WL_SHM_FORMAT_ARGB8888 };
+        if (rel) wl_buffer_add_listener(b, &dmabuf_buffer_listener, rel);
+        else { wl_buffer_destroy(b); b = NULL; }
+    }
     tt_wl_unlock();
     if (b) flush();
     return b;

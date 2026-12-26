@@ -1,6 +1,8 @@
 /* wayland_popup.cpp: popups (menus and tooltips), content-type-v1 (split from wayland.cpp) */
 #include "wayland_internal.h"
 #include "user_focus.h"
+#include <sys/socket.h>
+#include <unistd.h>
 
 extern void *tt_wl_display(void);
 
@@ -12,7 +14,7 @@ extern void *tt_wl_display(void);
  * it to keep it on screen and reports the result (popup_configure), which user32 takes over. Menus
  * grab the pointer and keyboard (a click elsewhere dismisses them: popup_done); a nested menu must be
  * the child of the topmost grabbing popup, so it is parented there. */
-static struct tt_wl_window *grab_stack[16];
+static std::vector<struct tt_wl_window *> grab_stack;
 static std::vector<struct tt_wl_window *> mapped_popups;   /* all mapped xdg_popups (grabbing + non-grabbing), under tt_wl_lock() */
 static std::vector<struct tt_wl_window *> all_popups;      /* all live popup tt_wl_windows (including unmapped), under tt_wl_lock() */
 int tt_wl::ngrab;
@@ -20,7 +22,11 @@ bool tt_wl::keyboard_grabbed_away;   /* the toplevel lost the keyboard to our ow
 static void popup_unmap(struct tt_wl_window *ww);
 static void grab_remove(struct tt_wl_window *ww)
 {
-    for (int i = 0; i < ngrab; i++) if (grab_stack[i] == ww) { memmove(&grab_stack[i], &grab_stack[i + 1], (size_t)(ngrab - i - 1) * sizeof *grab_stack); ngrab--; break; }
+    auto it = std::find(grab_stack.begin(), grab_stack.end(), ww);
+    if (it != grab_stack.end()) {
+        grab_stack.erase(it);
+        ngrab = (int)grab_stack.size();
+    }
 }
 static void mapped_popup_add(struct tt_wl_window *ww)
 {
@@ -261,9 +267,10 @@ static void popup_map(struct tt_wl_window *ww)
     xdg_positioner_destroy(pos);
     if (!ww->popup) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; return; }
     xdg_popup_add_listener(ww->popup, &popup_listener, ww);
-    if (ww->grab && wl.seat && ngrab < 16) {
+    if (ww->grab && wl.seat) {
         xdg_popup_grab(ww->popup, wl.seat, wl.last_serial);
-        grab_stack[ngrab++] = ww;
+        grab_stack.push_back(ww);
+        ngrab = (int)grab_stack.size();
     }
     mapped_popup_add(ww);
     ww->shown = true;
@@ -376,7 +383,11 @@ static int replace_surface(struct tt_wl_window *ww, bool with_xdg_roles = true)
     if (lost & 1) { wl.pointer_focus = NULL; wl.pointer_serial = 0; wl.buttons_down = 0; }
     if (lost & 2) { wl.keyboard_focus = NULL; stop_repeat(); if (ngrab == 0) clear_grab_focus_loss_locked(); ksi_focus_lost(ww); }
     wl_surface_set_user_data(old, NULL);
-    old_surface *o = new old_surface{ old, ww->fifo, ww->timer, ww->viewport, ww->fscale };
+    struct wp_fifo_v1 *old_fifo = ww->fifo;
+    struct wp_commit_timer_v1 *old_timer = ww->timer;
+    struct wp_viewport *old_vp = ww->viewport;
+    struct wp_fractional_scale_v1 *old_fs = ww->fscale;
+    old_surface *o = new (std::nothrow) old_surface{ old, old_fifo, old_timer, old_vp, old_fs };
     ww->surface = NULL; __atomic_store_n(&ww->attached_buf, (struct wl_buffer *)NULL, __ATOMIC_RELEASE); ww->fifo = NULL; ww->timer = NULL; ww->viewport = NULL; ww->fscale = NULL; ww->scale = 0.0; ww->scale120 = 0;
     ww->surf_role = 0;
     ww->geom_w = ww->geom_h = 0;
@@ -431,12 +442,12 @@ static int replace_surface(struct tt_wl_window *ww, bool with_xdg_roles = true)
     if (wl.locked && wl.locked_surface == old) drop_lock(false);
     update_constraint();   /* made again on the new surface, following the focus */
     if (ww->ctype) { wp_content_type_v1_destroy(ww->ctype); ww->ctype = NULL; content_type_swapchain(ww); }   /* the content type moves too */
-    if (!sync_listen(&old_surface_listener, o)) {
-        if (o->fifo) wp_fifo_v1_destroy(o->fifo);
-        if (o->timer) wp_commit_timer_v1_destroy(o->timer);
-        if (o->vp) wp_viewport_destroy(o->vp);
-        if (o->fs) wp_fractional_scale_v1_destroy(o->fs);
-        wl_surface_destroy(o->s);
+    if (!o || !sync_listen(&old_surface_listener, o)) {
+        if (old_fifo) wp_fifo_v1_destroy(old_fifo);
+        if (old_timer) wp_commit_timer_v1_destroy(old_timer);
+        if (old_vp) wp_viewport_destroy(old_vp);
+        if (old_fs) wp_fractional_scale_v1_destroy(old_fs);
+        wl_surface_destroy(old);
         delete o;
     }
     return lost;
@@ -450,26 +461,19 @@ static int replace_surface(struct tt_wl_window *ww, bool with_xdg_roles = true)
  * wlroots), unowned borderless tool popups shown right after a tray ContextMenu click are mapped as
  * overlay layer surfaces anchored TOP|LEFT with margins at the requested screen coordinates. Compositors
  * without zwlr_layer_shell_v1 (GNOME, Weston) fall back cleanly to xdg_toplevel + xdg_activation_v1. */
-static struct tt_wl_window *layer_stack[16];
-static int nlayer;
+static std::vector<struct tt_wl_window *> layer_stack;
 static void layer_add(struct tt_wl_window *ww)
 {
-    for (int i = 0; i < nlayer; i++) if (layer_stack[i] == ww) return;
-    if (nlayer < 16) layer_stack[nlayer++] = ww;
+    if (std::find(layer_stack.begin(), layer_stack.end(), ww) == layer_stack.end())
+        layer_stack.push_back(ww);
 }
 static void layer_remove(struct tt_wl_window *ww)
 {
-    for (int i = 0; i < nlayer; i++)
-        if (layer_stack[i] == ww) {
-            memmove(&layer_stack[i], &layer_stack[i + 1], (size_t)(nlayer - i - 1) * sizeof *layer_stack);
-            nlayer--;
-            break;
-        }
+    layer_stack.erase(std::remove(layer_stack.begin(), layer_stack.end(), ww), layer_stack.end());
 }
 void tt_wl::dismiss_layers_locked(std::vector<tt_window *> &out)
 {
-    for (int i = 0; i < nlayer; i++) {
-        struct tt_wl_window *lw = layer_stack[i];
+    for (struct tt_wl_window *lw : layer_stack) {
         if (lw && lw->shown && lw->win) out.push_back(lw->win);
     }
 }
@@ -597,7 +601,7 @@ static bool should_use_layer(struct tt_wl_window *ww, struct wl_output **out_out
     ww->layer_note = false;
     DWORD style = ww->win->style, ex = ww->win->exstyle;
     /* unowned (no visible/mapped Wayland owner) borderless tool popup: WS_POPUP, !WS_CHILD, !WS_DLGFRAME/WS_CAPTION, WS_EX_TOOLWINDOW */
-    bool tray = (tray_menu_pending() || nlayer) && (style & 0x80000000u /* WS_POPUP */) && !(style & 0x40400000u /* WS_CHILD, WS_DLGFRAME (covers WS_CAPTION) */) &&
+    bool tray = (tray_menu_pending() || !layer_stack.empty()) && (style & 0x80000000u /* WS_POPUP */) && !(style & 0x40400000u /* WS_CHILD, WS_DLGFRAME (covers WS_CAPTION) */) &&
                 (ex & 0x00000080u /* WS_EX_TOOLWINDOW */) && !ww->win->minimized && !ww->win->fullscreen && !ww->fullscreen;
     if (tray) ww->passive = false;   /* the user's click on the icon opened it: it takes the keyboard, however it is shown */
     else if (!(ww->layer_note = ww->passive && note_fits(ww))) return false;
@@ -998,6 +1002,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     dlg.owned.erase(std::remove(dlg.owned.begin(), dlg.owned.end(), ww), dlg.owned.end());
     icon_release(ww->icon, ww->icon_bufs); ww->icon = NULL; ww->icon_bufs = NULL; ww->icon_on_top = false;
     if (ww->icon_images) { delete ww->icon_images; ww->icon_images = NULL; icon_sets--; }   /* the struct is kept, its pixels not */
+    if (ww->icon_native) { delete ww->icon_native; ww->icon_native = NULL; }
     if (ww->xdg) xdg_surface_destroy(ww->xdg);
     if (ww->fscale) wp_fractional_scale_v1_destroy(ww->fscale);
     if (ww->viewport) wp_viewport_destroy(ww->viewport);
@@ -1819,6 +1824,9 @@ static void destroy_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra
     if (x->ctype) wp_content_type_v1_destroy(x->ctype);
     if (x->vp) wp_viewport_destroy(x->vp);
     if (x->sub) wl_subsurface_destroy(x->sub);
+    if (wl.confined && wl.confined_surface == x->s) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; }
+    if (wl.idle_inhibitor && wl.inhibit_surface == x->s) { zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor); wl.idle_inhibitor = NULL; wl.inhibit_surface = NULL; }
+    if (wl.locked && wl.locked_surface == x->s) { drop_lock(false); wl.locked_surface = NULL; }
     if (keep && x->wsi) keep_dead_wsi(x->s);   /* Vulkan WSI surfaces outlive DestroyWindow until vkDestroySurfaceKHR */
     else wl_surface_destroy(x->s);
     delete x;
@@ -1873,8 +1881,11 @@ static bool vulkan_surface_gone_locked(struct tt_wl_window *ww, void *wls)
     while (x && x->s != wls) x = x->next;
     bool changed = x != NULL;
     if (x) {
+        bool dc = (wl.confined && wl.confined_surface == x->s) || (wl.locked && wl.locked_surface == x->s);
+        bool di = (wl.idle_inhibitor && wl.inhibit_surface == x->s);
         destroy_extra(ww, x);
-        if (!ww->local_presenters && !ww->remote_content) update_constraint();
+        if (dc || (!ww->local_presenters && !ww->remote_content)) update_constraint();
+        if (di) sync_idle_inhibit_locked();
     } else if (ww->vk_surface == wls) {
         if (ww->local_presenters > 0) ww->local_presenters--;
         if (ww->wsi_surfaces > 0) ww->wsi_surfaces--;
@@ -1985,6 +1996,7 @@ void *tt_wl_detach_content_surface(struct tt_wl_window *ww, void *wls)
     tt_wl_lock();
     struct wl_surface *s = NULL;
     bool had_sub = false;
+    bool dropped_constraint = false, dropped_inhibit = false;
     if (wls) {
         for (auto **p = &ww->vk_extras; *p; p = &(*p)->next) {
             if ((*p)->s == wls) {
@@ -1996,9 +2008,9 @@ void *tt_wl_detach_content_surface(struct tt_wl_window *ww, void *wls)
                 if (x->vp) wp_viewport_destroy(x->vp);
                 if (x->sub) wl_subsurface_destroy(x->sub);
                 if (ww->fb_content && ww->fb_content->s == s) ww->fb_content = NULL;
-                if (wl.confined && wl.confined_surface == s) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; }
-                if (wl.idle_inhibitor && wl.inhibit_surface == s) { zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor); wl.idle_inhibitor = NULL; wl.inhibit_surface = NULL; }
-                if (wl.locked && wl.locked_surface == s) { drop_lock(false); wl.locked_surface = NULL; }
+                if (wl.confined && wl.confined_surface == s) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; dropped_constraint = true; }
+                if (wl.idle_inhibitor && wl.inhibit_surface == s) { zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor); wl.idle_inhibitor = NULL; wl.inhibit_surface = NULL; dropped_inhibit = true; }
+                if (wl.locked && wl.locked_surface == s) { drop_lock(false); wl.locked_surface = NULL; dropped_constraint = true; }
                 wl_surface_set_user_data(s, NULL);
                 delete x;
                 if (ww->local_presenters > 0) ww->local_presenters--;
@@ -2021,16 +2033,17 @@ void *tt_wl_detach_content_surface(struct tt_wl_window *ww, void *wls)
         if (ww->fb_content && ww->fb_content->s == s) ww->fb_content = NULL;
         if (ww->vk_viewport) { wp_viewport_destroy(ww->vk_viewport); ww->vk_viewport = NULL; }
         if (ww->vk_sub) { wl_subsurface_destroy(ww->vk_sub); ww->vk_sub = NULL; }
-        if (wl.confined && wl.confined_surface == s) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; }
-        if (wl.idle_inhibitor && wl.inhibit_surface == s) { zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor); wl.idle_inhibitor = NULL; wl.inhibit_surface = NULL; }
-        if (wl.locked && wl.locked_surface == s) { drop_lock(false); wl.locked_surface = NULL; }
+        if (wl.confined && wl.confined_surface == s) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; dropped_constraint = true; }
+        if (wl.idle_inhibitor && wl.inhibit_surface == s) { zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor); wl.idle_inhibitor = NULL; wl.inhibit_surface = NULL; dropped_inhibit = true; }
+        if (wl.locked && wl.locked_surface == s) { drop_lock(false); wl.locked_surface = NULL; dropped_constraint = true; }
         wl_surface_set_user_data(s, NULL);
         ww->vk_surface = NULL;
         ww->vk_opaque_state = -1;
         if (ww->local_presenters > 0) ww->local_presenters--;
     }
     if (had_sub && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);   /* the subsurface's removal is the parent's state */
-    if (s && !ww->local_presenters && !ww->remote_content) update_constraint();   /* a lock or confinement goes back to the window */
+    if (s && (dropped_constraint || (!ww->local_presenters && !ww->remote_content))) update_constraint();   /* re-establish on remaining/window surface */
+    if (dropped_inhibit) sync_idle_inhibit_locked();
     tt_wl_unlock();
     if (s) flush();
     return s;
@@ -2571,5 +2584,153 @@ int tt_wl_h15a_popup_test(HWND h)
     tt_wl_h15a_fail_proxy = false;
     tt_wl_unlock();
     return ok;
+}
+/* Test hook (TITANIA_TEST_HOOKS=1): H18A-3 detach_content_surface constraint/inhibit preservation + H18A-9 dynamic grab_stack/layer_stack (>16). */
+int tt_wl_test_h18a_popup(tt_window *w)
+{
+    (void)w;
+    int bits = 0;
+    /* Bit 0x01: H18A-3 tt_wl_detach_content_surface with sibling presenter remaining */
+    int sv[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0) {
+        struct wl_display *dpy = wl_display_connect_to_fd(sv[0]);
+        if (dpy) {
+            struct wl_registry *reg = wl_display_get_registry(dpy);
+            auto *comp = (struct wl_compositor *)wl_registry_bind(reg, 1, &wl_compositor_interface, 4);
+            auto *ptr  = (struct wl_pointer *)wl_registry_bind(reg, 2, &wl_pointer_interface, 1);
+            auto *cons = (struct zwp_pointer_constraints_v1 *)wl_registry_bind(reg, 3, &zwp_pointer_constraints_v1_interface, 1);
+            auto *imgr = (struct zwp_idle_inhibit_manager_v1 *)wl_registry_bind(reg, 4, &zwp_idle_inhibit_manager_v1_interface, 1);
+            struct wl_surface *s_top = comp ? wl_compositor_create_surface(comp) : NULL;
+            struct wl_surface *s_vk  = comp ? wl_compositor_create_surface(comp) : NULL;
+            struct wl_surface *s_ex  = comp ? wl_compositor_create_surface(comp) : NULL;
+            if (s_top && s_vk && s_ex && ptr && cons && imgr) {
+                tt_wl_lock();
+                bool saved_ok = wl.ok;
+                auto *saved_dpy = wl.display;
+                auto *saved_cb_dpy = wl.cb_display;
+                auto *saved_cb_q = wl.cb_queue;
+                auto *saved_ptr = wl.pointer;
+                auto *saved_cons = wl.constraints;
+                auto *saved_imgr = wl.idle_mgr;
+                auto *saved_pf = wl.pointer_focus;
+                auto *saved_kf = wl.keyboard_focus;
+                auto *saved_cw = wl.confine_ww;
+                bool saved_wl_lock = wl.want_lock;
+                bool saved_chr = wl.confine_has_rect;
+                bool saved_inh = wl.want_idle_inhibit;
+                auto *saved_conf = wl.confined;
+                auto *saved_cs = wl.confined_surface;
+                auto *saved_inhi = wl.idle_inhibitor;
+                auto *saved_is = wl.inhibit_surface;
+                auto *saved_lk = wl.locked;
+                auto *saved_ls = wl.locked_surface;
+                wl.ok = true;
+                wl.display = dpy;
+                wl.cb_display = NULL;
+                wl.cb_queue = NULL;
+                wl.pointer = ptr;
+                wl.constraints = cons;
+                wl.idle_mgr = imgr;
+                wl.confined = NULL; wl.confined_surface = NULL;
+                wl.idle_inhibitor = NULL; wl.inhibit_surface = NULL;
+                wl.locked = NULL; wl.locked_surface = NULL;
+                wl.confine_has_rect = false;
+
+                struct tt_wl_window tmp = {};
+                tmp.surface = s_top;
+                tmp.vk_surface = s_vk;
+                tmp.shown = true;
+                tmp.local_presenters = 2;
+                auto *ex = new (std::nothrow) tt_wl_window::vk_extra{};
+                bool ok_c = false, ok_l = false;
+                if (ex) {
+                    ex->s = s_ex;
+                    tmp.vk_extras = ex;
+                    __atomic_add_fetch(&tt_wl_wsi_extras, 1, __ATOMIC_RELAXED);
+                    /* Case 1: detach primary vk_surface while vk_extra remains (local_presenters 2->1) */
+                    wl.want_lock = false;
+                    wl.confine_ww = &tmp;
+                    wl.keyboard_focus = &tmp;
+                    wl.pointer_focus = &tmp;
+                    wl.want_idle_inhibit = true;
+                    wl.confined = zwp_pointer_constraints_v1_confine_pointer(cons, s_vk, ptr, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+                    wl.confined_surface = s_vk;
+                    wl.idle_inhibitor = zwp_idle_inhibit_manager_v1_create_inhibitor(imgr, s_vk);
+                    wl.inhibit_surface = s_vk;
+                    tt_wl_unlock();
+                    void *det1 = tt_wl_detach_content_surface(&tmp, s_vk);
+                    tt_wl_lock();
+                    ok_c = (det1 == s_vk) && (tmp.local_presenters == 1) &&
+                           (wl.confined != NULL && wl.confined_surface == s_top) &&
+                           (wl.idle_inhibitor != NULL && wl.inhibit_surface == s_top);
+                    if (wl.confined) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; }
+                    if (wl.idle_inhibitor) { zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor); wl.idle_inhibitor = NULL; wl.inhibit_surface = NULL; }
+
+                    /* Case 2: detach vk_extra while primary vk_surface remains (local_presenters 2->1) with pointer lock */
+                    tmp.vk_surface = s_vk;
+                    tmp.local_presenters = 2;
+                    wl.want_lock = true;
+                    wl.confine_ww = NULL;
+                    wl.want_idle_inhibit = false;
+                    wl.locked = zwp_pointer_constraints_v1_lock_pointer(cons, s_ex, ptr, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+                    wl.locked_surface = s_ex;
+                    tt_wl_unlock();
+                    void *det2 = tt_wl_detach_content_surface(&tmp, s_ex);
+                    tt_wl_lock();
+                    ok_l = (det2 == s_ex) && (tmp.local_presenters == 1) &&
+                           (wl.locked != NULL && wl.locked_surface == s_vk);
+                    if (wl.locked) drop_lock(false);
+                }
+                if (ok_c && ok_l) bits |= 0x01;
+
+                wl.ok = saved_ok;
+                wl.display = saved_dpy;
+                wl.cb_display = saved_cb_dpy;
+                wl.cb_queue = saved_cb_q;
+                wl.pointer = saved_ptr;
+                wl.constraints = saved_cons;
+                wl.idle_mgr = saved_imgr;
+                wl.pointer_focus = saved_pf;
+                wl.keyboard_focus = saved_kf;
+                wl.confine_ww = saved_cw;
+                wl.want_lock = saved_wl_lock;
+                wl.confine_has_rect = saved_chr;
+                wl.want_idle_inhibit = saved_inh;
+                wl.confined = saved_conf; wl.confined_surface = saved_cs;
+                wl.idle_inhibitor = saved_inhi; wl.inhibit_surface = saved_is;
+                wl.locked = saved_lk; wl.locked_surface = saved_ls;
+                tt_wl_unlock();
+            }
+            if (s_ex) wl_surface_destroy(s_ex);
+            if (s_vk) wl_surface_destroy(s_vk);
+            if (s_top) wl_surface_destroy(s_top);
+            if (imgr) zwp_idle_inhibit_manager_v1_destroy(imgr);
+            if (cons) zwp_pointer_constraints_v1_destroy(cons);
+            if (ptr) wl_pointer_destroy(ptr);
+            if (comp) wl_compositor_destroy(comp);
+            if (reg) wl_registry_destroy(reg);
+            wl_display_disconnect(dpy);
+        } else {
+            close(sv[0]);
+        }
+        close(sv[1]);
+    }
+    /* Bit 0x04 & 0x08: H18A-9 grab_stack > 16 and layer_stack > 16 */
+    tt_wl_lock();
+    size_t g0 = grab_stack.size(), l0 = layer_stack.size();
+    struct tt_wl_window dummies[20] = {};
+    for (int i = 0; i < 20; i++) {
+        grab_stack.push_back(&dummies[i]);
+        ngrab = (int)grab_stack.size();
+        layer_add(&dummies[i]);
+    }
+    if (grab_stack.size() == g0 + 20 && ngrab == (int)(g0 + 20)) bits |= 0x04;
+    if (layer_stack.size() == l0 + 20) bits |= 0x08;
+    for (int i = 0; i < 20; i++) {
+        grab_remove(&dummies[i]);
+        layer_remove(&dummies[i]);
+    }
+    tt_wl_unlock();
+    return bits;
 }
 

@@ -36,15 +36,13 @@ bool filter_reaches_locked(const FilterBase *from, const FilterBase *target)
     if (!from) return false;
     if (from == target) return true;
     std::vector<const FilterBase *> stack;
-    std::vector<const FilterBase *> seen;
+    std::unordered_set<const FilterBase *> seen;
     stack.push_back(from);
     while (!stack.empty()) {
         const FilterBase *cur = stack.back();
         stack.pop_back();
         if (cur == target) return true;
-        if (std::find(seen.begin(), seen.end(), cur) != seen.end()) continue;
-        if (seen.size() >= 512) return true;
-        seen.push_back(cur);
+        if (!seen.insert(cur).second) continue;
         for (const FilterBase *nx : cur->filter_inputs)
             if (nx) stack.push_back(nx);
     }
@@ -262,33 +260,41 @@ struct LinearTransferEffect final : FilterObj<IDCompLinearTransferEffect> {
 };
 
 struct TableTransferEffect final : FilterObj<IDCompTableTransferEffect> {
-    std::vector<Val> tables[4];
+    std::unique_ptr<Val[]> tables[4];
+    UINT table_len[4] = {};
     bool disable[4] = {};
     bool clamp = false;
     explicit TableTransferEffect(Core *c) : FilterObj(c, F_TABLE_TRANSFER, &IID_IDCompositionTableTransferEffect, 1)
     {
         for (int i = 0; i < 4; i++) {
-            tables[i].resize(2);
-            tables[i][0].v = 0.0f;
-            tables[i][1].v = 1.0f;
+            tables[i].reset(new (std::nothrow) Val[2]);
+            if (tables[i]) {
+                table_len[i] = 2;
+                tables[i][0].v = 0.0f;
+                tables[i][1].v = 1.0f;
+            }
         }
     }
     HRESULT set_table(int ch, const float *vals, UINT count)
     {
-        if (!vals || !count || count > 65536u) return E_INVALIDARG;
-        std::vector<float> tmp(count);
-        if (!dcomp_copy_in(tmp.data(), vals, (size_t)count * sizeof(float)) || !all_finite(tmp.data(), (int)count))
-            return E_INVALIDARG;
-        std::vector<Val> nv(count);
-        for (UINT i = 0; i < count; i++) nv[i].set(tmp[i]);
-        { Lock l; touch(); tables[ch].swap(nv); }
+        if (!vals || !count) return E_INVALIDARG;
+        size_t bytes = 0;
+        if (__builtin_mul_overflow((size_t)count, sizeof(float), &bytes)) return E_OUTOFMEMORY;
+        tt::guest_array<float, 256> tmp(count);
+        if (!tmp.p) return E_OUTOFMEMORY;
+        if (!dcomp_copy_in(tmp.p, vals, bytes)) return E_INVALIDARG;
+        for (UINT i = 0; i < count; i++) if (!isfinite(tmp.p[i])) return E_INVALIDARG;
+        std::unique_ptr<Val[]> nv(new (std::nothrow) Val[count]);
+        if (!nv) return E_OUTOFMEMORY;
+        for (UINT i = 0; i < count; i++) nv[i].set(tmp.p[i]);
+        { Lock l; touch(); tables[ch] = std::move(nv); table_len[ch] = count; }
         return S_OK;
     }
     HRESULT set_table_val(int ch, UINT idx, float v)
     {
         if (!isfinite(v)) return E_INVALIDARG;
         Lock l;
-        if (idx >= tables[ch].size()) return E_INVALIDARG;
+        if (idx >= table_len[ch]) return E_INVALIDARG;
         touch();
         tables[ch][idx].set(v);
         return S_OK;
@@ -299,7 +305,7 @@ struct TableTransferEffect final : FilterObj<IDCompTableTransferEffect> {
         if (!cv) return E_INVALIDARG;
         int64_t nf = next_frame();
         Lock l;
-        if (idx >= tables[ch].size()) return E_INVALIDARG;
+        if (idx >= table_len[ch]) return E_INVALIDARG;
         touch();
         tables[ch][idx].set(std::move(cv), nf);
         return S_OK;

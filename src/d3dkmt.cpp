@@ -7,6 +7,8 @@
  */
 #include "user.h"
 #include "util/guest_copy.h"
+#include "util/guest_array.h"
+#include "util/try_alloc.h"
 #include "util/sa_copy.h"
 #include "util/clock_sync.h"
 #include "util/display_guid.h"
@@ -854,10 +856,6 @@ enum { KMT_SET_QUEUEDLIMIT_PRESENT = 1, KMT_GET_QUEUEDLIMIT_PRESENT = 2 };
 static constexpr UINT KMT_DRIVERVERSION_WDDM_3_1 = 3100;
 static constexpr UINT KMT_DEFAULT_QUEUED_PRESENT_LIMIT = 3;
 static constexpr UINT KMT_MAX_QUEUED_PRESENT_LIMIT = 16;
-static constexpr UINT KMT_MAX_VIDPN_BATCH = 64;
-static constexpr UINT KMT_MAX_SYNC_BATCH = 256;
-static constexpr UINT KMT_MAX_ALLOCATIONS = 1024;
-static constexpr UINT KMT_MAX_PRIVATE_DATA = 64u * 1024u * 1024u;
 static constexpr UINT KMT_HANDLE_BIT = 0x40000000u;
 static constexpr int KMT_NT_KIND = TT_KMT_NT_KIND; /* "KMTS": D3DKMTShareObjects TT_OBJ_CUSTOM kind */
 
@@ -1221,34 +1219,34 @@ struct KmtShmGuard {
 struct kmt_mutex_obj {
     int shm_fd = -1;
     kmt_mutex_shm *shm = nullptr;
+    size_t shm_map_size = 0;
     bool nt_shared = false;
     UINT global_handle = 0;
-    std::vector<BYTE> private_data; /* overflow backing when > KMT_KM_INLINE_MAX */
 
-    size_t priv_size_locked() const {
-        if (shm && shm->priv_inline_valid)
-            return (size_t)std::min(shm->priv_size, KMT_KM_INLINE_MAX);
-        return private_data.size();
+    size_t priv_cap() const {
+        size_t hdr = offsetof(kmt_mutex_shm, priv_inline);
+        return shm_map_size > hdr ? shm_map_size - hdr : 0;
     }
 
-    void read_priv_locked(std::vector<BYTE> &out) const {
-        if (shm && shm->priv_inline_valid) {
-            size_t sz = (size_t)std::min(shm->priv_size, KMT_KM_INLINE_MAX);
-            out.assign(shm->priv_inline, shm->priv_inline + sz);
-        } else {
-            out = private_data;
-        }
+    size_t priv_size_locked() const {
+        if (!shm) return 0;
+        size_t sz = (size_t)shm->priv_size;
+        size_t cap = priv_cap();
+        return sz <= cap ? sz : cap;
+    }
+
+    bool read_priv_locked(tt::TryBuf &out) const {
+        out = tt::TryBuf();
+        size_t sz = priv_size_locked();
+        if (!sz) return true;
+        return out.append(shm->priv_inline, sz);
     }
 
     bool write_priv_locked(const void *buf, size_t sz) {
-        if (shm && shm->priv_inline_valid) {
-            size_t cur = (size_t)std::min(shm->priv_size, KMT_KM_INLINE_MAX);
-            if (sz != cur) return false;
-            if (sz) memcpy(shm->priv_inline, buf, sz);
-            return true;
-        }
-        if (sz != private_data.size()) return false;
-        if (sz) memcpy(private_data.data(), buf, sz);
+        if (!shm) return false;
+        size_t cur = priv_size_locked();
+        if (sz != cur) return false;
+        if (sz) memcpy(shm->priv_inline, buf, sz);
         return true;
     }
 
@@ -1272,7 +1270,7 @@ struct kmt_mutex_obj {
                 }
             }
             if (wake) kmt_shm_wake_all(shm);
-            munmap(shm, KMT_KM_SHM_SIZE);
+            munmap(shm, shm_map_size);
             shm = nullptr;
         }
         if (shm_fd >= 0) {
@@ -1301,9 +1299,9 @@ static void *kmt_page_create(const char *name, size_t size, int *fd_out)
     return map;
 }
 
-/* An imported page fd (another process's): sealed against grow/shrink, writable, exactly 'size' bytes.
+/* An imported page fd (another process's): sealed against grow/shrink, writable, exact size (or >= min_size page-aligned when mapped_out != nullptr).
  * nullptr (and the fd closed) otherwise. */
-static void *kmt_page_attach(int fd, size_t size)
+static void *kmt_page_attach(int fd, size_t size, size_t *mapped_out = nullptr)
 {
     if (fd < 0) return nullptr;
     int seals = fcntl(fd, F_GET_SEALS);
@@ -1314,79 +1312,113 @@ static void *kmt_page_attach(int fd, size_t size)
                         ;
     struct stat st = {};
     void *map = MAP_FAILED;
+    size_t map_sz = size;
     if (seals >= 0 && (seals & (F_SEAL_SHRINK | F_SEAL_GROW)) == (F_SEAL_SHRINK | F_SEAL_GROW) &&
         (seals & bad_write_seals) == 0 &&
-        fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == (off_t)size)
-        map = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        bool sz_ok = false;
+        if (mapped_out) {
+            if (st.st_size >= (off_t)size && (uint64_t)st.st_size <= (uint64_t)SIZE_MAX &&
+                ((uint64_t)st.st_size & 4095u) == 0) {
+                map_sz = (size_t)st.st_size;
+                sz_ok = true;
+            }
+        } else {
+            sz_ok = st.st_size == (off_t)size;
+        }
+        if (sz_ok) map = mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    }
     if (map == MAP_FAILED) {
         close(fd);
         return nullptr;
     }
+    if (mapped_out) *mapped_out = map_sz;
     return map;
 }
 
 static std::shared_ptr<kmt_mutex_obj> kmt_mutex_create_shm(uint64_t initial_key, bool nt_shared,
-                                                           const BYTE *priv_data, size_t priv_size)
+                                                           const void *guest_priv, size_t priv_size,
+                                                           NTSTATUS *err_out = nullptr)
 {
+    if (priv_size > UINT32_MAX) {
+        if (err_out) *err_out = KMT_STATUS_INVALID_PARAMETER;
+        return nullptr;
+    }
+    size_t need = 0;
+    if (__builtin_add_overflow((size_t)offsetof(kmt_mutex_shm, priv_inline), priv_size, &need)) {
+        if (err_out) *err_out = KMT_STATUS_NO_MEMORY;
+        return nullptr;
+    }
+    if (need < KMT_KM_SHM_SIZE) need = KMT_KM_SHM_SIZE;
+    size_t map_size = (need + 4095u) & ~(size_t)4095u;
+    if (map_size < need) {
+        if (err_out) *err_out = KMT_STATUS_NO_MEMORY;
+        return nullptr;
+    }
+
     int fd = -1;
-    void *map = kmt_page_create("kmt_km", KMT_KM_SHM_SIZE, &fd);
-    if (!map) return nullptr;
+    void *map = kmt_page_create("kmt_km", map_size, &fd);
+    if (!map) {
+        if (err_out) *err_out = KMT_STATUS_NO_MEMORY;
+        return nullptr;
+    }
     auto *shm = (kmt_mutex_shm *)map;
     shm->key = initial_key;
-    if (priv_size <= KMT_KM_INLINE_MAX) {
-        shm->priv_inline_valid = 1u;
-        shm->priv_size = (uint32_t)priv_size;
-        if (priv_size && priv_data) memcpy(shm->priv_inline, priv_data, priv_size);
-    } else {
-        shm->priv_inline_valid = 0u;
-        shm->priv_size = 0u;
+    shm->priv_inline_valid = 1u;
+    shm->priv_size = (uint32_t)priv_size;
+    if (priv_size && guest_priv && !tt_peek_copy(shm->priv_inline, guest_priv, priv_size)) {
+        munmap(map, map_size);
+        close(fd);
+        if (err_out) *err_out = KMT_STATUS_ACCESS_VIOLATION;
+        return nullptr;
     }
     __atomic_store_n(&shm->version, KMT_KM_SHM_VERSION, __ATOMIC_RELEASE);
     __atomic_store_n(&shm->magic, KMT_KM_SHM_MAGIC, __ATOMIC_RELEASE);
 
     auto obj = tt::try_make_shared<kmt_mutex_obj>();
     if (!obj) {
-        munmap(map, KMT_KM_SHM_SIZE);
+        munmap(map, map_size);
         close(fd);
+        if (err_out) *err_out = KMT_STATUS_NO_MEMORY;
         return nullptr;
     }
     obj->shm_fd = fd;
     obj->shm = shm;
+    obj->shm_map_size = map_size;
     obj->nt_shared = nt_shared;
-    if (priv_size > KMT_KM_INLINE_MAX && priv_data)
-        obj->private_data.assign(priv_data, priv_data + priv_size);
     return obj;
 }
 
-static std::shared_ptr<kmt_mutex_obj> kmt_mutex_attach_shm(int fd, std::vector<BYTE> overflow_priv)
+static std::shared_ptr<kmt_mutex_obj> kmt_mutex_attach_shm(int fd)
 {
-    void *map = kmt_page_attach(fd, KMT_KM_SHM_SIZE);
+    size_t map_size = 0;
+    void *map = kmt_page_attach(fd, KMT_KM_SHM_SIZE, &map_size);
     if (!map) return nullptr;
     auto *shm = (kmt_mutex_shm *)map;
     if (__atomic_load_n(&shm->magic, __ATOMIC_ACQUIRE) != KMT_KM_SHM_MAGIC ||
         __atomic_load_n(&shm->version, __ATOMIC_ACQUIRE) != KMT_KM_SHM_VERSION) {
-        munmap(map, KMT_KM_SHM_SIZE);
+        munmap(map, map_size);
         close(fd);
         return nullptr;
     }
     uint32_t piv = __atomic_load_n(&shm->priv_inline_valid, __ATOMIC_ACQUIRE);
     uint32_t psz = __atomic_load_n(&shm->priv_size, __ATOMIC_ACQUIRE);
-    if (piv > 1u || (piv == 1u && (psz > KMT_KM_INLINE_MAX || !overflow_priv.empty())) ||
-        (piv == 0u && psz != 0u)) {
-        munmap(map, KMT_KM_SHM_SIZE);
+    size_t max_priv = map_size - offsetof(kmt_mutex_shm, priv_inline);
+    if (piv != 1u || (size_t)psz > max_priv) {
+        munmap(map, map_size);
         close(fd);
         return nullptr;
     }
     auto obj = tt::try_make_shared<kmt_mutex_obj>();
     if (!obj) {
-        munmap(map, KMT_KM_SHM_SIZE);
+        munmap(map, map_size);
         close(fd);
         return nullptr;
     }
     obj->shm_fd = fd;
     obj->shm = shm;
+    obj->shm_map_size = map_size;
     obj->nt_shared = true;
-    if (piv == 0u) obj->private_data = std::move(overflow_priv);
     return obj;
 }
 
@@ -2729,19 +2761,30 @@ static WINAPI NTSTATUS tt_D3DKMTSetVidPnSourceOwner(void *p)
         return KMT_STATUS_SUCCESS;
     }
 
-    if (!d.pType || !d.pVidPnSourceId || d.VidPnSourceCount > KMT_MAX_VIDPN_BATCH)
+    if (!d.pType || !d.pVidPnSourceId)
         return KMT_STATUS_INVALID_PARAMETER;
-    size_t bytes = (size_t)d.VidPnSourceCount * sizeof(UINT);
+    size_t bytes = 0;
+    if (__builtin_mul_overflow((size_t)d.VidPnSourceCount, sizeof(UINT), &bytes))
+        return KMT_STATUS_INVALID_PARAMETER;
     if (!tt_mem_readable(d.pType, bytes) || !tt_mem_readable(d.pVidPnSourceId, bytes))
         return KMT_STATUS_INVALID_PARAMETER;
 
     /* Snapshot caller arrays outside kmt_lock (no lock-held fault, no double-fetch TOCTOU). */
-    UINT types[KMT_MAX_VIDPN_BATCH], sources[KMT_MAX_VIDPN_BATCH];
-    memcpy(types, d.pType, bytes);
-    memcpy(sources, d.pVidPnSourceId, bytes);
-    for (UINT i = 0; i < d.VidPnSourceCount; i++) {
-        for (UINT j = 0; j < i; j++)
-            if (sources[i] == sources[j]) return KMT_STATUS_INVALID_PARAMETER;
+    tt::guest_array<UINT, 64> types(d.VidPnSourceCount), sources(d.VidPnSourceCount);
+    if (!types.p || !sources.p) return KMT_STATUS_NO_MEMORY;
+    if (!types.read(d.pType, d.VidPnSourceCount) || !sources.read(d.pVidPnSourceId, d.VidPnSourceCount))
+        return KMT_STATUS_INVALID_PARAMETER;
+    if (d.VidPnSourceCount <= 64u) {
+        for (UINT i = 0; i < d.VidPnSourceCount; i++)
+            for (UINT j = 0; j < i; j++)
+                if (sources.p[i] == sources.p[j]) return KMT_STATUS_INVALID_PARAMETER;
+    } else {
+        tt::guest_array<UINT, 64> sorted(d.VidPnSourceCount);
+        if (!sorted.p) return KMT_STATUS_NO_MEMORY;
+        memcpy(sorted.p, sources.p, bytes);
+        std::sort(sorted.p, sorted.p + d.VidPnSourceCount);
+        for (UINT i = 1; i < d.VidPnSourceCount; i++)
+            if (sorted.p[i] == sorted.p[i - 1]) return KMT_STATUS_INVALID_PARAMETER;
     }
 
     kmt_state *st = kmt();
@@ -2749,12 +2792,12 @@ static WINAPI NTSTATUS tt_D3DKMTSetVidPnSourceOwner(void *p)
     kmt_device *dev = find_device_locked(st, d.hDevice);
     if (!dev) return KMT_STATUS_INVALID_PARAMETER;
     for (UINT i = 0; i < d.VidPnSourceCount; i++) {
-        if (sources[i] >= dev->num_sources) return KMT_STATUS_INVALID_PARAMETER;
-        if (NTSTATUS err = vidpn_check_locked(st, d.hDevice, dev->adapter_idx, sources[i], types[i]))
+        if (sources.p[i] >= dev->num_sources) return KMT_STATUS_INVALID_PARAMETER;
+        if (NTSTATUS err = vidpn_check_locked(st, d.hDevice, dev->adapter_idx, sources.p[i], types.p[i]))
             return err;
     }
     for (UINT i = 0; i < d.VidPnSourceCount; i++)
-        vidpn_set_locked(st, d.hDevice, dev->adapter_idx, sources[i], types[i]);
+        vidpn_set_locked(st, d.hDevice, dev->adapter_idx, sources.p[i], types.p[i]);
     return KMT_STATUS_SUCCESS;
 }
 
@@ -4296,30 +4339,22 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_signal_sync_slow(cons
     KMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU d = *dp;
     NTSTATUS pst = 0;
     size_t count = d.ObjectCount;
-    size_t hbytes = count * sizeof(UINT);
-    size_t vbytes = count * sizeof(UINT64);
+    size_t hbytes = 0, vbytes = 0;
+    if (__builtin_mul_overflow(count, sizeof(UINT), &hbytes) ||
+        __builtin_mul_overflow(count, sizeof(UINT64), &vbytes))
+        return KMT_STATUS_INVALID_PARAMETER;
     if (!kmt_probe_read(d.ObjectHandleArray, hbytes, &pst)) return pst;
     if (!kmt_probe_read(d.FenceValueArray, vbytes, &pst)) return pst;
 
-    UINT h_stack[8];
-    uint64_t v_stack[8];
-    std::shared_ptr<kmt_sync_obj> o_stack[8];
-    std::vector<UINT> h_vec;
-    std::vector<uint64_t> v_vec;
-    std::vector<std::shared_ptr<kmt_sync_obj>> o_vec;
-    UINT *handles = h_stack;
-    uint64_t *values = v_stack;
-    std::shared_ptr<kmt_sync_obj> *objs = o_stack;
-    if (count > 8) {
-        h_vec.resize(count);
-        v_vec.resize(count);
-        o_vec.resize(count);
-        handles = h_vec.data();
-        values = v_vec.data();
-        objs = o_vec.data();
-    }
-    memcpy(handles, d.ObjectHandleArray, hbytes);
-    memcpy(values, d.FenceValueArray, vbytes);
+    tt::guest_array<UINT, 8> h_arr(count);
+    tt::guest_array<uint64_t, 8> v_arr(count);
+    tt::guest_array<std::shared_ptr<kmt_sync_obj>, 8> o_arr(count);
+    if (!h_arr.p || !v_arr.p || !o_arr.p) return KMT_STATUS_NO_MEMORY;
+    UINT *handles = h_arr.p;
+    uint64_t *values = v_arr.p;
+    std::shared_ptr<kmt_sync_obj> *objs = o_arr.p;
+    if (!h_arr.read(d.ObjectHandleArray, count) || !v_arr.read(d.FenceValueArray, count))
+        return KMT_STATUS_ACCESS_VIOLATION;
 
     kmt_state *st = kmt();
     {
@@ -4378,7 +4413,7 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTSignalSynchronizationObjectFromCpu(void 
     if (__builtin_expect(!kmt_probe_read(p, sizeof(KMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU), &pst), 0)) return pst;
     KMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU d;
     memcpy(&d, p, sizeof d);
-    if (__builtin_expect(!d.ObjectCount || d.ObjectCount > KMT_MAX_SYNC_BATCH || !d.ObjectHandleArray || !d.FenceValueArray, 0))
+    if (__builtin_expect(!d.ObjectCount || !d.ObjectHandleArray || !d.FenceValueArray, 0))
         return KMT_STATUS_INVALID_PARAMETER;
     if (__builtin_expect(d.ObjectCount == 1 && !(d.Flags & KMT_SIGNAL_FLAG_ALLOW_REWIND), 1)) {
         if (__builtin_expect(!kmt_probe_read(d.ObjectHandleArray, sizeof(UINT), &pst), 0)) return pst;
@@ -4433,35 +4468,24 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_wait_sync_slow(const 
     KMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU d = *dp;
     NTSTATUS pst = 0;
     size_t count = d.ObjectCount;
-    size_t hbytes = count * sizeof(UINT);
-    size_t vbytes = count * sizeof(UINT64);
+    size_t hbytes = 0, vbytes = 0;
+    if (__builtin_mul_overflow(count, sizeof(UINT), &hbytes) ||
+        __builtin_mul_overflow(count, sizeof(UINT64), &vbytes))
+        return KMT_STATUS_INVALID_PARAMETER;
     if (!kmt_probe_read(d.ObjectHandleArray, hbytes, &pst)) return pst;
     if (!kmt_probe_read(d.FenceValueArray, vbytes, &pst)) return pst;
 
-    UINT h_stack[8];
-    uint64_t t_stack[8];
-    std::shared_ptr<kmt_sync_obj> o_stack[8];
-    std::shared_ptr<bool> a_stack[8];
-    std::vector<UINT> h_vec;
-    std::vector<uint64_t> t_vec;
-    std::vector<std::shared_ptr<kmt_sync_obj>> o_vec;
-    std::vector<std::shared_ptr<bool>> a_vec;
-    UINT *handles = h_stack;
-    uint64_t *targets = t_stack;
-    std::shared_ptr<kmt_sync_obj> *objs = o_stack;
-    std::shared_ptr<bool> *alives = a_stack;
-    if (count > 8) {
-        h_vec.resize(count);
-        t_vec.resize(count);
-        o_vec.resize(count);
-        a_vec.resize(count);
-        handles = h_vec.data();
-        targets = t_vec.data();
-        objs = o_vec.data();
-        alives = a_vec.data();
-    }
-    memcpy(handles, d.ObjectHandleArray, hbytes);
-    memcpy(targets, d.FenceValueArray, vbytes);
+    tt::guest_array<UINT, 8> h_arr(count);
+    tt::guest_array<uint64_t, 8> t_arr(count);
+    tt::guest_array<std::shared_ptr<kmt_sync_obj>, 8> o_arr(count);
+    tt::guest_array<std::shared_ptr<bool>, 8> a_arr(count);
+    if (!h_arr.p || !t_arr.p || !o_arr.p || !a_arr.p) return KMT_STATUS_NO_MEMORY;
+    UINT *handles = h_arr.p;
+    uint64_t *targets = t_arr.p;
+    std::shared_ptr<kmt_sync_obj> *objs = o_arr.p;
+    std::shared_ptr<bool> *alives = a_arr.p;
+    if (!h_arr.read(d.ObjectHandleArray, count) || !t_arr.read(d.FenceValueArray, count))
+        return KMT_STATUS_ACCESS_VIOLATION;
 
     tt::Ref async_ev;
     if (d.hAsyncEvent) {
@@ -4619,7 +4643,7 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTWaitForSynchronizationObjectFromCpu(void
     if (__builtin_expect(!kmt_probe_read(p, sizeof(KMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU), &pst), 0)) return pst;
     KMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU d;
     memcpy(&d, p, sizeof d);
-    if (__builtin_expect(!d.ObjectCount || d.ObjectCount > KMT_MAX_SYNC_BATCH || !d.ObjectHandleArray || !d.FenceValueArray, 0))
+    if (__builtin_expect(!d.ObjectCount || !d.ObjectHandleArray || !d.FenceValueArray, 0))
         return KMT_STATUS_INVALID_PARAMETER;
     if (__builtin_expect((d.Flags & ~KMT_WAIT_FLAG_WAIT_ANY) != 0, 0)) return KMT_STATUS_INVALID_PARAMETER;
     if (__builtin_expect(d.ObjectCount == 1 && !d.hAsyncEvent, 1)) {
@@ -4651,21 +4675,18 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTWaitForSynchronizationObjectFromCpu(void
 
 static NTSTATUS kmt_create_mutex_impl(KMT_CREATEKEYEDMUTEX2 &d)
 {
-    if (d.PrivateRuntimeDataSize > KMT_MAX_PRIVATE_DATA) return KMT_STATUS_INVALID_PARAMETER;
     if (d.PrivateRuntimeDataSize && !d.pPrivateRuntimeData) return KMT_STATUS_INVALID_PARAMETER;
-
-    std::vector<BYTE> priv;
     if (d.PrivateRuntimeDataSize) {
         NTSTATUS pst = 0;
         if (!kmt_probe_read(d.pPrivateRuntimeData, d.PrivateRuntimeDataSize, &pst)) return pst;
-        priv.resize(d.PrivateRuntimeDataSize);
-        memcpy(priv.data(), d.pPrivateRuntimeData, d.PrivateRuntimeDataSize);
     }
 
     bool nt_shared = (d.Flags & 1u) != 0;
+    NTSTATUS shm_err = KMT_STATUS_NO_MEMORY;
     auto obj = kmt_mutex_create_shm(d.InitialValue, nt_shared,
-                                    priv.empty() ? nullptr : priv.data(), priv.size());
-    if (!obj) return KMT_STATUS_NO_MEMORY;
+                                    d.PrivateRuntimeDataSize ? d.pPrivateRuntimeData : nullptr,
+                                    d.PrivateRuntimeDataSize, &shm_err);
+    if (!obj) return shm_err;
 
     auto alive = tt::try_make_shared<bool>(true);
     if (!alive) return KMT_STATUS_NO_MEMORY;
@@ -4783,10 +4804,10 @@ static NTSTATUS kmt_open_mutex_common(const std::shared_ptr<kmt_mutex_obj> &obj,
 {
     if (*priv_size && !priv_buf) return KMT_STATUS_INVALID_PARAMETER;
     if (!obj || !obj->shm) return KMT_STATUS_INVALID_HANDLE;
-    std::vector<BYTE> data_copy;
+    tt::TryBuf data_copy;
     {
         KmtShmGuard g(obj->shm);
-        obj->read_priv_locked(data_copy);
+        if (!obj->read_priv_locked(data_copy)) return KMT_STATUS_NO_MEMORY;
     }
     UINT actual = (UINT)data_copy.size();
     if (priv_buf) {
@@ -4912,7 +4933,7 @@ static NTSTATUS kmt_acquire_mutex_shm(const std::shared_ptr<kmt_mutex_obj> &obj,
                                       const std::shared_ptr<bool> &local_alive,
                                       UINT owner_local, UINT64 key,
                                       bool timed, bool immediate, const struct timespec &deadline,
-                                      UINT64 *out_fence, std::vector<BYTE> *out_priv)
+                                      UINT64 *out_fence, tt::TryBuf *out_priv)
 {
     if (!obj || !obj->shm) return KMT_STATUS_INVALID_HANDLE;
     kmt_mutex_shm *shm = obj->shm;
@@ -4934,17 +4955,17 @@ static NTSTATUS kmt_acquire_mutex_shm(const std::shared_ptr<kmt_mutex_obj> &obj,
     for (;;) {
         if (local_alive && !*local_alive) return KMT_STATUS_INVALID_HANDLE;
         if (shm->abandoned) {
-            if (out_priv) obj->read_priv_locked(*out_priv);
+            if (out_priv && !obj->read_priv_locked(*out_priv)) return KMT_STATUS_NO_MEMORY;
             return KMT_STATUS_ABANDONED_WAIT_0;
         }
         if (!shm->held && shm->key == key) {
+            if (out_priv && !obj->read_priv_locked(*out_priv)) return KMT_STATUS_NO_MEMORY;
             shm->owner_pid = my_pid;
             shm->owner_tid = my_tid;
             shm->owner_start = my_start;
             shm->owner_local = owner_local;
             __atomic_store_n(&shm->held, 1u, __ATOMIC_RELEASE);
             if (out_fence) *out_fence = shm->fence_value;
-            if (out_priv) obj->read_priv_locked(*out_priv);
             return KMT_STATUS_SUCCESS;
         }
 
@@ -4974,7 +4995,7 @@ static NTSTATUS kmt_acquire_mutex_shm(const std::shared_ptr<kmt_mutex_obj> &obj,
             }
             if (local_alive && !*local_alive) return KMT_STATUS_INVALID_HANDLE;
             if (shm->abandoned) {
-                if (out_priv) obj->read_priv_locked(*out_priv);
+                if (out_priv && !obj->read_priv_locked(*out_priv)) return KMT_STATUS_NO_MEMORY;
                 return KMT_STATUS_ABANDONED_WAIT_0;
             }
             if (!shm->held && shm->key == key) continue;
@@ -5015,8 +5036,33 @@ static NTSTATUS kmt_acquire_mutex_shm(const std::shared_ptr<kmt_mutex_obj> &obj,
     }
 }
 
+static void kmt_rollback_acquired_mutex(const std::shared_ptr<kmt_mutex_obj> &obj, UINT hKeyedMutex)
+{
+    if (!obj || !obj->shm) return;
+    uint32_t my_pid = kmt_my_pid();
+    uint64_t my_start = kmt_my_start();
+    bool wake = false;
+    {
+        KmtShmGuard g(obj->shm);
+        if (obj->shm->held && !obj->shm->releasing &&
+            obj->shm->owner_pid == my_pid && obj->shm->owner_start == my_start &&
+            obj->shm->owner_local == hKeyedMutex) {
+            __atomic_store_n(&obj->shm->held, 0u, __ATOMIC_RELEASE);
+            obj->shm->owner_pid = 0;
+            obj->shm->owner_tid = 0;
+            obj->shm->owner_start = 0;
+            obj->shm->owner_local = 0;
+            kmt_shm_bump_seq_locked(obj->shm);
+            wake = obj->shm->waiters != 0;
+            obj->shm->waiters = 0;
+        }
+    }
+    if (wake) kmt_shm_wake_all(obj->shm);
+}
+
 static NTSTATUS kmt_acquire_mutex_impl(UINT hKeyedMutex, UINT64 key, const LONGLONG *pTimeout,
-                                       UINT64 *out_fence, void *priv_buf, UINT *priv_size, bool has_priv)
+                                       UINT64 *out_fence, void *priv_buf, UINT *priv_size, bool has_priv,
+                                       void *guest_p, const void *local_d, size_t d_size)
 {
     if (!hKeyedMutex) return KMT_STATUS_INVALID_PARAMETER;
 
@@ -5042,6 +5088,7 @@ static NTSTATUS kmt_acquire_mutex_impl(UINT hKeyedMutex, UINT64 key, const LONGL
         if (priv_buf) {
             if (*priv_size < expected_sz) {
                 *priv_size = expected_sz;
+                if (!tt_poke_copy(guest_p, local_d, d_size)) return KMT_STATUS_ACCESS_VIOLATION;
                 return KMT_STATUS_BUFFER_TOO_SMALL;
             }
             if (expected_sz) {
@@ -5064,20 +5111,37 @@ static NTSTATUS kmt_acquire_mutex_impl(UINT hKeyedMutex, UINT64 key, const LONGL
     if (has_timeout) timed = kmt_compute_deadline(timeout_val, &deadline, &immediate);
 
     UINT64 fence_out = 0;
-    std::vector<BYTE> data_copy;
+    tt::TryBuf data_copy;
     NTSTATUS result = kmt_acquire_mutex_shm(obj, local_alive, hKeyedMutex, key,
                                             timed, immediate, deadline,
                                             &fence_out, has_priv ? &data_copy : nullptr);
     if (result == KMT_STATUS_TIMEOUT && has_timeout && timeout_val > 0)
         tt_kuser_reach(timeout_val);
 
+    bool acquired = (result == KMT_STATUS_SUCCESS);
     if (result == KMT_STATUS_SUCCESS) *out_fence = fence_out;
     else if (result == KMT_STATUS_TIMEOUT || result == KMT_STATUS_ABANDONED_WAIT_0) *out_fence = 0;
     if (has_priv && (result == KMT_STATUS_SUCCESS || result == KMT_STATUS_ABANDONED_WAIT_0)) {
         UINT actual = (UINT)data_copy.size();
-        if (priv_buf && *priv_size >= actual && actual && !tt_poke_copy(priv_buf, data_copy.data(), actual))
-            return KMT_STATUS_ACCESS_VIOLATION;
+        if (priv_buf) {
+            if (*priv_size < actual) {
+                *priv_size = actual;
+                if (acquired) kmt_rollback_acquired_mutex(obj, hKeyedMutex);
+                if (!tt_poke_copy(guest_p, local_d, d_size)) return KMT_STATUS_ACCESS_VIOLATION;
+                return KMT_STATUS_BUFFER_TOO_SMALL;
+            }
+            if (actual && !tt_poke_copy(priv_buf, data_copy.data(), actual)) {
+                if (acquired) kmt_rollback_acquired_mutex(obj, hKeyedMutex);
+                return KMT_STATUS_ACCESS_VIOLATION;
+            }
+        }
         *priv_size = actual;
+    }
+    if (result == KMT_STATUS_SUCCESS || result == KMT_STATUS_TIMEOUT || result == KMT_STATUS_ABANDONED_WAIT_0) {
+        if (!tt_poke_copy(guest_p, local_d, d_size)) {
+            if (acquired) kmt_rollback_acquired_mutex(obj, hKeyedMutex);
+            return KMT_STATUS_ACCESS_VIOLATION;
+        }
     }
     return result;
 }
@@ -5089,12 +5153,9 @@ static WINAPI NTSTATUS tt_D3DKMTAcquireKeyedMutex2(void *p)
     if (!kmt_probe_write(p, sizeof(KMT_ACQUIREKEYEDMUTEX2), &pst)) return pst;
     KMT_ACQUIREKEYEDMUTEX2 d;
     memcpy(&d, p, sizeof d);
-    NTSTATUS st = kmt_acquire_mutex_impl(d.hKeyedMutex, d.Key, d.pTimeout, &d.FenceValue,
-                                         d.pPrivateRuntimeData, &d.PrivateRuntimeDataSize, true);
-    if (st == KMT_STATUS_SUCCESS || st == KMT_STATUS_TIMEOUT || st == KMT_STATUS_ABANDONED_WAIT_0 || st == KMT_STATUS_BUFFER_TOO_SMALL) {
-        if (!tt_poke_copy(p, &d, sizeof d)) return KMT_STATUS_ACCESS_VIOLATION;
-    }
-    return st;
+    return kmt_acquire_mutex_impl(d.hKeyedMutex, d.Key, d.pTimeout, &d.FenceValue,
+                                  d.pPrivateRuntimeData, &d.PrivateRuntimeDataSize, true,
+                                  p, &d, sizeof d);
 }
 
 static WINAPI NTSTATUS tt_D3DKMTAcquireKeyedMutex(void *p)
@@ -5105,27 +5166,15 @@ static WINAPI NTSTATUS tt_D3DKMTAcquireKeyedMutex(void *p)
     KMT_ACQUIREKEYEDMUTEX d;
     memcpy(&d, p, sizeof d);
     UINT dummy_sz = 0;
-    NTSTATUS st = kmt_acquire_mutex_impl(d.hKeyedMutex, d.Key, d.pTimeout, &d.FenceValue, nullptr, &dummy_sz, false);
-    if (st == KMT_STATUS_SUCCESS || st == KMT_STATUS_TIMEOUT || st == KMT_STATUS_ABANDONED_WAIT_0) {
-        if (!tt_poke_copy(p, &d, sizeof d)) return KMT_STATUS_ACCESS_VIOLATION;
-    }
-    return st;
+    return kmt_acquire_mutex_impl(d.hKeyedMutex, d.Key, d.pTimeout, &d.FenceValue,
+                                  nullptr, &dummy_sz, false, p, &d, sizeof d);
 }
 
 static NTSTATUS kmt_release_mutex_impl(UINT hKeyedMutex, UINT64 key, UINT64 fence,
                                        const void *priv_buf, UINT priv_size)
 {
     if (!hKeyedMutex) return KMT_STATUS_INVALID_PARAMETER;
-    if (priv_size > KMT_MAX_PRIVATE_DATA) return KMT_STATUS_INVALID_PARAMETER;
     if (priv_size && !priv_buf) return KMT_STATUS_INVALID_PARAMETER;
-
-    std::vector<BYTE> new_priv;
-    if (priv_buf && priv_size) {
-        NTSTATUS pst = 0;
-        if (!kmt_probe_read(priv_buf, priv_size, &pst)) return pst;
-        new_priv.resize(priv_size);
-        memcpy(new_priv.data(), priv_buf, priv_size);
-    }
 
     kmt_state *st = kmt();
     std::shared_ptr<kmt_mutex_obj> obj;
@@ -5134,6 +5183,21 @@ static NTSTATUS kmt_release_mutex_impl(UINT hKeyedMutex, UINT64 key, UINT64 fenc
         auto it = st->mutexes.find(hKeyedMutex);
         if (it == st->mutexes.end() || !it->second.obj || !it->second.obj->shm) return KMT_STATUS_INVALID_PARAMETER;
         obj = it->second.obj;
+    }
+
+    std::unique_ptr<BYTE[]> new_priv;
+    if (priv_buf && priv_size) {
+        NTSTATUS pst = 0;
+        if (!kmt_probe_read(priv_buf, priv_size, &pst)) return pst;
+        size_t expected = 0;
+        {
+            KmtShmGuard g(obj->shm);
+            expected = obj->priv_size_locked();
+        }
+        if (priv_size != expected) return KMT_STATUS_INVALID_PARAMETER;
+        new_priv.reset(new (std::nothrow) BYTE[priv_size]);
+        if (!new_priv) return KMT_STATUS_NO_MEMORY;
+        if (!tt_peek_copy(new_priv.get(), priv_buf, priv_size)) return KMT_STATUS_ACCESS_VIOLATION;
     }
 
     uint32_t my_pid = kmt_my_pid();
@@ -5145,7 +5209,7 @@ static NTSTATUS kmt_release_mutex_impl(UINT hKeyedMutex, UINT64 key, UINT64 fenc
         if (!obj->shm->held || obj->shm->owner_pid != my_pid ||
             obj->shm->owner_start != my_start || obj->shm->owner_local != hKeyedMutex)
             return KMT_STATUS_INVALID_PARAMETER;
-        if (priv_buf && !obj->write_priv_locked(new_priv.data(), priv_size))
+        if (priv_buf && !obj->write_priv_locked(new_priv.get(), priv_size))
             return KMT_STATUS_INVALID_PARAMETER;
         obj->shm->key = key;
         obj->shm->fence_value = fence;
@@ -5200,12 +5264,11 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
 
     if (create_shared && !create_res) return KMT_STATUS_INVALID_PARAMETER;
     if (nt_shared && !create_shared) return KMT_STATUS_INVALID_PARAMETER;
-    if (d.NumAllocations == 0 || d.NumAllocations > KMT_MAX_ALLOCATIONS) return KMT_STATUS_INVALID_PARAMETER;
+    if (d.NumAllocations == 0) return KMT_STATUS_INVALID_PARAMETER;
     if (!d.pAllocationInfo) return KMT_STATUS_INVALID_PARAMETER;
     if (std_alloc && d.NumAllocations > 1) return KMT_STATUS_INVALID_PARAMETER;
     if (std_alloc != existing_sysmem) return KMT_STATUS_INVALID_PARAMETER;
     if (create_res && d.hResource != 0) return KMT_STATUS_INVALID_HANDLE;
-    if (d.PrivateRuntimeDataSize > KMT_MAX_PRIVATE_DATA) return KMT_STATUS_INVALID_PARAMETER;
     if (d.PrivateRuntimeDataSize && !d.pPrivateRuntimeData) return KMT_STATUS_INVALID_PARAMETER;
 
     if (std_alloc) {
@@ -5216,7 +5279,6 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
         if (sa.Type != 1 /* EXISTINGHEAP */ || (sa.ExistingHeapData.Size & 0xfffu) != 0)
             return KMT_STATUS_INVALID_PARAMETER;
     } else {
-        if (d.PrivateDriverDataSize > KMT_MAX_PRIVATE_DATA) return KMT_STATUS_INVALID_PARAMETER;
         if (d.PrivateDriverDataSize && !d.pPrivateDriverData) return KMT_STATUS_INVALID_PARAMETER;
     }
 
@@ -5259,10 +5321,9 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
             drv_sz = ai.PrivateDriverDataSize;
         }
         if (existing_sysmem && !sysmem) return KMT_STATUS_INVALID_PARAMETER;
-        if (drv_sz > KMT_MAX_PRIVATE_DATA) return KMT_STATUS_INVALID_PARAMETER;
         if (drv_sz && !pdrv) return KMT_STATUS_INVALID_PARAMETER;
         UINT next_total = 0;
-        if (__builtin_add_overflow(total_drv, drv_sz, &next_total) || next_total > KMT_MAX_PRIVATE_DATA)
+        if (__builtin_add_overflow(total_drv, drv_sz, &next_total))
             return KMT_STATUS_INVALID_PARAMETER;
         total_drv = next_total;
         if (drv_sz) {
@@ -5378,16 +5439,17 @@ static WINAPI NTSTATUS tt_D3DKMTCreateAllocation2(void *p) { return kmt_create_a
 static NTSTATUS kmt_destroy_allocation_impl(UINT hDevice, UINT hResource, const UINT *list, UINT count)
 {
     if (!hDevice) return KMT_STATUS_INVALID_PARAMETER;
-    if (count > KMT_MAX_ALLOCATIONS) return KMT_STATUS_INVALID_PARAMETER;
     if (count && !list) return KMT_STATUS_INVALID_PARAMETER;
 
-    std::vector<UINT> handles;
+    size_t bytes = 0;
+    if (__builtin_mul_overflow((size_t)count, sizeof(UINT), &bytes))
+        return KMT_STATUS_INVALID_PARAMETER;
+    tt::guest_array<UINT, 64> handles(count);
     if (count) {
         NTSTATUS pst = 0;
-        size_t bytes = (size_t)count * sizeof(UINT);
         if (!kmt_probe_read(list, bytes, &pst)) return pst;
-        handles.resize(count);
-        memcpy(handles.data(), list, bytes);
+        if (!handles.p) return KMT_STATUS_NO_MEMORY;
+        if (!handles.read(list, count)) return KMT_STATUS_ACCESS_VIOLATION;
     }
 
     kmt_state *st = kmt();
@@ -5403,7 +5465,8 @@ static NTSTATUS kmt_destroy_allocation_impl(UINT hDevice, UINT hResource, const 
             if (rit == st->resources.end() || rit->second.device != hDevice)
                 return KMT_STATUS_INVALID_PARAMETER;
         }
-        for (UINT ha : handles) {
+        for (UINT i = 0; i < count; i++) {
+            UINT ha = handles.p[i];
             auto ait = st->allocations.find(ha);
             if (ait == st->allocations.end() || ait->second.device != hDevice)
                 return KMT_STATUS_INVALID_PARAMETER;
@@ -5416,7 +5479,8 @@ static NTSTATUS kmt_destroy_allocation_impl(UINT hDevice, UINT hResource, const 
             st->resources.erase(rit);
             for (UINT ha : owned) st->allocations.erase(ha);
         }
-        for (UINT ha : handles) {
+        for (UINT i = 0; i < count; i++) {
+            UINT ha = handles.p[i];
             auto ait = st->allocations.find(ha);
             if (ait == st->allocations.end()) continue;
             UINT owner_res = ait->second.resource;
@@ -5590,19 +5654,19 @@ static NTSTATUS kmt_open_resource_common(UINT hDevice, const std::shared_ptr<kmt
     if (pResDrv && need_res_drv && !kmt_probe_write(pResDrv, need_res_drv, &pst)) return pst;
     if (pTotDrv && need_tot_drv && !kmt_probe_write(pTotDrv, need_tot_drv, &pst)) return pst;
 
-    std::vector<BYTE> km_copy;
+    tt::TryBuf km_copy;
     if (opt_mutex) {
         if (!opt_mutex->shm) return KMT_STATUS_INVALID_HANDLE;
         if (km_rt_sz && *km_rt_sz && !pKmRt) return KMT_STATUS_INVALID_PARAMETER;
         {
             KmtShmGuard g(opt_mutex->shm);
-            opt_mutex->read_priv_locked(km_copy);
+            if (!opt_mutex->read_priv_locked(km_copy)) return KMT_STATUS_NO_MEMORY;
         }
         if (pKmRt && km_rt_sz && *km_rt_sz < km_copy.size()) {
             *km_rt_sz = (UINT)km_copy.size();
             return KMT_STATUS_BUFFER_TOO_SMALL;
         }
-        if (pKmRt && !km_copy.empty() && !kmt_probe_write(pKmRt, km_copy.size(), &pst)) return pst;
+        if (pKmRt && km_copy.size() && !kmt_probe_write(pKmRt, km_copy.size(), &pst)) return pst;
     }
 
     std::shared_ptr<bool> km_alive, sync_alive;
@@ -5685,7 +5749,7 @@ static NTSTATUS kmt_open_resource_common(UINT hDevice, const std::shared_ptr<kmt
     *out_res = h_res;
     if (out_km) *out_km = h_km;
     if (km_rt_sz && opt_mutex) {
-        if (pKmRt && !km_copy.empty()) memcpy(pKmRt, km_copy.data(), km_copy.size());
+        if (pKmRt && km_copy.size()) memcpy(pKmRt, km_copy.data(), km_copy.size());
         *km_rt_sz = (UINT)km_copy.size();
     }
     if (out_sync) *out_sync = h_sync;
@@ -5862,7 +5926,6 @@ static WINAPI NTSTATUS tt_D3DKMTEscape(void *p)
     KMT_ESCAPE d;
     memcpy(&d, p, sizeof d);
     if (d.Type != KMT_ESCAPE_UPDATE_RESOURCE_DATA) return KMT_STATUS_INVALID_PARAMETER;
-    if (d.PrivateDriverDataSize > KMT_MAX_PRIVATE_DATA) return KMT_STATUS_INVALID_PARAMETER;
     if (d.PrivateDriverDataSize && !d.pPrivateDriverData) return KMT_STATUS_INVALID_PARAMETER;
     if (!d.hContext) return KMT_STATUS_INVALID_PARAMETER;
 
@@ -6269,7 +6332,6 @@ int tt_kmt_dup_vk_memory_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
 /* ---- Cross-process KMT_NT_KIND NT bundle transfer (spawn.cpp / hbroker.cpp) ---- */
 
 static constexpr uint32_t KMT_BUNDLE_MAGIC = 0x4B4D5442u; /* "KMTB" */
-static constexpr uint32_t KMT_MAX_BUNDLE_BLOB = 128u * 1024u * 1024u;
 enum : uint32_t {
     KMT_BF_HAS_RES       = 1u << 0,
     KMT_BF_HAS_MUTEX     = 1u << 1,
@@ -6330,7 +6392,7 @@ bool tt_kmt_nt_bundle_export(tt_object *o, int *fd_out, uint32_t *flags_out)
 
     int opaque_fd = -1, sem_fd = -1, fence_fd = -1, mutex_shm_fd = -1, res_km_shm_fd = -1, fence_shm_fd = -1;
     std::shared_ptr<kmt_mutex_obj> res_km;
-    std::vector<BYTE> res_priv_rt, res_drv, mutex_priv;
+    std::vector<BYTE> res_priv_rt, res_drv;
     std::vector<std::vector<BYTE>> res_allocs;
 
     if (b->resource) {
@@ -6360,8 +6422,8 @@ bool tt_kmt_nt_bundle_export(tt_object *o, int *fd_out, uint32_t *flags_out)
                 hdr.flags |= KMT_BF_FD_RES_KM_SHM;
             }
         }
-        if (res_priv_rt.size() > KMT_MAX_PRIVATE_DATA || res_drv.size() > KMT_MAX_PRIVATE_DATA ||
-            res_allocs.size() > KMT_MAX_ALLOCATIONS)
+        if (res_priv_rt.size() > UINT32_MAX || res_drv.size() > UINT32_MAX ||
+            res_allocs.size() > UINT32_MAX)
             return false;
         hdr.res_priv_rt_size = (uint32_t)res_priv_rt.size();
         hdr.res_drv_size = (uint32_t)res_drv.size();
@@ -6372,12 +6434,7 @@ bool tt_kmt_nt_bundle_export(tt_object *o, int *fd_out, uint32_t *flags_out)
         if (!b->mutex->shm || b->mutex->shm_fd < 0) return false;
         hdr.flags |= KMT_BF_HAS_MUTEX | KMT_BF_FD_MUTEX_SHM;
         mutex_shm_fd = b->mutex->shm_fd;
-        if (!__atomic_load_n(&b->mutex->shm->priv_inline_valid, __ATOMIC_ACQUIRE)) {
-            KmtShmGuard g(b->mutex->shm);
-            mutex_priv = b->mutex->private_data;
-        }
-        if (mutex_priv.size() > KMT_MAX_PRIVATE_DATA) return false;
-        hdr.mutex_priv_size = (uint32_t)mutex_priv.size();
+        hdr.mutex_priv_size = 0; /* all keyed-mutex private runtime data lives in mutex_shm_fd */
     }
 
     if (b->sync) {
@@ -6405,56 +6462,51 @@ bool tt_kmt_nt_bundle_export(tt_object *o, int *fd_out, uint32_t *flags_out)
 
     bool any_alloc_data = false;
     for (const auto &ad : res_allocs) {
-        if (ad.size() > KMT_MAX_PRIVATE_DATA) return false;
+        if (ad.size() > UINT32_MAX) return false;
         if (!ad.empty()) any_alloc_data = true;
     }
-    bool need_blob = !res_priv_rt.empty() || !res_drv.empty() || any_alloc_data || !mutex_priv.empty();
+    bool need_blob = !res_priv_rt.empty() || !res_drv.empty() || any_alloc_data;
 
     int blob_fd = -1;
     if (need_blob) {
-        uint64_t total = (uint64_t)res_priv_rt.size() + (uint64_t)res_drv.size() + (uint64_t)mutex_priv.size();
+        uint64_t total = (uint64_t)res_priv_rt.size() + (uint64_t)res_drv.size();
         if (any_alloc_data) {
             total += (uint64_t)res_allocs.size() * sizeof(uint32_t);
-            for (const auto &ad : res_allocs) total += (uint64_t)ad.size();
-        }
-        if (total > KMT_MAX_BUNDLE_BLOB) return false;
-
-        std::vector<BYTE> blob;
-        blob.reserve((size_t)total);
-        auto append_bytes = [&](const void *p, size_t n) {
-            if (!n) return;
-            const BYTE *bp = (const BYTE *)p;
-            blob.insert(blob.end(), bp, bp + n);
-        };
-        append_bytes(res_priv_rt.data(), res_priv_rt.size());
-        append_bytes(res_drv.data(), res_drv.size());
-        if (any_alloc_data) {
             for (const auto &ad : res_allocs) {
-                uint32_t sz = (uint32_t)ad.size();
-                append_bytes(&sz, sizeof sz);
+                if (__builtin_add_overflow(total, (uint64_t)ad.size(), &total)) return false;
             }
-            for (const auto &ad : res_allocs) append_bytes(ad.data(), ad.size());
         }
-        append_bytes(mutex_priv.data(), mutex_priv.size());
-
         blob_fd = memfd_create("kmt-bundle", MFD_CLOEXEC);
         if (blob_fd < 0) {
             if (errno == EMFILE || errno == ENFILE || errno == ENOMEM) *fd_out = -2;
             return false;
         }
-        size_t off = 0;
-        while (off < blob.size()) {
-            ssize_t w = write(blob_fd, blob.data() + off, blob.size() - off);
-            if (w <= 0) {
-                if (w < 0 && errno == EINTR) continue;
-                int e = w < 0 ? errno : EIO;
-                close(blob_fd);
+        auto write_part = [&](const void *p, size_t n) -> bool {
+            if (!n) return true;
+            if (!tt_write_all_fd(blob_fd, p, n)) {
+                int e = errno;
                 if (e == ENOMEM || e == ENOSPC) *fd_out = -2;
                 return false;
             }
-            off += (size_t)w;
+            return true;
+        };
+        bool wok = write_part(res_priv_rt.data(), res_priv_rt.size()) &&
+                   write_part(res_drv.data(), res_drv.size());
+        if (wok && any_alloc_data) {
+            for (const auto &ad : res_allocs) {
+                uint32_t sz = (uint32_t)ad.size();
+                if (!write_part(&sz, sizeof sz)) { wok = false; break; }
+            }
+            for (const auto &ad : res_allocs) {
+                if (!wok) break;
+                if (!write_part(ad.data(), ad.size())) { wok = false; break; }
+            }
         }
-        hdr.blob_size = (uint32_t)blob.size();
+        if (!wok) {
+            close(blob_fd);
+            return false;
+        }
+        hdr.blob_size = total <= UINT32_MAX ? (uint32_t)total : UINT32_MAX;
         hdr.flags |= KMT_BF_FD_BLOB;
     }
 
@@ -6532,13 +6584,6 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
         return nullptr;
     }
 
-    if (hdr.res_priv_rt_size > KMT_MAX_PRIVATE_DATA || hdr.res_drv_size > KMT_MAX_PRIVATE_DATA ||
-        hdr.res_alloc_count > KMT_MAX_ALLOCATIONS || hdr.mutex_priv_size > KMT_MAX_PRIVATE_DATA ||
-        hdr.blob_size > KMT_MAX_BUNDLE_BLOB) {
-        close_rx();
-        return nullptr;
-    }
-
     static constexpr uint32_t KMT_BF_ALL_MASK =
         KMT_BF_HAS_RES | KMT_BF_HAS_MUTEX | KMT_BF_HAS_SYNC | KMT_BF_HAS_FENCE |
         KMT_BF_FD_OPAQUE | KMT_BF_FD_SEM | KMT_BF_FD_FENCE | KMT_BF_FD_BLOB |
@@ -6556,11 +6601,12 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
 
     if ((hdr.flags & ~KMT_BF_ALL_MASK) != 0 ||
         hdr.mutex_current_key != 0 || hdr.mutex_fence_value != 0 || hdr.reserved != 0 ||
+        hdr.mutex_priv_size != 0 ||
         (has_mutex != fd_mutex_shm) ||
         (!has_res &&
          (hdr.res_priv_rt_size || hdr.res_drv_size || hdr.res_alloc_count || hdr.res_km_key != 0 ||
           (hdr.flags & (KMT_BF_FD_OPAQUE | KMT_BF_RES_HAS_KM | KMT_BF_RES_SHARED | KMT_BF_FD_RES_KM_SHM | KMT_BF_RES_KM_SAME)))) ||
-        (!has_mutex && (hdr.mutex_priv_size || res_km_same)) ||
+        (!has_mutex && res_km_same) ||
         (res_has_km && (fd_res_km == res_km_same)) ||
         (!res_has_km && (fd_res_km || res_km_same)) ||
         (!has_sync &&
@@ -6572,55 +6618,66 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
         return nullptr;
     }
 
-    std::vector<BYTE> res_priv_rt, res_drv, mutex_priv;
+    std::vector<BYTE> res_priv_rt, res_drv;
     std::vector<std::vector<BYTE>> res_allocs;
     if (has_res) res_allocs.resize(hdr.res_alloc_count);
 
     if (idx_blob >= 0) {
         int bfd = rx_fds[idx_blob];
         rx_fds[idx_blob] = -1;
-        std::vector<BYTE> blob(hdr.blob_size);
-        bool ok = tt_pread_all(bfd, blob.data(), blob.size(), 0);
-        close(bfd);
-        if (!ok) {
+        struct stat bst = {};
+        if (fstat(bfd, &bst) != 0 || !S_ISREG(bst.st_mode) || bst.st_size < 0) {
+            close(bfd);
             close_rx();
             return nullptr;
         }
-
-        size_t pos = 0;
-        auto take = [&](size_t n, std::vector<BYTE> *dst) -> bool {
-            if (n > blob.size() - pos) return false;
-            if (n) dst->assign(blob.begin() + (ptrdiff_t)pos, blob.begin() + (ptrdiff_t)(pos + n));
-            pos += n;
+        uint64_t blob_total = (uint64_t)bst.st_size;
+        uint32_t expect_hdr_sz = blob_total <= UINT32_MAX ? (uint32_t)blob_total : UINT32_MAX;
+        if (hdr.blob_size != expect_hdr_sz) {
+            close(bfd);
+            close_rx();
+            return nullptr;
+        }
+        uint64_t pos = 0;
+        auto take = [&](uint32_t n, std::vector<BYTE> *dst) -> bool {
+            if ((uint64_t)n > blob_total - pos) return false;
+            if (n) {
+                dst->resize(n);
+                if (!tt_pread_all(bfd, dst->data(), n, (off_t)pos)) return false;
+                pos += n;
+            }
             return true;
         };
         if (!take(hdr.res_priv_rt_size, &res_priv_rt) || !take(hdr.res_drv_size, &res_drv)) {
+            close(bfd);
             close_rx();
             return nullptr;
         }
-        size_t rem_after_hdrs = blob.size() - pos;
-        if (rem_after_hdrs > hdr.mutex_priv_size) {
+        if (pos < blob_total) {
             if (!has_res || hdr.res_alloc_count != res_allocs.size()) {
+                close(bfd);
                 close_rx();
                 return nullptr;
             }
-            size_t sz_table = (size_t)hdr.res_alloc_count * sizeof(uint32_t);
-            if (sz_table > blob.size() - pos) { close_rx(); return nullptr; }
-            std::vector<uint32_t> asizes(hdr.res_alloc_count);
-            for (uint32_t i = 0; i < hdr.res_alloc_count; i++) {
-                memcpy(&asizes[i], blob.data() + pos, sizeof(uint32_t));
-                pos += sizeof(uint32_t);
-                if (asizes[i] > KMT_MAX_PRIVATE_DATA) { close_rx(); return nullptr; }
+            uint64_t sz_table = (uint64_t)hdr.res_alloc_count * sizeof(uint32_t);
+            if (sz_table > blob_total - pos) { close(bfd); close_rx(); return nullptr; }
+            std::unique_ptr<uint32_t[]> asizes(new (std::nothrow) uint32_t[hdr.res_alloc_count]);
+            if (!asizes || !tt_pread_all(bfd, asizes.get(), (size_t)sz_table, (off_t)pos)) {
+                close(bfd);
+                close_rx();
+                return nullptr;
             }
+            pos += sz_table;
             for (uint32_t i = 0; i < hdr.res_alloc_count; i++) {
-                if (!take(asizes[i], &res_allocs[i])) { close_rx(); return nullptr; }
+                if (!take(asizes[i], &res_allocs[i])) { close(bfd); close_rx(); return nullptr; }
             }
         }
-        if (!take(hdr.mutex_priv_size, &mutex_priv) || pos != blob.size()) {
+        close(bfd);
+        if (pos != blob_total) {
             close_rx();
             return nullptr;
         }
-    } else if (hdr.res_priv_rt_size || hdr.res_drv_size || hdr.mutex_priv_size || hdr.blob_size) {
+    } else if (hdr.res_priv_rt_size || hdr.res_drv_size || hdr.blob_size) {
         close_rx();
         return nullptr;
     }
@@ -6633,7 +6690,7 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
     if (has_mutex) {
         int mfd = rx_fds[idx_mutex_shm];
         rx_fds[idx_mutex_shm] = -1;
-        km = kmt_mutex_attach_shm(mfd, std::move(mutex_priv));
+        km = kmt_mutex_attach_shm(mfd);
         if (!km) {
             close_rx();
             return nullptr;
@@ -6656,7 +6713,7 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
             } else {
                 int rfd = rx_fds[idx_res_km_shm];
                 rx_fds[idx_res_km_shm] = -1;
-                res->keyed_mutex = kmt_mutex_attach_shm(rfd, {});
+                res->keyed_mutex = kmt_mutex_attach_shm(rfd);
                 if (!res->keyed_mutex) {
                     close_rx();
                     return nullptr;

@@ -16150,3 +16150,15 @@ src/builtin_programs.cpp         ^test_aion2_stubs_1440\b
 src/loader.cpp                   ^test_aion2_stubs_1440\b
 src/ntdll_ldr.cpp                ^test_aion2_stubs_1440\b
 src/seh.cpp                      ^test_aion2_stubs_1440\b
+src/d3dkmt.cpp          ^test_h18_vkwsi_1440\b
+src/dcomp.cpp           ^test_h18_vkwsi_1440\b
+src/dcomp_effects.inc   ^test_h18_vkwsi_1440\b
+src/vulkan.cpp          ^test_h18_vkwsi_1440\b
+src/wayland_internal.h  ^test_h18_vkwsi_1440\b
+src/wayland.cpp         ^test_h18_vkwsi_1440\b
+src/wayland_popup.cpp   ^test_h18_vkwsi_1440\b
+src/wayland_surface.cpp ^test_h18_vkwsi_1440\b
+src/wayland_input.cpp   ^test_h18_vkwsi_1440\b
+src/wayland_foreign.cpp ^test_h18_vkwsi_1440\b
+src/wlhints.cpp         ^test_h18_vkwsi_1440\b
+src/cursoricon.cpp      ^test_h18_vkwsi_1440\b

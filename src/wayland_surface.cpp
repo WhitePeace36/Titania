@@ -91,7 +91,8 @@ static const struct wl_buffer_listener managed_buf_listener = { managed_buf_rele
 struct tt_wl_buf *tt_wl::buf_wrap(struct wl_buffer *b)
 {
     if (!b) return NULL;
-    tt_wl_buf *mb = new tt_wl_buf{ b, 0, false };
+    tt_wl_buf *mb = new (std::nothrow) tt_wl_buf{ b, 0, false };
+    if (!mb) { wl_buffer_destroy(b); return NULL; }
     wl_buffer_add_listener(b, &managed_buf_listener, mb);
     return mb;
 }
@@ -1699,9 +1700,15 @@ std::string tt_wl_app_id(void)
     return "titania";
 }
 
+extern std::vector<tt_wl_icon_image> tt_wlhints_icon_scale(const std::vector<tt_wl_icon_image> &native_in, const std::vector<int> &sizes);
 struct tt_wl_ti_icon_t tt_wl::ti_icon;
 static void apply_icon(struct tt_wl_window *ww);
-static void icon_size(void *d, struct xdg_toplevel_icon_manager_v1 *m, int32_t size) { (void)d; (void)m; if (size > 0 && size <= 1024) ti_icon.pending.push_back(size); }
+static void icon_size(void *d, struct xdg_toplevel_icon_manager_v1 *m, int32_t size)
+{
+    (void)d; (void)m;
+    size_t ib = 0;
+    if (size > 0 && gdi_buf_bytes(size, size, &ib) && ib <= (size_t)INT32_MAX) ti_icon.pending.push_back(size);
+}
 static void icon_done(void *d, struct xdg_toplevel_icon_manager_v1 *m)
 {
     (void)d; (void)m;
@@ -1712,8 +1719,11 @@ static void icon_done(void *d, struct xdg_toplevel_icon_manager_v1 *m)
     bool reapplied = false;
     if (wl.ok) {
         for (struct tt_wl_window *ww : wl.toplevels) {
-            if (ww && ww->win && ww->top && !ww->is_popup && ww->icon_images && !ww->icon_images->empty() &&
-                (changed || !ww->icon_on_top)) {
+            if (ww && ww->win && ww->top && !ww->is_popup && ww->icon_images &&
+                ((changed && ww->icon_native && !ww->icon_native->empty()) ||
+                 (!ww->icon_on_top && !ww->icon_images->empty()))) {
+                if (changed && ww->icon_native && !ww->icon_native->empty())
+                    *ww->icon_images = tt_wlhints_icon_scale(*ww->icon_native, ti_icon.sizes);
                 apply_icon(ww);
                 reapplied = true;
             }
@@ -1795,8 +1805,19 @@ void tt_wl_set_icon(struct tt_wl_window *ww, const std::vector<tt_wl_icon_image>
     if (!ww || !wl.ok) return;
     tt_wl_lock();
     if (!ww->win) { tt_wl_unlock(); return; }
-    if (!ww->icon_images) { ww->icon_images = new std::vector<tt_wl_icon_image>; icon_sets++; }
-    *ww->icon_images = images;
+    if (!ww->icon_images) {
+        auto *imgs = new (std::nothrow) std::vector<tt_wl_icon_image>;
+        auto *nat  = imgs ? new (std::nothrow) std::vector<tt_wl_icon_image> : NULL;
+        if (!nat) { delete imgs; tt_wl_unlock(); return; }
+        ww->icon_images = imgs;
+        ww->icon_native = nat;
+        icon_sets++;
+    } else if (!ww->icon_native) {
+        ww->icon_native = new (std::nothrow) std::vector<tt_wl_icon_image>;
+        if (!ww->icon_native) { tt_wl_unlock(); return; }
+    }
+    *ww->icon_native = images;
+    *ww->icon_images = tt_wlhints_icon_scale(images, ti_icon.sizes);
     apply_icon(ww);
     tt_wl_unlock();
     flush();
@@ -1942,6 +1963,56 @@ int tt_wl_test_h17b12(void)
               (std::find(dlg.owned.begin(), dlg.owned.end(), &live_ww) == dlg.owned.end());
     tt_wl_unlock();
     return ok ? 1 : 0;
+}
+/* Test hook (TITANIA_TEST_HOOKS=1): H18A-8 late icon_done re-scales icon_images for updated ti_icon.sizes (incl. >1024px). */
+int tt_wl_test_h18a_surface(tt_window *w)
+{
+    if (!w) return 0;
+    tt_wl_lock();
+    auto saved_sizes = ti_icon.sizes;
+    auto saved_pending = ti_icon.pending;
+    bool saved_ok = wl.ok;
+    struct xdg_toplevel_icon_manager_v1 *saved_mgr = ti_icon.mgr;
+    int saved_sets = icon_sets;
+    ti_icon.sizes.clear();
+    ti_icon.pending.clear();
+    ti_icon.mgr = NULL;   /* keep apply_icon a no-op on Wayland proxies */
+    wl.ok = true;
+
+    struct tt_wl_window tmp = {};
+    tmp.win = w;
+    tmp.top = (struct xdg_toplevel *)(uintptr_t)1;
+    wl.toplevels.push_back(&tmp);
+    tt_wl_unlock();
+
+    std::vector<tt_wl_icon_image> nat(1);
+    nat[0].size = 32;
+    nat[0].px.assign(32u * 32u, 0xFF336699u);
+    tt_wl_set_icon(&tmp, nat);
+
+    icon_size(NULL, NULL, 48);
+    icon_size(NULL, NULL, 1028);
+    icon_done(NULL, NULL);
+
+    tt_wl_lock();
+    bool has32 = false, has48 = false, has1028 = false;
+    if (tmp.icon_images) {
+        for (const auto &im : *tmp.icon_images) {
+            if (im.size == 32) has32 = true;
+            else if (im.size == 48) has48 = true;
+            else if (im.size == 1028) has1028 = true;
+        }
+    }
+    wl.toplevels.erase(std::remove(wl.toplevels.begin(), wl.toplevels.end(), &tmp), wl.toplevels.end());
+    if (tmp.icon_images) { delete tmp.icon_images; tmp.icon_images = NULL; }
+    if (tmp.icon_native) { delete tmp.icon_native; tmp.icon_native = NULL; }
+    icon_sets = saved_sets;
+    ti_icon.sizes = std::move(saved_sizes);
+    ti_icon.pending = std::move(saved_pending);
+    ti_icon.mgr = saved_mgr;
+    wl.ok = saved_ok;
+    tt_wl_unlock();
+    return (has32 && has48 && has1028) ? 0x02 : 0;
 }
 /* test hooks: bit 0 a parent is set, bit 1 an xdg_dialog_v1 exists, bit 2 it is modal */
 int tt_wl_test_dialog(struct tt_wl_window *ww)

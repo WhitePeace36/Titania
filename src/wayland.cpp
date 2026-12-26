@@ -16,6 +16,7 @@
  */
 #include "wayland_internal.h"
 #include "monitor_list.h"
+#include <deque>
 #include <sys/socket.h>
 struct tt_wl_state tt_wl::wl;
 __attribute__((constructor)) static void wl_lock_region(void) { tt_mutex_region(&wl.lock); }
@@ -65,11 +66,28 @@ struct wl_monitor : tt_monitor {
  * one with a single load and writes nothing (bug: a reader counter on one cache line, 8 threads got a third of the calls of one).
  * A place is filled again 15 changes later. tt_one_monitor_list notices that; a single pointer from tt_wl_monitor() stays
  * readable for good, also after a hot-unplug. */
-struct mon_list { int n; tt_monitor m[16]; };
+struct mon_list { int n; int cap; tt_monitor *m; };
 static mon_list mon_ring[16];
+static std::vector<tt_monitor *> mon_retired;   /* kept immortal so lock-free tt_wl_monitor() pointers never dangle */
+static tt_monitor mon_fallback = {
+    .name = "HEADLESS-1", .device = { '\\', '\\', '.', '\\', 'D', 'I', 'S', 'P', 'L', 'A', 'Y', '1', 0 },
+    .x = 0, .y = 0, .logical_w = 1920, .logical_h = 1080, .native_w = 1920, .native_h = 1080, .refresh_mhz = 60000,
+    .scale = 1.0, .emu_w = 0, .emu_h = 0, .emu_bpp = 0, .primary = true, .output = NULL
+};
 static uint32_t mon_gen;   /* the current list is mon_ring[mon_gen % 16] */
 static pthread_mutex_t mon_lock = PTHREAD_MUTEX_INITIALIZER;   /* who makes the next list (order: tt_wl_lock -> mon_lock); readers do not take it */
 static mon_list &mon_cur(void) { return mon_ring[__atomic_load_n(&mon_gen, __ATOMIC_ACQUIRE) % 16]; }
+static bool mon_list_reserve(mon_list &l, int need)
+{
+    if (need <= l.cap && l.m) return true;
+    int new_cap = need < 16 ? 16 : need;
+    tt_monitor *buf = new (std::nothrow) tt_monitor[new_cap];
+    if (!buf) return false;
+    if (l.m) mon_retired.push_back(l.m);
+    l.m = buf;
+    l.cap = new_cap;
+    return true;
+}
 uint32_t tt_wl_monitor_gen(void)
 {
     __atomic_thread_fence(__ATOMIC_ACQUIRE);   /* after what the caller read */
@@ -81,6 +99,12 @@ static void mon_publish(void)
     tt::ScopedLock lk(mon_lock);
     const mon_list &old = mon_cur();
     mon_list &l = mon_ring[(mon_gen + 1) % 16];
+    int need = 0;
+    for (int i = 0; i < wl.nmonitors; i++) {
+        const wl_monitor *m = static_cast<wl_monitor *>(wl.monitors[i]);
+        if (m->mode_w > 0 || m->has_xdg_size) need++;
+    }
+    if (!mon_list_reserve(l, need > 0 ? need : 1)) return;
     int n = 0;
     for (int i = 0; i < wl.nmonitors; i++) {
         const wl_monitor *m = static_cast<wl_monitor *>(wl.monitors[i]);
@@ -88,9 +112,7 @@ static void mon_publish(void)
     }
     /* designated: bug, the positional list predated emu_bpp, so the headless monitor had emu_bpp 1 (EnumDisplaySettings
      * reported 1 bpp, ChangeDisplaySettings refused its own current mode) and was not primary */
-    if (!n) l.m[n++] = { .name = "HEADLESS-1", .device = { '\\', '\\', '.', '\\', 'D', 'I', 'S', 'P', 'L', 'A', 'Y', '1', 0 },
-                         .x = 0, .y = 0, .logical_w = 1920, .logical_h = 1080, .native_w = 1920, .native_h = 1080, .refresh_mhz = 60000,
-                         .scale = 1.0, .emu_w = 0, .emu_h = 0, .emu_bpp = 0, .primary = true, .output = NULL };
+    if (!n) l.m[n++] = mon_fallback;
     for (int i = 0; i < n; i++) {
         l.m[i].primary = i == 0;
         for (int k = 0; k < old.n; k++)   /* the emulated mode is in the published list only */
@@ -106,9 +128,12 @@ void tt_wl_monitor_emulate(int i, int w, int h, int bpp)
 {
     tt::ScopedLock lk(mon_lock);
     const mon_list &old = mon_cur();
+    if (old.n <= 0 || !old.m) return;
     if (i < 0 || i >= old.n) i = 0;
     mon_list &l = mon_ring[(mon_gen + 1) % 16];
-    l = old;
+    if (!mon_list_reserve(l, old.n)) return;
+    l.n = old.n;
+    memcpy(l.m, old.m, (size_t)old.n * sizeof(tt_monitor));
     l.m[i].emu_w = w; l.m[i].emu_h = h; l.m[i].emu_bpp = bpp;
     __atomic_store_n(&mon_gen, mon_gen + 1, __ATOMIC_RELEASE);
 }
@@ -409,7 +434,8 @@ static const struct wp_color_management_output_v1_listener cm_output_listener = 
 static cm_out_state *cm_output_attach_locked(tt_monitor *m, struct wl_output *o)
 {
     if (!wl.color_mgr || !m || !o) return NULL;
-    cm_out_state *st = new cm_out_state{};
+    cm_out_state *st = new (std::nothrow) cm_out_state{};
+    if (!st) return NULL;
     st->mon = m;
     st->alive = true;
     st->cm_out = wp_color_manager_v1_get_output(wl.color_mgr, o);
@@ -435,17 +461,32 @@ static void output_release(struct wl_output *o)
     if (wl_output_get_version(o) >= WL_OUTPUT_RELEASE_SINCE_VERSION) wl_output_release(o);
     else wl_output_destroy(o);
 }
-/* a fixed pool (bug: a removed monitor leaked at every unplug); stable across KDE primary swaps for listener user_data */
-static wl_monitor mon_pool[16];
-static bool mon_pool_used[16];   /* (tt_wl_lock) */
+/* dynamic deque pool: pointers stay stable across growth and KDE primary swaps for listener user_data, slots reused on unplug */
+static std::deque<wl_monitor> mon_pool;
+static std::vector<bool> mon_pool_used;   /* (tt_wl_lock) */
+static wl_monitor *mon_pool_alloc(void)
+{
+    for (size_t i = 0; i < mon_pool_used.size(); i++) {
+        if (!mon_pool_used[i]) {
+            mon_pool_used[i] = true;
+            mon_pool[i] = wl_monitor{};
+            return &mon_pool[i];
+        }
+    }
+    mon_pool.emplace_back();
+    mon_pool_used.push_back(true);
+    return &mon_pool.back();
+}
+static void mon_pool_free(tt_monitor *m)
+{
+    if (!m) return;
+    for (size_t i = 0; i < mon_pool.size(); i++) {
+        if (&mon_pool[i] == m) { mon_pool_used[i] = false; break; }
+    }
+}
 static void add_output(struct wl_output *o, uint32_t name)
 {
-    int slot = 0;
-    while (slot < 16 && mon_pool_used[slot]) slot++;
-    if (wl.nmonitors >= 16 || slot == 16) { output_release(o); return; }   /* (bug: the bound output leaked) */
-    mon_pool_used[slot] = true;
-    wl_monitor *m = &mon_pool[slot];
-    *m = wl_monitor{};
+    wl_monitor *m = mon_pool_alloc();
     m->logical_w = m->native_w = 1920; m->logical_h = m->native_h = 1080;   /* the headless geometry until the mode event */
     m->refresh_mhz = 60000; m->scale = 1.0;
     m->output = o;
@@ -456,7 +497,7 @@ static void add_output(struct wl_output *o, uint32_t name)
     }
     m->primary = wl.nmonitors == 0;   /* Wayland has no primary output: first one wins (KDE: see docs) */
     int num = 1;
-    for (; num <= 16; num++) {
+    for (;; num++) {
         char cand[32]; snprintf(cand, sizeof cand, "\\\\.\\DISPLAY%d", num);
         bool used = false;
         for (int k = 0; k < wl.nmonitors && !used; k++) {
@@ -468,16 +509,17 @@ static void add_output(struct wl_output *o, uint32_t name)
     }
     char dev[32]; snprintf(dev, sizeof dev, "\\\\.\\DISPLAY%d", num);
     for (int i = 0; i < 32; i++) m->device[i] = (WCHAR)dev[i];
-    int idx = wl.nmonitors;
-    wl.output_names[idx] = name;
+    wl.output_names.push_back(name);
     wl_output_add_listener(o, &output_listener, m);
+    struct zxdg_output_v1 *xo = NULL;
     if (wl.xdg_output_mgr) {
-        wl.xdg_outputs[idx] = zxdg_output_manager_v1_get_xdg_output(wl.xdg_output_mgr, o);
-        zxdg_output_v1_add_listener(wl.xdg_outputs[idx], &xdg_output_listener, m);
+        xo = zxdg_output_manager_v1_get_xdg_output(wl.xdg_output_mgr, o);
+        zxdg_output_v1_add_listener(xo, &xdg_output_listener, m);
     }
-    if (wl.color_mgr) wl.cm_outputs[idx] = cm_output_attach_locked(m, o);
-    wl.monitors[idx] = m;
-    wl.nmonitors = idx + 1;
+    wl.xdg_outputs.push_back(xo);
+    wl.cm_outputs.push_back(wl.color_mgr ? cm_output_attach_locked(m, o) : NULL);
+    wl.monitors.push_back(m);
+    wl.nmonitors = (int)wl.monitors.size();
     tt_vblank_mode(o, 0);   /* its vblank counter starts now; the mode event sets the rate */
 }
 
@@ -504,6 +546,7 @@ tt_monitor *tt_wl_monitor(int i)
 {
     tt_wl_available();
     mon_list &l = mon_cur();
+    if (!l.m || l.n <= 0) return &mon_fallback;
     return &l.m[i < 0 || i >= l.n ? 0 : i];
 }
 
@@ -1193,19 +1236,13 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name)
         bool was_primary = m && m->primary;
         if (m && m->name[0] && !strcmp(m->name, wl.order_first)) wl.order_first[0] = 0;
         if (m) { o = (struct wl_output *)m->output; m->output = NULL; }
-        for (int k = i; k + 1 < wl.nmonitors; k++) {
-            wl.monitors[k] = wl.monitors[k + 1];
-            wl.xdg_outputs[k] = wl.xdg_outputs[k + 1];
-            wl.cm_outputs[k] = wl.cm_outputs[k + 1];
-            wl.output_names[k] = wl.output_names[k + 1];
-        }
-        wl.nmonitors--;
-        wl.monitors[wl.nmonitors] = NULL;
-        wl.xdg_outputs[wl.nmonitors] = NULL;
-        wl.cm_outputs[wl.nmonitors] = NULL;
-        wl.output_names[wl.nmonitors] = 0;
+        wl.monitors.erase(wl.monitors.begin() + i);
+        wl.xdg_outputs.erase(wl.xdg_outputs.begin() + i);
+        wl.cm_outputs.erase(wl.cm_outputs.begin() + i);
+        wl.output_names.erase(wl.output_names.begin() + i);
+        wl.nmonitors = (int)wl.monitors.size();
         if (was_primary && wl.nmonitors > 0) wl.monitors[0]->primary = true;
-        if (m) mon_pool_used[static_cast<wl_monitor *>(m) - mon_pool] = false;   /* the slot serves the next output */
+        mon_pool_free(m);   /* the slot serves the next output */
         if (was_primary && wl.nmonitors > 0) apply_primary();
         mon_publish();   /* before the output goes: who asks under tt_wl_lock never gets a released one */
         if (o) {
@@ -1262,6 +1299,30 @@ uint32_t tt_wl_test_hotplug(int op, int w, int h)
     default: return 0;
     }
     return tt_user_monitor_topology();
+}
+/* Test hook (TITANIA_TEST_HOOKS=1): H18A-9 wl.monitors / mon_list support >16 outputs dynamically. */
+int tt_wl_test_h18a_monitors(void)
+{
+    if (tt_wl_available()) return 0x20;   /* headless test only; skip mutating live compositor outputs */
+    for (int i = 0; i < 20; i++) {
+        tt_wl_test_hotplug(1, 0, 0);
+        tt_wl_lock();
+        if (wl.nmonitors > 0) {
+            wl_monitor *m = static_cast<wl_monitor *>(wl.monitors[wl.nmonitors - 1]);
+            m->mode_w = m->native_w = m->logical_w = 1920;
+            m->mode_h = m->native_h = m->logical_h = 1080;
+            m->has_xdg_size = true;
+        }
+        tt_wl_unlock();
+    }
+    tt_wl_lock();
+    mon_publish();
+    tt_wl_unlock();
+    int cnt = tt_wl_monitor_count();
+    tt_monitor *m19 = tt_wl_monitor(19);
+    bool dev_ok = m19 && m19->device[11] == '2' && m19->device[12] == '0' && m19->device[13] == 0;
+    tt_wl_test_hotplug(0, 0, 0);
+    return (cnt == 20 && dev_ok) ? 0x20 : 0;
 }
 
 /* ------------------------------------------------------------------ event thread */
@@ -1426,15 +1487,13 @@ static void init_headless_test_monitors(void)
     if (!spec || !*spec) return;
     int cur_x = 0, idx = 0;
     const char *p = spec;
-    while (*p && idx < 16) {
+    while (*p) {
         int w = 0, h = 0, hz = 60, pct = 100;
         int n = 0;
         if (sscanf(p, "%dx%d@%d:%d%n", &w, &h, &hz, &pct, &n) < 2 || w <= 0 || h <= 0) break;
         if (hz <= 0) hz = 60;
         if (pct < 100) pct = 100;
-        wl_monitor *m = &mon_pool[idx];
-        *m = wl_monitor{};
-        mon_pool_used[idx] = true;
+        wl_monitor *m = mon_pool_alloc();
         snprintf(m->name, sizeof m->name, "HEADLESS-%d", idx + 1);
         char dev[32];
         snprintf(dev, sizeof dev, "\\\\.\\DISPLAY%d", idx + 1);
@@ -1452,13 +1511,16 @@ static void init_headless_test_monitors(void)
         cur_x += m->logical_w;
         m->primary = (idx == 0);
         m->id = (uint32_t)idx;
-        wl.monitors[idx] = m;
+        wl.monitors.push_back(m);
+        wl.xdg_outputs.push_back(NULL);
+        wl.cm_outputs.push_back(NULL);
+        wl.output_names.push_back(0);
         idx++;
         p = strchr(p, ',');
         if (!p) break;
         p++;
     }
-    if (idx > 0) wl.nmonitors = idx;
+    wl.nmonitors = (int)wl.monitors.size();
 }
 
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;

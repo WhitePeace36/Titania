@@ -26,6 +26,12 @@ static tt_wl_icon_image squared(const src_image &s)
     for (int y = 0; y < s.h; y++) std::copy(s.px.begin() + (size_t)y * s.w, s.px.begin() + (size_t)(y + 1) * s.w, r.px.begin() + (size_t)(y + oy) * n + ox);
     return r;
 }
+static bool icon_dim_ok(int w, int h)
+{
+    if (w <= 0 || h <= 0) return false;
+    uint64_t sq = (uint64_t)std::max(w, h);
+    return sq <= 23170u && sq * sq * 4ull <= (uint64_t)INT32_MAX;   /* wl_shm_create_pool int32_t wire limit */
+}
 /* area-averaged scaling of a square premultiplied image */
 static tt_wl_icon_image scaled(const tt_wl_icon_image &s, int d)
 {
@@ -52,13 +58,35 @@ bool tt_cursoricon_is_application(HICON h);   /* cursoricon.cpp */
 void tt_cursoricon_exe_icons(void (*cb)(int w, int h, const uint32_t *px, void *ctx), void *ctx);   /* cursoricon.cpp */
 extern std::string tt_wl_app_id(void);   /* wayland_surface.cpp */
 extern int tt_wl_test_h17b12(void);      /* wayland_surface.cpp */
+extern int tt_wl_test_h18a_popup(tt_window *w);    /* wayland_popup.cpp */
+extern int tt_wl_test_h18a_surface(tt_window *w);  /* wayland_surface.cpp */
+extern int tt_wl_test_h18a_input(tt_window *w);    /* wayland_input.cpp */
+extern int tt_wl_test_h18a_monitors(void);         /* wayland.cpp */
+
+std::vector<tt_wl_icon_image> tt_wlhints_icon_scale(const std::vector<tt_wl_icon_image> &native_in, const std::vector<int> &sizes)
+{
+    std::vector<tt_wl_icon_image> out = native_in;
+    if (out.empty()) return out;
+    std::sort(out.begin(), out.end(), [](const tt_wl_icon_image &a, const tt_wl_icon_image &b) { return a.size < b.size; });
+    size_t native = out.size();
+    for (int want : sizes) {
+        if (!icon_dim_ok(want, want)) continue;
+        bool have = false;
+        for (const tt_wl_icon_image &o : out) have |= o.size == want;
+        if (have) continue;
+        size_t from = native - 1;   /* the smallest image at least as large, else the largest */
+        for (size_t i = 0; i < native; i++) if (out[i].size >= want) { from = i; break; }
+        out.push_back(scaled(out[from], want));
+    }
+    return out;
+}
 
 static pthread_once_t exe_icon_once = PTHREAD_ONCE_INIT;
 static std::vector<tt_wl_icon_image> *exe_icon_cache;
 static void exe_icon_collect(int w, int h, const uint32_t *px, void *ctx)
 {
     auto *v = (std::vector<tt_wl_icon_image> *)ctx;
-    if (w <= 0 || h <= 0 || w > 1024 || h > 1024 || !px) return;
+    if (!icon_dim_ok(w, h) || !px) return;
     src_image s{ w, h, std::vector<uint32_t>(px, px + (size_t)w * (size_t)h) };
     tt_wl_icon_image q = squared(s);
     for (const tt_wl_icon_image &o : *v) if (o.size == q.size) return;
@@ -77,8 +105,8 @@ static const std::vector<tt_wl_icon_image> &exe_fallback_icons(void)
     static const std::vector<tt_wl_icon_image> empty;
     return exe_icon_cache ? *exe_icon_cache : empty;
 }
-/* the images for the toplevel from its icons, falling back to the main .exe's embedded RT_GROUP_ICON */
-static std::vector<tt_wl_icon_image> icon_images(tt_window *w)
+/* the native (unscaled) images for the toplevel from its icons, falling back to the main .exe's embedded RT_GROUP_ICON */
+static std::vector<tt_wl_icon_image> icon_images_native(tt_window *w)
 {
     HICON big = w->icon_big ? w->icon_big : w->cls ? w->cls->icon : nullptr;
     HICON small = w->icon_small2 ? w->icon_small2 : w->icon_small;
@@ -88,7 +116,7 @@ static std::vector<tt_wl_icon_image> icon_images(tt_window *w)
         src_image s;
         /* the system's "some application" picture says less than the program's embedded or desktop icon */
         if (h && tt_cursoricon_is_application(h)) continue;
-        if (h && tt_cursoricon_pixels(h, s.px, &s.w, &s.h) && s.w <= 1024 && s.h <= 1024) {
+        if (h && tt_cursoricon_pixels(h, s.px, &s.w, &s.h) && icon_dim_ok(s.w, s.h)) {
             tt_wl_icon_image q = squared(s);
             bool dup = false;
             for (const tt_wl_icon_image &o : out) dup |= o.size == q.size;
@@ -96,23 +124,17 @@ static std::vector<tt_wl_icon_image> icon_images(tt_window *w)
         }
     }
     if (out.empty()) out = exe_fallback_icons();
-    if (out.empty()) return out;
     std::sort(out.begin(), out.end(), [](const tt_wl_icon_image &a, const tt_wl_icon_image &b) { return a.size < b.size; });
-    size_t native = out.size();
-    for (int want : tt_wl_icon_sizes()) {
-        bool have = false;
-        for (const tt_wl_icon_image &o : out) have |= o.size == want;
-        if (have) continue;
-        size_t from = native - 1;   /* the smallest image at least as large, else the largest */
-        for (size_t i = 0; i < native; i++) if (out[i].size >= want) { from = i; break; }
-        out.push_back(scaled(out[from], want));
-    }
     return out;
+}
+static std::vector<tt_wl_icon_image> icon_images(tt_window *w)
+{
+    return tt_wlhints_icon_scale(icon_images_native(w), tt_wl_icon_sizes());
 }
 static void update_icon(tt_window *w)
 {
     if (!w || !w->wl || w->wl_popup || !tt_wl_icon_supported()) return;   /* xdg_popups carry no icon */
-    tt_wl_set_icon(w->wl, icon_images(w));
+    tt_wl_set_icon(w->wl, icon_images_native(w));
 }
 static HICON small_from_big(HICON big)
 {
@@ -262,6 +284,10 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
     if (what == 0x50) return hooks_on() ? tt_imm_test_text_input_wanted(h) : -1;
     if (what == 0x51) return hooks_on() ? tt_wl_test_text_input(w ? w->wl : nullptr) : -1;
     if (what == 0x64) return hooks_on() ? tt_wl_test_h17b12() : -1;
+    if (what == 0x65 && w) {
+        return tt_wl_test_h18a_popup(w) | tt_wl_test_h18a_surface(w) |
+               tt_wl_test_h18a_input(w) | tt_wl_test_h18a_monitors();
+    }
     if (what == 0x60 && w) return (int)icon_images(w).size();
     if (what >= 0x1000 && what <= 0x1400 && w) {
         int want = what - 0x1000;

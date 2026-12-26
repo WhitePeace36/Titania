@@ -42,6 +42,8 @@
 #include "dcomp_math.h"
 #include "dcomp_anim.h"
 #include "util/guest_copy.h"
+#include "util/guest_array.h"
+#include "util/plain_lock.h"
 #include "util/code_ptr.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
@@ -52,6 +54,8 @@
 #include "util/unwind_lock.h"
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
+#include <memory>
 #include <algorithm>
 #include <math.h>
 #include <new>
@@ -449,7 +453,6 @@ namespace {
 using namespace tt_dcomp_com;
 using namespace tt_dcomp;
 
-constexpr UINT MAX_PRIV_DATA = 64u * 1024u * 1024u;
 constexpr UINT MAX_XFORM_GROUP = 4096u;
 template <class T> inline const T *dcomp_ref_ptr(const T &r)
 {
@@ -656,7 +659,7 @@ void d12_drop_busy(void *p)
 {
     if (!p) return;
     D12 *d = static_cast<D12 *>(p);
-    Lock l;
+    tt::PlainLock l(lock);
     if (d->busy) {
         d->busy = false;
         d->busy_owner = 0;
@@ -769,7 +772,7 @@ struct SwapChain final : IDXGISwapChain4_ {
             }
         }
     };
-    struct Priv { GUID g; std::vector<uint8_t> data; PrivBox *u; };
+    struct Priv { GUID g; std::unique_ptr<uint8_t[]> data; size_t size = 0; PrivBox *u = NULL; };
     std::vector<Priv> priv;
     SwapChain() = default;
     ~SwapChain() { dcomp_live_unreg(static_cast<IDXGISwapChain4_ *>(this), &refs); }
@@ -806,11 +809,11 @@ struct SwapChain final : IDXGISwapChain4_ {
         GUID gid;
         if (!dcomp_read_ref(g, &gid)) return E_INVALIDARG;
         if (n && !d) return E_INVALIDARG;
-        if (n > MAX_PRIV_DATA) return E_OUTOFMEMORY;
-        std::vector<uint8_t> buf;
+        std::unique_ptr<uint8_t[]> buf;
         if (d && n) {
-            buf.resize(n);
-            if (!dcomp_copy_in(buf.data(), d, n)) return E_INVALIDARG;
+            buf.reset(new (std::nothrow) uint8_t[n]);
+            if (!buf) return E_OUTOFMEMORY;
+            if (!dcomp_copy_in(buf.get(), d, n)) return E_INVALIDARG;
         }
         PrivBox *old_u = NULL;
         {
@@ -819,8 +822,9 @@ struct SwapChain final : IDXGISwapChain4_ {
             if (p && p->u) { old_u = p->u; p->u = NULL; }
             if (!d) { if (p) priv.erase(priv.begin() + (p - priv.data())); }
             else {
-                if (!p) { priv.push_back({ gid, {}, NULL }); p = &priv.back(); }
+                if (!p) { priv.push_back({ gid, {}, 0, NULL }); p = &priv.back(); }
                 p->data = std::move(buf);
+                p->size = n;
             }
         }
         if (old_u) old_u->unpin();
@@ -850,8 +854,8 @@ struct SwapChain final : IDXGISwapChain4_ {
             if (p && p->u) old_u = p->u;
             if (!nb) { if (p) priv.erase(priv.begin() + (p - priv.data())); }
             else {
-                if (!p) { priv.push_back({ gid, {}, NULL }); p = &priv.back(); }
-                p->data.clear(); p->u = nb;
+                if (!p) { priv.push_back({ gid, {}, 0, NULL }); p = &priv.back(); }
+                p->data.reset(); p->size = 0; p->u = nb;
             }
         }
         if (old_u) old_u->unpin();
@@ -864,22 +868,27 @@ struct SwapChain final : IDXGISwapChain4_ {
         UINT cap = 0;
         if (!dcomp_read(n, &cap) || !tt_mem_writable(n, sizeof(UINT))) return E_INVALIDARG;
         UINT need = 0;
-        bool found = false, is_u = false;
+        bool found = false, is_u = false, oom = false;
         PrivBox *box = NULL;
-        std::vector<uint8_t> bytes;
+        std::unique_ptr<uint8_t[]> bytes;
         {
             Lock l;
             Priv *p = find(gid);
             if (p) {
                 found = true;
                 is_u = p->u != NULL;
-                need = is_u ? (UINT)sizeof(void *) : (UINT)p->data.size();
+                need = is_u ? (UINT)sizeof(void *) : (UINT)p->size;
                 if (d && cap >= need) {
                     if (is_u) { box = p->u; box->pin(); }
-                    else bytes = p->data;
+                    else if (need) {
+                        bytes.reset(new (std::nothrow) uint8_t[need]);
+                        if (!bytes) oom = true;
+                        else memcpy(bytes.get(), p->data.get(), need);
+                    }
                 }
             }
         }
+        if (oom) return E_OUTOFMEMORY;
         if (!found) { *n = 0; return DXGI_ERROR_NOT_FOUND_; }
         if (!d) { *n = need; return S_OK; }
         if (cap < need) { *n = need; return (HRESULT)0x887A0003 /* DXGI_ERROR_MORE_DATA */; }
@@ -913,7 +922,7 @@ struct SwapChain final : IDXGISwapChain4_ {
             box->unpin();
             return S_OK;
         } else {
-            if (need && !tt_poke_copy(d, bytes.data(), need)) return E_INVALIDARG;
+            if (need && !tt_poke_copy(d, bytes.get(), need)) return E_INVALIDARG;
             if (!tt_poke(n, need)) return E_INVALIDARG;
         }
         return S_OK;

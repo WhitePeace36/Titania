@@ -375,9 +375,13 @@ bool decode_png(const BYTE *data, size_t size, icon_obj *o)
     img.version = PNG_IMAGE_VERSION;
     if (!png_image_begin_read_from_memory(&img, data, size)) return false;
     img.format = PNG_FORMAT_BGRA;                            /* little-endian 0xAARRGGBB */
-    if (!img.width || !img.height || img.width > 1024 || img.height > 1024) { png_image_free(&img); return false; }
+    size_t px = 0, bytes = 0;
+    if (!img.width || !img.height || img.width > (png_uint_32)(INT32_MAX / 4) || img.height > (png_uint_32)INT_MAX ||
+        !tt::checked_mul((size_t)img.width, (size_t)img.height, &px) || !tt::checked_mul(px, sizeof(uint32_t), &bytes)) {
+        png_image_free(&img); return false;
+    }
     o->w = (int)img.width; o->h = (int)img.height;
-    o->argb.assign((size_t)o->w * o->h, 0);
+    o->argb.assign(px, 0);
     if (!png_image_finish_read(&img, nullptr, o->argb.data(), 0, nullptr)) { png_image_free(&img); return false; }
     o->alpha = true;
     o->and_mask.assign((size_t)o->w * o->h, 0);
@@ -430,7 +434,7 @@ bool decode_dib(const BYTE *data, size_t size, icon_obj *o)
     }
     bool top_down = h2 < 0;
     int64_t ah2 = top_down ? -(int64_t)h2 : (int64_t)h2;
-    if (w <= 0 || w > 1024 || ah2 <= 0 || ah2 > 2048) return false;
+    if (w <= 0 || ah2 <= 0 || ah2 / 2 > INT_MAX) return false;
     if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return false;
     if (comp != 0 && !((comp == 3 || comp == 6) && (bpp == 16 || bpp == 32))) return false;
     int h = (int)(ah2 / 2);
@@ -523,9 +527,11 @@ bool decode_image(const BYTE *data, size_t size, icon_obj *o)
  * DrawIconEx keeps nearest (no oracle evidence on its stretching). */
 void scale_icon(icon_obj *o, int w, int h, bool nearest = false)
 {
-    if (w <= 0 || h <= 0 || w > 1024 || h > 1024 || (w == o->w && h == o->h) || !o->w || !o->h) return;
-    std::vector<uint32_t> a((size_t)w * h); std::vector<uint8_t> m((size_t)w * h), x;
-    if (!o->xor_mono.empty()) x.resize((size_t)w * h);
+    size_t px = 0, bytes = 0;
+    if (w <= 0 || h <= 0 || (w == o->w && h == o->h) || !o->w || !o->h ||
+        !tt::checked_mul((size_t)w, (size_t)h, &px) || !tt::checked_mul(px, sizeof(uint32_t), &bytes)) return;
+    std::vector<uint32_t> a(px); std::vector<uint8_t> m(px), x;
+    if (!o->xor_mono.empty()) x.resize(px);
     for (int y = 0; y < h; y++) {
         int y0 = (int)((int64_t)y * o->h / h), y1 = nearest ? y0 + 1 : std::max(y0 + 1, (int)((int64_t)(y + 1) * o->h / h));
         for (int xx = 0; xx < w; xx++) {
@@ -714,7 +720,6 @@ bool ani_parse(const BYTE *d, size_t n, ani_info *a)
             for (uint64_t q = body + 4; q + 8 <= end;) {
                 DWORD l2 = rd32(d + q + 4);
                 if (!memcmp(d + q, "icon", 4) && q + 8 + (uint64_t)l2 <= end) {
-                    if (a->frames.size() >= 1024) return false;
                     a->frames.push_back({ d + q + 8, (size_t)l2 });
                 }
                 q += 8 + (uint64_t)l2 + (l2 & 1);
@@ -845,7 +850,7 @@ std::vector<BYTE> tt_stock_icon(unsigned id, int w, int h);   /* stock_icon.cpp 
 /* a system icon (IDI_*) */
 static HICON stock_icon(WORD id, int cx, int cy, UINT flags)
 {
-    cx = std::clamp(cx ? cx : metric(11), 1, 1024); cy = std::clamp(cy ? cy : metric(12), 1, 1024);
+    cx = std::max(cx ? cx : metric(11), 1); cy = std::max(cy ? cy : metric(12), 1);
     if (flags & LR_SHARED) if (HICON h = find_shared(nullptr, (LPCWSTR)(uintptr_t)id, true, cx, cy)) return h;
     std::vector<BYTE> img = tt_stock_icon(id, cx, cy);
     HICON h = from_resource_bits(img.data(), (DWORD)img.size(), TRUE, cx, cy, flags);
@@ -1031,7 +1036,9 @@ static WINAPI HICON tt_CreateIconIndirect(ICONINFO_ *ii)
     o->is_icon = info.fIcon;
     int w = mw, h = info.hbmColor ? mh : mh / 2;
     if (info.hbmColor) { w = cw; h = ch; }
-    if (mw <= 0 || mh <= 0 || mw > 1024 || mh > 2048 || w <= 0 || h < 0 || w > 1024 || h > 1024 || (info.hbmColor && h <= 0)) {
+    size_t px = 0, bytes = 0;
+    if (mw <= 0 || mh <= 0 || w <= 0 || h < 0 || (info.hbmColor && h <= 0) ||
+        (h > 0 && (!tt::checked_mul((size_t)w, (size_t)h, &px) || !tt::checked_mul(px, sizeof(uint32_t), &bytes)))) {
         delete o;
         if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", nullptr, info.fIcon != 0, w, h, (int)info.xHotspot, (int)info.yHotspot, "bad-dim");
         tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
@@ -1076,9 +1083,16 @@ static WINAPI HICON tt_CreateIconIndirect(ICONINFO_ *ii)
 /* monochrome cursor/icon from AND and XOR planes (rows padded to 16 bits, as Windows expects) */
 static HICON mono_icon(bool is_icon, int hx, int hy, int w, int h, const BYTE *and_bits, const BYTE *xor_bits, int xor_bpp)
 {
-    if (w <= 0 || h <= 0 || w > 1024 || h > 1024 || !and_bits || !xor_bits) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
-    size_t astride = (((size_t)w + 15) / 16) * 2, xstride = (((size_t)w * xor_bpp + 15) / 16) * 2;
-    if (!tt_mem_readable(and_bits, astride * (size_t)h) || !tt_mem_readable(xor_bits, xstride * (size_t)h)) {
+    size_t px = 0, pbytes = 0, abytes = 0, xbytes = 0;
+    if (w <= 0 || h <= 0 || !and_bits || !xor_bits ||
+        !tt::checked_mul((size_t)w, (size_t)h, &px) || !tt::checked_mul(px, sizeof(uint32_t), &pbytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
+    }
+    size_t astride = (((size_t)w + 15) / 16) * 2, xstride = (((size_t)w * (size_t)xor_bpp + 15) / 16) * 2;
+    if (!tt::checked_mul(astride, (size_t)h, &abytes) || !tt::checked_mul(xstride, (size_t)h, &xbytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
+    }
+    if (!tt_mem_readable(and_bits, abytes) || !tt_mem_readable(xor_bits, xbytes)) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return nullptr;
     }
@@ -1230,7 +1244,10 @@ namespace {
 /* a 32-bit DIB section with the given pixels (top-down) */
 HBITMAP make_dib(int w, int h, const uint32_t *px, void **bits_out)
 {
-    if (w <= 0 || h <= 0 || w > 1024 || h > 1024) { if (bits_out) *bits_out = nullptr; return nullptr; }
+    size_t npix = 0, bytes = 0;
+    if (w <= 0 || h <= 0 || !tt::checked_mul((size_t)w, (size_t)h, &npix) || !tt::checked_mul(npix, 4u, &bytes)) {
+        if (bits_out) *bits_out = nullptr; return nullptr;
+    }
     typedef HBITMAP (WINAPI *cds_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
     BMI_ bi = {}; bi.biSize = 40; bi.biWidth = w; bi.biHeight = -h; bi.biPlanes = 1; bi.biBitCount = 32;
     void *bits = nullptr;
@@ -1541,7 +1558,7 @@ void tt_cursoricon_exe_icons(void (*cb)(int w, int h, const uint32_t *px, void *
             memcpy(&hdr, grp, sizeof hdr);
             if (!hdr.reserved && hdr.type == 1 && hdr.count > 0) {
                 size_t max_entries = (gsize - sizeof(icondir)) / sizeof(grpiconentry);
-                size_t cnt = std::min<size_t>(hdr.count, std::min<size_t>(max_entries, 64u));
+                size_t cnt = std::min<size_t>(hdr.count, max_entries);
                 struct cand { grpiconentry e; int bpp; };
                 std::vector<cand> cands;
                 cands.reserve(cnt);
@@ -1562,7 +1579,7 @@ void tt_cursoricon_exe_icons(void (*cb)(int w, int h, const uint32_t *px, void *
                     if (!img || isz < 12u || !tt_mem_readable(img, isz)) continue;
                     icon_obj o;
                     o.is_icon = true;
-                    if (!decode_image(img, isz, &o) || o.w <= 0 || o.h <= 0 || o.w > 1024 || o.h > 1024) continue;
+                    if (!decode_image(img, isz, &o) || o.w <= 0 || o.h <= 0) continue;
                     if (o.argb.size() != (size_t)o.w * (size_t)o.h || o.and_mask.size() < o.argb.size()) continue;
                     int sq = std::max(o.w, o.h);
                     if (std::find(seen_sizes.begin(), seen_sizes.end(), sq) != seen_sizes.end()) continue;

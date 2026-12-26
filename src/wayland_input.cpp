@@ -2,6 +2,8 @@
 #include "wayland_internal.h"
 #include "user_focus.h"
 #include <cmath>
+#include <sys/socket.h>
+#include <unistd.h>
 
 static inline int clamp_i32_d(double v, int lo, int hi)
 {
@@ -296,31 +298,35 @@ void tt_wl_set_cursor_image_keyed(uintptr_t handle, uint64_t gen, const uint32_t
             struct wl_buffer *b = pool ? wl_shm_pool_create_buffer(pool, 0, w, h, (int32_t)stride, WL_SHM_FORMAT_ARGB8888) : NULL;
             if (pool) wl_shm_pool_destroy(pool);
             if (b) {
-                cb = new cursor_buf{ b, handle, gen, w, h, ++ccur.lru_seq, 0, false, false };
-                wl_buffer_add_listener(b, &cursor_buf_listener, cb);
-                if (want_cache) {
-                    if (ccur.cache_n >= CURSOR_CACHE_MAX) {
-                        /* Evict the least-recently-used non-active cached buffer, preferring busy == 0 */
-                        size_t ev = CURSOR_CACHE_MAX;
-                        for (size_t i = 0; i < ccur.cache_n; i++) {
-                            cursor_buf *e = ccur.cache[i];
-                            if (e == ccur.buf) continue;
-                            if (ev == CURSOR_CACHE_MAX ||
-                                (e->busy == 0 && ccur.cache[ev]->busy != 0) ||
-                                ((e->busy == 0) == (ccur.cache[ev]->busy == 0) && e->lru < ccur.cache[ev]->lru))
-                                ev = i;
+                cb = new (std::nothrow) cursor_buf{ b, handle, gen, w, h, ++ccur.lru_seq, 0, false, false };
+                if (!cb) {
+                    wl_buffer_destroy(b);
+                } else {
+                    wl_buffer_add_listener(b, &cursor_buf_listener, cb);
+                    if (want_cache) {
+                        if (ccur.cache_n >= CURSOR_CACHE_MAX) {
+                            /* Evict the least-recently-used non-active cached buffer, preferring busy == 0 */
+                            size_t ev = CURSOR_CACHE_MAX;
+                            for (size_t i = 0; i < ccur.cache_n; i++) {
+                                cursor_buf *e = ccur.cache[i];
+                                if (e == ccur.buf) continue;
+                                if (ev == CURSOR_CACHE_MAX ||
+                                    (e->busy == 0 && ccur.cache[ev]->busy != 0) ||
+                                    ((e->busy == 0) == (ccur.cache[ev]->busy == 0) && e->lru < ccur.cache[ev]->lru))
+                                    ev = i;
+                            }
+                            if (ev < ccur.cache_n) {
+                                cursor_buf *victim = ccur.cache[ev];
+                                ccur.cache[ev] = ccur.cache[--ccur.cache_n];
+                                victim->cached = false;
+                                if (ccur.attached_buf == victim) { ccur.attached_buf = NULL; ccur.dirty = true; }
+                                retire_cursor_buf(victim);
+                            }
                         }
-                        if (ev < ccur.cache_n) {
-                            cursor_buf *victim = ccur.cache[ev];
-                            ccur.cache[ev] = ccur.cache[--ccur.cache_n];
-                            victim->cached = false;
-                            if (ccur.attached_buf == victim) { ccur.attached_buf = NULL; ccur.dirty = true; }
-                            retire_cursor_buf(victim);
+                        if (ccur.cache_n < CURSOR_CACHE_MAX) {
+                            ccur.cache[ccur.cache_n++] = cb;
+                            cb->cached = true;
                         }
-                    }
-                    if (ccur.cache_n < CURSOR_CACHE_MAX) {
-                        ccur.cache[ccur.cache_n++] = cb;
-                        cb->cached = true;
                     }
                 }
             }
@@ -1399,7 +1405,7 @@ static void touch_down(void *d, struct wl_touch *t, uint32_t serial, uint32_t ti
     tt_wl_map_surface_point(ww, vk, ax, ay, &ax, &ay);
     if (wl_touch_slot *s = touch_find_locked(id)) {
         s->ww = ww; s->vk = vk; s->sx = ax; s->sy = ay; s->state = 1; s->dirty = true;
-    } else if (touch_slots.size() < 32) {
+    } else {
         touch_slots.push_back({ id, ww, vk, ax, ay, 0.0, 0.0, 0, 1, true });
     }
     tt_wl_unlock();
@@ -1670,7 +1676,14 @@ static void tab_seat_tool_added(void *d, struct zwp_tablet_seat_v2 *s, struct zw
 {
     (void)d; (void)s;
     if (!tool) return;
-    wl_tablet_tool_state *st = new wl_tablet_tool_state{};
+    wl_tablet_tool_state *st = new (std::nothrow) wl_tablet_tool_state{};
+    if (!st) {
+        tt_wl_lock();
+        zwp_tablet_tool_v2_destroy(tool);
+        wl_mark_flush();
+        tt_wl_unlock();
+        return;
+    }
     st->tool = tool;
     tt_wl_lock();
     st->id = next_tablet_tool_id++;
@@ -1758,6 +1771,49 @@ int tt_wl_h15a_input_test(HWND h)
         wl.confine_has_rect = saved_cr;
         memcpy(wl.confine_rect, saved_rect, sizeof saved_rect);
     }
+    tt_wl_unlock();
+    return ok;
+}
+/* Test hook (TITANIA_TEST_HOOKS=1): H18A-9 touch_slots accepts >32 contacts. */
+int tt_wl_test_h18a_input(tt_window *w)
+{
+    if (!w) return 0;
+    struct tt_wl_window tmp = {};
+    tmp.win = w;
+    tmp.surf_w = 100; tmp.surf_h = 100; tmp.app_w = 100; tmp.app_h = 100;
+    tt_wl_lock();
+    auto saved = touch_slots;
+    touch_slots.clear();
+    tt_wl_unlock();
+    /* Pass a fake surface via wl_proxy? Instead, test directly by pushing via touch_down only if surface_window works;
+     * since surface_window calls wl_surface_get_user_data, create a socketpair wl_surface proxy just like popup test. */
+    int ok = 0;
+    int sv[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0) {
+        struct wl_display *dpy = wl_display_connect_to_fd(sv[0]);
+        if (dpy) {
+            struct wl_registry *reg = wl_display_get_registry(dpy);
+            auto *comp = (struct wl_compositor *)wl_registry_bind(reg, 1, &wl_compositor_interface, 4);
+            struct wl_surface *s = comp ? wl_compositor_create_surface(comp) : NULL;
+            if (s) {
+                wl_surface_set_user_data(s, &tmp);
+                for (int i = 0; i < 40; i++)
+                    touch_down(NULL, NULL, (uint32_t)(i + 1), 0, s, 100 + i, wl_fixed_from_int(i), wl_fixed_from_int(i));
+                tt_wl_lock();
+                if (touch_slots.size() == 40) ok = 0x10;
+                tt_wl_unlock();
+                wl_surface_destroy(s);
+            }
+            if (comp) wl_compositor_destroy(comp);
+            if (reg) wl_registry_destroy(reg);
+            wl_display_disconnect(dpy);
+        } else {
+            close(sv[0]);
+        }
+        close(sv[1]);
+    }
+    tt_wl_lock();
+    touch_slots = std::move(saved);
     tt_wl_unlock();
     return ok;
 }

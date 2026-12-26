@@ -558,7 +558,7 @@ def main():
             if not ptr: return an
             if an not in counts:
                 counts.append(an)
-                pre.append(f"    uint32_t n_{an} = {an} ? *{an} : 0;")
+                pre.append(f"    uint32_t n_{an} = vk32_read_out_u32(ar, {an});")
                 call[k] = f"{an} ? &n_{an} : NULL"
             return f"n_{an}"
         for i, (p, an, alloc, t, ptr, const) in enumerate(args):
@@ -572,7 +572,8 @@ def main():
                 if not cnt and any("Count" in a[1] or a[3] == "uint32_t" and a[4] and not a[5] for a in args[:i]) and (name, an) not in ONE: no_count.append(f"{name}.{an}")
                 cnt = cnt or "1"
                 conv_args.append((i, an, t, cnt, const))
-                pre.append(f"    void *h{i} = vk32_in(ar, {ok[t].sidx}, {an}, {cnt});")
+                fn_in = "vk32_in" if const else "vk32_in_out"
+                pre.append(f"    void *h{i} = {fn_in}(ar, {ok[t].sidx}, {an}, {cnt});")
                 call.append(f"({p.rsplit(an, 1)[0].strip()})h{i}")
                 if not const:
                     post.append(f"    vk32_out({ok[t].sidx}, {an}, h{i}, {cnt});")
@@ -638,7 +639,7 @@ def main():
         if ret == "void": o.append(f"    {target}({', '.join(call)});")
         else: o.append(f"    {ret} r = {target}({', '.join(call)});")
         if guard: o.append("    tt_nosuspend_leave();")
-        for an in counts: o.append(f"    if ({an}) *{an} = n_{an};")
+        for an in counts: o.append(f"    if ({an}) tt_poke_copy({an}, &n_{an}, sizeof n_{an});")
         if name == "vkCreateGraphicsPipelines":
             o.append("    if ((r == VK_SUCCESS || r == VK_PIPELINE_COMPILE_REQUIRED) && pPipelines) vk32_gpl_record(device, (const VkGraphicsPipelineCreateInfo *)h3, createInfoCount, pPipelines);")
         elif name == "vkAllocateCommandBuffers":

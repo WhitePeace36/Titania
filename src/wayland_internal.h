@@ -193,6 +193,7 @@ struct tt_wl_window {
     /* xdg-toplevel-icon-v1: the images user32 made (kept for every mapping), the icon object and its
      * buffers (alive until the next icon replaces them), whether this toplevel carries one */
     std::vector<tt_wl_icon_image> *icon_images;
+    std::vector<tt_wl_icon_image> *icon_native;
     struct xdg_toplevel_icon_v1 *icon;
     std::vector<struct wl_buffer *> *icon_bufs;
     bool icon_on_top;
@@ -325,10 +326,10 @@ struct tt_wl_state {
     int confined_rgn[4];
     int repeat_rate, repeat_delay, repeat_fd = -1, wake_fd = -1;
     uint32_t repeat_key;
-    tt_monitor *monitors[16];
-    struct zxdg_output_v1 *xdg_outputs[16];
-    struct cm_out_state *cm_outputs[16];
-    uint32_t output_names[16];
+    std::vector<tt_monitor *> monitors;
+    std::vector<struct zxdg_output_v1 *> xdg_outputs;
+    std::vector<struct cm_out_state *> cm_outputs;
+    std::vector<uint32_t> output_names;
     int nmonitors;
     pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     pthread_t thread;
