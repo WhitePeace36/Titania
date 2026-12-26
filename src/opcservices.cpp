@@ -15,10 +15,12 @@
 #include "util/com_box.h"
 #include "util/crc32.h"
 #include "util/endian.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include <zlib.h>
 #include <algorithm>
 #include <atomic>
@@ -743,6 +745,9 @@ public:
     {
         if (!dst) return E_POINTER;
         if (!tt_probe_com_iface(dst, 5, true)) return E_INVALIDARG;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
         uint64_t rd64 = 0, wr64 = 0;
         HRESULT hr = S_OK;
         uint8_t chunk[4096];
@@ -766,8 +771,8 @@ public:
             wr64 += wr;
             if (hr < 0 || wr < got) break;
         }
-        if (pcbRead && tt_mem_writable(pcbRead, sizeof *pcbRead)) memcpy(pcbRead, &rd64, sizeof rd64);
-        if (pcbWritten && tt_mem_writable(pcbWritten, sizeof *pcbWritten)) memcpy(pcbWritten, &wr64, sizeof wr64);
+        if (pcbRead) tt_poke_copy(pcbRead, &rd64, sizeof rd64);
+        if (pcbWritten) tt_poke_copy(pcbWritten, &wr64, sizeof wr64);
         return hr;
     }
 
@@ -867,6 +872,9 @@ public:
         if (!dst) return E_POINTER;
         if (!tt_probe_com_iface(dst, 5, true)) return E_INVALIDARG;
         if (mode_ != OPC_STREAM_IO_READ_) return hr_from_win32(5);
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
         uint64_t tot_r = 0, tot_w = 0;
         uint8_t buf[8192];
         while (tot_r < cb) {
@@ -881,8 +889,8 @@ public:
             tot_w += wr;
             if (hr < 0) return hr;
         }
-        if (pcbRead && tt_mem_writable(pcbRead, sizeof *pcbRead)) memcpy(pcbRead, &tot_r, sizeof tot_r);
-        if (pcbWritten && tt_mem_writable(pcbWritten, sizeof *pcbWritten)) memcpy(pcbWritten, &tot_w, sizeof tot_w);
+        if (pcbRead) tt_poke_copy(pcbRead, &tot_r, sizeof tot_r);
+        if (pcbWritten) tt_poke_copy(pcbWritten, &tot_w, sizeof tot_w);
         return S_OK;
     }
 
@@ -954,16 +962,31 @@ class OpcRelationshipObj final : public tt::Com<OpcRelationshipObj, IOpcRelation
     DWORD mode_;
 
 public:
-    OpcRelationshipObj(std::u16string id, std::u16string type, IOpcUri *src, IUri *tgt, DWORD mode)
-        : id_(std::move(id)), type_(std::move(type)), source_(src), target_(tgt), mode_(mode)
+    OpcRelationshipObj(std::u16string id, std::u16string type, IOpcUri *src, IUri *tgt_owned, DWORD mode)
+        : id_(std::move(id)), type_(std::move(type)), source_(src), target_(tgt_owned), mode_(mode)
     {
         if (source_) source_->AddRef();
-        if (target_) { tt::AppCall app; target_->AddRef(); }
+    }
+    static OpcRelationshipObj *create(std::u16string id, std::u16string type, IOpcUri *src, IUri *tgt, DWORD mode)
+    {
+        tt::CallRefs refs;
+        if (tgt) {
+            if (!tt::com_addref_safe(tgt)) return nullptr;
+            refs.hold(tgt, [](void *p) { tt::com_release_safe(static_cast<IUri *>(p)); });
+        }
+        auto *obj = new (std::nothrow) OpcRelationshipObj(std::move(id), std::move(type), src, tgt, mode);
+        if (!obj) return nullptr;
+        if (tgt) refs.give(tgt);
+        return obj;
     }
     ~OpcRelationshipObj()
     {
-        if (source_) source_->Release();
-        if (target_) { tt::AppCall app; target_->Release(); }
+        IOpcUri *s = source_;
+        IUri *t = target_;
+        source_ = nullptr;
+        target_ = nullptr;
+        if (s) s->Release();
+        if (t) tt::com_release_safe(t);
     }
 
     const std::u16string &id() const { return id_; }
@@ -999,8 +1022,12 @@ public:
     HRESULT WINAPI GetTargetUri(IUri **target) override
     {
         if (!probe_out(target)) return E_POINTER;
-        target_->AddRef();
-        *target = target_;
+        IUri *t = target_;
+        if (!t || !tt::com_addref_safe(t)) return E_INVALIDARG;
+        if (!tt_poke_copy(target, &t, sizeof t)) {
+            tt::com_release_safe(t);
+            return E_POINTER;
+        }
         return S_OK;
     }
 
@@ -1046,9 +1073,13 @@ public:
     explicit OpcRelationshipSetObj(IOpcUri *source) : source_(source) { if (source_) source_->AddRef(); }
     ~OpcRelationshipSetObj()
     {
-        for (auto *r : rels_) r->Release();
-        if (source_) source_->Release();
+        tt::CallRefs refs;
+        for (auto *r : rels_) refs.hold(r);
+        std::vector<OpcRelationshipObj *>().swap(rels_);
+        IOpcUri *s = source_;
+        source_ = nullptr;
         pthread_mutex_destroy(&lock_);
+        if (s) s->Release();
     }
 
     uint64_t generation()
@@ -1095,6 +1126,9 @@ public:
         if (!tt_probe_com_iface(target_uri, 7, true)) return E_INVALIDARG;
         if (target_mode != OPC_URI_TARGET_MODE_INTERNAL_ && target_mode != OPC_URI_TARGET_MODE_EXTERNAL_)
             return E_INVALIDARG;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
         std::u16string stype, sid;
         if (!tt_read_guest_wstr(type, stype)) return E_INVALIDARG;
         bool has_id = (id != nullptr);
@@ -1128,7 +1162,7 @@ public:
                     if (!dup) break;
                 }
             }
-            auto *obj = new (std::nothrow) OpcRelationshipObj(cand_id, stype, source_, target_uri, target_mode);
+            auto *obj = OpcRelationshipObj::create(cand_id, stype, source_, target_uri, target_mode);
             if (!obj) return E_OUTOFMEMORY;
             bool dup = false;
             {
@@ -1147,7 +1181,21 @@ public:
                 if (has_id) return OPC_E_DUPLICATE_RELATIONSHIP_;
                 continue;
             }
-            if (relationship) *relationship = obj;
+            if (relationship) {
+                IOpcRelationship *out_rel = obj;
+                if (!tt_poke_copy(relationship, &out_rel, sizeof out_rel)) {
+                    bool erased = false;
+                    {
+                        tt::ScopedLock l(lock_);
+                        for (size_t i = 0; i < rels_.size(); i++) {
+                            if (rels_[i] == obj) { rels_.erase(rels_.begin() + (ptrdiff_t)i); gen_++; erased = true; break; }
+                        }
+                    }
+                    if (erased) obj->Release();
+                    obj->Release();
+                    return E_POINTER;
+                }
+            }
             return S_OK;
         }
     }
@@ -1753,20 +1801,29 @@ static bool inflate_raw(const uint8_t *in, size_t in_len, size_t expected_out, t
 static HRESULT stream_write_all(IStream_ *dst, const void *ptr, size_t len, uint64_t &written_off)
 {
     if (len > 0xFFFFFFFFu || written_off > 0xFFFFFFFFu - len) return E_FAIL;
+    if (len == 0) return S_OK;
+    const size_t cap = len < 65536u ? len : 65536u;
+    uint8_t *gbuf = (uint8_t *)tt_heap_alloc(cap, false);
+    if (!gbuf) return E_OUTOFMEMORY;
+    tt::UnwindUndo gbuf_undo(gbuf, [](void *q) { tt_heap_free(q); });
     const uint8_t *p = (const uint8_t *)ptr;
     size_t rem = len;
+    HRESULT ret = S_OK;
     while (rem > 0) {
-        ULONG chunk = rem > (16u << 20) ? (16u << 20) : (ULONG)rem;
+        ULONG chunk = rem > cap ? (ULONG)cap : (ULONG)rem;
+        memcpy(gbuf, p, chunk);
         ULONG wr = 0;
         HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = dst->Write(p, chunk, &wr); }
-        if (hr < 0) return hr;
-        if (wr != chunk) return E_FAIL;
+        { tt::AppCall app; hr = dst->Write(gbuf, chunk, &wr); }
+        if (hr < 0) { ret = hr; break; }
+        if (wr != chunk) { ret = E_FAIL; break; }
         p += wr;
         rem -= wr;
         written_off += wr;
     }
-    return S_OK;
+    gbuf_undo.end();
+    tt_heap_free(gbuf);
+    return ret;
 }
 
 static HRESULT write_zip_entries(IStream_ *dst, const std::vector<ZipEntry> &entries)
@@ -2368,7 +2425,11 @@ public:
         }
 
         partset->Release();
-        *package = pkg;
+        IOpcPackage *out_pkg = pkg;
+        if (!tt_poke_copy(package, &out_pkg, sizeof out_pkg)) {
+            pkg->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 

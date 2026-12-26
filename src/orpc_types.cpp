@@ -23,8 +23,11 @@
 #include "orpc.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/oleaut_decl.h"
+#include "util/read_once.h"
 #include <new>
 #include <pthread.h>
 #include <string>
@@ -179,21 +182,54 @@ static void put_sa(Wr &w, SA *sa, const Ctx &c)
     if (!sa) { w.v<uint8_t>(0); return; }
     DepthW dg(w);
     if (!dg.ok) { w.v<uint8_t>(0); return; }
+    if (!tt_mem_readable(sa, sizeof(SA))) { if (w.err >= 0) w.err = BAD_STUB_DATA; w.v<uint8_t>(0); return; }
+    USHORT dims = 0;
+    ULONG cb = 0;
+    void *pv_raw = nullptr;
+    tt_read_once(dims, &sa->cDims);
+    tt_read_once(cb, &sa->cbElements);
+    tt_read_once(pv_raw, &sa->pvData);
+    const uint8_t *p = (const uint8_t *)pv_raw;
+    if (dims > 1) {
+        size_t extra = 0, hdr_sz = 0;
+        if (__builtin_mul_overflow((size_t)(dims - 1), sizeof(SABOUND), &extra) ||
+            __builtin_add_overflow(sizeof(SA), extra, &hdr_sz) ||
+            !tt_mem_readable(sa, hdr_sz)) {
+            if (w.err >= 0) w.err = BAD_STUB_DATA;
+            w.v<uint8_t>(0);
+            return;
+        }
+    }
     USHORT vt = 0;
     if (A().savt(sa, &vt) < 0) vt = 0;
     const Type *et = vt_type(vt);
     if (!et) { if (w.err >= 0) w.err = DISP_E_BADVARTYPE_; w.v<uint8_t>(0); return; }
-    w.v<uint8_t>(1); w.v(vt); w.v(sa->cDims);
-    uint64_t n = 1;
-    for (int d = 0; d < sa->cDims; d++) {   /* natural order: rgsabound holds the last dimension first */
-        const SABOUND &b = sa->rgsabound[sa->cDims - 1 - d];
+    w.v<uint8_t>(1); w.v(vt); w.v(dims);
+    uint64_t n = dims ? 1 : 0;
+    for (int d = 0; d < dims; d++) {   /* natural order: rgsabound holds the last dimension first */
+        SABOUND b{};
+        if (!tt_peek_copy(&b, &sa->rgsabound[dims - 1 - d], sizeof(b))) {
+            if (w.err >= 0) w.err = BAD_STUB_DATA;
+            return;
+        }
         w.v<uint32_t>(b.cElements); w.v<int32_t>(b.lLbound);
         if (__builtin_mul_overflow(n, (uint64_t)b.cElements, &n)) { if (w.err >= 0) w.err = BAD_STUB_DATA; return; }
     }
-    const uint8_t *p = (const uint8_t *)sa->pvData;
     if (!p) n = 0;
-    if (et->kind == K_FLAT || (et->kind >= K_I1 && et->kind <= K_R8)) { w.put(p, (size_t)n * sa->cbElements); return; }
-    for (uint64_t i = 0; i < n; i++) put(w, et, p + i * sa->cbElements, c);
+    uint64_t bytes = 0;
+    if (__builtin_mul_overflow(n, (uint64_t)cb, &bytes) || bytes > SIZE_MAX) {
+        if (w.err >= 0) w.err = BAD_STUB_DATA;
+        return;
+    }
+    bool is_flat = (et->kind == K_FLAT || (et->kind >= K_I1 && et->kind <= K_R8));
+    if (!is_flat && n > 0 && cb < et->mem) { if (w.err >= 0) w.err = BAD_STUB_DATA; return; }
+    if (bytes > 0 && !tt_mem_readable(p, (size_t)bytes)) { if (w.err >= 0) w.err = BAD_STUB_DATA; return; }
+    if (is_flat) { if (bytes) w.put(p, (size_t)bytes); return; }
+    for (uint64_t i = 0; i < n && w.err >= 0; i++) {
+        const uint8_t *el = p + i * cb;
+        if (!tt_mem_readable(el, et->mem)) { w.err = BAD_STUB_DATA; return; }
+        put(w, et, el, c);
+    }
 }
 /* want: the element type the receiver declared (0: any); an array of another kind is refused (the callee
  * would read BSTRs as integers or the other way round) */

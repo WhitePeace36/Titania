@@ -8,8 +8,11 @@
  * translated to Unix paths while preserving ":memory:", "", and "file:" URIs.
  */
 #include "titania.h"
+#include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/file_url.h"
+#include "util/read_once.h"
 #include "util/unwind_undo.h"
 #include "util/url_pct.h"
 #include <ctype.h>
@@ -740,30 +743,37 @@ static bool is_dtor_trampoline(HostDestructor fn)
     return false;
 }
 
-static bool resolve_destructor(GuestDestructor xDel, HostDestructor &out_hd)
+template <class Fn>
+static inline bool cb_fn_ok(Fn fn)
+{
+    return !fn || tt_code_callable(reinterpret_cast<const void *>(fn));
+}
+
+static int resolve_destructor(GuestDestructor xDel, HostDestructor &out_hd)
 {
     uintptr_t v = reinterpret_cast<uintptr_t>(xDel);
     if (v == SQLITE_STATIC_VAL) {
         out_hd = reinterpret_cast<HostDestructor>(SQLITE_STATIC_VAL);
-        return true;
+        return SQLITE_OK_;
     }
     if (v == SQLITE_TRANSIENT_VAL) {
         out_hd = reinterpret_cast<HostDestructor>(SQLITE_TRANSIENT_VAL);
-        return true;
+        return SQLITE_OK_;
     }
+    if (!tt_code_callable(reinterpret_cast<const void *>(xDel))) return SQLITE_MISUSE_;
     tt::ScopedLock lk(g_dtor_mutex);
     size_t free_idx = MAX_DTOR_SLOTS;
     for (size_t i = 0; i < MAX_DTOR_SLOTS; ++i) {
         if (g_dtor_slots[i] == xDel) {
             out_hd = g_dtor_tramps[i];
-            return true;
+            return SQLITE_OK_;
         }
         if (free_idx == MAX_DTOR_SLOTS && !g_dtor_slots[i]) free_idx = i;
     }
-    if (free_idx == MAX_DTOR_SLOTS) return false;
+    if (free_idx == MAX_DTOR_SLOTS) return SQLITE_NOMEM_;
     __atomic_store_n(&g_dtor_slots[free_idx], xDel, __ATOMIC_RELEASE);
     out_hd = g_dtor_tramps[free_idx];
-    return true;
+    return SQLITE_OK_;
 }
 
 /* ---- Per-DB hook trampolines & R-Tree geometry ownership ---- */
@@ -1220,7 +1230,7 @@ static void wrap_rtree_del_user(RtreeCommonHdr *hdr)
     if (!hdr || !hdr->xDelUser) return;
     if (is_dtor_trampoline(hdr->xDelUser)) return;
     HostDestructor hd = nullptr;
-    if (resolve_destructor(reinterpret_cast<GuestDestructor>(hdr->xDelUser), hd)) {
+    if (resolve_destructor(reinterpret_cast<GuestDestructor>(hdr->xDelUser), hd) == SQLITE_OK_) {
         hdr->xDelUser = hd;
     } else {
         hdr->xDelUser = nullptr;
@@ -1577,7 +1587,7 @@ static int sysv_vtab_find_function(
     void *garg = nullptr;
     int r;
     { tt::AppCall app; r = mw->guest_mod.xFindFunction(vt, nArg, zName, &gfn, &garg); }
-    if (r && gfn) {
+    if (r && gfn && cb_fn_ok(gfn)) {
         auto *fc = new (std::nothrow) FuncCtx();
         if (!fc) return 0;
         fc->guest_pApp = garg;
@@ -2010,7 +2020,7 @@ static WINAPI int tt_sqlite3_auto_extension(void (WINAPI *xEntryPoint)(void))
 {
     auto *h = sq();
     if (!h->auto_extension) return SQLITE_ERROR_;
-    if (!xEntryPoint) return SQLITE_MISUSE_;
+    if (!xEntryPoint || !cb_fn_ok(xEntryPoint)) return SQLITE_MISUSE_;
     auto fn = reinterpret_cast<GuestAutoExtCb>(xEntryPoint);
     tt::ScopedLock op_lk(g_auto_ext_op_mutex);
     size_t idx = MAX_AUTO_EXT;
@@ -2035,7 +2045,7 @@ static WINAPI int tt_sqlite3_auto_extension(void (WINAPI *xEntryPoint)(void))
 static WINAPI int tt_sqlite3_autovacuum_pages(sqlite3 *db, GuestAutovacCb xCallback, void *pArg, GuestDestructor xDestructor)
 {
     auto *h = sq();
-    if (!h->autovacuum_pages || !sq_valid(db, SQ_KIND_DB)) return SQLITE_MISUSE_;
+    if (!h->autovacuum_pages || !sq_valid(db, SQ_KIND_DB) || !cb_fn_ok(xCallback) || !cb_fn_ok(xDestructor)) return SQLITE_MISUSE_;
     if (!xCallback) {
         return h->autovacuum_pages(db, nullptr, nullptr, nullptr);
     }
@@ -2089,7 +2099,8 @@ static WINAPI int tt_sqlite3_bind_blob(sqlite3_stmt *stmt, int idx, const void *
     if (!h->bind_blob || !sq_valid(stmt, SQ_KIND_STMT)) return SQLITE_MISUSE_;
     if (val && n > 0 && !probe_in_ptr(val, static_cast<size_t>(n))) return SQLITE_MISUSE_;
     HostDestructor hd = nullptr;
-    if (!resolve_destructor(xDel, hd)) return SQLITE_NOMEM_;
+    int dr = resolve_destructor(xDel, hd);
+    if (dr != SQLITE_OK_) return dr;
     return h->bind_blob(stmt, idx, val, n, hd);
 }
 
@@ -2099,7 +2110,8 @@ static WINAPI int tt_sqlite3_bind_blob64(sqlite3_stmt *stmt, int idx, const void
     if (!h->bind_blob64 || !sq_valid(stmt, SQ_KIND_STMT)) return SQLITE_MISUSE_;
     if (val && n > 0 && n <= (1ull << 30) && !probe_in_ptr(val, static_cast<size_t>(n))) return SQLITE_MISUSE_;
     HostDestructor hd = nullptr;
-    if (!resolve_destructor(xDel, hd)) return SQLITE_NOMEM_;
+    int dr = resolve_destructor(xDel, hd);
+    if (dr != SQLITE_OK_) return dr;
     return h->bind_blob64(stmt, idx, val, n, hd);
 }
 
@@ -2151,7 +2163,8 @@ static WINAPI int tt_sqlite3_bind_pointer(sqlite3_stmt *stmt, int idx, void *p, 
     auto *h = sq();
     if (!h->bind_pointer || !sq_valid(stmt, SQ_KIND_STMT) || !probe_cstr_opt(type)) return SQLITE_MISUSE_;
     HostDestructor hd = nullptr;
-    if (!resolve_destructor(xDel, hd)) return SQLITE_NOMEM_;
+    int dr = resolve_destructor(xDel, hd);
+    if (dr != SQLITE_OK_) return dr;
     return h->bind_pointer(stmt, idx, p, type, hd);
 }
 
@@ -2161,7 +2174,8 @@ static WINAPI int tt_sqlite3_bind_text(sqlite3_stmt *stmt, int idx, const char *
     if (!h->bind_text || !sq_valid(stmt, SQ_KIND_STMT)) return SQLITE_MISUSE_;
     if (val && !probe_cstr_n(val, n)) return SQLITE_MISUSE_;
     HostDestructor hd = nullptr;
-    if (!resolve_destructor(xDel, hd)) return SQLITE_NOMEM_;
+    int dr = resolve_destructor(xDel, hd);
+    if (dr != SQLITE_OK_) return dr;
     return h->bind_text(stmt, idx, val, n, hd);
 }
 
@@ -2171,7 +2185,8 @@ static WINAPI int tt_sqlite3_bind_text16(sqlite3_stmt *stmt, int idx, const void
     if (!h->bind_text16 || !sq_valid(stmt, SQ_KIND_STMT)) return SQLITE_MISUSE_;
     if (val && !probe_wstr_n(val, n)) return SQLITE_MISUSE_;
     HostDestructor hd = nullptr;
-    if (!resolve_destructor(xDel, hd)) return SQLITE_NOMEM_;
+    int dr = resolve_destructor(xDel, hd);
+    if (dr != SQLITE_OK_) return dr;
     return h->bind_text16(stmt, idx, val, n, hd);
 }
 
@@ -2184,7 +2199,8 @@ static WINAPI int tt_sqlite3_bind_text64(sqlite3_stmt *stmt, int idx, const char
         if (!tt_safe_strnlen(val, 1, static_cast<size_t>(n), &len)) return SQLITE_MISUSE_;
     }
     HostDestructor hd = nullptr;
-    if (!resolve_destructor(xDel, hd)) return SQLITE_NOMEM_;
+    int dr = resolve_destructor(xDel, hd);
+    if (dr != SQLITE_OK_) return dr;
     return h->bind_text64(stmt, idx, val, n, hd, enc);
 }
 
@@ -2255,7 +2271,7 @@ static WINAPI int tt_sqlite3_blob_write(sqlite3_blob *p, const void *z, int n, i
 static WINAPI int tt_sqlite3_busy_handler(sqlite3 *db, GuestBusyCb cb, void *arg)
 {
     auto *h = sq();
-    if (!h->busy_handler || !sq_valid(db, SQ_KIND_DB)) return SQLITE_MISUSE_;
+    if (!h->busy_handler || !sq_valid(db, SQ_KIND_DB) || !cb_fn_ok(cb)) return SQLITE_MISUSE_;
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return SQLITE_NOMEM_;
     {
@@ -2384,7 +2400,7 @@ static WINAPI int tt_sqlite3_close_v2(sqlite3 *db)
 static WINAPI int tt_sqlite3_collation_needed(sqlite3 *db, void *arg, GuestCollNeededCb cb)
 {
     auto *h = sq();
-    if (!h->collation_needed || !sq_valid(db, SQ_KIND_DB)) return SQLITE_MISUSE_;
+    if (!h->collation_needed || !sq_valid(db, SQ_KIND_DB) || !cb_fn_ok(cb)) return SQLITE_MISUSE_;
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return SQLITE_NOMEM_;
     {
@@ -2398,7 +2414,7 @@ static WINAPI int tt_sqlite3_collation_needed(sqlite3 *db, void *arg, GuestCollN
 static WINAPI int tt_sqlite3_collation_needed16(sqlite3 *db, void *arg, GuestCollNeeded16Cb cb)
 {
     auto *h = sq();
-    if (!h->collation_needed16 || !sq_valid(db, SQ_KIND_DB)) return SQLITE_MISUSE_;
+    if (!h->collation_needed16 || !sq_valid(db, SQ_KIND_DB) || !cb_fn_ok(cb)) return SQLITE_MISUSE_;
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return SQLITE_NOMEM_;
     {
@@ -2434,7 +2450,7 @@ static WINAPI sqlite3_value *tt_sqlite3_column_value(sqlite3_stmt *s, int c) { a
 static WINAPI void *tt_sqlite3_commit_hook(sqlite3 *db, GuestCommitCb cb, void *arg)
 {
     auto *h = sq();
-    if (!h->commit_hook || !sq_valid(db, SQ_KIND_DB)) return nullptr;
+    if (!h->commit_hook || !sq_valid(db, SQ_KIND_DB) || !cb_fn_ok(cb)) return nullptr;
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return nullptr;
     void *prev = nullptr;
@@ -2526,6 +2542,7 @@ static CDECL int tt_sqlite3_config(int op, ...)
     {
         GuestLogCb cb = __builtin_va_arg(ap, GuestLogCb);
         void *arg = __builtin_va_arg(ap, void *);
+        if (!cb_fn_ok(cb)) { r = SQLITE_MISUSE_; break; }
         {
             tt::ScopedLock lk(g_global_cb_mutex);
             g_log_cb = cb;
@@ -2573,7 +2590,7 @@ static WINAPI sqlite3 *tt_sqlite3_context_db_handle(sqlite3_context *ctx)
 static WINAPI int tt_sqlite3_create_collation(sqlite3 *db, const char *zName, int eTextRep, void *pArg, GuestCollCmpCb xCompare)
 {
     auto *h = sq();
-    if (!h->create_collation_v2 || !sq_valid(db, SQ_KIND_DB) || !zName || !probe_cstr_opt(zName)) return SQLITE_MISUSE_;
+    if (!h->create_collation_v2 || !sq_valid(db, SQ_KIND_DB) || !zName || !probe_cstr_opt(zName) || !cb_fn_ok(xCompare)) return SQLITE_MISUSE_;
     if (!xCompare) return h->create_collation_v2(db, zName, eTextRep, nullptr, nullptr, nullptr);
     auto *cc = new (std::nothrow) CollCtx{ xCompare, nullptr, pArg };
     if (!cc) return SQLITE_NOMEM_;
@@ -2584,7 +2601,7 @@ static WINAPI int tt_sqlite3_create_collation(sqlite3 *db, const char *zName, in
 
 static WINAPI int tt_sqlite3_create_collation16(sqlite3 *db, const void *zName, int eTextRep, void *pArg, GuestCollCmpCb xCompare)
 {
-    if (!sq_valid(db, SQ_KIND_DB) || !zName || !probe_wstr_opt(zName)) return SQLITE_MISUSE_;
+    if (!sq_valid(db, SQ_KIND_DB) || !zName || !probe_wstr_opt(zName) || !cb_fn_ok(xCompare)) return SQLITE_MISUSE_;
     tt::U8 u8(static_cast<const WCHAR *>(zName));
     if (!u8.c_str()) return SQLITE_NOMEM_;
     return tt_sqlite3_create_collation(db, u8.c_str(), eTextRep, pArg, xCompare);
@@ -2593,7 +2610,7 @@ static WINAPI int tt_sqlite3_create_collation16(sqlite3 *db, const void *zName, 
 static WINAPI int tt_sqlite3_create_collation_v2(sqlite3 *db, const char *zName, int eTextRep, void *pArg, GuestCollCmpCb xCompare, GuestDestructor xDestroy)
 {
     auto *h = sq();
-    if (!h->create_collation_v2 || !sq_valid(db, SQ_KIND_DB) || !zName || !probe_cstr_opt(zName)) return SQLITE_MISUSE_;
+    if (!h->create_collation_v2 || !sq_valid(db, SQ_KIND_DB) || !zName || !probe_cstr_opt(zName) || !cb_fn_ok(xCompare) || !cb_fn_ok(xDestroy)) return SQLITE_MISUSE_;
     if (!xCompare) {
         /* Removing a collation: host SQLite invokes the previous collation's destructor if any;
          * SQLite never invokes the newly-passed xDestroy when xCompare == NULL or on error. */
@@ -2635,7 +2652,8 @@ static WINAPI int tt_sqlite3_create_function_v2(
     GuestFuncCb xFunc, GuestFuncCb xStep, GuestFinalCb xFinal, GuestDestructor xDestroy)
 {
     auto *h = sq();
-    if (!h->create_function_v2 || !sq_valid(db, SQ_KIND_DB) || !zFuncName || !probe_cstr_opt(zFuncName)) return SQLITE_MISUSE_;
+    if (!h->create_function_v2 || !sq_valid(db, SQ_KIND_DB) || !zFuncName || !probe_cstr_opt(zFuncName) ||
+        !cb_fn_ok(xFunc) || !cb_fn_ok(xStep) || !cb_fn_ok(xFinal) || !cb_fn_ok(xDestroy)) return SQLITE_MISUSE_;
     if (!xFunc && !xStep && !xFinal) {
         int r = h->create_function_v2(db, zFuncName, nArg, eTextRep, nullptr, nullptr, nullptr, nullptr, nullptr);
         if (xDestroy) { tt::AppCall app; xDestroy(pApp); }
@@ -2682,7 +2700,7 @@ static WINAPI int tt_sqlite3_create_function16(
 static WINAPI int tt_sqlite3_create_module_v2(sqlite3 *db, const char *zName, const GuestSqlite3Module *p, void *pClientData, GuestDestructor xDestroy)
 {
     auto *h = sq();
-    if (!h->create_module_v2 || !sq_valid(db, SQ_KIND_DB) || !zName || !probe_cstr_opt(zName)) return SQLITE_MISUSE_;
+    if (!h->create_module_v2 || !sq_valid(db, SQ_KIND_DB) || !zName || !probe_cstr_opt(zName) || !cb_fn_ok(xDestroy)) return SQLITE_MISUSE_;
     if (!p) {
         int r = h->create_module_v2(db, zName, nullptr, nullptr, nullptr);
         if (xDestroy) { tt::AppCall app; xDestroy(pClientData); }
@@ -2693,12 +2711,29 @@ static WINAPI int tt_sqlite3_create_module_v2(sqlite3 *db, const char *zName, co
     auto *mw = new (std::nothrow) ModWrap();
     if (!mw) return SQLITE_NOMEM_;
     memset(&mw->guest_mod, 0, sizeof(mw->guest_mod));
-    size_t copy_sz = p->iVersion >= 4 ? sizeof(GuestSqlite3Module)
-                   : p->iVersion >= 3 ? offsetof(GuestSqlite3Module, xIntegrity)
-                   : p->iVersion >= 2 ? offsetof(GuestSqlite3Module, xShadowName)
+    int ver = 0;
+    tt_read_once(ver, &p->iVersion);
+    size_t copy_sz = ver >= 4 ? sizeof(GuestSqlite3Module)
+                   : ver >= 3 ? offsetof(GuestSqlite3Module, xIntegrity)
+                   : ver >= 2 ? offsetof(GuestSqlite3Module, xShadowName)
                    : offsetof(GuestSqlite3Module, xSavepoint);
     if (!tt_mem_readable(p, copy_sz)) { delete mw; return SQLITE_MISUSE_; }
     memcpy(&mw->guest_mod, p, copy_sz);
+    mw->guest_mod.iVersion = ver;
+    const auto &gm = mw->guest_mod;
+    if (!cb_fn_ok(gm.xCreate) || !cb_fn_ok(gm.xConnect) || !cb_fn_ok(gm.xBestIndex) ||
+        !cb_fn_ok(gm.xDisconnect) || !cb_fn_ok(gm.xDestroy) || !cb_fn_ok(gm.xOpen) ||
+        !cb_fn_ok(gm.xClose) || !cb_fn_ok(gm.xFilter) || !cb_fn_ok(gm.xNext) ||
+        !cb_fn_ok(gm.xEof) || !cb_fn_ok(gm.xColumn) || !cb_fn_ok(gm.xRowid) ||
+        !cb_fn_ok(gm.xUpdate) || !cb_fn_ok(gm.xBegin) || !cb_fn_ok(gm.xSync) ||
+        !cb_fn_ok(gm.xCommit) || !cb_fn_ok(gm.xRollback) || !cb_fn_ok(gm.xFindFunction) ||
+        !cb_fn_ok(gm.xRename) ||
+        (ver >= 2 && (!cb_fn_ok(gm.xSavepoint) || !cb_fn_ok(gm.xRelease) || !cb_fn_ok(gm.xRollbackTo))) ||
+        (ver >= 3 && !cb_fn_ok(gm.xShadowName)) ||
+        (ver >= 4 && !cb_fn_ok(gm.xIntegrity))) {
+        delete mw;
+        return SQLITE_MISUSE_;
+    }
     mw->guest_client = pClientData;
     mw->guest_dtor = xDestroy;
 
@@ -2746,7 +2781,8 @@ static WINAPI int tt_sqlite3_create_window_function(
     GuestFuncCb xStep, GuestFinalCb xFinal, GuestFinalCb xValue, GuestFuncCb xInverse, GuestDestructor xDestroy)
 {
     auto *h = sq();
-    if (!h->create_window_function || !sq_valid(db, SQ_KIND_DB) || !zFuncName || !probe_cstr_opt(zFuncName)) return SQLITE_MISUSE_;
+    if (!h->create_window_function || !sq_valid(db, SQ_KIND_DB) || !zFuncName || !probe_cstr_opt(zFuncName) ||
+        !cb_fn_ok(xStep) || !cb_fn_ok(xFinal) || !cb_fn_ok(xValue) || !cb_fn_ok(xInverse) || !cb_fn_ok(xDestroy)) return SQLITE_MISUSE_;
     if (!xStep && !xFinal && !xValue && !xInverse) {
         int r = h->create_window_function(db, zFuncName, nArg, eTextRep, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
         if (xDestroy) { tt::AppCall app; xDestroy(pApp); }
@@ -2901,11 +2937,18 @@ static WINAPI const char *tt_sqlite3_errstr(int rc) { auto *h = sq(); return h->
 static WINAPI int tt_sqlite3_exec(sqlite3 *db, const char *sql, GuestExecCb cb, void *arg, char **errmsg)
 {
     auto *h = sq();
-    if (!h->exec || !sq_valid(db, SQ_KIND_DB) || !probe_cstr_opt(sql) || !probe_out_ptr(errmsg, sizeof(char *))) return SQLITE_MISUSE_;
+    if (!h->exec || !sq_valid(db, SQ_KIND_DB) || !probe_cstr_opt(sql) || !probe_out_ptr(errmsg, sizeof(char *)) || !cb_fn_ok(cb)) return SQLITE_MISUSE_;
+    char *local_err = nullptr;
     int r;
-    if (!cb) r = h->exec(db, sql, nullptr, nullptr, errmsg);
-    else { ExecCtx ctx{ cb, arg }; r = h->exec(db, sql, sysv_exec_tramp, &ctx, errmsg); }
-    if (errmsg && *errmsg) sq_reg(*errmsg, SQ_KIND_ALLOC);
+    if (!cb) r = h->exec(db, sql, nullptr, nullptr, errmsg ? &local_err : nullptr);
+    else { ExecCtx ctx{ cb, arg }; r = h->exec(db, sql, sysv_exec_tramp, &ctx, errmsg ? &local_err : nullptr); }
+    if (errmsg) {
+        if (!tt_poke_copy(errmsg, &local_err, sizeof(local_err))) {
+            if (local_err && h->free_fn) h->free_fn(local_err);
+            return SQLITE_MISUSE_;
+        }
+        if (local_err) sq_reg(local_err, SQ_KIND_ALLOC);
+    }
     return r;
 }
 
@@ -3028,6 +3071,7 @@ static WINAPI int tt_sqlite3_memory_alarm(GuestMemAlarmCb cb, void *arg, sqlite3
 {
     auto *h = sq();
     if (!h->memory_alarm) return SQLITE_ERROR_;
+    if (!cb_fn_ok(cb)) return SQLITE_MISUSE_;
     {
         tt::ScopedLock lk(g_global_cb_mutex);
         g_mem_alarm_cb = cb;
@@ -3190,7 +3234,7 @@ static WINAPI int tt_sqlite3_prepare_v3(sqlite3 *db, const char *zSql, int nByte
 static WINAPI void *tt_sqlite3_profile(sqlite3 *db, GuestProfileCb cb, void *arg)
 {
     auto *h = sq();
-    if (!h->profile || !sq_valid(db, SQ_KIND_DB)) return nullptr;
+    if (!h->profile || !sq_valid(db, SQ_KIND_DB) || !cb_fn_ok(cb)) return nullptr;
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return nullptr;
     void *prev = nullptr;
@@ -3207,7 +3251,7 @@ static WINAPI void *tt_sqlite3_profile(sqlite3 *db, GuestProfileCb cb, void *arg
 static WINAPI void tt_sqlite3_progress_handler(sqlite3 *db, int nOps, GuestProgressCb cb, void *arg)
 {
     auto *h = sq();
-    if (!h->progress_handler || !sq_valid(db, SQ_KIND_DB)) return;
+    if (!h->progress_handler || !sq_valid(db, SQ_KIND_DB) || !cb_fn_ok(cb)) return;
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return;
     {
@@ -3280,7 +3324,12 @@ static WINAPI void tt_sqlite3_result_blob(sqlite3_context *ctx, const void *val,
     if (!h->result_blob || !ctx) return;
     if (val && n > 0 && !probe_in_ptr(val, static_cast<size_t>(n))) return;
     HostDestructor hd = nullptr;
-    if (!resolve_destructor(xDel, hd)) { if (h->result_error_nomem) h->result_error_nomem(ctx); return; }
+    int dr = resolve_destructor(xDel, hd);
+    if (dr != SQLITE_OK_) {
+        if (dr == SQLITE_NOMEM_ && h->result_error_nomem) h->result_error_nomem(ctx);
+        else if (h->result_error_code) h->result_error_code(ctx, dr);
+        return;
+    }
     h->result_blob(ctx, val, n, hd);
 }
 static WINAPI void tt_sqlite3_result_blob64(sqlite3_context *ctx, const void *val, sqlite3_uint64 n, GuestDestructor xDel)
@@ -3289,7 +3338,12 @@ static WINAPI void tt_sqlite3_result_blob64(sqlite3_context *ctx, const void *va
     if (!h->result_blob64 || !ctx) return;
     if (val && n > 0 && n <= (1ull << 30) && !probe_in_ptr(val, static_cast<size_t>(n))) return;
     HostDestructor hd = nullptr;
-    if (!resolve_destructor(xDel, hd)) { if (h->result_error_nomem) h->result_error_nomem(ctx); return; }
+    int dr = resolve_destructor(xDel, hd);
+    if (dr != SQLITE_OK_) {
+        if (dr == SQLITE_NOMEM_ && h->result_error_nomem) h->result_error_nomem(ctx);
+        else if (h->result_error_code) h->result_error_code(ctx, dr);
+        return;
+    }
     h->result_blob64(ctx, val, n, hd);
 }
 static WINAPI void tt_sqlite3_result_double(sqlite3_context *ctx, double v) { auto *h = sq(); if (h->result_double && ctx) h->result_double(ctx, v); }
@@ -3318,7 +3372,12 @@ static WINAPI void tt_sqlite3_result_pointer(sqlite3_context *ctx, void *p, cons
     auto *h = sq();
     if (!h->result_pointer || !ctx || !probe_cstr_opt(type)) return;
     HostDestructor hd = nullptr;
-    if (!resolve_destructor(xDel, hd)) { if (h->result_error_nomem) h->result_error_nomem(ctx); return; }
+    int dr = resolve_destructor(xDel, hd);
+    if (dr != SQLITE_OK_) {
+        if (dr == SQLITE_NOMEM_ && h->result_error_nomem) h->result_error_nomem(ctx);
+        else if (h->result_error_code) h->result_error_code(ctx, dr);
+        return;
+    }
     h->result_pointer(ctx, p, type, hd);
 }
 static WINAPI void tt_sqlite3_result_subtype(sqlite3_context *ctx, unsigned int st) { auto *h = sq(); if (h->result_subtype && ctx) h->result_subtype(ctx, st); }
@@ -3328,7 +3387,12 @@ static WINAPI void tt_sqlite3_result_text(sqlite3_context *ctx, const char *s, i
     if (!h->result_text || !ctx) return;
     if (s && !probe_cstr_n(s, n)) return;
     HostDestructor hd = nullptr;
-    if (!resolve_destructor(xDel, hd)) { if (h->result_error_nomem) h->result_error_nomem(ctx); return; }
+    int dr = resolve_destructor(xDel, hd);
+    if (dr != SQLITE_OK_) {
+        if (dr == SQLITE_NOMEM_ && h->result_error_nomem) h->result_error_nomem(ctx);
+        else if (h->result_error_code) h->result_error_code(ctx, dr);
+        return;
+    }
     h->result_text(ctx, s, n, hd);
 }
 static WINAPI void tt_sqlite3_result_text16(sqlite3_context *ctx, const void *s, int n, GuestDestructor xDel)
@@ -3337,7 +3401,12 @@ static WINAPI void tt_sqlite3_result_text16(sqlite3_context *ctx, const void *s,
     if (!h->result_text16 || !ctx) return;
     if (s && !probe_wstr_n(s, n)) return;
     HostDestructor hd = nullptr;
-    if (!resolve_destructor(xDel, hd)) { if (h->result_error_nomem) h->result_error_nomem(ctx); return; }
+    int dr = resolve_destructor(xDel, hd);
+    if (dr != SQLITE_OK_) {
+        if (dr == SQLITE_NOMEM_ && h->result_error_nomem) h->result_error_nomem(ctx);
+        else if (h->result_error_code) h->result_error_code(ctx, dr);
+        return;
+    }
     h->result_text16(ctx, s, n, hd);
 }
 static WINAPI void tt_sqlite3_result_text16be(sqlite3_context *ctx, const void *s, int n, GuestDestructor xDel)
@@ -3346,7 +3415,12 @@ static WINAPI void tt_sqlite3_result_text16be(sqlite3_context *ctx, const void *
     if (!h->result_text16be || !ctx) return;
     if (s && !probe_wstr_n(s, n)) return;
     HostDestructor hd = nullptr;
-    if (!resolve_destructor(xDel, hd)) { if (h->result_error_nomem) h->result_error_nomem(ctx); return; }
+    int dr = resolve_destructor(xDel, hd);
+    if (dr != SQLITE_OK_) {
+        if (dr == SQLITE_NOMEM_ && h->result_error_nomem) h->result_error_nomem(ctx);
+        else if (h->result_error_code) h->result_error_code(ctx, dr);
+        return;
+    }
     h->result_text16be(ctx, s, n, hd);
 }
 static WINAPI void tt_sqlite3_result_text16le(sqlite3_context *ctx, const void *s, int n, GuestDestructor xDel)
@@ -3355,7 +3429,12 @@ static WINAPI void tt_sqlite3_result_text16le(sqlite3_context *ctx, const void *
     if (!h->result_text16le || !ctx) return;
     if (s && !probe_wstr_n(s, n)) return;
     HostDestructor hd = nullptr;
-    if (!resolve_destructor(xDel, hd)) { if (h->result_error_nomem) h->result_error_nomem(ctx); return; }
+    int dr = resolve_destructor(xDel, hd);
+    if (dr != SQLITE_OK_) {
+        if (dr == SQLITE_NOMEM_ && h->result_error_nomem) h->result_error_nomem(ctx);
+        else if (h->result_error_code) h->result_error_code(ctx, dr);
+        return;
+    }
     h->result_text16le(ctx, s, n, hd);
 }
 static WINAPI void tt_sqlite3_result_text64(sqlite3_context *ctx, const char *s, sqlite3_uint64 n, GuestDestructor xDel, unsigned char enc)
@@ -3367,7 +3446,12 @@ static WINAPI void tt_sqlite3_result_text64(sqlite3_context *ctx, const char *s,
         if (!tt_safe_strnlen(s, 1, static_cast<size_t>(n), &len)) return;
     }
     HostDestructor hd = nullptr;
-    if (!resolve_destructor(xDel, hd)) { if (h->result_error_nomem) h->result_error_nomem(ctx); return; }
+    int dr = resolve_destructor(xDel, hd);
+    if (dr != SQLITE_OK_) {
+        if (dr == SQLITE_NOMEM_ && h->result_error_nomem) h->result_error_nomem(ctx);
+        else if (h->result_error_code) h->result_error_code(ctx, dr);
+        return;
+    }
     h->result_text64(ctx, s, n, hd, enc);
 }
 static WINAPI void tt_sqlite3_result_value(sqlite3_context *ctx, sqlite3_value *v) { auto *h = sq(); if (h->result_value && ctx) h->result_value(ctx, v); }
@@ -3377,7 +3461,7 @@ static WINAPI int tt_sqlite3_result_zeroblob64(sqlite3_context *ctx, sqlite3_uin
 static WINAPI void *tt_sqlite3_rollback_hook(sqlite3 *db, GuestRollbackCb cb, void *arg)
 {
     auto *h = sq();
-    if (!h->rollback_hook || !sq_valid(db, SQ_KIND_DB)) return nullptr;
+    if (!h->rollback_hook || !sq_valid(db, SQ_KIND_DB) || !cb_fn_ok(cb)) return nullptr;
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return nullptr;
     void *prev = nullptr;
@@ -3394,7 +3478,7 @@ static WINAPI void *tt_sqlite3_rollback_hook(sqlite3 *db, GuestRollbackCb cb, vo
 static WINAPI int tt_sqlite3_rtree_geometry_callback(sqlite3 *db, const char *zGeom, GuestRtreeGeomCb xGeom, void *pContext)
 {
     auto *h = sq();
-    if (!h->rtree_geometry_callback || !sq_valid(db, SQ_KIND_DB) || !zGeom || !probe_cstr_opt(zGeom)) return SQLITE_MISUSE_;
+    if (!h->rtree_geometry_callback || !sq_valid(db, SQ_KIND_DB) || !zGeom || !probe_cstr_opt(zGeom) || !cb_fn_ok(xGeom)) return SQLITE_MISUSE_;
     if (!xGeom) return h->rtree_geometry_callback(db, zGeom, nullptr, nullptr);
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return SQLITE_NOMEM_;
@@ -3412,7 +3496,7 @@ static WINAPI int tt_sqlite3_rtree_geometry_callback(sqlite3 *db, const char *zG
 static WINAPI int tt_sqlite3_rtree_query_callback(sqlite3 *db, const char *zQuery, GuestRtreeQueryCb xQuery, void *pContext, GuestDestructor xDestructor)
 {
     auto *h = sq();
-    if (!h->rtree_query_callback || !sq_valid(db, SQ_KIND_DB) || !zQuery || !probe_cstr_opt(zQuery)) return SQLITE_MISUSE_;
+    if (!h->rtree_query_callback || !sq_valid(db, SQ_KIND_DB) || !zQuery || !probe_cstr_opt(zQuery) || !cb_fn_ok(xQuery) || !cb_fn_ok(xDestructor)) return SQLITE_MISUSE_;
     if (!xQuery) return h->rtree_query_callback(db, zQuery, nullptr, nullptr, nullptr);
     SqRef<RtreeQueryFlag> ran(new (std::nothrow) RtreeQueryFlag());
     if (!ran) return SQLITE_NOMEM_;
@@ -3435,7 +3519,7 @@ static WINAPI unsigned char *tt_sqlite3_serialize(sqlite3 *db, const char *zSche
 static WINAPI int tt_sqlite3_set_authorizer(sqlite3 *db, GuestAuthCb cb, void *arg)
 {
     auto *h = sq();
-    if (!h->set_authorizer || !sq_valid(db, SQ_KIND_DB)) return SQLITE_MISUSE_;
+    if (!h->set_authorizer || !sq_valid(db, SQ_KIND_DB) || !cb_fn_ok(cb)) return SQLITE_MISUSE_;
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return SQLITE_NOMEM_;
     {
@@ -3451,7 +3535,7 @@ static WINAPI void tt_sqlite3_set_auxdata(sqlite3_context *ctx, int n, void *pAu
     auto *h = sq();
     if (!h->set_auxdata || !ctx) return;
     HostDestructor hd = nullptr;
-    if (!resolve_destructor(xDel, hd)) return;
+    if (resolve_destructor(xDel, hd) != SQLITE_OK_) return;
     h->set_auxdata(ctx, n, pAux, hd);
 }
 
@@ -3460,7 +3544,8 @@ static WINAPI int tt_sqlite3_set_clientdata(sqlite3 *db, const char *zName, void
     auto *h = sq();
     if (!h->set_clientdata || !sq_valid(db, SQ_KIND_DB) || !probe_cstr_opt(zName)) return SQLITE_MISUSE_;
     HostDestructor hd = nullptr;
-    if (!resolve_destructor(xDel, hd)) return SQLITE_NOMEM_;
+    int dr = resolve_destructor(xDel, hd);
+    if (dr != SQLITE_OK_) return dr;
     return h->set_clientdata(db, zName, pData, hd);
 }
 
@@ -3712,7 +3797,7 @@ static WINAPI sqlite3_int64 tt_sqlite3_total_changes64(sqlite3 *db)
 static WINAPI void *tt_sqlite3_trace(sqlite3 *db, GuestTraceCb cb, void *arg)
 {
     auto *h = sq();
-    if (!h->trace || !sq_valid(db, SQ_KIND_DB)) return nullptr;
+    if (!h->trace || !sq_valid(db, SQ_KIND_DB) || !cb_fn_ok(cb)) return nullptr;
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return nullptr;
     void *prev = nullptr;
@@ -3729,7 +3814,7 @@ static WINAPI void *tt_sqlite3_trace(sqlite3 *db, GuestTraceCb cb, void *arg)
 static WINAPI int tt_sqlite3_trace_v2(sqlite3 *db, unsigned uMask, GuestTraceV2Cb cb, void *pCtx)
 {
     auto *h = sq();
-    if (!h->trace_v2 || !sq_valid(db, SQ_KIND_DB)) return SQLITE_MISUSE_;
+    if (!h->trace_v2 || !sq_valid(db, SQ_KIND_DB) || !cb_fn_ok(cb)) return SQLITE_MISUSE_;
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return SQLITE_NOMEM_;
     {
@@ -3755,7 +3840,7 @@ static WINAPI int tt_sqlite3_txn_state(sqlite3 *db, const char *zSchema)
 static WINAPI void *tt_sqlite3_update_hook(sqlite3 *db, GuestUpdateCb cb, void *arg)
 {
     auto *h = sq();
-    if (!h->update_hook || !sq_valid(db, SQ_KIND_DB)) return nullptr;
+    if (!h->update_hook || !sq_valid(db, SQ_KIND_DB) || !cb_fn_ok(cb)) return nullptr;
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return nullptr;
     void *prev = nullptr;
@@ -3961,7 +4046,7 @@ static WINAPI int tt_sqlite3_wal_checkpoint_v2(sqlite3 *db, const char *zDb, int
 static WINAPI void *tt_sqlite3_wal_hook(sqlite3 *db, GuestWalCb cb, void *arg)
 {
     auto *h = sq();
-    if (!h->wal_hook || !sq_valid(db, SQ_KIND_DB)) return nullptr;
+    if (!h->wal_hook || !sq_valid(db, SQ_KIND_DB) || !cb_fn_ok(cb)) return nullptr;
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return nullptr;
     void *prev = nullptr;

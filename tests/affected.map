@@ -15529,3 +15529,13 @@ src/ntdll_rtl_ext.cpp                ^test_h16_sib_p126_1440\b
 src/dcomp.cpp                        ^test_h16_sib_p126_1440\b
 src/user32_misc.cpp                  ^test_h16_sib_p126_1440\b
 tests/test_h16_sib_p126_1440.c       ^test_h16_sib_p126_1440\b
+# test_h16nop_com_1440: Hunt-16 P6 COM/Satellites (usrmarshal, orpc_types, winsqlite3, rtworkq, opcservices, hnetcfg, taskschd, hlink)
+src/usrmarshal.cpp                   ^test_h16nop_com_1440\b
+src/orpc_types.cpp                   ^test_h16nop_com_1440\b
+src/winsqlite3.cpp                   ^test_h16nop_com_1440\b
+src/rtworkq.cpp                      ^test_h16nop_com_1440\b
+src/opcservices.cpp                  ^test_h16nop_com_1440\b
+src/hnetcfg.cpp                      ^test_h16nop_com_1440\b
+src/taskschd.cpp                     ^test_h16nop_com_1440\b
+src/hlink.cpp                        ^test_h16nop_com_1440\b
+tests/test_h16nop_com_1440.c         ^test_h16nop_com_1440\b

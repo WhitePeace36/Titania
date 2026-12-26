@@ -18,6 +18,7 @@
 #include "oleauto.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
@@ -539,15 +540,25 @@ HRESULT disp_typeinfo(const GUID &iid, tt::IUnknown **cache, tt::IUnknown **out)
         if (!__atomic_compare_exchange_n(cache, &prev, ti, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { { tt::AppCall app; ti->Release(); } ti = prev; }
     }
     { tt::AppCall app; ti->AddRef(); }
-    *out = ti;
+    if (!tt_poke_copy(out, &ti, sizeof ti)) {
+        tt::com_release_safe(ti);
+        return E_POINTER;
+    }
     return S_OK;
 }
 template <class Self, class Base = IDispatch> struct Disp : tt::Com<Self, Base> {
     static inline tt::IUnknown *ti_cache;   /* the type info of Self::iid(), per process */
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n) return E_INVALIDARG; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override
+    {
+        if (!n) return E_INVALIDARG;
+        if (!tt_mem_writable(n, sizeof(*n))) return E_POINTER;
+        *n = 1;
+        return S_OK;
+    }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **out) override
     {
         if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (i) return DISP_E_BADINDEX;
         return disp_typeinfo(Self::iid(), &ti_cache, (tt::IUnknown **)out);
@@ -555,26 +566,30 @@ template <class Self, class Base = IDispatch> struct Disp : tt::Com<Self, Base> 
     HRESULT WINAPI GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID, DISPID *ids) override
     {
         static const GUID null_iid{};
-        if (!(iid == null_iid)) return DISP_E_UNKNOWNINTERFACE;
-        tt::IUnknown *ti;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (!(*piid == null_iid)) return DISP_E_UNKNOWNINTERFACE;
+        tt::CallRefs refs;
+        tt::IUnknown *ti = nullptr;
         HRESULT hr = disp_typeinfo(Self::iid(), &ti_cache, &ti);
         if (hr < 0) return hr;
-        hr = fn<HRESULT (WINAPI *)(tt::IUnknown *, WCHAR **, UINT, DISPID *)>("oleaut32", "DispGetIDsOfNames")(ti, names, n, ids);
-        { tt::AppCall app; ti->Release(); }
-        return hr;
+        refs.hold(ti, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+        return fn<HRESULT (WINAPI *)(tt::IUnknown *, WCHAR **, UINT, DISPID *)>("oleaut32", "DispGetIDsOfNames")(ti, names, n, ids);
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &iid, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
     {
         static const GUID null_iid{};
-        if (!(iid == null_iid)) return DISP_E_UNKNOWNINTERFACE;
-        tt::IUnknown *ti;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (!(*piid == null_iid)) return DISP_E_UNKNOWNINTERFACE;
+        tt::CallRefs refs;
+        tt::IUnknown *ti = nullptr;
         HRESULT hr = disp_typeinfo(Self::iid(), &ti_cache, &ti);
         if (hr < 0) return hr;
+        refs.hold(ti, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         Base *self = static_cast<Self *>(this);
-        hr = fn<HRESULT (WINAPI *)(void *, tt::IUnknown *, DISPID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *)>("oleaut32", "DispInvoke")(
+        return fn<HRESULT (WINAPI *)(void *, tt::IUnknown *, DISPID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *)>("oleaut32", "DispInvoke")(
             self, ti, id, flags, dp, res, ei, argerr);
-        { tt::AppCall app; ti->Release(); }
-        return hr;
     }
 };
 
@@ -856,20 +871,51 @@ struct EnumVariant final : tt::Com<EnumVariant, IEnumVARIANT_> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumVARIANT_ }); }
     HRESULT WINAPI Next(ULONG n, VARIANT *v, ULONG *got) override
     {
+        if (got && !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
         if (at >= items.size()) { if (got) *got = 0; return n == 0 ? S_OK : S_FALSE; }
         if (!v) {
             ULONG adv = n < (ULONG)(items.size() - at) ? n : (ULONG)(items.size() - at);
             at += adv;
             return E_POINTER;
         }
+        ULONG want = n < (ULONG)(items.size() - at) ? n : (ULONG)(items.size() - at);
+        if (want && !tt_probe_write_array(v, want, sizeof(VARIANT))) return E_POINTER;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
         ULONG k = 0;
-        while (k < n && at < items.size()) { tt_VariantInit(&v[k]); v[k].vt = VT_DISPATCH; v[k].pdispVal = items[at++]; { tt::AppCall app; v[k].pdispVal->AddRef(); } k++; }
-        if (got) *got = k;
+        while (k < n && at < items.size()) {
+            IDispatch *d = items[at];
+            if (!tt::com_addref_safe(d)) break;
+            VARIANT elem;
+            tt_VariantInit(&elem);
+            elem.vt = VT_DISPATCH;
+            elem.pdispVal = d;
+            if (!tt_poke_copy(&v[k], &elem, sizeof elem)) {
+                tt::com_release_safe(d);
+                if (got) tt_poke_copy(got, &k, sizeof k);
+                return E_POINTER;
+            }
+            at++;
+            k++;
+        }
+        if (got && !tt_poke_copy(got, &k, sizeof k)) return E_POINTER;
         return k == n ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override { ULONG left = (ULONG)items.size() - at; if (n > left) { at = (ULONG)items.size(); return S_FALSE; } at += n; return S_OK; }
     HRESULT WINAPI Reset() override { at = 0; return S_OK; }
-    HRESULT WINAPI Clone(IEnumVARIANT_ **out) override { if (!out) return E_POINTER; auto *c = EnumVariant::create(items, at); if (!c) { *out = nullptr; return E_OUTOFMEMORY; } *out = c; return S_OK; }
+    HRESULT WINAPI Clone(IEnumVARIANT_ **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
+        auto *c = EnumVariant::create(items, at);
+        if (!c) { IEnumVARIANT_ *z = nullptr; tt_poke_copy(out, &z, sizeof z); return E_OUTOFMEMORY; }
+        IEnumVARIANT_ *res = c;
+        if (!tt_poke_copy(out, &res, sizeof res)) { c->Release(); return E_POINTER; }
+        return S_OK;
+    }
 };
 /* a collection's index: 1-based numbers, or a name (folders, tasks) */
 HRESULT index_of(const VARIANT &v, LONG *i, std::string *name)
@@ -883,11 +929,12 @@ HRESULT index_of(const VARIANT &v, LONG *i, std::string *name)
 }
 template <class Item, class I> HRESULT enum_of(const std::vector<Item *> &items, tt::IUnknown **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     std::vector<IDispatch *> d(items.begin(), items.end());
     EnumVariant *e = EnumVariant::create(d);
-    if (!e) { *out = nullptr; return E_OUTOFMEMORY; }
-    *out = e;
+    if (!e) { tt::IUnknown *z = nullptr; tt_poke_copy(out, &z, sizeof z); return E_OUTOFMEMORY; }
+    tt::IUnknown *res = e;
+    if (!tt_poke_copy(out, &res, sizeof res)) { e->Release(); return E_POINTER; }
     return S_OK;
 }
 

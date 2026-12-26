@@ -1648,13 +1648,27 @@ public:
         (void)reserved;
         if (!piunk || !pimk || !pdwRegister) return E_INVALIDARG_;
         if (!tt_mem_writable(pdwRegister, sizeof(DWORD))) return E_POINTER;
-        tt::ComBox<tt::IUnknown> u = make_com_ref_hl(piunk);
-        tt::ComBox<ttcom::IMoniker> m = make_com_ref_hl(pimk);
+        if (!tt_probe_com_slots(piunk, { 1, 2 }, false) || !tt_probe_com_slots(pimk, { 1, 2 }, false))
+            return E_INVALIDARG_;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
+        auto *un = tt::ComBoxNode<tt::IUnknown>::retain(piunk);
+        if (!un) return E_OUTOFMEMORY_;
+        self.hold(un, [](void *p) { static_cast<tt::ComBoxNode<tt::IUnknown> *>(p)->release(); });
+        auto *mn = tt::ComBoxNode<ttcom::IMoniker>::retain(pimk);
+        if (!mn) return E_OUTOFMEMORY_;
+        self.hold(mn, [](void *p) { static_cast<tt::ComBoxNode<ttcom::IMoniker> *>(p)->release(); });
         pthread_mutex_lock(&lock_);
         DWORD c = next_cookie_++;
-        regs_.push_back({ c, std::move(u), std::move(m) });
+        regs_.push_back({ c, tt::ComBox<tt::IUnknown>(un), tt::ComBox<ttcom::IMoniker>(mn) });
         pthread_mutex_unlock(&lock_);
-        memcpy(pdwRegister, &c, sizeof c);
+        self.give(mn);
+        self.give(un);
+        if (!tt_poke_copy(pdwRegister, &c, sizeof c)) {
+            Revoke(c);
+            return E_POINTER;
+        }
         return S_OK;
     }
 
@@ -1664,18 +1678,41 @@ public:
         if (!ppiunk || !tt_mem_writable(ppiunk, sizeof(tt::IUnknown *))) return E_POINTER;
         *ppiunk = nullptr;
         if (!pimk) return E_INVALIDARG_;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
 
+        auto *snap = new (std::nothrow) std::vector<RegEntry>();
+        if (!snap) return E_OUTOFMEMORY_;
+        tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<std::vector<RegEntry> *>(p); });
         pthread_mutex_lock(&lock_);
-        std::vector<RegEntry> snap = regs_;
+        *snap = regs_;
         pthread_mutex_unlock(&lock_);
 
-        for (auto &r : snap) {
-            if (r.mk->IsEqual(pimk) == S_OK) {
-                r.unk->AddRef();
-                *ppiunk = r.unk.get();
+        for (auto &r : *snap) {
+            if (!r.mk || !tt_probe_com_slots(r.mk.get(), { 13 }, false)) continue;
+            HRESULT eq;
+            { tt::AppCall app; eq = r.mk->IsEqual(pimk); }
+            if (eq == S_OK) {
+                tt::IUnknown *found = r.unk.get();
+                if (!tt::com_addref_safe(found)) {
+                    snap_undo.end();
+                    delete snap;
+                    return E_FAIL_;
+                }
+                if (!tt_poke_copy(ppiunk, &found, sizeof found)) {
+                    tt::com_release_safe(found);
+                    snap_undo.end();
+                    delete snap;
+                    return E_POINTER;
+                }
+                snap_undo.end();
+                delete snap;
                 return S_OK;
             }
         }
+        snap_undo.end();
+        delete snap;
         return (HRESULT)0x800401E3; /* MK_E_UNAVAILABLE */
     }
 
@@ -1736,6 +1773,9 @@ public:
 
     HRESULT WINAPI SetInitialHlink(ttcom::IMoniker *pimkTarget, const WCHAR *pwzLocation, const WCHAR *pwzFriendlyName) override
     {
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
         pthread_mutex_lock(&lock_);
         if (!stack_.empty()) {
             pthread_mutex_unlock(&lock_);
@@ -1766,6 +1806,9 @@ public:
             if (puHLID) { ULONG z = HLID_INVALID_; memcpy(puHLID, &z, sizeof z); }
             return S_OK;
         }
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
         tt::ComBox<IHlink_hl> hl;
         HRESULT hr = make_hlink(pimkTarget, pwzLocation, pwzFriendlyName, hl);
         if (FAILED(hr)) return hr;
@@ -1782,7 +1825,7 @@ public:
         current_idx_ = (int)stack_.size() - 1;
         pthread_mutex_unlock(&lock_);
         dropped.clear();
-        if (puHLID) memcpy(puHLID, &id, sizeof id);
+        if (puHLID && !tt_poke_copy(puHLID, &id, sizeof id)) return E_POINTER;
         return S_OK;
     }
 
@@ -1804,25 +1847,38 @@ public:
         (void)dwReserved;
         if (!ppienumhlitem || !tt_mem_writable(ppienumhlitem, sizeof(IEnumHLITEM_hl *))) return E_POINTER;
         *ppienumhlitem = nullptr;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
 
+        auto *snap = new (std::nothrow) std::vector<StackEntry>();
+        if (!snap) return E_OUTOFMEMORY_;
+        tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<std::vector<StackEntry> *>(p); });
         pthread_mutex_lock(&lock_);
-        std::vector<StackEntry> snap = stack_;
+        *snap = stack_;
         pthread_mutex_unlock(&lock_);
 
-        std::vector<std::pair<ULONG, std::u16string>> out;
-        out.reserve(snap.size());
-        for (auto &p : snap) {
+        auto *out = new (std::nothrow) std::vector<std::pair<ULONG, std::u16string>>();
+        if (!out) { snap_undo.end(); delete snap; return E_OUTOFMEMORY_; }
+        tt::UnwindUndo out_undo(out, [](void *p) { delete static_cast<std::vector<std::pair<ULONG, std::u16string>> *>(p); });
+        out->reserve(snap->size());
+        for (auto &p : *snap) {
             WCHAR *fn = nullptr;
             std::u16string s;
             if (SUCCEEDED(p.link->GetFriendlyName(grfHLFNAMEF, &fn)) && fn) {
                 read_guest_wstr_hl(fn, s);
                 co_free_hl(fn);
             }
-            out.emplace_back(p.hlid, std::move(s));
+            out->emplace_back(p.hlid, std::move(s));
         }
-        auto *e = new (std::nothrow) EnumHlItemObj(std::move(out));
-        if (!e) { *ppienumhlitem = nullptr; return E_OUTOFMEMORY; }
-        *ppienumhlitem = e;
+        auto *e = new (std::nothrow) EnumHlItemObj(std::move(*out));
+        out_undo.end();
+        delete out;
+        snap_undo.end();
+        delete snap;
+        if (!e) { IEnumHLITEM_hl *z = nullptr; tt_poke_copy(ppienumhlitem, &z, sizeof z); return E_OUTOFMEMORY_; }
+        IEnumHLITEM_hl *res = e;
+        if (!tt_poke_copy(ppienumhlitem, &res, sizeof res)) { e->Release(); return E_POINTER; }
         return S_OK;
     }
 
@@ -2322,6 +2378,8 @@ static WINAPI HRESULT tt_HlinkClone(IHlink_hl *pihl, const GUID *riid, IHlinkSit
     *ppvObj = nullptr;
     if (!pihl || !tt_probe_com_slots(pihl, {6, 10, 12, 16}) || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
     if (pihlsiteForClone && !hl_valid_com(pihlsiteForClone)) return E_INVALIDARG_;
+    GUID iid;
+    memcpy(&iid, riid, sizeof iid);
 
     tt::CallRefs refs;
     ttcom::IMoniker *mk = nullptr, *clone_mk = nullptr;
@@ -2366,9 +2424,12 @@ static WINAPI HRESULT tt_HlinkClone(IHlink_hl *pihl, const GUID *riid, IHlinkSit
         hold_com_hl(refs, nhl);
         if (frame) nhl->SetTargetFrameName(frame);
         if (params) nhl->SetAdditionalParams(params);
-        GUID iid;
-        memcpy(&iid, riid, sizeof iid);
-        hr = nhl->QueryInterface(iid, ppvObj);
+        void *res = nullptr;
+        hr = nhl->QueryInterface(iid, &res);
+        if (SUCCEEDED(hr) && !tt_poke_copy(ppvObj, &res, sizeof res)) {
+            tt::com_release_safe(static_cast<tt::IUnknown *>(res));
+            return E_POINTER;
+        }
     }
     return hr;
 }

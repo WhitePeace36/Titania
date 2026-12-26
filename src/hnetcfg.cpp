@@ -15,6 +15,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
@@ -25,6 +26,7 @@
 #include "util/reg_list.h"
 #include "util/ssdp_upnp.h"
 #include "util/str_conv.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
 #include <atomic>
 #include <memory>
@@ -482,10 +484,14 @@ struct OptStr {
     std::u16string val;
     OptStr() = default;
     explicit OptStr(const char16_t *s) : set(s != nullptr), val(s ? s : u"") {}
-    void assign_bstr(BSTR b)
+    bool assign_bstr(BSTR b)
     {
-        if (!b) { set = false; val.clear(); }
-        else { set = true; val.assign((const char16_t *)b, tt_wcslen(b)); }
+        if (!b) { set = false; val.clear(); return true; }
+        std::u16string tmp;
+        if (!tt_read_guest_wstr(b, tmp)) return false;
+        set = true;
+        val = std::move(tmp);
+        return true;
     }
     HRESULT to_bstr(BSTR *out) const
     {
@@ -599,19 +605,20 @@ bool plain_value_variant(const VARIANT &v)
  * releasing a refused copy may run program code. */
 HRESULT capture_value_variant(const VARIANT &src, SharedVariant &out)
 {
-    OwnedVariant tmp;
+    OwnedVariant *ov = new (std::nothrow) OwnedVariant();
+    if (!ov) return E_OUTOFMEMORY;
+    tt::UnwindUndo ov_undo(ov, [](void *p) { delete static_cast<OwnedVariant *>(p); });
     HRESULT hr;
     if (src.vt & VT_BYREF) {
-        if (!src.byref) return E_INVALIDARG;
-        hr = tt_VariantCopyInd(&tmp.v, &src);
+        if (!src.byref) { ov_undo.end(); delete ov; return E_INVALIDARG; }
+        hr = tt_VariantCopyInd(&ov->v, &src);
     } else {
-        hr = tt_VariantCopy(&tmp.v, &src);
+        hr = tt_VariantCopy(&ov->v, &src);
     }
-    if (hr < 0) return hr;
-    if (!plain_value_variant(tmp.v)) return E_INVALIDARG;
-    if (tmp.v.vt == VT_EMPTY) { out.reset(); return S_OK; }
-    const OwnedVariant *ov = new (std::nothrow) OwnedVariant(std::move(tmp));
-    if (!ov) return E_OUTOFMEMORY;
+    if (hr < 0) { ov_undo.end(); delete ov; return hr; }
+    if (!plain_value_variant(ov->v)) { ov_undo.end(); delete ov; return E_INVALIDARG; }
+    if (ov->v.vt == VT_EMPTY) { ov_undo.end(); delete ov; out.reset(); return S_OK; }
+    ov_undo.end();
     out.reset(ov);
     return S_OK;
 }
@@ -620,13 +627,28 @@ HRESULT capture_value_variant(const VARIANT &src, SharedVariant &out)
 HRESULT variant_out(const SharedVariant &sv, VARIANT *dst)
 {
     if (!tt_probe_write_obj(dst)) return E_POINTER;
-    OwnedVariant tmp;
+    OwnedVariant *tmp = new (std::nothrow) OwnedVariant();
+    if (!tmp) return E_OUTOFMEMORY;
+    tt::UnwindUndo tmp_undo(tmp, [](void *p) { delete static_cast<OwnedVariant *>(p); });
     if (sv) {
-        HRESULT hr = tt_VariantCopy(&tmp.v, &sv->v);
-        if (hr < 0) { tt_VariantInit(dst); return hr; }
+        HRESULT hr = tt_VariantCopy(&tmp->v, &sv->v);
+        if (hr < 0) {
+            tmp_undo.end();
+            delete tmp;
+            VARIANT empty;
+            tt_VariantInit(&empty);
+            tt_poke_copy(dst, &empty, sizeof empty);
+            return hr;
+        }
     }
-    memcpy(dst, &tmp.v, sizeof tmp.v);
-    tt_VariantInit(&tmp.v);
+    if (!tt_poke_copy(dst, &tmp->v, sizeof tmp->v)) {
+        tmp_undo.end();
+        delete tmp;
+        return E_POINTER;
+    }
+    tt_VariantInit(&tmp->v);
+    tmp_undo.end();
+    delete tmp;
     return S_OK;
 }
 
@@ -642,10 +664,11 @@ bool ieq_u16(const std::u16string &a, const std::u16string &b)
     return true;
 }
 
-std::u16string bstr_to_u16(BSTR b)
+bool read_bstr_u16(BSTR b, std::u16string &out)
 {
-    if (!b) return {};
-    return std::u16string((const char16_t *)b, tt_wcslen(b));
+    out.clear();
+    if (!b) return true;
+    return tt_read_guest_wstr(b, out);
 }
 
 template <class F> F kapi(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
@@ -1558,7 +1581,7 @@ class FwRule final : public tt::Com<FwRule, INetFwRule3> {
     HRESULT put_str(BSTR v, OptStr RuleData::*m, bool covers = false)
     {
         OptStr s;
-        s.assign_bstr(v);
+        if (!s.assign_bstr(v)) return E_INVALIDARG;
         return mutate([&](RuleData &d) { d.*m = s; return S_OK; }, covers);
     }
 
@@ -1738,8 +1761,10 @@ public:
     HRESULT WINAPI get_Name(BSTR *v) override { return get_str(v, &RuleData::name); }
     HRESULT WINAPI put_Name(BSTR v) override
     {
-        if (bound_ && (!v || !*v)) return E_INVALIDARG;
-        return put_str(v, &RuleData::name);
+        OptStr s;
+        if (!s.assign_bstr(v)) return E_INVALIDARG;
+        if (bound_ && (!s.set || s.val.empty())) return E_INVALIDARG;
+        return mutate([&](RuleData &d) { d.name = s; return S_OK; }, false);
     }
     HRESULT WINAPI get_Description(BSTR *v) override { return get_str(v, &RuleData::desc); }
     HRESULT WINAPI put_Description(BSTR v) override { return put_str(v, &RuleData::desc); }
@@ -1761,14 +1786,22 @@ public:
     HRESULT WINAPI put_LocalAddresses(BSTR v) override
     {
         OptStr s(u"*");
-        if (v && *v) s.assign_bstr(v);
+        if (v) {
+            std::u16string tmp;
+            if (!read_bstr_u16(v, tmp)) return E_INVALIDARG;
+            if (!tmp.empty()) { s.set = true; s.val = std::move(tmp); }
+        }
         return mutate([&](RuleData &d) { d.local_addrs = s; return S_OK; }, true);
     }
     HRESULT WINAPI get_RemoteAddresses(BSTR *v) override { return get_str(v, &RuleData::remote_addrs); }
     HRESULT WINAPI put_RemoteAddresses(BSTR v) override
     {
         OptStr s(u"*");
-        if (v && *v) s.assign_bstr(v);
+        if (v) {
+            std::u16string tmp;
+            if (!read_bstr_u16(v, tmp)) return E_INVALIDARG;
+            if (!tmp.empty()) { s.set = true; s.val = std::move(tmp); }
+        }
         return mutate([&](RuleData &d) { d.remote_addrs = s; return S_OK; }, true);
     }
     HRESULT WINAPI get_IcmpTypesAndCodes(BSTR *v) override { return get_str(v, &RuleData::icmp_codes); }
@@ -1796,7 +1829,11 @@ public:
     HRESULT WINAPI put_InterfaceTypes(BSTR v) override
     {
         OptStr s(u"All");
-        if (v && *v) s.assign_bstr(v);
+        if (v) {
+            std::u16string tmp;
+            if (!read_bstr_u16(v, tmp)) return E_INVALIDARG;
+            if (!tmp.empty()) { s.set = true; s.val = std::move(tmp); }
+        }
         return mutate([&](RuleData &d) { d.interface_types = s; return S_OK; }, true);
     }
     HRESULT WINAPI get_Enabled(VARIANT_BOOL *v) override
@@ -1859,23 +1896,28 @@ HRESULT read_rule_from_com(INetFwRule *rule, RuleData &out)
     if (!tt_probe_com_slots(rule, { 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33, 35, 37, 39, 41 }))
         return E_INVALIDARG;
     tt::CallRefs refs;
-    auto grab_bstr = [](auto getter, OptStr &dst) {
+    auto grab_bstr = [](auto getter, OptStr &dst) -> bool {
         BSTR b = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = getter(&b); }
-        if (hr == S_OK) { dst.assign_bstr(b); tt_SysFreeString(b); }
+        if (hr == S_OK) {
+            bool ok = dst.assign_bstr(b);
+            tt_SysFreeString(b);
+            return ok;
+        }
+        return true;
     };
-    grab_bstr([&](BSTR *b) { return rule->get_Name(b); }, out.name);
+    if (!grab_bstr([&](BSTR *b) { return rule->get_Name(b); }, out.name)) return E_INVALIDARG;
     if (!out.name.set || out.name.val.empty()) return E_INVALIDARG;
-    grab_bstr([&](BSTR *b) { return rule->get_Description(b); }, out.desc);
-    grab_bstr([&](BSTR *b) { return rule->get_ApplicationName(b); }, out.app_name);
-    grab_bstr([&](BSTR *b) { return rule->get_ServiceName(b); }, out.service_name);
+    if (!grab_bstr([&](BSTR *b) { return rule->get_Description(b); }, out.desc)) return E_INVALIDARG;
+    if (!grab_bstr([&](BSTR *b) { return rule->get_ApplicationName(b); }, out.app_name)) return E_INVALIDARG;
+    if (!grab_bstr([&](BSTR *b) { return rule->get_ServiceName(b); }, out.service_name)) return E_INVALIDARG;
     { tt::AppCall app; rule->get_Protocol(&out.protocol); }
-    grab_bstr([&](BSTR *b) { return rule->get_LocalPorts(b); }, out.local_ports);
-    grab_bstr([&](BSTR *b) { return rule->get_RemotePorts(b); }, out.remote_ports);
-    grab_bstr([&](BSTR *b) { return rule->get_LocalAddresses(b); }, out.local_addrs);
-    grab_bstr([&](BSTR *b) { return rule->get_RemoteAddresses(b); }, out.remote_addrs);
-    grab_bstr([&](BSTR *b) { return rule->get_IcmpTypesAndCodes(b); }, out.icmp_codes);
+    if (!grab_bstr([&](BSTR *b) { return rule->get_LocalPorts(b); }, out.local_ports)) return E_INVALIDARG;
+    if (!grab_bstr([&](BSTR *b) { return rule->get_RemotePorts(b); }, out.remote_ports)) return E_INVALIDARG;
+    if (!grab_bstr([&](BSTR *b) { return rule->get_LocalAddresses(b); }, out.local_addrs)) return E_INVALIDARG;
+    if (!grab_bstr([&](BSTR *b) { return rule->get_RemoteAddresses(b); }, out.remote_addrs)) return E_INVALIDARG;
+    if (!grab_bstr([&](BSTR *b) { return rule->get_IcmpTypesAndCodes(b); }, out.icmp_codes)) return E_INVALIDARG;
     { tt::AppCall app; rule->get_Direction(&out.direction); }
     VARIANT v; tt_VariantInit(&v);
     HRESULT ihr;
@@ -1885,12 +1927,12 @@ HRESULT read_rule_from_com(INetFwRule *rule, RuleData &out)
         tt_VariantClear(&v);
         if (hr < 0) return hr;
     }
-    grab_bstr([&](BSTR *b) { return rule->get_InterfaceTypes(b); }, out.interface_types);
+    if (!grab_bstr([&](BSTR *b) { return rule->get_InterfaceTypes(b); }, out.interface_types)) return E_INVALIDARG;
     VARIANT_BOOL vb = VARIANT_FALSE;
     HRESULT ehr;
     { tt::AppCall app; ehr = rule->get_Enabled(&vb); }
     if (ehr == S_OK) out.enabled = (vb != VARIANT_FALSE);
-    grab_bstr([&](BSTR *b) { return rule->get_Grouping(b); }, out.grouping);
+    if (!grab_bstr([&](BSTR *b) { return rule->get_Grouping(b); }, out.grouping)) return E_INVALIDARG;
     { tt::AppCall app; rule->get_Profiles(&out.profiles); }
     vb = VARIANT_FALSE;
     { tt::AppCall app; ehr = rule->get_EdgeTraversal(&vb); }
@@ -1917,11 +1959,12 @@ HRESULT read_rule_from_com(INetFwRule *rule, RuleData &out)
     if (q3 == S_OK && r3) {
         refs.hold(r3, [](void *p) { tt::com_release_safe(static_cast<INetFwRule3 *>(p)); });
         if (tt_probe_com_slots(r3, { 45, 47, 49, 51, 53, 55 })) {
-            grab_bstr([&](BSTR *b) { return r3->get_LocalAppPackageId(b); }, out.local_app_pkg_id);
-            grab_bstr([&](BSTR *b) { return r3->get_LocalUserOwner(b); }, out.local_user_owner);
-            grab_bstr([&](BSTR *b) { return r3->get_LocalUserAuthorizedList(b); }, out.local_user_auth);
-            grab_bstr([&](BSTR *b) { return r3->get_RemoteUserAuthorizedList(b); }, out.remote_user_auth);
-            grab_bstr([&](BSTR *b) { return r3->get_RemoteMachineAuthorizedList(b); }, out.remote_machine_auth);
+            if (!grab_bstr([&](BSTR *b) { return r3->get_LocalAppPackageId(b); }, out.local_app_pkg_id) ||
+                !grab_bstr([&](BSTR *b) { return r3->get_LocalUserOwner(b); }, out.local_user_owner) ||
+                !grab_bstr([&](BSTR *b) { return r3->get_LocalUserAuthorizedList(b); }, out.local_user_auth) ||
+                !grab_bstr([&](BSTR *b) { return r3->get_RemoteUserAuthorizedList(b); }, out.remote_user_auth) ||
+                !grab_bstr([&](BSTR *b) { return r3->get_RemoteMachineAuthorizedList(b); }, out.remote_machine_auth))
+                return E_INVALIDARG;
             { tt::AppCall app; r3->get_SecureFlags(&out.secure_flags); }
         }
         refs.undo(r3);
@@ -1955,6 +1998,9 @@ public:
     HRESULT WINAPI Add(INetFwRule *rule) override
     {
         if (!rule) return E_POINTER;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
         RuleData rd;
         HRESULT hr = read_rule_from_com(rule, rd);
         if (hr < 0) return hr;
@@ -1990,8 +2036,8 @@ public:
     }
     HRESULT WINAPI Remove(BSTR name) override
     {
-        if (!name || !*name) return E_INVALIDARG;
-        std::u16string target = bstr_to_u16(name);
+        std::u16string target;
+        if (!name || !read_bstr_u16(name, target) || target.empty()) return E_INVALIDARG;
         FwState &st = fw_state();
         st.ensure_loaded();
         std::vector<RuleData> removed;   /* released after the lock */
@@ -2018,8 +2064,8 @@ public:
     {
         if (!tt_probe_write_obj(rule)) return E_POINTER;
         *rule = nullptr;
-        if (!name || !*name) return E_INVALIDARG;
-        std::u16string target = bstr_to_u16(name);
+        std::u16string target;
+        if (!name || !read_bstr_u16(name, target) || target.empty()) return E_INVALIDARG;
         FwState &st = fw_state();
         st.ensure_loaded();
         RuleData snap;
@@ -2068,9 +2114,10 @@ public:
     HRESULT WINAPI RestrictService(BSTR serviceName, BSTR appName, VARIANT_BOOL restrictService,
                                    VARIANT_BOOL serviceSidRestricted) override
     {
-        if (!serviceName || !*serviceName || !appName || !*appName) return E_INVALIDARG;
+        std::u16string svc, app;
+        if (!serviceName || !read_bstr_u16(serviceName, svc) || svc.empty() ||
+            !appName || !read_bstr_u16(appName, app) || app.empty()) return E_INVALIDARG;
         if (restrictService != VARIANT_FALSE) return HR_NOT_SUPPORTED;
-        std::u16string svc = bstr_to_u16(serviceName), app = bstr_to_u16(appName);
         FwState &st = fw_state();
         tt::ScopedLock g(st.lock);
         for (auto &e : st.restricted_services) {
@@ -2087,8 +2134,9 @@ public:
     {
         if (!tt_probe_write_obj(serviceRestricted)) return E_POINTER;
         *serviceRestricted = VARIANT_FALSE;
-        if (!serviceName || !*serviceName || !appName || !*appName) return E_INVALIDARG;
-        std::u16string svc = bstr_to_u16(serviceName), app = bstr_to_u16(appName);
+        std::u16string svc, app;
+        if (!serviceName || !read_bstr_u16(serviceName, svc) || svc.empty() ||
+            !appName || !read_bstr_u16(appName, app) || app.empty()) return E_INVALIDARG;
         FwState &st = fw_state();
         bool restricted = locked(st.lock, [&] {
             for (const auto &e : st.restricted_services)
@@ -2147,7 +2195,7 @@ class FwPolicy2 final : public tt::Com<FwPolicy2, INetFwPolicy2> {
         return set_profiles(normalize_profile2_mask(pt), fn);
     }
 public:
-    FwPolicy2() : rules_(new FwRules(false)) {}
+    explicit FwPolicy2(FwRules *r) : rules_(r) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwPolicy2 });
@@ -2242,9 +2290,9 @@ public:
     }
     HRESULT WINAPI EnableRuleGroup(LONG bitmask, BSTR group, VARIANT_BOOL enable) override
     {
-        if (!valid_profile2_mask(bitmask) || !group || !*group) return E_INVALIDARG;
+        std::u16string grp;
+        if (!valid_profile2_mask(bitmask) || !group || !read_bstr_u16(group, grp) || grp.empty()) return E_INVALIDARG;
         int mask = normalize_profile2_mask(bitmask);
-        std::u16string grp = bstr_to_u16(group);
         FwState &st = fw_state();
         st.ensure_loaded();
         std::vector<std::u16string> changed;
@@ -2268,9 +2316,9 @@ public:
     {
         if (!tt_probe_write_obj(enabled)) return E_POINTER;
         *enabled = VARIANT_FALSE;
-        if (!valid_profile2_mask(bitmask) || !group || !*group) return E_INVALIDARG;
+        std::u16string grp;
+        if (!valid_profile2_mask(bitmask) || !group || !read_bstr_u16(group, grp) || grp.empty()) return E_INVALIDARG;
         int mask = normalize_profile2_mask(bitmask);
-        std::u16string grp = bstr_to_u16(group);
         FwState &st = fw_state();
         st.ensure_loaded();
         size_t total = 0, on = 0;
@@ -2342,7 +2390,7 @@ public:
     FW_DISPATCH_IMPL(INetFwOpenPort)
 
     HRESULT WINAPI get_Name(BSTR *v) override { return locked(lock_, [&] { return d_.name; }).to_bstr(v); }
-    HRESULT WINAPI put_Name(BSTR v) override { OptStr s; s.assign_bstr(v); tt::ScopedLock g(lock_); d_.name = std::move(s); return S_OK; }
+    HRESULT WINAPI put_Name(BSTR v) override { OptStr s; if (!s.assign_bstr(v)) return E_INVALIDARG; tt::ScopedLock g(lock_); d_.name = std::move(s); return S_OK; }
     HRESULT WINAPI get_IpVersion(NET_FW_IP_VERSION *v) override { return get_val(v, &OpenPortData::ip_version); }
     HRESULT WINAPI put_IpVersion(NET_FW_IP_VERSION v) override
     {
@@ -2372,8 +2420,8 @@ public:
     HRESULT WINAPI get_RemoteAddresses(BSTR *v) override { return locked(lock_, [&] { return d_.remote_addrs; }).to_bstr(v); }
     HRESULT WINAPI put_RemoteAddresses(BSTR v) override
     {
-        if (!v || !*v) return E_INVALIDARG;
-        std::u16string s = bstr_to_u16(v);
+        std::u16string s;
+        if (!v || !read_bstr_u16(v, s) || s.empty()) return E_INVALIDARG;
         tt::ScopedLock g(lock_);
         d_.remote_addrs.set = true; d_.remote_addrs.val = s;
         if (s == u"*") d_.scope = NET_FW_SCOPE_ALL;
@@ -2422,18 +2470,21 @@ public:
     {
         if (!port) return E_POINTER;
         if (!tt_probe_com_slots(port, { 7, 9, 11, 13, 15, 17, 19, 21 })) return E_INVALIDARG;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
         OpenPortData d;
         BSTR b = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = port->get_Name(&b); }
-        if (hr == S_OK) { d.name.assign_bstr(b); tt_SysFreeString(b); }
+        if (hr == S_OK) { bool ok = d.name.assign_bstr(b); tt_SysFreeString(b); if (!ok) return E_INVALIDARG; }
         { tt::AppCall app; port->get_IpVersion(&d.ip_version); }
         { tt::AppCall app; port->get_Protocol(&d.protocol); }
         { tt::AppCall app; port->get_Port(&d.port); }
         { tt::AppCall app; port->get_Scope(&d.scope); }
         b = nullptr;
         { tt::AppCall app; hr = port->get_RemoteAddresses(&b); }
-        if (hr == S_OK) { d.remote_addrs.assign_bstr(b); tt_SysFreeString(b); }
+        if (hr == S_OK) { bool ok = d.remote_addrs.assign_bstr(b); tt_SysFreeString(b); if (!ok) return E_INVALIDARG; }
         VARIANT_BOOL vb = VARIANT_TRUE;
         { tt::AppCall app; hr = port->get_Enabled(&vb); }
         if (hr == S_OK) d.enabled = (vb != VARIANT_FALSE);
@@ -2524,12 +2575,13 @@ public:
     FW_DISPATCH_IMPL(INetFwAuthorizedApplication)
 
     HRESULT WINAPI get_Name(BSTR *v) override { return locked(lock_, [&] { return d_.name; }).to_bstr(v); }
-    HRESULT WINAPI put_Name(BSTR v) override { OptStr s; s.assign_bstr(v); tt::ScopedLock g(lock_); d_.name = std::move(s); return S_OK; }
+    HRESULT WINAPI put_Name(BSTR v) override { OptStr s; if (!s.assign_bstr(v)) return E_INVALIDARG; tt::ScopedLock g(lock_); d_.name = std::move(s); return S_OK; }
     HRESULT WINAPI get_ProcessImageFileName(BSTR *v) override { return locked(lock_, [&] { return d_.image_file; }).to_bstr(v); }
     HRESULT WINAPI put_ProcessImageFileName(BSTR v) override
     {
-        if (!v || !*v) return E_INVALIDARG;
-        std::u16string norm = normalize_image_path(bstr_to_u16(v));
+        std::u16string raw;
+        if (!v || !read_bstr_u16(v, raw) || raw.empty()) return E_INVALIDARG;
+        std::u16string norm = normalize_image_path(raw);
         tt::ScopedLock g(lock_);
         d_.image_file.set = true;
         d_.image_file.val = std::move(norm);
@@ -2552,8 +2604,8 @@ public:
     HRESULT WINAPI get_RemoteAddresses(BSTR *v) override { return locked(lock_, [&] { return d_.remote_addrs; }).to_bstr(v); }
     HRESULT WINAPI put_RemoteAddresses(BSTR v) override
     {
-        if (!v || !*v) return E_INVALIDARG;
-        std::u16string s = bstr_to_u16(v);
+        std::u16string s;
+        if (!v || !read_bstr_u16(v, s) || s.empty()) return E_INVALIDARG;
         tt::ScopedLock g(lock_);
         d_.remote_addrs.set = true; d_.remote_addrs.val = s;
         if (s == u"*") d_.scope = NET_FW_SCOPE_ALL;
@@ -2592,21 +2644,24 @@ public:
     {
         if (!app) return E_POINTER;
         if (!tt_probe_com_slots(app, { 7, 9, 11, 13, 15, 17 })) return E_INVALIDARG;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
         AuthAppData d;
         BSTR b = nullptr;
         HRESULT hr;
         { tt::AppCall ac; hr = app->get_Name(&b); }
-        if (hr == S_OK) { d.name.assign_bstr(b); tt_SysFreeString(b); }
+        if (hr == S_OK) { bool ok = d.name.assign_bstr(b); tt_SysFreeString(b); if (!ok) return E_INVALIDARG; }
         b = nullptr;
         { tt::AppCall ac; hr = app->get_ProcessImageFileName(&b); }
-        if (hr == S_OK) { d.image_file.assign_bstr(b); tt_SysFreeString(b); }
+        if (hr == S_OK) { bool ok = d.image_file.assign_bstr(b); tt_SysFreeString(b); if (!ok) return E_INVALIDARG; }
         if (!d.image_file.set || d.image_file.val.empty()) return E_INVALIDARG;
         d.image_file.val = normalize_image_path(d.image_file.val);
         { tt::AppCall ac; app->get_IpVersion(&d.ip_version); }
         { tt::AppCall ac; app->get_Scope(&d.scope); }
         b = nullptr;
         { tt::AppCall ac; hr = app->get_RemoteAddresses(&b); }
-        if (hr == S_OK) { d.remote_addrs.assign_bstr(b); tt_SysFreeString(b); }
+        if (hr == S_OK) { bool ok = d.remote_addrs.assign_bstr(b); tt_SysFreeString(b); if (!ok) return E_INVALIDARG; }
         VARIANT_BOOL vb = VARIANT_TRUE;
         { tt::AppCall ac; hr = app->get_Enabled(&vb); }
         if (hr == S_OK) d.enabled = (vb != VARIANT_FALSE);
@@ -2623,8 +2678,8 @@ public:
     }
     HRESULT WINAPI Remove(BSTR imageFileName) override
     {
-        if (!imageFileName || !*imageFileName) return E_INVALIDARG;
-        std::u16string raw = bstr_to_u16(imageFileName);
+        std::u16string raw;
+        if (!imageFileName || !read_bstr_u16(imageFileName, raw) || raw.empty()) return E_INVALIDARG;
         std::u16string norm = normalize_image_path(raw);
         FwState &st = fw_state();
         st.ensure_loaded();
@@ -2639,8 +2694,8 @@ public:
     {
         if (!tt_probe_write_obj(app)) return E_POINTER;
         *app = nullptr;
-        if (!imageFileName || !*imageFileName) return E_INVALIDARG;
-        std::u16string raw = bstr_to_u16(imageFileName);
+        std::u16string raw;
+        if (!imageFileName || !read_bstr_u16(imageFileName, raw) || raw.empty()) return E_INVALIDARG;
         std::u16string norm = normalize_image_path(raw);
         FwState &st = fw_state();
         st.ensure_loaded();
@@ -2766,8 +2821,8 @@ public:
     }
     HRESULT WINAPI put_RemoteAddresses(BSTR v) override
     {
-        if (!v || !*v) return E_INVALIDARG;
-        std::u16string s = bstr_to_u16(v);
+        std::u16string s;
+        if (!v || !read_bstr_u16(v, s) || s.empty()) return E_INVALIDARG;
         FwState &st = fw_state(); tt::ScopedLock g(st.lock);
         auto &ra = st.profiles[prof_idx_].remote_admin;
         ra.remote_addrs.set = true; ra.remote_addrs.val = s;
@@ -2854,8 +2909,8 @@ public:
     }
     HRESULT WINAPI put_RemoteAddresses(BSTR v) override
     {
-        if (!v || !*v) return E_INVALIDARG;
-        std::u16string str = bstr_to_u16(v);
+        std::u16string str;
+        if (!v || !read_bstr_u16(v, str) || str.empty()) return E_INVALIDARG;
         FwState &st = fw_state(); tt::ScopedLock g(st.lock);
         auto &s = st.profiles[prof_idx_].services[svc_idx_];
         s.remote_addrs.set = true; s.remote_addrs.val = str;
@@ -3066,7 +3121,11 @@ public:
         if (ipVersion < NET_FW_IP_VERSION_V4 || ipVersion >= NET_FW_IP_VERSION_MAX) return E_INVALIDARG;
         if (portNumber < 0 || portNumber > 65535) return E_INVALIDARG;
         if (ipProtocol != NET_FW_IP_PROTOCOL_TCP && ipProtocol != NET_FW_IP_PROTOCOL_UDP) return E_INVALIDARG;
-        std::u16string app = imageFileName && *imageFileName ? normalize_image_path(bstr_to_u16(imageFileName)) : std::u16string{};
+        std::u16string app;
+        if (imageFileName) {
+            if (!read_bstr_u16(imageFileName, app)) return E_INVALIDARG;
+            if (!app.empty()) app = normalize_image_path(app);
+        }
         bool is_allowed = false, is_restricted = false;
         FwState &st = fw_state();
         st.ensure_loaded();
@@ -3171,7 +3230,7 @@ public:
         return S_OK;
     }
     HRESULT WINAPI get_DisplayName(BSTR *v) override { return locked(lock_, [&] { return display_name_; }).to_bstr(v); }
-    HRESULT WINAPI put_DisplayName(BSTR v) override { OptStr s; s.assign_bstr(v); tt::ScopedLock g(lock_); display_name_ = std::move(s); return S_OK; }
+    HRESULT WINAPI put_DisplayName(BSTR v) override { OptStr s; if (!s.assign_bstr(v)) return E_INVALIDARG; tt::ScopedLock g(lock_); display_name_ = std::move(s); return S_OK; }
     HRESULT WINAPI get_PathToSignedProductExe(BSTR *v) override { return locked(lock_, [&] { return exe_path_; }).to_bstr(v); }
 };
 
@@ -3213,7 +3272,7 @@ public:
         BSTR b = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = product->get_DisplayName(&b); }
-        if (hr == S_OK) { entry.display_name.assign_bstr(b); tt_SysFreeString(b); }
+        if (hr == S_OK) { bool ok = entry.display_name.assign_bstr(b); tt_SysFreeString(b); if (!ok) return E_INVALIDARG; }
         if (!entry.display_name.set || entry.display_name.val.empty()) return E_INVALIDARG;
         VARIANT v; tt_VariantInit(&v);
         { tt::AppCall app; hr = product->get_RuleCategories(&v); }
@@ -3239,7 +3298,11 @@ public:
             tt::ScopedLock g(st.lock);
             st.products.push_back(std::move(entry));
         }
-        *registration = reg;
+        IUnknown *out_reg = reg;
+        if (!tt_poke_copy(registration, &out_reg, sizeof out_reg)) {
+            reg->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI Item(LONG index, INetFwProduct **product) override
@@ -3544,14 +3607,21 @@ class NATEventManager final : public tt::Com<NATEventManager, INATEventManager> 
     HRESULT replace(IUnknown *NATEventManager::*slot, IUnknown *unk)
     {
         if (unk && !tt_probe_com_iface(unk, 3, true)) return E_INVALIDARG;
-        if (unk) { tt::AppCall app; unk->AddRef(); }
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
+        if (unk) {
+            if (!tt::com_addref_safe(unk)) return E_INVALIDARG;
+            self.hold(unk, [](void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); });
+        }
         IUnknown *old;
         {
             tt::ScopedLock g(lock_);
             old = this->*slot;
             this->*slot = unk;
         }
-        if (old) { tt::AppCall app; old->Release(); }
+        if (unk) self.give(unk);
+        if (old) tt::com_release_safe(old);
         return S_OK;
     }
 public:
@@ -3639,10 +3709,28 @@ template <class T> HRESULT create_obj(const GUID &iid, void **out)
     return hr;
 }
 
+HRESULT create_fw_policy2(const GUID &iid, void **out)
+{
+    FwRules *r = new (std::nothrow) FwRules(false);
+    if (!r) {
+        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+        return E_OUTOFMEMORY;
+    }
+    FwPolicy2 *o = new (std::nothrow) FwPolicy2(r);
+    if (!o) {
+        r->Release();
+        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+        return E_OUTOFMEMORY;
+    }
+    HRESULT hr = o->QueryInterface(iid, out);
+    o->Release();
+    return hr;
+}
+
 } // namespace
 
 TT_COM_CLASS(NetFwMgr,                   CLSID_NetFwMgr,                   create_obj<FwMgr>)
-TT_COM_CLASS(NetFwPolicy2,               CLSID_NetFwPolicy2,               create_obj<FwPolicy2>)
+TT_COM_CLASS(NetFwPolicy2,               CLSID_NetFwPolicy2,               create_fw_policy2)
 TT_COM_CLASS(NetFwRule,                  CLSID_NetFwRule,                  create_obj<FwRule>)
 TT_COM_CLASS(NetFwAuthorizedApplication, CLSID_NetFwAuthorizedApplication, create_obj<FwAuthApp>)
 TT_COM_CLASS(NetFwOpenPort,              CLSID_NetFwOpenPort,              create_obj<FwOpenPort>)

@@ -13,9 +13,11 @@
 #include "istream.h"
 #include "ndr.h"
 #include "util/com_box.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
+#include "util/read_once.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
@@ -366,11 +368,29 @@ typedef HRESULT (WINAPI *allocdesc_t)(UINT, SAFEARRAY **);
 typedef HRESULT (WINAPI *sa_t)(SAFEARRAY *);
 typedef HRESULT (WINAPI *setiid_t)(SAFEARRAY *, const GUID &);
 
-bool cell_count_checked(const SAFEARRAY *sa, ULONG *out)
+bool probe_safearray_desc(SAFEARRAY *sa, bool writable, USHORT *dims_out)
 {
-    if (!sa || !sa->cDims) { *out = 0; return true; }
+    if (!sa) return false;
+    if (writable ? !tt_mem_writable(sa, sizeof(SAFEARRAY)) : !tt_mem_readable(sa, sizeof(SAFEARRAY)))
+        return false;
+    USHORT dims = 0;
+    tt_read_once(dims, &sa->cDims);
+    if (dims > 1) {
+        size_t extra = 0, total = 0;
+        if (__builtin_mul_overflow((size_t)(dims - 1), sizeof(SAFEARRAYBOUND), &extra) ||
+            __builtin_add_overflow(sizeof(SAFEARRAY), extra, &total))
+            return false;
+        if (writable ? !tt_mem_writable(sa, total) : !tt_mem_readable(sa, total))
+            return false;
+    }
+    *dims_out = dims;
+    return true;
+}
+bool cell_count_checked(const SAFEARRAY *sa, USHORT dims, ULONG *out)
+{
+    if (!sa || !dims) { *out = 0; return true; }
     uint64_t n = 1;
-    for (USHORT i = 0; i < sa->cDims; i++) {
+    for (USHORT i = 0; i < dims; i++) {
         ULONG c = sa->rgsabound[i].cElements;
         if (!c) { *out = 0; return true; }
         if (__builtin_mul_overflow(n, (uint64_t)c, &n) || n > 0xFFFFFFFFull) return false;
@@ -425,12 +445,12 @@ bool vt_matches_sf(VARTYPE vt, SfType t)
     }
 }
 constexpr ULONG VARIANT_WIRE_HEADER = 20;   /* clSize, rpcReserved, vt, 3 reserved, switch_is */
-DWORD elem_wire_size(const SAFEARRAY *sa, SfType t)
+DWORD elem_wire_size(ULONG cb_el, SfType t)
 {
     switch (t) {
     case SF_BSTR: case SF_HAVEIID: case SF_UNKNOWN: case SF_DISPATCH: return 4;
     case SF_VARIANT: return VARIANT_WIRE_HEADER - 4;
-    default: return sa->cbElements;
+    default: return cb_el;
     }
 }
 DWORD elem_mem_size(DWORD wire, SfType t)
@@ -489,37 +509,73 @@ static ULONG safearray_size_d(ULONG *flags, ULONG start, SAFEARRAY **psa, int de
     if (*err) return start;
     if (depth >= MAX_WIRE_DEPTH) { *err = RPC_X_BAD_STUB_DATA; return start; }
     if (!psa) { *err = RPC_X_NULL_REF_POINTER; return start; }
+    GUID eiid{};
+    bool has_eiid = false;
+    if (elem_iid) {
+        if (!tt_mem_readable(elem_iid, sizeof(GUID))) { *err = RPC_X_NULL_REF_POINTER; return start; }
+        memcpy(&eiid, elem_iid, sizeof(eiid));
+        has_eiid = true;
+    }
+    SAFEARRAY *sa = nullptr;
+    if (!tt_peek_copy(&sa, psa, sizeof(sa))) { *err = STATUS_ACCESS_VIOLATION_; return start; }
     ULONG size = add_len_checked(align_len_checked(start, 3, err), 4, err);   /* the pointer's referent ID */
-    SAFEARRAY *sa = *psa;
     if (!sa || *err) return size;
+    USHORT dims = 0;
+    if (!probe_safearray_desc(sa, false, &dims)) { *err = STATUS_ACCESS_VIOLATION_; return size; }
+    void *pv = sa->pvData;
+    ULONG cb_el = sa->cbElements;
     VARTYPE vt;
     SfType t = sf_type(sa, &vt);
     if (t == SF_ERROR || t == SF_RECORD) { *err = t == SF_RECORD ? RPC_S_CANNOT_SUPPORT : (DWORD)DISP_E_BADVARTYPE; return size; }
     ULONG cells = 0;
-    if (!cell_count_checked(sa, &cells)) { *err = RPC_S_INVALID_BOUND; return size; }
-    uint64_t hdr = (4 + 2 * 2 + 2 * 4) + (4 + 4 + 4) + (t == SF_HAVEIID ? sizeof(GUID) : 0) + (uint64_t)sizeof(SAFEARRAYBOUND) * sa->cDims + 4;
+    if (!cell_count_checked(sa, dims, &cells)) { *err = RPC_S_INVALID_BOUND; return size; }
+    uint64_t hdr = (4 + 2 * 2 + 2 * 4) + (4 + 4 + 4) + (t == SF_HAVEIID ? sizeof(GUID) : 0) + (uint64_t)sizeof(SAFEARRAYBOUND) * dims + 4;
     size = add_len_checked(size, hdr, err);
-    if (*err || !sa->pvData) return size;
+    if (*err || !pv) return size;
     switch (t) {
-    case SF_BSTR:
+    case SF_BSTR: {
+        uint64_t need = 0;
+        if (__builtin_mul_overflow((uint64_t)cells, (uint64_t)sizeof(BSTR), &need) || need > SIZE_MAX) { *err = RPC_S_INVALID_BOUND; break; }
+        if (need && !tt_mem_readable(pv, (size_t)need)) { *err = STATUS_ACCESS_VIOLATION_; break; }
         size = add_len_checked(size, (uint64_t)cells * 4ull, err);
-        for (ULONG i = 0; i < cells && !*err; i++)
-            if (((BSTR *)sa->pvData)[i]) size = bstr_size_e(flags, size, (BSTR *)sa->pvData + i, err);
-        break;
-    case SF_UNKNOWN: case SF_DISPATCH: case SF_HAVEIID: {
-        GUID iid = t == SF_DISPATCH ? IID_IDispatch_ : IID_IUnknown;
-        if (t == SF_HAVEIID) api<getiid_t>("oleaut32", "SafeArrayGetIID")(sa, &iid);
-        if (elem_iid) iid = *elem_iid;
-        for (ULONG i = 0; i < cells && !*err; i++) size = iface_size_e(flags, size, iid, ((tt::IUnknown **)sa->pvData)[i], err);
+        for (ULONG i = 0; i < cells && !*err; i++) {
+            BSTR b = nullptr;
+            if (!tt_peek_copy(&b, (const BSTR *)pv + i, sizeof(b))) { *err = STATUS_ACCESS_VIOLATION_; break; }
+            if (b) size = bstr_size_e(flags, size, &b, err);
+        }
         break;
     }
-    case SF_VARIANT:
-        size = add_len_checked(size, (uint64_t)cells * 4ull, err);
-        for (ULONG i = 0; i < cells && !*err; i++) size = variant_size_d(flags, size, (VARIANT *)sa->pvData + i, depth + 1, err);
+    case SF_UNKNOWN: case SF_DISPATCH: case SF_HAVEIID: {
+        uint64_t need = 0;
+        if (__builtin_mul_overflow((uint64_t)cells, (uint64_t)sizeof(tt::IUnknown *), &need) || need > SIZE_MAX) { *err = RPC_S_INVALID_BOUND; break; }
+        if (need && !tt_mem_readable(pv, (size_t)need)) { *err = STATUS_ACCESS_VIOLATION_; break; }
+        GUID iid = t == SF_DISPATCH ? IID_IDispatch_ : IID_IUnknown;
+        if (t == SF_HAVEIID) api<getiid_t>("oleaut32", "SafeArrayGetIID")(sa, &iid);
+        if (has_eiid) iid = eiid;
+        for (ULONG i = 0; i < cells && !*err; i++) {
+            tt::IUnknown *u = nullptr;
+            if (!tt_peek_copy(&u, (tt::IUnknown *const *)pv + i, sizeof(u))) { *err = STATUS_ACCESS_VIOLATION_; break; }
+            size = iface_size_e(flags, size, iid, u, err);
+        }
         break;
+    }
+    case SF_VARIANT: {
+        uint64_t need = 0;
+        if (__builtin_mul_overflow((uint64_t)cells, (uint64_t)sizeof(VARIANT), &need) || need > SIZE_MAX) { *err = RPC_S_INVALID_BOUND; break; }
+        if (need && !tt_mem_readable(pv, (size_t)need)) { *err = STATUS_ACCESS_VIOLATION_; break; }
+        size = add_len_checked(size, (uint64_t)cells * 4ull, err);
+        for (ULONG i = 0; i < cells && !*err; i++) {
+            VARIANT *vp = (VARIANT *)pv + i;
+            if (!tt_mem_readable(vp, sizeof(VARIANT))) { *err = STATUS_ACCESS_VIOLATION_; break; }
+            size = variant_size_d(flags, size, vp, depth + 1, err);
+        }
+        break;
+    }
     case SF_I8: size = align_len_checked(size, 7, err); [[fallthrough]];
     default: {
-        uint64_t b = (uint64_t)cells * sa->cbElements;
+        uint64_t b = 0;
+        if (__builtin_mul_overflow((uint64_t)cells, (uint64_t)cb_el, &b) || b > SIZE_MAX) { *err = RPC_S_INVALID_BOUND; break; }
+        if (b && !tt_mem_readable(pv, (size_t)b)) { *err = STATUS_ACCESS_VIOLATION_; break; }
         size = add_len_checked(size, b, err);
         break;
     }
@@ -539,47 +595,94 @@ static void safearray_marshal_w(ULONG *flags, WireWrite &ww, SAFEARRAY **psa, co
     if (ww.failed) return;
     if (ww.depth >= MAX_WIRE_DEPTH) { ww.fail(RPC_X_BAD_STUB_DATA); return; }
     if (!psa) { ww.fail(RPC_X_NULL_REF_POINTER); return; }
+    GUID eiid{};
+    bool has_eiid = false;
+    if (elem_iid) {
+        if (!tt_mem_readable(elem_iid, sizeof(GUID))) { ww.fail(RPC_X_NULL_REF_POINTER); return; }
+        memcpy(&eiid, elem_iid, sizeof(eiid));
+        has_eiid = true;
+    }
     if (!ww.align(3)) return;
-    SAFEARRAY *sa = *psa;
+    SAFEARRAY *sa = nullptr;
+    if (!tt_peek_copy(&sa, psa, sizeof(sa))) { ww.fail(STATUS_ACCESS_VIOLATION_); return; }
     if (!ww.put<DWORD>(sa ? 1u : 0u)) return;
     if (!sa) return;
+    USHORT dims = 0;
+    if (!probe_safearray_desc(sa, false, &dims)) { ww.fail(STATUS_ACCESS_VIOLATION_); return; }
+    USHORT feat = sa->fFeatures;
+    ULONG cb_el = sa->cbElements;
+    ULONG locks = sa->cLocks;
+    void *pv = sa->pvData;
     VARTYPE vt;
     SfType t = sf_type(sa, &vt);
     if (t == SF_ERROR || t == SF_RECORD) { ww.fail(t == SF_RECORD ? RPC_S_CANNOT_SUPPORT : (DWORD)DISP_E_BADVARTYPE); return; }
     ULONG cells = 0;
-    if (!cell_count_checked(sa, &cells)) { ww.fail(RPC_S_INVALID_BOUND); return; }
+    if (!cell_count_checked(sa, dims, &cells)) { ww.fail(RPC_S_INVALID_BOUND); return; }
     GUID iid = t == SF_DISPATCH ? IID_IDispatch_ : IID_IUnknown;
     if (t == SF_HAVEIID) api<getiid_t>("oleaut32", "SafeArrayGetIID")(sa, &iid);
-    bool have_vt = !(sa->fFeatures & FADF_HAVEIID) && api<getvt_t>("oleaut32", "SafeArrayGetVartype")(sa, &vt) >= 0;
-    if (!ww.put<DWORD>(sa->cDims) || !ww.put<USHORT>(sa->cDims) || !ww.put<USHORT>(sa->fFeatures) ||
-        !ww.put<DWORD>(elem_wire_size(sa, t)) || !ww.put<DWORD>((USHORT)sa->cLocks | (DWORD)(have_vt ? vt : 0) << 16) ||
-        !ww.put<DWORD>(t) || !ww.put<DWORD>(cells) || !ww.put<DWORD>(sa->pvData ? 2u : 0u)) return;
+    bool have_vt = !(feat & FADF_HAVEIID) && api<getvt_t>("oleaut32", "SafeArrayGetVartype")(sa, &vt) >= 0;
+    DWORD wire_el = elem_wire_size(cb_el, t);
+    if (!ww.put<DWORD>(dims) || !ww.put<USHORT>(dims) || !ww.put<USHORT>(feat) ||
+        !ww.put<DWORD>(wire_el) || !ww.put<DWORD>((USHORT)locks | (DWORD)(have_vt ? vt : 0) << 16) ||
+        !ww.put<DWORD>(t) || !ww.put<DWORD>(cells) || !ww.put<DWORD>(pv ? 2u : 0u)) return;
     if (t == SF_HAVEIID && !ww.put<GUID>(iid)) return;
-    for (int i = sa->cDims - 1; i >= 0; i--) if (!ww.put<SAFEARRAYBOUND>(sa->rgsabound[i])) return;   /* first dimension first on the wire */
+    for (int i = dims - 1; i >= 0; i--) {
+        SAFEARRAYBOUND b{};
+        if (!tt_peek_copy(&b, &sa->rgsabound[i], sizeof(b))) { ww.fail(STATUS_ACCESS_VIOLATION_); return; }
+        if (!ww.put<SAFEARRAYBOUND>(b)) return;   /* first dimension first on the wire */
+    }
     if (!ww.put<DWORD>(cells)) return;
-    if (!sa->pvData) return;
+    if (!pv) return;
     ww.depth++;
     switch (t) {
-    case SF_BSTR:
-        for (ULONG i = 0; i < cells && !ww.failed; i++) ww.put<DWORD>(((BSTR *)sa->pvData)[i] ? (0x00020000u + (i & 0xFFFFu)) : 0u);
-        for (ULONG i = 0; i < cells && !ww.failed; i++)
-            if (((BSTR *)sa->pvData)[i]) bstr_marshal_w(ww, (BSTR *)sa->pvData + i);
+    case SF_BSTR: {
+        uint64_t need = 0;
+        if (__builtin_mul_overflow((uint64_t)cells, (uint64_t)sizeof(BSTR), &need) || need > SIZE_MAX) { ww.fail(RPC_S_INVALID_BOUND); break; }
+        if (need && !tt_mem_readable(pv, (size_t)need)) { ww.fail(STATUS_ACCESS_VIOLATION_); break; }
+        for (ULONG i = 0; i < cells && !ww.failed; i++) {
+            BSTR b = nullptr;
+            if (!tt_peek_copy(&b, (const BSTR *)pv + i, sizeof(b))) { ww.fail(STATUS_ACCESS_VIOLATION_); break; }
+            ww.put<DWORD>(b ? (0x00020000u + (i & 0xFFFFu)) : 0u);
+        }
+        for (ULONG i = 0; i < cells && !ww.failed; i++) {
+            BSTR b = nullptr;
+            if (!tt_peek_copy(&b, (const BSTR *)pv + i, sizeof(b))) { ww.fail(STATUS_ACCESS_VIOLATION_); break; }
+            if (b) bstr_marshal_w(ww, &b);
+        }
         break;
-    case SF_UNKNOWN: case SF_DISPATCH: case SF_HAVEIID:
-        for (ULONG i = 0; i < cells && !ww.failed; i++) iface_marshal_w(flags, ww, elem_iid ? *elem_iid : iid, ((tt::IUnknown **)sa->pvData)[i]);
+    }
+    case SF_UNKNOWN: case SF_DISPATCH: case SF_HAVEIID: {
+        uint64_t need = 0;
+        if (__builtin_mul_overflow((uint64_t)cells, (uint64_t)sizeof(tt::IUnknown *), &need) || need > SIZE_MAX) { ww.fail(RPC_S_INVALID_BOUND); break; }
+        if (need && !tt_mem_readable(pv, (size_t)need)) { ww.fail(STATUS_ACCESS_VIOLATION_); break; }
+        for (ULONG i = 0; i < cells && !ww.failed; i++) {
+            tt::IUnknown *u = nullptr;
+            if (!tt_peek_copy(&u, (tt::IUnknown *const *)pv + i, sizeof(u))) { ww.fail(STATUS_ACCESS_VIOLATION_); break; }
+            iface_marshal_w(flags, ww, has_eiid ? eiid : iid, u);
+        }
         break;
-    case SF_VARIANT:
+    }
+    case SF_VARIANT: {
+        uint64_t need = 0;
+        if (__builtin_mul_overflow((uint64_t)cells, (uint64_t)sizeof(VARIANT), &need) || need > SIZE_MAX) { ww.fail(RPC_S_INVALID_BOUND); break; }
+        if (need && !tt_mem_readable(pv, (size_t)need)) { ww.fail(STATUS_ACCESS_VIOLATION_); break; }
         for (ULONG i = 0; i < cells && !ww.failed; i++) ww.put<DWORD>(0x00020000u + (i & 0xFFFFu));
-        for (ULONG i = 0; i < cells && !ww.failed; i++) variant_marshal_w(flags, ww, (VARIANT *)sa->pvData + i);
+        for (ULONG i = 0; i < cells && !ww.failed; i++) {
+            VARIANT *vp = (VARIANT *)pv + i;
+            if (!tt_mem_readable(vp, sizeof(VARIANT))) { ww.fail(STATUS_ACCESS_VIOLATION_); break; }
+            variant_marshal_w(flags, ww, vp);
+        }
         break;
+    }
     case SF_I8: if (!ww.align(7)) break; [[fallthrough]];
     default: {
         uint64_t total = 0;
-        if (__builtin_mul_overflow((uint64_t)cells, (uint64_t)sa->cbElements, &total) || total > SIZE_MAX) {
+        if (__builtin_mul_overflow((uint64_t)cells, (uint64_t)cb_el, &total) || total > SIZE_MAX) {
             ww.fail(RPC_S_INVALID_BOUND);
             break;
         }
-        ww.write(sa->pvData, (size_t)total);
+        if (total && !tt_mem_readable(pv, (size_t)total)) { ww.fail(STATUS_ACCESS_VIOLATION_); break; }
+        ww.write(pv, (size_t)total);
         break;
     }
     }
@@ -598,15 +701,26 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
     constexpr USHORT AUTOSET = FADF_HAVEIID | FADF_RECORD | FADF_HAVEVARTYPE | FADF_BSTR | FADF_UNKNOWN | FADF_DISPATCH | FADF_VARIANT | 0x2000 /* FADF_CREATEVECTOR */;
     constexpr USHORT NO_COPY = AUTOSET | FADF_STATIC | FADF_EMBEDDED | FADF_AUTO;
     if (!psa) { w.fail(RPC_X_NULL_REF_POINTER); return; }
+    if (!tt_mem_writable(psa, sizeof(*psa))) { w.fail(STATUS_ACCESS_VIOLATION_); return; }
+    GUID eiid{};
+    bool has_eiid = false;
+    if (elem_iid) {
+        if (!tt_mem_readable(elem_iid, sizeof(GUID))) { w.fail(RPC_X_NULL_REF_POINTER); return; }
+        memcpy(&eiid, elem_iid, sizeof(eiid));
+        has_eiid = true;
+    }
     if (w.depth >= MAX_WIRE_DEPTH) { w.fail(RPC_X_BAD_STUB_DATA); return; }
     if (!w.align(3)) return;
+    SAFEARRAY *old_sa = nullptr;
+    if (!tt_peek_copy(&old_sa, psa, sizeof(old_sa))) { w.fail(STATUS_ACCESS_VIOLATION_); return; }
     DWORD refid = 0;
     if (!w.get(refid)) return;
     if (!refid) {
-        if (*psa) {
-            HRESULT dhr = api<sa_t>("oleaut32", "SafeArrayDestroy")(*psa);
+        if (old_sa) {
+            HRESULT dhr = api<sa_t>("oleaut32", "SafeArrayDestroy")(old_sa);
             if (dhr < 0) { w.fail((DWORD)dhr); return; }
-            *psa = nullptr;
+            SAFEARRAY *z = nullptr;
+            if (!tt_poke_copy(psa, &z, sizeof(z))) { w.fail(STATUS_ACCESS_VIOLATION_); return; }
         }
         return;
     }
@@ -680,18 +794,28 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
     constexpr USHORT TYPE_FLAGS = FADF_BSTR | FADF_UNKNOWN | FADF_DISPATCH | FADF_VARIANT | FADF_HAVEIID | FADF_HAVEVARTYPE | FADF_RECORD;
     SAFEARRAY *sa = nullptr;
     bool reused = false;
-    if (*psa && ((*psa)->fFeatures & FADF_STATIC) && !((*psa)->fFeatures & FADF_RECORD) &&
-        (*psa)->cDims == dims && (*psa)->pvData && (*psa)->cLocks == 0) {
+    USHORT old_dims = 0;
+    if (old_sa && probe_safearray_desc(old_sa, true, &old_dims) &&
+        (old_sa->fFeatures & FADF_STATIC) && !(old_sa->fFeatures & FADF_RECORD) &&
+        old_dims == dims && old_sa->pvData && old_sa->cLocks == 0) {
         ULONG old_cells = 0;
         uint64_t old_bytes = 0;
-        bool prefix_ok = t == SF_HAVEIID ? ((*psa)->fFeatures & FADF_HAVEIID) != 0
-                                         : (!vt || ((*psa)->fFeatures & FADF_HAVEVARTYPE) != 0);
-        if (prefix_ok && cell_count_checked(*psa, &old_cells) &&
-            !__builtin_mul_overflow((uint64_t)old_cells, (uint64_t)(*psa)->cbElements, &old_bytes) &&
+        bool prefix_ok = t == SF_HAVEIID ? (old_sa->fFeatures & FADF_HAVEIID) != 0
+                                         : (!vt || (old_sa->fFeatures & FADF_HAVEVARTYPE) != 0);
+        bool vt_prefix_writable = !((old_sa->fFeatures & FADF_HAVEVARTYPE) && vt) ||
+                                  ((uintptr_t)old_sa >= sizeof(DWORD) && tt_mem_writable((DWORD *)old_sa - 1, sizeof(DWORD)));
+        bool data_writable = !mem_bytes || tt_mem_writable(old_sa->pvData, (size_t)mem_bytes);
+        if (prefix_ok && vt_prefix_writable && data_writable && cell_count_checked(old_sa, old_dims, &old_cells) &&
+            !__builtin_mul_overflow((uint64_t)old_cells, (uint64_t)old_sa->cbElements, &old_bytes) &&
             old_bytes >= mem_bytes) {
-            HRESULT dhr = api<sa_t>("oleaut32", "SafeArrayDestroyData")(*psa);
+            HRESULT dhr = api<sa_t>("oleaut32", "SafeArrayDestroyData")(old_sa);
             if (dhr < 0) { w.fail((DWORD)dhr); return; }
-            sa = *psa;
+            USHORT re_dims = 0;
+            if (!probe_safearray_desc(old_sa, true, &re_dims) || re_dims != dims) {
+                w.fail(STATUS_ACCESS_VIOLATION_);
+                return;
+            }
+            sa = old_sa;
             reused = true;
             memcpy(sa->rgsabound, bounds, sizeof(SAFEARRAYBOUND) * dims);
             sa->cbElements = elem_mem_size(wire_elem, t);
@@ -703,15 +827,22 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
             else if (t == SF_HAVEIID) new_type = FADF_HAVEIID | (features & (FADF_UNKNOWN | FADF_DISPATCH));
             else if (vt) new_type = (sa->fFeatures & FADF_HAVEVARTYPE);
             sa->fFeatures = (USHORT)((sa->fFeatures & (NO_COPY & ~TYPE_FLAGS)) | new_type | (features & ~(NO_COPY | TYPE_FLAGS)));
-            if ((sa->fFeatures & FADF_HAVEVARTYPE) && vt) ((DWORD *)sa)[-1] = vt;
+            if ((sa->fFeatures & FADF_HAVEVARTYPE) && vt) {
+                DWORD vt32 = vt;
+                if ((uintptr_t)sa < sizeof(DWORD) || !tt_poke_copy((DWORD *)sa - 1, &vt32, sizeof(vt32))) {
+                    w.fail(STATUS_ACCESS_VIOLATION_);
+                    return;
+                }
+            }
             if (t == SF_HAVEIID) api<setiid_t>("oleaut32", "SafeArraySetIID")(sa, iid);
         }
     }
     if (!reused) {
-        if (*psa) {
-            HRESULT dhr = api<sa_t>("oleaut32", "SafeArrayDestroy")(*psa);
+        if (old_sa) {
+            HRESULT dhr = api<sa_t>("oleaut32", "SafeArrayDestroy")(old_sa);
             if (dhr < 0) { w.fail((DWORD)dhr); return; }
-            *psa = nullptr;
+            SAFEARRAY *z = nullptr;
+            if (!tt_poke_copy(psa, &z, sizeof(z))) { w.fail(STATUS_ACCESS_VIOLATION_); return; }
         }
         if (vt) {
             SAFEARRAYBOUND natural[64];   /* SafeArrayCreateEx takes the first dimension first */
@@ -731,13 +862,19 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
     }
     ULONG actual_cells = 0;
     bool bad_elem = sa->cbElements != elem_mem_size(wire_elem, t);
-    if (bad_elem || !cell_count_checked(sa, &actual_cells) || actual_cells != cells) {
+    if (bad_elem || !cell_count_checked(sa, (USHORT)dims, &actual_cells) || actual_cells != cells) {
         if (!reused) api<sa_t>("oleaut32", "SafeArrayDestroy")(sa);
         w.fail(bad_elem ? RPC_X_BAD_STUB_DATA : RPC_S_INVALID_BOUND);
         return;
     }
-    *psa = sa;
+    if (!tt_poke_copy(psa, &sa, sizeof(sa))) {
+        if (!reused) api<sa_t>("oleaut32", "SafeArrayDestroy")(sa);
+        w.fail(STATUS_ACCESS_VIOLATION_);
+        return;
+    }
     if (!data_ptr) return;
+    void *pv = sa->pvData;
+    if (mem_bytes && (!pv || !tt_mem_writable(pv, (size_t)mem_bytes))) { w.fail(STATUS_ACCESS_VIOLATION_); return; }
     w.depth++;
     switch (t) {
     case SF_BSTR: {
@@ -748,12 +885,16 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
         for (DWORD i = 0; i < cells && !w.failed; i++) {
             DWORD r = 0;
             memcpy(&r, ref_p + (size_t)i * 4, 4);
-            if (r) bstr_unmarshal_w(w, (BSTR *)sa->pvData + i);
+            if (r) {
+                BSTR *slot = (BSTR *)pv + i;
+                if (!tt_mem_writable(slot, sizeof(*slot))) { w.fail(STATUS_ACCESS_VIOLATION_); break; }
+                bstr_unmarshal_w(w, slot);
+            }
         }
         break;
     }
     case SF_UNKNOWN: case SF_DISPATCH: case SF_HAVEIID:
-        for (DWORD i = 0; i < cells && !w.failed; i++) iface_unmarshal_w(flags, w, elem_iid ? *elem_iid : iid, (tt::IUnknown **)sa->pvData + i);
+        for (DWORD i = 0; i < cells && !w.failed; i++) iface_unmarshal_w(flags, w, has_eiid ? eiid : iid, (tt::IUnknown **)pv + i);
         break;
     case SF_VARIANT: {
         uint64_t ref_bytes = (uint64_t)cells * 4ull;
@@ -763,7 +904,11 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
         for (DWORD i = 0; i < cells && !w.failed; i++) {
             DWORD r = 0;
             memcpy(&r, ref_p + (size_t)i * 4, 4);
-            if (r) variant_unmarshal_w(flags, w, (VARIANT *)sa->pvData + i);
+            if (r) {
+                VARIANT *slot = (VARIANT *)pv + i;
+                if (!tt_mem_writable(slot, sizeof(*slot))) { w.fail(STATUS_ACCESS_VIOLATION_); break; }
+                variant_unmarshal_w(flags, w, slot);
+            }
         }
         break;
     }
@@ -772,7 +917,7 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
         uint64_t total = (uint64_t)cells * sa->cbElements;
         if (wire_elem != sa->cbElements || total > SIZE_MAX) { w.fail(RPC_X_BAD_STUB_DATA); break; }
         if (!w.need((size_t)total)) break;
-        if (total) memcpy(sa->pvData, w.p, (size_t)total);
+        if (total && !tt_poke_copy(pv, w.p, (size_t)total)) { w.fail(STATUS_ACCESS_VIOLATION_); break; }
         w.p += (size_t)total;
         break;
     }
@@ -812,8 +957,12 @@ static WINAPI unsigned char *tt_LPSAFEARRAY_Unmarshal(ULONG *flags, unsigned cha
 extern "C" WINAPI void tt_LPSAFEARRAY_UserFree(ULONG *flags, SAFEARRAY **psa)
 {
     (void)flags;
-    if (!psa || !*psa) return;
-    if (api<sa_t>("oleaut32", "SafeArrayDestroy")(*psa) >= 0) *psa = nullptr;
+    SAFEARRAY *sa = nullptr;
+    if (!psa || !tt_peek_copy(&sa, psa, sizeof(sa)) || !sa) return;
+    if (api<sa_t>("oleaut32", "SafeArrayDestroy")(sa) >= 0) {
+        SAFEARRAY *z = nullptr;
+        tt_poke_copy(psa, &z, sizeof(z));
+    }
 }
 
 /* ================================================================== VARIANT */
