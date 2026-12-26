@@ -109,7 +109,11 @@ static void release_fx_vec_unwind(void *p)
 {
     auto *v = static_cast<std::vector<FxSlot> *>(p);
     if (!v) return;
-    if (tt_unwind_ending) { delete v; return; }
+    if (tt_unwind_ending) {
+        for (FxSlot &s : *v) s.box.b = nullptr;   /* never call guest COM Release() during thread exit */
+        delete v;
+        return;
+    }
     tt::UnwindUndo undo(v, release_fx_vec_unwind, true);
     while (!v->empty()) {
         FxRef box = std::move(v->back().box);

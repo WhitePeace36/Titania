@@ -352,16 +352,19 @@ static void test_h16c6_com_nx_and_connect_seh(void)
     hr = IMMDeviceEnumerator_RegisterEndpointNotificationCallback(en, (IMMNotificationClient *)&nx_obj);
     CHECK(hr == E_POINTER, "RegisterEndpointNotificationCallback NX hr=0x%lx", (unsigned long)hr);
 
-    /* MMDevice::Activator::Activate with NX IMMDevice* -> E_POINTER */
+    /* MMDevice::Activator::Activate with NX IMMDevice* & unreadable REFIID -> E_POINTER */
     IMMDeviceActivator_ *act = NULL;
     hr = IMMDevice_QueryInterface(dev, &IID_IMMDeviceActivator_, (void **)&act);
     if (hr == S_OK && act) {
         void *out = (void *)(uintptr_t)0xdead;
         hr = act->lpVtbl->Activate(act, &IID_IAudioClient, (IMMDevice *)&nx_obj, NULL, &out);
         CHECK(hr == E_POINTER && out == NULL, "MMDevice::Activator NX hr=0x%lx", (unsigned long)hr);
+        out = (void *)(uintptr_t)0xdead;
+        hr = act->lpVtbl->Activate(act, (REFIID)(uintptr_t)0x1000, dev, NULL, &out);
+        CHECK(hr == E_POINTER && out == NULL, "MMDevice::Activator bad REFIID hr=0x%lx", (unsigned long)hr);
         act->lpVtbl->Release(act);
     }
-    /* audioses.dll AudioSesActivator::Activate with NX IMMDevice* -> E_POINTER */
+    /* audioses.dll AudioSesActivator::Activate with NX IMMDevice* & unreadable REFIID -> E_POINTER */
     HMODULE has = LoadLibraryA("audioses.dll");
     if (has) {
         typedef HRESULT (WINAPI *dgco_t)(REFCLSID, REFIID, void **);
@@ -373,6 +376,9 @@ static void test_h16c6_com_nx_and_connect_seh(void)
                 void *out = (void *)(uintptr_t)0xdead;
                 hr = a2->lpVtbl->Activate(a2, &IID_IAudioClient, (IMMDevice *)&nx_obj, NULL, &out);
                 CHECK(hr == E_POINTER && out == NULL, "AudioSesActivator NX hr=0x%lx", (unsigned long)hr);
+                out = (void *)(uintptr_t)0xdead;
+                hr = a2->lpVtbl->Activate(a2, (REFIID)(uintptr_t)0x1000, dev, NULL, &out);
+                CHECK(hr == E_POINTER && out == NULL, "AudioSesActivator bad REFIID hr=0x%lx", (unsigned long)hr);
                 a2->lpVtbl->Release(a2);
             }
             IClassFactory_Release(cf);
@@ -816,6 +822,7 @@ typedef struct {
     IMediaObjectInPlace_ inplace;
     LONG refs;
     volatile LONG throw_on_release;
+    volatile LONG exit_on_release;
     volatile LONG exit_in_process;
     void *protect_page_on_qi;
     HANDLE proc_ev;
@@ -839,6 +846,8 @@ static ULONG STDMETHODCALLTYPE mdmo_release(IMediaObject *This)
 {
     MockDmo *m = (MockDmo *)This;
     LONG r = InterlockedDecrement(&m->refs);
+    if (m->exit_on_release && InterlockedExchange(&m->exit_on_release, 0))
+        ExitThread(0x16CEu);
     if (m->throw_on_release && InterlockedExchange(&m->throw_on_release, 0))
         RaiseException(EXC_H16C_SEH, 0, 0, NULL);
     return (ULONG)r;
@@ -901,10 +910,10 @@ static void test_h16c10_dsound_fx_seh(void)
     dsc8_t dsc8 = (dsc8_t)GetProcAddress(hds, "DirectSoundCreate8");
     NEED(dsc8 != NULL, "DirectSoundCreate8");
 
-    MockDmo d1 = { { &mdmo_vtbl }, { &mdip_vtbl }, 1, 0, 0, NULL, NULL };
-    MockDmo d2 = { { &mdmo_vtbl }, { &mdip_vtbl }, 1, 0, 0, NULL, NULL };
-    MockDmo d3 = { { &mdmo_vtbl }, { &mdip_vtbl }, 1, 0, 1, NULL, CreateEventW(NULL, TRUE, FALSE, NULL) };
-    MockDmo d4 = { { &mdmo_vtbl }, { &mdip_vtbl }, 1, 0, 0, NULL, NULL };
+    MockDmo d1 = { { &mdmo_vtbl }, { &mdip_vtbl }, 1, 0, 0, 0, NULL, NULL };
+    MockDmo d2 = { { &mdmo_vtbl }, { &mdip_vtbl }, 1, 0, 0, 0, NULL, NULL };
+    MockDmo d3 = { { &mdmo_vtbl }, { &mdip_vtbl }, 1, 0, 0, 1, NULL, CreateEventW(NULL, TRUE, FALSE, NULL) };
+    MockDmo d4 = { { &mdmo_vtbl }, { &mdip_vtbl }, 1, 0, 0, 0, NULL, NULL };
     MockDmoCF cf1 = { { &mdcf_vtbl }, &d1 }, cf2 = { { &mdcf_vtbl }, &d2 };
     MockDmoCF cf3 = { { &mdcf_vtbl }, &d3 }, cf4 = { { &mdcf_vtbl }, &d4 };
     DWORD ck1 = 0, ck2 = 0, ck3 = 0, ck4 = 0;
@@ -956,6 +965,21 @@ static void test_h16c10_dsound_fx_seh(void)
     int caught = seh_call(call_setfx_zero, b8, &sn);
     CHECK(caught == 1 && sn.code == EXC_H16C_SEH, "SetFX release SEH caught=%d", caught);
     CHECK(d1.refs == 1 && d2.refs == 1, "SetFX SEH unwind leaked DMO: d1.refs=%ld d2.refs=%ld", (long)d1.refs, (long)d2.refs);
+
+    /* Part 2b (R1 finding #1): ExitThread inside DMO #2 Release() MUST NOT call DMO #1 Release() in at_end=true unwind */
+    hr = IDirectSoundBuffer8_SetFX(b8, 2, eds, res);
+    CHECK(hr == DS_OK && d1.refs > 1 && d2.refs > 1, "SetFX 2 DMOs (ExitThread test) hr=0x%lx", (unsigned long)hr);
+    LONG d1_refs_before_exit = d1.refs;
+    d2.exit_on_release = 1;
+    HANDLE eth = CreateThread(NULL, 0, setfx_wait_thread, b8, 0, NULL);
+    NEED(eth != NULL, "CreateThread SetFX ExitThread");
+    DWORD ew = WaitForSingleObject(eth, 1500);
+    DWORD eec = 0;
+    GetExitCodeThread(eth, &eec);
+    CloseHandle(eth);
+    CHECK(ew == WAIT_OBJECT_0 && eec == 0x16CEu, "SetFX ExitThread exited cleanly w=%lu ec=0x%lx", (unsigned long)ew, (unsigned long)eec);
+    CHECK(d1.refs == d1_refs_before_exit, "at_end=true unwind must NOT call guest COM Release on remaining DMO: before=%ld after=%ld", (long)d1_refs_before_exit, (long)d1.refs);
+    d1.refs = 1; d2.refs = 1;
 
     /* Part 3 (H16C-10a): Device::run_app_fx ExitThread must clear fx_inflight so SetFX never deadlocks */
     DSEFFECTDESC ed3 = { sizeof(DSEFFECTDESC), 0, CLSID_TestDmoH16C_3, 0, 0 };

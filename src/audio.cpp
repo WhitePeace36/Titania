@@ -561,11 +561,13 @@ void endpoint_names(const std::string &desc, std::string *dev_desc, std::string 
 void post_device_event(int kind, const std::string &id, DWORD state, int flow)
 {
     notify_post([kind, id, state, flow]() {
-        std::vector<IMMNotificationClient *> cbs;
+        auto *cbs = new (std::nothrow) std::vector<IMMNotificationClient *>();
+        if (!cbs) return;
+        tt::UnwindUndo cbs_undo(cbs, [](void *p) { delete static_cast<std::vector<IMMNotificationClient *> *>(p); }, true);
         pthread_mutex_lock(&be.lock);
-        cbs = be.dev_cbs;
+        *cbs = be.dev_cbs;
         pthread_mutex_unlock(&be.lock);
-        if (cbs.empty()) return;
+        if (cbs->empty()) { cbs_undo.end(); delete cbs; return; }
         auto still_registered = [](IMMNotificationClient *c) {
             tt::ScopedLock lk(be.lock);
             for (auto *x : be.dev_cbs) if (x == c) return true;
@@ -573,7 +575,7 @@ void post_device_event(int kind, const std::string &id, DWORD state, int flow)
         };
         WCHAR *w = id.empty() ? nullptr : tt_u2w(id.c_str(), -1);
         tt::UnwindUndo w_undo(w, free, true);
-        for (auto *c : cbs) {
+        for (auto *c : *cbs) {
             if (!still_registered(c)) continue;
             switch (kind) {
             case 0: { tt::AppCall app; c->OnDeviceAdded(w); break; }
@@ -590,6 +592,8 @@ void post_device_event(int kind, const std::string &id, DWORD state, int flow)
         }
         w_undo.end();
         free(w);
+        cbs_undo.end();
+        delete cbs;
     });
 }
 void post_volume_event(Device *d, const GUID &ctx);
@@ -5218,8 +5222,8 @@ class MMDevice final : public tt::Com<MMDevice, IMMDevice> {
             if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
             *out = nullptr;
             const GUID *piid = tt_refiid_ptr(iid);
-            if (!piid || !dev || !tt_probe_com_slots(dev, { 3 }, false)) return E_POINTER;
-            GUID g = *piid;
+            GUID g = {};
+            if (!piid || !tt_peek_copy(&g, piid, sizeof(g)) || !dev || !tt_probe_com_slots(dev, { 3 }, false)) return E_POINTER;
             tt::AppCall app;
             return dev->Activate(g, 0x17 /* CLSCTX_ALL */, params, out);
         }

@@ -264,45 +264,52 @@ static WINAPI HRESULT tt_ActivateAudioInterfaceAsync(const WCHAR *path, const GU
     if (!tt_mem_readable(path, sizeof(WCHAR)) || !tt_mem_readable(iid, sizeof(GUID)) ||
         !tt_mem_readable(handler, sizeof(void *)))
         return E_POINTER;
-    std::u16string path_str;
-    while (path_str.size() < 4096) {
+    struct AsyncInit {
+        std::u16string path;
+        BYTE *blob = nullptr;
+        ~AsyncInit() { free(blob); }
+    };
+    auto *init = new (std::nothrow) AsyncInit();
+    if (!init) return E_OUTOFMEMORY;
+    tt::UnwindUndo init_undo(init, [](void *p) { delete static_cast<AsyncInit *>(p); }, true);
+    while (init->path.size() < 4096) {
         WCHAR ch = 0;
-        if (!tt_peek_copy(&ch, path + path_str.size(), sizeof(ch))) return E_POINTER;
+        if (!tt_peek_copy(&ch, path + init->path.size(), sizeof(ch))) { init_undo.end(); delete init; return E_POINTER; }
         if (!ch) break;
-        path_str.push_back((char16_t)ch);
+        init->path.push_back((char16_t)ch);
     }
-    if (path_str.size() == 4096) return E_INVALIDARG;
-    if (!tt_probe_com_slots(handler, { 1, 2, 3 }, false)) return E_POINTER;
+    if (init->path.size() == 4096) { init_undo.end(); delete init; return E_INVALIDARG; }
+    if (!tt_probe_com_slots(handler, { 1, 2, 3 }, false)) { init_undo.end(); delete init; return E_POINTER; }
     GUID iid_copy = {};
-    if (!tt_peek_copy(&iid_copy, iid, sizeof(iid_copy))) return E_POINTER;
+    if (!tt_peek_copy(&iid_copy, iid, sizeof(iid_copy))) { init_undo.end(); delete init; return E_POINTER; }
     PROPVARIANT params_copy = {};
     bool has_params = false;
-    BYTE *blob_copy = nullptr;
     if (params) {
-        if (!tt_peek_copy(&params_copy, params, sizeof(params_copy))) return E_POINTER;
+        if (!tt_peek_copy(&params_copy, params, sizeof(params_copy))) { init_undo.end(); delete init; return E_POINTER; }
         has_params = true;
         if (params_copy.vt == VT_BLOB) {
             BYTE *src = params_copy.blob.pBlobData;
             ULONG cb = params_copy.blob.cbSize;
             params_copy.blob.pBlobData = nullptr;
             if (cb) {
-                if (!src || !tt_mem_readable(src, cb)) return E_POINTER;
-                blob_copy = (BYTE *)malloc(cb);
-                if (!blob_copy) return E_OUTOFMEMORY;
-                if (!tt_peek_copy(blob_copy, src, cb)) { free(blob_copy); return E_POINTER; }
-                params_copy.blob.pBlobData = blob_copy;
+                if (!src || !tt_mem_readable(src, cb)) { init_undo.end(); delete init; return E_POINTER; }
+                init->blob = (BYTE *)malloc(cb);
+                if (!init->blob) { init_undo.end(); delete init; return E_OUTOFMEMORY; }
+                if (!tt_peek_copy(init->blob, src, cb)) { init_undo.end(); delete init; return E_POINTER; }
+                params_copy.blob.pBlobData = init->blob;
             }
         } else if (params_copy.vt != VT_EMPTY && !(params_copy.vt >= VT_I2 && params_copy.vt <= VT_R8) && params_copy.vt != VT_BOOL &&
                    params_copy.vt != VT_ERROR && !(params_copy.vt >= VT_I1 && params_copy.vt <= VT_UINT) && params_copy.vt != VT_HRESULT) {
             params_copy.vt = VT_EMPTY;   /* no pointers into the program's memory are kept (no interface takes one) */
         }
     }
-    tt::UnwindUndo blob_undo(blob_copy, free, true);
     auto hbox = tt::ComBox<IActivateAudioInterfaceCompletionHandler>::retain(handler);
-    if (!hbox) { blob_undo.end(); free(blob_copy); return E_OUTOFMEMORY; }
-    AsyncOp *op = new (std::nothrow) AsyncOp(std::move(path_str), iid_copy, std::move(hbox));
-    if (!op) { blob_undo.end(); free(blob_copy); return E_OUTOFMEMORY; }
-    blob_undo.end();
+    if (!hbox) { init_undo.end(); delete init; return E_OUTOFMEMORY; }
+    AsyncOp *op = new (std::nothrow) AsyncOp(std::move(init->path), iid_copy, std::move(hbox));
+    if (!op) { init_undo.end(); delete init; return E_OUTOFMEMORY; }
+    init->blob = nullptr;   /* ownership transferred to op->params.blob.pBlobData */
+    init_undo.end();
+    delete init;
     if (has_params) {
         op->params = params_copy;
         op->params_p = &op->params;
@@ -363,8 +370,8 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !dev || !tt_probe_com_slots(dev, { 3 }, false)) return E_POINTER;
-        GUID g = *piid;
+        GUID g = {};
+        if (!piid || !tt_peek_copy(&g, piid, sizeof(g)) || !dev || !tt_probe_com_slots(dev, { 3 }, false)) return E_POINTER;
         tt::AppCall app;
         return dev->Activate(g, 0x17 /* CLSCTX_ALL */, params, out);
     }
