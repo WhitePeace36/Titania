@@ -624,6 +624,12 @@ static void test_hhctrl(void)
     if (!p1) return;
     LPCWSTR saved_cap_ptr = p1->pszCaption;
 
+    /* HH_DISPLAY_TOPIC must update hwndHelp in place without reallocating pszCaption */
+    HWND hw = fnHHW(NULL, L"test.chm::/intro.htm>H15O_Win", 0x0000 /* HH_DISPLAY_TOPIC */, 0);
+    CHECK(hw != NULL && IsWindow(hw), "H15O-20: HH_DISPLAY_TOPIC creates live hwnd");
+    CHECK(p1->pszCaption == saved_cap_ptr && p1->hwndHelp == hw,
+          "H15O-20: HH_DISPLAY_TOPIC updates hwndHelp in place without changing pszCaption");
+
     /* Mutate with a long caption that forces std::u16string reallocation */
     WCHAR long_cap[512];
     for (int i = 0; i < 500; i++) long_cap[i] = L'Z';
@@ -633,13 +639,20 @@ static void test_hhctrl(void)
     fnHHW(NULL, L"test.chm>H15O_Win", 0x0004 /* HH_SET_WIN_TYPE */, (DWORD_PTR)&wt2);
 
     /* p1 and saved_cap_ptr must still point to the immutable original snapshot! */
-    CHECK(p1->pszCaption == saved_cap_ptr && wcscmp(p1->pszCaption, L"OriginalCaption") == 0,
+    CHECK(p1->pszCaption == saved_cap_ptr && wcscmp(p1->pszCaption, L"OriginalCaption") == 0 &&
+          p1->hwndHelp == hw,
           "H15O-20: prior HH_GET_WIN_TYPE snapshot must remain immutable across HH_SET_WIN_TYPE");
 
     HH_WINTYPEW_ *p2 = NULL;
     fnHHW(NULL, L"test.chm>H15O_Win", 0x0005 /* HH_GET_WIN_TYPE */, (DWORD_PTR)&p2);
-    CHECK(p2 != NULL && p2 != p1 && p2->pszCaption != NULL && wcscmp(p2->pszCaption, long_cap) == 0,
-          "H15O-20: new HH_GET_WIN_TYPE sees updated caption");
+    CHECK(p2 != NULL && p2 != p1 && p2->pszCaption != NULL && wcscmp(p2->pszCaption, long_cap) == 0 &&
+          p2->hwndHelp == hw,
+          "H15O-20: new HH_GET_WIN_TYPE sees updated caption and live hwndHelp");
+
+    /* HH_CLOSE_ALL clears active view's hwndHelp in place while retired p1 stays untouched */
+    fnHHW(NULL, NULL, 0x0012 /* HH_CLOSE_ALL */, 0);
+    CHECK(!IsWindow(hw) && p2 != NULL && p2->hwndHelp == NULL && p1->hwndHelp == hw,
+          "H15O-20: HH_CLOSE_ALL clears active hwndHelp in place without mutating retired view");
 }
 
 /* ============================================================================

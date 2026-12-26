@@ -110,8 +110,9 @@ struct HhLastError {
 };
 static_assert(sizeof(HhLastError) == (TT_64 ? 16 : 12), "HH_LAST_ERROR");
 
-/* Immutable snapshot handed out to callers of HH_GET_WIN_TYPE so later HH_SET_WIN_TYPE mutations
- * never invalidate string pointers or race with readers. */
+/* Published snapshot handed out by HH_GET_WIN_TYPE: strings and config fields stay immutable
+ * across later HH_SET_WIN_TYPE calls, while hwndHelp/hwndCaller update atomically in place on
+ * the active view until retired. */
 struct WinTypeView {
     std::u16string s_type, s_caption, s_toc, s_index, s_file, s_home;
     std::u16string s_jump1, s_jump2, s_url1, s_url2, s_custom;
@@ -203,7 +204,12 @@ struct HelpWinState {
         wt_w.hwndCaller = caller;
         wt_a.hwndHelp = hwnd;
         wt_a.hwndCaller = caller;
-        invalidate_pub_view();
+        if (pub_view) {
+            __atomic_store_n(&pub_view->wt_w.hwndHelp, hwnd, __ATOMIC_RELEASE);
+            __atomic_store_n(&pub_view->wt_w.hwndCaller, caller, __ATOMIC_RELEASE);
+            __atomic_store_n(&pub_view->wt_a.hwndHelp, hwnd, __ATOMIC_RELEASE);
+            __atomic_store_n(&pub_view->wt_a.hwndCaller, caller, __ATOMIC_RELEASE);
+        }
     }
 
     void sync_views()
