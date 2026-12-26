@@ -39,6 +39,7 @@
 #include "util/fnv1a.h"
 #include "util/guid.h"
 #include "util/unwind_undo.h"
+#include "util/plain_lock.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 #include "util/fd_io.h"
@@ -7751,7 +7752,7 @@ void deliver(const Node &n, bool arrival)
         if (!p) return;
         auto *v = static_cast<std::vector<Notif *> *>(p);
         {
-            tt::ScopedLock l(notif_lock);
+            tt::PlainLock l(notif_lock);
             for (Notif *r : *v) {
                 r->refs--;
                 if (r->dead && !r->refs && !r->busy) {
@@ -7779,7 +7780,7 @@ void deliver(const Node &n, bool arrival)
         tt::UnwindUndo busy_unwind(nullptr, [](void *p) {
             if (!p) return;
             Notif *nr = static_cast<Notif *>(p);
-            tt::ScopedLock l(notif_lock);
+            tt::PlainLock l(notif_lock);
             nr->busy--;
             pthread_cond_broadcast(&notif_cond);
         }, true);

@@ -18,6 +18,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/unwind_undo.h"
+#include "util/plain_lock.h"
 #include "util/mpeg_audio.h"
 #include "util/unwind_lock.h"
 #include <cmath>
@@ -815,7 +816,7 @@ class FuncDrvUse {
         if (!--fd->users && fd->remover) pthread_cond_broadcast(&idle);
     }
 public:
-    __attribute__((always_inline)) explicit FuncDrvUse(HANDLE h) : on_unwind_(nullptr, [](void *p) { if (p) { tt::ScopedLock l(lock); left((FuncDrv *)p); } }, true)
+    __attribute__((always_inline)) explicit FuncDrvUse(HANDLE h) : on_unwind_(nullptr, [](void *p) { if (p) { tt::PlainLock l(lock); left((FuncDrv *)p); } }, true)
     {
         tt::ScopedLock l(lock);
         if (!func_drvs.count((FuncDrv *)h) || (((FuncDrv *)h)->remover && !tt_pin_count(h)) || !tt_pin_add(h)) return;   /* (in a call it waits for: yes) */
@@ -1636,7 +1637,7 @@ static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
     FuncDrv *fd = nullptr;
     tt_undo_left();
     /* from the wait on: the thread may be ended in it (bug: nobody could remove the driver any more) */
-    tt::UnwindUndo on_unwind(nullptr, [](void *p) { if (p) { tt::ScopedLock l(lock); remove_done((FuncDrv *)p); } }, true);
+    tt::UnwindUndo on_unwind(nullptr, [](void *p) { if (p) { tt::PlainLock l(lock); remove_done((FuncDrv *)p); } }, true);
     {
         tt::ScopedLock l(lock);
         if (notifies.count((Notify *)hadid)) {

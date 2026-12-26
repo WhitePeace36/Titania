@@ -9,6 +9,7 @@
 #include "util/com_slots.h"
 #include "util/com_box.h"
 #include "util/unwind_undo.h"
+#include "util/plain_lock.h"
 #include <new>
 #include <unordered_set>
 
@@ -61,7 +62,7 @@ HRESULT get_process_ref(IUnknown **out)
     *out = nullptr;
     tt::UnwindUndo pin_undo(nullptr, [](void *arg) {
         if (!arg) return;
-        tt::ScopedLock l(g_pref_mu);
+        tt::PlainLock l(g_pref_mu);
         tt_pin_drop(&g_process_ref);
         --g_pref_readers;
         if (g_pref_waiters) pthread_cond_broadcast(&g_pref_cv);

@@ -14412,3 +14412,20 @@ src/trayicon.cpp                     ^test_h14_p6a_uigdi_1440\b
 src/xembed.cpp                       ^test_h14_p6a_uigdi_1440\b
 src/atlthunk.cpp                     ^test_h14_p6a_uigdi_1440\b
 tests/test_h14_p6a_uigdi_1440.c      ^test_h14_p6a_uigdi_1440\b
+# test_h14_siba4a_1440: Hunt-14 SIB-H14A-4 Part 1 tt::PlainLock in at_end=true UnwindUndo callbacks
+src/util/plain_lock.h                ^test_h14_siba4a_1440\b
+src/audio.cpp                        ^test_h14_siba4a_1440\b
+src/devenum.cpp                      ^test_h14_siba4a_1440\b
+src/fwpuclnt.cpp                     ^test_h14_siba4a_1440\b
+src/hlink.cpp                        ^test_h14_siba4a_1440\b
+src/mfreader.cpp                     ^test_h14_siba4a_1440\b
+src/mfwriter.cpp                     ^test_h14_siba4a_1440\b
+src/msacm.cpp                        ^test_h14_siba4a_1440\b
+src/msvfw32.cpp                      ^test_h14_siba4a_1440\b
+src/p4_com_classes.cpp               ^test_h14_siba4a_1440\b
+src/shlwapi_misc.cpp                 ^test_h14_siba4a_1440\b
+src/sync.cpp                         ^test_h14_siba4a_1440\b
+src/wgi.cpp                          ^test_h14_siba4a_1440\b
+src/winmm_mci.cpp                    ^test_h14_siba4a_1440\b
+src/wmvcore.cpp                      ^test_h14_siba4a_1440\b
+tests/test_h14_siba4a_1440.c         ^test_h14_siba4a_1440\b

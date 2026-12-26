@@ -27,6 +27,7 @@
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
 #include "util/unwind_undo.h"
+#include "util/plain_lock.h"
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
 #endif
@@ -1884,12 +1885,26 @@ static HicEntry *find_hic_locked(HANDLE h)
     return nullptr;
 }
 
+static void free_hic_entry_locked(HicEntry *e)
+{
+    auto it = std::find(g_hics.begin(), g_hics.end(), e);
+    if (it != g_hics.end()) g_hics.erase(it);
+}
+
 static void free_hic_entry(HicEntry *e)
 {
     {
         tt::ScopedLock l(g_ic_lock);
-        auto it = std::find(g_hics.begin(), g_hics.end(), e);
-        if (it != g_hics.end()) g_hics.erase(it);
+        free_hic_entry_locked(e);
+    }
+    delete e;
+}
+
+static void free_hic_entry_plain(HicEntry *e)
+{
+    {
+        tt::PlainLock l(g_ic_lock);
+        free_hic_entry_locked(e);
     }
     delete e;
 }
@@ -1907,7 +1922,7 @@ static void teardown_hic(HicEntry *e)
     HMODULE mod = e->mod;
     /* at_end=false for FreeLibrary (calls guest DllMain); at_end=true for host g_hics/HicEntry cleanup */
     tt::UnwindUndo undo_mod(mod, free_hic_mod);
-    tt::UnwindUndo undo_entry(e, [](void *p) { free_hic_entry(static_cast<HicEntry *>(p)); }, true);
+    tt::UnwindUndo undo_entry(e, [](void *p) { free_hic_entry_plain(static_cast<HicEntry *>(p)); }, true);
 
     if (e->hdrv) {
         if (e->owns_hdrv) {
@@ -1938,7 +1953,7 @@ static HANDLE open_with_proc(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVER
     e->driver_name = drv_name;
     HANDLE h = nullptr;
     tt::UnwindUndo undo_entry(nullptr, [](void *p) {
-        if (p) free_hic_entry(static_cast<HicEntry *>(p));
+        if (p) free_hic_entry_plain(static_cast<HicEntry *>(p));
     }, true);
     {
         tt::ScopedLock l(g_ic_lock);
@@ -2617,11 +2632,12 @@ static WINAPI LRESULT tt_ICSendMessage(HANDLE hic, UINT msg, DWORD_PTR dw1, DWOR
         auto *he = static_cast<HicEntry *>(p);
         bool fin = false;
         {
-            tt::ScopedLock l(g_ic_lock);
+            tt::PlainLock l(g_ic_lock);
             he->inflight--;
             fin = (he->inflight == 0 && he->closing);
+            if (fin) free_hic_entry_locked(he);
         }
-        if (fin) free_hic_entry(he);
+        if (fin) delete he;
     }, true);
     {
         tt::ScopedLock l(g_ic_lock);

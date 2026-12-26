@@ -25,6 +25,7 @@
 #include "util/guid.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/plain_lock.h"
 #include <pthread.h>
 #include <dlfcn.h>
 #include <deque>
@@ -1005,7 +1006,7 @@ public:
     {
         if (!p) return;
         auto *w = (Writer *)p;
-        pthread_mutex_lock(&w->lock_);
+        tt::PlainLock l(w->lock_);
         if (w->error_ >= 0) w->error_ = E_FAIL;
         if (w->state_ == FINALIZING) {
             w->final_hr_ = E_FAIL;
@@ -1013,7 +1014,6 @@ public:
         }
         w->exited_ = true;
         pthread_cond_broadcast(&w->cond_);
-        pthread_mutex_unlock(&w->lock_);
     }
     static void unwind_worker_ref(void *p)
     {

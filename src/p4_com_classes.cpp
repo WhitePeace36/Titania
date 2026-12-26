@@ -42,6 +42,7 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/unwind_undo.h"
+#include "util/plain_lock.h"
 #include "display.h"
 #include <atomic>
 
@@ -17516,18 +17517,17 @@ class SpVoiceObj final : public ISpVoice_ {
     {
         if (!p) return;
         auto *self = static_cast<SpVoiceObj *>(p);
-        pthread_mutex_lock(&self->mu_);
+        tt::PlainLock l(self->mu_);
         self->joining_ = false;
         if (!self->joining_unwound_.load(std::memory_order_acquire))
             self->drop_life_ref_if_not_last();
         pthread_cond_broadcast(&self->cv_);
-        pthread_mutex_unlock(&self->mu_);
     }
     static void undo_speaking(void *p)
     {
         if (!p) return;
         auto *self = static_cast<SpVoiceObj *>(p);
-        pthread_mutex_lock(&self->mu_);
+        tt::PlainLock l(self->mu_);
         self->running_state_ = 1; /* SPRS_DONE */
         self->speaking_ = false;
         self->speaking_tid_ = 0;
@@ -17535,7 +17535,6 @@ class SpVoiceObj final : public ISpVoice_ {
         if (!self->speaking_unwound_.load(std::memory_order_acquire))
             self->drop_life_ref_if_not_last();
         pthread_cond_broadcast(&self->cv_);
-        pthread_mutex_unlock(&self->mu_);
     }
 
     struct SpeakJob {

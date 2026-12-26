@@ -28,6 +28,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/plain_lock.h"
 #include "util/guest_raise.h"
 #include "winmm_int.h"
 
@@ -1571,12 +1572,12 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 if (!dev) return;
                 bool orphan = false;
                 {
-                    tt::ScopedLock l(dev->lock);
+                    tt::PlainLock l(dev->lock);
                     dev->waiters--;
                     orphan = dev->closed && dev->waiters == 0;
                 }
                 if (orphan) {
-                    tt::ScopedLock ol(orphan_lock);
+                    tt::PlainLock ol(orphan_lock);
                     closed_orphans.push_back(dev);
                 }
             }, /*at_end=*/true);

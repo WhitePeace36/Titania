@@ -14,6 +14,7 @@
 #include "util/guest_probe.h"
 #include "util/read_once.h"
 #include "util/unwind_undo.h"
+#include "util/plain_lock.h"
 #include "com.h"
 #include <new>
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
@@ -2895,7 +2896,7 @@ void dispatch_notifs(std::vector<DispatchedNotif> &notifs)
         tt::UnwindUndo cb_unwind(nullptr, [](void *p) {
             if (!p) return;
             auto *r = static_cast<ActiveSubCb *>(p);
-            { tt::ScopedLock g(engine().lock); sub_cb_done_locked(engine(), r); }
+            { tt::PlainLock g(engine().lock); sub_cb_done_locked(engine(), r); }
             delete r;
         }, true);
         {

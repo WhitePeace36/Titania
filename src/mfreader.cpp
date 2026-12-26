@@ -21,6 +21,7 @@
 #include "util/call_refs.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/plain_lock.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -51,7 +52,7 @@ template <class R> void async_worker(void *p)
     tt::UnwindUndo w_undo((void *)r, [](void *arg) {
         if (!arg) return;
         R *x = (R *)arg;
-        tt::ScopedLock l(x->lock_);
+        tt::PlainLock l(x->lock_);
         x->in_flight_ = false;
         x->worker_ = false;
         x->flushes_ = 0;

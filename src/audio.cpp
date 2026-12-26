@@ -39,6 +39,7 @@
 #include "wasapi_com.h"
 #include "audio_be.h"
 #include "util/unwind_undo.h"
+#include "util/plain_lock.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "mmcss.h"
 #include "com_server.h"
@@ -296,7 +297,7 @@ DWORD WINAPI notify_main(void *)
     tt::UnwindUndo job_unwind(nullptr, [](void *p) {
         if (!p) return;
         {
-            tt::ScopedLock l(nq.lock);
+            tt::PlainLock l(nq.lock);
             nq.busy = false;
             if (nq.drain_waiters) pthread_cond_broadcast(&nq.done_cond);
         }

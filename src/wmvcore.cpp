@@ -34,6 +34,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/plain_lock.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -3788,13 +3789,12 @@ struct AsyncState {
         {
             RpcWorker *w = (RpcWorker *)p;
             if (!w) return;
-            pthread_mutex_lock(&w->mu);
+            tt::PlainLock l(w->mu);
             w->fn = nullptr;
             w->arg = nullptr;
             w->has_work = false;
             w->running = false;
             pthread_cond_broadcast(&w->cv);
-            pthread_mutex_unlock(&w->mu);
         }
         static void entry(void *p)
         {
@@ -4130,12 +4130,11 @@ struct AsyncState {
     {
         AsyncState *s = (AsyncState *)p;
         if (!s) return;
-        pthread_mutex_lock(&s->lock);
+        tt::PlainLock l(s->lock);
         s->thread = s->closing = false;
         LONG cur = __atomic_load_n(&s->refs, __ATOMIC_ACQUIRE);
         while (cur > 1 && !__atomic_compare_exchange_n(&s->refs, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
         pthread_cond_broadcast(&s->cond);
-        pthread_mutex_unlock(&s->lock);
     }
     static void thread_unwind_guest(void *p)
     {
@@ -4459,19 +4458,17 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
     {
         AsyncState *s = (AsyncState *)p;
         if (!s) return;
-        pthread_mutex_lock(&s->lock);
+        tt::PlainLock l(s->lock);
         s->opening = false;
         pthread_cond_broadcast(&s->cond);
-        pthread_mutex_unlock(&s->lock);
     }
     static void open_fail_host(void *p)
     {
         AsyncState *s = (AsyncState *)p;
         if (!s) return;
-        pthread_mutex_lock(&s->lock);
+        tt::PlainLock l(s->lock);
         s->thread = s->closing = s->opening = false;
         pthread_cond_broadcast(&s->cond);
-        pthread_mutex_unlock(&s->lock);
     }
     static void open_unwind_guest(void *p)
     {
@@ -5276,7 +5273,7 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
         {
             Writer *w = (Writer *)p;
             if (!w) return;
-            tt::ScopedLock l(w->core_.lock);
+            tt::PlainLock l(w->core_.lock);
             if (w->sink_readers_) --w->sink_readers_;
         }
         static void sink_retired_drain_undo(void *p)
@@ -5547,7 +5544,7 @@ public:
     {
         Writer *w = (Writer *)p;
         if (!w) return;
-        tt::ScopedLock l(w->core_.lock);
+        tt::PlainLock l(w->core_.lock);
         w->starting_ = false;
     }
     HRESULT WINAPI GetInputCount(DWORD *pc) override

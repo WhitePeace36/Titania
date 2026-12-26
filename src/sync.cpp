@@ -23,6 +23,7 @@
 #include "util/rwlock.h"
 #include "util/sa_copy.h"
 #include "util/unwind_undo.h"
+#include "util/plain_lock.h"
 #include "util/handle_rights.h"
 #include "util/named_object.h"
 #include <stddef.h>
@@ -7428,7 +7429,7 @@ static void fls_free_finish(void *p)
         in_c = ctx->in_c;
     }
     {
-        tt::ScopedLock l(tls_lock);
+        tt::PlainLock l(tls_lock);
         __atomic_store_n(&ch->callbacks[in_c].callback, (void *)NULL, __ATOMIC_RELEASE);
         if (ch->count > 0) ch->count--;
     }

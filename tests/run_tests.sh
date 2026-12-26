@@ -6943,6 +6943,15 @@ run "test_h14_p111f_1440 (Hunt-14 Push 111 freed files: dshow_base H14G-20/24/43
 run "test_h14_sibb_1440 (Hunt-14 sibling scan Class A/B/D: rtworkq handover, non-LAA i386 GuestScratch/unclamped probes, ntdll KeepLastError)" "TEST_H14_SIBB_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_sibb_1440.exe
 run "test_h14_p112f_1440 (Hunt-14 Wave p112-freed: dbghelp, advapi32_ext, setupapi_inf, opencl, amd_adl fixes)" "TEST_H14_P112F_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_p112f_1440.exe
 run "test_h14_p6a_uigdi_1440 (Hunt-14 P6A UI/GDI: H14P6A-3/5/10/11/12/13/14/15/20/23/24)" "TEST_H14_P6A_UIGDI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_p6a_uigdi_1440.exe
+run "test_h14_siba4a_1440 (Hunt-14 SIB-H14A-4 Part 1: tt::PlainLock in at_end=true UnwindUndo callbacks across sync/shlwapi/msacm/msvfw32/hlink/wgi)" "TEST_H14_SIBA4A_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "command rm -rf \"\$D\"" EXIT; python3 -I -c "import os,sys,time; d=sys.argv[1]; p=os.path.join(d,\"event10\"); os.mkfifo(p); t0=time.time(); fd=-1
+while time.time()-t0<15:
+ try: fd=os.open(p,os.O_WRONLY|os.O_NONBLOCK); break
+ except OSError: time.sleep(0.02)
+if fd>=0:
+ os.set_blocking(fd,True); os.write(fd,b\"TITANIA-PAD 1\nname Microsoft X-Box 360 pad\nid 045e 028e\nbus 3\nkey 0x130 0x131 0x133 0x134 0x136 0x137 0x13a 0x13b 0x13c 0x13d 0x13e\nabs 0 -32768 32767\nabs 1 -32768 32767\nabs 3 -32768 32767\nabs 4 -32768 32767\nabs 2 0 255\nabs 5 0 255\nabs 16 -1 1\nabs 17 -1 1\nff\nend\n\")
+ while time.time()-t0<15 and not os.path.exists(os.path.join(d,\"unplug\")): time.sleep(0.02)
+ os.close(fd)
+" "$D" & FP=$!; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D" prlimit --core=1 ../titania test_h14_siba4a_1440.exe; R=$?; touch "$D/unplug" 2>/dev/null; wait $FP 2>/dev/null; exit $R'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

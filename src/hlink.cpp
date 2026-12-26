@@ -11,6 +11,7 @@
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
+#include "util/plain_lock.h"
 #include "util/k32_alloc.h"
 #include "util/guest_probe.h"
 #include "com.h"
@@ -623,6 +624,11 @@ class StdHlink final : public tt::Com<StdHlink, IHlink_hl> {
         if (nav_seq_ == seq) async_nav_ = false;
         pthread_mutex_unlock(&lock_);
     }
+    void clear_async_nav_plain(uint32_t seq)
+    {
+        tt::PlainLock l(lock_);
+        if (nav_seq_ == seq) async_nav_ = false;
+    }
 
     HRESULT resolve_absolute_moniker(ttcom::IMoniker **out)
     {
@@ -1082,7 +1088,7 @@ public:
                 tt::UnwindUndo nav_undo((void *)nullptr, [](void *p) {
                     if (!p) return;
                     auto *s = static_cast<NavSeqState *>(p);
-                    s->hl->clear_async_nav(s->seq);
+                    s->hl->clear_async_nav_plain(s->seq);
                     delete s;
                 }, true);
                 /* claimed here, under lock_, where it is checked (M2: a concurrent or reentrant Navigate passed the
