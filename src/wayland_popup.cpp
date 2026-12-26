@@ -783,6 +783,7 @@ void tt_wl_note_activated(struct tt_wl_window *ww, bool click)
     else if (on) { tt_wl_show(ww, false); tt_wl_show(ww, true); }
 }
 static void state_before_show(struct tt_wl_window *ww);
+static void state_after_commit(struct tt_wl_window *ww);
 static void state_reset_wait(struct tt_wl_window *ww);
 static void state_guard_erase(struct tt_wl_window *ww);
 namespace tt_wl {
@@ -850,6 +851,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
                 ww->shown = true;
                 ww->configured = false;
                 wl_surface_commit(ww->surface);    /* initial commit without buffer -> configure */
+                if (ww->top) state_after_commit(ww);
                 sync_idle_inhibit_locked();
             }
         }
@@ -1254,8 +1256,7 @@ uint32_t tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor)
     do fs_seq++; while (!(fs_seq & 0x0FFFFFFF));
     ww->fs_req = fs_seq; ww->fs_req_ns = mono_ns();
     if (!ww->top || !ww->shown) {
-        g.fs_wait_seq = fs_seq;
-        if (wl.ok) sync_listen(&fs_sync_listener, (void *)(uintptr_t)fs_seq);
+        g.fs_wait_seq = 0;   /* armed in tt_wl_show after initial wl_surface_commit */
     } else if (!fs_send_locked(ww) && !g.fs_wait && ww->configured) {
         g.fs_wait_seq = fs_seq;
         if (wl.ok) sync_listen(&fs_sync_listener, (void *)(uintptr_t)fs_seq);
@@ -1347,8 +1348,7 @@ void tt_wl_set_maximized(struct tt_wl_window *ww, bool m)
     do max_seq++; while (!max_seq);
     ww->max_req = max_seq; ww->max_req_ns = mono_ns();
     if (!ww->top || !ww->shown) {
-        g.max_wait_seq = max_seq;
-        if (wl.ok) sync_listen(&max_sync_listener, (void *)(uintptr_t)max_seq);
+        g.max_wait_seq = 0;   /* armed in tt_wl_show after initial wl_surface_commit */
     } else if (!max_send_locked(ww) && !g.max_wait && ww->configured) {
         g.max_wait_seq = max_seq;
         if (wl.ok) sync_listen(&max_sync_listener, (void *)(uintptr_t)max_seq);
@@ -1363,7 +1363,7 @@ void tt_wl::state_roles_reset(struct tt_wl_window *ww)
     g.fs_sent = ww->fullscreen;
     g.fs_sent_mon = g.fs_want_mon = ww->win ? ww->win->fs_monitor : 0;
     g.fs_wait = g.fs_prev_cfg = false; g.fs_due_ns = g.fs_sync_ns = 0;
-    g.max_sent = ww->maximized;
+    g.max_sent = ww->maximized && !ww->fullscreen;
     g.max_wait = g.max_prev_cfg = false; g.max_due_ns = g.max_sync_ns = 0;
 }
 /* under the lock: right before initial commit on show when ww->top was already created while hidden */
@@ -1379,15 +1379,31 @@ static void state_before_show(struct tt_wl_window *ww)
             } else xdg_toplevel_unset_fullscreen(ww->top);
             g->fs_sent = ww->fullscreen; g->fs_sent_mon = g->fs_want_mon;
         }
-        if (ww->maximized != g->max_sent) {
-            if (ww->maximized) { size_limits(ww); xdg_toplevel_set_maximized(ww->top); }
+        bool want_max = ww->maximized && !ww->fullscreen;
+        if (want_max != g->max_sent) {
+            if (want_max) { size_limits(ww); xdg_toplevel_set_maximized(ww->top); }
             else xdg_toplevel_unset_maximized(ww->top);
-            g->max_sent = ww->maximized;
+            g->max_sent = want_max;
         }
     }
     if (ww->win && ww->win->minimized && wl.ok) {
         wl_state_guard &mg = state_guard(ww);
         mg.min_wait = true; mg.min_req = 0; mg.min_req_ns = mono_ns();
+    }
+}
+static void state_after_commit(struct tt_wl_window *ww)
+{
+    wl_state_guard *g = wl.ok ? state_guard_find(ww) : NULL;
+    if (!g) return;
+    if (ww->fs_req && (int32_t)(g->fs_done - ww->fs_req) < 0) {
+        ww->fs_req_ns = mono_ns();
+        g->fs_wait_seq = ww->fs_req;
+        sync_listen(&fs_sync_listener, (void *)(uintptr_t)ww->fs_req);
+    }
+    if (ww->max_req && (int32_t)(g->max_done - ww->max_req) < 0) {
+        ww->max_req_ns = mono_ns();
+        g->max_wait_seq = ww->max_req;
+        sync_listen(&max_sync_listener, (void *)(uintptr_t)ww->max_req);
     }
 }
 /* under the lock: called from xdg_configure after ack+commit and ww->configured = true */

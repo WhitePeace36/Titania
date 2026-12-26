@@ -2547,7 +2547,7 @@ void tt_wl::create_roles(struct tt_wl_window *ww)
         tt_monitor *m = tt_wl_monitor(ww->win ? ww->win->fs_monitor : 0);
         xdg_toplevel_set_fullscreen(ww->top, m ? ((wl_output*)m->output) : NULL);
     }
-    if (ww->maximized) xdg_toplevel_set_maximized(ww->top);   /* also under fullscreen: back to it after */
+    if (ww->maximized && !ww->fullscreen) xdg_toplevel_set_maximized(ww->top);
     state_roles_reset(ww);
     ww->icon_on_top = false;   /* a new toplevel: the icon goes on it again */
     apply_icon(ww);

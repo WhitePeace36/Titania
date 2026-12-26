@@ -828,8 +828,6 @@ void tt_user32::handle_internal(MSG *m)
          * compositor answered, possibly the fullscreen mode's (bug: the restored window became 640x480 again) */
         if (confirms && !fs && !mx) {
             w->cfg_maximized = false;
-            w->maximized = false;
-            w->style &= ~WS_MAXIMIZE;
             return;
         }
     }
@@ -838,10 +836,12 @@ void tt_user32::handle_internal(MSG *m)
         w->has_normal_rect = true;
     }
     w->cfg_maximized = mx;
-    w->maximized = mx;
-    if (mx && !w->minimized) w->style |= WS_MAXIMIZE;
-    else if (!mx) w->style &= ~WS_MAXIMIZE;
-    bool max_changed = (mx != was_cfg_max) || (mx != was_max);
+    if (!fs) {
+        w->maximized = mx;
+        if (mx && !w->minimized) w->style |= WS_MAXIMIZE;
+        else if (!mx) w->style &= ~WS_MAXIMIZE;
+    }
+    bool max_changed = !fs && ((mx != was_cfg_max) || (mx != was_max));
     /* Leaving maximized into floating without a compositor-dictated size (0x0 floating configure or
      * non-resizable window): restore the saved floating rect and sync the backend's app_size back to it. */
     if (!fs && !mx && was_cfg_max && !sized && w->has_normal_rect) {

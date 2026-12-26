@@ -604,6 +604,7 @@ SIZE parent_client_size(const tt_window *w);
 void sorted_children(HWND parent, std::vector<HWND> &out, bool msg_only = false);
 RECT surface_of(tt_window *w);
 void surface_origin(tt_window *w, LONG *x, LONG *y);
+bool rect_covers_monitor(const tt_window *w, const RECT *r, int *mon = nullptr);
 bool sync_backend(tt_window *w);
 void sync_toplevel(tt_window *w);
 BOOL show_window(HWND h, int cmd, bool from_swp, bool *size_needed_out, bool from_api = false);

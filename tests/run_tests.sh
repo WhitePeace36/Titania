@@ -2169,6 +2169,87 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null && want wayland
         run "wlhints requests on Weston (WAYLAND_DEBUG checked by tests/wlproto.py: reshown toplevels keep title, app id, maximized, fullscreen; xdg parents of owned windows, dialogs, no cycles)" "WLPROTO OK" \
             sh -c "WAYLAND_DISPLAY=titania-weston-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe proto 2>&1 | python3 -I ../../tests/wlproto.py"
         run "test_h14b_u32win_1440 wayland on Weston (H14B-1 fullscreen minimize+restore, H14B-20 destroy_window warp lock pm_cache)" "TEST_H14B_U32WIN_1440 WAYLAND OK" env WAYLAND_DISPLAY=titania-weston-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14b_u32win_1440.exe wayland
+        run "test_hades_fs_1440 wayland on Weston (Hades Bug #1 + SIB-HADES-FS-1..5: borderless WS_POPUP + SW_MAXIMIZE fullscreen wire & IsZoomed parity, FS<->windowed toggle, FS+Max->captioned Max, commit-before-sync)" "HADES WIRE OK" \
+            env WAYLAND_DISPLAY=titania-weston-$$ PIPEWIRE_REMOTE=titania-no-such-server sh -c 'out=$(WAYLAND_DEBUG=1 TITANIA_STRICT=1 prlimit --core=1 ../titania test_hades_fs_1440.exe wayland 2>&1); rc=$?; printf "%s\n" "$out" | awk '\''
+                function bad(s) { fails++; print "FAIL " s }
+                { sub(/\r$/, "") }
+                /-> xdg_wm_base[@#][0-9]+\.get_xdg_surface\(/ {
+                    x = $0; sub(/.*new id xdg_surface[@#]/, "", x); sub(/,.*/, "", x)
+                    s = $0; sub(/.*wl_surface[@#]/, "", s); sub(/\).*/, "", s)
+                    xdg2surf[x] = s; next
+                }
+                /-> xdg_surface[@#][0-9]+\.get_toplevel\(/ {
+                    x = $0; sub(/.*xdg_surface[@#]/, "", x); sub(/\.get_toplevel.*/, "", x)
+                    t = $0; sub(/.*new id xdg_toplevel[@#]/, "", t); sub(/\).*/, "", t)
+                    top_fs[t] = 0; top_max[t] = 0; top_fs_reqs[t] = 0; top_max_reqs[t] = 0
+                    top_committed[t] = 0; top_sbc[t] = 0
+                    if (x in xdg2surf) surf2top[xdg2surf[x]] = t
+                    next
+                }
+                /-> xdg_toplevel[@#][0-9]+\.set_title\(/ {
+                    t = $0; sub(/.*xdg_toplevel[@#]/, "", t); sub(/\.set_title.*/, "", t)
+                    ti = $0; sub(/.*\.set_title\("/, "", ti); sub(/"\).*/, "", ti)
+                    title2top[ti] = t; top2title[t] = ti
+                    if (ti == sync_watch && sync_seen_before_commit) top_sbc[t] = 1
+                    next
+                }
+                /-> xdg_toplevel[@#][0-9]+\.set_fullscreen\(/ {
+                    t = $0; sub(/.*xdg_toplevel[@#]/, "", t); sub(/\.set_fullscreen.*/, "", t)
+                    top_fs[t] = 1; top_fs_reqs[t]++; next
+                }
+                /-> xdg_toplevel[@#][0-9]+\.unset_fullscreen\(/ {
+                    t = $0; sub(/.*xdg_toplevel[@#]/, "", t); sub(/\.unset_fullscreen.*/, "", t)
+                    top_fs[t] = 0; top_fs_reqs[t]++; next
+                }
+                /-> xdg_toplevel[@#][0-9]+\.set_maximized\(/ {
+                    t = $0; sub(/.*xdg_toplevel[@#]/, "", t); sub(/\.set_maximized.*/, "", t)
+                    top_max[t] = 1; top_max_reqs[t]++; next
+                }
+                /-> xdg_toplevel[@#][0-9]+\.unset_maximized\(/ {
+                    t = $0; sub(/.*xdg_toplevel[@#]/, "", t); sub(/\.unset_maximized.*/, "", t)
+                    top_max[t] = 0; top_max_reqs[t]++; next
+                }
+                /-> wl_display[@#][0-9]+\.sync\(/ {
+                    if (sync_watch != "") {
+                        wt = title2top[sync_watch]
+                        if (wt == "" || !top_committed[wt]) sync_seen_before_commit = 1
+                        if (wt != "" && !top_committed[wt]) top_sbc[wt] = 1
+                    }
+                    next
+                }
+                /-> wl_surface[@#][0-9]+\.commit\(/ {
+                    s = $0; sub(/.*wl_surface[@#]/, "", s); sub(/\.commit.*/, "", s)
+                    if (s in surf2top) {
+                        t = surf2top[s]
+                        top_committed[t] = 1
+                        if (top2title[t] == sync_watch) sync_watch = ""
+                    }
+                    next
+                }
+                /^HADES SYNC_WATCH / { sync_watch = $3; sync_seen_before_commit = 0; next }
+                /^HADES CHECK / {
+                    checks++
+                    ti = $3
+                    if (!(ti in title2top)) { bad("no toplevel titled " ti); next }
+                    t = title2top[ti]
+                    for (i = 4; i <= NF; i++) {
+                        split($i, kv, "=")
+                        k = kv[1]; v = kv[2] + 0
+                        if (k == "fs" && top_fs[t] != v) bad(ti " fs=" top_fs[t] " want " v)
+                        else if (k == "max" && top_max[t] != v) bad(ti " max=" top_max[t] " want " v)
+                        else if (k == "fs_reqs" && top_fs_reqs[t] != v) bad(ti " fs_reqs=" top_fs_reqs[t] " want " v)
+                        else if (k == "max_reqs" && top_max_reqs[t] != v) bad(ti " max_reqs=" top_max_reqs[t] " want " v)
+                        else if (k == "sync_before_commit" && top_sbc[t] != v) bad(ti " sync_before_commit=" top_sbc[t] " want " v)
+                    }
+                    next
+                }
+                /^FAIL/ { fails++; print; next }
+                /^TEST_HADES_FS_1440 WAYLAND OK/ { ok = 1; next }
+                END {
+                    if (ok && !fails && checks == 13) print "HADES WIRE OK (" checks " checks)"
+                    else { printf "HADES WIRE FAIL: ok=%d fails=%d checks=%d\n", ok, fails, checks; exit 1 }
+                }
+            '\'' || exit 1; exit $rc'
         kill $WPID 2>/dev/null; wait $WPID 2>/dev/null
     else cannot_run "Wayland tests on Weston" "weston failed to start"; fi
 fi
@@ -7104,6 +7185,7 @@ while time.time() < end and not os.path.exists(f\"{d}/done\"):
    for p in pads:
     if s is p[0]: c, _ = s.accept(); c.sendall(p[1] + p[2]); p[3].append(c)
 " "$D" "'$PAD32'" >/dev/null 2>&1 & FP=$!; i=0; until [ -f "$D/ready" ] || [ $i -ge 200 ]; do sleep 0.02; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D/in" TITANIA_HID_ROOT="$D/hid" prlimit --core=1 ../titania test_h16d_inp_1440.exe "$D" && env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D/in" TITANIA_TICK_START_MS=4294966946 prlimit --core=1 ../titania test_h16d_inp_1440.exe --wrap pause0 && env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D/in" TITANIA_TICK_START_MS=4294966946 prlimit --core=1 ../titania test_h16d_inp_1440.exe --wrap start0; R=$?; touch "$D/done" 2>/dev/null; kill $FP 2>/dev/null; wait $FP 2>/dev/null; exit $R'
+run "test_hades_fs_1440 (Hades Bug #1 + SIB-HADES-FS-1..4 headless: borderless WS_POPUP + SW_MAXIMIZE IsZoomed, SetWindowLong WS_MAXIMIZE sync, FS<->windowed toggle, captioned maximize)" "TEST_HADES_FS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_hades_fs_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

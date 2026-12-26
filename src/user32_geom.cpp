@@ -3109,6 +3109,10 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         bool old_custom = __atomic_load_n(&w->custom_frame, __ATOMIC_ACQUIRE);
         bool prev_vis = w->visible && !w->no_redraw;
         w->style = ss.styleNew; w->enabled = !(w->style & WS_DISABLED);
+        if (!w->minimized && (changed & WS_MAXIMIZE)) {
+            w->maximized = (w->style & WS_MAXIMIZE) != 0;
+            if (!w->maximized && w->wl && !w->wl_parked) tt_wl_set_maximized(w->wl, false);
+        }
         constexpr DWORD k_nc_style_bits = WS_BORDER | WS_DLGFRAME | WS_THICKFRAME | WS_HSCROLL | WS_VSCROLL | 0x00080000u /* WS_SYSMENU */;
         if (!tt_window_is_unredirected_layered(w) &&
             ((changed & k_nc_style_bits) || (!tt_is_child(w) && (changed & 0x00030000u /* WS_MINIMIZEBOX | WS_MAXIMIZEBOX */))))

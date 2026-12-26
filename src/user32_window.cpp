@@ -1070,10 +1070,10 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     }
     else if (w->wl && w->visible && !w->wl_parked) {
         /* Shown during WM_CREATE before w->wl existed: sync fullscreen/maximized state and map once. */
-        if (w->maximized) tt_wl_set_maximized(w->wl, true);
-        if (w->minimized) tt_wl_set_minimized(w->wl);
         bool sized = sync_backend(w);
         if (!w->destroyed && w->wl && w->visible && !w->wl_parked) {
+            if (w->maximized && !w->fullscreen && !w->minimized) tt_wl_set_maximized(w->wl, true);
+            if (w->minimized) tt_wl_set_minimized(w->wl);
             tt_wlhints_before_show(w);
             tt_wl_show(w->wl, true);
         }
@@ -2275,17 +2275,23 @@ static void apply_create_minmax(tt_window *w, int cmd)
     w->minimized = to_min;
     tt_vk_window_minimized();
     w->maximized = !to_min;
+    bool defer_max = false;
     if (to_min) {
         w->style = (w->style | WS_MINIMIZE) & ~WS_MAXIMIZE;
         tt_wl_set_minimized(w->wl);
         for (tt_window *c : visible_children(w))
             redraw_locked(c, nullptr, RDW_VALIDATE_ | RDW_NOFRAME_ | RDW_NOERASE_ | RDW_ALLCHILDREN_);
+    } else {
+        w->style = (w->style | WS_MAXIMIZE) & ~WS_MINIMIZE;
+        if (rect_covers_monitor(w, &target)) defer_max = true;
+        else tt_wl_set_maximized(w->wl, true);
     }
-    else { w->style = (w->style | WS_MAXIMIZE) & ~WS_MINIMIZE; tt_wl_set_maximized(w->wl, true); }
     placement_on_show(w, false, false, cmd);
     UINT sf = 0x8000u /* SWP_STATECHANGED */ | SWP_FRAMECHANGED | SWP_NOACTIVATE | (to_min ? 0x0100u /* SWP_NOCOPYBITS */ : 0u);
     if (to_min && tt_is_child(w)) sf |= SWP_NOZORDER;
     set_window_pos_internal(h, (HWND)0 /* HWND_TOP */, target.left, target.top, target.right - target.left, target.bottom - target.top, sf, false, false);
+    if (defer_max && tt_window_get(h) && !w->destroyed && w->maximized && !w->minimized && !w->fullscreen && !rect_covers_monitor(w, &w->rect))
+        tt_wl_set_maximized(w->wl, true);
 }
 static DWORD g_startup_flags = 0;
 static WORD g_startup_show = 0;
@@ -2543,6 +2549,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     w->minimized = new_min;
     if (new_min != was_min) tt_vk_window_minimized();
     w->maximized = new_max;
+    bool defer_max = false;
     if (new_min) {
         w->style = (w->style | WS_MINIMIZE) & ~WS_MAXIMIZE;
         tt_wl_set_minimized(w->wl);
@@ -2552,7 +2559,8 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         }
     } else if (new_max) {
         w->style = (w->style | WS_MAXIMIZE) & ~WS_MINIMIZE;
-        tt_wl_set_maximized(w->wl, true);
+        if (rect_covers_monitor(w, &target)) defer_max = true;
+        else tt_wl_set_maximized(w->wl, true);
     } else {
         w->style &= ~(WS_MINIMIZE | WS_MAXIMIZE);
         if (was_max) tt_wl_set_maximized(w->wl, false);
@@ -2586,6 +2594,8 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
 
     set_window_pos_internal(h, (HWND)0 /* HWND_TOP */, target.left, target.top, target.right - target.left, target.bottom - target.top, sf, false, false);
     if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
+    if (defer_max && w->maximized && !w->minimized && !w->fullscreen && !rect_covers_monitor(w, &w->rect))
+        tt_wl_set_maximized(w->wl, true);
 
     if (w->minimized != was_min)
         window_event(w->minimized ? EVENT_SYSTEM_MINIMIZESTART_ : EVENT_SYSTEM_MINIMIZEEND_, w);

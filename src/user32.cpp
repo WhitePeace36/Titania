@@ -1665,14 +1665,18 @@ void tt_user32::update_client(tt_window *w, bool ask, bool use_params,
 
 /* A borderless window covering a whole monitor is treated as fullscreen (what Windows' DWM
  * calls fullscreen optimizations; DXVK/VKD3D's exclusive fullscreen ends up here too). */
+bool tt_user32::rect_covers_monitor(const tt_window *w, const RECT *r, int *mon)
+{
+    if (tt_is_child(w) || w->minimized) return false;
+    if ((w->style & WS_CAPTION) == WS_CAPTION || (w->style & WS_THICKFRAME)) return false;
+    int i = monitor_from_rect(r);
+    RECT m = monitor_rect(i);
+    if (mon) *mon = i;
+    return r->left <= m.left && r->top <= m.top && r->right >= m.right && r->bottom >= m.bottom;
+}
 static bool covers_monitor(tt_window *w, int *mon)
 {
-    if (tt_is_child(w) || w->maximized) return false;
-    if ((w->style & WS_CAPTION) == WS_CAPTION || (w->style & WS_THICKFRAME)) return false;
-    int i = monitor_from_rect(&w->rect);
-    RECT m = monitor_rect(i);
-    *mon = i;
-    return w->rect.left <= m.left && w->rect.top <= m.top && w->rect.right >= m.right && w->rect.bottom >= m.bottom;
+    return tt_user32::rect_covers_monitor(w, &w->rect, mon);
 }
 
 bool tt_user32::sync_backend(tt_window *w)
@@ -1684,6 +1688,7 @@ bool tt_user32::sync_backend(tt_window *w)
     bool fs = covers_monitor(w, &mon);
     bool client_changed = false;
     if (fs != w->fullscreen || (fs && mon != w->fs_monitor)) {
+        bool fs_changed = (fs != w->fullscreen);
         RECT old_client = w->client;
         w->fullscreen = fs; w->fs_monitor = mon;
         if (w->style & (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME)) {
@@ -1695,6 +1700,14 @@ bool tt_user32::sync_backend(tt_window *w)
         }
         w->fs_pending = true;
         w->fs_req = tt_wl_set_fullscreen(w->wl, fs, mon);
+        if (fs_changed) {
+            if (fs) {
+                if (w->maximized || w->cfg_maximized) tt_wl_set_maximized(w->wl, false);
+            } else if (w->maximized && !w->minimized &&
+                       ((w->style & WS_CAPTION) == WS_CAPTION || (w->style & WS_THICKFRAME))) {
+                tt_wl_set_maximized(w->wl, true);
+            }
+        }
     }
     /* minimized, its empty client area looks like a frame of the program's own: title bar and size stay as they are
      * (bug: minimize, restore, minimize took KWin's title bar away, back and away again, which ended KWin 6.8.4) */

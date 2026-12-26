@@ -2434,9 +2434,18 @@ void tt_user32::sync_toplevel(tt_window *w)
         __atomic_store_n(&w->wl, new_wl, __ATOMIC_RELEASE);
         if (new_wl) {
             tt_layered_compose(w);
-            if (w->maximized) tt_wl_set_maximized(new_wl, true);
-            if (w->minimized) tt_wl_set_minimized(new_wl);
-            if (w->visible) { sync_backend(w); tt_wlhints_before_show(w); tt_wl_show(new_wl, true); }
+            if (w->visible) {
+                sync_backend(w);
+                if (!w->destroyed && w->wl == new_wl && w->visible && !w->wl_parked) {
+                    if (w->maximized && !w->fullscreen && !w->minimized) tt_wl_set_maximized(new_wl, true);
+                    if (w->minimized) tt_wl_set_minimized(new_wl);
+                    tt_wlhints_before_show(w);
+                    tt_wl_show(new_wl, true);
+                }
+            } else {
+                if (w->maximized && !w->minimized && !rect_covers_monitor(w, &w->rect)) tt_wl_set_maximized(new_wl, true);
+                if (w->minimized) tt_wl_set_minimized(new_wl);
+            }
         }
     }
 }
