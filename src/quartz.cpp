@@ -22,6 +22,7 @@
 #include "com_server.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/locked_copy.h"
@@ -2000,8 +2001,8 @@ public:
         if (!tt_probe_com_iface(flt)) return E_FAIL;
         hr = AddFilter(flt, name);
         if (hr < 0) return hr;
+        if (!tt_poke(f, flt)) { RemoveFilter(flt); return E_POINTER; }
         refs.give(flt);
-        *f = flt;
         return S_OK;
     }
 
@@ -3603,12 +3604,15 @@ HRESULT VideoWindow::put_FullScreenMode(LONG v)
         typedef BOOL (WINAPI *gmi_t)(HANDLE, MIW *);
         auto fn_mfw = (mfw_t)tt_builtin_lookup("user32", "MonitorFromWindow");
         auto fn_gmi = (gmi_t)tt_builtin_lookup("user32", "GetMonitorInfoW");
-        MIW mi{};
-        mi.cbSize = sizeof(mi);
-        if (fn_mfw && fn_gmi && fn_gmi(fn_mfw(hwnd, 2 /* MONITOR_DEFAULTTONEAREST */), &mi)) {
-            mx = mi.rcMonitor.left; my = mi.rcMonitor.top;
-            mw = mi.rcMonitor.right - mi.rcMonitor.left; mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
-            return;
+        tt::GuestScratch<MIW> mi;
+        if (mi.get()) {
+            memset(mi.get(), 0, sizeof(MIW));
+            mi.get()->cbSize = sizeof(MIW);
+            if (fn_mfw && fn_gmi && fn_gmi(fn_mfw(hwnd, 2 /* MONITOR_DEFAULTTONEAREST */), mi.get())) {
+                mx = mi.get()->rcMonitor.left; my = mi.get()->rcMonitor.top;
+                mw = mi.get()->rcMonitor.right - mi.get()->rcMonitor.left; mh = mi.get()->rcMonitor.bottom - mi.get()->rcMonitor.top;
+                return;
+            }
         }
         mx = 0; my = 0;
         mw = w32.GetSystemMetrics ? w32.GetSystemMetrics(0) : 1024;
@@ -3793,8 +3797,10 @@ public:
         if (hr < 0) return hr;
         tt::com_release_safe(fi.pGraph);
         fi.achName[127] = 0;
-        *out = tt_SysAllocString(fi.achName);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        BSTR b = tt_SysAllocString(fi.achName);
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt_poke(out, b)) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI get_VendorInfo(BSTR *out) override
     {
@@ -3805,16 +3811,26 @@ public:
         HRESULT hr = E_FAIL;
         { tt::AppCall ac; hr = f_->QueryVendorInfo(&v); }
         if (hr < 0) return hr;
-        *out = v ? tt_SysAllocString(v) : tt_SysAllocString(DSW(""));
-        if (v) tt_CoTaskMemFree(v);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        BSTR b = nullptr;
+        if (v) {
+            size_t len = 0;
+            bool ok = tt_safe_cwcsnlen(v, 65536, &len);
+            if (ok) b = tt_SysAllocStringLen(v, (UINT)len);
+            tt_CoTaskMemFree(v);
+            if (!ok) return E_POINTER;
+        } else {
+            b = tt_SysAllocString(DSW(""));
+        }
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt_poke(out, b)) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI get_Filter(tt::IUnknown **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (!f_ || !tt::com_addref_safe(f_)) return E_FAIL;
-        *out = f_;
+        if (!tt_poke(out, static_cast<tt::IUnknown *>(f_))) { tt::com_release_safe(f_); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_Pins(IDispatch **out) override
@@ -3831,8 +3847,8 @@ public:
         if (f_) { tt::AppCall ac; hr = f_->QueryInterface(IID_IFileSourceFilter, (void **)&fs); }
         bool is_src = (hr >= 0 && fs != nullptr);
         if (is_src) tt::com_release_safe(fs);
-        *out = is_src ? -1 : 0;
-        return S_OK;
+        LONG val = is_src ? -1 : 0;
+        return tt_poke(out, val) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_Filename(BSTR *out) override
     {
@@ -3843,13 +3859,25 @@ public:
         HRESULT hr = E_NOINTERFACE;
         { tt::AppCall ac; hr = f_->QueryInterface(IID_IFileSourceFilter, (void **)&fs); }
         if (hr < 0 || !fs || !tt_probe_com_iface(fs, 5, true)) { if (hr >= 0 && fs) tt::com_release_safe(fs); return E_NOINTERFACE; }
+        tt::CallRefs refs;
+        refs.hold(fs, release_com_safe_undo);
         WCHAR *fn = nullptr;
         { tt::AppCall ac; hr = fs->GetCurFile(&fn, nullptr); }
-        tt::com_release_safe(fs);
+        refs.undo(fs);
         if (hr < 0) return hr;
-        *out = fn ? tt_SysAllocString(fn) : tt_SysAllocString(DSW(""));
-        if (fn) tt_CoTaskMemFree(fn);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        BSTR b = nullptr;
+        if (fn) {
+            size_t len = 0;
+            bool ok = tt_safe_cwcsnlen(fn, 65536, &len);
+            if (ok) b = tt_SysAllocStringLen(fn, (UINT)len);
+            tt_CoTaskMemFree(fn);
+            if (!ok) return E_POINTER;
+        } else {
+            b = tt_SysAllocString(DSW(""));
+        }
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt_poke(out, b)) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI put_Filename(BSTR file) override
     {
@@ -3859,8 +3887,9 @@ public:
         HRESULT hr = E_NOINTERFACE;
         { tt::AppCall ac; hr = f_->QueryInterface(IID_IFileSourceFilter, (void **)&fs); }
         if (hr < 0 || !fs || !tt_probe_com_iface(fs, 5, true)) { if (hr >= 0 && fs) tt::com_release_safe(fs); return E_NOINTERFACE; }
+        tt::CallRefs refs;
+        refs.hold(fs, release_com_safe_undo);
         { tt::AppCall ac; hr = fs->Load(file, nullptr); }
-        tt::com_release_safe(fs);
         return hr;
     }
 };

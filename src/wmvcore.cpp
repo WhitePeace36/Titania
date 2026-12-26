@@ -863,10 +863,13 @@ public:
     {
         if (!len || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
         if (!s_) return E_UNEXPECTED_;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         STATSTG_ st{};
         HRESULT shr;
         { tt::AppCall app; shr = s_->Stat(&st, 1 /* STATFLAG_NONAME */); }
-        if (shr >= 0) { *len = st.cbSize; return S_OK; }
+        if (shr >= 0) return tt_poke_copy(len, &st.cbSize, sizeof(*len)) ? S_OK : E_POINTER;
         uint64_t pos, end;
         HRESULT h1, h2;
         { tt::AppCall app; h1 = s_->Seek(0, 1, &pos); }
@@ -874,23 +877,28 @@ public:
         { tt::AppCall app; h2 = s_->Seek(0, 2, &end); }
         if (h2 < 0) return E_FAIL;
         { tt::AppCall app; s_->Seek((int64_t)pos, 0, nullptr); }
-        *len = end;
-        return S_OK;
+        return tt_poke_copy(len, &end, sizeof(*len)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetLength(QWORD len) override { if (!s_) return E_UNEXPECTED_; tt::AppCall app; return s_->SetSize(len); }
     HRESULT WINAPI GetCurrentPosition(QWORD *pos) override
     {
         if (!pos || !tt_mem_writable(pos, sizeof(*pos))) return E_POINTER;
         if (!s_) return E_UNEXPECTED_;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         uint64_t p = 0;
         HRESULT hr;
         { tt::AppCall app; hr = s_->Seek(0, 1, &p); }
-        *pos = p;
+        if (!tt_poke_copy(pos, &p, sizeof(*pos))) return E_POINTER;
         return hr;
     }
     HRESULT WINAPI SetCurrentPosition(QWORD pos) override
     {
         if (!s_) return E_UNEXPECTED_;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         HRESULT hr;
         { tt::AppCall app; hr = s_->Seek((int64_t)pos, 0, nullptr); }
         if (hr >= 0) pos_ = pos;
@@ -899,16 +907,22 @@ public:
     HRESULT WINAPI IsEndOfStream(BOOL *eos) override
     {
         if (!eos || !tt_mem_writable(eos, sizeof(*eos))) return E_POINTER;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         QWORD p = 0, l = 0;
         GetCurrentPosition(&p); GetLength(&l);
-        *eos = p >= l;
-        return S_OK;
+        BOOL val = p >= l;
+        return tt_poke(eos, val) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI Read(BYTE *buf, ULONG n, ULONG *got) override
     {
         if (got && !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
         if (n && (!buf || !tt_mem_writable(buf, n))) return E_POINTER;
         if (!s_) return E_UNEXPECTED_;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         ULONG g = 0;
         HRESULT hr;
         { tt::AppCall app; hr = s_->Read(buf, n, &g); }
@@ -919,7 +933,7 @@ public:
             memcpy(head.data() + pos_, buf, end - (size_t)pos_);
         }
         if (hr >= 0) pos_ += g;
-        if (got) *got = g;
+        if (got && !tt_poke(got, g)) return E_POINTER;
         return hr < 0 ? hr : S_OK;
     }
     HRESULT WINAPI BeginRead(BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
@@ -957,8 +971,9 @@ public:
             { tt::AppCall app; qhr = obj->QueryInterface(IoDone::IID_IoDone, &p); }
             if (qhr >= 0 && p && tt_probe_com_iface(p, 3, true)) {
                 refs.hold(p, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
-                *got = static_cast<IoDone *>(p)->bytes;
+                ULONG bytes = static_cast<IoDone *>(p)->bytes;
                 refs.undo(p);
+                if (!tt_poke(got, bytes)) return E_POINTER;
             }
             refs.undo(obj);
         }
@@ -970,12 +985,15 @@ public:
         if (written && !tt_mem_writable(written, sizeof(*written))) return E_POINTER;
         if (n && (!buf || !tt_mem_readable(buf, n))) return E_POINTER;
         if (!s_) return E_UNEXPECTED_;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         ULONG w = 0;
         HRESULT hr;
         { tt::AppCall app; hr = s_->Write(buf, n, &w); }
         if (w > n) w = n;
         if (hr >= 0) pos_ += w;
-        if (written) *written = w;
+        if (written && !tt_poke(written, w)) return E_POINTER;
         return hr < 0 ? hr : S_OK;
     }
     HRESULT WINAPI BeginWrite(const BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
@@ -1005,11 +1023,14 @@ public:
     {
         if (pos && !tt_mem_writable(pos, sizeof(*pos))) return E_POINTER;
         if (!s_) return E_UNEXPECTED_;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         uint64_t p = 0;
         HRESULT hr;
         { tt::AppCall app; hr = s_->Seek(off, origin ? 1 : 0, &p); }
         if (hr >= 0) pos_ = p;
-        if (pos) *pos = p;
+        if (pos && !tt_poke_copy(pos, &p, sizeof(*pos))) return E_POINTER;
         return hr;
     }
     HRESULT WINAPI Flush() override { return S_OK; }
@@ -2041,8 +2062,9 @@ public:
             box->pin();
         }
         refs.hold(box, [](void *x) { static_cast<tt::ComBoxNode<IWMStreamConfig_> *>(x)->unpin(); });
-        if (tt::com_addref_safe(box->ptr)) *config = box->ptr;
-        return *config ? S_OK : E_FAIL;
+        if (!tt::com_addref_safe(box->ptr)) return E_FAIL;
+        if (!tt_poke(config, box->ptr)) { tt::com_release_safe(box->ptr); return E_POINTER; }
+        return S_OK;
     }
     HRESULT get_stream_by_number(WORD n, IWMStreamConfig_ **config)
     {
@@ -2059,13 +2081,17 @@ public:
             for (auto *b : snap) b->pin();
         }
         for (auto *b : snap) refs.hold(b, [](void *x) { static_cast<tt::ComBoxNode<IWMStreamConfig_> *>(x)->unpin(); });
+        IWMStreamConfig_ *found_cfg = nullptr;
         for (auto *b : snap) {
             if (stream_num_of(b->ptr) == n && tt::com_addref_safe(b->ptr)) {
-                *config = b->ptr;
+                found_cfg = b->ptr;
                 break;
             }
         }
-        if (*config) return S_OK;
+        if (found_cfg) {
+            if (!tt_poke(config, found_cfg)) { tt::com_release_safe(found_cfg); return E_POINTER; }
+            return S_OK;
+        }
         if (c_ && !core_removed) {
             StreamConfig *sc = nullptr;
             bool matched = false;
@@ -2079,7 +2105,7 @@ public:
             }
             if (matched) {
                 if (!sc) return E_OUTOFMEMORY;
-                *config = sc;
+                if (!tt_poke(config, static_cast<IWMStreamConfig_ *>(sc))) { sc->Release(); return E_POINTER; }
                 return S_OK;
             }
         }
@@ -2166,8 +2192,9 @@ public:
         tt::ComBoxNode<tt::IUnknown> *b = nullptr;
         { tt::ScopedLock l(plock_); if (i >= mutexes_.size()) return E_INVALIDARG; b = mutexes_[i]; b->pin(); }
         refs.hold(b, [](void *x) { static_cast<tt::ComBoxNode<tt::IUnknown> *>(x)->unpin(); });
-        if (tt::com_addref_safe(b->ptr)) *me = b->ptr;
-        return *me ? S_OK : E_FAIL;
+        if (!tt::com_addref_safe(b->ptr)) return E_FAIL;
+        if (!tt_poke(me, b->ptr)) { tt::com_release_safe(b->ptr); return E_POINTER; }
+        return S_OK;
     }
     HRESULT add_mutex(tt::IUnknown *me)
     {
@@ -2208,8 +2235,9 @@ public:
         tt::ComBoxNode<tt::IUnknown> *b = nullptr;
         { tt::ScopedLock l(plock_); if (i >= bw_shares_.size()) return E_INVALIDARG; b = bw_shares_[i]; b->pin(); }
         refs.hold(b, [](void *x) { static_cast<tt::ComBoxNode<tt::IUnknown> *>(x)->unpin(); });
-        if (tt::com_addref_safe(b->ptr)) *bs = b->ptr;
-        return *bs ? S_OK : E_FAIL;
+        if (!tt::com_addref_safe(b->ptr)) return E_FAIL;
+        if (!tt_poke(bs, b->ptr)) { tt::com_release_safe(b->ptr); return E_POINTER; }
+        return S_OK;
     }
     HRESULT add_bw(tt::IUnknown *bs)
     {
@@ -2247,8 +2275,9 @@ public:
         { tt::ScopedLock l(plock_); b = prio_; if (b) b->pin(); }
         if (!b) return NS_E_NO_STREAM;
         refs.hold(b, [](void *x) { static_cast<tt::ComBoxNode<tt::IUnknown> *>(x)->unpin(); });
-        if (tt::com_addref_safe(b->ptr)) *sp = b->ptr;
-        return *sp ? S_OK : E_FAIL;
+        if (!tt::com_addref_safe(b->ptr)) return E_FAIL;
+        if (!tt_poke(sp, b->ptr)) { tt::com_release_safe(b->ptr); return E_POINTER; }
+        return S_OK;
     }
     HRESULT set_prio(tt::IUnknown *sp)
     {
@@ -3626,7 +3655,10 @@ public:
             t = s->start_ts + (LONGLONG)(frame - 1) * s->frame_dur;
             { tt::AppCall app; hr = core_.seek(t, frames * s->frame_dur); }
         }
-        if (hr >= 0 && start) *start = (QWORD)t;
+        if (hr >= 0 && start) {
+            QWORD sv = (QWORD)t;
+            if (!tt_poke_copy(start, &sv, sizeof(*start))) return E_POINTER;
+        }
         return hr;
     }
     HRESULT WINAPI SetRangeByFrame(WORD stream, QWORD frame, LONGLONG frames) override { return SetRangeByFrameEx(stream, frame, frames, nullptr); }
@@ -3693,18 +3725,23 @@ public:
                 if (app_box) app_box->retain();
             }
         }
-        if (set_sout && stream_out) *stream_out = stream;
+        if (set_sout && stream_out && !tt_poke_copy(stream_out, &stream, sizeof(*stream_out))) return E_POINTER;
         if (read_hr < 0) return read_hr;
         tt::CallRefs refs;
         refs.hold(r.smp);
         if (app_box) refs.hold(app_box, [](void *x) { static_cast<AllocBox *>(x)->release(); });
         IWMReaderAllocatorEx_ *app = app_box ? app_box->p : nullptr;
         Allocator a{ alloc, app };
-        HRESULT hr = WmCore::make_buffer(r, f, app ? &a : nullptr, sample);
+        INSSBuffer_ *out_buf = nullptr;
+        HRESULT hr = WmCore::make_buffer(r, f, app ? &a : nullptr, &out_buf);
         if (hr < 0) return app ? NS_E_NO_MORE_SAMPLES : hr;
-        *time = (QWORD)r.ts; *duration = (QWORD)std::max<LONGLONG>(r.dur, 0); *flags = r.flags;
-        if (output) *output = f.out_num;
-        if (stream_out) *stream_out = f.number;
+        if (out_buf) refs.hold(out_buf, [](void *x) { tt::com_release_safe(static_cast<INSSBuffer_ *>(x)); });
+        QWORD ts_v = (QWORD)r.ts, dur_v = (QWORD)std::max<LONGLONG>(r.dur, 0);
+        if (!tt_poke_copy(time, &ts_v, sizeof(*time)) || !tt_poke_copy(duration, &dur_v, sizeof(*duration)) ||
+            !tt_poke(flags, r.flags) || (output && !tt_poke(output, f.out_num)) ||
+            (stream_out && !tt_poke_copy(stream_out, &f.number, sizeof(*stream_out))) || !tt_poke(sample, out_buf))
+            return E_POINTER;
+        if (out_buf) refs.give(out_buf);
         return S_OK;
     }
     HRESULT WINAPI SetStreamsSelected(WORD count, WORD *nums, int *sels) override { return ReaderCommon::set_selected(core_, count, nums, sels); }
@@ -3794,7 +3831,7 @@ public:
         if (b) {
             refs.hold(b, [](void *x) { static_cast<AllocBox *>(x)->release(); });
             if (b->p) { tt::AppCall app; b->p->AddRef(); }
-            *a = b->p;
+            if (!tt_poke(a, b->p)) { if (b->p) tt::com_release_safe(b->p); return E_POINTER; }
         }
         return S_OK;
     }
@@ -3838,7 +3875,7 @@ public:
         if (b) {
             refs.hold(b, [](void *x) { static_cast<AllocBox *>(x)->release(); });
             if (b->p) { tt::AppCall app; b->p->AddRef(); }
-            *a = b->p;
+            if (!tt_poke(a, b->p)) { if (b->p) tt::com_release_safe(b->p); return E_POINTER; }
         }
         return S_OK;
     }
@@ -5420,7 +5457,7 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
                 for (tt::IUnknown *r : drain)
                     if (r) rels.hold(r, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
             }
-            *pp = s;
+            if (!tt_poke(pp, s)) { if (s) tt::com_release_safe(s); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI AddSink(tt::IUnknown *s) override
@@ -5663,8 +5700,7 @@ public:
         { tt::AppCall app; p->ptr->GetStreamCount(&cnt); }
         prof_guard.end();
         p->unpin();
-        *pc = cnt;
-        return S_OK;
+        return tt_poke(pc, cnt) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetInputProps(DWORD idx, IWMMediaProps_ **pp) override
     {
@@ -5704,11 +5740,14 @@ public:
         p->unpin();
         auto *op = new (std::nothrow) OutputProps(cached, snum);
         if (!op) return E_OUTOFMEMORY;
-        *pp = op;
+        if (!tt_poke(pp, static_cast<IWMMediaProps_ *>(op))) { op->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI SetInputProps(DWORD idx, IWMMediaProps_ *props) override
     {
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         tt::UnwindUndo prof_guard((void *)nullptr, unpin_prof_unwind, /*at_end=*/false);
         tt::ComBoxNode<IWMProfile_> *p = nullptr;
         {
@@ -5762,6 +5801,9 @@ public:
     }
     HRESULT WINAPI BeginWriting() override
     {
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         tt::UnwindUndo prof_guard((void *)nullptr, unpin_prof_unwind, /*at_end=*/false);
         tt::UnwindUndo start_guard((void *)nullptr, writer_start_undo, /*at_end=*/true);
         std::u16string out_path;
@@ -5998,6 +6040,9 @@ public:
     {
         if (!hdr) return S_OK;
         if (!tt_probe_com_iface(hdr, 8, true)) return E_INVALIDARG;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         BYTE *buf = nullptr; DWORD len = 0;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = hdr->GetBufferAndLength(&buf, &len); }
@@ -6024,6 +6069,9 @@ public:
     HRESULT WINAPI OnDataUnit(INSSBuffer_ *u) override
     {
         if (!u || !tt_probe_com_iface(u, 8, true)) return E_INVALIDARG;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         BYTE *buf = nullptr; DWORD len = 0;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = u->GetBufferAndLength(&buf, &len); }

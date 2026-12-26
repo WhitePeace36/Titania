@@ -16,6 +16,7 @@
 #include "rtworkq.h"
 #include "mmcss.h"
 #include "com_server.h"
+#include "util/call_refs.h"
 #include "util/com_slots.h"
 #include "util/far_call.h"
 #include "util/guest_probe.h"
@@ -56,8 +57,10 @@ public:
     tt::IUnknown *object = nullptr, *state = nullptr;
     bool tracked_lock = false;
     uint64_t own_tag_ = 0;
-    AsyncResult(tt::IUnknown *o, IMFAsyncCallback_ *cb, tt::IUnknown *s);
-    ~AsyncResult();
+    AsyncResult *pool_next = nullptr;   /* typed slab freelist; vptr stays async_result_vtbl forever */
+    AsyncResult() = default;
+    ~AsyncResult() = default;
+    static AsyncResult *create(tt::IUnknown *o, IMFAsyncCallback_ *cb, tt::IUnknown *s);
     void publish();
     void unreg();
     bool try_addref()
@@ -201,6 +204,9 @@ bool acquire_result_for_dispatch(IMFAsyncResult_ *r, IMFAsyncCallback_ **cb_out)
     }
     if (kind == AR_INVALID) return false;
     if (!tt_probe_read(r, sizeof(RTWQASYNCRESULT_)) || !tt_probe_com_iface(r, 8, true)) return false;
+    void *vt = nullptr;
+    void *own_vtbl = __atomic_load_n(&async_result_vtbl, __ATOMIC_ACQUIRE);
+    if (!tt_peek_ptr(r, &vt) || (own_vtbl && vt == own_vtbl)) return false;
     IMFAsyncCallback_ *cb = nullptr;
     memcpy(&cb, &((const RTWQASYNCRESULT_ *)r)->pCallback, sizeof(cb));
     if (!cb || !tt_probe_com_slots(cb, { 4 }, false)) return false;
@@ -226,18 +232,35 @@ IMFAsyncCallback_ *result_callback(IMFAsyncResult_ *r)
     return cb;
 }
 
-TT_FAR_FN uintptr_t AsyncResult::destroy_self(uintptr_t p, uintptr_t)
+pthread_mutex_t ar_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+AsyncResult *ar_free_head = nullptr;
+
+AsyncResult *ar_pool_alloc(void)
 {
-    AsyncResult *self = (AsyncResult *)p;
-    self->unreg();
-    tt::IUnknown *o = self->object; self->object = nullptr;
-    tt::IUnknown *s = self->state; self->state = nullptr;
-    IMFAsyncCallback_ *cb = self->pCallback; self->pCallback = nullptr;
-    delete self;
-    if (o && tt_probe_com_slots(o, { 2 }, false)) { tt::AppCall app; o->Release(); }
-    if (s && tt_probe_com_slots(s, { 2 }, false)) { tt::AppCall app; s->Release(); }
-    if (cb && tt_probe_com_slots(cb, { 2 }, false)) { tt::AppCall app; cb->Release(); }
-    return 0;
+    tt::ScopedLock l(ar_pool_lock);
+    if (!ar_free_head) {
+        AsyncResult *slab = new (std::nothrow) AsyncResult[64];
+        if (!slab) return nullptr;
+        if (__builtin_expect(!__atomic_load_n(&async_result_vtbl, __ATOMIC_RELAXED), 0))
+            __atomic_store_n(&async_result_vtbl, *(void *const *)&slab[0], __ATOMIC_RELEASE);
+        for (int i = 0; i < 64; i++) {
+            slab[i].refs_ = 0;
+            slab[i].own_tag_ = 0;
+            slab[i].pool_next = (i + 1 < 64) ? &slab[i + 1] : nullptr;
+        }
+        ar_free_head = &slab[0];
+    }
+    AsyncResult *r = ar_free_head;
+    ar_free_head = r->pool_next;
+    r->pool_next = nullptr;
+    return r;
+}
+
+void ar_pool_free(AsyncResult *self)
+{
+    tt::ScopedLock l(ar_pool_lock);
+    self->pool_next = ar_free_head;
+    ar_free_head = self;
 }
 
 struct Work { void (*fn)(void *); void *ctx; };
@@ -302,6 +325,7 @@ void AsyncResult::publish()
 {
     if (__builtin_expect(!__atomic_load_n(&async_result_vtbl, __ATOMIC_RELAXED), 0))
         __atomic_store_n(&async_result_vtbl, *(void *const *)this, __ATOMIC_RELEASE);
+    tt::ScopedWrLock l(ar_reg_shard(this));
     __atomic_store_n(&own_tag_, ar_tag(this), __ATOMIC_RELEASE);
 }
 
@@ -312,18 +336,40 @@ void AsyncResult::unreg()
     __atomic_store_n(&own_tag_, 0, __ATOMIC_RELEASE);
 }
 
-AsyncResult::AsyncResult(tt::IUnknown *o, IMFAsyncCallback_ *cb, tt::IUnknown *s)
-    : pCallback(cb), object(o), state(s)
+AsyncResult *AsyncResult::create(tt::IUnknown *o, IMFAsyncCallback_ *cb, tt::IUnknown *s)
 {
-    if (o) { tt::AppCall app; o->AddRef(); }
-    if (s) { tt::AppCall app; s->AddRef(); }
-    if (cb) { tt::AppCall app; cb->AddRef(); }
+    auto rel_com = [](void *p) { if (p && tt_probe_com_slots(p, { 2 }, false)) { tt::AppCall app; static_cast<tt::IUnknown *>(p)->Release(); } };
+    tt::CallRefs refs;
+    if (o) { { tt::AppCall app; o->AddRef(); } refs.hold(o, rel_com); }
+    if (s) { { tt::AppCall app; s->AddRef(); } refs.hold(s, rel_com); }
+    if (cb) { { tt::AppCall app; cb->AddRef(); } refs.hold(cb, rel_com); }
+    AsyncResult *r = ar_pool_alloc();
+    if (!r) return nullptr;
+    r->internal = 0;
+    r->internal_high = 0;
+    r->u = {};
+    r->overlapped_event = nullptr;
+    r->pCallback = cb;
+    r->hrStatusResult = S_OK;
+    r->dwBytesTransferred = 0;
+    r->hEvent = nullptr;
+    r->object = o;
+    r->state = s;
+    r->tracked_lock = false;
+    __atomic_store_n(&r->own_tag_, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&r->refs_, 1, __ATOMIC_RELEASE);
+    if (cb) refs.give(cb);
+    if (s) refs.give(s);
+    if (o) refs.give(o);
+    return r;
 }
 
-AsyncResult::~AsyncResult()
+TT_FAR_FN uintptr_t AsyncResult::destroy_self(uintptr_t p, uintptr_t)
 {
-    unreg();
-    if (tracked_lock) {
+    AsyncResult *self = (AsyncResult *)p;
+    self->unreg();
+    if (self->tracked_lock) {
+        self->tracked_lock = false;
         tt::ScopedLock l(platform_lock_m);
         if (live_async_results > 0) live_async_results--;
         if (startup_count <= 0 && async_result_locks > live_async_results) {
@@ -333,16 +379,24 @@ AsyncResult::~AsyncResult()
         }
         sync_platform_active_locked();
     }
-    if (hEvent) {
+    HANDLE ev = self->hEvent;
+    self->hEvent = nullptr;
+    if (ev) {
         typedef BOOL (WINAPI *close_t)(HANDLE);
         static void *s_close = nullptr;
         auto fn = (close_t)tt_cached_builtin(&s_close, "kernel32", "CloseHandle");
-        if (fn) fn(hEvent);
-        hEvent = nullptr;
+        if (fn) fn(ev);
     }
-    if (object && tt_probe_com_slots(object, { 2 }, false)) { tt::AppCall app; object->Release(); }
-    if (state && tt_probe_com_slots(state, { 2 }, false)) { tt::AppCall app; state->Release(); }
-    if (pCallback && tt_probe_com_slots(pCallback, { 2 }, false)) { tt::AppCall app; pCallback->Release(); }
+    tt::IUnknown *o = self->object; self->object = nullptr;
+    tt::IUnknown *s = self->state; self->state = nullptr;
+    IMFAsyncCallback_ *cb = self->pCallback; self->pCallback = nullptr;
+    /* Return to typed slab without running ~AsyncResult/free so *(void **)self stays async_result_vtbl
+     * and concurrent Release vs InvokeCallback/PutWorkItem can never fall through to AR_FOREIGN. */
+    ar_pool_free(self);
+    if (o && tt_probe_com_slots(o, { 2 }, false)) { tt::AppCall app; o->Release(); }
+    if (s && tt_probe_com_slots(s, { 2 }, false)) { tt::AppCall app; s->Release(); }
+    if (cb && tt_probe_com_slots(cb, { 2 }, false)) { tt::AppCall app; cb->Release(); }
+    return 0;
 }
 __thread int in_platform_transition = 0;
 struct PlatformEvBox {
@@ -936,7 +990,7 @@ HRESULT dispatch_serial_item(UserQueue *sq, IMFAsyncResult_ *inner, LONG priorit
         if (release_on_fail && inner && tt_probe_com_slots(inner, { 2 }, false)) { tt::AppCall app; inner->Release(); }
         return E_OUTOFMEMORY;
     }
-    AsyncResult *wrap = new (std::nothrow) AsyncResult(nullptr, cb, nullptr);
+    AsyncResult *wrap = AsyncResult::create(nullptr, cb, nullptr);
     if (!wrap) {
         if (!release_on_fail) {
             cb->detach_inner();
@@ -1480,7 +1534,7 @@ HRESULT tt_rtwq_create_async_result(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    AsyncResult *r = new (std::nothrow) AsyncResult(obj, cb, state);
+    AsyncResult *r = AsyncResult::create(obj, cb, state);
     if (!r) return E_OUTOFMEMORY;
     {
         tt::ScopedLock l(platform_lock_m);
@@ -1543,7 +1597,7 @@ HRESULT tt_rtwq_put_work_item_cb(DWORD queue, LONG priority, IMFAsyncCallback_ *
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!cb) return E_INVALIDARG;
-    AsyncResult *r = new (std::nothrow) AsyncResult(nullptr, cb, state);
+    AsyncResult *r = AsyncResult::create(nullptr, cb, state);
     if (!r) return E_OUTOFMEMORY;
     r->publish();
     HRESULT hr = put_result(queue, r, priority);
@@ -1690,7 +1744,7 @@ HRESULT tt_rtwq_schedule_work_item_cb(IMFAsyncCallback_ *cb, tt::IUnknown *state
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!cb) return E_INVALIDARG;
-    AsyncResult *r = new (std::nothrow) AsyncResult(nullptr, cb, state);
+    AsyncResult *r = AsyncResult::create(nullptr, cb, state);
     if (!r) return E_OUTOFMEMORY;
     r->publish();
     HRESULT hr = tt_rtwq_schedule_work_item(r, timeout, key);
@@ -1874,13 +1928,15 @@ HRESULT tt_rtwq_begin_register_work_queue_with_mmcss(DWORD queue, const WCHAR *m
     if (!valid_queue_id(queue)) return RTWQ_E_INVALID_WORKQUEUE;
     MmcssOp *op = new (std::nothrow) MmcssOp(0, true);
     if (!op) return E_OUTOFMEMORY;
-    AsyncResult *r = new (std::nothrow) AsyncResult(op, cb, state);
-    if (!r) { op->Release(); return E_OUTOFMEMORY; }
+    tt::CallRefs op_ref;
+    op_ref.hold(op);
+    AsyncResult *r = AsyncResult::create(op, cb, state);
+    if (!r) return E_OUTOFMEMORY;
     DWORD tid = taskid;
     {
         tt::ScopedLock l(queues_lock);
         MmcssInfo *info = queue_mmcss_locked(queue, false);
-        if (!info) { l.unlock(); op->Release(); r->Release(); return RTWQ_E_INVALID_WORKQUEUE; }
+        if (!info) { l.unlock(); r->Release(); return RTWQ_E_INVALID_WORKQUEUE; }
         if (!tid) tid = alloc_mmcss_task_id();
         op->task_id = tid;
         copy_wstr_trunc(info->cls, MMCSS_CLASS_MAX, cls);
@@ -1890,7 +1946,7 @@ HRESULT tt_rtwq_begin_register_work_queue_with_mmcss(DWORD queue, const WCHAR *m
         if (queue <= 7) __atomic_store_n(&sys_mmcss_active[queue], 1, __ATOMIC_RELEASE);
         else if (UserQueue *uq = find_queue_locked(queue)) __atomic_store_n(&uq->mmcss_active, 1, __ATOMIC_RELEASE);
     }
-    op->Release();
+    op_ref.undo(op);
     r->SetStatus(S_OK);
     r->publish();
     /* Complete asynchronously through the queue's / callback's work queue. */
@@ -1927,17 +1983,19 @@ HRESULT tt_rtwq_begin_unregister_work_queue_with_mmcss(DWORD queue, IMFAsyncCall
     }
     MmcssOp *op = new (std::nothrow) MmcssOp(0, false);
     if (!op) return E_OUTOFMEMORY;
-    AsyncResult *r = new (std::nothrow) AsyncResult(op, cb, state);
-    if (!r) { op->Release(); return E_OUTOFMEMORY; }
+    tt::CallRefs op_ref;
+    op_ref.hold(op);
+    AsyncResult *r = AsyncResult::create(op, cb, state);
+    if (!r) return E_OUTOFMEMORY;
     {
         tt::ScopedLock l(queues_lock);
         MmcssInfo *info = queue_mmcss_locked(queue, false);
-        if (!info || !info->registered) { l.unlock(); op->Release(); r->Release(); return (HRESULT)0xC00D36B6u; }
+        if (!info || !info->registered) { l.unlock(); r->Release(); return (HRESULT)0xC00D36B6u; }
         *info = {};
         if (queue <= 7) __atomic_store_n(&sys_mmcss_active[queue], 0, __ATOMIC_RELEASE);
         else if (UserQueue *uq = find_queue_locked(queue)) __atomic_store_n(&uq->mmcss_active, 0, __ATOMIC_RELEASE);
     }
-    op->Release();
+    op_ref.undo(op);
     r->SetStatus(S_OK);
     r->publish();
     invoke_async_take(r);

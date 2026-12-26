@@ -19,6 +19,7 @@
 #include "util/file_url.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/locked_copy.h"
 #include "util/call_refs.h"
@@ -237,12 +238,22 @@ class PresentationDescriptor final : public Attributes<PresentationDescriptor, I
     struct Entry { IMFStreamDescriptor_ *sd; bool selected; };
     std::vector<Entry> streams_;
 public:
-    PresentationDescriptor(DWORD n, IMFStreamDescriptor_ **sds)
+    explicit PresentationDescriptor(std::vector<Entry> &&entries) : streams_(std::move(entries)) {}
+    static PresentationDescriptor *create(DWORD n, IMFStreamDescriptor_ **sds)
     {
+        tt::CallRefs refs;
+        std::vector<Entry> entries;
+        entries.reserve(n);
+        auto rel_sd = [](void *p) { tt::com_release_safe(static_cast<IMFStreamDescriptor_ *>(p)); };
         for (DWORD i = 0; i < n; i++) {
-            streams_.push_back({ sds[i], false });
             { tt::AppCall app; sds[i]->AddRef(); }
+            refs.hold(sds[i], rel_sd);
+            entries.push_back({ sds[i], false });
         }
+        PresentationDescriptor *pd = new (std::nothrow) PresentationDescriptor(std::move(entries));
+        if (!pd) return nullptr;
+        for (DWORD i = n; i--;) refs.give(sds[i]);
+        return pd;
     }
     ~PresentationDescriptor()
     {
@@ -263,8 +274,10 @@ public:
             sd = streams_[i].sd;   /* streams_ is immutable after construction */
         }
         { tt::AppCall app; sd->AddRef(); }
-        *selected = sel;
-        *out = sd;
+        if (!tt_poke(selected, sel) || !tt_poke(out, sd)) {
+            tt::com_release_safe(sd);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI SelectStream(DWORD i) override { tt::ScopedLock l(lock_); if (i >= streams_.size()) return E_INVALIDARG; streams_[i].selected = true; return S_OK; }
@@ -280,11 +293,11 @@ public:
         std::vector<IMFStreamDescriptor_ *> sds;
         sds.reserve(snap.size());
         for (auto &e : snap) sds.push_back(e.sd);
-        PresentationDescriptor *pd = new (std::nothrow) PresentationDescriptor((DWORD)sds.size(), sds.data());
-        if (!pd) { *out = nullptr; return E_OUTOFMEMORY; }
+        PresentationDescriptor *pd = PresentationDescriptor::create((DWORD)sds.size(), sds.data());
+        if (!pd) { tt_poke(out, (IMFPresentationDescriptor_ *)nullptr); return E_OUTOFMEMORY; }
         for (size_t i = 0; i < snap.size(); i++) pd->streams_[i].selected = snap[i].selected;
         CopyAllItems(pd);
-        *out = pd;
+        if (!tt_poke(out, static_cast<IMFPresentationDescriptor_ *>(pd))) { pd->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -315,9 +328,9 @@ HRESULT tt_mf_create_presentation_descriptor(DWORD n, IMFStreamDescriptor_ **sds
     if (!tt::checked_mul((size_t)n, sizeof(void *), &arr_bytes) || !tt_mem_readable(sds, arr_bytes))
         return E_INVALIDARG;
     for (DWORD i = 0; i < n; i++) if (!tt_probe_com_iface(sds[i], 3, true)) return E_INVALIDARG;
-    PresentationDescriptor *pd = new (std::nothrow) PresentationDescriptor(n, sds);
+    PresentationDescriptor *pd = PresentationDescriptor::create(n, sds);
     if (!pd) return E_OUTOFMEMORY;
-    *out = pd;
+    if (!tt_poke(out, static_cast<IMFPresentationDescriptor_ *>(pd))) { pd->Release(); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateStreamDescriptor(DWORD id, DWORD n, IMFMediaType_ **types, IMFStreamDescriptor_ **out)
@@ -325,7 +338,12 @@ static WINAPI HRESULT tt_MFCreateStreamDescriptor(DWORD id, DWORD n, IMFMediaTyp
 static WINAPI HRESULT tt_MFCreatePresentationDescriptor(DWORD n, IMFStreamDescriptor_ **sds, IMFPresentationDescriptor_ **out)
 {
     /* an application may create one without streams (Win11 26100); the runtime's own sources still need one */
-    if (!n && out) { *out = new (std::nothrow) PresentationDescriptor(0, nullptr); return *out ? S_OK : E_OUTOFMEMORY; }
+    if (!n && out && tt_mem_writable(out, sizeof(*out))) {
+        PresentationDescriptor *pd = PresentationDescriptor::create(0, nullptr);
+        if (!pd) return E_OUTOFMEMORY;
+        *out = pd;
+        return S_OK;
+    }
     return tt_mf_create_presentation_descriptor(n, sds, out);
 }
 
@@ -336,6 +354,10 @@ namespace {
 static pthread_mutex_t g_mfsrc_live_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<void *> g_live_byte_counts;
 static std::unordered_set<void *> g_live_resolver_results;
+static pthread_mutex_t g_sbs_live_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<const void *> g_live_stream_bs;
+static pthread_mutex_t g_bsi_live_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<const void *> g_live_bs_istream;
 
 struct IByteCount : tt::IUnknown { ULONG n; };
 class ByteCount final : public tt::Com<ByteCount, IByteCount> {
@@ -737,14 +759,35 @@ public:
     explicit StreamByteStream(IStream_ *s) : s_(s)
     {
         __atomic_store_n(&own_vtbl_, *(void **)static_cast<IMFByteStream_ *>(this), __ATOMIC_RELEASE);
-        tt::AppCall app; s->AddRef(); s->Seek(0, 0, nullptr);
+        tt::ScopedLock l(g_sbs_live_lock);
+        g_live_stream_bs.insert(static_cast<const IMFByteStream_ *>(this));
     }
-    /* what holds the bytes: the IStream below one of these, else the byte stream itself */
+    static StreamByteStream *create(IStream_ *s)
+    {
+        tt::CallRefs refs;
+        { tt::AppCall app; s->AddRef(); }
+        refs.hold(s, [](void *p) { tt::com_release_safe(static_cast<IStream_ *>(p)); });
+        { tt::AppCall app; s->Seek(0, 0, nullptr); }
+        StreamByteStream *obj = new (std::nothrow) StreamByteStream(s);
+        if (!obj) return nullptr;
+        refs.give(s);
+        return obj;
+    }
+    /* what holds the bytes: the IStream below one of these, else the byte stream itself (spoof- & UAF-safe) */
     static void *data_of(IMFByteStream_ *bs)
     {
-        return *(void **)bs == __atomic_load_n(&own_vtbl_, __ATOMIC_ACQUIRE) ? (void *)static_cast<StreamByteStream *>(bs)->s_ : bs;
+        if (!bs) return nullptr;
+        tt::ScopedLock l(g_sbs_live_lock);
+        return g_live_stream_bs.count(bs) ? (void *)static_cast<StreamByteStream *>(bs)->s_ : (void *)bs;
     }
-    ~StreamByteStream() { { tt::AppCall app; s_->Release(); } tt_mf_ifaces::delete_bytestream_ext_state(ext_); pthread_mutex_destroy(&io_); pthread_mutex_destroy(&lock_); }
+    ~StreamByteStream()
+    {
+        { tt::ScopedLock l(g_sbs_live_lock); g_live_stream_bs.erase(static_cast<const IMFByteStream_ *>(this)); }
+        { tt::AppCall app; s_->Release(); }
+        tt_mf_ifaces::delete_bytestream_ext_state(ext_);
+        pthread_mutex_destroy(&io_);
+        pthread_mutex_destroy(&lock_);
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -776,8 +819,8 @@ public:
         { tt::AppCall app; hr = s_->Stat(&st, 1 /* STATFLAG_NONAME */); }
         Release();
         if (hr < 0) return hr;
-        *caps = 1 /* READABLE */ | 4 /* SEEKABLE */ | ((st.grfMode & 3) ? 2 /* WRITABLE: STGM_WRITE or STGM_READWRITE */ : 0);
-        return S_OK;
+        DWORD val = 1 /* READABLE */ | 4 /* SEEKABLE */ | ((st.grfMode & 3) ? 2 /* WRITABLE: STGM_WRITE or STGM_READWRITE */ : 0);
+        return tt_poke(caps, val) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetLength(QWORD *len) override
     {
@@ -789,7 +832,7 @@ public:
         HRESULT hr;
         { tt::AppCall app; hr = s_->Stat(&st, 1); }
         Release();
-        if (hr >= 0) *len = st.cbSize;
+        if (hr >= 0 && !tt_poke_copy(len, &st.cbSize, sizeof(*len))) return E_POINTER;
         return hr;
     }
     HRESULT WINAPI SetLength(QWORD len) override
@@ -828,18 +871,19 @@ public:
         AddRef();
         QWORD len = 0;
         HRESULT hr = GetLength(&len);
-        if (hr >= 0) *eos = tt::locked_copy(lock_, pos_) >= len;
+        BOOL val = tt::locked_copy(lock_, pos_) >= len;
         Release();
+        if (hr >= 0 && !tt_poke(eos, val)) return E_POINTER;
         return hr;
     }
     HRESULT WINAPI Read(BYTE *buf, ULONG n, ULONG *got) override
     {
         if (!buf || (n && !tt_mem_writable(buf, n))) return E_INVALIDARG;
         if (got && !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
-        if (is_closed()) { if (got) *got = 0; return MF_E_INVALIDREQUEST; }
+        if (is_closed()) { if (got) tt_poke(got, (ULONG)0); return MF_E_INVALIDREQUEST; }
         AddRef();
         tt_mutex_lock_plain(&io_);
-        if (is_closed()) { tt_mutex_unlock_plain(&io_); Release(); if (got) *got = 0; return MF_E_INVALIDREQUEST; }
+        if (is_closed()) { tt_mutex_unlock_plain(&io_); Release(); if (got) tt_poke(got, (ULONG)0); return MF_E_INVALIDREQUEST; }
         QWORD pos = 0;
         { tt::ScopedLock l(lock_); pos = pos_; }
         ULONG done = 0;
@@ -858,11 +902,11 @@ public:
         tt_mutex_unlock_plain(&io_);
         if (hr < 0) {
             Release();
-            if (got) *got = 0;
+            if (got) tt_poke(got, (ULONG)0);
             return hr;
         }
         Release();
-        if (got) *got = done;
+        if (got && !tt_poke(got, done)) return E_POINTER;
         return S_OK;   /* a short read (S_FALSE from the stream) is not an error */
     }
     HRESULT WINAPI BeginRead(BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
@@ -907,11 +951,11 @@ public:
         tt_mutex_unlock_plain(&io_);
         if (hr < 0) {
             Release();
-            if (written) *written = 0;
+            if (written) tt_poke(written, (ULONG)0);
             return hr;
         }
         Release();
-        if (written) *written = done;
+        if (written && !tt_poke(written, done)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI BeginWrite(const BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
@@ -975,9 +1019,9 @@ static WINAPI HRESULT tt_MFCreateMFByteStreamOnStream(IStream_ *stream, IMFByteS
     *out = nullptr;
     if (!stream) return E_POINTER;
     if (!tt_probe_com_iface(stream, 14, true)) return E_INVALIDARG;
-    StreamByteStream *s = new (std::nothrow) StreamByteStream(stream);
+    StreamByteStream *s = StreamByteStream::create(stream);
     if (!s) return E_OUTOFMEMORY;
-    *out = s;
+    if (!tt_poke(out, static_cast<IMFByteStream_ *>(s))) { s->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -1010,8 +1054,27 @@ constexpr HRESULT STG_E_INVALIDFUNCTION_ = (HRESULT)0x80030001, STG_E_INVALIDPOI
 class ByteStreamIStream final : public tt::Com<ByteStreamIStream, IStream_> {
     IMFByteStream_ *bs_;
 public:
-    explicit ByteStreamIStream(IMFByteStream_ *bs) : bs_(bs) { tt::AppCall app; bs->AddRef(); }
-    ~ByteStreamIStream() { tt::AppCall app; bs_->Release(); }
+    explicit ByteStreamIStream(IMFByteStream_ *bs) : bs_(bs)
+    {
+        tt::ScopedLock l(g_bsi_live_lock);
+        g_live_bs_istream.insert(static_cast<const IStream_ *>(this));
+    }
+    static ByteStreamIStream *create(IMFByteStream_ *bs)
+    {
+        tt::CallRefs refs;
+        { tt::AppCall app; bs->AddRef(); }
+        refs.hold(bs, [](void *p) { tt::com_release_safe(static_cast<IMFByteStream_ *>(p)); });
+        ByteStreamIStream *s = new (std::nothrow) ByteStreamIStream(bs);
+        if (!s) return nullptr;
+        refs.give(bs);
+        return s;
+    }
+    ~ByteStreamIStream()
+    {
+        { tt::ScopedLock l(g_bsi_live_lock); g_live_bs_istream.erase(static_cast<const IStream_ *>(this)); }
+        tt::AppCall app;
+        bs_->Release();
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IStream_, &IID_ISequentialStream_mf }); }
     HRESULT WINAPI Read(void *buf, ULONG n, ULONG *got) override
     {
@@ -1020,7 +1083,7 @@ public:
         HRESULT hr;
         { tt::AppCall app; hr = bs_->Read((BYTE *)buf, n, &done); }
         if (hr < 0) return hr;
-        if (got) *got = done;
+        if (got && !tt_poke(got, done)) return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
     HRESULT WINAPI Write(const void *buf, ULONG n, ULONG *written) override
@@ -1031,7 +1094,7 @@ public:
         HRESULT hr;
         { tt::AppCall app; hr = bs_->Write((const BYTE *)buf, n, &done); }
         if (hr < 0) return hr;
-        if (written) *written = done;
+        if (written && !tt_poke(written, done)) return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
     /* Seek, Stat and CopyTo make several byte-stream calls: hold a reference so a callback that drops the last one
@@ -1063,7 +1126,7 @@ public:
         QWORD pos = base + (QWORD)move;
         { tt::AppCall app; hr = bs_->SetCurrentPosition(pos); }
         if (hr < 0) return hr;
-        if (newpos) *newpos = pos;
+        if (newpos && !tt_poke_copy(newpos, &pos, sizeof(*newpos))) return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
     HRESULT WINAPI SetSize(uint64_t size) override { tt::AppCall app; return bs_->SetLength(size); }
@@ -1080,9 +1143,24 @@ public:
         HRESULT hr = S_OK;
         /* a byte stream has one position: to this stream, a clone or another one on it Windows 11 reads and writes 4096 bytes in turn,
          * each piece over those behind it (sweep218 stream2.*). Two byte streams on one IStream are not recorded: every byte arrives */
-        ByteStreamIStream *to = *(void **)dst == *(void **)static_cast<IStream_ *>(this) ? static_cast<ByteStreamIStream *>(dst) : nullptr;
-        const bool one = to && to->bs_ == bs_;
-        const bool inside = !one && (to ? StreamByteStream::data_of(to->bs_) : (void *)dst) == StreamByteStream::data_of(bs_);
+        bool one = false;
+        void *to_data = (void *)dst;
+        bool is_live_bsi = false;
+        {
+            tt::ScopedLock l(g_bsi_live_lock);
+            if (g_live_bs_istream.count(dst)) {
+                is_live_bsi = true;
+                IMFByteStream_ *to_bs = static_cast<ByteStreamIStream *>(dst)->bs_;
+                one = (to_bs == bs_);
+                if (!one) to_data = StreamByteStream::data_of(to_bs);
+            }
+        }
+        if (!is_live_bsi) {
+            void *dst_vt = nullptr;
+            if (!tt_peek_ptr(dst, &dst_vt) || dst_vt == *(void **)static_cast<IStream_ *>(this))
+                return STG_E_INVALIDPOINTER_;
+        }
+        const bool inside = !one && to_data == StreamByteStream::data_of(bs_);
         const uint64_t piece = one ? 4096 : sizeof chunk;
         if (inside) hr = tt_copy_in_stream<IStream_>(this, dst, cb, &total_r, &total_w);
         /* Windows 11 writes every chunk read, an empty one too (a failing destination fails the copy), and reports
@@ -1098,8 +1176,8 @@ public:
             if (hr < 0 || put < got || got < want) break;
         }
         if (hr < 0) return hr;
-        if (read) *read = total_r;
-        if (written) *written = total_w;
+        if (read && !tt_poke_copy(read, &total_r, sizeof(*read))) return STG_E_INVALIDPOINTER_;
+        if (written && !tt_poke_copy(written, &total_w, sizeof(*written))) return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
     HRESULT WINAPI Commit(DWORD) override { return STG_E_INVALIDFUNCTION_; }
@@ -1120,17 +1198,19 @@ public:
         }
         Release();
         if (hr < 0) return hr;
-        memset(st, 0, sizeof *st);
-        st->type = 2 /* STGTY_STREAM */;
-        st->cbSize = len;
-        st->grfMode = (caps & 2 /* MFBYTESTREAM_IS_WRITABLE */) ? ((caps & 1) ? 2 /* STGM_READWRITE */ : 1 /* STGM_WRITE */) : 0 /* STGM_READ */;
-        return S_OK;
+        STATSTG_ loc{};
+        loc.type = 2 /* STGTY_STREAM */;
+        loc.cbSize = len;
+        loc.grfMode = (caps & 2 /* MFBYTESTREAM_IS_WRITABLE */) ? ((caps & 1) ? 2 /* STGM_READWRITE */ : 1 /* STGM_WRITE */) : 0 /* STGM_READ */;
+        return tt_poke_copy(st, &loc, sizeof loc) ? S_OK : STG_E_INVALIDPOINTER_;
     }
     HRESULT WINAPI Clone(IStream_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return STG_E_INVALIDPOINTER_;
-        *out = new (std::nothrow) ByteStreamIStream(bs_);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        ByteStreamIStream *s = ByteStreamIStream::create(bs_);
+        if (!s) return E_OUTOFMEMORY;
+        if (!tt_poke(out, static_cast<IStream_ *>(s))) { s->Release(); return STG_E_INVALIDPOINTER_; }
+        return S_OK;
     }
 };
 }   /* namespace */
@@ -1141,7 +1221,7 @@ static WINAPI HRESULT tt_MFCreateStreamOnMFByteStreamEx(IMFByteStream_ *bs, cons
     *out = nullptr;
     if (!bs || !riid || !tt_mem_readable(riid, sizeof *riid)) return E_POINTER;
     if (!tt_probe_com_iface(bs, 18, true)) return E_INVALIDARG;
-    ByteStreamIStream *s = new (std::nothrow) ByteStreamIStream(bs);
+    ByteStreamIStream *s = ByteStreamIStream::create(bs);
     if (!s) return E_OUTOFMEMORY;
     HRESULT hr = s->QueryInterface(*riid, out);
     s->Release();
@@ -1369,7 +1449,7 @@ static WINAPI HRESULT tt_MFCreateMFByteStreamWrapper(IMFByteStream_ *stream, IMF
     if (events) refs.give(events);
     if (attrs) refs.give(attrs);
     refs.give(stream);
-    *out = w;
+    if (!tt_poke(out, static_cast<IMFByteStream_ *>(w))) { w->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -3238,11 +3318,12 @@ class SourceResolver final : public tt::Com<SourceResolver, IMFSourceResolver_> 
             hr = MF_E_OPERATION_CANCELLED;
         }
         j->res->type = type; j->res->object = obj;
-        IMFAsyncResult_ *r;
-        tt_mf_create_async_result(j->res, j->cb, j->state, &r);
-        r->SetStatus(hr);
-        tt_mf_invoke(r);
-        r->Release();
+        IMFAsyncResult_ *r = nullptr;
+        if (tt_mf_create_async_result(j->res, j->cb, j->state, &r) >= 0 && r) {
+            r->SetStatus(hr);
+            tt_mf_invoke(r);
+            r->Release();
+        }
         j->res->Release();
         {
             tt::AppCall app;
@@ -3285,7 +3366,21 @@ class SourceResolver final : public tt::Com<SourceResolver, IMFSourceResolver_> 
             if (bs) bs->AddRef();
             if (props) props->AddRef();
         }
-        if (cancel) { *cancel = res; res->AddRef(); }
+        if (cancel) {
+            res->AddRef();
+            if (!tt_poke(cancel, static_cast<tt::IUnknown *>(res))) {
+                res->Release();
+                if (props) tt::com_release_safe(props);
+                if (bs) tt::com_release_safe(bs);
+                if (state) tt::com_release_safe(state);
+                tt::com_release_safe(cb);
+                Release();
+                free(copy);
+                res->Release();
+                delete j;
+                return E_POINTER;
+            }
+        }
         tt_mf_queue_work(run, j);
         return S_OK;
     }
@@ -3303,7 +3398,13 @@ class SourceResolver final : public tt::Com<SourceResolver, IMFSourceResolver_> 
         if (!r) return E_INVALIDARG;
         HRESULT hr;
         { tt::AppCall app; hr = result->GetStatus(); }
-        if (hr >= 0 && r->object) { *type = r->type; *out = r->object; r->object = nullptr; }
+        if (hr >= 0 && r->object) {
+            if (!tt_poke(type, r->type) || !tt_poke(out, r->object)) {
+                r->Release();
+                return E_POINTER;
+            }
+            r->object = nullptr;
+        }
         r->Release();
         return hr;
     }

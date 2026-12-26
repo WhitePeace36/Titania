@@ -15078,3 +15078,17 @@ src/process.cpp                      ^test_nw_eac_hooks_1440\b
 src/kernelbase_win10_sec.cpp         ^test_nw_eac_hooks_1440\b
 tests/test_nw_eac_hooks_1440.c       ^test_nw_eac_hooks_1440\b
 src/wine_preloader.c    ^(anticheat|install|steam tool|unixcall|process)\b
+# test_t3_mfds_1440: Tier 3 MF/DShow/RTWorkQ + Hunt-15 media siblings
+src/mfsinks.cpp                     ^test_t3_mfds_1440\b
+src/mfsession.cpp                   ^test_t3_mfds_1440\b
+src/mfplat.cpp                      ^test_t3_mfds_1440\b
+src/rtworkq.cpp                     ^test_t3_mfds_1440\b
+src/mf_attr.h                       ^test_t3_mfds_1440\b
+src/mfsource.cpp                    ^test_t3_mfds_1440\b
+src/mftransform.cpp                 ^test_t3_mfds_1440\b
+src/dshow_render.cpp                ^test_t3_mfds_1440\b
+src/dshow_classes.cpp               ^test_t3_mfds_1440\b
+src/dshow_source.cpp                ^test_t3_mfds_1440\b
+src/quartz.cpp                      ^test_t3_mfds_1440\b
+src/wmvcore.cpp                     ^test_t3_mfds_1440\b
+tests/test_t3_mfds_1440.c           ^test_t3_mfds_1440\b

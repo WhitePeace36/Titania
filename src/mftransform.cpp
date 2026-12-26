@@ -20,6 +20,7 @@
 #include "com_server.h"
 #include "util/mpeg_audio.h"
 #include "util/call_refs.h"
+#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include "util/com_alloc.h"
 #include "util/guid.h"
@@ -1414,8 +1415,9 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         }
         if (!ok_in) {
             DWORD slen = 0, smax = 0;
-            if (ib->Lock(&sp, &smax, &slen) < 0 || !sp) return E_FAIL;
+            if (ib->Lock(&sp, &smax, &slen) < 0) return E_FAIL;
             refs.locked(ib);
+            if (!sp) { refs.undo(ib); return E_FAIL; }
             locked = ib;
             DWORD avail = slen ? slen : smax;
             if ((uint64_t)avail < in_need || !tt_mem_readable(sp, (size_t)in_need)) { refs.undo(locked); return E_INVALIDARG; }
@@ -3330,8 +3332,8 @@ public:
                                 refs.locked(db);
                                 res = dmax < slen ? MF_E_BUFFERTOOSMALL : S_OK;
                                 if (res >= 0 && slen) {
-                                    if (!dp || !tt_mem_writable(dp, slen)) res = E_POINTER;
-                                    else memcpy(dp, sp, slen);
+                                    if (!sp || !tt_mem_readable(sp, slen) || !dp || !tt_mem_writable(dp, slen)) res = E_POINTER;
+                                    else if (!tt_poke_copy(dp, sp, slen)) res = E_POINTER;
                                 }
                                 refs.undo(db); refs.undo(src);
                                 if (res >= 0) {
@@ -3410,8 +3412,17 @@ public:
                     FallibleBytes out_bytes;
                     DWORD take = 0;
                     LONGLONG sample_ts = 0, dur = 0;
-                    bool had_discont = false, incomplete = false, empty_fifo = false, oom = false;
+                    bool had_discont = false, incomplete = false, empty_fifo = false, oom = false, bad_ptr = false;
+                    size_t peek_take = 0;
                     {
+                        tt::ScopedLock l(lock_);
+                        size_t cur_avail = is_mp3dec() ? std::min<size_t>(fifo_size(), min_bytes) : fifo_size();
+                        empty_fifo = (cur_avail == 0);
+                        peek_take = std::min<size_t>(cur_avail, dmax / align * align);
+                    }
+                    if (peek_take && (!dp || !tt_mem_writable(dp, peek_take))) {
+                        bad_ptr = true;
+                    } else if (peek_take) {
                         tt::ScopedLock l(lock_);
                         size_t cur_avail = is_mp3dec() ? std::min<size_t>(fifo_size(), min_bytes) : fifo_size();
                         empty_fifo = (cur_avail == 0);
@@ -3444,10 +3455,8 @@ public:
                             }
                         }
                     }
-                    bool bad_ptr = false;
-                    if (take) {
-                        if (!dp || !tt_mem_writable(dp, take)) bad_ptr = true;
-                        else memcpy(dp, out_bytes.data(), take);
+                    if (take && !bad_ptr) {
+                        if (!dp || !tt_poke_copy(dp, out_bytes.data(), take)) bad_ptr = true;
                     }
                     out_bytes.free_now();   /* freed before guest Unlock/SetCurrentLength (SEH-safe) */
                     refs.undo(db);

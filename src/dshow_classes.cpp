@@ -2523,9 +2523,11 @@ HRESULT WINAPI DeviceMonikerImpl::Save(void *pStm, BOOL)
 HRESULT WINAPI DeviceMonikerImpl::Load(void *pStm)
 {
     if (pStm && !display_name_.empty()) return S_OK;   /* a moniker does not change: others may be reading it */
+    tt::CallRefs refs;
+    AddRef();
+    refs.hold(this);
     ISeqStream_ds *stm = nullptr;
     if (HRESULT hr = seq_stream_of(pStm, &stm); hr < 0) return hr;
-    tt::CallRefs refs;
     refs.hold(stm, [](void *p) { tt::com_release_safe(static_cast<ISeqStream_ds *>(p)); });
     HRESULT hr = S_OK;
     std::u16string name;
@@ -4686,6 +4688,9 @@ public:
     HRESULT WINAPI Load(IPropertyBag_ *bag, tt::IUnknown *err) override
     {
         if (!tt_probe_com_slots(bag, { 3 })) return E_POINTER;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         if (prop_name_) {
             VARIANT v;
             tt_VariantInit(&v);
@@ -7156,6 +7161,9 @@ public:
     }
     HRESULT WINAPI Stop() override
     {
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         tt::UnwindUndo u(nullptr, stop_unwound, true);
         std::vector<PullSplitterOutPin *> pins;
         {
@@ -9332,6 +9340,9 @@ public:
         if (dir_ != PINDIR_OUTPUT) return E_UNEXPECTED;
         if (!recv || !tt_probe_com_slots(recv, { 4, 5 })) return E_POINTER;
         if (pmt && !tt_mem_readable(pmt, sizeof(*pmt))) return E_POINTER;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         pthread_mutex_lock(lock_);
         bool already = (bool)peer_;
         LONG pw = pref_w_ > 0 ? pref_w_ : 100;
@@ -9422,6 +9433,9 @@ public:
     {
         if (!conn || !mt || !tt_probe_com_slots(conn, { 5 }) || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
         if (dir_ != PINDIR_INPUT) return E_UNEXPECTED;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         if (major_ == MEDIATYPE_Video) {
             if (check_video_mt(mt, true) != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
         } else if (major_ == MEDIATYPE_Audio) {
@@ -10825,6 +10839,9 @@ public:
         {
             if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
             *out = nullptr;
+            tt::CallRefs self_pin;
+            owner_->AddRef();
+            self_pin.hold(owner_);
             DDStreamSampleImpl *ds = nullptr;
             bool expose_mt = false;
             RECT rc_dst{};
@@ -11230,6 +11247,9 @@ public:
     HRESULT WINAPI SetDirectDraw(tt::IUnknown *pDD) override
     {
         if (pDD && !tt_probe_com_iface(pDD, 3, true)) return E_POINTER;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         std::shared_ptr<tt::IUnknown> next;
         if (pDD) {
             static const GUID IID_IDirectDraw_l = { 0x6C14DB80, 0xA733, 0x11CE, { 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60 } };
@@ -11678,8 +11698,9 @@ public:
         }
         HRESULT WINAPI Skip(ULONG n) override
         {
+            /* Win11 26100 (amstream:amstream ok 4470): Skip(0) on empty and Skip(rem) reaching end return S_FALSE */
             size_t rem = pins_.size() - pos_;
-            if ((size_t)n <= rem) {
+            if ((size_t)n < rem) {
                 pos_ += (size_t)n;
                 return S_OK;
             }
@@ -11759,6 +11780,9 @@ public:
     {
         std::u16string s;
         if (n && !safe_read_wstr(n, 128, &s)) return E_POINTER;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         IMediaEventSink_ *sink = nullptr;
         if (g) {
             if (!tt_probe_com_iface(g, 3, true)) return E_INVALIDARG;
@@ -11911,6 +11935,9 @@ public:
     }
     HRESULT WINAPI WaitUntil(REFERENCE_TIME wait_time) override
     {
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         std::shared_ptr<IReferenceClock_> c;
         REFERENCE_TIME offset = 0;
         uint64_t gen = 0;
@@ -12876,10 +12903,12 @@ HRESULT WINAPI FileWriterPersistStream::IsDirty()
 }
 HRESULT WINAPI FileWriterPersistStream::Load(void *pStm)
 {
+    tt::CallRefs refs;
+    owner_->AddRef();
+    refs.hold(owner_);
     ISeqStream_ds *stm = nullptr;
     HRESULT hr = seq_stream_of(pStm, &stm);
     if (hr < 0) return hr;
-    tt::CallRefs refs;
     refs.hold(stm, [](void *p) { tt::com_release_safe(static_cast<ISeqStream_ds *>(p)); });
     DWORD hdr[3] = {};
     ULONG got = 0;
@@ -12905,10 +12934,12 @@ HRESULT WINAPI FileWriterPersistStream::Load(void *pStm)
 }
 HRESULT WINAPI FileWriterPersistStream::Save(void *pStm, BOOL fClearDirty)
 {
+    tt::CallRefs refs;
+    owner_->AddRef();
+    refs.hold(owner_);
     ISeqStream_ds *stm = nullptr;
     HRESULT hr = seq_stream_of(pStm, &stm);
     if (hr < 0) return hr;
-    tt::CallRefs refs;
     refs.hold(stm, [](void *p) { tt::com_release_safe(static_cast<ISeqStream_ds *>(p)); });
     DWORD mode = 0;
     std::u16string path;

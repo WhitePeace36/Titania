@@ -384,12 +384,16 @@ static void test_amstream_fixes(void)
         hr = flt->lpVtbl->EnumPins(flt, &ep);
         CHECK(SUCCEEDED(hr) && ep, "AMStream EnumPins hr=0x%lx", (unsigned long)hr);
         if (ep) {
-            hr = IEnumPins_Skip(ep, 1); /* 1 pin total -> Skip(1) reaches end exactly: MUST return S_OK */
-            CHECK(hr == S_OK, "H14G-51 AMStreamEnumPins::Skip(rem) = 0x%lx (expected S_OK)", (unsigned long)hr);
-            hr = IEnumPins_Skip(ep, 0); /* Skip(0) on exhausted enum: MUST return S_OK */
-            CHECK(hr == S_OK, "H14G-51 AMStreamEnumPins::Skip(0) at end = 0x%lx (expected S_OK)", (unsigned long)hr);
+            /* Win11 26100 (windows-26100-i386.tsv:21 amstream:amstream ok 4470): Skip(0) before end -> S_OK,
+             * Skip(rem) reaching end -> S_FALSE, Skip(0) at end -> S_FALSE, Skip(1) past end -> S_FALSE */
+            hr = IEnumPins_Skip(ep, 0);
+            CHECK(hr == S_OK, "AMStreamEnumPins::Skip(0) before end = 0x%lx (expected S_OK)", (unsigned long)hr);
+            hr = IEnumPins_Skip(ep, 1); /* 1 pin total -> Skip(1) reaches end: Win11 returns S_FALSE */
+            CHECK(hr == S_FALSE, "AMStreamEnumPins::Skip(rem) = 0x%lx (expected S_FALSE)", (unsigned long)hr);
+            hr = IEnumPins_Skip(ep, 0); /* Skip(0) on exhausted enum: Win11 returns S_FALSE */
+            CHECK(hr == S_FALSE, "AMStreamEnumPins::Skip(0) at end = 0x%lx (expected S_FALSE)", (unsigned long)hr);
             hr = IEnumPins_Skip(ep, 1); /* Skip(1) past end: MUST return S_FALSE */
-            CHECK(hr == S_FALSE, "H14G-51 AMStreamEnumPins::Skip(1) past end = 0x%lx (expected S_FALSE)", (unsigned long)hr);
+            CHECK(hr == S_FALSE, "AMStreamEnumPins::Skip(1) past end = 0x%lx (expected S_FALSE)", (unsigned long)hr);
             IEnumPins_Release(ep);
         }
 

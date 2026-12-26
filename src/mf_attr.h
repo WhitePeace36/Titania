@@ -451,17 +451,19 @@ protected:
     IMFMediaEventQueue_ *queue_ = nullptr;
 public:
     EventGen() { tt_mf_create_event_queue(&queue_); }
-    ~EventGen() { queue_->Shutdown(); queue_->Release(); }
-    HRESULT WINAPI GetEvent(DWORD flags, IMFMediaEvent_ **ev) override { return queue_->GetEvent(flags, ev); }
-    HRESULT WINAPI BeginGetEvent(IMFAsyncCallback_ *cb, tt::IUnknown *state) override { return queue_->BeginGetEvent(cb, state); }
-    HRESULT WINAPI EndGetEvent(IMFAsyncResult_ *result, IMFMediaEvent_ **ev) override { return queue_->EndGetEvent(result, ev); }
+    ~EventGen() { if (queue_) { queue_->Shutdown(); queue_->Release(); } }
+    bool event_queue_ok() const { return queue_ != nullptr; }
+    HRESULT WINAPI GetEvent(DWORD flags, IMFMediaEvent_ **ev) override { return queue_ ? queue_->GetEvent(flags, ev) : E_OUTOFMEMORY; }
+    HRESULT WINAPI BeginGetEvent(IMFAsyncCallback_ *cb, tt::IUnknown *state) override { return queue_ ? queue_->BeginGetEvent(cb, state) : E_OUTOFMEMORY; }
+    HRESULT WINAPI EndGetEvent(IMFAsyncResult_ *result, IMFMediaEvent_ **ev) override { return queue_ ? queue_->EndGetEvent(result, ev) : E_OUTOFMEMORY; }
     HRESULT WINAPI QueueEvent(MediaEventType type, const GUID &ext, HRESULT status, const PROPVARIANT *value) override
-    { return queue_->QueueEventParamVar(type, ext, status, value); }
+    { return queue_ ? queue_->QueueEventParamVar(type, ext, status, value) : E_OUTOFMEMORY; }
     HRESULT event(MediaEventType type, HRESULT status = S_OK, const PROPVARIANT *value = nullptr)
-    { static const GUID null = {}; return queue_->QueueEventParamVar(type, null, status, value); }
-    HRESULT event_unk(MediaEventType type, tt::IUnknown *unk) { static const GUID null = {}; return queue_->QueueEventParamUnk(type, null, S_OK, unk); }
+    { static const GUID null = {}; return queue_ ? queue_->QueueEventParamVar(type, null, status, value) : E_OUTOFMEMORY; }
+    HRESULT event_unk(MediaEventType type, tt::IUnknown *unk) { static const GUID null = {}; return queue_ ? queue_->QueueEventParamUnk(type, null, S_OK, unk) : E_OUTOFMEMORY; }
     HRESULT event_i8(MediaEventType type, LONGLONG v)
     {
+        if (!queue_) return E_OUTOFMEMORY;
         PROPVARIANT pv; memset(&pv, 0, sizeof pv);
         pv.vt = VT_I8; pv.hVal = v;
         return event(type, S_OK, &pv);

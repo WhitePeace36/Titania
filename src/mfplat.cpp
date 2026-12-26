@@ -1443,7 +1443,7 @@ class LegacyBuffer final : public tt::Com<LegacyBuffer, IMediaBuffer_> {
     BYTE *locked_ = nullptr;
     bool is_locked_ = false;
 public:
-    LegacyBuffer(IMFMediaBuffer_ *b, DWORD off) : buf_(b), offset_(off) { tt::AppCall app; b->AddRef(); }
+    LegacyBuffer(IMFMediaBuffer_ *b, DWORD off) : buf_(b), offset_(off) {}   /* adopts caller's pre-retained ref */
     ~LegacyBuffer()
     {
         if (is_locked_ && tt_probe_com_iface(buf_, 5, true)) { tt::AppCall app; buf_->Unlock(); }
@@ -1536,9 +1536,13 @@ static WINAPI HRESULT tt_MFCreateLegacyMediaBufferOnMFMediaBuffer(IMFSample_ *sa
     { tt::AppCall app; hr = buf->GetMaxLength(&max); }
     if (hr < 0) return hr;
     if (offset > max) return E_INVALIDARG;
+    tt::CallRefs refs;
+    { tt::AppCall app; buf->AddRef(); }
+    refs.hold(buf, [](void *p) { tt::com_release_safe(static_cast<IMFMediaBuffer_ *>(p)); });
     LegacyBuffer *lb = new (std::nothrow) LegacyBuffer(buf, offset);
     if (!lb) return E_OUTOFMEMORY;
-    *out = lb;
+    refs.give(buf);
+    if (!tt_poke(out, static_cast<IMediaBuffer_ *>(lb))) { lb->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -1548,7 +1552,7 @@ class BufferWrapper final : public tt::Com<BufferWrapper, IMFMediaBuffer_> {
     IMFMediaBuffer_ *inner_;
     DWORD offset_, max_, cur_;
 public:
-    BufferWrapper(IMFMediaBuffer_ *b, DWORD off, DWORD len) : inner_(b), offset_(off), max_(len), cur_(len) { tt::AppCall app; b->AddRef(); }
+    BufferWrapper(IMFMediaBuffer_ *b, DWORD off, DWORD len) : inner_(b), offset_(off), max_(len), cur_(len) {}   /* adopts caller's pre-retained ref */
     ~BufferWrapper() { tt::com_release_safe(inner_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaBuffer }); }
     HRESULT WINAPI Lock(BYTE **data, DWORD *max, DWORD *cur) override
@@ -1644,9 +1648,13 @@ static WINAPI HRESULT tt_MFCreateMediaBufferWrapper(IMFMediaBuffer_ *buf, DWORD 
     if (hr < 0) return hr;
     DWORD bound = cur < max ? cur : max;
     if (offset > bound || len > bound - offset) return E_INVALIDARG;
+    tt::CallRefs refs;
+    { tt::AppCall app; buf->AddRef(); }
+    refs.hold(buf, [](void *p) { tt::com_release_safe(static_cast<IMFMediaBuffer_ *>(p)); });
     BufferWrapper *bw = new (std::nothrow) BufferWrapper(buf, offset, len);
     if (!bw) return E_OUTOFMEMORY;
-    *out = bw;
+    refs.give(buf);
+    if (!tt_poke(out, static_cast<IMFMediaBuffer_ *>(bw))) { bw->Release(); return E_POINTER; }
     return S_OK;
 }
 

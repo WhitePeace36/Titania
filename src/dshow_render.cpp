@@ -4112,9 +4112,6 @@ HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, I
     constexpr DWORD offscreen_texture = VMR9AllocFlag_OffscreenSurface | VMR9AllocFlag_TextureSurface;
     if ((loc.dwFlags & offscreen_texture) == offscreen_texture) return E_INVALIDARG;   /* Win11: one kind of surface */
     if (req_n > VideoRenderer::kMaxVmrSurfaces) return E_OUTOFMEMORY;
-    /* Win11: fewer buffers than MinBuffers allocates none and succeeds */
-    if (req_n < loc.MinBuffers) { DWORD z = 0; tt_poke_copy(n, &z, sizeof z); return S_OK; }
-    if (!tt_mem_writable(s, (size_t)req_n * sizeof(*s))) return E_POINTER;
     tt::CallRefs refs;
     VideoRenderer::ApBox *dev_b = nullptr;
     {
@@ -4129,6 +4126,9 @@ HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, I
         }
     }
     if (!dev_b) return E_FAIL;
+    /* Win11: fewer buffers than MinBuffers allocates none and succeeds (checked after device presence) */
+    if (req_n < loc.MinBuffers) { DWORD z = 0; tt_poke_copy(n, &z, sizeof z); return S_OK; }
+    if (!tt_mem_writable(s, (size_t)req_n * sizeof(*s))) return E_POINTER;
     IDirect3DDevice9_ *dev = static_cast<IDirect3DDevice9_ *>(dev_b->p);
     if (!loc.Format) {
         loc.Format = D3DFMT_X8R8G8B8;   /* Win11 reports the format it picked */
@@ -5084,6 +5084,9 @@ public:
         {
             if (!bag) return S_OK;
             if (!tt_probe_com_iface(bag)) return E_POINTER;
+            tt::CallRefs self_pin;
+            r_->AddRef();
+            self_pin.hold(r_);
             GUID guid{};
             UINT id = WAVE_MAPPER_;
             VARIANT v;
@@ -5110,6 +5113,9 @@ public:
         {
             if (!bag) return S_OK;
             if (!tt_probe_com_slots(bag, { 4 })) return E_POINTER;
+            tt::CallRefs self_pin;
+            r_->AddRef();
+            self_pin.hold(r_);
             VARIANT v;
             tt_VariantInit(&v);
             if (r_->dsound_) {
@@ -5208,26 +5214,37 @@ public:
     struct AmDSoundStub final : IAMDirectSound_r_ {
         AudioRenderer *r_; explicit AmDSoundStub(AudioRenderer *r) : r_(r) {}
         DS_DELEGATE_UNKNOWN(r_)
+        static void ds_inflight_unwind(void *p)
+        {
+            if (!p) return;
+            AudioRenderer *ar = static_cast<AudioRenderer *>(p);
+            tt::PlainLock l(ar->dev_lock_);
+            if (--ar->ds_inflight_ == 0) pthread_cond_broadcast(&ar->ds_inflight_cv_);
+        }
         HRESULT WINAPI GetDirectSoundInterface(void **pp) override
         {
             if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
             *pp = nullptr;
+            tt::CallRefs self_pin;
+            r_->AddRef();
+            self_pin.hold(r_);
             IDirectSound_ *ds = nullptr;
             {
-                tt::NoSuspend ns;
+                tt::UnwindUndo ds_undo(nullptr, ds_inflight_unwind, /*at_end=*/true);
                 {
                     tt::ScopedLock l(r_->dev_lock_);
                     ds = r_->ds_;
-                    if (ds) r_->ds_inflight_++;
+                    if (ds) { r_->ds_inflight_++; ds_undo.held(r_); }
                 }
                 if (!ds) return VFW_E_NOT_CONNECTED;
-                ds->AddRef();
+                if (tt_probe_com_slots(ds, { 1 }, false)) { tt::AppCall app; ds->AddRef(); }
                 {
                     tt::ScopedLock l(r_->dev_lock_);
+                    ds_undo.end();
                     if (--r_->ds_inflight_ == 0) pthread_cond_broadcast(&r_->ds_inflight_cv_);
                 }
             }
-            *pp = ds;
+            if (!tt_poke(pp, (void *)ds)) { tt::com_release_safe(ds); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI GetPrimaryBufferInterface(void **pp) override
@@ -5240,22 +5257,26 @@ public:
         {
             if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
             *pp = nullptr;
+            tt::CallRefs self_pin;
+            r_->AddRef();
+            self_pin.hold(r_);
             IDirectSoundBuffer_ *buf = nullptr;
             {
-                tt::NoSuspend ns;
+                tt::UnwindUndo ds_undo(nullptr, ds_inflight_unwind, /*at_end=*/true);
                 {
                     tt::ScopedLock l(r_->dev_lock_);
                     buf = r_->buf_;
-                    if (buf) r_->ds_inflight_++;
+                    if (buf) { r_->ds_inflight_++; ds_undo.held(r_); }
                 }
                 if (!buf) return VFW_E_NOT_CONNECTED;
-                buf->AddRef();
+                if (tt_probe_com_slots(buf, { 1 }, false)) { tt::AppCall app; buf->AddRef(); }
                 {
                     tt::ScopedLock l(r_->dev_lock_);
+                    ds_undo.end();
                     if (--r_->ds_inflight_ == 0) pthread_cond_broadcast(&r_->ds_inflight_cv_);
                 }
             }
-            *pp = buf;
+            if (!tt_poke(pp, (void *)buf)) { tt::com_release_safe(buf); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI ReleaseDirectSoundInterface(void *p) override

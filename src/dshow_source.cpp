@@ -1091,6 +1091,9 @@ public:
      * NewSegment, or message-pumping thread_join (prevents AB-BA deadlock with downstream Receive). */
     HRESULT WINAPI Stop() override
     {
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         tt::UnwindLock sl(state_lock_);
         tt::CallRefs refs;
         std::vector<IMemAllocator_ *> allocs;
@@ -1122,6 +1125,9 @@ public:
     }
     HRESULT WINAPI Pause() override
     {
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         tt::UnwindLock sl(state_lock_);
         tt::CallRefs refs;
         std::vector<IMemAllocator_ *> allocs;

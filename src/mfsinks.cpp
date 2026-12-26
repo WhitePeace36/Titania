@@ -94,9 +94,9 @@ public:
     {
         out.reset();
         if (!p) return true;
-        ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
-        if (!b) return false;
         { tt::AppCall app; p->AddRef(); }
+        ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
+        if (!b) { tt::com_release_safe(p); return false; }
         out.b_ = b;
         return true;
     }
@@ -105,6 +105,7 @@ public:
     explicit operator bool() const { return b_ && b_->ptr; }
     void reset() { if (b_) { ComBox<T> *t = b_; b_ = nullptr; t->drop(); } }
     ComBox<T> *take_box() { ComBox<T> *t = b_; b_ = nullptr; return t; }
+    void attach_box(ComBox<T> *b) { reset(); b_ = b; }
     T *export_ref() const { T *p = get(); if (p) { tt::AppCall app; p->AddRef(); } return p; }
 };
 }   /* namespace */
@@ -540,7 +541,7 @@ public:
         tt::UnwindUndo pin_undo(nullptr, [](void *p) { if (p) static_cast<Sink *>(p)->Release(); });
         tt::UnwindUndo timer_undo(nullptr, timer_sched_unwound, /*at_end=*/true);
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (shutdown_ || (state_ != RUNNING && state_ != PAUSED) || !r_->use_clock_timer() || !timer_ || timer_active_) return;
             while (!items_.empty() && !items_.front().sample) {
                 Item m = items_.front();
@@ -678,7 +679,7 @@ public:
             IMFSample_ *smp = nullptr;
             Renderer::Due d = Renderer::WAIT;
             {
-                tt::ScopedLock l(lock_);
+                tt::UnwindLock l(lock_);
                 if (items_.empty() || state_ != RUNNING || shutdown_) continue;
                 if (!items_.front().sample) {   /* a marker: everything before it was rendered (and presented) */
                     DWORD wait_ms = 5;
@@ -697,7 +698,6 @@ public:
                 if (r_->rateless()) {
                     d = Renderer::RENDER;
                 } else {
-                    tt_unwind_entry ul(&lock_, tt::unlock_held);
                     d = r_->due(smp, now, &wait_ms);
                 }
                 if (d == Renderer::WAIT) {
@@ -714,7 +714,7 @@ public:
                 tt::com_release_safe(smp);
             }
             {
-                tt::ScopedLock l(lock_);
+                tt::UnwindLock l(lock_);
                 if (d == Renderer::RENDER) render_over_locked();
                 request_more();
             }
@@ -1354,7 +1354,7 @@ HRESULT WINAPI StreamSink::PlaceMarker(DWORD type, const PROPVARIANT *value, con
     }
     bool need_sched = false;
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) { prop_clear(&i.context); return MF_E_STREAMSINK_REMOVED; }
         if (type == 1 /* MFSTREAMSINK_MARKER_ENDOFSEGMENT */) {
             sink->eos_pending_ = true;
@@ -1811,24 +1811,10 @@ public:
     bool ignore_clock_ = false;
     LONGLONG offset_ = 0;
     GUID major_ = {};
-    Grabber(IMFMediaType_ *t, IMFSampleGrabberSinkCallback_ *cb, IMFAttributes_ *attrs) : type_(t)
-    {
-        { tt::AppCall app; t->AddRef(); }
-        if (tt_probe_com_iface(cb, 3, true)) {
-            ComRef<IMFSampleGrabberSinkCallback_>::retain(cb, cb_);
-            IMFSampleGrabberSinkCallback2_ *c2 = nullptr;
-            HRESULT qhr;
-            { tt::AppCall app; qhr = cb->QueryInterface(IID_IMFSampleGrabberSinkCallback2, (void **)&c2); }
-            if (qhr >= 0 && c2 && tt_probe_com_iface(c2, 12, true))
-                ComRef<IMFSampleGrabberSinkCallback2_>::adopt(c2, cb2_);
-            else if (qhr >= 0 && c2 && tt_probe_com_iface(c2, 3, true)) { tt::AppCall app; c2->Release(); }
-        }
-        UINT v = 0;
-        if (attrs && attrs->GetUINT32(MF_SAMPLEGRABBERSINK_IGNORE_CLOCK, &v) >= 0) ignore_clock_ = v != 0;
-        ULONGLONG off = 0;
-        if (attrs && attrs->GetUINT64(MF_SAMPLEGRABBERSINK_SAMPLE_TIME_OFFSET, &off) >= 0) offset_ = (LONGLONG)off;
-        { tt::AppCall app; t->GetGUID(MF_MT_MAJOR_TYPE, &major_); }
-    }
+    /* Adopts pre-retained type_/cb_/cb2_ prepared off-ctor so guest SEH unwind never leaks `this` or earlier refs. */
+    Grabber(IMFMediaType_ *t, ComRef<IMFSampleGrabberSinkCallback_> cb, ComRef<IMFSampleGrabberSinkCallback2_> cb2,
+            bool ignore_clock, LONGLONG offset, const GUID &major)
+        : type_(t), cb_(std::move(cb)), cb2_(std::move(cb2)), ignore_clock_(ignore_clock), offset_(offset), major_(major) {}
     ~Grabber() { { tt::AppCall app; type_->Release(); } cb_.reset(); cb2_.reset(); pthread_mutex_destroy(&cb_lock_); }
     ComRef<IMFSampleGrabberSinkCallback_> acquire_cb()
     {
@@ -1928,8 +1914,57 @@ HRESULT create_grabber(IMFAttributes_ *attrs, IMFMediaSink_ **out)
     ComRef<IMFSampleGrabberSinkCallback_> cb = act->grabber_cb_;
     if (!t || !cb || !tt_probe_com_iface(t.get(), 3, true) || !tt_probe_com_iface(cb.get(), 3, true))
         return E_UNEXPECTED_;
-    Grabber *g = new (std::nothrow) Grabber(t.get(), cb.get(), attrs);
-    if (!g) return E_OUTOFMEMORY;
+    tt::CallRefs refs;
+    IMFMediaType_ *raw_t = t.get();
+    { tt::AppCall app; raw_t->AddRef(); }
+    refs.hold(raw_t, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
+    ComRef<IMFSampleGrabberSinkCallback_> gcb;
+    ComRef<IMFSampleGrabberSinkCallback2_> gcb2;
+    if (tt_probe_com_iface(cb.get(), 3, true)) {
+        if (!ComRef<IMFSampleGrabberSinkCallback_>::retain(cb.get(), gcb)) return E_OUTOFMEMORY;
+        auto *b1 = gcb.take_box();
+        refs.hold(b1, [](void *p) { static_cast<ComBox<IMFSampleGrabberSinkCallback_> *>(p)->drop(); });
+        IMFSampleGrabberSinkCallback2_ *c2 = nullptr;
+        HRESULT qhr;
+        { tt::AppCall app; qhr = cb.get()->QueryInterface(IID_IMFSampleGrabberSinkCallback2, (void **)&c2); }
+        if (qhr >= 0 && c2 && tt_probe_com_iface(c2, 12, true)) {
+            if (ComRef<IMFSampleGrabberSinkCallback2_>::adopt(c2, gcb2)) {
+                auto *b2 = gcb2.take_box();
+                refs.hold(b2, [](void *p) { static_cast<ComBox<IMFSampleGrabberSinkCallback2_> *>(p)->drop(); });
+                gcb2.attach_box(b2);
+            } else {
+                tt::com_release_safe(c2);
+            }
+        } else if (qhr >= 0 && c2 && tt_probe_com_iface(c2, 3, true)) {
+            tt::AppCall app;
+            c2->Release();
+        }
+        gcb.attach_box(b1);
+    }
+    bool ignore_clock = false;
+    UINT v = 0;
+    if (attrs && attrs->GetUINT32(MF_SAMPLEGRABBERSINK_IGNORE_CLOCK, &v) >= 0) ignore_clock = v != 0;
+    LONGLONG offset = 0;
+    ULONGLONG off = 0;
+    if (attrs && attrs->GetUINT64(MF_SAMPLEGRABBERSINK_SAMPLE_TIME_OFFSET, &off) >= 0) offset = (LONGLONG)off;
+    GUID major = {};
+    { tt::AppCall app; raw_t->GetGUID(MF_MT_MAJOR_TYPE, &major); }
+    auto *b2_box = gcb2.take_box();
+    auto *b1_box = gcb.take_box();
+    ComRef<IMFSampleGrabberSinkCallback_> adopt_cb;
+    ComRef<IMFSampleGrabberSinkCallback2_> adopt_cb2;
+    if (b1_box) adopt_cb.attach_box(b1_box);
+    if (b2_box) adopt_cb2.attach_box(b2_box);
+    Grabber *g = new (std::nothrow) Grabber(raw_t, std::move(adopt_cb), std::move(adopt_cb2), ignore_clock, offset, major);
+    if (!g) {
+        /* Grabber failed to allocate: adopt_cb/adopt_cb2 are still owned by refs, detach before locals drop */
+        (void)adopt_cb.take_box();
+        (void)adopt_cb2.take_box();
+        return E_OUTOFMEMORY;
+    }
+    if (b2_box) refs.give(b2_box);
+    if (b1_box) refs.give(b1_box);
+    refs.give(raw_t);
     Sink *s = new (std::nothrow) Sink(g);
     if (!s) { delete g; return E_OUTOFMEMORY; }
     s->current_ = t;
