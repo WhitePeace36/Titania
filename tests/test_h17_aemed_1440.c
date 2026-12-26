@@ -774,6 +774,16 @@ static void test_shell32_pidl(void)
         FakeShellItem2 item;
         memset(&item, 0, sizeof(item)); item.vtbl = &g_fsi_vtbl; item.refs = 1; item.dst_ps = &dst_ps;
 
+        typedef HRESULT (WINAPI *fn_advise)(void *, void *, DWORD *);
+        typedef HRESULT (WINAPI *fn_unadvise)(void *, DWORD);
+        FakePropStore adv_sink;
+        memset(&adv_sink, 0, sizeof(adv_sink)); adv_sink.vtbl = &g_fps_vtbl; adv_sink.refs = 1;
+        DWORD adv_cookie = 0;
+        hr = ((fn_advise)ts_vt[3])(ts, &adv_sink, &adv_cookie);
+        check(hr == S_OK && adv_cookie != 0, "shell32: ITransferSource::Advise");
+        check(adv_sink.qi_iid_ok == 1, "shell32: R1 ITransferSource::Advise IID is guest-addressable");
+        if (adv_cookie) ((fn_unadvise)ts_vt[4])(ts, adv_cookie);
+
         hr = ((fn_set_props)ts_vt[5])(ts, &src_ps);
         check(hr == S_OK, "shell32: ITransferSource::SetProperties");
         void *out_item = NULL;

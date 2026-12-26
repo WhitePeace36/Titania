@@ -691,7 +691,8 @@ public:
         SelfPin pin(this);
         ITransferAdviseSink *sink = nullptr;
         HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall app; qhr = psink->QueryInterface(IID_ITransferAdviseSink, (void **)&sink); }
+        GUID iid_tas = IID_ITransferAdviseSink;
+        { tt::AppCall app; qhr = psink->QueryInterface(iid_tas, (void **)&sink); }
         if (qhr < 0 || !sink) {
             sink = psink;
             { tt::AppCall app; sink->AddRef(); }

@@ -382,7 +382,7 @@ template <class T> struct BoxVec {
     std::vector<T> *v;
     tt::UnwindUndo u;
     __attribute__((always_inline)) BoxVec() : v(new (std::nothrow) std::vector<T>()),
-        u(v, [](void *p) { delete static_cast<std::vector<T> *>(p); }, true) {}
+        u(v, [](void *p) { delete static_cast<std::vector<T> *>(p); }, false) {}
     __attribute__((always_inline)) ~BoxVec() { u.end(); delete v; }
     BoxVec(const BoxVec &) = delete;
     BoxVec &operator=(const BoxVec &) = delete;

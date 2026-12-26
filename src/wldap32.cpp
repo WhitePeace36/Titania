@@ -418,15 +418,11 @@ static void track_add(std::unordered_set<T> &set, T p)
 }
 
 template <typename T>
-static bool track_take(std::unordered_set<T> &set, T p, bool plain = false)
+static bool track_take(std::unordered_set<T> &set, T p)
 {
     if (!p) return false;
-    if (plain) tt_mutex_lock_plain(&g_allocs.lock);
-    else pthread_mutex_lock(&g_allocs.lock);
-    bool erased = set.erase(p) > 0;
-    if (plain) tt_mutex_unlock_plain(&g_allocs.lock);
-    else pthread_mutex_unlock(&g_allocs.lock);
-    return erased;
+    tt::ScopedLock l(g_allocs.lock);
+    return set.erase(p) > 0;
 }
 
 template <typename T>
@@ -828,30 +824,29 @@ static LDAPMessage_ *alloc_ldap_msg(LDAP_ *ld, MsgData *data)
     return m;
 }
 
-static void free_ldap_msg_chain_untracked(LDAPMessage_ *m, bool plain = false)
+static void free_ldap_msg_chain_untracked(LDAPMessage_ *m)
 {
     while (m) {
         LDAPMessage_ *next = m->lm_chain ? m->lm_chain : m->lm_next;
         MsgData *md = nullptr;
-        if (plain) tt_mutex_lock_plain(&g_allocs.lock);
-        else pthread_mutex_lock(&g_allocs.lock);
-        auto it = g_allocs.msg_nodes.find(m);
-        if (it != g_allocs.msg_nodes.end()) {
-            md = it->second;
-            g_allocs.msg_nodes.erase(it);
+        {
+            tt::ScopedLock l(g_allocs.lock);
+            auto it = g_allocs.msg_nodes.find(m);
+            if (it != g_allocs.msg_nodes.end()) {
+                md = it->second;
+                g_allocs.msg_nodes.erase(it);
+            }
         }
-        if (plain) tt_mutex_unlock_plain(&g_allocs.lock);
-        else pthread_mutex_unlock(&g_allocs.lock);
         msg_data_release(md);
         tt_heap_free(m);
         m = next;
     }
 }
 
-static bool free_ldap_msg_chain_tracked(LDAPMessage_ *m, bool plain = false)
+static bool free_ldap_msg_chain_tracked(LDAPMessage_ *m)
 {
-    if (!track_take(g_allocs.msgs, m, plain)) return false;
-    free_ldap_msg_chain_untracked(m, plain);
+    if (!track_take(g_allocs.msgs, m)) return false;
+    free_ldap_msg_chain_untracked(m);
     return true;
 }
 
