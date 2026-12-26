@@ -579,6 +579,8 @@ static pthread_mutex_t names_lock = PTHREAD_MUTEX_INITIALIZER;
 static pci_name_cache_entry names_cache[8];
 static int names_count;
 static bool names_loaded;
+static char names_bid[37];
+static bool names_have_bid;
 /* vendor and device names from pci.ids (cached up to 8 PCI devices per boot to avoid 1.8 MB scans on warm start) */
 static void pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *dname, size_t dn)
 {
@@ -588,21 +590,20 @@ static void pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *
         return;
     }
     tt::ScopedLock l(names_lock);
-    char bid[37] = {};
-    bool have_bid = tt_boot_id(bid);
-    const char *rt = tt_rt_dir();
-    const std::string rt_path = (rt && *rt) ? (std::string(rt) + "/pci-names") : std::string();
     if (!names_loaded) {
         names_loaded = true;
-        if (have_bid) {
+        names_have_bid = tt_boot_id(names_bid);
+        if (names_have_bid) {
+            const char *rt = tt_rt_dir();
             std::vector<uint8_t> raw;
-            bool ok = !rt_path.empty() ? tt_cache_read_file(rt_path.c_str(), 1, raw, 64u << 10) : tt_cache_read("pci-names", 1, raw);
+            bool ok = (rt && *rt) ? tt_cache_read_file((std::string(rt) + "/pci-names").c_str(), 1, raw, 64u << 10)
+                                  : tt_cache_read("pci-names", 1, raw);
             if (ok && raw.size() >= sizeof(tt_cache_head) + sizeof(pci_name_disk_hdr)) {
                 const uint8_t *body = raw.data() + sizeof(tt_cache_head);
                 size_t blen = raw.size() - sizeof(tt_cache_head);
                 pci_name_disk_hdr hdr;
                 memcpy(&hdr, body, sizeof hdr);
-                if (!memcmp(hdr.boot, bid, 36) && hdr.count <= 8 &&
+                if (!memcmp(hdr.boot, names_bid, 36) && hdr.count <= 8 &&
                     blen == sizeof hdr + (size_t)hdr.count * sizeof(pci_name_cache_entry)) {
                     if (hdr.count) memcpy(names_cache, body + sizeof hdr, (size_t)hdr.count * sizeof(pci_name_cache_entry));
                     for (uint32_t i = 0; i < hdr.count; i++) {
@@ -624,10 +625,12 @@ static void pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *
     }
     pci_name_cache_entry entry = {};
     entry.key = key;
+    bool opened = false;
     static const char *const files[] = { "/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids", "/usr/share/pci.ids" };
     for (const char *f : files) {
         FILE *fp = fopen(f, "re");
         if (!fp) continue;
+        opened = true;
         char line[512];
         bool in_vendor = false;
         while (fgets(line, sizeof line, fp)) {
@@ -656,13 +659,14 @@ static void pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *
     }
     int slot = names_count < 8 ? names_count++ : 7;
     names_cache[slot] = entry;
-    if (have_bid && names_count > 0) {
+    if (opened && names_have_bid && names_count > 0) {
         pci_name_disk_hdr hdr = {};
-        memcpy(hdr.boot, bid, 36);
+        memcpy(hdr.boot, names_bid, 36);
         hdr.count = (uint32_t)names_count;
         std::string buf((const char *)&hdr, sizeof hdr);
         buf.append((const char *)names_cache, (size_t)names_count * sizeof(pci_name_cache_entry));
-        if (!rt_path.empty()) tt_cache_write_file(rt_path.c_str(), 1, buf, 0600);
+        const char *rt = tt_rt_dir();
+        if (rt && *rt) tt_cache_write_file((std::string(rt) + "/pci-names").c_str(), 1, buf, 0600);
         else tt_cache_write("pci-names", 1, buf);
     }
     if (vname && vn) snprintf(vname, vn, "%s", entry.ven);
@@ -1095,8 +1099,6 @@ static void probe_vk_gpu_names_child(std::vector<vk_gpu_name_rec> &out)
     close(fd[0]);
     if (fd[1] >= 0) close(fd[1]);
 }
-
-extern const char *tt_rt_dir(void);   /* hbroker.cpp */
 
 static const std::vector<vk_gpu_name_rec> &vk_gpu_names_cached(void)
 {

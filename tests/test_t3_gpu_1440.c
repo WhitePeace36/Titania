@@ -127,6 +127,43 @@ static void test_vk_win32_handle_veh(void)
             CHECK(hc1 == hc0, "mem RO VEH longjmp leaked NT handle: %lu -> %lu", (unsigned long)hc0, (unsigned long)hc1);
             vkFreeMemory(dev, mem, NULL);
         }
+
+        /* 1c. Named (>SSO) + D3D11_TEXTURE_BIT (keyed-mutex) VEH longjmp unwind: zero NT handle leak and
+         *     clean follow-up export (pins R1 finding #1: no live C++ destructors across ext_write_handle_out) */
+        struct { VkStructureType sType; const void *pNext; const SECURITY_ATTRIBUTES *pAttributes; DWORD dwAccess; LPCWSTR name; } win32_info = {
+            (VkStructureType)1000073001, NULL, NULL, 0x10000000u,
+            L"Local\\titania_t3_gpu_r1_long_named_export_handle_beyond_sso_1440"
+        };
+        VkExportMemoryAllocateInfo emai_nm = {
+            VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &win32_info,
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT | VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT
+        };
+        VkMemoryAllocateInfo mai_nm = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &emai_nm, 65536, 0 };
+        VkDeviceMemory mem_nm = VK_NULL_HANDLE;
+        if (vkAllocateMemory(dev, &mai_nm, NULL, &mem_nm) == VK_SUCCESS && mem_nm) {
+            struct { VkStructureType sType; const void *pNext; VkDeviceMemory mem; VkExternalMemoryHandleTypeFlagBits ht; } gmhi_nm =
+                { (VkStructureType)1000073004, NULL, mem_nm, VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT };
+            DWORD old = 0, hc0 = 0, hc1 = 0;
+            VirtualProtect(g_ro_page, 4096, PAGE_READONLY, &old);
+            GetProcessHandleCount(GetCurrentProcess(), &hc0);
+            g_raised = 0; g_veh_mode = 2;
+            int unwound = 0;
+            if (!setjmp(g_jb)) {
+                (void)fn_gmh(dev, &gmhi_nm, (HANDLE *)g_ro_page);
+            } else {
+                unwound = 1;
+            }
+            g_veh_mode = 0;
+            GetProcessHandleCount(GetCurrentProcess(), &hc1);
+            CHECK(unwound == 1 && g_raised == 1, "named/km RO VEH longjmp: unwound=%d raised=%ld", unwound, (long)g_raised);
+            CHECK(hc1 == hc0, "named/km RO VEH longjmp leaked NT handle: %lu -> %lu", (unsigned long)hc0, (unsigned long)hc1);
+            /* Follow-up valid export must still succeed with vk_lock clean */
+            HANDLE h_ok = NULL;
+            VkResult r2 = fn_gmh(dev, &gmhi_nm, &h_ok);
+            CHECK(r2 == VK_SUCCESS && h_ok != NULL, "named/km post-unwind export: r=%d h=%p", r2, h_ok);
+            if (h_ok) CloseHandle(h_ok);
+            vkFreeMemory(dev, mem_nm, NULL);
+        }
     }
 
     /* 2. Semaphore NT handle: VEH unprotects PAGE_READONLY -> VK_SUCCESS, raised==1, valid handle */
