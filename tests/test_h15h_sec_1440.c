@@ -450,6 +450,68 @@ static void test_h15h_10_sam_sec(void)
         CHECK(st == STATUS_ACCESS_DENIED || st == STATUS_PRIVILEGE_NOT_HELD,
               "H15H-10: Set(SACL) without priv/right denied (st=0x%08lx)", (unsigned long)st);
 
+        /* Review follow-up: SamCreateUser2/Group/AliasInDomain with ACCESS_SYSTEM_SECURITY without priv must fail cleanly without bumping DomainModifiedCount or creating object */
+        typedef struct { ULONG RelativeId; LSA_US_T Name; } SAM_RID_ENUM_T;
+        typedef struct { int64_t DomainModifiedCount; int64_t CreationTime; } SAM_DOM_MOD_T;
+        typedef LONG (WINAPI *pEnumDom)(HANDLE, ULONG *, void **, ULONG, ULONG *);
+        typedef LONG (WINAPI *pLookupDom)(HANDLE, LSA_US_T *, void **);
+        typedef LONG (WINAPI *pOpenDom)(HANDLE, ACCESS_MASK, void *, PHANDLE);
+        typedef LONG (WINAPI *pQueryDom)(HANDLE, ULONG, void **);
+        typedef LONG (WINAPI *pCreateUser2)(HANDLE, LSA_US_T *, ULONG, ACCESS_MASK, PHANDLE, ULONG *, ULONG *);
+        typedef LONG (WINAPI *pCreateGrp)(HANDLE, LSA_US_T *, ACCESS_MASK, PHANDLE, ULONG *);
+        typedef LONG (WINAPI *pCreateAli)(HANDLE, LSA_US_T *, ACCESS_MASK, PHANDLE, ULONG *);
+        typedef LONG (WINAPI *pDelUser)(HANDLE);
+        pEnumDom     fnEnumDom  = (pEnumDom)GetProcAddress(sam, "SamEnumerateDomainsInSamServer");
+        pLookupDom   fnLookDom  = (pLookupDom)GetProcAddress(sam, "SamLookupDomainInSamServer");
+        pOpenDom     fnOpenDom  = (pOpenDom)GetProcAddress(sam, "SamOpenDomain");
+        pQueryDom    fnQDom     = (pQueryDom)GetProcAddress(sam, "SamQueryInformationDomain");
+        pCreateUser2 fnCUser2   = (pCreateUser2)GetProcAddress(sam, "SamCreateUser2InDomain");
+        pCreateGrp   fnCGrp     = (pCreateGrp)GetProcAddress(sam, "SamCreateGroupInDomain");
+        pCreateAli   fnCAli     = (pCreateAli)GetProcAddress(sam, "SamCreateAliasInDomain");
+        pDelUser     fnDelU     = (pDelUser)GetProcAddress(sam, "SamDeleteUser");
+        if (fnEnumDom && fnLookDom && fnOpenDom && fnQDom && fnCUser2 && fnCGrp && fnCAli && fnDelU) {
+            ULONG ctx = 0, cnt = 0;
+            SAM_RID_ENUM_T *doms = NULL;
+            if (fnEnumDom(h_all, &ctx, (void **)&doms, 65536, &cnt) == 0 && doms && cnt > 0) {
+                void *dsid = NULL;
+                if (fnLookDom(h_all, &doms[0].Name, &dsid) == 0 && dsid) {
+                    HANDLE hdom = NULL;
+                    if (fnOpenDom(h_all, 0x000F07FFu, dsid, &hdom) == 0 && hdom) {
+                        SAM_DOM_MOD_T *m0 = NULL, *m1 = NULL;
+                        CHECK(fnQDom(hdom, 8, (void **)&m0) == 0 && m0, "H15H-10: QueryDomMod before");
+                        int64_t before_mod = m0 ? m0->DomainModifiedCount : -1;
+                        if (m0) fnFree(m0);
+
+                        WCHAR uname[] = L"H15H10NoPrivU", gname[] = L"H15H10NoPrivG", aname[] = L"H15H10NoPrivA";
+                        LSA_US_T us_u = { (USHORT)(wcslen(uname) * 2), (USHORT)((wcslen(uname) + 1) * 2), uname };
+                        LSA_US_T us_g = { (USHORT)(wcslen(gname) * 2), (USHORT)((wcslen(gname) + 1) * 2), gname };
+                        LSA_US_T us_a = { (USHORT)(wcslen(aname) * 2), (USHORT)((wcslen(aname) + 1) * 2), aname };
+                        HANDLE hu = NULL, hg = NULL, ha = NULL;
+                        ULONG ga = 0, rid = 0;
+                        CHECK(fnCUser2(hdom, &us_u, 0x10, ACCESS_SYSTEM_SECURITY | 0x000F07FFu, &hu, &ga, &rid) == STATUS_PRIVILEGE_NOT_HELD && !hu && !rid,
+                              "H15H-10: CreateUser2(ACCESS_SYSTEM_SECURITY) without priv -> C0000061");
+                        CHECK(fnCGrp(hdom, &us_g, ACCESS_SYSTEM_SECURITY | 0x000F001Fu, &hg, &rid) == STATUS_PRIVILEGE_NOT_HELD && !hg && !rid,
+                              "H15H-10: CreateGroup(ACCESS_SYSTEM_SECURITY) without priv -> C0000061");
+                        CHECK(fnCAli(hdom, &us_a, ACCESS_SYSTEM_SECURITY | 0x000F001Fu, &ha, &rid) == STATUS_PRIVILEGE_NOT_HELD && !ha && !rid,
+                              "H15H-10: CreateAlias(ACCESS_SYSTEM_SECURITY) without priv -> C0000061");
+
+                        CHECK(fnQDom(hdom, 8, (void **)&m1) == 0 && m1 && m1->DomainModifiedCount == before_mod,
+                              "H15H-10: DomainModifiedCount unchanged after failed creates (%lld vs %lld)",
+                              m1 ? (long long)m1->DomainModifiedCount : -1LL, (long long)before_mod);
+                        if (m1) fnFree(m1);
+
+                        /* Verify user was not created: normal create with same name succeeds */
+                        CHECK(fnCUser2(hdom, &us_u, 0x10, 0x000F07FFu, &hu, &ga, &rid) == 0 && hu && rid,
+                              "H15H-10: normal CreateUser2 succeeds after denied attempt");
+                        if (hu) fnDelU(hu);
+                        fnClose(hdom);
+                    }
+                    fnFree(dsid);
+                }
+                fnFree(doms);
+            }
+        }
+
         fnClose(h_all);
     }
     FreeLibrary(sam);

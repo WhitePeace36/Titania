@@ -1484,6 +1484,8 @@ static WINAPI NTSTATUS tt_SamCreateUser2InDomain(HANDLE DomainHandle, UNICODE_ST
     std::u16string name;
     if (!probe_ustr(AccountName, name, false) || name.empty()) return ST_INVALID_PARAMETER;
     if (AccountType == 0) AccountType = 0x00000010u; /* USER_NORMAL_ACCOUNT */
+    ACCESS_MASK ug = 0;
+    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, 0x000F07FFu, ug)) return ast;
 
     HANDLE uh = nullptr;
     ACCESS_MASK granted = 0;
@@ -1507,11 +1509,6 @@ static WINAPI NTSTATUS tt_SamCreateUser2InDomain(HANDLE DomainHandle, UNICODE_ST
         d.users[rid] = std::move(u);
         d.modified_count++;
 
-        ACCESS_MASK ug = 0;
-        if (NTSTATUS ast = sam_resolve_access(DesiredAccess, 0x000F07FFu, ug)) {
-            d.users.erase(rid);
-            return ast;
-        }
         SamHandleEntry ue;
         ue.kind = SAM_OBJ_USER;
         ue.domain_idx = e.domain_idx;
@@ -1853,6 +1850,8 @@ static WINAPI NTSTATUS tt_SamCreateGroupInDomain(HANDLE DomainHandle, UNICODE_ST
     *RelativeId = 0;
     std::u16string gname;
     if (!probe_ustr(Name, gname, false) || gname.empty()) return ST_INVALID_PARAMETER;
+    ACCESS_MASK gg = 0;
+    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, 0x000F001Fu, gg)) return ast;
 
     HANDLE gh = nullptr;
     ULONG rid = 0;
@@ -1874,11 +1873,6 @@ static WINAPI NTSTATUS tt_SamCreateGroupInDomain(HANDLE DomainHandle, UNICODE_ST
         d.groups[rid] = std::move(g);
         d.modified_count++;
 
-        ACCESS_MASK gg = 0;
-        if (NTSTATUS ast = sam_resolve_access(DesiredAccess, 0x000F001Fu, gg)) {
-            d.groups.erase(rid);
-            return ast;
-        }
         SamHandleEntry ge;
         ge.kind = SAM_OBJ_GROUP;
         ge.domain_idx = e.domain_idx;
@@ -2180,6 +2174,8 @@ static WINAPI NTSTATUS tt_SamCreateAliasInDomain(HANDLE DomainHandle, UNICODE_ST
     *RelativeId = 0;
     std::u16string aname;
     if (!probe_ustr(AccountName, aname, false) || aname.empty()) return ST_INVALID_PARAMETER;
+    ACCESS_MASK ag = 0;
+    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, 0x000F001Fu, ag)) return ast;
 
     HANDLE ah = nullptr;
     ULONG rid = 0;
@@ -2201,11 +2197,6 @@ static WINAPI NTSTATUS tt_SamCreateAliasInDomain(HANDLE DomainHandle, UNICODE_ST
         d.aliases[rid] = std::move(a);
         d.modified_count++;
 
-        ACCESS_MASK ag = 0;
-        if (NTSTATUS ast = sam_resolve_access(DesiredAccess, 0x000F001Fu, ag)) {
-            d.aliases.erase(rid);
-            return ast;
-        }
         SamHandleEntry ae;
         ae.kind = SAM_OBJ_ALIAS;
         ae.domain_idx = e.domain_idx;
