@@ -259,6 +259,14 @@ static void test_sib_h16p_6_nt_job_oa(void)
     /* Internal ntdll_obj.cpp syscalls must remain clamped on non-LAA i386 */
     st = pCreateEv(&hbad, EVENT_ALL_ACCESS, (OA_ *)(uintptr_t)0x80000000u, 0, FALSE);
     CHECK((ULONG)st == 0xC0000005u, "NtCreateEvent(0x80000000 OA) st=%#lx", (unsigned long)st);
+#else
+    /* Review F4: x64 NtCreateEventPair calls tt_nt_object_name directly and must stay clamped above 0x7FFFFFFEFFFF */
+    typedef LONG (WINAPI *create_ep_t)(HANDLE *, ACCESS_MASK, OA_ *);
+    create_ep_t pCreateEP = (create_ep_t)(void *)GetProcAddress(nt, "NtCreateEventPair");
+    if (pCreateEP) {
+        st = pCreateEP(&hbad, 0x1F0000u, (OA_ *)(uintptr_t)0xFFFFFFFFFF600000ULL);
+        CHECK((ULONG)st == 0xC0000005u, "NtCreateEventPair(vsyscall OA) st=%#lx (expected C0000005)", (unsigned long)st);
+    }
 #endif
 }
 
@@ -372,6 +380,37 @@ static void test_sib_h16p_10_xstate(void)
     if (ok && ctx) {
         ctx->ContextFlags = CONTEXT_ALL | TT_CTX_XSTATE;
         CHECK(GetThreadContext(GetCurrentThread(), ctx), "GetThreadContext(CONTEXT_XSTATE)");
+
+        /* Review F3: user-space CONTEXT with crafted XState.Offset targeting > tt_probe_user_max() must fail C0000005/C000000D */
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        typedef LONG (WINAPI *nt_cont_t)(CONTEXT *, BOOLEAN);
+        nt_cont_t pNtContinue = (nt_cont_t)(void *)GetProcAddress(nt, "NtContinue");
+        if (pNtContinue) {
+            typedef struct { LONG Offset; ULONG Length; } CTX_CHUNK_;
+            typedef struct { CTX_CHUNK_ All, Legacy, XState; } CTX_EX_;
+            CTX_EX_ *ex = (CTX_EX_ *)(ctx + 1);
+            CTX_EX_ saved_ex = *ex;
+            /* Craft XState.Offset so exp + XState.Offset lands > tt_probe_user_max() (0x80000000 on i386 or > 0x7FFFFFFEFFFF on x64) */
+#ifndef _WIN64
+            uintptr_t exp_addr = (uintptr_t)ex;
+            if (exp_addr < 0x80000000u) {
+                /* Offset must be >= sizeof(CTX_EX_) and positive LONG; 0x7FFF0000 pushes exp + off past 0x7FFEFFFF */
+                ex->XState.Offset = 0x7FFF0000L;
+                ex->XState.Length = 320;
+                LONG cst = pNtContinue(ctx, FALSE);
+                CHECK((ULONG)cst == 0xC0000005u || (ULONG)cst == 0xC000000Du,
+                      "NtContinue(crafted XState > user_max i386) st=%#lx", (unsigned long)cst);
+            }
+#else
+            /* On x64, NtContinue with XState.Offset pointing to unmapped page > user_max or negative wraparound must fail cleanly */
+            ex->XState.Offset = 0x7FFF0000L;
+            ex->XState.Length = 320;
+            LONG cst = pNtContinue(ctx, FALSE);
+            CHECK((ULONG)cst == 0xC0000005u || (ULONG)cst == 0xC000000Du,
+                  "NtContinue(crafted XState x64) st=%#lx", (unsigned long)cst);
+#endif
+            *ex = saved_ex;
+        }
     }
     VirtualFree(buf, 0, MEM_RELEASE);
 }

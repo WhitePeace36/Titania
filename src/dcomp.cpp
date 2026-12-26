@@ -43,6 +43,7 @@
 #include "dcomp_anim.h"
 #include "util/guest_copy.h"
 #include "util/code_ptr.h"
+#include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/io_threads.h"
 #include "util/sa_copy.h"
@@ -642,20 +643,22 @@ int clock_monitor();
 struct D12 {
     pthread_cond_t busy_cv = PTHREAD_COND_INITIALIZER;   /* guarded by dcomp::lock; serializes d12_present/d12_resize off-lock */
     pthread_t busy_owner = 0;
-    uint32_t busy_depth = 0;
+    bool busy = false;
     void *queue = NULL, *dev = NULL, *alloc[3] = {}, *list = NULL, *fence = NULL, *rtv_heap = NULL;   /* referenced */
-    tt::ComBox<tt::IUnknown> bufs[16];
+    tt::ComBoxNode<tt::IUnknown> *bufs[16] = {};
     uint64_t fv = 0, slot_fv[3] = {}; UINT index = 0, frame = 0; HANDLE ev = NULL;
-    tt::ComBox<tt::IUnknown> win;
+    tt::ComBoxNode<tt::IUnknown> *win = NULL;
     HWND hwnd = NULL; UINT ww = 0, wh = 0, wfmt = 0; bool wblend = false, warned = false;   /* wfmt/wblend: win's format & alpha */
     uint32_t sent_cs_gen = 0, sent_hdr_gen = 0;
 };
+void d12_unpin_node(void *p) { if (p) static_cast<tt::ComBoxNode<tt::IUnknown> *>(p)->release(); }
 void d12_drop_busy(void *p)
 {
     if (!p) return;
     D12 *d = static_cast<D12 *>(p);
     Lock l;
-    if (d->busy_depth > 0 && --d->busy_depth == 0) {
+    if (d->busy) {
+        d->busy = false;
         d->busy_owner = 0;
         pthread_cond_broadcast(&d->busy_cv);
     }
@@ -663,15 +666,16 @@ void d12_drop_busy(void *p)
 bool d12_busy_enter_locked(D12 *d, bool trylock, tt::UnwindUndo &undo)
 {
     pthread_t me = pthread_self();
+    if (d->busy && pthread_equal(d->busy_owner, me)) return false;   /* refuse same-thread re-entry (avoid clobbering cmdlist/TLS/bufs) */
     if (trylock) {
-        if (d->busy_depth > 0 && !pthread_equal(d->busy_owner, me)) return false;
+        if (d->busy) return false;
     } else {
-        while (d->busy_depth > 0 && !pthread_equal(d->busy_owner, me) && !tt_process_only_exiter())
+        while (d->busy && !tt_process_only_exiter())
             tt_cond_wait_look(&d->busy_cv, &lock);
-        if (d->busy_depth > 0 && !pthread_equal(d->busy_owner, me)) return false;
+        if (d->busy) return false;
     }
     d->busy_owner = me;
-    d->busy_depth++;
+    d->busy = true;
     undo.held(d);
     return true;
 }
@@ -682,7 +686,8 @@ struct D12BusyExit {
     ~D12BusyExit()
     {
         Lock l;
-        if (d->busy_depth > 0 && --d->busy_depth == 0) {
+        if (d->busy) {
+            d->busy = false;
             d->busy_owner = 0;
             pthread_cond_broadcast(&d->busy_cv);
         }
@@ -1000,20 +1005,27 @@ struct SwapChain final : IDXGISwapChain4_ {
         GUID gid;
         if (!dcomp_read_ref(iid, &gid)) return E_INVALIDARG;
         void *buf = NULL;
-        tt::ComBox<tt::IUnknown> d12_buf;
+        tt::ComBoxNode<tt::IUnknown> *d12_buf = NULL;
         {
             Lock l;
             if (i >= desc.buffers) return DXGI_ERROR_INVALID_CALL_;
             if (d12) {
                 d12_buf = d12->bufs[i];   /* D3D12: every buffer, host-pinned off-lock */
                 if (!d12_buf) return DXGI_ERROR_INVALID_CALL_;
+                d12_buf->pin();
             } else if (!i) {
                 buf = back;               /* flip model on D3D11: buffer 0 is the one the program draws into */
                 if (!buf) return DXGI_ERROR_INVALID_CALL_;
                 ref(buf);
             } else return DXGI_ERROR_INVALID_CALL_;
         }
-        if (d12_buf) return qi_guest(d12_buf.get(), gid, out);
+        if (d12_buf) {
+            tt::UnwindUndo drop_buf(d12_buf, d12_unpin_node);
+            HRESULT hr = qi_guest(d12_buf->ptr, gid, out);
+            drop_buf.end();
+            d12_buf->release();
+            return hr;
+        }
         HRESULT hr = qi_guest(buf, gid, out);
         rel(buf);
         return hr;
@@ -1298,12 +1310,13 @@ static_assert(sizeof(ResDesc) == 56 && sizeof(HeapProps) == 20 && sizeof(DescHea
               sizeof(Barrier) == (sizeof(void *) == 8 ? 32 : 24) && sizeof(CopyLoc) == (sizeof(void *) == 8 ? 48 : 40));
 enum { RS_PRESENT = 0, RS_RENDER_TARGET = 0x4, RS_COPY_DEST = 0x400, RS_COPY_SOURCE = 0x800 };
 int d12_fail_at = -1;   /* test hook: the next d12_buffers fails at this buffer */
-bool d12_make_buffers(void *dev, UINT n, UINT w, UINT h, UINT fmt, UINT usage, tt::ComBox<tt::IUnknown> out[16])
+bool d12_make_buffers(void *dev, UINT n, UINT w, UINT h, UINT fmt, UINT usage, tt::ComBoxNode<tt::IUnknown> *out[16])
 {
-    for (UINT i = 0; i < 16; i++) out[i].reset();
+    for (UINT i = 0; i < 16; i++) out[i] = NULL;
     if (n > 16) return false;
     HeapProps hp = { 1 /* DEFAULT */, 0, 0, 0, 0 };
     ResDesc rd = { 3 /* TEXTURE2D */, 0, w, h, 1, 1, fmt, 1, 0, 0, 1u /* ALLOW_RENDER_TARGET */ | (usage & 0x400 ? 4u : 0u) };
+    tt::CallRefs nrefs;
     for (UINT i = 0; i < n; i++) {
         void *res = NULL;
         HRESULT hr = d12_vf<HRESULT (WINAPI *)(void *, const HeapProps *, UINT, const ResDesc *, UINT, const void *, const GUID *, void **)>(
@@ -1312,15 +1325,18 @@ bool d12_make_buffers(void *dev, UINT n, UINT w, UINT h, UINT fmt, UINT usage, t
                           __atomic_exchange_n(&d12_fail_at, -1, __ATOMIC_RELAXED) == (int)i);
         if (hr < 0 || !res || fail_hook) {
             d12_rel(res);
-            for (UINT j = 0; j < 16; j++) out[j].reset();   /* none or all: Present and GetBuffer refuse without them */
+            for (UINT j = 0; j < 16; j++) out[j] = NULL;   /* none or all: nrefs releases all prior nodes */
             return false;
         }
-        out[i] = tt::ComBox<tt::IUnknown>::adopt(static_cast<tt::IUnknown *>(res));
-        if (!out[i]) {
-            for (UINT j = 0; j < 16; j++) out[j].reset();
+        auto *node = tt::ComBoxNode<tt::IUnknown>::adopt(static_cast<tt::IUnknown *>(res));
+        if (!node) {
+            for (UINT j = 0; j < 16; j++) out[j] = NULL;
             return false;
         }
+        nrefs.hold(node, d12_unpin_node);
+        out[i] = node;
     }
+    for (UINT i = 0; i < n; i++) nrefs.give(out[i]);
     return true;
 }
 bool d12_buffers(SwapChain *sc)
@@ -1353,10 +1369,10 @@ void d12_wait(D12 *d, uint64_t v)
 void d12_free(D12 *d)
 {
     d12_wait(d, d->fv);
-    for (auto &b : d->bufs) b.reset();
+    for (auto *&b : d->bufs) { d12_unpin_node(b); b = NULL; }
     for (void *a : d->alloc) d12_rel(a);
     d12_rel(d->rtv_heap); d12_rel(d->list);
-    d->win.reset(); tt_vk_blend_next(NULL);
+    d12_unpin_node(d->win); d->win = NULL; tt_vk_blend_next(NULL);
     d12_rel(d->fence); d12_rel(d->dev); d12_rel(d->queue);
     if (d->ev) k32_close(d->ev);
     pthread_cond_destroy(&d->busy_cv);
@@ -1374,26 +1390,29 @@ HRESULT d12_resize(SwapChain *sc, UINT count, UINT w, UINT h, UINT fmt, UINT fla
     }
     D12BusyExit busy_exit(d, busy_undo);
     d12_wait(d, fv);   /* (up to 5 s: off all locks) */
-    tt::ComBox<tt::IUnknown> snap[16], old_bufs[16];
-    UINT cur_nb = 0;
-    {
-        Lock l;
-        cur_nb = sc->desc.buffers;
-        for (UINT i = 0; i < cur_nb && i < 16; i++) snap[i] = d->bufs[i];
-    }
     bool busy = false;
-    for (UINT i = 0; i < cur_nb && i < 16; i++) {
-        if (void *b = snap[i].get()) {
-            ULONG r = d12_ref(b);
-            if (r) d12_rel(b);
-            if (r > 2) { busy = true; break; }   /* the program must have let go of them */
+    for (UINT i = 0; i < 16; i++) {
+        tt::ComBoxNode<tt::IUnknown> *b = NULL;
+        {
+            Lock l;
+            if (i >= sc->desc.buffers) break;
+            b = d->bufs[i];
+            if (b) b->pin();
         }
+        if (!b) continue;
+        tt::UnwindUndo drop_b(b, d12_unpin_node);
+        ULONG r = d12_ref(b->ptr);
+        if (r) d12_rel(b->ptr);
+        drop_b.end();
+        b->release();
+        if (r > 2) { busy = true; break; }   /* the program must have let go of them */
     }
     if (busy) return DXGI_ERROR_INVALID_CALL_;
+    tt::ComBoxNode<tt::IUnknown> *old_bufs[16] = {};
     UINT nb = 0, nw = 0, nh = 0, nf = 0, usage = 0;
     {
         Lock l;
-        for (UINT i = 0; i < 16; i++) old_bufs[i] = std::move(d->bufs[i]);
+        for (UINT i = 0; i < 16; i++) { old_bufs[i] = d->bufs[i]; d->bufs[i] = NULL; }
         if (count) sc->desc.buffers = count;
         if (w) sc->desc.w = w;
         if (h) sc->desc.h = h;
@@ -1403,12 +1422,15 @@ HRESULT d12_resize(SwapChain *sc, UINT count, UINT w, UINT h, UINT fmt, UINT fla
         d->index = 0;
         nb = sc->desc.buffers; nw = sc->desc.w; nh = sc->desc.h; nf = sc->desc.format; usage = sc->desc.usage;
     }
-    for (UINT i = 0; i < 16; i++) { snap[i].reset(); old_bufs[i].reset(); }
-    tt::ComBox<tt::IUnknown> nbufs[16];
+    {
+        tt::CallRefs old_refs;
+        for (auto *b : old_bufs) if (b) old_refs.hold(b, d12_unpin_node);
+    }
+    tt::ComBoxNode<tt::IUnknown> *nbufs[16] = {};
     if (!d12_make_buffers(d->dev, nb, nw, nh, nf, usage, nbufs)) return E_OUTOFMEMORY;
     {
         Lock l;
-        for (UINT i = 0; i < nb; i++) d->bufs[i] = std::move(nbufs[i]);
+        for (UINT i = 0; i < nb; i++) d->bufs[i] = nbufs[i];
     }
     return S_OK;
 }
@@ -3530,7 +3552,9 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
 {
     D12 *d = sc->d12;
     tt::UnwindUndo busy_undo((void *)nullptr, d12_drop_busy, true);
-    tt::ComBox<tt::IUnknown> src, win;
+    tt::UnwindUndo src_undo((void *)nullptr, d12_unpin_node);
+    tt::UnwindUndo win_undo((void *)nullptr, d12_unpin_node);
+    tt::ComBoxNode<tt::IUnknown> *src = NULL, *win = NULL;
     UINT slot = 0, cw = 0, ch = 0, src_w = 0, src_h = 0, ww = 0, wh = 0, wfmt = 0;
     SwapDesc1 sd = {};
     HWND h = NULL, cur_hwnd = NULL;
@@ -3548,6 +3572,8 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
         slot = d->frame % 3;
         if (d->index >= sc->desc.buffers || !d->bufs[d->index]) return DXGI_ERROR_INVALID_CALL_;   /* a failed ResizeBuffers left none */
         src = d->bufs[d->index];   /* host-pinned ref across GPU submit/present: zero guest COM calls under dcomp::lock */
+        src->pin();
+        src_undo.held(src);
         slot_fv = d->slot_fv[slot];
         cur_fv = d->fv;
         sd = sc->desc;
@@ -3562,11 +3588,12 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
         if (w && !w->destroyed) { cw = (UINT)std::max(0L, (long)(w->client.right - w->client.left)); ch = (UINT)std::max(0L, (long)(w->client.bottom - w->client.top)); }
         fx += sc->matrix.dx; fy += sc->matrix.dy;
         win = d->win;
+        if (win) { win->pin(); win_undo.held(win); }
         cur_hwnd = d->hwnd; ww = d->ww; wh = d->wh; wfmt = d->wfmt; cur_blend = d->wblend;
     }
     if ((flags & 8 /* DO_NOT_WAIT */) && d->fence && d12_vf<uint64_t (WINAPI *)(void *)>(d->fence, FN_GetCompletedValue) < slot_fv) {
-        win.reset(); tt_vk_blend_next(NULL);
-        src.reset();
+        win_undo.end(); d12_unpin_node(win); tt_vk_blend_next(NULL);
+        src_undo.end(); d12_unpin_node(src);
         return DXGI_ERROR_WAS_STILL_DRAWING_;
     }
     const bool empty = !cw || !ch;   /* minimized: nothing to present, but the window's swapchain stays for the restore */
@@ -3580,14 +3607,20 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
     bool keep_child = false;
     if (win && (cur_hwnd != h || wfmt != sd.format || cur_blend != want_blend)) {   /* (shown elsewhere, or nowhere, or format/alpha changed) */
         d12_wait(d, cur_fv);
-        tt::ComBox<tt::IUnknown> old_win;
+        tt::ComBoxNode<tt::IUnknown> *old_win = NULL;
         {
             Lock l;
-            if (d->win == win) { old_win = std::move(d->win); d->hwnd = NULL; }
+            if (d->win == win) { old_win = d->win; d->win = NULL; d->hwnd = NULL; }
         }
         if (h && cur_hwnd == h && !empty) { tt_vk_keep_child(h); keep_child = true; }
-        old_win.reset();
-        win.reset(); tt_vk_blend_next(NULL);
+        tt::UnwindUndo old_win_undo(old_win, d12_unpin_node);
+        tt::ComBoxNode<tt::IUnknown> *drop_win = win;
+        win = NULL;
+        win_undo.held(nullptr);
+        d12_unpin_node(drop_win);
+        old_win_undo.end();
+        d12_unpin_node(old_win);
+        tt_vk_blend_next(NULL);
         cur_hwnd = NULL;
     }
     if (h && !win && !empty) {
@@ -3610,27 +3643,27 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
             if (!d->warned) { d->warned = true; TT_TRACE("dcomp: no D3D12 swapchain on window %p: %#x\n", h, (unsigned)hr); }
             h = NULL;
         } else {
-            tt::ComBox<tt::IUnknown> new_win = tt::ComBox<tt::IUnknown>::adopt(static_cast<tt::IUnknown *>(nw));
+            auto *new_win = tt::ComBoxNode<tt::IUnknown>::adopt(static_cast<tt::IUnknown *>(nw));
             if (!new_win) {
                 h = NULL;
             } else {
-                tt::ComBox<tt::IUnknown> old_win;
+                tt::ComBoxNode<tt::IUnknown> *old_win = NULL;
                 {
                     Lock l;
-                    old_win = std::move(d->win);
+                    old_win = d->win;
                     d->win = new_win; d->hwnd = h; d->ww = cw; d->wh = ch; d->wfmt = sd.format; d->wblend = want_blend;
                     d->sent_cs_gen = 0; d->sent_hdr_gen = 0;
-                    win = d->win;
+                    win = new_win; win->pin(); win_undo.held(win);
                     ww = cw; wh = ch;
                 }
-                old_win.reset(); tt_vk_blend_next(NULL);
+                d12_unpin_node(old_win); tt_vk_blend_next(NULL);
                 __atomic_add_fetch(&d12_made, 1, __ATOMIC_RELAXED);
                 TT_TRACE("dcomp: D3D12 composition swapchain %p shown in window %p (%ux%u)\n", (void *)sc, h, cw, ch);
             }
         }
     } else if (h && win && !empty && (cw != ww || ch != wh)) {
         d12_wait(d, cur_fv);
-        if (d12_vf<HRESULT (WINAPI *)(void *, UINT, UINT, UINT, UINT, UINT)>(win.get(), SC_ResizeBuffers, 0, cw, ch, 0, sd.flags & 0x800) >= 0) {
+        if (d12_vf<HRESULT (WINAPI *)(void *, UINT, UINT, UINT, UINT, UINT)>(win->ptr, SC_ResizeBuffers, 0, cw, ch, 0, sd.flags & 0x800) >= 0) {
             Lock l;
             if (d->win == win) { d->ww = cw; d->wh = ch; }
             ww = cw; wh = ch;
@@ -3655,7 +3688,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
         }
         if (send_cs) {
             void *sc3 = NULL;
-            if (qi_guest(win.get(), IID_IDXGISwapChain3, &sc3) >= 0 && sc3) {
+            if (qi_guest(win->ptr, IID_IDXGISwapChain3, &sc3) >= 0 && sc3) {
                 tt::UnwindUndo sc3_undo(sc3, [](void *p) { d12_rel(p); });
                 d12_vf<HRESULT (WINAPI *)(void *, UINT)>(sc3, SC3_SetColorSpace1, cs_want);
                 sc3_undo.end();
@@ -3664,7 +3697,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
         }
         if (send_hdr) {
             void *sc4 = NULL;
-            if (qi_guest(win.get(), IID_IDXGISwapChain4, &sc4) >= 0 && sc4) {
+            if (qi_guest(win->ptr, IID_IDXGISwapChain4, &sc4) >= 0 && sc4) {
                 tt::UnwindUndo sc4_undo(sc4, [](void *p) { d12_rel(p); });
                 d12_vf<HRESULT (WINAPI *)(void *, UINT, UINT, void *)>(sc4, SC4_SetHDRMetaData, ht_want, hs_want, hs_want ? (void *)hm_want : nullptr);
                 sc4_undo.end();
@@ -3677,19 +3710,19 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
     if (h && win && !empty) {
         void *sc3 = NULL;
         UINT bi = 0;
-        if (qi_guest(win.get(), IID_IDXGISwapChain3, &sc3) >= 0 && sc3) {
+        if (qi_guest(win->ptr, IID_IDXGISwapChain3, &sc3) >= 0 && sc3) {
             tt::UnwindUndo sc3_undo(sc3, [](void *p) { d12_rel(p); });
             bi = d12_vf<UINT (WINAPI *)(void *)>(sc3, SC3_GetCurrentBackBufferIndex);
             sc3_undo.end();
             d12_rel(sc3);
         }
-        d12_vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(win.get(), SC_GetBuffer, bi, &IID_ID3D12Resource, &dst);
+        d12_vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(win->ptr, SC_GetBuffer, bi, &IID_ID3D12Resource, &dst);
     }
     if (dst) {
         tt::UnwindUndo dst_undo(dst, [](void *p) { d12_rel(p); });
         d12_wait(d, slot_fv);
         void *list = d->list;
-        void *src_p = src.get();
+        void *src_p = src->ptr;
         d12_vf<HRESULT (WINAPI *)(void *)>(d->alloc[slot], CA_Reset);
         d12_vf<HRESULT (WINAPI *)(void *, void *, void *)>(list, CL_Reset, d->alloc[slot], nullptr);
         Barrier b[2] = { { 0, 0, src_p, 0xFFFFFFFFu, RS_PRESENT, RS_COPY_SOURCE }, { 0, 0, dst, 0xFFFFFFFFu, RS_PRESENT, RS_COPY_DEST } };
@@ -3746,12 +3779,12 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
         d12_vf<HRESULT (WINAPI *)(void *, void *, uint64_t)>(d->queue, Q_Signal, d->fence, next_fv);
         dst_undo.end();
         d12_rel(dst);
-        hr = d12_vf<HRESULT (WINAPI *)(void *, UINT, UINT)>(win.get(), SC_Present, sync, flags & 0x200 /* ALLOW_TEARING */);
+        hr = d12_vf<HRESULT (WINAPI *)(void *, UINT, UINT)>(win->ptr, SC_Present, sync, flags & 0x200 /* ALLOW_TEARING */);
         __atomic_add_fetch(&composed, 1, __ATOMIC_RELAXED);
     }
     if (!dst) sc->pace_unseen(sync, flags);
-    win.reset(); tt_vk_blend_next(NULL);
-    src.reset();
+    win_undo.end(); d12_unpin_node(win); tt_vk_blend_next(NULL);
+    src_undo.end(); d12_unpin_node(src);
     {
         Lock l;
         if (sc->desc.buffers) d->index = (d->index + 1) % sc->desc.buffers;

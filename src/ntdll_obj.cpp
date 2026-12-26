@@ -217,7 +217,7 @@ static bool session_exists(int dir) { return dir <= 1; }
  * the session's "x" where Windows fails with STATUS_OBJECT_NAME_NOT_FOUND. */
 static inline bool oa_probe_read(const void *p, size_t n, NTSTATUS *pst, bool allow_host)
 {
-    if (!allow_host) return tt_probe_read_range(p, n, pst);
+    if (!allow_host || TT_64) return tt_probe_read_range(p, n, pst);
     if (!n) return true;
     uintptr_t a = (uintptr_t)p;
     uintptr_t last = a + n - 1;
