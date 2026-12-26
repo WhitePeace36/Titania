@@ -1629,7 +1629,8 @@ static WINAPI LONG tt_RpcBindingInqObject(void *h, GUID *obj)
 struct RPC_SECURITY_QOS_ { ULONG Version, Capabilities, IdentityTracking, ImpersonationType; };
 static LONG set_auth_info(void *h, const std::string &princ, ULONG level, ULONG svc, void *ident, ULONG authz, const RPC_SECURITY_QOS_ *qos)
 {
-    if (qos && (!tt_mem_readable(qos, sizeof(*qos)) || qos->Version < 1 || qos->Version > 5)) return RPC_S_INVALID_ARG;
+    RPC_SECURITY_QOS_ q = {};
+    if (qos && (!tt_peek_copy(&q, qos, sizeof(q)) || q.Version < 1 || q.Version > 5)) return RPC_S_INVALID_ARG;
     BindingRef b = binding_acquire(h);
     if (!b) return RPC_S_INVALID_BINDING;
     tt::ScopedLock l(b->lock);
@@ -1640,10 +1641,10 @@ static LONG set_auth_info(void *h, const std::string &princ, ULONG level, ULONG 
     b->auth_identity = ident;
     b->authz_svc = authz;
     if (qos) {
-        b->qos_ver = qos->Version;
-        b->qos_caps = qos->Capabilities;
-        b->qos_tracking = qos->IdentityTracking;
-        b->qos_impersonation = qos->ImpersonationType;
+        b->qos_ver = q.Version;
+        b->qos_caps = q.Capabilities;
+        b->qos_tracking = q.IdentityTracking;
+        b->qos_impersonation = q.ImpersonationType;
     } else {
         b->qos_ver = 1; b->qos_caps = 0; b->qos_tracking = 0; b->qos_impersonation = 3;
     }
@@ -2022,44 +2023,54 @@ LONG tt_rpc_sctx_lock(void *binding, void *user_ctx, bool exclusive)
     ServerCall *c = call_of(binding, ref);
     if (!c) return binding ? RPC_S_INVALID_BINDING : RPC_S_NO_CALL_ACTIVE;
     pthread_t self = pthread_self();
-    tt::ScopedLock l(srv_lock);
-    SCtx *s = nullptr;
-    for (size_t i = 0; i < c->ctxs.size(); i++) {
-        if (!c->ctxs[i].released && c->ctxs[i].s->h.userContext == user_ctx) { s = c->ctxs[i].s; break; }
-    }
-    if (!s) return RPC_X_SS_CONTEXT_MISMATCH;
-    if (exclusive) {
-        std::vector<size_t> idxs;
-        for (size_t i = 0; i < c->ctxs.size(); i++)
-            if (!c->ctxs[i].released && c->ctxs[i].s == s && c->ctxs[i].hold == HOLD_SHARED) idxs.push_back(i);
-        if (idxs.empty()) return 0;   /* already exclusive or HOLD_NONE */
-        for (size_t idx : idxs) {
-            c->ctxs[idx].hold = HOLD_NONE;
-            if (s->shared > 0) --s->shared;
-        }
-        if (s->shared == 0) pthread_cond_broadcast(&srv_cond);
-        while (s->shared > 0 || (s->excl > 0 && !pthread_equal(s->owner, self)))
-            pthread_cond_wait(&srv_cond, &srv_lock);
-        for (size_t idx : idxs) {
-            if (idx < c->ctxs.size() && !c->ctxs[idx].released && c->ctxs[idx].s == s) {
-                c->ctxs[idx].hold = HOLD_EXCL;
-                s->excl++;
-            }
-        }
-        if (s->excl > 0) s->owner = self;
-    } else {
-        bool any = false;
+    SCtx *del_sctx = nullptr;
+    LONG rc = 0;
+    {
+        tt::ScopedLock l(srv_lock);
+        SCtx *s = nullptr;
         for (size_t i = 0; i < c->ctxs.size(); i++) {
-            if (!c->ctxs[i].released && c->ctxs[i].s == s && c->ctxs[i].hold == HOLD_EXCL) {
-                if (s->excl > 0) --s->excl;
-                s->shared++;
-                c->ctxs[i].hold = HOLD_SHARED;
-                any = true;
-            }
+            if (!c->ctxs[i].released && c->ctxs[i].s->h.userContext == user_ctx) { s = c->ctxs[i].s; break; }
         }
-        if (any) pthread_cond_broadcast(&srv_cond);
+        if (!s) return RPC_X_SS_CONTEXT_MISMATCH;
+        if (exclusive) {
+            std::vector<size_t> idxs;
+            for (size_t i = 0; i < c->ctxs.size(); i++)
+                if (!c->ctxs[i].released && c->ctxs[i].s == s && c->ctxs[i].hold == HOLD_SHARED) idxs.push_back(i);
+            if (idxs.empty()) return 0;   /* already exclusive or HOLD_NONE */
+            for (size_t idx : idxs) {
+                c->ctxs[idx].hold = HOLD_NONE;
+                if (s->shared > 0) --s->shared;
+            }
+            if (s->shared == 0) pthread_cond_broadcast(&srv_cond);
+            s->users++;   /* pin s across unlocked cond_wait against sctx_release_call freeing it */
+            while (s->shared > 0 || (s->excl > 0 && !pthread_equal(s->owner, self)))
+                pthread_cond_wait(&srv_cond, &srv_lock);
+            bool upgraded = false;
+            for (size_t idx : idxs) {
+                if (idx < c->ctxs.size() && !c->ctxs[idx].released && c->ctxs[idx].s == s) {
+                    c->ctxs[idx].hold = HOLD_EXCL;
+                    s->excl++;
+                    upgraded = true;
+                }
+            }
+            if (upgraded && s->excl > 0) s->owner = self;
+            else if (!upgraded) rc = RPC_X_SS_CONTEXT_MISMATCH;
+            if (sctx_drop_hold_locked(s, HOLD_NONE)) del_sctx = s;
+        } else {
+            bool any = false;
+            for (size_t i = 0; i < c->ctxs.size(); i++) {
+                if (!c->ctxs[i].released && c->ctxs[i].s == s && c->ctxs[i].hold == HOLD_EXCL) {
+                    if (s->excl > 0) --s->excl;
+                    s->shared++;
+                    c->ctxs[i].hold = HOLD_SHARED;
+                    any = true;
+                }
+            }
+            if (any) pthread_cond_broadcast(&srv_cond);
+        }
     }
-    return 0;
+    if (del_sctx) delete del_sctx;
+    return rc;
 }
 static WINAPI LONG tt_RpcRevertToSelfEx(void *h)
 {

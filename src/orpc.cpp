@@ -28,6 +28,7 @@
 #include "ndr.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
 #include "util/guest_probe.h"
@@ -382,16 +383,22 @@ void apt_free(Apt *a);
 void drain(Apt *a, bool all, WPARAM upto = 0)
 {
     if (all) { uint64_t v; (void)!read(a->efd, &v, sizeof v); }
+    tt::UnwindUndo waits_undo(a, [](void *p) { Apt *ap = (Apt *)p; if (!--ap->waits && ap->free_pending) apt_free(ap); });
     a->waits++;   /* a job may end this apartment (its last window goes, CoUninitialize): it is freed below, not under us */
     for (;;) {
         pthread_mutex_lock(&a->lock);
         if (a->q.empty() || (!all && (LONG_PTR)(a->q.front()->seq - upto) > 0)) { pthread_mutex_unlock(&a->lock); break; }
         Job *j = a->q.front(); a->q.pop_front();
         pthread_mutex_unlock(&a->lock);
-        j->fn(j->arg);
+        {
+            tt::UnwindUndo job_undo(j, [](void *p) { Job *jb = (Job *)p; if (!jb->async) jb->complete(1); jb->unref(); });
+            j->fn(j->arg);
+            job_undo.end();
+        }
         if (!j->async) j->complete(1);
         j->unref();
     }
+    waits_undo.end();
     if (!--a->waits && a->free_pending) apt_free(a);
 }
 LRESULT WINAPI apt_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -685,7 +692,11 @@ bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr, bool extconn = true
             pin_export_locked(e, self);
         }
     }
-    { tt::AppCall app; id->AddRef(); }
+    {
+        tt::UnwindUndo pin_undo(e, [](void *p) { unpin_export((Export *)p, pthread_self()); });
+        { tt::AppCall app; id->AddRef(); }
+        pin_undo.end();
+    }
     unpin_export(e, self);
     if (upgrade_ec) {
         tt_extconn_acquire(id, iid);
@@ -943,21 +954,28 @@ bool ei_get_wstr(Rd &r, std::u16string &out, bool &present)
 }
 void ei_write_wire(Wr &w, tt::IUnknown *u)
 {
-    if (!u) { w.v<uint8_t>(0); return; }
+    if (!u || !tt_probe_com_slots(u, { 0 }, false)) { w.v<uint8_t>(0); return; }
     tt_orpc_ei::IErrorInfo_ *ei = nullptr;
     HRESULT qhr;
     { tt::AppCall app; qhr = u->QueryInterface(IID_IErrorInfo_orpc, (void **)&ei); }
     if (qhr < 0 || !ei) { w.v<uint8_t>(0); return; }
+    if (!tt_probe_com_slots(ei, { 2, 3, 4, 5, 6, 7 }, false)) {
+        safe_release(ei);
+        w.v<uint8_t>(0);
+        return;
+    }
     GUID g{};
     WCHAR *src = nullptr, *desc = nullptr, *help = nullptr;
     DWORD ctx = 0;
     {
+        tt::UnwindUndo ei_undo(ei, [](void *p) { safe_release((tt::IUnknown *)p); });
         tt::AppCall app;
-        ei->GetGUID(&g);
-        ei->GetSource(&src);
-        ei->GetDescription(&desc);
-        ei->GetHelpFile(&help);
-        ei->GetHelpContext(&ctx);
+        if (ei->GetGUID(&g) < 0) g = {};
+        if (ei->GetSource(&src) < 0) src = nullptr;
+        if (ei->GetDescription(&desc) < 0) desc = nullptr;
+        if (ei->GetHelpFile(&help) < 0) help = nullptr;
+        if (ei->GetHelpContext(&ctx) < 0) ctx = 0;
+        ei_undo.end();
     }
     safe_release(ei);
     w.v<uint8_t>(1);
@@ -1025,16 +1043,26 @@ HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint
         return (HRESULT)0x8001010Du; /* RPC_E_CANTCALLOUT_ININPUTSYNCCALL */
     TConn *c = conn_to(pid);
     if (!c) return RPC_S_SERVER_UNAVAILABLE_;
+    tt::UnwindUndo conn_undo(c, [](void *p) { conn_drop((TConn *)p); });
     c->busy = true;
-    if (!send_msg(c->c.fd, w, type, oid, iid, method, aux, 0)) { conn_drop(c); return RPC_S_SERVER_UNAVAILABLE_; }
+    if (!send_msg(c->c.fd, w, type, oid, iid, method, aux, 0)) { conn_undo.end(); conn_drop(c); return RPC_S_SERVER_UNAVAILABLE_; }
     Apt *a = sta_for_wait();   /* bug (SCM-1): one that had exported nothing handled no sent messages */
     if (a && c->c.buf.size() == c->c.used) {
         /* Windows' modal loop: incoming COM calls and messages other threads send to this thread's windows
          * run while it waits (bug, review 103 F10: a SendMessage to the waiting STA deadlocked). A sent
          * message wakes the apartment's eventfd too (tt_thread_wake). */
         tt_thread *me = tt_current();
+        tt::UnwindUndo wait_undo(nullptr, [](void *p) {
+            Apt *ap = (Apt *)p;
+            tt_thread *cur = tt_current();
+            if (!--ap->waits) {
+                if (cur && !ap->free_pending) __atomic_store_n(&cur->msg_wake_fd1, 0, __ATOMIC_SEQ_CST);
+                if (ap->free_pending) apt_free(ap);
+            }
+        });
         if (me) __atomic_store_n(&me->msg_wake_fd1, a->efd + 1, __ATOMIC_SEQ_CST);
         a->waits++;
+        wait_undo.held(a);
         pump_sent();   /* those sent before the eventfd was set woke nobody */
         for (;;) {
             /* an incoming call may end the apartment (CoUninitialize): its eventfd is not polled then, and
@@ -1045,12 +1073,14 @@ HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint
             if (live && pf[1].revents) { drain(a, true); pump_sent(); }
             if (pf[0].revents) break;
         }
+        wait_undo.end();
         if (!--a->waits) {
             if (me && !a->free_pending) __atomic_store_n(&me->msg_wake_fd1, 0, __ATOMIC_SEQ_CST);
             if (a->free_pending) apt_free(a);
         }
     }
-    if (!read_msg(c->c, rh, rr)) { conn_drop(c); return RPC_S_SERVER_UNAVAILABLE_; }
+    if (!read_msg(c->c, rh, rr)) { conn_undo.end(); conn_drop(c); return RPC_S_SERVER_UNAVAILABLE_; }
+    conn_undo.end();
     if (used && rh->status >= 0) *used = c;
     else {
         conn_release(c);
@@ -1403,7 +1433,17 @@ void exec_call(void *arg)
         }
     }
     if (!call_itf) { j.st = RPC_E_DISCONNECTED_; return; }
-    { tt::AppCall app; call_itf->AddRef(); }
+    {
+        tt::UnwindUndo pin_undo(j.e, [](void *p) { unpin_export((Export *)p, pthread_self()); });
+        if (!tt_probe_com_slots(call_itf, { 1, 2, j.idx }, false)) {
+            pin_undo.end();
+            unpin_export(j.e, self_thr);
+            j.st = RPC_E_DISCONNECTED_;
+            return;
+        }
+        { tt::AppCall app; call_itf->AddRef(); }
+        pin_undo.end();
+    }
     unpin_export(j.e, self_thr);
     const Method &m = d->m[j.idx];
     size_t fsize = ((size_t)m.stack + 15) & ~(size_t)7;
@@ -1526,9 +1566,9 @@ void exec_call(void *arg)
                 /* ITypeInfo::GetTypeAttr: release server's TYPEATTR via its own ReleaseTypeAttr (slot 19) */
                 if (ptr) {
                     void *ta_ptr = *(void **)ptr;
-                    if (ta_ptr) {
+                    if (ta_ptr && tt_probe_com_slots(call_itf, { 19 }, false)) {
                         auto rel_ta = (void (WINAPI *)(tt::IUnknown *, void *))(*(void ***)call_itf)[19];
-                        if (rel_ta) rel_ta(call_itf, ta_ptr);
+                        if (rel_ta) { tt::AppCall app; rel_ta(call_itf, ta_ptr); }
                     }
                     tt_heap_free(ptr);
                 }
@@ -1750,18 +1790,53 @@ void exec_ndr(CallJob &j)
         itf = stub ? nullptr : x->itf;
         if (stub || itf) pin_export_locked(j.e, self);
     }
-    if (stub) { { tt::AppCall app; stub->AddRef(); } unpin_export(j.e, self); }
-    else if (itf) { { tt::AppCall app; itf->AddRef(); } unpin_export(j.e, self); }
+    if (stub) {
+        tt::UnwindUndo pin_undo(j.e, [](void *p) { unpin_export((Export *)p, pthread_self()); });
+        if (!tt_probe_com_slots(stub, { 1, 2 }, false)) {
+            pin_undo.end();
+            unpin_export(j.e, self);
+            j.st = (HRESULT)0x80010108;
+            return;
+        }
+        { tt::AppCall app; stub->AddRef(); }
+        pin_undo.end();
+        unpin_export(j.e, self);
+    } else if (itf) {
+        tt::UnwindUndo pin_undo(j.e, [](void *p) { unpin_export((Export *)p, pthread_self()); });
+        if (!tt_probe_com_slots(itf, { 1, 2 }, false)) {
+            pin_undo.end();
+            unpin_export(j.e, self);
+            j.st = (HRESULT)0x80010108;
+            return;
+        }
+        { tt::AppCall app; itf->AddRef(); }
+        pin_undo.end();
+        unpin_export(j.e, self);
+    }
     if (!stub) {
         if (!itf) { j.st = (HRESULT)0x80010108; return; }   /* RPC_E_DISCONNECTED */
+        if (!x->desc->ps || !tt_probe_com_slots(x->desc->ps, { 4 }, false)) {
+            safe_release(itf);
+            j.st = E_NOINTERFACE;
+            return;
+        }
         typedef HRESULT (WINAPI *create_stub_t)(tt::IUnknown *, const GUID &, tt::IUnknown *, tt::IUnknown **);
         tt::IUnknown *s = nullptr;
         HRESULT hr;
-        { tt::AppCall app; hr = ((create_stub_t)(*(void ***)x->desc->ps)[4])(x->desc->ps, x->iid, itf, &s); }
-        { tt::AppCall app; itf->Release(); }
+        {
+            tt::UnwindUndo itf_undo(itf, [](void *p) { safe_release((tt::IUnknown *)p); });
+            { tt::AppCall app; hr = ((create_stub_t)(*(void ***)x->desc->ps)[4])(x->desc->ps, x->iid, itf, &s); }
+            itf_undo.end();
+        }
+        safe_release(itf);
         if (hr < 0 || !s) { j.st = hr < 0 ? hr : E_NOINTERFACE; return; }
+        if (!tt_probe_com_slots(s, { 1, 2 }, false)) { j.st = E_NOINTERFACE; return; }
         /* take an extra ref unlocked so installing x->stub needs no AddRef under exp_lock */
-        { tt::AppCall app; s->AddRef(); }
+        {
+            tt::UnwindUndo s_undo(s, [](void *p) { safe_release((tt::IUnknown *)p); });
+            { tt::AppCall app; s->AddRef(); }
+            s_undo.end();
+        }
         tt::IUnknown *existing = nullptr;
         bool release_extra = false;
         {
@@ -1776,11 +1851,19 @@ void exec_ndr(CallJob &j)
             }
         }
         if (existing) {
-            { tt::AppCall app; existing->AddRef(); }
+            tt::UnwindUndo s_undo(s, [](void *p) { safe_disconnect((tt::IUnknown *)p); safe_release((tt::IUnknown *)p); safe_release((tt::IUnknown *)p); });
+            {
+                tt::UnwindUndo pin_undo(j.e, [](void *p) { unpin_export((Export *)p, pthread_self()); });
+                if (tt_probe_com_slots(existing, { 1, 2 }, false)) { tt::AppCall app; existing->AddRef(); }
+                else existing = nullptr;
+                pin_undo.end();
+            }
             unpin_export(j.e, self);
+            s_undo.end();
             safe_disconnect(s);
             safe_release(s);
             safe_release(s);
+            if (!existing) { j.st = (HRESULT)0x80010108; return; }
             stub = existing;
         } else {
             if (release_extra) { safe_release(s); disconnect_stub = true; }
@@ -1961,10 +2044,12 @@ void serve(Conn &c, DWORD client)
                     hold_locked(e);
                     long apt = e->apt;
                     pthread_mutex_unlock(&exp_lock);
+                    tt::UnwindUndo hold_undo(e, [](void *p) { pthread_mutex_lock(&exp_lock); unhold_locked((Export *)p); });
                     QiJob q{ e, h.iid, S_OK };
                     HRESULT hr = run_in(apt, qi_job, &q);   /* QueryInterface in the object's apartment */
                     st = hr < 0 ? hr : q.hr;
                     pthread_mutex_lock(&exp_lock);
+                    hold_undo.end();
                     unhold_locked(e);
                 }
             }
@@ -1985,6 +2070,11 @@ ProxyMgr *find_proxy_locked(DWORD pid, uint64_t oid, long apt)
 {
     auto it = proxies.find(ProxyKey{ pid, oid, apt });
     return it != proxies.end() ? it->second : nullptr;
+}
+void export_unhold_cb(void *p)
+{
+    pthread_mutex_lock(&exp_lock);
+    unhold_locked((Export *)p);
 }
 }
 
@@ -2035,6 +2125,7 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
     }
     hold_locked(e);
     pthread_mutex_unlock(&exp_lock);
+    tt::UnwindUndo hold_undo(e, export_unhold_cb);
     if (drop_id) { tt::AppCall app; drop_id->Release(); }
     HRESULT hr = S_OK;
     bool ok = export_itf_add(e, iid, &hr, extconn);
@@ -2044,6 +2135,7 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
         if (!dest) out->flags = REF_UNCLAIMED;
         refs_of(e, dest)++; e->total++;
     } else if (ok) hr = RPC_E_DISCONNECTED_;
+    hold_undo.end();
     unhold_locked(e);
     if (ok && hr >= 0) watch_client(dest);
     return hr;
@@ -2074,6 +2166,7 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
             hold_locked(e);
             OwnQi q{ e->identity, iid, out, E_NOINTERFACE };
             pthread_mutex_unlock(&exp_lock);
+            tt::UnwindUndo hold_undo(e, export_unhold_cb);
             /* bug (review 103 F7): QueryInterface ran under exp_lock, on this thread whatever the object's
              * apartment: now outside the lock, in its apartment */
             HRESULT hr = run_in(e->apt, own_qi, &q);
@@ -2084,6 +2177,7 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
                 int32_t &r = refs_of(e, bucket);
                 if (r > 0) { r--; e->total--; }   /* the reference the data carried; the hold keeps total above 0 */
             }
+            hold_undo.end();
             unhold_locked(e);
             return hr;
         }

@@ -5,8 +5,10 @@
  */
 #include "winrt.h"
 #include "util/unwind_undo.h"
+#include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/oleaut_decl.h"
@@ -151,9 +153,10 @@ static HRESULT ro_get_activation_factory(HSTRING cls, const GUID *iid, void **ou
             if (!f) hr = E_NOINTERFACE;
             else if (!tt_probe_com_iface(f, 3, true)) hr = E_NOINTERFACE;
             else {
-                tt::AppCall app;
-                hr = f->QueryInterface(giid, out);
-                f->Release();
+                tt::UnwindUndo f_undo(f, tt_com_safe_release);
+                { tt::AppCall app; hr = f->QueryInterface(giid, out); }
+                f_undo.end();
+                tt_com_safe_release(f);
             }
         }
     } else {
@@ -195,9 +198,10 @@ static WINAPI HRESULT tt_RoActivateInstance(HSTRING cls, tt::IInspectable **out)
         return E_NOINTERFACE;
     }
     {
-        tt::AppCall app;
-        hr = f->ActivateInstance(out);
-        f->Release();
+        tt::UnwindUndo f_undo(f, tt_com_safe_release);
+        { tt::AppCall app; hr = f->ActivateInstance(out); }
+        f_undo.end();
+        tt_com_safe_release(f);
     }
     if (__builtin_expect(tt_debug && FAILED_(hr), 0)) {
         tt::U8 n(tt_hstring_buffer(cls, nullptr));
@@ -476,7 +480,11 @@ static WINAPI HRESULT tt_GetRestrictedErrorInfo(IRestrictedErrorInfo_ **out)
     tt::IUnknown *u = nullptr;
     if (api<HRESULT (WINAPI *)(ULONG, tt::IUnknown **)>("ole32", "GetErrorInfo")(0, &u) != S_OK || !u) return S_FALSE;
     HRESULT hr;
-    { tt::AppCall call; hr = u->QueryInterface(IID_IRestrictedErrorInfo_, (void **)out); }
+    {
+        tt::UnwindUndo u_undo(u, tt_com_safe_release);
+        { tt::AppCall call; hr = u->QueryInterface(IID_IRestrictedErrorInfo_, (void **)out); }
+        u_undo.end();
+    }
     if (hr != S_OK || !*out) { *out = nullptr; set_error_slot(u); tt_com_safe_release(u); return S_FALSE; }
     tt_com_safe_release(u);
     return S_OK;
@@ -574,9 +582,11 @@ void tt_winrt_apartment_ended(long apt)
             reg_count.store(registered->size(), std::memory_order_release);
         }
     }
+    tt::CallRefs refs;
+    for (auto &r : run) refs.hold(r.cb, tt_com_safe_release);
     for (auto &r : run) {
         if (tt_probe_com_iface(r.cb, 4, true)) { tt::AppCall call; r.cb->OnUninitialize(apartment_id(apt)); }
-        tt_com_safe_release(r.cb);
+        refs.undo(r.cb);
     }
 }
 
@@ -723,9 +733,11 @@ HRESULT type_sig(SigCtx &c, std::string &out)
     const WCHAR *raw_el = c.el[c.at++];
     std::string name = u8((const WCHAR *)wname.c_str());
     for (auto &f : fundamentals) if (name == f.name) { out = f.sig; return S_OK; }
-    if (!c.loc || !tt_mem_readable(c.loc, sizeof(*c.loc)) || !c.loc->vt ||
-        !tt_mem_readable(c.loc->vt, sizeof(*c.loc->vt)) || !c.loc->vt->Locate ||
-        !tt_code_callable((const void *)c.loc->vt->Locate))
+    decltype(c.loc->vt) vt = nullptr;
+    if (!c.loc || !tt_peek_copy(&vt, &c.loc->vt, sizeof(vt)) || !vt) return E_INVALIDARG;
+    decltype(vt->Locate) locate_fn = nullptr;
+    if (!tt_peek_copy(&locate_fn, &vt->Locate, sizeof(locate_fn)) || !locate_fn ||
+        !tt_code_callable((const void *)locate_fn))
         return E_INVALIDARG;
     RoBuilder b; b.vt = &rb_vtbl;
     PendingDefault pd, *saved;
@@ -735,7 +747,7 @@ HRESULT type_sig(SigCtx &c, std::string &out)
         tt::UnwindUndo on_unwind([&] { return (void *)(saved = pending); }, [](void *p) { pending = (PendingDefault *)p; });
         pending = &pd;
         tt::AppCall call;
-        hr = c.loc->vt->Locate(c.loc, raw_el, &b);
+        hr = locate_fn(c.loc, raw_el, &b);
     }
     pending = saved;
     if (FAILED_(hr)) return hr;

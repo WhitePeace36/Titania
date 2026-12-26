@@ -974,12 +974,18 @@ void Eng::fstring(uint8_t *mem, const uint8_t *f)
  * pointers (bug: i386 FC_PSTRUCTs lost them, the referents went to new memory instead of the caller's) */
 void Eng::get_flat(uint8_t *mem, size_t n, const uint8_t *pp, uint32_t count)
 {
+    if (left() < n) { fail(RPC_X_BAD_STUB_DATA); return; }
     uint8_t *w = m->Buffer;
-    std::vector<uint8_t> old;
-    bool keep = pp && !must_alloc && m->IsClient;
-    if (keep) old.assign(mem, mem + n);
+    uint8_t *old = nullptr;
+    bool keep = pp && !must_alloc && m->IsClient && n > 0;
+    if (keep) {
+        old = (uint8_t *)malloc(n);
+        if (!old) { fail(RPC_S_OUT_OF_MEMORY); return; }
+        memcpy(old, mem, n);
+    }
     get(mem, n);
-    if (!err && pp) pointer_layout(pp, mem, w, count, keep ? old.data() : nullptr, old.size());
+    if (!err && pp) pointer_layout(pp, mem, w, count, keep ? old : nullptr, keep ? n : 0);
+    free(old);
 }
 void Eng::pointer_layout(const uint8_t *pp, uint8_t *mem, uint8_t *wire, uint32_t count, const uint8_t *old, size_t old_len)
 {

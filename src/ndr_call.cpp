@@ -11,9 +11,11 @@
  * (it reaches the program's own handlers, as an unhandled one would).
  */
 #include "ndr_engine.h"
+#include "util/code_ptr.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/unwind_undo.h"
 #include <new>
 
 extern "C" uintptr_t WINAPI tt_orpc_invoke(void *fn, const void *slots, size_t n);   /* src/orpc.cpp */
@@ -109,7 +111,59 @@ struct Call {
     FullPtr full;
     Caps caps;                         /* client: what the caller's memory holds (review 153 H1) */
     std::vector<LogEntry> log;         /* what unmarshalling produced (rollback) */
+    IRpcChannelBuffer_ *unwind_chan = nullptr;
+    uint8_t *unwind_heap_buf = nullptr;
 };
+
+static inline bool ndr_buf_readable(const void *p, size_t n)
+{
+    if (!n) return true;
+    return p && (uintptr_t)p <= UINTPTR_MAX - n && tt_mem_readable(p, n);
+}
+static inline bool ndr_buf_writable(void *p, size_t n)
+{
+    if (!n) return true;
+    return p && (uintptr_t)p <= UINTPTR_MAX - n && tt_mem_writable(p, n);
+}
+static void server_call_sctx_cleanup(Call *cp)
+{
+    Proc &pr = cp->pr;
+    for (unsigned i = 0; i < pr.nparams; i++) {
+        NDR_SCONTEXT_ *sc = cp->sctx[i];
+        if (!sc) continue;
+        cp->sctx[i] = nullptr;
+        if (!(pr.p[i].attr & P_IN)) {
+            uint8_t wire[20];
+            sc->userContext = nullptr;
+            tt_rpc_sctx_marshal(sc, wire, nullptr);
+        } else {
+            tt_rpc_sctx_done(sc);
+        }
+    }
+}
+static void client_call_unwind(void *p)
+{
+    Call *cp = static_cast<Call *>(p);
+    if (cp->unwind_chan) {
+        IRpcChannelBuffer_ *ch = cp->unwind_chan;
+        cp->unwind_chan = nullptr;
+        tt::AppCall app;
+        ch->FreeBuffer(&cp->msg);
+    }
+    if (cp->unwind_heap_buf) {
+        void *b = cp->unwind_heap_buf;
+        cp->unwind_heap_buf = nullptr;
+        tt_heap_free(b);
+    }
+    delete cp;
+}
+static void server_call_unwind(void *p)
+{
+    Call *cp = static_cast<Call *>(p);
+    server_call_sctx_cleanup(cp);
+    if (cp->frame) { tt_heap_free(cp->frame); cp->frame = nullptr; }
+    delete cp;
+}
 
 /* a parameter's memory: the address of the value the walker reads or writes */
 void ctx_param(Eng &e, Call &c, const Param &p, uint8_t *slot)
@@ -486,11 +540,13 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
     IRpcChannelBuffer_ *chan = nullptr;
     const GUID *iid = nullptr;
     DWORD st = 0;
+    tt::UnwindUndo chan_undo(nullptr, [](void *p) { tt::com_release_safe(static_cast<IRpcChannelBuffer_ *>(p)); });
+    tt::UnwindUndo cp_undo(cp, client_call_unwind);
     if (object) {
         chan = tt_ndr_proxy_channel(*(void **)frame, &iid);
         if (!chan) st = (DWORD)0x80010108;   /* RPC_E_DISCONNECTED */
         else if (!tt_probe_com_slots(chan, { 3, 4, 5, 6 })) { tt::com_release_safe(chan); chan = nullptr; st = (DWORD)E_INVALIDARG; }
-        else { tt::AppCall app; chan->GetDestCtx(&m.dwDestContext, &m.pvDestContext); }
+        else { chan_undo.held(chan); tt::AppCall app; chan->GetDestCtx(&m.dwDestContext, &m.pvDestContext); }
     } else st = client_binding(c, b);
     c.binding = b.h;
     m.SavedHandle = b.h;
@@ -519,15 +575,26 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
         if (len > 0x7FFFFFF0u || len > SIZE_MAX - 8) {
             st = RPC_S_OUT_OF_MEMORY;
         } else if (object) {
+            c.msg.Buffer = nullptr;
             c.msg.BufferLength = (unsigned)len;
             c.msg.ProcNum = pr.procnum;
             HRESULT hr;
             { tt::AppCall app; hr = chan->GetBuffer(&c.msg, *iid); }
-            if (hr < 0) st = (DWORD)hr;
-            buf = (uint8_t *)c.msg.Buffer;
+            if (hr < 0) {
+                st = (DWORD)hr;
+            } else {
+                buf = (uint8_t *)c.msg.Buffer;
+                if (len && (!buf || c.msg.BufferLength < len || !ndr_buf_writable(buf, len))) {
+                    st = RPC_S_OUT_OF_MEMORY;
+                    if (buf) { tt::AppCall app; chan->FreeBuffer(&c.msg); buf = nullptr; }
+                } else if (buf) {
+                    c.unwind_chan = chan;
+                }
+            }
         } else {
             buf = (uint8_t *)tt_heap_alloc(len + 8, true);
             if (!buf) st = RPC_S_OUT_OF_MEMORY;
+            else c.unwind_heap_buf = buf;
             c.msg.Buffer = buf;
         }
     }
@@ -551,16 +618,18 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
             ULONG status = 0;
             HRESULT hr;
             { tt::AppCall app; hr = chan->SendReceive(&c.msg, &status); }
-            if (hr < 0) { st = status ? status : (DWORD)hr; res.fault = status != 0; sent = false; }
+            if (hr < 0) { c.unwind_chan = nullptr; st = status ? status : (DWORD)hr; res.fault = status != 0; sent = false; }
         } else {
             DWORD fault = 0;
             st = tt_rpc_send_receive(b.h, &c.msg, &fault);
+            c.unwind_heap_buf = nullptr;
             tt_heap_free(buf);
             if (!st && fault) { st = fault; res.fault = true; }
             if (st) sent = false;
         }
     } else if (buf) {
-        if (object) { tt::AppCall app; chan->FreeBuffer(&c.msg); } else tt_heap_free(buf);
+        if (object) { c.unwind_chan = nullptr; tt::AppCall app; chan->FreeBuffer(&c.msg); }
+        else { c.unwind_heap_buf = nullptr; tt_heap_free(buf); }
     }
     if (sent) {
         Eng e(&m, M_UNMARSHAL);
@@ -571,8 +640,13 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
         e.log = &c.log;
         c.full = FullPtr();
         m.Buffer = m.BufferStart = (uint8_t *)c.msg.Buffer;
-        m.BufferEnd = m.Buffer + c.msg.BufferLength;
-        if ((uintptr_t)m.Buffer & 7) e.fail(RPC_S_INTERNAL_ERROR);
+        if (!ndr_buf_readable(m.Buffer, c.msg.BufferLength)) {
+            m.BufferEnd = m.Buffer;
+            e.fail(RPC_X_BAD_STUB_DATA);
+        } else {
+            m.BufferEnd = m.Buffer + c.msg.BufferLength;
+            if ((uintptr_t)m.Buffer & 7) e.fail(RPC_S_INTERNAL_ERROR);
+        }
         for (unsigned i = 0; i < pr.nparams && !e.err; i++) {
             Param &p = pr.p[i];
             if (!(p.attr & P_OUT)) continue;
@@ -589,7 +663,8 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
         e.finish_checks();
         st = e.err;
         if (st) e.rollback();   /* what the reply produced goes; the caller's own pointers come back (review 153 H2) */
-        if (object) { tt::AppCall app; chan->FreeBuffer(&c.msg); } else rpc_free_buf(c.msg.Buffer);
+        if (object) { c.unwind_chan = nullptr; tt::AppCall app; chan->FreeBuffer(&c.msg); }
+        else rpc_free_buf(c.msg.Buffer);
     }
     if (st) clear_outs(c);
     if (b.gen && b.gen->unbind) {
@@ -608,6 +683,7 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
             if (!ok && !st) st = code ? code : RPC_S_CALL_FAILED;
         }
     }
+    chan_undo.end();
     tt::com_release_safe(chan);
     res.status = st;
     if (!st) res.ret = retslot;
@@ -622,6 +698,7 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
             else if (tt_mem_writable(ps, sizeof(DWORD))) { *ps = st; res.status = 0; }
         }
     }
+    cp_undo.end();
     delete cp;
     return res;
 }
@@ -661,6 +738,7 @@ DWORD server_call(MIDL_STUB_DESC_ const *desc, const uint8_t *types, const uint8
     size_t fsize = ((size_t)pr.stack + 15 + 64) & ~(size_t)7;
     c.frame = (uint8_t *)tt_heap_alloc(fsize, true);
     if (!c.frame) { delete cp; return RPC_S_OUT_OF_MEMORY; }
+    tt::UnwindUndo cp_undo(cp, server_call_unwind);
     if (object) *(tt::IUnknown **)c.frame = object;
     MIDL_STUB_MESSAGE_ &m = c.m;
     m.RpcMsg = msg;
@@ -673,13 +751,14 @@ DWORD server_call(MIDL_STUB_DESC_ const *desc, const uint8_t *types, const uint8
     m.dwDestContext = 2;   /* MSHCTX_DIFFERENTMACHINE without a channel */
     m.pRpcChannelBuffer = chan;
     if (chan) {
-        if (!tt_probe_com_slots(chan, { 3, 6 })) { tt_heap_free(c.frame); delete cp; return (DWORD)E_INVALIDARG; }
+        if (!tt_probe_com_slots(chan, { 3, 6 })) { cp_undo.end(); tt_heap_free(c.frame); delete cp; return (DWORD)E_INVALIDARG; }
         tt::AppCall app;
         chan->GetDestCtx(&m.dwDestContext, &m.pvDestContext);
     }
     DWORD st = 0;
     bool unmarshal_failed = false;
-    if ((uintptr_t)msg->Buffer & 7) st = RPC_S_INTERNAL_ERROR;
+    if (!ndr_buf_readable(msg->Buffer, msg->BufferLength)) st = RPC_X_BAD_STUB_DATA;
+    else if ((uintptr_t)msg->Buffer & 7) st = RPC_S_INTERNAL_ERROR;
     /* [in] parameters */
     if (!st) {
         Eng e(&m, M_UNMARSHAL);
@@ -732,11 +811,16 @@ DWORD server_call(MIDL_STUB_DESC_ const *desc, const uint8_t *types, const uint8
             if (len > 0x7FFFFFF0u || len > SIZE_MAX - 8) {
                 st = RPC_S_OUT_OF_MEMORY;
             } else if (chan) {
+                msg->Buffer = nullptr;
                 msg->BufferLength = (unsigned)len;
                 HRESULT hr;
                 { tt::AppCall app; hr = chan->GetBuffer(msg, *iid); }
                 if (hr < 0) st = (DWORD)hr;
-                buf = (uint8_t *)msg->Buffer;
+                else {
+                    buf = (uint8_t *)msg->Buffer;
+                    if (len && (!buf || msg->BufferLength < len || !ndr_buf_writable(buf, len)))
+                        st = RPC_S_OUT_OF_MEMORY;
+                }
             } else {
                 buf = (uint8_t *)rpc_alloc_buf(len + 8);
                 if (!buf) st = RPC_S_OUT_OF_MEMORY;
@@ -778,10 +862,9 @@ DWORD server_call(MIDL_STUB_DESC_ const *desc, const uint8_t *types, const uint8
             if (!again) e.release(top);
         }
         /* context handles the call opened but never marshalled (a failed call): no association keeps them */
-        for (unsigned i = 0; i < pr.nparams; i++)
-            if (c.sctx[i] && !(pr.p[i].attr & P_IN)) { uint8_t wire[20]; c.sctx[i]->userContext = nullptr; tt_rpc_sctx_marshal(c.sctx[i], wire, nullptr); }
-            else if (c.sctx[i]) tt_rpc_sctx_done(c.sctx[i]);   /* [in] (or a failed [in,out]): serialized calls go on */
+        server_call_sctx_cleanup(cp);
     }
+    cp_undo.end();
     tt_heap_free(c.frame);
     delete cp;
     return st;
@@ -997,6 +1080,7 @@ DWORD stub_call(void *stub_buffer, IRpcChannelBuffer_ *channel, RPC_MESSAGE_ *ms
         obj = ((tt::IUnknown **)stub_buffer)[2];
         if (!obj) return (DWORD)0x80010108;   /* RPC_E_DISCONNECTED */
         if (msg->ProcNum >= h->count || msg->ProcNum < 3) return RPC_S_PROCNUM_OUT_OF_RANGE;
+        if (!tt_probe_com_slots(obj, { msg->ProcNum }, false)) return (DWORD)0xC0000005u;
         fn = (*(void ***)obj)[msg->ProcNum];
     } else {
         const RPC_INTERFACE_ *itf = (const RPC_INTERFACE_ *)msg->RpcInterfaceInformation;
@@ -1017,6 +1101,7 @@ DWORD stub_call(void *stub_buffer, IRpcChannelBuffer_ *channel, RPC_MESSAGE_ *ms
         if (!f) return RPC_S_CANNOT_SUPPORT;
     } else f = si->ProcString + si->FmtStringOffset[msg->ProcNum];
     if (!fn) return RPC_S_PROCNUM_OUT_OF_RANGE;
+    if (!tt_code_callable(fn)) return (DWORD)0xC0000005u;
     return server_call(si->pStubDesc, types, f, msg, fn, obj, channel, iid);
 }
 

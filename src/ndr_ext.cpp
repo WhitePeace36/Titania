@@ -1563,7 +1563,7 @@ static DWORD mes_encode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, const uin
         char *old_dyn = *h->dyn_buf;
         if (used && old_dyn && !tt_mem_readable(old_dyn, (size_t)used)) return RPC_S_INVALID_ARG;
         if (desc->pfnAllocate) {
-            if (!tt_mem_readable((const void *)desc->pfnAllocate, 1)) return RPC_S_INVALID_ARG;
+            if (!tt_code_callable((const void *)desc->pfnAllocate)) return RPC_S_INVALID_ARG;
             tt::AppCall app;
             new_dyn = (char *)desc->pfnAllocate((size_t)(used + total64));
         } else {
@@ -1573,8 +1573,8 @@ static DWORD mes_encode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, const uin
         if (used && old_dyn) memcpy(new_dyn, old_dyn, (size_t)used);
         out = new_dyn + (size_t)used;
     } else {
-        if (!h->alloc_fn || !tt_mem_readable((const void *)h->alloc_fn, 1) ||
-            !h->write_fn || !tt_mem_readable((const void *)h->write_fn, 1))
+        if (!h->alloc_fn || !tt_code_callable((const void *)h->alloc_fn) ||
+            !h->write_fn || !tt_code_callable((const void *)h->write_fn))
             return RPC_S_INVALID_ARG;
         unsigned int req = total;
         { tt::AppCall app; h->alloc_fn(h->user_state, &out, &req); }
@@ -1595,22 +1595,23 @@ static DWORD mes_encode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, const uin
     err = eng_marshal_err(&sm, (unsigned char *)obj, fmt, false, false);
     if (err) {
         if (new_dyn) {
-            if (desc->pfnFree && tt_mem_readable((const void *)desc->pfnFree, 1)) { tt::AppCall app; desc->pfnFree(new_dyn); }
+            if (desc->pfnFree && tt_code_callable((const void *)desc->pfnFree)) { tt::AppCall app; desc->pfnFree(new_dyn); }
             else if (!desc->pfnFree) tt_heap_free(new_dyn);
         }
         return err;
     }
-    /* Commit state only after marshal succeeded */
+    /* Commit state only after marshal succeeded; publish new_dyn before freeing old_dyn */
     h->header_done = true;
     if (new_dyn) {
-        if (h->encoded_size && *h->encoded_size && *h->dyn_buf) {
-            if (desc->pfnFree && tt_mem_readable((const void *)desc->pfnFree, 1)) { tt::AppCall app; desc->pfnFree(*h->dyn_buf); }
-            else if (!desc->pfnFree) tt_heap_free(*h->dyn_buf);
-        }
+        char *old_dyn = (h->encoded_size && *h->encoded_size) ? *h->dyn_buf : nullptr;
         *h->dyn_buf = new_dyn;
-    }
-    if (h->style == MES_INCREMENTAL_HANDLE_) {
-        if (!h->write_fn || !tt_mem_readable((const void *)h->write_fn, 1)) return RPC_S_INVALID_ARG;
+        if (h->encoded_size) *h->encoded_size += total;
+        if (old_dyn) {
+            if (desc->pfnFree && tt_code_callable((const void *)desc->pfnFree)) { tt::AppCall app; desc->pfnFree(old_dyn); }
+            else if (!desc->pfnFree) tt_heap_free(old_dyn);
+        }
+    } else if (h->style == MES_INCREMENTAL_HANDLE_) {
+        if (!h->write_fn || !tt_code_callable((const void *)h->write_fn)) return RPC_S_INVALID_ARG;
         tt::AppCall app;
         h->write_fn(h->user_state, out, total);
     } else if (h->encoded_size) {
@@ -1628,11 +1629,13 @@ static DWORD mes_decode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, const uin
     ULONG new_pos = h->decode_pos;
     uint8_t empty_dummy[8] = {};
     if (h->style == MES_INCREMENTAL_HANDLE_) {
+        if (!h->read_fn || !tt_code_callable((const void *)h->read_fn)) return RPC_S_INVALID_ARG;
         unsigned int need_hdr = h->header_done ? 8u : 16u;
         unsigned int want = need_hdr;
         char *in_buf = nullptr;
-        h->read_fn(h->user_state, &in_buf, &want);
-        if (!in_buf || want < need_hdr) return RPC_X_BAD_STUB_DATA;
+        { tt::AppCall app; h->read_fn(h->user_state, &in_buf, &want); }
+        if (!in_buf || want < need_hdr || (uintptr_t)in_buf > UINTPTR_MAX - need_hdr || !tt_mem_readable(in_buf, need_hdr))
+            return RPC_X_BAD_STUB_DATA;
         uint8_t *hp = (uint8_t *)in_buf;
         if (!h->header_done) {
             if (hp[0] != 1) return RPC_X_BAD_STUB_DATA;
@@ -1647,8 +1650,9 @@ static DWORD mes_decode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, const uin
         } else {
             unsigned int pw = payload_len;
             char *pbuf = nullptr;
-            h->read_fn(h->user_state, &pbuf, &pw);
-            if (!pbuf || pw < payload_len) return RPC_X_BAD_STUB_DATA;
+            { tt::AppCall app; h->read_fn(h->user_state, &pbuf, &pw); }
+            if (!pbuf || pw < payload_len || (uintptr_t)pbuf > UINTPTR_MAX - payload_len || !tt_mem_readable(pbuf, payload_len))
+                return RPC_X_BAD_STUB_DATA;
             sm.Buffer = sm.BufferStart = (uint8_t *)pbuf;
             sm.BufferEnd = sm.Buffer + payload_len;
         }
@@ -1657,6 +1661,9 @@ static DWORD mes_decode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, const uin
         ULONG avail = h->buf_size - h->decode_pos;
         ULONG need_hdr = h->header_done ? 8u : 16u;
         if (avail < need_hdr) return RPC_X_BAD_STUB_DATA;
+        if ((uintptr_t)h->fixed_buf > UINTPTR_MAX - h->decode_pos - need_hdr ||
+            !tt_mem_readable(h->fixed_buf + h->decode_pos, need_hdr))
+            return RPC_X_BAD_STUB_DATA;
         uint8_t *hp = (uint8_t *)(h->fixed_buf + h->decode_pos);
         if (!h->header_done) {
             if (hp[0] != 1) return RPC_X_BAD_STUB_DATA;
@@ -1665,7 +1672,10 @@ static DWORD mes_decode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, const uin
         }
         ULONG payload_len = rd_u32(hp);
         if (payload_len > avail - need_hdr) return RPC_X_BAD_STUB_DATA;
-        sm.Buffer = sm.BufferStart = (uint8_t *)(h->fixed_buf + h->decode_pos + need_hdr);
+        uint8_t *pb = (uint8_t *)(h->fixed_buf + h->decode_pos + need_hdr);
+        if (payload_len && ((uintptr_t)pb > UINTPTR_MAX - payload_len || !tt_mem_readable(pb, payload_len)))
+            return RPC_X_BAD_STUB_DATA;
+        sm.Buffer = sm.BufferStart = pb;
         sm.BufferEnd = sm.Buffer + payload_len;
         new_pos = h->decode_pos + need_hdr + payload_len;
     }
@@ -1821,13 +1831,13 @@ static DWORD mes_proc_encode_decode(void *handle, const MIDL_STUB_DESC_ *desc, c
     const uint8_t *p = fmt;
     uint8_t oi_flags = p[1];
     p += 2;
-    if (oi_flags & 0x40 /* Oi_HAS_RPCFLAGS */) p += 4;
+    if (oi_flags & 0x08 /* Oi_HAS_RPCFLAGS */) p += 4;
     p += 4; /* proc_num(2) + stack_size(2) */
     if (htype == 0x00) {
         /* explicit handle descriptor */
         uint8_t eh = *p;
         if (eh == FC_BIND_PRIMITIVE) p += 4;
-        else if (eh == FC_BIND_GENERIC) p += 8;
+        else if (eh == FC_BIND_GENERIC) p += 6;
         else if (eh == FC_BIND_CONTEXT) p += 6;
         else return RPC_S_INVALID_ARG;
     }

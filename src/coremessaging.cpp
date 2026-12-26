@@ -255,12 +255,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
-    {
-        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
-        return (ULONG)r;
-    }
+    ULONG WINAPI Release() override;
     HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override
     {
         return tt_winrt_iids(count, iids, { &IID_IDeferral_CM, &IID_IClosable_CM });
@@ -1638,8 +1633,25 @@ ShutdownDeferralObj::ShutdownDeferralObj(DispatcherQueueImpl *q) : queue_(q)
 
 ShutdownDeferralObj::~ShutdownDeferralObj()
 {
-    complete_once();
     if (queue_) queue_->Release();
+}
+
+ULONG WINAPI ShutdownDeferralObj::Release()
+{
+    LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+    if (!r) {
+        DispatcherQueueImpl *q = queue_;
+        queue_ = nullptr;
+        bool need_complete = (__atomic_exchange_n(&completed_, 1, __ATOMIC_ACQ_REL) == 0);
+        delete this;
+        if (q) {
+            tt::UnwindUndo q_undo(q, [](void *p) { static_cast<DispatcherQueueImpl *>(p)->Release(); });
+            if (need_complete) q->complete_shutdown_deferral();
+            q_undo.end();
+            q->Release();
+        }
+    }
+    return (ULONG)r;
 }
 
 void ShutdownDeferralObj::complete_once()
@@ -1837,19 +1849,8 @@ class DispatcherQueueControllerImpl final : public IDispatcherQueueController_CM
 
     ~DispatcherQueueControllerImpl()
     {
-        if (queue_) {
-            queue_->request_shutdown(nullptr);
-            if (worker_thread_) {
-                if (!tt_process_only_exiter() && cm_current_tid() != queue_->owner_tid()) {
-                    cm_api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(worker_thread_, 5000);
-                }
-                cm_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(worker_thread_);
-                worker_thread_ = nullptr;
-            }
-            queue_->Release();
-        } else if (worker_thread_) {
-            cm_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(worker_thread_);
-        }
+        if (worker_thread_) cm_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(worker_thread_);
+        if (queue_) queue_->Release();
     }
 
 public:
@@ -1876,7 +1877,35 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) {
+            DispatcherQueueImpl *q = queue_;
+            HANDLE wt = worker_thread_;
+            queue_ = nullptr;
+            worker_thread_ = nullptr;
+            delete this;
+            tt::UnwindUndo wt_undo(wt, [](void *p) {
+                if (p) cm_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")((HANDLE)p);
+            });
+            tt::UnwindUndo q_undo(q, [](void *p) {
+                if (p) static_cast<DispatcherQueueImpl *>(p)->Release();
+            });
+            if (q) {
+                q->request_shutdown(nullptr);
+                if (wt) {
+                    if (!tt_process_only_exiter() && cm_current_tid() != q->owner_tid()) {
+                        cm_api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(wt, 5000);
+                    }
+                    wt_undo.end();
+                    cm_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(wt);
+                    wt = nullptr;
+                }
+                q_undo.end();
+                q->Release();
+            } else if (wt) {
+                wt_undo.end();
+                cm_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(wt);
+            }
+        }
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override

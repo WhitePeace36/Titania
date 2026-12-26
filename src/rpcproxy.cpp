@@ -197,6 +197,7 @@ WINAPI HRESULT tt_rpc_cstd_buf_Connect(IRpcStubBuffer_ *This, tt::IUnknown *serv
     if (!server) return E_INVALIDARG;
     if (!tt::com_outer_slot_ok(server, 0)) return E_FAIL;
     { tt::AppCall app; hr = server->QueryInterface(*stub_header(s)->piid, (void **)&obj); }
+    if (hr < 0) return hr;
     tt::IUnknown *old = __atomic_exchange_n(&s->pvServerObject, obj, __ATOMIC_ACQ_REL);
     if (old && tt::com_outer_slot_ok(old, 2)) { tt::AppCall app; old->Release(); }
     return hr;
@@ -240,7 +241,7 @@ WINAPI HRESULT tt_rpc_cstd_buf_Invoke(IRpcStubBuffer_ *This, RPCOLEMESSAGE_ *msg
         if (!st) return S_OK;
         return (LONG)st < 0 ? (HRESULT)st : (HRESULT)(0x80070000u | (st & 0xFFFF));
     }
-    if (!tt_code_executable((const void *)fn)) return (HRESULT)0xC0000005u;
+    if (!tt_code_callable((const void *)fn)) return (HRESULT)0xC0000005u;
     struct StubArg { stub_fn fn; IRpcStubBuffer_ *This; IRpcChannelBuffer_ *channel; RPCOLEMESSAGE_ *msg; DWORD phase; };
     StubArg sa = { fn, This, channel, msg, 0 };
     DWORD code = 0;
@@ -321,6 +322,7 @@ WINAPI void tt_rpc_ndr_fwd_fn(IRpcStubBuffer_ *This, IRpcChannelBuffer_ *channel
 
 static WINAPI HRESULT deleg_connect(IRpcStubBuffer_ *This, tt::IUnknown *server)
 {
+    if (!This) return E_INVALIDARG;
     HRESULT hr = tt_rpc_cstd_buf_Connect(This, server);
     IRpcStubBuffer_ *base = delegating(This)->base_stub;
     if (hr >= 0 && base) {
@@ -332,6 +334,7 @@ static WINAPI HRESULT deleg_connect(IRpcStubBuffer_ *This, tt::IUnknown *server)
 }
 static WINAPI void deleg_disconnect(IRpcStubBuffer_ *This)
 {
+    if (!This) return;
     IRpcStubBuffer_ *base = delegating(This)->base_stub;
     if (base) {
         tt::AppCall app;
@@ -341,6 +344,7 @@ static WINAPI void deleg_disconnect(IRpcStubBuffer_ *This)
 }
 static WINAPI ULONG deleg_countrefs(IRpcStubBuffer_ *This)
 {
+    if (!This) return 0;
     IRpcStubBuffer_ *base = delegating(This)->base_stub;
     ULONG extra = 0;
     if (base && rpc_probe_slot(base, 7)) { tt::AppCall app; extra = base->lpVtbl->CountRefs(base); }

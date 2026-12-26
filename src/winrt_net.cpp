@@ -477,6 +477,16 @@ public:
         }
     }
     void swap(ComBox &o) noexcept { ComHolder<T> *t = h_; h_ = o.h_; o.h_ = t; }
+    ComHolder<T> *detach() noexcept { ComHolder<T> *t = h_; h_ = nullptr; return t; }
+    static void release_holder(void *p)
+    {
+        auto *old = static_cast<ComHolder<T> *>(p);
+        if (old && __atomic_sub_fetch(&old->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            T *q = old->ptr;
+            delete old;
+            tt::com_release_safe(q);
+        }
+    }
     explicit operator bool() const { return h_ != nullptr; }
     ComHolder<T> *operator->() const { return h_; }
 };
@@ -567,9 +577,15 @@ public:
         }
         if (err < 0) return err;
         if (box) {
+            ComHolder<IAsyncOpHandler> *hnode = box.detach();
+            tt::UnwindUndo h_undo(hnode, ComBox<IAsyncOpHandler>::release_holder);
             AddRef();
-            { tt::AppCall app; box->ptr->Invoke(static_cast<IAsyncOp_Obj *>(this), 1 /* Completed */); }
+            tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) { static_cast<CompletedAsyncObj *>(p)->Release(); });
+            { tt::AppCall app; hnode->ptr->Invoke(static_cast<IAsyncOp_Obj *>(this), 1 /* Completed */); }
+            self_undo.end();
             Release();
+            h_undo.end();
+            ComBox<IAsyncOpHandler>::release_holder(hnode);
         }
         return S_OK;
     }
@@ -584,8 +600,12 @@ public:
             cur = handler_;
         }
         if (cur) {
-            { tt::AppCall app; cur->ptr->AddRef(); }
-            *h = cur->ptr;
+            ComHolder<IAsyncOpHandler> *hnode = cur.detach();
+            tt::UnwindUndo h_undo(hnode, ComBox<IAsyncOpHandler>::release_holder);
+            { tt::AppCall app; hnode->ptr->AddRef(); }
+            *h = hnode->ptr;
+            h_undo.end();
+            ComBox<IAsyncOpHandler>::release_holder(hnode);
         }
         return S_OK;
     }
@@ -600,8 +620,12 @@ public:
             res = result_;
         }
         if (res) {
-            { tt::AppCall app; res->ptr->AddRef(); }
-            *out = res->ptr;
+            ComHolder<IInspectable> *rnode = res.detach();
+            tt::UnwindUndo r_undo(rnode, ComBox<IInspectable>::release_holder);
+            { tt::AppCall app; rnode->ptr->AddRef(); }
+            *out = rnode->ptr;
+            r_undo.end();
+            ComBox<IInspectable>::release_holder(rnode);
         }
         return S_OK;
     }
@@ -1833,23 +1857,27 @@ struct status_delivery {
 void deliver_status(void *arg)
 {
     status_delivery *d = (status_delivery *)arg;
+    tt::UnwindUndo d_undo(d, [](void *p) { delete static_cast<status_delivery *>(p); });
     bool live = d->apt <= 0 || tt_com_apartment() == d->apt;
     if (!live) drop_ended_sink(d->token);
     else if (status_registered(d->token) && d->handler) {
         tt::AppCall app;
         d->handler->ptr->Invoke(nullptr);
     }
+    d_undo.end();
     delete d;
 }
 
 void on_network_status_change(void *)
 {
-    std::vector<status_sink> copy;
+    auto *copy = new (std::nothrow) std::vector<status_sink>();
+    if (!copy) return;
+    tt::UnwindUndo copy_undo(copy, [](void *p) { delete static_cast<std::vector<status_sink> *>(p); });
     {
         tt::ScopedLock l(status_lock);
-        copy = status_sinks();
+        *copy = status_sinks();
     }
-    for (const auto &s : copy) {
+    for (const auto &s : *copy) {
         status_delivery *d = new (std::nothrow) status_delivery{ s.handler, s.token, s.apt };
         if (!d) continue;
         if (s.apt <= 0) { deliver_status(d); continue; }
@@ -1857,6 +1885,8 @@ void on_network_status_change(void *)
         delete d;
         drop_ended_sink(s.token);
     }
+    copy_undo.end();
+    delete copy;
 }
 
 void start_status_listener()

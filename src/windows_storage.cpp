@@ -549,7 +549,7 @@ struct InMemoryRasObj final : IRandomAccessStream_ {
     IOutputStream_ *inner_out = nullptr;
     IClosable_ *inner_close = nullptr;
     std::atomic<bool> closed{false};
-    std::atomic<uint64_t> last_pos{0};
+    alignas(8) std::atomic<uint64_t> last_pos{0};
     InputTearOff in_iface;
     OutputTearOff out_iface;
     ClosableTearOff close_iface;
@@ -557,6 +557,7 @@ struct InMemoryRasObj final : IRandomAccessStream_ {
     explicit InMemoryRasObj(IRandomAccessStream_ *ras)
         : inner(ras), in_iface(this), out_iface(this), close_iface(this)
     {
+        static_assert(alignof(InMemoryRasObj) >= 8, "InMemoryRasObj must be 8-byte aligned");
         g_inmem_vtbl.store(*(void **)static_cast<IRandomAccessStream_ *>(this), std::memory_order_relaxed);
         if (inner) {
             inner->AddRef();
@@ -695,36 +696,36 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
     HRESULT err_hr;
     const char16_t *cls_name;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    tt::ComBox<IAsyncOpCompletedHandler_> handler;
+    tt::ComBoxNode<IAsyncOpCompletedHandler_> *handler = nullptr;
     bool handler_assigned = false;
     std::atomic<bool> closed{false};
-    tt::ComBox<tt::IInspectable> result;
+    tt::ComBoxNode<tt::IInspectable> *result = nullptr;
     AsyncInfoTearOff info_iface;
 
     explicit CompletedOpenReadOp(tt::IInspectable *res, HRESULT hr = S_OK,
                                  const GUID &iid = IID_IAsyncOp_RasWithCT,
                                  const char16_t *name = u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.Streams.IRandomAccessStreamWithContentType>")
         : id(g_async_id.fetch_add(1)), op_iid(iid), err_hr(hr), cls_name(name),
-          result(res ? tt::ComBox<tt::IInspectable>::retain(res) : tt::ComBox<tt::IInspectable>{}), info_iface(this)
+          result(res ? tt::ComBoxNode<tt::IInspectable>::retain(res) : nullptr), info_iface(this)
     {}
     ~CompletedOpenReadOp()
     {
-        handler.reset();
-        result.reset();
+        if (handler) handler->release();
+        if (result) result->release();
         pthread_mutex_destroy(&lock);
     }
     void close()
     {
-        tt::ComBox<IAsyncOpCompletedHandler_> drop_h;
-        tt::ComBox<tt::IInspectable> drop_r;
+        tt::ComBoxNode<IAsyncOpCompletedHandler_> *drop_h = nullptr;
+        tt::ComBoxNode<tt::IInspectable> *drop_r = nullptr;
         {
             tt::ScopedLock lk(lock);
             closed.store(true, std::memory_order_release);
-            drop_h.swap(handler);
-            drop_r.swap(result);
+            drop_h = handler; handler = nullptr;
+            drop_r = result; result = nullptr;
         }
-        drop_h.reset();
-        drop_r.reset();
+        if (drop_h) drop_h->release();
+        if (drop_r) drop_r->release();
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -770,21 +771,30 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
     HRESULT WINAPI put_Completed(IAsyncOpCompletedHandler_ *h) override
     {
         if (h && !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
-        tt::ComBox<IAsyncOpCompletedHandler_> box = h ? tt::ComBox<IAsyncOpCompletedHandler_>::retain(h) : tt::ComBox<IAsyncOpCompletedHandler_>{};
+        tt::ComBoxNode<IAsyncOpCompletedHandler_> *box = h ? tt::ComBoxNode<IAsyncOpCompletedHandler_>::retain(h) : nullptr;
         if (h && !box) return E_OUTOFMEMORY;
         HRESULT err = S_OK;
         {
             tt::ScopedLock lk(lock);
             if (closed.load(std::memory_order_acquire)) err = E_ILLEGAL_METHOD_CALL_WS;
             else if (handler_assigned) err = (HRESULT)0x80000018u; /* E_ILLEGAL_DELEGATE_ASSIGNMENT */
-            else { handler_assigned = true; handler = box; }
+            else {
+                handler_assigned = true;
+                handler = box;
+                if (box) box->pin();
+            }
         }
-        if (FAILED(err)) return err;
+        if (FAILED(err)) { if (box) box->release(); return err; }
         if (box) {
             int st = FAILED(err_hr) ? 3 : 1;
+            tt::UnwindUndo b_undo(box, [](void *p) { static_cast<tt::ComBoxNode<IAsyncOpCompletedHandler_> *>(p)->release(); });
             AddRef();
-            { tt::AppCall app; box->Invoke(this, st); }
+            tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) { static_cast<CompletedOpenReadOp *>(p)->Release(); });
+            { tt::AppCall app; box->ptr->Invoke(this, st); }
+            self_undo.end();
             Release();
+            b_undo.end();
+            box->release();
         }
         return S_OK;
     }
@@ -792,15 +802,19 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
     {
         if (!h || !tt_mem_writable(h, sizeof(*h))) return E_POINTER;
         *h = nullptr;
-        tt::ComBox<IAsyncOpCompletedHandler_> cur;
+        tt::ComBoxNode<IAsyncOpCompletedHandler_> *cur = nullptr;
         {
             tt::ScopedLock lk(lock);
             if (closed.load(std::memory_order_acquire)) return E_ILLEGAL_METHOD_CALL_WS;
             cur = handler;
+            if (cur) cur->pin();
         }
         if (cur) {
-            { tt::AppCall app; cur->AddRef(); }
-            *h = cur.get();
+            tt::UnwindUndo c_undo(cur, [](void *p) { static_cast<tt::ComBoxNode<IAsyncOpCompletedHandler_> *>(p)->release(); });
+            { tt::AppCall app; cur->ptr->AddRef(); }
+            *h = cur->ptr;
+            c_undo.end();
+            cur->release();
         }
         return S_OK;
     }
@@ -808,16 +822,20 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        tt::ComBox<tt::IInspectable> res;
+        tt::ComBoxNode<tt::IInspectable> *res = nullptr;
         {
             tt::ScopedLock lk(lock);
             if (closed.load(std::memory_order_acquire)) return E_ILLEGAL_METHOD_CALL_WS;
             if (FAILED(err_hr)) return err_hr;
             res = result;
+            if (res) res->pin();
         }
         if (res) {
-            { tt::AppCall app; res->AddRef(); }
-            *out = res.get();
+            tt::UnwindUndo r_undo(res, [](void *p) { static_cast<tt::ComBoxNode<tt::IInspectable> *>(p)->release(); });
+            { tt::AppCall app; res->ptr->AddRef(); }
+            *out = res->ptr;
+            r_undo.end();
+            res->release();
         }
         return S_OK;
     }
@@ -863,7 +881,7 @@ struct CompletedWsAsyncAction final : IAsyncAction_ws {
     uint32_t id;
     HRESULT err_hr;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    tt::ComBox<IAsyncOpCompletedHandler_> handler;
+    tt::ComBoxNode<IAsyncOpCompletedHandler_> *handler = nullptr;
     bool handler_assigned = false;
     std::atomic<bool> closed{false};
     AsyncInfoTearOff info_iface;
@@ -872,18 +890,18 @@ struct CompletedWsAsyncAction final : IAsyncAction_ws {
         : id(g_async_id.fetch_add(1)), err_hr(hr), info_iface(this) {}
     ~CompletedWsAsyncAction()
     {
-        handler.reset();
+        if (handler) handler->release();
         pthread_mutex_destroy(&lock);
     }
     void close()
     {
-        tt::ComBox<IAsyncOpCompletedHandler_> drop_h;
+        tt::ComBoxNode<IAsyncOpCompletedHandler_> *drop_h = nullptr;
         {
             tt::ScopedLock lk(lock);
             closed.store(true, std::memory_order_release);
-            drop_h.swap(handler);
+            drop_h = handler; handler = nullptr;
         }
-        drop_h.reset();
+        if (drop_h) drop_h->release();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -908,21 +926,30 @@ struct CompletedWsAsyncAction final : IAsyncAction_ws {
     HRESULT WINAPI put_Completed(IAsyncOpCompletedHandler_ *h) override
     {
         if (h && !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
-        tt::ComBox<IAsyncOpCompletedHandler_> box = h ? tt::ComBox<IAsyncOpCompletedHandler_>::retain(h) : tt::ComBox<IAsyncOpCompletedHandler_>{};
+        tt::ComBoxNode<IAsyncOpCompletedHandler_> *box = h ? tt::ComBoxNode<IAsyncOpCompletedHandler_>::retain(h) : nullptr;
         if (h && !box) return E_OUTOFMEMORY;
         HRESULT err = S_OK;
         {
             tt::ScopedLock lk(lock);
             if (closed.load(std::memory_order_acquire)) err = E_ILLEGAL_METHOD_CALL_WS;
             else if (handler_assigned) err = (HRESULT)0x80000018u;
-            else { handler_assigned = true; handler = box; }
+            else {
+                handler_assigned = true;
+                handler = box;
+                if (box) box->pin();
+            }
         }
-        if (FAILED(err)) return err;
+        if (FAILED(err)) { if (box) box->release(); return err; }
         if (box) {
             int st = FAILED(err_hr) ? 3 : 1;
+            tt::UnwindUndo b_undo(box, [](void *p) { static_cast<tt::ComBoxNode<IAsyncOpCompletedHandler_> *>(p)->release(); });
             AddRef();
-            { tt::AppCall app; box->Invoke(this, st); }
+            tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) { static_cast<CompletedWsAsyncAction *>(p)->Release(); });
+            { tt::AppCall app; box->ptr->Invoke(this, st); }
+            self_undo.end();
             Release();
+            b_undo.end();
+            box->release();
         }
         return S_OK;
     }
@@ -930,15 +957,19 @@ struct CompletedWsAsyncAction final : IAsyncAction_ws {
     {
         if (!h || !tt_mem_writable(h, sizeof(*h))) return E_POINTER;
         *h = nullptr;
-        tt::ComBox<IAsyncOpCompletedHandler_> cur;
+        tt::ComBoxNode<IAsyncOpCompletedHandler_> *cur = nullptr;
         {
             tt::ScopedLock lk(lock);
             if (closed.load(std::memory_order_acquire)) return E_ILLEGAL_METHOD_CALL_WS;
             cur = handler;
+            if (cur) cur->pin();
         }
         if (cur) {
-            { tt::AppCall app; cur->AddRef(); }
-            *h = cur.get();
+            tt::UnwindUndo c_undo(cur, [](void *p) { static_cast<tt::ComBoxNode<IAsyncOpCompletedHandler_> *>(p)->release(); });
+            { tt::AppCall app; cur->ptr->AddRef(); }
+            *h = cur->ptr;
+            c_undo.end();
+            cur->release();
         }
         return S_OK;
     }
@@ -1159,10 +1190,12 @@ struct RasRefFactory final : tt::IActivationFactory {
             if (FAILED(hr) || !si) return E_INVALIDARG;
             HSTRING hp = nullptr;
             if (tt_probe_com_iface(si, 13, true)) {
+                tt::UnwindUndo si_undo(si, [](void *p) { tt::com_release_safe(static_cast<IStorageItemPath_ws *>(p)); });
                 { tt::AppCall app; hr = si->get_Path(&hp); }
-                { tt::AppCall app; si->Release(); }
+                si_undo.end();
+                tt::com_release_safe(si);
             } else {
-                if (tt_probe_com_iface(si, 3, true)) { tt::AppCall app; si->Release(); }
+                tt::com_release_safe(si);
                 hr = E_INVALIDARG;
             }
             if (FAILED(hr) || !hp) return E_INVALIDARG;
@@ -1189,10 +1222,12 @@ struct RasRefFactory final : tt::IActivationFactory {
             if (FAILED(hr) || !u) return E_INVALIDARG;
             HSTRING hu = nullptr;
             if (tt_probe_com_iface(u, 7, true)) {
+                tt::UnwindUndo u_undo(u, [](void *p) { tt::com_release_safe(static_cast<IUriRuntimeClass_ws *>(p)); });
                 { tt::AppCall app; hr = u->get_AbsoluteUri(&hu); }
-                { tt::AppCall app; u->Release(); }
+                u_undo.end();
+                tt::com_release_safe(u);
             } else {
-                if (tt_probe_com_iface(u, 3, true)) { tt::AppCall app; u->Release(); }
+                tt::com_release_safe(u);
                 hr = E_INVALIDARG;
             }
             if (FAILED(hr) || !hu) return E_INVALIDARG;
@@ -1572,10 +1607,12 @@ static bool ws_extract_storage_item_path(tt::IInspectable *obj, std::u16string &
     if (FAILED(hr) || !si) return false;
     HSTRING hp = nullptr;
     if (tt_probe_com_iface(si, 13, true)) {
+        tt::UnwindUndo si_undo(si, [](void *p) { tt::com_release_safe(static_cast<IStorageItemPath_ws *>(p)); });
         { tt::AppCall app; hr = si->get_Path(&hp); }
-        { tt::AppCall app; si->Release(); }
+        si_undo.end();
+        tt::com_release_safe(si);
     } else {
-        if (tt_probe_com_iface(si, 3, true)) { tt::AppCall app; si->Release(); }
+        tt::com_release_safe(si);
         return false;
     }
     if (FAILED(hr) || !hp) return false;
@@ -1689,16 +1726,21 @@ struct WsInspectableIterObj final : IIterator_Inspectable_ws {
     HRESULT WINAPI get_HasCurrent(uint8_t *has) override
     {
         if (!has || !tt_mem_writable(has, sizeof(*has))) return E_POINTER;
-        tt::ScopedLock lk(mu);
-        *has = idx < items.size() ? 1 : 0;
+        uint8_t v = 0;
+        { tt::ScopedLock lk(mu); v = idx < items.size() ? 1 : 0; }
+        *has = v;
         return S_OK;
     }
     HRESULT WINAPI MoveNext(uint8_t *has) override
     {
         if (!has || !tt_mem_writable(has, sizeof(*has))) return E_POINTER;
-        tt::ScopedLock lk(mu);
-        if (idx < items.size()) ++idx;
-        *has = idx < items.size() ? 1 : 0;
+        uint8_t v = 0;
+        {
+            tt::ScopedLock lk(mu);
+            if (idx < items.size()) ++idx;
+            v = idx < items.size() ? 1 : 0;
+        }
+        *has = v;
         return S_OK;
     }
     HRESULT WINAPI GetMany(uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
@@ -2339,16 +2381,21 @@ struct AccessListEntryIterObj final : IIterator_AccessListEntry_ws {
     HRESULT WINAPI get_HasCurrent(uint8_t *has) override
     {
         if (!has || !tt_mem_writable(has, sizeof(*has))) return E_POINTER;
-        tt::ScopedLock lk(mu);
-        *has = idx < items.size() ? 1 : 0;
+        uint8_t v = 0;
+        { tt::ScopedLock lk(mu); v = idx < items.size() ? 1 : 0; }
+        *has = v;
         return S_OK;
     }
     HRESULT WINAPI MoveNext(uint8_t *has) override
     {
         if (!has || !tt_mem_writable(has, sizeof(*has))) return E_POINTER;
-        tt::ScopedLock lk(mu);
-        if (idx < items.size()) ++idx;
-        *has = idx < items.size() ? 1 : 0;
+        uint8_t v = 0;
+        {
+            tt::ScopedLock lk(mu);
+            if (idx < items.size()) ++idx;
+            v = idx < items.size() ? 1 : 0;
+        }
+        *has = v;
         return S_OK;
     }
     HRESULT WINAPI GetMany(uint32_t cap, AccessListEntry_ws *out, uint32_t *actual) override
@@ -2548,11 +2595,12 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
         uint32_t len = 0;
         const WCHAR *buf = token ? tt_hstring_buffer(token, &len) : nullptr;
         if (!buf || !len) return E_INVALIDARG;
+        std::u16string key((const char16_t *)buf, len);
         std::u16string path;
         bool found = false;
         {
             tt::ScopedLock lk(mu);
-            auto it = entries.find(std::u16string((const char16_t *)buf, len));
+            auto it = entries.find(key);
             if (it != entries.end()) { path = it->second.path; found = true; }
         }
         if (!found) return hr_from_win32(2 /* ERROR_FILE_NOT_FOUND */);
@@ -2609,11 +2657,13 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
     {
         uint32_t len = 0;
         const WCHAR *buf = token ? tt_hstring_buffer(token, &len) : nullptr;
-        std::u16string path;
-        if (!buf || !len || !extract_item_path(file, path)) return E_INVALIDARG;
+        if (!buf || !len) return E_INVALIDARG;
+        std::u16string key((const char16_t *)buf, len);
         std::u16string meta = read_opt_hstr(metadata);
+        std::u16string path;
+        if (!extract_item_path(file, path)) return E_INVALIDARG;
         tt::ScopedLock lk(mu);
-        entries[std::u16string((const char16_t *)buf, len)] = { std::move(path), std::move(meta) };
+        entries[std::move(key)] = { std::move(path), std::move(meta) };
         return S_OK;
     }
     HRESULT WINAPI GetItemAsync(HSTRING token, tt::IInspectable **op) override { return get_item_async_impl(token, 0, op); }
@@ -2627,8 +2677,9 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
         uint32_t len = 0;
         const WCHAR *buf = token ? tt_hstring_buffer(token, &len) : nullptr;
         if (!buf || !len) return E_INVALIDARG;
+        std::u16string key((const char16_t *)buf, len);
         tt::ScopedLock lk(mu);
-        auto it = entries.find(std::u16string((const char16_t *)buf, len));
+        auto it = entries.find(key);
         if (it == entries.end()) return hr_from_win32(2 /* ERROR_FILE_NOT_FOUND */);
         entries.erase(it);
         return S_OK;
@@ -2640,10 +2691,11 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
         uint32_t len = 0;
         const WCHAR *buf = token ? tt_hstring_buffer(token, &len) : nullptr;
         if (!buf || !len) return S_OK;
+        std::u16string key((const char16_t *)buf, len);
         uint8_t found = 0;
         {
             tt::ScopedLock lk(mu);
-            found = entries.count(std::u16string((const char16_t *)buf, len)) ? 1 : 0;
+            found = entries.count(key) ? 1 : 0;
         }
         *value = found;
         return S_OK;
@@ -2740,7 +2792,8 @@ struct SortColumnArrayObj final : ISortColumnArray_ws {
 struct EnumShellItemsObj final : IEnumShellItems_ws {
     std::atomic<ULONG> ref{1};
     IEnumIDList_ws *inner;
-    explicit EnumShellItemsObj(IEnumIDList_ws *e) : inner(e) { if (inner) tt::com_addref_safe(inner); }
+    /* Takes pre-retained ownership of e (no guest AddRef inside new ctor). */
+    explicit EnumShellItemsObj(IEnumIDList_ws *e) : inner(e) {}
     ~EnumShellItemsObj() { if (inner) tt::com_release_safe(inner); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2762,6 +2815,7 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
             size_t bytes = 0;
             if (!tt::checked_mul((size_t)celt, sizeof(*rgelt), &bytes) || !tt_mem_writable(rgelt, bytes))
                 return E_POINTER;
+            memset(rgelt, 0, bytes);
         }
         if (pceltFetched) {
             if (!tt_mem_writable(pceltFetched, sizeof(*pceltFetched))) return E_POINTER;
@@ -2769,8 +2823,9 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
         }
         if (!inner) return S_FALSE;
         if (!tt_probe_com_slots(inner, { 3 }, false)) return E_FAIL;
+        tt::CallRefs refs;
         AddRef();
-        tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) { static_cast<EnumShellItemsObj *>(p)->Release(); });
+        refs.hold(this);
         auto create_item = (HRESULT (WINAPI *)(const void *, const GUID *, void **))tt_builtin_lookup("shell32", "SHCreateItemFromIDList");
         auto il_free = (void (WINAPI *)(void *))tt_builtin_lookup("shell32", "ILFree");
         ULONG got = 0;
@@ -2784,11 +2839,11 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
             if (create_item) create_item(pidl, &IID_IShellItem_, (void **)&si);
             if (il_free) il_free(pidl);
             if (!si) continue;
+            refs.hold(si, [](void *p) { tt::com_release_safe(static_cast<IShellItem_ws *>(p)); });
             rgelt[got++] = si;
         }
+        for (ULONG i = 0; i < got; i++) refs.give(rgelt[i]);
         if (pceltFetched) *pceltFetched = got;
-        self_undo.end();
-        Release();
         return got == celt ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
@@ -2815,9 +2870,10 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
         { tt::AppCall app; hr = inner->Clone(&cl); }
         if (SUCCEEDED(hr) && cl) {
             if (!tt_probe_com_slots(cl, { 1, 2 }, false)) { tt::com_release_safe(cl); return E_FAIL; }
-            *ppenum = new (std::nothrow) EnumShellItemsObj(cl);
-            tt::com_release_safe(cl);
-            return *ppenum ? S_OK : E_OUTOFMEMORY;
+            auto *obj = new (std::nothrow) EnumShellItemsObj(cl);
+            if (!obj) { tt::com_release_safe(cl); return E_OUTOFMEMORY; }
+            *ppenum = obj;
+            return S_OK;
         }
         return E_FAIL;
     }
@@ -4181,8 +4237,9 @@ static WINAPI HRESULT tt_ws_EnumShellItemsFromEnumFullIdList(tt_windows_storage:
     *ppv = nullptr;
     if (!penum || !tt_probe_com_slots(penum, { 1, 2 }, false)) return E_INVALIDARG;
     if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    if (!tt::com_addref_safe(penum)) return E_INVALIDARG;
     auto *obj = new (std::nothrow) tt_windows_storage::EnumShellItemsObj(penum);
-    if (!obj) return E_OUTOFMEMORY;
+    if (!obj) { tt::com_release_safe(penum); return E_OUTOFMEMORY; }
     HRESULT hr = obj->QueryInterface(*riid, ppv);
     obj->Release();
     return hr;

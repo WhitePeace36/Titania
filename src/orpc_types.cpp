@@ -22,6 +22,7 @@
 #include "titania.h"
 #include "orpc.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/guid.h"
 #include "util/oleaut_decl.h"
 #include <new>
@@ -465,7 +466,7 @@ void orpc::release(const Type *t, void *mem)
     switch (t->kind) {
     case K_BSTR: if (*(WCHAR **)mem) tt_SysFreeString(*(WCHAR **)mem); *(WCHAR **)mem = nullptr; break;
     case K_WSTR: case K_CSTR: if (*(void **)mem) tt_CoTaskMemFree(*(void **)mem); *(void **)mem = nullptr; break;
-    case K_IFACE: if (*(tt::IUnknown **)mem) { tt::IUnknown *u = *(tt::IUnknown **)mem; *(void **)mem = nullptr; { tt::AppCall app; u->Release(); } } break;
+    case K_IFACE: if (*(tt::IUnknown **)mem) { tt::IUnknown *u = *(tt::IUnknown **)mem; *(void **)mem = nullptr; tt::com_release_safe(u); } break;
     case K_VARIANT: {
         VAR *v = (VAR *)mem;
         if (v->vt & VT_BYREF) {   /* a by-reference variant the marshaller made: it owns the target */
@@ -921,8 +922,11 @@ bool tlb_parse(Tlb &t)
     t.td_len = t.i32(seg + 9 * 16 + 4);
     t.ad_off = t.i32(seg + 10 * 16);    /* pArrayDescriptions */
     t.ad_len = t.i32(seg + 10 * 16 + 4);
-    if (t.ti_off < 0 || t.guid_off < -1 || t.imp_off < -1 || t.impfile_off < -1) return false;
-    if ((t.guid_off < 0 && guid_len > 0) || (t.imp_off < 0 && imp_len > 0) || (t.impfile_off < 0 && impfile_len > 0)) return false;
+    if (t.ti_off < 0 || t.guid_off < -1 || t.imp_off < -1 || t.impfile_off < -1 ||
+        t.ref_off < -1 || t.td_off < -1 || t.ad_off < -1) return false;
+    if ((t.guid_off < 0 && guid_len > 0) || (t.imp_off < 0 && imp_len > 0) ||
+        (t.impfile_off < 0 && impfile_len > 0) || (t.ref_off < 0 && t.ref_len > 0) ||
+        (t.td_off < 0 && t.td_len > 0) || (t.ad_off < 0 && t.ad_len > 0)) return false;
     return t.ok((size_t)t.ti_off, (size_t)t.ntypes * 0x64);
 }
 int tlb_find(const Tlb &t, const GUID &g)
@@ -1092,7 +1096,12 @@ const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth, bool is_param 
 }
 /* the element type of a typedesc that VT_PTR / VT_SAFEARRAY point at */
 int32_t tlb_inner(int32_t ref) { return ref < 0 ? (int32_t)(0x80000000u | (uint32_t)(ref & 0xFFFF)) : ref; }
-uint16_t tlb_vt(const Tlb &t, int32_t td) { return td < 0 ? (uint16_t)(td & VT_TYPEMASK) : (uint16_t)(t.u16((size_t)t.td_off + td) & VT_TYPEMASK); }
+uint16_t tlb_vt(const Tlb &t, int32_t td)
+{
+    if (td < 0) return (uint16_t)(td & VT_TYPEMASK);
+    if (t.td_off < 0 || td >= t.td_len) return 0;
+    return (uint16_t)(t.u16((size_t)t.td_off + td) & VT_TYPEMASK);
+}
 const Type *tlb_type(Tlb &t, int32_t td, bool byptr, int depth, bool is_param)
 {
     if (depth > TLB_DEPTH) return nullptr;
@@ -1100,7 +1109,7 @@ const Type *tlb_type(Tlb &t, int32_t td, bool byptr, int depth, bool is_param)
     int32_t ref = 0;
     if (td < 0) vt = (uint16_t)(td & VT_TYPEMASK);
     else {
-        if (td % 8 || td >= t.td_len) return nullptr;
+        if (t.td_off < 0 || td % 8 || td >= t.td_len) return nullptr;
         size_t e = (size_t)t.td_off + td;
         vt = t.u16(e) & VT_TYPEMASK;
         ref = t.i32(e + 4);
@@ -1191,7 +1200,7 @@ uint32_t tlb_arg_size(Tlb &t, int32_t td, int depth)
     case VT_BSTR: case VT_UNKNOWN: case VT_DISPATCH: case VT_LPWSTR: case VT_LPSTR: case VT_INT_PTR: case VT_UINT_PTR:
     case VT_PTR: case VT_SAFEARRAY: case VT_CARRAY: return PTR;
     case VT_USERDEFINED: {
-        if (td < 0) return 0;
+        if (td < 0 || t.td_off < 0 || td % 8 || td >= t.td_len) return 0;
         int32_t href = t.i32((size_t)t.td_off + td + 4);
         if (href & 1) {
             int kind = tlb_import_kind(t, href);
@@ -1228,8 +1237,12 @@ bool tlb_iface(Tlb &t, int idx, Iface *f, int depth)
     if (kind == 4 && !(flags & 0x40 /* TYPEFLAG_FDUAL */)) { dispatch_methods(f); return true; }   /* pure dispinterface */
     int32_t base = t.i32(ti + 0x54);   /* datatype1: the inherited interface */
     if (base != -1) {
+        if (base < 0) return false;
         if (base & 1) {
-            GUID g; if (!t.guid(t.i32(t.imp_off + (base & ~3) + 8), &g)) return false;
+            if (t.imp_off < 0) return false;
+            size_t io = 0;
+            if (!tt::checked_add((size_t)t.imp_off, (size_t)(base & ~3), &io)) return false;
+            GUID g; if (!t.guid(t.i32(io + 8), &g)) return false;
             if (g == IID_IDispatch_) dispatch_methods(f);
             else if (!(g == IID_IUnknown)) {
                 const Iface *b = lookup(g);

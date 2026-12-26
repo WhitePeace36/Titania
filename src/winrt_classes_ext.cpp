@@ -13,8 +13,10 @@
 #include "display.h"
 #include "util/ascii.h"
 #include "util/base64.h"
+#include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/unwind_undo.h"
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/file_url.h"
@@ -100,14 +102,26 @@ class AgileComPtr {
     T *ptr_ = nullptr;
     uint32_t readers_ = 0;
     std::vector<T *> retired_;
+    static void end_read_cb(void *arg)
+    {
+        auto *self = static_cast<AgileComPtr *>(arg);
+        std::vector<T *> drain;
+        {
+            tt::ScopedLock l(self->mu_);
+            if (self->readers_ > 0) self->readers_--;
+            if (self->readers_ == 0 && !self->retired_.empty()) drain.swap(self->retired_);
+        }
+        for (T *r : drain) if (r) tt::com_release_safe(r);
+    }
 public:
     AgileComPtr() = default;
     ~AgileComPtr()
     {
-        if (ptr_) { tt::AppCall app; ptr_->Release(); }
-        for (T *p : retired_) if (p) { tt::AppCall app; p->Release(); }
+        if (ptr_) tt::com_release_safe(ptr_);
+        for (T *p : retired_) if (p) tt::com_release_safe(p);
         pthread_mutex_destroy(&mu_);
     }
+    void adopt(T *owned) noexcept { ptr_ = owned; }
     void set(T *incoming)
     {
         if (incoming) { tt::AppCall app; incoming->AddRef(); }
@@ -132,14 +146,12 @@ public:
             if (p) readers_++;
         }
         if (!p) return nullptr;
-        { tt::AppCall app; p->AddRef(); }
-        std::vector<T *> drain;
         {
-            tt::ScopedLock l(mu_);
-            readers_--;
-            if (readers_ == 0 && !retired_.empty()) drain.swap(retired_);
+            tt::UnwindUndo r_undo(this, end_read_cb);
+            { tt::AppCall app; p->AddRef(); }
+            r_undo.end();
         }
-        for (T *r : drain) if (r) { tt::AppCall app; r->Release(); }
+        end_read_cb(this);
         return p;
     }
     T *detach()
@@ -158,14 +170,12 @@ public:
             }
         }
         /* Slow path when concurrent readers existed during detach: add ref for caller, then drain */
-        { tt::AppCall app; p->AddRef(); }
-        std::vector<T *> drain;
         {
-            tt::ScopedLock l(mu_);
-            readers_--;
-            if (readers_ == 0 && !retired_.empty()) drain.swap(retired_);
+            tt::UnwindUndo r_undo(this, end_read_cb);
+            { tt::AppCall app; p->AddRef(); }
+            r_undo.end();
         }
-        for (T *r : drain) if (r) { tt::AppCall app; r->Release(); }
+        end_read_cb(this);
         return p;
     }
 };
@@ -566,12 +576,16 @@ static HRESULT read_ibuffer_bytes_into(IBuffer_ *buf, Fn &&fn)
         return E_INVALIDARG;
     }
     auto *ba = static_cast<IBufferByteAccess_ *>(ba_raw);
+    tt::UnwindUndo ba_undo(ba, [](void *p) { tt::com_release_safe(static_cast<IBufferByteAccess_ *>(p)); });
     uint8_t *ptr = nullptr;
     { tt::AppCall app; hr = ba->Buffer(&ptr); }
-    { tt::AppCall app; ba->Release(); }
-    if (hr < 0) return hr;
-    if (!ptr || !tt_mem_readable(ptr, len)) return E_INVALIDARG;
-    return fn(ptr, len);
+    if (hr >= 0) {
+        if (!ptr || !tt_mem_readable(ptr, len)) hr = E_INVALIDARG;
+        else hr = fn(ptr, len);
+    }
+    ba_undo.end();
+    tt::com_release_safe(ba);
+    return hr;
 }
 static HRESULT read_ibuffer_bytes(IBuffer_ *buf, tt::TryBuf &out)
 {
@@ -1016,11 +1030,16 @@ public:
             handler_.set(handler);
             /* Close() raced in before or while storing: it is closed, nothing is invoked */
             if (__atomic_load_n(&closed_, __ATOMIC_ACQUIRE)) { handler_.set(nullptr); return E_ILLEGAL_METHOD_CALL_; }
+            tt::UnwindUndo h_undo(nullptr, [](void *p) { tt::com_release_safe(static_cast<IAsyncOperationCompletedHandler_<T> *>(p)); });
             { tt::AppCall app; handler->AddRef(); }
+            h_undo.held(handler);
             AddRef();
+            tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) { static_cast<CompletedAsyncOp *>(p)->Release(); });
             { tt::AppCall app; handler->Invoke(this, hr_ >= 0 ? 1 : 3); }
-            { tt::AppCall app; handler->Release(); }
+            self_undo.end();
             Release();
+            h_undo.end();
+            tt::com_release_safe(handler);
         }
         return S_OK;
     }
@@ -1946,19 +1965,22 @@ static void close_and_release_stream(tt::IInspectable *s)
 {
     if (!s) return;
     if (tt_probe_com_iface(s, 3, true)) {
+        tt::UnwindUndo s_undo(s, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
         IClosable_ *cl = nullptr;
         HRESULT qhr = E_FAIL;
         { tt::AppCall app; qhr = s->QueryInterface(IID_IClosable_, (void **)&cl); }
         if (qhr >= 0 && cl) {
             if (tt_probe_com_iface(cl, 7, true)) {
+                tt::UnwindUndo cl_undo(cl, [](void *p) { tt::com_release_safe(static_cast<IClosable_ *>(p)); });
                 { tt::AppCall app; cl->Close(); }
-                { tt::AppCall app; cl->Release(); }
-            } else if (tt_probe_com_iface(cl, 3, true)) {
-                tt::AppCall app;
-                cl->Release();
+                cl_undo.end();
+                tt::com_release_safe(cl);
+            } else {
+                tt::com_release_safe(cl);
             }
         }
-        { tt::AppCall app; s->Release(); }
+        s_undo.end();
+        tt::com_release_safe(s);
     }
 }
 
@@ -2039,7 +2061,7 @@ class DataWriterImpl final : public IDataWriter_ {
 public:
     explicit DataWriterImpl(tt::IInspectable *stream = nullptr)
     {
-        if (stream) stream_.set(stream);
+        if (stream) stream_.adopt(stream);
         closable_.outer = this;
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -2266,6 +2288,8 @@ public:
             tt::ScopedLock l(mu_);
             return closed_ ? RO_E_CLOSED_ : (HRESULT)0x800710DD /* HRESULT_FROM_WIN32(ERROR_INVALID_OPERATION) */;
         }
+        tt::CallRefs refs;
+        refs.hold(stm, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
         tt::TryBuf pending;
         bool was_closed = false;
         {
@@ -2273,7 +2297,7 @@ public:
             if (closed_) was_closed = true;
             else pending.swap(buf_);
         }
-        if (was_closed) { { tt::AppCall app; stm->Release(); } return RO_E_CLOSED_; }
+        if (was_closed) return RO_E_CLOSED_;
         HRESULT whr = S_OK;
         uint32_t written = (uint32_t)pending.size();
         if (pending.size()) {
@@ -2281,8 +2305,8 @@ public:
             HRESULT qhr = E_FAIL;
             { tt::AppCall app; qhr = stm->QueryInterface(IID_IOutputStream_wr_, (void **)&os); }
             if (qhr >= 0 && os) {
+                refs.hold(os, [](void *p) { tt::com_release_safe(static_cast<IOutputStream_wr_ *>(p)); });
                 if (!tt_probe_com_iface(os, 8, true)) {
-                    if (tt_probe_com_iface(os, 3, true)) { tt::AppCall app; os->Release(); }
                     whr = E_UNEXPECTED_;
                     written = 0;
                 } else {
@@ -2291,54 +2315,55 @@ public:
                         whr = E_OUTOFMEMORY;
                         written = 0;
                     } else {
+                        refs.hold(b);
                         tt::IInspectable *wop = nullptr;
                         { tt::AppCall app; whr = os->WriteAsync(b, &wop); }
                         if (whr >= 0 && wop) {
                             if (!tt_probe_com_iface(wop, 3, true)) {
                                 whr = E_UNEXPECTED_;
                             } else {
+                                refs.hold(wop, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
                                 static constexpr GUID kIID_IAsyncOpProgU32 = { 0xeccb574a, 0xc684, 0x5572, { 0xa6,0x79,0x6b,0x08,0x42,0xcf,0xb5,0x7f } };
                                 IAsyncOpProgU32_dw_ *op32 = nullptr;
                                 HRESULT qop = E_FAIL;
                                 { tt::AppCall app; qop = wop->QueryInterface(kIID_IAsyncOpProgU32, (void **)&op32); }
                                 if (qop >= 0 && op32) {
+                                    refs.hold(op32, [](void *p) { tt::com_release_safe(static_cast<IAsyncOpProgU32_dw_ *>(p)); });
                                     if (tt_probe_com_iface(op32, 11, true)) {
                                         uint32_t got = 0;
                                         HRESULT ghr = E_FAIL;
                                         { tt::AppCall app; ghr = op32->GetResults(&got); }
                                         if (ghr < 0) { whr = ghr; written = 0; }
                                         else { written = got; }
-                                        { tt::AppCall app; op32->Release(); }
                                     } else {
-                                        if (tt_probe_com_iface(op32, 3, true)) { tt::AppCall app; op32->Release(); }
                                         whr = E_UNEXPECTED_; written = 0;
                                     }
+                                    refs.undo(op32);
                                 } else {
                                     IAsyncInfo_ *ai = nullptr;
                                     HRESULT qai = E_FAIL;
                                     { tt::AppCall app; qai = wop->QueryInterface(IID_IAsyncInfo_, (void **)&ai); }
                                     if (qai >= 0 && ai) {
+                                        refs.hold(ai, [](void *p) { tt::com_release_safe(static_cast<IAsyncInfo_ *>(p)); });
                                         if (tt_probe_com_iface(ai, 9, true)) {
                                             HRESULT err = S_OK, ehr = E_FAIL;
                                             { tt::AppCall app; ehr = ai->get_ErrorCode(&err); }
                                             if (ehr >= 0 && err < 0) { whr = err; written = 0; }
-                                            { tt::AppCall app; ai->Release(); }
-                                        } else if (tt_probe_com_iface(ai, 3, true)) {
-                                            tt::AppCall app; ai->Release();
                                         }
+                                        refs.undo(ai);
                                     }
                                 }
-                                { tt::AppCall app; wop->Release(); }
+                                refs.undo(wop);
                             }
                         }
-                        b->Release();
+                        refs.undo(b);
                         if (whr < 0) written = 0;
                     }
-                    { tt::AppCall app; os->Release(); }
                 }
+                refs.undo(os);
             }
         }
-        { tt::AppCall app; stm->Release(); }
+        refs.undo(stm);
         auto *op = new (std::nothrow) CompletedAsyncOp<uint32_t>(IID_IAsyncOp_UINT32, written, whr);
         if (!op) return E_OUTOFMEMORY;
         *operation = op;
@@ -2352,19 +2377,21 @@ public:
             tt::ScopedLock l(mu_);
             return closed_ ? RO_E_CLOSED_ : (HRESULT)0x800710DD /* HRESULT_FROM_WIN32(ERROR_INVALID_OPERATION) */;
         }
+        tt::CallRefs refs;
+        refs.hold(stm, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
         bool was_closed = false;
         {
             tt::ScopedLock l(mu_);
             was_closed = closed_;
         }
-        if (was_closed) { { tt::AppCall app; stm->Release(); } return RO_E_CLOSED_; }
+        if (was_closed) return RO_E_CLOSED_;
         HRESULT fhr = S_OK;
         IOutputStream_wr_ *os = nullptr;
         HRESULT qhr = E_FAIL;
         { tt::AppCall app; qhr = stm->QueryInterface(IID_IOutputStream_wr_, (void **)&os); }
         if (qhr >= 0 && os) {
+            refs.hold(os, [](void *p) { tt::com_release_safe(static_cast<IOutputStream_wr_ *>(p)); });
             if (!tt_probe_com_iface(os, 8, true)) {
-                if (tt_probe_com_iface(os, 3, true)) { tt::AppCall app; os->Release(); }
                 fhr = E_UNEXPECTED_;
             } else {
                 tt::IInspectable *fop = nullptr;
@@ -2373,26 +2400,26 @@ public:
                     if (!tt_probe_com_iface(fop, 3, true)) {
                         fhr = E_UNEXPECTED_;
                     } else {
+                        refs.hold(fop, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
                         IAsyncInfo_ *ai = nullptr;
                         HRESULT qai = E_FAIL;
                         { tt::AppCall app; qai = fop->QueryInterface(IID_IAsyncInfo_, (void **)&ai); }
                         if (qai >= 0 && ai) {
+                            refs.hold(ai, [](void *p) { tt::com_release_safe(static_cast<IAsyncInfo_ *>(p)); });
                             if (tt_probe_com_iface(ai, 9, true)) {
                                 HRESULT err = S_OK, ehr = E_FAIL;
                                 { tt::AppCall app; ehr = ai->get_ErrorCode(&err); }
                                 if (ehr >= 0 && err < 0) fhr = err;
-                                { tt::AppCall app; ai->Release(); }
-                            } else if (tt_probe_com_iface(ai, 3, true)) {
-                                tt::AppCall app; ai->Release();
                             }
+                            refs.undo(ai);
                         }
-                        { tt::AppCall app; fop->Release(); }
+                        refs.undo(fop);
                     }
                 }
-                { tt::AppCall app; os->Release(); }
             }
+            refs.undo(os);
         }
-        { tt::AppCall app; stm->Release(); }
+        refs.undo(stm);
         if (fhr < 0) {
             auto *op = new (std::nothrow) CompletedAsyncOp<uint8_t>(IID_IAsyncOp_Boolean, 0, fhr);
             if (!op) return E_OUTOFMEMORY;
@@ -2451,8 +2478,9 @@ class DataWriterFactory final : public tt::IActivationFactory {
         {
             if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
             if (stream && !tt_probe_com_iface(stream, 3, true)) return E_INVALIDARG;
+            if (stream && !tt::com_addref_safe(stream)) return E_INVALIDARG;
             auto *obj = new (std::nothrow) DataWriterImpl(stream);
-            if (!obj) return E_OUTOFMEMORY;
+            if (!obj) { if (stream) tt::com_release_safe(stream); return E_OUTOFMEMORY; }
             *out = obj;
             return S_OK;
         }
@@ -2769,14 +2797,21 @@ public:
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)count, sizeof(void *), &bytes) || count > 1000000u) return E_OUTOFMEMORY;
         if (!src || !tt_mem_readable(src, bytes)) return E_POINTER;
+        auto **snap = (tt::IInspectable **)malloc(bytes);
+        if (!snap) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(snap, src, bytes)) { free(snap); return E_POINTER; }
         for (uint32_t i = 0; i < count; ++i) {
-            if (src[i] && !tt_probe_com_iface(src[i], 3, true)) return E_INVALIDARG;
+            if (snap[i] && !tt_probe_com_iface(snap[i], 3, true)) { free(snap); return E_INVALIDARG; }
         }
+        tt::UnwindUndo snap_undo(snap, free);
         obj_arr_.reserve(count);
         for (uint32_t i = 0; i < count; ++i) {
-            if (src[i]) { tt::AppCall app; src[i]->AddRef(); }
-            obj_arr_.push_back(src[i]);
+            tt::IInspectable *el = snap[i];
+            if (el) { tt::AppCall app; el->AddRef(); }
+            obj_arr_.push_back(el);
         }
+        snap_undo.end();
+        free(snap);
         arr_count_ = count;
         return S_OK;
     }
@@ -2968,10 +3003,18 @@ public:
         auto **dst = (tt::IInspectable **)tt_CoTaskMemAlloc(bytes);
         if (!dst) return E_OUTOFMEMORY;
         memset(dst, 0, bytes);
+        tt::CallRefs refs;
+        refs.hold(dst, [](void *p) { tt_CoTaskMemFree(p); });
         for (size_t i = 0; i < obj_arr_.size(); ++i) {
-            dst[i] = obj_arr_[i];
-            if (dst[i]) { tt::AppCall app; dst[i]->AddRef(); }
+            tt::IInspectable *el = obj_arr_[i];
+            if (el) {
+                { tt::AppCall app; el->AddRef(); }
+                refs.hold(el, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
+            }
+            dst[i] = el;
         }
+        for (size_t i = 0; i < obj_arr_.size(); ++i) if (dst[i]) refs.give(dst[i]);
+        refs.give(dst);
         *sz = (uint32_t)obj_arr_.size();
         *v = dst;
         return S_OK;
@@ -3053,7 +3096,9 @@ class PropertyValueFactory final : public tt::IActivationFactory {
             if (!tt_probe_out_ptr((void **)pv)) return E_POINTER;
             auto *o = new (std::nothrow) PropertyValueImpl(PT_InspectableArray);
             if (!o) return E_OUTOFMEMORY;
+            tt::UnwindUndo o_undo(o, [](void *p) { static_cast<PropertyValueImpl *>(p)->Release(); });
             HRESULT hr = o->set_obj_array(sz, v);
+            o_undo.end();
             if (hr < 0) { o->Release(); return hr; }
             *pv = o;
             return S_OK;
@@ -3172,10 +3217,10 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
             if (!tt_probe_write_obj(valueSize) || !tt_probe_out_ptr((void **)value)) return E_POINTER;
             *valueSize = 0;
             *value = nullptr;
-            std::vector<uint8_t> data;
+            tt::TryBuf data;
             HRESULT hr = read_ibuffer_bytes(buffer, data);
             if (hr < 0) return hr;
-            if (data.empty()) return S_OK;
+            if (!data.size()) return S_OK;
             uint8_t *dst = (uint8_t *)tt_CoTaskMemAlloc(data.size());
             if (!dst) return E_OUTOFMEMORY;
             memcpy(dst, data.data(), data.size());
@@ -3189,15 +3234,17 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
             std::u16string s;
             if (!read_hstring_u16(value, s)) return E_INVALIDARG;
             if ((s.size() & 1u) != 0) return E_INVALIDARG;
-            std::vector<uint8_t> data;
-            data.reserve(s.size() / 2);
-            for (size_t i = 0; i < s.size(); i += 2) {
-                int hi = tt_hex_val(s[i]);
-                int lo = tt_hex_val(s[i + 1]);
-                if (hi < 0 || lo < 0) return E_INVALIDARG;
-                data.push_back((uint8_t)((hi << 4) | lo));
+            size_t nbytes = s.size() / 2;
+            uint8_t *raw = nbytes ? (uint8_t *)malloc(nbytes) : nullptr;
+            if (nbytes && !raw) return E_OUTOFMEMORY;
+            for (size_t i = 0; i < nbytes; ++i) {
+                int hi = tt_hex_val(s[i * 2]);
+                int lo = tt_hex_val(s[i * 2 + 1]);
+                if (hi < 0 || lo < 0) { free(raw); return E_INVALIDARG; }
+                raw[i] = (uint8_t)((hi << 4) | lo);
             }
-            auto *b = BufferImpl::make(data);
+            auto *b = BufferImpl::make((uint32_t)nbytes, raw, (uint32_t)nbytes);
+            free(raw);
             if (!b) return E_OUTOFMEMORY;
             *buffer = b;
             return S_OK;
@@ -3207,15 +3254,16 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
             if (!tt_probe_write_obj(value)) return E_POINTER;
             *value = nullptr;
             if (!buffer) return S_OK;
-            std::vector<uint8_t> data;
+            tt::TryBuf data;
             HRESULT hr = read_ibuffer_bytes(buffer, data);
             if (hr < 0) return hr;
             static const char16_t hex[] = u"0123456789abcdef";
             std::u16string out;
             out.reserve(data.size() * 2);
-            for (uint8_t byte : data) {
-                out.push_back(hex[byte >> 4]);
-                out.push_back(hex[byte & 0x0F]);
+            const auto *dp = reinterpret_cast<const uint8_t *>(data.data());
+            for (size_t i = 0; i < data.size(); ++i) {
+                out.push_back(hex[dp[i] >> 4]);
+                out.push_back(hex[dp[i] & 0x0F]);
             }
             return make_hstring_u16_out(out, value);
         }
@@ -3238,36 +3286,34 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
             if (!tt_probe_write_obj(value)) return E_POINTER;
             *value = nullptr;
             if (!buffer) return S_OK;
-            std::vector<uint8_t> data;
+            tt::TryBuf data;
             HRESULT hr = read_ibuffer_bytes(buffer, data);
             if (hr < 0) return hr;
-            return make_hstring_u16_out(tt_base64_encode_u16(data.data(), data.size()), value);
+            return make_hstring_u16_out(tt_base64_encode_u16(reinterpret_cast<const uint8_t *>(data.data()), data.size()), value);
         }
         HRESULT WINAPI ConvertStringToBinary(HSTRING value, int32_t encoding, IBuffer_ **buffer) override
         {
             if (!tt_probe_out_ptr((void **)buffer)) return E_POINTER;
             std::u16string s;
             if (!read_hstring_u16(value, s)) return E_INVALIDARG;
-            std::vector<uint8_t> data;
+            tt::TryBuf data;
             if (encoding == 0 /* Utf8 */) {
                 std::string utf8 = tt_u16_to_utf8(s);
-                data.assign((const uint8_t *)utf8.data(), (const uint8_t *)utf8.data() + utf8.size());
+                if (!data.append(utf8.data(), utf8.size())) return E_OUTOFMEMORY;
             } else if (encoding == 1 /* Utf16LE */) {
-                data.reserve(s.size() * 2);
                 for (char16_t ch : s) {
-                    data.push_back((uint8_t)(ch & 0xFF));
-                    data.push_back((uint8_t)(ch >> 8));
+                    uint8_t pair[2] = { (uint8_t)(ch & 0xFF), (uint8_t)(ch >> 8) };
+                    if (!data.append(pair, 2)) return E_OUTOFMEMORY;
                 }
             } else if (encoding == 2 /* Utf16BE */) {
-                data.reserve(s.size() * 2);
                 for (char16_t ch : s) {
-                    data.push_back((uint8_t)(ch >> 8));
-                    data.push_back((uint8_t)(ch & 0xFF));
+                    uint8_t pair[2] = { (uint8_t)(ch >> 8), (uint8_t)(ch & 0xFF) };
+                    if (!data.append(pair, 2)) return E_OUTOFMEMORY;
                 }
             } else {
                 return E_INVALIDARG;
             }
-            auto *b = BufferImpl::make(data);
+            auto *b = BufferImpl::make((uint32_t)data.size(), data.data(), (uint32_t)data.size());
             if (!b) return E_OUTOFMEMORY;
             *buffer = b;
             return S_OK;
@@ -3276,23 +3322,24 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
         {
             if (!tt_probe_write_obj(value)) return E_POINTER;
             *value = nullptr;
-            std::vector<uint8_t> data;
+            tt::TryBuf data;
             HRESULT hr = read_ibuffer_bytes(buffer, data);
             if (hr < 0) return hr;
+            const auto *dp = reinterpret_cast<const uint8_t *>(data.data());
             std::u16string out;
             if (encoding == 0 /* Utf8 */) {
-                out = tt_utf8_to_u16(data.data(), data.size());
+                out = tt_utf8_to_u16(dp, data.size());
             } else if (encoding == 1 /* Utf16LE */) {
                 if ((data.size() & 1u) != 0) return E_INVALIDARG;
                 out.reserve(data.size() / 2);
                 for (size_t i = 0; i < data.size(); i += 2) {
-                    out.push_back((char16_t)((uint16_t)data[i] | ((uint16_t)data[i + 1] << 8)));
+                    out.push_back((char16_t)((uint16_t)dp[i] | ((uint16_t)dp[i + 1] << 8)));
                 }
             } else if (encoding == 2 /* Utf16BE */) {
                 if ((data.size() & 1u) != 0) return E_INVALIDARG;
                 out.reserve(data.size() / 2);
                 for (size_t i = 0; i < data.size(); i += 2) {
-                    out.push_back((char16_t)(((uint16_t)data[i] << 8) | (uint16_t)data[i + 1]));
+                    out.push_back((char16_t)(((uint16_t)dp[i] << 8) | (uint16_t)dp[i + 1]));
                 }
             } else {
                 return E_INVALIDARG;
@@ -4434,10 +4481,10 @@ class CoreComponentInputSourceImpl final : public ICoreInputSourceBase_ {
     };
     InteropTearOff interop_;
 public:
+    /* Takes pre-retained ownership of cw (no guest AddRef inside new ctor). */
     explicit CoreComponentInputSourceImpl(tt::IUnknown *cw) : core_window_(cw)
     {
         interop_.outer = this;
-        if (core_window_) { tt::AppCall app; core_window_->AddRef(); }
     }
     ~CoreComponentInputSourceImpl()
     {
@@ -4663,9 +4710,17 @@ static WINAPI DWORD tp_worker_proc(void *param)
 {
     auto *ctx = static_cast<ThreadPoolWorkCtx *>(param);
     static tt_com_mta_hold mta;   /* Windows' thread pool threads are in the MTA, and keep it */
+    tt::UnwindUndo ctx_undo(ctx, [](void *p) {
+        auto *c = static_cast<ThreadPoolWorkCtx *>(p);
+        tt::com_release_safe(c->handler);
+        c->action->Complete(E_FAIL);
+        c->action->Release();
+        delete c;
+    });
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = ctx->handler->Invoke(ctx->action); }
-    { tt::AppCall app; ctx->handler->Release(); }
+    ctx_undo.end();
+    tt::com_release_safe(ctx->handler);
     ctx->action->Complete(hr);
     ctx->action->Release();
     delete ctx;
@@ -4687,12 +4742,12 @@ class ThreadPoolFactory final : public tt::IActivationFactory {
         {
             if (!tt_probe_out_ptr((void **)operation)) return E_POINTER;
             if (!tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
+            if (!tt::com_addref_safe(handler)) return E_INVALIDARG;
             auto *act = new (std::nothrow) CompletedAsyncAction(S_OK, 0 /* Started */);
-            if (!act) return E_OUTOFMEMORY;
+            if (!act) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
             auto *ctx = new (std::nothrow) ThreadPoolWorkCtx{ act, handler };
-            if (!ctx) { act->Release(); return E_OUTOFMEMORY; }
+            if (!ctx) { act->Release(); tt::com_release_safe(handler); return E_OUTOFMEMORY; }
             act->AddRef();
-            { tt::AppCall app; handler->AddRef(); }
             auto ct = lookup_api<HANDLE (WINAPI *)(void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread");
             auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
             HANDLE h = ct ? ct(nullptr, 0, tp_worker_proc, ctx, 0, nullptr) : nullptr;
@@ -5222,6 +5277,7 @@ class JsonObjectImpl final : public IJsonObject_ {
         for (auto *p : drain) if (p) { tt::AppCall app; p->Release(); }
     }
     /* Returns an AddRef'd value (caller must Release), never calling AddRef/Release under mu_ */
+    static void end_read_cb(void *p) { static_cast<JsonObjectImpl *>(p)->end_read_and_drain(); }
     HRESULT find_key_addref(HSTRING name, IJsonValue_ **out)
     {
         *out = nullptr;
@@ -5235,7 +5291,11 @@ class JsonObjectImpl final : public IJsonObject_ {
             if (found) readers_++;
         }
         if (!found) return WEB_E_JSON_VALUE_NOT_FOUND_;
-        { tt::AppCall app; found->AddRef(); }
+        {
+            tt::UnwindUndo r_undo(this, end_read_cb);
+            { tt::AppCall app; found->AddRef(); }
+            r_undo.end();
+        }
         end_read_and_drain();
         *out = found;
         return S_OK;
@@ -5260,7 +5320,17 @@ public:
             snap = entries_;
             readers_++;
         }
-        for (auto &e : snap) if (e.second) { tt::AppCall app; e.second->AddRef(); }
+        tt::CallRefs refs;
+        {
+            tt::UnwindUndo r_undo(this, end_read_cb);
+            for (auto &e : snap) {
+                if (e.second) {
+                    { tt::AppCall app; e.second->AddRef(); }
+                    refs.hold(e.second, [](void *p) { tt::com_release_safe(static_cast<IJsonValue_ *>(p)); });
+                }
+            }
+            r_undo.end();
+        }
         end_read_and_drain();
         std::u16string out = u"{";
         HRESULT hr = S_OK;
@@ -5286,7 +5356,6 @@ public:
             out.push_back(u':');
             out += ev;
         }
-        for (auto &e : snap) if (e.second) { tt::AppCall app; e.second->Release(); }
         if (hr < 0) return hr;
         out.push_back(u'}');
         return make_hstring_u16_out(out, v);
@@ -5381,8 +5450,10 @@ public:
         IJsonValue_ *e = nullptr;
         HRESULT hr = find_key_addref(name, &e);
         if (hr < 0) return hr;
+        tt::UnwindUndo e_undo(e, [](void *p) { tt::com_release_safe(static_cast<IJsonValue_ *>(p)); });
         { tt::AppCall app; hr = e->GetObject(v); }
-        { tt::AppCall app; e->Release(); }
+        e_undo.end();
+        tt::com_release_safe(e);
         return hr;
     }
     HRESULT WINAPI GetNamedArray(HSTRING name, IJsonArray_ **v) override
@@ -5391,8 +5462,10 @@ public:
         IJsonValue_ *e = nullptr;
         HRESULT hr = find_key_addref(name, &e);
         if (hr < 0) return hr;
+        tt::UnwindUndo e_undo(e, [](void *p) { tt::com_release_safe(static_cast<IJsonValue_ *>(p)); });
         { tt::AppCall app; hr = e->GetArray(v); }
-        { tt::AppCall app; e->Release(); }
+        e_undo.end();
+        tt::com_release_safe(e);
         return hr;
     }
     HRESULT WINAPI GetNamedString(HSTRING name, HSTRING *v) override
@@ -5402,8 +5475,10 @@ public:
         IJsonValue_ *e = nullptr;
         HRESULT hr = find_key_addref(name, &e);
         if (hr < 0) return hr;
+        tt::UnwindUndo e_undo(e, [](void *p) { tt::com_release_safe(static_cast<IJsonValue_ *>(p)); });
         { tt::AppCall app; hr = e->GetString(v); }
-        { tt::AppCall app; e->Release(); }
+        e_undo.end();
+        tt::com_release_safe(e);
         return hr;
     }
     HRESULT WINAPI GetNamedNumber(HSTRING name, double *v) override
@@ -5412,8 +5487,10 @@ public:
         IJsonValue_ *e = nullptr;
         HRESULT hr = find_key_addref(name, &e);
         if (hr < 0) return hr;
+        tt::UnwindUndo e_undo(e, [](void *p) { tt::com_release_safe(static_cast<IJsonValue_ *>(p)); });
         { tt::AppCall app; hr = e->GetNumber(v); }
-        { tt::AppCall app; e->Release(); }
+        e_undo.end();
+        tt::com_release_safe(e);
         return hr;
     }
     HRESULT WINAPI GetNamedBoolean(HSTRING name, uint8_t *v) override
@@ -5422,8 +5499,10 @@ public:
         IJsonValue_ *e = nullptr;
         HRESULT hr = find_key_addref(name, &e);
         if (hr < 0) return hr;
+        tt::UnwindUndo e_undo(e, [](void *p) { tt::com_release_safe(static_cast<IJsonValue_ *>(p)); });
         { tt::AppCall app; hr = e->GetBoolean(v); }
-        { tt::AppCall app; e->Release(); }
+        e_undo.end();
+        tt::com_release_safe(e);
         return hr;
     }
 };
@@ -7552,11 +7631,15 @@ static HRESULT validate_additional_props(tt::IInspectable *props_unk, std::vecto
         return E_INVALIDARG;
     }
     IIterator_<HSTRING> *it = nullptr;
-    { tt::AppCall app; hr = iterable->First(&it); }
-    { tt::AppCall app; iterable->Release(); }
+    {
+        tt::UnwindUndo iter_undo(iterable, [](void *p) { tt::com_release_safe(static_cast<IIterable_<HSTRING> *>(p)); });
+        { tt::AppCall app; hr = iterable->First(&it); }
+        iter_undo.end();
+    }
+    tt::com_release_safe(iterable);
     if (hr < 0 || !it) return hr < 0 ? hr : E_INVALIDARG;
     if (!tt_probe_com_iface(it, 9, true)) {
-        if (tt_probe_com_iface(it, 3, true)) { tt::AppCall app; it->Release(); }
+        tt::com_release_safe(it);
         return E_INVALIDARG;
     }
 
@@ -7567,9 +7650,12 @@ static HRESULT validate_additional_props(tt::IInspectable *props_unk, std::vecto
     auto pFromStr  = (pk_str_fn)tt_builtin_lookup("propsys", "PSPropertyKeyFromString");
     auto pToName   = (name_pk_fn)tt_builtin_lookup("propsys", "PSGetNameFromPropertyKey");
 
+    tt::UnwindUndo it_undo(it, [](void *p) { tt::com_release_safe(static_cast<IIterator_<HSTRING> *>(p)); });
     uint8_t has = 0;
     { tt::AppCall app; hr = it->get_HasCurrent(&has); }
+    size_t iters = 0;
     while (hr >= 0 && has) {
+        if (++iters > 1024) { hr = E_INVALIDARG; break; }
         HSTRING hs = nullptr;
         { tt::AppCall app; hr = it->get_Current(&hs); }
         if (hr < 0) break;
@@ -7598,7 +7684,8 @@ static HRESULT validate_additional_props(tt::IInspectable *props_unk, std::vecto
         has = 0;
         { tt::AppCall app; hr = it->MoveNext(&has); }
     }
-    { tt::AppCall app; it->Release(); }
+    it_undo.end();
+    tt::com_release_safe(it);
     return hr;
 }
 
@@ -7738,8 +7825,9 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         void drop()
         {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                if (ptr && tt_probe_com_iface(ptr, 3, true)) { tt::AppCall app; ptr->Release(); }
+                IDevWatcherHandler_ *p = ptr;
                 delete this;
+                tt::com_release_safe(p);
             }
         }
     };
@@ -7748,6 +7836,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         HandlerBox *box = nullptr;
     };
     struct Core {
+        LONG refs = 1;
         pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
         pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
         HANDLE worker_thread = nullptr;
@@ -7762,6 +7851,8 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         std::vector<DevReqProp> extra_props;
         WeakRefControl *weak = nullptr;
         std::vector<HandlerEntry> added, updated, removed, enum_done, stopped;
+        void retain() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+        void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this; }
         Core()
         {
             pthread_condattr_t attr;
@@ -7786,7 +7877,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
     };
     LONG refs_ = 1;
     WeakRefSourceTearOff weak_;
-    std::shared_ptr<Core> core_;
+    Core *core_ = nullptr;
 
     static void join_worker_handle(HANDLE h, DWORD tid)
     {
@@ -7801,17 +7892,17 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         if (pCH) pCH(h);
     }
 
-    static HRESULT add_handler(std::shared_ptr<Core> &c, std::vector<HandlerEntry> &list, IDevWatcherHandler_ *h, EventRegistrationToken *tok)
+    static HRESULT add_handler(Core *c, std::vector<HandlerEntry> &list, IDevWatcherHandler_ *h, EventRegistrationToken *tok)
     {
+        if (!tt::com_addref_safe(h)) return E_INVALIDARG;
         auto *box = new (std::nothrow) HandlerBox(h);
-        if (!box) return E_OUTOFMEMORY;
-        { tt::AppCall app; h->AddRef(); }
+        if (!box) { tt::com_release_safe(h); return E_OUTOFMEMORY; }
         int64_t t = next_event_token();
         { tt::ScopedLock l(c->mu); list.push_back({ t, box }); }
         tok->value = t;
         return S_OK;
     }
-    static void remove_handler(std::shared_ptr<Core> &c, std::vector<HandlerEntry> &list, EventRegistrationToken tok)
+    static void remove_handler(Core *c, std::vector<HandlerEntry> &list, EventRegistrationToken tok)
     {
         HandlerBox *drop = nullptr;
         {
@@ -7822,24 +7913,26 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         }
         if (drop) drop->drop();
     }
-    static void fire_handlers(std::shared_ptr<Core> &c, std::vector<HandlerEntry> Core::*member, tt::IInspectable *sender, tt::IInspectable *arg)
+    static void fire_handlers(Core *c, std::vector<HandlerEntry> Core::*member, tt::IInspectable *sender, tt::IInspectable *arg)
     {
         std::vector<HandlerBox *> snap;
         {
             tt::ScopedLock l(c->mu);
-            for (const auto &e : c.get()->*member) {
+            for (const auto &e : c->*member) {
                 if (e.box) { e.box->retain(); snap.push_back(e.box); }
             }
         }
+        tt::CallRefs refs;
+        for (auto *b : snap) refs.hold(b, [](void *p) { static_cast<HandlerBox *>(p)->drop(); });
         for (auto *b : snap) {
             if (b->ptr && tt_probe_com_iface(b->ptr, 4, true)) { tt::AppCall app; b->ptr->Invoke(sender, arg); }
-            b->drop();
+            refs.undo(b);
         }
     }
     static DWORD WINAPI worker_proc(void *ctx)
     {
-        std::shared_ptr<Core> core(*static_cast<std::shared_ptr<Core> *>(ctx));
-        delete static_cast<std::shared_ptr<Core> *>(ctx);
+        Core *core = static_cast<Core *>(ctx);
+        tt::UnwindUndo core_undo(core, [](void *p) { static_cast<Core *>(p)->release(); });
 
         /* Wait for Start() to publish worker_thread/worker_tid before running callbacks */
         {
@@ -7875,16 +7968,21 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             std::vector<DeviceInformationImpl *> devs;
             if (pr.hr == S_OK && !pr.ws_only)
                 enum_winrt_devices(core->kind, pr.expr.get(), core->extra_props, devs);
-            for (auto *d : devs) {
-                bool abort = false;
-                { tt::ScopedLock l(core->mu); abort = core->stop_req || core->destroyed; }
-                if (!abort) {
-                    if (tt::IInspectable *sender = resolve_self()) {
-                        fire_handlers(core, &Core::added, sender, d);
-                        sender->Release();
+            {
+                tt::CallRefs drefs;
+                for (auto *d : devs) drefs.hold(d);
+                for (auto *d : devs) {
+                    bool abort = false;
+                    { tt::ScopedLock l(core->mu); abort = core->stop_req || core->destroyed; }
+                    if (!abort) {
+                        if (tt::IInspectable *sender = resolve_self()) {
+                            drefs.hold(sender);
+                            fire_handlers(core, &Core::added, sender, d);
+                            drefs.undo(sender);
+                        }
                     }
+                    drefs.undo(d);
                 }
-                d->Release();
             }
             bool do_enum_done = false;
             {
@@ -7896,7 +7994,9 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             }
             if (do_enum_done) {
                 if (tt::IInspectable *sender = resolve_self()) {
+                    tt::UnwindUndo s_undo(sender, [](void *p) { static_cast<tt::IInspectable *>(p)->Release(); });
                     fire_handlers(core, &Core::enum_done, sender, nullptr);
+                    s_undo.end();
                     sender->Release();
                 }
             }
@@ -7915,10 +8015,14 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         }
         if (fire_stop) {
             if (tt::IInspectable *sender = resolve_self()) {
+                tt::UnwindUndo s_undo(sender, [](void *p) { static_cast<tt::IInspectable *>(p)->Release(); });
                 fire_handlers(core, &Core::stopped, sender, nullptr);
+                s_undo.end();
                 sender->Release();
             }
         }
+        core_undo.end();
+        core->release();
         return 0;
     }
 
@@ -7947,12 +8051,13 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
                 }
             }
             for (auto *b : to_drop) b->drop();
+            core_->release();
+            core_ = nullptr;
         }
         weak_.destroy();
     }
-public:
-    DeviceWatcherImpl(int32_t kind, std::u16string filter, bool ws_only, std::vector<DevReqProp> extra)
-        : core_(std::make_shared<Core>())
+    DeviceWatcherImpl(Core *core, int32_t kind, std::u16string filter, bool ws_only, std::vector<DevReqProp> extra)
+        : core_(core)
     {
         weak_.init(static_cast<IDeviceWatcher_ *>(this), &refs_);
         core_->kind = kind;
@@ -7962,6 +8067,15 @@ public:
         IWeakReference_ *wr = nullptr;
         if (weak_.GetWeakReference(&wr) == S_OK && wr)
             core_->weak = static_cast<WeakRefControl *>(wr);
+    }
+public:
+    static DeviceWatcherImpl *make(int32_t kind, std::u16string filter, bool ws_only, std::vector<DevReqProp> extra)
+    {
+        Core *c = new (std::nothrow) Core();
+        if (!c) return nullptr;
+        auto *w = new (std::nothrow) DeviceWatcherImpl(c, kind, std::move(filter), ws_only, std::move(extra));
+        if (!w) { c->release(); return nullptr; }
+        return w;
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -8038,18 +8152,11 @@ public:
         join_worker_handle(prev_h, prev_tid);
         typedef DWORD (WINAPI *gtid_fn)(HANDLE);
         auto pGTID = (gtid_fn)tt_builtin_lookup("kernel32", "GetThreadId");
-        auto *arg = new (std::nothrow) std::shared_ptr<Core>(core_);
-        if (!arg) {
-            tt::ScopedLock l(core_->mu);
-            core_->worker_ready = true;
-            core_->status = 4;
-            pthread_cond_broadcast(&core_->cv);
-            return E_OUTOFMEMORY;
-        }
+        core_->retain();
         DWORD err = 0;
-        HANDLE th = tt_thread_create_native((void *)&worker_proc, arg, &err);
+        HANDLE th = tt_thread_create_native((void *)&worker_proc, core_, &err);
         if (!th) {
-            delete arg;
+            core_->release();
             tt::ScopedLock l(core_->mu);
             core_->worker_ready = true;
             core_->status = 4;
@@ -8128,7 +8235,7 @@ class DeviceInformationFactory final : public tt::IActivationFactory {
         std::vector<DevReqProp> extra;
         HRESULT phr = validate_additional_props(props, extra);
         if (phr < 0) return phr;
-        *w = new (std::nothrow) DeviceWatcherImpl(kind, std::move(fstr), pr.ws_only, std::move(extra));
+        *w = DeviceWatcherImpl::make(kind, std::move(fstr), pr.ws_only, std::move(extra));
         return *w ? S_OK : E_OUTOFMEMORY;
     }
     struct S1 final : IDeviceInformationStatics_ {
@@ -8771,8 +8878,9 @@ class BluetoothLEAdvWatcherImpl final : public IBluetoothLEAdvertisementWatcher_
         void drop()
         {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                if (handler) { tt::AppCall app; handler->Release(); }
+                IAdvWatcherStoppedHandler_ *h = handler;
                 delete this;
+                tt::com_release_safe(h);
             }
         }
     };
@@ -8836,14 +8944,15 @@ public:
             for (auto *s : stopped_handlers_) { s->retain(); snap.push_back(s); }
         }
         if (!snap.empty()) {
+            tt::CallRefs refs;
             AddRef();
+            refs.hold(this);
+            for (auto *s : snap) refs.hold(s, [](void *p) { static_cast<StoppedSlot *>(p)->drop(); });
             auto *args = new (std::nothrow) BluetoothLEAdvWatcherStoppedArgsImpl(0 /* BluetoothError_Success */);
             if (args) {
+                refs.hold(args);
                 for (auto *s : snap) { tt::AppCall app; s->handler->Invoke(static_cast<IBluetoothLEAdvertisementWatcher_ *>(this), args); }
-                args->Release();
             }
-            for (auto *s : snap) s->drop();
-            Release();
         }
         return S_OK;
     }
@@ -8856,9 +8965,9 @@ public:
         if (!h || !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
         int64_t tok = next_event_token();
         auto *sh = reinterpret_cast<IAdvWatcherStoppedHandler_ *>(h);
+        if (!tt::com_addref_safe(sh)) return E_INVALIDARG;
         auto *slot = new (std::nothrow) StoppedSlot{ 1, tok, sh };
-        if (!slot) return E_OUTOFMEMORY;
-        { tt::AppCall app; sh->AddRef(); }
+        if (!slot) { tt::com_release_safe(sh); return E_OUTOFMEMORY; }
         {
             tt::ScopedLock l(mu_);
             stopped_handlers_.push_back(slot);
@@ -9555,6 +9664,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
     static DWORD WINAPI dispatch_worker_proc(void *arg)
     {
         auto *self = static_cast<Direct3D11CaptureFramePoolImpl *>(arg);
+        tt::UnwindUndo life_undo(self, [](void *p) { static_cast<Direct3D11CaptureFramePoolImpl *>(p)->drop_life_ref(); });
         for (;;) {
             {
                 tt::ScopedLock l(self->mu_);
@@ -9569,7 +9679,11 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
                 if (!self->try_grab()) break;
                 self->dispatch_pending_ = false;
             }
-            self->dispatch_frame_arrived();
+            {
+                tt::UnwindUndo ref_undo(self, [](void *p) { static_cast<Direct3D11CaptureFramePoolImpl *>(p)->Release(); });
+                self->dispatch_frame_arrived();
+                ref_undo.end();
+            }
             bool stop = false;
             {
                 tt::ScopedLock l(self->mu_);
@@ -9578,6 +9692,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
             ULONG rem = self->Release();
             if (stop || rem == 0) break;
         }
+        life_undo.end();
         self->drop_life_ref();
         return 0;
     }
@@ -9650,11 +9765,10 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
         pthread_mutex_destroy(&mu_);
     }
 public:
+    /* Takes pre-retained ownership of dev (no guest AddRef inside new ctor). */
     Direct3D11CaptureFramePoolImpl(tt::IInspectable *dev, int32_t fmt, int32_t bufs, WgcSizeInt32_ sz)
         : dev_(dev), fmt_(fmt), max_bufs_(bufs < 1 ? 1 : (bufs > 16 ? 16 : bufs)), size_(sz)
-    {
-        if (dev_) { tt::AppCall app; dev_->AddRef(); }
-    }
+    {}
     void grab() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     bool try_grab()
     {
@@ -9761,6 +9875,8 @@ public:
                 if (kv.second) { kv.second->pin(); to_call.push_back(kv.second); }
             }
         }
+        tt::CallRefs refs;
+        for (auto *box : to_call) refs.hold(box, [](void *p) { static_cast<tt::ComBoxNode<tt::IUnknown> *>(p)->release(); });
         for (auto *box : to_call) {
             tt::IUnknown *h_u = box->ptr;
             if (h_u && tt_probe_com_iface(h_u, 4, true)) {
@@ -9768,7 +9884,7 @@ public:
                 tt::AppCall app;
                 th->Invoke(static_cast<tt::IInspectable *>(this), nullptr);
             }
-            box->release();
+            refs.undo(box);
         }
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -9874,8 +9990,9 @@ public:
             tt::ScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
         }
+        if (!tt::com_addref_safe(item)) return E_INVALIDARG;
         auto *sess = new (std::nothrow) GraphicsCaptureSessionImpl(this, item);
-        if (!sess) return E_OUTOFMEMORY;
+        if (!sess) { tt::com_release_safe(item); return E_OUTOFMEMORY; }
         *result = sess;
         return S_OK;
     }
@@ -9887,11 +10004,11 @@ public:
     }
 };
 
+/* Takes pre-retained ownership of item (no guest AddRef inside new ctor). */
 GraphicsCaptureSessionImpl::GraphicsCaptureSessionImpl(Direct3D11CaptureFramePoolImpl *pool, IGraphicsCaptureItem_ *item)
     : pool_(pool), item_(item)
 {
     if (pool_) pool_->AddRef();
-    if (item_) { tt::AppCall app; item_->AddRef(); }
 }
 
 GraphicsCaptureSessionImpl::~GraphicsCaptureSessionImpl()
@@ -10128,8 +10245,9 @@ class Direct3D11CaptureFramePoolFactory final : public tt::IActivationFactory {
         if (!tt_probe_out_ptr((void **)res)) return E_POINTER;
         if (bufs <= 0 || sz.Width <= 0 || sz.Height <= 0 || sz.Width > 7680 || sz.Height > 4320) return E_INVALIDARG;
         if (dev && !tt_probe_com_iface(dev, 3, true)) return E_INVALIDARG;
+        if (dev && !tt::com_addref_safe(dev)) return E_INVALIDARG;
         auto *p = new (std::nothrow) Direct3D11CaptureFramePoolImpl(dev, fmt, bufs, sz);
-        if (!p) return E_OUTOFMEMORY;
+        if (!p) { if (dev) tt::com_release_safe(dev); return E_OUTOFMEMORY; }
         *res = p;
         return S_OK;
     }
@@ -10442,17 +10560,18 @@ class DeploymentAsyncOpImpl final : public IAsyncOpProg_Deploy_ {
         LONG refs;
         static CbBox *make(T *obj)
         {
-            if (!obj) return nullptr;
+            if (!obj || !tt::com_addref_safe(obj)) return nullptr;
             CbBox *b = new (std::nothrow) CbBox{ obj, 1 };
-            if (b) { tt::AppCall app; obj->AddRef(); }
+            if (!b) tt::com_release_safe(obj);
             return b;
         }
         void retain() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
         void release()
         {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                if (p) { tt::AppCall app; p->Release(); }
+                T *q = p;
                 delete this;
+                tt::com_release_safe(q);
             }
         }
     };
@@ -10531,8 +10650,10 @@ public:
             if (b) b->retain();
         }
         if (b) {
+            tt::UnwindUndo b_undo(b, [](void *p) { static_cast<CbBox<tt::IUnknown> *>(p)->release(); });
             { tt::AppCall app; b->p->AddRef(); }
             *h = b->p;
+            b_undo.end();
             b->release();
         }
         return S_OK;
@@ -10549,12 +10670,18 @@ public:
             old = completed_;
             completed_ = nb;
         }
-        if (old) old->release();
         if (nb) {
+            tt::UnwindUndo nb_undo(nb, [](void *p) { static_cast<CbBox<IAsyncOpProgCompleted_Deploy_> *>(p)->release(); });
+            if (old) old->release();
             AddRef();
+            tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) { static_cast<DeploymentAsyncOpImpl *>(p)->Release(); });
             { tt::AppCall app; nb->p->Invoke(this, 1 /* Completed */); }
-            nb->release();
+            self_undo.end();
             Release();
+            nb_undo.end();
+            nb->release();
+        } else if (old) {
+            old->release();
         }
         return S_OK;
     }
@@ -10568,8 +10695,10 @@ public:
             if (b) b->retain();
         }
         if (b) {
+            tt::UnwindUndo b_undo(b, [](void *p) { static_cast<CbBox<IAsyncOpProgCompleted_Deploy_> *>(p)->release(); });
             { tt::AppCall app; b->p->AddRef(); }
             *h = b->p;
+            b_undo.end();
             b->release();
         }
         return S_OK;
@@ -11023,10 +11152,12 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
         if (qhr < 0 || !dst_item) return E_INVALIDARG;
         HSTRING dp = nullptr;
         if (tt_probe_com_iface(dst_item, 13, true)) {
+            tt::UnwindUndo di_undo(dst_item, [](void *p) { tt::com_release_safe(static_cast<IStorageItem_pm_ *>(p)); });
             { tt::AppCall app; qhr = dst_item->get_Path(&dp); }
-            { tt::AppCall app; dst_item->Release(); }
+            di_undo.end();
+            tt::com_release_safe(dst_item);
         } else {
-            if (tt_probe_com_iface(dst_item, 3, true)) { tt::AppCall app; dst_item->Release(); }
+            tt::com_release_safe(dst_item);
             qhr = E_INVALIDARG;
         }
         std::u16string dst_dir;
@@ -11139,10 +11270,12 @@ public:
         if (hr < 0 || !di) return E_INVALIDARG;
         HSTRING dp = nullptr;
         if (tt_probe_com_iface(di, 13, true)) {
+            tt::UnwindUndo di_undo(di, [](void *p) { tt::com_release_safe(static_cast<IStorageItem_pm_ *>(p)); });
             { tt::AppCall app; hr = di->get_Path(&dp); }
-            { tt::AppCall app; di->Release(); }
+            di_undo.end();
+            tt::com_release_safe(di);
         } else {
-            if (tt_probe_com_iface(di, 3, true)) { tt::AppCall app; di->Release(); }
+            tt::com_release_safe(di);
             hr = E_INVALIDARG;
         }
         std::u16string dst_path, src_path;
@@ -11167,10 +11300,12 @@ public:
         if (hr < 0 || !di) return E_INVALIDARG;
         HSTRING dp = nullptr;
         if (tt_probe_com_iface(di, 13, true)) {
+            tt::UnwindUndo di_undo(di, [](void *p) { tt::com_release_safe(static_cast<IStorageItem_pm_ *>(p)); });
             { tt::AppCall app; hr = di->get_Path(&dp); }
-            { tt::AppCall app; di->Release(); }
+            di_undo.end();
+            tt::com_release_safe(di);
         } else {
-            if (tt_probe_com_iface(di, 3, true)) { tt::AppCall app; di->Release(); }
+            tt::com_release_safe(di);
             hr = E_INVALIDARG;
         }
         std::u16string dst_path, src_path;
@@ -12037,6 +12172,7 @@ public:
         { tt::AppCall app; qhr = uri->QueryInterface(IID_IUriRuntimeClass_, (void **)&u); }
         HRESULT ext_hr = (HRESULT)0x80070002; /* ERROR_FILE_NOT_FOUND */
         if (qhr >= 0 && u) {
+            tt::UnwindUndo u_undo(u, [](void *p) { tt::com_release_safe(static_cast<IUriRuntimeClass_ *>(p)); });
             if (tt_probe_com_iface(u, 17, true)) {
                 HSTRING raw = nullptr;
                 HRESULT rhr;
@@ -12071,7 +12207,8 @@ public:
                     }
                 }
             }
-            if (tt_probe_com_iface(u, 3, true)) { tt::AppCall app; u->Release(); }
+            u_undo.end();
+            tt::com_release_safe(u);
         }
         DeploymentAsyncOpImpl *o = new (std::nothrow) DeploymentAsyncOpImpl(ext_hr);
         if (!o) return E_OUTOFMEMORY;
@@ -12117,6 +12254,7 @@ public:
         { tt::AppCall app; qhr = uri->QueryInterface(IID_IUriRuntimeClass_, (void **)&u); }
         HRESULT ext_hr = (HRESULT)0x80070002; /* ERROR_FILE_NOT_FOUND */
         if (qhr >= 0 && u) {
+            tt::UnwindUndo u_undo(u, [](void *p) { tt::com_release_safe(static_cast<IUriRuntimeClass_ *>(p)); });
             if (tt_probe_com_iface(u, 17, true)) {
                 HSTRING raw = nullptr;
                 HRESULT rhr;
@@ -12144,7 +12282,8 @@ public:
                     }
                 }
             }
-            if (tt_probe_com_iface(u, 3, true)) { tt::AppCall app; u->Release(); }
+            u_undo.end();
+            tt::com_release_safe(u);
         }
         DeploymentAsyncOpImpl *o = new (std::nothrow) DeploymentAsyncOpImpl(ext_hr);
         if (!o) return E_OUTOFMEMORY;
@@ -12371,13 +12510,16 @@ class AppCapabilityFactory final : public tt::IActivationFactory {
             if (qhr >= 0 && iterable) {
                 IIterator_<HSTRING> *it = nullptr;
                 if (tt_probe_com_iface(iterable, 7, true)) {
+                    tt::UnwindUndo iter_undo(iterable, [](void *p) { tt::com_release_safe(static_cast<IIterable_<HSTRING> *>(p)); });
                     { tt::AppCall app; if (iterable->First(&it) < 0) it = nullptr; }
-                    { tt::AppCall app; iterable->Release(); }
-                } else if (tt_probe_com_iface(iterable, 3, true)) {
-                    { tt::AppCall app; iterable->Release(); }
+                    iter_undo.end();
+                    tt::com_release_safe(iterable);
+                } else {
+                    tt::com_release_safe(iterable);
                 }
                 if (it) {
                     if (tt_probe_com_iface(it, 9, true)) {
+                        tt::UnwindUndo it_undo(it, [](void *p) { tt::com_release_safe(static_cast<IIterator_<HSTRING> *>(p)); });
                         for (size_t n = 0; n < kMaxCollectionItems; ++n) {
                             uint8_t has = 0;
                             HRESULT hr;
@@ -12394,9 +12536,10 @@ class AppCapabilityFactory final : public tt::IActivationFactory {
                             { tt::AppCall app; hr = it->MoveNext(&next); }
                             if (hr < 0 || !next) break;
                         }
-                        { tt::AppCall app; it->Release(); }
-                    } else if (tt_probe_com_iface(it, 3, true)) {
-                        { tt::AppCall app; it->Release(); }
+                        it_undo.end();
+                        tt::com_release_safe(it);
+                    } else {
+                        tt::com_release_safe(it);
                     }
                 }
             }
@@ -13628,18 +13771,39 @@ class ConstraintVectorImpl final : public IVector_<tt::IInspectable *> {
     }
     /* under mu_: true if p was retired (the caller must not release it) */
     bool retire_locked(tt::IInspectable *p) { if (!p || !readers_) return false; retired_.push_back(p); return true; }
+    static void end_read_cb(void *arg)
+    {
+        auto *self = static_cast<ConstraintVectorImpl *>(arg);
+        std::vector<tt::IInspectable *> drain;
+        {
+            tt::ScopedLock l(self->mu_);
+            if (self->readers_ > 0) self->readers_--;
+            if (self->readers_ == 0 && !self->retired_.empty()) drain.swap(self->retired_);
+        }
+        for (auto *p : drain) if (p) tt::com_release_safe(p);
+    }
     /* AddRef'd copy of items_[start, start + cap) */
     std::vector<tt::IInspectable *> snapshot(size_t start, size_t cap)
     {
-        std::vector<tt::IInspectable *> snap, drain;
+        std::vector<tt::IInspectable *> snap;
         {
             tt::ScopedLock l(mu_);
             for (size_t i = start; i < items_.size() && i - start < cap; ++i) snap.push_back(items_[i]);
             readers_++;
         }
-        for (auto *p : snap) if (p) { tt::AppCall app; p->AddRef(); }
-        { tt::ScopedLock l(mu_); if (!--readers_) drain.swap(retired_); }
-        for (auto *p : drain) if (p) { tt::AppCall app; p->Release(); }
+        tt::CallRefs refs;
+        {
+            tt::UnwindUndo r_undo(this, end_read_cb);
+            for (auto *p : snap) {
+                if (p) {
+                    { tt::AppCall app; p->AddRef(); }
+                    refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
+                }
+            }
+            r_undo.end();
+        }
+        end_read_cb(this);
+        for (auto *p : snap) if (p) refs.give(p);
         return snap;
     }
 public:
@@ -13790,17 +13954,27 @@ public:
         if (count > 0) {
             size_t bytes = 0;
             if (!tt::checked_mul((size_t)count, sizeof(void *), &bytes) || !items || !tt_mem_readable(items, bytes)) return E_POINTER;
+            auto **snap = (tt::IInspectable **)malloc(bytes);
+            if (!snap) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(snap, items, bytes)) { free(snap); return E_POINTER; }
             for (uint32_t i = 0; i < count; ++i)
-                if (items[i] && !tt_probe_com_iface(items[i], 3, true)) return E_INVALIDARG;
+                if (snap[i] && !tt_probe_com_iface(snap[i], 3, true)) { free(snap); return E_INVALIDARG; }
+            tt::CallRefs refs;
+            refs.hold(snap, free);
             fresh.reserve(count);
             for (uint32_t i = 0; i < count; ++i) {
-                if (items[i]) { tt::AppCall app; items[i]->AddRef(); }
-                fresh.push_back(items[i]);
+                tt::IInspectable *el = snap[i];
+                if (el) {
+                    { tt::AppCall app; el->AddRef(); }
+                    refs.hold(el, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
+                }
+                fresh.push_back(el);
             }
+            for (auto *p : fresh) if (p) refs.give(p);
         }
         std::vector<tt::IInspectable *> old;
         { tt::ScopedLock l(mu_); old.swap(items_); items_.swap(fresh); for (auto *&p : old) if (retire_locked(p)) p = nullptr; }
-        for (auto *p : old) if (p) { tt::AppCall app; p->Release(); }
+        for (auto *p : old) if (p) tt::com_release_safe(p);
         return S_OK;
     }
 };
@@ -14000,9 +14174,10 @@ class SpeechRecognizerImpl final : public ISpeechRecognizer_ {
         if (ui_opts_) ui_opts_->Release();
     }
 public:
+    /* Takes pre-retained ownership of lang when non-null (no guest AddRef inside new ctor). */
     explicit SpeechRecognizerImpl(ILanguage_ *lang = nullptr)
     {
-        if (lang) { { tt::AppCall app; lang->AddRef(); } lang_ = lang; }
+        if (lang) lang_ = lang;
         else lang_ = new (std::nothrow) LanguageImpl(u"en-US");
         session_ = new (std::nothrow) SpeechContinuousRecSessionImpl();
         constraints_ = new (std::nothrow) ConstraintVectorImpl();
@@ -14094,7 +14269,16 @@ class SpeechRecognizerFactory final : public tt::IActivationFactory {
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
-        HRESULT WINAPI Create(ILanguage_ *lang, ISpeechRecognizer_ **out) override { if (!tt_probe_out_ptr((void **)out)) return E_POINTER; if (lang && !tt_probe_com_iface(lang, 3, true)) return E_INVALIDARG; *out = new (std::nothrow) SpeechRecognizerImpl(lang); return *out ? S_OK : E_OUTOFMEMORY; }
+        HRESULT WINAPI Create(ILanguage_ *lang, ISpeechRecognizer_ **out) override
+        {
+            if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+            if (lang && !tt_probe_com_iface(lang, 3, true)) return E_INVALIDARG;
+            if (lang && !tt::com_addref_safe(lang)) return E_INVALIDARG;
+            auto *obj = new (std::nothrow) SpeechRecognizerImpl(lang);
+            if (!obj) { if (lang) tt::com_release_safe(lang); return E_OUTOFMEMORY; }
+            *out = obj;
+            return S_OK;
+        }
     };
     struct S1 final : ISpeechRecognizerStatics_ {
         SpeechRecognizerFactory *outer;
@@ -16299,22 +16483,25 @@ public:
         if (!tt_probe_write_obj(v)) return E_POINTER;
         *v = 0;
         if (!other) return S_OK;
+        if (!tt_probe_com_iface(other, 18, true)) return E_INVALIDARG;
         HSTRING hs = nullptr;
         std::u16string os;
-        if (other->get_SchemeName(&hs) >= 0) {
-            if (hs) { read_hstring_u16(hs, os); tt_hstring_delete(hs); }
-        }
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = other->get_SchemeName(&hs); }
+        if (hr >= 0 && hs) { read_hstring_u16(hs, os); tt_hstring_delete(hs); }
         if (os != scheme_) return S_OK;
         HSTRING ha = nullptr;
         std::u16string oa;
-        if (other->get_AbsoluteUri(&ha) >= 0) {
+        { tt::AppCall app; hr = other->get_AbsoluteUri(&ha); }
+        if (hr >= 0) {
             if (ha) { read_hstring_u16(ha, oa); tt_hstring_delete(ha); }
             if (!abs_.empty() || !oa.empty()) {
                 *v = (strip_frag(oa) == strip_frag(abs_)) ? 1 : 0;
             } else {
                 HSTRING hd = nullptr;
                 std::u16string od;
-                if (other->get_DisplayUri(&hd) >= 0) {
+                { tt::AppCall app; hr = other->get_DisplayUri(&hd); }
+                if (hr >= 0) {
                     if (hd) { read_hstring_u16(hd, od); tt_hstring_delete(hd); }
                     *v = (strip_frag(od) == strip_frag(disp_)) ? 1 : 0;
                 }
@@ -16449,24 +16636,33 @@ struct ITypedEventHandler_MemRef_ : tt::IUnknown {
 struct MemoryBufferShared {
     LONG refs = 1;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<uint8_t> data;
+    uint8_t *owned_data = nullptr;
+    uint32_t owned_cap = 0;
     IBuffer_ *backing_buf = nullptr;
     uint8_t *backing_ptr = nullptr;
     uint32_t backing_cap = 0;
     bool closed = false;
-    explicit MemoryBufferShared(uint32_t cap) : data(cap, 0) {}
+    MemoryBufferShared(uint8_t *d, uint32_t cap) : owned_data(d), owned_cap(cap) {}
+    /* Takes pre-retained ownership of buf (no guest AddRef inside new ctor). */
     MemoryBufferShared(IBuffer_ *buf, uint8_t *ptr, uint32_t cap)
         : backing_buf(buf), backing_ptr(ptr), backing_cap(cap)
+    {}
+    static MemoryBufferShared *make(uint32_t cap)
     {
-        if (backing_buf) { tt::AppCall app; backing_buf->AddRef(); }
+        uint8_t *d = cap ? (uint8_t *)calloc(1, cap) : nullptr;
+        if (cap && !d) return nullptr;
+        auto *sh = new (std::nothrow) MemoryBufferShared(d, cap);
+        if (!sh) { free(d); return nullptr; }
+        return sh;
     }
     ~MemoryBufferShared()
     {
-        if (backing_buf) { tt::AppCall app; backing_buf->Release(); }
+        if (backing_buf) tt::com_release_safe(backing_buf);
+        free(owned_data);
         pthread_mutex_destroy(&mu);
     }
-    uint8_t *ptr_locked() { return backing_buf ? backing_ptr : (data.empty() ? nullptr : data.data()); }
-    uint32_t cap_locked() const { return backing_buf ? backing_cap : (uint32_t)data.size(); }
+    uint8_t *ptr_locked() { return backing_buf ? backing_ptr : owned_data; }
+    uint32_t cap_locked() const { return backing_buf ? backing_cap : owned_cap; }
     void add_ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this; }
 };
@@ -16689,26 +16885,29 @@ static HRESULT create_buffer_copy_from_memory_buffer(tt::IInspectable *input, IB
     HRESULT hr = E_NOINTERFACE;
     { tt::AppCall app; hr = input->QueryInterface(IID_IMemoryBuffer_, (void **)&mb); }
     if (hr < 0 || !mb) return E_INVALIDARG;
+    tt::CallRefs refs;
+    refs.hold(mb, [](void *p) { tt::com_release_safe(static_cast<IMemoryBuffer_ *>(p)); });
     IMemoryBufferReference_ *ref = nullptr;
     if (tt_probe_com_iface(mb, 7, true)) {
-        { tt::AppCall app; hr = mb->CreateReference(&ref); }
-        { tt::AppCall app; mb->Release(); }
+        tt::AppCall app;
+        hr = mb->CreateReference(&ref);
     } else {
-        if (tt_probe_com_iface(mb, 3, true)) { tt::AppCall app; mb->Release(); }
         hr = E_INVALIDARG;
     }
+    refs.undo(mb);
     if (hr < 0 || !ref) return hr < 0 ? hr : E_FAIL;
     if (!tt_probe_com_iface(ref, 3, true)) return E_INVALIDARG;
+    refs.hold(ref, [](void *p) { tt::com_release_safe(static_cast<IMemoryBufferReference_ *>(p)); });
     IMemoryBufferByteAccess_ *ba = nullptr;
     { tt::AppCall app; hr = ref->QueryInterface(IID_IMemoryBufferByteAccess_, (void **)&ba); }
-    if (hr < 0 || !ba) { { tt::AppCall app; ref->Release(); } return hr < 0 ? hr : E_NOINTERFACE; }
+    if (hr < 0 || !ba) return hr < 0 ? hr : E_NOINTERFACE;
+    refs.hold(ba, [](void *p) { tt::com_release_safe(static_cast<IMemoryBufferByteAccess_ *>(p)); });
     uint8_t *ptr = nullptr;
     uint32_t cap = 0;
     if (tt_probe_com_iface(ba, 4, true)) {
-        { tt::AppCall app; hr = ba->GetBuffer(&ptr, &cap); }
-        { tt::AppCall app; ba->Release(); }
+        tt::AppCall app;
+        hr = ba->GetBuffer(&ptr, &cap);
     } else {
-        if (tt_probe_com_iface(ba, 3, true)) { tt::AppCall app; ba->Release(); }
         hr = E_INVALIDARG;
     }
     BufferImpl *out = nullptr;
@@ -16720,7 +16919,6 @@ static HRESULT create_buffer_copy_from_memory_buffer(tt::IInspectable *input, IB
             if (!out) hr = E_OUTOFMEMORY;
         }
     }
-    { tt::AppCall app; ref->Release(); }
     if (hr < 0) return hr;
     *value = out;
     return S_OK;
@@ -16744,16 +16942,19 @@ static HRESULT create_memory_buffer_over_ibuffer(IBuffer_ *input, tt::IInspectab
     if (hr < 0 || !ba) return hr < 0 ? hr : E_NOINTERFACE;
     uint8_t *ptr = nullptr;
     if (tt_probe_com_iface(ba, 4, true)) {
+        tt::UnwindUndo ba_undo(ba, [](void *p) { tt::com_release_safe(static_cast<IBufferByteAccess_ *>(p)); });
         { tt::AppCall app; hr = ba->Buffer(&ptr); }
-        { tt::AppCall app; ba->Release(); }
+        ba_undo.end();
+        tt::com_release_safe(ba);
     } else {
-        if (tt_probe_com_iface(ba, 3, true)) { tt::AppCall app; ba->Release(); }
+        tt::com_release_safe(ba);
         hr = E_INVALIDARG;
     }
     if (hr < 0) return hr;
     if (span > 0 && (!ptr || !tt_mem_readable(ptr, span))) return E_POINTER;
+    if (!tt::com_addref_safe(input)) return E_INVALIDARG;
     auto *sh = new (std::nothrow) MemoryBufferShared(input, ptr, span);
-    if (!sh) return E_OUTOFMEMORY;
+    if (!sh) { tt::com_release_safe(input); return E_OUTOFMEMORY; }
     auto *mb = new (std::nothrow) MemoryBufferImpl(sh);
     if (!mb) { sh->release(); return E_OUTOFMEMORY; }
     *value = mb;
@@ -16776,7 +16977,7 @@ class MemoryBufferFactoryImpl final : public tt::IActivationFactory {
             if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
             if (capacity > 0x7FFFFFFFu) return E_INVALIDARG;
             if (capacity > kMaxWinRtBytes) return E_OUTOFMEMORY;
-            auto *sh = new (std::nothrow) MemoryBufferShared(capacity);
+            auto *sh = MemoryBufferShared::make(capacity);
             if (!sh) return E_OUTOFMEMORY;
             auto *mb = new (std::nothrow) MemoryBufferImpl(sh);
             if (!mb) { sh->release(); return E_OUTOFMEMORY; }
@@ -16908,8 +17109,9 @@ struct ComRefBox {
     void drop()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (ptr) { tt::AppCall app; ptr->Release(); }
+            T *p = ptr;
             delete this;
+            tt::com_release_safe(p);
         }
     }
 };
@@ -16930,9 +17132,9 @@ struct PropertySetTraits {
         out = nullptr;
         if (!v) return true;
         if (!tt_probe_com_iface(v, 3, true)) return false;
+        if (!tt::com_addref_safe(v)) return false;
         auto *box = new (std::nothrow) ComRefBox<tt::IInspectable>(v);
-        if (!box) return false;
-        { tt::AppCall app; v->AddRef(); }
+        if (!box) { tt::com_release_safe(v); return false; }
         out = box;
         return true;
     }
@@ -17176,9 +17378,9 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
             if (!tt_probe_write_obj(token)) return E_POINTER;
             token->value = 0;
             if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
+            if (!tt::com_addref_safe(handler)) return E_INVALIDARG;
             auto *box = new (std::nothrow) ComRefBox<IMapChangedEventHandler_Raw_>(handler);
-            if (!box) return E_OUTOFMEMORY;
-            { tt::AppCall app; handler->AddRef(); }
+            if (!box) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
             int64_t tok = 0;
             {
                 tt::ScopedLock l(outer->mu_);
@@ -17313,7 +17515,14 @@ public:
             }
         }
         if (!hit) return E_BOUNDS;
-        HRESULT hr = Traits::copy_to_out(found, value);
+        HRESULT hr = S_OK;
+        if constexpr (Traits::is_property_set) {
+            tt::UnwindUndo f_undo(found, [](void *p) { if (p) static_cast<ComRefBox<tt::IInspectable> *>(p)->drop(); });
+            hr = Traits::copy_to_out(found, value);
+            f_undo.end();
+        } else {
+            hr = Traits::copy_to_out(found, value);
+        }
         Traits::drop_stored(found);
         return hr;
     }
@@ -17518,7 +17727,7 @@ struct IDataReaderStatics_ : tt::IInspectable {
 class DataReaderImpl final : public IDataReader_ {
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<uint8_t> buf_;
+    tt::TryBuf buf_;
     size_t pos_ = 0;
     int32_t unicode_encoding_ = 0;
     int32_t byte_order_ = 1; /* BigEndian default */
@@ -17538,7 +17747,7 @@ class DataReaderImpl final : public IDataReader_ {
             {
                 tt::ScopedLock l(outer->mu_);
                 outer->closed_ = true;
-                outer->buf_.clear();
+                outer->buf_ = tt::TryBuf{};
                 outer->pos_ = 0;
             }
             close_and_release_stream(outer->stream_.detach());
@@ -17550,7 +17759,7 @@ class DataReaderImpl final : public IDataReader_ {
         if (buf_.size() - pos_ < n) return false;
         if (n > 0) memcpy(out, buf_.data() + pos_, n);
         pos_ += n;
-        if (pos_ == buf_.size()) { buf_.clear(); pos_ = 0; }
+        if (pos_ == buf_.size()) { buf_ = tt::TryBuf{}; pos_ = 0; }
         return true;
     }
     uint16_t decode_u16_locked(const uint8_t *b) const
@@ -17576,12 +17785,13 @@ class DataReaderImpl final : public IDataReader_ {
         pthread_mutex_destroy(&mu_);
     }
 public:
+    /* Takes pre-retained ownership of stream (no guest AddRef inside new ctor). */
     explicit DataReaderImpl(tt::IInspectable *stream = nullptr)
     {
-        if (stream) stream_.set(stream);
+        if (stream) stream_.adopt(stream);
         closable_.outer = this;
     }
-    explicit DataReaderImpl(std::vector<uint8_t> init_bytes) : buf_(std::move(init_bytes)) { closable_.outer = this; }
+    explicit DataReaderImpl(tt::TryBuf init_bytes) : buf_(std::move(init_bytes)) { closable_.outer = this; }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -17622,14 +17832,15 @@ public:
     HRESULT WINAPI ReadBytes(uint32_t sz, uint8_t *v) override
     {
         if (sz > 0 && (!v || !tt_mem_writable(v, sz))) return E_POINTER;
-        std::vector<uint8_t> tmp;
+        tt::TryBuf tmp;
         {
             tt::ScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
             if (buf_.size() - pos_ < sz) return E_BOUNDS;
             if (sz > 0) {
-                tmp.resize(sz);
-                take_bytes_locked(sz, tmp.data());
+                if (!tmp.append(buf_.data() + pos_, sz)) return E_OUTOFMEMORY;
+                pos_ += sz;
+                if (pos_ == buf_.size()) { buf_ = tt::TryBuf{}; pos_ = 0; }
             }
         }
         if (sz > 0) memcpy(v, tmp.data(), sz);
@@ -17638,16 +17849,16 @@ public:
     HRESULT WINAPI ReadBuffer(uint32_t len, IBuffer_ **buffer) override
     {
         if (!tt_probe_out_ptr((void **)buffer)) return E_POINTER;
-        std::vector<uint8_t> tmp;
+        tt::TryBuf tmp;
         {
             tt::ScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
             if (buf_.size() - pos_ < len) return E_BOUNDS;
-            tmp.assign(buf_.begin() + pos_, buf_.begin() + pos_ + len);
+            if (len > 0 && !tmp.append(buf_.data() + pos_, len)) return E_OUTOFMEMORY;
             pos_ += len;
-            if (pos_ == buf_.size()) { buf_.clear(); pos_ = 0; }
+            if (pos_ == buf_.size()) { buf_ = tt::TryBuf{}; pos_ = 0; }
         }
-        auto *b = BufferImpl::make(tmp);
+        auto *b = BufferImpl::make((uint32_t)tmp.size(), tmp.data(), (uint32_t)tmp.size());
         if (!b) return E_OUTOFMEMORY;
         *buffer = b;
         return S_OK;
@@ -17716,19 +17927,20 @@ public:
                 size_t nb = 0;
                 if (!tt::checked_mul((size_t)cu, (size_t)2, &nb) || buf_.size() - pos_ < nb) return E_BOUNDS;
                 out.reserve(cu);
+                const auto *bp = reinterpret_cast<const uint8_t *>(buf_.data());
                 for (uint32_t i = 0; i < cu; i++) {
-                    uint8_t b0 = buf_[pos_ + i * 2], b1 = buf_[pos_ + i * 2 + 1];
+                    uint8_t b0 = bp[pos_ + i * 2], b1 = bp[pos_ + i * 2 + 1];
                     out.push_back(unicode_encoding_ == 2 ? (char16_t)(((uint16_t)b0 << 8) | b1)
                                                          : (char16_t)(((uint16_t)b1 << 8) | b0));
                 }
                 pos_ += nb;
             } else {
                 if (buf_.size() - pos_ < cu) return E_BOUNDS;
-                std::string s((const char *)buf_.data() + pos_, cu);
+                std::string s(buf_.data() + pos_, cu);
                 pos_ += cu;
                 out = tt_utf8_to_u16((const uint8_t *)s.data(), s.size());
             }
-            if (pos_ == buf_.size()) { buf_.clear(); pos_ = 0; }
+            if (pos_ == buf_.size()) { buf_ = tt::TryBuf{}; pos_ = 0; }
         }
         return make_hstring_u16_out(out, v);
     }
@@ -17742,6 +17954,8 @@ public:
             tt::ScopedLock l(mu_);
             return closed_ ? RO_E_CLOSED_ : (HRESULT)0x800710DD;
         }
+        tt::CallRefs refs;
+        refs.hold(stm, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
         int32_t opts = 0;
         bool is_closed = false;
         {
@@ -17749,59 +17963,60 @@ public:
             is_closed = closed_;
             opts = input_options_;
         }
-        if (is_closed) { { tt::AppCall app; stm->Release(); } return RO_E_CLOSED_; }
-        if (count > kMaxWinRtBytes) { { tt::AppCall app; stm->Release(); } return E_OUTOFMEMORY; }
+        if (is_closed) return RO_E_CLOSED_;
+        if (count > kMaxWinRtBytes) return E_OUTOFMEMORY;
         IInputStream_mem_ *is = nullptr;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = stm->QueryInterface(IID_IInputStream_mem_, (void **)&is); }
-        { tt::AppCall app; stm->Release(); }
+        refs.undo(stm);
         if (hr < 0 || !is) return hr < 0 ? hr : E_NOINTERFACE;
-        if (!tt_probe_com_iface(is, 7, true)) {
-            if (tt_probe_com_iface(is, 3, true)) { tt::AppCall app; is->Release(); }
-            return E_UNEXPECTED_;
-        }
+        refs.hold(is, [](void *p) { tt::com_release_safe(static_cast<IInputStream_mem_ *>(p)); });
+        if (!tt_probe_com_iface(is, 7, true)) return E_UNEXPECTED_;
         auto *tmp_buf = BufferImpl::make(count, nullptr, 0);
-        if (!tmp_buf) { { tt::AppCall app; is->Release(); } return E_OUTOFMEMORY; }
+        if (!tmp_buf) return E_OUTOFMEMORY;
+        refs.hold(tmp_buf);
         IAsyncOperationWithProgress_<IBuffer_ *, uint32_t> *rop = nullptr;
         { tt::AppCall app; hr = is->ReadAsync(tmp_buf, count, opts, &rop); }
-        { tt::AppCall app; is->Release(); }
+        refs.undo(is);
         uint32_t nread = 0;
         if (hr >= 0 && rop) {
+            refs.hold(rop, [](void *p) { tt::com_release_safe(static_cast<IAsyncOperationWithProgress_<IBuffer_ *, uint32_t> *>(p)); });
             if (!tt_probe_com_iface(rop, 11, true)) {
-                if (tt_probe_com_iface(rop, 3, true)) { tt::AppCall app; rop->Release(); }
                 hr = E_UNEXPECTED_;
             } else {
                 IBuffer_ *res_buf = nullptr;
                 HRESULT ghr = E_FAIL;
                 { tt::AppCall app; ghr = rop->GetResults(&res_buf); }
-                { tt::AppCall app; rop->Release(); }
+                refs.undo(rop);
                 if (ghr < 0) { hr = ghr; }
                 else if (res_buf) {
-                    std::vector<uint8_t> got;
+                    refs.hold(res_buf, [](void *p) { tt::com_release_safe(static_cast<IBuffer_ *>(p)); });
+                    tt::TryBuf got;
                     if (read_ibuffer_bytes(res_buf, got) >= 0) {
                         nread = (uint32_t)got.size();
                         tt::ScopedLock l(mu_);
                         if (closed_) {
                             hr = RO_E_CLOSED_;
-                        } else if (!got.empty()) {
+                        } else if (got.size()) {
                             size_t rem = buf_.size() - pos_;
                             size_t total = 0;
                             if (!tt::checked_add(rem, got.size(), &total) || total > kMaxWinRtBytes) {
                                 hr = E_OUTOFMEMORY;
                             } else {
                                 if (pos_ > 0) {
-                                    buf_.erase(buf_.begin(), buf_.begin() + pos_);
+                                    buf_.drop_front(pos_);
                                     pos_ = 0;
                                 }
-                                buf_.insert(buf_.end(), got.begin(), got.end());
+                                if (!buf_.append(got.data(), got.size())) hr = E_OUTOFMEMORY;
                             }
                         }
                     }
-                    if (tt_probe_com_iface(res_buf, 3, true)) { tt::AppCall app; res_buf->Release(); }
+                    refs.undo(res_buf);
                 }
             }
+            refs.undo(rop);
         }
-        tmp_buf->Release();
+        refs.undo(tmp_buf);
         auto *op = new (std::nothrow) CompletedAsyncOp<uint32_t>(IID_IAsyncOp_UINT32, hr >= 0 ? nread : 0u, hr);
         if (!op) return E_OUTOFMEMORY;
         *operation = op;
@@ -17810,15 +18025,19 @@ public:
     HRESULT WINAPI DetachBuffer(IBuffer_ **buffer) override
     {
         if (!tt_probe_out_ptr((void **)buffer)) return E_POINTER;
-        std::vector<uint8_t> rem;
+        tt::TryBuf rem;
         {
             tt::ScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
-            if (pos_ < buf_.size()) rem.assign(buf_.begin() + pos_, buf_.end());
-            buf_.clear();
+            if (pos_ < buf_.size()) {
+                if (pos_ > 0) buf_.drop_front(pos_);
+                rem.swap(buf_);
+            } else {
+                buf_ = tt::TryBuf{};
+            }
             pos_ = 0;
         }
-        auto *b = BufferImpl::make(rem);
+        auto *b = BufferImpl::make((uint32_t)rem.size(), rem.data(), (uint32_t)rem.size());
         if (!b) return E_OUTOFMEMORY;
         *buffer = b;
         return S_OK;
@@ -17849,8 +18068,9 @@ class DataReaderFactoryImpl final : public tt::IActivationFactory {
         {
             if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
             if (!stream || !tt_probe_com_iface(stream, 3, true)) return E_INVALIDARG;
+            if (!tt::com_addref_safe(stream)) return E_INVALIDARG;
             auto *r = new (std::nothrow) DataReaderImpl(stream);
-            if (!r) return E_OUTOFMEMORY;
+            if (!r) { tt::com_release_safe(stream); return E_OUTOFMEMORY; }
             *out = r;
             return S_OK;
         }
@@ -17866,7 +18086,7 @@ class DataReaderFactoryImpl final : public tt::IActivationFactory {
         HRESULT WINAPI FromBuffer(IBuffer_ *buffer, IDataReader_ **out) override
         {
             if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
-            std::vector<uint8_t> tmp;
+            tt::TryBuf tmp;
             HRESULT hr = read_ibuffer_bytes(buffer, tmp);
             if (hr < 0) return hr;
             auto *r = new (std::nothrow) DataReaderImpl(std::move(tmp));
@@ -18036,9 +18256,11 @@ class CalendarFactoryImpl final : public tt::IActivationFactory {
             if (tt_probe_com_iface(it, 3, true)) { tt::AppCall app; it->Release(); }
             return E_UNEXPECTED_;
         }
+        tt::UnwindUndo it_undo(it, [](void *p) { tt::com_release_safe(static_cast<IIterator_<HSTRING> *>(p)); });
         uint8_t has = 0;
         { tt::AppCall app; hr = it->get_HasCurrent(&has); }
-        while (hr >= 0 && has && out.size() < 64) {
+        size_t iters = 0;
+        while (hr >= 0 && has && out.size() < 64 && ++iters <= 1024) {
             HSTRING cur = nullptr;
             { tt::AppCall app; hr = it->get_Current(&cur); }
             if (hr < 0) break;
@@ -18048,7 +18270,8 @@ class CalendarFactoryImpl final : public tt::IActivationFactory {
             has = 0;
             { tt::AppCall app; hr = it->MoveNext(&has); }
         }
-        { tt::AppCall app; it->Release(); }
+        it_undo.end();
+        tt::com_release_safe(it);
         return hr < 0 ? hr : S_OK;
     }
     struct FactoryTearOff final : ICalendarFactory_ {
@@ -18361,10 +18584,12 @@ static bool xml_unbox_opt_string(tt::IInspectable *v, std::u16string &out)
     if (hr < 0 || !pv) return false;
     HSTRING h = nullptr;
     if (tt_probe_com_iface(pv, 21, true)) {
+        tt::UnwindUndo pv_undo(pv, [](void *p) { tt::com_release_safe(static_cast<IPropertyValue_ *>(p)); });
         { tt::AppCall app; hr = pv->GetString(&h); }
-        { tt::AppCall app; pv->Release(); }
+        pv_undo.end();
+        tt::com_release_safe(pv);
     } else {
-        if (tt_probe_com_iface(pv, 3, true)) { tt::AppCall app; pv->Release(); }
+        tt::com_release_safe(pv);
         hr = E_INVALIDARG;
     }
     if (hr < 0) return false;
@@ -18392,7 +18617,9 @@ static pthread_mutex_t g_xml_live_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_xml_dom_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<const void *, XmlDomNodeImpl *> &xml_live_map()
 {
-    static auto *m = new std::unordered_map<const void *, XmlDomNodeImpl *>();
+    using Map = std::unordered_map<const void *, XmlDomNodeImpl *>;
+    alignas(Map) static unsigned char buf[sizeof(Map)];
+    static Map *m = new (buf) Map();
     return *m;
 }
 
@@ -18673,14 +18900,16 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
                 if (!rc) { nc->Release(); return E_INVALIDARG; }
             }
             std::vector<XmlDomNodeImpl *> to_rel;
+            IXmlNode_dom_ *out_node = nullptr;
             HRESULT hr = E_FAIL;
             {
                 tt::ScopedLock l(g_xml_dom_mu);
-                hr = outer->insert_before_locked(nc, rc, o, to_rel);
+                hr = outer->insert_before_locked(nc, rc, &out_node, to_rel);
             }
             for (auto *p : to_rel) p->Release();
             if (rc) rc->Release();
             nc->Release();
+            if (hr >= 0) *o = out_node;
             return hr;
         }
         HRESULT WINAPI ReplaceChild(IXmlNode_dom_ *newChild, IXmlNode_dom_ *oldChild, IXmlNode_dom_ **o) override
@@ -18691,14 +18920,16 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             XmlDomNodeImpl *oc = XmlDomNodeImpl::acquire_iface(oldChild);
             if (!nc || !oc) { if (nc) nc->Release(); if (oc) oc->Release(); return E_INVALIDARG; }
             std::vector<XmlDomNodeImpl *> to_rel;
+            IXmlNode_dom_ *out_node = nullptr;
             HRESULT hr = E_FAIL;
             {
                 tt::ScopedLock l(g_xml_dom_mu);
-                hr = outer->replace_child_locked(nc, oc, o, to_rel);
+                hr = outer->replace_child_locked(nc, oc, &out_node, to_rel);
             }
             for (auto *p : to_rel) p->Release();
             oc->Release();
             nc->Release();
+            if (hr >= 0) *o = out_node;
             return hr;
         }
         HRESULT WINAPI RemoveChild(IXmlNode_dom_ *oldChild, IXmlNode_dom_ **o) override
@@ -18707,12 +18938,14 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             if (!oldChild) return E_INVALIDARG;
             XmlDomNodeImpl *oc = XmlDomNodeImpl::acquire_iface(oldChild);
             if (!oc) return E_INVALIDARG;
+            IXmlNode_dom_ *out_node = nullptr;
             HRESULT hr = E_FAIL;
             {
                 tt::ScopedLock l(g_xml_dom_mu);
-                hr = outer->remove_child_locked(oc, o);
+                hr = outer->remove_child_locked(oc, &out_node);
             }
             oc->Release();
+            if (hr >= 0) *o = out_node;
             return hr;
         }
         HRESULT WINAPI AppendChild(IXmlNode_dom_ *newChild, IXmlNode_dom_ **o) override
@@ -19808,10 +20041,12 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             if (hr < 0 || !si) return E_INVALIDARG;
             HSTRING hp = nullptr;
             if (tt_probe_com_iface(si, 13, true)) {
+                tt::UnwindUndo si_undo(si, [](void *p) { tt::com_release_safe(static_cast<IStorageItem_pm_ *>(p)); });
                 { tt::AppCall app; hr = si->get_Path(&hp); }
-                { tt::AppCall app; si->Release(); }
+                si_undo.end();
+                tt::com_release_safe(si);
             } else {
-                if (tt_probe_com_iface(si, 3, true)) { tt::AppCall app; si->Release(); }
+                tt::com_release_safe(si);
                 hr = E_INVALIDARG;
             }
             std::u16string path;
@@ -20967,7 +21202,8 @@ class XamlUIPresenterImpl final : public IXamlUIPresenter_ {
     int32_t height_ = 0;
     ~XamlUIPresenterImpl() { pthread_mutex_destroy(&mu_); }
 public:
-    explicit XamlUIPresenterImpl(tt::IUnknown *site) { site_.set(site); }
+    /* Takes pre-retained ownership of site (no guest AddRef inside new ctor). */
+    explicit XamlUIPresenterImpl(tt::IUnknown *site) { site_.adopt(site); }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -21467,8 +21703,9 @@ static WINAPI HRESULT tt_xaml_CreateXamlUIPresenter(tt::IUnknown *presentSite, t
 {
     if (!tt_probe_out_ptr((void **)presenter)) return E_POINTER;
     if (!presentSite || !tt_probe_com_iface(presentSite, 3, true)) return E_INVALIDARG;
+    if (!tt::com_addref_safe(presentSite)) return E_INVALIDARG;
     auto *obj = new (std::nothrow) tt_winrt_ext::XamlUIPresenterImpl(presentSite);
-    if (!obj) return E_OUTOFMEMORY;
+    if (!obj) { tt::com_release_safe(presentSite); return E_OUTOFMEMORY; }
     *presenter = obj;
     return S_OK;
 }
@@ -23049,8 +23286,9 @@ static WINAPI HRESULT tt_CreateControlInputEx(tt::IUnknown *pCoreWindow, const G
     if (!pCoreWindow || !tt_probe_com_iface(pCoreWindow, 3, true)) return E_POINTER;
     if (!tt_probe_out_ptr(ppv)) return E_POINTER;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    if (!tt::com_addref_safe(pCoreWindow)) return E_POINTER;
     auto *obj = new (std::nothrow) tt_winrt_ext::CoreComponentInputSourceImpl(pCoreWindow);
-    if (!obj) return E_OUTOFMEMORY;
+    if (!obj) { tt::com_release_safe(pCoreWindow); return E_OUTOFMEMORY; }
     HRESULT hr = obj->QueryInterface(*riid, ppv);
     obj->Release();
     return hr;

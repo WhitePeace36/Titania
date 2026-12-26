@@ -14334,3 +14334,17 @@ src/dshow_source.cpp                 ^test_h14g_dshow_1440\b
 src/quartz.cpp                       ^test_h14g_dshow_1440\b
 src/qedit.cpp                        ^test_h14g_dshow_1440\b
 tests/test_h14g_dshow_1440.c         ^test_h14g_dshow_1440\b
+# test_h14j_rpcwinrt_1440: Hunt-14 P5A RPC/NDR/ORPC/RPCProxy/CoreMessaging/WinRT/Storage/WinRTClasses
+src/rpc_rt.cpp                       ^test_h14j_rpcwinrt_1440\b
+src/ndr.cpp                          ^test_h14j_rpcwinrt_1440\b
+src/ndr_call.cpp                     ^test_h14j_rpcwinrt_1440\b
+src/ndr_ext.cpp                      ^test_h14j_rpcwinrt_1440\b
+src/orpc.cpp                         ^test_h14j_rpcwinrt_1440\b
+src/orpc_types.cpp                   ^test_h14j_rpcwinrt_1440\b
+src/rpcproxy.cpp                     ^test_h14j_rpcwinrt_1440\b
+src/coremessaging.cpp                ^test_h14j_rpcwinrt_1440\b
+src/winrt.cpp                        ^test_h14j_rpcwinrt_1440\b
+src/winrt_net.cpp                    ^test_h14j_rpcwinrt_1440\b
+src/windows_storage.cpp              ^test_h14j_rpcwinrt_1440\b
+src/winrt_classes_ext.cpp            ^test_h14j_rpcwinrt_1440\b
+tests/test_h14j_rpcwinrt_1440.c      ^test_h14j_rpcwinrt_1440\b
