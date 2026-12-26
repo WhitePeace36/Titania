@@ -221,6 +221,45 @@ static DWORD thr_ras_set_a(void *arg)
     return r == 0 ? 0 : 78;
 }
 
+        /* 1. R1#1: K32GetProcessMemoryInfo -> tt_proc_numbers (< 4 KiB frame) */
+        static DWORD thr_proc_mem_info(void *arg)
+        {
+            (void)arg;
+            PROCESS_MEMORY_COUNTERS_EX pmc;
+            memset(&pmc, 0, sizeof pmc);
+            pmc.cb = sizeof pmc;
+            if (!K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pmc, sizeof pmc)) return 81;
+            if (pmc.WorkingSetSize == 0) return 82;
+            return 0;
+        }
+
+        /* 2. R1#3: DefineDosDeviceW target >= 1024 chars (no artificial 1024-byte cap) */
+        static DWORD thr_long_dosdev(void *arg)
+        {
+            const WCHAR *probe = (const WCHAR *)arg;
+            DWORD a = GetFileAttributesW(probe);
+            if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY)) return 83;
+            return 0;
+        }
+
+        /* 3. R1#2: K32GetModuleFileNameExA/W on a local DLL whose path is >= 512 WCHARs */
+        struct long_mod_ctx {
+            HMODULE mod;
+            DWORD expected_len;
+            WCHAR out_w[1024];
+            char out_a[1024];
+        };
+
+        static DWORD thr_long_mod_name(void *arg)
+        {
+            struct long_mod_ctx *c = (struct long_mod_ctx *)arg;
+            DWORD nw = K32GetModuleFileNameExW(GetCurrentProcess(), c->mod, c->out_w, 1024);
+            if (nw != c->expected_len) return 84;
+            DWORD na = K32GetModuleFileNameExA(GetCurrentProcess(), c->mod, c->out_a, 1024);
+            if (na != c->expected_len) return 85;
+            return 0;
+        }
+
 int main(void)
 {
     WSADATA wd;
@@ -332,6 +371,101 @@ int main(void)
     DeleteFileW(rc->pbk_w);
     free(rc);
     free(b);
+
+    /* 8. R1#1: K32GetProcessMemoryInfo (exercises tt_proc_numbers in util/proc_numbers.h) */
+    run_on_4k_thread(thr_proc_mem_info, b, "K32GetProcessMemoryInfo", 8192);
+
+    /* 9. R1#3: DefineDosDeviceW target >= 1024 bytes resolved via tt_win_to_unix_ex on 4 KiB thread */
+    {
+        WCHAR base_dir[256];
+        wsprintfW(base_dir, L"%sstk64k_dd_%lu", tmpdir, GetCurrentProcessId());
+        WCHAR cur[2048];
+        lstrcpyW(cur, L"\\\\?\\");
+        lstrcatW(cur, base_dir);
+        BOOL mkok = CreateDirectoryW(cur, NULL) || GetLastError() == ERROR_ALREADY_EXISTS;
+        for (int i = 0; mkok && i < 18; i++) {
+            lstrcatW(cur, L"\\d12345678901234567890123456789012345678901234567890123456789");
+            mkok = CreateDirectoryW(cur, NULL) || GetLastError() == ERROR_ALREADY_EXISTS;
+        }
+        CHECK(mkok && lstrlenW(cur + 4) > 1050, "long dir create (len=%d err=%lu)", lstrlenW(cur + 4), GetLastError());
+        if (mkok) {
+            WCHAR fpath[2048];
+            lstrcpyW(fpath, cur);
+            lstrcatW(fpath, L"\\ping.txt");
+            HANDLE hdd = CreateFileW(fpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            CHECK(hdd != INVALID_HANDLE_VALUE, "CreateFileW long dir ping.txt (%lu)", GetLastError());
+            if (hdd != INVALID_HANDLE_VALUE) {
+                CloseHandle(hdd);
+                /* Map drive Q: to >1050-char target (without \\?\ prefix so tt_win_to_unix_ex uses dos_tgt) */
+                CHECK(DefineDosDeviceW(0, L"Q:", cur + 4), "DefineDosDeviceW Q: long (%lu)", GetLastError());
+                run_on_4k_thread(thr_long_dosdev, (void *)L"Q:\\ping.txt", "DefineDosDeviceW(>1024B)", 12288);
+                CHECK(DefineDosDeviceW(DDD_REMOVE_DEFINITION, L"Q:", NULL), "DefineDosDeviceW remove Q:");
+                DeleteFileW(fpath);
+            }
+            /* R1#2: copy our own PE into a >= 540-char path with DLL flag set and LoadLibraryExW(DONT_RESOLVE_DLL_REFERENCES)
+             * so K32GetModuleFileNameExW/A must grow past the 512-WCHAR SBO without truncating! */
+            WCHAR self_path[512];
+            DWORD sl = GetModuleFileNameW(NULL, self_path, 512);
+            if (sl > 0 && sl < 512) {
+                WCHAR mod_dir[2048];
+                lstrcpyW(mod_dir, L"\\\\?\\");
+                lstrcatW(mod_dir, base_dir);
+                for (int i = 0; i < 9; i++)
+                    lstrcatW(mod_dir, L"\\d12345678901234567890123456789012345678901234567890123456789");
+                lstrcatW(mod_dir, L"\\longmod.dll");
+                CHECK(lstrlenW(mod_dir + 4) >= 540, "longmod path len=%d", lstrlenW(mod_dir + 4));
+                BOOL copied = CopyFileW(self_path, mod_dir, FALSE);
+                CHECK(copied, "CopyFileW longmod.dll (%lu)", GetLastError());
+                if (copied) {
+                    /* Flip IMAGE_FILE_DLL (0x2000) in COFF Characteristics so LoadLibraryExW accepts it as a DLL */
+                    HANDLE hm_f = CreateFileW(mod_dir, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+                    if (hm_f != INVALID_HANDLE_VALUE) {
+                        DWORD pe_off = 0, rd = 0;
+                        WORD ch = 0;
+                        SetFilePointer(hm_f, 0x3C, NULL, FILE_BEGIN);
+                        if (ReadFile(hm_f, &pe_off, 4, &rd, NULL) && rd == 4) {
+                            SetFilePointer(hm_f, (LONG)(pe_off + 22), NULL, FILE_BEGIN);
+                            if (ReadFile(hm_f, &ch, 2, &rd, NULL) && rd == 2) {
+                                ch |= 0x2000u; /* IMAGE_FILE_DLL */
+                                SetFilePointer(hm_f, (LONG)(pe_off + 22), NULL, FILE_BEGIN);
+                                WriteFile(hm_f, &ch, 2, &rd, NULL);
+                            }
+                        }
+                        CloseHandle(hm_f);
+                    }
+                    HMODULE lm = LoadLibraryExW(mod_dir + 4, NULL, DONT_RESOLVE_DLL_REFERENCES);
+                    CHECK(lm != NULL, "LoadLibraryExW longmod.dll (%lu)", GetLastError());
+                    if (lm) {
+                        struct long_mod_ctx *lmc = (struct long_mod_ctx *)calloc(1, sizeof *lmc);
+                        CHECK(lmc != NULL, "calloc long_mod_ctx");
+                        if (lmc) {
+                            lmc->mod = lm;
+                            lmc->expected_len = GetModuleFileNameW(lm, lmc->out_w, 1024);
+                            CHECK(lmc->expected_len >= 540 && lmc->expected_len < 1024,
+                                  "GetModuleFileNameW longmod len=%lu", lmc->expected_len);
+                            memset(lmc->out_w, 0, sizeof lmc->out_w);
+                            run_on_4k_thread(thr_long_mod_name, lmc, "K32GetModuleFileNameExA/W(>=540)", 8192);
+                            CHECK(lstrlenA(lmc->out_a) == (int)lmc->expected_len &&
+                                  lstrlenW(lmc->out_w) == (int)lmc->expected_len,
+                                  "longmod A/W len mismatch: a=%d w=%d exp=%lu",
+                                  lstrlenA(lmc->out_a), lstrlenW(lmc->out_w), lmc->expected_len);
+                            free(lmc);
+                        }
+                        FreeLibrary(lm);
+                    }
+                    DeleteFileW(mod_dir);
+                }
+            }
+            /* Clean up nested dirs */
+            for (;;) {
+                RemoveDirectoryW(cur);
+                WCHAR *slp = wcsrchr(cur, L'\\');
+                if (!slp || slp <= cur + 4) break;
+                *slp = 0;
+                if (lstrlenW(cur) < lstrlenW(base_dir) + 4) break;
+            }
+        }
+    }
 
     WSACleanup();
     if (fails) {

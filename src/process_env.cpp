@@ -1388,16 +1388,19 @@ char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct s
         char *rest = s + 2;
         while (*rest == '/') rest++;
         static __thread int dosdev_depth = 0;
-        char dos_tgt[1024];
-        if (dosdev_depth < 8 && tt_dos_device_lookup_drive(drive, dos_tgt, sizeof dos_tgt)) {
-            std::string mapped = dos_tgt;
-            if (!mapped.empty() && mapped.back() != '\\' && mapped.back() != '/' && *rest) mapped += '\\';
-            for (const char *q = rest; *q; q++) mapped.push_back(*q == '/' ? '\\' : *q);
-            free_tmp();
-            dosdev_depth++;
-            char *r = tt_win_to_unix_ex(mapped.c_str(), sbo_buf, sbo_cap, out_st, out_state);
-            dosdev_depth--;
-            return r;
+        if (dosdev_depth < 8) {
+            std::unique_ptr<char[]> dos_tgt(new (std::nothrow) char[PATH_MAX]);
+            if (dos_tgt && tt_dos_device_lookup_drive(drive, dos_tgt.get(), PATH_MAX)) {
+                std::string mapped = dos_tgt.get();
+                dos_tgt.reset();
+                if (!mapped.empty() && mapped.back() != '\\' && mapped.back() != '/' && *rest) mapped += '\\';
+                for (const char *q = rest; *q; q++) mapped.push_back(*q == '/' ? '\\' : *q);
+                free_tmp();
+                dosdev_depth++;
+                char *r = tt_win_to_unix_ex(mapped.c_str(), sbo_buf, sbo_cap, out_st, out_state);
+                dosdev_depth--;
+                return r;
+            }
         }
         if (!map_drive(drive, rest, !double_root_slash)) { free_tmp(); return NULL; }
     } else if (win_rooted) {
@@ -1662,7 +1665,9 @@ static bool passwd_name_for_uid(uid_t uid, char *out, size_t out_sz)
     int fd;
     do { fd = open("/etc/passwd", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
-    char buf[1536];
+    constexpr size_t buf_sz = 4096;
+    std::unique_ptr<char[]> buf(new (std::nothrow) char[buf_sz]);
+    if (!buf) { close(fd); return false; }
     size_t carry = 0;
     bool skip_long = false, found = false;
     auto check_line = [&](const char *line, size_t len) -> bool {
@@ -1688,24 +1693,24 @@ static bool passwd_name_for_uid(uid_t uid, char *out, size_t out_sz)
     };
     for (;;) {
         ssize_t r;
-        do { r = read(fd, buf + carry, sizeof buf - carry); } while (r < 0 && errno == EINTR);
+        do { r = read(fd, buf.get() + carry, buf_sz - carry); } while (r < 0 && errno == EINTR);
         if (r <= 0) {
-            if (r == 0 && carry > 0 && !skip_long && check_line(buf, carry)) found = true;
+            if (r == 0 && carry > 0 && !skip_long && check_line(buf.get(), carry)) found = true;
             break;
         }
         size_t avail = carry + (size_t)r, pos = 0;
         while (pos < avail) {
-            const char *nl = (const char *)memchr(buf + pos, '\n', avail - pos);
+            const char *nl = (const char *)memchr(buf.get() + pos, '\n', avail - pos);
             if (!nl) break;
-            size_t llen = (size_t)(nl - (buf + pos));
-            if (!skip_long && check_line(buf + pos, llen)) { found = true; break; }
+            size_t llen = (size_t)(nl - (buf.get() + pos));
+            if (!skip_long && check_line(buf.get() + pos, llen)) { found = true; break; }
             skip_long = false;
-            pos = (size_t)(nl - buf) + 1;
+            pos = (size_t)(nl - buf.get()) + 1;
         }
         if (found) break;
         carry = avail - pos;
-        if (carry == sizeof buf) { carry = 0; skip_long = true; }
-        else if (carry && pos) memmove(buf, buf + pos, carry);
+        if (carry == buf_sz) { carry = 0; skip_long = true; }
+        else if (carry && pos) memmove(buf.get(), buf.get() + pos, carry);
     }
     close(fd);
     return found;

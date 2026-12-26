@@ -16382,4 +16382,5 @@ src/rasapi32.cpp                     ^test_stk64k_p2c_1440\b
 src/ws2_32_sock.cpp                  ^test_stk64k_p2c_1440\b
 src/dplay.cpp                        ^test_stk64k_p2c_1440\b
 src/mssign32.cpp                     ^test_stk64k_p2c_1440\b
+src/util/proc_numbers.h              ^test_stk64k_p2c_1440\b
 tests/test_stk64k_p2c_1440.c         ^test_stk64k_p2c_1440\b

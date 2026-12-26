@@ -2586,13 +2586,16 @@ static WINAPI DWORD tt_K32GetModuleFileNameExW(HANDLE p, HMODULE h, WCHAR *buf, 
     std::unique_ptr<WCHAR[]> w_dyn;
     WCHAR *w = w_sbo;
     DWORD cap = 512;
-    if (len > 512) {
-        w_dyn.reset(new (std::nothrow) WCHAR[2048]);
+    DWORD n = psapi_module_filename_w(p, h, w, cap);
+    while (n >= cap - 1 && cap < len && cap <= 0x40000000u && (size_t)cap <= SIZE_MAX / (2 * sizeof(WCHAR))) {
+        DWORD next_cap = cap * 2;
+        if (next_cap > len) next_cap = len;
+        w_dyn.reset(new (std::nothrow) WCHAR[next_cap]);
         if (!w_dyn) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
         w = w_dyn.get();
-        cap = 2048;
+        cap = next_cap;
+        n = psapi_module_filename_w(p, h, w, cap);
     }
-    DWORD n = psapi_module_filename_w(p, h, w, cap);
     if (!n) return 0;
     if (!buf || !tt_mem_writable(buf, (size_t)std::min<DWORD>(n + 1, len) * sizeof(WCHAR)))
         return set_error_ret(buf ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER, 0);
@@ -2610,12 +2613,14 @@ static WINAPI DWORD tt_K32GetModuleFileNameExA(HANDLE p, HMODULE h, char *buf, D
     WCHAR w_sbo[512];
     std::unique_ptr<WCHAR[]> w_dyn;
     WCHAR *w = w_sbo;
-    DWORD n = psapi_module_filename_w(p, h, w, 512);
-    if (n == 511) {
-        w_dyn.reset(new (std::nothrow) WCHAR[2048]);
+    DWORD cap = 512;
+    DWORD n = psapi_module_filename_w(p, h, w, cap);
+    while (n >= cap - 1 && cap <= 0x40000000u && (size_t)cap <= SIZE_MAX / (2 * sizeof(WCHAR))) {
+        cap *= 2;
+        w_dyn.reset(new (std::nothrow) WCHAR[cap]);
         if (!w_dyn) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
         w = w_dyn.get();
-        n = psapi_module_filename_w(p, h, w, 2048);
+        n = psapi_module_filename_w(p, h, w, cap);
     }
     if (!n) return 0;
     if (len == 1) { tt_set_last_error(saved); return 0; }
@@ -5509,7 +5514,7 @@ static WINAPI DWORD tt_K32GetMappedFileNameA(HANDLE p, void *addr, char *buf, DW
     WCHAR *w = w_sbo;
     DWORD cap = 512;
     DWORD n = tt_K32GetMappedFileNameW(p, addr, w, cap);
-    while (n == cap && tt_get_last_error() == ERROR_INSUFFICIENT_BUFFER && cap <= (DWORD)(SIZE_MAX / (2 * sizeof(WCHAR)))) {
+    while (n == cap && tt_get_last_error() == ERROR_INSUFFICIENT_BUFFER && cap <= 0x40000000u && (size_t)cap <= SIZE_MAX / (2 * sizeof(WCHAR))) {
         cap *= 2;
         w_dyn.reset(new (std::nothrow) WCHAR[cap]);
         if (!w_dyn) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);

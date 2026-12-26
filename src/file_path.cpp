@@ -1635,7 +1635,7 @@ static BOOL u8_SetCurrentDirectory(LPCSTR p)
         std::u16string ws;
         char cur_drv = 0;
         if (peb_cwd_w(ws)) {
-            if (ws.size() >= 2 && ws[1] == u':') cur_drv = (char)ws[0];
+            if (ws.size() >= 2 && ws[0] < 0x80 && ws[1] == u':') cur_drv = (char)ws[0];
         } else if (char *cw = tt_cwd_get()) {
             if (cw[0] && cw[1] == ':') cur_drv = cw[0];
             free(cw);

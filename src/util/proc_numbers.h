@@ -27,7 +27,7 @@ static inline void tt_proc_numbers(int fd, const std::string_view *names, int n,
 {
     for (int i = 0; i < n; i++) v[i] = -1;
     if (fd < 0) return;
-    char buf[4096]; size_t have = 0; off_t off = 0; int next = 0;
+    char buf[2048]; size_t have = 0; off_t off = 0; int next = 0;
     for (bool eof = false; next < n && !eof; ) {
         ssize_t r = pread(fd, buf + have, sizeof buf - 1 - have, off);   /* room for an added '\n' */
         if (r < 0 && errno == EINTR) continue;
@@ -48,7 +48,22 @@ static inline void tt_proc_numbers(int fd, const std::string_view *names, int n,
             s = e + 1;
         }
         have = (size_t)(buf + have - s);   /* a line in two parts */
-        if (have >= sizeof buf - 1) return;   /* one line longer than the buffer: no such file */
+        if (have >= sizeof buf - 1) {
+            /* Skip rest of an overlong /proc line (e.g. long Groups: list) without stopping the scan. */
+            have = 0;
+            while (!eof) {
+                ssize_t sr = pread(fd, buf, sizeof buf, off);
+                if (sr < 0 && errno == EINTR) continue;
+                if (sr <= 0) { eof = true; break; }
+                off += sr;
+                if (char *nl = (char *)memchr(buf, '\n', (size_t)sr)) {
+                    have = (size_t)(buf + sr - (nl + 1));
+                    memmove(buf, nl + 1, have);
+                    break;
+                }
+            }
+            continue;
+        }
         memmove(buf, s, have);
     }
 }
