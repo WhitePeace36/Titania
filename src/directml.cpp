@@ -17,6 +17,7 @@
 #include "titania.h"
 #include "com.h"
 #include "util/com_box.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/live_com.h"
 #include "util/unwind_undo.h"
@@ -446,6 +447,18 @@ static void dml_release_unk(void *p)
     if (p) tt::com_release_safe(static_cast<tt::IUnknown *>(p));
 }
 
+template <class T>
+struct DmlSelfPin {
+    T *p;
+    tt::UnwindUndo undo;
+    static T *pin(T *obj) { obj->AddRef(); return obj; }
+    __attribute__((always_inline)) explicit DmlSelfPin(T *obj)
+        : p(pin(obj)), undo(p, [](void *x) { static_cast<T *>(x)->Release(); }) {}
+    __attribute__((always_inline)) ~DmlSelfPin() { undo.end(); p->Release(); }
+    DmlSelfPin(const DmlSelfPin &) = delete;
+    DmlSelfPin &operator=(const DmlSelfPin &) = delete;
+};
+
 class PrivateDataStore {
     pthread_mutex_t               lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<PrivateDataEntry> entries_;
@@ -494,13 +507,11 @@ public:
         UINT32 need = is_iface ? (UINT32)sizeof(void *) : (UINT32)copy_bytes.size();
         if (!data) {
             dml_release_com_node(copy_node);
-            memcpy(dataSize, &need, sizeof(need));
-            return S_OK;
+            return tt_poke(dataSize, need) ? S_OK : E_POINTER;
         }
         if (cap < need) {
             dml_release_com_node(copy_node);
-            memcpy(dataSize, &need, sizeof(need));
-            return DXGI_ERROR_MORE_DATA_;
+            return tt_poke(dataSize, need) ? DXGI_ERROR_MORE_DATA_ : E_POINTER;
         }
         if (need > 0 && !tt_mem_writable(data, need)) {
             dml_release_com_node(copy_node);
@@ -509,9 +520,17 @@ public:
         if (is_iface) {
             tt::IUnknown *p = copy_node ? copy_node->ptr : nullptr;
             tt::UnwindUndo node_undo(copy_node, dml_release_com_node);
-            if (p) tt::com_addref_safe(p);
-            memcpy(data, &p, sizeof(p));
-            memcpy(dataSize, &need, sizeof(need));
+            if (p && !tt::com_addref_safe(p)) {
+                node_undo.end();
+                dml_release_com_node(copy_node);
+                return E_FAIL;
+            }
+            if (!tt_poke_copy(data, &p, sizeof(p)) || !tt_poke(dataSize, need)) {
+                if (p) tt::com_release_safe(p);
+                node_undo.end();
+                dml_release_com_node(copy_node);
+                return E_POINTER;
+            }
             node_undo.end();
             dml_release_com_node(copy_node);
             return S_OK;
@@ -1116,9 +1135,11 @@ static bool map_binding(const tt::ComBox<tt::IUnknown> &res, UINT64 offset, UINT
     uint8_t *p = ok ? reinterpret_cast<uint8_t *>(p_addr) : nullptr;
     if (ok) ok = for_write ? tt_mem_writable(p, (size_t)size) : tt_mem_readable(p, (size_t)size);
     if (!ok) {
-        auto fn_unmap = (void (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *))com_vslot(r, 9);
-        D3D12_RANGE empty = { 0, 0 };
-        { tt::AppCall app; fn_unmap(r, 0, &empty); }
+        if (tt_probe_com_iface(r, 10, true)) {
+            auto fn_unmap = (void (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *))com_vslot(r, 9);
+            D3D12_RANGE empty = { 0, 0 };
+            { tt::AppCall app; fn_unmap(r, 0, &empty); }
+        }
         return false;
     }
     out->res = res;
@@ -1413,7 +1434,7 @@ public:
     }
     HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
     HRESULT WINAPI SetPrivateData(const GUID &g, UINT32 sz, const void *d) override { return pdata_.set(g, sz, d); }
-    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { return pdata_.set_iface(g, d); }
+    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { DmlSelfPin<DmlOperator> pin(this); return pdata_.set_iface(g, d); }
     HRESULT WINAPI SetName(const WCHAR *name) override { return pdata_.set_name(name); }
     HRESULT WINAPI GetDevice(const GUID &riid, void **ppv) override;
 };
@@ -1437,7 +1458,7 @@ public:
     }
     HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
     HRESULT WINAPI SetPrivateData(const GUID &g, UINT32 sz, const void *d) override { return pdata_.set(g, sz, d); }
-    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { return pdata_.set_iface(g, d); }
+    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { DmlSelfPin<DmlCompiledOperator> pin(this); return pdata_.set_iface(g, d); }
     HRESULT WINAPI SetName(const WCHAR *name) override { return pdata_.set_name(name); }
     HRESULT WINAPI GetDevice(const GUID &riid, void **ppv) override;
 
@@ -1470,7 +1491,7 @@ public:
     }
     HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
     HRESULT WINAPI SetPrivateData(const GUID &g, UINT32 sz, const void *d) override { return pdata_.set(g, sz, d); }
-    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { return pdata_.set_iface(g, d); }
+    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { DmlSelfPin<DmlOperatorInitializer> pin(this); return pdata_.set_iface(g, d); }
     HRESULT WINAPI SetName(const WCHAR *name) override { return pdata_.set_name(name); }
     HRESULT WINAPI GetDevice(const GUID &riid, void **ppv) override;
 
@@ -1536,28 +1557,63 @@ class DmlBindingTable final : public tt::LiveCom<DmlBindingTable, IDMLBindingTab
 
     static constexpr UINT32 kMaxBindingCount = 65536u;
 
-    static void parse_bindings(UINT32 count, const DML_BINDING_DESC *descs, std::vector<BoundSlot> &out)
+    struct BindDropState {
+        tt::ComBox<tt::IUnknown> disp;
+        std::vector<BoundSlot>   ins, outs;
+        BoundSlot                tmp, pers;
+    };
+    static void drop_bind_state(void *p)
     {
-        out.clear();
+        auto *st = static_cast<BindDropState *>(p);
+        if (!st) return;
+        tt::UnwindUndo re_guard(st, drop_bind_state);
+        while (!st->outs.empty()) { BoundSlot s = std::move(st->outs.back()); st->outs.pop_back(); s.res.reset(); }
+        while (!st->ins.empty())  { BoundSlot s = std::move(st->ins.back());  st->ins.pop_back();  s.res.reset(); }
+        if (st->pers.res) st->pers.res.reset();
+        if (st->tmp.res)  st->tmp.res.reset();
+        if (st->disp)     st->disp.reset();
+        re_guard.end();
+        delete st;
+    }
+
+    static BindDropState *parse_bindings_state(UINT32 count, const DML_BINDING_DESC *descs)
+    {
+        auto *st = new (std::nothrow) BindDropState();
+        if (!st) return nullptr;
         if (count == 0 || count > kMaxBindingCount || !descs || !tt_probe_read_array(descs, count, sizeof(DML_BINDING_DESC)))
-            return;
-        out.reserve(std::min<UINT32>(count, 256u));
+            return st;
+        struct RawBind { tt::IUnknown *buf; UINT64 off, sz; };
+        auto *raw = new (std::nothrow) std::vector<RawBind>();
+        if (!raw) return st;
+        raw->reserve(std::min<UINT32>(count, 256u));
         for (UINT32 i = 0; i < count; ++i) {
             DML_BINDING_DESC d = {};
             memcpy(&d, descs + i, sizeof(d));
-            BoundSlot slot = {};
+            RawBind rb = { nullptr, 0, 0 };
             if (d.Type == DML_BINDING_TYPE_BUFFER && d.Desc &&
                 tt_probe_read_obj(static_cast<const DML_BUFFER_BINDING *>(d.Desc))) {
                 DML_BUFFER_BINDING bb = {};
                 memcpy(&bb, d.Desc, sizeof(bb));
-                if (bb.Buffer) {
-                    slot.res = tt::ComBox<tt::IUnknown>::retain(bb.Buffer);
-                    slot.offset = bb.Offset;
-                    slot.size = bb.SizeInBytes;
-                }
+                if (bb.Buffer) { rb.buf = bb.Buffer; rb.off = bb.Offset; rb.sz = bb.SizeInBytes; }
             }
-            out.push_back(std::move(slot));
+            raw->push_back(rb);
         }
+        st->ins.reserve(raw->size());
+        tt::UnwindUndo st_undo(st, drop_bind_state);
+        tt::UnwindUndo raw_undo(raw, [](void *p) { delete static_cast<std::vector<RawBind> *>(p); });
+        for (const RawBind &rb : *raw) {
+            BoundSlot slot = {};
+            if (rb.buf) {
+                slot.res = tt::ComBox<tt::IUnknown>::retain(rb.buf);
+                slot.offset = rb.off;
+                slot.size = rb.sz;
+            }
+            st->ins.push_back(std::move(slot));
+        }
+        raw_undo.end();
+        delete raw;
+        st_undo.end();
+        return st;
     }
 
     static BoundSlot parse_single(const DML_BINDING_DESC *desc)
@@ -1596,61 +1652,68 @@ public:
     }
     HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
     HRESULT WINAPI SetPrivateData(const GUID &g, UINT32 sz, const void *d) override { return pdata_.set(g, sz, d); }
-    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { return pdata_.set_iface(g, d); }
+    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { DmlSelfPin<DmlBindingTable> pin(this); return pdata_.set_iface(g, d); }
     HRESULT WINAPI SetName(const WCHAR *name) override { return pdata_.set_name(name); }
     HRESULT WINAPI GetDevice(const GUID &riid, void **ppv) override;
 
     void WINAPI BindInputs(UINT32 bindingCount, const DML_BINDING_DESC *bindings) override
     {
-        std::vector<BoundSlot> next, old;
-        parse_bindings(bindingCount, bindings, next);
+        DmlSelfPin<DmlBindingTable> self_pin(this);
+        BindDropState *st = parse_bindings_state(bindingCount, bindings);
+        if (!st) return;
         {
             tt::ScopedLock lk(lock_);
-            old.swap(inputs_);
-            inputs_.swap(next);
+            st->ins.swap(inputs_);
         }
-        old.clear();
+        drop_bind_state(st);
     }
 
     void WINAPI BindOutputs(UINT32 bindingCount, const DML_BINDING_DESC *bindings) override
     {
-        std::vector<BoundSlot> next, old;
-        parse_bindings(bindingCount, bindings, next);
+        DmlSelfPin<DmlBindingTable> self_pin(this);
+        BindDropState *st = parse_bindings_state(bindingCount, bindings);
+        if (!st) return;
         {
             tt::ScopedLock lk(lock_);
-            old.swap(outputs_);
-            outputs_.swap(next);
+            st->ins.swap(outputs_);
         }
-        old.clear();
+        drop_bind_state(st);
     }
 
     void WINAPI BindTemporaryResource(const DML_BINDING_DESC *binding) override
     {
+        DmlSelfPin<DmlBindingTable> self_pin(this);
         BoundSlot next = parse_single(binding);
-        BoundSlot old;
+        auto *st = new (std::nothrow) BindDropState();
         {
             tt::ScopedLock lk(lock_);
-            old = std::move(temp_);
-            temp_ = std::move(next);
+            if (st) { st->tmp = std::move(temp_); temp_ = std::move(next); }
+            else { next.res.swap(temp_.res); temp_.offset = next.offset; temp_.size = next.size; }
         }
+        if (st) drop_bind_state(st);
     }
 
     void WINAPI BindPersistentResource(const DML_BINDING_DESC *binding) override
     {
+        DmlSelfPin<DmlBindingTable> self_pin(this);
         BoundSlot next = parse_single(binding);
-        BoundSlot old;
+        auto *st = new (std::nothrow) BindDropState();
         {
             tt::ScopedLock lk(lock_);
-            old = std::move(persistent_);
-            persistent_ = std::move(next);
+            if (st) { st->pers = std::move(persistent_); persistent_ = std::move(next); }
+            else { next.res.swap(persistent_.res); persistent_.offset = next.offset; persistent_.size = next.size; }
         }
+        if (st) drop_bind_state(st);
     }
 
     HRESULT WINAPI Reset(const DML_BINDING_TABLE_DESC *desc) override
     {
+        DmlSelfPin<DmlBindingTable> self_pin(this);
+        auto *st = new (std::nothrow) BindDropState();
+        if (!st) return E_OUTOFMEMORY;
         tt::ComBox<tt::IUnknown> next_disp;
         if (desc) {
-            if (!tt_probe_read_obj(desc)) return E_POINTER;
+            if (!tt_probe_read_obj(desc)) { delete st; return E_POINTER; }
             DML_BINDING_TABLE_DESC d = {};
             memcpy(&d, desc, sizeof(d));
             if (d.Dispatchable) {
@@ -1659,23 +1722,21 @@ public:
                     next_disp = tt::ComBox<tt::IUnknown>::retain(static_cast<IDMLCompiledOperator *>(co.get()));
                 } else {
                     auto init = DmlOperatorInitializer::acquire(d.Dispatchable);
-                    if (!init) return E_INVALIDARG;
+                    if (!init) { delete st; return E_INVALIDARG; }
                     next_disp = tt::ComBox<tt::IUnknown>::retain(static_cast<IDMLOperatorInitializer *>(init.get()));
                 }
             }
         }
-        tt::ComBox<tt::IUnknown> old_disp;
-        std::vector<BoundSlot> old_in, old_out;
-        BoundSlot old_tmp, old_pers;
         {
             tt::ScopedLock lk(lock_);
-            old_disp = std::move(dispatchable_);
+            st->disp = std::move(dispatchable_);
             dispatchable_ = std::move(next_disp);
-            old_in.swap(inputs_);
-            old_out.swap(outputs_);
-            old_tmp = std::move(temp_);
-            old_pers = std::move(persistent_);
+            st->ins.swap(inputs_);
+            st->outs.swap(outputs_);
+            st->tmp = std::move(temp_);
+            st->pers = std::move(persistent_);
         }
+        drop_bind_state(st);
         return S_OK;
     }
 };
@@ -1693,7 +1754,7 @@ public:
     }
     HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
     HRESULT WINAPI SetPrivateData(const GUID &g, UINT32 sz, const void *d) override { return pdata_.set(g, sz, d); }
-    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { return pdata_.set_iface(g, d); }
+    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { DmlSelfPin<DmlCommandRecorder> pin(this); return pdata_.set_iface(g, d); }
     HRESULT WINAPI SetName(const WCHAR *name) override { return pdata_.set_name(name); }
     HRESULT WINAPI GetDevice(const GUID &riid, void **ppv) override;
 
@@ -1794,7 +1855,7 @@ public:
 
     HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
     HRESULT WINAPI SetPrivateData(const GUID &g, UINT32 sz, const void *d) override { return pdata_.set(g, sz, d); }
-    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { return pdata_.set_iface(g, d); }
+    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { DmlSelfPin<DmlDevice> pin(this); return pdata_.set_iface(g, d); }
     HRESULT WINAPI SetName(const WCHAR *name) override { return pdata_.set_name(name); }
 
     HRESULT WINAPI CheckFeatureSupport(UINT32 feature, UINT32 featureQueryDataSize,
@@ -1958,6 +2019,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
         if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
+        DmlSelfPin<DmlDevice> self_pin(this);
         tt::IUnknown *d = d3d12_dev_.get();
         if (!d || !tt_probe_com_iface(d, 3, true)) return E_FAIL;
         HRESULT hr = E_FAIL;

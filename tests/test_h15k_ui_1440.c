@@ -805,7 +805,7 @@ static void test_dwrite(void)
     int faulted = seh_call(run_h15k8_dwrite_probes, &dctx, &sctx);
     CHECK(!faulted, "H15K-8/20 DWrite probes faulted code=0x%08lX", (unsigned long)sctx.code);
 
-    /* H15K-28 (part 1): FormatImpl::SetAutomaticFontAxes invalid enum -> E_INVALIDARG */
+    /* H15K-28 (part 1): Win11 26100: TextFormat3 allows arbitrary automatic axes (S_OK); TextLayout4 validates flags (E_INVALIDARG) */
     typedef HRESULT (STDMETHODCALLTYPE *FnCreateTF3)(void *, const WCHAR *, void *, const DW_AXIS_VAL *, UINT32, float, const WCHAR *, void **);
     void *tf3 = NULL;
     hr = VT(f6, 54, FnCreateTF3)(f6, L"Arial", NULL, NULL, 0, 12.0f, L"en-us", &tf3);
@@ -813,9 +813,23 @@ static void test_dwrite(void)
     if (tf3) {
         typedef HRESULT (STDMETHODCALLTYPE *FnSetAutoAx)(void *, int);
         hr = VT(tf3, 42, FnSetAutoAx)(tf3, 99);
-        CHECK(hr == E_INVALIDARG, "H15K-28 FormatImpl::SetAutomaticFontAxes(99) expected E_INVALIDARG got 0x%08lX", (unsigned long)hr);
+        CHECK(hr == S_OK, "H15K-28 FormatImpl::SetAutomaticFontAxes(99) expected S_OK got 0x%08lX", (unsigned long)hr);
         hr = VT(tf3, 42, FnSetAutoAx)(tf3, 1 /* OPTICAL_SIZE */);
         CHECK(hr == S_OK, "H15K-28 FormatImpl::SetAutomaticFontAxes(OPTICAL_SIZE) hr=0x%08lX", (unsigned long)hr);
+        typedef HRESULT (STDMETHODCALLTYPE *FnCreateTL)(void *, const WCHAR *, UINT32, void *, float, float, void **);
+        void *tl = NULL;
+        hr = VT(f6, 18, FnCreateTL)(f6, L"Hi", 2, tf3, 100.0f, 50.0f, &tl);
+        CHECK(SUCCEEDED(hr) && tl != NULL, "CreateTextLayout hr=0x%08lX", (unsigned long)hr);
+        if (tl) {
+            static const GUID iid_tf3 = { 0x6d3b5641, 0xe550, 0x430d, { 0xa8, 0x5b, 0xb7, 0xbf, 0x48, 0xa9, 0x34, 0x27 } };
+            void *tl_tf3 = NULL;
+            if (SUCCEEDED(com_qi(tl, &iid_tf3, &tl_tf3)) && tl_tf3) {
+                hr = VT(tl_tf3, 42, FnSetAutoAx)(tl_tf3, 99);
+                CHECK(hr == E_INVALIDARG, "H15K-28 TextLayout4::SetAutomaticFontAxes(99) expected E_INVALIDARG got 0x%08lX", (unsigned long)hr);
+                com_rel(tl_tf3);
+            }
+            com_rel(tl);
+        }
         com_rel(tf3);
     }
 

@@ -370,7 +370,7 @@ template <class I> struct FormatImpl : I {
     DWRITE_AUTOMATIC_FONT_AXES_ WINAPI TT_NOSP GetAutomaticFontAxes() override { LockGuard g(mu); return fd.auto_axes; }
     HRESULT WINAPI TT_NOSP SetAutomaticFontAxes(DWRITE_AUTOMATIC_FONT_AXES_ axes) override
     { LockGuard g(mu);
-        if (axes != DWRITE_AUTOMATIC_FONT_AXES_NONE_ && axes != DWRITE_AUTOMATIC_FONT_AXES_OPTICAL_SIZE_) return E_INVALIDARG;
+        /* Win11 26100: TextFormat3 accepts arbitrary automatic font axes; TextLayout4 validates flags. */
         fd.auto_axes = axes;
         dirty = true;
         return S_OK;
@@ -390,14 +390,16 @@ void publish(TextFormat *f) { __atomic_store_n(&format_vtable, *(const void *con
 template <class F> HRESULT read_name(UINT32 n, ws &out, F get)
 {
     if (n == UINT32_MAX) return E_INVALIDARG;   /* the size with the end does not fit get's argument */
-    auto *name = (WCHAR *)calloc((size_t)n + 1, sizeof(WCHAR));
+    size_t cb = 0;
+    if (!tt::checked_mul((size_t)n + 1, sizeof(WCHAR), &cb)) return E_OUTOFMEMORY;
+    auto *name = (WCHAR *)tt_heap_alloc(cb, true);
     if (!name) return E_OUTOFMEMORY;
-    tt::UnwindUndo name_undo(name, free);
+    tt::UnwindUndo name_undo(name, tt_heap_free);
     HRESULT hr = get(name, n + 1) ? E_INVALIDARG : S_OK;
     name_undo.end();
     name[n] = 0;
     if (!hr && !dwrite_copy_text(out, name, std::char_traits<char16_t>::length((const char16_t *)name))) hr = E_OUTOFMEMORY;
-    free(name);
+    tt_heap_free(name);
     return hr;
 }
 /* the format of any IDWriteTextFormat (ours, or a layout used as a format) */
@@ -499,10 +501,15 @@ HRESULT read_format(IDWriteTextFormat *f, FormatData &d)
         UINT32 na = 0;
         { tt::CallOut app; na = f3->GetFontAxisValueCount(); }
         if (na && na <= 4096) {
-            d.axes.resize(na);
+            auto *gax = (DWRITE_FONT_AXIS_VALUE_ *)tt_heap_alloc((size_t)na * sizeof(DWRITE_FONT_AXIS_VALUE_), true);
+            if (!gax) { f3_undo.end(); release(f3); return E_OUTOFMEMORY; }
+            tt::UnwindUndo gax_undo(gax, tt_heap_free);
             HRESULT axhr;
-            { tt::CallOut app; axhr = f3->GetFontAxisValues(d.axes.data(), na); }
-            if (FAILED(axhr)) d.axes.clear();
+            { tt::CallOut app; axhr = f3->GetFontAxisValues(gax, na); }
+            gax_undo.end();
+            if (!FAILED(axhr)) d.axes.assign(gax, gax + na);
+            else d.axes.clear();
+            tt_heap_free(gax);
         }
         { tt::CallOut app; d.auto_axes = f3->GetAutomaticFontAxes(); }
         f3_undo.end();
@@ -516,7 +523,16 @@ IDWriteFont *find_font(IDWriteFontCollection *c, const ws &family, int weight, i
 {
     UINT32 i = 0; BOOL ex = FALSE;
     if (!c || !tt_probe_com_slots(c, { 4, 5 })) return NULL;
-    { tt::CallOut app; if (c->FindFamilyName((const WCHAR *)family.c_str(), &i, &ex) || !ex) return NULL; }
+    size_t fbytes = (family.size() + 1) * sizeof(WCHAR);
+    auto *gfam = (WCHAR *)tt_heap_alloc(fbytes, false);
+    if (!gfam) return NULL;
+    memcpy(gfam, family.c_str(), fbytes);
+    tt::UnwindUndo gfam_undo(gfam, tt_heap_free);
+    HRESULT fhr;
+    { tt::CallOut app; fhr = c->FindFamilyName(gfam, &i, &ex); }
+    gfam_undo.end();
+    tt_heap_free(gfam);
+    if (fhr || !ex) return NULL;
     IDWriteFontFamily *fam = NULL; IDWriteFont *font = NULL;
     { tt::CallOut app; if (c->GetFontFamily(i, &fam) || !fam) return NULL; }
     if (!tt_probe_com_slots(fam, { 7 })) { release(fam); return NULL; }
@@ -568,12 +584,33 @@ struct EllipsisSign final : tt::Com<EllipsisSign, IDWriteInlineObject> {
         (void)effect;
         if (!r || !tt_probe_com_iface(r, 10, true)) return E_INVALIDARG;
         if (!face) return S_OK;
-        DWRITE_GLYPH_OFFSET_ off = { 0, 0 };
-        DWRITE_GLYPH_RUN_ run = { face.get(), size, 1, &glyph, &advance, &off, sideways, rtl ? 1u : 0u };
-        static const WCHAR ell[] = { 0x2026, 0 };
-        UINT16 cluster = 0;
-        DWRITE_GLYPH_RUN_DESCRIPTION_ desc = { (const WCHAR *)locale.c_str(), ell, 1, &cluster, 0 };
-        { tt::CallOut app; return r->DrawGlyphRun(ctx, rtl ? x + advance : x, y, 0 /* NATURAL */, &run, &desc, NULL); }
+        struct EllDrawBuf {
+            DWRITE_GLYPH_RUN_ run;
+            DWRITE_GLYPH_RUN_DESCRIPTION_ desc;
+            DWRITE_GLYPH_OFFSET_ off;
+            FLOAT advance;
+            UINT16 glyph;
+            UINT16 cluster;
+            WCHAR ell[2];
+        };
+        size_t loc_bytes = (locale.size() + 1) * sizeof(WCHAR);
+        auto *gb = (EllDrawBuf *)tt_heap_alloc(sizeof(EllDrawBuf) + loc_bytes, true);
+        if (!gb) return E_OUTOFMEMORY;
+        WCHAR *gloc = (WCHAR *)(gb + 1);
+        memcpy(gloc, locale.c_str(), loc_bytes);
+        gb->off = { 0, 0 };
+        gb->advance = advance;
+        gb->glyph = glyph;
+        gb->cluster = 0;
+        gb->ell[0] = 0x2026; gb->ell[1] = 0;
+        gb->run = { face.get(), size, 1, &gb->glyph, &gb->advance, &gb->off, sideways, rtl ? 1u : 0u };
+        gb->desc = { gloc, gb->ell, 1, &gb->cluster, 0 };
+        tt::UnwindUndo gb_undo(gb, tt_heap_free);
+        HRESULT hr;
+        { tt::CallOut app; hr = r->DrawGlyphRun(ctx, rtl ? x + gb->advance : x, y, 0 /* NATURAL */, &gb->run, &gb->desc, NULL); }
+        gb_undo.end();
+        tt_heap_free(gb);
+        return hr;
     }
     HRESULT WINAPI GetMetrics(DWRITE_INLINE_OBJECT_METRICS_ *m) override
     {
@@ -668,19 +705,35 @@ struct Line {
 /* the analyzer's source and sink over the layout's text */
 struct Analysis final : IDWriteTextAnalysisSource1 {
     const ws *text; UINT32 para_dir; const ws *locale; int vorient = 0;
+    WCHAR *guest_text = nullptr;
+    WCHAR *guest_locale = nullptr;
     std::vector<DWRITE_SCRIPT_ANALYSIS_> script;
     std::vector<UINT8> level;
     std::vector<DWRITE_LINE_BREAKPOINT_> breaks;
     std::vector<uint8_t> rtl, side, angle;   /* from AnalyzeVerticalGlyphOrientation (vertical text) */
+    ~Analysis() { if (guest_text) tt_heap_free(guest_text); if (guest_locale) tt_heap_free(guest_locale); }
+    void ensure_guest_buffers()
+    {
+        if (!guest_text && text) {
+            size_t tb = (text->size() + 1) * sizeof(WCHAR);
+            guest_text = (WCHAR *)tt_heap_alloc(tb, false);
+            if (guest_text) memcpy(guest_text, text->c_str(), tb);
+        }
+        if (!guest_locale && locale) {
+            size_t lb = (locale->size() + 1) * sizeof(WCHAR);
+            guest_locale = (WCHAR *)tt_heap_alloc(lb, false);
+            if (guest_locale) memcpy(guest_locale, locale->c_str(), lb);
+        }
+    }
     HRESULT WINAPI QueryInterface(const GUID &, void **out) override { if (!out) return E_POINTER; *out = NULL; return E_NOINTERFACE; }
     ULONG WINAPI AddRef() override { return 1; }
     ULONG WINAPI Release() override { return 1; }
     HRESULT WINAPI GetTextAtPosition(UINT32 pos, const WCHAR **t, UINT32 *n) override
-    { if (pos >= text->size()) { *t = NULL; *n = 0; } else { *t = (const WCHAR *)text->data() + pos; *n = (UINT32)text->size() - pos; } return S_OK; }
+    { if (pos >= text->size()) { *t = NULL; *n = 0; } else { *t = (guest_text ? guest_text : (const WCHAR *)text->data()) + pos; *n = (UINT32)text->size() - pos; } return S_OK; }
     HRESULT WINAPI GetTextBeforePosition(UINT32 pos, const WCHAR **t, UINT32 *n) override
-    { if (!pos || pos > text->size()) { *t = NULL; *n = 0; } else { *t = (const WCHAR *)text->data(); *n = pos; } return S_OK; }
+    { if (!pos || pos > text->size()) { *t = NULL; *n = 0; } else { *t = guest_text ? guest_text : (const WCHAR *)text->data(); *n = pos; } return S_OK; }
     int WINAPI GetParagraphReadingDirection() override { return (int)para_dir; }
-    HRESULT WINAPI GetLocaleName(UINT32 pos, UINT32 *n, const WCHAR **l) override { *n = (UINT32)text->size() - std::min<UINT32>(pos, (UINT32)text->size()); *l = (const WCHAR *)locale->c_str(); return S_OK; }
+    HRESULT WINAPI GetLocaleName(UINT32 pos, UINT32 *n, const WCHAR **l) override { *n = (UINT32)text->size() - std::min<UINT32>(pos, (UINT32)text->size()); *l = guest_locale ? guest_locale : (const WCHAR *)locale->c_str(); return S_OK; }
     HRESULT WINAPI GetNumberSubstitution(UINT32 pos, UINT32 *n, IDWriteNumberSubstitution **s) override { *n = (UINT32)text->size() - std::min<UINT32>(pos, (UINT32)text->size()); *s = NULL; return S_OK; }
     /* the format's orientation over runs of one bidi level */
     HRESULT WINAPI GetVerticalGlyphOrientation(UINT32 pos, UINT32 *n, int *o, UINT8 *l) override
@@ -1137,7 +1190,11 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             r.ascent = r.descent = half;
         }
         const WCHAR *s = (const WCHAR *)text.data() + r.start;
-        std::vector<DWRITE_FONT_FEATURE_> feats;
+        auto *feats_ptr = new (std::nothrow) std::vector<DWRITE_FONT_FEATURE_>();
+        if (!feats_ptr) return E_OUTOFMEMORY;
+        std::unique_ptr<std::vector<DWRITE_FONT_FEATURE_>> feats_own(feats_ptr);
+        tt::UnwindUndo feats_undo(feats_ptr, [](void *x) { delete static_cast<std::vector<DWRITE_FONT_FEATURE_> *>(x); });
+        auto &feats = *feats_ptr;
         DWRITE_TYPOGRAPHIC_FEATURES_ tf = { NULL, 0 }; const DWRITE_TYPOGRAPHIC_FEATURES_ *tfp = &tf; UINT32 tlen = r.len;
         if (p.kern) feats.push_back({ 0x6e72656b /* 'kern' */, 1 });   /* first: the range's typography may turn it off again */
         if (p.typo && tt_probe_com_slots(p.typo.get(), { 4, 5 }))
@@ -1154,7 +1211,11 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         tf = { feats.data(), (UINT32)feats.size() };
         UINT32 nf = feats.empty() ? 0 : 1;
         UINT32 max = r.len * 3 / 2 + 16, count = 0;
-        std::vector<DWRITE_SHAPING_TEXT_PROPERTIES_> tprops(r.len);
+        auto *tprops_ptr = new (std::nothrow) std::vector<DWRITE_SHAPING_TEXT_PROPERTIES_>(r.len);
+        if (!tprops_ptr) return E_OUTOFMEMORY;
+        std::unique_ptr<std::vector<DWRITE_SHAPING_TEXT_PROPERTIES_>> tprops_own(tprops_ptr);
+        tt::UnwindUndo tprops_undo(tprops_ptr, [](void *x) { delete static_cast<std::vector<DWRITE_SHAPING_TEXT_PROPERTIES_> *>(x); });
+        auto &tprops = *tprops_ptr;
         r.clusters.resize(r.len);
         HRESULT hr;
         for (;;) {
@@ -1374,8 +1435,16 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 if (fallback && own_fallback && tt_probe_com_slots(own_fallback.get(), { 3 })) {   /* the format's fallback replaces the system's */
                     fallback = false;
                     if (i >= fb_end) {   /* each CreateFontFace makes a new face, and runs join only on the same face */
+                        a.ensure_guest_buffers();
+                        size_t fb_bytes = (p.family.size() + 1) * sizeof(WCHAR);
+                        auto *gfam = (WCHAR *)tt_heap_alloc(fb_bytes, false);
+                        if (!gfam) return E_OUTOFMEMORY;
+                        memcpy(gfam, p.family.c_str(), fb_bytes);
+                        tt::UnwindUndo gfam_undo(gfam, tt_heap_free);
                         UINT32 mapped = 0; IDWriteFont *font = NULL; FLOAT scale = 1;
-                        { tt::CallOut app; own_fallback->MapCharacters(&a, i, s1 - i, coll, (const WCHAR *)p.family.c_str(), p.weight, p.style, p.stretch, &mapped, &font, &scale); }
+                        { tt::CallOut app; own_fallback->MapCharacters(&a, i, s1 - i, coll, gfam, p.weight, p.style, p.stretch, &mapped, &font, &scale); }
+                        gfam_undo.end();
+                        tt_heap_free(gfam);
                         fb_face = AppPtr<IDWriteFontFace>(); fb_em = p.size; fb_end = i + std::min(mapped, s1 - i);
                         if (font) {
                             if (tt_probe_com_slots(font, { 13 })) {
@@ -1610,11 +1679,20 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         /* a glyph's bearing on its left (sideways: top) or right side */
         auto bearing = [&](UINT32 k, UINT32 g, bool left_side) -> FLOAT {
             const Run &r = runs[cl[k].run];
-            DWRITE_GLYPH_METRICS_ gm; DWRITE_FONT_METRICS_ fm;
-            { tt::CallOut app; if (r.face->GetDesignGlyphMetrics(&r.glyphs[g], 1, &gm, r.side)) return 0; }
-            { tt::CallOut app; r.face->GetMetrics(&fm); }
-            INT32 b = r.side ? (left_side ? gm.topSideBearing : gm.bottomSideBearing) : (left_side ? gm.leftSideBearing : gm.rightSideBearing);
-            return b * r.em / (fm.designUnitsPerEm ? fm.designUnitsPerEm : 2048);
+            struct EdgeBuf { UINT16 glyph; DWRITE_GLYPH_METRICS_ gm; DWRITE_FONT_METRICS_ fm; };
+            auto *eb = (EdgeBuf *)tt_heap_alloc(sizeof(EdgeBuf), true);
+            if (!eb) return 0;
+            eb->glyph = r.glyphs[g];
+            tt::UnwindUndo eb_undo(eb, tt_heap_free);
+            HRESULT ghr;
+            { tt::CallOut app; ghr = r.face->GetDesignGlyphMetrics(&eb->glyph, 1, &eb->gm, r.side); }
+            if (ghr) { eb_undo.end(); tt_heap_free(eb); return 0; }
+            { tt::CallOut app; r.face->GetMetrics(&eb->fm); }
+            INT32 b = r.side ? (left_side ? eb->gm.topSideBearing : eb->gm.bottomSideBearing) : (left_side ? eb->gm.leftSideBearing : eb->gm.rightSideBearing);
+            UINT16 dupem = eb->fm.designUnitsPerEm ? eb->fm.designUnitsPerEm : 2048;
+            eb_undo.end();
+            tt_heap_free(eb);
+            return b * r.em / dupem;
         };
         if (rtl_para()) { *right = bearing(first, cl[first].g0, false); *left = bearing(last, cl[last].g1 - 1, true); }
         else { *left = bearing(first, cl[first].g0, true); *right = bearing(last, cl[last].g1 - 1, false); }
@@ -1890,11 +1968,29 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             }
             return floorf(y * dpp + 0.5f) / dpp;
         };
-        auto lower_loc = [](const ws &loc) -> ws {
-            ws out = loc;
-            for (char16_t &c : out) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + (u'a' - u'A'));
-            return out;
+        auto copy_lower_loc = [](WCHAR *dst, const ws &loc) {
+            for (size_t i = 0; i < loc.size(); i++) {
+                char16_t c = loc[i];
+                dst[i] = (WCHAR)((c >= u'A' && c <= u'Z') ? (c + (u'a' - u'A')) : c);
+            }
+            dst[loc.size()] = 0;
         };
+        auto loc_ieq = [](const ws &a, const ws &b) -> bool {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); i++) {
+                char16_t ca = a[i], cb = b[i];
+                if (ca >= u'A' && ca <= u'Z') ca = (char16_t)(ca + (u'a' - u'A'));
+                if (cb >= u'A' && cb <= u'Z') cb = (char16_t)(cb + (u'a' - u'A'));
+                if (ca != cb) return false;
+            }
+            return true;
+        };
+        auto align8 = [](size_t x) -> size_t { return (x + 7u) & ~size_t(7u); };
+        auto *seg_order_ptr = new (std::nothrow) std::vector<size_t>();
+        if (!seg_order_ptr) return E_OUTOFMEMORY;
+        std::unique_ptr<std::vector<size_t>> seg_order_own(seg_order_ptr);
+        tt::UnwindUndo seg_order_undo(seg_order_ptr, [](void *p) { delete static_cast<std::vector<size_t> *>(p); });
+        auto &seg_order = *seg_order_ptr;
         int reading = L->reading, flow = L->flow;
         /* vertical text: positions turn onto the page (see to_page); a renderer that knows orientations gets them
          * (shortcut: baselines are not snapped to pixels) */
@@ -1935,7 +2031,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             FLOAT ly = oy + top + l.top, by = snap(ly + l.baseline);
             FLOAT vb = top + l.top + l.baseline;   /* vertical: the baseline across the lines */
             /* Windows draws all glyph runs first (in logical order), then inline objects, then underlines/strikethroughs. */
-            std::vector<size_t> seg_order(l.segs.size());
+            seg_order.resize(l.segs.size());
             for (size_t si = 0; si < l.segs.size(); si++) seg_order[si] = si;
             std::sort(seg_order.begin(), seg_order.end(), [&](size_t a, size_t b) { return l.segs[a].c0 < l.segs[b].c0; });
             for (size_t si : seg_order) {
@@ -1948,40 +2044,59 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 UINT32 t0 = cl[s.c0].start, t1 = cl[s.c1 - 1].start + cl[s.c1 - 1].len;
                 bool rtl = s.level & 1;
                 bool no_vis = (run.sa.shapes & 1) != 0;
-                static const UINT16 dummy_glyph = 0;
-                static const FLOAT dummy_adv = 0.0f;
-                static const DWRITE_GLYPH_OFFSET_ dummy_off = { 0.0f, 0.0f };
-                std::vector<FLOAT> adv;
-                if (!no_vis) {
-                    adv.assign(run.adv.begin() + g0, run.adv.begin() + g1);
-                    if (l.adjusted)
-                        for (UINT32 c = s.c0; c < s.c1; c++)
-                            if (cl[c].width != cl[c].natural && cl[c].g1 > cl[c].g0) adv[cl[c].g1 - 1 - g0] += cl[c].width - cl[c].natural;
-                }
-                std::vector<UINT16> cmap(t1 - t0);
-                if (no_vis) {
-                    for (UINT32 t = t0; t < t1; t++) cmap[t - t0] = (UINT16)(t - t0);
-                } else {
-                    for (UINT32 t = t0; t < t1; t++) cmap[t - t0] = (UINT16)(run.clusters[t - run.start] - g0);
-                }
                 if (no_vis || g1 > g0) {
-                    ws lloc = lower_loc(p.locale);
+                    UINT32 ng = no_vis ? 0u : (g1 - g0);
+                    UINT32 ng_alloc = ng ? ng : 1u;
+                    UINT32 nt = t1 - t0;
+                    size_t off_desc = align8(sizeof(DWRITE_GLYPH_RUN_));
+                    size_t off_goff = align8(off_desc + sizeof(DWRITE_GLYPH_RUN_DESCRIPTION_));
+                    size_t off_adv  = align8(off_goff + (size_t)ng_alloc * sizeof(DWRITE_GLYPH_OFFSET_));
+                    size_t off_gidx = align8(off_adv  + (size_t)ng_alloc * sizeof(FLOAT));
+                    size_t off_cmap = align8(off_gidx + (size_t)ng_alloc * sizeof(UINT16));
+                    size_t off_str  = align8(off_cmap + (size_t)(nt ? nt : 1u) * sizeof(UINT16));
+                    size_t off_loc  = align8(off_str  + (size_t)(nt + 1u) * sizeof(WCHAR));
+                    size_t total    = off_loc + (p.locale.size() + 1u) * sizeof(WCHAR);
+                    auto *gbuf = (uint8_t *)tt_heap_alloc(total, true);
+                    if (!gbuf) return E_OUTOFMEMORY;
+                    auto *ggr   = (DWRITE_GLYPH_RUN_ *)gbuf;
+                    auto *gdesc = (DWRITE_GLYPH_RUN_DESCRIPTION_ *)(gbuf + off_desc);
+                    auto *goff  = (DWRITE_GLYPH_OFFSET_ *)(gbuf + off_goff);
+                    auto *gadv  = (FLOAT *)(gbuf + off_adv);
+                    auto *ggidx = (UINT16 *)(gbuf + off_gidx);
+                    auto *gcmap = (UINT16 *)(gbuf + off_cmap);
+                    auto *gstr  = (WCHAR *)(gbuf + off_str);
+                    auto *gloc  = (WCHAR *)(gbuf + off_loc);
+                    if (!no_vis) {
+                        memcpy(ggidx, run.glyphs.data() + g0, (size_t)ng * sizeof(UINT16));
+                        memcpy(gadv,  run.adv.data() + g0,    (size_t)ng * sizeof(FLOAT));
+                        memcpy(goff,  run.off.data() + g0,    (size_t)ng * sizeof(DWRITE_GLYPH_OFFSET_));
+                        if (l.adjusted)
+                            for (UINT32 c = s.c0; c < s.c1; c++)
+                                if (cl[c].width != cl[c].natural && cl[c].g1 > cl[c].g0) gadv[cl[c].g1 - 1 - g0] += cl[c].width - cl[c].natural;
+                        for (UINT32 t = t0; t < t1; t++) gcmap[t - t0] = (UINT16)(run.clusters[t - run.start] - g0);
+                    } else {
+                        for (UINT32 t = t0; t < t1; t++) gcmap[t - t0] = (UINT16)(t - t0);
+                    }
+                    if (nt) memcpy(gstr, text.data() + t0, (size_t)nt * sizeof(WCHAR));
+                    gstr[nt] = 0;
+                    copy_lower_loc(gloc, p.locale);
                     bool against = vertical && run.angle == (base_angle + 2) % 4, grtl = against ? run.rtl : rtl;
-                    DWRITE_GLYPH_RUN_ gr = {
-                        run.face.get(), run.em, no_vis ? 0u : (g1 - g0),
-                        no_vis ? &dummy_glyph : (run.glyphs.data() + g0),
-                        no_vis ? &dummy_adv : adv.data(),
-                        no_vis ? &dummy_off : (run.off.data() + g0),
+                    *ggr = {
+                        run.face.get(), run.em, ng,
+                        ggidx, gadv, goff,
                         run.side, (UINT32)(grtl ? s.level | 1 : s.level)
                     };
-                    DWRITE_GLYPH_RUN_DESCRIPTION_ desc = { (const WCHAR *)lloc.c_str(), (const WCHAR *)text.data() + t0, t1 - t0, cmap.data(), t0 };
-                    if (!vertical) { tt::CallOut app; hr = r->DrawGlyphRun(ctx, rtl ? sx + s.width : sx, by, mode, &gr, &desc, p.effect.get()); }
+                    *gdesc = { gloc, gstr, nt, gcmap, t0 };
+                    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free);
+                    if (!vertical) { tt::CallOut app; hr = r->DrawGlyphRun(ctx, rtl ? sx + s.width : sx, by, mode, ggr, gdesc, p.effect.get()); }
                     else {
                         FLOAT x, y;
                         page(grtl != against ? s.x + s.width : s.x, vb + (against ? -run.shift : run.shift), &x, &y);
                         tt::CallOut app;
-                        hr = r1 ? r1->DrawGlyphRun(ctx, x, y, run.angle, mode, &gr, &desc, p.effect.get()) : r->DrawGlyphRun(ctx, x, y, mode, &gr, &desc, p.effect.get());
+                        hr = r1 ? r1->DrawGlyphRun(ctx, x, y, run.angle, mode, ggr, gdesc, p.effect.get()) : r->DrawGlyphRun(ctx, x, y, mode, ggr, gdesc, p.effect.get());
                     }
+                    gbuf_undo.end();
+                    tt_heap_free(gbuf);
                     if (FAILED(hr)) return hr;
                 }
             }
@@ -2000,7 +2115,6 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 if (run.inline_obj || !spans[run.props].p.underline) { si++; continue; }
                 const Props &p = spans[run.props].p;
                 bool rtl = s.level & 1;
-                ws lloc = lower_loc(p.locale);
                 FLOAT sx0 = ox + s.x, w = s.width;
                 size_t sj = si + 1;
                 while (sj < l.segs.size()) {
@@ -2008,18 +2122,27 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                     const Run &nr = runs[ns.run];
                     if (nr.inline_obj) break;
                     const Props &np = spans[nr.props].p;
-                    if (!np.underline || ((ns.level & 1) != rtl) || np.effect.get() != p.effect.get() || lower_loc(np.locale) != lloc) break;
+                    if (!np.underline || ((ns.level & 1) != rtl) || np.effect.get() != p.effect.get() || !loc_ieq(np.locale, p.locale)) break;
                     w += ns.width;
                     sj++;
                 }
-                DWRITE_UNDERLINE_ u = { w, run.ul_thick, run.ul_pos, run.cap_height, vertical ? reading : rtl ? 1 : 0, flow, (const WCHAR *)lloc.c_str(), mode };
-                if (!vertical) { tt::CallOut app; hr = r->DrawUnderline(ctx, rtl ? sx0 + w : sx0, by, &u, p.effect.get()); }
+                size_t uoff = align8(sizeof(DWRITE_UNDERLINE_));
+                auto *gbuf = (uint8_t *)tt_heap_alloc(uoff + (p.locale.size() + 1u) * sizeof(WCHAR), false);
+                if (!gbuf) return E_OUTOFMEMORY;
+                auto *gu = (DWRITE_UNDERLINE_ *)gbuf;
+                auto *gloc = (WCHAR *)(gbuf + uoff);
+                copy_lower_loc(gloc, p.locale);
+                *gu = { w, run.ul_thick, run.ul_pos, run.cap_height, vertical ? reading : rtl ? 1 : 0, flow, gloc, mode };
+                tt::UnwindUndo gu_undo(gbuf, tt_heap_free);
+                if (!vertical) { tt::CallOut app; hr = r->DrawUnderline(ctx, rtl ? sx0 + w : sx0, by, gu, p.effect.get()); }
                 else {   /* along the line from its start on the page */
                     FLOAT x, y;
                     page(s.x, vb + run.shift, &x, &y);
                     tt::CallOut app;
-                    hr = r1 ? r1->DrawUnderline(ctx, x, y, base_angle, &u, p.effect.get()) : r->DrawUnderline(ctx, x, y, &u, p.effect.get());
+                    hr = r1 ? r1->DrawUnderline(ctx, x, y, base_angle, gu, p.effect.get()) : r->DrawUnderline(ctx, x, y, gu, p.effect.get());
                 }
+                gu_undo.end();
+                tt_heap_free(gbuf);
                 if (FAILED(hr)) return hr;
                 si = sj;
             }
@@ -2029,7 +2152,6 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 if (run.inline_obj || !spans[run.props].p.strike) { si++; continue; }
                 const Props &p = spans[run.props].p;
                 bool rtl = s.level & 1;
-                ws lloc = lower_loc(p.locale);
                 FLOAT sx0 = ox + s.x, w = s.width;
                 size_t sj = si + 1;
                 while (sj < l.segs.size()) {
@@ -2037,18 +2159,27 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                     const Run &nr = runs[ns.run];
                     if (nr.inline_obj) break;
                     const Props &np = spans[nr.props].p;
-                    if (!np.strike || ((ns.level & 1) != rtl) || np.effect.get() != p.effect.get() || lower_loc(np.locale) != lloc) break;
+                    if (!np.strike || ((ns.level & 1) != rtl) || np.effect.get() != p.effect.get() || !loc_ieq(np.locale, p.locale)) break;
                     w += ns.width;
                     sj++;
                 }
-                DWRITE_STRIKETHROUGH_ st = { w, run.st_thick, run.st_pos, vertical ? reading : rtl ? 1 : 0, flow, (const WCHAR *)lloc.c_str(), mode };
-                if (!vertical) { tt::CallOut app; hr = r->DrawStrikethrough(ctx, rtl ? sx0 + w : sx0, by, &st, p.effect.get()); }
+                size_t soff = align8(sizeof(DWRITE_STRIKETHROUGH_));
+                auto *gbuf = (uint8_t *)tt_heap_alloc(soff + (p.locale.size() + 1u) * sizeof(WCHAR), false);
+                if (!gbuf) return E_OUTOFMEMORY;
+                auto *gst = (DWRITE_STRIKETHROUGH_ *)gbuf;
+                auto *gloc = (WCHAR *)(gbuf + soff);
+                copy_lower_loc(gloc, p.locale);
+                *gst = { w, run.st_thick, run.st_pos, vertical ? reading : rtl ? 1 : 0, flow, gloc, mode };
+                tt::UnwindUndo gst_undo(gbuf, tt_heap_free);
+                if (!vertical) { tt::CallOut app; hr = r->DrawStrikethrough(ctx, rtl ? sx0 + w : sx0, by, gst, p.effect.get()); }
                 else {
                     FLOAT x, y;
                     page(s.x, vb + run.shift, &x, &y);
                     tt::CallOut app;
-                    hr = r1 ? r1->DrawStrikethrough(ctx, x, y, base_angle, &st, p.effect.get()) : r->DrawStrikethrough(ctx, x, y, &st, p.effect.get());
+                    hr = r1 ? r1->DrawStrikethrough(ctx, x, y, base_angle, gst, p.effect.get()) : r->DrawStrikethrough(ctx, x, y, gst, p.effect.get());
                 }
+                gst_undo.end();
+                tt_heap_free(gbuf);
                 if (FAILED(hr)) return hr;
                 si = sj;
             }
@@ -2169,10 +2300,6 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     void ink_text()
     {
         Ink ink; bool all = true;
-        auto *gm = new (std::nothrow) std::vector<DWRITE_GLYPH_METRICS_>();
-        if (!gm) return;
-        std::unique_ptr<std::vector<DWRITE_GLYPH_METRICS_>> gm_own(gm);
-        tt::UnwindUndo gm_undo(gm, [](void *p) { delete static_cast<std::vector<DWRITE_GLYPH_METRICS_> *>(p); });
         for (const Line &l : L->lines) {
             if (l.hidden) continue;
             FLOAT base = L->top + l.top + l.baseline;
@@ -2181,18 +2308,32 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 UINT32 g0 = L->cl[s.c0].g0, g1 = L->cl[s.c1 - 1].g1;
                 if (run.inline_obj || g1 <= g0 || (run.sa.shapes & 1)) continue;   /* no visual: Draw gives none either (inferred for Windows) */
                 if (!run.face || !tt_probe_com_slots(run.face.get(), { 8, 10 })) { all = false; continue; }
-                DWRITE_FONT_METRICS_ fm = {}; HRESULT ghr;
-                gm->assign(g1 - g0, {});
+                UINT32 ng = g1 - g0;
+                size_t fm_off = (sizeof(DWRITE_FONT_METRICS_) + 7u) & ~size_t(7u);
+                size_t gm_bytes = 0, gi_bytes = 0, tmp = 0, total = 0;
+                if (!tt::checked_mul((size_t)ng, sizeof(DWRITE_GLYPH_METRICS_), &gm_bytes) ||
+                    !tt::checked_mul((size_t)ng, sizeof(UINT16), &gi_bytes) ||
+                    !tt::checked_add(fm_off, gm_bytes, &tmp) ||
+                    !tt::checked_add(tmp, gi_bytes, &total)) { all = false; continue; }
                 if (!enter()) return;
-                { tt::CallOut app; run.face->GetMetrics(&fm); }
-                { tt::CallOut app; ghr = run.face->GetDesignGlyphMetrics(run.glyphs.data() + g0, g1 - g0, gm->data(), FALSE); }
-                if (ghr) { all = false; continue; }
-                FLOAT sc = run.em / (fm.designUnitsPerEm ? fm.designUnitsPerEm : 2048);
+                auto *gbuf = (uint8_t *)tt_heap_alloc(total, true);
+                if (!gbuf) { all = false; continue; }
+                auto *gfm = (DWRITE_FONT_METRICS_ *)gbuf;
+                auto *ggm = (DWRITE_GLYPH_METRICS_ *)(gbuf + fm_off);
+                auto *ggi = (UINT16 *)(gbuf + fm_off + gm_bytes);
+                memcpy(ggi, run.glyphs.data() + g0, gi_bytes);
+                tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free);
+                HRESULT ghr;
+                { tt::CallOut app; run.face->GetMetrics(gfm); }
+                { tt::CallOut app; ghr = run.face->GetDesignGlyphMetrics(ggi, ng, ggm, FALSE); }
+                gbuf_undo.end();
+                if (ghr) { tt_heap_free(gbuf); all = false; continue; }
+                FLOAT sc = run.em / (gfm->designUnitsPerEm ? gfm->designUnitsPerEm : 2048);
                 for (UINT32 k = s.c0; k < s.c1; k++) {
                     const Cluster &c = L->cl[k];
                     FLOAT x = run.rtl ? c.x + c.width : c.x;
                     for (UINT32 i = c.g0; i < c.g1; i++) {
-                        const DWRITE_GLYPH_METRICS_ &q = (*gm)[i - g0];
+                        const DWRITE_GLYPH_METRICS_ &q = ggm[i - g0];
                         if (run.rtl) x -= run.adv[i];
                         FLOAT w = ((INT32)q.advanceWidth - q.leftSideBearing - q.rightSideBearing) * sc, h = ((INT32)q.advanceHeight - q.topSideBearing - q.bottomSideBearing) * sc;
                         FLOAT left = x + (run.rtl ? -run.off[i].advanceOffset : run.off[i].advanceOffset) + q.leftSideBearing * sc;
@@ -2201,6 +2342,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                         if (!run.rtl) x += run.adv[i];
                     }
                 }
+                tt_heap_free(gbuf);
             }
         }
         L->ink = ink; L->inked = all;
@@ -2587,12 +2729,17 @@ HRESULT dwrite_create_ellipsis_sign(void *format, void **out)
     if (e->face) {
         e->glyph = glyph_of(e->face.get(), 0x2026);
         if (tt_probe_com_iface(e->face.get(), 11, true)) {
-            DWRITE_FONT_METRICS_ fm = {};
-            { tt::CallOut app; e->face->GetMetrics(&fm); }
-            DWRITE_GLYPH_METRICS_ gm = {};
-            { tt::CallOut app; e->face->GetDesignGlyphMetrics(&e->glyph, 1, &gm, FALSE); }
-            FLOAT sc = sz / (fm.designUnitsPerEm ? fm.designUnitsPerEm : 2048);
-            e->advance = gm.advanceWidth * sc; e->ascent = fm.ascent * sc; e->descent = fm.descent * sc;
+            struct EllMetBuf { UINT16 glyph; DWRITE_FONT_METRICS_ fm; DWRITE_GLYPH_METRICS_ gm; };
+            auto *mb = (EllMetBuf *)tt_heap_alloc(sizeof(EllMetBuf), true);
+            if (!mb) { e_undo.end(); e->Release(); return E_OUTOFMEMORY; }
+            mb->glyph = e->glyph;
+            tt::UnwindUndo mb_undo(mb, tt_heap_free);
+            { tt::CallOut app; e->face->GetMetrics(&mb->fm); }
+            { tt::CallOut app; e->face->GetDesignGlyphMetrics(&mb->glyph, 1, &mb->gm, FALSE); }
+            FLOAT sc = sz / (mb->fm.designUnitsPerEm ? mb->fm.designUnitsPerEm : 2048);
+            e->advance = mb->gm.advanceWidth * sc; e->ascent = mb->fm.ascent * sc; e->descent = mb->fm.descent * sc;
+            mb_undo.end();
+            tt_heap_free(mb);
         }
     }
     e_undo.end();

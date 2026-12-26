@@ -98,8 +98,16 @@ IDWriteFont *family_font(IDWriteFontCollection *c, const WCHAR *family, int weig
     IDWriteFontFamily *fam = nullptr; IDWriteFont *font = nullptr;
     if (!c) c = dwrite_system_collection();
     else if (!tt_probe_com_slots(c, { 4, 5 })) return nullptr;
+    size_t flen = family ? std::char_traits<char16_t>::length((const char16_t *)family) : 0;
+    WCHAR *gfam = (WCHAR *)tt_heap_alloc((flen + 1) * sizeof(WCHAR), false);
+    if (!gfam) return nullptr;
+    if (flen) memcpy(gfam, family, flen * sizeof(WCHAR));
+    gfam[flen] = 0;
+    tt::UnwindUndo gfam_undo(gfam, tt_heap_free);
     HRESULT hr;
-    { tt::AppCall app; hr = c->FindFamilyName(family, &i, &exists); }
+    { tt::AppCall app; hr = c->FindFamilyName(gfam, &i, &exists); }
+    gfam_undo.end();
+    tt_heap_free(gfam);
     if (FAILED(hr) || !exists) return nullptr;
     { tt::AppCall app; hr = c->GetFontFamily(i, &fam); }
     if (FAILED(hr) || !fam) return nullptr;
@@ -164,18 +172,22 @@ bool shows(const OpenFont &f, const ClusterText &c, bool whole)
 {
     if (!f.face) return false;
     size_t n = whole ? c.cps.size() : 1;
-    UINT16 sbuf[64];
-    UINT16 *g = sbuf;
-    if (n > 64) {
-        g = (UINT16 *)malloc(n * sizeof(UINT16));
-        if (!g) return false;
-    }
-    tt::UnwindUndo g_undo(g != sbuf ? g : nullptr, free);
+    size_t cp_bytes = 0, g_bytes = 0, total = 0;
+    if (!n || !tt::checked_mul(n, sizeof(UINT32), &cp_bytes) ||
+        !tt::checked_mul(n, sizeof(UINT16), &g_bytes) ||
+        !tt::checked_add(cp_bytes, g_bytes, &total))
+        return false;
+    uint8_t *gbuf = (uint8_t *)tt_heap_alloc(total, true);
+    if (!gbuf) return false;
+    auto *gcps = (UINT32 *)gbuf;
+    auto *gg = (UINT16 *)(gbuf + cp_bytes);
+    memcpy(gcps, c.cps.data(), cp_bytes);
+    tt::UnwindUndo g_undo(gbuf, tt_heap_free);
     HRESULT hr;
-    { tt::AppCall app; hr = f.face->GetGlyphIndices(c.cps.data(), (UINT32)n, g); }
+    { tt::AppCall app; hr = f.face->GetGlyphIndices(gcps, (UINT32)n, gg); }
     g_undo.end();
-    bool ok = !hr && std::find(g, g + n, (UINT16)0) == g + n;
-    if (g != sbuf) free(g);
+    bool ok = !hr && std::find(gg, gg + n, (UINT16)0) == gg + n;
+    tt_heap_free(gbuf);
     return ok;
 }
 
@@ -316,7 +328,18 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
             } else if (first && m.base.face) {
                 UINT16 g = 0;
                 HRESULT ghr = S_OK;
-                if (!wk->c.control && wk->c.ignorable) { tt::AppCall app; ghr = m.base.face->GetGlyphIndices(&wk->c.ignorable, 1, &g); }
+                if (!wk->c.control && wk->c.ignorable) {
+                    struct IgnBuf { UINT32 cp; UINT16 g; };
+                    auto *ib = (IgnBuf *)tt_heap_alloc(sizeof(IgnBuf), true);
+                    if (ib) {
+                        ib->cp = wk->c.ignorable;
+                        tt::UnwindUndo ib_undo(ib, tt_heap_free);
+                        { tt::AppCall app; ghr = m.base.face->GetGlyphIndices(&ib->cp, 1, &ib->g); }
+                        g = ib->g;
+                        ib_undo.end();
+                        tt_heap_free(ib);
+                    } else ghr = E_OUTOFMEMORY;
+                }
                 if (wk->c.control || (wk->c.ignorable && !ghr && g)) run = { Choice::BASE };
             }
             first = false;

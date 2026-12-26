@@ -496,15 +496,16 @@ BOOL WINAPI FontFaceReference::Equals(IDWriteFontFaceReference *other)
         { tt::AppCall app; oc = r1->GetFontAxisValueCount(); }
         bool aeq = (oc == axis_values.size());
         if (aeq && oc) {
-            DWRITE_FONT_AXIS_VALUE_ sbuf[16];
-            DWRITE_FONT_AXIS_VALUE_ *ov = oc <= 16 ? sbuf : (DWRITE_FONT_AXIS_VALUE_ *)malloc((size_t)oc * sizeof(DWRITE_FONT_AXIS_VALUE_));
+            size_t cb = 0;
+            if (!tt::checked_mul((size_t)oc, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb)) return FALSE;
+            auto *ov = (DWRITE_FONT_AXIS_VALUE_ *)tt_heap_alloc(cb, true);
             if (!ov) return FALSE;
-            tt::UnwindUndo ov_undo(ov != sbuf ? ov : nullptr, free);
+            tt::UnwindUndo ov_undo(ov, tt_heap_free);
             HRESULT ahr;
             { tt::AppCall app; ahr = r1->GetFontAxisValues(ov, oc); }
             ov_undo.end();
             aeq = !FAILED(ahr) && axis_values_equal(axis_values, ov, oc);
-            if (ov != sbuf) free(ov);
+            tt_heap_free(ov);
         }
         refs.undo(r1);
         if (!aeq) return FALSE;
@@ -705,18 +706,23 @@ void read_localized_strings(IDWriteLocalizedStrings *ls, std::vector<std::pair<w
         { tt::AppCall app; hr1 = ls->GetLocaleNameLength(i, &llen); hr2 = ls->GetStringLength(i, &slen); }
         if (FAILED(hr1) || FAILED(hr2)) continue;
         if (llen > 65536 || slen > 65536) continue;
-        ws loc, val;
-        if (llen) {
-            std::vector<WCHAR> lb(llen + 1);
-            HRESULT lhr;
-            { tt::AppCall app; lhr = ls->GetLocaleName(i, lb.data(), llen + 1); }
-            if (!FAILED(lhr)) loc.assign((const char16_t *)lb.data(), llen);
+        size_t lcap = (size_t)llen + 1, scap = (size_t)slen + 1;
+        auto *gbuf = (WCHAR *)tt_heap_alloc((lcap + scap) * sizeof(WCHAR), true);
+        if (!gbuf) continue;
+        WCHAR *glb = gbuf;
+        WCHAR *gsb = gbuf + lcap;
+        tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free);
+        HRESULT lhr = S_OK, shr = S_OK;
+        if (llen) { tt::AppCall app; lhr = ls->GetLocaleName(i, glb, (UINT32)lcap); }
+        { tt::AppCall app; shr = ls->GetString(i, gsb, (UINT32)scap); }
+        gbuf_undo.end();
+        if (!FAILED(shr) && slen) {
+            ws loc, val;
+            if (llen && !FAILED(lhr)) loc.assign((const char16_t *)glb, llen);
+            val.assign((const char16_t *)gsb, slen);
+            if (!val.empty()) out.push_back({ std::move(loc), std::move(val) });
         }
-        std::vector<WCHAR> sb(slen + 1);
-        HRESULT shr;
-        { tt::AppCall app; shr = ls->GetString(i, sb.data(), slen + 1); }
-        if (!FAILED(shr)) val.assign((const char16_t *)sb.data(), slen);
-        if (!val.empty()) out.push_back({ std::move(loc), std::move(val) });
+        tt_heap_free(gbuf);
     }
 }
 

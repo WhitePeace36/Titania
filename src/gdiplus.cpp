@@ -10,6 +10,7 @@
  */
 #include "gdiplus.h"
 #include "util/call_refs.h"
+#include "util/com_box.h"
 #include "util/dib.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -166,11 +167,19 @@ GpBitmap::~GpBitmap()
     free(lock_tmp);
     if (pbgra_buf) pbgra_buf->release();
     if (dec) dec->Release();
-    if (src_stream) { IStream_ *ss = src_stream; src_stream = nullptr; tt::AppCall app; ss->Release(); }
-    if (enc) enc->Release();
-    if (enc_stream) { IStream_ *es = enc_stream; enc_stream = nullptr; tt::AppCall app; es->Release(); }
+    IStream_ *ss = src_stream; src_stream = nullptr;
+    IWICBitmapEncoder_ *e = enc; enc = nullptr;
+    IStream_ *es = enc_stream; enc_stream = nullptr;
     gp_meta_free(meta);
+    meta = nullptr;
     pthread_mutex_destroy(&pbgra_mu);
+    tt::UnwindUndo es_undo(es, [](void *p) { if (p) tt::com_release_safe((IStream_ *)p); });
+    tt::UnwindUndo e_undo(e, [](void *p) { if (p) static_cast<IWICBitmapEncoder_ *>(p)->Release(); });
+    if (ss) tt::com_release_safe(ss);
+    e_undo.end();
+    if (e) e->Release();
+    es_undo.end();
+    if (es) tt::com_release_safe(es);
 }
 
 /* ================================================================== pixel access */
@@ -1351,10 +1360,48 @@ ULONG find_save_flag(const EncoderParameters_ *params)
     }
     return 0;
 }
+struct GpImgBusyPin {
+    GpBitmap *b = nullptr;
+    tt::UnwindUndo undo;
+    static void unpin(void *p)
+    {
+        auto *bmp = static_cast<GpBitmap *>(p);
+        if (!bmp) return;
+        tt::ScopedLock l(g_live_img_mu);
+        __atomic_sub_fetch(&bmp->busy, 1, __ATOMIC_ACQ_REL);
+    }
+    static GpBitmap *acquire(GpBitmap *img)
+    {
+        if (!img) return nullptr;
+        tt::ScopedLock l(g_live_img_mu);
+        if (!g_live_imgs || g_live_imgs->find(img) == g_live_imgs->end()) return nullptr;
+        __atomic_add_fetch(&img->busy, 1, __ATOMIC_ACQ_REL);
+        return img;
+    }
+    __attribute__((always_inline)) explicit GpImgBusyPin(GpBitmap *img)
+        : b(acquire(img)), undo(b, unpin) {}
+    __attribute__((always_inline)) ~GpImgBusyPin()
+    {
+        if (b) { undo.end(); unpin(b); }
+    }
+    explicit operator bool() const { return b != nullptr; }
+    GpImgBusyPin(const GpImgBusyPin &) = delete;
+    GpImgBusyPin &operator=(const GpImgBusyPin &) = delete;
+};
+
 void close_enc(GpBitmap *b)
 {
-    if (b->enc) { b->enc->Release(); b->enc = nullptr; }
-    if (b->enc_stream) { IStream_ *es = b->enc_stream; b->enc_stream = nullptr; tt::AppCall app; es->Release(); }
+    IWICBitmapEncoder_ *e = nullptr;
+    IStream_ *es = nullptr;
+    {
+        tt::ScopedLock l(g_live_img_mu);
+        e = b->enc; b->enc = nullptr;
+        es = b->enc_stream; b->enc_stream = nullptr;
+    }
+    tt::UnwindUndo es_undo(es, [](void *p) { if (p) tt::com_release_safe((IStream_ *)p); });
+    if (e) e->Release();
+    es_undo.end();
+    if (es) tt::com_release_safe(es);
 }
 HRESULT encode_one_frame(GpBitmap *b, IWICBitmapEncoder_ *e, const GUID &container, const EncoderParameters_ *params)
 {
@@ -1467,8 +1514,12 @@ GpStatus encode(GpBitmap *b, IStream_ *s, const GUID *clsid, const EncoderParame
     bool multi = find_save_flag(params) == EncValMultiFrame &&
                  (*codec->container == GUID_ContainerFormatTiff || *codec->container == GUID_ContainerFormatGif);
     if (SUCCEEDED(hr) && multi) {
-        { tt::AppCall app; s->AddRef(); }
+        if (!tt::com_addref_safe(s)) return InvalidParameter;
+        refs.hold(s, [](void *p) { tt::com_release_safe((IStream_ *)p); });
+        close_enc(b);
+        refs.give(s);
         refs.give(e);
+        tt::ScopedLock l(g_live_img_mu);
         b->enc = e; b->enc_stream = s; b->enc_container = *codec->container;
         return Ok;
     }
@@ -1476,30 +1527,64 @@ GpStatus encode(GpBitmap *b, IStream_ *s, const GUID *clsid, const EncoderParame
     return gp_status(hr);
 }
 }
-GpStatus gp_encode(GpBitmap *b, IStream_ *s, const GUID *clsid, const void *params) { return encode(b, s, clsid, (const EncoderParameters_ *)params); }
+GpStatus gp_encode(GpBitmap *b, IStream_ *s, const GUID *clsid, const void *params)
+{
+    if (!gp_obj_valid(b, GP_KIND_IMAGE)) return InvalidParameter;
+    GpImgBusyPin pin(b);
+    if (!pin) return InvalidParameter;
+    return encode(b, s, clsid, (const EncoderParameters_ *)params);
+}
 GpStatus gp_save_add(GpBitmap *b, GpBitmap *add, const void *params)
 {
     if (!gp_obj_valid(b, GP_KIND_IMAGE) || !gp_obj_valid(add, GP_KIND_IMAGE) || !params) return InvalidParameter;
-    if (!b->enc) return Win32Error;
+    GpImgBusyPin pin_b(b);
+    if (!pin_b) return InvalidParameter;
+    GpImgBusyPin pin_add(add != b ? add : nullptr);
+    if (add != b && !pin_add) return InvalidParameter;
     const EncoderParameters_ *ep = (const EncoderParameters_ *)params;
     ULONG sf = find_save_flag(ep);
     if (sf == EncValFlush) {
-        HRESULT hr = b->enc->Commit();
-        close_enc(b);
+        IWICBitmapEncoder_ *e = nullptr;
+        IStream_ *es = nullptr;
+        {
+            tt::ScopedLock l(g_live_img_mu);
+            e = b->enc; b->enc = nullptr;
+            es = b->enc_stream; b->enc_stream = nullptr;
+        }
+        if (!e) { if (es) tt::com_release_safe(es); return Win32Error; }
+        tt::CallRefs refs;
+        if (es) refs.hold(es, [](void *p) { tt::com_release_safe((IStream_ *)p); });
+        refs.hold(e);
+        HRESULT hr = e->Commit();
         return gp_status(hr);
     }
-    if (sf == EncValFrameDimPage || sf == EncValFrameDimTime || sf == EncValFrameDimRes)
-        return gp_status(encode_one_frame(add, b->enc, b->enc_container, ep));
+    if (sf == EncValFrameDimPage || sf == EncValFrameDimTime || sf == EncValFrameDimRes) {
+        IWICBitmapEncoder_ *e = nullptr;
+        GUID cont{};
+        {
+            tt::ScopedLock l(g_live_img_mu);
+            e = b->enc;
+            if (e) { e->AddRef(); cont = b->enc_container; }
+        }
+        if (!e) return Win32Error;
+        tt::CallRefs refs;
+        refs.hold(e);
+        return gp_status(encode_one_frame(add, e, cont, ep));
+    }
     return Win32Error;
 }
 static WINAPI GpStatus tt_GdipSaveImageToStream(GpImage *img, IStream_ *s, const GUID *clsid, const EncoderParameters_ *params)
 {
     if (!gp_obj_valid(img, GP_KIND_IMAGE) || !s || !clsid) return InvalidParameter;
+    GpImgBusyPin pin((GpBitmap *)img);
+    if (!pin) return InvalidParameter;
     return encode((GpBitmap *)img, s, clsid, params);
 }
 static WINAPI GpStatus tt_GdipSaveImageToFile(GpImage *img, const WCHAR *name, const GUID *clsid, const EncoderParameters_ *params)
 {
     if (!gp_obj_valid(img, GP_KIND_IMAGE) || !name || !clsid || !tt_mem_readable(clsid, sizeof(*clsid))) return InvalidParameter;
+    GpImgBusyPin pin((GpBitmap *)img);
+    if (!pin) return InvalidParameter;
     close_enc((GpBitmap *)img);
     /* the file first, as Windows: a path that cannot be created is Win32Error whatever the encoder (oracle
      * p14.gfx.gdip.save_bogus_encoder); an unknown encoder is then UnknownImageFormat from encode() */
@@ -1509,8 +1594,10 @@ static WINAPI GpStatus tt_GdipSaveImageToFile(GpImage *img, const WCHAR *name, c
     HRESULT hr = f->CreateStream(&s);
     if (SUCCEEDED(hr)) hr = s->InitializeFromFilename(name, 0x40000000 /* GENERIC_WRITE */);
     if (FAILED(hr)) { if (s) s->Release(); return gp_status(hr) == AccessDenied ? AccessDenied : Win32Error; }
+    tt::CallRefs refs;
+    refs.hold(s);
     GpStatus st = encode((GpBitmap *)img, s, clsid, params);
-    s->Release();
+    refs.undo(s);
     if (st != Ok) ((BOOL (WINAPI *)(const WCHAR *))gp_api("kernel32", "DeleteFileW"))(name);   /* no half-written file */
     return st;
 }

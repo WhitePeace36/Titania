@@ -877,7 +877,18 @@ std::shared_ptr<FaceData> open_custom_stream_face(IDWriteFontFileLoader *ldr, co
     }
     IDWriteFontFileStream *s = NULL;
     HRESULT hr;   /* (the program's loader and stream, reached from a text layout under its lock too: a tt::CallOut for each call) */
-    { tt::CallOut app; hr = ldr->CreateStreamFromKey(key, key_size, &s); }
+    {
+        void *gkey = nullptr;
+        if (key && key_size) {
+            gkey = tt_heap_alloc(key_size, false);
+            if (!gkey) { if (out_hr) *out_hr = E_OUTOFMEMORY; return nullptr; }
+            memcpy(gkey, key, key_size);
+        }
+        tt::UnwindUndo gkey_undo(gkey, [](void *kp) { if (kp) tt_heap_free(kp); });
+        { tt::CallOut app; hr = ldr->CreateStreamFromKey(gkey, key_size, &s); }
+        gkey_undo.end();
+        if (gkey) tt_heap_free(gkey);
+    }
     if (FAILED(hr) || !s) {
         if (s) dwrite_release_safe(s);
         if (out_hr) *out_hr = FAILED(hr) ? hr : DWRITE_E_FILENOTFOUND;
@@ -1776,9 +1787,17 @@ HRESULT WINAPI FontFace::GetGlyphRunOutline(FLOAT em, const UINT16 *glyphs, cons
         (adv && !tt_probe_read_array(adv, n, sizeof(FLOAT))) ||
         (offs && !tt_probe_read_array(offs, n, sizeof(DWRITE_GLYPH_OFFSET_))))
         return E_INVALIDARG;
+    SelfPin<FontFace> self_pin(this);
     DWRITE_FONT_METRICS_ fm; GetMetrics(&fm);
     { tt::CallOut app; sink->SetFillMode(1 /* D2D1_FILL_MODE_WINDING */); }
-    std::vector<OutlineOp> ops;
+    auto *ops_ptr = new (std::nothrow) std::vector<OutlineOp>();
+    if (!ops_ptr) return E_OUTOFMEMORY;
+    std::unique_ptr<std::vector<OutlineOp>> ops_own(ops_ptr);
+    tt::UnwindUndo ops_undo(ops_ptr, [](void *p) { delete static_cast<std::vector<OutlineOp> *>(p); });
+    BEZIER *gb = (BEZIER *)tt_heap_alloc(sizeof(BEZIER), false);
+    if (!gb) return E_OUTOFMEMORY;
+    tt::UnwindUndo gb_undo(gb, tt_heap_free);
+    std::vector<OutlineOp> &ops = *ops_ptr;
     FLOAT pen = 0;
     constexpr UINT32 CHUNK = 256;
     UINT16 gin[CHUNK];
@@ -1788,8 +1807,10 @@ HRESULT WINAPI FontFace::GetGlyphRunOutline(FLOAT em, const UINT16 *glyphs, cons
         k = std::min(CHUNK, n - off);
         if (!tt_peek_copy(gin, glyphs + off, (size_t)k * sizeof(UINT16)) ||
             (adv && !tt_peek_copy(ain, adv + off, (size_t)k * sizeof(FLOAT))) ||
-            (offs && !tt_peek_copy(oin, offs + off, (size_t)k * sizeof(DWRITE_GLYPH_OFFSET_))))
+            (offs && !tt_peek_copy(oin, offs + off, (size_t)k * sizeof(DWRITE_GLYPH_OFFSET_)))) {
+            gb_undo.end(); tt_heap_free(gb);
             return E_INVALIDARG;
+        }
         {
             tt::ScopedLock l(data->lock);
             FT_Face f = data->face;
@@ -1816,12 +1837,14 @@ HRESULT WINAPI FontFace::GetGlyphRunOutline(FLOAT em, const UINT16 *glyphs, cons
             switch (op.kind) {
             case OutlineOp::BEGIN: sink->BeginFigure(op.p1, 0 /* FILLED */); break;
             case OutlineOp::END: sink->EndFigure(1 /* CLOSED */); break;
-            case OutlineOp::LINE: sink->AddLines(&op.p1, 1); break;
-            case OutlineOp::BEZIER_OP: { BEZIER b = { op.p1, op.p2, op.p3 }; sink->AddBeziers(&b, 1); break; }
+            case OutlineOp::LINE: gb->p1 = op.p1; sink->AddLines(&gb->p1, 1); break;
+            case OutlineOp::BEZIER_OP: gb->p1 = op.p1; gb->p2 = op.p2; gb->p3 = op.p3; sink->AddBeziers(gb, 1); break;
             }
         }
         ops.clear();
     }
+    gb_undo.end();
+    tt_heap_free(gb);
     return S_OK;
 }
 
@@ -3812,33 +3835,55 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         if (run->glyphOffsets && (!tt::checked_mul((size_t)n, sizeof(DWRITE_GLYPH_OFFSET_), &ocb) || !tt_mem_readable(run->glyphOffsets, ocb)))
             return E_INVALIDARG;
         const FLOAT *adv = run->glyphAdvances;
-        std::vector<FLOAT> computed;
+        std::unique_ptr<std::vector<FLOAT>> computed_own;
+        tt::UnwindUndo computed_undo((void *)nullptr, [](void *p) { delete static_cast<std::vector<FLOAT> *>(p); });
         if (!adv) {
-            HRESULT hr = dwrite_run_advances(run, measuring, 1.0f, t, computed);
+            auto *cp = new (std::nothrow) std::vector<FLOAT>();
+            if (!cp) return E_OUTOFMEMORY;
+            computed_own.reset(cp);
+            computed_undo.held(cp);
+            HRESULT hr = dwrite_run_advances(run, measuring, 1.0f, t, *cp);
             if (FAILED(hr)) return hr;
-            adv = computed.data();
+            adv = cp->data();
         }
         bool rtl = (run->bidiLevel & 1) != 0;
         bool side = run->isSideways != 0;
         if ((rtl || side) && run->fontFace && !tt_probe_com_slots(run->fontFace, { 8, 10 })) return E_INVALIDARG;
         DWRITE_FONT_METRICS_ fm = {};
-        if ((rtl || side) && run->fontFace) { tt::CallOut app; run->fontFace->GetMetrics(&fm); }
+        if ((rtl || side) && run->fontFace) {
+            auto *gfm = (DWRITE_FONT_METRICS_ *)tt_heap_alloc(sizeof(DWRITE_FONT_METRICS_), true);
+            if (!gfm) return E_OUTOFMEMORY;
+            tt::UnwindUndo gfm_undo(gfm, tt_heap_free);
+            { tt::CallOut app; run->fontFace->GetMetrics(gfm); }
+            fm = *gfm;
+            gfm_undo.end();
+            tt_heap_free(gfm);
+        }
         POINT2F base = origin;
         if (rtl && !side && run->fontFace && fm.designUnitsPerEm) {
-            DWRITE_GLYPH_METRICS_ gm0 = {};
-            UINT16 g0 = 0;
-            tt_read_once(g0, run->glyphIndices);
+            struct G0Buf { UINT16 g0; DWRITE_GLYPH_METRICS_ gm0; };
+            auto *gb = (G0Buf *)tt_heap_alloc(sizeof(G0Buf), true);
+            if (!gb) return E_OUTOFMEMORY;
+            tt::UnwindUndo gb_undo(gb, tt_heap_free);
+            tt_read_once(gb->g0, run->glyphIndices);
             HRESULT mhr;
-            { tt::CallOut app; mhr = run->fontFace->GetDesignGlyphMetrics(&g0, 1, &gm0, FALSE); }
-            if (!FAILED(mhr)) base.x -= run->fontEmSize * (FLOAT)gm0.advanceWidth / fm.designUnitsPerEm;
+            { tt::CallOut app; mhr = run->fontFace->GetDesignGlyphMetrics(&gb->g0, 1, &gb->gm0, FALSE); }
+            if (!FAILED(mhr)) base.x -= run->fontEmSize * (FLOAT)gb->gm0.advanceWidth / fm.designUnitsPerEm;
+            gb_undo.end();
+            tt_heap_free(gb);
         }
         const DWRITE_GLYPH_OFFSET_ *offs = run->glyphOffsets;
         constexpr UINT32 CHUNK = 256;
-        DWRITE_GLYPH_METRICS_ gm[CHUNK];
+        DWRITE_GLYPH_METRICS_ *gm = nullptr;
+        if (side && run->fontFace) {
+            gm = (DWRITE_GLYPH_METRICS_ *)tt_heap_alloc((size_t)CHUNK * sizeof(DWRITE_GLYPH_METRICS_), true);
+            if (!gm) return E_OUTOFMEMORY;
+        }
+        tt::UnwindUndo gm_undo(gm, [](void *p) { if (p) tt_heap_free(p); });
         for (UINT32 off = 0; off < n; off += CHUNK) {
             UINT32 k = std::min(CHUNK, n - off);
             bool have_gm = false;
-            if (side && run->fontFace) {
+            if (gm) {
                 HRESULT mhr;
                 { tt::CallOut app; mhr = run->fontFace->GetDesignGlyphMetrics(run->glyphIndices + off, k, gm, TRUE); }
                 have_gm = !FAILED(mhr);
@@ -3859,6 +3904,8 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
                 base.x += rtl ? -adv[i] : adv[i];
             }
         }
+        gm_undo.end();
+        if (gm) tt_heap_free(gm);
         return S_OK;
     }
     HRESULT WINAPI ComputeGlyphOrigins(const DWRITE_GLYPH_RUN_ *run, POINT2F origin, POINT2F *origins) override
@@ -4033,7 +4080,15 @@ HRESULT WINAPI GdiInterop::CreateFontFromLOGFONT(const LOGFONTW_ *lf, IDWriteFon
     }
     UINT32 idx = 0; BOOL exists = FALSE;
     HRESULT hr;
-    { tt::CallOut app; hr = c->FindFamilyName(face, &idx, &exists); }
+    {
+        WCHAR *gface = (WCHAR *)tt_heap_alloc(sizeof(face), false);
+        if (!gface) return E_OUTOFMEMORY;
+        memcpy(gface, face, sizeof(face));
+        tt::UnwindUndo gf_undo(gface, tt_heap_free);
+        { tt::CallOut app; hr = c->FindFamilyName(gface, &idx, &exists); }
+        gf_undo.end();
+        tt_heap_free(gface);
+    }
     if (FAILED(hr)) return hr;
     if (!exists) return DWRITE_E_NOFONT;
     IDWriteFontFamily *f = NULL;
@@ -4178,18 +4233,24 @@ bool dwrite_face_identity(IDWriteFontFace *face, std::string *unix_path, tt::Com
     HRESULT hr;
     { tt::CallOut app; hr = face->GetFiles(&n, NULL); }
     if (FAILED(hr) || n == 0 || n > 256) return false;
-    std::vector<IDWriteFontFile *> files(n, NULL);
+    auto **gfiles = (IDWriteFontFile **)tt_heap_alloc((size_t)n * sizeof(IDWriteFontFile *), true);
+    if (!gfiles) return false;
+    tt::UnwindUndo gfiles_undo(gfiles, tt_heap_free);
     UINT32 got = n;
-    { tt::CallOut app; hr = face->GetFiles(&got, files.data()); }
+    { tt::CallOut app; hr = face->GetFiles(&got, gfiles); }
     tt::CallRefs held;
-    for (IDWriteFontFile *p : files) if (p) held.hold(p, [](void *q) { dwrite_release_safe((IDWriteFontFile *)q); });
-    if (FAILED(hr) || got == 0 || !files[0]) return false;
-    if (unix_path) *unix_path = dwrite_font_file_unix_path(files[0]);
+    for (UINT32 i = 0; i < n; i++)
+        if (gfiles[i]) held.hold(gfiles[i], [](void *q) { dwrite_release_safe((IDWriteFontFile *)q); });
+    IDWriteFontFile *first = (!FAILED(hr) && got > 0) ? gfiles[0] : NULL;
+    gfiles_undo.end();
+    tt_heap_free(gfiles);
+    if (!first) return false;
+    if (unix_path) *unix_path = dwrite_font_file_unix_path(first);
     if (index) { tt::CallOut app; *index = face->GetIndex(); }
     if (sims) { tt::CallOut app; *sims = face->GetSimulations(); }
-    if (file && tt_probe_com_slots(files[0], { 2 }, false)) {
-        held.give(files[0]);
-        *file = tt::ComPtr<IDWriteFontFile>(files[0]);   /* adopts files[0] ref */
+    if (file && tt_probe_com_slots(first, { 2 }, false)) {
+        held.give(first);
+        *file = tt::ComPtr<IDWriteFontFile>(first);   /* adopts first ref */
     }
     return true;
 }
@@ -4329,8 +4390,15 @@ struct InMemoryFontFileLoader final : tt::Com<InMemoryFontFileLoader, IDWriteInM
             id = (uint32_t)entries.size();
             entries.push_back(std::move(buf));
         }
-        tt::CallOut app;
-        return factory->CreateCustomFontFileReference(&id, sizeof id, this, fontfile);
+        auto *gid = (uint32_t *)tt_heap_alloc(sizeof(uint32_t), false);
+        if (!gid) return E_OUTOFMEMORY;
+        *gid = id;
+        tt::UnwindUndo gid_undo(gid, tt_heap_free);
+        HRESULT hr;
+        { tt::CallOut app; hr = factory->CreateCustomFontFileReference(gid, sizeof(*gid), this, fontfile); }
+        gid_undo.end();
+        tt_heap_free(gid);
+        return hr;
     }
     UINT32 WINAPI GetFileCount() override
     {
@@ -4448,15 +4516,15 @@ struct RemoteFontFileLoader final : tt::Com<RemoteFontFileLoader, IDWriteRemoteF
                 full = std::move(f);
             }
             key_bytes = (UINT32)((full.size() + 1) * 2);
-            key_buf = (WCHAR *)malloc(key_bytes);
+            key_buf = (WCHAR *)tt_heap_alloc(key_bytes, false);
             if (!key_buf) return E_OUTOFMEMORY;
             memcpy(key_buf, full.c_str(), key_bytes);
         }
-        tt::UnwindUndo key_undo(key_buf, free);
+        tt::UnwindUndo key_undo(key_buf, tt_heap_free);
         HRESULT hr;
         { tt::CallOut app; hr = factory->CreateCustomFontFileReference(key_buf, key_bytes, this, fontfile); }
         key_undo.end();
-        free(key_buf);
+        tt_heap_free(key_buf);
         return hr;
     }
 };
