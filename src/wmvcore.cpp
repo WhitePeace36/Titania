@@ -131,6 +131,16 @@ struct IWMStreamConfig_ : tt::IUnknown {
     virtual HRESULT WINAPI GetBufferWindow(DWORD *ms) = 0;
     virtual HRESULT WINAPI SetBufferWindow(DWORD ms) = 0;
 };
+struct GuardedZeroBuf {
+    BYTE *p = nullptr;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit GuardedZeroBuf(size_t n)
+        : p(n ? (BYTE *)calloc(1, n) : nullptr), undo(p, free) {}
+    __attribute__((always_inline)) ~GuardedZeroBuf() { undo.end(); free(p); }
+    GuardedZeroBuf(const GuardedZeroBuf &) = delete;
+    GuardedZeroBuf &operator=(const GuardedZeroBuf &) = delete;
+};
+
 struct IWMStreamList_ : tt::IUnknown {
     virtual HRESULT WINAPI GetStreams(WORD *streams, WORD *count) = 0;
     virtual HRESULT WINAPI AddStream(WORD num) = 0;
@@ -2750,10 +2760,13 @@ struct ReaderCommon {
         { tt::AppCall app; hr = props->GetMediaType(nullptr, &size); }
         if (hr < 0) return hr;
         if (size < sizeof(WM_MEDIA_TYPE_) || size > (1u << 20)) return E_INVALIDARG;
-        std::vector<uint64_t> buf((size + 7) / 8, 0);
-        { tt::AppCall app; hr = props->GetMediaType((WM_MEDIA_TYPE_ *)buf.data(), &size); }
+        GuardedZeroBuf buf(size);
+        if (!buf.p) return E_OUTOFMEMORY;
+        DWORD size2 = size;
+        { tt::AppCall app; hr = props->GetMediaType((WM_MEDIA_TYPE_ *)buf.p, &size2); }
         if (hr < 0) return hr;
-        const WM_MEDIA_TYPE_ *m = (const WM_MEDIA_TYPE_ *)buf.data();
+        if (size2 < sizeof(WM_MEDIA_TYPE_) || size2 > size) return E_INVALIDARG;
+        const WM_MEDIA_TYPE_ *m = (const WM_MEDIA_TYPE_ *)buf.p;
         if (m->cbFormat > (1u << 20) || (m->cbFormat && (!m->pbFormat || !tt_mem_readable(m->pbFormat, m->cbFormat))))
             return E_INVALIDARG;
         MediaType t;
@@ -3217,11 +3230,14 @@ public:
         DWORD sz = 0;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = props->GetMediaType(nullptr, &sz); }
-        if (hr < 0 || sz < sizeof(WM_MEDIA_TYPE_) || sz > (16u << 20)) return E_INVALIDARG;
-        std::vector<BYTE> buf(sz);
-        { tt::AppCall app; hr = props->GetMediaType((WM_MEDIA_TYPE_ *)buf.data(), &sz); }
+        if (hr < 0 || sz < sizeof(WM_MEDIA_TYPE_) || sz > (1u << 20)) return E_INVALIDARG;
+        GuardedZeroBuf buf(sz);
+        if (!buf.p) return E_OUTOFMEMORY;
+        DWORD sz2 = sz;
+        { tt::AppCall app; hr = props->GetMediaType((WM_MEDIA_TYPE_ *)buf.p, &sz2); }
         if (hr < 0) return hr;
-        const WM_MEDIA_TYPE_ *mt = (const WM_MEDIA_TYPE_ *)buf.data();
+        if (sz2 < sizeof(WM_MEDIA_TYPE_) || sz2 > sz) return E_INVALIDARG;
+        const WM_MEDIA_TYPE_ *mt = (const WM_MEDIA_TYPE_ *)buf.p;
         tt::ScopedLock l(c_->lock);
         if (!c_->is_open()) return NS_E_INVALID_REQUEST;
         WmStream *s = c_->by_output(o);
@@ -5246,9 +5262,13 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
                 DWORD sz = 0;
                 { tt::AppCall app; hr = mp->GetMediaType(nullptr, &sz); }
                 if (hr >= 0 && sz >= sizeof(WM_MEDIA_TYPE_) && sz <= 1048576u) {
-                    std::vector<BYTE> raw(sz, 0);
-                    { tt::AppCall app; hr = mp->GetMediaType((WM_MEDIA_TYPE_ *)raw.data(), &sz); }
-                    if (hr >= 0) safe_copy_media_type(*(const WM_MEDIA_TYPE_ *)raw.data(), out);
+                    GuardedZeroBuf raw(sz);
+                    if (raw.p) {
+                        DWORD sz2 = sz;
+                        { tt::AppCall app; hr = mp->GetMediaType((WM_MEDIA_TYPE_ *)raw.p, &sz2); }
+                        if (hr >= 0 && sz2 >= sizeof(WM_MEDIA_TYPE_) && sz2 <= sz)
+                            safe_copy_media_type(*(const WM_MEDIA_TYPE_ *)raw.p, out);
+                    }
                 }
             }
             mp_guard.end();
@@ -5628,11 +5648,14 @@ public:
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = props->GetMediaType(nullptr, &sz); }
         if (hr < 0 || sz < sizeof(WM_MEDIA_TYPE_) || sz > 1048576u) return E_INVALIDARG;
-        std::vector<BYTE> raw(sz, 0);
-        { tt::AppCall app; hr = props->GetMediaType((WM_MEDIA_TYPE_ *)raw.data(), &sz); }
+        GuardedZeroBuf raw(sz);
+        if (!raw.p) return E_OUTOFMEMORY;
+        DWORD sz2 = sz;
+        { tt::AppCall app; hr = props->GetMediaType((WM_MEDIA_TYPE_ *)raw.p, &sz2); }
         if (hr < 0) return hr;
+        if (sz2 < sizeof(WM_MEDIA_TYPE_) || sz2 > sz) return E_INVALIDARG;
         MediaType mt;
-        if (!safe_copy_media_type(*(const WM_MEDIA_TYPE_ *)raw.data(), mt)) return E_INVALIDARG;
+        if (!safe_copy_media_type(*(const WM_MEDIA_TYPE_ *)raw.p, mt)) return E_INVALIDARG;
         tt::ScopedLock l(core_.lock);
         if (input_types_.size() <= idx) input_types_.resize(idx + 1);
         input_types_[idx] = std::move(mt);

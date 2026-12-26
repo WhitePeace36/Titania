@@ -399,7 +399,10 @@ static WINAPI HRESULT tt_GetProcessReference(IUnknown **out)
 static WINAPI BOOL tt_SHQueueUserWorkItem(DWORD (WINAPI *proc)(void *), void *ctx, LONG prio, DWORD_PTR tag, DWORD_PTR *id, const char *module, DWORD flags)
 {
     (void)prio; (void)tag; (void)module;
-    if (id) *id = 0;
+    if (id) {
+        if (!tt_mem_writable(id, sizeof(*id))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        *id = 0;
+    }
     /* TPS_EXECUTEIO 0x20 -> WT_EXECUTEINIOTHREAD 0x1, TPS_LONGEXECTIME 0x8 -> WT_EXECUTELONGFUNCTION 0x10 */
     ULONG wt = (flags & 0x20 ? 0x1u : 0) | (flags & 0x8 ? 0x10u : 0);
     return K32(QueueUserWorkItem, BOOL, DWORD (WINAPI *)(void *), void *, ULONG)(proc, ctx, wt);
@@ -438,46 +441,50 @@ static HRESULT accept_languages(wstr &out, bool &from_reg)
     out = v;
     return S_OK;
 }
-template <class C> static HRESULT put_accept_languages(const std::basic_string<C> &l, bool from_reg, C *buf, DWORD *len)
+template <class C> static HRESULT put_accept_languages(const std::basic_string<C> &l, bool from_reg, C *buf, DWORD cap, DWORD *len)
 {
     if (!buf) { *len = (DWORD)l.size() + 1; return S_OK; }
-    if (l.size() >= *len) {
-        put(buf, l.c_str(), l.size(), *len);
+    size_t write_chars = std::min<size_t>(l.size() + 1, (size_t)cap);
+    if (!tt_mem_writable(buf, write_chars * sizeof(C))) return E_INVALIDARG;
+    if (l.size() >= cap) {
+        put(buf, l.c_str(), l.size(), cap);
         if (from_reg) return (HRESULT)0x800700EA;   /* HRESULT_FROM_WIN32(ERROR_MORE_DATA) */
         *len = 0;
         return (HRESULT)0x8007010A;                 /* HRESULT_FROM_WIN32(ERROR_CANNOT_COPY) */
     }
-    put(buf, l.c_str(), l.size(), *len);
+    put(buf, l.c_str(), l.size(), cap);
     *len = (DWORD)l.size();
     return S_OK;
 }
 static WINAPI HRESULT tt_GetAcceptLanguagesW(WCHAR *buf, DWORD *len)
 {
-    if (!len) return E_INVALIDARG;
-    if (buf && *len > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
+    if (!len || !tt_mem_writable(len, sizeof(*len))) return E_INVALIDARG;
+    DWORD cap = *len;
+    if (buf && cap > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     wstr l; bool reg;
     if (accept_languages(l, reg)) return E_FAIL;
-    if (buf && !*len) {
+    if (buf && !cap) {
         if (reg) return E_INVALIDARG;
         tt_set_last_error(0x10A);
         return (HRESULT)0x8007010A;
     }
-    HRESULT hr = put_accept_languages(l, reg, buf, len);
+    HRESULT hr = put_accept_languages(l, reg, buf, cap, len);
     if (hr == (HRESULT)0x8007010A) tt_set_last_error(0x10A);
     return hr;
 }
 static WINAPI HRESULT tt_GetAcceptLanguagesA(char *buf, DWORD *len)
 {
-    if (!len) return E_INVALIDARG;
-    if (buf && *len > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
+    if (!len || !tt_mem_writable(len, sizeof(*len))) return E_INVALIDARG;
+    DWORD cap = *len;
+    if (buf && cap > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     wstr l; bool reg;
     if (accept_languages(l, reg)) return E_FAIL;
-    if (buf && !*len) {
+    if (buf && !cap) {
         if (reg) return E_INVALIDARG;
         tt_set_last_error(0x10A);
         return (HRESULT)0x8007010A;
     }
-    HRESULT hr = put_accept_languages(to_a(l.c_str()), reg, buf, len);
+    HRESULT hr = put_accept_languages(to_a(l.c_str()), reg, buf, cap, len);
     if (hr == (HRESULT)0x8007010A) tt_set_last_error(0x10A);
     return hr;
 }

@@ -1534,13 +1534,14 @@ static WINAPI MMRESULT tt_acmDriverID(HANDLE hao, HANDLE *phadid, DWORD flags)
     void *d = drv_id(hao);
     if (!d) d = drv_open(hao);
     if (!d) d = func_drv(hao);
-    if (!d && stream_valid(hao)) {
+    if (!d) {
         tt::ScopedLock l(lock);
         Stream *st = (Stream *)hao;
-        d = drv_for(st->kind, st->src.tag, st->dst.tag);
+        if (streams.count(st) && !st->closing)
+            d = drv_for(st->kind, st->src.tag, st->dst.tag);
     }
     if (!d) return MMSYSERR_INVALHANDLE;
-    if (!phadid) return MMSYSERR_INVALPARAM;
+    if (!phadid || !tt_mem_writable(phadid, sizeof(*phadid))) return MMSYSERR_INVALPARAM;
     if (flags) return MMSYSERR_INVALFLAG;
     *phadid = (HANDLE)d;
     return MMSYSERR_NOERROR;

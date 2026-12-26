@@ -12,6 +12,7 @@
 #include "util/completing.h"
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include <algorithm>
@@ -3501,12 +3502,30 @@ static WINAPI LONG tt_JetGetTableColumnInfoA(ULONG_PTR sesid, ULONG_PTR tableid,
     return tt_JetGetTableColumnInfoW(sesid, tableid, c.get(), pvResult, cbMax, InfoLevel);
 }
 
+static bool read_jet_wstr(const WCHAR *w, std::string &out, size_t max_chars = 1024)
+{
+    size_t n = 0;
+    if (!w || !tt_safe_cwcsnlen(w, max_chars, &n) || n >= max_chars) return false;
+    if (n == 0) { out.clear(); return true; }
+    WCHAR stack_buf[256];
+    std::vector<WCHAR> heap_buf;
+    WCHAR *p = stack_buf;
+    if (n + 1 > 256) {
+        heap_buf.resize(n + 1);
+        p = heap_buf.data();
+    }
+    if (!tt_peek_copy(p, w, n * sizeof(WCHAR))) return false;
+    p[n] = 0;
+    out = wstr_to_utf8(p);
+    return true;
+}
+
 static WINAPI LONG tt_JetRenameTableW(ULONG_PTR sesid, ULONG dbid, const WCHAR *szName, const WCHAR *szNameNew)
 {
-    if (!szName || !szNameNew || !tt_mem_readable(szName, sizeof(WCHAR)) || !tt_mem_readable(szNameNew, sizeof(WCHAR)))
+    std::string old_name_s, new_name;
+    if (!read_jet_wstr(szName, old_name_s) || !read_jet_wstr(szNameNew, new_name))
         return JET_errInvalidParameter;
-    std::string old_k = to_lower_ascii(wstr_to_utf8(szName));
-    std::string new_name = wstr_to_utf8(szNameNew);
+    std::string old_k = to_lower_ascii(old_name_s);
     std::string new_k = to_lower_ascii(new_name);
     if (old_k.empty() || new_k.empty()) return JET_errInvalidParameter;
     tt::ScopedLock lk(g_ese_lock);
@@ -3548,8 +3567,9 @@ static WINAPI LONG tt_JetRenameTableA(ULONG_PTR sesid, ULONG dbid, const char *s
 static WINAPI LONG tt_JetDeleteColumn2W(ULONG_PTR sesid, ULONG_PTR tableid, const WCHAR *szColumnName, ULONG grbit)
 {
     (void)grbit;
-    if (!szColumnName || !tt_mem_readable(szColumnName, sizeof(WCHAR))) return JET_errInvalidParameter;
-    std::string key = to_lower_ascii(wstr_to_utf8(szColumnName));
+    std::string col_s;
+    if (!read_jet_wstr(szColumnName, col_s)) return JET_errInvalidParameter;
+    std::string key = to_lower_ascii(col_s);
     tt::ScopedLock lk(g_ese_lock);
     EseInstance *inst = nullptr;
     EseSession *ses = find_session(sesid, &inst);
@@ -3600,10 +3620,10 @@ static WINAPI LONG tt_JetDeleteColumnA(ULONG_PTR sesid, ULONG_PTR tableid, const
 static WINAPI LONG tt_JetRenameColumnW(ULONG_PTR sesid, ULONG_PTR tableid, const WCHAR *szName, const WCHAR *szNameNew, ULONG grbit)
 {
     (void)grbit;
-    if (!szName || !szNameNew || !tt_mem_readable(szName, sizeof(WCHAR)) || !tt_mem_readable(szNameNew, sizeof(WCHAR)))
+    std::string old_name_s, new_name;
+    if (!read_jet_wstr(szName, old_name_s) || !read_jet_wstr(szNameNew, new_name))
         return JET_errInvalidParameter;
-    std::string old_k = to_lower_ascii(wstr_to_utf8(szName));
-    std::string new_name = wstr_to_utf8(szNameNew);
+    std::string old_k = to_lower_ascii(old_name_s);
     std::string new_k = to_lower_ascii(new_name);
     tt::ScopedLock lk(g_ese_lock);
     EseInstance *inst = nullptr;
@@ -3646,12 +3666,13 @@ static WINAPI LONG tt_JetSetColumnDefaultValueW(ULONG_PTR sesid, ULONG dbid, con
     const WCHAR *szColumnName, const void *pvData, ULONG cbData, ULONG grbit)
 {
     (void)grbit;
-    if (!szTableName || !szColumnName || !tt_mem_readable(szTableName, sizeof(WCHAR)) || !tt_mem_readable(szColumnName, sizeof(WCHAR)))
+    std::string tbl_s, col_s;
+    if (!read_jet_wstr(szTableName, tbl_s) || !read_jet_wstr(szColumnName, col_s))
         return JET_errInvalidParameter;
     if (cbData && (!pvData || !tt_mem_readable(pvData, cbData))) return JET_errInvalidParameter;
     if (cbData > (64u << 20)) return JET_errInvalidBufferSize;
-    std::string tk = to_lower_ascii(wstr_to_utf8(szTableName));
-    std::string ck = to_lower_ascii(wstr_to_utf8(szColumnName));
+    std::string tk = to_lower_ascii(tbl_s);
+    std::string ck = to_lower_ascii(col_s);
     std::vector<BYTE> def_bytes;
     if (cbData) def_bytes.assign((const BYTE *)pvData, (const BYTE *)pvData + cbData);
     tt::ScopedLock lk(g_ese_lock);
@@ -3706,9 +3727,9 @@ static WINAPI LONG tt_JetCreateIndexW(ULONG_PTR sesid, ULONG_PTR tableid, const 
 {
     (void)lDensity;
     if (!szIndexName) return JET_errInvalidName;
-    if (!tt_mem_readable(szIndexName, sizeof(WCHAR))) return JET_errInvalidParameter;
+    std::string name;
+    if (!read_jet_wstr(szIndexName, name)) return JET_errInvalidParameter;
     if (cbKey && (!szKey || !tt_mem_readable(szKey, cbKey))) return JET_errInvalidParameter;
-    std::string name = wstr_to_utf8(szIndexName);
     std::string key = to_lower_ascii(name);
     if (key.empty()) return JET_errInvalidName;
 
@@ -3806,8 +3827,9 @@ static WINAPI LONG tt_JetCreateIndex3A(ULONG_PTR sesid, ULONG_PTR tableid, void 
 static WINAPI LONG tt_JetDeleteIndexW(ULONG_PTR sesid, ULONG_PTR tableid, const WCHAR *szIndexName)
 {
     if (!szIndexName) return JET_errInvalidName;
-    if (!tt_mem_readable(szIndexName, sizeof(WCHAR))) return JET_errInvalidParameter;
-    std::string key = to_lower_ascii(wstr_to_utf8(szIndexName));
+    std::string idx_s;
+    if (!read_jet_wstr(szIndexName, idx_s)) return JET_errInvalidParameter;
+    std::string key = to_lower_ascii(idx_s);
     if (key.empty()) return JET_errInvalidName;
     tt::ScopedLock lk(g_ese_lock);
     EseInstance *inst = nullptr;

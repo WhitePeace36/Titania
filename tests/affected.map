@@ -14694,3 +14694,13 @@ src/p4_satellites.cpp                ^test_h14_p115s6_1440\b
 src/p3_nobuiltin_c.cpp               ^test_h14_p115s6_1440\b
 src/mshtml_internal.h                ^test_h14_p115s6_1440\b
 tests/test_h14_p115s6_1440.c         ^test_h14_p115s6_1440\b
+# test_h14_p115p0_1440: Hunt-14 Push 115 final P0/P1 (H14P6B-6/7/9/19, H14P6D-3/6, H14P6A-17, SIB-P6-6/12/14, SIB-H14A-4-ETW-PROC)
+src/devenum.cpp                      ^test_h14_p115p0_1440\b
+src/msacm.cpp                        ^test_h14_p115p0_1440\b
+src/msvfw32.cpp                      ^test_h14_p115p0_1440\b
+src/p4_com_classes.cpp               ^test_h14_p115p0_1440\b
+src/shlwapi_misc.cpp                 ^test_h14_p115p0_1440\b
+src/esent.cpp                        ^test_h14_p115p0_1440\b
+src/wmvcore.cpp                      ^test_h14_p115p0_1440\b
+src/etw.cpp                          ^test_h14_p115p0_1440\b
+tests/test_h14_p115p0_1440.c         ^test_h14_p115p0_1440\b

@@ -2146,34 +2146,50 @@ static void teardown_dd(DrawDibState *dd)
     delete dd;
 }
 
-static DrawDibState *dd_acquire(HANDLE h)
-{
-    tt::ScopedLock l(g_dd_lock);
-    DrawDibState *d = find_dd_locked(h);
-    if (!d) return nullptr;
-    d->inflight++;
-    return d;
-}
-
-static void dd_release(DrawDibState *d)
-{
-    if (!d) return;
-    bool destroy = false;
-    {
-        tt::ScopedLock l(g_dd_lock);
-        if (--d->inflight == 0 && d->closing) {
-            auto it = std::find(g_dds.begin(), g_dds.end(), d);
-            if (it != g_dds.end()) g_dds.erase(it);
-            destroy = true;
-        }
-    }
-    if (destroy) teardown_dd(d);
-}
-
 struct DdRef {
     DrawDibState *ptr = nullptr;
-    explicit DdRef(HANDLE h) : ptr(dd_acquire(h)) {}
-    ~DdRef() { dd_release(ptr); }
+    tt::UnwindUndo undo_;
+    static void unwind_release(void *p)
+    {
+        if (!p) return;
+        auto *d = static_cast<DrawDibState *>(p);
+        bool destroy = false;
+        {
+            tt::PlainLock l(g_dd_lock);
+            if (--d->inflight == 0 && d->closing) {
+                auto it = std::find(g_dds.begin(), g_dds.end(), d);
+                if (it != g_dds.end()) g_dds.erase(it);
+                destroy = true;
+            }
+        }
+        if (destroy) delete d;
+    }
+    __attribute__((always_inline)) explicit DdRef(HANDLE h)
+        : undo_(nullptr, unwind_release, true)
+    {
+        tt::ScopedLock l(g_dd_lock);
+        DrawDibState *d = find_dd_locked(h);
+        if (d) {
+            d->inflight++;
+            ptr = d;
+            undo_.held(d);
+        }
+    }
+    __attribute__((always_inline)) ~DdRef()
+    {
+        if (!ptr) return;
+        bool destroy = false;
+        {
+            tt::ScopedLock l(g_dd_lock);
+            if (--ptr->inflight == 0 && ptr->closing) {
+                auto it = std::find(g_dds.begin(), g_dds.end(), ptr);
+                if (it != g_dds.end()) g_dds.erase(it);
+                destroy = true;
+            }
+            undo_.end();
+        }
+        if (destroy) teardown_dd(ptr);
+    }
     DdRef(const DdRef &) = delete;
     DdRef &operator=(const DdRef &) = delete;
 };
@@ -2323,10 +2339,18 @@ static WINAPI LRESULT mciwnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case MCIWNDM_GETPOSITIONW_:
             return 0;
         case MCIWNDM_GETMODEA_:
-            if (lp && wp > 0) snprintf((char *)lp, (size_t)wp, "not ready");
+            l.unlock();
+            if (lp && wp > 0) {
+                size_t nb = std::min<size_t>((size_t)wp, sizeof("not ready"));
+                if (tt_mem_writable((void *)lp, nb)) snprintf((char *)lp, nb, "not ready");
+            }
             return 524; /* MCI_MODE_NOT_READY */
         case MCIWNDM_GETMODEW_:
-            if (lp && wp > 0) copy_wstr_n((WCHAR *)lp, (size_t)wp, "not ready");
+            l.unlock();
+            if (lp && wp > 0) {
+                size_t nw = std::min<size_t>((size_t)wp, sizeof("not ready"));
+                if (tt_mem_writable((void *)lp, nw * sizeof(WCHAR))) copy_wstr_n((WCHAR *)lp, nw, "not ready");
+            }
             return 524;
         case MCIWNDM_OPENA_:
         case MCIWNDM_OPENW_:

@@ -9,6 +9,7 @@
  * EventAccessControl/Query/Remove security descriptors. */
 #include "titania.h"
 #include "util/unwind_undo.h"
+#include "util/plain_lock.h"
 #include "util/code_ptr.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
@@ -2373,7 +2374,7 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
         auto *u = (ProcessTraceUndo *)p;
         if (!u) return;
         {
-            tt::ScopedLock lock(etw_lock);
+            tt::PlainLock lock(etw_lock);
             for (TraceConsumer *c : u->cs) {
                 c->in_process--;
                 if (c->closing && c->in_process == 0)
