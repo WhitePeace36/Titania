@@ -995,9 +995,13 @@ static HRESULT WINAPI btl_gti(ITypeLib *T, UINT i, ITypeInfo **o)
     BigTLMock *m = (BigTLMock *)T;
     if (i >= m->count) { *o = NULL; return TYPE_E_ELEMENTNOTFOUND; }
     if (i > m->last_idx_visited) m->last_idx_visited = i;
-    RecTIMock *ti = (i == m->count - 1) ? m->disp_ti : m->enum_ti;
-    InterlockedIncrement(&ti->refs);
-    *o = (ITypeInfo *)ti;
+    if (i == 0 || i == m->count - 1) {
+        RecTIMock *ti = (i == m->count - 1) ? m->disp_ti : m->enum_ti;
+        InterlockedIncrement(&ti->refs);
+        *o = (ITypeInfo *)ti;
+        return S_OK;
+    }
+    *o = NULL;
     return S_OK;
 }
 static HRESULT WINAPI btl_gtit(ITypeLib *T, UINT i, TYPEKIND *k) { (void)T; (void)i; *k = TKIND_ENUM; return S_OK; }
@@ -1117,11 +1121,61 @@ static void test_h18e12_winrt_reg(void)
     free(names); free(hdrs); free(fns); free(ids);
 }
 
+static DWORD WINAPI r1_small_stack_thread(LPVOID param)
+{
+    const WCHAR *tlb_path = (const WCHAR *)param;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (FAILED(hr)) return 1;
+    ITypeLib *tl = NULL;
+    hr = LoadTypeLibEx(tlb_path, REGKIND_NONE, &tl);
+    if (FAILED(hr) || !tl) { CoUninitialize(); return 2; }
+    ITypeLib_Release(tl);
+
+    IMyBCM_t *mgr = NULL;
+    hr = CoCreateInstance(&kCLSID_BCM, NULL, CLSCTX_LOCAL_SERVER, &kIID_IBCM, (void **)&mgr);
+    if (FAILED(hr) || !mgr) { CoUninitialize(); return 3; }
+    GUID jid = { 0 };
+    IMyBCJ_t *job = NULL;
+    hr = mgr->vt->CreateJob(mgr, L"H18SmallStackBits", 0, &jid, &job);
+    if (FAILED(hr) || !job) { mgr->vt->Release(mgr); CoUninitialize(); return 4; }
+    /* SetDescription invokes bits_mutate_job -> bits_read_job_file on the small-commit thread */
+    hr = job->vt->SetDescription(job, L"r1_small_stack");
+    job->vt->Cancel(job);
+    job->vt->Release(job);
+    mgr->vt->Release(mgr);
+    CoUninitialize();
+    return SUCCEEDED(hr) ? 0 : 5;
+}
+
+static void test_r1_small_stack_guard_page(void)
+{
+    WCHAR tlb_path[MAX_PATH];
+    make_minimal_tlb_path(tlb_path, MAX_PATH, L"r1stk");
+    static const GUID kLibG  = { 0x18144081, 1, 2, { 0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x81 } };
+    static const GUID kDispG = { 0x18144082, 1, 2, { 0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x82 } };
+    HRESULT hr = create_disp_tlb(tlb_path, &kLibG, &kDispG);
+    CHECK(SUCCEEDED(hr), "R1 create_disp_tlb hr=0x%08lx", (unsigned long)hr);
+    if (SUCCEEDED(hr)) {
+        HANDLE th = CreateThread(NULL, 4096, r1_small_stack_thread, tlb_path, 0, NULL);
+        CHECK(th != NULL, "R1 CreateThread(4096 commit)");
+        if (th) {
+            DWORD w = WaitForSingleObject(th, 4000);
+            DWORD rc = 99;
+            GetExitCodeThread(th, &rc);
+            CloseHandle(th);
+            CHECK(w == WAIT_OBJECT_0 && rc == 0,
+                  "R1 small-commit thread LoadTypeLib+BITS read: wait=%lu rc=%lu", (unsigned long)w, (unsigned long)rc);
+        }
+        DeleteFileW(tlb_path);
+    }
+}
+
 int main(int argc, char **argv)
 {
-    int run_core = 1, run_scale = 1;
-    if (argc >= 2 && strcmp(argv[1], "--core") == 0) run_scale = 0;
-    else if (argc >= 2 && strcmp(argv[1], "--scale") == 0) run_core = 0;
+    int run_core = 1, run_typelib = 1, run_scale = 1;
+    if (argc >= 2 && strcmp(argv[1], "--core") == 0) { run_typelib = 0; run_scale = 0; }
+    else if (argc >= 2 && strcmp(argv[1], "--typelib") == 0) { run_core = 0; run_scale = 0; }
+    else if (argc >= 2 && strcmp(argv[1], "--scale") == 0) { run_core = 0; run_typelib = 0; }
 
     HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     CHECK(SUCCEEDED(hr), "CoInitializeEx hr=0x%08lx", (unsigned long)hr);
@@ -1135,6 +1189,9 @@ int main(int argc, char **argv)
         test_h18e3_winrt();
         test_h18e12_combase_pe_off();
         test_h18e12_combase_proxy();
+        test_r1_small_stack_guard_page();
+    }
+    if (run_typelib) {
         test_h18e12_oleaut_typelib();
         test_h18e12_winrt_reg();
     }

@@ -274,16 +274,13 @@ static WINAPI HRESULT tt_RoRegisterActivationFactories(HSTRING *ids, get_factory
 static WINAPI void tt_RoRevokeActivationFactories(void *cookie)
 {
     if (!cookie || reg_count.load(std::memory_order_acquire) == 0) return;
-    bool found = false;
     {
         tt::ScopedLock l(reg_lock);
         if (registered) {
-            for (size_t i = 0; i < registered->size(); )
-                { if ((*registered)[i].cookie == cookie) { registered->erase(registered->begin() + (long)i); found = true; } else i++; }
+            std::erase_if(*registered, [&](const reg_factory &r) { return r.cookie == cookie; });
             reg_count.store(registered->size(), std::memory_order_release);
         }
     }
-    (void)found;
 }
 
 /* ---- restricted error info (IRestrictedErrorInfo): RoOriginateError & co. ---- */

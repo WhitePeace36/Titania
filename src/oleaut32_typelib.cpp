@@ -467,7 +467,7 @@ HRESULT read_file(const WCHAR *path, tt::TryBuf &out)
     int fd = tt_open_regular_ro(unix_path, &st, false);
     free(unix_path);
     if (fd < 0) return TYPE_E_CANTLOADLIBRARY;
-    uint8_t chunk[65536];
+    uint8_t chunk[4096];
     for (;;) {
         ssize_t r = tt_read_some_fd(fd, chunk, sizeof(chunk));
         if (r < 0) { close(fd); out = tt::TryBuf(); return TYPE_E_CANTLOADLIBRARY; }
