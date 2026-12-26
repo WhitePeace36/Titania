@@ -390,20 +390,36 @@ static bool hid_parse_collection(const uint8_t *desc, size_t len, int want, tt_h
 /* the report: a 0 for the missing report ID, 16 bits per axis (0..65535), the buttons, 4 bits per hat (1..8 clockwise from the
  * top, 0 in the middle). shortcut: a Sony or Nintendo pad whose hidraw node may not be read has this instead of its own reports,
  * until its descriptor is filled from evdev; programs that know those tell them by their length */
-bool tt_hid_describe_pad(uint16_t usage, const tt_joy_layout &l, tt_hid_coll *out)
+bool tt_hid_describe_pad(uint16_t usage, const tt_joy_layout &l, const tt_pad_layout &play, tt_hid_coll *out)
 {
     std::vector<uint8_t> d = { 0x05, 1, 0x09, (uint8_t)usage, 0xA1, 1, 0x15, 0, 0x27, 0xFF, 0xFF, 0, 0 };
     auto put = [&](std::initializer_list<int> v) { for (int b : v) d.push_back((uint8_t)b); };
-    for (int i = 0; i < l.naxes; i++)        /* the usages of which the kernel makes these axes (hid-input.c) */
-        if (l.axes[i] <= ABS_WHEEL) put({ 0x05, 1, 0x09, 0x30 + l.axes[i] });
-        else put({ 0x05, 2, 0x09, 0xC4 + l.axes[i] - ABS_GAS });
-    if (l.naxes) put({ 0x75, 16, 0x95, l.naxes, 0x81, 2 });
-    if (l.nbuttons) put({ 0x05, 9, 0x19, 1, 0x29, l.nbuttons, 0x25, 1, 0x75, 1, 0x95, l.nbuttons, 0x81, 2 });
-    if (l.nbuttons % 8) put({ 0x75, 8 - l.nbuttons % 8, 0x95, 1, 0x81, 1 });
-    for (int i = 0; i < l.nhats; i++) put({ 0x05, 1, 0x09, 0x39, 0x15, 1, 0x25, 8, 0x35, 0, 0x46, 0x3B, 1, 0x65, 0x14, 0x75, 4, 0x95, 1, 0x81, 0x42 });
-    if (l.nhats % 2) put({ 0x75, 4, 0x95, 1, 0x81, 1 });
+    int naxes = 0, nbuttons = play.xbox ? play.nbuttons : l.nbuttons, nhats = 0;
+    if (play.xbox) {
+        for (int i = 0; i < 5; i++)
+            if (play.ax[i] != -1) { put({ 0x05, 1, 0x09, 0x30 + i }); naxes++; }
+    } else {
+        for (int i = 0; i < l.naxes; i++)        /* the usages of which the kernel makes these axes (hid-input.c) */
+            if (l.axes[i] <= ABS_WHEEL) put({ 0x05, 1, 0x09, 0x30 + l.axes[i] });
+            else put({ 0x05, 2, 0x09, 0xC4 + l.axes[i] - ABS_GAS });
+        naxes = l.naxes;
+    }
+    if (naxes) put({ 0x75, 16, 0x95, naxes, 0x81, 2 });
+    if (nbuttons) put({ 0x05, 9, 0x19, 1, 0x29, nbuttons, 0x25, 1, 0x75, 1, 0x95, nbuttons, 0x81, 2 });
+    if (nbuttons % 8) put({ 0x75, 8 - nbuttons % 8, 0x95, 1, 0x81, 1 });
+    for (int i = 0; i < l.nhats; i++) {
+        if (tt_pad_skip_hat(play, l.hats[i])) continue;
+        put({ 0x05, 1, 0x09, 0x39, 0x15, 1, 0x25, 8, 0x35, 0, 0x46, 0x3B, 1, 0x65, 0x14, 0x75, 4, 0x95, 1, 0x81, 0x42 });
+        nhats++;
+    }
+    if (nhats % 2) put({ 0x75, 4, 0x95, 1, 0x81, 1 });
     d.push_back(0xC0);
     return hid_parse_collection(d.data(), d.size(), 0, out);
+}
+bool tt_hid_describe_pad(uint16_t usage, const tt_joy_layout &l, tt_hid_coll *out)
+{
+    tt_pad_layout none;
+    return tt_hid_describe_pad(usage, l, none, out);
 }
 
 /* ================================================================== HidP_* */
@@ -1614,10 +1630,12 @@ void tt_hid_pads(const tt_hid_pad *pads, int n, int *dev)
         }
         tt_joy_layout l;
         tt_joy_layout_of(&j, &l);
+        tt_pad_layout play;
+        tt_pad_layout_of(&j, &play, vid);
         tt_hid_dev *d = tt::zalloc<tt_hid_dev>();
         if (!d) continue;
         d->coll = tt::zalloc<tt_hid_coll>(1);
-        if (!d->coll || !tt_hid_describe_pad(usage, l, d->coll)) { free_dev(d); continue; }
+        if (!d->coll || !tt_hid_describe_pad(usage, l, play, d->coll)) { free_dev(d); continue; }
         d->ncoll = 1;
         d->evdev = true;
         d->bus = raw && raw->bus ? raw->bus : j.bustype;
@@ -1699,6 +1717,7 @@ struct tt_hidh {
         uint32_t joy_id = 0;
         tt_joy_info info = {};
         tt_joy_layout layout = {};
+        tt_pad_layout play = {};
         int abs[ABS_CNT] = {};
         uint8_t keys[KEY_CNT / 8 + 1] = {};
         uint64_t seen_abs = 0;
@@ -1854,7 +1873,7 @@ static void evdev_on_joy_batch(void *, const tt_joy_event *evs, size_t nevs)
                     h->ev->seen_keys[code / 8] |= bit;
                 } else if (type == EV_SYN && h->ev->synced) {
                     uint8_t rep[TT_HID_PAD_REPORT_MAX];
-                    size_t n = tt_hid_pad_report(h->ev->info, h->ev->layout, h->ev->abs, h->ev->keys, h->len[0], rep, sizeof rep);
+                    size_t n = tt_hid_pad_report(h->ev->info, h->ev->layout, h->ev->play, h->ev->abs, h->ev->keys, h->len[0], rep, sizeof rep);
                     if (n && (h->ev->last_len != n || memcmp(h->ev->last, rep, n) != 0)) {
                         memcpy(h->ev->last, rep, n);
                         h->ev->last_len = n;
@@ -2196,6 +2215,7 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
             if (ev_ji) {
                 h->ev->info = *ev_ji;
                 tt_joy_layout_of(ev_ji.get(), &h->ev->layout);
+                tt_pad_layout_of(ev_ji.get(), &h->ev->play, d->vid);
             }
             h->can_read = true;
         }
@@ -2223,7 +2243,7 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
             }
             h->ev->synced = true;
             uint8_t rep[TT_HID_PAD_REPORT_MAX];
-            size_t n = tt_hid_pad_report(h->ev->info, h->ev->layout, h->ev->abs, h->ev->keys, h->len[0], rep, sizeof rep);
+            size_t n = tt_hid_pad_report(h->ev->info, h->ev->layout, h->ev->play, h->ev->abs, h->ev->keys, h->len[0], rep, sizeof rep);
             if (n) {
                 memcpy(h->ev->last, rep, n);
                 h->ev->last_len = n;

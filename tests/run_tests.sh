@@ -7370,6 +7370,67 @@ run "test_alim_txttbl_1440 (SIB-ALIM-18/19/20: remove artificial caps in icu, no
 run "test_alim_envldr_1440 (Hunt-17 H17E-3/H17E-7 loader hook-chain SEH + SIB-ALIM-9/10/11/13/15 artificial limit removals)" "TEST_ALIM_ENVLDR_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_alim_envldr_1440.exe
 run "test_p130_wrtal_1440 (Post-Push-130 Unlocked P1s: WinRT H17G-1/2/TT-FLAKE-DW, QMGR SIB-H17AE-21, ORPC SIB-H17AE-5, OLE H17G-7/8, Fusion/msdelta SIB-FCAP-8/11, Clipboard SIB-ALIM-11)" "TEST_P130_WRTAL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p130_wrtal_1440.exe
 run "test_alim_subtbl_1440 (SIB-ALIM-16/19/20 subsystem table & buffer caps: xaudio2_voice, gamingtcui, kbdlayout, ntdll_proc_rtl, ntdll_propset, p2_security_ext, profile, shlwapi_ext, wpcap, propsheet, wmiutils)" "TEST_ALIM_SUBTBL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_alim_subtbl_1440.exe
+run "test_hades_ctrl_map_1440 (Hades DX11 controller mapping: Xbox BT 0000:0000 + sysfs HID_ID, descriptor gaps, 10-btn/5-axis combined-Z across HID/RawInput/DI/WinMM/WGI/XInput, KEY_BACK/HOMEPAGE, ABS_HAT2, seq_buttons, Sony/Nintendo guard)" "TEST_HADES_CTRL_MAP_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$P 2>/dev/null; command rm -rf \"\$D\"" EXIT; mkdir -p "$D/input" "$D/hid/dev" "$D/hid/sys/class/hidraw" || exit 1; FAKE_PAD_32='$PAD32' python3 -I -c "
+import os, select, socket, struct, sys, time
+d = sys.argv[1]; end = time.time() + 30
+EV_FMT = \"iiHHi\" if os.environ.get(\"FAKE_PAD_32\") else \"llHHi\"
+KINDS = {
+    \"xbox_bt\":      (\"Xbox Wireless Controller\", \"0000 0000\", 5, list(range(0x130, 0x13f)), [0, 1, 2, 5, 9, 10, 16, 17]),
+    \"xbox_kb_hat2\": (\"Xbox BT KeyBack\", \"0000 0000\", 5, [0x130,0x131,0x132,0x133,0x134,0x135,0x136,0x137,0x138,0x139,158,0x13b,172,0x13d,0x13e], [0, 1, 3, 4, 16, 17, 20, 21]),
+    \"seqpad\":       (\"Generic Seq Pad\", \"046d c21d\", 3, list(range(0x130, 0x13c)), [0, 1, 2, 3, 4, 5, 16, 17]),
+    \"sony\":         (\"Test Sony Pad\", \"054c 0ce6\", 3, list(range(0x130, 0x13f)), [0, 1, 2, 3, 4, 5, 16, 17]),
+    \"nintendo\":     (\"Test Switch Pro\", \"057e 2009\", 3, list(range(0x130, 0x13f)), [0, 1, 2, 3, 4, 5, 16, 17]),
+}
+GAME_XBOX = (\"045e 0b13\", \"05010905a1018501\" \"093009310932093509330934150026ff00750895068102\"
+             \"150025073500463b0165147504950109398142650005091901290e150025017501950e81020600ff0920750695018102c0\")
+def wr(p, data):
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, \"wb\" if isinstance(data, bytes) else \"w\") as f: f.write(data)
+def ev(t, c, v): return struct.pack(EV_FMT, 0, 0, t, c, v) + struct.pack(EV_FMT, 0, 0, 0, 0, 0)
+pads, hidpads = {}, {}
+class HidPad:
+    def __init__(self, n, mode=\"0\"):
+        vid, pid = GAME_XBOX[0].split()
+        u = f\"{d}/hid/sys/devices/virtual/misc/uhid\"
+        self.dev = f\"{u}/0005:{vid}:{pid}.000{n}\"; self.cls = f\"{d}/hid/sys/class/hidraw/hidraw{n}\"; self.node = f\"{d}/hid/dev/hidraw{n}\"
+        wr(f\"{self.dev}/uevent\", f\"DRIVER=hid-generic\nHID_ID=0005:0000{vid}:0000{pid}\nHID_NAME=Xbox Wireless Controller\nHID_PHYS=bt-{n}\nHID_UNIQ=\n\")
+        wr(f\"{self.dev}/report_descriptor\", bytes.fromhex(GAME_XBOX[1]))
+        os.makedirs(self.cls, exist_ok=True); os.symlink(self.dev, f\"{self.cls}/device\")
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET); self.s.bind(self.node); os.chmod(self.node, int(mode, 8)); self.s.listen(4); self.s.setblocking(False)
+    def unplug(self):
+        self.s.close(); os.unlink(self.node); os.unlink(f\"{self.cls}/device\"); os.rmdir(self.cls)
+class Pad:
+    def __init__(self, node, kind, sysdir=None):
+        name, ids, bus, keys, axes = KINDS[kind]
+        h = f\"TITANIA-PAD 1\nname {name}\nid {ids}\nbus {bus}\nkey \" + \" \".join(hex(k) for k in keys) + \"\n\"
+        for a in axes: h += f\"abs {a} -1 1\n\" if a in (16, 17) else f\"abs {a} 0 65535\n\"
+        if sysdir and sysdir[0] == \"@\":
+            sd = f\"{hidpads[sysdir[1:]].dev}/input/input1\"; os.makedirs(sd, exist_ok=True); h += f\"sys {sd}\n\"
+        self.hdr = (h + \"end\n\").encode(); self.path = f\"{d}/input/{node}\"; self.conns = []
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); self.s.bind(f\"{d}/new-{node}\"); self.s.listen(8); self.s.setblocking(False)
+        os.rename(f\"{d}/new-{node}\", self.path)
+    def accept(self): c, _ = self.s.accept(); c.setblocking(True); c.sendall(self.hdr); self.conns.append(c)
+    def send(self, t, c, v):
+        for s in self.conns: s.sendall(ev(t, c, v))
+    def unplug(self):
+        for c in self.conns: c.close()
+        self.s.close(); os.unlink(self.path)
+open(f\"{d}/ready\", \"w\").close(); cmdf = f\"{d}/cmd\"
+while time.time() < end:
+    for s in select.select([p.s for p in pads.values()], [], [], 0.002)[0]:
+        next(p for p in pads.values() if p.s is s).accept()
+    if not os.path.exists(cmdf): continue
+    a = open(cmdf).read().split()
+    if not a or a[-1] != \".\": continue
+    a = a[:-1]
+    if a[0] == \"plug\": pads[a[1]] = Pad(*a[1:])
+    elif a[0] == \"event\": pads[a[1]].send(*map(int, a[2:5]))
+    elif a[0] == \"unplug\": pads.pop(a[1]).unplug()
+    elif a[0] == \"hidpad\": hidpads[a[1]] = HidPad(a[1], a[3] if len(a) > 3 else \"0\")
+    elif a[0] == \"unhid\": hidpads.pop(a[1]).unplug()
+    os.unlink(cmdf)
+    if a[0] == \"quit\": break
+" "$D" >/dev/null 2>&1 & P=$!; i=0; until [ -f "$D/ready" ] || [ $i -ge 200 ]; do sleep 0.02; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D/input" TITANIA_HID_ROOT="$D/hid" prlimit --core=1 ../titania test_hades_ctrl_map_1440.exe "$D"; R=$?; kill $P 2>/dev/null; wait $P 2>/dev/null; exit $R'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

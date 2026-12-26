@@ -885,18 +885,18 @@ static void test_gamepad(void)
     IRawGameController_get_SwitchCount(pad_raw, &ns);
     IRawGameController_get_HardwareVendorId(pad_raw, &vid);
     IRawGameController_get_HardwareProductId(pad_raw, &pid);
-    CHECK(na == 6 && nb == 11 && ns == 1 && vid == 0x045E && pid == 0x028E);
-    boolean btn[11]; GameControllerSwitchPosition sw[1]; DOUBLE ax[6]; UINT64 ts = 0;
-    CHECK_HR(IRawGameController_GetCurrentReading(pad_raw, 11, btn, 1, sw, 6, ax, &ts), S_OK);
+    CHECK(na == 5 && nb == 10 && ns == 1 && vid == 0x045E && pid == 0x028E);
+    boolean btn[10]; GameControllerSwitchPosition sw[1]; DOUBLE ax[5]; UINT64 ts = 0;
+    CHECK_HR(IRawGameController_GetCurrentReading(pad_raw, 10, btn, 1, sw, 5, ax, &ts), S_OK);
     CHECK(btn[0] && !btn[1] && btn[7] && sw[0] == GameControllerSwitchPosition_Left && ax[0] == 1.0 && ax[1] == 0.0 && ax[2] == 1.0 && ts);
-    CHECK_HR(IRawGameController_GetCurrentReading(pad_raw, 10, btn, 1, sw, 6, ax, &ts), E_INVALIDARG);   /* arrays too small */
-    CHECK_HR(IRawGameController_GetCurrentReading(pad_raw, 11, btn, 1, sw, 6, ax, NULL), E_POINTER);
+    CHECK_HR(IRawGameController_GetCurrentReading(pad_raw, 9, btn, 1, sw, 5, ax, &ts), E_INVALIDARG);   /* arrays too small */
+    CHECK_HR(IRawGameController_GetCurrentReading(pad_raw, 10, btn, 1, sw, 5, ax, NULL), E_POINTER);
     GameControllerSwitchKind kind = 7;
     CHECK_HR(IRawGameController_GetSwitchKind(pad_raw, 0, &kind), S_OK);
     CHECK(kind == GameControllerSwitchKind_EightWay);
     CHECK_HR(IRawGameController_GetSwitchKind(pad_raw, 1, &kind), E_INVALIDARG);
     CHECK_HR(IRawGameController_GetButtonLabel(pad_raw, 0, &lab), S_OK);
-    CHECK_HR(IRawGameController_GetButtonLabel(pad_raw, 11, &lab), E_INVALIDARG);
+    CHECK_HR(IRawGameController_GetButtonLabel(pad_raw, 10, &lab), E_INVALIDARG);
     IVectorView_ForceFeedbackMotor *motors = NULL;
     CHECK_HR(IRawGameController_get_ForceFeedbackMotors(pad_raw, &motors), S_OK);
     if (motors) { CHECK_HR(IVectorView_ForceFeedbackMotor_get_Size(motors, &n), S_OK); CHECK(n == 0); IVectorView_ForceFeedbackMotor_Release(motors); }

@@ -246,7 +246,7 @@ int main(int argc, char **argv)
                   "xbox IOCTL_HID_GET_COLLECTION_DESCRIPTOR");
             CHECK(hpp && io_ret == raw_pp_len && !memcmp(hpp, raw_pp_buf, raw_pp_len) && !memcmp(ioctl_pp_buf, raw_pp_buf, raw_pp_len),
                   "xbox preparsed mismatch: io=%lu raw=%u", io_ret, raw_pp_len);
-            CHECK(hcaps.InputReportByteLength == 16 && hcaps.UsagePage == 1 && hcaps.Usage == 5,
+            CHECK(hcaps.InputReportByteLength == 14 && hcaps.UsagePage == 1 && hcaps.Usage == 5,
                   "xbox caps len=%u up=%u u=%u", hcaps.InputReportByteLength, hcaps.UsagePage, hcaps.Usage);
 
             HIDD_ATTRIBUTES at = { sizeof at };
@@ -413,8 +413,8 @@ int main(int argc, char **argv)
             HIDP_CAPS hcaps = { 0 };
             UINT raw_pp_len = 0;
             CHECK(HidD_GetPreparsedData(h, &hpp) && HidP_GetCaps(hpp, &hcaps) == HIDP_STATUS_SUCCESS, "vendor pad pp");
-            CHECK(get_raw_pp(vpad, &raw_pp_len) && hpp && !memcmp(hpp, raw_pp_buf, raw_pp_len) && hcaps.InputReportByteLength == 16,
-                  "vendor pad len=%u (want 16)", hcaps.InputReportByteLength);
+            CHECK(get_raw_pp(vpad, &raw_pp_len) && hpp && !memcmp(hpp, raw_pp_buf, raw_pp_len) && hcaps.InputReportByteLength == 14,
+                  "vendor pad len=%u (want 14)", hcaps.InputReportByteLength);
             HIDD_ATTRIBUTES vat = { sizeof vat };
             RID_DEVICE_INFO vri = { sizeof vri };
             UINT vrsz = sizeof vri;

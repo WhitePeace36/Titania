@@ -15985,3 +15985,11 @@ src/wpcap.cpp               ^(p4_other_460|test_alim_subtbl_1440)\b
 src/propsheet.cpp           ^(comctl32|test_alim_subtbl_1440)\b
 src/wmiutils.cpp            ^test_alim_subtbl_1440\b
 tests/test_alim_subtbl_1440.c ^test_alim_subtbl_1440\b
+# test_hades_ctrl_map_1440: Hades DX11 controller button/axis mapping across HID/RawInput/DI/WinMM/WGI/XInput
+src/util/pad_layout.h                ^test_hades_ctrl_map_1440\b
+src/util/hid_pad_report.h            ^test_hades_ctrl_map_1440\b
+src/hid.cpp                          ^test_hades_ctrl_map_1440\b
+src/user32_rawpads.cpp               ^test_hades_ctrl_map_1440\b
+src/wgi.cpp                          ^test_hades_ctrl_map_1440\b
+src/xinput.cpp                       ^test_hades_ctrl_map_1440\b
+tests/test_hades_ctrl_map_1440.c     ^test_hades_ctrl_map_1440\b

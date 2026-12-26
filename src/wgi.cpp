@@ -31,6 +31,7 @@
 #include "util/com_slots.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
+#include "util/pad_layout.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
@@ -498,6 +499,7 @@ struct Dev {
     uint32_t id;
     tt_joy_info info;
     tt_joy_layout lay;
+    tt_pad_layout play;
     bool connected = true, gamepad, xusb, wheel, stick;
     GamepadVibration vib = {};
     WgiBox<IInspectable> *motor = nullptr;
@@ -569,6 +571,20 @@ struct Dev {
         return v < 0 ? 0 : v > 1 ? 1 : v;
     }
     double centered(const int *abs, int code) const { return info.abs[code].present ? unit(abs, code) * 2 - 1 : 0; }
+    int raw_axis_count() const
+    {
+        if (!play.xbox) return lay.naxes;
+        int n = 0;
+        for (int i = 0; i < 5; i++) if (play.ax[i] != -1) n++;
+        return n;
+    }
+    int raw_button_count() const { return play.xbox ? play.nbuttons : lay.nbuttons; }
+    int raw_switch_count() const
+    {
+        int n = 0;
+        for (int i = 0; i < lay.nhats; i++) if (!tt_pad_skip_hat(play, lay.hats[i])) n++;
+        return n;
+    }
 };
 
 bool name_has(const char *name, const char *word)
@@ -950,8 +966,8 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IRawGameController, &IID_IRawGameController2, &IID_IGameController, &IID_IGameControllerBatteryInfo }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Gaming.Input.RawGameController", n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI get_AxisCount(INT32 *v) override { if (!v) return E_POINTER; *v = dev->lay.naxes; return S_OK; }
-    HRESULT WINAPI get_ButtonCount(INT32 *v) override { if (!v) return E_POINTER; *v = dev->lay.nbuttons; return S_OK; }
+    HRESULT WINAPI get_AxisCount(INT32 *v) override { if (!v) return E_POINTER; *v = dev->raw_axis_count(); return S_OK; }
+    HRESULT WINAPI get_ButtonCount(INT32 *v) override { if (!v) return E_POINTER; *v = dev->raw_button_count(); return S_OK; }
     HRESULT WINAPI get_ForceFeedbackMotors(IInspectable **v) override
     {
         if (!v) return E_POINTER;
@@ -964,40 +980,58 @@ public:
     }
     HRESULT WINAPI get_HardwareProductId(UINT16 *v) override { if (!v) return E_POINTER; *v = dev->info.product; return S_OK; }
     HRESULT WINAPI get_HardwareVendorId(UINT16 *v) override { if (!v) return E_POINTER; *v = dev->info.vendor; return S_OK; }
-    HRESULT WINAPI get_SwitchCount(INT32 *v) override { if (!v) return E_POINTER; *v = dev->lay.nhats; return S_OK; }
+    HRESULT WINAPI get_SwitchCount(INT32 *v) override { if (!v) return E_POINTER; *v = dev->raw_switch_count(); return S_OK; }
     HRESULT WINAPI GetButtonLabel(INT32 i, INT32 *label) override
     {
         if (!label) return E_POINTER;
         *label = 0;
-        return i >= 0 && i < dev->lay.nbuttons ? S_OK : E_INVALIDARG;   /* generic controllers carry no labels */
+        return i >= 0 && i < dev->raw_button_count() ? S_OK : E_INVALIDARG;   /* generic controllers carry no labels */
     }
     HRESULT WINAPI GetSwitchKind(INT32 i, INT32 *kind) override
     {
         if (!kind) return E_POINTER;
         *kind = 2;   /* EightWay */
-        return i >= 0 && i < dev->lay.nhats ? S_OK : E_INVALIDARG;
+        return i >= 0 && i < dev->raw_switch_count() ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI GetCurrentReading(UINT32 nb, BYTE *buttons, UINT32 ns, INT32 *switches, UINT32 na, DOUBLE *axes, ULONGLONG *ts) override
     {
         const tt_joy_layout &l = dev->lay;
+        const tt_pad_layout &pl = dev->play;
+        int nbtn = dev->raw_button_count(), nsw = dev->raw_switch_count(), nax = dev->raw_axis_count();
         size_t sb = 0, ab = 0;
         if (!ts || !tt_mem_writable(ts, sizeof(*ts)) ||
             (nb && (!buttons || !tt_mem_writable(buttons, nb))) ||
             (ns && (!switches || !tt::checked_mul((size_t)ns, sizeof(*switches), &sb) || !tt_mem_writable(switches, sb))) ||
             (na && (!axes || !tt::checked_mul((size_t)na, sizeof(*axes), &ab) || !tt_mem_writable(axes, ab))))
             return E_POINTER;
-        if (nb < (UINT32)l.nbuttons || ns < (UINT32)l.nhats || na < (UINT32)l.naxes) return E_INVALIDARG;
+        if (nb < (UINT32)nbtn || ns < (UINT32)nsw || na < (UINT32)nax) return E_INVALIDARG;
         int abs[ABS_CNT] = {};
         uint8_t keys[KEY_CNT / 8 + 1];
         bool on = dev->state(abs, keys);
-        for (UINT32 i = 0; i < nb; i++) buttons[i] = on && (int)i < l.nbuttons && tt_joy_bit(keys, l.buttons[i]);
-        for (UINT32 i = 0; i < ns; i++) {
+        const int *btns = pl.xbox ? pl.buttons : l.buttons;
+        for (UINT32 i = 0; i < nb; i++) buttons[i] = on && (int)i < nbtn && tt_joy_bit(keys, btns[i]);
+        for (UINT32 i = 0; i < ns; i++) switches[i] = 0;
+        for (int i = 0, s = 0; i < l.nhats && (UINT32)s < ns; i++) {
+            if (tt_pad_skip_hat(pl, l.hats[i])) continue;
             int x = 0, y = 0;
-            if (on && (int)i < l.nhats) tt_joy_hat_state(&l, (int)i, abs, keys, &x, &y);
-            switches[i] = switch_pos(x, y);
+            if (on) tt_joy_hat_state(&l, i, abs, keys, &x, &y);
+            switches[s++] = switch_pos(x, y);
+        }
+        int ax_codes[16];
+        int ax_n = 0;
+        if (pl.xbox) {
+            for (int i = 0; i < 5; i++) if (pl.ax[i] != -1) ax_codes[ax_n++] = pl.ax[i];
+        } else {
+            for (int i = 0; i < l.naxes; i++) ax_codes[ax_n++] = l.axes[i];
         }
         for (UINT32 i = 0; i < na; i++) {
-            DOUBLE val = (int)i < l.naxes ? (on ? dev->unit(abs, l.axes[i]) : 0.5) : 0;
+            DOUBLE val = 0;
+            if ((int)i < ax_n) {
+                if (!on) val = 0.5;
+                else if (ax_codes[i] == TT_PAD_COMBINED_Z)
+                    val = (double)tt_pad_combined_z(dev->info, pl.lt_code, pl.rt_code, abs[pl.lt_code], abs[pl.rt_code]) / 65535.0;
+                else val = dev->unit(abs, ax_codes[i]);
+            }
             memcpy(&axes[i], &val, sizeof val);
         }
         ULONGLONG now = now_us();
@@ -1713,6 +1747,7 @@ Ctl make_ctl(const tt_joy_info &j)
     c.dev->id = j.id;
     c.dev->info = j;
     tt_joy_layout_of(&j, &c.dev->lay);
+    tt_pad_layout_of(&j, &c.dev->play);
     classify(c.dev);
     c.items[K_RAW] = WgiBox<IInspectable>::adopt(static_cast<IRawGameController *>(new (std::nothrow) RawObj(c.dev)));
     if (c.dev->gamepad) c.items[K_GAMEPAD] = WgiBox<IInspectable>::adopt(static_cast<IGamepad *>(new (std::nothrow) GamepadObj(c.dev)));

@@ -47,7 +47,9 @@ static void announce(const raw_pad &p, WPARAM wp)
 static void send_state(raw_pad &p)           /* pads_lock held; the report tt_hid_describe_pad describes */
 {
     uint8_t r[TT_HID_PAD_REPORT_MAX];
-    size_t n = tt_hid_pad_report(p.info, p.layout, p.abs, p.keys, p.coll ? p.coll->len[0] : 0, r, sizeof r);
+    tt_pad_layout play;
+    tt_pad_layout_of(&p.info, &play, (uint16_t)p.vid);
+    size_t n = tt_hid_pad_report(p.info, p.layout, play, p.abs, p.keys, p.coll ? p.coll->len[0] : 0, r, sizeof r);
     if (!n || (p.report.size() == n && !memcmp(p.report.data(), r, n))) return;
     p.report.assign(r, r + n);
     post_raw_hid(route_of(p.usage), p, r);
@@ -148,7 +150,9 @@ static raw_pad_ref make_pad(const tt_joy_info &j)   /* null: it is open how the 
     }
     p->info = j;
     tt_joy_layout_of(&j, &p->layout);
-    if (tt_hid_describe_pad(p->usage, p->layout, &p->made)) p->coll = &p->made;
+    tt_pad_layout play;
+    tt_pad_layout_of(&j, &play, (uint16_t)p->vid);
+    if (tt_hid_describe_pad(p->usage, p->layout, play, &p->made)) p->coll = &p->made;
     return p;
 }
 static bool look_locked(void)                /* look_lock held; true: a pad is left out until it is known how it is read */

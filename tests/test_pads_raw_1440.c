@@ -325,7 +325,7 @@ static void test_evdev(void)
     CHECK(strstr(pad_name(a), "VID_045E&PID_028E&IG_0"), "%s", name);   /* games skip it when they use XInput too */
     PHIDP_PREPARSED_DATA pp = preparsed(a, &n);
     HIDP_CAPS c = caps_of(pp);
-    CHECK(c.UsagePage == 1 && c.Usage == 5 && c.NumberInputValueCaps == 7 && c.InputReportByteLength == 16, "usage %u values %u length %u", c.Usage, c.NumberInputValueCaps, c.InputReportByteLength);
+    CHECK(c.UsagePage == 1 && c.Usage == 5 && c.NumberInputValueCaps == 6 && c.InputReportByteLength == 14, "usage %u values %u length %u", c.Usage, c.NumberInputValueCaps, c.InputReportByteLength);
     CHECK(info(a).hid.usUsage == 5 && info(a).hid.dwVendorId == 0x45e, "RIDI_DEVICEINFO");
 
     reset();
@@ -336,7 +336,7 @@ static void test_evdev(void)
     cmd("set event1 65535");
     CHECK(inputs(2) && value(pp, &got[1], 0x30) == 65535 && buttons(pp, &got[1]) == 1, "%ld", value(pp, &got[1], 0x30));
     cmd("event event1 3 1 32768"); cmd("event event1 3 5 1000");
-    CHECK(inputs(4) && value(pp, &got[3], 0x31) == 32768 && value(pp, &got[3], 0x35) == 1000 && value(pp, &got[3], 0x32) == 0, "%ld", value(pp, &got[3], 0x31));
+    CHECK(inputs(4) && value(pp, &got[3], 0x31) == 32768 && value(pp, &got[3], 0x32) == 32267 && value(pp, &got[3], 0x35) == -1, "%ld %ld", value(pp, &got[3], 0x31), value(pp, &got[3], 0x32));
     cmd("event event1 3 16 1"); cmd("event event1 1 304 0");   /* the hat: 1..8 clockwise from the top, 0 in the middle */
     CHECK(inputs(6) && value(pp, &got[4], 0x39) == 3 && buttons(pp, &got[5]) == 0 && value(pp, &got[5], 0x39) == 3, "%ld", value(pp, &got[4], 0x39));
     cmd("event event2 1 305 1");
@@ -355,7 +355,7 @@ static void test_evdev(void)
     for (int t = 0; t < 200 && !reader_threads(); t++) Sleep(5);
     quiet(50); reset();
     cmd("event event1 1 304 1");
-    CHECK(inputs(1) && buttons(pp, &got[0]) == 0x81, "%lx", buttons(pp, &got[0]));
+    CHECK(inputs(1) && buttons(pp, &got[0]) == 0x21, "%lx", buttons(pp, &got[0]));
     cmd("unplug event1"); cmd("event event2 1 305 0");
     CHECK(inputs(2) && got[1].ri.header.hDevice == b, "%d", n_got);
 

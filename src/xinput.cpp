@@ -291,8 +291,10 @@ WORD key_bit(const Pad &p, int code)
     case BTN_TL: return LEFT_SHOULDER;
     case BTN_TR: return RIGHT_SHOULDER;
     case BTN_SELECT: return BACK;
+    case KEY_BACK: return p.keys.test(BTN_SELECT) ? 0 : BACK;
     case BTN_START: return START;
     case BTN_MODE: return GUIDE;
+    case KEY_HOMEPAGE: return p.keys.test(BTN_MODE) ? 0 : GUIDE;
     case BTN_THUMBL: return LEFT_THUMB;
     case BTN_THUMBR: return RIGHT_THUMB;
     case BTN_DPAD_UP: return DPAD_UP;
@@ -755,8 +757,10 @@ void sync_evdev(Pad &p, std::vector<tt_joy_event> *staged = nullptr)
         return;
     }
     uint8_t keys[KEY_CNT / 8 + 1] = {};
-    if (evdev_ioctl(p.fd, EVIOCGKEY(sizeof keys), keys) >= 0)
+    if (evdev_ioctl(p.fd, EVIOCGKEY(sizeof keys), keys) >= 0) {
+        for (int k : { KEY_BACK, KEY_HOMEPAGE }) if (p.keys.test(k)) apply(p, EV_KEY, k, TEST_BIT(keys, k) ? 1 : 0, staged);
         for (int k = BTN_MISC; k < KEY_CNT; k++) if (p.keys.test(k)) apply(p, EV_KEY, k, TEST_BIT(keys, k) ? 1 : 0, staged);
+    }
     for (int a = 0; a < ABS_CNT; a++) {
         struct input_absinfo ai;
         if (p.abs[a].present && evdev_ioctl(p.fd, EVIOCGABS(a), &ai) >= 0) apply(p, EV_ABS, a, ai.value, staged);
@@ -989,6 +993,31 @@ void open_device(const std::string &path)
         if (p->fd >= 0) close(p->fd);
         delete p;
         return;
+    }
+    /* Bluetooth/uhid Xbox pads often report EVIOCGID 0000:0000; recover real VID/PID from parent HID uevent. */
+    if (!p->vendor && !p->product && !p->syspath.empty()) {
+        std::string up = p->syspath;
+        for (int depth = 0; depth < 3; depth++) {
+            size_t sl = up.rfind('/');
+            if (sl == std::string::npos || sl == 0) break;
+            up.resize(sl);
+            FILE *f = fopen((up + "/uevent").c_str(), "re");
+            if (!f) continue;
+            char line[256];
+            unsigned b, v, prod;
+            bool found = false;
+            while (fgets(line, sizeof line, f)) {
+                if (sscanf(line, "HID_ID=%x:%x:%x", &b, &v, &prod) == 3 && (v || prod)) {
+                    p->vendor = (uint16_t)v;
+                    p->product = (uint16_t)prod;
+                    if (!p->bus) p->bus = (uint16_t)b;
+                    found = true;
+                    break;
+                }
+            }
+            fclose(f);
+            if (found) break;
+        }
     }
     std::shared_ptr<const tt_si_source> src = tt::try_make_shared<const tt_si_source>(tt_si_source::now());
     if (!src) {
