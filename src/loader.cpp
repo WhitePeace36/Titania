@@ -5539,9 +5539,13 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
     const char *n = d.lname;
     const builtin_layout L = d.layout;
     const size_t map_len = L.data_rva ? L.data_rva : L.size;
+    struct FbScratch { char path[PATH_MAX]; uint8_t hdr[0x1000]; };
+    struct FbGuard { FbScratch *p; ~FbGuard() { free(p); } } fb{(FbScratch *)calloc(1, sizeof(FbScratch))};
+    if (!fb.p) { tt_lazy_export_dir(d.base + L.dir_rva, 1); return; }
     int fd = -1;
     struct stat st = {};
-    char path[PATH_MAX] = "";
+    char (&path)[PATH_MAX] = fb.p->path;
+    uint8_t (&hdr)[0x1000] = fb.p->hdr;
     if (tt_prefix && *tt_prefix && map_len > L.text_end && mod_size >= map_len) {
         char rel[64];
         snprintf(rel, sizeof rel, "drive_c/windows/system32/%s.dll", n);
@@ -5574,7 +5578,6 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
             tt_nosuspend_enter();
             int zero = 0;
             if (__atomic_compare_exchange_n(&d.state, &zero, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                uint8_t hdr[0x1000];
                 memcpy(hdr, d.base, sizeof hdr);
                 std::vector<saved_text_page> saved_text;
                 bool read_ok = !published || save_prebuilt_text_pages(d.base, fd, L, saved_text);
@@ -5675,7 +5678,6 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
             return;
         }
     }
-    uint8_t hdr[0x1000];
     memcpy(hdr, d.base, sizeof hdr);
     void *r = mmap(d.base, map_len, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, 0);
     int e = r != d.base ? errno : 0;
@@ -7052,11 +7054,13 @@ static const char *prefix_sys_dir(char *out, size_t n)
     static bool valid;
     pthread_mutex_lock(&lk);
     if (!valid || !tt_prefix || for_prefix != tt_prefix) {
-        char b[4096];
-        cached = tt_prefix_path(b, sizeof b, tt_prefix, TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64");
-        for_prefix = tt_prefix ? tt_prefix : "";
-        struct stat st;
-        valid = !cached.empty() && lstat(cached.c_str(), &st) == 0;
+        if (char *b = (char *)malloc(4096)) {
+            cached = tt_prefix_path(b, 4096, tt_prefix, TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64");
+            free(b);
+            for_prefix = tt_prefix ? tt_prefix : "";
+            struct stat st;
+            valid = !cached.empty() && lstat(cached.c_str(), &st) == 0;
+        }
     }
     snprintf(out, n, "%s", cached.c_str());
     pthread_mutex_unlock(&lk);
@@ -7067,9 +7071,12 @@ static void wow64_dll_redirect(char *path, size_t n)
 {
     size_t l = strlen(tt_prefix);
     if (strncmp(path, tt_prefix, l) || strncasecmp(path + l, "/drive_c/windows/system32/", 26) || strchr(path + l + 26, '/')) return;
-    char alt[4096]; prefix_sys_dir(alt, sizeof alt);   /* SysWOW64; Wine-made: syswow64 */
-    char found[4096];
-    if (*alt && file_exists_ci(alt, path + l + 26, found, sizeof found)) snprintf(path, n, "%s", found);
+    char *buf = (char *)malloc(8192);
+    if (!buf) return;
+    char *alt = buf, *found = buf + 4096;
+    prefix_sys_dir(alt, 4096);   /* SysWOW64; Wine-made: syswow64 */
+    if (*alt && file_exists_ci(alt, path + l + 26, found, 4096)) snprintf(path, n, "%s", found);
+    free(buf);
 }
 extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out, size_t outsz, bool *missing);   /* src/actctx.cpp */
 extern "C" void tt_sxs_flush(void);
@@ -7101,8 +7108,10 @@ static bool other_arch_image(const char *path)
 {
     int fd = tt_open_regular_ro(path);
     if (fd < 0) return false;
-    uint8_t h[4096];
-    ssize_t n = tt_pread_some(fd, h, sizeof h, 0);
+    struct FreeU8 { uint8_t *p; ~FreeU8() { free(p); } } hb{(uint8_t *)malloc(4096)};
+    if (!hb.p) { close(fd); return false; }
+    uint8_t *h = hb.p;
+    ssize_t n = tt_pread_some(fd, h, 4096, 0);
     close(fd);
     uint32_t pe = 0, clr = 0; uint16_t mach = 0;
     if (n <= 0 || !tt_pe_parse_coff(h, (size_t)n, &pe, &mach) || mach != (TT_64 ? 0x14C : 0x8664) || (uint64_t)pe + 26 > (uint64_t)n ||
@@ -7114,9 +7123,18 @@ static bool other_arch_image(const char *path)
     return !clr;
 }
 extern "C" bool tt_dos_device_lookup_drive(char drive_lower, char *out, size_t cap);
-static bool search_order(const char *name, char *out, size_t outsz, bool system, bool skip_stub, char (&other_hit)[4096])
-{
+struct SearchScratch {
+    char other_hit[4096];
     char fname[4096];
+    char dir[4096];
+    char sys[4096];
+    char wine_hit[4096];
+    char dos_tmp[PATH_MAX];
+};
+static bool search_order(const char *name, char *out, size_t outsz, bool system, bool skip_stub, SearchScratch &sc)
+{
+    char (&other_hit)[4096] = sc.other_hit;
+    char (&fname)[4096] = sc.fname;
     snprintf(fname, sizeof fname, "%s", name);
     const char *base = fname;
     for (const char *s = fname; *s; s++) if (*s == '\\' || *s == '/') base = s + 1;
@@ -7162,9 +7180,9 @@ static bool search_order(const char *name, char *out, size_t outsz, bool system,
     if (system) app_dir = user_dirs = set_dir = false, sys_dirs = true;
     if (!system && load_dir && real_hit(file_exists_ci(load_dir, fname, out, outsz))) return true;
     if (tt_main_module && tt_main_module->unix_path && app_dir) {
-        char dir[4096]; snprintf(dir, sizeof dir, "%s", tt_main_module->unix_path);
-        char *sl = strrchr(dir, '/'); if (sl) *sl = 0;
-        if (real_hit(file_exists_ci(dir, fname, out, outsz))) return true;
+        snprintf(sc.dir, sizeof sc.dir, "%s", tt_main_module->unix_path);
+        char *sl = strrchr(sc.dir, '/'); if (sl) *sl = 0;
+        if (real_hit(file_exists_ci(sc.dir, fname, out, outsz))) return true;
     }
     if (user_dirs)
         for (const user_dll_dir *d = user_dll_dirs; d; d = d->older)
@@ -7185,8 +7203,8 @@ static bool search_order(const char *name, char *out, size_t outsz, bool system,
      * x86 VC++ runtime live there, the 64-bit ones in system32 */
     /* in the case the prefix has it: a Wine-made one has windows/syswow64, where winetricks and Proton put the x86
      * runtimes (audit 6.6). Wine's own builtin files there are not native DLLs (Titania's builtins serve them). */
-    char sys[4096]; prefix_sys_dir(sys, sizeof sys);
-    char wine_hit[4096] = "";   /* the first Wine builtin file skipped: the last resort (wine_fallback_ok) */
+    char (&sys)[4096] = sc.sys; prefix_sys_dir(sys, sizeof sys);
+    char (&wine_hit)[4096] = sc.wine_hit;   /* the first Wine builtin file skipped: the last resort (wine_fallback_ok) */
     auto take = [&](bool found) {
         if (!real_hit(found)) return false;
         if (native_hit(fname, out)) return true;
@@ -7247,9 +7265,8 @@ static bool search_order(const char *name, char *out, size_t outsz, bool system,
         };
         static pthread_mutex_t path_cache_lk = PTHREAD_MUTEX_INITIALIZER;
         static path_dir_cache *g_path_cache;
-        auto is_dos_mapped = [](char drv) -> bool {
-            char dos_tmp[PATH_MAX];
-            return tt_dos_device_lookup_drive((char)(drv | 0x20), dos_tmp, sizeof dos_tmp);
+        auto is_dos_mapped = [&](char drv) -> bool {
+            return tt_dos_device_lookup_drive((char)(drv | 0x20), sc.dos_tmp, sizeof sc.dos_tmp);
         };
         const char *pfx = tt_prefix ? tt_prefix : "";
         std::string raw_key(path);
@@ -7336,10 +7353,11 @@ static bool search_order(const char *name, char *out, size_t outsz, bool system,
 }
 bool tt_loader::search_dll(const char *name, char *out, size_t outsz, bool system, bool skip_stub)
 {
-    char other_hit[4096] = "";
-    if (search_order(name, out, outsz, system, skip_stub, other_hit)) return true;
-    if (!*other_hit) return false;
-    snprintf(out, outsz, "%s", other_hit);
+    struct Drop { SearchScratch *p; ~Drop() { free(p); } } sc{(SearchScratch *)calloc(1, sizeof(SearchScratch))};
+    if (!sc.p) return false;
+    if (search_order(name, out, outsz, system, skip_stub, *sc.p)) return true;
+    if (!*sc.p->other_hit) return false;
+    snprintf(out, outsz, "%s", sc.p->other_hit);
     return true;
 }
 
@@ -7382,8 +7400,10 @@ static void file_scan(const char *path, std::vector<std::string> &imports, std::
     int fd = tt_open_regular_ro(path);
     if (fd < 0) return;
     auto rd = [&](uint64_t off, void *b, size_t n) { return tt_pread_all(fd, b, n, off); };
-    uint8_t h[4096];
-    ssize_t hn = tt_pread_some(fd, h, sizeof h, 0);
+    struct FreeU8 { uint8_t *p; ~FreeU8() { free(p); } } hb{(uint8_t *)malloc(4096)};
+    if (!hb.p) { close(fd); return; }
+    uint8_t *h = hb.p;
+    ssize_t hn = tt_pread_some(fd, h, 4096, 0);
     tt_pe_view pv{};
     if (hn < 0x40 || !tt_pe_parse(h, (size_t)hn, &pv, true)) { close(fd); return; }
     uint32_t imp = 0, rsrc = 0;
@@ -7454,10 +7474,13 @@ static void scan_closure(tt_module *exe, std::vector<std::pair<std::string, int>
 {
     if (!scan_hits) scan_hits = new (std::nothrow) std::vector<scan_hit>;
     if (!scan_hits) return;
+    struct FreeChar { char *p; ~FreeChar() { free(p); } } fb{(char *)malloc(4096)};
+    if (!fb.p) return;
+    char (&found)[4096] = *(char (*)[4096])fb.p;
     for (size_t i = 0; i < todo.size(); i++) {
         const std::string name = todo[i].first;
         const int from = todo[i].second;
-        char lname[64], low[tt::module_name_max], found[4096];
+        char lname[64], low[tt::module_name_max];
         base_name_lower(name.c_str(), lname, sizeof lname, true);
         if (!strncmp(lname, "api-ms-", 7) || !strncmp(lname, "ext-ms-", 7)) continue;
         DllOverride ovr = dll_override_mode(lname);
@@ -7657,17 +7680,19 @@ static bool check_exe_local_redirect(const char *name, bool known, bool from_api
                     g_exe_app_dir[dlen] = 0;
                     char want[512];
                     snprintf(want, sizeof want, "%s.local", sl + 1);
-                    char found[4096];
-                    if (file_exists_ci(g_exe_app_dir, want, found, sizeof found)) {
-                        struct stat st;
-                        if (stat(found, &st) == 0) {
-                            if (S_ISDIR(st.st_mode)) {
-                                snprintf(g_exe_local_dir, sizeof g_exe_local_dir, "%s", found);
-                                m = 2;
-                            } else {
-                                m = 1;
+                    if (char *found = (char *)malloc(4096)) {
+                        if (file_exists_ci(g_exe_app_dir, want, found, 4096)) {
+                            struct stat st;
+                            if (stat(found, &st) == 0) {
+                                if (S_ISDIR(st.st_mode)) {
+                                    snprintf(g_exe_local_dir, sizeof g_exe_local_dir, "%s", found);
+                                    m = 2;
+                                } else {
+                                    m = 1;
+                                }
                             }
                         }
+                        free(found);
                     }
                 }
             }
@@ -7742,9 +7767,18 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     bool builtin_only_dll = is_builtin_only(lname);
     /* A DLL the program has loaded is found before the overrides are read (Wine's order, too): they are in the program's
      * environment, which would be scanned on every LoadLibrary */
-    char sxs_path[4096] = "";
+    struct LoadPaths {
+        char sxs_path[4096];
+        char path[4096];
+        char bridge[4096];
+    };
+    struct LoadPathsGuard {
+        LoadPaths *p = nullptr;
+        bool ensure() { return p || (p = (LoadPaths *)calloc(1, sizeof(LoadPaths))) != nullptr; }
+        ~LoadPathsGuard() { free(p); }
+    } lp;
     bool sxs_missing = false;
-    bool sxs_found = !by_path && !from_apiset && !(builtin_only_dll && known) && tt_sxs_find_dll(sxs_importer, name, sxs_path, sizeof sxs_path, sxs_importer ? nullptr : &sxs_missing);   /* (an import takes the loaded one: not recorded, as before) */
+    bool sxs_found = !by_path && !from_apiset && !(builtin_only_dll && known) && lp.ensure() && tt_sxs_find_dll(sxs_importer, name, lp.p->sxs_path, sizeof lp.p->sxs_path, sxs_importer ? nullptr : &sxs_missing);   /* (an import takes the loaded one: not recorded, as before) */
     const bool by_name = !by_path && !sxs_found && strcmp(lname, "comctl32");
     tt_module *m = NULL;
     if (by_name) {   /* loaded and initialised: no wait for another thread's load */
@@ -7805,19 +7839,20 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     if (comctl32_v6) {
         m = __atomic_load_n(&comctl32_v6_mod, __ATOMIC_ACQUIRE);
     } else if (sxs_redirect) {
-        if (char *rp = realpath(sxs_path, NULL)) { m = module_by_file(rp); free(rp); }
+        if (char *rp = realpath(lp.p->sxs_path, NULL)) { m = module_by_file(rp); free(rp); }
     } else if (sxs_gone) {
-        m = module_of_gone_file(sxs_path);
+        m = module_of_gone_file(lp.p->sxs_path);
     } else if (!by_path && !by_name) {
         m = find_live_module_by_name_locked(name, from_apiset);
     }
     if (m && !module_dying(m)) return take(m);
     m = NULL;
-    if (sxs_redirect) { name = sxs_path; by_path = true; }
+    if (sxs_redirect) { name = lp.p->sxs_path; by_path = true; }
     /* API-set redirects and bare KnownDLLs (e.g. ucrtbase.dll, clbcatq.dll) resolve from system32/builtin only. */
     bool sys_only_disk = from_apiset || (known && !by_path && ovr == OVR_NONE);
 
-    char path[4096] = "";
+    if (!lp.ensure()) { pthread_mutex_unlock(&tt_loader_lock); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    char (&path)[4096] = lp.p->path;
     bool have_file = false, new_builtin = false;
     struct ScanOwner { bool on = false; ~ScanOwner() { if (on) scan_clear(); } } scan_owner;   /* this load's scan */
     bool direct_by_path = false;
@@ -7933,7 +7968,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     /* an anti-cheat client DLL the Proton runtime's bridge stands in for (src/anticheat.cpp; TITANIA_EAC, TITANIA_BATTLEYE) */
     char *stands_for = NULL;   /* the game's DLL a bridge is loaded for */
     if (!only_builtin && ovr != OVR_NATIVE_ONLY && (lname[0] == 'e' || lname[0] == 'b')) {
-        char bridge[4096];
+        char (&bridge)[4096] = lp.p->bridge;
         if (tt_anticheat_bridge(lname, have_file ? path : NULL, bridge, sizeof bridge)) {
             if (have_file) stands_for = strdup(path);
             snprintf(path, sizeof path, "%s", bridge);
@@ -8001,16 +8036,16 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
                 typedef DWORD (WINAPI *gfpn_t)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
                 auto gfpn = (gfpn_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
                 if (gfpn) {
-                    WCHAR full[1024];
-                    DWORD fn = gfpn(wn, 1024, full, nullptr);
-                    if (fn > 0 && fn < 1024) {
+                    WCHAR full[256];
+                    DWORD fn = gfpn(wn, 256, full, nullptr);
+                    if (fn > 0 && fn < 256) {
                         WCHAR *nw = (WCHAR *)tt_heap_alloc((fn + 1) * sizeof(WCHAR), false);
                         if (nw) {
                             memcpy(nw, full, (fn + 1) * sizeof(WCHAR));
                             tt_heap_free(m->win_path);
                             m->win_path = nw;
                         }
-                    } else if (fn >= 1024) {
+                    } else if (fn >= 256) {
                         WCHAR *nw = (WCHAR *)tt_heap_alloc((size_t)fn * sizeof(WCHAR), false);
                         if (nw) {
                             DWORD fn2 = gfpn(wn, fn, nw, nullptr);
@@ -9359,67 +9394,27 @@ void tt_diag_dump_flight_recorder(const char *reason)
     const tt_diag_sc_rec *s_ent = tt_diag_syscall_ring_peek(&s_start, &s_n);
 
     uint32_t tid = (uint32_t)syscall(SYS_gettid);
-    struct other_slot {
-        uint32_t tid;
-        const diag_fail_ring *fr;
-        uint32_t f_start, f_n, f_total;
-        const tt_diag_sc_rec *sc;
-        uint32_t s_start, s_n, s_total;
-        const volatile sig_atomic_t *s_writing;
-        const uint32_t *s_seq;
-    };
-    other_slot others[DIAG_SLOT_MAX];
-    uint32_t n_other = 0;
-    auto find_or_add = [&](uint32_t otid) -> other_slot * {
-        for (uint32_t j = 0; j < n_other; j++) if (others[j].tid == otid) return &others[j];
-        if (n_other >= DIAG_SLOT_MAX) return nullptr;
-        other_slot *o = &others[n_other++];
-        memset(o, 0, sizeof *o);
-        o->tid = otid;
-        return o;
-    };
-    /* Collect direct-syscall slots first so threads with direct syscall activity are never evicted by fail noise. */
     uint32_t ns_slots = tt_diag_syscall_slot_count();
-    for (uint32_t i = 0; i < ns_slots; i++) {
+    uint32_t nf_slots = __atomic_load_n(&diag_fail_next, __ATOMIC_ACQUIRE);
+    if (nf_slots > DIAG_SLOT_MAX) nf_slots = DIAG_SLOT_MAX;
+
+    bool has_other = false;
+    for (uint32_t i = 0; !has_other && i < ns_slots; i++) {
         uint32_t otid = 0, os_start = 0, os_n = 0, os_total = 0;
         const volatile sig_atomic_t *sw = nullptr;
         const uint32_t *sq = nullptr;
         const tt_diag_sc_rec *sc = tt_diag_syscall_slot_peek(i, &otid, &os_start, &os_n, &os_total, &sw, &sq);
-        if (!sc || otid == tid) continue;
-        other_slot *o = find_or_add(otid);
-        if (!o) continue;
-        o->sc = sc; o->s_start = os_start; o->s_n = os_n; o->s_total = os_total; o->s_writing = sw; o->s_seq = sq;
+        if (sc && otid != tid) has_other = true;
     }
-    uint32_t nf_slots = __atomic_load_n(&diag_fail_next, __ATOMIC_ACQUIRE);
-    if (nf_slots > DIAG_SLOT_MAX) nf_slots = DIAG_SLOT_MAX;
-    /* Pass 2: threads with non-cls=17 failures first; Pass 3: cls=17-only noise threads last. */
-    auto slot_only_cls17 = [](const diag_fail_ring *r, uint32_t total) -> bool {
-        uint32_t n = total < 32u ? total : 32u;
-        uint32_t st = total - n;
-        for (uint32_t j = 0; j < n; j++) {
-            const char *m = r->ent[(st + j) & 31u].msg;
-            bool is17 = !strncmp(m, "thdinfo:cls=17", 14) || !strncmp(m, "procinfo:cls=17", 15);
-            if (!is17) return false;
-        }
-        return n > 0;
-    };
-    for (int pass = 0; pass < 2; pass++) {
-        for (uint32_t i = 0; i < nf_slots; i++) {
-            if ((int)i == diag_fail_slot) continue;
-            const diag_fail_ring *r = &diag_fail_slots[i];
-            uint32_t otid = __atomic_load_n(&r->tid, __ATOMIC_ACQUIRE);
-            if (!otid || otid == tid || __atomic_load_n(&r->writing, __ATOMIC_ACQUIRE)) continue;
-            uint32_t total = __atomic_load_n(&r->seq, __ATOMIC_ACQUIRE);
-            if (!total) continue;
-            bool noise = slot_only_cls17(r, total);
-            if ((pass == 0 && noise) || (pass == 1 && !noise)) continue;
-            other_slot *o = find_or_add(otid);
-            if (!o) continue;
-            uint32_t n = total < 32u ? total : 32u;
-            o->fr = r; o->f_total = total; o->f_n = n; o->f_start = total - n;
-        }
+    for (uint32_t i = 0; !has_other && i < nf_slots; i++) {
+        if ((int)i == diag_fail_slot) continue;
+        const diag_fail_ring *r = &diag_fail_slots[i];
+        uint32_t otid = __atomic_load_n(&r->tid, __ATOMIC_ACQUIRE);
+        if (otid && otid != tid && !__atomic_load_n(&r->writing, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&r->seq, __ATOMIC_ACQUIRE))
+            has_other = true;
     }
-    if (!f_n && !s_n && !n_other) return;
+    if (!f_n && !s_n && !has_other) return;
 
     int fd = tt_process::tt_log_fd_cached();
     if (fd < 0) fd = 2;
@@ -9440,16 +9435,24 @@ void tt_diag_dump_flight_recorder(const char *reason)
     for (uint32_t i = 0; i < s_n; i++)
         diag_write_sc_rec(fd, tid, line, sizeof line, "  fr-sys #", s_ent[(s_start + i) & 63u]);
 
-    for (uint32_t k = 0; k < n_other; k++) {
-        const other_slot &o = others[k];
-        p = relay_append_str(line, sizeof line, 0, "  flight-recorder (other tid=");
-        p = relay_append_u64(line, sizeof line, p, o.tid);
-        p = relay_append_str(line, sizeof line, p, ", fails=");
-        p = relay_append_u64(line, sizeof line, p, o.f_n);
-        p = relay_append_str(line, sizeof line, p, ", syscalls=");
-        p = relay_append_u64(line, sizeof line, p, o.s_n);
-        p = relay_append_str(line, sizeof line, p, "):");
-        relay_write_line(fd, tid, line, p);
+    struct other_slot {
+        uint32_t tid;
+        const diag_fail_ring *fr;
+        uint32_t f_start, f_n, f_total;
+        const tt_diag_sc_rec *sc;
+        uint32_t s_start, s_n, s_total;
+        const volatile sig_atomic_t *s_writing;
+        const uint32_t *s_seq;
+    };
+    auto dump_other = [&](const other_slot &o) {
+        size_t lp2 = relay_append_str(line, sizeof line, 0, "  flight-recorder (other tid=");
+        lp2 = relay_append_u64(line, sizeof line, lp2, o.tid);
+        lp2 = relay_append_str(line, sizeof line, lp2, ", fails=");
+        lp2 = relay_append_u64(line, sizeof line, lp2, o.f_n);
+        lp2 = relay_append_str(line, sizeof line, lp2, ", syscalls=");
+        lp2 = relay_append_u64(line, sizeof line, lp2, o.s_n);
+        lp2 = relay_append_str(line, sizeof line, lp2, "):");
+        relay_write_line(fd, tid, line, lp2);
         for (uint32_t i = 0; i < o.f_n; i++) {
             diag_fail_rec copy;
             memcpy(&copy, &o.fr->ent[(o.f_start + i) & 31u], sizeof copy);
@@ -9468,6 +9471,58 @@ void tt_diag_dump_flight_recorder(const char *reason)
                 __atomic_load_n(o.s_seq, __ATOMIC_ACQUIRE) != o.s_total)
                 break;
             diag_write_sc_rec(fd, tid, line, sizeof line, "    fr-sys #", copy);
+        }
+    };
+
+    /* Stream other threads directly without a large stack table (async-signal-safe, < 1 KiB frame). */
+    uint64_t fail_dumped[(DIAG_SLOT_MAX + 63u) / 64u] = {};
+    /* Pass 1: direct-syscall slots first (paired with any matching fail ring). */
+    for (uint32_t i = 0; i < ns_slots; i++) {
+        other_slot o{};
+        o.sc = tt_diag_syscall_slot_peek(i, &o.tid, &o.s_start, &o.s_n, &o.s_total, &o.s_writing, &o.s_seq);
+        if (!o.sc || o.tid == tid) continue;
+        for (uint32_t fi = 0; fi < nf_slots; fi++) {
+            if ((int)fi == diag_fail_slot) continue;
+            const diag_fail_ring *r = &diag_fail_slots[fi];
+            if (__atomic_load_n(&r->tid, __ATOMIC_ACQUIRE) != o.tid) continue;
+            fail_dumped[fi >> 6] |= 1ull << (fi & 63u);
+            if (!__atomic_load_n(&r->writing, __ATOMIC_ACQUIRE)) {
+                uint32_t total = __atomic_load_n(&r->seq, __ATOMIC_ACQUIRE);
+                if (total) {
+                    uint32_t n = total < 32u ? total : 32u;
+                    o.fr = r; o.f_total = total; o.f_n = n; o.f_start = total - n;
+                }
+            }
+            break;
+        }
+        dump_other(o);
+    }
+    /* Pass 2: threads with non-cls=17 failures first; Pass 3: cls=17-only noise threads last. */
+    auto slot_only_cls17 = [](const diag_fail_ring *r, uint32_t total) -> bool {
+        uint32_t n = total < 32u ? total : 32u;
+        uint32_t st = total - n;
+        for (uint32_t j = 0; j < n; j++) {
+            const char *m = r->ent[(st + j) & 31u].msg;
+            bool is17 = !strncmp(m, "thdinfo:cls=17", 14) || !strncmp(m, "procinfo:cls=17", 15);
+            if (!is17) return false;
+        }
+        return n > 0;
+    };
+    for (int pass = 0; pass < 2; pass++) {
+        for (uint32_t i = 0; i < nf_slots; i++) {
+            if ((int)i == diag_fail_slot || (fail_dumped[i >> 6] & (1ull << (i & 63u)))) continue;
+            const diag_fail_ring *r = &diag_fail_slots[i];
+            uint32_t otid = __atomic_load_n(&r->tid, __ATOMIC_ACQUIRE);
+            if (!otid || otid == tid || __atomic_load_n(&r->writing, __ATOMIC_ACQUIRE)) continue;
+            uint32_t total = __atomic_load_n(&r->seq, __ATOMIC_ACQUIRE);
+            if (!total) continue;
+            bool noise = slot_only_cls17(r, total);
+            if ((pass == 0 && noise) || (pass == 1 && !noise)) continue;
+            fail_dumped[i >> 6] |= 1ull << (i & 63u);
+            other_slot o{};
+            uint32_t n = total < 32u ? total : 32u;
+            o.tid = otid; o.fr = r; o.f_total = total; o.f_n = n; o.f_start = total - n;
+            dump_other(o);
         }
     }
 }

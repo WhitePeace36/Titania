@@ -17,6 +17,7 @@
  * a device node there may be a SOCK_SEQPACKET socket, which carries reports both ways.
  */
 #include "hid.h"
+#include <new>
 #include "joystick.h"
 #include "com.h"
 #include "nt_io.h"
@@ -360,15 +361,22 @@ struct Parser {
 /* number of top-level collections (0 for a descriptor without any) */
 static int hid_top_collections(const uint8_t *desc, size_t len, bool *numbered)
 {
-    Parser p; p.want = -2;
-    p.parse(desc, len);
-    if (numbered) *numbered = p.numbered;
-    return p.ntop;
+    Parser *pp_p = new (std::nothrow) Parser();
+    if (!pp_p) return 0;
+    struct Drop { Parser *p; ~Drop() { delete p; } } drop{pp_p};
+    pp_p->want = -2;
+    pp_p->parse(desc, len);
+    if (numbered) *numbered = pp_p->numbered;
+    return pp_p->ntop;
 }
 /* preparsed data for top-level collection `want` (-1: no collections) */
 static bool hid_parse_collection(const uint8_t *desc, size_t len, int want, tt_hid_coll *out)
 {
-    Parser p; p.want = want;
+    Parser *pp_p = new (std::nothrow) Parser();
+    if (!pp_p) return false;
+    struct Drop { Parser *p; ~Drop() { delete p; } } drop{pp_p};
+    Parser &p = *pp_p;
+    p.want = want;
     p.parse(desc, len);
     if (p.bad) return false;
     out->pp = p.build(&out->pp_len);
@@ -1438,15 +1446,17 @@ static tt_hid_dev *scan_one(const char *sysname, const tt_si_policy &pol)
 {
     if (!exists(std::string(root_dev) + "/" + sysname)) return nullptr;
     std::string cls = std::string(root_sys) + "/" + sysname;
-    char real[PATH_MAX];
-    if (!realpath((cls + "/device").c_str(), real)) return nullptr;
-    std::string dev = real;
-    char uevent[4096];
-    if (!read_text(dev + "/uevent", uevent, sizeof uevent)) return nullptr;
+    char *rp = realpath((cls + "/device").c_str(), nullptr);
+    if (!rp) return nullptr;
+    std::string dev = rp;
+    free(rp);
+    struct FreeChar { char *p; ~FreeChar() { free(p); } } uev_buf{(char *)malloc(4096)};
+    if (!uev_buf.p || !read_text(dev + "/uevent", uev_buf.p, 4096)) return nullptr;
+    char *uevent = uev_buf.p;
     tt_hid_dev *d = tt::zalloc<tt_hid_dev>();
     snprintf(d->sysname, sizeof d->sysname, "%s", sysname);
     snprintf(d->node, sizeof d->node, "%s/%s", root_dev, sysname);
-    snprintf(d->syspath, sizeof d->syspath, "%s", real);
+    snprintf(d->syspath, sizeof d->syspath, "%s", dev.c_str());
     d->iface = -1;
     d->if_class[0] = 3;
     char uniq[128] = "", phys[128] = "";
@@ -1502,7 +1512,7 @@ static tt_hid_dev *scan_one(const char *sysname, const tt_si_policy &pol)
     do { fd = open((dev + "/report_descriptor").c_str(), O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd >= 0) {
         constexpr size_t MAX_REPORT_DESC = 65536;
-        uint8_t buf[4096]; ssize_t r;
+        uint8_t buf[1024]; ssize_t r;
         while (desc.size() < MAX_REPORT_DESC) {
             size_t want = std::min<size_t>(sizeof buf, MAX_REPORT_DESC - desc.size());
             r = read(fd, buf, want);
@@ -1554,10 +1564,11 @@ int tt_hid_refresh(void)
     std::vector<Probe> probes;
     probes.reserve(names.size());
     for (auto &n : names) {
-        char real[PATH_MAX];
-        if (exists(std::string(root_dev) + "/" + n) &&
-            realpath((std::string(root_sys) + "/" + n + "/device").c_str(), real))
+        if (!exists(std::string(root_dev) + "/" + n)) continue;
+        if (char *real = realpath((std::string(root_sys) + "/" + n + "/device").c_str(), nullptr)) {
             probes.push_back({ n, real });
+            free(real);
+        }
     }
     tt_si_policy pol;
     if (!probes.empty()) tt_si_load_policy(pol);

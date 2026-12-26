@@ -1932,7 +1932,7 @@ struct MapiMemoryStream final : IStream_ {
             cur_pos = pos_;
             pthread_mutex_unlock(&mu_);
             uint8_t *dst = (uint8_t *)pv;
-            uint8_t chunk[16384];
+            uint8_t chunk[2048];
             while (got < cb) {
 #if TT_64
                 if ((uint64_t)cur_pos > (uint64_t)INT64_MAX) {
@@ -1966,7 +1966,7 @@ struct MapiMemoryStream final : IStream_ {
             pthread_mutex_unlock(&mu_);
         } else {
             uint8_t *dst = (uint8_t *)pv;
-            uint8_t chunk[16384];
+            uint8_t chunk[2048];
             while (got < cb) {
                 size_t want = 0;
                 pthread_mutex_lock(&mu_);
@@ -2005,7 +2005,7 @@ struct MapiMemoryStream final : IStream_ {
             cur_pos = pos_;
             pthread_mutex_unlock(&mu_);
             const uint8_t *src = (const uint8_t *)pv;
-            uint8_t chunk[16384];
+            uint8_t chunk[2048];
             while (put < cb) {
 #if TT_64
                 if ((uint64_t)cur_pos > (uint64_t)INT64_MAX) {
@@ -2190,10 +2190,10 @@ static bool decompress_lzfu(const uint8_t *in, size_t in_len, std::vector<uint8_
     }
     if (magic != 0x75465A4Cu) /* 'LZFu' */
         return false;
-    uint8_t dict[4096];
-    memset(dict, 0, sizeof(dict));
+    std::unique_ptr<uint8_t[]> dict(new (std::nothrow) uint8_t[4096]());
+    if (!dict) return false;
     size_t dpos = sizeof(LZFU_INIT_DICT) - 1; /* 207 */
-    memcpy(dict, LZFU_INIT_DICT, dpos);
+    memcpy(dict.get(), LZFU_INIT_DICT, dpos);
     out.clear();
     size_t max_out = std::min<size_t>(raw_size ? (size_t)raw_size : MAX_MAPI_STREAM_BYTES, MAX_MAPI_STREAM_BYTES);
     out.reserve(std::min<size_t>(max_out, 1u << 20));

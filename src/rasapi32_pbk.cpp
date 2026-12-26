@@ -140,7 +140,7 @@ DWORD read_fd(int fd, file &f)
     if (fstat(fd, &st) || !S_ISREG(st.st_mode)) return ERROR_CANNOT_OPEN_PHONEBOOK;
     if ((uint64_t)st.st_size > PBK_MAX) return ERROR_CANNOT_LOAD_PHONEBOOK;
     f.bytes.clear();
-    char buf[16384];
+    char buf[2048];
     for (;;) {
         ssize_t n = read(fd, buf, sizeof buf);
         if (n < 0 && errno == EINTR) continue;

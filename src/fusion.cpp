@@ -547,7 +547,7 @@ static bool files_equal_fd(int fd1, int fd2)
     if (st1.st_dev == st2.st_dev && st1.st_ino == st2.st_ino) return true;
     if (st1.st_size != st2.st_size) return false;
     if (lseek(fd1, 0, SEEK_SET) < 0 || lseek(fd2, 0, SEEK_SET) < 0) return false;
-    uint8_t b1[8192], b2[8192];
+    uint8_t b1[1024], b2[1024];
     off_t rem = st1.st_size;
     while (rem > 0) {
         size_t chunk = (size_t)std::min<off_t>(rem, (off_t)sizeof b1);
@@ -2865,7 +2865,7 @@ static bool copy_fd_to_temp_in_dir(int in_fd, int dst_dir_fd, const std::string 
     int out_fd = openat_eintr(dst_dir_fd, tmp_name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (out_fd < 0) return false;
 
-    uint8_t buf[16384];
+    uint8_t buf[2048];
     bool ok = true;
     for (;;) {
         ssize_t n = read(in_fd, buf, sizeof buf);

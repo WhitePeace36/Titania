@@ -838,7 +838,7 @@ static bool cups_submit(tt_print_job *j)
                     const char *fmt = is_pdf ? "application/pdf" : "application/vnd.cups-raw";
                     if (c->StartDestDocument(http, dest, dinfo, job_id, title.c_str(), fmt, (int)opts.size(), opts.data(), 1) == 100 /* HTTP_STATUS_CONTINUE */) {
                         ok = (lseek(j->spool_fd, 0, SEEK_SET) == 0);
-                        char buf[16384];
+                        char buf[2048];
                         while (ok) {
                             ssize_t r = read(j->spool_fd, buf, sizeof(buf));
                             if (r < 0 && errno == EINTR) continue;
@@ -1707,12 +1707,14 @@ static WINAPI BOOL tt_AbortPrinter(HANDLE hp)
  * put the spool file, or ScheduleJob's read/unlink, outside the prefix); walks dir's actual case from tt_prefix_path */
 static int spool_dir_fd(const char *dir, bool create)
 {
-    char root[4096];
-    if (!*tt_prefix_path(root, sizeof root, nullptr, "drive_c")) { errno = ENOENT; return -1; }
+    char *root = (char *)malloc(4096);
+    if (!root) { errno = ENOMEM; return -1; }
+    if (!*tt_prefix_path(root, 4096, nullptr, "drive_c")) { free(root); errno = ENOENT; return -1; }
     size_t rlen = strlen(root);
-    if (!dir || strncmp(dir, root, rlen) != 0 || dir[rlen] != '/') { errno = ENOENT; return -1; }
+    if (!dir || strncmp(dir, root, rlen) != 0 || dir[rlen] != '/') { free(root); errno = ENOENT; return -1; }
     int fd;
     do { fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    free(root);
     if (fd < 0) return -1;
     const char *p = dir + rlen + 1;
     while (*p) {
@@ -1746,8 +1748,10 @@ static BOOL add_job(HANDLE hp, DWORD level, void *buf, DWORD cb, DWORD *needed, 
     struct addjob_info_1 { void *Path; DWORD JobId; };
     /* the spool file lies in the spooler's directory, as on Windows (%SystemRoot%\System32\spool\PRINTERS\NNNNN.SPL;
      * exempt from WOW64 redirection), never in the host's $TMPDIR: that path named host directories to the program */
-    char dir[4096];
-    if (!*tt_prefix_path(dir, sizeof dir, nullptr, "drive_c/windows/system32/spool/PRINTERS")) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
+    struct FreeChar { char *p; ~FreeChar() { free(p); } } dir_buf{(char *)malloc(4096)};
+    if (!dir_buf.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    char *dir = dir_buf.p;
+    if (!*tt_prefix_path(dir, 4096, nullptr, "drive_c/windows/system32/spool/PRINTERS")) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
     int dfd = spool_dir_fd(dir, true);
     if (dfd < 0) { tt_set_last_error(errno_error(errno)); return FALSE; }
     /* the name made in the opened directory itself (/proc/self/fd: no path component is looked up again) */

@@ -55,8 +55,11 @@ std::string apps_dir() { return data_home() + "/applications"; }
 
 std::string self_exe()
 {
-    char b[PATH_MAX];
-    return tt_exe_link_path("/proc/self/exe", b) ? b : "titania";   /* (written down: the new file after an update) */
+    char *b = (char *)malloc(PATH_MAX);
+    if (!b) return "titania";
+    std::string r = tt_exe_link_path("/proc/self/exe", b) ? b : "titania";   /* (written down: the new file after an update) */
+    free(b);
+    return r;
 }
 
 void mkdirs(const std::string &p)
@@ -78,7 +81,7 @@ bool read_file_bounded(const std::string &p, std::string &out, bool *not_found_o
     struct stat st = {};
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
     out.clear();
-    char buf[16384];
+    char buf[2048];
     ssize_t n;
     for (;;) {
         n = read(fd, buf, sizeof buf);

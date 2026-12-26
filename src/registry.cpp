@@ -1631,7 +1631,7 @@ static RawText *read_file_raw(FILE *f, int *err)
         return rt;
     }
     std::string tmp;
-    char buf[16384];
+    char buf[1024];
     size_t r;
     while ((r = fread(buf, 1, sizeof buf, f)) > 0) tmp.append(buf, r);
     if (ferror(f)) { if (err) *err = EIO; return nullptr; }
@@ -1652,7 +1652,7 @@ uint64_t load_text(Key *root, FILE *f, bool live = false, bool *saw_sd = nullptr
 
     Key *cur = nullptr, *prev_raw_key = nullptr;
     /* a key's path mostly begins as the one before it: its walk goes on at the last key both have */
-    char16_t last_buf[512];
+    char16_t last_buf[256];
     size_t last_len = 0;
     u16 last_heap;
     const char16_t *last_ptr = last_buf;
@@ -1670,7 +1670,7 @@ uint64_t load_text(Key *root, FILE *f, bool live = false, bool *saw_sd = nullptr
             if ((k = child(k, { path.data() + at, e - at }, true, nullptr, false, live))) on_path.push_back({ e, k });
             at = e;
         }
-        if (path.size() <= 512) {
+        if (path.size() <= 256) {
             if (!path.empty()) memcpy(last_buf, path.data(), path.size() * sizeof(char16_t));
             last_ptr = last_buf;
             last_len = path.size();
@@ -1766,7 +1766,7 @@ uint64_t load_text(Key *root, FILE *f, bool live = false, bool *saw_sd = nullptr
             rb--;
             const char *kp = (trim - llen) + 1;
             /* Fast ASCII path unescape directly onto stack (no std::string/u16 alloc for ~99.9% of keys) */
-            char16_t pbuf[512];
+            char16_t pbuf[256];
             size_t pn = 0;
             bool fast = true;
             for (const char *s = kp; s < rb; s++) {
@@ -1776,7 +1776,7 @@ uint64_t load_text(Key *root, FILE *f, bool live = false, bool *saw_sd = nullptr
                     ch = *++s;
                     if (ch != '\\' && ch != '"') { fast = false; break; }
                 }
-                if ((signed char)ch <= 0 || pn == 512) { fast = false; break; }
+                if ((signed char)ch <= 0 || pn == 256) { fast = false; break; }
                 pbuf[pn++] = (char16_t)ch;
             }
             if (fast) {
@@ -4435,8 +4435,11 @@ Key top_key;
 u16 mount_name(const Key *root);
 std::string hive_lock_dir()
 {
-    char b[PATH_MAX];
-    return tt_shared_run_dir("reg-hives", b, sizeof b) ? std::string(b) : std::string();
+    char *b = (char *)malloc(PATH_MAX);
+    if (!b) return std::string();
+    std::string r = tt_shared_run_dir("reg-hives", b, PATH_MAX) ? std::string(b) : std::string();
+    free(b);
+    return r;
 }
 std::string mount_hold_lock_path(const Key *root)
 {
@@ -4457,9 +4460,11 @@ std::string app_file_lock_path(const std::string &path)
     std::string canon = path;
     size_t sl = path.rfind('/');
     if (sl != std::string::npos) {
-        char rp[PATH_MAX];
         std::string pd = sl ? path.substr(0, sl) : "/";
-        if (realpath(pd.c_str(), rp)) canon = std::string(rp) + path.substr(sl);
+        if (char *rp = realpath(pd.c_str(), nullptr)) {
+            canon = std::string(rp) + path.substr(sl);
+            free(rp);
+        }
     }
     uint64_t h = tt_fnv1a_64(canon.data(), canon.size());
     char b[64];

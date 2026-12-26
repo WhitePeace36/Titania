@@ -603,8 +603,11 @@ std::vector<ns *> nss;
 
 std::string pipe_dir(void)
 {
-    char b[PATH_MAX];
-    return tt_shared_run_dir("titania-pipes", b, sizeof b) ? b : "/nonexistent/titania-pipes";   /* none: no pipe opens */
+    char *b = (char *)malloc(PATH_MAX);
+    if (!b) return "/nonexistent/titania-pipes";
+    std::string r = tt_shared_run_dir("titania-pipes", b, PATH_MAX) ? b : "/nonexistent/titania-pipes";   /* none: no pipe opens */
+    free(b);
+    return r;
 }
 /* <dir>/<hash of the lowercased name>: any name fits sun_path, "a/b" and "a\b" stay apart */
 std::string pipe_base(const char *name)
@@ -1414,7 +1417,7 @@ static void stream_drain_voids_locked(tt_pipe *p, int fd, ns_slot *sl, DWORD *ca
         }
     }
     if (!(sq & end_bit(STREAM_VOID, from_server))) return;
-    char trash[16384];
+    char trash[2048];
     for (;;) {
         uint64_t rd = __atomic_load_n(p->server ? &sl->s_rd : &sl->c_rd, __ATOMIC_SEQ_CST);
         uint64_t skip = 0, until = UINT64_MAX;
@@ -4399,7 +4402,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
     if (!lk(fd, F_OFD_SETLK, F_WRLCK, 0)) { close(fd); unlink(sp.c_str()); unguard(p->n); return 0; }
     unguard(p->n);
     const char *src = (const char *)buf;
-    char chunk[8192];
+    char chunk[2048];
     size_t wtot = 0;
     tt_fd_fill(fd, n);   /* (writes alone may take a huge page; no room: they say so) */
     while (wtot < n) {
@@ -5519,7 +5522,7 @@ static void end_disconnect(tt_object *o, tt_pipe *p, bool writes_wait)
         unguard(p->n);
         {   /* what nobody reads any more: whoever waits for room in the socket, or until a long message is taken, finds this end closed. In
              * one go: a read of another thread could take such a message in between, and its rest would stay here */
-            char gone[4096];
+            char gone[1024];
             tt::ScopedLock l(p->rl);
             while (fd >= 0 && recv(fd, gone, sizeof gone, MSG_DONTWAIT) > 0) {}
             p->left_drop();

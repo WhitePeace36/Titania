@@ -16325,3 +16325,13 @@ src/dbghelp.cpp                      ^test_stk64k_p2u_1440\b
 src/dxva2.cpp                        ^test_stk64k_p2u_1440\b
 src/gdi_region.cpp                   ^test_stk64k_p2u_1440\b
 tests/test_stk64k_p2u_1440.c         ^test_stk64k_p2u_1440\b
+src/loader.cpp                           ^test_stk64k_p1_1440\b
+src/registry.cpp                         ^test_stk64k_p1_1440\b
+src/hid.cpp                              ^test_stk64k_p1_1440\b
+src/winspool.cpp                         ^test_stk64k_p1_1440\b
+src/share.cpp                            ^test_stk64k_p1_1440\b
+src/fusion.cpp                           ^test_stk64k_p1_1440\b
+src/uri_handler.cpp                      ^test_stk64k_p1_1440\b
+src/pipe.cpp                             ^test_stk64k_p1_1440\b
+src/mapi32.cpp                           ^test_stk64k_p1_1440\b
+src/rasapi32_pbk.cpp                     ^test_stk64k_p1_1440\b
