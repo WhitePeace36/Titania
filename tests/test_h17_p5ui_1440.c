@@ -75,8 +75,12 @@ static int is_guest_rw(const void *p)
  * ========================================================================= */
 static const GUID kCLSID_FileOpenDialog =
     { 0xdc1c5a9c, 0xe88a, 0x4dde, { 0xa5, 0xa1, 0x60, 0xf8, 0x2a, 0x20, 0xae, 0xf7 } };
+static const GUID kCLSID_FileSaveDialog =
+    { 0xc0b4e2f3, 0xba21, 0x4773, { 0x8d, 0xba, 0x33, 0x5e, 0xc9, 0x46, 0xeb, 0x8b } };
 static const GUID kIID_IFileDialog =
     { 0x42f85136, 0xdb7e, 0x439c, { 0x85, 0xf1, 0xe4, 0x07, 0x5d, 0x13, 0x5f, 0xc8 } };
+static const GUID kIID_IFileSaveDialog =
+    { 0x84bccd23, 0x5fde, 0x4cdb, { 0xae, 0xa4, 0xaf, 0x64, 0xb8, 0x3d, 0x78, 0xab } };
 static const GUID kIID_IShellItemFilter =
     { 0x2659b475, 0xeeb8, 0x48b7, { 0x8f, 0x07, 0xb3, 0x78, 0x81, 0x0f, 0x48, 0xcf } };
 
@@ -108,6 +112,7 @@ typedef struct IFileDialogVtbl_h17 {
     HRESULT (WINAPI *SetClientGuid)(void *, REFGUID);
     HRESULT (WINAPI *ClearClientData)(void *);
     HRESULT (WINAPI *SetFilter)(void *, void *);
+    HRESULT (WINAPI *SetSaveAsItem)(void *, void *);
 } IFileDialogVtbl_h17;
 
 typedef struct IFileDialog_h17 {
@@ -132,6 +137,7 @@ typedef struct FakeShellItem {
     int called;
     int raise_exc;
     int out_ptr_guest_rw;
+    const WCHAR *ret_path;
 } FakeShellItem;
 
 static HRESULT WINAPI fsi_qi(void *self, REFIID iid, void **out) { (void)self; (void)iid; if (out) *out = NULL; return E_NOINTERFACE; }
@@ -151,8 +157,10 @@ static HRESULT WINAPI fsi_get_name(void *self, DWORD sigdn, LPWSTR *ppsz)
         s->rem_after_release = (LONG)d->lpVtbl->Release(d);
     }
     if (s->raise_exc) RaiseException(H17_TEST_EXC, 0, 0, NULL);
-    LPWSTR w = (LPWSTR)CoTaskMemAlloc(16 * sizeof(WCHAR));
-    if (w) lstrcpyW(w, L"C:\\testdir");
+    const WCHAR *src = s->ret_path ? s->ret_path : L"C:\\testdir";
+    SIZE_T n = (SIZE_T)(lstrlenW(src) + 1);
+    LPWSTR w = (LPWSTR)CoTaskMemAlloc(n * sizeof(WCHAR));
+    if (w) memcpy(w, src, n * sizeof(WCHAR));
     *ppsz = w;
     return w ? S_OK : E_OUTOFMEMORY;
 }
@@ -270,6 +278,34 @@ static void test_h17h3_comdlg(void)
         CHECK(caught && g_exc_code == H17_TEST_EXC, "H17H-3d SetFilter SEH caught=%d code=0x%08lx", caught, (unsigned long)g_exc_code);
         ULONG final_ref = dlg->lpVtbl->Release(dlg);
         CHECK(final_ref == 0, "H17H-3d no SelfPin leak after SEH unwind (final_ref=%lu)", (unsigned long)final_ref);
+    }
+
+    /* 3e: SaveDialog::SetSaveAsItem self-release UAF + SEH unwind (rev-h17-p5-ui R1) */
+    WCHAR tmp_dir[MAX_PATH] = { 0 }, tmp_file[MAX_PATH] = { 0 };
+    DWORD td_len = GetTempPathW(MAX_PATH, tmp_dir);
+    UINT tf_ok = td_len > 0 ? GetTempFileNameW(tmp_dir, L"h17", 0, tmp_file) : 0;
+    CHECK(tf_ok != 0, "GetTempFileNameW for SetSaveAsItem");
+    if (tf_ok) {
+        IFileDialog_h17 *sdlg = NULL;
+        hr = CoCreateInstance(&kCLSID_FileSaveDialog, NULL, CLSCTX_INPROC_SERVER, &kIID_IFileSaveDialog, (void **)&sdlg);
+        CHECK(hr == S_OK && sdlg != NULL, "CoCreateInstance FileSaveDialog (3e) hr=0x%08lx", (unsigned long)hr);
+        if (sdlg) {
+            FakeShellItem si = { &g_fsi_vtbl, sdlg, -1, 0, 0, 0, tmp_file };
+            hr = sdlg->lpVtbl->SetSaveAsItem(sdlg, &si);
+            CHECK(hr == S_OK, "H17H-3e SetSaveAsItem hr=0x%08lx", (unsigned long)hr);
+            CHECK(si.called == 1, "H17H-3e SetSaveAsItem GetDisplayName called=%d", si.called);
+            CHECK(si.rem_after_release >= 1, "H17H-3e SetSaveAsItem SelfPin: Release() returned %ld (expected >=1)", (long)si.rem_after_release);
+        }
+        sdlg = NULL;
+        hr = CoCreateInstance(&kCLSID_FileSaveDialog, NULL, CLSCTX_INPROC_SERVER, &kIID_IFileSaveDialog, (void **)&sdlg);
+        if (sdlg) {
+            FakeShellItem si = { &g_fsi_vtbl, NULL, -1, 0, 1, 0, tmp_file };
+            int caught = CATCH_EXC(sdlg->lpVtbl->SetSaveAsItem(sdlg, &si));
+            CHECK(caught && g_exc_code == H17_TEST_EXC, "H17H-3e SetSaveAsItem SEH caught=%d code=0x%08lx", caught, (unsigned long)g_exc_code);
+            ULONG rem = sdlg->lpVtbl->Release(sdlg);
+            CHECK(rem == 0, "H17H-3e SetSaveAsItem no SelfPin leak on SEH unwind (rem=%lu)", (unsigned long)rem);
+        }
+        DeleteFileW(tmp_file);
     }
 }
 

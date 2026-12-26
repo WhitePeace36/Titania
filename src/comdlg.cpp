@@ -3152,15 +3152,27 @@ public:
     HRESULT WINAPI SetSaveAsItem(IShellItem_ *si) override
     {
         if (!si) { name_.clear(); has_name_ = false; return S_OK; }
-        wstr p = item_path(si);
-        if (p.empty()) return (HRESULT)0x800401E5 /* MK_E_NOOBJECT */;
-        typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
-        auto gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
-        DWORD attr = gfa ? gfa(p.c_str()) : 0xFFFFFFFFu;
-        if (attr == 0xFFFFFFFFu || (attr & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */))
-            return (HRESULT)0x800401E5 /* MK_E_NOOBJECT */;
-        folder_ = dir_part(p); name_ = name_part(p); has_name_ = true;
-        return S_OK;
+        tt::UnwindUndo self_undo(static_cast<IFileSaveDialog_ *>(this), [](void *p) { static_cast<IFileSaveDialog_ *>(p)->Release(); });
+        AddRef();
+        HRESULT hr = S_OK;
+        {
+            wstr p = item_path(si);
+            if (p.empty()) {
+                hr = (HRESULT)0x800401E5 /* MK_E_NOOBJECT */;
+            } else {
+                typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
+                auto gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
+                DWORD attr = gfa ? gfa(p.c_str()) : 0xFFFFFFFFu;
+                if (attr == 0xFFFFFFFFu || (attr & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */)) {
+                    hr = (HRESULT)0x800401E5 /* MK_E_NOOBJECT */;
+                } else {
+                    folder_ = dir_part(p); name_ = name_part(p); has_name_ = true;
+                }
+            }
+        }
+        self_undo.end();
+        Release();
+        return hr;
     }
     HRESULT WINAPI SetProperties(void *) override { return S_OK; }
     HRESULT WINAPI SetCollectedProperties(void *, BOOL) override { return S_OK; }
