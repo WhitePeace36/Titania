@@ -14,6 +14,7 @@
  * masking, fragments, ping/pong, the close handshake) is done here, as Windows' winhttp does it.
  */
 #include "http.h"
+void tt_http_set_upload_size(tt_http_req *r, uint64_t optlen, DWORD total, bool allow_ignore_ff);   /* src/http.cpp */
 #include "util/unwind_undo.h"
 #include "crypt_int.h"
 #include "nt_io.h"
@@ -1188,12 +1189,8 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
         r->hold_send = h->cb && (h->mask & 0x10 /* SENDING_REQUEST */);   /* tt_http_send_go once the callback returned */
         pthread_mutex_unlock(&h->mu);
     }
-    bool has_chunked = false;
-    for (const auto &kv : r->headers)
-        if (!strcasecmp(kv.first.c_str(), "Transfer-Encoding") && strcasestr(kv.second.c_str(), "chunked"))
-            has_chunked = true;
-    r->chunked_upload = has_chunked && (total == 0 || total == 0xFFFFFFFFu /* WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH */);
-    r->upload_total = r->chunked_upload ? optlen : (total < optlen ? optlen : total);
+    /* WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH is 0 in winhttp.h (also accept 0xFFFFFFFFu): honor chunked or explicit Content-Length */
+    tt_http_set_upload_size(r, optlen, total, true);
     r->up = std::move(up_copy);
     r->up_pos = 0;
     bool ok = tt_http_start(r);
@@ -1369,8 +1366,8 @@ static WINAPI BOOL tt_WinHttpReceiveResponse(void *r, void *reserved)
     if (!h->req || !tt_http_is_started(h->req) || __atomic_load_n(&h->send_failed, __ATOMIC_ACQUIRE)) {
         tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return FALSE;
     }
-    tt_http_end_upload(h->req);
     if (!h->async) {
+        tt_http_end_upload(h->req);
         notify(h.get(), 0x40 /* RECEIVING_RESPONSE */, nullptr, 0);
         if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_WINHTTP(17)); return FALSE; }
         if (!tt_http_wait_headers(h->req)) { tt_set_last_error(secure_failure(h.get(), map_err(tt_http_get_err(h->req)))); return FALSE; }
@@ -1388,6 +1385,7 @@ static WINAPI BOOL tt_WinHttpReceiveResponse(void *r, void *reserved)
     whandle *hp = h.get();
     if (!post_job(hp, [hp] {
         if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) return;
+        tt_http_end_upload(hp->req);
         notify(hp, 0x40 /* RECEIVING_RESPONSE */, nullptr, 0);
         if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) return;
         if (!tt_http_wait_headers(hp->req)) { fail_async(hp, 1 /* API_RECEIVE_RESPONSE */, map_err(tt_http_get_err(hp->req))); return; }

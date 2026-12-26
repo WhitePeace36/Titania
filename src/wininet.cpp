@@ -11,6 +11,7 @@
  * Cookies live for the process (not persisted).
  */
 #include "http.h"
+void tt_http_set_upload_size(tt_http_req *r, uint64_t optlen, DWORD total, bool allow_ignore_ff);   /* src/http.cpp */
 #include "crypt_int.h"
 #include "nls.h"
 #include "util/stdcall_takes.h"
@@ -612,7 +613,7 @@ void pick_credentials(inet *h, tt_http_req *r)
 }
 
 /* the request's transfer from its settings; false with the error set */
-bool start(inet *h, const std::string &extra_headers, const void *body, DWORD body_len, DWORD total)
+bool start(inet *h, const std::string &extra_headers, const void *body, DWORD body_len, DWORD total, bool streamed = false)
 {
     if (__atomic_load_n(&h->closed, __ATOMIC_SEQ_CST)) { tt_set_last_error(ERR(17) /* OPERATION_CANCELLED */); return false; }
     tt::TryBuf up_copy;
@@ -664,7 +665,8 @@ bool start(inet *h, const std::string &extra_headers, const void *body, DWORD bo
     { pthread_mutex_lock(&g_opt_mu); r->max_conns = g_max_conns[0]; pthread_mutex_unlock(&g_opt_mu); }
     r->share = tt_http_share_global();
     r->want_tls = true;   /* the secure-server cache records every https response, also after an http -> https redirect */
-    r->upload_total = total;
+    if (streamed) tt_http_set_upload_size(r, body_len, total, false);
+    else { r->chunked_upload = false; r->upload_total = total < body_len ? body_len : total; }
     r->up = std::move(up_copy);
     r->up_pos = 0;
     bool ok = tt_http_start(r);
@@ -1580,9 +1582,8 @@ template <class C> static BOOL send_ex(void *r, inet_buffers<C> *in)
             first = in_copy.dwBufferLength;
         }
         total = in_copy.dwBufferTotal;
-        if (total < first) total = first;
     }
-    if (!start(h.get(), hd, buf, first, total)) return FALSE;
+    if (!start(h.get(), hd, buf, first, total, true)) return FALSE;
     h->send_ex_failed.store(false, std::memory_order_release);
     inet *hp = h.get();
     return run(hp, [hp] {
@@ -1687,6 +1688,7 @@ static BOOL end_request(void *r)
     inet *hp = h.get();
     return run(hp, [hp] {
         if (hp->send_ex_failed.load(std::memory_order_acquire)) return (DWORD)ERR(17) /* ERROR_INTERNET_OPERATION_CANCELLED */;
+        tt_http_end_upload(hp->req);
         if (!tt_http_wait_sent(hp->req, hp->req->upload_total)) return map_err(tt_http_get_err(hp->req));
         notify(hp, 40 /* RECEIVING_RESPONSE */, nullptr, 0);
         if (!tt_http_wait_headers(hp->req)) return map_err(tt_http_get_err(hp->req));

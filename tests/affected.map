@@ -13949,3 +13949,8 @@ src/mfwriter.cpp                     ^test_sib_post107_1440\b
 src/dwrite_fontset.cpp               ^test_sib_post107_1440\b
 src/kernel32_heap.cpp                ^test_sib_post107_1440\b
 tests/test_sib_post107_1440.c        ^test_sib_post107_1440\b
+# test_newworld_http_1440: New World P0 WinHttpSendRequest total=0 + Content-Length, WinINet HttpSendRequestEx Content-Length + H14F-8 chunked, premature upload EOF
+src/winhttp.cpp                      ^test_newworld_http_1440\b
+src/wininet.cpp                      ^test_newworld_http_1440\b
+src/http.cpp                         ^test_newworld_http_1440\b
+tests/test_newworld_http_1440.c      ^test_newworld_http_1440\b

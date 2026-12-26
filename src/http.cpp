@@ -9,6 +9,7 @@
  * buffered up to BODY_MAX; beyond that the transfer pauses until the program reads.
  */
 #include "http.h"
+#include "util/ascii.h"
 #include "util/filetime.h"
 #include "util/host_clock.h"
 #include "util/guest_copy.h"
@@ -1210,11 +1211,16 @@ size_t on_upload(char *p, size_t sz, size_t n, void *u)
 {
     tt_http_req *r = ((xfer *)u)->r;
     pthread_mutex_lock(&r->mu);
-    while (!r->cancel && r->up_pos == r->up.size() &&
-           (r->chunked_upload ? !r->upload_eof : r->up_sent < r->upload_total))
+    while (!r->cancel && !r->upload_eof && r->up_pos == r->up.size() &&
+           (r->chunked_upload || r->up_sent < r->upload_total))
         pthread_cond_wait(&r->cv, &r->mu);
     if (r->cancel) { pthread_mutex_unlock(&r->mu); return CURL_READFUNC_ABORT; }
     size_t k = r->up.size() - r->up_pos;
+    if (!k && !r->chunked_upload && r->upload_eof && r->up_sent < r->upload_total) {
+        if (r->err == TT_HTTP_OK && !r->headers_done) r->err = TT_HTTP_RESET;
+        pthread_mutex_unlock(&r->mu);
+        return CURL_READFUNC_ABORT;
+    }
     if (k > sz * n) k = sz * n;
     if (k) {
         memcpy(p, r->up.data() + r->up_pos, k);
@@ -2196,6 +2202,42 @@ void tt_ws_free(tt_ws_conn *c)
     if (c->wake >= 0) close(c->wake);
     pthread_mutex_destroy(&c->io);
     delete c;
+}
+
+void tt_http_set_upload_size(tt_http_req *r, uint64_t optlen, DWORD total, bool allow_ignore_ff)
+{
+    bool has_chunked = false;
+    for (const auto &kv : r->headers)
+        if (!tt_ascii_strcasecmp(kv.first.c_str(), "Transfer-Encoding") && strcasestr(kv.second.c_str(), "chunked"))
+            has_chunked = true;
+    const bool ignore_total = total == 0 || (allow_ignore_ff && total == 0xFFFFFFFFu);
+    r->chunked_upload = has_chunked && ignore_total;
+    if (r->chunked_upload) {
+        r->upload_total = optlen;
+        return;
+    }
+    if (ignore_total) {
+        uint64_t cl = 0;
+        for (const auto &kv : r->headers) {
+            if (tt_ascii_strcasecmp(kv.first.c_str(), "Content-Length")) continue;
+            const char *p = kv.second.c_str(), *e = p + kv.second.size();
+            while (p < e && (*p == ' ' || *p == '\t')) p++;
+            while (e > p && (e[-1] == ' ' || e[-1] == '\t')) e--;
+            if (p == e) continue;
+            uint64_t n = 0;
+            bool ok = true;
+            for (; p < e; p++) {
+                if (*p < '0' || *p > '9') { ok = false; break; }
+                uint64_t d = (uint64_t)(*p - '0');
+                if (n > ((uint64_t)INT64_MAX - d) / 10) { ok = false; break; }
+                n = n * 10 + d;
+            }
+            if (ok) cl = n;
+        }
+        r->upload_total = cl > optlen ? cl : optlen;
+        return;
+    }
+    r->upload_total = (uint64_t)total < optlen ? optlen : (uint64_t)total;
 }
 
 bool tt_http_start(tt_http_req *r)
