@@ -597,6 +597,64 @@ static LONG WINAPI advise_longjmp_cb(LPVOID ctx, ULONG c, void *n)
     return 0;
 }
 
+/* R1 review regression helpers: guest free longjmp, alloc longjmp, re-entrant Release + RO out-ptr */
+static int g_r1_free_calls = 0;
+static int g_r1_alloc_calls = 0;
+static void *g_r1_rel_target = NULL;
+static void *g_r1_ro_page = NULL;
+static int g_r1_ro_on_call = 0;
+static int g_r1_alloc_longjmp = 0;
+static int g_r1_free_longjmp = 0;
+
+static LONG WINAPI r1_guest_alloc(ULONG cb, LPVOID *out)
+{
+    g_r1_alloc_calls++;
+    if (g_r1_alloc_longjmp) longjmp(g_mapi_jb, 2);
+    *out = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cb ? cb : 16);
+    if (g_r1_rel_target) {
+        void *t = g_r1_rel_target;
+        g_r1_rel_target = NULL;
+        ULONG (WINAPI *rel)(void *) = ((ULONG (WINAPI **)(void *))(*(void **)t))[2];
+        rel(t);
+    }
+    if (g_r1_ro_page && g_r1_alloc_calls == g_r1_ro_on_call) {
+        DWORD oldp = 0;
+        VirtualProtect(g_r1_ro_page, 4096, PAGE_READONLY, &oldp);
+    }
+    return *out ? S_OK : (LONG)0x8007000E;
+}
+
+static LONG WINAPI r1_guest_alloc_more(ULONG cb, LPVOID obj, LPVOID *out)
+{
+    (void)obj;
+    *out = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cb ? cb : 16);
+    return *out ? S_OK : (LONG)0x8007000E;
+}
+
+static ULONG WINAPI r1_guest_free(LPVOID p)
+{
+    g_r1_free_calls++;
+    if (p) HeapFree(GetProcessHeap(), 0, p);
+    if (g_r1_free_longjmp) longjmp(g_mapi_jb, 3);
+    return 0;
+}
+
+static HRESULT WINAPI fp_setprops_ok(void *t, ULONG c, SPropValue_T *vals, SPropProblemArray_T **probs)
+{
+    (void)t; (void)c; (void)vals; (void)probs;
+    return S_OK;
+}
+
+static const FakePropVtbl g_fake_prop_ok_vtbl = {
+    fp_qi, fp_addref, fp_release,
+    (HRESULT (WINAPI *)(void *, HRESULT, ULONG, void **))fp_stub,
+    (HRESULT (WINAPI *)(void *, ULONG))fp_stub,
+    (HRESULT (WINAPI *)(void *, SPropTagArray_T *, ULONG, ULONG *, SPropValue_T **))fp_stub,
+    (HRESULT (WINAPI *)(void *, ULONG, SPropTagArray_T **))fp_stub,
+    (HRESULT (WINAPI *)(void *, ULONG, const GUID *, ULONG, ULONG, void **))fp_stub,
+    fp_setprops_ok
+};
+
 static void test_mapi32(void)
 {
     HMODULE h = LoadLibraryA("mapi32.dll");
@@ -805,6 +863,123 @@ static void test_mapi32(void)
                 CHECK(0, "H15M-28 OnNotify did not unwind");
             }
             CHECK(((fn_rel)vt[2])(sink) == 0, "H15M-28 OnNotify refcount after longjmp must be 0");
+        }
+    }
+
+    /* R1 review pins: guest free longjmp in CopyTo & HrAddColumnsEx, CopyTo lpExclude unwind,
+     * SetProps re-entrant Release + RO out-ptr, HrGetPropAccess partial poke reset, chunked mem Read */
+    if (pCreateIProp) {
+        typedef HRESULT (WINAPI *fn_setp)(void *, ULONG, SPropValue_T *, SPropProblemArray_T **);
+        typedef HRESULT (WINAPI *fn_copyto)(void *, ULONG, const GUID *, SPropTagArray_T *, ULONG_PTR, void *, const GUID *, LPVOID, ULONG, SPropProblemArray_T **);
+        typedef HRESULT (WINAPI *fn_getacc)(void *, SPropTagArray_T **, ULONG **);
+        typedef ULONG   (WINAPI *fn_rel)(void *);
+
+        /* 1) CopyTo guest free_ longjmp on normal return must unwind self-pin cleanly */
+        void *ip1 = NULL;
+        if (pCreateIProp(NULL, r1_guest_alloc, r1_guest_alloc_more, r1_guest_free, NULL, &ip1) == S_OK && ip1) {
+            void **vt = *(void ***)ip1;
+            ((fn_setp)vt[8])(ip1, 1, &dummy_prop, NULL);
+            FakePropObj ok_dst = { &g_fake_prop_ok_vtbl };
+            g_r1_alloc_calls = 0; g_r1_free_calls = 0; g_r1_rel_target = NULL;
+            g_r1_ro_page = NULL; g_r1_alloc_longjmp = 0; g_r1_free_longjmp = 1;
+            if (setjmp(g_mapi_jb) == 0) {
+                ((fn_copyto)vt[10])(ip1, 0, NULL, NULL, 0, NULL, NULL, &ok_dst, 0, NULL);
+                CHECK(0, "R1-2 CopyTo free longjmp did not unwind");
+            }
+            g_r1_free_longjmp = 0;
+            CHECK(g_r1_free_calls == 1, "R1-2 CopyTo free calls=%d", g_r1_free_calls);
+            CHECK(((fn_rel)vt[2])(ip1) == 0, "R1-2 CopyTo refcount after free longjmp must be 0");
+        }
+
+        /* 2) CopyTo with lpExclude unwinding inside guest alloc_ */
+        void *ip2 = NULL;
+        if (pCreateIProp(NULL, r1_guest_alloc, r1_guest_alloc_more, r1_guest_free, NULL, &ip2) == S_OK && ip2) {
+            void **vt = *(void ***)ip2;
+            ((fn_setp)vt[8])(ip2, 1, &dummy_prop, NULL);
+            FakePropObj ok_dst = { &g_fake_prop_ok_vtbl };
+            SPropTagArray_T excl = { 1, { 0x00020003u } };
+            g_r1_alloc_calls = 0; g_r1_alloc_longjmp = 1; g_r1_free_longjmp = 0;
+            if (setjmp(g_mapi_jb) == 0) {
+                ((fn_copyto)vt[10])(ip2, 0, NULL, &excl, 0, NULL, NULL, &ok_dst, 0, NULL);
+                CHECK(0, "R1-3 CopyTo excl alloc longjmp did not unwind");
+            }
+            g_r1_alloc_longjmp = 0;
+            CHECK(((fn_rel)vt[2])(ip2) == 0, "R1-3 CopyTo excl refcount after alloc longjmp must be 0");
+        }
+
+        /* 3) SetProps re-entrant Release + RO lppProblems -> must call snapshotted fn_free without UAF */
+        void *ro_page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        void *ip3 = NULL;
+        if (ro_page && pCreateIProp(NULL, r1_guest_alloc, r1_guest_alloc_more, r1_guest_free, NULL, &ip3) == S_OK && ip3) {
+            void **vt = *(void ***)ip3;
+            SPropValue_T bad_prop = { 0x0001000Au /* PT_ERROR */, 0, { 0 } };
+            g_r1_alloc_calls = 0; g_r1_free_calls = 0; g_r1_rel_target = ip3;
+            g_r1_ro_page = ro_page; g_r1_ro_on_call = 1; g_r1_alloc_longjmp = 0; g_r1_free_longjmp = 0;
+            CHECK(((fn_setp)vt[8])(ip3, 1, &bad_prop, (SPropProblemArray_T **)ro_page) == S_OK,
+                  "R1-4 SetProps re-entrant Release + RO out");
+            CHECK(g_r1_rel_target == NULL && g_r1_free_calls == 1, "R1-4 SetProps freed=%d", g_r1_free_calls);
+        }
+
+        /* 4) HrGetPropAccess partial poke failure resets *lppTags to NULL */
+        if (ro_page) {
+            DWORD oldp = 0;
+            VirtualProtect(ro_page, 4096, PAGE_READWRITE, &oldp);
+            void *ip4 = NULL;
+            if (pCreateIProp(NULL, r1_guest_alloc, r1_guest_alloc_more, r1_guest_free, NULL, &ip4) == S_OK && ip4) {
+                void **vt = *(void ***)ip4;
+                ((fn_setp)vt[8])(ip4, 1, &dummy_prop, NULL);
+                SPropTagArray_T *tags_out = (SPropTagArray_T *)(uintptr_t)0x1234;
+                g_r1_alloc_calls = 0; g_r1_free_calls = 0; g_r1_rel_target = NULL;
+                g_r1_ro_page = ro_page; g_r1_ro_on_call = 2; g_r1_alloc_longjmp = 0; g_r1_free_longjmp = 0;
+                HRESULT hr = ((fn_getacc)vt[16])(ip4, &tags_out, (ULONG **)ro_page);
+                CHECK(hr == (HRESULT)0x80070057 && tags_out == NULL && g_r1_free_calls == 2,
+                      "R1-5 HrGetPropAccess partial poke hr=0x%lx tags=%p freed=%d",
+                      (unsigned long)hr, (void *)tags_out, g_r1_free_calls);
+                ((fn_rel)vt[2])(ip4);
+            }
+            VirtualFree(ro_page, 0, MEM_RELEASE);
+        }
+        g_r1_ro_page = NULL;
+    }
+
+    /* 5) HrAddColumnsEx guest free_fn longjmp unwind */
+    if (pHrAddCols) {
+        FakeTblVtbl tv;
+        for (int i = 0; i < 10; i++) tv.slots[i] = (void *)fp_stub;
+        tv.slots[0] = (void *)fp_qi; tv.slots[1] = (void *)fp_addref; tv.slots[2] = (void *)fp_release;
+        tv.slots[7] = (void *)ft_setcols; tv.slots[8] = (void *)ft_querycols;
+        FakeTblObj ftbl = { &tv };
+        SPropTagArray_T cols = { 1, { 0x00010003u } };
+        g_r1_alloc_calls = 0; g_r1_free_calls = 0; g_r1_alloc_longjmp = 0; g_r1_free_longjmp = 1;
+        if (setjmp(g_mapi_jb) == 0) {
+            pHrAddCols(&ftbl, &cols, r1_guest_alloc, r1_guest_free, NULL);
+            CHECK(0, "R1-2 HrAddColumnsEx free longjmp did not unwind");
+        }
+        g_r1_free_longjmp = 0;
+        CHECK(g_r1_free_calls == 1, "R1-2 HrAddColumnsEx free calls=%d", g_r1_free_calls);
+    }
+
+    /* 6) MapiMemoryStream chunked (>16 KiB) in-memory Read */
+    if (pOpenStm) {
+        void *stm = NULL;
+        if (pOpenStm(NULL, NULL, 0, NULL, NULL, &stm) == S_OK && stm) {
+            void **vt = *(void ***)stm;
+            typedef HRESULT (WINAPI *fn_read)(void *, void *, ULONG, ULONG *);
+            typedef HRESULT (WINAPI *fn_write)(void *, const void *, ULONG, ULONG *);
+            typedef HRESULT (WINAPI *fn_seek)(void *, LARGE_INTEGER, DWORD, ULARGE_INTEGER *);
+            typedef ULONG   (WINAPI *fn_rel)(void *);
+            BYTE *wbuf = (BYTE *)HeapAlloc(GetProcessHeap(), 0, 40000);
+            BYTE *rbuf = (BYTE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 40000);
+            for (int i = 0; i < 40000; i++) wbuf[i] = (BYTE)((i * 37) & 0xFF);
+            ULONG wr = 0, rd = 0;
+            CHECK(((fn_write)vt[4])(stm, wbuf, 40000, &wr) == S_OK && wr == 40000, "R1-6 mem Write 40KB");
+            LARGE_INTEGER z; z.QuadPart = 0;
+            ((fn_seek)vt[5])(stm, z, 0, NULL);
+            CHECK(((fn_read)vt[3])(stm, rbuf, 40000, &rd) == S_OK && rd == 40000 && memcmp(wbuf, rbuf, 40000) == 0,
+                  "R1-6 mem Read 40KB rd=%lu", (unsigned long)rd);
+            HeapFree(GetProcessHeap(), 0, wbuf);
+            HeapFree(GetProcessHeap(), 0, rbuf);
+            ((fn_rel)vt[2])(stm);
         }
     }
 }
