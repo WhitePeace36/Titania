@@ -345,7 +345,7 @@ static int check_all_nops(const BYTE *p, size_t n)
     return 1;
 }
 
-static int run_child_fb(void)
+static int run_child_fb(int check_u32_thunk)
 {
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
     HMODULE kb = GetModuleHandleA("kernelbase.dll");
@@ -354,8 +354,9 @@ static int run_child_fb(void)
     const BYTE *kb_gpa = (const BYTE *)GetProcAddress(kb, "GetProcAddress");
     uintptr_t kcb_rva = self_u32_kcb_rva();
     const BYTE *u32_kcb = kcb_rva ? (const BYTE *)u32 + kcb_rva + 0x80 : NULL;
-    CHECK(k32_gpa && kb_gpa && u32_kcb, "child-fb resolve exports");
-    if (!k32_gpa || !kb_gpa || !u32_kcb) return 1;
+    const BYTE *u32_iw = (const BYTE *)GetProcAddress(u32, "IsWindow");
+    CHECK(k32_gpa && kb_gpa && u32_kcb && u32_iw, "child-fb resolve exports");
+    if (!k32_gpa || !kb_gpa || !u32_kcb || !u32_iw) return 1;
 
     CHECK(check_all_nops(k32_gpa + 14, 10),
           "FILEBACK-CLOBBER: kernel32!GetProcAddress+14 patch was overwritten (first=%02x %02x)",
@@ -366,6 +367,11 @@ static int run_child_fb(void)
     CHECK(check_all_nops(u32_kcb, 6),
           "FILEBACK-CLOBBER: user32 .text (u32_kcb+0x80) patch was overwritten (first=%02x %02x)",
           u32_kcb[0], u32_kcb[1]);
+    if (check_u32_thunk) {
+        CHECK(check_all_nops(u32_iw, 6),
+              "FILEBACK-CLOBBER: materialized user32!IsWindow thunk patch was overwritten (first=%02x %02x)",
+              u32_iw[0], u32_iw[1]);
+    }
 
     char *mbuf = (char *)malloc(512 * 1024);
     long fd = mbuf ? linux_openat_ro("/proc/self/maps") : -1;
@@ -382,6 +388,10 @@ static int run_child_fb(void)
               "kernelbase!GetProcAddress not file-backed after early patch");
         CHECK(maps_has_vma(mbuf, (uintptr_t)u32_kcb, "r-x", "/user32.dll"),
               "user32 .text not file-backed after early patch");
+        if (check_u32_thunk) {
+            CHECK(maps_has_vma(mbuf, (uintptr_t)u32_iw, "r-x", "/user32.dll"),
+                  "user32!IsWindow thunk not file-backed after early patch");
+        }
     }
     free(mbuf);
     return g_fail != 0;
@@ -435,7 +445,7 @@ static void find_child_builtins_via_maps(unsigned long lpid, long mfd, HMODULE p
     free(mbuf);
 }
 
-static void test_fileback_clobber(void)
+static void test_fileback_clobber_one(int with_relay)
 {
     HMODULE pk32 = GetModuleHandleA("kernel32.dll");
     HMODULE pkb = GetModuleHandleA("kernelbase.dll");
@@ -446,17 +456,14 @@ static void test_fileback_clobber(void)
     char self[MAX_PATH] = "";
     CHECK(GetModuleFileNameA(NULL, self, sizeof self) > 0, "GetModuleFileNameA");
     char cmd[MAX_PATH + 32];
-    snprintf(cmd, sizeof cmd, "\"%s\" child-fb", self);
+    snprintf(cmd, sizeof cmd, "\"%s\" %s", self, with_relay ? "child-fb-relay" : "child-fb");
 
-    SetEnvironmentVariableA("TITANIA_TEST_HOOKS", "1");
-    SetEnvironmentVariableA("TITANIA_TEST_SLOW_DLL", "version.dll");
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof si); si.cb = sizeof si;
     memset(&pi, 0, sizeof pi);
     BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
-    SetEnvironmentVariableA("TITANIA_TEST_SLOW_DLL", NULL);
-    CHECK(ok, "spawn child-fb (err=%lu)", (unsigned long)GetLastError());
+    CHECK(ok, "spawn %s (err=%lu)", with_relay ? "child-fb-relay" : "child-fb", (unsigned long)GetLastError());
     if (!ok) return;
 
     unsigned long lpid = linux_id((unsigned long)pi.dwProcessId);
@@ -473,23 +480,26 @@ static void test_fileback_clobber(void)
     }
     DWORD found_ms = GetTickCount() - t0;
     CHECK(r_k32 && r_kb && r_u32 && found_ms < 450,
-          "found child modules during tt_load_exe before file-back (ms=%lu k32=%p kb=%p u32=%p)",
-          (unsigned long)found_ms, (void *)r_k32, (void *)r_kb, (void *)r_u32);
+          "found child modules during tt_load_exe before file-back (relay=%d ms=%lu k32=%p kb=%p u32=%p)",
+          with_relay, (unsigned long)found_ms, (void *)r_k32, (void *)r_kb, (void *)r_u32);
     if (mfd >= 0 && r_k32 && r_kb && r_u32) {
         uintptr_t rva_k32 = (uintptr_t)GetProcAddress(pk32, "GetProcAddress") - (uintptr_t)pk32;
         uintptr_t rva_kb = (uintptr_t)GetProcAddress(pkb, "GetProcAddress") - (uintptr_t)pkb;
         uintptr_t rva_u32_kcb = self_u32_kcb_rva();
-        CHECK(rva_u32_kcb != 0, "resolve parent user32 kcb rva");
+        uintptr_t rva_u32_iw = (uintptr_t)GetProcAddress(pu32, "IsWindow") - (uintptr_t)pu32;
+        CHECK(rva_u32_kcb != 0 && rva_u32_iw != 0, "resolve parent user32 rvas");
         CHECK(proc_mem_patch_nops(mfd, r_k32 + rva_k32 + 14, 10), "early /proc/pid/mem patch kernel32!GetProcAddress+14");
         CHECK(proc_mem_patch_nops(mfd, r_kb + rva_kb, 6), "early /proc/pid/mem patch kernelbase!GetProcAddress");
         if (rva_u32_kcb) CHECK(proc_mem_patch_nops(mfd, r_u32 + rva_u32_kcb + 0x80, 6), "early /proc/pid/mem patch user32 .text (u32_kcb+0x80)");
+        if (with_relay && rva_u32_iw) CHECK(proc_mem_patch_nops(mfd, r_u32 + rva_u32_iw, 6), "early /proc/pid/mem patch materialized user32!IsWindow thunk");
     }
     if (mfd >= 0) linux_close(mfd);
 
     DWORD w = WaitForSingleObject(pi.hProcess, 10000);
     DWORD ec = 99;
     GetExitCodeProcess(pi.hProcess, &ec);
-    CHECK(w == WAIT_OBJECT_0 && ec == 0, "child-fb failed (wait=%lu ec=%lu)", (unsigned long)w, (unsigned long)ec);
+    CHECK(w == WAIT_OBJECT_0 && ec == 0, "%s failed (wait=%lu ec=%lu)",
+          with_relay ? "child-fb-relay" : "child-fb", (unsigned long)w, (unsigned long)ec);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
 }
@@ -533,7 +543,8 @@ int main(int argc, char **argv)
 
     if (argc > 1 && !strcmp(argv[1], "child-gpac")) return run_child_gpac();
 #ifdef _WIN64
-    if (argc > 1 && !strcmp(argv[1], "child-fb")) return run_child_fb();
+    if (argc > 1 && !strcmp(argv[1], "child-fb")) return run_child_fb(0);
+    if (argc > 1 && !strcmp(argv[1], "child-fb-relay")) return run_child_fb(1);
 #endif
 
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
@@ -544,7 +555,7 @@ int main(int argc, char **argv)
     /* Run EOS raw-mprotect hook test BEFORE anything calls VirtualProtect on kernelbase/ntdll */
     if (k32 && kb && nt) test_eos_raw_mprotect_hooks(k32, kb, nt);
 #ifdef _WIN64
-    test_fileback_clobber();
+    test_fileback_clobber_one(argc > 1 && !strcmp(argv[1], "relay"));
 #endif
     test_non_ac_gpac_child();
 

@@ -5428,27 +5428,29 @@ struct saved_text_page {
 };
 /* Snapshot any 4 KiB .text page in [rva_lo, rva_hi) that already differs from the on-disk system32 image
  * (e.g. early inline hooks written by an injected native Linux module) so MAP_FIXED never clobbers them. */
-static void save_modified_text_pages(const uint8_t *base, int fd, uint32_t rva_lo, uint32_t rva_hi,
+static bool save_modified_text_pages(const uint8_t *base, int fd, uint32_t rva_lo, uint32_t rva_hi,
                                      std::vector<saved_text_page> &saved)
 {
     uint8_t disk_pg[0x1000];
     for (uint32_t pg = rva_lo & ~0xFFFu; pg < rva_hi; pg += 0x1000u) {
-        if (pread_eintr(fd, disk_pg, sizeof disk_pg, (off_t)pg) != (ssize_t)sizeof disk_pg) continue;
+        if (pread_eintr(fd, disk_pg, sizeof disk_pg, (off_t)pg) != (ssize_t)sizeof disk_pg) return false;
         if (memcmp(disk_pg, base + pg, sizeof disk_pg) != 0) {
             saved.emplace_back();
             saved.back().rva = pg;
             memcpy(saved.back().bytes, base + pg, sizeof disk_pg);
         }
     }
+    return true;
 }
-static void save_prebuilt_text_pages(const uint8_t *base, int fd, const builtin_layout &L,
+static bool save_prebuilt_text_pages(const uint8_t *base, int fd, const builtin_layout &L,
                                      std::vector<saved_text_page> &saved)
 {
-    if (L.body) save_modified_text_pages(base, fd, L.body_rva, L.body_rva + 0x1000u, saved);
-    if (L.stubs && L.stubs_span) save_modified_text_pages(base, fd, L.stubs_rva, L.stubs_rva + L.stubs_span, saved);
-    if (L.nt_body) save_modified_text_pages(base, fd, L.nt_body_rva, L.nt_body_rva + 0x1000u, saved);
-    if (L.raise) save_modified_text_pages(base, fd, L.raise_rva, L.raise_rva + 0x1000u, saved);
-    if (L.u32_data) save_modified_text_pages(base, fd, L.u32_kcb_rva, L.u32_kcb_rva + 0x1000u, saved);
+    if (L.body && !save_modified_text_pages(base, fd, L.body_rva, L.body_rva + 0x1000u, saved)) return false;
+    if (L.stubs && L.stubs_span && !save_modified_text_pages(base, fd, L.stubs_rva, L.stubs_rva + L.stubs_span, saved)) return false;
+    if (L.nt_body && !save_modified_text_pages(base, fd, L.nt_body_rva, L.nt_body_rva + 0x1000u, saved)) return false;
+    if (L.raise && !save_modified_text_pages(base, fd, L.raise_rva, L.raise_rva + 0x1000u, saved)) return false;
+    if (L.u32_data && !save_modified_text_pages(base, fd, L.u32_kcb_rva, L.u32_kcb_rva + 0x1000u, saved)) return false;
+    return true;
 }
 static void restore_saved_text_pages(uint8_t *base, const std::vector<saved_text_page> &saved)
 {
@@ -5512,8 +5514,9 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
                 uint8_t hdr[0x1000];
                 memcpy(hdr, d.base, sizeof hdr);
                 std::vector<saved_text_page> saved_text;
-                if (published) save_prebuilt_text_pages(d.base, fd, L, saved_text);
-                bool ok = mprotect(d.table, L.table_span, PROT_READ | PROT_WRITE) == 0;
+                bool read_ok = !published || save_prebuilt_text_pages(d.base, fd, L, saved_text);
+                if (!read_ok) log_file_back_skip(n, path, "failed to read disk image");
+                bool ok = read_ok && mprotect(d.table, L.table_span, PROT_READ | PROT_WRITE) == 0;
                 if (ok) {
                     const base_eat_tbl *te = (const base_eat_tbl *)(const void *)(tt_base_eat_blob + pre->tbl_off);
                     for (uint32_t k = 0; k < pre->n_tbl; k++) {
@@ -5554,7 +5557,6 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
             tt_nosuspend_leave();
         }
     }
-    const bool was_built = (__atomic_load_n(&d.state, __ATOMIC_ACQUIRE) == 2);
     tt_lazy_export_dir(d.base + L.dir_rva, 1);
     if (fd < 0) return;
     /* The file may be another runtime's or stale (write_image failed, kept or renamed one in between): its thunks
@@ -5597,12 +5599,18 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
         return;
     }
     munmap(probe, 0x1000);
-    /* When proof==1 skipped the full memcmp and the DLL was already published/built, preserve any patched
+    /* When proof==1 skipped the full memcmp and the DLL was already published, preserve any patched
      * .text pages (e.g. early inline hooks) across MAP_FIXED so they stay intact and file-backed. */
     std::vector<saved_text_page> saved_text;
     if (proof == 1 && published) {
-        if (was_built && L.text_end <= map_len) save_modified_text_pages(d.base, fd, LAZY_TEXT_AT, L.text_end, saved_text);
-        else save_prebuilt_text_pages(d.base, fd, L, saved_text);
+        bool read_ok = (__atomic_load_n(&d.state, __ATOMIC_ACQUIRE) == 2 && L.text_end <= map_len)
+                       ? save_modified_text_pages(d.base, fd, LAZY_TEXT_AT, L.text_end, saved_text)
+                       : save_prebuilt_text_pages(d.base, fd, L, saved_text);
+        if (!read_ok) {
+            log_file_back_skip(n, path, "failed to read disk image");
+            close(fd);
+            return;
+        }
     }
     uint8_t hdr[0x1000];
     memcpy(hdr, d.base, sizeof hdr);
