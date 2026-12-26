@@ -325,9 +325,11 @@ void tt_crt_told_version(unsigned major, unsigned minor, unsigned build)   /* as
     crt_winmajor = major; crt_winminor = minor; crt_winver = major << 8 | minor; crt_osver = build;
     crtdll_basemajor = build >> 8; crtdll_baseminor = build & 0xFF;
 }
+static int pgmptr_ready;
+static pthread_mutex_t pgmptr_lock = PTHREAD_MUTEX_INITIALIZER;
 static void build_pgmptr(void)
 {
-    if (__atomic_load_n(&crt_wpgmptr, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&pgmptr_ready, __ATOMIC_ACQUIRE)) return;
     typedef DWORD (WINAPI *gmfn_t)(HMODULE, WCHAR *, DWORD);
     WCHAR *w = (WCHAR *)calloc(32768, sizeof(WCHAR));
     if (!w) return;
@@ -335,9 +337,19 @@ static void build_pgmptr(void)
     DWORD n = ((gmfn_t)tt_builtin_export_hookable(&s_gmfn, "kernel32", "GetModuleFileNameW"))(NULL, w, 32768);
     w[n < 32768 ? n : 32767] = 0;
     char *a = tt_w2acp(w, -1);   /* _pgmptr: the ANSI code page */
-    WCHAR *expected = NULL;
-    if (__atomic_compare_exchange_n(&crt_wpgmptr, &expected, w, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) __atomic_store_n(&crt_pgmptr, a, __ATOMIC_RELEASE);
-    else { free(w); free(a); }
+    if (!a) { free(w); return; }
+    {
+        tt::ScopedLock lk(pgmptr_lock);
+        if (!__atomic_load_n(&pgmptr_ready, __ATOMIC_RELAXED)) {
+            crt_wpgmptr = w;
+            crt_pgmptr = a;
+            __atomic_store_n(&pgmptr_ready, 1, __ATOMIC_RELEASE);
+            w = nullptr;
+            a = nullptr;
+        }
+    }
+    free(w);
+    free(a);
 }
 static CDECL char **tt___p__pgmptr(void) { build_pgmptr(); return &crt_pgmptr; }
 static CDECL WCHAR **tt___p__wpgmptr(void) { build_pgmptr(); return &crt_wpgmptr; }
@@ -917,6 +929,8 @@ template <crt_dll D> static CDECL __attribute__((no_stack_protector)) void *tt__
 /* operator new: the new handler until it gives up, then NULL (msvcrt.dll does not throw); the cold path off the fast one */
 static WINAPI __attribute__((noinline, cold)) void *new_failed_ms(size_t n)
 {
+    const size_t heap_maxreq = (size_t)-1 & ~(size_t)0x1F;
+    if (n > heap_maxreq) { errno = ENOMEM; return nullptr; }
     for (;;) {
         if (!tt__callnewh(n)) { errno = ENOMEM; return nullptr; }
         if (void *p = tt_heap_alloc_ms(n ? n : 1, false)) return p;

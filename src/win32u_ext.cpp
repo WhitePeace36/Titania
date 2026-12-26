@@ -3523,16 +3523,19 @@ static WINAPI LRESULT tt_NtUserMessageCall(HWND hwnd, UINT msg, WPARAM wparam, L
         if (!result_info || !w32_read_val((const W32_SEND_MSG_TIMEOUT_PARAMS *)result_info, &tp) ||
             !w32_probe_w(result_info, sizeof(tp))) return 0;
         LRESULT ok = 0;
-        ULONG_PTR msg_res = 0;
+        tt::GuestScratch<ULONG_PTR> msg_res;
+        if (!msg_res) return 0;
+        *msg_res.ptr = 0;
         if (ansi) {
             W32_FN(LRESULT, "user32", SendMessageTimeoutA, HWND, UINT, WPARAM, LPARAM, UINT, UINT, ULONG_PTR *);
-            ok = fn ? fn(hwnd, msg, wparam, lparam, tp.flags, tp.timeout, &msg_res) : 0;
+            ok = fn ? fn(hwnd, msg, wparam, lparam, tp.flags, tp.timeout, msg_res.ptr) : 0;
         } else {
             W32_FN(LRESULT, "user32", SendMessageTimeoutW, HWND, UINT, WPARAM, LPARAM, UINT, UINT, ULONG_PTR *);
-            ok = fn ? fn(hwnd, msg, wparam, lparam, tp.flags, tp.timeout, &msg_res) : 0;
+            ok = fn ? fn(hwnd, msg, wparam, lparam, tp.flags, tp.timeout, msg_res.ptr) : 0;
         }
+        ULONG_PTR rval = *msg_res.ptr;
         ((W32_SEND_MSG_TIMEOUT_PARAMS *)result_info)->result = (ULONG_PTR)ok;
-        return ok ? (LRESULT)msg_res : 0;
+        return ok ? (LRESULT)rval : 0;
     }
     case 0x02b7: { /* NtUserSendNotifyMessage */
         if (ansi) {
@@ -4550,9 +4553,11 @@ static WINAPI ULONG_PTR tt_NtUserGetDisplayConfigBufferSizes(ULONG_PTR a1, ULONG
 /* two arguments: the number of modes has no place in them */
 static WINAPI LONG tt_NtUserGetDisplayConfigBufferSizes(UINT flags, UINT *paths)
 {
-    UINT modes = 0;
+    tt::GuestScratch<UINT> modes;
+    if (!modes) return ERROR_NOT_ENOUGH_MEMORY;
+    *modes.ptr = 0;
     W32_FN(LONG, "user32", GetDisplayConfigBufferSizes, UINT, UINT *, UINT *);
-    return fn ? fn(flags, paths, &modes) : 0;
+    return fn ? fn(flags, paths, modes.ptr) : 0;
 }
 #endif
 static WINAPI ULONG_PTR tt_NtUserGetDoubleClickTime(void) { W32_FN(ULONG_PTR, "user32", GetDoubleClickTime, void); return fn ? fn() : 0; }
@@ -4834,7 +4839,7 @@ static const void *w32_job_key(HANDLE hJob, tt::Ref &pin)
     pin = tt::handle(hJob, TT_OBJ_CUSTOM);
     if (pin && pin->u.custom.kind == 'J' && pin->u.custom.data) return pin->u.custom.data;
     pin = tt::Ref();
-    return (const void *)hJob;
+    return nullptr;
 }
 
 extern "C" {

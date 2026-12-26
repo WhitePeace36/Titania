@@ -5709,14 +5709,14 @@ static WINAPI int tt_FindStringOrdinal(DWORD flags, const WCHAR *src, int ns, co
         size_t n = 0;
         if (!tt_safe_cwcsnlen(src, (size_t)INT_MAX, &n)) return set_error_ret(ERROR_INVALID_PARAMETER, -1);
         ns = (int)n;
-    } else if (!tt_mem_readable(src, ns ? (size_t)ns * sizeof(WCHAR) : sizeof(WCHAR))) {
+    } else if (ns > 0 && !tt_mem_readable(src, (size_t)ns * sizeof(WCHAR))) {
         return set_error_ret(ERROR_INVALID_PARAMETER, -1);
     }
     if (nv < 0) {
         size_t n = 0;
         if (!tt_safe_cwcsnlen(val, (size_t)INT_MAX, &n)) return set_error_ret(ERROR_INVALID_PARAMETER, -1);
         nv = (int)n;
-    } else if (!tt_mem_readable(val, nv ? (size_t)nv * sizeof(WCHAR) : sizeof(WCHAR))) {
+    } else if (nv > 0 && !tt_mem_readable(val, (size_t)nv * sizeof(WCHAR))) {
         return set_error_ret(ERROR_INVALID_PARAMETER, -1);
     }
     DWORD mode = flags & 0xF00000;

@@ -1473,7 +1473,7 @@ static size_t table_mbr(const cp_table *t, WCHAR *d, const char *s, size_t n, ui
 template <bool U> static CDECL int mbtowc_l_(WCHAR *d, const char *s, size_t n, void *loc);
 CDECL int tt_crt::tt_mbtowc(WCHAR *d, const char *s, size_t n) { return mbtowc_l_<false>(d, s, n, nullptr); }
 static CDECL int ucrt_mbtowc(WCHAR *d, const char *s, size_t n) { return mbtowc_l_<true>(d, s, n, nullptr); }
-static int utf8_mbtowc(WCHAR *d, const char *s, size_t n) { if (!s) return 0; if (!*s) { if (d) wr16(d, 0); return 0; } WCHAR w[2]; int k = utf8_seq(s, n); if (k < 0) { errno = 42 /* EILSEQ */; return -1; } tt_utf8_to_utf16(s, k, w, 2); if (d) wr16(d, w[0]); return k; }
+static int utf8_mbtowc(WCHAR *d, const char *s, size_t n) { if (!s) return 0; if (!*s) { if (d) wr16(d, 0); return 0; } WCHAR w[2]; int k = utf8_seq(s, n); if (k < 0) { errno = 42 /* EILSEQ */; return -1; } int u = tt_utf8_to_utf16(s, k, w, 2); if (d) wr16(d, u == 1 ? w[0] : (WCHAR)0xFFFD); return k; }
 static int wctomb_l(char *d, WCHAR c, void *loc, bool ucrt)
 {
     if (!d) return 0;

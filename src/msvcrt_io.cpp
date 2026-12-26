@@ -1737,7 +1737,15 @@ template <bool REFUSE> static inline int ungetc_to(int c, void *fp)
     FView f(fp);
     if (c == EOF_ || !((f.flag() & f.fl_read()) || (!f.u && (f.flag() & f.fl_rw()) && !(f.flag() & f.fl_wrt())))) return EOF_;
     if (REFUSE && !buffered(f) && is_ccs(fp)) return -2;
-    if ((!buffered(f) && alloc_buffer(f)) || (!f.cnt() && f.ptr() == f.base())) f.ptr()++;
+    if (!(f.flag() & f.fl_strg()) && !buffered(f) && !alloc_buffer(f)) {
+        /* Unbuffered fd 1/2 streams (UCRT stderr or TTY) still need the inline pushback slot. */
+        f.base() = f.ptr() = (char *)&f.charbuf();
+        f.bufsiz() = 2;
+        f.cnt() = 0;
+        f.flag() |= f.fl_nbf();
+    }
+    if (!f.base()) return EOF_;
+    if (!f.cnt() && f.ptr() == f.base()) f.ptr()++;
     if (f.ptr() > f.base()) {
         f.ptr()--;
         if (f.flag() & f.fl_strg()) { if (*f.ptr() != (char)c) { f.ptr()++; return EOF_; } }

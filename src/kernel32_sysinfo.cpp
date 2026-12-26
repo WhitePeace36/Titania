@@ -432,7 +432,9 @@ static WINAPI BOOL tt_GetUserNameW(LPWSTR b, DWORD *n)
 {
     if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string eff = tt_effective_user_name();
-    WCHAR *w = tt_u2w(eff.c_str(), -1); DWORD l = (DWORD)tt_wcslen(w) + 1;
+    WCHAR *w = tt_u2w(eff.c_str(), -1);
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    DWORD l = (DWORD)tt_wcslen(w) + 1;
     if (*n < l) { *n = l; free(w); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!b) { free(w); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     memcpy(b, w, l * 2); *n = l; free(w); return TRUE;

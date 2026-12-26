@@ -133,6 +133,11 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
     bool secure = opt & SCANF_SECURECRT, legacy = !wide_fn || (opt & SCANF_LEGACY_WIDE);
     /* msvcrt.dll's swscanf: empty or whitespace-only input is 0, not WEOF (Win11 26100) */
     auto at_eof_failure = [&]() { return conversions == 0 && assigned == 0 ? ((opt & SCANF_MSVCRT) && wide_fn ? 0 : EOF_) : assigned; };
+    auto null_dst = [&]() {
+        if (opt & SCANF_MSVCRT) crt_refuse<CRT_SHARED>();
+        else crt_refuse<CRT_UCRT>();
+        return EOF_;
+    };
     auto uch = [](C ch) { return (int)(unsigned)(typename std::make_unsigned<C>::type)ch; };   /* bug: format bytes >= 0x80 were negative */
     for (const C *f = fmt; *f; f++) {
         if (is_space(*f)) {                                  /* whitespace matches any amount */
@@ -177,7 +182,11 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
         int type = uch(*f);
         if (!type) break;
         if (type == 'n') {
-            if (!suppress) store_int(ap.ptr(), size, in.pos);
+            if (!suppress) {
+                void *dst = ap.ptr();
+                if (secure && !dst) return null_dst();
+                store_int(dst, size, in.pos);
+            }
             continue;
         }
         int low = type | 0x20;                              /* (a wide format char above 0xFF is no float, bug: truncated) */
@@ -226,6 +235,7 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
             if (suppress) continue;
             void *dst = ap.ptr();
             unsigned cap = secure ? ap.size() : 0xFFFFFFFFu;
+            if (secure && !dst) return null_dst();
             /* the token's characters are input characters */
             std::u16string wtok; std::string ntok; bool ok = true;
             if (sizeof(C) == 1) { ntok.assign(token.begin(), token.end()); if (wide_store) wtok = to_wide(ntok, loc, opt & SCANF_MSVCRT); }
@@ -297,6 +307,7 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
             num[len] = 0;
             if (dl) { num[at] = '.'; if (dl > 1) memmove(num + at + 1, num + at + dl, len + 1 - at - dl); }
             void *dst = ap.ptr();
+            if (secure && !dst) return null_dst();
             int *err = &errno, saved = *err;
             unsigned rounding = opt & SCANF_MSVCRT ? 0 : X87ReadRounding::ucrt();
             *err = 0;
@@ -338,7 +349,9 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
         conversions++;
         if (suppress) continue;
         if (neg) v = (uint64_t)(-(int64_t)v);
-        store_int(ap.ptr(), type == 'p' ? 5 : size, v);
+        void *dst = ap.ptr();
+        if (secure && !dst) return null_dst();
+        store_int(dst, type == 'p' ? 5 : size, v);
         assigned++;
     }
     return assigned;

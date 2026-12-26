@@ -3016,6 +3016,11 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
     if (!subname) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
     if (!*subname) {
         /* Opening \\.\mailslot root device (Win11 26100, ntdll:om:1982). */
+        extern bool tt_privilege_enabled(DWORD luid);
+        if ((acc & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
+            tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
+            return INVALID_HANDLE_VALUE;
+        }
         tt_object *o = tt_object_new(TT_OBJ_FILE);
         mailslot_core *c = new (std::nothrow) mailslot_core();
         mailslot_handle *mh = new (std::nothrow) mailslot_handle{ c, -1, false, false, false, false };
@@ -3026,7 +3031,7 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
         }
         o->u.file.fd = -1;
         o->u.file.overlapped = (flags & 0x40000000u /* FILE_FLAG_OVERLAPPED */) != 0;
-        DWORD mapped = acc ? tt_file_access(acc) : 0x00120116u;
+        DWORD mapped = acc ? (tt_file_access(acc) | (acc & 0x01000000u)) : 0x00120116u;
         o->u.file.access = mapped;
         {
             tt::ScopedLock lk(g_mailslot_lock);
@@ -3099,7 +3104,7 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
         tt_set_last_error(32u /* ERROR_SHARING_VIOLATION */);
         return INVALID_HANDLE_VALUE;
     }
-    DWORD mapped = acc ? tt_file_access(acc) : 0x00120116u;
+    DWORD mapped = acc ? (tt_file_access(acc) | (acc & 0x01000000u)) : 0x00120116u;
     if (!sd.empty()) {
         DWORD granted = 0;
         if (DWORD e = tt_sd_buf_access_check(sd, TT_OBJ_FILE, 0, acc ? acc : mapped, &granted)) {
@@ -3108,7 +3113,15 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
             tt_set_last_error(e);
             return INVALID_HANDLE_VALUE;
         }
-        if (acc & 0x02000000u /* MAXIMUM_ALLOWED */) mapped = granted & 0x001F01FFu;
+        if (acc & 0x02000000u /* MAXIMUM_ALLOWED */) mapped = granted & 0x011F01FFu;
+    } else if (acc & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) {
+        extern bool tt_privilege_enabled(DWORD luid);
+        if (!tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
+            munmap(hdr, 4096);
+            close(fd);
+            tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
+            return INVALID_HANDLE_VALUE;
+        }
     }
     mailslot_file_id id = { fst.st_dev, fst.st_ino };
     mailslot_core *c = mailslot_attach_core(fd, hdr, id, key, shm_path);
@@ -3174,7 +3187,7 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
         mailslot_file_unlock(c);
         pthread_mutex_unlock(&c->mu);
         if (pop_st != 0) return pop_st;
-        if (!msg.empty()) memcpy(buf, msg.data(), msg.size());
+        if (!msg.empty() && !tt_poke_copy(buf, msg.data(), msg.size())) return (NTSTATUS)0xC0000005;
         if (done) *done = (DWORD)msg.size();
         if (nt && iosb_ptr) mailslot_nt_complete_sync(o, iosb_ptr, ev, nt_apc, nt_apc_ctx, (ULONG_PTR)msg.size());
         return 0;
@@ -3185,6 +3198,7 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
     if (async_pend && alive) {
         void *ov_target = nt ? iosb_ptr : win32_ov;
         bool track_busy = nt ? (ev == nullptr) : true;
+        bool pin_apc = false;
         if (!nt && win32_ov) {
             ULONG_PTR *w = (ULONG_PTR *)win32_ov;
             if (!tt_poke(w + 1, (ULONG_PTR)0) || !tt_poke<true>(w, (ULONG_PTR)0x00000103u /* STATUS_PENDING */)) {
@@ -3193,7 +3207,7 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
                 return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
             }
             if (apc) {
-                tt_thread_pin(apc_th);
+                pin_apc = (apc_th != nullptr);
                 track_busy = false;
             } else {
                 void *hev = nullptr;
@@ -3201,7 +3215,7 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
                 track_busy = (((uintptr_t)hev & ~(uintptr_t)1) == 0);
             }
         } else if (nt && nt_apc && apc_th) {
-            tt_thread_pin(apc_th);
+            pin_apc = true;
         }
         if (ev) __atomic_add_fetch(&ev->refs, 1, __ATOMIC_ACQ_REL);
         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
@@ -3222,6 +3236,8 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
             tt_object_release(o);
             return (NTSTATUS)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */
         }
+        /* Pin APC target thread only after watcher creation succeeds (tt_thread_pin is irreversible). */
+        if (pin_apc) tt_thread_pin(apc_th);
         mailslot_file_unlock(c);
         pthread_mutex_unlock(&c->mu);
         return (NTSTATUS)0x00000103; /* STATUS_PENDING */
@@ -3292,7 +3308,7 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
         mailslot_file_unlock(c);
         pthread_mutex_unlock(&c->mu);
         if (pop_st != 0) return pop_st;
-        if (!msg.empty()) memcpy(buf, msg.data(), msg.size());
+        if (!msg.empty() && !tt_poke_copy(buf, msg.data(), msg.size())) return (NTSTATUS)0xC0000005;
         if (done) *done = (DWORD)msg.size();
         if (nt && iosb_ptr) mailslot_nt_complete_sync(o, iosb_ptr, ev, nt_apc, nt_apc_ctx, (ULONG_PTR)msg.size());
         return 0;

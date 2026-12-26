@@ -4193,7 +4193,7 @@ static WINAPI BOOL tt_SetupDiOpenDeviceInfoA(HANDLE h, const char *id, HWND p, D
     if (!safe_probe_opt_astr(id, is)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return open_devinfo(h, is, f, out);
 }
-static BOOL open_iface(HANDLE h, const std::string &path, SP_DEVICE_INTERFACE_DATA *out)
+static BOOL open_iface(HANDLE h, const std::string &path, DWORD flags, SP_DEVICE_INTERFACE_DATA *out)
 {
     DWORD out_cb = 0;
     if (out) {
@@ -4211,11 +4211,21 @@ static BOOL open_iface(HANDLE h, const std::string &path, SP_DEVICE_INTERFACE_DA
         if (!ref) return FALSE;
         if (out && out_cb != sizeof *out) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
         if (!find_iface_ex(path.c_str(), true, ir)) { tt_set_last_error(ERROR_NO_SUCH_DEVICE_INTERFACE); return FALSE; }
-        add_to_set(ref.get(), ir.ni);
-        ref->has_ifaces = true;
-        if (std::find(ref->set_ifaces.begin(), ref->set_ifaces.end(), ir.token) == ref->set_ifaces.end())
-            ref->set_ifaces.push_back(ir.token);
-        ref->deleted_ifaces.erase(std::remove(ref->deleted_ifaces.begin(), ref->deleted_ifaces.end(), ir.token), ref->deleted_ifaces.end());
+        if (flags & 1u /* DIODI_NO_ADD */) {
+            bool in_nodes = std::find(ref->nodes.begin(), ref->nodes.end(), ir.ni) != ref->nodes.end();
+            bool in_ifaces = std::find(ref->set_ifaces.begin(), ref->set_ifaces.end(), ir.token) != ref->set_ifaces.end();
+            bool deleted = std::find(ref->deleted_ifaces.begin(), ref->deleted_ifaces.end(), ir.token) != ref->deleted_ifaces.end();
+            if (!in_nodes || !in_ifaces || deleted) {
+                tt_set_last_error(ERROR_NO_SUCH_DEVICE_INTERFACE);
+                return FALSE;
+            }
+        } else {
+            add_to_set(ref.get(), ir.ni);
+            ref->has_ifaces = true;
+            if (std::find(ref->set_ifaces.begin(), ref->set_ifaces.end(), ir.token) == ref->set_ifaces.end())
+                ref->set_ifaces.push_back(ir.token);
+            ref->deleted_ifaces.erase(std::remove(ref->deleted_ifaces.begin(), ref->deleted_ifaces.end(), ir.token), ref->deleted_ifaces.end());
+        }
     }
     if (out) {
         SP_DEVICE_INTERFACE_DATA res{ sizeof res, ir.cls, ir.active ? 1u : 0u, ir.token };
@@ -4229,7 +4239,7 @@ static WINAPI BOOL tt_SetupDiOpenDeviceInterfaceW(HANDLE h, const WCHAR *path, D
     if (!path) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string ps;
     if (!safe_probe_wstr(path, ps)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
-    return open_iface(h, ps, out);
+    return open_iface(h, ps, f, out);
 }
 static WINAPI BOOL tt_SetupDiOpenDeviceInterfaceA(HANDLE h, const char *path, DWORD f, SP_DEVICE_INTERFACE_DATA *out)
 {
@@ -4237,7 +4247,7 @@ static WINAPI BOOL tt_SetupDiOpenDeviceInterfaceA(HANDLE h, const char *path, DW
     if (!path) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string ps;
     if (!safe_probe_astr(path, ps)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
-    return open_iface(h, ps, out);
+    return open_iface(h, ps, f, out);
 }
 static WINAPI BOOL tt_SetupDiGetDeviceInterfaceAlias(HANDLE h, SP_DEVICE_INTERFACE_DATA *ifd, const GUID *alias_class, SP_DEVICE_INTERFACE_DATA *alias)
 {

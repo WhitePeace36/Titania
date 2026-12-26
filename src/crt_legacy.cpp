@@ -1101,9 +1101,11 @@ static CDECL void tt__CrtSetDbgBlockType(void *user_data, int block_type)
     pthread_mutex_unlock(&dbg_heap_lock);
 }
 
+static void dbg_free_clients(void *p) { free(p); }
+
 static CDECL void tt__CrtDoForAllClientObjects(void (CDECL *pfn)(void *, void *), void *context)
 {
-    if (!pfn) return;
+    if (!pfn || !tt_code_callable((const void *)pfn)) return;
     void **clients = nullptr;
     size_t n = 0;
     pthread_mutex_lock(&dbg_heap_lock);
@@ -1124,7 +1126,13 @@ static CDECL void tt__CrtDoForAllClientObjects(void (CDECL *pfn)(void *, void *)
         n = 0;
     }
     pthread_mutex_unlock(&dbg_heap_lock);
-    for (size_t i = 0; i < n; i++) pfn(clients[i], context);
+    if (!clients) return;
+    tt::UnwindUndo undo(clients, dbg_free_clients);
+    {
+        tt::AppCall app;
+        for (size_t i = 0; i < n; i++) pfn(clients[i], context);
+    }
+    undo.end();
     free(clients);
 }
 

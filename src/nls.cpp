@@ -19,6 +19,7 @@
 #include "util/cache_file.h"
 #include "util/code_ptr.h"
 #include "util/fnv1a.h"
+#include "util/guest_copy.h"
 #include "util/tls_pointer.h"
 #include "util/unwind_undo.h"
 #include <initializer_list>
@@ -1500,6 +1501,9 @@ int tt_nls_compare(const tt_nls_locale *l, DWORD flags, const WCHAR *a, int la, 
     }
     la = ra;
     lb = rb;
+    static const WCHAR empty_w = 0;
+    if (!la) a = &empty_w;
+    if (!lb) b = &empty_w;
     if (la == lb) {
         if (la == 0 || a == b) return 2;
         if (!memcmp(a, b, (size_t)la * sizeof(WCHAR))) return 2;
@@ -2185,7 +2189,7 @@ static WINAPI int tt_CompareStringEx(const WCHAR *loc, DWORD flags, const WCHAR 
     }
     uint16_t u0;
     if (loc && !tt_peek_u16(loc, &u0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (!a || !b || !tt_peek_u16(a, &u0) || !tt_peek_u16(b, &u0)) {
+    if (!a || !b || (la != 0 && !tt_peek_u16(a, &u0)) || (lb != 0 && !tt_peek_u16(b, &u0))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
@@ -2195,7 +2199,7 @@ static WINAPI int tt_CompareStringEx(const WCHAR *loc, DWORD flags, const WCHAR 
 static WINAPI int tt_CompareStringW(DWORD lcid, DWORD flags, const WCHAR *a, int la, const WCHAR *b, int lb)
 {
     uint16_t u0;
-    if (!a || !b || !tt_peek_u16(a, &u0) || !tt_peek_u16(b, &u0)) {
+    if (!a || !b || (la != 0 && !tt_peek_u16(a, &u0)) || (lb != 0 && !tt_peek_u16(b, &u0))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
@@ -2388,12 +2392,8 @@ static WINAPI int tt_FindNLSString(DWORD lcid, DWORD flags, const WCHAR *src, in
 
 /* NLS versions: the ICU collation version of the locale */
 struct NLSVERSIONINFOEX_ { DWORD dwNLSVersionInfoSize, dwNLSVersion, dwDefinedVersion, dwEffectiveId; BYTE guidCustomVersion[16]; };
-static BOOL nls_version(const tt_nls_locale *l, DWORD func, NLSVERSIONINFOEX_ *v)
+static void nls_version_fill(const tt_nls_locale *l, DWORD sz, NLSVERSIONINFOEX_ &out)
 {
-    if (!v) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_writable(v, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (v->dwNLSVersionInfoSize != 12 && v->dwNLSVersionInfoSize != sizeof *v) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (func != 1 /* COMPARE_STRING */) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     bool native;
     UCollator *c = collator(l, 0, &native);
     UVersionInfo ver = { 0 };
@@ -2401,19 +2401,34 @@ static BOOL nls_version(const tt_nls_locale *l, DWORD func, NLSVERSIONINFOEX_ *v
     /* Put shared UCA/ICU version in upper 24 bits and locale tailoring byte ver[2] in the low byte
      * so IsValidNLSVersion matches (dwNLSVersion & ~0xFFu) across locales (Win11 26100). */
     DWORD packed = (DWORD)ver[0] << 24 | (DWORD)ver[1] << 16 | (DWORD)ver[3] << 8 | ver[2];
-    v->dwNLSVersion = packed; v->dwDefinedVersion = packed;
-    if (v->dwNLSVersionInfoSize >= sizeof *v) {
+    out = {};
+    out.dwNLSVersionInfoSize = sz;
+    out.dwNLSVersion = packed;
+    out.dwDefinedVersion = packed;
+    if (sz >= sizeof out) {
         const tt_nls_locale *eff = l->neutral ? specific(l) : l;
-        v->dwEffectiveId = eff->lcid;
+        out.dwEffectiveId = eff->lcid;
         /* Windows NLS sort GUID: { sort_id, 0x57ee, 0x1e5c, {0x00,0xb4,0xd0,0x00,0x0b,0xb1,0xe1,0x1e} } */
         static const BYTE nls_guid_tail[12] = { 0xEE, 0x57, 0x5C, 0x1E, 0x00, 0xB4, 0xD0, 0x00, 0x0B, 0xB1, 0xE1, 0x1E };
         DWORD sort_id = 1;
         WORD primary = (WORD)(eff->lcid & 0x3FFu);
         if (primary == 0x0C /* LANG_FRENCH */) sort_id = 3;
         else if (primary == 0x11 /* LANG_JAPANESE */) sort_id = 0x46;
-        memcpy(v->guidCustomVersion, &sort_id, 4);
-        memcpy(v->guidCustomVersion + 4, nls_guid_tail, 12);
+        memcpy(out.guidCustomVersion, &sort_id, 4);
+        memcpy(out.guidCustomVersion + 4, nls_guid_tail, 12);
     }
+}
+static BOOL nls_version(const tt_nls_locale *l, DWORD func, NLSVERSIONINFOEX_ *v)
+{
+    if (!v) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    uint32_t sz = 0;
+    if (!tt_peek_u32(v, &sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (sz != 12 && sz != sizeof *v) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(v, sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (func != 1 /* COMPARE_STRING */) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    NLSVERSIONINFOEX_ out;
+    nls_version_fill(l, sz, out);
+    if (!tt_poke_copy(v, &out, sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_GetNLSVersionEx(DWORD func, const WCHAR *loc, NLSVERSIONINFOEX_ *v)
@@ -2428,21 +2443,29 @@ static WINAPI BOOL tt_GetNLSVersion(DWORD func, DWORD lcid, NLSVERSIONINFOEX_ *v
 }
 static WINAPI DWORD tt_IsValidNLSVersion(DWORD func, const WCHAR *loc, NLSVERSIONINFOEX_ *v)
 {
+    uint16_t u0;
+    if (loc && !tt_peek_u16(loc, &u0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     const tt_nls_locale *l = tt_nls_from_name(loc);
     if (!l || !v || func != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (v->dwNLSVersionInfoSize < 12 || v->dwNLSVersionInfoSize > sizeof(NLSVERSIONINFOEX_)) {
+    uint32_t sz = 0;
+    if (!tt_peek_u32(v, &sz) || sz < 12 || sz > sizeof(NLSVERSIONINFOEX_)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    NLSVERSIONINFOEX_ mine = { sizeof mine };
-    if (!nls_version(l, func, &mine)) return 0;
-    if ((v->dwNLSVersion & ~0xFFu) != (mine.dwNLSVersion & ~0xFFu)) { tt_set_last_error(0); return 0; }
-    if (v->dwNLSVersionInfoSize >= sizeof(NLSVERSIONINFOEX_)) {
+    NLSVERSIONINFOEX_ in{};
+    if (!tt_peek_copy(&in, v, sz)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    NLSVERSIONINFOEX_ mine;
+    nls_version_fill(l, sizeof mine, mine);
+    if ((in.dwNLSVersion & ~0xFFu) != (mine.dwNLSVersion & ~0xFFu)) { tt_set_last_error(0); return 0; }
+    if (sz >= sizeof(NLSVERSIONINFOEX_)) {
         static const BYTE z[16] = {};
         static const BYTE def[16] = { 1, 0, 0, 0, 0xEE, 0x57, 0x5C, 0x1E, 0x00, 0xB4, 0xD0, 0x00, 0x0B, 0xB1, 0xE1, 0x1E };
-        if (memcmp(v->guidCustomVersion, z, 16) != 0 &&
-            memcmp(v->guidCustomVersion, def, 16) != 0 &&
-            memcmp(v->guidCustomVersion, mine.guidCustomVersion, 16) != 0) {
+        if (memcmp(in.guidCustomVersion, z, 16) != 0 &&
+            memcmp(in.guidCustomVersion, def, 16) != 0 &&
+            memcmp(in.guidCustomVersion, mine.guidCustomVersion, 16) != 0) {
             tt_set_last_error(0);
             return 0;
         }

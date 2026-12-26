@@ -14835,3 +14835,17 @@ src/samlib.cpp                       ^test_h15h_sec_1440\b
 src/winbio.cpp                       ^test_h15h_sec_1440\b
 src/security_sd.cpp                  ^test_h15h_sec_1440\b
 tests/test_h15h_sec_1440.c           ^test_h15h_sec_1440\b
+# test_h15j_crt_1440: Hunt-15 P4D CRT/NLS/Console/Win32u/DevEnum/Kernel32-Ext + H15E-7-SIB
+src/msvcrt_io.cpp                    ^test_h15j_crt_1440\b
+src/msvcrt.cpp                       ^test_h15j_crt_1440\b
+src/msvcrt_scanf.cpp                 ^test_h15j_crt_1440\b
+src/msvcrt_str.cpp                   ^test_h15j_crt_1440\b
+src/crt_legacy.cpp                   ^test_h15j_crt_1440\b
+src/win32u_ext.cpp                   ^test_h15j_crt_1440\b
+src/kernel32_console_vdm_ext.cpp     ^test_h15j_crt_1440\b
+src/kernel32_p3_ext.cpp              ^test_h15j_crt_1440\b
+src/nls.cpp                          ^test_h15j_crt_1440\b
+src/devenum.cpp                      ^test_h15j_crt_1440\b
+src/kernel32_sysinfo.cpp             ^test_h15j_crt_1440\b
+src/kernel32_ext.cpp                 ^test_h15j_crt_1440\b
+tests/test_h15j_crt_1440.c           ^test_h15j_crt_1440\b
