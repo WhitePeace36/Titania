@@ -13,6 +13,7 @@
 #include "util/code_ptr.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/rwlock.h"
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
@@ -2846,11 +2847,21 @@ static WINAPI NTSTATUS_ tt_SystemFunction032(sf_ustring *data, const sf_ustring 
 static WINAPI BOOL tt_CheckSignatureInFile(const char *file)
 {
     size_t len = 0;
-    if (!file || !tt_safe_strnlen(file, 1, 32768, &len) || len == 0 || len >= 32768) {
+    if (!file || !tt_peek_len(file, &len) || len == 0 || len > (size_t)INT_MAX - 1) {
         tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */);
         return FALSE;
     }
-    char *u8 = tt_a2u(file, (int)len, tt_acp);
+    std::unique_ptr<char[]> snap(new (std::nothrow) char[len + 1]);
+    if (!snap) {
+        tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        return FALSE;
+    }
+    if (!tt_peek_copy(snap.get(), file, len)) {
+        tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */);
+        return FALSE;
+    }
+    snap[len] = '\0';
+    char *u8 = tt_a2u(snap.get(), (int)len, tt_acp);
     if (!u8) {
         tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
         return FALSE;

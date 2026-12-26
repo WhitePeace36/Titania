@@ -589,11 +589,19 @@ void sync_nodes(bool force)
         tt_hid_dev *d = tt_hid_get(di);
         want_pads = tt_hid_present(d) && game_coll(d) >= 0;
     }
-    std::vector<tt_joy_info> pads;
+    std::unique_ptr<tt_joy_info[]> pads;
+    size_t npads = 0;
     if (want_pads) {
-        pads.resize(16);
-        int np = tt_joy_list(pads.data(), 16);
-        pads.resize((size_t)(np < 0 ? 0 : np > 16 ? 16 : np));
+        int np = tt_joy_list(nullptr, 0);
+        for (int tries = 0; np > 0 && tries < 4; tries++) {
+            std::unique_ptr<tt_joy_info[]> tmp(new (std::nothrow) tt_joy_info[(size_t)np]);
+            if (!tmp) break;
+            int got = tt_joy_list(tmp.get(), np);
+            if (got <= 0) break;
+            if (got <= np) { pads = std::move(tmp); npads = (size_t)got; break; }
+            if (tries == 3) { pads = std::move(tmp); npads = (size_t)np; break; }
+            np = got;
+        }
     }
     /* the disks (as Win32_DiskDrive numbers them) and physical network adapters (as Win32_NetworkAdapter names them) */
     std::vector<std::pair<std::string, HwInfo>> hw_nodes[2];
@@ -616,8 +624,8 @@ void sync_nodes(bool force)
     std::vector<char> ig((size_t)(n > 0 ? n : 0));   /* the HID device is an XInput pad's (usable hidraw) */
     std::vector<tt_hid_pad> evpads;                  /* pads without a usable hidraw game collection */
     struct PadScan { int di = -1; bool usable = false; int ev_idx = -1; uint16_t vid = 0, pid = 0, ver = 0; };
-    std::vector<PadScan> pad_scans(pads.size());
-    for (size_t pi = 0; pi < pads.size(); pi++) {
+    std::vector<PadScan> pad_scans(npads);
+    for (size_t pi = 0; pi < npads; pi++) {
         const auto &j = pads[pi];
         int di = hid_of_input(j.syspath, n);
         tt_hid_dev *hd = di >= 0 ? tt_hid_get(di) : nullptr;
@@ -722,7 +730,7 @@ void sync_nodes(bool force)
      * comes back is the same node); one without hidraw node has its HID device here too */
     static bool pads_listed;   /* nodes_lock */
     if (pads_on) {
-    for (size_t pi = 0; pi < pads.size(); pi++) {
+    for (size_t pi = 0; pi < npads; pi++) {
         auto &j = pads[pi];
         const PadScan &ps = pad_scans[pi];
         int ni, pd = ps.ev_idx >= 0 ? evdevs[(size_t)ps.ev_idx] : -1;

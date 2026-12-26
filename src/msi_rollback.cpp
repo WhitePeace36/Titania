@@ -21,6 +21,7 @@
 #include "util/xattr_copy.h"
 #include "util/reg_list.h"
 #include "util/endian.h"
+#include "util/try_alloc.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -538,8 +539,12 @@ static void meta_record(Journal *j, uint8_t tag, const std::vector<uint8_t> &pay
         auto it = g_meta_fds.find(o);
         if (it != g_meta_fds.end()) fd = it->second;
         else {
-            fd = openat_eintr(o->lock, "meta-undo", O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
-            if (fd >= 0) g_meta_fds[o] = fd;
+            fd = openat_eintr(o->lock, "meta-undo", O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+            if (fd >= 0) {
+                struct stat st;
+                if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); fd = -1; }
+                else g_meta_fds[o] = fd;
+            }
         }
     }
     if (fd < 0) return;
@@ -557,7 +562,7 @@ void rb_note_registered(Journal *j)
 {
     if (!j) j = journal;
     if (!j || j->parent || j->lock < 0) return;
-    int fd = openat_eintr(j->lock, "reg", O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int fd = openat_eintr(j->lock, "reg", O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
     if (fd >= 0) close(fd);
 }
 
@@ -653,26 +658,23 @@ struct MuReader {
         pos += sz;
         return true;
     }
-    bool tree(RegTree &t, size_t &budget, int depth = 0) {
-        if (depth > 512 || !budget) return false;
-        budget--;
+    bool tree(RegTree &t, int depth = 0) {
+        if (depth > 512) return false;
         uint8_t lnk = 0; uint32_t nv = 0, ns = 0;
-        if (!u8(lnk) || !u32(nv) || nv > 65536 || nv > (n - pos) / 12 || nv > budget) return false;
+        if (!u8(lnk) || !u32(nv) || nv > (n - pos) / 12) return false;
         t.link = lnk != 0;
         t.values.clear();
         for (uint32_t i = 0; i < nv; i++) {
-            if (!budget) return false;
-            budget--;
             RegValue v;
             if (!u16s(v.name) || !u32(v.type) || !bytes(v.data)) return false;
             t.values.push_back(std::move(v));
         }
-        if (!u32(ns) || ns > 65536 || ns > (n - pos) / 13 || ns > budget) return false;
+        if (!u32(ns) || ns > (n - pos) / 13) return false;
         t.subkeys.clear();
         for (uint32_t i = 0; i < ns; i++) {
             ustr sub;
             RegTree child;
-            if (!u16s(sub) || !tree(child, budget, depth + 1)) return false;
+            if (!u16s(sub) || !tree(child, depth + 1)) return false;
             t.subkeys.emplace_back(std::move(sub), std::move(child));
         }
         return true;
@@ -689,33 +691,34 @@ static bool valid_predef_root(uint32_t r, HKEY_ &out)
 
 static void replay_meta_undo(int dir_fd)
 {
-    int fd = openat_eintr(dir_fd, "meta-undo", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = openat_eintr(dir_fd, "meta-undo", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > (16 << 20)) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
         close(fd);
         return;
     }
-    std::vector<uint8_t> buf((size_t)st.st_size);
-    size_t got = 0;
-    while (got < buf.size()) {
-        ssize_t r = read(fd, buf.data() + got, buf.size() - got);
+    tt::TryBuf tb;
+    uint8_t chunk[2048];
+    for (;;) {
+        ssize_t r = read(fd, chunk, sizeof chunk);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
-        got += (size_t)r;
+        if (!tb.append(chunk, (size_t)r)) { close(fd); return; }
     }
     close(fd);
-    buf.resize(got);
+    const uint8_t *bdata = (const uint8_t *)tb.data();
+    size_t bsize = tb.size();
 
     struct Rec { uint8_t tag; size_t off, len; };
     std::vector<Rec> recs;
     size_t pos = 0;
-    while (pos + 13 <= buf.size()) {
-        if (tt_rd32_le(buf.data() + pos) != 0x444E554Du) break;
-        uint32_t plen = tt_rd32_le(buf.data() + pos + 4);
-        if ((size_t)plen > buf.size() - pos - 13) break;
-        if (tt_rd32_le(buf.data() + pos + 9 + plen) != 0x52444E45u) break;
-        recs.push_back({ buf[pos + 8], pos + 9, plen });
+    while (pos + 13 <= bsize) {
+        if (tt_rd32_le(bdata + pos) != 0x444E554Du) break;
+        uint32_t plen = tt_rd32_le(bdata + pos + 4);
+        if ((size_t)plen > bsize - pos - 13) break;
+        if (tt_rd32_le(bdata + pos + 9 + plen) != 0x52444E45u) break;
+        recs.push_back({ bdata[pos + 8], pos + 9, plen });
         pos += 13 + (size_t)plen;
     }
     if (recs.empty()) return;
@@ -734,7 +737,7 @@ static void replay_meta_undo(int dir_fd)
     typedef BOOL (WINAPI *setsd_t)(HANDLE, DWORD, const void *);
 
     for (auto it = recs.rbegin(); it != recs.rend(); ++it) {
-        MuReader rd{ buf.data() + it->off, it->len, 0 };
+        MuReader rd{ bdata + it->off, it->len, 0 };
         switch (it->tag) {
         case MU_REG_DEL_KEY: {
             uint32_t r = 0, view = 0, mw = 0; ustr key; HKEY_ root = nullptr;
@@ -762,8 +765,7 @@ static void replay_meta_undo(int dir_fd)
         }
         case MU_REG_TREE: {
             uint32_t r = 0, view = 0, mw = 0; ustr key; RegTree t; HKEY_ root = nullptr;
-            size_t budget = 65536;
-            if (rd.u32(r) && rd.u32(view) && rd.u32(mw) && rd.u16s(key) && rd.tree(t, budget) && valid_predef_root(r, root)) {
+            if (rd.u32(r) && rd.u32(view) && rd.u32(mw) && rd.u16s(key) && rd.tree(t) && valid_predef_root(r, root)) {
                 MachineWrites w((int)mw);
                 reg_delete_tree(root, key, view);
                 write_tree(root, key, t, view);

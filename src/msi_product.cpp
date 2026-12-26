@@ -16,6 +16,7 @@
 #include "util/code_ptr.h"
 #include "util/file_save.h"
 #include "util/file_url.h"
+#include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/k32_alloc.h"
 #include "util/sized_read.h"
@@ -3420,7 +3421,7 @@ static ustr quoted(const ustr &v) { ustr q = u"\""; for (char16_t c : v) { if (c
 
 /* MsiDetermineApplicablePatches / MsiDeterminePatchSequence: the patches (files) that apply to the target, in
  * the order to apply them: by MsiPatchSequence where two patches are of one family, else as given */
-static void determine_sequence(Database *target, DWORD n, std::vector<ustr> data, std::vector<int> types, DWORD *order, UINT *status)
+static void determine_sequence(Database *target, DWORD n, const ustr *data, const int *types, DWORD *order, UINT *status)
 {
     struct Item { DWORD i; std::vector<PatchSeq> seq; };
     std::vector<Item> ok;
@@ -3444,7 +3445,7 @@ static void determine_sequence(Database *target, DWORD n, std::vector<ustr> data
     }
     for (size_t k = 0; k < out.size(); k++) order[out[k].i] = (DWORD)k;
 }
-static UINT determine_applicable(const ustr &pkg, DWORD n, std::vector<ustr> data, std::vector<int> types, DWORD *order, UINT *status)
+static UINT determine_applicable(const ustr &pkg, DWORD n, const ustr *data, const int *types, DWORD *order, UINT *status)
 {
     Ptr<Database> db(new (std::nothrow) Database());
     if (!db) return 14 /* ERROR_OUTOFMEMORY */;
@@ -3457,37 +3458,55 @@ static UINT determine_applicable(const ustr &pkg, DWORD n, std::vector<ustr> dat
 static WINAPI UINT tt_MsiDetermineApplicablePatchesW(const WCHAR *pkg, DWORD n, PATCHSEQ_ *info)
 {
     ustr pw;
-    if (!pkg || !n || n > 65536 || !info || !probe_wstr(pkg, pw) || pw.empty()) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_writable(info, (size_t)n * sizeof(*info))) return ERROR_INVALID_PARAMETER;
-    std::vector<ustr> d; std::vector<int> t; std::vector<DWORD> o(n); std::vector<UINT> st(n);
-    d.reserve(n); t.reserve(n);
+    size_t bytes = 0;
+    if (!pkg || !n || !info || !probe_wstr(pkg, pw) || pw.empty()) return ERROR_INVALID_PARAMETER;
+    if (!tt::checked_mul((size_t)n, sizeof(*info), &bytes) || !tt_mem_writable(info, bytes)) return ERROR_INVALID_PARAMETER;
+    std::unique_ptr<ustr[]> d(new (std::nothrow) ustr[n]);
+    std::unique_ptr<int[]> t(new (std::nothrow) int[n]);
+    std::unique_ptr<DWORD[]> o(new (std::nothrow) DWORD[n]);
+    std::unique_ptr<UINT[]> st(new (std::nothrow) UINT[n]);
+    if (!d || !t || !o || !st) return 14 /* ERROR_OUTOFMEMORY */;
     for (DWORD i = 0; i < n; i++) {
-        ustr dw;
-        if (!probe_wstr(info[i].data, dw)) return ERROR_INVALID_PARAMETER;
-        d.push_back(std::move(dw)); t.push_back(info[i].type);
+        PATCHSEQ_ item = {};
+        if (!tt_peek_copy(&item, info + i, sizeof item) || !probe_wstr(item.data, d[i])) return ERROR_INVALID_PARAMETER;
+        t[i] = item.type;
     }
-    UINT r = determine_applicable(pw, n, d, t, o.data(), st.data());
-    if (!r) for (DWORD i = 0; i < n; i++) { info[i].order = o[i]; info[i].status = st[i]; }
+    UINT r = determine_applicable(pw, n, d.get(), t.get(), o.get(), st.get());
+    if (!r) {
+        for (DWORD i = 0; i < n; i++) {
+            if (!tt_poke(&info[i].order, o[i]) || !tt_poke(&info[i].status, st[i])) return ERROR_INVALID_PARAMETER;
+        }
+    }
     return r;
 }
 static WINAPI UINT tt_MsiDetermineApplicablePatchesA(const char *pkg, DWORD n, PATCHSEQA_ *info)
 {
     std::string pa;
-    if (!pkg || !n || n > 65536 || !info || !probe_astr(pkg, pa) || pa.empty()) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_writable(info, (size_t)n * sizeof(*info))) return ERROR_INVALID_PARAMETER;
-    std::vector<ustr> d; std::vector<int> t; std::vector<DWORD> o(n); std::vector<UINT> st(n);
-    d.reserve(n); t.reserve(n);
+    size_t bytes = 0;
+    if (!pkg || !n || !info || !probe_astr(pkg, pa) || pa.empty()) return ERROR_INVALID_PARAMETER;
+    if (!tt::checked_mul((size_t)n, sizeof(*info), &bytes) || !tt_mem_writable(info, bytes)) return ERROR_INVALID_PARAMETER;
+    std::unique_ptr<ustr[]> d(new (std::nothrow) ustr[n]);
+    std::unique_ptr<int[]> t(new (std::nothrow) int[n]);
+    std::unique_ptr<DWORD[]> o(new (std::nothrow) DWORD[n]);
+    std::unique_ptr<UINT[]> st(new (std::nothrow) UINT[n]);
+    if (!d || !t || !o || !st) return 14 /* ERROR_OUTOFMEMORY */;
     for (DWORD i = 0; i < n; i++) {
+        PATCHSEQA_ item = {};
         std::string da;
-        if (!probe_astr(info[i].data, da)) return ERROR_INVALID_PARAMETER;
-        d.push_back(ansi_to_u16(da.c_str())); t.push_back(info[i].type);
+        if (!tt_peek_copy(&item, info + i, sizeof item) || !probe_astr(item.data, da)) return ERROR_INVALID_PARAMETER;
+        d[i] = ansi_to_u16(da.c_str());
+        t[i] = item.type;
     }
-    UINT r = determine_applicable(ansi_to_u16(pa.c_str()), n, d, t, o.data(), st.data());
-    if (!r) for (DWORD i = 0; i < n; i++) { info[i].order = o[i]; info[i].status = st[i]; }
+    UINT r = determine_applicable(ansi_to_u16(pa.c_str()), n, d.get(), t.get(), o.get(), st.get());
+    if (!r) {
+        for (DWORD i = 0; i < n; i++) {
+            if (!tt_poke(&info[i].order, o[i]) || !tt_poke(&info[i].status, st[i])) return ERROR_INVALID_PARAMETER;
+        }
+    }
     return r;
 }
 static bool valid_context(int ctx) { return ctx == 1 || ctx == 2 || ctx == 4; }
-static UINT determine_sequence_product(const ustr &code, const ustr *sid, int ctx, DWORD n, std::vector<ustr> d, std::vector<int> t, DWORD *o, UINT *st)
+static UINT determine_sequence_product(const ustr &code, const ustr *sid, int ctx, DWORD n, const ustr *d, const int *t, DWORD *o, UINT *st)
 {
     if (!valid_guid(code) || !valid_context(ctx) || (ctx == 4 && sid)) return ERROR_INVALID_PARAMETER;
     bool m;
@@ -3500,36 +3519,54 @@ static UINT determine_sequence_product(const ustr &code, const ustr *sid, int ct
 static WINAPI UINT tt_MsiDeterminePatchSequenceW(const WCHAR *code, const WCHAR *sid, int ctx, DWORD n, PATCHSEQ_ *info)
 {
     ustr cw, sw;
-    if (!code || !n || n > 65536 || !info || !probe_wstr(code, cw)) return ERROR_INVALID_PARAMETER;
+    size_t bytes = 0;
+    if (!code || !n || !info || !probe_wstr(code, cw)) return ERROR_INVALID_PARAMETER;
     if (sid && !probe_wstr(sid, sw)) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_writable(info, (size_t)n * sizeof(*info))) return ERROR_INVALID_PARAMETER;
-    std::vector<ustr> d; std::vector<int> t; std::vector<DWORD> o(n); std::vector<UINT> st(n);
-    d.reserve(n); t.reserve(n);
+    if (!tt::checked_mul((size_t)n, sizeof(*info), &bytes) || !tt_mem_writable(info, bytes)) return ERROR_INVALID_PARAMETER;
+    std::unique_ptr<ustr[]> d(new (std::nothrow) ustr[n]);
+    std::unique_ptr<int[]> t(new (std::nothrow) int[n]);
+    std::unique_ptr<DWORD[]> o(new (std::nothrow) DWORD[n]);
+    std::unique_ptr<UINT[]> st(new (std::nothrow) UINT[n]);
+    if (!d || !t || !o || !st) return 14 /* ERROR_OUTOFMEMORY */;
     for (DWORD i = 0; i < n; i++) {
-        ustr dw;
-        if (!info[i].data || !probe_wstr(info[i].data, dw)) return ERROR_INVALID_PARAMETER;
-        d.push_back(std::move(dw)); t.push_back(info[i].type);
+        PATCHSEQ_ item = {};
+        if (!tt_peek_copy(&item, info + i, sizeof item) || !item.data || !probe_wstr(item.data, d[i])) return ERROR_INVALID_PARAMETER;
+        t[i] = item.type;
     }
-    UINT r = determine_sequence_product(cw, sid ? &sw : nullptr, ctx, n, d, t, o.data(), st.data());
-    if (!r) for (DWORD i = 0; i < n; i++) { info[i].order = o[i]; info[i].status = st[i]; }
+    UINT r = determine_sequence_product(cw, sid ? &sw : nullptr, ctx, n, d.get(), t.get(), o.get(), st.get());
+    if (!r) {
+        for (DWORD i = 0; i < n; i++) {
+            if (!tt_poke(&info[i].order, o[i]) || !tt_poke(&info[i].status, st[i])) return ERROR_INVALID_PARAMETER;
+        }
+    }
     return r;
 }
 static WINAPI UINT tt_MsiDeterminePatchSequenceA(const char *code, const char *sid, int ctx, DWORD n, PATCHSEQA_ *info)
 {
     std::string ca, sa;
-    if (!code || !n || n > 65536 || !info || !probe_astr(code, ca)) return ERROR_INVALID_PARAMETER;
+    size_t bytes = 0;
+    if (!code || !n || !info || !probe_astr(code, ca)) return ERROR_INVALID_PARAMETER;
     if (sid && !probe_astr(sid, sa)) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_writable(info, (size_t)n * sizeof(*info))) return ERROR_INVALID_PARAMETER;
-    std::vector<ustr> d; std::vector<int> t; std::vector<DWORD> o(n); std::vector<UINT> st(n);
-    d.reserve(n); t.reserve(n);
+    if (!tt::checked_mul((size_t)n, sizeof(*info), &bytes) || !tt_mem_writable(info, bytes)) return ERROR_INVALID_PARAMETER;
+    std::unique_ptr<ustr[]> d(new (std::nothrow) ustr[n]);
+    std::unique_ptr<int[]> t(new (std::nothrow) int[n]);
+    std::unique_ptr<DWORD[]> o(new (std::nothrow) DWORD[n]);
+    std::unique_ptr<UINT[]> st(new (std::nothrow) UINT[n]);
+    if (!d || !t || !o || !st) return 14 /* ERROR_OUTOFMEMORY */;
     for (DWORD i = 0; i < n; i++) {
+        PATCHSEQA_ item = {};
         std::string da;
-        if (!info[i].data || !probe_astr(info[i].data, da)) return ERROR_INVALID_PARAMETER;
-        d.push_back(ansi_to_u16(da.c_str())); t.push_back(info[i].type);
+        if (!tt_peek_copy(&item, info + i, sizeof item) || !item.data || !probe_astr(item.data, da)) return ERROR_INVALID_PARAMETER;
+        d[i] = ansi_to_u16(da.c_str());
+        t[i] = item.type;
     }
     ustr s = ansi_to_u16(sa.c_str());
-    UINT r = determine_sequence_product(ansi_to_u16(ca.c_str()), sid ? &s : nullptr, ctx, n, d, t, o.data(), st.data());
-    if (!r) for (DWORD i = 0; i < n; i++) { info[i].order = o[i]; info[i].status = st[i]; }
+    UINT r = determine_sequence_product(ansi_to_u16(ca.c_str()), sid ? &s : nullptr, ctx, n, d.get(), t.get(), o.get(), st.get());
+    if (!r) {
+        for (DWORD i = 0; i < n; i++) {
+            if (!tt_poke(&info[i].order, o[i]) || !tt_poke(&info[i].status, st[i])) return ERROR_INVALID_PARAMETER;
+        }
+    }
     return r;
 }
 

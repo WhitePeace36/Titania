@@ -687,7 +687,7 @@ static std::vector<dimm> memory_devices()
     int fd;
     do { fd = open(udev_p.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
     struct stat st;
-    if (fd >= 0 && (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (1 << 20))) { close(fd); fd = -1; }
+    if (fd >= 0 && (fstat(fd, &st) || !S_ISREG(st.st_mode))) { close(fd); fd = -1; }
     FILE *f = fd >= 0 ? fdopen(fd, "r") : nullptr;
     if (!f) { if (fd >= 0) close(fd); return r; }
     char line[512];
@@ -1524,14 +1524,25 @@ static void collect(const std::string &cls, std::vector<object> &out)
         DWORD saved_err = tt_get_last_error();
         HANDLE scm = (pOscm && pEsex && pCsh) ? pOscm(nullptr, nullptr, 0x0005u /* SC_MANAGER_CONNECT | ENUMERATE_SERVICE */) : nullptr;
         if (scm) {
-            std::vector<BYTE> buf(32768);
+            size_t bcap = 32768;
+            std::unique_ptr<BYTE[]> buf(new (std::nothrow) BYTE[bcap]);
             DWORD need = 0, count = 0;
-            BOOL ok;
+            BOOL ok = FALSE;
             /* again with more room as long as it does not fit (bug: once: no services when the list grew in between) */
-            while (!(ok = pEsex(scm, 0 /* SC_ENUM_PROCESS_INFO */, svc_type, 3u /* SERVICE_STATE_ALL */, buf.data(), (DWORD)buf.size(), &need, &count, nullptr, nullptr)) &&
-                   tt_get_last_error() == 234u /* ERROR_MORE_DATA */ && buf.size() <= (64u << 20))
-                buf.resize(buf.size() * 2 + need);
-            if (ok && count > 0) {
+            while (buf && !(ok = pEsex(scm, 0 /* SC_ENUM_PROCESS_INFO */, svc_type, 3u /* SERVICE_STATE_ALL */, buf.get(), (DWORD)(bcap > 0xFFFFFFFFu ? 0xFFFFFFFFu : bcap), &need, &count, nullptr, nullptr)) &&
+                   tt_get_last_error() == 234u /* ERROR_MORE_DATA */) {
+                size_t grow = 0;
+                if (!tt::checked_add(bcap, (size_t)need, &grow) || grow <= bcap) break;
+                size_t next_cap = grow;
+                if (!tt::checked_add(bcap, bcap, &next_cap) || next_cap < grow) next_cap = grow;
+                if (next_cap > 0xFFFFFFFFu) next_cap = grow;
+                if (next_cap > 0xFFFFFFFFu) break;
+                std::unique_ptr<BYTE[]> nbuf(new (std::nothrow) BYTE[next_cap]);
+                if (!nbuf) break;
+                buf = std::move(nbuf);
+                bcap = next_cap;
+            }
+            if (ok && buf && count > 0) {
                 const size_t P = sizeof(void *);
                 const size_t stride = ((2 * P + 36) + P - 1) & ~(P - 1);
                 auto state_str = [](DWORD st) -> const char * {
@@ -1567,9 +1578,10 @@ static void collect(const std::string &cls, std::vector<object> &out)
                     free(u);
                     return r;
                 };
-                std::vector<BYTE> qbuf;
-                for (DWORD i = 0; i < count && (size_t)(i + 1) * stride <= buf.size(); i++) {
-                    const WMI_ESSP *e = (const WMI_ESSP *)(buf.data() + (size_t)i * stride);
+                std::unique_ptr<BYTE[]> qbuf;
+                size_t qcap = 0;
+                for (DWORD i = 0; i < count && (size_t)(i + 1) * stride <= bcap; i++) {
+                    const WMI_ESSP *e = (const WMI_ESSP *)(buf.get() + (size_t)i * stride);
                     std::string sname = w2s(e->name);
                     std::string dname = w2s(e->display);
                     std::string path, acct = "LocalSystem";
@@ -1579,14 +1591,20 @@ static void collect(const std::string &cls, std::vector<object> &out)
                         HANDLE sh = pOsvc(scm, e->name, 0x0001u /* SERVICE_QUERY_CONFIG */);
                         if (sh) {
                             DWORD qneed = 0;
-                            if (qbuf.size() < 2048) qbuf.resize(2048);
-                            BOOL qok = pQsc(sh, qbuf.data(), (DWORD)qbuf.size(), &qneed);
-                            if (!qok && tt_get_last_error() == 122u /* ERROR_INSUFFICIENT_BUFFER */ && qneed > 0 && qneed <= 65536u) {
-                                qbuf.resize(qneed);
-                                qok = pQsc(sh, qbuf.data(), (DWORD)qbuf.size(), &qneed);
+                            if (qcap < 2048) {
+                                std::unique_ptr<BYTE[]> nb(new (std::nothrow) BYTE[2048]);
+                                if (nb) { qbuf = std::move(nb); qcap = 2048; }
                             }
-                            if (qok && qbuf.size() >= sizeof(WMI_QSC)) {
-                                const WMI_QSC *q = (const WMI_QSC *)qbuf.data();
+                            BOOL qok = qbuf ? pQsc(sh, qbuf.get(), (DWORD)qcap, &qneed) : FALSE;
+                            while (!qok && tt_get_last_error() == 122u /* ERROR_INSUFFICIENT_BUFFER */ && qneed > qcap) {
+                                std::unique_ptr<BYTE[]> nb(new (std::nothrow) BYTE[qneed]);
+                                if (!nb) break;
+                                qbuf = std::move(nb);
+                                qcap = qneed;
+                                qok = pQsc(sh, qbuf.get(), (DWORD)qcap, &qneed);
+                            }
+                            if (qok && qbuf && qcap >= sizeof(WMI_QSC)) {
+                                const WMI_QSC *q = (const WMI_QSC *)qbuf.get();
                                 path = w2s(q->bin);
                                 smode = start_str(q->start);
                                 ectl = err_str(q->err);
@@ -2885,7 +2903,7 @@ static bool prop_from_variant(prop &p, const VARIANT *v_in, LONG requested_cim)
         LONG lb = 0, ub = -1;
         if (FAILED(pLb(sa, 1, &lb)) || FAILED(pUb(sa, 1, &ub))) return done(false);
         int64_t cnt = (ub >= lb) ? (int64_t)ub - (int64_t)lb + 1 : 0;
-        if (cnt < 0 || cnt > (1 << 20)) return done(false);
+        if (cnt < 0) return done(false);
         for (int64_t i = 0; i < cnt; i++) {
             LONG idx = (LONG)((int64_t)lb + i);
             if (target_cim == (CIM_UINT8 | CIM_FLAG_ARRAY)) {
@@ -5651,32 +5669,72 @@ public:
                 HANDLE hk = nullptr;
                 LONG rc = !valid_hdef ? 6 : (pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, 0x20019u /* KEY_READ */ | view, &hk) : 1);
                 DWORD vtype = 0, cb = 0;
-                std::vector<BYTE> data;
+                std::unique_ptr<BYTE[]> data;
                 if (rc == 0 && hk && pRqv) {
                     rc = pRqv(hk, (const WCHAR *)valname.c_str(), nullptr, &vtype, nullptr, &cb);
-                    if (rc == 0 && cb <= (1u << 20)) {
-                        data.resize(cb + 4, 0);
+                    for (int tries = 0; rc == 0 && tries < 8; tries++) {
+                        size_t alloc_sz = 0;
+                        if (!tt::checked_add((size_t)cb, (size_t)4, &alloc_sz)) {
+                            rc = 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+                            break;
+                        }
+                        std::unique_ptr<BYTE[]> nb(new (std::nothrow) BYTE[alloc_sz]());
+                        if (!nb) {
+                            rc = 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+                            break;
+                        }
                         DWORD cb2 = cb;
-                        rc = pRqv(hk, (const WCHAR *)valname.c_str(), nullptr, &vtype, data.data(), &cb2);
-                        if (rc == 0) cb = cb2;
-                    } else if (rc == 0) {
-                        rc = 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+                        rc = pRqv(hk, (const WCHAR *)valname.c_str(), nullptr, &vtype, nb.get(), &cb2);
+                        if (rc == 234 /* ERROR_MORE_DATA */ && cb2 > cb && tries < 7) {
+                            cb = cb2;
+                            rc = 0;
+                            continue;
+                        }
+                        if (rc == 0) {
+                            cb = cb2;
+                            data = std::move(nb);
+                        }
+                        break;
                     }
                     if (pRcls) pRcls(hk);
                 }
                 if (ieq(m, "GetStringValue") || ieq(m, "GetExpandedStringValue")) {
-                    if (rc == 0 && (vtype == 1 /* REG_SZ */ || vtype == 2 /* REG_EXPAND_SZ */)) {
-                        const WCHAR *ws = (const WCHAR *)data.data();
+                    if (rc == 0 && data && (vtype == 1 /* REG_SZ */ || vtype == 2 /* REG_EXPAND_SZ */)) {
+                        const WCHAR *ws = (const WCHAR *)data.get();
                         std::string sval;
                         bool expanded = false;
                         if (ieq(m, "GetExpandedStringValue") && vtype == 2) {
-                            using ees_t = DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD);
-                            auto pEes = (ees_t)tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsW");
-                            DWORD need = pEes ? pEes(ws, nullptr, 0) : 0;
-                            if (need > 0 && need <= 32768) {
-                                std::vector<WCHAR> ebuf(need + 1, 0);
-                                if (pEes(ws, ebuf.data(), need)) { sval = u8(ebuf.data()); expanded = true; }
+                            std::string raw = u8(ws);
+                            tt::TryBuf eb;
+                            bool ok_e = true;
+                            for (size_t i = 0; i < raw.size() && ok_e; ) {
+                                if (raw[i] != '%') {
+                                    size_t j = raw.find('%', i);
+                                    if (j == std::string::npos) j = raw.size();
+                                    ok_e = eb.append(raw.data() + i, j - i);
+                                    i = j;
+                                } else {
+                                    size_t j = raw.find('%', i + 1);
+                                    if (j == std::string::npos) {
+                                        ok_e = eb.append(raw.data() + i, raw.size() - i);
+                                        i = raw.size();
+                                    } else if (j == i + 1) {
+                                        ok_e = eb.append("%", 1);
+                                        i++;
+                                    } else {
+                                        std::string vn(raw.data() + i + 1, j - i - 1);
+                                        char *ev = tt_env_get(vn.c_str());
+                                        if (ev) {
+                                            ok_e = eb.append(ev, strlen(ev));
+                                            free(ev);
+                                        } else {
+                                            ok_e = eb.append(raw.data() + i, j - i + 1);
+                                        }
+                                        i = j + 1;
+                                    }
+                                }
                             }
+                            if (ok_e) { sval.assign(eb.data() ? eb.data() : "", eb.size()); expanded = true; }
                         }
                         if (!expanded) sval = u8(ws);
                         add_s(out, "sValue", sval, CIM_STRING);
@@ -5685,33 +5743,33 @@ public:
                         add_null(out, "sValue", CIM_STRING);
                     }
                 } else if (ieq(m, "GetDWORDValue")) {
-                    if (rc == 0 && vtype == 4 /* REG_DWORD */ && cb >= 4) {
-                        DWORD dv = 0; memcpy(&dv, data.data(), 4);
+                    if (rc == 0 && data && vtype == 4 /* REG_DWORD */ && cb >= 4) {
+                        DWORD dv = 0; memcpy(&dv, data.get(), 4);
                         add_i(out, "uValue", (long long)dv, CIM_UINT32);
                     } else {
                         if (rc == 0) rc = 13;
                         add_null(out, "uValue", CIM_UINT32);
                     }
                 } else if (ieq(m, "GetQWORDValue")) {
-                    if (rc == 0 && vtype == 11 /* REG_QWORD */ && cb >= 8) {
-                        uint64_t qv = 0; memcpy(&qv, data.data(), 8);
+                    if (rc == 0 && data && vtype == 11 /* REG_QWORD */ && cb >= 8) {
+                        uint64_t qv = 0; memcpy(&qv, data.get(), 8);
                         add_u64(out, "uValue", qv);
                     } else {
                         if (rc == 0) rc = 13;
                         add_null(out, "uValue", CIM_UINT64);
                     }
                 } else if (ieq(m, "GetBinaryValue")) {
-                    if (rc == 0 && vtype == 3 /* REG_BINARY */) {
-                        data.resize(cb);
-                        add_u8_arr(out, "uValue", std::move(data));
+                    if (rc == 0 && data && vtype == 3 /* REG_BINARY */) {
+                        std::vector<BYTE> bv(data.get(), data.get() + cb);
+                        add_u8_arr(out, "uValue", std::move(bv));
                     } else {
                         if (rc == 0) rc = 13;
                         add_null(out, "uValue", CIM_UINT8 | CIM_FLAG_ARRAY);
                     }
                 } else { /* GetMultiStringValue */
-                    if (rc == 0 && vtype == 7 /* REG_MULTI_SZ */) {
+                    if (rc == 0 && data && vtype == 7 /* REG_MULTI_SZ */) {
                         std::vector<std::string> mv;
-                        const WCHAR *wp = (const WCHAR *)data.data();
+                        const WCHAR *wp = (const WCHAR *)data.get();
                         size_t wc = cb / sizeof(WCHAR), pos = 0;
                         while (pos < wc && wp[pos]) {
                             size_t start = pos;

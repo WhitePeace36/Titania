@@ -16540,3 +16540,13 @@ src/rtworkq.cpp                          ^test_h19_post138a_1440\b
 src/wgi.cpp                              ^test_h19_post138a_1440\b
 src/avifil32.cpp                         ^test_h19_post138a_1440\b
 tests/test_h19_post138a_1440.c           ^test_h19_post138a_1440\b
+src/user32_misc.cpp                      ^test_h19_post138b_1440\b
+src/user32_pointer.cpp                   ^test_h19_post138b_1440\b
+src/user32_rim_inject_ext.cpp            ^test_h19_post138b_1440\b
+src/user32_shell_legacy_ext.cpp          ^test_h19_post138b_1440\b
+src/devenum.cpp                          ^test_h19_post138b_1440\b
+src/crypto.cpp                           ^test_h19_post138b_1440\b
+src/msi_product.cpp                      ^test_h19_post138b_1440\b
+src/msi_rollback.cpp                     ^test_h19_post138b_1440\b
+src/wmi.cpp                              ^test_h19_post138b_1440\b
+tests/test_h19_post138b_1440.c           ^test_h19_post138b_1440\b

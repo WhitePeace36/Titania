@@ -7594,6 +7594,29 @@ while pending and time.time() - t0 < 20:
 time.sleep(10)
 PY
 i=0; until grep -q "FAKE HID READY" "$D/hid/log" && grep -q "PADS READY" "$D/pad.log" || [ $i -ge 200 ]; do sleep 0.05; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_PIPE_WMEM_MAX=4096 TITANIA_HID_ROOT="$D/hid" TITANIA_INPUT_DIR="$D/in" prlimit --core=1 ../titania test_h19_post138a_1440.exe; R=$?; kill $HP $WP 2>/dev/null; wait $HP $WP 2>/dev/null; exit $R'
+run "test_h19_post138b_1440 (Hunt-19 P2 post-138-b: SIB-H16P13-WMSG, H19B-10 devenum >16 pads, H19B-13 user32 pointer/rim/shell_legacy caps, H19C-8 crypto >32KiB path, H19C-10 msi_product/msi_rollback/wmi caps, SIB-FIFO-OPEN-15)" "TEST_H19_POST138B_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; mkdir -p "$D/input" "$D/pfx/drive_c/Config.Msi/tt_fifo"; mkfifo "$D/pfx/drive_c/Config.Msi/tt_fifo/meta-undo"; python3 -I - "$D" <<'"'"'PY'"'"' &
+import os, select, socket, sys
+d = sys.argv[1]
+hdr = lambda i: f"TITANIA-PAD 1\nname Pad{i}\nid 045e 028e\nkey 0x130 0x131 0x133 0x134 0x136 0x137 0x13a 0x13b 0x13c 0x13d 0x13e\nabs 0 -32768 32767\nabs 1 -32768 32767\nabs 3 -32768 32767\nabs 4 -32768 32767\nabs 2 0 255\nabs 5 0 255\nabs 16 -1 1\nabs 17 -1 1\nend\n".encode()
+socks = []
+for i in range(20):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    p = f"{d}/input/event{i}"
+    s.bind(p); s.listen(4); s.setblocking(False)
+    socks.append((s, hdr(i)))
+open(f"{d}/ready", "w").close()
+conns = []
+while not os.path.exists(f"{d}/done"):
+    r, _, _ = select.select([s for s, _ in socks], [], [], 0.02)
+    for s, h in socks:
+        if s in r:
+            try:
+                c, _ = s.accept(); c.sendall(h); conns.append(c)
+            except OSError: pass
+for c in conns: c.close()
+for s, _ in socks: s.close()
+PY
+SP=$!; trap ": >\"\$D/done\"; wait \"\$SP\" 2>/dev/null; ../titania --kill-prefix \"\$D/pfx\" >/dev/null 2>&1 || true; command rm -rf \"\$D\"" EXIT; i=0; while [ ! -f "$D/ready" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$D/pfx" TITANIA_INPUT_DIR="$D/input" prlimit --core=1 ../titania test_h19_post138b_1440.exe'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

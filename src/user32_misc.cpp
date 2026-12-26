@@ -81,16 +81,37 @@ static WINAPI BOOL tt_MessageBeep(UINT uType)
 static WINAPI UINT tt_RegisterWindowMessageW(LPCWSTR n)
 {
     if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if ((uintptr_t)n >= 0x10000 && !*n) return 0;   /* Windows sets no error for "" */
+    if ((uintptr_t)n < 0x10000) return tt_user_atom_add(n);
+    WCHAR first = 0;
+    if (!tt_peek_u16(n, &first)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (!first) return 0;   /* Windows sets no error for "" */
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(n, 256, &len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     /* a name past the 255 characters an atom holds does not fit win32k's capture buffer: ERROR_MORE_DATA */
-    if ((uintptr_t)n >= 0x10000 && tt_wcslen(n) > 255) { tt_set_last_error(ERROR_MORE_DATA); return 0; }
-    return tt_user_atom_add(n);
+    if (len > 255) { tt_set_last_error(ERROR_MORE_DATA); return 0; }
+    WCHAR snap[256];
+    if (!tt_peek_copy(snap, n, len * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    snap[len] = 0;
+    return tt_user_atom_add(snap);
 }
 static WINAPI UINT tt_RegisterWindowMessageA(LPCSTR n)
 {
     if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if ((uintptr_t)n < 0x10000) return tt_user_atom_add((LPCWSTR)n);
-    WCHAR *w = tt_acp2w(n, -1); UINT r = tt_RegisterWindowMessageW(w); free(w); return r;
+    char first = 0;
+    if (!tt_peek_u8(n, (uint8_t *)&first)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (!first) return 0;   /* Windows sets no error for "" */
+    size_t len = 0;
+    if (!tt_safe_strnlen(n, 1, 1025, &len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (len >= 1025) { tt_set_last_error(ERROR_MORE_DATA); return 0; }
+    char snap[1025];
+    if (!tt_peek_copy(snap, n, len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    snap[len] = '\0';
+    WCHAR *w = tt_acp2w(snap, (int)len);
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    UINT r = tt_RegisterWindowMessageW(w);
+    free(w);
+    return r;
 }
 /* The foreground permission is the compositor's (xdg_activation tokens, tt_wl_activate): a process that may bring its
  * windows to the front may pass that on. Windows' errors: a process that does not exist (ERROR_INVALID_PARAMETER;
