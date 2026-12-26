@@ -223,31 +223,52 @@ static inline uint32_t rd32(const uint8_t *p) { return tt_rd32_le(p); }
 static inline void wr16(uint8_t *p, uint16_t v) { tt_wr16_le(p, v); }
 static inline void wr32(uint8_t *p, uint32_t v) { tt_wr32_le(p, v); }
 
-Storage::~Storage() { if (map) munmap((void *)map, map_size); if (fd >= 0) close(fd); }
+bool blob_fd_info(const Blob *b, int *fd_out, uint64_t *size_out);   /* msi_api.cpp */
+
+struct MsiFdBacking final : cfb::Backing {
+    int fd;
+    uint64_t sz;
+    MsiFdBacking(int f, uint64_t s) : fd(f), sz(s) {}
+    HRESULT read(uint64_t off, void *buf, size_t len, size_t *got) override {
+        if (off >= sz) { *got = 0; return S_OK; }
+        uint64_t rem = sz - off;
+        size_t want = len < rem ? len : (size_t)rem;
+        ssize_t r = tt_pread_some(fd, buf, want, off);
+        if (r < 0) { *got = 0; return cfb::STG_E_READFAULT; }
+        *got = (size_t)r;
+        return S_OK;
+    }
+    HRESULT write(uint64_t, const void *, size_t) override { return cfb::STG_E_ACCESSDENIED; }
+    HRESULT size(uint64_t *len) override { *len = sz; return S_OK; }
+    HRESULT set_size(uint64_t) override { return cfb::STG_E_ACCESSDENIED; }
+};
+
+Storage::~Storage()
+{
+    if (bk && bk != mem.get()) { delete bk; bk = nullptr; }
+    if (map) munmap((void *)map, map_size);
+    if (fd >= 0) close(fd);
+}
 
 bool Storage::open(const char *path)
 {
+    if (bk && bk != mem.get()) { delete bk; bk = nullptr; }
     mem.reset();
     if (map) { munmap((void *)map, map_size); map = nullptr; map_size = 0; }
     if (fd >= 0) { close(fd); fd = -1; }
-    struct stat st;
+    struct stat st{};
     fd = tt_open_regular_ro(path, &st);
     if (fd < 0) return false;
-    constexpr uint64_t MAX_MSI_SIZE = sizeof(size_t) > 4 ? (1ULL << 30) : (512ULL << 20);
-    if (st.st_size < 512 || (uint64_t)st.st_size > MAX_MSI_SIZE) { close(fd); fd = -1; return false; }
-    uint8_t sig[8];
+    if (st.st_size < 512) { close(fd); fd = -1; return false; }
+    uint8_t hdr[32];
     static const uint8_t cfb_magic[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
-    if (!tt_pread_all(fd, sig, sizeof sig, 0) || memcmp(sig, cfb_magic, sizeof sig) != 0) { close(fd); fd = -1; return false; }
-    /* Private anonymous snapshot: concurrent disk truncation can never SIGBUS under db_lock */
-    map_size = (size_t)st.st_size;
-    void *m = mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (m == MAP_FAILED) { close(fd); fd = -1; map_size = 0; return false; }
-    if (!tt_pread_all(fd, m, map_size, 0)) { munmap(m, map_size); close(fd); fd = -1; map_size = 0; return false; }
-    map = (const uint8_t *)m;
-    mem.reset(new (std::nothrow) cfb::MemBacking(map, map_size));
-    if (!mem || cfb::File::open(mem.get(), false) < 0) {
-        mem.reset();
-        munmap((void *)map, map_size); map = nullptr; map_size = 0;
+    if (!tt_pread_all(fd, hdr, sizeof hdr, 0) || memcmp(hdr, cfb_magic, sizeof cfb_magic) != 0) { close(fd); fd = -1; return false; }
+    /* [MS-CFB] 2.2 specification limit: version 3 (512-byte sector) compound files are capped at 2 GiB. */
+    if (rd16(hdr + 0x1A) == 3u && (uint64_t)st.st_size > (2ULL << 30)) { close(fd); fd = -1; return false; }
+    /* Stream via tt_pread_some (zero SIGBUS, zero full-file RAM copy, supports multi-GiB MSIs) */
+    auto *fb = new (std::nothrow) MsiFdBacking(fd, (uint64_t)st.st_size);
+    if (!fb || cfb::File::open(fb, false) < 0) {
+        delete fb; bk = nullptr;
         close(fd); fd = -1;
         return false;
     }
@@ -255,6 +276,7 @@ bool Storage::open(const char *path)
 }
 bool Storage::open_mem(const uint8_t *data, size_t size)
 {
+    if (bk && bk != mem.get()) { delete bk; bk = nullptr; }
     mem.reset();
     if (map) { munmap((void *)map, map_size); map = nullptr; map_size = 0; }
     if (fd >= 0) { close(fd); fd = -1; }
@@ -266,7 +288,26 @@ bool Storage::open_mem(const uint8_t *data, size_t size)
 
 bool Storage::detach()
 {
-    if (fd >= 0) { close(fd); fd = -1; }
+    if (fd < 0) return true;
+    if (bk && bk != mem.get()) {
+        /* In-place overwrite fallback: snapshot old bytes privately so unloaded streams stay intact */
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || st.st_size < 512 || (uint64_t)st.st_size > (uint64_t)SIZE_MAX / 2)
+            return false;
+        size_t sz = (size_t)st.st_size;
+        void *m = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) return false;
+        if (!tt_pread_all(fd, m, sz, 0)) { munmap(m, sz); return false; }
+        std::unique_ptr<cfb::MemBacking> mb(new (std::nothrow) cfb::MemBacking(m, sz));
+        if (!mb) { munmap(m, sz); return false; }
+        delete bk;
+        mem = std::move(mb);
+        bk = mem.get();
+        map = (const uint8_t *)m;
+        map_size = sz;
+    }
+    close(fd);
+    fd = -1;
     return true;
 }
 
@@ -1215,6 +1256,16 @@ bool Database::stream_reader(const ustr &name, std::function<bool(uint64_t, void
         b = stream(name);
     } else b = n->second;
     if (!b) return false;
+    int bfd = -1;
+    uint64_t bsz = 0;
+    if (b->data.empty() && blob_fd_info(b.get(), &bfd, &bsz)) {
+        size = bsz;
+        rd = [b, bfd, bsz](uint64_t off, void *buf, size_t len) {
+            if (__atomic_load_n(&b->deleted, __ATOMIC_ACQUIRE) || off > bsz || len > bsz - off) return false;
+            return !len || tt_pread_all(bfd, buf, len, off);
+        };
+        return true;
+    }
     size = b->data.size();
     rd = [b](uint64_t off, void *buf, size_t len) { if (__atomic_load_n(&b->deleted, __ATOMIC_ACQUIRE) || off > b->data.size() || len > b->data.size() - off) return false; if (len) memcpy(buf, b->data.data() + off, len); return true; };
     return true;

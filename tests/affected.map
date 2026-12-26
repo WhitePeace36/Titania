@@ -15791,3 +15791,14 @@ src/crypt_int.h                      ^test_arc_wvt_1440\b
 src/crypt_msg.cpp                    ^test_arc_wvt_1440\b
 src/crypt_sip.cpp                    ^test_arc_wvt_1440\b
 tests/test_arc_wvt_1440.c            ^test_arc_wvt_1440\b
+src/dbghelp.cpp                      ^test_fcap_pepdb_1440\b
+src/msisip.cpp                       ^test_fcap_pepdb_1440\b
+src/msi_db.cpp                       ^test_fcap_pepdb_1440\b
+src/msi_api.cpp                      ^test_fcap_pepdb_1440\b
+src/actctx.cpp                       ^test_fcap_pepdb_1440\b
+src/file_map.cpp                     ^test_fcap_pepdb_1440\b
+src/cryptui.cpp                      ^test_fcap_pepdb_1440\b
+src/win32u_ext.cpp                   ^test_fcap_pepdb_1440\b
+src/shortcuts.cpp                    ^test_fcap_pepdb_1440\b
+src/esent.cpp                        ^test_fcap_pepdb_1440\b
+tests/test_fcap_pepdb_1440.c         ^test_fcap_pepdb_1440\b

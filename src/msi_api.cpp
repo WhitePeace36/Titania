@@ -3,6 +3,7 @@
  * Handles are small integers in a process-wide table; each refers to a reference-counted object.
  */
 #include "msi.h"
+#include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_shared.h"
@@ -562,6 +563,56 @@ static WINAPI UINT tt_MsiRecordClearData(DWORD h)
     for (auto &f : r->f) f = Field();
     return ERROR_SUCCESS;
 }
+namespace msi {
+
+struct FdBlobInfo { int fd; uint64_t size; };
+static pthread_mutex_t g_fd_blobs_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<const Blob *, FdBlobInfo> g_fd_blobs;
+
+bool blob_fd_info(const Blob *b, int *fd_out, uint64_t *size_out)
+{
+    if (!b) return false;
+    tt::ScopedLock l(g_fd_blobs_lock);
+    auto it = g_fd_blobs.find(b);
+    if (it == g_fd_blobs.end()) return false;
+    if (fd_out) *fd_out = it->second.fd;
+    if (size_out) *size_out = it->second.size;
+    return true;
+}
+
+static size_t blob_stream_size(const Blob *b)
+{
+    if (!b || __atomic_load_n(&b->deleted, __ATOMIC_ACQUIRE)) return 0;
+    if (!b->data.empty()) return b->data.size();
+    uint64_t fsz = 0;
+    return blob_fd_info(b, nullptr, &fsz) ? (size_t)fsz : 0;
+}
+
+static std::shared_ptr<Blob> make_fd_blob(int fd, uint64_t fsz)
+{
+    Blob *raw = new (std::nothrow) Blob();
+    if (!raw) return nullptr;
+    {
+        tt::ScopedLock l(g_fd_blobs_lock);
+        g_fd_blobs[raw] = FdBlobInfo{ fd, fsz };
+    }
+    return std::shared_ptr<Blob>(raw, [](Blob *p) {
+        int close_fd = -1;
+        {
+            tt::ScopedLock l(g_fd_blobs_lock);
+            auto it = g_fd_blobs.find(p);
+            if (it != g_fd_blobs.end()) {
+                close_fd = it->second.fd;
+                g_fd_blobs.erase(it);
+            }
+        }
+        if (close_fd >= 0) close(close_fd);
+        delete p;
+    });
+}
+
+} // namespace msi
+
 static WINAPI UINT tt_MsiRecordDataSize(DWORD h, UINT i)
 {
     Ptr<Record> r = get<Record>(h, O_RECORD);
@@ -571,7 +622,7 @@ static WINAPI UINT tt_MsiRecordDataSize(DWORD h, UINT i)
     switch (f.k) {
     case Field::INT: return sizeof(int);
     case Field::STR: return (UINT)f.s.size();
-    case Field::STREAM: return (f.blob && !__atomic_load_n(&f.blob->deleted, __ATOMIC_ACQUIRE)) ? (UINT)f.blob->data.size() : 0;
+    case Field::STREAM: return (UINT)blob_stream_size(f.blob.get());
     default: return 0;
     }
 }
@@ -584,6 +635,7 @@ static WINAPI UINT tt_MsiRecordReadStream(DWORD h, UINT i, char *buf, DWORD *len
     DWORD req = buf ? *len : 0;
     size_t probed = 0;
     std::shared_ptr<Blob> blob;
+    int blob_fd = -1;
     size_t pos = 0, n = 0;
     DWORD out_len = 0;
     UINT rc = ERROR_SUCCESS;
@@ -596,7 +648,10 @@ static WINAPI UINT tt_MsiRecordReadStream(DWORD h, UINT i, char *buf, DWORD *len
             if (f.k == Field::STORAGE) { out_len = 0; rc = E_INVALID_DATA; break; }   /* _Storages.Data is a storage, not a readable stream */
             if (f.k != Field::STREAM || !f.blob) return 1804;      /* ERROR_INVALID_DATATYPE */
             if (__atomic_load_n(&f.blob->deleted, __ATOMIC_ACQUIRE)) { out_len = 0; rc = ERROR_SUCCESS; break; }
+            int bfd = -1;
+            uint64_t bsz = 0;
             size_t total = f.blob->data.size();
+            if (total == 0 && blob_fd_info(f.blob.get(), &bfd, &bsz)) total = (size_t)bsz;
             pos = std::min(total, f.rpos);
             if (!buf) {
                 out_len = (DWORD)(total - pos);
@@ -607,6 +662,7 @@ static WINAPI UINT tt_MsiRecordReadStream(DWORD h, UINT i, char *buf, DWORD *len
                 need = n;
             } else {
                 blob = f.blob;
+                blob_fd = bfd;
                 f.rpos = pos + n;
                 out_len = (DWORD)n;
                 break;
@@ -615,7 +671,23 @@ static WINAPI UINT tt_MsiRecordReadStream(DWORD h, UINT i, char *buf, DWORD *len
         if (!tt_mem_writable(buf, need)) return ERROR_INVALID_PARAMETER;
         probed = need;
     }
-    if (buf && n && !tt_poke_copy(buf, blob->data.data() + pos, n)) return ERROR_INVALID_PARAMETER;
+    if (buf && n) {
+        if (blob_fd >= 0) {
+            uint8_t chunk[65536];
+            size_t done = 0;
+            while (done < n) {
+                size_t want = std::min(sizeof(chunk), n - done);
+                ssize_t got = tt_pread_some(blob_fd, chunk, want, (uint64_t)pos + done);
+                if (got < 0) return ERROR_INVALID_DATA;
+                if (got == 0) break;
+                if (!tt_poke_copy(buf + done, chunk, (size_t)got)) return ERROR_INVALID_PARAMETER;
+                done += (size_t)got;
+            }
+            out_len = (DWORD)done;
+        } else if (!tt_poke_copy(buf, blob->data.data() + pos, n)) {
+            return ERROR_INVALID_PARAMETER;
+        }
+    }
     *len = out_len;
     return rc;
 }
@@ -630,30 +702,47 @@ static UINT record_set_stream(DWORD h, UINT i, const char *upath, bool reset)
         r->f[i].rpos = 0;
         return ERROR_SUCCESS;
     }
-    constexpr size_t MAX_STREAM_BYTES = 512u << 20;
+    constexpr uint64_t INLINE_STREAM_BYTES = 64ull << 20;
     int fd = -1;
     if (upath) do { fd = open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return ERROR_FILE_NOT_FOUND;
     struct stat st{};
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return ERROR_INVALID_DATA; }
-    if (st.st_size < 0 || (uint64_t)st.st_size > MAX_STREAM_BYTES) { close(fd); return 14 /* ERROR_OUTOFMEMORY */; }
+    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)UINT32_MAX) { close(fd); return 14 /* ERROR_OUTOFMEMORY */; }
     { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
-    std::shared_ptr<Blob> b = tt::try_make_shared<Blob>();
-    if (!b) { close(fd); return 14 /* ERROR_OUTOFMEMORY */; }
-    std::vector<char> buf(65536);
-    ssize_t n;
-    for (;;) {
-        n = read(fd, buf.data(), buf.size());
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            close(fd);
-            return ERROR_INVALID_DATA;
+    std::shared_ptr<Blob> b;
+    if ((uint64_t)st.st_size > INLINE_STREAM_BYTES) {
+        b = make_fd_blob(fd, (uint64_t)st.st_size);
+        if (!b) { close(fd); return 14 /* ERROR_OUTOFMEMORY */; }
+    } else {
+        b = tt::try_make_shared<Blob>();
+        if (!b) { close(fd); return 14 /* ERROR_OUTOFMEMORY */; }
+        std::vector<char> buf(65536);
+        ssize_t n;
+        for (;;) {
+            n = read(fd, buf.data(), buf.size());
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                close(fd);
+                return ERROR_INVALID_DATA;
+            }
+            if (n == 0) break;
+            if ((uint64_t)n > INLINE_STREAM_BYTES - b->data.size()) {
+                /* File grew past inline threshold while reading: switch to fd-backed streaming */
+                struct stat st2{};
+                if (fstat(fd, &st2) != 0 || st2.st_size < 0 || (uint64_t)st2.st_size > (uint64_t)UINT32_MAX) {
+                    close(fd);
+                    return 14 /* ERROR_OUTOFMEMORY */;
+                }
+                b = make_fd_blob(fd, (uint64_t)st2.st_size);
+                if (!b) { close(fd); return 14 /* ERROR_OUTOFMEMORY */; }
+                fd = -1;
+                break;
+            }
+            b->data.insert(b->data.end(), buf.data(), buf.data() + n);
         }
-        if (n == 0) break;
-        if ((size_t)n > MAX_STREAM_BYTES - b->data.size()) { close(fd); return 14 /* ERROR_OUTOFMEMORY */; }
-        b->data.insert(b->data.end(), buf.data(), buf.data() + n);
+        if (fd >= 0) close(fd);
     }
-    close(fd);
     Field f; f.k = Field::STREAM; f.blob = b;
     {
         tt::ScopedLock l(r->lock);

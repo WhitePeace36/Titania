@@ -668,7 +668,8 @@ static void db_io_release(const EseRef<DbIoState> &io)
  * file, so a crash, kill or full disk leaves either the old or the new database, never a truncated one.
  * excl=true uses RENAME_NOREPLACE (without it a hard link) so !overwrite never clobbers an existing file.
  * held: the lock of an attached database, which moves to the new file; nullptr: refused while an instance has the file. */
-[[nodiscard]] static LONG write_file_atomic(const std::string &path, const std::vector<BYTE> &data, bool excl = false, int *held = nullptr)
+template <class WriteFn>
+[[nodiscard]] static LONG write_file_atomic_fn(const std::string &path, WriteFn &&write_fn, bool excl = false, int *held = nullptr)
 {
     static std::atomic<unsigned> seq{ 0 };
     if (excl) {
@@ -688,13 +689,7 @@ static void db_io_release(const EseRef<DbIoState> &io)
         if (fd < 0 && errno != EEXIST) return jet_err_from_errno(errno);
     }
     if (fd < 0) return JET_errDiskIO;
-    int err = 0;
-    for (size_t off = 0; off < data.size() && !err; ) {
-        ssize_t n = write(fd, data.data() + off, data.size() - off);
-        if (n > 0) off += (size_t)n;
-        else if (n < 0 && errno == EINTR) continue;
-        else err = n < 0 ? errno : EIO;
-    }
+    int err = write_fn(fd);
     if (!err) {
         int r;
         do { r = fdatasync(fd); } while (r < 0 && errno == EINTR);
@@ -742,6 +737,13 @@ static void db_io_release(const EseRef<DbIoState> &io)
         close(dfd);
     }
     return JET_errSuccess;
+}
+
+[[nodiscard]] static LONG write_file_atomic(const std::string &path, const std::vector<BYTE> &data, bool excl = false, int *held = nullptr)
+{
+    return write_file_atomic_fn(path, [&](int fd) -> int {
+        return tt_write_all_fd(fd, data.data(), data.size()) ? 0 : errno;
+    }, excl, held);
 }
 
 LONG serialize_database(const DatabaseData &db, std::vector<BYTE> &out)
@@ -4912,26 +4914,59 @@ static bool read_guest_wstr_ese(const WCHAR *ws, std::string &out)
 static bool copy_host_file_atomic(const std::string &src_path, const std::string &dst_path, LONG &out_err)
 {
     struct stat st{};
-    int fd = tt_open_regular_ro(src_path.c_str(), &st);
-    if (fd < 0) {
+    int src_fd = tt_open_regular_ro(src_path.c_str(), &st);
+    if (src_fd < 0) {
         if (errno == ENOENT) out_err = JET_errFileNotFound;
         else if (errno == EISDIR) out_err = JET_errInvalidParameter;
         else out_err = jet_err_from_errno(errno);
         return false;
     }
-    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)kMaxDbFileBytes) {
-        close(fd);
-        out_err = JET_errOutOfMemory;
-        return false;
-    }
-    std::vector<BYTE> data((size_t)st.st_size);
-    if (!tt_read_all_fd(fd, data.data(), data.size())) {
-        close(fd);
+    if (st.st_size < 0) {
+        close(src_fd);
         out_err = JET_errDiskIO;
         return false;
     }
-    close(fd);
-    out_err = write_file_atomic(dst_path, data);
+    uint64_t fsz = (uint64_t)st.st_size;
+    bool try_sparse = fsz > 0 && (uint64_t)st.st_blocks * 512ull < fsz;
+    out_err = write_file_atomic_fn(dst_path, [&](int dst_fd) -> int {
+        BYTE buf[65536];
+        uint64_t off = 0;
+        while (off < fsz) {
+            uint64_t data_end = fsz;
+            if (try_sparse) {
+                off_t d = lseek(src_fd, (off_t)off, SEEK_DATA);
+                if (d < 0) {
+                    if (errno == ENXIO) {
+                        return ftruncate(dst_fd, (off_t)fsz) == 0 ? 0 : errno;
+                    }
+                    try_sparse = false;
+                } else if ((uint64_t)d >= fsz) {
+                    return ftruncate(dst_fd, (off_t)fsz) == 0 ? 0 : errno;
+                } else {
+                    if ((uint64_t)d > off) {
+                        if (lseek(dst_fd, d, SEEK_SET) < 0) return errno;
+                        off = (uint64_t)d;
+                    }
+                    off_t h = lseek(src_fd, (off_t)off, SEEK_HOLE);
+                    if (h < 0 || (uint64_t)h <= off) {
+                        try_sparse = false;
+                    } else if ((uint64_t)h < fsz) {
+                        data_end = (uint64_t)h;
+                    }
+                }
+            }
+            while (off < data_end) {
+                size_t want = (size_t)std::min<uint64_t>(sizeof(buf), data_end - off);
+                ssize_t r = tt_pread_some(src_fd, buf, want, off);
+                if (r < 0) return errno;
+                if (r == 0) return 0;
+                if (!tt_write_all_fd(dst_fd, buf, (size_t)r)) return errno;
+                off += (uint64_t)r;
+            }
+        }
+        return 0;
+    });
+    close(src_fd);
     return out_err == JET_errSuccess;
 }
 

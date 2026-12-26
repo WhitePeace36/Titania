@@ -363,6 +363,19 @@ struct SignCtxTracker {
 };
 static SignCtxTracker &sign_ctx_tracker() { static SignCtxTracker s; return s; }
 
+static int open_host_file_ro(const WCHAR *win_path)
+{
+    std::string u8;
+    if (!read_wstr_utf8(win_path, u8)) return -1;
+    char *up = tt_win_to_unix(u8.c_str());
+    if (!up) return -1;
+    struct stat st{};
+    int fd = tt_open_regular_ro(up, &st, false);
+    free(up);
+    if (fd >= 0 && st.st_size < 0) { close(fd); return -1; }
+    return fd;
+}
+
 static bool read_host_file_try(const WCHAR *win_path, tt::TryBuf &out)
 {
     std::string u8;
@@ -1242,8 +1255,9 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
         return FALSE;
     }
 
-    /* Resolve subject bytes (file or blob) */
+    /* Resolve subject (blob in RAM or streaming fd for arbitrarily large files) */
     tt::TryBuf subject_data;
+    int subject_fd = -1;
     if (info.dwSubjectChoice == CRYPTUI_WIZ_DS_BLOB_) {
         if (!info.pSignBlobInfo || !tt_mem_readable(info.pSignBlobInfo, sizeof(*info.pSignBlobInfo))) {
             tt_set_last_error(E_INVALIDARG_U32_);
@@ -1262,7 +1276,8 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
             return FALSE;
         }
     } else if (info.dwSubjectChoice == CRYPTUI_WIZ_DS_FILE_) {
-        if (!info.pwszFileName || !read_host_file_try(info.pwszFileName, subject_data)) {
+        subject_fd = info.pwszFileName ? open_host_file_ro(info.pwszFileName) : -1;
+        if (subject_fd < 0) {
             tt_set_last_error(ERROR_FILE_NOT_FOUND);
             return FALSE;
         }
@@ -1270,6 +1285,11 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
         tt_set_last_error(E_INVALIDARG_U32_);
         return FALSE;
     }
+
+    struct FdCloser {
+        int fd;
+        ~FdCloser() { if (fd >= 0) close(fd); }
+    } subj_fd_guard{ subject_fd };
 
     /* Resolve signing cert */
     const cr::CERT_CONTEXT *signer = nullptr;
@@ -1306,12 +1326,14 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
         if (pEnum && pDup) {
             void *stores[256];
             memcpy(stores, si.rghCertStore, si.cCertStore * sizeof(void *));
-            tt::TryBuf *saved_subj = nullptr;
+            struct SavedSubj { tt::TryBuf buf; int fd = -1; ~SavedSubj() { if (fd >= 0) close(fd); } };
+            SavedSubj *saved_subj = nullptr;
             if (si.pFilterCallback) {
-                saved_subj = new (std::nothrow) tt::TryBuf(std::move(subject_data));
+                saved_subj = new (std::nothrow) SavedSubj{ std::move(subject_data), subj_fd_guard.fd };
                 if (!saved_subj) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                subj_fd_guard.fd = -1;
             }
-            tt::UnwindUndo subj_undo(saved_subj, [](void *p) { delete (tt::TryBuf *)p; }, true);
+            tt::UnwindUndo subj_undo(saved_subj, [](void *p) { delete (SavedSubj *)p; }, true);
             for (DWORD i = 0; i < si.cCertStore; i++) {
                 if (signer) break;
                 void *st = stores[i];
@@ -1338,7 +1360,9 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
             }
             if (saved_subj) {
                 subj_undo.end();
-                subject_data = std::move(*saved_subj);
+                subject_data = std::move(saved_subj->buf);
+                subj_fd_guard.fd = saved_subj->fd;
+                saved_subj->fd = -1;
                 delete saved_subj;
             }
         }
@@ -1364,53 +1388,139 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
     }
     const char *hash_oid = hash_oid_buf.c_str();
 
-    using sign_msg_t = BOOL (WINAPI *)(CRYPT_SIGN_MESSAGE_PARA_MINI_ *, BOOL, DWORD, const BYTE **, DWORD *, BYTE *, DWORD *);
-    auto pSignMsg = c32_fn<sign_msg_t>("CryptSignMessage");
     BOOL ok = FALSE;
-    if (pSignMsg) {
-        CRYPT_SIGN_MESSAGE_PARA_MINI_ para{};
-        para.cbSize = sizeof(para);
-        para.dwMsgEncodingType = X509_ASN_ENCODING_ | PKCS_7_ASN_ENCODING_;
-        para.pSigningCert = signer;
-        para.HashAlgorithm.pszObjId = (char *)hash_oid;
-        para.cMsgCert = 1;
-        para.rgpMsgCert = &signer;
-
-        const BYTE *arr[1] = { subject_data.size() == 0 ? (const BYTE *)"" : (const BYTE *)subject_data.data() };
-        DWORD lens[1] = { (DWORD)subject_data.size() };
-        DWORD sig_len = 0;
-        if (pSignMsg(&para, TRUE, 1, arr, lens, nullptr, &sig_len) && sig_len > 0) {
-            BYTE *sig = (BYTE *)malloc(sig_len);
-            if (!sig) {
-                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            } else if (pSignMsg(&para, TRUE, 1, arr, lens, sig, &sig_len)) {
-                if (ppSignContext) {
-                    auto *ctx = (CRYPTUI_WIZ_DIGITAL_SIGN_CONTEXT_ *)calloc(1, sizeof(CRYPTUI_WIZ_DIGITAL_SIGN_CONTEXT_));
-                    if (!ctx) {
-                        free(sig);
-                        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-                    } else {
-                        ctx->cbSize = sizeof(*ctx);
-                        ctx->cbBlob = sig_len;
-                        ctx->pbBlob = sig;
-                        {
-                            auto &tr = sign_ctx_tracker();
-                            tt::ScopedLock lk(tr.mu);
-                            tr.live[ctx] = sig;
-                        }
-                        *ppSignContext = ctx;
-                        ok = TRUE;
+    BYTE *sig = nullptr;
+    DWORD sig_len = 0;
+    if (subj_fd_guard.fd >= 0) {
+        /* Stream-sign arbitrarily large files in 64 KiB chunks via detached CryptMsg encoding */
+        struct SIGNER_ENC_V1_ {
+            DWORD cbSize; cr::CERT_INFO *pCertInfo; ULONG_PTR hCryptProv; DWORD dwKeySpec;
+            cr::ALGID HashAlgorithm; void *pvHashAuxInfo;
+            DWORD cAuthAttr; cr::ATTR *rgAuthAttr; DWORD cUnauthAttr; cr::ATTR *rgUnauthAttr;
+        };
+        struct SIGNED_ENC_V1_ {
+            DWORD cbSize, cSigners; SIGNER_ENC_V1_ *rgSigners;
+            DWORD cCertEncoded; cr::BLOB *rgCertEncoded;
+            DWORD cCrlEncoded; cr::BLOB *rgCrlEncoded;
+        };
+        using acq_key_t  = BOOL (WINAPI *)(const cr::CERT_CONTEXT *, DWORD, void *, ULONG_PTR *, DWORD *, BOOL *);
+        using open_enc_t = void *(WINAPI *)(DWORD, DWORD, DWORD, const void *, const char *, void *);
+        using msg_upd_t  = BOOL (WINAPI *)(void *, const BYTE *, DWORD, BOOL);
+        using msg_prm_t  = BOOL (WINAPI *)(void *, DWORD, DWORD, void *, DWORD *);
+        using msg_cls_t  = BOOL (WINAPI *)(void *);
+        auto pAcq  = c32_fn<acq_key_t>("CryptAcquireCertificatePrivateKey");
+        auto pOpen = c32_fn<open_enc_t>("CryptMsgOpenToEncode");
+        auto pUpd  = c32_fn<msg_upd_t>("CryptMsgUpdate");
+        auto pPrm  = c32_fn<msg_prm_t>("CryptMsgGetParam");
+        auto pCls  = c32_fn<msg_cls_t>("CryptMsgClose");
+        if (!pAcq || !pOpen || !pUpd || !pPrm || !pCls) {
+            tt_set_last_error(ERROR_NOT_SUPPORTED);
+        } else {
+            ULONG_PTR prov = 0;
+            DWORD spec = 0;
+            BOOL free_prov = FALSE;
+            if (pAcq(signer, 1u /* CRYPT_ACQUIRE_CACHE_FLAG */ | 0x10000u /* ALLOW_NCRYPT */, nullptr, &prov, &spec, &free_prov)) {
+                SIGNER_ENC_V1_ se{};
+                se.cbSize = sizeof(se);
+                se.pCertInfo = signer->pCertInfo;
+                se.hCryptProv = prov;
+                se.dwKeySpec = spec;
+                se.HashAlgorithm.pszObjId = (char *)hash_oid;
+                cr::BLOB cert_blob{ signer->cbCertEncoded, signer->pbCertEncoded };
+                SIGNED_ENC_V1_ sinfo{};
+                sinfo.cbSize = sizeof(sinfo);
+                sinfo.cSigners = 1;
+                sinfo.rgSigners = &se;
+                sinfo.cCertEncoded = 1;
+                sinfo.rgCertEncoded = &cert_blob;
+                void *hMsg = pOpen(X509_ASN_ENCODING_ | PKCS_7_ASN_ENCODING_, 4u /* CMSG_DETACHED_FLAG */,
+                                   2u /* CMSG_SIGNED */, &sinfo, nullptr, nullptr);
+                if (hMsg) {
+                    BYTE chunk[65536];
+                    uint64_t off = 0;
+                    bool stream_ok = true;
+                    for (;;) {
+                        ssize_t r = tt_pread_some(subj_fd_guard.fd, chunk, sizeof(chunk), off);
+                        if (r < 0) { tt_set_last_error(30u /* ERROR_READ_FAULT */); stream_ok = false; break; }
+                        if (r == 0) break;
+                        if (!pUpd(hMsg, chunk, (DWORD)r, FALSE)) { stream_ok = false; break; }
+                        off += (uint64_t)r;
                     }
-                } else {
-                    free(sig);
-                    ok = TRUE;
+                    BYTE empty = 0;
+                    if (stream_ok && pUpd(hMsg, &empty, 0, TRUE) && pPrm(hMsg, 2u /* CMSG_CONTENT_PARAM */, 0, nullptr, &sig_len) && sig_len > 0) {
+                        sig = (BYTE *)malloc(sig_len);
+                        if (!sig) {
+                            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                        } else if (!pPrm(hMsg, 2u, 0, sig, &sig_len)) {
+                            free(sig);
+                            sig = nullptr;
+                        }
+                    }
+                    DWORD saved_e = tt_get_last_error();
+                    pCls(hMsg);
+                    tt_set_last_error(saved_e);
                 }
-            } else {
-                free(sig);
+                if (free_prov) {
+                    DWORD saved_e = tt_get_last_error();
+                    if (spec == 0xFFFFFFFFu) {
+                        if (auto fn = (LONG (WINAPI *)(ULONG_PTR))tt_builtin_lookup("ncrypt", "NCryptFreeObject")) fn(prov);
+                    } else if (auto fn = (BOOL (WINAPI *)(ULONG_PTR, DWORD))tt_builtin_lookup("advapi32", "CryptReleaseContext")) {
+                        fn(prov, 0);
+                    }
+                    tt_set_last_error(saved_e);
+                }
             }
         }
     } else {
-        tt_set_last_error(ERROR_NOT_SUPPORTED);
+        using sign_msg_t = BOOL (WINAPI *)(CRYPT_SIGN_MESSAGE_PARA_MINI_ *, BOOL, DWORD, const BYTE **, DWORD *, BYTE *, DWORD *);
+        auto pSignMsg = c32_fn<sign_msg_t>("CryptSignMessage");
+        if (pSignMsg) {
+            CRYPT_SIGN_MESSAGE_PARA_MINI_ para{};
+            para.cbSize = sizeof(para);
+            para.dwMsgEncodingType = X509_ASN_ENCODING_ | PKCS_7_ASN_ENCODING_;
+            para.pSigningCert = signer;
+            para.HashAlgorithm.pszObjId = (char *)hash_oid;
+            para.cMsgCert = 1;
+            para.rgpMsgCert = &signer;
+
+            const BYTE *arr[1] = { subject_data.size() == 0 ? (const BYTE *)"" : (const BYTE *)subject_data.data() };
+            DWORD lens[1] = { (DWORD)subject_data.size() };
+            if (pSignMsg(&para, TRUE, 1, arr, lens, nullptr, &sig_len) && sig_len > 0) {
+                sig = (BYTE *)malloc(sig_len);
+                if (!sig) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                } else if (!pSignMsg(&para, TRUE, 1, arr, lens, sig, &sig_len)) {
+                    free(sig);
+                    sig = nullptr;
+                }
+            }
+        } else {
+            tt_set_last_error(ERROR_NOT_SUPPORTED);
+        }
+    }
+
+    if (sig) {
+        if (ppSignContext) {
+            auto *ctx = (CRYPTUI_WIZ_DIGITAL_SIGN_CONTEXT_ *)calloc(1, sizeof(CRYPTUI_WIZ_DIGITAL_SIGN_CONTEXT_));
+            if (!ctx) {
+                free(sig);
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            } else {
+                ctx->cbSize = sizeof(*ctx);
+                ctx->cbBlob = sig_len;
+                ctx->pbBlob = sig;
+                {
+                    auto &tr = sign_ctx_tracker();
+                    tt::ScopedLock lk(tr.mu);
+                    tr.live[ctx] = sig;
+                }
+                *ppSignContext = ctx;
+                ok = TRUE;
+            }
+        } else {
+            free(sig);
+            ok = TRUE;
+        }
     }
 
     if (owned_signer) {

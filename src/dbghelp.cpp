@@ -2146,21 +2146,21 @@ bool resolve_primitive_type(ULONG tid, pdb_type &out)
     return true;
 }
 
-bool read_msf_stream(const uint8_t *file, size_t file_sz, uint32_t block_size, uint32_t num_blocks,
-                     uint32_t stream_size, const std::vector<uint32_t> &blocks, std::vector<uint8_t> &out, size_t max_bytes)
+bool read_msf_stream_fd(int fd, uint64_t file_sz, uint32_t block_size, uint32_t num_blocks,
+                        uint32_t stream_size, const std::vector<uint32_t> &blocks, std::vector<uint8_t> &out, size_t max_bytes)
 {
     /* a stream larger than the file would need aliased blocks: a crafted PDB amplifying its size */
-    if (stream_size == 0xFFFFFFFFu || stream_size == 0 || stream_size > max_bytes || stream_size > file_sz) return false;
+    if (stream_size == 0xFFFFFFFFu || stream_size == 0 || stream_size > max_bytes || (uint64_t)stream_size > file_sz) return false;
     out.resize(stream_size);
     size_t written = 0;
     for (uint32_t blk : blocks) {
         if (written >= stream_size) break;
         if (blk >= num_blocks) return false;
-        size_t boff = 0;
-        if (__builtin_mul_overflow((size_t)blk, (size_t)block_size, &boff) || boff >= file_sz) return false;
+        uint64_t boff = (uint64_t)blk * (uint64_t)block_size;
+        if (boff >= file_sz) return false;
         size_t take = std::min((size_t)block_size, (size_t)stream_size - written);
         if (take > file_sz - boff) return false;
-        memcpy(out.data() + written, file + boff, take);
+        if (!tt_pread_all(fd, out.data() + written, take, boff)) return false;
         written += take;
     }
     return written == stream_size;
@@ -2499,68 +2499,52 @@ void parse_tpi_stream(const std::vector<uint8_t> &tpi, module_info &mi)
     }
 }
 
-struct FileSnap {
-    uint8_t *data = nullptr;
-    size_t size = 0;
-    FileSnap() = default;
-    FileSnap(const FileSnap &) = delete;
-    FileSnap &operator=(const FileSnap &) = delete;
-    ~FileSnap() { free(data); }
-};
-
-/* Snapshot a regular file into private heap memory so concurrent disk truncation never causes SIGBUS under sym_lock. */
-static bool read_file_snap(const char *unix_path, bool nofollow, size_t min_sz, size_t max_sz, FileSnap &out)
-{
-    if (!unix_path) return false;
-    int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | (nofollow ? O_NOFOLLOW : 0);
-    int fd;
-    do { fd = open(unix_path, flags); } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return false;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
-        (uint64_t)st.st_size < min_sz || (uint64_t)st.st_size > max_sz) {
-        close(fd);
-        return false;
+struct ScopedRegFd {
+    int fd = -1;
+    uint64_t size = 0;
+    ScopedRegFd() = default;
+    ScopedRegFd(const ScopedRegFd &) = delete;
+    ScopedRegFd &operator=(const ScopedRegFd &) = delete;
+    ~ScopedRegFd() { if (fd >= 0) close(fd); }
+    bool open(const char *unix_path, bool nofollow, uint64_t min_sz) {
+        struct stat st{};
+        int f = tt_open_regular_ro(unix_path, &st, nofollow);
+        if (f < 0) return false;
+        if (st.st_size < 0 || (uint64_t)st.st_size < min_sz) { close(f); return false; }
+        fd = f;
+        size = (uint64_t)st.st_size;
+        return true;
     }
-    size_t fsz = (size_t)st.st_size;
-    uint8_t *buf = (uint8_t *)malloc(fsz);
-    if (!buf) { close(fd); return false; }
-    size_t got = 0;
-    bool ok = tt_read_all_fd(fd, buf, fsz, &got);
-    close(fd);
-    if (!ok || got < min_sz) { free(buf); return false; }
-    out.data = buf;
-    out.size = got;
-    return true;
-}
+};
 
 bool parse_pdb_file(const char *unix_path, module_info &mi, HANDLE proc_handle)
 {
-    FileSnap snap;
-    if (!read_file_snap(unix_path, false, 56u, 256u * 1024u * 1024u, snap)) return false;
-    const uint8_t *file = snap.data;
-    size_t fsz = snap.size;
+    ScopedRegFd f;
+    if (!f.open(unix_path, false, 56u)) return false;
+    uint8_t super[56];
+    if (!tt_pread_all(f.fd, super, sizeof super, 0)) return false;
     static const char magic[32] = "Microsoft C/C++ MSF 7.00\r\n\x1a" "DS\0\0";
     bool ok = false;
     do {
-        if (memcmp(file, magic, 32) != 0) break;
+        if (memcmp(super, magic, 32) != 0) break;
         size_t o = 32;
         uint32_t block_size = 0, fpm = 0, num_blocks = 0, dir_bytes = 0, unk = 0, blk_map = 0;
-        if (!read_u32_le(file, fsz, o, block_size) || !read_u32_le(file, fsz, o, fpm) ||
-            !read_u32_le(file, fsz, o, num_blocks) || !read_u32_le(file, fsz, o, dir_bytes) ||
-            !read_u32_le(file, fsz, o, unk) || !read_u32_le(file, fsz, o, blk_map)) break;
+        if (!read_u32_le(super, sizeof super, o, block_size) || !read_u32_le(super, sizeof super, o, fpm) ||
+            !read_u32_le(super, sizeof super, o, num_blocks) || !read_u32_le(super, sizeof super, o, dir_bytes) ||
+            !read_u32_le(super, sizeof super, o, unk) || !read_u32_le(super, sizeof super, o, blk_map)) break;
         (void)fpm; (void)unk;
         if (block_size < 512 || block_size > 65536 || (block_size & (block_size - 1)) != 0) break;
-        size_t total_bytes = 0;
-        if (__builtin_mul_overflow((size_t)num_blocks, (size_t)block_size, &total_bytes) || total_bytes > fsz) break;
+        uint64_t total_bytes = (uint64_t)num_blocks * (uint64_t)block_size;
+        if (total_bytes > f.size) break;
         if (!dir_bytes || dir_bytes > 16u * 1024u * 1024u || blk_map >= num_blocks) break;
         size_t dir_blks = ((size_t)dir_bytes + block_size - 1) / block_size;
         if (dir_blks > block_size / 4) break;
-        size_t bm_off = (size_t)blk_map * block_size;
+        uint64_t bm_off = (uint64_t)blk_map * (uint64_t)block_size;
+        if (bm_off > f.size || dir_blks * 4u > f.size - bm_off) break;
         std::vector<uint32_t> dir_blk_ids(dir_blks);
-        for (size_t i = 0; i < dir_blks; i++) memcpy(&dir_blk_ids[i], file + bm_off + i * 4, 4);
+        if (!tt_pread_all(f.fd, dir_blk_ids.data(), dir_blks * 4u, bm_off)) break;
         std::vector<uint8_t> dir;
-        if (!read_msf_stream(file, fsz, block_size, num_blocks, dir_bytes, dir_blk_ids, dir, 16u * 1024u * 1024u)) break;
+        if (!read_msf_stream_fd(f.fd, f.size, block_size, num_blocks, dir_bytes, dir_blk_ids, dir, 16u * 1024u * 1024u)) break;
 
         size_t doff = 0;
         uint32_t nstreams = 0;
@@ -2587,7 +2571,7 @@ bool parse_pdb_file(const char *unix_path, module_info &mi, HANDLE proc_handle)
         uint32_t names_stream = 0xFFFFFFFFu;
         if (nstreams > 1) {
             std::vector<uint8_t> s1;
-            if (read_msf_stream(file, fsz, block_size, num_blocks, ssizes[1], sblocks[1], s1, 4u * 1024u * 1024u) && s1.size() >= 32) {
+            if (read_msf_stream_fd(f.fd, f.size, block_size, num_blocks, ssizes[1], sblocks[1], s1, 4u * 1024u * 1024u) && s1.size() >= 32) {
                 size_t p1 = 28;
                 uint32_t names_sz = 0;
                 if (read_u32_le(s1.data(), s1.size(), p1, names_sz) && names_sz <= s1.size() - p1) {
@@ -2616,7 +2600,7 @@ bool parse_pdb_file(const char *unix_path, module_info &mi, HANDLE proc_handle)
                                         if (!strcasecmp(nm, "srcsrv") && srcsrv_stream == 0xFFFFFFFFu) {   /* first entry only (crafted repeats) */
                                             srcsrv_stream = vsid;
                                             std::vector<uint8_t> ss;
-                                            if (read_msf_stream(file, fsz, block_size, num_blocks, ssizes[vsid], sblocks[vsid], ss, 4u * 1024u * 1024u))
+                                            if (read_msf_stream_fd(f.fd, f.size, block_size, num_blocks, ssizes[vsid], sblocks[vsid], ss, 4u * 1024u * 1024u))
                                                 parse_srcsrv_stream(ss, mi);
                                         } else if (!strcasecmp(nm, "/names")) {
                                             names_stream = vsid;
@@ -2633,14 +2617,14 @@ bool parse_pdb_file(const char *unix_path, module_info &mi, HANDLE proc_handle)
         /* Stream 2: TPI stream */
         if (nstreams > 2) {
             std::vector<uint8_t> s2;
-            if (read_msf_stream(file, fsz, block_size, num_blocks, ssizes[2], sblocks[2], s2, 64u * 1024u * 1024u))
+            if (read_msf_stream_fd(f.fd, f.size, block_size, num_blocks, ssizes[2], sblocks[2], s2, 64u * 1024u * 1024u))
                 parse_tpi_stream(s2, mi);
         }
 
         /* Stream 3: DBI stream -> module C13 line tables (DEBUG_S_LINES / DEBUG_S_FILECHKSMS) */
         if (nstreams > 3 && srcsrv_stream != 3 && names_stream != 3) {
             std::vector<uint8_t> s3;
-            if (read_msf_stream(file, fsz, block_size, num_blocks, ssizes[3], sblocks[3], s3, 64u * 1024u * 1024u) && s3.size() >= 64) {
+            if (read_msf_stream_fd(f.fd, f.size, block_size, num_blocks, ssizes[3], sblocks[3], s3, 64u * 1024u * 1024u) && s3.size() >= 64) {
                 uint32_t dbi_sig = 0;
                 memcpy(&dbi_sig, s3.data(), 4);
                 if (dbi_sig == 0xFFFFFFFFu) {
@@ -2649,7 +2633,7 @@ bool parse_pdb_file(const char *unix_path, module_info &mi, HANDLE proc_handle)
                     const uint8_t *names_buf = nullptr;
                     size_t names_len = 0;
                     if (names_stream < nstreams) {
-                        if (read_msf_stream(file, fsz, block_size, num_blocks, ssizes[names_stream], sblocks[names_stream], strtab, 16u * 1024u * 1024u) &&
+                        if (read_msf_stream_fd(f.fd, f.size, block_size, num_blocks, ssizes[names_stream], sblocks[names_stream], strtab, 16u * 1024u * 1024u) &&
                             strtab.size() >= 12) {
                             uint32_t nsig = 0, nver = 0, nbytes = 0;
                             size_t noff = 0;
@@ -2688,7 +2672,7 @@ bool parse_pdb_file(const char *unix_path, module_info &mi, HANDLE proc_handle)
                         memcpy(&sec_stream, s3.data() + opt_off + 10, 2);
                         if (sec_stream < nstreams) {
                             std::vector<uint8_t> sh;
-                            if (read_msf_stream(file, fsz, block_size, num_blocks, ssizes[sec_stream], sblocks[sec_stream], sh, 4u * 1024u * 1024u)) {
+                            if (read_msf_stream_fd(f.fd, f.size, block_size, num_blocks, ssizes[sec_stream], sblocks[sec_stream], sh, 4u * 1024u * 1024u)) {
                                 size_t nsec = sh.size() / sizeof(IMAGE_SECTION_HEADER);
                                 for (size_t si = 0; si < nsec && si < 1024; si++) {
                                     IMAGE_SECTION_HEADER hdr = {};
@@ -2765,7 +2749,7 @@ bool parse_pdb_file(const char *unix_path, module_info &mi, HANDLE proc_handle)
                     };
                     if (symrec_stream < nstreams) {
                         std::vector<uint8_t> sr;
-                        if (read_msf_stream(file, fsz, block_size, num_blocks, ssizes[symrec_stream], sblocks[symrec_stream], sr, 64u * 1024u * 1024u))
+                        if (read_msf_stream_fd(f.fd, f.size, block_size, num_blocks, ssizes[symrec_stream], sblocks[symrec_stream], sr, 64u * 1024u * 1024u))
                             scan_syms(sr.data(), 0, sr.size());
                     }
 
@@ -2776,7 +2760,7 @@ bool parse_pdb_file(const char *unix_path, module_info &mi, HANDLE proc_handle)
                         /* a crafted DBI can name one stream (itself one repeated block) from every module record:
                          * parse each stream once, and never copy more than the file holds in total */
                         std::vector<bool> mod_done(nstreams);
-                        size_t mod_bytes = 0;
+                        uint64_t mod_bytes = 0;
                         while (mp + 64 <= mod_end) {   /* each record moves mp on by at least 66 bytes */
                             uint16_t mod_stream = 0xFFFFu;
                             uint32_t sym_sz = 0, c11_sz = 0, c13_sz = 0;
@@ -2794,10 +2778,10 @@ bool parse_pdb_file(const char *unix_path, module_info &mi, HANDLE proc_handle)
                             if (mod_stream >= nstreams || (!c13_sz && sym_sz <= 4) || mod_done[mod_stream]) continue;
                             mod_done[mod_stream] = true;
                             std::vector<uint8_t> ms;
-                            if (!read_msf_stream(file, fsz, block_size, num_blocks, ssizes[mod_stream], sblocks[mod_stream], ms,
-                                                 std::min<size_t>(fsz - mod_bytes, 32u * 1024u * 1024u)))
+                            if (!read_msf_stream_fd(f.fd, f.size, block_size, num_blocks, ssizes[mod_stream], sblocks[mod_stream], ms,
+                                                    (size_t)std::min<uint64_t>(f.size - mod_bytes, 32ull * 1024u * 1024u)))
                                 continue;
-                            if ((mod_bytes += ms.size()) > fsz) break;
+                            if ((mod_bytes += ms.size()) > f.size) break;
                             scan_syms(ms.data(), 4 /* CV_SIGNATURE_C13 */, std::min<size_t>(sym_sz, ms.size()));
                             size_t c13_off = 0, c13_end = 0;
                             if (mi.lines.size() >= MAX_TOTAL_LINES || __builtin_add_overflow((size_t)sym_sz, (size_t)c11_sz, &c13_off) ||
@@ -3479,31 +3463,32 @@ bool write_guest_str_w(WCHAR *dst, size_t cap, const std::string &src)
 /* Read MSF 7.00 PDB Stream 1 signature (timestamp), age, and 16-byte GUID */
 bool read_pdb_sig_info(const char *unix_path, DWORD *out_sig, DWORD *out_age, uint8_t out_guid[16])
 {
-    FileSnap snap;
-    if (!read_file_snap(unix_path, true, 56u, 256u * 1024u * 1024u, snap)) return false;
-    const uint8_t *file = snap.data;
-    size_t fsz = snap.size;
+    ScopedRegFd f;
+    if (!f.open(unix_path, true, 56u)) return false;
+    uint8_t super[56];
+    if (!tt_pread_all(f.fd, super, sizeof super, 0)) return false;
     static const char magic[32] = "Microsoft C/C++ MSF 7.00\r\n\x1a" "DS\0\0";
     bool ok = false;
     do {
-        if (memcmp(file, magic, 32) != 0) break;
+        if (memcmp(super, magic, 32) != 0) break;
         size_t o = 32;
         uint32_t block_size = 0, fpm = 0, num_blocks = 0, dir_bytes = 0, unk = 0, blk_map = 0;
-        if (!read_u32_le(file, fsz, o, block_size) || !read_u32_le(file, fsz, o, fpm) ||
-            !read_u32_le(file, fsz, o, num_blocks) || !read_u32_le(file, fsz, o, dir_bytes) ||
-            !read_u32_le(file, fsz, o, unk) || !read_u32_le(file, fsz, o, blk_map)) break;
+        if (!read_u32_le(super, sizeof super, o, block_size) || !read_u32_le(super, sizeof super, o, fpm) ||
+            !read_u32_le(super, sizeof super, o, num_blocks) || !read_u32_le(super, sizeof super, o, dir_bytes) ||
+            !read_u32_le(super, sizeof super, o, unk) || !read_u32_le(super, sizeof super, o, blk_map)) break;
         (void)fpm; (void)unk;
         if (block_size < 512 || block_size > 65536 || (block_size & (block_size - 1)) != 0) break;
-        size_t total_bytes = 0;
-        if (__builtin_mul_overflow((size_t)num_blocks, (size_t)block_size, &total_bytes) || total_bytes > fsz) break;
+        uint64_t total_bytes = (uint64_t)num_blocks * (uint64_t)block_size;
+        if (total_bytes > f.size) break;
         if (!dir_bytes || dir_bytes > 16u * 1024u * 1024u || blk_map >= num_blocks) break;
         size_t dir_blks = ((size_t)dir_bytes + block_size - 1) / block_size;
         if (dir_blks > block_size / 4) break;
-        size_t bm_off = (size_t)blk_map * block_size;
+        uint64_t bm_off = (uint64_t)blk_map * (uint64_t)block_size;
+        if (bm_off > f.size || dir_blks * 4u > f.size - bm_off) break;
         std::vector<uint32_t> dir_blk_ids(dir_blks);
-        for (size_t i = 0; i < dir_blks; i++) memcpy(&dir_blk_ids[i], file + bm_off + i * 4, 4);
+        if (!tt_pread_all(f.fd, dir_blk_ids.data(), dir_blks * 4u, bm_off)) break;
         std::vector<uint8_t> dir;
-        if (!read_msf_stream(file, fsz, block_size, num_blocks, dir_bytes, dir_blk_ids, dir, 16u * 1024u * 1024u)) break;
+        if (!read_msf_stream_fd(f.fd, f.size, block_size, num_blocks, dir_bytes, dir_blk_ids, dir, 16u * 1024u * 1024u)) break;
 
         size_t doff = 0;
         uint32_t nstreams = 0;
@@ -3531,7 +3516,7 @@ bool read_pdb_sig_info(const char *unix_path, DWORD *out_sig, DWORD *out_age, ui
         }
         if (!sz_ok || s1_blks.empty()) break;
         std::vector<uint8_t> s1;
-        if (!read_msf_stream(file, fsz, block_size, num_blocks, ssizes[1], s1_blks, s1, 4u * 1024u * 1024u) || s1.size() < 28)
+        if (!read_msf_stream_fd(f.fd, f.size, block_size, num_blocks, ssizes[1], s1_blks, s1, 4u * 1024u * 1024u) || s1.size() < 28)
             break;
         DWORD sig = 0, age = 0;
         memcpy(&sig, s1.data() + 4, 4);
@@ -3539,12 +3524,15 @@ bool read_pdb_sig_info(const char *unix_path, DWORD *out_sig, DWORD *out_age, ui
         /* Read only the 12-byte DBI header from block 0 so >4 MiB AAA PDB DBI streams work without huge allocs. */
         if (nstreams > 3 && !s3_blks.empty() && ssizes[3] != 0xFFFFFFFFu && ssizes[3] >= 12 &&
             s3_blks[0] < num_blocks && block_size >= 12) {
-            size_t b0_off = (size_t)s3_blks[0] * (size_t)block_size;
-            uint32_t dbi_sig = 0, dbi_ver = 0, dbi_age = 0;
-            memcpy(&dbi_sig, file + b0_off, 4);
-            memcpy(&dbi_ver, file + b0_off + 4, 4);
-            memcpy(&dbi_age, file + b0_off + 8, 4);
-            if (dbi_sig == 0xFFFFFFFFu && dbi_ver == 19990903u) age = dbi_age;
+            uint64_t b0_off = (uint64_t)s3_blks[0] * (uint64_t)block_size;
+            uint8_t dbi_hdr[12];
+            if (b0_off <= f.size && f.size - b0_off >= 12 && tt_pread_all(f.fd, dbi_hdr, 12, b0_off)) {
+                uint32_t dbi_sig = 0, dbi_ver = 0, dbi_age = 0;
+                memcpy(&dbi_sig, dbi_hdr, 4);
+                memcpy(&dbi_ver, dbi_hdr + 4, 4);
+                memcpy(&dbi_age, dbi_hdr + 8, 4);
+                if (dbi_sig == 0xFFFFFFFFu && dbi_ver == 19990903u) age = dbi_age;
+            }
         }
         if (out_sig) *out_sig = sig;
         if (out_age) *out_age = age;
@@ -3554,89 +3542,142 @@ bool read_pdb_sig_info(const char *unix_path, DWORD *out_sig, DWORD *out_age, ui
     return ok;
 }
 
+/* Stream-read PE TimeDateStamp, SizeOfImage, stripped flag, and Debug Directory records via tt_pread_all. */
+static bool read_pe_file_debug_info(const char *unix_path, DWORD *out_ts, DWORD *out_imgsz, BOOL *out_stripped,
+                                    std::string *out_dbg_name, std::string *out_pdb_name, uint8_t out_pdb_guid[16],
+                                    DWORD *out_pdb_sig, DWORD *out_pdb_age, bool *out_has_rsds,
+                                    bool *out_has_nb10, bool *out_has_debug_dir, bool sig_only_mode)
+{
+    if (out_stripped) *out_stripped = FALSE;
+    if (out_dbg_name) out_dbg_name->clear();
+    if (out_pdb_name) out_pdb_name->clear();
+    if (out_pdb_guid) memset(out_pdb_guid, 0, 16);
+    if (out_pdb_sig) *out_pdb_sig = 0;
+    if (out_pdb_age) *out_pdb_age = 0;
+    if (out_has_rsds) *out_has_rsds = false;
+    if (out_has_nb10) *out_has_nb10 = false;
+    if (out_has_debug_dir) *out_has_debug_dir = false;
+
+    ScopedRegFd f;
+    if (!f.open(unix_path, true, 0x80u)) return false;
+    uint8_t dos[64];
+    if (!tt_pread_all(f.fd, dos, sizeof dos, 0) || dos[0] != 'M' || dos[1] != 'Z') return false;
+    uint32_t lfanew = 0;
+    memcpy(&lfanew, dos + 0x3C, 4);
+    if (lfanew < 0x40 || (uint64_t)lfanew > f.size || f.size - lfanew < 24u + 96u) return false;
+    uint8_t pe_hdr[24];
+    if (!tt_pread_all(f.fd, pe_hdr, sizeof pe_hdr, lfanew) || memcmp(pe_hdr, "PE\0\0", 4) != 0) return false;
+    IMAGE_FILE_HEADER fh = {};
+    memcpy(&fh, pe_hdr + 4, sizeof fh);
+    uint64_t opt_off = (uint64_t)lfanew + 24u;
+    if (fh.SizeOfOptionalHeader < 96 || (uint64_t)fh.SizeOfOptionalHeader > f.size - opt_off) return false;
+    std::vector<uint8_t> opt(fh.SizeOfOptionalHeader);
+    if (!tt_pread_all(f.fd, opt.data(), opt.size(), opt_off)) return false;
+    WORD omagic = 0;
+    memcpy(&omagic, opt.data(), 2);
+    if (omagic != 0x10Bu && omagic != 0x20Bu) return false;
+    DWORD img_sz = 0;
+    memcpy(&img_sz, opt.data() + 56, 4);
+    if (out_ts) *out_ts = fh.TimeDateStamp;
+    if (out_imgsz) *out_imgsz = img_sz;
+    BOOL stripped = (fh.Characteristics & 0x0200u /* IMAGE_FILE_DEBUG_STRIPPED */) ? TRUE : FALSE;
+    if (out_stripped) *out_stripped = stripped;
+
+    bool want_dbg = out_dbg_name || out_pdb_name || out_pdb_guid || out_pdb_sig ||
+                    out_pdb_age || out_has_rsds || out_has_nb10 || out_has_debug_dir;
+    if (!want_dbg) return true;
+
+    size_t dd_rel = (omagic == 0x20Bu) ? 112u : 96u;
+    if (opt.size() < dd_rel + 7u * sizeof(IMAGE_DATA_DIRECTORY)) return true;
+    DWORD n_rva = 0;
+    memcpy(&n_rva, opt.data() + dd_rel - 4u, 4);
+    if (n_rva <= 6u) return true;
+    IMAGE_DATA_DIRECTORY dbg_dir = {};
+    memcpy(&dbg_dir, opt.data() + dd_rel + 6u * sizeof(IMAGE_DATA_DIRECTORY), sizeof dbg_dir);
+    if (!dbg_dir.VirtualAddress || dbg_dir.Size < sizeof(IMAGE_DEBUG_DIRECTORY)) return true;
+
+    uint64_t sec_off = opt_off + fh.SizeOfOptionalHeader;
+    uint64_t sec_bytes = (uint64_t)fh.NumberOfSections * sizeof(IMAGE_SECTION_HEADER);
+    if (!fh.NumberOfSections || sec_off > f.size || sec_bytes > f.size - sec_off) return true;
+    std::vector<uint8_t> secs((size_t)sec_bytes);
+    if (!tt_pread_all(f.fd, secs.data(), secs.size(), sec_off)) return true;
+
+    uint64_t dfo = 0;
+    bool mapped = false;
+    for (WORD i = 0; i < fh.NumberOfSections; i++) {
+        IMAGE_SECTION_HEADER sh = {};
+        memcpy(&sh, secs.data() + (size_t)i * sizeof sh, sizeof sh);
+        if (dbg_dir.VirtualAddress >= sh.VirtualAddress && dbg_dir.VirtualAddress - sh.VirtualAddress < sh.SizeOfRawData) {
+            uint64_t foff = (uint64_t)sh.PointerToRawData + (uint64_t)(dbg_dir.VirtualAddress - sh.VirtualAddress);
+            if (foff < f.size) { dfo = foff; mapped = true; }
+            break;
+        }
+    }
+    if (!mapped) return true;
+    if (!sig_only_mode && dbg_dir.Size > f.size - dfo) return true;
+    if (out_has_debug_dir) *out_has_debug_dir = true;
+
+    DWORD max_cnt = sig_only_mode ? 32u : 64u;
+    DWORD cnt = std::min<DWORD>(dbg_dir.Size / sizeof(IMAGE_DEBUG_DIRECTORY), max_cnt);
+    uint64_t avail_cnt = (f.size - dfo) / sizeof(IMAGE_DEBUG_DIRECTORY);
+    if ((uint64_t)cnt > avail_cnt) cnt = (DWORD)avail_cnt;
+    if (!cnt) return true;
+
+    std::vector<IMAGE_DEBUG_DIRECTORY> entries(cnt);
+    if (!tt_pread_all(f.fd, entries.data(), (size_t)cnt * sizeof(IMAGE_DEBUG_DIRECTORY), dfo)) return true;
+    for (DWORD k = 0; k < cnt; k++) {
+        const IMAGE_DEBUG_DIRECTORY &dd = entries[k];
+        if (!dd.PointerToRawData || (uint64_t)dd.PointerToRawData > f.size || (uint64_t)dd.SizeOfData > f.size - dd.PointerToRawData)
+            continue;
+        if (dd.Type == 2 /* CODEVIEW */) {
+            if (sig_only_mode && (dd.SizeOfData <= 24 || dd.SizeOfData >= 4096)) continue;
+            uint32_t take = std::min<uint32_t>(dd.SizeOfData, 4096u);
+            if (take < 16) continue;
+            uint8_t cv[4096];
+            if (!tt_pread_all(f.fd, cv, take, dd.PointerToRawData)) continue;
+            if (take >= 24 && memcmp(cv, "RSDS", 4) == 0) {
+                if (out_pdb_guid) memcpy(out_pdb_guid, cv + 4, 16);
+                if (out_pdb_age) memcpy(out_pdb_age, cv + 20, 4);
+                if (out_pdb_name) {
+                    const char *ns = (const char *)(cv + 24);
+                    out_pdb_name->assign(ns, strnlen(ns, take - 24));
+                }
+                if (out_has_rsds) *out_has_rsds = true;
+                if (sig_only_mode) break;
+            } else if (!sig_only_mode && memcmp(cv, "NB10", 4) == 0) {
+                if (out_has_nb10) *out_has_nb10 = true;
+                if (out_pdb_sig) memcpy(out_pdb_sig, cv + 8, 4);
+                if (out_pdb_age) memcpy(out_pdb_age, cv + 12, 4);
+                if (out_pdb_name) {
+                    const char *ns = (const char *)(cv + 16);
+                    out_pdb_name->assign(ns, strnlen(ns, take - 16));
+                }
+            }
+        } else if (!sig_only_mode && dd.Type == 4 /* MISC */ && stripped && out_dbg_name && out_dbg_name->empty() && dd.SizeOfData > 12) {
+            uint32_t take = std::min<uint32_t>(dd.SizeOfData, 4096u);
+            uint8_t misc[4096];
+            if (!tt_pread_all(f.fd, misc, take, dd.PointerToRawData)) continue;
+            uint32_t mtype = 0, mlen = 0;
+            memcpy(&mtype, misc, 4);
+            memcpy(&mlen, misc + 4, 4);
+            uint8_t unicode = misc[8];
+            if (mtype == 1 && !unicode && mlen <= dd.SizeOfData && mlen > 12) {
+                uint32_t ncap = std::min(mlen, take) - 12u;
+                const char *ns = (const char *)(misc + 12);
+                out_dbg_name->assign(ns, strnlen(ns, ncap));
+            }
+        }
+    }
+    return true;
+}
+
 /* Read PE TimeDateStamp, SizeOfImage, and optional RSDS CodeView PDB info from a disk image */
 bool read_pe_sig_info(const char *unix_path, DWORD *out_ts, DWORD *out_imgsz,
                       std::string *out_pdb_name, uint8_t out_pdb_guid[16], DWORD *out_pdb_age, bool *out_has_rsds)
 {
-    if (out_has_rsds) *out_has_rsds = false;
-    FileSnap snap;
-    if (!read_file_snap(unix_path, true, 0x80u, 256u * 1024u * 1024u, snap)) return false;
-    const uint8_t *b = snap.data;
-    size_t fsz = snap.size;
-    bool ok = false;
-    do {
-        if (b[0] != 'M' || b[1] != 'Z') break;
-        uint32_t lfanew = 0;
-        memcpy(&lfanew, b + 0x3C, 4);
-        if (lfanew < 0x40 || lfanew > fsz || fsz - lfanew < 24 + 96) break;
-        if (memcmp(b + lfanew, "PE\0\0", 4) != 0) break;
-        IMAGE_FILE_HEADER fh = {};
-        memcpy(&fh, b + lfanew + 4, sizeof(fh));
-        size_t opt_off = (size_t)lfanew + 24;
-        if (fh.SizeOfOptionalHeader < 96 || opt_off + fh.SizeOfOptionalHeader > fsz) break;
-        WORD omagic = 0;
-        memcpy(&omagic, b + opt_off, 2);
-        if (omagic != 0x10Bu && omagic != 0x20Bu) break;
-        DWORD img_sz = 0;
-        memcpy(&img_sz, b + opt_off + 56, 4); /* SizeOfImage is at +56 in both PE32 and PE32+ */
-        if (out_ts) *out_ts = fh.TimeDateStamp;
-        if (out_imgsz) *out_imgsz = img_sz;
-        ok = true;
-
-        if (out_pdb_name || out_pdb_guid || out_pdb_age || out_has_rsds) {
-            size_t dd_off = (omagic == 0x20Bu) ? (opt_off + 112) : (opt_off + 96);
-            size_t n_rva_off = dd_off - 4;
-            DWORD n_rva = 0;
-            if (n_rva_off + 4 <= opt_off + fh.SizeOfOptionalHeader) memcpy(&n_rva, b + n_rva_off, 4);
-            if (n_rva > 6 && dd_off + 7 * sizeof(IMAGE_DATA_DIRECTORY) <= opt_off + fh.SizeOfOptionalHeader) {
-                IMAGE_DATA_DIRECTORY dbg_dir = {};
-                memcpy(&dbg_dir, b + dd_off + 6 * sizeof(IMAGE_DATA_DIRECTORY), sizeof(dbg_dir));
-                size_t sec_off = opt_off + fh.SizeOfOptionalHeader;
-                size_t sec_bytes = 0;
-                auto rva_to_file = [&](DWORD rva, size_t &foff) -> bool {
-                    if (__builtin_mul_overflow((size_t)fh.NumberOfSections, sizeof(IMAGE_SECTION_HEADER), &sec_bytes)) return false;
-                    if (sec_off > fsz || sec_bytes > fsz - sec_off) return false;
-                    for (WORD i = 0; i < fh.NumberOfSections; i++) {
-                        IMAGE_SECTION_HEADER sh = {};
-                        memcpy(&sh, b + sec_off + (size_t)i * sizeof(sh), sizeof(sh));
-                        if (rva >= sh.VirtualAddress && rva - sh.VirtualAddress < sh.SizeOfRawData) {
-                            size_t delta = (size_t)(rva - sh.VirtualAddress);
-                            if (__builtin_add_overflow((size_t)sh.PointerToRawData, delta, &foff) || foff >= fsz) return false;
-                            return true;
-                        }
-                    }
-                    return false;
-                };
-                size_t df = 0;
-                if (dbg_dir.VirtualAddress && dbg_dir.Size >= sizeof(IMAGE_DEBUG_DIRECTORY) && rva_to_file(dbg_dir.VirtualAddress, df)) {
-                    DWORD cnt = std::min<DWORD>(dbg_dir.Size / sizeof(IMAGE_DEBUG_DIRECTORY), 32);
-                    for (DWORD k = 0; k < cnt; k++) {
-                        size_t eo = df + (size_t)k * sizeof(IMAGE_DEBUG_DIRECTORY);
-                        if (eo + sizeof(IMAGE_DEBUG_DIRECTORY) > fsz) break;
-                        IMAGE_DEBUG_DIRECTORY dd = {};
-                        memcpy(&dd, b + eo, sizeof(dd));
-                        if (dd.Type == 2 /* CODEVIEW */ && dd.PointerToRawData && dd.SizeOfData > 24 && dd.SizeOfData < 4096 &&
-                            dd.PointerToRawData <= fsz && dd.SizeOfData <= fsz - dd.PointerToRawData) {
-                            const uint8_t *cv = b + dd.PointerToRawData;
-                            if (memcmp(cv, "RSDS", 4) == 0) {
-                                if (out_pdb_guid) memcpy(out_pdb_guid, cv + 4, 16);
-                                if (out_pdb_age) memcpy(out_pdb_age, cv + 20, 4);
-                                if (out_pdb_name) {
-                                    size_t max_n = dd.SizeOfData - 24;
-                                    const void *nul = memchr(cv + 24, 0, max_n);
-                                    size_t plen = nul ? (size_t)((const uint8_t *)nul - (cv + 24)) : max_n;
-                                    out_pdb_name->assign((const char *)(cv + 24), plen);
-                                }
-                                if (out_has_rsds) *out_has_rsds = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    } while (0);
-    return ok;
+    return read_pe_file_debug_info(unix_path, out_ts, out_imgsz, nullptr, nullptr,
+                                   out_pdb_name, out_pdb_guid, nullptr, out_pdb_age,
+                                   out_has_rsds, nullptr, nullptr, true);
 }
 
 /* Shared helper for FindDebugInfoFile{,Ex,ExW} and FindExecutableImage{,Ex,ExW} */
@@ -5178,48 +5219,55 @@ static bool read_dbg_file_info(const char *unix_path, DWORD *out_ts, DWORD *out_
     if (out_has_rsds) *out_has_rsds = false;
     if (out_has_nb10) *out_has_nb10 = false;
     if (out_has_dbgdir) *out_has_dbgdir = false;
-    FileSnap snap;
-    if (!read_file_snap(unix_path, true, 48u, 256u * 1024u * 1024u, snap)) return false;
-    const uint8_t *b = snap.data;
-    size_t fsz = snap.size;
+    ScopedRegFd f;
+    if (!f.open(unix_path, true, 48u)) return false;
+    uint8_t hdr[48];
+    if (!tt_pread_all(f.fd, hdr, sizeof hdr, 0)) return false;
     uint16_t sig = 0;
-    memcpy(&sig, b, 2);
+    memcpy(&sig, hdr, 2);
     if (sig != 0x4944u /* IMAGE_SEPARATE_DEBUG_SIGNATURE "DI" */) return false;
     DWORD ts = 0, imgsz = 0, nsec = 0, exp_sz = 0, dbg_sz = 0;
-    memcpy(&ts, b + 8, 4);
-    memcpy(&imgsz, b + 20, 4);
-    memcpy(&nsec, b + 24, 4);
-    memcpy(&exp_sz, b + 28, 4);
-    memcpy(&dbg_sz, b + 32, 4);
+    memcpy(&ts, hdr + 8, 4);
+    memcpy(&imgsz, hdr + 20, 4);
+    memcpy(&nsec, hdr + 24, 4);
+    memcpy(&exp_sz, hdr + 28, 4);
+    memcpy(&dbg_sz, hdr + 32, 4);
     if (out_ts) *out_ts = ts;
     if (out_imgsz) *out_imgsz = imgsz;
     uint64_t dd_off = 48ull + (uint64_t)nsec * 40ull + (uint64_t)exp_sz;
-    if (dbg_sz >= 28 && dd_off <= fsz && dbg_sz <= fsz - dd_off) {
+    if (dbg_sz >= 28 && dd_off <= f.size && dbg_sz <= f.size - dd_off) {
         if (out_has_dbgdir) *out_has_dbgdir = true;
         uint32_t cnt = dbg_sz / 28;
         if (cnt > 64) cnt = 64;
-        for (uint32_t i = 0; i < cnt; i++) {
-            size_t eo = (size_t)dd_off + (size_t)i * 28;
-            uint32_t dtype = 0, dsz = 0, praw = 0;
-            memcpy(&dtype, b + eo + 12, 4);
-            memcpy(&dsz, b + eo + 16, 4);
-            memcpy(&praw, b + eo + 24, 4);
-            if (!praw || praw > fsz || dsz > fsz - praw) continue;
-            if (dtype == 2 /* CODEVIEW */ && dsz >= 24 && memcmp(b + praw, "RSDS", 4) == 0) {
-                if (out_has_rsds) *out_has_rsds = true;
-                if (out_guid) memcpy(out_guid, b + praw + 4, 16);
-                if (out_age) memcpy(out_age, b + praw + 20, 4);
-                if (out_pdb_name) {
-                    const char *ns = (const char *)(b + praw + 24);
-                    out_pdb_name->assign(ns, strnlen(ns, dsz - 24));
-                }
-            } else if (dtype == 2 /* CODEVIEW */ && dsz >= 16 && memcmp(b + praw, "NB10", 4) == 0) {
-                if (out_has_nb10) *out_has_nb10 = true;
-                if (out_sig) memcpy(out_sig, b + praw + 8, 4);
-                if (out_age) memcpy(out_age, b + praw + 12, 4);
-                if (out_pdb_name) {
-                    const char *ns = (const char *)(b + praw + 16);
-                    out_pdb_name->assign(ns, strnlen(ns, dsz - 16));
+        std::vector<uint8_t> ddir((size_t)cnt * 28u);
+        if (tt_pread_all(f.fd, ddir.data(), ddir.size(), dd_off)) {
+            for (uint32_t i = 0; i < cnt; i++) {
+                const uint8_t *e = ddir.data() + (size_t)i * 28u;
+                uint32_t dtype = 0, dsz = 0, praw = 0;
+                memcpy(&dtype, e + 12, 4);
+                memcpy(&dsz, e + 16, 4);
+                memcpy(&praw, e + 24, 4);
+                if (dtype != 2 /* CODEVIEW */ || !praw || (uint64_t)praw > f.size || (uint64_t)dsz > f.size - praw) continue;
+                uint32_t take = std::min<uint32_t>(dsz, 4096u);
+                if (take < 16) continue;
+                uint8_t cv[4096];
+                if (!tt_pread_all(f.fd, cv, take, praw)) continue;
+                if (take >= 24 && memcmp(cv, "RSDS", 4) == 0) {
+                    if (out_has_rsds) *out_has_rsds = true;
+                    if (out_guid) memcpy(out_guid, cv + 4, 16);
+                    if (out_age) memcpy(out_age, cv + 20, 4);
+                    if (out_pdb_name) {
+                        const char *ns = (const char *)(cv + 24);
+                        out_pdb_name->assign(ns, strnlen(ns, take - 24));
+                    }
+                } else if (memcmp(cv, "NB10", 4) == 0) {
+                    if (out_has_nb10) *out_has_nb10 = true;
+                    if (out_sig) memcpy(out_sig, cv + 8, 4);
+                    if (out_age) memcpy(out_age, cv + 12, 4);
+                    if (out_pdb_name) {
+                        const char *ns = (const char *)(cv + 16);
+                        out_pdb_name->assign(ns, strnlen(ns, take - 16));
+                    }
                 }
             }
         }
@@ -5232,96 +5280,8 @@ static bool read_pe_index_details(const char *unix_path, DWORD &ts, DWORD &imgsz
                                   uint8_t pdb_guid[16], DWORD &pdb_sig, DWORD &pdb_age,
                                   bool &has_rsds, bool &has_nb10, bool &has_debug_dir)
 {
-    stripped = FALSE; dbg_name.clear(); pdb_name.clear();
-    memset(pdb_guid, 0, 16); pdb_sig = 0; pdb_age = 0; has_rsds = false; has_nb10 = false; has_debug_dir = false;
-    if (!read_pe_sig_info(unix_path, &ts, &imgsz, nullptr, nullptr, nullptr, nullptr))
-        return false;
-    FileSnap snap;
-    if (read_file_snap(unix_path, true, 0x80u, 256u * 1024u * 1024u, snap)) {
-        const uint8_t *b = snap.data;
-        size_t fsz = snap.size;
-            uint32_t lfanew = 0;
-            memcpy(&lfanew, b + 0x3C, 4);
-            if (lfanew <= fsz && fsz - lfanew >= 24) {
-                uint16_t chars = 0, nsec = 0, opt_sz = 0;
-                memcpy(&nsec, b + lfanew + 6, 2);
-                memcpy(&opt_sz, b + lfanew + 20, 2);
-                memcpy(&chars, b + lfanew + 22, 2);
-                stripped = (chars & 0x0200u /* IMAGE_FILE_DEBUG_STRIPPED */) ? TRUE : FALSE;
-                size_t opt_off = (size_t)lfanew + 24;
-                if (opt_off <= fsz && opt_sz <= fsz - opt_off && opt_sz >= 2) {
-                    uint16_t magic = 0;
-                    memcpy(&magic, b + opt_off, 2);
-                    size_t min_opt = (magic == 0x20B) ? 168u : (magic == 0x10B ? 152u : (size_t)-1);
-                    uint32_t num_rva = 0;
-                    if (opt_sz >= min_opt) {
-                        size_t nrva_off = opt_off + (magic == 0x20B ? 108u : 92u);
-                        memcpy(&num_rva, b + nrva_off, 4);
-                    }
-                    if (num_rva > 6) {
-                        size_t dd_off = opt_off + (magic == 0x20B ? 112u : 96u);
-                        uint32_t dbg_rva = 0, dbg_sz = 0;
-                        memcpy(&dbg_rva, b + dd_off + 6 * 8, 4);
-                        memcpy(&dbg_sz, b + dd_off + 6 * 8 + 4, 4);
-                        size_t sec_off = opt_off + opt_sz;
-                        auto rva2off = [&](uint32_t rva, size_t &foff) -> bool {
-                            for (uint16_t i = 0; i < nsec; i++) {
-                                size_t sh = sec_off + (size_t)i * 40;
-                                if (sh + 40 > fsz) break;
-                                uint32_t va = 0, raw_sz = 0, raw_ptr = 0;
-                                memcpy(&va, b + sh + 12, 4);
-                                memcpy(&raw_sz, b + sh + 16, 4);
-                                memcpy(&raw_ptr, b + sh + 20, 4);
-                                if (rva >= va && rva - va < raw_sz) {
-                                    uint64_t foff64 = (uint64_t)raw_ptr + (uint64_t)(rva - va);
-                                    if (foff64 >= fsz) return false;
-                                    foff = (size_t)foff64;
-                                    return true;
-                                }
-                            }
-                            return false;
-                        };
-                        size_t dfo = 0;
-                        if (dbg_rva && dbg_sz >= 28 && rva2off(dbg_rva, dfo) && dbg_sz <= fsz - dfo) {
-                            has_debug_dir = true;
-                            uint32_t cnt = dbg_sz / 28;
-                            if (cnt > 64) cnt = 64;
-                            for (uint32_t i = 0; i < cnt; i++) {
-                                size_t eo = dfo + (size_t)i * 28;
-                                uint32_t dtype = 0, dsz = 0, praw = 0;
-                                memcpy(&dtype, b + eo + 12, 4);
-                                memcpy(&dsz, b + eo + 16, 4);
-                                memcpy(&praw, b + eo + 24, 4);
-                                if (!praw || praw > fsz || dsz > fsz - praw) continue;
-                                if (dtype == 2 /* CODEVIEW */ && dsz >= 24 && memcmp(b + praw, "RSDS", 4) == 0) {
-                                    has_rsds = true;
-                                    memcpy(pdb_guid, b + praw + 4, 16);
-                                    memcpy(&pdb_age, b + praw + 20, 4);
-                                    const char *ns = (const char *)(b + praw + 24);
-                                    pdb_name.assign(ns, strnlen(ns, dsz - 24));
-                                } else if (dtype == 2 /* CODEVIEW */ && dsz >= 16 && memcmp(b + praw, "NB10", 4) == 0) {
-                                    has_nb10 = true;
-                                    memcpy(&pdb_sig, b + praw + 8, 4);
-                                    memcpy(&pdb_age, b + praw + 12, 4);
-                                    const char *ns = (const char *)(b + praw + 16);
-                                    pdb_name.assign(ns, strnlen(ns, dsz - 16));
-                                } else if (dtype == 4 /* MISC */ && stripped && dbg_name.empty() && dsz > 12) {
-                                    uint32_t mtype = 0, mlen = 0;
-                                    memcpy(&mtype, b + praw, 4);
-                                    memcpy(&mlen, b + praw + 4, 4);
-                                    uint8_t unicode = b[praw + 8];
-                                    if (mtype == 1 && !unicode && mlen <= dsz && mlen > 12) {
-                                        const char *ns = (const char *)(b + praw + 12);
-                                        dbg_name.assign(ns, strnlen(ns, mlen - 12));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-    }
-    return true;
+    return read_pe_file_debug_info(unix_path, &ts, &imgsz, &stripped, &dbg_name, &pdb_name,
+                                   pdb_guid, &pdb_sig, &pdb_age, &has_rsds, &has_nb10, &has_debug_dir, false);
 }
 
 static void resolve_module_debug_info_unlocked(const std::basic_string<WCHAR> &search, DWORD options, module_info &mi)

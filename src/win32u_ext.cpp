@@ -1314,10 +1314,11 @@ static bool w32_read_sfnt_names(const WCHAR *nt_path, size_t wlen, std::string &
     free(up);
     if (fd < 0) return false;
     struct stat st{};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 12 || (uint64_t)st.st_size > (64ull << 20)) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 12) {
         close(fd);
         return false;
     }
+    uint64_t fsize = (uint64_t)st.st_size;
     FILE *fp = fdopen(fd, "rb");
     if (!fp) { close(fd); return false; }
     uint8_t hdr[12];
@@ -1329,7 +1330,10 @@ static bool w32_read_sfnt_names(const WCHAR *nt_path, size_t wlen, std::string &
         uint8_t offb[4];
         if (!nf || fread(offb, 1, 4, fp) != 4) { fclose(fp); return false; }
         font_off = tt_rd32_be(offb);
-        if (fseeko(fp, (off_t)font_off, SEEK_SET) != 0 || fread(hdr, 1, 12, fp) != 12) { fclose(fp); return false; }
+        if (font_off > fsize || fsize - font_off < 12 || fseeko(fp, (off_t)font_off, SEEK_SET) != 0 || fread(hdr, 1, 12, fp) != 12) {
+            fclose(fp);
+            return false;
+        }
         sfnt = tt_rd32_be(hdr);
     }
     if (sfnt != 0x00010000u && sfnt != 0x4F54544Fu /* 'OTTO' */ && sfnt != 0x74727565u /* 'true' */) {
@@ -1347,7 +1351,7 @@ static bool w32_read_sfnt_names(const WCHAR *nt_path, size_t wlen, std::string &
             break;
         }
     }
-    if (name_len < 6 || name_len > (4u << 20)) { fclose(fp); return false; }
+    if (name_len < 6 || name_len > (4u << 20) || (uint64_t)name_off > fsize || name_len > fsize - name_off) { fclose(fp); return false; }
     uint8_t *buf = (uint8_t *)malloc(name_len);
     if (!buf) { fclose(fp); return false; }
     bool ok = fseeko(fp, (off_t)name_off, SEEK_SET) == 0 && fread(buf, 1, name_len, fp) == name_len;

@@ -403,7 +403,7 @@ std::string extract_icon(const std::string &file, int index, int *px)
     struct stat st;
     int fd = tt_open_regular_ro(file.c_str(), &st);
     if (fd < 0) return "";
-    if (st.st_size < 6 || st.st_size > (1ll << 31)) { close(fd); return ""; }
+    if (st.st_size < 6) { close(fd); return ""; }
     uint64_t fsize = (uint64_t)st.st_size;
     uint8_t head[6];
     if (!tt_pread_all(fd, head, sizeof head, 0)) { close(fd); return ""; }

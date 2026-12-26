@@ -81,38 +81,68 @@ struct MSISIP_ADD_NEWPROVIDER {
 };
 #pragma pack(pop)
 
-constexpr size_t MAX_MSI_FILE_BYTES = 512u * 1024u * 1024u;
+constexpr uint64_t MAX_SIG_STREAM_BYTES = 64u * 1024u * 1024u;
 
-bool read_file_by_wname(const WCHAR *wname, std::vector<uint8_t> &out)
-{
-    size_t wlen = 0;
-    if (!tt_safe_wcsnlen(wname, 32768, &wlen) || !wlen) return false;
-    char *u8 = tt_w2u(wname, (int)wlen);
-    if (!u8) return false;
-    char *upath = tt_win_to_unix(u8);
-    free(u8);
-    if (!upath) return false;
-    bool ok = tt_read_regular_file(upath, out, MAX_MSI_FILE_BYTES);
-    free(upath);
-    return ok && out.size() >= 512;
-}
+struct FdBacking final : cfb::Backing {
+    int fd;
+    uint64_t sz;
+    FdBacking(int f, uint64_t s) : fd(f), sz(s) {}
+    HRESULT read(uint64_t off, void *buf, size_t len, size_t *got) override {
+        if (off >= sz) { *got = 0; return S_OK; }
+        uint64_t rem = sz - off;
+        size_t want = len < rem ? len : (size_t)rem;
+        ssize_t r = tt_pread_some(fd, buf, want, off);
+        if (r < 0) { *got = 0; return cfb::STG_E_READFAULT; }
+        *got = (size_t)r;
+        return S_OK;
+    }
+    HRESULT write(uint64_t, const void *, size_t) override { return cfb::STG_E_ACCESSDENIED; }
+    HRESULT size(uint64_t *len) override { *len = sz; return S_OK; }
+    HRESULT set_size(uint64_t) override { return cfb::STG_E_ACCESSDENIED; }
+};
 
-bool read_file_by_handle(HANDLE hFile, std::vector<uint8_t> &out)
-{
-    if (!hFile || hFile == (HANDLE)(intptr_t)-1) return false;
-    tt::Ref o = tt::handle(hFile, TT_OBJ_FILE);
-    if (!o || o->u.file.fd < 0) return false;
-    int fd = o->u.file.fd;
-    struct stat st{};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > MAX_MSI_FILE_BYTES)
-        return false;
-    size_t sz = (size_t)st.st_size;
-    out.resize(sz);
-    ssize_t pos = tt_pread_some(fd, out.data(), sz, 0);
-    if (pos < 0) return false;
-    out.resize((size_t)pos);
-    return (size_t)pos >= 512;
-}
+struct SubjectFd {
+    int fd = -1;
+    uint64_t size = 0;
+    bool owned = false;
+    tt::Ref handle_ref;
+    SubjectFd() = default;
+    SubjectFd(const SubjectFd &) = delete;
+    SubjectFd &operator=(const SubjectFd &) = delete;
+    ~SubjectFd() { if (owned && fd >= 0) close(fd); }
+
+    bool open_wname(const WCHAR *wname) {
+        size_t wlen = 0;
+        if (!tt_safe_wcsnlen(wname, 32768, &wlen) || !wlen) return false;
+        char *u8 = tt_w2u(wname, (int)wlen);
+        if (!u8) return false;
+        char *upath = tt_win_to_unix(u8);
+        free(u8);
+        if (!upath) return false;
+        struct stat st{};
+        int f = tt_open_regular_ro(upath, &st);
+        free(upath);
+        if (f < 0 || st.st_size < 512) { if (f >= 0) close(f); return false; }
+        fd = f;
+        size = (uint64_t)st.st_size;
+        owned = true;
+        return true;
+    }
+
+    bool open_handle(HANDLE hFile) {
+        if (!hFile || hFile == (HANDLE)(intptr_t)-1) return false;
+        tt::Ref o = tt::handle(hFile, TT_OBJ_FILE);
+        if (!o || o->u.file.fd < 0) return false;
+        struct stat st{};
+        if (fstat(o->u.file.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 512)
+            return false;
+        handle_ref = std::move(o);
+        fd = handle_ref->u.file.fd;
+        size = (uint64_t)st.st_size;
+        owned = false;
+        return true;
+    }
+};
 
 } // namespace
 
@@ -122,12 +152,12 @@ static WINAPI BOOL tt_MsiSIPIsMyTypeOfFile(WCHAR *name, MSISIP_GUID *subject)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::vector<uint8_t> bytes;
-    if (!read_file_by_wname(name, bytes)) return FALSE;
+    SubjectFd sf;
+    if (!sf.open_wname(name)) return FALSE;
 
-    cfb::MemBacking mb(bytes.data(), bytes.size());
+    FdBacking fb(sf.fd, sf.size);
     cfb::File cf;
-    if (cf.open(&mb, false) < 0) return FALSE;
+    if (cf.open(&fb, false) < 0) return FALSE;
     cfb::Info root_info{};
     if (cf.info(cf.root, root_info) < 0) return FALSE;
 
@@ -158,20 +188,20 @@ static WINAPI BOOL tt_MsiSIPGetSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo,
         return FALSE;
     }
 
-    std::vector<uint8_t> bytes;
+    SubjectFd sf;
     bool loaded = false;
     if (pSubjectInfo->hFile && pSubjectInfo->hFile != (HANDLE)(intptr_t)-1)
-        loaded = read_file_by_handle(pSubjectInfo->hFile, bytes);
+        loaded = sf.open_handle(pSubjectInfo->hFile);
     if (!loaded && pSubjectInfo->pwsFileName)
-        loaded = read_file_by_wname(pSubjectInfo->pwsFileName, bytes);
+        loaded = sf.open_wname(pSubjectInfo->pwsFileName);
     if (!loaded) {
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return FALSE;
     }
 
-    cfb::MemBacking mb(bytes.data(), bytes.size());
+    FdBacking fb(sf.fd, sf.size);
     cfb::File cf;
-    if (cf.open(&mb, false) < 0) {
+    if (cf.open(&fb, false) < 0) {
         tt_set_last_error(TRUST_E_NOSIGNATURE_);
         return FALSE;
     }
@@ -183,7 +213,7 @@ static WINAPI BOOL tt_MsiSIPGetSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo,
     }
 
     cfb::Info si{};
-    if (cf.info(sig_node, si) < 0 || si.type != cfb::T_STREAM || si.size < 2 || si.size > MAX_MSI_FILE_BYTES) {
+    if (cf.info(sig_node, si) < 0 || si.type != cfb::T_STREAM || si.size < 2 || si.size > MAX_SIG_STREAM_BYTES) {
         tt_set_last_error(TRUST_E_NOSIGNATURE_);
         return FALSE;
     }
@@ -293,12 +323,12 @@ static WINAPI BOOL tt_MsiSIPVerifyIndirectData(MSISIP_SUBJECTINFO *pSubjectInfo,
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::vector<uint8_t> bytes;
+    SubjectFd sf;
     bool loaded = false;
     if (pSubjectInfo->hFile && pSubjectInfo->hFile != (HANDLE)(intptr_t)-1)
-        loaded = read_file_by_handle(pSubjectInfo->hFile, bytes);
+        loaded = sf.open_handle(pSubjectInfo->hFile);
     if (!loaded && pSubjectInfo->pwsFileName)
-        loaded = read_file_by_wname(pSubjectInfo->pwsFileName, bytes);
+        loaded = sf.open_wname(pSubjectInfo->pwsFileName);
     tt_set_last_error(loaded ? TRUST_E_NOSIGNATURE_ : ERROR_FILE_NOT_FOUND);
     return FALSE;
 }

@@ -88,7 +88,7 @@ bool pe_layout_of(int fd, pe_layout *l, std::vector<uint8_t> &hdr)
     uint32_t cor_rva = 0, cor_sz = 0;
     tt_pe_dir(&pe, 14 /* DIR_COM_DESCRIPTOR */, &cor_rva, &cor_sz);
     l->has_cor = (cor_rva != 0 && cor_sz != 0);
-    if (!l->image_size || l->image_size > (1u << 30) || l->headers > l->image_size || !l->align) return false;
+    if (!l->image_size || l->image_size > 0x7FFF0000u || l->headers > l->image_size || !l->align) return false;
     return true;
 }
 /* Returns bitmask: bit0=R, bit1=W, bit2=X */

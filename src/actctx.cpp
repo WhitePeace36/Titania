@@ -909,51 +909,88 @@ static bool dll_manifest_smallest_id(const std::string &unix_path, std::string &
             close(fd); return false;
         }
     }
-    pv.len = (size_t)fsize;
+    auto rva_to_off64 = [&](uint32_t rva, uint32_t need, uint64_t *foff_out) -> bool {
+        if (rva < pv.size_of_headers) {
+            if ((uint64_t)rva <= fsize && (uint64_t)need <= fsize - rva && (need > 0u || (uint64_t)rva < fsize)) {
+                *foff_out = (uint64_t)rva;
+                return true;
+            }
+            return false;
+        }
+        for (uint16_t i = 0; i < pv.num_sections; i++) {
+            const uint8_t *sh = pv.base + pv.sections_off + (size_t)i * 40u;
+            uint32_t vsize   = tt_pe_rd32(sh + 8u);
+            uint32_t va      = tt_pe_rd32(sh + 12u);
+            uint32_t raw_sz  = tt_pe_rd32(sh + 16u);
+            uint32_t raw_ptr = tt_pe_rd32(sh + 20u);
+            uint32_t span    = vsize > raw_sz ? vsize : raw_sz;
+            if (rva >= va && (rva - va) < span) {
+                uint32_t delta = rva - va;
+                if (delta >= raw_sz || need > raw_sz - delta) return false;
+                uint64_t foff = (uint64_t)raw_ptr + (uint64_t)delta;
+                if (foff > fsize || (uint64_t)need > fsize - foff || (need == 0u && foff >= fsize)) return false;
+                *foff_out = foff;
+                return true;
+            }
+        }
+        return false;
+    };
+
     uint32_t rsrc_rva = 0, rsrc_sz = 0;
     if (!tt_pe_dir(&pv, 2u /* IMAGE_DIRECTORY_ENTRY_RESOURCE */, &rsrc_rva, &rsrc_sz) ||
-        !rsrc_rva || rsrc_sz < 16u || rsrc_sz > 64u * 1024u * 1024u) { close(fd); return false; }
-    size_t rsrc_off = tt_pe_rva_to_off(&pv, rsrc_rva, 16u);
-    if (rsrc_off == TT_PE_NO_OFF) { close(fd); return false; }
-    uint32_t rsrc_len = (rsrc_off <= fsize && rsrc_sz <= fsize - rsrc_off) ? rsrc_sz : (uint32_t)(fsize - rsrc_off);
+        !rsrc_rva || rsrc_sz < 16u) { close(fd); return false; }
+    uint64_t rsrc_off = 0;
+    if (!rva_to_off64(rsrc_rva, 16u, &rsrc_off)) { close(fd); return false; }
+    uint64_t rsrc_len = std::min<uint64_t>((uint64_t)rsrc_sz, fsize - rsrc_off);
     if (rsrc_len < 16u) { close(fd); return false; }
-    std::vector<uint8_t> rsrc(rsrc_len);
-    if (!tt_pread_all(fd, rsrc.data(), rsrc_len, (uint64_t)rsrc_off)) { close(fd); return false; }
 
     auto dir_counts = [&](uint32_t off, uint32_t &n_named, uint32_t &n_id) -> bool {
-        if (off > rsrc_len || rsrc_len - off < 16u) return false;
-        n_named = tt_pe_rd16(rsrc.data() + off + 12u);
-        n_id    = tt_pe_rd16(rsrc.data() + off + 14u);
-        return (uint64_t)n_named + n_id <= (uint64_t)(rsrc_len - off - 16u) / 8u;
+        if ((uint64_t)off > rsrc_len || rsrc_len - off < 16u) return false;
+        uint8_t dh[16];
+        if (!tt_pread_all(fd, dh, sizeof dh, rsrc_off + off)) return false;
+        n_named = tt_pe_rd16(dh + 12u);
+        n_id    = tt_pe_rd16(dh + 14u);
+        return (uint64_t)n_named + n_id <= (rsrc_len - off - 16u) / 8u;
+    };
+
+    auto scan_id_entries = [&](uint32_t dir_off, uint32_t n_named, uint32_t n_id, auto &&cb) -> bool {
+        uint64_t base = rsrc_off + dir_off + 16u + (uint64_t)n_named * 8u;
+        uint8_t chunk[64 * 8];
+        uint32_t done = 0;
+        while (done < n_id) {
+            uint32_t batch = std::min<uint32_t>(n_id - done, 64u);
+            if (!tt_pread_all(fd, chunk, (size_t)batch * 8u, base + (uint64_t)done * 8u)) return false;
+            for (uint32_t k = 0; k < batch; k++) {
+                uint32_t eid = tt_pe_rd32(chunk + (size_t)k * 8u);
+                uint32_t sub = tt_pe_rd32(chunk + (size_t)k * 8u + 4u);
+                if (!cb(eid, sub)) return true;
+            }
+            done += batch;
+        }
+        return true;
     };
 
     /* Level 1: Type == 24 (RT_MANIFEST) */
     uint32_t n_named = 0, n_id = 0, type_off = 0;
     bool found_type = false;
     if (!dir_counts(0, n_named, n_id)) { close(fd); return false; }
-    for (uint32_t i = n_named; i < n_named + n_id; i++) {
-        uint32_t eoff = 16u + i * 8u;
-        uint32_t eid = tt_pe_rd32(rsrc.data() + eoff);
-        uint32_t sub = tt_pe_rd32(rsrc.data() + eoff + 4u);
-        if (eid == 24u && (sub & 0x80000000u)) { found_type = true; type_off = sub & 0x7FFFFFFFu; break; }
-    }
-    if (!found_type) { close(fd); return false; }
+    if (!scan_id_entries(0, n_named, n_id, [&](uint32_t eid, uint32_t sub) {
+        if (eid == 24u && (sub & 0x80000000u)) { found_type = true; type_off = sub & 0x7FFFFFFFu; return false; }
+        return true;
+    }) || !found_type) { close(fd); return false; }
 
     /* Level 2: smallest numeric RT_MANIFEST ID */
     if (!dir_counts(type_off, n_named, n_id)) { close(fd); return false; }
     bool found_id = false;
     WORD min_id = 0xFFFFu;
     uint32_t id_off = 0;
-    for (uint32_t i = n_named; i < n_named + n_id; i++) {
-        uint32_t eoff = type_off + 16u + i * 8u;
-        uint32_t eid = tt_pe_rd32(rsrc.data() + eoff);
-        uint32_t sub = tt_pe_rd32(rsrc.data() + eoff + 4u);
+    if (!scan_id_entries(type_off, n_named, n_id, [&](uint32_t eid, uint32_t sub) {
         if (eid <= 0xFFFFu && (sub & 0x80000000u)) {
             WORD wid = (WORD)eid;
             if (!found_id || wid < min_id) { found_id = true; min_id = wid; id_off = sub & 0x7FFFFFFFu; }
         }
-    }
-    if (!found_id) { close(fd); return false; }
+        return true;
+    }) || !found_id) { close(fd); return false; }
 
     /* Level 3: best language match */
     if (!dir_counts(id_off, n_named, n_id)) { close(fd); return false; }
@@ -964,10 +1001,7 @@ static bool dll_manifest_smallest_id(const std::string &unix_path, std::string &
     WORD best_lang = 0;
     int best_rank = 999;
     uint32_t data_ent_off = 0;
-    for (uint32_t i = n_named; i < n_named + n_id; i++) {
-        uint32_t eoff = id_off + 16u + i * 8u;
-        uint32_t eid = tt_pe_rd32(rsrc.data() + eoff);
-        uint32_t sub = tt_pe_rd32(rsrc.data() + eoff + 4u);
+    if (!scan_id_entries(id_off, n_named, n_id, [&](uint32_t eid, uint32_t sub) {
         if (eid <= 0xFFFFu && !(sub & 0x80000000u)) {
             WORD lang = (WORD)eid;
             int rank = 5;
@@ -979,16 +1013,18 @@ static bool dll_manifest_smallest_id(const std::string &unix_path, std::string &
                 found_lang = true; best_rank = rank; best_lang = lang; data_ent_off = sub;
             }
         }
-    }
-    if (!found_lang || data_ent_off > rsrc_len || rsrc_len - data_ent_off < 16u) { close(fd); return false; }
+        return true;
+    }) || !found_lang || (uint64_t)data_ent_off > rsrc_len || rsrc_len - data_ent_off < 16u) { close(fd); return false; }
 
-    uint32_t data_rva = tt_pe_rd32(rsrc.data() + data_ent_off);
-    uint32_t data_sz  = tt_pe_rd32(rsrc.data() + data_ent_off + 4u);
+    uint8_t data_ent[8];
+    if (!tt_pread_all(fd, data_ent, sizeof data_ent, rsrc_off + data_ent_off)) { close(fd); return false; }
+    uint32_t data_rva = tt_pe_rd32(data_ent);
+    uint32_t data_sz  = tt_pe_rd32(data_ent + 4u);
     if (!data_sz || data_sz > 16u * 1024u * 1024u) { close(fd); return false; }
-    size_t data_foff = tt_pe_rva_to_off(&pv, data_rva, data_sz);
-    if (data_foff == TT_PE_NO_OFF) { close(fd); return false; }
+    uint64_t data_foff = 0;
+    if (!rva_to_off64(data_rva, data_sz, &data_foff)) { close(fd); return false; }
     xml_out.resize(data_sz);
-    bool ok = tt_pread_all(fd, &xml_out[0], data_sz, (uint64_t)data_foff);
+    bool ok = tt_pread_all(fd, &xml_out[0], data_sz, data_foff);
     close(fd);
     if (!ok) xml_out.clear();
     if (id) *id = min_id;
