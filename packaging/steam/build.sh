@@ -15,9 +15,12 @@
 #   Titania-<version>/toolmanifest.vdf             "/proton %verb%", no Steam Linux Runtime (docs/STEAM.md)
 #   Titania-<version>/titania/x86_64/{titania,ntdll.so}   the runtimes (the layout of make install,
 #   Titania-<version>/titania/i386/{titania,ntdll.so}     so they find their DXVK / VKD3D-Proton at ../)
-#   Titania-<version>/titania/x86_64/wine64-preloader     a hard link of titania (EOS Easy Anti-Cheat, docs/ANTICHEAT.md)
-#   Titania-<version>/titania/i386/wine-preloader         the same for the 32-bit runtime
-#   Titania-<version>/titania/i386/wine64-preloader       the 64-bit runtime (a 32-bit bootstrapper's 64-bit game)
+#   Titania-<version>/titania/x86_64/wine64-preloader     static -nostdlib preloader (EOS Easy Anti-Cheat, docs/ANTICHEAT.md)
+#   Titania-<version>/titania/x86_64/wine64               hard link of x86_64/titania
+#   Titania-<version>/titania/i386/wine-preloader         static -nostdlib 32-bit preloader
+#   Titania-<version>/titania/i386/wine                   hard link of i386/titania
+#   Titania-<version>/titania/i386/wine64-preloader       hard link of x86_64/wine64-preloader (32-bit bootstrapper's 64-bit game)
+#   Titania-<version>/titania/i386/wine64                 hard link of x86_64/titania
 #   Titania-<version>/files/bin/wine              Wine's command line (Lutris' Proton versions, winetricks), with
 #                                                  wine64, wineserver, wineboot, ... as links to it (docs/STEAM.md)
 #   Titania-<version>/titania/{dxvk,vkd3d-proton}  Titania's own Direct3D layers (make deps, as all below)
@@ -95,7 +98,7 @@ write_tool_meta() {
 do_build() {
     out=$(abs "${1:-$BUILD/steam}")
     b=$(abs "$BUILD"); b32=$(abs "$BUILD32"); d=$(abs "$DEPS")
-    [ -x "$b/titania" ] && [ -f "$b/ntdll.so" ] || die "$b/titania missing: run make first"
+    [ -x "$b/titania" ] && [ -f "$b/ntdll.so" ] && [ -x "$b/wine64-preloader" ] || die "$b/titania or $b/wine64-preloader missing: run make first"
     missing=
     for c in dxvk/x64 vkd3d-proton/x64 vkd3d/x64 vkd3d/x86 ffmpeg/x86_64/VERSION ffmpeg/i386/VERSION lib/x86_64 lib/i386 fonts \
              lsteamclient/LICENSE; do
@@ -120,10 +123,13 @@ do_build() {
     mkdir -p "$tmp/titania/x86_64"
     cpf "$b/titania" "$tmp/titania/x86_64/titania" 755
     cpf "$b/ntdll.so" "$tmp/titania/x86_64/ntdll.so" 755
+    cpf "$b/wine64-preloader" "$tmp/titania/x86_64/wine64-preloader" 755
     if [ -x "$b32/titania" ] && [ -f "$b32/ntdll.so" ]; then
+        [ -x "$b32/wine-preloader" ] || die "$b32/wine-preloader missing: run make all32 first"
         mkdir -p "$tmp/titania/i386"
         cpf "$b32/titania" "$tmp/titania/i386/titania" 755
         cpf "$b32/ntdll.so" "$tmp/titania/i386/ntdll.so" 755
+        cpf "$b32/wine-preloader" "$tmp/titania/i386/wine-preloader" 755
     else
         echo "steam-tool: $b32/titania not built (make all32): 32-bit games will not run" >&2
     fi
@@ -140,14 +146,14 @@ do_build() {
     if [ -f "$d/VERSIONS" ]; then cpf "$d/VERSIONS" "$tmp/VERSIONS" 644; fi
     # debug info stays in build/ (coredumpctl there); the package ships without it (315 -> 94 MB)
     if [ "${STRIP:-1}" != 0 ] && command -v strip >/dev/null 2>&1; then
-        for f in "$tmp"/titania/*/titania "$tmp"/titania/*/ntdll.so; do [ -f "$f" ] && strip --strip-debug "$f"; done
+        for f in "$tmp"/titania/*/titania "$tmp"/titania/*/ntdll.so "$tmp"/titania/*/wine*-preloader; do [ -f "$f" ] && strip --strip-debug "$f"; done
     fi
-    # the 64-bit runtime under the name of Wine's preloader, for EOS Easy Anti-Cheat (docs/ANTICHEAT.md): a hard link
-    # (/proc/self/exe must name it), made after strip (which writes a new file); install's cp -a keeps it one
-    ln -f "$tmp/titania/x86_64/titania" "$tmp/titania/x86_64/wine64-preloader"
-    if [ -f "$tmp/titania/i386/titania" ]; then   # a 32-bit bootstrapper; the 64-bit game it starts runs as <its dir>/wine64-preloader
-        ln -f "$tmp/titania/i386/titania" "$tmp/titania/i386/wine-preloader"
-        ln -f "$tmp/titania/x86_64/titania" "$tmp/titania/i386/wine64-preloader"
+    # hard links made after strip (which writes a new file); install's cp -a keeps them links
+    ln -f "$tmp/titania/x86_64/titania" "$tmp/titania/x86_64/wine64"
+    if [ -f "$tmp/titania/i386/titania" ]; then   # a 32-bit bootstrapper; the 64-bit game it starts runs as <its dir>/wine64-preloader <its dir>/wine64
+        ln -f "$tmp/titania/i386/titania" "$tmp/titania/i386/wine"
+        ln -f "$tmp/titania/x86_64/wine64-preloader" "$tmp/titania/i386/wine64-preloader"
+        ln -f "$tmp/titania/x86_64/titania" "$tmp/titania/i386/wine64"
     fi
     write_tool_meta "$tmp" "$NAME" "$DISPLAY_NAME" "$VERSION"
     # marks the directory as made by this script: install/uninstall replace or remove only such ones

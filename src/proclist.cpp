@@ -655,14 +655,14 @@ DWORD tt_process_session(DWORD pid)
 }
 namespace {
 struct rt_entry { dev_t dev; ino_t ino; char path[PATH_MAX]; };
-rt_entry rt_list[8];
+rt_entry rt_list[10];
 int rt_count;
 pthread_once_t rt_once = PTHREAD_ONCE_INIT;
 
 void rt_list_init(void)
 {
     auto add = [](const char *p, bool is_link) {
-        if (rt_count >= 8 || !p[0]) return;
+        if (rt_count >= 10 || !p[0]) return;
         struct stat st;
         if (stat(p, &st) != 0) return;
         rt_entry &r = rt_list[rt_count++];
@@ -673,7 +673,7 @@ void rt_list_init(void)
     add("/proc/self/exe", true);
     /* Heap-allocate temporary PATH_MAX buffers once so listener/caller stacks stay small
      * and zero static BSS is retained after pthread_once finishes (UNF-14). */
-    struct tmp_paths { char cand[4][PATH_MAX]; char own[3][PATH_MAX]; };
+    struct tmp_paths { char cand[4][PATH_MAX]; char own[4][PATH_MAX]; };
     tmp_paths *tmp = (tmp_paths *)malloc(sizeof *tmp);
     if (!tmp) return;
     if (rt_count && rt_list[0].path[0]) {
@@ -684,11 +684,14 @@ void rt_list_init(void)
         int pl = dl;
         while (pl > 0 && rt_list[0].path[pl - 1] != '/') pl--;
         snprintf(tmp->own[2], PATH_MAX, "%.*s%s", pl, rt_list[0].path, TT_64 ? "i386/wine-preloader" : "x86_64/wine64-preloader");
-        for (char *o : { tmp->own[0], tmp->own[1], tmp->own[2] }) {
-            if (!strcmp(o, rt_list[0].path) || rt_count >= 8) continue;
+        snprintf(tmp->own[3], PATH_MAX, "%.*s%s", pl, rt_list[0].path, TT_64 ? "i386/wine64-preloader" : "x86_64/titania");
+        for (char *o : { tmp->own[0], tmp->own[1], tmp->own[2], tmp->own[3] }) {
+            if (!strcmp(o, rt_list[0].path) || rt_count >= 10) continue;
             rt_entry &r = rt_list[rt_count++];
             snprintf(r.path, PATH_MAX, "%s", o);
-            r.dev = (dev_t)-1; r.ino = (ino_t)-1;
+            struct stat st;
+            if (stat(o, &st) == 0) { r.dev = st.st_dev; r.ino = st.st_ino; }
+            else { r.dev = (dev_t)-1; r.ino = (ino_t)-1; }
         }
     }
     if (tt_other_runtime_candidates(tmp->cand)) for (auto &c : tmp->cand) add(c, false);

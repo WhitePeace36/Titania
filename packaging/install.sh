@@ -7,12 +7,12 @@
 # Layout (LIBDIR defaults to $PREFIX/lib):
 #   $BINDIR/titania                         symlink to the 64-bit runtime
 #   $LIBDIR/titania/x86_64/titania          64-bit runtime, with its ntdll.so (Wine unix libraries)
-#   $LIBDIR/titania/x86_64/wine64-preloader the same file (hard link): EOS Easy Anti-Cheat's bootstrapper runs
-#                                           under that name, as under Proton (docs/ANTICHEAT.md)
-#   $LIBDIR/titania/i386/titania            32-bit runtime (when build32/titania exists), its ntdll.so and
-#                                           wine-preloader (hard link, as above: a 32-bit EOS bootstrapper)
-#   $LIBDIR/titania/i386/wine64-preloader   the 64-bit runtime (hard link): such a bootstrapper starts a 64-bit
-#                                           game as "<its directory>/wine64-preloader", as in Proton's i386-unix
+#   $LIBDIR/titania/x86_64/wine64-preloader static -nostdlib ELF preloader (EOS Easy Anti-Cheat, docs/ANTICHEAT.md)
+#   $LIBDIR/titania/x86_64/wine64           hard link of x86_64/titania (mapped by wine64-preloader)
+#   $LIBDIR/titania/i386/titania            32-bit runtime (when build32/titania exists), its ntdll.so,
+#                                           wine-preloader (static ELF) and wine (hard link of i386/titania)
+#   $LIBDIR/titania/i386/wine64-preloader   hard link of x86_64/wine64-preloader (32-bit bootstrapper's 64-bit game)
+#   $LIBDIR/titania/i386/wine64             hard link of x86_64/titania (mapped by i386/wine64-preloader)
 #   $LIBDIR/titania/dxvk/{x64,x32}          Titania's own DXVK and VKD3D-Proton (deps/, make deps)
 #   $LIBDIR/titania/vkd3d-proton/{x64,x86}
 #   $LIBDIR/titania/vkd3d/{x64,x86}         Titania's own vkd3d (HLSL compiler for d3dcompiler, LGPL-2.1-or-later)
@@ -99,6 +99,7 @@ tree() {   # src dst
 
 do_install() {
     [ -x "$BUILD/titania" ] || die "$BUILD/titania missing: run make first"
+    [ -x "$BUILD/wine64-preloader" ] || die "$BUILD/wine64-preloader missing: run make first"
     missing=
     for c in dxvk/x64 vkd3d-proton/x64 vkd3d/x64 vkd3d/x86 ffmpeg/x86_64/VERSION ffmpeg/i386/VERSION lib/x86_64 lib/i386 fonts \
              lsteamclient/LICENSE; do
@@ -118,13 +119,17 @@ do_install() {
     own_dir "$TTLIB/x86_64"
     file 755 "$BUILD/titania" "$TTLIB/x86_64/titania"
     file 755 "$BUILD/ntdll.so" "$TTLIB/x86_64/ntdll.so"
-    hardlink "$TTLIB/x86_64/titania" "$TTLIB/x86_64/wine64-preloader"
+    file 755 "$BUILD/wine64-preloader" "$TTLIB/x86_64/wine64-preloader"
+    hardlink "$TTLIB/x86_64/titania" "$TTLIB/x86_64/wine64"
     if [ -x "$BUILD32/titania" ]; then
+        [ -x "$BUILD32/wine-preloader" ] || die "$BUILD32/wine-preloader missing: run make all32 first"
         own_dir "$TTLIB/i386"
         file 755 "$BUILD32/titania" "$TTLIB/i386/titania"
         file 755 "$BUILD32/ntdll.so" "$TTLIB/i386/ntdll.so"
-        hardlink "$TTLIB/i386/titania" "$TTLIB/i386/wine-preloader"
-        hardlink "$TTLIB/x86_64/titania" "$TTLIB/i386/wine64-preloader"
+        file 755 "$BUILD32/wine-preloader" "$TTLIB/i386/wine-preloader"
+        hardlink "$TTLIB/i386/titania" "$TTLIB/i386/wine"
+        hardlink "$TTLIB/x86_64/wine64-preloader" "$TTLIB/i386/wine64-preloader"
+        hardlink "$TTLIB/x86_64/titania" "$TTLIB/i386/wine64"
     else
         echo "install.sh: $BUILD32/titania not built (make all32): 32-bit programs will not run" >&2
     fi

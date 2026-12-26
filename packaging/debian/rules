@@ -40,8 +40,8 @@ override_dh_auto_test:
 
 override_dh_auto_install:
 	if [ -L deps ] || [ ! -e deps ]; then ln -sfn "$(DEPS_DIR)" deps; fi
-	# Strip debug info before install.sh creates wine64-preloader/wine-preloader hardlinks
-	set -e; for f in build/titania build/ntdll.so build32/titania build32/ntdll.so; do \
+	# Strip debug info before install.sh creates wine64/wine/wine64-preloader hardlinks
+	set -e; for f in build/titania build/ntdll.so build/wine64-preloader build32/titania build32/ntdll.so build32/wine-preloader; do \
 		strip --strip-debug "$$f"; \
 	done
 	deps_arg=$$(if [ -L deps ]; then echo deps; else echo "$(DEPS_DIR)"; fi); \

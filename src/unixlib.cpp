@@ -112,10 +112,15 @@ std::string tt_runtime_dir()
     std::string base = dir.substr(dir.find_last_of('/') + 1);
     std::string cands[3] = { dir, dir + "/../x86_64" };
     if (!base.compare(0, 7, "build32")) cands[2] = dir + "/../build" + base.substr(7);   /* build32 -> build, build32-asan -> build-asan */
-    struct stat me, st;
-    if (!stat("/proc/self/exe", &me))
+    struct stat me, ldr, st;
+    bool have_me = !stat("/proc/self/exe", &me);
+    bool have_ldr = !stat((dir + "/wine64").c_str(), &ldr);
+    if (have_me || have_ldr)
         for (auto &d : cands)
-            if (!d.empty() && !stat((d + "/titania").c_str(), &st) && st.st_dev == me.st_dev && st.st_ino == me.st_ino) return d;
+            if (!d.empty() && !stat((d + "/titania").c_str(), &st) &&
+                ((have_me && st.st_dev == me.st_dev && st.st_ino == me.st_ino) ||
+                 (have_ldr && st.st_dev == ldr.st_dev && st.st_ino == ldr.st_ino)))
+                return d;
     for (auto &d : cands)
         if (!d.empty() && ntdll_class_ok(d)) return d;
     return dir;

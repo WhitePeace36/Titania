@@ -328,9 +328,19 @@ out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowher
 ck "EOS game: the traced thread's prctl calls are Wine's (name, ptracer, the program's name)" 'printf "%s" "$out" | grep -q "^PRCTLS 15 1499557217 15$" && printf "%s" "$out" | grep -q "^COMM anticheat.exe$"'
 #     The first name is the loader's, as Wine's preloader sets it (bug: the runtime's own, "wine64-preloade"), and
 #     SuspendThread's libc scan (dlsym, dl_iterate_phdr) is done before it (bug: after it, in the traced window)
-LDR=wine64; [ "$WARCH" = x86_64 ] || LDR=wine
+LDR=wine64; PRE=wine64-preloader; [ "$WARCH" = x86_64 ] || { LDR=wine; PRE=wine-preloader; }
 out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere TITANIA_DEBUG=1 TITANIA_LOG="$T/prctl.log" python3 -I ../../tests/prctl_trace.py "$R" anticheat.exe comm 2>"$T/err" | tr -d '\r')
 ck "EOS game: the first name is $LDR, the third the program's, SuspendThread's setup before them" 'printf "%s" "$out" | grep -q "^PRCTLS 15 1499557217 15$" && printf "%s" "$out" | grep -q "^NAMES $LDR anticheat.exe$" && printf "%s" "$out" | grep -q "^LOG@NAME1 1$"'
+#     Through the static -nostdlib preloader: PRCTL #1 happens BEFORE ld-linux maps libc.so.6 (matching Wine/Proton
+#     preloader.c:1385 so 64-bit EOS EAC v1.9.0 sees wine64-preloader + wine64 + ld-linux and zero libc.so.6), cmdline
+#     is shifted to <dir>/<ldr>, and titania does not emit a duplicate 4th prctl.
+out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere python3 -I ../../tests/prctl_trace.py "$(dirname "$R")/$PRE" "$(dirname "$R")/$LDR" anticheat.exe comm 2>"$T/err" | tr -d '\r')
+ck "EOS game via static $PRE $LDR: 3 prctls, no libc.so at PRCTL #1, $LDR mapped, cmdline shifted" 'printf "%s" "$out" | grep -q "^PRCTLS 15 1499557217 15$" && printf "%s" "$out" | grep -q "^NAMES $LDR anticheat.exe$" && printf "%s" "$out" | grep -q "^MAPS@NAME1 libc=0 ldr=1 pre=1$" && printf "%s" "$out" | grep -q "^CMDLINE@NAME1 $(dirname "$R")/$LDR$" && printf "%s" "$out" | grep -q "^COMM anticheat.exe$"'
+if [ "$X" = x64 ]; then
+    rm -f "$T/dlhook.log"
+    out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere TT_TRACE_LD_PRELOAD="$FIX/dlopen_hook.so" TT_DLHOOK_LOG="$T/dlhook.log" python3 -I ../../tests/prctl_trace.py "$(dirname "$R")/$PRE" "$(dirname "$R")/$LDR" anticheat.exe comm 2>"$T/err" | tr -d '\r')
+    ck "EOS game via static $PRE $LDR + LD_PRELOAD: no libc.so at PRCTL #1 and LD_PRELOAD runs after" 'printf "%s" "$out" | grep -q "^PRCTLS 15 1499557217 15$" && printf "%s" "$out" | grep -q "^MAPS@NAME1 libc=0 ldr=1 pre=1$" && printf "%s" "$out" | grep -q "^COMM anticheat.exe$" && [ "$(head -n 1 "$T/dlhook.log")" = "DLHOOK kernel32.so orig=1 teb=1 ldr=1 maps=1 pro=1" ]'
+fi
 out=$(run "$EMPTY" EAC_LAUNCHERDIR=/nowhere -- anticheat.exe comm | tr -d '\r')
 ck "EOS game, no variable set: named after its program" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$"'
 out=$(run "$EMPTY" TITANIA_EAC=0 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe comm | tr -d '\r')
@@ -432,6 +442,12 @@ ck "a different file named $PRE is not run" '! printf "%s" "$out" | grep -q IMPO
 rm -f "$RD/$PRE"; cp "$RD/titania" "$RD/$PRE"   # review 117 L5: a copy (zip, cp -r), not a link
 out=$(cd "$T/game" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 "$RD/titania" "$BOOT" cmdline 2>"$T/err" | tr -d '\r')
 ck "a byte-identical copy named $PRE is run" 'printf "%s" "$out" | grep -q "^SELF $RD/$PRE$" && ! grep -q "not this runtime" "$T/err"'
+rm -f "$RD/$PRE" "$RD/$LDR"; cp "$(dirname "$R")/$PRE" "$RD/$PRE"; cp "$RD/titania" "$RD/$LDR"
+out=$(cd "$T/game" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 "$RD/titania" "$BOOT" cmdline 2>"$T/err" | tr -d '\r')
+ck "copied static $PRE + copied $LDR beside runtime: runs as $PRE" 'printf "%s" "$out" | grep -q "^SELF $RD/$PRE$" && ! grep -q "not this runtime" "$T/err"'
+printf '#!/bin/sh\necho IMPOSTOR\n' >"$RD/$LDR"; chmod +x "$RD/$LDR"
+out=$(cd "$T/game" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 "$RD/titania" "$BOOT" cmdline 2>"$T/err" | tr -d '\r')
+ck "genuine $PRE with impostor $LDR is refused" '! printf "%s" "$out" | grep -q IMPOSTOR && printf "%s" "$out" | grep -q "^SELF $RD/titania$" && grep -q "not this runtime" "$T/err"'
 # 15b. A 32-bit bootstrapper started through the 64-bit runtime (Steam's entry point) is handed to the 32-bit runtime
 #     and runs as its wine-preloader there (review 117 L3: it ran as i386/titania), and the game it starts from there
 #     ("<i386>/wine-preloader <i386>/wine Z:\...\game.exe", here a 64-bit one) goes on to the 64-bit runtime.
@@ -452,6 +468,9 @@ if [ "$WARCH" = x86_64 ] && [ -x "$B32/titania" ] && [ -f "$B32/tests/anticheat.
     #     32-bit one beside it (bug: "wrong ELF class", no unix library loaded).
     out=$(cd "$T" && HOME="$EMPTY" TITANIA_SYSCALL_DISPATCH=0 "$B32/wine64-preloader" "$B32/wine64" "$EXE" cmdline one 2>"$T/err" | tr -d '\r')
     ck "32-bit dir's wine64-preloader wine64 Z:\\...\\x64.exe: runs in the 64-bit runtime under that name" 'printf "%s" "$out" | grep -q "^SELF $B32/wine64-preloader$" && printf "%s" "$out" | grep -qi "^MODULE Z:.*anticheat.exe$" && printf "%s" "$out" | grep -q "^ARGC 1$"'
+    PT=$PWD/tests/prctl_trace.py
+    out=$(cd "$T" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere python3 -I "$PT" "$B32/wine64-preloader" "$B32/wine64" "$EXE" comm 2>"$T/err" | tr -d '\r')
+    ck "32-bit dir's wine64-preloader wine64: 3 prctls, no libc.so at PRCTL #1, wine64 mapped, cmdline shifted" 'printf "%s" "$out" | grep -q "^PRCTLS 15 1499557217 15$" && printf "%s" "$out" | grep -q "^NAMES wine64 anticheat.exe$" && printf "%s" "$out" | grep -q "^MAPS@NAME1 libc=0 ldr=1 pre=1$" && printf "%s" "$out" | grep -q "^CMDLINE@NAME1 $B32/wine64$" && printf "%s" "$out" | grep -q "^COMM anticheat.exe$"'
     if [ -f "$B/tests/unixcall.exe" ]; then
         UC=$(w "$(cd "$B/tests" && pwd)/unixcall.exe")
         out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 "$B32/wine64-preloader" "$B32/wine64" "$UC" 2>"$T/err" | tr -d '\r')
@@ -463,6 +482,11 @@ if [ "$WARCH" = x86_64 ] && [ -x "$B32/titania" ] && [ -f "$B32/tests/anticheat.
         cp "$B/titania" "$CP/x86_64/titania"; cp "$B/ntdll.so" "$CP/x86_64/"
         out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 "$CP/i386/wine64-preloader" "$CP/i386/wine64" "$UC" 2>"$T/err" | tr -d '\r')
         ck "... and from a copied tool directory (no hard link)" 'printf "%s" "$out" | grep -q "^UNIXCALL OK"'
+        CP2=$T/CopiedPre; mkdir -p "$CP2/i386" "$CP2/x86_64"
+        cp "$B/wine64-preloader" "$CP2/i386/wine64-preloader"; cp "$B/titania" "$CP2/i386/wine64"; cp "$B32/ntdll.so" "$CP2/i386/"
+        cp "$B/titania" "$CP2/x86_64/titania"; cp "$B/ntdll.so" "$CP2/x86_64/"
+        out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 "$CP2/i386/wine64-preloader" "$CP2/i386/wine64" "$UC" 2>"$T/err" | tr -d '\r')
+        ck "... and from a copied tool directory with static wine64-preloader + wine64" 'printf "%s" "$out" | grep -q "^UNIXCALL OK"'
     fi
     # ... and a 64-bit program that game's 32-bit child starts runs as the 64-bit titania, not as the 32-bit
     # directory's wine64-preloader (review 207 L1)

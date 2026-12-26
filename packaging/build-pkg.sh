@@ -142,7 +142,7 @@ copy_build_artifacts() {
     find "$_src/" -maxdepth 1 -mindepth 1 \( \
         -type f \( -name '*.o' -o -name '*.d' -o -name '*.inc' -o -name '*.S' -o -name '*.hint' \
                    -o -name '.deps-mode' -o -name 'titania' -o -name 'ntdll.so' \
-                   -o -name 'wine64-preloader' -o -name 'wine-preloader' \) \
+                   -o -name 'wine64-preloader' -o -name 'wine-preloader' -o -name 'wine64' -o -name 'wine' \) \
         -o -type d \( -name 'proto' -o -name 'glu' \) \
     \) -exec cp -a --reflink=auto -t "$_dst" -- {} +
 }

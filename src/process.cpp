@@ -3700,6 +3700,26 @@ static bool same_bytes(int fd, const struct stat &st, const struct stat &me)
     close(sf);
     return same;
 }
+/* Verify fd is our static -nostdlib wine*-preloader ELF for this arch (no PT_INTERP, embedded marker). */
+static bool is_titania_preloader(int fd, const struct stat &st)
+{
+    if (!S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(ElfW(Ehdr)) || st.st_size > (1 << 20)) return false;
+    std::vector<char> buf((size_t)st.st_size);
+    if (!tt_pread_all(fd, buf.data(), buf.size(), 0)) return false;
+    const auto *eh = (const ElfW(Ehdr) *)buf.data();
+    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) ||
+        eh->e_ident[EI_CLASS] != (TT_64 ? ELFCLASS64 : ELFCLASS32) ||
+        eh->e_type != ET_EXEC || eh->e_machine != (TT_64 ? EM_X86_64 : EM_386) ||
+        eh->e_phentsize != sizeof(ElfW(Phdr)))
+        return false;
+    size_t ph_bytes = (size_t)eh->e_phnum * sizeof(ElfW(Phdr));
+    if (eh->e_phoff > buf.size() || ph_bytes > buf.size() - eh->e_phoff) return false;
+    const auto *ph = (const ElfW(Phdr) *)(buf.data() + eh->e_phoff);
+    for (unsigned i = 0; i < eh->e_phnum; i++)
+        if (ph[i].p_type == PT_INTERP) return false;
+    static const char magic[] = "TITANIA_WINE_PRELOADER";
+    return memmem(buf.data(), buf.size(), magic, sizeof magic) != nullptr;
+}
 static void eos_bootstrapper_as_preloader(char **argv)
 {
     char self[PATH_MAX];
@@ -3708,17 +3728,47 @@ static void eos_bootstrapper_as_preloader(char **argv)
     self[n] = 0;
     const char *base = strrchr(self, '/');
     if (!base || strstr(base, "-preloader")) return;   /* already */
-    std::string pre(self, (size_t)(base - self));
-    pre += TT_64 ? "/wine64-preloader" : "/wine-preloader";
+    std::string dir(self, (size_t)(base - self));
+    std::string pre = dir + (TT_64 ? "/wine64-preloader" : "/wine-preloader");
+    std::string ldr = dir + (TT_64 ? "/wine64" : "/wine");
     struct stat me, st;
     int fd = open(pre.c_str(), O_RDONLY | O_CLOEXEC);
-    if (stat("/proc/self/exe", &me) || fd < 0 || fstat(fd, &st) || ((st.st_dev != me.st_dev || st.st_ino != me.st_ino) && !same_bytes(fd, st, me))) {
+    if (stat("/proc/self/exe", &me) || fd < 0 || fstat(fd, &st)) {
         fprintf(stderr, "titania: anticheat: %s is missing or not this runtime: Easy Anti-Cheat (EOS) cannot start the game "
-                        "(make, make install and the Steam tool create it as a hard link of %s)\n", pre.c_str(), self);
+                        "(make, make install and the Steam tool install it beside %s)\n", pre.c_str(), self);
         if (fd >= 0) close(fd);
         return;
     }
     extern char **environ;
+    if (is_titania_preloader(fd, st)) {
+        struct stat lst;
+        int lfd = open(ldr.c_str(), O_RDONLY | O_CLOEXEC);
+        bool ldr_ok = lfd >= 0 && !fstat(lfd, &lst) &&
+                      ((lst.st_dev == me.st_dev && lst.st_ino == me.st_ino) || same_bytes(lfd, lst, me));
+        if (lfd >= 0) close(lfd);
+        if (ldr_ok) {
+            std::vector<char *> nargv;
+            nargv.push_back((char *)pre.c_str());
+            nargv.push_back((char *)ldr.c_str());
+            for (int i = 1; argv[i]; i++) nargv.push_back(argv[i]);
+            nargv.push_back(nullptr);
+            syscall(SYS_execveat, fd, "", nargv.data(), environ, AT_EMPTY_PATH);
+            int e = errno;
+            close(fd);
+            fprintf(stderr, "titania: anticheat: cannot run %s: %s\n", pre.c_str(), strerror(e));
+            return;
+        }
+        fprintf(stderr, "titania: anticheat: %s is missing or not this runtime: Easy Anti-Cheat (EOS) cannot start the game "
+                        "(make, make install and the Steam tool create it as a hard link of %s)\n", ldr.c_str(), self);
+        close(fd);
+        return;
+    }
+    if ((st.st_dev != me.st_dev || st.st_ino != me.st_ino) && !same_bytes(fd, st, me)) {
+        fprintf(stderr, "titania: anticheat: %s is missing or not this runtime: Easy Anti-Cheat (EOS) cannot start the game "
+                        "(make, make install and the Steam tool install it beside %s)\n", pre.c_str(), self);
+        close(fd);
+        return;
+    }
     char *arg0 = argv[0];
     argv[0] = (char *)pre.c_str();
     syscall(SYS_execveat, fd, "", argv, environ, AT_EMPTY_PATH);

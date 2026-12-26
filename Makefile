@@ -197,11 +197,14 @@ $(OBJS): $(DEPS_SSL) $(DEPS_XKB) $(DEPS_LIBS) $(wildcard $(FFMPEG_INC)/libavcode
 
 # plain `make` builds the runtime for $(ARCH) (default x86_64); `make all` builds everything
 .DEFAULT_GOAL := runtime
-PRELOADER := $(if $(filter i386,$(ARCH)),wine,wine64)-preloader
-# the 32-bit build directory also holds the 64-bit runtime as wine64-preloader (below), made by whichever build runs
+PRELOADER  := $(if $(filter i386,$(ARCH)),wine,wine64)-preloader
+WINELOADER := $(if $(filter i386,$(ARCH)),wine,wine64)
+PRELOADER_CFLAGS := $(ARCHFLAGS) -O2 -Wall -Wextra -fno-stack-protector -fno-builtin -ffreestanding -fno-asynchronous-unwind-tables -fno-unwind-tables $(if $(filter i386,$(ARCH)),-fno-pie -fno-pic,-fPIE)
+PRELOADER_LDFLAGS := -static -no-pie -nostdlib -Wl,-e,_start -Wl,--build-id=none -Wl,-z,noexecstack -Wl,-Ttext-segment=$(if $(filter i386,$(ARCH)),0x7d400000,0x7d7d00000000)
+# the 32-bit build directory also holds the 64-bit preloader + wine64 hard link (below), made by whichever build runs
 # when both runtimes exist
-PRE64_IN32 := $(if $(filter i386,$(ARCH)),$(if $(wildcard $(BUILD_64)/titania),$(BUILD)/wine64-preloader),$(if $(wildcard $(BUILD_32)/titania),$(BUILD_32)/wine64-preloader))
-runtime: $(BUILD)/titania $(BUILD)/ntdll.so $(BUILD)/$(PRELOADER) $(PRE64_IN32)
+PRE64_IN32 := $(if $(filter i386,$(ARCH)),$(if $(wildcard $(BUILD_64)/titania),$(BUILD)/wine64-preloader $(BUILD)/wine64),$(if $(wildcard $(BUILD_32)/titania),$(BUILD_32)/wine64-preloader $(BUILD_32)/wine64))
+runtime: $(BUILD)/titania $(BUILD)/ntdll.so $(BUILD)/$(PRELOADER) $(BUILD)/$(WINELOADER) $(PRE64_IN32)
 ubsan asan:
 	$(MAKE) SAN=$@ runtime test-bins
 tsan:
@@ -231,13 +234,18 @@ $(BUILD)/titania: $(OBJS) $(BUILD)/hostlibs_stubs.o src/unixlib.dynlist $(DEPS_S
 	if [ "$$tls" -gt 49152 ]; then echo "$@: static TLS is $$tls bytes (limit 48 KiB): avoid big thread_local objects" >&2; exit 1; fi
 	mv -f $@.tmp $@
 
-# the runtime under the name of Wine's preloader (64-bit wine64-preloader, 32-bit wine-preloader), for EOS Easy
-# Anti-Cheat (src/process.cpp eos_bootstrapper_as_preloader): a hard link, /proc/self/exe must name it
-$(BUILD)/$(PRELOADER): $(BUILD)/titania
+# Static -nostdlib ELF preloader (64-bit wine64-preloader, 32-bit wine-preloader) + wine64/wine hard link to titania,
+# for EOS Easy Anti-Cheat (docs/ANTICHEAT.md): PR_SET_NAME runs before ld-linux maps libc.so.6.
+$(BUILD)/$(PRELOADER): src/wine_preloader.c | $(BUILD)
+	$(CC) $(PRELOADER_CFLAGS) -o $@.tmp $< $(PRELOADER_LDFLAGS)
+	mv -f $@.tmp $@
+$(BUILD)/$(WINELOADER): $(BUILD)/titania
 	ln -f $< $@
 # a 32-bit EOS bootstrapper starts a 64-bit game as "<its directory>/wine64-preloader <its directory>/wine64 Z:\...\game.exe"
-# (traced with BattleBit Remastered; Proton's i386-unix holds its 64-bit preloader too): the 64-bit runtime, hard linked
-$(BUILD_32)/wine64-preloader: $(BUILD_64)/titania
+# (traced with BattleBit Remastered; Proton's i386-unix holds its 64-bit preloader too): 64-bit preloader + wine64 hard links
+$(BUILD_32)/wine64-preloader: $(BUILD_64)/wine64-preloader
+	ln -f $< $@
+$(BUILD_32)/wine64: $(BUILD_64)/titania
 	ln -f $< $@
 
 # Wine/Proton unix libraries need "ntdll.so": an empty library with that soname (src/unixlib.cpp)

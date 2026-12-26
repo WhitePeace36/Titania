@@ -180,8 +180,8 @@ else
     deps_arg=$deps_dir
 fi
 
-# Strip debug info before install.sh creates wine64-preloader/wine-preloader hardlinks
-for f in build/titania build/ntdll.so build32/titania build32/ntdll.so; do
+# Strip debug info before install.sh creates wine64/wine/wine64-preloader hardlinks
+for f in build/titania build/ntdll.so build/wine64-preloader build32/titania build32/ntdll.so build32/wine-preloader; do
     strip --strip-debug "$f"
 done
 

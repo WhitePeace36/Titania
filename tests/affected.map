@@ -15077,3 +15077,4 @@ src/loader.cpp                       ^test_nw_eac_hooks_1440\b
 src/process.cpp                      ^test_nw_eac_hooks_1440\b
 src/kernelbase_win10_sec.cpp         ^test_nw_eac_hooks_1440\b
 tests/test_nw_eac_hooks_1440.c       ^test_nw_eac_hooks_1440\b
+src/wine_preloader.c    ^(anticheat|install|steam tool|unixcall|process)\b

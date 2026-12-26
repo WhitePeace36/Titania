@@ -14,13 +14,15 @@ libc.ptrace.restype = ctypes.c_long
 
 pid = os.fork()
 if pid == 0:
+    if "TT_TRACE_LD_PRELOAD" in os.environ:
+        os.environ["LD_PRELOAD"] = os.environ.pop("TT_TRACE_LD_PRELOAD")
     libc.ptrace(PTRACE_TRACEME, 0, None, None)
     try: os.execvp(sys.argv[1], sys.argv[1:])
     finally: os._exit(127)
 os.waitpid(pid, 0)   # the exec stop
 libc.ptrace(PTRACE_SETOPTIONS, pid, None, OPTS)
 buf = ctypes.create_string_buffer(88)
-prctls, names, sig, log, logged = [], [], 0, os.environ.get("TITANIA_LOG"), None
+prctls, names, sig, log, logged, maps1, cmd1 = [], [], 0, os.environ.get("TITANIA_LOG"), None, None, None
 while True:
     libc.ptrace(PTRACE_SYSCALL, pid, None, sig)
     _, st = os.waitpid(pid, 0)
@@ -33,9 +35,20 @@ while True:
                 prctls.append(a0 & 0xffffffff)
                 if prctls[-1] == 15:   # PR_SET_NAME: the string (16 bytes at most) from the stopped thread's memory
                     with open("/proc/%d/mem" % pid, "rb") as m: m.seek(a1); names.append(m.read(16).split(b"\0")[0].decode())
+                    if maps1 is None:
+                        mtxt = open("/proc/%d/maps" % pid, errors="replace").read()
+                        ldr_name = "wine64" if arch == X86_64 else "wine"
+                        has_libc = int(any("/libc.so" in l or "/libc-" in l for l in mtxt.splitlines()))
+                        has_ldr = int(any(l.rstrip().endswith("/" + ldr_name) for l in mtxt.splitlines()))
+                        has_pre = int(any("-preloader" in l for l in mtxt.splitlines()))
+                        maps1 = "libc=%d ldr=%d pre=%d" % (has_libc, has_ldr, has_pre)
+                        raw_cmd = open("/proc/%d/cmdline" % pid, "rb").read()
+                        cmd1 = raw_cmd.split(b"\0", 1)[0].decode(errors="replace")
                     if logged is None and log: logged = int("suspend: " in open(log, errors="replace").read())
     elif s != signal.SIGTRAP: sig = s   # a signal for the program: delivered (SIGTRAP alone: an event stop)
 print("PRCTLS " + " ".join(str(p) for p in prctls))
 print("NAMES " + " ".join(names))
+if maps1 is not None: print("MAPS@NAME1 " + maps1)
+if cmd1 is not None: print("CMDLINE@NAME1 " + cmd1)
 if log: print("LOG@NAME1 %s" % logged)
 print("rc=%d" % (os.WEXITSTATUS(st) if os.WIFEXITED(st) else 128 + os.WTERMSIG(st)))
