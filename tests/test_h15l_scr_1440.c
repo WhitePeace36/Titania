@@ -1162,6 +1162,20 @@ static void test_h15l_20_script_classes(void)
         }
         sc_oo->lpVtbl->Release(sc_oo);
     }
+
+    /* 5b2: ScriptControlObj::Invoke SelfPin when arg DISPID_VALUE releases last ref to ScriptControl */
+    IDispatch *sc_disp = NULL;
+    hr = CoCreateInstance(&kCLSID_ScriptControl, NULL, CLSCTX_INPROC_SERVER, &IID_IDispatch, (void **)&sc_disp);
+    CHECK(hr == S_OK && sc_disp != NULL, "CoCreateInstance(ScriptControl IDispatch) hr=%#lx", (unsigned long)hr);
+    if (sc_disp) {
+        MockDisp sr_arg = { g_md_vtbl, 1, 0, 0, (IUnknown *)sc_disp };
+        VARIANT varg; VariantInit(&varg); varg.vt = VT_DISPATCH; varg.pdispVal = (IDispatch *)&sr_arg;
+        DISPPARAMS dp = { &varg, NULL, 1, 0 };
+        /* DISPID 0x7d0 = AddCode; get_arg0_u16 -> variant_to_u16 invokes sr_arg DISPID_VALUE which releases sc_disp */
+        hr = sc_disp->lpVtbl->Invoke(sc_disp, 0x7d0, &kIID_NULL, 0x0409, DISPATCH_METHOD, &dp, NULL, NULL, NULL);
+        CHECK(sr_arg.release_target == NULL && sr_arg.refs == 1,
+              "H15L-20 ScriptControl::Invoke SelfPin hr=%#lx refs=%ld", (unsigned long)hr, (long)sr_arg.refs);
+    }
 #endif
 
     /* 5c: DictionaryObj::put_Item SEH leak of key VarBox + SelfPin */

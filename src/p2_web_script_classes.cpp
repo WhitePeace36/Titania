@@ -28467,7 +28467,9 @@ public:
                 refs.hold(live, [](void *x) { delete static_cast<std::vector<ComBox<ScriptDispatchObj>> *>(x); });
                 pthread_mutex_lock(&rt_->mu);
                 for (ScriptDispatchObj *inst : rt_->vbs_live_instances) {
-                    if (inst && inst->try_addref()) live->push_back(adopt_com(inst));
+                    if (inst && inst->try_addref()) {
+                        if (auto b = adopt_com(inst)) live->push_back(std::move(b));
+                    }
                 }
                 pthread_mutex_unlock(&rt_->mu);
                 for (auto &b : *live) b->ptr->run_vbs_terminate();
@@ -29205,7 +29207,7 @@ public:
                 if (SUCCEEDED(hr) && dk == 1 /* DESCKIND_FUNCDESC */ && bp.lpfuncdesc && ti2 && probe_com_vtable(ti2, 22)) {
                     struct FdGuard { ITypeInfo *t; FUNCDESC *f; };
                     auto *fg = new (std::nothrow) FdGuard{ ti2, bp.lpfuncdesc };
-                    if (fg) refs.hold(fg, [](void *x) { auto *g = static_cast<FdGuard *>(x); { tt::AppCall app; g->t->ReleaseFuncDesc(g->f); } delete g; });
+                    if (fg) refs.hold(fg, [](void *x) { auto *g = static_cast<FdGuard *>(x); ITypeInfo *t = g->t; FUNCDESC *f = g->f; delete g; tt::AppCall app; t->ReleaseFuncDesc(f); });
                     BSTR fn_bstr = nullptr;
                     UINT got = 0;
                     std::u16string fn_nm = nm;
@@ -29240,7 +29242,7 @@ public:
                 if (SUCCEEDED(hr) && fd) {
                     struct FdGuard { ITypeInfo *t; FUNCDESC *f; };
                     auto *fg = new (std::nothrow) FdGuard{ ti, fd };
-                    if (fg) refs.hold(fg, [](void *x) { auto *g = static_cast<FdGuard *>(x); { tt::AppCall app; g->t->ReleaseFuncDesc(g->f); } delete g; });
+                    if (fg) refs.hold(fg, [](void *x) { auto *g = static_cast<FdGuard *>(x); ITypeInfo *t = g->t; FUNCDESC *f = g->f; delete g; tt::AppCall app; t->ReleaseFuncDesc(f); });
                     BSTR fn_bstr = nullptr;
                     UINT got = 0;
                     std::u16string fn_nm;
@@ -29302,8 +29304,7 @@ public:
     ScriptProcEnum(ScriptProcedureCollectionObj *col, ITypeInfo *ti, UINT count, UINT pos = 0)
         : col_(col), ti_(ti), count_(count), pos_(pos)
     {
-        if (col_) col_->AddRef();
-        if (ti_) guest_addref(ti_);
+        if (col_) col_->AddRef(); /* adopts caller's ti ref */
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -29346,7 +29347,7 @@ public:
             if (FAILED(ghr) || !fd) break;
             struct FdGuard { ITypeInfo *t; FUNCDESC *f; };
             auto *fg = new (std::nothrow) FdGuard{ ti_, fd };
-            if (fg) refs.hold(fg, [](void *x) { auto *g = static_cast<FdGuard *>(x); { tt::AppCall app; g->t->ReleaseFuncDesc(g->f); } delete g; });
+            if (fg) refs.hold(fg, [](void *x) { auto *g = static_cast<FdGuard *>(x); ITypeInfo *t = g->t; FUNCDESC *f = g->f; delete g; tt::AppCall app; t->ReleaseFuncDesc(f); });
             BSTR fn_bstr = nullptr;
             UINT got = 0;
             std::u16string fn_nm;
@@ -29362,7 +29363,7 @@ public:
             else { tt::AppCall app; ti_->ReleaseFuncDesc(fd); }
             auto *po = col_->get_or_create_proc(fn_nm, nargs, hret);
             if (!po) {
-                for (ULONG j = 0; j < fetched; ++j) tt_VariantClear(&rgVar[j]);
+                for (ULONG j = 0; j < fetched; ++j) tt_VariantInit(&rgVar[j]);
                 return E_OUTOFMEMORY;
             }
             refs.hold(po, release_com_safe);
@@ -29395,11 +29396,18 @@ public:
     {
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
         *ppEnum = nullptr;
+        SelfPinS<ScriptProcEnum> self_pin(this);
         pthread_mutex_lock(&mu_);
         UINT cur = pos_;
         pthread_mutex_unlock(&mu_);
+        tt::CallRefs refs;
+        if (ti_) {
+            guest_addref(ti_);
+            refs.hold(ti_, release_com_safe);
+        }
         auto *cl = new (std::nothrow) ScriptProcEnum(col_, ti_, count_, cur);
         if (!cl) return E_OUTOFMEMORY;
+        if (ti_) refs.give(ti_);
         *ppEnum = cl;
         return S_OK;
     }
@@ -29874,6 +29882,7 @@ public:
     {
         DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
         if (hr < 0) return hr;
+        SelfPinS<ScriptModuleObj> self_pin(this);
         switch (id) {
         case 0:     { BSTR b = nullptr; hr = get_Name(&b); return disp_set_bstr(res, b, hr); }
         case 0x3e8: { IDispatch *d = nullptr; hr = get_CodeObject(&d); return disp_set_disp(res, d, hr); }
@@ -29906,16 +29915,16 @@ public:
         }
         case 0x7d3: {
             BSTR b = nullptr; hr = disp_arg_bstr(p, 0, &b); if (hr < 0) return hr;
-            tt::UnwindUndo b_u(b, [](void *x) { tt_SysFreeString(static_cast<BSTR>(x)); });
-            SAFEARRAY *sa = nullptr;
+            tt::CallRefs refs;
+            refs.hold(b, [](void *x) { tt_SysFreeString(static_cast<BSTR>(x)); });
             auto sac = lookup_fn<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, void *)>("oleaut32", "SafeArrayCreate");
             auto sap = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, const LONG *, void *)>("oleaut32", "SafeArrayPutElement");
             auto sad = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy");
-            if (!sac || !sap || !sad) { b_u.end(); tt_SysFreeString(b); return E_FAIL; }
+            if (!sac || !sap || !sad) return E_FAIL;
             struct SAB_ { ULONG cElements; LONG lLbound; } sb = { (p && p->cArgs > 1) ? (p->cArgs - 1u) : 0u, 0 };
-            sa = sac(VT_VARIANT, 1, &sb);
-            if (!sa) { b_u.end(); tt_SysFreeString(b); return E_OUTOFMEMORY; }
-            tt::UnwindUndo sa_u(sa, [](void *x) {
+            SAFEARRAY *sa = sac(VT_VARIANT, 1, &sb);
+            if (!sa) return E_OUTOFMEMORY;
+            refs.hold(sa, [](void *x) {
                 if (auto fn = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy"))
                     fn(static_cast<SAFEARRAY *>(x));
             });
@@ -29923,13 +29932,14 @@ public:
                 LONG ix = (LONG)(i - 1u);
                 sap(sa, &ix, disp_arg_pos(p, i));
             }
-            VARIANT out; tt_VariantInit(&out);
-            hr = Run(b, &sa, &out);
-            sa_u.end();
-            sad(sa);
-            b_u.end();
-            tt_SysFreeString(b);
-            if (hr >= 0 && res) *res = out; else tt_VariantClear(&out);
+            auto *out = new (std::nothrow) VARIANT;
+            if (!out) return E_OUTOFMEMORY;
+            tt_VariantInit(out);
+            refs.hold(out, [](void *x) { auto *v = static_cast<VARIANT *>(x); { tt::AppCall app; tt_VariantClear(v); } delete v; });
+            hr = Run(b, &sa, out);
+            refs.undo(sa);
+            refs.undo(b);
+            if (hr >= 0 && res) { *res = *out; tt_VariantInit(out); }
             return hr;
         }
         default: return DISP_E_MEMBERNOTFOUND;
@@ -30281,8 +30291,8 @@ HRESULT WINAPI ScriptProcedureCollectionObj::get__NewEnum(IUnknown **pp)
             UINT cnt = ta->cFuncs;
             { tt::AppCall app; ti->ReleaseTypeAttr(ta); }
             auto *en = new (std::nothrow) ScriptProcEnum(this, ti, cnt);
-            refs.undo(ti);
             if (!en) return E_OUTOFMEMORY;
+            refs.give(ti);
             *pp = en;
             return S_OK;
         }
@@ -31874,6 +31884,7 @@ public:
         DISPPARAMS one;
         disp_snapshot(p, one);
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+        SelfPinS<ScriptControlObj> self_pin(this);
         bool is_put = (flags & DISPATCH_PROPERTYPUT_) != 0;
         auto get_arg0_u16 = [&](std::u16string &out) -> HRESULT {
             if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS)) || p->cArgs != 1 || !p->rgvarg || !tt_mem_readable(p->rgvarg, sizeof(VARIANT)))
@@ -31895,7 +31906,11 @@ public:
             if (is_put) {
                 std::u16string s; HRESULT hr = get_arg0_u16(s); if (hr < 0) return hr;
                 BSTR b = alloc_bstr(s); if (!b) return E_OUTOFMEMORY;
-                hr = put_Language(b); tt_SysFreeString(b); return hr;
+                tt::UnwindUndo b_u(b, [](void *x) { tt_SysFreeString(static_cast<BSTR>(x)); });
+                hr = put_Language(b);
+                b_u.end();
+                tt_SysFreeString(b);
+                return hr;
             }
             BSTR b = nullptr; HRESULT hr = get_Language(&b);
             if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = b; } else if (b) tt_SysFreeString(b);
@@ -31936,9 +31951,38 @@ public:
         case 0x3e8: { IDispatch *d = nullptr; HRESULT hr = get_CodeObject(&d); if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = d; } else if (d) d->Release(); return hr; }
         case 0x3e9: { IScriptProcedureCollection_ *pc = nullptr; HRESULT hr = get_Procedures(&pc); return disp_set_list(res, pc, hr, flags, p); }
         case 0x9c5: return Reset();
-        case 0x7d0: { std::u16string s; HRESULT hr = get_arg0_u16(s); if (hr < 0) return hr; BSTR b = alloc_bstr(s); if (!b) return E_OUTOFMEMORY; hr = AddCode(b); tt_SysFreeString(b); return hr; }
-        case 0x7d1: { std::u16string s; HRESULT hr = get_arg0_u16(s); if (hr < 0) return hr; BSTR b = alloc_bstr(s); if (!b) return E_OUTOFMEMORY; VARIANT tmp; tt_VariantInit(&tmp); hr = Eval(b, res ? res : &tmp); tt_SysFreeString(b); if (!res) tt_VariantClear(&tmp); return hr; }
-        case 0x7d2: { std::u16string s; HRESULT hr = get_arg0_u16(s); if (hr < 0) return hr; BSTR b = alloc_bstr(s); if (!b) return E_OUTOFMEMORY; hr = ExecuteStatement(b); tt_SysFreeString(b); return hr; }
+        case 0x7d0: {
+            std::u16string s; HRESULT hr = get_arg0_u16(s); if (hr < 0) return hr;
+            BSTR b = alloc_bstr(s); if (!b) return E_OUTOFMEMORY;
+            tt::UnwindUndo b_u(b, [](void *x) { tt_SysFreeString(static_cast<BSTR>(x)); });
+            hr = AddCode(b);
+            b_u.end();
+            tt_SysFreeString(b);
+            return hr;
+        }
+        case 0x7d1: {
+            std::u16string s; HRESULT hr = get_arg0_u16(s); if (hr < 0) return hr;
+            BSTR b = alloc_bstr(s); if (!b) return E_OUTOFMEMORY;
+            tt::CallRefs refs;
+            refs.hold(b, [](void *x) { tt_SysFreeString(static_cast<BSTR>(x)); });
+            VARIANT *dst = res;
+            if (!dst) {
+                dst = new (std::nothrow) VARIANT;
+                if (!dst) return E_OUTOFMEMORY;
+                tt_VariantInit(dst);
+                refs.hold(dst, [](void *x) { auto *v = static_cast<VARIANT *>(x); { tt::AppCall app; tt_VariantClear(v); } delete v; });
+            }
+            return Eval(b, dst);
+        }
+        case 0x7d2: {
+            std::u16string s; HRESULT hr = get_arg0_u16(s); if (hr < 0) return hr;
+            BSTR b = alloc_bstr(s); if (!b) return E_OUTOFMEMORY;
+            tt::UnwindUndo b_u(b, [](void *x) { tt_SysFreeString(static_cast<BSTR>(x)); });
+            hr = ExecuteStatement(b);
+            b_u.end();
+            tt_SysFreeString(b);
+            return hr;
+        }
         default: return DISP_E_MEMBERNOTFOUND;
         }
     }
@@ -34095,6 +34139,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             auto *loc = new (std::nothrow) LiveSAXLocatorObj(sys_id, is_v6, atts_box, is_v6 ? static_cast<IUnknown *>(this) : nullptr);
             if (!loc) return E_OUTOFMEMORY;
             SAXAttributesObj *atts_p = pin_box(refs, atts_box);
+            if (!atts_p) { loc->Release(); return E_OUTOFMEMORY; }
             struct LocUndoState {
                 SAXXMLReaderObj *r;
                 LiveSAXLocatorObj *loc;

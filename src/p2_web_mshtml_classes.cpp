@@ -6690,7 +6690,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         IInternetProtocolSink_m *sink = pin_sp(refs, sink_sp);
         IHttpNegotiate_m *neg = pin_sp(refs, neg_sp);
         IStream_m *pstm = pin_sp(refs, pstm_sp);
-        if (ab || !sink) return S_OK;
+        if (ab) return S_OK;
 
         if (state == HSTATE_SEND_STREAM) {
             if (pstm) {
@@ -6739,10 +6739,13 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                 pthread_cond_broadcast(&cv_);
                 pthread_mutex_unlock(&mu_);
             }
-            static const WCHAR kEmptyW[] = { 0 };
-            { tt::AppCall ac; sink->ReportProgress(BINDSTATUS_SENDINGREQUEST_m, kEmptyW); }
+            if (sink) {
+                static const WCHAR kEmptyW[] = { 0 };
+                { tt::AppCall ac; sink->ReportProgress(BINDSTATUS_SENDINGREQUEST_m, kEmptyW); }
+            }
             return S_OK;
         }
+        if (!sink) return S_OK;
 
         if (state == HSTATE_HEADERS) {
             if (neg) {
@@ -6804,7 +6807,9 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
 
         /* Query bind info (extract verb, options, POST payload) */
         DWORD bindf = 0, bopts = 0, verb_id = 0;
-        tt::TryBuf post_body;
+        auto *post_body = new (std::nothrow) tt::TryBuf();
+        if (!post_body) return E_OUTOFMEMORY;
+        refs.hold(post_body, [](void *x) { delete static_cast<tt::TryBuf *>(x); });
         std::shared_ptr<IStream_m> *post_stm_h = nullptr;
         IStream_m *post_stm_p = nullptr;
         bool valid_bi = (pOIBindInfo && probe_com_obj(pOIBindInfo, 5));
@@ -6818,9 +6823,10 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                 if (bi_copy) {
                     refs.hold(bi_copy, [](void *x) {
                         auto *b = static_cast<BINDINFO_m *>(x);
-                        if (auto rel = lookup_api<void (WINAPI *)(void *)>("urlmon", "ReleaseBindInfo"))
-                            rel(b);
+                        BINDINFO_m local = *b;
                         delete b;
+                        if (auto rel = lookup_api<void (WINAPI *)(void *)>("urlmon", "ReleaseBindInfo"))
+                            rel(&local);
                     });
                 }
                 bopts = bi.dwOptions;
@@ -6835,7 +6841,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                             if (want > 64u * 1024u * 1024u) want = 64u * 1024u * 1024u;
                             void *ptr = tt_global_lock(bi.stgmedData.hGlobal);
                             if (ptr && want > 0 && tt_mem_readable(ptr, want)) {
-                                if (!post_body.append(ptr, want)) body_oom = true;
+                                if (!post_body->append(ptr, want)) body_oom = true;
                             }
                             if (ptr) tt_global_unlock(bi.stgmedData.hGlobal);
                         }
@@ -7009,11 +7015,14 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         http_sink_ = std::move(sink_ref);
         http_neg_ = neg_h ? *neg_h : std::shared_ptr<IHttpNegotiate_m>{};
         post_stream_ = post_stm_h ? *post_stm_h : std::shared_ptr<IStream_m>{};
-        post_body_ = std::move(post_body);
+        post_body_ = std::move(*post_body);
         pthread_mutex_unlock(&mu_);
-        old_sink.reset();
-        old_neg.reset();
-        old_stm.reset();
+        {
+            tt::CallRefs drop_refs;
+            pin_sp(drop_refs, old_sink);
+            pin_sp(drop_refs, old_neg);
+            pin_sp(drop_refs, old_stm);
+        }
 
         if (sync_mode) {
             http_worker_main(true);
@@ -8001,9 +8010,7 @@ public:
                 next->push_back(make_com_ref(u, true));
             }
         }
-        UnkVec old;
         pthread_mutex_lock(&mu_);
-        old.swap(objects_);
         objects_.swap(*next);
         pthread_mutex_unlock(&mu_);
         return S_OK;
