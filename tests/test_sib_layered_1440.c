@@ -30,9 +30,11 @@ static int g_fails;
 
 typedef BOOL (WINAPI *compose_t)(HWND, int, int, DWORD *, DWORD *, int *);
 typedef int  (WINAPI *pace_t)(HWND, int, LONGLONG *, int, void *, const LONGLONG *);
+typedef int  (WINAPI *frames_t)(HWND, int, int, DWORD *, RECT *, int);
 typedef BOOL (WINAPI *ulwi_t)(HWND, const UPDATELAYEREDWINDOWINFO *);
 static compose_t p_compose;
 static pace_t p_pace;
+static frames_t p_frames;
 static ulwi_t p_ulwi;
 
 static void pump_for(DWORD ms)
@@ -280,10 +282,10 @@ static void test_sib_pres_2(BOOL wl)
     CHECK(h != NULL, "pres2 CreateWindowExW 0x0");
     ShowWindow(h, SW_SHOWNA);
     if (wl) {
-        CHECK(wait_configured(h), "pres2 wait_configured");
-        int sw = 0, sh = 0, aw = 0, ah = 0;
-        CHECK(wl_sizes(h, &sw, &sh, &aw, &ah) && sw == 1 && sh == 1 && aw == 1 && ah == 1,
-              "pres2 initial 0x0->1x1 sizes: surf=%dx%d app=%dx%d", sw, sh, aw, ah);
+        pump_for(30);
+        /* DXW-8: empty 0x0 window defers Wayland mapping until sized non-empty by ULW */
+        CHECK(p_frames && p_frames(h, 0, 0, NULL, NULL, -1) == 0,
+              "pres2 initial 0x0 must defer Wayland map");
     }
 
     HBITMAP bm1 = NULL, bm2 = NULL;
@@ -303,7 +305,7 @@ static void test_sib_pres_2(BOOL wl)
     CHECK(GetClientRect(h, &cr) && cr.right == 220 && cr.bottom == 140,
           "pres2 cr %ldx%ld", (long)cr.right, (long)cr.bottom);
     if (wl) {
-        pump_for(30);
+        CHECK(wait_configured(h), "pres2 wait_configured after ULW 0x0->220x140");
         int sw = 0, sh = 0, aw = 0, ah = 0;
         CHECK(wl_sizes(h, &sw, &sh, &aw, &ah) && sw == 220 && sh == 140 && aw == 220 && ah == 140,
               "pres2 0x0->220x140 wl sizes: surf=%dx%d app=%dx%d want 220x140", sw, sh, aw, ah);
@@ -554,6 +556,7 @@ int main(void)
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     p_compose = (compose_t)(void *)GetProcAddress(u32, "TitaniaWlTestCompose");
     p_pace    = (pace_t)(void *)GetProcAddress(u32, "TitaniaWlTestPace");
+    p_frames  = (frames_t)(void *)GetProcAddress(u32, "TitaniaWlTestFrames");
     p_ulwi    = (ulwi_t)(void *)GetProcAddress(u32, "UpdateLayeredWindowIndirect");
     CHECK((p_compose && p_pace) || !test_hooks_on(), "missing Wayland test hooks");
 

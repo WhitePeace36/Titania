@@ -226,9 +226,22 @@ void tt_wl_set_popup_parent(struct tt_wl_window *ww, struct tt_wl_window *parent
     }
     tt_wl_unlock();
 }
+static bool window_rect_empty(const tt_window *w)
+{
+    if (!w) return false;
+    RECT r = tt_rect_load((w->minimized && w->has_normal_rect) ? &w->normal_rect : &w->rect);
+    return r.right <= r.left || r.bottom <= r.top;
+}
+static bool should_defer_empty(const struct tt_wl_window *ww)
+{
+    if (!ww || !ww->win) return false;
+    if (ww->fullscreen || ww->maximized || ww->cfg_fullscreen || ww->cfg_maximized) return false;
+    return window_rect_empty(ww->win);
+}
 static void popup_map(struct tt_wl_window *ww)
 {
     if (!ww || !ww->win || !wl.compositor || !wl.wm_base || ww->popup || ww->xdg) return;
+    if (window_rect_empty(ww->win)) return;
     if (ww->grab && ngrab && grab_stack[ngrab - 1] != ww) ww->parent = grab_stack[ngrab - 1];   /* nested menus */
     if (!ww->parent || ww->parent == ww || !ww->parent->win || !ww->parent->shown || !ww->parent->configured) return;
     bool parent_layer = ww->parent->is_layer && ww->parent->layer_surf != NULL;
@@ -304,8 +317,13 @@ void tt_wl_popup_update(struct tt_wl_window *ww)
     RECT sr; tt_window_surface_rect(ww->win, &sr);
     int w = sr.right - sr.left, h = sr.bottom - sr.top;
     ww->app_w = w > 0 ? w : 1; ww->app_h = h > 0 ? h : 1;
+    bool empty = window_rect_empty(ww->win);
     bool sent = false;
-    if (ww->shown && ww->popup && ww->parent && ww->parent->win) {
+    if (ww->shown && empty) {
+        popup_unmap(ww);
+        ww->surf_w = ww->app_w; ww->surf_h = ww->app_h;
+        sent = true;
+    } else if (ww->shown && ww->popup && ww->parent && ww->parent->win) {
         if (xdg_popup_get_version(ww->popup) >= XDG_POPUP_REPOSITION_SINCE_VERSION) {
             int sw = ww->app_w, sh = ww->app_h;
             struct xdg_positioner *pos = popup_positioner(ww, &sw, &sh);
@@ -320,7 +338,7 @@ void tt_wl_popup_update(struct tt_wl_window *ww)
             popup_map(ww);
             sent = true;
         }   /* old compositors: remap non-grabbing popups; grabbing popups keep scaled surf_w/surf_h */
-    } else if (!ww->shown && ww->want_show) {
+    } else if (!ww->shown && ww->want_show && !empty) {
         ww->surf_w = ww->app_w; ww->surf_h = ww->app_h;
         popup_map(ww);
         sent = ww->shown;
@@ -705,13 +723,26 @@ static bool layer_update_locked(struct tt_wl_window *ww, int *lost_out, tt_windo
     return true;
 }
 
+static void show_apply_locked(struct tt_wl_window *ww, bool show, int *lost_out, tt_window **grab_win_out);
+
 bool tt_wl_layer_update(struct tt_wl_window *ww)
 {
     if (!ww || !wl.ok) return false;
     int lost = 0;
     tt_window *win = NULL;
+    tt_window *grab_win = NULL;
     bool sent = false;
     tt_wl_lock();
+    if (ww->is_layer && ww->shown && should_defer_empty(ww)) {
+        show_apply_locked(ww, false, &lost, &grab_win);
+        win = ww->win;
+        tt_wl_unlock();
+        flush();
+        if (grab_win) tt_user_on_grab_end(grab_win);
+        if (win && (lost & 1)) { tt_user_on_pointer_enter(win, false); tt_user_on_pointer_buttons_lost(); }
+        if (win && (lost & 2)) tt_user_on_focus(win, false);
+        return true;
+    }
     if (ww->is_layer && ww->layer_note && ww->shown && ww->win && !note_fits(ww)) {   /* it became a window that only a toplevel can be */
         ww->passive = false;
         tt_wl_unlock();
@@ -795,23 +826,10 @@ void state_roles_reset(struct tt_wl_window *ww);
 void state_on_configure(struct tt_wl_window *ww, bool pending_fs, bool pending_max, bool fs_done_now, bool max_done_now);
 void send_minimized_locked(struct tt_wl_window *ww);
 }
-void tt_wl_show(struct tt_wl_window *ww, bool show)
+/* under the lock: map/unmap a non-popup window without touching ww->want_show */
+static void show_apply_locked(struct tt_wl_window *ww, bool show, int *lost_out, tt_window **grab_win_out)
 {
-    if (!ww || !wl.ok) return;
     int lost = 0;
-    tt_window *grab_win = NULL;
-    tt_wl_lock();
-    if (!ww->win) { tt_wl_unlock(); return; }
-    ww->want_show = show;
-    if (show == ww->shown) { tt_wl_unlock(); return; }
-    TT_TRACE("wayland: %s window %p (%s)\n", show ? "show" : "hide", ww->win->hwnd, ww->is_popup ? "popup" : "toplevel");
-    if (ww->is_popup) {
-        if (show && !ww->shown) popup_map(ww);
-        else if (!show && ww->shown) popup_unmap(ww);
-        tt_wl_unlock();
-        flush();
-        return;
-    }
     if (show && !ww->shown) {
         struct wl_output *target_out = NULL;
         int mon_idx = -1, lx = 0, ly = 0, lw = 0, lh = 0;
@@ -869,7 +887,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
             lost |= 2;
         }
         if (wl.grab_ww == ww) {
-            grab_win = ww->win;
+            if (grab_win_out) *grab_win_out = ww->win;
             wl.grab_ww = NULL;
             wl.grab_left = false;
             wl.grab_resizing = false;
@@ -910,6 +928,27 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
             }
         }
     }
+    if (lost_out) *lost_out |= lost;
+}
+void tt_wl_show(struct tt_wl_window *ww, bool show)
+{
+    if (!ww || !wl.ok) return;
+    int lost = 0;
+    tt_window *grab_win = NULL;
+    tt_wl_lock();
+    if (!ww->win) { tt_wl_unlock(); return; }
+    ww->want_show = show;
+    bool want_map = show && !should_defer_empty(ww);
+    if (want_map == ww->shown) { tt_wl_unlock(); return; }
+    TT_TRACE("wayland: %s window %p (%s)\n", want_map ? "show" : "hide", ww->win->hwnd, ww->is_popup ? "popup" : "toplevel");
+    if (ww->is_popup) {
+        if (want_map && !ww->shown) popup_map(ww);
+        else if (!want_map && ww->shown) popup_unmap(ww);
+        tt_wl_unlock();
+        flush();
+        return;
+    }
+    show_apply_locked(ww, want_map, &lost, &grab_win);
     tt_window *w = ww->win;
     tt_wl_unlock();
     flush();
@@ -1062,7 +1101,7 @@ void tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable)
     bool sent = false;
     tt_wl_lock();
     if (!ww->win) { tt_wl_unlock(); return; }
-    if (wl.ok && ww->is_layer) {
+    if (wl.ok && ww->is_layer && !should_defer_empty(ww)) {
         ww->resizable = resizable;
         if (layer_update_locked(ww, &lost, &win, &sent)) {
             tt_wl_unlock();
@@ -1081,6 +1120,21 @@ void tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable)
         double s = dpi_scale_locked(ww);
         ww->surf_w = s > 1.0 ? std::max(1, (int)lround(w / s)) : w;
         ww->surf_h = s > 1.0 ? std::max(1, (int)lround(h / s)) : h;
+    }
+    if (wl.ok && !ww->is_popup) {
+        bool want_map = ww->want_show && !should_defer_empty(ww);
+        if (want_map != ww->shown) {
+            if (want_map) size_limits(ww);
+            tt_window *grab_win = NULL;
+            show_apply_locked(ww, want_map, &lost, &grab_win);
+            tt_window *w_cb = ww->win;
+            tt_wl_unlock();
+            flush();
+            if (grab_win) tt_user_on_grab_end(grab_win);
+            if (w_cb && (lost & 1)) { tt_user_on_pointer_enter(w_cb, false); tt_user_on_pointer_buttons_lost(); }
+            if (w_cb && (lost & 2)) tt_user_on_focus(w_cb, false);
+            return;
+        }
     }
     bool limits_changed = size_limits(ww);
     if (ww->configured && ww->shown && ww->surface) {

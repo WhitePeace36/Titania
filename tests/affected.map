@@ -16335,3 +16335,6 @@ src/uri_handler.cpp                      ^test_stk64k_p1_1440\b
 src/pipe.cpp                             ^test_stk64k_p1_1440\b
 src/mapi32.cpp                           ^test_stk64k_p1_1440\b
 src/rasapi32_pbk.cpp                     ^test_stk64k_p1_1440\b
+# DXW-8: defer/unmap empty-rect (0x0/0xH/Wx0) toplevel, layer_surface, and xdg_popup
+src/wayland_popup.cpp                ^test_dxsetup_line_1440\b
+tests/test_dxsetup_line_1440.c       ^test_dxsetup_line_1440\b
