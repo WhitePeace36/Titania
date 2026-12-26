@@ -876,16 +876,15 @@ struct SelfPin {
     SelfPin(const SelfPin &) = delete;
     SelfPin &operator=(const SelfPin &) = delete;
 };
-static void emit_path(const Path &path, const Mat *xf, bool lines_only, float tol, ID2D1SimplifiedGeometrySink *sink, bool widen_fill = false)
+static HRESULT emit_path(const Path &path, const Mat *xf, bool lines_only, float tol, ID2D1SimplifiedGeometrySink *sink, bool widen_fill = false)
 {
     Mat m = xf ? *xf : IDENTITY;
-    tt::AppCall ac;
-    sink->SetFillMode(widen_fill ? D2D1_FILL_MODE_WINDING : path.fill_mode);
+    { tt::AppCall ac; sink->SetFillMode(widen_fill ? D2D1_FILL_MODE_WINDING : path.fill_mode); }
     UINT32 cur_flags = 0;
     for (const Figure &f : path.figs) {
         if (f.pts.empty()) continue;
         Pt s = apply(m, f.pts[0]);
-        sink->BeginFigure({ s.x, s.y }, f.filled ? D2D1_FIGURE_BEGIN_FILLED : D2D1_FIGURE_BEGIN_HOLLOW);
+        { tt::AppCall ac; sink->BeginFigure({ s.x, s.y }, f.filled ? D2D1_FIGURE_BEGIN_FILLED : D2D1_FIGURE_BEGIN_HOLLOW); }
         size_t i = 1;
         Pt last = s;
         for (uint8_t sg : f.segs) {
@@ -895,42 +894,83 @@ static void emit_path(const Path &path, const Mat *xf, bool lines_only, float to
                 if (lines_only) {
                     std::vector<Pt> pts;
                     simplify_bezier(pts, last, a, b, c, tol > 0 ? tol : 0.25f);
-                    if (cur_flags != base_flags) { sink->SetSegmentFlags(base_flags); cur_flags = base_flags; }
-                    sink->AddLines((const D2D1_POINT_2F *)pts.data(), 1);
-                    if (pts.size() > 1) {
-                        UINT32 rf = base_flags | D2D1_PATH_SEGMENT_FORCE_ROUND_LINE_JOIN;
-                        if (cur_flags != rf) { sink->SetSegmentFlags(rf); cur_flags = rf; }
-                        sink->AddLines((const D2D1_POINT_2F *)pts.data() + 1, (UINT32)pts.size() - 1);
+                    if (!pts.empty()) {
+                        size_t cb = 0;
+                        if (!tt::checked_mul(pts.size(), sizeof(D2D1_POINT_2F), &cb)) return E_OUTOFMEMORY;
+                        auto *gpts = (D2D1_POINT_2F *)tt_heap_alloc(cb, false);
+                        if (!gpts) return E_OUTOFMEMORY;
+                        memcpy(gpts, pts.data(), cb);
+                        tt::UnwindUndo g_undo(gpts, tt_heap_free);
+                        {
+                            tt::AppCall ac;
+                            if (cur_flags != base_flags) { sink->SetSegmentFlags(base_flags); cur_flags = base_flags; }
+                            sink->AddLines(gpts, 1);
+                            if (pts.size() > 1) {
+                                UINT32 rf = base_flags | D2D1_PATH_SEGMENT_FORCE_ROUND_LINE_JOIN;
+                                if (cur_flags != rf) { sink->SetSegmentFlags(rf); cur_flags = rf; }
+                                sink->AddLines(gpts + 1, (UINT32)pts.size() - 1);
+                            }
+                        }
+                        g_undo.end();
+                        tt_heap_free(gpts);
                     }
                 } else {
-                    if (cur_flags != base_flags) { sink->SetSegmentFlags(base_flags); cur_flags = base_flags; }
                     D2D1_BEZIER_SEGMENT bz = { { a.x, a.y }, { b.x, b.y }, { c.x, c.y } };
+                    tt::AppCall ac;
+                    if (cur_flags != base_flags) { sink->SetSegmentFlags(base_flags); cur_flags = base_flags; }
                     sink->AddBeziers(&bz, 1);
                 }
                 last = c;
                 i += 3;
             } else {
-                if (cur_flags != base_flags) { sink->SetSegmentFlags(base_flags); cur_flags = base_flags; }
                 last = apply(m, f.pts[i]);
                 D2D1_POINT_2F q = { last.x, last.y };
-                sink->AddLines(&q, 1);
+                {
+                    tt::AppCall ac;
+                    if (cur_flags != base_flags) { sink->SetSegmentFlags(base_flags); cur_flags = base_flags; }
+                    sink->AddLines(&q, 1);
+                }
                 i++;
             }
         }
-        sink->EndFigure(f.closed ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
+        { tt::AppCall ac; sink->EndFigure(f.closed ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN); }
     }
+    return S_OK;
 }
 }
 /* the result of combine(); the caller closes the sink */
 void emit_loops(const std::vector<Poly> &loops, ID2D1SimplifiedGeometrySink *sink)
 {
-    tt::AppCall ac;
-    sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+    size_t max_pts = 0;
+    for (const Poly &p : loops) if (p.p.size() > 1) max_pts = std::max(max_pts, p.p.size() - 1);
+    size_t cb = 0;
+    D2D1_POINT_2F *gpts = (max_pts && tt::checked_mul(max_pts, sizeof(D2D1_POINT_2F), &cb))
+        ? (D2D1_POINT_2F *)tt_heap_alloc(cb, false) : nullptr;
+    tt::UnwindUndo g_undo(gpts, [](void *x) { if (x) tt_heap_free(x); });
+    { tt::AppCall ac; sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE); }
     for (const Poly &p : loops) {
-        sink->BeginFigure({ p.p[0].x, p.p[0].y }, D2D1_FIGURE_BEGIN_FILLED);
-        sink->AddLines((const D2D1_POINT_2F *)p.p.data() + 1, (UINT32)p.p.size() - 1);
-        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        if (p.p.empty()) continue;
+        { tt::AppCall ac; sink->BeginFigure({ p.p[0].x, p.p[0].y }, D2D1_FIGURE_BEGIN_FILLED); }
+        size_t cnt = p.p.size() - 1;
+        if (cnt) {
+            if (gpts) {
+                memcpy(gpts, p.p.data() + 1, cnt * sizeof(D2D1_POINT_2F));
+                tt::AppCall ac;
+                sink->AddLines(gpts, (UINT32)cnt);
+            } else {
+                D2D1_POINT_2F sbuf[64];
+                for (size_t off = 0; off < cnt; off += 64) {
+                    size_t k = std::min<size_t>(64, cnt - off);
+                    memcpy(sbuf, p.p.data() + 1 + off, k * sizeof(D2D1_POINT_2F));
+                    tt::AppCall ac;
+                    sink->AddLines(sbuf, (UINT32)k);
+                }
+            }
+        }
+        { tt::AppCall ac; sink->EndFigure(D2D1_FIGURE_END_CLOSED); }
     }
+    g_undo.end();
+    if (gpts) tt_heap_free(gpts);
 }
 namespace {
 
@@ -1064,8 +1104,7 @@ template <class D, class I> struct Geom : Com<D, I> {
         Mat m;
         if (!sink || option > 1 || !read_xf(xf, &m) || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<ID2D1Geometry *>(this));
-        emit_path(core.path, &m, option == D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES, tol, sink);
-        return S_OK;
+        return emit_path(core.path, &m, option == D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES, tol, sink);
     }
     HRESULT WINAPI Tessellate(const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1TessellationSink *sink) override
     {
@@ -1079,7 +1118,17 @@ template <class D, class I> struct Geom : Com<D, I> {
         area(core, &m, tol, a);
         HRESULT hr = tessellate(a, t);
         if (FAILED(hr)) return hr;
-        if (!t.empty()) { tt::AppCall ac; sink->AddTriangles(t.data(), (UINT32)t.size()); }
+        if (!t.empty()) {
+            size_t cb = 0;
+            if (!tt::checked_mul(t.size(), sizeof(D2D1_TRIANGLE), &cb)) return E_OUTOFMEMORY;
+            auto *gt = (D2D1_TRIANGLE *)tt_heap_alloc(cb, false);
+            if (!gt) return E_OUTOFMEMORY;
+            memcpy(gt, t.data(), cb);
+            tt::UnwindUndo g_undo(gt, tt_heap_free);
+            { tt::AppCall ac; sink->AddTriangles(gt, (UINT32)t.size()); }
+            g_undo.end();
+            tt_heap_free(gt);
+        }
         return S_OK;
     }
     /* nothing is written to the sink when the operation fails */
@@ -1193,14 +1242,25 @@ template <class D, class I> struct Geom : Com<D, I> {
         std::vector<Poly> polys;
         HRESULT hr = widened(width, style, xf, tol, polys);
         if (FAILED(hr)) return hr;
-        tt::AppCall ac;
-        sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+        size_t max_pts = 0;
+        for (const Poly &p : polys) if (p.p.size() >= 3) max_pts = std::max(max_pts, p.p.size() - 1);
+        size_t cb = 0;
+        if (max_pts && !tt::checked_mul(max_pts, sizeof(D2D1_POINT_2F), &cb)) return E_OUTOFMEMORY;
+        auto *gpts = max_pts ? (D2D1_POINT_2F *)tt_heap_alloc(cb, false) : nullptr;
+        if (max_pts && !gpts) return E_OUTOFMEMORY;
+        tt::UnwindUndo g_undo(gpts, [](void *x) { if (x) tt_heap_free(x); });
+        { tt::AppCall ac; sink->SetFillMode(D2D1_FILL_MODE_WINDING); }
         for (const Poly &p : polys) {
             if (p.p.size() < 3) continue;
+            size_t cnt = p.p.size() - 1;
+            memcpy(gpts, p.p.data() + 1, cnt * sizeof(D2D1_POINT_2F));
+            tt::AppCall ac;
             sink->BeginFigure({ p.p[0].x, p.p[0].y }, D2D1_FIGURE_BEGIN_FILLED);
-            sink->AddLines((const D2D1_POINT_2F *)p.p.data() + 1, (UINT32)p.p.size() - 1);
+            sink->AddLines(gpts, (UINT32)cnt);
             sink->EndFigure(D2D1_FIGURE_END_CLOSED);
         }
+        g_undo.end();
+        if (gpts) tt_heap_free(gpts);
         return S_OK;
     }
 };

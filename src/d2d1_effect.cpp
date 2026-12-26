@@ -2613,23 +2613,31 @@ HRESULT custom_effect_bounds(const EffectHost &h, tt::IUnknown *o, D2D1_RECT_F *
         UINT32 n = 0;
         { tt::AppCall ac; n = tr->GetInputCount(); }
         if (n > 65536u) return E_INVALIDARG;
-        std::vector<D2D1_RECT_L_> in_rects(n, D2D1_RECT_L_{ 0, 0, 0, 0 });
-        std::vector<D2D1_RECT_L_> in_opaque(n, D2D1_RECT_L_{ 0, 0, 0, 0 });
+        auto *in_rects = n ? (D2D1_RECT_L_ *)tt_heap_alloc((size_t)n * sizeof(D2D1_RECT_L_), true) : nullptr;
+        if (n && !in_rects) return E_OUTOFMEMORY;
+        tt::UnwindUndo r_undo(in_rects, [](void *x) { if (x) tt_heap_free(x); });
+        auto *in_opaque = n ? (D2D1_RECT_L_ *)tt_heap_alloc((size_t)n * sizeof(D2D1_RECT_L_), true) : nullptr;
+        if (n && !in_opaque) { r_undo.end(); tt_heap_free(in_rects); return E_OUTOFMEMORY; }
+        tt::UnwindUndo o_undo(in_opaque, [](void *x) { if (x) tt_heap_free(x); });
         if (n) {
             std::vector<std::shared_ptr<CustomEffect::ImgRef>> inputs;
             { FLock l(ce->dev->factory); inputs = ce->inputs; }
             for (UINT32 i = 0; i < n && i < inputs.size(); i++) {
                 ID2D1Image *in_img = inputs[i] ? inputs[i]->img : nullptr;
                 HRESULT hr = custom_input_rectl(h, in_img, &in_rects[i]);
-                if (FAILED(hr)) return hr;
+                if (FAILED(hr)) { o_undo.end(); tt_heap_free(in_opaque); r_undo.end(); tt_heap_free(in_rects); return hr; }
             }
         }
         D2D1_RECT_L_ out_r{}, out_op{};
         HRESULT hr;
         {
             tt::AppCall ac;
-            hr = tr->MapInputRectsToOutputRect(n ? in_rects.data() : nullptr, n ? in_opaque.data() : nullptr, n, &out_r, &out_op);
+            hr = tr->MapInputRectsToOutputRect(in_rects, in_opaque, n, &out_r, &out_op);
         }
+        o_undo.end();
+        if (in_opaque) tt_heap_free(in_opaque);
+        r_undo.end();
+        if (in_rects) tt_heap_free(in_rects);
         tr_pin.reset();
         if (FAILED(hr)) return hr;
         *out = { (float)out_r.left / (float)h.sx(), (float)out_r.top / (float)h.sy(), (float)out_r.right / (float)h.sx(), (float)out_r.bottom / (float)h.sy() };
@@ -2700,11 +2708,15 @@ HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnk
         UINT32 n = 0;
         { tt::AppCall ac; n = tr->GetInputCount(); }
         if (n > 65536u) return E_INVALIDARG;
-        std::vector<D2D1_RECT_L_> req(n);
+        auto *req = n ? (D2D1_RECT_L_ *)tt_heap_alloc((size_t)n * sizeof(D2D1_RECT_L_), true) : nullptr;
+        if (n && !req) return E_OUTOFMEMORY;
+        tt::UnwindUndo g_undo(req, [](void *x) { if (x) tt_heap_free(x); });
         {
             tt::AppCall ac;
-            hr = tr->MapOutputRectToInputRects(&out_r, n ? req.data() : nullptr, n);
+            hr = tr->MapOutputRectToInputRects(&out_r, req, n);
         }
+        g_undo.end();
+        if (req) tt_heap_free(req);
         tr_pin.reset();
         if (FAILED(hr)) return hr;
     }
@@ -2902,19 +2914,24 @@ HRESULT custom_effect_required(const EffectHost &h, tt::IUnknown *o, const D2D1_
         { tt::AppCall ac; cnt = tr->GetInputCount(); }
         if (cnt > 65536u) return E_INVALIDARG;
         D2D1_RECT_L_ reg = rectf_to_rectl(region);
-        std::vector<D2D1_RECT_L_> req(cnt, reg);
+        auto *req = cnt ? (D2D1_RECT_L_ *)tt_heap_alloc((size_t)cnt * sizeof(D2D1_RECT_L_), false) : nullptr;
+        if (cnt && !req) return E_OUTOFMEMORY;
+        tt::UnwindUndo g_undo(req, [](void *x) { if (x) tt_heap_free(x); });
+        for (UINT32 i = 0; i < cnt; i++) req[i] = reg;
         HRESULT hr;
         {
             tt::AppCall ac;
-            hr = tr->MapOutputRectToInputRects(&reg, cnt ? req.data() : nullptr, cnt);
+            hr = tr->MapOutputRectToInputRects(&reg, req, cnt);
         }
         tr_pin.reset();
-        if (FAILED(hr)) return hr;
+        if (FAILED(hr)) { g_undo.end(); if (req) tt_heap_free(req); return hr; }
         for (UINT32 i = 0; i < n; i++) {
             UINT32 idx = in[i].index;
             if (idx < cnt) out[i] = { (float)req[idx].left, (float)req[idx].top, (float)req[idx].right, (float)req[idx].bottom };
             else out[i] = region;
         }
+        g_undo.end();
+        if (req) tt_heap_free(req);
         return S_OK;
     }
     for (UINT32 i = 0; i < n; i++) out[i] = region;

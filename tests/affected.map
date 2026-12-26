@@ -15696,3 +15696,11 @@ src/setupapi_inf.cpp                 ^test_h16_rodsec_1440\b
 src/advpack.cpp                      ^test_h16_rodsec_1440\b
 src/powrprof.cpp                     ^test_h16_rodsec_1440\b
 src/nsi.cpp                          ^test_h16_rodsec_1440\b
+# test_h16_rodgfx_1440: Hunt-16 SIB-H16CB2-18/21 H16S-HOST-RODATA-TO-GUEST (6 files)
+tests/test_h16_rodgfx_1440.c         ^test_h16_rodgfx_1440\b
+src/dwrite_tables.cpp                ^test_h16_rodgfx_1440\b
+src/dwrite_text.cpp                  ^test_h16_rodgfx_1440\b
+src/d2d1_effect.cpp                  ^test_h16_rodgfx_1440\b
+src/d2d1_geom.cpp                    ^test_h16_rodgfx_1440\b
+src/wic.cpp                          ^test_h16_rodgfx_1440\b
+src/devenum.cpp                      ^test_h16_rodgfx_1440\b

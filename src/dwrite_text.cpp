@@ -431,23 +431,39 @@ HRESULT simple_shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out)
     }
     out.glyphs.resize(cps.size());
     if (!cps.empty()) {
-        tt::CallOut app;
-        if (HRESULT hr = face->GetGlyphIndices(cps.data(), (UINT32)cps.size(), out.glyphs.data())) return hr;
-    }
-    if (a.sideways && !cps.empty()) {   /* the font's vertical forms (vert/vrt2), when it is an IDWriteFontFace1 */
-        void *p = NULL; HRESULT qhr;
-        { tt::CallOut app; qhr = face->QueryInterface(IID_IDWriteFontFace1, &p); }
-        if (qhr == S_OK && p) {
-            tt::UnwindUndo p_undo(p, [](void *q) {
-                if (tt_probe_com_iface(q, 3, true)) { tt::CallOut app; static_cast<tt::IUnknown *>(q)->Release(); }
-            });
-            if (tt_probe_com_iface(p, 30, true)) {
-                auto *f1 = static_cast<IDWriteFontFace1 *>(p);
-                { tt::CallOut app; f1->GetVerticalGlyphVariants((UINT32)out.glyphs.size(), out.glyphs.data(), out.glyphs.data()); }
+        size_t cnt = cps.size(), cbytes = 0, gbytes = 0;
+        if (!tt::checked_mul(cnt, sizeof(UINT32), &cbytes) ||
+            !tt::checked_mul(cnt, sizeof(UINT16), &gbytes)) return E_OUTOFMEMORY;
+        auto *g_cps = (UINT32 *)tt_heap_alloc(cbytes, false);
+        if (!g_cps) return E_OUTOFMEMORY;
+        tt::UnwindUndo cps_undo(g_cps, tt_heap_free);
+        auto *g_glyphs = (UINT16 *)tt_heap_alloc(gbytes, true);
+        if (!g_glyphs) { cps_undo.end(); tt_heap_free(g_cps); return E_OUTOFMEMORY; }
+        tt::UnwindUndo g_undo(g_glyphs, tt_heap_free);
+        memcpy(g_cps, cps.data(), cbytes);
+        HRESULT hr;
+        { tt::CallOut app; hr = face->GetGlyphIndices(g_cps, (UINT32)cnt, g_glyphs); }
+        cps_undo.end();
+        tt_heap_free(g_cps);
+        if (hr) { g_undo.end(); tt_heap_free(g_glyphs); return hr; }
+        if (a.sideways) {   /* the font's vertical forms (vert/vrt2), when it is an IDWriteFontFace1 */
+            void *p = NULL; HRESULT qhr;
+            { tt::CallOut app; qhr = face->QueryInterface(IID_IDWriteFontFace1, &p); }
+            if (qhr == S_OK && p) {
+                tt::UnwindUndo p_undo(p, [](void *q) {
+                    if (tt_probe_com_iface(q, 3, true)) { tt::CallOut app; static_cast<tt::IUnknown *>(q)->Release(); }
+                });
+                if (tt_probe_com_iface(p, 30, true)) {
+                    auto *f1 = static_cast<IDWriteFontFace1 *>(p);
+                    { tt::CallOut app; f1->GetVerticalGlyphVariants((UINT32)cnt, g_glyphs, g_glyphs); }
+                }
+                p_undo.end();
+                if (tt_probe_com_iface(p, 3, true)) { tt::CallOut app; static_cast<tt::IUnknown *>(p)->Release(); }
             }
-            p_undo.end();
-            if (tt_probe_com_iface(p, 3, true)) { tt::CallOut app; static_cast<tt::IUnknown *>(p)->Release(); }
         }
+        memcpy(out.glyphs.data(), g_glyphs, gbytes);
+        g_undo.end();
+        tt_heap_free(g_glyphs);
     }
     /* grapheme clusters */
     std::vector<UINT32> cluster_of(a.len, 0);
@@ -796,47 +812,52 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         const char16_t *t = (const char16_t *)tb.data();
         UINT32 n = (UINT32)(tb.size() / sizeof(char16_t));
         if (!n) return S_OK;
-        tt::guest_array<DWRITE_LINE_BREAKPOINT_, 256> bp(n);
-        if (!bp.p) return E_OUTOFMEMORY;
+        size_t bp_bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(DWRITE_LINE_BREAKPOINT_), &bp_bytes)) return E_OUTOFMEMORY;
+        auto *bp = (DWRITE_LINE_BREAKPOINT_ *)tt_heap_alloc(bp_bytes, true);
+        if (!bp) return E_OUTOFMEMORY;
+        tt::UnwindUndo bp_undo(bp, tt_heap_free);
         for (UINT32 i = 0; i < n; i++) {
             UChar32 c = t[i];
             if (U16_IS_LEAD(t[i]) && i + 1 < n && U16_IS_TRAIL(t[i + 1])) c = U16_GET_SUPPLEMENTARY(t[i], t[i + 1]);
             else if (U16_IS_TRAIL(t[i]) && i && U16_IS_LEAD(t[i - 1])) c = U16_GET_SUPPLEMENTARY(t[i - 1], t[i]);
-            bp.p[i] = {};
-            bp.p[i].breakConditionBefore = DWRITE_BREAK_MAY_NOT;   /* the first character too, as on Windows */
-            bp.p[i].breakConditionAfter = DWRITE_BREAK_MAY_NOT;
-            bp.p[i].isWhitespace = u_hasBinaryProperty(c, UCHAR_WHITE_SPACE);   /* no-break spaces too (Win11) */
-            bp.p[i].isSoftHyphen = c == 0xAD;
+            bp[i] = {};
+            bp[i].breakConditionBefore = DWRITE_BREAK_MAY_NOT;   /* the first character too, as on Windows */
+            bp[i].breakConditionAfter = DWRITE_BREAK_MAY_NOT;
+            bp[i].isWhitespace = u_hasBinaryProperty(c, UCHAR_WHITE_SPACE);   /* no-break spaces too (Win11) */
+            bp[i].isSoftHyphen = c == 0xAD;
         }
         std::string loc = icu_locale(locale_at(src, pos));
         UErrorCode err = U_ZERO_ERROR;
         UBreakIterator *bi = ubrk_open(UBRK_LINE, loc.c_str(), (const UChar *)t, (int32_t)n, &err);
-        if (U_FAILURE(err)) return E_FAIL;
+        if (U_FAILURE(err)) { bp_undo.end(); tt_heap_free(bp); return E_FAIL; }
         for (int32_t b = ubrk_next(bi); b != UBRK_DONE; b = ubrk_next(bi)) {
             int cond = ubrk_getRuleStatus(bi) >= UBRK_LINE_HARD ? DWRITE_BREAK_MUST : DWRITE_BREAK_CAN;
-            bp.p[b - 1].breakConditionAfter = cond;
-            if ((UINT32)b < n) bp.p[b].breakConditionBefore = cond;
+            bp[b - 1].breakConditionAfter = cond;
+            if ((UINT32)b < n) bp[b].breakConditionBefore = cond;
         }
         ubrk_close(bi);
         /* Win11 DirectWrite uses pre-Unicode-13 LB30: (AL | HL | NU) x OP including East Asian OP (e.g. U+300C). */
         for (UINT32 i = 0; i + 1 < n; i++) {
-            if (bp.p[i].breakConditionAfter != DWRITE_BREAK_CAN) continue;
+            if (bp[i].breakConditionAfter != DWRITE_BREAK_CAN) continue;
             int lb0 = u_getIntPropertyValue((UChar32)t[i], UCHAR_LINE_BREAK);
             int lb1 = u_getIntPropertyValue((UChar32)t[i + 1], UCHAR_LINE_BREAK);
             if ((lb0 == U_LB_ALPHABETIC || lb0 == U_LB_HEBREW_LETTER || lb0 == U_LB_NUMERIC) && lb1 == U_LB_OPEN_PUNCTUATION) {
-                bp.p[i].breakConditionAfter = DWRITE_BREAK_MAY_NOT;
-                bp.p[i + 1].breakConditionBefore = DWRITE_BREAK_MAY_NOT;
+                bp[i].breakConditionAfter = DWRITE_BREAK_MAY_NOT;
+                bp[i + 1].breakConditionBefore = DWRITE_BREAK_MAY_NOT;
             }
         }
         /* Windows: an edge of the range with more text beyond it has no condition of its own */
-        if (pos) bp.p[0].breakConditionBefore = DWRITE_BREAK_NEUTRAL;
+        if (pos) bp[0].breakConditionBefore = DWRITE_BREAK_NEUTRAL;
         const WCHAR *more = NULL; UINT32 more_n = 0;
         if (n == len && pos + n > pos) {
             HRESULT mhr;
             { tt::CallOut app; mhr = src->GetTextAtPosition(pos + n, &more, &more_n); }
-            if (!FAILED(mhr) && more && more_n) bp.p[n - 1].breakConditionAfter = DWRITE_BREAK_NEUTRAL;
+            if (!FAILED(mhr) && more && more_n) bp[n - 1].breakConditionAfter = DWRITE_BREAK_NEUTRAL;
         }
-        { tt::CallOut app; hr = sink->SetLineBreakpoints(pos, n, bp.p); }
+        { tt::CallOut app; hr = sink->SetLineBreakpoints(pos, n, bp); }
+        bp_undo.end();
+        tt_heap_free(bp);
         return hr;
     }
 

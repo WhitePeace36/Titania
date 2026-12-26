@@ -527,16 +527,17 @@ HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out, bool exac
     constexpr size_t kMaxStream = sizeof(size_t) > 4 ? (512u << 20) : (256u << 20);
     uint64_t size = 0;
     if (!stream_length(s, &size)) size = 0;
-    wic_buf tmp;
-    if (!tmp.alloc(65536)) return E_OUTOFMEMORY;
-    tt::UnwindUndo tmp_undo(tmp.p, free);
+    constexpr size_t kChunk = 65536;
+    BYTE *tmp = (BYTE *)tt_heap_alloc(kChunk, true);
+    if (!tmp) return E_OUTOFMEMORY;
+    tt::UnwindUndo tmp_undo(tmp, tt_heap_free);
     auto *raw_buf = new (std::nothrow) tt::TryBuf();
-    if (!raw_buf) { tmp_undo.end(); return E_OUTOFMEMORY; }
+    if (!raw_buf) { tmp_undo.end(); tt_heap_free(tmp); return E_OUTOFMEMORY; }
     tt::UnwindUndo buf_undo(raw_buf, [](void *p) { delete (tt::TryBuf *)p; });
     bool lazy = false;
     HRESULT ret = S_OK;
     for (;;) {
-        ULONG got = 0, ask = (ULONG)tmp.n;
+        ULONG got = 0, ask = (ULONG)kChunk;
         if (size) {
             uint64_t left = size > raw_buf->size() ? size - raw_buf->size() : 0;
             if (!left && (exact_size || !stream_data_incomplete((const BYTE *)raw_buf->data(), raw_buf->size()))) break;
@@ -544,12 +545,12 @@ HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out, bool exac
             if (left < ask) ask = (ULONG)left;
         }
         HRESULT hr;
-        { tt::AppCall app; hr = s->Read(tmp.p, ask, &got); }
+        { tt::AppCall app; hr = s->Read(tmp, ask, &got); }
         if (got > ask) got = ask;   /* a stream that reports more than it was asked for */
         if (FAILED(hr) && lazy) break;   /* past the claimed size: an error is the end */
         if (FAILED(hr)) { ret = hr; break; }
         if (!got) break;
-        if (got > kMaxStream - raw_buf->size() || !raw_buf->append(tmp.p, got)) { ret = E_OUTOFMEMORY; break; }
+        if (got > kMaxStream - raw_buf->size() || !raw_buf->append(tmp, got)) { ret = E_OUTOFMEMORY; break; }
         if (hr == S_FALSE) break;
     }
     if (SUCCEEDED(ret)) {
@@ -565,23 +566,33 @@ HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out, bool exac
     buf_undo.end();
     delete raw_buf;
     tmp_undo.end();
+    tt_heap_free(tmp);
     return ret;
 }
 
 HRESULT wic_stream_write(IStream_ *s, const void *p, size_t n)
 {
     if (!tt_probe_com_iface(s, 5, true)) return E_INVALIDARG;
+    if (!n) return S_OK;
+    size_t cap = std::min<size_t>(n, 65536);
+    BYTE *gbuf = (BYTE *)tt_heap_alloc(cap, false);
+    if (!gbuf) return E_OUTOFMEMORY;
+    tt::UnwindUndo gb_undo(gbuf, tt_heap_free);
     const BYTE *b = (const BYTE *)p;
+    HRESULT ret = S_OK;
     while (n) {
-        ULONG chunk = (ULONG)std::min<size_t>(n, 1u << 30), done = 0;
+        ULONG chunk = (ULONG)std::min<size_t>(n, cap), done = 0;
+        memcpy(gbuf, b, chunk);
         HRESULT hr;
-        { tt::AppCall app; hr = s->Write(b, chunk, &done); }
-        if (FAILED(hr)) return hr;
-        if (!done) return WINCODEC_ERR_STREAMWRITE;
+        { tt::AppCall app; hr = s->Write(gbuf, chunk, &done); }
+        if (FAILED(hr)) { ret = hr; break; }
+        if (!done) { ret = WINCODEC_ERR_STREAMWRITE; break; }
         if (done > chunk) done = chunk;
         b += done; n -= done;
     }
-    return S_OK;
+    gb_undo.end();
+    tt_heap_free(gbuf);
+    return ret;
 }
 
 /* ===================================================================== palette */
@@ -787,8 +798,19 @@ HRESULT wic_create_palette(IWICPalette_ **out)
 HRESULT wic_palette_set(IWICPalette_ *p, const WICColor *c, UINT n, DWORD type)
 {
     if (!tt_probe_com_iface(p, 5, true)) return E_INVALIDARG;
+    WICColor *gc = nullptr;
+    if (n && c) {
+        size_t cb = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(WICColor), &cb)) return E_OUTOFMEMORY;
+        gc = (WICColor *)tt_heap_alloc(cb, false);
+        if (!gc) return E_OUTOFMEMORY;
+        memcpy(gc, c, cb);
+    }
+    tt::UnwindUndo gc_undo(gc, [](void *x) { if (x) tt_heap_free(x); });
     HRESULT hr;
-    { tt::AppCall app; hr = p->InitializeCustom(c, n); }
+    { tt::AppCall app; hr = p->InitializeCustom(gc ? gc : c, n); }
+    gc_undo.end();
+    if (gc) tt_heap_free(gc);
     if (SUCCEEDED(hr) && type != WICBitmapPaletteTypeCustom) {
         bool ok; std::vector<WICColor> pre = wic_predefined_palette(type, false, &ok);
         if (ok && pre.size() == n && !memcmp(pre.data(), c, n * 4)) { tt::AppCall app; p->InitializePredefined(type, FALSE); }
@@ -801,15 +823,22 @@ std::vector<WICColor> wic_palette_get(IWICPalette_ *p, DWORD *type)
     if (type) *type = WICBitmapPaletteTypeCustom;
     if (!tt_probe_com_iface(p, 10, true)) return c;
     UINT n = 0;
-    if (type) { tt::AppCall app; p->GetType(type); }
+    if (type) {
+        DWORD t_out = WICBitmapPaletteTypeCustom;
+        { tt::AppCall app; p->GetType(&t_out); }
+        *type = t_out;
+    }
     HRESULT hr;
     { tt::AppCall app; hr = p->GetColorCount(&n); }
     if (hr != S_OK || !n || n > 65536) return c;
-    c.resize(n);
+    auto *gc = (WICColor *)tt_heap_alloc((size_t)n * sizeof(WICColor), true);
+    if (!gc) return c;
+    tt::UnwindUndo gc_undo(gc, tt_heap_free);
     UINT got = 0;
-    { tt::AppCall app; hr = p->GetColors(n, c.data(), &got); }
-    if (hr != S_OK) c.clear();
-    else c.resize(std::min(got, n));
+    { tt::AppCall app; hr = p->GetColors(n, gc, &got); }
+    if (hr == S_OK) c.assign(gc, gc + std::min(got, n));
+    gc_undo.end();
+    tt_heap_free(gc);
     return c;
 }
 
@@ -850,9 +879,13 @@ HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, wic_buf &out
         stride = sstride;
         if (!out.alloc(ssize)) return E_OUTOFMEMORY;
         if (w && h) {
-            tt::UnwindUndo out_undo(out.p, free);
-            { tt::AppCall app; hr = src->CopyPixels(&r, stride, (UINT)out.n, out.p); }
-            out_undo.end();
+            BYTE *gbuf = (BYTE *)tt_heap_alloc(ssize ? ssize : 1, true);
+            if (!gbuf) return E_OUTOFMEMORY;
+            tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free);
+            { tt::AppCall app; hr = src->CopyPixels(&r, stride, (UINT)ssize, gbuf); }
+            if (SUCCEEDED(hr) && ssize) memcpy(out.p, gbuf, ssize);
+            gbuf_undo.end();
+            tt_heap_free(gbuf);
             if (FAILED(hr)) return hr;
         }
         if (pal) *pal = spal;
@@ -861,17 +894,18 @@ HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, wic_buf &out
     if (!wic_can_convert(spf, want)) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
     uint64_t dstride64 = 0;
     if (!tt_dib_stride(w, want->bpp, &dstride64) || !wic_alloc_size(dstride64, h, 1, &dsize) || dsize > 0x7fffffff) return E_OUTOFMEMORY;   /* the converted copy too */
-    wic_buf tmp;
-    if (!tmp.alloc(ssize)) return E_OUTOFMEMORY;
+    BYTE *tmp = (BYTE *)tt_heap_alloc(ssize ? ssize : 1, true);
+    if (!tmp) return E_OUTOFMEMORY;
+    tt::UnwindUndo tmp_undo(tmp, tt_heap_free);
     if (w && h) {
-        tt::UnwindUndo tmp_undo(tmp.p, free);
-        { tt::AppCall app; hr = src->CopyPixels(&r, sstride, (UINT)ssize, tmp.p); }
-        tmp_undo.end();
-        if (FAILED(hr)) return hr;
+        { tt::AppCall app; hr = src->CopyPixels(&r, sstride, (UINT)ssize, tmp); }
+        if (FAILED(hr)) { tmp_undo.end(); tt_heap_free(tmp); return hr; }
     }
     stride = wic_default_stride(want->bpp, w);
-    if (!out.alloc(dsize)) return E_OUTOFMEMORY;
-    wic_convert(spf, tmp.p, sstride, want, out.p, stride, w, h, spal.data(), (UINT)spal.size(), nullptr, 0, 0);
+    if (!out.alloc(dsize)) { tmp_undo.end(); tt_heap_free(tmp); return E_OUTOFMEMORY; }
+    wic_convert(spf, tmp, sstride, want, out.p, stride, w, h, spal.data(), (UINT)spal.size(), nullptr, 0, 0);
+    tmp_undo.end();
+    tt_heap_free(tmp);
     if (pal) pal->clear();
     return S_OK;
 }
@@ -961,7 +995,7 @@ public:
     ~Bitmap()
     {
         if (view) { typedef BOOL (WINAPI *unmap_fn)(void *); static unmap_fn um = (unmap_fn)tt_builtin_lookup("kernel32", "UnmapViewOfFile"); if (um) um(view); }
-        else free(data);
+        else if (data) tt_heap_free(data);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1066,10 +1100,10 @@ HRESULT new_bitmap(UINT w, UINT h, const GUID &fmt, Bitmap **out)
     uint64_t stride = 0;
     size_t size = 0;
     if (!tt_dib_stride(w, pf->bpp, &stride) || stride > 0xffffffffull || !wic_alloc_size(stride, h, 1, &size) || size > 0x7fffffff) return WIC_E_OVERFLOW;
-    BYTE *d = (BYTE *)calloc(1, size);
+    BYTE *d = (BYTE *)tt_heap_alloc(size, true);
     if (!d) return E_OUTOFMEMORY;
     Bitmap *b = new (std::nothrow) Bitmap();
-    if (!b) { free(d); return E_OUTOFMEMORY; }
+    if (!b) { tt_heap_free(d); return E_OUTOFMEMORY; }
     b->w = w; b->h = h; b->stride = (UINT)stride; b->pf = pf; b->fmt = fmt; b->data = d;
     *out = b;
     return S_OK;
@@ -1145,21 +1179,22 @@ public:
         UINT tw = (UINT)std::min<uint64_t>({ (uint64_t)r.Width, 1u << 16, std::max<uint64_t>(8, (max_bytes * 8 / spf->bpp) & ~7ull) });
         UINT sstride = wic_default_stride(spf->bpp, tw);
         UINT band = (UINT)std::max<uint64_t>(1, std::min<uint64_t>(r.Height, max_bytes / std::max(1u, sstride)));
-        wic_buf tmp;
-        if (!tmp.alloc((size_t)sstride * band)) return E_OUTOFMEMORY;
-        tt::UnwindUndo tmp_undo(tmp.p, free);
+        BYTE *tmp = (BYTE *)tt_heap_alloc((size_t)sstride * band, true);
+        if (!tmp) return E_OUTOFMEMORY;
+        tt::UnwindUndo tmp_undo(tmp, tt_heap_free);
         for (UINT x = 0; x < (UINT)r.Width; x += tw) {
             UINT n = std::min<UINT>(tw, (UINT)r.Width - x);
             for (INT y = 0; y < r.Height; y += band) {
                 UINT rows = std::min<UINT>(band, r.Height - y);
                 WICRect sr = { r.X + (INT)x, r.Y + y, (INT)n, (INT)rows };
-                { tt::AppCall app; hr = src->CopyPixels(&sr, sstride, sstride * rows, tmp.p); }
-                if (FAILED(hr)) { tmp_undo.end(); return hr; }
-                wic_convert(spf, tmp.p, sstride, dpf, buf + (size_t)y * stride + (uint64_t)x * dpf->bpp / 8, stride, n, rows,
+                { tt::AppCall app; hr = src->CopyPixels(&sr, sstride, sstride * rows, tmp); }
+                if (FAILED(hr)) { tmp_undo.end(); tt_heap_free(tmp); return hr; }
+                wic_convert(spf, tmp, sstride, dpf, buf + (size_t)y * stride + (uint64_t)x * dpf->bpp / 8, stride, n, rows,
                             spal.data(), (UINT)spal.size(), dpal.data(), (UINT)dpal.size(), thr);
             }
         }
         tmp_undo.end();
+        tt_heap_free(tmp);
         return S_OK;
     }
     HRESULT WINAPI Initialize(IWICBitmapSource_ *s, const GUID *dst, DWORD dither, IWICPalette_ *pal, double threshold, DWORD pal_type) override

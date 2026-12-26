@@ -6206,10 +6206,12 @@ static WINAPI BOOL tt_SetupDiCallClassInstaller(DWORD dif, HANDLE h, SP_DEVINFO_
 
     for (auto it = cos->rbegin(); it != cos->rend(); ++it) {
         if (it->want_post && tt_code_callable((const void *)it->fn)) {
-            it->ctx.PostProcessing = TRUE;
-            it->ctx.InstallResult = res;
+            COINSTALLER_CTX_ pctx = it->ctx;
+            pctx.PostProcessing = TRUE;
+            pctx.InstallResult = res;
             DWORD prc = 0;
-            { tt::AppCall app; prc = it->fn(dif, h, dev, &it->ctx); }
+            { tt::AppCall app; prc = it->fn(dif, h, dev, &pctx); }
+            it->ctx = pctx;
             if (prc != 0 && res == 0) res = prc;
         }
         HMODULE mod = it->mod;
@@ -8221,21 +8223,15 @@ void deliver(const Node &n, bool arrival)
                 static const smto_t smto_w = (smto_t)tt_builtin_lookup("user32", "SendMessageTimeoutW");
                 static const smto_t smto_a = (smto_t)tt_builtin_lookup("user32", "SendMessageTimeoutA");
                 smto_t fn = is_wide ? smto_w : smto_a;
-                if (fn) {
-                    void *msg_buf = data.data();
-                    void *guest_buf = nullptr;
-                    uintptr_t p = (uintptr_t)msg_buf, umax = tt_probe_user_max();
-                    if (p > umax || umax - p < data.size() - 1u) {
-                        guest_buf = tt_heap_alloc(data.size(), false);
-                        if (!guest_buf) continue;
-                        memcpy(guest_buf, data.data(), data.size());
-                        msg_buf = guest_buf;
-                    }
-                    tt::UnwindUndo gb_undo(guest_buf, [](void *gp) { if (gp) tt_heap_free(gp); });
+                if (fn && !data.empty()) {
+                    void *guest_buf = tt_heap_alloc(data.size(), false);
+                    if (!guest_buf) continue;
+                    memcpy(guest_buf, data.data(), data.size());
+                    tt::UnwindUndo gb_undo(guest_buf, tt_heap_free);
                     fn(hwnd, 0x0219 /* WM_DEVICECHANGE */, arrival ? 0x8000 /* DBT_DEVICEARRIVAL */ : 0x8004 /* DBT_DEVICEREMOVECOMPLETE */,
-                       (LPARAM)msg_buf, 2 /* SMTO_ABORTIFHUNG */, 5000, nullptr);
+                       (LPARAM)guest_buf, 2 /* SMTO_ABORTIFHUNG */, 5000, nullptr);
                     gb_undo.end();
-                    if (guest_buf) tt_heap_free(guest_buf);
+                    tt_heap_free(guest_buf);
                 }
             }
             continue;
@@ -8244,24 +8240,36 @@ void deliver(const Node &n, bool arrival)
         r->busy++;
         busy_unwind.held(r);
         pthread_mutex_unlock(&notif_lock);
+        auto invoke_cb = [&](DWORD action) {
+            if (!tt_code_callable((const void *)r->cb) || data.empty()) return;
+            void *gbuf = tt_heap_alloc(data.size(), false);
+            if (!gbuf) return;
+            memcpy(gbuf, data.data(), data.size());
+            tt::UnwindUndo gb_undo(gbuf, tt_heap_free);
+            { tt::AppCall app; r->cb((HANDLE)r, r->ctx, action, gbuf, (DWORD)data.size()); }
+            gb_undo.end();
+            tt_heap_free(gbuf);
+        };
         if (r->type == 0 && ic && (r->all || tt_guid_eq(r->guid, *ic))) {
             with_string(24, path);
             *(DWORD *)data.data() = 0;
             memcpy(data.data() + 8, ic, 16);
-            if (tt_code_callable((const void *)r->cb)) { tt::AppCall app; r->cb((HANDLE)r, r->ctx, arrival ? 0 /* DEVICEINTERFACEARRIVAL */ : 1 /* REMOVAL */, data.data(), (DWORD)data.size()); }
+            invoke_cb(arrival ? 0 /* DEVICEINTERFACEARRIVAL */ : 1 /* REMOVAL */);
         } else if (r->type == 2 && (r->all || !strcasecmp(r->inst.c_str(), n.id.c_str()))) {
             with_string(8, n.id);
             *(DWORD *)data.data() = 2;
             if (arrival) {
-                if (tt_code_callable((const void *)r->cb)) { tt::AppCall app; r->cb((HANDLE)r, r->ctx, 7 /* DEVICEINSTANCEENUMERATED */, data.data(), (DWORD)data.size()); }
+                invoke_cb(7 /* DEVICEINSTANCEENUMERATED */);
                 bool alive;
                 { tt::ScopedLock l(notif_lock); alive = !r->dead; }
-                if (alive && tt_code_callable((const void *)r->cb)) { tt::AppCall app; r->cb((HANDLE)r, r->ctx, 8 /* DEVICEINSTANCESTARTED */, data.data(), (DWORD)data.size()); }
-            } else if (tt_code_callable((const void *)r->cb)) { tt::AppCall app; r->cb((HANDLE)r, r->ctx, 9 /* DEVICEINSTANCEREMOVED */, data.data(), (DWORD)data.size()); }
+                if (alive) invoke_cb(8 /* DEVICEINSTANCESTARTED */);
+            } else {
+                invoke_cb(9 /* DEVICEINSTANCEREMOVED */);
+            }
         } else if (r->type == 1 && !arrival && ((n.kind == K_HID && n.dev == r->dev) || (n.kind == K_XUSB && r->xjoy >= 0 && n.dev == r->xjoy))) {
             data.assign(32, 0);
             *(DWORD *)data.data() = 1;
-            if (tt_code_callable((const void *)r->cb)) { tt::AppCall app; r->cb((HANDLE)r, r->ctx, 6 /* DEVICEREMOVECOMPLETE */, data.data(), (DWORD)data.size()); }
+            invoke_cb(5 /* CM_NOTIFY_ACTION_DEVICEREMOVECOMPLETE */);
         }
         pthread_mutex_lock(&notif_lock);
         r->busy--;

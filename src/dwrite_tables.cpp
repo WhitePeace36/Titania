@@ -13,6 +13,7 @@
 #include "util/call_refs.h"
 #include "util/com_slots.h"
 #include "util/read_once.h"
+#include "util/unwind_undo.h"
 #include FT_TRUETYPE_TABLES_H
 #include FT_TRUETYPE_IDS_H
 #include FT_SFNT_NAMES_H
@@ -403,18 +404,29 @@ HRESULT dwrite_run_advances(const DWRITE_GLYPH_RUN_ *run, int measuring, FLOAT p
     }
     tt::CallRefs refs;
     refs.hold(face, [](void *x) { tt::AppCall app; ((tt::IUnknown *)x)->Release(); });
-    std::vector<INT32> units(run->glyphCount);
+    UINT32 n = run->glyphCount;
+    auto *g_units = n ? (INT32 *)tt_heap_alloc((size_t)n * sizeof(INT32), true) : nullptr;
+    if (n && !g_units) return E_OUTOFMEMORY;
+    tt::UnwindUndo u_undo(g_units, [](void *x) { if (x) tt_heap_free(x); });
+    auto *g_indices = (n && run->glyphIndices) ? (UINT16 *)tt_heap_alloc((size_t)n * sizeof(UINT16), false) : nullptr;
+    if (n && run->glyphIndices && !g_indices) { u_undo.end(); tt_heap_free(g_units); return E_OUTOFMEMORY; }
+    tt::UnwindUndo i_undo(g_indices, [](void *x) { if (x) tt_heap_free(x); });
+    if (g_indices) memcpy(g_indices, run->glyphIndices, (size_t)n * sizeof(UINT16));
     {
         tt::AppCall app;
-        hr = measuring ? face->GetGdiCompatibleGlyphAdvances(run->fontEmSize, ppd, t, measuring == 2, run->isSideways, run->glyphCount, run->glyphIndices, units.data())
-                       : face->GetDesignGlyphAdvances(run->glyphCount, run->glyphIndices, units.data(), run->isSideways);
+        hr = measuring ? face->GetGdiCompatibleGlyphAdvances(run->fontEmSize, ppd, t, measuring == 2, run->isSideways, n, g_indices, g_units)
+                       : face->GetDesignGlyphAdvances(n, g_indices, g_units, run->isSideways);
     }
-    if (FAILED(hr)) return hr;
+    i_undo.end();
+    if (g_indices) tt_heap_free(g_indices);
+    if (FAILED(hr)) { u_undo.end(); if (g_units) tt_heap_free(g_units); return hr; }
     DWRITE_FONT_METRICS1_ m = {};
     { tt::AppCall app; face->GetMetrics(&m); }
-    if (!m.base.designUnitsPerEm) return E_FAIL;
-    adv.resize(run->glyphCount);
-    for (UINT32 i = 0; i < run->glyphCount; i++) adv[i] = units[i] * run->fontEmSize / m.base.designUnitsPerEm;
+    if (!m.base.designUnitsPerEm) { u_undo.end(); if (g_units) tt_heap_free(g_units); return E_FAIL; }
+    adv.resize(n);
+    for (UINT32 i = 0; i < n; i++) adv[i] = g_units[i] * run->fontEmSize / m.base.designUnitsPerEm;
+    u_undo.end();
+    if (g_units) tt_heap_free(g_units);
     return S_OK;
 }
 
