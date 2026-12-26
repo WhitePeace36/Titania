@@ -1884,13 +1884,13 @@ static bool apply_delta_dispatch(DELTA_FLAG_TYPE_ apply_flags,
                                      BYTE *, ULONG, ULONG *, DWORD, void *, void *);
         auto fn = (fn_t)tt_builtin_lookup("mspatcha", "ApplyPatchToFileByBuffers");
         if (!fn) { tt_set_last_error(ERR_INVALID_DATA_); return false; }
+        if (dlen > UINT32_MAX || slen > UINT32_MAX) {
+            tt_set_last_error(ERR_INVALID_DATA_);
+            return false;
+        }
         ULONG need = 0;
         fn(delta, (ULONG)dlen, src, (ULONG)slen, nullptr, 0, &need, 0, nullptr, nullptr);
         if (!need) return false;
-        if (need > 256u * 1024u * 1024u) {
-            tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
-            return false;
-        }
         std::unique_ptr<uint8_t[], decltype(&free)> tmp((uint8_t *)malloc(need), free);
         if (!tmp) {
             tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
@@ -2180,31 +2180,59 @@ static WINAPI BOOL tt_GetDeltaSignatureW(DELTA_FILE_TYPE_ FileTypeSet, DWORD Has
     }
     using cf_t = HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     using rf_t = BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *);
+    using sf_t = BOOL (WINAPI *)(HANDLE, int64_t, int64_t *, DWORD);
     using gs_t = BOOL (WINAPI *)(HANDLE, int64_t *);
     using ch_t = BOOL (WINAPI *)(HANDLE);
     auto cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileW");
     auto rf = (rf_t)tt_builtin_lookup("kernel32", "ReadFile");
+    auto sf = (sf_t)tt_builtin_lookup("kernel32", "SetFilePointerEx");
     auto gs = (gs_t)tt_builtin_lookup("kernel32", "GetFileSizeEx");
     auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
-    if (!cf || !rf || !gs || !ch) { tt_set_last_error(ERR_FILE_NOT_FOUND_); return FALSE; }
+    if (!cf || !rf || !sf || !gs || !ch) { tt_set_last_error(ERR_FILE_NOT_FOUND_); return FALSE; }
     HANDLE h = cf(lpSourceName, 0x80000000u, 1u, nullptr, 3u, 0x80u, nullptr);
     if (h == (HANDLE)(intptr_t)-1 || !h) { tt_set_last_error(ERR_FILE_NOT_FOUND_); return FALSE; }
     int64_t fsz = 0;
     if (!gs(h, &fsz) || fsz < 0) { ch(h); tt_set_last_error(ERR_FILE_NOT_FOUND_); return FALSE; }
     DeltaHashStream hs;
     if (!hs.init(HashAlgId)) { ch(h); tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
+    if ((FileTypeSet & ~DELTA_FILE_TYPE_RAW_) && fsz >= 64) {
+        auto read_at = [&](int64_t off, uint8_t *dst, DWORD len) -> bool {
+            if (!sf(h, off, nullptr, 0 /* FILE_BEGIN */)) return false;
+            DWORD done = 0;
+            while (done < len) {
+                DWORD got = 0;
+                if (!rf(h, dst + done, len - done, &got, nullptr) || got == 0) return false;
+                done += got;
+            }
+            return true;
+        };
+        uint8_t dos[64], nt[24];
+        if (read_at(0, dos, sizeof dos) && dos[0] == 'M' && dos[1] == 'Z') {
+            uint32_t pe_off = 0;
+            memcpy(&pe_off, dos + 60, 4);
+            if ((uint64_t)pe_off + 24ull <= (uint64_t)fsz && read_at((int64_t)pe_off, nt, sizeof nt) &&
+                nt[0] == 'P' && nt[1] == 'E' && nt[2] == 0 && nt[3] == 0) {
+                uint16_t mach = 0, opt_sz = 0;
+                memcpy(&mach, nt + 4, 2);
+                memcpy(&opt_sz, nt + 20, 2);
+                bool match = (mach == 0x014Cu && (FileTypeSet & DELTA_FILE_TYPE_I386_)) ||
+                             (mach == 0x8664u && (FileTypeSet & DELTA_FILE_TYPE_AMD64_));
+                if (match) {
+                    hs.zero_off[0] = (uint64_t)pe_off + 8ull;
+                    if (opt_sz >= 68u && (uint64_t)pe_off + 24ull + 68ull <= (uint64_t)fsz)
+                        hs.zero_off[1] = (uint64_t)pe_off + 24ull + 64ull;
+                }
+            }
+        }
+        if (!sf(h, 0, nullptr, 0 /* FILE_BEGIN */)) { ch(h); tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
+    }
     constexpr size_t CHUNK = 64u * 1024u;
     std::unique_ptr<uint8_t[], decltype(&free)> buf((uint8_t *)malloc(CHUNK), free);
     if (!buf) { ch(h); tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
-    bool first = true;
     for (;;) {
         DWORD got = 0;
         if (!rf(h, buf.get(), (DWORD)CHUNK, &got, nullptr)) { ch(h); tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
         if (got == 0) break;
-        if (first) {
-            hs.set_pe_zeroes(buf.get(), got, (uint64_t)fsz, FileTypeSet);
-            first = false;
-        }
         if (!hs.update(buf.get(), got)) { ch(h); tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
     }
     ch(h);

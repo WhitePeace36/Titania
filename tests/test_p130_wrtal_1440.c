@@ -1132,6 +1132,32 @@ static void test_fusion_and_msdelta(void)
                 HRESULT hr = pGAIF(asmp, &IID_IUnknown, &id);
                 CHECK(hr == S_OK && id != NULL, "SIB-FCAP-8 fusion 150MiB assembly hr=0x%08lx", (unsigned long)hr);
                 if (id) IUnknown_Release(id);
+
+                /* R1 #8: CLR header/metadata at RVA < SizeOfHeaders (header-mapped RVA parity) */
+                WCHAR hdrp[MAX_PATH];
+                swprintf(hdrp, MAX_PATH, L"%sp130_hdrasm_%lu.dll", tmpdir, (unsigned long)pid);
+                if (write_sparse_clr_assembly(hdrp, 4096)) {
+                    HANDLE hf = CreateFileW(hdrp, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+                    if (hf != INVALID_HANDLE_VALUE) {
+                        BYTE buf[4096];
+                        DWORD n = 0;
+                        if (ReadFile(hf, buf, sizeof(buf), &n, NULL) && n == sizeof(buf)) {
+                            /* Expand SizeOfHeaders to 0x1000 and point DataDirectory[14] & MetaData RVA directly into header (< 0x1000) */
+                            BYTE *opt = buf + 0x80 + 24;
+                            *(DWORD *)(opt + 60) = 0x1000;          /* SizeOfHeaders */
+                            *(DWORD *)(opt + 96 + 14 * 8) = 0x200;  /* CLR RVA < SizeOfHeaders */
+                            *(DWORD *)(buf + 0x200 + 8)   = 0x250;  /* MetaData RVA < SizeOfHeaders */
+                            SetFilePointer(hf, 0, NULL, FILE_BEGIN);
+                            WriteFile(hf, buf, sizeof(buf), &n, NULL);
+                        }
+                        CloseHandle(hf);
+                    }
+                    IUnknown *id2 = NULL;
+                    HRESULT hr2 = pGAIF(hdrp, &IID_IUnknown, &id2);
+                    CHECK(hr2 == S_OK && id2 != NULL, "R1 #8 fusion RVA < SizeOfHeaders hr=0x%08lx", (unsigned long)hr2);
+                    if (id2) IUnknown_Release(id2);
+                    DeleteFileW(hdrp);
+                }
             }
             FreeLibrary(fus);
         }
@@ -1143,17 +1169,52 @@ static void test_fusion_and_msdelta(void)
         HMODULE md = LoadLibraryA("msdelta.dll");
         CHECK(md != NULL, "LoadLibrary(msdelta.dll)");
         if (md) {
+            typedef BOOL (WINAPI *PFN_GetSigB)(DELTA_FT, DWORD, DELTA_IN, DELTA_H *);
             typedef BOOL (WINAPI *PFN_GetSigW)(DELTA_FT, DWORD, LPCWSTR, DELTA_H *);
             typedef BOOL (WINAPI *PFN_GetInfoW)(LPCWSTR, DELTA_HDR_INFO *);
             typedef BOOL (WINAPI *PFN_CreateB)(DELTA_FT, DELTA_FL, DELTA_FL, DELTA_IN, DELTA_IN, DELTA_IN, DELTA_IN, DELTA_IN, const FILETIME *, DWORD, DELTA_OUT *);
             typedef BOOL (WINAPI *PFN_ApplyB)(DELTA_FL, DELTA_IN, DELTA_IN, DELTA_OUT *);
             typedef BOOL (WINAPI *PFN_Free)(void *);
+            PFN_GetSigB pGetSigB = (PFN_GetSigB)GetProcAddress(md, "GetDeltaSignatureB");
             PFN_GetSigW pGetSigW = (PFN_GetSigW)GetProcAddress(md, "GetDeltaSignatureW");
             PFN_GetInfoW pGetInfoW = (PFN_GetInfoW)GetProcAddress(md, "GetDeltaInfoW");
             PFN_CreateB pCreateB = (PFN_CreateB)GetProcAddress(md, "CreateDeltaB");
             PFN_ApplyB pApplyB = (PFN_ApplyB)GetProcAddress(md, "ApplyDeltaB");
             PFN_Free pFree = (PFN_Free)GetProcAddress(md, "DeltaFree");
-            CHECK(pGetSigW && pGetInfoW && pCreateB && pApplyB && pFree, "msdelta exports");
+            CHECK(pGetSigB && pGetSigW && pGetInfoW && pCreateB && pApplyB && pFree, "msdelta exports");
+
+            /* R1 #5: GetDeltaSignatureW on PE with e_lfanew = 0x12000 (>64 KiB) must normalize TimeDateStamp & CheckSum identically to GetDeltaSignatureB */
+            {
+                const SIZE_T pe_sz = 0x13000;
+                BYTE *pe = (BYTE *)calloc(1, pe_sz);
+                if (pe) {
+                    pe[0] = 'M'; pe[1] = 'Z';
+                    *(DWORD *)(pe + 60) = 0x12000;
+                    BYTE *nt = pe + 0x12000;
+                    nt[0] = 'P'; nt[1] = 'E';
+                    *(WORD *)(nt + 4) = 0x014C;      /* i386 */
+                    *(DWORD *)(nt + 8) = 0x12345678; /* TimeDateStamp */
+                    *(WORD *)(nt + 20) = 0xE0;       /* SizeOfOptionalHeader */
+                    *(WORD *)(nt + 24) = 0x010B;     /* PE32 */
+                    *(DWORD *)(nt + 24 + 64) = 0x9ABCDEF0; /* CheckSum */
+                    WCHAR lpep[MAX_PATH];
+                    swprintf(lpep, MAX_PATH, L"%sp130_lfanew_%lu.exe", tmpdir, (unsigned long)pid);
+                    HANDLE hf = CreateFileW(lpep, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                    if (hf != INVALID_HANDLE_VALUE) {
+                        DWORD w = 0; WriteFile(hf, pe, (DWORD)pe_sz, &w, NULL); CloseHandle(hf);
+                    }
+                    DELTA_H hb, hw;
+                    memset(&hb, 0, sizeof(hb)); memset(&hw, 0, sizeof(hw));
+                    DELTA_IN pin = { pe, pe_sz, FALSE };
+                    BOOL ob = pGetSigB(2 /* I386 */, 0x8004, pin, &hb);
+                    BOOL ow = pGetSigW(2 /* I386 */, 0x8004, lpep, &hw);
+                    CHECK(ob && ow && hb.HashSize == 20 && hw.HashSize == 20 &&
+                          memcmp(hb.HashValue, hw.HashValue, 20) == 0,
+                          "R1 #5 GetDeltaSignatureW e_lfanew>64K matches GetDeltaSignatureB ob=%d ow=%d", ob, ow);
+                    DeleteFileW(lpep);
+                    free(pe);
+                }
+            }
 
             /* 1) GetDeltaSignatureW on 260 MiB sparse file */
             WCHAR bigp[MAX_PATH];

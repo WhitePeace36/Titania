@@ -2770,6 +2770,7 @@ static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
         tt::UnwindUndo uninit_undo(in >= 0 ? (void *)1 : nullptr, [](void *) {
             api<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
         });
+        tt::UnwindUndo iface_undo(c, [](void *x) { static_cast<CallbackCall *>(x)->take_iface(); });
         HRESULT hr;
         {
             tt::CallRefs home_refs;
@@ -2781,6 +2782,7 @@ static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
             hr = home ? home->ContextCallback(call_interface, c, &IID_IBackgroundCopyCallback_, 5, nullptr) : call_interface(c);
         }
         c->take_iface();
+        iface_undo.end();
         if (in >= 0) {
             uninit_undo.end();
             api<void (WINAPI *)(void)>("ole32", "CoUninitialize")();

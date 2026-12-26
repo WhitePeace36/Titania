@@ -2598,9 +2598,13 @@ static bool read_heap_str(const uint8_t *buf, size_t sz, uint32_t heap_off, uint
     return true;
 }
 
-static bool rva_to_file_off64(const uint8_t *secs, uint16_t nsec, uint64_t fsz,
-                              uint32_t rva, uint32_t need, uint64_t &out_off)
+static bool rva_to_file_off64(const uint8_t *secs, uint16_t nsec, uint32_t size_of_headers,
+                              uint64_t fsz, uint32_t rva, uint32_t need, uint64_t &out_off)
 {
+    if (rva < size_of_headers && need <= size_of_headers - rva && (uint64_t)rva <= fsz && need <= fsz - rva) {
+        out_off = rva;
+        return true;
+    }
     for (uint16_t i = 0; i < nsec; i++) {
         const uint8_t *s = secs + (size_t)i * 40u;
         uint32_t vsz = rd_u32(s + 8);
@@ -2664,9 +2668,10 @@ static HRESULT parse_clr_assembly_fd(int fd, ParsedAssemblyMeta &meta)
     uint32_t clr_sz = rd_u32(opt + dd_off + 14u * 8u + 4u);
     if (!clr_rva || clr_sz < 72u) return COR_E_ASSEMBLYEXPECTED_;
 
+    const uint32_t size_of_headers = rd_u32(opt + 60);
     const uint8_t *secs = opt + opt_sz;
     uint64_t clr_off = 0;
-    if (!rva_to_file_off64(secs, num_sections, fsz, clr_rva, 72u, clr_off))
+    if (!rva_to_file_off64(secs, num_sections, size_of_headers, fsz, clr_rva, 72u, clr_off))
         return COR_E_ASSEMBLYEXPECTED_;
 
     uint8_t cor20[72];
@@ -2677,7 +2682,7 @@ static HRESULT parse_clr_assembly_fd(int fd, ParsedAssemblyMeta &meta)
     uint32_t clr_flags = rd_u32(cor20 + 16);
 
     uint64_t md_off = 0;
-    if (!md_rva || !rva_to_file_off64(secs, num_sections, fsz, md_rva, 16u, md_off))
+    if (!md_rva || !rva_to_file_off64(secs, num_sections, size_of_headers, fsz, md_rva, 16u, md_off))
         return COR_E_ASSEMBLYEXPECTED_;
 
     uint8_t bsjb[16];

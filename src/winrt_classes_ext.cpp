@@ -8113,6 +8113,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
     }
     static void end_worker_cb_plain(void *p)
     {
+        if (!p) return;
         Core *c = static_cast<Core *>(p);
         tt::PlainLock l(c->mu);
         __atomic_store_n(&c->worker_cb_active, 0, __ATOMIC_RELEASE);
@@ -8120,12 +8121,13 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
     }
     static void fire_with_self(Core *core, std::vector<HandlerEntry> Core::*member, tt::IInspectable *arg)
     {
+        tt::UnwindUndo cb_undo(nullptr, end_worker_cb_plain, true);
         {
             tt::ScopedLock l(core->mu);
             if (core->destroyed) return;
             __atomic_store_n(&core->worker_cb_active, 1, __ATOMIC_RELEASE);
+            cb_undo.held(core);
         }
-        tt::UnwindUndo cb_undo(core, end_worker_cb_plain, true);
         tt::IInspectable *sender = nullptr;
         if (core->weak) (void)core->weak->Resolve(IID_IDeviceWatcher_, &sender);
         if (sender) {
@@ -8138,8 +8140,8 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             tt::ScopedLock l(core->mu);
             __atomic_store_n(&core->worker_cb_active, 0, __ATOMIC_RELEASE);
             pthread_cond_broadcast(&core->cv);
+            cb_undo.end();
         }
-        cb_undo.end();
     }
     static DWORD WINAPI worker_proc(void *ctx)
     {

@@ -918,12 +918,11 @@ bool shm_read_listeners(std::vector<uint32_t> &out)
             uint64_t avail = ((uint64_t)st.st_size - sizeof(lh)) / sizeof(uint32_t);
             uint64_t cnt = std::min<uint64_t>(lh.count, avail);
             if (cnt <= SIZE_MAX / sizeof(uint32_t)) {
-                ShmBuf raw;
-                if (!cnt || (raw.resize((size_t)cnt * sizeof(uint32_t)) && read_all_fd(fd, raw.data, raw.size))) {
-                    out.resize((size_t)cnt);
-                    if (cnt) memcpy(out.data(), raw.data, raw.size);
+                out.resize((size_t)cnt);
+                if (!cnt || read_all_fd(fd, out.data(), (size_t)cnt * sizeof(uint32_t)))
                     ok = true;
-                }
+                else
+                    out.clear();
             }
         }
         lock_clip_shm(fd, F_UNLCK);
@@ -946,11 +945,15 @@ bool shm_update_listeners(Fn fn)
             lseek(fd, 0, SEEK_SET) == 0 && read_all_fd(fd, &lh, sizeof lh) && lh.magic == CLIP_LST_MAGIC) {
             uint64_t avail = ((uint64_t)st.st_size - sizeof(lh)) / sizeof(uint32_t);
             uint64_t cnt = std::min<uint64_t>(lh.count, avail);
-            if (cnt && cnt <= SIZE_MAX / sizeof(uint32_t)) {
-                ShmBuf raw;
-                if (raw.resize((size_t)cnt * sizeof(uint32_t)) && read_all_fd(fd, raw.data, raw.size)) {
-                    lst.resize((size_t)cnt);
-                    memcpy(lst.data(), raw.data, raw.size);
+            if (cnt > SIZE_MAX / sizeof(uint32_t)) {
+                lock_clip_shm(fd, F_UNLCK);
+                return false;
+            }
+            if (cnt) {
+                lst.resize((size_t)cnt);
+                if (!read_all_fd(fd, lst.data(), (size_t)cnt * sizeof(uint32_t))) {
+                    lock_clip_shm(fd, F_UNLCK);
+                    return false;
                 }
             }
         }
@@ -1438,15 +1441,16 @@ void check_resend()
 }
 ShmBuf bridge_blob(int64_t ns, const std::string *text)
 {
+    const bool has_text = text && text->size() <= UINT32_MAX;
     ShmBuf out;
     ShmClipHdr hdr{};
     hdr.magic = CLIP_SHM_MAGIC;
-    hdr.count = text ? 2u : 1u;
+    hdr.count = has_text ? 2u : 1u;
     hdr.flags = CLIP_SHM_F_SYNTH;
     hdr.owner_id = local_owner_id();
     ShmClipItem meta = { 0, SHM_BRIDGED, sizeof ns };
     if (!out.append(&hdr, sizeof hdr) || !out.append(&meta, sizeof meta) || !out.append(&ns, sizeof ns)) return ShmBuf();
-    if (text && text->size() <= UINT32_MAX) {
+    if (has_text) {
         ShmClipItem it = { CF_UNICODETEXT, SHM_HGLOBAL, (uint32_t)text->size() };
         if (!out.append(&it, sizeof it) || !out.append(text->data(), text->size())) return ShmBuf();
     }

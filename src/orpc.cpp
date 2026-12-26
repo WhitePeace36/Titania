@@ -2682,8 +2682,8 @@ void drain_retired_calls()
     MtaCall *ml = nullptr;
     {
         tt::PlainLock l(retired_call_lock);
-        sl = retired_sta_head; retired_sta_head = nullptr;
-        ml = retired_mta_head; retired_mta_head = nullptr;
+        sl = retired_sta_head; __atomic_store_n(&retired_sta_head, (StaCall *)nullptr, __ATOMIC_RELEASE);
+        ml = retired_mta_head; __atomic_store_n(&retired_mta_head, (MtaCall *)nullptr, __ATOMIC_RELEASE);
     }
     while (sl) {
         StaCall *n = sl->retired_next;
@@ -2725,7 +2725,7 @@ void sta_call_end_unwind(void *p)
     if (__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) == 0) {
         tt::PlainLock l(retired_call_lock);
         c->retired_next = retired_sta_head;
-        retired_sta_head = c;
+        __atomic_store_n(&retired_sta_head, c, __ATOMIC_RELEASE);
     }
 }
 
@@ -2748,7 +2748,7 @@ void mta_call_end_unwind(void *p)
     if (__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) == 0) {
         tt::PlainLock l(retired_call_lock);
         c->retired_next = retired_mta_head;
-        retired_mta_head = c;
+        __atomic_store_n(&retired_mta_head, c, __ATOMIC_RELEASE);
     }
 }
 DWORD WINAPI mta_call_thread(void *p)
@@ -2778,8 +2778,8 @@ HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
         if (!t) { delete c; return E_OUTOFMEMORY; }
         __atomic_store_n(&c->t, t, __ATOMIC_RELEASE);
         {
-            tt::UnwindUndo end_undo(c, mta_call_end_unwind, true);
             tt::UnwindUndo clean_undo(c, mta_call_clean_unwind, false);
+            tt::UnwindUndo end_undo(c, mta_call_end_unwind, true);
             tt::UnwindUndo wait_undo(c, mta_call_wait_unwind, false);
             DWORD index;
             if (fn<HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *)>("ole32", "CoWaitForMultipleHandles")(0, INFINITE, 1, &t, &index) >= 0)
@@ -2787,8 +2787,8 @@ HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
             else
                 c->waited = (fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(t, INFINITE) == 0);
             wait_undo.end();
-            clean_undo.end();
             end_undo.end();
+            clean_undo.end();
         }
         bool ok = __atomic_load_n(&c->finished, __ATOMIC_ACQUIRE);
         bool waited = c->waited;
@@ -2807,15 +2807,15 @@ HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
         return RPC_E_DISCONNECTED_;
     }
     {
-        tt::UnwindUndo end_undo(c, sta_call_end_unwind, true);
         tt::UnwindUndo clean_undo(c, sta_call_clean_unwind, false);
+        tt::UnwindUndo end_undo(c, sta_call_end_unwind, true);
         tt::UnwindUndo wait_undo(c, sta_call_wait_unwind, false);
         DWORD index;
         if (fn<HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *)>("ole32", "CoWaitForMultipleHandles")(0, INFINITE, 1, &c->done, &index) < 0)
             fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(c->done, INFINITE);
         wait_undo.end();
-        clean_undo.end();
         end_undo.end();
+        clean_undo.end();
     }
     HRESULT hr = c->hr;
     c->unref();
