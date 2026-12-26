@@ -3094,23 +3094,29 @@ static bool try_alloc_probe_http(size_t bytes)
 }
 static bool try_str_from_sv(std::string &out, std::string_view sv)
 {
+    if (sv.size() > out.max_size()) return false;
     if (sv.size() > 15) {
         size_t need = 0;
         if (!tt::checked_add(sv.size(), (size_t)1, &need) || !try_alloc_probe_http(need)) return false;
     }
-    out.assign(sv.data(), sv.size());
+    std::string(sv.data(), sv.size()).swap(out);
     return true;
 }
 static bool try_str_coalesce_sv(std::string &dst, const char *sep, std::string_view sv)
 {
     size_t slen = strlen(sep), total = 0, need = 0;
     if (!tt::checked_add(dst.size(), slen, &total) || !tt::checked_add(total, sv.size(), &total)) return false;
-    if (total > dst.capacity()) {
-        if (!tt::checked_add(total, (size_t)1, &need) || !try_alloc_probe_http(need)) return false;
-        dst.reserve(total);
+    if (total <= dst.capacity()) {
+        dst.append(sep, slen);
+        dst.append(sv.data(), sv.size());
+        return true;
     }
-    dst.append(sep, slen);
-    dst.append(sv.data(), sv.size());
+    if (total > dst.max_size() || !tt::checked_add(total, (size_t)1, &need) || !try_alloc_probe_http(need)) return false;
+    std::string nv(total, '\0');
+    if (!dst.empty()) memcpy(nv.data(), dst.data(), dst.size());
+    if (slen) memcpy(nv.data() + dst.size(), sep, slen);
+    if (!sv.empty()) memcpy(nv.data() + dst.size() + slen, sv.data(), sv.size());
+    dst.swap(nv);
     return true;
 }
 static bool try_hv_room(std::vector<std::pair<std::string, std::string>> &hv)

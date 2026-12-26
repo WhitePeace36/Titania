@@ -1363,6 +1363,39 @@ static void test_p138_oom_and_h19c10(void)
             }
 
             while (k > 0) VirtualFree(held[--k], 0, MEM_RELEASE);
+
+            /* R1 #1: try_str_coalesce_sv tight-VA case (32 MiB existing header + coalesce with ~48 MiB
+             * contiguous free VA: must allocate exact total+1 rather than doubling to 64 MiB -> std::bad_alloc) */
+            HINTERNET creq = HttpOpenRequestA(conn, "GET", "/coalesce", NULL, NULL, NULL, 0, 0);
+            CHECK(creq != NULL, "R1 #1 open coalesce request");
+            if (creq) {
+                const DWORD csz = 32u * 1024u * 1024u;
+                memcpy(bigA, "X-Coalesce: ", 12);
+                BOOL add_ok = HttpAddRequestHeadersA(creq, bigA, csz, HTTP_ADDREQ_FLAG_ADD);
+                CHECK(add_ok, "R1 #1 add 32 MiB X-Coalesce header gle=%lu", GetLastError());
+                if (add_ok) {
+                    /* Reserve all >= 64 MiB blocks so no 64 MiB contiguous VA exists, keeping one 48 MiB slot free */
+                    void *slot48 = VirtualAlloc(NULL, 48u * 1024u * 1024u, MEM_RESERVE, PAGE_NOACCESS);
+                    int ck = 0;
+                    for (SIZE_T sz = 512u * 1024u * 1024u; sz >= 48u * 1024u * 1024u; sz /= 2) {
+                        while (ck < 4096 && (held[ck] = VirtualAlloc(NULL, sz, MEM_RESERVE, PAGE_NOACCESS))) ck++;
+                    }
+                    if (slot48) VirtualFree(slot48, 0, MEM_RELEASE);
+                    SetLastError(0);
+                    BOOL co_ok = HttpAddRequestHeadersA(creq, "X-Coalesce: z", (DWORD)-1, HTTP_ADDREQ_FLAG_COALESCE_WITH_COMMA);
+                    CHECK(co_ok, "R1 #1 coalesce 32 MiB header with 48 MiB VA free: ok=%d gle=%lu", co_ok, GetLastError());
+                    /* Now exhaust remaining >= 16 MiB VA too and verify coalesce returns ERROR_NOT_ENOUGH_MEMORY cleanly */
+                    for (SIZE_T sz = 48u * 1024u * 1024u; sz >= 16u * 1024u * 1024u; sz /= 2) {
+                        while (ck < 4096 && (held[ck] = VirtualAlloc(NULL, sz, MEM_RESERVE, PAGE_NOACCESS))) ck++;
+                    }
+                    SetLastError(0);
+                    BOOL co_oom = HttpAddRequestHeadersA(creq, "X-Coalesce: y", (DWORD)-1, HTTP_ADDREQ_FLAG_COALESCE_WITH_COMMA);
+                    CHECK(!co_oom && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
+                          "R1 #1 coalesce 32 MiB header under <16 MiB VA: ok=%d gle=%lu", co_oom, GetLastError());
+                    while (ck > 0) VirtualFree(held[--ck], 0, MEM_RELEASE);
+                }
+                InternetCloseHandle(creq);
+            }
         }
         if (bigA) VirtualFree(bigA, 0, MEM_RELEASE);
         if (bigW) VirtualFree(bigW, 0, MEM_RELEASE);
