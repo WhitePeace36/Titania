@@ -8,6 +8,7 @@
 #include "util/k32_alloc.h"
 #include "util/com_slots.h"
 #include "util/com_box.h"
+#include "util/call_refs.h"
 #include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
@@ -56,7 +57,10 @@ HRESULT get_thread_ref(IUnknown **out)
     *out = nullptr;
     IUnknown *p = thread_ref;
     if (!p || !tt::com_addref_safe(p)) return E_NOINTERFACE;
-    *out = p;
+    if (!tt_poke_copy(out, &p, sizeof p)) {
+        tt::com_release_safe(p);
+        return E_POINTER;
+    }
     return S_OK;
 }
 HRESULT get_process_ref(IUnknown **out)
@@ -87,7 +91,10 @@ HRESULT get_process_ref(IUnknown **out)
         pin_undo.end();
     }
     if (!ok) return E_FAIL;
-    *out = p;
+    if (!tt_poke_copy(out, &p, sizeof p)) {
+        tt::com_release_safe(p);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -96,20 +103,20 @@ DWORD WINAPI thread_main(void *p)
 {
     ThreadStart t = *(ThreadStart *)p;
     /* CTF_COINIT: an STA (MTA when that fails) for the callback and the procedure, left afterwards */
-    HRESULT co = E_FAIL;
+    tt::CallRefs refs;
     if (t.flags & CTF_COINIT_) {
         auto coinit = SHL_API("ole32", CoInitializeEx, HRESULT, void *, DWORD);
-        co = coinit(nullptr, 2 /* COINIT_APARTMENTTHREADED */ | 4 /* COINIT_DISABLE_OLE1DDE */);
+        HRESULT co = coinit(nullptr, 2 /* COINIT_APARTMENTTHREADED */ | 4 /* COINIT_DISABLE_OLE1DDE */);
         if (co < 0) co = coinit(nullptr, 4 /* COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE */);
+        if (co >= 0) refs.hold((void *)1, [](void *) { SHL_API("ole32", CoUninitialize, void, void)(); });
     }
+    if (t.pref) refs.hold(t.pref, [](void *x) { tt::com_release_safe(static_cast<IUnknown *>(x)); });
+    if (t.tref) refs.hold(t.tref, [](void *x) { tt::com_release_safe(static_cast<IUnknown *>(x)); });
+    if (t.ready) refs.hold(t.ready, [](void *x) { K32(SetEvent, BOOL, HANDLE)((HANDLE)x); });
     if (t.sync) { tt::AppCall app; t.sync(t.data); }
-    K32(SetEvent, BOOL, HANDLE)(t.ready);   /* p is gone after this */
+    if (t.ready) refs.undo(t.ready);   /* p is gone after this */
     DWORD r = 0;
     if (t.proc) { tt::AppCall app; r = t.proc(t.data); }
-    /* the references are held for the duration of the procedure */
-    if (t.tref) tt::com_release_safe(t.tref);
-    if (t.pref) tt::com_release_safe(t.pref);
-    if (co >= 0) SHL_API("ole32", CoUninitialize, void, void)();
     return r;
 }
 } // namespace
@@ -301,22 +308,30 @@ static WINAPI LONG tt_SHGlobalCounterDecrement(HANDLE h)
  * when no thread can be created. */
 static WINAPI BOOL tt_SHCreateThread(DWORD (WINAPI *proc)(void *), void *data, DWORD flags, DWORD (WINAPI *sync)(void *))
 {
+    if (!proc || !tt_code_callable((const void *)proc)) return FALSE;
+    if (sync && !tt_code_callable((const void *)sync)) return FALSE;
     ThreadStart t = { proc, sync, data, K32(CreateEventW, HANDLE, void *, BOOL, BOOL, const WCHAR *)(nullptr, TRUE, FALSE, nullptr), flags, nullptr, nullptr };
-    if (flags & CTF_THREAD_REF_) get_thread_ref(&t.tref);
-    if (flags & CTF_PROCESS_REF_) get_process_ref(&t.pref);
+    tt::CallRefs refs;
+    if (t.ready) refs.hold(t.ready, [](void *x) { K32(CloseHandle, BOOL, HANDLE)((HANDLE)x); });
+    if ((flags & CTF_THREAD_REF_) && get_thread_ref(&t.tref) >= 0 && t.tref)
+        refs.hold(t.tref, [](void *x) { tt::com_release_safe(static_cast<IUnknown *>(x)); });
+    if ((flags & CTF_PROCESS_REF_) && get_process_ref(&t.pref) >= 0 && t.pref)
+        refs.hold(t.pref, [](void *x) { tt::com_release_safe(static_cast<IUnknown *>(x)); });
     HANDLE th = t.ready ? K32(CreateThread, HANDLE, void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)(nullptr, 0, thread_main, &t, 0, nullptr) : nullptr;
     if (th) {
+        if (t.pref) refs.give(t.pref);
+        if (t.tref) refs.give(t.tref);
         HANDLE hs[2] = { t.ready, th };
         K32(WaitForMultipleObjects, DWORD, DWORD, const HANDLE *, BOOL, DWORD)(2, hs, FALSE, 0xFFFFFFFF);
         K32(CloseHandle, BOOL, HANDLE)(th);
-        K32(CloseHandle, BOOL, HANDLE)(t.ready);
+        refs.undo(t.ready);
         return TRUE;
     }
-    if (t.ready) K32(CloseHandle, BOOL, HANDLE)(t.ready);
     /* no thread: the references are not needed (the synchronous fallback runs on the caller's thread) */
-    if (t.tref) tt::com_release_safe(t.tref);
-    if (t.pref) tt::com_release_safe(t.pref);
-    if (!(flags & CTF_INSIST_) || !proc) return FALSE;
+    if (t.pref) refs.undo(t.pref);
+    if (t.tref) refs.undo(t.tref);
+    if (t.ready) refs.undo(t.ready);
+    if (!(flags & CTF_INSIST_)) return FALSE;
     if (sync) { tt::AppCall app; sync(data); }
     { tt::AppCall app; proc(data); }
     return TRUE;

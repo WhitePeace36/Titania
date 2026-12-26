@@ -235,12 +235,21 @@ public:
         *pcb = sizeof(GUID) + 4;
         return S_OK;
     }
+    struct SelfPin {
+        static ClassMonikerImpl *pin_add(ClassMonikerImpl *p) { p->AddRef(); return p; }
+        ClassMonikerImpl *s;
+        tt::UnwindUndo undo;
+        __attribute__((always_inline)) explicit SelfPin(ClassMonikerImpl *p)
+            : s(pin_add(p)), undo(s, [](void *x) { static_cast<ClassMonikerImpl *>(x)->Release(); }) {}
+        __attribute__((always_inline)) ~SelfPin() { undo.end(); s->Release(); }
+    };
     HRESULT WINAPI BindToObject(void *pbc, IMoniker_fs *pmkToLeft, const GUID &riid, void **ppv) override
     {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
         *ppv = nullptr;
         GUID iid;
         if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
+        SelfPin pin(this);
         if (pmkToLeft) {
             if (!tt_probe_com_slots(pmkToLeft, { 8 })) return E_INVALIDARG;
             IClassActivator_fs *act = nullptr;
@@ -291,14 +300,6 @@ public:
     {
         return enum_atomic_moniker(pp);
     }
-    struct SelfPin {
-        static ClassMonikerImpl *pin_add(ClassMonikerImpl *p) { p->AddRef(); return p; }
-        ClassMonikerImpl *s;
-        tt::UnwindUndo undo;
-        __attribute__((always_inline)) explicit SelfPin(ClassMonikerImpl *p)
-            : s(pin_add(p)), undo(s, [](void *x) { static_cast<ClassMonikerImpl *>(x)->Release(); }) {}
-        __attribute__((always_inline)) ~SelfPin() { undo.end(); s->Release(); }
-    };
     HRESULT WINAPI IsEqual(IMoniker_fs *other) override
     {
         if (!other) return E_INVALIDARG;

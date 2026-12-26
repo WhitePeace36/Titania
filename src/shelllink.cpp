@@ -160,9 +160,9 @@ tt_wstr search_path(const tt_wstr &p, const WCHAR *ext)
 }
 tt_wstr expand(const tt_wstr &s)
 {
-    WCHAR b[2048];
-    DWORD n = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("ExpandEnvironmentStringsW")(s.c_str(), b, 2048);
-    return n && n <= 2048 ? tt_wstr(b) : s;
+    std::vector<WCHAR> b(2048);
+    DWORD n = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("ExpandEnvironmentStringsW")(s.c_str(), b.data(), 2048);
+    return n && n <= 2048 ? tt_wstr(b.data()) : s;
 }
 bool has_ext(const tt_wstr &p)
 {
@@ -640,7 +640,7 @@ HRESULT WINAPI LinkA::GetPath(char *file, int cch, FIND_DATAA *fd, DWORD flags)
 }
 HRESULT WINAPI LinkA::GetIDList(void **pidl) { return o->GetIDList(pidl); }
 HRESULT WINAPI LinkA::SetIDList(const void *pidl) { return o->SetIDList(pidl); }
-#define A_GET(m) HRESULT WINAPI LinkA::m(char *s, int cch) { if (!s) return E_INVALIDARG; WCHAR w[INFOTIPSIZE * 2]; HRESULT hr = o->m(w, INFOTIPSIZE * 2); to_a(s, cch, w); return hr; }
+#define A_GET(m) HRESULT WINAPI LinkA::m(char *s, int cch) { if (!s) return E_INVALIDARG; std::vector<WCHAR> w(INFOTIPSIZE * 2); HRESULT hr = o->m(w.data(), INFOTIPSIZE * 2); to_a(s, cch, w.data()); return hr; }
 #define A_SET(m) HRESULT WINAPI LinkA::m(const char *s) { if (!s) return o->m(nullptr); tt_wstr w = from_a(s); return o->m(w.c_str()); }
 A_GET(GetDescription) A_SET(SetDescription)
 A_GET(GetWorkingDirectory) A_SET(SetWorkingDirectory)
@@ -711,7 +711,7 @@ HRESULT WINAPI PersistFile::Load(const WCHAR *name, DWORD mode)
     HANDLE h = create(given.c_str(), 0x80000000 /* GENERIC_READ */, 3 /* FILE_SHARE_READ | WRITE */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (h == (HANDLE)(LONG_PTR)-1) return HR_WIN32(last_error());
     std::vector<uint8_t> buf;
-    uint8_t chunk[16384];
+    uint8_t chunk[2048];
     DWORD got;
     while (read(h, chunk, sizeof chunk, &got, nullptr) && got) {
         buf.insert(buf.end(), chunk, chunk + got);

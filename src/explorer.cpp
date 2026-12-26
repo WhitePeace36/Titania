@@ -18,7 +18,9 @@
 #include "titania.h"
 #include "com.h"
 #include "proclist.h"
+#include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include <fcntl.h>
 #include <pthread.h>
@@ -830,6 +832,15 @@ public:
     HRESULT WINAPI PutProperty(WCHAR *prop, VAR val) override
     {
         if (!prop) return E_INVALIDARG;
+        struct SelfPin {
+            static DesktopDispatch *pin_add(DesktopDispatch *p) { p->AddRef(); return p; }
+            DesktopDispatch *s;
+            tt::UnwindUndo undo;
+            __attribute__((always_inline)) explicit SelfPin(DesktopDispatch *p)
+                : s(pin_add(p)), undo(s, [](void *x) { static_cast<DesktopDispatch *>(x)->Release(); }) {}
+            __attribute__((always_inline)) ~SelfPin() { undo.end(); s->Release(); }
+        };
+        SelfPin pin(this);
         auto *kp = new (std::nothrow) std::u16string();
         if (!kp) return E_OUTOFMEMORY;
         if (!exp_read_wstr(prop, *kp) || kp->empty()) { delete kp; return E_INVALIDARG; }
@@ -1117,7 +1128,21 @@ public:
             if (g_sw_next_cookie <= 0) g_sw_next_cookie = 1;
             g_sw_entries.push_back({ cookie, hwnd, cls, ref, {} });
         }
-        *c = cookie;
+        if (!tt_poke_copy(c, &cookie, sizeof cookie)) {
+            ExpDispRef *to_rel = nullptr;
+            {
+                tt::ScopedLock l(g_sw_lock);
+                for (auto it = g_sw_entries.begin(); it != g_sw_entries.end(); ++it) {
+                    if (it->cookie == cookie) {
+                        to_rel = it->disp;
+                        g_sw_entries.erase(it);
+                        break;
+                    }
+                }
+            }
+            if (to_rel) to_rel->drop();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI RegisterPending(LONG lThreadId, VAR *pvarloc, VAR *, int swClass, LONG *c) override
@@ -1213,7 +1238,10 @@ public:
             }
         }
         if (!found) return S_FALSE;
-        if (hwnd) *hwnd = found_hwnd;
+        if (hwnd && !tt_poke_copy(hwnd, &found_hwnd, sizeof found_hwnd)) {
+            if (snap) snap->drop();
+            return E_POINTER;
+        }
         if ((opts & 1 /* SWFO_NEEDDISPATCH */) && snap) {
             if (!out) { snap->drop(); return E_POINTER; }
             IDispatch_ *d = snap->ptr;
@@ -1222,7 +1250,15 @@ public:
                 { tt::AppCall app; d->AddRef(); }
                 undo_snap.end();
             }
-            *out = d;
+            if (!tt_poke_copy(out, &d, sizeof d)) {
+                if (d) {
+                    tt::UnwindUndo undo_snap(snap, [](void *p) { static_cast<ExpDispRef *>(p)->drop(); });
+                    tt::com_release_safe(d);
+                    undo_snap.end();
+                }
+                snap->drop();
+                return E_POINTER;
+            }
         }
         if (snap) snap->drop();
         return S_OK;

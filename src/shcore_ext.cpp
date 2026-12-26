@@ -22,6 +22,7 @@
 #include "util/call_refs.h"
 #include "util/live_com.h"
 #include "util/stream_copy.h"
+#include "util/try_shared.h"
 #include "util/unwind_lock.h"
 #include <algorithm>
 #include <atomic>
@@ -147,6 +148,7 @@ constexpr DWORD CTF_OLEINITIALIZE_ = 0x0800u;
 constexpr DWORD CTF_COINIT_MTA_    = 0x1000u;
 
 /* Refcounted COM holder backed by tt::ComBoxNode (nothrow, probed Release under AppCall, CallRefs-friendly). */
+static void sh_com_rel(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
 template <class T>
 void release_com_node(void *p)
 {
@@ -755,9 +757,8 @@ std::unordered_map<const void *, RandomAccessStreamObj *> &ras_live_map()
 }
 
 struct SharedMutex {
-    pthread_mutex_t mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    tt::CallMutex mu;
     SharedMutex() = default;
-    ~SharedMutex() { pthread_mutex_destroy(&mu); }
     SharedMutex(const SharedMutex &) = delete;
     SharedMutex &operator=(const SharedMutex &) = delete;
 };
@@ -792,8 +793,8 @@ struct PositionedInputStream final : IInputStream_ {
         }
     } closable{this};
 
-    PositionedInputStream(IStream_ *s, uint64_t off, std::shared_ptr<SharedMutex> io_mu)
-        : stm(tt::ComBoxNode<IStream_>::retain(s)), shared_io_mu(std::move(io_mu)), pos(off)
+    PositionedInputStream(tt::ComBoxNode<IStream_> *node, uint64_t off, std::shared_ptr<SharedMutex> io_mu)
+        : stm(node), shared_io_mu(std::move(io_mu)), pos(off)
     {
     }
     ~PositionedInputStream() { stm.reset(); pthread_mutex_destroy(&mu); }
@@ -829,8 +830,11 @@ struct PositionedInputStream final : IInputStream_ {
         if (!op || !tt_mem_writable(op, sizeof(void *))) return E_POINTER;
         *op = nullptr;
         if (!buffer || !tt_mem_readable(buffer, sizeof(void *))) return E_POINTER;
+        if (!tt_probe_com_slots(buffer, { 6, 8 })) return E_INVALIDARG;
 
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         tt::ComBoxNode<IStream_> *sh = nullptr;
         uint64_t cur_pos = 0;
         {
@@ -841,17 +845,21 @@ struct PositionedInputStream final : IInputStream_ {
         }
         refs.hold(sh, release_com_node<IStream_>);
         IStream_ *s = sh->ptr;
+        if (!tt_probe_com_slots(s, { 3, 5 })) return (HRESULT)0x8000FFFF;
 
         uint32_t cap = 0;
-        HRESULT hr = buffer->get_Capacity(&cap);
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = buffer->get_Capacity(&cap); }
         if (hr >= 0 && count > cap) hr = E_INVALIDARG;
         BYTE *dst = nullptr;
         if (hr >= 0) {
             void *ba = nullptr;
-            hr = buffer->QueryInterface(IID_IBufferByteAccess, &ba);
+            { tt::AppCall app; hr = buffer->QueryInterface(IID_IBufferByteAccess, &ba); }
             if (hr >= 0 && ba) {
-                hr = static_cast<IBufferByteAccess_ *>(ba)->Buffer(&dst);
-                static_cast<tt::IUnknown *>(ba)->Release();
+                refs.hold(ba, sh_com_rel);
+                if (!tt_probe_com_slots(ba, { 3 })) hr = (HRESULT)0x8000FFFF;
+                else { tt::AppCall app; hr = static_cast<IBufferByteAccess_ *>(ba)->Buffer(&dst); }
+                refs.undo(ba);
             }
         }
         ULONG got = 0;
@@ -861,17 +869,19 @@ struct PositionedInputStream final : IInputStream_ {
             } else if (count > 0 && (!dst || !tt_mem_writable(dst, count))) {
                 hr = E_POINTER;
             } else if (shared_io_mu) {
-                tt::UnwindLock ig(shared_io_mu->mu);
+                tt::CallLock<tt::CallMutex> ig(&shared_io_mu->mu);
                 uint64_t saved = 0;
-                bool have_saved = (s->Seek(0, 1 /* STREAM_SEEK_CUR */, &saved) >= 0);
-                hr = s->Seek((int64_t)cur_pos, 0 /* STREAM_SEEK_SET */, nullptr);
-                if (hr >= 0) hr = s->Read(dst, count, &got);
-                if (have_saved && saved <= (uint64_t)INT64_MAX) s->Seek((int64_t)saved, 0, nullptr);
+                bool have_saved = false;
+                { tt::CallOut out; have_saved = (s->Seek(0, 1 /* STREAM_SEEK_CUR */, &saved) >= 0); }
+                { tt::CallOut out; hr = s->Seek((int64_t)cur_pos, 0 /* STREAM_SEEK_SET */, nullptr); }
+                if (hr >= 0) { tt::CallOut out; hr = s->Read(dst, count, &got); }
+                if (have_saved && saved <= (uint64_t)INT64_MAX) { tt::CallOut out; s->Seek((int64_t)saved, 0, nullptr); }
             } else {
-                hr = s->Seek((int64_t)cur_pos, 0 /* STREAM_SEEK_SET */, nullptr);
-                if (hr >= 0) hr = s->Read(dst, count, &got);
+                { tt::AppCall app; hr = s->Seek((int64_t)cur_pos, 0 /* STREAM_SEEK_SET */, nullptr); }
+                if (hr >= 0) { tt::AppCall app; hr = s->Read(dst, count, &got); }
             }
-            if (hr >= 0) hr = buffer->put_Length(got);
+            if (hr >= 0 && got > count) got = count;
+            if (hr >= 0) { tt::AppCall app; hr = buffer->put_Length(got); }
         }
         refs.undo(sh);
         if (hr >= 0) {
@@ -882,8 +892,13 @@ struct PositionedInputStream final : IInputStream_ {
                 pos = next_pos;
             }
         }
-        *op = CompletedBufOp::create(hr < 0 ? hr : S_OK, hr < 0 ? nullptr : buffer);
-        return *op ? S_OK : E_OUTOFMEMORY;
+        CompletedBufOp *res = CompletedBufOp::create(hr < 0 ? hr : S_OK, hr < 0 ? nullptr : buffer);
+        if (!res) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(op, &res, sizeof res)) {
+            res->Release();
+            return E_POINTER;
+        }
+        return S_OK;
     }
 };
 
@@ -917,8 +932,8 @@ struct PositionedOutputStream final : IOutputStream_ {
         }
     } closable{this};
 
-    PositionedOutputStream(IStream_ *s, uint64_t off, std::shared_ptr<SharedMutex> io_mu)
-        : stm(tt::ComBoxNode<IStream_>::retain(s)), shared_io_mu(std::move(io_mu)), pos(off)
+    PositionedOutputStream(tt::ComBoxNode<IStream_> *node, uint64_t off, std::shared_ptr<SharedMutex> io_mu)
+        : stm(node), shared_io_mu(std::move(io_mu)), pos(off)
     {
     }
     ~PositionedOutputStream() { stm.reset(); pthread_mutex_destroy(&mu); }
@@ -954,8 +969,11 @@ struct PositionedOutputStream final : IOutputStream_ {
         if (!op || !tt_mem_writable(op, sizeof(void *))) return E_POINTER;
         *op = nullptr;
         if (!buffer || !tt_mem_readable(buffer, sizeof(void *))) return E_POINTER;
+        if (!tt_probe_com_slots(buffer, { 6, 7 })) return E_INVALIDARG;
 
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         tt::ComBoxNode<IStream_> *sh = nullptr;
         uint64_t cur_pos = 0;
         {
@@ -966,19 +984,21 @@ struct PositionedOutputStream final : IOutputStream_ {
         }
         refs.hold(sh, release_com_node<IStream_>);
         IStream_ *s = sh->ptr;
+        if (!tt_probe_com_slots(s, { 4, 5 })) return (HRESULT)0x8000FFFF;
         uint32_t len = 0, cap = 0;
-        HRESULT hr = buffer->get_Length(&len);
-        if (hr >= 0) hr = buffer->get_Capacity(&cap);
-        if (hr >= 0 && len > cap) {
-            return E_INVALIDARG;
-        }
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = buffer->get_Length(&len); }
+        if (hr >= 0) { tt::AppCall app; hr = buffer->get_Capacity(&cap); }
+        if (hr >= 0 && len > cap) return E_INVALIDARG;
         BYTE *src = nullptr;
         if (hr >= 0) {
             void *ba = nullptr;
-            hr = buffer->QueryInterface(IID_IBufferByteAccess, &ba);
+            { tt::AppCall app; hr = buffer->QueryInterface(IID_IBufferByteAccess, &ba); }
             if (hr >= 0 && ba) {
-                hr = static_cast<IBufferByteAccess_ *>(ba)->Buffer(&src);
-                static_cast<tt::IUnknown *>(ba)->Release();
+                refs.hold(ba, sh_com_rel);
+                if (!tt_probe_com_slots(ba, { 3 })) hr = (HRESULT)0x8000FFFF;
+                else { tt::AppCall app; hr = static_cast<IBufferByteAccess_ *>(ba)->Buffer(&src); }
+                refs.undo(ba);
             }
         }
         ULONG written = 0;
@@ -990,16 +1010,18 @@ struct PositionedOutputStream final : IOutputStream_ {
             } else if (!src || !tt_mem_readable(src, len)) {
                 hr = E_POINTER;
             } else if (shared_io_mu) {
-                tt::UnwindLock ig(shared_io_mu->mu);
+                tt::CallLock<tt::CallMutex> ig(&shared_io_mu->mu);
                 uint64_t saved = 0;
-                bool have_saved = (s->Seek(0, 1 /* STREAM_SEEK_CUR */, &saved) >= 0);
-                hr = s->Seek((int64_t)cur_pos, 0, nullptr);
-                if (hr >= 0) hr = s->Write(src, len, &written);
-                if (have_saved && saved <= (uint64_t)INT64_MAX) s->Seek((int64_t)saved, 0, nullptr);
+                bool have_saved = false;
+                { tt::CallOut out; have_saved = (s->Seek(0, 1 /* STREAM_SEEK_CUR */, &saved) >= 0); }
+                { tt::CallOut out; hr = s->Seek((int64_t)cur_pos, 0, nullptr); }
+                if (hr >= 0) { tt::CallOut out; hr = s->Write(src, len, &written); }
+                if (have_saved && saved <= (uint64_t)INT64_MAX) { tt::CallOut out; s->Seek((int64_t)saved, 0, nullptr); }
             } else {
-                hr = s->Seek((int64_t)cur_pos, 0, nullptr);
-                if (hr >= 0) hr = s->Write(src, len, &written);
+                { tt::AppCall app; hr = s->Seek((int64_t)cur_pos, 0, nullptr); }
+                if (hr >= 0) { tt::AppCall app; hr = s->Write(src, len, &written); }
             }
+            if (hr >= 0 && written > len) written = len;
         }
         refs.undo(sh);
         if (hr >= 0) {
@@ -1010,8 +1032,13 @@ struct PositionedOutputStream final : IOutputStream_ {
                 pos = next_pos;
             }
         }
-        *op = new (std::nothrow) CompletedU32Op(hr < 0 ? hr : S_OK, written);
-        return *op ? S_OK : E_OUTOFMEMORY;
+        auto *res = new (std::nothrow) CompletedU32Op(hr < 0 ? hr : S_OK, written);
+        if (!res) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(op, &res, sizeof res)) {
+            res->Release();
+            return E_POINTER;
+        }
+        return S_OK;
     }
 
     HRESULT WINAPI FlushAsync(IAsyncOpBool_ **op) override
@@ -1019,6 +1046,8 @@ struct PositionedOutputStream final : IOutputStream_ {
         if (!op || !tt_mem_writable(op, sizeof(void *))) return E_POINTER;
         *op = nullptr;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         tt::ComBoxNode<IStream_> *sh = nullptr;
         {
             tt::ScopedLock g(mu);
@@ -1026,11 +1055,24 @@ struct PositionedOutputStream final : IOutputStream_ {
             sh = stm.pin();
         }
         refs.hold(sh, release_com_node<IStream_>);
-        HRESULT hr;
-        { tt::AppCall app; hr = sh->ptr->Commit(0); }
+        if (!tt_probe_com_slots(sh->ptr, { 8 })) return (HRESULT)0x8000FFFF;
+        HRESULT hr = E_FAIL;
+        if (shared_io_mu) {
+            tt::CallLock<tt::CallMutex> ig(&shared_io_mu->mu);
+            tt::CallOut out;
+            hr = sh->ptr->Commit(0);
+        } else {
+            tt::AppCall app;
+            hr = sh->ptr->Commit(0);
+        }
         refs.undo(sh);
-        *op = new (std::nothrow) CompletedBoolOp(hr < 0 ? hr : S_OK, hr >= 0 ? 1 : 0);
-        return *op ? S_OK : E_OUTOFMEMORY;
+        auto *res = new (std::nothrow) CompletedBoolOp(hr < 0 ? hr : S_OK, hr >= 0 ? 1 : 0);
+        if (!res) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(op, &res, sizeof res)) {
+            res->Release();
+            return E_POINTER;
+        }
+        return S_OK;
     }
 };
 
@@ -1093,18 +1135,33 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         }
     } closable{this};
 
-    explicit RandomAccessStreamObj(IStream_ *s) : stm(tt::ComBoxNode<IStream_>::retain(s))
+    RandomAccessStreamObj(tt::ComBoxNode<IStream_> *node, std::shared_ptr<SharedMutex> m, bool cr, bool cw)
+        : io_mu(std::move(m)), stm(node), can_read(cr), can_write(cw)
     {
-        if (auto *m = new (std::nothrow) SharedMutex()) io_mu.reset(m);
-        if (stm) {
-            STATSTG_ st;
-            memset(&st, 0, sizeof(st));
-            if (stm.get()->Stat(&st, 1 /* STATFLAG_NONAME */) >= 0 && st.grfMode != 0) {
+    }
+    static RandomAccessStreamObj *create(IStream_ *s, bool query_stat = true, bool init_cr = true, bool init_cw = true)
+    {
+        tt::CallRefs refs;
+        auto *node = tt::ComBoxNode<IStream_>::retain(s);
+        if (!node) return nullptr;
+        refs.hold(node, release_com_node<IStream_>);
+        bool cr = init_cr, cw = init_cw;
+        if (query_stat && tt_probe_com_slots(s, { 12 }, false)) {
+            STATSTG_ st{};
+            HRESULT shr = E_FAIL;
+            { tt::AppCall app; shr = s->Stat(&st, 1 /* STATFLAG_NONAME */); }
+            if (shr >= 0 && st.grfMode != 0) {
                 DWORD rw = st.grfMode & 3u;
-                can_read = (rw != 1u /* STGM_WRITE */);
-                can_write = (rw == 1u || rw == 2u /* STGM_READWRITE */);
+                cr = (rw != 1u /* STGM_WRITE */);
+                cw = (rw == 1u || rw == 2u /* STGM_READWRITE */);
             }
         }
+        auto m = tt::try_make_shared<SharedMutex>();
+        if (!m) return nullptr;
+        auto *obj = new (std::nothrow) RandomAccessStreamObj(node, std::move(m), cr, cw);
+        if (!obj) return nullptr;
+        refs.give(node);
+        return obj;
     }
     ~RandomAccessStreamObj()
     {
@@ -1190,26 +1247,37 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
     HRESULT WINAPI get_Size(uint64_t *value) override
     {
         if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         IStream_ *s = acquire_stream();
         if (!s) return RO_E_CLOSED_;
-        STATSTG_ st;
-        memset(&st, 0, sizeof(st));
-        HRESULT hr = s->Stat(&st, 1);
-        s->Release();
-        if (hr >= 0) *value = st.cbSize;
+        refs.hold(s, sh_com_rel);
+        if (!tt_probe_com_slots(s, { 12 })) return (HRESULT)0x8000FFFF;
+        STATSTG_ st{};
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = s->Stat(&st, 1); }
+        refs.undo(s);
+        if (hr >= 0 && !tt_poke_copy(value, &st.cbSize, sizeof st.cbSize)) return E_POINTER;
         return hr;
     }
     HRESULT WINAPI put_Size(uint64_t value) override
     {
         if (!can_write) return E_ACCESSDENIED_;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         IStream_ *s = acquire_stream();
         if (!s) return RO_E_CLOSED_;
-        HRESULT hr;
+        refs.hold(s, sh_com_rel);
+        if (!tt_probe_com_slots(s, { 6 })) return (HRESULT)0x8000FFFF;
+        HRESULT hr = E_FAIL;
         {
-            tt::UnwindLock ig(io_mu->mu);
+            tt::CallLock<tt::CallMutex> ig(&io_mu->mu);
+            tt::CallOut out;
             hr = s->SetSize(value);
         }
-        s->Release();
+        refs.undo(s);
         return hr;
     }
     HRESULT WINAPI GetInputStreamAt(uint64_t position, IInputStream_ **stream) override
@@ -1218,10 +1286,12 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         *stream = nullptr;
         if (!can_read) return E_ACCESSDENIED_;
         if (position > (uint64_t)INT64_MAX) return E_INVALIDARG;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         IStream_ *s = acquire_stream();
         if (!s) return RO_E_CLOSED_;
-        tt::CallRefs refs;
-        refs.hold(s, [](void *p) { tt::com_release_safe(static_cast<IStream_ *>(p)); });
+        refs.hold(s, sh_com_rel);
         IStream_ *cloned = nullptr;
         HRESULT chr = E_FAIL;
         if (tt_probe_com_slots(s, { 13 }, false)) {
@@ -1230,18 +1300,24 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         }
         PositionedInputStream *obj = nullptr;
         if (chr >= 0 && cloned) {
-            refs.hold(cloned, [](void *p) { tt::com_release_safe(static_cast<IStream_ *>(p)); });
-            obj = new (std::nothrow) PositionedInputStream(cloned, position, nullptr);
+            refs.hold(cloned, sh_com_rel);
+            auto *node = tt::ComBoxNode<IStream_>::retain(cloned);
+            if (!node) return E_OUTOFMEMORY;
+            refs.hold(node, release_com_node<IStream_>);
+            obj = new (std::nothrow) PositionedInputStream(node, position, nullptr);
+            if (obj) { refs.give(node); refs.hold(obj); }
             refs.undo(cloned);
         } else {
-            obj = new (std::nothrow) PositionedInputStream(s, position, io_mu);
+            auto *node = tt::ComBoxNode<IStream_>::retain(s);
+            if (!node) return E_OUTOFMEMORY;
+            refs.hold(node, release_com_node<IStream_>);
+            obj = new (std::nothrow) PositionedInputStream(node, position, io_mu);
+            if (obj) { refs.give(node); refs.hold(obj); }
         }
         refs.undo(s);
-        if (!obj || !obj->stm) {
-            if (obj) obj->Release();
-            return E_OUTOFMEMORY;
-        }
-        *stream = obj;
+        if (!obj) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(stream, &obj, sizeof obj)) return E_POINTER;
+        refs.give(obj);
         return S_OK;
     }
     HRESULT WINAPI GetOutputStreamAt(uint64_t position, IOutputStream_ **stream) override
@@ -1250,10 +1326,12 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         *stream = nullptr;
         if (!can_write) return E_ACCESSDENIED_;
         if (position > (uint64_t)INT64_MAX) return E_INVALIDARG;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         IStream_ *s = acquire_stream();
         if (!s) return RO_E_CLOSED_;
-        tt::CallRefs refs;
-        refs.hold(s, [](void *p) { tt::com_release_safe(static_cast<IStream_ *>(p)); });
+        refs.hold(s, sh_com_rel);
         IStream_ *cloned = nullptr;
         HRESULT chr = E_FAIL;
         if (tt_probe_com_slots(s, { 13 }, false)) {
@@ -1262,68 +1340,92 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         }
         PositionedOutputStream *obj = nullptr;
         if (chr >= 0 && cloned) {
-            refs.hold(cloned, [](void *p) { tt::com_release_safe(static_cast<IStream_ *>(p)); });
-            obj = new (std::nothrow) PositionedOutputStream(cloned, position, nullptr);
+            refs.hold(cloned, sh_com_rel);
+            auto *node = tt::ComBoxNode<IStream_>::retain(cloned);
+            if (!node) return E_OUTOFMEMORY;
+            refs.hold(node, release_com_node<IStream_>);
+            obj = new (std::nothrow) PositionedOutputStream(node, position, nullptr);
+            if (obj) { refs.give(node); refs.hold(obj); }
             refs.undo(cloned);
         } else {
-            obj = new (std::nothrow) PositionedOutputStream(s, position, io_mu);
+            auto *node = tt::ComBoxNode<IStream_>::retain(s);
+            if (!node) return E_OUTOFMEMORY;
+            refs.hold(node, release_com_node<IStream_>);
+            obj = new (std::nothrow) PositionedOutputStream(node, position, io_mu);
+            if (obj) { refs.give(node); refs.hold(obj); }
         }
         refs.undo(s);
-        if (!obj || !obj->stm) {
-            if (obj) obj->Release();
-            return E_OUTOFMEMORY;
-        }
-        *stream = obj;
+        if (!obj) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(stream, &obj, sizeof obj)) return E_POINTER;
+        refs.give(obj);
         return S_OK;
     }
     HRESULT WINAPI get_Position(uint64_t *value) override
     {
         if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         IStream_ *s = acquire_stream();
         if (!s) return RO_E_CLOSED_;
+        refs.hold(s, sh_com_rel);
+        if (!tt_probe_com_slots(s, { 5 })) return (HRESULT)0x8000FFFF;
         uint64_t cur = 0;
-        HRESULT hr;
+        HRESULT hr = E_FAIL;
         {
-            tt::UnwindLock ig(io_mu->mu);
+            tt::CallLock<tt::CallMutex> ig(&io_mu->mu);
+            tt::CallOut out;
             hr = s->Seek(0, 1 /* STREAM_SEEK_CUR */, &cur);
         }
-        s->Release();
-        if (hr >= 0) *value = cur;
+        refs.undo(s);
+        if (hr >= 0 && !tt_poke_copy(value, &cur, sizeof cur)) return E_POINTER;
         return hr;
     }
     HRESULT WINAPI Seek(uint64_t position) override
     {
         if (position > (uint64_t)INT64_MAX) return E_INVALIDARG;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         IStream_ *s = acquire_stream();
         if (!s) return RO_E_CLOSED_;
-        HRESULT hr;
+        refs.hold(s, sh_com_rel);
+        if (!tt_probe_com_slots(s, { 5 })) return (HRESULT)0x8000FFFF;
+        HRESULT hr = E_FAIL;
         {
-            tt::UnwindLock ig(io_mu->mu);
+            tt::CallLock<tt::CallMutex> ig(&io_mu->mu);
+            tt::CallOut out;
             hr = s->Seek((int64_t)position, 0 /* STREAM_SEEK_SET */, nullptr);
         }
-        s->Release();
+        refs.undo(s);
         return hr;
     }
     HRESULT WINAPI CloneStream(IRandomAccessStream_ **stream) override
     {
         if (!stream || !tt_mem_writable(stream, sizeof(void *))) return E_POINTER;
         *stream = nullptr;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        const bool cr = can_read;
+        const bool cw = can_write;
         IStream_ *s = acquire_stream();
         if (!s) return RO_E_CLOSED_;
+        refs.hold(s, sh_com_rel);
+        if (!tt_probe_com_slots(s, { 13 })) return (HRESULT)0x8000FFFF;
         IStream_ *cloned = nullptr;
-        HRESULT hr = s->Clone(&cloned);
-        s->Release();
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = s->Clone(&cloned); }
+        refs.undo(s);
         if (hr < 0 || !cloned) return hr < 0 ? hr : E_FAIL;
-        auto *obj = new (std::nothrow) RandomAccessStreamObj(cloned);
-        cloned->Release();
-        if (!obj || !obj->io_mu || !obj->stm) {
-            if (obj) obj->Release();
-            return E_OUTOFMEMORY;
-        }
-        obj->can_read = can_read;
-        obj->can_write = can_write;
+        refs.hold(cloned, sh_com_rel);
+        auto *obj = RandomAccessStreamObj::create(cloned, false, cr, cw);
+        if (obj) refs.hold(obj);
+        refs.undo(cloned);
+        if (!obj) return E_OUTOFMEMORY;
         obj->publish();
-        *stream = obj;
+        if (!tt_poke_copy(stream, &obj, sizeof obj)) return E_POINTER;
+        refs.give(obj);
         return S_OK;
     }
     HRESULT WINAPI get_CanRead(BYTE *value) override
@@ -1352,19 +1454,28 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         if (!op || !tt_mem_writable(op, sizeof(void *))) return E_POINTER;
         *op = nullptr;
         if (!buffer || !tt_mem_readable(buffer, sizeof(void *))) return E_POINTER;
+        if (!tt_probe_com_slots(buffer, { 6, 8 })) return E_INVALIDARG;
         if (!can_read) return E_ACCESSDENIED_;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         IStream_ *s = acquire_stream();
         if (!s) return RO_E_CLOSED_;
+        refs.hold(s, sh_com_rel);
+        if (!tt_probe_com_slots(s, { 3 })) return (HRESULT)0x8000FFFF;
         uint32_t cap = 0;
-        HRESULT hr = buffer->get_Capacity(&cap);
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = buffer->get_Capacity(&cap); }
         if (hr >= 0 && count > cap) hr = E_INVALIDARG;
         BYTE *dst = nullptr;
         if (hr >= 0) {
             void *ba = nullptr;
-            hr = buffer->QueryInterface(IID_IBufferByteAccess, &ba);
+            { tt::AppCall app; hr = buffer->QueryInterface(IID_IBufferByteAccess, &ba); }
             if (hr >= 0 && ba) {
-                hr = static_cast<IBufferByteAccess_ *>(ba)->Buffer(&dst);
-                static_cast<tt::IUnknown *>(ba)->Release();
+                refs.hold(ba, sh_com_rel);
+                if (!tt_probe_com_slots(ba, { 3 })) hr = (HRESULT)0x8000FFFF;
+                else { tt::AppCall app; hr = static_cast<IBufferByteAccess_ *>(ba)->Buffer(&dst); }
+                refs.undo(ba);
             }
         }
         if (hr >= 0) {
@@ -1373,15 +1484,22 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
             } else {
                 ULONG got = 0;
                 {
-                    tt::UnwindLock ig(io_mu->mu);
+                    tt::CallLock<tt::CallMutex> ig(&io_mu->mu);
+                    tt::CallOut out;
                     hr = s->Read(dst, count, &got);
                 }
-                if (hr >= 0) hr = buffer->put_Length(got);
+                if (hr >= 0 && got > count) got = count;
+                if (hr >= 0) { tt::AppCall app; hr = buffer->put_Length(got); }
             }
         }
-        s->Release();
-        *op = CompletedBufOp::create(hr < 0 ? hr : S_OK, hr < 0 ? nullptr : buffer);
-        return *op ? S_OK : E_OUTOFMEMORY;
+        refs.undo(s);
+        CompletedBufOp *res = CompletedBufOp::create(hr < 0 ? hr : S_OK, hr < 0 ? nullptr : buffer);
+        if (!res) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(op, &res, sizeof res)) {
+            res->Release();
+            return E_POINTER;
+        }
+        return S_OK;
     }
 
     HRESULT write_async(IBuffer_ *buffer, IAsyncOpProgU32_ **op)
@@ -1389,23 +1507,29 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         if (!op || !tt_mem_writable(op, sizeof(void *))) return E_POINTER;
         *op = nullptr;
         if (!buffer || !tt_mem_readable(buffer, sizeof(void *))) return E_POINTER;
+        if (!tt_probe_com_slots(buffer, { 6, 7 })) return E_INVALIDARG;
         if (!can_write) return E_ACCESSDENIED_;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         IStream_ *s = acquire_stream();
         if (!s) return RO_E_CLOSED_;
+        refs.hold(s, sh_com_rel);
+        if (!tt_probe_com_slots(s, { 4 })) return (HRESULT)0x8000FFFF;
         uint32_t len = 0, cap = 0;
-        HRESULT hr = buffer->get_Length(&len);
-        if (hr >= 0) hr = buffer->get_Capacity(&cap);
-        if (hr >= 0 && len > cap) {
-            s->Release();
-            return E_INVALIDARG;
-        }
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = buffer->get_Length(&len); }
+        if (hr >= 0) { tt::AppCall app; hr = buffer->get_Capacity(&cap); }
+        if (hr >= 0 && len > cap) return E_INVALIDARG;
         BYTE *src = nullptr;
         if (hr >= 0) {
             void *ba = nullptr;
-            hr = buffer->QueryInterface(IID_IBufferByteAccess, &ba);
+            { tt::AppCall app; hr = buffer->QueryInterface(IID_IBufferByteAccess, &ba); }
             if (hr >= 0 && ba) {
-                hr = static_cast<IBufferByteAccess_ *>(ba)->Buffer(&src);
-                static_cast<tt::IUnknown *>(ba)->Release();
+                refs.hold(ba, sh_com_rel);
+                if (!tt_probe_com_slots(ba, { 3 })) hr = (HRESULT)0x8000FFFF;
+                else { tt::AppCall app; hr = static_cast<IBufferByteAccess_ *>(ba)->Buffer(&src); }
+                refs.undo(ba);
             }
         }
         ULONG written = 0;
@@ -1414,13 +1538,20 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
                 /* 0-byte write must not extend stream size past EOF (Win11 InMemoryRandomAccessStream). */
             } else if (!src || !tt_mem_readable(src, len)) hr = E_POINTER;
             else {
-                tt::UnwindLock ig(io_mu->mu);
+                tt::CallLock<tt::CallMutex> ig(&io_mu->mu);
+                tt::CallOut out;
                 hr = s->Write(src, len, &written);
             }
+            if (hr >= 0 && written > len) written = len;
         }
-        s->Release();
-        *op = new (std::nothrow) CompletedU32Op(hr < 0 ? hr : S_OK, written);
-        return *op ? S_OK : E_OUTOFMEMORY;
+        refs.undo(s);
+        auto *res = new (std::nothrow) CompletedU32Op(hr < 0 ? hr : S_OK, written);
+        if (!res) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(op, &res, sizeof res)) {
+            res->Release();
+            return E_POINTER;
+        }
+        return S_OK;
     }
 
     HRESULT flush_async(IAsyncOpBool_ **op)
@@ -1428,16 +1559,27 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         if (!op || !tt_mem_writable(op, sizeof(void *))) return E_POINTER;
         *op = nullptr;
         if (!can_write) return E_ACCESSDENIED_;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         IStream_ *s = acquire_stream();
         if (!s) return RO_E_CLOSED_;
-        HRESULT hr;
+        refs.hold(s, sh_com_rel);
+        if (!tt_probe_com_slots(s, { 8 })) return (HRESULT)0x8000FFFF;
+        HRESULT hr = E_FAIL;
         {
-            tt::UnwindLock ig(io_mu->mu);
+            tt::CallLock<tt::CallMutex> ig(&io_mu->mu);
+            tt::CallOut out;
             hr = s->Commit(0);
         }
-        s->Release();
-        *op = new (std::nothrow) CompletedBoolOp(hr < 0 ? hr : S_OK, hr >= 0 ? 1 : 0);
-        return *op ? S_OK : E_OUTOFMEMORY;
+        refs.undo(s);
+        auto *res = new (std::nothrow) CompletedBoolOp(hr < 0 ? hr : S_OK, hr >= 0 ? 1 : 0);
+        if (!res) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(op, &res, sizeof res)) {
+            res->Release();
+            return E_POINTER;
+        }
+        return S_OK;
     }
 };
 
@@ -1524,7 +1666,7 @@ struct SyncCompletedWaiter final : IAsyncCompletedHandler_ {
     }
 };
 
-static void sh_com_rel(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+/* sh_com_rel defined above */
 
 template <class OpT>
 HRESULT wait_winrt_op(OpT *op)
@@ -1787,7 +1929,7 @@ struct StreamOverRas final : tt::LiveCom<StreamOverRas, IStream_> {
         if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(uint64_t))) return STG_E_INVALIDPOINTER_;
         if (!pstm || !tt_mem_readable(pstm, sizeof(void *))) return STG_E_INVALIDPOINTER_;
         uint64_t total_rd = 0, total_wr = 0;
-        BYTE tmp[16384];
+        BYTE tmp[2048];
         HRESULT hr = S_OK;
         tt::CallRefs refs; AddRef(); refs.hold(this);   /* the program's random access stream or target can drop the last one */
         /* the same bytes: this stream or a second one on ras (which has one position), or a clone */
@@ -1939,22 +2081,22 @@ static WINAPI DWORD sh_thread_with_handle_entry(void *param)
     tt::IUnknown *pref = a->pref;
     delete a;
 
-    bool ole_init = false;
-    bool co_init = false;
+    tt::CallRefs refs;
     if (flags & CTF_OLEINITIALIZE_) {
-        if (OLE(OleInitialize, HRESULT, void *)(nullptr) >= 0) ole_init = true;
+        if (OLE(OleInitialize, HRESULT, void *)(nullptr) >= 0)
+            refs.hold((void *)1, [](void *) { OLE(OleUninitialize, void, void)(); });
     } else if (flags & (CTF_COINIT_STA_ | CTF_COINIT_MTA_)) {
         DWORD co_flags = (flags & CTF_COINIT_MTA_) ? 0u /* COINIT_MULTITHREADED */ : 2u /* COINIT_APARTMENTTHREADED */;
-        if (OLE(CoInitializeEx, HRESULT, void *, DWORD)(nullptr, co_flags) >= 0) co_init = true;
+        if (OLE(CoInitializeEx, HRESULT, void *, DWORD)(nullptr, co_flags) >= 0)
+            refs.hold((void *)1, [](void *) { OLE(CoUninitialize, void, void)(); });
     }
+    if (pref) refs.hold(pref, sh_com_rel);
+    if (tref) refs.hold(tref, sh_com_rel);
+    if (ready) refs.hold(ready, [](void *ev) { K32(SetEvent, BOOL, HANDLE)((HANDLE)ev); });
     if (sync && tt_code_callable((const void *)sync)) { tt::AppCall app; sync(data); }
-    if (ready) K32(SetEvent, BOOL, HANDLE)(ready);
+    if (ready) refs.undo(ready);
     DWORD ret = 0;
     if (proc && tt_code_callable((const void *)proc)) { tt::AppCall app; ret = proc(data); }
-    if (ole_init) OLE(OleUninitialize, void, void)();
-    else if (co_init) OLE(CoUninitialize, void, void)();
-    tt::com_release_safe(tref);
-    tt::com_release_safe(pref);
     return ret;
 }
 
@@ -2077,15 +2219,14 @@ static WINAPI HRESULT tt_CreateRandomAccessStreamOverStream(IStream_ *stream, in
     *ppv = nullptr;
     if (!stream || !tt_probe_com_iface(stream, 14, true)) return E_INVALIDARG;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    GUID iid;
+    memcpy(&iid, riid, sizeof iid);
     if (options != 0 /* BSOS_DEFAULT */ && options != 1 /* BSOS_PREFERDESTINATIONSTREAM */) return E_INVALIDARG;
 
-    auto *obj = new (std::nothrow) RandomAccessStreamObj(stream);
-    if (!obj || !obj->io_mu || !obj->stm) {
-        if (obj) obj->Release();
-        return E_OUTOFMEMORY;
-    }
+    auto *obj = RandomAccessStreamObj::create(stream, true, true, true);
+    if (!obj) return E_OUTOFMEMORY;
     obj->publish();
-    HRESULT hr = obj->QueryInterface(*riid, ppv);
+    HRESULT hr = obj->QueryInterface(iid, ppv);
     obj->Release();
     return hr;
 }
@@ -2095,6 +2236,8 @@ static WINAPI HRESULT tt_CreateRandomAccessStreamOnFile(const WCHAR *filePath, D
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     if (!filePath || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    GUID iid;
+    memcpy(&iid, riid, sizeof iid);
     if (accessMode > 1u) return E_INVALIDARG;
     size_t len = 0;
     if (!tt_safe_cwcsnlen(filePath, 32768, &len) || len == 0) return E_INVALIDARG;
@@ -2106,18 +2249,14 @@ static WINAPI HRESULT tt_CreateRandomAccessStreamOnFile(const WCHAR *filePath, D
     if (!create_fn) return E_FAIL;
     HRESULT hr = create_fn(filePath, mode, 0x80 /* FILE_ATTRIBUTE_NORMAL */, FALSE, nullptr, &stm);
     if (hr < 0 || !stm) return hr < 0 ? hr : E_FAIL;
-    auto *obj = new (std::nothrow) RandomAccessStreamObj(stm);
-    stm->Release();
-    if (!obj || !obj->io_mu || !obj->stm) {
-        if (obj) obj->Release();
-        return E_OUTOFMEMORY;
-    }
-    obj->can_read = true;
-    obj->can_write = (accessMode == 1u);
+    tt::CallRefs refs;
+    refs.hold(stm, sh_com_rel);
+    auto *obj = RandomAccessStreamObj::create(stm, false, true, accessMode == 1u);
+    if (obj) refs.hold(obj);
+    refs.undo(stm);
+    if (!obj) return E_OUTOFMEMORY;
     obj->publish();
-    hr = obj->QueryInterface(*riid, ppv);
-    obj->Release();
-    return hr;
+    return obj->QueryInterface(iid, ppv);
 }
 
 static WINAPI HRESULT tt_CreateStreamOverRandomAccessStream(tt::IUnknown *ras, const GUID *riid, void **ppv)
@@ -2388,13 +2527,14 @@ static WINAPI HRESULT tt_IStream_Copy(IStream_ *from, IStream_ *to, DWORD cb)
     }
     /* Fallback chunked Read/Write loop for IStream implementations where CopyTo returns E_NOTIMPL */
     if (!tt_probe_com_slots(from, { 3 }, false)) return E_INVALIDARG;
-    BYTE buf[16384];
+    BYTE buf[2048];
     DWORD remaining = cb;
     while (remaining > 0) {
         ULONG want = remaining < sizeof(buf) ? remaining : (ULONG)sizeof(buf);
         ULONG got = 0, put_n = 0;
         { tt::AppCall app; hr = from->Read(buf, want, &got); }
         if (hr < 0) return hr;
+        if (got > want) return E_FAIL;
         if (got == 0) break;
         if (!tt_probe_com_slots(to, { 4 }, false)) return E_INVALIDARG;
         { tt::AppCall app; hr = to->Write(buf, got, &put_n); }
@@ -2473,36 +2613,46 @@ static WINAPI BOOL tt_SHCreateThreadWithHandle(DWORD (WINAPI *proc)(void *), voi
             return TRUE;
         }
     }
+    tt::CallRefs refs;
+    if (ready) refs.hold(ready, [](void *ev) { K32(CloseHandle, BOOL, HANDLE)((HANDLE)ev); });
     tt::IUnknown *tref = nullptr;
     tt::IUnknown *pref = nullptr;
     if (flags & CTF_THREAD_REF_) {
         auto gtr = SHL_API("shlwapi", SHGetThreadRef, HRESULT, tt::IUnknown **);
-        if (gtr) gtr(&tref);
+        if (gtr && gtr(&tref) >= 0 && tref) refs.hold(tref, sh_com_rel);
     }
     if (flags & CTF_PROCESS_REF_) {
         auto gpr = SHL_API("shcore", GetProcessReference, HRESULT, tt::IUnknown **);
-        if (gpr) gpr(&pref);
+        if (gpr && gpr(&pref) >= 0 && pref) refs.hold(pref, sh_com_rel);
     }
     auto *args = new (std::nothrow) ThreadWithHandleArgs{ proc, sync, data, flags, ready, tref, pref };
     HANDLE h = args ? K32(CreateThread, HANDLE, void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)(
         nullptr, 0, sh_thread_with_handle_entry, args, 0, nullptr) : nullptr;
     if (!h) {
         delete args;
-        if (ready) K32(CloseHandle, BOOL, HANDLE)(ready);
-        tt::com_release_safe(tref);
-        tt::com_release_safe(pref);
+        if (pref) refs.undo(pref);
+        if (tref) refs.undo(tref);
+        if (ready) refs.undo(ready);
         if (!(flags & CTF_INSIST_)) return FALSE;
         if (sync) { tt::AppCall app; sync(data); }
         { tt::AppCall app; proc(data); }
         return TRUE;
     }
+    if (pref) refs.give(pref);
+    if (tref) refs.give(tref);
     if (ready) {
         HANDLE hs[2] = { ready, h };
         K32(WaitForMultipleObjects, DWORD, DWORD, const HANDLE *, BOOL, DWORD)(2, hs, FALSE, 0xFFFFFFFFu);
-        K32(CloseHandle, BOOL, HANDLE)(ready);
+        refs.undo(ready);
     }
-    if (pHandle) *pHandle = h;
-    else K32(CloseHandle, BOOL, HANDLE)(h);
+    if (pHandle) {
+        if (!tt_poke_copy(pHandle, &h, sizeof h)) {
+            K32(CloseHandle, BOOL, HANDLE)(h);
+            return FALSE;
+        }
+    } else {
+        K32(CloseHandle, BOOL, HANDLE)(h);
+    }
     return TRUE;
 }
 

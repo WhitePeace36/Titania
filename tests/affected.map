@@ -15450,3 +15450,12 @@ src/proclist.cpp              ^test_h16_abi_str_1440\b
 src/directml.cpp              ^test_h16_abi_str_1440\b
 src/fwpuclnt.cpp              ^test_h16_abi_str_1440\b
 src/user32_display.cpp        ^(test_h16_abi_str_1440|display)\b
+src/shcore_ext.cpp                   ^test_h16i_shl_1440\b
+src/explorer.cpp                     ^test_h16i_shl_1440\b
+src/shell32_fs.cpp                   ^test_h16i_shl_1440\b
+src/shlwapi_misc.cpp                 ^test_h16i_shl_1440\b
+src/msi_api.cpp                      ^test_h16i_shl_1440\b
+src/msi_product.cpp                  ^test_h16i_shl_1440\b
+src/shelllink.cpp                    ^test_h16i_shl_1440\b
+src/shell_fileop.cpp                 ^test_h16i_shl_1440\b
+tests/test_h16i_shl_1440.c           ^test_h16i_shl_1440\b

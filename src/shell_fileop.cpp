@@ -9,6 +9,7 @@
 #include "user.h"
 #include "util/find_end.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/unwind_undo.h"
 #include "util/k32_alloc.h"
 #include "util/copy_over.h"
@@ -71,21 +72,24 @@ static WINAPI BOOL tt_SetDlgItemTextA(HWND dlg, int id, LPCSTR s)
 static WINAPI UINT tt_GetDlgItemTextW(HWND dlg, int id, LPWSTR b, int n)
 {
     typedef int (WINAPI *gwt_t)(HWND, LPWSTR, int);
-    if (b && n > 0) b[0] = 0;
+    WCHAR z = 0;
+    if (b && n > 0 && !tt_poke_copy(b, &z, sizeof z)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
     HWND h = tt_GetDlgItem(dlg, id);
     return h ? (UINT)api<gwt_t>("user32", "GetWindowTextW")(h, b, n) : 0;
 }
 static WINAPI UINT tt_GetDlgItemTextA(HWND dlg, int id, LPSTR b, int n)
 {
     typedef int (WINAPI *gwt_t)(HWND, LPSTR, int);
-    if (b && n > 0) b[0] = 0;
+    char z = 0;
+    if (b && n > 0 && !tt_poke_copy(b, &z, sizeof z)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
     HWND h = tt_GetDlgItem(dlg, id);
     return h ? (UINT)api<gwt_t>("user32", "GetWindowTextA")(h, b, n) : 0;
 }
 static WINAPI UINT tt_GetDlgItemInt(HWND dlg, int id, BOOL *ok, BOOL sign)
 {
     WCHAR b[65] = {};
-    if (ok) *ok = FALSE;
+    BOOL f = FALSE;
+    if (ok && !tt_poke_copy(ok, &f, sizeof f)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
     if (!tt_GetDlgItemTextW(dlg, id, b, 64)) return 0;
     b[64] = 0;
     const WCHAR *p = b;
@@ -101,7 +105,8 @@ static WINAPI UINT tt_GetDlgItemInt(HWND dlg, int id, BOOL *ok, BOOL sign)
         p++;
     }
     if (*p) return 0;
-    if (ok) *ok = TRUE;
+    BOOL t = TRUE;
+    if (ok && !tt_poke_copy(ok, &t, sizeof t)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
     return sign && neg ? (UINT)(-(int64_t)acc) : (UINT)acc;
 }
 static WINAPI BOOL tt_SetDlgItemInt(HWND dlg, int id, UINT v, BOOL sign)
@@ -124,8 +129,19 @@ static WINAPI UINT tt_IsDlgButtonChecked(HWND dlg, int id) { return (UINT)tt_Sen
 
 static WINAPI BOOL tt_GetDiskFreeSpaceW(LPCWSTR root, DWORD *spc, DWORD *bps, DWORD *free_clusters, DWORD *total_clusters)
 {
-    if (root && !root[0]) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
-    tt::U8 r(root ? root : (LPCWSTR)u"C:\\");
+    std::u16string wroot;
+    if (root) {
+        if (!tt_read_guest_wstr(root, wroot)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        if (wroot.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    }
+    if ((spc && !tt_mem_writable(spc, sizeof(DWORD))) ||
+        (bps && !tt_mem_writable(bps, sizeof(DWORD))) ||
+        (free_clusters && !tt_mem_writable(free_clusters, sizeof(DWORD))) ||
+        (total_clusters && !tt_mem_writable(total_clusters, sizeof(DWORD)))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    tt::U8 r(root ? (LPCWSTR)wroot.c_str() : (LPCWSTR)u"C:\\");
     char *u = tt_win_to_unix(r.c_str());
     struct statvfs st;
     int rc = u ? tt_statvfs(u, &st) : -1;
@@ -146,14 +162,29 @@ static WINAPI BOOL tt_GetDiskFreeSpaceW(LPCWSTR root, DWORD *spc, DWORD *bps, DW
     if (rc) { tt_set_last_error(err); return FALSE; }
     /* 4 KiB clusters as NTFS; counts clamp at 32 bits like the original API */
     unsigned long long cluster = 4096, f = (unsigned long long)st.f_bavail * st.f_frsize / cluster, t = (unsigned long long)st.f_blocks * st.f_frsize / cluster;
-    if (spc) *spc = 8;
-    if (bps) *bps = 512;
-    if (free_clusters) *free_clusters = f > 0xFFFFFFFFull ? 0xFFFFFFFFu : (DWORD)f;
-    if (total_clusters) *total_clusters = t > 0xFFFFFFFFull ? 0xFFFFFFFFu : (DWORD)t;
+    DWORD spc_v = 8, bps_v = 512;
+    DWORD free_v = f > 0xFFFFFFFFull ? 0xFFFFFFFFu : (DWORD)f;
+    DWORD tot_v = t > 0xFFFFFFFFull ? 0xFFFFFFFFu : (DWORD)t;
+    if ((spc && !tt_poke_copy(spc, &spc_v, sizeof spc_v)) ||
+        (bps && !tt_poke_copy(bps, &bps_v, sizeof bps_v)) ||
+        (free_clusters && !tt_poke_copy(free_clusters, &free_v, sizeof free_v)) ||
+        (total_clusters && !tt_poke_copy(total_clusters, &tot_v, sizeof tot_v))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_GetDiskFreeSpaceA(LPCSTR root, DWORD *a, DWORD *b, DWORD *c, DWORD *d)
-{ WCHAR *w = root ? tt_acp2w(root, -1) : NULL; BOOL r = tt_GetDiskFreeSpaceW(w, a, b, c, d); free(w); return r; }
+{
+    if (!root) return tt_GetDiskFreeSpaceW(NULL, a, b, c, d);
+    std::string aroot;
+    if (!tt_read_guest_astr(root, aroot)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    WCHAR *w = tt_acp2w(aroot.c_str(), -1);
+    if (!w) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
+    BOOL r = tt_GetDiskFreeSpaceW(w, a, b, c, d);
+    free(w);
+    return r;
+}
 
 /* ------------------------------------------------------------------ SHFileOperation */
 

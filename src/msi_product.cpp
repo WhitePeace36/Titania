@@ -376,9 +376,9 @@ static void delete_file_w(const ustr &p) { api<BOOL (WINAPI *)(const WCHAR *)>("
 static ustr expand_env(const ustr &s)
 {
     if (s.find(u'%') == ustr::npos) return s;
-    WCHAR b[2048];
-    DWORD n = api<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "ExpandEnvironmentStringsW")(wc(s), b, 2048);
-    return n && n <= 2048 ? wz(b) : s;
+    std::vector<WCHAR> b(2048);
+    DWORD n = api<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "ExpandEnvironmentStringsW")(wc(s), b.data(), 2048);
+    return n && n <= 2048 ? wz(b.data()) : s;
 }
 /* SourceList\Media: the product's disks ("1" = "VolumeLabel;DiskPrompt") and MediaPackage (the package's folder on
  * them): every CD-ROM or removable drive whose volume label is one of the disks' */
@@ -3974,7 +3974,7 @@ static UINT get_shortcut_target_impl(const ustr &lnk_path, ustr &prod, ustr &fea
     }
     std::vector<uint8_t> data;
     data.reserve((size_t)st.st_size);
-    uint8_t buf[8192];
+    uint8_t buf[2048];
     for (;;) {
         ssize_t n;
         do { n = read(fd, buf, sizeof buf); } while (n < 0 && errno == EINTR);

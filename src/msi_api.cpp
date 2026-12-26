@@ -4,6 +4,7 @@
  */
 #include "msi.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/try_shared.h"
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -637,7 +638,7 @@ static UINT record_set_stream(DWORD h, UINT i, const char *upath, bool reset)
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return ERROR_INVALID_DATA; }
     if (st.st_size < 0 || (uint64_t)st.st_size > MAX_STREAM_BYTES) { close(fd); return 14 /* ERROR_OUTOFMEMORY */; }
     { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
-    std::shared_ptr<Blob> b(new (std::nothrow) Blob());
+    std::shared_ptr<Blob> b = tt::try_make_shared<Blob>();
     if (!b) { close(fd); return 14 /* ERROR_OUTOFMEMORY */; }
     std::vector<char> buf(65536);
     ssize_t n;
@@ -729,6 +730,7 @@ static UINT suminfo_type(UINT pid)
     }
 }
 
+static pthread_mutex_t g_suminfo_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t si_base_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<const SummaryInfo *, size_t> si_base_props;
 
@@ -737,22 +739,24 @@ static std::shared_ptr<SummaryInfo> make_tracked_suminfo(const SummaryInfo &src)
     size_t base = src.props.size();
     SummaryInfo *raw = new (std::nothrow) SummaryInfo(src);
     if (!raw) return nullptr;
-    {
-        tt::ScopedLock l(si_base_mu);
-        si_base_props[raw] = base;
-    }
-    return std::shared_ptr<SummaryInfo>(raw, [](SummaryInfo *p) {
+    auto sp = tt::try_wrap_shared<SummaryInfo>(raw, [](SummaryInfo *p) {
         {
             tt::ScopedLock l(si_base_mu);
             si_base_props.erase(p);
         }
         delete p;
     });
+    if (!sp) return nullptr;
+    {
+        tt::ScopedLock l(si_base_mu);
+        si_base_props[raw] = base;
+    }
+    return sp;
 }
 
 static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
 {
-    if (!ph) return ERROR_INVALID_PARAMETER;
+    if (!ph || !tt_mem_writable(ph, sizeof(*ph))) return ERROR_INVALID_PARAMETER;
     *ph = 0;
     if (DWORD rh = remote_of(hdb, O_DB)) return r_suminfo(rh, updates, ph);
     Ptr<SumInfoObj> s(new (std::nothrow) SumInfoObj());
@@ -764,7 +768,7 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
         tt::ScopedLock l(db->lock);
         if (db->suminfo_unreadable) return E_INSTALL_PACKAGE_INVALID;
         if (!db->suminfo) {
-            db->suminfo.reset(new (std::nothrow) SummaryInfo());
+            db->suminfo = tt::try_make_shared<SummaryInfo>();
             if (!db->suminfo) return 14 /* ERROR_OUTOFMEMORY */;
         }
         if (updates && !db->read_only) s->db = db;   /* (else it does not hold the file: win26100 sweep175 q1440.left.*.summary_*) */
@@ -784,7 +788,7 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
                 db->unix_path = up;
                 db->read_only = (updates == 0);
                 memcpy(db->clsid, db->stg.root_clsid(), 16);
-                db->suminfo.reset(new (std::nothrow) SummaryInfo());
+                db->suminfo = tt::try_make_shared<SummaryInfo>();
                 if (!db->suminfo) return 14 /* ERROR_OUTOFMEMORY */;
                 for (uint32_t ci : db->stg.root_children()) {
                     if (db->stg.dir[ci].type == 2 && db->stg.dir[ci].name == u"\x0005SummaryInformation") {
@@ -808,19 +812,39 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
     *ph = handle_new(s.get());
     return ERROR_SUCCESS;
 }
-static WINAPI UINT tt_MsiGetSummaryInformationW(DWORD hdb, const WCHAR *path, UINT updates, DWORD *ph) { return get_suminfo(hdb, wz(path), updates, ph); }
-static WINAPI UINT tt_MsiGetSummaryInformationA(DWORD hdb, const char *path, UINT updates, DWORD *ph) { return get_suminfo(hdb, ansi_to_u16(path), updates, ph); }
+static WINAPI UINT tt_MsiGetSummaryInformationW(DWORD hdb, const WCHAR *path, UINT updates, DWORD *ph)
+{
+    ustr wp;
+    if (path && !tt_read_guest_wstr(path, wp)) return ERROR_INVALID_PARAMETER;
+    return get_suminfo(hdb, wp, updates, ph);
+}
+static WINAPI UINT tt_MsiGetSummaryInformationA(DWORD hdb, const char *path, UINT updates, DWORD *ph)
+{
+    ustr wp;
+    if (path) {
+        std::string ap;
+        if (!tt_read_guest_astr(path, ap)) return ERROR_INVALID_PARAMETER;
+        wp = ansi_to_u16(ap.c_str());
+    }
+    return get_suminfo(hdb, wp, updates, ph);
+}
 static WINAPI UINT tt_MsiSummaryInfoGetPropertyCount(DWORD h, UINT *count)
 {
     if (DWORD rh = remote_of(h, O_SUMINFO)) {
         if (!count) return 1780 /* RPC_X_NULL_REF_POINTER */;
+        if (!tt_mem_writable(count, sizeof(*count))) return ERROR_INVALID_PARAMETER;
         return r_si_count(rh, count);
     }
     Ptr<SumInfoObj> s = get<SumInfoObj>(h, O_SUMINFO);
     if (!s) return ERROR_INVALID_HANDLE;
     if (!count) return (in_custom_action() && s->of_package) ? 1780 : ERROR_SUCCESS;
-    *count = (UINT)s->si->props.size();
-    return ERROR_SUCCESS;
+    if (!tt_mem_writable(count, sizeof(*count))) return ERROR_INVALID_PARAMETER;
+    UINT n = 0;
+    {
+        tt::ScopedLock l(g_suminfo_mu);
+        n = (UINT)s->si->props.size();
+    }
+    return tt_poke_copy(count, &n, sizeof n) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
 }
 struct FILETIME_ { DWORD lo, hi; };
 static UINT suminfo_get(DWORD h, UINT pid, UINT *type, int *iv, FILETIME_ *ft, ustr *s, bool &is_str, bool *is_ca_out = nullptr)
@@ -829,6 +853,9 @@ static UINT suminfo_get(DWORD h, UINT pid, UINT *type, int *iv, FILETIME_ *ft, u
     if (is_ca_out) *is_ca_out = false;
     if (DWORD rh = remote_of(h, O_SUMINFO)) {
         if (!type) return 1780 /* RPC_X_NULL_REF_POINTER */;
+        if (!tt_mem_writable(type, sizeof(*type))) return ERROR_INVALID_PARAMETER;
+        if (iv && !tt_mem_writable(iv, sizeof(*iv))) return ERROR_INVALID_PARAMETER;
+        if (ft && !tt_mem_writable(ft, sizeof(*ft))) return ERROR_INVALID_PARAMETER;
         if (is_ca_out) *is_ca_out = true;
         return r_si_get(rh, pid, type, iv, (DWORD *)ft, s, is_str);
     }
@@ -838,17 +865,32 @@ static UINT suminfo_get(DWORD h, UINT pid, UINT *type, int *iv, FILETIME_ *ft, u
     if (is_ca_out) *is_ca_out = ca;
     if (ca && !type) return 1780 /* RPC_X_NULL_REF_POINTER */;
     if (pid > 19 /* PID_SECURITY */) return E_UNKNOWN_PROPERTY;
-    auto it = si->si->props.find(pid);
-    UINT t = it == si->si->props.end() ? 0 : it->second.type;
-    if (type) *type = t;
-    if (t == 2 || t == 3 || t == 19) { if (iv) *iv = it->second.i; }
-    else if (t == 64) { if (ft) { ft->lo = (DWORD)it->second.ft; ft->hi = (DWORD)(it->second.ft >> 32); } }
-    else if (t == 30) {
-        is_str = true;
-        UINT want = suminfo_type(pid);
-        *s = (want && want != 30) ? ustr() : si->si->str(pid);
+    if (type && !tt_mem_writable(type, sizeof(*type))) return ERROR_INVALID_PARAMETER;
+    UINT t = 0;
+    int ival = 0;
+    FILETIME_ ftval = { 0, 0 };
+    {
+        tt::ScopedLock l(g_suminfo_mu);
+        auto it = si->si->props.find(pid);
+        t = it == si->si->props.end() ? 0 : it->second.type;
+        if (t == 2 || t == 3 || t == 19) ival = it->second.i;
+        else if (t == 64) { ftval.lo = (DWORD)it->second.ft; ftval.hi = (DWORD)(it->second.ft >> 32); }
+        else if (t == 30) {
+            is_str = true;
+            UINT want = suminfo_type(pid);
+            *s = (want && want != 30) ? ustr() : si->si->str(pid);
+        }
     }
-    if (ca && iv && !(t == 2 || t == 3 || t == 19)) *iv = 0;
+    if (type && !tt_poke_copy(type, &t, sizeof t)) return ERROR_INVALID_PARAMETER;
+    if (t == 2 || t == 3 || t == 19) {
+        if (iv && !tt_poke_copy(iv, &ival, sizeof ival)) return ERROR_INVALID_PARAMETER;
+    } else if (t == 64) {
+        if (ft && !tt_poke_copy(ft, &ftval, sizeof ftval)) return ERROR_INVALID_PARAMETER;
+    }
+    if (ca && iv && !(t == 2 || t == 3 || t == 19)) {
+        int z = 0;
+        if (!tt_poke_copy(iv, &z, sizeof z)) return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiSummaryInfoGetPropertyW(DWORD h, UINT pid, UINT *type, int *iv, FILETIME_ *ft, WCHAR *buf, DWORD *len)
@@ -878,8 +920,10 @@ static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *f
     if (!want) return E_UNKNOWN_PROPERTY;
     if (type == 0x1E /* VT_LPSTR */ && want == 30) {}
     else if (type != want) return E_DATATYPE_MISMATCH;
-    if (want == 64 && !ft) return ERROR_INVALID_PARAMETER;
+    FILETIME_ ft_val = { 0, 0 };
+    if (want == 64 && (!ft || !tt_peek_copy(&ft_val, ft, sizeof ft_val))) return ERROR_INVALID_PARAMETER;
     if (want == 30 && !s) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock sl(g_suminfo_mu);
     if (!si->si->props.count(pid)) {
         size_t base = 0;
         {
@@ -893,26 +937,30 @@ static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *f
     SummaryInfo::Prop p;
     p.type = want;
     if (want == 2 || want == 3) p.i = want == 2 ? (int16_t)iv : iv;
-    else if (want == 64) p.ft = ft->lo | (uint64_t)ft->hi << 32;
+    else if (want == 64) p.ft = ft_val.lo | (uint64_t)ft_val.hi << 32;
     else {
         auto cp = si->si->props.find(1);
         p.s = cp_encode(*s, cp != si->si->props.end() ? (UINT)(uint16_t)cp->second.i : 0);
     }
-    si->si->props[pid] = p;
+    si->si->props[pid] = std::move(p);
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiSummaryInfoSetPropertyW(DWORD h, UINT pid, UINT type, int iv, FILETIME_ *ft, const WCHAR *s)
 {
     if (!remote_of(h, O_SUMINFO) && !get<SumInfoObj>(h, O_SUMINFO)) return ERROR_INVALID_HANDLE;
     ustr v;
-    if (s && type == 30) v = wz(s);
+    if (s && type == 30 && !tt_read_guest_wstr(s, v)) return ERROR_INVALID_PARAMETER;
     return suminfo_set(h, pid, type, iv, ft, (s && type == 30) ? &v : nullptr);
 }
 static WINAPI UINT tt_MsiSummaryInfoSetPropertyA(DWORD h, UINT pid, UINT type, int iv, FILETIME_ *ft, const char *s)
 {
     if (!remote_of(h, O_SUMINFO) && !get<SumInfoObj>(h, O_SUMINFO)) return ERROR_INVALID_HANDLE;
     ustr v;
-    if (s && type == 30) v = ansi_to_u16(s);
+    if (s && type == 30) {
+        std::string a;
+        if (!tt_read_guest_astr(s, a)) return ERROR_INVALID_PARAMETER;
+        v = ansi_to_u16(a.c_str());
+    }
     return suminfo_set(h, pid, type, iv, ft, (s && type == 30) ? &v : nullptr);
 }
 static WINAPI UINT tt_MsiSummaryInfoPersist(DWORD h)
@@ -922,7 +970,11 @@ static WINAPI UINT tt_MsiSummaryInfoPersist(DWORD h)
     if (!si) return ERROR_INVALID_HANDLE;
     Database *db = si->db.get();
     if (!db) return E_FUNCTION_FAILED;   /* opened to read, or the database is */
-    std::shared_ptr<SummaryInfo> snap = tt::try_make_shared<SummaryInfo>(*si->si);
+    std::shared_ptr<SummaryInfo> snap;
+    {
+        tt::ScopedLock sl(g_suminfo_mu);
+        snap = tt::try_make_shared<SummaryInfo>(*si->si);
+    }
     if (!snap) return 14 /* ERROR_OUTOFMEMORY */;
     tt::ScopedLock l(db->lock);
     db->suminfo = std::move(snap);
