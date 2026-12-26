@@ -21,6 +21,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/k32_alloc.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -562,18 +563,21 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_POINTER;
-        if (*piid == IID_IUnknown || *piid == IID_IDataObject_) { AddRef(); *out = static_cast<IDataObject_ *>(this); return S_OK; }
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID giid;
+        memcpy(&giid, piid, sizeof(GUID));
+        if (giid == IID_IUnknown || giid == IID_IDataObject_) { AddRef(); *out = static_cast<IDataObject_ *>(this); return S_OK; }
         return E_NOINTERFACE;
     }
     HRESULT WINAPI GetData(FORMATETC_ *f, STGMEDIUM_ *m) override
     {
-        if (!m) return E_INVALIDARG;
-        *m = {};   /* a medium that was not filled may be released all the same */
-        if (!f) return E_INVALIDARG;
+        STGMEDIUM_ z = {};
+        if (!m || !tt_mem_writable(m, sizeof(*m)) || !tt_poke_copy(m, &z, sizeof(z))) return E_INVALIDARG;
+        FORMATETC_ lf = {};
+        if (!f || !tt_peek_copy(&lf, f, sizeof(lf))) return E_INVALIDARG;
         if (ClipBox *b = get_live_src()) {
             ClipRef ref(b);
             HRESULT lhr = E_FAIL;
@@ -582,17 +586,17 @@ public:
                 lhr = b->p->GetData(f, m);
             }
             if (lhr >= 0) return lhr;
-            *m = {};
+            if (!tt_poke_copy(m, &z, sizeof(z))) return E_POINTER;
             U32(IsClipboardFormatAvailable, BOOL (WINAPI *)(UINT));
-            if (f->dwAspect != 1 || f->lindex != -1 || !IsClipboardFormatAvailable_(f->cfFormat)) return lhr;
+            if (lf.dwAspect != 1 || lf.lindex != -1 || !IsClipboardFormatAvailable_(lf.cfFormat)) return lhr;
         }
-        DWORD ty; HRESULT hr = check(f, &ty);
+        DWORD ty; HRESULT hr = check(&lf, &ty);
         if (hr < 0) return hr == DV_E_CLIPFORMAT ? DV_E_FORMATETC : hr;
         if (!open_clipboard()) return CLIPBRD_E_CANT_OPEN;
         tt::UnwindUndo close_undo(nullptr, clip_undo_close, false);
         U32(GetClipboardData, HANDLE (WINAPI *)(UINT));
         U32(CloseClipboard, BOOL (WINAPI *)(void));
-        HANDLE h = GetClipboardData_(f->cfFormat), r = nullptr;
+        HANDLE h = GetClipboardData_(lf.cfFormat), r = nullptr;
         if (h) {
             if (ty == TYMED_GDI_) r = api<HANDLE (WINAPI *)(HANDLE, UINT, int, int, UINT)>("user32", "CopyImage")(h, 0, 0, 0, 0);
             else if (ty == TYMED_ENHMF_) { auto c = api<HANDLE (WINAPI *)(HANDLE, const WCHAR *)>("gdi32", "CopyEnhMetaFileW"); r = c ? c(h, nullptr) : nullptr; }
@@ -602,15 +606,13 @@ public:
         close_undo.end();
         CloseClipboard_();
         if (!r) return DV_E_FORMATETC;
-        m->pUnkForRelease = nullptr;
+        STGMEDIUM_ res = {};
         if (ty == TYMED_ISTREAM_) {
             void *s = nullptr;
             hr = api<HRESULT (WINAPI *)(HANDLE, BOOL, void **)>("ole32", "CreateStreamOnHGlobal")(r, TRUE, &s);
             if (hr < 0) { tt_GlobalFree(r); return hr; }
-            m->tymed = TYMED_ISTREAM_; m->h = (HANDLE)s;
-            return S_OK;
-        }
-        if (ty == TYMED_ISTORAGE_) {
+            res.tymed = TYMED_ISTREAM_; res.h = (HANDLE)s;
+        } else if (ty == TYMED_ISTORAGE_) {
             void *lb = nullptr;
             IStorage_ *stg = nullptr;
             hr = api<HRESULT (WINAPI *)(HANDLE, BOOL, void **)>("ole32", "CreateILockBytesOnHGlobal")(r, TRUE, &lb);
@@ -619,31 +621,37 @@ public:
                 lb, nullptr, 0x12 /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, nullptr, 0, &stg);
             ((tt::IUnknown *)lb)->Release();
             if (hr < 0 || !stg) return E_FAIL;
-            m->tymed = TYMED_ISTORAGE_; m->h = (HANDLE)stg;
-            return S_OK;
+            res.tymed = TYMED_ISTORAGE_; res.h = (HANDLE)stg;
+        } else {
+            res.tymed = ty; res.h = r;
         }
-        m->tymed = ty; m->h = r;
+        if (!tt_poke_copy(m, &res, sizeof(res))) {
+            api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&res);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetDataHere(FORMATETC_ *f, STGMEDIUM_ *m) override
     {
-        if (!f || !m) return E_INVALIDARG;
+        FORMATETC_ lf = {};
+        STGMEDIUM_ lm = {};
+        if (!f || !m || !tt_peek_copy(&lf, f, sizeof(lf)) || !tt_peek_copy(&lm, m, sizeof(lm))) return E_INVALIDARG;
         if (ClipBox *b = get_live_src()) {
             ClipRef ref(b);
-            FORMATETC_ lf = *f;
-            if (!lf.tymed) lf.tymed = m->tymed;
+            FORMATETC_ cf = lf;
+            if (!cf.tymed) cf.tymed = lm.tymed;
             HRESULT hr = E_FAIL;
             if (tt_probe_com_slots(b->p, { 4 })) {
                 tt::AppCall app;
-                hr = b->p->GetDataHere(&lf, m);
+                hr = b->p->GetDataHere(&cf, m);
             }
             if (hr >= 0) return hr;
             /* If source doesn't support GetDataHere directly for this tymed, fall through to clipboard/GetData conversion. */
         }
-        if (m->tymed != TYMED_HGLOBAL_ && m->tymed != TYMED_ISTREAM_ && m->tymed != TYMED_ISTORAGE_) return DV_E_TYMED;
-        if (!m->h) return E_INVALIDARG;
-        if (m->tymed == TYMED_ISTORAGE_) {
-            FORMATETC_ g = *f; g.tymed = TYMED_ISTORAGE_;
+        if (lm.tymed != TYMED_HGLOBAL_ && lm.tymed != TYMED_ISTREAM_ && lm.tymed != TYMED_ISTORAGE_) return DV_E_TYMED;
+        if (!lm.h) return E_INVALIDARG;
+        if (lm.tymed == TYMED_ISTORAGE_) {
+            FORMATETC_ g = lf; g.tymed = TYMED_ISTORAGE_;
             STGMEDIUM_ tmp = {};
             HRESULT hr = GetData(&g, &tmp);
             if (hr < 0) return hr;
@@ -653,13 +661,13 @@ public:
             }
             tt::IUnknown *rel = tmp.pUnkForRelease ? tmp.pUnkForRelease : (tt::IUnknown *)tmp.h;
             tt::UnwindUndo tmp_undo(rel, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }, false);
-            if (!tt_probe_com_slots(tmp.h, { 7 }) || !tt_probe_com_slots(m->h, {})) hr = E_INVALIDARG;
-            else { tt::AppCall app; hr = ((IStorage_ *)tmp.h)->CopyTo(0, nullptr, nullptr, (IStorage_ *)m->h); }
+            if (!tt_probe_com_slots(tmp.h, { 7 }) || !tt_probe_com_slots(lm.h, {})) hr = E_INVALIDARG;
+            else { tt::AppCall app; hr = ((IStorage_ *)tmp.h)->CopyTo(0, nullptr, nullptr, (IStorage_ *)lm.h); }
             tmp_undo.end();
             api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&tmp);
             return hr < 0 ? hr : S_OK;
         }
-        FORMATETC_ g = *f; g.tymed = TYMED_HGLOBAL_;
+        FORMATETC_ g = lf; g.tymed = TYMED_HGLOBAL_;
         STGMEDIUM_ tmp = {};
         HRESULT hr = GetData(&g, &tmp);
         if (hr < 0) return hr;
@@ -673,16 +681,16 @@ public:
             api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&tmp);
             return E_OUTOFMEMORY;
         }
-        if (m->tymed == TYMED_HGLOBAL_) {
-            if (tt_GlobalSize(m->h) < n) hr = STG_E_MEDIUMFULL;
+        if (lm.tymed == TYMED_HGLOBAL_) {
+            if (tt_GlobalSize(lm.h) < n) hr = STG_E_MEDIUMFULL;
             else {
-                void *d = tt_GlobalLock(m->h);
+                void *d = tt_GlobalLock(lm.h);
                 if (!d) hr = E_OUTOFMEMORY;
-                else { memcpy(d, s, n); tt_GlobalUnlock(m->h); }
+                else { memcpy(d, s, n); tt_GlobalUnlock(lm.h); }
             }
         } else {
             ULONG w = 0;
-            if (!tt_probe_com_slots(m->h, { 4 })) hr = E_INVALIDARG;
+            if (!tt_probe_com_slots(lm.h, { 4 })) hr = E_INVALIDARG;
             else {
                 tt::UnwindUndo med_undo(
                     tmp.pUnkForRelease ? (void *)tmp.pUnkForRelease : (void *)tmp.h,
@@ -691,7 +699,7 @@ public:
                         : [](void *p) { tt_GlobalFree((HANDLE)p); },
                     false);
                 tt::UnwindUndo lock_undo((void *)tmp.h, [](void *p) { tt_GlobalUnlock((HANDLE)p); }, false);
-                { tt::AppCall app; hr = ((IStream_ *)m->h)->Write(s, (ULONG)n, &w); }
+                { tt::AppCall app; hr = ((IStream_ *)lm.h)->Write(s, (ULONG)n, &w); }
                 lock_undo.end();
                 med_undo.end();
             }
@@ -702,36 +710,42 @@ public:
     }
     HRESULT WINAPI QueryGetData(FORMATETC_ *f) override
     {
-        if (!f) return E_INVALIDARG;
-        if (f->dwAspect != 1 /* DVASPECT_CONTENT */) return DV_E_FORMATETC;
-        if (f->lindex != -1) return DV_E_FORMATETC;
+        FORMATETC_ lf = {};
+        if (!f || !tt_peek_copy(&lf, f, sizeof(lf))) return E_INVALIDARG;
+        if (lf.dwAspect != 1 /* DVASPECT_CONTENT */) return DV_E_FORMATETC;
+        if (lf.lindex != -1) return DV_E_FORMATETC;
         U32(IsClipboardFormatAvailable, BOOL (WINAPI *)(UINT));
-        if (!IsClipboardFormatAvailable_(f->cfFormat)) return DV_E_CLIPFORMAT;
+        if (!IsClipboardFormatAvailable_(lf.cfFormat)) return DV_E_CLIPFORMAT;
         return S_OK;
     }
     HRESULT WINAPI GetCanonicalFormatEtc(FORMATETC_ *in, FORMATETC_ *out) override
     {
-        if (!in || !out) return E_INVALIDARG;
-        *out = *in; out->ptd = nullptr;
+        FORMATETC_ lf = {};
+        if (!in || !out || !tt_peek_copy(&lf, in, sizeof(lf))) return E_INVALIDARG;
+        lf.ptd = nullptr;
+        if (!tt_poke_copy(out, &lf, sizeof(lf))) return E_POINTER;
         return DATA_S_SAMEFORMATETC;
     }
     HRESULT WINAPI SetData(FORMATETC_ *f, STGMEDIUM_ *m, BOOL release) override
     {
-        if (!f || !m) return E_INVALIDARG;
-        if (f->dwAspect != 1 /* DVASPECT_CONTENT */) return DV_E_DVASPECT;
-        if (f->lindex != -1) return DV_E_LINDEX;
-        if (!(m->tymed & (TYMED_HGLOBAL_ | TYMED_ISTREAM_ | TYMED_GDI_ | TYMED_MFPICT_ | TYMED_ENHMF_))) return DV_E_TYMED;
+        FORMATETC_ lf = {};
+        STGMEDIUM_ lm = {};
+        if (!f || !m || !tt_peek_copy(&lf, f, sizeof(lf)) || !tt_peek_copy(&lm, m, sizeof(lm))) return E_INVALIDARG;
+        if (release && !tt_mem_writable(m, sizeof(*m))) return E_INVALIDARG;
+        if (lf.dwAspect != 1 /* DVASPECT_CONTENT */) return DV_E_DVASPECT;
+        if (lf.lindex != -1) return DV_E_LINDEX;
+        if (!(lm.tymed & (TYMED_HGLOBAL_ | TYMED_ISTREAM_ | TYMED_GDI_ | TYMED_MFPICT_ | TYMED_ENHMF_))) return DV_E_TYMED;
         HANDLE h = nullptr;
         BOOL rel = release;
-        DWORD orig_tymed = m->tymed;
+        DWORD orig_tymed = lm.tymed;
         if (orig_tymed == TYMED_HGLOBAL_ || orig_tymed == TYMED_MFPICT_) {
-            h = orig_tymed == TYMED_MFPICT_ ? copy_mfpict(m->h) : copy_global(m->h);
+            h = orig_tymed == TYMED_MFPICT_ ? copy_mfpict(lm.h) : copy_global(lm.h);
             if (!h) return E_OUTOFMEMORY;
         } else {
             if (!rel) return E_NOTIMPL;
-            h = medium_to_clip(f->cfFormat, *m);
+            h = medium_to_clip(lf.cfFormat, lm);
             if (!h) return E_OUTOFMEMORY;
-            api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(m);
+            api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(tt_mem_writable(m, sizeof(*m)) ? m : &lm);
             rel = FALSE;
         }
         pthread_mutex_lock(&clip_lock);
@@ -757,10 +771,10 @@ public:
                 HRESULT shr = E_FAIL;
                 if (tt_probe_com_slots(box->p, { 7 })) { tt::AppCall app; shr = box->p->SetData(f, m, rel); }
                 if (shr < 0 && rel)
-                    api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(m);
+                    api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(tt_mem_writable(m, sizeof(*m)) ? m : &lm);
             }
             if (OpenClipboard_(w)) {
-                if (SetClipboardData_(f->cfFormat, h)) { ch->h = nullptr; h = nullptr; }
+                if (SetClipboardData_(lf.cfFormat, h)) { ch->h = nullptr; h = nullptr; }
                 CloseClipboard_();
             }
             h_u.end();
@@ -768,17 +782,17 @@ public:
         } else {
             if (box) box->unpin();
             if (open_clipboard()) {
-                if (SetClipboardData_(f->cfFormat, h)) h = nullptr;
+                if (SetClipboardData_(lf.cfFormat, h)) h = nullptr;
                 CloseClipboard_();
             }
-            if (rel) api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(m);
+            if (rel) api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(tt_mem_writable(m, sizeof(*m)) ? m : &lm);
         }
         if (h) free_clip_handle(orig_tymed, h);
         return S_OK;
     }
     HRESULT WINAPI EnumFormatEtc(DWORD dir, IEnumFORMATETC_ **out) override
     {
-        if (!out) return E_INVALIDARG;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
         *out = nullptr;
         if (dir != 1 /* DATADIR_GET */) return E_NOTIMPL;
         if (!open_clipboard()) return CLIPBRD_E_CANT_OPEN;

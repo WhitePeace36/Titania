@@ -16398,3 +16398,15 @@ tests/test_p136_supnet_1440.c ^test_p136_supnet_1440\b
 src/wayland_clipboard.cpp            ^test_clip_paste_1440\b
 src/clipboard.cpp                    ^test_clip_paste_1440\b
 tests/test_clip_paste_1440.c         ^test_clip_paste_1440\b
+
+# test_h19_commta_1440: Bug Hunt 19 Slice 3 P1 COM/WinRT/RPC/OLE + SIB-MTA-1/2/4/6 + SIB-H17HR-7-misc
+src/misc.cpp                         ^test_h19_commta_1440\b
+src/winrt_classes_ext.cpp            ^test_h19_commta_1440\b
+src/ole32_storage.cpp                ^test_h19_commta_1440\b
+src/combase_internal_ext.cpp         ^test_h19_commta_1440\b
+src/comsvcs.cpp                      ^test_h19_commta_1440\b
+src/oleclip.cpp                      ^test_h19_commta_1440\b
+src/rpcrt4_ext.cpp                   ^test_h19_commta_1440\b
+src/rpc_rt.cpp                       ^test_h19_commta_1440\b
+src/upnp.cpp                         ^test_h19_commta_1440\b
+tests/test_h19_commta_1440.c         ^test_h19_commta_1440\b

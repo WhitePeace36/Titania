@@ -913,14 +913,14 @@ bool tt_com_mta_alive(void) { return __atomic_load_n(&mta_users, __ATOMIC_ACQUIR
 long tt_com_apartment(void)
 {
     if (com_init && com_apt != APT_MTA) return (long)syscall(SYS_gettid);
-    return com_init || orpc_dispatcher_mta || __atomic_load_n(&mta_users, __ATOMIC_ACQUIRE) ? 0 : -1;
+    return com_init || orpc_dispatcher_mta || __atomic_load_n(&mta_users, __ATOMIC_ACQUIRE) > 0 ? 0 : -1;
 }
 static __thread bool ro_mta_ref;
 static __thread bool ole_dd_init;   /* drag-drop stays registered on mismatched CoUninitialize() until OleUninitialize() */
 extern "C" bool tt_com_ro_ensure_mta(void)
 {
     if (tt_com_apartment() < 0) return false;
-    if (!ro_mta_ref) { ro_mta_ref = true; tt_com_mta_usage(1); }
+    if (com_init > 0 && com_apt != APT_MTA && !ro_mta_ref) { ro_mta_ref = true; tt_com_mta_usage(1); }
     return true;
 }
 namespace { void reset_sta_context(); }
@@ -977,28 +977,104 @@ void tt_com_thread_exit(void)
 }
 void tt_com_mta_usage(int d)
 {
-    if (!__atomic_add_fetch(&mta_users, d, __ATOMIC_ACQ_REL)) tt_com_revoke_apartment(0);
+    if (__atomic_add_fetch(&mta_users, d, __ATOMIC_ACQ_REL) == 0) {
+        tt_com_revoke_apartment(0);
+        if (!tt_com_has_any_apartment()) __atomic_store_n(&com_security_set, false, __ATOMIC_RELEASE);
+    }
 }
-/* CoIncrementMTAUsage keeps the MTA alive for threads that never call CoInitializeEx */
-struct mta_cookie { DWORD magic; };
+/* CoIncrementMTAUsage keeps the MTA alive for threads that never call CoInitializeEx;
+ * host-side fallible open-addressed set validates opaque cookies (0=empty, 1=tombstone, cookies>=3). */
+static pthread_mutex_t mta_cookie_lock = PTHREAD_MUTEX_INITIALIZER;
+static uintptr_t *mta_cookie_tab;
+static size_t mta_cookie_cap, mta_cookie_cnt, mta_cookie_used;
+static uintptr_t mta_cookie_seq;
+static bool mta_cookie_rehash(size_t ncap)
+{
+    uintptr_t *nt = (uintptr_t *)calloc(ncap, sizeof(uintptr_t));
+    if (!nt) return false;
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < mta_cookie_cap; i++) {
+        uintptr_t v = mta_cookie_tab[i];
+        if (v < 2) continue;
+        size_t s = (size_t)((v * 0x9e3779b1u) ^ (v >> 16)) & mask;
+        while (nt[s]) s = (s + 1) & mask;
+        nt[s] = v;
+    }
+    free(mta_cookie_tab);
+    mta_cookie_tab = nt;
+    mta_cookie_cap = ncap;
+    mta_cookie_used = mta_cookie_cnt;
+    return true;
+}
+static uintptr_t mta_cookie_alloc_locked(void)
+{
+    if (!mta_cookie_cap || (mta_cookie_used + 1) * 4 >= mta_cookie_cap * 3) {
+        size_t ncap = mta_cookie_cap ? ((mta_cookie_cnt * 4 >= mta_cookie_cap) ? mta_cookie_cap * 2 : mta_cookie_cap) : 16;
+        if (ncap < mta_cookie_cap || !mta_cookie_rehash(ncap)) return 0;
+    }
+    size_t mask = mta_cookie_cap - 1;
+    for (;;) {
+        uintptr_t id = ((++mta_cookie_seq) << 2) | 3u;
+        size_t s = (size_t)((id * 0x9e3779b1u) ^ (id >> 16)) & mask;
+        size_t ins = mta_cookie_cap;
+        bool dup = false;
+        while (mta_cookie_tab[s]) {
+            if (mta_cookie_tab[s] == id) { dup = true; break; }
+            if (mta_cookie_tab[s] == 1 && ins == mta_cookie_cap) ins = s;
+            s = (s + 1) & mask;
+        }
+        if (dup) continue;
+        if (ins == mta_cookie_cap) { ins = s; mta_cookie_used++; }
+        mta_cookie_tab[ins] = id;
+        mta_cookie_cnt++;
+        return id;
+    }
+}
+static bool mta_cookie_take_locked(uintptr_t id)
+{
+    if (id < 2 || !mta_cookie_cap) return false;
+    size_t mask = mta_cookie_cap - 1;
+    size_t s = (size_t)((id * 0x9e3779b1u) ^ (id >> 16)) & mask;
+    while (mta_cookie_tab[s]) {
+        if (mta_cookie_tab[s] == id) {
+            mta_cookie_tab[s] = 1;
+            mta_cookie_cnt--;
+            return true;
+        }
+        s = (s + 1) & mask;
+    }
+    return false;
+}
 static WINAPI LONG tt_CoIncrementMTAUsage(void **cookie)
 {
     if (!cookie || !tt_mem_writable(cookie, sizeof *cookie)) return E_INVALIDARG;
-    mta_cookie *c = (mta_cookie *)tt_heap_alloc(sizeof *c, false);
-    if (!c) return E_OUTOFMEMORY;
-    c->magic = 0x4d544143;
+    uintptr_t id = 0;
+    {
+        tt::ScopedLock l(mta_cookie_lock);
+        id = mta_cookie_alloc_locked();
+    }
+    if (!id) return E_OUTOFMEMORY;
     tt_com_mta_usage(1);
-    *cookie = c;
+    if (!tt_poke(cookie, (void *)id)) {
+        bool taken = false;
+        {
+            tt::ScopedLock l(mta_cookie_lock);
+            taken = mta_cookie_take_locked(id);
+        }
+        if (taken) tt_com_mta_usage(-1);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 static WINAPI LONG tt_CoDecrementMTAUsage(void *cookie)
 {
-    mta_cookie *c = (mta_cookie *)cookie;
-    if (!c || ((uintptr_t)c & (alignof(DWORD) - 1)) != 0 || !tt_mem_writable(c, sizeof *c)) return E_INVALIDARG;
-    DWORD exp = 0x4d544143u;
-    if (!__atomic_compare_exchange_n(&c->magic, &exp, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return E_INVALIDARG;
-    tt_heap_free(c);
+    if (!cookie) return E_INVALIDARG;
+    bool taken = false;
+    {
+        tt::ScopedLock l(mta_cookie_lock);
+        taken = mta_cookie_take_locked((uintptr_t)cookie);
+    }
+    if (!taken) return E_INVALIDARG;
     tt_com_mta_usage(-1);
     return S_OK;
 }
@@ -1007,7 +1083,7 @@ static int current_apartment(bool *implicit)
 {
     *implicit = false;
     if (com_init) return com_apt;
-    if (orpc_dispatcher_mta || __atomic_load_n(&mta_users, __ATOMIC_ACQUIRE)) { *implicit = true; return APT_MTA; }
+    if (orpc_dispatcher_mta || __atomic_load_n(&mta_users, __ATOMIC_ACQUIRE) > 0) { *implicit = true; return APT_MTA; }
     return -1;
 }
 static WINAPI LONG tt_CoGetApartmentType(int *type, int *qualifier)
@@ -2997,7 +3073,8 @@ static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
     if (tt_access_limited() && scope == TT_SCOPE_PREFIX && !tt_open_process_mic((pid_t)pid, &rights, max, exp_rights)) { tt_set_last_error(ERROR_ACCESS_DENIED); return fail(); }
     /* (only a process a program can see has an id, proclist.h; MAXIMUM_ALLOWED next to a right a host process does not grant is refused there) */
     bool pass_max = scope == TT_SCOPE_HOST ? (max && !(a & ~(0x02000000u | TT_HOST_PROCESS_RIGHTS))) : max;
-    HANDLE h = tt_spawn_open_access(pid, rights, pass_max);
+    extern HANDLE tt_spawn_open_access_ex(DWORD pid, DWORD access, bool max, bool inherit);
+    HANDLE h = tt_spawn_open_access_ex(pid, rights, pass_max, i != 0);
     if (!h) return fail();   /* the last error is set */
     if (max && exp_rights) {
         DWORD got = 0;
@@ -3008,7 +3085,6 @@ static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
             return fail();
         }
     }
-    if (i) tt_handle_set_flags(h, 1, 1);
     return h;
 }
 /* (bug, topic 581: any number was a process of session 1; Windows: ERROR_INVALID_PARAMETER for no process's id) */

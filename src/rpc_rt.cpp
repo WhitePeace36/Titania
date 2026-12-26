@@ -1343,7 +1343,11 @@ NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal_ex(const uint8_t *wire, bool in, DWORD *sta
         SCtx *x = it->second;
         if (!noserialize) {
             int own_sh = call_shared_count_locked(call, x);
-            if ((x->excl && !pthread_equal(x->owner, self)) || x->shared > own_sh) { pthread_cond_wait(&srv_cond, &srv_lock); continue; }
+            if ((x->excl && !pthread_equal(x->owner, self)) || x->shared > own_sh) {
+                if (tt_process_only_exiter()) { *status = 1818u /* RPC_S_CALL_CANCELLED */; return nullptr; }
+                tt_cond_wait_look(&srv_cond, &srv_lock);
+                continue;
+            }
             if (own_sh > 0) {
                 for (CallCtx &e : call->ctxs)
                     if (!e.released && e.s == x && e.hold == HOLD_SHARED) { e.hold = HOLD_EXCL; x->shared--; x->excl++; }
@@ -1353,7 +1357,11 @@ NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal_ex(const uint8_t *wire, bool in, DWORD *sta
             x->users++;
             call->ctxs.push_back({ x, HOLD_EXCL, false });
         } else {
-            if (x->excl && !pthread_equal(x->owner, self)) { pthread_cond_wait(&srv_cond, &srv_lock); continue; }
+            if (x->excl && !pthread_equal(x->owner, self)) {
+                if (tt_process_only_exiter()) { *status = 1818u /* RPC_S_CALL_CANCELLED */; return nullptr; }
+                tt_cond_wait_look(&srv_cond, &srv_lock);
+                continue;
+            }
             if (x->excl > 0) {
                 x->excl++;
                 x->users++;
@@ -2079,18 +2087,22 @@ LONG tt_rpc_sctx_lock(void *binding, void *user_ctx, bool exclusive)
             }
             if (s->shared == 0) pthread_cond_broadcast(&srv_cond);
             s->users++;   /* pin s across unlocked cond_wait against sctx_release_call freeing it */
-            while (s->shared > 0 || (s->excl > 0 && !pthread_equal(s->owner, self)))
-                pthread_cond_wait(&srv_cond, &srv_lock);
-            bool upgraded = false;
-            for (size_t idx : idxs) {
-                if (idx < c->ctxs.size() && !c->ctxs[idx].released && c->ctxs[idx].s == s) {
-                    c->ctxs[idx].hold = HOLD_EXCL;
-                    s->excl++;
-                    upgraded = true;
+            while ((s->shared > 0 || (s->excl > 0 && !pthread_equal(s->owner, self))) && !tt_process_only_exiter())
+                tt_cond_wait_look(&srv_cond, &srv_lock);
+            if (tt_process_only_exiter()) {
+                rc = 1818 /* RPC_S_CALL_CANCELLED */;
+            } else {
+                bool upgraded = false;
+                for (size_t idx : idxs) {
+                    if (idx < c->ctxs.size() && !c->ctxs[idx].released && c->ctxs[idx].s == s) {
+                        c->ctxs[idx].hold = HOLD_EXCL;
+                        s->excl++;
+                        upgraded = true;
+                    }
                 }
+                if (upgraded && s->excl > 0) s->owner = self;
+                else if (!upgraded) rc = RPC_X_SS_CONTEXT_MISMATCH;
             }
-            if (upgraded && s->excl > 0) s->owner = self;
-            else if (!upgraded) rc = RPC_X_SS_CONTEXT_MISMATCH;
             if (sctx_drop_hold_locked(s, HOLD_NONE)) del_sctx = s;
         } else {
             bool any = false;

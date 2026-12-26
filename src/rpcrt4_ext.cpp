@@ -15,6 +15,8 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guid.h"
+#include "util/io_threads.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <arpa/inet.h>
 #include <atomic>
@@ -48,6 +50,7 @@ extern void tt_rpc_async_conn_close(tt_rpc_async_conn *conn);
 extern void tt_rpc_set_dont_serialize_ctx(void);
 extern LONG tt_rpc_sctx_lock(void *binding, void *user_ctx, bool exclusive);
 extern bool tt_process_is_shutting_down(void);
+extern bool tt_process_only_exiter(void);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 namespace {
@@ -549,13 +552,14 @@ static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
                 if (!ac->abort_cancel) {
                     pending = true;
                 } else {
-                    while (!ac->worker_done && !tt_process_is_shutting_down()) pthread_cond_wait(&ac->cv, &ac->lock);
+                    while (!ac->worker_done && !tt_process_is_shutting_down() && !tt_process_only_exiter())
+                        tt_cond_wait_look(&ac->cv, &ac->lock);
                     if (!ac->worker_done) pending = true;
                 }
             }
             if (!pending) {
-                while (ac->notifying && !pthread_equal(ac->notify_tid, self) && !tt_process_is_shutting_down())
-                    pthread_cond_wait(&ac->cv, &ac->lock);
+                while (ac->notifying && !pthread_equal(ac->notify_tid, self) && !tt_process_is_shutting_down() && !tt_process_only_exiter())
+                    tt_cond_wait_look(&ac->cv, &ac->lock);
             }
         }
         if (pending) {
@@ -901,32 +905,38 @@ static WINAPI LONG tt_RpcErrorSaveErrorInfo(RPC_ERROR_ENUM_HANDLE_ *h, void **bl
 }
 static WINAPI LONG tt_RpcErrorLoadErrorInfo(void *blob, SIZE_T blob_size, RPC_ERROR_ENUM_HANDLE_ *h)
 {
-    if (!blob || blob_size < 8 || blob_size > (16u << 20) || !h ||
+    if (!blob || blob_size < 8 || !h ||
         !tt_mem_readable(blob, blob_size) || !tt_mem_writable(h, sizeof(*h)))
         return RPC_S_INVALID_ARG;
     const uint8_t *p = (const uint8_t *)blob, *end = p + blob_size;
-    auto rd_u32 = [&](uint32_t *v) -> bool {
-        if ((size_t)(end - p) < 4) return false;
-        memcpy(v, p, 4); p += 4; return true;
+    auto rd_u32 = [&](const uint8_t *&cur, uint32_t *v) -> bool {
+        if ((size_t)(end - cur) < 4) return false;
+        memcpy(v, cur, 4); cur += 4; return true;
     };
-    auto rd_u16 = [&](uint16_t *v) -> bool {
-        if ((size_t)(end - p) < 2) return false;
-        memcpy(v, p, 2); p += 2; return true;
+    auto rd_u16 = [&](const uint8_t *&cur, uint16_t *v) -> bool {
+        if ((size_t)(end - cur) < 2) return false;
+        memcpy(v, cur, 2); cur += 2; return true;
     };
     uint32_t magic = 0, count = 0;
-    if (!rd_u32(&magic) || magic != EE_MAGIC || !rd_u32(&count) || count > 256) return RPC_S_INVALID_ARG;
+    if (!rd_u32(p, &magic) || magic != EE_MAGIC || !rd_u32(p, &count) || (size_t)count > (size_t)(end - p) / 20u)
+        return RPC_S_INVALID_ARG;
+    /* Pre-validate entire serialized stream before allocating */
+    const uint8_t *scan = p;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t tmp32 = 0, clen = 0; uint16_t tmp16 = 0;
+        if (!rd_u32(scan, &tmp32) || !rd_u32(scan, &tmp32) || !rd_u32(scan, &tmp32) ||
+            !rd_u16(scan, &tmp16) || !rd_u16(scan, &tmp16) || !rd_u32(scan, &clen) || clen > (size_t)(end - scan))
+            return RPC_S_INVALID_ARG;
+        scan += clen;
+    }
     EeChain *c = new (std::nothrow) EeChain{ EE_MAGIC, 0, {} };
     if (!c) return (LONG)RPC_S_OUT_OF_MEMORY_;
-    c->recs.reserve(count);
     for (uint32_t i = 0; i < count; i++) {
         EeRecord r{};
         uint32_t clen = 0;
-        if (!rd_u32(&r.process_id) || !rd_u32(&r.component) || !rd_u32(&r.status) ||
-            !rd_u16(&r.location) || !rd_u16(&r.flags) || !rd_u32(&clen) || clen > (size_t)(end - p)) {
-            delete c;
-            return RPC_S_INVALID_ARG;
-        }
-        r.computer.assign((const char *)p, clen);
+        (void)rd_u32(p, &r.process_id); (void)rd_u32(p, &r.component); (void)rd_u32(p, &r.status);
+        (void)rd_u16(p, &r.location); (void)rd_u16(p, &r.flags); (void)rd_u32(p, &clen);
+        if (clen) r.computer.assign((const char *)p, clen);
         p += clen;
         c->recs.push_back(std::move(r));
     }
@@ -1517,7 +1527,7 @@ static std::shared_ptr<RpcSsThreadState> rpcss_cur(void)
 thread_local HANDLE t_trans_event = nullptr;
 
 struct NdrPipeState {
-    std::vector<uint8_t> data;
+    tt::TryBuf data;
     size_t read_pos = 0;
     bool closed = false;
     unsigned int active_dir = 0;
@@ -2252,8 +2262,9 @@ static LONG use_protseq_if_impl(const char *protseq, unsigned int max_calls, voi
     memcpy(&sp, if_spec, sizeof sp);
     if (sp.Length != sizeof(sp)) return RPC_S_UNKNOWN_IF;
     if (!sp.RpcProtseqEndpointCount || !sp.RpcProtseqEndpoint) return RPC_S_PROTSEQ_NOT_SUPPORTED;
-    if (sp.RpcProtseqEndpointCount > 65536u ||
-        !tt_mem_readable(sp.RpcProtseqEndpoint, (size_t)sp.RpcProtseqEndpointCount * sizeof(RPC_PROTSEQ_ENDPOINT_)))
+    size_t ep_bytes = 0;
+    if (!tt::checked_mul((size_t)sp.RpcProtseqEndpointCount, sizeof(RPC_PROTSEQ_ENDPOINT_), &ep_bytes) ||
+        !tt_mem_readable(sp.RpcProtseqEndpoint, ep_bytes))
         return RPC_S_INVALID_ARG;
     bool any_ok = false;
     LONG last_err = RPC_S_PROTSEQ_NOT_SUPPORTED;
@@ -2452,7 +2463,7 @@ static WINAPI void tt_NdrPipePull(char *state, void *buf, ULONG max_cnt, ULONG *
 {
     if (act_cnt && tt_mem_writable(act_cnt, sizeof(ULONG))) *act_cnt = 0;
     if (!state || !max_cnt || !buf || !tt_mem_writable(buf, max_cnt)) return;
-    std::vector<uint8_t> out;
+    tt::TryBuf out;
     {
         tt::ScopedLock l(g_rpc_ext_lock);
         auto it = g_ndr_pipes.find(state);
@@ -2461,28 +2472,31 @@ static WINAPI void tt_NdrPipePull(char *state, void *buf, ULONG max_cnt, ULONG *
         size_t avail = it->second.data.size() - it->second.read_pos;
         size_t take = avail < (size_t)max_cnt ? avail : (size_t)max_cnt;
         if (take) {
-            out.assign(it->second.data.begin() + (ptrdiff_t)it->second.read_pos,
-                       it->second.data.begin() + (ptrdiff_t)(it->second.read_pos + take));
+            if (!out.append(it->second.data.data() + it->second.read_pos, take)) return;
             it->second.read_pos += take;
+            if (it->second.read_pos == it->second.data.size()) {
+                it->second.data = tt::TryBuf{};
+                it->second.read_pos = 0;
+            }
         }
     }
-    if (!out.empty()) memcpy(buf, out.data(), out.size());
+    if (out.size()) memcpy(buf, out.data(), out.size());
     if (act_cnt && tt_mem_writable(act_cnt, sizeof(ULONG))) *act_cnt = (ULONG)out.size();
 }
 static WINAPI void tt_NdrPipePush(char *state, void *buf, ULONG cnt)
 {
     if (!state) return;
-    if (cnt > 0 && (!buf || cnt > (16u << 20) || !tt_mem_readable(buf, cnt))) return;
-    std::vector<uint8_t> chunk;
-    if (cnt > 0) chunk.assign((const uint8_t *)buf, (const uint8_t *)buf + cnt);
+    if (cnt > 0 && (!buf || !tt_mem_readable(buf, cnt))) return;
+    tt::TryBuf chunk;
+    if (cnt > 0 && !chunk.append(buf, cnt)) return;
     tt::ScopedLock l(g_rpc_ext_lock);
     auto it = g_ndr_pipes.find(state);
     if (it == g_ndr_pipes.end()) return;
     g_ndr_pipes_lru.splice(g_ndr_pipes_lru.begin(), g_ndr_pipes_lru, it->second.lru_it);
     if (cnt == 0) {
         it->second.closed = true;
-    } else if (it->second.data.size() + chunk.size() <= (16u << 20)) {
-        it->second.data.insert(it->second.data.end(), chunk.begin(), chunk.end());
+    } else {
+        (void)it->second.data.append(chunk.data(), chunk.size());
     }
 }
 static WINAPI void tt_NdrPipeSendReceive(void *sm_v, void *pipes)
@@ -2502,19 +2516,16 @@ static WINAPI void tt_NdrPipeSendReceive(void *sm_v, void *pipes)
     }
     if (!pipes || !snap.BufferStart || !snap.Buffer || snap.Buffer < snap.BufferStart) return;
     size_t len = (size_t)(snap.Buffer - snap.BufferStart);
-    if (len == 0 || len > (16u << 20) || !tt_mem_readable(snap.BufferStart, len)) return;
-    std::vector<uint8_t> payload(len);
-    if (!tt_peek_copy(payload.data(), snap.BufferStart, len)) return;
+    if (len == 0 || !tt_mem_readable(snap.BufferStart, len)) return;
+    std::unique_ptr<uint8_t[]> payload(new (std::nothrow) uint8_t[len]);
+    if (!payload || !tt_peek_copy(payload.get(), snap.BufferStart, len)) return;
     bool reset_buf = false;
     {
         tt::ScopedLock l(g_rpc_ext_lock);
         auto it = g_ndr_pipes.find(pipes);
         if (it != g_ndr_pipes.end()) {
             g_ndr_pipes_lru.splice(g_ndr_pipes_lru.begin(), g_ndr_pipes_lru, it->second.lru_it);
-            if (it->second.data.size() + payload.size() <= (16u << 20)) {
-                it->second.data.insert(it->second.data.end(), payload.begin(), payload.end());
-                reset_buf = true;
-            }
+            if (it->second.data.append(payload.get(), len)) reset_buf = true;
         }
     }
     if (reset_buf) tt_poke(&((MIDL_STUB_MESSAGE_ *)sm_v)->Buffer, snap.BufferStart);

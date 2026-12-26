@@ -10,6 +10,7 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/io_threads.h"
 #include "util/oleaut_decl.h"
 #include "util/ssdp_upnp.h"
 #include "util/str_conv.h"
@@ -21,6 +22,8 @@
 #include <vector>
 
 extern bool tt_process_in_exit_process(void);
+extern bool tt_process_only_exiter(void);
+extern void tt_com_mta_usage(int d);
 HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 
 #define CLASS_E_CLASSNOTAVAILABLE_ ((HRESULT)0x80040111)
@@ -452,11 +455,14 @@ class UPnPDeviceFinderImpl final : public tt::Com<UPnPDeviceFinderImpl, IUPnPDev
         auto *job = (AsyncFindJob *)arg;
         {
             tt::ScopedLock sl(job->start_mu);
-            while (!job->ready) pthread_cond_wait(&job->start_cv, &job->start_mu);
+            while (!job->ready && !tt_process_only_exiter()) tt_cond_wait_look(&job->start_cv, &job->start_mu);
         }
         job->worker_tid.store(cur_tid(), std::memory_order_release);
         tt::UnwindUndo job_undo(job, [](void *p) { static_cast<AsyncFindJob *>(p)->release(); });
-        if (!job->cancelled.load(std::memory_order_acquire)) {
+        tt::UnwindUndo mta_undo(nullptr, [](void *p) { if (p) tt_com_mta_usage(-1); });
+        tt_com_mta_usage(1);
+        mta_undo.held((void *)1);
+        if (job->ready && !job->cancelled.load(std::memory_order_acquire) && !tt_process_only_exiter()) {
             auto *devs = new (std::nothrow) std::vector<tt_upnp_device_desc>(discover_devices_for_type(job->type_uri));
             if (devs) {
                 tt::UnwindUndo devs_undo(devs, [](void *p) { delete static_cast<std::vector<tt_upnp_device_desc> *>(p); });
@@ -480,6 +486,8 @@ class UPnPDeviceFinderImpl final : public tt::Com<UPnPDeviceFinderImpl, IUPnPDev
                 job->cb->SearchComplete(job->id);
             }
         }
+        mta_undo.end();
+        tt_com_mta_usage(-1);
         job_undo.end();
         job->release();
         return 0;

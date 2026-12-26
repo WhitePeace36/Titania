@@ -1149,6 +1149,15 @@ public:
         { Lock l(s->doc); s->doc->copying.remove_if([c](const Copied &x) { return &x == c; }); }
         s->unhold();
     }
+    struct SelfHold {
+        Storage *s;
+        tt::UnwindUndo u;
+        static void drop(void *p) { if (p && !tt_unwind_ending) static_cast<Storage *>(p)->unhold(); }
+        __attribute__((always_inline)) explicit SelfHold(Storage *p) : s(p), u(nullptr, drop) { s->hold(); u.held(s); }
+        __attribute__((always_inline)) ~SelfHold() { u.end(); s->unhold(); }
+        SelfHold(const SelfHold &) = delete;
+        SelfHold &operator=(const SelfHold &) = delete;
+    };
     enum class Over { no, replace, merge };   /* what a copy does to a storage of the same name; a stream is replaced by both */
     HRESULT copy_foreign(const std::shared_ptr<Scope> &sc, cfb::Tree *t, uint32_t from, uint32_t from_gen,
                          IStorage *dst, bool no_stg, bool no_stm, const std::vector<ustr> &skip_names, int depth = 0)
@@ -1157,36 +1166,41 @@ public:
         struct ChildSnap { uint32_t node, gen; cfb::Info info; };
         GUID c;
         DWORD state = 0;
-        std::vector<ChildSnap> children;
+        auto *children = new (std::nothrow) std::vector<ChildSnap>();
+        if (!children) return cfb::STG_E_INSUFFICIENTMEMORY;
+        tt::UnwindUndo ch_u(children, [](void *p) { delete static_cast<std::vector<ChildSnap> *>(p); });
         {
             Lock l(doc);
-            if (!valid() || !sc->ok() || !t->alive(from, from_gen)) return cfb::STG_E_REVERTED;
+            if (!valid() || !sc->ok() || !t->alive(from, from_gen)) { ch_u.end(); delete children; return cfb::STG_E_REVERTED; }
             cfb::Info in;
             HRESULT hr = t->info(from, in);
-            if (hr < 0) return hr;
+            if (hr < 0) { ch_u.end(); delete children; return hr; }
             memcpy(&c, in.clsid, 16);
             state = in.state;
             std::vector<uint32_t> k;
-            if ((hr = t->kids(from, k)) < 0) return hr;
+            if ((hr = t->kids(from, k)) < 0) { ch_u.end(); delete children; return hr; }
             for (uint32_t n : k) {
                 cfb::Info ci;
-                if ((hr = t->info(n, ci)) < 0) return hr;
+                if ((hr = t->info(n, ci)) < 0) { ch_u.end(); delete children; return hr; }
                 if ((ci.type == cfb::T_STORAGE && no_stg) || (ci.type == cfb::T_STREAM && no_stm)) continue;
                 bool skip = false;
                 for (const ustr &sn : skip_names) if (!cfb::name_cmp(sn, ci.name)) { skip = true; break; }
                 if (skip) continue;
-                children.push_back({ n, t->gen(n), std::move(ci) });
+                children->push_back({ n, t->gen(n), std::move(ci) });
             }
         }
         HRESULT hr;
         { tt::AppCall app; hr = dst->SetClass(c); }
-        if (hr < 0) return hr;
-        { tt::AppCall app; dst->SetStateBits(state, ~0u); }
-        for (const ChildSnap &ch : children) {
-            if ((hr = copy_one_foreign(sc, t, ch.node, ch.gen, ch.info, dst, (const WCHAR *)ch.info.name.c_str(), Over::merge, depth, no_stg, no_stm)) < 0)
-                return hr;
+        if (hr >= 0) {
+            { tt::AppCall app; dst->SetStateBits(state, ~0u); }
+            for (const ChildSnap &ch : *children) {
+                if ((hr = copy_one_foreign(sc, t, ch.node, ch.gen, ch.info, dst, (const WCHAR *)ch.info.name.c_str(), Over::merge, depth, no_stg, no_stm)) < 0)
+                    break;
+            }
         }
-        return S_OK;
+        ch_u.end();
+        delete children;
+        return hr;
     }
     /* a copy of this storage into d (both locked). What would write into the source, or put a stream in the place of a storage
      * that holds it, is refused before anything changes (Win11 26100) */
@@ -1245,22 +1259,30 @@ public:
             void *own = __atomic_load_n(&storage_vtbl, __ATOMIC_ACQUIRE);
             if (!tt_probe_com_iface(dst, 18, true) || !tt_peek_ptr(dst, &dvt) || (own && dvt == own))
                 return cfb::STG_E_INVALIDPOINTER;
-            ElemRef src;
+            SelfHold pin(this);
+            struct ForeignCopy { std::vector<ustr> skip; ElemRef src; };
+            auto *fc = new (std::nothrow) ForeignCopy{ std::move(skip), {} };
+            if (!fc) return cfb::STG_E_INSUFFICIENTMEMORY;
+            tt::UnwindUndo fc_u(fc, [](void *p) { delete static_cast<ForeignCopy *>(p); });
+            HRESULT hr = S_OK;
             if (tt::ComPtr<Storage> to = behind(dst)) {   /* (released before the copy, which can end with an exception) */
                 Lock2 l(doc, to->doc);
-                if (HRESULT hr = may_copy(to.get(), skip, no_stg, no_stm); hr < 0) return hr;
+                hr = may_copy(to.get(), fc->skip, no_stg, no_stm);
             }
-            {
+            if (hr >= 0) {
                 Lock l(doc);
-                if (!valid()) return cfb::STG_E_REVERTED;
-                src = child(vn);
+                if (!valid()) hr = cfb::STG_E_REVERTED;
+                else fc->src = child(vn);
             }
-            /* (not known whose it is, a wrapper with its own Stat or a proxy: then the target refuses. In the source at the first element, not
-             * for a proxy to another thread (in_a_copy); around it when its class, its state and the elements before are set already) */
-            Copied *c = copying(src);
-            HRESULT hr;
-            { tt_unwind_entry u(c, copied); c->in(&asked); hr = copy_foreign(src.in, src.tree, src.node, src.gen, dst, no_stg, no_stm, skip); left(c); }
-            copied(c);
+            if (hr >= 0) {
+                /* (not known whose it is, a wrapper with its own Stat or a proxy: then the target refuses. In the source at the first element, not
+                 * for a proxy to another thread (in_a_copy); around it when its class, its state and the elements before are set already) */
+                Copied *c = copying(fc->src);
+                { tt_unwind_entry u(c, copied); c->in(&asked); hr = copy_foreign(fc->src.in, fc->src.tree, fc->src.node, fc->src.gen, dst, no_stg, no_stm, fc->skip); left(c); }
+                copied(c);
+            }
+            fc_u.end();
+            delete fc;
             return hr;
         }
         Lock2 l(doc, d->doc);
@@ -1281,36 +1303,47 @@ public:
             void *own = __atomic_load_n(&storage_vtbl, __ATOMIC_ACQUIRE);
             bool bad = !tt_probe_com_iface(dst, 18, true) || !tt_peek_ptr(dst, &dvt) || (own && dvt == own);
             /* another implementation: copy through its interface without holding Doc::lock */
-            ElemRef src;
+            struct ForeignMove { ElemRef src; cfb::Info in; ustr nn; };
+            auto *fm = new (std::nothrow) ForeignMove{ {}, {}, std::move(nn) };
+            if (!fm) return cfb::STG_E_INSUFFICIENTMEMORY;
             uint32_t n = 0;
-            cfb::Info in;
+            HRESULT hr = S_OK;
             {
                 Lock l(doc);
-                if (!valid()) return cfb::STG_E_REVERTED;
-                if (vt->find(vn, nm, &n) < 0 || vt->info(n, in) < 0) return cfb::STG_E_FILENOTFOUND;
-                src = child(n);
-                /* (an open one may hold the target, and the copy would be destroyed with it) */
-                if (flags == 0 && (!can_write(mode) || doc->is_open(vt, n))) return cfb::STG_E_ACCESSDENIED;
+                if (!valid()) hr = cfb::STG_E_REVERTED;
+                else if (vt->find(vn, nm, &n) < 0 || vt->info(n, fm->in) < 0) hr = cfb::STG_E_FILENOTFOUND;
+                else {
+                    fm->src = child(n);
+                    /* (an open one may hold the target, and the copy would be destroyed with it) */
+                    if (flags == 0 && (!can_write(mode) || doc->is_open(vt, n))) hr = cfb::STG_E_ACCESSDENIED;
+                }
             }
-            if (bad) return cfb::STG_E_INVALIDPOINTER;   /* after the source, which may not be there */
+            ustr().swap(nm);   /* release stack string before any foreign AppCall */
+            if (hr < 0) { delete fm; return hr; }
+            if (bad) { delete fm; return cfb::STG_E_INVALIDPOINTER; }   /* after the source, which may not be there */
+            SelfHold pin(this);
+            tt::UnwindUndo fm_u(fm, [](void *p) { delete static_cast<ForeignMove *>(p); });
             if (tt::ComPtr<Storage> to = behind(dst)) {
                 Lock2 l(doc, to->doc);
-                if (!valid() || !to->valid() || !src.valid()) return cfb::STG_E_REVERTED;
-                if (onto_source(to.get(), n, nn)) return cfb::STG_E_ACCESSDENIED;
+                if (!valid() || !to->valid() || !fm->src.valid()) hr = cfb::STG_E_REVERTED;
+                else if (onto_source(to.get(), n, fm->nn)) hr = cfb::STG_E_ACCESSDENIED;
             }
-            Copied *c = copying(src);
-            HRESULT hr;
-            {
-                tt_unwind_entry u(c, copied);
-                c->in(&asked);
-                hr = copy_one_foreign(src.in, src.tree, n, src.gen, in, dst, (const WCHAR *)nn.c_str(), flags == 1 ? Over::replace : Over::no);
-                if (hr >= 0 && flags == 0) {   /* before the others go on: one that destroyed the source first would make a whole move fail */
-                    Lock l(doc);
-                    hr = valid() && src.valid() ? src.tree->destroy(n) : cfb::STG_E_REVERTED;
+            if (hr >= 0) {
+                Copied *c = copying(fm->src);
+                {
+                    tt_unwind_entry u(c, copied);
+                    c->in(&asked);
+                    hr = copy_one_foreign(fm->src.in, fm->src.tree, n, fm->src.gen, fm->in, dst, (const WCHAR *)fm->nn.c_str(), flags == 1 ? Over::replace : Over::no);
+                    if (hr >= 0 && flags == 0) {   /* before the others go on: one that destroyed the source first would make a whole move fail */
+                        Lock l(doc);
+                        hr = valid() && fm->src.valid() ? fm->src.tree->destroy(n) : cfb::STG_E_REVERTED;
+                    }
+                    left(c);
                 }
-                left(c);
+                copied(c);
             }
-            copied(c);
+            fm_u.end();
+            delete fm;
             return hr;
         }
         Lock2 l(doc, d->doc);

@@ -305,8 +305,9 @@ static void pop_service_domain(tt::IUnknown *pUnkStatus)
             if (c && tt_probe_com_slots(c, {2}, false)) { tt::AppCall app; c->Release(); }
         });
         ITransactionStatus_ *ts = nullptr;
+        GUID iid_ts = IID_ITransactionStatus_;
         HRESULT qhr;
-        { tt::AppCall app; qhr = pUnkStatus->QueryInterface(IID_ITransactionStatus_, (void **)&ts); }
+        { tt::AppCall app; qhr = pUnkStatus->QueryInterface(iid_ts, (void **)&ts); }
         if (qhr == S_OK && ts) {
             if (tt_probe_com_slots(ts, {3}, true)) {
                 tt::UnwindUndo undo_ts(ts, [](void *p) {

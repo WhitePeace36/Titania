@@ -316,6 +316,17 @@ static void *foreign_com_slot(const void *obj, size_t slot)
     return fn;
 }
 
+template <class T>
+struct IdSelfPin {
+    T *p;
+    tt::UnwindUndo u;
+    static void drop(void *q) { if (q) static_cast<T *>(q)->Release(); }
+    __attribute__((always_inline)) explicit IdSelfPin(T *obj) : p(obj), u(nullptr, drop) { p->AddRef(); u.held(p); }
+    __attribute__((always_inline)) ~IdSelfPin() { u.end(); p->Release(); }
+    IdSelfPin(const IdSelfPin &) = delete;
+    IdSelfPin &operator=(const IdSelfPin &) = delete;
+};
+
 struct StdIdentityHandler final : tt::IUnknown {
     LONG refs = 1;
     tt::IUnknown *outer = nullptr;   /* Non-owning when aggregated (zero refcount cycle) */
@@ -390,10 +401,12 @@ struct StdIdentityHandler final : tt::IUnknown {
                 ? static_cast<void *>(static_cast<IMarshal_ *>(&marshal_tearoff))
                 : static_cast<void *>(static_cast<tt::IUnknown *>(&marshal_tearoff));
             if (outer) {
-                if (!tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
-                { tt::AppCall app; outer->AddRef(); }
+                tt::IUnknown *out_unk = outer;
+                if (!tt::com_outer_slot_ok(out_unk, 1)) return E_FAIL;
+                IdSelfPin pin(this);
+                { tt::AppCall app; out_unk->AddRef(); }
                 if (!tt_poke(out, res)) {
-                    tt_com_safe_release(outer);
+                    tt_com_safe_release(out_unk);
                     return E_POINTER;
                 }
             } else {
@@ -447,30 +460,36 @@ HRESULT WINAPI StdIdentityMarshalTearOff::QueryInterface(const GUID &iid, void *
     *out = nullptr;
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid || !safe_read_range(piid, sizeof(GUID))) return E_INVALIDARG;
-    if (owner->outer) {
-        if (!tt::com_outer_slot_ok(owner->outer, 0)) return E_FAIL;
+    GUID giid;
+    memcpy(&giid, piid, sizeof(GUID));
+    tt::IUnknown *out_unk = owner->outer;
+    if (out_unk) {
+        if (!tt::com_outer_slot_ok(out_unk, 0)) return E_FAIL;
+        IdSelfPin pin(owner);
         tt::AppCall app;
-        return owner->outer->QueryInterface(*piid, out);
+        return out_unk->QueryInterface(giid, out);
     }
-    return owner->QueryInterface(*piid, out);
+    return owner->QueryInterface(giid, out);
 }
 
 ULONG WINAPI StdIdentityMarshalTearOff::AddRef()
 {
-    if (owner->outer) {
-        if (!tt::com_outer_slot_ok(owner->outer, 1)) return 0;
+    tt::IUnknown *out_unk = owner->outer;
+    if (out_unk) {
+        if (!tt::com_outer_slot_ok(out_unk, 1)) return 0;
         tt::AppCall app;
-        return owner->outer->AddRef();
+        return out_unk->AddRef();
     }
     return owner->AddRef();
 }
 
 ULONG WINAPI StdIdentityMarshalTearOff::Release()
 {
-    if (owner->outer) {
-        if (!tt::com_outer_slot_ok(owner->outer, 2)) return 0;
+    tt::IUnknown *out_unk = owner->outer;
+    if (out_unk) {
+        if (!tt::com_outer_slot_ok(out_unk, 2)) return 0;
         tt::AppCall app;
-        return owner->outer->Release();
+        return out_unk->Release();
     }
     return owner->Release();
 }
@@ -479,6 +498,7 @@ HRESULT WINAPI StdIdentityMarshalTearOff::GetUnmarshalClass(const GUID &iid, voi
 {
     if (!safe_write_range(clsid, sizeof(GUID))) return E_POINTER;
     if (!safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
+    IdSelfPin pin(owner);
     IMarshal_ *m = owner->ensure_stdm(iid, ctx, pvctx, flags);
     if (!m) { *clsid = CLSID_StdMarshal_; return S_OK; }
     void *target = pv ? pv : (owner->outer ? (void *)owner->outer : (void *)owner);
@@ -489,6 +509,7 @@ HRESULT WINAPI StdIdentityMarshalTearOff::GetMarshalSizeMax(const GUID &iid, voi
 {
     if (!safe_write_range(size, sizeof(DWORD))) return E_POINTER;
     if (!safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
+    IdSelfPin pin(owner);
     IMarshal_ *m = owner->ensure_stdm(iid, ctx, pvctx, flags);
     if (!m) return E_OUTOFMEMORY;
     void *target = pv ? pv : (owner->outer ? (void *)owner->outer : (void *)owner);
@@ -499,6 +520,7 @@ HRESULT WINAPI StdIdentityMarshalTearOff::MarshalInterface(void *st, const GUID 
 {
     if (!probe_com_obj(st, 5) || !safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
     if (pv && !probe_com_obj(pv, 3)) return E_INVALIDARG;
+    IdSelfPin pin(owner);
     IMarshal_ *m = owner->ensure_stdm(iid, ctx, pvctx, flags);
     if (!m) return E_OUTOFMEMORY;
     void *target = pv ? pv : (owner->outer ? (void *)owner->outer : (void *)owner);
@@ -510,6 +532,7 @@ HRESULT WINAPI StdIdentityMarshalTearOff::UnmarshalInterface(void *st, const GUI
     if (!safe_write_range(out, sizeof(void *))) return E_POINTER;
     *out = nullptr;
     if (!probe_com_obj(st, 5) || !safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
+    IdSelfPin pin(owner);
     IMarshal_ *m = owner->ensure_stdm(iid, MSHCTX_INPROC_, nullptr, MSHLFLAGS_NORMAL_);
     if (!m) return E_OUTOFMEMORY;
     return m->UnmarshalInterface(st, iid, out);
@@ -518,6 +541,7 @@ HRESULT WINAPI StdIdentityMarshalTearOff::UnmarshalInterface(void *st, const GUI
 HRESULT WINAPI StdIdentityMarshalTearOff::ReleaseMarshalData(void *st)
 {
     if (!probe_com_obj(st, 5)) return E_INVALIDARG;
+    IdSelfPin pin(owner);
     IMarshal_ *m = owner->ensure_stdm(IID_IUnknown, MSHCTX_INPROC_, nullptr, MSHLFLAGS_NORMAL_);
     if (!m) return E_OUTOFMEMORY;
     return m->ReleaseMarshalData(st);
@@ -525,6 +549,7 @@ HRESULT WINAPI StdIdentityMarshalTearOff::ReleaseMarshalData(void *st)
 
 HRESULT WINAPI StdIdentityMarshalTearOff::DisconnectObject(DWORD reserved)
 {
+    IdSelfPin pin(owner);
     IMarshal_ *m = __atomic_load_n(&owner->stdm, __ATOMIC_ACQUIRE);
     if (m) return m->DisconnectObject(reserved);
     return S_OK;
@@ -622,10 +647,12 @@ struct AggIdHandler final : tt::IUnknown {
                 ? static_cast<void *>(static_cast<IMarshal_ *>(&marshal_tearoff))
                 : static_cast<void *>(static_cast<tt::IUnknown *>(&marshal_tearoff));
             if (outer) {
-                if (!tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
-                { tt::AppCall app; outer->AddRef(); }
+                tt::IUnknown *out_unk = outer;
+                if (!tt::com_outer_slot_ok(out_unk, 1)) return E_FAIL;
+                IdSelfPin pin(this);
+                { tt::AppCall app; out_unk->AddRef(); }
                 if (!tt_poke(out, res)) {
-                    tt_com_safe_release(outer);
+                    tt_com_safe_release(out_unk);
                     return E_POINTER;
                 }
             } else {
@@ -690,30 +717,36 @@ HRESULT WINAPI AggIdMarshalTearOff::QueryInterface(const GUID &iid, void **out)
     *out = nullptr;
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid || !safe_read_range(piid, sizeof(GUID))) return E_INVALIDARG;
-    if (owner->outer) {
-        if (!tt::com_outer_slot_ok(owner->outer, 0)) return E_FAIL;
+    GUID giid;
+    memcpy(&giid, piid, sizeof(GUID));
+    tt::IUnknown *out_unk = owner->outer;
+    if (out_unk) {
+        if (!tt::com_outer_slot_ok(out_unk, 0)) return E_FAIL;
+        IdSelfPin pin(owner);
         tt::AppCall app;
-        return owner->outer->QueryInterface(*piid, out);
+        return out_unk->QueryInterface(giid, out);
     }
-    return owner->QueryInterface(*piid, out);
+    return owner->QueryInterface(giid, out);
 }
 
 ULONG WINAPI AggIdMarshalTearOff::AddRef()
 {
-    if (owner->outer) {
-        if (!tt::com_outer_slot_ok(owner->outer, 1)) return 0;
+    tt::IUnknown *out_unk = owner->outer;
+    if (out_unk) {
+        if (!tt::com_outer_slot_ok(out_unk, 1)) return 0;
         tt::AppCall app;
-        return owner->outer->AddRef();
+        return out_unk->AddRef();
     }
     return owner->AddRef();
 }
 
 ULONG WINAPI AggIdMarshalTearOff::Release()
 {
-    if (owner->outer) {
-        if (!tt::com_outer_slot_ok(owner->outer, 2)) return 0;
+    tt::IUnknown *out_unk = owner->outer;
+    if (out_unk) {
+        if (!tt::com_outer_slot_ok(out_unk, 2)) return 0;
         tt::AppCall app;
-        return owner->outer->Release();
+        return out_unk->Release();
     }
     return owner->Release();
 }
@@ -722,6 +755,7 @@ HRESULT WINAPI AggIdMarshalTearOff::GetUnmarshalClass(const GUID &iid, void *pv,
 {
     if (!safe_write_range(clsid, sizeof(GUID))) return E_POINTER;
     if (!safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
+    IdSelfPin pin(owner);
     IMarshal_ *m = owner->ensure_stdm(iid, ctx, pvctx, flags);
     if (!m) { *clsid = CLSID_StdMarshal_; return S_OK; }
     void *target = pv ? pv : (owner->outer ? (void *)owner->outer : (void *)owner);
@@ -732,6 +766,7 @@ HRESULT WINAPI AggIdMarshalTearOff::GetMarshalSizeMax(const GUID &iid, void *pv,
 {
     if (!safe_write_range(size, sizeof(DWORD))) return E_POINTER;
     if (!safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
+    IdSelfPin pin(owner);
     IMarshal_ *m = owner->ensure_stdm(iid, ctx, pvctx, flags);
     if (!m) return E_OUTOFMEMORY;
     void *target = pv ? pv : (owner->outer ? (void *)owner->outer : (void *)owner);
@@ -742,6 +777,7 @@ HRESULT WINAPI AggIdMarshalTearOff::MarshalInterface(void *st, const GUID &iid, 
 {
     if (!probe_com_obj(st, 5) || !safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
     if (pv && !probe_com_obj(pv, 3)) return E_INVALIDARG;
+    IdSelfPin pin(owner);
     IMarshal_ *m = owner->ensure_stdm(iid, ctx, pvctx, flags);
     if (!m) return E_OUTOFMEMORY;
     void *target = pv ? pv : (owner->outer ? (void *)owner->outer : (void *)owner);
@@ -753,6 +789,7 @@ HRESULT WINAPI AggIdMarshalTearOff::UnmarshalInterface(void *st, const GUID &iid
     if (!safe_write_range(out, sizeof(void *))) return E_POINTER;
     *out = nullptr;
     if (!probe_com_obj(st, 5) || !safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
+    IdSelfPin pin(owner);
     IMarshal_ *m = owner->ensure_stdm(iid, MSHCTX_INPROC_, nullptr, MSHLFLAGS_NORMAL_);
     if (!m) return E_OUTOFMEMORY;
     return m->UnmarshalInterface(st, iid, out);
@@ -761,6 +798,7 @@ HRESULT WINAPI AggIdMarshalTearOff::UnmarshalInterface(void *st, const GUID &iid
 HRESULT WINAPI AggIdMarshalTearOff::ReleaseMarshalData(void *st)
 {
     if (!probe_com_obj(st, 5)) return E_INVALIDARG;
+    IdSelfPin pin(owner);
     IMarshal_ *m = owner->ensure_stdm(IID_IUnknown, MSHCTX_INPROC_, nullptr, MSHLFLAGS_NORMAL_);
     if (!m) return E_OUTOFMEMORY;
     return m->ReleaseMarshalData(st);
@@ -768,6 +806,7 @@ HRESULT WINAPI AggIdMarshalTearOff::ReleaseMarshalData(void *st)
 
 HRESULT WINAPI AggIdMarshalTearOff::DisconnectObject(DWORD reserved)
 {
+    IdSelfPin pin(owner);
     IMarshal_ *m = __atomic_load_n(&owner->stdm, __ATOMIC_ACQUIRE);
     if (m) return m->DisconnectObject(reserved);
     return S_OK;

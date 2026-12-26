@@ -29,6 +29,7 @@
 #include "util/plain_lock.h"
 #include "util/guid.h"
 #include "util/live_com.h"
+#include "util/stack_room.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/url_pct.h"
@@ -86,10 +87,6 @@ static constexpr HRESULT E_ILLEGAL_METHOD_CALL_          = (HRESULT)0x8000000E;
 static constexpr HRESULT E_ILLEGAL_DELEGATE_ASSIGNMENT_  = (HRESULT)0x80000018;
 static constexpr HRESULT E_CHANGED_STATE_                = (HRESULT)0x8000000C;
 static constexpr HRESULT DISP_E_OVERFLOW_                = (HRESULT)0x8002000A;
-static constexpr size_t  kMaxWinRtBytes                  = 64u * 1024u * 1024u;
-static constexpr size_t  kMaxJsonParseBytes              = 16u * 1024u * 1024u;
-static constexpr size_t  kMaxCollectionItems             = 65536u;
-static constexpr int     kMaxJsonDepth                   = 64;
 
 template <class F>
 static inline F lookup_api(const char *dll, const char *name)
@@ -271,7 +268,7 @@ static inline bool read_hstring_u16(HSTRING h, std::u16string &out)
     const WCHAR *buf = tt_hstring_buffer(h, &len);
     if (len == 0) return true;
     size_t bytes = 0;
-    if (!tt::checked_mul((size_t)len, sizeof(char16_t), &bytes) || bytes > kMaxWinRtBytes) return false;
+    if (!tt::checked_mul((size_t)len, sizeof(char16_t), &bytes)) return false;
     if (!buf || !tt_mem_readable(buf, bytes)) return false;
     out.assign((const char16_t *)buf, len);
     return true;
@@ -609,7 +606,6 @@ static HRESULT read_ibuffer_bytes_into(IBuffer_ *buf, Fn &&fn)
     { tt::AppCall app; hr = buf->get_Length(&len); }
     if (hr < 0) return hr;
     if (len == 0) return fn(nullptr, 0);
-    if (len > kMaxWinRtBytes) return E_OUTOFMEMORY;
     void *ba_raw = nullptr;
     GUID giid = IID_IBufferByteAccess_;
     { tt::AppCall app; hr = buf->QueryInterface(giid, &ba_raw); }
@@ -1372,7 +1368,6 @@ public:
         if (!read_hstring_u16(value, s)) return E_INVALIDARG;
         tt::ScopedLock l(mu_);
         if (index > items_.size()) return E_BOUNDS;
-        if (items_.size() >= kMaxCollectionItems) return E_OUTOFMEMORY;
         items_.insert(items_.begin() + (ptrdiff_t)index, std::move(s));
         return S_OK;
     }
@@ -1388,7 +1383,6 @@ public:
         std::u16string s;
         if (!read_hstring_u16(value, s)) return E_INVALIDARG;
         tt::ScopedLock l(mu_);
-        if (items_.size() >= kMaxCollectionItems) return E_OUTOFMEMORY;
         items_.push_back(std::move(s));
         return S_OK;
     }
@@ -1432,18 +1426,12 @@ public:
     }
     HRESULT WINAPI ReplaceAll(uint32_t count, const HSTRING *items) override
     {
-        if (count > kMaxCollectionItems) return E_OUTOFMEMORY;
         size_t bytes = 0;
         if (count && (!tt::checked_mul((size_t)count, sizeof(HSTRING), &bytes) || !items || !tt_mem_readable(items, bytes))) return E_POINTER;
         std::vector<std::u16string> next;
-        next.reserve(count);
-        size_t total_bytes = 0;
         for (uint32_t i = 0; i < count; ++i) {
             std::u16string s;
             if (!read_hstring_u16(items[i], s)) return E_INVALIDARG;
-            size_t sb = 0;
-            if (!tt::checked_mul(s.size(), sizeof(char16_t), &sb) || !tt::checked_add(total_bytes, sb, &total_bytes) || total_bytes > kMaxWinRtBytes)
-                return E_OUTOFMEMORY;
             next.push_back(std::move(s));
         }
         tt::ScopedLock l(mu_);
@@ -2078,7 +2066,7 @@ class DataWriterImpl final : public IDataWriter_ {
     bool can_append_locked(size_t add) const
     {
         size_t nsz = 0;
-        return tt::checked_add(buf_.size(), add, &nsz) && nsz <= kMaxWinRtBytes;
+        return tt::checked_add(buf_.size(), add, &nsz);
     }
     bool append_bytes_locked(const void *p, size_t n)
     {
@@ -2203,7 +2191,6 @@ public:
     HRESULT WINAPI WriteBytes(uint32_t valueSize, const uint8_t *value) override
     {
         if (valueSize > 0 && (!value || !tt_mem_readable(value, valueSize))) return E_POINTER;
-        if (valueSize > kMaxWinRtBytes) return E_OUTOFMEMORY;
         tt::TryBuf tmp;
         if (valueSize > 0 && !tmp.append(value, valueSize)) return E_OUTOFMEMORY;
         tt::ScopedLock l(mu_);
@@ -2825,7 +2812,7 @@ public:
     {
         if (count == 0) { raw_arr_ = tt::TryBuf{}; arr_count_ = 0; return S_OK; }
         size_t bytes = 0;
-        if (!tt::checked_mul((size_t)count, sizeof(T), &bytes) || bytes > kMaxWinRtBytes) return E_OUTOFMEMORY;
+        if (!tt::checked_mul((size_t)count, sizeof(T), &bytes)) return E_OUTOFMEMORY;
         if (!src || !tt_mem_readable(src, bytes)) return E_POINTER;
         tt::TryBuf next;
         if (!next.append(src, bytes)) return E_OUTOFMEMORY;
@@ -2837,19 +2824,15 @@ public:
     {
         if (count == 0) { arr_count_ = 0; return S_OK; }
         size_t bytes = 0;
-        if (!tt::checked_mul((size_t)count, sizeof(HSTRING), &bytes) || count > 1000000u) return E_OUTOFMEMORY;
+        if (!tt::checked_mul((size_t)count, sizeof(HSTRING), &bytes)) return E_OUTOFMEMORY;
         if (!src || !tt_mem_readable(src, bytes)) return E_POINTER;
         auto *dst = (HSTRING *)calloc(count, sizeof(HSTRING));
         if (!dst) return E_OUTOFMEMORY;
         hstr_arr_ = dst;
         hstr_count_ = 0;
-        size_t total_bytes = 0;
         for (uint32_t i = 0; i < count; ++i) {
             std::u16string s;
             if (!read_hstring_u16(src[i], s)) return E_INVALIDARG;
-            size_t sb = 0;
-            if (!tt::checked_mul(s.size(), sizeof(char16_t), &sb) || !tt::checked_add(total_bytes, sb, &total_bytes) || total_bytes > kMaxWinRtBytes)
-                return E_OUTOFMEMORY;
             HSTRING dup = nullptr;
             HRESULT hr = dup_hstring_out(src[i], &dup);
             if (hr < 0) return hr;
@@ -2862,7 +2845,7 @@ public:
     {
         if (count == 0) { arr_count_ = 0; return S_OK; }
         size_t bytes = 0;
-        if (!tt::checked_mul((size_t)count, sizeof(void *), &bytes) || count > 1000000u) return E_OUTOFMEMORY;
+        if (!tt::checked_mul((size_t)count, sizeof(void *), &bytes)) return E_OUTOFMEMORY;
         if (!src || !tt_mem_readable(src, bytes)) return E_POINTER;
         auto **snap = (tt::IInspectable **)malloc(bytes);
         if (!snap) return E_OUTOFMEMORY;
@@ -5374,29 +5357,9 @@ public:
     HRESULT WINAPI GetObject(IJsonObject_ **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return E_ILLEGAL_METHOD_CALL_; }
 };
 
-static thread_local int t_json_depth = 0;
-
 struct JsonDepthGuard {
     bool ok;
-    tt::UnwindUndo undo_;
-    static void dec(void *p) { if (p) (*static_cast<int *>(p))--; }
-    /* always_inline so UnwindUndo binds to caller's frame (at_end=false: thread_local dies with thread) */
-    __attribute__((always_inline)) JsonDepthGuard()
-        : ok(false), undo_(nullptr, dec, false)
-    {
-        ok = t_json_depth < kMaxJsonDepth;
-        if (ok) {
-            t_json_depth++;
-            undo_.held(&t_json_depth);
-        }
-    }
-    __attribute__((always_inline)) ~JsonDepthGuard()
-    {
-        if (ok) {
-            undo_.end();
-            t_json_depth--;
-        }
-    }
+    __attribute__((always_inline)) JsonDepthGuard() : ok(!tt_stack_ends(32768)) {}
     JsonDepthGuard(const JsonDepthGuard &) = delete;
     JsonDepthGuard &operator=(const JsonDepthGuard &) = delete;
 };
@@ -5517,8 +5480,7 @@ public:
             }
             size_t total_chars = 0;
             if (!tt::checked_add(out.size(), ek.size() + 2, &total_chars) ||
-                !tt::checked_add(total_chars, ev.size(), &total_chars) ||
-                total_chars > kMaxWinRtBytes / sizeof(char16_t)) {
+                !tt::checked_add(total_chars, ev.size(), &total_chars)) {
                 hr = E_OUTOFMEMORY;
                 break;
             }
@@ -5573,13 +5535,9 @@ public:
                     else to_rel = old;
                 }
             } else {
-                if (entries_.size() >= kMaxCollectionItems) {
-                    full = true;
-                } else {
-                    size_t idx = entries_.size();
-                    entries_.push_back({ k, v });
-                    index_.emplace(std::move(k), idx);
-                }
+                size_t idx = entries_.size();
+                entries_.push_back({ k, v });
+                index_.emplace(std::move(k), idx);
             }
         }
         if (full) {
@@ -5602,13 +5560,9 @@ public:
                 to_rel = entries_[it->second].second;
                 entries_[it->second].second = v;
             } else {
-                if (entries_.size() >= kMaxCollectionItems) {
-                    full = true;
-                } else {
-                    size_t idx = entries_.size();
-                    entries_.push_back({ k, v });
-                    index_.emplace(std::move(k), idx);
-                }
+                size_t idx = entries_.size();
+                entries_.push_back({ k, v });
+                index_.emplace(std::move(k), idx);
             }
         }
         if (full) { v->Release(); return E_OUTOFMEMORY; }
@@ -5731,8 +5685,7 @@ public:
                 tt_hstring_delete(sv);
             }
             size_t total_chars = 0;
-            if (!tt::checked_add(out.size(), ev.size() + 2, &total_chars) ||
-                total_chars > kMaxWinRtBytes / sizeof(char16_t)) {
+            if (!tt::checked_add(out.size(), ev.size() + 2, &total_chars)) {
                 return E_OUTOFMEMORY;
             }
             out += ev;
@@ -5766,7 +5719,6 @@ public:
     HRESULT push_item_steal(IJsonValue_ *v)
     {
         if (!v) return E_INVALIDARG;
-        if (items_.size() >= kMaxCollectionItems) { v->Release(); return E_OUTOFMEMORY; }
         items_.push_back(v);
         return S_OK;
     }
@@ -5836,7 +5788,7 @@ struct JsonU16Parser {
             return *out ? S_OK : E_OUTOFMEMORY;
         }
         if (c == u'{') {
-            if (depth >= kMaxJsonDepth) return WEB_E_INVALID_JSON_STRING_;
+            if (tt_stack_ends(32768)) return WEB_E_INVALID_JSON_STRING_;
             depth++;
             pos++;
             auto *obj = new (std::nothrow) JsonObjectImpl();
@@ -5874,7 +5826,7 @@ struct JsonU16Parser {
             return hr;
         }
         if (c == u'[') {
-            if (depth >= kMaxJsonDepth) return WEB_E_INVALID_JSON_STRING_;
+            if (tt_stack_ends(32768)) return WEB_E_INVALID_JSON_STRING_;
             depth++;
             pos++;
             auto *arr = new (std::nothrow) JsonArrayImpl();
@@ -5956,7 +5908,6 @@ struct JsonU16Parser {
 
 static HRESULT parse_json_u16(const std::u16string &s, IJsonValue_ **out)
 {
-    if (s.size() > kMaxJsonParseBytes) return E_OUTOFMEMORY;
     JsonU16Parser p{ s, 0, 0 };
     HRESULT hr = p.parse_value(out);
     if (hr < 0) return hr;
@@ -8162,6 +8113,9 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
     {
         Core *core = static_cast<Core *>(ctx);
         tt::UnwindUndo core_undo(core, [](void *p) { static_cast<Core *>(p)->release(); });
+        tt::UnwindUndo mta_undo(nullptr, [](void *p) { if (p) tt_com_mta_usage(-1); });
+        tt_com_mta_usage(1);
+        mta_undo.held((void *)1);
 
         /* Wait for Start() to publish worker_thread/worker_tid before running callbacks */
         {
@@ -8229,6 +8183,8 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             fire_stop = !core->destroyed && !tt_process_only_exiter();
         }
         if (fire_stop) fire_with_self(core, &Core::stopped, nullptr);
+        mta_undo.end();
+        tt_com_mta_usage(-1);
         core_undo.end();
         core->release();
         return 0;
@@ -9921,16 +9877,14 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
     {
         auto *self = static_cast<Direct3D11CaptureFramePoolImpl *>(arg);
         tt::UnwindUndo life_undo(self, [](void *p) { static_cast<Direct3D11CaptureFramePoolImpl *>(p)->drop_life_ref(); });
+        tt::UnwindUndo mta_undo(nullptr, [](void *p) { if (p) tt_com_mta_usage(-1); });
+        tt_com_mta_usage(1);
+        mta_undo.held((void *)1);
         for (;;) {
             {
                 tt::ScopedLock l(self->mu_);
-                while ((!self->dispatch_pending_ || self->dispatch_starting_) && !self->dispatch_stop_ && !tt_process_only_exiter()) {
-                    tt_nosuspend_enter();
-                    tt_ns_blocked++;
-                    pthread_cond_wait(&self->dispatch_cv_, &self->mu_);
-                    tt_ns_blocked--;
-                    tt_nosuspend_leave();
-                }
+                while ((!self->dispatch_pending_ || self->dispatch_starting_) && !self->dispatch_stop_ && !tt_process_only_exiter())
+                    tt_cond_wait_look(&self->dispatch_cv_, &self->mu_);
                 if (self->dispatch_stop_ || tt_process_only_exiter()) break;
                 if (!self->try_grab()) break;
                 self->dispatch_pending_ = false;
@@ -9948,6 +9902,8 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
             ULONG rem = self->Release();
             if (stop || rem == 0) break;
         }
+        mta_undo.end();
+        tt_com_mta_usage(-1);
         life_undo.end();
         self->drop_life_ref();
         return 0;
@@ -9977,7 +9933,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
             dispatch_stop_ = true;
             pthread_cond_broadcast(&dispatch_cv_);
             while (dispatch_starting_ && !tt_process_only_exiter())
-                pthread_cond_wait(&dispatch_cv_, &mu_);
+                tt_cond_wait_look(&dispatch_cv_, &mu_);
             th = dispatch_thread_;
             tid = dispatch_tid_;
             dispatch_thread_ = nullptr;
@@ -11766,7 +11722,6 @@ class StorageFolderItemImpl final : public IStorageFolder_pm_ {
                         if (fl_obj) obj = (kind == 3) ? static_cast<tt::IInspectable *>(fl_obj->as_item()) : static_cast<tt::IInspectable *>(fl_obj);
                     }
                     if (obj) found.push_back(obj);
-                    if (found.size() >= kMaxCollectionItems) break;
                 } while (fn(h, &fd));
                 fc(h);
             }
@@ -12883,7 +12838,7 @@ class AppCapabilityFactory final : public tt::IActivationFactory {
                 if (it) {
                     if (tt_probe_com_iface(it, 9, true)) {
                         tt::UnwindUndo it_undo(it, [](void *p) { tt::com_release_safe(static_cast<IIterator_<HSTRING> *>(p)); });
-                        for (size_t n = 0; n < kMaxCollectionItems; ++n) {
+                        for (;;) {
                             uint8_t has = 0;
                             HRESULT hr;
                             { tt::AppCall app; hr = it->get_HasCurrent(&has); }
@@ -14204,7 +14159,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         static constexpr GUID kVecViewConstraint = { 0x341dee1d, 0x6ac2, 0x5d06, { 0x90,0x26,0xb3,0x0a,0xda,0x20,0x56,0x65 } };
-        std::vector<tt::IInspectable *> snap = snapshot(0, (uint32_t)kMaxCollectionItems);
+        std::vector<tt::IInspectable *> snap = snapshot(0, UINT32_MAX);
         auto *view = new (std::nothrow) InspectableVectorViewImpl(
             kVecViewConstraint, IID_IIterable_SpeechRecConstraint_, IID_IIterator_SpeechRecConstraint_, std::move(snap));
         if (!view) { for (auto *p : snap) if (p) { tt::AppCall app; p->Release(); } return E_OUTOFMEMORY; }
@@ -14248,15 +14203,13 @@ public:
         if (item && !tt_probe_com_iface(item, 3, true)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IVector_<tt::IInspectable *> *>(this));
         if (item) { tt::AppCall app; item->AddRef(); }
-        bool oob = false, full = false;
+        bool oob = false;
         {
             tt::ScopedLock l(mu_);
             if (idx > items_.size()) oob = true;
-            else if (items_.size() >= kMaxCollectionItems) full = true;
             else items_.insert(items_.begin() + idx, item);
         }
         if (oob) { if (item) { tt::AppCall app; item->Release(); } return E_BOUNDS; }
-        if (full) { if (item) { tt::AppCall app; item->Release(); } return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT WINAPI RemoveAt(uint32_t idx) override
@@ -14277,13 +14230,10 @@ public:
         if (item && !tt_probe_com_iface(item, 3, true)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IVector_<tt::IInspectable *> *>(this));
         if (item) { tt::AppCall app; item->AddRef(); }
-        bool full = false;
         {
             tt::ScopedLock l(mu_);
-            if (items_.size() >= kMaxCollectionItems) full = true;
-            else items_.push_back(item);
+            items_.push_back(item);
         }
-        if (full) { if (item) { tt::AppCall app; item->Release(); } return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT WINAPI RemoveAtEnd() override
@@ -14322,7 +14272,6 @@ public:
     }
     HRESULT WINAPI ReplaceAll(uint32_t count, tt::IInspectable *const *items) override
     {
-        if (count > kMaxCollectionItems) return E_OUTOFMEMORY;
         SelfPin self_pin(static_cast<IVector_<tt::IInspectable *> *>(this));
         tt::CallRefs refs;
         tt::IInspectable **snap = nullptr;
@@ -17307,8 +17256,7 @@ static HRESULT create_buffer_copy_from_memory_buffer(tt::IInspectable *input, IB
     }
     BufferImpl *out = nullptr;
     if (hr >= 0) {
-        if (cap > kMaxWinRtBytes) hr = E_OUTOFMEMORY;
-        else if (cap > 0 && (!ptr || !tt_mem_readable(ptr, cap))) hr = E_POINTER;
+        if (cap > 0 && (!ptr || !tt_mem_readable(ptr, cap))) hr = E_POINTER;
         else {
             out = BufferImpl::make(cap, ptr, cap);
             if (!out) hr = E_OUTOFMEMORY;
@@ -17331,7 +17279,6 @@ static HRESULT create_memory_buffer_over_ibuffer(IBuffer_ *input, tt::IInspectab
     if (hr < 0) return hr;
     if (len > cap) return E_INVALIDARG;
     uint32_t span = len > 0 ? len : cap;
-    if (span > kMaxWinRtBytes) return E_OUTOFMEMORY;
     IBufferByteAccess_ *ba = nullptr;
     GUID g_ba = IID_IBufferByteAccess_;
     { tt::AppCall app; hr = input->QueryInterface(g_ba, (void **)&ba); }
@@ -17372,7 +17319,6 @@ class MemoryBufferFactoryImpl final : public tt::IActivationFactory {
         {
             if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
             if (capacity > 0x7FFFFFFFu) return E_INVALIDARG;
-            if (capacity > kMaxWinRtBytes) return E_OUTOFMEMORY;
             auto *sh = MemoryBufferShared::make(capacity);
             if (!sh) return E_OUTOFMEMORY;
             auto *mb = new (std::nothrow) MemoryBufferImpl(sh);
@@ -17986,13 +17932,12 @@ public:
                 old = std::move(it->second);
                 had_old = true;
                 it->second = std::move(st);
-            } else if (items_.size() >= kMaxCollectionItems) {
-                oom = true;
             } else {
                 items_.emplace(k, std::move(st));
             }
-            if (!oom) __atomic_add_fetch(&version_, 1, __ATOMIC_ACQ_REL);
+            __atomic_add_fetch(&version_, 1, __ATOMIC_ACQ_REL);
         }
+        (void)oom;
         if (oom) {
             Traits::drop_stored(st);
             return E_OUTOFMEMORY;
@@ -18384,7 +18329,6 @@ public:
             opts = input_options_;
         }
         if (is_closed) return RO_E_CLOSED_;
-        if (count > kMaxWinRtBytes) return E_OUTOFMEMORY;
         IInputStream_mem_ *is = nullptr;
         HRESULT hr = E_FAIL;
         GUID giid = IID_IInputStream_mem_;
@@ -18420,7 +18364,7 @@ public:
                         } else if (got.size()) {
                             size_t rem = buf_.size() - pos_;
                             size_t total = 0;
-                            if (!tt::checked_add(rem, got.size(), &total) || total > kMaxWinRtBytes) {
+                            if (!tt::checked_add(rem, got.size(), &total)) {
                                 hr = E_OUTOFMEMORY;
                             } else {
                                 if (pos_ > 0) {
@@ -19723,26 +19667,6 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         for (const XmlDomNodeImpl *p = this; p; p = p->parent_) if (p == cand) return true;
         return false;
     }
-    int ancestor_depth_locked() const
-    {
-        int d = 0;
-        for (const XmlDomNodeImpl *p = parent_; p && d <= kMaxJsonDepth + 1; p = p->parent_) ++d;
-        return d;
-    }
-    int subtree_height_locked(int limit) const
-    {
-        int max_h = 0;
-        std::vector<std::pair<const XmlDomNodeImpl *, int>> st;
-        st.push_back({ this, 0 });
-        while (!st.empty()) {
-            auto cur = st.back();
-            st.pop_back();
-            if (cur.second > max_h) max_h = cur.second;
-            if (max_h > limit) return max_h;
-            for (const auto *c : cur.first->children_) st.push_back({ c, cur.second + 1 });
-        }
-        return max_h;
-    }
     HRESULT insert_before_locked(XmlDomNodeImpl *nc, XmlDomNodeImpl *rc, IXmlNode_dom_ **o,
                                  std::vector<XmlDomNodeImpl *> &to_rel)
     {
@@ -19755,11 +19679,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             if (pos == children_.end()) return E_INVALIDARG;
             if (nc == rc) { nc->retain(); *o = &nc->node_; return S_OK; }
         }
-        int base_d = ancestor_depth_locked();
         if (nc->type_ == XMLNT_DocumentFragment) {
-            for (auto *c : nc->children_) {
-                if (base_d + 1 + c->subtree_height_locked(kMaxJsonDepth) > kMaxJsonDepth) return E_INVALIDARG;
-            }
             std::vector<XmlDomNodeImpl *> moved;
             moved.swap(nc->children_);
             for (auto *c : moved) {
@@ -19770,7 +19690,6 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             *o = &nc->node_;
             return S_OK;
         }
-        if (base_d + 1 + nc->subtree_height_locked(kMaxJsonDepth) > kMaxJsonDepth) return E_INVALIDARG;
         if (auto *dropped = nc->detach_from_parent_locked()) to_rel.push_back(dropped);
         if (rc) pos = std::find(children_.begin(), children_.end(), rc);
         else pos = children_.end();
@@ -19790,14 +19709,6 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         auto pos = std::find(children_.begin(), children_.end(), oc);
         if (pos == children_.end()) return E_INVALIDARG;
         if (nc == oc) { oc->retain(); *o = &oc->node_; return S_OK; }
-        int base_d = ancestor_depth_locked();
-        if (nc->type_ == XMLNT_DocumentFragment) {
-            for (auto *c : nc->children_) {
-                if (base_d + 1 + c->subtree_height_locked(kMaxJsonDepth) > kMaxJsonDepth) return E_INVALIDARG;
-            }
-        } else {
-            if (base_d + 1 + nc->subtree_height_locked(kMaxJsonDepth) > kMaxJsonDepth) return E_INVALIDARG;
-        }
         if (auto *dropped = nc->detach_from_parent_locked()) to_rel.push_back(dropped);
         pos = std::find(children_.begin(), children_.end(), oc);
         oc->parent_ = nullptr; /* transfer container ref to *o */
@@ -19851,7 +19762,7 @@ public:
     }
     XmlDomNodeImpl *clone_impl_locked(bool deep, int depth, std::vector<XmlDomNodeImpl *> &to_rel) const
     {
-        if (depth > kMaxJsonDepth) return nullptr;
+        if (tt_stack_ends(32768)) return nullptr;
         auto *c = make(type_, name_, value_, ns_uri_);
         if (!c) return nullptr;
         c->prefix_ = prefix_;
@@ -19904,7 +19815,7 @@ public:
     void add_child_locked(XmlDomNodeImpl *c) { c->parent_ = this; children_.push_back(c); }
     void collect_by_tag_locked(const std::u16string &tag, std::vector<IXmlNode_dom_ *> &out, bool include_self, int depth = 0) const
     {
-        if (depth > kMaxJsonDepth) return;
+        if (tt_stack_ends(32768)) return;
         if (include_self && type_ == XMLNT_Element && (tag == u"*" || name_ == tag)) {
             auto *m = const_cast<XmlDomNodeImpl *>(this);
             m->retain();
@@ -19914,7 +19825,7 @@ public:
     }
     XmlDomNodeImpl *find_by_id_locked(const std::u16string &id, int depth = 0) const
     {
-        if (depth > kMaxJsonDepth) return nullptr;
+        if (tt_stack_ends(32768)) return nullptr;
         if (type_ == XMLNT_Element) {
             for (auto *a : attrs_) {
                 if (a->name_ == u"id" && a->value_ == id) return const_cast<XmlDomNodeImpl *>(this);
@@ -19927,7 +19838,7 @@ public:
     }
     std::u16string collect_inner_text_locked(int depth = 0) const
     {
-        if (depth > kMaxJsonDepth) return {};
+        if (tt_stack_ends(32768)) return {};
         if (type_ == XMLNT_Text || type_ == XMLNT_DataSection || type_ == XMLNT_Comment ||
             type_ == XMLNT_ProcessingInstruction || type_ == XMLNT_Attribute) return value_;
         std::u16string r;
@@ -19939,7 +19850,7 @@ public:
     }
     std::u16string serialize_xml_locked(int depth = 0) const
     {
-        if (depth > kMaxJsonDepth) return {};
+        if (tt_stack_ends(32768)) return {};
         switch (type_) {
         case XMLNT_Text: return xml_escape_text(value_);
         case XMLNT_DataSection: return u"<![CDATA[" + value_ + u"]]>";
@@ -20368,7 +20279,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
     static void skip_ws(const std::u16string &s, size_t &p) { while (p < s.size() && is_ws(s[p])) p++; }
     static XmlDomNodeImpl *parse_element(const std::u16string &s, size_t &p, int depth)
     {
-        if (depth > kMaxJsonDepth || p >= s.size() || s[p] != u'<') return nullptr;
+        if (tt_stack_ends(32768) || p >= s.size() || s[p] != u'<') return nullptr;
         p++;
         size_t ns = p;
         while (p < s.size() && !is_ws(s[p]) && s[p] != u'>' && s[p] != u'/') p++;
@@ -21905,12 +21816,14 @@ static bool lookup_kbase_pkg_path(const std::u16string &full, std::u16string &pa
     if (!fn) return false;
     uint32_t len = 0;
     LONG r = fn((const WCHAR *)full.c_str(), &len, nullptr);
-    if (r != ERROR_INSUFFICIENT_BUFFER || len == 0 || len > 32768) return false;
-    std::u16string buf(len, u'\0');
-    r = fn((const WCHAR *)full.c_str(), &len, (WCHAR *)&buf[0]);
+    if (r != ERROR_INSUFFICIENT_BUFFER || len == 0) return false;
+    std::unique_ptr<WCHAR[]> buf(new (std::nothrow) WCHAR[len]);
+    if (!buf) return false;
+    r = fn((const WCHAR *)full.c_str(), &len, buf.get());
     if (r != ERROR_SUCCESS) return false;
-    while (!buf.empty() && buf.back() == u'\0') buf.pop_back();
-    path_out = std::move(buf);
+    size_t slen = len;
+    while (slen > 0 && buf[slen - 1] == 0) slen--;
+    path_out.assign((const char16_t *)buf.get(), slen);
     return true;
 }
 
@@ -21920,7 +21833,7 @@ static bool lookup_kbase_family_first(const std::u16string &family, std::u16stri
     if (!fn) return false;
     uint32_t count = 0, buflen = 0;
     LONG r = fn((const WCHAR *)family.c_str(), &count, nullptr, &buflen, nullptr);
-    if (r != ERROR_INSUFFICIENT_BUFFER || count == 0 || buflen == 0 || count > 4096 || buflen > 65536) return false;
+    if (r != ERROR_INSUFFICIENT_BUFFER || count == 0 || buflen == 0) return false;
     std::vector<WCHAR *> ptrs;
     std::vector<WCHAR> buf;
     r = tt_sized_read(buflen, ERROR_INSUFFICIENT_BUFFER, [&](uint32_t &n) { ptrs.resize(count); buf.resize(n); return fn((const WCHAR *)family.c_str(), &count, ptrs.data(), &n, buf.data()); });
@@ -21945,7 +21858,7 @@ static bool read_wstr_array(const WCHAR *const *arr, uint32_t count, std::vector
 {
     out.clear();
     if (count == 0) return true;
-    if (count > 1024 || !tt_probe_read_array(arr, count, sizeof(WCHAR *))) return false;
+    if (!tt_probe_read_array(arr, count, sizeof(WCHAR *))) return false;
     out.reserve(count);
     for (uint32_t i = 0; i < count; i++) {
         std::u16string s;
@@ -22583,7 +22496,6 @@ static WINAPI HRESULT tt_appx_ClientGetAllPackagesToBeInstalledForUser(const WCH
         }
     }
     if (pending.empty()) return S_OK;
-    if (pending.size() > 65536u) return E_OUTOFMEMORY;
     size_t bytes = 0;
     if (!tt::checked_mul(pending.size(), sizeof(WCHAR *), &bytes)) return E_OUTOFMEMORY;
     WCHAR **arr = (WCHAR **)tt_CoTaskMemAlloc(bytes);
@@ -22604,7 +22516,7 @@ static WINAPI HRESULT tt_appx_ClientGetAllPackagesToBeInstalledForUser(const WCH
 static WINAPI HRESULT tt_appx_ClientDeleteAllPackagesFromMainPackageArray(uint32_t packageCount, void *packages)
 {
     if (packageCount == 0 || !packages) return S_OK;
-    if (packageCount > 65536u || !tt_probe_read_array(packages, packageCount, sizeof(WCHAR *))) return E_INVALIDARG;
+    if (!tt_probe_read_array(packages, packageCount, sizeof(WCHAR *))) return E_INVALIDARG;
     WCHAR **arr = (WCHAR **)packages;
     for (uint32_t i = 0; i < packageCount; i++) {
         if (arr[i]) tt_CoTaskMemFree(arr[i]);
@@ -23002,7 +22914,7 @@ static WINAPI HRESULT tt_appx_GetApplicability5(
 static WINAPI HRESULT tt_appx_DeleteApplicabilityInfoArray(uint32_t count, void *applicabilityInfo)
 {
     if (count == 0 || !applicabilityInfo) return S_OK;
-    if (count > 65536u || !tt_probe_read_array(applicabilityInfo, count, sizeof(tt_winrt_ext::AppxApplicabilityInfo)))
+    if (!tt_probe_read_array(applicabilityInfo, count, sizeof(tt_winrt_ext::AppxApplicabilityInfo)))
         return E_INVALIDARG;
     auto *arr = (tt_winrt_ext::AppxApplicabilityInfo *)applicabilityInfo;
     for (uint32_t i = 0; i < count; i++) {
