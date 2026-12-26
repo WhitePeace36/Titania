@@ -866,7 +866,7 @@ HRESULT type_sig(SigCtx &c, std::string &out)
 
     HRESULT hr = S_OK;
     {
-        tt::UnwindUndo fr_undo(fr, [](void *p) { delete static_cast<RoTypeFrame *>(p); }, true);
+        tt::UnwindUndo fr_undo(fr, [](void *p) { delete static_cast<RoTypeFrame *>(p); });
         RoBuilderState *saved = nullptr;
         {
             tt::UnwindUndo on_unwind([&] { return (void *)(saved = pending); }, [](void *p) { pending = (RoBuilderState *)p; });
@@ -927,7 +927,7 @@ static WINAPI HRESULT tt_RoGetParameterizedTypeInstanceIID(UINT32 n, const WCHAR
     memcpy(top->el.data(), el, (size_t)n * sizeof(const WCHAR *));
     HRESULT hr;
     {
-        tt::UnwindUndo top_undo(top, [](void *p) { delete static_cast<RoTopState *>(p); }, true);
+        tt::UnwindUndo top_undo(top, [](void *p) { delete static_cast<RoTopState *>(p); });
         hr = elements_sig_ptrs(loc, n, top->el.data(), 0, top->sig);
         top_undo.end();
     }

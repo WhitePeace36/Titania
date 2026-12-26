@@ -3139,7 +3139,7 @@ static WINAPI LONG tt_NCryptStreamUpdate(void *h_stream, const BYTE *data, SIZE_
                 if (out_len) memcpy(gdata, out_buf->data(), out_len);
                 dng_drop_secret_vec(out_buf);
                 out_buf = nullptr;
-                tt::UnwindUndo gb_undo(gb, dng_drop_guest_buf, true);
+                tt::UnwindUndo gb_undo(gb, dng_drop_guest_buf);
                 { tt::AppCall app; rc = cb(cb_ctx, gdata, (SIZE_T)out_len, TRUE); }
                 gb_undo.end();
                 dng_drop_guest_buf(gb);
