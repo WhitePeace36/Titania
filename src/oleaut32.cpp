@@ -777,31 +777,43 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
         static const GUID iid_null = {};
         IDispatch *disp = s.pdispVal;
         s.pdispVal = nullptr; s.vt = VT_EMPTY;
+        bool have_disp = false;
         if (disp && tt_probe_com_iface(disp, 7, true)) {
+            have_disp = true;
             tt::UnwindUndo disp_undo(static_cast<void *>(disp), [](void *p) { variant_unk_release_ms(static_cast<IUnknown *>(p)); });
             { tt::AppCall app; hr = disp->Invoke(0 /* DISPID_VALUE */, iid_null, lcid, 2 /* DISPATCH_PROPERTYGET */, &dp, &v, nullptr, nullptr); }
             disp_undo.end();
-            variant_unk_release_ms(disp);
         } else {
             if (disp) variant_unk_release_ms(disp);
             hr = E_FAIL;
         }
-        if (hr < 0) return DISP_E_TYPEMISMATCH;
-        /* one level only: an object whose value is an object again converts to nothing */
-        if (v.vt == VT_DISPATCH || v.vt == VT_UNKNOWN) {
-            tt_VariantClear(&v);
+        if (hr < 0) {
+            if (have_disp) variant_unk_release_ms(disp);
             return DISP_E_TYPEMISMATCH;
         }
         if (variant_owns_res(v.vt)) {
             VARIANT *hv = new (std::nothrow) VARIANT;
-            if (!hv) { tt_VariantClear(&v); return E_OUTOFMEMORY; }
+            if (!hv) {
+                if (have_disp) {
+                    tt::UnwindUndo disp_undo2(static_cast<void *>(disp), [](void *p) { variant_unk_release_ms(static_cast<IUnknown *>(p)); });
+                    tt_VariantClear(&v);
+                    disp_undo2.end();
+                    variant_unk_release_ms(disp);
+                } else {
+                    tt_VariantClear(&v);
+                }
+                return E_OUTOFMEMORY;
+            }
             *hv = v;
             tt::UnwindUndo hv_undo(hv, variant_heap_clear_delete);
-            hr = tt_VariantChangeTypeEx(dst, hv, lcid, flags, vt);
+            if (have_disp) variant_unk_release_ms(disp);
+            /* one level only: an object whose value is an object again converts to nothing */
+            hr = hv->vt == VT_DISPATCH || hv->vt == VT_UNKNOWN ? DISP_E_TYPEMISMATCH : tt_VariantChangeTypeEx(dst, hv, lcid, flags, vt);
             hv_undo.end();
             variant_heap_clear_delete(hv);
             return hr;
         }
+        if (have_disp) variant_unk_release_ms(disp);
         hr = tt_VariantChangeTypeEx(dst, &v, lcid, flags, vt);
         tt_VariantClear(&v);
         return hr;
@@ -918,9 +930,11 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
             else {
                 IUnknown *punk = s.punkVal;
                 s.punkVal = nullptr; s.vt = VT_EMPTY;
-                tt::UnwindUndo punk_undo(static_cast<void *>(punk), [](void *p) { variant_unk_release_ms(static_cast<IUnknown *>(p)); });
-                { tt::AppCall app; hr = punk->QueryInterface(vt == VT_DISPATCH ? IID_IDispatch_ : IID_IUnknown_, (void **)&r.punkVal); }
-                punk_undo.end();
+                {
+                    tt::UnwindUndo punk_undo(static_cast<void *>(punk), [](void *p) { variant_unk_release_ms(static_cast<IUnknown *>(p)); });
+                    { tt::AppCall app; hr = punk->QueryInterface(vt == VT_DISPATCH ? IID_IDispatch_ : IID_IUnknown_, (void **)&r.punkVal); }
+                    punk_undo.end();
+                }
                 if (hr >= 0 && r.punkVal) {
                     tt::UnwindUndo out_undo(static_cast<void *>(r.punkVal), [](void *p) { variant_unk_release_ms(static_cast<IUnknown *>(p)); });
                     variant_unk_release_ms(punk);

@@ -103,6 +103,7 @@ typedef struct TrackDisp {
     DWORD inv_throw_code;
     int qi_allow_disp;
     struct TrackDisp *inv_ret_elem; /* if non-NULL, Invoke returns VT_ARRAY|VT_UNKNOWN holding this */
+    struct TrackDisp *qi_ret_obj;   /* if non-NULL, QI(IDispatch) returns this */
 } TrackDisp;
 
 static const GUID kIID_IUnknown = { 0x00000000, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
@@ -116,8 +117,9 @@ static HRESULT STDMETHODCALLTYPE td_qi(IDispatch *iface, REFIID riid, void **ppv
     if (!ppv) return E_POINTER;
     if (memcmp(riid, &kIID_IUnknown, sizeof(GUID)) == 0 ||
         (self->qi_allow_disp && memcmp(riid, &kIID_IDispatch, sizeof(GUID)) == 0)) {
-        InterlockedIncrement(&self->refs);
-        *ppv = iface;
+        TrackDisp *ret = (self->qi_ret_obj && memcmp(riid, &kIID_IDispatch, sizeof(GUID)) == 0) ? self->qi_ret_obj : self;
+        InterlockedIncrement(&ret->refs);
+        *ppv = (IDispatch *)ret;
         return S_OK;
     }
     *ppv = NULL;
@@ -287,6 +289,49 @@ static void test_oleaut_vct_seh(void)
         CHECK(elem_obj.refs == 1,
               "SIB-H14P6A-OLEAUT-VCT recursive Invoke SEH leaked v/s safearray: elem refs=%ld (want 1)",
               (long)elem_obj.refs);
+    }
+
+    /* 5b. VT_DISPATCH -> VT_ARRAY|VT_UNKNOWN where Invoke returns SAFEARRAY(elem) and disp->Release raises SEH:
+           v must already be guarded by hv_undo across disp->Release() */
+    {
+        TrackDisp elem_obj = { &g_td_vtbl, 1, 0, 0, 0, 1, NULL };
+        TrackDisp disp_obj = { &g_td_vtbl, 1, 0, 0xE0001445u, 0, 1, &elem_obj };
+        VARIANT src, dst;
+        memset(&src, 0, sizeof(src));
+        memset(&dst, 0, sizeof(dst));
+        src.vt = VT_DISPATCH;
+        src.pdispVal = (IDispatch *)&disp_obj;
+
+        struct vct_args a = { &dst, &src, VT_ARRAY | VT_UNKNOWN, S_OK };
+        struct seh_node n = { 0, 0 };
+        int caught = seh_call(run_vct, &a, &n);
+        CHECK(caught == 1 && n.code == 0xE0001445u,
+              "vct Invoke->disp Release SEH: caught=%d code=0x%lx", caught, (unsigned long)n.code);
+        CHECK(disp_obj.refs == 1, "disp_obj refs=%ld (want 1)", (long)disp_obj.refs);
+        CHECK(elem_obj.refs == 1,
+              "SIB-H14P6A-OLEAUT-VCT disp->Release SEH leaked Invoke result v: elem refs=%ld (want 1)",
+              (long)elem_obj.refs);
+    }
+
+    /* 5c. VT_UNKNOWN -> VT_DISPATCH where QI succeeds returning out_obj and punk->Release raises SEH:
+           r.punkVal (out_obj) must not leak */
+    {
+        TrackDisp out_obj = { &g_td_vtbl, 1, 0, 0, 0, 1, NULL, NULL };
+        TrackDisp src_obj = { &g_td_vtbl, 1, 0, 0xE0001446u, 0, 1, NULL, &out_obj };
+        VARIANT src, dst;
+        memset(&src, 0, sizeof(src));
+        memset(&dst, 0, sizeof(dst));
+        src.vt = VT_UNKNOWN;
+        src.punkVal = (IUnknown *)&src_obj;
+
+        struct vct_args a = { &dst, &src, VT_DISPATCH, S_OK };
+        struct seh_node n = { 0, 0 };
+        int caught = seh_call(run_vct, &a, &n);
+        CHECK(caught == 1 && n.code == 0xE0001446u,
+              "vct QI->punk Release SEH: caught=%d code=0x%lx", caught, (unsigned long)n.code);
+        CHECK(src_obj.refs == 1, "src_obj refs=%ld (want 1)", (long)src_obj.refs);
+        CHECK(out_obj.refs == 1,
+              "SIB-H14P6A-OLEAUT-VCT punk->Release SEH leaked r.punkVal: out refs=%ld (want 1)", (long)out_obj.refs);
     }
 
     /* 6. Normal happy paths stay intact */

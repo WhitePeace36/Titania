@@ -1175,7 +1175,9 @@ static WINAPI BOOL tt_CPGenKey(ULONG_PTR hProv, DWORD Algid, DWORD dwFlags, ULON
 
     pthread_mutex_lock(&g_dss_lock);
     if (alg == CALG_DSS_SIGN_) {
-        p->sign_key = duplicate_key_obj(*k);
+        auto dup = duplicate_key_obj(*k);
+        if (!dup) { pthread_mutex_unlock(&g_dss_lock); return fail(NTE_NO_MEMORY_); }
+        p->sign_key = std::move(dup);
         if (!p->container_name.empty()) {
             std::string sk = ((p->flags & CRYPT_MACHINE_KEYSET_) ? "M:" : "U:") + p->container_name;
             std::vector<BYTE> blob;
@@ -1187,7 +1189,9 @@ static WINAPI BOOL tt_CPGenKey(ULONG_PTR hProv, DWORD Algid, DWORD dwFlags, ULON
             }
         }
     } else if (alg == CALG_DH_SF_) {
-        p->exch_key = duplicate_key_obj(*k);
+        auto dup = duplicate_key_obj(*k);
+        if (!dup) { pthread_mutex_unlock(&g_dss_lock); return fail(NTE_NO_MEMORY_); }
+        p->exch_key = std::move(dup);
     }
     ULONG_PTR hk = alloc_handle_locked(0x4Bu);
     g_keys.emplace(hk, k);
@@ -1252,7 +1256,10 @@ static WINAPI BOOL tt_CPDeriveKey(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hBaseD
     explicit_bzero(d2, sizeof(d2));
 
     auto k = try_shared<DssKey>();
-    if (!k) return fail(NTE_NO_MEMORY_);
+    if (!k) {
+        if (!derived.empty()) explicit_bzero(derived.data(), derived.size());
+        return fail(NTE_NO_MEMORY_);
+    }
     k->prov_id = p->id;
     k->algid = Algid;
     k->flags = dwFlags & 0xFFFFu;
@@ -1534,8 +1541,10 @@ static WINAPI BOOL tt_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD dwD
         k = import_dsa_blob(p->id, pbData, dwDataLen, dwFlags & 0xFFFFu);
         if (!k) return fail(NTE_BAD_DATA_);
         if (k->has_private) {
+            auto dup = duplicate_key_obj(*k);
+            if (!dup) return fail(NTE_NO_MEMORY_);
             pthread_mutex_lock(&g_dss_lock);
-            p->sign_key = duplicate_key_obj(*k);
+            p->sign_key = std::move(dup);
             pthread_mutex_unlock(&g_dss_lock);
         }
     } else if (hdr.bType == PUBLICKEYBLOB_ && (hdr.aiKeyAlg == CALG_DH_SF_ || hdr.aiKeyAlg == CALG_DH_EPHEM_) && hPubKey) {
