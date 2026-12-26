@@ -673,20 +673,25 @@ class DataAdviseHolder final : public tt::Com<DataAdviseHolder, IDataAdviseHolde
         FORMATETC_ f = sd.formatetc;
         if (!(sd.advf & ADVF_NODATA) && data) {
             if (!tt_probe_com_iface(data, 4, true)) return;
-            STGMEDIUM_ *m = new (std::nothrow) STGMEDIUM_{};
-            if (!m) return;
-            tt::UnwindUndo m_u(m, [](void *p) {
-                STGMEDIUM_ *q = static_cast<STGMEDIUM_ *>(p);
-                api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(q);
+            struct MedGuard { STGMEDIUM_ m; bool owned; };
+            MedGuard *mg = new (std::nothrow) MedGuard{ {}, false };
+            if (!mg) return;
+            tt::UnwindUndo mg_u(mg, [](void *p) {
+                MedGuard *q = static_cast<MedGuard *>(p);
+                STGMEDIUM_ m = q->m;
+                bool owned = q->owned;
                 delete q;
+                if (owned) api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&m);
             }, false);
             HRESULT ghr = E_FAIL;
-            { tt::AppCall app; ghr = data->GetData(&f, m); }
-            if (ghr < 0) { m_u.end(); delete m; return; }
-            { tt::AppCall app; sd.pAdvSink->OnDataChange(&f, m); }
-            m_u.end();
-            api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(m);
-            delete m;
+            { tt::AppCall app; ghr = data->GetData(&f, &mg->m); }
+            if (ghr < 0) { mg_u.end(); delete mg; return; }
+            mg->owned = true;
+            { tt::AppCall app; sd.pAdvSink->OnDataChange(&f, &mg->m); }
+            STGMEDIUM_ done_m = mg->m;
+            mg_u.end();
+            delete mg;
+            api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&done_m);
         } else { STGMEDIUM_ m = {}; tt::AppCall app; sd.pAdvSink->OnDataChange(&f, &m); }
     }
 public:

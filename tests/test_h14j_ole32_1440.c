@@ -1140,6 +1140,33 @@ static void test_h14j_17_user_marshal(HMODULE ole32, void *bad_page)
         CHECK(c2 && sn2.code == (DWORD)RPC_X_BAD_STUB_DATA, "H14J-17: STGMEDIUM_UserSize bad ptr raises RPC_X_BAD_STUB_DATA (c=%d code=0x%lx)", c2, (unsigned long)sn2.code);
     }
 
+    /* R1 #2: Repeated short-buffer STGMEDIUM_UserMarshal(TYMED_FILE) with large filename
+     * must check um_check_write before allocating snapshot (no leak on SEH unwind) */
+    {
+        unsigned char *small_buf = pages + 4096 - 24; /* room for 12B hdr, NOT 12B + 4096*2B filename */
+        stub.BufferStart = small_buf;
+        stub.Buffer = small_buf;
+        stub.BufferEnd = pages + 4096;
+        WCHAR *big_name = (WCHAR *)VirtualAlloc(NULL, 8192 * sizeof(WCHAR), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(big_name != NULL, "VirtualAlloc big_name");
+        if (big_name) {
+            for (int k = 0; k < 4095; k++) big_name[k] = L'A';
+            big_name[4095] = 0;
+            STGMEDIUM big_med = {0};
+            big_med.tymed = TYMED_FILE;
+            big_med.lpszFileName = big_name;
+            int all_bad = 1;
+            for (int iter = 0; iter < 16; iter++) {
+                struct um_call_ctx uc = { stg_m, NULL, (ULONG *)&cb, small_buf, &big_med };
+                struct seh_node sn = {0};
+                int caught = seh_call(call_um_marshal, &uc, &sn);
+                if (!caught || sn.code != (DWORD)RPC_X_BAD_STUB_DATA) { all_bad = 0; break; }
+            }
+            CHECK(all_bad, "R1 #2: STGMEDIUM_UserMarshal(TYMED_FILE) short-buffer loop raises RPC_X_BAD_STUB_DATA cleanly");
+            VirtualFree(big_name, 0, MEM_RELEASE);
+        }
+    }
+
     VirtualFree(pages, 0, MEM_RELEASE);
 }
 
@@ -1220,6 +1247,21 @@ static void test_h14j_18_prop_convert(HMODULE ole32, void *bad_page)
     int caught = seh_call(call_propconv, &pc, &sn);
     CHECK(caught && sn.code == TEST_SEH_CODE, "H14J-18: prop_vector pma_alloc SEH caught");
     CHECK(pma.frees == 2, "H14J-18: prop_vector freed array + elem0 on SEH unwind (allocs=%d frees=%d)", pma.allocs, pma.frees);
+
+    /* 11c (R1 #3): non-UTF16 VT_BSTR conversion uses exact got_w length */
+    {
+        struct { DWORD dwType; DWORD cb; char text[8]; } bstr_prop;
+        bstr_prop.dwType = VT_BSTR;
+        bstr_prop.cb = 6; /* "hello\0" */
+        memcpy(bstr_prop.text, "hello", 6);
+        PROPVARIANT bpv;
+        memset(&bpv, 0, sizeof(bpv));
+        conv(&bstr_prop, 1252, &bpv, NULL);
+        CHECK(bpv.vt == VT_BSTR && bpv.bstrVal != NULL && SysStringLen(bpv.bstrVal) == 5 &&
+              memcmp(bpv.bstrVal, L"hello", 10) == 0,
+              "R1 #3: StgConvertPropertyToVariant CP1252 VT_BSTR exact length/content");
+        PropVariantClear(&bpv);
+    }
 }
 
 /* ==================================================================
@@ -1553,6 +1595,143 @@ static void test_h14j_39_enum_skip_wrap(void)
     }
 }
 
+/* ==================================================================
+ * 18. R1 #1: ReleaseStgMedium must NOT run on dirty STGMEDIUM when GetData raises SEH
+ * ================================================================== */
+typedef struct {
+    const IUnknownVtbl *lpVtbl;
+    volatile LONG releases;
+} PoisonUnk;
+static HRESULT WINAPI pu_qi(IUnknown *This, REFIID r, void **p) { *p = NULL; (void)This; (void)r; return E_NOINTERFACE; }
+static ULONG WINAPI pu_addref(IUnknown *This) { (void)This; return 2; }
+static ULONG WINAPI pu_release(IUnknown *This) { return (ULONG)InterlockedIncrement(&((PoisonUnk *)This)->releases); }
+static const IUnknownVtbl g_pu_vtbl = { pu_qi, pu_addref, pu_release };
+
+typedef struct {
+    const IDataObjectVtbl *lpVtbl;
+    volatile LONG refs;
+    PoisonUnk *poison;
+    int call_no;
+    int mode; /* 0 = poison + SEH on 1st call; 1 = poison + E_FAIL on 1st, record tymed + SEH on 2nd */
+    DWORD second_call_incoming_tymed;
+} DirtyMedDataObj;
+
+static HRESULT WINAPI dmdo_qi(IDataObject *This, REFIID r, void **p) {
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IDataObject)) { *p = This; InterlockedIncrement(&((DirtyMedDataObj *)This)->refs); return S_OK; }
+    *p = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI dmdo_addref(IDataObject *This) { return (ULONG)InterlockedIncrement(&((DirtyMedDataObj *)This)->refs); }
+static ULONG WINAPI dmdo_release(IDataObject *This) { return (ULONG)InterlockedDecrement(&((DirtyMedDataObj *)This)->refs); }
+static HRESULT WINAPI dmdo_getdata(IDataObject *This, FORMATETC *f, STGMEDIUM *m) {
+    DirtyMedDataObj *d = (DirtyMedDataObj *)This;
+    (void)f;
+    d->call_no++;
+    if (d->mode == 0) {
+        m->tymed = TYMED_HGLOBAL;
+        m->hGlobal = NULL;
+        m->pUnkForRelease = (IUnknown *)d->poison;
+        RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    } else {
+        if (d->call_no == 1) {
+            m->tymed = TYMED_HGLOBAL;
+            m->hGlobal = NULL;
+            m->pUnkForRelease = (IUnknown *)d->poison;
+            return E_FAIL;
+        }
+        d->second_call_incoming_tymed = m->tymed;
+        m->tymed = TYMED_HGLOBAL;
+        m->hGlobal = NULL;
+        m->pUnkForRelease = (IUnknown *)d->poison;
+        RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    }
+    return E_FAIL;
+}
+static HRESULT WINAPI dmdo_getdatahere(IDataObject *This, FORMATETC *f, STGMEDIUM *m) { (void)This; (void)f; (void)m; return E_NOTIMPL; }
+static HRESULT WINAPI dmdo_qgd(IDataObject *This, FORMATETC *f) { (void)This; (void)f; return S_OK; }
+static HRESULT WINAPI dmdo_gcf(IDataObject *This, FORMATETC *a, FORMATETC *b) { (void)This; (void)a; (void)b; return E_NOTIMPL; }
+static HRESULT WINAPI dmdo_sd(IDataObject *This, FORMATETC *f, STGMEDIUM *m, BOOL r) { (void)This; (void)f; (void)m; (void)r; return E_NOTIMPL; }
+typedef struct {
+    const IEnumFORMATETCVtbl *lpVtbl;
+    volatile LONG refs;
+    int pos;
+} OneFmtEnum;
+static HRESULT WINAPI ofe_qi(IEnumFORMATETC *This, REFIID r, void **p) {
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IEnumFORMATETC)) { *p = This; InterlockedIncrement(&((OneFmtEnum *)This)->refs); return S_OK; }
+    *p = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI ofe_addref(IEnumFORMATETC *This) { return (ULONG)InterlockedIncrement(&((OneFmtEnum *)This)->refs); }
+static ULONG WINAPI ofe_release(IEnumFORMATETC *This) { LONG r = InterlockedDecrement(&((OneFmtEnum *)This)->refs); if (!r) free(This); return (ULONG)r; }
+static HRESULT WINAPI ofe_next(IEnumFORMATETC *This, ULONG n, FORMATETC *out, ULONG *got) {
+    OneFmtEnum *e = (OneFmtEnum *)This;
+    if (got) *got = 0;
+    if (!n || e->pos > 0) return S_FALSE;
+    e->pos = 1;
+    out[0].cfFormat = CF_UNICODETEXT; out[0].ptd = NULL; out[0].dwAspect = DVASPECT_CONTENT; out[0].lindex = -1;
+    out[0].tymed = TYMED_HGLOBAL | TYMED_ISTREAM;
+    if (got) *got = 1;
+    return n == 1 ? S_OK : S_FALSE;
+}
+static HRESULT WINAPI ofe_skip(IEnumFORMATETC *This, ULONG n) { ((OneFmtEnum *)This)->pos += (int)n; return S_OK; }
+static HRESULT WINAPI ofe_reset(IEnumFORMATETC *This) { ((OneFmtEnum *)This)->pos = 0; return S_OK; }
+static HRESULT WINAPI ofe_clone(IEnumFORMATETC *This, IEnumFORMATETC **out) { (void)This; *out = NULL; return E_NOTIMPL; }
+static const IEnumFORMATETCVtbl g_ofe_vtbl = { ofe_qi, ofe_addref, ofe_release, ofe_next, ofe_skip, ofe_reset, ofe_clone };
+
+static HRESULT WINAPI dmdo_enum(IDataObject *This, DWORD dir, IEnumFORMATETC **out) {
+    (void)This;
+    if (dir != DATADIR_GET) { *out = NULL; return E_NOTIMPL; }
+    OneFmtEnum *e = (OneFmtEnum *)calloc(1, sizeof(*e));
+    if (!e) { *out = NULL; return E_OUTOFMEMORY; }
+    e->lpVtbl = &g_ofe_vtbl;
+    e->refs = 1;
+    *out = (IEnumFORMATETC *)e;
+    return S_OK;
+}
+static HRESULT WINAPI dmdo_adv(IDataObject *This, FORMATETC *f, DWORD fl, IAdviseSink *s, DWORD *c) { (void)This; (void)f; (void)fl; (void)s; (void)c; return OLE_E_ADVISENOTSUPPORTED; }
+static HRESULT WINAPI dmdo_unadv(IDataObject *This, DWORD c) { (void)This; (void)c; return OLE_E_ADVISENOTSUPPORTED; }
+static HRESULT WINAPI dmdo_enumadv(IDataObject *This, IEnumSTATDATA **o) { (void)This; *o = NULL; return OLE_E_ADVISENOTSUPPORTED; }
+static const IDataObjectVtbl g_dmdo_vtbl = {
+    dmdo_qi, dmdo_addref, dmdo_release, dmdo_getdata, dmdo_getdatahere, dmdo_qgd, dmdo_gcf, dmdo_sd, dmdo_enum, dmdo_adv, dmdo_unadv, dmdo_enumadv
+};
+
+struct r1_adv_ctx { IDataAdviseHolder *dah; IDataObject *data; };
+static void call_r1_send(void *arg) { struct r1_adv_ctx *c = (struct r1_adv_ctx *)arg; IDataAdviseHolder_SendOnDataChange(c->dah, c->data, 0, 0); }
+
+static void call_r1_flushclip(void *arg) { (void)arg; OleFlushClipboard(); }
+
+static void test_r1_dirty_stgmedium_seh(void)
+{
+    /* 18a: DataAdviseHolder::notify dirty STGMEDIUM + SEH in GetData */
+    PoisonUnk pu1 = { &g_pu_vtbl, 0 };
+    DirtyMedDataObj d1 = { &g_dmdo_vtbl, 1, &pu1, 0, 0, 99 };
+    IDataAdviseHolder *dah = NULL;
+    CHECK(CreateDataAdviseHolder(&dah) == S_OK && dah != NULL, "CreateDataAdviseHolder R1");
+    if (dah) {
+        SuicideSink sink = { &g_ss_vtbl, 1, NULL, 0 };
+        FORMATETC fe = { CF_TEXT, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+        DWORD conn = 0;
+        CHECK(IDataAdviseHolder_Advise(dah, (IDataObject *)&d1, &fe, 0, (IAdviseSink *)&sink, &conn) == S_OK, "Advise R1");
+        struct r1_adv_ctx ac = { dah, (IDataObject *)&d1 };
+        struct seh_node sn = {0};
+        int caught = seh_call(call_r1_send, &ac, &sn);
+        CHECK(caught && sn.code == TEST_SEH_CODE, "R1 #1: DataAdviseHolder::notify GetData SEH caught");
+        CHECK(pu1.releases == 0, "R1 #1: DataAdviseHolder did NOT ReleaseStgMedium dirty STGMEDIUM on GetData SEH (rel=%ld)", pu1.releases);
+        IDataAdviseHolder_Release(dah);
+    }
+
+    /* 18b: oleclip render_one dirty STGMEDIUM on failed 1st GetData + reset before retry + SEH on retry */
+    PoisonUnk pu2 = { &g_pu_vtbl, 0 };
+    DirtyMedDataObj d2 = { &g_dmdo_vtbl, 1, &pu2, 0, 1, 99 };
+    if (OleSetClipboard((IDataObject *)&d2) == S_OK) {
+        struct seh_node sn = {0};
+        int caught = seh_call(call_r1_flushclip, NULL, &sn);
+        CHECK(caught && sn.code == TEST_SEH_CODE, "R1 #1: oleclip render_one retry GetData SEH caught (caught=%d code=0x%lx)", caught, (unsigned long)sn.code);
+        CHECK(d2.call_no == 2 && d2.second_call_incoming_tymed == TYMED_NULL,
+              "R1 #1: oleclip render_one cleared STGMEDIUM before retry (calls=%d tymed=%lu)", d2.call_no, (unsigned long)d2.second_call_incoming_tymed);
+        CHECK(pu2.releases == 0, "R1 #1: oleclip render_one did NOT ReleaseStgMedium dirty STGMEDIUM on SEH (rel=%ld)", pu2.releases);
+        OleSetClipboard(NULL);
+    }
+}
+
 int main(void)
 {
     CHECK(OleInitialize(NULL) == S_OK, "OleInitialize");
@@ -1579,6 +1758,7 @@ int main(void)
     test_h14j_34_unprobed_ptrs(ole32, bad_page);
     test_h14j_38_seh_leaks();
     test_h14j_39_enum_skip_wrap();
+    test_r1_dirty_stgmedium_seh();
 
     VirtualFree(bad_page, 0, MEM_RELEASE);
     OleUninitialize();

@@ -351,23 +351,28 @@ bool render_one(IDataObject_ *src, const FORMATETC_ &f0)
             }
         }
     }
-    STGMEDIUM_ *mp = new (std::nothrow) STGMEDIUM_{};
-    if (!mp) return false;
-    tt::UnwindUndo mp_u(mp, [](void *p) {
-        STGMEDIUM_ *q = static_cast<STGMEDIUM_ *>(p);
-        api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(q);
+    struct MedGuard { STGMEDIUM_ m; bool owned; };
+    MedGuard *mg = new (std::nothrow) MedGuard{ {}, false };
+    if (!mg) return false;
+    tt::UnwindUndo mg_u(mg, [](void *p) {
+        MedGuard *q = static_cast<MedGuard *>(p);
+        STGMEDIUM_ m = q->m;
+        bool owned = q->owned;
         delete q;
+        if (owned) api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&m);
     }, false);
-    if (!tt_probe_com_slots(src, { 3 })) { mp_u.end(); delete mp; return false; }
+    if (!tt_probe_com_slots(src, { 3 })) { mg_u.end(); delete mg; return false; }
     HRESULT hr;
-    { tt::AppCall app; hr = src->GetData(&f, mp); }
-    if (hr < 0 && (f.tymed & TYMED_HGLOBAL_)) { f.tymed = TYMED_HGLOBAL_; tt::AppCall app; hr = src->GetData(&f, mp); }
-    if (hr < 0) { mp_u.end(); delete mp; return false; }
-    DWORD tymed = mp->tymed;
-    HANDLE h = medium_to_clip(f.cfFormat, *mp);
-    mp_u.end();
-    api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(mp);
-    delete mp;
+    { tt::AppCall app; hr = src->GetData(&f, &mg->m); }
+    if (hr < 0 && (f.tymed & TYMED_HGLOBAL_)) { mg->m = {}; f.tymed = TYMED_HGLOBAL_; tt::AppCall app; hr = src->GetData(&f, &mg->m); }
+    if (hr < 0) { mg_u.end(); delete mg; return false; }
+    mg->owned = true;
+    DWORD tymed = mg->m.tymed;
+    HANDLE h = medium_to_clip(f.cfFormat, mg->m);
+    STGMEDIUM_ done_m = mg->m;
+    mg_u.end();
+    delete mg;
+    api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&done_m);
     if (!h) return false;
     if (SetClipboardData_(f.cfFormat, h)) return true;
     free_clip_handle(tymed, h);

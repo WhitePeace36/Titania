@@ -4783,13 +4783,13 @@ static bool prop_value(USHORT vt, const BYTE *d, USHORT codepage, PV_ *pvar, PMe
         WCHAR *tmp = (WCHAR *)malloc(((size_t)wn + 1) * sizeof(WCHAR));
         if (!tmp) { pvar->vt = VT_EMPTY; return FALSE; }
         int got_w = mb2wc(cp, 0, (const char *)(d + 4), src_len, tmp, wn);
-        if (got_w <= 0) {
+        if (got_w <= 0 || got_w > wn) {
             free(tmp);
             pvar->vt = VT_EMPTY;
             return FALSE;
         }
-        tmp[wn] = 0;
-        pvar->pwszVal = tt_SysAllocStringLen(tmp, (UINT)wn);
+        tmp[got_w] = 0;
+        pvar->pwszVal = tt_SysAllocStringLen(tmp, (UINT)got_w);
         free(tmp);
         if (!pvar->pwszVal) { pvar->vt = VT_EMPTY; return FALSE; }
         set_wire(4u + (size_t)n);
@@ -5680,15 +5680,17 @@ static WINAPI unsigned char *tt_STGMEDIUM_UserMarshal(ULONG *flags, unsigned cha
         if (snap.u.lpszFileName) {
             size_t slen = 0;
             if (!tt_safe_cwcsnlen(snap.u.lpszFileName, (1u << 20) - 1u, &slen)) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
+            buf = um_align(buf, 3);
+            DWORD n = (DWORD)(slen + 1u);
+            size_t bytes = (size_t)n * sizeof(WCHAR);
+            if (!um_check_write(flags, raw_buf, buf, 12u + bytes)) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
             tt::TryBuf fsnap;
             WCHAR nul = 0;
             if ((slen && !fsnap.append(snap.u.lpszFileName, slen * sizeof(WCHAR))) || !fsnap.append(&nul, sizeof(WCHAR))) {
+                fsnap = tt::TryBuf();
                 raise_rpc(ndr::RPC_S_OUT_OF_MEMORY);
                 return nullptr;
             }
-            buf = um_align(buf, 3);
-            DWORD n = (DWORD)(slen + 1u);
-            if (!um_check_write(flags, raw_buf, buf, 12u + fsnap.size())) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
             um_put<DWORD>(buf, n);
             um_put<DWORD>(buf, 0);
             um_put<DWORD>(buf, n);
