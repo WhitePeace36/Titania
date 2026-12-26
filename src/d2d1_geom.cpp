@@ -455,12 +455,11 @@ static bool clip_seg(Pt a, Pt b, const D2D1_RECT_F &r, double &t0, double &t1)
     }
     return t0 < t1;
 }
-enum { MAX_DASH_STEPS = 1 << 20 };   /* dash transitions per stroke; beyond: a solid stroke */
 /* the dashes of one polyline, walked in double (a float position stops advancing past 2^24:
  * DrawLine (0,0)-(1e8,0) dashed hung); only the part inside vis is dashed, the rest only moves
- * the dash phase. false: too many dashes */
+ * the dash phase. false: double ULP exhaustion (non-advancing pos) */
 static bool dash_line(std::vector<Poly> &out, const Poly &poly, const std::vector<double> &pat, double period, float hw,
-                      const StrokeProps &s, float tol, const D2D1_RECT_F *vis, size_t &steps)
+                      const StrokeProps &s, float tol, const D2D1_RECT_F *vis)
 {
     std::vector<Pt> pts = poly.p;
     if (poly.closed && !pts.empty()) pts.push_back(pts[0]);
@@ -483,13 +482,12 @@ static bool dash_line(std::vector<Poly> &out, const Poly &poly, const std::vecto
         piece.clear();
         first = false;
     };
-    auto next = [&]() { on = !on; di = (di + 1) % pat.size(); left = pat[di]; return ++steps <= MAX_DASH_STEPS; };
+    auto next = [&]() { on = !on; di = (di + 1) % pat.size(); left = pat[di]; };
     /* moves the phase by d, drawing nothing */
     auto skip = [&](double d) {
         if (d > period) d = fmod(d, period);   /* whole periods change nothing */
-        while (d >= left) { d -= left; if (!next()) return false; }
+        while (d >= left) { d -= left; next(); }
         left -= d;
-        return true;
     };
     for (size_t i = 1; i < pts.size(); i++) {
         Pt a = pts[i - 1], b = pts[i];
@@ -499,32 +497,34 @@ static bool dash_line(std::vector<Poly> &out, const Poly &poly, const std::vecto
         double t0 = 0, t1 = 1;
         if (vis && !clip_seg(a, b, *vis, t0, t1)) {
             if (on) flush(false);
-            if (!skip(L)) return false;
+            skip(L);
             if (on) piece.push_back(b);
             continue;
         }
         double pos = t0 * L, end = t1 * L;
         if (pos > 0) {
             if (on) flush(false);
-            if (!skip(pos)) return false;
+            skip(pos);
             if (on) piece.push_back(at(pos));
         }
         while (end - pos >= left) {
-            pos += left;
+            double npos = pos + left;
+            if (left > 0 && !(npos > pos)) return false;
+            pos = npos;
             Pt q = at(pos);
             if (on) { piece.push_back(q); flush(false); }
             else piece.push_back(q);
-            if (!next()) return false;
+            next();
             if (!on) piece.clear();
             if (left == 0 && on) {   /* a dot: a zero-length dash */
                 piece.push_back(q); flush(false);
-                if (!next()) return false;
+                next();
             }
         }
         left -= end - pos;
         if (t1 < 1) {
             if (on) { piece.push_back(at(end)); flush(false); }
-            if (!skip(L - end)) return false;
+            skip(L - end);
             if (on) piece.push_back(b);
         } else if (on) piece.push_back(b);
     }
@@ -549,11 +549,12 @@ void stroke(const std::vector<Poly> &in, float width, const StrokeProps &s, floa
     for (double &d : pat) { d = fabs(d) * hw * 2; total += d; }
     if (pat.size() < 2 || !(total > 0) || !isfinite(total)) pat.clear();
     double period = pat.size() & 1 ? 2 * total : total;   /* an odd pattern swaps on and off every time round */
-    size_t steps = 0, start = out.size();
+    /* Dash cycle physically unresolvable below 1/1000th of flattening tolerance collapses to solid stroke. */
+    if (!pat.empty() && tol > 0 && period < (double)tol * 1e-3) pat.clear();
+    size_t start = out.size();
     for (const Poly &poly : in) {
         if (pat.empty()) { stroke_line(out, poly.p, poly.closed, hw, s, s.start_cap, s.end_cap, tol, poly.smooth.empty() ? nullptr : &poly.smooth, poly.tan.empty() ? nullptr : &poly.tan); continue; }
-        if (!dash_line(out, poly, pat, period, hw, s, tol, vis, steps)) {
-            TT_FIXME("d2d1: more than %u dash transitions: drawn as a solid stroke\n", (unsigned)MAX_DASH_STEPS);
+        if (!dash_line(out, poly, pat, period, hw, s, tol, vis)) {
             out.resize(start);
             for (const Poly &p : in) stroke_line(out, p.p, p.closed, hw, s, s.start_cap, s.end_cap, tol, p.smooth.empty() ? nullptr : &p.smooth, p.tan.empty() ? nullptr : &p.tan);
             return;
@@ -851,9 +852,8 @@ HRESULT create_stroke_style(Factory *f, const D2D1_STROKE_STYLE_PROPERTIES1 &p, 
     *out = nullptr;
     if (p.startCap > 3 || p.endCap > 3 || p.dashCap > 3 || p.lineJoin > 3 || p.dashStyle > 5 || p.transformType > 2) return E_INVALIDARG;
     if (p.dashStyle == D2D1_DASH_STYLE_CUSTOM) {
-        /* probed: a count past the caller's array made a vector that cannot allocate (std::terminate) */
-        if (!dashes || !n || (uint64_t)n * sizeof *dashes > SIZE_MAX || !tt_mem_readable(dashes, (size_t)n * sizeof *dashes)) return E_INVALIDARG;
-        if (n > (1u << 24)) return E_OUTOFMEMORY;
+        size_t dbytes = 0;
+        if (!dashes || !n || !tt::checked_mul((size_t)n, sizeof(*dashes), &dbytes) || !tt_mem_readable(dashes, dbytes)) return E_INVALIDARG;
     } else if (dashes) return E_INVALIDARG;
     auto *s = new (std::nothrow) StrokeStyle(f);
     if (!s) return E_OUTOFMEMORY;
@@ -1285,7 +1285,7 @@ struct EllipseGeometry final : Geom<EllipseGeometry, ID2D1EllipseGeometry> {
     void WINAPI GetEllipse(D2D1_ELLIPSE *out) override { if (out && tt_mem_writable(out, sizeof *out)) *out = e; }
 };
 struct GroupGeometry final : Geom<GroupGeometry, ID2D1GeometryGroup> {
-    std::vector<ID2D1Geometry *> src;
+    FallibleVec<ID2D1Geometry *> src;
     UINT32 fill;
     GroupGeometry(Factory *f, UINT32 fill_) : Geom(f), fill(fill_) { core.path.fill_mode = fill; }
     ~GroupGeometry() { for (auto *g : src) g->Release(); }
@@ -1332,8 +1332,6 @@ struct XformGeometry final : Geom<XformGeometry, ID2D1TransformedGeometry> {
 };
 
 struct PathGeometry;
-constexpr UINT32 MAX_SINK_ELEMS = 1u << 22;
-constexpr UINT32 MAX_GROUP_GEOMS = 1u << 16;
 /* ID2D1GeometrySink: builds a Path; for a path geometry it hands the result over on Close */
 struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
     PathGeometry *owner = nullptr;   /* referenced */
@@ -1398,9 +1396,15 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
     void WINAPI AddLines(const D2D1_POINT_2F *pts, UINT32 n) override
     {
         if (!pts || !n) return;
-        if (n > MAX_SINK_ELEMS || !tt_probe_read_array(pts, n, sizeof(*pts))) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(*pts), &bytes)) {
             FLock l(factory);
-            if (!closed && error == S_OK) error = n > MAX_SINK_ELEMS ? E_OUTOFMEMORY : E_INVALIDARG;
+            if (!closed && error == S_OK) error = E_OUTOFMEMORY;
+            return;
+        }
+        if (!tt_mem_readable(pts, bytes)) {
+            FLock l(factory);
+            if (!closed && error == S_OK) error = E_INVALIDARG;
             return;
         }
         tt::guest_array<D2D1_POINT_2F, 64> tmp(n);
@@ -1416,9 +1420,15 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
     void WINAPI AddBeziers(const D2D1_BEZIER_SEGMENT *b, UINT32 n) override
     {
         if (!b || !n) return;
-        if (n > MAX_SINK_ELEMS || !tt_probe_read_array(b, n, sizeof(*b))) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(*b), &bytes)) {
             FLock l(factory);
-            if (!closed && error == S_OK) error = n > MAX_SINK_ELEMS ? E_OUTOFMEMORY : E_INVALIDARG;
+            if (!closed && error == S_OK) error = E_OUTOFMEMORY;
+            return;
+        }
+        if (!tt_mem_readable(b, bytes)) {
+            FLock l(factory);
+            if (!closed && error == S_OK) error = E_INVALIDARG;
             return;
         }
         tt::guest_array<D2D1_BEZIER_SEGMENT, 32> tmp(n);
@@ -1445,9 +1455,15 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
     void WINAPI AddQuadraticBeziers(const D2D1_QUADRATIC_BEZIER_SEGMENT *q, UINT32 n) override
     {
         if (!q || !n) return;
-        if (n > MAX_SINK_ELEMS || !tt_probe_read_array(q, n, sizeof(*q))) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(*q), &bytes)) {
             FLock l(factory);
-            if (!closed && error == S_OK) error = n > MAX_SINK_ELEMS ? E_OUTOFMEMORY : E_INVALIDARG;
+            if (!closed && error == S_OK) error = E_OUTOFMEMORY;
+            return;
+        }
+        if (!tt_mem_readable(q, bytes)) {
+            FLock l(factory);
+            if (!closed && error == S_OK) error = E_INVALIDARG;
             return;
         }
         tt::guest_array<D2D1_QUADRATIC_BEZIER_SEGMENT, 32> tmp(n);
@@ -1596,12 +1612,14 @@ HRESULT create_geometry_group(Factory *f, UINT32 fill, ID2D1Geometry **g, UINT32
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (fill > 1 || (n && !g)) return E_INVALIDARG;
-    if (n > MAX_GROUP_GEOMS) return E_OUTOFMEMORY;
-    if (n && !tt_probe_read_array(g, n, sizeof(*g))) return E_INVALIDARG;
+    size_t gbytes = 0;
+    if (n && !tt::checked_mul((size_t)n, sizeof(*g), &gbytes)) return E_OUTOFMEMORY;
+    if (n && !tt_mem_readable(g, gbytes)) return E_INVALIDARG;
     tt::guest_array<ID2D1Geometry *, 32> tmp(n);
     if (n && (!tmp.p || !tmp.read(g, n))) return !tmp.p ? E_OUTOFMEMORY : E_INVALIDARG;
     auto *grp = new (std::nothrow) GroupGeometry(f, fill);
     if (!grp) return E_OUTOFMEMORY;
+    if (n && !grp->src.reserve(n)) { grp->Release(); return E_OUTOFMEMORY; }
     for (UINT32 i = 0; i < n; i++) {
         GeometryImpl *gi = geometry_impl(tmp.p[i]);
         if (!gi) { grp->Release(); return E_INVALIDARG; }
@@ -1609,7 +1627,7 @@ HRESULT create_geometry_group(Factory *f, UINT32 fill, ID2D1Geometry **g, UINT32
         if (gi->is_ready()) {
             for (const Figure &fig : gi->path.figs) grp->core.path.figs.push_back(fig);
         }
-        grp->src.push_back(static_cast<ID2D1Geometry *>(gi->self));
+        if (!grp->src.push_back(static_cast<ID2D1Geometry *>(gi->self))) { geometry_release(gi); grp->Release(); return E_OUTOFMEMORY; }
     }
     grp->publish();
     *out = grp;

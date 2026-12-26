@@ -678,7 +678,7 @@ int main(void)
                 static const char bad_mod[] = "#if (-9223372036854775807 - 1) % -1\nvs_2_0\n#endif\nvs_2_0\nmov r0, v0\n";
                 CHECK(FAILED(pD3DAssemble(bad_mod, sizeof bad_mod - 1, NULL, NULL, NULL, 0, &asm_b, &asm_err)) && !asm_b);
                 RELEASE(asm_err);
-                /* L2: empty-body macro DAG bomb stops at step cap without hanging */
+                /* L2: empty-body macro DAG expands cleanly without artificial step cap */
                 static const char dag_mac[] =
                     "#define E0\n#define E1 E0 E0\n#define E2 E1 E1\n#define E3 E2 E2\n#define E4 E3 E3\n"
                     "#define E5 E4 E4\n#define E6 E5 E5\n#define E7 E6 E6\n#define E8 E7 E7\n#define E9 E8 E8\n"
@@ -686,7 +686,8 @@ int main(void)
                     "#define E14 E13 E13\n#define E15 E14 E14\n#define E16 E15 E15\n#define E17 E16 E16\n"
                     "#define E18 E17 E17\n#define E19 E18 E18\n#define E20 E19 E19\n#define E21 E20 E20\n"
                     "vs_2_0\nE21\nmov r0, v0\n";
-                CHECK(FAILED(pD3DAssemble(dag_mac, sizeof dag_mac - 1, NULL, NULL, NULL, 0, &asm_b, &asm_err)) && !asm_b);
+                CHECK(SUCCEEDED(pD3DAssemble(dag_mac, sizeof dag_mac - 1, NULL, NULL, NULL, 0, &asm_b, &asm_err)) && asm_b);
+                RELEASE(asm_b);
                 RELEASE(asm_err);
                 /* L3: extreme constant offset rejected cleanly without signed int overflow */
                 static const char bad_off[] = "vs_2_0\nmov r0, c1[2147483647]\n";
@@ -1024,7 +1025,7 @@ int main(void)
                     CHECK(pD3DLoadModule(cyc_lib, clib_len, &cmod) == E_FAIL && !cmod);
                 }
 
-                /* Exponential 20-level diamond DAG in RDEF hits LibReflType node budget cleanly (no OOM) */
+                /* Exponential 20-level diamond DAG in RDEF reflects cleanly in O(N) via LibReflType memoization */
                 {
                     unsigned char dag_rdef[2048];
                     memset(dag_rdef, 0, sizeof dag_rdef);
@@ -1058,7 +1059,8 @@ int main(void)
                     DWORD lsz[1] = { (DWORD)din_len };
                     size_t dlib_len = make_dxbc_raw(dag_lib, 1, ltag, ldata, lsz);
                     TestLibRefl *dlr = NULL;
-                    CHECK(pD3DReflectLibrary(dag_lib, dlib_len, &IID_LibRefl, (void **)&dlr) == E_FAIL && !dlr);
+                    CHECK(pD3DReflectLibrary(dag_lib, dlib_len, &IID_LibRefl, (void **)&dlr) == S_OK && dlr);
+                    RELEASE(dlr);
                 }
             }
         }

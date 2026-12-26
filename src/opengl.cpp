@@ -37,6 +37,7 @@
 #include "util/guest_probe.h"
 #include "util/code_ptr.h"
 #include "util/lru_map.h"
+#include "util/try_alloc.h"
 #include "user.h"
 #include "gdi.h"
 #include <GL/gl.h>
@@ -704,8 +705,9 @@ static void wrap_glCreateMemoryObjectsEXT(GLsizei n, GLuint *ids)
 static bool gl_check_gen_ids(GLsizei n, GLuint *ids)
 {
     if (n <= 0 || !ids) return true;
-    if ((size_t)n > (1u << 20)) { gl_set_pending_error(GL_OUT_OF_MEMORY); return false; }
-    if (!tt_mem_writable(ids, (size_t)n * sizeof(GLuint))) { gl_set_pending_error(GL_INVALID_VALUE); return false; }
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(GLuint), &bytes)) { gl_set_pending_error(GL_OUT_OF_MEMORY); return false; }
+    if (!tt_mem_writable(ids, bytes)) { gl_set_pending_error(GL_INVALID_VALUE); return false; }
     return true;
 }
 static void wrap_glGenFramebuffers(GLsizei n, GLuint *ids) { if (!gl_check_gen_ids(n, ids)) return; __atomic_load_n(&real_glGenFramebuffers, __ATOMIC_ACQUIRE)(n, ids); gl_record_fbos(n, ids); }
@@ -794,7 +796,11 @@ static void wrap_glGenProgramsARB(GLsizei n, GLuint *ids)
     if (gl_ctx_is_core()) {
         if (n < 0) { gl_set_pending_error(GL_INVALID_VALUE); return; }
         if (n > 0 && ids) {
-            if ((size_t)n > (1u << 20) || !tt_mem_writable(ids, (size_t)n * sizeof(GLuint))) {
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)n, sizeof(GLuint), &bytes)) {
+                gl_set_pending_error(GL_OUT_OF_MEMORY); return;
+            }
+            if (!tt_mem_writable(ids, bytes)) {
                 gl_set_pending_error(GL_INVALID_VALUE); return;
             }
             GLuint base = gl_alloc_core_legacy_id((GLuint)n);
@@ -1285,7 +1291,11 @@ static void gl_sw_sem_gen(GLsizei n, GLuint *ids)
 {
     if (n < 0) { gl_set_pending_error(GL_INVALID_VALUE); return; }
     if (n == 0 || !ids || !cur_ctx || !cur_ctx->group) return;
-    if ((size_t)n > (1u << 20) || !tt_mem_writable(ids, (size_t)n * sizeof(GLuint))) {
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(GLuint), &bytes)) {
+        gl_set_pending_error(GL_OUT_OF_MEMORY); return;
+    }
+    if (!tt_mem_writable(ids, bytes)) {
         gl_set_pending_error(GL_INVALID_VALUE); return;
     }
     tt::guest_array<GLuint, 16> tmp((size_t)n);
@@ -1315,7 +1325,8 @@ static bool gl_sw_sem_del(GLsizei n, const GLuint *ids)
 {
     if (n < 0) { gl_set_pending_error(GL_INVALID_VALUE); return false; }
     if (n == 0 || !ids || !cur_ctx || !cur_ctx->group) return true;
-    if ((size_t)n > (1u << 20)) {
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(GLuint), &bytes) || !tt_mem_readable(ids, bytes)) {
         gl_set_pending_error(GL_INVALID_VALUE); return false;
     }
     tt::guest_array<GLuint, 16> tmp((size_t)n);
@@ -1458,7 +1469,9 @@ static void gl_mark_shared_obj()
 }
 static void gl_record_fbos(GLsizei n, const GLuint *ids)
 {
-    if (!cur_ctx || n <= 0 || !ids || (size_t)n > (1u << 20)) return;
+    if (!cur_ctx || n <= 0 || !ids) return;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(GLuint), &bytes) || !tt_mem_readable(ids, bytes)) return;
     tt::guest_array<GLuint, 16> copy((size_t)n);
     if (!copy.p || !copy.read(ids, (size_t)n)) return;
     if (!cur_ctx->is_core && cur_ctx->api != EGL_OPENGL_ES_API && cur_ctx->group)
@@ -1468,7 +1481,8 @@ static void gl_record_fbos(GLsizei n, const GLuint *ids)
 static bool gl_erase_fbos(GLsizei n, const GLuint *ids)
 {
     if (!cur_ctx || n <= 0 || !ids) return true;
-    if ((size_t)n > (1u << 20)) { gl_set_pending_error(GL_INVALID_VALUE); return false; }
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(GLuint), &bytes) || !tt_mem_readable(ids, bytes)) { gl_set_pending_error(GL_INVALID_VALUE); return false; }
     tt::guest_array<GLuint, 16> copy((size_t)n);
     if (!copy.p) { gl_set_pending_error(GL_OUT_OF_MEMORY); return false; }
     if (!copy.read(ids, (size_t)n)) { gl_set_pending_error(GL_INVALID_VALUE); return false; }
@@ -1498,7 +1512,8 @@ static GLuint gl_ext_fbo_real(GLuint id, bool create)
 static bool gl_ext_fbo_translate_delete(GLsizei n, const GLuint *ids, void (*fn)(GLsizei, const GLuint *))
 {
     if (!cur_ctx || n <= 0 || !ids || cur_ctx->ext_fbo_map.empty()) return false;
-    if ((size_t)n > (1u << 20)) {
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(GLuint), &bytes) || !tt_mem_readable(ids, bytes)) {
         gl_set_pending_error(GL_INVALID_VALUE);
         return true;
     }
@@ -1519,7 +1534,9 @@ static bool gl_ext_fbo_translate_delete(GLsizei n, const GLuint *ids, void (*fn)
 }
 static void gl_record_rbos(GLsizei n, const GLuint *ids)
 {
-    if (!cur_ctx || !cur_ctx->group || n <= 0 || !ids || (size_t)n > (1u << 20)) return;
+    if (!cur_ctx || !cur_ctx->group || n <= 0 || !ids) return;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(GLuint), &bytes) || !tt_mem_readable(ids, bytes)) return;
     tt::guest_array<GLuint, 16> copy((size_t)n);
     if (!copy.p || !copy.read(ids, (size_t)n)) return;
     gl_share_group *g = cur_ctx->group.get();
@@ -1530,7 +1547,8 @@ static void gl_record_rbos(GLsizei n, const GLuint *ids)
 static bool gl_erase_rbos(GLsizei n, const GLuint *ids)
 {
     if (!cur_ctx || !cur_ctx->group || n <= 0 || !ids) return true;
-    if ((size_t)n > (1u << 20)) { gl_set_pending_error(GL_INVALID_VALUE); return false; }
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(GLuint), &bytes) || !tt_mem_readable(ids, bytes)) { gl_set_pending_error(GL_INVALID_VALUE); return false; }
     tt::guest_array<GLuint, 16> copy((size_t)n);
     if (!copy.p) { gl_set_pending_error(GL_OUT_OF_MEMORY); return false; }
     if (!copy.read(ids, (size_t)n)) { gl_set_pending_error(GL_INVALID_VALUE); return false; }
@@ -1585,7 +1603,8 @@ static bool gl_ext_rbo_translate_delete(GLsizei n, const GLuint *ids, void (*fn)
         tt::ScopedLock l(g->lock);
         if (g->ext_rbo_map.empty()) return false;
     }
-    if ((size_t)n > (1u << 20)) {
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(GLuint), &bytes) || !tt_mem_readable(ids, bytes)) {
         gl_set_pending_error(GL_INVALID_VALUE);
         return true;
     }
@@ -3418,38 +3437,41 @@ static WINAPI BOOL tt_wglChoosePixelFormatARB(HDC dc, const int *ia, const float
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    constexpr size_t MAX_WGL_ATTRS = 1024;
-    std::vector<std::pair<int, int>> want;   /* attribute, value */
+    struct WglAttr { int k, v; };
+    tt::TryBuf want_buf;
     if (ia) {
-        for (size_t i = 0; ; i++) {
+        for (const int *p = ia; ; p += 2) {
             int k = 0, v = 0;
-            if (!tt_peek_copy(&k, ia + i * 2, sizeof(int))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            if (!tt_peek_copy(&k, p, sizeof(int))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
             if (!k) break;
-            if (i >= MAX_WGL_ATTRS) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-            if (!tt_peek_copy(&v, ia + i * 2 + 1, sizeof(int))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-            want.push_back({ k, v });
+            if (!tt_peek_copy(&v, p + 1, sizeof(int))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            WglAttr wa{ k, v };
+            if (!want_buf.append(&wa, sizeof(wa))) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         }
     }
     if (fa) {
-        for (size_t i = 0; ; i++) {
+        for (const float *p = fa; ; p += 2) {
             float kf = 0.0f, vf = 0.0f;
-            if (!tt_peek_copy(&kf, fa + i * 2, sizeof(float))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            if (!tt_peek_copy(&kf, p, sizeof(float))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
             if (kf == 0.0f) break;
-            if (i >= MAX_WGL_ATTRS) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-            if (!tt_peek_copy(&vf, fa + i * 2 + 1, sizeof(float))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            if (!tt_peek_copy(&vf, p + 1, sizeof(float))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
             if (!std::isfinite(kf) || !std::isfinite(vf) ||
                 kf < -2147483648.0f || kf >= 2147483648.0f ||
                 vf < -2147483648.0f || vf >= 2147483648.0f) {
                 tt_set_last_error(ERROR_INVALID_PARAMETER);
                 return FALSE;
             }
-            want.push_back({ (int)kf, (int)vf });
+            WglAttr wa{ (int)kf, (int)vf };
+            if (!want_buf.append(&wa, sizeof(wa))) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         }
     }
+    const WglAttr *want = (const WglAttr *)want_buf.data();
+    size_t want_n = want_buf.size() / sizeof(WglAttr);
     std::vector<std::pair<int, int>> ok;   /* score, format */
     for (int fi = 1; fi <= (int)fmts.size(); fi++) {
         bool fits = true; int score = 0;
-        for (auto [a, v] : want) {
+        for (size_t wi = 0; wi < want_n; wi++) {
+            int a = want[wi].k, v = want[wi].v;
             int have;
             if (!attrib_value(fi, a, &have)) continue;   /* unknown attributes do not restrict */
             switch (a) {   /* exact matches; everything else is a minimum */
@@ -3574,12 +3596,11 @@ static WINAPI void *tt_wglCreateContextAttribsARB(HDC dc, void *share_h, const i
     if (!valid_dc(dc)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     int major = 1, minor = 0, flags = 0, profile = WGL_CONTEXT_CORE_PROFILE_BIT_ARB, reset = 0, no_error = 0;
     if (a) {
-        for (size_t i = 0; ; i++) {
+        for (const int *p = a; ; p += 2) {
             int k = 0, v = 0;
-            if (!tt_peek_copy(&k, a + i * 2, sizeof(int))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+            if (!tt_peek_copy(&k, p, sizeof(int))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
             if (!k) break;
-            if (i >= 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-            if (!tt_peek_copy(&v, a + i * 2 + 1, sizeof(int))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+            if (!tt_peek_copy(&v, p + 1, sizeof(int))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
             switch (k) {
             case WGL_CONTEXT_MAJOR_VERSION_ARB: major = v; break;
             case WGL_CONTEXT_MINOR_VERSION_ARB: minor = v; break;
@@ -4136,9 +4157,20 @@ static BOOL use_font_bitmaps_gdi(HDC dc, DWORD first, DWORD count, DWORD base)
         pDeleteDC(mdc);
         return FALSE;
     }
-    int cell_h = tm.tmHeight > 512 ? 512 : (int)tm.tmHeight;
+    int cell_h = (int)tm.tmHeight;
+    if (cell_h > INT_MAX / 2) {
+        if (old_font) pSelectObject(mdc, old_font);
+        pDeleteDC(mdc);
+        return FALSE;
+    }
     int cell_w = cell_h * 2;
     if (cell_w < 64) cell_w = 64;
+    size_t dib_bytes = 0;
+    if (!tt::checked_mul((size_t)cell_w, (size_t)cell_h, &dib_bytes) || !tt::checked_mul(dib_bytes, (size_t)4u, &dib_bytes)) {
+        if (old_font) pSelectObject(mdc, old_font);
+        pDeleteDC(mdc);
+        return FALSE;
+    }
     struct { DWORD biSize; LONG biWidth, biHeight; WORD biPlanes, biBitCount; DWORD biCompression, biSizeImage; LONG biXPels, biYPels; DWORD biClrUsed, biClrImportant; } bmi = {};
     bmi.biSize = sizeof bmi; bmi.biWidth = cell_w; bmi.biHeight = -cell_h; bmi.biPlanes = 1; bmi.biBitCount = 32;
     uint32_t *bits = nullptr;
@@ -4153,28 +4185,50 @@ static BOOL use_font_bitmaps_gdi(HDC dc, DWORD first, DWORD count, DWORD base)
     pSetBkMode(mdc, 2 /* OPAQUE */);
     pSetBkColor(mdc, 0);
     pSetTextColor(mdc, 0x00FFFFFF);
-    std::vector<uint8_t> mono;
+    std::unique_ptr<uint8_t[]> mono;
+    size_t mono_cap = 0;
     for (DWORD i = 0; i < count; i++) {
         WCHAR ch = (WCHAR)(first + i);
         SIZE sz = {};
         if (!pGetTextExtentPoint32W(mdc, &ch, 1, &sz)) { sz.cx = 0; sz.cy = cell_h; }
         int gw = (int)sz.cx;
         if (gw > cell_w) gw = cell_w;
-        memset(bits, 0, (size_t)cell_w * (size_t)cell_h * 4u);
+        memset(bits, 0, dib_bytes);
         if (gw > 0) pTextOutW(mdc, 0, 0, &ch, 1);
         p_glNewList(base + i, GL_COMPILE);
         if (gw <= 0) {
             p_glBitmap(0, 0, 0, 0, (GLfloat)sz.cx, 0, nullptr);
         } else {
             size_t pitch = ((size_t)(gw + 31) / 32u) * 4u;
-            mono.assign(pitch * (size_t)cell_h, 0);
+            size_t need = 0;
+            if (!tt::checked_mul(pitch, (size_t)cell_h, &need)) {
+                p_glEndList();
+                pSelectObject(mdc, old_bmp);
+                if (old_font) pSelectObject(mdc, old_font);
+                pDeleteObject(dib);
+                pDeleteDC(mdc);
+                return FALSE;
+            }
+            if (need > mono_cap) {
+                mono.reset(new (std::nothrow) uint8_t[need]);
+                if (!mono) {
+                    p_glEndList();
+                    pSelectObject(mdc, old_bmp);
+                    if (old_font) pSelectObject(mdc, old_font);
+                    pDeleteObject(dib);
+                    pDeleteDC(mdc);
+                    return FALSE;
+                }
+                mono_cap = need;
+            }
+            memset(mono.get(), 0, need);
             for (int y = 0; y < cell_h; y++) {
                 const uint32_t *row = bits + (size_t)(cell_h - 1 - y) * (size_t)cell_w;
                 uint8_t *dst = &mono[(size_t)y * pitch];
                 for (int x = 0; x < gw; x++)
                     if (row[x] & 0x00FFFFFFu) dst[x / 8] |= (uint8_t)(0x80u >> (x % 8));
             }
-            p_glBitmap((GLsizei)gw, (GLsizei)cell_h, 0.0f, (GLfloat)tm.tmDescent, (GLfloat)sz.cx, 0.0f, mono.data());
+            p_glBitmap((GLsizei)gw, (GLsizei)cell_h, 0.0f, (GLfloat)tm.tmDescent, (GLfloat)sz.cx, 0.0f, mono.get());
         }
         p_glEndList();
     }

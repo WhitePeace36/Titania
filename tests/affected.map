@@ -16492,3 +16492,11 @@ src/crypt32_ext.cpp                  ^test_p135_olecry_1440\b
 src/wintrust_cat.cpp                 ^test_p135_olecry_1440\b
 src/eat_grouped_sat.cpp              ^test_p135_olecry_1440\b
 tests/test_p135_olecry_1440.c        ^test_p135_olecry_1440\b
+# test_h18_gfxcap_1440: Bug Hunt 18 Slice 6 H18F-14 D2D1/D3DCompiler/GDI/OpenGL artificial cap removals
+src/d2d1_geom.cpp                    ^test_h18_gfxcap_1440\b
+src/d2d1_mesh.cpp                    ^test_h18_gfxcap_1440\b
+src/d3dcompiler_link.cpp             ^test_h18_gfxcap_1440\b
+src/gdi_draw.cpp                     ^test_h18_gfxcap_1440\b
+src/gdi_font_emf_ext.cpp             ^test_h18_gfxcap_1440\b
+src/opengl.cpp                       ^test_h18_gfxcap_1440\b
+tests/test_h18_gfxcap_1440.c         ^test_h18_gfxcap_1440\b

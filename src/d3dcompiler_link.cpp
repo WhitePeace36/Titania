@@ -14,6 +14,8 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/live_com.h"
+#include "util/peek_len.h"
+#include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
@@ -21,6 +23,7 @@
 #include <pthread.h>
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -275,47 +278,29 @@ std::string to_lower_ascii(const std::string &s)
     return r;
 }
 
-constexpr size_t MAX_PP_EXPANSION_STEPS = 1000000u;
-
-bool expand_macros_rec(const std::string &in, const std::unordered_map<std::string, std::string> &macros,
-                       std::unordered_set<std::string> &active, std::string &dst, size_t max_out, size_t &steps, int depth)
+bool read_guest_str_unbounded(const char *p, std::string &out)
 {
-    if (depth > 32) return false;
-    bool in_q = false;
-    for (size_t i = 0; i < in.size(); ) {
-        if (dst.size() > max_out) return false;
-        if (in[i] == '"') {
-            in_q = !in_q;
-            if (dst.size() >= max_out) return false;
-            dst += in[i++];
-        } else if (!in_q && (isalpha((unsigned char)in[i]) || in[i] == '_')) {
-            size_t j = i + 1;
-            while (j < in.size() && (isalnum((unsigned char)in[j]) || in[j] == '_')) j++;
-            std::string id = in.substr(i, j - i);
-            auto it = macros.find(id);
-            if (it != macros.end() && !active.count(id)) {
-                if (++steps > MAX_PP_EXPANSION_STEPS) return false;
-                active.insert(id);
-                bool ok = expand_macros_rec(it->second, macros, active, dst, max_out, steps, depth + 1);
-                active.erase(id);
-                if (!ok) return false;
-            } else {
-                if (id.size() > max_out - dst.size()) return false;
-                dst += id;
-            }
-            i = j;
-        } else {
-            if (dst.size() >= max_out) return false;
-            dst += in[i++];
-        }
+    out.clear();
+    if (!p) return false;
+    size_t len = 0;
+    if (!tt_peek_len(p, &len)) return false;
+    if (!len) return true;
+    size_t need = 0;
+    if (!tt::checked_add(len, (size_t)1u, &need)) return false;
+    if (len > out.capacity()) {
+        void *probe = malloc(need);
+        if (!probe) return false;
+        free(probe);
     }
+    out.resize(len);
+    if (!tt_peek_copy(&out[0], p, len)) { out.clear(); return false; }
     return true;
 }
 
 bool expand_macros_buf(const std::string &in, const std::unordered_map<std::string, std::string> &macros,
-                       std::unordered_set<std::string> &active, tt::TryBuf &dst, size_t &steps, int depth)
+                       std::unordered_set<std::string> &active, tt::TryBuf &dst)
 {
-    if (depth > 32) return false;
+    if (tt_stack_ends(32768)) return false;
     bool in_q = false;
     for (size_t i = 0; i < in.size(); ) {
         if (in[i] == '"') {
@@ -327,9 +312,8 @@ bool expand_macros_buf(const std::string &in, const std::unordered_map<std::stri
             std::string id = in.substr(i, j - i);
             auto it = macros.find(id);
             if (it != macros.end() && !active.count(id)) {
-                if (++steps > MAX_PP_EXPANSION_STEPS) return false;
                 active.insert(id);
-                bool ok = expand_macros_buf(it->second, macros, active, dst, steps, depth + 1);
+                bool ok = expand_macros_buf(it->second, macros, active, dst);
                 active.erase(id);
                 if (!ok) return false;
             } else {
@@ -347,7 +331,6 @@ bool expand_macros_buf(const std::string &in, const std::unordered_map<std::stri
 struct pp_expr_eval {
     const char *p;
     bool ok = true;
-    int depth = 0;
     void skip() { while (*p == ' ' || *p == '\t') p++; }
     int64_t parse_or()
     {
@@ -418,7 +401,7 @@ struct pp_expr_eval {
     }
     int64_t parse_unary()
     {
-        if (++depth > 64) { ok = false; return 0; }
+        if (tt_stack_ends(32768)) { ok = false; return 0; }
         skip();
         int64_t r = 0;
         if (*p == '!') { p++; r = !parse_unary(); }
@@ -447,13 +430,12 @@ struct pp_expr_eval {
         } else {
             ok = false;
         }
-        depth--;
         return r;
     }
 };
 
 bool eval_pp_cond(const std::string &raw, const std::unordered_map<std::string, std::string> &macros,
-                  size_t &steps, bool &result, std::string &errors)
+                  bool &result, std::string &errors)
 {
     /* First resolve defined(X) / defined X before macro expansion */
     std::string pre;
@@ -486,13 +468,13 @@ bool eval_pp_cond(const std::string &raw, const std::unordered_map<std::string, 
             pre += raw[i++];
         }
     }
-    std::string exp;
+    tt::TryBuf exp;
     std::unordered_set<std::string> active;
-    if (!expand_macros_rec(pre, macros, active, exp, 65536u, steps, 0)) {
-        errors += "error: macro expansion limit exceeded in #if\n";
+    if (!expand_macros_buf(pre, macros, active, exp) || !exp.append("", 1)) {
+        errors += "error: macro expansion failed in #if\n";
         return false;
     }
-    pp_expr_eval ev{ exp.c_str() };
+    pp_expr_eval ev{ exp.data() };
     int64_t val = ev.parse_or();
     ev.skip();
     if (!ev.ok || *ev.p != '\0') {
@@ -518,9 +500,9 @@ static void asm_close_inc(ID3DInclude_ *h, const void *d, bool guest)
 
 bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                          std::unordered_map<std::string, std::string> &macros, ID3DInclude_ *inc, bool is_guest_inc,
-                         tt::TryBuf &out, std::string &errors, size_t &steps, int depth)
+                         tt::TryBuf &out, std::string &errors, bool nested)
 {
-    if (depth > 32) { errors += "error: #include nesting too deep\n"; return false; }
+    if (tt_stack_ends(32768)) { errors += "error: #include nesting too deep\n"; return false; }
     if (len && (!src || !tt_mem_readable(src, len))) { errors += "error: unreadable shader source\n"; return false; }
 
     tt::guest_array<char, 256> snap(len ? len : 1);
@@ -595,7 +577,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                 bool cond = false;
                 if (parent) {
                     if (dir == "if") {
-                        if (!eval_pp_cond(line.substr(a), macros, steps, cond, errors)) return false;
+                        if (!eval_pp_cond(line.substr(a), macros, cond, errors)) return false;
                     } else {
                         size_t ne = a;
                         while (ne < line.size() && (isalnum((unsigned char)line[ne]) || line[ne] == '_')) ne++;
@@ -613,7 +595,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                 auto &cf = conds.back();
                 if (cf.parent_active && !cf.any_taken) {
                     bool cond = false;
-                    if (!eval_pp_cond(line.substr(a), macros, steps, cond, errors)) return false;
+                    if (!eval_pp_cond(line.substr(a), macros, cond, errors)) return false;
                     cf.this_active = cond;
                     if (cond) cf.any_taken = true;
                 } else {
@@ -682,9 +664,9 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                         return false;
                     }
                     tt::AppCall app;
-                    ihr = inc->Open(close == '"' ? 0 : 1, inc_name.c_str(), depth ? src : nullptr, &idata, &ibytes);
+                    ihr = inc->Open(close == '"' ? 0 : 1, inc_name.c_str(), nested ? src : nullptr, &idata, &ibytes);
                 } else {
-                    ihr = inc->Open(close == '"' ? 0 : 1, inc_name.c_str(), depth ? src : nullptr, &idata, &ibytes);
+                    ihr = inc->Open(close == '"' ? 0 : 1, inc_name.c_str(), nested ? src : nullptr, &idata, &ibytes);
                 }
                 if (ihr < 0 || !idata) {
                     errors += "error: failed to open include '" + inc_name + "'\n";
@@ -707,7 +689,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                     if (ibytes && !tt_mem_readable(idata, ibytes)) {
                         errors += "error: unreadable include data\n";
                     } else {
-                        ok = preprocess_asm_impl((const char *)idata, ibytes, inc_name.c_str(), macros, inc, is_guest_inc, out, errors, steps, depth + 1);
+                        ok = preprocess_asm_impl((const char *)idata, ibytes, inc_name.c_str(), macros, inc, is_guest_inc, out, errors, true);
                     }
                     inc_undo.end();
                 }
@@ -731,8 +713,8 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                 }
             } else {
                 std::unordered_set<std::string> active;
-                if (!expand_macros_buf(line, macros, active, out, steps, 0)) {
-                    errors += "error: macro expansion limit exceeded\n";
+                if (!expand_macros_buf(line, macros, active, out)) {
+                    errors += "error: macro expansion failed\n";
                     return false;
                 }
                 if (!append_nl()) return false;
@@ -756,7 +738,7 @@ bool preprocess_asm(const char *src, size_t len, const char *filename, const SHA
 {
     std::unordered_map<std::string, std::string> macros;
     if (defs) {
-        for (size_t i = 0; i < 4096u; i++) {
+        for (size_t i = 0; ; i++) {
             SHADER_MACRO m{};
             if (!tt_peek_copy(&m, defs + i, sizeof(m))) {
                 errors += "error: unreadable macro definition\n";
@@ -764,15 +746,14 @@ bool preprocess_asm(const char *src, size_t len, const char *filename, const SHA
             }
             if (!m.Name) break;
             std::string name, val;
-            if (!tt_read_guest_astr(m.Name, name, 4096) || (m.Definition && !tt_read_guest_astr(m.Definition, val, 65536))) {
+            if (!read_guest_str_unbounded(m.Name, name) || (m.Definition && !read_guest_str_unbounded(m.Definition, val))) {
                 errors += "error: unreadable macro string\n";
                 return false;
             }
             macros[std::move(name)] = std::move(val);
         }
     }
-    size_t steps = 0;
-    return preprocess_asm_impl(src, len, filename, macros, inc, is_guest_inc, out, errors, steps, 0);
+    return preprocess_asm_impl(src, len, filename, macros, inc, is_guest_inc, out, errors, false);
 }
 
 bool parse_int_expr(const char *&p, int &out)
@@ -798,7 +779,7 @@ bool parse_int_expr(const char *&p, int &out)
         if (*p == '-') { sign = -1; p++; continue; }
         break;
     }
-    if (!any || acc < -1000000 || acc > 1000000) return false;
+    if (!any || acc < INT_MIN || acc > INT_MAX) return false;
     out = (int)acc;
     return true;
 }
@@ -1088,9 +1069,9 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, i
                 if (isdigit((unsigned char)term[0])) {
                     char *ep = nullptr;
                     long long v = strtoll(term.c_str(), &ep, 0);
-                    if (ep == term.c_str() || *ep != '\0' || v < 0 || v > 1000000) return false;
+                    if (ep == term.c_str() || *ep != '\0' || v < 0 || v > INT_MAX) return false;
                     add_off += v;
-                    if (add_off > 1000000) return false;
+                    if (add_off > INT_MAX) return false;
                 } else {
                     if (!rreg.empty()) return false;
                     rreg = term;
@@ -1580,9 +1561,9 @@ struct parsed_func {
 
 std::shared_ptr<parsed_type> parse_rdef_type(const unsigned char *d, size_t n, uint32_t off, uint32_t target_ver,
                                              std::unordered_map<uint32_t, std::shared_ptr<parsed_type>> &cache,
-                                             std::unordered_set<uint32_t> &in_progress, int depth)
+                                             std::unordered_set<uint32_t> &in_progress)
 {
-    if (depth > 32 || off > n || n - off < 16) return nullptr;
+    if (tt_stack_ends(32768) || off > n || n - off < 16) return nullptr;
     if (in_progress.count(off)) return nullptr; /* reject cyclic RDEF type graphs */
     auto it = cache.find(off);
     if (it != cache.end()) return it->second;
@@ -1609,7 +1590,8 @@ std::shared_ptr<parsed_type> parse_rdef_type(const unsigned char *d, size_t n, u
         if (name_off && read_cstr(d, n, name_off, t->name)) t->desc.Name = t->name.c_str();
     }
     if (t->desc.Members > 0) {
-        if (t->desc.Members > 4096 || mem_off > n || (size_t)t->desc.Members * 12 > n - mem_off) {
+        size_t mem_bytes = 0;
+        if (!tt::checked_mul((size_t)t->desc.Members, (size_t)12u, &mem_bytes) || mem_off > n || mem_bytes > n - mem_off) {
             cache[off] = nullptr;
             return nullptr;
         }
@@ -1618,7 +1600,7 @@ std::shared_ptr<parsed_type> parse_rdef_type(const unsigned char *d, size_t n, u
             size_t mo = mem_off + (size_t)i * 12;
             parsed_type::member m{};
             read_cstr(d, n, rd32(d + mo), m.name);
-            m.type = parse_rdef_type(d, n, rd32(d + mo + 4), target_ver, cache, in_progress, depth + 1);
+            m.type = parse_rdef_type(d, n, rd32(d + mo + 4), target_ver, cache, in_progress);
             if (!m.type) {
                 cache[off] = nullptr;
                 return nullptr;
@@ -1693,7 +1675,7 @@ bool parse_rdef_chunk(const unsigned char *d, size_t n, parsed_rdef &out)
                     v.flags = rd32(d + vo + 12);
                     uint32_t type_off = rd32(d + vo + 16);
                     if (type_off) {
-                        v.type = parse_rdef_type(d, n, type_off, target_ver, type_cache, in_progress, 0);
+                        v.type = parse_rdef_type(d, n, type_off, target_ver, type_cache, in_progress);
                         if (!v.type) return false;
                     }
                     uint32_t def_off = rd32(d + vo + 20);
@@ -1750,7 +1732,8 @@ void parse_lfs0_into_func(const unsigned char *d, size_t n, parsed_func &fn)
     uint32_t pcount = rd32(d + 8);
     uint32_t poff = rd32(d + 12);
     read_cstr(d, n, name_off, fn.name);
-    if (pcount > 256 || poff > n || (size_t)pcount * 48 > n - poff) return;
+    size_t pbytes = 0;
+    if (!tt::checked_mul((size_t)pcount, (size_t)48u, &pbytes) || poff > n || pbytes > n - poff) return;
     fn.has_return = (flags & 1u) != 0;
     for (uint32_t i = 0; i < pcount; i++) {
         size_t o = poff + (size_t)i * 48;
@@ -1870,26 +1853,47 @@ struct InvalidFuncRefl final : ID3D11FunctionReflection_ {
 };
 InvalidFuncRefl g_invalid_func;
 
+struct LibReflType;
+struct LibTypeCache {
+    struct Key {
+        const parsed_type *t;
+        UINT off;
+        bool operator==(const Key &o) const { return t == o.t && off == o.off; }
+    };
+    struct Hash {
+        size_t operator()(const Key &k) const { return std::hash<const void *>()(k.t) ^ (std::hash<UINT>()(k.off) * 2654435761u); }
+    };
+    std::vector<std::unique_ptr<LibReflType>> pool;
+    std::unordered_map<Key, LibReflType *, Hash> memo;
+};
+
 struct LibReflType final : ID3D11ShaderReflectionType_ {
     std::shared_ptr<parsed_type> data;
-    std::vector<std::unique_ptr<LibReflType>> member_objs;
+    std::vector<LibReflType *> member_objs;
     UINT offset_override = 0;
 
-    bool init(std::shared_ptr<parsed_type> d, UINT offset, int depth, size_t &budget)
+    static LibReflType *build(const std::shared_ptr<parsed_type> &d, UINT offset, LibTypeCache &cache)
     {
-        if (depth > 32 || budget == 0) return false;
-        budget--;
-        data = std::move(d);
-        offset_override = offset;
-        if (data) {
-            member_objs.reserve(data->members.size());
-            for (const auto &m : data->members) {
-                auto obj = tt::try_make_unique<LibReflType>();
-                if (!obj || !obj->init(m.type, m.offset, depth + 1, budget)) return false;
-                member_objs.push_back(std::move(obj));
+        if (tt_stack_ends(32768)) return nullptr;
+        LibTypeCache::Key k{ d.get(), offset };
+        auto it = cache.memo.find(k);
+        if (it != cache.memo.end()) return it->second;
+        auto obj = tt::try_make_unique<LibReflType>();
+        if (!obj) return nullptr;
+        LibReflType *raw = obj.get();
+        raw->data = d;
+        raw->offset_override = offset;
+        cache.pool.push_back(std::move(obj));
+        cache.memo.emplace(k, raw);
+        if (d) {
+            raw->member_objs.reserve(d->members.size());
+            for (const auto &m : d->members) {
+                LibReflType *mo = build(m.type, m.offset, cache);
+                if (!mo) return nullptr;
+                raw->member_objs.push_back(mo);
             }
         }
-        return true;
+        return raw;
     }
     HRESULT WINAPI GetDesc(D3D11_SHADER_TYPE_DESC_ *desc) override
     {
@@ -1900,13 +1904,13 @@ struct LibReflType final : ID3D11ShaderReflectionType_ {
         return S_OK;
     }
     ID3D11ShaderReflectionType_ *WINAPI GetMemberTypeByIndex(UINT i) override
-    { return i < member_objs.size() ? member_objs[i].get() : (ID3D11ShaderReflectionType_ *)&g_invalid_type; }
+    { return i < member_objs.size() ? member_objs[i] : (ID3D11ShaderReflectionType_ *)&g_invalid_type; }
     ID3D11ShaderReflectionType_ *WINAPI GetMemberTypeByName(const char *n) override
     {
         std::string nc;
-        if (!n || !data || !tt_read_guest_astr(n, nc, 4096)) return &g_invalid_type;
+        if (!n || !data || !read_guest_str_unbounded(n, nc)) return &g_invalid_type;
         for (size_t i = 0; i < data->members.size(); i++)
-            if (data->members[i].name == nc) return member_objs[i].get();
+            if (data->members[i].name == nc) return member_objs[i];
         return &g_invalid_type;
     }
     const char *WINAPI GetMemberTypeName(UINT i) override
@@ -1924,7 +1928,7 @@ struct LibReflCB;
 struct LibReflVar final : ID3D11ShaderReflectionVariable_ {
     const parsed_var *v = nullptr;
     ID3D11ShaderReflectionConstantBuffer_ *cb = nullptr;
-    std::unique_ptr<LibReflType> type_obj;
+    LibReflType *type_obj = nullptr;
     HRESULT WINAPI GetDesc(D3D11_SHADER_VARIABLE_DESC_ *desc) override
     {
         if (!desc || !v || !tt_mem_writable(desc, sizeof(*desc))) return E_INVALIDARG;
@@ -1939,7 +1943,7 @@ struct LibReflVar final : ID3D11ShaderReflectionVariable_ {
         desc->SamplerSize = v->samp_size;
         return S_OK;
     }
-    ID3D11ShaderReflectionType_ *WINAPI GetType() override { return type_obj ? (ID3D11ShaderReflectionType_ *)type_obj.get() : &g_invalid_type; }
+    ID3D11ShaderReflectionType_ *WINAPI GetType() override { return type_obj ? (ID3D11ShaderReflectionType_ *)type_obj : &g_invalid_type; }
     ID3D11ShaderReflectionConstantBuffer_ *WINAPI GetBuffer() override { return cb ? cb : &g_invalid_cb; }
     UINT WINAPI GetInterfaceSlot(UINT) override { return 0xffffffffu; }
 };
@@ -1947,7 +1951,7 @@ struct LibReflVar final : ID3D11ShaderReflectionVariable_ {
 struct LibReflCB final : ID3D11ShaderReflectionConstantBuffer_ {
     const parsed_cb *cb = nullptr;
     std::vector<std::unique_ptr<LibReflVar>> vars;
-    bool init(const parsed_cb *c, size_t &type_budget)
+    bool init(const parsed_cb *c, LibTypeCache &cache)
     {
         cb = c;
         vars.reserve(c->vars.size());
@@ -1957,8 +1961,8 @@ struct LibReflCB final : ID3D11ShaderReflectionConstantBuffer_ {
             vo->v = &pv;
             vo->cb = this;
             if (pv.type) {
-                vo->type_obj = tt::try_make_unique<LibReflType>();
-                if (!vo->type_obj || !vo->type_obj->init(pv.type, 0, 0, type_budget)) return false;
+                vo->type_obj = LibReflType::build(pv.type, 0, cache);
+                if (!vo->type_obj) return false;
             }
             vars.push_back(std::move(vo));
         }
@@ -1979,7 +1983,7 @@ struct LibReflCB final : ID3D11ShaderReflectionConstantBuffer_ {
     ID3D11ShaderReflectionVariable_ *WINAPI GetVariableByName(const char *n) override
     {
         std::string nc;
-        if (!n || !tt_read_guest_astr(n, nc, 4096)) return &g_invalid_var;
+        if (!n || !read_guest_str_unbounded(n, nc)) return &g_invalid_var;
         for (auto &vo : vars) if (vo->v->name == nc) return vo.get();
         return &g_invalid_var;
     }
@@ -1999,21 +2003,24 @@ struct LibParamRefl final : ID3D11FunctionParameterReflection_ {
 
 struct LibFuncRefl final : ID3D11FunctionReflection_ {
     parsed_func fn;
+    std::vector<std::unique_ptr<LibReflType>> type_pool;
     std::vector<std::unique_ptr<LibReflCB>> cbs;
     std::vector<std::unique_ptr<LibParamRefl>> params;
     std::unique_ptr<LibParamRefl> ret_param;
 
-    bool init(parsed_func &&f, size_t &type_budget)
+    bool init(parsed_func &&f)
     {
         fn = std::move(f);
         fn.desc.Creator = fn.rdef.creator.empty() ? nullptr : fn.rdef.creator.c_str();
         fn.desc.Name = fn.name.empty() ? nullptr : fn.name.c_str();
+        LibTypeCache cache;
         cbs.reserve(fn.rdef.cbs.size());
         for (const auto &c : fn.rdef.cbs) {
             auto obj = tt::try_make_unique<LibReflCB>();
-            if (!obj || !obj->init(&c, type_budget)) return false;
+            if (!obj || !obj->init(&c, cache)) return false;
             cbs.push_back(std::move(obj));
         }
+        type_pool = std::move(cache.pool);
         params.reserve(fn.params.size());
         for (const auto &p : fn.params) {
             auto obj = tt::try_make_unique<LibParamRefl>();
@@ -2039,7 +2046,7 @@ struct LibFuncRefl final : ID3D11FunctionReflection_ {
     ID3D11ShaderReflectionConstantBuffer_ *WINAPI GetConstantBufferByName(const char *n) override
     {
         std::string nc;
-        if (!n || !tt_read_guest_astr(n, nc, 4096)) return &g_invalid_cb;
+        if (!n || !read_guest_str_unbounded(n, nc)) return &g_invalid_cb;
         for (auto &c : cbs) if (c->cb->name == nc) return c.get();
         return &g_invalid_cb;
     }
@@ -2060,7 +2067,7 @@ struct LibFuncRefl final : ID3D11FunctionReflection_ {
     ID3D11ShaderReflectionVariable_ *WINAPI GetVariableByName(const char *n) override
     {
         std::string nc;
-        if (!n || !tt_read_guest_astr(n, nc, 4096)) return &g_invalid_var;
+        if (!n || !read_guest_str_unbounded(n, nc)) return &g_invalid_var;
         for (auto &c : cbs)
             for (auto &v : c->vars) if (v->v->name == nc) return v.get();
         return &g_invalid_var;
@@ -2068,7 +2075,7 @@ struct LibFuncRefl final : ID3D11FunctionReflection_ {
     HRESULT WINAPI GetResourceBindingDescByName(const char *n, D3D11_SHADER_INPUT_BIND_DESC_ *desc) override
     {
         std::string nc;
-        if (!n || !desc || !tt_mem_writable(desc, sizeof(*desc)) || !tt_read_guest_astr(n, nc, 4096)) return E_INVALIDARG;
+        if (!n || !desc || !tt_mem_writable(desc, sizeof(*desc)) || !read_guest_str_unbounded(n, nc)) return E_INVALIDARG;
         for (UINT i = 0; i < (UINT)fn.rdef.bindings.size(); i++)
             if (fn.rdef.bindings[i].name == nc) return GetResourceBindingDesc(i, desc);
         return E_INVALIDARG;
@@ -2208,7 +2215,7 @@ struct ModuleInstance final : tt::LiveCom<ModuleInstance, ID3D11ModuleInstance_>
     HRESULT WINAPI BindConstantBufferByName(const char *name, UINT dst_slot, UINT dst_offset) override
     {
         std::string ncopy;
-        if (!name || !tt_read_guest_astr(name, ncopy, 4096)) return E_INVALIDARG;
+        if (!name || !read_guest_str_unbounded(name, ncopy)) return E_INVALIDARG;
         if (dst_slot >= 14 || dst_offset >= 65536u || (dst_offset & 15u) != 0) return E_FAIL;
         UINT src = 0;
         if (!find_slot_by_name(ncopy.c_str(), 0, src)) return S_FALSE;
@@ -2238,7 +2245,7 @@ struct ModuleInstance final : tt::LiveCom<ModuleInstance, ID3D11ModuleInstance_>
                                const char *name, UINT dst_slot, UINT count)
     {
         std::string ncopy;
-        if (!name || !tt_read_guest_astr(name, ncopy, 4096)) return E_INVALIDARG;
+        if (!name || !read_guest_str_unbounded(name, ncopy)) return E_INVALIDARG;
         if (count == 0 || dst_slot >= max_dst_slots || count > max_dst_slots - dst_slot) return E_FAIL;
         UINT src = 0;
         if (!find_slot_by_name(ncopy.c_str(), kind, src)) return S_FALSE;
@@ -2278,7 +2285,7 @@ struct Module final : tt::LiveCom<Module, ID3D11Module_> {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
         *out = nullptr;
         std::string ns_copy;
-        if (ns && !tt_read_guest_astr(ns, ns_copy, 4096)) return E_INVALIDARG;
+        if (ns && !read_guest_str_unbounded(ns, ns_copy)) return E_INVALIDARG;
         auto *inst = new (std::nothrow) ModuleInstance();
         if (!inst) return E_OUTOFMEMORY;
         inst->mod = data;
@@ -2625,8 +2632,8 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
         }
         std::string entry_copy, target_copy;
         if (!entry_inst || !shader ||
-            !entry_name || !tt_read_guest_astr(entry_name, entry_copy, 4096) || entry_copy.empty() ||
-            !target_name || !tt_read_guest_astr(target_name, target_copy, 256) || target_copy.empty())
+            !entry_name || !read_guest_str_unbounded(entry_name, entry_copy) || entry_copy.empty() ||
+            !target_name || !read_guest_str_unbounded(target_name, target_copy) || target_copy.empty())
             return E_INVALIDARG;
         entry_name = entry_copy.c_str();
         target_name = target_copy.c_str();
@@ -2913,21 +2920,27 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         if (!out_node || !tt_mem_writable(out_node, sizeof(*out_node))) return fail(E_INVALIDARG, "error: output node pointer is NULL\n");
         *out_node = nullptr;
         if (count > 0 && !descs) return fail(E_INVALIDARG, "error: parameter descriptor array is NULL\n");
-        if (count > 128) return fail(E_INVALIDARG, "error: too many signature parameters\n");
+        size_t dbytes = 0;
+        if (count > 0 && !tt::checked_mul((size_t)count, sizeof(D3D11_PARAMETER_DESC_), &dbytes))
+            return fail(E_OUTOFMEMORY, "error: out of memory\n");
+        if (count > 0 && !tt_mem_readable(descs, dbytes))
+            return fail(E_INVALIDARG, "error: unreadable parameter descriptor array\n");
 
-        D3D11_PARAMETER_DESC_ local_descs[128];
-        if (count > 0 && !tt_peek_copy(local_descs, descs, (size_t)count * sizeof(D3D11_PARAMETER_DESC_)))
+        tt::guest_array<D3D11_PARAMETER_DESC_, 16> local_descs(count);
+        if (count > 0 && !local_descs.p)
+            return fail(E_OUTOFMEMORY, "error: out of memory\n");
+        if (count > 0 && !local_descs.read(descs, count))
             return fail(E_INVALIDARG, "error: unreadable parameter descriptor array\n");
 
         std::vector<FlgParam> params;
         params.reserve(count);
         for (UINT i = 0; i < count; i++) {
-            const D3D11_PARAMETER_DESC_ &d = local_descs[i];
+            const D3D11_PARAMETER_DESC_ &d = local_descs.p[i];
             FlgParam fp{};
             std::string name_s, sem_s;
-            if (d.Name && !tt_read_guest_astr(d.Name, name_s, 4096))
+            if (d.Name && !read_guest_str_unbounded(d.Name, name_s))
                 return fail(E_INVALIDARG, "error: unreadable parameter name\n");
-            if (d.SemanticName && !tt_read_guest_astr(d.SemanticName, sem_s, 4096))
+            if (d.SemanticName && !read_guest_str_unbounded(d.SemanticName, sem_s))
                 return fail(E_INVALIDARG, "error: unreadable parameter semantic name\n");
             if (!name_s.empty()) fp.name = std::move(name_s);
             else { char nb[32]; snprintf(nb, sizeof nb, "%s%u", kind == FlgNodeKind::Input ? "in_" : "out_", i); fp.name = nb; }
@@ -2977,9 +2990,9 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         if (!out_node || !tt_mem_writable(out_node, sizeof(*out_node))) return fail(E_INVALIDARG, "error: output call node pointer is NULL\n");
         *out_node = nullptr;
         size_t fn_len = 0, ns_len = 0;
-        if (!mod || !fn_name || !tt_safe_cstrnlen(fn_name, 4096, &fn_len) || !fn_len)
+        if (!mod || !fn_name || !tt_peek_len(fn_name, &fn_len) || !fn_len)
             return fail(E_INVALIDARG, "error: invalid module or function name\n");
-        if (ns && !tt_safe_cstrnlen(ns, 4096, &ns_len))
+        if (ns && !tt_peek_len(ns, &ns_len))
             return fail(E_INVALIDARG, "error: invalid namespace\n");
         tt::CallRefs self_refs;
         AddRef();
@@ -2988,9 +3001,9 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         if (!mod_box) return fail(E_INVALIDARG, "error: invalid module interface\n");
 
         std::string ns_copy, fn_copy;
-        if (!tt_read_guest_astr(fn_name, fn_copy, 4096) || fn_copy.empty())
+        if (!read_guest_str_unbounded(fn_name, fn_copy) || fn_copy.empty())
             return fail(E_INVALIDARG, "error: invalid module or function name\n");
-        if (ns && !tt_read_guest_astr(ns, ns_copy, 4096))
+        if (ns && !read_guest_str_unbounded(ns, ns_copy))
             return fail(E_INVALIDARG, "error: invalid namespace\n");
 
         auto nd = tt::try_make_shared<FlgNodeData>();
@@ -3069,9 +3082,9 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
     {
         if (!src || !dst) return fail(E_INVALIDARG, "error: NULL linking node\n");
         std::string src_sw_s, dst_sw_s;
-        if (src_sw && !tt_read_guest_astr(src_sw, src_sw_s, 256))
+        if (src_sw && !read_guest_str_unbounded(src_sw, src_sw_s))
             return fail(E_INVALIDARG, "error: unreadable source swizzle\n");
-        if (dst_sw && !tt_read_guest_astr(dst_sw, dst_sw_s, 256))
+        if (dst_sw && !read_guest_str_unbounded(dst_sw, dst_sw_s))
             return fail(E_INVALIDARG, "error: unreadable destination swizzle\n");
         auto sn = LinkingNode::acquire(src);
         auto dn = LinkingNode::acquire(dst);
@@ -3342,7 +3355,7 @@ static WINAPI HRESULT tt_D3DAssemble(const void *data, SIZE_T data_size, const c
         return D3DXERR_INVALIDDATA_;
 
     std::string fname;
-    if (filename && !tt_read_guest_astr(filename, fname, 32768))
+    if (filename && !read_guest_str_unbounded(filename, fname))
         return D3DXERR_INVALIDDATA_;
     const char *fn_ptr = filename ? fname.c_str() : nullptr;
 
@@ -3451,16 +3464,15 @@ static WINAPI HRESULT tt_D3DReflectLibrary(const void *data, SIZE_T size, const 
     lr->creator = std::move(creator);
     lr->flags = flags;
     lr->funcs.reserve(funcs.size());
-    size_t type_budget = 65536u;
     for (auto &f : funcs) {
         auto fo = tt::try_make_unique<LibFuncRefl>();
         if (!fo) {
             lr->Release();
             return E_OUTOFMEMORY;
         }
-        if (!fo->init(std::move(f), type_budget)) {
+        if (!fo->init(std::move(f))) {
             lr->Release();
-            return E_FAIL;
+            return E_OUTOFMEMORY;
         }
         lr->funcs.push_back(std::move(fo));
     }

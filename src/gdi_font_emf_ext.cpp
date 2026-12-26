@@ -25,6 +25,8 @@
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/code_ptr.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "nls.h"
 #include "gdi_internal.h"
@@ -38,6 +40,8 @@
 #include <string.h>
 #include <wctype.h>
 #include <algorithm>
+#include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -239,8 +243,8 @@ DWORD probe_err(NTSTATUS st)
     return (st == ST_ACCESS_VIOLATION_ || st == ST_GUARD_PAGE_) ? ERR_NOACCESS_ : ERROR_INVALID_PARAMETER;
 }
 
-/* ---- Safe guest string snapshot helpers ---- */
-bool read_guest_cstr(LPCSTR s, size_t max_chars, std::string &out, bool allow_null = false)
+/* ---- Safe guest string snapshot helpers (unbounded, fallible) ---- */
+bool read_guest_cstr(LPCSTR s, std::string &out, bool allow_null = false)
 {
     out.clear();
     if (!s) {
@@ -249,15 +253,34 @@ bool read_guest_cstr(LPCSTR s, size_t max_chars, std::string &out, bool allow_nu
         return false;
     }
     size_t len = 0;
-    if (!tt_safe_cstrnlen(s, max_chars, &len)) {
+    if (!tt_peek_len(s, &len)) {
         tt_set_last_error(ERR_NOACCESS_);
         return false;
     }
-    out.assign(s, len);
+    if (!len) return true;
+    size_t need = 0;
+    if (!tt::checked_add(len, (size_t)1u, &need)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    if (len > out.capacity()) {
+        void *probe = malloc(need);
+        if (!probe) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return false;
+        }
+        free(probe);
+    }
+    out.resize(len);
+    if (!tt_peek_copy(&out[0], s, len)) {
+        out.clear();
+        tt_set_last_error(ERR_NOACCESS_);
+        return false;
+    }
     return true;
 }
 
-bool read_guest_wstr(LPCWSTR s, size_t max_chars, std::u16string &out, bool allow_null = false)
+bool read_guest_wstr(LPCWSTR s, std::u16string &out, bool allow_null = false)
 {
     out.clear();
     if (!s) {
@@ -266,11 +289,30 @@ bool read_guest_wstr(LPCWSTR s, size_t max_chars, std::u16string &out, bool allo
         return false;
     }
     size_t len = 0;
-    if (!tt_safe_cwcsnlen(s, max_chars, &len)) {
+    if (!tt_peek_len(s, &len)) {
         tt_set_last_error(ERR_NOACCESS_);
         return false;
     }
-    out.assign((const char16_t *)s, len);
+    if (!len) return true;
+    size_t bytes = 0, need = 0;
+    if (!tt::checked_mul(len, sizeof(char16_t), &bytes) || !tt::checked_add(bytes, sizeof(char16_t), &need)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    if (len > out.capacity()) {
+        void *probe = malloc(need);
+        if (!probe) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return false;
+        }
+        free(probe);
+    }
+    out.resize(len);
+    if (!tt_peek_copy(&out[0], s, bytes)) {
+        out.clear();
+        tt_set_last_error(ERR_NOACCESS_);
+        return false;
+    }
     return true;
 }
 
@@ -353,7 +395,7 @@ struct form_page_state {
 };
 
 struct gls_record_item {
-    std::vector<uint8_t> data;
+    tt::TryBuf data;
     bool has_rect = false;
     RECT rc = {};
 };
@@ -537,7 +579,7 @@ bool probe_and_snapshot_devmode(const void *pdm, bool wide, std::vector<uint8_t>
     WORD dmSize = 0, dmExtra = 0;
     memcpy(&dmSize, hdr + sz_off, 2);
     memcpy(&dmExtra, hdr + sz_off + 2, 2);
-    if (dmSize < hdr_min || dmSize > 4096u) {
+    if (dmSize < hdr_min) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
@@ -634,12 +676,13 @@ UINT get_string_bitmap_impl(HDC hdc, const std::u16string &text, UINT cjSize, BY
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     }
-    int w = std::clamp<int>((int)sz.cx, 1, 2048);
-    int h = std::clamp<int>((int)sz.cy, 1, 512);
+    int w = std::max<int>((int)sz.cx, 1);
+    int h = std::max<int>((int)sz.cy, 1);
     size_t row_bytes = ((size_t)w + 7u) / 8u;
-    size_t bits_bytes = row_bytes * (size_t)h;
-    size_t need = sizeof(STRINGBITMAP_HDR_) + bits_bytes;
-    if (need > UINT_MAX) {
+    size_t bits_bytes = 0, need = 0;
+    if (!tt::checked_mul(row_bytes, (size_t)h, &bits_bytes) ||
+        !tt::checked_add(sizeof(STRINGBITMAP_HDR_), bits_bytes, &need) ||
+        need > UINT_MAX) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
@@ -656,9 +699,13 @@ UINT get_string_bitmap_impl(HDC hdc, const std::u16string &text, UINT cjSize, BY
         return 0;
     }
 
-    std::vector<uint8_t> out(need, 0);
+    std::unique_ptr<uint8_t[]> out(new (std::nothrow) uint8_t[need]());
+    if (!out) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
     STRINGBITMAP_HDR_ hdr = { (UINT)w, (UINT)h };
-    memcpy(out.data(), &hdr, sizeof hdr);
+    memcpy(out.get(), &hdr, sizeof hdr);
 
     /* Render string into a temporary 32-bpp DIB section to populate real 1-bpp pixels. */
     auto pCcd  = cached_fn<ccd_t>(&s_ccd, "gdi32", "CreateCompatibleDC");
@@ -688,19 +735,22 @@ UINT get_string_bitmap_impl(HDC hdc, const std::u16string &text, UINT cjSize, BY
             bi.biBitCount = 32;
             bi.biCompression = 0; /* BI_RGB */
             void *bits = nullptr;
-            HANDLE hbm = pCdib(mdc, &bi, 0, &bits, nullptr, 0);
+            size_t dib_px = 0, dib_bytes = 0;
+            HANDLE hbm = (tt::checked_mul((size_t)w, (size_t)h, &dib_px) && tt::checked_mul(dib_px, (size_t)4u, &dib_bytes))
+                             ? pCdib(mdc, &bi, 0, &bits, nullptr, 0)
+                             : nullptr;
             if (hbm) {
                 if (bits) {
                     HGDIOBJ old_bm = pSo(mdc, hbm);
                     HGDIOBJ old_f = cur_font ? pSo(mdc, cur_font) : nullptr;
-                    memset(bits, 0, (size_t)w * (size_t)h * 4u);
+                    memset(bits, 0, dib_bytes);
                     pSbm(mdc, 2 /* OPAQUE */);
                     pSbc(mdc, 0x00000000u);
                     pStc(mdc, 0x00FFFFFFu);
                     RECT rc = { 0, 0, w, h };
                     pEto(mdc, 0, 0, 2 /* ETO_OPAQUE */, &rc, (LPCWSTR)text.c_str(), (UINT)text.size(), nullptr);
                     const uint32_t *px = (const uint32_t *)bits;
-                    uint8_t *dst = out.data() + sizeof(STRINGBITMAP_HDR_);
+                    uint8_t *dst = out.get() + sizeof(STRINGBITMAP_HDR_);
                     for (int y = 0; y < h; y++) {
                         const uint32_t *row = px + (size_t)y * (size_t)w;
                         uint8_t *drow = dst + (size_t)y * row_bytes;
@@ -718,7 +768,7 @@ UINT get_string_bitmap_impl(HDC hdc, const std::u16string &text, UINT cjSize, BY
         }
     }
 
-    memcpy(lpSB, out.data(), need);
+    memcpy(lpSB, out.get(), need);
     return (UINT)need;
 }
 
@@ -748,7 +798,7 @@ bool validate_emr_snapshot(const void *pht, const void *pmr, DWORD *type_out, DW
     DWORD nSize = hdr.nSize;
     /* EMR_MIN = 1 (EMR_HEADER), EMR_MAX = 122 (EMR_RESERVED_122) */
     if (iType < 1u || iType > 122u) return false;
-    if (nSize < 8u || (nSize & 3u) != 0u || nSize > (64u << 20)) return false;
+    if (nSize < 8u || (nSize & 3u) != 0u) return false;
     if (!tt_probe_read_range(pmr, nSize, &st)) {
         tt_set_last_error(probe_err(st));
         return false;
@@ -937,7 +987,7 @@ HGDIOBJ create_empty_emf_page()
 static WINAPI ULONG tt_AddFontResourceTracking(LPCSTR lpString, int unknown)
 {
     std::string a;
-    if (!read_guest_cstr(lpString, 32768, a) || a.empty()) {
+    if (!read_guest_cstr(lpString, a) || a.empty()) {
         if (lpString && a.empty()) tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
@@ -970,7 +1020,7 @@ static WINAPI BOOL tt_RemoveFontResourceTracking(LPCSTR lpString, int unknown)
 {
     (void)unknown;
     std::string a;
-    if (!read_guest_cstr(lpString, 32768, a) || a.empty()) {
+    if (!read_guest_cstr(lpString, a) || a.empty()) {
         if (lpString && a.empty()) tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1012,8 +1062,8 @@ static WINAPI BOOL tt_AnyLinkedFonts(void)
 static WINAPI BOOL tt_EudcLoadLinkW(LPCWSTR lpBaseFaceName, LPCWSTR lpEudcFontPath, int iPriority, int iFontLinkType)
 {
     std::u16string base_face, eudc_path;
-    if (!read_guest_wstr(lpBaseFaceName, 256, base_face, true)) return FALSE;
-    if (!read_guest_wstr(lpEudcFontPath, 32768, eudc_path, false)) return FALSE;
+    if (!read_guest_wstr(lpBaseFaceName, base_face, true)) return FALSE;
+    if (!read_guest_wstr(lpEudcFontPath, eudc_path, false)) return FALSE;
     if (eudc_path.empty() || iPriority < 0 || iFontLinkType < 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1085,8 +1135,8 @@ static WINAPI BOOL tt_EudcLoadLinkW(LPCWSTR lpBaseFaceName, LPCWSTR lpEudcFontPa
 static WINAPI BOOL tt_EudcUnloadLinkW(LPCWSTR lpBaseFaceName, LPCWSTR lpEudcFontPath)
 {
     std::u16string base_face, eudc_path;
-    if (!read_guest_wstr(lpBaseFaceName, 256, base_face, true)) return FALSE;
-    if (!read_guest_wstr(lpEudcFontPath, 32768, eudc_path, false)) return FALSE;
+    if (!read_guest_wstr(lpBaseFaceName, base_face, true)) return FALSE;
+    if (!read_guest_wstr(lpEudcFontPath, eudc_path, false)) return FALSE;
     if (eudc_path.empty()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1130,7 +1180,7 @@ static WINAPI BOOL tt_EudcUnloadLinkW(LPCWSTR lpBaseFaceName, LPCWSTR lpEudcFont
 static WINAPI int tt_GdiAddFontResourceW(LPCWSTR pwszFilename, DWORD fl, void *pdv)
 {
     std::u16string w;
-    if (!read_guest_wstr(pwszFilename, 32768, w, false)) return 0;
+    if (!read_guest_wstr(pwszFilename, w, false)) return 0;
     if (w.empty()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
@@ -1193,48 +1243,54 @@ static WINAPI BOOL tt_GdiConsoleTextOut(HDC hdc, const void *lpto, UINT nStrings
         return FALSE;
     }
     if (nStrings == 0) return TRUE;
-    if (!lpto || nStrings > 65536u || (size_t)nStrings > SIZE_MAX / sizeof(POLYTEXTW_GDI_)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    size_t arr_bytes = 0;
+    if (!lpto || !tt::checked_mul((size_t)nStrings, sizeof(POLYTEXTW_GDI_), &arr_bytes)) {
+        tt_set_last_error(!lpto ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-    size_t arr_bytes = (size_t)nStrings * sizeof(POLYTEXTW_GDI_);
     if (!tt_probe_read_range(lpto, arr_bytes, &st)) {
         tt_set_last_error(probe_err(st));
         return FALSE;
     }
-    /* Snapshot entire POLYTEXTW array once (zero TOCTOU). */
-    std::vector<POLYTEXTW_GDI_> items(nStrings);
-    memcpy(items.data(), lpto, arr_bytes);
+    /* Snapshot entire POLYTEXTW array once (zero TOCTOU, fallible). */
+    std::unique_ptr<POLYTEXTW_GDI_[]> items(new (std::nothrow) POLYTEXTW_GDI_[nStrings]);
+    if (!items) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    if (!tt_peek_copy(items.get(), lpto, arr_bytes)) {
+        tt_set_last_error(ERR_NOACCESS_);
+        return FALSE;
+    }
 
     struct snap_item {
         int x, y;
         UINT flags;
         RECT rcl;
-        std::vector<WCHAR> chars;
-        std::vector<int> dx;
+        UINT n;
+        std::unique_ptr<WCHAR[]> chars;
+        std::unique_ptr<int[]> dx;
     };
-    std::vector<snap_item> snaps;
-    snaps.reserve(nStrings);
-    constexpr size_t MAX_CONSOLE_SNAP_BYTES = 16u << 20; /* 16 MiB total across all items */
-    size_t total_snap_bytes = 0;
+    std::unique_ptr<snap_item[]> snaps(new (std::nothrow) snap_item[nStrings]);
+    if (!snaps) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     for (UINT i = 0; i < nStrings; i++) {
         const auto &pt = items[i];
-        if (pt.n > 0x100000u) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return FALSE;
-        }
-        snap_item si;
+        snap_item &si = snaps[i];
         si.x = pt.x;
         si.y = pt.y;
         si.flags = pt.uiFlags;
         si.rcl = pt.rcl;
+        si.n = pt.n;
         if (pt.n > 0) {
             if (!pt.lpstr) {
                 tt_set_last_error(ERROR_INVALID_PARAMETER);
                 return FALSE;
             }
-            size_t str_bytes = (size_t)pt.n * sizeof(WCHAR);
-            if (str_bytes > MAX_CONSOLE_SNAP_BYTES - total_snap_bytes) {
+            size_t str_bytes = 0;
+            if (!tt::checked_mul((size_t)pt.n, sizeof(WCHAR), &str_bytes)) {
                 tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                 return FALSE;
             }
@@ -1242,17 +1298,20 @@ static WINAPI BOOL tt_GdiConsoleTextOut(HDC hdc, const void *lpto, UINT nStrings
                 tt_set_last_error(probe_err(st));
                 return FALSE;
             }
-            total_snap_bytes += str_bytes;
-            si.chars.resize(pt.n);
-            memcpy(si.chars.data(), pt.lpstr, str_bytes);
+            si.chars.reset(new (std::nothrow) WCHAR[pt.n]);
+            if (!si.chars) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            if (!tt_peek_copy(si.chars.get(), pt.lpstr, str_bytes)) {
+                tt_set_last_error(ERR_NOACCESS_);
+                return FALSE;
+            }
             if (pt.pdx) {
-                size_t dx_cnt = (size_t)pt.n * ((pt.uiFlags & 0x2000u /* ETO_PDY */) ? 2u : 1u);
-                if (dx_cnt > SIZE_MAX / sizeof(int)) {
-                    tt_set_last_error(ERROR_INVALID_PARAMETER);
-                    return FALSE;
-                }
-                size_t dx_bytes = dx_cnt * sizeof(int);
-                if (dx_bytes > MAX_CONSOLE_SNAP_BYTES - total_snap_bytes) {
+                size_t dx_cnt = 0, dx_bytes = 0;
+                size_t mult = (pt.uiFlags & 0x2000u /* ETO_PDY */) ? 2u : 1u;
+                if (!tt::checked_mul((size_t)pt.n, mult, &dx_cnt) ||
+                    !tt::checked_mul(dx_cnt, sizeof(int), &dx_bytes)) {
                     tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                     return FALSE;
                 }
@@ -1260,24 +1319,30 @@ static WINAPI BOOL tt_GdiConsoleTextOut(HDC hdc, const void *lpto, UINT nStrings
                     tt_set_last_error(probe_err(st));
                     return FALSE;
                 }
-                total_snap_bytes += dx_bytes;
-                si.dx.resize(dx_cnt);
-                memcpy(si.dx.data(), pt.pdx, dx_bytes);
+                si.dx.reset(new (std::nothrow) int[dx_cnt]);
+                if (!si.dx) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                if (!tt_peek_copy(si.dx.get(), pt.pdx, dx_bytes)) {
+                    tt_set_last_error(ERR_NOACCESS_);
+                    return FALSE;
+                }
             }
         }
-        snaps.push_back(std::move(si));
     }
 
     typedef BOOL (WINAPI *eto_t)(HDC, int, int, UINT, const RECT *, LPCWSTR, UINT, const int *);
     static void *s_eto;
     auto pEto = cached_fn<eto_t>(&s_eto, "gdi32", "ExtTextOutW");
     if (!pEto) return FALSE;
-    for (const auto &si : snaps) {
+    for (UINT i = 0; i < nStrings; i++) {
+        const auto &si = snaps[i];
         const RECT *rc_use = (si.flags & 0x6u /* ETO_OPAQUE | ETO_CLIPPED */) ? &si.rcl : nullptr;
         if (!pEto(hdc, si.x, si.y, si.flags, rc_use,
-                  si.chars.empty() ? (LPCWSTR)u"" : si.chars.data(),
-                  (UINT)si.chars.size(),
-                  si.dx.empty() ? nullptr : si.dx.data())) {
+                  si.n ? si.chars.get() : (LPCWSTR)u"",
+                  si.n,
+                  si.dx.get())) {
             return FALSE;
         }
     }
@@ -1289,7 +1354,7 @@ static WINAPI int tt_GdiGetVariationStoreDelta(const void *pVarStore, DWORD cbVa
                                                DWORD outerIndex, DWORD innerIndex,
                                                const int16_t *pNormCoords, DWORD cCoords)
 {
-    if (!pVarStore || cbVarStore < 8u || cbVarStore > (16u << 20)) {
+    if (!pVarStore || cbVarStore < 8u) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
@@ -1298,55 +1363,71 @@ static WINAPI int tt_GdiGetVariationStoreDelta(const void *pVarStore, DWORD cbVa
         tt_set_last_error(probe_err(st));
         return 0;
     }
-    std::vector<int16_t> coords;
+    std::unique_ptr<int16_t[]> coords;
     if (cCoords > 0) {
-        if (!pNormCoords || cCoords > 4096u || (size_t)cCoords > SIZE_MAX / sizeof(int16_t)) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
+        size_t cb_coords = 0;
+        if (!pNormCoords || !tt::checked_mul((size_t)cCoords, sizeof(int16_t), &cb_coords)) {
+            tt_set_last_error(!pNormCoords ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY);
             return 0;
         }
-        size_t cb_coords = (size_t)cCoords * sizeof(int16_t);
         if (!tt_probe_read_range(pNormCoords, cb_coords, &st)) {
             tt_set_last_error(probe_err(st));
             return 0;
         }
-        coords.resize(cCoords);
-        memcpy(coords.data(), pNormCoords, cb_coords);
+        coords.reset(new (std::nothrow) int16_t[cCoords]);
+        if (!coords) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+        if (!tt_peek_copy(coords.get(), pNormCoords, cb_coords)) {
+            tt_set_last_error(ERR_NOACCESS_);
+            return 0;
+        }
     }
-    /* Snapshot entire ItemVariationStore once (zero TOCTOU). */
-    std::vector<uint8_t> store(cbVarStore);
-    memcpy(store.data(), pVarStore, cbVarStore);
+    /* Snapshot entire ItemVariationStore once (zero TOCTOU, fallible). */
+    std::unique_ptr<uint8_t[]> store_buf(new (std::nothrow) uint8_t[cbVarStore]);
+    if (!store_buf) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    if (!tt_peek_copy(store_buf.get(), pVarStore, cbVarStore)) {
+        tt_set_last_error(ERR_NOACCESS_);
+        return 0;
+    }
+    const uint8_t *store_data = store_buf.get();
+    const size_t store_size = cbVarStore;
 
-    uint16_t format = be16(&store[0]);
-    uint32_t region_list_off = be32(&store[2]);
-    uint16_t data_count = be16(&store[6]);
+    uint16_t format = be16(&store_data[0]);
+    uint32_t region_list_off = be32(&store_data[2]);
+    uint16_t data_count = be16(&store_data[6]);
     if (format != 1u || outerIndex >= data_count) {
         tt_set_last_error(ERROR_INVALID_DATA);
         return 0;
     }
     size_t off_pos = 8u + (size_t)outerIndex * 4u;
-    if (off_pos > store.size() || store.size() - off_pos < 4u) {
+    if (off_pos > store_size || store_size - off_pos < 4u) {
         tt_set_last_error(ERROR_INVALID_DATA);
         return 0;
     }
-    uint32_t data_off = be32(store.data() + off_pos);
-    if (data_off == 0 || data_off > store.size() || store.size() - data_off < 6u ||
-        region_list_off > store.size() || store.size() - region_list_off < 4u) {
+    uint32_t data_off = be32(store_data + off_pos);
+    if (data_off == 0 || data_off > store_size || store_size - data_off < 6u ||
+        region_list_off > store_size || store_size - region_list_off < 4u) {
         tt_set_last_error(ERROR_INVALID_DATA);
         return 0;
     }
 
-    uint16_t axis_count = be16(store.data() + region_list_off);
-    uint16_t region_count = be16(store.data() + region_list_off + 2u);
+    uint16_t axis_count = be16(store_data + region_list_off);
+    uint16_t region_count = be16(store_data + region_list_off + 2u);
     size_t reg_stride = (size_t)axis_count * 6u; /* 3 F2DOT14s per axis */
     if (region_count > 0 && reg_stride > 0 &&
-        ((size_t)region_count > (store.size() - (size_t)region_list_off - 4u) / reg_stride)) {
+        ((size_t)region_count > (store_size - (size_t)region_list_off - 4u) / reg_stride)) {
         tt_set_last_error(ERROR_INVALID_DATA);
         return 0;
     }
 
-    uint16_t item_count = be16(store.data() + data_off);
-    uint16_t word_delta_count = be16(store.data() + data_off + 2u);
-    uint16_t region_idx_count = be16(store.data() + data_off + 4u);
+    uint16_t item_count = be16(store_data + data_off);
+    uint16_t word_delta_count = be16(store_data + data_off + 2u);
+    uint16_t region_idx_count = be16(store_data + data_off + 4u);
     bool long_words = (word_delta_count & 0x8000u) != 0;
     uint16_t word_cnt = (uint16_t)(word_delta_count & 0x7FFFu);
     if (innerIndex >= item_count || word_cnt > region_idx_count) {
@@ -1356,7 +1437,7 @@ static WINAPI int tt_GdiGetVariationStoreDelta(const void *pVarStore, DWORD cbVa
 
     size_t ridx_off = (size_t)data_off + 6u;
     size_t ridx_bytes = (size_t)region_idx_count * 2u;
-    if (ridx_bytes > store.size() - ridx_off) {
+    if (ridx_bytes > store_size - ridx_off) {
         tt_set_last_error(ERROR_INVALID_DATA);
         return 0;
     }
@@ -1364,12 +1445,12 @@ static WINAPI int tt_GdiGetVariationStoreDelta(const void *pVarStore, DWORD cbVa
         ? ((size_t)word_cnt * 4u + (size_t)(region_idx_count - word_cnt) * 2u)
         : ((size_t)word_cnt * 2u + (size_t)(region_idx_count - word_cnt));
     size_t delta_base = ridx_off + ridx_bytes;
-    if (row_bytes > 0 && (size_t)innerIndex + 1u > (store.size() - delta_base) / row_bytes) {
+    if (row_bytes > 0 && (size_t)innerIndex + 1u > (store_size - delta_base) / row_bytes) {
         tt_set_last_error(ERROR_INVALID_DATA);
         return 0;
     }
 
-    const uint8_t *row_ptr = store.data() + delta_base + (size_t)innerIndex * row_bytes;
+    const uint8_t *row_ptr = store_data + delta_base + (size_t)innerIndex * row_bytes;
     double total_delta = 0.0;
     size_t cur = 0;
     for (uint16_t i = 0; i < region_idx_count; i++) {
@@ -1381,15 +1462,15 @@ static WINAPI int tt_GdiGetVariationStoreDelta(const void *pVarStore, DWORD cbVa
             if (i < word_cnt) { delta = (int32_t)sbe16(row_ptr + cur); cur += 2; }
             else { delta = (int32_t)(int8_t)row_ptr[cur]; cur += 1; }
         }
-        uint16_t ridx = be16(store.data() + ridx_off + (size_t)i * 2u);
+        uint16_t ridx = be16(store_data + ridx_off + (size_t)i * 2u);
         if (ridx >= region_count) continue;
-        const uint8_t *reg = store.data() + (size_t)region_list_off + 4u + (size_t)ridx * reg_stride;
+        const uint8_t *reg = store_data + (size_t)region_list_off + 4u + (size_t)ridx * reg_stride;
         double scalar = 1.0;
         for (uint16_t a = 0; a < axis_count; a++) {
             int16_t start_c = sbe16(reg + (size_t)a * 6u);
             int16_t peak_c  = sbe16(reg + (size_t)a * 6u + 2u);
             int16_t end_c   = sbe16(reg + (size_t)a * 6u + 4u);
-            int16_t v = (a < coords.size()) ? coords[a] : 0;
+            int16_t v = (a < cCoords) ? coords[a] : 0;
             if (peak_c == 0 || v == peak_c) continue;
             if (start_c > peak_c || peak_c > end_c || (start_c < 0 && end_c > 0)) continue;
             if (v <= start_c || v >= end_c) { scalar = 0.0; break; }
@@ -1459,41 +1540,63 @@ static WINAPI BOOL tt_GetCharABCWidthsFloatI(HDC hdc, UINT giFirst, UINT cgi, co
         return FALSE;
     }
     if (cgi == 0) return TRUE;
-    if (!pabc || cgi > 0x100000u || (size_t)cgi > SIZE_MAX / sizeof(ABCFLOAT_GDI_) ||
-        (!pgi && (uint64_t)giFirst + (uint64_t)cgi > 0x10000u)) {
+    size_t out_bytes = 0, abc_bytes = 0;
+    if (!pabc || (!pgi && (uint64_t)giFirst + (uint64_t)cgi > 0x10000u)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    if (!tt::checked_mul((size_t)cgi, sizeof(ABCFLOAT_GDI_), &out_bytes) ||
+        !tt::checked_mul((size_t)cgi, sizeof(ABC_GDI_), &abc_bytes)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     NTSTATUS st = ST_SUCCESS_;
-    size_t out_bytes = (size_t)cgi * sizeof(ABCFLOAT_GDI_);
     if (!tt_probe_write_range(pabc, out_bytes, &st)) {
         tt_set_last_error(probe_err(st));
         return FALSE;
     }
-    std::vector<WORD> gis;
+    std::unique_ptr<WORD[]> gis;
     if (pgi) {
-        size_t in_bytes = (size_t)cgi * sizeof(WORD);
+        size_t in_bytes = 0;
+        if (!tt::checked_mul((size_t)cgi, sizeof(WORD), &in_bytes)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         if (!tt_probe_read_range(pgi, in_bytes, &st)) {
             tt_set_last_error(probe_err(st));
             return FALSE;
         }
-        gis.resize(cgi);
-        memcpy(gis.data(), pgi, in_bytes);
+        gis.reset(new (std::nothrow) WORD[cgi]);
+        if (!gis) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        if (!tt_peek_copy(gis.get(), pgi, in_bytes)) {
+            tt_set_last_error(ERR_NOACCESS_);
+            return FALSE;
+        }
     }
     typedef BOOL (WINAPI *gcabci_t)(HDC, UINT, UINT, const WORD *, ABC_GDI_ *);
     static void *s_gcabci;
     auto pGcabci = cached_fn<gcabci_t>(&s_gcabci, "gdi32", "GetCharABCWidthsI");
     if (!pGcabci) return FALSE;
-    std::vector<ABC_GDI_> abcs(cgi);
-    if (!pGcabci(hdc, giFirst, cgi, gis.empty() ? nullptr : gis.data(), abcs.data()))
+    std::unique_ptr<ABC_GDI_[]> abcs(new (std::nothrow) ABC_GDI_[cgi]);
+    std::unique_ptr<ABCFLOAT_GDI_[]> flt(new (std::nothrow) ABCFLOAT_GDI_[cgi]);
+    if (!abcs || !flt) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
-    std::vector<ABCFLOAT_GDI_> flt(cgi);
+    }
+    if (!pGcabci(hdc, giFirst, cgi, gis.get(), abcs.get()))
+        return FALSE;
     for (UINT i = 0; i < cgi; i++) {
         flt[i].abcfA = (float)abcs[i].abcA;
         flt[i].abcfB = (float)abcs[i].abcB;
         flt[i].abcfC = (float)abcs[i].abcC;
     }
-    memcpy(pabc, flt.data(), out_bytes);
+    if (!tt_poke_copy(pabc, flt.get(), out_bytes)) {
+        tt_set_last_error(ERR_NOACCESS_);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1614,7 +1717,7 @@ static WINAPI ULONG tt_GetEUDCTimeStampExW(LPCWSTR lpBaseFaceName)
 {
     if (!lpBaseFaceName) return tt_GetEUDCTimeStamp();
     std::u16string face;
-    if (!read_guest_wstr(lpBaseFaceName, 256, face, false)) return 0;
+    if (!read_guest_wstr(lpBaseFaceName, face, false)) return 0;
     if (face.empty()) return tt_GetEUDCTimeStamp();
     std::u16string key = lower_u16(face);
     {
@@ -1646,7 +1749,7 @@ static WINAPI DWORD tt_GetFontAssocStatus(HDC hdc)
 static WINAPI BOOL tt_GetFontResourceInfo(LPCSTR lpszFilename, DWORD *cbBuffer, void *lpBuffer, DWORD dwQueryType)
 {
     std::string name;
-    if (!read_guest_cstr(lpszFilename, 32768, name, false) || name.empty()) {
+    if (!read_guest_cstr(lpszFilename, name, false) || name.empty()) {
         if (lpszFilename && name.empty()) tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1738,10 +1841,6 @@ static WINAPI DWORD tt_GetGlyphOutlineWow(HDC hdc, UINT uChar, UINT fuFormat,
     }
     bool want_buf = ((fuFormat & 7u) != 0u) && pvBuffer && cjBuffer > 0;
     if (want_buf) {
-        if (cjBuffer > (64u << 20)) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return GDI_ERR_;
-        }
         if (!tt_probe_write_range(pvBuffer, cjBuffer, &st)) {
             tt_set_last_error(probe_err(st));
             return GDI_ERR_;
@@ -1752,13 +1851,20 @@ static WINAPI DWORD tt_GetGlyphOutlineWow(HDC hdc, UINT uChar, UINT fuFormat,
     auto pGgoa = cached_fn<ggoa_t>(&s_ggoa, "gdi32", "GetGlyphOutlineA");
     if (!pGgoa) return GDI_ERR_;
     GLYPHMETRICS_GDI_ gm = {};
-    std::vector<uint8_t> tmp(want_buf ? cjBuffer : 0);
+    std::unique_ptr<uint8_t[]> tmp;
+    if (want_buf) {
+        tmp.reset(new (std::nothrow) uint8_t[cjBuffer]);
+        if (!tmp) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return GDI_ERR_;
+        }
+    }
     DWORD r = pGgoa(hdc, uChar, fuFormat, &gm, want_buf ? cjBuffer : 0,
-                    tmp.empty() ? nullptr : tmp.data(), mat_use);
+                    tmp.get(), mat_use);
     if (r == GDI_ERR_) return GDI_ERR_;
     memcpy(lpgm, &gm, sizeof gm);
     if (want_buf && r > 0 && r <= cjBuffer) {
-        memcpy(pvBuffer, tmp.data(), r);
+        memcpy(pvBuffer, tmp.get(), r);
     }
     return r;
 }
@@ -1791,10 +1897,6 @@ static WINAPI DWORD tt_GetProcessSessionFonts(ULONG_PTR dwSessionOrProc, ULONG_P
         return 0;
     }
     if (pBuffer && cbBuffer > 0) {
-        if (cbBuffer > (64u << 20)) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
         if (!tt_probe_write_range(pBuffer, cbBuffer, &st)) {
             tt_set_last_error(probe_err(st));
             return 0;
@@ -1824,7 +1926,7 @@ static WINAPI UINT tt_GetStringBitmapW(HDC hdc, LPCWSTR pwsz, BOOL bDoCall, UINT
 {
     if (!bDoCall) return 0;
     std::u16string w;
-    if (!read_guest_wstr(pwsz, 256, w, false)) return 0;
+    if (!read_guest_wstr(pwsz, w, false)) return 0;
     return get_string_bitmap_impl(hdc, w, cjSize, lpSB);
 }
 
@@ -1833,7 +1935,7 @@ static WINAPI UINT tt_GetStringBitmapA(HDC hdc, LPCSTR psz, BOOL bDoCall, UINT c
 {
     if (!bDoCall) return 0;
     std::string a;
-    if (!read_guest_cstr(psz, 512, a, false)) return 0;
+    if (!read_guest_cstr(psz, a, false)) return 0;
     std::u16string w = acp_to_u16(a);
     return get_string_bitmap_impl(hdc, w, cjSize, lpSB);
 }
@@ -1846,7 +1948,7 @@ static WINAPI BOOL tt_GetTextExtentExPointWPri(HDC hdc, LPCWSTR lpwsz, int cwc, 
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    if (!psize || cwc < 0 || cwc > 0x100000) {
+    if (!psize || cwc < 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1859,24 +1961,45 @@ static WINAPI BOOL tt_GetTextExtentExPointWPri(HDC hdc, LPCWSTR lpwsz, int cwc, 
         tt_set_last_error(probe_err(st));
         return FALSE;
     }
-    std::vector<WCHAR> chars;
+    std::unique_ptr<WCHAR[]> chars;
     if (cwc > 0) {
         if (!lpwsz) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        size_t in_bytes = (size_t)cwc * sizeof(WCHAR);
+        size_t in_bytes = 0;
+        if (!tt::checked_mul((size_t)cwc, sizeof(WCHAR), &in_bytes)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         if (!tt_probe_read_range(lpwsz, in_bytes, &st)) {
             tt_set_last_error(probe_err(st));
             return FALSE;
         }
-        chars.resize((size_t)cwc);
-        memcpy(chars.data(), lpwsz, in_bytes);
+        chars.reset(new (std::nothrow) WCHAR[(size_t)cwc]);
+        if (!chars) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        if (!tt_peek_copy(chars.get(), lpwsz, in_bytes)) {
+            tt_set_last_error(ERR_NOACCESS_);
+            return FALSE;
+        }
     }
+    std::unique_ptr<int[]> dx;
+    size_t dx_bytes = 0;
     if (pdxOut && cwc > 0) {
-        size_t dx_bytes = (size_t)cwc * sizeof(int);
+        if (!tt::checked_mul((size_t)cwc, sizeof(int), &dx_bytes)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         if (!tt_probe_write_range(pdxOut, dx_bytes, &st)) {
             tt_set_last_error(probe_err(st));
+            return FALSE;
+        }
+        dx.reset(new (std::nothrow) int[(size_t)cwc]());
+        if (!dx) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
     }
@@ -1885,15 +2008,17 @@ static WINAPI BOOL tt_GetTextExtentExPointWPri(HDC hdc, LPCWSTR lpwsz, int cwc, 
     auto pGteepw = cached_fn<gteepw_t>(&s_gteepw, "gdi32", "GetTextExtentExPointW");
     if (!pGteepw) return FALSE;
     int fit = 0;
-    std::vector<int> dx((pdxOut && cwc > 0) ? (size_t)cwc : 0, 0);
     SIZE sz = {};
-    if (!pGteepw(hdc, chars.empty() ? (LPCWSTR)u"" : chars.data(), cwc, dxMax,
-                 pcCh ? &fit : nullptr, dx.empty() ? nullptr : dx.data(), &sz)) {
+    if (!pGteepw(hdc, chars ? chars.get() : (LPCWSTR)u"", cwc, dxMax,
+                 pcCh ? &fit : nullptr, dx.get(), &sz)) {
         return FALSE;
     }
     *psize = sz;
     if (pcCh) *pcCh = fit;
-    if (!dx.empty()) memcpy(pdxOut, dx.data(), dx.size() * sizeof(int));
+    if (pdxOut && dx && !tt_poke_copy(pdxOut, dx.get(), dx_bytes)) {
+        tt_set_last_error(ERR_NOACCESS_);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1995,9 +2120,9 @@ static WINAPI int tt_DeviceCapabilitiesExW(LPCWSTR lpDriverName, LPCWSTR lpDevic
                                            WORD iIndex, LPWSTR lpOutput, const void *lpDevMode)
 {
     std::u16string drv, dev, port;
-    if (!read_guest_wstr(lpDriverName, 1024, drv, true)) return -1;
-    if (!read_guest_wstr(lpDeviceName, 1024, dev, false)) return -1;
-    if (!read_guest_wstr(lpPort, 1024, port, true)) return -1;
+    if (!read_guest_wstr(lpDriverName, drv, true)) return -1;
+    if (!read_guest_wstr(lpDeviceName, dev, false)) return -1;
+    if (!read_guest_wstr(lpPort, port, true)) return -1;
     std::vector<uint8_t> dm;
     if (!probe_and_snapshot_devmode(lpDevMode, true, dm)) return -1;
     return device_caps_ex_impl(dev, iIndex, lpOutput, dm, true);
@@ -2008,9 +2133,9 @@ static WINAPI int tt_DeviceCapabilitiesExA(LPCSTR lpDriverName, LPCSTR lpDeviceN
                                            WORD iIndex, LPSTR lpOutput, const void *lpDevMode)
 {
     std::string drv, dev, port;
-    if (!read_guest_cstr(lpDriverName, 1024, drv, true)) return -1;
-    if (!read_guest_cstr(lpDeviceName, 1024, dev, false)) return -1;
-    if (!read_guest_cstr(lpPort, 1024, port, true)) return -1;
+    if (!read_guest_cstr(lpDriverName, drv, true)) return -1;
+    if (!read_guest_cstr(lpDeviceName, dev, false)) return -1;
+    if (!read_guest_cstr(lpPort, port, true)) return -1;
     std::vector<uint8_t> dm;
     if (!probe_and_snapshot_devmode(lpDevMode, false, dm)) return -1;
     std::u16string dev_w = acp_to_u16(dev);
@@ -2155,9 +2280,9 @@ static WINAPI BOOL tt_GdiAddGlsRecord(HDC hdc, DWORD cb, const BYTE *pb, const R
         return FALSE;
     }
     NTSTATUS st = ST_SUCCESS_;
-    std::vector<uint8_t> data;
+    tt::TryBuf data;
     if (cb > 0) {
-        if (!pb || cb > (64u << 20)) {
+        if (!pb) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
@@ -2165,8 +2290,20 @@ static WINAPI BOOL tt_GdiAddGlsRecord(HDC hdc, DWORD cb, const BYTE *pb, const R
             tt_set_last_error(probe_err(st));
             return FALSE;
         }
-        data.resize(cb);
-        memcpy(data.data(), pb, cb);
+        uint8_t buf[4096];
+        size_t off = 0;
+        while (off < cb) {
+            size_t k = std::min<size_t>(sizeof(buf), (size_t)cb - off);
+            if (!tt_peek_copy(buf, pb + off, k)) {
+                tt_set_last_error(ERR_NOACCESS_);
+                return FALSE;
+            }
+            if (!data.append(buf, k)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            off += k;
+        }
     }
     bool has_rc = false;
     RECT rc = {};
@@ -2211,7 +2348,6 @@ static WINAPI BOOL tt_GdiAddGlsRecord(HDC hdc, DWORD cb, const BYTE *pb, const R
                 gs.bounds.bottom = std::max(gs.bounds.bottom, rc.bottom);
             }
         }
-        if (gs.records.size() >= 256) gs.records.erase(gs.records.begin());
         gls_record_item item;
         item.data = std::move(data);
         item.has_rect = has_rc;
@@ -2226,7 +2362,7 @@ static WINAPI BOOL tt_GdiArtificialDecrementDriver(LPCWSTR pwszDriverName, BOOL 
 {
     (void)bWait;
     std::u16string drv;
-    if (!read_guest_wstr(pwszDriverName, 1024, drv, false) || drv.empty()) {
+    if (!read_guest_wstr(pwszDriverName, drv, false) || drv.empty()) {
         if (pwszDriverName && drv.empty()) tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -2259,9 +2395,9 @@ static WINAPI BOOL tt_GdiStartDocEMF(HANDLE SpoolFileHandle, const void *pDocInf
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        if (!read_guest_wstr(di.lpszDocName, 1024, doc_name, true)) return FALSE;
-        if (!read_guest_wstr(di.lpszOutput, 32768, out_path, true)) return FALSE;
-        if (!read_guest_wstr(di.lpszDatatype, 256, datatype, true)) return FALSE;
+        if (!read_guest_wstr(di.lpszDocName, doc_name, true)) return FALSE;
+        if (!read_guest_wstr(di.lpszOutput, out_path, true)) return FALSE;
+        if (!read_guest_wstr(di.lpszDatatype, datatype, true)) return FALSE;
     }
     prune_stale_spool_docs();
     std::vector<HGDIOBJ> old_pages;
@@ -2584,11 +2720,11 @@ static WINAPI BOOL tt_GdiPlayEMF(LPWSTR pwszPrinterName, void *pDevmode, LPWSTR 
     HANDLE hSpool = nullptr;
     {
         std::u16string printer, doc_name;
-        if (!read_guest_wstr(pwszPrinterName, 1024, printer, false) || printer.empty()) {
+        if (!read_guest_wstr(pwszPrinterName, printer, false) || printer.empty()) {
             if (pwszPrinterName && printer.empty()) tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        if (!read_guest_wstr(pwszDocName, 1024, doc_name, true)) return FALSE;
+        if (!read_guest_wstr(pwszDocName, doc_name, true)) return FALSE;
         std::vector<uint8_t> dm;
         if (!probe_and_snapshot_devmode(pDevmode, true, dm)) return FALSE;
         if (pfnEMFPlayFn && !tt_code_callable(pfnEMFPlayFn)) {
@@ -2634,7 +2770,7 @@ static WINAPI BOOL tt_GdiPlayJournal(HDC hdc, LPCWSTR pwszFile, DWORD dwFlags, D
         return FALSE;
     }
     std::u16string path;
-    if (!read_guest_wstr(pwszFile, 32768, path, false) || path.empty()) {
+    if (!read_guest_wstr(pwszFile, path, false) || path.empty()) {
         if (pwszFile && path.empty()) tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -2675,9 +2811,9 @@ static WINAPI BOOL tt_GdiPlayDCScript(HDC hdc, const void *pScript, DWORD cjScri
         return FALSE;
     }
     NTSTATUS st = ST_SUCCESS_;
-    std::vector<uint8_t> script;
+    std::unique_ptr<uint8_t[]> script;
     if (cjScript > 0) {
-        if (!pScript || cjScript > (64u << 20)) {
+        if (!pScript) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
@@ -2685,11 +2821,18 @@ static WINAPI BOOL tt_GdiPlayDCScript(HDC hdc, const void *pScript, DWORD cjScri
             tt_set_last_error(probe_err(st));
             return FALSE;
         }
-        script.resize(cjScript);
-        memcpy(script.data(), pScript, cjScript);
+        script.reset(new (std::nothrow) uint8_t[cjScript]);
+        if (!script) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        if (!tt_peek_copy(script.get(), pScript, cjScript)) {
+            tt_set_last_error(ERR_NOACCESS_);
+            return FALSE;
+        }
     }
     if (cjOut > 0) {
-        if (!pOut || cjOut > (64u << 20)) {
+        if (!pOut) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
@@ -2699,7 +2842,7 @@ static WINAPI BOOL tt_GdiPlayDCScript(HDC hdc, const void *pScript, DWORD cjScri
         }
         memset(pOut, 0, cjOut);
     }
-    return play_emf_bytes_on_dc(hdc, script.data(), script.size());
+    return play_emf_bytes_on_dc(hdc, script.get(), cjScript);
 }
 
 /* _GdiPlayScript@28 */
@@ -2711,9 +2854,9 @@ static WINAPI BOOL tt_GdiPlayScript(HDC hdc, const void *pScript, DWORD cjScript
         return FALSE;
     }
     NTSTATUS st = ST_SUCCESS_;
-    std::vector<uint8_t> script;
+    std::unique_ptr<uint8_t[]> script;
     if (cjScript > 0) {
-        if (!pScript || cjScript > (64u << 20)) {
+        if (!pScript) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
@@ -2721,11 +2864,18 @@ static WINAPI BOOL tt_GdiPlayScript(HDC hdc, const void *pScript, DWORD cjScript
             tt_set_last_error(probe_err(st));
             return FALSE;
         }
-        script.resize(cjScript);
-        memcpy(script.data(), pScript, cjScript);
+        script.reset(new (std::nothrow) uint8_t[cjScript]);
+        if (!script) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        if (!tt_peek_copy(script.get(), pScript, cjScript)) {
+            tt_set_last_error(ERR_NOACCESS_);
+            return FALSE;
+        }
     }
     if (cjOut > 0) {
-        if (!pOut || cjOut > (64u << 20)) {
+        if (!pOut) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
@@ -2735,7 +2885,7 @@ static WINAPI BOOL tt_GdiPlayScript(HDC hdc, const void *pScript, DWORD cjScript
         }
     }
     if (cjAux > 0) {
-        if (!pAux || cjAux > (64u << 20)) {
+        if (!pAux) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
@@ -2747,7 +2897,7 @@ static WINAPI BOOL tt_GdiPlayScript(HDC hdc, const void *pScript, DWORD cjScript
     if (cjOut > 0) {
         memset(pOut, 0, cjOut);
     }
-    return play_emf_bytes_on_dc(hdc, script.data(), script.size());
+    return play_emf_bytes_on_dc(hdc, script.get(), cjScript);
 }
 
 /* _GdiPrinterThunk@12 */
@@ -2767,7 +2917,7 @@ static WINAPI ULONG_PTR tt_GdiPrinterThunk(void *pvIn, void *pvOut, ULONG cjOut)
         tt_set_last_error(probe_err(st));
         return (ULONG_PTR)GDI_ERR_;
     }
-    if (hdr.cjSize < sizeof(UMTHDR_) || hdr.cjSize > (16u << 20)) {
+    if (hdr.cjSize < sizeof(UMTHDR_)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return (ULONG_PTR)GDI_ERR_;
     }
@@ -2776,7 +2926,7 @@ static WINAPI ULONG_PTR tt_GdiPrinterThunk(void *pvIn, void *pvOut, ULONG cjOut)
         return (ULONG_PTR)GDI_ERR_;
     }
     if (cjOut > 0) {
-        if (!pvOut || cjOut > (16u << 20)) {
+        if (!pvOut) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return (ULONG_PTR)GDI_ERR_;
         }
@@ -2813,9 +2963,9 @@ static WINAPI DWORD tt_gdiPlaySpoolStream(LPCSTR pPrinter, LPCSTR pOutput, LPCST
 {
     (void)dwPage; (void)dwFlags; (void)hPrinter;
     std::string printer, output, spool_file;
-    if (!read_guest_cstr(pPrinter, 1024, printer, true)) return 0;
-    if (!read_guest_cstr(pOutput, 32768, output, true)) return 0;
-    if (!read_guest_cstr(pSpoolFile, 32768, spool_file, false) || spool_file.empty()) {
+    if (!read_guest_cstr(pPrinter, printer, true)) return 0;
+    if (!read_guest_cstr(pOutput, output, true)) return 0;
+    if (!read_guest_cstr(pSpoolFile, spool_file, false) || spool_file.empty()) {
         if (pSpoolFile && spool_file.empty()) tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }

@@ -16,7 +16,6 @@ TT_GUID(IID_ID2D1TessellationSink, 0x2cd906c1, 0x12e2, 0x11dc, 0x9f, 0xed, 0x00,
 TT_GUID(IID_ID2D1Mesh, 0x2cd906c2, 0x12e2, 0x11dc, 0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9);
 
 namespace {
-constexpr size_t MAX_TRIANGLES = 1u << 26;   /* 1.5 GB */
 
 struct Mesh final : Com<Mesh, ID2D1Mesh> {
     Factory *factory;
@@ -30,18 +29,21 @@ struct Mesh final : Com<Mesh, ID2D1Mesh> {
     void drop() { free(triangles); triangles = nullptr; count = capacity = 0; }
     bool add(const D2D1_TRIANGLE *t, UINT32 n)
     {
-        if (n > MAX_TRIANGLES - count) return false;
-        if (count + n > capacity) {
-            size_t want = std::max(count + n, std::min(capacity * 2, MAX_TRIANGLES));
+        size_t need = 0;
+        /* Genuine D3D11 API limit: Draw(UINT VertexCount = count * 3). */
+        if (!tt::checked_add(count, (size_t)n, &need) || need > UINT32_MAX / 3u) return false;
+        if (need > capacity) {
+            size_t want = need;
+            if (capacity && capacity <= SIZE_MAX / 2 && capacity * 2 > want) want = capacity * 2;
             size_t bytes = 0;
             void *p = tt::checked_mul(want, sizeof *t, &bytes) ? realloc(triangles, bytes) : nullptr;
-            if (!p && want > count + n && tt::checked_mul((want = count + n), sizeof *t, &bytes)) p = realloc(triangles, bytes);
+            if (!p && want > need && tt::checked_mul((want = need), sizeof *t, &bytes)) p = realloc(triangles, bytes);
             if (!p) return false;
             triangles = (D2D1_TRIANGLE *)p;
             capacity = want;
         }
         memcpy(triangles + count, t, (size_t)n * sizeof *t);
-        count += n;
+        count = need;
         return true;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -80,25 +82,37 @@ struct MeshSink final : tt::Com<MeshSink, ID2D1TessellationSink> {
     void WINAPI AddTriangles(const D2D1_TRIANGLE *t, UINT32 n) override
     {
         if (!t || !n) return;
+        UINT32 verts = 0;
         size_t bytes = 0;
-        if (n > MAX_TRIANGLES || !tt::checked_mul((size_t)n, sizeof(*t), &bytes) || !tt_mem_readable(t, bytes)) {
+        if (!tt::checked_mul(n, (UINT32)3u, &verts) || !tt::checked_mul((size_t)n, sizeof(*t), &bytes)) {
             FLock l(mesh->factory);
-            if (!closed && SUCCEEDED(error)) error = n > MAX_TRIANGLES ? E_OUTOFMEMORY : E_INVALIDARG;
+            if (!closed && SUCCEEDED(error)) error = E_OUTOFMEMORY;
             return;
         }
-        tt::guest_array<D2D1_TRIANGLE, 64> tmp(n);
+        if (!tt_mem_readable(t, bytes)) {
+            FLock l(mesh->factory);
+            if (!closed && SUCCEEDED(error)) error = E_INVALIDARG;
+            return;
+        }
+        const UINT32 chunk_cap = n < 4096u ? n : 4096u;
+        tt::guest_array<D2D1_TRIANGLE, 64> tmp(chunk_cap);
         if (!tmp.p) {
             FLock l(mesh->factory);
             if (!closed && SUCCEEDED(error)) error = E_OUTOFMEMORY;
             return;
         }
-        if (!tmp.read(t, n)) {
+        for (UINT32 off = 0; off < n; ) {
+            UINT32 k = n - off < chunk_cap ? (n - off) : chunk_cap;
+            if (!tmp.read(t + off, k)) {
+                FLock l(mesh->factory);
+                if (!closed && SUCCEEDED(error)) error = E_INVALIDARG;
+                return;
+            }
             FLock l(mesh->factory);
-            if (!closed && SUCCEEDED(error)) error = E_INVALIDARG;
-            return;
+            if (closed || FAILED(error)) return;
+            if (!mesh->add(tmp.p, k)) { error = E_OUTOFMEMORY; return; }
+            off += k;
         }
-        FLock l(mesh->factory);
-        if (!closed && SUCCEEDED(error) && !mesh->add(tmp.p, n)) error = E_OUTOFMEMORY;
     }
     HRESULT WINAPI Close() override
     {
