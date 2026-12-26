@@ -1737,11 +1737,11 @@ static WINAPI NTSTATUS tt_RtlQueryModuleInformation(ULONG *info_len, ULONG size_
     NTSTATUS st = 0; ULONG have, cap = 0, got = 0, n = 0;
     if (!tt_probe_read_val(info_len, &have, &st) || !tt_probe_write_range(info_len, sizeof *info_len, &st)) return st;
     struct qmi_sc_t { ULONG cap, got; };
-    tt::GuestScratch<qmi_sc_t> gsc;
+    qmi_sc_t *gsc = qsi_hk ? (qmi_sc_t *)tt_heap_alloc(sizeof(qmi_sc_t), true) : nullptr;
+    struct GscGuard { qmi_sc_t *p; ~GscGuard() { if (p) tt_heap_free(p); } } gsc_g{ gsc };
     if (qsi_hk) {
-        if (!gsc.ptr) return (NTSTATUS)0xC0000017;
-        gsc->cap = 0; gsc->got = 0;
-        tt::UnwindUndo undo_gsc(gsc.heap ? (void *)gsc.ptr : nullptr, tt_heap_free);
+        if (!gsc) return (NTSTATUS)0xC0000017;
+        tt::UnwindUndo undo_gsc(gsc, tt_heap_free);
         { tt::AppCall app; st = qsi_hk(11, nullptr, 0, &gsc->cap); }
         undo_gsc.end();
         cap = gsc->cap;
@@ -1761,7 +1761,7 @@ static WINAPI NTSTATUS tt_RtlQueryModuleInformation(ULONG *info_len, ULONG size_
         got = 0;
         if (qsi_hk) {
             gsc->got = 0;
-            tt::UnwindUndo undo_gsc(gsc.heap ? (void *)gsc.ptr : nullptr, tt_heap_free);
+            tt::UnwindUndo undo_gsc(gsc, tt_heap_free);
             tt::UnwindUndo undo_raw(raw_buf, tt_heap_free);
             { tt::AppCall app; st = qsi_hk(11, raw_buf, cap, &gsc->got); }
             undo_raw.end();
@@ -1935,7 +1935,11 @@ static WINAPI NTSTATUS tt_RtlSetEnvironmentVar(void **env, const WCHAR *name, SI
     sc->v.Buffer = (WCHAR *)val;
     PAPI(fn, "ntdll", RtlSetEnvironmentVariable,
          WINAPI NTSTATUS (*RtlSetEnvironmentVariable_t)(void **, const UNICODE_STRING *, const UNICODE_STRING *));
-    return fn ? fn(env, &sc->n, val ? &sc->v : nullptr) : ST_NOT_SUPPORTED_P;
+    if (!fn) return ST_NOT_SUPPORTED_P;
+    tt::UnwindUndo undo_sc(sc.heap ? (void *)sc.ptr : nullptr, tt_heap_free);
+    NTSTATUS st = fn(env, &sc->n, val ? &sc->v : nullptr);
+    undo_sc.end();
+    return st;
 }
 
 /* kernelbase's EncodeRemotePointer and DecodeRemotePointer are forwarders to these: an HRESULT (HRESULT_FROM_NT), and nobody

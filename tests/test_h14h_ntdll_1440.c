@@ -898,6 +898,16 @@ static void test_h14h_misc(void)
     if (pSEV) {
         CHECK(pSEV(NULL, L"X", 0x8001, L"Y", 1) == ST_INVALID_PARAMETER, "H14H-38 RtlSetEnvironmentVar name wrap");
         CHECK(pSEV(NULL, L"TITANIA_H14H_38", 15, L"OK", 2) == ST_SUCCESS, "H14H-38 RtlSetEnvironmentVar valid");
+        /* R1 review: unreadable *env raises AV via RtlSetEnvironmentVariable and unwinds cleanly without leaking GuestScratch */
+        void *bad_env = (void *)(uintptr_t)0x1000;
+        g_exc_code = 0;
+        if (setjmp(g_jmp) == 0) {
+            g_jmp_armed = 1;
+            pSEV(&bad_env, L"TITANIA_H14H_BAD", 16, L"X", 1);
+            g_jmp_armed = 0;
+        }
+        CHECK(g_exc_code == EXCEPTION_ACCESS_VIOLATION, "H14H-38 RtlSetEnvironmentVar bad_env SEH code=0x%lx",
+              (unsigned long)g_exc_code);
     }
 
     /* H14H-41: RtlCreateSystemVolumeInformationFolder basic sanity */
