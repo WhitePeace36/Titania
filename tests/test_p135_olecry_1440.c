@@ -185,6 +185,48 @@ static __attribute__((noinline)) int seh_call(void (*fn)(void *), void *arg, str
 }
 #endif
 
+/* Mock IStream + IStorage for DefaultHandler::ole_stream SEH leak check (R1 #3) */
+static HRESULT STDMETHODCALLTYPE mock_stm_read(void *This, void *pv, ULONG cb, ULONG *pcbRead)
+{
+    (void)This; (void)pv; (void)cb; if (pcbRead) *pcbRead = 0; return S_FALSE;
+}
+static HRESULT STDMETHODCALLTYPE mock_stm_write(void *This, const void *pv, ULONG cb, ULONG *pcbWritten)
+{
+    MockUnk *m = (MockUnk *)This;
+    (void)pv; (void)cb; (void)pcbWritten;
+    if (m->seh_throw) RaiseException(0xE0001442u, 0, 0, NULL);
+    return S_OK;
+}
+static const void *g_stm_throw_vtbl[] = {
+    (void *)mock_qi, (void *)mock_addref, (void *)mock_release,
+    (void *)mock_stm_read, (void *)mock_stm_write
+};
+static HRESULT STDMETHODCALLTYPE mock_stg_create_stream(
+    void *This, const OLECHAR *pwcsName, DWORD grfMode, DWORD r1, DWORD r2, IStream **ppstm)
+{
+    MockUnk *m = (MockUnk *)This;
+    (void)pwcsName; (void)grfMode; (void)r1; (void)r2;
+    if (!ppstm || !m->sub_obj) return E_FAIL;
+    m->sub_obj->refs++;
+    *ppstm = (IStream *)m->sub_obj;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE mock_stg_stub(void *This) { (void)This; return S_OK; }
+static const void *g_stg_create_vtbl[] = {
+    (void *)mock_qi, (void *)mock_addref, (void *)mock_release,
+    (void *)mock_stg_create_stream,
+    (void *)mock_stg_stub, (void *)mock_stg_stub, (void *)mock_stg_stub, (void *)mock_stg_stub,
+    (void *)mock_stg_stub, (void *)mock_stg_stub, (void *)mock_stg_stub, (void *)mock_stg_stub,
+    (void *)mock_stg_stub, (void *)mock_stg_stub, (void *)mock_stg_stub, (void *)mock_stg_stub,
+    (void *)mock_stg_stub, (void *)mock_stg_stub
+};
+typedef struct InitNewArg { IPersistStorage *ps; IStorage *stg; } InitNewArg;
+static void call_ps_initnew(void *arg)
+{
+    InitNewArg *a = (InitNewArg *)arg;
+    a->ps->lpVtbl->InitNew(a->ps, a->stg);
+}
+
 static void call_is_handler_connected(void *arg)
 {
     CoIsHandlerConnected((IUnknown *)arg);
@@ -267,6 +309,102 @@ static void test_h18e3_and_h18e11(void)
     CHECK(vo.refs == 1, "H18E-11 OleDraw vo released on SEH unwind (refs=%ld want 1)", (long)vo.refs);
     if (hdc) DeleteDC(hdc);
     u.sub_obj = NULL;
+
+    /* R1 #3: DefaultHandler::ole_stream SEH unwind releases IStream */
+    {
+        IPersistStorage *dps = NULL;
+        hr = OleCreateDefaultHandler(&CLSID_NULL, NULL, &IID_IPersistStorage, (void **)&dps);
+        CHECK(hr == S_OK && dps != NULL, "R1 #3 OleCreateDefaultHandler hr=%#lx", (unsigned long)hr);
+        if (dps) {
+            MockUnk mstm_obj, mstg_obj;
+            memset(&mstm_obj, 0, sizeof(mstm_obj));
+            memset(&mstg_obj, 0, sizeof(mstg_obj));
+            mstm_obj.lpVtbl = g_stm_throw_vtbl;
+            mstm_obj.refs = 1;
+            mstm_obj.seh_throw = 1;
+            mstg_obj.lpVtbl = g_stg_create_vtbl;
+            mstg_obj.refs = 1;
+            mstg_obj.sub_obj = &mstm_obj;
+            sctx.code = 0;
+            InitNewArg ina = { dps, (IStorage *)&mstg_obj };
+            caught = seh_call(call_ps_initnew, &ina, &sctx);
+            CHECK(caught == 1 && sctx.code == 0xE0001442u, "R1 #3 DefaultHandler::ole_stream SEH caught=%d code=%#lx", caught, (unsigned long)sctx.code);
+            CHECK(mstm_obj.refs == 1, "R1 #3 DefaultHandler::ole_stream IStream released on SEH unwind (refs=%ld want 1)", (long)mstm_obj.refs);
+            dps->lpVtbl->Release(dps);
+        }
+    }
+
+    /* R1 #2: FontPoint::Advise passes stack-local IID (not host .rodata) to sink->QueryInterface */
+    {
+        FONTDESC fdesc;
+        memset(&fdesc, 0, sizeof(fdesc));
+        fdesc.cbSizeofstruct = sizeof(fdesc);
+        fdesc.lpstrName = L"Arial";
+        fdesc.cySize.int64 = 100000;
+        IFont *font = NULL;
+        hr = OleCreateFontIndirect(&fdesc, &IID_IFont, (void **)&font);
+        CHECK(hr == S_OK && font != NULL, "R1 #2 OleCreateFontIndirect hr=%#lx", (unsigned long)hr);
+        if (font) {
+            IConnectionPointContainer *cpc = NULL;
+            if (font->lpVtbl->QueryInterface(font, &IID_IConnectionPointContainer, (void **)&cpc) == S_OK && cpc) {
+                IConnectionPoint *cp = NULL;
+                if (cpc->lpVtbl->FindConnectionPoint(cpc, &IID_IPropertyNotifySink, &cp) == S_OK && cp) {
+                    u.qi_calls = 0; u.qi_guest_ok = 0;
+                    DWORD cookie = 0;
+                    cp->lpVtbl->Advise(cp, (IUnknown *)&u, &cookie);
+                    CHECK(u.qi_calls >= 1 && u.qi_guest_ok == u.qi_calls,
+                          "R1 #2 FontPoint::Advise IID in guest mem: ok=%d/%d", u.qi_guest_ok, u.qi_calls);
+                    cp->lpVtbl->Release(cp);
+                }
+                cpc->lpVtbl->Release(cpc);
+            }
+            font->lpVtbl->Release(font);
+        }
+    }
+
+    /* R1 #6: ClassMoniker::Load > 64 KiB round-trip & 0xFFFFFFFE header clean E_FAIL */
+    {
+        IMoniker *cm = NULL;
+        hr = CreateClassMoniker(&IID_IUnknown, &cm);
+        CHECK(hr == S_OK && cm != NULL, "R1 #6 CreateClassMoniker hr=%#lx", (unsigned long)hr);
+        if (cm) {
+            IStream *cs = NULL;
+            if (CreateStreamOnHGlobal(NULL, TRUE, &cs) == S_OK && cs) {
+                const ULONG wcnt = 35000; /* 70000 bytes > old 0x10000 cap */
+                ULONG hdr_bytes = wcnt * sizeof(WCHAR);
+                WCHAR *big_txt = (WCHAR *)malloc(hdr_bytes);
+                for (ULONG i = 0; i < wcnt - 1; i++) big_txt[i] = (WCHAR)(L'A' + (i % 26));
+                big_txt[wcnt - 1] = 0;
+                cs->lpVtbl->Write(cs, &IID_IUnknown, sizeof(GUID), NULL);
+                cs->lpVtbl->Write(cs, &hdr_bytes, sizeof(ULONG), NULL);
+                cs->lpVtbl->Write(cs, big_txt, hdr_bytes, NULL);
+                LARGE_INTEGER z = {{0, 0}};
+                cs->lpVtbl->Seek(cs, z, STREAM_SEEK_SET, NULL);
+                hr = cm->lpVtbl->Load(cm, cs);
+                CHECK(hr == S_OK, "R1 #6 ClassMoniker::Load(70000B) hr=%#lx", (unsigned long)hr);
+                LPOLESTR dn = NULL;
+                if (hr == S_OK && cm->lpVtbl->GetDisplayName(cm, NULL, NULL, &dn) == S_OK && dn) {
+                    CHECK(wcslen(dn) > 35000, "R1 #6 ClassMoniker::GetDisplayName len=%zu", wcslen(dn));
+                    CoTaskMemFree(dn);
+                }
+                free(big_txt);
+                cs->lpVtbl->Release(cs);
+            }
+            /* Short stream claiming 0xFFFFFFFE bytes fails cleanly with E_FAIL */
+            IStream *cs2 = NULL;
+            if (CreateStreamOnHGlobal(NULL, TRUE, &cs2) == S_OK && cs2) {
+                ULONG bad_bytes = 0xFFFFFFFEu;
+                cs2->lpVtbl->Write(cs2, &IID_IUnknown, sizeof(GUID), NULL);
+                cs2->lpVtbl->Write(cs2, &bad_bytes, sizeof(ULONG), NULL);
+                LARGE_INTEGER z = {{0, 0}};
+                cs2->lpVtbl->Seek(cs2, z, STREAM_SEEK_SET, NULL);
+                hr = cm->lpVtbl->Load(cm, cs2);
+                CHECK(hr == E_FAIL, "R1 #6 ClassMoniker::Load(0xFFFFFFFE short) hr=%#lx", (unsigned long)hr);
+                cs2->lpVtbl->Release(cs2);
+            }
+            cm->lpVtbl->Release(cm);
+        }
+    }
 
     /* ole32_propset: StgCreatePropSetStg -> QI(IID_IPropertySetStorage) */
     u.qi_calls = 0; u.qi_guest_ok = 0;
@@ -679,6 +817,26 @@ static void test_h18e4_crypt32_ext(void)
  * 5. SIB-H18B-7-WTCAT & wintrust_cat.cpp artificial caps
  * ================================================================== */
 
+/* R1 #1: CryptCATCDFOpen invoke_cdf_error at_end=false under HeapLock */
+static HANDLE g_cdf_in_cb = NULL;
+static HANDLE g_cdf_hold = NULL;
+static WCHAR g_cdf_path[MAX_PATH];
+
+static void WINAPI cdf_err_park_cb(DWORD area, DWORD code, WCHAR *line)
+{
+    (void)area; (void)code; (void)line;
+    SetEvent(g_cdf_in_cb);
+    WaitForSingleObject(g_cdf_hold, 5000);
+}
+
+static DWORD WINAPI cdf_err_thread(void *arg)
+{
+    (void)arg;
+    CRYPTCATCDF *c = CryptCATCDFOpen(g_cdf_path, cdf_err_park_cb);
+    if (c) CryptCATCDFClose(c);
+    return 0;
+}
+
 static void test_wintrust_cat_caps(void)
 {
     WCHAR tmpdir[MAX_PATH], catpath[MAX_PATH];
@@ -732,6 +890,39 @@ static void test_wintrust_cat_caps(void)
         CHECK(ok && tag != NULL && wcslen(tag) == 10000,
               "wintrust_cat MsCatConstructHashTag(5000) ok=%d len=%zu", ok, tag ? wcslen(tag) : (size_t)0);
         if (tag) fnFreeTag(tag);
+    }
+
+    /* R1 #1: TerminateThread during invoke_cdf_error while HeapLock is held must not deadlock */
+    wsprintfW(g_cdf_path, L"%s\\p135_err_%lu.cdf", tmpdir, (unsigned long)GetCurrentProcessId());
+    HANDLE hf = CreateFileW(g_cdf_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf != INVALID_HANDLE_VALUE) {
+        const char *bad_cdf = "[CatalogHeader]\r\nMalformedHeaderLineWithoutEquals\r\n";
+        DWORD wr = 0;
+        WriteFile(hf, bad_cdf, (DWORD)strlen(bad_cdf), &wr, NULL);
+        CloseHandle(hf);
+        g_cdf_in_cb = CreateEventW(NULL, TRUE, FALSE, NULL);
+        g_cdf_hold = CreateEventW(NULL, TRUE, FALSE, NULL);
+        HANDLE th = CreateThread(NULL, 0, cdf_err_thread, NULL, 0, NULL);
+        if (th) {
+            DWORD w = WaitForSingleObject(g_cdf_in_cb, 3000);
+            CHECK(w == WAIT_OBJECT_0, "R1 #1 worker entered invoke_cdf_error cb");
+            if (w == WAIT_OBJECT_0) {
+                HANDLE heap = GetProcessHeap();
+                BOOL locked = HeapLock(heap);
+                BOOL term_ok = TerminateThread(th, 0x43);
+                DWORD tw = WaitForSingleObject(th, 1500);
+                if (locked) HeapUnlock(heap);
+                CHECK(term_ok && tw == WAIT_OBJECT_0,
+                      "R1 #1 TerminateThread in invoke_cdf_error under HeapLock must not deadlock (term=%d tw=%lu)",
+                      term_ok, (unsigned long)tw);
+                if (tw != WAIT_OBJECT_0) WaitForSingleObject(th, 2000);
+            }
+            CloseHandle(th);
+        }
+        SetEvent(g_cdf_hold);
+        CloseHandle(g_cdf_in_cb);
+        CloseHandle(g_cdf_hold);
+        DeleteFileW(g_cdf_path);
     }
 }
 
@@ -848,6 +1039,29 @@ static void test_eat_grouped_sat_caps(void)
                   "eat_grouped_sat MatchExactGetIDsOfNames(4097) hr=%#lx", (unsigned long)hr);
             free(ids);
         }
+    }
+
+    /* R1 #5: sechost!EncodeAttributeName (>4096) & DecodeAttributeName (>16384) direct single-buffer round-trip */
+    typedef DWORD (WINAPI *pAttrEncDec)(const WCHAR *, DWORD, WCHAR **, DWORD *);
+    pAttrEncDec fnEnc = (pAttrEncDec)GetProcAddress(hsec, "EncodeAttributeName");
+    pAttrEncDec fnDec = (pAttrEncDec)GetProcAddress(hsec, "DecodeAttributeName");
+    if (fnEnc && fnDec) {
+        const DWORD AN = 5000;
+        WCHAR *src = (WCHAR *)malloc(AN * sizeof(WCHAR));
+        for (DWORD i = 0; i < AN; i++) src[i] = L'!';
+        WCHAR *enc = NULL, *dec = NULL;
+        DWORD enc_len = 0, dec_len = 0;
+        DWORD rc1 = fnEnc(src, AN, &enc, &enc_len);
+        CHECK(rc1 == 0 && enc != NULL && enc_len == AN * 5u,
+              "R1 #5 EncodeAttributeName(5000) rc=%lu len=%lu", (unsigned long)rc1, (unsigned long)enc_len);
+        if (enc) {
+            DWORD rc2 = fnDec(enc, enc_len, &dec, &dec_len);
+            CHECK(rc2 == 0 && dec != NULL && dec_len == AN && memcmp(dec, src, AN * sizeof(WCHAR)) == 0,
+                  "R1 #5 DecodeAttributeName(25000) rc=%lu len=%lu", (unsigned long)rc2, (unsigned long)dec_len);
+            if (dec) LocalFree(dec);
+            LocalFree(enc);
+        }
+        free(src);
     }
 }
 

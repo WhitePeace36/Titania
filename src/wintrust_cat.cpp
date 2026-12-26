@@ -360,7 +360,7 @@ void invoke_cdf_error(PFN_CDF_PARSE_ERROR_CALLBACK_ cb, DWORD area, DWORD code, 
     else wbuf[0] = 0;
     wtmp.clear();
     wtmp.shrink_to_fit();
-    tt::UnwindUndo w_undo(wbuf, tt_heap_free, true);
+    tt::UnwindUndo w_undo(wbuf, tt_heap_free);
     { tt::AppCall app; cb(area, code, wbuf); }
     w_undo.end();
     tt_heap_free(wbuf);

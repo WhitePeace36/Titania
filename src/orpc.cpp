@@ -734,7 +734,8 @@ bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr, bool extconn = true
     const Iface *d = lookup(iid);
     if (!d) { { tt::AppCall app; id->Release(); } *hr = E_NOINTERFACE; return false; }
     tt::IUnknown *itf = nullptr;
-    { tt::AppCall app; *hr = id->QueryInterface(iid, (void **)&itf); }
+    GUID giid = iid;
+    { tt::AppCall app; *hr = id->QueryInterface(giid, (void **)&itf); }
     if (*hr < 0 || !itf) { { tt::AppCall app; id->Release(); } if (*hr >= 0) *hr = E_NOINTERFACE; return false; }
     tt::IUnknown *dup = itf;
     bool added = false;
@@ -2501,11 +2502,11 @@ int local_server_pe_bits(const WCHAR *cmd)
         while (*cmd && *cmd != ' ' && *cmd != '\t') cmd++;
     }
     size_t n = (size_t)(cmd - start);
-    if (!n) return 0;
+    if (!n || n > (size_t)INT32_MAX) return 0;
     int need = tt_utf16_to_utf8(start, (int)n, nullptr, 0);
     if (need <= 0) return 0;
     std::string exe8((size_t)need, '\0');
-    if (tt_utf16_to_utf8(start, (int)n, exe8.data(), need + 1) <= 0) return 0;
+    if (tt_utf16_to_utf8(start, (int)n, exe8.data(), need) <= 0) return 0;
     char *unix_path = tt_win_to_unix(exe8.c_str());
     if (!unix_path) return 0;
     uint8_t hdr[4096];

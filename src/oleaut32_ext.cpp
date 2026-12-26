@@ -1801,7 +1801,8 @@ HRESULT WINAPI FontPoint::Advise(tt::IUnknown *sink, DWORD *cookie)
     *cookie = 0;
     tt::IUnknown *s = nullptr;
     HRESULT qhr;
-    { tt::AppCall app; qhr = sink->QueryInterface(*iid, (void **)&s); }
+    GUID giid = *iid;
+    { tt::AppCall app; qhr = sink->QueryInterface(giid, (void **)&s); }
     if (qhr < 0 || !s) return (HRESULT)0x80040202;   /* CONNECT_E_CANNOTCONNECT */
     const size_t need = (*iid == IID_IPropertyNotifySink_) ? 4 : 7;
     if (!tt_probe_com_iface(s, need, true)) { tt::com_release_safe(s); return (HRESULT)0x80040202; }
@@ -4920,8 +4921,8 @@ HRESULT WINAPI CreateTypeInfoView::GetIDsOfNames(WCHAR **rgszNames, UINT cNames,
     tt::TryBuf pool;
     for (UINT i = 0; i < cNames; i++) {
         ids.get()[i] = -1;
-        WCHAR *sp = nullptr;
-        if (!tt_peek_copy(&sp, &rgszNames[i], sizeof(sp))) return E_POINTER;
+        WCHAR *sp = name0;
+        if (i > 0 && !tt_peek_copy(&sp, &rgszNames[i], sizeof(sp))) return E_POINTER;
         if (!sp) { offs.get()[i] = SIZE_MAX; continue; }
         size_t slen = 0, sbytes = 0;
         if (!tt_peek_len(sp, &slen)) return E_POINTER;

@@ -451,11 +451,25 @@ class ClassMoniker final : public IMoniker, public IROTData {
     };
     LONG refs_ = 1;
     GUID clsid_;
-    std::u16string data_;   /* the display name's text behind the CLSID (";extra data"); no part in comparisons */
+    tt::TryBuf data_buf_;   /* NUL-terminated extra text behind CLSID (";extra data"); no part in comparisons */
+    size_t data_wlen_ = 0;
     MarshalTearOff marshal_{ this };
-    ULONG data_bytes() const { return data_.empty() ? 0 : (ULONG)(data_.size() + 1) * sizeof(WCHAR); }
+    ULONG data_bytes() const { return data_wlen_ == 0 ? 0 : (ULONG)((data_wlen_ + 1u) * sizeof(WCHAR)); }
 public:
-    explicit ClassMoniker(const GUID &c, std::u16string data = {}) : clsid_(c), data_(std::move(data)) {}
+    explicit ClassMoniker(const GUID &c) : clsid_(c) {}
+    bool set_data(const char16_t *d, size_t n)
+    {
+        tt::TryBuf b;
+        if (n) {
+            size_t bytes = 0;
+            if (n > UINT32_MAX / sizeof(WCHAR) - 1u || !tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
+            WCHAR nul = 0;
+            if (!b.append(d, bytes) || !b.append(&nul, sizeof(nul))) return false;
+        }
+        data_buf_ = std::move(b);
+        data_wlen_ = n;
+        return true;
+    }
     HRESULT WINAPI GetComparisonData(BYTE *data, ULONG max, ULONG *got) override
     {
         if (!data || !got) return E_POINTER;
@@ -527,14 +541,28 @@ public:
             acc_u.end();
             if (lhr < 0) { delete acc; return lhr; }
         }
-        clsid_ = h.clsid;
         if (acc && acc->size()) {
-            size_t wlen = acc->size() / sizeof(WCHAR);
-            const char16_t *wp = reinterpret_cast<const char16_t *>(acc->data());
+            size_t total_w = acc->size() / sizeof(WCHAR);
+            size_t wlen = total_w;
+            const WCHAR *wp = reinterpret_cast<const WCHAR *>(acc->data());
             while (wlen > 0 && wp[wlen - 1] == 0) wlen--;
-            data_.assign(wp, wlen);
+            if (wlen > UINT32_MAX / sizeof(WCHAR) - 1u) { delete acc; return E_FAIL; }
+            if (wlen > 0 && wlen == total_w) {
+                WCHAR nul = 0;
+                if (!acc->append(&nul, sizeof(nul))) { delete acc; return E_OUTOFMEMORY; }
+            }
+            clsid_ = h.clsid;
+            if (wlen > 0) {
+                data_buf_ = std::move(*acc);
+                data_wlen_ = wlen;
+            } else {
+                data_buf_ = tt::TryBuf();
+                data_wlen_ = 0;
+            }
         } else {
-            data_.clear();
+            clsid_ = h.clsid;
+            data_buf_ = tt::TryBuf();
+            data_wlen_ = 0;
         }
         delete acc;
         return S_OK;
@@ -547,7 +575,7 @@ public:
         struct { GUID clsid; ULONG bytes; } h = { clsid_, data_bytes() };
         WCHAR *snap = nullptr;
         if (h.bytes) {
-            snap = (WCHAR *)guest_copy_alloc(data_.c_str(), h.bytes);
+            snap = (WCHAR *)guest_copy_alloc(data_buf_.data(), h.bytes);
             if (!snap) return E_OUTOFMEMORY;
         }
         tt::UnwindUndo snap_u(snap, tt_heap_free);
@@ -679,14 +707,19 @@ public:
         char b[64], g[40];
         tt_guid_format_a(clsid_, g, sizeof g, true, false);
         snprintf(b, sizeof b, "clsid:%s", g);
-        size_t n = strlen(b);
-        WCHAR *s = (WCHAR *)co_alloc((ULONG)((n + data_.size() + 2) * sizeof(WCHAR)));
+        size_t n = strlen(b), total_w = 0, total_b = 0;
+        if (!tt::checked_add(n, data_wlen_, &total_w) || !tt::checked_add(total_w, (size_t)2u, &total_w) ||
+            !tt::checked_mul(total_w, sizeof(WCHAR), &total_b) || total_b > UINT32_MAX) {
+            *out = nullptr;
+            return E_OUTOFMEMORY;
+        }
+        WCHAR *s = (WCHAR *)co_alloc((ULONG)total_b);
         *out = s;
         if (!s) return E_OUTOFMEMORY;
         for (size_t k = 0; k < n; k++) s[k] = (WCHAR)b[k];
-        memcpy(s + n, data_.data(), data_.size() * sizeof(WCHAR));
-        s[n + data_.size()] = ':';
-        s[n + data_.size() + 1] = 0;
+        if (data_wlen_) memcpy(s + n, data_buf_.data(), data_wlen_ * sizeof(WCHAR));
+        s[n + data_wlen_] = ':';
+        s[n + data_wlen_ + 1] = 0;
         return S_OK;
     }
     HRESULT WINAPI ParseDisplayName(IBindCtx *, IMoniker *, WCHAR *, ULONG *, IMoniker **out) override
@@ -3595,13 +3628,16 @@ public:
         tt_heap_free(g_name);
         if (hr == (HRESULT)0x80030050 /* STG_E_FILEALREADYEXISTS */) return S_OK;
         if (hr < 0 || !s) return hr < 0 ? hr : E_FAIL;
-        if (!tt_probe_com_iface(s, 5, true)) { if (tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); } return E_INVALIDARG; }
+        if (!tt_probe_com_iface(s, 5, true)) { tt::com_release_safe(s); return E_INVALIDARG; }
+        tt::UnwindUndo s_u(s, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         void *g_hdr = guest_copy_alloc(header, sizeof header);
-        if (!g_hdr) { { tt::AppCall app; s->Release(); } return E_OUTOFMEMORY; }
+        if (!g_hdr) { s_u.end(); tt::com_release_safe(s); return E_OUTOFMEMORY; }
         tt::UnwindUndo gh_u(g_hdr, tt_heap_free);
-        { tt::AppCall app; hr = s->Write(g_hdr, sizeof header, nullptr); s->Release(); }
+        { tt::AppCall app; hr = s->Write(g_hdr, sizeof header, nullptr); }
         gh_u.end();
         tt_heap_free(g_hdr);
+        s_u.end();
+        tt::com_release_safe(s);
         return hr;
     }
     HRESULT WINAPI Save(IStorage *stg, BOOL same) override { return cache_->Save(stg, same); }
@@ -4434,8 +4470,10 @@ HRESULT tt_class_moniker_parse(const std::u16string &name, ULONG *eaten, IMonike
     GUID clsid;
     if ((s.size() - 36 - braces * 2 + 1) > UINT32_MAX / sizeof(WCHAR)) return (HRESULT)0x800401E4;   /* ULONG wire limit */
     if (api<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "IIDFromString")((const WCHAR *)g.c_str(), &clsid) < 0) return (HRESULT)0x800401E4;
-    ClassMoniker *m = new (std::nothrow) ClassMoniker(clsid, std::u16string(s.substr(36 + braces * 2)));
+    std::u16string_view tail = s.substr(36 + braces * 2);
+    ClassMoniker *m = new (std::nothrow) ClassMoniker(clsid);
     if (!m) return E_OUTOFMEMORY;
+    if (!m->set_data(tail.data(), tail.size())) { m->Release(); return E_OUTOFMEMORY; }
     *out = m;
     *eaten = (ULONG)total;
     return S_OK;

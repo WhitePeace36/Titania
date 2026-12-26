@@ -2210,22 +2210,35 @@ static WINAPI BOOL tt_CredProtectW(BOOL f_as_self, WCHAR *psz_cred, DWORD cch_cr
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
+    /* Genuine Win32 DWORD *pcch_max output bound + upfront OOM check (base64 expands by 4/3 + prefix + NUL). */
+    size_t est_b64 = ((in_bytes / 3u) + 64u) * 4u + strlen(kCredProtPrefixA) + 1u;
+    size_t est_wbytes = 0;
+    if (est_b64 > UINT32_MAX || !tt::checked_mul(est_b64, sizeof(WCHAR), &est_wbytes)) {
+        tt_set_last_error(ERR_OUTOFMEMORY_);
+        return FALSE;
+    }
+    if (void *probe = malloc(est_b64)) { free(probe); } else { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
     std::vector<BYTE> sealed;
     static const BYTE kAadW[] = "CredProtectW";
-    if (!tt_dpapi_seal((const BYTE *)psz_cred, (size_t)cch_cred * sizeof(WCHAR), sealed, kAadW, sizeof(kAadW) - 1)) {
+    if (!tt_dpapi_seal((const BYTE *)psz_cred, in_bytes, sealed, kAadW, sizeof(kAadW) - 1)) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
     }
     std::string encoded = std::string(kCredProtPrefixA) + b64_encode(sealed.data(), sealed.size());
     explicit_bzero(sealed.data(), sealed.size());
-    DWORD needed = (DWORD)(encoded.size() + 1);
+    size_t out_bytes = 0;
+    if (encoded.size() >= UINT32_MAX || !tt::checked_mul(encoded.size() + 1u, sizeof(WCHAR), &out_bytes)) {
+        tt_set_last_error(ERR_OUTOFMEMORY_);
+        return FALSE;
+    }
+    DWORD needed = (DWORD)(encoded.size() + 1u);
     if (prot_type) *prot_type = 1 /* CredUserProtection */;
     if (!psz_prot || *pcch_max < needed) {
         *pcch_max = needed;
         tt_set_last_error(ERR_INSUFFICIENT_BUF_);
         return FALSE;
     }
-    if (!tt_mem_writable(psz_prot, (size_t)needed * sizeof(WCHAR))) {
+    if (!tt_mem_writable(psz_prot, out_bytes)) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
@@ -2249,6 +2262,12 @@ static WINAPI BOOL tt_CredProtectA(BOOL f_as_self, char *psz_cred, DWORD cch_cre
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
+    size_t est_b64 = (((size_t)cch_cred / 3u) + 64u) * 4u + strlen(kCredProtPrefixA) + 1u;
+    if (est_b64 > UINT32_MAX) {
+        tt_set_last_error(ERR_OUTOFMEMORY_);
+        return FALSE;
+    }
+    if (void *probe = malloc(est_b64)) { free(probe); } else { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
     std::vector<BYTE> sealed;
     static const BYTE kAadA[] = "CredProtectA";
     if (!tt_dpapi_seal((const BYTE *)psz_cred, cch_cred, sealed, kAadA, sizeof(kAadA) - 1)) {
@@ -2257,7 +2276,11 @@ static WINAPI BOOL tt_CredProtectA(BOOL f_as_self, char *psz_cred, DWORD cch_cre
     }
     std::string encoded = std::string(kCredProtPrefixA) + b64_encode(sealed.data(), sealed.size());
     explicit_bzero(sealed.data(), sealed.size());
-    DWORD needed = (DWORD)(encoded.size() + 1);
+    if (encoded.size() >= UINT32_MAX) {
+        tt_set_last_error(ERR_OUTOFMEMORY_);
+        return FALSE;
+    }
+    DWORD needed = (DWORD)(encoded.size() + 1u);
     if (prot_type) *prot_type = 1 /* CredUserProtection */;
     if (!psz_prot || *pcch_max < needed) {
         *pcch_max = needed;
@@ -3618,33 +3641,35 @@ static WINAPI DWORD tt_EncodeAttributeName(const WCHAR *name, DWORD len, WCHAR *
     size_t in_bytes = 0;
     if (!name || !len || !tt::checked_mul((size_t)len, sizeof(WCHAR), &in_bytes) ||
         !tt_mem_readable(name, in_bytes)) return ERR_INVALID_PARAM_;
-    size_t worst_bytes = 0;
-    if (!tt::checked_mul((size_t)len, (size_t)5u * sizeof(WCHAR), &worst_bytes)) return ERR_OUTOFMEMORY_;
-    void *probe = malloc(worst_bytes);
-    if (!probe) return ERR_OUTOFMEMORY_;
-    free(probe);
-    std::u16string res;
-    res.reserve(len);
+    auto is_plain = [](WCHAR c) -> bool {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+               c == '_' || c == '.' || c == ':' || c == '/' || c == '@';
+    };
+    size_t out_chars = 0;
+    for (DWORD i = 0; i < len; i++) {
+        size_t add = is_plain(name[i]) ? 1u : 5u;
+        if (!tt::checked_add(out_chars, add, &out_chars) || out_chars > UINT32_MAX) return ERR_OUTOFMEMORY_;
+    }
+    size_t out_bytes = 0;
+    if (!tt::checked_mul(out_chars + 1u, sizeof(WCHAR), &out_bytes)) return ERR_OUTOFMEMORY_;
+    WCHAR *p = (WCHAR *)sechost_local_alloc(out_bytes);
+    if (!p) return ERR_OUTOFMEMORY_;
+    size_t pos = 0;
     for (DWORD i = 0; i < len; i++) {
         WCHAR c = name[i];
-        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                  c == '_' || c == '.' || c == ':' || c == '/' || c == '@';
-        if (ok) {
-            res.push_back((char16_t)c);
+        if (is_plain(c)) {
+            p[pos++] = c;
         } else {
-            res.push_back('%');
-            res.push_back((char16_t)tt_GetCharFromDigit((BYTE)((c >> 12) & 0xF)));
-            res.push_back((char16_t)tt_GetCharFromDigit((BYTE)((c >> 8) & 0xF)));
-            res.push_back((char16_t)tt_GetCharFromDigit((BYTE)((c >> 4) & 0xF)));
-            res.push_back((char16_t)tt_GetCharFromDigit((BYTE)(c & 0xF)));
+            p[pos++] = '%';
+            p[pos++] = tt_GetCharFromDigit((BYTE)((c >> 12) & 0xF));
+            p[pos++] = tt_GetCharFromDigit((BYTE)((c >> 8) & 0xF));
+            p[pos++] = tt_GetCharFromDigit((BYTE)((c >> 4) & 0xF));
+            p[pos++] = tt_GetCharFromDigit((BYTE)(c & 0xF));
         }
     }
-    WCHAR *p = (WCHAR *)sechost_local_alloc((res.size() + 1) * sizeof(WCHAR));
-    if (!p) return ERR_OUTOFMEMORY_;
-    if (!res.empty()) memcpy(p, res.data(), res.size() * sizeof(WCHAR));
-    p[res.size()] = 0;
+    p[pos] = 0;
     *out = p;
-    if (out_len) *out_len = (DWORD)res.size();
+    if (out_len) *out_len = (DWORD)pos;
     return ERR_OK_;
 }
 
@@ -3653,32 +3678,28 @@ static WINAPI DWORD tt_DecodeAttributeName(const WCHAR *name, DWORD len, WCHAR *
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERR_INVALID_PARAM_;
     *out = nullptr;
     if (out_len) { if (!tt_mem_writable(out_len, sizeof *out_len)) return ERR_INVALID_PARAM_; *out_len = 0; }
-    size_t in_bytes = 0;
+    size_t in_bytes = 0, out_bytes = 0;
     if (!name || !len || !tt::checked_mul((size_t)len, sizeof(WCHAR), &in_bytes) ||
         !tt_mem_readable(name, in_bytes)) return ERR_INVALID_PARAM_;
-    void *probe = malloc(in_bytes);
-    if (!probe) return ERR_OUTOFMEMORY_;
-    free(probe);
-    std::u16string res;
-    res.reserve(len);
+    if (!tt::checked_add(in_bytes, sizeof(WCHAR), &out_bytes)) return ERR_OUTOFMEMORY_;
+    WCHAR *p = (WCHAR *)sechost_local_alloc(out_bytes);
+    if (!p) return ERR_OUTOFMEMORY_;
+    DWORD pos = 0;
     for (DWORD i = 0; i < len; i++) {
         if (name[i] == '%' && i + 4 < len) {
             BYTE d0 = 0, d1 = 0, d2 = 0, d3 = 0;
             if (tt_GetDigitFromChar(name[i + 1], &d0) == 0 && tt_GetDigitFromChar(name[i + 2], &d1) == 0 &&
                 tt_GetDigitFromChar(name[i + 3], &d2) == 0 && tt_GetDigitFromChar(name[i + 4], &d3) == 0) {
-                res.push_back((char16_t)((d0 << 12) | (d1 << 8) | (d2 << 4) | d3));
+                p[pos++] = (WCHAR)((d0 << 12) | (d1 << 8) | (d2 << 4) | d3);
                 i += 4;
                 continue;
             }
         }
-        res.push_back((char16_t)name[i]);
+        p[pos++] = name[i];
     }
-    WCHAR *p = (WCHAR *)sechost_local_alloc((res.size() + 1) * sizeof(WCHAR));
-    if (!p) return ERR_OUTOFMEMORY_;
-    if (!res.empty()) memcpy(p, res.data(), res.size() * sizeof(WCHAR));
-    p[res.size()] = 0;
+    p[pos] = 0;
     *out = p;
-    if (out_len) *out_len = (DWORD)res.size();
+    if (out_len) *out_len = pos;
     return ERR_OK_;
 }
 
