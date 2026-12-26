@@ -500,7 +500,7 @@ enum fetch_result { FETCH_OK, FETCH_FAILED, FETCH_UNREACHABLE };
 fetch_result fetch_root_file(const std::string &url0, uint64_t deadline, tt::TryBuf &out)
 {
     out = {};
-    char buf[65536];
+    char buf[2048];
     if (__builtin_expect(tt_debug >= 2, 0)) TT_TRACE("fetch_root_file: %s\n", url0.c_str());
     if (!strncasecmp(url0.c_str(), "http://", 7) || !strncasecmp(url0.c_str(), "https://", 8)) {
         std::string url = url0, origin = url_host(url0);
@@ -1282,7 +1282,7 @@ static WINAPI BOOL tt_CertCreateCertificateChainEngine(ENGINE_CONFIG *cfg, void 
             *out = nullptr;
             return fail(E_INVALIDARG_);
         }
-        BYTE chunk[65536];
+        BYTE chunk[2048];
         for (size_t off = 0; off < sbytes;) {
             size_t take = std::min<size_t>(sbytes - off, sizeof chunk);
             if (!tt_peek_copy(chunk, (const BYTE *)snap.rghAdditionalStore + off, take)) {
@@ -1536,7 +1536,7 @@ DWORD snapshot_guest_blob(const BYTE *src, DWORD len, tt::TryBuf &dst)
 {
     if (!len) return 0;
     if (!src) return E_INVALIDARG_;
-    BYTE chunk[65536];
+    BYTE chunk[2048];
     for (DWORD off = 0; off < len;) {
         size_t take = std::min<size_t>((size_t)(len - off), sizeof chunk);
         if (!tt_peek_copy(chunk, src + off, take)) return E_INVALIDARG_;
@@ -1866,10 +1866,18 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
             !(checks & 0x1000 /* IGNORE_CERT_CN_INVALID */)) {
             if (const CERT_CONTEXT *leaf = first_cert()) {
                 size_t sn = 0;
-                if (!tt_safe_cwcsnlen(ssl_x.pwszServerName, 4096, &sn) || sn >= 4096) return fail(E_INVALIDARG_);
-                std::vector<WCHAR> sname(sn + 1, 0);
-                if (sn && !tt_peek_copy(sname.data(), ssl_x.pwszServerName, sn * sizeof(WCHAR))) return fail(E_INVALIDARG_);
-                if (!name_matches(leaf, w2u(sname.data()))) { st->dwError = CERT_E_CN_NO_MATCH_; st->lChainIndex = 0; st->lElementIndex = 0; }
+                if (!tt_peek_len(ssl_x.pwszServerName, &sn)) return fail(E_INVALIDARG_);
+                tt::TryBuf sname;
+                WCHAR chunk[1024];
+                for (size_t off = 0; off < sn;) {
+                    size_t take = std::min<size_t>(sn - off, sizeof(chunk) / sizeof(WCHAR));
+                    if (!tt_peek_copy(chunk, ssl_x.pwszServerName + off, take * sizeof(WCHAR))) return fail(E_INVALIDARG_);
+                    if (!sname.append(chunk, take * sizeof(WCHAR))) return fail(ERROR_NOT_ENOUGH_MEMORY);
+                    off += take;
+                }
+                WCHAR z = 0;
+                if (!sname.append(&z, sizeof z)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+                if (!name_matches(leaf, w2u((const WCHAR *)sname.data()))) { st->dwError = CERT_E_CN_NO_MATCH_; st->lChainIndex = 0; st->lElementIndex = 0; }
             }
         }
         break;

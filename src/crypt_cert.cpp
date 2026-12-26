@@ -1040,11 +1040,12 @@ static WINAPI BOOL tt_CryptImportPublicKeyInfoEx2(DWORD enc, const SPKI *spki, D
 
 /* ================================================================== finding certificates */
 namespace {
-std::vector<WCHAR> lower(std::vector<WCHAR> v) { for (auto &c : v) if (c < 128) c = (WCHAR)tolower((unsigned char)c); else c = (WCHAR)tt_downcase16_hot(c); return v; }
-bool wcontains(const std::vector<WCHAR> &hay, const std::vector<WCHAR> &needle)
+void lower_wchars(WCHAR *p, size_t n) { for (size_t i = 0; i < n; i++) p[i] = p[i] < 128 ? (WCHAR)tolower((unsigned char)p[i]) : (WCHAR)tt_downcase16_hot(p[i]); }
+std::vector<WCHAR> lower(std::vector<WCHAR> v) { lower_wchars(v.data(), v.size()); return v; }
+bool wcontains(const std::vector<WCHAR> &hay, const WCHAR *needle, size_t nlen)
 {
-    if (needle.empty()) return true;
-    return std::search(hay.begin(), hay.end(), needle.begin(), needle.end()) != hay.end();
+    if (!nlen) return true;
+    return std::search(hay.begin(), hay.end(), needle, needle + nlen) != hay.end();
 }
 bool has_private_key(const CERT_CONTEXT *c)
 {
@@ -1139,15 +1140,15 @@ bool match_cert(const CERT_CONTEXT *c, DWORD enc, DWORD fflags, DWORD type, cons
     case 5: { DWORD pid = 0; return para && tt_peek_copy(&pid, para, sizeof pid) && get_prop(c, pid, v); }
     case 6: return para && tt_CertComparePublicKeyInfo(1, &ci->SubjectPublicKeyInfo, (const SPKI *)para);
     case 7: case 8: {   /* NAME_STR_A / NAME_STR_W: a case-insensitive part of the name */
-        std::vector<WCHAR> needle;   /* NAME_STR_A: the ANSI code page (bug: UTF-8) */
+        tt::TryBuf nb;   /* lowercased UTF-16 needle; NAME_STR_A: the ANSI code page (bug: UTF-8) */
+        size_t nlen = 0;
         if (cmp == 7) {
             if (para) {
                 size_t nl = 0;
-                if (!tt_peek_len((const char *)para, &nl)) return false;
+                if (!tt_peek_len((const char *)para, &nl) || nl > (size_t)INT_MAX) return false;
                 tt::TryBuf sb;
-                char chunk[65536];
-                size_t off = 0;
-                while (off < nl) {
+                char chunk[2048];
+                for (size_t off = 0; off < nl;) {
                     size_t take = std::min<size_t>(nl - off, sizeof chunk);
                     if (!tt_peek_copy(chunk, (const char *)para + off, take) || !sb.append(chunk, take)) return false;
                     off += take;
@@ -1156,29 +1157,35 @@ bool match_cert(const CERT_CONTEXT *c, DWORD enc, DWORD fflags, DWORD type, cons
                 if (!sb.append(&z, 1)) return false;
                 tt::A16 na(sb.data());
                 const WCHAR *w = na.c_str();
-                while (w && *w) needle.push_back(*w++);
+                if (!w) return false;
+                WCHAR wchunk[1024];
+                while (*w) {
+                    size_t take = 0;
+                    while (take < sizeof(wchunk) / sizeof(WCHAR) && w[take]) { wchunk[take] = w[take]; take++; }
+                    lower_wchars(wchunk, take);
+                    if (!nb.append(wchunk, take * sizeof(WCHAR))) return false;
+                    w += take;
+                    nlen += take;
+                }
             }
         } else if (para) {
             size_t wl = 0, wb = 0;
             if (!tt_peek_len((const WCHAR *)para, &wl) || !tt::checked_mul(wl, sizeof(WCHAR), &wb)) return false;
-            tt::TryBuf nb;
-            WCHAR chunk[32768];
-            size_t off = 0;
-            while (off < wl) {
+            WCHAR chunk[1024];
+            for (size_t off = 0; off < wl;) {
                 size_t take = std::min<size_t>(wl - off, sizeof(chunk) / sizeof(WCHAR));
-                if (!tt_peek_copy(chunk, (const WCHAR *)para + off, take * sizeof(WCHAR)) ||
-                    !nb.append(chunk, take * sizeof(WCHAR))) return false;
+                if (!tt_peek_copy(chunk, (const WCHAR *)para + off, take * sizeof(WCHAR))) return false;
+                lower_wchars(chunk, take);
+                if (!nb.append(chunk, take * sizeof(WCHAR))) return false;
                 off += take;
             }
-            if (wl) {
-                const WCHAR *wp = (const WCHAR *)nb.data();
-                needle.assign(wp, wp + wl);
-            }
+            nlen = wl;
         }
+        const WCHAR *np = (const WCHAR *)nb.data();
         std::vector<WCHAR> hay = name_to_str(name, 1 /* CERT_SIMPLE_NAME_STR */);
-        if (wcontains(lower(hay), lower(needle))) return true;
+        if (wcontains(lower(hay), np, nlen)) return true;
         hay = name_to_str(name, 3 | 0x10000000);
-        return wcontains(lower(hay), lower(needle));
+        return wcontains(lower(hay), np, nlen);
     }
     case 9: { DWORD spec = 0, want_spec = 0; DWORD l = 4; typedef BOOL (WINAPI *gp_t)(const CERT_CONTEXT *, DWORD, void *, DWORD *);
               return para && tt_peek_copy(&want_spec, para, sizeof want_spec) &&

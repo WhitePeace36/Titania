@@ -31,7 +31,6 @@ using namespace cr;
 
 namespace {
 
-constexpr DWORD MAX_PATH_ = 260;
 constexpr DWORD ERROR_INSUFFICIENT_BUFFER_ = 122;
 constexpr DWORD ERROR_FILE_NOT_FOUND_ = 2;
 constexpr DWORD TRUST_E_SUBJECT_FORM_UNKNOWN_ = 0x800B0003;
@@ -173,6 +172,41 @@ void sip_cache_invalidate(GUID_ g)
     }
 }
 
+bool read_reg_wstr_try(HANDLE key, const WCHAR *val_name, tt::TryBuf &out)
+{
+    out = {};
+    if (!key || !val_name) return false;
+    auto rquery = (reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    if (!rquery) return false;
+    DWORD type = 0, sz = 0;
+    if (rquery(key, val_name, nullptr, &type, nullptr, &sz) != 0) return false;
+    if ((type != 1 /* REG_SZ */ && type != 2 /* REG_EXPAND_SZ */) || sz < sizeof(WCHAR)) return false;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        size_t alloc_sz = 0;
+        if (!tt::checked_add((size_t)sz, sizeof(WCHAR), &alloc_sz)) return false;
+        BYTE *raw = (BYTE *)malloc(alloc_sz);
+        if (!raw) return false;
+        DWORD qsz = sz;
+        LONG r = rquery(key, val_name, nullptr, &type, raw, &qsz);
+        if (r == 234 /* ERROR_MORE_DATA */) {
+            free(raw);
+            sz = qsz;
+            continue;
+        }
+        if (r != 0 || (type != 1 && type != 2) || qsz < sizeof(WCHAR)) {
+            free(raw);
+            return false;
+        }
+        size_t chars = qsz / sizeof(WCHAR);
+        WCHAR *w = (WCHAR *)raw;
+        w[chars] = 0;
+        bool ok = w[0] != 0 && out.append(w, (chars + 1) * sizeof(WCHAR));
+        free(raw);
+        return ok;
+    }
+    return false;
+}
+
 void *load_sip_reg_func(const GUID_ &g, const char *func_subkey,
                         std::vector<std::pair<std::string, HANDLE>> &loaded_mods, HANDLE *out_mod = nullptr)
 {
@@ -181,11 +215,13 @@ void *load_sip_reg_func(const GUID_ &g, const char *func_subkey,
     auto rclose = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
     HANDLE k = nullptr;
     if (ropen((HANDLE)(ULONG_PTR)0x80000002 /* HKLM */, path.data(), 0, 0x20019 /* KEY_READ */, &k) != 0) return nullptr;
-    WCHAR dll[MAX_PATH_] = {}, fn[MAX_PATH_] = {};
-    bool ok1 = read_reg_wstr(k, (const WCHAR *)u"Dll", dll, MAX_PATH_);
-    bool ok2 = read_reg_wstr(k, (const WCHAR *)u"FuncName", fn, MAX_PATH_);
+    tt::TryBuf dll_buf, fn_buf;
+    bool ok1 = read_reg_wstr_try(k, (const WCHAR *)u"Dll", dll_buf);
+    bool ok2 = read_reg_wstr_try(k, (const WCHAR *)u"FuncName", fn_buf);
     rclose(k);
     if (!ok1 || !ok2) return nullptr;
+    const WCHAR *dll = (const WCHAR *)dll_buf.data();
+    const WCHAR *fn = (const WCHAR *)fn_buf.data();
 
     std::string dll8 = w2u(dll);
     HANDLE mod = nullptr;
@@ -273,7 +309,7 @@ HANDLE open_subject_rw(const SIP_SUBJECTINFO_ *si, bool *opened)
         return nullptr;
     }
     tt::TryBuf path_snap;
-    WCHAR chunk[32768];
+    WCHAR chunk[1024];
     for (size_t off = 0; off < fn_len;) {
         size_t take = std::min<size_t>(fn_len - off, sizeof(chunk) / sizeof(WCHAR));
         if (!tt_peek_copy(chunk, si->pwsFileName + off, take * sizeof(WCHAR))) {
@@ -380,14 +416,34 @@ bool compute_subject_digest_fd(const SIP_SUBJECTINFO_ *si, int fd, uint64_t fsiz
 /* 0 or the error */
 LONG write_sip_reg_entry(tt::RegSet &reg, const GUID_ &g, const char *func_subkey, const WCHAR *dll, const WCHAR *func_name)
 {
-    size_t dl = 0, fl = 0;
+    size_t dl = 0, fl = 0, dl_elems = 0, fl_elems = 0, dl_bytes = 0, fl_bytes = 0;
     if (!func_name) return 0;
-    if (!tt_safe_cwcsnlen(func_name, 1024, &fl)) return ERROR_ACCESS_DENIED;
+    if (!tt_peek_len(func_name, &fl)) return ERROR_ACCESS_DENIED;
     if (fl == 0) return 0;
-    if (!dll || !tt_safe_cwcsnlen(dll, 1024, &dl) || dl == 0) return ERROR_ACCESS_DENIED;
+    if (!dll || !tt_peek_len(dll, &dl) || dl == 0) return ERROR_ACCESS_DENIED;
+    if (!tt::checked_add(dl, (size_t)1, &dl_elems) || !tt::checked_mul(dl_elems, sizeof(WCHAR), &dl_bytes) ||
+        !tt::checked_add(fl, (size_t)1, &fl_elems) || !tt::checked_mul(fl_elems, sizeof(WCHAR), &fl_bytes) ||
+        dl_bytes > UINT32_MAX || fl_bytes > UINT32_MAX)
+        return ERROR_NOT_ENOUGH_MEMORY;
+    tt::TryBuf dll_snap, fn_snap;
+    WCHAR chunk[1024];
+    for (size_t off = 0; off < dl;) {
+        size_t take = std::min<size_t>(dl - off, sizeof(chunk) / sizeof(WCHAR));
+        if (!tt_peek_copy(chunk, dll + off, take * sizeof(WCHAR))) return ERROR_ACCESS_DENIED;
+        if (!dll_snap.append(chunk, take * sizeof(WCHAR))) return ERROR_NOT_ENOUGH_MEMORY;
+        off += take;
+    }
+    for (size_t off = 0; off < fl;) {
+        size_t take = std::min<size_t>(fl - off, sizeof(chunk) / sizeof(WCHAR));
+        if (!tt_peek_copy(chunk, func_name + off, take * sizeof(WCHAR))) return ERROR_ACCESS_DENIED;
+        if (!fn_snap.append(chunk, take * sizeof(WCHAR))) return ERROR_NOT_ENOUGH_MEMORY;
+        off += take;
+    }
+    WCHAR z = 0;
+    if (!dll_snap.append(&z, sizeof z) || !fn_snap.append(&z, sizeof z)) return ERROR_NOT_ENOUGH_MEMORY;
     LONG r = reg.open((HANDLE)(ULONG_PTR)0x80000002, u2w(std::string(SIP_REG_PREFIX) + func_subkey + "\\" + guid_to_braced_upper(g)));
-    if (!r) r = reg.set(u"Dll", 1, dll, (dl + 1) * 2);
-    if (!r) r = reg.set(u"FuncName", 1, func_name, (fl + 1) * 2);
+    if (!r) r = reg.set(u"Dll", 1, dll_snap.data(), dl_bytes);
+    if (!r) r = reg.set(u"FuncName", 1, fn_snap.data(), fl_bytes);
     return r;
 }
 
@@ -424,11 +480,13 @@ bool try_custom_is_my_file_type(const char *subkey, bool by_name, HANDLE hFile, 
     for (size_t i = 0; !found && i < subs->size(); i++) {
         HANDLE sk = nullptr;
         if (ropen(k, (const WCHAR *)(*subs)[i].c_str(), 0, 0x20019, &sk) != 0) continue;
-        WCHAR dll[MAX_PATH_] = {}, fn[MAX_PATH_] = {};
-        bool ok1 = read_reg_wstr(sk, (const WCHAR *)u"Dll", dll, MAX_PATH_);
-        bool ok2 = read_reg_wstr(sk, (const WCHAR *)u"FuncName", fn, MAX_PATH_);
+        tt::TryBuf dll_buf, fn_buf;
+        bool ok1 = read_reg_wstr_try(sk, (const WCHAR *)u"Dll", dll_buf);
+        bool ok2 = read_reg_wstr_try(sk, (const WCHAR *)u"FuncName", fn_buf);
         rclose(sk);
         if (!ok1 || !ok2) continue;
+        const WCHAR *dll = (const WCHAR *)dll_buf.data();
+        const WCHAR *fn = (const WCHAR *)fn_buf.data();
         HANDLE mod = pload(dll);
         if (!mod) continue;
         /* FreeLibrary runs guest DllMain(DLL_PROCESS_DETACH), so at_end must stay false. */
@@ -472,7 +530,7 @@ static WINAPI BOOL tt_CryptSIPGetCaps(SIP_SUBJECTINFO_ *pSubjInfo, SIP_CAP_SET_V
 static bool valid_nonempty_wstr(const WCHAR *s)
 {
     size_t n = 0;
-    return s && tt_safe_cwcsnlen(s, 1024, &n) && n > 0;
+    return s && tt_peek_len(s, &n) && n > 0;
 }
 
 static WINAPI BOOL tt_CryptSIPAddProvider(SIP_ADD_NEWPROVIDER_ *psNewProv)
@@ -749,7 +807,7 @@ static bool pe_get_cert_entry_fd(int fd, uint64_t fsize, DWORD index,
             if (payload_out && wl > 8) {
                 uint32_t rem = wl - 8;
                 uint64_t pos = cur + 8;
-                unsigned char chunk[8192];
+                unsigned char chunk[2048];
                 while (rem > 0) {
                     size_t n = rem < sizeof chunk ? rem : sizeof chunk;
                     if (!tt_pread_all(fd, chunk, n, pos)) return false;

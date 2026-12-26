@@ -341,7 +341,7 @@ static bool read_wstr_utf8(const WCHAR *w, std::string &out)
     size_t n = 0;
     if (!tt_peek_len(w, &n) || n == 0) return false;
     tt::TryBuf tmp;
-    WCHAR chunk[32768];
+    WCHAR chunk[1024];
     for (size_t off = 0; off < n;) {
         size_t take = std::min<size_t>(n - off, sizeof(chunk) / sizeof(WCHAR));
         if (!tt_peek_copy(chunk, w + off, take * sizeof(WCHAR)) || !tmp.append(chunk, take * sizeof(WCHAR))) return false;
@@ -353,23 +353,47 @@ static bool read_wstr_utf8(const WCHAR *w, std::string &out)
     return !out.empty();
 }
 
-static bool copy_opt_guest_pw(const WCHAR *pw, std::vector<WCHAR> &out)
+struct CleanWStr {
+    WCHAR *p = nullptr;
+    size_t bytes = 0;
+    CleanWStr() = default;
+    ~CleanWStr() { reset(); }
+    CleanWStr(const CleanWStr &) = delete;
+    CleanWStr &operator=(const CleanWStr &) = delete;
+    void reset() {
+        if (p) { explicit_bzero(p, bytes); free(p); p = nullptr; bytes = 0; }
+    }
+    const WCHAR *data() const { return p; }
+};
+
+static bool copy_opt_guest_pw(const WCHAR *pw, CleanWStr &out, bool *oom_out = nullptr)
 {
-    out.clear();
+    if (oom_out) *oom_out = false;
+    out.reset();
     if (!pw) return true;
-    size_t n = 0;
+    size_t n = 0, elems = 0, bytes = 0;
     if (!tt_peek_len(pw, &n)) return false;
-    tt::TryBuf tmp;
-    WCHAR chunk[32768];
+    if (!tt::checked_add(n, (size_t)1, &elems) || !tt::checked_mul(elems, sizeof(WCHAR), &bytes)) {
+        if (oom_out) *oom_out = true;
+        return false;
+    }
+    WCHAR *buf = (WCHAR *)malloc(bytes);
+    if (!buf) {
+        if (oom_out) *oom_out = true;
+        return false;
+    }
     for (size_t off = 0; off < n;) {
-        size_t take = std::min<size_t>(n - off, sizeof(chunk) / sizeof(WCHAR));
-        if (!tt_peek_copy(chunk, pw + off, take * sizeof(WCHAR)) || !tmp.append(chunk, take * sizeof(WCHAR))) return false;
+        size_t take = std::min<size_t>(n - off, 1024u);
+        if (!tt_peek_copy(buf + off, pw + off, take * sizeof(WCHAR))) {
+            explicit_bzero(buf, bytes);
+            free(buf);
+            return false;
+        }
         off += take;
     }
-    WCHAR z = 0;
-    if (!tmp.append(&z, sizeof z)) return false;
-    const WCHAR *wp = (const WCHAR *)tmp.data();
-    out.assign(wp, wp + n + 1);
+    buf[n] = 0;
+    out.p = buf;
+    out.bytes = bytes;
     return true;
 }
 
@@ -403,14 +427,18 @@ static bool read_host_file_try(const WCHAR *win_path, tt::TryBuf &out)
     free(up);
     if (fd < 0) return false;
     if (st.st_size < 0) { close(fd); return false; }
-    BYTE chunk[65536];
+    BYTE stack_chunk[2048];
+    BYTE *heap_chunk = (BYTE *)malloc(65536);
+    BYTE *chunk = heap_chunk ? heap_chunk : stack_chunk;
+    size_t chunk_sz = heap_chunk ? 65536u : sizeof(stack_chunk);
     bool ok = true;
     for (;;) {
-        ssize_t r = tt_read_some_fd(fd, chunk, sizeof(chunk));
+        ssize_t r = tt_read_some_fd(fd, chunk, chunk_sz);
         if (r < 0) { ok = false; break; }
         if (r == 0) break;
         if (!out.append(chunk, (size_t)r)) { ok = false; break; }
     }
+    free(heap_chunk);
     close(fd);
     return ok;
 }
@@ -986,13 +1014,18 @@ static WINAPI BOOL tt_CryptUIWizImport(DWORD dwFlags, HWND hwndParent, const WCH
             tt_set_last_error(ERROR_FILE_NOT_FOUND);
             break;
         }
+        if (data.size() > UINT32_MAX) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            break;
+        }
         cr::BLOB blob{ (DWORD)data.size(), (BYTE *)data.data() };
         auto pPfxIs = c32_fn<pfx_is_t>("PFXIsPFXBlob");
         auto pPfxImp = c32_fn<pfx_imp_t>("PFXImportCertStore");
         if (pPfxIs && pPfxImp && pPfxIs(&blob)) {
-            std::vector<WCHAR> pw_copy;
-            if (!copy_opt_guest_pw(src.pwszPassword, pw_copy)) {
-                tt_set_last_error(E_INVALIDARG_U32_);
+            CleanWStr pw_copy;
+            bool pw_oom = false;
+            if (!copy_opt_guest_pw(src.pwszPassword, pw_copy, &pw_oom)) {
+                tt_set_last_error(pw_oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_U32_);
             } else {
                 void *pfx_store = pPfxImp(&blob, src.pwszPassword ? pw_copy.data() : nullptr, src.dwFlags);
                 if (pfx_store) {
@@ -1004,7 +1037,6 @@ static WINAPI BOOL tt_CryptUIWizImport(DWORD dwFlags, HWND hwndParent, const WCH
                     pCloseStore(pfx_store, 0);
                 }
             }
-            if (!pw_copy.empty()) explicit_bzero(pw_copy.data(), pw_copy.size() * sizeof(WCHAR));
         } else {
             using mk_crl_t = const cr::CRL_CONTEXT *(WINAPI *)(DWORD, const BYTE *, DWORD);
             using mk_ctl_t = const cr::CTL_CONTEXT *(WINAPI *)(DWORD, const BYTE *, DWORD);
@@ -1182,23 +1214,29 @@ static WINAPI BOOL tt_CryptUIWizExport(DWORD dwFlags, HWND hwndParent, const WCH
                 ok = save_store_blob(tmp, CERT_STORE_SAVE_AS_STORE_);
             } else if (fmt == CRYPTUI_WIZ_EXPORT_FMT_PFX_) {
                 auto pPfxExp = c32_fn<pfx_exp_t>("PFXExportCertStoreEx");
-                std::vector<WCHAR> pw_copy;
+                CleanWStr pw_copy;
+                bool pw_oom = false;
                 if (!pPfxExp) { tt_set_last_error(ERROR_NOT_SUPPORTED); ok = FALSE; }
-                else if (!copy_opt_guest_pw(cci.pwszPassword, pw_copy)) { tt_set_last_error(E_INVALIDARG_U32_); ok = FALSE; }
+                else if (!copy_opt_guest_pw(cci.pwszPassword, pw_copy, &pw_oom)) { tt_set_last_error(pw_oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_U32_); ok = FALSE; }
                 else {
                     const WCHAR *pw_ptr = cci.pwszPassword ? pw_copy.data() : nullptr;
                     cr::BLOB pfx{ 0, nullptr };
                     DWORD pf = cci.fExportPrivateKeys ? EXPORT_PRIVATE_KEYS_ : 0u;
                     ok = pPfxExp(tmp, &pfx, pw_ptr, nullptr, pf) && pfx.cbData > 0;
                     if (ok) {
-                        std::vector<BYTE> buf(pfx.cbData);
-                        pfx.pbData = buf.data();
-                        ok = pPfxExp(tmp, &pfx, pw_ptr, nullptr, pf) &&
-                             write_host_file(info.pwszExportFileName, buf.data(), pfx.cbData);
-                        explicit_bzero(buf.data(), buf.size());
+                        BYTE *buf = (BYTE *)malloc(pfx.cbData);
+                        if (!buf) {
+                            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                            ok = FALSE;
+                        } else {
+                            pfx.pbData = buf;
+                            ok = pPfxExp(tmp, &pfx, pw_ptr, nullptr, pf) &&
+                                 write_host_file(info.pwszExportFileName, buf, pfx.cbData);
+                            explicit_bzero(buf, pfx.cbData);
+                            free(buf);
+                        }
                     }
                 }
-                if (!pw_copy.empty()) explicit_bzero(pw_copy.data(), pw_copy.size() * sizeof(WCHAR));
             } else {
                 tt_set_last_error(E_INVALIDARG_U32_);
                 ok = FALSE;
@@ -1298,19 +1336,27 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
             tt_set_last_error(E_INVALIDARG_U32_);
             return FALSE;
         }
-        BYTE chunk[65536];
+        BYTE stack_chunk[2048];
+        BYTE *heap_chunk = (BYTE *)malloc(65536);
+        BYTE *chunk = heap_chunk ? heap_chunk : stack_chunk;
+        size_t chunk_sz = heap_chunk ? 65536u : sizeof(stack_chunk);
+        bool copy_ok = true;
         for (DWORD off = 0; off < bi.cbBlob;) {
-            size_t take = std::min<size_t>((size_t)(bi.cbBlob - off), sizeof chunk);
+            size_t take = std::min<size_t>((size_t)(bi.cbBlob - off), chunk_sz);
             if (!tt_peek_copy(chunk, bi.pbBlob + off, take)) {
                 tt_set_last_error(E_INVALIDARG_U32_);
-                return FALSE;
+                copy_ok = false;
+                break;
             }
             if (!subject_data.append(chunk, take)) {
                 tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-                return FALSE;
+                copy_ok = false;
+                break;
             }
             off += (DWORD)take;
         }
+        free(heap_chunk);
+        if (!copy_ok) return FALSE;
     } else if (info.dwSubjectChoice == CRYPTUI_WIZ_DS_FILE_) {
         subject_fd = info.pwszFileName ? open_host_file_ro(info.pwszFileName) : -1;
         if (subject_fd < 0) {
@@ -1489,16 +1535,20 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
                 void *hMsg = pOpen(X509_ASN_ENCODING_ | PKCS_7_ASN_ENCODING_, 4u /* CMSG_DETACHED_FLAG */,
                                    2u /* CMSG_SIGNED */, &sinfo, nullptr, nullptr);
                 if (hMsg) {
-                    BYTE chunk[65536];
+                    BYTE stack_chunk[2048];
+                    BYTE *heap_chunk = (BYTE *)malloc(65536);
+                    BYTE *chunk = heap_chunk ? heap_chunk : stack_chunk;
+                    size_t chunk_sz = heap_chunk ? 65536u : sizeof(stack_chunk);
                     uint64_t off = 0;
                     bool stream_ok = true;
                     for (;;) {
-                        ssize_t r = tt_pread_some(subj_fd_guard.fd, chunk, sizeof(chunk), off);
+                        ssize_t r = tt_pread_some(subj_fd_guard.fd, chunk, chunk_sz, off);
                         if (r < 0) { tt_set_last_error(30u /* ERROR_READ_FAULT */); stream_ok = false; break; }
                         if (r == 0) break;
                         if (!pUpd(hMsg, chunk, (DWORD)r, FALSE)) { stream_ok = false; break; }
                         off += (uint64_t)r;
                     }
+                    free(heap_chunk);
                     BYTE empty = 0;
                     if (stream_ok && pUpd(hMsg, &empty, 0, TRUE) && pPrm(hMsg, 2u /* CMSG_CONTENT_PARAM */, 0, nullptr, &sig_len) && sig_len > 0) {
                         sig = (BYTE *)malloc(sig_len);

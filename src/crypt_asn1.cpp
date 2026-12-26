@@ -3200,7 +3200,7 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
     if (x500) {
         size_t n = 0;
         if (!tt_peek_len(x500, &n)) return fail(E_ACCESS_VIOLATION);
-        WCHAR chunk[32768];
+        WCHAR chunk[1024];
         size_t off = 0;
         while (off < n) {
             size_t take = std::min<size_t>(n - off, sizeof(chunk) / sizeof(WCHAR));
@@ -3317,8 +3317,9 @@ static WINAPI BOOL tt_CertStrToNameA(DWORD enc, const char *x500, DWORD type, vo
     if (!x500) return fail(ERROR_INVALID_PARAMETER);
     size_t an = 0;
     if (!tt_peek_len(x500, &an)) return fail(E_ACCESS_VIOLATION);
+    if (an > (size_t)INT_MAX) return fail(ERROR_NOT_ENOUGH_MEMORY);
     tt::TryBuf x500_a;
-    char achunk[65536];
+    char achunk[2048];
     for (size_t off = 0; off < an;) {
         size_t take = std::min<size_t>(an - off, sizeof achunk);
         if (!tt_peek_copy(achunk, x500 + off, take)) return fail(E_ACCESS_VIOLATION);
@@ -3328,11 +3329,17 @@ static WINAPI BOOL tt_CertStrToNameA(DWORD enc, const char *x500, DWORD type, vo
     char az = 0;
     if (!x500_a.append(&az, 1)) return fail(ERROR_NOT_ENOUGH_MEMORY);
     tt::A16 w(x500_a.data());   /* the ANSI code page (bug: UTF-8) */
+    if (!w.c_str()) return fail(ERROR_NOT_ENOUGH_MEMORY);
     const WCHAR *e = nullptr;
     BOOL r = str_to_name(enc, w.c_str(), type, out, len, &e);
-    if (!r && err && e) {   /* map the error position back to the narrow string */
-        tt::A8 pre(w.c_str(), (int)(e - w.c_str()));
-        *err = x500 + strlen(pre.c_str() ? pre.c_str() : "");
+    if (!r && err && e && e >= w.c_str()) {   /* map the error position back to the narrow string */
+        size_t off_w = (size_t)(e - w.c_str());
+        if (off_w <= (size_t)INT_MAX) {
+            tt::A8 pre(w.c_str(), (int)off_w);
+            *err = x500 + strlen(pre.c_str() ? pre.c_str() : "");
+        } else {
+            *err = x500;
+        }
     }
     return r;
 }

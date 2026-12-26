@@ -227,6 +227,31 @@ static void test_crypt_asn1_caps(void)
                   (int)ok, (unsigned long)der_cb, (unsigned long)GetLastError());
             free(x500);
         }
+
+        /* 2d. CertStrToNameA > 65536 chars + error position mapping */
+        char *x500a = (char *)malloc(cn_len + 32);
+        CHECK(x500a != NULL, "alloc 70000-char ANSI X500 string");
+        if (x500a) {
+            memcpy(x500a, "CN=", 3);
+            memset(x500a + 3, 'R', cn_len);
+            x500a[3 + cn_len] = 0;
+            DWORD der_cb = 0;
+            BOOL ok = CertStrToNameA(X509_ASN_ENCODING, x500a, CERT_X500_NAME_STR,
+                                     NULL, NULL, &der_cb, NULL);
+            CHECK(ok && der_cb > cn_len,
+                  "crypt_asn1: CertStrToNameA >65536 chars failed ok=%d der_cb=%lu gle=0x%lx",
+                  (int)ok, (unsigned long)der_cb, (unsigned long)GetLastError());
+            /* Syntax error past 65536 chars maps err pointer back into x500a */
+            memcpy(x500a + 3 + cn_len, ",BADKEY=1", 10);
+            const char *err_p = NULL;
+            der_cb = 0;
+            ok = CertStrToNameA(X509_ASN_ENCODING, x500a, CERT_X500_NAME_STR,
+                                NULL, NULL, &der_cb, &err_p);
+            CHECK(!ok && err_p >= x500a + 3 + cn_len,
+                  "crypt_asn1: CertStrToNameA >65536 err mapping failed ok=%d off=%td",
+                  (int)ok, err_p ? (ptrdiff_t)(err_p - x500a) : (ptrdiff_t)-1);
+            free(x500a);
+        }
     }
 }
 
@@ -388,6 +413,65 @@ static void test_crypt_chain_caps(PCCERT_CONTEXT cert)
         }
     }
 
+    /* 3d. CertVerifyCertificateChainPolicy(SSL) pwszServerName > 4096 WCHARs -> CERT_E_CN_NO_MATCH (not E_INVALIDARG) */
+    {
+        CERT_CHAIN_PARA cpara;
+        memset(&cpara, 0, sizeof(cpara));
+        cpara.cbSize = sizeof(cpara);
+        PCCERT_CHAIN_CONTEXT ch = NULL;
+        if (CertGetCertificateChain(NULL, cert, NULL, ms, &cpara, 0, NULL, &ch) && ch) {
+            WCHAR *long_host = (WCHAR *)malloc(5001 * sizeof(WCHAR));
+            if (long_host) {
+                for (int i = 0; i < 5000; i++) long_host[i] = L'h';
+                long_host[5000] = 0;
+                SSL_EXTRA_CERT_CHAIN_POLICY_PARA sslp;
+                memset(&sslp, 0, sizeof(sslp));
+                sslp.cbSize = sizeof(sslp);
+                sslp.dwAuthType = AUTHTYPE_SERVER;
+                sslp.fdwChecks = 0x00000100u /* SECURITY_FLAG_IGNORE_UNKNOWN_CA */;
+                sslp.pwszServerName = long_host;
+                CERT_CHAIN_POLICY_PARA pp;
+                memset(&pp, 0, sizeof(pp));
+                pp.cbSize = sizeof(pp);
+                pp.pvExtraPolicyPara = &sslp;
+                CERT_CHAIN_POLICY_STATUS ps;
+                memset(&ps, 0, sizeof(ps));
+                ps.cbSize = sizeof(ps);
+                BOOL ok = CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, ch, &pp, &ps);
+                CHECK(ok && ps.dwError == (DWORD)CERT_E_CN_NO_MATCH,
+                      "crypt_chain: SSL policy >4096-char pwszServerName failed ok=%d err=0x%lx gle=0x%lx",
+                      (int)ok, (unsigned long)ps.dwError, (unsigned long)GetLastError());
+                free(long_host);
+            }
+            CertFreeCertificateChain(ch);
+        }
+    }
+
+    /* 3e. CertFindCertificateInStore NAME_STR_A / NAME_STR_W with >32768-char needle (fallible TryBuf, no false match) */
+    {
+        const size_t nlen = 40000;
+        char *na = (char *)malloc(nlen + 1);
+        WCHAR *nw = (WCHAR *)malloc((nlen + 1) * sizeof(WCHAR));
+        if (na && nw) {
+            memset(na, 'Z', nlen); na[nlen] = 0;
+            for (size_t i = 0; i < nlen; i++) nw[i] = L'Z';
+            nw[nlen] = 0;
+            PCCERT_CONTEXT fa = CertFindCertificateInStore(ms, X509_ASN_ENCODING, 0, CERT_FIND_SUBJECT_STR_A, na, NULL);
+            PCCERT_CONTEXT fw = CertFindCertificateInStore(ms, X509_ASN_ENCODING, 0, CERT_FIND_SUBJECT_STR_W, nw, NULL);
+            PCCERT_CONTEXT ok_a = CertFindCertificateInStore(ms, X509_ASN_ENCODING, 0, CERT_FIND_SUBJECT_STR_A, "titaniah18crycap", NULL);
+            PCCERT_CONTEXT ok_w = CertFindCertificateInStore(ms, X509_ASN_ENCODING, 0, CERT_FIND_SUBJECT_STR_W, L"TITANIAH18CRYCAP", NULL);
+            CHECK(fa == NULL && fw == NULL && ok_a != NULL && ok_w != NULL,
+                  "crypt_cert: CertFindCertificateInStore STR_A/W >32768 failed fa=%p fw=%p ok_a=%p ok_w=%p",
+                  (void *)fa, (void *)fw, (void *)ok_a, (void *)ok_w);
+            if (fa) CertFreeCertificateContext(fa);
+            if (fw) CertFreeCertificateContext(fw);
+            if (ok_a) CertFreeCertificateContext(ok_a);
+            if (ok_w) CertFreeCertificateContext(ok_w);
+        }
+        free(na);
+        free(nw);
+    }
+
     CertCloseStore(ms, 0);
 }
 
@@ -472,6 +556,34 @@ static void test_crypt_sip_caps(void)
                   (int)ok, (unsigned long)idx, (long long)fsz.QuadPart, (unsigned long)GetLastError());
             CloseHandle(hf);
             DeleteFileW(cat_path);
+        }
+    }
+
+    /* 4d. CryptSIPAddProvider with >1024-WCHAR DLL path (no 260/1024 cap) */
+    {
+        static const GUID guid_custom = { 0x18181440, 0x1234, 0x5678, { 0x9A, 0xBC, 0xDE, 0xF0, 0x11, 0x22, 0x33, 0x44 } };
+        const size_t plen = 1200;
+        WCHAR *long_dll = (WCHAR *)malloc((plen + 16) * sizeof(WCHAR));
+        if (long_dll) {
+            wcscpy(long_dll, L"C:\\");
+            size_t p = 3;
+            while (p + 8 < plen) { memcpy(long_dll + p, L"dir1234\\", 8 * sizeof(WCHAR)); p += 8; }
+            wcscpy(long_dll + p, L"sip.dll");
+            SIP_ADD_NEWPROVIDER prov;
+            memset(&prov, 0, sizeof(prov));
+            prov.cbStruct = sizeof(prov);
+            prov.pgSubject = (GUID *)&guid_custom;
+            prov.pwszDLLFileName = long_dll;
+            prov.pwszGetFuncName = (WCHAR *)L"SipGet";
+            prov.pwszPutFuncName = (WCHAR *)L"SipPut";
+            prov.pwszCreateFuncName = (WCHAR *)L"SipCreate";
+            prov.pwszVerifyFuncName = (WCHAR *)L"SipVerify";
+            prov.pwszRemoveFuncName = (WCHAR *)L"SipRemove";
+            BOOL add_ok = CryptSIPAddProvider(&prov);
+            CHECK(add_ok, "crypt_sip: CryptSIPAddProvider >1024-WCHAR DLL path failed gle=0x%lx",
+                  (unsigned long)GetLastError());
+            if (add_ok) CryptSIPRemoveProvider((GUID *)&guid_custom);
+            free(long_dll);
         }
     }
 
@@ -727,6 +839,20 @@ static void test_cryptnet_caps(HCRYPTPROV ca_prov, PCCERT_CONTEXT ca_cert)
                   "cryptnet: CryptRetrieveObjectByUrlW explicit caller max 1024 unexpectedly succeeded");
             if (ba) LocalFree(ba);
 
+            /* CryptRetrieveObjectByUrlA snapshot path */
+            typedef BOOL (WINAPI *pfn_RetrA)(LPCSTR, LPCSTR, DWORD, DWORD, LPVOID *, HANDLE, void *, void *, void *);
+            pfn_RetrA pRetrA = (pfn_RetrA)(void *)GetProcAddress(hcn, "CryptRetrieveObjectByUrlA");
+            if (pRetrA) {
+                char furl_a[MAX_PATH + 32];
+                WideCharToMultiByte(CP_ACP, 0, furl, -1, furl_a, sizeof(furl_a), NULL, NULL);
+                ba = NULL;
+                ok = pRetrA(furl_a, NULL, CRYPT_DONT_CACHE_RESULT, 0, (LPVOID *)&ba, NULL, NULL, NULL, NULL);
+                CHECK(ok && ba && ba->cBlob == 1 && ba->rgBlob[0].cbData == sz65,
+                      "cryptnet: CryptRetrieveObjectByUrlA 65 MiB failed ok=%d gle=0x%lx",
+                      (int)ok, (unsigned long)GetLastError());
+                if (ba) LocalFree(ba);
+            }
+
             DeleteFileW(fpath);
         }
     }
@@ -877,6 +1003,51 @@ typedef struct {
 typedef BOOL (WINAPI *pfn_CryptUIWizDigitalSign)(DWORD, HWND, LPCWSTR, const MY_DS_INFO *, MY_DS_CTX **);
 typedef BOOL (WINAPI *pfn_CryptUIWizFreeDigitalSignContext)(MY_DS_CTX *);
 
+struct cryptui_small_stack_arg {
+    pfn_CryptUIWizDigitalSign pSign;
+    pfn_CryptUIWizFreeDigitalSignContext pFree;
+    PCCERT_CONTEXT cert;
+    const WCHAR *file_path;
+    int blob_ok;
+    int file_ok;
+};
+
+static DWORD WINAPI cryptui_small_stack_thread(LPVOID param)
+{
+    struct cryptui_small_stack_arg *a = (struct cryptui_small_stack_arg *)param;
+    BYTE msg[32] = "sib-stk64k-1-small-stack-test!!";
+    MY_DS_BLOB_INFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.dwSize = sizeof(bi);
+    bi.cbBlob = sizeof(msg);
+    bi.pbBlob = msg;
+    MY_DS_INFO di;
+    memset(&di, 0, sizeof(di));
+    di.dwSize = sizeof(di);
+    di.dwSubjectChoice = 2;
+    di.pSignBlobInfo = &bi;
+    di.dwSigningCertChoice = 1;
+    di.pSigningCertContext = a->cert;
+    MY_DS_CTX *ctx = NULL;
+    if (a->pSign(1, NULL, NULL, &di, &ctx) && ctx && ctx->cbBlob > 0) {
+        a->blob_ok = 1;
+        a->pFree(ctx);
+    }
+
+    memset(&di, 0, sizeof(di));
+    di.dwSize = sizeof(di);
+    di.dwSubjectChoice = 1; /* CRYPTUI_WIZ_DIGITAL_SIGN_FILE */
+    di.pwszFileName = a->file_path;
+    di.dwSigningCertChoice = 1;
+    di.pSigningCertContext = a->cert;
+    ctx = NULL;
+    if (a->pSign(1, NULL, NULL, &di, &ctx) && ctx && ctx->cbBlob > 0) {
+        a->file_ok = 1;
+        a->pFree(ctx);
+    }
+    return 0;
+}
+
 static void test_cryptui_caps(PCCERT_CONTEXT cert)
 {
     HMODULE hui = LoadLibraryA("cryptui.dll");
@@ -955,6 +1126,37 @@ static void test_cryptui_caps(PCCERT_CONTEXT cert)
         }
     }
 
+    /* 6c. SIB-STK64K-1: CryptUIWizDigitalSign (blob + file) on a 4 KiB-commit thread */
+    {
+        WCHAR tdir[MAX_PATH], sfpath[MAX_PATH];
+        GetTempPathW(MAX_PATH, tdir);
+        _snwprintf(sfpath, MAX_PATH, L"%ls\\h18_stk64k_%lu.bin", tdir, (unsigned long)GetCurrentProcessId());
+        HANDLE hf = CreateFileW(sfpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            BYTE payload[64] = "small-stack-file-sign-payload";
+            DWORD wr = 0;
+            WriteFile(hf, payload, sizeof(payload), &wr, NULL);
+            CloseHandle(hf);
+
+            struct cryptui_small_stack_arg arg;
+            memset(&arg, 0, sizeof(arg));
+            arg.pSign = pSign;
+            arg.pFree = pFree;
+            arg.cert = cert;
+            arg.file_path = sfpath;
+            HANDLE th = CreateThread(NULL, 4096, cryptui_small_stack_thread, &arg, 0, NULL);
+            CHECK(th != NULL, "CreateThread(4096) for SIB-STK64K-1");
+            if (th) {
+                DWORD wrc = WaitForSingleObject(th, 15000);
+                CloseHandle(th);
+                CHECK(wrc == WAIT_OBJECT_0 && arg.blob_ok && arg.file_ok,
+                      "SIB-STK64K-1: CryptUIWizDigitalSign on 4 KiB-commit thread failed wrc=%lu blob=%d file=%d",
+                      (unsigned long)wrc, arg.blob_ok, arg.file_ok);
+            }
+            DeleteFileW(sfpath);
+        }
+    }
+
     FreeLibrary(hui);
 }
 
@@ -970,6 +1172,9 @@ typedef LONG (WINAPI *pfn_SslGenerateSessionKeys)(ULONG_PTR, ULONG_PTR, ULONG_PT
 typedef LONG (WINAPI *pfn_SslEncryptPacket)(ULONG_PTR, ULONG_PTR, BYTE *, DWORD, BYTE *, DWORD, DWORD *, ULONGLONG, DWORD, DWORD);
 typedef LONG (WINAPI *pfn_SslDecryptPacket)(ULONG_PTR, ULONG_PTR, BYTE *, DWORD, BYTE *, DWORD, DWORD *, ULONGLONG, DWORD);
 typedef LONG (WINAPI *pfn_SslExportKeyingMaterial)(ULONG_PTR, ULONG_PTR, char *, BYTE *, DWORD, BYTE *, WORD, BYTE *, DWORD, DWORD);
+typedef LONG (WINAPI *pfn_SslComputeFinishedHash)(ULONG_PTR, ULONG_PTR, ULONG_PTR, BYTE *, DWORD, DWORD);
+typedef LONG (WINAPI *pfn_SslComputeEapKeyBlock)(ULONG_PTR, ULONG_PTR, BYTE *, DWORD, BYTE *, DWORD, DWORD *, DWORD);
+typedef LONG (WINAPI *pfn_SslCombineKeys)(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR *, DWORD);
 
 static void test_crypto_ssl_caps(void)
 {
@@ -988,9 +1193,12 @@ static void test_crypto_ssl_caps(void)
     pfn_SslEncryptPacket pEnc = (pfn_SslEncryptPacket)(void *)GetProcAddress(hnc, "SslEncryptPacket");
     pfn_SslDecryptPacket pDec = (pfn_SslDecryptPacket)(void *)GetProcAddress(hnc, "SslDecryptPacket");
     pfn_SslExportKeyingMaterial pExp = (pfn_SslExportKeyingMaterial)(void *)GetProcAddress(hnc, "SslExportKeyingMaterial");
-    CHECK(pOpen && pFree && pCrHash && pHash && pComp && pPmk && pMk && pSk && pEnc && pDec && pExp,
+    pfn_SslComputeFinishedHash pFin = (pfn_SslComputeFinishedHash)(void *)GetProcAddress(hnc, "SslComputeFinishedHash");
+    pfn_SslComputeEapKeyBlock pEap = (pfn_SslComputeEapKeyBlock)(void *)GetProcAddress(hnc, "SslComputeEapKeyBlock");
+    pfn_SslCombineKeys pComb = (pfn_SslCombineKeys)(void *)GetProcAddress(hnc, "SslCombineKeys");
+    CHECK(pOpen && pFree && pCrHash && pHash && pComp && pPmk && pMk && pSk && pEnc && pDec && pExp && pFin && pEap && pComb,
           "resolve Ssl* exports from ncrypt.dll");
-    if (!pOpen || !pFree || !pCrHash || !pHash || !pComp || !pPmk || !pMk || !pSk || !pEnc || !pDec || !pExp) {
+    if (!pOpen || !pFree || !pCrHash || !pHash || !pComp || !pPmk || !pMk || !pSk || !pEnc || !pDec || !pExp || !pFin || !pEap || !pComb) {
         FreeLibrary(hnc);
         return;
     }
@@ -1072,6 +1280,68 @@ static void test_crypto_ssl_caps(void)
             }
         }
     }
+    /* 7c. SslGeneratePreMasterKey (both 48B small and 5000B big_secret) must feed real secret
+     * into SslExportKeyingMaterial, SslComputeEapKeyBlock, SslComputeFinishedHash, SslCombineKeys */
+    {
+        BYTE s1[48], s2[48], big1[5000], big2[5000];
+        memset(s1, 0x11, sizeof(s1));
+        memset(s2, 0x22, sizeof(s2));
+        memset(big1, 0x33, sizeof(big1));
+        memset(big2, 0x44, sizeof(big2));
+        ULONG_PTR p1 = 0, p2 = 0, pb1 = 0, pb2 = 0, hhs = 0;
+        DWORD cb_r = 0;
+        CHECK(pPmk(prov, &p1, 0x0303, 0xC02F, s1, sizeof(s1), NULL, 0, &cb_r, 0) == 0 && p1 &&
+              pPmk(prov, &p2, 0x0303, 0xC02F, s2, sizeof(s2), NULL, 0, &cb_r, 0) == 0 && p2 &&
+              pPmk(prov, &pb1, 0x0303, 0xC02F, big1, sizeof(big1), NULL, 0, &cb_r, 0) == 0 && pb1 &&
+              pPmk(prov, &pb2, 0x0303, 0xC02F, big2, sizeof(big2), NULL, 0, &cb_r, 0) == 0 && pb2,
+              "crypto_ssl: SslGeneratePreMasterKey small+big_secret");
+        if (p1 && p2 && pb1 && pb2 && pCrHash(prov, &hhs, 0x0303, 0xC02F, 0) == 0) {
+            BYTE rnd[64]; memset(rnd, 0x55, sizeof(rnd));
+            BYTE e1[32], e2[32], eb1[32], eb2[32];
+            BYTE k1[128], k2[128], kb1[128], kb2[128];
+            BYTE f1[12], f2[12], fb1[12], fb2[12];
+            DWORD eap_n = 0;
+            CHECK(pExp(prov, p1, (char *)"test", rnd, sizeof(rnd), NULL, 0, e1, sizeof(e1), 0) == 0 &&
+                  pExp(prov, p2, (char *)"test", rnd, sizeof(rnd), NULL, 0, e2, sizeof(e2), 0) == 0 &&
+                  memcmp(e1, e2, sizeof(e1)) != 0,
+                  "crypto_ssl: SslExportKeyingMaterial ignores 48B PMK secret");
+            CHECK(pExp(prov, pb1, (char *)"test", rnd, sizeof(rnd), NULL, 0, eb1, sizeof(eb1), 0) == 0 &&
+                  pExp(prov, pb2, (char *)"test", rnd, sizeof(rnd), NULL, 0, eb2, sizeof(eb2), 0) == 0 &&
+                  memcmp(eb1, eb2, sizeof(eb1)) != 0,
+                  "crypto_ssl: SslExportKeyingMaterial ignores 5000B big_secret");
+            CHECK(pEap(prov, pb1, rnd, sizeof(rnd), k1, sizeof(k1), &eap_n, 0) == 0 &&
+                  pEap(prov, pb2, rnd, sizeof(rnd), k2, sizeof(k2), &eap_n, 0) == 0 &&
+                  memcmp(k1, k2, sizeof(k1)) != 0 &&
+                  pEap(prov, p1, rnd, sizeof(rnd), kb1, sizeof(kb1), &eap_n, 0) == 0 &&
+                  pEap(prov, p2, rnd, sizeof(rnd), kb2, sizeof(kb2), &eap_n, 0) == 0 &&
+                  memcmp(kb1, kb2, sizeof(kb1)) != 0,
+                  "crypto_ssl: SslComputeEapKeyBlock ignores PMK secret");
+            CHECK(pFin(prov, p1, hhs, f1, sizeof(f1), 0) == 0 &&
+                  pFin(prov, p2, hhs, f2, sizeof(f2), 0) == 0 &&
+                  memcmp(f1, f2, sizeof(f1)) != 0 &&
+                  pFin(prov, pb1, hhs, fb1, sizeof(fb1), 0) == 0 &&
+                  pFin(prov, pb2, hhs, fb2, sizeof(fb2), 0) == 0 &&
+                  memcmp(fb1, fb2, sizeof(fb1)) != 0,
+                  "crypto_ssl: SslComputeFinishedHash ignores PMK secret");
+            /* Verify crypto.cpp SslCombineKeys sees 48B PMK secret (k->secret populated) */
+            ULONG_PTR c1 = 0, c2 = 0;
+            BYTE ce1[32], ce2[32];
+            CHECK(pComb(prov, p1, p1, &c1, 0) == 0 && c1 &&
+                  pComb(prov, p2, p2, &c2, 0) == 0 && c2 &&
+                  pExp(prov, c1, (char *)"comb", rnd, sizeof(rnd), NULL, 0, ce1, sizeof(ce1), 0) == 0 &&
+                  pExp(prov, c2, (char *)"comb", rnd, sizeof(rnd), NULL, 0, ce2, sizeof(ce2), 0) == 0 &&
+                  memcmp(ce1, ce2, sizeof(ce1)) != 0,
+                  "crypto_ssl: SslCombineKeys(crypto.cpp) got empty secret from 48B PMK");
+            if (c1) pFree(c1, 0);
+            if (c2) pFree(c2, 0);
+            pFree(hhs, 0);
+        }
+        if (p1) pFree(p1, 0);
+        if (p2) pFree(p2, 0);
+        if (pb1) pFree(pb1, 0);
+        if (pb2) pFree(pb2, 0);
+    }
+
     if (plain) VirtualFree(plain, 0, MEM_RELEASE);
     if (cipher) VirtualFree(cipher, 0, MEM_RELEASE);
     if (roundtrip) VirtualFree(roundtrip, 0, MEM_RELEASE);

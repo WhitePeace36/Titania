@@ -357,7 +357,7 @@ bool read_fd_try(int fd, tt::TryBuf &out, size_t max_bytes, DWORD *err_out = nul
         if (err_out) *err_out = ERROR_INVALID_DATA;
         return false;
     }
-    BYTE buf[65536];
+    BYTE buf[2048];
     for (;;) {
         ssize_t r = tt_read_some_fd(fd, buf, sizeof buf);
         if (r < 0) { if (err_out) *err_out = ERROR_INVALID_DATA; out = {}; return false; }
@@ -541,7 +541,7 @@ bool fetch_http_url(const std::string &url, DWORD timeout_ms, size_t max_bytes, 
         return false;
     }
     out = {};
-    char buf[65536];
+    char buf[2048];
     long got = 0;
     bool ok = true;
     while ((got = tt_http_read(r, buf, sizeof buf, false)) > 0) {
@@ -951,7 +951,7 @@ bool post_http_ocsp(const std::string &url, const std::vector<BYTE> &req_der, DW
         return false;
     }
     out = {};
-    char buf[65536];
+    char buf[2048];
     long got = 0;
     bool ok = true;
     while ((got = tt_http_read(r, buf, sizeof buf, false)) > 0) {
@@ -1136,7 +1136,7 @@ BOOL retrieve_object_by_url_impl(const WCHAR *pszUrl, const char *pszObjectOid, 
     auto free_raw = [&]() { raw_undo.end(); delete rb; };
     {
         tt::TryBuf url_w;
-        WCHAR chunk[32768];
+        WCHAR chunk[1024];
         for (size_t off = 0; off < url_len;) {
             size_t take = std::min<size_t>(url_len - off, sizeof(chunk) / sizeof(WCHAR));
             if (!tt_peek_copy(chunk, pszUrl + off, take * sizeof(WCHAR))) { free_raw(); return fail(ERROR_INVALID_PARAMETER); }
@@ -1361,7 +1361,18 @@ static WINAPI BOOL tt_CryptRetrieveObjectByUrlA(const char *pszUrl, const char *
     if (ppvObject && tt_mem_writable(ppvObject, sizeof *ppvObject)) *ppvObject = nullptr;
     size_t url_len = 0;
     if (!pszUrl || !tt_peek_len(pszUrl, &url_len) || !url_len) return fail(ERROR_INVALID_PARAMETER);
-    WCHAR *w = tt_acp2w(pszUrl, -1);
+    if (url_len > (size_t)INT_MAX) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    tt::TryBuf url_a;
+    char chunk[2048];
+    for (size_t off = 0; off < url_len;) {
+        size_t take = std::min<size_t>(url_len - off, sizeof chunk);
+        if (!tt_peek_copy(chunk, pszUrl + off, take)) return fail(ERROR_INVALID_PARAMETER);
+        if (!url_a.append(chunk, take)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        off += take;
+    }
+    char z = 0;
+    if (!url_a.append(&z, 1)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    WCHAR *w = tt_acp2w(url_a.data(), -1);
     if (!w) return fail(ERROR_NOT_ENOUGH_MEMORY);
     tt::UnwindUndo w_undo(w, free, true);
     BOOL r = tt_CryptRetrieveObjectByUrlW(w, pszObjectOid, dwRetrievalFlags, dwTimeout, ppvObject, hAsyncRetrieve, pCredentials, pvVerify, pAuxInfo);
@@ -1808,7 +1819,7 @@ static WINAPI BOOL tt_I_CryptNetGetHostNameFromUrl(const WCHAR *pwszUrl, DWORD c
     if (!tt_peek_len(pwszUrl, &ulen) || ulen == 0)
         return fail(ERROR_INVALID_PARAMETER);
     tt::TryBuf ubuf;
-    WCHAR chunk[32768];
+    WCHAR chunk[1024];
     for (size_t off = 0; off < ulen;) {
         size_t take = std::min<size_t>(ulen - off, sizeof(chunk) / sizeof(WCHAR));
         if (!tt_peek_copy(chunk, pwszUrl + off, take * sizeof(WCHAR))) return fail(ERROR_INVALID_PARAMETER);
