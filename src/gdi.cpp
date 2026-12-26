@@ -441,6 +441,7 @@ void tt_gdi::gdi_return_cached_slot_locked(uint32_t i, int stripe)
 extern void tt_user_ensure_gui_thread(void);
 static inline void gdi_ensure_gui_thread(void)
 {
+    if (__builtin_expect(!tt_thread_has_teb(), 0)) return;
     tt_thread *me = tt_current();
     if (__builtin_expect(me != nullptr && !__atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE), 0))
         tt_user_ensure_gui_thread();

@@ -11,6 +11,7 @@
 #include <new>
 #include <unordered_map>
 #define TT_NOSP __attribute__((no_stack_protector))
+extern void tt_user_ensure_gui_thread(void);   /* user32.cpp */
 
 struct tt_paint_dirty {
     std::list<tt_window *> list;
@@ -581,8 +582,7 @@ static WINAPI TT_NOSP BOOL tt_PostThreadMessageA(DWORD tid, UINT m, WPARAM wp, L
 }
 static WINAPI __attribute__((noinline, cold)) BOOL post_thread_message_slow(DWORD tid, UINT m, WPARAM wp, LPARAM lp)
 {
-    if (tt_thread *me = tt_current(); me && !__atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE))
-        queue_of(me);   /* Win11: calling user32 converts the calling thread to a GUI thread */
+    ::tt_user_ensure_gui_thread();   /* Win11: calling user32 converts the calling thread to a GUI thread */
     tt_thread *t;
     {
         tt::ScopedRdLock rlk(tt_threads_lock);
@@ -1334,6 +1334,7 @@ static WINAPI LPARAM tt_SetMessageExtraInfo(LPARAM lp)
 }
 
 #define TT_NOSP __attribute__((no_stack_protector))
+extern void tt_user_ensure_gui_thread(void);   /* user32.cpp */
 /* input seen with PM_NOREMOVE and dropped: that entry goes, not whatever comes first now (a window procedure or hook ran
  * since and may have retrieved messages itself) */
 void tt_user32::drop_input(const MSG *m)

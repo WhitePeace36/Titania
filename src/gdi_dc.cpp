@@ -325,8 +325,11 @@ void tt_gdi::print_set_vis(gdi_dc *dc)
 extern void tt_user_ensure_gui_thread(void);
 static HDC create_dc(LPCWSTR driver, LPCWSTR device, const void *dm, bool wide, bool ic = false)
 {
-    if (tt_thread *me = tt_current(); __builtin_expect(me != nullptr && !__atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE), 0))
-        tt_user_ensure_gui_thread();
+    if (__builtin_expect(tt_thread_has_teb(), 1)) {
+        tt_thread *me = tt_current();
+        if (__builtin_expect(me != nullptr && !__atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE), 0))
+            tt_user_ensure_gui_thread();
+    }
     if (!driver && !device) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     bool drv_disp = driver && display_name(driver);
     bool dev_disp_pfx = device && is_display_prefix(device);

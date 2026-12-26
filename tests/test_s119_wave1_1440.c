@@ -311,6 +311,26 @@ static void test_s119_open_4_shcreatethread(void)
 typedef struct { DWORD dwSize; int threadType; int apartmentType; } DqOpts;
 typedef struct { void *const *vtbl; } ComRaw;
 
+typedef struct {
+    HRESULT (WINAPI *fn)(DqOpts, void **);
+    int apt;
+    HRESULT hr;
+    int got_ctrl;
+} DqCurJob;
+
+static DWORD WINAPI dq_current_thread_proc(void *p)
+{
+    DqCurJob *j = (DqCurJob *)p;
+    void *ctrl = NULL;
+    DqOpts opt = { sizeof opt, 2 /* CURRENT */, j->apt };
+    j->hr = j->fn(opt, &ctrl);
+    j->got_ctrl = (ctrl != NULL);
+    if (ctrl) ((ULONG (WINAPI *)(void *))((ComRaw *)ctrl)->vtbl[2])(ctrl);
+    MSG msg;
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+    return 0;
+}
+
 static void test_s119_open_7_dq(void)
 {
     HMODULE hcm = LoadLibraryW(L"coremessaging.dll");
@@ -336,18 +356,13 @@ static void test_s119_open_7_dq(void)
         if (ctrl) ((ULONG (WINAPI *)(void *))((ComRaw *)ctrl)->vtbl[2])(ctrl);
     }
 
-    /* Current + NONE / ASTA / STA / 3 -> S_OK (on separate threads to avoid duplicate queue on current thread) */
+    /* Current + NONE / ASTA / STA / 3 -> S_OK on dedicated helper threads */
     for (int apt = 0; apt <= 3; apt++) {
-        /* Test current.none on main thread for apt==0, skip duplicate check by using fresh helper thread or testing apt==3 */
-        if (apt == 0) {
-            ctrl = NULL;
-            DqOpts opt = { sizeof opt, 2 /* CURRENT */, apt };
-            hr = fn(opt, &ctrl);
-            CHECK(hr == S_OK && ctrl != NULL, "DQ current apt=%d hr=%#lx", apt, (unsigned long)hr);
-            if (ctrl) ((ULONG (WINAPI *)(void *))((ComRaw *)ctrl)->vtbl[2])(ctrl);
-            MSG msg;
-            while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
-        }
+        DqCurJob j = { fn, apt, E_FAIL, 0 };
+        HANDLE t = CreateThread(NULL, 0, dq_current_thread_proc, &j, 0, NULL);
+        CHECK(t != NULL, "CreateThread DQ current apt=%d", apt);
+        if (t) { WaitForSingleObject(t, 4000); CloseHandle(t); }
+        CHECK(j.hr == S_OK && j.got_ctrl == 1, "DQ current apt=%d hr=%#lx ctrl=%d", apt, (unsigned long)j.hr, j.got_ctrl);
     }
 }
 
@@ -431,6 +446,31 @@ static void test_s119_open_12_caret(void)
     CHECK(g.hwndCaret == NULL && (g.flags & GUI_CARETBLINKING) == 0, "g3 hwnd=%p blink=%d (want NULL/0)", (void *)g.hwndCaret, (int)((g.flags & GUI_CARETBLINKING) != 0));
     POINT pt = { -1, -1 };
     CHECK(GetCaretPos(&pt) && pt.x == 33 && pt.y == 44, "GetCaretPos after DestroyWindow (%ld,%ld)", (long)pt.x, (long)pt.y);
+
+    /* E: Deep (>64 levels) nested child caret hidden/restored by ancestor BeginPaint/EndPaint & cleared on ancestor DestroyWindow */
+    HWND root = CreateWindowExW(0, L"S119CaretWnd", L"Root", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 10, 10, 120, 90, NULL, NULL, wc.hInstance, NULL);
+    HWND cur = root;
+    for (int d = 0; d < 70 && cur; d++) {
+        cur = CreateWindowExW(0, L"S119CaretWnd", L"Ch", WS_CHILD | WS_VISIBLE, 0, 0, 100, 70, cur, NULL, wc.hInstance, NULL);
+    }
+    CHECK(root != NULL && cur != NULL && cur != root, "70-deep child chain");
+    if (root && cur && cur != root) {
+        CHECK(CreateCaret(cur, NULL, 2, 12) && ShowCaret(cur), "70-deep CreateCaret/ShowCaret");
+        InvalidateRect(root, NULL, FALSE);
+        HDC rdc = BeginPaint(root, &ps);
+        CHECK(rdc != NULL, "70-deep BeginPaint(root)");
+        memset(&g, 0, sizeof g); g.cbSize = sizeof g;
+        GetGUIThreadInfo(tid, &g);
+        CHECK(g.hwndCaret == cur && (g.flags & GUI_CARETBLINKING) == 0, "70-deep caret hidden during ancestor BeginPaint");
+        EndPaint(root, &ps);
+        memset(&g, 0, sizeof g); g.cbSize = sizeof g;
+        GetGUIThreadInfo(tid, &g);
+        CHECK(g.hwndCaret == cur && (g.flags & GUI_CARETBLINKING) != 0, "70-deep caret restored after ancestor EndPaint");
+        DestroyWindow(root);
+        memset(&g, 0, sizeof g); g.cbSize = sizeof g;
+        GetGUIThreadInfo(tid, &g);
+        CHECK(g.hwndCaret == NULL && (g.flags & GUI_CARETBLINKING) == 0, "70-deep caret cleared on ancestor DestroyWindow");
+    }
 }
 
 /* =========================================================================

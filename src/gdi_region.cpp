@@ -1124,6 +1124,7 @@ extern void tt_user_ensure_gui_thread(void);
 extern bool tt_caret_info(HWND *h, RECT *r, bool *visible);   /* stdctrls.cpp */
 static inline void gdi_ensure_gui_thread(void)
 {
+    if (__builtin_expect(!tt_thread_has_teb(), 0)) return;
     tt_thread *me = tt_current();
     if (__builtin_expect(me != nullptr && !__atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE), 0))
         tt_user_ensure_gui_thread();
@@ -1331,13 +1332,23 @@ typedef struct { HDC hdc; BOOL fErase; RECT rcPaint; BOOL fRestore, fIncUpdate; 
 void tt_window_painted(void);   /* user32.cpp */
 struct paint_caret_entry { HDC dc; HWND wnd; HWND caret_hwnd; uint64_t tid; };
 static std::vector<paint_caret_entry> paint_carets;
+static uint32_t paint_carets_n = 0;
+static HWND parent_of_hwnd(HWND h)
+{
+    tt_window *tw = tt_window_get(h);
+    return tw ? tw->parent : nullptr;
+}
 static bool hwnd_is_self_or_descendant(HWND root, HWND h)
 {
-    for (int d = 0; h && d < 64; d++) {
-        if (h == root) return true;
-        tt_window *tw = tt_window_get(h);
-        if (!tw) break;
-        h = tw->parent;
+    HWND slow = h, fast = h;
+    while (fast) {
+        if (fast == root) return true;
+        fast = parent_of_hwnd(fast);
+        if (!fast) return false;
+        if (fast == root) return true;
+        fast = parent_of_hwnd(fast);
+        slow = parent_of_hwnd(slow);
+        if (fast && fast == slow) return false;   /* cycle guard, zero artificial depth cap */
     }
     return false;
 }
@@ -1345,8 +1356,9 @@ static bool hwnd_is_self_or_descendant(HWND root, HWND h)
  * preserving LastError and any caller-applied HideCaret nesting count. */
 static void paint_caret_hide(HWND h, HDC dc)
 {
+    if (!tt_thread_has_teb() || !dc) return;
     tt_thread *me = tt_current();
-    if (!me || !dc) return;
+    if (!me) return;
     HWND ch = nullptr; RECT cr = {}; bool vis = false;
     if (!tt_caret_info(&ch, &cr, &vis) || !hwnd_is_self_or_descendant(h, ch)) return;
     DWORD saved_err = tt_get_last_error();
@@ -1358,11 +1370,14 @@ static void paint_caret_hide(HWND h, HDC dc)
     paint_carets.erase(std::remove_if(paint_carets.begin(), paint_carets.end(),
         [](const paint_caret_entry &e) { return !tt_window_get(e.wnd); }), paint_carets.end());
     paint_carets.push_back({ dc, h, ch, me->serial });
+    __atomic_store_n(&paint_carets_n, (uint32_t)paint_carets.size(), __ATOMIC_RELEASE);
 }
 static void paint_caret_restore(HDC dc)
 {
+    if (__builtin_expect(__atomic_load_n(&paint_carets_n, __ATOMIC_ACQUIRE) == 0u, 1)) return;
+    if (!tt_thread_has_teb() || !dc) return;
     tt_thread *me = tt_current();
-    if (!me || !dc) return;
+    if (!me) return;
     HWND ch = nullptr;
     {
         gdi_guard g;
@@ -1370,6 +1385,7 @@ static void paint_caret_restore(HDC dc)
             if (paint_carets[i - 1].dc == dc && paint_carets[i - 1].tid == me->serial) {
                 ch = paint_carets[i - 1].caret_hwnd;
                 paint_carets.erase(paint_carets.begin() + (ptrdiff_t)(i - 1));
+                __atomic_store_n(&paint_carets_n, (uint32_t)paint_carets.size(), __ATOMIC_RELEASE);
                 break;
             }
         }

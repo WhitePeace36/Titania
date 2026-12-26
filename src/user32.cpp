@@ -44,6 +44,7 @@ struct tt_msgq *tt_user32::queue_of(tt_thread *t)
  * thread to a GUI thread (IsGUIThread(FALSE) == TRUE) without modifying LastError or errno. */
 void tt_user_ensure_gui_thread(void)
 {
+    if (!tt_thread_has_teb()) return;
     tt_thread *me = tt_current();
     if (!me) return;
     if (!__atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE)) {
