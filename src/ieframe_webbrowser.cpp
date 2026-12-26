@@ -4424,7 +4424,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         WCHAR *gitem = nullptr;
         if (fr_p || uiw_p) {
             gitem = static_cast<WCHAR *>(tt_heap_alloc(sizeof kItem, false));
-            if (!gitem) return E_OUTOFMEMORY;
+            if (!gitem) { tt::ScopedLock lk(mu_); ui_active_ = false; return E_OUTOFMEMORY; }
             memcpy(gitem, kItem, sizeof kItem);
             refs.hold(gitem, tt_heap_free);
         }

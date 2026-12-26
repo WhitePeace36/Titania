@@ -56,6 +56,10 @@ static const GUID kIID_INetworkListManagerEvents = { 0xdcb00001, 0x570f, 0x4a9b,
 static const GUID kIID_IFileSystemBindData = { 0x01e18d10, 0x4d8b, 0x11d2, { 0x85,0x5d,0x00,0x60,0x08,0x05,0x93,0x67 } };
 static const GUID kIID_IPersistFolder = { 0x000214EA, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
 static const GUID kIID_IShellFolder = { 0x000214E6, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+static const GUID kIID_IOleCache = { 0x0000011e, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+static const GUID kIID_IDataObject = { 0x0000010e, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+static const GUID kIID_IViewObject = { 0x0000010d, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+static const GUID kCLSID_TestOleEx = { 0x77161441, 0x1234, 0x4567, { 0x89,0xab,0xcd,0xef,0x01,0x23,0x45,0x67 } };
 static const GUID kCLSID_TestShellExt = { 0x77161440, 0x1234, 0x4567, { 0x89,0xab,0xcd,0xef,0x01,0x23,0x45,0x67 } };
 
 typedef HRESULT (WINAPI *pCoInitializeEx)(void *, DWORD);
@@ -510,10 +514,84 @@ static HRESULT WINAPI stg_open_stream(void *s_, const WCHAR *name, void *r1, DWO
     *out = s->stm;
     return S_OK;
 }
+static HRESULT WINAPI stg_setclass(void *s, const GUID *g) { (void)s; (void)g; return S_OK; }
 static IStorage_Vtbl g_stg_vtbl = {
     { stg_qi, stg_addref, stg_release },
-    stg_create_stream, stg_open_stream, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+    stg_create_stream, stg_open_stream, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, stg_setclass, NULL, NULL
 };
+
+/* Mock object + class factory for OleCreateEx R1 regression tests (guest-staged REFIID + unmapped out peek) */
+typedef struct { WORD cfFormat; void *ptd; DWORD dwAspect; LONG lindex; DWORD tymed; } FORMATETC_t;
+typedef struct MockOleExVtbl {
+    IUnkVtbl base;
+    HRESULT (WINAPI *Slot3)(void *, void *, DWORD, DWORD *);
+    void *s4;
+    HRESULT (WINAPI *InitNew)(void *, void *);
+    void *s6;
+    HRESULT (WINAPI *SetAdvise)(void *, DWORD, DWORD, void *);
+    void *s8;
+    HRESULT (WINAPI *DAdvise)(void *, void *, DWORD, void *, DWORD *);
+    HRESULT (WINAPI *DUnadvise)(void *, DWORD);
+} MockOleExVtbl;
+typedef struct {
+    MockOleExVtbl *vtbl;
+    LONG refs;
+    int qi_cache_guest;
+    int qi_data_guest;
+    int qi_view_guest;
+    void *unmap_on_unk_qi;
+} MockOleExObj;
+static MockOleExObj g_oleex_obj;
+
+static HRESULT WINAPI oex_qi(void *s_, const GUID *iid, void **out)
+{
+    MockOleExObj *o = (MockOleExObj *)s_;
+    if (guid_eq(iid, &kIID_IOleCache)) { o->qi_cache_guest = is_guest_heap(iid); InterlockedIncrement(&o->refs); *out = o; return S_OK; }
+    if (guid_eq(iid, &kIID_IDataObject)) { o->qi_data_guest = is_guest_heap(iid); InterlockedIncrement(&o->refs); *out = o; return S_OK; }
+    if (guid_eq(iid, &kIID_IViewObject)) { o->qi_view_guest = is_guest_heap(iid); InterlockedIncrement(&o->refs); *out = o; return S_OK; }
+    if (guid_eq(iid, &kIID_IPersistStorage)) { InterlockedIncrement(&o->refs); *out = o; return S_OK; }
+    if (guid_eq(iid, &kIID_IUnknown)) {
+        if (o->unmap_on_unk_qi && (void *)out == o->unmap_on_unk_qi) {
+            DWORD oldp = 0;
+            VirtualProtect(o->unmap_on_unk_qi, 4096, PAGE_NOACCESS, &oldp);
+            o->unmap_on_unk_qi = NULL;
+            return S_OK;
+        }
+        InterlockedIncrement(&o->refs);
+        *out = o;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI oex_ar(void *s) { return (ULONG)InterlockedIncrement(&((MockOleExObj *)s)->refs); }
+static ULONG WINAPI oex_rl(void *s) { return (ULONG)InterlockedDecrement(&((MockOleExObj *)s)->refs); }
+static HRESULT WINAPI oex_cache(void *s, void *f, DWORD a, DWORD *c) { (void)s;(void)f;(void)a; if (c) *c = 1; return S_OK; }
+static HRESULT WINAPI oex_initnew(void *s, void *stg) { (void)s;(void)stg; return S_OK; }
+static HRESULT WINAPI oex_setadv(void *s, DWORD a, DWORD b, void *k) { (void)s;(void)a;(void)b;(void)k; return S_OK; }
+static HRESULT WINAPI oex_dadv(void *s, void *f, DWORD a, void *k, DWORD *c) { (void)s;(void)f;(void)a;(void)k; if (c) *c = 2; return S_OK; }
+static HRESULT WINAPI oex_dunadv(void *s, DWORD c) { (void)s;(void)c; return S_OK; }
+static MockOleExVtbl g_oex_vtbl = {
+    { oex_qi, oex_ar, oex_rl },
+    oex_cache, NULL, oex_initnew, NULL, oex_setadv, NULL, oex_dadv, oex_dunadv
+};
+
+typedef struct OexCF_Vtbl {
+    IUnkVtbl base;
+    HRESULT (WINAPI *CreateInstance)(void *, void *, const GUID *, void **);
+    HRESULT (WINAPI *LockServer)(void *, BOOL);
+} OexCF_Vtbl;
+typedef struct { OexCF_Vtbl *vtbl; LONG refs; } MockOexCF;
+static HRESULT WINAPI ocf_qi(void *s, const GUID *iid, void **out)
+{
+    if (guid_eq(iid, &kIID_IUnknown) || guid_eq(iid, &kIID_IClassFactory)) { InterlockedIncrement(&((MockOexCF *)s)->refs); *out = s; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI ocf_ar(void *s) { return (ULONG)InterlockedIncrement(&((MockOexCF *)s)->refs); }
+static ULONG WINAPI ocf_rl(void *s) { return (ULONG)InterlockedDecrement(&((MockOexCF *)s)->refs); }
+static HRESULT WINAPI ocf_create(void *s, void *outer, const GUID *iid, void **out) { (void)s;(void)outer; return oex_qi(&g_oleex_obj, iid, out); }
+static HRESULT WINAPI ocf_lock(void *s, BOOL f) { (void)s;(void)f; return S_OK; }
+static OexCF_Vtbl g_ocf_vtbl = { { ocf_qi, ocf_ar, ocf_rl }, ocf_create, ocf_lock };
 
 /* Minimal IMoniker + IEnumMoniker for MonikerRelativePathTo unmap test */
 typedef struct IEnumMk_Vtbl {
@@ -607,12 +685,14 @@ static void test_ole32_ole1(void)
     typedef HRESULT (WINAPI *pReadOleStg)(void *, DWORD *, DWORD *, DWORD *, void **, void **);
     typedef HRESULT (WINAPI *pWriteOleStg)(void *, void *, DWORD, void **);
     typedef HRESULT (WINAPI *pMkRel)(void *, void *, void **, BOOL);
+    typedef HRESULT (WINAPI *pOleCreateEx)(const GUID *, const GUID *, DWORD, DWORD, ULONG, DWORD *, FORMATETC_t *, void *, DWORD *, void *, void *, void **);
 
     pGetDocBit fnGetDocBit = (pGetDocBit)GetProcAddress(hole, "GetDocumentBitStg");
     pSetDocBit fnSetDocBit = (pSetDocBit)GetProcAddress(hole, "SetDocumentBitStg");
     pReadOleStg fnReadOleStg = (pReadOleStg)GetProcAddress(hole, "ReadOleStg");
     pWriteOleStg fnWriteOleStg = (pWriteOleStg)GetProcAddress(hole, "WriteOleStg");
     pMkRel fnMkRel = (pMkRel)GetProcAddress(hole, "MonikerRelativePathTo");
+    pOleCreateEx fnOleCreateEx = (pOleCreateEx)GetProcAddress(hole, "OleCreateEx");
 
     MemStream stm = { &g_ms_vtbl, 1, {0}, 0, 0, 1, 0, NULL };
     MockStorage stg = { &g_stg_vtbl, 1, &stm, 0, 0, 0, NULL, NULL, { 1, 'O', 'l', 'e', 0 } };
@@ -677,6 +757,53 @@ static void test_ole32_ole1(void)
         check(hr == E_POINTER, "MonikerRelativePathTo returns E_POINTER on post-AppCall unmapped out");
         check(m2.refs == 1 && m1.refs == 1 && emk.refs == 1, "MonikerRelativePathTo releases rest on poke failure");
         VirtualFree(page, 0, MEM_RELEASE);
+    }
+
+    /* 3g. R1 review findings 1 & 2: OleCreateEx guest-heap REFIIDs (IOleCache/IDataObject/IViewObject) + E_POINTER when out is unmapped */
+    if (fnOleCreateEx) {
+        g_oleex_obj.vtbl = &g_oex_vtbl;
+        g_oleex_obj.refs = 1;
+        g_oleex_obj.qi_cache_guest = 0;
+        g_oleex_obj.qi_data_guest = 0;
+        g_oleex_obj.qi_view_guest = 0;
+        g_oleex_obj.unmap_on_unk_qi = NULL;
+        MockOexCF ocf = { &g_ocf_vtbl, 1 };
+        DWORD reg = 0;
+        if (SUCCEEDED(fnCoRegisterClassObject(&kCLSID_TestOleEx, &ocf, 1, 1, &reg))) {
+            FORMATETC_t fe = { 1, NULL, 1, -1, 1 };
+            DWORD advf = 0, conn = 0;
+            void *created = NULL;
+            /* OLERENDER_FORMAT without sink -> QI(IID_IOleCache) */
+            HRESULT hr = fnOleCreateEx(&kCLSID_TestOleEx, &kIID_IUnknown, 0, 2 /* OLERENDER_FORMAT */, 1, &advf, &fe, NULL, NULL, NULL, &stg, &created);
+            check(SUCCEEDED(hr) && created, "OleCreateEx OLERENDER_FORMAT (cache)");
+            check(g_oleex_obj.qi_cache_guest, "OleCreateEx passes guest-heap IID_IOleCache to QI");
+            if (created) (*(IUnkVtbl **)created)->Release(created);
+
+            /* OLERENDER_FORMAT with sink -> QI(IID_IDataObject) */
+            created = NULL;
+            hr = fnOleCreateEx(&kCLSID_TestOleEx, &kIID_IUnknown, 0, 2 /* OLERENDER_FORMAT */, 1, &advf, &fe, &stm, &conn, NULL, &stg, &created);
+            check(SUCCEEDED(hr) && created, "OleCreateEx OLERENDER_FORMAT (data)");
+            check(g_oleex_obj.qi_data_guest, "OleCreateEx passes guest-heap IID_IDataObject to QI");
+            if (created) (*(IUnkVtbl **)created)->Release(created);
+
+            /* OLERENDER_DRAW with sink -> QI(IID_IViewObject) */
+            created = NULL;
+            hr = fnOleCreateEx(&kCLSID_TestOleEx, &kIID_IUnknown, 0, 1 /* OLERENDER_DRAW */, 0, NULL, NULL, &stm, NULL, NULL, &stg, &created);
+            check(SUCCEEDED(hr) && created, "OleCreateEx OLERENDER_DRAW (view)");
+            check(g_oleex_obj.qi_view_guest, "OleCreateEx passes guest-heap IID_IViewObject to QI");
+            if (created) (*(IUnkVtbl **)created)->Release(created);
+
+            /* Unmapped out before create_ex peeks *out -> must return E_POINTER (not S_OK) */
+            page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            check(page != NULL, "VirtualAlloc OleCreateEx out page");
+            if (page) {
+                g_oleex_obj.unmap_on_unk_qi = page;
+                hr = fnOleCreateEx(&kCLSID_TestOleEx, &kIID_IUnknown, 0, 2 /* OLERENDER_FORMAT */, 1, &advf, &fe, NULL, NULL, NULL, &stg, (void **)page);
+                check(hr == E_POINTER, "OleCreateEx returns E_POINTER when out is unmapped post-base");
+                VirtualFree(page, 0, MEM_RELEASE);
+            }
+            fnCoRevokeClassObject(reg);
+        } else check(0, "CoRegisterClassObject TestOleEx");
     }
 }
 

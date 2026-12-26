@@ -258,6 +258,14 @@ static HRESULT create_ex_check(const GUID *iid, DWORD flags, DWORD render, ULONG
     if (conns && n && !tt_probe_write_array((void *)conns, n, sizeof(DWORD))) return E_POINTER;
     return S_OK;
 }
+static GUID *stage_guid(tt::CallRefs &refs, const GUID &g)
+{
+    GUID *p = static_cast<GUID *>(tt_heap_alloc(sizeof(GUID), false));
+    if (!p) return nullptr;
+    *p = g;
+    refs.hold(p, tt_heap_free);
+    return p;
+}
 /* After the base creator made the object: one Cache (no sink) or DAdvise (sink) per format. A failure undoes
  * the connections made so far and the object. */
 static HRESULT create_ex_formats(void **out, tt::IUnknown *obj, ULONG n, DWORD *advf, FORMATETC_ *fmts, tt::IUnknown *sink, DWORD *conns)
@@ -268,8 +276,11 @@ static HRESULT create_ex_formats(void **out, tt::IUnknown *obj, ULONG n, DWORD *
     if (!tt_probe_com_slots(obj, {0, 2}, false)) { clear_out(); return E_POINTER; }
     HRESULT hr = S_OK;
     if (!sink) {
+        GUID *giid = stage_guid(refs, IID_IOleCache_1);
+        if (!giid) { clear_out(); return E_OUTOFMEMORY; }
         IOleCache_ *cache = nullptr;
-        { tt::AppCall app; hr = obj->QueryInterface(IID_IOleCache_1, (void **)&cache); }
+        { tt::AppCall app; hr = obj->QueryInterface(*giid, (void **)&cache); }
+        refs.undo(giid);
         if (hr >= 0 && cache) {
             refs.hold(cache, release_com);
             if (!tt_probe_com_slots(cache, {3}, false)) {
@@ -284,8 +295,11 @@ static HRESULT create_ex_formats(void **out, tt::IUnknown *obj, ULONG n, DWORD *
             refs.undo(cache);
         }
     } else {
+        GUID *giid = stage_guid(refs, IID_IDataObject_1);
+        if (!giid) { clear_out(); return E_OUTOFMEMORY; }
         IDataObject_ *data = nullptr;
-        { tt::AppCall app; hr = obj->QueryInterface(IID_IDataObject_1, (void **)&data); }
+        { tt::AppCall app; hr = obj->QueryInterface(*giid, (void **)&data); }
+        refs.undo(giid);
         if (hr >= 0 && data) {
             refs.hold(data, release_com);
             if (!tt_probe_com_slots(data, {9, 10}, false)) {
@@ -327,9 +341,12 @@ static void create_ex_view_advise(tt::IUnknown *obj, tt::IUnknown *sink)
 {
     if (!tt_probe_com_slots(obj, {0}, false)) return;
     tt::CallRefs refs;
+    GUID *giid = stage_guid(refs, IID_IViewObject_1);
+    if (!giid) return;
     IViewObject_ *view = nullptr;
     HRESULT qhr;
-    { tt::AppCall app; qhr = obj->QueryInterface(IID_IViewObject_1, (void **)&view); }
+    { tt::AppCall app; qhr = obj->QueryInterface(*giid, (void **)&view); }
+    refs.undo(giid);
     if (qhr < 0 || !view) return;
     refs.hold(view, release_com);
     if (tt_probe_com_slots(view, {7}, false)) { tt::AppCall app; view->SetAdvise(1 /* DVASPECT_CONTENT */, 0, sink); }
@@ -343,8 +360,10 @@ template <class Base> static HRESULT create_ex(Base base, const GUID *iid, DWORD
     HRESULT hr = create_ex_check(iid, flags, render, n, advf, fmts, sink, conns, stg, out);
     if (hr < 0) return hr;
     hr = base(render == OLERENDER_FORMAT_ ? OLERENDER_NONE_ : render);
+    if (hr < 0) return hr;
     void *obj_raw = nullptr;
-    if (hr < 0 || !tt_peek_copy(&obj_raw, out, sizeof obj_raw) || !obj_raw) return hr;
+    if (!tt_peek_copy(&obj_raw, out, sizeof obj_raw)) return E_POINTER;
+    if (!obj_raw) return hr;
     if (render == OLERENDER_DRAW_ && sink) {
         tt::CallRefs refs;
         refs.hold((tt::IUnknown *)obj_raw, release_com);
