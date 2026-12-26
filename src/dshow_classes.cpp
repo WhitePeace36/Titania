@@ -31,6 +31,7 @@
 #include "util/com_slots.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/v4l2_cam.h"
@@ -292,8 +293,19 @@ template <class T>
 static std::shared_ptr<T> make_com_shared(T *p, bool addref = true)
 {
     if (!p) return {};
-    if (addref) tt::com_addref_safe(p);
-    return std::shared_ptr<T>(p, [](T *x) { tt::com_release_safe(x); });
+    if (addref && !tt::com_addref_safe(p)) return {};
+    return tt::try_wrap_shared<T>(p, [](T *x) { tt::com_release_safe(x); });
+}
+
+template <class T>
+static bool hold_shared(tt::CallRefs &refs, std::shared_ptr<T> sp, T **out_raw = nullptr)
+{
+    if (out_raw) *out_raw = sp.get();
+    if (!sp) return true;
+    auto *h = new (std::nothrow) std::shared_ptr<T>(std::move(sp));
+    if (!h) return false;
+    refs.hold(h, [](void *x) { delete static_cast<std::shared_ptr<T> *>(x); });
+    return true;
 }
 
 static void *co_zalloc(size_t n)
@@ -371,9 +383,11 @@ static std::shared_ptr<AM_MEDIA_TYPE> make_mt_shared(const AM_MEDIA_TYPE *src, H
         if (out_hr) *out_hr = hr;
         return {};
     }
-    return std::shared_ptr<AM_MEDIA_TYPE>(p, [](AM_MEDIA_TYPE *x) {
-        if (x) { safe_mt_free(x); delete x; }
+    auto sp = tt::try_wrap_shared<AM_MEDIA_TYPE>(p, [](AM_MEDIA_TYPE *x) {
+        if (x) { AM_MEDIA_TYPE tmp = *x; delete x; safe_mt_free(&tmp); }
     });
+    if (!sp && out_hr) *out_hr = E_OUTOFMEMORY;
+    return sp;
 }
 
 static inline bool safe_double_to_reftime(double t, REFERENCE_TIME *out)
@@ -4813,7 +4827,7 @@ public:
      * inter-frame codecs keep their reference frames. vfw_mu_ is a leaf lock held only around codec calls. */
     typedef LONG_PTR (WINAPI *vfw_send_t)(void *, UINT, uintptr_t, uintptr_t);
     typedef LONG_PTR (WINAPI *vfw_close_t)(void *);
-    pthread_mutex_t vfw_mu_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t vfw_mu_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     void *vfw_hic_ = nullptr;
     vfw_send_t vfw_send_ = nullptr;
     vfw_close_t vfw_close_ = nullptr;
@@ -4860,7 +4874,7 @@ public:
     typedef UINT (WINAPI *acm_close_t)(HANDLE, DWORD);
     typedef UINT (WINAPI *acm_hdr_t)(HANDLE, ACMSTREAMHEADER_DS *, DWORD);
     typedef UINT (WINAPI *acm_reset_t)(HANDLE, DWORD);
-    pthread_mutex_t acm_mu_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t acm_mu_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     HANDLE acm_has_ = nullptr;
     acm_close_t acm_close_fn_ = nullptr;
     acm_hdr_t acm_prep_fn_ = nullptr;
@@ -9384,7 +9398,7 @@ public:
             return E_OUTOFMEMORY;
         }
         tt::CallRefs refs;
-        refs.hold(mt_box, [](void *x) { auto *m = static_cast<AM_MEDIA_TYPE *>(x); safe_mt_free(m); delete m; });
+        refs.hold(mt_box, [](void *x) { auto *m = static_cast<AM_MEDIA_TYPE *>(x); AM_MEDIA_TYPE tmp = *m; delete m; safe_mt_free(&tmp); });
         HRESULT hr;
         { tt::AppCall app; hr = recv->ReceiveConnection(this, mt_box); }
         if (hr < 0) return hr;
@@ -9412,14 +9426,25 @@ public:
             refs.undo(mip);
         }
         refs.give(mt_box);
-        std::shared_ptr<AM_MEDIA_TYPE> next_mt(mt_box, [](AM_MEDIA_TYPE *x) {
-            if (x) { safe_mt_free(x); delete x; }
+        std::shared_ptr<AM_MEDIA_TYPE> next_mt = tt::try_wrap_shared<AM_MEDIA_TYPE>(mt_box, [](AM_MEDIA_TYPE *x) {
+            if (x) { AM_MEDIA_TYPE tmp = *x; delete x; safe_mt_free(&tmp); }
         });
+        if (!next_mt) {
+            { tt::AppCall app; recv->Disconnect(); }
+            return E_OUTOFMEMORY;
+        }
         std::shared_ptr<IPin_> next_peer = make_com_shared(recv);
+        if (!next_peer) {
+            next_mt.reset();
+            { tt::AppCall app; recv->Disconnect(); }
+            return E_OUTOFMEMORY;
+        }
         std::shared_ptr<AM_MEDIA_TYPE> old_mt;
         pthread_mutex_lock(lock_);
         if (peer_) {
             pthread_mutex_unlock(lock_);
+            next_peer.reset();
+            next_mt.reset();
             { tt::AppCall app; recv->Disconnect(); }
             return VFW_E_ALREADY_CONNECTED;
         }
@@ -9462,16 +9487,18 @@ public:
         } else if (mt->majortype != major_) {
             return VFW_E_TYPE_NOT_ACCEPTED;
         }
-        HRESULT chr = S_OK;
-        std::shared_ptr<AM_MEDIA_TYPE> next_mt = make_mt_shared(mt, &chr);
-        if (chr < 0 || !next_mt) return chr < 0 ? chr : E_OUTOFMEMORY;
+        auto *mt_box = new (std::nothrow) AM_MEDIA_TYPE{};
+        if (!mt_box) return E_OUTOFMEMORY;
+        HRESULT chr = safe_mt_copy(mt_box, mt);
+        if (chr < 0) { delete mt_box; return chr; }
+        self_pin.hold(mt_box, [](void *x) { auto *m = static_cast<AM_MEDIA_TYPE *>(x); AM_MEDIA_TYPE tmp = *m; delete m; safe_mt_free(&tmp); });
         LONG new_w = 0, new_h = 0;
         bool bottom_up_video = false;
         STREAM_TIME_ new_ft = 0;
         bool has_new_ft = false;
-        if (major_ == MEDIATYPE_Video && next_mt->formattype == FORMAT_VideoInfo &&
-            next_mt->pbFormat && next_mt->cbFormat >= sizeof(VIDEOINFOHEADER_)) {
-            const VIDEOINFOHEADER_ *vih = (const VIDEOINFOHEADER_ *)next_mt->pbFormat;
+        if (major_ == MEDIATYPE_Video && mt_box->formattype == FORMAT_VideoInfo &&
+            mt_box->pbFormat && mt_box->cbFormat >= sizeof(VIDEOINFOHEADER_)) {
+            const VIDEOINFOHEADER_ *vih = (const VIDEOINFOHEADER_ *)mt_box->pbFormat;
             if (vih->bmiHeader.biWidth > 0 && vih->bmiHeader.biHeight != 0 && vih->bmiHeader.biHeight != INT32_MIN) {
                 new_w = vih->bmiHeader.biWidth;
                 new_h = vih->bmiHeader.biHeight < 0 ? -vih->bmiHeader.biHeight : vih->bmiHeader.biHeight;
@@ -9483,10 +9510,16 @@ public:
         if (bottom_up_video) {
             if (!tt_probe_com_slots(conn, { 11 })) return E_POINTER;
             HRESULT qhr = S_FALSE;
-            { tt::AppCall ac; qhr = conn->QueryAccept(next_mt.get()); }
+            { tt::AppCall ac; qhr = conn->QueryAccept(mt_box); }
             if (qhr != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
         }
+        self_pin.give(mt_box);
+        std::shared_ptr<AM_MEDIA_TYPE> next_mt = tt::try_wrap_shared<AM_MEDIA_TYPE>(mt_box, [](AM_MEDIA_TYPE *x) {
+            if (x) { AM_MEDIA_TYPE tmp = *x; delete x; safe_mt_free(&tmp); }
+        });
+        if (!next_mt) return E_OUTOFMEMORY;
         std::shared_ptr<IPin_> next_peer = make_com_shared(conn);
+        if (!next_peer) return E_OUTOFMEMORY;
         std::shared_ptr<AM_MEDIA_TYPE> old_mt;
         pthread_mutex_lock(lock_);
         if (peer_) {
@@ -10883,6 +10916,9 @@ public:
                 ds_ref.undo(ds);
                 return err;
             };
+            tt::IUnknown *pal_raw = nullptr;
+            if (!hold_shared(self_pin, std::move(pal), &pal_raw))
+                return abort_checkout(E_OUTOFMEMORY);
             if (!ds->surf_ || !tt_probe_com_slots(ds->surf_, { 25, 32 }))
                 return abort_checkout(E_POINTER);
             DDSD2_VMR ddsd{};
@@ -10913,7 +10949,7 @@ public:
             LONG sz = (LONG)sz64;
             RECT rc_src = { 0, 0, rc_dst.right - rc_dst.left, rc_dst.bottom - rc_dst.top };
             AM_MEDIA_TYPE mt{};
-            HRESULT mhr = build_ddraw_videoinfo_mt(&mt, sub, bi_w, bi_h, rc_src, rc_dst, pal.get());
+            HRESULT mhr = build_ddraw_videoinfo_mt(&mt, sub, bi_w, bi_h, rc_src, rc_dst, pal_raw);
             if (mhr < 0) return abort_lock(mhr);
             auto *ms = new (std::nothrow) DDAllocatorSample(ds, (BYTE *)ddsd.lpSurface, sz, &mt, expose_mt);
             ds::mt_free(&mt);
@@ -11259,6 +11295,7 @@ public:
             if (qhr < 0 || !dd1) return E_NOINTERFACE;
             if (!tt_probe_com_iface(dd1, 3, true)) return E_NOINTERFACE;
             next = make_com_shared((tt::IUnknown *)dd1, false);
+            if (!next) return E_OUTOFMEMORY;
         }
         std::shared_ptr<tt::IUnknown> old;
         pthread_mutex_lock(&lock_);
@@ -11815,10 +11852,14 @@ public:
     {
         if (!tt_probe_com_slots(pAMMediaStream, { 12 })) return E_POINTER;
         std::shared_ptr<IAMMediaStream_> sp = make_com_shared(pAMMediaStream);
+        if (!sp) return E_OUTOFMEMORY;
+        tt::CallRefs refs;
+        IAMMediaStream_ *raw = nullptr;
         pthread_mutex_lock(&lock_);
         streams_.push_back(sp);
         pthread_mutex_unlock(&lock_);
-        { tt::AppCall app; sp->JoinFilter(this); }
+        if (!hold_shared(refs, std::move(sp), &raw)) return E_OUTOFMEMORY;
+        { tt::AppCall app; raw->JoinFilter(this); }
         return S_OK;
     }
     HRESULT WINAPI GetMediaStream(const GUID &idPurpose, IMediaStream_ **ppMediaStream) override
@@ -11925,10 +11966,13 @@ public:
         bool running = state_ == State_Running;
         pthread_mutex_unlock(&lock_);
         if (!c || !running) { *pCurrentStreamTime = 0; return S_FALSE; }
-        if (!tt_probe_com_slots(c.get(), { 3 })) return E_POINTER;
+        tt::CallRefs refs;
+        IReferenceClock_ *clk = nullptr;
+        if (!hold_shared(refs, std::move(c), &clk)) return E_OUTOFMEMORY;
+        if (!tt_probe_com_slots(clk, { 3 })) return E_POINTER;
         REFERENCE_TIME now = 0;
         HRESULT hr = E_FAIL;
-        { tt::AppCall ac; hr = c->GetTime(&now); }
+        { tt::AppCall ac; hr = clk->GetTime(&now); }
         if (hr < 0) return hr;
         *pCurrentStreamTime = now - st;
         return S_OK;
@@ -11949,31 +11993,40 @@ public:
         if (!c || !ds::w32.CreateEventW || !ds::w32.WaitForSingleObject) return E_FAIL;
         HANDLE ev = ds::w32.CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!ev) return E_OUTOFMEMORY;
-        DsRefPtr<Waiter> w(new (std::nothrow) Waiter());
-        if (!w) {
+        Waiter *wr = new (std::nothrow) Waiter();
+        if (!wr) {
             if (ds::w32.CloseHandle) ds::w32.CloseHandle(ev);
             return E_OUTOFMEMORY;
         }
-        w->ev = ev;
-        w->clock = c;
+        wr->ev = ev;
+        wr->clock = c;
+        self_pin.hold(wr, [](void *x) {
+            auto *w = static_cast<Waiter *>(x);
+            if (__atomic_sub_fetch(&w->refs_, 1, __ATOMIC_ACQ_REL) == 0) delete w;
+        });
+        IReferenceClock_ *clk = nullptr;
+        if (!hold_shared(self_pin, std::move(c), &clk)) return E_OUTOFMEMORY;
         DWORD_PTR cookie = 0;
         HRESULT hr;
-        { tt::AppCall ac; hr = c->AdviseTime(wait_time, offset, ev, &cookie); }
+        { tt::AppCall ac; hr = clk->AdviseTime(wait_time, offset, ev, &cookie); }
         if (hr < 0) return hr;
-        w->cookie = cookie;
+        wr->cookie = cookie;
         bool raced = false;
         pthread_mutex_lock(&lock_);
         if (cancel_gen_ != gen) raced = true;
-        else waiters_.push_back(w);
+        else {
+            __atomic_add_fetch(&wr->refs_, 1, __ATOMIC_RELAXED);
+            waiters_.push_back(DsRefPtr<Waiter>(wr));
+        }
         pthread_mutex_unlock(&lock_);
         if (raced) {
-            { tt::AppCall ac; c->Unadvise(cookie); }
+            { tt::AppCall ac; clk->Unadvise(cookie); }
             return S_FALSE;
         }
         ds::w32.WaitForSingleObject(ev, 0xFFFFFFFFu);
         pthread_mutex_lock(&lock_);
-        waiters_.erase(std::remove(waiters_.begin(), waiters_.end(), w), waiters_.end());
-        bool cancelled = w->cancelled;
+        waiters_.erase(std::remove_if(waiters_.begin(), waiters_.end(), [wr](const DsRefPtr<Waiter> &x) { return x.get() == wr; }), waiters_.end());
+        bool cancelled = wr->cancelled;
         pthread_mutex_unlock(&lock_);
         return cancelled ? S_FALSE : S_OK;
     }
@@ -13911,8 +13964,8 @@ public:
         if (pType && !tt_mem_readable(pType, sizeof(GUID))) return E_POINTER;
         if (pfCompressor && !tt_probe_com_iface(pfCompressor, 3, true)) return E_POINTER;
         if (pfRenderer && !tt_probe_com_iface(pfRenderer, 3, true)) return E_POINTER;
-        std::shared_ptr<IGraphBuilder_> g;
-        HRESULT hr = ensure_graph(&g);
+        std::shared_ptr<IGraphBuilder_> g_sp;
+        HRESULT hr = ensure_graph(&g_sp);
         if (hr < 0) return hr;
 
         GUID cat{};
@@ -13923,6 +13976,8 @@ public:
 
         auto rel_com = [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); };
         tt::CallRefs refs;
+        IGraphBuilder_ *g = nullptr;
+        if (!hold_shared(refs, std::move(g_sp), &g)) return E_OUTOFMEMORY;
         IPin_ *out_pin = nullptr;
         HRESULT pqhr;
         { tt::AppCall app; pqhr = pSource->QueryInterface(IID_IPin, (void **)&out_pin); }
@@ -14496,11 +14551,21 @@ public:
             }
         }
         {
+            auto rel_com = [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); };
             tt_unwind_entry u(this, snap_over);
             for (auto &s : res) {
-                if (s.peer) { s.peer->AddRef(); refs.hold(s.peer); }
-                if (s.input) { s.input->AddRef(); refs.hold(s.input); }
-                if (s.alloc) { s.alloc->AddRef(); refs.hold(s.alloc); }
+                if (s.peer) {
+                    if (tt::com_addref_safe(s.peer)) refs.hold(s.peer, rel_com);
+                    else s.peer = nullptr;
+                }
+                if (s.input) {
+                    if (tt::com_addref_safe(s.input)) refs.hold(s.input, rel_com);
+                    else s.input = nullptr;
+                }
+                if (s.alloc) {
+                    if (tt::com_addref_safe(s.alloc)) refs.hold(s.alloc, rel_com);
+                    else s.alloc = nullptr;
+                }
             }
         }
         snap_over(this);
@@ -14531,13 +14596,14 @@ public:
         HRESULT commit_hr = S_OK;
         for (; committed < outs.size(); ++committed) {
             if (outs[committed].alloc) {
-                commit_hr = outs[committed].alloc->Commit();
+                if (!tt_probe_com_slots(outs[committed].alloc, { 5 })) { commit_hr = E_POINTER; break; }
+                { tt::AppCall app; commit_hr = outs[committed].alloc->Commit(); }
                 if (commit_hr < 0) break;
             }
         }
         if (commit_hr < 0) {
             for (size_t j = 0; j < committed; ++j)
-                if (outs[j].alloc) outs[j].alloc->Decommit();
+                if (outs[j].alloc && tt_probe_com_slots(outs[j].alloc, { 6 })) { tt::AppCall app; outs[j].alloc->Decommit(); }
             with_dmo([](IMediaObject_ *mo) { mo->FreeStreamingResources(); return S_OK; });
             return commit_hr;
         }
@@ -14571,7 +14637,7 @@ public:
         }
         tt::CallRefs refs;
         std::vector<OutPinSnap> outs = snap_outputs(refs, nullptr);
-        for (auto &s : outs) if (s.alloc) s.alloc->Decommit();
+        for (auto &s : outs) if (s.alloc && tt_probe_com_slots(s.alloc, { 6 })) { tt::AppCall app; s.alloc->Decommit(); }
 
         /* A Receive in progress ends at its next gate(). Only the DMO's calls are waited for (stream_lock_), not a
          * downstream Receive: that one can be waiting for this Stop. */
@@ -14630,17 +14696,21 @@ public:
             std::vector<DMO_OUTPUT_DATA_BUFFER_> bufs(nout);
             memset(bufs.data(), 0, nout * sizeof(DMO_OUTPUT_DATA_BUFFER_));
 
+            auto rel_com = [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); };
             HRESULT alloc_hr = S_OK;
             for (DWORD i = 0; i < nout; ++i) {
                 if (outs[i].input && outs[i].alloc) {
-                    alloc_hr = outs[i].alloc->GetBuffer(&samples[i], nullptr, nullptr, 0);
+                    if (!tt_probe_com_slots(outs[i].alloc, { 7 })) { alloc_hr = E_POINTER; break; }
+                    { tt::AppCall app; alloc_hr = outs[i].alloc->GetBuffer(&samples[i], nullptr, nullptr, 0); }
                     if (alloc_hr < 0 || !samples[i]) {
                         if (alloc_hr >= 0) alloc_hr = E_FAIL;
                         break;
                     }
-                    refs.hold(samples[i]);
+                    refs.hold(samples[i], rel_com);
                     AM_MEDIA_TYPE *dyn_mt = nullptr;
-                    if (samples[i]->GetMediaType(&dyn_mt) == S_OK && dyn_mt) {
+                    HRESULT gmhr = S_FALSE;
+                    if (tt_probe_com_slots(samples[i], { 13 })) { tt::AppCall app; gmhr = samples[i]->GetMediaType(&dyn_mt); }
+                    if (gmhr == S_OK && dyn_mt) {
                         HRESULT st_hr;
                         refs.hold(dyn_mt, [](void *m) { ds::mt_delete(static_cast<AM_MEDIA_TYPE *>(m)); });
                         {
@@ -14679,18 +14749,24 @@ public:
                     if (bufs[i].dwStatus & DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE_) more = true;
                     DWORD out_len = wrappers[i]->length();
                     if (out_len == 0) continue;
-                    samples[i]->SetActualDataLength((LONG)out_len);
-                    samples[i]->SetSyncPoint((bufs[i].dwStatus & DMO_OUTPUT_DATA_BUFFERF_SYNCPOINT_) != 0);
-                    if (bufs[i].dwStatus & DMO_OUTPUT_DATA_BUFFERF_TIME_) {
-                        REFERENCE_TIME t0 = bufs[i].rtTimestamp;
-                        REFERENCE_TIME t1 = (bufs[i].dwStatus & DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH_)
-                            ? (t0 + bufs[i].rtTimelength) : (t0 + 1);
-                        samples[i]->SetTime(&t0, (bufs[i].dwStatus & DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH_) ? &t1 : nullptr);
-                    } else {
-                        samples[i]->SetTime(nullptr, nullptr);
+                    if (tt_probe_com_slots(samples[i], { 6, 8, 12 })) {
+                        tt::AppCall app;
+                        samples[i]->SetActualDataLength((LONG)out_len);
+                        samples[i]->SetSyncPoint((bufs[i].dwStatus & DMO_OUTPUT_DATA_BUFFERF_SYNCPOINT_) != 0);
+                        if (bufs[i].dwStatus & DMO_OUTPUT_DATA_BUFFERF_TIME_) {
+                            REFERENCE_TIME t0 = bufs[i].rtTimestamp;
+                            REFERENCE_TIME t1 = (bufs[i].dwStatus & DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH_)
+                                ? (t0 + bufs[i].rtTimelength) : (t0 + 1);
+                            samples[i]->SetTime(&t0, (bufs[i].dwStatus & DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH_) ? &t1 : nullptr);
+                        } else {
+                            samples[i]->SetTime(nullptr, nullptr);
+                        }
                     }
                     HRESULT rhr = gate(gen, false);
-                    if (rhr == S_OK) rhr = outs[i].input->Receive(samples[i]);
+                    if (rhr == S_OK) {
+                        if (!tt_probe_com_slots(outs[i].input, { 6 })) rhr = E_POINTER;
+                        else { tt::AppCall app; rhr = outs[i].input->Receive(samples[i]); }
+                    }
                     if (rhr != S_OK && deliver_hr == S_OK) deliver_hr = rhr;
                 }
             }
@@ -14772,7 +14848,7 @@ public:
         }
         tt::CallRefs refs;
         std::vector<OutPinSnap> outs = snap_outputs(refs, nullptr);
-        for (auto &s : outs) if (s.peer) s.peer->BeginFlush();
+        for (auto &s : outs) if (s.peer && tt_probe_com_slots(s.peer, { 15 })) { tt::AppCall app; s.peer->BeginFlush(); }
         return S_OK;
     }
     HRESULT end_flush(ds::InputPin *) override
@@ -14788,14 +14864,14 @@ public:
         }
         tt::CallRefs refs;
         std::vector<OutPinSnap> outs = snap_outputs(refs, nullptr);
-        for (auto &s : outs) if (s.peer) s.peer->EndFlush();
+        for (auto &s : outs) if (s.peer && tt_probe_com_slots(s.peer, { 16 })) { tt::AppCall app; s.peer->EndFlush(); }
         return S_OK;
     }
     HRESULT new_segment(ds::InputPin *, REFERENCE_TIME start, REFERENCE_TIME stop, double rate) override
     {
         tt::CallRefs refs;
         std::vector<OutPinSnap> outs = snap_outputs(refs, nullptr);
-        for (auto &s : outs) if (s.peer) s.peer->NewSegment(start, stop, rate);
+        for (auto &s : outs) if (s.peer && tt_probe_com_slots(s.peer, { 17 })) { tt::AppCall app; s.peer->NewSegment(start, stop, rate); }
         return S_OK;
     }
     HRESULT end_of_stream(ds::InputPin *pin) override
@@ -14833,7 +14909,7 @@ public:
             active = gate(gen, false) == S_OK;
             if (active) with_dmo([](IMediaObject_ *mo) { return mo->Flush(); });
         }
-        if (active) for (auto &s : outs) if (s.peer) s.peer->EndOfStream();
+        if (active) for (auto &s : outs) if (s.peer && tt_probe_com_slots(s.peer, { 14 })) { tt::AppCall app; s.peer->EndOfStream(); }
         return S_OK;
     }
     /* Calls fn(mo) with a live IMediaObject_ whether aggregated or non-aggregated. */
@@ -14852,17 +14928,22 @@ public:
             typedef std::shared_ptr<IMediaObject_> Ref;
             Ref *keep = new (std::nothrow) Ref(std::move(cur));
             if (!keep) return E_OUTOFMEMORY;
+            IMediaObject_ *mo = keep->get();
+            if (!tt_probe_com_iface(mo, 24, true)) { delete keep; return E_POINTER; }
             HRESULT hr;
-            { tt_unwind_entry u(keep, [](void *k) { if (!tt_unwind_ending) delete static_cast<Ref *>(k); }); hr = fn(keep->get()); }
+            { tt_unwind_entry u(keep, [](void *k) { if (!tt_unwind_ending) delete static_cast<Ref *>(k); }); tt::AppCall app; hr = fn(mo); }
             delete keep;
             return hr;
         }
         if (iu) {
+            if (!tt_probe_com_iface(iu, 3, true)) return E_POINTER;
             IMediaObject_ *mo = nullptr;
-            HRESULT hr = iu->QueryInterface(IID_IMediaObject_, (void **)&mo);
+            HRESULT hr;
+            { tt::AppCall app; hr = iu->QueryInterface(IID_IMediaObject_, (void **)&mo); }
             if (hr < 0 || !mo) return hr < 0 ? hr : E_UNEXPECTED;
-            { tt_unwind_entry u(mo, [](void *m) { if (!tt_unwind_ending) static_cast<IMediaObject_ *>(m)->Release(); }); hr = fn(mo); }
-            mo->Release();
+            if (!tt_probe_com_iface(mo, 24, true)) { tt::com_release_safe(mo); return E_POINTER; }
+            { tt_unwind_entry u(mo, [](void *m) { if (!tt_unwind_ending) tt::com_release_safe(static_cast<IMediaObject_ *>(m)); }); tt::AppCall app; hr = fn(mo); }
+            tt::com_release_safe(mo);
             return hr;
         }
         return E_UNEXPECTED;
@@ -17821,9 +17902,11 @@ static double wmp_probe_mp3_duration(const std::u16string &url)
                       nullptr, 3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
     if (h == (HANDLE)(uintptr_t)-1 || !h) return 0.0;
     int64_t fsz = 0;
-    uint8_t buf[8192];
+    struct HeapBuf { uint8_t *p; ~HeapBuf() { free(p); } } hbuf{ (uint8_t *)malloc(8192) };
+    if (!hbuf.p) { fn_ch(h); return 0.0; }
+    uint8_t *buf = hbuf.p;
     DWORD got = 0;
-    bool ok = fn_gfs(h, &fsz) && fsz > 0 && fn_rf(h, buf, sizeof(buf), &got, nullptr) && got >= 4;
+    bool ok = fn_gfs(h, &fsz) && fsz > 0 && fn_rf(h, buf, 8192, &got, nullptr) && got >= 4;
     fn_ch(h);
     if (!ok) return 0.0;
     size_t off = 0;
@@ -19155,29 +19238,32 @@ public:
         pthread_mutex_unlock(&lock_);
         return S_OK;
     }
-    static void query_site_container(const std::shared_ptr<tt::IUnknown> &site)
+    static void query_site_container(tt::IUnknown *site)
     {
-        if (!site || !tt_probe_com_iface(site.get(), 3, true)) return;
+        if (!site || !tt_probe_com_iface(site, 3, true)) return;
+        tt::CallRefs refs;
         IOleClientSite_wmp *cs = nullptr;
         HRESULT qhr;
         { tt::AppCall app; qhr = site->QueryInterface(IID_IOleClientSite_, (void **)&cs); }
         if (qhr >= 0 && cs) {
+            refs.hold(cs, [](void *x) { tt::com_release_safe(static_cast<IOleClientSite_wmp *>(x)); });
             if (tt_probe_com_slots(cs, { 5 })) {
                 void *cont = nullptr;
                 HRESULT ghr;
                 { tt::AppCall app; ghr = cs->GetContainer(&cont); }
                 if (ghr >= 0 && cont) tt::com_release_safe(static_cast<tt::IUnknown *>(cont));
             }
-            tt::com_release_safe(cs);
         }
     }
-    static void query_site_usermode(const std::shared_ptr<tt::IUnknown> &site)
+    static void query_site_usermode(tt::IUnknown *site)
     {
-        if (!site || !tt_probe_com_iface(site.get(), 3, true)) return;
+        if (!site || !tt_probe_com_iface(site, 3, true)) return;
+        tt::CallRefs refs;
         IDispatch *disp = nullptr;
         HRESULT qhr;
         { tt::AppCall app; qhr = site->QueryInterface(IID_IDispatch_, (void **)&disp); }
         if (qhr >= 0 && disp) {
+            refs.hold(disp, [](void *x) { tt::com_release_safe(static_cast<IDispatch *>(x)); });
             if (tt_probe_com_slots(disp, { 6 })) {
                 DISPPARAMS dp{};
                 VARIANT v;
@@ -19189,25 +19275,28 @@ public:
                 }
                 (void)tt_VariantClear(&v);
             }
-            tt::com_release_safe(disp);
         }
     }
     void fire_wmp_event(DISPID dispid, LONG val)
     {
-        std::vector<std::shared_ptr<tt::IUnknown>> sinks;
+        tt::CallRefs refs;
+        auto *sinks = new (std::nothrow) std::vector<std::shared_ptr<tt::IUnknown>>();
+        if (!sinks) return;
+        refs.hold(sinks, [](void *x) { delete static_cast<std::vector<std::shared_ptr<tt::IUnknown>> *>(x); });
         for (WmpConnectionPoint &cp : cps_) {
             if (cp.iid_ == IID__WMPOCXEvents_) {
                 pthread_mutex_lock(&cp.lock_);
-                for (const auto &kv : cp.sinks_) sinks.push_back(kv.second);
+                for (const auto &kv : cp.sinks_) sinks->push_back(kv.second);
                 pthread_mutex_unlock(&cp.lock_);
             }
         }
-        for (const auto &sp : sinks) {
+        for (const auto &sp : *sinks) {
             if (!sp || !tt_probe_com_iface(sp.get(), 3, true)) continue;
             IDispatch *d = nullptr;
             HRESULT qhr;
             { tt::AppCall app; qhr = sp->QueryInterface(IID_IDispatch_, (void **)&d); }
             if (qhr >= 0 && d) {
+                refs.hold(d, [](void *x) { tt::com_release_safe(static_cast<IDispatch *>(x)); });
                 if (tt_probe_com_slots(d, { 6 })) {
                     VARIANT arg;
                     tt_VariantInit(&arg);
@@ -19217,7 +19306,7 @@ public:
                     tt::AppCall app;
                     (void)d->Invoke(dispid, GUID_NULL_, 0, 1 /* DISPATCH_METHOD */, &dp, nullptr, nullptr, nullptr);
                 }
-                tt::com_release_safe(d);
+                refs.undo(d);
             }
         }
     }
@@ -19230,7 +19319,10 @@ public:
         std::u16string u = url_;
         site = client_site_;
         pthread_mutex_unlock(&lock_);
-        query_site_usermode(site);
+        tt::CallRefs refs;
+        tt::IUnknown *site_raw = nullptr;
+        if (!hold_shared(refs, std::move(site), &site_raw)) return E_OUTOFMEMORY;
+        query_site_usermode(site_raw);
         *pbstrURL = alloc_bstr_u16(u);
         return *pbstrURL ? S_OK : E_OUTOFMEMORY;
     }
@@ -19264,8 +19356,12 @@ public:
             play_state_ = auto_start ? 1 /* wmppsStopped */ : 10 /* wmppsReady */;
         }
         pthread_mutex_unlock(&lock_);
-        query_site_container(site);
-        query_site_usermode(site);
+        old.reset();
+        tt::CallRefs refs;
+        tt::IUnknown *site_raw = nullptr;
+        if (!hold_shared(refs, std::move(site), &site_raw)) return E_OUTOFMEMORY;
+        query_site_container(site_raw);
+        query_site_usermode(site_raw);
         if (!u.empty()) {
             fire_wmp_event(5001 /* OPENSTATECHANGE */, 1 /* wmposPlaylistChanging */);
             fire_wmp_event(5001 /* OPENSTATECHANGE */, 6 /* wmposPlaylistOpenNoMedia */);
@@ -19393,6 +19489,7 @@ public:
         refs.undo(m);
         refs.give(copy);
         std::shared_ptr<IWMPMedia_> next = make_com_shared(static_cast<IWMPMedia_ *>(copy), false);
+        if (!next) return E_OUTOFMEMORY;
         std::shared_ptr<tt::IUnknown> site;
         pthread_mutex_lock(&lock_);
         site = client_site_;
@@ -19404,7 +19501,10 @@ public:
         has_cur_media_ = true;
         open_state_ = 13;
         pthread_mutex_unlock(&lock_);
-        query_site_container(site);
+        old.reset();
+        tt::IUnknown *site_raw = nullptr;
+        if (!hold_shared(refs, std::move(site), &site_raw)) return E_OUTOFMEMORY;
+        query_site_container(site_raw);
         return S_OK;
     }
     HRESULT WINAPI get_mediaCollection(IDispatch **pp) override;
@@ -19983,21 +20083,27 @@ public:
         *pp = nullptr;
         std::u16string want;
         if (name && !safe_read_wstr(name, 4096, &want)) return E_POINTER;
-        std::vector<std::shared_ptr<IWMPPlaylist_>> snap, match;
+        typedef std::vector<std::shared_ptr<IWMPPlaylist_>> PlVec;
+        tt::CallRefs refs;
+        PlVec *snap = new (std::nothrow) PlVec();
+        PlVec *match = new (std::nothrow) PlVec();
+        if (!snap || !match) { delete snap; delete match; return E_OUTOFMEMORY; }
+        refs.hold(snap, [](void *x) { delete static_cast<PlVec *>(x); });
+        refs.hold(match, [](void *x) { delete static_cast<PlVec *>(x); });
         pthread_mutex_lock(&lock_);
-        snap = items_;
+        *snap = items_;
         pthread_mutex_unlock(&lock_);
-        for (const auto &pl : snap) {
+        for (const auto &pl : *snap) {
             BSTR bn = nullptr;
             HRESULT ghr = E_FAIL;
             { tt::AppCall ac; ghr = pl->get_name(&bn); }
             if (ghr == S_OK && bn) {
                 std::u16string pn;
-                if (safe_read_wstr(bn, 4096, &pn) && pn == want) match.push_back(pl);
+                if (safe_read_wstr(bn, 4096, &pn) && pn == want) match->push_back(pl);
                 tt_SysFreeString(bn);
             }
         }
-        *pp = new (std::nothrow) WmpPlaylistArrayImpl(std::move(match));
+        *pp = new (std::nothrow) WmpPlaylistArrayImpl(std::move(*match));
         return *pp ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI remove(IWMPPlaylist_ *pItem) override
@@ -20283,13 +20389,16 @@ HRESULT WINAPI WmpInPlaceTearOff::InPlaceDeactivate()
         auto fn = (dw_t)tt_builtin_lookup("user32", "DestroyWindow");
         if (fn) fn(h);
     }
-    if (was_active && site && tt_probe_com_iface(site.get(), 3, true)) {
+    tt::CallRefs refs;
+    tt::IUnknown *site_raw = nullptr;
+    if (!hold_shared(refs, std::move(site), &site_raw)) return E_OUTOFMEMORY;
+    if (was_active && site_raw && tt_probe_com_iface(site_raw, 3, true)) {
         IOleInPlaceSite_wmp *ips = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = site->QueryInterface(IID_IOleInPlaceSite_, (void **)&ips); }
+        { tt::AppCall app; qhr = site_raw->QueryInterface(IID_IOleInPlaceSite_, (void **)&ips); }
         if (qhr >= 0 && ips) {
+            refs.hold(ips, [](void *x) { tt::com_release_safe(static_cast<IOleInPlaceSite_wmp *>(x)); });
             if (tt_probe_com_slots(ips, { 11 })) { tt::AppCall app; (void)ips->OnInPlaceDeactivate(); }
-            tt::com_release_safe(ips);
         }
     }
     return S_OK;
@@ -20349,37 +20458,44 @@ HRESULT WINAPI WmpOleObjectTearOff::SetClientSite(tt::IUnknown *site)
 {
     if (site && !tt_probe_com_iface(site, 3, true)) return E_POINTER;
     std::shared_ptr<tt::IUnknown> next = make_com_shared(site);
+    if (site && !next) return E_OUTOFMEMORY;
     std::shared_ptr<tt::IUnknown> old;
     pthread_mutex_lock(&owner_->lock_);
     old.swap(owner_->client_site_);
     owner_->client_site_ = next;
     pthread_mutex_unlock(&owner_->lock_);
-    if (next) {
-        WindowsMediaPlayerImpl::query_site_container(next);
+    old.reset();
+    tt::CallRefs refs;
+    tt::IUnknown *site_raw = nullptr;
+    if (!hold_shared(refs, std::move(next), &site_raw)) return E_OUTOFMEMORY;
+    if (site_raw) {
+        WindowsMediaPlayerImpl::query_site_container(site_raw);
         IOleControlSite_wmp *ocs = nullptr;
         HRESULT ohr;
-        { tt::AppCall app; ohr = next->QueryInterface(IID_IOleControlSite_, (void **)&ocs); }
+        { tt::AppCall app; ohr = site_raw->QueryInterface(IID_IOleControlSite_, (void **)&ocs); }
         if (ohr >= 0 && ocs) {
+            refs.hold(ocs, [](void *x) { tt::com_release_safe(static_cast<IOleControlSite_wmp *>(x)); });
             if (tt_probe_com_slots(ocs, { 5 })) {
                 IDispatch *ext = nullptr;
                 HRESULT ehr;
                 { tt::AppCall app; ehr = ocs->GetExtendedControl(&ext); }
                 if (ehr >= 0 && ext) tt::com_release_safe(ext);
             }
-            tt::com_release_safe(ocs);
+            refs.undo(ocs);
         }
         IOleInPlaceSite_wmp *ips = nullptr;
         HRESULT ihr;
-        { tt::AppCall app; ihr = next->QueryInterface(IID_IOleInPlaceSite_, (void **)&ips); }
+        { tt::AppCall app; ihr = site_raw->QueryInterface(IID_IOleInPlaceSite_, (void **)&ips); }
         if (ihr >= 0 && ips) {
+            refs.hold(ips, [](void *x) { tt::com_release_safe(static_cast<IOleInPlaceSite_wmp *>(x)); });
             if (tt_probe_com_slots(ips, { 3 })) {
                 HWND w = nullptr;
                 tt::AppCall app;
                 (void)ips->GetWindow(&w);
             }
-            tt::com_release_safe(ips);
+            refs.undo(ips);
         }
-        WindowsMediaPlayerImpl::query_site_usermode(next);
+        WindowsMediaPlayerImpl::query_site_usermode(site_raw);
     }
     return S_OK;
 }
@@ -20637,13 +20753,18 @@ HRESULT WINAPI WmpOleObjectTearOff::Close(DWORD)
     site = owner_->client_site_;
     was_active = owner_->in_place_active_;
     pthread_mutex_unlock(&owner_->lock_);
-    if (was_active && site && tt_probe_com_iface(site.get(), 3, true)) {
-        IOleClientSite_wmp *cs = nullptr;
-        HRESULT qhr;
-        { tt::AppCall app; qhr = site->QueryInterface(IID_IOleClientSite_, (void **)&cs); }
-        if (qhr >= 0 && cs) {
-            if (tt_probe_com_slots(cs, { 7 })) { tt::AppCall app; (void)cs->OnShowWindow(FALSE); }
-            tt::com_release_safe(cs);
+    {
+        tt::CallRefs refs;
+        tt::IUnknown *site_raw = nullptr;
+        if (!hold_shared(refs, std::move(site), &site_raw)) return E_OUTOFMEMORY;
+        if (was_active && site_raw && tt_probe_com_iface(site_raw, 3, true)) {
+            IOleClientSite_wmp *cs = nullptr;
+            HRESULT qhr;
+            { tt::AppCall app; qhr = site_raw->QueryInterface(IID_IOleClientSite_, (void **)&cs); }
+            if (qhr >= 0 && cs) {
+                refs.hold(cs, [](void *x) { tt::com_release_safe(static_cast<IOleClientSite_wmp *>(x)); });
+                if (tt_probe_com_slots(cs, { 7 })) { tt::AppCall app; (void)cs->OnShowWindow(FALSE); }
+            }
         }
     }
     (void)owner_->inplace_.InPlaceDeactivate();
@@ -20667,15 +20788,19 @@ HRESULT WINAPI WmpOleObjectTearOff::DoVerb(LONG verb, void *, void *active_site,
         site = owner_->client_site_;
         cur_hwnd = owner_->hwnd_;
         pthread_mutex_unlock(&owner_->lock_);
+        tt::CallRefs refs;
+        tt::IUnknown *site_raw = nullptr;
+        if (!hold_shared(refs, std::move(site), &site_raw)) return E_OUTOFMEMORY;
         if (cur_hwnd) {
             if (fn_sw) fn_sw(cur_hwnd, 5 /* SW_SHOW */);
             if (verb == -1 /* OLEIVERB_SHOW */) {
-                tt::IUnknown *cs_unk = site ? site.get() : (tt::IUnknown *)active_site;
+                tt::IUnknown *cs_unk = site_raw ? site_raw : (tt::IUnknown *)active_site;
                 if (cs_unk && tt_probe_com_iface(cs_unk, 3, true)) {
                     IOleInPlaceSite_wmp *ips = nullptr;
                     HRESULT ihr;
                     { tt::AppCall app; ihr = cs_unk->QueryInterface(IID_IOleInPlaceSite_, (void **)&ips); }
                     if (ihr >= 0 && ips) {
+                        refs.hold(ips, [](void *x) { tt::com_release_safe(static_cast<IOleInPlaceSite_wmp *>(x)); });
                         if (tt_probe_com_slots(ips, { 8 })) {
                             void *frame = nullptr, *doc = nullptr;
                             RECT prc{}, crc{};
@@ -20688,20 +20813,21 @@ HRESULT WINAPI WmpOleObjectTearOff::DoVerb(LONG verb, void *, void *active_site,
                                 tt::com_release_safe(static_cast<tt::IUnknown *>(doc));
                             }
                         }
-                        tt::com_release_safe(ips);
+                        refs.undo(ips);
                     }
                     IOleClientSite_wmp *cs = nullptr;
                     HRESULT chr;
                     { tt::AppCall app; chr = cs_unk->QueryInterface(IID_IOleClientSite_, (void **)&cs); }
                     if (chr >= 0 && cs) {
+                        refs.hold(cs, [](void *x) { tt::com_release_safe(static_cast<IOleClientSite_wmp *>(x)); });
                         if (tt_probe_com_slots(cs, { 6 })) { tt::AppCall app; (void)cs->ShowObject(); }
-                        tt::com_release_safe(cs);
+                        refs.undo(cs);
                     }
                 }
             }
             return S_OK;
         }
-        tt::IUnknown *cs_unk = site ? site.get() : (tt::IUnknown *)active_site;
+        tt::IUnknown *cs_unk = site_raw ? site_raw : (tt::IUnknown *)active_site;
         RECT pos_rc{ 0, 0, 192, 192 };
         if (pos_void && tt_mem_readable(pos_void, sizeof(RECT))) memcpy(&pos_rc, pos_void, sizeof(RECT));
         if (cs_unk && tt_probe_com_iface(cs_unk, 3, true)) {
@@ -20723,6 +20849,7 @@ HRESULT WINAPI WmpOleObjectTearOff::DoVerb(LONG verb, void *, void *active_site,
                 }
             }
             if (base_ips) {
+                refs.hold(base_ips, [](void *x) { tt::com_release_safe(static_cast<IOleInPlaceSite_wmp *>(x)); });
                 if (tt_probe_com_slots(base_ips, { 3 })) {
                     HWND site_parent = nullptr;
                     HRESULT ghr;
@@ -20758,14 +20885,15 @@ HRESULT WINAPI WmpOleObjectTearOff::DoVerb(LONG verb, void *, void *active_site,
                         tt::com_release_safe(static_cast<tt::IUnknown *>(doc));
                     }
                 }
-                tt::com_release_safe(base_ips);
+                refs.undo(base_ips);
             }
             IOleClientSite_wmp *cs = nullptr;
             HRESULT chr;
             { tt::AppCall app; chr = cs_unk->QueryInterface(IID_IOleClientSite_, (void **)&cs); }
             if (chr >= 0 && cs) {
+                refs.hold(cs, [](void *x) { tt::com_release_safe(static_cast<IOleClientSite_wmp *>(x)); });
                 if (tt_probe_com_slots(cs, { 6 })) { tt::AppCall app; (void)cs->ShowObject(); }
-                tt::com_release_safe(cs);
+                refs.undo(cs);
             }
         }
         HWND h = wmp_create_host_window(parent, pos_rc);
@@ -20821,17 +20949,20 @@ HRESULT WINAPI WmpPersistTearOff::InitNew()
     site = owner_->client_site_;
     pthread_mutex_unlock(&owner_->lock_);
     if (!site) return E_FAIL;
-    if (tt_probe_com_iface(site.get(), 3, true)) {
+    tt::CallRefs refs;
+    tt::IUnknown *site_raw = nullptr;
+    if (!hold_shared(refs, std::move(site), &site_raw)) return E_OUTOFMEMORY;
+    if (tt_probe_com_iface(site_raw, 3, true)) {
         IOleInPlaceSite_wmp *ips = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = site->QueryInterface(IID_IOleInPlaceSite_, (void **)&ips); }
+        { tt::AppCall app; qhr = site_raw->QueryInterface(IID_IOleInPlaceSite_, (void **)&ips); }
         if (qhr >= 0 && ips) {
+            refs.hold(ips, [](void *x) { tt::com_release_safe(static_cast<IOleInPlaceSite_wmp *>(x)); });
             if (tt_probe_com_slots(ips, { 3 })) {
                 HWND hw = nullptr;
                 tt::AppCall app;
                 (void)ips->GetWindow(&hw);
             }
-            tt::com_release_safe(ips);
         }
     }
     return S_OK;

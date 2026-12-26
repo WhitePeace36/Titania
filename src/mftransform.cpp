@@ -2420,7 +2420,7 @@ public:
         if (drop) drop->Release();
         if (ret < 0) { if (res && !held) res->Release(); return ret; }
         if (res && !held) refs.hold(res);
-        *type = res;
+        if (!tt_poke(type, res)) return E_POINTER;
         if (res) refs.give(res);
         return S_OK;
     }
@@ -2884,7 +2884,7 @@ public:
             }
         }
         if (hr < 0 || !mt) return hr < 0 ? hr : E_OUTOFMEMORY;
-        *type = mt;
+        if (!tt_poke(type, mt)) return E_POINTER;
         refs.give(mt);
         return S_OK;
     }
@@ -2958,11 +2958,18 @@ public:
         out_upper_ = upper;
         return S_OK;
     }
+    void pin_self(tt::CallRefs &refs)
+    {
+        inner_addref();
+        refs.hold(this, [](void *p) { static_cast<Transform *>(p)->inner_release(); });
+    }
     HRESULT WINAPI ProcessEvent(DWORD, IMFMediaEvent_ *) override { return E_NOTIMPL; }
     HRESULT WINAPI ProcessMessage(DWORD msg, ULONG_PTR param) override
     {
         if (msg == MFT_MESSAGE_SET_D3D_MANAGER) {
             if (!is_d3d11_capable()) return param ? E_NOINTERFACE : S_OK;
+            tt::CallRefs refs;
+            pin_self(refs);
             tt::ComBoxNode<IMFDXGIDeviceManager_> *next_mgr = nullptr;
             if (param) {
                 auto *u = (tt::IUnknown *)param;
@@ -3011,6 +3018,7 @@ public:
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         if (!tt_probe_com_iface(sample, 42, true)) return E_INVALIDARG;
         tt::CallRefs refs;
+        pin_self(refs);
         { tt::AppCall app; sample->AddRef(); }
         refs.hold(sample);
         IMFMediaBuffer_ *b = nullptr;
@@ -3114,6 +3122,7 @@ public:
         bufs[0].dwStatus = 0;
         IMFSample_ *dst = bufs[0].pSample;
         tt::CallRefs refs;
+        pin_self(refs);
         HRESULT res = S_OK;
         if (info_->video) {
             tt::ComBoxNode<IMFDXGIDeviceManager_> *snap_mgr = nullptr;
@@ -3182,9 +3191,11 @@ public:
                 }
             }
             if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-                bufs[0].dwStatus = MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE;
-                if (dst) *status = 0x100 /* MFT_PROCESS_OUTPUT_STATUS_NEW_STREAMS */;
-                res = hr;
+                if (!tt_poke(&bufs[0].dwStatus, (DWORD)MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE) ||
+                    (dst && !tt_poke(status, (DWORD)0x100 /* MFT_PROCESS_OUTPUT_STATUS_NEW_STREAMS */)))
+                    res = E_POINTER;
+                else
+                    res = hr;
             } else if (hr < 0) {
                 res = hr;
             } else {
@@ -3194,9 +3205,12 @@ public:
                         IMFSample_ *d3d_s = wrap_d3d11_sample(snap_mgr->ptr, s, snap_out_sub, conv_w, conv_h, is_h264dec());
                         if (d3d_s) { refs.hold(d3d_s); s = d3d_s; }
                     }
-                    bufs[0].pSample = s;
-                    refs.give(s);
-                    res = S_OK;
+                    if (!tt_poke(&bufs[0].pSample, s)) {
+                        res = E_POINTER;
+                    } else {
+                        refs.give(s);
+                        res = S_OK;
+                    }
                 }   /* the transform provides the sample */
                 else if (use_2d_dst) {
                     IMFMediaBuffer_ *src = nullptr;
@@ -3395,7 +3409,7 @@ public:
                     if (prep_hr >= 0) avail = is_mp3dec() ? std::min<size_t>(fifo_size(), min_bytes) : fifo_size();
                 }
             }
-            if (pre_status) bufs[0].dwStatus = pre_status;
+            if (pre_status && !tt_poke(&bufs[0].dwStatus, pre_status)) return E_POINTER;
             if (prep_hr < 0) {
                 res = prep_hr;
             } else {
@@ -3473,8 +3487,12 @@ public:
                             dst->SetSampleDuration(dur);
                             dst->SetUINT32(MFSampleExtension_CleanPoint, 1);
                             if (had_discont) dst->SetUINT32(MFSampleExtension_Discontinuity, 1);
-                            if (incomplete) bufs[0].dwStatus = MFT_OUTPUT_DATA_BUFFER_INCOMPLETE;
-                            if (own) { bufs[0].pSample = dst; refs.give(dst); }
+                            if (incomplete && !tt_poke(&bufs[0].dwStatus, (DWORD)MFT_OUTPUT_DATA_BUFFER_INCOMPLETE)) {
+                                res = E_POINTER;
+                            } else if (own) {
+                                if (!tt_poke(&bufs[0].pSample, dst)) res = E_POINTER;
+                                else refs.give(dst);
+                            }
                         }
                     }
                 }
@@ -4266,6 +4284,8 @@ public:
     {
         if (idx) return (HRESULT)0x80040201;
         if (!buf) return E_POINTER;
+        tt::CallRefs self_refs;
+        t_->pin_self(self_refs);
         if (t_->is_mp3dec()) {
             tt::ScopedLock l(mp3_lock_);
             if (mp3_in_buf_ || mp3_frame_idx_ < mp3_frames_.size())
@@ -4320,6 +4340,8 @@ public:
         if (n != 1) return E_INVALIDARG;
         if (!tt_mem_writable(bufs, sizeof(*bufs))) return E_POINTER;
         bufs[0].dwStatus = 0;
+        tt::CallRefs self_refs;
+        t_->pin_self(self_refs);
         if (t_->is_mp3dec()) {
             auto pull_one = [&]() -> bool {
                 MFT_OUTPUT_DATA_BUFFER_ ob = {};
@@ -4423,14 +4445,16 @@ public:
             tt::com_release_safe(drop);
             if (!writable) return E_INVALIDARG;
             if (copied == 0) {
-                bufs[0].dwStatus = more ? (1u /* O_SYNCPOINT */ | 0x01000000u /* O_INCOMPLETE */) : 0u;
-                return S_FALSE;
+                DWORD st = more ? (1u /* O_SYNCPOINT */ | 0x01000000u /* O_INCOMPLETE */) : 0u;
+                return tt_poke(&bufs[0].dwStatus, st) ? S_FALSE : E_POINTER;
             }
             memcpy(dst + cur, out_bytes.data(), copied);
             { tt::AppCall app; bufs[0].pBuffer->SetLength(cur + copied); }
-            bufs[0].rtTimestamp = pts;
-            bufs[0].rtTimelength = dur;
-            bufs[0].dwStatus = 1u /* O_SYNCPOINT */ | 2u /* O_TIME */ | 4u /* O_TIMELENGTH */ | (more ? 0x01000000u : 0u);
+            DWORD st = 1u /* O_SYNCPOINT */ | 2u /* O_TIME */ | 4u /* O_TIMELENGTH */ | (more ? 0x01000000u : 0u);
+            if (!tt_poke_copy(&bufs[0].rtTimestamp, &pts, sizeof(pts)) ||
+                !tt_poke_copy(&bufs[0].rtTimelength, &dur, sizeof(dur)) ||
+                !tt_poke(&bufs[0].dwStatus, st))
+                return E_POINTER;
             return S_OK;
         }
         if (!bufs[0].pBuffer) return S_FALSE;
@@ -4458,6 +4482,7 @@ public:
         if (hr < 0 || !ob.pSample) { if (ob.pSample) ob.pSample->Release(); return hr < 0 ? hr : S_FALSE; }
         tt::CallRefs refs;
         if (ob.pSample) refs.hold(ob.pSample);
+        DWORD out_st = 0;
         IMFMediaBuffer_ *sb = nullptr;
         if (ob.pSample->ConvertToContiguousBuffer(&sb) >= 0 && sb) {
             refs.hold(sb);
@@ -4472,16 +4497,23 @@ public:
                 }
                 refs.undo(sb);   /* Unlock before guest SetLength */
                 { tt::AppCall app; bufs[0].pBuffer->SetLength(cur + cp); }
-                if (slen > avail) bufs[0].dwStatus |= 0x01000000u; /* DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE */
+                if (slen > avail) out_st |= 0x01000000u; /* DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE */
             }
             refs.undo(sb);
         }
         LONGLONG ts = 0, dur = 0;
-        if (ob.pSample->GetSampleTime(&ts) >= 0) { bufs[0].rtTimestamp = ts; bufs[0].dwStatus |= 2; }
-        if (ob.pSample->GetSampleDuration(&dur) >= 0) { bufs[0].rtTimelength = dur; bufs[0].dwStatus |= 4; }
+        if (ob.pSample->GetSampleTime(&ts) >= 0) {
+            if (!tt_poke_copy(&bufs[0].rtTimestamp, &ts, sizeof(ts))) return E_POINTER;
+            out_st |= 2;
+        }
+        if (ob.pSample->GetSampleDuration(&dur) >= 0) {
+            if (!tt_poke_copy(&bufs[0].rtTimelength, &dur, sizeof(dur))) return E_POINTER;
+            out_st |= 4;
+        }
         UINT32 cp = 0;
-        if (t_->is_wmvdec() && ob.pSample->GetUINT32(MFSampleExtension_CleanPoint, &cp) >= 0 && cp) bufs[0].dwStatus |= 1;
-        if (ob.dwStatus & MFT_OUTPUT_DATA_BUFFER_INCOMPLETE) bufs[0].dwStatus |= 0x01000000u;
+        if (t_->is_wmvdec() && ob.pSample->GetUINT32(MFSampleExtension_CleanPoint, &cp) >= 0 && cp) out_st |= 1;
+        if (ob.dwStatus & MFT_OUTPUT_DATA_BUFFER_INCOMPLETE) out_st |= 0x01000000u;
+        if (!tt_poke(&bufs[0].dwStatus, out_st)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI Lock(LONG lock) override
@@ -4904,6 +4936,10 @@ public:
     {
         if (!out) return E_POINTER;
         *out = nullptr;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        auto unpin_box = [](void *p) { static_cast<MftBox *>(p)->unpin(); };
         MftBox *existing = nullptr;
         MftBox *factory = nullptr;
         GUID clsid = {};
@@ -4921,22 +4957,24 @@ public:
             }
         }
         if (existing) {
+            refs.hold(existing, unpin_box);
             HRESULT hr = E_NOINTERFACE;
             if (tt_probe_com_iface(existing->p, 3, true)) { tt::AppCall app; hr = static_cast<IMFTransform_ *>(existing->p)->QueryInterface(iid, out); }
-            existing->unpin();
             return hr;
         }
         IMFTransform_ *created = nullptr;
         HRESULT hr;
         if (factory) {
+            refs.hold(factory, unpin_box);
             IClassFactory_mft *cf = nullptr;
             if (tt_probe_com_iface(factory->p, 3, true)) { tt::AppCall app; hr = factory->p->QueryInterface(IID_IClassFactory, (void **)&cf); }
             else hr = E_NOINTERFACE;
-            factory->unpin();
+            refs.undo(factory);
             if (hr >= 0 && cf) {
+                refs.hold(cf, [](void *p) { tt::com_release_safe(static_cast<IClassFactory_mft *>(p)); });
                 if (tt_probe_com_iface(cf, 4, true)) { tt::AppCall app; hr = cf->CreateInstance(nullptr, IID_IMFTransform, (void **)&created); }
                 else hr = E_INVALIDARG;
-                tt::com_release_safe(cf);
+                refs.undo(cf);
             } else if (hr >= 0) {
                 hr = E_NOINTERFACE;
             }
@@ -4954,9 +4992,9 @@ public:
             if (!object_) { object_ = nb; use = object_; use->pin(); }
             else { use = object_; use->pin(); discard = nb; }
         }
+        refs.hold(use, unpin_box);
         if (discard) discard->unpin();
         { tt::AppCall app; hr = static_cast<IMFTransform_ *>(use->p)->QueryInterface(iid, out); }
-        use->unpin();
         return hr;
     }
     HRESULT WINAPI ShutdownObject() override

@@ -4,6 +4,7 @@
 #include "util/com_alloc.h"
 #include "util/com_slots.h"
 #include "util/call_refs.h"
+#include "util/guest_copy.h"
 #include "util/read_once.h"
 #include "util/unwind_lock.h"
 #include <atomic>
@@ -583,6 +584,7 @@ struct DmoState {
     HRESULT (*clone)(tt::IUnknown *owner, tt::IUnknown **out) = nullptr;   /* a new effect with the same parameters */
     const ParamDesc *params = nullptr;   /* the parameters, in the order of the DSFX structure */
     DWORD nparams = 0;
+    tt::IUnknown *inner = nullptr;                                                  /* host non-delegating inner_unknown() for unwind-safe SelfPin */
     void (WINAPI *get)(tt::IUnknown *owner, uint32_t *words) = nullptr;            /* the DSFX structure (caller holds pm) */
     HRESULT (WINAPI *set)(tt::IUnknown *owner, const uint32_t *words) = nullptr;   /* SetAllParameters (caller holds pm) */
     void (*flush)(FxCore *core, unsigned rate, unsigned ch) = nullptr;      /* allocates delay lines off dev->dsp_lock, swaps under it */
@@ -681,10 +683,10 @@ struct DmoState {
         if (ch > MAX_CH) return;
         UINT32 frames = bytes / (bps * ch);
         if (!frames) return;
-        float x[256 * MAX_CH];
+        float x[64 * MAX_CH];
         pthread_mutex_t *l = core->dev_lock();   /* attached to a buffer: the mixer shares the state */
         for (UINT32 done = 0; done < frames; ) {   /* in slices: the mixer never waits long behind an application's Process */
-            UINT32 k = frames - done < 256 ? frames - done : 256;
+            UINT32 k = frames - done < 64 ? frames - done : 64;
             size_t n = (size_t)k * ch;
             BYTE *p = data + (size_t)done * ch * bps;
             if (zero) memset(x, 0, n * sizeof(float));
@@ -929,6 +931,8 @@ public:
             if (st->held) return DMO_E_NOTACCEPTING;
         }
         tt::CallRefs refs;
+        if (st->inner) { st->inner->AddRef(); refs.hold(st->inner); }
+        else { { tt::AppCall a; st->owner->AddRef(); } refs.hold(st->owner, [](void *p) { tt::AppCall a; ((tt::IUnknown *)p)->Release(); }); }
         { tt::AppCall a; buf->AddRef(); }
         refs.hold(buf, [](void *p) { tt::AppCall a; ((IMediaBuffer *)p)->Release(); });
         BYTE *p = nullptr;
@@ -959,8 +963,8 @@ public:
         uint64_t gen = 0;
         struct PinTok { DmoState *st; uint64_t gen; };
         tt::CallRefs refs;
-        { tt::AppCall a; st->owner->AddRef(); }
-        refs.hold(st->owner, [](void *p) { tt::AppCall a; ((tt::IUnknown *)p)->Release(); });
+        if (st->inner) { st->inner->AddRef(); refs.hold(st->inner); }
+        else { { tt::AppCall a; st->owner->AddRef(); } refs.hold(st->owner, [](void *p) { tt::AppCall a; ((tt::IUnknown *)p)->Release(); }); }
         auto *tok = new (std::nothrow) PinTok{ st, 0 };
         if (!tok) return E_OUTOFMEMORY;
         refs.hold(tok, [](void *p) {
@@ -1028,7 +1032,7 @@ public:
             tok->gen = 0;
         }
         if (rel_held) refs.hold(rel_held, [](void *p) { tt::AppCall a; ((IMediaBuffer *)p)->Release(); });
-        if (incomplete) bufs[0].dwStatus = DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE;
+        if (incomplete && !tt_poke(&bufs[0].dwStatus, (DWORD)DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE)) return E_POINTER;
         if (set_len) { tt::AppCall a; out_buf->SetLength(new_dlen); }
         return hr;
     }
@@ -1207,6 +1211,9 @@ public:
     {
         if (!pStm) return E_INVALIDARG;
         if (!tt_probe_com_iface(pStm, 4, true)) return E_POINTER;
+        tt::CallRefs refs;
+        if (st->inner) { st->inner->AddRef(); refs.hold(st->inner); }
+        else { { tt::AppCall a; st->owner->AddRef(); } refs.hold(st->owner, [](void *p) { tt::AppCall a; ((tt::IUnknown *)p)->Release(); }); }
         uint32_t w[16];
         ULONG n = 0, size = st->nparams * 4;
         HRESULT hr;
@@ -1279,7 +1286,7 @@ public:
     DmoParts dmo;
     FxObj(const GUID *i, const GUID &clsid) : iid(i)
     {
-        dmo.st.owner = this; dmo.st.core = &core; dmo.st.clsid = clsid; core.dmo = &dmo.st;
+        dmo.st.owner = this; dmo.st.inner = this->inner_unknown(); dmo.st.core = &core; dmo.st.clsid = clsid; core.dmo = &dmo.st;
         static_assert(sizeof(P) % 4 == 0 && sizeof(P) <= 64);
         dmo.st.params = param_table<P>(clsid, &dmo.st.nparams);
         dmo.st.get = [](tt::IUnknown *o, uint32_t *w) WINAPI {

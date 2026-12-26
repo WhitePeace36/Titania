@@ -22,6 +22,7 @@
 #include "com_server.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -605,31 +606,43 @@ static void unpin_com_box_q_undo(void *p) { static_cast<ComBoxQ *>(p)->unpin(); 
 std::vector<IPin_ *> filter_pins(IBaseFilter_ *f, int dir /* -1: all */)
 {
     std::vector<IPin_ *> v;
+    if (!f || !tt_probe_com_slots(f, { 10 })) return v;
     IEnumPins_ *e = nullptr;
-    if (f->EnumPins(&e) < 0 || !e) return v;
+    HRESULT ehr;
+    { tt::AppCall app; ehr = f->EnumPins(&e); }
+    if (ehr < 0 || !e) return v;
     tt::CallRefs refs;
     refs.hold(e, release_com_safe_undo);
+    if (!tt_probe_com_slots(e, { 3 })) return v;
     IPin_ *p = nullptr; ULONG got = 0;
-    while (e->Next(1, &p, &got) == S_OK && got == 1) {
+    for (;;) {
+        HRESULT nhr;
+        { tt::AppCall app; nhr = e->Next(1, &p, &got); }
+        if (nhr != S_OK || got != 1) break;
         if (!p) continue;
         refs.hold(p, release_com_safe_undo);
         PIN_DIRECTION d;
-        if (dir < 0 || (p->QueryDirection(&d) >= 0 && (int)d == dir)) v.push_back(p);
+        HRESULT qhr = E_FAIL;
+        if (dir >= 0 && tt_probe_com_slots(p, { 9 })) { tt::AppCall app; qhr = p->QueryDirection(&d); }
+        if (dir < 0 || (qhr >= 0 && (int)d == dir)) v.push_back(p);
         else refs.undo(p);
         p = nullptr;
     }
     for (auto *kp : v) refs.give(kp);
     return v;
 }
-void release_all(std::vector<IPin_ *> &v) { for (auto *p : v) p->Release(); v.clear(); }
+void release_all(std::vector<IPin_ *> &v) { for (auto *p : v) tt::com_release_safe(p); v.clear(); }
 IBaseFilter_ *pin_filter(IPin_ *p)
 {
+    if (!p || !tt_probe_com_slots(p, { 8 })) return nullptr;
     PIN_INFO i = {};
-    if (p->QueryPinInfo(&i) < 0) return nullptr;
-    if (i.pFilter) i.pFilter->Release();   /* the graph holds it */
+    HRESULT hr;
+    { tt::AppCall app; hr = p->QueryPinInfo(&i); }
+    if (hr < 0) return nullptr;
+    if (i.pFilter) tt::com_release_safe(i.pFilter);   /* the graph holds it */
     return i.pFilter;
 }
-bool is_connected(IPin_ *p) { IPin_ *x = nullptr; HRESULT hr; { tt::AppCall app; hr = p->ConnectedTo(&x); } if (hr >= 0 && x) { tt::com_release_safe(x); return true; } return false; }
+bool is_connected(IPin_ *p) { if (!p || !tt_probe_com_slots(p, { 6 })) return false; IPin_ *x = nullptr; HRESULT hr; { tt::AppCall app; hr = p->ConnectedTo(&x); } if (hr >= 0 && x) { tt::com_release_safe(x); return true; } return false; }
 
 /* the other codes the graph handles by default: one bit each */
 static uint32_t other_bit(LONG code)
@@ -1024,12 +1037,16 @@ public:
         for (auto *p : pins) refs.hold(p, release_com_safe_undo);
         HRESULT res = S_OK;
         for (auto *p : pins) {
+            if (!tt_probe_com_slots(p, { 5, 6 })) continue;
             IPin_ *peer = nullptr;
-            if (p->ConnectedTo(&peer) < 0 || !peer) continue;
+            HRESULT chr;
+            { tt::AppCall app; chr = p->ConnectedTo(&peer); }
+            if (chr < 0 || !peer) continue;
             refs.hold(peer, release_com_safe_undo);
-            HRESULT hr = peer->Disconnect();
+            HRESULT hr = S_OK;
+            if (tt_probe_com_slots(peer, { 5 })) { tt::AppCall app; hr = peer->Disconnect(); }
             refs.undo(peer);
-            if (hr >= 0) hr = p->Disconnect();
+            if (hr >= 0) { tt::AppCall app; hr = p->Disconnect(); }
             if (hr < 0 && res >= 0) res = hr;
             if (res < 0 && stop_on_error) break;
         }
@@ -1226,7 +1243,9 @@ public:
                 snap.push_back(e.box);
             }
         }
-        for (auto *b : snap) b->f->SetSyncSource(c);
+        for (auto *b : snap) {
+            if (b->f && tt_probe_com_slots(b->f, { 8 })) { tt::AppCall app; b->f->SetSyncSource(c); }
+        }
         *old_out = clock_;
         clock_ = nb;
         clock_chosen_ = true;
@@ -1267,27 +1286,39 @@ public:
     static std::vector<std::pair<GUID, GUID>> pin_types(IPin_ *out)
     {
         std::vector<std::pair<GUID, GUID>> v;
+        if (!out || !tt_probe_com_slots(out, { 12 })) return v;
         IEnumMediaTypes_ *e = nullptr;
-        if (out->EnumMediaTypes(&e) < 0 || !e) return v;
-        AM_MEDIA_TYPE *t; ULONG got;
-        while (v.size() < 32 && e->Next(1, &t, &got) == S_OK && got == 1) {
+        HRESULT ehr;
+        { tt::AppCall app; ehr = out->EnumMediaTypes(&e); }
+        if (ehr < 0 || !e) return v;
+        tt::CallRefs refs;
+        refs.hold(e, release_com_safe_undo);
+        if (!tt_probe_com_slots(e, { 3 })) return v;
+        AM_MEDIA_TYPE *t = nullptr; ULONG got = 0;
+        while (v.size() < 32) {
+            HRESULT nhr;
+            { tt::AppCall app; nhr = e->Next(1, &t, &got); }
+            if (nhr != S_OK || got != 1 || !t) break;
             v.emplace_back(t->majortype, t->subtype);
             mt_delete(t);
+            t = nullptr;
         }
-        e->Release();
         return v;
     }
     /* the first unconnected input pin of `f` that `out` connects to */
     HRESULT connect_to_filter(IPin_ *out, IBaseFilter_ *f, IPin_ *only_in)
     {
+        if (!out || !tt_probe_com_slots(out, { 3 })) return VFW_E_CANNOT_CONNECT;
+        tt::CallRefs refs;
         std::vector<IPin_ *> ins = filter_pins(f, PINDIR_INPUT);
+        for (auto *in : ins) refs.hold(in, release_com_safe_undo);
         HRESULT hr = VFW_E_CANNOT_CONNECT;
         for (auto *in : ins) {
             if (is_connected(in)) continue;
             if (only_in && in != only_in) continue;
-            if ((hr = out->Connect(in, nullptr)) >= 0) break;
+            { tt::AppCall app; hr = out->Connect(in, nullptr); }
+            if (hr >= 0) break;
         }
-        release_all(ins);
         return hr;
     }
     static bool is_stub_mapper_clsid(const GUID &c)
@@ -1322,39 +1353,54 @@ public:
     {
         bool pushed = false;
         if (f && !has_filter(visited, f)) { visited.push_back(f); pushed = true; }
+        tt::CallRefs pin_refs;
         std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
+        for (auto *o : outs) pin_refs.hold(o, release_com_safe_undo);
         for (auto *o : outs) {
             if (is_connected(o)) continue;
             PIN_INFO pi = {};
-            if (o->QueryPinInfo(&pi) >= 0) {
-                if (pi.pFilter) pi.pFilter->Release();
+            HRESULT phr = E_FAIL;
+            if (tt_probe_com_slots(o, { 8 })) { tt::AppCall app; phr = o->QueryPinInfo(&pi); }
+            if (phr >= 0) {
+                if (pi.pFilter) tt::com_release_safe(pi.pFilter);
                 if (pi.achName[0] == '~') continue;   /* "~" pin name (not ID) is not rendered (Windows) */
             }
             render_pin(o, r, depth, visited, visited_clsids, refs);
         }
-        release_all(outs);
         if (pushed) visited.pop_back();
     }
     bool pin_major(IPin_ *p, GUID *major, GUID *sub = nullptr)
     {
+        if (!p) return false;
         AM_MEDIA_TYPE mt = {};
-        if (is_connected(p) && p->ConnectionMediaType(&mt) >= 0) {
-            *major = mt.majortype;
-            if (sub) *sub = mt.subtype;
-            mt_free(&mt);
-            return true;
+        if (is_connected(p) && tt_probe_com_slots(p, { 7 })) {
+            HRESULT chr;
+            { tt::AppCall app; chr = p->ConnectionMediaType(&mt); }
+            if (chr >= 0) {
+                *major = mt.majortype;
+                if (sub) *sub = mt.subtype;
+                mt_free(&mt);
+                return true;
+            }
         }
         IEnumMediaTypes_ *e = nullptr;
         bool ok = false;
-        if (p->EnumMediaTypes(&e) >= 0 && e) {
-            AM_MEDIA_TYPE *t; ULONG got;
-            if (e->Next(1, &t, &got) == S_OK && got == 1) {
-                *major = t->majortype;
-                if (sub) *sub = t->subtype;
-                mt_delete(t);
-                ok = true;
+        HRESULT ehr = E_FAIL;
+        if (tt_probe_com_slots(p, { 12 })) { tt::AppCall app; ehr = p->EnumMediaTypes(&e); }
+        if (ehr >= 0 && e) {
+            tt::CallRefs refs;
+            refs.hold(e, release_com_safe_undo);
+            if (tt_probe_com_slots(e, { 3 })) {
+                AM_MEDIA_TYPE *t = nullptr; ULONG got = 0;
+                HRESULT nhr;
+                { tt::AppCall app; nhr = e->Next(1, &t, &got); }
+                if (nhr == S_OK && got == 1 && t) {
+                    *major = t->majortype;
+                    if (sub) *sub = t->subtype;
+                    mt_delete(t);
+                    ok = true;
+                }
             }
-            e->Release();
         }
         return ok;
     }
@@ -1490,9 +1536,16 @@ public:
                 if (pushed_self) visited.pop_back();
                 return;
             }
-            IPin_ *peer = nullptr;
-            if (out->ConnectedTo(&peer) >= 0 && peer) { peer->Disconnect(); peer->Release(); }
-            out->Disconnect();
+            if (tt_probe_com_slots(out, { 5, 6 })) {
+                IPin_ *peer = nullptr;
+                HRESULT chr;
+                { tt::AppCall app; chr = out->ConnectedTo(&peer); }
+                if (chr >= 0 && peer) {
+                    if (tt_probe_com_slots(peer, { 5 })) { tt::AppCall app; peer->Disconnect(); }
+                    tt::com_release_safe(peer);
+                }
+                { tt::AppCall app; out->Disconnect(); }
+            }
         }
         /* If user-added filters exist in the graph and we are rendering an MPEG stream, try MPEG1Splitter
          * first when its output connects directly to an existing filter (e.g. compressed MPEG sink). */
@@ -1570,9 +1623,12 @@ public:
     }
     static bool pin_is_hidden(IPin_ *p)
     {
+        if (!p || !tt_probe_com_slots(p, { 8 })) return false;
         PIN_INFO pi{};
-        if (p->QueryPinInfo(&pi) < 0) return false;
-        if (pi.pFilter) pi.pFilter->Release();
+        HRESULT hr;
+        { tt::AppCall app; hr = p->QueryPinInfo(&pi); }
+        if (hr < 0) return false;
+        if (pi.pFilter) tt::com_release_safe(pi.pFilter);
         return pi.achName[0] == u'~';
     }
     void collect_upstream(IBaseFilter_ *f, std::vector<IBaseFilter_ *> &used)
@@ -1691,12 +1747,14 @@ public:
     }
     HRESULT WINAPI Render(IPin_ *out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_probe_com_slots(out, { 3, 6, 9 })) return E_POINTER;
         tt::CallRefs refs;
         UnwindLock l(lock_);
         if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
         PIN_DIRECTION d;
-        if (out->QueryDirection(&d) < 0 || d != PINDIR_OUTPUT) return VFW_E_INVALID_DIRECTION;
+        HRESULT qhr;
+        { tt::AppCall app; qhr = out->QueryDirection(&d); }
+        if (qhr < 0 || d != PINDIR_OUTPUT) return VFW_E_INVALID_DIRECTION;
         if (is_connected(out)) return VFW_E_ALREADY_CONNECTED;
         RenderResult r;
         std::vector<IBaseFilter_ *> visited;
@@ -1709,7 +1767,7 @@ public:
         (void)ctx;
         if (flags & ~1u) return E_INVALIDARG;
         if (!(flags & 1 /* AM_RENDEREX_RENDERTOEXISTINGRENDERERS */)) return Render(pin);
-        if (!pin) return E_POINTER;
+        if (!pin || !tt_probe_com_slots(pin, { 3, 8 })) return E_POINTER;
         tt::CallRefs frefs;
         UnwindLock l(lock_);
         IBaseFilter_ *self = pin_filter(pin);

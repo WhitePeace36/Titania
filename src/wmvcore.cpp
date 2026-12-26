@@ -2028,10 +2028,10 @@ public:
         if (!config) return E_INVALIDARG;
         if (!tt_mem_writable(config, sizeof(*config))) return E_POINTER;
         *config = nullptr;
-        std::vector<WORD> rem;
-        { tt::ScopedLock l(plock_); rem = removed_core_streams_; }
         DWORD core_idx = 0;
         if (c_) {
+            std::vector<WORD> rem;
+            { tt::ScopedLock l(plock_); rem = removed_core_streams_; }
             StreamConfig *sc = nullptr;
             bool matched = false;
             {
@@ -2048,7 +2048,7 @@ public:
             }
             if (matched) {
                 if (!sc) return E_OUTOFMEMORY;
-                *config = sc;
+                if (!tt_poke(config, static_cast<IWMStreamConfig_ *>(sc))) { sc->Release(); return E_POINTER; }
                 return S_OK;
             }
         }
@@ -2072,17 +2072,19 @@ public:
         if (!tt_mem_writable(config, sizeof(*config))) return E_POINTER;
         *config = nullptr;
         tt::CallRefs refs;
-        std::vector<tt::ComBoxNode<IWMStreamConfig_> *> snap;
+        auto *snap = new (std::nothrow) std::vector<tt::ComBoxNode<IWMStreamConfig_> *>();
+        if (!snap) return E_OUTOFMEMORY;
+        refs.hold(snap, [](void *x) { delete static_cast<std::vector<tt::ComBoxNode<IWMStreamConfig_> *> *>(x); });
         bool core_removed = false;
         {
             tt::ScopedLock l(plock_);
             core_removed = std::find(removed_core_streams_.begin(), removed_core_streams_.end(), n) != removed_core_streams_.end();
-            snap = extra_streams_;
-            for (auto *b : snap) b->pin();
+            *snap = extra_streams_;
+            for (auto *b : *snap) b->pin();
         }
-        for (auto *b : snap) refs.hold(b, [](void *x) { static_cast<tt::ComBoxNode<IWMStreamConfig_> *>(x)->unpin(); });
+        for (auto *b : *snap) refs.hold(b, [](void *x) { static_cast<tt::ComBoxNode<IWMStreamConfig_> *>(x)->unpin(); });
         IWMStreamConfig_ *found_cfg = nullptr;
-        for (auto *b : snap) {
+        for (auto *b : *snap) {
             if (stream_num_of(b->ptr) == n && tt::com_addref_safe(b->ptr)) {
                 found_cfg = b->ptr;
                 break;
@@ -2115,15 +2117,17 @@ public:
     {
         if (!n || n > 63) return E_INVALIDARG;
         tt::CallRefs refs;
-        std::vector<tt::ComBoxNode<IWMStreamConfig_> *> snap;
+        auto *snap = new (std::nothrow) std::vector<tt::ComBoxNode<IWMStreamConfig_> *>();
+        if (!snap) return E_OUTOFMEMORY;
+        refs.hold(snap, [](void *x) { delete static_cast<std::vector<tt::ComBoxNode<IWMStreamConfig_> *> *>(x); });
         {
             tt::ScopedLock l(plock_);
-            snap = extra_streams_;
-            for (auto *b : snap) b->pin();
+            *snap = extra_streams_;
+            for (auto *b : *snap) b->pin();
         }
-        for (auto *b : snap) refs.hold(b, [](void *x) { static_cast<tt::ComBoxNode<IWMStreamConfig_> *>(x)->unpin(); });
+        for (auto *b : *snap) refs.hold(b, [](void *x) { static_cast<tt::ComBoxNode<IWMStreamConfig_> *>(x)->unpin(); });
         tt::ComBoxNode<IWMStreamConfig_> *match = nullptr;
-        for (auto *b : snap) {
+        for (auto *b : *snap) {
             if (stream_num_of(b->ptr) == n) { match = b; break; }
         }
         if (match) {
@@ -4448,7 +4452,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
             int out_fd = wmv_open_regular_out(dst_path, O_WRONLY | O_CREAT, 0644);
             free(dst_path);
             if (out_fd < 0) { ::close(in_fd); return E_FAIL; }
-            BYTE buf[16384];
+            BYTE buf[2048];
             HRESULT hr = S_OK;
             /* the space first: a full disk leaves the file that is there */
             if (fstat(out_fd, &dst_st) || tt_file_grow(out_fd, (uint64_t)dst_st.st_size, (uint64_t)in_st.st_size)) {

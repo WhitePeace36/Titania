@@ -1136,7 +1136,6 @@ public:
         if (read) *read = 0;
         if (written) *written = 0;
         tt::CallRefs refs; AddRef(); refs.hold(this);
-        BYTE chunk[16384];
         uint64_t total_r = 0, total_w = 0;
         HRESULT hr = S_OK;
         /* a byte stream has one position: to this stream, a clone or another one on it Windows 11 reads and writes 4096 bytes in turn,
@@ -1159,10 +1158,16 @@ public:
                 return STG_E_INVALIDPOINTER_;
         }
         const bool inside = !one && to_data == StreamByteStream::data_of(bs_);
-        const uint64_t piece = one ? 4096 : sizeof chunk;
+        const uint64_t piece = one ? 4096 : 16384;
         if (inside) hr = tt_copy_in_stream<IStream_>(this, dst, cb, &total_r, &total_w);
         /* Windows 11 writes every chunk read, an empty one too (a failing destination fails the copy), and reports
          * the counts only when the whole copy succeeded */
+        BYTE *chunk = nullptr;
+        if (!inside && total_r < cb) {
+            chunk = (BYTE *)malloc((size_t)piece);
+            if (!chunk) return E_OUTOFMEMORY;
+            refs.hold(chunk, free);
+        }
         while (!inside && total_r < cb) {
             ULONG want = (ULONG)(cb - total_r < piece ? cb - total_r : piece), got = 0, put = 0;
             { tt::AppCall app; hr = bs_->Read(chunk, want, &got); }
@@ -3412,14 +3417,28 @@ public:
         if (!url || !type || !out || !tt_mem_writable(type, sizeof(*type)) || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr; *type = OBJ_INVALID;
         if (props && !tt_probe_com_iface(props, 3, true)) return E_INVALIDARG;
-        return resolve_url(url, flags, props, type, out);
+        DWORD ltype = OBJ_INVALID;
+        tt::IUnknown *lobj = nullptr;
+        HRESULT hr = resolve_url(url, flags, props, &ltype, &lobj);
+        if (hr >= 0 && (!tt_poke(type, ltype) || !tt_poke(out, lobj))) {
+            if (lobj) tt::com_release_safe(lobj);
+            return E_POINTER;
+        }
+        return hr;
     }
     HRESULT WINAPI CreateObjectFromByteStream(IMFByteStream_ *bs, const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *type, tt::IUnknown **out) override
     {
         if (!bs || !type || !out || !tt_mem_writable(type, sizeof(*type)) || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr; *type = OBJ_INVALID;
         if (!tt_probe_com_iface(bs, 18, true) || (props && !tt_probe_com_iface(props, 3, true))) return E_INVALIDARG;
-        return resolve_bytestream(bs, url, flags, props, type, out);
+        DWORD ltype = OBJ_INVALID;
+        tt::IUnknown *lobj = nullptr;
+        HRESULT hr = resolve_bytestream(bs, url, flags, props, &ltype, &lobj);
+        if (hr >= 0 && (!tt_poke(type, ltype) || !tt_poke(out, lobj))) {
+            if (lobj) tt::com_release_safe(lobj);
+            return E_POINTER;
+        }
+        return hr;
     }
     HRESULT WINAPI BeginCreateObjectFromURL(const WCHAR *url, DWORD flags, tt::IUnknown *props, tt::IUnknown **cancel, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {

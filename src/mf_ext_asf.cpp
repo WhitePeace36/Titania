@@ -19,6 +19,7 @@
 #include "mf_ext.h"
 #include "util/com_box.h"
 #include "util/filetime.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -2923,7 +2924,8 @@ public:
         HRESULT hr;
         { tt::AppCall app; hr = inner_->SetCurrentPosition(abs_pos); if (hr >= 0) hr = inner_->Read(buf, n, &read_n); }
         if (hr < 0) return hr;
-        *got = read_n;
+        if (read_n > n) read_n = n;
+        if (!tt_poke(got, read_n)) return E_POINTER;
         tt::ScopedLock l(lock_);
         uint64_t next = 0;
         if (tt::checked_add(p, (uint64_t)read_n, &next) && next <= ~0ull - base_) pos_ = next;
@@ -3618,7 +3620,7 @@ ULONG WINAPI AsfStreamSink::Release() { return sink_->Release(); }
 void AsfStreamSink::shutdown()
 {
     __atomic_store_n(&shut_, true, __ATOMIC_RELEASE);
-    queue_->Shutdown();
+    shutdown_queue();
 }
 HRESULT WINAPI AsfStreamSink::GetMediaSink(IMFMediaSink_ **out)
 {
