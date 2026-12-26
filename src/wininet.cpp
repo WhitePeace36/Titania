@@ -1703,7 +1703,9 @@ static WINAPI BOOL tt_InternetWriteFile(HANDLE r, const void *buf, DWORD n, DWOR
     inet *hp = h.get();
     if (hp->async && (hp->writes.load(std::memory_order_acquire) || tt_http_write_waits(hp->req, n))) {
         hp->writes++;
-        return run(hp, [hp, buf, n, written] { DWORD e = write_piece(hp, buf, n, written); hp->writes--; return e; });
+        BOOL ok = run(hp, [hp, buf, n, written] { DWORD e = write_piece(hp, buf, n, written); hp->writes--; return e; });
+        if (!ok && tt_get_last_error() != ERROR_IO_PENDING) hp->writes--;
+        return ok;
     }
     DWORD e = write_piece(hp, buf, n, written);
     if (e) tt_set_last_error(e);

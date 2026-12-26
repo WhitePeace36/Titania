@@ -364,7 +364,7 @@ static WINAPI HRESULT tt_PathCchRemoveExtension(WCHAR *path, size_t cch)
     *(WCHAR *)ext = 0;
     return S_OK;
 }
-/* rename: the old extension is already gone, so an earlier dot ("a.tar" of "a.tar.gz") does not count as one */
+/* rename: replaces any existing extension without mutating path until ext and capacity are validated */
 static HRESULT add_extension(WCHAR *path, size_t cch, const WCHAR *ext, bool rename)
 {
     if (!path || !cch || cch > MAX_CCH || !ext) return E_INVALIDARG;
@@ -374,21 +374,19 @@ static HRESULT add_extension(WCHAR *path, size_t cch, const WCHAR *ext, bool ren
     HRESULT hr = tt_PathCchFindExtension(path, cch, &cur);
     if (failed(hr)) return hr;
     if (*cur && !rename) return S_FALSE;                   /* already has one */
-    size_t n = wnlen(path, cch), dot = ext[0] == '.' ? 0 : 1, el = wlen(ext);
+    size_t n = (size_t)(cur - path);
+    if (!ext[0] || (ext[0] == '.' && !ext[1])) {
+        if (rename) path[n] = 0;
+        return S_OK;
+    }
+    size_t dot = ext[0] == '.' ? 0 : 1, el = wlen(ext);
     if (n + dot + el + 1 > cch) return E_INSUFFICIENT;
-    if (!ext[0] || (ext[0] == '.' && !ext[1])) return S_OK;
     if (dot) path[n++] = '.';
     for (size_t i = 0; i <= el; i++) path[n + i] = ext[i];
     return S_OK;
 }
 static WINAPI HRESULT tt_PathCchAddExtension(WCHAR *path, size_t cch, const WCHAR *ext) { return add_extension(path, cch, ext, false); }
-static WINAPI HRESULT tt_PathCchRenameExtension(WCHAR *path, size_t cch, const WCHAR *ext)
-{
-    HRESULT hr = tt_PathCchRemoveExtension(path, cch);
-    if (failed(hr)) return hr;
-    hr = add_extension(path, cch, ext, true);
-    return failed(hr) ? hr : S_OK;
-}
+static WINAPI HRESULT tt_PathCchRenameExtension(WCHAR *path, size_t cch, const WCHAR *ext) { return add_extension(path, cch, ext, true); }
 
 static WINAPI BOOL tt_PathCchIsRoot(const WCHAR *path)
 {

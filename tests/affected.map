@@ -14725,3 +14725,12 @@ src/msxml.cpp                        ^test_sib_uo_1440\b
 src/netprofm.cpp                     ^test_sib_uo_1440\b
 src/dshow_base.cpp                   ^test_sib_uo_1440\b
 tests/test_sib_uo_1440.c             ^test_sib_uo_1440\b
+src/ws2_32_ext.cpp                   ^test_h15f_netfs_1440\b
+src/ws2_32_sock.cpp                  ^test_h15f_netfs_1440\b
+src/schannel.cpp                     ^test_h15f_netfs_1440\b
+src/file_path.cpp                    ^test_h15f_netfs_1440\b
+src/pipe.cpp                         ^test_h15f_netfs_1440\b
+src/pathcch.cpp                      ^test_h15f_netfs_1440\b
+src/wininet.cpp                      ^test_h15f_netfs_1440\b
+src/file_reparse.cpp                 ^test_h15f_netfs_1440\b
+tests/test_h15f_netfs_1440.c         ^test_h15f_netfs_1440\b

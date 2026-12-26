@@ -39,6 +39,7 @@
 #include "util/sleep_flag.h"
 #include "util/apc_hold.h"
 #include "nt_io.h"
+#include "nt_due.h"
 #include "async_behind.h"
 #include "proclist.h"
 #include <errno.h>
@@ -4314,9 +4315,11 @@ bool tt_pipe_cancel_conn(tt_object *o, void *ovp, tt_thread *only, DWORD status)
 }
 /* In-process pipe_conn read/write transfer. Returns: 1 (completed TRUE), 0 (completed FALSE, LastError set), -1 (not handled, fall through). */
 static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWORD *done_out, OVERLAPPED_ *ov, bool write,
-                       bool transact_write = false, DWORD *sync_woff_out = nullptr, HANDLE h = nullptr, pipe_apc_fn apc = nullptr)
+                       bool transact_write = false, DWORD *sync_woff_out = nullptr, HANDLE h = nullptr, pipe_apc_fn apc = nullptr,
+                       NTSTATUS *st_out = nullptr)
 {
     if (sync_woff_out) *sync_woff_out = 0;
+    if (st_out) *st_out = 0;
     pipe_conn *c = conn_acquire(o, p);
     if (!c) {
         /* Cross-process oversized write or write queued behind an active xpw sidecar; reads always fall
@@ -4336,6 +4339,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
         done.flush();
         conn_unref(c);
         if (st && st != ST_BUFFER_OVERFLOW) {
+            if (st_out) *st_out = st;
             tt_set_last_nt_error(st);
             if (write && st == ST_PIPE_CLOSING) tt_set_last_error(ERROR_NO_DATA_);
             return 0;
@@ -4687,12 +4691,20 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
             tt_sio_on sio_on_g(o);
             tt::SyncIo sio(true);
             sio.begin();
+            bool marked_busy = false;
+            struct SyncBusyGuard {
+                tt_object *obj; bool *on;
+                ~SyncBusyGuard() { if (*on && obj) tt_pipe_transfer_done(obj); }
+            } busy_guard = { o, &marked_busy };
+            if (!o->u.file.overlapped) { tt_pipe_transfer_pends(o); marked_busy = true; }
+            bool alertable = !o->u.file.overlapped && p->alertable;
             NTSTATUS wst = 0;
             bool fell_shared = false, settled = false;
             int efd = -1;
             auto undo = [&]() {
                 if (efd >= 0) conn_efd_back(c, d, efd);
                 done.flush();
+                if (marked_busy) tt_pipe_transfer_done(o);
                 conn_unref(c);
                 pipe_fd_unref(p);   /* (the caller's pin) */
             };
@@ -4760,7 +4772,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                         }
                     }
                     fseq = __atomic_load_n(&dq.flush_seq, __ATOMIC_ACQUIRE);
-                    if (settled && !progressed && efd < 0) efd = conn_efd_add_locked(dq);
+                    if ((settled || alertable) && !progressed && efd < 0) efd = conn_efd_add_locked(dq);
                 }
                 done.flush();
                 if (woff >= n) break;
@@ -4768,9 +4780,14 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                 if (sio.cancelled()) { wst = ST_CANCELLED; break; }
                 if (efd >= 0) {   /* the reader takes its time: a sleep that every event ends (bug: a look every 5 ms) */
                     struct pollfd pfs[2] = { { efd, POLLIN, 0 }, { fd, POLLRDHUP, 0 } };
-                    if (sio.poll(pfs, 2, -1) < 0 && errno != EINTR) { wst = errno == ECANCELED ? ST_CANCELLED : ST_IO_DEVICE_ERROR; break; }
+                    if (pipe_sio_poll_n(sio, alertable, pfs, 2, -1) < 0 && errno != EINTR) { wst = errno == ECANCELED ? ST_CANCELLED : ST_IO_DEVICE_ERROR; break; }
                     uint64_t sink = 0;
                     if (pfs[0].revents & POLLIN) (void)!read(efd, &sink, sizeof sink);
+                    continue;
+                }
+                if (alertable) {
+                    struct pollfd pf = { fd, POLLRDHUP, 0 };
+                    if (pipe_sio_poll_n(sio, true, &pf, 1, 5) < 0 && errno != EINTR) { wst = errno == ECANCELED ? ST_CANCELLED : ST_IO_DEVICE_ERROR; break; }
                     continue;
                 }
                 struct timespec ts = { 0, 5000000 };
@@ -6052,7 +6069,7 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
 /* WaitNamedPipe: until an instance listens (TRUE), the timeout passes (ERROR_SEM_TIMEOUT) or no
  * instance is left (ERROR_FILE_NOT_FOUND, also at once when there is none). NMPWAIT_USE_DEFAULT_WAIT
  * (0) waits the server's nDefaultTimeOut, NMPWAIT_WAIT_FOREVER for ever. */
-static WINAPI BOOL tt_WaitNamedPipeW(const WCHAR *wname, DWORD timeout)
+static BOOL wait_named_pipe_impl(const WCHAR *wname, DWORD timeout, bool use_default)
 {
     tt::U8 u(wname);
     const char *name = u.c_str() ? strip_prefix(u) : NULL;
@@ -6072,7 +6089,7 @@ static WINAPI BOOL tt_WaitNamedPipeW(const WCHAR *wname, DWORD timeout)
         uint32_t seq = __atomic_load_n(&n->pg->seq, __ATOMIC_ACQUIRE);
         int live = 0; bool listening = false;
         for (int i = 0, e = slot_end(n); i < e; i++) if (slot_used(n, i)) { live++; if (n->pg->slots[i].state == S_LISTENING) listening = true; }
-        if (first && !timeout) timeout = n->pg->timeout ? n->pg->timeout : 50;
+        if (first && use_default) timeout = n->pg->timeout ? n->pg->timeout : 50;
         unguard(n);
         if (listening) { ok = TRUE; break; }
         if (!live) { tt_set_last_error(ERROR_FILE_NOT_FOUND); break; }
@@ -6094,6 +6111,7 @@ static WINAPI BOOL tt_WaitNamedPipeW(const WCHAR *wname, DWORD timeout)
     }
     return ok;
 }
+static WINAPI BOOL tt_WaitNamedPipeW(const WCHAR *wname, DWORD timeout) { return wait_named_pipe_impl(wname, timeout, timeout == 0); }
 static WINAPI BOOL tt_WaitNamedPipeA(const char *name, DWORD timeout) { tt::A16 w(name); return tt_WaitNamedPipeW(w, timeout); }
 
 /* ================================================================== I/O (file.cpp's ReadFile/WriteFile) */
@@ -6822,8 +6840,9 @@ static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *
     if (!busy && conn_pending_write_bytes(ref.get(), p) > 0) busy = true;
     if (busy) return refuse((NTSTATUS)0xC00000AE /* STATUS_PIPE_BUSY */);   /* completes outside the read lock */
     DWORD w = 0;
-    int tcr = conn_try_io(ref.get(), p, fd, in, in_len, &w, nullptr, true, true);
-    if (tcr == 0) return refuse(tt_get_last_error() == ERROR_NO_DATA_ ? (NTSTATUS)0xC00000AD : ST_PIPE_CLOSING);
+    NTSTATUS tst = 0;
+    int tcr = conn_try_io(ref.get(), p, fd, in, in_len, &w, nullptr, true, true, nullptr, nullptr, nullptr, &tst);
+    if (tcr == 0) return refuse(tst == ST_PIPE_CLOSING ? (NTSTATUS)0xC00000AD : (tst ? tst : ST_PIPE_CLOSING));
     if (tcr < 0) {
         PipePeerSync psync = tt_pipe_peer_sync_begin(ref.get());
         st = pipe_send(p, fd, in, in_len, true, &w, !ref->u.file.overlapped, ref.get());
@@ -7568,6 +7587,8 @@ NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULO
         case ERROR_INVALID_FUNCTION_: return (NTSTATUS)0xC00000AF;   /* STATUS_ILLEGAL_FUNCTION */
         case 997: return (NTSTATUS)0x103;   /* STATUS_PENDING */
         case 995: return ST_CANCELLED;   /* ERROR_OPERATION_ABORTED: CancelSynchronousIo */
+        case ERROR_NOACCESS: return (NTSTATUS)0xC0000005;
+        case ERROR_NOT_ENOUGH_MEMORY: return (NTSTATUS)0xC000009A;
         default: return (NTSTATUS)0xC0000001;
         }
     };
@@ -7621,10 +7642,8 @@ NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULO
         if (nl > inl - 14 || (nl & 1)) return ST_INVALID_PARAMETER;
         std::u16string nm((const char16_t *)((char *)in + 14), nl / 2);
         std::u16string full = u"\\\\.\\pipe\\" + nm;
-        uint64_t rel_ms = t < 0 ? (-(uint64_t)t) / 10000 : 0;
-        DWORD ms = !specified ? 0 /* the server's default */ : t < 0 ? (rel_ms > 0xFFFFFFFEu ? 0xFFFFFFFEu : (DWORD)rel_ms) : t == 0 ? 0 : 0xFFFFFFFF;
-        if (specified && t < 0 && !ms) ms = 1;
-        return tt_WaitNamedPipeW((const WCHAR *)full.c_str(), ms) ? 0 : fail();
+        DWORD ms = specified ? tt_nt_timeout_val_ms(t) : 0;
+        return wait_named_pipe_impl((const WCHAR *)full.c_str(), ms, !specified) ? 0 : fail();
     }
     case 0x110024:   /* FSCTL_PIPE_QUERY_CLIENT_PROCESS */
     case 0x11C028: { /* legacy alias */

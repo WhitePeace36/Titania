@@ -1172,8 +1172,11 @@ static uint32_t notify_eval_locked(tt_sock *s, int fd, sock_notify *n, uint32_t 
         return SN_ERR;   /* Win11 sweep382: reset reports 0x40 alone */
     }
     bool peer_hup = (pe & (POLLRDHUP | POLLHUP)) != 0;
+    int st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
     bool has_data = false;
-    if (pe & POLLIN) {
+    if (s->type == SOCK_STREAM && st == ST_LISTENING) {
+        has_data = (pe & POLLIN) != 0 || __atomic_load_n(&s->deferred_fd, __ATOMIC_ACQUIRE) >= 0;
+    } else if (pe & POLLIN) {
         if (s->type == SOCK_STREAM) {
             int avail = 0;
             has_data = (!ioctl(fd, FIONREAD, &avail) && avail > 0);
@@ -1211,6 +1214,17 @@ void tt_ws2_notify_on_recv(tt_sock *s, int fd, bool locked)
     sock_notify *n = s->notify;
     if (n && (n->trigger & SN_EDGE)) psn_ext(n)->edge_in_high = false;
     if (!locked) pthread_mutex_unlock(&s->m);
+}
+void tt_ws2_notify_on_accept(tt_sock *s, int fd)
+{
+    if (fd < 0 || __atomic_load_n(&s->deferred_fd, __ATOMIC_ACQUIRE) >= 0) return;
+    pollfd pf = { fd, POLLIN, 0 };
+    if (poll(&pf, 1, 0) > 0 && (pf.revents & POLLIN)) return;
+    pthread_mutex_lock(&s->m);
+    sock_notify *n = s->notify;
+    if (n && (n->trigger & SN_EDGE) && __atomic_load_n(&s->deferred_fd, __ATOMIC_ACQUIRE) < 0)
+        psn_ext(n)->edge_in_high = false;
+    pthread_mutex_unlock(&s->m);
 }
 void tt_ws2_notify_on_eagain_send(tt_sock *s, bool locked)
 {
@@ -1337,8 +1351,13 @@ static DWORD notify_register(tt_object *port, SockNotifyReg_ &r)
                 /* Edge never reports state that is already present at ENABLE time (sweep373/382) */
                 pollfd pf = { fd, (short)(POLLIN | POLLOUT | POLLRDHUP), 0 };
                 short pe = (poll(&pf, 1, 0) > 0) ? pf.revents : 0;
-                int avail = 0;
-                ex->edge_in_high = (pe & POLLIN) && (s->type != SOCK_STREAM || (!ioctl(fd, FIONREAD, &avail) && avail > 0));
+                int st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+                if (s->type == SOCK_STREAM && st == ST_LISTENING) {
+                    ex->edge_in_high = (pe & POLLIN) != 0 || __atomic_load_n(&s->deferred_fd, __ATOMIC_ACQUIRE) >= 0;
+                } else {
+                    int avail = 0;
+                    ex->edge_in_high = (pe & POLLIN) && (s->type != SOCK_STREAM || (!ioctl(fd, FIONREAD, &avail) && avail > 0));
+                }
                 ex->edge_out_high = (pe & POLLOUT) != 0 && !__atomic_load_n(&s->wr_shut, __ATOMIC_ACQUIRE);
                 ex->edge_hup_sent = (pe & (POLLRDHUP | POLLHUP)) != 0;
             }

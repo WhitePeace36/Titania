@@ -20,7 +20,9 @@
 #include "util/filetime.h"
 #include "util/guest_array.h"
 #include "util/guest_raise.h"
+#include "util/plain_lock.h"
 #include "util/tls_certs.h"
+#include "util/unwind_undo.h"
 #include "fingerprint.h"
 #include "nls.h"
 unsigned tt_tls_trust_generation(void);                                              /* src/crypt32.cpp */
@@ -158,6 +160,8 @@ struct sch_ctx {
     /* one call on the connection at a time: OpenSSL forbids concurrent use of one SSL, and .NET's SslStream
      * encrypts and decrypts on two threads at once (bug: dropped HTTP/2 and WebSocket connections) */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t rev_cond = PTHREAD_COND_INITIALIZER;
+    bool revoking = false;   /* InitializeSecurityContext is waiting in ask_revocation() off-lock */
     unsigned trust_gen = 0;
     bool done = false, manual = false, no_reconnect = false, closed = false, peer_closed = false, tried_resume = false;
     SecHandle cred_h = {};               /* credential handle that created this context (SCN-4) */
@@ -516,9 +520,23 @@ static void ctx_destroy(sch_ctx *c)
     explicit_bzero(c->ntowf2, sizeof c->ntowf2);
     explicit_bzero(&c->nl_out, sizeof c->nl_out);
     explicit_bzero(&c->nl_in, sizeof c->nl_in);
+    pthread_cond_destroy(&c->rev_cond);
     pthread_mutex_destroy(&c->lock);
     delete c;
 }
+
+/* Lock c->lock and wait for any off-lock ask_revocation() in InitializeSecurityContext to finish
+ * so concurrent SSL mutators never race c->ssl/rb/wb during SSL_ERROR_WANT_RETRY_VERIFY. */
+struct CtxLock {
+    sch_ctx *c;
+    explicit CtxLock(sch_ctx *ctx) : c(ctx) {
+        pthread_mutex_lock(&c->lock);
+        while (c->revoking) pthread_cond_wait(&c->rev_cond, &c->lock);
+    }
+    ~CtxLock() { if (c) pthread_mutex_unlock(&c->lock); }
+    CtxLock(const CtxLock &) = delete;
+    CtxLock &operator=(const CtxLock &) = delete;
+};
 
 /* Lock-free atomic slot table: state packs (gen:32 | LIVE:1 | refs:31) in the slot itself so hot
  * get()/remove() never lock a mutex and never dereference a freed object before holding a ref.
@@ -1907,7 +1925,7 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, SecHandle *cred_h, ctx_re
         if (!tt_mem_writable(newctx, sizeof *newctx)) return SEC_E_INVALID_PARAMETER;
         *newctx = c->handle;
     }
-    tt::ScopedLock l(c->lock);
+    CtxLock l(c.get());
     size_t extra = 0;
     SECURITY_STATUS st = SEC_E_OK;
     if (c->pending_out) {
@@ -2484,7 +2502,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
     const SecBuffer *tin = tin_i >= 0 ? &in_s.bufs[tin_i] : nullptr;
     std::vector<uint8_t> tok;
     bool tok_ok = copy_token(tin, tok);
-    tt::ScopedLock l(c->lock);
+    CtxLock l(c.get());
     size_t extra = 0;
     SECURITY_STATUS st = SEC_E_OK;
     if (c->pending_out) {
@@ -2544,9 +2562,21 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
                 int r = SSL_do_handshake(c->ssl), e = r == 1 ? SSL_ERROR_NONE : SSL_get_error(c->ssl, r);
                 if (e == SSL_ERROR_WANT_RETRY_VERIFY) {   /* schannel_verify_cb: the lists may take 15 s, nobody waits for the lock meanwhile */
                     const std::vector<std::string> ders = tt_tls_sent_certs(c->ssl);
+                    const DWORD rev = c->revocation;
+                    tt::UnwindUndo rev_undo((void *)nullptr, [](void *v) {
+                        if (!v) return;
+                        sch_ctx *x = (sch_ctx *)v;
+                        { tt::PlainLock pl(x->lock); x->revoking = false; }
+                        pthread_cond_broadcast(&x->rev_cond);
+                    }, /*at_end=*/true);
+                    c->revoking = true;
+                    rev_undo.held(c.get());
                     pthread_mutex_unlock(&c->lock);
-                    const SECURITY_STATUS rst = ask_revocation(ders, c->revocation);
+                    const SECURITY_STATUS rst = ask_revocation(ders, rev);
                     pthread_mutex_lock(&c->lock);
+                    c->revoking = false;
+                    pthread_cond_broadcast(&c->rev_cond);
+                    rev_undo.end();
                     c->revocation_st = rst;
                     c->revocation_known = true;
                     ERR_clear_error();
@@ -2671,7 +2701,7 @@ __attribute__((noinline)) bool tls_ready(const SecHandle &h, bool seal, tls_look
     if (!c || c->ntlm) return false;
     t->dtls = c->is_dtls;
     t->hdr = t->dtls ? 13 : __atomic_load_n(&c->rec_hdr, __ATOMIC_RELAXED);
-    tt::ScopedLock l(c->lock);
+    CtxLock l(c.get());
     if (!c->done) return false;
     if (!seal) return true;
     if (c->manual) accept_peer(c.get());
@@ -2683,7 +2713,7 @@ __attribute__((noinline)) SECURITY_STATUS tls_seal(const SecHandle &h, uint8_t *
 {
     ctx_ref c(ctx_table.get(h));
     if (!c) return SEC_E_INVALID_HANDLE;
-    tt::ScopedLock l(c->lock);
+    CtxLock l(c.get());
     /* NCJ-2 (Win11 26100 sweep470 end12/end13): EncryptMessage on closed connection -> SEC_E_CONTEXT_EXPIRED */
     if (c->peer_closed || (c->closed && !SSL_is_server(c->ssl))) return SEC_E_CONTEXT_EXPIRED;
     /* the answer to a KeyUpdate (DecryptMessage said SEC_I_RENEGOTIATE) goes out through InitializeSecurityContext, and
@@ -2712,7 +2742,7 @@ __attribute__((noinline)) SECURITY_STATUS tls_open(const SecHandle &h, uint8_t *
 {
     ctx_ref c(ctx_table.get(h));
     if (!c) return SEC_E_INVALID_HANDLE;
-    tt::ScopedLock l(c->lock);
+    CtxLock l(c.get());
     if (c->manual && c->done) accept_peer(c.get());   /* before SSL_read: TLS 1.3 tickets arrive in it */
     int shut = -1;   /* a server's request for a new handshake: SSL_get_shutdown before it */
     if (__builtin_expect(rec[0] != 0x17, 0) && c->done && !c->closed && !c->is_dtls && SSL_version(c->ssl) <= TLS1_2_VERSION) {
@@ -4017,7 +4047,7 @@ static WINAPI SECURITY_STATUS tt_ExportSecurityContext(SecHandle *h, ULONG fFlag
     uint8_t *blob = nullptr;
     size_t total = 0;
     {
-        tt::ScopedLock l(c->lock);
+        CtxLock l(c.get());
         std::vector<uint8_t> sess_der;
         auto wipe_der = [&]() { if (!sess_der.empty()) explicit_bzero(sess_der.data(), sess_der.size()); };
         if (SSL_SESSION *s = SSL_get1_session(c->ssl)) {

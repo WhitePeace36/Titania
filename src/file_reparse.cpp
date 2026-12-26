@@ -460,7 +460,27 @@ NTSTATUS set_reparse(tt_object *o, DWORD access, const void *in, ULONG inl)
     tt_link_mark_set(path.c_str(), tag, dir);
     if (save_rt) tt_link_rtarget_set(path.c_str(), rt_flags, rt_sub, rt_print);
     struct stat nst{};
-    if (!lstat(path.c_str(), &nst)) raw_reparse_set(nst.st_dev, nst.st_ino, b, inl);
+    bool has_nst = !lstat(path.c_str(), &nst);
+    if (has_nst) raw_reparse_set(nst.st_dev, nst.st_ino, b, inl);
+    if (link && reparse_data_cnt.load(std::memory_order_acquire)) {
+        tt::ScopedLock l(raw_reparse_lock);
+        auto it = reparse_data_map.find({ st.st_dev, st.st_ino });
+        if (it != reparse_data_map.end()) {
+            if (has_nst && (nst.st_dev != st.st_dev || nst.st_ino != st.st_ino)) {
+                auto nit = reparse_data_map.find({ nst.st_dev, nst.st_ino });
+                if (nit != reparse_data_map.end()) {
+                    nit->second = std::move(it->second);
+                    reparse_data_cnt.fetch_sub(1, std::memory_order_release);
+                } else {
+                    reparse_data_map.emplace(InodeKey{ nst.st_dev, nst.st_ino }, std::move(it->second));
+                }
+                reparse_data_map.erase(it);
+            } else if (!has_nst) {
+                reparse_data_map.erase(it);
+                reparse_data_cnt.fetch_sub(1, std::memory_order_release);
+            }
+        }
+    }
     return rebind(o, path, (int)TEMP_FAILURE_RETRY(open(path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC)), true, dir);
 }
 

@@ -3129,7 +3129,13 @@ static bool find_literal(const char *wpat, const char *ud, const std::string &pa
     if (base && (size_t)(base - full) == dl && !strncmp(full, ud, dl) && !strcasecmp(base + 1, pat.c_str())) {
         if (!state) state = !lstat(full, &st) ? 1 : errno == ENOENT || errno == ENOTDIR ? -1 : 0;
         ok = state == -1 || (state == 1 && !S_ISLNK(st.st_mode));
-        if (ok && state == 1) found = base + 1;
+        if (ok && state == 1) {
+            struct dirent de = {};
+            de.d_type = S_ISDIR(st.st_mode) ? DT_DIR : S_ISREG(st.st_mode) ? DT_REG : DT_UNKNOWN;
+            size_t bl = strlen(base + 1);
+            if (bl >= sizeof de.d_name || (memcpy(de.d_name, base + 1, bl + 1), !tt_dir_hides(ud, &de)))
+                found = base + 1;
+        }
     }
     free(full);
     return ok;
@@ -3206,9 +3212,13 @@ static tt_object *find_open(const char *wpat)
     int dstate = 0;
     char *ud = tt_win_to_unix_ex(dir.c_str(), nullptr, 0, &ds, &dstate);
     const std::string q = win32_find_mask(pat.c_str());
-    /* a name without a wildcard or a '~' a short name could match, in a folder that does not fold the case (only the listing has the
-     * on-disk casing there) */
-    const bool literal = q == pat && !pat.empty() && pat != "." && pat != ".." && !strpbrk(pat.c_str(), "*?<>\"~");
+    /* a name without a wildcard, forbidden Win32 name char (':', '|', <0x20), or '~' a short name could match,
+     * in a folder that does not fold the case (only the listing has the on-disk casing there) */
+    bool pat_ok = !pat.empty() && pat != "." && pat != "..";
+    if (pat_ok)
+        for (unsigned char ch : pat)
+            if (ch < 0x20 || ch == '*' || ch == '?' || ch == '<' || ch == '>' || ch == '"' || ch == '~' || ch == ':' || ch == '|') { pat_ok = false; break; }
+    const bool literal = q == pat && pat_ok;
     const bool plain_dir = dstate == 1 && S_ISDIR(ds.st_mode), known = literal && plain_dir && exact_dir_known(exact_dir_key(ds));
     std::string found;
     bool settled = known && find_literal(wpat, ud, pat, found);

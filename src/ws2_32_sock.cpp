@@ -617,6 +617,7 @@ static void snd_rest_start(const snd_rest &r)
 }
 extern int tt_ws2_un_err_map(const sockaddr_storage &ss, int e, bool is_bind);   /* ws2_32.cpp */
 extern void tt_ws2_notify_closed(tt_sock *s, sock_notify *n);   /* ws2_32_ext.cpp */
+extern void tt_ws2_notify_on_accept(tt_sock *s, int fd);        /* ws2_32_ext.cpp */
 
 /* the socket goes away: pending operations end cancelled, the reactor lets go, the fd closes */
 static void sock_teardown(tt_object *o)
@@ -1058,7 +1059,10 @@ static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t co
     }
     int e = errno;
     if (fd >= 0 || e == EAGAIN) reenable(r.s, WS_FD_ACCEPT, fd >= 0);
-    if (fd < 0) { errno = e; fail(); return INVALID_SOCKET; }
+    if (fd < 0) {
+        if (e == EAGAIN && __builtin_expect(r.s->notify != nullptr, 0)) tt_ws2_notify_on_accept(r.s, r.fd);
+        errno = e; fail(); return INVALID_SOCKET;
+    }
     if (cond) {
         if (!tt_code_callable((const void *)cond)) { close(fd); set_wsa(WSAEFAULT); return INVALID_SOCKET; }
         int verdict = accept_condition(cond, data, fd, &ss, n);
@@ -1080,10 +1084,12 @@ static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t co
             struct linger reset = { 1, 0 };   /* CF_REJECT: the peer gets a reset */
             setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset);
             close(fd);
+            if (__builtin_expect(r.s->notify != nullptr, 0)) tt_ws2_notify_on_accept(r.s, r.fd);
             set_wsa(WSAECONNREFUSED);
             return INVALID_SOCKET;
         }
     }
+    if (__builtin_expect(r.s->notify != nullptr, 0)) tt_ws2_notify_on_accept(r.s, r.fd);
     tt_object *o = sock_create(fd, r.s->family, r.s->type, r.s->proto);
     if (!o) { close(fd); set_wsa(WSAENOBUFS); return INVALID_SOCKET; }   /* out of memory (Windows: WSAENOBUFS) */
     tt_sock *ns = o->u.file.sock;
@@ -2036,12 +2042,11 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
     }
     if ((level == 0 || level == 41) && (opt == 40 || opt == 50)) {   /* the TOS/traffic class arrives as one cmsg; which Windows ones to make */
         uint8_t bit = level == 0 ? (opt == 40 ? 1 : 2) : (opt == 40 ? 4 : 8), both = level == 0 ? 3 : 12;
-        pthread_mutex_lock(&r.s->m);
+        tt::ScopedLock l(r.s->m);
         uint8_t o = v ? (uint8_t)(r.s->rcv_opts | bit) : (uint8_t)(r.s->rcv_opts & ~bit);
-        pthread_mutex_unlock(&r.s->m);
         int on = (o & both) != 0;
         if (sso(s, hl, ho, &on, sizeof on)) return SOCKET_ERROR;
-        tt::ScopedLock l(r.s->m); __atomic_store_n(&r.s->rcv_opts, o, __ATOMIC_RELAXED);
+        __atomic_store_n(&r.s->rcv_opts, o, __ATOMIC_RELAXED);
         return 0;
     }
     set_wsa(WSAENOPROTOOPT);
@@ -2752,12 +2757,14 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
     if (!user_writable(fds, (size_t)n * sizeof *fds)) return fault();
     pollfd psmall[32]; std::unique_ptr<pollfd[]> pbig;
     bool gsmall[32] = {}; std::unique_ptr<bool[]> gbig;
-    pollfd *p = psmall; bool *gone = gsmall;
+    bool fsmall[32] = {}; std::unique_ptr<bool[]> fbig;
+    pollfd *p = psmall; bool *gone = gsmall; bool *fresh_idle = fsmall;
     if (n > 32) {
         pbig.reset(new (std::nothrow) pollfd[n]);
         gbig.reset(new (std::nothrow) bool[n]());
-        if (!pbig || !gbig) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
-        p = pbig.get(); gone = gbig.get();
+        fbig.reset(new (std::nothrow) bool[n]());
+        if (!pbig || !gbig || !fbig) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+        p = pbig.get(); gone = gbig.get(); fresh_idle = fbig.get();
     }
     sref_array refs(n);
     if (!refs.ok()) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
@@ -2767,15 +2774,25 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
         sref &r = refs.p[i];
         /* what can be asked for; POLLPRI and POLLWRBAND are not, the rest only comes back */
         if (fds[i].fd != INVALID_SOCKET && (fds[i].events & ~(WP_RDNORM | WP_RDBAND | WP_WRNORM))) bad_events = true;
-        p[i].fd = fds[i].fd != INVALID_SOCKET && r.get(fds[i].fd) ? r.fd : -1;
-        if (p[i].fd >= 0) valid_cnt++;
+        bool got = fds[i].fd != INVALID_SOCKET && r.get(fds[i].fd);
+        p[i].fd = got ? r.fd : -1;
+        if (got) valid_cnt++;
         short ev = 0;
         if (fds[i].events & WP_RDNORM) ev |= POLLIN;
         if (fds[i].events & WP_RDBAND) ev |= POLLPRI;
         if (fds[i].events & WP_WRNORM) ev |= POLLOUT;
-        if (p[i].fd >= 0 && r.s && r.s->type == SOCK_STREAM && !__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) {
+        if (got && r.s && r.s->type == SOCK_STREAM) {
             int st = __atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE);
-            if (st == ST_CONNECTED || st == ST_CONNECTING) ev |= POLLRDHUP;
+            if (st == ST_FRESH) {
+                /* Match tt_select: fresh unconnected TCP sockets report no events on Win11 (Linux poll gives immediate POLLHUP|POLLOUT). */
+                if (!__atomic_load_n(&r.s->errs[4], __ATOMIC_ACQUIRE)) {
+                    fresh_idle[i] = true;
+                    p[i].fd = -1;
+                    ev = 0;
+                }
+            } else if ((st == ST_CONNECTED || st == ST_CONNECTING) && !__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) {
+                ev |= POLLRDHUP;
+            }
         }
         p[i].events = ev;
         p[i].revents = 0;
@@ -2797,7 +2814,7 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
     r = 0;
     for (ULONG i = 0; i < n; i++) {
         short re = 0, h = p[i].revents;
-        bool pre_invalid = (p[i].fd < 0);
+        bool pre_invalid = (p[i].fd < 0 && !fresh_idle[i]);
         if (pre_invalid) {
             re |= WP_NVAL;   /* also INVALID_SOCKET in a mixed set, not counted (Win11 26100) */
         } else if (gone[i]) {
