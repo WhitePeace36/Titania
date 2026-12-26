@@ -800,6 +800,8 @@ public:
         }
 
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this, [](void *p) { static_cast<StdHlink *>(p)->Release(); });
         ttcom::IMoniker *mk_out = nullptr;
         if (ppimkTarget) {
             if (dwWhichRef == HLINKGETREF_ABSOLUTE_) {

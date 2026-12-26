@@ -383,10 +383,16 @@ typedef struct {
     void *vtbl;
     LONG refs;
     void *ro_page;
+    int flip_on_addref;
 } MockAcc;
 
 static HRESULT WINAPI ma_qi(void *s, const GUID *iid, void **out) { (void)iid; *out = s; InterlockedIncrement(&((MockAcc *)s)->refs); return S_OK; }
-static ULONG WINAPI ma_addref(void *s) { return (ULONG)InterlockedIncrement(&((MockAcc *)s)->refs); }
+static ULONG WINAPI ma_addref(void *s)
+{
+    MockAcc *a = (MockAcc *)s;
+    if (a->flip_on_addref && a->ro_page) flip_ro(a->ro_page);
+    return (ULONG)InterlockedIncrement(&a->refs);
+}
 static ULONG WINAPI ma_release(void *s) { return (ULONG)InterlockedDecrement(&((MockAcc *)s)->refs); }
 static HRESULT WINAPI ma_dummy(void *s) { (void)s; return E_NOTIMPL; }
 static HRESULT WINAPI ma_get_name(void *s, VARIANT cid, BSTR *out)
@@ -542,7 +548,67 @@ static void test_uiautomation(void)
 
         /* UiaProviderFromIAccessible -> GetPropertyValue, LegacyAccTearOff::get_Role, AccFragmentTearOff::get_BoundingRectangle */
         flip_rw(page);
-        MockAcc ma = { g_ma_vtbl, 1, NULL };
+        MockAcc ma_ro = { g_ma_vtbl, 1, page, 1 };
+        hr = fnPFA(&ma_ro, 0, 0, (void **)page);
+        CHECK(hr == E_POINTER && ma_ro.refs == 1,
+              "UiaProviderFromIAccessible RO hr=0x%08lx refs=%ld", (unsigned long)hr, (long)ma_ro.refs);
+
+        /* ComCacheRequest::get_TreeFilter & ComElement::get_CurrentName post-AppCall RO out-ptr (R1 finding #5) */
+        static const GUID MY_CLSID_CUIAutomation = { 0xff48dba4, 0x60ef, 0x4201, { 0xaa,0x87,0x54,0x10,0x3e,0xef,0x59,0x4e } };
+        static const GUID MY_IID_IUIAutomation   = { 0x30cbe57d, 0xd9d0, 0x452a, { 0xab,0x13,0x7a,0xc5,0xac,0x48,0x25,0xee } };
+        void *cuia = NULL;
+        hr = CoCreateInstance(&MY_CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER, &MY_IID_IUIAutomation, &cuia);
+        CHECK(hr == S_OK && cuia != NULL, "CoCreateInstance CUIAutomation hr=0x%08lx", (unsigned long)hr);
+        if (cuia) {
+            void **cu_vt = *(void ***)cuia;
+            /* CreateCacheRequest = slot 20, ElementFromHandle = slot 6 */
+            typedef HRESULT (WINAPI *pCreateCR)(void *, void **);
+            typedef HRESULT (WINAPI *pElemFromHwnd)(void *, HWND, void **);
+            void *cr = NULL;
+            hr = ((pCreateCR)cu_vt[20])(cuia, &cr);
+            CHECK(hr == S_OK && cr != NULL, "CreateCacheRequest hr=0x%08lx", (unsigned long)hr);
+            if (cr) {
+                void **cr_vt = *(void ***)cr;
+                /* get_TreeFilter = slot 8, put_TreeFilter = slot 9 */
+                typedef HRESULT (WINAPI *pPutTF)(void *, void *);
+                typedef HRESULT (WINAPI *pGetTF)(void *, void **);
+                MockAcc cond_ro = { g_ma_vtbl, 1, page, 0 };
+                hr = ((pPutTF)cr_vt[9])(cr, &cond_ro);
+                CHECK(hr == S_OK && cond_ro.refs == 2, "put_TreeFilter hr=0x%08lx refs=%ld", (unsigned long)hr, (long)cond_ro.refs);
+                flip_rw(page);
+                cond_ro.flip_on_addref = 1;
+                hr = ((pGetTF)cr_vt[8])(cr, (void **)page);
+                CHECK(hr == E_POINTER && cond_ro.refs == 2,
+                      "get_TreeFilter RO hr=0x%08lx refs=%ld", (unsigned long)hr, (long)cond_ro.refs);
+                cond_ro.flip_on_addref = 0;
+                ((IUnknown *)cr)->lpVtbl->Release((IUnknown *)cr);
+            }
+            HWND hw2 = CreateWindowExW(0, L"H15ClnDUiaCls", L"DefaultTitle", WS_OVERLAPPEDWINDOW,
+                                       0, 0, 100, 100, NULL, NULL, NULL, NULL);
+            if (hw2) {
+                void *el = NULL;
+                hr = ((pElemFromHwnd)cu_vt[6])(cuia, hw2, &el);
+                CHECK(hr == S_OK && el != NULL, "ElementFromHandle hr=0x%08lx", (unsigned long)hr);
+                if (el) {
+                    void **el_vt = *(void ***)el;
+                    /* IUIAutomationElement::get_CurrentName = slot 23 */
+                    typedef HRESULT (WINAPI *pGetCurName)(void *, BSTR *);
+                    flip_rw(page);
+                    g_hwnd_prov.ro_page = page;
+                    g_hwnd_prov.flip_on_prop = 1;
+                    hr = ((pGetCurName)el_vt[23])(el, (BSTR *)page);
+                    g_hwnd_prov.flip_on_prop = 0;
+                    g_hwnd_prov.ro_page = NULL;
+                    CHECK(hr == E_POINTER, "ComElement::get_CurrentName RO hr=0x%08lx", (unsigned long)hr);
+                    ((IUnknown *)el)->lpVtbl->Release((IUnknown *)el);
+                }
+                DestroyWindow(hw2);
+            }
+            ((IUnknown *)cuia)->lpVtbl->Release((IUnknown *)cuia);
+        }
+
+        flip_rw(page);
+        MockAcc ma = { g_ma_vtbl, 1, NULL, 0 };
         void *aprov = NULL;
         hr = fnPFA(&ma, 0, 0, &aprov);
         CHECK(hr == S_OK && aprov != NULL, "UiaProviderFromIAccessible hr=0x%08lx", (unsigned long)hr);
@@ -609,7 +675,30 @@ typedef struct {
     int flip_on_addref;
     int drop_on_qi;
     int drop_on_addref;
+    void *acp_sink;
+    void *sel_ctx;
+    void *sel_page;
+    void *fetched_page;
+    HRESULT sel_hr;
+    void *sel_range_after;
+    void *comp_ctx;
+    void *comp_page;
+    HRESULT comp_hr;
+    int comp_count_after;
 } MockTsn;
+
+typedef struct {
+    LONG acpStart;
+    LONG acpEnd;
+    LONG ase;
+    BOOL fInterimChar;
+} MY_TS_SEL_ACP;
+
+typedef struct {
+    void *range;
+    LONG ase;
+    BOOL fInterimChar;
+} MY_TF_SEL;
 
 static HRESULT WINAPI mts_qi(void *s, const GUID *iid, void **out)
 {
@@ -637,14 +726,95 @@ static ULONG WINAPI mts_addref(void *s)
     return (ULONG)InterlockedIncrement(&m->refs);
 }
 static ULONG WINAPI mts_release(void *s) { return (ULONG)InterlockedDecrement(&((MockTsn *)s)->refs); }
-static HRESULT WINAPI mts_slot3(void *s, DWORD a) { (void)s; (void)a; return S_OK; } /* DoEditSession / AdviseSink */
-static HRESULT WINAPI mts_slot4(void *s, void *a) { (void)s; (void)a; return S_OK; } /* UnadviseSink */
-static HRESULT WINAPI mts_slot5(void *s, DWORD f, HRESULT *hr) { (void)s; (void)f; if (hr) *hr = S_OK; return S_OK; } /* RequestLock */
-static HRESULT WINAPI mts_slot6(void *s, void *st) { (void)s; if (st) memset(st, 0, 8); return S_OK; } /* GetStatus */
+static HRESULT WINAPI mts_do_edit(void *s, DWORD a)
+{
+    MockTsn *m = (MockTsn *)s;
+    if (m->sel_ctx && m->sel_page && m->fetched_page) {
+        void **cv = *(void ***)m->sel_ctx;
+        typedef HRESULT (WINAPI *pGetSel)(void *, DWORD, ULONG, ULONG, MY_TF_SEL *, ULONG *);
+        MY_TF_SEL *sels = (MY_TF_SEL *)m->sel_page;
+        sels[0].range = (void *)(uintptr_t)0x1234;
+        m->sel_hr = ((pGetSel)cv[5])(m->sel_ctx, a, 0, 1, sels, (ULONG *)m->fetched_page);
+        m->sel_range_after = sels[0].range;
+        return S_OK;
+    }
+    if (m->comp_ctx && m->comp_page) {
+        static const GUID MY_IID_ITfCtxComp = { 0xd40c8aae, 0xac92, 0x4fc7, { 0x9a,0x11,0x0e,0xe0,0xe2,0x3a,0xa3,0x9b } };
+        void *cc = NULL;
+        if (((IUnknown *)m->comp_ctx)->lpVtbl->QueryInterface((IUnknown *)m->comp_ctx, &MY_IID_ITfCtxComp, &cc) == S_OK && cc) {
+            void **cv = *(void ***)m->comp_ctx;
+            typedef HRESULT (WINAPI *pGetStart)(void *, DWORD, void **);
+            void *rng = NULL;
+            if (((pGetStart)cv[7])(m->comp_ctx, a, &rng) == S_OK && rng) {
+                void **cc_vt = *(void ***)cc;
+                typedef HRESULT (WINAPI *pStartComp)(void *, DWORD, void *, void *, void **);
+                typedef HRESULT (WINAPI *pEnumComp)(void *, void **);
+                MockTsn csink;
+                memset(&csink, 0, sizeof(csink));
+                csink.vtbl = m->vtbl; csink.refs = 1; csink.ro_page = m->comp_page; csink.flip_on_addref = 1;
+                m->comp_hr = ((pStartComp)cc_vt[3])(cc, a, rng, &csink, (void **)m->comp_page);
+                void *en = NULL;
+                if (((pEnumComp)cc_vt[4])(cc, &en) == S_OK && en) {
+                    void **ev = *(void ***)en;
+                    typedef HRESULT (WINAPI *pNext)(void *, ULONG, void **, ULONG *);
+                    void *it = NULL; ULONG got = 0;
+                    ((pNext)ev[4])(en, 1, &it, &got);
+                    m->comp_count_after = (int)got;
+                    if (it) ((IUnknown *)it)->lpVtbl->Release((IUnknown *)it);
+                    ((IUnknown *)en)->lpVtbl->Release((IUnknown *)en);
+                }
+                ((IUnknown *)rng)->lpVtbl->Release((IUnknown *)rng);
+            }
+            ((IUnknown *)cc)->lpVtbl->Release((IUnknown *)cc);
+        }
+        return S_OK;
+    }
+    return S_OK;
+}
+static HRESULT WINAPI mts_advise_sink(void *s, const GUID *iid, void *b, DWORD c)
+{
+    MockTsn *m = (MockTsn *)s;
+    (void)iid; (void)c;
+    if (b) { m->acp_sink = b; ((IUnknown *)b)->lpVtbl->AddRef((IUnknown *)b); }
+    return S_OK;
+}
+static HRESULT WINAPI mts_slot4(void *s, void *a)
+{
+    MockTsn *m = (MockTsn *)s;
+    (void)a;
+    if (m->acp_sink) { ((IUnknown *)m->acp_sink)->lpVtbl->Release((IUnknown *)m->acp_sink); m->acp_sink = NULL; }
+    return S_OK;
+}
+static HRESULT WINAPI mts_slot5(void *s, DWORD f, HRESULT *hr)
+{
+    MockTsn *m = (MockTsn *)s;
+    HRESULT lhr = S_OK;
+    if (m->acp_sink) {
+        void **sv = *(void ***)m->acp_sink;
+        typedef HRESULT (WINAPI *pOnLock)(void *, DWORD);
+        lhr = ((pOnLock)sv[8])(m->acp_sink, f);
+    }
+    if (hr) *hr = lhr;
+    return S_OK;
+}
+static HRESULT WINAPI mts_slot6(void *s, void *st) { (void)s; if (st) memset(st, 0, 8); return S_OK; }
+static HRESULT WINAPI mts_slot8_getsel(void *s, ULONG idx, ULONG cnt, MY_TS_SEL_ACP *sel, ULONG *got)
+{
+    MockTsn *m = (MockTsn *)s;
+    (void)idx;
+    if (m->ro_page) flip_ro(m->ro_page);
+    if (cnt >= 1 && sel) { sel[0].acpStart = 0; sel[0].acpEnd = 2; sel[0].ase = 0; sel[0].fInterimChar = FALSE; }
+    if (got) *got = (cnt >= 1) ? 1 : 0;
+    return S_OK;
+}
 
-static void *g_mts_vtbl[8] = {
+static void *g_mts_vtbl[10] = {
     (void *)mts_qi, (void *)mts_addref, (void *)mts_release,
-    (void *)mts_slot3, (void *)mts_slot4, (void *)mts_slot5, (void *)mts_slot6, (void *)mts_slot4
+    (void *)mts_advise_sink, (void *)mts_slot4, (void *)mts_slot5, (void *)mts_slot6,
+    (void *)mts_slot4, (void *)mts_slot8_getsel, (void *)mts_slot4
+};
+static void *g_mts_es_vtbl[4] = {
+    (void *)mts_qi, (void *)mts_addref, (void *)mts_release, (void *)mts_do_edit
 };
 
 /* Mock ITfLangBarItem */
@@ -756,7 +926,9 @@ static void test_msctf(void)
                 void **ctx_vt = *(void ***)ctx;
                 /* ITfContext::RequestEditSession is slot 3 */
                 typedef HRESULT (WINAPI *pReqES)(void *, DWORD, void *, DWORD, HRESULT *);
-                MockTsn pes = { g_mts_vtbl, 1, NULL, (IUnknown *)ctx, 0, 0, 0, 1 };
+                MockTsn pes;
+                memset(&pes, 0, sizeof(pes));
+                pes.vtbl = g_mts_es_vtbl; pes.refs = 1; pes.drop_target = (IUnknown *)ctx; pes.drop_on_addref = 1;
                 HRESULT sess_hr = E_FAIL;
                 hr = ((pReqES)ctx_vt[3])(ctx, 1, &pes, 0x2 /* TF_ES_READ */, &sess_hr);
                 CHECK(hr == S_OK && pes.drop_target == NULL,
@@ -856,6 +1028,100 @@ static void test_msctf(void)
                 ((pRemItem)lb_vt[6])(lbim, &lbi);
                 ((IUnknown *)lbim)->lpVtbl->Release((IUnknown *)lbim);
             }
+
+            /* R1 Finding #2: ContextImpl::GetSelection rollback zeroes pSelection on pcFetched RO poke fail */
+            {
+                void *sel_pg = alloc_rw_page();
+                void *dm_s = NULL;
+                if (sel_pg && ((pCreateDM)tm_vt[5])(tm, &dm_s) == S_OK && dm_s) {
+                    void **dm_sv = *(void ***)dm_s;
+                    typedef HRESULT (WINAPI *pCreateCtx)(void *, DWORD, DWORD, void *, void **, DWORD *);
+                    typedef HRESULT (WINAPI *pPush)(void *, void *);
+                    typedef HRESULT (WINAPI *pReqES)(void *, DWORD, void *, DWORD, HRESULT *);
+                    MockTsn acp_sel;
+                    memset(&acp_sel, 0, sizeof(acp_sel));
+                    acp_sel.vtbl = g_mts_vtbl; acp_sel.refs = 1; acp_sel.ro_page = page;
+                    void *ctx_s = NULL; DWORD ec_s = 0;
+                    if (((pCreateCtx)dm_sv[3])(dm_s, 1, 0, &acp_sel, &ctx_s, &ec_s) == S_OK && ctx_s) {
+                        ((pPush)dm_sv[4])(dm_s, ctx_s); /* advises acp_sel.acp_sink */
+                        flip_rw(page);
+                        MockTsn pes_sel;
+                        memset(&pes_sel, 0, sizeof(pes_sel));
+                        pes_sel.vtbl = g_mts_es_vtbl; pes_sel.refs = 1;
+                        pes_sel.sel_ctx = ctx_s; pes_sel.sel_page = sel_pg; pes_sel.fetched_page = page;
+                        pes_sel.sel_hr = E_FAIL; pes_sel.sel_range_after = (void *)(uintptr_t)0x1234;
+                        void **ctx_sv = *(void ***)ctx_s;
+                        HRESULT shr = E_FAIL;
+                        ((pReqES)ctx_sv[3])(ctx_s, 1, &pes_sel, 0x2, &shr);
+                        CHECK(pes_sel.sel_hr == E_POINTER && pes_sel.sel_range_after == NULL,
+                              "GetSelection rollback hr=0x%08lx range_after=%p", (unsigned long)pes_sel.sel_hr, pes_sel.sel_range_after);
+                        ((IUnknown *)ctx_s)->lpVtbl->Release((IUnknown *)ctx_s);
+                    }
+                    ((IUnknown *)dm_s)->lpVtbl->Release((IUnknown *)dm_s);
+                }
+                if (sel_pg) VirtualFree(sel_pg, 0, MEM_RELEASE);
+            }
+
+            /* R1 Finding #4: StartComposition RO ppComposition detaches comp + TfObjEnum::Clone RO ppEnum */
+            {
+                void *dm_c = NULL;
+                if (((pCreateDM)tm_vt[5])(tm, &dm_c) == S_OK && dm_c) {
+                    void **dm_cv = *(void ***)dm_c;
+                    typedef HRESULT (WINAPI *pCreateCtx)(void *, DWORD, DWORD, void *, void **, DWORD *);
+                    typedef HRESULT (WINAPI *pPush)(void *, void *);
+                    typedef HRESULT (WINAPI *pEnumCtx)(void *, void **);
+                    typedef HRESULT (WINAPI *pReqES)(void *, DWORD, void *, DWORD, HRESULT *);
+                    void *ctx_c = NULL; DWORD ec_c = 0;
+                    if (((pCreateCtx)dm_cv[3])(dm_c, 1, 0, NULL, &ctx_c, &ec_c) == S_OK && ctx_c) {
+                        flip_rw(page);
+                        MockTsn pes_c;
+                        memset(&pes_c, 0, sizeof(pes_c));
+                        pes_c.vtbl = g_mts_es_vtbl; pes_c.refs = 1;
+                        pes_c.comp_ctx = ctx_c; pes_c.comp_page = page; pes_c.comp_count_after = -1;
+                        void **ctx_cv = *(void ***)ctx_c;
+                        HRESULT shr = E_FAIL;
+                        ((pReqES)ctx_cv[3])(ctx_c, 1, &pes_c, 0x6 /* TF_ES_READWRITE */, &shr);
+                        CHECK(pes_c.comp_hr == E_POINTER && pes_c.comp_count_after == 0,
+                              "StartComposition RO hr=0x%08lx count_after=%d", (unsigned long)pes_c.comp_hr, pes_c.comp_count_after);
+                        ((IUnknown *)ctx_c)->lpVtbl->Release((IUnknown *)ctx_c);
+                    }
+                    /* TfObjEnum::Clone RO ppEnum */
+                    MockTsn mock_ctx;
+                    memset(&mock_ctx, 0, sizeof(mock_ctx));
+                    mock_ctx.vtbl = g_mts_vtbl; mock_ctx.refs = 1;
+                    ((pPush)dm_cv[4])(dm_c, &mock_ctx);
+                    void *en = NULL;
+                    if (((pEnumCtx)dm_cv[8])(dm_c, &en) == S_OK && en) {
+                        void **ev = *(void ***)en;
+                        typedef HRESULT (WINAPI *pClone)(void *, void **);
+                        flip_rw(page);
+                        mock_ctx.ro_page = page;
+                        mock_ctx.flip_on_addref = 1;
+                        hr = ((pClone)ev[3])(en, (void **)page);
+                        mock_ctx.flip_on_addref = 0;
+                        CHECK(hr == E_POINTER, "TfObjEnum::Clone RO hr=0x%08lx", (unsigned long)hr);
+                        ((IUnknown *)en)->lpVtbl->Release((IUnknown *)en);
+                    }
+                    ((IUnknown *)dm_c)->lpVtbl->Release((IUnknown *)dm_c);
+                }
+            }
+
+            /* R1 Finding #3: LangBarItemMgrImpl::AddItem SelfPin (drops sole ref to lbim during punk->AddRef) */
+            {
+                void *lb_sp = NULL;
+                if (CoCreateInstance(&MY_CLSID_TF_LBIM, NULL, CLSCTX_INPROC_SERVER, &MY_IID_ITfLBIM, &lb_sp) == S_OK && lb_sp) {
+                    void **lbv = *(void ***)lb_sp;
+                    typedef HRESULT (WINAPI *pAddItem)(void *, void *);
+                    MockTsn item_drop;
+                    memset(&item_drop, 0, sizeof(item_drop));
+                    item_drop.vtbl = g_mts_vtbl; item_drop.refs = 1;
+                    item_drop.drop_target = (IUnknown *)lb_sp; item_drop.drop_on_addref = 1;
+                    hr = ((pAddItem)lbv[5])(lb_sp, &item_drop);
+                    CHECK(hr == S_OK && item_drop.drop_target == NULL,
+                          "LangBarItemMgr::AddItem self-pin drop hr=0x%08lx", (unsigned long)hr);
+                }
+            }
+
             VirtualFree(page, 0, MEM_RELEASE);
         }
 
@@ -914,12 +1180,18 @@ typedef struct {
     void *ro_page;
     int flip_on_addref;
     int flip_on_dispname;
+    IUnknown *drop_target;
 } MockMoniker;
 
 static HRESULT WINAPI mmk_qi(void *s, const GUID *iid, void **out) { (void)iid; *out = s; InterlockedIncrement(&((MockMoniker *)s)->refs); return S_OK; }
 static ULONG WINAPI mmk_addref(void *s)
 {
     MockMoniker *m = (MockMoniker *)s;
+    if (m->drop_target) {
+        IUnknown *t = m->drop_target;
+        m->drop_target = NULL;
+        t->lpVtbl->Release(t);
+    }
     if (m->flip_on_addref && m->ro_page) flip_ro(m->ro_page);
     return (ULONG)InterlockedIncrement(&m->refs);
 }
@@ -988,7 +1260,7 @@ static void test_hlink(void)
     void *page = alloc_rw_page();
     CHECK(page != NULL, "alloc hlink page");
     if (page) {
-        MockMoniker mk = { g_mmk_vtbl, 1, page, 0, 0 };
+        MockMoniker mk = { g_mmk_vtbl, 1, page, 0, 0, NULL };
         void *hl2 = NULL;
         hr = fnCreate(&mk, L"loc1", NULL, NULL, 0, NULL, &MY_IID_IHlink, &hl2);
         CHECK(hr == S_OK && hl2 != NULL, "HlinkCreateFromMoniker(mk) hr=0x%08lx", (unsigned long)hr);
@@ -1025,6 +1297,25 @@ static void test_hlink(void)
 
             ((IUnknown *)hl2)->lpVtbl->Release((IUnknown *)hl2);
         }
+
+        /* R1 Finding #1: StdHlink::GetMonikerReference SelfPin when both ppimkTarget & ppwzLocation non-NULL */
+        MockMoniker mk_sp = { g_mmk_vtbl, 1, NULL, 0, 0, NULL };
+        void *hl_sp = NULL;
+        hr = fnCreate(&mk_sp, L"loc_selfpin", NULL, NULL, 0, NULL, &MY_IID_IHlink, &hl_sp);
+        CHECK(hr == S_OK && hl_sp != NULL, "HlinkCreateFromMoniker(sp) hr=0x%08lx", (unsigned long)hr);
+        if (hl_sp) {
+            void **hl_vt = *(void ***)hl_sp;
+            typedef HRESULT (WINAPI *pGetMkRef)(void *, DWORD, void **, WCHAR **);
+            mk_sp.drop_target = (IUnknown *)hl_sp;
+            void *mk_out = NULL;
+            WCHAR *loc_out = NULL;
+            hr = ((pGetMkRef)hl_vt[6])(hl_sp, 0, &mk_out, &loc_out);
+            CHECK(hr == S_OK && mk_sp.drop_target == NULL && mk_out == &mk_sp && loc_out != NULL && wcscmp(loc_out, L"loc_selfpin") == 0,
+                  "GetMonikerReference self-pin drop hr=0x%08lx mk=%p loc=%p", (unsigned long)hr, mk_out, (void *)loc_out);
+            if (mk_out) ((IUnknown *)mk_out)->lpVtbl->Release((IUnknown *)mk_out);
+            if (loc_out) CoTaskMemFree(loc_out);
+        }
+
         VirtualFree(page, 0, MEM_RELEASE);
     }
 }
