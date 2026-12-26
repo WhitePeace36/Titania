@@ -2765,11 +2765,23 @@ static LONG enumerate_lsa_right_accounts(const std::u16string *filter_right, std
     return ST_SUCCESS_;
 }
 
+static bool lsa_align8_add(size_t &sz, size_t bytes)
+{
+    size_t al = 0;
+    if (!tt::checked_add(bytes, (size_t)7u, &al)) return false;
+    al &= ~(size_t)7u;
+    return tt::checked_add(sz, al, &sz);
+}
+
 static LONG pack_lsa_enum_sids(const std::vector<sid_buf> &sids, void **buf_out, ULONG *count_out)
 {
     if (sids.empty()) { *buf_out = nullptr; *count_out = 0; return ST_NO_MORE_ENTRIES_; }
-    size_t sz = sids.size() * sizeof(void *);
-    for (const auto &s : sids) sz += (sid_len(s.b) + 7u) & ~7u;
+    if (sids.size() > 0xFFFFFFFFu) return ST_NO_MEMORY_;
+    size_t sz = 0;
+    if (!tt::checked_mul(sids.size(), sizeof(void *), &sz)) return ST_NO_MEMORY_;
+    for (const auto &s : sids) {
+        if (!lsa_align8_add(sz, sid_len(s.b))) return ST_NO_MEMORY_;
+    }
     BYTE *blk = (BYTE *)tt_heap_alloc(sz, true);
     if (!blk) return ST_NO_MEMORY_;
     auto **arr = (void **)blk;
@@ -2862,6 +2874,8 @@ static WINAPI LONG tt_LsaCreateTrustedDomainEx(HANDLE pol, TRUSTED_DOMAIN_INFO_E
     if (!sid_copy(sb, ti.Sid, &pst)) return ST_INVALID_PARAMETER_;
 
     tt::ScopedLock lk(lsa_ext_lock);
+    constexpr size_t kMaxTrustedDomains = 4096;
+    if (g_trusted_domains.size() >= kMaxTrustedDomains) return ST_NO_MEMORY_;
     std::u16string nl = to_lower_u16(name);
     for (const auto &tdp : g_trusted_domains) {
         if (to_lower_u16(tdp->name) == nl || sid_eq(tdp->sid.b, sb.b))
@@ -2939,7 +2953,6 @@ static WINAPI LONG tt_LsaOpenTrustedDomainByName(HANDLE pol, LSA_US_ *name, DWOR
 
 static WINAPI LONG tt_LsaEnumerateTrustedDomains(HANDLE pol, ULONG *ctx, void **buf_out, ULONG pref_max, ULONG *count_out)
 {
-    (void)pref_max;
     if (!pol) return ST_INVALID_HANDLE_;
     if (!ctx || !buf_out || !count_out ||
         !tt_mem_writable(ctx, sizeof(ULONG)) || !tt_mem_writable(buf_out, sizeof(void *)) ||
@@ -2952,19 +2965,38 @@ static WINAPI LONG tt_LsaEnumerateTrustedDomains(HANDLE pol, ULONG *ctx, void **
 
     size_t start = *ctx;
     std::vector<lsa_trusted_domain> snap;
+    size_t sz = 0;
     ULONG next_ctx = 0;
+    bool more = false;
     {
         tt::ScopedLock lk(lsa_ext_lock);
         if (start >= g_trusted_domains.size()) return ST_NO_MORE_ENTRIES_;
-        snap.reserve(g_trusted_domains.size() - start);
-        for (size_t i = start; i < g_trusted_domains.size(); i++)
-            snap.push_back(*g_trusted_domains[i]);
-        next_ctx = (ULONG)g_trusted_domains.size();
+        const size_t max_bytes = (pref_max == 0xFFFFFFFFu) ? SIZE_MAX : (size_t)pref_max;
+        constexpr size_t kMaxPageBytes = 64u * 1024u * 1024u;
+        for (size_t i = start; i < g_trusted_domains.size(); i++) {
+            const auto &td = *g_trusted_domains[i];
+            size_t entry_sz = sizeof(LSA_TRUST_INFO_), n1 = 0, name_bytes = 0;
+            if (!tt::checked_add(td.name.size(), (size_t)1u, &n1) ||
+                !tt::checked_mul(n1, sizeof(WCHAR), &name_bytes) ||
+                !lsa_align8_add(entry_sz, td.sid_size) ||
+                !lsa_align8_add(entry_sz, name_bytes))
+                return ST_NO_MEMORY_;
+            size_t next_sz = 0;
+            if (!tt::checked_add(sz, entry_sz, &next_sz)) {
+                if (snap.empty()) return ST_NO_MEMORY_;
+                more = true;
+                break;
+            }
+            if (!snap.empty() && (next_sz > max_bytes || next_sz > kMaxPageBytes)) {
+                more = true;
+                break;
+            }
+            snap.push_back(td);
+            sz = next_sz;
+        }
+        next_ctx = (ULONG)(start + snap.size());
     }
     size_t n = snap.size();
-    size_t sz = n * sizeof(LSA_TRUST_INFO_);
-    for (const auto &td : snap)
-        sz += ((td.sid_size + 7u) & ~7u) + (((td.name.size() + 1) * sizeof(WCHAR) + 7u) & ~7u);
     BYTE *blk = (BYTE *)tt_heap_alloc(sz, true);
     if (!blk) return ST_NO_MEMORY_;
     auto *arr = (LSA_TRUST_INFO_ *)blk;
@@ -2985,12 +3017,11 @@ static WINAPI LONG tt_LsaEnumerateTrustedDomains(HANDLE pol, ULONG *ctx, void **
     *ctx = next_ctx;
     *buf_out = blk;
     *count_out = (ULONG)n;
-    return ST_SUCCESS_;
+    return more ? 0x00000105L /* STATUS_MORE_ENTRIES */ : ST_SUCCESS_;
 }
 
 static WINAPI LONG tt_LsaEnumerateTrustedDomainsEx(HANDLE pol, ULONG *ctx, void **buf_out, ULONG pref_max, ULONG *count_out)
 {
-    (void)pref_max;
     if (!pol) return ST_INVALID_HANDLE_;
     if (!ctx || !buf_out || !count_out ||
         !tt_mem_writable(ctx, sizeof(ULONG)) || !tt_mem_writable(buf_out, sizeof(void *)) ||
@@ -3003,22 +3034,42 @@ static WINAPI LONG tt_LsaEnumerateTrustedDomainsEx(HANDLE pol, ULONG *ctx, void 
 
     size_t start = *ctx;
     std::vector<lsa_trusted_domain> snap;
+    size_t sz = 0;
     ULONG next_ctx = 0;
+    bool more = false;
     {
         tt::ScopedLock lk(lsa_ext_lock);
         if (start >= g_trusted_domains.size()) return ST_NO_MORE_ENTRIES_;
-        snap.reserve(g_trusted_domains.size() - start);
-        for (size_t i = start; i < g_trusted_domains.size(); i++)
-            snap.push_back(*g_trusted_domains[i]);
-        next_ctx = (ULONG)g_trusted_domains.size();
+        const size_t max_bytes = (pref_max == 0xFFFFFFFFu) ? SIZE_MAX : (size_t)pref_max;
+        constexpr size_t kMaxPageBytes = 64u * 1024u * 1024u;
+        for (size_t i = start; i < g_trusted_domains.size(); i++) {
+            const auto &td = *g_trusted_domains[i];
+            size_t entry_sz = sizeof(TRUSTED_DOMAIN_INFO_EX_);
+            size_t n1 = 0, name_bytes = 0, f1 = 0, flat_bytes = 0;
+            if (!tt::checked_add(td.name.size(), (size_t)1u, &n1) ||
+                !tt::checked_mul(n1, sizeof(WCHAR), &name_bytes) ||
+                !tt::checked_add(td.flat_name.size(), (size_t)1u, &f1) ||
+                !tt::checked_mul(f1, sizeof(WCHAR), &flat_bytes) ||
+                !lsa_align8_add(entry_sz, td.sid_size) ||
+                !lsa_align8_add(entry_sz, name_bytes) ||
+                !lsa_align8_add(entry_sz, flat_bytes))
+                return ST_NO_MEMORY_;
+            size_t next_sz = 0;
+            if (!tt::checked_add(sz, entry_sz, &next_sz)) {
+                if (snap.empty()) return ST_NO_MEMORY_;
+                more = true;
+                break;
+            }
+            if (!snap.empty() && (next_sz > max_bytes || next_sz > kMaxPageBytes)) {
+                more = true;
+                break;
+            }
+            snap.push_back(td);
+            sz = next_sz;
+        }
+        next_ctx = (ULONG)(start + snap.size());
     }
     size_t n = snap.size();
-    size_t sz = n * sizeof(TRUSTED_DOMAIN_INFO_EX_);
-    for (const auto &td : snap) {
-        sz += ((td.sid_size + 7u) & ~7u) +
-              (((td.name.size() + 1) * sizeof(WCHAR) + 7u) & ~7u) +
-              (((td.flat_name.size() + 1) * sizeof(WCHAR) + 7u) & ~7u);
-    }
     BYTE *blk = (BYTE *)tt_heap_alloc(sz, true);
     if (!blk) return ST_NO_MEMORY_;
     auto *arr = (TRUSTED_DOMAIN_INFO_EX_ *)blk;
@@ -3049,7 +3100,7 @@ static WINAPI LONG tt_LsaEnumerateTrustedDomainsEx(HANDLE pol, ULONG *ctx, void 
     *ctx = next_ctx;
     *buf_out = blk;
     *count_out = (ULONG)n;
-    return ST_SUCCESS_;
+    return more ? 0x00000105L /* STATUS_MORE_ENTRIES */ : ST_SUCCESS_;
 }
 
 static LONG query_td_info(const lsa_trusted_domain &td, int info_class, void **buf_out)
@@ -3991,6 +4042,8 @@ LONG lsa_td_create_basic(HANDLE pol, const std::u16string &name, const void *sid
     if (!sid_copy(sb, sid, &pst)) return ST_INVALID_PARAMETER_;
 
     tt::ScopedLock lk(lsa_ext_lock);
+    constexpr size_t kMaxTrustedDomains = 4096;
+    if (g_trusted_domains.size() >= kMaxTrustedDomains) return ST_NO_MEMORY_;
     std::u16string nl = to_lower_u16(name);
     for (const auto &tdp : g_trusted_domains) {
         if (to_lower_u16(tdp->name) == nl || sid_eq(tdp->sid.b, sb.b))

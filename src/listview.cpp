@@ -2797,11 +2797,11 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!v->dead && !hr && (v->ex & (0x0008 | 0x0040 | 0x0080 /* LVS_EX_TRACKSELECT | ONECLICKACTIVATE | TWOCLICKACTIVATE */))) {
             UI("user32", GetCursorPos, BOOL (WINAPI *)(POINT *));
             UI("user32", ScreenToClient, BOOL (WINAPI *)(HWND, POINT *));
-            POINT pt = {};
-            GetCursorPos_(&pt);
-            ScreenToClient_(h, &pt);
-            UINT f = 0; int i = hittest(v, pt, &f, nullptr);
-            if (!v->dead && i >= 0) select_only(v, i);
+            tt::GuestScratch<POINT> pt;
+            if (pt && GetCursorPos_(pt.ptr) && ScreenToClient_(h, pt.ptr)) {
+                UINT f = 0; int i = hittest(v, *pt.ptr, &f, nullptr);
+                if (!v->dead && i >= 0) select_only(v, i);
+            }
         }
         return 0;
     }

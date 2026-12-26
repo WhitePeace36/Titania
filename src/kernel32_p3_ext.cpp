@@ -3788,13 +3788,33 @@ static WINAPI DWORD tt_GetConsoleAliasA(const char *source, char *target_buf, DW
     return need;
 }
 
+static bool add_console_len_bytes(size_t &total, size_t add)
+{
+    size_t next = 0;
+    if (!tt::checked_add(total, add, &next) || next > 0x7FFFFFFFu) return false;
+    total = next;
+    return true;
+}
+
+static bool add_console_wchars(size_t &total, size_t wchars)
+{
+    size_t bytes = 0;
+    if (!tt::checked_mul(wchars, sizeof(WCHAR), &bytes)) return false;
+    return add_console_len_bytes(total, bytes);
+}
+
 static WINAPI DWORD tt_GetConsoleAliasExesLengthW(void)
 {
     tt::ScopedLock lk(g_con_ext_lock);
-    DWORD bytes = 0;
-    for (const auto &[exe, _] : g_con_aliases)
-        bytes += (DWORD)((exe.size() + 1) * sizeof(WCHAR));
-    return bytes;
+    size_t bytes = 0;
+    for (const auto &[exe, _] : g_con_aliases) {
+        size_t n1 = 0;
+        if (!tt::checked_add(exe.size(), (size_t)1u, &n1) || !add_console_wchars(bytes, n1)) {
+            tt_set_last_error(ERROR_BUFFER_OVERFLOW);
+            return 0;
+        }
+    }
+    return (DWORD)bytes;
 }
 
 static WINAPI DWORD tt_GetConsoleAliasExesLengthA(void)
@@ -3804,12 +3824,18 @@ static WINAPI DWORD tt_GetConsoleAliasExesLengthA(void)
         tt::ScopedLock lk(g_con_ext_lock);
         for (const auto &[exe, _] : g_con_aliases) exes.push_back(exe);
     }
-    DWORD bytes = 0;
+    size_t bytes = 0;
     for (const auto &exe : exes) {
         std::string a;
-        if (tt_u16_to_acp(exe, a)) bytes += (DWORD)(a.size() + 1);
+        if (tt_u16_to_acp(exe, a)) {
+            size_t n1 = 0;
+            if (!tt::checked_add(a.size(), (size_t)1u, &n1) || !add_console_len_bytes(bytes, n1)) {
+                tt_set_last_error(ERROR_BUFFER_OVERFLOW);
+                return 0;
+            }
+        }
     }
-    return bytes;
+    return (DWORD)bytes;
 }
 
 static WINAPI DWORD tt_GetConsoleAliasesLengthW(const WCHAR *exe_name)
@@ -3821,10 +3847,18 @@ static WINAPI DWORD tt_GetConsoleAliasesLengthW(const WCHAR *exe_name)
     tt::ScopedLock lk(g_con_ext_lock);
     auto it = g_con_aliases.find(ek);
     if (it == g_con_aliases.end()) return 0;
-    DWORD bytes = 0;
-    for (const auto &[_, kv] : it->second)
-        bytes += (DWORD)((kv.first.size() + 1 + kv.second.size() + 1) * sizeof(WCHAR)); /* "src=tgt\0" */
-    return bytes;
+    size_t bytes = 0;
+    for (const auto &[_, kv] : it->second) {
+        size_t c1 = 0, c2 = 0, chars = 0;
+        if (!tt::checked_add(kv.first.size(), (size_t)1u, &c1) ||
+            !tt::checked_add(kv.second.size(), (size_t)1u, &c2) ||
+            !tt::checked_add(c1, c2, &chars) ||
+            !add_console_wchars(bytes, chars)) { /* "src=tgt\0" */
+            tt_set_last_error(ERROR_BUFFER_OVERFLOW);
+            return 0;
+        }
+    }
+    return (DWORD)bytes;
 }
 
 static WINAPI DWORD tt_GetConsoleAliasesLengthA(const char *exe_name)
@@ -3841,13 +3875,21 @@ static WINAPI DWORD tt_GetConsoleAliasesLengthA(const char *exe_name)
         if (it == g_con_aliases.end()) return 0;
         for (const auto &[_, kv] : it->second) items.push_back(kv);
     }
-    DWORD bytes = 0;
+    size_t bytes = 0;
     for (const auto &kv : items) {
         std::string a1, a2;
-        if (tt_u16_to_acp(kv.first, a1) && tt_u16_to_acp(kv.second, a2))
-            bytes += (DWORD)(a1.size() + 1 + a2.size() + 1);
+        if (tt_u16_to_acp(kv.first, a1) && tt_u16_to_acp(kv.second, a2)) {
+            size_t c1 = 0, c2 = 0, entry = 0;
+            if (!tt::checked_add(a1.size(), (size_t)1u, &c1) ||
+                !tt::checked_add(a2.size(), (size_t)1u, &c2) ||
+                !tt::checked_add(c1, c2, &entry) ||
+                !add_console_len_bytes(bytes, entry)) {
+                tt_set_last_error(ERROR_BUFFER_OVERFLOW);
+                return 0;
+            }
+        }
     }
-    return bytes;
+    return (DWORD)bytes;
 }
 
 static void expunge_console_command_history_impl(const std::u16string &ew)
@@ -3883,9 +3925,15 @@ static WINAPI DWORD tt_GetConsoleCommandHistoryLengthW(const WCHAR *exe_name)
     tt::ScopedLock lk(g_con_ext_lock);
     auto it = g_con_history.find(ek);
     if (it == g_con_history.end()) return 0;
-    DWORD bytes = 0;
-    for (const auto &line : it->second) bytes += (DWORD)((line.size() + 1) * sizeof(WCHAR));
-    return bytes;
+    size_t bytes = 0;
+    for (const auto &line : it->second) {
+        size_t n1 = 0;
+        if (!tt::checked_add(line.size(), (size_t)1u, &n1) || !add_console_wchars(bytes, n1)) {
+            tt_set_last_error(ERROR_BUFFER_OVERFLOW);
+            return 0;
+        }
+    }
+    return (DWORD)bytes;
 }
 
 static WINAPI DWORD tt_GetConsoleCommandHistoryLengthA(const char *exe_name)
@@ -3902,12 +3950,18 @@ static WINAPI DWORD tt_GetConsoleCommandHistoryLengthA(const char *exe_name)
         if (it == g_con_history.end()) return 0;
         lines = it->second;
     }
-    DWORD bytes = 0;
+    size_t bytes = 0;
     for (const auto &line : lines) {
         std::string a;
-        if (tt_u16_to_acp(line, a)) bytes += (DWORD)(a.size() + 1);
+        if (tt_u16_to_acp(line, a)) {
+            size_t n1 = 0;
+            if (!tt::checked_add(a.size(), (size_t)1u, &n1) || !add_console_len_bytes(bytes, n1)) {
+                tt_set_last_error(ERROR_BUFFER_OVERFLOW);
+                return 0;
+            }
+        }
     }
-    return bytes;
+    return (DWORD)bytes;
 }
 
 static WINAPI DWORD tt_GetConsoleCommandHistoryW(WCHAR *buf, DWORD buf_bytes, const WCHAR *exe_name)

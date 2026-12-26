@@ -6262,13 +6262,13 @@ static thread_local read_mem32_t g_sw32_rd = nullptr;
 static thread_local gmb32_t g_sw32_gmb = nullptr;
 static WINAPI BOOL sw32_rd_thunk(HANDLE process, DWORD64 addr, void *buf, DWORD n, DWORD *got)
 {
-    if (!g_sw32_rd || addr > 0xFFFFFFFFull) return FALSE;
+    if (!g_sw32_rd || !tt_code_callable((const void *)g_sw32_rd) || addr > 0xFFFFFFFFull) return FALSE;
     tt::AppCall ac;
     return g_sw32_rd(process, (DWORD)addr, buf, n, got);
 }
 static WINAPI DWORD64 sw32_gmb_thunk(HANDLE process, DWORD64 addr)
 {
-    if (!g_sw32_gmb || addr > 0xFFFFFFFFull) return 0;
+    if (!g_sw32_gmb || !tt_code_callable((const void *)g_sw32_gmb) || addr > 0xFFFFFFFFull) return 0;
     tt::AppCall ac;
     return (DWORD64)g_sw32_gmb(process, (DWORD)addr);
 }
@@ -6301,7 +6301,7 @@ static WINAPI BOOL tt_StackWalk(DWORD machine, HANDLE process, HANDLE thread, ST
     rd_undo.end();
     f->AddrPC.Offset = (DWORD)f64.AddrPC.Offset; f->AddrFrame.Offset = (DWORD)f64.AddrFrame.Offset; f->AddrStack.Offset = (DWORD)f64.AddrStack.Offset;
     f->AddrReturn.Offset = (DWORD)f64.AddrReturn.Offset; f->AddrPC.Mode = f->AddrFrame.Mode = f->AddrStack.Mode = f->AddrReturn.Mode = 3;
-    if (r && fta) { tt::AppCall ac; f->FuncTableEntry = ((fta32_t)fta)(process, (DWORD)f64.AddrPC.Offset); }
+    if (r && fta && tt_code_callable(fta)) { tt::AppCall ac; f->FuncTableEntry = ((fta32_t)fta)(process, (DWORD)f64.AddrPC.Offset); }
     else f->FuncTableEntry = nullptr;
     for (int i = 0; i < 4; i++) f->Params[i] = (DWORD)f64.Params[i];
     f->Reserved[0] = (DWORD)f64.Reserved[0]; f->Far = FALSE; f->Virtual = TRUE;

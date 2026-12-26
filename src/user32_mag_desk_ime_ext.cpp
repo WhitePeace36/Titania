@@ -9,6 +9,7 @@
 #include "user32_internal.h"
 #include "util/rwlock.h"
 #include "util/guest_probe.h"
+#include "util/code_ptr.h"
 #include "proclist.h"
 #include "util/k32_alloc.h"
 #include "util/win_id.h"
@@ -1928,17 +1929,20 @@ static WINAPI void tt_InitializeLpkHooks(const LPK_HOOKS_U32_ *pHooks)
     }
     LPK_HOOKS_U32_ copy{};
     memcpy(&copy, pHooks, sizeof(copy));
-    void *const ptrs[4] = {
+    void *const fn_ptrs[3] = {
         copy.lpfnLpkTabbedTextOut,
         copy.lpfnLpkPSMTextOut,
         copy.lpfnLpkDrawTextEx,
-        copy.lpfnLpkEditControl,
     };
-    for (void *fn : ptrs) {
-        if (fn && !tt_probe_read(fn, 1u)) {
+    for (void *fn : fn_ptrs) {
+        if (fn && !tt_code_callable(fn)) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return;
         }
+    }
+    if (copy.lpfnLpkEditControl && !tt_probe_read(copy.lpfnLpkEditControl, 1u)) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return;
     }
     {
         tt::ScopedLock l(g_u32_ime_lock);
@@ -2221,11 +2225,12 @@ static WINAPI BOOL tt_UserLpkPSMTextOut(HDC hdc, int xLeft, int yTop, LPCWSTR lp
         if (g_lpk_hooks_installed) hook_fn = g_lpk_hooks.lpfnLpkPSMTextOut;
     }
     if (hook_fn) {
-        if (!tt_probe_read(hook_fn, 1u)) {
+        if (!tt_code_callable(hook_fn)) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return FALSE;
         }
         typedef BOOL (WINAPI *lpk_psm_t)(HDC, int, int, LPCWSTR, int, DWORD);
+        tt::AppCall app;
         return ((lpk_psm_t)hook_fn)(hdc, xLeft, yTop, lpString, (int)slen, dwFlags);
     }
 
@@ -2341,11 +2346,12 @@ static WINAPI LONG tt_UserLpkTabbedTextOut(HDC hdc, int x, int y, LPCWSTR lpStri
         if (g_lpk_hooks_installed) hook_fn = g_lpk_hooks.lpfnLpkTabbedTextOut;
     }
     if (hook_fn) {
-        if (!tt_probe_read(hook_fn, 1u)) {
+        if (!tt_code_callable(hook_fn)) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return 0;
         }
         typedef LONG (WINAPI *lpk_tto_t)(HDC, int, int, LPCWSTR, int, int, const INT *, int, BOOL, int, int, int);
+        tt::AppCall app;
         return ((lpk_tto_t)hook_fn)(hdc, x, y, lpString, (int)slen, nTabPositions, lpnTabStopPositions,
                                     iTabOrigin, fDrawTheText, iCharWidth, iCharHeight, iCharset);
     }

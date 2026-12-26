@@ -2861,7 +2861,12 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         UI("user32", GetCursorPos, BOOL (WINAPI *)(POINT *));
         UI("user32", SetCursor, HANDLE (WINAPI *)(HANDLE));
         UI("user32", LoadCursorW, HANDLE (WINAPI *)(HINSTANCE, const WCHAR *));
-        POINT pt; GetCursorPos_(&pt); screen_to_client(h, &pt);
+        tt::GuestScratch<POINT> g_pt;
+        POINT pt = {};
+        if (g_pt && GetCursorPos_(g_pt.ptr)) {
+            screen_to_client(h, g_pt.ptr);
+            pt = *g_pt.ptr;
+        }
         CHARRANGE_ r;
         if (link_at(e, pt, &r)) {
             if (e->event_mask & ENM_LINK) {

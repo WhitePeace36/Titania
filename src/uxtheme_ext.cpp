@@ -5,6 +5,7 @@
  * CheckThemeSignature, RefreshImmersiveColorPolicyState).
  */
 #include "titania.h"
+#include "util/guest_copy.h"
 #include "util/stdcall_takes.h"
 #include "user.h"
 #include "xwindow.h"
@@ -938,18 +939,21 @@ static const WCHAR *const k_imm_names[] = { k_imm_name0, k_imm_name1, k_imm_name
 static WINAPI DWORD tt_uxtheme_ord94_GetImmersiveColorSetCount(void) { return 50u; }
 static WINAPI UINT tt_uxtheme_ord96_GetImmersiveColorTypeFromName(const WCHAR *name)
 {
-    if (!name || !tt_mem_readable(name, sizeof(WCHAR))) return ~0u;
+    size_t len = 0;
+    if (!name || !tt_safe_cwcsnlen(name, 256, &len) || len < 9 || len >= 256) return ~0u;
+    WCHAR buf[256];
+    if (!tt_peek_copy(buf, name, len * sizeof(WCHAR))) return ~0u;
+    buf[len] = 0;
     /* Color type names passed here have the "Immersive" prefix (e.g. L"ImmersiveApplicationBackground") */
     static const char pfx[] = "Immersive";
     for (size_t i = 0; i < 9; i++) {
-        WCHAR c = name[i];
-        if (!c) return ~0u;
+        WCHAR c = buf[i];
         if (c >= 'A' && c <= 'Z') c += 32;
         char pc = pfx[i];
         if (pc >= 'A' && pc <= 'Z') pc += 32;
         if (c != (WCHAR)(unsigned char)pc) return ~0u;
     }
-    const WCHAR *tail = name + 9;
+    const WCHAR *tail = buf + 9;
     for (UINT idx = 0; idx < (UINT)(sizeof(k_imm_names) / sizeof(k_imm_names[0])); idx++) {
         const WCHAR *a = tail, *b = k_imm_names[idx];
         while (*a && *b) {

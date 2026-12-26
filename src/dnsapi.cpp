@@ -81,20 +81,40 @@ struct builder {
     std::vector<std::string> strs;   /* UTF-8 */
     size_t str_bytes(const std::string &s) const
     {
-        if (cs == CS_UNICODE) return ((size_t)tt_utf8_to_utf16(s.c_str(), -1, nullptr, 0) + 1) * 2;
-        if (cs == CS_ANSI) return strlen(tt::UA(s.c_str()).c_str()) + 1;
-        return s.size() + 1;
+        if (cs == CS_UNICODE) {
+            int n = tt_utf8_to_utf16(s.c_str(), -1, nullptr, 0);
+            if (n < 0) return 0;
+            size_t u1 = 0, bytes = 0;
+            if (!tt::checked_add((size_t)n, (size_t)1u, &u1) || !tt::checked_mul(u1, (size_t)2u, &bytes)) return 0;
+            return bytes;
+        }
+        if (cs == CS_ANSI) {
+            tt::UA a(s.c_str());
+            if (!a.c_str()) return 0;
+            size_t bytes = 0;
+            if (!tt::checked_add(strlen(a.c_str()), (size_t)1u, &bytes)) return 0;
+            return bytes;
+        }
+        size_t bytes = 0;
+        if (!tt::checked_add(s.size(), (size_t)1u, &bytes)) return 0;
+        return bytes;
     }
     void *put(BYTE *&p, const std::string &s) const
     {
         void *r = p;
         if (cs == CS_UNICODE) { int n = tt_utf8_to_utf16(s.c_str(), -1, (WCHAR *)p, (int)(str_bytes(s) / 2)); p += ((size_t)n + 1) * 2; ((WCHAR *)r)[n] = 0; }
-        else if (cs == CS_ANSI) { tt::UA a(s.c_str()); size_t n = strlen(a.c_str()) + 1; memcpy(p, a.c_str(), n); p += n; }
+        else if (cs == CS_ANSI) { tt::UA a(s.c_str()); const char *ap = a.c_str() ? a.c_str() : ""; size_t n = strlen(ap) + 1; memcpy(p, ap, n); p += n; }
         else { memcpy(p, s.c_str(), s.size() + 1); p += s.size() + 1; }
         return r;
     }
 };
-size_t align8(size_t n) { return (n + 7) & ~(size_t)7; }
+bool safe_align8(size_t n, size_t *out)
+{
+    size_t t = 0;
+    if (!tt::checked_add(n, (size_t)7u, &t)) return false;
+    *out = t & ~(size_t)7u;
+    return true;
+}
 
 struct dns_net_info_owned {
     void *search;
@@ -191,11 +211,18 @@ DNS_RECORD_ *new_record(int cs, const std::string &name, WORD type, DWORD ttl, s
     if (data_len > 0xFFFF) return nullptr;   /* wDataLength is a WORD */
     builder b{ cs, strs };
     size_t base = offsetof(DNS_RECORD_, Data) + (data_len > sizeof(DNS_RECORD_::Data) ? data_len : sizeof(DNS_RECORD_::Data));
-    size_t total = align8(base) + b.str_bytes(name);
-    for (auto &s : strs) total += b.str_bytes(s);
+    size_t base_aligned = 0, total = 0;
+    size_t name_bytes = b.str_bytes(name);
+    if (!name_bytes || !safe_align8(base, &base_aligned) || !tt::checked_add(base_aligned, name_bytes, &total))
+        return nullptr;
+    for (auto &s : strs) {
+        size_t sb = b.str_bytes(s);
+        if (!sb || !tt::checked_add(total, sb, &total)) return nullptr;
+    }
+    if (total > 0x7FFFFFFFu) return nullptr;
     DNS_RECORD_ *r = (DNS_RECORD_ *)dns_list_alloc(total);
     if (!r) return nullptr;
-    BYTE *p = (BYTE *)r + align8(base);
+    BYTE *p = (BYTE *)r + base_aligned;
     r->pName = b.put(p, name);
     r->wType = type;
     r->wDataLength = (WORD)data_len;

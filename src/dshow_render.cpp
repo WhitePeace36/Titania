@@ -512,9 +512,10 @@ struct QuartzUiInit { HANDLE ready; };
 static void ui_starting_undo(void *p)
 {
     if (!p) return;
-    tt::ScopedLock l(g_ui_lock);
+    tt_mutex_lock_plain(&g_ui_lock);
     g_ui_starting = false;
     pthread_cond_broadcast(&g_ui_cv);
+    tt_mutex_unlock_plain(&g_ui_lock);
 }
 static void quartz_ui_thread_proc(void *arg)
 {
@@ -530,11 +531,14 @@ static void quartz_ui_thread_proc(void *arg)
         delete init;
     }
     if (!h) return;
-    MSG msg{};
-    while (w32.GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        w32.TranslateMessage(&msg);
-        w32.DispatchMessageW(&msg);
+    tt::GuestScratch<MSG> msg;
+    if (!msg) return;
+    tt::UnwindUndo msg_undo(msg.heap ? (void *)msg.ptr : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+    while (w32.GetMessageW(msg.ptr, nullptr, 0, 0) > 0) {
+        w32.TranslateMessage(msg.ptr);
+        w32.DispatchMessageW(msg.ptr);
     }
+    msg_undo.end();
 }
 static HWND ensure_quartz_ui_thread()
 {
@@ -763,7 +767,36 @@ struct VrwPin {
     }
 };
 
+template <class T> struct DsrRefPtr {
+    T *p = nullptr;
+    DsrRefPtr() = default;
+    explicit DsrRefPtr(T *raw) noexcept : p(raw) {}
+    DsrRefPtr(const DsrRefPtr &o) noexcept : p(o.p) { if (p) p->refs.fetch_add(1, std::memory_order_relaxed); }
+    DsrRefPtr(DsrRefPtr &&o) noexcept : p(o.p) { o.p = nullptr; }
+    ~DsrRefPtr() { reset(); }
+    DsrRefPtr &operator=(const DsrRefPtr &o) noexcept
+    {
+        if (this != &o) { reset(); p = o.p; if (p) p->refs.fetch_add(1, std::memory_order_relaxed); }
+        return *this;
+    }
+    DsrRefPtr &operator=(DsrRefPtr &&o) noexcept
+    {
+        if (this != &o) { reset(); p = o.p; o.p = nullptr; }
+        return *this;
+    }
+    void reset(T *raw = nullptr)
+    {
+        T *old = p;
+        p = raw;
+        if (old && old->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete old;
+    }
+    void swap(DsrRefPtr &o) noexcept { T *t = p; p = o.p; o.p = t; }
+    T *operator->() const noexcept { return p; }
+    explicit operator bool() const noexcept { return p != nullptr; }
+};
+
 struct Notify9State {
+    std::atomic<LONG> refs{ 1 };
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     VideoRenderer *r = nullptr;
@@ -775,10 +808,10 @@ struct Notify9State {
     }
 };
 struct Notify9Pin {
-    std::shared_ptr<Notify9State> st;
+    DsrRefPtr<Notify9State> st;
     VideoRenderer *r = nullptr;
     DWORD tid = 0;
-    explicit Notify9Pin(const std::shared_ptr<Notify9State> &s) : st(s)
+    explicit Notify9Pin(const DsrRefPtr<Notify9State> &s) : st(s)
     {
         if (!st) return;
         tt::ScopedLock l(st->mu);
@@ -801,8 +834,8 @@ struct Notify9Pin {
 class AllocNotify final : public IVMRSurfaceAllocatorNotify9_ {
 public:
     std::atomic<LONG> refs_{ 1 };
-    std::shared_ptr<Notify9State> state_;
-    explicit AllocNotify(std::shared_ptr<Notify9State> st) : state_(std::move(st)) {}
+    DsrRefPtr<Notify9State> state_;
+    explicit AllocNotify(DsrRefPtr<Notify9State> st) : state_(std::move(st)) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override { return (ULONG)refs_.fetch_add(1, std::memory_order_acq_rel) + 1; }
     ULONG WINAPI Release() override
@@ -820,9 +853,9 @@ public:
 class VmrAllocator final : public IMemAllocator_ {
 public:
     std::atomic<LONG> refs_{ 1 };
-    std::shared_ptr<Notify9State> state_;
+    DsrRefPtr<Notify9State> state_;
     IMemAllocator_ *inner_ = nullptr;
-    VmrAllocator(std::shared_ptr<Notify9State> st, IMemAllocator_ *inner) : state_(std::move(st)), inner_(inner) {}
+    VmrAllocator(DsrRefPtr<Notify9State> st, IMemAllocator_ *inner) : state_(std::move(st)), inner_(inner) {}
     ~VmrAllocator() { if (inner_) inner_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1026,7 +1059,7 @@ public:
     FilterConfig cfg_{ this };
     WindowlessControl wl_{ this };
     AspectRatioControl ar_{ this };
-    std::shared_ptr<Notify9State> notify9_state_;
+    DsrRefPtr<Notify9State> notify9_state_;
     AllocNotify7 an7_{ this };
     DWORD req_buffers_ = 1;
     EvrService evs_{ this };
@@ -1122,10 +1155,12 @@ public:
         static ApBox *adopt(tt::IUnknown *owned) { auto *b = owned ? new (std::nothrow) ApBox(owned) : nullptr; if (!b && owned) tt::com_release_safe(owned); return b; }
     };
     struct Surfaces9Box {
+        std::atomic<LONG> refs{ 1 };
         std::vector<IDirect3DSurface9_ *> v;
         ~Surfaces9Box() { for (auto *s : v) tt::com_release_safe(s); }
     };
     struct Surfaces7Box {
+        std::atomic<LONG> refs{ 1 };
         std::vector<IDirectDrawSurface7_r_ *> v; /* [0] unowned (AllocateSurface does not AddRef), [1..] AddRef'd via GetAttachedSurface */
         ~Surfaces7Box() { for (size_t i = 1; i < v.size(); ++i) tt::com_release_safe(v[i]); }
     };
@@ -1137,11 +1172,11 @@ public:
     ApBox *pres7_box_ = nullptr;
     tt::IUnknown *ddraw7_ = nullptr;
     DWORD_PTR alloc7_id_ = 0;
-    std::shared_ptr<Surfaces7Box> surfaces7_;
+    DsrRefPtr<Surfaces7Box> surfaces7_;
     DWORD present7_idx_ = 0;
     bool presenting7_ = false;
     bool ap7_allocated_ = false;
-    std::shared_ptr<Surfaces9Box> surfaces9_; /* acquired via GetSurface during init_device, released before TerminateDevice */
+    DsrRefPtr<Surfaces9Box> surfaces9_; /* acquired via GetSurface during init_device, released before TerminateDevice */
     DWORD surfaces_ = 0, next_surface_ = 0;
     IDirect3DSurface9_ *staging_ = nullptr;
     bool presenting_ = false;
@@ -1417,8 +1452,8 @@ public:
         for (int i = 0; i < 16; ++i) {
             procamp_[i] = { sizeof(VMR9ProcAmpControl_r_), 0xFu, 0.0f, 1.0f, 0.0f, 1.0f };
         }
-        notify9_state_ = std::make_shared<Notify9State>();
-        notify9_state_->r = this;
+        notify9_state_.reset(new (std::nothrow) Notify9State());
+        if (notify9_state_) notify9_state_->r = this;
         if (kind_ == KIND_VR || kind_ == KIND_VMR7 || kind_ == KIND_VMR9) create_window();
     }
     void destroy() override
@@ -1443,7 +1478,7 @@ public:
         IDirect3DSurface9_ *old_staging = nullptr;
         tt::IUnknown *old_dd7 = nullptr;
         DWORD_PTR term_id = 0;
-        std::shared_ptr<Surfaces9Box> old_surfs9;
+        DsrRefPtr<Surfaces9Box> old_surfs9;
         {
             tt::ScopedLock p(present_lock_);
             old_surfs9.swap(surfaces9_);
@@ -1692,7 +1727,7 @@ public:
     }
     void free_surfaces7()
     {
-        std::shared_ptr<Surfaces7Box> old_s7;
+        DsrRefPtr<Surfaces7Box> old_s7;
         ApBox *a7_box = nullptr;
         DWORD_PTR id7 = 0;
         {
@@ -1718,7 +1753,7 @@ public:
         IDirect3DSurface9_ *old_staging = nullptr;
         ApBox *term_alloc = nullptr;
         DWORD_PTR term_id = 0;
-        std::shared_ptr<Surfaces9Box> old_surfs9;
+        DsrRefPtr<Surfaces9Box> old_surfs9;
         {
             tt::ScopedLock p(present_lock_);
             ap_connected_ = false;
@@ -2279,7 +2314,12 @@ public:
             a7_box->unpin();
             return hr < 0 ? hr : E_FAIL;
         }
-        auto box = std::make_shared<Surfaces7Box>();
+        DsrRefPtr<Surfaces7Box> box(new (std::nothrow) Surfaces7Box());
+        if (!box) {
+            a7->FreeSurface(id);
+            a7_box->unpin();
+            return E_OUTOFMEMORY;
+        }
         auto *front = static_cast<IDirectDrawSurface7_r_ *>(front_raw);
         box->v.push_back(front);
         IDirectDrawSurface7_r_ *cur = front;
@@ -2296,7 +2336,7 @@ public:
             box->v.push_back(nxt);
             cur = nxt;
         }
-        std::shared_ptr<Surfaces7Box> old_box;
+        DsrRefPtr<Surfaces7Box> old_box;
         bool committed = false;
         {
             tt::ScopedLock p(present_lock_);
@@ -2321,7 +2361,7 @@ public:
         ApBox *a7_box = nullptr;
         ApBox *p7_box = nullptr;
         DWORD_PTR id = 0;
-        std::shared_ptr<Surfaces7Box> s7_box;
+        DsrRefPtr<Surfaces7Box> s7_box;
         IDirectDrawSurface7_r_ *surf = nullptr;
         {
             tt::ScopedLock p(present_lock_);
@@ -2458,13 +2498,18 @@ public:
         }
         if (hr >= 0) {
             DWORD cnt = n ? std::min(n, kMaxVmrSurfaces) : 1u;
-            auto acquired = std::make_shared<Surfaces9Box>();
+            DsrRefPtr<Surfaces9Box> acquired(new (std::nothrow) Surfaces9Box());
+            if (!acquired) {
+                a9->TerminateDevice(id);
+                alloc_b->unpin();
+                return E_OUTOFMEMORY;
+            }
             acquired->v.reserve(cnt);
             for (DWORD i = 0; i < cnt; ++i) {
                 IDirect3DSurface9_ *sf = nullptr;
                 if (a9->GetSurface(id, i, 0, &sf) >= 0 && sf) acquired->v.push_back(sf);
             }
-            std::shared_ptr<Surfaces9Box> old_surfs9;
+            DsrRefPtr<Surfaces9Box> old_surfs9;
             {
                 tt::ScopedLock p(present_lock_);
                 if (alloc9_box_ == alloc_b) {
@@ -2490,7 +2535,7 @@ public:
         ApBox *pres_b = nullptr;
         DWORD_PTR id = 0;
         DWORD idx = 0;
-        std::shared_ptr<Surfaces9Box> s9_box;
+        DsrRefPtr<Surfaces9Box> s9_box;
         IDirect3DSurface9_ *surf = nullptr;
         bool release_surf = false;
         {
@@ -3919,7 +3964,7 @@ HRESULT AllocNotify::ChangeD3DDevice(IDirect3DDevice9_ *d, HMONITOR m)
     HRESULT hr = S_OK;
     VideoRenderer::ApBox *reinit_alloc = nullptr;
     DWORD_PTR reinit_id = 0;
-    std::shared_ptr<VideoRenderer::Surfaces9Box> old_surfs9;
+    DsrRefPtr<VideoRenderer::Surfaces9Box> old_surfs9;
     {
         tt::ScopedLock p(r->present_lock_);   /* not lock_: called from PresentImage on the streaming thread */
         if (warn_mt && !r->warned_mt_) {

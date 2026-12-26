@@ -494,7 +494,7 @@ static int send_ui_raw(int type, Record *rec, const ustr &text = ustr())
         DWORD hr = rec ? handle_new(rec) : 0;
         tt::UnwindUndo hr_undo((void *)(uintptr_t)hr, [](void *h_id) {
             if (DWORD h_ = (DWORD)(uintptr_t)h_id) handle_close(h_);
-        }, /*at_end=*/true);
+        }); /* at_end=false: handle_close may run remote RPC; nothing waits on temp hr */
         int r;
         { tt::AppCall app; r = ((int (WINAPI *)(void *, UINT, DWORD))rh)(rctx, (UINT)type, hr); }
         hr_undo.end();
@@ -5850,6 +5850,23 @@ using namespace msi;
 
 static Ptr<Package> pkg(DWORD h) { return Ptr<Package>(package_of(h)); }
 
+template <typename T>
+struct MsiPreallocCbAlloc {
+    using value_type = T;
+    void *buf;
+    explicit MsiPreallocCbAlloc(void *b) noexcept : buf(b) {}
+    template <typename U> MsiPreallocCbAlloc(const MsiPreallocCbAlloc<U> &o) noexcept : buf(o.buf) {}
+    T *allocate(size_t n) noexcept
+    {
+        static_assert(sizeof(T) <= 128 && alignof(T) <= alignof(std::max_align_t), "cb slab too small");
+        if (n == 1 && buf) { void *p = buf; buf = nullptr; return static_cast<T *>(p); }
+        return static_cast<T *>(malloc(n * sizeof(T)));
+    }
+    void deallocate(T *p, size_t) noexcept { free(p); }
+    template <typename U> bool operator==(const MsiPreallocCbAlloc<U> &o) const noexcept { return buf == o.buf; }
+    template <typename U> bool operator!=(const MsiPreallocCbAlloc<U> &o) const noexcept { return buf != o.buf; }
+};
+
 static UINT open_package(const ustr &path, DWORD *ph, bool ignore_machine)
 {
     if (!ph) return ERROR_INVALID_PARAMETER;
@@ -5876,8 +5893,12 @@ static UINT open_package(const ustr &path, DWORD *ph, bool ignore_machine)
         db->memory_only = true;
         db->suminfo_unreadable = true;
         db->strings.assign(1, ustr());
-        db->suminfo = std::shared_ptr<SummaryInfo>(new (std::nothrow) SummaryInfo());
-        if (!db->suminfo) return 14 /* ERROR_OUTOFMEMORY */;
+        {
+            auto *si = new (std::nothrow) SummaryInfo();
+            void *cb = si ? malloc(128) : nullptr;
+            if (!si || !cb) { delete si; free(cb); return 14 /* ERROR_OUTOFMEMORY */; }
+            db->suminfo = std::shared_ptr<SummaryInfo>(si, std::default_delete<SummaryInfo>{}, MsiPreallocCbAlloc<char>{ cb });
+        }
         full.clear();
     } else {
         db = Ptr<Database>(new (std::nothrow) Database());

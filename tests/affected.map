@@ -14640,3 +14640,20 @@ src/msxml.cpp                        ^test_h14_sib_rem_1440\b
 src/msxml_http.cpp                   ^test_h14_sib_rem_1440\b
 src/wldap32.cpp                      ^test_h14_sib_rem_1440\b
 tests/test_h14_sib_rem_1440.c        ^test_h14_sib_rem_1440\b
+# test_h14_sib_p0_1440: Hunt-14 Push-114 Sibling P0/P1/P2 slice
+src/advapi32_ext.cpp                 ^test_h14_sib_p0_1440\b
+src/dshow_render.cpp                 ^test_h14_sib_p0_1440\b
+src/listview.cpp                     ^test_h14_sib_p0_1440\b
+src/richedit.cpp                     ^test_h14_sib_p0_1440\b
+src/trackbar.cpp                     ^test_h14_sib_p0_1440\b
+src/msgbox.cpp                       ^test_h14_sib_p0_1440\b
+src/win32u_ext.cpp                   ^test_h14_sib_p0_1440\b
+src/uxtheme_ext.cpp                  ^test_h14_sib_p0_1440\b
+src/dnsapi.cpp                       ^test_h14_sib_p0_1440\b
+src/kernel32_p3_ext.cpp              ^test_h14_sib_p0_1440\b
+src/dbghelp.cpp                      ^test_h14_sib_p0_1440\b
+src/user32_mag_desk_ime_ext.cpp      ^test_h14_sib_p0_1440\b
+src/msvcrt.cpp                       ^test_h14_sib_p0_1440\b
+src/msi_package.cpp                  ^test_h14_sib_p0_1440\b
+src/comctl32.cpp                     ^test_h14_sib_p0_1440\b
+tests/test_h14_sib_p0_1440.c         ^test_h14_sib_p0_1440\b

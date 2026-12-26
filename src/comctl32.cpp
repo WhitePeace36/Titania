@@ -2868,6 +2868,7 @@ static WINAPI LRESULT tt_DefSubclassProc(HWND h, UINT msg, WPARAM w, LPARAM l)
 namespace {
 /* a bitmap strip the list copied from the application's bitmap (and its mask), shared by its images */
 struct strip {
+    std::atomic<LONG> refs{ 1 };
     HANDLE bmp = nullptr, mask = nullptr;
     ~strip()
     {
@@ -2877,8 +2878,34 @@ struct strip {
         if (mask) del(mask);
     }
 };
+struct StripPtr {
+    strip *p = nullptr;
+    StripPtr() = default;
+    explicit StripPtr(strip *raw) noexcept : p(raw) {}
+    StripPtr(const StripPtr &o) noexcept : p(o.p) { if (p) p->refs.fetch_add(1, std::memory_order_relaxed); }
+    StripPtr(StripPtr &&o) noexcept : p(o.p) { o.p = nullptr; }
+    ~StripPtr() { reset(); }
+    StripPtr &operator=(const StripPtr &o) noexcept
+    {
+        if (this != &o) { reset(); p = o.p; if (p) p->refs.fetch_add(1, std::memory_order_relaxed); }
+        return *this;
+    }
+    StripPtr &operator=(StripPtr &&o) noexcept
+    {
+        if (this != &o) { reset(); p = o.p; o.p = nullptr; }
+        return *this;
+    }
+    void reset(strip *raw = nullptr)
+    {
+        strip *old = p;
+        p = raw;
+        if (old && old->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete old;
+    }
+    strip *operator->() const noexcept { return p; }
+    explicit operator bool() const noexcept { return p != nullptr; }
+};
 /* an icon, or image `index` of a bitmap strip, drawn through its mask or with a key colour */
-struct image { HANDLE icon = nullptr; std::shared_ptr<strip> s; int index = 0; COLORREF key = 0xFFFFFFFF; int orig_cx = 0, orig_cy = 0; bool has_alpha = false; };
+struct image { HANDLE icon = nullptr; StripPtr s; int index = 0; COLORREF key = 0xFFFFFFFF; int orig_cx = 0, orig_cy = 0; bool has_alpha = false; };
 struct imagelist {
     uint32_t magic; int cx, cy; UINT flags; int grow;
     std::vector<image> images; COLORREF bk; int overlay[16];
@@ -3167,7 +3194,8 @@ static int add_bitmap(imagelist *p, HANDLE bmp, HANDLE mask, COLORREF key)
     bool has_mask_flag = (p->flags & ILC_MASK) != 0;
     if (!has_mask_flag) key = CLR_NONE_;
     else if (key == CLR_DEFAULT_) key = corner_pixel(bmp);
-    auto st = std::make_shared<strip>();
+    StripPtr st(new (std::nothrow) strip());
+    if (!st) return -1;
     if (is_c32) {
         il_buf src_px;
         uint32_t *dst_px = nullptr;
@@ -3340,7 +3368,8 @@ static WINAPI BOOL tt_ImageList_Replace(void *h, int i, HANDLE bmp, HANDLE mask)
 {
     imagelist *p = il(h);
     if (!p || i < 0 || (size_t)i >= p->images.size()) return FALSE;
-    auto st = std::make_shared<strip>();
+    StripPtr st(new (std::nothrow) strip());
+    if (!st) return FALSE;
     st->bmp = copy_bitmap(bmp, p);
     if (!st->bmp) return FALSE;
     if ((p->flags & ILC_MASK) && mask) st->mask = copy_bitmap(mask);
@@ -5124,12 +5153,29 @@ struct com_IImageListVtbl {
     HRESULT (WINAPI *Replace2)(com_IImageList *, int, HANDLE, HANDLE, void *, DWORD);
     HRESULT (WINAPI *ReplaceFromImageList)(com_IImageList *, int, void *, int, void *, DWORD);
 };
+struct iml_cb_box {
+    LONG refs = 1;
+    com_IUnknown_il *ptr;
+    explicit iml_cb_box(com_IUnknown_il *p) : ptr(p) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void unpin()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            com_IUnknown_il *p = ptr;
+            delete this;
+            if (p && tt_probe_com_iface(p, 3, true)) {
+                tt::AppCall app;
+                p->lpVtbl->Release(p);
+            }
+        }
+    }
+};
 struct com_IImageList {
     const com_IImageListVtbl *lpVtbl;
     uint32_t magic;
     LONG ref;
     imagelist *state;
-    com_IUnknown_il *callback;
+    iml_cb_box *callback;
 };
 
 extern const com_IImageListVtbl iml_vtbl;
@@ -5227,13 +5273,12 @@ ULONG WINAPI iml_Release(com_IImageList *self)
 {
     LONG r = __atomic_sub_fetch(&self->ref, 1, __ATOMIC_ACQ_REL);
     if (r == 0) {
+        iml_cb_box *cb = nullptr;
         {
             tt::ScopedLock l(g_iml_mu);
             iml_live_set().erase(self);
-        }
-        if (self->callback && tt_probe_com_iface(self->callback, 3, true)) {
-            tt::AppCall app;
-            self->callback->lpVtbl->Release(self->callback);
+            cb = self->callback;
+            self->callback = nullptr;
         }
         imagelist *p = __atomic_exchange_n(&self->state, (imagelist *)nullptr, __ATOMIC_ACQ_REL);
         if (p) {
@@ -5245,6 +5290,7 @@ ULONG WINAPI iml_Release(com_IImageList *self)
         self->lpVtbl = nullptr;
         tt::kill_magic(self->magic);
         delete self;
+        if (cb) cb->unpin();
     }
     return (ULONG)r;
 }
@@ -5441,17 +5487,32 @@ HRESULT WINAPI iml_SetOriginalSize(com_IImageList *s, int image, int cx, int cy)
 HRESULT WINAPI iml_SetCallback(com_IImageList *s, void *cb_ptr)
 {
     com_IUnknown_il *cb = (com_IUnknown_il *)cb_ptr;
+    if (cb && !tt_probe_com_iface(cb, 3, true))
+        return E_INVALIDARG;
+    if (!iml_retain_handle(s))
+        return E_INVALIDARG;
+    tt::UnwindUndo self_undo(s, [](void *x) { iml_Release(static_cast<com_IImageList *>(x)); });
+    iml_cb_box *nbox = nullptr;
     if (cb) {
-        if (!tt_probe_com_iface(cb, 3, true))
-            return E_INVALIDARG;
+        nbox = new (std::nothrow) iml_cb_box(cb);
+        if (!nbox) {
+            self_undo.end();
+            iml_Release(s);
+            return E_OUTOFMEMORY;
+        }
+        tt::UnwindUndo box_undo(nbox, [](void *x) { delete static_cast<iml_cb_box *>(x); });
         { tt::AppCall app; cb->lpVtbl->AddRef(cb); }
+        box_undo.end();
     }
-    com_IUnknown_il *old = s->callback;
-    s->callback = cb;
-    if (old && tt_probe_com_iface(old, 3, true)) {
-        tt::AppCall app;
-        old->lpVtbl->Release(old);
+    iml_cb_box *old = nullptr;
+    {
+        tt::ScopedLock l(g_iml_mu);
+        old = s->callback;
+        s->callback = nbox;
     }
+    if (old) old->unpin();
+    self_undo.end();
+    iml_Release(s);
     return S_OK;
 }
 HRESULT WINAPI iml_GetCallback(com_IImageList *s, const GUID *riid, void **ppv)
@@ -5459,9 +5520,34 @@ HRESULT WINAPI iml_GetCallback(com_IImageList *s, const GUID *riid, void **ppv)
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    if (!s->callback || !tt_probe_com_iface(s->callback, 3, true)) return E_NOINTERFACE;
-    tt::AppCall app;
-    return s->callback->lpVtbl->QueryInterface(s->callback, riid, ppv);
+    GUID giid = {};
+    memcpy(&giid, riid, sizeof giid);
+    if (!iml_retain_handle(s)) return E_INVALIDARG;
+    tt::UnwindUndo self_undo(s, [](void *x) { iml_Release(static_cast<com_IImageList *>(x)); });
+    iml_cb_box *cur = nullptr;
+    {
+        tt::ScopedLock l(g_iml_mu);
+        cur = s->callback;
+        if (cur) cur->pin();
+    }
+    if (!cur) {
+        self_undo.end();
+        iml_Release(s);
+        return E_NOINTERFACE;
+    }
+    HRESULT hr = E_NOINTERFACE;
+    {
+        tt::UnwindUndo cur_undo(cur, [](void *x) { static_cast<iml_cb_box *>(x)->unpin(); });
+        if (tt_probe_com_iface(cur->ptr, 3, true)) {
+            tt::AppCall app;
+            hr = cur->ptr->lpVtbl->QueryInterface(cur->ptr, &giid, ppv);
+        }
+        cur_undo.end();
+    }
+    cur->unpin();
+    self_undo.end();
+    iml_Release(s);
+    return hr;
 }
 HRESULT WINAPI iml_ForceImagePresent(com_IImageList *s, int image, DWORD flags)
 {

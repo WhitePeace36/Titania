@@ -352,7 +352,8 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0113: {   /* WM_TIMER */
         if (wp != PAGE_TIMER || !t->paging) return 0;
         UI("user32", GetCursorPos, BOOL (WINAPI *)(POINT *));
-        POINT pt; if (GetCursorPos_(&pt) && screen_to_client(h, &pt)) auto_page(t, pt);
+        tt::GuestScratch<POINT> pt;
+        if (pt && GetCursorPos_(pt.ptr) && screen_to_client(h, pt.ptr)) auto_page(t, *pt.ptr);
         return 0;
     }
     case 0x0400 + 0: return t->pos;     /* TBM_GETPOS */

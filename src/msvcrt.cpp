@@ -382,7 +382,7 @@ static CDECL void tt__invalid_parameter(const WCHAR *expr, const WCHAR *func, co
     const bool o = tt_crt_in_o();   /* an "_o_" call has handlers of its own; set to NULL, it ends the program (sweep406 *.o_set_to_NULL.*) */
     void *h = o ? tt_crt_o.handler : tt_crt_tl_ip_handler();
     if (!h) h = __atomic_load_n(o ? &tt_crt_o_handler : &crt_ip_handler, __ATOMIC_ACQUIRE);
-    if (h) { tt_crt_o_pause pause; tt::AppCall app; ((ip_handler_t)h)(expr, func, file, line, r); }
+    if (h && tt_code_callable(h)) { tt_crt_o_pause pause; tt::AppCall app; ((ip_handler_t)h)(expr, func, file, line, r); }
     else if (o) tt__invoke_watson(expr, func, file, line, r);
     else TT_TRACE("CRT invalid parameter\n");
 }

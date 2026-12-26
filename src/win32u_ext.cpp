@@ -3149,21 +3149,27 @@ static WINAPI HANDLE tt_NtUserGetProp(HWND hwnd, const WCHAR *str)
 
 static WINAPI ULONG_PTR tt_NtUserGetThreadState(DWORD cls)
 {
-    W32_GUITHREADINFO gti{};
-    gti.cbSize = sizeof(gti);
-    W32_FN(BOOL, "user32", GetGUIThreadInfo, DWORD, W32_GUITHREADINFO *);
     W32_FN2(DWORD, "kernel32", GetCurrentThreadId, void);
     DWORD tid = p_GetCurrentThreadId ? p_GetCurrentThreadId() : 0;
-    switch (cls) {
-    case 0: /* UserThreadStateFocusWindow */
-        if (fn && fn(tid, &gti)) return (ULONG_PTR)gti.hwndFocus;
-        { W32_FN2(HWND, "user32", GetFocus, void); return p_GetFocus ? (ULONG_PTR)p_GetFocus() : 0; }
-    case 1: /* UserThreadStateActiveWindow */
-        if (fn && fn(tid, &gti)) return (ULONG_PTR)gti.hwndActive;
-        { W32_FN2(HWND, "user32", GetActiveWindow, void); return p_GetActiveWindow ? (ULONG_PTR)p_GetActiveWindow() : 0; }
-    case 2: /* UserThreadStateCaptureWindow */
-        if (fn && fn(tid, &gti)) return (ULONG_PTR)gti.hwndCapture;
+    if (cls <= 2u) {
+        DWORD saved = tt_get_last_error();
+        W32_FN(BOOL, "user32", GetGUIThreadInfo, DWORD, W32_GUITHREADINFO *);
+        tt::GuestScratch<W32_GUITHREADINFO> gti;
+        if (fn && gti) {
+            gti->cbSize = sizeof(W32_GUITHREADINFO);
+            if (fn(tid, gti.ptr)) {
+                tt_set_last_error(saved);
+                if (cls == 0) return (ULONG_PTR)gti->hwndFocus;
+                if (cls == 1) return (ULONG_PTR)gti->hwndActive;
+                return (ULONG_PTR)gti->hwndCapture;
+            }
+        }
+        tt_set_last_error(saved);
+        if (cls == 0) { W32_FN2(HWND, "user32", GetFocus, void); return p_GetFocus ? (ULONG_PTR)p_GetFocus() : 0; }
+        if (cls == 1) { W32_FN2(HWND, "user32", GetActiveWindow, void); return p_GetActiveWindow ? (ULONG_PTR)p_GetActiveWindow() : 0; }
         { W32_FN2(HWND, "user32", GetCapture, void); return p_GetCapture ? (ULONG_PTR)p_GetCapture() : 0; }
+    }
+    switch (cls) {
     case 3: { /* UserThreadStateDefaultImeWindow */
         W32_FN2(HWND, "imm32", ImmGetDefaultIMEWnd, HWND);
         return p_ImmGetDefaultIMEWnd ? (ULONG_PTR)p_ImmGetDefaultIMEWnd(nullptr) : 0;

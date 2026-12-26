@@ -188,10 +188,16 @@ void layout(HWND dlg, box *m)
     UI("user32", GetMonitorInfoW, BOOL (WINAPI *)(HANDLE, void *));
     UI("user32", GetActiveWindow, HWND (WINAPI *)(void));
     UI("gdi32", SelectObject, HANDLE (WINAPI *)(HDC, HANDLE));
-    struct { DWORD cb; RECT mon, work; DWORD flags; } mi = { sizeof mi, {}, {}, 0 };
-    GetMonitorInfoW_(MonitorFromWindow_(m->p->hwndOwner ? m->p->hwndOwner : GetActiveWindow_(), 1 /* MONITOR_DEFAULTTOPRIMARY */), &mi);
-    if (mi.work.right <= mi.work.left) mi.work = { 0, 0, metric(0), metric(1) };
-    int workw = mi.work.right - mi.work.left, workh = mi.work.bottom - mi.work.top;
+    struct MonInfo { DWORD cb; RECT mon, work; DWORD flags; };
+    tt::GuestScratch<MonInfo> mi;
+    RECT work = {};
+    if (mi) {
+        mi->cb = sizeof(MonInfo);
+        if (GetMonitorInfoW_(MonitorFromWindow_(m->p->hwndOwner ? m->p->hwndOwner : GetActiveWindow_(), 1 /* MONITOR_DEFAULTTOPRIMARY */), mi.ptr))
+            work = mi->work;
+    }
+    if (work.right <= work.left) work = { 0, 0, metric(0), metric(1) };
+    int workw = work.right - work.left, workh = work.bottom - work.top;
 
     HANDLE font = (HANDLE)send(dlg, 0x31 /* WM_GETFONT */, 0, 0);
     HDC dc = GetDC_(dlg);
@@ -225,7 +231,7 @@ void layout(HWND dlg, box *m)
     tt_window *w = tt_window_get(dlg);
     AdjustWindowRectEx_(&wr, w ? w->style : 0, FALSE, w ? w->exstyle : 0);
     int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
-    SetWindowPos_(dlg, nullptr, mi.work.left + (workw - ww) / 2, mi.work.top + (workh - wh) / 2, ww, wh, 0x14);
+    SetWindowPos_(dlg, nullptr, work.left + (workw - ww) / 2, work.top + (workh - wh) / 2, ww, wh, 0x14);
 }
 
 /* MB_TASKMODAL: the windows come back before the box goes, as on Windows, so activation can return to them
