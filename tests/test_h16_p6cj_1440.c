@@ -442,6 +442,7 @@ typedef JsErrorCode (WINAPI *pfn_JsDisposeRuntime)(JsRuntimeHandle);
 typedef JsErrorCode (WINAPI *pfn_JsCreateContext)(JsRuntimeHandle, JsContextRef *);
 typedef JsErrorCode (WINAPI *pfn_JsSetCurrentContext)(JsContextRef);
 typedef JsErrorCode (WINAPI *pfn_JsSetRuntimeMemoryAllocationCallback)(JsRuntimeHandle, void *, JsMemoryAllocationCallback);
+typedef JsErrorCode (WINAPI *pfn_JsGetRuntimeMemoryUsage)(JsRuntimeHandle, size_t *);
 typedef JsErrorCode (WINAPI *pfn_JsCreateObject)(JsValueRef *);
 typedef JsErrorCode (WINAPI *pfn_JsCreateArray)(uint32_t, JsValueRef *);
 typedef JsErrorCode (WINAPI *pfn_JsCreateArrayBuffer)(uint32_t, JsValueRef *);
@@ -468,6 +469,7 @@ static struct {
     pfn_JsCreateContext CreateContext;
     pfn_JsSetCurrentContext SetCurrentContext;
     pfn_JsSetRuntimeMemoryAllocationCallback SetMemCb;
+    pfn_JsGetRuntimeMemoryUsage GetMemUsage;
     pfn_JsCreateObject CreateObject;
     pfn_JsCreateArray CreateArray;
     pfn_JsCreateArrayBuffer CreateArrayBuffer;
@@ -496,8 +498,11 @@ typedef struct {
     /* mode 1: re-entrant SetCurrentContext(NULL) + DisposeRuntime */
     /* mode 2: protect out_page RO */
     /* mode 3: mutate obj props (delete target + insert 64 props) */
-    /* mode 4: RaiseException(TEST_SEH_CODE) */
+    /* mode 4: RaiseException(TEST_SEH_CODE) on nth JsMemoryAllocate (1-based; 0 => 1st) */
+    /* mode 5: __builtin_longjmp out of JsMemoryAllocate */
     int fired;
+    int target_nth;
+    int seen_allocs;
     JsErrorCode dispose_rc;
     void *out_page;
     JsValueRef mut_obj;
@@ -505,11 +510,16 @@ typedef struct {
     JsValueRef mut_val;
 } JsMemState;
 
+static void *g_blj_buf[5];
+
 static int WINAPI js_mem_cb(void *state, uint32_t ev, size_t sz)
 {
     (void)sz;
     JsMemState *ms = (JsMemState *)state;
-    if (!ms || ev != 0 /* JsMemoryAllocate */ || ms->fired) return 1;
+    if (!ms || ev != 0 /* JsMemoryAllocate */) return 1;
+    ms->seen_allocs++;
+    if (ms->target_nth > 0 && ms->seen_allocs < ms->target_nth) return 1;
+    if (ms->fired) return 1;
     ms->fired = 1;
     if (ms->mode == 1) {
         g_js.SetCurrentContext(NULL);
@@ -529,6 +539,8 @@ static int WINAPI js_mem_cb(void *state, uint32_t ev, size_t sz)
         }
     } else if (ms->mode == 4) {
         RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    } else if (ms->mode == 5) {
+        __builtin_longjmp(g_blj_buf, 1);
     }
     return 1;
 }
@@ -536,7 +548,7 @@ static int WINAPI js_mem_cb(void *state, uint32_t ev, size_t sz)
 typedef struct {
     JsRuntimeHandle rt;
     JsContextRef ctx;
-    int mode; /* 1=dispose, 2=raise SEH */
+    int mode; /* 1=dispose, 2=raise SEH, 3=__builtin_longjmp */
     int calls;
     JsErrorCode dispose_rc;
 } JsNativeState;
@@ -553,8 +565,28 @@ static JsValueRef WINAPI js_native_cb(JsValueRef callee, unsigned char isConstru
         g_js.SetCurrentContext(ns->ctx);
     } else if (ns->mode == 2) {
         RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    } else if (ns->mode == 3) {
+        __builtin_longjmp(g_blj_buf, 1);
     }
     return NULL;
+}
+
+static __attribute__((noinline)) int run_blj_create_obj(JsValueRef *out)
+{
+    if (__builtin_setjmp(g_blj_buf) == 0) {
+        g_js.CreateObject(out);
+        return 0;
+    }
+    return 1;
+}
+
+static __attribute__((noinline)) int run_blj_call_fn(JsValueRef fn, JsValueRef *argv, JsValueRef *out)
+{
+    if (__builtin_setjmp(g_blj_buf) == 0) {
+        g_js.CallFunction(fn, argv, 1, out);
+        return 0;
+    }
+    return 1;
 }
 
 static JsNativeState *g_ser_state = NULL;
@@ -594,6 +626,7 @@ static void test_chakra_jsrt(void)
     LOAD_JS(CreateContext, JsCreateContext);
     LOAD_JS(SetCurrentContext, JsSetCurrentContext);
     LOAD_JS(SetMemCb, JsSetRuntimeMemoryAllocationCallback);
+    LOAD_JS(GetMemUsage, JsGetRuntimeMemoryUsage);
     LOAD_JS(CreateObject, JsCreateObject);
     LOAD_JS(CreateArray, JsCreateArray);
     LOAD_JS(CreateArrayBuffer, JsCreateArrayBuffer);
@@ -868,26 +901,53 @@ static void test_chakra_jsrt(void)
         }
         g_ser_state = NULL;
 
-        /* 5d. SEH unwind out of JsCreateArrayBuffer mem_cb (2nd alloc inside js_alloc_value after tt_heap_alloc) */
+        /* 5d. SEH unwind on 2nd JsMemoryAllocate (inside js_alloc_value AFTER tt_heap_alloc) rolls back buf & mem_usage */
+        size_t mem_before = 0, mem_after = 0;
+        CHECK(g_js.GetMemUsage(rt, &mem_before) == JS_NO_ERROR, "5d GetMemUsage before");
         JsMemState ms;
         memset(&ms, 0, sizeof ms);
-        ms.rt = rt; ms.ctx = ctx; ms.mode = 4;
+        ms.rt = rt; ms.ctx = ctx; ms.mode = 4; ms.target_nth = 2;
         CHECK(g_js.SetMemCb(rt, &ms, js_mem_cb) == JS_NO_ERROR, "5d SetMemCb");
         sctx.caught = 0;
         if (setjmp(sctx.jb) == 0) {
             InterlockedExchange(&sctx.armed, 1);
             g_js.CreateArrayBuffer(65536, &res);
             InterlockedExchange(&sctx.armed, 0);
-            CHECK(0, "5d expected SEH from CreateArrayBuffer");
+            CHECK(0, "5d expected SEH from CreateArrayBuffer 2nd alloc");
         } else {
-            CHECK(sctx.caught == TEST_SEH_CODE, "5d caught=0x%08lx", (unsigned long)sctx.caught);
+            CHECK(sctx.caught == TEST_SEH_CODE && ms.seen_allocs == 2,
+                  "5d caught=0x%08lx seen_allocs=%d", (unsigned long)sctx.caught, ms.seen_allocs);
         }
         g_js.SetMemCb(rt, NULL, NULL);
+        CHECK(g_js.GetMemUsage(rt, &mem_after) == JS_NO_ERROR && mem_after == mem_before,
+              "5d mem_usage rolled back: before=%zu after=%zu", mem_before, mem_after);
+
+        /* 5e. Deep JS recursion (20 levels -> 40+ nested unwind frames, >32 tt_unwind_locks cap) + SEH unwind out of native_fn */
+        sctx.caught = 0;
+        if (setjmp(sctx.jb) == 0) {
+            InterlockedExchange(&sctx.armed, 1);
+            g_js.RunScript(L"function r(n){ if(n<=0) return boom(); return r(n-1); } r(20);", 0, L"deep.js", &res);
+            InterlockedExchange(&sctx.armed, 0);
+            CHECK(0, "5e expected SEH from deep JS recursion");
+        } else {
+            CHECK(sctx.caught == TEST_SEH_CODE, "5e deep recursion caught=0x%08lx", (unsigned long)sctx.caught);
+        }
+
+        /* 5f. Non-RtlUnwind __builtin_longjmp out of mem_cb and native_fn still drains JsRtPin on JsDisposeRuntime */
+        memset(&ms, 0, sizeof ms);
+        ms.rt = rt; ms.ctx = ctx; ms.mode = 5;
+        CHECK(g_js.SetMemCb(rt, &ms, js_mem_cb) == JS_NO_ERROR, "5f SetMemCb");
+        CHECK(run_blj_create_obj(&res) == 1 && ms.fired == 1, "5f __builtin_longjmp out of mem_cb");
+        g_js.SetMemCb(rt, NULL, NULL);
+
+        ns.mode = 3;
+        JsValueRef blj_argv[1] = { glob };
+        CHECK(run_blj_call_fn(fn, blj_argv, &res) == 1, "5f __builtin_longjmp out of native_fn");
 
         TlsSetValue(g_seh_tls, NULL);
         CHECK(g_js.SetCurrentContext(NULL) == JS_NO_ERROR, "5 clear ctx");
         CHECK(g_js.DisposeRuntime(rt) == JS_NO_ERROR,
-              "5 DisposeRuntime must succeed after all SEH unwinds (pin count restored)");
+              "5 DisposeRuntime must succeed after SEH + deep recursion + __builtin_longjmp unwinds");
     }
 }
 
