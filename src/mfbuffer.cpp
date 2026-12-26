@@ -1265,12 +1265,17 @@ public:
     {
         if (tt_probe_com_slots(s, { 14 })) { tt::AppCall app; ((IDirect3DSurface9_ *)s)->UnlockRect(); }
     }
-    bool bits_accessible(const void *p, INT pitch, bool write) const
+    bool bits_bounds_ok(const void *p, INT pitch) const
     {
         if (!p || pitch <= 0 || (UINT)pitch < width_) return false;
         uint64_t need = buffer_bytes64((UINT)pitch);
-        if (!need || need > (uint64_t)SIZE_MAX) return false;
-        return write ? tt_mem_writable(const_cast<void *>(p), (size_t)need) : tt_mem_readable(p, (size_t)need);
+        return need > 0 && need <= (uint64_t)SIZE_MAX;
+    }
+    bool bits_accessible(const void *p, INT pitch, bool write) const
+    {
+        if (!bits_bounds_ok(p, pitch)) return false;
+        size_t need = (size_t)buffer_bytes64((UINT)pitch);
+        return write ? tt_mem_writable(const_cast<void *>(p), need) : tt_mem_readable(p, need);
     }
     HRESULT lock2d(DWORD flags, BYTE **scan0, LONG *pitch, BYTE **start, DWORD *len)
     {
@@ -1418,7 +1423,7 @@ public:
                 { tt::AppCall app; hr = surface_->LockRect(&r, nullptr, 0); }
                 if (hr >= 0) {
                     refs.hold(surface_, unlock_rect);
-                    if (!bits_accessible(r.pBits, r.Pitch, false)) hr = E_FAIL;
+                    if (!bits_bounds_ok(r.pBits, r.Pitch)) hr = E_FAIL;
                     else copy_to_linear(buf, (const BYTE *)r.pBits, (UINT)r.Pitch);
                     refs.undo(surface_);
                 }
@@ -1473,7 +1478,7 @@ public:
         { tt::AppCall app; hr = surface_->LockRect(&r, nullptr, 0); }
         if (hr >= 0) {
             refs.hold(surface_, unlock_rect);
-            if (bits_accessible(r.pBits, r.Pitch, true)) copy_from_linear((BYTE *)r.pBits, (UINT)r.Pitch, buf);
+            if (bits_bounds_ok(r.pBits, r.Pitch)) copy_from_linear((BYTE *)r.pBits, (UINT)r.Pitch, buf);
             else hr = E_FAIL;
             refs.undo(surface_);
         }

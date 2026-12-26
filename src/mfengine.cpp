@@ -2334,9 +2334,9 @@ public:
         MFVideoNormalizedRect_ src_c;
         RECT dst_c;
         MFARGB_ border_c;
-        if (src) { if (!tt_peek_copy(&src_c, src, sizeof src_c)) return E_POINTER; src = &src_c; }
-        if (dst) { if (!tt_peek_copy(&dst_c, dst, sizeof dst_c)) return E_POINTER; dst = &dst_c; }
-        if (border) { if (!tt_peek_copy(&border_c, border, sizeof border_c)) return E_POINTER; border = &border_c; }
+        if (src) { src_c = *src; src = &src_c; }
+        if (dst) { dst_c = *dst; dst = &dst_c; }
+        if (border) { border_c = *border; border = &border_c; }
         tt::CallRefs refs;
         void *tex = nullptr;
         HRESULT qhr;

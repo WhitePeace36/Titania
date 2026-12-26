@@ -7685,8 +7685,9 @@ public:
 
 static WINAPI HRESULT tt_MFCreateSequencerSource(tt::IUnknown *pReserved, IMFSequencerSource_ **ppSequencerSource)
 {
-    if (!tt_probe_out_ptr((void **)ppSequencerSource)) return E_POINTER;
+    if (!ppSequencerSource) return E_POINTER;
     if (!tt_mf_started()) return MF_E_SHUTDOWN;
+    if (!tt_probe_out_ptr((void **)ppSequencerSource)) return E_POINTER;
     if (pReserved) return E_INVALIDARG;
     SequencerSource *s = new (std::nothrow) SequencerSource;
     if (!s) return E_OUTOFMEMORY;

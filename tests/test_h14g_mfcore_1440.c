@@ -651,6 +651,12 @@ static void grab_proc_seh_fn(void *p) {
     ((HRESULT (WINAPI *)(void *, void *))VT(c->ss)[10])(c->ss, c->smp); /* ProcessSample */
 }
 
+struct d3d9_lock_ctx { void *buf; BYTE *lp; HRESULT hr; };
+static void d3d9_lock_seh_fn(void *p) {
+    struct d3d9_lock_ctx *c = (struct d3d9_lock_ctx *)p;
+    c->hr = ((HRESULT (WINAPI *)(void *, BYTE **, DWORD *, DWORD *))VT(c->buf)[3])(c->buf, &c->lp, NULL, NULL);
+}
+
 static void test_h14g14_buffers_and_grabber(void)
 {
     g_step = "H14G-14 Buffer2D/D3D9/Grabber";
@@ -684,7 +690,7 @@ static void test_h14g14_buffers_and_grabber(void)
         com_release(b);
     }
 
-    /* D3D9SurfaceBuffer Lock with NOACCESS r.pBits must fail cleanly (no host crash under lock_) */
+    /* D3D9SurfaceBuffer Lock with NOACCESS r.pBits raises Win11 AV off lock_ without wedging */
     for (int i = 0; i < 16; i++) g_s9_vt[i] = (void *)m_noop;
     g_s9_vt[0] = (void *)m_s9_qi; g_s9_vt[1] = (void *)m_s9_addref; g_s9_vt[2] = (void *)m_s9_release;
     g_s9_vt[12] = (void *)m_s9_desc; g_s9_vt[13] = (void *)m_s9_lock; g_s9_vt[14] = (void *)m_s9_unlock;
@@ -693,10 +699,23 @@ static void test_h14g14_buffers_and_grabber(void)
     hr = pMFCreateDXSurfaceBuffer(&G_IDirect3DSurface9, &s9, FALSE, &d9b);
     CHECK(hr == S_OK && d9b, "MFCreateDXSurfaceBuffer hr=0x%lx", (unsigned long)hr);
     if (d9b) {
+        struct d3d9_lock_ctx lctx = { d9b, NULL, S_OK };
+        struct seh_node sn = { 0, 0 };
+        int caught = mf14_seh_call(d3d9_lock_seh_fn, &lctx, &sn);
+        CHECK(caught && sn.code == STATUS_ACCESS_VIOLATION && s9.unlocked == 1,
+              "H14G-14 D3D9SurfaceBuffer Lock(NOACCESS pBits) caught=%d code=0x%lx unlocked=%d",
+              caught, (unsigned long)sn.code, s9.unlocked);
+        BYTE s9_buf[64];
+        memset(s9_buf, 0x5A, sizeof s9_buf);
+        s9.bits = s9_buf;
         BYTE *lp = NULL;
         hr = ((HRESULT (WINAPI *)(void *, BYTE **, DWORD *, DWORD *))VT(d9b)[3])(d9b, &lp, NULL, NULL);
-        CHECK(FAILED(hr) && s9.unlocked == 1, "H14G-14 D3D9SurfaceBuffer Lock(NOACCESS pBits) hr=0x%lx unlocked=%d",
-              (unsigned long)hr, s9.unlocked);
+        CHECK(hr == S_OK && lp && lp[0] == 0x5A,
+              "H14G-14 D3D9SurfaceBuffer Lock after AV wedged! hr=0x%lx", (unsigned long)hr);
+        if (hr == S_OK) {
+            hr = ((HRESULT (WINAPI *)(void *))VT(d9b)[4])(d9b);
+            CHECK(hr == S_OK, "H14G-14 D3D9SurfaceBuffer Unlock after AV hr=0x%lx", (unsigned long)hr);
+        }
         com_release(d9b);
     }
 
@@ -781,6 +800,13 @@ static void canplay_seh_fn(void *p) {
     ((HRESULT (WINAPI *)(void *, BSTR, DWORD *))VT(c->eng)[13])(c->eng, c->mime, &c->ans);
 }
 
+struct tvf_ctx { void *eng; void *surf; const void *src; };
+static void tvf_seh_fn(void *p) {
+    struct tvf_ctx *c = (struct tvf_ctx *)p;
+    ((HRESULT (WINAPI *)(void *, void *, const void *, const void *, const void *))VT(c->eng)[43])(
+        c->eng, c->surf, c->src, NULL, NULL);
+}
+
 static void test_h14g30_mfengine(void)
 {
     g_step = "H14G-30 mfengine";
@@ -814,9 +840,12 @@ static void test_h14g30_mfengine(void)
               "H14G-30 CanPlayType #2 locked out! hr=0x%lx calls=%d ans=%lu", (unsigned long)hr, ext.calls, (unsigned long)ans);
         pSysFreeString(mime);
 
-        /* TransferVideoFrame with NOACCESS src/dst/border must return E_POINTER instead of faulting */
-        hr = ((HRESULT (WINAPI *)(void *, void *, const void *, const void *, const void *))VT(eng)[43])(eng, &notify, g_noaccess, NULL, NULL);
-        CHECK(hr == E_POINTER, "H14G-30 TransferVideoFrame(NOACCESS src) hr=0x%lx", (unsigned long)hr);
+        /* TransferVideoFrame with NOACCESS src raises Win11 AV off lock_ (d96171a16 parity) */
+        struct tvf_ctx tctx = { eng, &notify, g_noaccess };
+        sn.code = 0; sn.caught = 0;
+        caught = mf14_seh_call(tvf_seh_fn, &tctx, &sn);
+        CHECK(caught && sn.code == STATUS_ACCESS_VIOLATION,
+              "H14G-30 TransferVideoFrame(NOACCESS src) caught=%d code=0x%lx", caught, (unsigned long)sn.code);
 
         /* Review #3: SetSourceFromByteStream(valid_bs, NOACCESS url) must return E_POINTER and NOT leak bs ref */
         M_EngNotify fake_bs = { g_en_vt, 1 };
@@ -1037,6 +1066,8 @@ static void test_h14g31_mfplay_mfsinks_mfsession(void)
     CHECK(hr == E_POINTER, "H14G-32 MFCreateVideoRenderer(NOACCESS out) hr=0x%lx", (unsigned long)hr);
 
     void *seq = NULL;
+    hr = pMFCreateSequencerSource(NULL, (void **)g_noaccess);
+    CHECK(hr == E_POINTER, "H14G-31 MFCreateSequencerSource(NOACCESS out) hr=0x%lx", (unsigned long)hr);
     hr = pMFCreateSequencerSource(NULL, &seq);
     if (hr == S_OK && seq) {
         void *ms = NULL;

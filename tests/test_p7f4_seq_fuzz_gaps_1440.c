@@ -284,6 +284,8 @@ typedef struct {
 } IDMLDeviceCVtbl;
 struct IDMLDeviceC { const IDMLDeviceCVtbl *v; };
 
+typedef HRESULT (WINAPI *pfn_D3D11CreateDevice)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT,
+    const D3D_FEATURE_LEVEL *, UINT, UINT, ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
 typedef HRESULT (WINAPI *pfn_D3D12CreateDevice)(IUnknown *, D3D_FEATURE_LEVEL, const GUID *, void **);
 typedef HRESULT (WINAPI *pfn_DMLCreateDevice)(void *, uint32_t, const GUID *, void **);
 
@@ -649,6 +651,7 @@ typedef struct {
     pfn_D3DCreateBlob          D3DCreateBlob;
     pfn_CreateDXGIFactory1     CreateDXGIFactory1;
     pfn_CreateDXGIFactory2     CreateDXGIFactory2;
+    pfn_D3D11CreateDevice      D3D11CreateDevice;
     pfn_DirectDrawCreateEx     DirectDrawCreateEx;
     pfn_DCompositionCreateDevice DCompositionCreateDevice;
     pfn_D3DKMT                 D3DKMTEnumAdapters2;
@@ -736,6 +739,9 @@ static void init_dyn_apis(void)
     if ((h = LoadLibraryA("dxgi.dll")) != NULL) {
         g_api.CreateDXGIFactory1 = (pfn_CreateDXGIFactory1)(void *)GetProcAddress(h, "CreateDXGIFactory1");
         g_api.CreateDXGIFactory2 = (pfn_CreateDXGIFactory2)(void *)GetProcAddress(h, "CreateDXGIFactory2");
+    }
+    if ((h = LoadLibraryA("d3d11.dll")) != NULL) {
+        g_api.D3D11CreateDevice = (pfn_D3D11CreateDevice)(void *)GetProcAddress(h, "D3D11CreateDevice");
     }
     if ((h = LoadLibraryA("ddraw.dll")) != NULL) {
         g_api.DirectDrawCreateEx = (pfn_DirectDrawCreateEx)(void *)GetProcAddress(h, "DirectDrawCreateEx");
@@ -1018,9 +1024,11 @@ static void run_pool_gfx_seed(uint64_t seed, int fixed_steps)
                 };
                 HRESULT hr = E_FAIL;
                 D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
-                for (int d = 0; d < 3 && !d3d_dev; d++) {
-                    hr = D3D11CreateDevice(NULL, drv_order[d], NULL, 0, NULL, 0,
-                                           D3D11_SDK_VERSION, &d3d_dev, &fl, &d3d_ctx);
+                if (g_api.D3D11CreateDevice) {
+                    for (int d = 0; d < 3 && !d3d_dev; d++) {
+                        hr = g_api.D3D11CreateDevice(NULL, drv_order[d], NULL, 0, NULL, 0,
+                                                     D3D11_SDK_VERSION, &d3d_dev, &fl, &d3d_ctx);
+                    }
                 }
                 diff_emit("gfx", seed, step, "d3d11_dev", (uint32_t)hr, 0, d3d_dev ? "live" : "nodev");
             } else {
