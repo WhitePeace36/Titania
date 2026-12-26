@@ -2588,17 +2588,17 @@ static WINAPI ULONG tt_CloseTrace(ULONG64 h)
 static WINAPI ULONG tt_QueryTraceProcessingHandle(ULONG64 h, ULONG cls, void *in, ULONG in_len, void *out, ULONG out_len, ULONG *ret)
 {
     (void)in; (void)in_len;
-    if (ret) *ret = 0;
+    if (ret && !tt_poke(ret, (ULONG)0)) return ERROR_NOACCESS;
     {
         tt::ScopedLock lock(etw_lock);
         if (!find_consumer_by_handle_locked(h)) return ERROR_INVALID_HANDLE;
     }
     if (cls == 1 /* EtwQueryPartitionInformation */) {
-        if (ret) *ret = sizeof(etw_trace_partition_info);
+        if (ret && !tt_poke(ret, (ULONG)sizeof(etw_trace_partition_info))) return ERROR_NOACCESS;
         if (!out || out_len < sizeof(etw_trace_partition_info)) return ERROR_INSUFFICIENT_BUFFER;
         etw_trace_partition_info pi = {};
         pi.PartitionType = 1;
-        memcpy(out, &pi, sizeof pi);
+        if (!tt_poke_copy(out, &pi, sizeof pi)) return ERROR_NOACCESS;
         return ERROR_SUCCESS;
     }
     return ERROR_NOT_SUPPORTED;
@@ -3235,9 +3235,11 @@ static WINAPI ULONG tt_WmiQueryGuidInformation(HANDLE h, wmi_guid_info_ *info)
 {
     if (!info) return ERROR_INVALID_PARAMETER;
     if (!wmi_block_valid(h)) return ERROR_INVALID_HANDLE;
-    info->size = sizeof *info;
-    info->expensive = FALSE;
-    info->event_only = FALSE;
+    wmi_guid_info_ gi = {};
+    gi.size = sizeof gi;
+    gi.expensive = FALSE;
+    gi.event_only = FALSE;
+    if (!tt_poke_copy(info, &gi, sizeof gi)) return ERROR_NOACCESS;
     return ERROR_SUCCESS;
 }
 static WINAPI ULONG tt_WmiNotificationRegistrationA(GUID *guid, BOOLEAN enable, void *info, ULONG_PTR ctx, ULONG flags)
@@ -3310,24 +3312,30 @@ static WINAPI ULONG tt_WmiDevInstToInstanceNameA(char *out, ULONG out_len, char 
     char tmp[32]; int n = snprintf(tmp, sizeof tmp, "_%lu", (unsigned long)idx);
     size_t need = dl + (size_t)n + 1;
     if (!out || out_len < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (ULONG)need; }
-    memcpy(out, devinst, dl); memcpy(out + dl, tmp, (size_t)n + 1);
+    std::string snap(dl, '\0');
+    if (dl && !tt_peek_copy(snap.data(), devinst, dl)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    snap.append(tmp, (size_t)n + 1);
+    if (!tt_poke_copy(out, snap.data(), need)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return (ULONG)need;
 }
 static WINAPI ULONG tt_WmiDevInstToInstanceNameW(WCHAR *out, ULONG out_len, WCHAR *devinst, ULONG idx)
 {
-    if (!devinst) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    size_t dl = 0;
+    if (!devinst || !tt_safe_cwcsnlen(devinst, 65536, &dl)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     char tmp[32]; int n = snprintf(tmp, sizeof tmp, "_%lu", (unsigned long)idx);
-    size_t dl = tt_wcslen(devinst), need = dl + (size_t)n + 1;
+    size_t need = dl + (size_t)n + 1;
     if (!out || out_len < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (ULONG)need; }
-    memcpy(out, devinst, dl * sizeof(WCHAR));
-    for (int i = 0; i <= n; i++) out[dl + (size_t)i] = (WCHAR)tmp[i];
+    std::vector<WCHAR> snap(need);
+    if (dl && !tt_peek_copy(snap.data(), devinst, dl * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    for (int i = 0; i <= n; i++) snap[dl + (size_t)i] = (WCHAR)tmp[i];
+    if (!tt_poke_copy(out, snap.data(), need * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return (ULONG)need;
 }
 static WINAPI ULONG tt_WmiEnumerateGuids(GUID *guids, ULONG *count)
 {
     (void)guids;
     if (!count) return ERROR_INVALID_PARAMETER;
-    *count = 0;
+    if (!tt_poke(count, (ULONG)0)) return ERROR_NOACCESS;
     return ERROR_SUCCESS;
 }
 static WINAPI ULONG tt_WmiFileHandleToInstanceNameA(HANDLE h, HANDLE file, ULONG *len, char *out)

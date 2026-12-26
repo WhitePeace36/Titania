@@ -374,7 +374,7 @@ static bool read_host_file_try(const WCHAR *win_path, tt::TryBuf &out)
     free(up);
     if (fd < 0) return false;
     if (st.st_size < 0 || (uint64_t)st.st_size > (64u << 20)) { close(fd); return false; }
-    BYTE chunk[16384];
+    BYTE chunk[2048];
     size_t total = 0;
     bool ok = true;
     for (;;) {

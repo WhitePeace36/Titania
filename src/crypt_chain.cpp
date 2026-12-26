@@ -500,6 +500,7 @@ fetch_result fetch_root_file(const std::string &url0, uint64_t deadline, std::ve
 {
     constexpr size_t MAX = 64 * 1024;
     out.clear();
+    char buf[2048];
     if (__builtin_expect(tt_debug >= 2, 0)) TT_TRACE("fetch_root_file: %s\n", url0.c_str());
     if (!strncasecmp(url0.c_str(), "http://", 7) || !strncasecmp(url0.c_str(), "https://", 8)) {
         std::string url = url0, origin = url_host(url0);
@@ -527,7 +528,7 @@ fetch_result fetch_root_file(const std::string &url0, uint64_t deadline, std::ve
                 continue;
             }
             bool ok = st == 200;
-            char buf[4096]; long got = 0;
+            long got = 0;
             while (ok && (got = tt_http_read(&r, buf, sizeof buf, false)) > 0) { out.insert(out.end(), buf, buf + got); if (out.size() > MAX) ok = false; }
             bool timed_out = got < 0 && tt_http_get_err(&r) == TT_HTTP_TIMEOUT;
             tt_http_stop(&r);
@@ -553,12 +554,12 @@ fetch_result fetch_root_file(const std::string &url0, uint64_t deadline, std::ve
         return FETCH_FAILED;
     }
     { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
-    BYTE buf[4096]; ssize_t got = 0;
+    ssize_t got = 0;
     while (out.size() <= MAX) {
         got = read(fd, buf, sizeof buf);
         if (got < 0 && errno == EINTR) continue;
         if (got <= 0) break;
-        out.insert(out.end(), buf, buf + got);
+        out.insert(out.end(), (const BYTE *)buf, (const BYTE *)buf + got);
     }
     close(fd);
     return got == 0 && out.size() <= MAX ? FETCH_OK : FETCH_FAILED;

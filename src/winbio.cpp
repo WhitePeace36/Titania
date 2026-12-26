@@ -8,6 +8,7 @@
  */
 #include "titania.h"
 #include "util/code_ptr.h"
+#include "util/wipe.h"
 #include "security_internal.h"
 #include <map>
 #include <string>
@@ -223,6 +224,7 @@ struct WbState {
     uintptr_t next_ngc = 0x5B100000u;
     uintptr_t next_monitor = 0x5B200000u;
     ULONG focus_count = 0;
+    ~WbState() { for (auto &kv : creds) tt_wipe(kv.second); }
 };
 
 static WbState &wb_state()
@@ -1078,7 +1080,13 @@ static WINAPI HRESULT tt_WinBioSetCredential(ULONG Type, BYTE *Credential, SIZE_
     WbCredKey key{ current_user_sid_bytes(), Type };
     auto &st = wb_state();
     tt::ScopedLock lk(st.mu);
-    st.creds[key] = std::move(data);
+    auto it = st.creds.find(key);
+    if (it != st.creds.end()) {
+        tt_wipe(it->second);
+        it->second = std::move(data);
+    } else {
+        st.creds.emplace(std::move(key), std::move(data));
+    }
     return S_OK;
 }
 
@@ -1125,13 +1133,18 @@ static WINAPI HRESULT tt_WinBioRemoveCredential(WB_IDENTITY_ Identity, ULONG Typ
     }
     auto &st = wb_state();
     tt::ScopedLock lk(st.mu);
-    return st.creds.erase(WbCredKey{ sid, Type }) ? S_OK : WB_E_CRED_PROV_NO_CREDENTIAL;
+    auto it = st.creds.find(WbCredKey{ sid, Type });
+    if (it == st.creds.end()) return WB_E_CRED_PROV_NO_CREDENTIAL;
+    tt_wipe(it->second);
+    st.creds.erase(it);
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_WinBioRemoveAllCredentials(void)
 {
     auto &st = wb_state();
     tt::ScopedLock lk(st.mu);
+    for (auto &kv : st.creds) tt_wipe(kv.second);
     st.creds.clear();
     return S_OK;
 }
@@ -1141,7 +1154,7 @@ static WINAPI HRESULT tt_WinBioRemoveAllDomainCredentials(void)
     auto &st = wb_state();
     tt::ScopedLock lk(st.mu);
     for (auto it = st.creds.begin(); it != st.creds.end(); ) {
-        if (it->first.type == 2) it = st.creds.erase(it);
+        if (it->first.type == 2) { tt_wipe(it->second); it = st.creds.erase(it); }
         else ++it;
     }
     return S_OK;

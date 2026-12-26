@@ -504,7 +504,7 @@ bool fetch_http_url(const std::string &url, DWORD timeout_ms, size_t max_bytes, 
         return false;
     }
     out.clear();
-    char buf[8192];
+    char buf[2048];
     long got = 0;
     bool ok = true;
     while ((got = tt_http_read(r, buf, sizeof buf, false)) > 0) {
@@ -904,7 +904,7 @@ bool post_http_ocsp(const std::string &url, const std::vector<BYTE> &req_der, DW
         return false;
     }
     out.clear();
-    char buf[4096];
+    char buf[2048];
     long got = 0;
     bool ok = true;
     constexpr size_t MAX_OCSP = 1024 * 1024;

@@ -1213,13 +1213,14 @@ static WINAPI LONG tt_SoftpubLoadMessage(PROV_DATA *pd)
 {
     if (!pd || !tt_mem_readable(pd, sizeof *pd)) { tt_raise_av(0, pd); return (LONG)E_INVALIDARG_; }
     if (!pd->pWintrustData) { tt_raise_av(0, nullptr); return 1; }
-    if (!pd->padwTrustStepErrors ||
-        !tt_mem_writable(pd->padwTrustStepErrors, (TRUSTERROR_STEP_FINAL_OBJPROV_ + 1) * sizeof(DWORD))) {
-        tt_raise_av(1, pd->padwTrustStepErrors);
+    DWORD *step_errs = pd->padwTrustStepErrors;
+    if (!step_errs ||
+        !tt_mem_writable(step_errs, (TRUSTERROR_STEP_FINAL_OBJPROV_ + 1) * sizeof(DWORD))) {
+        tt_raise_av(1, step_errs);
         return 1; /* S_FALSE */
     }
     auto set_err = [&](DWORD err) -> LONG {
-        pd->padwTrustStepErrors[TRUSTERROR_STEP_FINAL_OBJPROV_] = err;
+        tt_poke(&step_errs[TRUSTERROR_STEP_FINAL_OBJPROV_], err);
         return 1; /* S_FALSE */
     };
     const WINTRUST_DATA_ *wd = (const WINTRUST_DATA_ *)pd->pWintrustData;
@@ -1230,6 +1231,8 @@ static WINAPI LONG tt_SoftpubLoadMessage(PROV_DATA *pd)
     const WINTRUST_FILE_INFO_ *fi = (const WINTRUST_FILE_INFO_ *)wd->pChoice;
     if (!fi || !tt_mem_readable(fi, offsetof(WINTRUST_FILE_INFO_, pgKnownSubject)))
         return set_err(ERROR_INVALID_PARAMETER);
+    HANDLE fi_hFile = fi->hFile;
+    const WCHAR *fi_path = fi->pcwszFilePath;
     GUID_ subj{};
     bool has_known = fi->cbStruct >= sizeof(WINTRUST_FILE_INFO_) &&
                      tt_mem_readable(fi, sizeof(WINTRUST_FILE_INFO_)) &&
@@ -1239,14 +1242,14 @@ static WINAPI LONG tt_SoftpubLoadMessage(PROV_DATA *pd)
     } else {
         typedef BOOL (WINAPI *ret_subj_t)(const WCHAR *, HANDLE, GUID_ *);
         auto fn_ret = (ret_subj_t)tt_builtin_lookup("crypt32", "CryptSIPRetrieveSubjectGuid");
-        if (!fn_ret || !fn_ret(fi->pcwszFilePath, fi->hFile, &subj))
+        if (!fn_ret || !fn_ret(fi_path, fi_hFile, &subj))
             return set_err(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
     PROV_DATA pds_msg{};
     if (!tt_peek_copy(&pds_msg, pd, sizeof pds_msg))
         return set_err(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     if (pds_msg.pPDSip && tt_mem_writable(pds_msg.pPDSip, sizeof(PROVDATA_SIP_)))
-        ((PROVDATA_SIP_ *)pds_msg.pPDSip)->gSubject = subj;
+        tt_poke_copy(&((PROVDATA_SIP_ *)pds_msg.pPDSip)->gSubject, &subj, sizeof subj);
     typedef BOOL (WINAPI *sip_load_t)(const GUID_ *, DWORD, void *);
     auto fn_load = (sip_load_t)tt_builtin_lookup("crypt32", "CryptSIPLoad");
     SIP_DISPATCH_LOCAL_ disp{};
@@ -1259,24 +1262,24 @@ static WINAPI LONG tt_SoftpubLoadMessage(PROV_DATA *pd)
         void *(WINAPI *pfn_alloc)(DWORD) = nullptr;
         const CRYPT_PROVIDER_FUNCTIONS_ *pf = (const CRYPT_PROVIDER_FUNCTIONS_ *)pds_msg.psPfns;
         if (tt_peek_copy(&pfn_alloc, &pf->pfnAlloc, sizeof pfn_alloc) && tt_code_callable((const void *)pfn_alloc)) {
-            if (!sip->pSip) {
+            void *cur_sip = nullptr;
+            if (tt_peek_copy(&cur_sip, &sip->pSip, sizeof cur_sip) && !cur_sip) {
                 void *p;
                 { tt::AppCall app; p = pfn_alloc(sizeof(disp)); }
-                sip->pSip = p;
-                if (sip->pSip && tt_mem_writable(sip->pSip, sizeof(disp))) memcpy(sip->pSip, &disp, sizeof(disp));
+                if (tt_poke(&sip->pSip, p) && p) tt_poke_copy(p, &disp, sizeof(disp));
             }
-            if (!sip->psSipSubjectInfo) {
+            void *cur_subj = nullptr;
+            if (tt_peek_copy(&cur_subj, &sip->psSipSubjectInfo, sizeof cur_subj) && !cur_subj) {
                 void *p;
                 { tt::AppCall app; p = pfn_alloc(128); }
-                sip->psSipSubjectInfo = p;
-                if (sip->psSipSubjectInfo && tt_mem_writable(sip->psSipSubjectInfo, 128)) memset(sip->psSipSubjectInfo, 0, 128);
+                if (tt_poke(&sip->psSipSubjectInfo, p) && p) tt_poke_zero(p, 128);
             }
         }
     }
     FileView f;
-    bool got = (fi->hFile && fi->hFile != (HANDLE)(intptr_t)-1)
-                   ? map_handle(fi->hFile, f)
-                   : (fi->pcwszFilePath && map_file_w(fi->pcwszFilePath, f));
+    bool got = (fi_hFile && fi_hFile != (HANDLE)(intptr_t)-1)
+                   ? map_handle(fi_hFile, f)
+                   : (fi_path && tt_safe_cwcsnlen(fi_path, 32768, nullptr) && map_file_w(fi_path, f));
     if (!got || f.empty()) return set_err(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     if (!file_signature(f, nullptr)) return set_err(TRUST_E_NOSIGNATURE_);
     return 0; /* S_OK */
@@ -1348,8 +1351,14 @@ static WINAPI LONG tt_SoftpubCleanup(PROV_DATA *pd)
         void (WINAPI *pfn_free)(void *) = nullptr;
         const CRYPT_PROVIDER_FUNCTIONS_ *pf = (const CRYPT_PROVIDER_FUNCTIONS_ *)pds.psPfns;
         if (tt_peek_copy(&pfn_free, &pf->pfnFree, sizeof pfn_free) && tt_code_callable((const void *)pfn_free)) {
-            if (sip->pSip) { void *p = sip->pSip; sip->pSip = nullptr; tt::AppCall app; pfn_free(p); }
-            if (sip->psSipSubjectInfo) { void *p = sip->psSipSubjectInfo; sip->psSipSubjectInfo = nullptr; tt::AppCall app; pfn_free(p); }
+            void *p = nullptr, *z = nullptr;
+            if (tt_peek_copy(&p, &sip->pSip, sizeof p) && p) {
+                if (tt_poke(&sip->pSip, z)) { tt::AppCall app; pfn_free(p); }
+            }
+            p = nullptr;
+            if (tt_peek_copy(&p, &sip->psSipSubjectInfo, sizeof p) && p) {
+                if (tt_poke(&sip->psSipSubjectInfo, z)) { tt::AppCall app; pfn_free(p); }
+            }
         }
     }
     return 0;
@@ -3518,6 +3527,7 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
         std::vector<CdfMemberEntry> members;
         std::vector<PendingMemberAttr> pending_member_attrs;
         std::vector<PendingAltSip> pending_alt_sips;
+        std::unique_ptr<BYTE[]> chunk_buf;
     };
     auto *st = new (std::nothrow) CdfOpenState();
     if (!st) {
@@ -3547,23 +3557,32 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
     }
 
     size_t remaining = (size_t)fsz;
-    BYTE chunk_buf[65536];
+    constexpr size_t kCdfChunkSize = 65536;
+    if (remaining > 0) {
+        st->chunk_buf.reset(new (std::nothrow) BYTE[kCdfChunkSize]);
+        if (!st->chunk_buf) {
+            drop_st();
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+    }
     while (remaining > 0) {
-        DWORD chunk = (DWORD)std::min<size_t>(remaining, sizeof(chunk_buf));
+        DWORD chunk = (DWORD)std::min<size_t>(remaining, kCdfChunkSize);
         DWORD got = 0;
-        if (!fn_read(hf, chunk_buf, chunk, &got, nullptr)) {
+        if (!fn_read(hf, st->chunk_buf.get(), chunk, &got, nullptr)) {
             drop_st();
             tt_set_last_error(ERROR_INVALID_DATA);
             return nullptr;
         }
         if (got == 0) break;
-        if (!st->raw.append(chunk_buf, got)) {
+        if (!st->raw.append(st->chunk_buf.get(), got)) {
             drop_st();
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return nullptr;
         }
         remaining -= got;
     }
+    st->chunk_buf.reset();
     const BYTE *raw_p = (const BYTE *)st->raw.data();
     size_t raw_sz = st->raw.size();
 

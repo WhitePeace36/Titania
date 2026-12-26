@@ -21,6 +21,8 @@
 #include <vector>
 #include "util/lru_map.h"
 #include "util/file_save.h"
+#include "util/guest_copy.h"
+#include "util/try_alloc.h"
 
 namespace {
 
@@ -1664,11 +1666,28 @@ static WINAPI ULONGLONG tt_SdbReadQWORDTag(PDB pdb, TAGID ti, ULONGLONG def_val)
 static WINAPI BOOL tt_SdbReadBinaryTag(PDB pdb, TAGID ti, BYTE *buf, DWORD buf_size)
 {
     if (!pdb) return FALSE;
+    tt::TryBuf tmp;
+    bool ok = false;
     pthread_mutex_lock(&pdb_lock);
     auto it = pdb_handles.find((uintptr_t)pdb);
-    bool ok = (it != pdb_handles.end()) && pdb_read_binary_locked(it->second, ti, buf, buf_size);
+    if (it != pdb_handles.end()) {
+        const PdbEntry &e = it->second;
+        WORD tag = 0;
+        size_t hdr = 0, dlen = 0;
+        if (ti >= SDB_HEADER_SIZE_ && (size_t)ti < e.data.size() &&
+            sdb_parse_tag_header(e.data, (size_t)ti, e.data.size(), &tag, &hdr, &dlen) &&
+            (tag & TAG_TYPE_MASK_) == TAG_TYPE_BINARY_ && dlen <= buf_size) {
+            if (dlen == 0) {
+                ok = true;
+            } else if (buf && tmp.append(e.data.data() + (size_t)ti + hdr, dlen)) {
+                ok = true;
+            }
+        }
+    }
     pthread_mutex_unlock(&pdb_lock);
-    return ok ? TRUE : FALSE;
+    if (!ok) return FALSE;
+    if (tmp.size() > 0 && !tt_poke_copy(buf, tmp.data(), tmp.size())) return FALSE;
+    return TRUE;
 }
 
 static WINAPI void *tt_SdbGetBinaryTagData(PDB pdb, TAGID ti)
@@ -1911,9 +1930,16 @@ static WINAPI BOOL tt_SdbWriteBinaryTag(PDB pdb, TAG tag, const BYTE *data, DWOR
 {
     if (!pdb || (tag & TAG_TYPE_MASK_) != TAG_TYPE_BINARY_) return FALSE;
     if (size > MAX_SDB_FILE_BYTES_) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (size > 0 && (!data || !tt_mem_readable(data, size))) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return FALSE;
+    BYTE *snap = nullptr;
+    if (size > 0) {
+        if (!data) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        snap = (BYTE *)malloc(size);
+        if (!snap) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (!tt_peek_copy(snap, data, size)) {
+            free(snap);
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
     }
     pthread_mutex_lock(&pdb_lock);
     auto it = pdb_handles.find((uintptr_t)pdb);
@@ -1922,10 +1948,11 @@ static WINAPI BOOL tt_SdbWriteBinaryTag(PDB pdb, TAG tag, const BYTE *data, DWOR
         size_t saved = it->second.data.size();
         ok = pdb_append_bytes(it->second, &tag, 2) &&
              pdb_append_bytes(it->second, &size, 4) &&
-             (size == 0 || pdb_append_bytes(it->second, data, size));
+             (size == 0 || pdb_append_bytes(it->second, snap, size));
         if (!ok) it->second.data.resize(saved);
     }
     pthread_mutex_unlock(&pdb_lock);
+    free(snap);
     return ok ? TRUE : FALSE;
 }
 

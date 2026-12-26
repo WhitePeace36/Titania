@@ -13,6 +13,7 @@
 #include "util/filetime.h"
 #include "util/flock_ns.h"
 #include "util/guid.h"
+#include "util/try_shared.h"
 #include "com.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -1859,8 +1860,7 @@ bool decode_handle(HANDLE h, uint32_t &id)
 
 std::shared_ptr<EvtObj> make_evt_obj(EvtKind k)
 {
-    EvtObj *p = new (std::nothrow) EvtObj(k);
-    return p ? std::shared_ptr<EvtObj>(p) : nullptr;
+    return tt::try_make_shared<EvtObj>(k);
 }
 
 HANDLE alloc_handle(std::shared_ptr<EvtObj> obj)

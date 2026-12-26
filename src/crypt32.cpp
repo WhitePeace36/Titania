@@ -29,6 +29,7 @@
 #include "util/reg_list.h"
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -1334,7 +1335,7 @@ bool read_unix(const std::string &path, tt::TryBuf &out, bool regular_only)
     if (!S_ISREG(st.st_mode)) { close(fd); errno = ENXIO; return false; }
     if (st.st_size < 0 || (uint64_t)st.st_size > MAX_STORE_FILE_BYTES) { close(fd); errno = EFBIG; return false; }
     { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
-    BYTE buf[16384];
+    BYTE buf[2048];
     for (;;) {
         ssize_t r = read(fd, buf, sizeof buf);
         if (r < 0) {
@@ -1363,7 +1364,7 @@ typedef BOOL (WINAPI *handle_t)(HANDLE);
 [[nodiscard]] DWORD read_handle(HANDLE h, tt::TryBuf &out)
 {
     out = tt::TryBuf{};
-    BYTE buf[16384];
+    BYTE buf[2048];
     DWORD got = 0;
     for (;;) {
         if (!api<rw_t>("kernel32", "ReadFile")(h, buf, sizeof buf, &got, nullptr)) {
@@ -2803,24 +2804,33 @@ static WINAPI BOOL tt_CertEnumSystemStore(DWORD flags, void *para, void *arg, en
     if (!cb) return fail(ERROR_FILE_NOT_FOUND);
     if (!tt_code_callable((const void *)cb)) return fail(ERROR_INVALID_PARAMETER);
     if (!loc || loc > LOC_LM_ENT) return fail(flags ? (DWORD)ERROR_FILE_NOT_FOUND : (DWORD)E_INVALIDARG_);
-    std::vector<std::string> names = { "MY", "Root", "Trust", "CA", "TrustedPublisher", "Disallowed", "AuthRoot", "TrustedPeople" };
-    HANDLE k = nullptr;
-    std::vector<WCHAR> base = u2w(std::string(loc_path(loc)).substr(0, strlen(loc_path(loc)) - 1));
-    std::vector<std::u16string> keys;
-    LONG e = api<reg_open_t>("advapi32", "RegOpenKeyExW")(loc_root(loc), base.data(), 0, 0x20019, &k);
-    if (!e) { e = tt_reg_list_keys(k, keys); api<reg_close_t>("advapi32", "RegCloseKey")(k); }
-    if (e && !tt_reg_gone(e)) return fail(5 /* ERROR_ACCESS_DENIED, also at identification level (Win11 26100) */);
-    for (auto &n : keys) {
-        std::string s = w2u((const WCHAR *)n.c_str()), c = canon_name(s);
-        if (std::find(names.begin(), names.end(), c) == names.end()) names.push_back(s);
+    struct EnumSysState { std::vector<std::vector<WCHAR>> wnames; };
+    auto *st = new (std::nothrow) EnumSysState();
+    if (!st) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    {
+        std::vector<std::string> names = { "MY", "Root", "Trust", "CA", "TrustedPublisher", "Disallowed", "AuthRoot", "TrustedPeople" };
+        HANDLE k = nullptr;
+        std::vector<WCHAR> base = u2w(std::string(loc_path(loc)).substr(0, strlen(loc_path(loc)) - 1));
+        std::vector<std::u16string> keys;
+        LONG e = api<reg_open_t>("advapi32", "RegOpenKeyExW")(loc_root(loc), base.data(), 0, 0x20019, &k);
+        if (!e) { e = tt_reg_list_keys(k, keys); api<reg_close_t>("advapi32", "RegCloseKey")(k); }
+        if (e && !tt_reg_gone(e)) { delete st; return fail(5 /* ERROR_ACCESS_DENIED, also at identification level (Win11 26100) */); }
+        for (auto &n : keys) {
+            std::string s = w2u((const WCHAR *)n.c_str()), c = canon_name(s);
+            if (std::find(names.begin(), names.end(), c) == names.end()) names.push_back(s);
+        }
+        st->wnames.reserve(names.size());
+        for (auto &n : names) st->wnames.push_back(u2w(n));
     }
+    tt::UnwindUndo st_undo(st, [](void *p) { delete (EnumSysState *)p; }, true);
     struct { DWORD cbSize; const WCHAR *pwszLocalizedName; } info = { sizeof info, nullptr };
-    for (auto &n : names) {
-        std::vector<WCHAR> w = u2w(n);
+    for (size_t i = 0; i < st->wnames.size(); i++) {
         BOOL cont;
-        { tt::AppCall app; cont = cb(w.data(), flags & 0x00FF0000, &info, nullptr, arg); }
-        if (!cont) return FALSE;
+        { tt::AppCall app; cont = cb(st->wnames[i].data(), flags & 0x00FF0000, &info, nullptr, arg); }
+        if (!cont) { st_undo.end(); delete st; return FALSE; }
     }
+    st_undo.end();
+    delete st;
     return TRUE;
 }
 

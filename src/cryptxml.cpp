@@ -23,6 +23,7 @@
 #include "util/k32_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
+#include "util/code_ptr.h"
 
 #include <libxml/c14n.h>
 #include <libxml/parser.h>
@@ -2466,7 +2467,7 @@ static WINAPI HRESULT tt_CryptXmlEnumAlgorithmInfo(DWORD dwGroupId, DWORD dwFlag
                                                    PFN_CRYPT_XML_ENUM_ALGORITHM_INFO_ pfnEnumAlgInfo)
 {
     (void)dwFlags;
-    if (!pfnEnumAlgInfo || !tt_mem_readable((const void *)pfnEnumAlgInfo, 1)) return HR_E_INVALIDARG;
+    if (!pfnEnumAlgInfo || !tt_code_callable((const void *)pfnEnumAlgInfo)) return HR_E_INVALIDARG;
     size_t count = sizeof(kAlgorithmInfoTable) / sizeof(kAlgorithmInfoTable[0]);
     for (size_t i = 0; i < count; i++) {
         if (dwGroupId != 0 && kAlgorithmInfoTable[i].dwGroupId != dwGroupId) continue;
@@ -2854,8 +2855,8 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
     if (!tt_probe_read_range(pDataProviderIn, sizeof(*pDataProviderIn), &pst)) return HR_E_INVALIDARG;
     CRYPT_XML_DATA_PROVIDER_ dp{};
     memcpy(&dp, pDataProviderIn, sizeof(dp));
-    if (!dp.pfnRead || !tt_mem_readable((const void *)dp.pfnRead, 1)) return HR_E_INVALIDARG;
-    if (dp.pfnClose && !tt_mem_readable((const void *)dp.pfnClose, 1)) return HR_E_INVALIDARG;
+    if (!dp.pfnRead || !tt_code_callable((const void *)dp.pfnRead)) return HR_E_INVALIDARG;
+    if (dp.pfnClose && !tt_code_callable((const void *)dp.pfnClose)) return HR_E_INVALIDARG;
 
     /* Resolve digest algorithm and drop HandleEntry/std::string before AppCall so SEH unwind leaks nothing */
     const EVP_MD *md = nullptr;
@@ -3248,7 +3249,7 @@ static WINAPI HRESULT tt_CryptXmlEncode(HCRYPTXML_ hCryptXml, CRYPT_XML_CHARSET_
                                         const CRYPT_XML_PROPERTY_ *rgProperty, ULONG cProperty,
                                         void *pvCallbackState, PFN_CRYPT_XML_WRITE_CALLBACK_ pfnWrite)
 {
-    if (!hCryptXml || !pfnWrite || !tt_mem_readable((const void *)pfnWrite, 1)) return HR_E_INVALIDARG;
+    if (!hCryptXml || !pfnWrite || !tt_code_callable((const void *)pfnWrite)) return HR_E_INVALIDARG;
     if (cProperty > 0 && !rgProperty) return HR_E_INVALIDARG;
     NTSTATUS pst = 0;
     if (cProperty > 0) {

@@ -7,6 +7,7 @@
  */
 #include "crypt_int.h"
 #include "util/filetime.h"
+#include "util/wipe.h"
 #include <openssl/pkcs12.h>
 #include <openssl/rand.h>
 #include <openssl/ec.h>
@@ -453,6 +454,7 @@ static WINAPI BOOL tt_PFXVerifyPassword(BLOB *b, const WCHAR *pw, DWORD flags)
     PKCS12 *p12 = nullptr;
     if (!pfx_parse(b, pw, &p12)) return fail(E_BAD_ENCODE);
     std::string u; const char *use;
+    tt_wipe_on_exit w_u{ u };
     BOOL r = pfx_mac_ok(p12, pw, u, &use);
     PKCS12_free(p12);
     return r;
@@ -467,6 +469,7 @@ static WINAPI void *tt_PFXImportCertStore(BLOB *b, const WCHAR *pw, DWORD flags)
     if (!safes) { PKCS12_free(p12); return (void *)(intptr_t)fail(E_BAD_ENCODE); }
     sk_PKCS7_pop_free(safes, PKCS7_free);
     std::string u; const char *use = nullptr;
+    tt_wipe_on_exit w_u{ u };
     if (!pfx_mac_ok(p12, pw, u, &use)) { PKCS12_free(p12); return (void *)(intptr_t)fail(86 /* ERROR_INVALID_PASSWORD */); }
     EVP_PKEY *key = nullptr; X509 *leaf = nullptr; STACK_OF(X509) *ca = nullptr;
     if (!PKCS12_parse(p12, use, &key, &leaf, &ca) &&
@@ -564,6 +567,7 @@ static WINAPI BOOL tt_PFXExportCertStoreEx(void *store, BLOB *out, const WCHAR *
     if (pw && !tt_safe_cwcsnlen(pw, 32768, nullptr)) return fail(E_ACCESS_VIOLATION);
     if (!store_is(store)) return fail(store ? E_INVALIDARG_ : ERROR_INVALID_PARAMETER);
     std::string u = pw ? w2u(pw) : "";
+    tt_wipe_on_exit w_u{ u };
     std::vector<const CERT_CONTEXT *> certs = store_certs(store);
     EVP_PKEY *key = nullptr; X509 *keycert = nullptr;
     STACK_OF(X509) *ca = sk_X509_new_null();

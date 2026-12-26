@@ -20,6 +20,7 @@
 #include "util/reg_list.h"
 #include "util/str_conv.h"
 #include "util/unwind_undo.h"
+#include "util/try_shared.h"
 #include "util/tpm.h"
 #include "util/win_id.h"
 #include "com_server.h"
@@ -69,15 +70,15 @@ struct VarBox {
     {
         VARIANT c; tt_VariantInit(&c);
         tt_VariantCopy(&c, &src);
-        VarBox *vb = new (std::nothrow) VarBox(std::move(c));
-        if (!vb) { tt_VariantClear(&c); return {}; }
-        return std::shared_ptr<const VarBox>(vb);
+        auto sp = tt::try_make_shared<const VarBox>(std::move(c));
+        if (!sp) tt_VariantClear(&c);
+        return sp;
     }
     static std::shared_ptr<const VarBox> take(VARIANT &own)
     {
-        VarBox *vb = new (std::nothrow) VarBox(std::move(own));
-        if (!vb) { tt_VariantClear(&own); return {}; }
-        return std::shared_ptr<const VarBox>(vb);
+        auto sp = tt::try_make_shared<const VarBox>(std::move(own));
+        if (!sp) tt_VariantClear(&own);
+        return sp;
     }
 };
 struct qual_item {
@@ -4708,7 +4709,7 @@ class Services final : public tt::Com<Services, IWbemServices> {
         if (!sink || !tt_probe_com_iface(sink, 5, true)) return;
         com_hold<Services> self(this);
         if (!sink_addref_guarded(sink)) return;
-        std::shared_ptr<async_op> op(new (std::nothrow) async_op{ sink, false });
+        auto op = tt::try_make_shared<async_op>(async_op{ sink, false });
         if (!op) { sink_release_guarded(sink); return; }
         pthread_mutex_lock(&async_lock_);
         active_ops_.push_back(op);
@@ -4896,7 +4897,7 @@ public:
             hr = resolve_object_path(path, &co);
         }
         if (!sink_addref_guarded(sink)) { if (co) co->Release(); return S_OK; }
-        std::shared_ptr<async_op> op(new (std::nothrow) async_op{ sink, false });
+        auto op = tt::try_make_shared<async_op>(async_op{ sink, false });
         if (!op) { if (co) co->Release(); sink_release_guarded(sink); return WBEM_E_OUT_OF_MEMORY; }
         pthread_mutex_lock(&async_lock_);
         active_ops_.push_back(op);
@@ -6463,9 +6464,7 @@ public:
             if (host.empty()) return WBEM_E_INVALID_NAMESPACE;
             if (host != "." && !ieq(host, "localhost") &&
                 !ieq(host, tt_fp::computer_name()) && !ieq(host, tt_fp::dns_host_name())) {
-                char hn[256] = {};
-                if (gethostname(hn, sizeof(hn) - 1) != 0 || !ieq(host, hn))
-                    return (HRESULT)0x800706BAu /* HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE) */;
+                return (HRESULT)0x800706BAu /* HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE) */;
             }
             if (s == std::string::npos) return WBEM_E_INVALID_NAMESPACE;
             ns = ns.substr(s + 1);

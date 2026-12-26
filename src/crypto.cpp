@@ -16,6 +16,7 @@
 #include "util/rwlock.h"
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
+#include "util/wipe.h"
 #include "com.h"
 #include "crypt_int.h"
 #include "nls.h"
@@ -1596,9 +1597,13 @@ static WINAPI BOOL tt_CryptDeriveKey(ULONG_PTR p, DWORD a, ULONG_PTR hh, DWORD f
             unsigned char p1[64], p2[64];
             for (unsigned i = 0; i < 64; i++) { unsigned char v = i < hl ? h->h.value[i] : 0; p1[i] = v ^ 0x36; p2[i] = v ^ 0x5C; }
             unsigned l1 = 0, l2 = 0;
+            bool ok_pad = true;
             if (h->h.is_md2) { md2_state::oneshot(p1, 64, buf); md2_state::oneshot(p2, 64, buf + 16); }
             else if (!h->h.type || EVP_Digest(p1, 64, buf, &l1, h->h.type, NULL) != 1 || EVP_Digest(p2, 64, buf + l1, &l2, h->h.type, NULL) != 1)
-                return fail(NTE_BAD_HASH);
+                ok_pad = false;
+            OPENSSL_cleanse(p1, sizeof p1);
+            OPENSSL_cleanse(p2, sizeof p2);
+            if (!ok_pad) { OPENSSL_cleanse(buf, sizeof buf); return fail(NTE_BAD_HASH); }
         }
         const unsigned char *ssrc = (!pad && hl > n) ? (buf + n) : nullptr;
         size_t slen = (!pad && hl > n) ? (size_t)(hl - n) : 0;
@@ -3176,16 +3181,23 @@ static bool ssl13_hkdf_expand_label(const EVP_MD *md, const std::vector<BYTE> &s
     out.clear();
     out.reserve(out_len);
     std::vector<BYTE> prev;
+    prev.reserve((size_t)EVP_MD_size(md));
+    tt_wipe_on_exit w_prev{ prev };
     BYTE ctr = 1u;
     while (out.size() < out_len) {
         std::vector<BYTE> msg;
         msg.reserve(prev.size() + info.size() + 1u);
+        tt_wipe_on_exit w_msg{ msg };
         msg.insert(msg.end(), prev.begin(), prev.end());
         msg.insert(msg.end(), info.begin(), info.end());
         msg.push_back(ctr++);
         prev.resize((size_t)EVP_MD_size(md));
         unsigned int ml = (unsigned int)prev.size();
-        if (!HMAC(md, secret.data(), (int)secret.size(), msg.data(), msg.size(), prev.data(), &ml)) return false;
+        if (!HMAC(md, secret.data(), (int)secret.size(), msg.data(), msg.size(), prev.data(), &ml)) {
+            tt_wipe(out);
+            out.clear();
+            return false;
+        }
         size_t take = (out_len - out.size() < ml) ? (out_len - out.size()) : ml;
         out.insert(out.end(), prev.begin(), prev.begin() + take);
     }
@@ -3195,7 +3207,7 @@ static bool ssl13_hkdf_expand_label(const EVP_MD *md, const std::vector<BYTE> &s
 static LONG ssl13_make_key(std::vector<BYTE> &&secret, ULONG_PTR *phOut)
 {
     auto *k = new (std::nothrow) ssl_key();
-    if (!k) return NTE_NO_MEMORY__;
+    if (!k) { tt_wipe(secret); return NTE_NO_MEMORY__; }
     k->secret = std::move(secret);
     ssl_register(k);
     *phOut = (ULONG_PTR)k;
@@ -3285,6 +3297,7 @@ static WINAPI LONG tt_SslCombineKeys(ULONG_PTR hProv, ULONG_PTR hKey1, ULONG_PTR
     if (!k2) { ssl_put(k1); return NTE_INVALID_HANDLE__; }
     std::vector<BYTE> combined;
     combined.reserve(k1->secret.size() + k2->secret.size());
+    tt_wipe_on_exit w_comb{ combined };
     combined.insert(combined.end(), k1->secret.begin(), k1->secret.end());
     combined.insert(combined.end(), k2->secret.begin(), k2->secret.end());
     ssl_put(k2);
@@ -3305,6 +3318,7 @@ static WINAPI LONG tt_SslExtractEarlyKey(ULONG_PTR hProv, ULONG_PTR hPsk, const 
     if (!phEarlyKey || !tt_mem_writable(phEarlyKey, sizeof(ULONG_PTR))) return NTE_INVALID_PARAMETER__;
     *phEarlyKey = 0;
     std::vector<BYTE> ikm;
+    tt_wipe_on_exit w_ikm{ ikm };
     if (hPsk) {
         ssl_key *k = ssl_get<ssl_key>(hPsk, SSL_KEY_MAGIC);
         if (!k) return NTE_INVALID_HANDLE__;
@@ -3312,7 +3326,10 @@ static WINAPI LONG tt_SslExtractEarlyKey(ULONG_PTR hProv, ULONG_PTR hPsk, const 
         ssl_put(k);
     }
     std::vector<BYTE> prk;
-    if (!ssl13_hkdf_extract(ssl13_md(pszHashAlg), nullptr, 0, ikm.data(), ikm.size(), prk)) return NTE_NO_MEMORY__;
+    if (!ssl13_hkdf_extract(ssl13_md(pszHashAlg), nullptr, 0, ikm.data(), ikm.size(), prk)) {
+        tt_wipe(prk);
+        return NTE_NO_MEMORY__;
+    }
     return ssl13_make_key(std::move(prk), phEarlyKey);
 }
 
@@ -3331,6 +3348,7 @@ static WINAPI LONG tt_SslExtractHandshakeKey(ULONG_PTR hProv, ULONG_PTR hEarlyKe
     if (hSharedSecret && !ss) { if (ek) ssl_put(ek); return NTE_INVALID_HANDLE__; }
     const EVP_MD *md = ssl13_md(pszHashAlg);
     std::vector<BYTE> salt, prk;
+    tt_wipe_on_exit w_salt{ salt };
     if (ek) {
         BYTE empty_hash[64] = {};
         unsigned int hl = (unsigned int)EVP_MD_size(md);
@@ -3343,8 +3361,12 @@ static WINAPI LONG tt_SslExtractHandshakeKey(ULONG_PTR hProv, ULONG_PTR hEarlyKe
         ssl_put(ek);
     }
     std::vector<BYTE> ikm;
+    tt_wipe_on_exit w_ikm{ ikm };
     if (ss) { ikm = ss->secret; ssl_put(ss); }
-    if (!ssl13_hkdf_extract(md, salt.data(), salt.size(), ikm.data(), ikm.size(), prk)) return NTE_NO_MEMORY__;
+    if (!ssl13_hkdf_extract(md, salt.data(), salt.size(), ikm.data(), ikm.size(), prk)) {
+        tt_wipe(prk);
+        return NTE_NO_MEMORY__;
+    }
     return ssl13_make_key(std::move(prk), phHandshakeKey);
 }
 

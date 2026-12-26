@@ -15246,3 +15246,17 @@ tests/test_hades_hid_1440.c         ^test_hades_hid_1440\b
 tests/fake_dinput.py                ^test_hades_hid_1440\b
 src/marshal.cpp                      ^test_h16_marshal_1440\b
 tests/test_h16_marshal_1440.c        ^test_h16_marshal_1440\b
+src/apphelp.cpp                      ^test_h16h_sec_1440\b
+src/wmi.cpp                          ^test_h16h_sec_1440\b
+src/wevtapi.cpp                      ^test_h16h_sec_1440\b
+src/cryptxml.cpp                     ^test_h16h_sec_1440\b
+src/etw.cpp                          ^test_h16h_sec_1440\b
+src/wintrust_cat.cpp                 ^test_h16h_sec_1440\b
+src/crypt32.cpp                      ^test_h16h_sec_1440\b
+src/cryptui.cpp                      ^test_h16h_sec_1440\b
+src/cryptnet.cpp                     ^test_h16h_sec_1440\b
+src/crypt_chain.cpp                  ^test_h16h_sec_1440\b
+src/crypto.cpp                       ^test_h16h_sec_1440\b
+src/crypt_keys.cpp                   ^test_h16h_sec_1440\b
+src/winbio.cpp                       ^test_h16h_sec_1440\b
+tests/test_h16h_sec_1440.c           ^test_h16h_sec_1440\b
