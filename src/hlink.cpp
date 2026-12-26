@@ -13,6 +13,7 @@
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
 #include "util/k32_alloc.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "com.h"
 #include "com_server.h"
@@ -711,6 +712,9 @@ public:
 
     HRESULT WINAPI SetHlinkSite(IHlinkSite_hl *pihlSite, DWORD dwSiteData) override
     {
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this, [](void *p) { static_cast<StdHlink *>(p)->Release(); });
         tt::ComBoxNode<IHlinkSite_hl> *next = pihlSite ? tt::ComBoxNode<IHlinkSite_hl>::retain(pihlSite) : nullptr;
         pthread_mutex_lock(&lock_);
         tt::ComBoxNode<IHlinkSite_hl> *old = site_;
@@ -735,8 +739,11 @@ public:
         hold_node_hl(refs, s);
         if (s) {
             if (tt::com_addref_safe(s->ptr)) {
-                memcpy(pdwSiteData, &d, sizeof d);
-                *ppihlSite = s->ptr;
+                IHlinkSite_hl *sp = s->ptr;
+                if (!tt_poke_copy(pdwSiteData, &d, sizeof d) || !tt_poke_copy(ppihlSite, &sp, sizeof sp)) {
+                    tt::com_release_safe(sp);
+                    return E_POINTER;
+                }
             }
         }
         return S_OK;
@@ -754,6 +761,8 @@ public:
             }
         }
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this, [](void *p) { static_cast<StdHlink *>(p)->Release(); });
         tt::ComBoxNode<ttcom::IMoniker> *next_mk = nullptr;
         bool abs = false;
         if ((grfHLSETF & HLINKSETF_TARGET_) && pimkTarget) {
@@ -790,34 +799,41 @@ public:
             *ppwzLocation = nullptr;
         }
 
+        tt::CallRefs refs;
+        ttcom::IMoniker *mk_out = nullptr;
         if (ppimkTarget) {
             if (dwWhichRef == HLINKGETREF_ABSOLUTE_) {
-                HRESULT rhr = resolve_absolute_moniker(ppimkTarget);
+                HRESULT rhr = resolve_absolute_moniker(&mk_out);
                 if (FAILED(rhr)) return rhr;
             } else {
-                tt::CallRefs refs;
                 pthread_mutex_lock(&lock_);
                 tt::ComBoxNode<ttcom::IMoniker> *mk = moniker_;
                 if (mk) mk->pin();
                 pthread_mutex_unlock(&lock_);
                 hold_node_hl(refs, mk);
-                if (mk && tt::com_addref_safe(mk->ptr)) *ppimkTarget = mk->ptr;
+                if (mk && tt::com_addref_safe(mk->ptr)) mk_out = mk->ptr;
             }
+            hold_com_hl(refs, mk_out);
         }
+        WCHAR *loc_out = nullptr;
         if (ppwzLocation) {
             pthread_mutex_lock(&lock_);
             bool hl = has_location_;
             std::u16string loc = location_;
             pthread_mutex_unlock(&lock_);
             if (hl) {
-                WCHAR *dup = co_dup_u16(loc);
-                if (!dup) {
-                    if (ppimkTarget && *ppimkTarget) { tt::com_release_safe(*ppimkTarget); *ppimkTarget = nullptr; }
-                    return E_OUTOFMEMORY_;
-                }
-                *ppwzLocation = dup;
+                loc_out = co_dup_u16(loc);
+                if (!loc_out) return E_OUTOFMEMORY_;
+                refs.hold(loc_out, co_free_hl);
             }
         }
+        if (ppimkTarget && mk_out && !tt_poke_copy(ppimkTarget, &mk_out, sizeof mk_out)) return E_POINTER;
+        if (ppwzLocation && loc_out && !tt_poke_copy(ppwzLocation, &loc_out, sizeof loc_out)) {
+            if (ppimkTarget && mk_out) { ttcom::IMoniker *z = nullptr; tt_poke_copy(ppimkTarget, &z, sizeof z); }
+            return E_POINTER;
+        }
+        if (mk_out) refs.give(mk_out);
+        if (loc_out) refs.give(loc_out);
         return S_OK;
     }
 
@@ -894,6 +910,7 @@ public:
         hold_com_hl(refs, mk);
         if (loc) refs.hold(loc, co_free_hl);
 
+        WCHAR *tgt = nullptr;
         if (ppwzTarget && mk) {
             if (tt_probe_com_slots(mk, {12})) {
                 ttcom::IEnumMoniker *em = nullptr;
@@ -903,11 +920,18 @@ public:
             }
             std::u16string dn = moniker_display_name(mk);
             if (!dn.empty()) {
-                *ppwzTarget = co_dup_u16(dn);
-                if (!*ppwzTarget) return E_OUTOFMEMORY_;
+                tgt = co_dup_u16(dn);
+                if (!tgt) return E_OUTOFMEMORY_;
+                refs.hold(tgt, co_free_hl);
             }
         }
-        if (ppwzLocation && loc) { refs.give(loc); *ppwzLocation = loc; }
+        if (ppwzTarget && tgt && !tt_poke_copy(ppwzTarget, &tgt, sizeof tgt)) return E_POINTER;
+        if (ppwzLocation && loc && !tt_poke_copy(ppwzLocation, &loc, sizeof loc)) {
+            if (ppwzTarget && tgt) { WCHAR *z = nullptr; tt_poke_copy(ppwzTarget, &z, sizeof z); }
+            return E_POINTER;
+        }
+        if (tgt) refs.give(tgt);
+        if (loc) refs.give(loc);
         return S_OK;
     }
 
@@ -954,8 +978,12 @@ public:
             combined.append(loc);
         }
         if (!combined.empty()) {
-            *ppwzFriendlyName = co_dup_u16(combined);
-            return *ppwzFriendlyName ? S_OK : E_OUTOFMEMORY_;
+            WCHAR *out_fn = co_dup_u16(combined);
+            if (!out_fn) return E_OUTOFMEMORY_;
+            if (!tt_poke_copy(ppwzFriendlyName, &out_fn, sizeof out_fn)) {
+                tt_CoTaskMemFree(out_fn);
+                return E_POINTER;
+            }
         }
         return S_OK;
     }
@@ -1393,6 +1421,9 @@ HRESULT WINAPI StdHlinkPersist::Save(IStream_hl *pStm, BOOL fClearDirty)
 HRESULT WINAPI StdHlinkPersist::Load(IStream_hl *pStm)
 {
     if (!tt_probe_com_slots(pStm, {3})) return E_INVALIDARG_;
+    tt::CallRefs refs;
+    AddRef();
+    refs.hold(this, [](void *p) { static_cast<StdHlinkPersist *>(p)->Release(); });
     DWORD ver = 0, flags = 0;
     ULONG rd = 0;
     HRESULT hr;
@@ -1401,7 +1432,6 @@ HRESULT WINAPI StdHlinkPersist::Load(IStream_hl *pStm)
     { tt::AppCall app; hr = pStm->Read(&flags, sizeof flags, &rd); }
     if (FAILED(hr) || rd != sizeof flags) return E_FAIL_;
 
-    tt::CallRefs refs;
     std::u16string fn, fr, loc;
     bool hf = false, hfr = false, hl = false;
     tt::ComBoxNode<ttcom::IMoniker> *mk = nullptr;
@@ -2727,7 +2757,10 @@ static WINAPI HRESULT tt_HlinkPreprocessMoniker(ttcom::IBindCtx *pibc, ttcom::IM
     *ppimkOut = nullptr;
     if (!tt_probe_com_iface(pimkIn, 3, true)) return E_INVALIDARG_;
     { tt::AppCall app; pimkIn->AddRef(); }
-    *ppimkOut = pimkIn;
+    if (!tt_poke_copy(ppimkOut, &pimkIn, sizeof pimkIn)) {
+        tt::com_release_safe(pimkIn);
+        return E_POINTER;
+    }
     return S_OK;
 }
 

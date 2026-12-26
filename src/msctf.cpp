@@ -23,6 +23,7 @@
 #include "com.h"
 #include "oleauto.h"
 #include "util/com_alloc.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
@@ -822,15 +823,42 @@ static std::vector<HKL_> query_hkl_list(void)
     if (fn) {
         int n = fn(0, nullptr);
         if (n > 0 && n <= 256) {
-            list.resize((size_t)n, nullptr);
-            int got = fn(n, list.data());
-            if (got > 0 && got <= n) list.resize((size_t)got);
-            else list.clear();
+            struct HklBuf { HKL_ a[256]; };
+            tt::GuestScratch<HklBuf> buf;
+            if (buf) {
+                int got = fn(n, buf->a);
+                if (got > 0 && got <= n) list.assign(buf->a, buf->a + got);
+            }
         }
     }
     if (list.empty()) list.push_back(current_hkl());
     return list;
 }
+
+template <typename T>
+static inline bool ctf_poke(T *dst, const T &val)
+{
+    return tt_poke_copy(dst, &val, sizeof(T));
+}
+
+template <class T>
+struct CtfSelfPin {
+    T *p;
+    tt::UnwindUndo guard;
+    __attribute__((always_inline)) explicit CtfSelfPin(T *x)
+        : p(x), guard(nullptr, [](void *v) { static_cast<T *>(v)->Release(); })
+    {
+        p->AddRef();
+        guard.held(p);
+    }
+    __attribute__((always_inline)) ~CtfSelfPin()
+    {
+        guard.end();
+        p->Release();
+    }
+    CtfSelfPin(const CtfSelfPin &) = delete;
+    CtfSelfPin &operator=(const CtfSelfPin &) = delete;
+};
 
 /* Safe sink container: QI and Release and callbacks ALWAYS happen outside the lock. */
 static HRESULT probe_qi_iid(const GUID *p, void **out, GUID *gid)
@@ -988,7 +1016,10 @@ public:
         sinks_.push_back({ c, iid, std::move(box) });
         pthread_mutex_unlock(&lock_);
 
-        *pdwCookie = c;
+        if (!ctf_poke(pdwCookie, c)) {
+            unadvise(c);
+            return E_POINTER;
+        }
         return S_OK;
     }
 
@@ -1104,6 +1135,7 @@ public:
     ULONG WINAPI Release() override { return owner_->Release(); }
     HRESULT WINAPI AdviseSink(const GUID &riid, IUnknown *punk, DWORD *pdwCookie) override
     {
+        CtfSelfPin<Owner> self_pin(owner_);
         return table_->advise(riid, punk, pdwCookie);
     }
     HRESULT WINAPI UnadviseSink(DWORD dwCookie) override { return table_->unadvise(dwCookie); }
@@ -1227,8 +1259,9 @@ public:
                 auto rem = std::move(g->added);
                 ElemIface **dst = g->out;
                 delete g;
+                ElemIface *z = nullptr;
                 for (size_t i = 0; i < rem.size(); i++) {
-                    if (tt_mem_writable(&dst[i], sizeof(dst[i]))) dst[i] = nullptr;
+                    tt_poke_copy(&dst[i], &z, sizeof z);
                     com_safe_release(rem[i]);
                 }
             }
@@ -1237,15 +1270,22 @@ public:
         if (!ng) return E_OUTOFMEMORY;
         tt::UnwindUndo guard(ng, NextGuard::cleanup);
         ULONG fetched = 0;
+        size_t start_pos = pos_;
         while (fetched < ulCount && pos_ < items_.size()) {
             ElemIface *p = items_[pos_++];
             com_safe_addref(p);
-            rgOut[fetched++] = p;
             ng->added.push_back(p);
+            fetched++;
         }
+        bool ok = (fetched == 0 || tt_poke_copy(rgOut, ng->added.data(), (size_t)fetched * sizeof(ElemIface *))) &&
+                  (!pcFetched || ctf_poke(pcFetched, fetched));
         guard.end();
+        if (!ok) {
+            pos_ = start_pos;
+            NextGuard::cleanup(ng);
+            return E_POINTER;
+        }
         delete ng;
-        if (pcFetched) *pcFetched = fetched;
         return fetched == ulCount ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
@@ -1449,8 +1489,14 @@ public:
                 unk_guard.end();
                 ComBox<IUnknown>::unref_holder(h);
             }
-            pvarValue->vt = VT_UNKNOWN;
-            pvarValue->punkVal = p;
+            VARIANT outv {};
+            tt_VariantInit(&outv);
+            outv.vt = VT_UNKNOWN;
+            outv.punkVal = p;
+            if (!ctf_poke(pvarValue, outv)) {
+                com_safe_release(p);
+                return E_POINTER;
+            }
             return S_OK;
         }
         if (val_.vt == VT_EMPTY) {
@@ -1460,7 +1506,10 @@ public:
         HRESULT hr = tt_VariantCopy(&snap, &val_);
         pthread_mutex_unlock(&lock_);
         if (hr != S_OK) return hr;
-        *pvarValue = snap;
+        if (!ctf_poke(pvarValue, snap)) {
+            tt_VariantClear(&snap);
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -1963,7 +2012,8 @@ class ContextImpl final : public ITfContext_ {
             if (ppRange) {
                 auto *r = new (std::nothrow) RangeImpl(o_, acp_start, acp_end);
                 if (!r) return E_OUTOFMEMORY;
-                *ppRange = r;
+                ITfRange_ *out_r = r;
+                if (!ctf_poke(ppRange, out_r)) { r->Release(); return E_POINTER; }
             }
             return S_OK;
         }
@@ -1996,7 +2046,8 @@ class ContextImpl final : public ITfContext_ {
             if (ppRange) {
                 auto *r = new (std::nothrow) RangeImpl(o_, acp_start, acp_end);
                 if (!r) return E_OUTOFMEMORY;
-                *ppRange = r;
+                ITfRange_ *out_r = r;
+                if (!ctf_poke(ppRange, out_r)) { r->Release(); return E_POINTER; }
             }
             return S_OK;
         }
@@ -2317,6 +2368,7 @@ public:
             *phrSession = E_FAIL;
             return E_INVALIDARG;
         }
+        CtfSelfPin<ContextImpl> self_pin(this);
         bool write = (dwFlags & 0x6u) == 0x6u;
         ComBox<ITextStoreACP_> acp = retain_text_store();
         if (acp) {
@@ -2333,22 +2385,24 @@ public:
                 if (shr == S_OK && (st.dwDynamicFlags & TS_SD_READONLY_)) {
                     acp_guard.end();
                     ComBox<ITextStoreACP_>::unref_holder(acp_h);
-                    *phrSession = TS_E_READONLY_;
-                    return S_OK;
+                    HRESULT ro_hr = TS_E_READONLY_;
+                    return ctf_poke(phrSession, ro_hr) ? S_OK : E_POINTER;
                 }
             }
             ComBox<ITfEditSession_> pes_box = retain_com(pes, 4);
             if (!pes_box) {
                 acp_guard.end();
                 ComBox<ITextStoreACP_>::unref_holder(acp_h);
-                *phrSession = E_FAIL;
+                HRESULT ef = E_FAIL;
+                ctf_poke(phrSession, ef);
                 return E_OUTOFMEMORY;
             }
             auto *pu = new (std::nothrow) PendingUndo{ this, 0, {} };
             if (!pu) {
                 acp_guard.end();
                 ComBox<ITextStoreACP_>::unref_holder(acp_h);
-                *phrSession = E_FAIL;
+                HRESULT ef = E_FAIL;
+                ctf_poke(phrSession, ef);
                 return E_OUTOFMEMORY;
             }
             acp_guard.end();
@@ -2383,13 +2437,13 @@ public:
             } else {
                 PendingUndo::run(pu);
             }
-            *phrSession = lock_hr;
-            return S_OK;
+            return ctf_poke(phrSession, lock_hr) ? S_OK : E_POINTER;
         }
 
         auto *u = new (std::nothrow) SessionUndo{ this, 0, false, 0, {} };
         if (!u) {
-            *phrSession = E_FAIL;
+            HRESULT ef = E_FAIL;
+            ctf_poke(phrSession, ef);
             return E_OUTOFMEMORY;
         }
         AddRef();
@@ -2421,8 +2475,7 @@ public:
         guard.back();
         guard.end();
         SessionUndo::run(u);
-        *phrSession = sess_hr;
-        return S_OK;
+        return ctf_poke(phrSession, sess_hr) ? S_OK : E_POINTER;
     }
 
     HRESULT WINAPI InWriteSession(TfClientId tid, BOOL *pfWriteSession) override
@@ -2463,20 +2516,22 @@ public:
         ComBox<ITextStoreACP_>::unref_holder(ah);
         if (hr < 0) return hr;
         if (fetched > cap) fetched = cap;
+        TF_SELECTION_ sel_out[64] {};
         for (ULONG i = 0; i < fetched; i++) {
             auto *r = new (std::nothrow) RangeImpl(this, tmp[i].acpStart, tmp[i].acpEnd);
             if (!r) {
-                for (ULONG j = 0; j < i; j++) {
-                    if (pSelection[j].range) pSelection[j].range->Release();
-                    pSelection[j].range = nullptr;
-                }
+                for (ULONG j = 0; j < i; j++) sel_out[j].range->Release();
                 return E_OUTOFMEMORY;
             }
-            pSelection[i].range = r;
-            pSelection[i].style.ase = tmp[i].style.ase;
-            pSelection[i].style.fInterimChar = tmp[i].style.fInterimChar;
+            sel_out[i].range = r;
+            sel_out[i].style.ase = tmp[i].style.ase;
+            sel_out[i].style.fInterimChar = tmp[i].style.fInterimChar;
         }
-        *pcFetched = fetched;
+        if ((fetched > 0 && !tt_poke_copy(pSelection, sel_out, (size_t)fetched * sizeof(TF_SELECTION_))) ||
+            !ctf_poke(pcFetched, fetched)) {
+            for (ULONG j = 0; j < fetched; j++) sel_out[j].range->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI SetSelection(TfEditCookie ec, ULONG ulCount, const TF_SELECTION_ *pSelection) override
@@ -2567,7 +2622,8 @@ public:
         }
         auto *r = new (std::nothrow) RangeImpl(this, end_pos, end_pos);
         if (!r) return E_OUTOFMEMORY;
-        *ppEnd = r;
+        ITfRange_ *out_r = r;
+        if (!ctf_poke(ppEnd, out_r)) { r->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetActiveView(ITfContextView_ **ppView) override
@@ -2720,8 +2776,14 @@ public:
 
         ContextImpl *ctx = new (std::nothrow) ContextImpl(tidOwner, this, std::move(acp_box), nullptr);
         if (!ctx) return E_OUTOFMEMORY;
-        *ppic = ctx;
-        *pecTextStore = punk ? 1 : 0;
+        ITfContext_ *out_c = ctx;
+        TfEditCookie ec_out = punk ? 1 : 0;
+        if (!ctf_poke(ppic, out_c) || !ctf_poke(pecTextStore, ec_out)) {
+            ITfContext_ *z = nullptr;
+            ctf_poke(ppic, z);
+            ctx->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 
@@ -2736,7 +2798,11 @@ public:
         pthread_mutex_lock(&lock_);
         c = stack_[0] ? stack_[0] : (!initialized_ ? initial_ctx_ : ComBox<ITfContext_>{});
         pthread_mutex_unlock(&lock_);
-        if (c) { com_safe_addref(c->ptr); *ppic = c->ptr; }
+        if (c) {
+            ITfContext_ *p = c->ptr;
+            com_safe_addref(p);
+            if (!ctf_poke(ppic, p)) { com_safe_release(p); return E_POINTER; }
+        }
         return S_OK;
     }
 
@@ -2748,7 +2814,11 @@ public:
         pthread_mutex_lock(&lock_);
         c = stack_[1] ? stack_[1] : (stack_[0] ? stack_[0] : (!initialized_ ? initial_ctx_ : ComBox<ITfContext_>{}));
         pthread_mutex_unlock(&lock_);
-        if (c) { com_safe_addref(c->ptr); *ppic = c->ptr; }
+        if (c) {
+            ITfContext_ *p = c->ptr;
+            com_safe_addref(p);
+            if (!ctf_poke(ppic, p)) { com_safe_release(p); return E_POINTER; }
+        }
         return S_OK;
     }
 
@@ -2969,6 +3039,7 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI AdviseSink(const GUID &riid, IUnknown *punk, DWORD *pdwCookie) override
         {
+            CtfSelfPin<ThreadMgrImpl> self_pin(owner_);
             GUID iid{};
             if (SinkTable::read_refguid(riid, &iid) && iid == IID_ITfUIElementSink_) {
                 typedef HRESULT (WINAPI *cgat_t)(int *, int *);
@@ -2997,6 +3068,7 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
             if (!punk || !tt_probe_com_iface(punk, 3, true)) return E_INVALIDARG;
             GUID iid;
             if (!SinkTable::read_refguid(riid, &iid)) return E_INVALIDARG;
+            CtfSelfPin<ThreadMgrImpl> self_pin(o_);
             void *q = nullptr;
             HRESULT qhr = E_NOINTERFACE;
             {
@@ -3705,8 +3777,9 @@ public:
         f = focus_;
         pthread_mutex_unlock(&lock_);
         if (!f) return S_FALSE;
-        com_safe_addref(f->ptr);
-        *ppdimFocus = f->ptr;
+        ITfDocumentMgr_ *p = f->ptr;
+        com_safe_addref(p);
+        if (!ctf_poke(ppdimFocus, p)) { com_safe_release(p); return E_POINTER; }
         return S_OK;
     }
 
@@ -3770,11 +3843,12 @@ public:
         pthread_mutex_unlock(&g_dm_ctx_lock);
         new_box.reset(); /* drop extra ref if owned */
         if (prev_ext) {
-            com_safe_addref(prev_ext->ptr);
-            *ppdimPrev = prev_ext->ptr;
+            ITfDocumentMgr_ *p = prev_ext->ptr;
+            com_safe_addref(p);
             prev_ext.reset();
-        } else {
-            *ppdimPrev = prev_owned;
+            if (!ctf_poke(ppdimPrev, p)) { com_safe_release(p); return E_POINTER; }
+        } else if (prev_owned) {
+            if (!ctf_poke(ppdimPrev, prev_owned)) { prev_owned->Release(); return E_POINTER; }
         }
         ensure_cbt_hook();
         if (hwnd) {
@@ -4752,8 +4826,15 @@ public:
         }
         sa_guard.end();
         self_guard.end();
-        pvarValue->vt = (VARTYPE)(VT_ARRAY | VT_VARIANT);
-        pvarValue->parray = sa;
+        VARIANT outv {};
+        tt_VariantInit(&outv);
+        outv.vt = (VARTYPE)(VT_ARRAY | VT_VARIANT);
+        outv.parray = sa;
+        if (!ctf_poke(pvarValue, outv)) {
+            psad(sa);
+            Release();
+            return E_POINTER;
+        }
         Release();
         return S_OK;
     }
@@ -5315,7 +5396,8 @@ HRESULT WINAPI ContextImpl::CreateRangeBackup(TfEditCookie ec, ITfRange_ *pRange
     self_guard.end();
     Release();
     if (!bk) return E_OUTOFMEMORY;
-    *ppBackup = bk;
+    ITfRangeBackup_ *out_bk = bk;
+    if (!ctf_poke(ppBackup, out_bk)) { bk->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -5546,6 +5628,7 @@ DocumentMgrImpl::~DocumentMgrImpl()
 HRESULT WINAPI DocumentMgrImpl::Push(ITfContext_ *pic)
 {
     if (!pic || !tt_probe_com_iface(pic, 3, true)) return E_INVALIDARG;
+    CtfSelfPin<DocumentMgrImpl> self_pin(this);
     void *q = nullptr;
     HRESULT qhr = E_NOINTERFACE;
     {
@@ -6751,7 +6834,10 @@ public:
             copy_guard.end();
         }
         delete copy;
-        *ppItem = found;
+        if (!ctf_poke(ppItem, found)) {
+            com_safe_release(found);
+            return E_POINTER;
+        }
         return found ? S_OK : S_FALSE;
     }
 
@@ -6792,7 +6878,10 @@ public:
         if (c == TF_INVALID_COOKIE_) c = next_cookie_++;
         item_sinks_.push_back({ c, g, std::move(box) });
         pthread_mutex_unlock(&lock_);
-        *pdwCookie = c;
+        if (!ctf_poke(pdwCookie, c)) {
+            UnadviseItemSink(c);
+            return E_POINTER;
+        }
         return S_OK;
     }
 
@@ -6862,26 +6951,29 @@ public:
         pthread_mutex_unlock(&lock_);
 
         ULONG take = (ULONG)std::min((size_t)ulCount, copy->size());
+        HRESULT poke_hr = S_OK;
         {
             tt::UnwindUndo copy_guard(copy, [](void *p) { delete static_cast<std::vector<ComBox<ITfLangBarItem_>> *>(p); });
             for (ULONG idx = 0; idx < take; idx++) {
                 ITfLangBarItem_ *item = (*copy)[idx]->ptr;
                 if (pInfo) {
-                    memset(&pInfo[idx], 0, sizeof(TF_LANGBARITEMINFO_));
+                    TF_LANGBARITEMINFO_ info {};
                     if (tt_probe_com_iface(item, 4, true)) {
                         tt::AppCall app;
-                        item->GetInfo(&pInfo[idx]);
+                        item->GetInfo(&info);
                     }
+                    if (!tt_poke_copy(&pInfo[idx], &info, sizeof info)) { poke_hr = E_POINTER; break; }
                 }
                 if (pdwStatus) {
-                    pdwStatus[idx] = 0;
+                    DWORD st = 0;
                     if (tt_probe_com_iface(item, 5, true)) {
                         tt::AppCall app;
-                        item->GetStatus(&pdwStatus[idx]);
+                        item->GetStatus(&st);
                     }
+                    if (!tt_poke_copy(&pdwStatus[idx], &st, sizeof st)) { poke_hr = E_POINTER; break; }
                 }
             }
-            if (ppItem) {
+            if (poke_hr == S_OK && ppItem) {
                 struct AddedGuard {
                     ITfLangBarItem_ **out;
                     std::vector<ITfLangBarItem_ *> added;
@@ -6891,8 +6983,9 @@ public:
                         auto rem = std::move(g->added);
                         ITfLangBarItem_ **dst = g->out;
                         delete g;
+                        ITfLangBarItem_ *z = nullptr;
                         for (size_t i = 0; i < rem.size(); i++) {
-                            if (tt_mem_writable(&dst[i], sizeof(dst[i]))) dst[i] = nullptr;
+                            tt_poke_copy(&dst[i], &z, sizeof z);
                             com_safe_release(rem[i]);
                         }
                     }
@@ -6903,17 +6996,24 @@ public:
                 for (ULONG idx = 0; idx < take; idx++) {
                     ITfLangBarItem_ *item = (*copy)[idx]->ptr;
                     com_safe_addref(item);
-                    ppItem[idx] = item;
                     ag->added.push_back(item);
                 }
+                bool ok = (take == 0 || tt_poke_copy(ppItem, ag->added.data(), (size_t)take * sizeof(ITfLangBarItem_ *))) &&
+                          (!pcFetched || ctf_poke(pcFetched, take));
                 add_guard.end();
-                delete ag;
+                if (!ok) {
+                    AddedGuard::cleanup(ag);
+                    poke_hr = E_POINTER;
+                } else {
+                    delete ag;
+                }
+            } else if (poke_hr == S_OK && pcFetched && !ctf_poke(pcFetched, take)) {
+                poke_hr = E_POINTER;
             }
             copy_guard.end();
         }
         delete copy;
-        if (pcFetched) *pcFetched = take;
-        return S_OK;
+        return poke_hr;
     }
 
     HRESULT WINAPI AdviseItemsSink(ULONG ulCount, ITfLangBarItemSink_ **ppunk,
@@ -6927,12 +7027,21 @@ public:
             __builtin_mul_overflow((size_t)ulCount, sizeof(DWORD), &b3) ||
             !tt_mem_readable(ppunk, b1) || !tt_mem_readable(pguidItem, b2) || !tt_mem_writable(pdwCookie, b3))
             return E_INVALIDARG;
+        std::vector<ITfLangBarItemSink_ *> sinks(ulCount);
+        std::vector<GUID> guids(ulCount);
+        std::vector<DWORD> cookies(ulCount, TF_INVALID_COOKIE_);
+        memcpy(sinks.data(), ppunk, b1);
+        memcpy(guids.data(), pguidItem, b2);
         for (ULONG i = 0; i < ulCount; i++) {
-            HRESULT hr = AdviseItemSink(ppunk[i], &pdwCookie[i], pguidItem[i]);
+            HRESULT hr = AdviseItemSink(sinks[i], &cookies[i], guids[i]);
             if (hr != S_OK) {
-                for (ULONG j = 0; j < i; j++) UnadviseItemSink(pdwCookie[j]);
+                for (ULONG j = 0; j < i; j++) UnadviseItemSink(cookies[j]);
                 return hr;
             }
+        }
+        if (!tt_poke_copy(pdwCookie, cookies.data(), b3)) {
+            for (ULONG j = 0; j < ulCount; j++) UnadviseItemSink(cookies[j]);
+            return E_POINTER;
         }
         return S_OK;
     }
@@ -6984,7 +7093,10 @@ public:
         if (c == TF_INVALID_COOKIE_) c = next_cookie_++;
         sinks_.push_back({ c, std::move(box) });
         pthread_mutex_unlock(&lock_);
-        *pdwCookie = c;
+        if (!ctf_poke(pdwCookie, c)) {
+            UnAdviseEventSink(c);
+            return E_POINTER;
+        }
         return S_OK;
     }
 

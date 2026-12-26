@@ -54,6 +54,7 @@
 #include <deque>
 #include <memory>
 #include <new>
+#include <unordered_map>
 #include <unordered_set>
 #include <wctype.h>
 
@@ -4157,18 +4158,89 @@ Fn ts_host_slot(re_ITextHost *h, Fn re_ITextHostVtbl::*m)
 extern const re_IUnknownVtbl ts_inner_vtbl;
 extern const re_IUnknownVtbl host_unk_vtbl;
 
+/* SIB-H15P4-5: track live text_services::inner_unk and re_ole_host::unk instances so
+ * spoofed guest objects copying &ts_inner_vtbl / &host_unk_vtbl cannot downcast/corrupt memory. */
+struct ReLiveUnk {
+    const re_IUnknownVtbl *vtbl;
+    LONG *ref;
+    void (*destroy)(re_IUnknown *);
+};
+pthread_mutex_t g_re_unk_mu = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<const re_IUnknown *, ReLiveUnk> g_re_live_unks;
+
+void re_unk_register(const re_IUnknown *u, const re_IUnknownVtbl *vt, LONG *ref, void (*destroy)(re_IUnknown *))
+{
+    tt::ScopedLock lk(g_re_unk_mu);
+    g_re_live_unks[u] = { vt, ref, destroy };
+}
+void re_unk_unregister(const re_IUnknown *u)
+{
+    tt::ScopedLock lk(g_re_unk_mu);
+    g_re_live_unks.erase(u);
+}
+bool re_unk_try_addref(re_IUnknown *u, const void *vt, ULONG *ret_out)
+{
+    tt::ScopedLock lk(g_re_unk_mu);
+    auto it = g_re_live_unks.find(u);
+    if (it == g_re_live_unks.end() || it->second.vtbl != vt) return false;
+    LONG cur = __atomic_load_n(it->second.ref, __ATOMIC_RELAXED);
+    while (cur > 0) {
+        if (__atomic_compare_exchange_n(it->second.ref, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            if (ret_out) *ret_out = (ULONG)(cur + 1);
+            return true;
+        }
+    }
+    return false;
+}
+ULONG re_unk_checked_release(re_IUnknown *u, const void *vt)
+{
+    void (*destroy)(re_IUnknown *) = nullptr;
+    LONG next = 0;
+    {
+        tt::ScopedLock lk(g_re_unk_mu);
+        auto it = g_re_live_unks.find(u);
+        if (it == g_re_live_unks.end() || it->second.vtbl != vt) return 0;
+        LONG cur = __atomic_load_n(it->second.ref, __ATOMIC_RELAXED);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(it->second.ref, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                next = cur - 1;
+                if (next == 0) {
+                    destroy = it->second.destroy;
+                    g_re_live_unks.erase(it);
+                }
+                break;
+            }
+        }
+        if (cur == 0) return 0;
+    }
+    if (destroy) destroy(u);
+    return (ULONG)next;
+}
+
 HRESULT re_outer_qi(re_IUnknown *u, const GUID *iid, void **out)
 {
     void *vt = nullptr;
     if (!u || !tt_peek_ptr(u, &vt) || !vt) {
-        if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr;
+        if (out) { void *z = nullptr; tt_poke_copy(out, &z, sizeof z); }
         return (HRESULT)0x8000FFFF;
     }
-    if (vt == &ts_inner_vtbl || vt == &host_unk_vtbl)
-        return ((const re_IUnknownVtbl *)vt)->QueryInterface(u, iid, out);
+    if (vt == &ts_inner_vtbl || vt == &host_unk_vtbl) {
+        if (!re_unk_try_addref(u, vt, nullptr)) {
+            if (out) { void *z = nullptr; tt_poke_copy(out, &z, sizeof z); }
+            return (HRESULT)0x8000FFFF;
+        }
+        auto *v = (const re_IUnknownVtbl *)vt;
+        tt::UnwindUndo pin_undo(u, vt == &ts_inner_vtbl
+            ? [](void *p) { re_unk_checked_release((re_IUnknown *)p, &ts_inner_vtbl); }
+            : [](void *p) { re_unk_checked_release((re_IUnknown *)p, &host_unk_vtbl); });
+        HRESULT hr = v->QueryInterface(u, iid, out);
+        pin_undo.end();
+        re_unk_checked_release(u, vt);
+        return hr;
+    }
     auto fn = ts_unk_slot(u, &re_IUnknownVtbl::QueryInterface);
     if (!fn) {
-        if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr;
+        if (out) { void *z = nullptr; tt_poke_copy(out, &z, sizeof z); }
         return (HRESULT)0x8000FFFF;
     }
     tt::AppCall app;
@@ -4179,11 +4251,8 @@ bool re_outer_addref_checked(re_IUnknown *u, ULONG *ret_out = nullptr)
 {
     void *vt = nullptr;
     if (!u || !tt_peek_ptr(u, &vt) || !vt) return false;
-    if (vt == &ts_inner_vtbl || vt == &host_unk_vtbl) {
-        ULONG r = ((const re_IUnknownVtbl *)vt)->AddRef(u);
-        if (ret_out) *ret_out = r;
-        return true;
-    }
+    if (vt == &ts_inner_vtbl || vt == &host_unk_vtbl)
+        return re_unk_try_addref(u, vt, ret_out);
     auto fn = ts_unk_slot(u, &re_IUnknownVtbl::AddRef);
     if (!fn) return false;
     ULONG r;
@@ -4203,7 +4272,7 @@ ULONG re_outer_release(re_IUnknown *u)
     void *vt = nullptr;
     if (!u || !tt_peek_ptr(u, &vt) || !vt) return 0;
     if (vt == &ts_inner_vtbl || vt == &host_unk_vtbl)
-        return ((const re_IUnknownVtbl *)vt)->Release(u);
+        return re_unk_checked_release(u, vt);
     auto fn = ts_unk_slot(u, &re_IUnknownVtbl::Release);
     if (!fn) return 0;
     tt::AppCall app;
@@ -4256,15 +4325,21 @@ ULONG WINAPI ts_inner_addref(re_IUnknown *iface)
     return (ULONG)__atomic_add_fetch(&s->ref, 1, __ATOMIC_RELAXED);
 }
 void tom_doc_destroy(TomDocAdapter *d);
+void ts_inner_destroy(re_IUnknown *iface)
+{
+    text_services *s = ts_from_unk(iface);
+    re_ole_cleanup(&s->editor);
+    tom_doc_destroy(s->doc_iface);
+    free_fonts(&s->editor);
+    delete s;
+}
 ULONG WINAPI ts_inner_release(re_IUnknown *iface)
 {
     text_services *s = ts_from_unk(iface);
     LONG r = __atomic_sub_fetch(&s->ref, 1, __ATOMIC_ACQ_REL);
     if (r == 0) {
-        re_ole_cleanup(&s->editor);
-        tom_doc_destroy(s->doc_iface);
-        free_fonts(&s->editor);
-        delete s;
+        re_unk_unregister(&s->inner_unk);
+        ts_inner_destroy(iface);
     }
     return (ULONG)r;
 }
@@ -4604,7 +4679,7 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         hr = 1; /* S_FALSE */
         break;
     }
-    if (plres && tt_mem_writable(plres, sizeof(*plres))) *plres = res;
+    if (plres) tt_poke_copy(plres, &res, sizeof res);
     return hr;
 }
 
@@ -5627,7 +5702,7 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
         if (!live()) return E_CO_RELEASED;
         if (v == -9999999.0f) return S_OK;
         if (!tom_valid_f(v) || !(v >= 0.0f)) return E_INVALIDARG;
-        cf.kerning = (uint16_t)std::clamp<int>((int)(v * 20.0f + 0.5f), 0, 0xFFFF);
+        cf.kerning = (uint16_t)std::clamp(v * 20.0f + 0.5f, 0.0f, 65535.0f);
         commit(TF_KERNING);
         return S_OK;
     }
@@ -5725,7 +5800,7 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
         if (!live()) return E_CO_RELEASED;
         if (v == -9999999.0f) return S_OK;
         if (!tom_valid_f(v)) return E_INVALIDARG;
-        cf.spacing = (int16_t)std::clamp<int>((int)(v >= 0.0f ? (v * 20.0f + 0.5f) : (v * 20.0f - 0.5f)), -32768, 32767);
+        cf.spacing = (int16_t)std::clamp(v >= 0.0f ? (v * 20.0f + 0.5f) : (v * 20.0f - 0.5f), -32768.0f, 32767.0f);
         commit(TF_SPACING);
         return S_OK;
     }
@@ -6352,9 +6427,9 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
             { tt::AppCall app; hr = tf->GetPosition(&fv); }
             if (hr == S_OK && fv != -9999999.0f && tom_valid_f(fv)) { mask |= TF_POSITION; src.offset = (int32_t)(fv >= 0.0f ? (fv * 20.0f + 0.5f) : (fv * 20.0f - 0.5f)); }
             { tt::AppCall app; hr = tf->GetKerning(&fv); }
-            if (hr == S_OK && fv != -9999999.0f && tom_valid_f(fv) && fv >= 0.0f) { mask |= TF_KERNING; src.kerning = (uint16_t)std::clamp<int>((int)(fv * 20.0f + 0.5f), 0, 0xFFFF); }
+            if (hr == S_OK && fv != -9999999.0f && tom_valid_f(fv) && fv >= 0.0f) { mask |= TF_KERNING; src.kerning = (uint16_t)std::clamp(fv * 20.0f + 0.5f, 0.0f, 65535.0f); }
             { tt::AppCall app; hr = tf->GetSpacing(&fv); }
-            if (hr == S_OK && fv != -9999999.0f && tom_valid_f(fv)) { mask |= TF_SPACING; src.spacing = (int16_t)std::clamp<int>((int)(fv >= 0.0f ? (fv * 20.0f + 0.5f) : (fv * 20.0f - 0.5f)), -32768, 32767); }
+            if (hr == S_OK && fv != -9999999.0f && tom_valid_f(fv)) { mask |= TF_SPACING; src.spacing = (int16_t)std::clamp(fv >= 0.0f ? (fv * 20.0f + 0.5f) : (fv * 20.0f - 0.5f), -32768.0f, 32767.0f); }
             { tt::AppCall app; hr = tf->GetLanguageID(&lv); }
             if (hr == S_OK && lv != -9999999) { mask |= TF_LANG; src.lcid = (uint32_t)lv; }
             { tt::AppCall app; hr = tf->GetWeight(&lv); }
@@ -6565,7 +6640,10 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         if (!ed) return E_CO_RELEASED;
         get_bounds(lo, hi);
         bool in = (lo >= a && hi <= b && (lo < b || (lo == hi && lo == b)));
-        if (pb) *pb = in ? -1 : 0;
+        if (pb) {
+            LONG val = in ? -1 : 0;
+            if (!tt_poke_copy(pb, &val, sizeof val)) return E_POINTER;
+        }
         return in ? S_OK : S_FALSE;
     }
     HRESULT WINAPI InStory(tt_tom::ITextRange_ *r, LONG *pb) override
@@ -6605,7 +6683,10 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         if (!ed) return E_CO_RELEASED;
         get_bounds(lo, hi);
         bool eq = (lo == a && hi == b);
-        if (pb) *pb = eq ? -1 : 0;
+        if (pb) {
+            LONG val = eq ? -1 : 0;
+            if (!tt_poke_copy(pb, &val, sizeof val)) return E_POINTER;
+        }
         return eq ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Select() override
@@ -7942,7 +8023,10 @@ HRESULT WINAPI ole_GetClipboardData(re_IRichEditOle *iface, CHARRANGE_ *chrg, DW
         }
         if (tt_probe_com_iface(cb, 3, true)) { tt::AppCall app; cb->Release(); }
         if (hr != E_NOTIMPL) {
-            if (hr >= 0) *pp = cb_obj;
+            if (hr >= 0 && !tt_poke_copy(pp, &cb_obj, sizeof cb_obj)) {
+                if (cb_obj && tt_probe_com_iface(cb_obj, 3, true)) { tt::AppCall app; ((tt::IUnknown *)cb_obj)->Release(); }
+                return E_POINTER;
+            }
             return hr;
         }
         e = iface->ed;
@@ -7959,7 +8043,8 @@ HRESULT WINAPI ole_GetClipboardData(re_IRichEditOle *iface, CHARRANGE_ *chrg, DW
     obj->atext = cp_encode(0, obj->utext);
     obj->rtf = rtf_write(e->d, lo, hi);
     obj->cf_rtf = rtf_format();
-    *pp = static_cast<tt_tom::IDataObject_ *>(obj);
+    void *pobj = static_cast<tt_tom::IDataObject_ *>(obj);
+    if (!tt_poke_copy(pp, &pobj, sizeof pobj)) { obj->Release(); return E_POINTER; }
     return S_OK;
 }
 HRESULT WINAPI ole_ImportDataObject(re_IRichEditOle *iface, void *lpdataobj, WORD cf, HANDLE)
@@ -8061,7 +8146,7 @@ struct re_ole_host {
 re_ole_host *host_from_unk(re_IUnknown *u) { return (re_ole_host *)((char *)u - offsetof(re_ole_host, unk)); }
 HRESULT WINAPI host_qi(re_IUnknown *iface, const GUID *iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
     *out = nullptr;
     if (!iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
     re_ole_host *h = host_from_unk(iface);
@@ -8077,13 +8162,19 @@ ULONG WINAPI host_addref(re_IUnknown *iface)
 {
     return (ULONG)__atomic_add_fetch(&host_from_unk(iface)->ref, 1, __ATOMIC_RELAXED);
 }
+void host_destroy(re_IUnknown *iface)
+{
+    re_ole_host *h = host_from_unk(iface);
+    delete h->doc_iface;
+    delete h;
+}
 ULONG WINAPI host_release(re_IUnknown *iface)
 {
     re_ole_host *h = host_from_unk(iface);
     LONG r = __atomic_sub_fetch(&h->ref, 1, __ATOMIC_ACQ_REL);
     if (r == 0) {
-        delete h->doc_iface;
-        delete h;
+        re_unk_unregister(&h->unk);
+        host_destroy(iface);
     }
     return (ULONG)r;
 }
@@ -8104,6 +8195,7 @@ LRESULT re_get_ole_interface(re *e, void **out)
         h->doc_iface = new (std::nothrow) TomDocAdapter(e, &h->unk);
         if (!h->doc_iface) { delete h; return 0; }
         h->ref = 1; /* control holds 1 reference; caller gets +1 below -> ref == 2 */
+        re_unk_register(&h->unk, &host_unk_vtbl, &h->ref, host_destroy);
         e->ole_host = h;
     }
     auto *h = (re_ole_host *)e->ole_host;
@@ -8206,6 +8298,7 @@ static WINAPI LONG tt_CreateTextServices(void *outer, void *host, void **out)
     if (!s->doc_iface) { delete s; return (LONG)0x8007000E; }
     s->host = th;
     s->ref = 1;
+    re_unk_register(&s->inner_unk, &ts_inner_vtbl, &s->ref, ts_inner_destroy);
     tt::UnwindUndo ts_undo(s, [](void *p) { ts_inner_release(&static_cast<text_services *>(p)->inner_unk); });
     s->in_place_active = false;
     s->ui_active = false;
@@ -8250,8 +8343,13 @@ static WINAPI LONG tt_CreateTextServices(void *outer, void *host, void **out)
         }
     }
     ts_sync_host_rect(s, nullptr);
+    void *unk_out = &s->inner_unk;
+    if (!tt_poke_copy(out, &unk_out, sizeof unk_out)) {
+        ts_undo.end();
+        ts_inner_release(&s->inner_unk);
+        return (LONG)0x80004003; /* E_POINTER */
+    }
     ts_undo.end();
-    *out = &s->inner_unk;
     return 0; /* S_OK */
 }
 static WINAPI BOOL tt_REExtendedRegisterClass(void) { tt_richedit_attach("riched20"); return TRUE; }

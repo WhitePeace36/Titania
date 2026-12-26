@@ -15193,3 +15193,9 @@ src/taskschd.cpp                     ^test_h15_cln_e_1440\b
 src/ieframe_webbrowser.cpp           ^test_h15_cln_e_1440\b
 src/shell32_ui.cpp                   ^test_h15_cln_e_1440\b
 tests/test_h15_cln_e_1440.c          ^test_h15_cln_e_1440\b
+# test_h15_cln_d_1440: Hunt-15 Sibling Cleanup D (richedit, uiautomation, msctf, hlink)
+src/richedit.cpp                     ^test_h15_cln_d_1440\b
+src/uiautomation.cpp                 ^test_h15_cln_d_1440\b
+src/msctf.cpp                        ^test_h15_cln_d_1440\b
+src/hlink.cpp                        ^test_h15_cln_d_1440\b
+tests/test_h15_cln_d_1440.c          ^test_h15_cln_d_1440\b
