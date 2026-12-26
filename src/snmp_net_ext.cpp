@@ -654,11 +654,11 @@ public:
         tt::ComBoxNode<IWSDUdpAddressObj> *l = local_, *r = remote_;
         local_ = nullptr;
         remote_ = nullptr;
+        pthread_mutex_destroy(&mu_);
         tt::UnwindUndo r_u(r, release_node);
         if (l) l->release();
         r_u.end();
         if (r) r->release();
-        pthread_mutex_destroy(&mu_);
     }
     WsdUdpMsgParamsImpl(const WsdUdpMsgParamsImpl &) = delete;
     WsdUdpMsgParamsImpl &operator=(const WsdUdpMsgParamsImpl &) = delete;
@@ -702,6 +702,10 @@ public:
         return hr;
     }
     HRESULT WINAPI SetLocalAddress(IWSDUdpAddressObj *pAddr) override {
+        struct SelfRef { WsdUdpMsgParamsImpl *o; ~SelfRef() { if (o) o->Release(); } };
+        AddRef();
+        SelfRef self_ref{this};
+        tt::UnwindUndo self_u(this, [](void *x) { static_cast<WsdUdpMsgParamsImpl *>(x)->Release(); });
         tt::ComBoxNode<IWSDUdpAddressObj> *next = nullptr;
         if (pAddr) {
             if (!com_ptr_readable(pAddr)) return HR_E_INVALIDARG_;
@@ -741,6 +745,10 @@ public:
         return hr;
     }
     HRESULT WINAPI SetRemoteAddress(IWSDUdpAddressObj *pAddr) override {
+        struct SelfRef { WsdUdpMsgParamsImpl *o; ~SelfRef() { if (o) o->Release(); } };
+        AddRef();
+        SelfRef self_ref{this};
+        tt::UnwindUndo self_u(this, [](void *x) { static_cast<WsdUdpMsgParamsImpl *>(x)->Release(); });
         tt::ComBoxNode<IWSDUdpAddressObj> *next = nullptr;
         if (pAddr) {
             if (!com_ptr_readable(pAddr)) return HR_E_INVALIDARG_;
@@ -896,6 +904,7 @@ public:
     ~WsdHttpMsgParamsImpl() {
         tt::ComBoxNode<IWSDUnknown> *l = local_, *r = remote_, *c = ctx_;
         local_ = remote_ = ctx_ = nullptr;
+        pthread_mutex_destroy(&mu_);
         tt::UnwindUndo c_u(c, release_node);
         tt::UnwindUndo r_u(r, release_node);
         if (l) l->release();
@@ -903,7 +912,6 @@ public:
         if (r) r->release();
         c_u.end();
         if (c) c->release();
-        pthread_mutex_destroy(&mu_);
     }
     WsdHttpMsgParamsImpl(const WsdHttpMsgParamsImpl &) = delete;
     WsdHttpMsgParamsImpl &operator=(const WsdHttpMsgParamsImpl &) = delete;
@@ -943,6 +951,10 @@ public:
         return hr;
     }
     HRESULT WINAPI SetLocalAddress(IWSDUnknown *pAddr) override {
+        struct SelfRef { WsdHttpMsgParamsImpl *o; ~SelfRef() { if (o) o->Release(); } };
+        AddRef();
+        SelfRef self_ref{this};
+        tt::UnwindUndo self_u(this, [](void *x) { static_cast<WsdHttpMsgParamsImpl *>(x)->Release(); });
         tt::ComBoxNode<IWSDUnknown> *next = nullptr;
         if (pAddr) {
             if (!com_ptr_readable(pAddr)) return HR_E_INVALIDARG_;
@@ -974,6 +986,10 @@ public:
         return hr;
     }
     HRESULT WINAPI SetRemoteAddress(IWSDUnknown *pAddr) override {
+        struct SelfRef { WsdHttpMsgParamsImpl *o; ~SelfRef() { if (o) o->Release(); } };
+        AddRef();
+        SelfRef self_ref{this};
+        tt::UnwindUndo self_u(this, [](void *x) { static_cast<WsdHttpMsgParamsImpl *>(x)->Release(); });
         tt::ComBoxNode<IWSDUnknown> *next = nullptr;
         if (pAddr) {
             if (!com_ptr_readable(pAddr)) return HR_E_INVALIDARG_;
@@ -1034,6 +1050,10 @@ public:
         return HR_OK_;
     }
     HRESULT WINAPI SetContext(IWSDUnknown *pContext) override {
+        struct SelfRef { WsdHttpMsgParamsImpl *o; ~SelfRef() { if (o) o->Release(); } };
+        AddRef();
+        SelfRef self_ref{this};
+        tt::UnwindUndo self_u(this, [](void *x) { static_cast<WsdHttpMsgParamsImpl *>(x)->Release(); });
         tt::ComBoxNode<IWSDUnknown> *next = nullptr;
         if (pContext) {
             if (!com_ptr_readable(pContext)) return HR_E_INVALIDARG_;
@@ -1096,8 +1116,10 @@ public:
         if (ctx_) { tt::AppCall ac; ctx_->AddRef(); }
     }
     ~WsdDiscoveryProviderImpl() {
-        if (ctx_) { tt::AppCall ac; ctx_->Release(); }
+        IWSDXMLContextObj *c = ctx_;
+        ctx_ = nullptr;
         pthread_mutex_destroy(&mu_);
+        tt::com_release_safe(c);
     }
     HRESULT WINAPI QueryInterface(const GUID_WSD *riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return HR_E_POINTER_;
@@ -1993,9 +2015,13 @@ public:
         listen_fd_ = -1;
         if (wfd >= 0) close(wfd);
         if (rfd >= 0) close(rfd);
-        old_sinks.clear();
-        if (ctx_) { tt::AppCall ac; ctx_->Release(); }
+        IWSDXMLContextObj *c = ctx_;
+        ctx_ = nullptr;
         pthread_mutex_destroy(&mu_);
+        tt::UnwindUndo ctx_u(c, [](void *x) { tt::com_release_safe((IWSDXMLContextObj *)x); });
+        old_sinks.clear();
+        ctx_u.end();
+        tt::com_release_safe(c);
     }
     HRESULT WINAPI QueryInterface(const GUID_WSD *riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return HR_E_POINTER_;
@@ -2126,14 +2152,29 @@ public:
             IWSDUdpAddressObj *ra = nullptr;
             HRESULT hr = HR_E_FAIL_;
             { tt::AppCall ac; hr = mp->GetRemoteAddress(&ra); }
-            if (hr == HR_OK_ && ra && tt_probe_com_iface(ra, 12, true)) {
-                BYTE win_sa[128] = {};
-                HRESULT ghr = HR_E_FAIL_;
-                { tt::AppCall ac; ghr = ra->GetSockaddr(win_sa); }
-                { tt::AppCall ac; ra->Release(); }
-                if (ghr == HR_OK_) wsd_send_unicast(win_sa, xml);
-            } else if (ra && tt_probe_com_iface(ra, 3, true)) {
-                tt::AppCall ac; ra->Release();
+            if (ra) {
+                tt::UnwindUndo ra_u(ra, [](void *x) { tt::com_release_safe((IWSDUdpAddressObj *)x); });
+                if (hr == HR_OK_ && tt_probe_com_iface(ra, 12, true)) {
+                    auto *win_sa = (BYTE *)tt_heap_alloc(128, true);
+                    if (win_sa) {
+                        tt::UnwindUndo sa_u(win_sa, [](void *x) { tt_heap_free(x); });
+                        HRESULT ghr = HR_E_FAIL_;
+                        { tt::AppCall ac; ghr = ra->GetSockaddr(win_sa); }
+                        BYTE local_sa[128];
+                        memcpy(local_sa, win_sa, sizeof(local_sa));
+                        sa_u.end();
+                        tt_heap_free(win_sa);
+                        ra_u.end();
+                        tt::com_release_safe(ra);
+                        if (ghr == HR_OK_) wsd_send_unicast(local_sa, xml);
+                    } else {
+                        ra_u.end();
+                        tt::com_release_safe(ra);
+                    }
+                } else {
+                    ra_u.end();
+                    tt::com_release_safe(ra);
+                }
             }
         }
         return HR_OK_;
@@ -2197,7 +2238,7 @@ static void wsd_attach_locked(LinkedPool &pool, void *parent, void *child)
 
 static void *wsd_linked_alloc(void *parent, size_t cb)
 {
-    void *mem = calloc(1, cb ? cb : 1);
+    void *mem = tt_heap_alloc(cb ? cb : 1, true);
     if (!mem) return nullptr;
     auto &pool = wsd_pool();
     tt::ScopedLock lk(pool.mu);
@@ -2226,7 +2267,7 @@ static void wsd_linked_free(void *ptr)
             to_free.push_back(cur);
         }
     }
-    for (void *p : to_free) free(p);
+    for (void *p : to_free) tt_heap_free(p);
 }
 
 static void wsd_linked_attach(void *parent, void *child)

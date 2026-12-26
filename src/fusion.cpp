@@ -11,7 +11,9 @@
  */
 #include "titania.h"
 #include "util/code_ptr.h"
+#include "util/com_box.h"
 #include "util/dir_rm.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/pe_view.h"
 #include "util/str_conv.h"
@@ -1079,19 +1081,31 @@ static void reg_delete_empty_subkey_locked(const AsmIdentity &id)
 }
 
 class InstallReferenceItemImpl final : public tt::Com<InstallReferenceItemImpl, IInstallReferenceItem_> {
-    FUSION_INSTALL_REFERENCE_ ref_{};
-    std::u16string id_;
-    std::u16string data_;
+    FUSION_INSTALL_REFERENCE_ *ref_ = nullptr;
 public:
     explicit InstallReferenceItemImpl(const StoredInstallRef &s)
-        : id_(s.identifier), data_(s.non_canonical)
     {
-        ref_.cbSize = sizeof(FUSION_INSTALL_REFERENCE_);
-        ref_.dwFlags = s.flags;
-        ref_.guidScheme = s.scheme;
-        ref_.szIdentifier = id_.empty() ? nullptr : (const WCHAR *)id_.c_str();
-        ref_.szNonCannonicalData = data_.empty() ? nullptr : (const WCHAR *)data_.c_str();
+        size_t id_bytes = s.identifier.empty() ? 0 : (s.identifier.size() + 1) * sizeof(WCHAR);
+        size_t data_bytes = s.non_canonical.empty() ? 0 : (s.non_canonical.size() + 1) * sizeof(WCHAR);
+        size_t total = sizeof(FUSION_INSTALL_REFERENCE_) + id_bytes + data_bytes;
+        ref_ = (FUSION_INSTALL_REFERENCE_ *)tt_heap_alloc(total, true);
+        if (!ref_) return;
+        ref_->cbSize = sizeof(FUSION_INSTALL_REFERENCE_);
+        ref_->dwFlags = s.flags;
+        ref_->guidScheme = s.scheme;
+        uint8_t *tail = (uint8_t *)ref_ + sizeof(FUSION_INSTALL_REFERENCE_);
+        if (id_bytes) {
+            memcpy(tail, s.identifier.data(), s.identifier.size() * sizeof(WCHAR));
+            ref_->szIdentifier = (const WCHAR *)tail;
+            tail += id_bytes;
+        }
+        if (data_bytes) {
+            memcpy(tail, s.non_canonical.data(), s.non_canonical.size() * sizeof(WCHAR));
+            ref_->szNonCannonicalData = (const WCHAR *)tail;
+        }
     }
+    ~InstallReferenceItemImpl() { if (ref_) tt_heap_free(ref_); }
+    bool ok() const { return ref_ != nullptr; }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1103,7 +1117,7 @@ public:
         if (!ppRefData || !tt_mem_writable(ppRefData, sizeof(void *))) return E_INVALIDARG;
         wr_ptr(ppRefData, nullptr);
         if (dwFlags != 0 || pvReserved != nullptr) return E_INVALIDARG;
-        wr_ptr(ppRefData, &ref_);
+        wr_ptr(ppRefData, ref_);
         return S_OK;
     }
 };
@@ -1138,7 +1152,10 @@ public:
         pthread_mutex_unlock(&lock_);
 
         auto *obj = new (std::nothrow) InstallReferenceItemImpl(item);
-        if (!obj) return E_OUTOFMEMORY;
+        if (!obj || !obj->ok()) {
+            if (obj) obj->Release();
+            return E_OUTOFMEMORY;
+        }
         wr_ptr(ppRefItem, static_cast<IInstallReferenceItem_ *>(obj));
         return S_OK;
     }
@@ -1200,11 +1217,15 @@ public:
     HRESULT WINAPI SetContextNameObject(IAssemblyName_ *pName) override
     {
         if (pName && (!com_slot_readable(pName, 1) || !com_slot_readable(pName, 2))) return E_POINTER;
+        struct SelfRef { ApplicationContextImpl *o; ~SelfRef() { if (o) o->Release(); } };
+        AddRef();
+        SelfRef self_ref{this};
+        tt::UnwindUndo self_u(this, [](void *x) { static_cast<ApplicationContextImpl *>(x)->Release(); });
         NameRef next;
         if (pName) {
             { tt::AppCall app; pName->AddRef(); }
             NameBox *raw = new (std::nothrow) NameBox(pName);
-            if (!raw) { { tt::AppCall app; pName->Release(); } return E_OUTOFMEMORY; }
+            if (!raw) { tt::com_release_safe(pName); return E_OUTOFMEMORY; }
             next = NameRef(raw);
         }
         NameRef old;
@@ -1227,16 +1248,28 @@ public:
             b = snap.detach();
         }
         IAssemblyName_ *n = b ? b->p : nullptr;
+        HRESULT hr = S_OK;
         if (b) {
             NameRef cur(b);
             tt::UnwindUndo cur_undo(b, [](void *p) { ((NameBox *)p)->unpin(); });
-            if (n && com_slot_readable(n, 1)) { tt::AppCall app; n->AddRef(); }
-            wr_ptr(ppName, n);
+            if (n) {
+                if (!com_slot_readable(n, 1)) {
+                    hr = E_FAIL;
+                } else {
+                    { tt::AppCall app; n->AddRef(); }
+                    if (!tt_poke_copy(ppName, &n, sizeof(n))) {
+                        tt::com_release_safe(n);
+                        hr = E_POINTER;
+                    }
+                }
+            } else if (!tt_poke_copy(ppName, &n, sizeof(n))) {
+                hr = E_POINTER;
+            }
             cur_undo.end();
         } else {
             wr_ptr(ppName, nullptr);
         }
-        return S_OK;
+        return hr;
     }
 
     HRESULT WINAPI Set(const WCHAR *szName, void *pvValue, DWORD cbValue, DWORD dwFlags) override
@@ -3101,7 +3134,11 @@ static WINAPI HRESULT tt_CreateAssemblyEnum(IAssemblyEnum_ **pEnum, tt::IUnknown
         for (auto *n : items) n->Release();
         return E_OUTOFMEMORY;
     }
-    wr_ptr(pEnum, static_cast<IAssemblyEnum_ *>(en));
+    IAssemblyEnum_ *out_en = static_cast<IAssemblyEnum_ *>(en);
+    if (!tt_poke_copy(pEnum, &out_en, sizeof(out_en))) {
+        en->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -3853,7 +3890,11 @@ static WINAPI HRESULT tt_CreateInstallReferenceEnum(IInstallReferenceEnum_ **ppR
 
     auto *en = new (std::nothrow) InstallReferenceEnumImpl(std::move(matched));
     if (!en) return E_OUTOFMEMORY;
-    wr_ptr(ppRefEnum, static_cast<IInstallReferenceEnum_ *>(en));
+    IInstallReferenceEnum_ *out_en = static_cast<IInstallReferenceEnum_ *>(en);
+    if (!tt_poke_copy(ppRefEnum, &out_en, sizeof(out_en))) {
+        en->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -3867,10 +3908,16 @@ static WINAPI HRESULT tt_CreateApplicationContext(IAssemblyName_ *pName, IApplic
     auto *ctx = new (std::nothrow) ApplicationContextImpl();
     if (!ctx) return E_OUTOFMEMORY;
     if (pName) {
+        tt::UnwindUndo ctx_u(ctx, [](void *x) { static_cast<ApplicationContextImpl *>(x)->Release(); });
         HRESULT hr = ctx->SetContextNameObject(pName);
+        ctx_u.end();
         if (hr < 0) { ctx->Release(); return hr; }
     }
-    wr_ptr(ppCtx, static_cast<IApplicationContext_ *>(ctx));
+    IApplicationContext_ *out_ctx = static_cast<IApplicationContext_ *>(ctx);
+    if (!tt_poke_copy(ppCtx, &out_ctx, sizeof(out_ctx))) {
+        ctx->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -4056,53 +4103,80 @@ static WINAPI HRESULT tt_PreBindAssemblyEx(IApplicationContext_ *pAppCtx, IAssem
             if (m != best) m->Release();
         }
         if (best) {
-            wr_ptr(ppNamePostPolicy, static_cast<IAssemblyName_ *>(best));
+            IAssemblyName_ *out_best = static_cast<IAssemblyName_ *>(best);
+            if (!tt_poke_copy(ppNamePostPolicy, &out_best, sizeof(out_best))) {
+                best->Release();
+                return E_POINTER;
+            }
             return S_OK;
         }
     }
 
     /* Fall back to private assembly probing under APPBASE when the simple name is a safe file stem. */
     if (is_safe_path_component(tt_u16_to_utf8(flt.name))) {
-        static const char16_t kAppBase[] = u"APPBASE";
-        auto ctx_get = [&](void *pv, DWORD *pcb) -> HRESULT {
-            tt::AppCall app;
-            return pAppCtx->Get((const WCHAR *)kAppBase, pv, pcb, 0);
+        struct AppBaseQuery {
+            WCHAR key[8];
+            DWORD cb;
         };
-        DWORD cb_base = 0;
-        HRESULT hr_base = ctx_get(nullptr, &cb_base);
-        if ((hr_base == S_OK || hr_base == HR_INSUFFICIENT_BUFFER) &&
-            cb_base >= sizeof(WCHAR) && cb_base <= 65536) {
-            std::vector<WCHAR> wbuf((cb_base + sizeof(WCHAR) - 1) / sizeof(WCHAR) + 1, 0);
-            DWORD cb_read = (DWORD)(wbuf.size() * sizeof(WCHAR));
-            if (ctx_get(wbuf.data(), &cb_read) == S_OK && cb_read >= sizeof(WCHAR)) {
-                size_t wchars = std::min<size_t>(wbuf.size() - 1, cb_read / sizeof(WCHAR));
-                size_t len = 0;
-                while (len < wchars && wbuf[len] != 0) len++;
-                std::u16string base((const char16_t *)wbuf.data(), len);
-                while (!base.empty() && (base.back() == u'\\' || base.back() == u'/')) base.pop_back();
-                if (!base.empty()) {
-                    const std::u16string cands[4] = {
-                        base + u"\\" + flt.name + u".dll",
-                        base + u"\\" + flt.name + u".exe",
-                        base + u"\\" + flt.name + u"\\" + flt.name + u".dll",
-                        base + u"\\" + flt.name + u"\\" + flt.name + u".exe",
-                    };
-                    for (const auto &c : cands) {
-                        std::string wp = tt_u16_to_utf8(c);
-                        char *up = tt_win_to_unix(wp.c_str());
-                        if (!up) continue;
-                        ParsedAssemblyMeta meta;
-                        HRESULT phr = parse_clr_assembly_file(up, meta);
-                        free(up);
-                        if (hr_ok(phr)) {
-                            auto *cand = make_assembly_name_from_meta(meta);
-                            if (!cand) return E_OUTOFMEMORY;
-                            if (matches_filter(cand, &flt)) {
-                                wr_ptr(ppNamePostPolicy, static_cast<IAssemblyName_ *>(cand));
-                                return S_OK;
+        auto *q = (AppBaseQuery *)tt_heap_alloc(sizeof(AppBaseQuery), true);
+        if (q) {
+            tt::UnwindUndo q_u(q, [](void *p) { tt_heap_free(p); });
+            static const char16_t kAppBase[8] = u"APPBASE";
+            memcpy(q->key, kAppBase, sizeof(kAppBase));
+            q->cb = 0;
+            HRESULT hr_base;
+            { tt::AppCall app; hr_base = pAppCtx->Get(q->key, nullptr, &q->cb, 0); }
+            DWORD cb_base = q->cb;
+            std::u16string base;
+            if ((hr_base == S_OK || hr_base == HR_INSUFFICIENT_BUFFER) &&
+                cb_base >= sizeof(WCHAR) && cb_base <= 65536) {
+                size_t nchars = (cb_base + sizeof(WCHAR) - 1) / sizeof(WCHAR) + 1;
+                auto *wbuf = (WCHAR *)tt_heap_alloc(nchars * sizeof(WCHAR), true);
+                if (wbuf) {
+                    tt::UnwindUndo w_u(wbuf, [](void *p) { tt_heap_free(p); });
+                    q->cb = (DWORD)(nchars * sizeof(WCHAR));
+                    HRESULT hr_rd;
+                    { tt::AppCall app; hr_rd = pAppCtx->Get(q->key, wbuf, &q->cb, 0); }
+                    DWORD cb_read = q->cb;
+                    if (hr_rd == S_OK && cb_read >= sizeof(WCHAR)) {
+                        size_t wchars = std::min<size_t>(nchars - 1, cb_read / sizeof(WCHAR));
+                        size_t len = 0;
+                        while (len < wchars && wbuf[len] != 0) len++;
+                        base.assign((const char16_t *)wbuf, len);
+                    }
+                    w_u.end();
+                    tt_heap_free(wbuf);
+                }
+            }
+            q_u.end();
+            tt_heap_free(q);
+            while (!base.empty() && (base.back() == u'\\' || base.back() == u'/')) base.pop_back();
+            if (!base.empty()) {
+                const std::u16string cands[4] = {
+                    base + u"\\" + flt.name + u".dll",
+                    base + u"\\" + flt.name + u".exe",
+                    base + u"\\" + flt.name + u"\\" + flt.name + u".dll",
+                    base + u"\\" + flt.name + u"\\" + flt.name + u".exe",
+                };
+                for (const auto &c : cands) {
+                    std::string wp = tt_u16_to_utf8(c);
+                    char *up = tt_win_to_unix(wp.c_str());
+                    if (!up) continue;
+                    ParsedAssemblyMeta meta;
+                    HRESULT phr = parse_clr_assembly_file(up, meta);
+                    free(up);
+                    if (hr_ok(phr)) {
+                        auto *cand = make_assembly_name_from_meta(meta);
+                        if (!cand) return E_OUTOFMEMORY;
+                        if (matches_filter(cand, &flt)) {
+                            IAssemblyName_ *out_cand = static_cast<IAssemblyName_ *>(cand);
+                            if (!tt_poke_copy(ppNamePostPolicy, &out_cand, sizeof(out_cand))) {
+                                cand->Release();
+                                return E_POINTER;
                             }
-                            cand->Release();
+                            return S_OK;
                         }
+                        cand->Release();
                     }
                 }
             }

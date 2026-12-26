@@ -14,6 +14,8 @@
 #include "util/call_refs.h"
 #include "util/close_error.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/crc32.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
@@ -386,10 +388,7 @@ struct NotifyRef {
     ~NotifyRef()
     {
         if (home) home->Release();
-        if (p) {
-            tt::AppCall app;
-            p->Release();
-        }
+        if (p) tt::com_release_safe(p);
     }
 };
 
@@ -1573,6 +1572,10 @@ public:
     }
     HRESULT WINAPI SetNotifyInterface(IUnknown *Val) override
     {
+        struct SelfRef { BackgroundCopyJobImpl *o; ~SelfRef() { if (o) o->Release(); } };
+        AddRef();
+        SelfRef self_ref{this};
+        tt::UnwindUndo self_u(this, [](void *x) { static_cast<BackgroundCopyJobImpl *>(x)->Release(); });
         std::shared_ptr<NotifyRef> fresh;
         if (Val) {
             if (!tt_probe_com_iface(Val, 3, true)) return E_INVALIDARG;
@@ -1582,7 +1585,7 @@ public:
             }
             auto *raw_nr = new (std::nothrow) NotifyRef(Val);
             if (!raw_nr) {
-                if (tt_probe_com_iface(Val, 3, true)) { tt::AppCall app; Val->Release(); }
+                tt::com_release_safe(Val);
                 return E_OUTOFMEMORY;
             }
             fresh = tt::try_wrap_shared<NotifyRef>(raw_nr);
@@ -1619,9 +1622,10 @@ public:
         HRESULT hr = S_OK;
         {
             tt::UnwindUndo sp_u(sph, [](void *x) { delete static_cast<std::shared_ptr<NotifyRef> *>(x); });
-            { tt::AppCall app; ni->AddRef(); }
-            if (!tt_poke_copy(pVal, &ni, sizeof(ni))) {
-                if (tt_probe_com_iface(ni, 3, true)) { tt::AppCall app; ni->Release(); }
+            if (!tt::com_addref_safe(ni)) {
+                hr = E_FAIL;
+            } else if (!tt_poke_copy(pVal, &ni, sizeof(ni))) {
+                tt::com_release_safe(ni);
                 hr = E_POINTER;
             }
             sp_u.end();
@@ -2706,12 +2710,15 @@ static HRESULT WINAPI call_interface(void *p)
     CallbackCall &c = *(CallbackCall *)p;
     tt::UnwindUndo iface_undo(&c, [](void *x) { static_cast<CallbackCall *>(x)->iface.reset(); });
     IBackgroundCopyCallback_ *cb = nullptr;
-    HRESULT hr;
-    { tt::AppCall app; hr = c.iface->p->QueryInterface(IID_IBackgroundCopyCallback_, (void **)&cb); }
+    HRESULT hr = E_NOINTERFACE;
+    if (c.iface && tt_probe_com_slots(c.iface->p, { 0 }, false)) {
+        tt::AppCall app;
+        hr = c.iface->p->QueryInterface(IID_IBackgroundCopyCallback_, (void **)&cb);
+    }
     if (hr >= 0 && !tt_probe_com_iface(cb, 6, true)) hr = E_NOINTERFACE;
     if (hr >= 0) {
         tt::CallRefs refs;
-        refs.hold(cb, [](void *x) { tt::AppCall app; static_cast<IBackgroundCopyCallback_ *>(x)->Release(); });
+        refs.hold(cb, [](void *x) { tt::com_release_safe(static_cast<IBackgroundCopyCallback_ *>(x)); });
         auto *job = new (std::nothrow) BackgroundCopyJobImpl(c.job);
         if (job) refs.hold(job, [](void *x) { static_cast<BackgroundCopyJobImpl *>(x)->Release(); });
         auto *err = new (std::nothrow) BackgroundCopyErrorImpl(c.job, c.file, c.error);

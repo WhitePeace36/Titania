@@ -15631,3 +15631,11 @@ src/loader.cpp                       ^test_nw_ff25_thunks_1440\b
 src/loader_api.cpp                   ^test_nw_ff25_thunks_1440\b
 src/util/x64_thunk.h                 ^test_nw_ff25_thunks_1440\b
 tests/test_nw_ff25_thunks_1440.c     ^test_nw_ff25_thunks_1440\b
+# test_h16_sat2_1440: Hunt-16 Satellites & Siblings 2 (atl, qmgr, fusion, activeds, snmp_net_ext, wbemdisp)
+tests/test_h16_sat2_1440.c           ^test_h16_sat2_1440\b
+src/atl.cpp                          ^test_h16_sat2_1440\b
+src/qmgr.cpp                         ^test_h16_sat2_1440\b
+src/fusion.cpp                       ^test_h16_sat2_1440\b
+src/activeds.cpp                     ^test_h16_sat2_1440\b
+src/snmp_net_ext.cpp                 ^test_h16_sat2_1440\b
+src/wbemdisp.cpp                     ^test_h16_sat2_1440\b

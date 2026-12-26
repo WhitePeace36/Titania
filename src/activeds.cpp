@@ -133,11 +133,11 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
             d = dacl_; dacl_ = nullptr;
             s = sacl_; sacl_ = nullptr;
         }
+        pthread_mutex_destroy(&mu_);
         tt::UnwindUndo s_u(s, release_acl_node);
         if (d) d->release();
         s_u.end();
         if (s) s->release();
-        pthread_mutex_destroy(&mu_);
     }
 
     bool init_from_sd(const BYTE *sd, DWORD sd_len) {
@@ -326,6 +326,10 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         return hr;
     }
     HRESULT WINAPI put_DiscretionaryAcl(IDispatch_ads *p) override {
+        struct SelfRef { ADsSecurityDescriptorObj *o; ~SelfRef() { if (o) o->Release(); } };
+        AddRef();
+        SelfRef self_ref{this};
+        tt::UnwindUndo self_u(this, [](void *x) { static_cast<ADsSecurityDescriptorObj *>(x)->Release(); });
         tt::ComBoxNode<IDispatch_ads> *next = nullptr;
         if (p) {
             if (!probe_com_vtable(p)) return E_INVALIDARG;
@@ -371,6 +375,10 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         return hr;
     }
     HRESULT WINAPI put_SystemAcl(IDispatch_ads *p) override {
+        struct SelfRef { ADsSecurityDescriptorObj *o; ~SelfRef() { if (o) o->Release(); } };
+        AddRef();
+        SelfRef self_ref{this};
+        tt::UnwindUndo self_u(this, [](void *x) { static_cast<ADsSecurityDescriptorObj *>(x)->Release(); });
         tt::ComBoxNode<IDispatch_ads> *next = nullptr;
         if (p) {
             if (!probe_com_vtable(p)) return E_INVALIDARG;

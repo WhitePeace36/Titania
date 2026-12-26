@@ -13,6 +13,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_shared.h"
+#include "util/unwind_undo.h"
 #include <memory>
 #include <new>
 #include <pthread.h>
@@ -590,11 +591,21 @@ struct DispBstr {
     BSTR b = nullptr;
     bool owned = false;
     bool ok = true;
-    DispBstr(const DispSnap &dp, UINT idx, bool required = false)
+    tt::UnwindUndo on_unwind_;
+    static void free_bstr_undo(void *p) { if (p) tt_SysFreeString((BSTR)p); }
+    __attribute__((always_inline)) DispBstr(const DispSnap &dp, UINT idx, bool required = false)
+        : on_unwind_(nullptr, free_bstr_undo)
     {
         ok = disp_arg_bstr(dp, idx, &b, &owned) && (!required || b != nullptr);
+        if (owned && b) on_unwind_.held(b);
     }
-    ~DispBstr() { if (owned) tt_SysFreeString(b); }
+    __attribute__((always_inline)) ~DispBstr()
+    {
+        on_unwind_.end();
+        if (owned) tt_SysFreeString(b);
+    }
+    DispBstr(const DispBstr &) = delete;
+    DispBstr &operator=(const DispBstr &) = delete;
     operator BSTR() const { return b; }
 };
 
@@ -669,6 +680,12 @@ public:
     explicit VariantEnum(std::vector<VARIANT> items, size_t pos = 0) : items_(std::move(items)), pos_(pos) {}
     ~VariantEnum() { for (auto &v : items_) tt_VariantClear(&v); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumVARIANT_ }); }
+    static void drop_variant_vec(void *x)
+    {
+        auto *v = static_cast<std::vector<VARIANT> *>(x);
+        for (auto &e : *v) tt_VariantClear(&e);
+        delete v;
+    }
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgvar, ULONG *fetched) override
     {
         if (fetched && !tt_mem_writable(fetched, sizeof(ULONG))) return E_POINTER;
@@ -676,13 +693,44 @@ public:
         size_t cb = 0;
         if (celt && (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &cb) || !tt_mem_writable(rgvar, cb))) return E_POINTER;
         for (ULONG i = 0; i < celt; i++) tt_VariantInit(&rgvar[i]);
+        struct SelfRef { VariantEnum *o; ~SelfRef() { if (o) o->Release(); } };
+        AddRef();
+        SelfRef self_ref{this};
+        tt::UnwindUndo self_u(this, [](void *x) { static_cast<VariantEnum *>(x)->Release(); });
+        auto *staged = new (std::nothrow) std::vector<VARIANT>();
+        if (!staged) return E_OUTOFMEMORY;
+        tt::UnwindUndo staged_u(staged, drop_variant_vec);
         ULONG n = 0;
         while (n < celt && pos_ < items_.size()) {
-            HRESULT hr = tt_VariantCopy(&rgvar[n], &items_[pos_++]);
-            if (FAILED(hr)) { for (ULONG j = 0; j < n; j++) tt_VariantClear(&rgvar[j]); if (fetched) *fetched = 0; return hr; }
+            VARIANT tmp;
+            tt_VariantInit(&tmp);
+            HRESULT hr = tt_VariantCopy(&tmp, &items_[pos_++]);
+            if (FAILED(hr)) {
+                staged_u.end();
+                drop_variant_vec(staged);
+                if (fetched) { ULONG z = 0; (void)tt_poke_copy(fetched, &z, sizeof(z)); }
+                return hr;
+            }
+            staged->push_back(tmp);
             n++;
         }
-        if (fetched) *fetched = n;
+        if (n && !tt_poke_copy(rgvar, staged->data(), (size_t)n * sizeof(VARIANT))) {
+            staged_u.end();
+            drop_variant_vec(staged);
+            return E_POINTER;
+        }
+        if (fetched && !tt_poke_copy(fetched, &n, sizeof(n))) {
+            if (n) {
+                VARIANT empty;
+                tt_VariantInit(&empty);
+                for (ULONG i = 0; i < n; i++) (void)tt_poke_copy(&rgvar[i], &empty, sizeof(empty));
+            }
+            staged_u.end();
+            drop_variant_vec(staged);
+            return E_POINTER;
+        }
+        staged_u.end();
+        delete staged;
         return n == celt ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
@@ -694,11 +742,40 @@ public:
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumVARIANT_ **out) override
     {
-        if (!out) return E_POINTER;
-        std::vector<VARIANT> copy(items_.size());
-        for (size_t i = 0; i < items_.size(); i++) { tt_VariantInit(&copy[i]); tt_VariantCopy(&copy[i], &items_[i]); }
-        *out = new (std::nothrow) VariantEnum(std::move(copy), pos_);
-        if (!*out) { for (auto &v : copy) tt_VariantClear(&v); return E_OUTOFMEMORY; }
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        struct SelfRef { VariantEnum *o; ~SelfRef() { if (o) o->Release(); } };
+        AddRef();
+        SelfRef self_ref{this};
+        tt::UnwindUndo self_u(this, [](void *x) { static_cast<VariantEnum *>(x)->Release(); });
+        auto *copy = new (std::nothrow) std::vector<VARIANT>();
+        if (!copy) return E_OUTOFMEMORY;
+        tt::UnwindUndo copy_u(copy, drop_variant_vec);
+        copy->reserve(items_.size());
+        for (size_t i = 0; i < items_.size(); i++) {
+            VARIANT tmp;
+            tt_VariantInit(&tmp);
+            HRESULT hr = tt_VariantCopy(&tmp, &items_[i]);
+            if (FAILED(hr)) {
+                copy_u.end();
+                drop_variant_vec(copy);
+                return hr;
+            }
+            copy->push_back(tmp);
+        }
+        auto *cl = new (std::nothrow) VariantEnum(std::move(*copy), pos_);
+        if (!cl) {
+            copy_u.end();
+            drop_variant_vec(copy);
+            return E_OUTOFMEMORY;
+        }
+        copy_u.end();
+        delete copy;
+        IEnumVARIANT_ *out_p = static_cast<IEnumVARIANT_ *>(cl);
+        if (!tt_poke_copy(out, &out_p, sizeof(out_p))) {
+            cl->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -2206,11 +2283,10 @@ public:
                                     disp_arg_long(dp, 6, 0), disp_arg_disp(dp, 7), disp_arg_disp(dp, 8));
         }
         case 13: {
-            BSTR method = nullptr; bool om = false;
-            if (!disp_arg_bstr(dp, 0, &method, &om) || !method) { if (om) tt_SysFreeString(method); return DISP_E_TYPEMISMATCH; }
+            DispBstr method(dp, 0, true);
+            if (!method.ok) return DISP_E_TYPEMISMATCH;
             ISWbemObject *o = nullptr;
             HRESULT hr = ExecMethod_(method, disp_arg_disp(dp, 1), disp_arg_long(dp, 2, 0), disp_arg_disp(dp, 3), &o);
-            if (om) tt_SysFreeString(method);
             if (SUCCEEDED(hr)) set_result_disp(res, o);
             return hr;
         }
@@ -2615,7 +2691,20 @@ public:
 struct CtxGuard {
     IWbemContext *p = nullptr;
     bool foreign = false;
-    explicit CtxGuard(IDispatch *nvs)
+    tt::UnwindUndo on_unwind_;
+    static void release_ctx_ptr(void *arg)
+    {
+        uintptr_t bits = (uintptr_t)arg;
+        bool is_foreign = (bits & 1u) != 0;
+        auto *ctx = (IWbemContext *)(bits & ~(uintptr_t)1u);
+        if (!ctx) return;
+        if (!is_foreign) { ctx->Release(); return; }
+        if (!tt_probe_com_iface(ctx, 3, true)) return;
+        DWORD ex = 0;
+        tt_seh_guard([](void *a) { tt::AppCall app; ((IWbemContext *)a)->Release(); },
+                     ctx, nullptr, nullptr, &ex);
+    }
+    void init_ctx(IDispatch *nvs)
     {
         if (!nvs) return;
         if (auto ours = SWbemNamedValueSet::acquire(nvs)) {
@@ -2636,14 +2725,16 @@ struct CtxGuard {
             foreign = true;
         }
     }
-    ~CtxGuard()
+    __attribute__((always_inline)) explicit CtxGuard(IDispatch *nvs)
+        : on_unwind_(nullptr, release_ctx_ptr)
     {
-        if (!p) return;
-        if (!foreign) { p->Release(); return; }
-        if (!tt_probe_com_iface(p, 3, true)) return;
-        DWORD ex = 0;
-        tt_seh_guard([](void *arg) { tt::AppCall app; ((IWbemContext *)arg)->Release(); },
-                     p, nullptr, nullptr, &ex);
+        init_ctx(nvs);
+        if (p) on_unwind_.held((void *)((uintptr_t)p | (foreign ? 1u : 0u)));
+    }
+    __attribute__((always_inline)) ~CtxGuard()
+    {
+        on_unwind_.end();
+        if (p) release_ctx_ptr((void *)((uintptr_t)p | (foreign ? 1u : 0u)));
     }
     CtxGuard(const CtxGuard &) = delete;
     CtxGuard &operator=(const CtxGuard &) = delete;

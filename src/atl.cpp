@@ -824,12 +824,15 @@ public:
     }
     HRESULT WINAPI CreateInstance(tt::IUnknown *pUnkOuter, const GUID &riid, void **ppv) override
     {
-        if (!ppv) return E_POINTER;
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
         *ppv = nullptr;
+        const GUID *piid = tt_refiid_ptr(riid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        GUID target = *piid;
         if (pUnkOuter) return CLASS_E_NOAGGREGATION;
         auto *reg = new (std::nothrow) Registrar();
         if (!reg) return E_OUTOFMEMORY;
-        HRESULT hr = reg->QueryInterface(riid, ppv);
+        HRESULT hr = reg->QueryInterface(target, ppv);
         reg->Release();
         return hr;
     }
@@ -838,8 +841,10 @@ public:
 
 HRESULT create_registrar(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    auto *reg = new Registrar();
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    auto *reg = new (std::nothrow) Registrar();
+    if (!reg) return E_OUTOFMEMORY;
     HRESULT hr = reg->QueryInterface(iid, out);
     reg->Release();
     return hr;
@@ -860,13 +865,6 @@ bool g_ax_win_inited = false;
 static void release_ax_node(void *x)
 {
     if (x) static_cast<tt::ComBoxNode<tt::IUnknown> *>(x)->release();
-}
-
-static tt::ComBoxNode<tt::IUnknown> *make_ax_com_ref(tt::IUnknown *u)
-{
-    if (!u) return nullptr;
-    { tt::AppCall app; u->AddRef(); }
-    return tt::ComBoxNode<tt::IUnknown>::adopt(u);
 }
 
 class AxHostWindow final : public tt::Com<AxHostWindow, IAxWinHostWindow_> {
@@ -896,25 +894,43 @@ class AxHostWindow final : public tt::Com<AxHostWindow, IAxWinHostWindow_> {
         HRESULT WINAPI RequestNewObjectLayout() override { return E_NOTIMPL; }
     };
 
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     HWND hwnd_ = nullptr;
-    tt::IUnknown *control_ = nullptr;
-    tt::IUnknown *ext_disp_ = nullptr;
-    tt::IUnknown *ext_ui_ = nullptr;
+    tt::ComBoxNode<tt::IUnknown> *control_ = nullptr;
+    tt::ComBoxNode<tt::IUnknown> *ext_disp_ = nullptr;
+    tt::ComBoxNode<tt::IUnknown> *ext_ui_ = nullptr;
     ClientSiteImpl client_site_;
+    static void release_host(void *x) { static_cast<AxHostWindow *>(x)->Release(); }
+    struct SelfRef { AxHostWindow *o; ~SelfRef() { if (o) o->Release(); } };
 public:
     explicit AxHostWindow(HWND hwnd) : hwnd_(hwnd), client_site_(this) {}
     ~AxHostWindow()
     {
-        if (control_) { tt::AppCall app; control_->Release(); }
-        if (ext_disp_) { tt::AppCall app; ext_disp_->Release(); }
-        if (ext_ui_) { tt::AppCall app; ext_ui_->Release(); }
+        tt::ComBoxNode<tt::IUnknown> *c = control_, *d = ext_disp_, *u = ext_ui_;
+        control_ = ext_disp_ = ext_ui_ = nullptr;
+        pthread_mutex_destroy(&mu_);
+        tt::UnwindUndo u_u(u, release_ax_node);
+        tt::UnwindUndo d_u(d, release_ax_node);
+        if (c) c->release();
+        d_u.end();
+        if (d) d->release();
+        u_u.end();
+        if (u) u->release();
     }
-    tt::IUnknown *control() const { return control_; }
-    void set_control(tt::IUnknown *ctrl)
+    HRESULT set_control(tt::IUnknown *ctrl)
     {
-        if (ctrl) { tt::AppCall app; ctrl->AddRef(); }
-        if (control_) { tt::AppCall app; control_->Release(); }
-        control_ = ctrl;
+        AddRef();
+        SelfRef self_ref{this};
+        tt::UnwindUndo self_u(this, release_host);
+        tt::ComBoxNode<tt::IUnknown> *next = nullptr;
+        if (ctrl) {
+            next = tt::ComBoxNode<tt::IUnknown>::retain(ctrl);
+            if (!next) return E_OUTOFMEMORY;
+        }
+        tt::ComBoxNode<tt::IUnknown> *old = nullptr;
+        { tt::ScopedLock lk(mu_); old = control_; control_ = next; }
+        if (old) old->release();
+        return S_OK;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -938,6 +954,9 @@ public:
     {
         (void)pStream; (void)iidAdvise; (void)punkSink;
         if (!lpTricsData || !hWnd) return E_INVALIDARG;
+        AddRef();
+        SelfRef self_ref{this};
+        tt::UnwindUndo self_u(this, release_host);
         typedef HRESULT (WINAPI *cs_t)(const WCHAR *, GUID *);
         typedef HRESULT (WINAPI *cci_t)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
         static void *cs_s, *cp_s, *cci_s;
@@ -959,12 +978,11 @@ public:
         if (hr >= 0 && ppUnk) {
             if (!tt_mem_writable(ppUnk, sizeof(*ppUnk))) {
                 hr = E_POINTER;
-            } else {
-                { tt::AppCall app; ctrl->AddRef(); }
-                if (!tt_poke_copy(ppUnk, &ctrl, sizeof(ctrl))) {
-                    tt::com_release_safe(ctrl);
-                    hr = E_POINTER;
-                }
+            } else if (!tt::com_addref_safe(ctrl)) {
+                hr = E_FAIL;
+            } else if (!tt_poke_copy(ppUnk, &ctrl, sizeof(ctrl))) {
+                tt::com_release_safe(ctrl);
+                hr = E_POINTER;
             }
         }
         return hr;
@@ -972,8 +990,12 @@ public:
     HRESULT WINAPI AttachControl(tt::IUnknown *pUnkControl, HWND hWnd) override
     {
         if (!tt_probe_com_iface(pUnkControl, 3, true)) return E_INVALIDARG;
-        hwnd_ = hWnd;
-        set_control(pUnkControl);
+        AddRef();
+        SelfRef self_ref{this};
+        tt::UnwindUndo self_u(this, release_host);
+        { tt::ScopedLock lk(mu_); hwnd_ = hWnd; }
+        HRESULT shr = set_control(pUnkControl);
+        if (shr < 0) return shr;
         /* no window: no WM_NCDESTROY would ever break a control <-> client site cycle, so none is made (H2) */
         if (!hWnd) return S_FALSE;
         IOleObject_ *ole = nullptr;
@@ -985,10 +1007,11 @@ public:
             ole_u.end();
             tt::com_release_safe(ole);
         }
-        auto *new_host = make_ax_com_ref(static_cast<tt::IUnknown *>(this));
+        AddRef();
+        auto *new_host = tt::ComBoxNode<tt::IUnknown>::adopt(static_cast<tt::IUnknown *>(this));
         if (!new_host) return E_OUTOFMEMORY;
         tt::UnwindUndo nh_u(new_host, release_ax_node);
-        auto *new_ctrl = make_ax_com_ref(pUnkControl);
+        auto *new_ctrl = tt::ComBoxNode<tt::IUnknown>::retain(pUnkControl);
         if (!new_ctrl) {
             nh_u.end();
             new_host->release();
@@ -1009,7 +1032,7 @@ public:
         tt::UnwindUndo oh_u(old_host, release_ax_node);
         tt::UnwindUndo oc_u(old_ctrl, release_ax_node);
         /* the control replaced on this window lets go of its site, as at WM_NCDESTROY (H2) */
-        if (old_ctrl && old_ctrl->ptr != pUnkControl) {
+        if (old_ctrl && old_ctrl->ptr != pUnkControl && tt_probe_com_iface(old_ctrl->ptr, 3, true)) {
             IOleObject_ *old_ole = nullptr;
             { tt::AppCall app; qhr = old_ctrl->ptr->QueryInterface(IID_IOleObject_, (void **)&old_ole); }
             if (qhr == S_OK && old_ole) {
@@ -1027,28 +1050,60 @@ public:
     }
     HRESULT WINAPI QueryControl(const GUID &riid, void **ppvObject) override
     {
-        if (!ppvObject) return E_POINTER;
+        if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(*ppvObject))) return E_POINTER;
         *ppvObject = nullptr;
-        if (!control_) return E_NOINTERFACE;
-        tt::AppCall app;
-        return control_->QueryInterface(riid, ppvObject);
+        const GUID *piid = tt_refiid_ptr(riid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        GUID target = *piid;
+        tt::ComBoxNode<tt::IUnknown> *c = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            c = control_;
+            if (c) c->pin();
+        }
+        if (!c) return E_NOINTERFACE;
+        tt::UnwindUndo c_u(c, release_ax_node);
+        HRESULT hr = E_NOINTERFACE;
+        if (tt_probe_com_iface(c->ptr, 3, true)) {
+            tt::AppCall app;
+            hr = c->ptr->QueryInterface(target, ppvObject);
+        }
+        c_u.end();
+        c->release();
+        return hr;
     }
     HRESULT WINAPI SetExternalDispatch(void *pDisp) override
     {
         auto *u = (tt::IUnknown *)pDisp;
         if (u && !tt_probe_com_iface(u, 3, true)) return E_INVALIDARG;
-        if (u) { tt::AppCall app; u->AddRef(); }
-        if (ext_disp_) { tt::AppCall app; ext_disp_->Release(); }
-        ext_disp_ = u;
+        AddRef();
+        SelfRef self_ref{this};
+        tt::UnwindUndo self_u(this, release_host);
+        tt::ComBoxNode<tt::IUnknown> *next = nullptr;
+        if (u) {
+            next = tt::ComBoxNode<tt::IUnknown>::retain(u);
+            if (!next) return E_OUTOFMEMORY;
+        }
+        tt::ComBoxNode<tt::IUnknown> *old = nullptr;
+        { tt::ScopedLock lk(mu_); old = ext_disp_; ext_disp_ = next; }
+        if (old) old->release();
         return S_OK;
     }
     HRESULT WINAPI SetExternalUIHandler(void *pDisp) override
     {
         auto *u = (tt::IUnknown *)pDisp;
         if (u && !tt_probe_com_iface(u, 3, true)) return E_INVALIDARG;
-        if (u) { tt::AppCall app; u->AddRef(); }
-        if (ext_ui_) { tt::AppCall app; ext_ui_->Release(); }
-        ext_ui_ = u;
+        AddRef();
+        SelfRef self_ref{this};
+        tt::UnwindUndo self_u(this, release_host);
+        tt::ComBoxNode<tt::IUnknown> *next = nullptr;
+        if (u) {
+            next = tt::ComBoxNode<tt::IUnknown>::retain(u);
+            if (!next) return E_OUTOFMEMORY;
+        }
+        tt::ComBoxNode<tt::IUnknown> *old = nullptr;
+        { tt::ScopedLock lk(mu_); old = ext_ui_; ext_ui_ = next; }
+        if (old) old->release();
         return S_OK;
     }
 };
@@ -1132,7 +1187,7 @@ static WINAPI LRESULT atl_ax_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (!ctrl) return 0;
         tt::UnwindUndo ctrl_u(ctrl, release_ax_node);
         tt::IUnknown *p = ctrl->ptr;
-        { tt::AppCall app; p->AddRef(); }
+        if (!tt::com_addref_safe(p)) p = nullptr;
         ctrl_u.end();
         ctrl->release();
         return (LRESULT)p;
@@ -1203,48 +1258,42 @@ static WINAPI HRESULT tt_AtlAdvise(tt::IUnknown *pUnkCP, tt::IUnknown *pUnk, con
 {
     if (!tt_probe_com_iface(pUnkCP, 3, true) || !tt_probe_com_iface(pUnk, 3, true) || !iid || !tt_mem_readable(iid, sizeof(*iid)) || !pdw) return E_INVALIDARG;
     if (!tt_mem_writable(pdw, sizeof(*pdw))) return E_POINTER;
+    GUID target_iid = *iid;
     IConnectionPointContainer_ *cpc = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = pUnkCP->QueryInterface(IID_IConnectionPointContainer_, (void **)&cpc); }
     if (hr < 0 || !cpc) return hr < 0 ? hr : E_NOINTERFACE;
-    if (!tt_probe_com_iface(cpc, 5, true)) {
-        if (tt_probe_com_iface(cpc, 3, true)) { tt::AppCall app; cpc->Release(); }
-        return E_NOINTERFACE;
-    }
+    tt::CallRefs refs;
+    refs.hold(cpc, [](void *p) { tt::com_release_safe((IConnectionPointContainer_ *)p); });
+    if (!tt_probe_com_iface(cpc, 5, true)) return E_NOINTERFACE;
     IConnectionPoint_ *cp = nullptr;
-    { tt::AppCall app; hr = cpc->FindConnectionPoint(*iid, &cp); }
-    { tt::AppCall app; cpc->Release(); }
+    { tt::AppCall app; hr = cpc->FindConnectionPoint(target_iid, &cp); }
+    if (cp) refs.hold(cp, [](void *p) { tt::com_release_safe((IConnectionPoint_ *)p); });
+    refs.undo(cpc);
     if (hr < 0 || !cp) return hr < 0 ? hr : CONNECT_E_NOCONNECTION_;
-    if (!tt_probe_com_iface(cp, 6, true)) {
-        if (tt_probe_com_iface(cp, 3, true)) { tt::AppCall app; cp->Release(); }
-        return CONNECT_E_NOCONNECTION_;
-    }
+    if (!tt_probe_com_iface(cp, 6, true)) return CONNECT_E_NOCONNECTION_;
     { tt::AppCall app; hr = cp->Advise(pUnk, pdw); }
-    { tt::AppCall app; cp->Release(); }
     return hr;
 }
 
 static WINAPI HRESULT tt_AtlUnadvise(tt::IUnknown *pUnkCP, const GUID *iid, DWORD dw)
 {
     if (!tt_probe_com_iface(pUnkCP, 3, true) || !iid || !tt_mem_readable(iid, sizeof(*iid))) return E_INVALIDARG;
+    GUID target_iid = *iid;
     IConnectionPointContainer_ *cpc = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = pUnkCP->QueryInterface(IID_IConnectionPointContainer_, (void **)&cpc); }
     if (hr < 0 || !cpc) return hr < 0 ? hr : E_NOINTERFACE;
-    if (!tt_probe_com_iface(cpc, 5, true)) {
-        if (tt_probe_com_iface(cpc, 3, true)) { tt::AppCall app; cpc->Release(); }
-        return E_NOINTERFACE;
-    }
+    tt::CallRefs refs;
+    refs.hold(cpc, [](void *p) { tt::com_release_safe((IConnectionPointContainer_ *)p); });
+    if (!tt_probe_com_iface(cpc, 5, true)) return E_NOINTERFACE;
     IConnectionPoint_ *cp = nullptr;
-    { tt::AppCall app; hr = cpc->FindConnectionPoint(*iid, &cp); }
-    { tt::AppCall app; cpc->Release(); }
+    { tt::AppCall app; hr = cpc->FindConnectionPoint(target_iid, &cp); }
+    if (cp) refs.hold(cp, [](void *p) { tt::com_release_safe((IConnectionPoint_ *)p); });
+    refs.undo(cpc);
     if (hr < 0 || !cp) return hr < 0 ? hr : CONNECT_E_NOCONNECTION_;
-    if (!tt_probe_com_iface(cp, 7, true)) {
-        if (tt_probe_com_iface(cp, 3, true)) { tt::AppCall app; cp->Release(); }
-        return CONNECT_E_NOCONNECTION_;
-    }
+    if (!tt_probe_com_iface(cp, 7, true)) return CONNECT_E_NOCONNECTION_;
     { tt::AppCall app; hr = cp->Unadvise(dw); }
-    { tt::AppCall app; cp->Release(); }
     return hr;
 }
 
@@ -1253,8 +1302,20 @@ static WINAPI tt::IUnknown *tt_AtlComPtrAssign(tt::IUnknown **pp, tt::IUnknown *
     if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return nullptr;
     if (lp && !tt_probe_com_iface(lp, 3, true)) return nullptr;
     if (lp) { tt::AppCall app; lp->AddRef(); }
-    if (*pp && tt_probe_com_iface(*pp, 3, true)) { tt::AppCall app; (*pp)->Release(); }
-    *pp = lp;
+    tt::UnwindUndo lp_u(lp, [](void *p) { if (p) tt::com_release_safe((tt::IUnknown *)p); });
+    tt::IUnknown *old = nullptr;
+    if (!tt_peek_copy(&old, pp, sizeof(old))) {
+        lp_u.end();
+        tt::com_release_safe(lp);
+        return nullptr;
+    }
+    if (old) tt::com_release_safe(old);
+    if (!tt_poke_copy(pp, &lp, sizeof(lp))) {
+        lp_u.end();
+        tt::com_release_safe(lp);
+        return nullptr;
+    }
+    lp_u.end();
     return lp;
 }
 
@@ -1263,12 +1324,17 @@ static WINAPI tt::IUnknown *tt_AtlComQIPtrAssign(tt::IUnknown **pp, tt::IUnknown
     if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return nullptr;
     tt::IUnknown *old = *pp;
     *pp = nullptr;
+    tt::UnwindUndo old_u(old, [](void *p) { if (p) tt::com_release_safe((tt::IUnknown *)p); });
     if (lp && riid && tt_probe_com_iface(lp, 3, true) && tt_mem_readable(riid, sizeof(*riid))) {
+        GUID target_iid = *riid;
         tt::AppCall app;
-        lp->QueryInterface(*riid, (void **)pp);
+        lp->QueryInterface(target_iid, (void **)pp);
     }
-    if (old && tt_probe_com_iface(old, 3, true)) { tt::AppCall app; old->Release(); }
-    return *pp;
+    old_u.end();
+    if (old) tt::com_release_safe(old);
+    tt::IUnknown *res = nullptr;
+    if (!tt_peek_copy(&res, pp, sizeof(res))) return nullptr;
+    return res;
 }
 
 static WINAPI HRESULT tt_AtlInternalQueryInterface(void *pThis, const ATL_INTMAP_ENTRY_ *pEntries, const GUID *iid, void **ppvObject)
@@ -1323,7 +1389,7 @@ static WINAPI HRESULT tt_AtlFreeMarshalStream(IStream_ *pStream)
     static void *slot_;
     auto crm = (crm_t)tt_cached_builtin(&slot_, "ole32", "CoReleaseMarshalData");
     if (crm) crm(pStream);
-    { tt::AppCall app; pStream->Release(); }
+    tt::com_release_safe(pStream);
     return S_OK;
 }
 
@@ -1503,6 +1569,7 @@ static WINAPI HRESULT tt_AtlRegisterClassCategoriesHelper(const GUID *clsid, con
     if (!pCatMap) return S_OK;
     if (!clsid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(pCatMap, sizeof(*pCatMap)))
         return E_INVALIDARG;
+    GUID target_clsid = *clsid;
     typedef HRESULT (WINAPI *cci_t)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
     static void *slot_;
     auto cci = (cci_t)tt_cached_builtin(&slot_, "ole32", "CoCreateInstance");
@@ -1512,16 +1579,18 @@ static WINAPI HRESULT tt_AtlRegisterClassCategoriesHelper(const GUID *clsid, con
     tt::CallRefs refs;
     refs.hold(cr, [](void *p) { tt::com_release_safe((ICatRegister_ *)p); });
     if (!tt_probe_com_iface(cr, 9, true)) return S_OK;
-    for (const ATL_CATMAP_ENTRY_ *e = pCatMap; tt_mem_readable(e, sizeof(*e)) && e->iType != 0; e++) {
-        if (!e->pcatid || !tt_mem_readable(e->pcatid, sizeof(GUID))) continue;
-        if (e->iType == 1 /* _ATL_CATMAP_ENTRY_IMPLEMENTED */) {
+    for (const ATL_CATMAP_ENTRY_ *e = pCatMap;; e++) {
+        ATL_CATMAP_ENTRY_ ent{};
+        if (!tt_peek_copy(&ent, e, sizeof(ent)) || ent.iType == 0) break;
+        if (!ent.pcatid || !tt_mem_readable(ent.pcatid, sizeof(GUID))) continue;
+        if (ent.iType == 1 /* _ATL_CATMAP_ENTRY_IMPLEMENTED */) {
             tt::AppCall app;
-            if (bRegister) cr->RegisterClassImplCategories(*clsid, 1, e->pcatid);
-            else cr->UnRegisterClassImplCategories(*clsid, 1, e->pcatid);
-        } else if (e->iType == 2 /* _ATL_CATMAP_ENTRY_REQUIRED */) {
+            if (bRegister) cr->RegisterClassImplCategories(target_clsid, 1, ent.pcatid);
+            else cr->UnRegisterClassImplCategories(target_clsid, 1, ent.pcatid);
+        } else if (ent.iType == 2 /* _ATL_CATMAP_ENTRY_REQUIRED */) {
             tt::AppCall app;
-            if (bRegister) cr->RegisterClassReqCategories(*clsid, 1, e->pcatid);
-            else cr->UnRegisterClassReqCategories(*clsid, 1, e->pcatid);
+            if (bRegister) cr->RegisterClassReqCategories(target_clsid, 1, ent.pcatid);
+            else cr->UnRegisterClassReqCategories(target_clsid, 1, ent.pcatid);
         }
     }
     return S_OK;
@@ -1563,11 +1632,17 @@ static WINAPI HRESULT tt_AtlGetObjectSourceInterface(tt::IUnknown *punkObj, GUID
                         TLIBATTR_ *attr = nullptr;
                         HRESULT lhr;
                         { tt::AppCall app; lhr = tl->GetLibAttr((void **)&attr); }
-                        if (lhr == S_OK && attr && tt_mem_readable(attr, sizeof(*attr))) {
-                            *plibid = attr->guid;
-                            *pdwMajor = attr->wMajorVerNum;
-                            *pdwMinor = attr->wMinorVerNum;
+                        if (lhr == S_OK && attr) {
+                            TLIBATTR_ snap{};
+                            bool ok_attr = tt_peek_copy(&snap, attr, sizeof(snap));
                             { tt::AppCall app; tl->ReleaseTLibAttr(attr); }
+                            if (ok_attr) {
+                                USHORT maj = snap.wMajorVerNum, min = snap.wMinorVerNum;
+                                if (!tt_poke_copy(plibid, &snap.guid, sizeof(snap.guid)) ||
+                                    !tt_poke_copy(pdwMajor, &maj, sizeof(maj)) ||
+                                    !tt_poke_copy(pdwMinor, &min, sizeof(min)))
+                                    return E_POINTER;
+                            }
                         }
                     }
                 }
@@ -1785,25 +1860,54 @@ static WINAPI HRESULT tt_AtlModuleTerm(ATL_MODULEW_ *pM)
     if (!pM || !tt_mem_writable(pM, offsetof(ATL_MODULEW_, dwAtlBuildVer))) return E_INVALIDARG;
     UINT cb = pM->cbSize;
     if (cb >= sizeof(ATL_MODULEW_) && !tt_mem_writable(pM, sizeof(ATL_MODULEW_))) return E_INVALIDARG;
-    if (pM->m_pObjMap) {
-        for (ATL_OBJMAP_ENTRYW_ *e = pM->m_pObjMap; tt_mem_readable(e, sizeof(*e)) && e->pclsid; e++) {
-            if (e->pCF) { tt::IUnknown *cf = e->pCF; e->pCF = nullptr; if (tt_probe_com_iface(cf, 3, true)) { tt::AppCall app; cf->Release(); } }
-            if (e->pfnObjectMain && tt_code_callable((const void *)e->pfnObjectMain)) { tt::AppCall app; e->pfnObjectMain(FALSE); }
+    ATL_OBJMAP_ENTRYW_ *obj_map = pM->m_pObjMap;
+    if (obj_map) {
+        for (ATL_OBJMAP_ENTRYW_ *e = obj_map;; e++) {
+            ATL_OBJMAP_ENTRYW_ ent{};
+            if (!tt_peek_copy(&ent, e, sizeof(ent)) || !ent.pclsid) break;
+            if (ent.pCF) {
+                tt::IUnknown *null_unk = nullptr;
+                (void)tt_poke_copy(&e->pCF, &null_unk, sizeof(null_unk));
+                tt::com_release_safe(ent.pCF);
+            }
+            if (ent.pfnObjectMain && tt_code_callable((const void *)ent.pfnObjectMain)) {
+                tt::AppCall app;
+                ent.pfnObjectMain(FALSE);
+            }
         }
     }
     if (cb >= sizeof(ATL_MODULEW_)) {
-        ATL_TERMFUNC_ELEM_ *cur = pM->m_pTermFuncs;
-        pM->m_pTermFuncs = nullptr;
+        ATL_TERMFUNC_ELEM_ *cur = nullptr;
+        ATL_TERMFUNC_ELEM_ *null_tf = nullptr;
+        if (tt_peek_copy(&cur, &pM->m_pTermFuncs, sizeof(cur)))
+            (void)tt_poke_copy(&pM->m_pTermFuncs, &null_tf, sizeof(null_tf));
+        auto free_term_chain = [](void *x) {
+            ATL_TERMFUNC_ELEM_ *node = (ATL_TERMFUNC_ELEM_ *)x;
+            while (node) {
+                ATL_TERMFUNC_ELEM_ elem{};
+                if (!tt_peek_copy(&elem, node, sizeof(elem))) break;
+                tt_heap_free(node);
+                node = elem.pNext;
+            }
+        };
         while (cur) {
-            ATL_TERMFUNC_ELEM_ *next = cur->pNext;
-            if (cur->pFunc && tt_code_callable((const void *)cur->pFunc)) { tt::AppCall app; cur->pFunc(cur->dw); }
+            ATL_TERMFUNC_ELEM_ elem{};
+            if (!tt_peek_copy(&elem, cur, sizeof(elem))) break;
             tt_heap_free(cur);
-            cur = next;
+            tt::UnwindUndo chain_u(elem.pNext, free_term_chain);
+            if (elem.pFunc && tt_code_callable((const void *)elem.pFunc)) {
+                tt::AppCall app;
+                elem.pFunc(elem.dw);
+            }
+            chain_u.end();
+            cur = elem.pNext;
         }
     }
-    atl_cs_del(&pM->m_csStaticDataInit);
-    atl_cs_del(&pM->m_csWindowCreate);
-    atl_cs_del(&pM->m_csObjMap);
+    if (tt_mem_writable(pM, offsetof(ATL_MODULEW_, dwAtlBuildVer))) {
+        atl_cs_del(&pM->m_csStaticDataInit);
+        atl_cs_del(&pM->m_csWindowCreate);
+        atl_cs_del(&pM->m_csObjMap);
+    }
     return S_OK;
 }
 
@@ -1870,10 +1974,12 @@ static WINAPI HRESULT tt_AtlModuleGetClassObject(ATL_MODULEW_ *pM, const GUID *r
     *ppv = nullptr;
     if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
         return E_INVALIDARG;
+    GUID want_clsid = *rclsid;
+    GUID want_iid = *riid;
     if (!pM->m_pObjMap) return CLASS_E_CLASSNOTAVAILABLE_;
     for (ATL_OBJMAP_ENTRYW_ *e = pM->m_pObjMap; tt_mem_readable(e, sizeof(*e)) && e->pclsid; e++) {
         if (!tt_mem_readable(e->pclsid, sizeof(GUID))) return E_INVALIDARG;
-        if (*e->pclsid == *rclsid && e->pfnGetClassObject) {
+        if (*e->pclsid == want_clsid && e->pfnGetClassObject) {
             ATL_CREATORFUNC_ get_co = e->pfnGetClassObject;
             if (!tt_code_callable((const void *)get_co) || !tt_mem_writable(&e->pCF, sizeof(e->pCF)))
                 return E_INVALIDARG;
@@ -1884,13 +1990,14 @@ static WINAPI HRESULT tt_AtlModuleGetClassObject(ATL_MODULEW_ *pM, const GUID *r
                 tt::UnwindUndo cs_undo(nullptr, [](void *p) { if (p) atl_cs_leave((ATL_CS *)p); }, false);
                 atl_cs_enter(&pM->m_csObjMap);
                 cs_undo.held(&pM->m_csObjMap);
-                if (!e->pCF) {
+                tt::IUnknown *cur_cf = nullptr;
+                (void)tt_peek_copy(&cur_cf, &e->pCF, sizeof(cur_cf));
+                if (!cur_cf) {
                     tt::AppCall app;
                     hr = get_co((void *)e->pfnCreateInstance, &IID_IUnknown, (void **)&e->pCF);
                 }
-                cf = e->pCF;
-                if (cf && tt_probe_com_iface(cf, 3, true)) {
-                    { tt::AppCall app; cf->AddRef(); }
+                if (!tt_peek_copy(&cf, &e->pCF, sizeof(cf))) cf = nullptr;
+                if (cf && tt::com_addref_safe(cf)) {
                     refs.hold(cf, [](void *p) { tt::com_release_safe((tt::IUnknown *)p); });
                 } else {
                     cf = nullptr;
@@ -1899,8 +2006,8 @@ static WINAPI HRESULT tt_AtlModuleGetClassObject(ATL_MODULEW_ *pM, const GUID *r
                 atl_cs_leave(&pM->m_csObjMap);
             }
             if (hr < 0) return hr;
-            if (!cf) return CLASS_E_CLASSNOTAVAILABLE_;
-            { tt::AppCall app; hr = cf->QueryInterface(*riid, ppv); }
+            if (!cf || !tt_probe_com_iface(cf, 3, true)) return CLASS_E_CLASSNOTAVAILABLE_;
+            { tt::AppCall app; hr = cf->QueryInterface(want_iid, ppv); }
             return hr;
         }
     }
@@ -2219,7 +2326,9 @@ static WINAPI HRESULT tt_AtlModuleUnregisterServer(ATL_MODULEW_ *pM, const GUID 
 static WINAPI HRESULT tt_AtlModuleUpdateRegistryFromResourceD(ATL_MODULEW_ *pM, const WCHAR *lpszRes, BOOL bRegister,
                                                               ATL_REGMAP_ENTRY_ *pMapEntries, IRegistrar_ *pReg)
 {
-    if (!pM || !lpszRes) return E_INVALIDARG;
+    if (!pM || !lpszRes || !tt_mem_readable(pM, offsetof(ATL_MODULEW_, m_hInst) + sizeof(pM->m_hInst)))
+        return E_INVALIDARG;
+    HINSTANCE hInst = pM->m_hInst;
     IRegistrar_ *reg = pReg;
     bool owned = false;
     if (!reg) {
@@ -2229,28 +2338,45 @@ static WINAPI HRESULT tt_AtlModuleUpdateRegistryFromResourceD(ATL_MODULEW_ *pM, 
     } else if (!tt_probe_com_iface(reg, 13, true)) {
         return E_INVALIDARG;
     }
+    struct RegScratch {
+        WCHAR modpath[MAX_PATH];
+        WCHAR kmod[7];
+        WCHAR ktype[9];
+    };
+    auto *sc = (RegScratch *)tt_heap_alloc(sizeof(RegScratch), true);
+    if (!sc) {
+        if (owned) reg->Release();
+        return E_OUTOFMEMORY;
+    }
+    tt::UnwindUndo sc_u(sc, [](void *p) { tt_heap_free(p); });
     typedef DWORD (WINAPI *gmf_t)(HMODULE, WCHAR *, DWORD);
     static void *s;
     auto gmf = (gmf_t)tt_cached_builtin(&s, "kernel32", "GetModuleFileNameW");
-    WCHAR modpath[MAX_PATH] = {};
-    if (gmf) gmf(pM->m_hInst, modpath, MAX_PATH);
+    if (gmf) gmf(hInst, sc->modpath, MAX_PATH);
     static const WCHAR kmod[] = { 'M','O','D','U','L','E',0 };
     static const WCHAR ktype[] = { 'R','E','G','I','S','T','R','Y',0 };
-    { tt::AppCall app; reg->AddReplacement(kmod, modpath); }
+    memcpy(sc->kmod, kmod, sizeof(kmod));
+    memcpy(sc->ktype, ktype, sizeof(ktype));
+    { tt::AppCall app; reg->AddReplacement(sc->kmod, sc->modpath); }
     if (pMapEntries) {
-        for (ATL_REGMAP_ENTRY_ *e = pMapEntries; e->szKey; e++)
-            if (e->szData) { tt::AppCall app; reg->AddReplacement(e->szKey, e->szData); }
+        for (ATL_REGMAP_ENTRY_ *e = pMapEntries;; e++) {
+            ATL_REGMAP_ENTRY_ ent{};
+            if (!tt_peek_copy(&ent, e, sizeof(ent)) || !ent.szKey) break;
+            if (ent.szData) { tt::AppCall app; reg->AddReplacement(ent.szKey, ent.szData); }
+        }
     }
     HRESULT hr;
     if ((uintptr_t)lpszRes <= 0xFFFFu) {
         tt::AppCall app;
-        hr = bRegister ? reg->ResourceRegister(modpath, (UINT)(uintptr_t)lpszRes, ktype)
-                       : reg->ResourceUnregister(modpath, (UINT)(uintptr_t)lpszRes, ktype);
+        hr = bRegister ? reg->ResourceRegister(sc->modpath, (UINT)(uintptr_t)lpszRes, sc->ktype)
+                       : reg->ResourceUnregister(sc->modpath, (UINT)(uintptr_t)lpszRes, sc->ktype);
     } else {
         tt::AppCall app;
-        hr = bRegister ? reg->ResourceRegisterSz(modpath, lpszRes, ktype)
-                       : reg->ResourceUnregisterSz(modpath, lpszRes, ktype);
+        hr = bRegister ? reg->ResourceRegisterSz(sc->modpath, lpszRes, sc->ktype)
+                       : reg->ResourceUnregisterSz(sc->modpath, lpszRes, sc->ktype);
     }
+    sc_u.end();
+    tt_heap_free(sc);
     if (owned) reg->Release();
     return hr;
 }
@@ -2430,10 +2556,15 @@ static WINAPI HRESULT tt_AtlAxCreateControlEx(const WCHAR *lpszName, HWND hWnd, 
         tt_set_last_error(0);
         return S_FALSE;
     }
+    GUID sink_iid = IID_IUnknown;
+    if (iidSink) {
+        if (!tt_mem_readable(iidSink, sizeof(GUID))) return E_INVALIDARG;
+        memcpy(&sink_iid, iidSink, sizeof(GUID));
+    }
     auto *host = new (std::nothrow) AxHostWindow(hWnd);
     if (!host) return E_OUTOFMEMORY;
     tt::UnwindUndo host_u(host, [](void *x) { static_cast<AxHostWindow *>(x)->Release(); });
-    HRESULT hr = host->CreateControlEx(lpszName, hWnd, pStream, ppUnkControl, iidSink ? *iidSink : IID_IUnknown, punkSink);
+    HRESULT hr = host->CreateControlEx(lpszName, hWnd, pStream, ppUnkControl, sink_iid, punkSink);
     if (hr == S_OK && ppUnkContainer) {
         tt::IUnknown *u = static_cast<tt::IUnknown *>(host);
         host->AddRef();
@@ -2472,9 +2603,10 @@ static WINAPI HRESULT tt_AtlAxGetControl(HWND hWnd, tt::IUnknown **pp)
     if (!ctrl) return E_FAIL;
     tt::UnwindUndo ctrl_u(ctrl, release_ax_node);
     tt::IUnknown *p = ctrl->ptr;
-    { tt::AppCall app; p->AddRef(); }
     HRESULT hr = S_OK;
-    if (!tt_poke(pp, p)) {
+    if (!tt::com_addref_safe(p)) {
+        hr = E_FAIL;
+    } else if (!tt_poke(pp, p)) {
         tt::com_release_safe(p);
         hr = E_POINTER;
     }
@@ -2554,11 +2686,13 @@ static WINAPI HRESULT tt_atl_DllGetClassObject(const GUID *rclsid, const GUID *r
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
     *ppv = nullptr;
-    if (!rclsid || !riid) return E_INVALIDARG;
-    if (*rclsid == CLSID_Registrar_) {
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+        return E_INVALIDARG;
+    GUID clsid = *rclsid, iid = *riid;
+    if (clsid == CLSID_Registrar_) {
         auto *cf = new (std::nothrow) RegistrarFactory();
         if (!cf) return E_OUTOFMEMORY;
-        HRESULT hr = cf->QueryInterface(*riid, ppv);
+        HRESULT hr = cf->QueryInterface(iid, ppv);
         cf->Release();
         return hr;
     }
