@@ -494,7 +494,8 @@ static WINAPI int tt_IdnToNameprepUnicode(DWORD f, const WCHAR *s, int n, WCHAR 
     size_t dbytes = 0;
     if (dn && (!tt::checked_mul((size_t)dn, sizeof(WCHAR), &dbytes) || !tt_mem_writable(d, dbytes))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     int len = n < 0 ? (int)probed + 1 : n;
-    std::vector<WCHAR> tmp((size_t)std::max(len * 2, 64));
+    size_t init_cap = std::max<size_t>(std::min<size_t>((size_t)len * 2u, (size_t)INT_MAX), 64u);
+    std::vector<WCHAR> tmp(init_cap);
     DWORD err;
     int out = normalize(13, s, len, tmp.data(), (int)tmp.size(), &err);
     if (!err && out > (int)tmp.size()) {
@@ -543,11 +544,13 @@ static int digit_value(uint32_t c)
 }
 static bool normalize_into(int form, const std::u16string &in, std::u16string &out)
 {
+    if (in.size() > (size_t)INT32_MAX) return false;
     if (ascii((const WCHAR *)in.data(), (int)in.size())) { out = in; return true; }
     const UNormalizer2 *norm = form_instance(form);
     if (!norm) return false;
     UErrorCode e = U_ZERO_ERROR;
-    out.assign(in.size() * 2 + 16, 0);
+    size_t init_cap = in.size() > (size_t)INT32_MAX / 2u ? (size_t)INT32_MAX : std::min<size_t>(in.size() * 2u + 16u, (size_t)INT32_MAX);
+    out.assign(init_cap, 0);
     int32_t n = unorm2_normalize(norm, (const UChar *)in.data(), (int32_t)in.size(), (UChar *)&out[0], (int32_t)out.size(), &e);
     if (e == U_BUFFER_OVERFLOW_ERROR && n > 0) {
         e = U_ZERO_ERROR;
@@ -614,6 +617,7 @@ static WINAPI int tt_FoldStringW(DWORD flags, const WCHAR *src, int srclen, WCHA
         if (!normalize_into((flags & 0x20) ? 1 : 2, s, t)) { tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION_); return 0; }
         s.swap(t);
     }
+    if (s.size() > (size_t)INT_MAX - (size_t)term) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return 0; }
     int need = (int)s.size() + term;
     if (!dstlen) return need;
     if (need > dstlen) {

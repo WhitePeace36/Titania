@@ -4279,7 +4279,6 @@ static PDH_STATUS pla_set_item_list_impl(const std::string &name, const std::str
     if (!list || !tt_mem_readable(list, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
     DWORD cnt = 0;
     memcpy(&cnt, list, sizeof(DWORD));
-    if (cnt > 4096u) return PDH_INVALID_ARGUMENT_;
     /* Accept either a count-prefixed array of string pointers or an empty list (cnt == 0) */
     std::vector<std::pair<DWORD, std::string>> new_items;
     if (cnt > 0) {
@@ -4608,7 +4607,7 @@ static WINAPI PDH_STATUS tt_PdhiPlaFormatBlanksW(const WCHAR *machine, WCHAR *bu
     if (!buf) return PDH_INVALID_ARGUMENT_;
     size_t len = 0;
     size_t wbytes = 0;
-    if (!tt_safe_wcsnlen(buf, PDH_MAX_STR, &len) || !tt::checked_mul(len + 1, sizeof(WCHAR), &wbytes) || !tt_mem_writable(buf, wbytes)) return PDH_INVALID_ARGUMENT_;
+    if (!tt_safe_cwcsnlen(buf, PDH_MAX_STR, &len) || !tt::checked_mul(len + 1, sizeof(WCHAR), &wbytes) || !tt_mem_writable(buf, wbytes)) return PDH_INVALID_ARGUMENT_;
     size_t s = 0;
     while (s < len && (buf[s] == u' ' || buf[s] == u'\t')) s++;
     size_t e = len;

@@ -2323,10 +2323,14 @@ static bool glyph_indices(HDC h, const WCHAR *s, int n, WORD *out, DWORD flags);
 static DWORD get_glyph_indices_w(HDC h, LPCWSTR s, int n, WORD *out, DWORD flags)
 {
     if (!s || !out || n < 0) return 0xFFFFFFFF;
+    size_t bytes = 0;
+    /* Win11: probe before allocating so huge/unmapped n fails cleanly without clobbering LastError (sweep112) */
+    if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) ||
+        !tt_mem_readable(s, bytes) || !tt_mem_writable(out, bytes))
+        return 0xFFFFFFFF;
     tt::guest_array<WCHAR> str((size_t)n);
     tt::guest_array<WORD> gi((size_t)n);
     if (!str.p || !gi.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0xFFFFFFFF; }
-    /* Win11: the last error stays (sweep112) */
     return str.read(s, (size_t)n) && glyph_indices(h, str.p, n, gi.p, flags) && gi.write(out, (size_t)n) ? (DWORD)n : 0xFFFFFFFF;
 }
 static bool glyph_indices(HDC h, const WCHAR *s, int n, WORD *out, DWORD flags)
@@ -3602,11 +3606,16 @@ static WINAPI DWORD tt_GetCharacterPlacementW(HDC h, LPCWSTR s, int n, int max, 
         if (!snap.nGlyphs) { r->nMaxFit = 0; tt_set_last_error(0); return 0; }   /* no places: nothing is written, whatever arrays there are (sweep144) */
         int cnt = (int)std::min<UINT>((UINT)n, snap.nGlyphs);
         if (maxext) cnt = std::min(cnt, fit);
-        if (cnt > 0 && ((snap.lpDx && !tt_mem_writable(snap.lpDx, (size_t)cnt * sizeof(int))) ||
-                        (snap.lpCaretPos && !tt_mem_writable(snap.lpCaretPos, (size_t)cnt * sizeof(int))) ||
-                        (snap.lpOrder && !tt_mem_writable(snap.lpOrder, (size_t)cnt * sizeof(UINT))) ||
-                        (snap.lpOutString && !tt_mem_writable(snap.lpOutString, (size_t)cnt * sizeof(WCHAR))) ||
-                        (snap.lpGlyphs && !tt_mem_writable(snap.lpGlyphs, (size_t)cnt * sizeof(WORD))))) {
+        auto probe_w = [](void *p, int c, size_t esz) -> bool {
+            if (!p || c <= 0) return true;
+            size_t b = 0;
+            return tt::checked_mul((size_t)c, esz, &b) && tt_mem_writable(p, b);
+        };
+        if (cnt > 0 && (!probe_w(snap.lpDx, cnt, sizeof(int)) ||
+                        !probe_w(snap.lpCaretPos, cnt, sizeof(int)) ||
+                        !probe_w(snap.lpOrder, cnt, sizeof(UINT)) ||
+                        !probe_w(snap.lpOutString, cnt, sizeof(WCHAR)) ||
+                        !probe_w(snap.lpGlyphs, cnt, sizeof(WORD)))) {
             tt_set_last_error(ERROR_NOACCESS);
             return 0;
         }

@@ -1011,6 +1011,7 @@ static HRESULT convert_mb_to_unicode(DWORD *pdwMode, DWORD enc, const char *src,
     mlang_buf<WCHAR> tmp;
     HRESULT chr = mb_to_u16_vec(enc, src, (size_t)slen, tmp);
     if (chr < 0) return chr;
+    if (tmp.size() > (size_t)INT_MAX) return E_OUTOFMEMORY;
 
     int dcap = *pdst_len;
     if (!dst || dcap == 0) {
@@ -1019,11 +1020,11 @@ static HRESULT convert_mb_to_unicode(DWORD *pdwMode, DWORD enc, const char *src,
         return S_OK;
     }
     if (dcap < 0) return E_INVALIDARG;
-    size_t write_n = (int)tmp.size() > dcap ? (size_t)dcap : tmp.size();
+    size_t write_n = tmp.size() > (size_t)dcap ? (size_t)dcap : tmp.size();
     size_t write_bytes = 0;
     if (!tt::checked_mul(write_n, sizeof(WCHAR), &write_bytes) || !tt_mem_writable(dst, write_bytes))
         return E_POINTER;
-    if ((int)tmp.size() > dcap) {
+    if (tmp.size() > (size_t)dcap) {
         /* Win11: fill partial output up to dcap, zero out counts, return E_FAIL. */
         if (write_bytes) memcpy(dst, tmp.data(), write_bytes);
         if (psrc_len) *psrc_len = 0;
@@ -1069,6 +1070,7 @@ static HRESULT convert_unicode_to_mb(DWORD *pdwMode, DWORD enc, const WCHAR *src
     mlang_buf<uint8_t> tmp;
     HRESULT chr = u16_to_mb_vec(enc, src, (size_t)slen, tmp);
     if (chr < 0) return chr;
+    if (tmp.size() > (size_t)INT_MAX) return E_OUTOFMEMORY;
 
     int dcap = *pdst_len;
     if (!dst || dcap == 0) {
@@ -1077,9 +1079,9 @@ static HRESULT convert_unicode_to_mb(DWORD *pdwMode, DWORD enc, const WCHAR *src
         return S_OK;
     }
     if (dcap < 0) return E_INVALIDARG;
-    size_t write_n = (int)tmp.size() > dcap ? (size_t)dcap : tmp.size();
+    size_t write_n = tmp.size() > (size_t)dcap ? (size_t)dcap : tmp.size();
     if (write_n && !tt_mem_writable(dst, write_n)) return E_POINTER;
-    if ((int)tmp.size() > dcap) {
+    if (tmp.size() > (size_t)dcap) {
         if (write_n) memcpy(dst, tmp.data(), write_n);
         if (psrc_len) *psrc_len = 0;
         *pdst_len = 0;
@@ -1124,6 +1126,7 @@ static HRESULT convert_inet_string(DWORD *pdwMode, DWORD src_enc, DWORD dst_enc,
     mlang_buf<uint8_t> out;
     chr = u16_to_mb_vec(dst_enc, wide.data(), wide.size(), out);
     if (chr < 0) return chr;
+    if (out.size() > (size_t)INT_MAX) return E_OUTOFMEMORY;
 
     int dcap = *pdst_len;
     if (!dst || dcap == 0) {
@@ -1132,9 +1135,9 @@ static HRESULT convert_inet_string(DWORD *pdwMode, DWORD src_enc, DWORD dst_enc,
         return S_OK;
     }
     if (dcap < 0) return E_INVALIDARG;
-    size_t write_n = (int)out.size() > dcap ? (size_t)dcap : out.size();
+    size_t write_n = out.size() > (size_t)dcap ? (size_t)dcap : out.size();
     if (write_n && !tt_mem_writable(dst, write_n)) return E_POINTER;
-    if ((int)out.size() > dcap) {
+    if (out.size() > (size_t)dcap) {
         if (write_n) memcpy(dst, out.data(), write_n);
         if (psrc_len) *psrc_len = 0;
         *pdst_len = 0;

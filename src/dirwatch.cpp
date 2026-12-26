@@ -480,6 +480,7 @@ static int add_watches(tt_dirwatch *w, const std::string &rel, int depth)   /* i
                 wd = watch_add_locked(w, cpath.c_str());
             }
             if (wd < 0) {
+                if (errno == ENOSPC || errno == ENOMEM) return root_wd;
                 if (errno == EACCES) w->unwatched[{ cur_wd, name }] = false;
                 continue;
             }
@@ -588,7 +589,12 @@ static void add_subdirs_unlocked(uint64_t id, const std::string &root, std::vect
             int wd = watch_add_locked(w, cpath.c_str());
             /* a known descriptor under another path: the directory was moved here before its parent was watched */
             if (wd >= 0) set_path(w, wd, crel);
-            else { whole = false; if (errno == EACCES) w->unwatched[{ dir_wd, name }] = false; }
+            else {
+                whole = false;
+                int err = errno;
+                if (err == ENOSPC || err == ENOMEM) { pthread_mutex_unlock(&dw_lock); return; }
+                if (err == EACCES) w->unwatched[{ dir_wd, name }] = false;
+            }
             bool enter = wd >= 0 && w->unlisted.count(wd) && !w->fresh.count(wd);
             pthread_mutex_unlock(&dw_lock);
             if (enter) stack.push_back({ crel, depth + 1, wd });

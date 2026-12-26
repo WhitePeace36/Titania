@@ -2820,7 +2820,7 @@ static bool read_wli_unicode(const void *base, ULONG total_len, const etw_wli_us
     out.clear();
     USHORT len = u.us.Length;
     if (!len) return true;
-    if ((len & 1) || len > 4096) return false;
+    if (len & 1) return false;
     ULONG64 raw64 = u.us.Buffer ? (ULONG64)(uintptr_t)u.us.Buffer : u.us64.Buffer64;
     if (!raw64) return false;
 #if !TT_64

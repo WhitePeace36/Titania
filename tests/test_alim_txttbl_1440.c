@@ -258,6 +258,16 @@ static void test_gdi_text(void)
         }
     }
 
+    /* 4C: GetGlyphIndicesW huge n probes before allocating and preserves LastError (R1 #2) */
+    {
+        WCHAR small_w[4] = L"AB";
+        WORD gi_out[4] = { 0 };
+        SetLastError(0x1234u);
+        DWORD gn = GetGlyphIndicesW(dc, small_w, 0x7FFFFFFF, gi_out, 0);
+        CHECK(gn == GDI_ERROR && GetLastError() == 0x1234u,
+              "GetGlyphIndicesW(0x7FFFFFFF) gn=0x%lx gle=0x%lx", (unsigned long)gn, GetLastError());
+    }
+
     DeleteDC(dc);
 }
 
@@ -582,6 +592,51 @@ static void test_etw(void)
             if (wh[i]) CHECK(fnWmiClose(wh[i]) == ERROR_SUCCESS, "WmiCloseBlock[%d]", i);
         }
     }
+
+    /* 9D: NtTraceControl WMI_LOGGER_INFORMATION LogFileName > 4096 bytes (R1 #5) */
+    {
+        HMODULE hNtdll = GetModuleHandleA("ntdll.dll");
+        typedef LONG (WINAPI *pNtTraceControl)(ULONG, PVOID, ULONG, PVOID, ULONG, PULONG);
+        pNtTraceControl fnNtc = (pNtTraceControl)(void *)GetProcAddress(hNtdll, "NtTraceControl");
+        CHECK(fnNtc != NULL, "NtTraceControl resolved");
+        if (fnNtc) {
+            typedef struct {
+                ULONG BufferSize; ULONG ProviderId; ULONG64 HistoricalContext;
+                LARGE_INTEGER TimeStamp; GUID Guid; ULONG ClientContext; ULONG Flags;
+            } WNODE_HDR_;
+            typedef struct { USHORT Length; USHORT MaximumLength; ULONG Pad; ULONG64 Buffer64; } USTR64_;
+            typedef struct {
+                WNODE_HDR_ Wnode;
+                ULONG BufferSize, MinimumBuffers, MaximumBuffers, MaximumFileSize;
+                ULONG LogFileMode, FlushTimer, EnableFlags;
+                LONG AgeLimit;
+                ULONG Wow, Pad0;
+                ULONG64 LogFileHandle64;
+                ULONG NumberOfBuffers, FreeBuffers, EventsLost, BuffersWritten, LogBuffersLost, RealTimeBuffersLost;
+                ULONG64 LoggerThreadId64;
+                USTR64_ LogFileName;
+                USTR64_ LoggerName;
+            } WLI_;
+            WLI_ wli;
+            memset(&wli, 0, sizeof(wli));
+            wli.Wnode.BufferSize = sizeof(wli);
+            wli.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+            WCHAR long_log[2101];
+            for (int i = 0; i < 2100; i++) long_log[i] = L'L';
+            long_log[2100] = 0;
+            WCHAR no_sess[] = L"AlimNoSuchWliSess";
+            wli.LogFileName.Length = 4200;
+            wli.LogFileName.MaximumLength = 4202;
+            wli.LogFileName.Buffer64 = (ULONG64)(uintptr_t)long_log;
+            wli.LoggerName.Length = (USHORT)(wcslen(no_sess) * sizeof(WCHAR));
+            wli.LoggerName.MaximumLength = (USHORT)(wli.LoggerName.Length + 2);
+            wli.LoggerName.Buffer64 = (ULONG64)(uintptr_t)no_sess;
+            ULONG ret_len = 0;
+            LONG st = fnNtc(3 /* EtwQueryLoggerCode */, &wli, sizeof(wli), &wli, sizeof(wli), &ret_len);
+            CHECK((ULONG)st == 0xC0000296u /* STATUS_WMI_INSTANCE_NOT_FOUND */,
+                  "NtTraceControl(LogFileName 4200B) st=0x%08lx", (unsigned long)st);
+        }
+    }
 }
 
 /* ---- 10. PDH (pdh.cpp) ---- */
@@ -626,6 +681,46 @@ static void test_pdh(void)
     LONG lr = fnAdd(L"alim_col_0", NULL, 1, long_item);
     CHECK(lr == 0, "PdhPlaAddItemW(5000-char item) rc=0x%lx", (unsigned long)lr);
     free(long_item);
+
+    /* 10C: PdhPlaSetItemListW > 4096 entries & PdhiPlaFormatBlanksW > 4096 + unterminated guard (R1 #4) */
+    typedef LONG (WINAPI *pPlaSetList)(LPCWSTR, LPCWSTR, void *);
+    typedef LONG (WINAPI *pPlaFmtBlanksW)(LPCWSTR, LPWSTR);
+    pPlaSetList fnSetList = (pPlaSetList)(void *)GetProcAddress(hPdh, "PdhPlaSetItemListW");
+    pPlaFmtBlanksW fnFmtBlanksW = (pPlaFmtBlanksW)(void *)GetProcAddress(hPdh, "PdhiPlaFormatBlanksW");
+    CHECK(fnSetList && fnFmtBlanksW, "PdhPlaSetItemListW/PdhiPlaFormatBlanksW resolved");
+    if (fnSetList) {
+        size_t list_sz = sizeof(void *) + 4097u * sizeof(void *);
+        void *list_buf = calloc(1, list_sz);
+        if (list_buf) {
+            *(DWORD *)list_buf = 4097u;
+            LONG slr = fnSetList(L"alim_col_0", NULL, list_buf);
+            CHECK(slr == 0, "PdhPlaSetItemListW(4097) rc=0x%lx", (unsigned long)slr);
+            free(list_buf);
+        }
+    }
+    if (fnFmtBlanksW) {
+        WCHAR *fb = (WCHAR *)malloc(5010 * sizeof(WCHAR));
+        if (fb) {
+            fb[0] = L' '; fb[1] = L'\t';
+            for (int i = 0; i < 5000; i++) fb[2 + i] = L'Q';
+            fb[5002] = L' '; fb[5003] = 0;
+            LONG fr = fnFmtBlanksW(NULL, fb);
+            CHECK(fr == 0 && wcslen(fb) == 5000 && fb[0] == L'Q' && fb[4999] == L'Q',
+                  "PdhiPlaFormatBlanksW(5000) rc=0x%lx len=%lu", (unsigned long)fr, (unsigned long)wcslen(fb));
+            free(fb);
+        }
+        BYTE *pg = (BYTE *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (pg) {
+            DWORD oldp = 0;
+            VirtualProtect(pg + 0x1000, 0x1000, PAGE_NOACCESS, &oldp);
+            WCHAR *unterm = (WCHAR *)(pg + 0x1000 - 16);
+            for (int i = 0; i < 8; i++) unterm[i] = L'A';
+            LONG ur = fnFmtBlanksW(NULL, unterm);
+            CHECK((ULONG)ur == 0xC0000BBDu /* PDH_INVALID_ARGUMENT */,
+                  "PdhiPlaFormatBlanksW(unterminated) rc=0x%lx", (unsigned long)ur);
+            VirtualFree(pg, 0, MEM_RELEASE);
+        }
+    }
 
     fnRemAll(L"alim_col_0", NULL);
     for (int i = 0; i < N_COL; i++) {
