@@ -43,6 +43,7 @@
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
 #include "util/named_object.h"
+#include "util/try_alloc.h"
 
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "nt_io.h"
@@ -885,7 +886,7 @@ struct tt_pipe {
     DWORD read_mode = 0;             /* PIPE_READMODE_MESSAGE (2) or byte (0) */
     std::string name;                /* as given after \\.\pipe\ */
     pthread_mutex_t rl = PTHREAD_MUTEX_INITIALIZER;   /* reads and the leftover */
-    std::vector<char> left; size_t loff = 0;          /* the unread rest of a message */
+    tt::TryBuf left; size_t loff = 0;                 /* the unread rest of a message */
     int lmem = -1, ltold = -1;                        /* or that of a long one: its memory file, and who waits until it is taken (long_msg) */
     uint64_t moff = 0, mlen = 0;
     size_t left_size() const { return left.size() - loff + (size_t)(mlen - moff); }
@@ -897,9 +898,14 @@ struct tt_pipe {
     }
     void left_drop()
     {
-        left.clear(); loff = 0; moff = mlen = 0;
+        left.drop_front(left.size()); loff = 0; moff = mlen = 0;
         if (lmem >= 0) { close(lmem); lmem = -1; }
         left_told(false);
+    }
+    bool left_set(const void *s, size_t n)
+    {
+        left.drop_front(left.size()); loff = 0;
+        return !n || left.append(s, n);
     }
     void left_told(bool taken) { if (ltold >= 0) { if (taken) tt_write_all_fd(ltold, "", 1); close(ltold); ltold = -1; } }
     char *over = nullptr;                             /* rl; PIPE_MSG_CHUNK bytes: what is longer than the buffer of a read of a shared end */
@@ -923,7 +929,7 @@ struct tt_pipe {
     uint32_t fd_inflight = 0;        /* threads using a borrowed connected fd (atomic, SEQ_CST) */
     std::vector<PipeConnFd *> fd_retired; /* disconnected conn_fds deferred until fd_inflight == 0 (under fd_lock) */
     uint32_t fd_nretired = 0;        /* non-zero while fd_retired is non-empty (atomic, SEQ_CST) */
-    std::map<std::pair<DWORD, std::string>, std::vector<uint8_t>> attrs; /* Set/GetNamedPipeAttribute, guarded by rl */
+    std::map<std::pair<DWORD, std::string>, tt::TryBuf> attrs; /* Set/GetNamedPipeAttribute, guarded by rl */
     pipe_conn *conn = nullptr;                       /* in-process NPFS pending-write/read coordinator (guarded by fd_lock) */
     xpw_op *xpw = nullptr;                           /* active cross-process pending write / drainer op (guarded by fd_lock) */
     std::deque<xpw_deferred *> xpw_q;                /* FIFO deferred writes behind active xpw / migrated pipe_pw (guarded by fd_lock) */
@@ -1506,11 +1512,7 @@ template <class F> ssize_t spill_put(tt_pipe *p, const void *buf, size_t n, bool
 {
     ns_slot *sl = slot_of(p);
     if (!sl || !p->n) { errno = EAGAIN; return -1; }
-    std::vector<char> tmp;
-    if (n) {
-        tmp.resize(n);
-        if (!tt_poke_copy(tmp.data(), buf, n)) { errno = EFAULT; return -1; }
-    }
+    if (n && !tt_mem_readable(buf, n)) { errno = EFAULT; return -1; }
     const int dir = p->server ? 0 : 1;
     const uint32_t sp_bit = end_bit(SPILL_DATA, p->server);
     guard(p->n);
@@ -1535,28 +1537,43 @@ template <class F> ssize_t spill_put(tt_pipe *p, const void *buf, size_t n, bool
     uint64_t pos = h.tail;
     const uint64_t hdr_len = msg ? (uint64_t)sizeof(uint32_t) : 0u;
     bool ok = true;
+    int we = 0;
     if ((uint64_t)n > (uint64_t)SIZE_MAX - hdr_len || pos > (uint64_t)SIZE_MAX - hdr_len - (uint64_t)n) {
-        errno = EFBIG;
+        we = EFBIG;
         ok = false;
     } else {
         /* Back small tmpfs spill files with 4 KB pages instead of 2 MB huge pages (CRS-1);
          * tt_fd_fill has a SEEK_HOLE fast path when already backed. */
         ok = tt_fd_fill(sfd, (size_t)(pos + hdr_len + (uint64_t)n));
+        if (!ok) we = errno;
     }
     if (ok && msg) {
         uint32_t mlen = (uint32_t)n;
         ok = tt_pwrite_all(sfd, &mlen, sizeof mlen, pos);
+        if (!ok) we = errno;
         pos += sizeof mlen;
     }
     if (ok && n) {
-        ok = tt_pwrite_all(sfd, tmp.data(), n, pos);
-        pos += n;
+        size_t csz = std::min<size_t>(n, 65536u);
+        std::unique_ptr<char[]> chunk(new (std::nothrow) char[csz]);
+        if (!chunk) {
+            ok = false;
+            we = ENOMEM;
+        } else {
+            for (size_t off = 0; off < n; ) {
+                size_t take = std::min<size_t>(n - off, csz);
+                if (!tt_peek_copy(chunk.get(), (const char *)buf + off, take)) { ok = false; we = EFAULT; break; }
+                if (!tt_pwrite_all(sfd, chunk.get(), take, pos)) { ok = false; we = errno; break; }
+                off += take;
+                pos += take;
+            }
+        }
     }
     if (ok) {
         h.tail = pos;
         ok = tt_pwrite_all(sfd, &h, sizeof h, 0);
+        if (!ok) we = errno;
     }
-    int we = errno;
     if (!ok && !fresh) (void)!ftruncate(sfd, st.st_size);
     close(sfd);
     if (!ok && fresh) unlink(path.c_str());
@@ -1591,13 +1608,25 @@ NTSTATUS spill_read(tt_pipe *p, char *buf, DWORD n, DWORD *got, bool msg_mode)
         return ST_PENDING;
     }
     NTSTATUS st = 0;
+    auto stream_to_guest = [&](uint64_t foff, size_t len) -> NTSTATUS {
+        if (!len) return 0;
+        size_t csz = std::min<size_t>(len, 65536u);
+        std::unique_ptr<char[]> chunk(new (std::nothrow) char[csz]);
+        if (!chunk) return (NTSTATUS)0xC0000017;
+        for (size_t off = 0; off < len; ) {
+            size_t take = std::min<size_t>(len - off, csz);
+            if (!tt_pread_all(sfd, chunk.get(), take, foff + off)) return ST_IO_DEVICE_ERROR;
+            if (!tt_poke_copy(buf + *got + off, chunk.get(), take)) return (NTSTATUS)0xC0000005;
+            off += take;
+        }
+        return 0;
+    };
     if (!p->message) {
         if (n == 0) { close(sfd); unguard(p->n); return 0; }
         size_t avail = (size_t)(h.tail - h.head);
         size_t k = std::min<size_t>(avail, (size_t)(n - *got));
-        std::vector<char> tmp(k);
-        if (!tt_pread_all(sfd, tmp.data(), k, h.head)) { close(sfd); unguard(p->n); return ST_IO_DEVICE_ERROR; }
-        if (!tt_poke_copy(buf + *got, tmp.data(), k)) { close(sfd); unguard(p->n); return (NTSTATUS)0xC0000005; }
+        NTSTATUS rst = stream_to_guest(h.head, k);
+        if (rst) { close(sfd); unguard(p->n); return rst; }
         h.head += k;
         *got += (DWORD)k;
     } else {
@@ -1610,14 +1639,26 @@ NTSTATUS spill_read(tt_pipe *p, char *buf, DWORD n, DWORD *got, bool msg_mode)
             return ST_PENDING;
         }
         if (n == 0 && mlen) { close(sfd); unguard(p->n); return msg_mode ? ST_BUFFER_OVERFLOW : 0; }
-        std::vector<char> tmp(mlen);
-        if (mlen && !tt_pread_all(sfd, tmp.data(), mlen, h.head + sizeof mlen)) { close(sfd); unguard(p->n); return ST_IO_DEVICE_ERROR; }
         size_t k = std::min<size_t>(mlen, (size_t)(n - *got));
-        if (k && !tt_poke_copy(buf + *got, tmp.data(), k)) { close(sfd); unguard(p->n); return (NTSTATUS)0xC0000005; }
+        tt::TryBuf tail_buf;
+        if (mlen > k) {
+            size_t tail = mlen - k;
+            size_t csz = std::min<size_t>(tail, 65536u);
+            std::unique_ptr<char[]> chunk(new (std::nothrow) char[csz]);
+            if (!chunk) { close(sfd); unguard(p->n); return (NTSTATUS)0xC0000017; }
+            for (size_t off = 0; off < tail; ) {
+                size_t take = std::min<size_t>(tail - off, csz);
+                if (!tt_pread_all(sfd, chunk.get(), take, h.head + sizeof mlen + k + off)) { close(sfd); unguard(p->n); return ST_IO_DEVICE_ERROR; }
+                if (!tail_buf.append(chunk.get(), take)) { close(sfd); unguard(p->n); return (NTSTATUS)0xC0000017; }
+                off += take;
+            }
+        }
+        NTSTATUS rst = stream_to_guest(h.head + sizeof mlen, k);
+        if (rst) { close(sfd); unguard(p->n); return rst; }
         h.head += sizeof mlen + mlen;
         *got += (DWORD)k;
         if (mlen > k) {
-            p->left.assign(tmp.begin() + (ptrdiff_t)k, tmp.end());
+            p->left = std::move(tail_buf);
             p->loff = 0;
             __atomic_or_fetch(&sl->c_sqos, end_bit(HOLDS_REST, p->server), __ATOMIC_SEQ_CST);
             if (msg_mode) st = ST_BUFFER_OVERFLOW;
@@ -1630,9 +1671,17 @@ NTSTATUS spill_read(tt_pipe *p, char *buf, DWORD n, DWORD *got, bool msg_mode)
     } else {
         if (h.head >= 65536u) {
             size_t rem = (size_t)(h.tail - h.head);
-            std::vector<char> keep(rem);
-            if (tt_pread_all(sfd, keep.data(), rem, h.head) &&
-                tt_pwrite_all(sfd, keep.data(), rem, sizeof(spill_hdr))) {
+            size_t csz = std::min<size_t>(rem, 65536u);
+            std::unique_ptr<char[]> chunk(new (std::nothrow) char[csz]);
+            bool moved = chunk != nullptr;
+            for (size_t off = 0; moved && off < rem; ) {
+                size_t take = std::min<size_t>(rem - off, csz);
+                if (!tt_pread_all(sfd, chunk.get(), take, h.head + off) ||
+                    !tt_pwrite_all(sfd, chunk.get(), take, sizeof(spill_hdr) + off))
+                    moved = false;
+                off += take;
+            }
+            if (moved) {
                 h.head = sizeof(spill_hdr);
                 h.tail = sizeof(spill_hdr) + rem;
                 (void)tt_pwrite_all(sfd, &h, sizeof h, 0);
@@ -1664,17 +1713,25 @@ void spill_peek(tt_pipe *p, void *buf, DWORD n, DWORD &got, DWORD &total, DWORD 
     int sfd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (sfd < 0) { unguard(p->n); return; }
     spill_hdr h = {};
+    auto peek_copy = [&](uint64_t foff, void *dst, size_t len, DWORD &out_got) {
+        size_t csz = std::min<size_t>(len, 65536u);
+        std::unique_ptr<char[]> chunk(new (std::nothrow) char[csz]);
+        if (!chunk) return;
+        for (size_t off = 0; off < len; ) {
+            size_t take = std::min<size_t>(len - off, csz);
+            if (!tt_pread_all(sfd, chunk.get(), take, foff + off)) return;
+            if (!tt_poke_copy((char *)dst + off, chunk.get(), take)) { bad = true; return; }
+            off += take;
+        }
+        out_got += (DWORD)len;
+    };
     if (tt_pread_all(sfd, &h, sizeof h, 0) && h.head >= sizeof(spill_hdr) && h.tail > h.head) {
         eof = false;
         if (!p->message) {
             size_t avail = (size_t)(h.tail - h.head);
             if (buf && got < n) {
                 size_t k = std::min<size_t>(avail, (size_t)(n - got));
-                std::vector<char> tmp(k);
-                if (tt_pread_all(sfd, tmp.data(), k, h.head)) {
-                    if (tt_poke_copy((char *)buf + got, tmp.data(), k)) got += (DWORD)k;
-                    else bad = true;
-                }
+                peek_copy(h.head, (char *)buf + got, k, got);
             }
             uint64_t t64 = (uint64_t)total + avail;
             total = t64 > UINT32_MAX ? UINT32_MAX : (DWORD)t64;
@@ -1690,11 +1747,9 @@ void spill_peek(tt_pipe *p, void *buf, DWORD n, DWORD &got, DWORD &total, DWORD 
                     msg = mlen;
                     if (buf && n && mlen) {
                         size_t k = std::min<size_t>(mlen, n);
-                        std::vector<char> tmp(k);
-                        if (tt_pread_all(sfd, tmp.data(), k, pos + sizeof mlen)) {
-                            if (tt_poke_copy(buf, tmp.data(), k)) got = (DWORD)k;
-                            else bad = true;
-                        }
+                        DWORD tmp_got = 0;
+                        peek_copy(pos + sizeof mlen, buf, k, tmp_got);
+                        if (tmp_got) got = tmp_got;
                     }
                 }
                 pos += sizeof mlen + mlen;
@@ -1869,7 +1924,7 @@ int64_t long_recv(tt_pipe *p, int fd, bool peek, int *mem, int *told)
             close(fds[0]); if (fds[1] >= 0) close(fds[1]);
             if (t <= 0) { errno = EAGAIN; return -1; }   /* (0: the end, an empty message has 4 bytes) */
             if (!n) {
-                p->left.assign(p->over, p->over + (t > (ssize_t)sizeof taken ? (size_t)t - sizeof taken : 0u)); p->loff = 0;
+                if (!p->left_set(p->over, t > (ssize_t)sizeof taken ? (size_t)t - sizeof taken : 0u)) { errno = ENOMEM; return -1; }
                 return 0;
             }
             fds[0] = tfds[0]; fds[1] = tfds[1]; hdr = taken;
@@ -2081,7 +2136,10 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
             const size_t pay = (size_t)r > sizeof hdr ? (size_t)r - sizeof hdr : 0, k = std::min<size_t>(pay, n - *got);
             if (hdr > pay) { end_old_peer(fd); continue; }
             *got += (DWORD)k;
-            if (pay > k) { p->left.assign(p->over, p->over + (pay - k)); p->loff = 0; return msg_mode ? ST_BUFFER_OVERFLOW : 0; }
+            if (pay > k) {
+                if (!p->left_set(p->over, pay - k)) return (NTSTATUS)0xC0000017;
+                return msg_mode ? ST_BUFFER_OVERFLOW : 0;
+            }
             if (msg_mode || *got == n || !pay) return 0;
             continue;
         }
@@ -2125,15 +2183,11 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
         DWORD got_pay = (size_t)r > sizeof dhdr ? (DWORD)((size_t)r - sizeof dhdr) : 0u;
         size_t k = std::min<size_t>(n - *got, got_pay);
         if (k && !tt_poke_copy(buf + *got, tmp.data(), k)) {
-            p->left.assign(tmp.begin(), tmp.begin() + (ptrdiff_t)got_pay);
-            p->loff = 0;
+            (void)p->left_set(tmp.data(), got_pay);
             return (msg_mode || !*got) ? (NTSTATUS)0xC0000005 : 0;
         }
         *got += (DWORD)k;
-        if (got_pay > k) {
-            p->left.assign(tmp.begin() + (ptrdiff_t)k, tmp.begin() + (ptrdiff_t)got_pay);
-            p->loff = 0;
-        }
+        if (got_pay > k && !p->left_set(tmp.data() + k, got_pay - k)) return (NTSTATUS)0xC0000017;
         if (p->left_size()) return msg_mode ? ST_BUFFER_OVERFLOW : 0;
         if (msg_mode || *got == n) return 0;
         continue;
@@ -5718,13 +5772,14 @@ bool tt_pipe_set_attr(tt_object *o, DWORD attr_type, const std::string &name,
     if (!o || o->type != TT_OBJ_FILE || !o->u.file.pipe) return false;
     tt_pipe *p = o->u.file.pipe;
     auto key = std::make_pair(attr_type, name);
+    tt::TryBuf buf;
+    if (val_len > 0 && !buf.append(val, val_len)) return false;
     tt::ScopedLock lk(p->rl);
     if (val_len == 0) {
         p->attrs.erase(key);
         return true;
     }
-    if (!p->attrs.count(key) && p->attrs.size() >= 256u) return false;
-    p->attrs[std::move(key)].assign(val, val + val_len);
+    p->attrs[std::move(key)] = std::move(buf);
     return true;
 }
 
@@ -5737,7 +5792,8 @@ bool tt_pipe_get_attr(tt_object *o, DWORD attr_type, const std::string &name,
     tt::ScopedLock lk(p->rl);
     auto it = p->attrs.find(key);
     if (it == p->attrs.end()) return false;
-    out = it->second;
+    const uint8_t *d = (const uint8_t *)it->second.data();
+    out.assign(d, d + it->second.size());
     return true;
 }
 

@@ -7571,6 +7571,29 @@ run "test_p135_olecry_1440 (Post-Push-135 OLE/ORPC/Crypto/Wintrust/Audit tail: H
 run "test_h18_gfxcap_1440 (Hunt-18 H18F-14: D2D1/D3DCompiler/GDI/OpenGL artificial cap removals)" "TEST_H18_GFXCAP_1440 OK" env -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h18_gfxcap_1440.exe
 run "test_h18_webws2_1440 (Bug Hunt 18 H18D-10 & H18F-14: ws2_32_ext/afd, jsproxy, p2_web, p3_nobuiltin_b/c, p4_com/doc/tail artificial cap removals + FIFO no-hang)" "TEST_H18_WEBWS2_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "command rm -rf \"\$D\"" EXIT; mkfifo "$D/test.fifo" || exit 1; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h18_webws2_1440.exe "Z:$D"'
 run "test_h19_meddw_1440 (Bug Hunt 19 Slice 4 Media/DShow/DWrite/GDI/D3DRM/COM P1+P2: H19D-1..7,9,10)" "TEST_H19_MEDDW_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h19_meddw_1440.exe
+run "test_h19_post138a_1440 (Hunt-19 Post-138 A: H19A-3/6, H19B-3/6/10, H19C-1, SIB-MTA-3/6, SIB-H19B5-OLEDRAG, GOLDEN-RED-SIBIO-300, pipe attrs)" "TEST_H19_POST138A_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$HP \$WP 2>/dev/null; command rm -rf \"\$D\"" EXIT; mkdir -p "$D/hid" "$D/in" || exit 1; : >"$D/hid/log"; python3 -I ../../tests/fake_hid.py "$D/hid" 30 >"$D/hid/log" 2>&1 & HP=$!; python3 -I - "$D/in" >"$D/pad.log" 2>&1 <<'\''PY'\'' & WP=$!
+import os, sys, time
+d = sys.argv[1]
+fds = []
+for i in range(68):
+    os.mkfifo(os.path.join(d, f"event{10 + i}"))
+print("PADS READY", flush=True)
+t0 = time.time()
+pending = [os.path.join(d, f"event{10 + i}") for i in range(68)]
+while pending and time.time() - t0 < 20:
+    nxt = []
+    for p in pending:
+        try:
+            fd = os.open(p, os.O_WRONLY | os.O_NONBLOCK)
+            os.write(fd, b"TITANIA-PAD 1\nname Pad\nid 045e 028e\nbus 3\nkey 0x130\nabs 0 -32768 32767\nabs 1 -32768 32767\nend\n")
+            fds.append(fd)
+        except OSError:
+            nxt.append(p)
+    pending = nxt
+    if pending: time.sleep(0.01)
+time.sleep(10)
+PY
+i=0; until grep -q "FAKE HID READY" "$D/hid/log" && grep -q "PADS READY" "$D/pad.log" || [ $i -ge 200 ]; do sleep 0.05; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_PIPE_WMEM_MAX=4096 TITANIA_HID_ROOT="$D/hid" TITANIA_INPUT_DIR="$D/in" prlimit --core=1 ../titania test_h19_post138a_1440.exe; R=$?; kill $HP $WP 2>/dev/null; wait $HP $WP 2>/dev/null; exit $R'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

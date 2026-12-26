@@ -1472,6 +1472,7 @@ HRESULT tt_rtwq_shutdown(void)
     tt_undo_left();
     std::vector<PlatformEvBox *> listeners;
     bool set_shutting = false;
+    tt::UnwindUndo mta_undo(nullptr, [](void *p) { if (p) tt_com_mta_usage(-1); });
     tt::UnwindUndo shut_undo(nullptr, [](void *p) {
         if (!p) return;
         tt_mutex_lock_plain(&platform_lock_m);
@@ -1487,6 +1488,7 @@ HRESULT tt_rtwq_shutdown(void)
         }
         if (startup_count <= 0) return S_OK;
         if (--startup_count > 0) return S_OK;
+        mta_undo.held((void *)1);
         platform_lock_count--;
         if (async_result_locks > live_async_results) {
             int drop = async_result_locks - live_async_results;
@@ -1547,6 +1549,7 @@ HRESULT tt_rtwq_shutdown(void)
             shut_undo.end();
         }
     }
+    mta_undo.end();
     tt_com_mta_usage(-1);
     return S_OK;
 }

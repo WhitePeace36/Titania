@@ -22,6 +22,7 @@
 
 #include "titania.h"
 #include "com.h"
+#include "com_server.h"
 #include "oleauto.h"
 #include "p2_web_ifaces.h"
 #include "mshtml_internal.h"
@@ -6427,6 +6428,10 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
     static DWORD WINAPI http_worker_entry(void *param)
     {
         auto *self = static_cast<ProtocolObj *>(param);
+        tt_undo_left();
+        tt::UnwindUndo mta_u(nullptr, [](void *x) { if (x) tt_com_mta_usage(-1); });
+        tt_com_mta_usage(1);
+        mta_u.held((void *)1);
         bool aborted = false;
         {
             tt::ScopedLock lk(self->mu_);
@@ -6436,6 +6441,8 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         }
         if (!aborted) self->http_worker_main(false);
         self->Release();
+        mta_u.end();
+        tt_com_mta_usage(-1);
         return 0;
     }
 

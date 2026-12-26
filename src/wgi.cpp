@@ -1803,16 +1803,24 @@ void reconcile()
         std::vector<PendingAttach> to_attach;
         size_t i_custom = 0, i_gone = 0, i_attach = 0, i_fresh = 0;
     };
-    std::vector<tt_joy_info> now(64);
-    int n = tt_joy_list(now.data(), (int)now.size());
-    now.resize((size_t)(n < 64 ? n : 64));
+    std::unique_ptr<tt_joy_info[]> now_buf;
+    int n = 0;
+    int want = tt_joy_list(nullptr, 0);
+    while (want > 0) {
+        now_buf.reset(new (std::nothrow) tt_joy_info[(size_t)want]);
+        if (!now_buf) return;
+        int got = tt_joy_list(now_buf.get(), want);
+        if (got <= 0) { n = 0; break; }
+        if (got <= want) { n = got; break; }
+        want = got;
+    }
     ReconcileWork *rw = new (std::nothrow) ReconcileWork();
     if (!rw) return;
     {
         tt::ScopedLock l(g_lock);
         for (size_t i = 0; i < ctls.size(); i++) {
             bool still = false;
-            for (auto &j : now) still = still || j.id == ctls[i].dev->id;
+            for (int ji = 0; ji < n; ji++) still = still || now_buf[(size_t)ji].id == ctls[i].dev->id;
             if (!still) {
                 Dev *gd = ctls[i].dev;
                 gd->disconnect();
@@ -1828,7 +1836,8 @@ void reconcile()
                 }
             }
         }
-        for (auto &j : now) {
+        for (int ji = 0; ji < n; ji++) {
+            const tt_joy_info &j = now_buf[(size_t)ji];
             bool known = false;
             for (auto &c : ctls) known = known || c.dev->id == j.id;
             if (!known) {
@@ -1893,11 +1902,16 @@ void init()
     HANDLE t = tt_thread_create_internal(
         0, [](void *p) WINAPI -> DWORD {
             auto wait = api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
-            tt_com_mta_hold mta;   /* the program's event handlers run here */
+            tt_undo_left();
+            tt::UnwindUndo mta_u(nullptr, [](void *x) { if (x) tt_com_mta_usage(-1); });
+            tt_com_mta_usage(1);   /* the program's event handlers run here */
+            mta_u.held((void *)1);
             for (;;) {
                 if (wait((HANDLE)p, INFINITE) != 0) break;
                 reconcile();
             }
+            mta_u.end();
+            tt_com_mta_usage(-1);
             return 0;
         }, ev, 0, nullptr, &err);
     if (t) tt_handle_close(t);

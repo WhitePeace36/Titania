@@ -281,7 +281,8 @@ static void test_avifil32_nonfifo(const WCHAR *tmp_dir_w, void *rw_cb)
         com_release(pf);
     }
 
-    /* 1d. SIB-OOM-4: Crafted sparse AVI with 100 MiB chunk -> AVIStreamRead must return AVIERR_MEMORY, not abort */
+    /* 1d. SIB-OOM-4 / GOLDEN-RED-SIBIO-300: Crafted sparse AVI with 100 MiB chunk ->
+     * AVIStreamRead into tiny unwritable buffer must fail cleanly with AVIERR_BADPARAM (no 100 MiB bounce alloc or abort) */
     WCHAR huge_avi[512];
     swprintf(huge_avi, 512, L"%ls\\huge_chunk.avi", tmp_dir_w);
     uint32_t huge_sz = 100u * 1024u * 1024u;
@@ -297,8 +298,8 @@ static void test_avifil32_nonfifo(const WCHAR *tmp_dir_w, void *rw_cb)
             uint8_t tiny[16];
             LONG got_b = 0, got_s = 0;
             hr = st_read(ps, 0, 1, tiny, (LONG)huge_sz, &got_b, &got_s);
-            CHECK(hr == (HRESULT)0x80044067u /* AVIERR_MEMORY */,
-                  "AVIStreamRead(100MiB chunk) expected AVIERR_MEMORY (0x80044067), got 0x%08lx", (unsigned long)hr);
+            CHECK(hr == (HRESULT)0x8004406au /* AVIERR_BADPARAM */ && got_b == 0 && got_s == 0,
+                  "AVIStreamRead(100MiB chunk, tiny buf) expected AVIERR_BADPARAM (0x8004406a), got 0x%08lx", (unsigned long)hr);
             com_release(ps);
         }
         com_release(pf);

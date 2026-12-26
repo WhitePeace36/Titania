@@ -3904,7 +3904,10 @@ bool in_custom_action() { tt_undo_left(); return ca_depth > 0 || remote_client_a
 
 static UINT run_dll(Package *p, const ustr &dll_path, const ustr &entry, bool ignore)
 {
-    tt_com_mta_hold mta;   /* (also for MsiDoAction outside an installation) */
+    tt_undo_left();
+    tt::CallRefs mta_refs;
+    tt_com_mta_usage(1);
+    mta_refs.hold((void *)1, [](void *) { tt_com_mta_usage(-1); });   /* (also for MsiDoAction outside an installation) */
     /* a DLL of the other architecture runs in a custom action server of its architecture */
     WORD machine = pe_machine(dll_path);
     if ((machine == 0x14C || machine == 0x8664) && machine != (TT_64 ? 0x8664 : 0x14C)) {
@@ -4306,10 +4309,13 @@ static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &
             int fd = open_reg_ro_nb(up, &st);
             if (fd >= 0 && st.st_size >= 0) {
                 tt::TryBuf raw;
-                char buf[65536];
+                std::unique_ptr<char[]> hbuf(new (std::nothrow) char[65536]);
+                char sbuf[2048];
+                char *buf = hbuf ? hbuf.get() : sbuf;
+                size_t bsz = hbuf ? 65536u : sizeof sbuf;
                 bool ok_rd = true;
                 for (;;) {
-                    ssize_t n = read(fd, buf, sizeof buf);
+                    ssize_t n = read(fd, buf, bsz);
                     if (n > 0) {
                         if (!raw.append(buf, (size_t)n)) { ok_rd = false; break; }
                     } else if (n < 0 && errno == EINTR) continue;
@@ -5880,8 +5886,13 @@ UINT install_package(const ustr &path, const ustr &cmdline)
 {
     /* the log header names the image of the process that installs (SysWOW64 for a 32-bit msiexec) */
     log_begin();
-    tt_com_mta_hold mta;   /* custom actions run in a COM process on Windows: the MTA is there, their own CoInitialize is the thread's first */
+    tt_undo_left();
+    tt::UnwindUndo mta_u(nullptr, [](void *x) { if (x) tt_com_mta_usage(-1); });
+    tt_com_mta_usage(1);   /* custom actions run in a COM process on Windows: the MTA is there, their own CoInitialize is the thread's first */
+    mta_u.held((void *)1);
     UINT r = install_package_run(path, cmdline);
+    mta_u.end();
+    tt_com_mta_usage(-1);
     log_end(r);
     return r;
 }

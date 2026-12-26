@@ -1812,6 +1812,7 @@ typedef struct {
     int reenter_calls;
     BOOL fault_bad_read;
     LONG fault_bytes;
+    DWORD custom_len;
 } GuestAviStream;
 
 static HRESULT WINAPI gs_qi(IAVIStream *i, REFIID iid, void **out)
@@ -1839,11 +1840,11 @@ static ULONG WINAPI gs_release(IAVIStream *i)
 static HRESULT WINAPI gs_create(IAVIStream *i, LPARAM a, LPARAM b) { (void)i; (void)a; (void)b; return AVIERR_OK; }
 static HRESULT WINAPI gs_info(IAVIStream *i, AVISTREAMINFOW *psi, LONG sz)
 {
-    (void)i;
+    GuestAviStream *g = (GuestAviStream *)i;
     AVISTREAMINFOW si;
     memset(&si, 0, sizeof si);
     si.fccType = streamtypeVIDEO;
-    si.dwScale = 1; si.dwRate = 25; si.dwLength = 4;
+    si.dwScale = 1; si.dwRate = 25; si.dwLength = g->custom_len ? g->custom_len : 4;
     si.rcFrame.right = 4; si.rcFrame.bottom = 4;
     if (sz > (LONG)sizeof si) sz = (LONG)sizeof si;
     if (sz > 0) memcpy(psi, &si, (size_t)sz);
@@ -2703,7 +2704,8 @@ static void test_avifil32(void)
                             CHECK(AVIStreamSampleToTime_p(edA, 16) == 16000);
                             CHECK(AVIStreamSampleToTime_p(edA, 500) == 16000);
 
-                            /* C3: MAX_EDIT_SEGS cap prevents exponential OOM bomb on non-coalescing self-paste */
+                            /* C3: >65536 non-coalescing segments succeed (no artificial MAX_EDIT_SEGS cap),
+                             * while exceeding Win11's INT32_MAX LONG stream length returns AVIERR_MEMORY */
                             PAVISTREAM bomb = NULL;
                             CHECK(CreateEditableStream_p(&bomb, NULL) == AVIERR_OK && bomb);
                             if (bomb) {
@@ -2712,13 +2714,27 @@ static void test_avifil32(void)
                                 bp = 1; bl = 0;
                                 CHECK(EditStreamPaste_p(bomb, &bp, &bl, vstm, 0, 1) == AVIERR_OK);
                                 HRESULT cap_hr = AVIERR_OK;
-                                for (int iter = 0; iter < 20 && cap_hr == AVIERR_OK; iter++) {
+                                for (int iter = 0; iter < 16 && cap_hr == AVIERR_OK; iter++) {
                                     LONG cur_len = AVIStreamLength_p(bomb);
                                     bp = cur_len; bl = 0;
                                     cap_hr = EditStreamPaste_p(bomb, &bp, &bl, bomb, 0, cur_len);
                                 }
-                                CHECK(cap_hr == AVIERR_MEMORY);
+                                CHECK(cap_hr == AVIERR_OK && AVIStreamLength_p(bomb) == 131072);
                                 AVIStreamRelease_p(bomb);
+                            }
+                            PAVISTREAM lim = NULL;
+                            CHECK(CreateEditableStream_p(&lim, NULL) == AVIERR_OK && lim);
+                            if (lim) {
+                                GuestAviStream huge_src;
+                                memset(&huge_src, 0, sizeof huge_src);
+                                huge_src.iface.lpVtbl = &gs_vtbl;
+                                huge_src.ref = 1;
+                                huge_src.custom_len = 0x40000000u; /* 1 Gi samples */
+                                LONG lp = 0, ll = 0;
+                                CHECK(EditStreamPaste_p(lim, &lp, &ll, &huge_src.iface, 0, 0x40000000) == AVIERR_OK);
+                                lp = 0x40000000; ll = 0;
+                                CHECK(EditStreamPaste_p(lim, &lp, &ll, &huge_src.iface, 0, 0x40000000) == AVIERR_MEMORY);
+                                AVIStreamRelease_p(lim);
                             }
                         }
                         if (edB) AVIStreamRelease_p(edB);

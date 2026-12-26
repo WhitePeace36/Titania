@@ -2604,6 +2604,13 @@ HRESULT WINAPI AviStreamImpl::Read(LONG lStart, LONG lSamples, void *lpBuffer, L
     bool write_counts = false;
     std::unique_ptr<uint8_t[]> buf;
     size_t buf_len = 0;
+    struct FileExtent { uint64_t off; size_t len; };
+    struct ScopedFd { int fd = -1; ~ScopedFd() { if (fd >= 0) close(fd); } };
+    FileExtent single_ext{};
+    std::unique_ptr<FileExtent[]> multi_exts;
+    size_t n_exts = 0;
+    size_t stream_total = 0;
+    ScopedFd stream_fd;
     {
         MutexGuard lk(&file_->mutex_);
         if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted) {
@@ -2644,16 +2651,25 @@ HRESULT WINAPI AviStreamImpl::Read(LONG lStart, LONG lSamples, void *lpBuffer, L
                             hr = AVIERR_BUFFERTOOSMALL_;
                         } else {
                             if (c.size > 0) {
-                                buf.reset(new (std::nothrow) uint8_t[c.size]);
-                                if (!buf) {
-                                    hr = AVIERR_MEMORY_;
-                                } else {
-                                    buf_len = c.size;
-                                    if (c.from_file) {
-                                        if (!pread_exact(file_->fd_, c.file_offset, buf.get(), c.size)) hr = AVIERR_FILEREAD_;
+                                if (c.from_file) {
+                                    int dup_fd = (file_->fd_ >= 0) ? fcntl(file_->fd_, F_DUPFD_CLOEXEC, 0) : -1;
+                                    if (dup_fd < 0) {
+                                        hr = AVIERR_FILEREAD_;
                                     } else {
-                                        if (c.mem_data.size() < c.size) hr = AVIERR_INTERNAL_;
-                                        else memcpy(buf.get(), c.mem_data.data(), c.size);
+                                        single_ext = { c.file_offset, c.size };
+                                        n_exts = 1;
+                                        stream_total = c.size;
+                                        stream_fd.fd = dup_fd;
+                                    }
+                                } else {
+                                    buf.reset(new (std::nothrow) uint8_t[c.size]);
+                                    if (!buf) {
+                                        hr = AVIERR_MEMORY_;
+                                    } else if (c.mem_data.size() < c.size) {
+                                        hr = AVIERR_INTERNAL_;
+                                    } else {
+                                        buf_len = c.size;
+                                        memcpy(buf.get(), c.mem_data.data(), c.size);
                                     }
                                 }
                             }
@@ -2697,42 +2713,97 @@ HRESULT WINAPI AviStreamImpl::Read(LONG lStart, LONG lSamples, void *lpBuffer, L
                                     out_bytes = (LONG)want_bytes;
                                     out_samples = (LONG)req_samples;
                                 } else {
-                                    buf.reset(new (std::nothrow) uint8_t[(size_t)want_bytes]);
-                                    if (!buf) {
-                                        hr = AVIERR_MEMORY_;
-                                    } else {
-                                        uint64_t target_byte = rel_sample * ss;
-                                        uint64_t cur_byte = 0;
-                                        uint64_t copied = 0;
-                                        for (const auto &c : s.chunks) {
-                                            uint64_t cend = cur_byte + (uint64_t)c.size;
-                                            if (cend > target_byte && copied < want_bytes) {
-                                                uint64_t off_in_chunk = (target_byte > cur_byte) ? (target_byte - cur_byte) : 0;
-                                                uint64_t take = std::min<uint64_t>((uint64_t)c.size - off_in_chunk, want_bytes - copied);
-                                                if (take > 0) {
-                                                    if (c.from_file) {
-                                                        if (!pread_exact(file_->fd_, c.file_offset + off_in_chunk, buf.get() + copied, (size_t)take)) {
-                                                            hr = AVIERR_FILEREAD_;
-                                                            break;
-                                                        }
-                                                    } else {
-                                                        if (off_in_chunk + take > c.mem_data.size()) {
-                                                            hr = AVIERR_INTERNAL_;
-                                                            break;
-                                                        }
-                                                        memcpy(buf.get() + copied, c.mem_data.data() + off_in_chunk, (size_t)take);
-                                                    }
-                                                    copied += take;
-                                                }
+                                    uint64_t target_byte = rel_sample * ss;
+                                    bool all_file = true;
+                                    size_t n_touch = 0;
+                                    uint64_t cur_byte = 0, total_avail = 0;
+                                    for (const auto &c : s.chunks) {
+                                        uint64_t cend = cur_byte + (uint64_t)c.size;
+                                        if (cend > target_byte && total_avail < want_bytes) {
+                                            uint64_t off_in_chunk = (target_byte > cur_byte) ? (target_byte - cur_byte) : 0;
+                                            uint64_t take = std::min<uint64_t>((uint64_t)c.size - off_in_chunk, want_bytes - total_avail);
+                                            if (take > 0) {
+                                                if (!c.from_file) all_file = false;
+                                                n_touch++;
+                                                total_avail += take;
                                             }
-                                            cur_byte = cend;
-                                            if (copied >= want_bytes) break;
+                                        }
+                                        cur_byte = cend;
+                                        if (total_avail >= want_bytes) break;
+                                    }
+                                    uint64_t got_samples = total_avail / ss;
+                                    uint64_t emit_bytes = got_samples * ss;
+                                    if (all_file && emit_bytes > 0 && n_touch > 0) {
+                                        int dup_fd = (file_->fd_ >= 0) ? fcntl(file_->fd_, F_DUPFD_CLOEXEC, 0) : -1;
+                                        if (dup_fd < 0) {
+                                            hr = AVIERR_FILEREAD_;
+                                        } else {
+                                            stream_fd.fd = dup_fd;
+                                        }
+                                        FileExtent *ep = &single_ext;
+                                        if (hr == AVIERR_OK_ && n_touch > 1) {
+                                            multi_exts.reset(new (std::nothrow) FileExtent[n_touch]);
+                                            if (!multi_exts) hr = AVIERR_MEMORY_;
+                                            else ep = multi_exts.get();
                                         }
                                         if (hr == AVIERR_OK_) {
-                                            buf_len = (size_t)copied;
-                                            uint64_t got_samples = copied / ss;
-                                            out_bytes = (LONG)(got_samples * ss);
+                                            cur_byte = 0;
+                                            uint64_t rem = emit_bytes;
+                                            size_t ei = 0;
+                                            for (const auto &c : s.chunks) {
+                                                uint64_t cend = cur_byte + (uint64_t)c.size;
+                                                if (cend > target_byte && rem > 0) {
+                                                    uint64_t off_in_chunk = (target_byte > cur_byte) ? (target_byte - cur_byte) : 0;
+                                                    uint64_t take = std::min<uint64_t>((uint64_t)c.size - off_in_chunk, rem);
+                                                    if (take > 0) {
+                                                        ep[ei++] = { c.file_offset + off_in_chunk, (size_t)take };
+                                                        rem -= take;
+                                                    }
+                                                }
+                                                cur_byte = cend;
+                                                if (rem == 0) break;
+                                            }
+                                            n_exts = ei;
+                                            stream_total = (size_t)emit_bytes;
+                                            out_bytes = (LONG)emit_bytes;
                                             out_samples = (LONG)got_samples;
+                                        }
+                                    } else if (emit_bytes > 0) {
+                                        buf.reset(new (std::nothrow) uint8_t[(size_t)emit_bytes]);
+                                        if (!buf) {
+                                            hr = AVIERR_MEMORY_;
+                                        } else {
+                                            cur_byte = 0;
+                                            uint64_t copied = 0;
+                                            for (const auto &c : s.chunks) {
+                                                uint64_t cend = cur_byte + (uint64_t)c.size;
+                                                if (cend > target_byte && copied < emit_bytes) {
+                                                    uint64_t off_in_chunk = (target_byte > cur_byte) ? (target_byte - cur_byte) : 0;
+                                                    uint64_t take = std::min<uint64_t>((uint64_t)c.size - off_in_chunk, emit_bytes - copied);
+                                                    if (take > 0) {
+                                                        if (c.from_file) {
+                                                            if (!pread_exact(file_->fd_, c.file_offset + off_in_chunk, buf.get() + copied, (size_t)take)) {
+                                                                hr = AVIERR_FILEREAD_;
+                                                                break;
+                                                            }
+                                                        } else {
+                                                            if (off_in_chunk + take > c.mem_data.size()) {
+                                                                hr = AVIERR_INTERNAL_;
+                                                                break;
+                                                            }
+                                                            memcpy(buf.get() + copied, c.mem_data.data() + off_in_chunk, (size_t)take);
+                                                        }
+                                                        copied += take;
+                                                    }
+                                                }
+                                                cur_byte = cend;
+                                                if (copied >= emit_bytes) break;
+                                            }
+                                            if (hr == AVIERR_OK_) {
+                                                buf_len = (size_t)copied;
+                                                out_bytes = (LONG)emit_bytes;
+                                                out_samples = (LONG)got_samples;
+                                            }
                                         }
                                     }
                                 }
@@ -2744,13 +2815,49 @@ HRESULT WINAPI AviStreamImpl::Read(LONG lStart, LONG lSamples, void *lpBuffer, L
         }
     }
 
-    if (hr == AVIERR_OK_ && lpBuffer && buf && buf_len > 0) {
-        if (!tt_mem_writable(lpBuffer, buf_len)) {
+    if (hr == AVIERR_OK_ && lpBuffer && stream_total > 0) {
+        if (!tt_mem_writable(lpBuffer, stream_total)) {
             if (plBytes) *plBytes = 0;
             if (plSamples) *plSamples = 0;
             return AVIERR_BADPARAM_;
         }
-        memcpy(lpBuffer, buf.get(), buf_len);
+        size_t csz = std::min<size_t>(stream_total, 65536u);
+        std::unique_ptr<uint8_t[]> chunk(new (std::nothrow) uint8_t[csz]);
+        if (!chunk) {
+            hr = AVIERR_MEMORY_;
+            out_bytes = 0;
+            out_samples = 0;
+        } else {
+            const FileExtent *exts = (n_exts == 1 && !multi_exts) ? &single_ext : multi_exts.get();
+            size_t dst_off = 0;
+            for (size_t i = 0; i < n_exts && hr == AVIERR_OK_; i++) {
+                uint64_t foff = exts[i].off;
+                size_t rem = exts[i].len;
+                while (rem > 0) {
+                    size_t take = std::min<size_t>(rem, csz);
+                    if (!pread_exact(stream_fd.fd, foff, chunk.get(), take)) {
+                        hr = AVIERR_FILEREAD_;
+                        out_bytes = 0;
+                        out_samples = 0;
+                        break;
+                    }
+                    if (!tt_poke_copy((uint8_t *)lpBuffer + dst_off, chunk.get(), take)) {
+                        if (plBytes) *plBytes = 0;
+                        if (plSamples) *plSamples = 0;
+                        return AVIERR_BADPARAM_;
+                    }
+                    foff += take;
+                    dst_off += take;
+                    rem -= take;
+                }
+            }
+        }
+    } else if (hr == AVIERR_OK_ && lpBuffer && buf && buf_len > 0) {
+        if (!tt_mem_writable(lpBuffer, buf_len) || !tt_poke_copy(lpBuffer, buf.get(), buf_len)) {
+            if (plBytes) *plBytes = 0;
+            if (plSamples) *plSamples = 0;
+            return AVIERR_BADPARAM_;
+        }
     }
     if (write_counts) {
         if (plBytes) *plBytes = out_bytes;
@@ -3534,6 +3641,78 @@ struct EditSeg {
     LONG                         length = 0;
 };
 
+/* Fallible POD vector for EditSeg: returns false on OOM instead of aborting under -fno-exceptions. */
+struct EditSegVec {
+    EditSeg *p_ = nullptr;
+    size_t n_ = 0, cap_ = 0;
+    EditSegVec() = default;
+    ~EditSegVec() { free(p_); }
+    EditSegVec(const EditSegVec &) = delete;
+    EditSegVec &operator=(const EditSegVec &) = delete;
+    EditSegVec(EditSegVec &&o) noexcept : p_(o.p_), n_(o.n_), cap_(o.cap_) { o.p_ = nullptr; o.n_ = o.cap_ = 0; }
+    EditSegVec &operator=(EditSegVec &&o) noexcept
+    {
+        if (this != &o) { free(p_); p_ = o.p_; n_ = o.n_; cap_ = o.cap_; o.p_ = nullptr; o.n_ = o.cap_ = 0; }
+        return *this;
+    }
+    void swap(EditSegVec &o) noexcept { std::swap(p_, o.p_); std::swap(n_, o.n_); std::swap(cap_, o.cap_); }
+    void clear() noexcept { n_ = 0; }
+    void truncate(size_t n) noexcept { if (n < n_) n_ = n; }
+    size_t size() const noexcept { return n_; }
+    bool empty() const noexcept { return n_ == 0; }
+    EditSeg *begin() noexcept { return p_; }
+    EditSeg *end() noexcept { return p_ + n_; }
+    const EditSeg *begin() const noexcept { return p_; }
+    const EditSeg *end() const noexcept { return p_ + n_; }
+    EditSeg &operator[](size_t i) noexcept { return p_[i]; }
+    const EditSeg &operator[](size_t i) const noexcept { return p_[i]; }
+    EditSeg &back() noexcept { return p_[n_ - 1]; }
+    const EditSeg &back() const noexcept { return p_[n_ - 1]; }
+    bool reserve(size_t want)
+    {
+        if (want <= cap_) return true;
+        size_t c = cap_ ? cap_ : 8u;
+        while (c < want) {
+            if (c > SIZE_MAX / 2u) { c = want; break; }
+            c *= 2u;
+        }
+        size_t bytes = 0;
+        if (!tt::checked_mul(c, sizeof(EditSeg), &bytes)) {
+            c = want;
+            if (!tt::checked_mul(c, sizeof(EditSeg), &bytes)) return false;
+        }
+        EditSeg *q = (EditSeg *)realloc(p_, bytes);
+        if (!q && c > want) {
+            c = want;
+            if (!tt::checked_mul(c, sizeof(EditSeg), &bytes)) return false;
+            q = (EditSeg *)realloc(p_, bytes);
+        }
+        if (!q) return false;
+        p_ = q; cap_ = c;
+        return true;
+    }
+    bool push_back(const EditSeg &s)
+    {
+        if (n_ == cap_ && !reserve(n_ + 1)) return false;
+        p_[n_++] = s;
+        return true;
+    }
+    bool append(const EditSegVec &o)
+    {
+        if (!o.n_) return true;
+        size_t need = 0;
+        if (!tt::checked_add(n_, o.n_, &need) || !reserve(need)) return false;
+        memcpy(p_ + n_, o.p_, o.n_ * sizeof(EditSeg));
+        n_ = need;
+        return true;
+    }
+    bool copy_from(const EditSegVec &o)
+    {
+        n_ = 0;
+        return append(o);
+    }
+};
+
 class EditableStreamImpl final : public IAVIStream_ {
     struct EditTearOff : public IAVIEditStream_ {
         EditableStreamImpl *parent_;
@@ -3561,7 +3740,7 @@ class EditableStreamImpl final : public IAVIStream_ {
     LONG refs_ = 1;
     pthread_mutex_t mutex_ = PTHREAD_MUTEX_INITIALIZER;
     AVISTREAMINFOW_ info_{};
-    std::vector<EditSeg> segs_;
+    EditSegVec segs_;
     uint64_t edit_gen_ = 0;
     EditTearOff edit_{ this };
     StreamingTearOff streaming_{ this };
@@ -3580,7 +3759,7 @@ class EditableStreamImpl final : public IAVIStream_ {
         static_cast<tt::ComBoxNode<IAVIStream_> *>(p)->unpin();
     }
 
-    static void release_segs(std::vector<EditSeg> &v)
+    static void release_segs(EditSegVec &v)
     {
         tt::CallRefs refs;
         for (size_t i = v.size(); i--; )
@@ -3588,35 +3767,49 @@ class EditableStreamImpl final : public IAVIStream_ {
         v.clear();
     }
 
-    static void coalesce_segs(std::vector<EditSeg> &v, std::vector<EditSeg> &to_release)
+    static void coalesce_segs(EditSegVec &v, EditSegVec &to_release)
     {
         if (v.size() < 2) return;
-        std::vector<EditSeg> out;
-        out.reserve(v.size());
-        for (const auto &s : v) {
+        size_t w = 0;
+        for (size_t i = 0; i < v.size(); i++) {
+            EditSeg s = v[i];
             if (s.length <= 0) {
-                if (s.src) to_release.push_back(s);
+                if (s.src && !to_release.push_back(s)) { v[w++] = s; }
                 continue;
             }
-            if (!out.empty() &&
-                (out.back().src == s.src || (out.back().src && s.src && out.back().src->ptr == s.src->ptr)) &&
-                (int64_t)out.back().src_start + (int64_t)out.back().length == (int64_t)s.src_start &&
-                (int64_t)out.back().length + (int64_t)s.length <= (int64_t)INT32_MAX) {
-                out.back().length += s.length;
-                if (s.src) to_release.push_back(s);
+            if (w > 0 &&
+                (v[w - 1].src == s.src || (v[w - 1].src && s.src && v[w - 1].src->ptr == s.src->ptr)) &&
+                (int64_t)v[w - 1].src_start + (int64_t)v[w - 1].length == (int64_t)s.src_start &&
+                (int64_t)v[w - 1].length + (int64_t)s.length <= (int64_t)INT32_MAX) {
+                if (!s.src || to_release.push_back(s)) {
+                    v[w - 1].length += s.length;
+                } else {
+                    v[w++] = s;
+                }
             } else {
-                out.push_back(s);
+                v[w++] = s;
             }
         }
-        v.swap(out);
+        v.truncate(w);
     }
 
     /* Extract a refcounted slice [rel_start, rel_start + rel_len) from segs_ (caller holds mutex_) */
-    std::vector<EditSeg> slice_locked(int64_t rel_start, int64_t rel_len) const
+    bool slice_locked(int64_t rel_start, int64_t rel_len, EditSegVec &out) const
     {
-        std::vector<EditSeg> out;
+        out.clear();
         int64_t cur = 0;
         int64_t end = rel_start + rel_len;
+        size_t need = 0;
+        for (const auto &s : segs_) {
+            int64_t send = cur + s.length;
+            if (send > rel_start && cur < end) {
+                if (std::min(send, end) > std::max(cur, rel_start)) need++;
+            }
+            cur = send;
+            if (cur >= end) break;
+        }
+        if (!out.reserve(need)) return false;
+        cur = 0;
         for (const auto &s : segs_) {
             int64_t send = cur + s.length;
             if (send > rel_start && cur < end) {
@@ -3628,13 +3821,13 @@ class EditableStreamImpl final : public IAVIStream_ {
                     if (ns.src) ns.src->pin();
                     ns.src_start = (LONG)(s.src_start + (lo - cur));
                     ns.length = (LONG)(hi - lo);
-                    out.push_back(ns);
+                    (void)out.push_back(ns);
                 }
             }
             cur = send;
             if (cur >= end) break;
         }
-        return out;
+        return true;
     }
 
     HRESULT edit_copy(LONG *plStart, LONG *plLength, IAVIStream_ **ppResult);
@@ -3652,7 +3845,7 @@ public:
 
     ~EditableStreamImpl()
     {
-        std::vector<EditSeg> to_release;
+        EditSegVec to_release;
         {
             tt::ScopedLock lk(mutex_);
             to_release.swap(segs_);
@@ -3667,15 +3860,15 @@ public:
         if (!src) return AVIERR_OK_;
         if (EditableStreamImpl *other = as_editable(src)) {
             AVISTREAMINFOW_ si{};
-            std::vector<EditSeg> leaf_segs;
+            EditSegVec leaf_segs;
             {
                 tt::ScopedLock lk(other->mutex_);
                 if (other->info_.dwLength > (DWORD)INT32_MAX) return AVIERR_BADPARAM_;
                 si = other->info_;
-                leaf_segs = other->segs_;
+                if (!leaf_segs.copy_from(other->segs_)) return AVIERR_MEMORY_;
                 for (auto &s : leaf_segs) if (s.src) s.src->pin();
             }
-            std::vector<EditSeg> old_segs;
+            EditSegVec old_segs;
             {
                 tt::ScopedLock lk(mutex_);
                 old_segs.swap(segs_);
@@ -3701,22 +3894,27 @@ public:
             box = tt::ComBoxNode<IAVIStream_>::retain(src);
             if (!box) return AVIERR_MEMORY_;
         }
-        std::vector<EditSeg> old_segs;
+        EditSegVec new_segs;
+        if (box && !new_segs.push_back({ box, (LONG)si.dwStart, (LONG)si.dwLength })) {
+            box->unpin();
+            return AVIERR_MEMORY_;
+        }
+        EditSegVec old_segs;
         {
             tt::ScopedLock lk(mutex_);
             old_segs.swap(segs_);
             info_ = si;
             info_.dwEditCount = 0;
-            if (box) segs_.push_back({ box, (LONG)si.dwStart, (LONG)si.dwLength });
+            segs_ = std::move(new_segs);
             edit_gen_++;
         }
         release_segs(old_segs);
         return AVIERR_OK_;
     }
 
-    void init_from_slice(const AVISTREAMINFOW_ &base_info, std::vector<EditSeg> &&slice, LONG new_len)
+    void init_from_slice(const AVISTREAMINFOW_ &base_info, EditSegVec &&slice, LONG new_len)
     {
-        std::vector<EditSeg> old_segs;
+        EditSegVec old_segs;
         {
             tt::ScopedLock lk(mutex_);
             old_segs.swap(segs_);
@@ -3769,11 +3967,11 @@ public:
     {
         /* Snapshot segments & info under lock, call source FindSample outside lock */
         AVISTREAMINFOW_ info_copy{};
-        std::vector<EditSeg> snap;
+        EditSegVec snap;
         {
             tt::ScopedLock lk(mutex_);
             info_copy = info_;
-            snap = segs_;
+            if (!snap.copy_from(segs_)) return -1;
             for (auto &s : snap) if (s.src) s.src->pin();
         }
         tt::CallRefs refs;
@@ -3892,7 +4090,7 @@ public:
         if (lpBuffer && cbBuffer < 0) return AVIERR_BADSIZE_;
 
         AVISTREAMINFOW_ info_copy{};
-        std::vector<EditSeg> slice;
+        EditSegVec slice;
         int64_t req = 0;
         {
             tt::ScopedLock lk(mutex_);
@@ -3922,7 +4120,7 @@ public:
                 }
             }
             if (req <= 0) return AVIERR_OK_;
-            slice = slice_locked(rel, req);
+            if (!slice_locked(rel, req, slice)) return AVIERR_MEMORY_;
         }
 
         tt::CallRefs refs;
@@ -4030,7 +4228,7 @@ HRESULT EditableStreamImpl::edit_copy(LONG *plStart, LONG *plLength, IAVIStream_
     LONG in_start = *plStart, in_len = *plLength;
 
     AVISTREAMINFOW_ base_info{};
-    std::vector<EditSeg> slice;
+    EditSegVec slice;
     LONG actual_start = 0, actual_len = 0;
 
     {
@@ -4049,7 +4247,7 @@ HRESULT EditableStreamImpl::edit_copy(LONG *plStart, LONG *plLength, IAVIStream_
         if (req_l <= 0 || req_l > INT32_MAX) return AVIERR_BADPARAM_;
 
         base_info = info_;
-        slice = slice_locked(req_s - start, req_l);
+        if (!slice_locked(req_s - start, req_l, slice)) return AVIERR_MEMORY_;
         actual_start = (LONG)req_s;
         actual_len   = (LONG)req_l;
     }
@@ -4077,8 +4275,8 @@ HRESULT EditableStreamImpl::edit_cut(LONG *plStart, LONG *plLength, IAVIStream_ 
     LONG in_start = *plStart, in_len = *plLength;
 
     AVISTREAMINFOW_ base_info{};
-    std::vector<EditSeg> cut_slice;
-    std::vector<EditSeg> to_release;
+    EditSegVec cut_slice;
+    EditSegVec to_release;
     LONG actual_start = 0, actual_len = 0;
     HRESULT lock_err = AVIERR_OK_;
 
@@ -4134,29 +4332,35 @@ HRESULT EditableStreamImpl::edit_cut(LONG *plStart, LONG *plLength, IAVIStream_ 
 
             if (!need_retry) {
                 base_info = info_;
-                if (ppResult) cut_slice = slice_locked(rel_s, req_l);
+                if (ppResult && !slice_locked(rel_s, req_l, cut_slice)) { lock_err = AVIERR_MEMORY_; break; }
 
-                std::vector<EditSeg> kept;
+                EditSegVec kept;
+                size_t kept_cap = 0;
+                if (!tt::checked_add(segs_.size(), (size_t)2u, &kept_cap) || !kept.reserve(kept_cap) ||
+                    !to_release.reserve(segs_.size())) {
+                    lock_err = AVIERR_MEMORY_;
+                    break;
+                }
                 size_t si = 0;
                 int64_t cur = 0;
                 for (const auto &s : segs_) {
                     int64_t send = cur + s.length;
                     if (send <= rel_s || cur >= rel_e) {
-                        kept.push_back(s);
+                        (void)kept.push_back(s);
                     } else {
                         if (cur < rel_s) {
                             tt::ComBoxNode<IAVIStream_> *b = (si < n_splits && splits[si].orig == s.src)
                                 ? splits[si++].fresh : s.src;
                             if (b == s.src && b) b->pin();
-                            kept.push_back({ b, s.src_start, (LONG)(rel_s - cur) });
+                            (void)kept.push_back({ b, s.src_start, (LONG)(rel_s - cur) });
                         }
                         if (send > rel_e) {
                             tt::ComBoxNode<IAVIStream_> *b = (si < n_splits && splits[si].orig == s.src)
                                 ? splits[si++].fresh : s.src;
                             if (b == s.src && b) b->pin();
-                            kept.push_back({ b, (LONG)(s.src_start + (rel_e - cur)), (LONG)(send - rel_e) });
+                            (void)kept.push_back({ b, (LONG)(s.src_start + (rel_e - cur)), (LONG)(send - rel_e) });
                         }
-                        to_release.push_back(s);
+                        (void)to_release.push_back(s);
                     }
                     cur = send;
                 }
@@ -4227,7 +4431,7 @@ HRESULT EditableStreamImpl::edit_paste(LONG *plPos, LONG *plLength, IAVIStream_ 
     LONG in_pos = *plPos;
 
     AVISTREAMINFOW_ src_info{};
-    std::vector<EditSeg> ins;
+    EditSegVec ins;
     int64_t paste_len = 0;
     EditableStreamImpl *other = as_editable(pstream);
     bool self_paste = (other == this);
@@ -4243,7 +4447,7 @@ HRESULT EditableStreamImpl::edit_paste(LONG *plPos, LONG *plLength, IAVIStream_ 
                 if ((int64_t)lStart < s_start || (int64_t)lStart >= s_end) return AVIERR_BADPARAM_;
                 paste_len = (lLength < 0) ? (s_end - (int64_t)lStart) : std::min<int64_t>(lLength, s_end - (int64_t)lStart);
                 if (paste_len <= 0 || paste_len > INT32_MAX) return AVIERR_BADPARAM_;
-                ins = other->slice_locked((int64_t)lStart - s_start, paste_len);
+                if (!other->slice_locked((int64_t)lStart - s_start, paste_len, ins)) return AVIERR_MEMORY_;
                 if (ins.empty()) return AVIERR_BADPARAM_;
             }
         } else {
@@ -4259,11 +4463,11 @@ HRESULT EditableStreamImpl::edit_paste(LONG *plPos, LONG *plLength, IAVIStream_ 
             if (paste_len <= 0 || paste_len > INT32_MAX) return AVIERR_BADPARAM_;
             tt::ComBoxNode<IAVIStream_> *box = tt::ComBoxNode<IAVIStream_>::retain(pstream);
             if (!box) return AVIERR_MEMORY_;
-            ins.push_back({ box, lStart, (LONG)paste_len });
+            if (!ins.push_back({ box, lStart, (LONG)paste_len })) { box->unpin(); return AVIERR_MEMORY_; }
         }
     }
 
-    std::vector<EditSeg> to_release;
+    EditSegVec to_release;
     LONG out_pos = 0;
     HRESULT lock_err = AVIERR_OK_;
 
@@ -4277,7 +4481,7 @@ HRESULT EditableStreamImpl::edit_paste(LONG *plPos, LONG *plLength, IAVIStream_ 
             if ((int64_t)lStart < s_start || (int64_t)lStart >= s_end) return AVIERR_BADPARAM_;
             paste_len = (lLength < 0) ? (s_end - (int64_t)lStart) : std::min<int64_t>(lLength, s_end - (int64_t)lStart);
             if (paste_len <= 0 || paste_len > INT32_MAX) return AVIERR_BADPARAM_;
-            ins = slice_locked((int64_t)lStart - s_start, paste_len);
+            if (!slice_locked((int64_t)lStart - s_start, paste_len, ins)) return AVIERR_MEMORY_;
             if (ins.empty()) return AVIERR_BADPARAM_;
             int64_t actual = 0;
             for (const auto &e : ins) actual += e.length;
@@ -4295,20 +4499,24 @@ HRESULT EditableStreamImpl::edit_paste(LONG *plPos, LONG *plLength, IAVIStream_ 
             int64_t start = (int64_t)info_.dwStart;
             int64_t end   = start + (int64_t)info_.dwLength;
             int64_t pos   = (in_pos < 0) ? end : (int64_t)in_pos;
+            size_t next_cap = 0, tmp_cap = 0;
+            EditSegVec next;
             if (pos < start || pos > end) {
                 lock_err = AVIERR_BADPARAM_;
             } else if ((uint64_t)info_.dwLength + (uint64_t)paste_len > (uint64_t)INT32_MAX) {
                 lock_err = AVIERR_MEMORY_;
+            } else if (!tt::checked_add(segs_.size(), ins.size(), &tmp_cap) ||
+                       !tt::checked_add(tmp_cap, (size_t)2u, &next_cap) ||
+                       !next.reserve(next_cap) || !to_release.reserve(4u)) {
+                lock_err = AVIERR_MEMORY_;
             } else {
                 int64_t rel = pos - start;
-                std::vector<EditSeg> next;
-                next.reserve(segs_.size() + ins.size() + 1);
                 int64_t cur = 0;
                 bool inserted = false;
                 for (const auto &s : segs_) {
                     int64_t send = cur + s.length;
                     if (!inserted && rel <= cur) {
-                        next.insert(next.end(), ins.begin(), ins.end());
+                        (void)next.append(ins);
                         inserted = true;
                     }
                     if (!inserted && rel > cur && rel < send) {
@@ -4316,17 +4524,17 @@ HRESULT EditableStreamImpl::edit_paste(LONG *plPos, LONG *plLength, IAVIStream_ 
                         EditSeg right = { s.src, (LONG)(s.src_start + (rel - cur)), (LONG)(send - rel) };
                         if (left.src) left.src->pin();
                         if (right.src) right.src->pin();
-                        next.push_back(left);
-                        next.insert(next.end(), ins.begin(), ins.end());
-                        next.push_back(right);
-                        to_release.push_back(s);
+                        (void)next.push_back(left);
+                        (void)next.append(ins);
+                        (void)next.push_back(right);
+                        (void)to_release.push_back(s);
                         inserted = true;
                     } else {
-                        next.push_back(s);
+                        (void)next.push_back(s);
                     }
                     cur = send;
                 }
-                if (!inserted) next.insert(next.end(), ins.begin(), ins.end());
+                if (!inserted) (void)next.append(ins);
                 segs_.swap(next);
                 coalesce_segs(segs_, to_release);
                 info_.dwLength += (DWORD)paste_len;
@@ -4353,13 +4561,13 @@ HRESULT EditableStreamImpl::edit_clone(IAVIStream_ **ppResult)
     *ppResult = nullptr;
 
     AVISTREAMINFOW_ base_info{};
-    std::vector<EditSeg> dup;
+    EditSegVec dup;
     LONG len = 0;
     {
         tt::ScopedLock lk(mutex_);
         base_info = info_;
         len = (LONG)info_.dwLength;
-        dup = segs_;
+        if (!dup.copy_from(segs_)) return AVIERR_MEMORY_;
         for (auto &s : dup) if (s.src) s.src->pin();
     }
 

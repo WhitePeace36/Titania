@@ -7369,10 +7369,9 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
     if (nsc) { pi_safe.pSwapchains = scs; pi_safe.pImageIndices = idxs; }
     if (pi_safe.waitSemaphoreCount) pi_safe.pWaitSemaphores = waits;
     wsi_mark_presented_slow(pi_safe.pSwapchains, nsc);
-    rswap_ref rs_stack[4];
-    std::vector<rswap_ref> rs_heap;
-    rswap_ref *rs = rs_stack;
-    if (nsc > 4) { rs_heap.resize(nsc); rs = rs_heap.data(); }
+    tt::guest_array<rswap_ref, 4> rs_arr(nsc);
+    if (nsc && !rs_arr.p) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    rswap_ref *rs = rs_arr.p;
     auto drop_rs = [&]() { for (uint32_t k = 0; k < nsc; k++) rs[k].reset(); };
     rswap *first = NULL;
     for (uint32_t i = 0; i < nsc; i++) {
@@ -7390,15 +7389,10 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
     uint64_t wall0 = stats ? clock_ns(CLOCK_MONOTONIC) : 0, cpu0 = stats ? clock_ns(CLOCK_THREAD_CPUTIME_ID) : 0;
     bool cpu_wait = false, waited = false;   /* waited: one of the fallbacks waited although nothing should */
     for (uint32_t i = 0; i < nsc && !cpu_wait; i++) cpu_wait = !rs[i] || !rs[i]->sync;
-    VkPipelineStageFlags stages_stack[8];
-    std::vector<VkPipelineStageFlags> stages_heap;
-    VkPipelineStageFlags *stages = stages_stack;
-    if (pi_safe.waitSemaphoreCount > 8) {
-        stages_heap.assign(pi_safe.waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-        stages = stages_heap.data();
-    } else {
-        for (uint32_t i = 0; i < pi_safe.waitSemaphoreCount; i++) stages_stack[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    }
+    tt::guest_array<VkPipelineStageFlags, 8> stages_arr(pi_safe.waitSemaphoreCount);
+    if (pi_safe.waitSemaphoreCount && !stages_arr.p) { drop_rs(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
+    VkPipelineStageFlags *stages = stages_arr.p;
+    for (uint32_t i = 0; i < pi_safe.waitSemaphoreCount; i++) stages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, pi_safe.waitSemaphoreCount, waits, stages };
     bool lost;
     {   /* lost (owner gone, or a failed fence wait below: the fence may still be pending and must not be submitted again) */
@@ -8804,6 +8798,14 @@ int tt_xp_test(HWND hwnd, int what)
             VkResult mixed_res[2] = { VK_ERROR_UNKNOWN, VK_ERROR_UNKNOWN };
             VkPresentInfoKHR pi_mix = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 0, NULL, 2, mixed_scs, mixed_idx, mixed_res };
             VkResult mr = remote_queue_present(VK_NULL_HANDLE, &pi_mix);
+            /* H19B-3: also exercise >4 swapchains & >8 wait semaphores heap guest_array paths */
+            VkSwapchainKHR big_scs[6] = { sc, (VkSwapchainKHR)(uintptr_t)0x5555, (VkSwapchainKHR)(uintptr_t)0x5556,
+                                          (VkSwapchainKHR)(uintptr_t)0x5557, (VkSwapchainKHR)(uintptr_t)0x5558, (VkSwapchainKHR)(uintptr_t)0x5559 };
+            uint32_t big_idx[6] = { 0, 0, 0, 0, 0, 0 };
+            VkResult big_res[6] = { VK_ERROR_UNKNOWN, VK_ERROR_UNKNOWN, VK_ERROR_UNKNOWN, VK_ERROR_UNKNOWN, VK_ERROR_UNKNOWN, VK_ERROR_UNKNOWN };
+            VkSemaphore big_waits[12] = {};
+            VkPresentInfoKHR pi_big = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 12, big_waits, 6, big_scs, big_idx, big_res };
+            VkResult br = remote_queue_present(VK_NULL_HANDLE, &pi_big);
             __atomic_store_n(&tt_real_vkQueuePresentKHR, orig_pres, __ATOMIC_RELEASE);
             __atomic_store_n(&tt_real_vkResetFences, orig_rst, __ATOMIC_RELEASE);
             __atomic_store_n(&tt_real_vkWaitForFences, orig_wait, __ATOMIC_RELEASE);
@@ -8811,8 +8813,14 @@ int tt_xp_test(HWND hwnd, int what)
             tt_xp_msg got = {}; int rfd = -1;
             ssize_t rn = tt_xp_recv(sv[1], &got, sizeof got, &rfd, 200);
             if (rfd >= 0) close(rfd);
+            tt_xp_msg got2 = {}; int rfd2 = -1;
+            ssize_t rn2 = tt_xp_recv(sv[1], &got2, sizeof got2, &rfd2, 200);
+            if (rfd2 >= 0) close(rfd2);
             if (mr == VK_SUCCESS && mixed_res[0] == VK_SUCCESS && mixed_res[1] == VK_SUCCESS &&
-                local_called && idle_in_local && rn == (ssize_t)sizeof got && got.op == XP_PRESENT)
+                br == VK_SUCCESS && big_res[0] == VK_SUCCESS &&
+                local_called && idle_in_local &&
+                rn == (ssize_t)sizeof got && got.op == XP_PRESENT &&
+                rn2 == (ssize_t)sizeof got2 && got2.op == XP_PRESENT)
                 res |= 0x400;
         }
 

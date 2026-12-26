@@ -2329,17 +2329,23 @@ BOOL tt_hid_read_ex(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp,
 {
     tt_hidh *h = o->u.file.hid;
     OVL *ov = (OVL *)ovp;
-    if (nread) *nread = 0;
     if (!h->can_read) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     uint32_t L = h->len[0];
     if (n < L) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
+    DWORD zero = 0;
+    if (nread && !tt_poke_copy(nread, &zero, sizeof zero)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     NTSTATUS pst = 0;
     if (ov && !tt_is_nt_req(ov) && !tt_probe_write_range(ov, sizeof(OVL), &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (L && !tt_probe_write_range(buf, L, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (ov && !apc) tt_overlapped_start(ov);
     uint8_t stack_buf[512];
-    std::vector<uint8_t> heap_buf;
-    uint8_t *tmp = L <= sizeof stack_buf ? stack_buf : (heap_buf.resize(L), heap_buf.data());
+    std::unique_ptr<uint8_t[]> heap_buf;
+    uint8_t *tmp = stack_buf;
+    if (L > sizeof stack_buf) {
+        heap_buf.reset(new (std::nothrow) uint8_t[L]);
+        if (!heap_buf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        tmp = heap_buf.get();
+    }
+    if (ov && !apc) tt_overlapped_start(ov);
     tt_test_until_closed(o);
     pthread_mutex_lock(&h->m);
     if (tt_io_closed(o)) {   /* nobody would end it any more (bug: it waited for ever) */

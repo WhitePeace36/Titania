@@ -2042,13 +2042,30 @@ static uintptr_t lazy_unbuilt_lo = ~(uintptr_t)0;
 static uintptr_t lazy_unbuilt_hi = 0;
 static void *relay_wrap(void *target, const char *dll, const char *name, WORD ord);
 static bool relay_enabled(void);
-static uint8_t *scratch_map(size_t n) { void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); return p == MAP_FAILED ? NULL : (uint8_t *)p; }
+static uint8_t *scratch_map(size_t n)
+{
+    void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    tt_vm_hide_range(p, n);
+    return (uint8_t *)p;
+}
+static void scratch_unmap(void *p, size_t n)
+{
+    if (!p) return;
+    (void)mprotect(p, n, PROT_NONE);
+    tt_vm_unhide_range(p, n);
+    munmap(p, n);
+}
 /* a private mapping p of `span` bytes, filled by the caller, moves over [at, at + span) in one step: a reader on
  * another thread sees the reservation or all of it */
 static bool lazy_place(uint8_t *at, uint8_t *p, size_t span, int prot)
 {
-    mprotect(p, span, prot);
-    if (mremap(p, span, span, MREMAP_MAYMOVE | MREMAP_FIXED, at) != MAP_FAILED) return true;
+    (void)mprotect(p, span, PROT_NONE);
+    tt_vm_unhide_range(p, span);
+    if (mremap(p, span, span, MREMAP_MAYMOVE | MREMAP_FIXED, at) != MAP_FAILED) {
+        mprotect(at, span, prot);
+        return true;
+    }
     munmap(p, span);
     return false;
 }
@@ -2942,7 +2959,7 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
         while (j > 0 && ord_ex[j - 1].ordinal > cur.ordinal) { ord_ex[j] = ord_ex[j - 1]; j--; }
         ord_ex[j] = cur;
     }
-    if (!n && !no && !has_ord_fwd) { munmap(mem, scratch); return false; }
+    if (!n && !no && !has_ord_fwd) { scratch_unmap(mem, scratch); return false; }
 
     /* Assign exact 1-based Windows ordinal slots (ed->Base = 1): pinned exports from src/ordinals.inc and
      * explicit "#N" entries get funcs[win_ord - 1]; unpinned named exports are placed sequentially starting
@@ -3075,7 +3092,7 @@ void tt_lazy_dir_plans_end(void)   /* the main thread, its program loaded and no
     for (int i = 0; i < lazy_dir_count; i++) {
         builtin_eat_plan *p = __atomic_load_n(&lazy_dir_at(i).plan, __ATOMIC_ACQUIRE);
         if (p)
-            if (uint8_t *mem = __atomic_exchange_n(&p->mem, nullptr, __ATOMIC_ACQ_REL)) munmap(mem, p->scratch);   /* else its builder's */
+            if (uint8_t *mem = __atomic_exchange_n(&p->mem, nullptr, __ATOMIC_ACQ_REL)) scratch_unmap(mem, p->scratch);   /* else its builder's */
     }
     if (__builtin_expect(dir_race[0], 0)) __atomic_store_n(&dir_race_step, 2, __ATOMIC_RELEASE);
 }
@@ -3090,7 +3107,7 @@ bool tt_builtin_exports_nothing(const char *lname)
     warm_builtin_export_index();
     builtin_eat_plan plan;
     if (!collect_builtin_exports(lname, plan)) return true;
-    munmap(plan.mem, plan.scratch);
+    scratch_unmap(plan.mem, plan.scratch);
     return false;
 }
 /* TT_IMAGE_PROCS of builtin lname: f(k, fn) for each, k counting up (the order is fixed once the constructors ran).
@@ -3138,7 +3155,7 @@ static bool lazy_dir_measure(const char *lname, uint32_t *dir_span, uint32_t *th
         if (plan.ord_ex[k].alias_of < 0 && is_code(plan.ord_ex[k].fn)) non_fwd++;
     for (size_t i = 0; i < n; i++) if (!plan.fwd_to[i] && is_code(plan.ex[i]->fn)) non_fwd++;
     if (keep) *keep = plan;
-    else munmap(plan.mem, plan.scratch);
+    else scratch_unmap(plan.mem, plan.scratch);
     constexpr size_t PTR = sizeof(void *);
     const size_t imp_res = !strcmp(lname, "shell32") ? SH_IMP_RESERVE : EMPTY_IMP_RESERVE;
     size_t dir_bytes = sizeof(IMAGE_EXPORT_DIRECTORY) + 4u * (size_t)num_funcs + 6u * n + strings + RDATA_TAIL + imp_res;
@@ -4094,8 +4111,8 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
 #endif
         if (disk_sum) *disk_sum = ok ? sum : 0;
     }
-    if (funcs_arr) munmap(funcs_arr, funcs_map_sz);
-    if (!kept && !pre) munmap(plan.mem, plan.scratch);
+    if (funcs_arr) scratch_unmap(funcs_arr, funcs_map_sz);
+    if (!kept && !pre) scratch_unmap(plan.mem, plan.scratch);
     return ok;
 }
 /* The NT headers of a builtin's header page (in memory or the file's buffer): always at the offset builtin_headers
@@ -4200,7 +4217,7 @@ static void lazy_dir_build(lazy_dir &d, bool relay = false)
                             nullptr,
 #endif
                             false, nullptr, kept.mem ? &kept : nullptr);
-    if (kept.mem) munmap(kept.mem, kept.scratch);
+    if (kept.mem) scratch_unmap(kept.mem, kept.scratch);
 #ifndef __x86_64__
     if (ok && !strcmp(d.lname, "user32")) user32_unforward(d, dir, relay);
 #endif
@@ -4216,10 +4233,10 @@ static void lazy_dir_build(lazy_dir &d, bool relay = false)
      * nor the stubs change it). A failed build (no memory) leaves that size over tables of zeros. */
     if (!ok && dir) memset(dir, 0, span);   /* an empty directory */
     if (!dir || !lazy_place(d.base + L.dir_rva, dir, span, PROT_READ)) mprotect(d.base + L.dir_rva, span, PROT_READ);
-    if (thunks) munmap(thunks, tspan);
-    if (pdata) munmap(pdata, L.pdata_span);
-    if (table) munmap(table, L.table_span);
-    if (reloc) munmap(reloc, L.reloc_span);
+    if (thunks) scratch_unmap(thunks, tspan);
+    if (pdata) scratch_unmap(pdata, L.pdata_span);
+    if (table) scratch_unmap(table, L.table_span);
+    if (reloc) scratch_unmap(reloc, L.reloc_span);
     if (!ok) {
         mprotect(d.base + L.thunk_rva, tspan, PROT_READ);
         mprotect(d.table, L.table_span, table_prot);
@@ -4746,7 +4763,7 @@ static void base_eat_dump(const char *out_path)
         dh.n_sec_ord = (uint32_t)sec_ords.size();
         dh.tbl_off = add_vec(tbl.data(), tbl.size() * sizeof(base_eat_tbl));
         dh.n_tbl = (uint32_t)tbl.size();
-        munmap(plan.mem, plan.scratch);
+        scratch_unmap(plan.mem, plan.scratch);
     }
     hdr.total_size = (uint32_t)blob.size();
     memcpy(blob.data(), &hdr, sizeof hdr);
@@ -4805,7 +4822,7 @@ static bool base_eat_verify(const char *lname)
             ok = false;
         }
     }
-    munmap(plan.mem, plan.scratch);
+    scratch_unmap(plan.mem, plan.scratch);
     return ok;
 }
 #ifdef __x86_64__
@@ -5437,7 +5454,7 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
             pdata_bytes = 0;
             reloc_bytes = 0;
         }
-        if (kept.mem) munmap(kept.mem, kept.scratch);
+        if (kept.mem) scratch_unmap(kept.mem, kept.scratch);
 #ifdef __x86_64__
         (void)reloc_bytes;
         if (L.pdata_rva) patch_pdata_header(b, pdata_bytes);
@@ -6008,9 +6025,9 @@ static int builtin_view_fill(uint8_t *base, size_t size, bool manual, uintptr_t 
     if (ret > 0 && L.raise && table_rva == L.data_rva && table_size >= KB_DATA_PTRS_OFF + 8u)
         put((int64_t)table_rva + KB_DATA_PTRS_OFF, (void *)tt_kb_ntcall_ret);
 #endif
-    if (dir) munmap(dir, span);
-    if (thunks) munmap(thunks, tspan);
-    if (table) munmap(table, L.table_span);
+    if (dir) scratch_unmap(dir, span);
+    if (thunks) scratch_unmap(thunks, tspan);
+    if (table) scratch_unmap(table, L.table_span);
     return ret;
 }
 int tt_builtin_image_view_fill(uint8_t *base, size_t size) { return builtin_view_fill(base, size, false, 0, nullptr); }
@@ -6528,8 +6545,8 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             if (keep && kept.mem) {
                 builtin_eat_plan *p = new (std::nothrow) builtin_eat_plan(kept);
                 if (p) __atomic_store_n(&d.plan, p, __ATOMIC_RELEASE);
-                else munmap(kept.mem, kept.scratch);
-            } else if (kept.mem) munmap(kept.mem, kept.scratch);
+                else scratch_unmap(kept.mem, kept.scratch);
+            } else if (kept.mem) scratch_unmap(kept.mem, kept.scratch);
         }
 #ifdef __x86_64__
         (void)reloc_bytes;

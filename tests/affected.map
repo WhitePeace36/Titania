@@ -16529,3 +16529,14 @@ src/d3drm.cpp                        ^test_h19_meddw_1440\b
 src/p3_com_sat.cpp                   ^test_h19_meddw_1440\b
 src/shlwapi_ui.cpp                   ^test_h19_meddw_1440\b
 tests/test_h19_meddw_1440.c          ^test_h19_meddw_1440\b
+src/pipe.cpp                             ^test_h19_post138a_1440\b
+src/loader.cpp                           ^test_h19_post138a_1440\b
+src/vulkan.cpp                           ^test_h19_post138a_1440\b
+src/hid.cpp                              ^test_h19_post138a_1440\b
+src/msi_package.cpp                      ^test_h19_post138a_1440\b
+src/oledrag.cpp                          ^test_h19_post138a_1440\b
+src/p2_web_mshtml_classes.cpp            ^test_h19_post138a_1440\b
+src/rtworkq.cpp                          ^test_h19_post138a_1440\b
+src/wgi.cpp                              ^test_h19_post138a_1440\b
+src/avifil32.cpp                         ^test_h19_post138a_1440\b
+tests/test_h19_post138a_1440.c           ^test_h19_post138a_1440\b
