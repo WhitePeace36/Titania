@@ -351,7 +351,9 @@ static void test_d3d10_effects(void)
         CHECK(cb->lpVtbl->SetConstantBuffer(cb, (ID3D10Buffer *)dyn) == S_OK && p1->lpVtbl->Apply(p1, 0) == S_OK);
         CHECK(mk.updates == 3 && mk.vs_cb == (void *)dyn);   /* not USAGE_DEFAULT: UpdateSubresource would fail */
         CHECK(cb->lpVtbl->SetConstantBuffer(cb, (ID3D10Buffer *)fit) == S_OK && p1->lpVtbl->Apply(p1, 0) == S_OK);
-        CHECK(mk.updates == 4 && mk.upd_res == (void *)fit && upd_float(0) == 4.0f && upd_float(1) == 7.0f);
+        CHECK(mk.updates == 3 && mk.vs_cb == (void *)fit);   /* FX10: SetConstantBuffer(non-null) is user-managed, never overwritten */
+        CHECK(cb->lpVtbl->SetConstantBuffer(cb, NULL) == S_OK && p1->lpVtbl->Apply(p1, 0) == S_OK);
+        CHECK(mk.updates == 4 && mk.upd_res != NULL && mk.upd_res == mk.vs_cb && mk.upd_res != (void *)fit && upd_float(0) == 4.0f && upd_float(1) == 7.0f);
         mo_release((ID3D10Buffer *)big);
         mo_release((ID3D10Buffer *)fit);
         mo_release((ID3D10Buffer *)dyn);
