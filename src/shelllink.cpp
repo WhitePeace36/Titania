@@ -19,6 +19,8 @@
 #include "util/guest_copy.h"
 #include "util/k32_alloc.h"
 #include "util/locked_copy.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "util/file_save.h"
 #include "util/unwind_undo.h"
 
@@ -142,27 +144,67 @@ bool get_attrs(const tt_wstr &p, FILE_ATTR_DATA &d)
 bool exists(const tt_wstr &p) { FILE_ATTR_DATA d; return !p.empty() && get_attrs(p, d); }
 tt_wstr full_path(const tt_wstr &p)
 {
+    auto fn = k32<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("GetFullPathNameW");
     WCHAR b[1024];
-    DWORD n = k32<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("GetFullPathNameW")(p.c_str(), 1024, b, nullptr);
-    return n && n < 1024 ? tt_wstr(b) : tt_wstr();
+    DWORD n = fn(p.c_str(), 1024, b, nullptr);
+    if (!n) return tt_wstr();
+    if (n < 1024) return tt_wstr(b, n);
+    size_t bytes = 0;
+    if (!tt::checked_mul<size_t>(n, sizeof(WCHAR), &bytes)) return tt_wstr();
+    WCHAR *dyn = (WCHAR *)malloc(bytes);
+    if (!dyn) return tt_wstr();
+    DWORD n2 = fn(p.c_str(), n, dyn, nullptr);
+    tt_wstr r = (n2 && n2 < n) ? tt_wstr(dyn, n2) : tt_wstr();
+    free(dyn);
+    return r;
 }
 tt_wstr long_path(const tt_wstr &p)
 {
+    auto fn = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("GetLongPathNameW");
     WCHAR b[1024];
-    DWORD n = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("GetLongPathNameW")(p.c_str(), b, 1024);
-    return n && n < 1024 ? tt_wstr(b) : p;
+    DWORD n = fn(p.c_str(), b, 1024);
+    if (!n) return p;
+    if (n < 1024) return tt_wstr(b, n);
+    size_t bytes = 0;
+    if (!tt::checked_mul<size_t>(n, sizeof(WCHAR), &bytes)) return p;
+    WCHAR *dyn = (WCHAR *)malloc(bytes);
+    if (!dyn) return p;
+    DWORD n2 = fn(p.c_str(), dyn, n);
+    tt_wstr r = (n2 && n2 < n) ? tt_wstr(dyn, n2) : p;
+    free(dyn);
+    return r;
 }
 tt_wstr search_path(const tt_wstr &p, const WCHAR *ext)
 {
+    auto fn = k32<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **)>("SearchPathW");
     WCHAR b[1024];
-    DWORD n = k32<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **)>("SearchPathW")(nullptr, p.c_str(), ext, 1024, b, nullptr);
-    return n && n < 1024 ? tt_wstr(b) : tt_wstr();
+    DWORD n = fn(nullptr, p.c_str(), ext, 1024, b, nullptr);
+    if (!n) return tt_wstr();
+    if (n < 1024) return tt_wstr(b, n);
+    size_t bytes = 0;
+    if (!tt::checked_mul<size_t>(n, sizeof(WCHAR), &bytes)) return tt_wstr();
+    WCHAR *dyn = (WCHAR *)malloc(bytes);
+    if (!dyn) return tt_wstr();
+    DWORD n2 = fn(nullptr, p.c_str(), ext, n, dyn, nullptr);
+    tt_wstr r = (n2 && n2 < n) ? tt_wstr(dyn, n2) : tt_wstr();
+    free(dyn);
+    return r;
 }
 tt_wstr expand(const tt_wstr &s)
 {
-    std::vector<WCHAR> b(2048);
-    DWORD n = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("ExpandEnvironmentStringsW")(s.c_str(), b.data(), 2048);
-    return n && n <= 2048 ? tt_wstr(b.data()) : s;
+    auto fn = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("ExpandEnvironmentStringsW");
+    WCHAR b[2048];
+    DWORD n = fn(s.c_str(), b, 2048);
+    if (!n) return s;
+    if (n <= 2048) return tt_wstr(b, n - 1);
+    size_t bytes = 0;
+    if (!tt::checked_mul<size_t>(n, sizeof(WCHAR), &bytes)) return s;
+    WCHAR *dyn = (WCHAR *)malloc(bytes);
+    if (!dyn) return s;
+    DWORD n2 = fn(s.c_str(), dyn, n);
+    tt_wstr r = (n2 && n2 <= n) ? tt_wstr(dyn, n2 - 1) : s;
+    free(dyn);
+    return r;
 }
 bool has_ext(const tt_wstr &p)
 {
@@ -700,10 +742,11 @@ HRESULT WINAPI PersistFile::IsDirty() { return o->dirty ? S_OK : S_FALSE; }
 HRESULT WINAPI PersistFile::Load(const WCHAR *name, DWORD mode)
 {
     if (!name) return E_INVALIDARG;
-    size_t nlen = 0;
-    if (!tt_safe_wcsnlen(name, 32768, &nlen)) return HR_WIN32(998 /* ERROR_NOACCESS */);
+    size_t nlen = 0, nbytes = 0;
+    if (!tt_peek_len(name, &nlen)) return HR_WIN32(998 /* ERROR_NOACCESS */);
+    if (!tt::checked_mul(nlen, sizeof(WCHAR), &nbytes)) return E_OUTOFMEMORY;
     tt_wstr given(nlen, 0);
-    if (nlen && !tt_peek_copy(&given[0], name, nlen * sizeof(WCHAR))) return HR_WIN32(998 /* ERROR_NOACCESS */);
+    if (nlen && !tt_peek_copy(&given[0], name, nbytes)) return HR_WIN32(998 /* ERROR_NOACCESS */);
     size_t nul = given.find(WCHAR(0));
     if (nul != tt_wstr::npos) given.resize(nul);
     auto create = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW");
@@ -711,15 +754,14 @@ HRESULT WINAPI PersistFile::Load(const WCHAR *name, DWORD mode)
     auto close = k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle");
     HANDLE h = create(given.c_str(), 0x80000000 /* GENERIC_READ */, 3 /* FILE_SHARE_READ | WRITE */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (h == (HANDLE)(LONG_PTR)-1) return HR_WIN32(last_error());
-    std::vector<uint8_t> buf;
-    uint8_t chunk[2048];
-    DWORD got;
+    tt::TryBuf buf;
+    uint8_t chunk[16384];
+    DWORD got = 0;
     while (read(h, chunk, sizeof chunk, &got, nullptr) && got) {
-        buf.insert(buf.end(), chunk, chunk + got);
-        if (buf.size() > (64u << 20)) break;
+        if (!buf.append(chunk, got)) { close(h); return E_OUTOFMEMORY; }
     }
     close(h);
-    if (!o->parse(buf.data(), buf.size())) return E_FAIL;
+    if (!o->parse(buf.size() ? (const uint8_t *)buf.data() : nullptr, buf.size())) return E_FAIL;
     tt_wstr full = full_path(given);
     tt::ScopedLock g(o->lock);
     o->cur_file = std::move(given);   /* as given: GetCurFile answers just this */
@@ -803,14 +845,17 @@ struct LinkReader {
     bool take(size_t n)
     {
         if (!n) return true;
-        constexpr size_t LIMIT = 64u << 20;
-        if (lb->size > LIMIT || n > LIMIT - lb->size) { hr = E_FAIL; return false; }
+        size_t at = lb->size, need = 0;
+        if (!tt::checked_add(at, n, &need)) { hr = E_OUTOFMEMORY; return false; }
         if (n > left) left = ~0ull;   /* the structure goes on past the claimed size: Stat is wrong, Windows ignores it */
-        size_t at = lb->size, need = at + n;
         if (need > lb->cap) {
             size_t ncap = lb->cap ? lb->cap : 512;
-            while (ncap < need) ncap = ncap > LIMIT / 2 ? LIMIT : ncap * 2;
+            while (ncap < need) {
+                if (ncap > SIZE_MAX / 2) { ncap = need; break; }
+                ncap *= 2;
+            }
             uint8_t *p = (uint8_t *)tt_heap_alloc(ncap, false);
+            if (!p && ncap > need) { ncap = need; p = (uint8_t *)tt_heap_alloc(ncap, false); }
             if (!p) { hr = E_OUTOFMEMORY; return false; }
             if (lb->data) {
                 if (lb->size) memcpy(p, lb->data, lb->size);
@@ -819,14 +864,21 @@ struct LinkReader {
             lb->data = p;
             lb->cap = ncap;
         }
-        ULONG got = 0;
-        HRESULT r;
-        { tt::AppCall app; r = s->Read(lb->data + at, (ULONG)n, &got); }
-        if (got > n) got = (ULONG)n;
-        lb->size = at + got;
-        if (left != ~0ull) left -= got;
-        if (r < 0) { hr = r; return false; }
-        if (got != n) { hr = E_FAIL; at_end = !got; return false; }
+        size_t total_got = 0;
+        while (total_got < n) {
+            size_t rem = n - total_got;
+            ULONG want = rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : (ULONG)rem;
+            ULONG got = 0;
+            HRESULT r;
+            { tt::AppCall app; r = s->Read(lb->data + at + total_got, want, &got); }
+            if (got > want) got = want;
+            total_got += got;
+            lb->size = at + total_got;
+            if (left != ~0ull) left = left > got ? left - got : 0;
+            if (r < 0) { hr = r; return false; }
+            if (!got || got < want || r == S_FALSE) break;
+        }
+        if (total_got != n) { hr = E_FAIL; at_end = !total_got; return false; }
         return true;
     }
     uint32_t at32(size_t o) const { uint32_t v; memcpy(&v, lb->data + o, 4); return v; }

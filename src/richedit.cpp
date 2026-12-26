@@ -44,6 +44,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/com_slots.h"
 #include "util/k32_alloc.h"
 #include "util/try_alloc.h"
@@ -433,10 +434,10 @@ std::u16string from_param(re *e, const void *p)
     if (!p) return u"";
     size_t n = 0;
     if (unicode_window(e->hwnd)) {
-        if (!tt_safe_cwcsnlen((const WCHAR *)p, 1u << 24, &n)) return u"";
+        if (!tt_peek_len((const WCHAR *)p, &n)) return u"";
         return std::u16string((const char16_t *)p, n);
     }
-    if (!tt_safe_cstrnlen((const char *)p, 1u << 24, &n)) return u"";
+    if (!tt_peek_len((const char *)p, &n)) return u"";
     return cp_decode(0, (const char *)p, n);
 }
 /* copy to a caller's buffer of n characters of the window's character set; a "\r\n" is never
@@ -1991,7 +1992,7 @@ LRESULT set_text_ex(re *e, const SETTEXTEX_ *st, const void *text)
     bool sel = (st->flags & ST_SELECTION) != 0, keep = (st->flags & ST_KEEPUNDO) != 0;
     if (text && tt_mem_readable(text, 1) && *(const char *)text == '{') {
         size_t alen = 0;
-        if (!tt_safe_cstrnlen((const char *)text, 1u << 24, &alen)) return 0;
+        if (!tt_peek_len((const char *)text, &alen)) return 0;
         if (is_rtf((const char *)text, alen < 6 ? alen : 6)) {
             int r = load_rtf(e, (const char *)text, alen, sel, keep);
             if (r < 0) return 0;
@@ -2003,12 +2004,12 @@ LRESULT set_text_ex(re *e, const SETTEXTEX_ *st, const void *text)
     if (text) {
         if (st->codepage == 1200) {
             size_t wlen = 0;
-            if (!tt_safe_cwcsnlen((const WCHAR *)text, 1u << 24, &wlen)) return 0;
+            if (!tt_peek_len((const WCHAR *)text, &wlen)) return 0;
             s.assign((const char16_t *)text, wlen);
         } else {
             const char *a = (const char *)text;
             size_t n = 0;
-            if (!tt_safe_cstrnlen(a, 1u << 24, &n)) return 0;
+            if (!tt_peek_len(a, &n)) return 0;
             if (n >= 3 && (unsigned char)a[0] == 0xEF && (unsigned char)a[1] == 0xBB && (unsigned char)a[2] == 0xBF) { a += 3; n -= 3; s = cp_decode(65001, a, n); }
             else s = cp_decode(tt_cp_resolve(st->codepage), a, n);
         }
@@ -2024,7 +2025,6 @@ LRESULT set_text_ex(re *e, const SETTEXTEX_ *st, const void *text)
     return 1;
 }
 
-static constexpr size_t MAX_STREAM_IN_BYTES = 64u * 1024u * 1024u;
 /* read the whole stream; tracks UTF-8 BOM split-chunk byte count (Win11 EM_STREAMIN parity) */
 bool stream_read(EDITSTREAM_ *es, DWORD (WINAPI *cb)(DWORD_PTR, BYTE *, LONG, LONG *), DWORD_PTR cookie,
                  tt::TryBuf *out, size_t *utf8_stream_bytes = nullptr, DWORD *err_out = nullptr)
@@ -2050,13 +2050,6 @@ bool stream_read(EDITSTREAM_ *es, DWORD (WINAPI *cb)(DWORD_PTR, BYTE *, LONG, LO
         LONG got = st->got;
         if (got <= 0) break;
         size_t n = (size_t)std::min<LONG>(got, (LONG)sizeof(st->chunk));
-        if (n > MAX_STREAM_IN_BYTES - out->size()) {
-            st_undo.end();
-            tt_heap_free(st);
-            tt_poke(&es->error, (DWORD)E_OUTOFMEMORY);
-            if (err_out) *err_out = (DWORD)E_OUTOFMEMORY;
-            return false;
-        }
         if (first_chunk) {
             first_chunk = false;
             is_utf8_bom = (n >= 3 && st->chunk[0] == 0xEF && st->chunk[1] == 0xBB && st->chunk[2] == 0xBF);
@@ -2127,20 +2120,23 @@ LRESULT stream_in(re *e, WPARAM fmt, EDITSTREAM_ *es)
         if (r >= 0) e->modified = true;   /* unlike WM_SETTEXT, a stream marks the text modified (Windows) */
         return r < 0 ? 0 : r;
     }
+    size_t data_sz = data->size();
     std::u16string s;
-    if (fmt & SF_UNICODE) s.assign((const char16_t *)raw, data->size() / 2);
+    if (fmt & SF_UNICODE) s.assign((const char16_t *)raw, data_sz / 2);
     else {
         const char *a = raw;
-        size_t n = data->size();
+        size_t n = data_sz;
         unsigned cp = tt_cp_resolve((fmt & SF_USECODEPAGE) ? (unsigned)((fmt >> 16) & 0xFFFFu) : 0);
         if (n >= 3 && (unsigned char)a[0] == 0xEF && (unsigned char)a[1] == 0xBB && (unsigned char)a[2] == 0xBF) { a += 3; n -= 3; cp = 65001; }
         s = cp_decode(cp, a, n);
     }
+    data_undo.end();
+    data.reset();
     for (auto &c : s) if (!c) c = u' ';
     if (sel) insert_text(e, s, true, false, false);
     else set_document(e, text_doc(e, s), false);
     e->modified = true;
-    return (LRESULT)((fmt & SF_UNICODE) ? data->size() : counted);
+    return (LRESULT)((fmt & SF_UNICODE) ? data_sz : counted);
 }
 LRESULT stream_out(re *e, WPARAM fmt, EDITSTREAM_ *es)
 {
@@ -2817,7 +2813,7 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         const char *a = (const char *)lp;
         e->modified = false;   /* before the notifications: their handlers see unmodified text */
         size_t alen = 0;
-        if (a && tt_safe_cstrnlen(a, 1u << 24, &alen) && is_rtf(a, std::min<size_t>(alen, 6))) { load_rtf(e, a, alen, false, false); }
+        if (a && tt_peek_len(a, &alen) && is_rtf(a, std::min<size_t>(alen, 6))) { load_rtf(e, a, alen, false, false); }
         else set_document(e, text_doc(e, from_param(e, (const void *)lp)), false);
         e->modified = false;
         return 1;
@@ -3015,7 +3011,7 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
             if (!is_u) {
                 const char *raw = (const char *)lp;
                 size_t raw_len = 0;
-                if (tt_safe_cstrnlen(raw, 1u << 24, &raw_len) && is_rtf(raw, raw_len < 6 ? raw_len : 6)) {
+                if (tt_peek_len(raw, &raw_len) && is_rtf(raw, raw_len < 6 ? raw_len : 6)) {
                     int r = load_rtf(e, raw, raw_len, true, wp != 0);
                     if (!wp) { std::vector<re_ole_item> dead; re_ole_clear_undo(e, &dead); re_ole_release_items(dead); }
                     if (r >= 0) return (LRESULT)r;
@@ -3023,7 +3019,7 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
             } else {
                 const WCHAR *ws = (const WCHAR *)lp;
                 size_t wlen = 0;
-                if (tt_safe_cwcsnlen(ws, 1u << 24, &wlen) && wlen >= 5) {
+                if (tt_peek_len(ws, &wlen) && wlen >= 5) {
                     bool rtf_u = wlen >= 6 && ws[0] == '{' && ws[1] == '\\' && ws[2] == 'u' && ws[3] == 'r' && ws[4] == 't' && ws[5] == 'f';
                     bool rtf_a = ws[0] == '{' && ws[1] == '\\' && ws[2] == 'r' && ws[3] == 't' && ws[4] == 'f';
                     if (rtf_u || rtf_a) {
@@ -3318,10 +3314,10 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         size_t plen = 0;
         std::u16string pat;
         if (w) {
-            if (!tt_safe_cwcsnlen((const WCHAR *)ft->text, 1u << 20, &plen)) return -1;
+            if (!tt_peek_len((const WCHAR *)ft->text, &plen)) return -1;
             pat.assign((const char16_t *)ft->text, plen);
         } else {
-            if (!tt_safe_cstrnlen((const char *)ft->text, 1u << 20, &plen)) return -1;
+            if (!tt_peek_len((const char *)ft->text, &plen)) return -1;
             pat = cp_decode(0, (const char *)ft->text, plen);
         }
         int n = len(e);
@@ -4474,12 +4470,12 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
     case 0x000C: { /* WM_SETTEXT */
         const char *a = (const char *)lp;
         size_t alen = 0;
-        if (a && tt_safe_cstrnlen(a, 1u << 24, &alen) && is_rtf(a, std::min<size_t>(alen, 6))) load_rtf(e, a, alen, false, false);
+        if (a && tt_peek_len(a, &alen) && is_rtf(a, std::min<size_t>(alen, 6))) load_rtf(e, a, alen, false, false);
         else {
             std::u16string t;
             if (lp) {
                 size_t wlen = 0;
-                if (tt_safe_cwcsnlen((const WCHAR *)lp, 1u << 24, &wlen))
+                if (tt_peek_len((const WCHAR *)lp, &wlen))
                     t.assign((const char16_t *)lp, wlen);
             }
             set_document(e, text_doc(e, t), false);
@@ -4555,7 +4551,7 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         std::u16string t;
         if (lp) {
             size_t wlen = 0;
-            if (!tt_safe_cwcsnlen((const WCHAR *)lp, 1u << 24, &wlen)) { res = 0; break; }
+            if (!tt_peek_len((const WCHAR *)lp, &wlen)) { res = 0; break; }
             t.assign((const char16_t *)lp, wlen);
         }
         DeadOleGuard dead;
@@ -4603,10 +4599,10 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         if (lp) {
             size_t slen = 0;
             if (cp == 1200) {
-                if (!tt_safe_cwcsnlen((const WCHAR *)lp, 1u << 24, &slen)) { res = 0; break; }
+                if (!tt_peek_len((const WCHAR *)lp, &slen)) { res = 0; break; }
                 t.assign((const char16_t *)lp, slen);
             } else {
-                if (!tt_safe_cstrnlen((const char *)lp, 1u << 24, &slen)) { res = 0; break; }
+                if (!tt_peek_len((const char *)lp, &slen)) { res = 0; break; }
                 t = cp_decode(tt_cp_resolve(cp), (const char *)lp, slen);
             }
         }
@@ -4900,7 +4896,7 @@ HRESULT RE_THISCALL ts_TxSetText(re_ITextServices *iface, LPCWSTR pszText)
     std::u16string t;
     if (pszText) {
         size_t wlen = 0;
-        if (!tt_safe_cwcsnlen(pszText, 1u << 24, &wlen)) return (HRESULT)0x80070057;
+        if (!tt_peek_len(pszText, &wlen)) return (HRESULT)0x80070057;
         t.assign((const char16_t *)pszText, wlen);
     }
     set_document(&s->editor, text_doc(&s->editor, t), false);
@@ -6344,7 +6340,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         std::u16string raw;
         if (bstr) {
             size_t blen = 0;
-            if (!tt_safe_cwcsnlen(bstr, 1u << 24, &blen)) return E_INVALIDARG;
+            if (!tt_peek_len(bstr, &blen)) return E_INVALIDARG;
             raw.assign((const char16_t *)bstr, blen);
         }
         LONG lo, hi; get_bounds(lo, hi);
@@ -6534,8 +6530,8 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
             fs_undo.end();
             tt_heap_free(fs);
             if (hr == S_OK && nm) {
-                std::u16string nm_s;
-                if (tt_read_guest_wstr(nm, nm_s, 256) && !nm_s.empty()) { mask |= TF_NAME; src.face = intern(nm_s); }
+                size_t nmlen = 0;
+                if (tt_peek_len(nm, &nmlen) && nmlen) { mask |= TF_NAME; src.face = intern(std::u16string((const char16_t *)nm, nmlen)); }
                 tt_SysFreeString(nm);
             }
             tf_undo.end();
@@ -6953,11 +6949,19 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         LONG ctype = 0;
         if (cset->vt == 8 /* VT_BSTR */) {
             is_str = true;
-            if (cset->pwszVal && !tt_read_guest_wstr(cset->pwszVal, chars, 4096)) return E_INVALIDARG;
+            if (cset->pwszVal) {
+                size_t clen = 0;
+                if (!tt_peek_len(cset->pwszVal, &clen)) return E_INVALIDARG;
+                chars.assign((const char16_t *)cset->pwszVal, clen);
+            }
         } else if (cset->vt == (0x4000 | 8) && cset->punkVal && tt_mem_readable(cset->punkVal, sizeof(void *))) {
             is_str = true;
             const WCHAR *s = *reinterpret_cast<const WCHAR *const *>(cset->punkVal);
-            if (s && !tt_read_guest_wstr(s, chars, 4096)) return E_INVALIDARG;
+            if (s) {
+                size_t clen = 0;
+                if (!tt_peek_len(s, &clen)) return E_INVALIDARG;
+                chars.assign((const char16_t *)s, clen);
+            }
         } else if (cset->vt == 3 /* VT_I4 */ || cset->vt == 22 /* VT_INT */ || cset->vt == 19 /* VT_UI4 */) {
             ctype = cset->lVal;
         } else if (cset->vt == 2 /* VT_I2 */) {
@@ -7024,7 +7028,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         if (!ed) return E_CO_RELEASED;
         if (!bstr) return S_FALSE;
         size_t plen = 0;
-        if (!tt_safe_cwcsnlen(bstr, 1u << 20, &plen)) return E_INVALIDARG;
+        if (!tt_peek_len(bstr, &plen)) return E_INVALIDARG;
         if (!plen) return S_FALSE;
         int n = len(ed);
         if ((int)plen > n) return S_FALSE;

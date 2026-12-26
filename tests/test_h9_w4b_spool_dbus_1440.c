@@ -265,17 +265,30 @@ static void test_h9h13_printer_data(HMODULE ws, int run_fault_cases)
     CHECK(OpenPrinterW_((LPWSTR)L"Microsoft Print to PDF", &hp, NULL) && hp, "OpenPrinterW for H9H-13");
     if (!hp) return;
 
-    /* 1. Oversized cb (> 16 MiB) MUST return ERROR_NOT_ENOUGH_MEMORY without OOM abort */
+    /* 1. Large cb (> 16 MiB, updated per H18F-14) MUST succeed & round-trip cleanly without OOM abort */
     const DWORD over_cap = 17u * 1024u * 1024u;
     void *big = VirtualAlloc(NULL, over_cap, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     CHECK(big != NULL, "VirtualAlloc 17 MiB failed");
     if (big) {
-        DWORD rc = SetPrinterDataExW_(hp, L"H9Key", L"BigVal", REG_BINARY, (LPBYTE)big, over_cap);
-        CHECK(rc == ERROR_NOT_ENOUGH_MEMORY,
-              "H9H-13: SetPrinterDataExW 17 MiB expected ERROR_NOT_ENOUGH_MEMORY (8), got %lu", (unsigned long)rc);
-        rc = SetPrinterDataExA_(hp, "H9Key", "BigValA", REG_MULTI_SZ, (LPBYTE)big, over_cap);
-        CHECK(rc == ERROR_NOT_ENOUGH_MEMORY,
-              "H9H-13: SetPrinterDataExA 17 MiB REG_MULTI_SZ expected ERROR_NOT_ENOUGH_MEMORY (8), got %lu", (unsigned long)rc);
+        BYTE *bb = (BYTE *)big;
+        bb[0] = 0x5Au; bb[over_cap / 2] = 0xA5u; bb[over_cap - 1] = 0x3Cu;
+        DWORD rc = SetPrinterDataExW_(hp, L"H9Key", L"BigVal", REG_BINARY, bb, over_cap);
+        CHECK(rc == ERROR_SUCCESS,
+              "H9H-13: SetPrinterDataExW 17 MiB expected ERROR_SUCCESS, got %lu", (unsigned long)rc);
+        DWORD btype = 0, bneed = 0;
+        rc = GetPrinterDataExW_(hp, L"H9Key", L"BigVal", &btype, NULL, 0, &bneed);
+        CHECK(rc == ERROR_MORE_DATA && btype == REG_BINARY && bneed == over_cap,
+              "H9H-13: GetPrinterDataExW 17 MiB query rc=%lu type=%lu need=%lu",
+              (unsigned long)rc, (unsigned long)btype, (unsigned long)bneed);
+        if (DeletePrinterDataExW_) DeletePrinterDataExW_(hp, L"H9Key", L"BigVal");
+
+        memset(bb, 'M', over_cap - 2);
+        bb[over_cap - 2] = '\0';
+        bb[over_cap - 1] = '\0';
+        rc = SetPrinterDataExA_(hp, "H9Key", "BigValA", REG_MULTI_SZ, bb, over_cap);
+        CHECK(rc == ERROR_SUCCESS,
+              "H9H-13: SetPrinterDataExA 17 MiB REG_MULTI_SZ expected ERROR_SUCCESS, got %lu", (unsigned long)rc);
+        if (DeletePrinterDataExW_) DeletePrinterDataExW_(hp, L"H9Key", L"BigValA");
         VirtualFree(big, 0, MEM_RELEASE);
     }
 

@@ -5,6 +5,8 @@
  */
 #include "mshtml_internal.h"
 #include "util/ascii.h"
+#include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/str_conv.h"
 #include "util/unwind_undo.h"
 
@@ -71,15 +73,35 @@ static constexpr HRESULT kDispEUnknown_s = (HRESULT)0x80020006u;
 static constexpr HRESULT kDispEMember_s  = (HRESULT)0x80020003u;
 static constexpr HRESULT kDispEBadIdx_s  = (HRESULT)0x8002000Bu;
 static constexpr HRESULT kReadOnlyErr_s  = (HRESULT)0x80700007u; /* DOM NO_MODIFICATION_ALLOWED_ERR */
-static constexpr size_t  kMaxCssLen      = 1u << 20;
 
 /* ---- Safe BSTR / string utilities ---- */
+static inline bool read_guest_wstr_s(const WCHAR *w, std::u16string &out)
+{
+    out.clear();
+    if (!w) return false;
+    size_t len = 0;
+    if (!tt_peek_len(w, &len)) return false;
+    if (!len) return true;
+    size_t bytes = 0;
+    if (len > out.max_size() || !tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    if (bytes >= (1u << 20)) {
+        void *probe = malloc(bytes + sizeof(WCHAR));
+        if (!probe) return false;
+        free(probe);
+    }
+    out.resize(len);
+    if (!tt_peek_copy(&out[0], w, bytes)) { out.clear(); return false; }
+    size_t nul = out.find(char16_t(0));
+    if (nul != std::u16string::npos) out.resize(nul);
+    return true;
+}
+
 static inline bool read_bstr_s(BSTR b, std::u16string &out, bool *was_null = nullptr)
 {
     out.clear();
     if (was_null) *was_null = (b == nullptr);
     if (!b) return true;
-    return tt_read_guest_wstr(reinterpret_cast<const WCHAR *>(b), out, kMaxCssLen);
+    return read_guest_wstr_s(reinterpret_cast<const WCHAR *>(b), out);
 }
 
 static inline bool is_ws_u16(char16_t c)
@@ -736,8 +758,6 @@ struct CssStyleStore {
         return false;
     }
 
-    static constexpr size_t kMaxCssDecls = 4096;
-
     void set_raw_locked(const std::u16string &prop, const std::u16string &val, bool imp = false)
     {
         for (auto &d : decls_) {
@@ -747,7 +767,6 @@ struct CssStyleStore {
                 return;
             }
         }
-        if (decls_.size() >= kMaxCssDecls) return;
         decls_.push_back(CssDecl{ prop, val, imp });
     }
 
@@ -1113,8 +1132,8 @@ struct CssStyleStore {
     void parse_css_text_locked(const std::u16string &css, bool ie9, bool clear_first)
     {
         if (clear_first) decls_.clear();
-        size_t i = 0, n = css.size(), parsed = 0;
-        while (i < n && parsed < 16384 && decls_.size() < kMaxCssDecls) {
+        size_t i = 0, n = css.size();
+        while (i < n) {
             /* Skip whitespace and comments */
             while (i < n) {
                 if (is_ws_u16(css[i]) || css[i] == u';') { i++; continue; }
@@ -1160,7 +1179,6 @@ struct CssStyleStore {
             }
             if (!pname.empty() && !val.empty()) {
                 set_prop_locked(pname, val, false, ie9, imp);
-                parsed++;
             }
         }
     }
@@ -2529,11 +2547,11 @@ public:
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
     {
-        if (!ids || !names || c == 0 || c > 64) return E_INVALIDARG;
-        if (!tt_mem_readable(names, (size_t)c * sizeof(WCHAR *)) ||
-            !tt_mem_writable(ids, (size_t)c * sizeof(DISPID))) return E_POINTER;
+        if (!ids || !names || c == 0) return E_INVALIDARG;
+        if (!tt_probe_read_array(names, c, sizeof(WCHAR *)) ||
+            !tt_probe_write_array(ids, c, sizeof(DISPID))) return E_POINTER;
         std::u16string nm;
-        if (!tt_read_guest_wstr(names[0], nm, 256) || nm.empty()) {
+        if (!read_guest_wstr_s(names[0], nm) || nm.empty()) {
             for (UINT i = 0; i < c; i++) ids[i] = -1;
             return kDispEUnknown_s;
         }

@@ -10,6 +10,7 @@
 #include "util/com_slots.h"
 #include "util/disp_result.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/unwind_undo.h"
 
 #include <cstring>
@@ -336,11 +337,32 @@ static std::u16string rebuild_url(const MshtmlParsedUrl &p)
     return u;
 }
 
+static bool read_guest_wstr_loc(const WCHAR *w, std::u16string &out)
+{
+    out.clear();
+    if (!w) return false;
+    size_t len = 0;
+    if (!tt_peek_len(w, &len)) return false;
+    if (!len) return true;
+    size_t bytes = 0;
+    if (len > out.max_size() || !tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    if (bytes >= (1u << 20)) {
+        void *probe = malloc(bytes + sizeof(WCHAR));
+        if (!probe) return false;
+        free(probe);
+    }
+    out.resize(len);
+    if (!tt_peek_copy(&out[0], w, bytes)) { out.clear(); return false; }
+    size_t nul = out.find(char16_t(0));
+    if (nul != std::u16string::npos) out.resize(nul);
+    return true;
+}
+
 static bool read_bstr_safe(BSTR b, std::u16string &out)
 {
     out.clear();
     if (!b) return true;
-    return tt_read_guest_wstr(reinterpret_cast<const WCHAR *>(b), out, 65536);
+    return read_guest_wstr_loc(reinterpret_cast<const WCHAR *>(b), out);
 }
 
 /* ================================================================== IHTMLLocation */
@@ -441,12 +463,12 @@ public:
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override
     {
-        if (!names || !ids || cNames == 0 || cNames > 32) return E_INVALIDARG;
-        if (!tt_mem_readable(names, (size_t)cNames * sizeof(WCHAR *)) ||
-            !tt_mem_writable(ids, (size_t)cNames * sizeof(DISPID))) return E_POINTER;
+        if (!names || !ids || cNames == 0) return E_INVALIDARG;
+        if (!tt_probe_read_array(names, cNames, sizeof(WCHAR *)) ||
+            !tt_probe_write_array(ids, cNames, sizeof(DISPID))) return E_POINTER;
         for (UINT i = 0; i < cNames; i++) ids[i] = -1;
         std::u16string nm;
-        if (!tt_read_guest_wstr(names[0], nm, 128)) return DISP_E_UNKNOWNNAME;
+        if (!read_guest_wstr_loc(names[0], nm)) return DISP_E_UNKNOWNNAME;
         struct Entry { const char *k; DISPID id; };
         static const Entry kMap[] = {
             { "href", 0 }, { "protocol", 1 }, { "host", 2 }, { "hostname", 3 },
@@ -1140,11 +1162,11 @@ public:
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ::ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLNavigator_m, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override
     {
-        if (!names || !ids || cNames == 0 || cNames > 32) return E_INVALIDARG;
-        if (!tt_mem_readable(names, (size_t)cNames * sizeof(WCHAR *)) ||
-            !tt_mem_writable(ids, (size_t)cNames * sizeof(DISPID))) return E_POINTER;
+        if (!names || !ids || cNames == 0) return E_INVALIDARG;
+        if (!tt_probe_read_array(names, cNames, sizeof(WCHAR *)) ||
+            !tt_probe_write_array(ids, cNames, sizeof(DISPID))) return E_POINTER;
         std::u16string nm;
-        if (names[0] && tt_read_guest_wstr(names[0], nm, 128)) {
+        if (names[0] && read_guest_wstr_loc(names[0], nm)) {
             if (tt_u16_ascii_ieq(nm, "toString")) { ids[0] = 11 /* DISPID_IOMNAVIGATOR_TOSTRING */; return S_OK; }
             if (tt_u16_ascii_ieq(nm, "userAgent")) { ids[0] = 4; return S_OK; }
             if (tt_u16_ascii_ieq(nm, "appName")) { ids[0] = 2; return S_OK; }
@@ -1483,10 +1505,10 @@ public:
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ::ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(IID_IHTMLPerformanceNav_m, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override
     {
-        if (!names || !ids || cNames == 0 || cNames > 32) return E_INVALIDARG;
-        if (!tt_mem_readable(names, (size_t)cNames * sizeof(WCHAR *)) || !tt_mem_writable(ids, (size_t)cNames * sizeof(DISPID))) return E_POINTER;
+        if (!names || !ids || cNames == 0) return E_INVALIDARG;
+        if (!tt_probe_read_array(names, cNames, sizeof(WCHAR *)) || !tt_probe_write_array(ids, cNames, sizeof(DISPID))) return E_POINTER;
         std::u16string nm;
-        if (!tt_read_guest_wstr(names[0], nm, 128)) { ids[0] = -1; return DISP_E_UNKNOWNNAME; }
+        if (!read_guest_wstr_loc(names[0], nm)) { ids[0] = -1; return DISP_E_UNKNOWNNAME; }
         if (tt_u16_ascii_ieq(nm, "type"))          { ids[0] = 1; return S_OK; }
         if (tt_u16_ascii_ieq(nm, "redirectCount")) { ids[0] = 2; return S_OK; }
         if (tt_u16_ascii_ieq(nm, "toString"))      { ids[0] = 3; return S_OK; }
@@ -1552,10 +1574,10 @@ public:
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ::ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(IID_IHTMLPerformanceTiming_m, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override
     {
-        if (!names || !ids || cNames == 0 || cNames > 32) return E_INVALIDARG;
-        if (!tt_mem_readable(names, (size_t)cNames * sizeof(WCHAR *)) || !tt_mem_writable(ids, (size_t)cNames * sizeof(DISPID))) return E_POINTER;
+        if (!names || !ids || cNames == 0) return E_INVALIDARG;
+        if (!tt_probe_read_array(names, cNames, sizeof(WCHAR *)) || !tt_probe_write_array(ids, cNames, sizeof(DISPID))) return E_POINTER;
         std::u16string nm;
-        if (!tt_read_guest_wstr(names[0], nm, 128)) { ids[0] = -1; return DISP_E_UNKNOWNNAME; }
+        if (!read_guest_wstr_loc(names[0], nm)) { ids[0] = -1; return DISP_E_UNKNOWNNAME; }
         struct E { const char *k; DISPID id; };
         static const E kMap[] = {
             { "navigationStart", 1 }, { "fetchStart", 2 }, { "domLoading", 3 },
@@ -1665,10 +1687,10 @@ public:
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ::ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(IID_IHTMLPerformance_m, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override
     {
-        if (!names || !ids || cNames == 0 || cNames > 32) return E_INVALIDARG;
-        if (!tt_mem_readable(names, (size_t)cNames * sizeof(WCHAR *)) || !tt_mem_writable(ids, (size_t)cNames * sizeof(DISPID))) return E_POINTER;
+        if (!names || !ids || cNames == 0) return E_INVALIDARG;
+        if (!tt_probe_read_array(names, cNames, sizeof(WCHAR *)) || !tt_probe_write_array(ids, cNames, sizeof(DISPID))) return E_POINTER;
         std::u16string nm;
-        if (!tt_read_guest_wstr(names[0], nm, 128)) { ids[0] = -1; return DISP_E_UNKNOWNNAME; }
+        if (!read_guest_wstr_loc(names[0], nm)) { ids[0] = -1; return DISP_E_UNKNOWNNAME; }
         if (tt_u16_ascii_ieq(nm, "navigation")) { ids[0] = 1; return S_OK; }
         if (tt_u16_ascii_ieq(nm, "timing"))     { ids[0] = 2; return S_OK; }
         if (tt_u16_ascii_ieq(nm, "toString"))   { ids[0] = 3; return S_OK; }
@@ -2716,7 +2738,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
             *pid = -1;
             std::u16string nm;
-            if (!bstrName || !tt_read_guest_wstr(reinterpret_cast<const WCHAR *>(bstrName), nm, 512))
+            if (!bstrName || !read_guest_wstr_loc(reinterpret_cast<const WCHAR *>(bstrName), nm))
                 return DISP_E_UNKNOWNNAME;
             return o_->window_get_dispid(nm, grfdex, pid);
         }
@@ -2727,7 +2749,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         HRESULT WINAPI DeleteMemberByName(BSTR bstrName, DWORD grfdex) override
         {
             std::u16string nm;
-            if (!bstrName || !tt_read_guest_wstr(reinterpret_cast<const WCHAR *>(bstrName), nm, 512)) return S_OK;
+            if (!bstrName || !read_guest_wstr_loc(reinterpret_cast<const WCHAR *>(bstrName), nm)) return S_OK;
             bool ci = (grfdex & 0x8u /* fdexNameCaseInsensitive */) != 0;
             std::shared_ptr<VariantBox> dropped;
             {
@@ -3291,7 +3313,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         HRESULT WINAPI SuperNavigate(BSTR url, BSTR, BSTR, BSTR, VARIANT *, VARIANT *, ULONG) override
         {
             std::u16string u;
-            if (url && !tt_read_guest_wstr(url, u, 65536)) return E_INVALIDARG;
+            if (url && !read_guest_wstr_loc(reinterpret_cast<const WCHAR *>(url), u)) return E_INVALIDARG;
             auto *h = o_->lock_host();
             if (!h) return E_FAIL;
             tt::UnwindUndo h_u(h, [](void *x) { static_cast<IMshtmlDocumentHost *>(x)->host_release_inner(); });
@@ -3324,9 +3346,8 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (!ret || !tt_mem_writable(ret, sizeof(void *))) return E_POINTER;
             *ret = nullptr;
             if (!name) return S_OK;
-            size_t len = 0;
-            if (!tt_safe_wcsnlen(name, 256, &len) || len == 0) return S_OK;
-            std::u16string target(reinterpret_cast<const char16_t *>(name), len);
+            std::u16string target;
+            if (!read_guest_wstr_loc(name, target) || target.empty()) return S_OK;
             std::u16string own;
             { tt::ScopedLock l(o_->mu_); own = o_->name_; }
             if (target == u"_self" || target == u"_top" || target == u"_parent" ||
@@ -3500,11 +3521,11 @@ public:
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override
     {
-        if (!names || !ids || cNames == 0 || cNames > 32) return E_INVALIDARG;
-        if (!tt_mem_readable(names, (size_t)cNames * sizeof(WCHAR *)) ||
-            !tt_mem_writable(ids, (size_t)cNames * sizeof(DISPID))) return E_POINTER;
+        if (!names || !ids || cNames == 0) return E_INVALIDARG;
+        if (!tt_probe_read_array(names, cNames, sizeof(WCHAR *)) ||
+            !tt_probe_write_array(ids, cNames, sizeof(DISPID))) return E_POINTER;
         std::u16string nm;
-        if (!tt_read_guest_wstr(names[0], nm, 512)) { ids[0] = -1; return DISP_E_UNKNOWNNAME; }
+        if (!read_guest_wstr_loc(names[0], nm)) { ids[0] = -1; return DISP_E_UNKNOWNNAME; }
         HRESULT hr = window_get_dispid(nm, 0x8u /* fdexNameCaseInsensitive */, &ids[0]);
         if (hr >= 0) return S_OK;
         for (UINT i = 0; i < cNames; i++) ids[i] = -1;

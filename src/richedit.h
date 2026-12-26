@@ -25,7 +25,7 @@ enum { PFNS_PAREN = 0, PFNS_PARENS = 0x100, PFNS_PERIOD = 0x200, PFNS_PLAIN = 0x
 
 /* a character format; faces and link targets are interned strings (index 0 = none) */
 struct CF {
-    uint16_t face = 0;
+    uint32_t face = 0;
     int32_t height = 200;         /* twips */
     uint32_t effects = CFE_AUTOCOLOR | CFE_AUTOBACKCOLOR;
     COLORREF color = 0, back = 0;
@@ -35,7 +35,7 @@ struct CF {
     uint8_t charset = 1 /* DEFAULT_CHARSET */, pitch = 0;
     int32_t offset = 0;           /* twips, positive: up */
     uint8_t ultype = 1;           /* CFU_UNDERLINE */
-    uint16_t url = 0;             /* the HYPERLINK field's target */
+    uint32_t url = 0;             /* the HYPERLINK field's target */
     uint32_t lcid = 0x409;
     bool operator==(const CF &o) const
     {
@@ -49,7 +49,7 @@ struct PF {
     int32_t start = 0, right = 0, offset = 0;
     uint16_t align = PFA_LEFT;
     uint16_t numbering = 0, numstyle = 0, numstart = 0, numtab = 0;
-    uint16_t label = 0;           /* interned bullet/number text from \pntext/\listtext when there is no \pn */
+    uint32_t label = 0;           /* interned bullet/number text from \pntext/\listtext when there is no \pn */
     int16_t ntabs = 0;
     int32_t tabs[32] = {};
     int32_t before = 0, after = 0, spacing = 0;
@@ -67,8 +67,8 @@ struct PF {
 };
 
 /* interned strings shared by all controls of the process (faces, URLs, labels) */
-uint16_t intern(const std::u16string &s);
-std::u16string interned(uint16_t i);
+uint32_t intern(const std::u16string &s);
+std::u16string interned(uint32_t i);
 
 struct CFHash {
     size_t operator()(const CF &c) const

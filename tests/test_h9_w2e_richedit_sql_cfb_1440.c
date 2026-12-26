@@ -30,15 +30,40 @@ struct big_stream_ctx {
     size_t sent;
     size_t limit;
     int chunks;
+    DWORD fail_after;
 };
 
 static DWORD CALLBACK big_stream_cb(DWORD_PTR cookie, LPBYTE buf, LONG cb, LONG *pcb)
 {
     struct big_stream_ctx *ctx = (struct big_stream_ctx *)cookie;
+    if (ctx->fail_after && ctx->sent >= ctx->fail_after) { *pcb = 0; return (DWORD)0x80070070u /* ERROR_DISK_FULL */; }
     if (ctx->sent >= ctx->limit) { *pcb = 0; return 0; }
     size_t rem = ctx->limit - ctx->sent;
     LONG n = (rem < (size_t)cb) ? (LONG)rem : cb;
-    memset(buf, 'A', (size_t)n);
+    static const char pfx[] = "{\\rtf1\\ansi{\\*\\h9skip ";
+    static const char sfx[] = "}OK}";
+    size_t plen = sizeof(pfx) - 1, slen = sizeof(sfx) - 1;
+    size_t done = 0;
+    while (done < (size_t)n) {
+        size_t cur = ctx->sent + done;
+        if (cur < plen) {
+            size_t k = plen - cur;
+            if (k > (size_t)n - done) k = (size_t)n - done;
+            memcpy(buf + done, pfx + cur, k);
+            done += k;
+        } else if (cur < ctx->limit - slen) {
+            size_t k = (ctx->limit - slen) - cur;
+            if (k > (size_t)n - done) k = (size_t)n - done;
+            memset(buf + done, 'A', k);
+            done += k;
+        } else {
+            size_t off = cur - (ctx->limit - slen);
+            size_t k = slen - off;
+            if (k > (size_t)n - done) k = (size_t)n - done;
+            memcpy(buf + done, sfx + off, k);
+            done += k;
+        }
+    }
     ctx->sent += (size_t)n;
     ctx->chunks++;
     *pcb = n;
@@ -117,14 +142,23 @@ static void test_h9g8_and_h9g17_richedit(void)
               "H9G-8 paste OOB: len=%d got='%ls'", len, got);
     }
 
-    /* H9G-8 part B: EM_STREAMIN must enforce bounded cap + set E_OUTOFMEMORY */
+    /* H9G-8 part B (updated per H18F-14): >64 MiB EM_STREAMIN succeeds cleanly without OOM abort,
+     * and real callback errors still propagate into es.dwError. */
     {
-        struct big_stream_ctx bctx = { 0, 72u * 1024u * 1024u, 0 };
+        struct big_stream_ctx bctx = { 0, 65u * 1024u * 1024u, 0, 0 };
         EDITSTREAM es = { (DWORD_PTR)&bctx, 0, big_stream_cb };
-        LRESULT r = SendMessageW(hwnd, EM_STREAMIN, SF_TEXT, (LPARAM)&es);
-        CHECK(r == 0, "H9G-8 EM_STREAMIN cap return=%ld", (long)r);
-        CHECK(es.dwError == (DWORD)E_OUTOFMEMORY, "H9G-8 EM_STREAMIN dwError=0x%08lx", (unsigned long)es.dwError);
-        CHECK(bctx.sent <= 64u * 1024u * 1024u + 4096u, "H9G-8 EM_STREAMIN sent=%zu", bctx.sent);
+        LRESULT r = SendMessageW(hwnd, EM_STREAMIN, SF_RTF, (LPARAM)&es);
+        WCHAR got_big[32] = { 0 };
+        GetWindowTextW(hwnd, got_big, 32);
+        CHECK(r > 0, "H9G-8 >64 MiB EM_STREAMIN return=%ld", (long)r);
+        CHECK(es.dwError == 0 && bctx.sent == bctx.limit,
+              "H9G-8 >64 MiB EM_STREAMIN err=0x%08lx sent=%zu", (unsigned long)es.dwError, bctx.sent);
+        CHECK(wcscmp(got_big, L"OK") == 0, "H9G-8 >64 MiB EM_STREAMIN got='%ls'", got_big);
+
+        struct big_stream_ctx fctx = { 0, 128u * 1024u, 0, 8192u };
+        EDITSTREAM esf = { (DWORD_PTR)&fctx, 0, big_stream_cb };
+        (void)SendMessageW(hwnd, EM_STREAMIN, SF_RTF, (LPARAM)&esf);
+        CHECK(esf.dwError == (DWORD)0x80070070u, "H9G-8 callback error propagation dwError=0x%08lx", (unsigned long)esf.dwError);
 
         /* Small EM_STREAMIN still works cleanly */
         const char *hello = "hello123";

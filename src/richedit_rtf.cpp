@@ -35,32 +35,31 @@ static inline bool ascii_isxdigit(unsigned char c) { return ascii_isdigit(c) || 
 
 static pthread_mutex_t intern_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::deque<std::u16string> *intern_tab;
-static std::unordered_map<std::u16string_view, uint16_t> *intern_idx;
-static size_t intern_bytes;
-static constexpr size_t kInternMaxEntries = 16384;
-static constexpr size_t kInternMaxStrLen = 4096;
-static constexpr size_t kInternMaxBytes = 4u << 20;
+static std::unordered_map<std::u16string_view, uint32_t> *intern_idx;
 
-uint16_t intern(const std::u16string &s)
+uint32_t intern(const std::u16string &s)
 {
-    if (s.empty() || s.size() > kInternMaxStrLen) return 0;
+    if (s.empty()) return 0;
     tt::ScopedLock l(intern_lock);
     if (!intern_tab) {
-        intern_tab = new std::deque<std::u16string>();
+        intern_tab = new (std::nothrow) std::deque<std::u16string>();
+        intern_idx = new (std::nothrow) std::unordered_map<std::u16string_view, uint32_t>();
+        if (!intern_tab || !intern_idx) {
+            delete intern_tab; intern_tab = nullptr;
+            delete intern_idx; intern_idx = nullptr;
+            return 0;
+        }
         intern_tab->push_back(u"");
-        intern_idx = new std::unordered_map<std::u16string_view, uint16_t>();
     }
     auto it = intern_idx->find(std::u16string_view(s));
     if (it != intern_idx->end()) return it->second;
-    size_t add_bytes = s.size() * sizeof(char16_t);
-    if (intern_tab->size() >= kInternMaxEntries || intern_bytes + add_bytes > kInternMaxBytes) return 0;
-    uint16_t id = (uint16_t)intern_tab->size();
+    if (intern_tab->size() >= (size_t)UINT32_MAX) return 0;
+    uint32_t id = (uint32_t)intern_tab->size();
     intern_tab->push_back(s);
-    intern_bytes += add_bytes;
     intern_idx->emplace(std::u16string_view(intern_tab->back()), id);
     return id;
 }
-std::u16string interned(uint16_t i)
+std::u16string interned(uint32_t i)
 {
     tt::ScopedLock l(intern_lock);
     return intern_tab && i < intern_tab->size() ? (*intern_tab)[i] : std::u16string();
@@ -831,7 +830,7 @@ std::string rtf_write(const doc &d, int from, int to)
     bool final_mark = to > n;
     if (to > n) to = n;
     /* the fonts and colours the range uses */
-    std::vector<std::pair<uint16_t, uint8_t>> fonts;
+    std::vector<std::pair<uint32_t, uint8_t>> fonts;
     std::vector<COLORREF> colors;
     auto font_of = [&](const CF &c) {
         for (size_t i = 0; i < fonts.size(); i++) if (fonts[i].first == c.face && fonts[i].second == c.charset) return (int)i;
@@ -864,7 +863,7 @@ std::string rtf_write(const doc &d, int from, int to)
     const CF *prev = nullptr;
     CF cur;
     bool in_link = false, saved_valid = false;
-    uint16_t link_url = 0;
+    uint32_t link_url = 0;
     CF saved;
     auto end_link = [&]() { if (in_link) { o += "}}}"; in_link = false; need_space = false; if (saved_valid) { cur = saved; prev = &cur; } else prev = nullptr; } };
     auto para_props = [&](const PF &f) {
