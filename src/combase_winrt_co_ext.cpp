@@ -32,7 +32,9 @@
 #include "winrt.h"
 #include "com.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/oleaut_decl.h"
 #include "util/win_id.h"
 #include "oaidl.h"
@@ -634,9 +636,9 @@ struct DeactivationCookieImpl final : tt::IUnknown {
     tt::IUnknown *target = nullptr;
     LONG active = 1; /* 1 = deactivated, 0 = reactivated */
 
+    /* Adopts an already-retained target ref so operator new never runs guest AddRef(). */
     explicit DeactivationCookieImpl(tt::IUnknown *t) : target(t)
     {
-        if (target) { tt::AppCall app; target->AddRef(); }
         tt::ScopedLock l(g_cookie_lock);
         g_live_cookies.insert(this);
     }
@@ -2227,9 +2229,17 @@ static WINAPI HRESULT tt_CoDeactivateObject(tt::IUnknown *pUnk, tt::IUnknown **p
     *ppCookie = nullptr;
     if (!probe_com_obj(pUnk)) return E_INVALIDARG;
 
+    tt::CallRefs refs;
+    { tt::AppCall app; pUnk->AddRef(); }
+    refs.hold(pUnk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+
     DeactivationCookieImpl *cookie = new (std::nothrow) DeactivationCookieImpl(pUnk);
     if (!cookie) return E_OUTOFMEMORY;
-    *ppCookie = static_cast<tt::IUnknown *>(cookie);
+    refs.give(pUnk);
+    if (!tt_poke(ppCookie, static_cast<tt::IUnknown *>(cookie))) {
+        cookie->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 

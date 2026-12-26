@@ -7037,6 +7037,20 @@ run "test_sib_h15_p46a_1440 (Hunt-15 P4/P5/P6 Sibling Pack A: ole32_storage, con
 run "test_t3_d2dp_1440 (Tier 3 D2D1/Pipe + Post-Push-119 remainder: SIB-H15P6-16 NX vtable, H15L-2/11/16/28/30 msxml, H15C-21 dshow_base PassThruPosition)" "TEST_T3_D2DP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_t3_d2dp_1440.exe
 run "test_h15m_com_1440 (Hunt-15 P5C COM & OLEAut32: H15G-19 SetOaNoCache, H15M-16/17/18/19/21/22/23/31/35)" "TEST_H15M_COM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15m_com_1440.exe
 run "test_h15p_a_1440 (H15P-1/2/3/5/6/7/8/9/11/12/13/16/23/25/26, SIB-H15P6-23)" "TEST_H15P_A_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15p_a_1440.exe
+run "test_sib_h15_p5a_1440 (Hunt-15 P5 Siblings A: upnp/wgi_ff/mfbuffer SelfPin, activeds/mfbuffer post-AppCall out-ptr, oleaut32_record VT_BYREF, propset/combase/d2d1_ink ctor AddRef unwind, d2d1_clip/mesh float clamp)" "TEST_SIB_H15_P5A_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$FP 2>/dev/null; command rm -rf \"\$D\"" EXIT; mkdir -p "$D/in" || exit 1; python3 -I -c "
+import os, select, socket, struct, sys, time
+d, is32 = sys.argv[1], bool(sys.argv[2])
+evf = \"iiHHi\" if is32 else \"llHHi\"
+def ev(t, c, v): return struct.pack(evf, 0, 0, t, c, v)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind(f\"{d}/new-event1\"); s.listen(8); s.setblocking(False); os.rename(f\"{d}/new-event1\", f\"{d}/in/event1\")
+hdr = b\"TITANIA-PAD 1\\nname Test FF Stick\\nid 046d c215\\nbus 3\\nkey 0x120 0x121\\nabs 0 -32768 32767\\nff\\nend\\n\" + ev(3, 0, 0) + ev(0, 0, 0)
+conns = []
+open(f\"{d}/ready\", \"w\").write(\"ok\")
+end = time.time() + 15
+while time.time() < end and not os.path.exists(f\"{d}/done\"):
+ r, _, _ = select.select([s], [], [], 0.01)
+ if r: c, _ = s.accept(); c.sendall(hdr); conns.append(c)
+" "$D" "'$PAD32'" >/dev/null 2>&1 & FP=$!; i=0; until [ -f "$D/ready" ] || [ $i -ge 200 ]; do sleep 0.02; i=$((i+1)); done; env -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D/in" prlimit --core=1 ../titania test_sib_h15_p5a_1440.exe; R=$?; touch "$D/done" 2>/dev/null; kill $FP 2>/dev/null; wait $FP 2>/dev/null; exit $R'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

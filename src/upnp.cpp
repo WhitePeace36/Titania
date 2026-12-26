@@ -6,10 +6,12 @@
 #include "titania.h"
 #include "com.h"
 #include "oleauto.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include "util/ssdp_upnp.h"
 #include "util/str_conv.h"
+#include "util/unwind_undo.h"
 #include <atomic>
 #include <new>
 #include <string>
@@ -515,6 +517,17 @@ public:
             return E_INVALIDARG;
         if (!punkCb || !tt_probe_com_iface(punkCb, 3, true)) return E_INVALIDARG;
 
+        tt::UnwindUndo self_undo(nullptr, [](void *p) {
+            if (p) static_cast<UPnPDeviceFinderImpl *>(p)->Release();
+        });
+        AddRef();
+        self_undo.held(this);
+        struct SelfEnd {
+            UPnPDeviceFinderImpl *self;
+            tt::UnwindUndo &u;
+            ~SelfEnd() { u.back(); u.end(); self->Release(); }
+        } self_end{ this, self_undo };
+
         IUPnPDeviceFinderCallback_ *cb = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = punkCb->QueryInterface(IID_IUPnPDeviceFinderCallback_, (void **)&cb); }
@@ -538,7 +551,19 @@ public:
             job->id = id;
             jobs_[id] = job;
         }
-        *plFindData = id;
+        if (!tt_poke(plFindData, id)) {
+            AsyncFindJob *drop = nullptr;
+            {
+                tt::ScopedLock l(mu_);
+                auto it = jobs_.find(id);
+                if (it != jobs_.end() && it->second == job) {
+                    drop = it->second;
+                    jobs_.erase(it);
+                }
+            }
+            if (drop) drop->release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 

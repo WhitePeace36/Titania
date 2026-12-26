@@ -11,6 +11,7 @@
 #include "titania.h"
 #include "com.h"
 #include "security_internal.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/code_ptr.h"
 #include "util/call_refs.h"
@@ -317,7 +318,13 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         { tt::ScopedLock lk(mu_); ref = dacl_; }
         if (ref && ref->p) {
             { tt::AppCall app; ref->p->AddRef(); }
-            *retval = ref->p;
+            if (!tt_poke(retval, ref->p)) {
+                if (void *fn = ads_probe_com_slot(ref->p, 2)) {
+                    tt::AppCall app;
+                    ((ULONG (WINAPI *)(void *))fn)(ref->p);
+                }
+                return E_POINTER;
+            }
         }
         return S_OK;
     }
@@ -357,7 +364,13 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         { tt::ScopedLock lk(mu_); ref = sacl_; }
         if (ref && ref->p) {
             { tt::AppCall app; ref->p->AddRef(); }
-            *retval = ref->p;
+            if (!tt_poke(retval, ref->p)) {
+                if (void *fn = ads_probe_com_slot(ref->p, 2)) {
+                    tt::AppCall app;
+                    ((ULONG (WINAPI *)(void *))fn)(ref->p);
+                }
+                return E_POINTER;
+            }
         }
         return S_OK;
     }
@@ -958,8 +971,11 @@ static WINAPI HRESULT tt_ConvertSecurityDescriptorToSecDes(const WCHAR *server, 
     BYTE *mem = (BYTE *)tt_AllocADsMem((DWORD)bytes.size());
     if (!mem) return E_OUTOFMEMORY;
     memcpy(mem, bytes.data(), bytes.size());
-    *out_sd = mem;
-    *out_len = (DWORD)bytes.size();
+    if (!tt_poke(out_sd, mem) || !tt_poke(out_len, (DWORD)bytes.size())) {
+        (void)tt_poke(out_sd, (BYTE *)nullptr);
+        tt_FreeADsMem(mem);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -1026,7 +1042,14 @@ static WINAPI HRESULT tt_ADsBuildEnumerator(void *container, void **out)
     if (!unk) return E_FAIL;
     tt::CallRefs refs;
     refs.hold(unk, [](void *p) { com_release(p); });
-    return com_qi(unk, IID_IEnumVARIANT, out);
+    void *res = nullptr;
+    hr = com_qi(unk, IID_IEnumVARIANT, &res);
+    if (hr < 0) return hr;
+    if (!tt_poke(out, res)) {
+        if (res) com_release(res);
+        return E_POINTER;
+    }
+    return hr;
 }
 static WINAPI HRESULT tt_ADsFreeEnumerator(void *e)
 {
@@ -1118,7 +1141,14 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
     if (!disp) return E_FAIL;
     tt::CallRefs disp_refs;
     disp_refs.hold(disp, [](void *p) { com_release(p); });
-    return com_qi(disp, req_iid, obj);
+    void *res = nullptr;
+    hr = com_qi(disp, req_iid, &res);
+    if (hr < 0) return hr;
+    if (!tt_poke(obj, res)) {
+        if (res) com_release(res);
+        return E_POINTER;
+    }
+    return hr;
 }
 /* the default credentials, with secure authentication first */
 static WINAPI HRESULT tt_ADsGetObject(const WCHAR *path, const GUID *iid, void **obj)
@@ -1134,7 +1164,7 @@ static WINAPI HRESULT tt_ADsGetObject(const WCHAR *path, const GUID *iid, void *
     if (colon != std::u16string::npos && colon + 1 < wpath.size() && wpath[colon + 1] == u'\\')
         return E_FAIL;
     HRESULT hr = tt_ADsOpenObject((const WCHAR *)wpath.c_str(), nullptr, nullptr, ADS_SECURE_AUTHENTICATION, iid, obj);
-    if (hr != S_OK && hr != E_ADS_BAD_PATHNAME && hr != E_INVALIDARG)
+    if (hr != S_OK && hr != E_ADS_BAD_PATHNAME && hr != E_INVALIDARG && hr != E_POINTER)
         hr = tt_ADsOpenObject((const WCHAR *)wpath.c_str(), nullptr, nullptr, 0, iid, obj);
     return hr;
 }

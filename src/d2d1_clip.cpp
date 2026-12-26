@@ -144,7 +144,13 @@ HRESULT Arrangement::load(const Filled *const in[2])
     frexpf(near, &exp);   /* near < 2^exp */
     if (all > FAR) { huge = all; exp = std::max(exp + 2, 30); }
     scale = ldexp(1, GRID_BITS - exp);
-    auto grid = [&](float v) { return (int64_t)llrint(std::clamp((double)v * scale, -(double)GRID_MAX, (double)GRID_MAX)); };
+    auto grid = [&](float v) -> int64_t {
+        double x = (double)v * scale;
+        if (isnan(x)) return 0;
+        if (x <= -(double)GRID_MAX) return -GRID_MAX;
+        if (x >= (double)GRID_MAX) return GRID_MAX;
+        return (int64_t)llrint(x);
+    };
     segs.reserve(n);
     for (int k = 0; k < 2 && in[k]; k++) {
         nonzero[k] = in[k]->nonzero;

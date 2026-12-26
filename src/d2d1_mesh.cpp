@@ -180,7 +180,12 @@ int rasterize_triangles(const MeshTriangles &mesh, const Mat &m, const IRect &cl
     Pt v[3];
     D2D1_RECT_F box;
     /* the first pixel whose centre is not left of (above) c, within the clip */
-    auto pixel = [](double c, int lo, int hi) { return (int)std::clamp(ceil(c - 0.5), (double)lo, (double)hi); };
+    auto pixel = [](double c, int lo, int hi) {
+        double v = ceil(c - 0.5);
+        if (!(v > (double)lo)) return lo;
+        if (v >= (double)hi) return hi;
+        return (int)v;
+    };
     if (clip.l >= clip.r || clip.t >= clip.b || !mesh_bounds(mesh, m, box)) return 0;
     out.x0 = pixel(box.left, clip.l, clip.r); out.w = pixel(box.right, clip.l, clip.r) - out.x0;
     out.y0 = pixel(box.top, clip.t, clip.b); out.h = pixel(box.bottom, clip.t, clip.b) - out.y0;

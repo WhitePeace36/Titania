@@ -13,6 +13,7 @@
  * Design: docs/arch/graphics.md, "Direct2D".
  */
 #include "d2d1_effect.h"
+#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include <new>
 
@@ -502,8 +503,9 @@ struct ImageSource final : Com<ImageSource, ID2D1ImageSourceFromWic> {
     Bitmap *cache = nullptr;  /* the decoded image (or the DXGI surface: never dropped); under the factory lock */
     bool offered = false;
     const bool wic;           /* an ID2D1ImageSourceFromWic */
+    /* Adopts an already-retained guest src ref so operator new never runs guest AddRef(). */
     ImageSource(Device *d, IWICBitmapSource_ *s, D2D1_PIXEL_FORMAT f) : dev(d), src(s), pf(f), wic(s != nullptr)
-    { dev->AddRef(); if (src) { tt::AppCall ac; src->AddRef(); } }
+    { dev->AddRef(); }
     void publish() { live_reg_obj(static_cast<ID2D1ImageSourceFromWic *>(this), this, this, ObjKind::ImageSource); }
     void unpublish() { live_unreg(static_cast<ID2D1ImageSourceFromWic *>(this)); }
     ~ImageSource()
@@ -599,7 +601,9 @@ struct ImageSource final : Com<ImageSource, ID2D1ImageSourceFromWic> {
         if (!s || !tt_mem_writable(s, sizeof *s)) return;
         IWICBitmapSource_ *cur = src;
         if (cur) { tt::AppCall ac; cur->AddRef(); }
-        *s = cur;
+        if (!tt_poke(s, cur) && cur && tt_probe_com_iface(cur, 3, true)) {
+            tt::AppCall ac; cur->Release();
+        }
     }
 };
 }
@@ -634,8 +638,18 @@ HRESULT image_source_create(Device *d, IWICBitmapSource_ *src, UINT32 options, U
         return E_INVALIDARG;
     /* straight pixels become premultiplied while they are read */
     D2D1_PIXEL_FORMAT pf = { DXGI_FORMAT_UNKNOWN_, alpha == D2D1_ALPHA_MODE_STRAIGHT ? (UINT32)D2D1_ALPHA_MODE_PREMULTIPLIED : alpha };
+    tt::UnwindUndo src_undo(nullptr, [](void *p) {
+        if (p && tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; ((IWICBitmapSource_ *)p)->Release(); }
+    });
+    { tt::AppCall ac; src->AddRef(); }
+    src_undo.held(src);
     auto *s = new (std::nothrow) ImageSource(d, src, pf);
-    if (!s) return E_OUTOFMEMORY;
+    if (!s) {
+        src_undo.end();
+        if (tt_probe_com_iface(src, 3, true)) { tt::AppCall ac; src->Release(); }
+        return E_OUTOFMEMORY;
+    }
+    src_undo.end();
     if (!(options & CACHE_ON_DEMAND)) {
         tt::UnwindUndo s_undo(s, [](void *p) { ((ImageSource *)p)->Release(); });
         HRESULT hr = s->ensure();
@@ -644,7 +658,10 @@ HRESULT image_source_create(Device *d, IWICBitmapSource_ *src, UINT32 options, U
         s_undo.end();
     }
     s->publish();
-    *out = static_cast<ID2D1ImageSourceFromWic *>(s);
+    if (!tt_poke(out, static_cast<tt::IUnknown *>(static_cast<ID2D1ImageSourceFromWic *>(s)))) {
+        s->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 

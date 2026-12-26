@@ -13,6 +13,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include "util/unwind_undo.h"
@@ -236,7 +237,12 @@ public:
         const Field *f = find(n);
         if (!f) return DISP_E_UNKNOWNNAME;
         uint8_t *p = (uint8_t *)data + f->off;
-        const VARIANT *src = v->vt == (VT_VARIANT | VT_BYREF) && v->pvarVal ? v->pvarVal : v;
+        VARIANT byref_snap;
+        const VARIANT *src = v;
+        if (v->vt == (VT_VARIANT | VT_BYREF) && v->pvarVal) {
+            if (!tt_peek_copy(&byref_snap, v->pvarVal, sizeof(byref_snap))) return E_INVALIDARG;
+            src = &byref_snap;
+        }
         HRESULT hr;
         if (f->vt == VT_VARIANT) {
             if (!copy) { tt_VariantClear((VARIANT *)p); *(VARIANT *)p = *src; return S_OK; }

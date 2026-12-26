@@ -21,6 +21,7 @@
 #include "winrt.h"
 #include "joystick.h"
 #include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/locked_copy.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -205,6 +206,16 @@ public:
             return S_OK;
         }
         if (!tt_probe_com_slots(h, { 1, 2, 3 }, false)) return E_INVALIDARG;
+        tt::UnwindUndo undo_self((void *)nullptr, [](void *p) {
+            if (p) ((AsyncOp *)p)->Release();
+        });
+        AddRef();
+        undo_self.held(this);
+        struct SelfEnd {
+            AsyncOp *self;
+            tt::UnwindUndo &u;
+            ~SelfEnd() { u.back(); u.end(); self->Release(); }
+        } self_end{ this, undo_self };
         tt::UnwindUndo undo_store((void *)nullptr, release_handler_safe);
         { tt::AppCall ac; h->AddRef(); }
         undo_store.held(h);
@@ -220,11 +231,6 @@ public:
             release_handler_safe(h);
             return hr;
         }
-        tt::UnwindUndo undo_self((void *)nullptr, [](void *p) {
-            if (p) ((AsyncOp *)p)->Release();
-        });
-        AddRef();
-        undo_self.held(this);
         tt::UnwindUndo undo_call((void *)nullptr, release_handler_safe);
         { tt::AppCall ac; h->AddRef(); }
         undo_call.held(h);
@@ -232,28 +238,44 @@ public:
         undo_call.back();
         undo_call.end();
         release_handler_safe(h);
-        undo_self.back();
-        undo_self.end();
-        Release();
         return S_OK;
     }
     HRESULT WINAPI get_Completed(IAsyncOpHandler **h) override
     {
         if (!h || !tt_mem_writable(h, sizeof(*h))) return E_POINTER;
+        tt::UnwindUndo undo_self((void *)nullptr, [](void *p) {
+            if (p) ((AsyncOp *)p)->Release();
+        });
+        bool pinned = false;
         IAsyncOpHandler *cur = nullptr;
         {
             tt::ScopedLock l(lock_);
             if (closed()) return E_ILLEGAL_METHOD_CALL;
             cur = handler_;
+            if (cur) {
+                AddRef();
+                undo_self.held(this);
+                pinned = true;
+            }
         }
+        struct SelfEnd {
+            AsyncOp *self;
+            tt::UnwindUndo &u;
+            bool pinned;
+            ~SelfEnd() { if (pinned) { u.back(); u.end(); self->Release(); } }
+        } self_end{ this, undo_self, pinned };
         if (cur && tt_probe_com_slots(cur, { 1, 2 }, false)) {
             tt::UnwindUndo undo_h((void *)nullptr, release_handler_safe);
             { tt::AppCall ac; cur->AddRef(); }
             undo_h.held(cur);
-            *h = cur;
+            if (!tt_poke(h, cur)) {
+                undo_h.end();
+                release_handler_safe(cur);
+                return E_POINTER;
+            }
             undo_h.end();
         } else {
-            *h = nullptr;
+            if (!tt_poke(h, (IAsyncOpHandler *)nullptr)) return E_POINTER;
         }
         return S_OK;
     }

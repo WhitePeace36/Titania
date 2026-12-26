@@ -115,6 +115,26 @@ namespace {
 constexpr DWORD fcc(char a, char b, char c, char d) { return (DWORD)(BYTE)a | (DWORD)(BYTE)b << 8 | (DWORD)(BYTE)c << 16 | (DWORD)(BYTE)d << 24; }
 enum : DWORD { LOCK_READ = 1, LOCK_WRITE = 2, LOCK_READWRITE = 3 };   /* MF2DBuffer_LockFlags */
 
+template <class T>
+struct SelfPin {
+    T *self;
+    tt::UnwindUndo undo;
+    static void rel(void *p) { if (p) static_cast<T *>(p)->Release(); }
+    __attribute__((always_inline)) explicit SelfPin(T *p) : self(p), undo(nullptr, rel)
+    {
+        self->AddRef();
+        undo.held(self);
+    }
+    __attribute__((always_inline)) ~SelfPin()
+    {
+        undo.back();
+        undo.end();
+        self->Release();
+    }
+    SelfPin(const SelfPin &) = delete;
+    SelfPin &operator=(const SelfPin &) = delete;
+};
+
 /* ================================================================== 2D buffers in system memory */
 
 class Buffer2D;
@@ -345,6 +365,7 @@ HRESULT WINAPI TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
     if (!dst) return E_POINTER;
     if (dst == this) return S_OK;
     if (!tt_probe_com_slots(dst, { 4, 7, 10 })) return E_INVALIDARG;
+    SelfPin<Buffer2D> pin(b);
     DWORD dlen = 0;
     HRESULT ghr;
     { tt::AppCall app; ghr = dst->GetContiguousLength(&dlen); }
@@ -417,7 +438,7 @@ HRESULT tt_mf_create_2d_buffer(DWORD width, DWORD height, DWORD code, bool botto
     b->max_ = (DWORD)max; b->plane_size_ = (DWORD)plane;
     b->width_ = stride; b->height_ = height; b->pitch_ = (UINT)pitch;
     b->bottom_up_ = bottom_up; b->planar420_ = planar;
-    *out = b;
+    if (!tt_poke(out, static_cast<IMFMediaBuffer_ *>(b))) { b->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -436,7 +457,10 @@ static HRESULT create_aligned_mem_buf(DWORD len, DWORD align, IMFMediaBuffer_ **
     typedef HRESULT (WINAPI *aligned_t)(DWORD, DWORD, IMFMediaBuffer_ **);
     static aligned_t create = (aligned_t)tt_builtin_lookup("mfplat", "MFCreateAlignedMemoryBuffer");
     HRESULT hr = create ? create(len, align - 1, &b) : tt_mf_create_memory_buffer(len, &b);
-    *out = b;
+    if (hr >= 0 && !tt_poke(out, b)) {
+        if (b) b->Release();
+        return E_POINTER;
+    }
     return hr;
 }
 
@@ -762,6 +786,7 @@ public:
     {
         if (!tt_probe_com_slots(type, { 7, 8, 10, 33 })) return E_INVALIDARG;
         if (attrs && !tt_probe_com_slots(attrs, { 7 })) return E_INVALIDARG;
+        SelfPin<Allocator> pin(this);
         GUID major, sub;
         ULONGLONG size = 0;
         HRESULT hr;
@@ -898,6 +923,7 @@ public:
     }
     HRESULT WINAPI SetDirectXManager(tt::IUnknown *manager) override
     {
+        SelfPin<Allocator> pin(this);
         IMFDXGIDeviceManager_ *m = nullptr;
         IDirect3DDeviceManager9_buf *m9 = nullptr;
         if (manager) {
@@ -1076,6 +1102,7 @@ ULONG WINAPI AllocCallback::Release() { return a->Release(); }
 HRESULT WINAPI AllocCallback::SetCallback(IMFVideoSampleAllocatorNotify_ *notify)
 {
     if (notify && !tt_mf_ifaces::probe_vtable(notify, 4)) return E_INVALIDARG;
+    SelfPin<Allocator> pin(a);
     tt::ComBox<IMFVideoSampleAllocatorNotify_> nr = tt::ComBox<IMFVideoSampleAllocatorNotify_>::retain(notify);
     if (notify && !nr) return E_OUTOFMEMORY;
     tt::ComBox<IMFVideoSampleAllocatorNotify_> old;
@@ -1110,14 +1137,17 @@ ULONG WINAPI Tracking::Release() { return a->Release(); }
 HRESULT WINAPI Tracking::Invoke(IMFAsyncResult_ *r)
 {
     if (!r || !tt_probe_com_slots(r, { 6 })) return E_INVALIDARG;
+    SelfPin<Allocator> pin(a);
     tt::IUnknown *obj = nullptr;
     HRESULT ohr;
     { tt::AppCall app; ohr = r->GetObject(&obj); }
     if (ohr < 0 || !obj) return E_UNEXPECTED_;
     if (!tt_probe_com_iface(obj, 3, true)) return E_UNEXPECTED_;
+    tt::UnwindUndo obj_undo(obj, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     IMFSample_ *s = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = obj->QueryInterface(IID_IMFSample, (void **)&s); }
+    obj_undo.end();
     tt::com_release_safe(obj);
     if (hr < 0 || !s) return E_UNEXPECTED_;
     tt::ComBox<IMFVideoSampleAllocatorNotify_> nr;
@@ -1261,6 +1291,38 @@ public:
             copy_planes(dst, dpitch, src, width_);
         }
     }
+    bool copy_to_linear_safe(BYTE *dst, const BYTE *src, UINT spitch) const
+    {
+        if (bottom_up_) {
+            for (UINT i = 0; i < height_; i++)
+                if (!tt_poke_copy(dst + (size_t)i * width_, src + (size_t)(height_ - 1 - i) * spitch, width_)) return false;
+            return true;
+        }
+        UINT rows = planar420_ ? height_ : (width_ ? plane_size_ / width_ : 0);
+        for (UINT i = 0; i < rows; i++)
+            if (!tt_poke_copy(dst + (size_t)i * width_, src + (size_t)i * spitch, width_)) return false;
+        if (!planar420_) return true;
+        dst += (size_t)width_ * height_; src += (size_t)spitch * height_;
+        for (UINT i = 0; i < height_; i++)
+            if (!tt_poke_copy(dst + (size_t)i * (width_ / 2), src + (size_t)i * (spitch / 2), width_ / 2)) return false;
+        return true;
+    }
+    bool copy_from_linear_safe(BYTE *dst, UINT dpitch, const BYTE *src) const
+    {
+        if (bottom_up_) {
+            for (UINT i = 0; i < height_; i++)
+                if (!tt_poke_copy(dst + (size_t)(height_ - 1 - i) * dpitch, src + (size_t)i * width_, width_)) return false;
+            return true;
+        }
+        UINT rows = planar420_ ? height_ : (width_ ? plane_size_ / width_ : 0);
+        for (UINT i = 0; i < rows; i++)
+            if (!tt_poke_copy(dst + (size_t)i * dpitch, src + (size_t)i * width_, width_)) return false;
+        if (!planar420_) return true;
+        dst += (size_t)dpitch * height_; src += (size_t)width_ * height_;
+        for (UINT i = 0; i < height_; i++)
+            if (!tt_poke_copy(dst + (size_t)i * (dpitch / 2), src + (size_t)i * (width_ / 2), width_ / 2)) return false;
+        return true;
+    }
     static void unlock_rect(void *s)
     {
         if (s && tt_probe_com_slots(s, { 14 })) { tt::AppCall app; ((IDirect3DSurface9_ *)s)->UnlockRect(); }
@@ -1325,15 +1387,22 @@ public:
                 map_owner_ = 0;
                 pthread_cond_broadcast(&map_cv_);
                 map_undo.end();
-                ref_undo.end();
             }
-            Release();
-            if (hr < 0) return hr;
+            if (hr < 0) {
+                ref_undo.back();
+                ref_undo.end();
+                Release();
+                return hr;
+            }
         }
-        *scan0 = (BYTE *)out_rect.pBits;
-        *pitch = (LONG)out_rect.Pitch;
-        if (start) *start = (BYTE *)out_rect.pBits;
-        if (len) *len = buffer_bytes(out_rect.Pitch);
+        DWORD out_len = len ? buffer_bytes(out_rect.Pitch) : 0;
+        if (!tt_poke(scan0, (BYTE *)out_rect.pBits) || !tt_poke(pitch, (LONG)out_rect.Pitch) ||
+            (start && !tt_poke(start, (BYTE *)out_rect.pBits)) || (len && !tt_poke(len, out_len))) {
+            unlock2d();
+            if (need_lock) { ref_undo.back(); ref_undo.end(); Release(); }
+            return E_POINTER;
+        }
+        if (need_lock) { ref_undo.back(); ref_undo.end(); Release(); }
         return S_OK;
     }
     HRESULT unlock2d()
@@ -1447,14 +1516,20 @@ public:
                 map_owner_ = 0;
                 pthread_cond_broadcast(&map_cv_);
                 map_undo.end();
-                ref_undo.end();
             }
-            Release();
-            if (hr < 0) return hr;
+            if (hr < 0) {
+                ref_undo.back();
+                ref_undo.end();
+                Release();
+                return hr;
+            }
         }
-        *data = out_ptr;
-        if (max) *max = plane_size_;
-        if (cur) *cur = plane_size_;
+        if (!tt_poke(data, out_ptr) || (max && !tt_poke(max, plane_size_)) || (cur && !tt_poke(cur, plane_size_))) {
+            Unlock();
+            if (need_lock) { ref_undo.back(); ref_undo.end(); Release(); }
+            return E_POINTER;
+        }
+        if (need_lock) { ref_undo.back(); ref_undo.end(); Release(); }
         return S_OK;
     }
     HRESULT WINAPI Unlock() override
@@ -1544,13 +1619,14 @@ HRESULT WINAPI D3D9TwoD::ContiguousCopyTo(BYTE *dst, DWORD len)
     if (!dst) return E_POINTER;
     if (len < b->plane_size_) return E_INVALIDARG;
     if (b->plane_size_ && !tt_mem_writable(dst, b->plane_size_)) return E_POINTER;
+    SelfPin<D3D9SurfaceBuffer> pin(b);
     BYTE *p = nullptr, *start = nullptr; LONG pitch = 0;
     tt::UnwindUndo unlock_undo(nullptr, [](void *o) { if (o) static_cast<D3D9SurfaceBuffer *>(o)->unlock2d(); });
     HRESULT hr = b->lock2d(LOCK_READ, &p, &pitch, &start, nullptr);
     if (hr < 0) return hr;
     unlock_undo.held(b);
-    if (b->bits_accessible(start, (INT)pitch, false)) b->copy_to_linear(dst, start, (UINT)pitch);
-    else hr = E_FAIL;
+    if (!b->bits_accessible(start, (INT)pitch, false)) hr = E_FAIL;
+    else if (!b->copy_to_linear_safe(dst, start, (UINT)pitch)) hr = E_POINTER;
     unlock_undo.end();
     b->unlock2d();
     return hr;
@@ -1560,13 +1636,14 @@ HRESULT WINAPI D3D9TwoD::ContiguousCopyFrom(const BYTE *src, DWORD len)
     if (!src) return E_POINTER;
     if (len < b->plane_size_) return E_INVALIDARG;
     if (b->plane_size_ && !tt_mem_readable(src, b->plane_size_)) return E_POINTER;
+    SelfPin<D3D9SurfaceBuffer> pin(b);
     BYTE *p = nullptr, *start = nullptr; LONG pitch = 0;
     tt::UnwindUndo unlock_undo(nullptr, [](void *o) { if (o) static_cast<D3D9SurfaceBuffer *>(o)->unlock2d(); });
     HRESULT hr = b->lock2d(LOCK_WRITE, &p, &pitch, &start, nullptr);
     if (hr < 0) return hr;
     unlock_undo.held(b);
-    if (b->bits_accessible(start, (INT)pitch, true)) b->copy_from_linear(start, (UINT)pitch, src);
-    else hr = E_FAIL;
+    if (!b->bits_accessible(start, (INT)pitch, true)) hr = E_FAIL;
+    else if (!b->copy_from_linear_safe(start, (UINT)pitch, src)) hr = E_POINTER;
     unlock_undo.end();
     b->unlock2d();
     return hr;
@@ -1582,6 +1659,7 @@ HRESULT WINAPI D3D9TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
     if (!dst) return E_POINTER;
     if (dst == this) return S_OK;
     if (!tt_probe_com_slots(dst, { 4, 7, 10 })) return E_INVALIDARG;
+    SelfPin<D3D9SurfaceBuffer> pin(b);
     DWORD dlen = 0;
     HRESULT ghr;
     { tt::AppCall app; ghr = dst->GetContiguousLength(&dlen); }
@@ -1697,7 +1775,7 @@ static WINAPI HRESULT tt_MFCreateDXSurfaceBuffer(const GUID *riid, tt::IUnknown 
     b->bottom_up_ = bottom_up && !yuv;
     b->planar420_ = desc.Format == fcc('Y','V','1','2') || desc.Format == fcc('I','4','2','0') || desc.Format == fcc('I','Y','U','V') ||
                     desc.Format == fcc('I','M','C','2') || desc.Format == fcc('I','M','C','4') || desc.Format == fcc('N','V','1','1');
-    *out = b;
+    if (!tt_poke(out, static_cast<IMFMediaBuffer_ *>(b))) { b->Release(); return E_POINTER; }
     return S_OK;
 }
 

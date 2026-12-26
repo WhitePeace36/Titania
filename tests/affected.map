@@ -15055,3 +15055,14 @@ src/menu.cpp                         ^test_h15p_a_1440\b
 src/p3_com_sat.cpp                   ^test_h15p_a_1440\b
 src/listview.cpp                     ^test_h15p_a_1440\b
 tests/test_h15p_a_1440.c             ^test_h15p_a_1440\b
+src/upnp.cpp                         ^test_sib_h15_p5a_1440\b
+src/activeds.cpp                     ^test_sib_h15_p5a_1440\b
+src/ole32_propset.cpp                ^test_sib_h15_p5a_1440\b
+src/oleaut32_record.cpp              ^test_sib_h15_p5a_1440\b
+src/combase_winrt_co_ext.cpp         ^test_sib_h15_p5a_1440\b
+src/wgi_ff.cpp                       ^test_sib_h15_p5a_1440\b
+src/mfbuffer.cpp                     ^test_sib_h15_p5a_1440\b
+src/d2d1_clip.cpp                    ^test_sib_h15_p5a_1440\b
+src/d2d1_mesh.cpp                    ^test_sib_h15_p5a_1440\b
+src/d2d1_ink.cpp                     ^test_sib_h15_p5a_1440\b
+tests/test_sib_h15_p5a_1440.c        ^test_sib_h15_p5a_1440\b
