@@ -885,16 +885,20 @@ void async_unbind(AsyncNdrState *st_obj, DWORD *st)
 {
     Call &c = *st_obj->cp;
     Binding &b = st_obj->b;
-    if (b.gen && b.gen->unbind) {
+    if (b.gen && b.gen->unbind && b.h) {
         GenUnbindCall uc = { b.gen->unbind, b.gen_obj, b.h };
+        b.gen = nullptr;
+        b.h = nullptr;
         DWORD code = 0;
         bool ok;
         { tt::AppCall app; ok = tt_seh_guard(gen_unbind_tramp, &uc, nullptr, nullptr, &code); }
         if (!ok && !*st) *st = code ? code : RPC_S_CALL_FAILED;
     } else if (c.pr.handle_type == FC_BIND_GENERIC && b.h) {
+        void *bh = b.h;
+        b.h = nullptr;
         const GENERIC_BINDING_INFO_ *g = (const GENERIC_BINDING_INFO_ *)c.desc.implicit_handle;
         if (g && g->unbind) {
-            GenUnbindCall uc = { g->unbind, g->pObj, b.h };
+            GenUnbindCall uc = { g->unbind, g->pObj, bh };
             DWORD code = 0;
             bool ok;
             { tt::AppCall app; ok = tt_seh_guard(gen_unbind_tramp, &uc, nullptr, nullptr, &code); }
@@ -911,9 +915,12 @@ void async_start_unwind(void *p)
         as->unwind_buf = nullptr;
     }
     if (as->cp) {
-        clear_outs(*as->cp);
-        DWORD st = RPC_S_CALL_FAILED;
-        async_unbind(as, &st);
+        if (as->cp->frame) {
+            clear_outs(*as->cp);
+            as->cp->frame = nullptr;
+            DWORD st = RPC_S_CALL_FAILED;
+            async_unbind(as, &st);
+        }
         delete as->cp;
         as->cp = nullptr;
     }
@@ -943,20 +950,20 @@ DWORD tt_ndr_async_client_start(const MIDL_STUB_DESC_ *desc, const uint8_t *type
     if (!tt_mem_readable(frame, fbytes)) { as_undo.end(); delete as->cp; delete as; return RPC_S_INVALID_ARG; }
     as->frame_copy.resize(fbytes);
     memcpy(as->frame_copy.data(), frame, fbytes);
-    c.frame = as->frame_copy.data();
     MIDL_STUB_MESSAGE_ &m = c.m;
     m.RpcMsg = &c.msg;
     m.StubDesc = &c.desc;
     m.pfnAllocate = desc->pfnAllocate;
     m.pfnFree = desc->pfnFree;
     m.IsClient = 1;
-    m.StackTop = c.frame;
+    m.StackTop = as->frame_copy.data();
     m.CorrDespIncrement = corr_increment(pr);
     m.uFlags2 = varargs ? 0x8000 : 0;
     m.dwDestContext = 2;
     c.msg.ProcNum = pr.procnum;
     c.msg.DataRepresentation = 0x10;
     c.msg.RpcInterfaceInformation = (void *)desc->RpcInterfaceInformation;
+    c.frame = as->frame_copy.data();
     DWORD st = client_binding(c, as->b);
     c.binding = as->b.h;
     m.SavedHandle = as->b.h;
@@ -1009,9 +1016,10 @@ DWORD tt_ndr_async_client_start(const MIDL_STUB_DESC_ *desc, const uint8_t *type
     as->unwind_buf = nullptr;
     if (buf) tt_heap_free(buf);
     if (st) {
-        as_undo.end();
         clear_outs(c);
+        c.frame = nullptr;
         async_unbind(as, &st);
+        as_undo.end();
         delete as->cp;
         delete as;
         return st;

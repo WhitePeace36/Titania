@@ -821,6 +821,7 @@ static void test_inetcomm(void)
  * ========================================================================= */
 static volatile LONG g_ndr_binds = 0;
 static volatile LONG g_ndr_unbinds = 0;
+static volatile LONG g_ndr_bind_mode = 0; /* 0: ok, 1: return NULL, 2: raise SEH */
 
 static void * __RPC_USER my_midl_alloc(size_t n) { return malloc(n); }
 static void __RPC_USER my_midl_free(void *p) { free(p); }
@@ -829,6 +830,8 @@ static handle_t WINAPI h15p24_bind(void *h)
 {
     (void)h;
     InterlockedIncrement(&g_ndr_binds);
+    if (g_ndr_bind_mode == 1) return NULL;
+    if (g_ndr_bind_mode == 2) RaiseException(0xE0001525u, 0, 0, NULL);
     return (handle_t)(uintptr_t)0x12340001u;
 }
 static void WINAPI h15p24_unbind(void *obj, unsigned char *h)
@@ -897,6 +900,7 @@ static void test_ndr_async_unwind(void)
 
     g_ndr_binds = 0;
     g_ndr_unbinds = 0;
+    g_ndr_bind_mode = 0;
 
     SehSlot slot;
     memset(&slot, 0, sizeof slot);
@@ -914,13 +918,96 @@ static void test_ndr_async_unwind(void)
 #endif
         slot.active = 0;
     }
-    TlsSetValue(g_seh_tls, NULL);
-    if (ast.u.hEvent) CloseHandle(ast.u.hEvent);
 
     CHECK(slot.caught == 1, "H15P-24 AV during async marshal caught");
     CHECK(g_ndr_binds == 1 && g_ndr_unbinds == 1,
           "H15P-24 tt_ndr_async_client_start leaked binding on SEH unwind (binds=%ld unbinds=%ld)",
           (long)g_ndr_binds, (long)g_ndr_unbinds);
+
+    /* Review finding 1: truncated page-boundary pFormat faulting inside parse() after nparams */
+    {
+        BYTE *pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(pages != NULL, "H15P-24 alloc 2 pages");
+        if (pages) {
+            DWORD oldp = 0;
+            VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &oldp);
+            /* Place header + nparams=2 + full [out] param 0 + partial param 1 across page boundary so parse() faults after recording an [out] param */
+            unsigned char out_fmt[sizeof(kNdrProcFmt) + 2];
+            memcpy(out_fmt, kNdrProcFmt, sizeof kNdrProcFmt);
+            out_fmt[17] = 0x02; /* nparams = 2 */
+            out_fmt[18] = 0x10; out_fmt[19] = 0x00; /* param 0: P_OUT (0x0010), no P_IN */
+            out_fmt[sizeof(kNdrProcFmt)] = 0x10;
+            out_fmt[sizeof(kNdrProcFmt) + 1] = 0x00;
+            BYTE *trunc_fmt = pages + 4096 - sizeof(out_fmt);
+            memcpy(trunc_fmt, out_fmt, sizeof out_fmt);
+
+            slot.caught = 0;
+            slot.filter_code = EXCEPTION_ACCESS_VIOLATION;
+            DWORD dummy_in = 42;
+            if (setjmp(slot.jb) == 0) {
+                slot.active = 1;
+#if defined(_WIN64)
+                NdrAsyncClientCall(&desc, trunc_fmt, &ast, (handle_t)(uintptr_t)0x5555, &dummy_in);
+#else
+                void *frame[3] = { &ast, (void *)(uintptr_t)0x5555, &dummy_in };
+                NdrAsyncClientCall(&desc, trunc_fmt, frame);
+#endif
+                slot.active = 0;
+            }
+            CHECK(slot.caught == 1, "H15P-24 truncated parse() AV must unwind cleanly without host crash");
+            VirtualFree(pages, 0, MEM_RELEASE);
+        }
+    }
+
+    /* Review finding 2a: generic bind returning NULL must NOT call unbind(obj, NULL) */
+    {
+        g_ndr_binds = 0;
+        g_ndr_unbinds = 0;
+        g_ndr_bind_mode = 1;
+        DWORD dummy_in = 42;
+        slot.caught = 0;
+        slot.filter_code = 0;
+        if (setjmp(slot.jb) == 0) {
+            slot.active = 1;
+#if defined(_WIN64)
+            NdrAsyncClientCall(&desc, kNdrProcFmt, &ast, (handle_t)(uintptr_t)0x5555, &dummy_in);
+#else
+            void *frame[3] = { &ast, (void *)(uintptr_t)0x5555, &dummy_in };
+            NdrAsyncClientCall(&desc, kNdrProcFmt, frame);
+#endif
+            slot.active = 0;
+        }
+        CHECK(g_ndr_binds == 1 && g_ndr_unbinds == 0,
+              "H15P-24 bind->NULL must not call unbind (binds=%ld unbinds=%ld)",
+              (long)g_ndr_binds, (long)g_ndr_unbinds);
+    }
+
+    /* Review finding 2b: generic bind unwinding via SEH+longjmp must NOT call unbind(obj, NULL) */
+    {
+        g_ndr_binds = 0;
+        g_ndr_unbinds = 0;
+        g_ndr_bind_mode = 2;
+        DWORD dummy_in = 42;
+        slot.caught = 0;
+        slot.filter_code = 0xE0001525u;
+        if (setjmp(slot.jb) == 0) {
+            slot.active = 1;
+#if defined(_WIN64)
+            NdrAsyncClientCall(&desc, kNdrProcFmt, &ast, (handle_t)(uintptr_t)0x5555, &dummy_in);
+#else
+            void *frame[3] = { &ast, (void *)(uintptr_t)0x5555, &dummy_in };
+            NdrAsyncClientCall(&desc, kNdrProcFmt, frame);
+#endif
+            slot.active = 0;
+        }
+        g_ndr_bind_mode = 0;
+        CHECK(slot.caught == 1 && g_ndr_binds == 1 && g_ndr_unbinds == 0,
+              "H15P-24 bind SEH unwind must not call unbind (caught=%ld binds=%ld unbinds=%ld)",
+              (long)slot.caught, (long)g_ndr_binds, (long)g_ndr_unbinds);
+    }
+
+    TlsSetValue(g_seh_tls, NULL);
+    if (ast.u.hEvent) CloseHandle(ast.u.hEvent);
 }
 
 /* =========================================================================
