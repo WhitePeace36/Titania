@@ -1504,14 +1504,20 @@ HRESULT tt_mshtml_ev_put_on(const std::shared_ptr<EventTargetStore> &st, const s
     } else if (v.vt != VT_DISPATCH) {
         return ie9 ? S_OK : E_INVALIDARG;
     }
+    auto *st_pin = new (std::nothrow) std::shared_ptr<EventTargetStore>(st);
+    if (!st_pin) return E_OUTOFMEMORY;
+    tt::UnwindUndo st_u(st_pin, [](void *p) { delete static_cast<std::shared_ptr<EventTargetStore> *>(p); });
+    EventTargetStore *stp = st_pin->get();
     auto box = VariantBox::copy_from(v);
-    if (!box) return E_OUTOFMEMORY;
+    if (!box) { st_u.end(); delete st_pin; return E_OUTOFMEMORY; }
     std::shared_ptr<VariantBox> old;
-    pthread_mutex_lock(&st->mu_);
-    auto &slot = st->on_handlers_[key];
+    pthread_mutex_lock(&stp->mu_);
+    auto &slot = stp->on_handlers_[key];
     old = std::move(slot);
     slot = std::move(box);
-    pthread_mutex_unlock(&st->mu_);
+    pthread_mutex_unlock(&stp->mu_);
+    st_u.end();
+    delete st_pin;
     return S_OK;
 }
 
@@ -1543,15 +1549,21 @@ HRESULT tt_mshtml_ev_attach(const std::shared_ptr<EventTargetStore> &st, BSTR ev
     if (!read_bstr_ev(ev_name, nm)) return E_INVALIDARG;
     if (!disp || !tt_probe_com_iface(disp, 7)) return E_INVALIDARG;
     std::u16string key = normalize_ev_name(nm, true);
+    auto *st_pin = new (std::nothrow) std::shared_ptr<EventTargetStore>(st);
+    if (!st_pin) return E_OUTOFMEMORY;
+    tt::UnwindUndo st_u(st_pin, [](void *p) { delete static_cast<std::shared_ptr<EventTargetStore> *>(p); });
+    EventTargetStore *stp = st_pin->get();
     auto box = tt::ComBox<IDispatch>::retain(disp);
-    if (!box) return E_OUTOFMEMORY;
+    if (!box) { st_u.end(); delete st_pin; return E_OUTOFMEMORY; }
     auto rem = EvRemovedPtr::create();
-    if (!rem) return E_OUTOFMEMORY;
+    if (!rem) { st_u.end(); delete st_pin; return E_OUTOFMEMORY; }
     VARIANT_BOOL vt = VARIANT_TRUE;
-    if (pfResult && !tt_poke_copy(pfResult, &vt, sizeof(vt))) return E_POINTER;
-    pthread_mutex_lock(&st->mu_);
-    st->attached_.push_back(AttachedHandler{ key, std::move(box), std::move(rem) });
-    pthread_mutex_unlock(&st->mu_);
+    if (pfResult && !tt_poke_copy(pfResult, &vt, sizeof(vt))) { st_u.end(); delete st_pin; return E_POINTER; }
+    pthread_mutex_lock(&stp->mu_);
+    stp->attached_.push_back(AttachedHandler{ key, std::move(box), std::move(rem) });
+    pthread_mutex_unlock(&stp->mu_);
+    st_u.end();
+    delete st_pin;
     return S_OK;
 }
 
@@ -1587,17 +1599,23 @@ HRESULT tt_mshtml_ev_add_listener(const std::shared_ptr<EventTargetStore> &st, B
     if (!tt_probe_com_iface(listener, 7)) return E_INVALIDARG;
     std::u16string key = normalize_ev_name(nm, false);
     bool cap = (useCapture != VARIANT_FALSE);
+    auto *st_pin = new (std::nothrow) std::shared_ptr<EventTargetStore>(st);
+    if (!st_pin) return E_OUTOFMEMORY;
+    tt::UnwindUndo st_u(st_pin, [](void *p) { delete static_cast<std::shared_ptr<EventTargetStore> *>(p); });
+    EventTargetStore *stp = st_pin->get();
     auto box = tt::ComBox<IDispatch>::retain(listener);
-    if (!box) return E_OUTOFMEMORY;
+    if (!box) { st_u.end(); delete st_pin; return E_OUTOFMEMORY; }
     auto rem = EvRemovedPtr::create();
-    if (!rem) return E_OUTOFMEMORY;
-    pthread_mutex_lock(&st->mu_);
+    if (!rem) { st_u.end(); delete st_pin; return E_OUTOFMEMORY; }
+    pthread_mutex_lock(&stp->mu_);
     bool dup = false;
-    for (const auto &e : st->listeners_) {
+    for (const auto &e : stp->listeners_) {
         if (e.type == key && e.disp.get() == listener && e.capture == cap) { dup = true; break; }
     }
-    if (!dup) st->listeners_.push_back(DomListenerEntry{ key, std::move(box), cap, std::move(rem) });
-    pthread_mutex_unlock(&st->mu_);
+    if (!dup) stp->listeners_.push_back(DomListenerEntry{ key, std::move(box), cap, std::move(rem) });
+    pthread_mutex_unlock(&stp->mu_);
+    st_u.end();
+    delete st_pin;
     return S_OK;
 }
 
@@ -1629,24 +1647,35 @@ HRESULT tt_mshtml_ev_cp_advise(const std::shared_ptr<EventTargetStore> &st, cons
 {
     if (cookie && !tt_mem_writable(cookie, sizeof(DWORD))) return E_POINTER;
     if (!st || !sink || !tt_probe_com_iface(sink)) return E_POINTER;
+    auto *st_pin = new (std::nothrow) std::shared_ptr<EventTargetStore>(st);
+    if (!st_pin) return E_OUTOFMEMORY;
+    tt::UnwindUndo st_u(st_pin, [](void *p) { delete static_cast<std::shared_ptr<EventTargetStore> *>(p); });
+    EventTargetStore *stp = st_pin->get();
     void *disp = nullptr;
     GUID g_disp = IID_IDispatch_ev;
     HRESULT qhr;
     { tt::AppCall app; qhr = sink->QueryInterface(g_disp, &disp); }
-    if (qhr < 0 || !disp) return (HRESULT)0x80040202u /* CONNECT_E_CANNOTCONNECT */;
+    if (qhr < 0 || !disp) { st_u.end(); delete st_pin; return (HRESULT)0x80040202u /* CONNECT_E_CANNOTCONNECT */; }
     if (!tt_probe_com_iface(disp, 7)) {
         tt::com_release_safe(static_cast<tt::IUnknown *>(disp));
+        st_u.end();
+        delete st_pin;
         return (HRESULT)0x80040202u;
     }
     auto box = tt::ComBox<IDispatch>::adopt(static_cast<IDispatch *>(disp));
-    pthread_mutex_lock(&st->mu_);
-    DWORD ck = ++st->next_cookie_;
-    st->cp_sinks_.push_back(CpSinkEntry{ ck, diid, takes_event_arg, std::move(box) });
-    pthread_mutex_unlock(&st->mu_);
+    if (!box) { st_u.end(); delete st_pin; return E_OUTOFMEMORY; }
+    pthread_mutex_lock(&stp->mu_);
+    DWORD ck = ++stp->next_cookie_;
+    stp->cp_sinks_.push_back(CpSinkEntry{ ck, diid, takes_event_arg, std::move(box) });
+    pthread_mutex_unlock(&stp->mu_);
     if (cookie && !tt_poke_copy(cookie, &ck, sizeof(ck))) {
-        tt_mshtml_ev_cp_unadvise(st, ck);
+        tt_mshtml_ev_cp_unadvise(*st_pin, ck);
+        st_u.end();
+        delete st_pin;
         return E_POINTER;
     }
+    st_u.end();
+    delete st_pin;
     return S_OK;
 }
 
@@ -2131,28 +2160,32 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
         static void unwind_drop(void *p) {
             auto *u = static_cast<DispatchUndoState *>(p);
             if (!u) return;
-            /* Restore all internal state before any guest COM Release() runs. */
-            tt::ComBox<tt::IUnknown> ob;
+            /* Restore all internal state before any guest COM Release() runs, and pin all
+             * deferred releases in CallRefs so an SEH unwind inside delete u or compiled->Release
+             * cannot leak current_target (ob), ev, html_ev, dom_ev, or host. */
+            tt::CallRefs refs;
+            auto *ob = new (std::nothrow) tt::ComBox<tt::IUnknown>();
+            if (ob) refs.hold(ob, [](void *x) { delete static_cast<tt::ComBox<tt::IUnknown> *>(x); });
+            tt::ComBox<tt::IUnknown> ob_fallback;
             if (u->ev) {
                 int outer = u->ev->outer_depth;
                 pthread_mutex_lock(&u->ev->mu_);
-                ob = std::move(u->ev->current_target);
+                if (ob) *ob = std::move(u->ev->current_target);
+                else ob_fallback = std::move(u->ev->current_target);
                 u->ev->event_phase = 0;
                 u->ev->dispatching = false;
                 pthread_mutex_unlock(&u->ev->mu_);
                 set_ev_dispatch_depth(outer);
             }
+            ob_fallback.reset();
             if (u->pushed && u->host) u->host->host_pop_event();
-            std::shared_ptr<EventData> ev = std::move(u->ev);
-            IMshtmlDocumentHost *host = u->host;
-            HtmlEventObj *html_ev = u->html_ev;
-            DomEventObj *dom_ev = u->dom_ev;
-            IDispatch *compiled = u->compiled;
+            if (auto *ev_hold = new (std::nothrow) std::shared_ptr<EventData>(std::move(u->ev)))
+                refs.hold(ev_hold, [](void *x) { delete static_cast<std::shared_ptr<EventData> *>(x); });
+            if (u->host) refs.hold(u->host, [](void *x) { static_cast<IMshtmlDocumentHost *>(x)->host_release_inner(); });
+            if (u->dom_ev) refs.hold(u->dom_ev, [](void *x) { static_cast<DomEventObj *>(x)->Release(); });
+            if (u->html_ev) refs.hold(u->html_ev, [](void *x) { static_cast<HtmlEventObj *>(x)->Release(); });
+            if (u->compiled) refs.hold(u->compiled, [](void *x) { tt::com_release_safe(static_cast<IDispatch *>(x)); });
             delete u; /* releases cap_list/on_h/att_list/dom_list/cp_list ComBox refs off-lock */
-            if (compiled) tt::com_release_safe(compiled);
-            if (html_ev) html_ev->Release();
-            if (dom_ev) dom_ev->Release();
-            if (host) host->host_release_inner();
         }
         void finish_normal() {
             if (!st) return;

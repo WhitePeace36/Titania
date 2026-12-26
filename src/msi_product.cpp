@@ -13,6 +13,7 @@
 #include "fingerprint.h"
 #include "lnk.h"
 #include "util/close_error.h"
+#include "util/code_ptr.h"
 #include "util/file_save.h"
 #include "util/file_url.h"
 #include "util/guid.h"
@@ -1315,6 +1316,7 @@ static WINAPI int tt_MsiSetInternalUI(int level, void **hwnd)
 }
 static WINAPI void *tt_MsiSetExternalUIW(void *handler, DWORD filter, void *ctx)
 {
+    if (handler && !tt_code_callable(handler)) return nullptr;
     tt::ScopedLock l(ui_lock);
     void *old = ui.handler_ansi ? nullptr : ui.handler;
     ui.handler = handler; ui.filter = filter; ui.context = ctx; ui.handler_ansi = false;
@@ -1322,6 +1324,7 @@ static WINAPI void *tt_MsiSetExternalUIW(void *handler, DWORD filter, void *ctx)
 }
 static WINAPI void *tt_MsiSetExternalUIA(void *handler, DWORD filter, void *ctx)
 {
+    if (handler && !tt_code_callable(handler)) return nullptr;
     tt::ScopedLock l(ui_lock);
     void *old = ui.handler_ansi ? ui.handler : nullptr;
     ui.handler = handler; ui.filter = filter; ui.context = ctx; ui.handler_ansi = true;
@@ -1329,6 +1332,7 @@ static WINAPI void *tt_MsiSetExternalUIA(void *handler, DWORD filter, void *ctx)
 }
 static WINAPI UINT tt_MsiSetExternalUIRecord(void *handler, DWORD filter, void *ctx, void **prev)
 {
+    if (handler && !tt_code_callable(handler)) return ERROR_INVALID_PARAMETER;
     if (prev && !tt_mem_writable(prev, sizeof(*prev))) return ERROR_INVALID_PARAMETER;
     void *old = nullptr;
     {

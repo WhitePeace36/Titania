@@ -802,6 +802,14 @@ struct IDirectSound_dm : DMUnknown {
 /* Thread-safe COM reference holder backed by tt::ComBox: atomic pin under lock,
  * deletes host box before probing + invoking guest Release() under tt::AppCall. */
 template <class T>
+static inline HRESULT dm_qi_local(T *p, const GUID &iid, void **out)
+{
+    GUID g = iid;
+    tt::AppCall app;
+    return p->QueryInterface(&g, out);
+}
+
+template <class T>
 static inline void dm_guest_addref(T *p)
 {
     (void)tt::com_addref_safe(p);
@@ -5059,8 +5067,7 @@ public:
             bool ok = any;
             if (!ok && tt_probe_com_slots(t.track.get(), { 0 })) {
                 DMPersistStream *ps = nullptr;
-                HRESULT qhr = E_NOINTERFACE;
-                { tt::AppCall app; qhr = t.track.get()->QueryInterface(&IID_IPersistStream_, (void **)&ps); }
+                HRESULT qhr = dm_qi_local(t.track.get(), IID_IPersistStream_, (void **)&ps);
                 if (qhr == S_OK && ps) {
                     tt::CallRefs refs;
                     refs.hold(ps, dm_callref_release);
@@ -6057,8 +6064,9 @@ public:
             pp.dwChannelGroups = cgroups;
             pp.dwAudioChannels = 2;
             pp.dwSampleRate = req_rate;
+            GUID synth_clsid = CLSID_DirectMusicSynth_;
             HRESULT phr = E_FAIL;
-            { tt::AppCall app; phr = dm.get()->CreatePort(&CLSID_DirectMusicSynth_, &pp, &def_port, nullptr); }
+            { tt::AppCall app; phr = dm.get()->CreatePort(&synth_clsid, &pp, &def_port, nullptr); }
             if (phr >= 0 && def_port) {
                 port_refs.hold(def_port, dm_callref_release);
                 if (tt_probe_com_slots(def_port, { 15 })) { tt::AppCall app; (void)def_port->Activate(TRUE); }
@@ -6357,19 +6365,17 @@ public:
         if (pAudioPath && !tt_probe_com_slots(pAudioPath, { 0 })) return E_POINTER;
         tt::CallRefs refs;
         IDirectMusicSegment8_ *raw_seg = nullptr;
-        HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall app; qhr = pSource->QueryInterface(&IID_IDirectMusicSegment8_, (void **)&raw_seg); }
+        HRESULT qhr = dm_qi_local(pSource, IID_IDirectMusicSegment8_, (void **)&raw_seg);
         if (qhr < 0 || !raw_seg) {
             raw_seg = nullptr;
-            { tt::AppCall app; qhr = pSource->QueryInterface(&IID_IDirectMusicSegment_, (void **)&raw_seg); }
+            qhr = dm_qi_local(pSource, IID_IDirectMusicSegment_, (void **)&raw_seg);
         }
         if (qhr < 0 || !raw_seg) return E_INVALIDARG;
         refs.hold(raw_seg, dm_callref_release);
 
         IDirectMusicAudioPath_ *raw_ap = nullptr;
         if (pAudioPath) {
-            HRESULT ahr = E_NOINTERFACE;
-            { tt::AppCall app; ahr = pAudioPath->QueryInterface(&IID_IDirectMusicAudioPath_, (void **)&raw_ap); }
+            HRESULT ahr = dm_qi_local(pAudioPath, IID_IDirectMusicAudioPath_, (void **)&raw_ap);
             if (ahr == S_OK && raw_ap) refs.hold(raw_ap, dm_callref_release);
             else raw_ap = nullptr;
         }
@@ -6464,14 +6470,13 @@ public:
         DmSelfPin self_pin(this);
         tt::CallRefs refs;
         IDirectMusicSegment8_ *seg = nullptr;
-        HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall app; qhr = pObj->QueryInterface(&IID_IDirectMusicSegment8_, (void **)&seg); }
+        HRESULT qhr = dm_qi_local(pObj, IID_IDirectMusicSegment8_, (void **)&seg);
         if (qhr == S_OK && seg) {
             refs.hold(seg, dm_callref_release);
             return Stop(seg, nullptr, 0, 0);
         }
         IDirectMusicSegmentState8_ *st = nullptr;
-        { tt::AppCall app; qhr = pObj->QueryInterface(&IID_IDirectMusicSegmentState8_, (void **)&st); }
+        qhr = dm_qi_local(pObj, IID_IDirectMusicSegmentState8_, (void **)&st);
         if (qhr == S_OK && st) {
             refs.hold(st, dm_callref_release);
             return Stop(nullptr, st, 0, 0);
@@ -6790,8 +6795,9 @@ public:
             if (!dm || !tt_probe_com_slots(dm.get(), { 5 })) return DMUS_E_NOT_INIT_;
             DMUS_PORTPARAMS8_ pp = {}; pp.dwSize = sizeof(pp);
             IDirectMusicPort_ *defp = nullptr;
+            GUID synth_clsid = CLSID_DirectMusicSynth_;
             HRESULT hr = E_FAIL;
-            { tt::AppCall app; hr = dm.get()->CreatePort(&CLSID_DirectMusicSynth_, &pp, &defp, nullptr); }
+            { tt::AppCall app; hr = dm.get()->CreatePort(&synth_clsid, &pp, &defp, nullptr); }
             if (hr < 0 || !defp) return hr;
             tt::CallRefs refs;
             refs.hold(defp, dm_callref_release);
@@ -7116,11 +7122,10 @@ public:
         if (ds_unk && tt_probe_com_slots(ds_unk.get(), { 0 })) {
             tt::CallRefs ds_refs;
             IDirectSound_dm *ds = nullptr;
-            HRESULT qhr = E_NOINTERFACE;
-            { tt::AppCall app; qhr = ds_unk.get()->QueryInterface(&IID_IDirectSound8_, (void **)&ds); }
+            HRESULT qhr = dm_qi_local(ds_unk.get(), IID_IDirectSound8_, (void **)&ds);
             if (qhr < 0 || !ds) {
                 ds = nullptr;
-                { tt::AppCall app; qhr = ds_unk.get()->QueryInterface(&IID_IDirectSound_, (void **)&ds); }
+                qhr = dm_qi_local(ds_unk.get(), IID_IDirectSound_, (void **)&ds);
             }
             if (qhr >= 0 && ds) {
                 ds_refs.hold(ds, dm_callref_release);
@@ -8339,8 +8344,7 @@ public:
         if (load_stm) {
             if (tt_probe_com_slots(dmobj_raw, { 0 })) {
                 DMPersistStream *ps = nullptr;
-                HRESULT qhr = E_NOINTERFACE;
-                { tt::AppCall app; qhr = dmobj_raw->QueryInterface(&IID_IPersistStream_, (void **)&ps); }
+                HRESULT qhr = dm_qi_local(dmobj_raw, IID_IPersistStream_, (void **)&ps);
                 if (qhr == S_OK && ps) {
                     tt::CallRefs ps_refs;
                     ps_refs.hold(ps, dm_callref_release);
@@ -8623,8 +8627,7 @@ public:
         DmSelfPin self_pin(this);
         tt::CallRefs refs;
         IDirectMusicObject_ *dmobj = nullptr;
-        HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall app; qhr = pObject->QueryInterface(&IID_IDirectMusicObject_, (void **)&dmobj); }
+        HRESULT qhr = dm_qi_local(pObject, IID_IDirectMusicObject_, (void **)&dmobj);
         if (qhr < 0 || !dmobj) return S_FALSE;
         refs.hold(dmobj, dm_callref_release);
         return ReleaseObject(dmobj);

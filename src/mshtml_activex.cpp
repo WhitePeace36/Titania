@@ -394,6 +394,14 @@ static inline void ax_safe_release(T *&p)
     }
 }
 
+template <class Obj, class Out>
+static inline HRESULT ax_qi_safe(Obj *p, const GUID &iid, Out **out)
+{
+    GUID g = iid;
+    tt::AppCall app;
+    return p->QueryInterface(g, reinterpret_cast<void **>(out));
+}
+
 /* ================================================================== CLSID Parsing */
 
 static bool parse_clsid_attr(const std::u16string &raw, GUID *out)
@@ -696,20 +704,32 @@ public:
             if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
             tt_VariantInit(res);
         }
-        tt::ComBox<IDispatch> cb;
+        auto *cb = new (std::nothrow) tt::ComBox<IDispatch>();
+        if (!cb) return E_OUTOFMEMORY;
+        tt::UnwindUndo cb_u(cb, [](void *p) { delete static_cast<tt::ComBox<IDispatch> *>(p); });
         {
             tt::ScopedLock l(mu_);
             auto it = handlers_.find(id);
-            if (it != handlers_.end()) cb = it->second;
+            if (it != handlers_.end()) *cb = it->second;
         }
-        IDispatch *d = cb.get();
-        if (!d || !tt_probe_com_iface(d, 7, true)) return S_OK;
+        IDispatch *d = cb->get();
+        if (!d || !tt_probe_com_iface(d, 7, true)) {
+            cb_u.end();
+            delete cb;
+            return S_OK;
+        }
 
         DISPPARAMS empty{};
         DISPPARAMS *use_dp = (dp && tt_mem_readable(dp, sizeof(DISPPARAMS))) ? dp : &empty;
-        static const GUID kNull{};
-        tt::AppCall app;
-        return d->Invoke(0, kNull, lcid, 1 /* DISPATCH_METHOD */, use_dp, res, ei, arg_err);
+        GUID iid_null{};
+        HRESULT hr;
+        {
+            tt::AppCall app;
+            hr = d->Invoke(0, iid_null, lcid, 1 /* DISPATCH_METHOD */, use_dp, res, ei, arg_err);
+        }
+        cb_u.end();
+        delete cb;
+        return hr;
     }
 };
 
@@ -1171,11 +1191,11 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
         VARIANT res{};
         tt_VariantInit(&res);
         UINT arg_err = 0;
-        static const GUID kNull{};
+        GUID iid_null{};
         HRESULT hr = E_FAIL;
         {
             tt::AppCall app;
-            hr = d->Invoke(id, kNull, 0, 2 /* DISPATCH_PROPERTYGET */, &dp, &res, nullptr, &arg_err);
+            hr = d->Invoke(id, iid_null, 0, 2 /* DISPATCH_PROPERTYGET */, &dp, &res, nullptr, &arg_err);
         }
         if (hr >= 0 && out_i4 && res.vt == VT_I4) *out_i4 = res.lVal;
         tt_VariantClear(&res);
@@ -1229,11 +1249,8 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
         }
         if (!ip && unk && tt_probe_com_iface(unk, 3, true)) {
             IOleInPlaceObject_ax *qi_ip = nullptr;
-            {
-                tt::AppCall app;
-                if (unk->QueryInterface(IID_IOleInPlaceObject_ax, reinterpret_cast<void **>(&qi_ip)) < 0)
-                    qi_ip = nullptr;
-            }
+            if (ax_qi_safe(unk, IID_IOleInPlaceObject_ax, &qi_ip) < 0)
+                qi_ip = nullptr;
             if (qi_ip) {
                 IOleInPlaceObject_ax *discard = nullptr;
                 {
@@ -1288,11 +1305,8 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
         if (!*ch || !unk || !tt_probe_com_iface(unk, 3, true)) return false;
 
         IProvideClassInfo_ax *pci = nullptr;
-        {
-            tt::AppCall app;
-            if (unk->QueryInterface(IID_IProvideClassInfo_ax, reinterpret_cast<void **>(&pci)) < 0)
-                pci = nullptr;
-        }
+        if (ax_qi_safe(unk, IID_IProvideClassInfo_ax, &pci) < 0)
+            pci = nullptr;
         if (!pci) return false;
         refs.hold(pci, safe_rel);
         if (!tt_probe_com_iface(pci, 4, true)) return false;
@@ -1376,11 +1390,8 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
 
         /* Advise our AxEventSink onto the control's IConnectionPointContainer */
         IConnectionPointContainer_ax *cpc = nullptr;
-        {
-            tt::AppCall app;
-            if (unk->QueryInterface(IID_IConnectionPointCont_ax, reinterpret_cast<void **>(&cpc)) < 0)
-                cpc = nullptr;
-        }
+        if (ax_qi_safe(unk, IID_IConnectionPointCont_ax, &cpc) < 0)
+            cpc = nullptr;
         if (!cpc) return false;
         refs.hold(cpc, safe_rel);
         if (!tt_probe_com_iface(cpc, 5, true)) return false;
@@ -1481,11 +1492,8 @@ public:
         if (*ch) {
             if (!ip && u && tt_probe_com_iface(u, 3, true)) {
                 IOleInPlaceObject_ax *qi_ip = nullptr;
-                {
-                    tt::AppCall app;
-                    if (u->QueryInterface(IID_IOleInPlaceObject_ax, reinterpret_cast<void **>(&qi_ip)) < 0)
-                        qi_ip = nullptr;
-                }
+                if (ax_qi_safe(u, IID_IOleInPlaceObject_ax, &qi_ip) < 0)
+                    qi_ip = nullptr;
                 if (qi_ip) {
                     IOleInPlaceObject_ax *discard = nullptr;
                     {
@@ -1542,9 +1550,11 @@ public:
         tt::IUnknown *unk = nullptr;
         HRESULT hr = E_FAIL;
         {
+            GUID g_clsid = clsid;
+            GUID g_unk = IID_IUnknown;
             tt::AppCall app;
-            hr = cci(&clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */ | 2 /* CLSCTX_INPROC_HANDLER */,
-                     &IID_IUnknown, reinterpret_cast<void **>(&unk));
+            hr = cci(&g_clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */ | 2 /* CLSCTX_INPROC_HANDLER */,
+                     &g_unk, reinterpret_cast<void **>(&unk));
         }
         if (hr < 0 || !unk || !tt_probe_com_iface(unk, 3, true)) {
             ax_safe_release(unk);
@@ -1555,20 +1565,18 @@ public:
 
         /* Respect IObjectSafety if implemented */
         IObjectSafety_ax *safety = nullptr;
-        {
-            tt::AppCall app;
-            if (unk->QueryInterface(IID_IObjectSafety_ax, reinterpret_cast<void **>(&safety)) < 0)
-                safety = nullptr;
-        }
+        if (ax_qi_safe(unk, IID_IObjectSafety_ax, &safety) < 0)
+            safety = nullptr;
         if (safety) {
             refs.hold(safety, safe_rel);
             if (tt_probe_com_iface(safety, 5, true)) {
+                GUID g_disp = IID_IDispatch_ax;
                 DWORD sup = 0, ena = 0;
-                { tt::AppCall app; safety->GetInterfaceSafetyOptions(IID_IDispatch_ax, &sup, &ena); }
+                { tt::AppCall app; safety->GetInterfaceSafetyOptions(g_disp, &sup, &ena); }
                 DWORD want = sup & 0x3u;
                 if (want) {
                     tt::AppCall app;
-                    safety->SetInterfaceSafetyOptions(IID_IDispatch_ax, want, want);
+                    safety->SetInterfaceSafetyOptions(g_disp, want, want);
                 }
             }
             refs.undo(safety);
@@ -1576,40 +1584,28 @@ public:
 
         /* Query IDispatch / IDispatchEx */
         IDispatch *disp = nullptr;
-        {
-            tt::AppCall app;
-            if (unk->QueryInterface(IID_IDispatch_ax, reinterpret_cast<void **>(&disp)) < 0)
-                disp = nullptr;
-        }
+        if (ax_qi_safe(unk, IID_IDispatch_ax, &disp) < 0)
+            disp = nullptr;
         if (disp && !tt_probe_com_iface(disp, 7, true)) ax_safe_release(disp);
         if (disp) {
             if (!store_field(cs->disp, disp)) { ax_safe_release(disp); init_u.end(); return false; }
             IDispatchEx_ax *dispex = nullptr;
-            {
-                tt::AppCall app;
-                if (disp->QueryInterface(IID_IDispatchEx_ax, reinterpret_cast<void **>(&dispex)) < 0)
-                    dispex = nullptr;
-            }
+            if (ax_qi_safe(disp, IID_IDispatchEx_ax, &dispex) < 0)
+                dispex = nullptr;
             if (dispex && !tt_probe_com_iface(dispex, 15, true)) ax_safe_release(dispex);
             if (dispex && !store_field(cs->dispex, dispex)) { ax_safe_release(dispex); init_u.end(); return false; }
         }
 
         /* Query IOleObject & IOleControl */
         IOleObject_ax *ole_obj = nullptr;
-        {
-            tt::AppCall app;
-            if (unk->QueryInterface(IID_IOleObject_ax, reinterpret_cast<void **>(&ole_obj)) < 0)
-                ole_obj = nullptr;
-        }
+        if (ax_qi_safe(unk, IID_IOleObject_ax, &ole_obj) < 0)
+            ole_obj = nullptr;
         if (ole_obj && !tt_probe_com_iface(ole_obj, 24, true)) ax_safe_release(ole_obj);
         if (ole_obj && !store_field(cs->ole_obj, ole_obj)) { ax_safe_release(ole_obj); init_u.end(); return false; }
 
         IOleControl_ax *ole_ctrl = nullptr;
-        {
-            tt::AppCall app;
-            if (unk->QueryInterface(IID_IOleControl_ax, reinterpret_cast<void **>(&ole_ctrl)) < 0)
-                ole_ctrl = nullptr;
-        }
+        if (ax_qi_safe(unk, IID_IOleControl_ax, &ole_ctrl) < 0)
+            ole_ctrl = nullptr;
         if (ole_ctrl && !tt_probe_com_iface(ole_ctrl, 7, true)) ax_safe_release(ole_ctrl);
         if (ole_ctrl && !store_field(cs->ole_ctrl, ole_ctrl)) { ax_safe_release(ole_ctrl); init_u.end(); return false; }
 
@@ -1621,11 +1617,8 @@ public:
 
             /* Try IQuickActivate first; fall back to GetMiscStatus + SetClientSite + IViewObject */
             IQuickActivate_ax *qa = nullptr;
-            {
-                tt::AppCall app;
-                if (unk->QueryInterface(IID_IQuickActivate_ax, reinterpret_cast<void **>(&qa)) < 0)
-                    qa = nullptr;
-            }
+            if (ax_qi_safe(unk, IID_IQuickActivate_ax, &qa) < 0)
+                qa = nullptr;
             bool did_qa = false;
             if (qa) {
                 refs.hold(qa, safe_rel);
@@ -1650,11 +1643,8 @@ public:
                 { tt::AppCall app; ole_obj->GetMiscStatus(1 /* DVASPECT_CONTENT */, &misc); }
                 { tt::AppCall app; ole_obj->SetClientSite(site); }
                 IViewObjectEx_ax *voe = nullptr;
-                {
-                    tt::AppCall app;
-                    if (unk->QueryInterface(IID_IViewObjectEx_ax, reinterpret_cast<void **>(&voe)) < 0)
-                        voe = nullptr;
-                }
+                if (ax_qi_safe(unk, IID_IViewObjectEx_ax, &voe) < 0)
+                    voe = nullptr;
                 if (voe) refs.hold(voe, safe_rel);
                 if (voe && tt_probe_com_iface(voe, 12, true)) {
                     { tt::AppCall app; voe->SetAdvise(1 /* DVASPECT_CONTENT */, 0, site->advise_iface()); }
@@ -1662,11 +1652,8 @@ public:
                     { tt::AppCall app; voe->GetViewStatus(&vs); }
                 } else {
                     IViewObject_ax *vo = nullptr;
-                    {
-                        tt::AppCall app;
-                        if (unk->QueryInterface(IID_IViewObject_ax, reinterpret_cast<void **>(&vo)) < 0)
-                            vo = nullptr;
-                    }
+                    if (ax_qi_safe(unk, IID_IViewObject_ax, &vo) < 0)
+                        vo = nullptr;
                     if (vo) {
                         refs.hold(vo, safe_rel);
                         if (tt_probe_com_iface(vo, 8, true)) {
@@ -1682,11 +1669,8 @@ public:
 
         /* Load <param> properties via IPersistPropertyBag (or InitNew) */
         IPersistPropertyBag_ax *ppb = nullptr;
-        {
-            tt::AppCall app;
-            if (unk->QueryInterface(IID_IPersistPropertyBag_ax, reinterpret_cast<void **>(&ppb)) < 0)
-                ppb = nullptr;
-        }
+        if (ax_qi_safe(unk, IID_IPersistPropertyBag_ax, &ppb) < 0)
+            ppb = nullptr;
         if (ppb) refs.hold(ppb, safe_rel);
         if (ppb && tt_probe_com_iface(ppb, 6, true)) {
             if (has_params || !params.empty()) {
@@ -1702,11 +1686,8 @@ public:
             }
         } else {
             IPersistStreamInit_ax *psi = nullptr;
-            {
-                tt::AppCall app;
-                if (unk->QueryInterface(IID_IPersistStreamInit_ax, reinterpret_cast<void **>(&psi)) < 0)
-                    psi = nullptr;
-            }
+            if (ax_qi_safe(unk, IID_IPersistStreamInit_ax, &psi) < 0)
+                psi = nullptr;
             if (psi) {
                 refs.hold(psi, safe_rel);
                 if (tt_probe_com_iface(psi, 9, true)) {
@@ -1766,8 +1747,7 @@ public:
 
         tt::CallRefs refs;
         tt::IUnknown *inner = nullptr;
-        HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = c->unk->QueryInterface(iid, reinterpret_cast<void **>(&inner)); }
+        HRESULT hr = ax_qi_safe(c->unk, iid, &inner);
         if (hr < 0 || !inner || !tt_probe_com_iface(inner, 3, true)) {
             ax_safe_release(inner);
             return E_NOINTERFACE;
@@ -1808,9 +1788,9 @@ public:
             hr = c->dispex->GetDispID(bnm, grfdex, &inner);
         } else if (tt_probe_com_iface(c->disp, 7, true)) {
             WCHAR *w = bnm;
-            static const GUID kNull{};
+            GUID iid_null{};
             tt::AppCall app;
-            hr = c->disp->GetIDsOfNames(kNull, &w, 1, 0, &inner);
+            hr = c->disp->GetIDsOfNames(iid_null, &w, 1, 0, &inner);
         }
         bnm_u.end();
         tt_SysFreeString(bnm);
@@ -1846,14 +1826,14 @@ public:
         size_t idx = (size_t)(id - kAxDispidBase);
         struct FwdHold {
             std::shared_ptr<AxComState> c;
-            EXCEPINFO local_ei{};
-            bool own_ei = false;
+            EXCEPINFO *local_ei = nullptr;
             ~FwdHold()
             {
-                if (own_ei) {
-                    if (local_ei.bstrSource) tt_SysFreeString(local_ei.bstrSource);
-                    if (local_ei.bstrDescription) tt_SysFreeString(local_ei.bstrDescription);
-                    if (local_ei.bstrHelpFile) tt_SysFreeString(local_ei.bstrHelpFile);
+                if (local_ei) {
+                    if (local_ei->bstrSource) tt_SysFreeString(local_ei->bstrSource);
+                    if (local_ei->bstrDescription) tt_SysFreeString(local_ei->bstrDescription);
+                    if (local_ei->bstrHelpFile) tt_SysFreeString(local_ei->bstrHelpFile);
+                    tt_heap_free(local_ei);
                 }
             }
         };
@@ -1874,8 +1854,11 @@ public:
         if (!disp || !tt_probe_com_iface(disp, 7, true)) { fh_u.end(); delete fh; return kDispEMember_ax; }
         probe_disp_prop_on(disp, kDispidSecurityCtx);
         const bool caller_ei = (ei && tt_mem_writable(ei, sizeof(EXCEPINFO)));
-        fh->own_ei = !caller_ei;
-        EXCEPINFO *use_ei = caller_ei ? ei : &fh->local_ei;
+        if (!caller_ei) {
+            fh->local_ei = static_cast<EXCEPINFO *>(tt_heap_alloc(sizeof(EXCEPINFO), true));
+            if (!fh->local_ei) { fh_u.end(); delete fh; return E_OUTOFMEMORY; }
+        }
+        EXCEPINFO *use_ei = caller_ei ? ei : fh->local_ei;
         DISPPARAMS empty{};
         DISPPARAMS *use_dp = (dp && tt_mem_readable(dp, sizeof(DISPPARAMS))) ? dp : &empty;
         HRESULT hr;
@@ -1883,9 +1866,9 @@ public:
             tt::AppCall app;
             hr = dispex->InvokeEx(inner, lcid, flags, use_dp, res, use_ei, sp_caller);
         } else {
-            static const GUID kNull{};
+            GUID iid_null{};
             tt::AppCall app;
-            hr = disp->Invoke(inner, kNull, lcid, flags, use_dp, res, use_ei, nullptr);
+            hr = disp->Invoke(inner, iid_null, lcid, flags, use_dp, res, use_ei, nullptr);
         }
         fh_u.end();
         delete fh;
@@ -1982,11 +1965,8 @@ public:
 
         if (had_ev && u && tt_probe_com_iface(u, 3, true)) {
             IConnectionPointContainer_ax *cpc = nullptr;
-            {
-                tt::AppCall app;
-                if (u->QueryInterface(IID_IConnectionPointCont_ax, reinterpret_cast<void **>(&cpc)) < 0)
-                    cpc = nullptr;
-            }
+            if (ax_qi_safe(u, IID_IConnectionPointCont_ax, &cpc) < 0)
+                cpc = nullptr;
             if (cpc) {
                 tt::UnwindUndo cpc_u(cpc, [](void *x) { auto *q = static_cast<IConnectionPointContainer_ax *>(x); ax_safe_release(q); });
                 if (tt_probe_com_iface(cpc, 5, true)) {

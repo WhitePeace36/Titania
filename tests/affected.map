@@ -15908,3 +15908,11 @@ src/p123_com_classes.cpp             ^test_p128_rodsat_1440\b
 src/p4_com_classes.cpp               ^test_p128_rodsat_1440\b
 src/avifil32.cpp                     ^test_p128_rodsat_1440\b
 tests/test_p128_rodsat_1440.c        ^test_p128_rodsat_1440\b
+# test_p128_drmmsi_1440: Push-128 sibling fixes (d3drm/dmusic/msi/mshtml)
+src/d3drm.cpp                        ^test_p128_drmmsi_1440\b
+src/dmusic.cpp                       ^test_p128_drmmsi_1440\b
+src/msi_product.cpp                  ^test_p128_drmmsi_1440\b
+src/msi_package.cpp                  ^test_p128_drmmsi_1440\b
+src/mshtml_activex.cpp               ^test_p128_drmmsi_1440\b
+src/mshtml_events.cpp                ^test_p128_drmmsi_1440\b
+tests/test_p128_drmmsi_1440.c        ^test_p128_drmmsi_1440\b

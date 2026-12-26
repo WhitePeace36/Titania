@@ -492,7 +492,7 @@ static int send_ui_raw(int type, Record *rec, const ustr &text = ustr())
     }
     unsigned idx = (unsigned)type >> 24;
     DWORD bit = idx < 32 ? (1u << idx) : 0;
-    if (rh && (rfilter & bit)) {
+    if (rh && (rfilter & bit) && tt_code_callable(rh)) {
         DWORD hr = rec ? handle_new(rec) : 0;
         tt::UnwindUndo hr_undo((void *)(uintptr_t)hr, [](void *h_id) {
             if (DWORD h_ = (DWORD)(uintptr_t)h_id) handle_close(h_);
@@ -503,13 +503,31 @@ static int send_ui_raw(int type, Record *rec, const ustr &text = ustr())
         if (hr) handle_close(hr);
         if (r) return r;
     }
-    if (h && (filter & bit)) {
-        int r;
+    if (h && (filter & bit) && tt_code_callable(h)) {
+        int r = 0;
         if (ansi) {
-            std::string a = u16_to_ansi(text);
-            { tt::AppCall app; r = ((int (WINAPI *)(void *, UINT, const char *))h)(ctx, (UINT)type, a.c_str()); }
+            char *gbuf = nullptr;
+            {
+                std::string a = u16_to_ansi(text);
+                gbuf = static_cast<char *>(tt_heap_alloc(a.size() + 1, false));
+                if (gbuf) memcpy(gbuf, a.c_str(), a.size() + 1);
+            }
+            if (gbuf) {
+                tt::UnwindUndo gbuf_u(gbuf, [](void *p) { tt_heap_free(p); });
+                { tt::AppCall app; r = ((int (WINAPI *)(void *, UINT, const char *))h)(ctx, (UINT)type, gbuf); }
+                gbuf_u.end();
+                tt_heap_free(gbuf);
+            }
         } else {
-            { tt::AppCall app; r = ((int (WINAPI *)(void *, UINT, const WCHAR *))h)(ctx, (UINT)type, wc(text)); }
+            size_t bytes = (text.size() + 1) * sizeof(WCHAR);
+            WCHAR *gbuf = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+            if (gbuf) {
+                memcpy(gbuf, wc(text), bytes);
+                tt::UnwindUndo gbuf_u(gbuf, [](void *p) { tt_heap_free(p); });
+                { tt::AppCall app; r = ((int (WINAPI *)(void *, UINT, const WCHAR *))h)(ctx, (UINT)type, gbuf); }
+                gbuf_u.end();
+                tt_heap_free(gbuf);
+            }
         }
         if (r) return r;
     }
@@ -4164,12 +4182,16 @@ static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &
     if (!cci) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
     MsiActiveScript *as = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = cci(is_vbs ? &MSI_CLSID_VBScript : &MSI_CLSID_JScript, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &MSI_IID_ActiveScript, (void **)&as); }
+    GUID g_clsid = is_vbs ? MSI_CLSID_VBScript : MSI_CLSID_JScript;
+    GUID g_iid_as = MSI_IID_ActiveScript;
+    GUID g_iid_asp = MSI_IID_ActiveScriptParse;
+    GUID g_iid_null = MSI_GUID_NULL;
+    { tt::AppCall app; hr = cci(&g_clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &g_iid_as, (void **)&as); }
     if (hr < 0 || !as) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
     refs.hold(as, [](void *x) { tt::com_release_safe(static_cast<MsiActiveScript *>(x)); });
     if (!tt_probe_com_slots(as, { 3, 5, 7, 8 })) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
     MsiActiveScriptParse *asp = nullptr;
-    { tt::AppCall app; hr = as->QueryInterface(MSI_IID_ActiveScriptParse, (void **)&asp); }
+    { tt::AppCall app; hr = as->QueryInterface(g_iid_asp, (void **)&asp); }
     if (hr < 0 || !asp) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
     refs.hold(asp, [](void *x) { tt::com_release_safe(static_cast<MsiActiveScriptParse *>(x)); });
     if (!tt_probe_com_slots(asp, { 3, 5 })) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
@@ -4199,18 +4221,40 @@ static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &
             CaDepthGuard(int &x, int s, tt::UnwindUndo &uu) : d(x), saved(s), u(uu) { ++d; }
             ~CaDepthGuard() { u.back(); d = saved; }
         } ca_guard(ca_depth, saved_ca_depth, ca_undo);
+        auto stage_wstr = [](const WCHAR *s, size_t n) -> WCHAR * {
+            size_t bytes = (n + 1) * sizeof(WCHAR);
+            WCHAR *p = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+            if (p) memcpy(p, s, bytes);
+            return p;
+        };
         { tt::AppCall app; hr = as->SetScriptSite(site); }
         if (hr >= 0) { tt::AppCall app; hr = asp->InitNew(); }
-        if (hr >= 0) { tt::AppCall app; hr = as->AddNamedItem((const WCHAR *)u"Session", 0x02 /* SCRIPTITEM_ISVISIBLE */); }
+        if (hr >= 0) {
+            WCHAR *gsess = stage_wstr((const WCHAR *)u"Session", 7);
+            if (!gsess) hr = E_OUTOFMEMORY;
+            else {
+                tt::UnwindUndo gsess_u(gsess, [](void *x) { tt_heap_free(x); });
+                { tt::AppCall app; hr = as->AddNamedItem(gsess, 0x02 /* SCRIPTITEM_ISVISIBLE */); }
+                gsess_u.end();
+                tt_heap_free(gsess);
+            }
+        }
         auto free_excep = [](EXCEPINFO &ei) {
             if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
             if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
             if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
         };
         if (hr >= 0) {
-            EXCEPINFO ei = {};
-            { tt::AppCall app; hr = asp->ParseScriptText(wc(code), nullptr, nullptr, nullptr, 0, 0, 0, nullptr, &ei); }
-            free_excep(ei);
+            WCHAR *gcode = stage_wstr(wc(code), code.size());
+            if (!gcode) hr = E_OUTOFMEMORY;
+            else {
+                tt::UnwindUndo gcode_u(gcode, [](void *x) { tt_heap_free(x); });
+                EXCEPINFO ei = {};
+                { tt::AppCall app; hr = asp->ParseScriptText(gcode, nullptr, nullptr, nullptr, 0, 0, 0, nullptr, &ei); }
+                gcode_u.end();
+                tt_heap_free(gcode);
+                free_excep(ei);
+            }
         }
         if (hr >= 0) { tt::AppCall app; hr = as->SetScriptState(2 /* SCRIPTSTATE_CONNECTED */); }
         if (hr >= 0 && !site->had_error) {
@@ -4222,28 +4266,34 @@ static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &
                 if (ghr >= 0 && disp) {
                     refs.hold(disp, [](void *x) { tt::com_release_safe(static_cast<IDispatch *>(x)); });
                     if (tt_probe_com_slots(disp, { 5, 6 })) {
-                        WCHAR *nm = (WCHAR *)wc(entry);
-                        DISPID did = -1;
-                        HRESULT idhr;
-                        { tt::AppCall app; idhr = disp->GetIDsOfNames(MSI_GUID_NULL, &nm, 1, 0x0409, &did); }
-                        if (idhr >= 0) {
-                            DISPPARAMS dp = {};
-                            VARIANT vr = {};
-                            EXCEPINFO ei = {};
-                            { tt::AppCall app; hr = disp->Invoke(did, MSI_GUID_NULL, 0x0409, 1 /* DISPATCH_METHOD */, &dp, &vr, &ei, nullptr); }
-                            free_excep(ei);
-                            if (hr < 0 || site->had_error) ret = E_INSTALL_FAILURE;
-                            else {
-                                int rv = 1;
-                                if (MsiScriptSession::var_to_i4(vr, rv)) {
-                                    if (rv == 0 || rv == 1) ret = ERROR_SUCCESS;
-                                    else if (rv == 2) ret = E_INSTALL_USEREXIT;
-                                    else if (rv == 4) ret = E_INSTALL_SUSPEND;
-                                    else ret = E_INSTALL_FAILURE;
+                        WCHAR *nm = stage_wstr(wc(entry), entry.size());
+                        if (!nm) ret = E_INSTALL_FAILURE;
+                        else {
+                            tt::UnwindUndo nm_u(nm, [](void *x) { tt_heap_free(x); });
+                            DISPID did = -1;
+                            HRESULT idhr;
+                            { tt::AppCall app; idhr = disp->GetIDsOfNames(g_iid_null, &nm, 1, 0x0409, &did); }
+                            nm_u.end();
+                            tt_heap_free(nm);
+                            if (idhr >= 0) {
+                                DISPPARAMS dp = {};
+                                VARIANT vr = {};
+                                EXCEPINFO ei = {};
+                                { tt::AppCall app; hr = disp->Invoke(did, g_iid_null, 0x0409, 1 /* DISPATCH_METHOD */, &dp, &vr, &ei, nullptr); }
+                                free_excep(ei);
+                                if (hr < 0 || site->had_error) ret = E_INSTALL_FAILURE;
+                                else {
+                                    int rv = 1;
+                                    if (MsiScriptSession::var_to_i4(vr, rv)) {
+                                        if (rv == 0 || rv == 1) ret = ERROR_SUCCESS;
+                                        else if (rv == 2) ret = E_INSTALL_USEREXIT;
+                                        else if (rv == 4) ret = E_INSTALL_SUSPEND;
+                                        else ret = E_INSTALL_FAILURE;
+                                    }
+                                    tt_VariantClear(&vr);
                                 }
-                                tt_VariantClear(&vr);
-                            }
-                        } else ret = E_INSTALL_FAILURE;
+                            } else ret = E_INSTALL_FAILURE;
+                        }
                     } else ret = E_INSTALL_FAILURE;
                     refs.undo(disp);
                 } else ret = E_INSTALL_FAILURE;

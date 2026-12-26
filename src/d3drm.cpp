@@ -115,6 +115,24 @@ struct ComBoxPin {
 };
 
 template <typename T>
+struct HeapVecPin {
+    std::vector<T> *v_;
+    tt::UnwindUndo undo_;
+    __attribute__((always_inline)) explicit HeapVecPin(std::vector<T> *v = new (std::nothrow) std::vector<T>())
+        : v_(v), undo_(v, [](void *p) { delete static_cast<std::vector<T> *>(p); }) {}
+    __attribute__((always_inline)) ~HeapVecPin()
+    {
+        undo_.end();
+        delete v_;
+    }
+    explicit operator bool() const { return v_ != nullptr; }
+    std::vector<T> &vec() { return *v_; }
+    const std::vector<T> &vec() const { return *v_; }
+    HeapVecPin(const HeapVecPin &) = delete;
+    HeapVecPin &operator=(const HeapVecPin &) = delete;
+};
+
+template <typename T>
 struct D3drmSelfPin {
     T *p_;
     tt::UnwindUndo undo_;
@@ -149,9 +167,10 @@ template <typename T> static ComBox<T> retain_com(T *p)
 static HRESULT d3drm_qi_safe(tt::IUnknown *p, const GUID &iid, void **out)
 {
     if (!p || !tt_probe_com_slots(p, { 0 })) return E_POINTER;
+    GUID local_iid = iid;
     void *res = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = p->QueryInterface(iid, &res); }
+    { tt::AppCall app; hr = p->QueryInterface(local_iid, &res); }
     if (SUCCEEDED(hr) && res) {
         if (!tt_poke(out, res)) {
             tt::com_release_safe(static_cast<tt::IUnknown *>(res));
@@ -652,15 +671,16 @@ template <typename T>
 static HRESULT d3drm_make_array(const GUID &iid, const std::vector<ComBox<T>> &snap, ID3DRMArray **out)
 {
     tt::CallRefs refs;
-    std::vector<tt::IUnknown *> raw;
-    raw.reserve(snap.size());
+    HeapVecPin<tt::IUnknown *> raw;
+    if (!raw) return E_OUTOFMEMORY;
+    raw.vec().reserve(snap.size());
     for (const auto &e : snap) {
         if (e && e->ptr && tt::com_addref_safe(e->ptr)) {
             refs.hold(e->ptr, d3drm_rel_unk);
-            raw.push_back(e->ptr);
+            raw.vec().push_back(e->ptr);
         }
     }
-    auto *a = new (std::nothrow) D3DRMArray(iid, std::move(raw));
+    auto *a = new (std::nothrow) D3DRMArray(iid, std::move(raw.vec()));
     if (!a) return E_OUTOFMEMORY;
     for (auto *p : a->items()) refs.give(p);
     if (!tt_poke(out, static_cast<ID3DRMArray *>(a))) { a->Release(); return E_INVALIDARG; }
@@ -742,6 +762,7 @@ public:
         if (visual) *visual = nullptr;
         if (frame_array) *frame_array = nullptr;
         if (index >= entries_.size()) return D3DRMERR_BADVALUE_;
+        D3drmSelfPin self_pin(this);
         const auto &e = entries_[index];
         tt::CallRefs refs;
         ID3DRMArray *farr = nullptr;
@@ -2870,15 +2891,17 @@ public:
                         if (tex_cb && tt_code_callable((const void *)tex_cb)) {
                             for (const auto &tc : mc.children) {
                                 if (!tc.is_ref && strcasecmp(tc.type.c_str(), "TextureFilename") == 0 && !tc.strs.empty()) {
-                                    char *tname = strdup(tc.strs[0].c_str());
+                                    size_t tlen = tc.strs[0].size();
+                                    char *tname = static_cast<char *>(tt_heap_alloc(tlen + 1, false));
                                     if (!tname) break;
+                                    memcpy(tname, tc.strs[0].c_str(), tlen + 1);
                                     tt::UnwindUndo mat_undo(mat, [](void *p) { static_cast<D3DRMMaterial *>(p)->Release(); });
-                                    tt::UnwindUndo tn_undo(tname, free, true);
+                                    tt::UnwindUndo tn_undo(tname, [](void *p) { tt_heap_free(p); });
                                     tt::IUnknown *tex = nullptr;
                                     HRESULT thr;
                                     { tt::AppCall app; thr = tex_cb(tname, tex_ctx, &tex); }
                                     tn_undo.end();
-                                    free(tname);
+                                    tt_heap_free(tname);
                                     mat_undo.end();
                                     if (SUCCEEDED(thr) && tex) {
                                         lm.tex = new (std::nothrow) RefBox(tex);
@@ -3337,6 +3360,7 @@ public:
         HRESULT WINAPI SetColor(D3DCOLOR c) override { tt::ScopedLock l(b->st_.mu); b->color_ = c; return D3DRM_OK_; }
         HRESULT WINAPI SetTexture(tt::IUnknown *t) override
         {
+            D3drmSelfPin self_pin(b);
             RefBox *nb = nullptr;
             if (t) {
                 if (!tt::com_addref_safe(t)) return D3DRMERR_BADOBJECT_;
@@ -3350,6 +3374,7 @@ public:
         }
         HRESULT WINAPI SetMaterial(tt::IUnknown *m) override
         {
+            D3drmSelfPin self_pin(b);
             RefBox *nb = nullptr;
             if (m) {
                 if (!tt::com_addref_safe(m)) return D3DRMERR_BADOBJECT_;
@@ -3372,9 +3397,10 @@ public:
         HRESULT WINAPI GetFaces(ID3DRMArray **out) override
         {
             if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
-            std::vector<ComBox<ID3DRMFace2>> snap;
-            { tt::ScopedLock l(b->st_.mu); snap = b->faces_; }
-            return d3drm_make_array(IID_IDirect3DRMFaceArray_, snap, out);
+            HeapVecPin<ComBox<ID3DRMFace2>> snap;
+            if (!snap) return E_OUTOFMEMORY;
+            { tt::ScopedLock l(b->st_.mu); snap.vec() = b->faces_; }
+            return d3drm_make_array(IID_IDirect3DRMFaceArray_, snap.vec(), out);
         }
         HRESULT WINAPI GetVertices(DWORD *vc, D3DVECTOR_ *v, DWORD *nc, D3DVECTOR_ *n, DWORD *fdsz, DWORD *fd) override { return b->get_geom_impl(vc, v, nc, n, fdsz, fd); }
         HRESULT WINAPI GetTextureCoordinates(DWORD idx, D3DVALUE *tu, D3DVALUE *tv) override
@@ -4123,9 +4149,10 @@ public:
     HRESULT get_lights(ID3DRMArray **out)
     {
         if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
-        std::vector<ComBox<ID3DRMLight>> snap;
-        { tt::ScopedLock l(st_.mu); snap = lights_; }
-        return d3drm_make_array(IID_IDirect3DRMLightArray_, snap, out);
+        HeapVecPin<ComBox<ID3DRMLight>> snap;
+        if (!snap) return E_OUTOFMEMORY;
+        { tt::ScopedLock l(st_.mu); snap.vec() = lights_; }
+        return d3drm_make_array(IID_IDirect3DRMLightArray_, snap.vec(), out);
     }
     HRESULT get_parent(tt::IUnknown **out, bool v3)
     {
@@ -4389,9 +4416,10 @@ public:
         HRESULT WINAPI GetVisuals(ID3DRMArray **out) override
         {
             if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
-            std::vector<ComBox<tt::IUnknown>> snap;
-            { tt::ScopedLock l(f->st_.mu); snap = f->visuals_; }
-            return d3drm_make_array(IID_IDirect3DRMVisualArray_, snap, out);
+            HeapVecPin<ComBox<tt::IUnknown>> snap;
+            if (!snap) return E_OUTOFMEMORY;
+            { tt::ScopedLock l(f->st_.mu); snap.vec() = f->visuals_; }
+            return d3drm_make_array(IID_IDirect3DRMVisualArray_, snap.vec(), out);
         }
         HRESULT WINAPI GetTextureTopology(BOOL *wu, BOOL *wv) override
         {
@@ -4562,15 +4590,17 @@ public:
             if (!ray || !tt_mem_readable(ray, sizeof(*ray))) return D3DRMERR_BADVALUE_;
             D3DRMRAY_ rval{};
             memcpy(&rval, ray, sizeof(rval));
-            std::vector<ComBox<tt::IUnknown>> snap;
+            HeapVecPin<ComBox<tt::IUnknown>> snap;
+            if (!snap) return E_OUTOFMEMORY;
             {
                 tt::ScopedLock l(f->st_.mu);
-                snap = f->visuals_;
+                snap.vec() = f->visuals_;
             }
             tt::CallRefs refs;
-            std::vector<D3DRMPickEntry> hits;
-            hits.reserve(snap.size());
-            for (const auto &v : snap) {
+            HeapVecPin<D3DRMPickEntry> hits;
+            if (!hits) return E_OUTOFMEMORY;
+            hits.vec().reserve(snap.vec().size());
+            for (const auto &v : snap.vec()) {
                 if (v && v->ptr && tt::com_addref_safe(v->ptr)) {
                     refs.hold(v->ptr, d3drm_rel_unk);
                     D3DRMPickEntry e{};
@@ -4580,10 +4610,10 @@ public:
                     refs.hold(e.frame, d3drm_rel_unk);
                     e.desc.vPosition = rval.dvPos;
                     e.desc.dvNormal = { 0.0f, 1.0f, 0.0f };
-                    hits.push_back(e);
+                    hits.vec().push_back(e);
                 }
             }
-            auto *arr = new (std::nothrow) D3DRMPickedArray(IID_IDirect3DRMPicked2Array_, true, std::move(hits));
+            auto *arr = new (std::nothrow) D3DRMPickedArray(IID_IDirect3DRMPicked2Array_, true, std::move(hits.vec()));
             if (!arr) return E_OUTOFMEMORY;
             for (const auto &e : arr->entries()) { refs.give(e.frame); refs.give(e.visual); }
             if (!tt_poke(out, static_cast<ID3DRMPickedArray *>(arr))) { arr->Release(); return D3DRMERR_BADVALUE_; }
@@ -4654,9 +4684,10 @@ public:
         HRESULT WINAPI GetVisuals(DWORD *cnt, tt::IUnknown **vis) override
         {
             if (!cnt || !tt_mem_writable(cnt, 4)) return E_INVALIDARG;
-            std::vector<ComBox<tt::IUnknown>> snap;
-            { tt::ScopedLock l(f->st_.mu); snap = f->visuals_; }
-            DWORD k = (DWORD)snap.size();
+            HeapVecPin<ComBox<tt::IUnknown>> snap;
+            if (!snap) return E_OUTOFMEMORY;
+            { tt::ScopedLock l(f->st_.mu); snap.vec() = f->visuals_; }
+            DWORD k = (DWORD)snap.vec().size();
             if (vis) {
                 DWORD avail = 0;
                 if (!tt_peek_copy(&avail, cnt, 4)) return E_INVALIDARG;
@@ -4664,18 +4695,19 @@ public:
                 if (k && !tt_probe_write_array(vis, k, sizeof(void *))) return E_INVALIDARG;
                 if (k) memset(vis, 0, k * sizeof(void *));
                 tt::CallRefs refs;
-                std::vector<tt::IUnknown *> out_vis;
-                out_vis.reserve(k);
+                HeapVecPin<tt::IUnknown *> out_vis;
+                if (!out_vis) return E_OUTOFMEMORY;
+                out_vis.vec().reserve(k);
                 for (DWORD i = 0; i < k; i++) {
-                    if (snap[i] && snap[i]->ptr && tt::com_addref_safe(snap[i]->ptr)) {
-                        refs.hold(snap[i]->ptr, d3drm_rel_unk);
-                        out_vis.push_back(snap[i]->ptr);
+                    if (snap.vec()[i] && snap.vec()[i]->ptr && tt::com_addref_safe(snap.vec()[i]->ptr)) {
+                        refs.hold(snap.vec()[i]->ptr, d3drm_rel_unk);
+                        out_vis.vec().push_back(snap.vec()[i]->ptr);
                     }
                 }
-                k = (DWORD)out_vis.size();
+                k = (DWORD)out_vis.vec().size();
                 if (!tt_poke(cnt, k)) return E_INVALIDARG;
-                if (k && !tt_poke_copy(vis, out_vis.data(), k * sizeof(tt::IUnknown *))) return E_INVALIDARG;
-                for (auto *p : out_vis) refs.give(p);
+                if (k && !tt_poke_copy(vis, out_vis.vec().data(), k * sizeof(tt::IUnknown *))) return E_INVALIDARG;
+                for (auto *p : out_vis.vec()) refs.give(p);
                 return D3DRM_OK_;
             }
             if (!tt_poke(cnt, k)) return E_INVALIDARG;
@@ -6781,9 +6813,10 @@ public:
     HRESULT WINAPI GetAnimations(ID3DRMArray **out) override
     {
         if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
-        std::vector<ComBox<tt::IUnknown>> snap;
-        { tt::ScopedLock l(st_.mu); snap = anims_; }
-        return d3drm_make_array(IID_IDirect3DRMAnimationArray_, snap, out);
+        HeapVecPin<ComBox<tt::IUnknown>> snap;
+        if (!snap) return E_OUTOFMEMORY;
+        { tt::ScopedLock l(st_.mu); snap.vec() = anims_; }
+        return d3drm_make_array(IID_IDirect3DRMAnimationArray_, snap.vec(), out);
     }
 };
 
