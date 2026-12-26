@@ -3144,14 +3144,32 @@ static bool lazy_dir_measure(const char *lname, uint32_t *dir_span, uint32_t *th
 }
 #ifdef __x86_64__
 static bool relay_norelay(void *target, const char *name);
-/* Exports that must preserve r10/r11 or cannot dip RSP by 8 bytes keep direct FF 25 [rip+disp]. */
-static bool thunk_needs_direct_jmp(void *fn, const char *en)
+/* Exports that must preserve r10/r11, cannot dip RSP by 8 bytes, or are ultra-hot CRT / ntdll
+ * synchronization leaf paths keep direct FF 25 [rip+disp] (24-byte prologue, 32-byte slot). */
+static bool thunk_needs_direct_jmp(const char *lname, void *fn, const char *en)
 {
     if (relay_norelay(fn, en)) return true;
-    if (en && (tt_str_is(en, "RtlCaptureContext2") ||
-               tt_str_is(en, "KiUserCallbackDispatcher") ||
-               tt_str_is(en, "KiRaiseUserExceptionDispatcher")))
+    if (lname && (tt_str_starts(lname, "ucrtbase") || tt_str_starts(lname, "msvcrt") ||
+                  tt_str_is(lname, "msvcr70") || tt_str_is(lname, "msvcr71")))
         return true;
+    if (en) {
+        if (tt_str_is(en, "RtlCaptureContext2") ||
+            tt_str_is(en, "KiUserCallbackDispatcher") ||
+            tt_str_is(en, "KiRaiseUserExceptionDispatcher"))
+            return true;
+        if (lname && tt_str_is(lname, "ntdll") &&
+            (tt_str_is(en, "RtlAcquireSRWLockExclusive") ||
+             tt_str_is(en, "RtlAcquireSRWLockShared") ||
+             tt_str_is(en, "RtlReleaseSRWLockExclusive") ||
+             tt_str_is(en, "RtlReleaseSRWLockShared") ||
+             tt_str_is(en, "RtlTryAcquireSRWLockExclusive") ||
+             tt_str_is(en, "RtlTryAcquireSRWLockShared") ||
+             tt_str_is(en, "RtlInitializeSRWLock") ||
+             tt_str_is(en, "RtlEnterCriticalSection") ||
+             tt_str_is(en, "RtlLeaveCriticalSection") ||
+             tt_str_is(en, "RtlTryEnterCriticalSection")))
+            return true;
+    }
     return false;
 }
 /* The shared thunk dispatcher (util/x64_thunk.h) at disp_rva (thunk_end - 2 * LAZY_THUNK, ahead of the DllMain stub) */
@@ -3538,7 +3556,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             uint32_t thunk_rva = L.thunk_rva + (uint32_t)(ti * LAZY_THUNK);
             uint8_t jmp[LAZY_THUNK];
 #ifdef __x86_64__
-            const bool direct = thunk_needs_direct_jmp(fn, en);
+            const bool direct = thunk_needs_direct_jmp(lname, fn, en);
             if (thunks || disk_sum) {
                 memset(jmp, 0xCC, sizeof jmp);
                 memcpy(jmp, tt_builtin_thunk_head, NT_BODY_JMP);

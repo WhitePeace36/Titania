@@ -621,19 +621,30 @@ static WINAPI HMODULE tt_LoadLibraryExW(LPCWSTR name, HANDLE f, DWORD flags)
 struct dll_notif { void (WINAPI *fn)(ULONG, const void *, void *); void *ctx; dll_notif *next; };
 static dll_notif *dll_notifs;   /* loader lock */
 struct LDR_DLL_NOTIFICATION_DATA_ { ULONG Flags; const UNICODE_STRING *FullDllName, *BaseDllName; void *DllBase; ULONG SizeOfImage; };
+static void free_if_nonnull(void *p) { free(p); }
 void tt_loader::notify_dll(tt_module *m, ULONG reason)
 {
     if (reason == 2 && m->ldr && !(tt_module_ldr_flags(m) & LDRP_LOAD_NOTIFICATIONS_SENT)) return;
     if (tt_dbg_on) tt_dbg_dll(m, reason == 1);   /* LOAD_DLL/UNLOAD_DLL_DEBUG_EVENT, under the loader lock as on Windows */
     if (dll_notifs && m->ldr) {
         LDR_DLL_NOTIFICATION_DATA_ d = { 0, &m->ldr->FullDllName, &m->ldr->BaseDllName, m->base, (ULONG)m->size };
-        std::vector<dll_notif> snap;   /* a callback may unregister itself or another */
-        for (dll_notif *n = dll_notifs; n; n = n->next) snap.push_back(*n);
-        for (dll_notif &n : snap) {
+        size_t count = 0;
+        for (dll_notif *n = dll_notifs; n; n = n->next) count++;
+        dll_notif small_buf[16];
+        dll_notif *heap_buf = count > 16 ? (dll_notif *)malloc(count * sizeof(dll_notif)) : nullptr;
+        dll_notif *snap = heap_buf ? heap_buf : small_buf;
+        size_t cap = heap_buf ? count : (count <= 16 ? count : 16);
+        size_t i = 0;
+        for (dll_notif *n = dll_notifs; n && i < cap; n = n->next) snap[i++] = *n;
+        tt::UnwindUndo undo_snap(heap_buf, free_if_nonnull);
+        for (size_t j = 0; j < i; j++) {
+            const dll_notif &n = snap[j];
             bool live = false;
             for (dll_notif *k = dll_notifs; k && !live; k = k->next) live = k->fn == n.fn && k->ctx == n.ctx;
-            if (live) { tt::AppCall app; n.fn(reason, &d, n.ctx); }
+            if (live && tt_code_callable((const void *)n.fn)) { tt::AppCall app; n.fn(reason, &d, n.ctx); }
         }
+        undo_snap.end();
+        free(heap_buf);
     }
     /* Win11 26100: ntdll.dll never has LDRP_LOAD_NOTIFICATIONS_SENT (Flags & 0x000840EC == 0x0000C4). */
     if (reason == 1 && m->ldr && !(m->builtin && strcasecmp(m->name, "ntdll.dll") == 0))
@@ -641,7 +652,8 @@ void tt_loader::notify_dll(tt_module *m, ULONG reason)
 }
 static WINAPI NTSTATUS tt_LdrRegisterDllNotification(ULONG flags, void (WINAPI *fn)(ULONG, const void *, void *), void *ctx, void **cookie)
 {
-    if (flags || !fn || !cookie) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
+    if (flags || !fn || !cookie || !tt_code_callable((const void *)fn))
+        return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(cookie, sizeof(*cookie), &pst)) return pst;
     dll_notif *n = new (std::nothrow) dll_notif{ fn, ctx, NULL };
@@ -3295,7 +3307,6 @@ static WINAPI BOOL tt_EnumResourceNamesW(HMODULE h, LPCWSTR type, enum_names_w f
         return TRUE;
     });
 }
-static void free_if_nonnull(void *p) { free(p); }
 /* the ANSI variants pass UTF-8 strings; active temp allocations are tracked on enum_a_ctx so SEH unwinds in enum_guarded cannot leak them */
 namespace { struct enum_a_ctx { void *fn; LONG_PTR p; char *a1; char *a2; bool bad_cb; }; }
 static char *res_id_a(LPCWSTR id, char **owned)

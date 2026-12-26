@@ -15626,3 +15626,8 @@ src/dbghelp.cpp                      ^test_h16_sibu32_1440\b
 src/imagehlp.cpp                     ^test_h16_sibu32_1440\b
 src/cabinet.cpp                      ^test_h16_sibu32_1440\b
 tests/test_h16_sibu32_1440.c         ^test_h16_sibu32_1440\b
+# test_nw_ff25_thunks_1440: New World hot x64 direct FF 25 thunks + SIB-H16CB2-6 LdrRegisterDllNotification tt_code_callable
+src/loader.cpp                       ^test_nw_ff25_thunks_1440\b
+src/loader_api.cpp                   ^test_nw_ff25_thunks_1440\b
+src/util/x64_thunk.h                 ^test_nw_ff25_thunks_1440\b
+tests/test_nw_ff25_thunks_1440.c     ^test_nw_ff25_thunks_1440\b
