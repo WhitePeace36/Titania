@@ -529,6 +529,8 @@ typedef struct FailClock {
     IReferenceClockVtbl_ *lpVtbl;
     volatile LONG refs;
     volatile LONG gettime_calls;
+    HRESULT hr_ret;
+    REFERENCE_TIME_ fixed_time;
 } FailClock;
 
 static HRESULT WINAPI fc_qi(void *s, REFIID r, void **o)
@@ -543,9 +545,10 @@ static ULONG WINAPI fc_addref(void *s) { return (ULONG)InterlockedIncrement(&((F
 static ULONG WINAPI fc_release(void *s) { return (ULONG)InterlockedDecrement(&((FailClock *)s)->refs); }
 static HRESULT WINAPI fc_gettime(void *s, REFERENCE_TIME_ *t)
 {
-    InterlockedIncrement(&((FailClock *)s)->gettime_calls);
-    if (t) *t = 0;
-    return E_FAIL;
+    FailClock *c = (FailClock *)s;
+    InterlockedIncrement(&c->gettime_calls);
+    if (t) *t = c->fixed_time;
+    return c->hr_ret;
 }
 static HRESULT WINAPI fc_at(void *s, REFERENCE_TIME_ a, REFERENCE_TIME_ b, HANDLE h, DWORD_PTR *c) { (void)s; (void)a; (void)b; (void)h; (void)c; return E_NOTIMPL; }
 static HRESULT WINAPI fc_ap(void *s, REFERENCE_TIME_ a, REFERENCE_TIME_ b, HANDLE h, DWORD_PTR *c) { (void)s; (void)a; (void)b; (void)h; (void)c; return E_NOTIMPL; }
@@ -581,7 +584,7 @@ static void test_dshow_h14g43(void)
     CHECK(mem != NULL, "H14G-43 QI IMemInputPin");
 
     if (in_pin && mem) {
-        FailClock clk = { &g_fc_vtbl, 1, 0 };
+        FailClock clk = { &g_fc_vtbl, 1, 0, E_FAIL, 0 };
         CHECK(nr->lpVtbl->SetSyncSource(nr, &clk) == S_OK, "H14G-43 SetSyncSource");
 
         FakePin src;
@@ -622,6 +625,22 @@ static void test_dshow_h14g43(void)
         }
 
         nr->lpVtbl->Stop(nr);
+
+        /* Exercise Renderer::deliver_eos -> eos_thread_ -> Stop() join_unlocking_recursive (heap Relock) */
+        clk.hr_ret = S_OK;
+        clk.fixed_time = 0;
+        CHECK(nr->lpVtbl->Run(nr, 0) == S_OK, "H14G-43 Run(0) for EOS");
+        if (alloc && alloc->lpVtbl->GetBuffer(alloc, (void **)&smp, NULL, NULL, 0) == S_OK && smp) {
+            REFERENCE_TIME_ st = 0, en = 50000000LL; /* 5s in the future so eos_thread_ spawns and sleeps */
+            smp->lpVtbl->SetTime(smp, &st, &en);
+            CHECK(mem->lpVtbl->Receive(mem, smp) == S_OK, "H14G-43 Receive before EOS");
+            smp->lpVtbl->Release(smp);
+            CHECK(in_pin->lpVtbl->EndOfStream(in_pin) == S_OK, "H14G-43 EndOfStream");
+            CHECK(nr->lpVtbl->Stop(nr) == S_OK, "H14G-43 Stop joining eos_thread_");
+            HRESULT phr = nr->lpVtbl->Pause(nr);
+            CHECK(phr == S_OK || phr == S_FALSE, "H14G-43 Pause after Stop hr=0x%08lx", (unsigned long)phr);
+            CHECK(nr->lpVtbl->Stop(nr) == S_OK, "H14G-43 second Stop");
+        }
         if (alloc) { alloc->lpVtbl->Decommit(alloc); alloc->lpVtbl->Release(alloc); }
         in_pin->lpVtbl->Disconnect(in_pin);
         nr->lpVtbl->SetSyncSource(nr, NULL);
@@ -751,6 +770,7 @@ static pfn_DnsRecordListFree g_pRecListFree = NULL;
 static volatile LONG g_custom_alloc_hits = 0;
 static volatile LONG g_custom_free_hits = 0;
 static volatile LONG g_custom_reent_ok = 0;
+static volatile LONG g_custom_alloc_throw_on = 0;
 static HANDLE g_reg_ev = NULL;
 static HANDLE g_dereg_ev = NULL;
 static HANDLE g_browse_ev = NULL;
@@ -758,7 +778,12 @@ static HANDLE g_mdns_exit_ev = NULL;
 
 static void *WINAPI custom_dns_alloc(DWORD sz)
 {
-    InterlockedIncrement(&g_custom_alloc_hits);
+    LONG hit = InterlockedIncrement(&g_custom_alloc_hits);
+    LONG throw_on = g_custom_alloc_throw_on;
+    if (throw_on > 0 && hit == throw_on) {
+        g_custom_alloc_throw_on = 0;
+        RaiseException(0xE0001446u, 0, 0, NULL);
+    }
     if (g_pBrowseCancel) {
         /* Re-enter sd_lock from inside custom allocator: deadlocks on golden if called under sd_lock! */
         void *bogus_cancel = (void *)(uintptr_t)0x10000001u;
@@ -819,6 +844,42 @@ static DWORD WINAPI stop_mdns_thread(void *arg)
     c->rc = c->stop_fn(c->h);
     SetEvent(c->done);
     return 0;
+}
+
+typedef struct SuspendProbeCtx {
+    HANDLE target;
+    HANDLE ready;
+    HANDLE done;
+    DWORD suspend_rc;
+    DWORD resume_rc;
+} SuspendProbeCtx;
+
+static DWORD WINAPI suspend_probe_thread(void *arg)
+{
+    SuspendProbeCtx *c = (SuspendProbeCtx *)arg;
+    SetEvent(c->ready);
+    c->suspend_rc = SuspendThread(c->target);
+    if (c->suspend_rc != (DWORD)-1) c->resume_rc = ResumeThread(c->target);
+    SetEvent(c->done);
+    return 0;
+}
+
+static void check_self_suspendable(const char *tag)
+{
+    HANDLE self = NULL;
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self,
+                         THREAD_SUSPEND_RESUME, FALSE, 0))
+        return;
+    SuspendProbeCtx ctx = { self, CreateEventA(NULL, TRUE, FALSE, NULL), CreateEventA(NULL, TRUE, FALSE, NULL), (DWORD)-1, (DWORD)-1 };
+    HANDLE th = CreateThread(NULL, 0, suspend_probe_thread, &ctx, 0, NULL);
+    WaitForSingleObject(ctx.ready, 1000);
+    DWORD wr = WaitForSingleObject(ctx.done, 1000);
+    CHECK(wr == WAIT_OBJECT_0 && ctx.suspend_rc != (DWORD)-1,
+          "%s self-suspend failed (wr=%lu rc=%lu) -> tt_nosuspend leaked!", tag, (unsigned long)wr, (unsigned long)ctx.suspend_rc);
+    if (th) { WaitForSingleObject(th, 500); CloseHandle(th); }
+    CloseHandle(ctx.ready);
+    CloseHandle(ctx.done);
+    CloseHandle(self);
 }
 
 static void test_dnsapi_fixes(void)
@@ -1023,6 +1084,67 @@ static void test_dnsapi_fixes(void)
 
             CHECK(g_custom_alloc_hits > 0 && g_custom_reent_ok > 0,
                   "H14L-13 custom alloc hits=%ld reent=%ld", (long)g_custom_alloc_hits, (long)g_custom_reent_ok);
+
+            /* R1 #1/#2: SEH thrown mid-build inside custom DnsApiHeapReset allocator during
+             * DnsServiceBrowse and DnsStartMulticastQuery must unwind cleanly at tt_nosuspend == 0,
+             * free the partial record via custom_dns_free, and leave cancel/stop non-deadlocking. */
+            {
+                SehSlot slot;
+                memset(&slot, 0, sizeof slot);
+                TlsSetValue(g_seh_tls, &slot);
+
+                /* Browse: 1st record (PTR) allocates, 2nd record (SRV) raises SEH */
+                LONG frees_before = g_custom_free_hits;
+                g_custom_alloc_hits = 0;
+                g_custom_alloc_throw_on = 2;
+                void *bcancel_seh = NULL;
+                slot.filter_code = 0xE0001446u;
+                slot.caught = 0;
+                if (setjmp(slot.jb) == 0) {
+                    slot.active = 1;
+                    (void)pBrowse(&br, &bcancel_seh);
+                    slot.active = 0;
+                }
+                g_custom_alloc_throw_on = 0;
+                CHECK(slot.caught == 1, "R1-dnsapi DnsServiceBrowse mid-build SEH caught");
+                CHECK(g_custom_free_hits > frees_before,
+                      "R1-dnsapi DnsServiceBrowse SEH unwind did not free partial record (frees %ld->%ld)",
+                      (long)frees_before, (long)g_custom_free_hits);
+                check_self_suspendable("R1-dnsapi-browse-seh");
+                if (bcancel_seh) {
+                    CHECK(pBrowseCancel(&bcancel_seh) == 0, "R1-dnsapi cancel browse after SEH");
+                    CHECK(WaitForSingleObject(g_browse_ev, 2000) == WAIT_OBJECT_0, "R1-dnsapi cancel browse cb after SEH");
+                }
+
+                /* StartMulticastQuery: 1st record (PTR) allocates, 2nd record (SRV) raises SEH */
+                if (pStartMdns && pStopMdns) {
+                    frees_before = g_custom_free_hits;
+                    g_custom_alloc_hits = 0;
+                    g_custom_alloc_throw_on = 2;
+                    MdnsQueryReq_T mq_seh = { 0 };
+                    MdnsQueryHandle_T mh_seh;
+                    memset(&mh_seh, 0, sizeof mh_seh);
+                    mq_seh.Version = 1;
+                    mq_seh.Query = svc_type;
+                    mq_seh.QueryType = DNS_TYPE_PTR;
+                    mq_seh.pQueryCallback = (void *)on_mdns_exit_cb;
+                    slot.filter_code = 0xE0001446u;
+                    slot.caught = 0;
+                    if (setjmp(slot.jb) == 0) {
+                        slot.active = 1;
+                        (void)pStartMdns(&mq_seh, &mh_seh);
+                        slot.active = 0;
+                    }
+                    g_custom_alloc_throw_on = 0;
+                    CHECK(slot.caught == 1, "R1-dnsapi DnsStartMulticastQuery mid-build SEH caught");
+                    CHECK(g_custom_free_hits > frees_before,
+                          "R1-dnsapi DnsStartMulticastQuery SEH unwind did not free partial record (frees %ld->%ld)",
+                          (long)frees_before, (long)g_custom_free_hits);
+                    check_self_suspendable("R1-dnsapi-mdns-seh");
+                    CHECK(pStopMdns(&mh_seh) == 0, "R1-dnsapi DnsStopMulticastQuery after SEH");
+                }
+                TlsSetValue(g_seh_tls, NULL);
+            }
 
             /* H14L-14: mdns_query_worker_thread calls ExitThread(0) -> DnsStopMulticastQuery must not deadlock */
             if (pStartMdns && pStopMdns) {

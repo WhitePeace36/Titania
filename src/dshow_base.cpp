@@ -1973,15 +1973,20 @@ void Renderer::wait_render()
 static void join_unlocking_recursive(pthread_mutex_t *m, HANDLE th)
 {
     struct Relock { pthread_mutex_t *m; unsigned depth; };
-    Relock rl{ m, 0 };
-    while (pthread_mutex_unlock(m) == 0) rl.depth++;
-    tt::UnwindUndo relock(&rl, [](void *p) {
+    Relock *rl = new (std::nothrow) Relock{ m, 0 };
+    unsigned depth = 0;
+    while (pthread_mutex_unlock(m) == 0) depth++;
+    if (rl) rl->depth = depth;
+    tt::UnwindUndo relock(rl, [](void *p) {
         auto *r = (Relock *)p;
+        if (!r) return;
         while (r->depth--) pthread_mutex_lock(r->m);
+        delete r;
     });
     thread_join(th);
     relock.end();
-    while (rl.depth--) pthread_mutex_lock(m);
+    delete rl;
+    while (depth--) pthread_mutex_lock(m);
 }
 static bool renderer_stream_now(Renderer *r, REFERENCE_TIME *out)
 {
@@ -2198,7 +2203,10 @@ void Renderer::deliver_eos()
             return;
         }
         delete ctx;
-        if (old_th) join_unlocking_recursive(&lock_, old_th);
+        if (old_th) {
+            tt_unwind_entry u(&lock_, [](void *m) { tt_mutex_unlock_unwind((pthread_mutex_t *)m); });
+            join_unlocking_recursive(&lock_, old_th);
+        }
     }
     if (state_ == State_Running && eos_ && !flushing_ && !complete_sent_) {
         complete_sent_ = true;

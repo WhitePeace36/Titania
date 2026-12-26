@@ -185,16 +185,17 @@ void async_call_unref(AsyncCall *ac)
 DWORD WINAPI async_recv_worker(void *p)
 {
     AsyncCall *ac = (AsyncCall *)p;
+    tt::UnwindUndo unref_undo(nullptr, [](void *arg) {
+        async_call_unref((AsyncCall *)arg);
+    }, /*at_end=*/false);
     tt::UnwindUndo notify_undo(nullptr, [](void *arg) {
         AsyncCall *c = (AsyncCall *)arg;
         if (!c) return;
         tt_mutex_lock_plain(&c->lock);
         c->notifying = false;
         pthread_cond_broadcast(&c->cv);
-        bool del = (--c->refs == 0);
         tt_mutex_unlock_plain(&c->lock);
-        if (del) delete c;
-    }, true);
+    }, /*at_end=*/true);
     uint8_t *rbuf = nullptr;
     uint32_t rlen = 0;
     DWORD fault = 0;
@@ -233,6 +234,7 @@ DWORD WINAPI async_recv_worker(void *p)
         ac->worker_done = true;
         ac->notifying = true;
         ac->notify_tid = pthread_self();
+        unref_undo.held(ac);
         notify_undo.held(ac);
         pthread_cond_broadcast(&ac->cv);
     }
@@ -241,6 +243,7 @@ DWORD WINAPI async_recv_worker(void *p)
         tt::ScopedLock l(ac->lock);
         ac->notifying = false;
         notify_undo.end();
+        unref_undo.end();
         pthread_cond_broadcast(&ac->cv);
     }
     async_call_unref(ac);
