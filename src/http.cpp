@@ -13,6 +13,8 @@
 #include "util/filetime.h"
 #include "util/host_clock.h"
 #include "util/guest_copy.h"
+#include "util/io_threads.h"
+#include "util/random.h"
 #include "util/url_pct.h"
 unsigned tt_tls_trust_generation(void);                                                                  /* src/crypt32.cpp */
 DWORD tt_tls_revocation(const std::vector<std::string> &ders);   /* src/crypt_chain.cpp */
@@ -873,13 +875,44 @@ struct ChunkTrack {
     }
 };
 ChunkTrack &chunk_track() { static ChunkTrack *p = new ChunkTrack; return *p; }
+struct RespTmoMap {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    std::unordered_map<const tt_http_req *, long> map;
+    void set(const tt_http_req *r, long ms)
+    {
+        pthread_mutex_lock(&mu);
+        if (ms > 0) map[r] = ms; else map.erase(r);
+        pthread_mutex_unlock(&mu);
+    }
+    long get(const tt_http_req *r)
+    {
+        pthread_mutex_lock(&mu);
+        auto it = map.find(r);
+        long v = it == map.end() ? 0 : it->second;
+        pthread_mutex_unlock(&mu);
+        return v;
+    }
+    void erase(const tt_http_req *r)
+    {
+        pthread_mutex_lock(&mu);
+        map.erase(r);
+        pthread_mutex_unlock(&mu);
+    }
+};
+RespTmoMap &resp_tmo() { static RespTmoMap *p = new RespTmoMap; return *p; }
 } // namespace
+
+void tt_http_set_resp_timeout(tt_http_req *r, long ms)
+{
+    if (r) resp_tmo().set(r, ms);
+}
 
 tt_http_req::tt_http_req() { pthread_mutex_init(&start_mu, nullptr); pthread_mutex_init(&mu, nullptr); pthread_cond_init(&cv, nullptr); }
 tt_http_req::~tt_http_req()
 {
     tt_http_stop(this);
     chunk_track().reset(this);
+    resp_tmo().erase(this);
     if (ws_curl) { ws_curl_cleanup((CURL *)ws_curl); cu.slist_free_all((curl_slist *)ws_hdrs); }   /* an upgrade nobody completed */
     box_unref(ws_box); ws_box = nullptr;
     share_unref(ws_share); ws_share = nullptr;
@@ -894,7 +927,8 @@ struct xfer {
     tt_http_req *r; CURL *h; tt_http_share *sh;
     bool full_in_mem = false, prereq_ck = false, has_app_ck = false, ck_set = false, seen_https = false, jar_enabled = true, in_head = false, hopped = false;
     bool resolved = false;
-    uint64_t start_ms = 0, ul_ms = 0, ul_chk_ms = 0;
+    uint64_t start_ms = 0, ul_ms = 0, ul_chk_ms = 0, resp_start_ms = 0;
+    long resp_hdr_ms = 0;
     curl_off_t last_ul = 0, last_dl = 0;
     uint64_t acked = 0;   /* see quiet_ms */
     uint64_t up_acked = 0;   /* what the server had taken when a waiting writer asked last */
@@ -1030,6 +1064,12 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
     size_t len = sz * n;
     pthread_mutex_lock(&r->mu);
     if (r->cancel) { pthread_mutex_unlock(&r->mu); return 0; }
+    if (((xfer *)u)->resp_hdr_ms > 0 && !r->headers_done && ((xfer *)u)->resp_start_ms &&
+        now_ms() - ((xfer *)u)->resp_start_ms > (uint64_t)((xfer *)u)->resp_hdr_ms) {
+        r->timed_out = true;
+        pthread_mutex_unlock(&r->mu);
+        return 0;
+    }
     size_t cap = r->max_resp_hdr ? r->max_resp_hdr : (1u << 20);
     if (cap > (16u << 20)) cap = (16u << 20);
     bool is_status = len >= 5 && !memcmp(p, "HTTP/", 5);
@@ -1116,6 +1156,7 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
             /* Reset DNS/start timer so a redirect to a new host enforces resolve_ms fresh */
             __atomic_store_n(&x->resolved, false, __ATOMIC_RELEASE);
             x->start_ms = now_ms();
+    x->resp_hdr_ms = resp_tmo().get(r);
         } else if (!interim) {
             bool is_chunked = false, is_encoded = false;
             for (const auto &h : r->resp) {
@@ -1218,7 +1259,7 @@ size_t on_upload(char *p, size_t sz, size_t n, void *u)
     size_t k = r->up.size() - r->up_pos;
     if (!k && !r->chunked_upload && r->upload_eof && r->up_sent < r->upload_total) {
         if (r->err == TT_HTTP_OK) {
-            if (r->headers_done) r->cut_short = true;
+            if (r->headers_done || r->auth_wait) r->cut_short = true;
             else r->err = TT_HTTP_RESET;
         }
         pthread_mutex_unlock(&r->mu);
@@ -1228,7 +1269,9 @@ size_t on_upload(char *p, size_t sz, size_t n, void *u)
     if (k) {
         memcpy(p, r->up.data() + r->up_pos, k);
         r->up_pos += k; r->up_sent += k;
-        r->last_data_ms = now_ms();
+        uint64_t tnow = now_ms();
+        r->last_data_ms = tnow;
+        ((xfer *)u)->resp_start_ms = tnow;
     }
     drop_sent(r);
     pthread_cond_broadcast(&r->cv);
@@ -1309,6 +1352,15 @@ bool check_timeouts(xfer *x, uint64_t now, curl_off_t ultotal = 0, curl_off_t ul
                 else if (now - x->ul_ms > (uint64_t)sm) { r->timed_out = true; return true; }
             } else if (now - x->ul_ms > (uint64_t)sm) { r->timed_out = true; return true; }
         }
+    }
+    bool still_up = (r->chunked_upload && !r->upload_eof) ||
+                    (!x->full_in_mem && r->upload_total > 0 && r->up_sent < r->upload_total) ||
+                    (uploading && ((ultotal > 0 && ulnow < ultotal) || x->last_ul < (curl_off_t)r->upload_total));
+    if (still_up) x->resp_start_ms = now;
+    else if (x->resp_hdr_ms > 0 && r->sent && !r->headers_done && !r->paused && x->resp_start_ms &&
+             now - x->resp_start_ms > (uint64_t)x->resp_hdr_ms) {
+        r->timed_out = true;
+        return true;
     }
     long rm = (r->headers_done && r->data_recv_ms > 0)
             ? (r->recv_ms > 0 ? std::min(r->recv_ms, r->data_recv_ms) : r->data_recv_ms)
@@ -1428,7 +1480,7 @@ int on_prereq(void *u, char *primary_ip, char *local_ip, int primary_port, int l
     bool cancel = r->cancel;
     uint64_t t0 = now_ms();
     r->last_data_ms = t0;   /* the stall timer starts when the request goes out, not during a slow callback */
-    x->ul_ms = t0; x->ul_chk_ms = t0;
+    x->ul_ms = t0; x->ul_chk_ms = t0; x->resp_start_ms = t0;
     tcp_info ti0{};
     if (tcp_state(x, ti0)) x->acked = ti0.tcpi_bytes_acked;
     pthread_mutex_unlock(&r->mu);
@@ -1602,6 +1654,7 @@ CURLcode perform(tt_http_req *r, CURL *h, tt_http_share_box *b, xfer *x)
         if (aq <= 0) return aq < 0 ? CURLE_OPERATION_TIMEDOUT : CURLE_ABORTED_BY_CALLBACK;
     }
     x->start_ms = now_ms();
+    x->resp_hdr_ms = resp_tmo().get(r);
     CURLM *m = nullptr;
     if (cu.multi_init && !r->websocket) m = b ? box_take_multi(b, origin) : multi_new();
     if (m && cu.multi_add_handle(m, h) != CURLM_OK) { cu.multi_cleanup(m); m = nullptr; }
@@ -1635,7 +1688,7 @@ CURLcode perform(tt_http_req *r, CURL *h, tt_http_share_box *b, xfer *x)
             int64_t rem = (int64_t)r->resolve_ms - (int64_t)(now - x->start_ms);
             poll_ms = rem <= 0 ? 1 : (int)std::min<int64_t>(poll_ms, rem);
         }
-        cap_ms(r->send_ms); cap_ms(r->data_send_ms); cap_ms(r->recv_ms); cap_ms(r->data_recv_ms);
+        cap_ms(r->send_ms); cap_ms(r->data_send_ms); cap_ms(r->recv_ms); cap_ms(r->data_recv_ms); cap_ms(x->resp_hdr_ms);
         if (cu.multi_poll(m, nullptr, 0, poll_ms, nullptr) != CURLM_OK) break;
     }
     pthread_mutex_lock(&r->mu);
@@ -1719,6 +1772,7 @@ void transfer_one(tt_http_req *r)
     std::string lc = (x.jar_enabled && sh && !use_prereq_ck) ? long_cookies_for(sh, r->url.c_str()) : std::string();
     std::string manual_app_ck;
     for (auto &kv : r->headers) {
+        if (r->chunked_upload && ieq(kv.first, "Content-Length")) continue;
         if (ieq(kv.first, "Cookie")) {
             if (use_prereq_ck) {
                 x.has_app_ck = true;
@@ -2031,7 +2085,16 @@ bool xfer_submit(tt_http_req *r)
 }
 } // namespace
 
-/* ---- WebSocket connection ---- */
+/* ---- WebSocket connection & shared RFC 6455 framing ---- */
+static constexpr DWORD MAX_WS_FRAME_LEN_ = 64u << 20;
+enum { WS_OP_CONT_ = 0, WS_OP_TEXT_ = 1, WS_OP_BINARY_ = 2, WS_OP_CLOSE_ = 8, WS_OP_PING_ = 9, WS_OP_PONG_ = 10 };
+enum { WS_ST_OPEN_ = 0, WS_ST_SHUTDOWN_ = 1, WS_ST_CLOSED_ = 2 };
+enum { WS_BT_BINARY_MSG_ = 0, WS_BT_BINARY_FRAG_ = 1, WS_BT_UTF8_MSG_ = 2, WS_BT_UTF8_FRAG_ = 3, WS_BT_CLOSE_ = 4 };
+static constexpr DWORD WS_ERR_CONN_ = 12030u;
+static constexpr DWORD WS_ERR_PROTO_ = 12152u;
+static constexpr DWORD WS_ERR_INVAL_OP_ = 4317u;
+static constexpr DWORD WS_ERR_INVAL_BUF_ = 1784u;
+
 struct tt_ws_conn {
     CURL *h; curl_slist *hl; tt_http_share *share = nullptr; tt_http_share_box *box = nullptr; int fd, wake;
     pthread_mutex_t io = PTHREAD_MUTEX_INITIALIZER;   /* libcurl calls, never held while waiting */
@@ -2043,6 +2106,18 @@ struct tt_ws_conn {
      * long as the server sends KeyUpdates. */
     void *in = nullptr, *out = nullptr;
     bool eof = false;
+    /* RFC 6455 framing state (shared by WinHTTP and WinINet WebSocket APIs) */
+    std::atomic<int> state{ WS_ST_OPEN_ };
+    pthread_mutex_t send_mu = PTHREAD_MUTEX_INITIALIZER;   /* guards sending_/send_cancelled/send_frag; never held across blocking send */
+    pthread_cond_t send_cv = PTHREAD_COND_INITIALIZER;
+    tt_io_threads sending_;
+    bool send_cancelled = false;
+    int send_frag = 0;                                     /* 0 none, WS_OP_BINARY_ / WS_OP_TEXT_ */
+    std::string rbuf; size_t rpos = 0;
+    uint64_t frame_left = 0; bool frame_fin = true; int msg_op = 0; DWORD proto_err = 0;
+    pthread_mutex_t close_mu = PTHREAD_MUTEX_INITIALIZER;
+    std::atomic<bool> close_received{ false }; DWORD close_err = 0; USHORT close_status = 1005; std::string close_reason;
+    std::atomic<bool> recv_pending{ false }, send_pending{ false };
 };
 static void ws_own_bios(tt_ws_conn *c, const std::string &proxy)
 {
@@ -2192,6 +2267,10 @@ void tt_ws_cancel(tt_ws_conn *c)
 {
     c->cancelled = true;
     if (c->wake >= 0) { uint64_t one = 1; ssize_t w = write(c->wake, &one, sizeof one); (void)w; }
+    pthread_mutex_lock(&c->send_mu);
+    c->send_cancelled = true;
+    pthread_cond_broadcast(&c->send_cv);
+    pthread_mutex_unlock(&c->send_mu);
 }
 void tt_ws_free(tt_ws_conn *c)
 {
@@ -2203,8 +2282,258 @@ void tt_ws_free(tt_ws_conn *c)
     box_unref(c->box);
     share_unref(c->share);
     if (c->wake >= 0) close(c->wake);
+    pthread_cond_destroy(&c->send_cv);
+    pthread_mutex_destroy(&c->send_mu);
+    pthread_mutex_destroy(&c->close_mu);
     pthread_mutex_destroy(&c->io);
     delete c;
+}
+
+static bool ws_read_exact(tt_ws_conn *c, void *p, size_t n)
+{
+    char *o = (char *)p;
+    while (n) {
+        if (c->rpos == c->rbuf.size()) {
+            c->rbuf.resize(16384); c->rpos = 0;
+            long k = tt_ws_recv_some(c, &c->rbuf[0], c->rbuf.size());
+            if (k <= 0) { c->rbuf.clear(); return false; }
+            c->rbuf.resize((size_t)k);
+        }
+        size_t k = std::min(n, c->rbuf.size() - c->rpos);
+        memcpy(o, c->rbuf.data() + c->rpos, k);
+        c->rpos += k; o += k; n -= k;
+    }
+    return true;
+}
+char *tt_ws_build_frame(int op, bool fin, const void *p, size_t n, size_t *flen)
+{
+    char *f = (n <= MAX_WS_FRAME_LEN_ && n <= SIZE_MAX - 14) ? (char *)malloc(n + 14) : nullptr;
+    if (!f) return nullptr;
+    size_t at = 0;
+    f[at++] = (char)((fin ? 0x80 : 0) | op);
+    if (n < 126) f[at++] = (char)(0x80 | n);
+    else if (n < 65536) { f[at++] = (char)(0x80 | 126); f[at++] = (char)(n >> 8); f[at++] = (char)n; }
+    else { f[at++] = (char)(0x80 | 127); for (int i = 7; i >= 0; i--) f[at++] = (char)((uint64_t)n >> (8 * i)); }
+    BYTE key[4];
+    if (!tt_getrandom_full(key, sizeof key)) { uint64_t t = tt_qpc_100ns(); memcpy(key, &t, 4); }
+    memcpy(f + at, key, 4); at += 4;
+    BYTE *d = (BYTE *)f + at;
+    if (n) memcpy(d, p, n);
+    uint32_t k32; memcpy(&k32, key, 4);
+    uint64_t k64 = (uint64_t)k32 << 32 | k32;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, d + i, 8); v ^= k64; memcpy(d + i, &v, 8); }
+    for (; i < n; i++) d[i] ^= key[i & 3];
+    *flen = at + n;
+    return f;
+}
+static bool ws_send_turn_(tt_ws_conn *c)
+{
+    while (!c->sending_.idle() && !c->send_cancelled) {
+        c->sending_.drop_ended([c](pid_t) { c->send_cancelled = true; });
+        if (!c->send_cancelled) tt_cond_wait_look(&c->send_cv, &c->send_mu);
+    }
+    return !c->send_cancelled;
+}
+bool tt_ws_send_begin(tt_ws_conn *c)
+{
+    pthread_mutex_lock(&c->send_mu);
+    if (!ws_send_turn_(c)) { pthread_mutex_unlock(&c->send_mu); return false; }
+    c->sending_.enter();
+    pthread_mutex_unlock(&c->send_mu);
+    return true;
+}
+void tt_ws_send_end(tt_ws_conn *c)
+{
+    pthread_mutex_lock(&c->send_mu);
+    c->sending_.leave(tt_current()->tid);
+    pthread_cond_broadcast(&c->send_cv);
+    pthread_mutex_unlock(&c->send_mu);
+}
+DWORD tt_ws_send_built(tt_ws_conn *c, char *f, size_t len)
+{
+    bool ok = false;
+    if (tt_ws_send_begin(c)) {
+        ok = tt_ws_send_all(c, f, len);
+        tt_ws_send_end(c);
+    }
+    free(f);
+    return ok ? 0 : WS_ERR_CONN_;
+}
+static DWORD ws_send_frame_(tt_ws_conn *c, int op, bool fin, const void *p, size_t n)
+{
+    size_t len; char *f = tt_ws_build_frame(op, fin, p, n, &len);
+    return f ? tt_ws_send_built(c, f, len) : ERROR_NOT_ENOUGH_MEMORY;
+}
+DWORD tt_ws_send_close(tt_ws_conn *c, USHORT status, const void *reason, DWORD len)
+{
+    char b[125];
+    size_t n = 0;
+    if (status != 1005) { b[0] = (char)(status >> 8); b[1] = (char)status; if (len) memcpy(b + 2, reason, len); n = 2 + len; }
+    return ws_send_frame_(c, WS_OP_CLOSE_, true, b, n);
+}
+static bool ws_type_ok_(int frag, DWORD type)
+{
+    if (type > WS_BT_UTF8_FRAG_) return false;
+    bool text = type >= WS_BT_UTF8_MSG_;
+    return !frag || (frag == WS_OP_TEXT_) == text;
+}
+DWORD tt_ws_send_sync(tt_ws_conn *c, DWORD type, const void *snap, DWORD len)
+{
+    if (type > WS_BT_UTF8_FRAG_) return ERROR_INVALID_PARAMETER;
+    bool text = type >= WS_BT_UTF8_MSG_, fin = type == WS_BT_BINARY_MSG_ || type == WS_BT_UTF8_MSG_;
+    pthread_mutex_lock(&c->send_mu);
+    if (!ws_send_turn_(c)) { pthread_mutex_unlock(&c->send_mu); return WS_ERR_CONN_; }
+    if (c->state.load() != WS_ST_OPEN_ || c->close_received) { pthread_mutex_unlock(&c->send_mu); return WS_ERR_INVAL_OP_; }
+    if (!ws_type_ok_(c->send_frag, type)) { pthread_mutex_unlock(&c->send_mu); return ERROR_INVALID_PARAMETER; }
+    int op = c->send_frag ? WS_OP_CONT_ : text ? WS_OP_TEXT_ : WS_OP_BINARY_;
+    size_t flen; char *f = tt_ws_build_frame(op, fin, snap, len, &flen);
+    if (!f) { pthread_mutex_unlock(&c->send_mu); return ERROR_NOT_ENOUGH_MEMORY; }
+    c->send_frag = fin ? 0 : (text ? WS_OP_TEXT_ : WS_OP_BINARY_);
+    c->sending_.enter();
+    pthread_mutex_unlock(&c->send_mu);
+    bool ok = tt_ws_send_all(c, f, flen);
+    tt_ws_send_end(c);
+    free(f);
+    return ok ? 0 : WS_ERR_CONN_;
+}
+DWORD tt_ws_send_async_begin(tt_ws_conn *c, DWORD type, const void *snap, DWORD len, char **out_f, size_t *out_flen, int *out_prev_frag)
+{
+    if (type > WS_BT_UTF8_FRAG_) return ERROR_INVALID_PARAMETER;
+    bool text = type >= WS_BT_UTF8_MSG_, fin = type == WS_BT_BINARY_MSG_ || type == WS_BT_UTF8_MSG_;
+    if (c->state.load() != WS_ST_OPEN_ || c->close_received) return WS_ERR_INVAL_OP_;
+    if (c->send_pending.exchange(true)) return WS_ERR_INVAL_OP_;
+    if (!ws_type_ok_(c->send_frag, type)) { c->send_pending = false; return ERROR_INVALID_PARAMETER; }
+    int op = c->send_frag ? WS_OP_CONT_ : text ? WS_OP_TEXT_ : WS_OP_BINARY_;
+    char *f = tt_ws_build_frame(op, fin, snap, len, out_flen);
+    if (!f) { c->send_pending = false; return ERROR_NOT_ENOUGH_MEMORY; }
+    *out_prev_frag = c->send_frag;
+    c->send_frag = fin ? 0 : (text ? WS_OP_TEXT_ : WS_OP_BINARY_);
+    *out_f = f;
+    return 0;
+}
+void tt_ws_send_async_abort(tt_ws_conn *c, char *f, int prev_frag)
+{
+    c->send_frag = prev_frag;
+    free(f);
+    c->send_pending = false;
+}
+void tt_ws_send_async_done(tt_ws_conn *c) { c->send_pending = false; }
+DWORD tt_ws_recv_try_begin(tt_ws_conn *c)
+{
+    if (c->state.load() == WS_ST_CLOSED_ || c->close_received) return WS_ERR_INVAL_OP_;
+    if (c->recv_pending.exchange(true)) return WS_ERR_INVAL_OP_;
+    return 0;
+}
+void tt_ws_recv_end(tt_ws_conn *c) { c->recv_pending = false; }
+DWORD tt_ws_recv_frame(tt_ws_conn *c, void *buf, DWORD len, DWORD *got, DWORD *type, bool guest)
+{
+    *got = 0;
+    if (c->proto_err) return c->proto_err;
+    auto bad = [c] { return c->proto_err = WS_ERR_PROTO_; };
+    while (!c->frame_left) {
+        BYTE h[2];
+        if (!ws_read_exact(c, h, 2)) return WS_ERR_CONN_;
+        int op = h[0] & 15; bool fin = h[0] & 0x80;
+        if ((h[0] & 0x70) || (h[1] & 0x80)) return bad();
+        uint64_t n = h[1] & 127;
+        if (n == 126) { BYTE e[2]; if (!ws_read_exact(c, e, 2)) return WS_ERR_CONN_; n = (uint64_t)e[0] << 8 | e[1]; }
+        else if (n == 127) { BYTE e[8]; if (!ws_read_exact(c, e, 8)) return WS_ERR_CONN_; if (e[0] & 0x80) return bad(); n = 0; for (BYTE ch : e) n = n << 8 | ch; }
+        if (op >= 8) {
+            if (n > 125 || !fin) return bad();
+            BYTE pl[125];
+            if (!ws_read_exact(c, pl, (size_t)n)) return WS_ERR_CONN_;
+            if (op == WS_OP_PING_) { if (c->state.load() == WS_ST_OPEN_ || !c->close_received) ws_send_frame_(c, WS_OP_PONG_, true, pl, (size_t)n); continue; }
+            if (op == WS_OP_PONG_) continue;
+            if (op != WS_OP_CLOSE_) return bad();
+            DWORD ce = 0;
+            pthread_mutex_lock(&c->close_mu);
+            if (!c->close_received.load(std::memory_order_relaxed)) {
+                if (n == 1) c->close_err = WS_ERR_PROTO_;
+                else if (n >= 2) { c->close_status = (USHORT)(pl[0] << 8 | pl[1]); c->close_reason.assign((const char *)pl + 2, (size_t)n - 2); }
+                else c->close_status = 1005;
+                c->close_received.store(true, std::memory_order_release);
+            }
+            ce = c->close_err;
+            pthread_mutex_unlock(&c->close_mu);
+            *type = WS_BT_CLOSE_;
+            return ce;
+        }
+        if (op == WS_OP_TEXT_ || op == WS_OP_BINARY_) { if (c->msg_op) return bad(); c->msg_op = op; }
+        else if (op != WS_OP_CONT_ || !c->msg_op) return bad();
+        c->frame_left = n; c->frame_fin = fin;
+        if (!n) break;
+    }
+    DWORD k = (DWORD)std::min<uint64_t>(len, c->frame_left);
+    if (k) {
+        if (guest) {
+            BYTE chunk[16384];
+            DWORD off = 0;
+            while (off < k) {
+                DWORD n = std::min<DWORD>(k - off, (DWORD)sizeof chunk);
+                if (!ws_read_exact(c, chunk, n)) return WS_ERR_CONN_;
+                c->frame_left -= n;
+                if (!tt_poke_copy((BYTE *)buf + off, chunk, n)) {
+                    if (c->frame_fin && !c->frame_left) c->msg_op = 0;
+                    return WS_ERR_INVAL_BUF_;
+                }
+                off += n;
+            }
+        } else {
+            if (!ws_read_exact(c, buf, k)) return WS_ERR_CONN_;
+            c->frame_left -= k;
+        }
+    }
+    bool last = c->frame_fin && !c->frame_left;
+    bool text = c->msg_op == WS_OP_TEXT_;
+    *got = k;
+    *type = last ? (text ? WS_BT_UTF8_MSG_ : WS_BT_BINARY_MSG_) : (text ? WS_BT_UTF8_FRAG_ : WS_BT_BINARY_FRAG_);
+    if (last) c->msg_op = 0;
+    return 0;
+}
+DWORD tt_ws_close_wait(tt_ws_conn *c)
+{
+    char sink[4096];
+    while (!c->close_received) {
+        DWORD got, type;
+        if (DWORD e = tt_ws_recv_frame(c, sink, sizeof sink, &got, &type, false)) return e;
+    }
+    pthread_mutex_lock(&c->close_mu);
+    DWORD ce = c->close_err;
+    pthread_mutex_unlock(&c->close_mu);
+    return ce;
+}
+DWORD tt_ws_shutdown_try_begin(tt_ws_conn *c)
+{
+    int open = WS_ST_OPEN_;
+    return c->state.compare_exchange_strong(open, WS_ST_SHUTDOWN_) ? 0 : WS_ERR_INVAL_OP_;
+}
+void tt_ws_shutdown_undo(tt_ws_conn *c)
+{
+    int shut = WS_ST_SHUTDOWN_;
+    c->state.compare_exchange_strong(shut, WS_ST_OPEN_);
+}
+int tt_ws_close_exchange(tt_ws_conn *c) { return c->state.exchange(WS_ST_CLOSED_); }
+DWORD tt_ws_close_sync(tt_ws_conn *c, USHORT status, const void *reason, DWORD len)
+{
+    if (c->recv_pending.exchange(true)) return WS_ERR_INVAL_OP_;
+    int prev = c->state.exchange(WS_ST_CLOSED_);
+    DWORD e = WS_ERR_INVAL_OP_;
+    if (prev != WS_ST_CLOSED_) {
+        e = prev == WS_ST_OPEN_ ? tt_ws_send_close(c, status, reason, len) : 0;
+        if (!e) e = tt_ws_close_wait(c);
+    }
+    c->recv_pending = false;
+    return e;
+}
+DWORD tt_ws_query_close(tt_ws_conn *c, USHORT *status, std::string &reason)
+{
+    pthread_mutex_lock(&c->close_mu);
+    if (!c->close_received.load(std::memory_order_acquire)) { pthread_mutex_unlock(&c->close_mu); return WS_ERR_INVAL_OP_; }
+    DWORD ce = c->close_err;
+    if (!ce) { *status = c->close_status; reason = c->close_reason; }
+    pthread_mutex_unlock(&c->close_mu);
+    return ce;
 }
 
 void tt_http_set_upload_size(tt_http_req *r, uint64_t optlen, DWORD total, bool allow_ignore_ff)

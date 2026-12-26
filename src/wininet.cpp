@@ -12,10 +12,20 @@
  */
 #include "http.h"
 void tt_http_set_upload_size(tt_http_req *r, uint64_t optlen, DWORD total, bool allow_ignore_ff);   /* src/http.cpp */
+DWORD tt_ws_send_sync(tt_ws_conn *c, DWORD type, const void *snap, DWORD len);                      /* src/http.cpp */
+DWORD tt_ws_recv_try_begin(tt_ws_conn *c);                                                          /* src/http.cpp */
+void tt_ws_recv_end(tt_ws_conn *c);                                                                 /* src/http.cpp */
+DWORD tt_ws_recv_frame(tt_ws_conn *c, void *buf, DWORD len, DWORD *got, DWORD *type, bool guest);   /* src/http.cpp */
+DWORD tt_ws_shutdown_try_begin(tt_ws_conn *c);                                                      /* src/http.cpp */
+DWORD tt_ws_send_close(tt_ws_conn *c, USHORT status, const void *reason, DWORD len);                /* src/http.cpp */
+DWORD tt_ws_close_sync(tt_ws_conn *c, USHORT status, const void *reason, DWORD len);                /* src/http.cpp */
+DWORD tt_ws_query_close(tt_ws_conn *c, USHORT *status, std::string &reason);                        /* src/http.cpp */
 #include "crypt_int.h"
 #include "nls.h"
 #include "util/stdcall_takes.h"
 #include "util/ascii.h"
+#include "util/base64.h"
+#include "util/code_ptr.h"
 #include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/flock_ns.h"
@@ -28,6 +38,7 @@ void tt_http_set_upload_size(tt_http_req *r, uint64_t optlen, DWORD total, bool 
 #include "util/k32_alloc.h"
 #include "util/poll_eintr.h"
 #include "util/proxy_list.h"
+#include "util/random.h"
 #include "util/rwlock.h"
 #include "util/save_beside.h"
 #include "util/url_pct.h"
@@ -302,6 +313,7 @@ struct inet {
     std::string host; WORD port = 0; DWORD service = 3;            /* connect */
     std::string user, pass, proxy_user, proxy_pass;                /* connect, request (its own win); mu */
     std::string verb, url; bool secure = false;                     /* request */
+    bool ws_upgrade = false;                                        /* request: INTERNET_OPTION_UPGRADE_TO_WEB_SOCKET (126) */
     std::atomic<bool> send_ex_failed{false};
     std::atomic<int> writes{0};          /* InternetWriteFile calls whose job waits for the network: a later one goes behind them */
     std::atomic<bool> received{false};   /* request: HttpSendRequest / HttpEndRequest got the headers; cleared by the next send */
@@ -412,7 +424,7 @@ void notify(inet *h, DWORD status, void *info, DWORD len)
     status_cb cb = h->cb;
     DWORD_PTR ctx = h->ctx;
     pthread_mutex_unlock(&h->mu);
-    if (cb && ctx) { tt::AppCall app; cb(h->self, ctx, status, info, len); }
+    if (cb && ctx && tt_code_callable((const void *)cb)) { tt::AppCall app; cb(h->self, ctx, status, info, len); }
 }
 void complete(inet *h, DWORD_PTR result, DWORD error)
 {
@@ -541,7 +553,7 @@ void created(inet *h)
     status_cb cb = h->cb;
     DWORD_PTR ctx = h->ctx;
     pthread_mutex_unlock(&h->mu);
-    if (cb && ctx) {
+    if (cb && ctx && tt_code_callable((const void *)cb)) {
         /* Win11 delivers INTERNET_STATUS_HANDLE_CREATED on both sync and async sessions,
          * passing the parent handle as hInternet and the newly created handle in lpvStatusInformation. */
         void *parent_h = h->parent ? h->parent->self : h->self;
@@ -626,12 +638,24 @@ bool start(inet *h, const std::string &extra_headers, const void *body, DWORD bo
     tt_http_req *r = h->req;
     pthread_mutex_lock(&r->start_mu);
     if (__atomic_load_n(&h->closed, __ATOMIC_SEQ_CST)) { pthread_mutex_unlock(&r->start_mu); tt_set_last_error(ERR(17) /* OPERATION_CANCELLED */); return false; }
+    bool ws_up = false;
     pthread_mutex_lock(&h->mu);
     if (!extra_headers.empty()) tt_http_add_headers(h->headers, extra_headers, 0xA0000000u /* ADD | REPLACE */);
     if (h->flags & 0x00400000 /* KEEP_CONNECTION */) {   /* Win11 asks for it only then, unless the app set its own (ADD_IF_NEW) */
         bool have = false;
         for (auto &kv : h->headers) have = have || !tt_ascii_strcasecmp(kv.first.c_str(), "Connection");
         if (!have) h->headers.emplace_back("Connection", "Keep-Alive");
+    }
+    ws_up = h->ws_upgrade;
+    if (!ws_up) {
+        for (auto &kv : h->headers)
+            if (!tt_ascii_strcasecmp(kv.first.c_str(), "Upgrade") && !tt_ascii_strcasecmp(kv.second.c_str(), "websocket")) { ws_up = true; break; }
+    }
+    if (h->ws_upgrade) {
+        uint8_t nonce[16] = {};
+        tt_getrandom_full(nonce, sizeof nonce);
+        std::string key = tt_base64_encode(nonce, sizeof nonce);
+        tt_http_add_headers(h->headers, "Sec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n", 0xA0000000u, true);
     }
     pthread_mutex_unlock(&h->mu);
     tt_http_stop(r);
@@ -664,6 +688,7 @@ bool start(inet *h, const std::string &extra_headers, const void *body, DWORD bo
     r->send_ms = h->send_ms; r->data_send_ms = h->data_send_ms; r->data_recv_ms = h->data_recv_ms;
     { pthread_mutex_lock(&g_opt_mu); r->max_conns = g_max_conns[0]; pthread_mutex_unlock(&g_opt_mu); }
     r->share = tt_http_share_global();
+    r->websocket = ws_up;
     r->want_tls = true;   /* the secure-server cache records every https response, also after an http -> https redirect */
     if (streamed) tt_http_set_upload_size(r, body_len, total, false);
     else { r->chunked_upload = false; r->upload_total = total < body_len ? body_len : total; }
@@ -1367,20 +1392,24 @@ static void *inet_connect(void *s, const std::string &host, WORD port, const std
 }
 static WINAPI HANDLE tt_InternetConnectW(HANDLE s, const WCHAR *h, WORD p, const WCHAR *u, const WCHAR *pw, DWORD sv, DWORD f, DWORD_PTR c)
 {
-    if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    std::string hs = u8(h);
+    size_t hlen = 0, ulen = 0;
+    if (!h || !tt_safe_cwcsnlen(h, 65536, &hlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    std::string hs = u8(h, (int)hlen);
     if (hs.empty()) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return nullptr; }
     if (hs.find('\\') != std::string::npos) { tt_set_last_error(ERROR_INTERNET_INVALID_URL); return nullptr; }
+    if (u && !tt_safe_cwcsnlen(u, 65536, &ulen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     std::string pws; tt_wipe_on_exit wipe{ pws };
     if (!safe_secret(pw, pws)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    return inet_connect(s, hs, p, u8(u), pws, sv, f, c);
+    return inet_connect(s, hs, p, u ? u8(u, (int)ulen) : std::string(), pws, sv, f, c);
 }
 static WINAPI HANDLE tt_InternetConnectA(HANDLE s, const char *h, WORD p, const char *u, const char *pw, DWORD sv, DWORD f, DWORD_PTR c)
 {
-    if (!h || !tt_mem_readable(h, 1) || !*h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    size_t hlen = 0, ulen = 0;
+    if (!h || !tt_safe_cstrnlen(h, 65536, &hlen) || !hlen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (u && !tt_safe_cstrnlen(u, 65536, &ulen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     std::string pws; tt_wipe_on_exit wipe{ pws };
     if (!safe_secret(pw, pws)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    return inet_connect(s, a8(h), p, a8(u), pws, sv, f, c);
+    return inet_connect(s, a8(h, (int)hlen), p, u ? a8(u, (int)ulen) : std::string(), pws, sv, f, c);
 }
 
 static href open_request_from(inet *ch, const std::string &verb, const std::string &object, const std::string &referrer, const std::string &accept, DWORD flags, DWORD_PTR ctx)
@@ -1963,13 +1992,35 @@ static WINAPI BOOL tt_InternetQueryDataAvailable(HANDLE r, DWORD *avail, DWORD f
     if (!ready(h.get())) return FALSE;
     size_t k = tt_http_avail(h->req, false);
     if (k || tt_http_is_done(h->req)) { if (avail) *avail = (DWORD)(k > 0xFFFFFFFFu ? 0xFFFFFFFFu : k); return TRUE; }
-    if (!h->async) { k = tt_http_avail(h->req, true); if (avail) *avail = (DWORD)k; return TRUE; }
+    if (!h->async) {
+        k = tt_http_avail(h->req, true);
+        DWORD dk = (DWORD)(k > 0xFFFFFFFFu ? 0xFFFFFFFFu : k);
+        if (avail && !tt_poke(avail, dk)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        return TRUE;
+    }
     inet *hp = h.get();
     hp->busy++;
     if (!post_job(hp, [hp, avail] {
+        pthread_mutex_lock(&hp->mu);
+        if (hp->io_closing || __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_unlock(&hp->mu);
+            hp->busy--;
+            return;
+        }
+        hp->io.enter();
+        pthread_mutex_unlock(&hp->mu);
+
         size_t a = tt_http_avail(hp->req, true);
-        if (avail) *avail = (DWORD)a;
-        complete(hp, 1, (DWORD)a);   /* WinINet reports the byte count in dwError */
+        DWORD da = (DWORD)(a > 0xFFFFFFFFu ? 0xFFFFFFFFu : a);
+        bool cancelled = __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) || tt_http_get_err(hp->req) == TT_HTTP_CANCELLED;
+        bool poke_ok = true;
+        if (!cancelled && avail) poke_ok = tt_poke(avail, da);
+
+        pthread_mutex_lock(&hp->mu);
+        hp->io_leave();
+        pthread_mutex_unlock(&hp->mu);
+
+        if (!cancelled) complete(hp, poke_ok ? 1 : 0, poke_ok ? da : (DWORD)ERROR_INVALID_PARAMETER);   /* WinINet reports the byte count in dwError */
         hp->busy--;
     })) {
         hp->busy--;
@@ -2924,6 +2975,10 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
         pthread_mutex_unlock(&h->mu);
     } break;
     case 65: h->decoding = v != 0; break;
+    case 126: /* INTERNET_OPTION_UPGRADE_TO_WEB_SOCKET */
+        if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
+        h->ws_upgrade = true;
+        break;
     case 28: case 29: case 43: case 44: {   /* USERNAME, PASSWORD, PROXY_USERNAME, PROXY_PASSWORD: for the next send. NUL-terminated as 41 */
         std::string t; tt_wipe_on_exit wipe{ t };   /* (then the old one) */
         if (!safe_secret((const C *)buf, t)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -2964,6 +3019,7 @@ static WINAPI BOOL tt_InternetSetOptionExA(HANDLE h, DWORD opt, void *buf, DWORD
 static void *set_callback(void *hh, void *cb)
 {
     if (!hh) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return (void *)(LONG_PTR)-1; }
+    if (cb && !tt_code_callable(cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (void *)(LONG_PTR)-1; }
     href h = get(hh);
     if (!h) return (void *)(LONG_PTR)-1;   /* INTERNET_INVALID_STATUS_CALLBACK */
     pthread_mutex_lock(&h->mu);
@@ -3106,8 +3162,36 @@ static void *open_url(void *s, const std::string &url, const std::string &hdrs, 
     tt_set_last_error(ERROR_IO_PENDING);
     return nullptr;
 }
-static WINAPI HANDLE tt_InternetOpenUrlW(HANDLE s, const WCHAR *u, const WCHAR *h, DWORD n, DWORD f, DWORD_PTR c) { return open_url(s, u8(u), u8(h, n == (DWORD)-1 || !h ? -1 : (int)n), f, c); }
-static WINAPI HANDLE tt_InternetOpenUrlA(HANDLE s, const char *u, const char *h, DWORD n, DWORD f, DWORD_PTR c) { return open_url(s, a8(u), araw(h, n == (DWORD)-1 || !h ? -1 : (int)n), f, c); }
+static WINAPI HANDLE tt_InternetOpenUrlW(HANDLE s, const WCHAR *u, const WCHAR *h, DWORD n, DWORD f, DWORD_PTR c)
+{
+    size_t ulen = 0, hlen = 0;
+    if (u && !tt_safe_cwcsnlen(u, 1u << 20, &ulen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (h) {
+        if (n == (DWORD)-1) {
+            if (!tt_safe_cwcsnlen(h, 16u << 20, &hlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+        } else if (n > (16u << 20) || (n && !tt_mem_readable(h, (size_t)n * sizeof(WCHAR)))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+        } else {
+            hlen = n;
+        }
+    }
+    return open_url(s, u ? u8(u, (int)ulen) : std::string(), h && hlen ? u8(h, (int)hlen) : std::string(), f, c);
+}
+static WINAPI HANDLE tt_InternetOpenUrlA(HANDLE s, const char *u, const char *h, DWORD n, DWORD f, DWORD_PTR c)
+{
+    size_t ulen = 0, hlen = 0;
+    if (u && !tt_safe_cstrnlen(u, 1u << 20, &ulen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (h) {
+        if (n == (DWORD)-1) {
+            if (!tt_safe_cstrnlen(h, 16u << 20, &hlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+        } else if (n > (16u << 20) || (n && !tt_mem_readable(h, (size_t)n))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+        } else {
+            hlen = n;
+        }
+    }
+    return open_url(s, u ? a8(u, (int)ulen) : std::string(), h && hlen ? araw(h, (int)hlen) : std::string(), f, c);
+}
 
 /* ---- URL cracking ---- */
 template <class C> using url_components = tt_url_components<C>;
@@ -8869,13 +8953,9 @@ struct HttpPushObj {
 };
 struct InetWsObj {
     uint32_t magic = 0x53574E49u;
-    pthread_mutex_t send_mu = PTHREAD_MUTEX_INITIALIZER;
     tt_ws_conn *conn = nullptr;
-    USHORT close_status = 1000;
-    std::string close_reason;
     bool closed = false;
     int refs = 1;
-    ~InetWsObj() { pthread_mutex_destroy(&send_mu); }
 };
 pthread_mutex_t g_inet_ext_mu = PTHREAD_MUTEX_INITIALIZER;
 std::map<uintptr_t, HttpDepObj *> *g_dep_handles;
@@ -8907,7 +8987,7 @@ static bool inet_close_ws_handle(HANDLE hh)
         if (it != g_ws_handles->end()) {
             ws = it->second;
             g_ws_handles->erase(it);
-            ws->closed = true;
+            __atomic_store_n(&ws->closed, true, __ATOMIC_RELEASE);
             if (ws->conn) tt_ws_cancel(ws->conn);
         }
     }
@@ -9577,127 +9657,92 @@ static WINAPI void *tt_HttpWebSocketCompleteUpgrade(void *req, DWORD_PTR ctx)
     pthread_mutex_unlock(&g_inet_ext_mu);
     return (void *)id;
 }
-static WINAPI DWORD tt_HttpWebSocketSend(void *h, DWORD type, void *buf, DWORD len)
+static InetWsObj *ws_acquire(void *h)
 {
-    (void)type;
-    if (len && (!buf || !tt_mem_readable(buf, len))) return ERROR_INVALID_PARAMETER;
-    size_t csz = len < 65536u ? (size_t)len : 65536u;
-    std::unique_ptr<char[]> bounce;
-    if (csz) {
-        bounce.reset(new (std::nothrow) char[csz]);
-        if (!bounce) return ERROR_NOT_ENOUGH_MEMORY;
-        if (!tt_peek_copy(bounce.get(), buf, csz)) return ERROR_INVALID_PARAMETER;
-    }
     InetWsObj *ws = nullptr;
     pthread_mutex_lock(&g_inet_ext_mu);
     if (g_ws_handles) {
         auto it = g_ws_handles->find((uintptr_t)h);
-        if (it != g_ws_handles->end() && !it->second->closed && it->second->conn) {
+        if (it != g_ws_handles->end() && !__atomic_load_n(&it->second->closed, __ATOMIC_ACQUIRE) && it->second->conn) {
             ws = it->second;
             ws->refs++;
         }
     }
     pthread_mutex_unlock(&g_inet_ext_mu);
-    if (!ws) return ERROR_INVALID_HANDLE;
-    bool ok = true;
-    bool bad_buf = false;
-    pthread_mutex_lock(&ws->send_mu);
-    if (!len) {
-        ok = tt_ws_send_all(ws->conn, nullptr, 0);
-    } else {
-        ok = tt_ws_send_all(ws->conn, bounce.get(), csz);
-        for (size_t off = csz; ok && off < len; ) {
-            size_t n = (size_t)len - off;
-            if (n > csz) n = csz;
-            if (!tt_peek_copy(bounce.get(), (const char *)buf + off, n)) {
-                bad_buf = true;
-                ok = false;
-                break;
-            }
-            ok = tt_ws_send_all(ws->conn, bounce.get(), n);
-            off += n;
-        }
+    return ws;
+}
+static WINAPI DWORD tt_HttpWebSocketSend(void *h, DWORD type, void *buf, DWORD len)
+{
+    if (len && (!buf || !tt_mem_readable(buf, len))) return ERROR_INVALID_PARAMETER;
+    if (type > 3u /* UTF8_FRAGMENT */) return ERROR_INVALID_PARAMETER;
+    if (len > (64u << 20)) return ERROR_NOT_ENOUGH_MEMORY;
+    std::unique_ptr<char[]> snap;
+    if (len) {
+        snap.reset(new (std::nothrow) char[len]);
+        if (!snap) return ERROR_NOT_ENOUGH_MEMORY;
+        if (!tt_peek_copy(snap.get(), buf, len)) return ERROR_INVALID_PARAMETER;
     }
-    pthread_mutex_unlock(&ws->send_mu);
+    InetWsObj *ws = ws_acquire(h);
+    if (!ws) return ERROR_INVALID_HANDLE;
+    DWORD e = tt_ws_send_sync(ws->conn, type, snap.get(), len);
     ws_release(ws);
-    if (bad_buf) return ERROR_INVALID_PARAMETER;
-    return ok ? 0 : 12030u /* ERROR_INTERNET_CONNECTION_ABORTED */;
+    return e;
 }
 static WINAPI DWORD tt_HttpWebSocketReceive(void *h, void *buf, DWORD len, DWORD *got, DWORD *type)
 {
     if (!buf || !len || !tt_mem_writable(buf, len) || !got || !tt_mem_writable(got, sizeof *got) || !type || !tt_mem_writable(type, sizeof *type))
         return ERROR_INVALID_PARAMETER;
     if (!tt_poke(got, (DWORD)0) || !tt_poke(type, (DWORD)0)) return ERROR_INVALID_PARAMETER;
-    InetWsObj *ws = nullptr;
-    pthread_mutex_lock(&g_inet_ext_mu);
-    if (g_ws_handles) {
-        auto it = g_ws_handles->find((uintptr_t)h);
-        if (it != g_ws_handles->end() && !it->second->closed && it->second->conn) {
-            ws = it->second;
-            ws->refs++;
-        }
-    }
-    pthread_mutex_unlock(&g_inet_ext_mu);
+    InetWsObj *ws = ws_acquire(h);
     if (!ws) return ERROR_INVALID_HANDLE;
-    size_t csz = len < 65536u ? (size_t)len : 65536u;
-    std::unique_ptr<char[]> bounce(new (std::nothrow) char[csz]);
-    if (!bounce) { ws_release(ws); return ERROR_NOT_ENOUGH_MEMORY; }
-    long r = tt_ws_recv_some(ws->conn, bounce.get(), csz);
+    if (DWORD be = tt_ws_recv_try_begin(ws->conn)) { ws_release(ws); return be; }
+    DWORD g = 0, t = 0;
+    DWORD e = tt_ws_recv_frame(ws->conn, buf, len, &g, &t, true);
+    tt_ws_recv_end(ws->conn);
+    if (e == 12030u && __atomic_load_n(&ws->closed, __ATOMIC_ACQUIRE)) e = 12017u /* ERROR_INTERNET_OPERATION_CANCELLED */;
     ws_release(ws);
-    if (r < 0) return 12030u /* ERROR_INTERNET_CONNECTION_ABORTED */;
-    if (r > 0 && !tt_poke_copy(buf, bounce.get(), (size_t)r)) return ERROR_INVALID_PARAMETER;
-    if (!tt_poke(got, (DWORD)r)) return ERROR_INVALID_PARAMETER;
-    return 0;
+    if (!e && (!tt_poke(got, g) || !tt_poke(type, t))) return ERROR_INVALID_PARAMETER;
+    return e;
 }
 static WINAPI DWORD tt_HttpWebSocketShutdown(void *h, USHORT status, void *reason, DWORD len)
 {
     if (len > 123 || (len && (!reason || !tt_mem_readable(reason, len)))) return ERROR_INVALID_PARAMETER;
     char reason_buf[123];
     if (len && !tt_peek_copy(reason_buf, reason, len)) return ERROR_INVALID_PARAMETER;
-    pthread_mutex_lock(&g_inet_ext_mu);
-    InetWsObj *ws = (g_ws_handles && g_ws_handles->count((uintptr_t)h)) ? (*g_ws_handles)[(uintptr_t)h] : nullptr;
-    if (ws) { ws->close_status = status; if (len) ws->close_reason.assign(reason_buf, len); if (ws->conn) tt_ws_cancel(ws->conn); }
-    pthread_mutex_unlock(&g_inet_ext_mu);
-    return ws ? 0 : ERROR_INVALID_HANDLE;
+    InetWsObj *ws = ws_acquire(h);
+    if (!ws) return ERROR_INVALID_HANDLE;
+    DWORD e = tt_ws_shutdown_try_begin(ws->conn);
+    if (!e) e = tt_ws_send_close(ws->conn, status, reason_buf, len);
+    ws_release(ws);
+    return e;
 }
 static WINAPI DWORD tt_HttpWebSocketClose(void *h, USHORT status, void *reason, DWORD len)
 {
     if (len > 123 || (len && (!reason || !tt_mem_readable(reason, len)))) return ERROR_INVALID_PARAMETER;
     char reason_buf[123];
     if (len && !tt_peek_copy(reason_buf, reason, len)) return ERROR_INVALID_PARAMETER;
-    bool found = false;
-    pthread_mutex_lock(&g_inet_ext_mu);
-    if (g_ws_handles) {
-        auto it = g_ws_handles->find((uintptr_t)h);
-        if (it != g_ws_handles->end()) {
-            InetWsObj *ws = it->second;
-            ws->close_status = status;
-            if (len) ws->close_reason.assign(reason_buf, len);
-            ws->closed = true;
-            if (ws->conn) tt_ws_cancel(ws->conn);
-            found = true;
-        }
-    }
-    pthread_mutex_unlock(&g_inet_ext_mu);
-    return found ? 0 : ERROR_INVALID_HANDLE;
+    InetWsObj *ws = ws_acquire(h);
+    if (!ws) return ERROR_INVALID_HANDLE;
+    DWORD e = tt_ws_close_sync(ws->conn, status, reason_buf, len);
+    ws_release(ws);
+    return e;
 }
 static WINAPI DWORD tt_HttpWebSocketQueryCloseStatus(void *h, USHORT *status, void *reason, DWORD len, DWORD *got)
 {
-    if (!status || !tt_mem_writable(status, sizeof *status) || !got || !tt_mem_writable(got, sizeof *got))
+    if (!status || !tt_mem_writable(status, sizeof *status) || !got || !tt_mem_writable(got, sizeof *got) ||
+        (len && (!reason || !tt_mem_writable(reason, 1))))
         return ERROR_INVALID_PARAMETER;
-    pthread_mutex_lock(&g_inet_ext_mu);
-    InetWsObj *ws = (g_ws_handles && g_ws_handles->count((uintptr_t)h)) ? (*g_ws_handles)[(uintptr_t)h] : nullptr;
-    USHORT st = ws ? ws->close_status : 0;
-    std::string r = ws ? ws->close_reason : std::string();
-    pthread_mutex_unlock(&g_inet_ext_mu);
+    InetWsObj *ws = ws_acquire(h);
     if (!ws) return ERROR_INVALID_HANDLE;
-    *status = st;
-    *got = (DWORD)r.size();
-    if (!r.empty()) {
-        if (!reason || len < r.size()) return ERROR_INSUFFICIENT_BUFFER;
-        if (!tt_mem_writable(reason, r.size())) return ERROR_INVALID_PARAMETER;
-        memcpy(reason, r.data(), r.size());
-    }
+    USHORT st = 0;
+    std::string r;
+    DWORD e = tt_ws_query_close(ws->conn, &st, r);
+    ws_release(ws);
+    if (e) return e;
+    if (r.size() <= len && !r.empty() && !tt_mem_writable(reason, r.size())) return ERROR_INVALID_PARAMETER;
+    if (!tt_poke_copy(status, &st, sizeof st) || !tt_poke(got, (DWORD)r.size())) return ERROR_INVALID_PARAMETER;
+    if (r.size() > len) return ERROR_INSUFFICIENT_BUFFER;
+    if (!r.empty() && !tt_poke_copy(reason, r.data(), r.size())) return ERROR_INVALID_PARAMETER;
     return 0;
 }
 
