@@ -712,7 +712,7 @@ __asm__(".pushsection .text\n.type tt_susp_ret_tramp,@function\n"
         "    popl %eax\n    .cfi_adjust_cfa_offset -4\n"
         "    ret\n    .cfi_endproc\n.size tt_susp_ret_tramp,.-tt_susp_ret_tramp\n.popsection\n");
 #endif
-static void stop_signal(pid_t tid, bool force, bool self = false);
+static bool stop_signal(tt_thread *t, bool force, bool self = false);
 /* a fatal message: into TITANIA_LOG when set (Steam's logs hold no stderr), else stderr; no locks or allocation, and
  * the log is opened here when a constructor gets here before process start opened it */
 static void susp_fatal_log(const char *msg, size_t n)
@@ -739,7 +739,7 @@ extern "C" void tt_susp_ret_stop(void)
         int e = errno;   /* the libc function's */
         __atomic_add_fetch(&susp_ret_stops, 1, __ATOMIC_RELAXED);
         if (tt_nosuspend > 0) tt_suspend_pending = 1;   /* (never: the handler defers inside a region itself) */
-        else stop_signal((pid_t)syscall(SYS_gettid), true);
+        else stop_signal(t, true);
         errno = e;
     }
 }
@@ -867,13 +867,23 @@ static void suspend_at_return(void *uc, bool dl)
 }
 #define SUSP_FORCE 0x5454   /* si_value of a stop that is taken wherever the thread is (its own, or the last resort) */
 #define SUSP_SELF  0x5455   /* si_value of SuspendThread(GetCurrentThread()): show ntdll leaf frame above caller */
-static void stop_signal(pid_t tid, bool force, bool self)
+static bool stop_signal(tt_thread *t, bool force, bool self)
 {
-    if (!force && !self) { syscall(SYS_tgkill, getpid(), tid, SIG_SUSPEND); return; }
+    if (!force && !self) return suspend_signal(t);
+    pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
+    if (!tid) return false;
+    if (!self && (__atomic_fetch_or(&t->susp_sig_pending, 2u, __ATOMIC_SEQ_CST) & 2u)) return true;
     siginfo_t si; memset(&si, 0, sizeof si);
-    si.si_signo = SIG_SUSPEND; si.si_code = SI_QUEUE; si.si_pid = getpid(); si.si_uid = getuid();
+    const pid_t pid = getpid();
+    si.si_signo = SIG_SUSPEND; si.si_code = SI_QUEUE; si.si_pid = pid; si.si_uid = getuid();
     si.si_value.sival_int = self ? SUSP_SELF : SUSP_FORCE;
-    syscall(SYS_rt_tgsigqueueinfo, getpid(), tid, SIG_SUSPEND, &si);
+    for (int tries = 0; tries < 8; tries++) {
+        if (syscall(SYS_rt_tgsigqueueinfo, pid, tid, SIG_SUSPEND, &si) == 0) return true;
+        if (errno != EAGAIN || (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) && !__atomic_load_n(&t->term_deferred, __ATOMIC_ACQUIRE))) break;
+        sched_yield();
+    }
+    if (!self) __atomic_and_fetch(&t->susp_sig_pending, ~2u, __ATOMIC_RELEASE);
+    return false;
 }
 /* A thread stopped right at a return whose address the stack-overflow code replaced (kernel32.cpp: the overflow
  * pending for the return to the program; the address of a page without access): GetThreadContext shows where the
@@ -2050,6 +2060,19 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     tt_thread *t = tt_current();
     bool self_susp = si && si->si_code == SI_QUEUE && si->si_value.sival_int == SUSP_SELF;
     bool force = self_susp || (si && si->si_code == SI_QUEUE && si->si_value.sival_int == SUSP_FORCE);
+    if (!self_susp)
+        __atomic_and_fetch(&t->susp_sig_pending, ~(force ? 2u : 1u), __ATOMIC_SEQ_CST);
+    if (!self_susp && !susp_ret_probing &&
+        __atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) <= 0 &&
+        !__atomic_load_n(&t->term_deferred, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&t->special_apcs, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&t->susp_dirty, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&t->susp_seen, __ATOMIC_ACQUIRE)) {
+        uint32_t in = __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE);
+        if (in == 2 || in == 3 || in == 4)
+            __atomic_compare_exchange_n(&t->susp_in, &in, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+        return;
+    }
 #ifdef __x86_64__
     if (UC_PC(ucv) == (uintptr_t)tt_apc_code) {   /* on its way into a special APC, nothing done yet: back in the program, and led there again below */
         greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
@@ -2259,17 +2282,17 @@ __thread uint32_t *tt_count_lock_wait;
 __thread uint32_t *tt_cond_wait_word;
 void tt_nosuspend_leave_slow(void)
 {
+    tt_thread *t = tt_thread_has_teb() ? tt_current() : NULL;
     if (__builtin_expect(tt_in_fault_handler != 0, 0)) {
         /* Inside SIGSEGV/SIGBUS fault_handler (SIG_SUSPEND is masked in sa_mask): never run
          * term_deferred_entry() on the signal altstack; queue SIG_SUSPEND to fire right after rt_sigreturn. */
         tt_suspend_pending = 0;
-        stop_signal((pid_t)syscall(SYS_gettid), true);
+        if (t && !stop_signal(t, true)) tt_suspend_pending = 1;
         return;
     }
     tt_suspend_pending = 0;
-    tt_thread *t = tt_thread_has_teb() ? tt_current() : NULL;
     if (t && __atomic_load_n(&t->term_deferred, __ATOMIC_SEQ_CST) && !in_call_lock()) term_deferred_entry();   /* (in a call: the handler sees where) */
-    stop_signal((pid_t)syscall(SYS_gettid), true);   /* the deferred suspension */
+    if (t && !stop_signal(t, true)) tt_suspend_pending = 1;   /* the deferred suspension */
 }
 void tt_app_call_pending(bool region)
 {
@@ -2479,9 +2502,9 @@ static void asleep_to_handler(tt_thread *t)
     if (!a) return;
     const uint32_t gen = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
     if (!a->signalled && (int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - gen) < 0) {   /* (else something woke it, and it stopped itself) */
-        suspend_signal(t);
+        a->signalled = suspend_signal(t);
         for (unsigned i = 0; i < nasleep; i++)
-            if (!asleep[i].signalled) { if (asleep[i].t != t) suspend_signal(asleep[i].t); asleep[i].signalled = true; }
+            if (!asleep[i].signalled && asleep[i].t != t) asleep[i].signalled = suspend_signal(asleep[i].t);
     }
     suspend_wait(t, gen, tt_monotonic_100ns(), 0);
     uint32_t stopped = TT_SLEEP_STOPPED;   /* (the handler holds it from here on. Not there yet, inside a no-suspend region: the word stays) */
@@ -2489,7 +2512,7 @@ static void asleep_to_handler(tt_thread *t)
         __atomic_compare_exchange_n(&t->wake_sleeping, &stopped, (uint32_t)TT_SLEEP_STOPPABLE, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     asleep_drop(a);
 }
-void tt_stop_self(void) { stop_signal((pid_t)syscall(SYS_gettid), true); }
+void tt_stop_self(void) { if (tt_thread_has_teb()) stop_signal(tt_current(), true); }
 /* the stop count fell to 0 (suspend_lock): the thread goes on, from the suspend handler or the freeze gate. The one
  * place for what ends with a suspension (ResumeThread, the end of a debugger's freeze, TerminateThread). */
 void tt_process::susp_release(tt_thread *t)
@@ -2651,13 +2674,23 @@ bool tt_process::suspend_begin(tt_thread *t, uint32_t *gen)
 bool tt_process::suspend_signal(tt_thread *t)
 {
     unsigned spins = 0;
-    while (!__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) && !t->finished) {
+    pid_t tid;
+    while (!(tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE)) && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
         if (spins < 16) { __builtin_ia32_pause(); }
         else if (spins < 32) { sched_yield(); }
         else { struct timespec ts = { 0, 50000 }; nanosleep(&ts, nullptr); }
         if (spins < 32) spins++;
     }
-    return syscall(SYS_tgkill, getpid(), t->tid, SIG_SUSPEND) == 0;
+    if (!tid || __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return false;
+    if (__atomic_fetch_or(&t->susp_sig_pending, 1u, __ATOMIC_SEQ_CST) & 1u) return true;
+    const pid_t pid = getpid();
+    for (int tries = 0; tries < 8; tries++) {
+        if (syscall(SYS_tgkill, pid, tid, SIG_SUSPEND) == 0) return true;
+        if (errno != EAGAIN || __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) break;
+        sched_yield();
+    }
+    __atomic_and_fetch(&t->susp_sig_pending, ~1u, __ATOMIC_RELEASE);
+    return false;
 }
 /* wait: until it has stopped. A thread inside libc answers "busy" (susp_in 3) and is signalled again after
  * 30 us (holding a dynamic-linker lock 200 us; after 250 ms: every millisecond); one that never leaves libc is stopped where it is after 5 s. A thread
@@ -2680,11 +2713,15 @@ void tt_process::suspend_wait(tt_thread *t, uint32_t gen, uint64_t start, uint64
             if ((int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - gen) >= 0) break;
             uint32_t busy = 3;
             __atomic_compare_exchange_n(&t->susp_in, &busy, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-            stop_signal(t->tid, now - start > 50000000);   /* 5 s inside libc: stuck there */
+            if (now - start > 50000000) stop_signal(t, true);   /* 5 s inside libc: stuck there */
+            else suspend_signal(t);
             continue;
         }
         if (st == 2 && event && tt_dbg_waits_for_event(t)) break;
         if (st == 2) { if (!seen) seen = now; else if (now - seen > 2500000) break; }
+        if ((st == 0 || st == TT_SUSP_IN_SLEEP) && now - start > 10000 &&
+            !(__atomic_load_n(&t->susp_sig_pending, __ATOMIC_ACQUIRE) & 3u))
+            suspend_signal(t);
         struct timespec ts = { 0, st == 2 ? 5000000 : 100000 };
         futex_op(&t->susp_ack, FUTEX_WAIT_PRIVATE, a, &ts);
     }
@@ -2704,7 +2741,7 @@ DWORD tt_process::suspend_thread(tt_thread *t, bool locked, DWORD *err)
     if (prev >= 127) { if (!locked) pthread_mutex_unlock(&suspend_lock); return fail(156 /* ERROR_SIGNAL_REFUSED */); }   /* MAXIMUM_SUSPEND_COUNT */
     uint32_t gen;
     if (suspend_begin(t, &gen)) {
-        if (t == bound_thread) { pthread_mutex_unlock(&suspend_lock); stop_signal(t->tid, true, true); return prev; }   /* sleeps here until resumed */
+        if (t == bound_thread) { pthread_mutex_unlock(&suspend_lock); stop_signal(t, true, true); return prev; }   /* sleeps here until resumed */
         const bool sleeps = !locked && asleep_stop_it(t);   /* (locked: TerminateThread takes it apart) */
         bool signalled = sleeps || suspend_signal(t);
         if (signalled && !sleeps) suspend_wait(t, gen, tt_monotonic_100ns(), 0);

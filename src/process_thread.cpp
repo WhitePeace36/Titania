@@ -1646,7 +1646,10 @@ static void freeze_others(bool event)
             if (t == self || t->finished || t->dbg_frozen || !__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) || t->suspended) continue;
             uint32_t gen;
             bool stop = suspend_begin(t, &gen);
-            if (stop && !suspend_signal(t)) { __atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL); continue; }
+            if (stop && !suspend_signal(t)) {
+                if (__atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(t);
+                continue;
+            }
             t->dbg_frozen = 1;
             if (stop && k < cap) { tt_thread_ref(t); stops[k].t = t; stops[k++].gen = gen; }
         }
@@ -1825,10 +1828,14 @@ static bool terminate_other_threads(UINT code, bool teardown)
             if (!__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE)) continue;
             if (t->susp_count + (t->suspended ? 1 : 0) >= 127) continue;   /* MAXIMUM_SUSPEND_COUNT: stopped already */
             uint32_t gen;
-            if (nstops < scap && suspend_begin(t, &gen) && suspend_signal(t)) {
-                tt_thread_ref(t);
-                stops[nstops].t = t;
-                stops[nstops++].gen = gen;
+            if (nstops < scap && suspend_begin(t, &gen)) {
+                if (suspend_signal(t)) {
+                    tt_thread_ref(t);
+                    stops[nstops].t = t;
+                    stops[nstops++].gen = gen;
+                } else if (__atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) {
+                    susp_release(t);
+                }
             }
         }
     }

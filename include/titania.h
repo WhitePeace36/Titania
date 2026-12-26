@@ -632,6 +632,7 @@ typedef struct tt_thread {
     uint32_t susp_ack;              /* futex: the last suspend request (susp_req) the stopped thread acknowledged */
     uint32_t susp_req;              /* suspend request generation */
     uint32_t susp_in;               /* 1 while the thread sits in the suspend handler with susp_ctx saved */
+    uint32_t susp_sig_pending;      /* bit 1: normal SIG_SUSPEND queued, bit 2: SUSP_FORCE queued */
     CONTEXT *susp_ctx;              /* its registers while suspended (16-byte aligned) */
     alignas(16) uint8_t susp_ymmh[256]; /* ... their YMM upper halves (also an unstarted thread's, set before its start) */
     uint8_t susp_ymm;               /* 1: susp_ymmh holds them (0: initial state), 2: a SetThreadContext changed them */
