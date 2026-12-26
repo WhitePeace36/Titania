@@ -16293,3 +16293,13 @@ src/cfb.cpp                          ^test_p135_cfblnk_1440\b
 src/process.cpp                      ^test_p135_cfblnk_1440\b
 src/lnk.cpp                          ^test_p135_cfblnk_1440\b
 tests/test_p135_cfblnk_1440.c        ^test_p135_cfblnk_1440\b
+# test_p135_msigfx_1440: Post-Push-135 MSI/MSHTML/D2D1/DWrite/Display/DComp tail fixes
+src/msi_package.cpp                  ^test_p135_msigfx_1440\b
+src/p2_web_mshtml_classes.cpp        ^test_p135_msigfx_1440\b
+src/d2d1_effect.cpp                  ^test_p135_msigfx_1440\b
+src/d2d1_target.cpp                  ^test_p135_msigfx_1440\b
+src/dwrite.cpp                       ^test_p135_msigfx_1440\b
+src/dwrite_fallback.cpp              ^test_p135_msigfx_1440\b
+src/user32_display.cpp               ^test_p135_msigfx_1440\b
+src/dcomp_xform.inc                  ^test_p135_msigfx_1440\b
+tests/test_p135_msigfx_1440.c        ^test_p135_msigfx_1440\b

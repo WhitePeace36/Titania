@@ -700,8 +700,7 @@ struct LocalLoader final : tt::Com<LocalLoader, IDWriteLocalFontFileLoader> {
         int fd = path.empty() ? -1 : open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) return DWRITE_E_FILENOTFOUND;
         struct stat st{};
-        constexpr off_t MAX_FONT_BYTES = 256 * 1024 * 1024;
-        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > MAX_FONT_BYTES) {
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)SIZE_MAX) {
             close(fd);
             return DWRITE_E_FILENOTFOUND;
         }
@@ -2758,8 +2757,6 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE
     bool first = true;
     FLOAT pen = 0;
     bool rtl = run->bidiLevel & 1;
-    constexpr size_t MAX_ANALYSIS_BYTES = 64u << 20;   /* 64 MiB total bitmap budget across the run */
-    size_t total_bytes = 0;
     bool oom = false;
     DWRITE_GLYPH_METRICS_ gmet[CHUNK];
     for (UINT32 off = 0, k = 0; off < run->glyphCount && !oom; off += k) {
@@ -2800,9 +2797,7 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE
                     FT_Bitmap &bm = f->glyph->bitmap;
                     if (bm.width && bm.rows) {
                         size_t nb = 0;
-                        if (!tt::checked_mul((size_t)bm.width, (size_t)bm.rows, &nb) ||
-                            nb > MAX_ANALYSIS_BYTES - total_bytes ||
-                            nb + sizeof(GlyphBitmap) > MAX_ANALYSIS_BYTES - total_bytes) {
+                        if (!tt::checked_mul((size_t)bm.width, (size_t)bm.rows, &nb)) {
                             oom = true;
                             break;
                         }
@@ -2810,7 +2805,6 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE
                         g.x = (int)ix + f->glyph->bitmap_left; g.y = (int)iy - f->glyph->bitmap_top; g.w = (int)bm.width; g.h = (int)bm.rows;
                         g.a.reset(new (std::nothrow) uint8_t[nb]);
                         if (!g.a) { oom = true; break; }
-                        total_bytes += nb + sizeof(GlyphBitmap);
                         for (int y = 0; y < g.h; y++)
                             for (int x = 0; x < g.w; x++) {
                                 const uint8_t *row = bm.buffer + (ptrdiff_t)y * bm.pitch;
@@ -3555,7 +3549,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
     {
         if (!f || !tt_mem_writable(f, sizeof *f)) return E_INVALIDARG;
         *f = NULL;
-        if (!l || size > 65536 || (size && (!key || !tt_mem_readable(key, size)))) return E_INVALIDARG;
+        if (!l || (size && (!key || !tt_mem_readable(key, size)))) return E_INVALIDARG;
         if (l == (IDWriteFontFileLoader *)&local_loader) {   /* the local loader's own keys */
             std::string up = key_to_unix(key, size);
             *f = up.empty() ? NULL : local_file(up);
@@ -3567,7 +3561,13 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         }
         auto *file = new (std::nothrow) FontFile();
         if (!file) return E_OUTOFMEMORY;
-        if (size) file->key.assign((const uint8_t *)key, (const uint8_t *)key + size);
+        if (size) {
+            auto probe = tt::try_make_unique<uint8_t[]>(size);
+            if (!probe) { file->Release(); return E_OUTOFMEMORY; }
+            memcpy(probe.get(), key, size);
+            probe.reset();
+            file->key.assign((const uint8_t *)key, (const uint8_t *)key + size);
+        }
         {
             tt::UnwindUndo file_undo(file, [](void *p) { ((FontFile *)p)->Release(); });
             bool ok = dwrite_addref_safe(l);
@@ -4154,7 +4154,6 @@ HRESULT dwrite_create_face_from_file_axes(IDWriteFontFile *file, const std::stri
 {
     if (!out) return E_INVALIDARG;
     *out = NULL;
-    if (num_axes > 4096) return E_OUTOFMEMORY;
     size_t cb = 0;
     if (num_axes && (!axes || !tt::checked_mul((size_t)num_axes, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(axes, cb)))
         return E_INVALIDARG;
@@ -4185,7 +4184,10 @@ IDWriteFontFile *dwrite_clone_font_file(IDWriteFontFile *src, const std::string 
         const void *k = NULL; UINT32 ks = 0;
         HRESULT hr;
         { tt::CallOut app; hr = src->GetReferenceKey(&k, &ks); }
-        if (!FAILED(hr) && k && ks && ks <= 65536 && tt_mem_readable(k, ks)) nf->key.assign((const uint8_t *)k, (const uint8_t *)k + ks);
+        if (!FAILED(hr) && k && ks && tt_mem_readable(k, ks)) {
+            auto probe = tt::try_make_unique<uint8_t[]>(ks);
+            if (probe) { probe.reset(); nf->key.assign((const uint8_t *)k, (const uint8_t *)k + ks); }
+        }
         IDWriteFontFileLoader *ldr = NULL;
         { tt::CallOut app; hr = src->GetLoader(&ldr); }
         if (!FAILED(hr) && ldr) nf->loader = CallOutPtr<IDWriteFontFileLoader>(ldr);
@@ -4225,7 +4227,7 @@ bool dwrite_font_files_equal(IDWriteFontFile *a, IDWriteFontFile *b)
     if (FAILED(hra)) return false;
     { tt::CallOut app; hrb = b->GetReferenceKey(&kb, &sb); }
     if (FAILED(hrb)) return false;
-    return sa == sb && (sa == 0 || (sa <= 65536 && ka && kb && tt_mem_readable(ka, sa) && tt_mem_readable(kb, sb) && memcmp(ka, kb, sa) == 0));
+    return sa == sb && (sa == 0 || (ka && kb && tt_mem_readable(ka, sa) && tt_mem_readable(kb, sb) && memcmp(ka, kb, sa) == 0));
 }
 bool dwrite_face_identity(IDWriteFontFace *face, std::string *unix_path, tt::ComPtr<IDWriteFontFile> *file, UINT32 *index, int *sims)
 {
@@ -4491,9 +4493,12 @@ struct RemoteFontFileLoader final : tt::Com<RemoteFontFileLoader, IDWriteRemoteF
     {
         if (!stream || !tt_mem_writable(stream, sizeof *stream)) return E_INVALIDARG;
         *stream = NULL;
-        if (!key || key_size < 2 || key_size > 65536 || (key_size & 1) || !tt_mem_readable(key, key_size)) return E_INVALIDARG;
+        if (!key || key_size < 2 || (key_size & 1) || !tt_mem_readable(key, key_size)) return E_INVALIDARG;
         auto *rs = new (std::nothrow) RemoteFontFileStream();
         if (!rs) return E_OUTOFMEMORY;
+        auto probe = tt::try_make_unique<char16_t[]>(key_size / 2);
+        if (!probe) { rs->Release(); return E_OUTOFMEMORY; }
+        probe.reset();
         rs->url.assign((const char16_t *)key, key_size / 2);
         while (!rs->url.empty() && rs->url.back() == 0) rs->url.pop_back();
         *stream = rs;
@@ -4713,7 +4718,7 @@ HRESULT dwrite_unpack_font_file(DWRITE_CONTAINER_TYPE_ container_type, const voi
         uint32_t woff_len = be32(hdr + 8);
         uint16_t num_tables = be16(hdr + 12);
         uint32_t total_sfnt = be32(hdr + 16);
-        if (!num_tables || num_tables >= 4096 || woff_len > data_size || 44u + (uint64_t)num_tables * 20u > data_size || total_sfnt > (128u << 20))
+        if (!num_tables || woff_len > data_size || 44u + (uint64_t)num_tables * 20u > data_size)
             return DWRITE_E_FILEFORMAT;
         tt::guest_array<uint8_t, 512> dir((size_t)num_tables * 20u);   /* what is checked is what is used */
         if (!dir.p) return E_OUTOFMEMORY;
@@ -4725,8 +4730,9 @@ HRESULT dwrite_unpack_font_file(DWRITE_CONTAINER_TYPE_ container_type, const voi
             uint32_t off = be32(e + 4), clen = be32(e + 8), olen = be32(e + 12);
             if (clen > olen || (uint64_t)off + clen > data_size) return DWRITE_E_FILEFORMAT;
             need += ((uint64_t)olen + 3u) & ~3ull;
-            if (need > (128ull << 20)) return DWRITE_E_FILEFORMAT;
+            if (need > UINT32_MAX || need > (uint64_t)SIZE_MAX) return DWRITE_E_FILEFORMAT;
         }
+        (void)total_sfnt;
         uint8_t *dst = (uint8_t *)calloc(1, (size_t)need);
         if (!dst) return E_OUTOFMEMORY;
         auto buf = tt::try_make_shared<tt_dwrite::InMemBuffer>();
@@ -4773,18 +4779,11 @@ HRESULT dwrite_unpack_font_file(DWRITE_CONTAINER_TYPE_ container_type, const voi
 namespace {
 struct FallbackList {
     std::vector<std::pair<FcCharSet *, int>> fonts;   /* charset (a reference), system font index */
-    std::unordered_map<UINT32, int> by_cp_cur, by_cp_prev;   /* 2-gen hot/warm cache (under fallback_lock) */
+    std::unordered_map<UINT32, int> by_cp;            /* cached hits (under fallback_lock) */
     ~FallbackList() { for (auto &f : fonts) if (f.first) FcCharSetDestroy(f.first); }
 };
-constexpr size_t kMaxFallbackLists = 128;
-constexpr size_t kMaxFallbackByCpGen = 2048;
-struct FallbackEntry {
-    std::string key;
-    std::shared_ptr<FallbackList> list;
-};
 struct FallbackCache {
-    std::list<FallbackEntry> lru;
-    std::unordered_map<std::string, std::list<FallbackEntry>::iterator> map;
+    std::unordered_map<std::string, std::shared_ptr<FallbackList>> map;
 };
 pthread_rwlock_t fallback_lock = PTHREAD_RWLOCK_INITIALIZER;
 FallbackCache &fallback_cache()
@@ -4853,44 +4852,25 @@ int dwrite_fallback_index(const WCHAR *family, const WCHAR *locale, UINT32 cp, i
         tt::ScopedRdLock g(fallback_lock);
         auto it = fc.map.find(key);
         if (it != fc.map.end()) {
-            l = it->second->list;
-            auto c = l->by_cp_cur.find(cp);
-            if (c != l->by_cp_cur.end()) return c->second;
-            c = l->by_cp_prev.find(cp);
-            if (c != l->by_cp_prev.end()) return c->second;
+            l = it->second;
+            auto c = l->by_cp.find(cp);
+            if (c != l->by_cp.end()) return c->second;
         }
     }
     if (!l) {
         auto made = tt::try_wrap_shared<FallbackList>(make_fallback_list(d, fam, lang, weight, style));
         if (!made) return -1;
-        std::vector<std::shared_ptr<FallbackList>> evicted;   /* FcCharSetDestroy runs outside fallback_lock */
         {
             tt::ScopedWrLock g(fallback_lock);
-            auto it = fc.map.find(key);
-            if (it != fc.map.end()) {
-                l = it->second->list;
-            } else {
-                fc.lru.push_front({ key, made });
-                fc.map[key] = fc.lru.begin();
-                l = made;
-                while (fc.lru.size() > kMaxFallbackLists) {
-                    FallbackEntry &back = fc.lru.back();
-                    fc.map.erase(back.key);
-                    evicted.push_back(std::move(back.list));
-                    fc.lru.pop_back();
-                }
-            }
+            auto [it, inserted] = fc.map.emplace(key, made);
+            l = it->second;
         }
     }
-    /* l is pinned by our local shared_ptr: safe to walk unlocked even if evicted concurrently */
+    /* l is pinned by our local shared_ptr: safe to walk unlocked */
     for (auto &f : l->fonts) if (FcCharSetHasChar(f.first, cp)) { fi = f.second; break; }
     {
         tt::ScopedWrLock g(fallback_lock);
-        if (l->by_cp_cur.size() >= kMaxFallbackByCpGen) {
-            l->by_cp_prev.swap(l->by_cp_cur);
-            l->by_cp_cur.clear();
-        }
-        l->by_cp_cur[cp] = fi;
+        l->by_cp[cp] = fi;
     }
     return fi;
 }

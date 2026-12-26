@@ -7542,6 +7542,7 @@ run "test_h18_oleiid_1440 scale (Bug Hunt 18 H18E-3 qmgr callback IID + H18E-12 
 run "test_h18_secvmp1_1440 (H18 sec/vm/k32p3 artificial cap removals & fallible alloc: NtFilterToken, I_ScRegisterDeviceNotification, k32 probe caps)" "TEST_H18_SECVMP1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h18_secvmp1_1440.exe
 run "test_h18_msiadv_1440 (Hunt-18 H18E-12 MSI & Advapi32 artificial cap removals: msi_api/msi_db/msi_ext/msisip/advapi32_etw_elf_reg/advapi32_ext)" "TEST_H18_MSIADV_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h18_msiadv_1440.exe
 run "test_p135_cfblnk_1440 (Push 135: GOLDEN-RED-CFB-H9H4 v3 nfat limit, tt_w2u/tt_u2w overflow+OOM, lnk >64 blocks & >8K IDList)" "TEST_P135_CFBLNK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_p135_cfblnk_1440.exe
+run "test_p135_msigfx_1440 (Post-Push-135 MSI/MSHTML/D2D1/DWrite/Display/DComp tail: DXS-1/2, R1-P133-MSHTML-HOSTSITE, H18F-7/12/14, H18A-5-XFORM, H18A-9-DISPLAY)" "TEST_P135_MSIGFX_1440 OK" env -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p135_msigfx_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

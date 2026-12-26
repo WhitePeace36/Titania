@@ -273,28 +273,33 @@ HRESULT core_xform_group(Core *c, tt::IUnknown **in, UINT n, bool d3, void **out
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
     *out = NULL;
-    if (n > MAX_XFORM_GROUP || (n && !in)) return E_INVALIDARG;
-    std::vector<tt::IUnknown *> ptrs(n);
-    if (n && !dcomp_copy_in(ptrs.data(), in, (size_t)n * sizeof(tt::IUnknown *))) return E_INVALIDARG;
-    std::vector<Xform *> m;
-    m.reserve(n);
+    size_t in_bytes = 0;
+    if (n && (!in || !tt::checked_mul((size_t)n, sizeof(tt::IUnknown *), &in_bytes) || !tt_mem_readable(in, in_bytes)))
+        return E_INVALIDARG;
+    auto ptrs = n ? tt::try_make_unique<tt::IUnknown *[]>(n) : nullptr;
+    if (n && !ptrs) return E_OUTOFMEMORY;
+    if (n && !dcomp_copy_in(ptrs.get(), in, in_bytes)) return E_INVALIDARG;
+    auto raw = n ? tt::try_make_unique<Xform *[]>(n) : nullptr;
+    if (n && !raw) return E_OUTOFMEMORY;
     int depth = 0;
+    UINT count = 0;
     for (UINT i = 0; i < n; i++) {
         Xform *x = as_xform_ref(ptrs[i], c);
         if (!x || (x->d3 && !d3) || x->depth >= 256) {   /* 256: matrix() and destroy() recurse */
             if (x) x->self->Release();
-            for (Xform *prev : m) prev->self->Release();
+            for (UINT j = 0; j < count; j++) raw[j]->self->Release();
             return E_INVALIDARG;
         }
         depth = std::max(depth, x->depth + 1);
-        m.push_back(x);
+        raw[count++] = x;
     }
+    ptrs.reset();
     Group *g = new (std::nothrow) Group(c, d3);
     if (!g) {
-        for (Xform *prev : m) prev->self->Release();
+        for (UINT j = 0; j < count; j++) raw[j]->self->Release();
         return E_OUTOFMEMORY;
     }
-    g->members = std::move(m); g->depth = depth;
+    g->members.assign(raw.get(), raw.get() + count); g->depth = depth;
     g->publish();
     *out = static_cast<IDCompTransform *>(g);
     return S_OK;

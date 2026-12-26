@@ -5,10 +5,14 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/muldiv64.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "nls.h"
 #include <limits.h>
+#include <memory>
+#include <unordered_map>
+#include <unordered_set>
 extern int tt_mouse_buttons_swapped;
 extern HWND tt_gdi_dc_window(HDC h);
 
@@ -254,15 +258,23 @@ static WINAPI BOOL tt_EnumDisplayMonitors(HDC dc, const RECT *clip, monenum_fn f
         return TRUE;
     }
     bool vis = is_interactive_winsta();
-    struct all { int n; HMONITOR h[16]; RECT r[16]; };   /* before the first call: the program may take its time in it */
-    all a = tt_one_monitor_list([&] {
-        all l;
-        l.n = vis ? tt_wl_monitor_count() : 1;
-        for (int i = 0; i < l.n; i++) { l.h[i] = HMONITOR_OF(i); l.r[i] = vis ? monitor_rect(i) : RECT{ 0, 0, 1024, 768 }; }
+    struct mon_item { HMONITOR h; RECT r; };   /* before the first call: the program may take its time in it */
+    auto *a_box = new (std::nothrow) std::vector<mon_item>();
+    if (!a_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    std::unique_ptr<std::vector<mon_item>> a_own(a_box);
+    tt::UnwindUndo a_undo(a_box, [](void *p) { delete static_cast<std::vector<mon_item> *>(p); });
+    *a_box = tt_one_monitor_list([&] {
+        int n = vis ? tt_wl_monitor_count() : 1;
+        std::vector<mon_item> l;
+        if (n > 0) {
+            l.reserve((size_t)n);
+            for (int i = 0; i < n; i++)
+                l.push_back({ HMONITOR_OF(i), vis ? monitor_rect(i) : RECT{ 0, 0, 1024, 768 } });
+        }
         return l;
     });
-    for (int i = 0; i < a.n; i++) {
-        RECT r = a.r[i];
+    for (size_t i = 0; i < a_box->size(); i++) {
+        RECT r = (*a_box)[i].r;
         if (dc) {
             r.left -= screen_org.x; r.top -= screen_org.y;
             r.right -= screen_org.x; r.bottom -= screen_org.y;
@@ -279,8 +291,9 @@ static WINAPI BOOL tt_EnumDisplayMonitors(HDC dc, const RECT *clip, monenum_fn f
             if (r.left >= r.right || r.top >= r.bottom) continue;
         }
         tt::KernelCallback kernel;
-        if (!fn(a.h[i], dc, &r, lp)) return FALSE;
+        if (!fn((*a_box)[i].h, dc, &r, lp)) { a_undo.end(); return FALSE; }
     }
+    a_undo.end();
     return TRUE;
 }
 
@@ -398,11 +411,55 @@ struct disp_shm_table {
     uint64_t cookie;
     disp_shm_mon mon[16];
 };
-static disp_shm_table disp_local = {};
-static disp_shm_table *disp_shm = nullptr;
+static constexpr size_t DISP_SHM_HDR_SZ = offsetof(disp_shm_table, mon);
+static std::vector<disp_shm_mon> disp_local;
+static uint8_t *disp_shm_base = nullptr;
+static size_t disp_shm_cap = 0;
+static bool disp_shm_inited = false;
 static int disp_shm_fd = -1;
 static uint32_t disp_my_tag = 0;
-static uint32_t mon_orient[16] = {};
+
+/* Dynamic per-monitor display state (no fixed 16/64 monitor caps; leaf lock ordered strictly inside emu_mode_lock). */
+static pthread_mutex_t disp_state_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<uint32_t, uint32_t> mon_orient_map;
+static std::unordered_map<uint32_t, int> dc_dpi_step_map;
+static std::unordered_set<uint32_t> dc_boot_persist_set;
+static std::unordered_set<uint32_t> dc_disable_virt_res_set;
+
+static uint32_t get_mon_orient(int mon)
+{
+    if (mon < 0) return 0;
+    tt::ScopedLock l(disp_state_lock);
+    auto it = mon_orient_map.find((uint32_t)mon);
+    return it == mon_orient_map.end() ? 0u : it->second;
+}
+static void set_mon_orient(int mon, uint32_t v)
+{
+    if (mon < 0) return;
+    tt::ScopedLock l(disp_state_lock);
+    mon_orient_map[(uint32_t)mon] = v;
+}
+static int get_dc_dpi_step(UINT id)
+{
+    tt::ScopedLock l(disp_state_lock);
+    auto it = dc_dpi_step_map.find(id);
+    return it == dc_dpi_step_map.end() ? 0 : it->second;
+}
+static void set_dc_dpi_step(UINT id, int step)
+{
+    tt::ScopedLock l(disp_state_lock);
+    dc_dpi_step_map[id] = step;
+}
+static bool get_dc_flag(const std::unordered_set<uint32_t> &s, UINT id)
+{
+    tt::ScopedLock l(disp_state_lock);
+    return s.count(id) != 0;
+}
+static void set_dc_flag(std::unordered_set<uint32_t> &s, UINT id, bool on)
+{
+    tt::ScopedLock l(disp_state_lock);
+    if (on) s.insert(id); else s.erase(id);
+}
 
 static bool disp_shm_flock(int fd, short type)
 {
@@ -427,34 +484,73 @@ static bool disp_shm_flock(int fd, short type)
         return false;
     }
 }
+static bool disp_shm_remap_locked(size_t min_slots)
+{
+    if (disp_shm_fd < 0) return false;
+    size_t want_slots = std::max<size_t>(16, ((min_slots + 15u) / 16u) * 16u);
+    size_t bytes = 0;
+    if (!tt::checked_mul(want_slots, sizeof(disp_shm_mon), &bytes) || bytes > SIZE_MAX - DISP_SHM_HDR_SZ) return false;
+    bytes += DISP_SHM_HDR_SZ;
+    struct stat st{};
+    if (fstat(disp_shm_fd, &st) == 0 && st.st_size > 0 && (uint64_t)st.st_size > (uint64_t)bytes &&
+        (uint64_t)st.st_size <= (uint64_t)SIZE_MAX)
+        bytes = (size_t)st.st_size;
+    if (!tt_fd_fill(disp_shm_fd, (off_t)bytes)) return false;
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, disp_shm_fd, 0);
+    if (p == MAP_FAILED) return false;
+    if (disp_shm_base) munmap(disp_shm_base, DISP_SHM_HDR_SZ + disp_shm_cap * sizeof(disp_shm_mon));
+    disp_shm_base = static_cast<uint8_t *>(p);
+    disp_shm_cap = (bytes - DISP_SHM_HDR_SZ) / sizeof(disp_shm_mon);
+    return true;
+}
 static void disp_shm_init_locked(void)
 {
-    if (disp_shm) return;
+    if (disp_shm_inited) return;
+    disp_shm_inited = true;
     disp_my_tag = tt_proc_tag(tt_proc_start((pid_t)tt_self_pid()));
     char name[96]; uint64_t cookie = 0;
     if (tt_session_shm_name(name, sizeof name, "disp", &cookie) && disp_my_tag) {
         int fd = tt_session_shm_open(name);
         if (fd >= 0) {
             struct stat st;
-            if (!fstat(fd, &st) && st.st_uid == getuid() && !(st.st_mode & 077) && tt_fd_fill(fd, sizeof(disp_shm_table))) {
-                void *p = mmap(NULL, sizeof(disp_shm_table), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-                if (p != MAP_FAILED) {
-                    disp_shm_fd = fd;
-                    disp_shm = (disp_shm_table *)p;
-                    if (disp_shm_flock(fd, F_WRLCK)) {
-                        if (disp_shm->cookie != cookie) {
-                            memset(disp_shm->mon, 0, sizeof disp_shm->mon);
-                            __atomic_store_n(&disp_shm->cookie, cookie, __ATOMIC_RELEASE);
+            if (!fstat(fd, &st) && st.st_uid == getuid() && !(st.st_mode & 077)) {
+                disp_shm_fd = fd;
+                if (disp_shm_flock(fd, F_WRLCK)) {
+                    if (disp_shm_remap_locked(16)) {
+                        auto *hdr = reinterpret_cast<disp_shm_table *>(disp_shm_base);
+                        if (hdr->cookie != cookie) {
+                            memset(disp_shm_base + DISP_SHM_HDR_SZ, 0, disp_shm_cap * sizeof(disp_shm_mon));
+                            __atomic_store_n(&hdr->cookie, cookie, __ATOMIC_RELEASE);
                         }
                         disp_shm_flock(fd, F_UNLCK);
+                        return;
                     }
-                    return;
+                    disp_shm_flock(fd, F_UNLCK);
                 }
+                disp_shm_fd = -1;
             }
             close(fd);
         }
     }
-    disp_shm = &disp_local;
+}
+static disp_shm_mon *disp_shm_slot_locked(int mon)
+{
+    if (mon < 0) return nullptr;
+    size_t idx = (size_t)mon;
+    if (disp_shm_fd >= 0) {
+        if (idx >= disp_shm_cap && !disp_shm_remap_locked(idx + 1)) return nullptr;
+        return reinterpret_cast<disp_shm_mon *>(disp_shm_base + DISP_SHM_HDR_SZ) + idx;
+    }
+    if (idx >= disp_local.size()) {
+        size_t need = idx + 1;
+        size_t bytes = 0;
+        if (!tt::checked_mul(need, sizeof(disp_shm_mon), &bytes)) return nullptr;
+        auto probe = tt::try_make_unique<disp_shm_mon[]>(need);
+        if (!probe) return nullptr;
+        probe.reset();
+        disp_local.resize(need);
+    }
+    return &disp_local[idx];
 }
 struct disp_shm_guard {
     bool locked_fd = false;
@@ -473,8 +569,9 @@ struct disp_shm_guard {
 };
 static void disp_sync_mon_locked(int mon)
 {
-    if (mon < 0 || mon >= 16 || !disp_shm) return;
-    disp_shm_mon &sm = disp_shm->mon[mon];
+    disp_shm_mon *smp = disp_shm_slot_locked(mon);
+    if (!smp) return;
+    disp_shm_mon &sm = *smp;
     if (sm.fs_pid > 0 && sm.fs_pid != (int32_t)tt_self_pid()) {
         if (!tt_proc_alive_tag((pid_t)sm.fs_pid, sm.fs_tag)) {
             /* Fullscreen process exited: Win11 restores display to saved registry mode (or native). */
@@ -489,9 +586,9 @@ static void disp_sync_mon_locked(int mon)
     int eh = (sm.cur_w == nw && sm.cur_h == nh) ? 0 : sm.cur_h;
     int eb = sm.cur_bpp == 32 ? 0 : sm.cur_bpp;
     uint32_t eo = sm.cur_orient <= 3 ? sm.cur_orient : 0;
-    if (m->emu_w != ew || m->emu_h != eh || m->emu_bpp != eb || mon_orient[mon] != eo) {
+    if (m->emu_w != ew || m->emu_h != eh || m->emu_bpp != eb || get_mon_orient(mon) != eo) {
         tt_wl_monitor_emulate(mon, ew, eh, eb);
-        __atomic_store_n(&mon_orient[mon], eo, __ATOMIC_RELAXED);
+        set_mon_orient(mon, eo);
         __atomic_add_fetch(&display_uniqueness, 1, __ATOMIC_RELAXED);
     }
 }
@@ -508,15 +605,15 @@ static BOOL enum_display_settings_w_core(LPCWSTR dev, DWORD idx, DEVMODEW *out, 
         w = monitor_w(m); h = monitor_h(m);
         int eb = __atomic_load_n(&m->emu_bpp, __ATOMIC_RELAXED);
         if (eb) bpp = eb;
-        if (mon >= 0 && mon < 16) orient = __atomic_load_n(&mon_orient[mon], __ATOMIC_RELAXED);
+        orient = get_mon_orient(mon);
     } else if (idx == (DWORD)-2 /* ENUM_REGISTRY_SETTINGS: saved registry mode, else native mode */) {
         int nw = proc_dpi_aware() ? m->native_w : m->logical_w, nh = proc_dpi_aware() ? m->native_h : m->logical_h;
         w = nw; h = nh; bpp = 32;
         disp_shm_guard g;
-        if (mon >= 0 && mon < 16 && disp_shm->mon[mon].reg_valid) {
-            if (disp_shm->mon[mon].reg_w > 0 && disp_shm->mon[mon].reg_h > 0) { w = disp_shm->mon[mon].reg_w; h = disp_shm->mon[mon].reg_h; }
-            if (disp_shm->mon[mon].reg_bpp > 0) bpp = disp_shm->mon[mon].reg_bpp;
-            orient = disp_shm->mon[mon].reg_orient <= 3 ? disp_shm->mon[mon].reg_orient : 0;
+        if (disp_shm_mon *sm = disp_shm_slot_locked(mon); sm && sm->reg_valid) {
+            if (sm->reg_w > 0 && sm->reg_h > 0) { w = sm->reg_w; h = sm->reg_h; }
+            if (sm->reg_bpp > 0) bpp = sm->reg_bpp;
+            orient = sm->reg_orient <= 3 ? sm->reg_orient : 0;
         }
     } else if (flags & EDS_ROTATEDMODE_) {
         DWORD n = mode_count(mon);
@@ -526,10 +623,8 @@ static BOOL enum_display_settings_w_core(LPCWSTR dev, DWORD idx, DEVMODEW *out, 
         if (orient == 1 || orient == 3) { int t = w; w = h; h = t; }
     } else {
         if (!mode_at(mon, idx, &w, &h)) { tt_set_last_error(18); return FALSE; }
-        if (mon >= 0 && mon < 16) {
-            { disp_shm_guard g; disp_sync_mon_locked(mon); }
-            orient = __atomic_load_n(&mon_orient[mon], __ATOMIC_RELAXED);
-        }
+        { disp_shm_guard g; disp_sync_mon_locked(mon); }
+        orient = get_mon_orient(mon);
         if (orient == 1 || orient == 3) { int t = w; w = h; h = t; }
     }
     fill_devmode(out, mon, w, h, bpp, orient);
@@ -605,17 +700,16 @@ static void apply_emu_mode(int mon, int w, int hh, int bpp, DWORD orient = 0, bo
         disp_shm_guard g;
         disp_sync_mon_locked(mon);
         m = tt_wl_monitor(mon);   /* (a new list) */
-        if (mon >= 0 && mon < 16) {
-            disp_shm_mon &sm = disp_shm->mon[mon];
-            sm.cur_w = w; sm.cur_h = hh; sm.cur_bpp = bpp; sm.cur_orient = (uint16_t)orient;
-            if (fullscreen) { sm.fs_pid = (int32_t)tt_self_pid(); sm.fs_tag = disp_my_tag; }
-            else { sm.fs_pid = 0; sm.fs_tag = 0; }
+        if (disp_shm_mon *sm = disp_shm_slot_locked(mon)) {
+            sm->cur_w = w; sm->cur_h = hh; sm->cur_bpp = bpp; sm->cur_orient = (uint16_t)orient;
+            if (fullscreen) { sm->fs_pid = (int32_t)tt_self_pid(); sm->fs_tag = disp_my_tag; }
+            else { sm->fs_pid = 0; sm->fs_tag = 0; }
         }
-        uint32_t prev_orient = (mon >= 0 && mon < 16) ? __atomic_load_n(&mon_orient[mon], __ATOMIC_RELAXED) : 0;
+        uint32_t prev_orient = get_mon_orient(mon);
         changed = (m->emu_w != w || m->emu_h != hh || m->emu_bpp != bpp || prev_orient != orient);
         if (changed) {
             tt_wl_monitor_emulate(mon, w, hh, bpp);
-            if (mon >= 0 && mon < 16) __atomic_store_n(&mon_orient[mon], orient, __ATOMIC_RELAXED);
+            set_mon_orient(mon, orient);
             __atomic_add_fetch(&display_uniqueness, 1, __ATOMIC_RELAXED);
         }
     }
@@ -644,9 +738,9 @@ static LONG change_display_settings_ex_w_inner(LPCWSTR dev, const DEVMODEW *dm, 
     if (!dm) {
         disp_shm_guard g;
         disp_sync_mon_locked(mon);
-        if (mon >= 0 && mon < 16 && disp_shm->mon[mon].reg_valid) {
-            w = disp_shm->mon[mon].reg_w; hh = disp_shm->mon[mon].reg_h; bpp = disp_shm->mon[mon].reg_bpp;
-            orient = disp_shm->mon[mon].reg_orient <= 3 ? disp_shm->mon[mon].reg_orient : 0;
+        if (disp_shm_mon *sm = disp_shm_slot_locked(mon); sm && sm->reg_valid) {
+            w = sm->reg_w; hh = sm->reg_h; bpp = sm->reg_bpp;
+            orient = sm->reg_orient <= 3 ? sm->reg_orient : 0;
         }
     } else {
         { disp_shm_guard g; disp_sync_mon_locked(mon); }
@@ -685,18 +779,20 @@ static LONG change_display_settings_ex_w_inner(LPCWSTR dev, const DEVMODEW *dm, 
         if (dm->dmFields & DM_DISPLAYORIENTATION_) {
             if (dm->dmDisplayOrientation > 3u) return -2;   /* DISP_CHANGE_BADMODE */
             orient = dm->dmDisplayOrientation;
-        } else if (mon >= 0 && mon < 16) {
-            orient = __atomic_load_n(&mon_orient[mon], __ATOMIC_RELAXED);
+        } else {
+            orient = get_mon_orient(mon);
         }
     }
     if (flags & CDS_TEST_) return 0;
-    if ((flags & CDS_UPDATEREGISTRY_) && dm && mon >= 0 && mon < 16) {
+    if ((flags & CDS_UPDATEREGISTRY_) && dm) {
         disp_shm_guard g;
-        disp_shm->mon[mon].reg_valid = 1;
-        disp_shm->mon[mon].reg_w = w ? w : nw;
-        disp_shm->mon[mon].reg_h = hh ? hh : nh;
-        disp_shm->mon[mon].reg_bpp = bpp ? bpp : 32;
-        disp_shm->mon[mon].reg_orient = (uint16_t)orient;
+        if (disp_shm_mon *sm = disp_shm_slot_locked(mon)) {
+            sm->reg_valid = 1;
+            sm->reg_w = w ? w : nw;
+            sm->reg_h = hh ? hh : nh;
+            sm->reg_bpp = bpp ? bpp : 32;
+            sm->reg_orient = (uint16_t)orient;
+        }
     }
     if (!(flags & CDS_NORESET_)) apply_emu_mode(mon, w, hh, bpp, orient, (flags & CDS_FULLSCREEN_) != 0 && dm != nullptr);
     return 0;   /* DISP_CHANGE_SUCCESSFUL */
@@ -958,7 +1054,7 @@ static LONG query_display_config(UINT f, UINT max_paths, UINT max_modes, UINT *n
         p->tgt.adapterId = dc_luid; p->tgt.id = i;
         p->tgt.modeInfoIdx = virt ? (((2 * i + 1) << 16) | (2 * n + i)) : (2 * i + 1);
         p->tgt.outputTechnology = (UINT)dm.otech;
-        p->tgt.rotation = (i < 16 ? __atomic_load_n(&mon_orient[i], __ATOMIC_RELAXED) : 0u) + 1u;
+        p->tgt.rotation = get_mon_orient((int)i) + 1u;
         p->tgt.scaling = 1;   /* identity */
         p->tgt.refreshRate = { m->refresh_mhz ? (UINT)m->refresh_mhz : 60000, 1000 };
         p->tgt.scanLineOrdering = 1;
@@ -1008,10 +1104,7 @@ static WINAPI LONG tt_QueryDisplayConfig(UINT f, UINT *np, DC_PATH *pi, UINT *nm
     if (!max_paths || !max_modes) return ERROR_INVALID_PARAMETER;
     return tt_one_monitor_list([&] { return query_display_config(f, max_paths, max_modes, np, pi, nm, mi, topo); });
 }
-static uint64_t dc_boot_persist;
-static uint64_t dc_disable_virt_res;
 static constexpr UINT dc_dpi_scales[] = { 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500 };
-static int dc_dpi_step[16]; /* per-monitor relative DPI scale step (0 = 100%/recommended) */
 
 static UINT current_display_topology(void)
 {
@@ -1124,12 +1217,12 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, const void *paths, UINT n
                 if (sm.infoType != 1 || sm.id != p.src.id ||
                     sm.adapterId.LowPart != dc_luid.LowPart || sm.adapterId.HighPart != dc_luid.HighPart)
                     return ERROR_INVALID_PARAMETER;
-                if (!sm.u.source.width || !sm.u.source.height || sm.u.source.width > 16384 || sm.u.source.height > 16384)
+                if (!sm.u.source.width || !sm.u.source.height || sm.u.source.width > (UINT)INT_MAX || sm.u.source.height > (UINT)INT_MAX)
                     return ERROR_INVALID_PARAMETER;
                 if (sm.u.source.pixelFormat < 1 || sm.u.source.pixelFormat > 5) return ERROR_INVALID_PARAMETER;
                 int bpp = sm.u.source.pixelFormat == 1 ? 8 : sm.u.source.pixelFormat == 2 ? 16 : sm.u.source.pixelFormat == 3 ? 24 : 32;
                 DWORD rot = (p.tgt.rotation >= 1 && p.tgt.rotation <= 4) ? (p.tgt.rotation - 1u)
-                          : (p.src.id < 16 ? __atomic_load_n(&mon_orient[p.src.id], __ATOMIC_RELAXED) : 0u);
+                          : get_mon_orient((int)p.src.id);
                 updates.push_back({ (int)p.src.id, (int)sm.u.source.width, (int)sm.u.source.height, bpp, rot });
             } else if (!(flags & SDC_ALLOW_CHANGES)) {
                 return ERROR_INVALID_PARAMETER;
@@ -1219,7 +1312,7 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
     switch (hdr.type) {
     case (UINT)-3: {   /* DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_DPI_SCALE */
         int max_step = dc_max_dpi_step((int)hdr.id);
-        int cur_step = (hdr.id < 16) ? __atomic_load_n(&dc_dpi_step[hdr.id], __ATOMIC_RELAXED) : 0;
+        int cur_step = get_dc_dpi_step(hdr.id);
         if (cur_step < 0) cur_step = 0;
         if (cur_step > max_step) cur_step = max_step;
         int vals[3] = { 0, cur_step, max_step };
@@ -1266,7 +1359,7 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
         *(UINT *)body = (UINT)dm.otech;
         return 0;
     case 7: {   /* GET_SUPPORT_VIRTUAL_RESOLUTION */
-        UINT32 v = (hdr.id < 64 && (__atomic_load_n(&dc_disable_virt_res, __ATOMIC_RELAXED) & (1ull << hdr.id))) ? 1u : 0u;
+        UINT32 v = get_dc_flag(dc_disable_virt_res_set, hdr.id) ? 1u : 0u;
         memcpy(body, &v, sizeof v);
         return 0;
     }
@@ -1339,22 +1432,16 @@ static WINAPI LONG tt_DisplayConfigSetDeviceInfo(const void *h)
     case (UINT)-4: {   /* DISPLAYCONFIG_DEVICE_INFO_SET_SOURCE_DPI_SCALE */
         int step = (int)val, max_step = dc_max_dpi_step((int)hdr.id);
         if (step < 0 || step > max_step) return ERROR_INVALID_PARAMETER;
-        if (hdr.id < 16) __atomic_store_n(&dc_dpi_step[hdr.id], step, __ATOMIC_RELAXED);
+        set_dc_dpi_step(hdr.id, step);
         return ERROR_SUCCESS;
     }
     case 5:   /* SET_TARGET_PERSISTENCE */
         if (val & ~1u) return ERROR_INVALID_PARAMETER;
-        if (hdr.id < 64) {
-            if (val & 1u) __atomic_or_fetch(&dc_boot_persist, 1ull << hdr.id, __ATOMIC_RELAXED);
-            else __atomic_and_fetch(&dc_boot_persist, ~(1ull << hdr.id), __ATOMIC_RELAXED);
-        }
+        set_dc_flag(dc_boot_persist_set, hdr.id, (val & 1u) != 0);
         return ERROR_SUCCESS;
     case 8:   /* SET_SUPPORT_VIRTUAL_RESOLUTION */
         if (val & ~1u) return ERROR_INVALID_PARAMETER;
-        if (hdr.id < 64) {
-            if (val & 1u) __atomic_or_fetch(&dc_disable_virt_res, 1ull << hdr.id, __ATOMIC_RELAXED);
-            else __atomic_and_fetch(&dc_disable_virt_res, ~(1ull << hdr.id), __ATOMIC_RELAXED);
-        }
+        set_dc_flag(dc_disable_virt_res_set, hdr.id, (val & 1u) != 0);
         return ERROR_SUCCESS;
     case 10:  /* SET_ADVANCED_COLOR_STATE */
     case 16:  /* SET_HDR_STATE */
@@ -1548,13 +1635,11 @@ static UINT ctx_dpi(uint32_t c) { return (c >> 8) & 0x1ff; }
 static UINT monitor_dpi(int i)
 {
     int idx = i < 0 ? 0 : i;
-    if (idx < 16) {
-        int step = __atomic_load_n(&dc_dpi_step[idx], __ATOMIC_RELAXED);
-        if (step > 0) {
-            int max_step = dc_max_dpi_step(idx);
-            if (step > max_step) step = max_step;
-            if (step > 0) return dc_dpi_scales[step] * 96u / 100u;
-        }
+    int step = get_dc_dpi_step((UINT)idx);
+    if (step > 0) {
+        int max_step = dc_max_dpi_step(idx);
+        if (step > max_step) step = max_step;
+        if (step > 0) return dc_dpi_scales[step] * 96u / 100u;
     }
     if (!__atomic_load_n(&proc_dpi_api, __ATOMIC_ACQUIRE)) return 96;   /* logical units: see above */
     return dpi_from_monitor(tt_wl_monitor(idx));

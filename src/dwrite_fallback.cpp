@@ -15,6 +15,8 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "util/read_once.h"
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
@@ -274,7 +276,16 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
     if (scale) *scale = 1;
     if (!src || !mapped_len || !mapped_font || !scale || !tt_probe_com_slots(src, { 3, 6 })) return E_INVALIDARG;
     ws base_fam;
-    if (base_family && !tt_read_guest_wstr(base_family, base_fam, 4096)) return E_INVALIDARG;
+    if (base_family) {
+        size_t blen = 0, bbytes = 0;
+        if (!tt_peek_len(base_family, &blen) || !tt::checked_mul(blen, sizeof(char16_t), &bbytes)) return E_INVALIDARG;
+        if (blen) {
+            auto btmp = tt::try_make_unique<char16_t[]>(blen);
+            if (!btmp) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(btmp.get(), base_family, bbytes)) return E_INVALIDARG;
+            base_fam.assign(btmp.get(), blen);
+        }
+    }
     if (!len) return S_OK;
 
     SelfPin<FontFallback> self_pin(this);
@@ -293,7 +304,17 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
     const WCHAR *l = nullptr; UINT32 ln = 0;
     HRESULT lhr;
     { tt::AppCall app; lhr = src->GetLocaleName(pos, &ln, &l); }
-    if (!lhr && l) tt_read_guest_wstr(l, m.locale, 256);
+    if (!lhr && l) {
+        size_t lglen = 0, lgbytes = 0;
+        if (tt_peek_len(l, &lglen) && tt::checked_mul(lglen, sizeof(char16_t), &lgbytes)) {
+            if (lglen) {
+                auto ltmp = tt::try_make_unique<char16_t[]>(lglen);
+                if (ltmp && tt_peek_copy(ltmp.get(), l, lgbytes)) m.locale.assign(ltmp.get(), lglen);
+            } else {
+                m.locale.clear();
+            }
+        }
+    }
     if (!m.base_family.empty()) m.base = OpenFont(family_font(base_coll, (const WCHAR *)m.base_family.c_str(), weight, style, stretch, refs), refs);
 
     /* Read in growing pieces: most runs are short. A piece ends with a whole cluster and the next one starts after
@@ -379,7 +400,6 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
     if (mapped_len) *mapped_len = 0;
     if (scale) *scale = 1.0f;
     if (fontface) *fontface = nullptr;
-    if (num_values > 4096) return E_OUTOFMEMORY;
     size_t cb = 0;
     if (!src || !mapped_len || !scale || !fontface ||
         (num_values && (!axis_values || !tt::checked_mul((size_t)num_values, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(axis_values, cb))))
@@ -424,35 +444,57 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
         IDWriteFontCollection *coll, const WCHAR *locale, const WCHAR *base_family, FLOAT scale) override
     {
         constexpr UINT32 MAX_RANGES = 0x110000;   /* more than there are Unicode code points */
-        constexpr UINT32 MAX_FAMILIES = 4096;
-        constexpr size_t MAX_NAME_CHARS = 4096;
         if (!ranges || !range_count || !families || !family_count || !(scale >= 0)) return E_INVALIDARG;
-        if (range_count > MAX_RANGES || family_count > MAX_FAMILIES) return E_OUTOFMEMORY;
+        if (range_count > MAX_RANGES) return E_OUTOFMEMORY;
         size_t rcb = 0, fcb = 0;
         if (!tt::checked_mul((size_t)range_count, sizeof *ranges, &rcb) || !tt_mem_readable(ranges, rcb) ||
             !tt::checked_mul((size_t)family_count, sizeof *families, &fcb) || !tt_mem_readable(families, fcb))
             return E_INVALIDARG;
         size_t loc_len = 0, base_len = 0;
-        if (locale && !tt_safe_cwcsnlen(locale, MAX_NAME_CHARS, &loc_len)) return E_INVALIDARG;
-        if (base_family && !tt_safe_cwcsnlen(base_family, MAX_NAME_CHARS, &base_len)) return E_INVALIDARG;
+        if (locale && !tt_peek_len(locale, &loc_len)) return E_INVALIDARG;
+        if (base_family && !tt_peek_len(base_family, &base_len)) return E_INVALIDARG;
         Mapping *raw = new (std::nothrow) Mapping();
         if (!raw) return E_OUTOFMEMORY;
         std::unique_ptr<Mapping> guard(raw);
         Mapping &m = *raw;
+        auto fam_probe = tt::try_make_unique<ws[]>(family_count);
+        if (!fam_probe) return E_OUTOFMEMORY;
+        fam_probe.reset();
         m.families.reserve(family_count);
         for (UINT32 i = 0; i < family_count; i++) {
             const WCHAR *fam = nullptr;
             tt_read_once(fam, families + i);
-            size_t flen = 0;
-            if (!fam || !tt_safe_cwcsnlen(fam, MAX_NAME_CHARS, &flen)) return E_INVALIDARG;
-            m.families.emplace_back((const char16_t *)fam, flen);
+            size_t flen = 0, fbytes = 0;
+            if (!fam || !tt_peek_len(fam, &flen) || !tt::checked_mul(flen, sizeof(char16_t), &fbytes)) return E_INVALIDARG;
+            if (flen) {
+                auto ftmp = tt::try_make_unique<char16_t[]>(flen);
+                if (!ftmp) return E_OUTOFMEMORY;
+                if (!tt_peek_copy(ftmp.get(), fam, fbytes)) return E_INVALIDARG;
+                m.families.emplace_back(ftmp.get(), flen);
+            } else {
+                m.families.emplace_back();
+            }
         }
         m.ranges.reset(new (std::nothrow) DWRITE_UNICODE_RANGE_[range_count]);
         if (!m.ranges) return E_OUTOFMEMORY;
         memcpy(m.ranges.get(), ranges, rcb);   /* one that ends before it starts covers nothing */
         m.range_count = range_count;
-        if (locale) m.locale.assign((const char16_t *)locale, loc_len);
-        if (base_family) m.base_family.assign((const char16_t *)base_family, base_len);
+        if (locale && loc_len) {
+            size_t lbytes = 0;
+            if (!tt::checked_mul(loc_len, sizeof(char16_t), &lbytes)) return E_OUTOFMEMORY;
+            auto ltmp = tt::try_make_unique<char16_t[]>(loc_len);
+            if (!ltmp) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(ltmp.get(), locale, lbytes)) return E_INVALIDARG;
+            m.locale.assign(ltmp.get(), loc_len);
+        }
+        if (base_family && base_len) {
+            size_t bbytes = 0;
+            if (!tt::checked_mul(base_len, sizeof(char16_t), &bbytes)) return E_OUTOFMEMORY;
+            auto btmp = tt::try_make_unique<char16_t[]>(base_len);
+            if (!btmp) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(btmp.get(), base_family, bbytes)) return E_INVALIDARG;
+            m.base_family.assign(btmp.get(), base_len);
+        }
         m.scale = scale;
         SelfPin<FallbackBuilder> self_pin(this);
         if (coll) {

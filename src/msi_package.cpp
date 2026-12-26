@@ -22,6 +22,7 @@
 #include "util/code_ptr.h"
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "cab.h"
 #include "com_server.h"
@@ -88,7 +89,7 @@ static std::string norm_unix(const std::string &p)
     for (auto &seg : parts) { out += '/'; out += seg; }
     return out.empty() ? std::string("/") : out;
 }
-static bool under_drive_c(const ustr &win);
+static bool under_drive_c(const ustr &win, bool allow_leaf_symlink = false);
 template <class F> static F k32(const char *n) { return api<F>("kernel32", n); }
 
 std::string unix_path(const ustr &win)
@@ -98,10 +99,11 @@ std::string unix_path(const ustr &win)
     free(u);
     return r;
 }
-static bool under_drive_c(const ustr &win)
+static bool under_drive_c(const ustr &win, bool allow_leaf_symlink)
 {
     if (win.empty() || !tt_prefix || !tt_prefix[0]) return false;
     if (win.size() >= 2 && (win[0] == u'\\' || win[0] == u'/') && (win[1] == u'\\' || win[1] == u'/')) return false;
+    if (allow_leaf_symlink && (win.back() == u'\\' || win.back() == u'/')) return false;
     for (size_t i = 0; i < win.size(); ) {
         while (i < win.size() && (win[i] == u'\\' || win[i] == u'/')) i++;
         size_t j = i;
@@ -116,22 +118,81 @@ static bool under_drive_c(const ustr &win)
     if (root.empty()) return false;
     if (nu != root && !(nu.size() > root.size() && nu.compare(0, root.size(), root) == 0 && nu[root.size()] == '/'))
         return false;
-    auto rp = tt::try_make_unique<char[]>(4096);
-    if (!rp) return false;
-    std::string croot = realpath(root.c_str(), rp.get()) ? std::string(rp.get()) : root;
-    std::string probe = nu;
-    for (;;) {
-        if (realpath(probe.c_str(), rp.get())) {
-            std::string cr(rp.get());
-            return cr == croot || (cr.size() > croot.size() && cr.compare(0, croot.size(), croot) == 0 && cr[croot.size()] == '/');
+    auto real_str = [](const std::string &p, std::string &out) -> bool {
+        char *r = realpath(p.c_str(), nullptr);
+        if (!r) return false;
+        out.assign(r);
+        free(r);
+        return true;
+    };
+    std::string croot;
+    if (!real_str(root, croot)) croot = root;
+    auto in_croot = [&](const std::string &cr) -> bool {
+        return cr == croot || (cr.size() > croot.size() && cr.compare(0, croot.size(), croot) == 0 && cr[croot.size()] == '/');
+    };
+    auto check_dir_ancestors = [&](std::string probe) -> bool {
+        for (;;) {
+            std::string cr;
+            if (real_str(probe, cr)) return in_croot(cr);
+            /* refuse dangling symlinks, symlink loops, or inaccessible path components */
+            struct stat lst;
+            if (lstat(probe.c_str(), &lst) == 0 || errno != ENOENT) return false;
+            size_t sl = probe.rfind('/');
+            if (sl == std::string::npos || sl == 0) return false;
+            probe.resize(sl);
         }
-        /* refuse dangling symlinks, symlink loops, or inaccessible path components */
-        struct stat lst;
-        if (lstat(probe.c_str(), &lst) == 0 || errno != ENOENT) return false;
-        size_t sl = probe.rfind('/');
+    };
+    if (allow_leaf_symlink) {
+        if (nu == root) return false;
+        size_t sl = nu.rfind('/');
         if (sl == std::string::npos || sl == 0) return false;
-        probe.resize(sl);
+        std::string parent = nu.substr(0, sl);
+        if (parent != root && !(parent.size() > root.size() && parent.compare(0, root.size(), root) == 0 && parent[root.size()] == '/'))
+            return false;
+        if (!check_dir_ancestors(parent)) return false;
+        struct stat lst;
+        if (lstat(nu.c_str(), &lst) != 0) return errno == ENOENT;
+        if (S_ISLNK(lst.st_mode)) {
+            struct stat tst;
+            if (stat(nu.c_str(), &tst) == 0 && S_ISDIR(tst.st_mode)) return false;
+            return true;
+        }
+        std::string cr;
+        return real_str(nu, cr) && in_croot(cr);
     }
+    return check_dir_ancestors(nu);
+}
+static bool prepare_overwrite_msi(const ustr &dst)
+{
+    if (!under_drive_c(dst, true)) return false;
+    std::string up = unix_path(dst);
+    if (up.empty()) return false;
+    struct stat lst{};
+    if (lstat(up.c_str(), &lst) != 0) return errno == ENOENT;
+    if (S_ISLNK(lst.st_mode)) {
+        struct stat tst{};
+        if (stat(up.c_str(), &tst) == 0 && S_ISDIR(tst.st_mode)) return false;
+        return unlink(up.c_str()) == 0 || errno == ENOENT;
+    }
+    if (S_ISREG(lst.st_mode)) {
+        if (!(lst.st_mode & 0200)) (void)chmod(up.c_str(), (lst.st_mode & 07777) | 0200);
+        auto gfa = k32<DWORD (WINAPI *)(const WCHAR *)>("GetFileAttributesW");
+        auto sfa = k32<BOOL (WINAPI *)(const WCHAR *, DWORD)>("SetFileAttributesW");
+        DWORD attrs = gfa(wc(dst));
+        if (attrs != 0xFFFFFFFFu && (attrs & 0x1u /* FILE_ATTRIBUTE_READONLY */)) {
+            DWORD next = attrs & ~0x1u;
+            sfa(wc(dst), next ? next : 0x80u);
+        }
+    }
+    return true;
+}
+static bool same_host_entry(const ustr &a, const ustr &b)
+{
+    std::string ua = unix_path(a), ub = unix_path(b);
+    if (ua.empty() || ub.empty()) return false;
+    struct stat sa{}, sb{};
+    return lstat(ua.c_str(), &sa) == 0 && lstat(ub.c_str(), &sb) == 0 &&
+           sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
 }
 static bool file_exists(const ustr &win) { struct stat st; std::string u = unix_path(win); return !u.empty() && !stat(u.c_str(), &st) && S_ISREG(st.st_mode); }
 static bool dir_exists(const ustr &win) { struct stat st; std::string u = unix_path(win); return !u.empty() && !stat(u.c_str(), &st) && S_ISDIR(st.st_mode); }
@@ -234,9 +295,13 @@ static bool make_dirs(const ustr &win)
 }
 static ustr full_path(const ustr &p)
 {
-    WCHAR b[1024];
-    DWORD n = k32<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("GetFullPathNameW")(wc(p), 1024, b, nullptr);
-    return n && n < 1024 ? wz(b) : p;
+    auto gfp = k32<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("GetFullPathNameW");
+    DWORD need = gfp(wc(p), 0, nullptr, nullptr);
+    if (!need) return p;
+    auto b = tt::try_make_unique<WCHAR[]>((size_t)need + 1);
+    if (!b) return p;
+    DWORD n = gfp(wc(p), need + 1, b.get(), nullptr);
+    return n && n <= need ? wz(b.get()) : p;
 }
 static ustr folder(int csidl)
 {
@@ -246,10 +311,13 @@ static ustr folder(int csidl)
 }
 static ustr env(const ustr &n)
 {
-    auto b = tt::try_make_unique<WCHAR[]>(4096);
+    auto gev = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("GetEnvironmentVariableW");
+    DWORD need = gev(wc(n), nullptr, 0);
+    if (!need) return ustr();
+    auto b = tt::try_make_unique<WCHAR[]>((size_t)need + 1);
     if (!b) return ustr();
-    DWORD r = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("GetEnvironmentVariableW")(wc(n), b.get(), 4096);
-    return r && r < 4096 ? wz(b.get()) : ustr();
+    DWORD r = gev(wc(n), b.get(), need + 1);
+    return r && r <= need ? wz(b.get()) : ustr();
 }
 /* "1.2.3.4" -> 64-bit version; false when it is not a version */
 static bool parse_version(const ustr &s, uint64_t &v)
@@ -1025,9 +1093,13 @@ void Package::resolve_dirs_locked()
                     if (sl != ustr::npos) src_parent = fp.substr(0, sl + 1);
                 }
                 if (src_parent.empty()) {
-                    WCHAR cwd[1024];
-                    DWORD n = k32<DWORD (WINAPI *)(DWORD, WCHAR *)>("GetCurrentDirectoryW")(1024, cwd);
-                    if (n && n < 1024) src_parent = with_bs(wz(cwd));
+                    auto gcd = k32<DWORD (WINAPI *)(DWORD, WCHAR *)>("GetCurrentDirectoryW");
+                    DWORD need = gcd(0, nullptr);
+                    if (need) {
+                        auto cwd = tt::try_make_unique<WCHAR[]>((size_t)need + 1);
+                        DWORD n = cwd ? gcd(need + 1, cwd.get()) : 0;
+                        if (n && n <= need) src_parent = with_bs(wz(cwd.get()));
+                    }
                 }
             }
         }
@@ -1342,7 +1414,7 @@ UINT Package::costing()
         if (it != comps.end() && safe_component(f.name)) {
             ustr dir = target_path_locked(it->second.dir);
             ustr t = dir.empty() ? ustr() : dir + f.name;
-            f.target = under_drive_c(t) ? t : ustr();
+            f.target = under_drive_c(t, true) ? t : ustr();
             if (it->second.action == IS_LOCAL && f.size > 0) req_bytes += (uint64_t)f.size;
         } else f.target.clear();
     }
@@ -1441,7 +1513,9 @@ static bool should_write(Package *p, const File &f)
 
 static bool target_in_use(const ustr &path)
 {
-    if (!file_exists(path)) return false;
+    std::string up = unix_path(path);
+    struct stat lst{};
+    if (up.empty() || lstat(up.c_str(), &lst) != 0 || !S_ISREG(lst.st_mode)) return false;
     HANDLE h = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW")(
         wc(path), 0x40000000u /* GENERIC_WRITE */ | 0x00010000u /* DELETE */, 0, nullptr, 3 /* OPEN_EXISTING */, 0x80, nullptr);
     if (h != (HANDLE)(intptr_t)-1) {
@@ -1566,7 +1640,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
     }
     for (size_t fi : from_tree) {
         const File &f = p->files[fi];
-        if (!safe_component(f.name) || f.target.empty() || !under_drive_c(f.target))
+        if (!safe_component(f.name) || f.target.empty() || !under_drive_c(f.target, true))
             return fail(p, u"Invalid installation path for file " + f.key);
         auto it = p->comps.find(f.comp);
         ustr sdir = it != p->comps.end() ? p->source_path(it->second.dir) : srcdir;
@@ -1577,7 +1651,8 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
         if (target_in_use(f.target)) {
             ustr tmp = staged_name(f.target);
             rb_file(tmp);
-            if (!tt_copy_file_over(wc(src), wc(tmp), FALSE) ||
+            if (!prepare_overwrite_msi(tmp) ||
+                !tt_copy_file_over(wc(src), wc(tmp), FALSE) ||
                 !schedule_pending_rename(p, tmp, f.target))
                 return fail(p, u"Could not write the file " + tmp);
             p->log("File: %s in use, scheduled pending rename from %s", u8(f.target).c_str(), u8(tmp).c_str());
@@ -1585,7 +1660,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
         }
         drop_staged(f.target);
         rb_file(f.target);
-        if (rb_refused() || !tt_copy_file_over(wc(src), wc(f.target), FALSE))
+        if (rb_refused() || !prepare_overwrite_msi(f.target) || !tt_copy_file_over(wc(src), wc(f.target), FALSE))
             return fail(p, u"Could not write the file " + f.target);
         p->log("File: %s installed from %s", u8(f.target).c_str(), u8(src).c_str());
     }
@@ -1700,16 +1775,17 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
         int wfd;
         do { wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644); } while (wfd < 0 && errno == EINTR);
         if (wfd < 0) { int e = errno; close(rfd); errno = e; return false; }
-        std::vector<uint8_t> chunk(65536);
+        auto chunk = tt::try_make_unique<uint8_t[]>(65536);
+        if (!chunk) { close(wfd); close(rfd); unlink(tmp.c_str()); errno = ENOMEM; return false; }
         bool ok_cp = true;
         int err = 0;
         for (;;) {
-            ssize_t r = read(rfd, chunk.data(), chunk.size());
+            ssize_t r = read(rfd, chunk.get(), 65536);
             if (r == 0) break;
             if (r < 0) { if (errno == EINTR) continue; err = errno; ok_cp = false; break; }
             size_t done = 0;
             while (done < (size_t)r) {
-                ssize_t w = write(wfd, chunk.data() + done, (size_t)r - done);
+                ssize_t w = write(wfd, chunk.get() + done, (size_t)r - done);
                 if (w < 0) { if (errno == EINTR) continue; err = errno; ok_cp = false; break; }
                 if (w == 0) { err = EIO; ok_cp = false; break; }
                 done += (size_t)w;
@@ -1736,7 +1812,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
         if (it == active.end()) {
             for (size_t fi : targets[idx]) {
                 const File &f = p->files[fi];
-                if (!safe_component(f.name) || f.target.empty() || !under_drive_c(f.target)) {
+                if (!safe_component(f.name) || f.target.empty() || !under_drive_c(f.target, true)) {
                     p->log("invalid target path for %s", u8(f.key).c_str());
                     return false;
                 }
@@ -1838,7 +1914,7 @@ static UINT act_install_files(Package *p)
                     continue;
             }
         }
-        if (!safe_component(f.name) || f.target.empty() || !under_drive_c(f.target))
+        if (!safe_component(f.name) || f.target.empty() || !under_drive_c(f.target, true))
             return fail(p, u"Invalid installation path for file " + f.key);
         if (!should_write(p, f)) { p->log("File: %s not overwritten (newer or same version present)", u8(f.target).c_str()); continue; }
         int m = -1;
@@ -1985,7 +2061,7 @@ static UINT act_duplicate_files(Package *p, bool remove)
         ustr dest = r->null(4) ? p->target_path(c->second.dir) : with_bs(p->prop(r->str(4)));
         ustr name = r->null(3) ? f.name : long_name(r->str(3));
         ustr src = f.target, to = dest + name;
-        if (!safe_component(name) || dest.empty() || !under_drive_c(to)) {
+        if (!safe_component(name) || dest.empty() || !under_drive_c(to, true)) {
             if (!remove) return fail(p, u"Invalid duplicate file path: " + name);
             continue;
         }
@@ -1994,7 +2070,8 @@ static UINT act_duplicate_files(Package *p, bool remove)
             make_dirs(dest);
             rb_file(to);
             if (rb_refused()) return fail(p, u"Could not save the file " + to);
-            tt_copy_file_over(wc(src), wc(to), FALSE);
+            if (!prepare_overwrite_msi(to) || !tt_copy_file_over(wc(src), wc(to), FALSE))
+                return fail(p, u"Could not write the file " + to);
             return (UINT)ERROR_SUCCESS;
         });
     }
@@ -2163,7 +2240,7 @@ static void net_assembly(Package *p, const ustr &comp, const ustr &mkey, bool re
                 return (UINT)E_FUNCTION_FAILED;
             }
             if (remove) {
-                for (auto &f : files) if (safe_component(f.second) && under_drive_c(dir + f.second) && file_exists(dir + f.second)) delete_file(p, dir + f.second);
+                for (auto &f : files) if (safe_component(f.second) && under_drive_c(dir + f.second, true) && file_exists(dir + f.second)) delete_file(p, dir + f.second);
                 std::string u = unix_path(dir);
                 if (!u.empty() && rmdir(u.c_str()) == 0) {
                     while (!u.empty() && u.back() == '/') u.pop_back();
@@ -2176,7 +2253,7 @@ static void net_assembly(Package *p, const ustr &comp, const ustr &mkey, bool re
                 return (UINT)E_FUNCTION_FAILED;
             }
             for (auto &f : files) {
-                if (!safe_component(f.second) || !under_drive_c(dir + f.second) || !under_drive_c(f.first)) {
+                if (!safe_component(f.second) || !under_drive_c(dir + f.second, true) || !under_drive_c(f.first)) {
                     p->log("Assembly %s: invalid file path", u8(name).c_str());
                     return (UINT)E_FUNCTION_FAILED;
                 }
@@ -2187,9 +2264,16 @@ static void net_assembly(Package *p, const ustr &comp, const ustr &mkey, bool re
                     k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(f.first));
                     continue;
                 }
-                if (file_exists(f.first) && !move(wc(f.first), wc(dir + f.second), 1 /* MOVEFILE_REPLACE_EXISTING */)) {
-                    p->log("Assembly %s: cannot move %s into the assembly cache", u8(name).c_str(), u8(f.first).c_str());
-                    return (UINT)E_FUNCTION_FAILED;
+                if (file_exists(f.first)) {
+                    ustr dst = dir + f.second;
+                    if (!same_host_entry(f.first, dst) && !prepare_overwrite_msi(dst)) {
+                        p->log("Assembly %s: cannot prepare %s", u8(name).c_str(), u8(dst).c_str());
+                        return (UINT)E_FUNCTION_FAILED;
+                    }
+                    if (!move(wc(f.first), wc(dst), 1 /* MOVEFILE_REPLACE_EXISTING */)) {
+                        p->log("Assembly %s: cannot move %s into the assembly cache", u8(name).c_str(), u8(f.first).c_str());
+                        return (UINT)E_FUNCTION_FAILED;
+                    }
                 }
             }
             p->log("Assembly %s installed into %s", u8(name).c_str(), u8(dir).c_str());
@@ -2327,7 +2411,7 @@ static UINT act_assemblies(Package *p, bool remove)
             key = stem + S(hex);
         }
         ustr adir = sxs + key + u"\\", manifest = sxs + u"Manifests\\" + key + u".manifest";
-        if (!under_drive_c(adir) || !under_drive_c(manifest)) {
+        if (!under_drive_c(adir) || !under_drive_c(manifest, true)) {
             p->log("Assembly %s: WinSxS target is outside C:\\: not %s", u8(key).c_str(), remove ? "unpublished" : "published");
             continue;
         }
@@ -2337,16 +2421,16 @@ static UINT act_assemblies(Package *p, bool remove)
         for (const File *fp : comp_files) {
             if (fp->key == mkey) msrc = fp->target;
             if (!in_place) {
-                if (!safe_component(fp->name) || !under_drive_c(adir + fp->name)) { bad_copy = true; break; }
+                if (!safe_component(fp->name) || !under_drive_c(adir + fp->name, true)) { bad_copy = true; break; }
                 copies.emplace_back(fp->target, adir + fp->name);
             }
         }
         if (bad_copy) { p->log("Assembly %s: file target outside C:\\", u8(key).c_str()); continue; }
         if (remove) {
             schedule(p, [p, sxs, manifest, copies, adir]() {
-                if (!under_drive_c(sxs) || !under_drive_c(adir) || !under_drive_c(manifest)) return (UINT)E_FUNCTION_FAILED;
+                if (!under_drive_c(sxs) || !under_drive_c(adir) || !under_drive_c(manifest, true)) return (UINT)E_FUNCTION_FAILED;
                 delete_file(p, manifest);
-                for (auto &cp : copies) if (under_drive_c(cp.second)) delete_file(p, cp.second);
+                for (auto &cp : copies) if (under_drive_c(cp.second, true)) delete_file(p, cp.second);
                 if (!copies.empty()) { std::string u = unix_path(adir); if (!u.empty()) rmdir(u.c_str()); }
                 return (UINT)ERROR_SUCCESS;
             });
@@ -2354,7 +2438,7 @@ static UINT act_assemblies(Package *p, bool remove)
         }
         if (msrc.empty() || !under_drive_c(msrc)) { p->log("Assembly %s: no valid manifest file (%s): not published", u8(key).c_str(), u8(mkey).c_str()); continue; }
         schedule(p, [p, sxs, adir, manifest, copies, msrc, key]() {
-            if (!under_drive_c(sxs) || !under_drive_c(sxs + u"Manifests\\") || !under_drive_c(adir) || !under_drive_c(manifest) || !under_drive_c(msrc)) {
+            if (!under_drive_c(sxs) || !under_drive_c(sxs + u"Manifests\\") || !under_drive_c(adir) || !under_drive_c(manifest, true) || !under_drive_c(msrc)) {
                 p->log("Assembly %s: WinSxS target is outside C:\\", u8(key).c_str());
                 return (UINT)E_FUNCTION_FAILED;
             }
@@ -2362,14 +2446,20 @@ static UINT act_assemblies(Package *p, bool remove)
             auto move = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW");
             if (!make_dirs(sxs + u"Manifests\\")) { p->log("Assembly %s: cannot create Manifests dir", u8(key).c_str()); return (UINT)E_FUNCTION_FAILED; }
             if (!file_exists(msrc)) return (UINT)ERROR_SUCCESS;   /* InstallFiles kept what is there (same version): published before */
-            if (!copy(wc(msrc), wc(manifest), FALSE)) { p->log("Assembly %s: cannot write its manifest %s", u8(key).c_str(), u8(manifest).c_str()); return (UINT)E_FUNCTION_FAILED; }
+            if (!prepare_overwrite_msi(manifest) || !copy(wc(msrc), wc(manifest), FALSE)) { p->log("Assembly %s: cannot write its manifest %s", u8(key).c_str(), u8(manifest).c_str()); return (UINT)E_FUNCTION_FAILED; }
             /* a global assembly's files live in WinSxS only: they leave the component's directory */
             if (!copies.empty() && !make_dirs(adir)) { p->log("Assembly %s: cannot create %s", u8(key).c_str(), u8(adir).c_str()); return (UINT)E_FUNCTION_FAILED; }
             for (auto &cp : copies) {
-                if (!under_drive_c(cp.first) || !under_drive_c(cp.second)) { p->log("Assembly %s: file path outside C:\\", u8(key).c_str()); return (UINT)E_FUNCTION_FAILED; }
-                if (file_exists(cp.first) && !move(wc(cp.first), wc(cp.second), 1 /* MOVEFILE_REPLACE_EXISTING */)) {
-                    p->log("Assembly %s: cannot move %s", u8(key).c_str(), u8(cp.first).c_str());
-                    return (UINT)E_FUNCTION_FAILED;
+                if (!under_drive_c(cp.first) || !under_drive_c(cp.second, true)) { p->log("Assembly %s: file path outside C:\\", u8(key).c_str()); return (UINT)E_FUNCTION_FAILED; }
+                if (file_exists(cp.first)) {
+                    if (!same_host_entry(cp.first, cp.second) && !prepare_overwrite_msi(cp.second)) {
+                        p->log("Assembly %s: cannot prepare %s", u8(key).c_str(), u8(cp.second).c_str());
+                        return (UINT)E_FUNCTION_FAILED;
+                    }
+                    if (!move(wc(cp.first), wc(cp.second), 1 /* MOVEFILE_REPLACE_EXISTING */)) {
+                        p->log("Assembly %s: cannot move %s", u8(key).c_str(), u8(cp.first).c_str());
+                        return (UINT)E_FUNCTION_FAILED;
+                    }
                 }
             }
             p->log("Assembly %s published", u8(key).c_str());
@@ -3161,31 +3251,45 @@ static UINT act_ini(Package *p, bool remove)
         if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return; }
         { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
         if (st.st_size == 0) { close(fd); unlink(up.c_str()); return; }
-        if (st.st_size > 4096) { close(fd); return; }
-        std::string data;
-        char buf[1024];
+        char buf[4096];
+        bool any_nonws = false;
         for (;;) {
             ssize_t r;
             do { r = read(fd, buf, sizeof buf); } while (r < 0 && errno == EINTR);
             if (r < 0) { close(fd); return; }
             if (r == 0) break;
-            if (data.size() + (size_t)r > 4096) { close(fd); return; }
-            data.append(buf, (size_t)r);
+            for (ssize_t i = 0; i < r; i++) {
+                unsigned char ch = (unsigned char)buf[i];
+                if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') { any_nonws = true; break; }
+            }
+            if (any_nonws) break;
         }
         close(fd);
-        bool any_nonws = false;
-        for (unsigned char ch : data) if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') { any_nonws = true; break; }
         if (!any_nonws) unlink(up.c_str());
     };
-    auto apply_ini_del = [p, clean_empty_ini](const ustr &file, const ustr &sec, const ustr &key, const ustr &val, int act) {
+    auto read_ini_val = [](const ustr &file, const ustr &sec, const ustr &key, ustr &out, bool &oom) -> bool {
+        out.clear(); oom = false;
+        auto gpps = api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *)>("kernel32", "GetPrivateProfileStringW");
+        size_t cap = 4096;
+        for (;;) {
+            auto buf = tt::try_make_unique<WCHAR[]>(cap);
+            if (!buf) { oom = true; return false; }
+            DWORD n = gpps(wc(sec), wc(key), (const WCHAR *)u"", buf.get(), (DWORD)cap, wc(file));
+            if (n < cap - 1 || cap > (size_t)UINT32_MAX / 2) {
+                if (n) out = wz(buf.get());
+                return n != 0;
+            }
+            cap *= 2;
+        }
+    };
+    auto apply_ini_del = [p, clean_empty_ini, read_ini_val](const ustr &file, const ustr &sec, const ustr &key, const ustr &val, int act) {
         rb_file(file, true);
         if (rb_refused()) return p->log("cannot save %s, it is left as it is", u8(file).c_str());
         auto wpps = api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *)>("kernel32", "WritePrivateProfileStringW");
         if (act == 4 /* msidbIniFileActionRemoveTag */) {
-            auto buf = tt::try_make_unique<WCHAR[]>(4096);
-            DWORD n = buf ? api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *)>("kernel32", "GetPrivateProfileStringW")(wc(sec), wc(key), (const WCHAR *)u"", buf.get(), 4096, wc(file)) : 0;
-            if (n) {
-                ustr cur = wz(buf.get()), out;
+            ustr cur; bool oom = false;
+            if (read_ini_val(file, sec, key, cur, oom)) {
+                ustr out;
                 for (size_t a = 0; a <= cur.size(); ) {
                     size_t b = cur.find(u',', a);
                     if (b == ustr::npos) b = cur.size();
@@ -3225,7 +3329,7 @@ static UINT act_ini(Package *p, bool remove)
                     return (UINT)ERROR_SUCCESS;
                 });
             } else {
-                schedule(p, [p, file, sec, key, val, act]() {
+                schedule(p, [p, file, sec, key, val, act, read_ini_val]() {
                     rb_file(file, true);
                     if (rb_refused()) return fail(p, u"Could not save the file " + file);
                     auto wpps = api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *)>("kernel32", "WritePrivateProfileStringW");
@@ -3234,14 +3338,13 @@ static UINT act_ini(Package *p, bool remove)
                         if (api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *)>("kernel32", "GetPrivateProfileStringW")(wc(sec), wc(key), (const WCHAR *)u"", buf, 4, wc(file)) > 0)
                             return (UINT)ERROR_SUCCESS;
                     } else if (act == 3 /* add tag */) {
-                        auto buf = tt::try_make_unique<WCHAR[]>(4096);
-                        if (!buf) return (UINT)14 /* ERROR_OUTOFMEMORY */;
-                        DWORD n = api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *)>("kernel32", "GetPrivateProfileStringW")(wc(sec), wc(key), (const WCHAR *)u"", buf.get(), 4096, wc(file));
-                        if (n) {
-                            ustr nv = wz(buf.get()) + u"," + val;
+                        ustr cur; bool oom = false;
+                        if (read_ini_val(file, sec, key, cur, oom)) {
+                            ustr nv = cur + u"," + val;
                             wpps(wc(sec), wc(key), wc(nv), wc(file));
                             return (UINT)ERROR_SUCCESS;
                         }
+                        if (oom) return (UINT)14 /* ERROR_OUTOFMEMORY */;
                     }
                     wpps(wc(sec), wc(key), wc(val), wc(file));
                     return (UINT)ERROR_SUCCESS;
@@ -3336,7 +3439,7 @@ static ustr extract_icon(Package *p, const ustr &icon)
     ustr pc = product_code(p);
     if (!safe_component(icon) || !safe_component(pc)) return ustr();
     ustr dir = u"C:\\windows\\Installer\\" + pc + u"\\", path = dir + icon;
-    if (!under_drive_c(path)) return ustr();
+    if (!under_drive_c(path, true)) return ustr();
     std::shared_ptr<Blob> b;
     {
         tt::ScopedLock l(p->db->lock);
@@ -3362,7 +3465,7 @@ static UINT act_shortcuts(Package *p, bool remove)
         if (dir.empty()) dir = with_bs(p->prop(r->str(2)));
         ustr sname = long_name(r->str(3));
         ustr lnk = dir + sname + u".lnk";
-        if (!safe_component(sname) || dir.empty() || !under_drive_c(dir) || !under_drive_c(lnk)) {
+        if (!safe_component(sname) || dir.empty() || !under_drive_c(dir) || !under_drive_c(lnk, true)) {
             if (!remove && c->second.action == IS_LOCAL) return fail(p, u"Invalid shortcut path: " + sname);
             continue;
         }
@@ -3424,9 +3527,13 @@ static ustr reg_raw_value(HKEY_ root, const ustr &key, const ustr &name, bool &f
     if (type == 2) {
         ustr s((const char16_t *)d.data(), size / 2);
         while (!s.empty() && !s.back()) s.pop_back();
-        if (auto exp = tt::try_make_unique<WCHAR[]>(4096)) {
-            DWORD n = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("ExpandEnvironmentStringsW")(wc(s), exp.get(), 4096);
-            return (n && n <= 4096) ? wz(exp.get()) : s;
+        auto ees = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("ExpandEnvironmentStringsW");
+        DWORD need = ees(wc(s), nullptr, 0);
+        if (need) {
+            if (auto exp = tt::try_make_unique<WCHAR[]>((size_t)need + 1)) {
+                DWORD n = ees(wc(s), exp.get(), need + 1);
+                return (n && n <= need) ? wz(exp.get()) : s;
+            }
         }
         return s;
     }
@@ -4196,22 +4303,22 @@ static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &
             std::string up = unix_path(p->files[fi->second].target);
             struct stat st = {};
             int fd = open_reg_ro_nb(up, &st);
-            if (fd >= 0 && st.st_size >= 0 && (uint64_t)st.st_size <= (16u << 20)) {
-                std::string raw;
-                char buf[4096];
+            if (fd >= 0 && st.st_size >= 0) {
+                tt::TryBuf raw;
+                char buf[65536];
+                bool ok_rd = true;
                 for (;;) {
                     ssize_t n = read(fd, buf, sizeof buf);
                     if (n > 0) {
-                        if (raw.size() + (size_t)n > (16u << 20)) { raw.clear(); break; }
-                        raw.append(buf, (size_t)n);
+                        if (!raw.append(buf, (size_t)n)) { ok_rd = false; break; }
                     } else if (n < 0 && errno == EINTR) continue;
-                    else break;
+                    else { if (n < 0) ok_rd = false; break; }
                 }
                 close(fd);
-                if (raw.size() >= 2 && (uint8_t)raw[0] == 0xFF && (uint8_t)raw[1] == 0xFE)
+                if (ok_rd && raw.size() >= 2 && (uint8_t)raw.data()[0] == 0xFF && (uint8_t)raw.data()[1] == 0xFE)
                     code.assign((const char16_t *)(raw.data() + 2), (raw.size() - 2) / 2);
-                else
-                    code = ansi_to_u16(raw.c_str());
+                else if (ok_rd && raw.size() && raw.append("", 1))
+                    code = ansi_to_u16((const char *)raw.data());
             } else if (fd >= 0) {
                 close(fd);
             }
@@ -4448,7 +4555,7 @@ static UINT run_custom(Package *p, const ustr &action, int type, const ustr &sou
                 if (it != p->comps.end() && safe_component(f.name)) {
                     ustr dir = p->target_path_locked(it->second.dir);
                     ustr t = dir.empty() ? ustr() : dir + f.name;
-                    f.target = under_drive_c(t) ? t : ustr();
+                    f.target = under_drive_c(t, true) ? t : ustr();
                 } else f.target.clear();
             }
         }
@@ -4613,8 +4720,9 @@ static UINT act_move_files(Package *p)
             auto copy = tt_copy_file_over;
             auto move = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW");
             auto transfer = [&](const ustr &from, const ustr &to) {
-                if (!under_drive_c(from) || !under_drive_c(to) || !file_exists(from) || dir_exists(from)) return;
+                if (!under_drive_c(from) || !under_drive_c(to, true) || !file_exists(from) || dir_exists(from)) return;
                 make_dirs(ddir);
+                if (!same_host_entry(from, to) && !prepare_overwrite_msi(to)) return;
                 if (do_move) move(wc(from), wc(to), 3 /* MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED */);
                 else copy(wc(from), wc(to), FALSE);
             };
@@ -6262,7 +6370,7 @@ static UINT set_target(DWORD h, const ustr &dir, const ustr &path)
         if (it != p->comps.end() && safe_component(f.name)) {
             ustr dir = p->target_path_locked(it->second.dir);
             ustr t = dir.empty() ? ustr() : dir + f.name;
-            f.target = under_drive_c(t) ? t : ustr();
+            f.target = under_drive_c(t, true) ? t : ustr();
         } else f.target.clear();
     }
     return ERROR_SUCCESS;

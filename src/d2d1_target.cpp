@@ -40,7 +40,8 @@ static tt::IUnknown *dwrite_factory()
     if (f) return f;
     typedef HRESULT (WINAPI *create_t)(UINT32, const GUID &, tt::IUnknown **);
     auto create = (create_t)tt_builtin_lookup("dwrite", "DWriteCreateFactory");
-    if (!create || FAILED(create(0 /* SHARED */, IID_IDWriteFactory_, &f)) || !f) return nullptr;
+    GUID iid_dw = IID_IDWriteFactory_;
+    if (!create || FAILED(create(0 /* SHARED */, iid_dw, &f)) || !f) return nullptr;
     tt::IUnknown *expected = nullptr;
     if (!__atomic_compare_exchange_n(&shared, &expected, f, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { f->Release(); f = expected; }
     return f;
@@ -1275,7 +1276,8 @@ HRESULT RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
         if (iconic && iconic(hwnd)) {}
         else {
             void *back = nullptr;
-            HRESULT hr = d3d::sc_buffer(swapchain, IID_ID3D11Texture2D_, &back);
+            GUID iid_tex = IID_ID3D11Texture2D_;
+            HRESULT hr = d3d::sc_buffer(swapchain, iid_tex, &back);
             if (SUCCEEDED(hr)) {
                 { OwnCtxLock cl(dev); d3d::copy_resource(dev->ctx, back, target->tex); }
                 d3d::release(back);
@@ -1810,7 +1812,8 @@ template <class I> struct RTFront : I {
             ComPin pin(r->self);
             void *tex = nullptr;
             HRESULT qhr;
-            { tt::AppCall ac; qhr = d3d::qi(data, IID_ID3D11Texture2D_, &tex); }
+            GUID iid_tex = IID_ID3D11Texture2D_;
+            { tt::AppCall ac; qhr = d3d::qi(data, iid_tex, &tex); }
             if (FAILED(qhr) || !tex) return E_INVALIDARG;
             tt::UnwindUndo tex_undo(tex, safe_guest_rel);
             if (!tt_probe_com_iface(tex, 11, true)) { tex_undo.end(); safe_guest_rel(tex); return E_INVALIDARG; }
@@ -1837,7 +1840,8 @@ template <class I> struct RTFront : I {
             ComPin pin(r->self);
             IWICBitmapLock_ *lock = nullptr;
             HRESULT hr;
-            { tt::AppCall ac; hr = ((tt::IUnknown *)data)->QueryInterface(IID_IWICBitmapLock, (void **)&lock); }
+            GUID iid_lock = IID_IWICBitmapLock;
+            { tt::AppCall ac; hr = ((tt::IUnknown *)data)->QueryInterface(iid_lock, (void **)&lock); }
             if (FAILED(hr) || !lock) return E_INVALIDARG;
             if (!tt_probe_com_iface(lock, 7, true)) {
                 safe_guest_rel(lock);
@@ -2451,7 +2455,8 @@ template <class I> struct DCFront : RTFront<I> {
         ComPin pin(r->self);
         void *tex = nullptr;
         HRESULT qhr;
-        { tt::AppCall ac; qhr = d3d::qi(surface, IID_ID3D11Texture2D_, &tex); }
+        GUID iid_tex = IID_ID3D11Texture2D_;
+        { tt::AppCall ac; qhr = d3d::qi(surface, iid_tex, &tex); }
         if (FAILED(qhr) || !tex) return E_INVALIDARG;
         tt::UnwindUndo tex_undo(tex, safe_guest_rel);
         if (!tt_probe_com_iface(tex, 11, true)) { tex_undo.end(); safe_guest_rel(tex); return E_INVALIDARG; }
@@ -3100,7 +3105,7 @@ template <class I> struct DCFront : RTFront<I> {
     HRESULT WINAPI GetEffectRequiredInputRectangles(tt::IUnknown *o, const D2D1_RECT_F *rect, const void *in, D2D1_RECT_F *out, UINT32 n) override
     {
         size_t ibytes = 0, obytes = 0;
-        if (n && (n > 65536u || !in || !out || !tt::checked_mul((size_t)n, sizeof(EffectInput), &ibytes) || !tt_mem_readable(in, ibytes) ||
+        if (n && (!in || !out || !tt::checked_mul((size_t)n, sizeof(EffectInput), &ibytes) || !tt_mem_readable(in, ibytes) ||
                   !tt::checked_mul((size_t)n, sizeof(*out), &obytes) || !tt_mem_writable(out, obytes)))
             return E_INVALIDARG;
         static const D2D1_RECT_F all = { -INFINITY, -INFINITY, INFINITY, INFINITY };   /* documented: NULL is the whole output */
@@ -4070,9 +4075,10 @@ HRESULT WINAPI Factory::CreateHwndRenderTarget(const D2D1_RENDER_TARGET_PROPERTI
         void *d3dev = dev->dev;
         d3d::addref(d3dev);
         void *dxgidev = nullptr, *adapter = nullptr, *dxgif = nullptr;
-        hr = d3d::qi(d3dev, IID_IDXGIDevice_, &dxgidev);
+        GUID iid_dxgi = IID_IDXGIDevice_;
+        hr = d3d::qi(d3dev, iid_dxgi, &dxgidev);
         if (SUCCEEDED(hr)) hr = d3d::dxgi_adapter(dxgidev, &adapter);
-        if (SUCCEEDED(hr)) hr = d3d::dxgi_parent(adapter, IID_IDXGIFactory_, &dxgif);
+        if (SUCCEEDED(hr)) { GUID iid_fac = IID_IDXGIFactory_; hr = d3d::dxgi_parent(adapter, iid_fac, &dxgif); }
         if (SUCCEEDED(hr)) {
             d3d::SWAP_CHAIN_DESC sd = { std::max(size.width, 1u), std::max(size.height, 1u), 0, 0, pf.format, 0, 0, 1, 0, 0x20 /* RENDER_TARGET_OUTPUT */, 2,
                                         rhp.hwnd, TRUE, 4 /* FLIP_DISCARD */, 0 };
@@ -4248,7 +4254,8 @@ HRESULT WINAPI Factory::CreateDevice1(tt::IUnknown *dxgi_device, ID2D1Device1 **
     ComPin pin(static_cast<ID2D1Factory1 *>(this));
     void *d = nullptr;
     HRESULT hr;
-    { tt::AppCall ac; hr = d3d::qi(dxgi_device, IID_ID3D11Device_, &d); }
+    GUID iid_d11 = IID_ID3D11Device_;
+    { tt::AppCall ac; hr = d3d::qi(dxgi_device, iid_d11, &d); }
     if (FAILED(hr) || !d) return E_INVALIDARG;
     tt::UnwindUndo d_undo(d, safe_guest_rel);
     Device *dev = nullptr;

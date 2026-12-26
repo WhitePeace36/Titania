@@ -40,6 +40,7 @@
 #include "util/code_ptr.h"
 #include "util/plain_lock.h"
 #include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 
 extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
@@ -125,7 +126,6 @@ constexpr ULONG IMGLOAD_NOTLOADED_m = 0x00100000u;
 constexpr ULONG IMGLOAD_COMPLETE_m  = 0x01000000u;
 constexpr ULONG IMGBITS_TOTAL_m     = 0x08000000u;
 
-constexpr size_t MAX_WEB_CHARS = 0x10000;   /* 64 Ki WCHARs */
 
 inline bool ok_hr(HRESULT hr) { return hr >= 0; }
 inline bool err_hr(HRESULT hr) { return hr < 0; }
@@ -542,12 +542,66 @@ inline bool probe_qi(const GUID *piid, void **ppv, GUID *gid, HRESULT *err)
     return true;
 }
 
-inline bool read_wstr(const WCHAR *p, std::u16string &out, size_t max_chars = MAX_WEB_CHARS)
+/* Stage IID + out-pointer on guest heap for guest COM QueryInterface/QueryService calls (i386 non-LAA & host-stack safe). */
+inline HRESULT guest_qi_m(tt::IUnknown *obj, const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    struct QiStage { GUID iid; void *out; };
+    auto *st = static_cast<QiStage *>(tt_heap_alloc(sizeof(QiStage), true));
+    if (!st) return E_OUTOFMEMORY;
+    st->iid = iid;
+    st->out = nullptr;
+    tt::UnwindUndo undo(st, tt_heap_free);
+    HRESULT hr;
+    { tt::AppCall app; hr = obj->QueryInterface(st->iid, &st->out); }
+    void *res = st->out;
+    undo.end();
+    tt_heap_free(st);
+    *out = res;
+    return hr;
+}
+
+template <typename SP>
+inline HRESULT guest_qs_m(SP *sp, const GUID &svc, const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    struct QsStage { GUID svc; GUID iid; void *out; };
+    auto *st = static_cast<QsStage *>(tt_heap_alloc(sizeof(QsStage), true));
+    if (!st) return E_OUTOFMEMORY;
+    st->svc = svc;
+    st->iid = iid;
+    st->out = nullptr;
+    tt::UnwindUndo undo(st, tt_heap_free);
+    HRESULT hr;
+    { tt::AppCall app; hr = sp->QueryService(st->svc, st->iid, &st->out); }
+    void *res = st->out;
+    undo.end();
+    tt_heap_free(st);
+    *out = res;
+    return hr;
+}
+
+inline bool read_wstr(const WCHAR *p, std::u16string &out, size_t max_chars = SIZE_MAX)
 {
     if (!p) return false;
     size_t len = 0;
-    if (!tt_safe_cwcsnlen(p, max_chars + 1, &len)) return false;
-    out.assign((const char16_t *)p, len);
+    if (max_chars == SIZE_MAX) {
+        if (!tt_peek_len(p, &len)) return false;
+    } else {
+        if (!tt_safe_cwcsnlen(p, max_chars + 1, &len)) return false;
+    }
+    size_t bytes = 0;
+    if (!tt::checked_mul(len, sizeof(char16_t), &bytes)) return false;
+    if (len) {
+        auto tb = tt::try_make_unique<char16_t[]>(len);
+        if (!tb) return false;
+        if (!tt_peek_copy(tb.get(), p, bytes)) return false;
+        out.assign(tb.get(), len);
+    } else {
+        out.clear();
+    }
     return true;
 }
 
@@ -2223,7 +2277,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                             tt::UnwindUndo proto_u(proto, [](void *x) { tt::com_release_safe(static_cast<IInternetProtocol_m *>(x)); });
                             IInternetProtocolEx_m *pex = nullptr;
                             HRESULT qhr = E_NOINTERFACE;
-                            { tt::AppCall app; qhr = proto->QueryInterface(IID_IInternetProtocolEx_m, reinterpret_cast<void **>(&pex)); }
+                            qhr = guest_qi_m(proto, IID_IInternetProtocolEx_m, reinterpret_cast<void **>(&pex));
                             if (ok_hr(qhr) && pex && probe_com_obj(pex, 14)) {
                                 tt::UnwindUndo pex_u(pex, [](void *x) { tt::com_release_safe(static_cast<IInternetProtocolEx_m *>(x)); });
                                 auto *sink = new (std::nothrow) MonProtSink();
@@ -2395,7 +2449,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 static constexpr GUID IID_IOleClientSite_l = { 0x00000118, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
                 IOleClientSite_l *ocs = nullptr;
                 HRESULT qhr = E_NOINTERFACE;
-                { tt::AppCall app; qhr = csp->QueryInterface(IID_IOleClientSite_l, reinterpret_cast<void **>(&ocs)); }
+                qhr = guest_qi_m(csp, IID_IOleClientSite_l, reinterpret_cast<void **>(&ocs));
                 if (ocs) refs.hold(ocs, com_rel_m);
                 if (ok_hr(qhr) && ocs && probe_com_obj(ocs, 6)) {
                     IOleContainer_l *cont = nullptr;
@@ -2730,8 +2784,12 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (!keep) return E_FAIL;
             auto *kp = pin_sp(refs, keep);
             if (!kp) return E_OUTOFMEMORY;
-            HRESULT hr;
-            { tt::AppCall app; hr = kp->QueryInterface(giid, ppvSite); }
+            void *res = nullptr;
+            HRESULT hr = guest_qi_m(kp, giid, &res);
+            if (!tt_poke(ppvSite, res)) {
+                if (ok_hr(hr) && res) com_rel_m(res);
+                return E_POINTER;
+            }
             return hr;
         }
     };
@@ -2955,7 +3013,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             UnwindHostPinM pin(&o_->host_bridge_);
             void *disp = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = pUnkSink->QueryInterface(IID_IDispatch_m, &disp); }
+            qhr = guest_qi_m(pUnkSink, IID_IDispatch_m, &disp);
             if (!ok_hr(qhr) || !disp) return (HRESULT)0x80040202 /* CONNECT_E_CANNOTCONNECT */;
             if (!probe_com_obj(disp, 7)) {
                 if (probe_com_obj(disp, 3)) { tt::AppCall app; static_cast<tt::IUnknown *>(disp)->Release(); }
@@ -3061,7 +3119,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             UnwindHostPinM pin(&o_->host_bridge_);
             void *pns = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = pUnkSink->QueryInterface(IID_IPropertyNotifySink_m, &pns); }
+            qhr = guest_qi_m(pUnkSink, IID_IPropertyNotifySink_m, &pns);
             if (!ok_hr(qhr) || !pns) return (HRESULT)0x80040202 /* CONNECT_E_CANNOTCONNECT */;
             if (!probe_com_obj(pns, 5)) {
                 if (probe_com_obj(pns, 3)) { tt::AppCall app; static_cast<tt::IUnknown *>(pns)->Release(); }
@@ -3197,13 +3255,13 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                     tt::IUnknown *wb2 = nullptr;
                     HRESULT qhr = E_FAIL;
                     if (tt_probe_com_iface(sp, 4, true)) {
-                        tt::AppCall app; qhr = sp->QueryService(IID_IWebBrowserApp_m, IID_IWebBrowser2_l, reinterpret_cast<void **>(&wb2));
+                        qhr = guest_qs_m(sp, IID_IWebBrowserApp_m, IID_IWebBrowser2_l, reinterpret_cast<void **>(&wb2));
                     }
                     refs.undo(sp);
                     if (wb2) refs.hold(wb2, com_rel_m);
                     IWebBrowserPriv_m *wbp = nullptr;
                     if (ok_hr(qhr) && wb2 && tt_probe_com_iface(wb2, 3, true)) {
-                        { tt::AppCall app; qhr = wb2->QueryInterface(IID_IWebBrowserPriv_m, reinterpret_cast<void **>(&wbp)); }
+                        qhr = guest_qi_m(wb2, IID_IWebBrowserPriv_m, reinterpret_cast<void **>(&wbp));
                     }
                     if (wb2) refs.undo(wb2);
                     if (wbp) refs.hold(wbp, com_rel_m);
@@ -3287,13 +3345,13 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                             tt::IUnknown *bs = nullptr;
                             HRESULT qhr = E_FAIL;
                             if (tt_probe_com_iface(sp, 4, true)) {
-                                tt::AppCall app; qhr = sp->QueryService(IID_IShellBrowser_l, IID_IBrowserService_l, reinterpret_cast<void **>(&bs));
+                                qhr = guest_qs_m(sp, IID_IShellBrowser_l, IID_IBrowserService_l, reinterpret_cast<void **>(&bs));
                             }
                             refs.undo(sp);
                             if (bs) refs.hold(bs, com_rel_m);
                             IDocObjectService_m *dos = nullptr;
                             if (ok_hr(qhr) && bs && tt_probe_com_iface(bs, 3, true)) {
-                                { tt::AppCall app; qhr = bs->QueryInterface(IID_IDocObjectService_m, reinterpret_cast<void **>(&dos)); }
+                                qhr = guest_qi_m(bs, IID_IDocObjectService_m, reinterpret_cast<void **>(&dos));
                             }
                             if (bs) refs.undo(bs);
                             if (dos) refs.hold(dos, com_rel_m);
@@ -3382,8 +3440,12 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (!k) return E_FAIL;
             auto *kp = pin_sp(refs, k);
             if (!kp) return E_OUTOFMEMORY;
-            HRESULT hr;
-            { tt::AppCall app; hr = kp->QueryInterface(iid, ppv); }
+            void *res = nullptr;
+            HRESULT hr = guest_qi_m(kp, iid, &res);
+            if (!tt_poke(ppv, res)) {
+                if (ok_hr(hr) && res) com_rel_m(res);
+                return E_POINTER;
+            }
             return hr;
         }
         HRESULT host_get_site(const GUID &iid, void **ppv) override
@@ -3395,8 +3457,12 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (!k) return E_FAIL;
             auto *kp = pin_sp(refs, k);
             if (!kp) return E_OUTOFMEMORY;
-            HRESULT hr;
-            { tt::AppCall app; hr = kp->QueryInterface(iid, ppv); }
+            void *res = nullptr;
+            HRESULT hr = guest_qi_m(kp, iid, &res);
+            if (!tt_poke(ppv, res)) {
+                if (ok_hr(hr) && res) com_rel_m(res);
+                return E_POINTER;
+            }
             return hr;
         }
         void host_get_extent(LONG *cx, LONG *cy) override
@@ -3720,7 +3786,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                             tt::UnwindUndo proto_u(proto, com_rel_m);
                             IInternetProtocolEx_m *pex = nullptr;
                             HRESULT qhr = E_NOINTERFACE;
-                            { tt::AppCall app; qhr = proto->QueryInterface(IID_IInternetProtocolEx_m, reinterpret_cast<void **>(&pex)); }
+                            qhr = guest_qi_m(proto, IID_IInternetProtocolEx_m, reinterpret_cast<void **>(&pex));
                             if (ok_hr(qhr) && pex && probe_com_obj(pex, 14)) {
                                 tt::UnwindUndo pex_u(pex, com_rel_m);
                                 auto *sink = new (std::nothrow) MonProtSink();
@@ -3830,9 +3896,12 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (cur) {
                 auto *cp = pin_sp(refs, cur);
                 if (!cp) return E_OUTOFMEMORY;
-                HRESULT hr;
-                { tt::AppCall app; hr = cp->QueryInterface(IID_IHTMLElement_m, ppv); }
-                if (ok_hr(hr) && *ppv) return S_OK;
+                void *res = nullptr;
+                HRESULT hr = guest_qi_m(cp, IID_IHTMLElement_m, &res);
+                if (ok_hr(hr) && res) {
+                    if (!tt_poke(ppv, res)) { com_rel_m(res); return E_POINTER; }
+                    return S_OK;
+                }
                 *ppv = nullptr;
             }
             return o_->get_body(reinterpret_cast<IHTMLElement_m **>(ppv));
@@ -5095,8 +5164,12 @@ class HtmlPopupObj final : public IHTMLPopup_m {
             if (!keep) return E_FAIL;
             auto *kp = pin_sp(refs, keep);
             if (!kp) return E_OUTOFMEMORY;
-            HRESULT hr;
-            { tt::AppCall app; hr = kp->QueryInterface(giid, ppv); }
+            void *res = nullptr;
+            HRESULT hr = guest_qi_m(kp, giid, &res);
+            if (!tt_poke(ppv, res)) {
+                if (ok_hr(hr) && res) com_rel_m(res);
+                return E_POINTER;
+            }
             return hr;
         }
     };
@@ -5195,10 +5268,10 @@ static std::u16string normalize_zone_path(const std::u16string &p)
         DWORD n = gfp((const WCHAR *)p.c_str(), (DWORD)(sizeof(buf) / sizeof(buf[0])), buf, nullptr);
         if (n > 0 && n < sizeof(buf) / sizeof(buf[0])) {
             src.assign((const char16_t *)buf, n);
-        } else if (n >= sizeof(buf) / sizeof(buf[0]) && n <= MAX_WEB_CHARS) {
-            std::u16string dyn(n, 0);
-            DWORD n2 = gfp((const WCHAR *)p.c_str(), n, (WCHAR *)dyn.data(), nullptr);
-            if (n2 > 0 && n2 < n) src.assign(dyn.data(), n2);
+        } else if (n >= sizeof(buf) / sizeof(buf[0])) {
+            auto dyn = tt::try_make_unique<WCHAR[]>(n);
+            DWORD n2 = dyn ? gfp((const WCHAR *)p.c_str(), n, dyn.get(), nullptr) : 0;
+            if (n2 > 0 && n2 < n) src.assign(reinterpret_cast<const char16_t *>(dyn.get()), n2);
         }
     }
     std::u16string out;
@@ -5485,16 +5558,37 @@ class CUriObj final : public IUri_m {
             HRESULT hr = S_OK;
             if (!read_exact(&first, sizeof first, hr)) return err_hr(hr) ? hr : E_FAIL;
 
+            auto read_to_buf = [&](size_t bytes, tt::TryBuf &out, HRESULT &hr_out) -> bool {
+                if (!bytes) return true;
+                struct ChunkScratch { ULONG got; uint8_t buf[65536]; };
+                auto *sc = static_cast<ChunkScratch *>(tt_heap_alloc(sizeof(ChunkScratch), false));
+                if (!sc) { hr_out = E_OUTOFMEMORY; return false; }
+                tt::UnwindUndo sc_u(sc, tt_heap_free);
+                size_t rem = bytes;
+                while (rem > 0) {
+                    ULONG want = (ULONG)(rem < sizeof(sc->buf) ? rem : sizeof(sc->buf));
+                    sc->got = 0;
+                    { tt::AppCall app; hr_out = pStm->Read(sc->buf, want, &sc->got); }
+                    if (err_hr(hr_out) || sc->got == 0) { sc_u.end(); tt_heap_free(sc); return false; }
+                    ULONG take = sc->got < want ? sc->got : want;
+                    if (!out.append(sc->buf, take)) { sc_u.end(); tt_heap_free(sc); hr_out = E_OUTOFMEMORY; return false; }
+                    rem -= take;
+                }
+                sc_u.end();
+                tt_heap_free(sc);
+                return true;
+            };
             std::u16string s;
             DWORD flags = Uri_CREATE_CANONICALIZE_m | Uri_CREATE_ALLOW_RELATIVE_m;
             if (first == CURI_MAGIC) {
                 uint32_t chars = 0;
-                if (!read_exact(&chars, sizeof chars, hr) || chars > MAX_WEB_CHARS) return E_FAIL;
-                s.resize(chars);
+                if (!read_exact(&chars, sizeof chars, hr)) return E_FAIL;
                 if (chars > 0) {
                     size_t bytes = 0;
                     if (!tt::checked_mul((size_t)chars, sizeof(WCHAR), &bytes)) return E_FAIL;
-                    if (!read_exact(s.data(), (ULONG)bytes, hr)) return E_FAIL;
+                    tt::TryBuf raw;
+                    if (!read_to_buf(bytes, raw, hr)) return hr == E_OUTOFMEMORY ? E_OUTOFMEMORY : E_FAIL;
+                    s.assign(reinterpret_cast<const char16_t *>(raw.data()), chars);
                 }
             } else {
                 DWORD rest[6] = {};
@@ -5507,10 +5601,10 @@ class CUriObj final : public IUri_m {
                     DWORD ph[2] = {};
                     if (!read_exact(ph, sizeof ph, hr)) return E_FAIL;
                     DWORD prop_id = ph[0], prop_bytes = ph[1];
-                    if (prop_bytes > 4u * 1024u * 1024u) return E_FAIL;
                     if (prop_id == 11 /* Uri_PROPERTY_RAW_URI */ && prop_bytes >= sizeof(WCHAR) && (prop_bytes % sizeof(WCHAR)) == 0) {
-                        s.resize(prop_bytes / sizeof(WCHAR));
-                        if (!read_exact(s.data(), prop_bytes, hr)) return E_FAIL;
+                        tt::TryBuf raw;
+                        if (!read_to_buf(prop_bytes, raw, hr)) return hr == E_OUTOFMEMORY ? E_OUTOFMEMORY : E_FAIL;
+                        s.assign(reinterpret_cast<const char16_t *>(raw.data()), prop_bytes / sizeof(WCHAR));
                         while (!s.empty() && s.back() == 0) s.pop_back();
                         have_raw = true;
                     } else {
@@ -5563,7 +5657,7 @@ class CUriObj final : public IUri_m {
             if (auto *up = pin_sp(refs, u)) {
                 IPersistStream_m *ps = nullptr;
                 HRESULT qhr = E_NOINTERFACE;
-                { tt::AppCall app; qhr = up->QueryInterface(IID_IPersistStream_m, (void **)&ps); }
+                qhr = guest_qi_m(up, IID_IPersistStream_m, (void **)&ps);
                 if (ok_hr(qhr) && ps) {
                     refs.hold(ps, com_rel_m);
                     HRESULT hr;
@@ -5586,7 +5680,7 @@ class CUriObj final : public IUri_m {
             if (auto *up = pin_sp(refs, u)) {
                 IPersistStream_m *ps = nullptr;
                 HRESULT qhr = E_NOINTERFACE;
-                { tt::AppCall app; qhr = up->QueryInterface(IID_IPersistStream_m, (void **)&ps); }
+                qhr = guest_qi_m(up, IID_IPersistStream_m, (void **)&ps);
                 if (ok_hr(qhr) && ps) {
                     refs.hold(ps, com_rel_m);
                     HRESULT hr;
@@ -5628,7 +5722,7 @@ class CUriObj final : public IUri_m {
             if (auto *up = pin_sp(refs, u)) {
                 IMarshal_m *m = nullptr;
                 HRESULT qhr = E_NOINTERFACE;
-                { tt::AppCall app; qhr = up->QueryInterface(IID_IMarshal_m, (void **)&m); }
+                qhr = guest_qi_m(up, IID_IMarshal_m, (void **)&m);
                 if (ok_hr(qhr) && m) {
                     refs.hold(m, com_rel_m);
                     HRESULT hr;
@@ -5654,7 +5748,7 @@ class CUriObj final : public IUri_m {
             if (auto *up = pin_sp(refs, u)) {
                 IMarshal_m *m = nullptr;
                 HRESULT qhr = E_NOINTERFACE;
-                { tt::AppCall app; qhr = up->QueryInterface(IID_IMarshal_m, (void **)&m); }
+                qhr = guest_qi_m(up, IID_IMarshal_m, (void **)&m);
                 if (ok_hr(qhr) && m) {
                     refs.hold(m, com_rel_m);
                     HRESULT hr;
@@ -6634,11 +6728,11 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             std::u16string raw_hdrs, mime;
             DWORD rh_sz = 0; idx = 0;
             hqinfo(hReq, 22 /* RAW_HEADERS_CRLF */, nullptr, &rh_sz, &idx);
-            if (rh_sz > 0 && rh_sz <= (1u << 20)) {
-                std::vector<WCHAR> rb(rh_sz / sizeof(WCHAR) + 2, 0);
+            if (rh_sz > 0) {
+                auto rb = tt::try_make_unique<WCHAR[]>(rh_sz / sizeof(WCHAR) + 2);
                 idx = 0;
-                if (hqinfo(hReq, 22, rb.data(), &rh_sz, &idx))
-                    raw_hdrs.assign((const char16_t *)rb.data());
+                if (rb && hqinfo(hReq, 22, rb.get(), &rh_sz, &idx))
+                    raw_hdrs.assign((const char16_t *)rb.get());
             }
             WCHAR ct_buf[256] = {}; DWORD ct_sz = sizeof(ct_buf); idx = 0;
             if (hqinfo(hReq, 1 /* CONTENT_TYPE */, ct_buf, &ct_sz, &idx) && ct_buf[0]) {
@@ -6655,10 +6749,10 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             WCHAR ar_buf[64] = {}; DWORD ar_sz = sizeof(ar_buf); idx = 0;
             bool has_ar = hqinfo(hReq, 42 /* ACCEPT_RANGES */, ar_buf, &ar_sz, &idx) != FALSE;
 
-            /* Read first chunk (up to 2048 bytes async so large bodies stream; full body up to 64 MiB when sync) */
+            /* Read first chunk (up to 2048 bytes async so large bodies stream; full body when sync) */
             tt::TryBuf first_chunk;
             bool eof_now = false;
-            size_t chunk_cap = sync_mode ? (64u * 1024u * 1024u) : 2048u;
+            size_t chunk_cap = sync_mode ? SIZE_MAX : 2048u;
             while (first_chunk.size() < chunk_cap && !is_aborted()) {
                 uint8_t tmp[4096];
                 size_t rem = chunk_cap - first_chunk.size();
@@ -6700,8 +6794,12 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                         HANDLE hf = cf(tfile, 0x40000000u /* GENERIC_WRITE */, 3 /* FILE_SHARE_READ|WRITE */,
                                        nullptr, 2 /* CREATE_ALWAYS */, 0x80, nullptr);
                         if (hf != INVALID_HANDLE_VALUE) {
-                            DWORD wr = 0;
-                            if (first_chunk.size() > 0) wf(hf, first_chunk.data(), (DWORD)first_chunk.size(), &wr, nullptr);
+                            for (size_t off = 0; off < first_chunk.size(); ) {
+                                DWORD part = (DWORD)((first_chunk.size() - off) > 0x7FFFFFFFu ? 0x7FFFFFFFu : (first_chunk.size() - off));
+                                DWORD wr = 0;
+                                if (!wf(hf, first_chunk.data() + off, part, &wr, nullptr) || wr == 0) break;
+                                off += wr;
+                            }
                             cache_path.assign((const char16_t *)tfile);
                             cache_hf = hf;
                             refs.hold(cache_hf, [](void *x) {
@@ -7094,12 +7192,12 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         if (pOIProtSink) {
             IServiceProvider_m *sp = nullptr;
             HRESULT qhr = E_NOINTERFACE;
-            { tt::AppCall ac; qhr = pOIProtSink->QueryInterface(IID_IServiceProvider_m, (void **)&sp); }
+            qhr = guest_qi_m(pOIProtSink, IID_IServiceProvider_m, (void **)&sp);
             if (sp) refs.hold(sp, com_rel_m);
             if (qhr == S_OK && sp && probe_com_obj(sp, 4)) {
                 IHttpNegotiate_m *hn = nullptr;
                 HRESULT n1 = E_NOINTERFACE;
-                { tt::AppCall ac; n1 = sp->QueryService(IID_IHttpNegotiate_m, IID_IHttpNegotiate_m, (void **)&hn); }
+                n1 = guest_qs_m(sp, IID_IHttpNegotiate_m, IID_IHttpNegotiate_m, (void **)&hn);
                 if (n1 == S_OK && hn) {
                     if (probe_com_obj(hn, 5)) {
                         auto neg_sp = make_com_ref(hn, false);
@@ -7124,7 +7222,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                 }
                 IHttpNegotiate2_m *hn2 = nullptr;
                 HRESULT n2 = E_NOINTERFACE;
-                { tt::AppCall ac; n2 = sp->QueryService(IID_IHttpNegotiate2_m, IID_IHttpNegotiate2_m, (void **)&hn2); }
+                n2 = guest_qs_m(sp, IID_IHttpNegotiate2_m, IID_IHttpNegotiate2_m, (void **)&hn2);
                 if (hn2) refs.hold(hn2, com_rel_m);
                 if (n2 == S_OK && hn2 && probe_com_obj(hn2, 6)) {
                     BYTE sid[512] = {};
@@ -8264,8 +8362,12 @@ class DwnBindInfoObj final : public IInternetBindInfo_m {
             if (!keep) return E_FAIL;
             auto *kp = pin_sp(refs, keep);
             if (!kp) return E_OUTOFMEMORY;
-            HRESULT hr;
-            { tt::AppCall app; hr = kp->QueryInterface(giid, ppv); }
+            void *res = nullptr;
+            HRESULT hr = guest_qi_m(kp, giid, &res);
+            if (!tt_poke(ppv, res)) {
+                if (ok_hr(hr) && res) com_rel_m(res);
+                return E_POINTER;
+            }
             return hr;
         }
     };
@@ -8369,8 +8471,12 @@ class GenericWebObj final : public IDispatch {
             if (!keep) return E_FAIL;
             auto *kp = pin_sp(refs, keep);
             if (!kp) return E_OUTOFMEMORY;
-            HRESULT hr;
-            { tt::AppCall app; hr = kp->QueryInterface(giid, ppv); }
+            void *res = nullptr;
+            HRESULT hr = guest_qi_m(kp, giid, &res);
+            if (!tt_poke(ppv, res)) {
+                if (ok_hr(hr) && res) com_rel_m(res);
+                return E_POINTER;
+            }
             return hr;
         }
     };
@@ -8749,7 +8855,7 @@ void tt_mshtml_doc_set_readystate(tt::IUnknown *doc, const std::u16string &rs, b
     if (!doc) return;
     static constexpr GUID IID_TitaniaDocHost_priv = { 0x7A4B92E9, 0x51C3, 0x4E1F, { 0xA8,0x3D, 0x19,0x77,0xE4,0x0B,0x55,0x2C } };
     void *raw = nullptr;
-    if (doc->QueryInterface(IID_TitaniaDocHost_priv, &raw) >= 0 && raw) {
+    if (tt_p2_mshtml::guest_qi_m(doc, IID_TitaniaDocHost_priv, &raw) >= 0 && raw) {
         auto *h = static_cast<IMshtmlDocumentHost *>(raw);
         h->host_set_ready_state(rs);
         if (fire_event) h->host_fire_doc_readystatechange();
@@ -8762,7 +8868,7 @@ void tt_mshtml_doc_set_frame_hook(tt::IUnknown *doc, const std::shared_ptr<Frame
     if (!doc) return;
     static constexpr GUID IID_TitaniaDocHost_priv = { 0x7A4B92E9, 0x51C3, 0x4E1F, { 0xA8,0x3D, 0x19,0x77,0xE4,0x0B,0x55,0x2C } };
     void *raw = nullptr;
-    if (doc->QueryInterface(IID_TitaniaDocHost_priv, &raw) >= 0 && raw) {
+    if (tt_p2_mshtml::guest_qi_m(doc, IID_TitaniaDocHost_priv, &raw) >= 0 && raw) {
         auto *h = static_cast<IMshtmlDocumentHost *>(raw);
         h->host_set_frame_nav_hook(hook);
         h->host_release_inner();
