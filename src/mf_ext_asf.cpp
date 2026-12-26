@@ -820,7 +820,9 @@ public:
         if (!type || !tt_probe_out_ptr((void **)out)) return E_POINTER;
         StreamConfig *c = new (std::nothrow) StreamConfig;
         if (!c) return E_OUTOFMEMORY;
+        tt::UnwindUndo c_undo(static_cast<tt::IUnknown *>(c), unwind_release_own);
         HRESULT hr = c->SetMediaType(type);
+        c_undo.end();
         if (hr < 0) { c->Release(); return hr; }
         c->publish();
         *out = c;
@@ -3359,17 +3361,19 @@ public:
     {
         auto *u = (ClockSetUndo *)p;
         if (!u) return;
+        AsfSink *sink = u->sink;
+        ObjRef<IMFPresentationClock_> *n = u->next;
+        bool reg = u->registered;
+        delete u;
         if (!tt_unwind_ending) {
             ObjRef<IMFPresentationClock_> *clear_ref = nullptr;
-            if (!u->registered) {
-                tt::ScopedLock l(u->sink->lock_);
-                if (u->sink->clock_ == u->next) { clear_ref = u->sink->clock_; u->sink->clock_ = nullptr; }
+            if (!reg) {
+                tt::ScopedLock l(sink->lock_);
+                if (sink->clock_ == n) { clear_ref = sink->clock_; sink->clock_ = nullptr; }
             }
             if (clear_ref) { tt::AppCall app; clear_ref->drop(); }
-            { tt::AppCall app; u->next->drop(); }
-            u->sink->Release();
+            { tt::AppCall app; n->drop(); }
         }
-        delete u;
     }
     HRESULT WINAPI SetPresentationClock(IMFPresentationClock_ *clock) override
     {
@@ -3377,13 +3381,12 @@ public:
         ClockSetUndo *undo_ctx = nullptr;
         if (clock) {
             if (!tt_probe_com_iface(clock, 13, true)) return E_INVALIDARG;
-            undo_ctx = new (std::nothrow) ClockSetUndo{ this, nullptr, false };
-            if (!undo_ctx) return E_OUTOFMEMORY;
             { tt::AppCall app; clock->AddRef(); }   /* guest AddRef strictly outside lock_ */
             next = new (std::nothrow) ObjRef<IMFPresentationClock_>(clock);
-            if (!next) { delete undo_ctx; tt::com_release_safe(clock); return E_OUTOFMEMORY; }
+            if (!next) { tt::com_release_safe(clock); return E_OUTOFMEMORY; }
+            undo_ctx = new (std::nothrow) ClockSetUndo{ this, next, false };
+            if (!undo_ctx) { { tt::AppCall app; next->drop(); } return E_OUTOFMEMORY; }
             next->grab();      /* local ref across AddClockStateSink */
-            undo_ctx->next = next;
         }
         ObjRef<IMFPresentationClock_> *old = nullptr;
         {
@@ -3397,19 +3400,22 @@ public:
             old = clock_;
             clock_ = next;
         }
-        if (undo_ctx) AddRef();
+        bool pinned = (old != nullptr || undo_ctx != nullptr);
+        if (pinned) AddRef();
+        tt::UnwindUndo self_undo(pinned ? static_cast<tt::IUnknown *>(this) : nullptr, unwind_release_own);
         tt::UnwindUndo next_undo(undo_ctx, unwind_clock_set);
         if (old) {
-            AddRef();
-            tt::UnwindUndo self_undo(this, [](void *p) { if (p && !tt_unwind_ending) ((AsfSink *)p)->Release(); });
             tt::UnwindUndo old_undo(old, drop_clock_ref);
             { tt::AppCall app; old->ptr->RemoveClockStateSink(&clock_sink_); }
             old_undo.end();
             { tt::AppCall app; old->drop(); }
-            self_undo.end();
-            Release();
         }
-        if (!next) return S_OK;
+        if (!next) {
+            next_undo.end();
+            self_undo.end();
+            if (pinned) Release();
+            return S_OK;
+        }
         HRESULT hr;
         { tt::AppCall app; hr = next->ptr->AddClockStateSink(&clock_sink_); }
         bool undo = false;
@@ -3428,6 +3434,7 @@ public:
         delete undo_ctx;
         if (clear_ref) { tt::AppCall app; clear_ref->drop(); }
         { tt::AppCall app; next->drop(); }
+        self_undo.end();
         Release();
         return hr;
     }
@@ -3672,7 +3679,11 @@ public:
         else hr = tt_mf_create_file(3 /* MF_ACCESSMODE_READWRITE */, 4 /* MF_OPENMODE_DELETE_IF_EXIST */, path_.data(), &bs);
         if (hr >= 0 && !bs) hr = E_UNEXPECTED_;
         AsfSink *sink = nullptr;
-        if (hr >= 0) hr = create_asf_sink(bs, streaming_, &sink);
+        if (hr >= 0) {
+            tt::UnwindUndo bs_undo(static_cast<tt::IUnknown *>(bs), unwind_release_guest);
+            hr = create_asf_sink(bs, streaming_, &sink);
+            bs_undo.end();
+        }
         tt::com_release_safe(bs);
         if (hr < 0) return hr;
         if (profile_) {
@@ -3708,19 +3719,23 @@ HRESULT tt_mfx_create_asf_sink_for_types(IMFByteStream_ *bs, IMFMediaType_ *vide
     if (!bs || (!video && !audio)) return E_INVALIDARG;
     Profile *p = new (std::nothrow) Profile;
     if (!p) return E_OUTOFMEMORY;
+    tt::UnwindUndo p_undo(static_cast<tt::IUnknown *>(p), unwind_release_own);
     HRESULT hr = S_OK;
     WORD num = 1;
     for (IMFMediaType_ *t : { video, audio }) {
         if (!t || hr < 0) continue;
         StreamConfig *c = new (std::nothrow) StreamConfig;
         if (!c) { hr = E_OUTOFMEMORY; break; }
+        tt::UnwindUndo c_undo(static_cast<tt::IUnknown *>(c), unwind_release_own);
         hr = c->SetMediaType(t);
         c->set_number_unchecked(num++);
+        c_undo.end();
         if (hr >= 0) { c->publish(); hr = p->add_stream(c); }
         else c->Release();
     }
     AsfSink *sink = nullptr;
     if (hr >= 0) hr = create_asf_sink(bs, false, &sink);
+    p_undo.end();
     if (hr < 0) { p->Release(); return hr; }
     sink->content_info()->set_profile_owned(p);
     *out = sink;

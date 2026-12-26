@@ -302,16 +302,41 @@ static HRESULT WINAPI stub_qi(void *self, const GUID *iid, void **out) { (void)s
 static HRESULT WINAPI stub_ok(void *self) { (void)self; return S_OK; }
 static HRESULT WINAPI stub_fail(void *self) { (void)self; return E_NOTIMPL; }
 
-/* Mock IMFPresentationClock whose AddClockStateSink raises */
+/* Mock IMFPresentationClock with configurable raise mode (0=AddClockStateSink, 1=AddRef, 2=AddClockStateSink E_FAIL + Release raise) */
 typedef struct {
     void **vtbl;
     volatile LONG refs;
+    int mode;
 } MockClock;
 
-static ULONG WINAPI mclk_addref(void *s) { return (ULONG)InterlockedIncrement(&((MockClock *)s)->refs); }
-static ULONG WINAPI mclk_release(void *s) { return (ULONG)InterlockedDecrement(&((MockClock *)s)->refs); }
-static HRESULT WINAPI mclk_add_sink(void *s, void *sink) { (void)s; (void)sink; RaiseException(TEST_EX_CODE, 0, 0, NULL); return S_OK; }
+static ULONG WINAPI mclk_addref(void *s)
+{
+    MockClock *c = (MockClock *)s;
+    if (c->mode == 1) RaiseException(TEST_EX_CODE, 0, 0, NULL);
+    return (ULONG)InterlockedIncrement(&c->refs);
+}
+static ULONG WINAPI mclk_release(void *s)
+{
+    MockClock *c = (MockClock *)s;
+    ULONG r = (ULONG)InterlockedDecrement(&c->refs);
+    if (c->mode == 2) RaiseException(TEST_EX_CODE, 0, 0, NULL);
+    return r;
+}
+static HRESULT WINAPI mclk_add_sink(void *s, void *sink)
+{
+    MockClock *c = (MockClock *)s;
+    (void)sink;
+    if (c->mode == 2) return E_FAIL;
+    RaiseException(TEST_EX_CODE, 0, 0, NULL);
+    return S_OK;
+}
 static HRESULT WINAPI mclk_rem_sink(void *s, void *sink) { (void)s; (void)sink; return S_OK; }
+
+/* Mock IMFMediaType whose CopyAllItems raises (pins Profile::CreateStream unwind fix) */
+typedef struct { void **vtbl; volatile LONG refs; } MockMt;
+static ULONG WINAPI mmt_addref(void *s) { return (ULONG)InterlockedIncrement(&((MockMt *)s)->refs); }
+static ULONG WINAPI mmt_release(void *s) { return (ULONG)InterlockedDecrement(&((MockMt *)s)->refs); }
+static HRESULT WINAPI mmt_copy_all(void *s, void *dst) { (void)s; (void)dst; RaiseException(TEST_EX_CODE, 0, 0, NULL); return S_OK; }
 
 /* Mock IMFMediaBuffer whose Lock raises */
 typedef struct {
@@ -410,6 +435,7 @@ static void call_set_clock(void *p) { struct mf_call_ctx *c = (struct mf_call_ct
 static void call_mux_sample(void *p) { struct mf_call_ctx *c = (struct mf_call_ctx *)p; (((HRESULT (WINAPI *)(void *, WORD, void *, LONGLONG))(*(void ***)(c->obj))[6])(c->obj, 1, c->arg1, 0)); }
 static void call_set_profile(void *p) { struct mf_call_ctx *c = (struct mf_call_ctx *)p; VCALL1(c->obj, 7, HRESULT, void *, c->arg1); }
 static void call_prof_from_pd(void *p) { struct mf_call_ctx *c = (struct mf_call_ctx *)p; void *out = NULL; ((pfn_MFCreateASFProfileFromPD)c->fn)(c->obj, &out); }
+static void call_create_stream(void *p) { struct mf_call_ctx *c = (struct mf_call_ctx *)p; VCALL2(c->obj, 38, HRESULT, void *, c->arg1, void **, (void **)c->fn); }
 
 static void test_h15n16_17_mf_asf(int run_16, int run_17)
 {
@@ -517,13 +543,17 @@ static void test_h15n16_17_mf_asf(int run_16, int run_17)
     }
 
     if (run_17) {
-        /* 17a: AsfSink::SetPresentationClock SEH unwind clears clock_ & releases next */
+        /* 17a: AsfSink::SetPresentationClock SEH unwind clears clock_, releases next, and never leaks AsfSink ref */
         if (sink) {
             void *clk_vt[16];
             for (int i = 0; i < 16; i++) clk_vt[i] = (void *)stub_fail;
             clk_vt[0] = (void *)stub_qi; clk_vt[1] = (void *)mclk_addref; clk_vt[2] = (void *)mclk_release;
             clk_vt[11] = (void *)mclk_add_sink; clk_vt[12] = (void *)mclk_rem_sink;
-            MockClock clk = { clk_vt, 1 };
+
+            VCALL0(sink, 1, ULONG);
+            ULONG sink_refs_before = VCALL0(sink, 2, ULONG);
+
+            MockClock clk = { clk_vt, 1, 0 };
             struct mf_call_ctx ctx = { sink, &clk, NULL };
             struct seh_node n = {0, 0};
             int caught = seh_call(call_set_clock, &ctx, &n);
@@ -532,6 +562,40 @@ static void test_h15n16_17_mf_asf(int run_16, int run_17)
             void *got_clk = (void *)(ULONG_PTR)1;
             HRESULT ghr = VCALL1(sink, 10, HRESULT, void **, &got_clk);
             CHECK(ghr == MF_E_NO_CLOCK_ && got_clk == NULL, "H15N-17a stale clock_ hr=%#lx got=%p", (unsigned long)ghr, got_clk);
+
+            /* Review fix #1: SEH unwind inside clock->AddRef leaves sink/clock clean */
+            MockClock clk_ar = { clk_vt, 1, 1 };
+            struct mf_call_ctx ctx_ar = { sink, &clk_ar, NULL };
+            struct seh_node n_ar = {0, 0};
+            int caught_ar = seh_call(call_set_clock, &ctx_ar, &n_ar);
+            CHECK(caught_ar && n_ar.code == TEST_EX_CODE && clk_ar.refs == 1, "H15N-17a AddRef unwind caught=%d refs=%ld", caught_ar, (long)clk_ar.refs);
+
+            /* Review fix #2: AddClockStateSink E_FAIL + clock->Release unwind must NOT leak AsfSink self-ref */
+            MockClock clk_rel = { clk_vt, 1, 2 };
+            struct mf_call_ctx ctx_rel = { sink, &clk_rel, NULL };
+            struct seh_node n_rel = {0, 0};
+            int caught_rel = seh_call(call_set_clock, &ctx_rel, &n_rel);
+            CHECK(caught_rel && n_rel.code == TEST_EX_CODE && clk_rel.refs == 1, "H15N-17a Release unwind caught=%d refs=%ld", caught_rel, (long)clk_rel.refs);
+
+            VCALL0(sink, 1, ULONG);
+            ULONG sink_refs_after = VCALL0(sink, 2, ULONG);
+            CHECK(sink_refs_after == sink_refs_before, "H15N-17a AsfSink refcount leaked: before=%lu after=%lu",
+                  (unsigned long)sink_refs_before, (unsigned long)sink_refs_after);
+        }
+
+        /* Review fix #3: Profile::CreateStream SEH unwind in IMFMediaType::CopyAllItems */
+        if (prof) {
+            void *mt_vt[36];
+            for (int i = 0; i < 36; i++) mt_vt[i] = (void *)stub_fail;
+            mt_vt[0] = (void *)stub_qi; mt_vt[1] = (void *)mmt_addref; mt_vt[2] = (void *)mmt_release;
+            mt_vt[32] = (void *)mmt_copy_all;
+            MockMt mmt = { mt_vt, 1 };
+            void *cs_out = (void *)(ULONG_PTR)1;
+            struct mf_call_ctx ctx_cs = { prof, &mmt, &cs_out };
+            struct seh_node n_cs = {0, 0};
+            int caught_cs = seh_call(call_create_stream, &ctx_cs, &n_cs);
+            CHECK(caught_cs && n_cs.code == TEST_EX_CODE && cs_out == NULL && mmt.refs == 1,
+                  "H15N-17e CreateStream unwind caught=%d out=%p refs=%ld", caught_cs, cs_out, (long)mmt.refs);
         }
 
         /* 17b: sample_bytes SEH unwind releases IMFMediaBuffer b */

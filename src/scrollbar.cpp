@@ -18,6 +18,7 @@
  */
 #include "ui.h"
 #include "xwindow.h"
+#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include <mutex>
 #include <unordered_map>
@@ -659,8 +660,9 @@ static BOOL get_range(HWND h, int bar, int *lo, int *hi)
         } else if (tt_get_last_error() != 1447 /* ERROR_NO_SCROLLBARS */) {
             return FALSE;
         }
-        if (lo) *lo = min;
-        if (hi) *hi = max;
+        if ((lo && !tt_poke_copy(lo, &min, sizeof min)) || (hi && !tt_poke_copy(hi, &max, sizeof max))) {
+            tt_set_last_error(ERROR_NOACCESS); return FALSE;
+        }
         return TRUE;
     }
     flush_deferred_scroll(h);
@@ -748,7 +750,7 @@ static WINAPI BOOL tt_GetScrollBarInfo(HWND h, LONG obj, SCROLLBARINFO_ *o)
     if (!w) {
         SCROLLBARINFO_ got = {};
         if (!tt_xproc_scroll_query(h, 2, (uint32_t)obj, 0, &got, sizeof got)) return FALSE;
-        *o = got;
+        if (!tt_poke_copy(o, &got, sizeof got)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         return TRUE;
     }
     flush_deferred_scroll(h);
