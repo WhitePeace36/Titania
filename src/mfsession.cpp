@@ -85,12 +85,7 @@ namespace {
 
 inline bool probe_com_slot(const void *obj, size_t slot)
 {
-    if (!tt_probe_com_iface(obj, slot + 1, false)) return false;
-    const void *vtbl = nullptr;
-    memcpy(&vtbl, obj, sizeof(void *));
-    const void *fn = nullptr;
-    memcpy(&fn, static_cast<const uint8_t *>(vtbl) + slot * sizeof(void *), sizeof(void *));
-    return fn && tt_mem_readable(fn, 1);
+    return tt_probe_com_slots(obj, { slot }, false);
 }
 
 inline bool probe_activate(const void *act)

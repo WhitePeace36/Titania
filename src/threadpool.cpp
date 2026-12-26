@@ -2888,7 +2888,7 @@ static WINAPI NTSTATUS tt_TpAllocIoCompletion(tp_io **out, HANDLE h, TP_NATIVE_I
 }
 static WINAPI NTSTATUS tt_TpSimpleTryPost(TP_SIMPLE_CALLBACK cb, void *ctx, const callback_env *env)
 {
-    if (!cb || !tt_mem_readable((const void *)cb, 1) || !env_valid_priority(env)) return STATUS_INVALID_PARAMETER;
+    if (!cb || !tt_code_callable((const void *)cb) || !env_valid_priority(env)) return STATUS_INVALID_PARAMETER;
     keep_last_error kle;
     return tt_TrySubmitThreadpoolCallback(cb, ctx, env) ? 0 : STATUS_NO_MEMORY;
 }

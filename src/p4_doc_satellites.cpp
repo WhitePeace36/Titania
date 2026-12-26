@@ -11,6 +11,7 @@
 #include "util/base64.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
+#include "util/code_ptr.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -247,7 +248,7 @@ static std::u16string drm_xml_unescape(const std::u16string &s)
 
 static void drm_invoke_callback(DRMCALLBACK_ cb, UINT msg, HRESULT hr, void *param, void *ctx)
 {
-    if (!cb || !tt_mem_readable((const void *)cb, 1)) return;
+    if (!cb || !tt_code_callable((const void *)cb)) return;
     tt::AppCall app;
     (void)cb(msg, hr, param, ctx);
 }
@@ -1566,7 +1567,7 @@ static WINAPI HRESULT tt_DRMCreateClientSession(DRMCALLBACK_ pfnCallback, UINT u
 {
     if (!phClient || !tt_mem_writable(phClient, sizeof(DRMHSESSION_))) return E_INVALIDARG;
     if (uCallbackVersion != 0u) return E_DRM_INVALID_VERSION_;
-    if (pfnCallback && !tt_mem_readable((const void *)pfnCallback, 1)) return E_INVALIDARG;
+    if (pfnCallback && !tt_code_callable((const void *)pfnCallback)) return E_INVALIDARG;
     std::u16string gpt, gid;
     if (!tt_read_guest_wstr(wszGroupIDProviderType, gpt, kMaxDrmStr, false) || gpt.empty() ||
         !tt_read_guest_wstr(wszGroupID, gid, kMaxDrmStr, true))
@@ -2560,7 +2561,7 @@ static WINAPI HRESULT tt_DRMGetSignedIssuanceLicense(DRMENVHANDLE_ hEnv, DRMPUBH
                                                      WCHAR *wszSymKeyType, WCHAR *wszClientLicensorCertificate,
                                                      DRMCALLBACK_ pfnCallback, WCHAR *wszURL, void *pvContext)
 {
-    if (!pfnCallback || !tt_mem_readable((const void *)pfnCallback, 1)) return E_INVALIDARG;
+    if (!pfnCallback || !tt_code_callable((const void *)pfnCallback)) return E_INVALIDARG;
     if (cbSymKey > 0 && (!pbSymKey || !tt_mem_readable(pbSymKey, cbSymKey))) return E_INVALIDARG;
     std::u16string skt, clc, url;
     if (!tt_read_guest_wstr(wszSymKeyType, skt, kMaxDrmStr, true) ||

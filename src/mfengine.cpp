@@ -31,6 +31,7 @@
 #include "util/unwind_undo.h"
 #include "util/com_box.h"
 #include "util/guest_probe.h"
+#include "util/com_slots.h"
 #include "util/overread.h"
 #include "wasapi_com.h"
 #include "wic.h"
@@ -2170,9 +2171,7 @@ public:
 #endif
     HRESULT to_texture(void *tex, const MFVideoNormalizedRect_ *src, const RECT *dst, const MFARGB_ *border)
     {
-        if (!tt_probe_com_iface(tex, 11, false) || !tt_probe_com_iface(tex, 3, true)) return E_INVALIDARG;
-        void *get_desc_fn = (*(void ***)tex)[10];
-        if (!get_desc_fn || !tt_mem_readable(get_desc_fn, 1)) return E_INVALIDARG;
+        if (!tt_probe_com_slots(tex, { 10 })) return E_INVALIDARG;
         D3D11_TEXTURE2D_DESC_ d;
         { tt::AppCall app; tt_d3d::tex_desc(tex, &d); }
         bool rgba;

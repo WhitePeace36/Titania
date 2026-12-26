@@ -1528,7 +1528,7 @@ DWORD read_all(const ws &path, std::string &data)
 {
     HANDLE h = CreateFileW_()(W(path), 0x80000000, 3, nullptr, 3, 0, nullptr);
     if (h == BAD) return GetLastError_()();
-    char buf[8192]; DWORD n = 0, e = 0;
+    char buf[2048]; DWORD n = 0, e = 0;
     for (;;) {
         if (!read_in(h, buf, sizeof buf, &n)) { e = GetLastError_()(); break; }
         if (!n) break;
@@ -2737,7 +2737,7 @@ int for_f(Node *n, IO io)
     if (!set.empty() && set[0] == cq && set.back() == cq && set.size() >= 2) {
         ws subcmd = u"\"" + self_path + u"\" /c " + set.substr(1, set.size() - 2);
         std::string data;
-        char buf[8192]; DWORD got;
+        char buf[2048]; DWORD got;
         bool ran_inproc = false;
         if (inproc_depth < 32) {
             ws tpath;

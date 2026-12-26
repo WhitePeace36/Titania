@@ -15377,3 +15377,16 @@ src/ntdll_syscalls_ext.cpp           ^test_h16f_pipe_1440\b
 src/file_lock.cpp                    ^test_h16f_pipe_1440\b
 src/dirwatch.cpp                     ^test_h16f_pipe_1440\b
 tests/test_h16f_pipe_1440.c          ^test_h16f_pipe_1440\b
+src/gdi_internal.h                   ^test_h16_sib_nx_1440\b
+src/seh.cpp                          ^test_h16_sib_nx_1440\b
+src/p2_security_ext.cpp              ^test_h16_sib_nx_1440\b
+src/p4_doc_satellites.cpp            ^test_h16_sib_nx_1440\b
+src/netapi32.cpp                     ^test_h16_sib_nx_1440\b
+src/fusion.cpp                       ^test_h16_sib_nx_1440\b
+src/threadpool.cpp                   ^test_h16_sib_nx_1440\b
+src/mfsession.cpp                    ^test_h16_sib_nx_1440\b
+src/mfengine.cpp                     ^test_h16_sib_nx_1440\b
+src/version.cpp                      ^test_h16_sib_nx_1440\b
+src/cmd_exe.cpp                      ^test_h16_sib_nx_1440\b
+src/d3dcompiler_link.cpp             ^test_h16_sib_nx_1440\b
+tests/test_h16_sib_nx_1440.c         ^test_h16_sib_nx_1440\b

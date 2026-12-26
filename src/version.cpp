@@ -1244,7 +1244,7 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
         if (tfd >= 0) close(tfd);
         close(sfd); free(src_u); free(dst_u); free(tmp_u); return VIF_CANNOTCREATE_;
     }
-    BYTE buf[8192];
+    BYTE buf[2048];
     bool write_ok = true;
     for (;;) {
         ssize_t n = tt_read_some_fd(sfd, buf, sizeof(buf));

@@ -3270,12 +3270,12 @@ static WINAPI HRESULT tt_D3DAssemble(const void *data, SIZE_T data_size, const c
 {
     (void)flags;
     if (shader) {
-        if (!tt_mem_writable(shader, sizeof(*shader))) return D3DXERR_INVALIDDATA_;
-        *shader = nullptr;
+        if (!tt_mem_writable(shader, sizeof(*shader)) || !tt_poke(shader, (ID3DBlob_ *)nullptr))
+            return D3DXERR_INVALIDDATA_;
     }
     if (error_messages) {
-        if (!tt_mem_writable(error_messages, sizeof(*error_messages))) return D3DXERR_INVALIDDATA_;
-        *error_messages = nullptr;
+        if (!tt_mem_writable(error_messages, sizeof(*error_messages)) || !tt_poke(error_messages, (ID3DBlob_ *)nullptr))
+            return D3DXERR_INVALIDDATA_;
     }
     if (!data || !data_size || data_size > MAX_PP_OUTPUT || !tt_mem_readable(data, data_size))
         return D3DXERR_INVALIDDATA_;
@@ -3290,11 +3290,21 @@ static WINAPI HRESULT tt_D3DAssemble(const void *data, SIZE_T data_size, const c
     bool is_guest_inc = include && !std_inc.impl;
 
     std::string pp, pp_err;
+    ID3DBlob_ *loc_err = nullptr;
     if (!preprocess_asm((const char *)data, data_size, fn_ptr, defines, include, is_guest_inc, pp, pp_err)) {
-        if (error_messages && !pp_err.empty()) new_blob(pp_err.c_str(), pp_err.size() + 1, error_messages);
+        if (error_messages && !pp_err.empty() && new_blob(pp_err.c_str(), pp_err.size() + 1, &loc_err) == S_OK) {
+            if (!tt_poke(error_messages, loc_err)) loc_err->Release();
+        }
         return D3DXERR_INVALIDDATA_;
     }
-    return assemble_sm13(pp, fn_ptr, shader, error_messages);
+    ID3DBlob_ *loc_sh = nullptr;
+    HRESULT hr = assemble_sm13(pp, fn_ptr, shader ? &loc_sh : nullptr, error_messages ? &loc_err : nullptr);
+    if (loc_err && !tt_poke(error_messages, loc_err)) loc_err->Release();
+    if (loc_sh && !tt_poke(shader, loc_sh)) {
+        loc_sh->Release();
+        return D3DXERR_INVALIDDATA_;
+    }
+    return hr;
 }
 
 static WINAPI HRESULT tt_D3DLoadModule(const void *data, SIZE_T size, ID3D11Module_ **module)

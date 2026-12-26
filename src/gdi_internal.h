@@ -302,9 +302,8 @@ static inline bool dib_writable(const gdi_bitmap *b, const RECT &r)
     size_t lead = (size_t)(x0 * b->bpp / 8), len = (size_t)((x1 * b->bpp + 7) / 8) - lead, step = (size_t)std::abs(b->pitch);
     uint8_t *lo = b->top + (ptrdiff_t)(b->pitch >= 0 ? y0 : y1 - 1) * b->pitch + lead;
     size_t rows = (size_t)(y1 - y0);
-    NTSTATUS st = 0;
-    if (step < 4096) return tt_probe_write_range(lo, (rows - 1) * step + len, &st);
-    for (size_t k = 0; k < rows; k++) if (!tt_probe_write_range(lo + k * step, len, &st)) return false;
+    if (step < 4096) return tt_mem_writable(lo, (rows - 1) * step + len);
+    for (size_t k = 0; k < rows; k++) if (!tt_mem_writable(lo + k * step, len)) return false;
     return true;
 }
 struct blit_pin {

@@ -3651,7 +3651,7 @@ static size_t append_code_addr(char *buf, size_t n, size_t p, uintptr_t a)   /* 
 /* Scan [fn_entry .. rip) page-by-page (process_vm_readv: never faults or trips PAGE_GUARD) for x86-64 relative
  * branches targeting the cold fail-fast block [rip - 0x20 .. rip), dumping up to 4 deduplicated sites,
  * plus live values and in-module executable-section writers for up to 4 RIP-relative globals checked there. */
-static void log_icb_cold_branches(uintptr_t rip)
+static __attribute__((noinline, cold)) void log_icb_cold_branches(uintptr_t rip)
 {
     DWORD64 mod_base = 0; bool known = false;
     RUNTIME_FUNCTION *fe = lookup_entry(rip, &mod_base, &known, false);
@@ -3712,7 +3712,8 @@ static void log_icb_cold_branches(uintptr_t rip)
     }
 
     uintptr_t cold_lo = rip > 0x20 ? rip - 0x20 : 0;
-    uint8_t page[4096 + 16];
+    constexpr size_t ICB_CHUNK = 512;
+    uint8_t page[ICB_CHUNK + 16];
     size_t carry = 0;
     uintptr_t prev_site = 0;
     int hits = 0;
@@ -3743,6 +3744,7 @@ static void log_icb_cold_branches(uintptr_t rip)
     int n_globals = 0;
     for (uintptr_t cur = fn_entry; cur < rip && hits < 4; ) {
         size_t chunk = 0x1000 - (size_t)(cur & 0xFFF);
+        if (chunk > ICB_CHUNK) chunk = ICB_CHUNK;
         if (chunk > rip - cur) chunk = (size_t)(rip - cur);
         if (!tt_seh_safe_read(cur, page + carry, chunk)) {
             carry = 0;
@@ -3882,6 +3884,7 @@ static void log_icb_cold_branches(uintptr_t rip)
             for (int g = 0; g < n_globals; g++) if (globals[g].n_writers < 4) need = true;
             if (!need) break;
             size_t chunk = 0x1000 - (size_t)(cur & 0xFFF);
+            if (chunk > ICB_CHUNK) chunk = ICB_CHUNK;
             if (chunk > r_hi - cur) chunk = (size_t)(r_hi - cur);
             if (!tt_seh_safe_read(cur, page + carry, chunk)) {
                 carry = 0;
@@ -4043,6 +4046,7 @@ static void log_icb_cold_branches(uintptr_t rip)
             for (int wf = 0; wf < n_wfuncs; wf++) if (wfuncs[wf].n_refs < 2) need = true;
             if (!need) break;
             size_t chunk = 0x1000 - (size_t)(cur & 0xFFF);
+            if (chunk > ICB_CHUNK) chunk = ICB_CHUNK;
             if (chunk > r_hi - cur) chunk = (size_t)(r_hi - cur);
             if (!tt_seh_safe_read(cur, page + carry, chunk)) {
                 carry = 0;

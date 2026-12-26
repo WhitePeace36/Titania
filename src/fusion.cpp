@@ -317,7 +317,7 @@ static bool com_slot_readable(const void *obj, size_t slot)
     if (!vtbl || !tt_mem_readable(vtbl, (slot + 1) * sizeof(void *))) return false;
     const void *fn = nullptr;
     memcpy(&fn, (const uint8_t *)vtbl + slot * sizeof(void *), sizeof(fn));
-    return fn && tt_mem_readable(fn, 1);
+    return fn && tt_code_callable(fn);
 }
 
 static HRESULT safe_qi(const GUID &iid, void **out, void *self, tt::IUnknown *unk,

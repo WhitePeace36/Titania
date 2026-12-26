@@ -9,6 +9,7 @@
 #include "util/time64.h"
 #include "util/clock_sync.h"
 #include "util/guest_probe.h"
+#include "util/code_ptr.h"
 #include "util/str_conv.h"
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
@@ -5330,7 +5331,7 @@ static WINAPI UCHAR tt_Netbios(NCB_ *pncb)
             static void *ev_slot_;
             if (auto fn = (set_ev_t)tt_cached_builtin(&ev_slot_, "kernel32", "SetEvent"))
                 fn(ncb.ncb_event);
-        } else if (ncb.ncb_post && tt_mem_readable((const void *)ncb.ncb_post, 1)) {
+        } else if (ncb.ncb_post && tt_code_callable((const void *)ncb.ncb_post)) {
             tt::AppCall ac;
             ncb.ncb_post(pncb);
         }

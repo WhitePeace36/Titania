@@ -312,9 +312,9 @@ static WINAPI BOOL tt_AuthzInitializeResourceManager(DWORD flags, PFN_AUTHZ_DYNA
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if ((access_checker && !tt_mem_readable((const void *)access_checker, 1)) ||
-        (compute_dyn_groups && !tt_mem_readable((const void *)compute_dyn_groups, 1)) ||
-        (free_dyn_groups && !tt_mem_readable((const void *)free_dyn_groups, 1))) {
+    if ((access_checker && !tt_code_callable((const void *)access_checker)) ||
+        (compute_dyn_groups && !tt_code_callable((const void *)compute_dyn_groups)) ||
+        (free_dyn_groups && !tt_code_callable((const void *)free_dyn_groups))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -579,7 +579,7 @@ static WINAPI BOOL tt_AuthzFreeContext(HANDLE client_context)
         p2 = it->second.dyn_restricted_ptr;
         st.ctxs.erase(it);
     }
-    if (free_cb && tt_mem_readable((const void *)free_cb, 1)) {
+    if (free_cb && tt_code_callable((const void *)free_cb)) {
         if (p1) { tt::AppCall app; free_cb(p1); }
         if (p2) { tt::AppCall app; free_cb(p2); }
     }
