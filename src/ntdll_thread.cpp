@@ -703,7 +703,8 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
             continue;   /* access denied by MIC */
         tt_set_last_error(0);
         const bool pass_max = scope == TT_SCOPE_HOST ? (max && !(access & ~(0x02000000u | TT_HOST_PROCESS_RIGHTS))) : max;
-        HANDLE h = tt_spawn_open_access(pid, rights, pass_max);
+        extern HANDLE tt_spawn_open_access_ex(DWORD pid, DWORD access, bool max, bool inherit);
+        HANDLE h = tt_spawn_open_access_ex(pid, rights, pass_max, (attrs & 2 /* OBJ_INHERIT */) != 0);
         if (!h) {
             DWORD le = tt_get_last_error();
             if (le == ERROR_NOT_ENOUGH_MEMORY) return ST_NO_MEMORY;
@@ -717,7 +718,6 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
                 continue;
             }
         }
-        if (attrs & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
         memcpy(out, &h, sizeof h);
         return ST_SUCCESS;
     }
@@ -1215,11 +1215,10 @@ static WINAPI NTSTATUS tt_NtOpenProcessTokenEx(HANDLE process, DWORD access, ULO
         if (!any) return ST_INVALID_HANDLE;
         if (any->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
     }
-    API(opt, "advapi32", OpenProcessToken, BOOL (WINAPI *OpenProcessToken_t)(HANDLE, DWORD, HANDLE *));
+    extern BOOL tt_open_process_token_ex(HANDLE p, DWORD access, bool inherit, HANDLE *t);
     KeepLastError keep;
     HANDLE out = NULL;
-    if (!opt(process, access, &out)) return last_status();
-    if (attrs & 2 /* OBJ_INHERIT */) tt_handle_set_flags(out, 1, 1);
+    if (!tt_open_process_token_ex(process, access, (attrs & 2 /* OBJ_INHERIT */) != 0, &out)) return last_status();
     memcpy(token, &out, sizeof out);
     return ST_SUCCESS;
 }
@@ -1239,11 +1238,10 @@ static WINAPI NTSTATUS tt_NtOpenThreadTokenEx(HANDLE thread, DWORD access, BOOLE
         if (!any) return ST_INVALID_HANDLE;
         if (any->type != TT_OBJ_THREAD) return ST_OBJECT_TYPE_MISMATCH;
     }
-    API(ott, "advapi32", OpenThreadToken, BOOL (WINAPI *OpenThreadToken_t)(HANDLE, DWORD, BOOL, HANDLE *));
+    extern BOOL tt_open_thread_token_ex(HANDLE th, DWORD access, BOOL self, bool inherit, HANDLE *t);
     KeepLastError keep;
     HANDLE out = NULL;
-    if (!ott(thread, access, as_self, &out)) return last_status();
-    if (attrs & 2) tt_handle_set_flags(out, 1, 1);
+    if (!tt_open_thread_token_ex(thread, access, as_self, (attrs & 2 /* OBJ_INHERIT */) != 0, &out)) return last_status();
     memcpy(token, &out, sizeof out);
     return ST_SUCCESS;
 }

@@ -793,7 +793,7 @@ NTSTATUS tt_sec_set_process_token(HANDLE proc_h, HANDLE tok_h)
     return st;
 }
 
-static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
+BOOL tt_open_process_token_ex(HANDLE p, DWORD access, bool inherit, HANDLE *t)
 {
     if (!t || !tt_mem_writable(t, sizeof(HANDLE))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if constexpr (!TT_64) *t = NULL;   /* what a failed call leaves: 0 for a 32-bit program, what was there for a 64-bit one (Win11 26100) */
@@ -826,12 +826,13 @@ static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
     }
     /* no access / invalid bits / ACCESS_SYSTEM_SECURITY check (Win11 26100), after process handle checks */
     if (DWORD ae = token_open_check(access)) { if (owned) token_unref(tk); tt_set_last_error(ae); return FALSE; }
-    HANDLE h = token_handle(tk, access);
+    HANDLE h = token_handle_sa(tk, access, nullptr, inherit);
     if (owned) token_unref(tk);
     if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     *t = h;
     return TRUE;
 }
+static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t) { return tt_open_process_token_ex(p, access, false, t); }
 /* the tt_thread a thread handle names (-2: the calling thread); ref keeps the object (local or remote) and *rights its access */
 static tt_thread *thread_of(HANDLE th, tt::Ref &ref, DWORD *rights = nullptr)
 {
@@ -843,7 +844,7 @@ static tt_thread *thread_of(HANDLE th, tt::Ref &ref, DWORD *rights = nullptr)
     return ref ? ref->u.thread.t : nullptr;
 }
 /* OpenThreadToken: the thread's impersonation token (the same token object); ERROR_NO_TOKEN when it has none */
-static WINAPI BOOL tt_OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE *t)
+BOOL tt_open_thread_token_ex(HANDLE th, DWORD access, BOOL self, bool inherit, HANDLE *t)
 {
     (void)self;
     if (!t || !tt_mem_writable(t, sizeof *t)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
@@ -864,12 +865,13 @@ static WINAPI BOOL tt_OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE
     if (!k) { tt_set_last_error(ERROR_NO_TOKEN); return FALSE; }
     if ((k->kind & 0xFF) == 0 /* SecurityAnonymous */) { token_unref(k); tt_set_last_error(ERROR_CANT_OPEN_ANONYMOUS_); return FALSE; }
     if (DWORD ae = token_open_check(access)) { token_unref(k); tt_set_last_error(ae); return FALSE; }   /* as OpenProcessToken */
-    HANDLE h = token_handle(k, access);
+    HANDLE h = token_handle_sa(k, access, nullptr, inherit);
     token_unref(k);
     if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }   /* handle table full */
     *t = h;
     return TRUE;
 }
+static WINAPI BOOL tt_OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE *t) { return tt_open_thread_token_ex(th, access, self, false, t); }
 /* DuplicateTokenEx/NtDuplicateToken: an independent copy; effective_only drops the disabled
  * privileges (and groups), as NtDuplicateToken's EffectiveOnly does. 0 or the error. */
 namespace tt_sec {

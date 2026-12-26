@@ -16117,3 +16117,15 @@ src/dwrite_fallback.cpp     ^test_p133_gdwrite_1440\b
 src/d2d1.cpp                ^test_p133_gdwrite_1440\b
 src/d3dcompiler.cpp         ^test_p133_gdwrite_1440\b
 tests/test_p133_gdwrite_1440.c ^test_p133_gdwrite_1440\b
+# Push-133 deferred items (w1440-p133-clip-svc)
+include/user.h                       ^test_p133_clipsvc_1440\b
+src/wayland_clipboard.cpp            ^test_p133_clipsvc_1440\b
+src/clipboard.cpp                    ^test_p133_clipsvc_1440\b
+src/oledrag.cpp                      ^test_p133_clipsvc_1440\b
+src/spawn.cpp                        ^test_p133_clipsvc_1440\b
+src/security.cpp                     ^test_p133_clipsvc_1440\b
+src/ntdll_thread.cpp                 ^test_p133_clipsvc_1440\b
+src/avifil32.cpp                     ^test_p133_clipsvc_1440\b
+src/dmusic.cpp                       ^test_p133_clipsvc_1440\b
+src/msi_package.cpp                  ^test_p133_clipsvc_1440\b
+tests/test_p133_clipsvc_1440.c       ^test_p133_clipsvc_1440\b

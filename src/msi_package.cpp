@@ -12,6 +12,7 @@
  */
 #include "msi.h"
 #include "util/close_error.h"
+#include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/pe_view.h"
 #include "util/reg_list.h"
@@ -2035,30 +2036,74 @@ static NetAsmInfo net_asm_info(const ustr &file)
     struct stat st = {};
     int fd = open_reg_ro_nb(u, &st);
     if (fd < 0) return r;
-    if (st.st_size <= 0 || (uint64_t)st.st_size > (64u << 20)) { close(fd); return r; }
-    std::vector<uint8_t> d;
-    d.reserve((size_t)st.st_size);
-    std::vector<uint8_t> buf(65536);
-    while (d.size() < (64u << 20)) {
-        ssize_t n;
-        do { n = read(fd, buf.data(), buf.size()); } while (n < 0 && errno == EINTR);
-        if (n <= 0) break;
-        size_t take = std::min<size_t>((size_t)n, (64u << 20) - d.size());
-        d.insert(d.end(), buf.data(), buf.data() + take);
-    }
-    close(fd);
-    tt_pe_view pe{};
-    uint32_t cor_rva = 0;
-    if (!tt_pe_parse(d.data(), d.size(), &pe) || !tt_pe_dir(&pe, 14u, &cor_rva, nullptr) || !cor_rva) return r;
-    size_t cor = tt_pe_rva_to_off(&pe, cor_rva, 24u);
-    if (cor == TT_PE_NO_OFF) return r;
-    uint32_t flags = tt_pe_rd32(d.data() + cor + 16);
-    size_t md = tt_pe_rva_to_off(&pe, tt_pe_rd32(d.data() + cor + 8), 16u);
-    if (md == TT_PE_NO_OFF || tt_pe_rd32(d.data() + md) != 0x424A5342u /* BSJB */) return r;
-    uint32_t len = tt_pe_rd32(d.data() + md + 12);
-    if (len < 2 || len > 255 || d.size() - md < 16 + (size_t)len) return r;
-    r.v4 = d[md + 16] == 'v' && d[md + 17] >= '4' && d[md + 17] <= '9';
-    if (pe.is_pe64 || pe.machine == 0x8664) r.arch = "64";
+    struct FdGuard { int fd; ~FdGuard() { close(fd); } } fg{ fd };
+    if (st.st_size < 0x40) return r;
+    const uint64_t fsz = (uint64_t)st.st_size;
+    auto read_at = [&](uint64_t off, void *buf, size_t n) -> bool {
+        if (off > fsz || (uint64_t)n > fsz - off || (uint64_t)(off_t)off != off) return false;
+        return tt_pread_all(fd, buf, n, (off_t)off);
+    };
+    uint8_t dos[0x40];
+    if (!read_at(0, dos, sizeof dos) || tt_pe_rd16(dos) != 0x5A4Du) return r;
+    uint32_t e_lfanew = tt_pe_rd32(dos + 0x3Cu);
+    uint8_t coff[26];
+    if (!e_lfanew || !read_at(e_lfanew, coff, sizeof coff) || tt_pe_rd32(coff) != 0x00004550u) return r;
+    uint16_t machine = tt_pe_rd16(coff + 4u);
+    uint16_t num_sec = tt_pe_rd16(coff + 6u);
+    uint16_t opt_sz  = tt_pe_rd16(coff + 20u);
+    uint16_t magic   = tt_pe_rd16(coff + 24u);
+    bool is_pe64 = (magic == 0x020Bu);
+    if (!is_pe64 && magic != 0x010Bu) return r;
+    const uint64_t min_opt = is_pe64 ? 112u : 96u;
+    const uint64_t opt_off = (uint64_t)e_lfanew + 24u;
+    const uint64_t sec_off = opt_off + opt_sz;
+    if (opt_sz < min_opt + 15u * 8u || sec_off > fsz || (uint64_t)num_sec * 40u > fsz - sec_off) return r;
+    uint8_t hdr_sz_raw[4], ndirs_raw[4], dir14_raw[8];
+    if (!read_at(opt_off + 60u, hdr_sz_raw, 4) ||
+        !read_at(opt_off + min_opt - 4u, ndirs_raw, 4) ||
+        !read_at(opt_off + min_opt + 14u * 8u, dir14_raw, 8)) return r;
+    uint32_t size_of_headers = tt_pe_rd32(hdr_sz_raw);
+    uint32_t ndirs = tt_pe_rd32(ndirs_raw);
+    uint32_t cor_rva = tt_pe_rd32(dir14_raw);
+    if (ndirs <= 14u || !cor_rva) return r;
+    auto rva_to_off = [&](uint32_t rva, uint32_t need, uint64_t *out_off) -> bool {
+        if (rva < size_of_headers) {
+            if (rva <= fsz && need <= fsz - rva) { *out_off = rva; return true; }
+            return false;
+        }
+        uint8_t sec_buf[40u * 64u];
+        for (uint16_t base = 0; base < num_sec; base += 64u) {
+            uint16_t chunk = (uint16_t)std::min<uint32_t>(64u, (uint32_t)num_sec - base);
+            if (!read_at(sec_off + (uint64_t)base * 40u, sec_buf, (size_t)chunk * 40u)) return false;
+            for (uint16_t i = 0; i < chunk; i++) {
+                const uint8_t *sh = sec_buf + (size_t)i * 40u;
+                uint32_t vsize   = tt_pe_rd32(sh + 8u);
+                uint32_t va      = tt_pe_rd32(sh + 12u);
+                uint32_t raw_sz  = tt_pe_rd32(sh + 16u);
+                uint32_t raw_ptr = tt_pe_rd32(sh + 20u);
+                uint32_t span    = vsize > raw_sz ? vsize : raw_sz;
+                if (rva >= va && (rva - va) < span) {
+                    uint32_t delta = rva - va;
+                    if (delta >= raw_sz || need > raw_sz - delta) return false;
+                    uint64_t foff = (uint64_t)raw_ptr + delta;
+                    if (foff > fsz || need > fsz - foff) return false;
+                    *out_off = foff;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    uint64_t cor_off = 0, md_off = 0;
+    uint8_t cor[24], md[16], ver[2];
+    if (!rva_to_off(cor_rva, sizeof cor, &cor_off) || !read_at(cor_off, cor, sizeof cor)) return r;
+    uint32_t flags = tt_pe_rd32(cor + 16u);
+    if (!rva_to_off(tt_pe_rd32(cor + 8u), sizeof md, &md_off) || !read_at(md_off, md, sizeof md)) return r;
+    if (tt_pe_rd32(md) != 0x424A5342u /* BSJB */) return r;
+    uint32_t len = tt_pe_rd32(md + 12u);
+    if (len < 2 || len > 255 || fsz - md_off < 16u + (uint64_t)len || !read_at(md_off + 16u, ver, 2)) return r;
+    r.v4 = ver[0] == 'v' && ver[1] >= '4' && ver[1] <= '9';
+    if (is_pe64 || machine == 0x8664) r.arch = "64";
     else if ((flags & 0x2 /* 32BITREQUIRED */) || !(flags & 0x1 /* ILONLY */)) r.arch = "32";
     r.ok = true;
     return r;

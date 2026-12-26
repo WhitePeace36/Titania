@@ -34,6 +34,7 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/live_com.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include "util/guid.h"
@@ -725,23 +726,31 @@ static int64_t mul_div_i64(int64_t val, int64_t num, int64_t den)
 static bool guid_less(const GUID &a, const GUID &b) { return memcmp(&a, &b, sizeof(GUID)) < 0; }
 struct GuidLess { bool operator()(const GUID &a, const GUID &b) const { return guid_less(a, b); } };
 
-/* Safe guest-memory IStream reader without holding locks */
-static HRESULT read_entire_stream(IStream_ *stm, std::vector<uint8_t> &out, size_t max_bytes = 32u * 1024u * 1024u)
+/* Safe guest-memory IStream reader without holding locks (64 KiB streaming chunks, fallible TryBuf) */
+static HRESULT read_entire_stream(IStream_ *stm, tt::TryBuf &out)
 {
     if (!tt_probe_com_iface(stm, 4, true)) return E_POINTER;
-    out.clear();
-    BYTE buf[4096];
+    out = tt::TryBuf();
+    const size_t chunk_sz = 65536u;
+    BYTE *gbuf = (BYTE *)tt_heap_alloc(chunk_sz + sizeof(ULONG), false);
+    if (!gbuf) return E_OUTOFMEMORY;
+    tt::UnwindUndo gbuf_undo(gbuf, [](void *p) { tt_heap_free(p); }, false);
+    ULONG *ggot = (ULONG *)(gbuf + chunk_sz);
+    HRESULT ret = S_OK;
     for (;;) {
-        ULONG got = 0;
+        *ggot = 0;
         HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = stm->Read(buf, sizeof(buf), &got); }
-        if (hr < 0) return hr;
+        { tt::AppCall app; hr = stm->Read(gbuf, (ULONG)chunk_sz, ggot); }
+        if (hr < 0) { ret = hr; break; }
+        ULONG got = *ggot;
         if (got == 0) break;
-        if (got > sizeof(buf) || out.size() > max_bytes - got) return E_OUTOFMEMORY;
-        out.insert(out.end(), buf, buf + got);
+        if (got > chunk_sz || !out.append(gbuf, got)) { ret = E_OUTOFMEMORY; break; }
         if (hr == S_FALSE) break;
     }
-    return S_OK;
+    gbuf_undo.end();
+    tt_heap_free(gbuf);
+    if (ret < 0) out = tt::TryBuf();
+    return ret;
 }
 
 /* ================================================================== COM Base & Interfaces */
@@ -1275,7 +1284,7 @@ struct DmObjectCore {
     pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
     GUID clsid = {};
     DMUS_OBJECTDESC_ desc = {};
-    std::vector<uint8_t> raw_data;
+    tt::TryBuf raw_data;
     bool dirty = false;
 
     explicit DmObjectCore(const GUID &c) : clsid(c)
@@ -1341,58 +1350,58 @@ struct DmObjectCore {
         return stripped ? S_FALSE : S_OK;
     }
 
-    void parse_riff_metadata(const std::vector<uint8_t> &bytes, DMUS_OBJECTDESC_ &out, bool info_only = false, bool unfo_only = false, bool dls_mode = false,
+    void parse_riff_metadata(const uint8_t *data, size_t len, DMUS_OBJECTDESC_ &out, bool info_only = false, bool unfo_only = false, bool dls_mode = false,
                              bool unfo_accept_inam = false, bool accept_category = true, bool accept_version = true, bool accept_name = true, bool catg_adds_date = false)
     {
         /* Parse simple RIFF <size> <form> subchunks: guid/dlid (16 bytes), vers (8 bytes), LIST INFO/UNFO -> INAM/UNAM/UCAT */
-        if (bytes.size() < 12 || memcmp(bytes.data(), "RIFF", 4) != 0) return;
+        if (!data || len < 12 || memcmp(data, "RIFF", 4) != 0) return;
         size_t pos = 12;
-        while (pos + 8 <= bytes.size()) {
+        while (pos + 8 <= len) {
             char fcc[4];
             uint32_t ck_sz = 0;
-            memcpy(fcc, bytes.data() + pos, 4);
-            memcpy(&ck_sz, bytes.data() + pos + 4, 4);
+            memcpy(fcc, data + pos, 4);
+            memcpy(&ck_sz, data + pos + 4, 4);
             pos += 8;
-            if (ck_sz > bytes.size() - pos) break;
+            if (ck_sz > len - pos) break;
             if (!memcmp(fcc, dls_mode ? "dlid" : "guid", 4) && ck_sz >= 16) {
-                memcpy(&out.guidObject, bytes.data() + pos, 16);
+                memcpy(&out.guidObject, data + pos, 16);
                 out.dwValidData |= DMUS_OBJ_OBJECT_;
             } else if (accept_version && !memcmp(fcc, "vers", 4) && ck_sz >= 8) {
-                memcpy(&out.vVersion, bytes.data() + pos, 8);
+                memcpy(&out.vVersion, data + pos, 8);
                 out.dwValidData |= DMUS_OBJ_VERSION_;
             } else if (!dls_mode && accept_category && !memcmp(fcc, "catg", 4) && ck_sz >= 2) {
                 size_t chars = std::min<size_t>(ck_sz / 2, DMUS_MAX_CATEGORY_ - 1);
-                memcpy(out.wszCategory, bytes.data() + pos, chars * 2);
+                memcpy(out.wszCategory, data + pos, chars * 2);
                 out.wszCategory[chars] = 0;
                 out.dwValidData |= DMUS_OBJ_CATEGORY_;
                 if (catg_adds_date) out.dwValidData |= DMUS_OBJ_DATE_;
             } else if (!memcmp(fcc, "LIST", 4) && ck_sz >= 4) {
-                bool is_info = !unfo_only && !memcmp(bytes.data() + pos, "INFO", 4);
-                bool is_unfo = !info_only && !memcmp(bytes.data() + pos, "UNFO", 4);
+                bool is_info = !unfo_only && !memcmp(data + pos, "INFO", 4);
+                bool is_unfo = !info_only && !memcmp(data + pos, "UNFO", 4);
                 if (is_info || is_unfo) {
                     size_t sub = pos + 4, end = pos + ck_sz;
                     while (sub + 8 <= end) {
                         char sfcc[4];
                         uint32_t ssz = 0;
-                        memcpy(sfcc, bytes.data() + sub, 4);
-                        memcpy(&ssz, bytes.data() + sub + 4, 4);
+                        memcpy(sfcc, data + sub, 4);
+                        memcpy(&ssz, data + sub + 4, 4);
                         sub += 8;
                         if (ssz > end - sub) break;
                         if (is_unfo && accept_name && (!memcmp(sfcc, "UNAM", 4) || (unfo_accept_inam && !memcmp(sfcc, "INAM", 4))) && ssz >= 2) {
                             size_t chars = std::min<size_t>(ssz / 2, DMUS_MAX_NAME_ - 1);
-                            memcpy(out.wszName, bytes.data() + sub, chars * 2);
+                            memcpy(out.wszName, data + sub, chars * 2);
                             out.wszName[chars] = 0;
                             out.dwValidData |= DMUS_OBJ_NAME_;
                         } else if (is_unfo && accept_category && !memcmp(sfcc, "UCAT", 4) && ssz >= 2) {
                             size_t chars = std::min<size_t>(ssz / 2, DMUS_MAX_CATEGORY_ - 1);
-                            memcpy(out.wszCategory, bytes.data() + sub, chars * 2);
+                            memcpy(out.wszCategory, data + sub, chars * 2);
                             out.wszCategory[chars] = 0;
                             out.dwValidData |= DMUS_OBJ_CATEGORY_;
                         } else if (is_info && accept_name && !memcmp(sfcc, "INAM", 4) && ssz >= 1 && !(out.dwValidData & DMUS_OBJ_NAME_)) {
                             size_t chars = std::min<size_t>(ssz, DMUS_MAX_NAME_ - 1);
                             size_t n = 0;
-                            for (; n < chars && bytes[sub + n]; n++)
-                                out.wszName[n] = (WCHAR)bytes[sub + n];
+                            for (; n < chars && data[sub + n]; n++)
+                                out.wszName[n] = (WCHAR)data[sub + n];
                             out.wszName[n] = 0;
                             out.dwValidData |= DMUS_OBJ_NAME_;
                         }
@@ -1402,6 +1411,11 @@ struct DmObjectCore {
             }
             pos += ck_sz + (ck_sz & 1u);
         }
+    }
+    void parse_riff_metadata(const std::vector<uint8_t> &bytes, DMUS_OBJECTDESC_ &out, bool info_only = false, bool unfo_only = false, bool dls_mode = false,
+                             bool unfo_accept_inam = false, bool accept_category = true, bool accept_version = true, bool accept_name = true, bool catg_adds_date = false)
+    {
+        parse_riff_metadata(bytes.data(), bytes.size(), out, info_only, unfo_only, dls_mode, unfo_accept_inam, accept_category, accept_version, accept_name, catg_adds_date);
     }
 
     HRESULT parse_descriptor(IStream_ *pStream, DMUS_OBJECTDESC_ *pDesc,
@@ -1423,8 +1437,8 @@ struct DmObjectCore {
         }
         if (!tt_mem_writable(pDesc, sizeof(DMUS_OBJECTDESC_))) return E_POINTER;
 
-        std::vector<uint8_t> buf;
-        HRESULT hr = read_entire_stream(pStream, buf, 4u * 1024u * 1024u);
+        tt::TryBuf buf;
+        HRESULT hr = read_entire_stream(pStream, buf);
         if (hr < 0) return hr;
 
         bool matched_alt = false;
@@ -1449,9 +1463,9 @@ struct DmObjectCore {
         out.guidClass = clsid;
         out.dwValidData = set_class_flag ? DMUS_OBJ_CLASS_ : 0;
         if (matched_alt && alt_form && !memcmp(alt_form, "WAVE", 4))
-            parse_riff_metadata(buf, out, /*info_only*/true, /*unfo_only*/false, false, false, /*accept_category*/false, true, true, false);
+            parse_riff_metadata((const uint8_t *)buf.data(), buf.size(), out, /*info_only*/true, /*unfo_only*/false, false, false, /*accept_category*/false, true, true, false);
         else
-            parse_riff_metadata(buf, out, info_only, unfo_only, dls_mode, unfo_accept_inam, accept_category, accept_version, accept_name, catg_adds_date);
+            parse_riff_metadata((const uint8_t *)buf.data(), buf.size(), out, info_only, unfo_only, dls_mode, unfo_accept_inam, accept_category, accept_version, accept_name, catg_adds_date);
         memcpy(pDesc, &out, sizeof(DMUS_OBJECTDESC_));
         return S_OK;
     }
@@ -1471,7 +1485,7 @@ struct DmObjectCore {
 
     HRESULT load_stream(IStream_ *pStm, std::vector<uint8_t> *loaded_copy = nullptr)
     {
-        std::vector<uint8_t> loaded;
+        tt::TryBuf loaded;
         HRESULT hr = read_entire_stream(pStm, loaded);
         if (hr < 0) return hr;
         if (tt_guid_eq(clsid, CLSID_DirectMusicSegment_)) {
@@ -1485,36 +1499,41 @@ struct DmObjectCore {
         DMUS_OBJECTDESC_ parsed = {};
         parsed.dwSize = sizeof(parsed);
         parsed.guidClass = clsid;
-        parse_riff_metadata(loaded, parsed);
+        parse_riff_metadata((const uint8_t *)loaded.data(), loaded.size(), parsed);
+        if (loaded_copy) {
+            const uint8_t *p = (const uint8_t *)loaded.data();
+            loaded_copy->assign(p, p + loaded.size());
+        }
         {
             tt::ScopedLock l(mtx);
-            raw_data = loaded;
+            raw_data = std::move(loaded);
             dirty = false;
             desc.dwValidData |= DMUS_OBJ_LOADED_;
             if (parsed.dwValidData & DMUS_OBJ_OBJECT_) { desc.guidObject = parsed.guidObject; desc.dwValidData |= DMUS_OBJ_OBJECT_; }
             if (parsed.dwValidData & DMUS_OBJ_VERSION_) { desc.vVersion = parsed.vVersion; desc.dwValidData |= DMUS_OBJ_VERSION_; }
             if (parsed.dwValidData & DMUS_OBJ_NAME_) { memcpy(desc.wszName, parsed.wszName, sizeof(desc.wszName)); desc.dwValidData |= DMUS_OBJ_NAME_; }
         }
-        if (loaded_copy) *loaded_copy = std::move(loaded);
         return S_OK;
     }
 
     HRESULT save_stream(IStream_ *pStm, BOOL fClearDirty)
     {
         if (!tt_probe_com_iface(pStm, 5, true)) return E_POINTER;
-        auto *snap = new (std::nothrow) std::vector<uint8_t>();
+        auto *snap = new (std::nothrow) tt::TryBuf();
         if (!snap) return E_OUTOFMEMORY;
-        tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); }, true);
+        tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, true);
+        bool copy_ok = true;
         {
             tt::ScopedLock l(mtx);
-            *snap = raw_data;
+            if (raw_data.size() > 0) copy_ok = snap->append(raw_data.data(), raw_data.size());
         }
-        if (!snap->empty()) {
+        if (!copy_ok) { snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
+        if (snap->size() > 0) {
             size_t chunk_cap = std::min<size_t>(snap->size(), 65536u);
             size_t total = ((chunk_cap + 7u) & ~size_t(7u)) + sizeof(ULONG);
             BYTE *gbuf = (BYTE *)tt_heap_alloc(total, false);
             if (!gbuf) { snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
-            tt::UnwindUndo gbuf_undo(gbuf, [](void *p) { tt_heap_free(p); }, true);
+            tt::UnwindUndo gbuf_undo(gbuf, [](void *p) { tt_heap_free(p); }, false);
             ULONG *gwrote = (ULONG *)(gbuf + ((chunk_cap + 7u) & ~size_t(7u)));
             size_t off = 0;
             while (off < snap->size()) {
@@ -2009,32 +2028,34 @@ public:
     {
         if (cbBuffer == 0) return S_OK;
         if (!pbBuffer || !tt_mem_readable(pbBuffer, cbBuffer)) return E_POINTER;
-        if (cbBuffer > 16u * 1024u * 1024u) return E_INVALIDARG;
-        std::vector<BYTE> copy(cbBuffer);
-        memcpy(copy.data(), pbBuffer, cbBuffer);
+        std::unique_ptr<BYTE, decltype(&free)> copy((BYTE *)malloc(cbBuffer), &free);
+        if (!copy) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(copy.get(), pbBuffer, cbBuffer)) return E_POINTER;
 
         tt::ScopedLock l(mtx_);
         if (!open_) return DMUS_E_SYNTHNOTCONFIGURED_;
         if (!engine_) return S_OK;
 
+        const BYTE *cp = copy.get();
+        const size_t csz = (size_t)cbBuffer;
         size_t pos = 0;
-        while (pos + sizeof(DMUS_EVENTHEADER_) <= copy.size()) {
+        while (pos + sizeof(DMUS_EVENTHEADER_) <= csz) {
             DMUS_EVENTHEADER_ hdr = {};
-            memcpy(&hdr, copy.data() + pos, sizeof(hdr));
+            memcpy(&hdr, cp + pos, sizeof(hdr));
             size_t payload_off = pos + sizeof(DMUS_EVENTHEADER_);
-            if (hdr.cbEvent > copy.size() - payload_off) break;
+            if (hdr.cbEvent > csz - payload_off) break;
             if ((hdr.dwFlags & DMUS_EVENT_STRUCTURED_) && hdr.cbEvent >= 1 && hdr.cbEvent <= 4) {
                 uint32_t msg = 0;
-                memcpy(&msg, copy.data() + payload_off, hdr.cbEvent);
+                memcpy(&msg, cp + payload_off, hdr.cbEvent);
                 engine_->short_msg(msg);
-            } else if (hdr.cbEvent >= 2 && copy[payload_off] == 0xF0 && copy[payload_off + hdr.cbEvent - 1] == 0xF7) {
-                engine_->sysex(copy.data() + payload_off, hdr.cbEvent);
+            } else if (hdr.cbEvent >= 2 && cp[payload_off] == 0xF0 && cp[payload_off + hdr.cbEvent - 1] == 0xF7) {
+                engine_->sysex(cp + payload_off, hdr.cbEvent);
             }
             size_t adv = 0;
             if (!tt::checked_add((size_t)sizeof(DMUS_EVENTHEADER_), (size_t)hdr.cbEvent, &adv)) break;
             if (adv > SIZE_MAX - 7u) break;
             size_t aligned = (adv + 7u) & ~size_t(7u);
-            if (aligned == 0 || aligned > copy.size() - pos) break;
+            if (aligned == 0 || aligned > csz - pos) break;
             pos += aligned;
         }
         return S_OK;
@@ -2163,7 +2184,6 @@ public:
         tt::ScopedLock l(mtx_);
         if (!open_) return DMUS_E_SYNTHNOTCONFIGURED_;
         if (!active_) return DMUS_E_SYNTHINACTIVE_;
-        if (dwLength > 4u * 1024u * 1024u) return E_INVALIDARG;
 
         size_t total_samples = 0, byte_len = 0;
         if (!tt::checked_mul((size_t)dwLength, (size_t)audio_channels_, &total_samples) ||
@@ -2508,10 +2528,12 @@ class DirectMusicBufferObj final : public DMComBase<DirectMusicBufferObj, IDirec
     DWORD read_pos_ = 0;
     REFERENCE_TIME start_time_ = 0;
 public:
-    DirectMusicBufferObj(const GUID &fmt, DWORD cap) : format_(fmt), cap_(cap ? ((cap + 3u) & ~3u) : 1024u)
+    DirectMusicBufferObj(const GUID &fmt, DWORD cap) : format_(fmt), cap_(0)
     {
-        data_ = (BYTE *)tt_heap_alloc(cap_, true);
-        if (!data_) cap_ = 0;
+        if (cap > 0xFFFFFFFCu) return;
+        DWORD want = cap ? ((cap + 3u) & ~3u) : 1024u;
+        data_ = (BYTE *)tt_heap_alloc(want, true);
+        if (data_) cap_ = want;
     }
     ~DirectMusicBufferObj()
     {
@@ -3127,7 +3149,7 @@ public:
         struct DlOut { void *raw; DWORD sz; };
         DlOut *out = (DlOut *)tt_heap_alloc(sizeof(DlOut), true);
         if (!out) return E_OUTOFMEMORY;
-        tt::UnwindUndo out_undo(out, [](void *x) { tt_heap_free(x); }, true);
+        tt::UnwindUndo out_undo(out, [](void *x) { tt_heap_free(x); }, false);
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = p->GetBuffer(&out->raw, &out->sz); }
         void *raw = out->raw;
@@ -3322,7 +3344,7 @@ HRESULT WINAPI PortDownloadTearOff::GetBuffer(DWORD dwDLId, IDirectMusicDownload
 HRESULT WINAPI PortDownloadTearOff::AllocateBuffer(DWORD dwSize, IDirectMusicDownload_ **pp)
 {
     if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
-    if (dwSize == 0 || dwSize > 32u * 1024u * 1024u) return E_INVALIDARG;
+    if (dwSize == 0) return E_INVALIDARG;
     auto *d = new (std::nothrow) DirectMusicDownloadObj(dwSize);
     if (!d || !d->valid(dwSize)) { if (d) d->Release(); return E_OUTOFMEMORY; }
     *pp = d;
@@ -3438,7 +3460,6 @@ public:
         DMUS_BUFFERDESC_ d = {};
         memcpy(&d, pDesc, sizeof(d));
         if (d.dwSize < sizeof(DMUS_BUFFERDESC_)) return E_INVALIDARG;
-        if (d.cbBuffer > 16u * 1024u * 1024u) return E_INVALIDARG;
         GUID fmt = tt_guid_eq(d.guidBufferFormat, GUID_NULL_) ? KSDATAFORMAT_SUBTYPE_MIDI_ : d.guidBufferFormat;
         auto *buf = new (std::nothrow) DirectMusicBufferObj(fmt, d.cbBuffer ? d.cbBuffer : 1024u);
         if (!buf || !buf->valid()) { if (buf) buf->Release(); return E_OUTOFMEMORY; }
@@ -4633,7 +4654,7 @@ public:
             struct SegInitOut { DWORD rep; MUSIC_TIME_ sp; };
             SegInitOut *out = (SegInitOut *)tt_heap_alloc(sizeof(SegInitOut), true);
             if (out) {
-                tt::UnwindUndo out_undo(out, [](void *p) { tt_heap_free(p); }, true);
+                tt::UnwindUndo out_undo(out, [](void *p) { tt_heap_free(p); }, false);
                 if (tt_probe_com_slots(seg, { 5 }))  { tt::AppCall app; (void)seg->GetRepeats(&out->rep); }
                 if (tt_probe_com_slots(seg, { 22 })) { tt::AppCall app; (void)seg->GetStartPoint(&out->sp); }
                 {
@@ -8181,8 +8202,9 @@ class DirectMusicLoaderObj final : public DMComBase<DirectMusicLoaderObj, IDirec
         return false;
     }
 
-    bool load_file_bytes(const GUID &cls, const std::u16string &fname, bool full_path, std::vector<uint8_t> &out)
+    HRESULT load_file_to_stream(const GUID &cls, const std::u16string &fname, bool full_path, IStream_ **out_stm)
     {
+        *out_stm = nullptr;
         std::u16string candidate = fname;
         if (!full_path) {
             std::u16string dir;
@@ -8202,10 +8224,29 @@ class DirectMusicLoaderObj final : public DMComBase<DirectMusicLoaderObj, IDirec
         }
         std::string utf8 = tt_u16_to_utf8(candidate);
         char *unix_path = tt_win_to_unix(utf8.c_str());
-        if (!unix_path) return false;
-        bool ok = tt_read_regular_file(unix_path, out, 32u * 1024u * 1024u);
+        if (!unix_path) return DMUS_E_LOADER_FAILEDOPEN_;
+        struct stat st = {};
+        int fd = tt_open_regular_ro(unix_path, &st, false);
         free(unix_path);
-        return ok;
+        if (fd < 0) return DMUS_E_LOADER_FAILEDOPEN_;
+        IStream_ *stm = tt_create_memory_stream();
+        if (!stm) { close(fd); return E_OUTOFMEMORY; }
+        std::unique_ptr<BYTE, decltype(&free)> chunk((BYTE *)malloc(65536u), &free);
+        if (!chunk) { close(fd); stm->Release(); return E_OUTOFMEMORY; }
+        HRESULT hr = S_OK;
+        for (;;) {
+            ssize_t n = tt_read_some_fd(fd, chunk.get(), 65536u);
+            if (n < 0) { hr = DMUS_E_LOADER_FAILEDOPEN_; break; }
+            if (n == 0) break;
+            ULONG w = 0;
+            HRESULT whr = stm->Write(chunk.get(), (ULONG)n, &w);
+            if (whr < 0 || w != (ULONG)n) { hr = whr < 0 ? whr : E_OUTOFMEMORY; break; }
+        }
+        close(fd);
+        if (hr >= 0) hr = stm->Seek(0, 0, nullptr);
+        if (hr < 0) { stm->Release(); return hr; }
+        *out_stm = stm;
+        return S_OK;
     }
 
 public:
@@ -8292,14 +8333,19 @@ public:
             tt_guid_eq(d.guidClass, CLSID_DirectMusicCollection_)) {
             have_source = true;
         } else if (d.dwValidData & DMUS_OBJ_MEMORY_) {
-            if (d.llMemLength <= 0 || d.llMemLength > 32 * 1024 * 1024 ||
+            if (d.llMemLength <= 0 || (uint64_t)d.llMemLength > (uint64_t)SIZE_MAX ||
                 !d.pbMemData || !tt_mem_readable(d.pbMemData, (size_t)d.llMemLength))
                 return E_INVALIDARG;
             load_stm = tt_create_memory_stream();
             if (!load_stm) return E_OUTOFMEMORY;
-            ULONG w = 0;
-            HRESULT whr = load_stm->Write(d.pbMemData, (ULONG)d.llMemLength, &w);
-            if (whr < 0 || w != (ULONG)d.llMemLength) { load_stm->Release(); return whr < 0 ? whr : E_OUTOFMEMORY; }
+            size_t total = (size_t)d.llMemLength, off = 0;
+            while (off < total) {
+                ULONG take = (ULONG)std::min<size_t>(total - off, 65536u);
+                ULONG w = 0;
+                HRESULT whr = load_stm->Write(d.pbMemData + off, take, &w);
+                if (whr < 0 || w != take) { load_stm->Release(); return whr < 0 ? whr : E_OUTOFMEMORY; }
+                off += take;
+            }
             HRESULT shr = load_stm->Seek(0, 0, nullptr);
             if (shr < 0) { load_stm->Release(); return shr; }
             release_stm = true;
@@ -8312,18 +8358,8 @@ public:
             std::u16string fn;
             for (size_t i = 0; i < DMUS_MAX_FILENAME_ && d.wszFileName[i]; i++) fn.push_back((char16_t)d.wszFileName[i]);
             if (fn.empty()) return DMUS_E_LOADER_FAILEDOPEN_;
-            std::vector<uint8_t> bytes;
-            if (!load_file_bytes(d.guidClass, fn, (d.dwValidData & DMUS_OBJ_FULLPATH_) != 0, bytes))
-                return DMUS_E_LOADER_FAILEDOPEN_;
-            load_stm = tt_create_memory_stream();
-            if (!load_stm) return E_OUTOFMEMORY;
-            if (!bytes.empty()) {
-                ULONG w = 0;
-                HRESULT whr = load_stm->Write(bytes.data(), (ULONG)bytes.size(), &w);
-                if (whr < 0 || w != (ULONG)bytes.size()) { load_stm->Release(); return whr < 0 ? whr : E_OUTOFMEMORY; }
-                HRESULT shr = load_stm->Seek(0, 0, nullptr);
-                if (shr < 0) { load_stm->Release(); return shr; }
-            }
+            HRESULT lhr = load_file_to_stream(d.guidClass, fn, (d.dwValidData & DMUS_OBJ_FULLPATH_) != 0, &load_stm);
+            if (lhr < 0) return lhr;
             release_stm = true;
             have_source = true;
         }

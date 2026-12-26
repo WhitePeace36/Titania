@@ -423,10 +423,11 @@ uint32_t tt_user_monitor_topology(void);   /* bumped by every monitor change: ca
 void tt_user_on_popup_configure(tt_window *w, int x, int y, int width, int height);   /* where the compositor put a popup (screen) */
 void tt_user_on_popup_done(tt_window *w);   /* the compositor dismissed a popup */
 /* the clipboard as the Wayland selection (wayland.cpp) and its user32 side (clipboard.cpp) */
+namespace tt { class TryBuf; }
 bool tt_wl_clip_available(void);
 bool tt_wl_clip_set(const std::vector<std::string> &mimes);   /* become the selection owner (none: give it up) */
 bool tt_wl_clip_decide_pending(uint32_t gen, bool take_foreign);   /* resolve a queued set held for a same-MIME resend check */
-bool tt_wl_clip_read(const char *mime, std::string &out, int timeout_ms, size_t cap = 0);   /* cap 0: 512 MiB (128 in 32-bit) */
+bool tt_wl_clip_read(const char *mime, tt::TryBuf &out, int timeout_ms, size_t cap = 0);   /* cap 0: uncapped */
 void tt_user_on_clip_offer(const std::vector<std::string> &mimes, uint32_t pending_gen = 0);   /* event thread: someone else's selection */
 void tt_user_on_clip_lost(void);   /* event thread: someone else took our selection (we may not see theirs yet) */
 void tt_clip_owner_destroying(HWND h);   /* DestroyWindow: WM_RENDERALLFORMATS for the clipboard owner */
@@ -435,7 +436,7 @@ void tt_user_on_clip_send(const char *mime, int fd);                  /* event t
 /* drag and drop from other clients (wayland.cpp -> user32): the window at a surface point that takes
  * dropped files (WS_EX_ACCEPTFILES), and the dropped text/uri-list (helper thread) */
 HWND tt_user_drop_target(tt_window *top, double sx, double sy);
-void tt_user_on_drop_files(HWND target, const std::string &uri_list, POINT screen);
+void tt_user_on_drop_files(HWND target, tt::TryBuf &&uri_list, POINT screen);
 bool tt_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 /* the input method through text-input-v3 (wayland.cpp) and imm32 (imm.cpp) */
 bool tt_wl_text_input_available(void);
@@ -464,7 +465,7 @@ bool tt_thread_has_window(HWND except);   /* user32_window.cpp: a window of the 
 bool tt_window_set_popup(HWND h, HWND owner, bool on);   /* user32: a combo box list as an xdg_popup and back */
 /* OLE drag and drop (oledrag.cpp) over wl_data_device (wayland.cpp), with the clipboard's MIME mapping */
 std::vector<std::pair<UINT, std::string>> tt_clip_formats_of_mimes(const std::vector<std::string> &mimes);   /* format, MIME to read */
-std::string tt_clip_import(UINT fmt, const std::string &mime, const std::string &bytes);   /* HGLOBAL contents */
+HANDLE tt_clip_import(UINT fmt, const std::string &mime, const char *data, size_t len, bool *oom = nullptr);   /* HGLOBAL contents */
 std::vector<std::string> tt_clip_mimes_of_formats(const std::vector<UINT> &fmts);
 UINT tt_clip_format_of_mime(const std::string &mime);
 std::string tt_clip_export(const std::string &mime, UINT fmt, const std::string &raw);
@@ -473,7 +474,7 @@ HWND tt_user_window_at(tt_window *top, double sx, double sy, POINT *screen);   /
 HWND tt_ole_drop_target_at(tt_window *top, double sx, double sy, POINT *screen);
 void tt_ole_on_dnd(int kind, uint64_t id, HWND target, POINT screen, const std::vector<std::string> &mimes, uint32_t src_actions);
 void tt_wl_dnd_feedback(uint64_t id, uint32_t actions, const char *mime);   /* accept a MIME type (NULL: none), the actions */
-bool tt_wl_dnd_read(uint64_t id, const char *mime, std::string &out, int timeout_ms);
+bool tt_wl_dnd_read(uint64_t id, const char *mime, tt::TryBuf &out, int timeout_ms);
 void tt_wl_dnd_finish(uint64_t id, uint32_t action);
 enum { TT_DRAG_SEND, TT_DRAG_ACTION, TT_DRAG_DROPPED, TT_DRAG_FINISHED, TT_DRAG_CANCELLED };
 /* the image under the pointer while dragging (IDragSourceHelper): w*h straight-alpha BGRA, the pointer at (hx, hy) */

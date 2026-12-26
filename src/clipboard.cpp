@@ -39,9 +39,11 @@
 #include "util/k32_alloc.h"
 #include "util/owned_calls.h"
 #include "util/poll_eintr.h"
+#include "util/try_alloc.h"
 #include "util/url_pct.h"
 #include "util/win_id.h"
 #include <algorithm>
+#include <string_view>
 #include <fcntl.h>
 #include <png.h>
 #include <string>
@@ -248,7 +250,6 @@ std::string utf8(const std::u16string &s) { tt::U8 u((const WCHAR *)s.c_str()); 
 std::u16string utf16(const std::string &s) { tt::U16 w(s.c_str()); return std::u16string((const char16_t *)w.c_str()); }
 /* CF_TEXT is in the ANSI code page, CF_OEMTEXT in the OEM one */
 unsigned text_cp(UINT fmt) { return fmt == 7 /* CF_OEMTEXT */ ? tt_oemcp : tt_acp; }
-std::string to_cp(const std::u16string &s, UINT fmt) { tt::A8 a((const WCHAR *)s.c_str(), -1, text_cp(fmt)); return std::string(a.c_str() ? a.c_str() : ""); }
 std::u16string from_cp(const std::string &s, UINT fmt) { tt::A16 w(s.c_str(), -1, text_cp(fmt)); return std::u16string(w.c_str() ? (const char16_t *)w.c_str() : u""); }
 /* registered formats live in the session's user atom table (atom.cpp), shared with
  * RegisterWindowMessage and the other Titania processes */
@@ -316,15 +317,14 @@ UINT format_of_mime(const std::string &m)
 }
 
 /* ---- conversions ---- */
-std::u16string text_in(const std::string &b)    /* CRLF line ends */
+std::u16string text_in(std::string_view b)    /* CRLF line ends */
 {
-    std::string s(b.c_str());   /* up to a NUL */
+    const char *nul = b.data() ? (const char *)memchr(b.data(), 0, b.size()) : nullptr;
+    std::string s(b.data() ? b.data() : "", nul ? (size_t)(nul - b.data()) : b.size());   /* up to a NUL */
     std::u16string w = utf16(s), t;
     for (size_t i = 0; i < w.size(); i++) { if (w[i] == u'\n' && (i == 0 || w[i - 1] != u'\r')) t += u'\r'; t += w[i]; }
     return t;
 }
-/* a packed DIB (header, colour table, bits) from a BMP file and back */
-std::string dib_from_bmp(const std::string &f) { return f.size() > 14 && f[0] == 'B' && f[1] == 'M' ? f.substr(14) : std::string(); }
 struct BIH { DWORD size; LONG w, h; WORD planes, bpp; DWORD comp, image_size; LONG xppm, yppm; DWORD used, important; };
 size_t dib_header_bytes(const char *data, size_t len)
 {
@@ -398,11 +398,11 @@ std::string png_from_dib(const std::string &dib)
     out.resize(n);
     return out;
 }
-SharedBytes dib_from_png_try(const std::string &f)
+SharedBytes dib_from_png_try(const char *data, size_t len)
 {
     png_image img = {};
     img.version = PNG_IMAGE_VERSION;
-    if (!png_image_begin_read_from_memory(&img, f.data(), f.size())) return SharedBytes();
+    if (!data || !len || !png_image_begin_read_from_memory(&img, data, len)) return SharedBytes();
     img.format = PNG_FORMAT_BGRA;
     /* Bounded only by BIH::biSizeImage (DWORD) and pointer-width address space; SharedBytes::alloc is fallible. */
     const uint64_t max_img = std::min<uint64_t>(UINT32_MAX, (uint64_t)SIZE_MAX - sizeof(BIH));
@@ -412,7 +412,7 @@ SharedBytes dib_from_png_try(const std::string &f)
     uint64_t stride = 0, img_bytes = 0;
     if (!img.width || !img.height || img.width > INT32_MAX / 4 || img.height > INT32_MAX ||
         !tt_dib_size(img.width, img.height, 32, &stride, &img_bytes, max_img) ||
-        raw_min > (uint64_t)f.size() * 1032 + 4096) {
+        raw_min > (uint64_t)len * 1032 + 4096) {
         png_image_free(&img); return SharedBytes();
     }
     /* straight into the DIB (bottom-up: a negative row stride) */
@@ -447,14 +447,14 @@ std::string urilist_from_hdrop(const std::string &d)
     }
     return out;
 }
-std::string hdrop_from_urilist(const std::string &l)
+std::string hdrop_from_urilist(std::string_view l)
 {
     std::u16string files;
     size_t p = 0;
     while (p < l.size()) {
         size_t e = l.find('\n', p);
-        std::string line = l.substr(p, e == std::string::npos ? std::string::npos : e - p);
-        p = e == std::string::npos ? l.size() : e + 1;
+        std::string line(l.substr(p, e == std::string_view::npos ? l.size() - p : e - p));
+        p = e == std::string_view::npos ? l.size() : e + 1;
         if (!line.empty() && line.back() == '\r') line.pop_back();
         std::string path;
         if (line.empty() || line[0] == '#' || !tt_posix_file_uri_to_path(line, path)) continue;
@@ -484,14 +484,24 @@ std::string html_export(const std::string &raw)
     if (a >= 0 && (size_t)a < s.size()) return s.substr((size_t)a, e > a ? (size_t)(e - a) : std::string::npos);
     return head.size() < s.size() && head.find("Version:") != std::string::npos ? s.substr(head.size()) : s;
 }
-std::string html_import(const std::string &b)
+std::string html_import(std::string_view b)
 {
     std::string h;
     if (b.size() >= 2 && (BYTE)b[0] == 0xFF && (BYTE)b[1] == 0xFE) {   /* UTF-16 with a BOM (older Firefox) */
         std::u16string w;
-        for (size_t i = 2; i + 1 < b.size(); i += 2) w += (char16_t)((BYTE)b[i] | (BYTE)b[i + 1] << 8);
-        h = utf8(std::u16string(w.c_str()));
-    } else h = std::string(b.c_str() + (b.size() >= 3 && !b.compare(0, 3, "\xEF\xBB\xBF") ? 3 : 0));
+        for (size_t i = 2; i + 1 < b.size(); i += 2) {
+            char16_t ch = (char16_t)((BYTE)b[i] | (BYTE)b[i + 1] << 8);
+            if (!ch) break;
+            w += ch;
+        }
+        h = utf8(w);
+    } else {
+        size_t off = (b.size() >= 3 && (BYTE)b[0] == 0xEF && (BYTE)b[1] == 0xBB && (BYTE)b[2] == 0xBF) ? 3 : 0;
+        const char *p = b.data() ? b.data() + off : "";
+        size_t rem = b.size() - off;
+        const char *nul = rem ? (const char *)memchr(p, 0, rem) : nullptr;
+        h.assign(p, nul ? (size_t)(nul - p) : rem);
+    }
     size_t fs = h.find("<!--StartFragment-->"), fe = h.find("<!--EndFragment-->"), f0, f1;
     std::string body;
     if (fs != std::string::npos && fe != std::string::npos && fe > fs) { body = h; f0 = fs + 20; f1 = fe; }
@@ -590,29 +600,11 @@ std::vector<std::pair<UINT, std::string>> foreign_formats(const std::vector<std:
     for (auto &o : other) { bool dup = false; for (auto &x : out) dup = dup || x.first == o.first; if (!dup) out.push_back(o); }
     return out;
 }
-/* bytes read in a MIME type -> the contents of an HGLOBAL in fmt (empty: not convertible) */
-std::string import_bytes(UINT fmt, const std::string &mime, const std::string &b)
+/* bytes read in a MIME type -> UTF-16LE NUL-terminated bytes for TEB-less bridge/resend workers */
+std::string import_u16_text(const char *data, size_t len)
 {
-    if (fmt == CF_UNICODETEXT) { std::u16string t = text_in(b); return std::string((const char *)t.c_str(), (t.size() + 1) * 2); }
-    if (fmt == CF_TEXT || fmt == CF_OEMTEXT) { std::string a = to_cp(text_in(b), fmt); return std::string(a.c_str(), a.size() + 1); }
-    if (fmt == CF_DIB) {
-        if (mime != "image/png") return dib_from_bmp(b);
-        SharedBytes sb = dib_from_png_try(b);
-        return sb.empty() ? std::string() : std::string(sb.data(), sb.size());
-    }
-    if (fmt == CF_HDROP) {
-        if (mime != MIME_GNOME_FILES) return hdrop_from_urilist(b);
-        size_t nl = b.find('\n');   /* "copy" / "cut", then the URIs */
-        return nl == std::string::npos ? std::string() : hdrop_from_urilist(b.substr(nl + 1));
-    }
-    if (fmt == cf_html()) return html_import(b);
-    if (fmt == cf_rtf()) return std::string(b.c_str()) + std::string(1, '\0');
-    if (fmt == cf_pde() && (mime == MIME_GNOME_FILES || mime == MIME_KDE_CUT)) {
-        bool cut = mime == MIME_KDE_CUT ? !b.compare(0, 1, "1") : !b.compare(0, 3, "cut");
-        DWORD v = cut ? 2 /* DROPEFFECT_MOVE */ : 5 /* DROPEFFECT_COPY | DROPEFFECT_LINK, as Explorer */;
-        return std::string((const char *)&v, 4);
-    }
-    return b;
+    std::u16string t = text_in(std::string_view(data ? data : "", len));
+    return std::string((const char *)t.c_str(), (t.size() + 1) * 2);
 }
 
 /* cross-process session clipboard in /dev/shm (headless + sibling Titania processes) */
@@ -1374,7 +1366,11 @@ DWORD resend_failed_seq;
 std::vector<std::string> resend_mimes;
 pthread_mutex_t resend_wait_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t resend_cv = PTHREAD_COND_INITIALIZER;
-size_t text_hash(const std::string &b) { size_t h = std::hash<std::string>()(b); return h ? h : 1; }
+size_t text_hash(const char *data, size_t len)
+{
+    size_t h = std::hash<std::string_view>()(std::string_view(data ? data : "", len));
+    return h ? h : 1;
+}
 /* clip_lock held; lock order: clip_lock -> resend_wait_lock */
 void set_resend_locked(bool on)
 {
@@ -1403,7 +1399,8 @@ void offer_told(HWND old);
 void check_resend()
 {
     std::vector<std::string> mimes;
-    std::string mime, b;
+    std::string mime;
+    tt::TryBuf b;
     unsigned gen;
     uint32_t pgen;
     size_t want;
@@ -1414,9 +1411,9 @@ void check_resend()
     }
     for (const std::string &m : mimes) if (better_text(mime, m)) mime = m;
     bool read_ok = !mime.empty() && tt_wl_clip_read(mime.c_str(), b, 1000, (size_t)4 << 20);
-    size_t got_hash = read_ok ? text_hash(b) : 0;
+    size_t got_hash = read_ok ? text_hash(b.data(), b.size()) : 0;
     bool same = read_ok && got_hash == want;
-    std::string imported_u16 = (read_ok && !same) ? import_bytes(CF_UNICODETEXT, mime, b) : std::string();
+    std::string imported_u16 = (read_ok && !same) ? import_u16_text(b.data(), b.size()) : std::string();
     bool acted = pgen ? tt_wl_clip_decide_pending(pgen, !same) : true;
     HWND old = nullptr;
     bool tell = false;
@@ -1490,11 +1487,11 @@ void *bridge_worker(void *)
         size_t read_hash = 0;
         if (!mime.empty()) {
             if (!have_s0) s0 = peek_shm_seq();   /* before the read: a copy anyone makes meanwhile is newer */
-            std::string b;
+            tt::TryBuf b;
             if (text.empty()) {
                 if (skip_read) retry = true;
                 /* 4 MiB of UTF-8 (at most 16 MiB as CRLF UTF-16): no huge allocation for a copy nobody may paste */
-                else if (tt_wl_clip_read(mime.c_str(), b, 1000, (size_t)4 << 20)) { read_hash = text_hash(b); text = import_bytes(CF_UNICODETEXT, mime, b); }
+                else if (tt_wl_clip_read(mime.c_str(), b, 1000, (size_t)4 << 20)) { read_hash = text_hash(b.data(), b.size()); text = import_u16_text(b.data(), b.size()); }
                 else retry = true;
             }
             if (text.size() <= 2) text.clear();
@@ -1623,29 +1620,89 @@ HANDLE import_text_to_hglobal(UINT fmt, const char *data, size_t len, bool *oom)
     return g;
 }
 
+/* convert raw MIME bytes directly into a moveable HGLOBAL without throwing STL copies on large payloads */
+HANDLE import_to_hglobal(UINT fmt, const std::string &mime, const char *data, size_t len, bool *oom, bool allow_empty)
+{
+    if (oom) *oom = false;
+    if (is_text(fmt)) return import_text_to_hglobal(fmt, data, len, oom);
+    if (fmt == CF_DIB) {
+        if (mime == "image/png") {
+            SharedBytes sb = dib_from_png_try(data, len);
+            HANDLE g = sb.empty() ? nullptr : global_from(sb.data(), sb.size());
+            if (!sb.empty() && !g && oom) *oom = true;
+            return g;
+        }
+        if (len <= 14 || !data || data[0] != 'B' || data[1] != 'M') return nullptr;
+        HANDLE g = global_from(data + 14, len - 14);
+        if (!g && oom) *oom = true;
+        return g;
+    }
+    if (fmt == CF_HDROP) {
+        std::string_view sv(data ? data : "", len);
+        if (mime == MIME_GNOME_FILES) {
+            size_t nl = sv.find('\n');   /* "copy" / "cut", then the URIs */
+            if (nl == std::string_view::npos) return nullptr;
+            sv.remove_prefix(nl + 1);
+        }
+        std::string d = hdrop_from_urilist(sv);
+        if (d.empty()) return nullptr;
+        HANDLE g = global_from(d.data(), d.size());
+        if (!g && oom) *oom = true;
+        return g;
+    }
+    if (fmt == cf_html()) {
+        std::string d = html_import(std::string_view(data ? data : "", len));
+        if (d.empty() && !allow_empty) return nullptr;
+        HANDLE g = global_from(d.data(), d.size());
+        if (!g && !d.empty() && oom) *oom = true;
+        return g;
+    }
+    if (fmt == cf_rtf()) {
+        const char *nul = (data && len) ? (const char *)memchr(data, 0, len) : nullptr;
+        size_t n = nul ? (size_t)(nul - data) : len;
+        size_t bytes = 0;
+        if (__builtin_add_overflow(n, (size_t)1, &bytes)) { if (oom) *oom = true; return nullptr; }
+        HANDLE g = global_alloc(bytes);
+        void *dst = g ? global_lock(g) : nullptr;
+        if (!dst || global_size(g) < bytes) {
+            if (dst) global_unlock(g);
+            global_free(g);
+            if (oom) *oom = true;
+            return nullptr;
+        }
+        if (n) memcpy(dst, data, n);
+        ((char *)dst)[n] = 0;
+        global_unlock(g);
+        return g;
+    }
+    if (fmt == cf_pde() && (mime == MIME_GNOME_FILES || mime == MIME_KDE_CUT)) {
+        bool cut = mime == MIME_KDE_CUT ? (len >= 1 && data[0] == '1') : (len >= 3 && !memcmp(data, "cut", 3));
+        DWORD v = cut ? 2 /* DROPEFFECT_MOVE */ : 5 /* DROPEFFECT_COPY | DROPEFFECT_LINK, as Explorer */;
+        HANDLE g = global_from(&v, 4);
+        if (!g && oom) *oom = true;
+        return g;
+    }
+    if (!len && (!allow_empty || is_image(fmt))) return nullptr;
+    HANDLE g = global_from(data ? data : "", len);
+    if (!g && len && oom) *oom = true;
+    return g;
+}
+
 /* data for a foreign entry: read and converted outside clip_lock so tt-wayland never stalls */
 HANDLE render_foreign(UINT fmt, const std::string &mime)
 {
     DWORD seq = clip_seq;
     pthread_mutex_unlock(&clip_lock);
-    std::string b;
+    tt::TryBuf b;
     bool ok = tt_wl_clip_read(mime.c_str(), b, 5000);   /* Windows programs wait on a slow source too */
     std::string d;
     HANDLE h = nullptr;
     bool oom = false;
     if (ok) {
-        if (is_text(fmt)) {
-            h = import_text_to_hglobal(fmt, b.data(), b.size(), &oom);
-            if (h && fmt == CF_UNICODETEXT && b.size() <= (4u << 20)) {
-                SharedBytes sb = global_bytes_try(h);
-                if (!sb.empty()) d.assign(sb.data(), sb.size());
-            }
-        } else if (fmt == CF_DIB && mime == "image/png") {
-            SharedBytes sb = dib_from_png_try(b);
-            h = sb.empty() ? nullptr : global_from(sb.data(), sb.size());
-        } else {
-            d = import_bytes(fmt, mime, b);
-            h = d.empty() && (is_image(fmt) || fmt == CF_HDROP) ? nullptr : global_from(d.data(), d.size());
+        h = import_to_hglobal(fmt, mime, b.data(), b.size(), &oom, true);
+        if (h && fmt == CF_UNICODETEXT && b.size() <= (4u << 20)) {
+            SharedBytes sb = global_bytes_try(h);
+            if (!sb.empty()) d.assign(sb.data(), sb.size());
         }
     }
     pthread_mutex_lock(&clip_lock);
@@ -1658,7 +1715,7 @@ HANDLE render_foreign(UINT fmt, const std::string &mime)
         global_free(h);
         return nullptr;
     }
-    if (fmt == CF_UNICODETEXT && foreign_clip_seq == seq) foreign_text_hash = text_hash(b);
+    if (fmt == CF_UNICODETEXT && foreign_clip_seq == seq) foreign_text_hash = text_hash(b.data(), b.size());
     if (e->data) {
         global_free(h);
         return e->data;
@@ -2197,8 +2254,11 @@ std::vector<std::pair<UINT, std::string>> tt_clip_formats_of_mimes(const std::ve
     tt::ScopedLock l(clip_lock);
     return foreign_formats(mimes, true);
 }
-/* bytes read in a MIME type -> the contents of an HGLOBAL in fmt (empty: not convertible) */
-std::string tt_clip_import(UINT fmt, const std::string &mime, const std::string &b) { return import_bytes(fmt, mime, b); }
+/* bytes read in a MIME type -> moveable HGLOBAL in fmt (NULL: not convertible or OOM) */
+HANDLE tt_clip_import(UINT fmt, const std::string &mime, const char *data, size_t len, bool *oom)
+{
+    return import_to_hglobal(fmt, mime, data, len, oom, false);
+}
 std::vector<std::string> tt_clip_mimes_of_formats(const std::vector<UINT> &fmts)
 {
     tt::ScopedLock l(clip_lock);
@@ -3011,11 +3071,11 @@ static WINAPI BOOL tt_ChangeClipboardChain(HWND remove, HWND next)
 
 /* ---- files dropped from other clients (drag and drop, wayland.cpp) ---- */
 namespace {
-struct drop_post { HWND target; std::string uris; POINT pt; };
+struct drop_post { HWND target; tt::TryBuf uris; POINT pt; };
 void deliver_drop(void *p)
 {
     drop_post *d = (drop_post *)p;
-    std::string files = hdrop_from_urilist(d->uris);
+    std::string files = hdrop_from_urilist(std::string_view(d->uris.data() ? d->uris.data() : "", d->uris.size()));
     tt_window *w = tt_window_get(d->target);
     if (w && !files.empty()) {
         /* DROPFILES.pt in the target's client coordinates; fNC when outside its client area */
@@ -3030,11 +3090,11 @@ void deliver_drop(void *p)
 }
 }
 /* helper thread: the dropped text/uri-list goes to the target window's thread as WM_DROPFILES */
-void tt_user_on_drop_files(HWND target, const std::string &uri_list, POINT screen)
+void tt_user_on_drop_files(HWND target, tt::TryBuf &&uri_list, POINT screen)
 {
     tt_window *w = tt_window_get(target);
     if (!w || !w->thread) return;
-    drop_post *d = new (std::nothrow) drop_post{ target, uri_list, screen };
+    drop_post *d = new (std::nothrow) drop_post{ target, std::move(uri_list), screen };
     if (!d) return;
     if (!tt_post_thread_call(w->thread, deliver_drop, d)) delete d;
 }

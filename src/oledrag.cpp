@@ -27,6 +27,7 @@
 #include "util/k32_alloc.h"
 #include "util/owned_calls.h"
 #include "util/read_once.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <new>
 #include <string>
@@ -238,21 +239,6 @@ std::string global_bytes(HANDLE h)
     tt_GlobalUnlock(h);
     return s;
 }
-HANDLE global_from(const std::string &b)
-{
-    HANDLE g = tt_GlobalAlloc(0x0042 /* GHND */, b.size() ? b.size() : 1);
-    if (!g) return nullptr;
-    if (!b.empty()) {
-        void *p = tt_GlobalLock(g);
-        if (!p) {
-            tt_GlobalFree(g);
-            return nullptr;
-        }
-        memcpy(p, b.data(), b.size());
-        tt_GlobalUnlock(g);
-    }
-    return g;
-}
 /* a format's bytes from a data object (HGLOBAL) */
 bool data_bytes(IDataObject_ *d, UINT fmt, std::string &out)
 {
@@ -288,10 +274,11 @@ public:
 struct fake_offer { std::vector<std::pair<std::string, std::string>> items; DWORD last_effect = 0; std::string last_mime; bool finished = false; DWORD finish_effect = 0; };
 fake_offer test_offer;   /* TitaniaInjectDrag */
 constexpr uint64_t TEST_OFFER = ~0ull;
-bool offer_read(uint64_t id, const char *mime, std::string &out)
+bool offer_read(uint64_t id, const char *mime, tt::TryBuf &out)
 {
     if (id == TEST_OFFER) {
-        for (auto &i : test_offer.items) if (i.first == mime) { out = i.second; return true; }
+        out = tt::TryBuf();
+        for (auto &i : test_offer.items) if (i.first == mime) return out.append(i.second.data(), i.second.size());
         return false;
     }
     return tt_wl_dnd_read(id, mime, out, 3000);
@@ -320,12 +307,13 @@ public:
         HRESULT hr = check(fe, &found);
         if (hr != S_OK) return hr;
         const std::string mime = *found;   /* the program may release the object during the read */
-        std::string b;
+        tt::TryBuf b;
         if (!offer_read(id_, mime.c_str(), b)) return E_UNEXPECTED_;
-        std::string d = tt_clip_import(fe.cfFormat, mime, b);
-        if (d.empty()) return E_UNEXPECTED_;
-        m->tymed = TYMED_HGLOBAL; m->hGlobal = global_from(d); m->pUnkForRelease = nullptr;
-        return m->hGlobal ? S_OK : E_OUTOFMEMORY;
+        bool oom = false;
+        HANDLE hg = tt_clip_import(fe.cfFormat, mime, b.data(), b.size(), &oom);
+        if (!hg) return oom ? E_OUTOFMEMORY : E_UNEXPECTED_;
+        m->tymed = TYMED_HGLOBAL; m->hGlobal = hg; m->pUnkForRelease = nullptr;
+        return S_OK;
     }
     HRESULT WINAPI GetDataHere(FORMATETC_ *, STGMEDIUM_ *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetCanonicalFormatEtc(FORMATETC_ *in, FORMATETC_ *out) override

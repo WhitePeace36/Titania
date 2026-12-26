@@ -1,6 +1,7 @@
 /* wayland_clipboard.cpp: the clipboard and drag and drop (wl_data_device) (split from wayland.cpp) */
 #include "wayland_internal.h"
 #include "util/poll_eintr.h"
+#include "util/try_alloc.h"
 
 /* ------------------------------------------------------------------ clipboard: wl_data_device
  *
@@ -207,14 +208,12 @@ static void set_nonblock(int fd)
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
-/* shortcut: tt_wl_clip_read takes std::string &out (owned by clipboard.cpp outside this wave's allowlist);
- * grow in 16 MiB steps directly in out (1x peak RAM, uncapped when cap == 0) until clipboard.cpp migrates to tt::TryBuf &. */
-static bool read_answer(int fd, std::string &out, int timeout_ms, size_t cap = 0)
+static bool read_answer(int fd, tt::TryBuf &out, int timeout_ms, size_t cap = 0)
 {
-    const size_t step = (size_t)16 << 20;
     const int64_t end = mono_ns() + (int64_t)timeout_ms * 1000000;
-    std::vector<char> buf(65536);
-    out.clear();
+    out = tt::TryBuf();
+    char *buf = (char *)malloc(65536);
+    if (!buf) { close(fd); return false; }
     for (;;) {
         int64_t left_ns = end - mono_ns();
         if (left_ns <= 0) break;
@@ -222,31 +221,29 @@ static bool read_answer(int fd, std::string &out, int timeout_ms, size_t cap = 0
         int poll_ms = left > INT_MAX ? INT_MAX : (int)left;
         int r = tt_poll_fd_eintr(fd, POLLIN, poll_ms);
         if (r <= 0) break;   /* the owner does not answer in time */
-        ssize_t n = read(fd, buf.data(), buf.size());
+        ssize_t n = read(fd, buf, 65536);
         if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
-        if (n == 0) { close(fd); return true; }
-        size_t next = 0;
-        if (n < 0 || __builtin_add_overflow(out.size(), (size_t)n, &next) || (cap && next > cap)) break;
-        if (next > out.capacity() && out.size() >= step && out.size() <= SIZE_MAX - step) out.reserve(out.size() + step);
-        out.append(buf.data(), (size_t)n);
+        if (n == 0) { free(buf); close(fd); return true; }
+        if (n < 0 || (cap && (size_t)n > cap - out.size()) || !out.append(buf, (size_t)n)) break;
     }
+    free(buf);
     close(fd);
-    out.clear();
+    out = tt::TryBuf();
     return false;
 }
 struct drop_job { struct wl_data_offer *offer; int fd; HWND target; POINT pt; clip_offer *rec; };
 static void *drop_reader(void *p)
 {
     drop_job *j = (drop_job *)p;
-    std::string data;
+    tt::TryBuf data;
     (void)read_answer(j->fd, data, 5000);
     tt_wl_lock();
-    if (!data.empty() && wl_data_offer_get_version(j->offer) >= 3 && j->rec && j->rec->action)
+    if (data.size() > 0 && wl_data_offer_get_version(j->offer) >= 3 && j->rec && j->rec->action)
         wl_data_offer_finish(j->offer);
     if (j->rec) offer_free(j->rec); else wl_data_offer_destroy(j->offer);
     tt_wl_unlock();
     flush();
-    if (!data.empty()) tt_user_on_drop_files(j->target, data, j->pt);
+    if (data.size() > 0) tt_user_on_drop_files(j->target, std::move(data), j->pt);
     delete j;
     return NULL;
 }
@@ -309,8 +306,9 @@ void tt_wl_dnd_feedback(uint64_t id, uint32_t actions, const char *mime)
     tt_wl_unlock();
     flush();
 }
-bool tt_wl_dnd_read(uint64_t id, const char *mime, std::string &out, int timeout_ms)
+bool tt_wl_dnd_read(uint64_t id, const char *mime, tt::TryBuf &out, int timeout_ms)
 {
+    out = tt::TryBuf();
     int p[2];
     tt_wl_lock();
     struct wl_data_offer *o = dnd.offer && dnd.id == id ? dnd.offer : NULL;
@@ -321,7 +319,7 @@ bool tt_wl_dnd_read(uint64_t id, const char *mime, std::string &out, int timeout
     close(p[1]);
     tt_wl_unlock();
     flush();
-    return read_answer(p[0], out, timeout_ms) && !out.empty();
+    return read_answer(p[0], out, timeout_ms) && out.size() > 0;
 }
 void tt_wl_dnd_finish(uint64_t id, uint32_t action)
 {
@@ -735,9 +733,9 @@ bool tt_wl_clip_set(const std::vector<std::string> &mimes)
     return true;
 }
 /* read the current foreign selection in one MIME type */
-bool tt_wl_clip_read(const char *mime, std::string &out, int timeout_ms, size_t cap)
+bool tt_wl_clip_read(const char *mime, tt::TryBuf &out, int timeout_ms, size_t cap)
 {
-    out.clear();
+    out = tt::TryBuf();
     if (!tt_wl_clip_available()) return false;
     int p[2];
     tt_wl_lock();

@@ -3116,8 +3116,9 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     __atomic_add_fetch(&t->refs, 1, __ATOMIC_ACQ_REL);
     tt::Ref o_hold(o), t_hold(t);
-    HANDLE hproc = tt_handle_alloc_access(o, opt.proc_access);
-    HANDLE hthr = hproc ? tt_handle_alloc_access(t, opt.thread_access) : NULL;
+    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+    HANDLE hproc = tt_handle_alloc_flags_access(o, opt.proc_inherit ? 1u : 0u, opt.proc_access);
+    HANDLE hthr = hproc ? tt_handle_alloc_flags_access(t, opt.thread_inherit ? 1u : 0u, opt.thread_access) : NULL;
     if (!hproc || !hthr) {
         if (hproc) { tt_spawn_terminate(hproc, 1); tt_handle_close_if(hproc, o); }
         else pidfd_kill(o->u.process.pidfd, SIGKILL);
@@ -3126,8 +3127,6 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
         discard_inh_sds();
         return ERROR_NOT_ENOUGH_MEMORY;
     }
-    if (opt.proc_inherit) tt_handle_set_flags(hproc, 1, 1);
-    if (opt.thread_inherit) tt_handle_set_flags(hthr, 1, 1);
     bool dbg_ok = !debugged ? true
         : (has_explicit_dbg ? tt_dbg_created_port((DWORD)pid, hproc, opt.debug_port, dbg_only_this)
                             : tt_dbg_created((DWORD)pid, hproc, opt.debug_flags));
@@ -4194,7 +4193,7 @@ uint64_t tt_spawn_peb(HANDLE h, DWORD pid)
 /* OpenProcess: a handle to the process pid when a program can see it (proclist.h). The pidfd comes first: as long as it
  * says its process runs, the pid is that process's, and what is looked up by the pid is true of it (bug: a pid that was
  * reused in between gave a handle to a host process). */
-static HANDLE open_handle(tt_object *o, DWORD access, bool max, bool check)
+static HANDLE open_handle(tt_object *o, DWORD access, bool max, bool check, bool inherit = false)
 {
     if (o->u.process.host) {
         if (max) access = TT_HOST_PROCESS_RIGHTS | TT_PROCESS_ACCESS_TRACKED;
@@ -4224,7 +4223,8 @@ static HANDLE open_handle(tt_object *o, DWORD access, bool max, bool check)
             access = (granted_sd & 0x001FFFFFu) | (raw_req & 0x01000000u) | TT_PROCESS_ACCESS_TRACKED;
         }
     }
-    HANDLE h = tt_handle_alloc_access(o, access);
+    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+    HANDLE h = tt_handle_alloc_flags_access(o, inherit ? 1u : 0u, access);
     if (!h) { tt_object_release(o); tt_set_last_nt_error((NTSTATUS)0xC0000017); }
     return h;
 }
@@ -4241,17 +4241,17 @@ HANDLE tt_spawn_open_self_dup(DWORD access)
     if (!h) { tt_object_release(o); tt_set_last_nt_error((NTSTATUS)0xC0000017); }
     return h;
 }
-static HANDLE open_pid(DWORD pid, DWORD access, bool max, bool check)
+static HANDLE open_pid(DWORD pid, DWORD access, bool max, bool check, bool inherit = false)
 {
     if (pid == tt_self_pid()) {   /* a real handle to ourselves (never signalled while we run; inheritable) */
         tt_object *o = tt_object_new(TT_OBJ_PROCESS);
         if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }   /* STATUS_NO_MEMORY */
         o->u.process.pid = getpid(); o->u.process.ppid = (pid_t)tt_parent_pid(); o->u.process.pidfd = pidfd_open(getpid()); o->u.process.status = STILL_ACTIVE_;
         o->u.process.wow64 = TT_64 ? 1 : 2;
-        return open_handle(o, access, max, check);
+        return open_handle(o, access, max, check, inherit);
     }
     if (!pid || (int32_t)pid < 0) { tt_set_last_nt_error((NTSTATUS)0xC000000B /* STATUS_INVALID_CID */); return NULL; }
-    if (tt_object *o = find_process(pid, false)) return open_handle(o, access, max, check);
+    if (tt_object *o = find_process(pid, false)) return open_handle(o, access, max, check, inherit);
     int fd = pidfd_open((pid_t)pid), err = fd < 0 ? errno : 0;
     if (err == ENOMEM || err == EMFILE || err == ENFILE) { tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }
     tt_scope scope = TT_SCOPE_NONE;
@@ -4266,7 +4266,7 @@ static HANDLE open_pid(DWORD pid, DWORD access, bool max, bool check)
     }
     if (!scope) {
         if (fd >= 0) close(fd);
-        if (tt_object *o = find_process(pid, true)) return open_handle(o, access, max, check);   /* it has ended, its object is still there */
+        if (tt_object *o = find_process(pid, true)) return open_handle(o, access, max, check, inherit);   /* it has ended, its object is still there */
         /* System, a kernel process: non-privileged opens fail with STATUS_ACCESS_DENIED */
         tt_set_last_nt_error((pid_t)pid == TT_SYSTEM_ID ? (NTSTATUS)0xC0000022 : (NTSTATUS)0xC000000B /* STATUS_INVALID_CID */);
         return NULL;
@@ -4280,9 +4280,10 @@ static HANDLE open_pid(DWORD pid, DWORD access, bool max, bool check)
     if (!pi.image.empty()) o->u.process.image = strdup(pi.image.c_str());
     process_object_list(o);
     monitor_add(o);
-    return open_handle(o, access, max, check);
+    return open_handle(o, access, max, check, inherit);
 }
-HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max) { return open_pid(pid, access, max, true); }
+HANDLE tt_spawn_open_access_ex(DWORD pid, DWORD access, bool max, bool inherit) { return open_pid(pid, access, max, true, inherit); }
+HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max) { return open_pid(pid, access, max, true, false); }
 /* for the runtime's own use (a thread's process, a debugger's handles, as Windows' kernel opens them): its descriptor is not asked */
 HANDLE tt_spawn_open(DWORD pid) { return open_pid(pid, 0, false, false); }
 
