@@ -20,6 +20,7 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
+#include <new>
 
 namespace tt_midi {
 namespace {
@@ -496,7 +497,13 @@ Engine *create_fluid(unsigned rate)
         return nullptr;
     }
     TT_TRACE("midi: FluidSynth with %s at %u Hz\n", sf, rate);
-    return new Fluid(f, s, syn);   /* the library stays loaded for the process */
+    Engine *e = new (std::nothrow) Fluid(f, s, syn);   /* the library stays loaded for the process */
+    if (!e) {
+        f.delete_synth(syn);
+        f.delete_settings(s);
+        dlclose(h);
+    }
+    return e;
 }
 
 } // namespace
@@ -512,7 +519,7 @@ Engine *create_engine(unsigned rate)
         if (Engine *e = create_fluid(rate)) return e;
         if (want && !strcmp(want, "fluidsynth")) tt_log("midi: TITANIA_MIDI_SYNTH=fluidsynth, but FluidSynth with a SoundFont is not available\n");
     }
-    return new Builtin(rate);
+    return new (std::nothrow) Builtin(rate);
 }
 
 } // namespace tt_midi

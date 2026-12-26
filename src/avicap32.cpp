@@ -9,7 +9,9 @@
  * Win32 capture window class supporting WM_CAP_* control messages.
  */
 #include "titania.h"
+#include "util/acp_cut.h"
 #include "util/code_ptr.h"
+#include "util/str_conv.h"
 #include "util/unwind_lock.h"
 
 #include <errno.h>
@@ -259,15 +261,22 @@ static bool query_v4l_driver(UINT index, V4lDriverInfo &out)
     return false;
 }
 
-static bool copy_utf8_to_ansi(const std::string &src, LPSTR dst, INT cb)
+static bool copy_u16_to_ansi(const std::u16string &ws, LPSTR dst, INT cb)
 {
     if (!dst || cb <= 0) return true;
     size_t cap = std::min((size_t)cb, (size_t)65536);
-    size_t n = std::min(src.size(), cap - 1);
+    std::vector<char> tmp(cap, '\0');
+    tt_utf16_to_acp_cut((const WCHAR *)ws.data(), ws.size(), tmp.data(), cap);
+    size_t n = strlen(tmp.data());
     if (!tt_mem_writable(dst, n + 1)) return false;
-    if (n) memcpy(dst, src.data(), n);
-    dst[n] = '\0';
+    memcpy(dst, tmp.data(), n + 1);
     return true;
+}
+
+static bool copy_utf8_to_ansi(const std::string &src, LPSTR dst, INT cb)
+{
+    if (!dst || cb <= 0) return true;
+    return copy_u16_to_ansi(tt_utf8_to_u16(src), dst, cb);
 }
 
 static bool copy_utf8_to_wide(const std::string &src, LPWSTR dst, INT cch)
@@ -648,11 +657,9 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CAP_FILE_SET_CAPTURE_FILEA_: {
         if (!lp) return FALSE;
         size_t len = 0;
-        if (!tt_safe_strnlen((const void *)lp, 1, 4096, &len)) return FALSE;
-        int wlen = tt_utf8_to_utf16((const char *)lp, (int)len, nullptr, 0);
-        if (wlen < 0) return FALSE;
-        std::u16string ws((size_t)wlen, 0);
-        if (wlen > 0) tt_utf8_to_utf16((const char *)lp, (int)len, (WCHAR *)ws.data(), wlen);
+        if (!tt_safe_cstrnlen((const char *)lp, 4096, &len)) return FALSE;
+        std::u16string ws;
+        if (!tt_acp_to_u16((const char *)lp, len, ws)) return FALSE;
         pthread_mutex_lock(&g_cap_lock);
         CapWindowState *st = get_or_create_state_locked(hwnd);
         if (st) st->cap_file = std::move(ws);
@@ -677,13 +684,7 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         CapWindowState *st = get_or_create_state_locked(hwnd);
         if (st) ws = st->cap_file;
         pthread_mutex_unlock(&g_cap_lock);
-        int ulen = tt_utf16_to_utf8((const WCHAR *)ws.data(), (int)ws.size(), nullptr, 0);
-        std::string s;
-        if (ulen > 0) {
-            s.resize((size_t)ulen);
-            tt_utf16_to_utf8((const WCHAR *)ws.data(), (int)ws.size(), s.data(), ulen);
-        }
-        return copy_utf8_to_ansi(s, (LPSTR)lp, (INT)wp) ? TRUE : FALSE;
+        return copy_u16_to_ansi(ws, (LPSTR)lp, (INT)wp) ? TRUE : FALSE;
     }
     case WM_CAP_FILE_GET_CAPTURE_FILEW_: {
         if (!lp || (INT)wp <= 0) return FALSE;

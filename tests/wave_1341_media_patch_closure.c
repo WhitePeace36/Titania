@@ -680,8 +680,8 @@ static void test_dmusic(void)
     CHECK(ds1.ref == 2 && ds2.ref == 2);
     CHECK(port->lpVtbl->SetDirectSound(port, (IUnknown *)&ds1, NULL) == S_OK);
     CHECK(ds1.ref == 3 && ds2.ref == 1);
-    InterlockedIncrement(&ds2.ref);
-    CHECK(port->lpVtbl->Activate(port, TRUE) == S_OK && ds1.ref == 4 && ds2.ref == 2);
+    /* H14P6B-5: do not replicate Windows's double-Release UAF on ds2 across Activate(TRUE)/(FALSE) */
+    CHECK(port->lpVtbl->Activate(port, TRUE) == S_OK && ds1.ref == 4 && ds2.ref == 1);
     CHECK(port->lpVtbl->Activate(port, FALSE) == S_OK && ds1.ref == 3 && ds2.ref == 1);
 
     /* Port QI / Read / Compact / GetCaps / GetFormat */

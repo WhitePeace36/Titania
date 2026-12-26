@@ -12,6 +12,8 @@
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include <new>
 #include <pthread.h>
 #include <string>
@@ -1838,7 +1840,8 @@ class MultiLanguageObj final : public tt::Com<MultiLanguageObj, IMultiLanguage3>
             mlang_buf<WCHAR> w;
             HRESULT chr = mb_to_u16_vec(cp, src, (size_t)len, w);
             if (chr < 0) return chr;
-            return BreakLineW(loc, w.data(), (LONG)w.size(), max_cols, line_len, skip_len);
+            static const WCHAR kEmpty = 0;
+            return BreakLineW(loc, w.empty() ? &kEmpty : w.data(), (LONG)w.size(), max_cols, line_len, skip_len);
         }
     };
 
@@ -2029,27 +2032,35 @@ public:
         if (!pstmIn || !pstmOut) return E_INVALIDARG;
         if (!tt_probe_com_iface(pstmIn, 4, true) || !tt_probe_com_iface(pstmOut, 5, true)) return E_INVALIDARG;
         static constexpr size_t MAX_STREAM_BYTES = 64u * 1024u * 1024u;
-        std::vector<uint8_t> in;
+        auto *in = new (std::nothrow) tt::TryBuf();
+        if (!in) return E_OUTOFMEMORY;
+        tt::UnwindUndo in_undo(in, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, true);
+        auto free_in = [&]() { in_undo.end(); delete in; in = nullptr; };
         uint8_t buf[4096];
         for (;;) {
             ULONG got = 0;
             HRESULT hr = E_FAIL;
             { tt::AppCall app; hr = pstmIn->Read(buf, sizeof buf, &got); }
-            if (hr < 0) return hr;
-            if (got > sizeof buf) return E_FAIL;
+            if (hr < 0) { free_in(); return hr; }
+            if (got > sizeof buf) { free_in(); return E_FAIL; }
             if (!got) break;
-            if (got > MAX_STREAM_BYTES - in.size()) return E_OUTOFMEMORY;
-            in.insert(in.end(), buf, buf + got);
+            if (got > MAX_STREAM_BYTES - in->size() || !in->append(buf, got)) { free_in(); return E_OUTOFMEMORY; }
         }
-        if (in.empty()) return S_OK;
-        int slen = (int)in.size(), dlen = 0;
-        HRESULT hr = convert_inet_string(pdwMode, dwSrcEncoding, dwDstEncoding, (const char *)in.data(), &slen, nullptr, &dlen);
-        if (hr != S_OK) return hr;
-        std::vector<uint8_t> out((size_t)dlen);
-        hr = convert_inet_string(pdwMode, dwSrcEncoding, dwDstEncoding, (const char *)in.data(), &slen, (char *)out.data(), &dlen);
-        if (hr != S_OK) return hr;
+        if (!in->size()) { free_in(); return S_OK; }
+        int slen = (int)in->size(), dlen = 0;
+        HRESULT hr = convert_inet_string(pdwMode, dwSrcEncoding, dwDstEncoding, in->data(), &slen, nullptr, &dlen);
+        if (hr != S_OK) { free_in(); return hr; }
+        if (dlen < 0 || (size_t)dlen > 128u * 1024u * 1024u) { free_in(); return E_OUTOFMEMORY; }
+        char *out = dlen ? (char *)malloc((size_t)dlen) : nullptr;
+        if (dlen && !out) { free_in(); return E_OUTOFMEMORY; }
+        hr = convert_inet_string(pdwMode, dwSrcEncoding, dwDstEncoding, in->data(), &slen, out, &dlen);
+        free_in();
+        if (hr != S_OK) { free(out); return hr; }
+        tt::UnwindUndo out_undo(out, free, true);
         ULONG wr = 0;
-        { tt::AppCall app; hr = pstmOut->Write(out.data(), (ULONG)dlen, &wr); }
+        { tt::AppCall app; hr = pstmOut->Write(out, (ULONG)dlen, &wr); }
+        out_undo.end();
+        free(out);
         return hr;
     }
 
@@ -2073,20 +2084,32 @@ public:
         if (!tt_mem_writable(pnScores, sizeof *pnScores) || !tt_mem_writable(lpEncoding, sizeof *lpEncoding))
             return E_POINTER;
         if (*pnScores <= 0) return E_INVALIDARG;
-        std::vector<char> buf;
+        auto *buf = new (std::nothrow) tt::TryBuf();
+        if (!buf) return E_OUTOFMEMORY;
+        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<MultiLanguageObj *>(p)->Release(); });
+        AddRef();
+        tt::UnwindUndo buf_undo(buf, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, true);
         char chunk[4096];
-        while (buf.size() < 65536) {
+        HRESULT hr = S_OK;
+        while (buf->size() < 65536) {
             ULONG got = 0;
-            HRESULT hr = E_FAIL;
-            { tt::AppCall app; hr = pstmIn->Read(chunk, sizeof chunk, &got); }
-            if (hr < 0) return hr;
-            if (got > sizeof chunk) return E_FAIL;
+            HRESULT rhr = E_FAIL;
+            { tt::AppCall app; rhr = pstmIn->Read(chunk, sizeof chunk, &got); }
+            if (rhr < 0) { hr = rhr; break; }
+            if (got > sizeof chunk) { hr = E_FAIL; break; }
             if (!got) break;
-            size_t take = got < (65536 - buf.size()) ? (size_t)got : (65536 - buf.size());
-            buf.insert(buf.end(), chunk, chunk + take);
+            size_t take = got < (65536 - buf->size()) ? (size_t)got : (65536 - buf->size());
+            if (!buf->append(chunk, take)) { hr = E_OUTOFMEMORY; break; }
         }
-        int sz = (int)buf.size();
-        return DetectInputCodepage(dwFlag, dwPrefWinCodePage, buf.data(), &sz, lpEncoding, pnScores);
+        if (hr == S_OK) {
+            int sz = (int)buf->size();
+            hr = DetectInputCodepage(dwFlag, dwPrefWinCodePage, const_cast<char *>(buf->data()), &sz, lpEncoding, pnScores);
+        }
+        buf_undo.end();
+        delete buf;
+        self_undo.end();
+        Release();
+        return hr;
     }
 
     HRESULT WINAPI DetectInputCodepage(DWORD, DWORD dwPrefWinCodePage, char *pSrcStr, int *pcSrcSize,
@@ -2233,40 +2256,45 @@ public:
         if (!tt_probe_com_iface(pStrIn, 6, true)) return E_INVALIDARG;
         if (!tt_mem_writable(pnDetectedCodePages, sizeof *pnDetectedCodePages)) return E_POINTER;
         if (*pnDetectedCodePages == 0) return E_INVALIDARG;
+        auto *raw = new (std::nothrow) tt::TryBuf();
+        if (!raw) return E_OUTOFMEMORY;
+        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<MultiLanguageObj *>(p)->Release(); });
+        AddRef();
+        tt::UnwindUndo raw_undo(raw, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, true);
         /* Only call Read/Seek on pStrIn (Win11/guest streams may not implement Stat/AddRef/Release). */
         uint64_t orig_pos = 0;
         HRESULT seek_hr = E_FAIL;
         { tt::AppCall app; seek_hr = pStrIn->Seek(0, 1 /* STREAM_SEEK_CUR */, &orig_pos); }
 
-        std::vector<uint8_t> raw;
         uint8_t chunk[4096];
-        while (raw.size() < 65536) {
+        HRESULT hr = S_OK;
+        while (raw->size() < 65536) {
             ULONG got = 0;
-            HRESULT hr = E_FAIL;
-            { tt::AppCall app; hr = pStrIn->Read(chunk, sizeof chunk, &got); }
-            if (hr < 0) {
-                if (seek_hr >= 0) { tt::AppCall app; pStrIn->Seek((int64_t)orig_pos, 0, nullptr); }
-                return hr;
-            }
-            if (got > sizeof chunk) {
-                if (seek_hr >= 0) { tt::AppCall app; pStrIn->Seek((int64_t)orig_pos, 0, nullptr); }
-                return E_FAIL;
-            }
+            HRESULT rhr = E_FAIL;
+            { tt::AppCall app; rhr = pStrIn->Read(chunk, sizeof chunk, &got); }
+            if (rhr < 0) { hr = rhr; break; }
+            if (got > sizeof chunk) { hr = E_FAIL; break; }
             if (!got) break;
-            size_t take = got < (65536 - raw.size()) ? (size_t)got : (65536 - raw.size());
-            raw.insert(raw.end(), chunk, chunk + take);
+            size_t take = got < (65536 - raw->size()) ? (size_t)got : (65536 - raw->size());
+            if (!raw->append(chunk, take)) { hr = E_OUTOFMEMORY; break; }
         }
         if (seek_hr >= 0) {
             tt::AppCall app;
             pStrIn->Seek((int64_t)orig_pos, 0 /* STREAM_SEEK_SET */, nullptr);
         }
-
-        size_t nw = raw.size() / 2;
-        std::vector<WCHAR> wide(nw);
-        if (nw) memcpy(wide.data(), raw.data(), nw * 2);
-        return DetectOutboundCodePage(dwFlags, wide.data(), (UINT)nw,
-                                      puiPreferredCodePages, nPreferredCodePages,
-                                      puiDetectedCodePages, pnDetectedCodePages, lpSpecialChar);
+        if (hr == S_OK) {
+            size_t nw = raw->size() / 2;
+            std::vector<WCHAR> wide(nw);
+            if (nw) memcpy(wide.data(), raw->data(), nw * 2);
+            hr = DetectOutboundCodePage(dwFlags, wide.data(), (UINT)nw,
+                                        puiPreferredCodePages, nPreferredCodePages,
+                                        puiDetectedCodePages, pnDetectedCodePages, lpSpecialChar);
+        }
+        raw_undo.end();
+        delete raw;
+        self_undo.end();
+        Release();
+        return hr;
     }
 };
 

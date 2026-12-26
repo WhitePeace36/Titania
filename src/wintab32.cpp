@@ -14,8 +14,10 @@
  *     WTMgrPacketHookExA/W, WTMgrPacketUnhook, WTMgrPacketHookNext
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
+#include "util/unwind_undo.h"
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -899,16 +901,30 @@ static WINAPI BOOL tt_WTMgrClose(HMGR hMgr)
 
 static WINAPI BOOL tt_WTMgrContextEnum(HMGR hMgr, WTENUMPROC lpEnumFunc, LPARAM lParam)
 {
-    if (!lpEnumFunc) return FALSE;
-    pthread_mutex_lock(&g_wt_mu);
-    if (!g_managers.count((uintptr_t)hMgr)) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
-    std::vector<HCTX> snap;
-    for (const auto *c : g_contexts) snap.push_back(c->handle);
-    pthread_mutex_unlock(&g_wt_mu);
-    for (HCTX h : snap) {
-        if (!lpEnumFunc(h, lParam)) return FALSE;
+    if (!lpEnumFunc || !tt_code_callable((const void *)lpEnumFunc)) return FALSE;
+    HCTX *snap = nullptr;
+    size_t count = 0;
+    {
+        tt::ScopedLock lk(g_wt_mu);
+        if (!g_managers.count((uintptr_t)hMgr)) return FALSE;
+        count = g_contexts.size();
+        if (count > 0) {
+            snap = (HCTX *)malloc(count * sizeof(HCTX));
+            if (!snap) return FALSE;
+            for (size_t i = 0; i < count; i++) snap[i] = g_contexts[i]->handle;
+        }
     }
-    return TRUE;
+    if (!count) return TRUE;
+    tt::UnwindUndo snap_undo(snap, free, true);
+    BOOL ok = TRUE;
+    for (size_t i = 0; i < count; i++) {
+        BOOL cont;
+        { tt::AppCall app; cont = lpEnumFunc(snap[i], lParam); }
+        if (!cont) { ok = FALSE; break; }
+    }
+    snap_undo.end();
+    free(snap);
+    return ok;
 }
 
 static WINAPI HWND tt_WTMgrContextOwner(HMGR hMgr, HCTX hCtx)

@@ -10,6 +10,8 @@
 #include "util/file_save.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include "com.h"
 #include <math.h>
 #include <ctype.h>
@@ -476,9 +478,13 @@ struct ObjState {
     }
     void fire_destroy_cbs(void *iface)
     {
-        std::vector<DestroyCb> cbs;
-        { tt::ScopedLock l(mu); cbs.swap(destroy_cbs); }
-        for (auto &c : cbs) if (tt_code_callable((const void *)c.cb)) { tt::AppCall app; c.cb(iface, c.ctx); }
+        auto *cbs = new (std::nothrow) std::vector<DestroyCb>();
+        if (!cbs) return;
+        { tt::ScopedLock l(mu); cbs->swap(destroy_cbs); }
+        tt::UnwindUndo cbs_undo(cbs, [](void *p) { delete static_cast<std::vector<DestroyCb> *>(p); }, true);
+        for (auto &c : *cbs) if (tt_code_callable((const void *)c.cb)) { tt::AppCall app; c.cb(iface, c.ctx); }
+        cbs_undo.end();
+        delete cbs;
     }
     HRESULT set_name(const char *s)
     {
@@ -1914,27 +1920,37 @@ static HRESULT xfile_read_source(void *source, D3DRMLOADOPTIONS flags, XBuf &out
     if (mode == D3DRMLOAD_FROMSTREAM_) {
         auto *stm = static_cast<D3DRMSeqStream_ *>(source);
         if (!tt_probe_com_iface(stm, 4, true)) return E_INVALIDARG;
-        std::string buf;
+        auto *buf = new (std::nothrow) tt::TryBuf();
+        if (!buf) return E_OUTOFMEMORY;
+        tt::UnwindUndo buf_undo(buf, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, true);
         char chunk[4096];
+        HRESULT hr = D3DRM_OK_;
         for (;;) {
             ULONG got = 0;
-            HRESULT hr;
-            { tt::AppCall app; hr = stm->Read(chunk, sizeof(chunk), &got); }
+            HRESULT rhr = E_FAIL;
+            { tt::AppCall app; rhr = stm->Read(chunk, sizeof(chunk), &got); }
             if (got > sizeof(chunk)) got = sizeof(chunk);
             if (got > 0) {
-                if (buf.size() + got > 64u * 1024u * 1024u) return E_OUTOFMEMORY;
-                buf.append(chunk, got);
+                if (got > 64u * 1024u * 1024u - buf->size() || !buf->append(chunk, got)) { hr = E_OUTOFMEMORY; break; }
             }
-            if (FAILED(hr)) return hr;
+            if (FAILED(rhr)) { hr = rhr; break; }
             if (got == 0) break;
         }
-        if (buf.size() < 16u) return D3DRMERR_BADFILE_;
-        out.data = (char *)malloc(buf.size() + 1u);
-        if (!out.data) return E_OUTOFMEMORY;
-        memcpy(out.data, buf.data(), buf.size());
-        out.data[buf.size()] = 0;
-        out.len = buf.size();
-        return D3DRM_OK_;
+        if (SUCCEEDED(hr)) {
+            if (buf->size() < 16u) hr = D3DRMERR_BADFILE_;
+            else {
+                out.data = (char *)malloc(buf->size() + 1u);
+                if (!out.data) hr = E_OUTOFMEMORY;
+                else {
+                    memcpy(out.data, buf->data(), buf->size());
+                    out.data[buf->size()] = 0;
+                    out.len = buf->size();
+                }
+            }
+        }
+        buf_undo.end();
+        delete buf;
+        return hr;
     }
     return D3DRMERR_BADVALUE_;
 }
@@ -2721,13 +2737,19 @@ public:
                         if (mn.size() >= 8) mat->SetSpecular((D3DVALUE)mn[5], (D3DVALUE)mn[6], (D3DVALUE)mn[7]);
                         if (mn.size() >= 11) mat->SetEmissive((D3DVALUE)mn[8], (D3DVALUE)mn[9], (D3DVALUE)mn[10]);
                         lm.mat = mat;
-                        if (tt_code_callable((const void *)tex_cb)) {
+                        if (tex_cb && tt_code_callable((const void *)tex_cb)) {
                             for (const auto &tc : mc.children) {
                                 if (!tc.is_ref && strcasecmp(tc.type.c_str(), "TextureFilename") == 0 && !tc.strs.empty()) {
-                                    std::string tname = tc.strs[0];
+                                    char *tname = strdup(tc.strs[0].c_str());
+                                    if (!tname) break;
+                                    tt::UnwindUndo mat_undo(mat, [](void *p) { static_cast<D3DRMMaterial *>(p)->Release(); });
+                                    tt::UnwindUndo tn_undo(tname, free, true);
                                     tt::IUnknown *tex = nullptr;
                                     HRESULT thr;
-                                    { tt::AppCall app; thr = tex_cb(tname.data(), tex_ctx, &tex); }
+                                    { tt::AppCall app; thr = tex_cb(tname, tex_ctx, &tex); }
+                                    tn_undo.end();
+                                    free(tname);
+                                    mat_undo.end();
                                     if (SUCCEEDED(thr) && tex) {
                                         lm.tex = new (std::nothrow) RefBox(tex);
                                         if (!lm.tex) tex->Release();
@@ -2875,29 +2897,42 @@ public:
 
     HRESULT load_impl(void *source, void *obj_id, D3DRMLOADOPTIONS flags, void *tex_cb, void *tex_ctx)
     {
-        XBuf buf;
-        HRESULT hr = xfile_read_source(source, flags, buf);
-        if (FAILED(hr)) return hr;
-        std::vector<XNode> roots;
-        hr = xfile_parse(buf.data, buf.len, roots);
-        if (FAILED(hr)) return hr;
+        if (tex_cb && !tt_code_callable(tex_cb)) return D3DRMERR_BADVALUE_;
+        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<D3DRMMeshBuilder *>(p)->release(); });
+        addref();
+        auto *roots = new (std::nothrow) std::vector<XNode>();
+        if (!roots) { self_undo.end(); release(); return E_OUTOFMEMORY; }
+        HRESULT hr;
+        {
+            XBuf buf;
+            hr = xfile_read_source(source, flags, buf);
+            if (SUCCEEDED(hr)) hr = xfile_parse(buf.data, buf.len, *roots);
+        }
+        if (FAILED(hr)) { delete roots; self_undo.end(); release(); return hr; }
         const char *by_name = nullptr;
         std::string name_buf;
         bool by_pos = false;
         DWORD pos_rem = 0;
         if ((flags & D3DRMLOAD_BYNAME_) && obj_id) {
             size_t n = 0;
-            if (!tt_safe_strnlen((const char *)obj_id, 1, 4096, &n) || n >= 4096) return E_INVALIDARG;
+            if (!tt_safe_strnlen((const char *)obj_id, 1, 4096, &n) || n >= 4096) { delete roots; self_undo.end(); release(); return E_INVALIDARG; }
             name_buf.assign((const char *)obj_id, n);
             by_name = name_buf.c_str();
         } else if ((flags & D3DRMLOAD_BYPOSITION_) && obj_id) {
-            if (!tt_mem_readable(obj_id, sizeof(DWORD))) return E_INVALIDARG;
+            if (!tt_mem_readable(obj_id, sizeof(DWORD))) { delete roots; self_undo.end(); release(); return E_INVALIDARG; }
             pos_rem = *(const DWORD *)obj_id;
             by_pos = true;
         }
-        const XNode *hit = xfile_find_node(roots, "Mesh", by_name, by_pos, pos_rem);
-        if (!hit) return D3DRMERR_NOTFOUND_;
-        return load_xnode(*hit, (D3DRMLOADTEXTURECALLBACK_)tex_cb, tex_ctx);
+        const XNode *hit = xfile_find_node(*roots, "Mesh", by_name, by_pos, pos_rem);
+        name_buf.clear(); name_buf.shrink_to_fit();
+        if (!hit) { delete roots; self_undo.end(); release(); return D3DRMERR_NOTFOUND_; }
+        tt::UnwindUndo roots_undo(roots, [](void *p) { delete static_cast<std::vector<XNode> *>(p); }, true);
+        hr = load_xnode(*hit, (D3DRMLOADTEXTURECALLBACK_)tex_cb, tex_ctx);
+        roots_undo.end();
+        delete roots;
+        self_undo.end();
+        release();
+        return hr;
     }
 
     HRESULT create_mesh_impl(ID3DRMMesh **out)
@@ -3977,24 +4012,42 @@ public:
     }
     HRESULT move_impl(D3DVALUE delta)
     {
+        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<D3DRMFrame *>(p)->release(); });
         addref();
-        std::vector<MoveCb> cbs;
-        std::vector<D3DRMFrame *> kids;
+        auto *cbs = new (std::nothrow) std::vector<MoveCb>();
+        auto *kids = new (std::nothrow) std::vector<D3DRMFrame *>();
+        if (!cbs || !kids) { delete cbs; delete kids; self_undo.end(); release(); return E_OUTOFMEMORY; }
         {
             tt::ScopedLock l(st_.mu);
             xform_[3][0] += vel_.x * delta;
             xform_[3][1] += vel_.y * delta;
             xform_[3][2] += vel_.z * delta;
-            cbs = move_cbs_;
+            *cbs = move_cbs_;
         }
-        for (auto &c : cbs) if (tt_code_callable((const void *)c.cb)) { tt::AppCall app; c.cb(c.v3 ? (void *)&i3 : (void *)&i2, c.ctx, delta); }
+        tt::UnwindUndo cbs_undo(cbs, [](void *p) { delete static_cast<std::vector<MoveCb> *>(p); }, true);
+        tt::UnwindUndo kids_undo(kids, [](void *p) {
+            auto *v = static_cast<std::vector<D3DRMFrame *> *>(p);
+            for (auto *f : *v) if (f) f->release();
+            delete v;
+        });
+        for (auto &c : *cbs) if (tt_code_callable((const void *)c.cb)) { tt::AppCall app; c.cb(c.v3 ? (void *)&i3 : (void *)&i2, c.ctx, delta); }
+        cbs_undo.end();
+        delete cbs;
         {
             tt::ScopedLock l(g_d3drm_lock);
             for (auto *k : children_) {
-                if (k->st_.try_addref()) kids.push_back(k);
+                if (k->st_.try_addref()) kids->push_back(k);
             }
         }
-        for (auto *k : kids) { k->move_impl(delta); k->release(); }
+        for (size_t i = 0; i < kids->size(); i++) {
+            D3DRMFrame *k = (*kids)[i];
+            k->move_impl(delta);
+            (*kids)[i] = nullptr;
+            k->release();
+        }
+        kids_undo.end();
+        delete kids;
+        self_undo.end();
         release();
         return D3DRM_OK_;
     }
@@ -4041,39 +4094,58 @@ public:
     }
     HRESULT load_impl(void *source, void *obj_id, D3DRMLOADOPTIONS flags, void *tex_cb, void *tex_ctx)
     {
-        XBuf buf;
-        HRESULT hr = xfile_read_source(source, flags, buf);
-        if (FAILED(hr)) return hr;
-        std::vector<XNode> roots;
-        hr = xfile_parse(buf.data, buf.len, roots);
-        if (FAILED(hr)) return hr;
+        if (tex_cb && !tt_code_callable(tex_cb)) return D3DRMERR_BADVALUE_;
+        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<D3DRMFrame *>(p)->release(); });
+        addref();
+        auto *roots = new (std::nothrow) std::vector<XNode>();
+        if (!roots) { self_undo.end(); release(); return E_OUTOFMEMORY; }
+        HRESULT hr;
+        {
+            XBuf buf;
+            hr = xfile_read_source(source, flags, buf);
+            if (SUCCEEDED(hr)) hr = xfile_parse(buf.data, buf.len, *roots);
+        }
+        if (FAILED(hr)) { delete roots; self_undo.end(); release(); return hr; }
         const char *by_name = nullptr;
         std::string name_buf;
         bool by_pos = false;
         DWORD orig_pos = 0, pos_rem = 0;
         if ((flags & D3DRMLOAD_BYNAME_) && obj_id) {
             size_t n = 0;
-            if (!tt_safe_strnlen((const char *)obj_id, 1, 4096, &n) || n >= 4096) return E_INVALIDARG;
+            if (!tt_safe_strnlen((const char *)obj_id, 1, 4096, &n) || n >= 4096) { delete roots; self_undo.end(); release(); return E_INVALIDARG; }
             name_buf.assign((const char *)obj_id, n);
             by_name = name_buf.c_str();
         } else if ((flags & D3DRMLOAD_BYPOSITION_) && obj_id) {
-            if (!tt_mem_readable(obj_id, sizeof(DWORD))) return E_INVALIDARG;
+            if (!tt_mem_readable(obj_id, sizeof(DWORD))) { delete roots; self_undo.end(); release(); return E_INVALIDARG; }
             orig_pos = *(const DWORD *)obj_id;
             pos_rem = orig_pos;
             by_pos = true;
         }
-        if (const XNode *fr = xfile_find_node(roots, "Frame", by_name, by_pos, pos_rem))
-            return load_xnode(*fr, (D3DRMLOADTEXTURECALLBACK_)tex_cb, tex_ctx, nullptr);
+        const XNode *fr = xfile_find_node(*roots, "Frame", by_name, by_pos, pos_rem);
         DWORD pos2 = orig_pos;
-        if (const XNode *ms = xfile_find_node(roots, "Mesh", by_name, by_pos, pos2)) {
+        const XNode *ms = fr ? nullptr : xfile_find_node(*roots, "Mesh", by_name, by_pos, pos2);
+        name_buf.clear(); name_buf.shrink_to_fit();
+        tt::UnwindUndo roots_undo(roots, [](void *p) { delete static_cast<std::vector<XNode> *>(p); }, true);
+        if (fr) {
+            hr = load_xnode(*fr, (D3DRMLOADTEXTURECALLBACK_)tex_cb, tex_ctx, nullptr);
+        } else if (ms) {
             auto *mb = new (std::nothrow) D3DRMMeshBuilder();
-            if (!mb) return E_OUTOFMEMORY;
-            hr = mb->load_xnode(*ms, (D3DRMLOADTEXTURECALLBACK_)tex_cb, tex_ctx);
-            if (SUCCEEDED(hr)) add_visual(&mb->i2);
-            mb->release();
-            return hr;
+            if (!mb) hr = E_OUTOFMEMORY;
+            else {
+                tt::UnwindUndo mb_undo(mb, [](void *p) { static_cast<D3DRMMeshBuilder *>(p)->release(); });
+                hr = mb->load_xnode(*ms, (D3DRMLOADTEXTURECALLBACK_)tex_cb, tex_ctx);
+                if (SUCCEEDED(hr)) add_visual(&mb->i2);
+                mb_undo.end();
+                mb->release();
+            }
+        } else {
+            hr = D3DRMERR_NOTFOUND_;
         }
-        return D3DRMERR_NOTFOUND_;
+        roots_undo.end();
+        delete roots;
+        self_undo.end();
+        release();
+        return hr;
     }
 
     struct I2 final : ID3DRMFrame2 {
@@ -4856,6 +4928,7 @@ class D3DRM_D3DDevice1 final {
             { sizeof(DDPixelFormat_), 0x40u,        0, 24, 0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0 },
         };
         grab_ref();
+        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<D3DRM_D3DDevice1 *>(p)->release(); });
         for (const auto &pf : fmts) {
             HRESULT r = 0;
             if (pf_only) {
@@ -4872,6 +4945,7 @@ class D3DRM_D3DDevice1 final {
             }
             if (r == 0 /* D3DENUMRET_CANCEL */) break;
         }
+        self_undo.end();
         release();
         return S_OK;
     }
@@ -7320,6 +7394,8 @@ public:
                       void *load_cb_raw, void *load_arg, void *tex_cb_raw, void *tex_arg, tt::IUnknown *parent_frame)
     {
         (void)obj_id;
+        if (load_cb_raw && !tt_code_callable(load_cb_raw)) return D3DRMERR_BADVALUE_;
+        if (tex_cb_raw && !tt_code_callable(tex_cb_raw)) return D3DRMERR_BADVALUE_;
         if (num_iids > 256u) return E_INVALIDARG;
         if (num_iids && !tt_probe_read_array(iids, num_iids, sizeof(GUID *))) return E_INVALIDARG;
         const GUID *want_mb = nullptr, *want_fr = nullptr;
@@ -7331,53 +7407,66 @@ public:
             if (!want_fr && (tt_guid_eq(g, IID_IDirect3DRMFrame_) || tt_guid_eq(g, IID_IDirect3DRMFrame2_) || tt_guid_eq(g, IID_IDirect3DRMFrame3_)))
                 want_fr = iids[i];
         }
-        XBuf buf;
-        HRESULT hr = xfile_read_source(source, flags, buf);
-        if (FAILED(hr)) return hr;
-        std::vector<XNode> roots;
-        hr = xfile_parse(buf.data, buf.len, roots);
-        if (FAILED(hr)) return hr;
+        auto *roots = new (std::nothrow) std::vector<XNode>();
+        auto *named = new (std::nothrow) std::vector<std::pair<std::string, tt::IUnknown *>>();
+        if (!roots || !named) { delete roots; delete named; return E_OUTOFMEMORY; }
+        HRESULT hr;
+        {
+            XBuf buf;
+            hr = xfile_read_source(source, flags, buf);
+            if (SUCCEEDED(hr)) hr = xfile_parse(buf.data, buf.len, *roots);
+        }
+        if (FAILED(hr)) { delete roots; delete named; return hr; }
         auto load_cb = (D3DRMLOADCALLBACK_)load_cb_raw;
         auto tex_cb = (D3DRMLOADTEXTURECALLBACK_)tex_cb_raw;
-        std::vector<std::pair<std::string, tt::IUnknown *>> named;
-        auto cleanup_named = [&]() {
-            for (auto &kv : named) if (kv.second) kv.second->Release();
-            named.clear();
-        };
-        for (const auto &node : roots) {
+        tt::UnwindUndo roots_undo(roots, [](void *p) { delete static_cast<std::vector<XNode> *>(p); }, true);
+        tt::UnwindUndo named_undo(named, [](void *p) {
+            auto *v = static_cast<std::vector<std::pair<std::string, tt::IUnknown *>> *>(p);
+            for (auto &kv : *v) if (kv.second) kv.second->Release();
+            delete v;
+        });
+        for (const auto &node : *roots) {
             if (node.is_ref) continue;
             if (strcasecmp(node.type.c_str(), "Mesh") == 0) {
                 auto *mb = new (std::nothrow) D3DRMMeshBuilder();
-                if (!mb) { cleanup_named(); return E_OUTOFMEMORY; }
+                if (!mb) { hr = E_OUTOFMEMORY; break; }
+                tt::UnwindUndo mb_undo(mb, [](void *p) { static_cast<D3DRMMeshBuilder *>(p)->release(); });
                 hr = mb->load_xnode(node, tex_cb, tex_arg);
-                if (FAILED(hr)) { mb->release(); cleanup_named(); return hr; }
+                if (FAILED(hr)) { mb_undo.end(); mb->release(); break; }
                 if (!node.name.empty()) {
                     mb->addref();
-                    named.push_back({ node.name, &mb->i2 });
+                    named->push_back({ node.name, &mb->i2 });
                 }
-                if (want_mb && tt_code_callable((const void *)load_cb)) {
+                if (want_mb && load_cb) {
                     tt::IUnknown *obj = tt_guid_eq(*want_mb, IID_IDirect3DRMMeshBuilder3_) ? (tt::IUnknown *)&mb->i3 : (tt::IUnknown *)&mb->i2;
                     { tt::AppCall app; load_cb(obj, want_mb, load_arg); }
                 }
+                mb_undo.end();
                 mb->release();
             } else if (strcasecmp(node.type.c_str(), "Frame") == 0) {
                 auto *fr = new (std::nothrow) D3DRMFrame();
-                if (!fr) { cleanup_named(); return E_OUTOFMEMORY; }
-                hr = fr->load_xnode(node, tex_cb, tex_arg, &named);
-                if (FAILED(hr)) { fr->release(); cleanup_named(); return hr; }
+                if (!fr) { hr = E_OUTOFMEMORY; break; }
+                tt::UnwindUndo fr_undo(fr, [](void *p) { static_cast<D3DRMFrame *>(p)->release(); });
+                hr = fr->load_xnode(node, tex_cb, tex_arg, named);
+                if (FAILED(hr)) { fr_undo.end(); fr->release(); break; }
                 if (parent_frame) {
                     D3DRMFrame *pf = D3DRMFrame::from_unknown(parent_frame);
                     if (pf) { pf->add_child(&fr->i2); pf->release(); }
                 }
-                if (want_fr && tt_code_callable((const void *)load_cb)) {
+                if (want_fr && load_cb) {
                     tt::IUnknown *obj = tt_guid_eq(*want_fr, IID_IDirect3DRMFrame3_) ? (tt::IUnknown *)&fr->i3 : (tt::IUnknown *)&fr->i2;
                     { tt::AppCall app; load_cb(obj, want_fr, load_arg); }
                 }
+                fr_undo.end();
                 fr->release();
             }
         }
-        cleanup_named();
-        return D3DRM_OK_;
+        named_undo.end();
+        for (auto &kv : *named) if (kv.second) kv.second->Release();
+        delete named;
+        roots_undo.end();
+        delete roots;
+        return hr;
     }
 
     struct I1 final : ID3DRM1 {

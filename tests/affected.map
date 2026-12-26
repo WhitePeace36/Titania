@@ -14575,3 +14575,20 @@ src/crypt_chain.cpp                  ^test_h14_p6b_cry1_1440\b
 src/crypt_message.cpp                ^test_h14_p6b_cry1_1440\b
 src/cryptdlg.cpp                     ^test_h14_p6b_cry1_1440\b
 tests/test_h14_p6b_cry1_1440.c       ^test_h14_p6b_cry1_1440\b
+
+# test_h14_p6b_med_1440: Hunt-14 P6B Media/Text/Color (H14P6B-3/5/13/14/15/16/17/18/31/35/36/37/39/40)
+src/avifil32.cpp                     ^test_h14_p6b_med_1440\b
+src/dmusic.cpp                       ^test_h14_p6b_med_1440\b
+src/d3drm.cpp                        ^test_h14_p6b_med_1440\b
+src/dplay.cpp                        ^test_h14_p6b_med_1440\b
+src/msacm_choose.cpp                 ^test_h14_p6b_med_1440\b
+src/msdmo.cpp                        ^test_h14_p6b_med_1440\b
+src/wintab32.cpp                     ^test_h14_p6b_med_1440\b
+src/mmio.cpp                         ^test_h14_p6b_med_1440\b
+src/avicap32.cpp                     ^test_h14_p6b_med_1440\b
+src/midi_synth.cpp                   ^test_h14_p6b_med_1440\b
+src/t2embed.cpp                      ^test_h14_p6b_med_1440\b
+src/mscms.cpp                        ^test_h14_p6b_med_1440\b
+src/mlang.cpp                        ^test_h14_p6b_med_1440\b
+src/icu.cpp                          ^test_h14_p6b_med_1440\b
+tests/test_h14_p6b_med_1440.c        ^test_h14_p6b_med_1440\b

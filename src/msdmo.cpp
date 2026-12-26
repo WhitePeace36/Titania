@@ -295,6 +295,9 @@ public:
     {
         if (!pCLSID) return E_POINTER;
         if (!pcItemsFetched && cItemsToFetch > 1) return E_INVALIDARG;
+        if (pcItemsFetched && !tt_mem_writable(pcItemsFetched, sizeof(*pcItemsFetched))) return E_POINTER;
+        if (cItemsToFetch > 0 && !tt_probe_write_array(pCLSID, cItemsToFetch, sizeof(GUID))) return E_POINTER;
+        if (Names && cItemsToFetch > 0 && !tt_probe_write_array(Names, cItemsToFetch, sizeof(WCHAR *))) return E_POINTER;
         if (pcItemsFetched) *pcItemsFetched = 0;
         if (cItemsToFetch == 0) return S_OK;
 
@@ -357,8 +360,7 @@ public:
 
     HRESULT WINAPI Clone(IEnumDMO_ **ppEnum) override
     {
-        if (!ppEnum) return E_POINTER;
-        *ppEnum = nullptr;
+        if (!tt_probe_out_ptr((void **)ppEnum)) return E_POINTER;
         return E_NOTIMPL;
     }
 };
@@ -369,13 +371,7 @@ public:
 
 static bool mo_valid_unk(tt::IUnknown *u)
 {
-    if (!u || !tt_mem_readable(u, sizeof(void *))) return false;
-    void *vt = nullptr;
-    memcpy(&vt, u, sizeof(vt));
-    if (!vt || !tt_mem_readable(vt, 3 * sizeof(void *))) return false;
-    void *slots[3] = {};
-    memcpy(slots, vt, sizeof(slots));
-    return slots[0] && slots[1] && slots[2];
+    return tt_probe_com_iface(u, 3, true);
 }
 
 static WINAPI HRESULT tt_MoInitMediaType(DMO_MEDIA_TYPE_ *pmt, DWORD cbFormat)
@@ -420,7 +416,7 @@ static WINAPI HRESULT tt_MoFreeMediaType(DMO_MEDIA_TYPE_ *pmt)
     if (pmt->pUnk) {
         tt::IUnknown *u = pmt->pUnk;
         pmt->pUnk = nullptr;
-        if (mo_valid_unk(u)) u->Release();
+        if (mo_valid_unk(u)) { tt::AppCall app; u->Release(); }
     }
     return S_OK;
 }
@@ -459,7 +455,7 @@ static WINAPI HRESULT tt_MoCopyMediaType(DMO_MEDIA_TYPE_ *pmtDest, const DMO_MED
     pmtDest->pbFormat = fmt;
     pmtDest->cbFormat = fmt_size;
     pmtDest->pUnk = unk;
-    if (mo_valid_unk(unk)) unk->AddRef();
+    if (mo_valid_unk(unk)) { tt::AppCall app; unk->AddRef(); }
     return S_OK;
 }
 
@@ -492,13 +488,18 @@ static WINAPI HRESULT tt_DMORegister(
     DWORD cOutTypes,
     const DMO_PARTIAL_MEDIATYPE_ *pOutTypes)
 {
-    if (!szName || !clsidDMO || !guidCategory) return E_POINTER;
-    if (*guidCategory == GUID_NULL_ || *clsidDMO == GUID_NULL_) return E_INVALIDARG;
+    GUID clsid{}, cat{};
+    if (!szName || !tt_probe_read_guid(clsidDMO, &clsid) || !tt_probe_read_guid(guidCategory, &cat)) return E_POINTER;
+    if (cat == GUID_NULL_ || clsid == GUID_NULL_) return E_INVALIDARG;
     if ((cInTypes > 0 && !pInTypes) || (cOutTypes > 0 && !pOutTypes)) return E_INVALIDARG;
     if (cInTypes > MAX_DMO_TYPES || cOutTypes > MAX_DMO_TYPES) return E_INVALIDARG;
+    if (cInTypes > 0 && !tt_probe_read_array(pInTypes, cInTypes, sizeof(DMO_PARTIAL_MEDIATYPE_))) return E_POINTER;
+    if (cOutTypes > 0 && !tt_probe_read_array(pOutTypes, cOutTypes, sizeof(DMO_PARTIAL_MEDIATYPE_))) return E_POINTER;
 
-    size_t name_len = tt_wcslen(szName);
+    size_t name_len = 0;
+    if (!tt_safe_strnlen(szName, sizeof(WCHAR), MAX_NAME_CHARS, &name_len)) return E_POINTER;
     if (name_len >= MAX_NAME_CHARS) return E_INVALIDARG;
+    std::u16string name_snap(reinterpret_cast<const char16_t *>(szName), name_len);
     DWORD name_bytes = (DWORD)((name_len + 1) * sizeof(WCHAR));
 
     if (!ensure_reg_api()) return E_FAIL;
@@ -509,13 +510,13 @@ static WINAPI HRESULT tt_DMORegister(
     if (err != ERROR_SUCCESS_) return hresult_from_win32(err);
 
     WCHAR dmo_str[37];
-    format_dmo_guid(*clsidDMO, dmo_str);
+    format_dmo_guid(clsid, dmo_str);
 
     RegKey dmo_key;
     err = g_reg.RegCreateKeyExW(root.h, dmo_str, 0, nullptr, 0, KEY_READ_ | KEY_WRITE_ | KEY_DELETE_, nullptr, dmo_key.put(), nullptr);
     if (err != ERROR_SUCCESS_) return hresult_from_win32(err);
 
-    err = g_reg.RegSetValueExW(dmo_key.h, nullptr, 0, REG_SZ_, (const BYTE *)szName, name_bytes);
+    err = g_reg.RegSetValueExW(dmo_key.h, nullptr, 0, REG_SZ_, (const BYTE *)name_snap.c_str(), name_bytes);
     if (err != ERROR_SUCCESS_) return hresult_from_win32(err);
 
     const BYTE empty_blob = 0;
@@ -542,7 +543,7 @@ static WINAPI HRESULT tt_DMORegister(
     if (err != ERROR_SUCCESS_) return hresult_from_win32(err);
 
     WCHAR cat_str[37];
-    format_dmo_guid(*guidCategory, cat_str);
+    format_dmo_guid(cat, cat_str);
 
     RegKey cat_key;
     err = g_reg.RegCreateKeyExW(cats.h, cat_str, 0, nullptr, 0, KEY_WRITE_, nullptr, cat_key.put(), nullptr);
@@ -557,7 +558,8 @@ static WINAPI HRESULT tt_DMORegister(
 
 static WINAPI HRESULT tt_DMOUnregister(const GUID *clsidDMO, const GUID *guidCategory)
 {
-    if (!clsidDMO || !guidCategory) return E_POINTER;
+    GUID clsid{}, cat{};
+    if (!tt_probe_read_guid(clsidDMO, &clsid) || !tt_probe_read_guid(guidCategory, &cat)) return E_POINTER;
     if (!ensure_reg_api()) return E_FAIL;
 
     RegKey root;
@@ -566,7 +568,7 @@ static WINAPI HRESULT tt_DMOUnregister(const GUID *clsidDMO, const GUID *guidCat
         return S_FALSE;
 
     WCHAR dmo_str[37];
-    format_dmo_guid(*clsidDMO, dmo_str);
+    format_dmo_guid(clsid, dmo_str);
 
     bool removed_any = false;
     RegKey cats;
@@ -576,7 +578,7 @@ static WINAPI HRESULT tt_DMOUnregister(const GUID *clsidDMO, const GUID *guidCat
     bool have_cats = cats_err == ERROR_SUCCESS_;
 
     if (have_cats) {
-        if (*guidCategory == GUID_NULL_) {
+        if (cat == GUID_NULL_) {
             std::vector<std::u16string> names;
             LONG err = tt_reg_list_keys(cats.h, names);
             if (err && !tt_reg_gone(err)) return hresult_from_win32(err);
@@ -589,7 +591,7 @@ static WINAPI HRESULT tt_DMOUnregister(const GUID *clsidDMO, const GUID *guidCat
             }
         } else {
             WCHAR cat_str[37];
-            format_dmo_guid(*guidCategory, cat_str);
+            format_dmo_guid(cat, cat_str);
             RegKey cat_key;
             if (g_reg.RegOpenKeyExW(cats.h, cat_str, 0, KEY_READ_ | KEY_WRITE_ | KEY_DELETE_, cat_key.put()) == ERROR_SUCCESS_) {
                 if (tt_reg_delete_tree(cat_key.h, (const char16_t *)dmo_str) == ERROR_SUCCESS_)
@@ -709,7 +711,8 @@ static const BuiltinDmoInfo *find_builtin_dmo(const GUID &clsid)
 
 static WINAPI HRESULT tt_DMOGetName(const GUID *clsidDMO, WCHAR *szName)
 {
-    if (!clsidDMO) return E_POINTER;
+    GUID clsid{};
+    if (!tt_probe_read_guid(clsidDMO, &clsid)) return E_POINTER;
     if (!ensure_reg_api()) return E_FAIL;
 
     RegKey root;
@@ -718,15 +721,16 @@ static WINAPI HRESULT tt_DMOGetName(const GUID *clsidDMO, WCHAR *szName)
                                         0, KEY_READ_, root.put()) == ERROR_SUCCESS_;
     if (have_key) {
         WCHAR dmo_str[37];
-        format_dmo_guid(*clsidDMO, dmo_str);
+        format_dmo_guid(clsid, dmo_str);
         have_key = g_reg.RegOpenKeyExW(root.h, dmo_str, 0, KEY_READ_, dmo_key.put()) == ERROR_SUCCESS_;
     }
     if (!have_key) {
-        const BuiltinDmoInfo *bi = find_builtin_dmo(*clsidDMO);
+        const BuiltinDmoInfo *bi = find_builtin_dmo(clsid);
         if (!bi) return E_FAIL;
         if (!szName) return E_POINTER;
         size_t len = 0;
         while (bi->name[len] && len < DMO_GETNAME_CAP - 1) len++;
+        if (!tt_probe_write_array(szName, len + 1, sizeof(WCHAR))) return E_POINTER;
         if (len) memcpy(szName, bi->name, len * sizeof(WCHAR));
         szName[len] = 0;
         return S_OK;
@@ -736,11 +740,13 @@ static WINAPI HRESULT tt_DMOGetName(const GUID *clsidDMO, WCHAR *szName)
 
     std::u16string name;
     if (!read_reg_default_string(dmo_key.h, name)) {
+        if (!tt_mem_writable(szName, sizeof(WCHAR))) return E_POINTER;
         szName[0] = 0;
         return S_FALSE;
     }
 
     size_t copy = std::min<size_t>(name.size(), DMO_GETNAME_CAP - 1);
+    if (!tt_probe_write_array(szName, copy + 1, sizeof(WCHAR))) return E_POINTER;
     if (copy > 0) memcpy(szName, name.data(), copy * sizeof(WCHAR));
     szName[copy] = 0;
     return S_OK;
@@ -755,9 +761,16 @@ static WINAPI HRESULT tt_DMOGetTypes(
     ULONG *pulOutputTypesSupplied,
     DMO_PARTIAL_MEDIATYPE_ *pOutTypes)
 {
-    if (!clsidDMO) return E_POINTER;
-    if (ulInputTypesRequested > 0 && (!pInTypes || !pulInputTypesSupplied)) return E_POINTER;
-    if (ulOutputTypesRequested > 0 && (!pOutTypes || !pulOutputTypesSupplied)) return E_POINTER;
+    GUID clsid{};
+    if (!tt_probe_read_guid(clsidDMO, &clsid)) return E_POINTER;
+    if (pulInputTypesSupplied && !tt_mem_writable(pulInputTypesSupplied, sizeof(*pulInputTypesSupplied))) return E_POINTER;
+    if (pulOutputTypesSupplied && !tt_mem_writable(pulOutputTypesSupplied, sizeof(*pulOutputTypesSupplied))) return E_POINTER;
+    if (ulInputTypesRequested > 0 && (!pInTypes || !pulInputTypesSupplied ||
+                                      !tt_probe_write_array(pInTypes, ulInputTypesRequested, sizeof(DMO_PARTIAL_MEDIATYPE_))))
+        return E_POINTER;
+    if (ulOutputTypesRequested > 0 && (!pOutTypes || !pulOutputTypesSupplied ||
+                                       !tt_probe_write_array(pOutTypes, ulOutputTypesRequested, sizeof(DMO_PARTIAL_MEDIATYPE_))))
+        return E_POINTER;
     if (!ensure_reg_api()) return E_FAIL;
 
     RegKey root;
@@ -766,12 +779,12 @@ static WINAPI HRESULT tt_DMOGetTypes(
                                         0, KEY_READ_, root.put()) == ERROR_SUCCESS_;
     if (have_key) {
         WCHAR dmo_str[37];
-        format_dmo_guid(*clsidDMO, dmo_str);
+        format_dmo_guid(clsid, dmo_str);
         have_key = g_reg.RegOpenKeyExW(root.h, dmo_str, 0, KEY_READ_, dmo_key.put()) == ERROR_SUCCESS_;
     }
 
     if (!have_key) {
-        const BuiltinDmoInfo *bi = find_builtin_dmo(*clsidDMO);
+        const BuiltinDmoInfo *bi = find_builtin_dmo(clsid);
         if (!bi) return E_FAIL;
         if (pulInputTypesSupplied) *pulInputTypesSupplied = 0;
         if (pulOutputTypesSupplied) *pulOutputTypesSupplied = 0;
@@ -821,9 +834,12 @@ static WINAPI HRESULT tt_DMOEnum(
     const DMO_PARTIAL_MEDIATYPE_ *pOutTypes,
     IEnumDMO_ **ppEnum)
 {
-    if (ppEnum) *ppEnum = nullptr;
-    if (!guidCategory || !ppEnum) return E_POINTER;
+    if (!tt_probe_out_ptr((void **)ppEnum)) return E_POINTER;
+    GUID cat{};
+    if (!tt_probe_read_guid(guidCategory, &cat)) return E_POINTER;
     if ((cInTypes > 0 && !pInTypes) || (cOutTypes > 0 && !pOutTypes)) return E_INVALIDARG;
+    if (cInTypes > 0 && !tt_probe_read_array(pInTypes, cInTypes, sizeof(DMO_PARTIAL_MEDIATYPE_))) return E_POINTER;
+    if (cOutTypes > 0 && !tt_probe_read_array(pOutTypes, cOutTypes, sizeof(DMO_PARTIAL_MEDIATYPE_))) return E_POINTER;
     if (!ensure_reg_api()) return E_FAIL;
 
     std::vector<DmoEntry> items;
@@ -833,11 +849,11 @@ static WINAPI HRESULT tt_DMOEnum(
                             0, KEY_READ_, root.put()) == ERROR_SUCCESS_) {
         RegKey cat_key;
         HANDLE scan_key = nullptr;
-        if (*guidCategory == GUID_NULL_) {
+        if (cat == GUID_NULL_) {
             scan_key = root.h;
         } else {
             WCHAR cat_str[37];
-            format_dmo_guid(*guidCategory, cat_str);
+            format_dmo_guid(cat, cat_str);
             std::u16string sub = u"Categories\\";
             sub.append(reinterpret_cast<const char16_t *>(cat_str), 36);
             if (g_reg.RegOpenKeyExW(root.h, wstr_u16(sub.c_str()), 0, KEY_READ_, cat_key.put()) == ERROR_SUCCESS_)

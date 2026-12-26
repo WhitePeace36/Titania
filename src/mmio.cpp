@@ -16,6 +16,7 @@
 #include "util/ascii.h"
 #include "util/close_error.h"
 #include "util/guest_copy.h"
+#include <new>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -171,7 +172,8 @@ static WINAPI LRESULT mem_ioproc(char *info_, UINT msg, LPARAM a, LPARAM b)
     MMIOINFO_ *info = (MMIOINFO_ *)info_;
     switch (msg) {
     case MMIOM_OPEN:
-        if (info && !(info->dwFlags & MMIO_CREATE)) info->pchEndRead = info->pchEndWrite;
+        if (info && tt_mem_writable(info, sizeof(MMIOINFO_)) && !(info->dwFlags & MMIO_CREATE))
+            info->pchEndRead = info->pchEndWrite;
         return 0;
     case MMIOM_CLOSE: case MMIOM_READ: case MMIOM_WRITE: case MMIOM_WRITEFLUSH: return 0;
     case MMIOM_SEEK: return a;
@@ -199,6 +201,14 @@ static void proc_release(proc_entry *e)
     pthread_mutex_lock(&procs_lock);
     e->users--;
     pthread_mutex_unlock(&procs_lock);
+}
+static void proc_release_plain(void *p)
+{
+    proc_entry *e = (proc_entry *)p;
+    if (!e) return;
+    tt_mutex_lock_plain(&procs_lock);
+    e->users--;
+    tt_mutex_unlock_plain(&procs_lock);
 }
 /* "archive.pak+sound.wav": the extension before the last '+' names the I/O procedure ('PAK '); 0 without one */
 static FOURCC name_proc(const WCHAR *name)
@@ -342,10 +352,15 @@ static bool flush_buf(mmio *m, bool locked = false)
     LONG off = m->info.lBufOffset;
     if (locked && m->proc && n > 0) {
         /* Copy out before dropping m->mu so a concurrent mmioSetBuffer cannot free pchBuffer mid-write. */
-        std::vector<char> tmp((size_t)n);
-        if (!tt_poke_copy(tmp.data(), m->info.pchBuffer, (size_t)n)) return false;   /* the program's buffer: it may be gone */
+        char *tmp = (char *)malloc((size_t)n);
+        if (!tmp) return false;
+        if (!tt_poke_copy(tmp, m->info.pchBuffer, (size_t)n)) { free(tmp); return false; }   /* the program's buffer: it may be gone */
         m->info.dwFlags &= ~MMIO_DIRTY;
-        if (dev_write(m, off, tmp.data(), n, true, true) == n) return true;
+        tt::UnwindUndo tmp_undo(tmp, free, true);
+        LONG wrote = dev_write(m, off, tmp, n, true, true);
+        tmp_undo.end();
+        free(tmp);
+        if (wrote == n) return true;
     } else {
         if (!m->own_buf && n > 0 && !tt_mem_readable(m->info.pchBuffer, (size_t)n)) return false;
         m->info.dwFlags &= ~MMIO_DIRTY;
@@ -364,14 +379,18 @@ static LONG fill_buf(mmio *m)
     LONG cch = m->info.cchBuffer;
     LONG got = 0;
     if (m->proc) {
-        std::vector<char> tmp((size_t)cch);
-        got = dev_read(m, pos, tmp.data(), cch, true);
+        char *tmp = (char *)malloc((size_t)cch);
+        if (!tmp) return 0;
+        tt::UnwindUndo tmp_undo(tmp, free, true);
+        got = dev_read(m, pos, tmp, cch, true);
         if (got < 0) got = 0;
-        if (!m->info.pchBuffer || m->info.cchBuffer <= 0) return 0;
+        if (!m->info.pchBuffer || m->info.cchBuffer <= 0) { tmp_undo.end(); free(tmp); return 0; }
         if (got > m->info.cchBuffer) got = m->info.cchBuffer;
-        if (got > 0) {
-            if (!tt_poke_copy(m->info.pchBuffer, tmp.data(), (size_t)got)) return 0;
-        }
+        bool ok_copy = true;
+        if (got > 0) ok_copy = tt_poke_copy(m->info.pchBuffer, tmp, (size_t)got);
+        tmp_undo.end();
+        free(tmp);
+        if (!ok_copy) return 0;
     } else {
         if (!m->own_buf && !tt_mem_writable(m->info.pchBuffer, (size_t)cch)) return 0;
         got = dev_read(m, pos, m->info.pchBuffer, cch, true);
@@ -564,8 +583,14 @@ static HANDLE open_impl(WCHAR *name, char *aname, bool wide_call, MMIOINFO_ *in,
         if (wide == wide_call) nm = wide ? (LPARAM)name : (LPARAM)aname;
         else if (wide) nm = (LPARAM)(conv = aname ? tt_acp2w(aname, -1) : nullptr);
         else nm = (LPARAM)(conv = name ? tt_w2acp(name, -1) : nullptr);
+        tt::UnwindUndo ent_undo(ent, proc_release_plain, true);
+        tt::UnwindUndo m_undo(m, [](void *p) { mmio_free((mmio *)p); }, true);
+        tt::UnwindUndo conv_undo(conv, free, true);
         LRESULT r = send(m, MMIOM_OPEN, nm, 0);
+        conv_undo.end();
         free(conv);
+        m_undo.end();
+        ent_undo.end();
         if (r) {
             if (m->own_buf) free(m->info.pchBuffer);
             m->info.hmmio = nullptr;
@@ -608,7 +633,9 @@ static WINAPI HANDLE tt_mmioOpenA(char *name, MMIOINFO_ *in, DWORD flags)
         }
     }
     WCHAR *w = name ? tt_acp2w(name, -1) : nullptr;
+    tt::UnwindUndo w_undo(w, free, true);
     HANDLE h = open_impl(w, name, false, in, flags);
+    w_undo.end();
     free(w);
     return h;
 }
@@ -1024,11 +1051,14 @@ static void *install_proc(FOURCC fcc, IOPROC proc, DWORD flags, bool wide)
     void *r = nullptr;
     pthread_mutex_lock(&procs_lock);
     switch (flags & (MMIO_INSTALLPROC | MMIO_REMOVEPROC | MMIO_FINDPROC)) {
-    case MMIO_INSTALLPROC:
+    case MMIO_INSTALLPROC: {
         if (!proc) break;
-        procs = new proc_entry{ fcc, proc, wide || (flags & MMIO_UNICODEPROC), 0, procs };
+        proc_entry *ne = new (std::nothrow) proc_entry{ fcc, proc, wide || (flags & MMIO_UNICODEPROC), 0, procs };
+        if (!ne) break;
+        procs = ne;
         r = (void *)proc;
         break;
+    }
     case MMIO_REMOVEPROC: {
         proc_entry **pp = &procs;
         while (*pp && ((*pp)->fcc != fcc || (proc && (*pp)->proc != proc))) pp = &(*pp)->next;
@@ -1092,8 +1122,14 @@ static LRESULT rename_proc(const WCHAR *wfrom, const WCHAR *wto, const char *afr
     if (wide == wide_call) { a = wide ? (LPARAM)wfrom : (LPARAM)afrom; b = wide ? (LPARAM)wto : (LPARAM)ato; }
     else if (wide) { a = (LPARAM)(c1 = afrom ? tt_acp2w(afrom, -1) : nullptr); b = (LPARAM)(c2 = ato ? tt_acp2w(ato, -1) : nullptr); }
     else { a = (LPARAM)(c1 = wfrom ? tt_w2acp(wfrom, -1) : nullptr); b = (LPARAM)(c2 = wto ? tt_w2acp(wto, -1) : nullptr); }
+    tt::UnwindUndo ent_undo(ent, proc_release_plain, true);
+    tt::UnwindUndo c1_undo(c1, free, true);
+    tt::UnwindUndo c2_undo(c2, free, true);
     LRESULT r = -1;
     if (tt_code_callable((const void *)proc)) { tt::AppCall app; r = proc((char *)&mi, MMIOM_RENAME, a, b); }
+    c2_undo.end();
+    c1_undo.end();
+    ent_undo.end();
     free(c1); free(c2);
     proc_release(ent);
     return r;
@@ -1139,7 +1175,10 @@ static WINAPI BOOL tt_PlaySoundA(LPCSTR name, HMODULE mod, DWORD flags)
     if (!playsound_w()) return FALSE;
     bool memory = (flags & 0x4) && (flags & 0x40004) != 0x40004;
     if (!name || memory || (uintptr_t)name < 0x10000) return playsound_w()((LPCWSTR)name, mod, flags);
-    WCHAR *w = tt_acp2w(name, -1);
+    size_t slen = 0;
+    if (!tt_safe_cstrnlen(name, 32768, &slen)) return FALSE;
+    WCHAR *w = tt_acp2w(name, (int)slen);
+    if (!w) return FALSE;
     BOOL r = playsound_w()(w, mod, flags);
     free(w);
     return r;

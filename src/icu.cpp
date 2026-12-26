@@ -14,9 +14,11 @@
 #include "titania.h"
 #include "util/code_ptr.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include <stdarg.h>
 #include <map>
 #include <memory>
+#include <new>
 #include <vector>
 #include <string>
 #define U_SHOW_CPLUSPLUS_API 0
@@ -136,7 +138,8 @@ template <> struct icu_thunk<&ucnv_setFromUCallBack> {
             if (builtin) {
                 host_action = builtin;
             } else {
-                next_bridge = std::make_unique<UcnvCbBridge>();
+                next_bridge.reset(new (std::nothrow) UcnvCbBridge());
+                if (!next_bridge) { *err = U_MEMORY_ALLOCATION_ERROR; return; }
                 next_bridge->win_fn = (void *)newAction;
                 next_bridge->win_ctx = newContext;
                 host_action = &sysv_from_u_cb_trampoline;
@@ -181,7 +184,8 @@ template <> struct icu_thunk<&ucnv_setToUCallBack> {
             if (builtin) {
                 host_action = builtin;
             } else {
-                next_bridge = std::make_unique<UcnvCbBridge>();
+                next_bridge.reset(new (std::nothrow) UcnvCbBridge());
+                if (!next_bridge) { *err = U_MEMORY_ALLOCATION_ERROR; return; }
                 next_bridge->win_fn = (void *)newAction;
                 next_bridge->win_ctx = newContext;
                 host_action = &sysv_to_u_cb_trampoline;
@@ -543,22 +547,33 @@ size_t count_utrace_args(const char *fmt)
 #endif
 
 /* Bounded guest string probers for ICU variadic/v* functions */
-bool probe_icu_uchar(const UChar *s, int32_t len, std::vector<UChar> &copy, const UChar *&out_p, int32_t &out_len)
+bool probe_icu_uchar(const UChar *s, int32_t len, tt::TryBuf &copy, const UChar *&out_p, int32_t &out_len, UErrorCode *err)
 {
-    if (!s) { out_p = nullptr; out_len = len; return len == 0 || len == -1; }
-    if (len == 0) { out_p = s; out_len = 0; return true; }
-    if (len < -1) return false;
-    if (len > 0) {
-        if (!tt_probe_read_array(s, (size_t)len, sizeof(UChar))) return false;
-        out_p = s;
+    static constexpr size_t MAX_ICU_UCHARS = 16u * 1024u * 1024u;
+    static const UChar kEmpty = 0;
+    if (!s) {
+        out_p = nullptr;
         out_len = len;
-        return true;
+        if (len == 0 || len == -1) return true;
+        *err = U_ILLEGAL_ARGUMENT_ERROR;
+        return false;
     }
+    if (len == 0) { out_p = &kEmpty; out_len = 0; return true; }
+    if (len < -1) { *err = U_ILLEGAL_ARGUMENT_ERROR; return false; }
     size_t n = 0;
-    if (!tt_safe_cwcsnlen((const WCHAR *)s, 65536, &n)) return false;
-    copy.assign(s, s + n);
-    copy.push_back(0);
-    out_p = copy.data();
+    if (len > 0) {
+        n = (size_t)len;
+        if (n > MAX_ICU_UCHARS) { *err = U_MEMORY_ALLOCATION_ERROR; return false; }
+        if (!tt_probe_read_array(s, n, sizeof(UChar))) { *err = U_ILLEGAL_ARGUMENT_ERROR; return false; }
+    } else {
+        if (!tt_safe_cwcsnlen((const WCHAR *)s, 65536, &n)) { *err = U_ILLEGAL_ARGUMENT_ERROR; return false; }
+    }
+    UChar z = 0;
+    if ((n && !copy.append(s, n * sizeof(UChar))) || !copy.append(&z, sizeof(UChar))) {
+        *err = U_MEMORY_ALLOCATION_ERROR;
+        return false;
+    }
+    out_p = reinterpret_cast<const UChar *>(copy.data());
     out_len = (int32_t)n;
     return true;
 }
@@ -585,9 +600,9 @@ template <> struct icu_thunk<&u_vformatMessage> {
         if (!status || !tt_mem_writable(status, sizeof(*status))) return 0;
         if (U_FAILURE(*status)) return 0;
         std::string loc_c; const char *loc_p = nullptr;
-        std::vector<UChar> pat_c; const UChar *pat_p = nullptr; int32_t pat_l = 0;
-        if (!probe_icu_cstr(locale, 256, loc_c, loc_p) || !probe_icu_uchar(pattern, patternLength, pat_c, pat_p, pat_l) ||
-            !probe_icu_out_uchar(result, resultLength)) { *status = U_ILLEGAL_ARGUMENT_ERROR; return 0; }
+        tt::TryBuf pat_c; const UChar *pat_p = nullptr; int32_t pat_l = 0;
+        if (!probe_icu_cstr(locale, 256, loc_c, loc_p) || !probe_icu_out_uchar(result, resultLength)) { *status = U_ILLEGAL_ARGUMENT_ERROR; return 0; }
+        if (!probe_icu_uchar(pattern, patternLength, pat_c, pat_p, pat_l, status)) return 0;
         std::vector<bool> is_fp;
         analyze_msg_pattern(pat_p, pat_l, false, is_fp);
         SysVVaBridge bridge;
@@ -604,11 +619,12 @@ template <> struct icu_thunk<&u_vformatMessageWithError> {
         if (!status || !tt_mem_writable(status, sizeof(*status))) return 0;
         if (U_FAILURE(*status)) return 0;
         std::string loc_c; const char *loc_p = nullptr;
-        std::vector<UChar> pat_c; const UChar *pat_p = nullptr; int32_t pat_l = 0;
-        if (!probe_icu_cstr(locale, 256, loc_c, loc_p) || !probe_icu_uchar(pattern, patternLength, pat_c, pat_p, pat_l) ||
+        tt::TryBuf pat_c; const UChar *pat_p = nullptr; int32_t pat_l = 0;
+        if (!probe_icu_cstr(locale, 256, loc_c, loc_p) ||
             !probe_icu_out_uchar(result, resultLength) || (parseError && !tt_mem_writable(parseError, sizeof(*parseError)))) {
             *status = U_ILLEGAL_ARGUMENT_ERROR; return 0;
         }
+        if (!probe_icu_uchar(pattern, patternLength, pat_c, pat_p, pat_l, status)) return 0;
         std::vector<bool> is_fp;
         analyze_msg_pattern(pat_p, pat_l, false, is_fp);
         SysVVaBridge bridge;
@@ -624,9 +640,10 @@ template <> struct icu_thunk<&u_vparseMessage> {
         if (!status || !tt_mem_writable(status, sizeof(*status))) return;
         if (U_FAILURE(*status)) return;
         std::string loc_c; const char *loc_p = nullptr;
-        std::vector<UChar> pat_c, src_c; const UChar *pat_p = nullptr, *src_p = nullptr; int32_t pat_l = 0, src_l = 0;
-        if (!probe_icu_cstr(locale, 256, loc_c, loc_p) || !probe_icu_uchar(pattern, patternLength, pat_c, pat_p, pat_l) ||
-            !probe_icu_uchar(source, sourceLength, src_c, src_p, src_l)) { *status = U_ILLEGAL_ARGUMENT_ERROR; return; }
+        tt::TryBuf pat_c, src_c; const UChar *pat_p = nullptr, *src_p = nullptr; int32_t pat_l = 0, src_l = 0;
+        if (!probe_icu_cstr(locale, 256, loc_c, loc_p)) { *status = U_ILLEGAL_ARGUMENT_ERROR; return; }
+        if (!probe_icu_uchar(pattern, patternLength, pat_c, pat_p, pat_l, status) ||
+            !probe_icu_uchar(source, sourceLength, src_c, src_p, src_l, status)) return;
         std::vector<bool> is_fp;
         analyze_msg_pattern(pat_p, pat_l, true, is_fp);
         SysVVaBridge bridge;
@@ -643,10 +660,11 @@ template <> struct icu_thunk<&u_vparseMessageWithError> {
         if (!status || !tt_mem_writable(status, sizeof(*status))) return;
         if (U_FAILURE(*status)) return;
         std::string loc_c; const char *loc_p = nullptr;
-        std::vector<UChar> pat_c, src_c; const UChar *pat_p = nullptr, *src_p = nullptr; int32_t pat_l = 0, src_l = 0;
-        if (!probe_icu_cstr(locale, 256, loc_c, loc_p) || !probe_icu_uchar(pattern, patternLength, pat_c, pat_p, pat_l) ||
-            !probe_icu_uchar(source, sourceLength, src_c, src_p, src_l) ||
+        tt::TryBuf pat_c, src_c; const UChar *pat_p = nullptr, *src_p = nullptr; int32_t pat_l = 0, src_l = 0;
+        if (!probe_icu_cstr(locale, 256, loc_c, loc_p) ||
             (parseError && !tt_mem_writable(parseError, sizeof(*parseError)))) { *status = U_ILLEGAL_ARGUMENT_ERROR; return; }
+        if (!probe_icu_uchar(pattern, patternLength, pat_c, pat_p, pat_l, status) ||
+            !probe_icu_uchar(source, sourceLength, src_c, src_p, src_l, status)) return;
         std::vector<bool> is_fp;
         analyze_msg_pattern(pat_p, pat_l, true, is_fp);
         SysVVaBridge bridge;
@@ -676,9 +694,9 @@ template <> struct icu_thunk<&umsg_vparse> {
     {
         if (!status || !tt_mem_writable(status, sizeof(*status))) return;
         if (U_FAILURE(*status)) return;
-        std::vector<UChar> src_c; const UChar *src_p = nullptr; int32_t src_l = 0;
-        if (!probe_icu_uchar(source, sourceLength, src_c, src_p, src_l) ||
-            (count && !tt_mem_writable(count, sizeof(*count)))) { *status = U_ILLEGAL_ARGUMENT_ERROR; return; }
+        tt::TryBuf src_c; const UChar *src_p = nullptr; int32_t src_l = 0;
+        if (count && !tt_mem_writable(count, sizeof(*count))) { *status = U_ILLEGAL_ARGUMENT_ERROR; return; }
+        if (!probe_icu_uchar(source, sourceLength, src_c, src_p, src_l, status)) return;
         std::vector<bool> is_fp;
         analyze_msg_handle(fmt, true, is_fp);
         SysVVaBridge bridge;
@@ -814,9 +832,9 @@ static CDECL int32_t tt_u_formatMessage(const char *locale, const UChar *pattern
     if (!status || !tt_mem_writable(status, sizeof(*status))) return 0;
     if (U_FAILURE(*status)) return 0;
     std::string loc_c; const char *loc_p = nullptr;
-    std::vector<UChar> pat_c; const UChar *pat_p = nullptr; int32_t pat_l = 0;
-    if (!probe_icu_cstr(locale, 256, loc_c, loc_p) || !probe_icu_uchar(pattern, patternLength, pat_c, pat_p, pat_l) ||
-        !probe_icu_out_uchar(result, resultLength)) { *status = U_ILLEGAL_ARGUMENT_ERROR; return 0; }
+    tt::TryBuf pat_c; const UChar *pat_p = nullptr; int32_t pat_l = 0;
+    if (!probe_icu_cstr(locale, 256, loc_c, loc_p) || !probe_icu_out_uchar(result, resultLength)) { *status = U_ILLEGAL_ARGUMENT_ERROR; return 0; }
+    if (!probe_icu_uchar(pattern, patternLength, pat_c, pat_p, pat_l, status)) return 0;
     tt_va_list ap;
     tt_va_start(ap, status);
 #if TT_64
@@ -839,11 +857,12 @@ static CDECL int32_t tt_u_formatMessageWithError(const char *locale, const UChar
     if (!status || !tt_mem_writable(status, sizeof(*status))) return 0;
     if (U_FAILURE(*status)) return 0;
     std::string loc_c; const char *loc_p = nullptr;
-    std::vector<UChar> pat_c; const UChar *pat_p = nullptr; int32_t pat_l = 0;
-    if (!probe_icu_cstr(locale, 256, loc_c, loc_p) || !probe_icu_uchar(pattern, patternLength, pat_c, pat_p, pat_l) ||
+    tt::TryBuf pat_c; const UChar *pat_p = nullptr; int32_t pat_l = 0;
+    if (!probe_icu_cstr(locale, 256, loc_c, loc_p) ||
         !probe_icu_out_uchar(result, resultLength) || (parseError && !tt_mem_writable(parseError, sizeof(*parseError)))) {
         *status = U_ILLEGAL_ARGUMENT_ERROR; return 0;
     }
+    if (!probe_icu_uchar(pattern, patternLength, pat_c, pat_p, pat_l, status)) return 0;
     tt_va_list ap;
     tt_va_start(ap, status);
 #if TT_64
@@ -865,9 +884,10 @@ static CDECL void tt_u_parseMessage(const char *locale, const UChar *pattern, in
     if (!status || !tt_mem_writable(status, sizeof(*status))) return;
     if (U_FAILURE(*status)) return;
     std::string loc_c; const char *loc_p = nullptr;
-    std::vector<UChar> pat_c, src_c; const UChar *pat_p = nullptr, *src_p = nullptr; int32_t pat_l = 0, src_l = 0;
-    if (!probe_icu_cstr(locale, 256, loc_c, loc_p) || !probe_icu_uchar(pattern, patternLength, pat_c, pat_p, pat_l) ||
-        !probe_icu_uchar(source, sourceLength, src_c, src_p, src_l)) { *status = U_ILLEGAL_ARGUMENT_ERROR; return; }
+    tt::TryBuf pat_c, src_c; const UChar *pat_p = nullptr, *src_p = nullptr; int32_t pat_l = 0, src_l = 0;
+    if (!probe_icu_cstr(locale, 256, loc_c, loc_p)) { *status = U_ILLEGAL_ARGUMENT_ERROR; return; }
+    if (!probe_icu_uchar(pattern, patternLength, pat_c, pat_p, pat_l, status) ||
+        !probe_icu_uchar(source, sourceLength, src_c, src_p, src_l, status)) return;
     tt_va_list ap;
     tt_va_start(ap, status);
 #if TT_64
@@ -889,10 +909,11 @@ static CDECL void tt_u_parseMessageWithError(const char *locale, const UChar *pa
     if (!status || !tt_mem_writable(status, sizeof(*status))) return;
     if (U_FAILURE(*status)) return;
     std::string loc_c; const char *loc_p = nullptr;
-    std::vector<UChar> pat_c, src_c; const UChar *pat_p = nullptr, *src_p = nullptr; int32_t pat_l = 0, src_l = 0;
-    if (!probe_icu_cstr(locale, 256, loc_c, loc_p) || !probe_icu_uchar(pattern, patternLength, pat_c, pat_p, pat_l) ||
-        !probe_icu_uchar(source, sourceLength, src_c, src_p, src_l) ||
+    tt::TryBuf pat_c, src_c; const UChar *pat_p = nullptr, *src_p = nullptr; int32_t pat_l = 0, src_l = 0;
+    if (!probe_icu_cstr(locale, 256, loc_c, loc_p) ||
         (parseError && !tt_mem_writable(parseError, sizeof(*parseError)))) { *status = U_ILLEGAL_ARGUMENT_ERROR; return; }
+    if (!probe_icu_uchar(pattern, patternLength, pat_c, pat_p, pat_l, status) ||
+        !probe_icu_uchar(source, sourceLength, src_c, src_p, src_l, status)) return;
     tt_va_list ap;
     tt_va_start(ap, status);
 #if TT_64
@@ -932,9 +953,9 @@ static CDECL void tt_umsg_parse(const UMessageFormat *fmt, const UChar *source, 
 {
     if (!status || !tt_mem_writable(status, sizeof(*status))) return;
     if (U_FAILURE(*status)) return;
-    std::vector<UChar> src_c; const UChar *src_p = nullptr; int32_t src_l = 0;
-    if (!probe_icu_uchar(source, sourceLength, src_c, src_p, src_l) ||
-        (count && !tt_mem_writable(count, sizeof(*count)))) { *status = U_ILLEGAL_ARGUMENT_ERROR; return; }
+    tt::TryBuf src_c; const UChar *src_p = nullptr; int32_t src_l = 0;
+    if (count && !tt_mem_writable(count, sizeof(*count))) { *status = U_ILLEGAL_ARGUMENT_ERROR; return; }
+    if (!probe_icu_uchar(source, sourceLength, src_c, src_p, src_l, status)) return;
     tt_va_list ap;
     tt_va_start(ap, status);
 #if TT_64
@@ -1158,8 +1179,11 @@ static WINAPI int icu_SortGetSearchKey(HANDLE hSortHandle, DWORD dwFlags, const 
         return -1;
     }
     size_t idx = (size_t)((uint32_t)raw & 0x0FFFu);
-    std::vector<UChar> src_copy(src_len);
-    if (src_len > 0) memcpy(src_copy.data(), lpSrcStr, src_len * sizeof(UChar));
+    tt::TryBuf src_copy;
+    if (src_len > 0 && !src_copy.append(lpSrcStr, src_len * sizeof(UChar))) {
+        tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        return -1;
+    }
 
     pthread_mutex_lock(&g_icu_ext_lock);
     if (idx >= g_icu_sort_slots.size() || !g_icu_sort_slots[idx].in_use ||
@@ -1172,27 +1196,36 @@ static WINAPI int icu_SortGetSearchKey(HANDLE hSortHandle, DWORD dwFlags, const 
     UColAttributeValue prev_strength = ucol_getStrength(coll);
     if (dwFlags & 0x00000001u /* NORM_IGNORECASE */)
         ucol_setStrength(coll, UCOL_SECONDARY);
-    const UChar *src_ptr = src_copy.empty() ? (const UChar *)u"" : src_copy.data();
+    const UChar *src_ptr = src_copy.size() ? reinterpret_cast<const UChar *>(src_copy.data()) : (const UChar *)u"";
     int32_t needed = ucol_getSortKey(coll, src_ptr, (int32_t)src_len, nullptr, 0);
-    std::vector<uint8_t> tmp;
+    uint8_t *tmp = nullptr;
+    bool oom = false;
     if (needed > 0 && cchDest > 0 && needed <= cchDest) {
-        tmp.resize((size_t)needed);
-        needed = ucol_getSortKey(coll, src_ptr, (int32_t)src_len, tmp.data(), needed);
+        tmp = (uint8_t *)malloc((size_t)needed);
+        if (!tmp) oom = true;
+        else needed = ucol_getSortKey(coll, src_ptr, (int32_t)src_len, tmp, needed);
     }
     if (dwFlags & 0x00000001u)
         ucol_setStrength(coll, prev_strength);
     pthread_mutex_unlock(&g_icu_ext_lock);
 
+    if (oom) {
+        tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        return -1;
+    }
     if (needed <= 0) {
+        free(tmp);
         tt_set_last_error(ICU_ERR_INVALID_PARAMETER_);
         return -1;
     }
-    if (cchDest == 0) return (int)needed;
+    if (cchDest == 0) { free(tmp); return (int)needed; }
     if (needed > cchDest) {
+        free(tmp);
         tt_set_last_error(ICU_ERR_INSUFFICIENT_BUF_);
         return -1;
     }
-    memcpy(lpDestStr, tmp.data(), (size_t)needed);
+    memcpy(lpDestStr, tmp, (size_t)needed);
+    free(tmp);
     return (int)needed;
 }
 

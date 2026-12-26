@@ -26,6 +26,7 @@
 #include "util/guid.h"
 #include "util/poll_eintr.h"
 #include "util/str_conv.h"
+#include "util/unwind_undo.h"
 #include "com.h"
 #include <unordered_set>
 #include <algorithm>
@@ -1117,12 +1118,14 @@ static HRESULT WINAPI dp8net_EnumSP(DP8NetObj *self, const GUID *sp, const GUID 
 }
 static HRESULT WINAPI dp8net_Close(DP8NetObj *self, DWORD)
 {
+    tt::UnwindUndo self_undo(self, [](void *p) { dp8net_Release((DP8NetObj *)p); });
+    dp8net_AddRef(self);
     bool was_hosting = false;
     PFNDPNMESSAGEHANDLER_ handler = nullptr;
     void *uctx = nullptr;
     {
         tt::ScopedLock l(self->mtx);
-        if (!self->initialized) return DPNERR_UNINITIALIZED_;
+        if (!self->initialized) { self_undo.end(); dp8net_Release(self); return DPNERR_UNINITIALIZED_; }
         was_hosting = self->hosting;
         handler = (PFNDPNMESSAGEHANDLER_)self->msg_handler;
         uctx = self->user_ctx;
@@ -1137,6 +1140,8 @@ static HRESULT WINAPI dp8net_Close(DP8NetObj *self, DWORD)
         tt::AppCall app;
         handler(uctx, 0xFFFF0009u /* DPN_MSGID_DESTROY_PLAYER */, &dp);
     }
+    self_undo.end();
+    dp8net_Release(self);
     return DPN_OK_;
 }
 static HRESULT WINAPI dp8net_GetCaps(DP8NetObj *self, DPN_CAPS_ *pcaps, DWORD)
@@ -1217,26 +1222,30 @@ static HRESULT WINAPI dp8net_GetLocalHostAddrs(DP8NetObj *self, void **prgpAddr,
 }
 static HRESULT WINAPI dp8net_CancelAsync(DP8NetObj *s, DWORD hAsyncHandle, DWORD)
 {
-    std::vector<std::pair<DWORD, void *>> cancelled;
+    auto *cancelled = new (std::nothrow) std::vector<std::pair<DWORD, void *>>();
+    if (!cancelled) return E_OUTOFMEMORY;
     PFNDPNMESSAGEHANDLER_ handler = nullptr;
     void *uctx = nullptr;
     {
         tt::ScopedLock l(s->mtx);
-        if (!s->initialized) return DPNERR_UNINITIALIZED_;
+        if (!s->initialized) { delete cancelled; return DPNERR_UNINITIALIZED_; }
         handler = (PFNDPNMESSAGEHANDLER_)s->msg_handler;
         uctx = s->user_ctx;
         if (hAsyncHandle != 0) {
             auto it = s->async_ops.find(hAsyncHandle);
-            if (it == s->async_ops.end()) return (HRESULT)0x80158360; /* DPNERR_INVALIDHANDLE */
-            cancelled.push_back(*it);
+            if (it == s->async_ops.end()) { delete cancelled; return (HRESULT)0x80158360; /* DPNERR_INVALIDHANDLE */ }
+            cancelled->push_back(*it);
             s->async_ops.erase(it);
         } else {
-            for (const auto &kv : s->async_ops) cancelled.push_back(kv);
+            for (const auto &kv : s->async_ops) cancelled->push_back(kv);
             s->async_ops.clear();
         }
     }
+    tt::UnwindUndo self_undo(s, [](void *p) { dp8net_Release((DP8NetObj *)p); });
+    dp8net_AddRef(s);
+    tt::UnwindUndo can_undo(cancelled, [](void *p) { delete static_cast<std::vector<std::pair<DWORD, void *>> *>(p); }, true);
     if (handler && tt_code_callable((const void *)handler)) {
-        for (const auto &kv : cancelled) {
+        for (const auto &kv : *cancelled) {
             DPNMSG_ASYNC_OP_COMPLETE_ msg = {
                 sizeof(msg), kv.first, kv.second, (HRESULT)0x80158650 /* DPNERR_USERCANCEL */
             };
@@ -1244,6 +1253,10 @@ static HRESULT WINAPI dp8net_CancelAsync(DP8NetObj *s, DWORD hAsyncHandle, DWORD
             handler(uctx, 0xFFFF0003u /* DPN_MSGID_ASYNC_OP_COMPLETE */, &msg);
         }
     }
+    can_undo.end();
+    delete cancelled;
+    self_undo.end();
+    dp8net_Release(s);
     return DPN_OK_;
 }
 static HRESULT WINAPI dp8net_ReturnBuffer(DP8NetObj *s, DWORD, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
@@ -1289,28 +1302,42 @@ static HRESULT WINAPI dp8net_EnumHosts(DP8NetObj *s, void *pAppDesc, void *pHost
         }
     }
     if (match_desc.valid && handler && tt_code_callable((const void *)handler)) {
-        match_desc.fixup();
-        DP8AddressObj *sender = dp8addr_create_obj();
-        DP8AddressObj *dev = dp8addr_create_obj();
-        if (sender && dev) {
-            static const char16_t k_lo[] = u"127.0.0.1";
-            dp8addr_add_comp_locked(sender, "provider", &CLSID_DP8SP_TCPIP_, sizeof(GUID), DPNA_DATATYPE_GUID_);
-            dp8addr_add_comp_locked(sender, "hostname", k_lo, sizeof(k_lo), DPNA_DATATYPE_STRING_);
-            dp8addr_add_comp_locked(dev, "provider", &CLSID_DP8SP_TCPIP_, sizeof(GUID), DPNA_DATATYPE_GUID_);
-            DPNMSG_ENUM_HOSTS_RESPONSE_ resp = {};
-            resp.dwSize = sizeof(resp);
-            resp.pAddressSender = sender;
-            resp.pAddressDevice = dev;
-            resp.pApplicationDescription = &match_desc.desc;
-            resp.pvUserContext = pvUserContext;
-            int reps = sync ? (dwEnumCount >= 2 ? 2 : 1) : 1;
-            for (int i = 0; i < reps; i++) {
-                tt::AppCall app;
-                handler(uctx, 0xFFFF000Bu /* DPN_MSGID_ENUM_HOSTS_RESPONSE */, &resp);
+        auto *desc_copy = new (std::nothrow) DP8AppDescCopy(std::move(match_desc));
+        if (desc_copy) {
+            desc_copy->fixup();
+            DP8AddressObj *sender = dp8addr_create_obj();
+            DP8AddressObj *dev = dp8addr_create_obj();
+            tt::UnwindUndo self_undo(s, [](void *p) { dp8net_Release((DP8NetObj *)p); });
+            dp8net_AddRef(s);
+            tt::UnwindUndo desc_undo(desc_copy, [](void *p) { delete static_cast<DP8AppDescCopy *>(p); }, true);
+            tt::UnwindUndo snd_undo(sender, [](void *p) { if (p) dp8addr_Release((DP8AddressObj *)p); }, true);
+            tt::UnwindUndo dev_undo(dev, [](void *p) { if (p) dp8addr_Release((DP8AddressObj *)p); }, true);
+            if (sender && dev) {
+                static const char16_t k_lo[] = u"127.0.0.1";
+                dp8addr_add_comp_locked(sender, "provider", &CLSID_DP8SP_TCPIP_, sizeof(GUID), DPNA_DATATYPE_GUID_);
+                dp8addr_add_comp_locked(sender, "hostname", k_lo, sizeof(k_lo), DPNA_DATATYPE_STRING_);
+                dp8addr_add_comp_locked(dev, "provider", &CLSID_DP8SP_TCPIP_, sizeof(GUID), DPNA_DATATYPE_GUID_);
+                DPNMSG_ENUM_HOSTS_RESPONSE_ resp = {};
+                resp.dwSize = sizeof(resp);
+                resp.pAddressSender = sender;
+                resp.pAddressDevice = dev;
+                resp.pApplicationDescription = &desc_copy->desc;
+                resp.pvUserContext = pvUserContext;
+                int reps = sync ? (dwEnumCount >= 2 ? 2 : 1) : 1;
+                for (int i = 0; i < reps; i++) {
+                    tt::AppCall app;
+                    handler(uctx, 0xFFFF000Bu /* DPN_MSGID_ENUM_HOSTS_RESPONSE */, &resp);
+                }
             }
+            dev_undo.end();
+            snd_undo.end();
+            desc_undo.end();
+            if (dev) dp8addr_Release(dev);
+            if (sender) dp8addr_Release(sender);
+            delete desc_copy;
+            self_undo.end();
+            dp8net_Release(s);
         }
-        if (sender) dp8addr_Release(sender);
-        if (dev) dp8addr_Release(dev);
     }
     return sync ? DPN_OK_ : (HRESULT)0x0015800E; /* DPNSUCCESS_PENDING */
 }
@@ -1344,14 +1371,17 @@ static HRESULT WINAPI dp8net_ConnectClient(DP8NetObj *s, const void *pAppDesc, v
         *phAsyncHandle = op;
     }
     if (handler && tt_code_callable((const void *)handler)) {
+        tt::UnwindUndo self_undo(s, [](void *p) { dp8net_Release((DP8NetObj *)p); });
+        dp8net_AddRef(s);
         DPNMSG_CONNECT_COMPLETE_ cc = {};
         cc.dwSize = sizeof(cc);
         cc.hAsyncOp = sync ? 0 : op;
         cc.pvUserContext = pvAsyncCtx;
         cc.hResultCode = DPN_OK_;
         cc.dpnidLocal = 2;
-        tt::AppCall app;
-        handler(uctx, 0xFFFF0005u /* DPN_MSGID_CONNECT_COMPLETE */, &cc);
+        { tt::AppCall app; handler(uctx, 0xFFFF0005u /* DPN_MSGID_CONNECT_COMPLETE */, &cc); }
+        self_undo.end();
+        dp8net_Release(s);
     }
     return sync ? DPN_OK_ : (HRESULT)0x0015800E; /* DPNSUCCESS_PENDING */
 }
@@ -1391,9 +1421,12 @@ static HRESULT WINAPI dp8net_Host(DP8NetObj *s, const void *app, void **rgpDevic
         }
     }
     if (handler && tt_code_callable((const void *)handler)) {
+        tt::UnwindUndo self_undo(s, [](void *p) { dp8net_Release((DP8NetObj *)p); });
+        dp8net_AddRef(s);
         DPNMSG_CREATE_PLAYER_ cp = { sizeof(cp), 1, nullptr };
-        tt::AppCall app;
-        handler(uctx, 0xFFFF0007u /* DPN_MSGID_CREATE_PLAYER */, &cp);
+        { tt::AppCall app; handler(uctx, 0xFFFF0007u /* DPN_MSGID_CREATE_PLAYER */, &cp); }
+        self_undo.end();
+        dp8net_Release(s);
     }
     return DPN_OK_;
 }
@@ -2079,25 +2112,29 @@ static HRESULT WINAPI dp4_DestroyPlayer(DP4Obj *s, DWORD id) { tt::ScopedLock l(
 static HRESULT dp4_enum_group_players_impl(DP4Obj *s, DWORD groupId, GUID *, void *cb_ptr, void *ctx, DWORD flags, bool ansi)
 {
     if (!cb_ptr || !tt_code_callable(cb_ptr)) return DPERR_INVALIDPARAMS_;
-    std::vector<DPPlayer> snap;
+    auto *snap = new (std::nothrow) std::vector<DPPlayer>();
+    if (!snap) return E_OUTOFMEMORY;
     {
         tt::ScopedLock l(s->mtx);
-        if (!s->initialized) return DPERR_UNINITIALIZED_;
-        if (!s->session_open) return DPERR_NOSESSIONS_;
+        if (!s->initialized) { delete snap; return DPERR_UNINITIALIZED_; }
+        if (!s->session_open) { delete snap; return DPERR_NOSESSIONS_; }
         auto git = s->groups.find(groupId);
-        if (git == s->groups.end()) return DPERR_INVALIDGROUP_;
+        if (git == s->groups.end()) { delete snap; return DPERR_INVALIDGROUP_; }
         bool want_local = (flags & 0x8u) != 0, want_remote = (flags & 0x10u) != 0;
         for (DWORD pid : git->second.members) {
             auto pit = s->players.find(pid);
             if (pit == s->players.end() || pit->second.is_sysplayer) continue;
             if (want_local && !want_remote && !pit->second.is_local) continue;
             if (want_remote && !want_local && pit->second.is_local) continue;
-            snap.push_back(pit->second);
+            snap->push_back(pit->second);
         }
     }
+    tt::UnwindUndo self_undo(s, [](void *p) { dp4_Release((DP4Obj *)p); });
+    dp4_AddRef(s);
+    tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<std::vector<DPPlayer> *>(p); }, true);
     using EnumPlayersCb = BOOL (WINAPI *)(DWORD, DWORD, const DPNAME_ *, DWORD, void *);
     auto cb = (EnumPlayersCb)cb_ptr;
-    for (auto &p : snap) {
+    for (auto &p : *snap) {
         DPNAME_ dn{};
         dn.dwSize = sizeof(dn);
         if (ansi) {
@@ -2112,6 +2149,10 @@ static HRESULT dp4_enum_group_players_impl(DP4Obj *s, DWORD groupId, GUID *, voi
         { tt::AppCall app; cont = cb(p.id, 1u /* DPPLAYERTYPE_PLAYER */, &dn, cb_flags, ctx); }
         if (!cont) break;
     }
+    snap_undo.end();
+    delete snap;
+    self_undo.end();
+    dp4_Release(s);
     return DP_OK_;
 }
 static HRESULT WINAPI dp4_EnumGroupPlayers(DP4Obj *s, DWORD g, GUID *i, void *cb, void *ctx, DWORD f)
@@ -2120,24 +2161,28 @@ static HRESULT WINAPI dp4_EnumGroupPlayers(DP4Obj *s, DWORD g, GUID *i, void *cb
 static HRESULT dp4_enum_players_or_groups_impl(DP4Obj *s, GUID *, void *cb_ptr, void *ctx, DWORD flags, bool is_group, bool ansi)
 {
     if (!cb_ptr || !tt_code_callable(cb_ptr)) return DPERR_INVALIDPARAMS_;
-    std::vector<DPPlayer> snap;
+    auto *snap = new (std::nothrow) std::vector<DPPlayer>();
+    if (!snap) return E_OUTOFMEMORY;
     {
         tt::ScopedLock l(s->mtx);
-        if (!s->initialized) return DPERR_UNINITIALIZED_;
-        if (!s->session_open) return DPERR_NOSESSIONS_;
+        if (!s->initialized) { delete snap; return DPERR_UNINITIALIZED_; }
+        if (!s->session_open) { delete snap; return DPERR_NOSESSIONS_; }
         bool want_local = (flags & 0x8u) != 0, want_remote = (flags & 0x10u) != 0;
         const auto &src = is_group ? s->groups : s->players;
-        snap.reserve(src.size());
+        snap->reserve(src.size());
         for (const auto &kv : src) {
             if (kv.second.is_sysplayer) continue;
             if (want_local && !want_remote && !kv.second.is_local) continue;
             if (want_remote && !want_local && kv.second.is_local) continue;
-            snap.push_back(kv.second);
+            snap->push_back(kv.second);
         }
     }
+    tt::UnwindUndo self_undo(s, [](void *p) { dp4_Release((DP4Obj *)p); });
+    dp4_AddRef(s);
+    tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<std::vector<DPPlayer> *>(p); }, true);
     using EnumPlayersCb = BOOL (WINAPI *)(DWORD, DWORD, const DPNAME_ *, DWORD, void *);
     auto cb = (EnumPlayersCb)cb_ptr;
-    for (auto &p : snap) {
+    for (auto &p : *snap) {
         DPNAME_ dn{};
         dn.dwSize = sizeof(dn);
         if (ansi) {
@@ -2153,6 +2198,10 @@ static HRESULT dp4_enum_players_or_groups_impl(DP4Obj *s, GUID *, void *cb_ptr, 
         if (!cont)
             break;
     }
+    snap_undo.end();
+    delete snap;
+    self_undo.end();
+    dp4_Release(s);
     return DP_OK_;
 }
 static HRESULT WINAPI dp4_EnumGroups(DP4Obj *s, GUID *g, void *cb, void *ctx, DWORD f)
@@ -2495,8 +2544,12 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
     auto cb = (EnumCb)cb_ptr;
     DWORD cb_timeout = timeout ? timeout : 100;
     if (flags & 0x20u /* DPENUMSESSIONS_STOPASYNC */) {
+        tt::UnwindUndo self_undo(s, [](void *p) { dp4_Release((DP4Obj *)p); });
+        dp4_AddRef(s);
         s->stop_async_enum();
         if (cb) { tt::AppCall app; cb(nullptr, &cb_timeout, 1 /* DPESC_TIMEDOUT */, ctx); }
+        self_undo.end();
+        dp4_Release(s);
         return DP_OK_;
     }
 
@@ -2587,13 +2640,19 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
                 }
             }
         }
-        std::vector<DP4Obj::CachedSession> snap;
+        auto *snap = new (std::nothrow) std::vector<DP4Obj::CachedSession>();
+        if (!snap) return E_OUTOFMEMORY;
         {
             tt::ScopedLock l(s->mtx);
-            snap = s->enum_cache;
+            *snap = s->enum_cache;
         }
+        pw_u16.clear();
+        pw_u16.shrink_to_fit();
+        tt::UnwindUndo self_undo(s, [](void *p) { dp4_Release((DP4Obj *)p); });
+        dp4_AddRef(s);
+        tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<std::vector<DP4Obj::CachedSession> *>(p); }, true);
         bool stopped = false;
-        for (auto &cs : snap) {
+        for (auto &cs : *snap) {
             DPSESSIONDESC2_ sd = cs.sd;
             if (ansi) sd.lpszSessionNameA = (char *)cs.name_a.c_str();
             else sd.lpszSessionName = cs.name_w.data();
@@ -2602,6 +2661,10 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
             if (!cont) { stopped = true; break; }
         }
         if (!stopped) { tt::AppCall app; cb(nullptr, &cb_timeout, 1 /* DPESC_TIMEDOUT */, ctx); }
+        snap_undo.end();
+        delete snap;
+        self_undo.end();
+        dp4_Release(s);
         return DP_OK_;
     }
 
@@ -2625,21 +2688,26 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
     dp4_send_enum_udp(pkt);
 
     int64_t wait_ms = timeout ? (int64_t)std::min<DWORD>(timeout, 120) : 80;
-    std::vector<DP4Obj::CachedSession> found;
-    std::vector<int> kept;
-    dp4_collect_tcp_replies(lsock, wait_ms, nullptr, found, use_temp_listener ? nullptr : &kept);
-    if (use_temp_listener) close(lsock);
-
+    auto *found = new (std::nothrow) std::vector<DP4Obj::CachedSession>();
+    if (!found) { if (use_temp_listener) close(lsock); return E_OUTOFMEMORY; }
     {
+        std::vector<int> kept;
+        dp4_collect_tcp_replies(lsock, wait_ms, nullptr, *found, use_temp_listener ? nullptr : &kept);
+        if (use_temp_listener) close(lsock);
         tt::ScopedLock l(s->mtx);
-        s->enum_cache = found;
+        s->enum_cache = *found;
         if (!use_temp_listener) {
             for (int fd : kept) s->peer_fds.push_back(fd);
         }
     }
+    pkt.clear(); pkt.shrink_to_fit();
+    pw_u16.clear(); pw_u16.shrink_to_fit();
 
+    tt::UnwindUndo self_undo(s, [](void *p) { dp4_Release((DP4Obj *)p); });
+    dp4_AddRef(s);
+    tt::UnwindUndo found_undo(found, [](void *p) { delete static_cast<std::vector<DP4Obj::CachedSession> *>(p); }, true);
     bool stopped = false;
-    for (auto &cs : found) {
+    for (auto &cs : *found) {
         DPSESSIONDESC2_ sd = cs.sd;
         if (ansi) sd.lpszSessionNameA = (char *)cs.name_a.c_str();
         else sd.lpszSessionName = cs.name_w.data();
@@ -2648,6 +2716,10 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
         if (!cont) { stopped = true; break; }
     }
     if (!stopped) { tt::AppCall app; cb(nullptr, &cb_timeout, 1 /* DPESC_TIMEDOUT */, ctx); }
+    found_undo.end();
+    delete found;
+    self_undo.end();
+    dp4_Release(s);
     return DP_OK_;
 }
 
@@ -4023,8 +4095,27 @@ static HRESULT dp4_enum_conn_impl(bool unicode, void *cb, void *ctx, DWORD dwFla
     }
     return DP_OK_;
 }
-static HRESULT WINAPI dp4_EnumConnectionsW(DP4Obj *, const GUID *, void *cb, void *ctx, DWORD dwFlags) { return dp4_enum_conn_impl(true, cb, ctx, dwFlags); }
-static HRESULT WINAPI dp4a_EnumConnectionsA(void *, const GUID *, void *cb, void *ctx, DWORD dwFlags) { return dp4_enum_conn_impl(false, cb, ctx, dwFlags); }
+static HRESULT WINAPI dp4_EnumConnectionsW(DP4Obj *s, const GUID *, void *cb, void *ctx, DWORD dwFlags)
+{
+    if (!s) return dp4_enum_conn_impl(true, cb, ctx, dwFlags);
+    tt::UnwindUndo self_undo(s, [](void *p) { dp4_Release((DP4Obj *)p); });
+    dp4_AddRef(s);
+    HRESULT hr = dp4_enum_conn_impl(true, cb, ctx, dwFlags);
+    self_undo.end();
+    dp4_Release(s);
+    return hr;
+}
+static HRESULT WINAPI dp4a_EnumConnectionsA(void *p, const GUID *, void *cb, void *ctx, DWORD dwFlags)
+{
+    DP4Obj *s = p ? dp4_from_a(p) : nullptr;
+    if (!s) return dp4_enum_conn_impl(false, cb, ctx, dwFlags);
+    tt::UnwindUndo self_undo(s, [](void *x) { dp4_Release((DP4Obj *)x); });
+    dp4_AddRef(s);
+    HRESULT hr = dp4_enum_conn_impl(false, cb, ctx, dwFlags);
+    self_undo.end();
+    dp4_Release(s);
+    return hr;
+}
 static HRESULT WINAPI dp4_EnumGroupsInGroup(DP4Obj *, DWORD, GUID *, void *, void *, DWORD) { return DP_OK_; }
 static HRESULT WINAPI dp4_GetGroupConnSettings(DP4Obj *, DWORD, DWORD, void *, DWORD *p) { if (p && tt_mem_writable(p, 4)) *p = 0; return DP_OK_; }
 static HRESULT WINAPI dp4_InitConnection(DP4Obj *s, void *conn, DWORD flags)

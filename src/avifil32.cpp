@@ -18,6 +18,7 @@
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
+#include "util/unwind_undo.h"
 #include "util/guid.h"
 #include "util/k32_alloc.h"
 #include "com.h"
@@ -3217,6 +3218,8 @@ public:
         if (!pfi || !tt_mem_writable(pfi, sizeof(AVIFILEINFOW_))) return AVIERR_BADPARAM_;
         if (lSize < 0) return AVIERR_BADSIZE_;
         if ((size_t)lSize < sizeof(AVIFILEINFOW_)) return AVIERR_BUFFERTOOSMALL_;
+        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<TmpFileImpl *>(p)->Release(); });
+        AddRef();
 
         /* streams_ is immutable after construction until ~TmpFileImpl; iterate off-lock */
         AVIFILEINFOW_ fi{};
@@ -3252,6 +3255,8 @@ public:
 
         size_t copy = std::min((size_t)lSize, sizeof fi);
         if (copy > 0) memcpy(pfi, &fi, copy);
+        self_undo.end();
+        Release();
         return AVIERR_OK_;
     }
 
@@ -3260,6 +3265,8 @@ public:
         if (!ppStream) return AVIERR_BADPARAM_;
         *ppStream = nullptr;
         if (lParam < 0) return AVIERR_NODATA_;
+        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<TmpFileImpl *>(p)->Release(); });
+        AddRef();
 
         /* streams_ is immutable after construction until ~TmpFileImpl; iterate off-lock */
         LONG seen = 0;
@@ -3282,6 +3289,8 @@ public:
                 seen++;
             }
         }
+        self_undo.end();
+        Release();
         if (!found) return AVIERR_NODATA_;
         *ppStream = found;
         return AVIERR_OK_;
@@ -3379,20 +3388,26 @@ public:
         if (opts && opts->fccHandler != 0 && opts->fccHandler != COMPTYPE_DIB &&
             opts->fccHandler != make_fourcc('N', 'O', 'N', 'E'))
             return AVIERR_NOCOMPRESSOR_;
+        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<CompressedStreamImpl *>(p)->Release(); });
+        AddRef();
         { tt::AppCall app; ns->AddRef(); }
         StreamBox *nb = new (std::nothrow) StreamBox(ns);
-        if (!nb) { { tt::AppCall app; ns->Release(); } return AVIERR_MEMORY_; }
+        if (!nb) { { tt::AppCall app; ns->Release(); } self_undo.end(); Release(); return AVIERR_MEMORY_; }
         StreamBox *old = nullptr;
         { MutexGuard lk(&mutex_); old = src_; src_ = nb; }
         if (old) old->unpin();
+        self_undo.end();
+        Release();
         return AVIERR_OK_;
     }
     HRESULT WINAPI Info(AVISTREAMINFOW_ *psi, LONG lSize) override
     {
         StreamBox *b = pin_src();
         if (!b) return AVIERR_BADHANDLE_;
+        tt::UnwindUndo b_undo(b, [](void *p) { static_cast<StreamBox *>(p)->unpin(); });
         HRESULT hr;
         { tt::AppCall app; hr = b->stream->Info(psi, lSize); }
+        b_undo.end();
         b->unpin();
         return hr;
     }
@@ -3400,8 +3415,10 @@ public:
     {
         StreamBox *b = pin_src();
         if (!b) return -1;
+        tt::UnwindUndo b_undo(b, [](void *p) { static_cast<StreamBox *>(p)->unpin(); });
         LONG r;
         { tt::AppCall app; r = b->stream->FindSample(lPos, lFlags); }
+        b_undo.end();
         b->unpin();
         return r;
     }
@@ -3409,8 +3426,10 @@ public:
     {
         StreamBox *b = pin_src();
         if (!b) return AVIERR_BADHANDLE_;
+        tt::UnwindUndo b_undo(b, [](void *p) { static_cast<StreamBox *>(p)->unpin(); });
         HRESULT hr;
         { tt::AppCall app; hr = b->stream->ReadFormat(lPos, lpFormat, lpcbFormat); }
+        b_undo.end();
         b->unpin();
         return hr;
     }
@@ -3418,8 +3437,10 @@ public:
     {
         StreamBox *b = pin_src();
         if (!b) return AVIERR_BADHANDLE_;
+        tt::UnwindUndo b_undo(b, [](void *p) { static_cast<StreamBox *>(p)->unpin(); });
         HRESULT hr;
         { tt::AppCall app; hr = b->stream->SetFormat(lPos, lpFormat, cbFormat); }
+        b_undo.end();
         b->unpin();
         return hr;
     }
@@ -3427,8 +3448,10 @@ public:
     {
         StreamBox *b = pin_src();
         if (!b) return AVIERR_BADHANDLE_;
+        tt::UnwindUndo b_undo(b, [](void *p) { static_cast<StreamBox *>(p)->unpin(); });
         HRESULT hr;
         { tt::AppCall app; hr = b->stream->Read(lStart, lSamples, lpBuffer, cbBuffer, plBytes, plSamples); }
+        b_undo.end();
         b->unpin();
         return hr;
     }
@@ -3437,8 +3460,10 @@ public:
         StreamBox *b = pin_src();
         if (!b) return AVIERR_BADHANDLE_;
         if (!tt_probe_com_iface(b->stream, 10, true)) { b->unpin(); return AVIERR_BADHANDLE_; }
+        tt::UnwindUndo b_undo(b, [](void *p) { static_cast<StreamBox *>(p)->unpin(); });
         HRESULT hr;
         { tt::AppCall app; hr = b->stream->Write(lStart, lSamples, lpBuffer, cbBuffer, dwFlags, plSampWritten, plBytesWritten); }
+        b_undo.end();
         b->unpin();
         return hr;
     }
@@ -3447,8 +3472,10 @@ public:
         StreamBox *b = pin_src();
         if (!b) return AVIERR_BADHANDLE_;
         if (!tt_probe_com_iface(b->stream, 11, true)) { b->unpin(); return AVIERR_BADHANDLE_; }
+        tt::UnwindUndo b_undo(b, [](void *p) { static_cast<StreamBox *>(p)->unpin(); });
         HRESULT hr;
         { tt::AppCall app; hr = b->stream->Delete(lStart, lSamples); }
+        b_undo.end();
         b->unpin();
         return hr;
     }
@@ -3457,8 +3484,10 @@ public:
         StreamBox *b = pin_src();
         if (!b) return AVIERR_BADHANDLE_;
         if (!tt_probe_com_iface(b->stream, 12, true)) { b->unpin(); return AVIERR_BADHANDLE_; }
+        tt::UnwindUndo b_undo(b, [](void *p) { static_cast<StreamBox *>(p)->unpin(); });
         HRESULT hr;
         { tt::AppCall app; hr = b->stream->ReadData(fcc, lp, lpcb); }
+        b_undo.end();
         b->unpin();
         return hr;
     }
@@ -3467,8 +3496,10 @@ public:
         StreamBox *b = pin_src();
         if (!b) return AVIERR_BADHANDLE_;
         if (!tt_probe_com_iface(b->stream, 13, true)) { b->unpin(); return AVIERR_BADHANDLE_; }
+        tt::UnwindUndo b_undo(b, [](void *p) { static_cast<StreamBox *>(p)->unpin(); });
         HRESULT hr;
         { tt::AppCall app; hr = b->stream->WriteData(fcc, lp, cb); }
+        b_undo.end();
         b->unpin();
         return hr;
     }
@@ -3477,8 +3508,10 @@ public:
         StreamBox *b = pin_src();
         if (!b) return AVIERR_BADHANDLE_;
         if (!tt_probe_com_iface(b->stream, 14, true)) { b->unpin(); return AVIERR_BADHANDLE_; }
+        tt::UnwindUndo b_undo(b, [](void *p) { static_cast<StreamBox *>(p)->unpin(); });
         HRESULT hr;
         { tt::AppCall app; hr = b->stream->SetInfo(lpInfo, cbInfo); }
+        b_undo.end();
         b->unpin();
         return hr;
     }
@@ -3647,6 +3680,9 @@ public:
             return AVIERR_OK_;
         }
         if (!tt_probe_com_slots(src, { 4 })) return AVIERR_BADHANDLE_;
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(this);
         AVISTREAMINFOW_ si{};
         HRESULT hr = AVIERR_OK_;
         { tt::AppCall app; hr = src->Info(&si, sizeof si); }
@@ -4851,6 +4887,9 @@ HRESULT WINAPI AviGetFrameImpl::SetFormat(BITMAPINFOHEADER_ *lpbi, void *lpBits,
     /* stream_ is immutable after construction until ~AviGetFrameImpl */
     IAVIStream_ *st = stream_;
     if (!st) return AVIERR_BADHANDLE_;
+    tt::CallRefs self_refs;
+    AddRef();
+    self_refs.hold(this);
 
     /* Read stream info & native format outside mutex_ */
     AVISTREAMINFOW_ si{};
@@ -4863,9 +4902,13 @@ HRESULT WINAPI AviGetFrameImpl::SetFormat(BITMAPINFOHEADER_ *lpbi, void *lpBits,
     { tt::AppCall app; hr = st->ReadFormat((LONG)si.dwStart, nullptr, &fmt_sz); }
     if (hr != AVIERR_OK_ || fmt_sz < (LONG)sizeof(BITMAPINFOHEADER_) || (size_t)fmt_sz > MAX_FORMAT_SIZE)
         return AVIERR_BADFORMAT_;
-    std::vector<uint8_t> fmt((size_t)fmt_sz);
-    { tt::AppCall app; hr = st->ReadFormat((LONG)si.dwStart, fmt.data(), &fmt_sz); }
-    if (hr != AVIERR_OK_) return hr;
+    uint8_t *fmt_raw = (uint8_t *)malloc((size_t)fmt_sz);
+    if (!fmt_raw) return AVIERR_MEMORY_;
+    self_refs.hold(fmt_raw, free);
+    { tt::AppCall app; hr = st->ReadFormat((LONG)si.dwStart, fmt_raw, &fmt_sz); }
+    if (hr != AVIERR_OK_ || fmt_sz < (LONG)sizeof(BITMAPINFOHEADER_)) return hr != AVIERR_OK_ ? hr : AVIERR_BADFORMAT_;
+    std::vector<uint8_t> fmt(fmt_raw, fmt_raw + (size_t)fmt_sz);
+    self_refs.undo(fmt_raw);
 
     BITMAPINFOHEADER_ sbih{};
     memcpy(&sbih, fmt.data(), sizeof sbih);
@@ -4985,6 +5028,9 @@ void *WINAPI AviGetFrameImpl::GetFrame(LONG lPos)
         if (!format_ready_) return nullptr;
         if (cached_valid_ && cached_pos_ == lPos) return out_dib_.data();
     }
+    tt::CallRefs self_refs;
+    AddRef();
+    self_refs.hold(this);
 
     AVISTREAMINFOW_ si{};
     HRESULT ihr;
@@ -5005,14 +5051,17 @@ void *WINAPI AviGetFrameImpl::GetFrame(LONG lPos)
         { tt::AppCall app; rhr = st->Read(lPos, 1, nullptr, 0, &bytes, nullptr); }
         if (rhr != AVIERR_OK_ || bytes < 0 || (size_t)bytes > MAX_CHUNK_BYTES)
             return nullptr;
-        std::vector<uint8_t> pkt((size_t)bytes);
+        uint8_t *pkt_raw = bytes > 0 ? (uint8_t *)malloc((size_t)bytes) : nullptr;
+        if (bytes > 0 && !pkt_raw) return nullptr;
+        if (pkt_raw) self_refs.hold(pkt_raw, free);
+        LONG read_b = 0;
         if (bytes > 0) {
-            LONG read_b = 0;
-            { tt::AppCall app; rhr = st->Read(lPos, 1, pkt.data(), bytes, &read_b, nullptr); }
+            { tt::AppCall app; rhr = st->Read(lPos, 1, pkt_raw, bytes, &read_b, nullptr); }
             if (rhr != AVIERR_OK_ || read_b < 0 || read_b > bytes)
                 return nullptr;
-            pkt.resize((size_t)read_b);
         }
+        std::vector<uint8_t> pkt(pkt_raw, pkt_raw + (size_t)read_b);
+        if (pkt_raw) self_refs.undo(pkt_raw);
 
         MutexGuard lk(&mutex_);
         if (!format_ready_) return nullptr;

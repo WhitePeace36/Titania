@@ -10,7 +10,9 @@
 #include "ui.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/k32_alloc.h"
+#include "util/unwind_undo.h"
 #include <climits>
 #include <cstdint>
 #include <vector>
@@ -48,6 +50,7 @@ struct Entry { WORD tag; std::vector<BYTE> wfx; WCHAR text[128]; };
 struct Tag { WORD tag; WCHAR name[48]; };
 struct State {
     CHOOSE<WCHAR> *c;
+    std::vector<BYTE> init_wfx;
     std::vector<Entry> entries;
     std::vector<Tag> tags;
 };
@@ -96,9 +99,13 @@ BOOL WINAPI collect(HANDLE, void *p, DWORD_PTR inst, DWORD)
     auto *d = (FMTDETAILS *)p;
     auto *s = (State *)inst;
     WORD cb = 0;
-    if (d->dwFormatTag != 1 /* PCM: no cbSize */) memcpy(&cb, (BYTE *)d->pwfx + 16, 2);
-    size_t size = d->dwFormatTag == 1 ? 16 : 18 + (size_t)cb;
-    Entry e{ (WORD)d->dwFormatTag, std::vector<BYTE>((BYTE *)d->pwfx, (BYTE *)d->pwfx + (size < d->cbwfx ? size : d->cbwfx)), {} };
+    size_t size = 16;
+    if (d->dwFormatTag != 1 /* PCM: no cbSize */) {
+        if (d->cbwfx >= 18) { memcpy(&cb, (BYTE *)d->pwfx + 16, 2); size = 18 + (size_t)cb; }
+        else size = d->cbwfx;
+    }
+    size_t take = size < d->cbwfx ? size : d->cbwfx;
+    Entry e{ (WORD)d->dwFormatTag, std::vector<BYTE>((BYTE *)d->pwfx, (BYTE *)d->pwfx + take), {} };
     wcopy(e.text, d->szFormat, 128);
     s->entries.push_back(std::move(e));
     return TRUE;
@@ -149,7 +156,7 @@ MMRESULT list_formats(State &s)
 
 bool matches_init(const State &s, const Entry &e)
 {
-    return (s.c->fdwStyle & S_INIT) && s.c->cbwfx >= e.wfx.size() && !memcmp(s.c->pwfx, e.wfx.data(), e.wfx.size());
+    return (s.c->fdwStyle & S_INIT) && s.init_wfx.size() >= e.wfx.size() && !memcmp(s.init_wfx.data(), e.wfx.data(), e.wfx.size());
 }
 
 /* the format list of the selected tag; select the caller's format (INITTOWFXSTRUCT) or the first */
@@ -184,7 +191,7 @@ void init(HWND d, State &s)
     UI("user32", SetWindowTextW, BOOL (WINAPI *)(HWND, const WCHAR *));
     UI("user32", ShowWindow, BOOL (WINAPI *)(HWND, int));
     WORD want = 1;   /* PCM, or the caller's tag */
-    if ((s.c->fdwStyle & S_INIT) && s.c->cbwfx >= 2) memcpy(&want, s.c->pwfx, 2);
+    if ((s.c->fdwStyle & S_INIT) && s.init_wfx.size() >= 2) memcpy(&want, s.init_wfx.data(), 2);
     if (HWND tag_cb = dlg_item(d, ID_TAG)) {
         bool found = false;
         size_t want_i = 0;
@@ -213,11 +220,15 @@ MMRESULT accept(HWND d, State &s)
     if (i >= s.entries.size()) return NOTPOSSIBLE;   /* an item the dialog did not add (hook or app template) */
     const Entry &e = s.entries[i];
     if (s.c->cbwfx < e.wfx.size()) return NOTPOSSIBLE;
+    if (!tt_mem_writable(s.c->pwfx, e.wfx.size())) return INVALPARAM;
     memcpy(s.c->pwfx, e.wfx.data(), e.wfx.size());
     for (auto &t : s.tags) if (t.tag == e.tag) { wcopy_unaligned(s.c->szTag, t.name, 48); break; }
     wcopy_unaligned(s.c->szItem, e.text, 128);
     /* shortcut: named formats (the registry list behind CMB_CUSTOM) are not kept, the name is empty; add them if an app needs one */
-    if (s.c->pszName && s.c->cchName) s.c->pszName[0] = 0;
+    if (s.c->pszName && s.c->cchName) {
+        if (!tt_mem_writable(s.c->pszName, sizeof(WCHAR))) return INVALPARAM;
+        s.c->pszName[0] = 0;
+    }
     return NOERROR_;
 }
 
@@ -309,30 +320,24 @@ struct Tpl {
     }
 };
 
-/* checks shared by both choosers: the structure, the flags, the owner, the hook and the template */
-MMRESULT check(const void *p, DWORD size)
+/* checks shared by both choosers: snapshot + validate structure, flags, owner, hook, outputs, and template */
+template <class C> MMRESULT check_and_snap(const CHOOSE<C> *p, CHOOSE<C> &out)
 {
-    if (!p || !tt_mem_readable(p, sizeof(DWORD))) return INVALPARAM;
     DWORD cb = 0;
-    memcpy(&cb, p, sizeof cb);   /* check cbStruct before reading further fields */
-    if (cb < size) return INVALPARAM;
-    if (!tt_mem_writable((void *)p, size)) return INVALPARAM;
-    CHOOSE<char> c;   /* the A form: the fields read here sit before the strings in both */
-    memcpy(&c, p, offsetof(CHOOSE<char>, szTag));
-    if (!c.pwfx) return INVALPARAM;
-    if (c.cbwfx && !tt_mem_writable(c.pwfx, c.cbwfx)) return INVALPARAM;
-    if (c.fdwStyle & ~(S_SHOWHELP | S_HOOK | S_TEMPLATE | S_TEMPLATEHANDLE | S_INIT | S_CONTEXTHELP)) return INVALFLAG;
-    if (c.hwndOwner) {
+    if (!p || !tt_peek_copy(&cb, p, sizeof cb) || cb < sizeof(CHOOSE<C>)) return INVALPARAM;
+    if (!tt_mem_writable((void *)p, sizeof(CHOOSE<C>))) return INVALPARAM;
+    if (!tt_peek_copy(&out, p, sizeof(CHOOSE<C>))) return INVALPARAM;
+    if (!out.pwfx) return INVALPARAM;
+    if (out.cbwfx && !tt_mem_writable(out.pwfx, out.cbwfx)) return INVALPARAM;
+    if (out.pszName && out.cchName && !tt_probe_write_array(out.pszName, out.cchName, sizeof(C))) return INVALPARAM;
+    if (out.fdwStyle & ~(S_SHOWHELP | S_HOOK | S_TEMPLATE | S_TEMPLATEHANDLE | S_INIT | S_CONTEXTHELP)) return INVALFLAG;
+    if (out.hwndOwner) {
         UI("user32", IsWindow, BOOL (WINAPI *)(HWND));
-        if (!IsWindow_(c.hwndOwner)) return INVALHANDLE;
+        if (!IsWindow_(out.hwndOwner)) return INVALHANDLE;
     }
-    return NOERROR_;
-}
-template <class C> MMRESULT check_tail(const CHOOSE<C> *c)
-{
-    if ((c->fdwStyle & S_HOOK) && !tt_code_callable((const void *)c->pfnHook)) return INVALPARAM;
-    if ((c->fdwStyle & S_TEMPLATEHANDLE) && !c->hInstance) return INVALHANDLE;
-    if ((c->fdwStyle & S_TEMPLATE) && !(c->fdwStyle & S_TEMPLATEHANDLE) && (!c->hInstance || !c->pszTemplateName)) return INVALHANDLE;
+    if ((out.fdwStyle & S_HOOK) && !tt_code_callable((const void *)out.pfnHook)) return INVALPARAM;
+    if ((out.fdwStyle & S_TEMPLATEHANDLE) && !out.hInstance) return INVALHANDLE;
+    if ((out.fdwStyle & S_TEMPLATE) && !(out.fdwStyle & S_TEMPLATEHANDLE) && (!out.hInstance || !out.pszTemplateName)) return INVALHANDLE;
     return NOERROR_;
 }
 
@@ -348,7 +353,13 @@ MMRESULT format_choose(CHOOSE<WCHAR> *c, bool ansi, const char *ansi_tpl = nullp
 {
     UI("user32", DialogBoxParamW, INT_PTR (WINAPI *)(HINSTANCE, const WCHAR *, HWND, void *, LPARAM));
     UI("user32", DialogBoxParamA, INT_PTR (WINAPI *)(HINSTANCE, const char *, HWND, void *, LPARAM));
-    State s{ c, {}, {} };
+    State s{ c, {}, {}, {} };
+    if ((c->fdwStyle & S_INIT) && c->cbwfx) {
+        size_t cap = c->cbwfx < 65536u ? (size_t)c->cbwfx : 65536u;
+        if (!tt_mem_readable(c->pwfx, cap)) return INVALPARAM;
+        s.init_wfx.resize(cap);
+        memcpy(s.init_wfx.data(), c->pwfx, cap);
+    }
     if (MMRESULT r = list_formats(s)) return r;
     INT_PTR r;
     if (c->fdwStyle & S_TEMPLATEHANDLE) {
@@ -356,15 +367,15 @@ MMRESULT format_choose(CHOOSE<WCHAR> *c, bool ansi, const char *ansi_tpl = nullp
          * pointer (e.g. LockResource or a static template at any DWORD alignment). Never treat an address inside
          * kernel32_heap's moveable-handle slab as a raw template pointer (freed/discarded handles live there). */
         const void *t = nullptr;
-        bool locked = false;
+        HANDLE locked_h = nullptr;
         size_t limit = SIZE_MAX;
         if (tt_global_is_handle_table(c->hInstance)) {
             t = tt_GlobalLock((HANDLE)c->hInstance);
             if (!t) return INVALHANDLE;
-            locked = true;
+            locked_h = (HANDLE)c->hInstance;
             limit = tt_heap_size(t);
             if (limit == (size_t)-1) {
-                tt_GlobalUnlock((HANDLE)c->hInstance);
+                tt_GlobalUnlock(locked_h);
                 return INVALHANDLE;
             }
         } else {
@@ -373,11 +384,13 @@ MMRESULT format_choose(CHOOSE<WCHAR> *c, bool ansi, const char *ansi_tpl = nullp
             t = c->hInstance;
         }
         if (!tt_dialog_template_valid(t, limit)) {
-            if (locked) tt_GlobalUnlock((HANDLE)c->hInstance);
+            if (locked_h) tt_GlobalUnlock(locked_h);
             return INVALHANDLE;
         }
+        tt::UnwindUndo unlock_undo(locked_h, [](void *h) { if (h) tt_GlobalUnlock((HANDLE)h); });
         r = run_dialog_indirect(t, c->hwndOwner, (LPARAM)&s, ansi);
-        if (locked) tt_GlobalUnlock((HANDLE)c->hInstance);
+        unlock_undo.end();
+        if (locked_h) tt_GlobalUnlock(locked_h);
     } else if (c->fdwStyle & S_TEMPLATE) {
         r = ansi ? DialogBoxParamA_(c->hInstance, ansi_tpl, c->hwndOwner, (void *)choose_proc, (LPARAM)&s)
                  : DialogBoxParamW_(c->hInstance, c->pszTemplateName, c->hwndOwner, (void *)choose_proc, (LPARAM)&s);
@@ -393,37 +406,67 @@ MMRESULT format_choose(CHOOSE<WCHAR> *c, bool ansi, const char *ansi_tpl = nullp
 
 static WINAPI MMRESULT tt_acmFormatChooseW(CHOOSE<WCHAR> *c)
 {
-    if (MMRESULT r = check(c, sizeof *c)) return r;
-    if (MMRESULT r = check_tail(c)) return r;
-    return format_choose(c, false);
+    CHOOSE<WCHAR> snap{};
+    if (MMRESULT r = check_and_snap(c, snap)) return r;
+    std::u16string title_snap, tpl_snap;
+    if (snap.pszTitle) {
+        if (!tt_read_guest_wstr(snap.pszTitle, title_snap, 4096)) return INVALPARAM;
+        snap.pszTitle = (const WCHAR *)title_snap.c_str();
+    }
+    if ((snap.fdwStyle & S_TEMPLATE) && !(snap.fdwStyle & S_TEMPLATEHANDLE) && (uintptr_t)snap.pszTemplateName >= 0x10000u) {
+        if (!tt_read_guest_wstr(snap.pszTemplateName, tpl_snap, 4096)) return INVALPARAM;
+        snap.pszTemplateName = (const WCHAR *)tpl_snap.c_str();
+    }
+    MMRESULT r = format_choose(&snap, false);
+    if (r == NOERROR_) {
+        if (!tt_mem_writable(c, sizeof *c)) return INVALPARAM;
+        memcpy(c->szTag, snap.szTag, sizeof c->szTag);
+        memcpy(c->szItem, snap.szItem, sizeof c->szItem);
+    }
+    return r;
 }
 
 /* ANSI dialog (so ACMFORMATCHOOSEHOOKPROCA receives ANSI messages); strings come back in the ANSI code page */
 static WINAPI MMRESULT tt_acmFormatChooseA(CHOOSE<char> *a)
 {
-    if (MMRESULT r = check(a, sizeof *a)) return r;
-    if (MMRESULT r = check_tail(a)) return r;
+    CHOOSE<char> asnap{};
+    if (MMRESULT r = check_and_snap(a, asnap)) return r;
     CHOOSE<WCHAR> w = {};
-    w.cbStruct = sizeof w; w.fdwStyle = a->fdwStyle; w.hwndOwner = a->hwndOwner; w.pwfx = a->pwfx; w.cbwfx = a->cbwfx;
-    w.fdwEnum = a->fdwEnum; w.pwfxEnum = a->pwfxEnum; w.hInstance = a->hInstance; w.lCustData = a->lCustData; w.pfnHook = a->pfnHook;
-    WCHAR *title = a->pszTitle ? tt_acp2w(a->pszTitle, -1) : nullptr;
-    /* pszTemplateName is read only with ENABLETEMPLATE: otherwise it may be garbage */
-    const char *tname = (a->fdwStyle & S_TEMPLATE) && !(a->fdwStyle & S_TEMPLATEHANDLE) ? a->pszTemplateName : nullptr;
-    WCHAR name[1] = { 0 };
-    MMRESULT r = NOMEM;
-    if (!a->pszTitle || title) {
-        w.pszTitle = title;
-        if (a->pszName && a->cchName) { w.pszName = name; w.cchName = 1; }
-        r = format_choose(&w, true, tname);
+    w.cbStruct = sizeof w; w.fdwStyle = asnap.fdwStyle; w.hwndOwner = asnap.hwndOwner; w.pwfx = asnap.pwfx; w.cbwfx = asnap.cbwfx;
+    w.fdwEnum = asnap.fdwEnum; w.pwfxEnum = asnap.pwfxEnum; w.hInstance = asnap.hInstance; w.lCustData = asnap.lCustData; w.pfnHook = asnap.pfnHook;
+    std::string atitle_snap, atpl_snap;
+    WCHAR *title = nullptr;
+    if (asnap.pszTitle) {
+        if (!tt_read_guest_astr(asnap.pszTitle, atitle_snap, 4096)) return INVALPARAM;
+        title = tt_acp2w(atitle_snap.c_str(), (int)atitle_snap.size());
+        if (!title) return NOMEM;
     }
+    /* pszTemplateName is read only with ENABLETEMPLATE: otherwise it may be garbage */
+    const char *tname = nullptr;
+    if ((asnap.fdwStyle & S_TEMPLATE) && !(asnap.fdwStyle & S_TEMPLATEHANDLE)) {
+        if ((uintptr_t)asnap.pszTemplateName >= 0x10000u) {
+            if (!tt_read_guest_astr(asnap.pszTemplateName, atpl_snap, 4096)) { free(title); return INVALPARAM; }
+            tname = atpl_snap.c_str();
+        } else {
+            tname = asnap.pszTemplateName;
+        }
+    }
+    tt::UnwindUndo title_undo(title, free, true);
+    WCHAR name[1] = { 0 };
+    w.pszTitle = title;
+    if (asnap.pszName && asnap.cchName) { w.pszName = name; w.cchName = 1; }
+    MMRESULT r = format_choose(&w, true, tname);
+    title_undo.end();
     free(title);
     if (r) return r;
+    if (!tt_mem_writable(a, sizeof *a)) return INVALPARAM;
     WCHAR tag[48], item[128];
     memcpy(tag, w.szTag, sizeof tag); tag[47] = 0;
     memcpy(item, w.szItem, sizeof item); item[127] = 0;
     w2a(tag, a->szTag, sizeof a->szTag);
     w2a(item, a->szItem, sizeof a->szItem);
-    if (a->pszName && a->cchName) w2a(name, a->pszName, a->cchName);
+    if (asnap.pszName && asnap.cchName && tt_probe_write_array(asnap.pszName, asnap.cchName, 1))
+        w2a(name, asnap.pszName, asnap.cchName);
     return r;
 }
 
@@ -431,7 +474,7 @@ static WINAPI MMRESULT tt_acmFormatChooseA(CHOOSE<char> *a)
 static MMRESULT filter_choose(DWORD fdwEnum, const void *pwfltrEnum)
 {
     if (fdwEnum & ~0x10000u /* ACM_FILTERENUMF_DWFILTERTAG */) return INVALFLAG;
-    if ((fdwEnum & 0x10000u) && !pwfltrEnum) return INVALPARAM;
+    if ((fdwEnum & 0x10000u) && (!pwfltrEnum || !tt_mem_readable(pwfltrEnum, 8))) return INVALPARAM;
     UI("msacm32", acmMetrics, MMRESULT (WINAPI *)(HANDLE, UINT, void *));
     DWORD n = 0;
     acmMetrics_(nullptr, 4 /* ACM_METRIC_COUNT_FILTERS */, &n);
@@ -440,15 +483,15 @@ static MMRESULT filter_choose(DWORD fdwEnum, const void *pwfltrEnum)
 }
 static WINAPI MMRESULT tt_acmFilterChooseW(CHOOSE<WCHAR> *c)
 {
-    if (MMRESULT r = check(c, sizeof *c)) return r;
-    if (MMRESULT r = check_tail(c)) return r;
-    return filter_choose(c->fdwEnum, c->pwfxEnum);
+    CHOOSE<WCHAR> snap{};
+    if (MMRESULT r = check_and_snap(c, snap)) return r;
+    return filter_choose(snap.fdwEnum, snap.pwfxEnum);
 }
 static WINAPI MMRESULT tt_acmFilterChooseA(CHOOSE<char> *a)
 {
-    if (MMRESULT r = check(a, sizeof *a)) return r;
-    if (MMRESULT r = check_tail(a)) return r;
-    return filter_choose(a->fdwEnum, a->pwfxEnum);
+    CHOOSE<char> snap{};
+    if (MMRESULT r = check_and_snap(a, snap)) return r;
+    return filter_choose(snap.fdwEnum, snap.pwfxEnum);
 }
 
 TT_EXPORTS("msacm32", msacm32_choose, TT_X(acmFormatChooseW), TT_X(acmFormatChooseA), TT_X(acmFilterChooseW), TT_X(acmFilterChooseA))
