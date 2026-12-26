@@ -2014,7 +2014,7 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
         pthread_mutex_unlock(&d->mu);
         if (need_probe) {
             NTSTATUS pst = 0;
-            if (!ensure_guest_writable(&pst)) return pst;
+            if (!ensure_guest_writable(&pst)) { dbg_wake(d); return pst; }
         }
     }
 }

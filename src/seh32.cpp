@@ -1648,7 +1648,8 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
             leaves = ret != (void *)tt_pe_ret_tramp && tt_code_is_titania((void *)pc);
             if (leaves && !tt_stack_room_leave(pc)) { tt_stack_room_pend(tt_current(), program_return_slot(tt_current(), (uintptr_t)g[REG_ESP], pc)); return; }
             if (!leaves && tt_stack_end_quiet(tt_current(), (uintptr_t)g[REG_ESP])) return;
-            if (leaves) tt_stack_room_open(tt_current());
+            tt_thread *t = tt_current();
+            if (leaves || (t->teb && (uintptr_t)fault_addr < *(uintptr_t *)(t->teb + TEB_DeallocationStack) + 0x2000)) tt_stack_room_open(t);
             vm = 2; overflow_return = true;
         }
     }

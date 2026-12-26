@@ -14849,3 +14849,7 @@ src/devenum.cpp                      ^test_h15j_crt_1440\b
 src/kernel32_sysinfo.cpp             ^test_h15j_crt_1440\b
 src/kernel32_ext.cpp                 ^test_h15j_crt_1440\b
 tests/test_h15j_crt_1440.c           ^test_h15j_crt_1440\b
+src/seh.cpp                          ^test_t3_core_1440\b
+src/seh32.cpp                        ^test_t3_core_1440\b
+src/debugapi.cpp                     ^test_t3_core_1440\b
+tests/test_t3_core_1440.c            ^test_t3_core_1440\b
