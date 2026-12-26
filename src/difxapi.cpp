@@ -7,6 +7,7 @@
  */
 #include "titania.h"
 #include "util/guest_probe.h"
+#include "util/code_ptr.h"
 #include "msi.h"
 #include <algorithm>
 #include <cstring>
@@ -106,7 +107,7 @@ void emit_log(DWORD event_type, DWORD err_code, const ustr &msg)
         tt::ScopedLock l(g_log_lock);
         st = g_log;
     }
-    if (!st.fn || st.kind == LogKind::None) return;
+    if (!st.fn || st.kind == LogKind::None || !tt_code_callable(st.fn)) return;
     switch (st.kind) {
     case LogKind::ApiW: {
         tt::AppCall app;
@@ -201,24 +202,28 @@ void remove_app_assoc(const ustr &staged_path, const ustr &app_id)
 
 WINAPI void tt_DIFXAPISetLogCallbackA(difxapi_log_a_t cb, void *ctx)
 {
+    if (cb && !tt_code_callable((const void *)cb)) return;
     tt::ScopedLock l(g_log_lock);
     g_log = cb ? LogState{ LogKind::ApiA, (void *)cb, ctx } : LogState{};
 }
 
 WINAPI void tt_DIFXAPISetLogCallbackW(difxapi_log_w_t cb, void *ctx)
 {
+    if (cb && !tt_code_callable((const void *)cb)) return;
     tt::ScopedLock l(g_log_lock);
     g_log = cb ? LogState{ LogKind::ApiW, (void *)cb, ctx } : LogState{};
 }
 
 WINAPI void tt_SetDifxLogCallbackA(difx_log_a_t cb, void *ctx)
 {
+    if (cb && !tt_code_callable((const void *)cb)) return;
     tt::ScopedLock l(g_log_lock);
     g_log = cb ? LogState{ LogKind::StdA, (void *)cb, ctx } : LogState{};
 }
 
 WINAPI void tt_SetDifxLogCallbackW(difx_log_w_t cb, void *ctx)
 {
+    if (cb && !tt_code_callable((const void *)cb)) return;
     tt::ScopedLock l(g_log_lock);
     g_log = cb ? LogState{ LogKind::StdW, (void *)cb, ctx } : LogState{};
 }

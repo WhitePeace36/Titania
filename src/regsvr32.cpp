@@ -95,7 +95,7 @@ int regsvr32_main()
         if (unreg && install) {
             inst_t f = (inst_t)proc("DllInstall");
             if (!f) { message(silent, 0x10, "The module \"%s\" was loaded but the entry-point DllInstall was not found.", name.c_str()); rc = 4; ok = false; }
-            else if (LONG hr = f(FALSE, cmdline)) { message(silent, 0x10, "DllInstall in \"%s\" failed with error code 0x%08x.", name.c_str(), (DWORD)hr); rc = 5; ok = false; }
+            else if (LONG hr = f(FALSE, cmdline); hr < 0) { message(silent, 0x10, "DllInstall in \"%s\" failed with error code 0x%08x.", name.c_str(), (DWORD)hr); rc = 5; ok = false; }
         }
         if (ok && !noreg) {
             const char *ep = unreg ? "DllUnregisterServer" : "DllRegisterServer";
@@ -103,7 +103,7 @@ int regsvr32_main()
             if (!f) {
                 char b[128]; snprintf(b, sizeof b, "The module \"%%s\" was loaded but the entry-point %s was not found.", ep);
                 message(silent, 0x10, b, name.c_str()); rc = 4; ok = false;
-            } else if (LONG hr = f()) {
+            } else if (LONG hr = f(); hr < 0) {
                 char b[128]; snprintf(b, sizeof b, "The module \"%%s\" was loaded but the call to %s failed with error code 0x%%08x.", ep);
                 message(silent, 0x10, b, name.c_str(), (DWORD)hr); rc = 5; ok = false;
             }
@@ -111,7 +111,7 @@ int regsvr32_main()
         if (ok && install && !unreg) {
             inst_t f = (inst_t)proc("DllInstall");
             if (!f) { message(silent, 0x10, "The module \"%s\" was loaded but the entry-point DllInstall was not found.", name.c_str()); rc = 4; ok = false; }
-            else if (LONG hr = f(TRUE, cmdline)) { message(silent, 0x10, "DllInstall in \"%s\" failed with error code 0x%08x.", name.c_str(), (DWORD)hr); rc = 5; ok = false; }
+            else if (LONG hr = f(TRUE, cmdline); hr < 0) { message(silent, 0x10, "DllInstall in \"%s\" failed with error code 0x%08x.", name.c_str(), (DWORD)hr); rc = 5; ok = false; }
         }
         if (ok) message(silent, 0x40, unreg ? "DllUnregisterServer in %s succeeded." : "DllRegisterServer in %s succeeded.", name.c_str());
         api<BOOL (WINAPI *)(HANDLE)>("kernel32", "FreeLibrary")(m);

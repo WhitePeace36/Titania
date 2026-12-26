@@ -19,6 +19,7 @@
 #include "util/sized_read.h"
 #include <string>
 #include <vector>
+#include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -326,6 +327,12 @@ const char *const NO_MATCH = "No rules match the specified criteria.\n\n";
 /* what would block traffic: nothing here does, so nothing is stored (docs/UNSUPPORTED.md) */
 int refuse_block() { say("\nThe request is not supported.\n\n"); return 1; }
 
+int fw_reg_error()
+{
+    say("An error occurred while attempting to contact the Windows Defender Firewall service. Make sure that the service is running and try your request again.\n\n");
+    return 1;
+}
+
 int rule_add(const Args &a)
 {
     if (!a.bare.empty()) { usage_error(); return 1; }
@@ -342,7 +349,7 @@ int rule_add(const Args &a)
     if (r.name.empty() || ieq(r.name, "all")) { say("\nThe rule name \"all\" is reserved and cannot be used.\n\n"); return 1; }
     if (r.action == "Block") return refuse_block();
     HANDLE k = reg_open(RULES_KEY, true);
-    if (!k) { say("An error occurred while attempting to contact the Windows Defender Firewall service. Make sure that the service is running and try your request again.\n\n"); return 1; }
+    if (!k) return fw_reg_error();
     reg_set_sz(k, new_guid(), rule_to_string(r));
     reg_close(k);
     say("Ok.\n\n");
@@ -356,6 +363,7 @@ int rule_delete(const Args &a)
     if (ieq(*n, "all") && a.kv.size() == 1) { say("\n'name=all' requires at least one other parameter.\n\n"); return 1; }
     std::vector<Rule> rules = load_rules();
     HANDLE k = reg_open(RULES_KEY, true);
+    if (!k) return fw_reg_error();
     int deleted = 0;
     for (auto &r : rules) if (matches(r, a)) { reg_delete(k, r.id); deleted++; }
     reg_close(k);
@@ -385,6 +393,7 @@ int rule_set(const std::vector<str> &args, size_t from)
     }
     if (updated.empty()) { say(str("\n") + NO_MATCH); return 1; }
     HANDLE k = reg_open(RULES_KEY, true);
+    if (!k) return fw_reg_error();
     for (auto &c : updated) reg_set_sz(k, c.id, rule_to_string(c));
     reg_close(k);
     say("\nUpdated " + std::to_string(updated.size()) + " rule(s).\nOk.\n\n");
@@ -470,7 +479,12 @@ int advfirewall_set(const std::vector<str> &a, size_t i)
         const str &v = a[i + 2];
         DWORD on;
         if (ieq(v, "on")) on = 1; else if (ieq(v, "off")) on = 0; else if (ieq(v, "notconfigured")) on = 1; else { usage_error(); return 1; }
-        for (const Profile *p : ps) { HANDLE k = reg_open((str(POLICY_KEY) + "\\" + p->key).c_str(), true); reg_set_dword(k, "EnableFirewall", on); reg_close(k); }
+        for (const Profile *p : ps) {
+            HANDLE k = reg_open((str(POLICY_KEY) + "\\" + p->key).c_str(), true);
+            if (!k) return fw_reg_error();
+            reg_set_dword(k, "EnableFirewall", on);
+            reg_close(k);
+        }
         say("Ok.\n\n");
         return 0;
     }
@@ -527,6 +541,7 @@ int legacy_firewall(const std::vector<str> &a, size_t i)
         if (prog.empty() || ((add || set) && name.empty())) { usage_error(); return 1; }
         std::vector<Rule> rules = load_rules();
         HANDLE k = reg_open(RULES_KEY, true);
+        if (!k) return fw_reg_error();
         for (auto &r : rules) if (ieq(r.app, prog) && r.dir == "In") reg_delete(k, r.id);
         if (add || set) {
             Rule r; r.name = name; r.app = prog; r.active = !ieq(mode, "DISABLE");
@@ -548,6 +563,7 @@ int legacy_firewall(const std::vector<str> &a, size_t i)
         if (ieq(proto, "all")) protos = { 6, 17 }; else { int pr = proto_parse(proto); if (pr != 6 && pr != 17) { usage_error(); return 1; } protos = { pr }; }
         std::vector<Rule> rules = load_rules();
         HANDLE k = reg_open(RULES_KEY, true);
+        if (!k) return fw_reg_error();
         for (auto &r : rules) for (int pr : protos) if (r.protocol == pr && r.lport == port && r.dir == "In" && r.app.empty()) reg_delete(k, r.id);
         if (add || set) for (int pr : protos) {
             Rule r; r.name = name; r.protocol = pr; r.lport = port; r.active = !ieq(mode, "DISABLE");
@@ -564,7 +580,12 @@ int legacy_firewall(const std::vector<str> &a, size_t i)
         const str *ex = p.get("exceptions");
         if (!ex && p.bare.size() > 1) ex = &p.bare[1];
         if (ex && ieq(*ex, "disable")) return refuse_block();
-        for (auto &pf : PROFILES) { HANDLE k = reg_open((str(POLICY_KEY) + "\\" + pf.key).c_str(), true); reg_set_dword(k, "EnableFirewall", ieq(mode, "enable")); reg_close(k); }
+        for (auto &pf : PROFILES) {
+            HANDLE k = reg_open((str(POLICY_KEY) + "\\" + pf.key).c_str(), true);
+            if (!k) return fw_reg_error();
+            reg_set_dword(k, "EnableFirewall", ieq(mode, "enable"));
+            reg_close(k);
+        }
         deprecated_notice();
         say("Ok.\n\n");
         return 0;
@@ -634,6 +655,7 @@ int http_cmd(const std::vector<str> &a, size_t i)
         const str *user = p.get("user"), *sddl = p.get("sddl");
         if (!url || (!user && !sddl)) { say("\nThe parameter is incorrect.\n\n"); return 1; }
         HANDLE k = reg_open(URLACL_KEY, true);
+        if (!k) { say("\nUrl reservation add failed, Error: 5\nAccess is denied.\n\n"); return 1; }
         for (auto &v : reg_values(k)) if (ieq(v.name, *url)) { reg_close(k); say("\nUrl reservation add failed, Error: 183\nCannot create a file when that file already exists.\n\n"); return 1; }
         reg_set_sz(k, *url, sddl ? *sddl : "D:(A;;GX;;;" + *user + ")");
         reg_close(k);
@@ -643,6 +665,7 @@ int http_cmd(const std::vector<str> &a, size_t i)
     if (word(a[i], "delete")) {
         if (!url) { say("\nThe parameter is incorrect.\n\n"); return 1; }
         HANDLE k = reg_open(URLACL_KEY, true);
+        if (!k) { say("\nUrl reservation delete failed, Error: 5\nAccess is denied.\n\n"); return 1; }
         bool found = false;
         for (auto &v : reg_values(k)) if (ieq(v.name, *url)) { reg_delete(k, v.name); found = true; }
         reg_close(k);
@@ -699,11 +722,20 @@ int run(const std::vector<str> &a)
         else if (i < a.size() && word(a[i], "show")) r = advfirewall_show(a, i + 1);
         else if (i < a.size() && word(a[i], "reset") && i + 1 == a.size()) {
             HANDLE k = reg_open(RULES_KEY, true);
-            for (auto &v : reg_values(k)) reg_delete(k, v.name);
-            reg_close(k);
-            for (auto &p : PROFILES) { HANDLE pk = reg_open((str(POLICY_KEY) + "\\" + p.key).c_str(), true); reg_set_dword(pk, "EnableFirewall", 1); reg_close(pk); }
-            say("Ok.\n\n");
-            r = 0;
+            if (!k) {
+                r = fw_reg_error();
+            } else {
+                for (auto &v : reg_values(k)) reg_delete(k, v.name);
+                reg_close(k);
+                bool ok = true;
+                for (auto &p : PROFILES) {
+                    HANDLE pk = reg_open((str(POLICY_KEY) + "\\" + p.key).c_str(), true);
+                    if (!pk) { r = fw_reg_error(); ok = false; break; }
+                    reg_set_dword(pk, "EnableFirewall", 1);
+                    reg_close(pk);
+                }
+                if (ok) { say("Ok.\n\n"); r = 0; }
+            }
         }
     } else if (word(a[i], "firewall", 4)) r = legacy_firewall(a, i + 1);
     else if (word(a[i], "interface", 3)) r = interface_cmd(a, i + 1);
@@ -738,7 +770,11 @@ int netsh_main()
         else if (ieq(a[0], "-r")) { say("\nThe RPC server is unavailable.\n\n"); flush_out(); return 1; }
         else {
             char *x = tt_win_to_unix(a[1].c_str());
-            int fd = x ? open(x, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1; free(x);
+            int fd = -1;
+            if (x) {
+                do { fd = open(x, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
+            }
+            free(x);
             struct stat st{};
             FILE *f = nullptr;
             if (fd >= 0) {

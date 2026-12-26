@@ -25,6 +25,7 @@
 #include "util/file_url.h"
 #include "util/file_save.h"
 #include "util/pe_view.h"
+#include "util/try_alloc.h"
 #include <openssl/evp.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -2000,14 +2001,23 @@ static WINAPI BOOL tt_GetDeltaSignatureB(DELTA_FILE_TYPE_ FileTypeSet, DWORD Has
         tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
-    std::vector<uint8_t> copy;
+    constexpr SIZE_T kMaxDeltaSigBytes = 256u * 1024u * 1024u;
+    if (Source.uSize > kMaxDeltaSigBytes) {
+        tt_set_last_error(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+        return FALSE;
+    }
+    tt::TryBuf copy;
     if (Source.uSize) {
-        copy.assign((const uint8_t *)Source.lpcStart, (const uint8_t *)Source.lpcStart + Source.uSize);
-        DELTA_FILE_TYPE_ ft = detect_pe_filetype(copy.data(), copy.size(), FileTypeSet);
-        normalize_pe_inplace(copy.data(), copy.size(), ft);
+        if (!copy.append(Source.lpcStart, Source.uSize)) {
+            tt_set_last_error(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+            return FALSE;
+        }
+        uint8_t *buf = (uint8_t *)const_cast<char *>(copy.data());
+        DELTA_FILE_TYPE_ ft = detect_pe_filetype(buf, copy.size(), FileTypeSet);
+        normalize_pe_inplace(buf, copy.size(), ft);
     }
     DWORD alg = HashAlgId;
-    if (!delta_compute_hash(alg, copy.data(), copy.size(), *lpHash)) {
+    if (!delta_compute_hash(alg, (const uint8_t *)copy.data(), copy.size(), *lpHash)) {
         tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }

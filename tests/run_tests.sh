@@ -6952,6 +6952,7 @@ if fd>=0:
  while time.time()-t0<15 and not os.path.exists(os.path.join(d,\"unplug\")): time.sleep(0.02)
  os.close(fd)
 " "$D" & FP=$!; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D" prlimit --core=1 ../titania test_h14_siba4a_1440.exe; R=$?; touch "$D/unplug" 2>/dev/null; wait $FP 2>/dev/null; exit $R'
+run "test_h14_p6d_sys_1440 (Hunt-14 P6D system/services/CLI/satellites: H14P6D-1/2/4/5/7..16)" "TEST_H14_P6D_SYS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_p6d_sys_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

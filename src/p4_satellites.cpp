@@ -4269,6 +4269,8 @@ struct GenericClassFactory final : IClassFactory_sat {
     HRESULT WINAPI CreateInstance(tt::IUnknown *pOuter, const GUID &riid, void **ppv) override {
         if (clsid_ == CLSID_MimeHtmlProtocol_) return create_mime_html_protocol_agg(pOuter, riid, ppv);
         if (clsid_ == CLSID_StillImage_) return create_still_image_agg(pOuter, riid, ppv);
+        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+        *ppv = nullptr;
         if (pOuter) return (HRESULT)0x80040110; /* CLASS_E_NOAGGREGATION */
         return fn_(clsid_, riid, ppv);
     }

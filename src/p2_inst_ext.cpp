@@ -3944,6 +3944,7 @@ struct Pa19Lzxd {
                 }
             }
             if (cb) {
+                if (!tt_code_callable((const void *)cb)) return false;
                 BOOL cont;
                 { tt::AppCall app; cont = cb(cb_ctx, (ULONG)out_pos, (ULONG)dst_len); }
                 if (!cont) {
@@ -4041,6 +4042,8 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
     if (new_time_out && !tt_mem_writable(new_time_out, sizeof(FILETIME_)))
         return ERROR_INVALID_PARAMETER;
     if (!test_only && !tt_mem_writable(new_buf_ptr, sizeof(void *)))
+        return ERROR_INVALID_PARAMETER;
+    if (cb && !tt_code_callable((const void *)cb))
         return ERROR_INVALID_PARAMETER;
 
     uint32_t magic = 0;

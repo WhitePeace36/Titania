@@ -32,6 +32,7 @@
 #include "util/flock_ns.h"
 #include "util/pe_view.h"
 #include "util/stale_temp.h"
+#include "util/unwind_undo.h"
 #include <errno.h>
 #include <stdio.h>
 #include <fcntl.h>
@@ -339,11 +340,15 @@ static int run_stub_window(const WCHAR *cls, const WCHAR *title, DWORD style, co
     if (rcw) rcw(&wc);
     HWND hwnd = cw(0, cls, title, style, 0, 0, 320, 200, nullptr, nullptr, inst, nullptr);
     if (!hwnd) return 0;
-    uint64_t msg[8] = {};
-    while (gm(msg, nullptr, 0, 0) > 0) {
-        if (tm) tm(msg);
-        if (dm) dm(msg);
+    struct MsgBuf { uint64_t raw[8]; };
+    tt::GuestScratch<MsgBuf> msg;
+    if (!msg) return 0;
+    tt::UnwindUndo msg_undo(msg.heap ? (void *)msg.ptr : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+    while (gm(msg.get(), nullptr, 0, 0) > 0) {
+        if (tm) tm(msg.get());
+        if (dm) dm(msg.get());
     }
+    msg_undo.end();
     return 0;
 }
 static int tt_msinfo32_main(void)

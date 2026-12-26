@@ -732,12 +732,13 @@ static int wsh_main(bool is_cscript)
                     if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
                 }
                 if (hr >= 0 && !host->quitted) {
-                    as->SetScriptState(2 /* SCRIPTSTATE_CONNECTED */);
+                    hr = as->SetScriptState(2 /* SCRIPTSTATE_CONNECTED */);
                 }
                 host->end_of_script();
                 if (host->timed_out && is_cscript)
                     err(u"Script execution time was exceeded on script \"" + script_full + u"\".\nScript execution was terminated.\n");
                 if (host->quitted) exit_code = host->quit_code;
+                else if (hr < 0) exit_code = 1;
                 as->Close();
             } else {
                 as->Close();

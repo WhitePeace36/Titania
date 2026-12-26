@@ -11,6 +11,8 @@
 #include "istream.h"
 #include "util/ascii.h"
 #include "util/com_alloc.h"
+#include "util/call_refs.h"
+#include "util/com_box.h"
 #include "util/crc32.h"
 #include "util/endian.h"
 #include "util/guest_probe.h"
@@ -2017,15 +2019,23 @@ public:
     {
         if (!package || !stream) return E_POINTER;
         if (!tt_probe_com_iface(package, 5, true) || !tt_probe_com_iface(stream, 5, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        auto hold_com = [&](auto *p) {
+            using T = std::remove_pointer_t<decltype(p)>;
+            refs.hold(p, [](void *x) { tt::com_release_safe(static_cast<T *>(x)); });
+        };
+
         IOpcPartSet *partset = nullptr;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = package->GetPartSet(&partset); }
         if (hr < 0) return hr;
+        if (partset) hold_com(partset);
         if (!tt_probe_com_iface(partset, 8, true)) return E_FAIL;
         IOpcRelationshipSet *pkg_rels = nullptr;
         { tt::AppCall app; hr = package->GetRelationshipSet(&pkg_rels); }
-        if (hr < 0) { tt::AppCall app; partset->Release(); return hr; }
-        if (!tt_probe_com_iface(pkg_rels, 10, true)) { tt::AppCall app; partset->Release(); return E_FAIL; }
+        if (hr < 0) return hr;
+        if (pkg_rels) hold_com(pkg_rels);
+        if (!tt_probe_com_iface(pkg_rels, 10, true)) return E_FAIL;
 
         std::vector<ZipEntry> entries;
         std::string ct_xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
@@ -2039,19 +2049,22 @@ public:
             HRESULT rhr = E_FAIL;
             { tt::AppCall app; rhr = rs->GetEnumerator(&re); }
             if (rhr < 0) return rhr;
-            if (!tt_probe_com_iface(re, 7, true)) return E_FAIL;
+            if (re) hold_com(re);
+            if (!tt_probe_com_iface(re, 7, true)) { if (re) refs.undo(re); return E_FAIL; }
             BOOL any = FALSE;
-            { tt::AppCall app; rhr = re->MoveNext(&any); re->Release(); }
+            { tt::AppCall app; rhr = re->MoveNext(&any); }
+            refs.undo(re);
             if (rhr < 0 || !any) return rhr;
             IStream_ *rst = nullptr;
             { tt::AppCall app; rhr = rs->GetRelationshipsContentStream(&rst); }
             if (rhr < 0) return rhr;
+            if (rst) hold_com(rst);
             ZipEntry ze;
             ze.name = zip_path;
             ze.compression = OPC_COMPRESSION_NORMAL_;
             size_t rem = total_uncomp < PackageBudget::LIMIT ? (size_t)(PackageBudget::LIMIT - total_uncomp) : 0;
             rhr = read_stream_all(rst, ze.raw, rem < (128u << 20) ? rem : (128u << 20));
-            if (tt_probe_com_iface(rst, 3, true)) { tt::AppCall app; rst->Release(); }
+            if (rst) refs.undo(rst);
             if (rhr < 0) return rhr;
             total_uncomp += ze.raw.size();
             has_rels = true;
@@ -2060,11 +2073,13 @@ public:
         };
 
         hr = collect_rels(pkg_rels, "_rels/.rels");
-        { tt::AppCall app; pkg_rels->Release(); }
-        if (hr < 0) { tt::AppCall app; partset->Release(); return hr; }
+        refs.undo(pkg_rels);
+        if (hr < 0) return hr;
 
         IOpcPartEnumerator *pe = nullptr;
-        { tt::AppCall app; hr = partset->GetEnumerator(&pe); partset->Release(); }
+        { tt::AppCall app; hr = partset->GetEnumerator(&pe); }
+        if (hr >= 0 && pe) hold_com(pe);
+        refs.undo(partset);
         if (hr < 0) return hr;
         if (!tt_probe_com_iface(pe, 7, true)) return E_FAIL;
 
@@ -2075,7 +2090,8 @@ public:
             IOpcPart *part = nullptr;
             { tt::AppCall app; hr = pe->GetCurrent(&part); }
             if (hr < 0) break;
-            if (!tt_probe_com_iface(part, 8, true)) { hr = E_FAIL; break; }
+            if (part) hold_com(part);
+            if (!tt_probe_com_iface(part, 8, true)) { hr = E_FAIL; if (part) refs.undo(part); break; }
 
             IOpcPartUri *puri = nullptr;
             WCHAR *ctype_w = nullptr;
@@ -2083,13 +2099,14 @@ public:
             IStream_ *cst = nullptr;
             IOpcRelationshipSet *prels = nullptr;
 
-            {
-                tt::AppCall app;
-                hr = part->GetName(&puri);
-                if (hr >= 0) hr = part->GetContentType(&ctype_w);
-                if (hr >= 0) hr = part->GetCompressionOptions(&comp);
-                if (hr >= 0) hr = part->GetContentStream(&cst);
-            }
+            { tt::AppCall app; hr = part->GetName(&puri); }
+            if (puri) hold_com(puri);
+            if (hr >= 0) { tt::AppCall app; hr = part->GetContentType(&ctype_w); }
+            if (ctype_w) refs.hold(ctype_w, [](void *x) { tt_CoTaskMemFree(x); });
+            if (hr >= 0) { tt::AppCall app; hr = part->GetCompressionOptions(&comp); }
+            if (hr >= 0) { tt::AppCall app; hr = part->GetContentStream(&cst); }
+            if (cst) hold_com(cst);
+
             if (hr >= 0) {
                 std::u16string raw_u16;
                 if (get_uri_raw_u16(puri, raw_u16) && !raw_u16.empty()) {
@@ -2113,10 +2130,12 @@ public:
                     }
                     HRESULT rhr = E_FAIL;
                     if (hr >= 0) { tt::AppCall app; rhr = part->GetRelationshipSet(&prels); }
+                    if (prels) hold_com(prels);
                     if (hr >= 0 && rhr == S_OK && prels) {
                         IOpcPartUri *ruri = nullptr;
                         HRESULT uhr = E_FAIL;
                         if (tt_probe_com_iface(puri, 29, true)) { tt::AppCall app; uhr = puri->GetRelationshipsPartUri(&ruri); }
+                        if (ruri) hold_com(ruri);
                         if (uhr == S_OK && ruri) {
                             std::u16string rraw;
                             if (get_uri_raw_u16(ruri, rraw) && !rraw.empty()) {
@@ -2124,19 +2143,19 @@ public:
                                 if (!rname.empty() && rname[0] == '/') rname.erase(0, 1);
                                 hr = collect_rels(prels, rname);
                             }
-                            if (tt_probe_com_iface(ruri, 3, true)) { tt::AppCall app; ruri->Release(); }
                         }
-                        if (tt_probe_com_iface(prels, 3, true)) { tt::AppCall app; prels->Release(); }
+                        if (ruri) refs.undo(ruri);
                     }
+                    if (prels) refs.undo(prels);
                 }
             }
-            if (cst && tt_probe_com_iface(cst, 3, true)) { tt::AppCall app; cst->Release(); }
-            if (ctype_w) tt_CoTaskMemFree(ctype_w);
-            if (puri && tt_probe_com_iface(puri, 3, true)) { tt::AppCall app; puri->Release(); }
-            { tt::AppCall app; part->Release(); }
+            if (cst) refs.undo(cst);
+            if (ctype_w) refs.undo(ctype_w);
+            if (puri) refs.undo(puri);
+            refs.undo(part);
             if (hr < 0) break;
         }
-        { tt::AppCall app; pe->Release(); }
+        refs.undo(pe);
         if (hr < 0) return hr;
 
         if (has_rels) {

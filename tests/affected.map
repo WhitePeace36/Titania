@@ -14429,3 +14429,19 @@ src/wgi.cpp                          ^test_h14_siba4a_1440\b
 src/winmm_mci.cpp                    ^test_h14_siba4a_1440\b
 src/wmvcore.cpp                      ^test_h14_siba4a_1440\b
 tests/test_h14_siba4a_1440.c         ^test_h14_siba4a_1440\b
+# test_h14_p6d_sys_1440: Hunt-14 P6D system/services/CLI/satellites (H14P6D-1/2/4/5/7..16)
+src/difxapi.cpp                      ^test_h14_p6d_sys_1440\b
+src/builtin_programs.cpp             ^test_h14_p6d_sys_1440\b
+src/hnetcfg.cpp                      ^test_h14_p6d_sys_1440\b
+src/p3_nobuiltin_c.cpp               ^test_h14_p6d_sys_1440\b
+src/opcservices.cpp                  ^test_h14_p6d_sys_1440\b
+src/dpa.cpp                          ^test_h14_p6d_sys_1440\b
+src/p2_inst_ext.cpp                  ^test_h14_p6d_sys_1440\b
+src/lnk.cpp                          ^test_h14_p6d_sys_1440\b
+src/p3_zero_empty.cpp                ^test_h14_p6d_sys_1440\b
+src/regsvr32.cpp                     ^test_h14_p6d_sys_1440\b
+src/cli_wscript_exe.cpp              ^test_h14_p6d_sys_1440\b
+src/p4_satellites.cpp                ^test_h14_p6d_sys_1440\b
+src/fusion.cpp                       ^test_h14_p6d_sys_1440\b
+src/netsh.cpp                        ^test_h14_p6d_sys_1440\b
+tests/test_h14_p6d_sys_1440.c        ^test_h14_p6d_sys_1440\b

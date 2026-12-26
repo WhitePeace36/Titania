@@ -164,11 +164,13 @@ tt_wstr link_info_path(const Reader &r, size_t o, size_t size)
     uint32_t hdr = r.u32(o + 4), flags = r.u32(o + 8);
     if (!(flags & 1)) return tt_wstr();   /* network-only targets are not resolved */
     uint32_t lbp = r.u32(o + 16), cps = r.u32(o + 24);
+    uint32_t lbp_u = (hdr >= 0x24 && size >= 0x24) ? r.u32(o + 28) : 0;
+    uint32_t cps_u = (hdr >= 0x24 && size >= 0x24) ? r.u32(o + 32) : 0;
     tt_wstr base, suffix;
-    if (hdr >= 0x24 && r.u32(o + 28)) base = r.wide(o + r.u32(o + 28), end);
-    else if (lbp) base = r.ansi(o + lbp, end);
-    if (hdr >= 0x24 && r.u32(o + 32)) suffix = r.wide(o + r.u32(o + 32), end);
-    else if (cps) suffix = r.ansi(o + cps, end);
+    if (lbp_u) { if (lbp_u < size) base = r.wide(o + lbp_u, end); }
+    else if (lbp && lbp < size) base = r.ansi(o + lbp, end);
+    if (cps_u) { if (cps_u < size) suffix = r.wide(o + cps_u, end); }
+    else if (cps && cps < size) suffix = r.ansi(o + cps, end);
     if (!suffix.empty() && !base.empty() && base.back() != '\\') base += u'\\';
     return base + suffix;
 }

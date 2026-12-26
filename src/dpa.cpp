@@ -174,7 +174,7 @@ static WINAPI DPA *tt_DPA_Clone(DPA *src, DPA *dst)
 /* a stable sort, as Windows' merge sort */
 static WINAPI BOOL tt_DPA_Sort(DPA *d, dpa_compare_t cmp, LPARAM lp)
 {
-    if (!d || !cmp || d->count < 0) return FALSE;
+    if (!d || !cmp || !tt_code_callable((const void *)cmp) || d->count < 0) return FALSE;
     if (d->count <= 1) return TRUE;
     if (!d->ptrs || d->count > (1 << 24)) return FALSE;
     return tt::merge_sort(d->ptrs, (size_t)d->count, [&](void *a, void *b) {
@@ -184,7 +184,7 @@ static WINAPI BOOL tt_DPA_Sort(DPA *d, dpa_compare_t cmp, LPARAM lp)
 }
 static WINAPI int tt_DPA_Search(DPA *d, void *find, int start, dpa_compare_t cmp, LPARAM lp, UINT opts)
 {
-    if (!d || !cmp || !find || d->count < 0 || (d->count > 0 && !d->ptrs)) return -1;
+    if (!d || !cmp || !tt_code_callable((const void *)cmp) || !find || d->count < 0 || (d->count > 0 && !d->ptrs)) return -1;
     if (opts & 1 /* DPAS_SORTED */) {
         int l = 0, r = d->count - 1;
         while (r >= l) {
@@ -214,14 +214,19 @@ static WINAPI int tt_DPA_Search(DPA *d, void *find, int start, dpa_compare_t cmp
 }
 static WINAPI void tt_DPA_EnumCallback(DPA *d, enum_t f, void *data)
 {
-    if (!d || !f || d->count <= 0 || !d->ptrs) return;
+    if (!d || !f || !tt_code_callable((const void *)f) || d->count <= 0 || !d->ptrs) return;
     for (int i = 0; i < d->count; i++) {
         int cont;
         { tt::AppCall app; cont = f(d->ptrs[i], data); }
         if (!cont) return;
     }
 }
-static WINAPI void tt_DPA_DestroyCallback(DPA *d, enum_t f, void *data) { tt_DPA_EnumCallback(d, f, data); tt_DPA_Destroy(d); }
+static WINAPI void tt_DPA_DestroyCallback(DPA *d, enum_t f, void *data)
+{
+    if (!d) return;
+    if (f && tt_code_callable((const void *)f)) tt_DPA_EnumCallback(d, f, data);
+    tt_DPA_Destroy(d);
+}
 static WINAPI ULONGLONG tt_DPA_GetSize(DPA *d) { return d ? sizeof *d + (ULONGLONG)d->max * sizeof(void *) : 0; }
 /* DPA_Merge: both arrays sorted by cmp (DPAM_SORTED: already); items of 2 not in 1 are inserted
  * (DPAM_UNION) or items of 1 not in 2 deleted (DPAM_INTERSECT); matching ones are merged */
@@ -229,7 +234,8 @@ static WINAPI BOOL tt_DPA_Merge(DPA *d1, DPA *d2, DWORD flags, dpa_compare_t cmp
 {
     enum { DPAM_SORTED = 1, DPAM_NORMAL = 2, DPAM_UNION = 4, DPAM_INTERSECT = 8 };
     enum { DPAMM_MERGE = 1, DPAMM_DELETE = 2, DPAMM_INSERT = 3 };
-    if (!d1 || !d2 || !cmp || !merge || d1->count < 0 || d2->count < 0 ||
+    if (!d1 || !d2 || !cmp || !merge || !tt_code_callable((const void *)cmp) || !tt_code_callable((const void *)merge) ||
+        d1->count < 0 || d2->count < 0 ||
         (d1->count > 0 && !d1->ptrs) || (d2->count > 0 && !d2->ptrs)) return FALSE;
     if (!(flags & DPAM_SORTED)) {
         if (!tt_DPA_Sort(d1, cmp, lp) || !tt_DPA_Sort(d2, cmp, lp)) return FALSE;
@@ -478,14 +484,19 @@ static WINAPI BOOL tt_DSA_DeleteItem(DSA *d, int i)
 static WINAPI BOOL tt_DSA_DeleteAllItems(DSA *d) { if (!d) return FALSE; d->count = 0; return TRUE; }
 static WINAPI void tt_DSA_EnumCallback(DSA *d, enum_t f, void *data)
 {
-    if (!d || !f || d->count <= 0 || !d->data) return;
+    if (!d || !f || !tt_code_callable((const void *)f) || d->count <= 0 || !d->data) return;
     for (int i = 0; i < d->count; i++) {
         int cont;
         { tt::AppCall app; cont = f((BYTE *)d->data + (size_t)i * d->item_size, data); }
         if (!cont) return;
     }
 }
-static WINAPI void tt_DSA_DestroyCallback(DSA *d, enum_t f, void *data) { tt_DSA_EnumCallback(d, f, data); tt_DSA_Destroy(d); }
+static WINAPI void tt_DSA_DestroyCallback(DSA *d, enum_t f, void *data)
+{
+    if (!d) return;
+    if (f && tt_code_callable((const void *)f)) tt_DSA_EnumCallback(d, f, data);
+    tt_DSA_Destroy(d);
+}
 static WINAPI DSA *tt_DSA_Clone(DSA *d)
 {
     if (!d) return nullptr;
@@ -500,7 +511,7 @@ static WINAPI ULONGLONG tt_DSA_GetSize(DSA *d) { return d ? sizeof *d + (ULONGLO
 /* ---- strings: Str_SetPtr replaces *dst with a copy (NULL frees it) ---- */
 static WINAPI BOOL tt_Str_SetPtrW(WCHAR **dst, const WCHAR *src)
 {
-    if (!dst) return FALSE;
+    if (!dst || !tt_mem_writable(dst, sizeof(*dst))) return FALSE;
     WCHAR *n = nullptr;
     if (src) {
         size_t len = 0;
@@ -517,7 +528,7 @@ static WINAPI BOOL tt_Str_SetPtrW(WCHAR **dst, const WCHAR *src)
 }
 static WINAPI BOOL tt_Str_SetPtrA(char **dst, const char *src)
 {
-    if (!dst) return FALSE;
+    if (!dst || !tt_mem_writable(dst, sizeof(*dst))) return FALSE;
     char *n = nullptr;
     if (src) {
         size_t len = 0, bytes = 0;
