@@ -14260,3 +14260,13 @@ src/rtl.cpp                          ^test_h14h_ntdll_1440\b
 src/rtl_ext.cpp                      ^test_h14h_ntdll_1440\b
 src/rtl_path.cpp                     ^test_h14h_ntdll_1440\b
 tests/test_h14h_ntdll_1440.c         ^test_h14h_ntdll_1440\b
+# test_h14k_ctrls_1440: Hunt-14 P5B common controls, RichEdit, ComDlg
+src/comctl32.cpp                     ^test_h14k_ctrls_1440\b
+src/controls.cpp                     ^test_h14k_ctrls_1440\b
+src/treeview.cpp                     ^test_h14k_ctrls_1440\b
+src/toolbar.cpp                      ^test_h14k_ctrls_1440\b
+src/tab.cpp                          ^test_h14k_ctrls_1440\b
+src/richedit.cpp                     ^test_h14k_ctrls_1440\b
+src/richedit_rtf.cpp                 ^test_h14k_ctrls_1440\b
+src/comdlg.cpp                       ^test_h14k_ctrls_1440\b
+tests/test_h14k_ctrls_1440.c         ^test_h14k_ctrls_1440\b

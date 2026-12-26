@@ -701,9 +701,18 @@ LRESULT WINAPI tab_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1330: set_cur_focus(t, (int)wp); return 0;   /* TCM_SETCURFOCUS */
     case 0x1331: {   /* TCM_SETMINTABWIDTH: the old width */
         int o = t->min_w;
-        if (o < 0) { window_dc d(h, false); gdi g(d.dc); HANDLE of = g.select(tab_font(t));
-                     UI("gdi32", GetTextMetricsW, BOOL (WINAPI *)(HDC, TEXTMETRICW_ *)); TEXTMETRICW_ tm = {}; GetTextMetricsW_(d.dc, &tm); g.select(of);
-                     o = tm.tmAveCharWidth * MIN_CHAR_LENGTH + t->hpad * 2; }
+        if (o < 0) {
+            TEXTMETRICW_ tm = {};
+            window_dc d(h, false);
+            if (d.dc) {
+                gdi g(d.dc);
+                HANDLE of = g.select(tab_font(t));
+                UI("gdi32", GetTextMetricsW, BOOL (WINAPI *)(HDC, TEXTMETRICW_ *));
+                GetTextMetricsW_(d.dc, &tm);
+                g.select(of);
+            }
+            o = tm.tmAveCharWidth * MIN_CHAR_LENGTH + t->hpad * 2;
+        }
         t->min_w = (int)lp;
         set_bounds(t); if (ref.alive()) redraw(t);
         return o;

@@ -158,6 +158,7 @@ static std::u16string from_param(const listbox *b, LPARAM lp)
     if (!lp) return u"";
     if (!b->ansi) return std::u16string((const char16_t *)lp);
     WCHAR *w = tt_acp2w((const char *)lp, -1);   /* an ANSI list box: the ANSI code page */
+    if (!w) return u"";
     std::u16string s((const char16_t *)w);
     free(w);
     return s;
@@ -166,18 +167,26 @@ static int text_out(const listbox *b, const std::u16string &s, LPARAM lp)
 {
     if (b->ansi) {
         char *u = tt_w2acp((const WCHAR *)s.c_str(), -1);
+        if (!u) return 0;
         size_t n = strlen(u);
-        if (lp) memcpy((char *)lp, u, n + 1);
+        if (lp) {
+            if (!tt_mem_writable((void *)lp, n + 1)) { free(u); return LB_ERR; }
+            memcpy((char *)lp, u, n + 1);
+        }
         free(u);
         return (int)n;
     }
-    if (lp) memcpy((void *)lp, s.c_str(), (s.size() + 1) * 2);
+    if (lp) {
+        if (!tt_mem_writable((void *)lp, (s.size() + 1) * 2)) return LB_ERR;
+        memcpy((void *)lp, s.c_str(), (s.size() + 1) * 2);
+    }
     return (int)s.size();
 }
 static int text_len(const listbox *b, const std::u16string &s)
 {
     if (!b->ansi) return (int)s.size();
     char *u = tt_w2acp((const WCHAR *)s.c_str(), -1);
+    if (!u) return 0;
     int n = (int)strlen(u);
     free(u);
     return n;
@@ -527,6 +536,7 @@ static int lb_dir(listbox *b, UINT attrs, LPARAM lp)
     auto add_u16 = [&](const std::u16string &s) -> int {
         if (b->ansi) {
             char *u = tt_w2acp((const WCHAR *)s.c_str(), -1);
+            if (!u) return LB_ERR;
             int r = insert(b, -1, (LPARAM)u, true);
             free(u);
             return r;
@@ -1284,6 +1294,11 @@ bool tt_window_update_region(HWND h, pixman_region32_t *out, bool erase);   /* u
 static WINAPI BOOL tt_GetUpdateRect(HWND h, RECT *r, BOOL erase)
 {
     tt_window *w = tt_window_get(h);
+    if (r && !tt_mem_writable(r, sizeof(*r))) {
+        if (!w && !tt_xwin_owner(h, NULL)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        else tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     pixman_region32_t u; pixman_region32_init(&u);
     if (!tt_window_update_region(h, &u, erase)) {
         pixman_region32_fini(&u);

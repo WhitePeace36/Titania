@@ -31,6 +31,7 @@
 #include "util/endian.h"
 #include "util/guest_probe.h"
 #include "util/take_msg.h"
+#include "util/unwind_undo.h"
 #include <vector>
 
 using namespace tt_ui;
@@ -559,17 +560,52 @@ void invalidate_button(toolbar *t, int i) { if (i >= 0 && i < (int)t->buttons.si
 
 /* ---- buttons ---- */
 
+std::u16string tb_text_in(const void *p, bool ansi)
+{
+    if (!p || p == LPSTR_TEXTCALLBACK_) return u"";
+    if (!ansi) {
+        size_t n = 0;
+        if (!tt_safe_cwcsnlen((const WCHAR *)p, 65536, &n)) return u"";
+        return std::u16string((const char16_t *)p, n);
+    }
+    size_t n = 0;
+    if (!tt_safe_cstrnlen((const char *)p, 65536, &n)) return u"";
+    std::string tmp((const char *)p, n);
+    tt::A16 w(tmp.c_str());
+    return w.c_str() ? std::u16string((const char16_t *)w.c_str()) : std::u16string();
+}
+int tb_text_out(const std::u16string &s, void *buf, int n, bool ansi)
+{
+    if (!buf || n <= 0) return 0;
+    if (!ansi) {
+        int k = (int)s.size() < n - 1 ? (int)s.size() : n - 1;
+        if (!tt_mem_writable(buf, (size_t)(k + 1) * 2)) return 0;
+        if (k) memcpy(buf, s.data(), (size_t)k * 2);
+        ((WCHAR *)buf)[k] = 0;
+        return k;
+    }
+    tt::A8 u((const WCHAR *)s.c_str());
+    if (!u.c_str()) return 0;
+    int len = (int)strlen(u.c_str()), k = len < n - 1 ? len : n - 1;
+    if (!tt_mem_writable(buf, (size_t)k + 1)) return 0;
+    if (k) memcpy(buf, u.c_str(), (size_t)k);
+    ((char *)buf)[k] = 0;
+    return k;
+}
+
 bool add_buttons(toolbar *t, int at, int n, const BYTE *src, bool ansi)
 {
-    if (!src || n < 0) return false;
+    if (!src || n < 0 || n > 65536 || t->buttons.size() + (size_t)n > 65536) return false;
     if (at < 0 || at > (int)t->buttons.size()) at = (int)t->buttons.size();
     UINT step = t->struct_size >= offsetof(TBBUTTON_, dwData) ? t->struct_size : sizeof(TBBUTTON_);
+    size_t total = 0;
+    if (!tt::checked_mul((size_t)n, (size_t)step, &total) || total > (16u << 20) || (total && !tt_mem_readable(src, total))) return false;
     bool need_recalc = !t->strings.empty();
     for (int k = 0; k < n; k++) {
         TBBUTTON_ tb = {};
-        memcpy(&tb, src + (size_t)k * step, std::min<size_t>(step, sizeof tb));
+        const BYTE *p = src + (size_t)k * step;
+        memcpy(&tb, p, std::min<size_t>(step, sizeof tb));
         if (step >= 20 && step < sizeof tb) {   /* the old 20-byte TBBUTTON (32-bit): dwData and iString right after fsStyle and two reserved bytes */
-            const BYTE *p = src + (size_t)k * step;
             tb.dwData = tt_rd32_le(p + 12); tb.iString = (INT_PTR)(int32_t)tt_rd32_le(p + 16);
         }
         button b;
@@ -577,7 +613,7 @@ bool add_buttons(toolbar *t, int at, int n, const BYTE *src, bool ansi)
         if (is_sep(b)) {   /* Win11 26100: a separator keeps no string; a <= 0 width becomes the default */
             if (b.image <= 0) b.image = SEPARATOR_WIDTH;
             b.str = -1;
-        } else if (tb.iString != -1 && (ULONG_PTR)tb.iString >= 0x10000) { b.text = std::make_unique<std::u16string>(text_in((const void *)tb.iString, ansi)); need_recalc = true; }
+        } else if (tb.iString != -1 && (ULONG_PTR)tb.iString >= 0x10000) { b.text = std::make_unique<std::u16string>(tb_text_in((const void *)tb.iString, ansi)); need_recalc = true; }
         else { b.str = tb.iString; }
         t->buttons.insert(t->buttons.begin() + at + k, std::move(b));
     }
@@ -774,9 +810,26 @@ int add_strings(toolbar *t, HINSTANCE inst, LPARAM lp, bool ansi)
             else cur += (char16_t)buf[i];
         }
     } else if (ansi) {
-        for (const char *p = (const char *)lp; *p; p += strlen(p) + 1) t->strings.push_back(text_in(p, true));
+        const char *p = (const char *)lp;
+        if (!tt_mem_readable(p, 1)) return -1;
+        size_t total = 0, cnt = 0;
+        while (cnt < 4096 && total < 65536 && tt_mem_readable(p, 1) && *p) {
+            size_t sl = 0;
+            if (!tt_safe_cstrnlen(p, 65536 - total, &sl)) break;
+            std::string tmp(p, sl);
+            t->strings.push_back(tb_text_in(tmp.c_str(), true));
+            p += sl + 1; total += sl + 1; cnt++;
+        }
     } else {
-        for (const char16_t *p = (const char16_t *)lp; *p; p += std::char_traits<char16_t>::length(p) + 1) t->strings.push_back(p);
+        const WCHAR *p = (const WCHAR *)lp;
+        if (!tt_mem_readable(p, sizeof(WCHAR))) return -1;
+        size_t total = 0, cnt = 0;
+        while (cnt < 4096 && total < 65536 && tt_mem_readable(p, sizeof(WCHAR)) && *p) {
+            size_t sl = 0;
+            if (!tt_safe_cwcsnlen(p, 65536 - total, &sl)) break;
+            t->strings.emplace_back((const char16_t *)p, sl);
+            p += sl + 1; total += sl + 1; cnt++;
+        }
     }
     if ((int)t->strings.size() > first || was_empty) {
         calc(t);
@@ -795,7 +848,7 @@ int add_strings(toolbar *t, HINSTANCE inst, LPARAM lp, bool ansi)
 
 LRESULT get_button_info(toolbar *t, WPARAM id, TBBUTTONINFO_ *bi, bool ansi)
 {
-    if (!bi || bi->cbSize != sizeof(TBBUTTONINFO_)) return -1;
+    if (!bi || !tt_mem_writable(bi, sizeof(TBBUTTONINFO_)) || bi->cbSize != sizeof(TBBUTTONINFO_)) return -1;
     int i = index_of(t, (int)id, bi->dwMask & TBIF_BYINDEX);
     if (i < 0) return -1;
     button &b = t->buttons[(size_t)i];
@@ -806,27 +859,33 @@ LRESULT get_button_info(toolbar *t, WPARAM id, TBBUTTONINFO_ *bi, bool ansi)
     if (bi->dwMask & TBIF_STATE) bi->fsState = b.state;
     if (bi->dwMask & TBIF_STYLE) bi->fsStyle = b.style;
     if ((bi->dwMask & TBIF_TEXT) && bi->pszText) {   /* only the button's own text, not the string list */
-        if (b.text) text_out(*b.text, bi->pszText, bi->cchText, ansi);
-        else if (bi->cchText > 0) { if (ansi) *(char *)bi->pszText = 0; else *(WCHAR *)bi->pszText = 0; }
+        if (b.text) tb_text_out(*b.text, bi->pszText, bi->cchText, ansi);
+        else if (bi->cchText > 0 && tt_mem_writable(bi->pszText, ansi ? 1 : sizeof(WCHAR))) {
+            if (ansi) *(char *)bi->pszText = 0; else *(WCHAR *)bi->pszText = 0;
+        }
     }
     return i;
 }
 LRESULT set_button_info(toolbar *t, WPARAM id, const TBBUTTONINFO_ *bi, bool ansi)
 {
-    if (!bi || bi->cbSize != sizeof(TBBUTTONINFO_)) return FALSE;
-    int i = index_of(t, (int)id, bi->dwMask & TBIF_BYINDEX);
+    if (!bi || !tt_mem_readable(bi, sizeof(TBBUTTONINFO_))) return FALSE;
+    TBBUTTONINFO_ snap = {};
+    memcpy(&snap, bi, sizeof(snap));
+    if (snap.cbSize != sizeof(TBBUTTONINFO_)) return FALSE;
+    int i = index_of(t, (int)id, snap.dwMask & TBIF_BYINDEX);
     if (i < 0) return FALSE;
-    if ((bi->dwMask & TBIF_COMMAND) && (i = set_id(t, i, bi->idCommand)) < 0) return TRUE;
+    if ((snap.dwMask & TBIF_COMMAND) && (i = set_id(t, i, snap.idCommand)) < 0) return TRUE;
+    if (t->dead || i >= (int)t->buttons.size()) return TRUE;
     button &b = t->buttons[(size_t)i];
     bool relayout_needed = false;
-    if (bi->dwMask & TBIF_IMAGE) b.image = bi->iImage;
-    if (bi->dwMask & TBIF_LPARAM) b.data = bi->lParam;
-    if (bi->dwMask & TBIF_SIZE) { b.cx = bi->cx; relayout_needed = true; }
-    if (bi->dwMask & TBIF_STATE) { if ((b.state ^ bi->fsState) & TBSTATE_HIDDEN) relayout_needed = true; b.state = bi->fsState; }
-    if (bi->dwMask & TBIF_STYLE) { b.style = bi->fsStyle; relayout_needed = true; }
-    if (bi->dwMask & TBIF_TEXT) {
-        if (bi->pszText == LPSTR_TEXTCALLBACK_ || !bi->pszText) { b.text.reset(); b.str = -1; }
-        else b.text = std::make_unique<std::u16string>(text_in(bi->pszText, ansi));
+    if (snap.dwMask & TBIF_IMAGE) b.image = snap.iImage;
+    if (snap.dwMask & TBIF_LPARAM) b.data = snap.lParam;
+    if (snap.dwMask & TBIF_SIZE) { b.cx = snap.cx; relayout_needed = true; }
+    if (snap.dwMask & TBIF_STATE) { if ((b.state ^ snap.fsState) & TBSTATE_HIDDEN) relayout_needed = true; b.state = snap.fsState; }
+    if (snap.dwMask & TBIF_STYLE) { b.style = snap.fsStyle; relayout_needed = true; }
+    if (snap.dwMask & TBIF_TEXT) {
+        if (snap.pszText == LPSTR_TEXTCALLBACK_ || !snap.pszText) { b.text.reset(); b.str = -1; }
+        else b.text = std::make_unique<std::u16string>(tb_text_in(snap.pszText, ansi));
         relayout_needed = true;
     }
     if (relayout_needed) relayout(t); else invalidate_button(t, i);
@@ -836,6 +895,7 @@ LRESULT set_button_info(toolbar *t, WPARAM id, const TBBUTTONINFO_ *bi, bool ans
 /* TTN_GETDISPINFO from our tooltip: TBN_GETINFOTIP, the button text, else the parent's answer */
 LRESULT tip_text(toolbar *t, NMHDR_ *nm, bool ansi_tip)
 {
+    if (!nm || !tt_mem_writable(nm, ansi_tip ? sizeof(NMTTDISPINFOA_) : sizeof(NMTTDISPINFOW_))) return 0;
     int i = index_of(t, (int)nm->idFrom, false);
     if (i < 0) return 0;
     button &b = t->buttons[(size_t)i];
@@ -844,12 +904,12 @@ LRESULT tip_text(toolbar *t, NMHDR_ *nm, bool ansi_tip)
         WCHAR buf[1025] = {};
         NMTBGETINFOTIP_ g = {}; g.pszText = buf; g.cchTextMax = 1024; g.iItem = b.id; g.lParam = (LPARAM)b.data;
         tb_notify(t, &g.hdr, TBN_GETINFOTIPW);
-        if (g.pszText && *(WCHAR *)g.pszText) s = text_in(g.pszText, false);
+        if (g.pszText && tt_mem_readable(g.pszText, sizeof(WCHAR)) && *(WCHAR *)g.pszText) s = tb_text_in(g.pszText, false);
     } else {
         char buf[1025] = {};
         NMTBGETINFOTIP_ g = {}; g.pszText = buf; g.cchTextMax = 1024; g.iItem = b.id; g.lParam = (LPARAM)b.data;
         tb_notify(t, &g.hdr, TBN_GETINFOTIPA);
-        if (g.pszText && *(char *)g.pszText) s = text_in(g.pszText, true);
+        if (g.pszText && tt_mem_readable(g.pszText, 1) && *(char *)g.pszText) s = tb_text_in(g.pszText, true);
     }
     if (t->dead) return 0;
     if (s.empty() && (t->ex & TBSTYLE_EX_MIXEDBUTTONS) && (i = index_of(t, (int)nm->idFrom, false)) >= 0 && !(t->buttons[(size_t)i].style & BTNS_SHOWTEXT)) {
@@ -858,7 +918,7 @@ LRESULT tip_text(toolbar *t, NMHDR_ *nm, bool ansi_tip)
     }
     static thread_local std::u16string keep;   /* longer than the 80-character buffer */
     if (!s.empty()) {
-        if (ansi_tip) { NMTTDISPINFOA_ *di = (NMTTDISPINFOA_ *)nm; text_out(s, di->szText, 80, true); di->lpszText = di->szText; }
+        if (ansi_tip) { NMTTDISPINFOA_ *di = (NMTTDISPINFOA_ *)nm; tb_text_out(s, di->szText, 80, true); di->lpszText = di->szText; }
         else { NMTTDISPINFOW_ *di = (NMTTDISPINFOW_ *)nm; keep = s; di->lpszText = (void *)keep.c_str(); }
         return 0;
     }
@@ -867,14 +927,14 @@ LRESULT tip_text(toolbar *t, NMHDR_ *nm, bool ansi_tip)
         NMTTDISPINFOW_ *di = (NMTTDISPINFOW_ *)nm;
         if (t->unicode) {
             LRESULT r = send(t->notify, 0x004E, nm->idFrom, (LPARAM)di);
-            if (di->lpszText && ((ULONG_PTR)di->lpszText < 0x10000 || *(WCHAR *)di->lpszText)) return r;
+            if (di->lpszText && ((ULONG_PTR)di->lpszText < 0x10000 || (tt_mem_readable(di->lpszText, sizeof(WCHAR)) && *(WCHAR *)di->lpszText))) return r;
         }
         NMTTDISPINFOA_ a = {};
         a.hdr = di->hdr; a.hdr.code = (UINT)TTN_GETDISPINFOA; a.lpszText = a.szText; a.hinst = di->hinst; a.uFlags = di->uFlags; a.lParam = di->lParam;
         LRESULT r = send(t->notify, 0x004E, nm->idFrom, (LPARAM)&a);
         di->hinst = a.hinst;
         if ((ULONG_PTR)a.lpszText < 0x10000) di->lpszText = a.lpszText;
-        else { keep = text_in(a.lpszText, true); di->lpszText = (void *)keep.c_str(); }
+        else { keep = tb_text_in(a.lpszText, true); di->lpszText = (void *)keep.c_str(); }
         return r;
     }
     return send(t->notify, 0x004E, nm->idFrom, (LPARAM)nm);
@@ -1046,18 +1106,35 @@ BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
         ns.cButtons = n;
         tb_notify(t, &ns.hdr, TBN_SAVE);
         if (t->dead) return FALSE;
-        bool own_buf = false;
+        struct HeapUndo { HANDLE heap; void *ptr; };
+        HeapUndo hu = { heap, nullptr };
+        tt::UnwindUndo buf_undo(&hu, [](void *x) {
+            auto *u = static_cast<HeapUndo *>(x);
+            if (u->ptr) {
+                UI("kernel32", HeapFree, BOOL (WINAPI *)(HANDLE, DWORD, void *));
+                HeapFree_(u->heap, 0, u->ptr);
+                u->ptr = nullptr;
+            }
+        });
+        DWORD *orig_buf = nullptr;
+        UINT orig_cb = 0;
         if (!ns.pData) {
-            ns.pData = (DWORD *)HeapAlloc_(heap, 8 /* HEAP_ZERO_MEMORY */, ns.cbData ? ns.cbData : 4);
-            if (!ns.pData) return FALSE;
-            ns.pCurrent = ns.pData;
-            own_buf = true;
+            orig_cb = ns.cbData ? ns.cbData : 4;
+            orig_buf = (DWORD *)HeapAlloc_(heap, 8 /* HEAP_ZERO_MEMORY */, orig_cb);
+            if (!orig_buf) { buf_undo.end(); return FALSE; }
+            hu.ptr = orig_buf;
+            ns.pData = orig_buf;
+            ns.pCurrent = orig_buf;
         }
-        auto free_buf = [&]() { if (own_buf && ns.pData) HeapFree_(heap, 0, ns.pData); };
+        auto free_buf = [&]() {
+            buf_undo.end();
+            if (hu.ptr) { HeapFree_(heap, 0, hu.ptr); hu.ptr = nullptr; }
+        };
         for (int i = 0; i < n && i < (int)t->buttons.size(); i++) {
             const button &b = t->buttons[(size_t)i];
             DWORD id = (is_sep(b) && b.id == 0) ? ((b.state & TBSTATE_HIDDEN) ? 0xFFFFFFFEu : 0xFFFFFFFFu) : (DWORD)b.id;
-            if (!in_bounds(ns.pData, ns.cbData, ns.pCurrent) || (!own_buf && !tt_mem_writable(ns.pCurrent, sizeof(DWORD)))) {
+            bool is_orig = orig_buf && ns.pData == orig_buf && ns.cbData <= orig_cb;
+            if (!in_bounds(ns.pData, ns.cbData, ns.pCurrent) || (!is_orig && !tt_mem_writable(ns.pCurrent, sizeof(DWORD)))) {
                 free_buf();
                 return FALSE;
             }
@@ -1067,7 +1144,8 @@ BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
             tb_notify(t, &ns.hdr, TBN_SAVE);
             if (t->dead) { free_buf(); return FALSE; }
         }
-        if (!own_buf && ns.cbData && (!ns.pData || !tt_mem_readable(ns.pData, ns.cbData))) return FALSE;
+        bool is_orig = orig_buf && ns.pData == orig_buf && ns.cbData <= orig_cb;
+        if (ns.cbData && (!ns.pData || (!is_orig && !tt_mem_readable(ns.pData, ns.cbData)))) { free_buf(); return FALSE; }
         HANDLE key = nullptr;
         BOOL ok = FALSE;
         if (RegCreateKeyExW_(hkr, (const WCHAR *)subkey.c_str(), 0, nullptr, 0, 0x20006 /* KEY_WRITE */, nullptr, &key, nullptr) == 0) {
@@ -1080,7 +1158,7 @@ BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
         HANDLE key = nullptr;
         if (RegOpenKeyExW_(hkr, (const WCHAR *)subkey.c_str(), 0, 0x20019 /* KEY_READ */, &key) != 0) return FALSE;
         DWORD type = 0, cb = 0;
-        if (RegQueryValueExW_(key, (const WCHAR *)valname.c_str(), nullptr, &type, nullptr, &cb) != 0 || type != 3 || cb < sizeof(DWORD)) {
+        if (RegQueryValueExW_(key, (const WCHAR *)valname.c_str(), nullptr, &type, nullptr, &cb) != 0 || type != 3 || cb < sizeof(DWORD) || cb > (16u << 20)) {
             RegCloseKey_(key);
             return FALSE;
         }
@@ -1090,6 +1168,20 @@ BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
             HeapFree_(heap, 0, buf); RegCloseKey_(key); return FALSE;
         }
         RegCloseKey_(key);
+        struct HeapUndo { HANDLE heap; void *ptr; };
+        HeapUndo hu = { heap, buf };
+        tt::UnwindUndo buf_undo(&hu, [](void *x) {
+            auto *u = static_cast<HeapUndo *>(x);
+            if (u->ptr) {
+                UI("kernel32", HeapFree, BOOL (WINAPI *)(HANDLE, DWORD, void *));
+                HeapFree_(u->heap, 0, u->ptr);
+                u->ptr = nullptr;
+            }
+        });
+        auto free_buf = [&]() {
+            buf_undo.end();
+            if (hu.ptr) { HeapFree_(heap, 0, hu.ptr); hu.ptr = nullptr; }
+        };
         NMTBRESTORE_ nr = {};
         nr.pData = buf;
         nr.pCurrent = buf;
@@ -1097,14 +1189,20 @@ BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
         nr.iItem = -1;
         nr.cButtons = (int)(cb / sizeof(DWORD));
         nr.cbBytesPerRecord = sizeof(DWORD);
-        if (tb_notify(t, &nr.hdr, TBN_RESTORE) || t->dead) { HeapFree_(heap, 0, buf); return FALSE; }
-        int count = nr.cButtons;
+        if (tb_notify(t, &nr.hdr, TBN_RESTORE) || t->dead) { free_buf(); return FALSE; }
+        int max_btns = (int)std::min<size_t>((size_t)nr.cbData / sizeof(DWORD), 65536u);
+        int count = std::clamp(nr.cButtons, 0, max_btns);
+        const DWORD *base_data = nr.pData;
+        uintptr_t min_cur = (uintptr_t)nr.pData;
         for_each_button(t, tooltip_del);
+        if (t->dead) { free_buf(); return FALSE; }
         t->buttons.clear();
         t->hot = t->down = -1;
         for (int i = 0; i < count && !t->dead; i++) {
-            if (!in_bounds(nr.pData, nr.cbData, nr.pCurrent) || !tt_mem_readable(nr.pCurrent, sizeof(DWORD))) break;
+            if (nr.pData != base_data || !in_bounds(nr.pData, nr.cbData, nr.pCurrent) ||
+                (uintptr_t)nr.pCurrent < min_cur || !tt_mem_readable(nr.pCurrent, sizeof(DWORD))) break;
             DWORD id = *nr.pCurrent++;
+            min_cur = (uintptr_t)nr.pCurrent;
             nr.iItem = i;
             memset(&nr.tbButton, 0, sizeof nr.tbButton);
             if ((int)id < 0) {
@@ -1117,7 +1215,7 @@ BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
                 nr.tbButton.idCommand = (int)id;
             }
             tb_notify(t, &nr.hdr, TBN_RESTORE);
-            if (t->dead) { HeapFree_(heap, 0, buf); return FALSE; }
+            if (t->dead) { free_buf(); return FALSE; }
             button b;
             b.image = nr.tbButton.iBitmap; b.id = nr.tbButton.idCommand;
             b.state = nr.tbButton.fsState; b.style = nr.tbButton.fsStyle;
@@ -1126,7 +1224,7 @@ BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
             t->buttons.push_back(std::move(b));
             tooltip_add(t, t->buttons.back());
         }
-        HeapFree_(heap, 0, buf);
+        free_buf();
         if (t->dead) return FALSE;
         NMHDR_ adj = {};
         tb_notify(t, &adj, TBN_BEGINADJUST);
@@ -1338,8 +1436,10 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 22: if ((int)wp < 0 || wp >= t->buttons.size()) return FALSE; delete_button(t, (int)wp); return TRUE;   /* TB_DELETEBUTTON */
     case 0x0400 + 23: {   /* TB_GETBUTTON */
         if ((int)wp < 0 || wp >= t->buttons.size() || !lp) return FALSE;
+        size_t copy_sz = std::min<size_t>(t->struct_size, sizeof(TBBUTTON_));
+        if (copy_sz && !tt_mem_writable((void *)lp, copy_sz)) return FALSE;
         TBBUTTON_ tb; fill_tbbutton(t, t->buttons[wp], &tb);
-        memcpy((void *)lp, &tb, std::min<size_t>(t->struct_size, sizeof tb));
+        if (copy_sz) memcpy((void *)lp, &tb, copy_sz);
         return TRUE;
     }
     case 0x0400 + 24: return (LRESULT)t->buttons.size();   /* TB_BUTTONCOUNT */
@@ -1430,8 +1530,18 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         std::u16string e;
         if (!s) s = &e;
         int len = (int)s->size();
-        if (ansi) { tt::A8 u((const WCHAR *)s->c_str()); len = (int)strlen(u.c_str()); if (lp) memcpy((void *)lp, u.c_str(), (size_t)len + 1); }
-        else if (lp) memcpy((void *)lp, s->c_str(), (s->size() + 1) * 2);
+        if (ansi) {
+            tt::A8 u((const WCHAR *)s->c_str());
+            if (!u.c_str()) return -1;
+            len = (int)strlen(u.c_str());
+            if (lp) {
+                if (!tt_mem_writable((void *)lp, (size_t)len + 1)) return -1;
+                memcpy((void *)lp, u.c_str(), (size_t)len + 1);
+            }
+        } else if (lp) {
+            if (!tt_mem_writable((void *)lp, (s->size() + 1) * 2)) return -1;
+            memcpy((void *)lp, s->c_str(), (s->size() + 1) * 2);
+        }
         return len;
     }
     case 0x0400 + 46: {   /* TB_REPLACEBITMAP */
@@ -1594,8 +1704,12 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (m == 0x0400 + 92) ansi = true;
         int idx = UI_HIWORD(wp), len = UI_LOWORD(wp);
         if (idx < 0 || idx >= (int)t->strings.size()) return -1;
-        if (!lp) return (LRESULT)t->strings[(size_t)idx].size();
-        return text_out(t->strings[(size_t)idx], (void *)lp, len, ansi);
+        if (!lp) {
+            if (!ansi) return (LRESULT)t->strings[(size_t)idx].size();
+            tt::A8 u((const WCHAR *)t->strings[(size_t)idx].c_str());
+            return u.c_str() ? (LRESULT)strlen(u.c_str()) : -1;
+        }
+        return tb_text_out(t->strings[(size_t)idx], (void *)lp, len, ansi);
     }
     case 0x0400 + 96: t->list_gap = (int)wp; refresh(t); return 0;   /* TB_SETLISTGAP */
     case 0x0400 + 101: {   /* TB_GETMETRICS */
@@ -1666,6 +1780,14 @@ static WINAPI HANDLE tt_CreateMappedBitmap(HINSTANCE inst, INT_PTR id, UINT flag
     COLORMAP_ def[4] = { { 0x000000, syscolor(COLOR_BTNTEXT) }, { 0x808080, syscolor(COLOR_BTNSHADOW) }, { 0xC0C0C0, syscolor(COLOR_BTNFACE) },
                          { 0xFFFFFF, syscolor(COLOR_BTNHIGHLIGHT) } };
     if (!map) { map = def; nmaps = 4; }
+    else if (nmaps > 0) {
+        size_t map_bytes = 0;
+        if (nmaps > 4096 || !tt::checked_mul((size_t)nmaps, sizeof(COLORMAP_), &map_bytes) || !tt_mem_readable(map, map_bytes)) {
+            UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
+            DeleteObject_(bmp);
+            return nullptr;
+        }
+    }
     struct DIBSECTION_ { LONG type, width, height, widthBytes; WORD planes, bpp; void *bits; } ds = {};
     UI("gdi32", GetObjectW, int (WINAPI *)(HANDLE, int, void *));
     if (GetObjectW_(bmp, sizeof ds, &ds) && ds.bits && ds.bpp == 32) {

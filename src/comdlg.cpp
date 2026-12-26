@@ -307,12 +307,15 @@ namespace {
 /* the path of a shell item, ours or anyone's (through its file system path) */
 wstr item_path(IShellItem_ *si)
 {
-    if (!si) return wstr();
+    if (!si || !tt_probe_com_iface(si, 6, true)) return wstr();
     WCHAR *p = nullptr;
-    if (si->GetDisplayName(0x80058000 /* SIGDN_FILESYSPATH */, &p) < 0 || !p) return wstr();
-    wstr r = p;
+    HRESULT hr;
+    { tt::AppCall app; hr = si->GetDisplayName(0x80058000 /* SIGDN_FILESYSPATH */, &p); }
+    if (hr < 0 || !p) return wstr();
+    std::u16string tmp;
+    bool ok = tt_read_guest_wstr(p, tmp, 65536, false);
     tt_CoTaskMemFree(p);
-    return r;
+    return ok ? wstr((const WCHAR *)tmp.data(), tmp.size()) : wstr();
 }
 
 HRESULT item_out(const wstr &path, const GUID &iid, void **out)
@@ -824,6 +827,7 @@ __thread DWORD dlg_error;
 struct OfnHeadlessState {
     LONG refs = 1;
     OFN *ofn = nullptr;
+    DWORD flags = 0;
     bool wide = true;
     bool done = false;
     bool ok = false;
@@ -899,14 +903,14 @@ static LRESULT WINAPI ofn_headless_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARA
     OfnHeadlessState *st = gwl ? (OfnHeadlessState *)gwl(hwnd, -21 /* GWLP_USERDATA */) : nullptr;
     if (st) {
         StatePin<OfnHeadlessState> pin(st);
-        if (msg == 0x0024 /* WM_GETMINMAXINFO */ && lp && st->ofn && (st->ofn->Flags & OFN_ENABLESIZING)) {
+        if (msg == 0x0024 /* WM_GETMINMAXINFO */ && lp && (st->flags & OFN_ENABLESIZING)) {
             if (!tt_mem_writable((void *)lp, 10 * sizeof(LONG))) return 0;
             LONG *mmi = (LONG *)lp;
             mmi[6] = st->min_w; /* ptMinTrackSize.x */
             mmi[7] = st->min_h; /* ptMinTrackSize.y */
             return 0;
         }
-        if (msg == 0x0005 /* WM_SIZE */ && st->ofn && (st->ofn->Flags & OFN_ENABLESIZING) && st->last_cw > 0) {
+        if (msg == 0x0005 /* WM_SIZE */ && (st->flags & OFN_ENABLESIZING) && st->last_cw > 0) {
             int cw = (int)(short)(lp & 0xFFFFu), ch = (int)(short)((lp >> 16) & 0xFFFFu);
             int dx = cw - st->last_cw, dy = ch - st->last_ch;
             st->last_cw = cw; st->last_ch = ch;
@@ -993,38 +997,65 @@ static LRESULT WINAPI ofn_headless_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARA
 TT_IMAGE_PROCS("user32", wndproc_ofn_headless_u32, (void *)ofn_headless_wndproc)
 TT_IMAGE_PROCS("comdlg32", wndproc_ofn_headless, (void *)ofn_headless_wndproc)
 
-wstr str_in(const void *p, bool wide) { if (!p) return wstr(); if (wide) return wstr((const WCHAR *)p); return to_wa((const char *)p); }
+wstr str_in(const void *p, bool wide)
+{
+    if (!p) return wstr();
+    if (wide) {
+        std::u16string tmp;
+        return tt_read_guest_wstr((const WCHAR *)p, tmp, 65536, false) ? wstr((const WCHAR *)tmp.data(), tmp.size()) : wstr();
+    }
+    std::string tmp;
+    return tt_read_guest_astr((const char *)p, tmp, 65536, false) ? to_wa(tmp) : wstr();
+}
 /* "Name\0spec\0Name\0spec\0\0" */
 std::vector<std::pair<wstr, wstr>> filter_pairs(const void *p, bool wide)
 {
     std::vector<std::pair<wstr, wstr>> out;
     if (!p) return out;
+    size_t total = 0;
     if (wide) {
         const WCHAR *s = (const WCHAR *)p;
-        while (*s) { wstr n = s; s += n.size() + 1; if (!*s) break; wstr sp = s; s += sp.size() + 1; out.push_back({ n, sp }); }
+        while (out.size() < 4096 && total < 65536 && tt_mem_readable(s, sizeof(WCHAR)) && *s) {
+            size_t n1 = 0, n2 = 0;
+            if (!tt_safe_cwcsnlen(s, 65536 - total, &n1)) break;
+            wstr n(s, n1); s += n1 + 1; total += n1 + 1;
+            if (total >= 65536 || !tt_mem_readable(s, sizeof(WCHAR)) || !*s) break;
+            if (!tt_safe_cwcsnlen(s, 65536 - total, &n2)) break;
+            wstr sp(s, n2); s += n2 + 1; total += n2 + 1;
+            out.push_back({ std::move(n), std::move(sp) });
+        }
     } else {
         const char *s = (const char *)p;
-        while (*s) { std::string n = s; s += n.size() + 1; if (!*s) break; std::string sp = s; s += sp.size() + 1; out.push_back({ to_wa(n), to_wa(sp) }); }
+        while (out.size() < 4096 && total < 65536 && tt_mem_readable(s, 1) && *s) {
+            size_t n1 = 0, n2 = 0;
+            if (!tt_safe_cstrnlen(s, 65536 - total, &n1)) break;
+            std::string n(s, n1); s += n1 + 1; total += n1 + 1;
+            if (total >= 65536 || !tt_mem_readable(s, 1) || !*s) break;
+            if (!tt_safe_cstrnlen(s, 65536 - total, &n2)) break;
+            std::string sp(s, n2); s += n2 + 1; total += n2 + 1;
+            out.push_back({ to_wa(n), to_wa(sp) });
+        }
     }
     return out;
 }
 /* writes a wide or ANSI string with its terminator; false if it does not fit in n characters */
 bool str_out(void *buf, DWORD n, const wstr &s, bool wide, size_t *written)
 {
+    if (!buf || !n) return false;
     if (wide) {
-        if (s.size() + 1 > n) return false;
+        if (s.size() + 1 > n || !tt_mem_writable(buf, (s.size() + 1) * 2)) return false;
         memcpy(buf, s.c_str(), (s.size() + 1) * 2);
         if (written) *written = s.size();
         return true;
     }
     std::string a = to_a(s.c_str());
-    if (a.size() + 1 > n) return false;
+    if (a.size() + 1 > n || !tt_mem_writable(buf, a.size() + 1)) return false;
     memcpy(buf, a.c_str(), a.size() + 1);
     if (written) *written = a.size();
     return true;
 }
 
-BOOL file_dialog_headless(OFN *o, bool save, bool wide, const std::vector<std::pair<wstr, wstr>> &pairs, const wstr &start_dir, const wstr &initial)
+BOOL file_dialog_headless(OFN *o, const OFN &snap, DWORD struct_sz, bool save, bool wide, const std::vector<std::pair<wstr, wstr>> &pairs, const wstr &start_dir, const wstr &initial)
 {
     typedef WORD (WINAPI *reg_t)(const void *);
     typedef HWND (WINAPI *cw_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *);
@@ -1073,6 +1104,7 @@ BOOL file_dialog_headless(OFN *o, bool save, bool wide, const std::vector<std::p
     auto *st = new (std::nothrow) OfnHeadlessState();
     if (!st) { if (ole_hr >= 0 && ole_uninit) ole_uninit(); dlg_error = CDERR_DIALOGFAILURE; return FALSE; }
     st->ofn = o;
+    st->flags = snap.Flags;
     st->wide = wide;
     st->ole_inited = (ole_hr >= 0);
     st->folder = start_dir;
@@ -1084,10 +1116,10 @@ BOOL file_dialog_headless(OFN *o, bool save, bool wide, const std::vector<std::p
     }
     tt::UnwindUndo unwind_guard(static_cast<void *>(st), ofn_headless_unwind);
 
-    DWORD wstyle = 0x80000000u /* WS_POPUP */ | ((o->Flags & OFN_ENABLESIZING) ? 0x00040000u /* WS_THICKFRAME */ : 0u);
-    int init_w = (o->Flags & OFN_ENABLESIZING) ? 420 : 400;
-    int init_h = (o->Flags & OFN_ENABLESIZING) ? 320 : 300;
-    HWND w = cw(0, cls, str_in(o->lpstrTitle, wide).c_str(), wstyle, 0, 0, init_w, init_h, o->hwndOwner, nullptr, nullptr, nullptr);
+    DWORD wstyle = 0x80000000u /* WS_POPUP */ | ((snap.Flags & OFN_ENABLESIZING) ? 0x00040000u /* WS_THICKFRAME */ : 0u);
+    int init_w = (snap.Flags & OFN_ENABLESIZING) ? 420 : 400;
+    int init_h = (snap.Flags & OFN_ENABLESIZING) ? 320 : 300;
+    HWND w = cw(0, cls, str_in(snap.lpstrTitle, wide).c_str(), wstyle, 0, 0, init_w, init_h, snap.hwndOwner, nullptr, nullptr, nullptr);
     if (!w) {
         bool do_ole = st->ole_inited;
         st->ole_inited = false;
@@ -1107,7 +1139,7 @@ BOOL file_dialog_headless(OFN *o, bool save, bool wide, const std::vector<std::p
     HWND tb = cw(0, (const WCHAR *)u"ToolbarWindow32", (const WCHAR *)u"", 0x50000000u /* WS_CHILD|WS_VISIBLE */, 0, 0, 200, 24, w, (HANDLE)(uintptr_t)0x04A0, nullptr, nullptr);
     if (tb && smw) smw(tb, 0x0400 + 60 /* TB_SETMAXTEXTROWS */, 0, 0);
     HWND edit = nullptr;
-    if (o->lStructSize > OFN_SIZE_400) {
+    if (struct_sz > OFN_SIZE_400) {
         edit = cw(0, (const WCHAR *)u"ComboBox", initial.c_str(), 0x50000002u /* WS_CHILD|WS_VISIBLE|CBS_DROPDOWN */, 10, 10, 200, 24, w, (HANDLE)(uintptr_t)0x047c, nullptr, nullptr);
     } else {
         edit = cw(0, (const WCHAR *)u"Edit", initial.c_str(), 0x50000000u /* WS_CHILD|WS_VISIBLE */, 10, 10, 200, 24, w, (HANDLE)(uintptr_t)0x0480, nullptr, nullptr);
@@ -1117,26 +1149,26 @@ BOOL file_dialog_headless(OFN *o, bool save, bool wide, const std::vector<std::p
     st->cmb1 = cmb1;
     if (cmb1 && smw) {
         for (auto &pr : pairs) smw(cmb1, 0x0143 /* CB_ADDSTRING */, 0, (LPARAM)pr.first.c_str());
-        int fi = o->nFilterIndex >= 1 && o->nFilterIndex <= pairs.size() ? (int)o->nFilterIndex - 1 : (!pairs.empty() ? 0 : -1);
+        int fi = snap.nFilterIndex >= 1 && snap.nFilterIndex <= pairs.size() ? (int)snap.nFilterIndex - 1 : (!pairs.empty() ? 0 : -1);
         if (fi >= 0) smw(cmb1, 0x014E /* CB_SETCURSEL */, (WPARAM)fi, 0);
     }
 
     HWND child = nullptr;
     bool custom_tmpl = false;
-    if ((o->Flags & OFN_ENABLETEMPLATEHANDLE) && o->hInstance) {
+    if ((snap.Flags & OFN_ENABLETEMPLATEHANDLE) && snap.hInstance) {
         if (auto fn = (cdip_t)tt_builtin_lookup("user32", wide ? "CreateDialogIndirectParamW" : "CreateDialogIndirectParamA"))
-            child = fn(nullptr, (const void *)o->hInstance, w, o->lpfnHook, (LPARAM)o);
+            child = fn(nullptr, (const void *)snap.hInstance, w, snap.lpfnHook, (LPARAM)o);
         custom_tmpl = (child != nullptr);
-    } else if ((o->Flags & OFN_ENABLETEMPLATE) && o->hInstance && o->lpTemplateName) {
+    } else if ((snap.Flags & OFN_ENABLETEMPLATE) && snap.hInstance && snap.lpTemplateName) {
         if (auto fn = (cdp_t)tt_builtin_lookup("user32", wide ? "CreateDialogParamW" : "CreateDialogParamA"))
-            child = fn(o->hInstance, o->lpTemplateName, w, o->lpfnHook, (LPARAM)o);
+            child = fn(snap.hInstance, snap.lpTemplateName, w, snap.lpfnHook, (LPARAM)o);
         custom_tmpl = (child != nullptr);
     }
     if (!child) {
         struct alignas(4) MinDlgTmpl { DWORD style, ex; WORD cdit; short x, y, cx, cy; WORD menu, cls, title; };
         MinDlgTmpl tmpl = { 0x40000400u /* WS_CHILD|DS_CONTROL */, 0, 0, 0, 0, 100, 40, 0, 0, 0 };
         if (auto fn = (cdip_t)tt_builtin_lookup("user32", wide ? "CreateDialogIndirectParamW" : "CreateDialogIndirectParamA"))
-            child = fn(nullptr, &tmpl, w, o->lpfnHook, (LPARAM)o);
+            child = fn(nullptr, &tmpl, w, snap.lpfnHook, (LPARAM)o);
     }
     if (custom_tmpl && child) {
         struct RectCd { LONG left, top, right, bottom; };
@@ -1178,7 +1210,7 @@ BOOL file_dialog_headless(OFN *o, bool save, bool wide, const std::vector<std::p
         nm.code = (UINT)-603 /* CDN_FOLDERCHANGE */;
         if (!st->done) sm(child, 0x004E /* WM_NOTIFY */, 0, (LPARAM)&nm);
     }
-    if (!st->done && (o->Flags & OFN_ENABLESIZING)) {
+    if (!st->done && (snap.Flags & OFN_ENABLESIZING)) {
         uint64_t packed = __atomic_load_n(&g_ofn_saved_delta, __ATOMIC_RELAXED);
         int sdw = (int)(uint32_t)(packed >> 32);
         int sdh = (int)(uint32_t)(packed & 0xffffffffu);
@@ -1216,7 +1248,7 @@ BOOL file_dialog_headless(OFN *o, bool save, bool wide, const std::vector<std::p
     st->host = nullptr;
     st->ofn = nullptr;
     if (hw && !st->destroyed) {
-        if (o->Flags & OFN_ENABLESIZING) {
+        if (snap.Flags & OFN_ENABLESIZING) {
             struct RectCd { LONG left, top, right, bottom; };
             RectCd wrc = {};
             if (auto gwr = (BOOL (WINAPI *)(HWND, RectCd *))tt_builtin_lookup("user32", "GetWindowRect"); gwr && gwr(hw, &wrc)) {
@@ -1250,32 +1282,33 @@ BOOL file_dialog_headless(OFN *o, bool save, bool wide, const std::vector<std::p
         full += chosen_name;
     } else full = chosen_name;
 
-    if (save && o->lpstrDefExt && !has_extension(name_part(full))) {
-        int fi = o->nFilterIndex >= 1 && o->nFilterIndex <= pairs.size() ? (int)o->nFilterIndex - 1 : (!pairs.empty() ? 0 : -1);
+    if (save && snap.lpstrDefExt && !has_extension(name_part(full))) {
+        int fi = snap.nFilterIndex >= 1 && snap.nFilterIndex <= pairs.size() ? (int)snap.nFilterIndex - 1 : (!pairs.empty() ? 0 : -1);
         bool suppress = false;
         wstr ext = fi >= 0 ? ofn_filter_ext(pairs[fi].second, &suppress) : wstr();
-        if (ext.empty() && !suppress) ext = str_in(o->lpstrDefExt, wide);
+        if (ext.empty() && !suppress) ext = str_in(snap.lpstrDefExt, wide);
         if (!ext.empty() && ext[0] == '.') ext.erase(0, 1);
         if (!ext.empty()) full += (const WCHAR *)u"." + ext;
     }
 
     wstr fname = name_part(full);
     size_t off = last_sep(full) == wstr::npos ? 0 : last_sep(full) + 1;
+    if (!tt_mem_writable(o, struct_sz)) { dlg_error = CDERR_DIALOGFAILURE; return FALSE; }
     o->nFileOffset = (WORD)(wide ? off : to_a(full.substr(0, off).c_str()).size());
     size_t dot = fname.rfind(u'.');
     o->nFileExtension = (WORD)(dot == wstr::npos ? 0 : (wide ? off + dot + 1 : to_a(full.substr(0, off + dot + 1).c_str()).size()));
 
-    if (o->lpstrFile && o->nMaxFile) {
+    if (snap.lpstrFile && snap.nMaxFile) {
         size_t need = wide ? full.size() + 1 : to_a(full.c_str()).size() + 1;
-        if (need > o->nMaxFile) {
+        if (need > snap.nMaxFile) {
             dlg_error = FNERR_BUFFERTOOSMALL;
-            if (o->nMaxFile >= 2 / (wide ? 2 : 1)) *(WORD *)o->lpstrFile = (WORD)need;
+            if (snap.nMaxFile >= 2 / (wide ? 2 : 1) && tt_mem_writable(snap.lpstrFile, sizeof(WORD))) *(WORD *)snap.lpstrFile = (WORD)need;
             return FALSE;
         }
-        str_out(o->lpstrFile, o->nMaxFile, full, wide, nullptr);
+        str_out(snap.lpstrFile, snap.nMaxFile, full, wide, nullptr);
     }
-    if (o->lpstrFileTitle && o->nMaxFileTitle) str_out(o->lpstrFileTitle, o->nMaxFileTitle, fname, wide, nullptr);
-    if (!(o->Flags & OFN_NOCHANGEDIR)) {
+    if (snap.lpstrFileTitle && snap.nMaxFileTitle) str_out(snap.lpstrFileTitle, snap.nMaxFileTitle, fname, wide, nullptr);
+    if (!(snap.Flags & OFN_NOCHANGEDIR)) {
         wstr d0 = dir_part(full);
         if (!d0.empty()) ((BOOL (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "SetCurrentDirectoryW"))(d0.c_str());
     }
@@ -1299,32 +1332,37 @@ bool confirm_replace(HWND owner, const wstr &name)
 BOOL file_dialog(OFN *o, bool save, bool wide)
 {
     dlg_error = 0;
-    if (!o) { dlg_error = CDERR_INITIALIZATION; tt_set_last_error(0); return FALSE; }
-    if (o->lStructSize != sizeof(OFN) && o->lStructSize != OFN_SIZE_400) { dlg_error = CDERR_STRUCTSIZE; return FALSE; }
-    bool has_hook = (o->Flags & OFN_ENABLEHOOK) && o->lpfnHook;
-    if ((!o->lpstrFile || !o->nMaxFile) && !has_hook) { dlg_error = CDERR_INITIALIZATION; return FALSE; }
-    if ((o->Flags & (OFN_ENABLEHOOK | OFN_ENABLETEMPLATE)) && !has_hook) TT_FIXME("file dialog hooks/templates are not supported by the portal dialog\n");
-    auto pairs = filter_pairs(o->lpstrFilter, wide);
+    if (!o || !tt_mem_readable(o, sizeof(DWORD))) { dlg_error = CDERR_INITIALIZATION; tt_set_last_error(0); return FALSE; }
+    DWORD struct_sz = 0;
+    memcpy(&struct_sz, o, sizeof(struct_sz));
+    if (struct_sz != sizeof(OFN) && struct_sz != OFN_SIZE_400) { dlg_error = CDERR_STRUCTSIZE; return FALSE; }
+    if (!tt_mem_writable(o, struct_sz)) { dlg_error = CDERR_INITIALIZATION; return FALSE; }
+    OFN snap = {};
+    memcpy(&snap, o, struct_sz);
+    bool has_hook = (snap.Flags & OFN_ENABLEHOOK) && snap.lpfnHook;
+    if ((!snap.lpstrFile || !snap.nMaxFile) && !has_hook) { dlg_error = CDERR_INITIALIZATION; return FALSE; }
+    if ((snap.Flags & (OFN_ENABLEHOOK | OFN_ENABLETEMPLATE)) && !has_hook) TT_FIXME("file dialog hooks/templates are not supported by the portal dialog\n");
+    auto pairs = filter_pairs(snap.lpstrFilter, wide);
     /* the starting folder and name: lpstrFile may hold a path */
-    wstr initial = (o->lpstrFile && o->nMaxFile) ? str_in(o->lpstrFile, wide) : wstr();
+    wstr initial = (snap.lpstrFile && snap.nMaxFile) ? str_in(snap.lpstrFile, wide) : wstr();
     if (!initial.empty() && (initial.back() == '\\' || initial.back() == '/')) {
         dlg_error = FNERR_INVALIDFILENAME;
         return FALSE;
     }
-    wstr dir = str_in(o->lpstrInitialDir, wide);
+    wstr dir = str_in(snap.lpstrInitialDir, wide);
     if (!initial.empty() && last_sep(initial) != wstr::npos) { if (dir.empty()) dir = dir_part(initial); initial = name_part(initial); }
     if (dir.empty()) {   /* a longer directory returns the size it needs and leaves cwd untouched */
         WCHAR cwd[1024] = {};
         DWORD n = ((DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetCurrentDirectoryW"))(1024, cwd);
         if (n && n < 1024) dir = cwd;
     }
-    if (has_hook) return file_dialog_headless(o, save, wide, pairs, dir, initial);
+    if (has_hook) return file_dialog_headless(o, snap, struct_sz, save, wide, pairs, dir, initial);
 
     tt_portal_request req;
     req.kind = save ? tt_portal_request::SAVE : tt_portal_request::OPEN;
-    req.owner = o->hwndOwner;
-    req.title = to_u(str_in(o->lpstrTitle, wide).c_str());
-    req.multiple = !save && (o->Flags & OFN_ALLOWMULTISELECT);
+    req.owner = snap.hwndOwner;
+    req.title = to_u(str_in(snap.lpstrTitle, wide).c_str());
+    req.multiple = !save && (snap.Flags & OFN_ALLOWMULTISELECT);
     std::vector<wstr> exts;
     for (auto &pr : pairs) {
         tt_portal_filter f; f.name = to_u(pr.first.c_str());
@@ -1333,7 +1371,7 @@ BOOL file_dialog(OFN *o, bool save, bool wide)
         exts.push_back(ext);
         req.filters.push_back(f);
     }
-    if (o->nFilterIndex >= 1 && o->nFilterIndex <= req.filters.size()) req.current_filter = (int)o->nFilterIndex - 1;
+    if (snap.nFilterIndex >= 1 && snap.nFilterIndex <= req.filters.size()) req.current_filter = (int)snap.nFilterIndex - 1;
     else if (!req.filters.empty()) req.current_filter = 0;
     /* GetFullPathName drops the dots of a "\\?\" name too */
     if (!dir.empty()) req.current_folder = unix_of(tt_win_path_is_prefixed(dir.c_str()) ? dir : full_path(dir.c_str()));
@@ -1349,9 +1387,9 @@ BOOL file_dialog(OFN *o, bool save, bool wide)
         if (r == TT_PORTAL_CANCELLED) return FALSE;
         if (r != TT_PORTAL_OK) { dlg_error = CDERR_DIALOGFAILURE; return FALSE; }
         const std::string returned = paths[0];
-        if (save && o->lpstrDefExt && !has_extension(name_part(to_w(paths[0])))) {   /* the default extension, or the chosen filter's */
+        if (save && snap.lpstrDefExt && !has_extension(name_part(to_w(paths[0])))) {   /* the default extension, or the chosen filter's */
             int fi = chosen >= 0 ? chosen : req.current_filter;
-            wstr ext = fi >= 0 && fi < (int)exts.size() && !exts[fi].empty() ? exts[fi] : str_in(o->lpstrDefExt, wide);
+            wstr ext = fi >= 0 && fi < (int)exts.size() && !exts[fi].empty() ? exts[fi] : str_in(snap.lpstrDefExt, wide);
             if (!ext.empty()) paths[0] += "." + to_u(ext.c_str());
         }
         files.clear();
@@ -1361,13 +1399,14 @@ BOOL file_dialog(OFN *o, bool save, bool wide)
             if (files.back().empty()) { dlg_error = FNERR_INVALIDFILENAME; return FALSE; }
             verbatim |= tt_win_path_is_prefixed(files.back().c_str());
         }
-        if (!save || !(o->Flags & OFN_OVERWRITEPROMPT) || !replaces_unasked(returned, paths[0], files[0]) || confirm_replace(o->hwndOwner, files[0])) break;
+        if (!save || !(snap.Flags & OFN_OVERWRITEPROMPT) || !replaces_unasked(returned, paths[0], files[0]) || confirm_replace(snap.hwndOwner, files[0])) break;
         /* No: the dialog again, as the user left it */
         size_t slash = returned.rfind('/');
         req.current_folder = returned.substr(0, slash ? slash : 1);
         req.current_name = returned.substr(slash + 1);
         if (chosen >= 0) req.current_filter = chosen;
     }
+    if (!tt_mem_writable(o, struct_sz)) { dlg_error = CDERR_DIALOGFAILURE; return FALSE; }
     if (chosen >= 0) o->nFilterIndex = (DWORD)chosen + 1;
     if (verbatim)   /* several files share the folder's name */
         for (auto &f : files) if (!tt_win_path_is_prefixed(f.c_str())) f.insert(0, (const WCHAR *)u"\\\\?\\");
@@ -1380,14 +1419,17 @@ BOOL file_dialog(OFN *o, bool save, bool wide)
     } else out = files[0];
     size_t need = wide ? out.size() + 1 : 0;
     if (!wide) { for (size_t s = 0; s < out.size(); ) { wstr part = out.c_str() + s; need += to_a(part.c_str()).size() + 1; s += part.size() + 1; } if (files.size() > 1) need += 1; }
-    if (need > o->nMaxFile) {
+    if (need > snap.nMaxFile) {
         dlg_error = FNERR_BUFFERTOOSMALL;
-        if (o->nMaxFile >= 2 / (wide ? 2 : 1)) *(WORD *)o->lpstrFile = (WORD)need;   /* the size needed, in the first two bytes */
+        if (snap.nMaxFile >= 2 / (wide ? 2 : 1) && tt_mem_writable(snap.lpstrFile, sizeof(WORD))) *(WORD *)snap.lpstrFile = (WORD)need;   /* the size needed, in the first two bytes */
         return FALSE;
     }
-    if (wide) { memcpy(o->lpstrFile, out.c_str(), out.size() * 2); ((WCHAR *)o->lpstrFile)[out.size()] = 0; }
-    else {
-        char *dst = (char *)o->lpstrFile;
+    if (wide) {
+        if (!tt_mem_writable(snap.lpstrFile, (out.size() + 1) * 2)) { dlg_error = CDERR_DIALOGFAILURE; return FALSE; }
+        memcpy(snap.lpstrFile, out.c_str(), out.size() * 2); ((WCHAR *)snap.lpstrFile)[out.size()] = 0;
+    } else {
+        if (!tt_mem_writable(snap.lpstrFile, need)) { dlg_error = CDERR_DIALOGFAILURE; return FALSE; }
+        char *dst = (char *)snap.lpstrFile;
         for (size_t s = 0; s < out.size(); ) { wstr part = out.c_str() + s; std::string a = to_a(part.c_str()); memcpy(dst, a.c_str(), a.size() + 1); dst += a.size() + 1; s += part.size() + 1; }
         if (files.size() > 1) *dst = 0;
     }
@@ -1399,8 +1441,8 @@ BOOL file_dialog(OFN *o, bool save, bool wide)
         size_t dot = first_name.rfind(u'.');
         o->nFileExtension = (WORD)(dot == wstr::npos ? 0 : (wide ? off + dot + 1 : to_a(files[0].substr(0, off + dot + 1).c_str()).size()));
     }
-    if (o->lpstrFileTitle && o->nMaxFileTitle) str_out(o->lpstrFileTitle, o->nMaxFileTitle, first_name, wide, nullptr);
-    if (!(o->Flags & OFN_NOCHANGEDIR)) ((BOOL (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "SetCurrentDirectoryW"))(d0.c_str());
+    if (snap.lpstrFileTitle && snap.nMaxFileTitle) str_out(snap.lpstrFileTitle, snap.nMaxFileTitle, first_name, wide, nullptr);
+    if (!(snap.Flags & OFN_NOCHANGEDIR)) ((BOOL (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "SetCurrentDirectoryW"))(d0.c_str());
     return TRUE;
 }
 }   /* namespace */
@@ -1554,7 +1596,7 @@ static LRESULT WINAPI browse_dlg_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         if (msg == BFFM_SETSELECTIONA_ || msg == BFFM_SETSELECTIONW_) {
             if (!lp) return 0;
             if (wp) {
-                wstr p = (msg == BFFM_SETSELECTIONW_) ? wstr((const WCHAR *)lp) : to_wa((const char *)lp);
+                wstr p = str_in((const void *)lp, msg == BFFM_SETSELECTIONW_);
                 if (!p.empty()) {
                     wstr cand = p;
                     if (!exists(cand) && !st->root_path.empty()) {
@@ -1644,9 +1686,9 @@ static LRESULT WINAPI browse_dlg_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
 TT_IMAGE_PROCS("comdlg32", wndproc_browse_headless, (void *)browse_dlg_wndproc)
 TT_IMAGE_PROCS("shell32", wndproc_browse_shell32, (void *)browse_dlg_wndproc)
 
-void *browse_headless(BROWSEINFO_ *bi, const void *root_pidl, const wstr &root, bool wide)
+void *browse_headless(BROWSEINFO_ *bi, const BROWSEINFO_ &snap, const void *root_pidl, const wstr &root, bool wide)
 {
-    if (!bi || !bi->lpfn || !tt_code_callable(bi->lpfn)) return nullptr;
+    if (!bi || !snap.lpfn || !tt_code_callable(snap.lpfn)) return nullptr;
     static bool sh32_loaded;
     if (!__atomic_load_n(&sh32_loaded, __ATOMIC_ACQUIRE) && tt_load_library("shell32.dll", nullptr))
         __atomic_store_n(&sh32_loaded, true, __ATOMIC_RELEASE);
@@ -1673,8 +1715,8 @@ void *browse_headless(BROWSEINFO_ *bi, const void *root_pidl, const wstr &root, 
     }
     tt::UnwindUndo unwind_guard(static_cast<void *>(st), browse_headless_unwind);
 
-    wstr title = str_in(bi->lpszTitle, wide);
-    HWND w = cw(0, (const WCHAR *)u"Static", title.c_str(), 0x80000000u /* WS_POPUP */, 0, 0, 320, 240, bi->hwndOwner, nullptr, nullptr, nullptr);
+    wstr title = str_in(snap.lpszTitle, wide);
+    HWND w = cw(0, (const WCHAR *)u"Static", title.c_str(), 0x80000000u /* WS_POPUP */, 0, 0, 320, 240, snap.hwndOwner, nullptr, nullptr, nullptr);
     if (!w) {
         unwind_guard.end();
         st->release();
@@ -1689,7 +1731,7 @@ void *browse_headless(BROWSEINFO_ *bi, const void *root_pidl, const wstr &root, 
     typedef int (WINAPI *bff_cb_t)(HWND, UINT, LPARAM, LPARAM);
     {
         tt::AppCall app;
-        ((bff_cb_t)bi->lpfn)(w, BFFM_INITIALIZED_, 0, bi->lParam);
+        ((bff_cb_t)snap.lpfn)(w, BFFM_INITIALIZED_, 0, snap.lParam);
     }
 
     DWORD start_ms = gtc ? gtc() : 0;
@@ -1731,51 +1773,56 @@ void *browse_headless(BROWSEINFO_ *bi, const void *root_pidl, const wstr &root, 
     st->release();
     if (!ok) return nullptr;
     if (!res && !sel_path.empty()) res = pidl_for(sel_path);
-    if (bi->pszDisplayName) {
+    if (snap.pszDisplayName) {
         wstr n = !sel_path.empty() ? name_part(sel_path) : wstr();
         if (n.empty()) n = sel_path;
         if (n.size() >= 260) n.resize(259);
-        str_out(bi->pszDisplayName, 260, n, wide, nullptr);
+        str_out(snap.pszDisplayName, 260, n, wide, nullptr);
     }
-    bi->iImage = 0;
+    if (tt_mem_writable(bi, sizeof(*bi))) bi->iImage = 0;
     return res;
 }
 
 void *browse(BROWSEINFO_ *bi, bool wide)
 {
-    if (!bi) return nullptr;
-    const void *effective_root = bi->pidlRoot;
+    if (!bi || !tt_mem_writable(bi, sizeof(*bi))) return nullptr;
+    BROWSEINFO_ snap = {};
+    memcpy(&snap, bi, sizeof(snap));
+    const void *effective_root = snap.pidlRoot;
     void *resolved_csidl = nullptr;
-    if (bi->pidlRoot && ((uintptr_t)bi->pidlRoot >> 16) == 0) {
-        if (bi->ulFlags & BIF_NEWDIALOGSTYLE_) return nullptr;
+    if (snap.pidlRoot && ((uintptr_t)snap.pidlRoot >> 16) == 0) {
+        if (snap.ulFlags & BIF_NEWDIALOGSTYLE_) return nullptr;
         auto shgsfl = (HRESULT (WINAPI *)(HWND, int, void **))tt_builtin_lookup("shell32", "SHGetSpecialFolderLocation");
-        if (!shgsfl || shgsfl(bi->hwndOwner, (int)((uintptr_t)bi->pidlRoot & 0xff), &resolved_csidl) < 0 || !resolved_csidl)
+        if (!shgsfl || shgsfl(snap.hwndOwner, (int)((uintptr_t)snap.pidlRoot & 0xff), &resolved_csidl) < 0 || !resolved_csidl)
             return nullptr;
         effective_root = resolved_csidl;
     }
+    tt::UnwindUndo csidl_undo(resolved_csidl, [](void *p) { browse_free_pidl(p); });
     tt_portal_request req;
     req.kind = tt_portal_request::FOLDER;
-    req.owner = bi->hwndOwner;
-    req.title = to_u(str_in(bi->lpszTitle, wide).c_str());
+    req.owner = snap.hwndOwner;
+    req.title = to_u(str_in(snap.lpszTitle, wide).c_str());
     wstr root = pidl_is_desktop(effective_root) ? wstr() : pidl_path(effective_root);
     if (!root.empty()) req.current_folder = unix_of(root);
     std::vector<std::string> paths;
     int pr = tt_portal_choose(req, &paths, nullptr);
     if (pr != TT_PORTAL_OK) {
-        void *ret = (pr != TT_PORTAL_CANCELLED && bi->lpfn) ? browse_headless(bi, effective_root, root, wide) : nullptr;
+        void *ret = (pr != TT_PORTAL_CANCELLED && snap.lpfn) ? browse_headless(bi, snap, effective_root, root, wide) : nullptr;
+        csidl_undo.end();
         browse_free_pidl(resolved_csidl);
         return ret;
     }
+    csidl_undo.end();
     browse_free_pidl(resolved_csidl);
     wstr p = tt_win_name_of_host(paths[0]);
     if (p.empty() || tt_win_path_is_prefixed(p.c_str())) return nullptr;   /* an item list has no "\\?\" form */
-    if (bi->pszDisplayName) {
+    if (snap.pszDisplayName) {
         wstr n = name_part(p);
         if (n.empty()) n = p;
         if (n.size() >= 260) n.resize(259);
-        str_out(bi->pszDisplayName, 260, n, wide, nullptr);
+        str_out(snap.pszDisplayName, 260, n, wide, nullptr);
     }
-    bi->iImage = 0;
+    if (tt_mem_writable(bi, sizeof(*bi))) bi->iImage = 0;
     return pidl_for(p);
 }
 }
@@ -1960,9 +2007,24 @@ protected:
         HRESULT WINAPI SetClientGuid(const GUID &g) override { return o->SetClientGuid(g); }
         HRESULT WINAPI ClearClientData() override { return o->ClearClientData(); }
         HRESULT WINAPI SetFilter(void *f) override { return o->SetFilter(f); }
-        HRESULT WINAPI SetCancelButtonLabel(const WCHAR *label) override { o->cancel_label_ = label ? label : (const WCHAR *)u""; return S_OK; }
+        HRESULT WINAPI SetCancelButtonLabel(const WCHAR *label) override
+        {
+            wstr s;
+            if (!read_opt_wstr(label, s)) return E_INVALIDARG;
+            o->cancel_label_ = std::move(s);
+            return S_OK;
+        }
         HRESULT WINAPI SetNavigationRoot(IShellItem_ *psi) override { return psi ? S_OK : E_INVALIDARG; }
     } fd2_{ this };
+
+    static bool read_opt_wstr(const WCHAR *p, wstr &out)
+    {
+        if (!p) { out.clear(); return true; }
+        std::u16string tmp;
+        if (!tt_read_guest_wstr(p, tmp, 65536, false)) return false;
+        out.assign((const WCHAR *)tmp.data(), tmp.size());
+        return true;
+    }
 
     static bool is_container(CtrlKind k)
     {
@@ -1974,8 +2036,7 @@ protected:
         if (ctrls_.count(id)) return E_UNEXPECTED;
         CustomCtrl c;
         c.kind = kind;
-        if (label) c.label = label;
-        if (text) c.text = text;
+        if (!read_opt_wstr(label, c.label) || !read_opt_wstr(text, c.text)) return E_INVALIDARG;
         c.checked = checked ? TRUE : FALSE;
         ctrls_.emplace(id, std::move(c));
         return S_OK;
@@ -1983,7 +2044,7 @@ protected:
 
     HRESULT qi_common(const GUID &iid, void **out, const GUID &primary_iid)
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *p = tt_refiid_ptr(iid);
         if (!p) return E_INVALIDARG;
@@ -2157,7 +2218,7 @@ protected:
         }
     }
 
-    HRESULT show_headless(HWND owner, const std::vector<wstr> &exts)
+    [[gnu::noinline]] HRESULT show_headless(HWND owner, const std::vector<wstr> &exts)
     {
         typedef WORD (WINAPI *reg_t)(const void *);
         typedef HWND (WINAPI *cw_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *);
@@ -2576,7 +2637,7 @@ public:
         type_index_ = i;
         return S_OK;
     }
-    HRESULT WINAPI GetFileTypeIndex(UINT *i) override { if (!i) return E_INVALIDARG; *i = type_index_; return S_OK; }
+    HRESULT WINAPI GetFileTypeIndex(UINT *i) override { if (!i || !tt_mem_writable(i, sizeof(*i))) return E_INVALIDARG; *i = type_index_; return S_OK; }
     HRESULT WINAPI Advise(IFileDialogEvents_ *ev, DWORD *cookie) override
     {
         if (!ev || !cookie) return E_INVALIDARG;
@@ -2606,7 +2667,7 @@ public:
         options_ = fos;
         return S_OK;
     }
-    HRESULT WINAPI GetOptions(DWORD *fos) override { if (!fos) return E_INVALIDARG; *fos = options_; return S_OK; }
+    HRESULT WINAPI GetOptions(DWORD *fos) override { if (!fos || !tt_mem_writable(fos, sizeof(*fos))) return E_INVALIDARG; *fos = options_; return S_OK; }
     HRESULT WINAPI SetDefaultFolder(IShellItem_ *si) override
     {
         if (!si) { default_folder_.clear(); return S_OK; }
@@ -2616,7 +2677,7 @@ public:
     HRESULT WINAPI SetFolder(IShellItem_ *si) override { if (!si) { folder_.clear(); return S_OK; } folder_ = item_path(si); return S_OK; }
     HRESULT WINAPI GetFolder(IShellItem_ **si) override
     {
-        if (!si) return E_INVALIDARG;
+        if (!si || !tt_mem_writable(si, sizeof(*si))) return E_INVALIDARG;
         *si = nullptr;
         wstr f = !folder_.empty() ? folder_ : default_folder_;
         if (f.empty()) return E_FAIL;
@@ -2624,7 +2685,7 @@ public:
     }
     HRESULT WINAPI GetCurrentSelection(IShellItem_ **si) override
     {
-        if (!si) return E_INVALIDARG;
+        if (!si || !tt_mem_writable(si, sizeof(*si))) return E_INVALIDARG;
         *si = nullptr;
         if (results_.empty()) return E_FAIL;
         return item_out(results_[0], IID_IShellItem, (void **)si);
@@ -2632,7 +2693,8 @@ public:
     HRESULT WINAPI SetFileName(const WCHAR *name) override
     {
         if (!name) { name_.clear(); has_name_ = false; return S_OK; }
-        wstr s = name;
+        wstr s;
+        if (!read_opt_wstr(name, s)) return E_INVALIDARG;
         if (s.find_first_of((const WCHAR *)u"*?") != wstr::npos) filename_filter_ = s;
         name_ = s;
         has_name_ = true;
@@ -2640,7 +2702,7 @@ public:
     }
     HRESULT WINAPI GetFileName(WCHAR **name) override
     {
-        if (!name) return E_INVALIDARG;
+        if (!name || !tt_mem_writable(name, sizeof(*name))) return E_INVALIDARG;
         *name = nullptr;
         if (!has_name_) return E_FAIL;
         *name = co_str(name_);
@@ -2649,18 +2711,26 @@ public:
     HRESULT WINAPI SetTitle(const WCHAR *title) override
     {
         tt_undo_left();
-        title_ = title ? title : (const WCHAR *)u"";
+        wstr s;
+        if (!read_opt_wstr(title, s)) return E_INVALIDARG;
+        title_ = std::move(s);
         if (active_state_ && !active_state_->destroyed && hwnd_) {
             if (auto swt = (BOOL (WINAPI *)(HWND, const WCHAR *))tt_builtin_lookup("user32", "SetWindowTextW"))
                 swt(hwnd_, title_.c_str());
         }
         return S_OK;
     }
-    HRESULT WINAPI SetOkButtonLabel(const WCHAR *text) override { ok_label_ = text ? text : (const WCHAR *)u""; return S_OK; }
+    HRESULT WINAPI SetOkButtonLabel(const WCHAR *text) override
+    {
+        wstr s;
+        if (!read_opt_wstr(text, s)) return E_INVALIDARG;
+        ok_label_ = std::move(s);
+        return S_OK;
+    }
     HRESULT WINAPI SetFileNameLabel(const WCHAR *) override { return S_OK; }
     HRESULT WINAPI GetResult(IShellItem_ **si) override
     {
-        if (!si) return E_INVALIDARG;
+        if (!si || !tt_mem_writable(si, sizeof(*si))) return E_INVALIDARG;
         if (!shown_ok_ || results_.empty()) return E_UNEXPECTED;
         *si = nullptr;
         return item_out(results_[0], IID_IShellItem, (void **)si);
@@ -2670,7 +2740,14 @@ public:
         if (!si || (fdap != 0 && fdap != 1)) return E_INVALIDARG;
         return S_OK;
     }
-    HRESULT WINAPI SetDefaultExtension(const WCHAR *ext) override { default_ext_ = ext ? ext : (const WCHAR *)u""; if (!default_ext_.empty() && default_ext_[0] == '.') default_ext_.erase(0, 1); return S_OK; }
+    HRESULT WINAPI SetDefaultExtension(const WCHAR *ext) override
+    {
+        wstr s;
+        if (!read_opt_wstr(ext, s)) return E_INVALIDARG;
+        default_ext_ = std::move(s);
+        if (!default_ext_.empty() && default_ext_[0] == '.') default_ext_.erase(0, 1);
+        return S_OK;
+    }
     HRESULT WINAPI Close(HRESULT hr) override
     {
         tt_undo_left();
@@ -2721,7 +2798,9 @@ public:
         auto it = ctrls_.find(id);
         if (it == ctrls_.end()) return E_INVALIDARG;
         if (it->second.kind == CtrlKind::OpenDropDown) return E_NOTIMPL;
-        it->second.label = label ? label : (const WCHAR *)u"";
+        wstr s;
+        if (!read_opt_wstr(label, s)) return E_INVALIDARG;
+        it->second.label = std::move(s);
         if (it->second.kind == CtrlKind::Text) it->second.text = it->second.label;
         if (active_state_ && !active_state_->destroyed && it->second.hwnd &&
             (it->second.kind == CtrlKind::PushButton || it->second.kind == CtrlKind::CheckButton || it->second.kind == CtrlKind::Text)) {
@@ -2732,7 +2811,7 @@ public:
     }
     HRESULT WINAPI GetControlState(DWORD id, DWORD *state) override
     {
-        if (!state) return E_POINTER;
+        if (!state || !tt_mem_writable(state, sizeof(*state))) return E_POINTER;
         auto it = ctrls_.find(id);
         if (it == ctrls_.end()) return E_INVALIDARG;
         if (it->second.kind == CtrlKind::OpenDropDown) return E_NOTIMPL;
@@ -2757,7 +2836,7 @@ public:
     HRESULT WINAPI GetEditBoxText(DWORD id, WCHAR **text) override
     {
         tt_undo_left();
-        if (!text) return E_POINTER;
+        if (!text || !tt_mem_writable(text, sizeof(*text))) return E_POINTER;
         *text = nullptr;
         auto it = ctrls_.find(id);
         if (it == ctrls_.end()) return E_INVALIDARG;
@@ -2784,7 +2863,9 @@ public:
         auto it = ctrls_.find(id);
         if (it == ctrls_.end()) return E_INVALIDARG;
         if (it->second.kind != CtrlKind::EditBox) return E_NOINTERFACE;
-        it->second.text = text ? text : (const WCHAR *)u"";
+        wstr s;
+        if (!read_opt_wstr(text, s)) return E_INVALIDARG;
+        it->second.text = std::move(s);
         if (active_state_ && !active_state_->destroyed && it->second.hwnd) {
             if (auto swt = (BOOL (WINAPI *)(HWND, const WCHAR *))tt_builtin_lookup("user32", "SetWindowTextW"))
                 swt(it->second.hwnd, it->second.text.c_str());
@@ -2793,7 +2874,7 @@ public:
     }
     HRESULT WINAPI GetCheckButtonState(DWORD id, BOOL *checked) override
     {
-        if (!checked) return E_POINTER;
+        if (!checked || !tt_mem_writable(checked, sizeof(*checked))) return E_POINTER;
         auto it = ctrls_.find(id);
         if (it == ctrls_.end()) return E_INVALIDARG;
         if (it->second.kind != CtrlKind::CheckButton) return E_NOINTERFACE;
@@ -2820,7 +2901,7 @@ public:
         if (!is_container(it->second.kind)) return E_NOINTERFACE;
         if (it->second.items.count(item_id)) return E_INVALIDARG;
         CustomItem item;
-        if (label) item.label = label;
+        if (!read_opt_wstr(label, item.label)) return E_INVALIDARG;
         it->second.items.emplace(item_id, std::move(item));
         if (it->second.kind == CtrlKind::OpenDropDown && !it->second.has_sel) {
             it->second.has_sel = true;
@@ -2845,7 +2926,7 @@ public:
     }
     HRESULT WINAPI GetControlItemState(DWORD id, DWORD item_id, DWORD *state) override
     {
-        if (!state) return E_POINTER;
+        if (!state || !tt_mem_writable(state, sizeof(*state))) return E_POINTER;
         auto it = ctrls_.find(id);
         if (it == ctrls_.end()) return E_INVALIDARG;
         if (!is_container(it->second.kind)) return E_NOINTERFACE;
@@ -2866,7 +2947,7 @@ public:
     }
     HRESULT WINAPI GetSelectedControlItem(DWORD id, DWORD *item_id) override
     {
-        if (!item_id) return E_POINTER;
+        if (!item_id || !tt_mem_writable(item_id, sizeof(*item_id))) return E_POINTER;
         auto it = ctrls_.find(id);
         if (it == ctrls_.end()) return E_INVALIDARG;
         if (it->second.kind == CtrlKind::Menu) return E_NOTIMPL;
@@ -2907,19 +2988,21 @@ public:
         if (!is_container(it->second.kind)) return E_NOINTERFACE;
         auto iit = it->second.items.find(item_id);
         if (iit == it->second.items.end()) return E_INVALIDARG;
-        iit->second.label = label ? label : (const WCHAR *)u"";
+        wstr s;
+        if (!read_opt_wstr(label, s)) return E_INVALIDARG;
+        iit->second.label = std::move(s);
         return S_OK;
     }
 
     /* IOleWindow */
-    HRESULT WINAPI GetWindow(HWND *phwnd) override { tt_undo_left(); if (!phwnd) return E_INVALIDARG; *phwnd = hwnd_; return S_OK; }
+    HRESULT WINAPI GetWindow(HWND *phwnd) override { tt_undo_left(); if (!phwnd || !tt_mem_writable(phwnd, sizeof(*phwnd))) return E_INVALIDARG; *phwnd = hwnd_; return S_OK; }
     HRESULT WINAPI ContextSensitiveHelp(BOOL) override { return S_OK; }
 
     /* IServiceProvider */
     HRESULT WINAPI QueryService(const GUID &guidService, const GUID &riid, void **ppv) override
     {
         tt_undo_left();
-        if (!ppv) return E_POINTER;
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
         *ppv = nullptr;
         const GUID *sg = tt_refiid_ptr(guidService);
         const GUID *rg = tt_refiid_ptr(riid);
@@ -2949,9 +3032,9 @@ public:
     HRESULT WINAPI IncludeObject(tt::IUnknown *, const void *) override { return S_OK; }
     HRESULT WINAPI Notify(tt::IUnknown *, DWORD) override { return S_OK; }
     HRESULT WINAPI GetDefaultMenuText(tt::IUnknown *, WCHAR *, int) override { return S_FALSE; }
-    HRESULT WINAPI GetViewFlags(DWORD *pdwFlags) override { if (!pdwFlags) return E_POINTER; *pdwFlags = 0; return S_OK; }
+    HRESULT WINAPI GetViewFlags(DWORD *pdwFlags) override { if (!pdwFlags || !tt_mem_writable(pdwFlags, sizeof(*pdwFlags))) return E_POINTER; *pdwFlags = 0; return S_OK; }
     HRESULT WINAPI OnColumnClicked(tt::IUnknown *, int) override { return S_OK; }
-    HRESULT WINAPI GetCurrentFilter(WCHAR *psz, int cch) override { if (psz && cch > 0) psz[0] = 0; return S_OK; }
+    HRESULT WINAPI GetCurrentFilter(WCHAR *psz, int cch) override { if (psz && cch > 0 && tt_mem_writable(psz, sizeof(WCHAR))) psz[0] = 0; return S_OK; }
     HRESULT WINAPI OnPreViewCreated(tt::IUnknown *) override { return S_OK; }
 };
 
@@ -2961,11 +3044,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi_common(iid, out, IID_IFileOpenDialog); }
     HRESULT WINAPI GetResults(IShellItemArray_ **out) override
     {
-        if (!out) return E_INVALIDARG;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
         *out = nullptr;
         if (!shown_ok_) return E_FAIL;
         *out = (IShellItemArray_ *)::tt_shell32_array_for_paths(results_);
-        return S_OK;
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetSelectedItems(IShellItemArray_ **out) override { return GetResults(out); }
 };

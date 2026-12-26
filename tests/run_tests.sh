@@ -6930,6 +6930,7 @@ run "test_h14k_shell_1440 (Hunt-14K Shell32 + Shlwapi: H14K-1/12/23/24/25/26/27/
 run "test_h14l_nethw_1440 (Hunt-14 P5C Net/HW/Sys: H14L-1/15/17/19/20/21/25/30/32/43/47/48/51/53/54/56/61/62)" "TEST_H14L_NETHW_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14l_nethw_1440.exe
 run "test_h14h_k32_1440 (Hunt-14 P4B kernel32/kernelbase: H14H-4/7..10/13/14/23..29/31..34/37/39..42)" "TEST_H14H_K32_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14h_k32_1440.exe
 run "test_h14h_ntdll_1440 (Hunt-14 #4B core ntdll/pipe/rtl: H14H-1..6, 11..12, 18..23, 30..31, 34..38, 41)" "TEST_H14H_NTDLL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14h_ntdll_1440.exe
+run "test_h14k_ctrls_1440 (Hunt-14 P5B common controls, RichEdit, ComDlg: H14K-5..8, 19..22, 34..43, 45, 63..65)" "TEST_H14K_CTRLS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14k_ctrls_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

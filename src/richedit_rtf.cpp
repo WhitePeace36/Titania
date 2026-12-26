@@ -15,6 +15,7 @@
  */
 #include "richedit.h"
 #include "fingerprint.h"
+#include <errno.h>
 #include <iconv.h>
 #include <string.h>
 #include <stdio.h>
@@ -111,28 +112,32 @@ static bool utf8_valid(const char *s, size_t n)
     return true;
 }
 
-static void iconv_decode_with(iconv_t cd, const char *s, size_t n, std::vector<char> &buf, std::u16string &out)
+static void iconv_decode_with(iconv_t cd, const char *s, size_t n, std::u16string &out)
 {
-    size_t need = n * 4 + 8;
-    if (buf.size() < need) buf.resize(need);
+    out.clear();
     iconv(cd, nullptr, nullptr, nullptr, nullptr);
-    char *in = (char *)s, *o = buf.data();
-    size_t il = n, ol = buf.size();
+    char *in = (char *)s;
+    size_t il = n;
+    char chunk[4096];
     while (il) {
-        if (iconv(cd, &in, &il, &o, &ol) == (size_t)-1) {
-            if (ol < 2) break;
-            *o++ = '?'; *o++ = 0; ol -= 2; in++; il--;   /* an invalid byte becomes '?' */
+        char *o = chunk;
+        size_t ol = sizeof(chunk);
+        size_t r = iconv(cd, &in, &il, &o, &ol);
+        size_t produced = (size_t)(o - chunk) / 2;
+        if (produced) out.append((const char16_t *)chunk, produced);
+        if (r == (size_t)-1) {
+            if (errno == E2BIG && produced) continue;
+            out.push_back(u'?');   /* an invalid byte becomes '?' */
+            in++; il--;
         }
     }
-    out.assign((const char16_t *)buf.data(), (size_t)(o - buf.data()) / 2);
 }
 static std::u16string iconv_decode(const char *name, const char *s, size_t n)
 {
     std::u16string out;
     iconv_t cd = iconv_open("UTF-16LE", name);
     if (cd == (iconv_t)-1) return out;
-    std::vector<char> buf;
-    iconv_decode_with(cd, s, n, buf, out);
+    iconv_decode_with(cd, s, n, out);
     iconv_close(cd);
     return out;
 }
@@ -213,14 +218,22 @@ std::string cp_encode(unsigned cp, const std::u16string &s)
     char nb[16];
     iconv_t cd = iconv_open(iconv_name(cp, nb, sizeof nb), "UTF-16LE");
     if (cd == (iconv_t)-1) return cp_encode(1252, s);
-    std::vector<char> buf(s.size() * 4 + 8);
-    char *in = (char *)s.data(), *o = buf.data();
-    size_t il = s.size() * 2, ol = buf.size();
+    char chunk[4096];
+    char *in = (char *)s.data();
+    size_t il = s.size() * 2;
     while (il >= 2) {
-        if (iconv(cd, &in, &il, &o, &ol) == (size_t)-1) { if (!ol) break; *o++ = '?'; ol--; in += 2; il -= 2; }
+        char *o = chunk;
+        size_t ol = sizeof(chunk);
+        size_t r = iconv(cd, &in, &il, &o, &ol);
+        size_t produced = (size_t)(o - chunk);
+        if (produced) out.append(chunk, produced);
+        if (r == (size_t)-1) {
+            if (errno == E2BIG && produced) continue;
+            out.push_back('?');
+            in += 2; il -= 2;
+        }
     }
     iconv_close(cd);
-    out.assign(buf.data(), (size_t)(o - buf.data()));
     return out;
 }
 
@@ -302,7 +315,6 @@ struct reader {
     iconv_t icd = (iconv_t)-1;
     unsigned icd_cp = 0;
     bool icd_bad = false;
-    std::vector<char> icd_buf;
     std::u16string pending_u16;
     uint16_t cached_cfi = 0;
     bool cf_dirty = true;
@@ -352,7 +364,7 @@ struct reader {
             icd = iconv_open("UTF-16LE", iconv_name(cp, nb, sizeof nb));
             icd_bad = (icd == (iconv_t)-1);
         }
-        if (!icd_bad) iconv_decode_with(icd, s, n, icd_buf, out);
+        if (!icd_bad) iconv_decode_with(icd, s, n, out);
         if (out.empty()) out = cp_decode(1252, s, n);
     }
     void put(char16_t ch)

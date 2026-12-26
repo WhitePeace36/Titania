@@ -408,6 +408,54 @@ struct FlagDone {
     ~FlagDone() { u.end(); t->*flag = false; tt::ctl_release(t); }
 };
 
+struct TvGdiGuard {
+    HWND hwnd = nullptr;
+    HDC dc = nullptr;
+    HANDLE orig_font = nullptr;
+    HANDLE bold_font = nullptr;
+    static void cleanup(void *p)
+    {
+        auto *g = static_cast<TvGdiGuard *>(p);
+        UI("gdi32", SelectObject, HANDLE (WINAPI *)(HDC, HANDLE));
+        UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
+        UI("user32", ReleaseDC, int (WINAPI *)(HWND, HDC));
+        if (g->dc && g->orig_font) { SelectObject_(g->dc, g->orig_font); g->orig_font = nullptr; }
+        if (g->bold_font) { DeleteObject_(g->bold_font); g->bold_font = nullptr; }
+        if (g->hwnd && g->dc) { ReleaseDC_(g->hwnd, g->dc); g->dc = nullptr; }
+    }
+};
+std::u16string tv_text_in(const void *p, bool ansi)
+{
+    if (!p || p == LPSTR_TEXTCALLBACK_) return u"";
+    if (!ansi) {
+        size_t n = 0;
+        if (!tt_safe_cwcsnlen((const WCHAR *)p, 65536, &n)) return u"";
+        return std::u16string((const char16_t *)p, n);
+    }
+    size_t n = 0;
+    if (!tt_safe_cstrnlen((const char *)p, 65536, &n)) return u"";
+    std::string tmp((const char *)p, n);
+    tt::A16 w(tmp.c_str());
+    return w.c_str() ? std::u16string((const char16_t *)w.c_str()) : std::u16string();
+}
+int tv_text_out(const std::u16string &s, void *buf, int n, bool ansi)
+{
+    if (!buf || n <= 0) return 0;
+    if (!ansi) {
+        int k = (int)s.size() < n - 1 ? (int)s.size() : n - 1;
+        if (!tt_mem_writable(buf, (size_t)(k + 1) * 2)) return 0;
+        if (k) memcpy(buf, s.data(), (size_t)k * 2);
+        ((WCHAR *)buf)[k] = 0;
+        return k;
+    }
+    tt::A8 u((const WCHAR *)s.c_str());
+    if (!u.c_str()) return 0;
+    int len = (int)strlen(u.c_str()), k = len < n - 1 ? len : n - 1;
+    if (!tt_mem_writable(buf, (size_t)k + 1)) return 0;
+    if (k) memcpy(buf, u.c_str(), (size_t)k);
+    ((char *)buf)[k] = 0;
+    return k;
+}
 void update_scroll(treeview *t)
 {
     tt_undo_left();
@@ -443,21 +491,24 @@ void update_scroll(treeview *t)
         }
     } else {
         std::vector<node *> snap(v2.begin(), v2.begin() + lim);
-        window_dc d(t->hwnd, false);
+        UI("user32", GetDC, HDC (WINAPI *)(HWND));
+        TvGdiGuard gg;
+        gg.hwnd = t->hwnd;
+        gg.dc = GetDC_(t->hwnd);
         HANDLE base = t->font ? t->font : default_font();
-        HANDLE bold = nullptr, orig = nullptr;
         bool cur_bold = false;
-        if (d.dc) {
-            gdi g(d.dc);
-            orig = g.select(base);
+        if (gg.dc) {
+            tt::UnwindUndo gdi_undo(&gg, TvGdiGuard::cleanup);
+            gdi g(gg.dc);
+            gg.orig_font = g.select(base);
             for (int r = 0; r < lim; r++) {
                 node *nd = snap[(size_t)r];
                 if (!item_of(t, nd)) continue;
                 int w = (!nd->cb && nd->cached_w >= 0) ? nd->cached_w : -1;
                 if (w < 0) {
                     bool is_bold = (nd->state & TVIS_BOLD) != 0;
-                    if (is_bold && !bold) bold = make_bold_font(base);
-                    if (is_bold != cur_bold) { g.select(is_bold && bold ? bold : base); cur_bold = is_bold; }
+                    if (is_bold && !gg.bold_font) gg.bold_font = make_bold_font(base);
+                    if (is_bold != cur_bold) { g.select(is_bold && gg.bold_font ? gg.bold_font : base); cur_bold = is_bold; }
                     w = g.width(text_of(t, nd)) + 4;
                     if (t->dead) break;
                     if (!item_of(t, nd)) continue;
@@ -466,8 +517,8 @@ void update_scroll(treeview *t)
                 int right = (level_of(nd) + (rl ? 1 : 0)) * t->indent + extra_x + w;
                 if (right > maxw) maxw = right;
             }
-            g.select(orig);
-            if (bold) { UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE)); DeleteObject_(bold); }
+            gdi_undo.end();
+            TvGdiGuard::cleanup(&gg);
         }
     }
     if (t->dead) return;
@@ -706,16 +757,20 @@ void apply(treeview *t, node *n, const TVITEMW_ *it, bool ansi)
     if (it->mask & TVIF_TEXT) {
         if (n->parent) invalidate_sort_idx(n->parent);
         n->cb = !it->pszText || it->pszText == LPSTR_TEXTCALLBACK_;
-        n->text = n->cb ? std::u16string() : text_in(it->pszText, ansi);
+        n->text = n->cb ? std::u16string() : tv_text_in(it->pszText, ansi);
         set_cached_w(n, -1);
     }
     if (it->mask & TVIF_IMAGE) n->image = it->iImage;
     if (it->mask & TVIF_SELECTEDIMAGE) n->selimage = it->iSelectedImage;
     if (it->mask & TVIF_CHILDREN) n->children = it->cChildren == -1 /* I_CHILDRENCALLBACK */ ? -1 : it->cChildren ? 1 : 0;
     if (it->mask & TVIF_PARAM) n->lparam = it->lParam;
-    if (it->mask & TVIF_INTEGRAL) { int ig = ((const TVITEMEXW_ *)it)->iIntegral; n->integral = ig > 0 ? ig : 1; }
-    if (it->mask & TVIF_STATEEX) n->state_ex = ((const TVITEMEXW_ *)it)->uStateEx;
-    if (it->mask & TVIF_EXPANDEDIMAGE) n->exp_image = ((const TVITEMEXW_ *)it)->iExpandedImage;
+    if ((it->mask & TVIF_INTEGRAL) && tt_mem_readable(it, offsetof(TVITEMEXW_, iIntegral) + sizeof(int))) {
+        int ig = ((const TVITEMEXW_ *)it)->iIntegral; n->integral = ig > 0 ? ig : 1;
+    }
+    if ((it->mask & TVIF_STATEEX) && tt_mem_readable(it, offsetof(TVITEMEXW_, uStateEx) + sizeof(UINT)))
+        n->state_ex = ((const TVITEMEXW_ *)it)->uStateEx;
+    if ((it->mask & TVIF_EXPANDEDIMAGE) && tt_mem_readable(it, offsetof(TVITEMEXW_, iExpandedImage) + sizeof(int)))
+        n->exp_image = ((const TVITEMEXW_ *)it)->iExpandedImage;
     if (it->mask & TVIF_STATE) {
         UINT m = it->stateMask & ~(UINT)TVIS_SELECTED;   /* the selection goes through TVM_SELECTITEM */
         if (m & TVIS_BOLD) set_cached_w(n, -1);
@@ -726,7 +781,7 @@ void apply(treeview *t, node *n, const TVITEMW_ *it, bool ansi)
 }
 node *insert(treeview *t, const TVINSERTSTRUCTW_ *is, bool ansi)
 {
-    if (!is || t->dead) return nullptr;
+    if (!is || t->dead || !tt_mem_readable(is, offsetof(TVINSERTSTRUCTW_, item) + sizeof(TVITEMW_))) return nullptr;
     node *parent = !is->hParent || is->hParent == TVI_ROOT_ ? &t->root : item_of(t, is->hParent);
     tt_undo_left();
     if (!parent || parent->deleting) return nullptr;
@@ -827,7 +882,8 @@ node *insert(treeview *t, const TVINSERTSTRUCTW_ *is, bool ansi)
 }
 bool get_item(treeview *t, TVITEMW_ *it, bool ansi)
 {
-    node *n = it ? any_live_item(t, it->hItem) : nullptr;
+    if (!it || !tt_mem_writable(it, sizeof(TVITEMW_))) return false;
+    node *n = any_live_item(t, it->hItem);
     if (!n) return false;
     it->state = n->state;   /* Windows always populates state even when TVIF_STATE is not requested */
     UINT cb_mask = 0;
@@ -847,14 +903,17 @@ bool get_item(treeview *t, TVITEMW_ *it, bool ansi)
         if (t->dead || !any_live_item(t, n)) return false;
     }
     if (it->mask & TVIF_TEXT)
-        text_out((cb_mask & TVIF_TEXT) ? cb_text : n->text, it->pszText, it->cchTextMax, ansi);
+        tv_text_out((cb_mask & TVIF_TEXT) ? cb_text : n->text, it->pszText, it->cchTextMax, ansi);
     if (it->mask & TVIF_IMAGE) it->iImage = (cb_mask & TVIF_IMAGE) ? cb_img : n->image;
     if (it->mask & TVIF_SELECTEDIMAGE) it->iSelectedImage = (cb_mask & TVIF_SELECTEDIMAGE) ? cb_sel : n->selimage;
     if (it->mask & TVIF_CHILDREN) it->cChildren = (cb_mask & TVIF_CHILDREN) ? cb_kids : (n->children == -2 ? (n->first_child ? 1 : 0) : n->children);
     if (it->mask & TVIF_PARAM) it->lParam = n->lparam;
-    if (it->mask & TVIF_INTEGRAL) ((TVITEMEXW_ *)it)->iIntegral = n->integral;
-    if (it->mask & TVIF_STATEEX) ((TVITEMEXW_ *)it)->uStateEx = n->state_ex;
-    if (it->mask & TVIF_EXPANDEDIMAGE) ((TVITEMEXW_ *)it)->iExpandedImage = n->exp_image;
+    if ((it->mask & TVIF_INTEGRAL) && tt_mem_writable(it, offsetof(TVITEMEXW_, iIntegral) + sizeof(int)))
+        ((TVITEMEXW_ *)it)->iIntegral = n->integral;
+    if ((it->mask & TVIF_STATEEX) && tt_mem_writable(it, offsetof(TVITEMEXW_, uStateEx) + sizeof(UINT)))
+        ((TVITEMEXW_ *)it)->uStateEx = n->state_ex;
+    if ((it->mask & TVIF_EXPANDEDIMAGE) && tt_mem_writable(it, offsetof(TVITEMEXW_, iExpandedImage) + sizeof(int)))
+        ((TVITEMEXW_ *)it)->iExpandedImage = n->exp_image;
     return true;
 }
 node *next_item(treeview *t, UINT flag, node *n)
@@ -1012,12 +1071,14 @@ void paint(treeview *t, HDC dc)
     COLORREF bk = t->bk == CLR_DEFAULT_ ? syscolor(COLOR_WINDOW) : t->bk;
     g.fill_color(c, bk);
     HANDLE base = t->font ? t->font : default_font();
-    HANDLE of = g.select(base);
-    HANDLE bold_font = nullptr;
+    TvGdiGuard gg;
+    gg.dc = dc;
+    gg.orig_font = g.select(base);
+    tt::UnwindUndo gdi_undo(&gg, TvGdiGuard::cleanup);
     NMTVCUSTOMDRAW_ cd = {};
     cd.nmcd.dwDrawStage = 1 /* CDDS_PREPAINT */; cd.nmcd.hdc = dc; cd.nmcd.rc = c;
     LRESULT r = tv_notify(t, &cd.nmcd.hdr, NM_CUSTOMDRAW);
-    if (t->dead) { g.select(of); return; }
+    if (t->dead) { gdi_undo.end(); TvGdiGuard::cleanup(&gg); return; }
     DWORD st = tv_style(t);
     COLORREF lc = t->line == CLR_DEFAULT_ ? syscolor(COLOR_GRAYTEXT) : t->line;
     const std::vector<node *> &vc = visible_cached(t);
@@ -1089,8 +1150,8 @@ void paint(treeview *t, HDC dc)
         }
         HANDLE ob = nullptr;
         if (n->state & TVIS_BOLD) {
-            if (!bold_font) bold_font = make_bold_font(base);
-            if (bold_font) ob = g.select(bold_font);
+            if (!gg.bold_font) gg.bold_font = make_bold_font(base);
+            if (gg.bold_font) ob = g.select(gg.bold_font);
         }
         std::u16string txt_str = text_of(t, n);
         if (t->dead) { if (ob) g.select(ob); break; }
@@ -1120,7 +1181,6 @@ void paint(treeview *t, HDC dc)
         }
     }
     }
-    if (bold_font) { UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE)); DeleteObject_(bold_font); }
     if (!t->dead && t->mark && t->live.count(t->mark)) {   /* the insert mark: a bar above or below the item's label */
         int row = row_of(t, t->mark);
         if (row >= 0) {
@@ -1133,7 +1193,8 @@ void paint(treeview *t, HDC dc)
         }
     }
     if (!t->dead && (r & 0x10)) { cd.nmcd.dwDrawStage = 2 /* CDDS_POSTPAINT */; tv_notify(t, &cd.nmcd.hdr, NM_CUSTOMDRAW); }
-    g.select(of);
+    gdi_undo.end();
+    TvGdiGuard::cleanup(&gg);
 }
 
 /* ------------------------------------------------------------------ label editing */
@@ -1365,7 +1426,19 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if ((tv_style(t) & TVS_CHECKBOXES) && !t->il[2]) ensure_checkbox_imagelist(t);
         flush_scroll(t); if (t->dead) return 0;
         if (wp) { paint(t, (HDC)wp); return 0; }
-        painter p(h); if (p.dc) paint(t, p.dc);
+        struct TvPaintEnd { HWND h; PAINTSTRUCT_ ps; };
+        TvPaintEnd pe = { h, {} };
+        UI("user32", BeginPaint, HDC (WINAPI *)(HWND, PAINTSTRUCT_ *));
+        UI("user32", EndPaint, BOOL (WINAPI *)(HWND, const PAINTSTRUCT_ *));
+        HDC pdc = BeginPaint_(h, &pe.ps);
+        tt::UnwindUndo paint_undo(&pe, [](void *x) {
+            auto *ep = static_cast<TvPaintEnd *>(x);
+            UI("user32", EndPaint, BOOL (WINAPI *)(HWND, const PAINTSTRUCT_ *));
+            EndPaint_(ep->h, &ep->ps);
+        });
+        if (pdc) paint(t, pdc);
+        paint_undo.end();
+        EndPaint_(h, &pe.ps);
         return 0;
     }
     case 0x0014: return 1;
@@ -1482,6 +1555,7 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (m == 0x0202 && t->click_item && (tv_style(t) & TVS_EDITLABELS)) {
             POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
             UINT f; node *n = hittest(t, pt, &f);
+            if (t->dead) return 0;
             UI("user32", GetDoubleClickTime, UINT (WINAPI *)(void));
             if (n == t->click_item && (f & TVHT_ONITEMLABEL)) set_timer(h, EDIT_TIMER, GetDoubleClickTime_());
         }
@@ -1496,6 +1570,7 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         kill_timer(h, EDIT_TIMER); t->click_item = nullptr;
         POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
         UINT f; node *n = hittest(t, pt, &f);
+        if (t->dead) return 0;
         NMHDR_ nm = {};
         if (n && (f & TVHT_ONITEMSTATEICON) && (tv_style(t) & TVS_CHECKBOXES)) { toggle_check(t, n); return 0; }
         if (!tv_notify(t, &nm, NM_DBLCLK) && !t->dead && n && item_of(t, n) && (f & (TVHT_ONITEMICON | TVHT_ONITEMLABEL))) expand(t, n, 3, true);
@@ -1551,12 +1626,18 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         flush_scroll(t);
         if (t->dead) return FALSE;
         RECT *r = (RECT *)lp;
-        node *n = r ? item_of(t, *(void **)r) : nullptr;
+        if (!r || !tt_mem_writable(r, sizeof(*r))) return FALSE;
+        void *hitem = nullptr;
+        memcpy(&hitem, r, sizeof(hitem));
+        node *n = item_of(t, hitem);
         if (!n) return FALSE;
         int row = row_of(t, n);
         if (row < 0) return FALSE;   /* inside a collapsed parent */
-        if (wp) *r = text_rect(t, n, row);
-        else { RECT c; client_rect(h, &c); int ih = item_height(t); *r = { 0, (row - t->top) * ih, c.right, (row - t->top + 1) * ih }; }
+        if (wp) {
+            RECT tr = text_rect(t, n, row);
+            if (t->dead || !tt_mem_writable(r, sizeof(*r))) return FALSE;
+            *r = tr;
+        } else { RECT c; client_rect(h, &c); int ih = item_height(t); *r = { 0, (row - t->top) * ih, c.right, (row - t->top + 1) * ih }; }
         return TRUE;
     }
     case 0x1105: return (LRESULT)t->live.size();                                                     /* TVM_GETCOUNT */
@@ -1591,7 +1672,8 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x110C: case 0x113E: return get_item(t, (TVITEMW_ *)lp, m == 0x110C);                      /* TVM_GETITEMA/W */
     case 0x110D: case 0x113F: {                                                                       /* TVM_SETITEMA/W */
         TVITEMW_ *it = (TVITEMW_ *)lp;
-        node *n = it ? item_of(t, it->hItem) : nullptr;
+        if (!it || !tt_mem_readable(it, sizeof(TVITEMW_))) return FALSE;
+        node *n = item_of(t, it->hItem);
         if (!n) return FALSE;
         apply(t, n, it, m == 0x110D);
         changed(t);
@@ -1609,9 +1691,14 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         flush_scroll(t);
         if (t->dead) return 0;
         TVHITTESTINFO_ *hi = (TVHITTESTINFO_ *)lp;
-        if (!hi) return 0;
-        hi->hItem = hittest(t, hi->pt, &hi->flags);
-        return (LRESULT)hi->hItem;
+        if (!hi || !tt_mem_writable(hi, sizeof(*hi))) return 0;
+        POINT pt = hi->pt;
+        UINT fl = 0;
+        node *hn = hittest(t, pt, &fl);
+        if (t->dead || !tt_mem_writable(hi, sizeof(*hi))) return 0;
+        hi->flags = fl;
+        hi->hItem = hn;
+        return (LRESULT)hn;
     }
     case 0x1112: return 0;                                                                           /* TVM_CREATEDRAGIMAGE */
     case 0x1113: {                                                                                    /* TVM_SORTCHILDREN */

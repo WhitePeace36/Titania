@@ -140,7 +140,7 @@ std::vector<WCHAR> pager_a2w(const char *s)
     size_t n = 0;
     if (!tt_safe_strnlen(s, 1, 65535, &n)) { out.push_back(0); return out; }
     std::string tmp(s, n);
-    WCHAR *w = tt_u2w(tmp.c_str(), -1);
+    WCHAR *w = tt_acp2w(tmp.c_str(), -1);
     if (w) {
         size_t wn = tt_wcslen(w);
         out.assign(w, w + wn + 1);
@@ -1982,11 +1982,9 @@ static std::unordered_map<HWND, comboex_state *> comboex_map;
 
 static tt::CtlRef<comboex_state> comboex_pin(HWND h)
 {
-    pthread_mutex_lock(&comboex_lock);
+    tt::ScopedLock lk(comboex_lock);
     auto it = comboex_map.find(h);
-    tt::CtlRef<comboex_state> ref(it != comboex_map.end() ? it->second : nullptr);
-    pthread_mutex_unlock(&comboex_lock);
-    return ref;
+    return tt::CtlRef<comboex_state>(it != comboex_map.end() ? it->second : nullptr);
 }
 static LRESULT WINAPI comboex_child_sub(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR)
 {
@@ -2053,7 +2051,7 @@ static std::u16string cbe_text_in(const void *p, bool ansi, bool *is_cb, bool *h
     size_t len = 0;
     if (!tt_safe_cstrnlen((const char *)p, 65536, &len)) { *has = false; return {}; }
     tt::A16 w((const char *)p);
-    return std::u16string((const char16_t *)w.c_str());
+    return w.c_str() ? std::u16string((const char16_t *)w.c_str()) : std::u16string();
 }
 static void cbe_text_out(const std::u16string &s, void *buf, int cap, bool ansi)
 {
@@ -2099,7 +2097,7 @@ static LRESULT WINAPI comboex_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         auto *ns = new (std::nothrow) comboex_state();
         if (!ns) return FALSE;
         ns->hwnd = h; ns->parent = has_cs ? cs.par : nullptr; ns->style = has_cs ? (DWORD)cs.st : 0;
-        pthread_mutex_lock(&comboex_lock); comboex_map[h] = ns; pthread_mutex_unlock(&comboex_lock);
+        { tt::ScopedLock lk(comboex_lock); comboex_map[h] = ns; }
         return pDwp ? pDwp(h, m, wp, lp) : TRUE;
     }
     tt::CtlRef<comboex_state> sref = comboex_pin(h);
@@ -2149,10 +2147,11 @@ static LRESULT WINAPI comboex_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0082 /* WM_NCDESTROY */: {
         comboex_state *old = nullptr;
-        pthread_mutex_lock(&comboex_lock);
-        auto it = comboex_map.find(h);
-        if (it != comboex_map.end()) { old = it->second; old->dead = true; comboex_map.erase(it); }
-        pthread_mutex_unlock(&comboex_lock);
+        {
+            tt::ScopedLock lk(comboex_lock);
+            auto it = comboex_map.find(h);
+            if (it != comboex_map.end()) { old = it->second; old->dead = true; comboex_map.erase(it); }
+        }
         if (old) tt::ctl_release(old);
         return pDwp ? pDwp(h, m, wp, lp) : 0;
     }
@@ -2362,6 +2361,7 @@ static LRESULT WINAPI comboex_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             return (LRESULT)it.text.size();
         }
         tt::A8 a((const WCHAR *)it.text.c_str());
+        if (!a.c_str()) return -1;
         size_t len = strlen(a.c_str());
         if (!tt_mem_writable((void *)lp, len + 1)) return -1;
         memcpy((void *)lp, a.c_str(), len + 1);
@@ -2375,7 +2375,7 @@ static LRESULT WINAPI comboex_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         tt_window *w = tt_window_get(h);
         if (!w || w->unicode) return (LRESULT)it.text.size();
         tt::A8 a((const WCHAR *)it.text.c_str());
-        return (LRESULT)strlen(a.c_str());
+        return a.c_str() ? (LRESULT)strlen(a.c_str()) : -1;
     }
     case 0x014B /* CB_RESETCONTENT */:
         s->items.clear();
@@ -2635,8 +2635,14 @@ LRESULT call_chain(subclass_chain *c, HWND h, int level, UINT msg, WPARAM w, LPA
             size_t n = (size_t)(uintptr_t)p;
             if (running.size() > n) running.resize(n);
         });
+    if (!tt_code_callable((const void *)s.proc)) {
+        run_undo.back();
+        if (running.size() > base) running.resize(base);
+        return 0;
+    }
     running.push_back({ h, ChainRef(c), level });
-    LRESULT r = s.proc(h, msg, w, l, s.id, s.ref);
+    LRESULT r;
+    { tt::AppCall app; r = s.proc(h, msg, w, l, s.id, s.ref); }
     run_undo.back();
     if (running.size() > base) running.resize(base);
     return r;
@@ -2685,7 +2691,7 @@ static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
 {
     tt_undo_left();
     static BOOL (WINAPI *is_win)(HWND) = u32<BOOL (WINAPI *)(HWND)>("IsWindow");
-    if (!h || !proc || (is_win && !is_win(h))) return FALSE;
+    if (!h || !proc || !tt_code_callable((const void *)proc) || (is_win && !is_win(h))) return FALSE;
     ChainRef fresh;
     {
         tt::ScopedLock lk(sub_lock);
@@ -2747,7 +2753,10 @@ static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
 static WINAPI BOOL tt_GetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id, DWORD_PTR *ref)
 {
     tt_undo_left();
-    if (ref) *ref = 0;
+    if (ref) {
+        if (!tt_mem_writable(ref, sizeof(*ref))) return FALSE;
+        *ref = 0;
+    }
     DWORD_PTR out_ref = 0;
     bool found = false;
     {
@@ -3778,8 +3787,11 @@ static WINAPI void *tt_ImageList_LoadImageA(HINSTANCE inst, const char *name, in
 {
     if (type > 2) return NULL;
     if ((ULONG_PTR)name < 0x10000) return tt_ImageList_LoadImageW(inst, (const WCHAR *)name, cx, grow, mask, type, flags);
-    if (!tt_mem_readable(name, 1)) return NULL;
-    tt::A16 w(name);
+    size_t nlen = 0;
+    if (!tt_safe_cstrnlen(name, 65536, &nlen)) return NULL;
+    std::string tmp(name, nlen);
+    tt::A16 w(tmp.c_str());
+    if (!w.c_str()) return NULL;
     return tt_ImageList_LoadImageW(inst, w.c_str(), cx, grow, mask, type, flags);
 }
 static WINAPI void *tt_ImageList_Duplicate(void *h)
@@ -3788,6 +3800,9 @@ static WINAPI void *tt_ImageList_Duplicate(void *h)
     if (!p) return NULL;
     imagelist *c = new (std::nothrow) imagelist(*p);
     if (!c) return NULL;
+    c->atlas_bmp = nullptr;
+    c->atlas_mask = nullptr;
+    c->atlas_dirty = true;
     typedef HANDLE (WINAPI *ci_t)(HANDLE);
     static void *ci_slot_; ci_t const ci = (ci_t)tt_cached_builtin(&ci_slot_, "user32", "CopyIcon");
     for (image &im : c->images) if (im.icon && ci) im.icon = ci(im.icon);
@@ -4149,6 +4164,13 @@ static void td_layout(HWND dlg, td_state *st)
     HDC dc = pGdc(dlg);
     if (!dc) return;
     HANDLE oldf = (font && pSo) ? pSo(dc, font) : nullptr;
+    struct TdDcUndo { HWND dlg; HDC dc; HANDLE oldf; };
+    TdDcUndo td_dc = { dlg, dc, oldf };
+    tt::UnwindUndo dc_undo(&td_dc, [](void *x) {
+        auto *g = static_cast<TdDcUndo *>(x);
+        if (g->oldf) { if (auto so = g32<HANDLE (WINAPI *)(HDC, HANDLE)>("SelectObject")) so(g->dc, g->oldf); }
+        if (auto rdc = u32<int (WINAPI *)(HWND, HDC)>("ReleaseDC")) rdc(g->dlg, g->dc);
+    });
 
     int fh = 15;
     auto measure = [&](const std::u16string &s, int w, int &ow, int &oh) {
@@ -4238,6 +4260,7 @@ static void td_layout(HWND dlg, td_state *st)
         if (!st->footer_text.empty()) y += margin - gap;
     }
 
+    dc_undo.end();
     if (oldf && pSo) pSo(dc, oldf);
     pRdc(dlg, dc);
     if (st->ended || st->nav_gen != gen) return;
@@ -6207,7 +6230,8 @@ static WINAPI int tt_DrawShadowText(HDC hdc, LPCWSTR pszText, UINT cch, RECT *pr
                 };
                 pDtw(memdc, pszText, n, &drc, dwFlags);
 
-                std::vector<uint8_t> cov((size_t)pixels64);
+                uint8_t *cov = (uint8_t *)malloc((size_t)pixels64);
+                if (cov) {
                 for (size_t i = 0; i < (size_t)pixels64; i++) {
                     uint32_t px = bits[i];
                     uint8_t r = (uint8_t)((px >> 16) & 0xFFu);
@@ -6226,7 +6250,7 @@ static WINAPI int tt_DrawShadowText(HDC hdc, LPCWSTR pszText, UINT cch, RECT *pr
                         for (int ky = -1; ky <= 1; ky++) {
                             int yy = y + ky;
                             if (yy < 0 || yy >= dh) continue;
-                            const uint8_t *row = cov.data() + (size_t)yy * (size_t)dw;
+                            const uint8_t *row = cov + (size_t)yy * (size_t)dw;
                             for (int kx = -1; kx <= 1; kx++) {
                                 int xx = x + kx;
                                 if (xx < 0 || xx >= dw) continue;
@@ -6245,9 +6269,11 @@ static WINAPI int tt_DrawShadowText(HDC hdc, LPCWSTR pszText, UINT cch, RECT *pr
                         }
                     }
                 }
+                free(cov);
 
                 BLENDFUNCTION_ bf = { 0 /* AC_SRC_OVER */, 0, 255, 1 /* AC_SRC_ALPHA */ };
                 drew_shadow = pAb(hdc, (int)dx64, (int)dy64, dw, dh, memdc, 0, 0, dw, dh, bf) != FALSE;
+                }
 
                 if (old_font) pSo(memdc, old_font);
                 pSo(memdc, old_bmp);
@@ -6296,7 +6322,8 @@ static WINAPI void tt_GetEffectiveClientRect(HWND hWnd, RECT *lprc, const int *l
     if (!pGcr || !pGcr(hWnd, lprc)) return;
     if (!lpInfo) return;
     /* lpInfo is pairs of (show_flag, ctrl_id), terminated by (0, 0); skip first 2 ints (menu/main) per Windows */
-    for (const int *p = lpInfo + 2; p[0] || p[1]; p += 2) {
+    size_t n_info = 0;
+    for (const int *p = lpInfo + 2; n_info < 4096 && tt_mem_readable(p, 2 * sizeof(int)) && (p[0] || p[1]); p += 2, n_info++) {
         if (!p[0]) continue;
         HWND child = pGdi ? pGdi(hWnd, p[1]) : NULL;
         if (!child || (pIsv && !pIsv(child))) continue;
@@ -6326,7 +6353,8 @@ static WINAPI BOOL tt_ShowHideMenuCtl(HWND hWnd, UINT_PTR uFlags, int *lpInfo)
     auto pSw = u32<sw_t>("ShowWindow");
     HANDLE hmenu = pGm ? pGm(hWnd) : NULL;
     if (!hmenu) { tt_set_last_error(1401 /* ERROR_INVALID_MENU_HANDLE */); return FALSE; }
-    for (int *p = lpInfo + 2; p[0] || p[1]; p += 2) {
+    size_t n_info = 0;
+    for (int *p = lpInfo + 2; n_info < 4096 && tt_mem_readable(p, 2 * sizeof(int)) && (p[0] || p[1]); p += 2, n_info++) {
         if ((UINT_PTR)(UINT)p[0] == uFlags) {
             HWND child = pGdi ? pGdi(hWnd, p[1]) : NULL;
             if (!child) return FALSE;
@@ -6361,9 +6389,9 @@ static WINAPI void tt_MenuHelp(UINT uMsg, WPARAM wParam, LPARAM lParam, HANDLE h
     WCHAR buf[256] = {};
     UINT id = 0;
     if (flags & 0x0010u /* MF_POPUP */) {
-        if ((HANDLE)lParam == hMainMenu) id = lpwIDs[1] + item;
+        if ((HANDLE)lParam == hMainMenu && tt_mem_readable(lpwIDs, 2 * sizeof(UINT))) id = lpwIDs[1] + item;
     } else if (!(flags & 0x0800u /* MF_SEPARATOR */)) {
-        id = lpwIDs[0] + item;
+        if (tt_mem_readable(lpwIDs, sizeof(UINT))) id = lpwIDs[0] + item;
     }
     if (id && pLs) pLs(hInst, id, buf, 256);
     pSm(hwndStatus, 0x040B /* SB_SETTEXTW */, 255 /* SB_SIMPLEID */ | 0x0100 /* SBT_NOBORDERS */, (LPARAM)buf);
@@ -6640,6 +6668,7 @@ int mru_find_match_unlocked(const std::vector<mru_cand> &cands, void *cmp_fn, bo
             } else {
                 typedef int (WINAPI *cmpa_t)(LPCSTR, LPCSTR);
                 tt::A8 ca(cw);
+                if (!ca.c_str()) continue;
                 int r;
                 { tt::AppCall app; r = ((cmpa_t)cmp_fn)(sa.c_str(), ca.c_str()); }
                 eq = (r == 0);
@@ -6700,6 +6729,7 @@ int mru_add_string_impl(HANDLE hMRU, const void *str_ptr, bool unicode)
         if (!tt_safe_cwcsnlen((const WCHAR *)str_ptr, 65536, &len)) { tt_set_last_error(saved_err); return -1; }
         sw.assign((const char16_t *)str_ptr, len);
         tt::A8 tmp((const WCHAR *)sw.c_str());
+        if (!tmp.c_str()) { tt_set_last_error(saved_err); return -1; }
         sa = tmp.c_str();
     } else {
         size_t len = 0;
@@ -6839,6 +6869,7 @@ int mru_find_string_impl(HANDLE hMRU, const void *str_ptr, int *lpRegNum, bool u
         if (!tt_safe_cwcsnlen((const WCHAR *)str_ptr, 65536, &len)) return -1;
         sw.assign((const char16_t *)str_ptr, len);
         tt::A8 tmp((const WCHAR *)sw.c_str());
+        if (!tmp.c_str()) return -1;
         sa = tmp.c_str();
     } else {
         size_t len = 0;
@@ -7189,8 +7220,9 @@ static WINAPI BOOL tt_SmoothScrollWindow(const SMOOTHSCROLLSTRUCT_ *s)
     memcpy(&ss, s, sizeof ss);
     RECT local;
     RECT *upd = ss.update ? ss.update : &local;
-    if (!tt_mem_writable(upd, sizeof *upd)) return FALSE;
+    if (ss.update && !tt_mem_writable(ss.update, sizeof *upd)) return FALSE;
     bool use_cb = (ss.x2 & 1) && ss.scrollfun;
+    if (use_cb && !tt_code_callable((const void *)ss.scrollfun)) return FALSE;
     static auto sw = u32<int (WINAPI *)(HWND, int, int, const RECT *, const RECT *, HANDLE, RECT *, UINT)>("ScrollWindowEx");
     if (ss.dwSize == sizeof ss && !use_cb) {
         if (!sw || (ss.scroll && !tt_mem_readable(ss.scroll, sizeof(RECT))) ||
@@ -7200,7 +7232,7 @@ static WINAPI BOOL tt_SmoothScrollWindow(const SMOOTHSCROLLSTRUCT_ *s)
     memset(upd, 0, sizeof *upd);
     if (ss.dwSize != sizeof ss) return FALSE;
     UINT fl = ss.flags & 0xFFFF;   /* the SW_* flags; the high word selects animation */
-    if (use_cb) return ss.scrollfun(ss.hwnd, ss.dx, ss.dy, ss.scroll, ss.clip, ss.hrgnupdate, upd, fl);
+    if (use_cb) { tt::AppCall app; return ss.scrollfun(ss.hwnd, ss.dx, ss.dy, ss.scroll, ss.clip, ss.hrgnupdate, upd, fl); }
     return sw(ss.hwnd, ss.dx, ss.dy, ss.scroll, ss.clip, ss.hrgnupdate, upd, fl);
 }
 
@@ -7227,26 +7259,29 @@ static HANDLE mirror_bitmap(HANDLE bmp, bool mono)
     static auto ddc = g32<BOOL (WINAPI *)(HDC)>("DeleteDC");
     struct { LONG type, w, h, wb; WORD planes, bits; void *bits_ptr; } bm = {};
     if (!gob || !gdib || !cdib || !cb || !sdib || !ccdc || !ddc || !gob(bmp, sizeof bm, &bm) || bm.w <= 0 || bm.h <= 0) return nullptr;
-    size_t px = 0;
-    if (!tt::checked_mul((size_t)bm.w, (size_t)bm.h, &px) || px > (64u << 20)) return nullptr;
-    std::vector<DWORD> rows(px);
+    size_t px = 0, row_bytes = 0;
+    if (!tt::checked_mul((size_t)bm.w, (size_t)bm.h, &px) || px > (64u << 20) ||
+        !tt::checked_mul(px, sizeof(DWORD), &row_bytes)) return nullptr;
+    DWORD *rows = (DWORD *)malloc(row_bytes);
+    if (!rows) return nullptr;
     struct { BMPINFO_ h; DWORD pal[2]; } bi = {};
     bi.h.sz = sizeof bi.h; bi.h.w = bm.w; bi.h.h = -bm.h; bi.h.planes = 1; bi.h.bits = 32;
     HDC dc = ccdc(nullptr);
-    if (!dc) return nullptr;
+    if (!dc) { free(rows); return nullptr; }
     HANDLE out = nullptr;
-    if (gdib(dc, bmp, 0, (UINT)bm.h, rows.data(), &bi, 0 /* DIB_RGB_COLORS */) == bm.h) {
-        for (LONG y = 0; y < bm.h; y++) std::reverse(rows.begin() + (size_t)y * bm.w, rows.begin() + (size_t)(y + 1) * bm.w);
+    if (gdib(dc, bmp, 0, (UINT)bm.h, rows, &bi, 0 /* DIB_RGB_COLORS */) == bm.h) {
+        for (LONG y = 0; y < bm.h; y++) std::reverse(rows + (size_t)y * bm.w, rows + (size_t)(y + 1) * bm.w);
         if (mono) {
             out = cb(bm.w, bm.h, 1, 1, nullptr);
-            if (out && sdib(dc, out, 0, (UINT)bm.h, rows.data(), &bi, 0) != bm.h) { g32<BOOL (WINAPI *)(HANDLE)>("DeleteObject")(out); out = nullptr; }
+            if (out && sdib(dc, out, 0, (UINT)bm.h, rows, &bi, 0) != bm.h) { g32<BOOL (WINAPI *)(HANDLE)>("DeleteObject")(out); out = nullptr; }
         } else {
             void *bits = nullptr;
             out = cdib(dc, &bi, 0, &bits, nullptr, 0);
-            if (out && bits) memcpy(bits, rows.data(), px * sizeof(DWORD));
+            if (out && bits) memcpy(bits, rows, row_bytes);
         }
     }
     ddc(dc);
+    free(rows);
     return out;
 }
 static HICON mirror_icon(HICON icon)
