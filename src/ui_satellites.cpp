@@ -189,11 +189,20 @@ static WINAPI int tt_DCIBeginAccess(void *pdci, int x, int y, int dx, int dy)
     int rx = 0, ry = 0;
     if (__builtin_add_overflow(x, dx, &rx) || __builtin_add_overflow(y, dy, &ry))
         return DCI_ERR_INVALIDRECT_;
-    RECT rc = { x, y, rx, ry };
     if (info.BeginAccess) {
         if (!tt_code_callable((const void *)info.BeginAccess)) return DCI_FAIL_INVALIDSURFACE_;
-        tt::AppCall app;
-        return info.BeginAccess(pdci, &rc);
+        RECT *grc = (RECT *)tt_heap_alloc(sizeof(RECT), false);
+        if (!grc) return DCI_FAIL_GENERIC_;
+        *grc = { x, y, rx, ry };
+        tt::UnwindUndo undo(grc, tt_heap_free);
+        int ret;
+        {
+            tt::AppCall app;
+            ret = info.BeginAccess(pdci, grc);
+        }
+        undo.end();
+        tt_heap_free(grc);
+        return ret;
     }
     return DCI_FAIL_UNSUPPORTED_;
 }
@@ -576,7 +585,7 @@ void cpsui_write_result(DWORD *pResult, DWORD val)
     if (!pResult) return;
     NTSTATUS st = 0;
     if (tt_probe_write_range(pResult, sizeof(DWORD), &st))
-        memcpy(pResult, &val, sizeof(val));
+        (void)tt_poke(pResult, val);
 }
 
 WINAPI LONG_PTR cpsui_com_proc(HANDLE hComPropSheet, UINT func, LPARAM lp1, LPARAM lp2)
@@ -713,14 +722,20 @@ WINAPI LONG_PTR cpsui_com_proc(HANDLE hComPropSheet, UINT func, LPARAM lp1, LPAR
     case CPSFUNC_SET_RESULT_: {
         ctx->result = (DWORD)lp2;
         ctx->result_set = true;
-        SETRESULT_INFO_ sri = {};
-        sri.cbSize = sizeof(sri);
-        sri.hSetResult = (HANDLE)lp1;
-        sri.Result = lp2;
         if (ctx->root && ctx->root->cb && ctx->root->info) {
+            SETRESULT_INFO_ *sri = (SETRESULT_INFO_ *)tt_heap_alloc(sizeof(SETRESULT_INFO_), true);
+            if (!sri) return 0;
+            sri->cbSize = sizeof(*sri);
+            sri->hSetResult = (HANDLE)lp1;
+            sri->Result = lp2;
+            tt::UnwindUndo sri_undo(sri, tt_heap_free);
             ctx->root->info->Reason = PROPSHEETUI_REASON_SET_RESULT_;
-            tt::AppCall app;
-            ctx->root->cb(ctx->root->info, (LPARAM)&sri);
+            {
+                tt::AppCall app;
+                ctx->root->cb(ctx->root->info, (LPARAM)sri);
+            }
+            sri_undo.end();
+            tt_heap_free(sri);
         }
         return 1;
     }
@@ -828,11 +843,22 @@ LONG common_propsheet_ui_impl(HWND hwnd, void *cb_ptr, LPARAM lparam, DWORD *pRe
         return finish(r < 0 ? r : CPSUI_CANCEL_);
     }
 
-    PROPSHEETUI_INFO_HEADER_ hdr = {};
-    hdr.cbSize = sizeof(hdr);
-    hdr.hWndParent = hwnd;
+    PROPSHEETUI_INFO_HEADER_ *ghdr = (PROPSHEETUI_INFO_HEADER_ *)tt_heap_alloc(sizeof(PROPSHEETUI_INFO_HEADER_), true);
+    if (!ghdr) {
+        destroy_all(FALSE);
+        cpsui_destroy_pages_from(&ctx, 0);
+        cpsui_write_result(pResult, 0);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return finish(ERR_CPSUI_GETLASTERROR_);
+    }
+    ghdr->cbSize = sizeof(*ghdr);
+    ghdr->hWndParent = hwnd;
+    tt::UnwindUndo hdr_undo(ghdr, tt_heap_free);
     root.info->Reason = PROPSHEETUI_REASON_GET_INFO_HEADER_;
-    { tt::AppCall app; r = root.cb(root.info, (LPARAM)&hdr); }
+    { tt::AppCall app; r = root.cb(root.info, (LPARAM)ghdr); }
+    PROPSHEETUI_INFO_HEADER_ hdr = *ghdr;
+    hdr_undo.end();
+    tt_heap_free(ghdr);
     if (r <= 0) {
         destroy_all(FALSE);
         cpsui_destroy_pages_from(&ctx, 0);

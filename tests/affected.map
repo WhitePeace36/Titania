@@ -16031,3 +16031,9 @@ src/console_output.cpp               ^test_h17_synchdl_1440\b
 src/ws2_32_afd.cpp                   ^test_h17_synchdl_1440\b
 src/kernelbase_p3_ext.cpp            ^test_h17_synchdl_1440\b
 tests/test_h17_synchdl_1440.c        ^test_h17_synchdl_1440\b
+# test_h17_mapiui_1440: Hunt-17 SIB-H17AE-19/20, SIB-H17IB-7/8, H17H-9
+src/mapi32.cpp                       ^test_h17_mapiui_1440\b
+src/shdocvw.cpp                      ^test_h17_mapiui_1440\b
+src/ui_satellites.cpp                ^test_h17_mapiui_1440\b
+src/p3_nobuiltin_a.cpp               ^test_h17_mapiui_1440\b
+tests/test_h17_mapiui_1440.c         ^test_h17_mapiui_1440\b

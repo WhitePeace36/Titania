@@ -1925,7 +1925,8 @@ public:
         if (cur.find(u"://") != std::u16string::npos) return S_OK;
         std::u16string full = u"http://" + cur;
         if (full.size() + 1 > cchBufferSize) return E_FAIL;
-        memcpy(lpwszSearchURL, full.data(), (full.size() + 1) * sizeof(WCHAR));
+        if (!tt_poke_copy(lpwszSearchURL, full.data(), (full.size() + 1) * sizeof(WCHAR)))
+            return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI TranslateWithSearchContext(LPWSTR lpwszSearchURL, DWORD cchBufferSize, tt_shdocvw_com::ISearchContext_sd *pSearchContext) override
@@ -1937,19 +1938,26 @@ public:
             return E_INVALIDARG;
         if (pSearchContext) {
             if (!tt_probe_com_iface(pSearchContext, 4, true)) return E_INVALIDARG;
-            WCHAR *bstr = nullptr;
+            tt::CallRefs refs;
+            AddRef();
+            refs.hold(this);
+            WCHAR **gbstr = (WCHAR **)tt_heap_alloc(sizeof(WCHAR *), true);
+            if (!gbstr) return E_OUTOFMEMORY;
+            refs.hold(gbstr, tt_heap_free);
             HRESULT shr;
-            { tt::AppCall app; shr = pSearchContext->GetSearchUrl(&bstr); }
+            { tt::AppCall app; shr = pSearchContext->GetSearchUrl(gbstr); }
+            WCHAR *bstr = *gbstr;
             if (shr == S_OK && bstr) {
+                refs.hold(bstr, [](void *p) { tt_SysFreeString((WCHAR *)p); });
                 size_t len = 0;
-                HRESULT hr = E_FAIL;
                 if (tt_safe_wcsnlen(bstr, cchBufferSize, &len) && len > 0 && len + 1 <= cchBufferSize) {
-                    memcpy(lpwszSearchURL, bstr, (len + 1) * sizeof(WCHAR));
-                    hr = S_OK;
+                    if (!tt_poke_copy(lpwszSearchURL, bstr, (len + 1) * sizeof(WCHAR)))
+                        return E_INVALIDARG;
+                    return S_OK;
                 }
-                tt_SysFreeString(bstr);
-                if (hr == S_OK) return S_OK;
+                refs.undo(bstr);
             }
+            return Translate(lpwszSearchURL, cchBufferSize);
         }
         return Translate(lpwszSearchURL, cchBufferSize);
     }
@@ -2240,7 +2248,6 @@ public:
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         size_t ulen = 0;
         if (!pocsUrl || !tt_safe_cwcsnlen(pocsUrl, 32768, &ulen) || ulen == 0) return E_INVALIDARG;
-        std::u16string url_copy((const char16_t *)pocsUrl, ulen);
         GUID g{};
         memcpy(&g, piid, sizeof(GUID));
         typedef HRESULT (WINAPI *cum_t)(ttcom::IMoniker *, LPCWSTR, ttcom::IMoniker **);
@@ -2248,14 +2255,18 @@ public:
         auto fn_cum = (cum_t)tt_builtin_lookup("urlmon", "CreateURLMoniker");
         if (!fn_cum) return E_FAIL;
         ttcom::IMoniker *mk = nullptr;
-        HRESULT hr = fn_cum(nullptr, (LPCWSTR)url_copy.c_str(), &mk);
+        HRESULT hr;
+        {
+            std::u16string url_copy((const char16_t *)pocsUrl, ulen);
+            hr = fn_cum(nullptr, (LPCWSTR)url_copy.c_str(), &mk);
+        }
         if (hr < 0 || !mk) return hr < 0 ? hr : E_FAIL;
         tt::CallRefs refs;
         refs.hold(mk, [](void *p) { tt::AppCall app; static_cast<ttcom::IMoniker *>(p)->Release(); });
         static const GUID kIID_IMoniker = { 0x0000000f, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
         if (g == IID_IUnknown || g == kIID_IMoniker) {
+            if (!tt_poke(ppvOut, (void *)mk)) return E_POINTER;
             refs.give(mk);
-            *ppvOut = mk;
             return S_OK;
         }
         ttcom::IBindCtx *bc = nullptr;

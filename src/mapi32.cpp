@@ -891,7 +891,16 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
         *out = nullptr;
         SCODE sc;
         if (lpAllocMore == mapi_alloc_more_cb) sc = lpAllocMore(cb, lpObject, out);
-        else { tt::AppCall app; sc = lpAllocMore(cb, lpObject, out); }
+        else {
+            LPVOID *gout = (LPVOID *)tt_heap_alloc(sizeof(LPVOID), true);
+            if (!gout) return MAPI_E_NOT_ENOUGH_MEMORY;
+            tt::UnwindUndo gu(gout, tt_heap_free);
+            { tt::AppCall app; sc = lpAllocMore(cb, lpObject, gout); }
+            LPVOID res = *gout;
+            gu.end();
+            tt_heap_free(gout);
+            *out = res;
+        }
         if (sc != S_OK) return sc;
         if (!*out || (cb && !tt_mem_writable(*out, cb))) return MAPI_E_INVALID_PARAMETER;
         return S_OK;
@@ -1226,10 +1235,17 @@ struct IPropDataImpl final : IPropData_ {
 
     SCODE call_alloc_(ULONG cb, LPVOID *out) const {
         *out = nullptr;
+        LPVOID *gout = (LPVOID *)tt_heap_alloc(sizeof(LPVOID), true);
+        if (!gout) return MAPI_E_NOT_ENOUGH_MEMORY;
+        tt::UnwindUndo gu(gout, tt_heap_free);
         SCODE sc;
-        { tt::AppCall app; sc = alloc_(cb, out); }
+        { tt::AppCall app; sc = alloc_(cb, gout); }
+        LPVOID res = *gout;
+        gu.end();
+        tt_heap_free(gout);
         if (sc != S_OK) return sc;
-        if (!*out || (cb && !tt_mem_writable(*out, cb))) return MAPI_E_INVALID_PARAMETER;
+        if (!res || (cb && !tt_mem_writable(res, cb))) return MAPI_E_INVALID_PARAMETER;
+        *out = res;
         return S_OK;
     }
     ULONG call_free_(LPVOID p) const { tt::AppCall app; return free_(p); }
@@ -1306,7 +1322,7 @@ struct IPropDataImpl final : IPropData_ {
         if (!st) return MAPI_E_NOT_ENOUGH_MEMORY;
         AddRef();
         st->self = this;
-        tt::UnwindUndo undo(st, [](void *p) { delete static_cast<GetPropsState *>(p); }, true);
+        tt::UnwindUndo undo(st, [](void *p) { delete static_cast<GetPropsState *>(p); });
         auto finish = [&](HRESULT hr) -> HRESULT {
             if (SPropValue *o = st->out) { st->out = nullptr; call_free_(o); }
             undo.end();
@@ -1393,7 +1409,7 @@ struct IPropDataImpl final : IPropData_ {
         if (!st) return MAPI_E_NOT_ENOUGH_MEMORY;
         AddRef();
         st->self = this;
-        tt::UnwindUndo undo(st, [](void *p) { delete static_cast<ListState *>(p); }, true);
+        tt::UnwindUndo undo(st, [](void *p) { delete static_cast<ListState *>(p); });
         auto finish = [&](HRESULT hr) -> HRESULT { undo.end(); delete st; return hr; };
         pthread_mutex_lock(&mu_);
         st->tags.reserve(props_.size());
@@ -1579,7 +1595,7 @@ struct IPropDataImpl final : IPropData_ {
         if (!cs) return MAPI_E_NOT_ENOUGH_MEMORY;
         AddRef();
         cs->self = this;
-        tt::UnwindUndo undo(cs, [](void *p) { delete static_cast<CopyState *>(p); }, true);
+        tt::UnwindUndo undo(cs, [](void *p) { delete static_cast<CopyState *>(p); });
         auto finish = [&](HRESULT hr) -> HRESULT {
             if (SPropValue *v = cs->vals) { cs->vals = nullptr; call_free_(v); }
             undo.end();
@@ -1592,7 +1608,9 @@ struct IPropDataImpl final : IPropData_ {
         }
 
         ULONG c = 0;
-        HRESULT hr = GetProps(is_exclude ? nullptr : lpTags, 0, &c, &cs->vals);
+        SPropValue *vals = nullptr;
+        HRESULT hr = GetProps(is_exclude ? nullptr : lpTags, 0, &c, &vals);
+        cs->vals = vals;
         if (FAILED(hr) || !c || !cs->vals) return finish(hr);
 
         ULONG kept = 0;
@@ -1687,7 +1705,7 @@ struct IPropDataImpl final : IPropData_ {
         if (!st) return MAPI_E_NOT_ENOUGH_MEMORY;
         AddRef();
         st->self = this;
-        tt::UnwindUndo undo(st, [](void *p) { delete static_cast<AccState *>(p); }, true);
+        tt::UnwindUndo undo(st, [](void *p) { delete static_cast<AccState *>(p); });
         auto finish = [&](HRESULT hr) -> HRESULT {
             if (LPVOID a = st->amem) { st->amem = nullptr; call_free_(a); }
             if (LPVOID t = st->tmem) { st->tmem = nullptr; call_free_(t); }
@@ -2086,17 +2104,22 @@ struct MapiMemoryStream final : IStream_ {
             return tt_copy_in_stream<IStream_>(this, this, cb, tt_mem_writable(pcbRead, sizeof(ULONGLONG)) ? pcbRead : nullptr,
                                                tt_mem_writable(pcbWritten, sizeof(ULONGLONG)) ? pcbWritten : nullptr);
         if (!tt_probe_com_slots(pstm, {4}, false)) return E_POINTER;
-        uint8_t buf[4096];
+        struct CopyBuf { uint8_t buf[4096]; ULONG w; };
         ULONGLONG tot_r = 0, tot_w = 0;
         HRESULT hr = S_OK;
         tt::CallRefs refs; AddRef(); refs.hold(this);   /* the target can drop the last reference */
+        auto *cbuf = (CopyBuf *)tt_heap_alloc(sizeof(CopyBuf), false);
+        if (!cbuf) return E_OUTOFMEMORY;
+        refs.hold(cbuf, tt_heap_free);
         while (tot_r < cb) {
-            ULONG chunk = (ULONG)std::min<ULONGLONG>(sizeof(buf), cb - tot_r);
-            ULONG r = 0, w = 0;
-            hr = Read(buf, chunk, &r);
+            ULONG chunk = (ULONG)std::min<ULONGLONG>(sizeof(cbuf->buf), cb - tot_r);
+            ULONG r = 0;
+            hr = Read(cbuf->buf, chunk, &r);
             if (FAILED(hr) || r == 0) break;
             tot_r += r;
-            { tt::AppCall app; hr = pstm->Write(buf, r, &w); }
+            cbuf->w = 0;
+            { tt::AppCall app; hr = pstm->Write(cbuf->buf, r, &cbuf->w); }
+            ULONG w = cbuf->w;
             tot_w += w;
             if (FAILED(hr) || w < r) break;
         }
@@ -2517,18 +2540,28 @@ static WINAPI HRESULT tt_WrapCompressedRTFStream(void *lpCompressed, ULONG ulFla
     tt::UnwindUndo raw_undo(raw, [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); }, true);
     auto finish = [&](HRESULT hr) -> HRESULT { raw_undo.end(); delete raw; return hr; };
     if (!modify) {
-        uint8_t buf[4096];
+        struct RtfReadBuf { uint8_t buf[4096]; ULONG got; };
+        auto *rb = (RtfReadBuf *)tt_heap_alloc(sizeof(RtfReadBuf), false);
+        if (!rb) return finish(MAPI_E_NOT_ENOUGH_MEMORY);
+        tt::UnwindUndo rb_undo(rb, tt_heap_free);
         for (;;) {
-            ULONG got = 0;
+            rb->got = 0;
             HRESULT hr;
-            { tt::AppCall app; hr = src->Read(buf, sizeof(buf), &got); }
-            if (got > sizeof(buf)) got = sizeof(buf);
+            { tt::AppCall app; hr = src->Read(rb->buf, sizeof(rb->buf), &rb->got); }
+            ULONG got = rb->got;
+            if (got > sizeof(rb->buf)) got = sizeof(rb->buf);
             if (got) {
-                if (raw->size() + got > MAX_MAPI_STREAM_BYTES) return finish(MAPI_E_NOT_ENOUGH_MEMORY);
-                raw->insert(raw->end(), buf, buf + got);
+                if (raw->size() + got > MAX_MAPI_STREAM_BYTES) {
+                    rb_undo.end();
+                    tt_heap_free(rb);
+                    return finish(MAPI_E_NOT_ENOUGH_MEMORY);
+                }
+                raw->insert(raw->end(), rb->buf, rb->buf + got);
             }
             if (FAILED(hr) || got == 0) break;
         }
+        rb_undo.end();
+        tt_heap_free(rb);
     }
     tt::ComBox<IStream_> backing;
     if (modify) {
@@ -5476,8 +5509,10 @@ static WINAPI HRESULT tt_HrAddColumnsEx(void *lptbl, SPropTagArray *lpNewCols, P
         std::vector<ULONG> merged;
         SPropTagArray *cur = nullptr;
         SPropTagArray *arr = nullptr;
+        LPVOID *gout = nullptr;
         PFN_FREEBUFFER free_fn = nullptr;
         ~AddColsState() {
+            if (gout) tt_heap_free(gout);
             if (!tt_unwind_ending && free_fn) {
                 if (cur) { tt::AppCall app; free_fn(cur); }
                 if (arr) { tt::AppCall app; free_fn(arr); }
@@ -5486,9 +5521,11 @@ static WINAPI HRESULT tt_HrAddColumnsEx(void *lptbl, SPropTagArray *lpNewCols, P
     };
     AddColsState *st = new (std::nothrow) AddColsState();
     if (!st) return MAPI_E_NOT_ENOUGH_MEMORY;
+    st->gout = (LPVOID *)tt_heap_alloc(sizeof(LPVOID), true);
+    if (!st->gout) { delete st; return MAPI_E_NOT_ENOUGH_MEMORY; }
     st->free_fn = free_fn;
     st->merged.assign(lpNewCols->aulPropTag, lpNewCols->aulPropTag + nc);
-    tt::UnwindUndo undo(st, [](void *p) { delete static_cast<AddColsState *>(p); }, true);
+    tt::UnwindUndo undo(st, [](void *p) { delete static_cast<AddColsState *>(p); });
     auto finish = [&](HRESULT hr) -> HRESULT {
         if (SPropTagArray *c = st->cur) { st->cur = nullptr; tt::AppCall app; free_fn(c); }
         if (SPropTagArray *a = st->arr) { st->arr = nullptr; tt::AppCall app; free_fn(a); }
@@ -5499,7 +5536,10 @@ static WINAPI HRESULT tt_HrAddColumnsEx(void *lptbl, SPropTagArray *lpNewCols, P
 
     IMAPITable_ *tbl = (IMAPITable_ *)lptbl;
     HRESULT hr;
-    { tt::AppCall app; hr = tbl->QueryColumns(0, &st->cur); }
+    *st->gout = nullptr;
+    { tt::AppCall app; hr = tbl->QueryColumns(0, (SPropTagArray **)st->gout); }
+    st->cur = (SPropTagArray *)*st->gout;
+    *st->gout = nullptr;
     if (FAILED(hr)) return finish(hr);
     if (st->cur && tt_mem_readable(st->cur, sizeof(ULONG))) {
         ULONG oc = st->cur->cValues;
@@ -5523,9 +5563,11 @@ static WINAPI HRESULT tt_HrAddColumnsEx(void *lptbl, SPropTagArray *lpNewCols, P
         __builtin_add_overflow(offsetof(SPropTagArray, aulPropTag), elem_bytes, &total_sz) ||
         total_sz > UINT32_MAX)
         return finish(MAPI_E_NOT_ENOUGH_MEMORY);
-    LPVOID mbuf = nullptr;
+    *st->gout = nullptr;
     SCODE sc;
-    { tt::AppCall app; sc = alloc_fn((ULONG)total_sz, &mbuf); }
+    { tt::AppCall app; sc = alloc_fn((ULONG)total_sz, st->gout); }
+    LPVOID mbuf = *st->gout;
+    *st->gout = nullptr;
     if (sc != S_OK || !mbuf) return finish(sc != S_OK ? sc : MAPI_E_NOT_ENOUGH_MEMORY);
     st->arr = (SPropTagArray *)mbuf;
     if (!tt_mem_writable(mbuf, total_sz)) return finish(MAPI_E_INVALID_PARAMETER);
