@@ -8,6 +8,7 @@
 #include "util/crc32.h"
 #include "util/drive_links.h"
 #include "util/flock_ns.h"
+#include "util/guest_array.h"
 #include "util/guest_probe.h"
 #include "util/wow64_mirror.h"
 #include "util/rwlock.h"
@@ -3385,14 +3386,30 @@ typedef struct { DWORD cb; LPSTR lpReserved, lpDesktop, lpTitle; DWORD dwX, dwY,
 static char *startup_ansi_dup(const UNICODE_STRING *us, std::atomic<char *> &cache)
 {
     if (!us || !us->Buffer) return NULL;
-    static char empty[1];   /* a string the parent gave empty stays "" (Windows), not NULL */
-    if (!us->Length) return empty;
+    const size_t n = us->Length / 2;
+    if (!n) {
+        static std::atomic<char *> empty_guest;   /* a string the parent gave empty stays "" (Windows), in guest heap */
+        char *e = empty_guest.load(std::memory_order_acquire);
+        if (e) return e;
+        e = (char *)tt_heap_alloc(1, true);
+        if (!e) return NULL;
+        char *exp = nullptr;
+        if (!empty_guest.compare_exchange_strong(exp, e, std::memory_order_acq_rel)) { tt_heap_free(e); return exp; }
+        return e;
+    }
     char *r = cache.load(std::memory_order_acquire);
     if (r) return r;
-    r = tt_w2a(us->Buffer, (int)(us->Length / 2), tt_acp);
+    tt::guest_array<WCHAR, 256> tmp(n);
+    if (!tmp.p || !tmp.read(us->Buffer, n)) return NULL;
+    char *host = tt_w2a(tmp.p, (int)n, tt_acp);
+    if (!host) return NULL;
+    const size_t len = strlen(host) + 1;
+    r = (char *)tt_heap_alloc(len, false);
+    if (r) memcpy(r, host, len);
+    free(host);
     if (!r) return NULL;
     char *exp = nullptr;
-    if (!cache.compare_exchange_strong(exp, r, std::memory_order_acq_rel)) { free(r); return exp; }
+    if (!cache.compare_exchange_strong(exp, r, std::memory_order_acq_rel)) { tt_heap_free(r); return exp; }
     return r;
 }
 static void fill_startup_info(STARTUPINFOA *si, bool wide)
@@ -3403,9 +3420,10 @@ static void fill_startup_info(STARTUPINFOA *si, bool wide)
     si->cb = sizeof *si;
     si->wShowWindow = 1;
     uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
-    RTL_USER_PROCESS_PARAMETERS *pp = (peb && tt_mem_readable(peb + PEB_ProcessParameters, sizeof(void *)))
-        ? *(RTL_USER_PROCESS_PARAMETERS *volatile *)(peb + PEB_ProcessParameters) : NULL;
-    if (pp && !tt_mem_readable(pp, sizeof *pp)) pp = NULL;
+    void *pp_raw = NULL;
+    RTL_USER_PROCESS_PARAMETERS pp_snap;
+    const RTL_USER_PROCESS_PARAMETERS *pp = (peb && tt_peek_ptr(peb + PEB_ProcessParameters, &pp_raw) && pp_raw &&
+                                             tt_peek_copy(&pp_snap, pp_raw, sizeof pp_snap)) ? &pp_snap : NULL;
     if (pp) {
         si->dwX = pp->StartingX; si->dwY = pp->StartingY;
         si->dwXSize = pp->CountX; si->dwYSize = pp->CountY;
@@ -3447,7 +3465,7 @@ static void fill_startup_info(STARTUPINFOA *si, bool wide)
 static WINAPI void tt_GetStartupInfoA(STARTUPINFOA *si)
 {
     static const STARTUPINFOA cached = [] { STARTUPINFOA c; memset(&c, 0, sizeof c); fill_startup_info(&c, false); return c; }();
-    if (si && tt_mem_writable(si, sizeof *si)) memcpy(si, &cached, sizeof cached);
+    if (si) tt_poke_copy(si, &cached, sizeof cached);
 }
 static WINAPI void tt_GetStartupInfoW(STARTUPINFOA *si) { fill_startup_info(si, true); }
 

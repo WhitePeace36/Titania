@@ -18,6 +18,7 @@
 #include "util/guest_probe.h"
 #include "util/mb_tail.h"
 #include "util/nosuspend.h"
+#include "util/plain_lock.h"
 #include "util/poll_eintr.h"
 #include "util/sig_entry.h"
 #include "util/unwind_lock.h"
@@ -48,6 +49,7 @@ extern int tt_console_kind_ref(HANDLE h, tt_object **out_obj);   /* kernel32.cpp
 extern bool tt_console_attached(void);
 extern void tt_ctrl_terminal_closed(void);     /* kernel32_more.cpp */
 extern void tt_obj_wake(tt_object *o);         /* sync.cpp */
+extern void tt_sio_on_unlink(tt_sio_on *s);    /* iocp.cpp */
 
 /* the error of console I/O (ReadConsole*, WriteConsole) on a handle that is no console: Windows hands the request
  * to the handle's device, a pipe refuses it (ERROR_INVALID_FUNCTION), a file fails with file_err (ReadConsole:
@@ -327,10 +329,15 @@ void inq_watch_kick()
 }
 /* qlock; its end shows the echo of reads and wakes the waiters publish_locked found */
 void flush_echo();
+struct Read;
+Read *retired_reads = nullptr;                 /* qlock; at_end=true read_undo defers tt_sio_on unlink+delete here */
+void drain_retired_reads();
 class QueueLock {
 public:
     QueueLock()
     {
+        if (__builtin_expect(__atomic_load_n(&retired_reads, __ATOMIC_ACQUIRE) != nullptr, 0))
+            drain_retired_reads();
         if (!tt_tty_bound() && tt_console_attached())    /* bind shared console memory for both terminal & headless consoles */
             if (tt_console_sess *s = tt_console_sess_current()) tt_console_sess_release(s);
         pthread_mutex_lock(&qlock);
@@ -756,6 +763,7 @@ struct Read {
     int refs = 1;                              /* qlock: 1 (waiter/undo) + 1 while linked */
     int efd = -1;                              /* done, or it is this thread's turn to read the terminal */
     tt_sio_on *sio = nullptr;                  /* heap-owned CancelIoEx registration (survives SetThreadContext) */
+    Read *next_retired = nullptr;              /* qlock: retired_reads intrusive list */
     tt_thread *const thread = tt_current();
     tt_object *obj = nullptr;                  /* the handle's: CancelIoEx */
     virtual ~Read() = default;
@@ -775,20 +783,46 @@ void serve_readers()
         i = 0;                                 /* (what it left may be for an older one) */
     }
 }
+void drain_retired_reads()
+{
+    Read *list = nullptr;
+    {
+        tt::ScopedLock l(qlock);
+        list = retired_reads;
+        __atomic_store_n(&retired_reads, (Read *)nullptr, __ATOMIC_RELEASE);
+    }
+    while (list) {
+        Read *r = list;
+        list = r->next_retired;
+        if (r->sio) {
+            tt_sio_on_unlink(r->sio);
+            delete r->sio;
+            r->sio = nullptr;
+        }
+        delete r;
+    }
+}
+void read_sio_undo(void *p)
+{
+    Read *r = (Read *)p;
+    if (!r) return;
+    tt_sio_on *s = nullptr;
+    {
+        tt::ScopedLock l(qlock);
+        s = r->sio;
+        r->sio = nullptr;
+    }
+    if (s) {
+        tt_sio_on_unlink(s);
+        delete s;
+    }
+}
 void pass_on();
 void read_undo(void *p)
 {
     Read *r = (Read *)p;
     if (!r) return;
-    tt::ScopedLock l(qlock);
-    if (r->sio) {
-        /* On ExitThread (THREAD_PARKS), tt_io_thread_exit already unlinked r->sio in sio_on_thread_gone
-         * without clearing sio->t; clear sio->t before delete to avoid double-unlinking sio_on_head. */
-        if (tt_unwind_ending && tt_thread_has_teb() && r->thread == tt_current())
-            r->sio->t = nullptr;
-        delete r->sio;
-        r->sio = nullptr;
-    }
+    tt::PlainLock l(qlock);
     if (r->linked) {
         auto it = std::find(readers.begin(), readers.end(), r);
         if (it != readers.end()) readers.erase(it);
@@ -810,8 +844,19 @@ void read_undo(void *p)
         fd0_thread = nullptr;
     }
     r->owns_fd0 = false;
-    if (--r->refs == 0) delete r;
-    pass_on();
+    if (--r->refs == 0) {
+        if (r->sio) {
+            /* Defer tt_sio_on unlink+delete off at_end=true (no ScopedLock(sio_on_lock) or TEB access here). */
+            r->next_retired = retired_reads;
+            __atomic_store_n(&retired_reads, r, __ATOMIC_RELEASE);
+        } else {
+            delete r;
+        }
+    }
+    if (!fd0_busy) {
+        if (!readers.empty()) efd_signal(readers.front()->efd);
+        else if (any_waited()) watch_kick();
+    }
 }
 /* nobody reads the terminal now: the oldest read does, or the thread for waits. qlock held */
 void pass_on()
@@ -928,12 +973,16 @@ bool read_wait(Read *r, tt::UnwindUndo &undo, DWORD *err)
 {
     if (!r->text) reads_keys = true;
     if (r->attempt()) return true;
+    tt::UnwindUndo sio_undo(nullptr, read_sio_undo, /*at_end=*/false);
     r->sio = new (std::nothrow) tt_sio_on(r->obj);
     if (!r->sio) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    sio_undo.held(r);
     r->efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (r->efd < 0) {
-        delete r->sio;
+        sio_undo.end();
+        tt_sio_on *s = r->sio;
         r->sio = nullptr;
+        delete s;
         *err = ERROR_NOT_ENOUGH_MEMORY;
         return false;
     }
@@ -960,8 +1009,10 @@ bool read_wait(Read *r, tt::UnwindUndo &undo, DWORD *err)
         r->linked = false;
         r->refs--;
     }
-    delete r->sio;
+    sio_undo.end();
+    tt_sio_on *s = r->sio;
     r->sio = nullptr;
+    delete s;
     undo.held(nullptr);
     if (!r->done) *err = 995 /* ERROR_OPERATION_ABORTED */;
     pass_on();
@@ -1620,25 +1671,36 @@ bool tt_console_tty_claim(bool take)
  * would read the terminal (bug: every later console read hung) */
 void tt_console_thread_gone(tt_thread *t)
 {
-    tt::ScopedLock l(qlock);
-    for (size_t i = readers.size(); i-- > 0;) {
-        Read *r = readers[i];
-        if (r->thread == t) {
-            if (r->waiting) {
-                r->waiting = false;
-                __atomic_sub_fetch(&readers_waiting, 1u, __ATOMIC_SEQ_CST);
+    {
+        tt::ScopedLock l(qlock);
+        for (size_t i = readers.size(); i-- > 0;) {
+            Read *r = readers[i];
+            if (r->thread == t) {
+                if (r->waiting) {
+                    r->waiting = false;
+                    __atomic_sub_fetch(&readers_waiting, 1u, __ATOMIC_SEQ_CST);
+                }
+                if (r->efd >= 0) { close(r->efd); r->efd = -1; }
+                r->linked = false;
+                r->owns_fd0 = false;
+                readers.erase(readers.begin() + (ptrdiff_t)i);
+                if (--r->refs == 0) {
+                    if (r->sio) {
+                        r->next_retired = retired_reads;
+                        __atomic_store_n(&retired_reads, r, __ATOMIC_RELEASE);
+                    } else {
+                        delete r;
+                    }
+                }
             }
-            if (r->efd >= 0) { close(r->efd); r->efd = -1; }
-            r->linked = false;
-            r->owns_fd0 = false;
-            readers.erase(readers.begin() + (ptrdiff_t)i);
-            if (--r->refs == 0) delete r;
+        }
+        if (fd0_busy && fd0_thread == t) {
+            tt_tty_claim(TT_TTY_NONE);
+            fd0_busy = false; fd0_watch = false; fd0_thread = nullptr;
+            pass_on();
         }
     }
-    if (!fd0_busy || fd0_thread != t) return;
-    tt_tty_claim(TT_TTY_NONE);
-    fd0_busy = false; fd0_watch = false; fd0_thread = nullptr;
-    pass_on();
+    drain_retired_reads();
 }
 /* the codes _getch gives for a key without a character, first | second << 8 (0: none): keys with ENHANCED_KEY and function
  * keys, for the key alone, with Shift, Ctrl and Alt (ucrt getwch.cpp) */

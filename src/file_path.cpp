@@ -1448,7 +1448,7 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
     const size_t room = (size_t)std::min<uint64_t>(std::max<uint64_t>(total + 1, 4096), 1 << 20);   /* (one more byte: a small file ends with its first read) */
     st->buf = (char *)malloc(room);
     if (!st->buf && !err) err = ERROR_NOT_ENOUGH_MEMORY;
-    tt::UnwindUndo copy_undo(st, copy_state::cleanup, /*at_end=*/true);
+    tt::UnwindUndo copy_undo(st, copy_state::cleanup, /*at_end=*/false);
     size_t k = 0;
     uint64_t part_done = 0, chunk = 0;
     auto answer = [&](int r) {
@@ -1493,7 +1493,7 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
             if (k == 1 && tt_set_mark(out, TT_STREAMS_XATTR)) { err = tt_errno_to_win(errno); break; }
             if ((in = tt_open_regular_ro(st->parts[k].from.c_str(), nullptr, /*nofollow=*/true)) < 0) { if (errno == ENOENT && !call.sync) continue; err = tt_errno_to_win(errno); break; }
             if ((w = new_stream((st->ubp + st->parts[k].stream).c_str(), call.sync, &err)) < 0) { close(in); continue; }
-            tt_nosuspend_enter(); st->ads_in = in; st->ads_w = w; tt_nosuspend_leave();
+            st->ads_in = in; st->ads_w = w;
         }
         part_done = 0; chunk = 0;
         if (report(C2_STREAM_STARTED)) for (;;) {
@@ -1515,12 +1515,10 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
         bool told = !err && !report(C2_STREAM_FINISHED);
         if (k) {
             if (int e = call.sync && !err ? tt_fd_sync(w, false) : 0) err = tt_errno_to_win(e);
-            tt_nosuspend_enter();
             st->ads_w = -1;
             if (close(w) && !err) err = tt_errno_to_win(errno);
             st->ads_in = -1;
             close(in);
-            tt_nosuspend_leave();
         }
         /* (sweep117: a routine that cancels hears once more, but not when it was told the end of the stream) */
         if (err && !told && call.two && tt_code_callable((const void *)call.two)) {
@@ -1551,10 +1549,8 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
     }
     st->can_delete_dst = !keep && can_delete_dst;
     if (!err) tt_shortcuts_changed_unix(st->ubp);
-    tt_nosuspend_enter();
     copy_undo.end();
     copy_state::cleanup(st);
-    tt_nosuspend_leave();
     if (err) { tt_set_last_error(err); return FALSE; }
     tt_set_last_error(0);
     return TRUE;

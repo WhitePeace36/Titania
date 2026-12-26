@@ -15,6 +15,7 @@
 #include "titania.h"
 #include "frame_trace.h"
 #include "util/handle_rights.h"
+#include "util/named_object.h"
 #include "util/iosb_store.h"
 #include "util/rwlock.h"
 #include "util/fd_io.h"
@@ -42,6 +43,10 @@
 #include <map>
 #include <string>
 #include <unordered_map>
+
+extern bool tt_object_is_permanent(tt_object *o);
+extern void tt_object_set_permanent(tt_object *o, bool on);
+extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
 #include <unordered_set>
 #include <vector>
 #include <new>
@@ -2000,7 +2005,7 @@ void part_last_close(void *p)
     tt_object *drop = nullptr;
     {
         tt::ScopedLock lk(g_part_lock);
-        if (__atomic_load_n(&mp->owner->handles, __ATOMIC_ACQUIRE) <= 0) {
+        if (!tt_object_is_permanent(mp->owner) && __atomic_load_n(&mp->owner->handles, __ATOMIC_ACQUIRE) <= 0) {
             auto &v = named_parts();
             for (auto it = v.begin(); it != v.end(); ++it) {
                 if (it->obj == mp->owner) {
@@ -2653,54 +2658,98 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
     DWORD granted = map_part_access(desired_access);
     std::vector<BYTE> sd;
     if (poa.present) if (NTSTATUS st = tt_sd_for_new(poa.oa.SecurityDescriptor, TT_OBJ_CUSTOM, PART_OBJ_KIND, &sd)) return st;
+    const bool perm = poa.present && (poa.oa.Attributes & 0x10u /* OBJ_PERMANENT */) != 0;
+    if (perm && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+    const bool inherit = poa.present && (poa.oa.Attributes & OBJ_INHERIT) != 0;
     if (has_name) {
         bool ci = (poa.oa.Attributes & 0x40u /* OBJ_CASE_INSENSITIVE */) != 0;
         std::u16string key = part_norm_name(obj_name, ci);
         HANDLE out_h = nullptr;
         NTSTATUS out_st = ST_SUCCESS;
+        tt_object *found_obj = nullptr;
+        tt_object *unpin_obj = nullptr;
+        std::vector<tt_object *> dead;
         {
         tt::ScopedLock lk(g_part_lock);
         auto &v = named_parts();
         for (auto it = v.begin(); it != v.end(); ) {
-            if (__atomic_load_n(&it->obj->handles, __ATOMIC_ACQUIRE) <= 0) {
-                tt_object_release(it->obj);
+            if (!tt_object_is_permanent(it->obj) && __atomic_load_n(&it->obj->handles, __ATOMIC_ACQUIRE) <= 0) {
+                dead.push_back(it->obj);
                 it = v.erase(it);
                 continue;
             }
             if (part_norm_name(it->name, ci) == key) {
-                if (!(poa.oa.Attributes & OBJ_OPENIF)) return ST_OBJECT_NAME_COLLISION;
-                if (!part_sd_allows(it->obj, desired_access, &granted)) return ST_ACCESS_DENIED;
-                __atomic_add_fetch(&it->obj->refs, 1, __ATOMIC_ACQ_REL);
-                HANDLE h = tt_handle_alloc_access(it->obj, granted);
-                if (!h) { tt_object_release(it->obj); return ST_NO_MEMORY; }
-                if (poa.oa.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
-                out_h = h;
-                out_st = ST_OBJECT_NAME_EXISTS;
+                if (tt_object_handle_pin(it->obj)) {
+                    if (!(poa.oa.Attributes & OBJ_OPENIF)) {
+                        unpin_obj = it->obj;
+                        out_st = ST_OBJECT_NAME_COLLISION;
+                    } else if (!part_sd_allows(it->obj, desired_access, &granted)) {
+                        unpin_obj = it->obj;
+                        out_st = ST_ACCESS_DENIED;
+                    } else {
+                        found_obj = it->obj;
+                        out_st = ST_OBJECT_NAME_EXISTS;
+                    }
+                    break;
+                }
+                if (!tt_object_is_permanent(it->obj)) {
+                    dead.push_back(it->obj);
+                    it = v.erase(it);
+                    continue;
+                }
+                if (!(poa.oa.Attributes & OBJ_OPENIF)) {
+                    out_st = ST_OBJECT_NAME_COLLISION;
+                } else if (!part_sd_allows(it->obj, desired_access, &granted)) {
+                    out_st = ST_ACCESS_DENIED;
+                } else {
+                    __atomic_add_fetch(&it->obj->refs, 1, __ATOMIC_ACQ_REL);
+                    __atomic_add_fetch(&it->obj->handles, 1, __ATOMIC_ACQ_REL);
+                    found_obj = it->obj;
+                    out_st = ST_OBJECT_NAME_EXISTS;
+                }
                 break;
             }
             ++it;
         }
         if (out_st == ST_SUCCESS) {
             tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-            if (!o) return ST_NO_MEMORY;
-            mem_partition_obj *mp = new (std::nothrow) mem_partition_obj();
-            if (!mp) { tt_object_release(o); return ST_NO_MEMORY; }
-            mp->id = g_next_part_id++;
-            mp->name = obj_name;
-            mp->owner = o;
-            o->u.custom.kind = PART_OBJ_KIND;
-            o->u.custom.data = mp;
-            o->u.custom.destroy = part_destroy;
-            o->u.custom.last_close = part_last_close;
-            if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
-            __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); /* registry ref before handle publication */
-            HANDLE h = tt_handle_alloc_access(o, granted);
-            if (!h) { tt_object_release(o); tt_object_release(o); return ST_NO_MEMORY; }
-            v.push_back({ std::move(obj_name), o });
-            if (poa.oa.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
-            out_h = h;
+            if (!o) { out_st = ST_NO_MEMORY; }
+            else {
+                mem_partition_obj *mp = new (std::nothrow) mem_partition_obj();
+                if (!mp) { tt_object_release(o); out_st = ST_NO_MEMORY; }
+                else {
+                    mp->id = g_next_part_id++;
+                    mp->name = obj_name;
+                    mp->owner = o;
+                    o->u.custom.kind = PART_OBJ_KIND;
+                    o->u.custom.data = mp;
+                    o->u.custom.destroy = part_destroy;
+                    o->u.custom.last_close = part_last_close;
+                    if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
+                    if (perm) tt_object_set_permanent(o, true);
+                    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); /* registry ref before handle publication */
+                    HANDLE h = tt_handle_alloc_flags_access(o, inherit ? 1u : 0u, granted);
+                    if (!h) {
+                        if (perm) tt_object_set_permanent(o, false);
+                        tt_object_release(o);
+                        tt_object_release(o);
+                        out_st = ST_NO_MEMORY;
+                    } else {
+                        v.push_back({ std::move(obj_name), o });
+                        out_h = h;
+                    }
+                }
+            }
         }
         }
+        for (tt_object *d : dead) tt_object_release(d);
+        if (unpin_obj) { tt_object_handle_unpin(unpin_obj); return out_st; }
+        if (found_obj) {
+            out_h = tt_handle_alloc_counted(found_obj, granted, inherit, true);
+            if (!out_h) { tt_object_release(found_obj); return ST_NO_MEMORY; }
+        }
+        if (out_st != ST_SUCCESS && out_st != ST_OBJECT_NAME_EXISTS) return out_st;
         memcpy(out_handle, &out_h, sizeof out_h);
         return out_st;
     }
@@ -2717,9 +2766,13 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
     o->u.custom.data = mp;
     o->u.custom.destroy = part_destroy;
     if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
-    HANDLE h = tt_handle_alloc_access(o, granted);
-    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    if (poa.present && (poa.oa.Attributes & OBJ_INHERIT)) tt_handle_set_flags(h, 1, 1);
+    if (perm) tt_object_set_permanent(o, true);
+    HANDLE h = tt_handle_alloc_flags_access(o, inherit ? 1u : 0u, granted);
+    if (!h) {
+        if (perm) tt_object_set_permanent(o, false);
+        tt_object_release(o);
+        return ST_NO_MEMORY;
+    }
     memcpy(out_handle, &h, sizeof h);
     return ST_SUCCESS;
 }
@@ -2749,43 +2802,65 @@ static WINAPI NTSTATUS tt_NtOpenPartition(HANDLE *out_handle, DWORD desired_acce
     std::u16string key_ci = part_norm_name(name, true);
     DWORD granted = map_part_access(desired_access);
 
+    const bool inherit = (poa.oa.Attributes & OBJ_INHERIT) != 0;
     if (key_ci == u"\\kernelobjects\\memorypartition0") {
         tt_object *sys_o = get_system_partition();
         if (!sys_o) return ST_NO_MEMORY;
         __atomic_add_fetch(&sys_o->refs, 1, __ATOMIC_ACQ_REL);
-        HANDLE h = tt_handle_alloc_access(sys_o, granted);
+        HANDLE h = tt_handle_alloc_flags_access(sys_o, inherit ? 1u : 0u, granted);
         if (!h) { tt_object_release(sys_o); return ST_NO_MEMORY; }
-        if (poa.oa.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
         memcpy(out_handle, &h, sizeof h);
         return ST_SUCCESS;
     }
 
     std::u16string key = part_norm_name(name, ci);
-    HANDLE out_h = nullptr;
-    bool found = false;
+    tt_object *found_obj = nullptr;
+    tt_object *unpin_obj = nullptr;
+    NTSTATUS out_st = ST_OBJECT_NAME_NOT_FOUND;
+    std::vector<tt_object *> dead;
     {
         tt::ScopedLock lk(g_part_lock);
         auto &v = named_parts();
         for (auto it = v.begin(); it != v.end(); ) {
-            if (__atomic_load_n(&it->obj->handles, __ATOMIC_ACQUIRE) <= 0) {
-                tt_object_release(it->obj);
+            if (!tt_object_is_permanent(it->obj) && __atomic_load_n(&it->obj->handles, __ATOMIC_ACQUIRE) <= 0) {
+                dead.push_back(it->obj);
                 it = v.erase(it);
                 continue;
             }
             if (part_norm_name(it->name, ci) == key) {
-                if (!part_sd_allows(it->obj, desired_access, &granted)) return ST_ACCESS_DENIED;
-                __atomic_add_fetch(&it->obj->refs, 1, __ATOMIC_ACQ_REL);
-                HANDLE h = tt_handle_alloc_access(it->obj, granted);
-                if (!h) { tt_object_release(it->obj); return ST_NO_MEMORY; }
-                if (poa.oa.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
-                out_h = h;
-                found = true;
+                if (tt_object_handle_pin(it->obj)) {
+                    if (!part_sd_allows(it->obj, desired_access, &granted)) {
+                        unpin_obj = it->obj;
+                        out_st = ST_ACCESS_DENIED;
+                    } else {
+                        found_obj = it->obj;
+                        out_st = ST_SUCCESS;
+                    }
+                    break;
+                }
+                if (!tt_object_is_permanent(it->obj)) {
+                    dead.push_back(it->obj);
+                    it = v.erase(it);
+                    continue;
+                }
+                if (!part_sd_allows(it->obj, desired_access, &granted)) {
+                    out_st = ST_ACCESS_DENIED;
+                } else {
+                    __atomic_add_fetch(&it->obj->refs, 1, __ATOMIC_ACQ_REL);
+                    __atomic_add_fetch(&it->obj->handles, 1, __ATOMIC_ACQ_REL);
+                    found_obj = it->obj;
+                    out_st = ST_SUCCESS;
+                }
                 break;
             }
             ++it;
         }
     }
-    if (!found) return ST_OBJECT_NAME_NOT_FOUND;
+    for (tt_object *d : dead) tt_object_release(d);
+    if (unpin_obj) { tt_object_handle_unpin(unpin_obj); return out_st; }
+    if (!found_obj) return out_st;
+    HANDLE out_h = tt_handle_alloc_counted(found_obj, granted, inherit, true);
+    if (!out_h) { tt_object_release(found_obj); return ST_NO_MEMORY; }
     memcpy(out_handle, &out_h, sizeof out_h);
     return ST_SUCCESS;
 }

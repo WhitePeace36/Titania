@@ -5,6 +5,7 @@
 #include "video_device_handles.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/plain_lock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <new>
@@ -149,7 +150,7 @@ HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **o
         if (!u) return;
         if (!u->b) { if (tt_unwind_ending) delete u; return; }
         {
-            tt::ScopedLock l(u->self->lock_);
+            tt::PlainLock l(u->self->lock_);
             u->restore_locked();
         }
         if (tt_unwind_ending) {

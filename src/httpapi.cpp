@@ -21,6 +21,7 @@
 #include "titania.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
+#include "util/plain_lock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 extern "C" bool tt_ws2_tcp_ep_in_use(int family, uint32_t addr4, const uint8_t addr6[16], uint16_t port_host);
@@ -1324,7 +1325,7 @@ void sync_op_undo(void *p)
 {
     auto *op = (PendingOp *)p;
     if (!op) return;
-    pthread_mutex_lock(&g_mu);
+    tt::PlainLock l(g_mu);
     op->sync_done = true;
     if (op->sync_efd >= 0) {
         close(op->sync_efd);
@@ -1332,7 +1333,6 @@ void sync_op_undo(void *p)
     }
     sync_op_unlink_locked(op);
     sync_op_drop_locked(op);
-    pthread_mutex_unlock(&g_mu);
 }
 
 void enqueue_sync_op_locked(PendingOp *op, std::deque<PendingOp *> &list, tt::UnwindUndo &undo)

@@ -2,6 +2,7 @@
 #include "power_events.h"
 #include "util/code_ptr.h"
 #include "util/nosuspend.h"
+#include "util/plain_lock.h"
 #include "util/sent_messages.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
@@ -30,16 +31,14 @@ template<class F> F user32(const char *name) { return (F)tt_builtin_lookup("user
 void clear_running(void *p)
 {
     if (!p) return;
-    tt::NoSuspend region;
-    tt::ScopedLock l(lock);
+    tt::PlainLock l(lock);
     running = 0;
     pthread_cond_broadcast(&changed);
 }
 void clear_teller(void *p)
 {
     if (!p) return;
-    tt::NoSuspend region;
-    tt::ScopedLock l(lock);
+    tt::PlainLock l(lock);
     teller_on = false;
     teller = nullptr;
     pthread_cond_broadcast(&changed);

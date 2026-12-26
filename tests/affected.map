@@ -15740,3 +15740,13 @@ src/winmm_midi.cpp                   ^test_h17_objmm_1440\b
 src/winmm_mci.cpp                    ^test_h17_objmm_1440\b
 src/msacm.cpp                        ^test_h17_objmm_1440\b
 tests/test_h17_objmm_1440.c          ^test_h17_objmm_1440\b
+# test_h17_aecore_1440: Hunt-17 SIB-H17AE-1/2/3/6/9/10/11, H17E-1/10 (ntdll_vm), H17E-7 (process_env)
+src/console_input.cpp                ^test_h17_aecore_1440\b
+src/httpapi.cpp                      ^test_h17_aecore_1440\b
+src/kernel32_p3_ext.cpp              ^test_h17_aecore_1440\b
+src/file_path.cpp                    ^test_h17_aecore_1440\b
+src/power_events.cpp                 ^test_h17_aecore_1440\b
+src/video_device_handles.cpp         ^test_h17_aecore_1440\b
+src/ntdll_vm.cpp                     ^test_h17_aecore_1440\b
+src/process_env.cpp                  ^test_h17_aecore_1440\b
+tests/test_h17_aecore_1440.c         ^test_h17_aecore_1440\b

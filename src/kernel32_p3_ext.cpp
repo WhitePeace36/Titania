@@ -23,6 +23,7 @@
 #include "nt_io.h"
 #include "nt_due.h"
 #include "iocp_post.h"
+#include "util/plain_lock.h"
 extern void tt_ov_wake_if_needed(void *ovp);
 extern void tt_complete_io_apc(tt_thread *th, void (WINAPI *apc)(DWORD, DWORD, void *), void *ov, DWORD nt_status, DWORD bytes);
 extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h);
@@ -2190,7 +2191,7 @@ static void mailslot_core_ref(mailslot_core *c)
     if (c) __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
 }
 
-static void mailslot_core_release(mailslot_core *c)
+static void mailslot_core_release(mailslot_core *c, bool plain = false)
 {
     if (!c) return;
     LONG cur = __atomic_load_n(&c->refs, __ATOMIC_ACQUIRE);
@@ -2198,15 +2199,19 @@ static void mailslot_core_release(mailslot_core *c)
         if (__atomic_compare_exchange_n(&c->refs, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
             return;
     }
-    {
-        tt::ScopedLock lk(g_mailslot_lock);
-        if (__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) != 0) return;
+    bool last = false;
+    if (plain) tt_mutex_lock_plain(&g_mailslot_lock);
+    else pthread_mutex_lock(&g_mailslot_lock);
+    if (__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        last = true;
         if (c->id.ino) {
             auto it = g_mailslots_by_id.find(c->id);
             if (it != g_mailslots_by_id.end() && it->second == c) g_mailslots_by_id.erase(it);
         }
     }
-    delete c;
+    if (plain) tt_mutex_unlock_plain(&g_mailslot_lock);
+    else pthread_mutex_unlock(&g_mailslot_lock);
+    if (last) delete c;
 }
 
 static int64_t ms_to_nt_timeout(DWORD ms)
@@ -3189,20 +3194,21 @@ static void mailslot_sync_undo(void *p)
     if (!sw) return;
     mailslot_core *c = sw->core;
     mailslot_core *drop = nullptr;
-    pthread_mutex_lock(&c->mu);
-    if (sw->linked) {
-        for (auto it = c->sync_waits.begin(); it != c->sync_waits.end(); ++it) {
-            if (*it == sw) { c->sync_waits.erase(it); break; }
+    {
+        tt::PlainLock l(c->mu);
+        if (sw->linked) {
+            for (auto it = c->sync_waits.begin(); it != c->sync_waits.end(); ++it) {
+                if (*it == sw) { c->sync_waits.erase(it); break; }
+            }
+            sw->linked = false;
+            sw->refs--;
         }
-        sw->linked = false;
-        sw->refs--;
+        if (--sw->refs == 0) {
+            drop = sw->core;
+            delete sw;
+        }
     }
-    if (--sw->refs == 0) {
-        drop = sw->core;
-        delete sw;
-    }
-    pthread_mutex_unlock(&c->mu);
-    if (drop) mailslot_core_release(drop);
+    if (drop) mailslot_core_release(drop, true);
 }
 
 static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_core *c, void *buf, ULONG len,
@@ -5090,7 +5096,12 @@ struct UMS_SCHEDULER_STARTUP_INFO_K32 {
     void *SchedulerParam;
 };
 
-static void undo_ums_list(void *p) { ums_list_release(static_cast<UmsCompletionList *>(p)); }
+static void undo_ums_list(void *p)
+{
+    auto *lst = static_cast<UmsCompletionList *>(p);
+    tt::PlainLock lk(g_ums_lock);
+    if (lst->refs > 0) lst->refs--;
+}
 
 static WINAPI BOOL tt_EnterUmsSchedulingMode(UMS_SCHEDULER_STARTUP_INFO_K32 *info)
 {
