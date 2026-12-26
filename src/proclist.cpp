@@ -657,24 +657,20 @@ DWORD tt_process_session(DWORD pid)
 }
 extern std::string tt_runtime_dir();
 namespace {
-struct rt_entry { dev_t dev; ino_t ino; char path[PATH_MAX]; };
-rt_entry rt_list[12];
-int rt_count;
+struct rt_entry { dev_t dev; ino_t ino; std::string path; };
+std::vector<rt_entry> rt_list;
 pthread_once_t rt_once = PTHREAD_ONCE_INIT;
 
 void rt_list_init(void)
 {
     auto push = [](dev_t dev, ino_t ino, const char *path) {
-        if (rt_count >= 12) return;
-        for (int i = 0; i < rt_count; i++) {
-            bool same_ino = dev != (dev_t)-1 && rt_list[i].dev == dev && rt_list[i].ino == ino;
-            bool same_path = path[0] && !strcmp(rt_list[i].path, path);
+        for (const auto &r : rt_list) {
+            bool same_ino = dev != (dev_t)-1 && r.dev == dev && r.ino == ino;
+            bool same_path = path[0] && r.path == path;
             if (same_path && (same_ino || dev == (dev_t)-1)) return;
-            if (same_ino && (!path[0] || !strcmp(rt_list[i].path, path))) return;
+            if (same_ino && (!path[0] || r.path == path)) return;
         }
-        rt_entry &r = rt_list[rt_count++];
-        r.dev = dev; r.ino = ino;
-        snprintf(r.path, PATH_MAX, "%s", path);
+        rt_list.push_back({ dev, ino, path });
     };
     auto add = [&](const char *p, bool is_link, bool keep_missing) {
         if (!p[0]) return;
@@ -692,19 +688,21 @@ void rt_list_init(void)
     add("/proc/self/exe", true, false);
     /* Heap-allocate temporary PATH_MAX buffers once so listener/caller stacks stay small
      * and zero static BSS is retained after pthread_once finishes (UNF-14). */
-    struct tmp_paths { char cand[4][PATH_MAX]; char own[4][PATH_MAX]; char pre[PATH_MAX]; };
+    struct tmp_paths { char cand[4][PATH_MAX]; char own[5][PATH_MAX]; char pre[PATH_MAX]; };
     tmp_paths *tmp = (tmp_paths *)malloc(sizeof *tmp);
     if (!tmp) return;
-    if (rt_count && rt_list[0].path[0]) {
-        const char *sl = strrchr(rt_list[0].path, '/');
-        int dl = sl ? (int)(sl - rt_list[0].path) : 0;
-        snprintf(tmp->own[0], PATH_MAX, "%.*s/titania", dl, rt_list[0].path);
-        snprintf(tmp->own[1], PATH_MAX, "%.*s/%s", dl, rt_list[0].path, TT_64 ? "wine64-preloader" : "wine-preloader");
+    if (!rt_list.empty() && !rt_list[0].path.empty()) {
+        const char *p0 = rt_list[0].path.c_str();
+        const char *sl = strrchr(p0, '/');
+        int dl = sl ? (int)(sl - p0) : 0;
+        snprintf(tmp->own[0], PATH_MAX, "%.*s/titania", dl, p0);
+        snprintf(tmp->own[1], PATH_MAX, "%.*s/wine64-preloader", dl, p0);
+        snprintf(tmp->own[2], PATH_MAX, "%.*s/wine-preloader", dl, p0);
         int pl = dl;
-        while (pl > 0 && rt_list[0].path[pl - 1] != '/') pl--;
-        snprintf(tmp->own[2], PATH_MAX, "%.*s%s", pl, rt_list[0].path, TT_64 ? "i386/wine-preloader" : "x86_64/wine64-preloader");
-        snprintf(tmp->own[3], PATH_MAX, "%.*s%s", pl, rt_list[0].path, TT_64 ? "i386/wine64-preloader" : "x86_64/titania");
-        for (char *o : { tmp->own[0], tmp->own[1], tmp->own[2], tmp->own[3] }) add(o, false, true);
+        while (pl > 0 && p0[pl - 1] != '/') pl--;
+        snprintf(tmp->own[3], PATH_MAX, "%.*s%s", pl, p0, TT_64 ? "i386/wine-preloader" : "x86_64/wine64-preloader");
+        snprintf(tmp->own[4], PATH_MAX, "%.*s%s", pl, p0, TT_64 ? "i386/wine64-preloader" : "x86_64/titania");
+        for (char *o : { tmp->own[0], tmp->own[1], tmp->own[2], tmp->own[3], tmp->own[4] }) add(o, false, true);
     }
 #if TT_64
     {
@@ -725,7 +723,9 @@ void rt_list_init(void)
             add(c, false, false);
             const char *sl = strrchr(c, '/');
             if (sl) {
-                snprintf(tmp->pre, PATH_MAX, "%.*s/%s", (int)(sl - c), c, TT_64 ? "wine-preloader" : "wine64-preloader");
+                snprintf(tmp->pre, PATH_MAX, "%.*s/wine-preloader", (int)(sl - c), c);
+                add(tmp->pre, false, false);
+                snprintf(tmp->pre, PATH_MAX, "%.*s/wine64-preloader", (int)(sl - c), c);
                 add(tmp->pre, false, false);
             }
         }
@@ -739,17 +739,17 @@ void tt_runtime_exe_init(void) { pthread_once(&rt_once, rt_list_init); }
 int tt_pid_is_runtime_exe(pid_t pid, char *out_path)
 {
     tt_runtime_exe_init();
-    if (out_path && !rt_count) return -1;
+    if (out_path && rt_list.empty()) return -1;
     char proc_exe[48], local_path[PATH_MAX];
     snprintf(proc_exe, sizeof proc_exe, "/proc/%d/exe", (int)pid);
     struct stat st;
     if (stat(proc_exe, &st) != 0) return -1;
-    for (int i = 0; i < rt_count; i++)
-        if (rt_list[i].dev == st.st_dev && rt_list[i].ino == st.st_ino) return 1;
+    for (const auto &r : rt_list)
+        if (r.dev != (dev_t)-1 && r.dev == st.st_dev && r.ino == st.st_ino) return 1;
     char *dst = out_path ? out_path : local_path;
     if (!tt_exe_link_path(proc_exe, dst)) return out_path ? -1 : 0;
-    for (int i = 0; i < rt_count; i++)
-        if (rt_list[i].path[0] && !strcmp(rt_list[i].path, dst)) return 1;
+    for (const auto &r : rt_list)
+        if (!r.path.empty() && r.path == dst) return 1;
     return 0;
 }
 
