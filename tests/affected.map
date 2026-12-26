@@ -16410,3 +16410,9 @@ src/rpcrt4_ext.cpp                   ^test_h19_commta_1440\b
 src/rpc_rt.cpp                       ^test_h19_commta_1440\b
 src/upnp.cpp                         ^test_h19_commta_1440\b
 tests/test_h19_commta_1440.c         ^test_h19_commta_1440\b
+# Push-136 Bug Hunt 18 Slice 6 P1: H18F-3/9/12/14 (w1440-p136-url-uia)
+src/urlmon.cpp              ^test_p136_urluia_1440\b
+src/msctf.cpp               ^test_p136_urluia_1440\b
+src/mshtml_activex.cpp      ^test_p136_urluia_1440\b
+src/uiautomation.cpp        ^test_p136_urluia_1440\b
+tests/test_p136_urluia_1440.c ^test_p136_urluia_1440\b

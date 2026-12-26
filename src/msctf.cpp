@@ -25,6 +25,8 @@
 #include "util/com_alloc.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 
@@ -960,6 +962,50 @@ template <typename T> static ComBox<T> retain_com(T *p, size_t min_slots = 3)
         p->AddRef();
     }
     return adopt_com(p);
+}
+
+static inline HRESULT ctf_qi_local(IUnknown *obj, const GUID &iid, void **out)
+{
+    *out = nullptr;
+    GUID g = iid;
+    void *res = nullptr;
+    HRESULT hr;
+    {
+        tt::AppCall app;
+        hr = obj->QueryInterface(g, &res);
+    }
+    *out = res;
+    return hr;
+}
+
+static HRESULT ctf_copy_guest_wstr_n(const WCHAR *src, size_t n, std::u16string &out)
+{
+    out.clear();
+    if (n == 0) return S_OK;
+    if (!src) return E_INVALIDARG;
+    size_t bytes = 0;
+    if (__builtin_mul_overflow(n, sizeof(WCHAR), &bytes)) return E_INVALIDARG;
+    if (!tt_mem_readable(src, bytes)) return E_INVALIDARG;
+    tt::TryBuf tb;
+    WCHAR chunk[1024];
+    size_t off = 0;
+    while (off < n) {
+        size_t take = (n - off) < 1024 ? (n - off) : 1024;
+        if (!tt_peek_copy(chunk, src + off, take * sizeof(WCHAR))) return E_INVALIDARG;
+        if (!tb.append(chunk, take * sizeof(WCHAR))) return E_OUTOFMEMORY;
+        off += take;
+    }
+    out.assign(reinterpret_cast<const char16_t *>(tb.data()), n);
+    return S_OK;
+}
+
+static HRESULT ctf_copy_guest_wstr_z(const WCHAR *src, std::u16string &out)
+{
+    out.clear();
+    if (!src) return E_INVALIDARG;
+    size_t len = 0;
+    if (!tt_peek_len(src, &len)) return E_INVALIDARG;
+    return ctf_copy_guest_wstr_n(src, len, out);
 }
 
 struct SinkEntry {
@@ -1987,7 +2033,7 @@ class ContextImpl final : public ITfContext_ {
             if (cch == -1) {
                 if (!pchText) return E_INVALIDARG;
                 size_t slen = 0;
-                if (!tt_safe_cwcsnlen(pchText, 1u << 20, &slen)) return E_INVALIDARG;
+                if (!tt_peek_len(pchText, &slen) || slen > (size_t)UINT32_MAX) return E_INVALIDARG;
                 ucch = (ULONG)slen;
             } else if (cch < 0) {
                 return E_INVALIDARG;
@@ -2824,20 +2870,14 @@ public:
         if (!pecTextStore || !tt_mem_writable(pecTextStore, sizeof(TfEditCookie))) return E_INVALIDARG;
         *pecTextStore = 0;
 
+        CtfSelfPin<DocumentMgrImpl> self_pin(this);
         ComBox<ITextStoreACP_> acp_box;
         if (punk) {
             if (!tt_probe_com_iface(punk, 3, true)) return E_INVALIDARG;
             void *q = nullptr;
-            HRESULT qhr = E_NOINTERFACE;
-            {
-                tt::AppCall app;
-                qhr = punk->QueryInterface(IID_ITextStoreACP_, &q);
-            }
-            if (qhr != S_OK || !q) {
-                q = nullptr;
-                tt::AppCall app;
-                qhr = punk->QueryInterface(IID_ITextStoreACP2_, &q);
-            }
+            HRESULT qhr = ctf_qi_local(punk, IID_ITextStoreACP_, &q);
+            if (qhr != S_OK || !q)
+                qhr = ctf_qi_local(punk, IID_ITextStoreACP2_, &q);
             if (qhr == S_OK && q) {
                 auto *acp = (ITextStoreACP_ *)q;
                 if (!tt_probe_com_iface(acp, 5, true)) {
@@ -3347,11 +3387,11 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
             GUID g;
             if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
             TF_PRESERVEDKEY_ pk = *prekey;
-            if (cchDesc > 1024) return E_INVALIDARG;
-            if (cchDesc > 0 && (!pchDesc || !tt_mem_readable(pchDesc, (size_t)cchDesc * sizeof(WCHAR))))
-                return E_INVALIDARG;
             std::u16string desc;
-            if (pchDesc && cchDesc > 0) desc.assign((const char16_t *)pchDesc, cchDesc);
+            if (cchDesc > 0) {
+                HRESULT chr = ctf_copy_guest_wstr_n(pchDesc, (size_t)cchDesc, desc);
+                if (chr < 0) return chr;
+            }
             pthread_mutex_lock(&o_->lock_);
             for (const auto &k : o_->preserved_keys_) {
                 if (k.guid == g && k.key.uVKey == pk.uVKey && k.key.uModifiers == pk.uModifiers) {
@@ -3384,11 +3424,11 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
         {
             GUID g;
             if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
-            if (cchDesc > 1024) return E_INVALIDARG;
-            if (cchDesc > 0 && (!pchDesc || !tt_mem_readable(pchDesc, (size_t)cchDesc * sizeof(WCHAR))))
-                return E_INVALIDARG;
             std::u16string desc;
-            if (pchDesc && cchDesc > 0) desc.assign((const char16_t *)pchDesc, cchDesc);
+            if (cchDesc > 0) {
+                HRESULT chr = ctf_copy_guest_wstr_n(pchDesc, (size_t)cchDesc, desc);
+                if (chr < 0) return chr;
+            }
             pthread_mutex_lock(&o_->lock_);
             for (auto &k : o_->preserved_keys_) {
                 if (k.guid == g) {
@@ -4218,11 +4258,7 @@ static bool range_get_acp_bounds(ITfRange_ *r, LONG *out_start, LONG *out_end)
 {
     if (!r || !tt_probe_com_iface(r, 3, true)) return false;
     void *q = nullptr;
-    HRESULT qhr = E_NOINTERFACE;
-    {
-        tt::AppCall app;
-        qhr = r->QueryInterface(IID_ITfRangeACP_, &q);
-    }
+    HRESULT qhr = ctf_qi_local(r, IID_ITfRangeACP_, &q);
     if (qhr != S_OK || !q) return false;
     auto *ra = (ITfRangeACP_ *)q;
     LONG s = 0, len = 0;
@@ -5025,11 +5061,7 @@ public:
         ITfRange_ *target = pRange ? pRange : (orig_range_ ? orig_range_->ptr : nullptr);
         if (!target || !tt_probe_com_iface(target, 5, true)) { self_guard.end(); Release(); return E_INVALIDARG; }
         void *q = nullptr;
-        HRESULT qhr = E_NOINTERFACE;
-        {
-            tt::AppCall app;
-            qhr = target->QueryInterface(IID_ITfRangeACP_, &q);
-        }
+        HRESULT qhr = ctf_qi_local(target, IID_ITfRangeACP_, &q);
         if (qhr == S_OK && q) {
             auto *ra = (ITfRangeACP_ *)q;
             {
@@ -5095,16 +5127,16 @@ static HRESULT context_serialize_property(ContextImpl *ctx, ITfProperty_ *pProp,
     uint16_t vt = (uint16_t)val.vt;
     if (val.vt == VT_BSTR && val.bstrVal) {
         size_t slen = 0;
-        if (!tt_safe_cwcsnlen(val.bstrVal, 0x100000, &slen)) {
+        if (!tt_peek_len(val.bstrVal, &slen)) {
             tt_VariantClear(&val);
             return E_INVALIDARG;
+        }
+        if (slen > (size_t)((UINT32_MAX - 6u) / 2u)) {
+            tt_VariantClear(&val);
+            return E_OUTOFMEMORY;
         }
         uint32_t blen = (uint32_t)(slen * 2u);
-        if (blen && !tt_mem_readable(val.bstrVal, blen)) {
-            tt_VariantClear(&val);
-            return E_INVALIDARG;
-        }
-        size_t total = 6u + blen;
+        size_t total = 6u + (size_t)blen;
         wire_buf = (BYTE *)tt_heap_alloc(total, false);
         if (!wire_buf) {
             tt_VariantClear(&val);
@@ -5113,7 +5145,11 @@ static HRESULT context_serialize_property(ContextImpl *ctx, ITfProperty_ *pProp,
         wire_buf[0] = (BYTE)(vt & 0xFF);
         wire_buf[1] = (BYTE)(vt >> 8);
         for (int i = 0; i < 4; i++) wire_buf[2 + i] = (BYTE)((blen >> (i * 8)) & 0xFF);
-        if (blen) memcpy(wire_buf + 6, val.bstrVal, blen);
+        if (blen && !tt_peek_copy(wire_buf + 6, val.bstrVal, blen)) {
+            tt_heap_free(wire_buf);
+            tt_VariantClear(&val);
+            return E_INVALIDARG;
+        }
         wire_len = total;
     } else {
         wire_buf = (BYTE *)tt_heap_alloc(16, false);
@@ -5163,7 +5199,7 @@ static HRESULT context_unserialize_property(ContextImpl *ctx, ITfProperty_ *pPro
     if (!tt_mem_readable(pHdr, sizeof(TF_PERSISTENT_PROPERTY_HEADER_ACP_))) return E_INVALIDARG;
     if (!tt_probe_com_iface(pProp, 10, true)) return E_INVALIDARG;
     TF_PERSISTENT_PROPERTY_HEADER_ACP_ hdr = *pHdr;
-    if (hdr.ichStart < 0 || hdr.cch < 0 || hdr.cb > (1u << 20)) return E_INVALIDARG;
+    if (hdr.ichStart < 0 || hdr.cch < 0) return E_INVALIDARG;
     LONG end = 0;
     if (__builtin_add_overflow(hdr.ichStart, hdr.cch, &end)) return E_INVALIDARG;
 
@@ -5185,29 +5221,52 @@ static HRESULT context_unserialize_property(ContextImpl *ctx, ITfProperty_ *pPro
         if (owned_stm) com_safe_release(stm);
         return E_INVALIDARG;
     }
-    BYTE *wire = hdr.cb > 0 ? (BYTE *)malloc(hdr.cb) : nullptr;
-    if (hdr.cb > 0 && !wire) {
+    auto *wire_tb = hdr.cb > 0 ? new (std::nothrow) tt::TryBuf() : nullptr;
+    if (hdr.cb > 0 && !wire_tb) {
         if (owned_stm) com_safe_release(stm);
         return E_OUTOFMEMORY;
     }
-    ULONG got = 0;
+    size_t bounce_sz = hdr.cb > 0 ? (hdr.cb < 65536u ? (size_t)hdr.cb : (size_t)65536u) : 0;
+    BYTE *bounce = bounce_sz > 0 ? (BYTE *)tt_heap_alloc(bounce_sz, false) : nullptr;
+    if (bounce_sz > 0 && !bounce) {
+        delete wire_tb;
+        if (owned_stm) com_safe_release(stm);
+        return E_OUTOFMEMORY;
+    }
     HRESULT rhr = S_OK;
+    bool oom = false, bad_got = false;
     {
-        tt::UnwindUndo wire_guard(wire, free);
+        tt::UnwindUndo tb_guard(wire_tb, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+        tt::UnwindUndo b_guard(bounce, tt_heap_free);
         if (hdr.cb > 0) {
             tt::UnwindUndo stm_guard(owned_stm ? (void *)stm : nullptr, [](void *p) { com_safe_release(static_cast<ISeqStream_ *>(p)); });
-            {
-                tt::AppCall app;
-                rhr = stm->Read(wire, hdr.cb, &got);
+            ULONG rem = hdr.cb;
+            while (rem > 0) {
+                ULONG want = rem < (ULONG)bounce_sz ? rem : (ULONG)bounce_sz;
+                ULONG got = 0;
+                {
+                    tt::AppCall app;
+                    rhr = stm->Read(bounce, want, &got);
+                }
+                if (rhr < 0) break;
+                if (got > want) { bad_got = true; break; }
+                if (got == 0) break;
+                if (!wire_tb->append(bounce, got)) { oom = true; break; }
+                rem -= got;
             }
             stm_guard.end();
         }
         if (owned_stm) com_safe_release(stm);
-        wire_guard.end();
+        b_guard.end();
+        tb_guard.end();
     }
-    if (rhr < 0) { free(wire); return rhr; }
-    if (got > hdr.cb) { free(wire); return E_FAIL; }
-    if (got < 2) { free(wire); return S_OK; }
+    if (bounce) tt_heap_free(bounce);
+    if (rhr < 0) { delete wire_tb; return rhr; }
+    if (oom) { delete wire_tb; return E_OUTOFMEMORY; }
+    if (bad_got) { delete wire_tb; return E_FAIL; }
+    size_t got = wire_tb ? wire_tb->size() : 0;
+    const BYTE *wire = wire_tb ? reinterpret_cast<const BYTE *>(wire_tb->data()) : nullptr;
+    if (got < 2) { delete wire_tb; return S_OK; }
 
     VARIANT val; tt_VariantInit(&val);
     uint16_t vt = (uint16_t)wire[0] | ((uint16_t)wire[1] << 8);
@@ -5225,7 +5284,7 @@ static HRESULT context_unserialize_property(ContextImpl *ctx, ITfProperty_ *pPro
             val.bstrVal = tt_SysAllocStringLen((const WCHAR *)(wire + 6), blen / 2u);
         }
     }
-    free(wire);
+    delete wire_tb;
     TfEditCookie ec = ctx ? ctx->current_active_cookie() : 0;
     if (val.vt != VT_EMPTY && ctx && ec) {
         auto *r = new (std::nothrow) RangeImpl(ctx, hdr.ichStart, end);
@@ -5809,11 +5868,7 @@ HRESULT WINAPI DocumentMgrImpl::Push(ITfContext_ *pic)
     if (!pic || !tt_probe_com_iface(pic, 3, true)) return E_INVALIDARG;
     CtfSelfPin<DocumentMgrImpl> self_pin(this);
     void *q = nullptr;
-    HRESULT qhr = E_NOINTERFACE;
-    {
-        tt::AppCall app;
-        qhr = pic->QueryInterface(IID_ITfContext_, &q);
-    }
+    HRESULT qhr = ctf_qi_local(pic, IID_ITfContext_, &q);
     if (qhr != S_OK || !q || !tt_probe_com_iface(q, 3, true)) return E_INVALIDARG;
     ComBox<ITfContext_> box = adopt_com((ITfContext_ *)q);
     if (!box) return E_OUTOFMEMORY;
@@ -6262,16 +6317,19 @@ public:
     {
         GUID c, gp;
         if (!SinkTable::read_refguid(rclsid, &c) || !SinkTable::read_refguid(guidProfile, &gp)) return E_INVALIDARG;
-        if (cchDesc > 1024 || cchFile > 1024) return E_INVALIDARG;
-        if (cchDesc > 0 && (!pchDesc || !tt_mem_readable(pchDesc, (size_t)cchDesc * sizeof(WCHAR)))) return E_INVALIDARG;
-        if (cchFile > 0 && (!pchIconFile || !tt_mem_readable(pchIconFile, (size_t)cchFile * sizeof(WCHAR)))) return E_INVALIDARG;
 
         StoredProfile sp;
         sp.clsid = c;
         sp.langid = langid;
         sp.guidProfile = gp;
-        if (pchDesc && cchDesc > 0) sp.desc.assign((const char16_t *)pchDesc, cchDesc);
-        if (pchIconFile && cchFile > 0) sp.icon_file.assign((const char16_t *)pchIconFile, cchFile);
+        if (cchDesc > 0) {
+            HRESULT chr = ctf_copy_guest_wstr_n(pchDesc, (size_t)cchDesc, sp.desc);
+            if (chr < 0) return chr;
+        }
+        if (cchFile > 0) {
+            HRESULT chr = ctf_copy_guest_wstr_n(pchIconFile, (size_t)cchFile, sp.icon_file);
+            if (chr < 0) return chr;
+        }
         sp.icon_index = uIconIndex;
 
         pthread_mutex_lock(&g_ipp_lock);
@@ -6651,19 +6709,23 @@ public:
         *pcatid = GUID_NULL_;
         GUID g;
         if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
-        std::vector<GUID> list;
+        tt::TryBuf list_tb;
         if (ulCount > 0) {
-            if (ulCount > 65536u) return E_INVALIDARG;
             size_t bytes = 0;
             if (!ppcatidList || __builtin_mul_overflow((size_t)ulCount, sizeof(const GUID *), &bytes) ||
                 !tt_mem_readable(ppcatidList, bytes))
                 return E_INVALIDARG;
-            list.reserve(ulCount);
             for (ULONG i = 0; i < ulCount; i++) {
-                if (ppcatidList[i] && tt_mem_readable(ppcatidList[i], sizeof(GUID)))
-                    list.push_back(*ppcatidList[i]);
+                const GUID *gp = nullptr;
+                if (!tt_peek_copy(&gp, ppcatidList + i, sizeof gp)) return E_INVALIDARG;
+                GUID tmp{};
+                if (gp && tt_peek_copy(&tmp, gp, sizeof tmp)) {
+                    if (!list_tb.append(&tmp, sizeof tmp)) return E_OUTOFMEMORY;
+                }
             }
         }
+        const GUID *list_ptr = reinterpret_cast<const GUID *>(list_tb.data());
+        size_t list_n = list_tb.size() / sizeof(GUID);
         GUID found = GUID_NULL_;
         bool matched = false;
         pthread_mutex_lock(&g_cat_lock);
@@ -6676,8 +6738,8 @@ public:
                 }
                 continue;
             }
-            for (const GUID &cand : list) {
-                if (t.catid == cand) {
+            for (size_t i = 0; i < list_n; i++) {
+                if (t.catid == list_ptr[i]) {
                     found = t.catid;
                     matched = true;
                     break;
@@ -6695,10 +6757,11 @@ public:
         (void)rclsid;
         GUID g;
         if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
-        if (cch > 4096) return E_INVALIDARG;
-        if (cch > 0 && (!pchDesc || !tt_mem_readable(pchDesc, (size_t)cch * sizeof(WCHAR)))) return E_INVALIDARG;
         std::u16string s;
-        if (pchDesc && cch > 0) s.assign((const char16_t *)pchDesc, cch);
+        if (cch > 0) {
+            HRESULT chr = ctf_copy_guest_wstr_n(pchDesc, (size_t)cch, s);
+            if (chr < 0) return chr;
+        }
         pthread_mutex_lock(&g_cat_lock);
         g_guid_descs[g] = std::move(s);
         pthread_mutex_unlock(&g_cat_lock);
@@ -7733,12 +7796,20 @@ static HRESULT WINAPI tt_SetInputScopes(HWND hwnd, const DWORD *pInputScopes, UI
         tt_set_last_error(1400u /* ERROR_INVALID_WINDOW_HANDLE */);
         return E_INVALIDARG;
     }
-    if (cInputScopes > 1024 || cPhrases > 4096) return E_INVALIDARG;
+    tt::TryBuf scopes_tb;
     if (cInputScopes > 0) {
         size_t bytes = 0;
         if (!pInputScopes || __builtin_mul_overflow((size_t)cInputScopes, sizeof(DWORD), &bytes) ||
             !tt_mem_readable(pInputScopes, bytes))
             return E_INVALIDARG;
+        DWORD chunk[512];
+        UINT off = 0;
+        while (off < cInputScopes) {
+            UINT take = (cInputScopes - off) < 512u ? (cInputScopes - off) : 512u;
+            if (!tt_peek_copy(chunk, pInputScopes + off, (size_t)take * sizeof(DWORD))) return E_INVALIDARG;
+            if (!scopes_tb.append(chunk, (size_t)take * sizeof(DWORD))) return E_OUTOFMEMORY;
+            off += take;
+        }
     }
     if (cPhrases > 0) {
         size_t bytes = 0;
@@ -7748,23 +7819,27 @@ static HRESULT WINAPI tt_SetInputScopes(HWND hwnd, const DWORD *pInputScopes, UI
     }
 
     InputScopeData d;
-    if (cInputScopes > 0) d.scopes.assign(pInputScopes, pInputScopes + cInputScopes);
+    if (cInputScopes > 0) {
+        const DWORD *sp = reinterpret_cast<const DWORD *>(scopes_tb.data());
+        d.scopes.assign(sp, sp + cInputScopes);
+    }
     for (UINT i = 0; i < cPhrases; i++) {
-        if (!ppszPhraseList[i]) continue;
-        size_t len = 0;
-        if (!tt_safe_wcsnlen(ppszPhraseList[i], 4096, &len)) return E_INVALIDARG;
-        d.phrases.emplace_back((const char16_t *)ppszPhraseList[i], len);
+        const WCHAR *phrase = nullptr;
+        if (!tt_peek_copy(&phrase, ppszPhraseList + i, sizeof phrase)) return E_INVALIDARG;
+        if (!phrase) continue;
+        std::u16string ps;
+        HRESULT chr = ctf_copy_guest_wstr_z(phrase, ps);
+        if (chr < 0) return chr;
+        d.phrases.push_back(std::move(ps));
     }
     if (pszRegExp) {
-        size_t len = 0;
-        if (!tt_safe_wcsnlen(pszRegExp, 8192, &len)) return E_INVALIDARG;
-        d.regexp.assign((const char16_t *)pszRegExp, len);
+        HRESULT chr = ctf_copy_guest_wstr_z(pszRegExp, d.regexp);
+        if (chr < 0) return chr;
         d.has_regexp = true;
     }
     if (pszSRGS) {
-        size_t len = 0;
-        if (!tt_safe_wcsnlen(pszSRGS, 65536, &len)) return E_INVALIDARG;
-        d.srgs.assign((const char16_t *)pszSRGS, len);
+        HRESULT chr = ctf_copy_guest_wstr_z(pszSRGS, d.srgs);
+        if (chr < 0) return chr;
         d.has_srgs = true;
     }
 
@@ -7783,9 +7858,8 @@ static HRESULT WINAPI tt_SetInputScopeXML(HWND hwnd, WCHAR *pszXML)
     }
     InputScopeData d;
     if (pszXML) {
-        size_t len = 0;
-        if (!tt_safe_wcsnlen(pszXML, 65536, &len)) return E_INVALIDARG;
-        d.xml.assign((const char16_t *)pszXML, len);
+        HRESULT chr = ctf_copy_guest_wstr_z(pszXML, d.xml);
+        if (chr < 0) return chr;
         d.has_xml = true;
     }
     pthread_mutex_lock(&g_scope_lock);
@@ -7847,8 +7921,7 @@ static BOOL WINAPI tt_TF_GetMlngHKL(UINT iIndex, HKL_ *phkl, WCHAR *pszDesc, UIN
     }
     if (pszDesc && cchDesc > 0) {
         static const WCHAR def_desc[] = { 'E','n','g','l','i','s','h',' ','(','U','S',')', 0 };
-        size_t cap = std::min((size_t)cchDesc, (size_t)4096);
-        size_t n = std::min(cap - 1, (size_t)12);
+        size_t n = std::min((size_t)cchDesc - 1, (size_t)12);
         if (!tt_mem_writable(pszDesc, (n + 1) * sizeof(WCHAR)))
             return FALSE;
         memcpy(pszDesc, def_desc, n * sizeof(WCHAR));
@@ -7989,8 +8062,17 @@ static HRESULT WINAPI tt_TF_ClearLangBarAddIns(const GUID *rclsid)
 static BOOL WINAPI tt_TF_CUASAppFix(LPCSTR pszApp)
 {
     size_t len = 0;
-    if (!pszApp || !tt_safe_strnlen(pszApp, 1, 4096, &len) || len == 0) return FALSE;
-    std::string app(pszApp, len);
+    if (!pszApp || !tt_peek_len(pszApp, &len) || len == 0) return FALSE;
+    tt::TryBuf tb;
+    char chunk[1024];
+    size_t off = 0;
+    while (off < len) {
+        size_t take = (len - off) < sizeof(chunk) ? (len - off) : sizeof(chunk);
+        if (!tt_peek_copy(chunk, pszApp + off, take)) return FALSE;
+        if (!tb.append(chunk, take)) return FALSE;
+        off += take;
+    }
+    std::string app(reinterpret_cast<const char *>(tb.data()), len);
     for (char &c : app) {
         if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
     }

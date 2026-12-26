@@ -399,8 +399,11 @@ template <class Obj, class Out>
 static inline HRESULT ax_qi_safe(Obj *p, const GUID &iid, Out **out)
 {
     GUID g = iid;
-    tt::AppCall app;
-    return p->QueryInterface(g, reinterpret_cast<void **>(out));
+    void *res = nullptr;
+    HRESULT hr;
+    { tt::AppCall app; hr = p->QueryInterface(g, &res); }
+    *out = static_cast<Out *>(res);
+    return hr;
 }
 
 /* ================================================================== CLSID Parsing */
@@ -1226,6 +1229,13 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
         return com_;
     }
 
+    std::shared_ptr<AxComState> *box_com()
+    {
+        return new (std::nothrow) std::shared_ptr<AxComState>(snap_com());
+    }
+
+    static void free_com_box(void *p) { delete static_cast<std::shared_ptr<AxComState> *>(p); }
+
     static void probe_disp_prop_on(IDispatch *d, DISPID id, LONG *out_i4 = nullptr)
     {
         if (!d || !tt_probe_com_iface(d, 7, true)) return;
@@ -1762,13 +1772,19 @@ public:
 
     HRESULT get_object(IDispatch **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
-        auto c = snap_com();
+        if (!p || !tt_poke(p, (IDispatch *)nullptr)) return E_POINTER;
+        auto *ch = box_com();
+        if (!ch) return E_OUTOFMEMORY;
+        tt::CallRefs refs;
+        refs.hold(ch, free_com_box);
+        auto &c = *ch;
         if (!c || !c->disp || !tt_probe_com_iface(c->disp, 7, true)) return E_FAIL;
-        probe_disp_prop_on(c->disp, kDispidSecurityCtx);
-        { tt::AppCall app; c->disp->AddRef(); }
-        *p = c->disp;
+        IDispatch *disp = c->disp;
+        probe_disp_prop_on(disp, kDispidSecurityCtx);
+        { tt::AppCall app; disp->AddRef(); }
+        refs.hold(disp, [](void *x) { IDispatch *d = static_cast<IDispatch *>(x); ax_safe_release(d); });
+        if (!tt_poke(p, disp)) return E_POINTER;
+        refs.give(disp);
         return S_OK;
     }
 
@@ -1782,12 +1798,15 @@ public:
 
     HRESULT query_wrapped_iface(const GUID &iid, void **ppv, tt::IUnknown *outer_elem) override
     {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-        *ppv = nullptr;
-        auto c = snap_com();
-        if (!c || !c->unk || !outer_elem || !tt_probe_com_iface(c->unk, 3, true)) return E_NOINTERFACE;
-
+        if (!ppv || !tt_poke(ppv, (void *)nullptr)) return E_POINTER;
+        if (!outer_elem) return E_NOINTERFACE;
+        auto *ch = box_com();
+        if (!ch) return E_OUTOFMEMORY;
         tt::CallRefs refs;
+        refs.hold(ch, free_com_box);
+        auto &c = *ch;
+        if (!c || !c->unk || !tt_probe_com_iface(c->unk, 3, true)) return E_NOINTERFACE;
+
         tt::IUnknown *inner = nullptr;
         HRESULT hr = ax_qi_safe(c->unk, iid, &inner);
         if (hr < 0 || !inner || !tt_probe_com_iface(inner, 3, true)) {
@@ -1801,28 +1820,34 @@ public:
         /* Match Trident wrapping refcount sequence (AddRef on wrap, Release original QI ref). */
         { tt::AppCall app; inner->AddRef(); }
         { tt::AppCall app; inner->Release(); }
-        if (!tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-        outer_elem->AddRef();
-        refs.give(wrap);
-        refs.give(inner);
         wrap->lpVtbl = g_ax_wrap_vtbl;
         wrap->inner = inner;
         wrap->outer = outer_elem;
         wrap->refs = 1;
-        *ppv = wrap;
+        outer_elem->AddRef();
+        if (!tt_poke(ppv, (void *)wrap)) {
+            outer_elem->Release();
+            return E_POINTER;
+        }
+        refs.give(wrap);
+        refs.give(inner);
         return S_OK;
     }
 
     HRESULT forward_get_dispid(const std::u16string &name, DWORD grfdex, DISPID *out_id) override
     {
-        if (!out_id || !tt_mem_writable(out_id, sizeof(DISPID))) return E_POINTER;
-        *out_id = -1;
-        auto c = snap_com();
-        if (!c || !c->disp || name.empty()) return kDispEUnknown_ax;
+        if (!out_id || !tt_poke(out_id, (DISPID)-1)) return E_POINTER;
+        if (name.empty()) return kDispEUnknown_ax;
+        auto *ch = box_com();
+        if (!ch) return E_OUTOFMEMORY;
+        tt::CallRefs refs;
+        refs.hold(ch, free_com_box);
+        auto &c = *ch;
+        if (!c || !c->disp) return kDispEUnknown_ax;
 
         BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(name.c_str()), (UINT)name.size());
         if (!bnm) return E_OUTOFMEMORY;
-        tt::UnwindUndo bnm_u(bnm, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
+        refs.hold(bnm, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
         DISPID inner = -1;
         HRESULT hr = kDispEUnknown_ax;
         if (c->dispex && tt_probe_com_iface(c->dispex, 15, true)) {
@@ -1834,8 +1859,7 @@ public:
             tt::AppCall app;
             hr = c->disp->GetIDsOfNames(iid_null, &w, 1, 0, &inner);
         }
-        bnm_u.end();
-        tt_SysFreeString(bnm);
+        refs.undo(bnm);
         if (hr < 0) return hr;
 
         /* Remap into disjoint kAxDispidBase..kAxDispidMax range so control DISPIDs (1..40, etc.) never collide with DOM built-ins */
@@ -1855,8 +1879,7 @@ public:
                 disp_map_.push_back(inner);
             }
         }
-        if (!tt_mem_writable(out_id, sizeof(DISPID))) return E_POINTER;
-        *out_id = mapped;
+        if (!tt_poke(out_id, mapped)) return E_POINTER;
         return S_OK;
     }
 
@@ -1919,39 +1942,52 @@ public:
 
     void on_size_changed(LONG w_px, LONG h_px) override
     {
-        auto c = snap_com();
-        if (!c) return;
-        if (c->site) c->site->set_pos_size(w_px, h_px);
-        if (c->ole_ctrl && tt_probe_com_iface(c->ole_ctrl, 6, true)) {
-            tt::AppCall app;
-            c->ole_ctrl->OnAmbientPropertyChange(-1 /* DISPID_UNKNOWN */);
+        auto *ch = box_com();
+        if (!ch) return;
+        tt::UnwindUndo ch_u(ch, free_com_box);
+        auto &c = *ch;
+        if (c) {
+            if (c->site) c->site->set_pos_size(w_px, h_px);
+            if (c->ole_ctrl && tt_probe_com_iface(c->ole_ctrl, 6, true)) {
+                tt::AppCall app;
+                c->ole_ctrl->OnAmbientPropertyChange(-1 /* DISPID_UNKNOWN */);
+            }
         }
+        ch_u.end();
+        delete ch;
     }
 
     void on_attached_to_doc() override
     {
-        auto c = snap_com();
-        if (!c) return;
-        if (c->ole_obj) activate_in_place(false);
+        auto *ch = box_com();
+        if (!ch) return;
+        tt::UnwindUndo ch_u(ch, free_com_box);
+        if (*ch && (*ch)->ole_obj) activate_in_place(false);
+        ch_u.end();
+        delete ch;
     }
 
     HRESULT bind_event(const std::u16string &event_name, IDispatch *handler) override
     {
         if (!handler) return E_FAIL;
         if (!discover_event_interface()) return E_NOINTERFACE;
-        std::u16string key = event_name;
-        for (char16_t &ch : key) if (ch >= u'A' && ch <= u'Z') ch = (char16_t)(ch + 32);
-        std::shared_ptr<AxEventSink> sink;
+        auto *sh = new (std::nothrow) std::shared_ptr<AxEventSink>();
+        if (!sh) return E_OUTOFMEMORY;
         DISPID ev_id = -1;
         {
+            std::u16string key = event_name;
+            for (char16_t &ch : key) if (ch >= u'A' && ch <= u'Z') ch = (char16_t)(ch + 32);
             tt::ScopedLock l(mu_);
-            if (closed_ || !ev_sink_) return E_NOINTERFACE;
+            if (closed_ || !ev_sink_) { delete sh; return E_NOINTERFACE; }
             auto it = ev_name_to_dispid_.find(key);
-            if (it == ev_name_to_dispid_.end()) return kDispEUnknown_ax;
+            if (it == ev_name_to_dispid_.end()) { delete sh; return kDispEUnknown_ax; }
             ev_id = it->second;
-            sink = ev_sink_;
+            *sh = ev_sink_;
         }
-        sink->set_handler(ev_id, handler);
+        tt::UnwindUndo sh_u(sh, [](void *p) { delete static_cast<std::shared_ptr<AxEventSink> *>(p); });
+        (*sh)->set_handler(ev_id, handler);
+        sh_u.end();
+        delete sh;
         return S_OK;
     }
 

@@ -889,7 +889,7 @@ static void test_urlmon_siblings(void)
     CHECK(fn_zm && fn_fe, "urlmon exports missing");
     if (!fn_zm || !fn_fe) return;
 
-    /* 5A: SIB-OOM-3: SetZoneCustomPolicy caps oversized cbPolicy (>16 MiB) with E_OUTOFMEMORY */
+    /* 5A: SetZoneCustomPolicy accepts >16 MiB policy without artificial cap (#4827) */
     IInternetZoneManager *zm = NULL;
     CHECK(fn_zm(NULL, &zm, 0) == S_OK && zm != NULL, "CoInternetCreateZoneManager");
     if (zm) {
@@ -898,8 +898,18 @@ static void test_urlmon_siblings(void)
         BYTE *big = (BYTE *)VirtualAlloc(NULL, big_sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         CHECK(big != NULL, "VirtualAlloc 17 MiB");
         if (big) {
+            big[0] = 0x5A;
+            big[big_sz - 1] = 0xA5;
             HRESULT hr = IInternetZoneManager_SetZoneCustomPolicy(zm, URLZONE_INTERNET, &kPol, big, big_sz, 0);
-            CHECK(hr == E_OUTOFMEMORY, "SetZoneCustomPolicy(17 MiB) hr=0x%08lx want E_OUTOFMEMORY", (unsigned long)hr);
+            CHECK(hr == S_OK, "SetZoneCustomPolicy(17 MiB) hr=0x%08lx want S_OK", (unsigned long)hr);
+            if (hr == S_OK) {
+                BYTE *got17 = NULL;
+                DWORD got17_sz = 0;
+                CHECK(IInternetZoneManager_GetZoneCustomPolicy(zm, URLZONE_INTERNET, &kPol, &got17, &got17_sz, 0) == S_OK &&
+                      got17 != NULL && got17_sz == big_sz && got17[0] == 0x5A && got17[big_sz - 1] == 0xA5,
+                      "GetZoneCustomPolicy(17 MiB) round-trip mismatch");
+                if (got17) CoTaskMemFree(got17);
+            }
             VirtualFree(big, 0, MEM_RELEASE);
         }
         /* Unreadable pointer with huge size still returns E_POINTER */

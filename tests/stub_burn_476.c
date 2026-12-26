@@ -938,7 +938,8 @@ static void test_r2_regressions(void)
         HRESULT (WINAPI *pFindMTC)(IBindCtx *, LPCSTR, GUID *, DWORD) = (void *)GetProcAddress(um, "FindMediaTypeClass");
         const char *mt = "application/x-bc-scoped-476";
         GUID g_bc = { 0xAABBCCDD, 0x1122, 0x3344, { 9, 8, 7, 6, 5, 4, 3, 2 } }, g_out = { 0 };
-        CHECK(pRegMTC(NULL, 0x100000u, &mt, &g_bc, 0) == E_INVALIDARG, "H4 RegisterMediaTypeClass rejects huge ctypes");
+        /* Unreadable rgszTypes for 0x100000 ctypes returns E_POINTER once artificial 4096 cap is lifted (#4827) */
+        CHECK(pRegMTC(NULL, 0x100000u, &mt, &g_bc, 0) == E_POINTER, "H4 RegisterMediaTypeClass rejects unreadable huge ctypes");
         IBindCtx *bc = NULL;
         if (CreateBindCtx(0, &bc) == S_OK && bc) {
             CHECK(pRegMTC(bc, 1, &mt, &g_bc, 0) == S_OK, "H4 RegisterMediaTypeClass on IBindCtx");

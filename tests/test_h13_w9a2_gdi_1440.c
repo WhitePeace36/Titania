@@ -1165,12 +1165,13 @@ static void test_h13d_17_caps(void)
             GUID cat_in = { 0x44444444, 0x5555, 0x6666, { 8,7,6,5,4,3,2,1 } };
             GUID cat = { 0 };
             for (ULONG i = 0; i < over; i++) arr[i] = &cat_in;
+            /* FindClosestCategory handles >65536 entries without artificial cap (coordinator-approved #4827) */
             hr = ITfCategoryMgr_FindClosestCategory(cm, &item, &cat, arr, over);
-            CHECK(hr == E_INVALIDARG, "H13D-17: FindClosestCategory(65537) expected E_INVALIDARG, got %#lx", (unsigned long)hr);
+            CHECK(hr == S_FALSE, "H13D-17: FindClosestCategory(65537) unmatched expected S_FALSE, got %#lx", (unsigned long)hr);
             CHECK(ITfCategoryMgr_RegisterCategory(cm, &item, &cat_in, &item) == S_OK, "H13D-17: RegisterCategory");
-            hr = ITfCategoryMgr_FindClosestCategory(cm, &item, &cat, arr, 1);
+            hr = ITfCategoryMgr_FindClosestCategory(cm, &item, &cat, arr, over);
             CHECK(hr == S_OK && IsEqualGUID(&cat, &cat_in),
-                  "H13D-17: FindClosestCategory(1) expected S_OK + match, got %#lx", (unsigned long)hr);
+                  "H13D-17: FindClosestCategory(65537) matched expected S_OK + match, got %#lx", (unsigned long)hr);
             ITfCategoryMgr_UnregisterCategory(cm, &item, &cat_in, &item);
             free(arr);
         }

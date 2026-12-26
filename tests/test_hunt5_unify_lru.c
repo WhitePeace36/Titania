@@ -339,14 +339,14 @@ static void test_uia_lres_table(void)
     CHECK(hw != NULL, "CreateWindowExW for uia");
     if (!hw) return;
 
-    /* Insert 4100 tokens (> 4096 cap): monotonic distinct tokens, bounded refcount = 4097 */
+    /* Insert 4100 tokens (> old 4096 cap): monotonic distinct tokens, all retained without artificial eviction (#4827) */
     LRESULT prev = 0;
     for (int i = 0; i < 4100; i++) {
         LRESULT tok = pRet(hw, 0, -25 /* UiaRootObjectId */, &prov);
         CHECK(tok > 0 && tok != prev, "uia token #%d invalid/dup tok=%ld", i, (long)tok);
         prev = tok;
     }
-    CHECK(prov.refs == 4097, "uia bounded refcount expected 4097 got %ld", (long)prov.refs);
+    CHECK(prov.refs == 4101, "uia uncapped refcount expected 4101 got %ld", (long)prov.refs);
 
     /* Detach all tokens for this HWND: refcount must return to 1 */
     pRet(hw, 0, 0, NULL);
