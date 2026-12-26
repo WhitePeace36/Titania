@@ -412,7 +412,7 @@ static bool safe_read_astr(const char *s, size_t, std::string &out)
 static int peek_guest_trybuf(const void *src, size_t n, tt::TryBuf &out)
 {
     out = tt::TryBuf{};
-    BYTE chunk[65536];
+    BYTE chunk[2048];
     for (size_t off = 0; off < n; ) {
         size_t take = n - off < sizeof(chunk) ? n - off : sizeof(chunk);
         if (!tt_peek_copy(chunk, (const BYTE *)src + off, take)) { out = tt::TryBuf{}; return -1; }
@@ -2486,7 +2486,7 @@ static WINAPI BOOL tt_EncryptionDisable(const WCHAR *dir_path, BOOL disable)
             tt_set_last_error(ERR_ACCESS_DENIED_);
             return FALSE;
         }
-        char buf[4096];
+        char buf[2048];
         for (;;) {
             ssize_t n = read(rfd, buf, sizeof(buf));
             if (n < 0 && errno == EINTR) continue;

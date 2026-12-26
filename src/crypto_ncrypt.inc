@@ -349,7 +349,7 @@ bool read_file(const std::string &path, tt::TryBuf &f)
     f = tt::TryBuf{};
     int fd = tt_open_regular_ro(path.c_str());
     if (fd < 0) return false;
-    BYTE buf[65536]; ssize_t r = 0;
+    BYTE buf[2048]; ssize_t r = 0;
     while ((r = tt_read_some_fd(fd, buf, sizeof buf)) > 0) {
         if (!f.append(buf, (size_t)r)) { close(fd); f = tt::TryBuf{}; return false; }
     }
@@ -840,7 +840,7 @@ static WINAPI LONG tt_NCryptSetProperty(ULONG_PTR h, const WCHAR *prop, BYTE *in
             if (!tt_mem_readable(in, cb)) return NTE_INVALID_PARAMETER__;
             in_buf = tt::try_make_shared<tt::TryBuf>();
             if (!in_buf) return NTE_NO_MEMORY__;
-            BYTE chunk[65536];
+            BYTE chunk[2048];
             for (size_t off = 0; off < cb; ) {
                 size_t take = cb - off < sizeof(chunk) ? cb - off : sizeof(chunk);
                 if (!tt_peek_copy(chunk, in + off, take)) return NTE_INVALID_PARAMETER__;
@@ -2369,7 +2369,7 @@ static WINAPI NTSTATUS_ tt_BCryptSetContextFunctionProperty(ULONG table, const W
     if (cbval > 0 || pbval) {
         staged = tt::try_make_shared<tt::TryBuf>();
         if (!staged) return ST_NO_MEMORY;
-        BYTE chunk[65536];
+        BYTE chunk[2048];
         for (size_t off = 0; off < cbval; ) {
             size_t take = cbval - off < sizeof(chunk) ? cbval - off : sizeof(chunk);
             if (!tt_peek_copy(chunk, pbval + off, take)) return ST_INVALID_PARAMETER;
@@ -3143,7 +3143,7 @@ static WINAPI LONG tt_NCryptStreamUpdate(void *h_stream, const BYTE *data, SIZE_
     /* Stage guest data off-lock into a temporary TryBuf so mid-copy fault/OOM leaves s->accum intact. */
     tt::TryBuf staged_in;
     if (cb_data > 0) {
-        BYTE chunk[65536];
+        BYTE chunk[2048];
         for (size_t off = 0; off < cb_data; ) {
             size_t take = cb_data - off < sizeof(chunk) ? cb_data - off : sizeof(chunk);
             if (!tt_peek_copy(chunk, data + off, take)) {

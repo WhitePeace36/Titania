@@ -294,7 +294,7 @@ struct SharedBytes {
         if (!n) { buf.reset(); return JET_errSuccess; }
         auto nb = tt::try_make_shared<tt::TryBuf>();
         if (!nb) return JET_errOutOfMemory;
-        BYTE chunk[65536];
+        BYTE chunk[2048];
         for (size_t off = 0; off < n; ) {
             size_t take = n - off < sizeof(chunk) ? n - off : sizeof(chunk);
             if (!tt_peek_copy(chunk, (const BYTE *)guest_src + off, take)) return JET_errInvalidParameter;
@@ -324,7 +324,7 @@ struct SharedBytes {
         size_t pre = off < old_sz ? off : old_sz;
         if (pre && !nb->append(data(), pre)) return false;
         if (off > old_sz) {
-            BYTE zeros[4096] = {};
+            BYTE zeros[2048] = {};
             size_t pad = off - old_sz;
             while (pad > 0) {
                 size_t z = pad < sizeof(zeros) ? pad : sizeof(zeros);
@@ -665,7 +665,7 @@ bool read_jet_wstr(const WCHAR *w, std::string &out, size_t = 0)
     const WCHAR *p = stack_buf;
     if (n + 1 > 256) {
         WCHAR z = 0;
-        BYTE chunk[65536];
+        BYTE chunk[2048];
         for (size_t off = 0; off < bytes; ) {
             size_t take = bytes - off < sizeof(chunk) ? bytes - off : sizeof(chunk);
             if (!tt_peek_copy(chunk, (const BYTE *)w + off, take)) return false;
@@ -730,7 +730,7 @@ LONG fread_str(FILE *f, uint64_t &rem, std::string &out)
     rem -= n;
     if (!n) { out.clear(); return JET_errSuccess; }
     tt::TryBuf tb;
-    BYTE chunk[65536];
+    BYTE chunk[2048];
     for (size_t left = n; left > 0; ) {
         size_t take = left < sizeof(chunk) ? left : sizeof(chunk);
         if (fread(chunk, 1, take, f) != take) return JET_errDatabaseCorrupted;
@@ -750,7 +750,7 @@ LONG fread_shared_bytes(FILE *f, uint64_t &rem, SharedBytes &out)
     if (!n) { out.clear(); return JET_errSuccess; }
     auto nb = tt::try_make_shared<tt::TryBuf>();
     if (!nb) return JET_errOutOfMemory;
-    BYTE chunk[65536];
+    BYTE chunk[2048];
     for (size_t left = n; left > 0; ) {
         size_t take = left < sizeof(chunk) ? left : sizeof(chunk);
         if (fread(chunk, 1, take, f) != take) return JET_errDatabaseCorrupted;
@@ -4204,7 +4204,7 @@ static WINAPI LONG tt_JetOpenTempTable3(ULONG_PTR sesid, const JET_COLUMNDEF_ *p
             !tt::checked_mul((size_t)ccolumn, sizeof(ULONG), &id_bytes) ||
             !tt_mem_readable(prgcolumndef, def_bytes) ||
             !tt_mem_writable(prgcolumnid, id_bytes)) return JET_errInvalidParameter;
-        BYTE chunk[65536];
+        BYTE chunk[2048];
         for (size_t off = 0; off < def_bytes; ) {
             size_t take = def_bytes - off < sizeof(chunk) ? def_bytes - off : sizeof(chunk);
             if (!tt_peek_copy(chunk, (const BYTE *)prgcolumndef + off, take)) return JET_errInvalidParameter;
@@ -5094,7 +5094,10 @@ static bool copy_host_file_atomic(const std::string &src_path, const std::string
     uint64_t fsz = (uint64_t)st.st_size;
     bool try_sparse = fsz > 0 && (uint64_t)st.st_blocks * 512ull < fsz;
     out_err = write_file_atomic_fn(dst_path, [&](int dst_fd) -> int {
-        BYTE buf[65536];
+        std::unique_ptr<BYTE[]> hb(fsz > 2048 ? new (std::nothrow) BYTE[65536] : nullptr);
+        BYTE sb[2048];
+        BYTE *buf = hb ? hb.get() : sb;
+        size_t bsz = hb ? 65536u : sizeof(sb);
         uint64_t off = 0;
         auto trunc_eof = [&]() -> int {
             int r;
@@ -5126,7 +5129,7 @@ static bool copy_host_file_atomic(const std::string &src_path, const std::string
                 }
             }
             while (off < data_end) {
-                size_t want = (size_t)std::min<uint64_t>(sizeof(buf), data_end - off);
+                size_t want = (size_t)std::min<uint64_t>(bsz, data_end - off);
                 ssize_t r = tt_pread_some(src_fd, buf, want, off);
                 if (r < 0) return errno;
                 if (r == 0) return 0;

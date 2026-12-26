@@ -3163,8 +3163,8 @@ static WINAPI HRESULT tt_CryptXmlSign(HCRYPTXML_ hSignature, ULONG_PTR hKey, DWO
                     return HR_E_INVALIDARG;
                 }
                 if (!x509_tb.append("<X509Certificate>", 17)) return HR_E_OUTOFMEMORY;
-                /* Stream base64 in multiples of 3 bytes (49152 B -> 65536 B b64) so large certs never throw. */
-                BYTE raw_chunk[49152];
+                /* Stream base64 in multiples of 3 bytes (1536 B -> 2048 B b64) keeping frame < 4 KiB. */
+                BYTE raw_chunk[1536];
                 for (size_t off = 0; off < cb.cbData; ) {
                     size_t take = cb.cbData - off < sizeof(raw_chunk) ? cb.cbData - off : sizeof(raw_chunk);
                     if (!tt_peek_copy(raw_chunk, cb.pbData + off, take)) return HR_E_INVALIDARG;

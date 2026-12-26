@@ -1080,8 +1080,8 @@ static HRESULT read_bstr_u16_x(BSTR b, tt::TryBuf &out, size_t *out_len)
     size_t off = 0;
     while (off < len) {
         size_t take = len - off;
-        if (take > 4096) take = 4096;
-        WCHAR wbuf[4096];
+        if (take > 1024) take = 1024;
+        WCHAR wbuf[1024];
         if (!tt_peek_copy(wbuf, b + off, take * sizeof(WCHAR))) { out = tt::TryBuf(); return E_INVALIDARG; }
         if (!out.append(wbuf, take * sizeof(WCHAR))) { out = tt::TryBuf(); return E_OUTOFMEMORY; }
         off += take;
@@ -1097,10 +1097,10 @@ static bool append_u16_utf8_x(const WCHAR *s, size_t len, tt::TryBuf &out)
     size_t off = 0;
     while (off < len) {
         size_t take = len - off;
-        if (take > 4096) take = 4096;
+        if (take > 512) take = 512;
         if (take > 1 && off + take < len && s[off + take - 1] >= 0xD800 && s[off + take - 1] <= 0xDBFF)
             take--;
-        char u8[4096 * 3 + 4];
+        char u8[512 * 3 + 4];
         int n = tt_utf16_to_utf8(s + off, (int)take, u8, (int)sizeof(u8));
         if (n < 0) return false;
         if (n > 0 && !out.append(u8, (size_t)n)) return false;
@@ -1146,9 +1146,9 @@ static bool resolve_xhr_url(const std::u16string &base_u16, const WCHAR *req, si
     static void *comb_slot_;
     comb_fn const comb = (comb_fn)tt_cached_builtin(&comb_slot_, "urlmon", "CoInternetCombineUrl");
     if (comb) {
-        WCHAR sbuf[4096] = {};
+        WCHAR sbuf[512] = {};
         DWORD cch = 0;
-        HRESULT hr = comb(reinterpret_cast<const WCHAR *>(base_u16.c_str()), req, 0, sbuf, 4096, &cch, 0);
+        HRESULT hr = comb(reinterpret_cast<const WCHAR *>(base_u16.c_str()), req, 0, sbuf, 512, &cch, 0);
         if (hr >= 0 && sbuf[0])
             return append_u16_utf8_x(sbuf, tt_wcslen(sbuf), out_u8);
         if (hr == E_POINTER && cch > 0 && cch < UINT32_MAX) {
@@ -1170,13 +1170,13 @@ static HRESULT append_bstr_utf8_x(BSTR b, tt::TryBuf &out)
     size_t off = 0;
     while (off < len) {
         size_t take = len - off;
-        if (take > 4096) take = 4096;
-        WCHAR wbuf[4096];
+        if (take > 512) take = 512;
+        WCHAR wbuf[512];
         if (!tt_peek_copy(wbuf, b + off, take * sizeof(WCHAR))) return E_INVALIDARG;
         /* Keep surrogate pairs intact across chunk boundaries */
         if (take > 1 && off + take < len && wbuf[take - 1] >= 0xD800 && wbuf[take - 1] <= 0xDBFF)
             take--;
-        char u8[4096 * 3 + 4];
+        char u8[512 * 3 + 4];
         int n = tt_utf16_to_utf8(wbuf, (int)take, u8, (int)sizeof(u8));
         if (n < 0) return E_FAIL;
         if (n > 0 && !out.append(u8, (size_t)n)) return E_OUTOFMEMORY;

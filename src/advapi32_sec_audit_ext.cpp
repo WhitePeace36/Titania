@@ -875,7 +875,7 @@ static WINAPI BOOL tt_GetStringConditionFromBinary(const BYTE *bin_cond, DWORD b
     }
     tt::TryBuf copy;
     {
-        BYTE chunk[65536];
+        BYTE chunk[2048];
         for (size_t off = 0; off < bin_size; ) {
             size_t take = bin_size - off < sizeof(chunk) ? bin_size - off : sizeof(chunk);
             if (!tt_peek_copy(chunk, (const BYTE *)bin_cond + off, take)) {

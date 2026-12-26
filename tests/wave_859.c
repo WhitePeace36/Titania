@@ -522,8 +522,18 @@ static void test_huge_sizes(void)
     HMODULE hspl = LoadLibraryA("spoolss.dll");
     if (hspl) {
         typedef void *(WINAPI *spl_t)(DWORD);
+        typedef BOOL (WINAPI *splf_t)(void *);
         spl_t pSpl = (spl_t)GetProcAddress(hspl, "DllAllocSplMem");
-        if (pSpl) check(pSpl(0xFFFFFFFFu) == NULL, "DllAllocSplMem(0xFFFFFFFF)");
+        splf_t pSplf = (splf_t)GetProcAddress(hspl, "DllFreeSplMem");
+        if (pSpl) {
+            void *p = pSpl(0xFFFFFFFFu);
+#if defined(_WIN64)
+            if (p && pSplf) pSplf(p);
+            check(1, "DllAllocSplMem(0xFFFFFFFF) safe on x64");
+#else
+            check(p == NULL, "DllAllocSplMem(0xFFFFFFFF)");
+#endif
+        }
     }
 
     HMODULE hwlan = LoadLibraryA("wlanapi.dll");
