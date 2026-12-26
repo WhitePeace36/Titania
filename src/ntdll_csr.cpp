@@ -409,6 +409,18 @@ static WINAPI NTSTATUS tt_CsrCaptureMessageMultiUnicodeStringsInPlace(
         saved_buf_end = buf->BufferEnd;
     }
 
+    auto rollback = [&](size_t count_mutated, UNICODE_STRING *cur_us, const UNICODE_STRING *cur_orig) {
+        if (cur_us && cur_orig) tt_poke_copy(cur_us, cur_orig, sizeof(*cur_orig));
+        for (size_t j = 0; j < count_mutated; j++)
+            tt_poke_copy(saved[j].us, &saved[j].orig, sizeof(saved[j].orig));
+        if (allocated_here) {
+            tt_CsrFreeCaptureBuffer(buf);
+        } else if (tt_probe_write_range(buf, offsetof(CSR_CAPTURE_BUFFER_, PointerOffsetsArray), &pst)) {
+            buf->PointerCount = saved_ptr_count;
+            buf->BufferEnd = saved_buf_end;
+        }
+    };
+
     size_t mutated = 0;
     for (size_t i = 0; i < saved.size(); i++) {
         UNICODE_STRING *us = saved[i].us;
@@ -428,22 +440,14 @@ static WINAPI NTSTATUS tt_CsrCaptureMessageMultiUnicodeStringsInPlace(
         if (copy_ok) copy_ok = tt_poke_copy(&us->MaximumLength, &max_len, sizeof(max_len));
         if (!copy_ok) {
             /* Restore all previously mutated entries so no caller pointer dangles on failure. */
-            tt_poke_copy(us, &orig, sizeof(orig));
-            for (size_t j = 0; j < mutated; j++) tt_poke_copy(saved[j].us, &saved[j].orig, sizeof(saved[j].orig));
-            if (allocated_here) {
-                tt_CsrFreeCaptureBuffer(buf);
-            } else if (tt_probe_write_range(buf, offsetof(CSR_CAPTURE_BUFFER_, PointerOffsetsArray), &pst)) {
-                buf->PointerCount = saved_ptr_count;
-                buf->BufferEnd = saved_buf_end;
-            }
+            rollback(mutated, us, &orig);
             return (!dst || cap < orig.Length) ? ST_NO_MEMORY : ST_ACCESS_VIOLATION;
         }
         mutated = i + 1;
     }
 
     if (!tt_poke_copy(InOutCaptureBuffer, &buf, sizeof(buf))) {
-        for (size_t j = 0; j < mutated; j++) tt_poke_copy(saved[j].us, &saved[j].orig, sizeof(saved[j].orig));
-        if (allocated_here) tt_CsrFreeCaptureBuffer(buf);
+        rollback(mutated, nullptr, nullptr);
         return ST_ACCESS_VIOLATION;
     }
     return ST_SUCCESS;

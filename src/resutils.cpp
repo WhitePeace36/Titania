@@ -1469,14 +1469,6 @@ static WINAPI DWORD tt_ResUtilAddUnknownProperties(HKEY hkeyClusterKey, const RE
         return ERROR_SUCCESS;
     }
 
-    if (pcbRequired && *pcbRequired > 0) {
-        size_t total = 0;
-        if (__builtin_add_overflow((size_t)(*pcbRequired), extra.size(), &total) || total > UINT32_MAX)
-            return ERROR_ARITHMETIC_OVERFLOW_;
-        *pcbRequired = (DWORD)total;
-        return ERROR_MORE_DATA_;
-    }
-
     std::vector<BYTE> out;
     append_u32(out, extra_count);
     out.insert(out.end(), extra.begin(), extra.end());

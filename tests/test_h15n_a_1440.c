@@ -647,16 +647,19 @@ static ULONG WINAPI wsd_sink_addref(WsdNotifyObj_ *self)
 }
 static ULONG WINAPI wsd_sink_release(WsdNotifyObj_ *self)
 {
-    return (ULONG)InterlockedDecrement(&self->refs);
+    HANDLE ev = self->done_ev;
+    ULONG r = (ULONG)InterlockedDecrement(&self->refs);
+    /* Signal done_ev only once ~WsdDiscoveryPublisherImpl() actually releases sink on the listener thread. */
+    if (r == 1 && ev) SetEvent(ev);
+    return r;
 }
 static HRESULT WINAPI wsd_sink_probe(WsdNotifyObj_ *self, const void *soap, void *params)
 {
     (void)soap; (void)params;
     InterlockedIncrement(&self->probe_hits);
-    /* Drop the last reference to publisher ON the listener thread -> before fix: self-deadlock! */
+    /* Drop the last external reference to publisher ON the listener thread -> before fix: self-deadlock! */
     WsdPubObj_ *pub = (WsdPubObj_ *)InterlockedExchangePointer(&self->pub_to_release, NULL);
     if (pub) pub->lpVtbl->Release(pub);
-    if (self->done_ev) SetEvent(self->done_ev);
     return S_OK;
 }
 static HRESULT WINAPI wsd_sink_resolve(WsdNotifyObj_ *self, const void *soap, void *params)
@@ -1181,6 +1184,26 @@ static void test_h15n_25_resutils(void)
         DWORD dummy_dw = 0;
         CHECK(pFindDw(out_list, cbRet, L"KnownDw", &dummy_dw) == ERROR_FILE_NOT_FOUND,
               "H15N-25a KnownDw must not be added by AddUnknownProperties");
+
+        /* 25a-2: Standalone two-call pattern with garbage initial [out] cbReq and cbRet=0 */
+        DWORD cbRet2 = 0, cbReq2 = 0xDEADBEEFu;
+        DWORD qerr = pAddUnk(hk, tbl, NULL, 0, &cbRet2, &cbReq2);
+        CHECK(qerr == ERROR_MORE_DATA && cbRet2 == 0 && cbReq2 > sizeof(DWORD) && cbReq2 < 512,
+              "H15N-25a two-call size query err=%lu ret=%lu req=%lu",
+              (unsigned long)qerr, (unsigned long)cbRet2, (unsigned long)cbReq2);
+        BYTE out_list2[512];
+        /* Second call WITHOUT resetting cbReq2 (still >0) must succeed and fill only ExtraUnk */
+        DWORD aerr2 = pAddUnk(hk, tbl, out_list2, cbReq2, &cbRet2, &cbReq2);
+        CHECK(aerr2 == ERROR_SUCCESS && cbRet2 == cbReq2,
+              "H15N-25a two-call fill err=%lu ret=%lu req=%lu",
+              (unsigned long)aerr2, (unsigned long)cbRet2, (unsigned long)cbReq2);
+        DWORD cnt2 = 0;
+        memcpy(&cnt2, out_list2, sizeof(DWORD));
+        CHECK(cnt2 == 1, "H15N-25a standalone unknown count=%lu (want 1)", (unsigned long)cnt2);
+        WCHAR *got_unk2 = NULL;
+        CHECK(pFindSz(out_list2, cbRet2, L"ExtraUnk", &got_unk2) == ERROR_SUCCESS && got_unk2 && wcscmp(got_unk2, L"hello_unk") == 0,
+              "H15N-25a standalone ExtraUnk");
+        if (got_unk2) LocalFree(got_unk2);
 
         /* 25b: ResUtilSetPropertyTableEx must reject READ_ONLY when bForceWrite=FALSE, allow when TRUE */
         BYTE plist_ro[256];
