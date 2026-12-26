@@ -2719,7 +2719,9 @@ static WINAPI DWORD tt_WlanExtractPsdIEDataList(HANDLE hClientHandle, DWORD dwIe
 static WINAPI DWORD tt_WlanSetPsdIEDataList(HANDLE hClientHandle, const WCHAR *strFormat,
                                             const WLAN_RAW_DATA_LIST_ *, void *pReserved)
 {
-    if (!hClientHandle || !strFormat || !*strFormat || pReserved) return ERR_INVALID_PARAMETER_;
+    std::u16string fmt;
+    if (!hClientHandle || pReserved || !read_wlan_str(strFormat, WLAN_MAX_STR_CHARS, fmt) || fmt.empty())
+        return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
     return ERR_SUCCESS_;

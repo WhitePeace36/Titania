@@ -487,32 +487,52 @@ struct ConnSnapEnum final : tt::Com<ConnSnapEnum, IEnumBase<CONNECTDATA_>> {
     {
         if (!out) return E_POINTER;
         if (n != 1 && !got) return E_INVALIDARG;
-        const ULONG left = (ULONG)items.size() - at, todo = n < left ? n : left;
+        const ULONG base = at < (ULONG)items.size() ? at : (ULONG)items.size();
+        const ULONG left = (ULONG)items.size() - base, todo = n < left ? n : left;
         if (!tt_probe_write_array(out, todo, sizeof(CONNECTDATA_)) || (got && !tt_mem_writable(got, sizeof *got)))
             return E_POINTER;
-        struct Rollback { const std::vector<Entry> *items; ULONG base; ULONG count; } rb{ &items, at, 0 };
+        struct Rollback { ConnSnapEnum *self; ULONG base; ULONG count; ULONG rel_idx; } rb{ this, base, 0, 0 };
+        this->AddRef();
         tt::UnwindUndo undo(&rb, [](void *p) {
             auto *r = static_cast<Rollback *>(p);
-            for (ULONG j = 0; j < r->count; j++) tt::com_release_safe((*r->items)[r->base + j].box->p);
-        }, false);
-        for (ULONG k = 0; k < todo; k++) {
-            const Entry &e = items[at + k];
-            if (!tt::com_addref_safe(e.box->p)) {
-                undo.end();
-                for (ULONG j = 0; j < rb.count; j++) tt::com_release_safe(items[at + j].box->p);
-                if (got) { ULONG zero = 0; memcpy(got, &zero, sizeof zero); }
-                return (HRESULT)0x8000FFFF /* E_UNEXPECTED */;
+            while (r->rel_idx < r->count) {
+                ULONG j = r->rel_idx++;
+                tt::com_release_safe(r->self->items[r->base + j].box->p);
             }
-            CONNECTDATA_ cd{ e.box->p, e.cookie };
-            memcpy((void *)(out + k), &cd, sizeof(cd));
+            r->self->Release();
+        }, false);
+        auto fail_rollback = [&](HRESULT hr) -> HRESULT {
+            while (rb.rel_idx < rb.count) {
+                ULONG j = rb.rel_idx++;
+                tt::com_release_safe(items[rb.base + j].box->p);
+            }
+            undo.end();
+            if (got) { ULONG zero = 0; (void)tt_poke_copy(got, &zero, sizeof zero); }
+            this->Release();
+            return hr;
+        };
+        for (ULONG k = 0; k < todo; k++) {
+            const Entry &e = items[rb.base + k];
+            if (!tt::com_addref_safe(e.box->p)) return fail_rollback((HRESULT)0x8000FFFF /* E_UNEXPECTED */);
             rb.count++;
+            CONNECTDATA_ cd{ e.box->p, e.cookie };
+            if (!tt_poke_copy(out + k, &cd, sizeof(cd))) return fail_rollback(E_POINTER);
         }
+        if (got && !tt_poke_copy(got, &rb.count, sizeof rb.count)) return fail_rollback(E_POINTER);
         undo.end();
-        at += rb.count;
-        if (got) memcpy(got, &rb.count, sizeof rb.count);
-        return rb.count == n ? S_OK : S_FALSE;
+        const ULONG next_at = rb.base + rb.count;
+        at = next_at <= (ULONG)items.size() ? next_at : (ULONG)items.size();
+        const HRESULT hr = rb.count == n ? S_OK : S_FALSE;
+        this->Release();
+        return hr;
     }
-    HRESULT WINAPI Skip(ULONG n) override { ULONG left = (ULONG)items.size() - at; at += n < left ? n : left; return n <= left ? S_OK : S_FALSE; }
+    HRESULT WINAPI Skip(ULONG n) override
+    {
+        const ULONG cur = at < (ULONG)items.size() ? at : (ULONG)items.size();
+        const ULONG left = (ULONG)items.size() - cur;
+        at = cur + (n < left ? n : left);
+        return n <= left ? S_OK : S_FALSE;
+    }
     HRESULT WINAPI Reset() override { at = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumBase<CONNECTDATA_> **out) override
     {

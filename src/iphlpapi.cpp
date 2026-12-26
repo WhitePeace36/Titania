@@ -3550,9 +3550,10 @@ static DWORD estats_get(const BYTE *row, bool v6, int type, BYTE *rw, ULONG rwv,
         (rod && rods && !tt_mem_writable(rod, rods)))
         return ERR_INVALID_PARAMETER;
     if (!tcp_conn_exists(row, v6)) return ERR_NOT_FOUND;
-    if (rw && rws) tt_poke_zero(rw, rws);
-    if (ros && ross) tt_poke_zero(ros, ross);
-    if (rod && rods) tt_poke_zero(rod, rods);
+    if ((rw && rws && !tt_poke_zero(rw, rws)) ||
+        (ros && ross && !tt_poke_zero(ros, ross)) ||
+        (rod && rods && !tt_poke_zero(rod, rods)))
+        return ERR_INVALID_PARAMETER;
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_GetPerTcpConnectionEStats(const BYTE *row, int type, BYTE *rw, ULONG rwv, ULONG rws, BYTE *ros, ULONG rosv, ULONG ross, BYTE *rod, ULONG rodv, ULONG rods)

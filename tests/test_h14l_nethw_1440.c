@@ -414,6 +414,8 @@ static const GUID TT_IID_NLM_EVENTS = { 0xdcb00001, 0x570f, 0x4a9b, { 0x8d, 0x69
 typedef struct {
     IUnknownVtbl *lpVtbl;
     LONG refs;
+    IEnumConnections *reenter_ec;
+    int reenter_mode; /* 0 = none, 1 = Skip(2), 2 = Release() */
 } DummySink;
 
 static HRESULT WINAPI sink_qi(IUnknown *self, REFIID riid, void **out)
@@ -426,7 +428,20 @@ static HRESULT WINAPI sink_qi(IUnknown *self, REFIID riid, void **out)
     *out = NULL;
     return E_NOINTERFACE;
 }
-static ULONG WINAPI sink_addref(IUnknown *self) { return (ULONG)InterlockedIncrement(&((DummySink *)self)->refs); }
+static ULONG WINAPI sink_addref(IUnknown *self)
+{
+    DummySink *ds = (DummySink *)self;
+    ULONG r = (ULONG)InterlockedIncrement(&ds->refs);
+    if (ds->reenter_ec && ds->reenter_mode) {
+        IEnumConnections *ec = ds->reenter_ec;
+        int mode = ds->reenter_mode;
+        ds->reenter_ec = NULL;
+        ds->reenter_mode = 0;
+        if (mode == 1) IEnumConnections_Skip(ec, 2);
+        else if (mode == 2) IEnumConnections_Release(ec);
+    }
+    return r;
+}
 static ULONG WINAPI sink_release(IUnknown *self) { return (ULONG)InterlockedDecrement(&((DummySink *)self)->refs); }
 
 static void test_netprofm(void *nx_page)
@@ -443,7 +458,7 @@ static void test_netprofm(void *nx_page)
     CHECK(SUCCEEDED(hr) && cp != NULL, "FindConnectionPoint hr=0x%08lx", (unsigned long)hr);
     if (cp) {
         IUnknownVtbl vt = { sink_qi, sink_addref, sink_release };
-        DummySink sink = { &vt, 1 };
+        DummySink sink = { &vt, 1, NULL, 0 };
         DWORD cookie = 0;
         hr = IConnectionPoint_Advise(cp, (IUnknown *)&sink, &cookie);
         CHECK(SUCCEEDED(hr) && cookie != 0, "Advise hr=0x%08lx", (unsigned long)hr);
@@ -461,6 +476,49 @@ static void test_netprofm(void *nx_page)
                 if (got == 1 && cd[0].pUnk) IUnknown_Release(cd[0].pUnk);
                 if (ec2) IEnumConnections_Release(ec2);
                 IEnumConnections_Release(ec);
+            }
+
+            /* Re-entrant Skip(2) with 2 sinks during Next(2) must not OOB or underflow cursor */
+            DummySink sink2 = { &vt, 1, NULL, 0 };
+            DWORD cookie2 = 0;
+            HRESULT hr2 = IConnectionPoint_Advise(cp, (IUnknown *)&sink2, &cookie2);
+            CHECK(SUCCEEDED(hr2) && cookie2 != 0, "Advise sink2 hr=0x%08lx", (unsigned long)hr2);
+            if (SUCCEEDED(hr2)) {
+                ec = NULL;
+                hr = IConnectionPoint_EnumConnections(cp, &ec);
+                CHECK(SUCCEEDED(hr) && ec != NULL, "EnumConnections reenter-skip");
+                if (ec) {
+                    CONNECTDATA cd[2];
+                    ULONG got = 0;
+                    sink.reenter_ec = ec;
+                    sink.reenter_mode = 1;
+                    HRESULT nhr = IEnumConnections_Next(ec, 2, cd, &got);
+                    CHECK(nhr == S_OK && got == 2, "EnumConnections Next reenter-skip hr=0x%08lx got=%lu",
+                          (unsigned long)nhr, (unsigned long)got);
+                    for (ULONG j = 0; j < got; j++) if (cd[j].pUnk) IUnknown_Release(cd[j].pUnk);
+                    ULONG got_after = 99;
+                    HRESULT nhr2 = IEnumConnections_Next(ec, 1, cd, &got_after);
+                    CHECK(nhr2 == S_FALSE && got_after == 0, "EnumConnections Next after reenter-skip hr=0x%08lx got=%lu",
+                          (unsigned long)nhr2, (unsigned long)got_after);
+                    IEnumConnections_Release(ec);
+                }
+
+                /* Re-entrant Release() dropping last ref during Next() must not UAF */
+                ec = NULL;
+                hr = IConnectionPoint_EnumConnections(cp, &ec);
+                CHECK(SUCCEEDED(hr) && ec != NULL, "EnumConnections reenter-release");
+                if (ec) {
+                    CONNECTDATA cd[1];
+                    ULONG got = 0;
+                    sink.reenter_ec = ec;
+                    sink.reenter_mode = 2;
+                    HRESULT nhr = IEnumConnections_Next(ec, 1, cd, &got);
+                    CHECK(nhr == S_OK && got == 1, "EnumConnections Next reenter-release hr=0x%08lx got=%lu",
+                          (unsigned long)nhr, (unsigned long)got);
+                    if (got == 1 && cd[0].pUnk) IUnknown_Release(cd[0].pUnk);
+                    /* ec was already released inside sink_addref */
+                }
+                CHECK(IConnectionPoint_Unadvise(cp, cookie2) == S_OK, "Unadvise sink2");
             }
 
             /* Now point sink's AddRef to NX page: EnumConnections + Next must NOT crash on NX AddRef */
@@ -495,6 +553,7 @@ typedef DWORD (WINAPI *fn_WlanDeleteProfile)(HANDLE, const GUID *, const WCHAR *
 typedef DWORD (WINAPI *fn_WlanSetSecuritySettings)(HANDLE, DWORD, const WCHAR *);
 typedef DWORD (WINAPI *fn_WlanReasonCodeToString)(DWORD, DWORD, WCHAR *, void *);
 typedef DWORD (WINAPI *fn_WlanExtractPsdIEDataList)(HANDLE, DWORD, const BYTE *, const WCHAR *, void *, void **);
+typedef DWORD (WINAPI *fn_WlanSetPsdIEDataList)(HANDLE, const WCHAR *, const void *, void *);
 
 static void test_wlanapi(void *nx_page, void *bad_page)
 {
@@ -512,6 +571,7 @@ static void test_wlanapi(void *nx_page, void *bad_page)
     fn_WlanSetSecuritySettings pSetSec = (fn_WlanSetSecuritySettings)(void *)GetProcAddress(h, "WlanSetSecuritySettings");
     fn_WlanReasonCodeToString pReason = (fn_WlanReasonCodeToString)(void *)GetProcAddress(h, "WlanReasonCodeToString");
     fn_WlanExtractPsdIEDataList pPsd = (fn_WlanExtractPsdIEDataList)(void *)GetProcAddress(h, "WlanExtractPsdIEDataList");
+    fn_WlanSetPsdIEDataList pSetPsd = (fn_WlanSetPsdIEDataList)(void *)GetProcAddress(h, "WlanSetPsdIEDataList");
 
     DWORD neg = 0;
     HANDLE cli = NULL;
@@ -562,6 +622,11 @@ static void test_wlanapi(void *nx_page, void *bad_page)
         CHECK(r == ERROR_INVALID_PARAMETER, "WlanExtractPsdIEDataList bad data -> %lu", (unsigned long)r);
         r = pPsd(cli, sizeof(ie), ie, (const WCHAR *)bad_page, NULL, &out);
         CHECK(r == ERROR_INVALID_PARAMETER, "WlanExtractPsdIEDataList bad fmt -> %lu", (unsigned long)r);
+    }
+
+    if (pSetPsd) {
+        DWORD r = pSetPsd(cli, (const WCHAR *)bad_page, NULL, NULL);
+        CHECK(r == ERROR_INVALID_PARAMETER, "WlanSetPsdIEDataList bad fmt -> %lu", (unsigned long)r);
     }
 
     pClose(cli, NULL);
