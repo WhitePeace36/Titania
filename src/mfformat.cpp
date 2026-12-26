@@ -609,13 +609,25 @@ enum : DWORD { INTERLACE_PROGRESSIVE = 2, INTERLACE_MIXED = 7, TRANSFUNC_10 = 1,
 
 UINT get_u32(IMFMediaType_ *t, const GUID &k) { UINT v = 0; HRESULT hr; { tt::AppCall app; hr = t->GetUINT32(k, &v); } return hr >= 0 ? v : 0; }
 void get_ratio(IMFMediaType_ *t, const GUID &k, MFRatio_ *r) { ULONGLONG v = 0; HRESULT hr; { tt::AppCall app; hr = t->GetUINT64(k, &v); } if (hr >= 0) { r->num = (DWORD)(v >> 32); r->den = (DWORD)v; } }
+HRESULT set_blob_guest(IMFMediaType_ *t, const GUID &k, const void *p, UINT n)
+{
+    BYTE *gbuf = (BYTE *)tt_heap_alloc(n ? n : 1, false);
+    if (!gbuf) return E_OUTOFMEMORY;
+    if (n) memcpy(gbuf, p, n);
+    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, true);
+    HRESULT hr;
+    { tt::AppCall app; hr = t->SetBlob(k, gbuf, n); }
+    gbuf_undo.end();
+    tt_heap_free(gbuf);
+    return hr;
+}
 /* sets items until the first failure, then keeps that HRESULT */
 struct Setter {
     IMFMediaType_ *t; HRESULT hr = S_OK;
     void u32(const GUID &k, UINT v) { if (hr >= 0) { tt::AppCall app; hr = t->SetUINT32(k, v); } }
     void u64(const GUID &k, DWORD hi, DWORD lo) { if (hr >= 0) { tt::AppCall app; hr = t->SetUINT64(k, (ULONGLONG)hi << 32 | lo); } }
     void guid(const GUID &k, const GUID &v) { if (hr >= 0) { tt::AppCall app; hr = t->SetGUID(k, v); } }
-    void blob(const GUID &k, const void *p, UINT n) { if (hr >= 0) { tt::AppCall app; hr = t->SetBlob(k, (const BYTE *)p, n); } }
+    void blob(const GUID &k, const void *p, UINT n) { if (hr >= 0) hr = set_blob_guest(t, k, p, n); }
 };
 }   /* namespace */
 
@@ -1033,7 +1045,7 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromVideoInfoHeader2(IMFMediaType_ *t, c
     if (sv->aspect_x && sv->aspect_y && sv->bmi.biWidth && height)
         par_of(sv->aspect_x, sv->aspect_y, (DWORD)sv->bmi.biWidth, height, &px, &py);
     HRESULT hr = init_from_vih2(t, sv, sub ? &sub_snap : nullptr, px, py);
-    if (hr >= 0 && size > sizeof *v) { tt::AppCall app; hr = t->SetBlob(MF_MT_USER_DATA, (const BYTE *)(sv + 1), size - (UINT)sizeof *v); }
+    if (hr >= 0 && size > sizeof *v) hr = set_blob_guest(t, MF_MT_USER_DATA, (const BYTE *)(sv + 1), size - (UINT)sizeof *v);
     return hr;
 }
 
@@ -1060,7 +1072,7 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromVideoInfoHeader(IMFMediaType_ *t, co
     VIDEOINFOHEADER2_ v2;
     vih_to_vih2(sv, &v2);
     HRESULT hr = init_from_vih2(t, &v2, sub ? &sub_snap : nullptr, 1, 1);
-    if (hr >= 0 && size > sizeof *v) { tt::AppCall app; hr = t->SetBlob(MF_MT_USER_DATA, (const BYTE *)(sv + 1), size - (UINT)sizeof *v); }
+    if (hr >= 0 && size > sizeof *v) hr = set_blob_guest(t, MF_MT_USER_DATA, (const BYTE *)(sv + 1), size - (UINT)sizeof *v);
     return hr;
 }
 

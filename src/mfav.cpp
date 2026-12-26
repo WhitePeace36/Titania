@@ -345,7 +345,8 @@ struct AvIo {
     bool seekable;
     QWORD blk_off = ~0ull;
     ULONG blk_len = 0;
-    std::vector<uint8_t> blk;
+    uint8_t *blk = nullptr;   /* guest-heap staging buffer (< tt_probe_user_max()) for guest IMFByteStream::Read */
+    ~AvIo() { tt_heap_free(blk); }
 };
 }
 static QWORD io_length(IMFByteStream_ *b)
@@ -377,7 +378,10 @@ static int io_read(void *opaque, uint8_t *buf, int n)
         QWORD b_off = io->pos & ~(kAvIoBlock - 1ull);
         QWORD in_blk = io->pos - b_off;
         if (io->blk_off != b_off || in_blk >= io->blk_len) {
-            if (io->blk.size() < kAvIoBlock) io->blk.resize((size_t)kAvIoBlock);
+            if (!io->blk) {
+                io->blk = (uint8_t *)tt_heap_alloc((size_t)kAvIoBlock, false);
+                if (!io->blk) return AVERROR(ENOMEM);
+            }
             if (io->stream_pos != b_off) {
                 if (!tt_probe_com_slots(io->bs, { 7 })) { io->stream_pos = ~0ull; return AVERROR(EIO); }
                 HRESULT shr;
@@ -393,7 +397,7 @@ static int io_read(void *opaque, uint8_t *buf, int n)
                 if (!tt_probe_com_slots(io->bs, { 9 })) { io->stream_pos = ~0ull; io->blk_off = ~0ull; io->blk_len = 0; return AVERROR(EIO); }
                 ULONG got = 0;
                 HRESULT hr;
-                { tt::AppCall app; hr = io->bs->Read(io->blk.data() + total, req - total, &got); }
+                { tt::AppCall app; hr = io->bs->Read(io->blk + total, req - total, &got); }
                 if (hr < 0) { io->stream_pos = ~0ull; io->blk_off = ~0ull; io->blk_len = 0; return AVERROR(EIO); }
                 if (got > req - total) got = req - total;
                 total += got;
@@ -407,7 +411,7 @@ static int io_read(void *opaque, uint8_t *buf, int n)
         }
         ULONG avail = io->blk_len - (ULONG)in_blk;
         ULONG take = want < avail ? want : avail;
-        memcpy(buf, io->blk.data() + in_blk, take);
+        memcpy(buf, io->blk + in_blk, take);
         io->pos += take;
         return (int)take;
     }
@@ -420,11 +424,17 @@ static int io_read(void *opaque, uint8_t *buf, int n)
         io->stream_pos = io->pos;
     }
     if (!tt_probe_com_slots(io->bs, { 9 })) { io->stream_pos = ~0ull; return AVERROR(EIO); }
+    if (!io->blk) {
+        io->blk = (uint8_t *)tt_heap_alloc((size_t)kAvIoBlock, false);
+        if (!io->blk) return AVERROR(ENOMEM);
+    }
+    if (want > (ULONG)kAvIoBlock) want = (ULONG)kAvIoBlock;
     ULONG got = 0;
     HRESULT hr;
-    { tt::AppCall app; hr = io->bs->Read(buf, want, &got); }
+    { tt::AppCall app; hr = io->bs->Read(io->blk, want, &got); }
     if (hr < 0) { io->stream_pos = ~0ull; return AVERROR(EIO); }
     if (got > want) got = want;
+    if (got) memcpy(buf, io->blk, got);
     io->pos += got; io->stream_pos = io->pos;
     if (!got) {
         if (io->len != ~0ull) io->len = io->pos;   /* shorter than it claimed: no Read here again unless it reports anew */

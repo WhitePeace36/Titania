@@ -138,14 +138,18 @@ public:
         if (ua == ub) {
             bool same = !ua;
             if (ua && la == lb) {
-                BYTE *x = (BYTE *)malloc(la ? la : 1), *y = (BYTE *)malloc(lb ? lb : 1);
-                if (!x || !y) { free(x); free(y); return E_OUTOFMEMORY; }
-                tt::CallRefs refs;
-                refs.hold(x, free);
-                refs.hold(y, free);
+                BYTE *x = (BYTE *)tt_heap_alloc(la ? la : 1, false);
+                BYTE *y = x ? (BYTE *)tt_heap_alloc(lb ? lb : 1, false) : nullptr;
+                if (!x || !y) { tt_heap_free(x); tt_heap_free(y); return E_OUTOFMEMORY; }
+                tt::UnwindUndo x_undo(x, tt_heap_free, true);
+                tt::UnwindUndo y_undo(y, tt_heap_free, true);
                 GetBlob(MF_MT_USER_DATA, x, la, nullptr);
                 { tt::AppCall app; other->GetBlob(MF_MT_USER_DATA, y, lb, nullptr); }
                 same = !memcmp(x, y, la);
+                y_undo.end();
+                x_undo.end();
+                tt_heap_free(y);
+                tt_heap_free(x);
             }
             if (same) *flags |= 8;   /* FORMAT_USER_DATA */
         }
@@ -1590,29 +1594,45 @@ constexpr uint32_t MF_ATTR_SER_MAX_BYTES = 64u * 1024u * 1024u;
 
 HRESULT stm_write_all(IStream_ *s, const void *buf, ULONG cb)
 {
+    if (!cb) return S_OK;
     const BYTE *p = (const BYTE *)buf;
+    ULONG cap = cb < 65536u ? cb : 65536u;
+    BYTE *gbuf = (BYTE *)tt_heap_alloc(cap, false);
+    if (!gbuf) return E_OUTOFMEMORY;
+    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, true);
+    HRESULT hr = S_OK;
     while (cb > 0) {
-        ULONG wr = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = s->Write(p, cb, &wr); }
-        if (hr < 0) return hr;
-        if (!wr || wr > cb) return E_FAIL;
+        ULONG chunk = cb < cap ? cb : cap, wr = 0;
+        memcpy(gbuf, p, chunk);
+        { tt::AppCall app; hr = s->Write(gbuf, chunk, &wr); }
+        if (hr < 0) break;
+        if (!wr || wr > chunk) { hr = E_FAIL; break; }
         p += wr; cb -= wr;
     }
-    return S_OK;
+    gbuf_undo.end();
+    tt_heap_free(gbuf);
+    return hr;
 }
 HRESULT stm_read_all(IStream_ *s, void *buf, ULONG cb)
 {
+    if (!cb) return S_OK;
     BYTE *p = (BYTE *)buf;
+    ULONG cap = cb < 65536u ? cb : 65536u;
+    BYTE *gbuf = (BYTE *)tt_heap_alloc(cap, false);
+    if (!gbuf) return E_OUTOFMEMORY;
+    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, true);
+    HRESULT hr = S_OK;
     while (cb > 0) {
-        ULONG rd = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = s->Read(p, cb, &rd); }
-        if (hr < 0) return hr;
-        if (!rd || rd > cb) return E_FAIL;
+        ULONG chunk = cb < cap ? cb : cap, rd = 0;
+        { tt::AppCall app; hr = s->Read(gbuf, chunk, &rd); }
+        if (hr < 0) break;
+        if (!rd || rd > chunk) { hr = E_FAIL; break; }
+        memcpy(p, gbuf, rd);
         p += rd; cb -= rd;
     }
-    return S_OK;
+    gbuf_undo.end();
+    tt_heap_free(gbuf);
+    return hr;
 }
 
 typedef HRESULT (WINAPI *co_marshal_t)(IStream_ *, const GUID &, tt::IUnknown *, DWORD, void *, DWORD);
@@ -1886,7 +1906,7 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
             : key(o.key), vt(o.vt), u32(o.u32), u64(o.u64), dbl(o.dbl), guid(o.guid),
               wstr(o.wstr), blob(o.blob), blob_len(o.blob_len), unk(std::move(o.unk))
         { o.wstr = nullptr; o.blob = nullptr; o.blob_len = 0; }
-        ~DeserItem() { free(wstr); free(blob); }
+        ~DeserItem() { tt_heap_free(wstr); tt_heap_free(blob); }
     };
     tt::CallRefs refs;
     auto *items = new (std::nothrow) std::vector<DeserItem>();
@@ -1916,9 +1936,13 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
             hr = stm_read_all(stm, &cb, 4);
             if (hr < 0) break;
             if (cb < 2 || (cb & 1) || cb > MF_ATTR_SER_MAX_BYTES) { hr = E_FAIL; break; }
-            it.wstr = (WCHAR *)malloc(cb);
+            it.wstr = (WCHAR *)tt_heap_alloc(cb, false);
             if (!it.wstr) { hr = E_OUTOFMEMORY; break; }
-            hr = stm_read_all(stm, it.wstr, cb);
+            {
+                tt::UnwindUndo w_undo(it.wstr, tt_heap_free, true);
+                hr = stm_read_all(stm, it.wstr, cb);
+                w_undo.end();
+            }
             if (hr >= 0) it.wstr[cb / 2 - 1] = 0;
             break;
         }
@@ -1928,10 +1952,12 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
             if (hr < 0) break;
             if (cb > MF_ATTR_SER_MAX_BYTES) { hr = E_FAIL; break; }
             if (cb) {
-                it.blob = (BYTE *)malloc(cb);
+                it.blob = (BYTE *)tt_heap_alloc(cb, false);
                 if (!it.blob) { hr = E_OUTOFMEMORY; break; }
                 it.blob_len = cb;
+                tt::UnwindUndo b_undo(it.blob, tt_heap_free, true);
                 hr = stm_read_all(stm, it.blob, cb);
+                b_undo.end();
             }
             break;
         }
@@ -1941,9 +1967,9 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
             hr = stm_read_all(stm, &cb, 4);
             if (hr < 0) break;
             if (cb == 0 || cb > MF_ATTR_SER_MAX_BYTES) { hr = E_FAIL; break; }
-            BYTE *mb = (BYTE *)malloc(cb);
+            BYTE *mb = (BYTE *)tt_heap_alloc(cb, false);
             if (!mb) { hr = E_OUTOFMEMORY; break; }
-            refs.hold(mb, free);
+            refs.hold(mb, tt_heap_free);
             hr = stm_read_all(stm, mb, cb);
             if (hr >= 0) {
                 static const co_unmarshal_t co_unmarshal = (co_unmarshal_t)tt_builtin_lookup("ole32", "CoUnmarshalInterface");
@@ -1975,8 +2001,11 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
     }
     if (hr < 0) return hr;
 
+    tt::GuestScratch<BYTE> empty_b;
+    if (!empty_b) return E_OUTOFMEMORY;
+    tt::UnwindUndo eb_undo(empty_b.heap ? empty_b.get() : nullptr, tt_heap_free, true);
     { tt::AppCall app; hr = attr->LockStore(); }
-    if (hr < 0) return hr;
+    if (hr < 0) { eb_undo.end(); return hr; }
     refs.hold(attr, [](void *p) { tt::AppCall app; static_cast<IMFAttributes_ *>(p)->UnlockStore(); });
     {
         tt::AppCall app;
@@ -1988,13 +2017,14 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
             case VT_R8: hr = attr->SetDouble(it.key, it.dbl); break;
             case VT_CLSID: hr = attr->SetGUID(it.key, it.guid); break;
             case VT_LPWSTR: hr = attr->SetString(it.key, it.wstr); break;
-            case VT_VECTOR | VT_UI1: hr = attr->SetBlob(it.key, it.blob_len ? it.blob : (const BYTE *)"", it.blob_len); break;
+            case VT_VECTOR | VT_UI1: hr = attr->SetBlob(it.key, it.blob_len ? it.blob : empty_b.get(), it.blob_len); break;
             case VT_UNKNOWN: hr = attr->SetUnknown(it.key, it.unk.get()); break;
             }
             if (hr < 0) break;
         }
     }
     refs.undo(attr);
+    eb_undo.end();
     return hr;
 }
 

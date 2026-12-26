@@ -15812,3 +15812,11 @@ src/threadpool.cpp                   ^test_h16_sib_p127_1440\b
 src/ole32_ext.cpp                    ^test_h16_sib_p127_1440\b
 src/com_runtime.cpp                  ^test_h16_sib_p127_1440\b
 src/propsys.cpp                      ^test_h16_sib_p127_1440\b
+# test_h16_rodmf_1440: Hunt-16 SIB-H16CB2-19 (MF/ASF/MMIO) + H16N-1 (mf_ext_asf)
+tests/test_h16_rodmf_1440.c          ^test_h16_rodmf_1440\b
+src/mf_ext_asf.cpp                   ^test_h16_rodmf_1440\b
+src/mf_ext.cpp                       ^test_h16_rodmf_1440\b
+src/mfav.cpp                         ^test_h16_rodmf_1440\b
+src/mfformat.cpp                     ^test_h16_rodmf_1440\b
+src/mfplat.cpp                       ^test_h16_rodmf_1440\b
+src/mmio.cpp                         ^test_h16_rodmf_1440\b

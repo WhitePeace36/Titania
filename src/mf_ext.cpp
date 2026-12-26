@@ -3418,12 +3418,14 @@ class TwoDOnOneDBuffer final : public tt::Com<TwoDOnOneDBuffer, IMFMediaBuffer_>
             HRESULT hr = o->lock_base(&base, false);
             if (hr >= 0) {
                 refs.hold(o, [](void *q) { static_cast<TwoDOnOneDBuffer *>(q)->Unlock(); });
-                BYTE *snap = new (std::nothrow) BYTE[o->total_bytes_];
+                BYTE *snap = (BYTE *)tt_heap_alloc(o->total_bytes_ ? o->total_bytes_ : 1, false);
                 if (!snap) return E_OUTOFMEMORY;
-                refs.hold(snap, [](void *q) { delete[] static_cast<BYTE *>(q); });
-                memcpy(snap, base, o->total_bytes_);
+                tt::UnwindUndo snap_undo(snap, tt_heap_free, true);
+                if (o->total_bytes_) memcpy(snap, base, o->total_bytes_);
                 refs.undo(o);   /* Unlock() before calling dst */
                 { tt::AppCall app; hr = dst->ContiguousCopyFrom(snap, o->total_bytes_); }
+                snap_undo.end();
+                tt_heap_free(snap);
             }
             return hr;
         }

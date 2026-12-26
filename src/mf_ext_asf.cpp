@@ -516,7 +516,19 @@ HRESULT copy_stream_config(IMFASFStreamConfig_ *src, StreamConfig **out)
         DWORD cb = 0;
         { tt::AppCall app; hr = src->GetPayloadExtension(i, &e.id, &e.data_size, nullptr, &cb); }
         if (hr >= 0 && cb > 0xFFFF) hr = E_INVALIDARG;
-        if (hr >= 0 && cb) { e.info.resize(cb); tt::AppCall app; hr = src->GetPayloadExtension(i, &e.id, &e.data_size, e.info.data(), &cb); }
+        if (hr >= 0 && cb) {
+            DWORD alloc_cb = cb;
+            BYTE *gbuf = (BYTE *)tt_heap_alloc(alloc_cb, false);
+            if (!gbuf) { hr = E_OUTOFMEMORY; break; }
+            tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, true);
+            { tt::AppCall app; hr = src->GetPayloadExtension(i, &e.id, &e.data_size, gbuf, &cb); }
+            if (hr >= 0) {
+                DWORD copy_cb = cb <= alloc_cb ? cb : alloc_cb;
+                e.info.assign(gbuf, gbuf + copy_cb);
+            }
+            gbuf_undo.end();
+            tt_heap_free(gbuf);
+        }
         if (hr >= 0) c->add_ext(std::move(e));
     }
     if (hr < 0) { c_undo.end(); c->Release(); return hr; }
@@ -1592,11 +1604,14 @@ public:
     HRESULT WINAPI SetProfile(IMFASFProfile_ *p) override
     {
         if (!p) return E_INVALIDARG;
+        AddRef();
+        tt::UnwindUndo self_undo(static_cast<tt::IUnknown *>(this), unwind_release_own);
         Profile *copy = nullptr;
         HRESULT hr = copy_profile(p, &copy);
-        if (hr < 0) return hr;
-        set_profile_owned(copy);
-        return S_OK;
+        if (hr >= 0) set_profile_owned(copy);
+        self_undo.end();
+        Release();
+        return hr;
     }
     HRESULT WINAPI GeneratePresentationDescriptor(IMFPresentationDescriptor_ **out) override;
     HRESULT WINAPI GetEncodingConfigurationPropertyStore(WORD stream, IPropertyStore_mfx **out) override
@@ -1644,7 +1659,8 @@ public:
  * properties as MF_PD_ASF_* attributes when `fp` is given */
 HRESULT make_pd(Profile *prof, const FileProps *fp, QWORD header_size, IMFPresentationDescriptor_ **out)
 {
-    *out = nullptr;
+    IMFPresentationDescriptor_ *null_pd = nullptr;
+    if (!tt_poke_copy(out, &null_pd, sizeof(null_pd))) return E_POINTER;
     std::vector<StreamConfig *> streams = prof->streams();
     std::vector<IMFStreamDescriptor_ *> sds;
     HRESULT hr = S_OK;
@@ -1691,7 +1707,7 @@ HRESULT make_pd(Profile *prof, const FileProps *fp, QWORD header_size, IMFPresen
         pd->SetString(MF_PD_MIME_TYPE, (const WCHAR *)u"video/x-ms-asf");
     }
     if (hr < 0) { if (pd) pd->Release(); return hr; }
-    *out = pd;
+    if (!tt_poke_copy(out, &pd, sizeof(pd))) { pd->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -1877,11 +1893,18 @@ HRESULT extract_sample(IMFSample_ *s, WORD stream, LONGLONG adjust, const std::v
         HRESULT bshr;
         { tt::AppCall app; bshr = s->GetBlobSize(e.id, &size); }
         if (bshr >= 0 && size && size <= 0xFFFF) {
-            blob.resize(size);
+            UINT alloc_sz = size;
+            BYTE *gbuf = (BYTE *)tt_heap_alloc(alloc_sz, false);
+            if (!gbuf) return E_OUTOFMEMORY;
+            tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, true);
             HRESULT bhr;
-            { tt::AppCall app; bhr = s->GetBlob(e.id, blob.data(), size, &size); }
-            if (bhr < 0) blob.clear();
-            else blob.resize(size);
+            { tt::AppCall app; bhr = s->GetBlob(e.id, gbuf, alloc_sz, &size); }
+            if (bhr >= 0) {
+                UINT copy_sz = size <= alloc_sz ? size : alloc_sz;
+                blob.assign(gbuf, gbuf + copy_sz);
+            }
+            gbuf_undo.end();
+            tt_heap_free(gbuf);
         }
         if (e.data_size == 0xFFFF) { o.u16((uint16_t)blob.size()); o.bytes(blob.data(), blob.size()); }
         else { blob.resize(e.data_size); o.bytes(blob.data(), blob.size()); }
@@ -2458,38 +2481,47 @@ public:
             if (!init_) return MF_E_NOT_INITIALIZED;
         }
         if (!tt_probe_com_iface(bs, 10, true)) return E_INVALIDARG;
+        AddRef();
+        tt::UnwindUndo self_undo(static_cast<tt::IUnknown *>(this), unwind_release_own);
         QWORD len = 0, pos = 0;
         HRESULT hr;
         { tt::AppCall app; hr = bs->GetLength(&len); }
         if (hr >= 0) { tt::AppCall app; hr = bs->GetCurrentPosition(&pos); }
-        if (hr < 0) return hr;
-        if (pos > len || len - pos > (64u << 20)) return MF_E_ASF_INVALIDDATA_;
+        if (hr < 0) { self_undo.end(); Release(); return hr; }
+        if (pos > len || len - pos > (64u << 20)) { self_undo.end(); Release(); return MF_E_ASF_INVALIDDATA_; }
         size_t total = (size_t)(len - pos);
         tt::TryBuf data;
-        uint8_t chunk[4096];
+        constexpr size_t kChunk = 4096;
+        uint8_t *chunk = (uint8_t *)tt_heap_alloc(kChunk, false);
+        if (!chunk) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
+        tt::UnwindUndo chunk_undo(chunk, tt_heap_free, true);
         size_t got = 0;
         while (hr >= 0 && got < total) {   /* the index objects, read unlocked */
             ULONG n_read = 0;
             size_t rem = total - got;
-            ULONG want = (ULONG)(rem < sizeof(chunk) ? rem : sizeof(chunk));
+            ULONG want = (ULONG)(rem < kChunk ? rem : kChunk);
             { tt::AppCall app; hr = bs->Read(chunk, want, &n_read); }
             if (hr >= 0 && (!n_read || n_read > want)) break;
             if (hr >= 0 && !data.append(chunk, n_read)) { hr = E_OUTOFMEMORY; break; }
             got += n_read;
         }
-        if (hr < 0) return hr;
+        chunk_undo.end();
+        tt_heap_free(chunk);
+        if (hr < 0) { self_undo.end(); Release(); return hr; }
         std::vector<Index> found;
         tt::ByteReader r((const uint8_t *)data.data(), data.size());
         while (r.remaining() >= 24) {
             GUID g; uint64_t size;
             read_guid(r, &g); r.read_u64(&size);
-            if (size < 24 || size - 24 > r.remaining()) return MF_E_ASF_INVALIDDATA_;
+            if (size < 24 || size - 24 > r.remaining()) { self_undo.end(); Release(); return MF_E_ASF_INVALIDDATA_; }
             tt::ByteReader body = r.sub((size_t)size - 24);
             if (!guid_eq(g, ASF_Simple_Index_Object)) continue;
             GUID fid; uint64_t interval; uint32_t maxcount, count;
             if (!read_guid(body, &fid) || !body.read_u64(&interval) || !body.read_u32(&maxcount) || !body.read_u32(&count) ||
-                count > body.remaining() / 6 || !interval)
+                count > body.remaining() / 6 || !interval) {
+                self_undo.end(); Release();
                 return MF_E_ASF_INVALIDDATA_;
+            }
             Index ix;
             ix.interval = interval;
             for (uint32_t i = 0; i < count; i++) {
@@ -2499,12 +2531,16 @@ public:
             }
             found.push_back(std::move(ix));
         }
-        tt::ScopedLock l(lock_);
-        for (size_t i = 0; i < found.size() && i < video_.size(); i++) {   /* simple indexes follow the video streams */
-            found[i].stream = video_[i];
-            Index *have = find(video_[i]);
-            if (have) *have = std::move(found[i]); else idx_.push_back(std::move(found[i]));
+        {
+            tt::ScopedLock l(lock_);
+            for (size_t i = 0; i < found.size() && i < video_.size(); i++) {   /* simple indexes follow the video streams */
+                found[i].stream = video_[i];
+                Index *have = find(video_[i]);
+                if (have) *have = std::move(found[i]); else idx_.push_back(std::move(found[i]));
+            }
         }
+        self_undo.end();
+        Release();
         return S_OK;
     }
     HRESULT WINAPI GetIndexByteStreamCount(DWORD *n) override { if (!n) return E_POINTER; *n = 1; return S_OK; }
@@ -2866,7 +2902,8 @@ class IndexerByteStream final : public tt::Com<IndexerByteStream, IMFByteStream_
     IMFByteStream_ *inner_;
     QWORD base_, pos_ = 0;
 public:
-    IndexerByteStream(IMFByteStream_ *inner, QWORD base) : inner_(inner), base_(base) { tt::AppCall app; inner_->AddRef(); }
+    /* Takes an already-AddRef'd inner stream (no guest AppCall inside ctor). */
+    IndexerByteStream(IMFByteStream_ *inner, QWORD base) : inner_(inner), base_(base) {}
     ~IndexerByteStream() { tt::com_release_safe(inner_); pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFByteStream }); }
     HRESULT WINAPI GetCapabilities(DWORD *caps) override
@@ -2877,18 +2914,24 @@ public:
     }
     HRESULT WINAPI GetLength(QWORD *len) override
     {
-        if (!len) return E_POINTER;
+        if (!len || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
+        AddRef();
+        tt::UnwindUndo self_undo(static_cast<tt::IUnknown *>(this), unwind_release_own);
         QWORD l = 0;
         HRESULT hr;
         { tt::AppCall app; hr = inner_->GetLength(&l); }
-        if (hr < 0) return hr;
-        *len = l > base_ ? l - base_ : 0;
-        return S_OK;
+        if (hr >= 0) {
+            QWORD out_l = l > base_ ? l - base_ : 0;
+            if (!tt_poke_copy(len, &out_l, sizeof(out_l))) hr = E_POINTER;
+        }
+        self_undo.end();
+        Release();
+        return hr;
     }
     HRESULT WINAPI SetLength(QWORD) override { return E_ACCESSDENIED_; }
     HRESULT WINAPI GetCurrentPosition(QWORD *pos) override
     {
-        if (!pos) return E_POINTER;
+        if (!pos || !tt_mem_writable(pos, sizeof(*pos))) return E_POINTER;
         QWORD p;
         { tt::ScopedLock l(lock_); p = pos_; }
         *pos = p;
@@ -2903,34 +2946,47 @@ public:
     }
     HRESULT WINAPI IsEndOfStream(BOOL *eos) override
     {
-        if (!eos) return E_POINTER;
+        if (!eos || !tt_mem_writable(eos, sizeof(*eos))) return E_POINTER;
+        AddRef();
+        tt::UnwindUndo self_undo(static_cast<tt::IUnknown *>(this), unwind_release_own);
         QWORD len = 0;
         HRESULT hr = GetLength(&len);
-        if (hr < 0) return hr;
-        BOOL e;
-        { tt::ScopedLock l(lock_); e = pos_ >= len; }
-        *eos = e;
-        return S_OK;
+        if (hr >= 0) {
+            BOOL e;
+            { tt::ScopedLock l(lock_); e = pos_ >= len; }
+            if (!tt_poke_copy(eos, &e, sizeof(e))) hr = E_POINTER;
+        }
+        self_undo.end();
+        Release();
+        return hr;
     }
     HRESULT WINAPI Read(BYTE *buf, ULONG n, ULONG *got) override
     {
-        if (!got) return E_POINTER;
+        if (!got || !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
         *got = 0;
+        AddRef();
+        tt::UnwindUndo self_undo(static_cast<tt::IUnknown *>(this), unwind_release_own);
         QWORD p;
         { tt::ScopedLock l(lock_); p = pos_; }
         uint64_t abs_pos = 0;
-        if (!tt::checked_add(base_, p, &abs_pos)) return E_INVALIDARG;
+        if (!tt::checked_add(base_, p, &abs_pos)) { self_undo.end(); Release(); return E_INVALIDARG; }
         ULONG read_n = 0;
         HRESULT hr;
         { tt::AppCall app; hr = inner_->SetCurrentPosition(abs_pos); if (hr >= 0) hr = inner_->Read(buf, n, &read_n); }
-        if (hr < 0) return hr;
-        if (read_n > n) read_n = n;
-        if (!tt_poke(got, read_n)) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        uint64_t next = 0;
-        if (tt::checked_add(p, (uint64_t)read_n, &next) && next <= ~0ull - base_) pos_ = next;
-        else pos_ = ~0ull - base_;
-        return S_OK;
+        if (hr >= 0) {
+            if (read_n > n) read_n = n;
+            if (!tt_poke(got, read_n)) {
+                hr = E_POINTER;
+            } else {
+                tt::ScopedLock l(lock_);
+                uint64_t next = 0;
+                if (tt::checked_add(p, (uint64_t)read_n, &next) && next <= ~0ull - base_) pos_ = next;
+                else pos_ = ~0ull - base_;
+            }
+        }
+        self_undo.end();
+        Release();
+        return hr;
     }
     HRESULT WINAPI BeginRead(BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
@@ -2962,8 +3018,9 @@ public:
             if (tt_probe_com_iface(obj, 3, true)) { tt::AppCall ac; obj->Release(); }
         }
         if (!rr) return E_INVALIDARG;
-        *got = rr->got;
+        ULONG out_got = rr->got;
         rr->Release();
+        if (!tt_poke_copy(got, &out_got, sizeof(out_got))) return E_POINTER;
         { tt::AppCall ac; return r->GetStatus(); }
     }
     HRESULT WINAPI Write(const BYTE *, ULONG, ULONG *) override { return E_ACCESSDENIED_; }
@@ -2993,14 +3050,23 @@ public:
 
 HRESULT write_all(IMFByteStream_ *bs, const uint8_t *p, size_t n)
 {
+    if (!n) return S_OK;
+    size_t cap = n < 65536u ? n : 65536u;
+    uint8_t *gbuf = (uint8_t *)tt_heap_alloc(cap, false);
+    if (!gbuf) return E_OUTOFMEMORY;
+    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, true);
+    HRESULT hr = S_OK;
     while (n) {
-        ULONG chunk = n > 0x40000000u ? 0x40000000u : (ULONG)n, wr = 0;
-        HRESULT hr = bs->Write(p, chunk, &wr);
-        if (hr < 0) return hr;
-        if (!wr || wr > chunk) return E_FAIL;
+        ULONG chunk = n > cap ? (ULONG)cap : (ULONG)n, wr = 0;
+        memcpy(gbuf, p, chunk);
+        { tt::AppCall app; hr = bs->Write(gbuf, chunk, &wr); }
+        if (hr < 0) break;
+        if (!wr || wr > chunk) { hr = E_FAIL; break; }
         p += wr; n -= wr;
     }
-    return S_OK;
+    gbuf_undo.end();
+    tt_heap_free(gbuf);
+    return hr;
 }
 
 /* one type per stream: the profile's */
@@ -3024,16 +3090,24 @@ public:
         if (closest && !tt_probe_out_ptr((void **)closest)) return E_POINTER;
         if (!type) return E_POINTER;
         if (!tt_probe_com_iface(type, 11, true)) return E_INVALIDARG;
+        AddRef();
+        tt::UnwindUndo self_undo(static_cast<tt::IUnknown *>(this), unwind_release_own);
         GUID major = {}, sub = {};
         {
             tt::AppCall app;
             type->GetGUID(MF_MT_MAJOR_TYPE, &major);
             type->GetGUID(MF_MT_SUBTYPE, &sub);
         }
-        tt::ScopedLock l(lock_);
-        return guid_eq(major, major_) && guid_eq(sub, sub_) ? S_OK : MF_E_INVALIDMEDIATYPE;
+        HRESULT hr;
+        {
+            tt::ScopedLock l(lock_);
+            hr = guid_eq(major, major_) && guid_eq(sub, sub_) ? S_OK : MF_E_INVALIDMEDIATYPE;
+        }
+        self_undo.end();
+        Release();
+        return hr;
     }
-    HRESULT WINAPI GetMediaTypeCount(DWORD *n) override { if (!n) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetMediaTypeCount(DWORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetMediaTypeByIndex(DWORD i, IMFMediaType_ **out) override
     {
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
@@ -3042,16 +3116,20 @@ public:
     }
     HRESULT WINAPI SetCurrentMediaType(IMFMediaType_ *type) override
     {
+        AddRef();
+        tt::UnwindUndo self_undo(static_cast<tt::IUnknown *>(this), unwind_release_own);
         HRESULT hr = IsMediaTypeSupported(type, nullptr);
-        if (hr < 0) return hr;
+        if (hr < 0) { self_undo.end(); Release(); return hr; }
         IMFMediaType_ *copy = nullptr;
         hr = clone_type(type, &copy);
-        if (hr < 0) return hr;
+        if (hr < 0) { self_undo.end(); Release(); return hr; }
         ObjRef<IMFMediaType_> *next = new (std::nothrow) ObjRef<IMFMediaType_>(copy);
-        if (!next) { copy->Release(); return E_OUTOFMEMORY; }
+        if (!next) { copy->Release(); self_undo.end(); Release(); return E_OUTOFMEMORY; }
         ObjRef<IMFMediaType_> *old;
         { tt::ScopedLock l(lock_); old = type_; type_ = next; }
         if (old) old->drop();
+        self_undo.end();
+        Release();
         return S_OK;
     }
     HRESULT WINAPI GetCurrentMediaType(IMFMediaType_ **out) override
@@ -3069,7 +3147,7 @@ public:
         t->drop();
         return S_OK;
     }
-    HRESULT WINAPI GetMajorType(GUID *major) override { if (!major) return E_POINTER; *major = major_; return S_OK; }
+    HRESULT WINAPI GetMajorType(GUID *major) override { if (!major || !tt_mem_writable(major, sizeof(*major))) return E_POINTER; *major = major_; return S_OK; }
 };
 
 class AsfSink;
@@ -3091,7 +3169,7 @@ public:
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetMediaSink(IMFMediaSink_ **out) override;
-    HRESULT WINAPI GetIdentifier(DWORD *id) override { if (!id) return E_POINTER; *id = id_; return S_OK; }
+    HRESULT WINAPI GetIdentifier(DWORD *id) override { if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER; *id = id_; return S_OK; }
     HRESULT WINAPI GetMediaTypeHandler(IMFMediaTypeHandler_ **out) override
     {
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
@@ -3235,8 +3313,7 @@ class AsfSink final : public tt::Com<AsfSink, IMFFinalizableMediaSink_> {
                 chunk = std::move(out_.front());
                 out_.pop_front();
             }
-            HRESULT hr;
-            { tt::AppCall app; hr = write_all(bs, chunk.data(), chunk.size()); }
+            HRESULT hr = write_all(bs, chunk.data(), chunk.size());
             tt::ScopedLock l(lock_);
             if (hr < 0) write_hr_ = hr;
             else written_ += chunk.size();
@@ -3248,11 +3325,11 @@ class AsfSink final : public tt::Com<AsfSink, IMFFinalizableMediaSink_> {
     }
     void take_packets_locked() { while (!mux_.ready.empty()) { out_.push_back(std::move(mux_.ready.front().bytes)); mux_.ready.pop_front(); } }
 public:
+    /* Takes an already-AddRef'd bs (no guest AppCall inside ctor). */
     AsfSink(IMFByteStream_ *bs, QWORD base, bool streaming) : ci_(new (std::nothrow) ContentInfo), bs_(bs), base_(base), streaming_(streaming)
     {
         clock_sink_.owner = this;
         ci_tearoff_.owner = this;
-        if (bs_) { tt::AppCall app; bs_->AddRef(); }
         if (ci_) {
             ci_->publish();
             tt::ScopedLock l(content_info_live_lock);
@@ -3379,15 +3456,17 @@ public:
     }
     HRESULT WINAPI SetPresentationClock(IMFPresentationClock_ *clock) override
     {
+        if (clock && !tt_probe_com_iface(clock, 13, true)) return E_INVALIDARG;
+        AddRef();   /* pin `this` before the first guest AppCall (clock->AddRef) */
+        tt::UnwindUndo self_undo(static_cast<tt::IUnknown *>(this), unwind_release_own);
         ObjRef<IMFPresentationClock_> *next = nullptr;
         ClockSetUndo *undo_ctx = nullptr;
         if (clock) {
-            if (!tt_probe_com_iface(clock, 13, true)) return E_INVALIDARG;
             { tt::AppCall app; clock->AddRef(); }   /* guest AddRef strictly outside lock_ */
             next = new (std::nothrow) ObjRef<IMFPresentationClock_>(clock);
-            if (!next) { tt::com_release_safe(clock); return E_OUTOFMEMORY; }
+            if (!next) { tt::com_release_safe(clock); self_undo.end(); Release(); return E_OUTOFMEMORY; }
             undo_ctx = new (std::nothrow) ClockSetUndo{ this, next, false };
-            if (!undo_ctx) { { tt::AppCall app; next->drop(); } return E_OUTOFMEMORY; }
+            if (!undo_ctx) { { tt::AppCall app; next->drop(); } self_undo.end(); Release(); return E_OUTOFMEMORY; }
             next->grab();      /* local ref across AddClockStateSink */
         }
         ObjRef<IMFPresentationClock_> *old = nullptr;
@@ -3397,14 +3476,13 @@ public:
                 l.unlock();
                 delete undo_ctx;
                 if (next) { tt::AppCall app; next->drop(); next->drop(); }
+                self_undo.end();
+                Release();
                 return MF_E_SHUTDOWN;
             }
             old = clock_;
             clock_ = next;
         }
-        bool pinned = (old != nullptr || undo_ctx != nullptr);
-        if (pinned) AddRef();
-        tt::UnwindUndo self_undo(pinned ? static_cast<tt::IUnknown *>(this) : nullptr, unwind_release_own);
         tt::UnwindUndo next_undo(undo_ctx, unwind_clock_set);
         if (old) {
             tt::UnwindUndo old_undo(old, drop_clock_ref);
@@ -3415,7 +3493,7 @@ public:
         if (!next) {
             next_undo.end();
             self_undo.end();
-            if (pinned) Release();
+            Release();
             return S_OK;
         }
         HRESULT hr;
@@ -3456,8 +3534,14 @@ public:
             { tt::AppCall app; c->ptr->AddRef(); }
             c_undo.end();
         }
-        *out = c->ptr;
-        { tt::AppCall app; c->drop(); }
+        IMFPresentationClock_ *ptr = c->ptr;
+        bool ok = tt_poke_copy(out, &ptr, sizeof(ptr));
+        {
+            tt::UnwindUndo p_undo(ok ? nullptr : static_cast<tt::IUnknown *>(ptr), unwind_release_guest);
+            { tt::AppCall app; c->drop(); }
+            p_undo.end();
+        }
+        if (!ok) { tt::com_release_safe(ptr); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Shutdown() override
@@ -3475,10 +3559,14 @@ public:
         }
         for (AsfStreamSink *s : streams) s->shutdown();
         if (clock) {
+            AddRef();
+            tt::UnwindUndo self_undo(static_cast<tt::IUnknown *>(this), unwind_release_own);
             tt::UnwindUndo c_undo(clock, drop_clock_ref);
             { tt::AppCall app; clock->ptr->RemoveClockStateSink(&clock_sink_); }
             c_undo.end();
             { tt::AppCall app; clock->drop(); }
+            self_undo.end();
+            Release();
         }
         return S_OK;
     }
@@ -3526,7 +3614,7 @@ public:
             hr = ci_->build_header(&header);
             if (hr >= 0 && header.size() != hlen) hr = E_UNEXPECTED_;
             if (hr >= 0) { tt::AppCall app; hr = bs->SetCurrentPosition(base_); }
-            if (hr >= 0) { tt::AppCall app; hr = write_all(bs, header.data(), header.size()); }
+            if (hr >= 0) hr = write_all(bs, header.data(), header.size());
             uint64_t end_pos = 0;
             if (hr >= 0 && !tt::checked_add(base_, wr, &end_pos)) hr = MF_E_ASF_INVALIDDATA_;
             if (hr >= 0) { tt::AppCall app; hr = bs->SetCurrentPosition(end_pos); }
@@ -3653,8 +3741,10 @@ HRESULT create_asf_sink(IMFByteStream_ *bs, bool streaming, AsfSink **out)
     HRESULT ghr;
     { tt::AppCall app; ghr = bs->GetCurrentPosition(&base); }
     if (ghr < 0) base = 0;
+    { tt::AppCall app; bs->AddRef(); }
     AsfSink *s = new (std::nothrow) AsfSink(bs, base, streaming);
-    if (!s || !s->init_ok()) { if (s) s->Release(); return E_OUTOFMEMORY; }
+    if (!s) { tt::com_release_safe(bs); return E_OUTOFMEMORY; }
+    if (!s->init_ok()) { s->Release(); return E_OUTOFMEMORY; }
     if (streaming) s->mark_broadcast();
     *out = s;
     return S_OK;
@@ -3667,11 +3757,9 @@ class AsfSinkActivate final : public ActivateBase<AsfSinkActivate> {
     Profile *profile_;
     bool streaming_;
 public:
+    /* Takes an already-AddRef'd bsa (no guest AppCall inside ctor). */
     AsfSinkActivate(std::vector<WCHAR> path, IMFActivate_ *bsa, Profile *profile, bool streaming)
-        : path_(std::move(path)), bs_activate_(bsa), profile_(profile), streaming_(streaming)
-    {
-        if (bs_activate_) { tt::AppCall app; bs_activate_->AddRef(); }
-    }
+        : path_(std::move(path)), bs_activate_(bsa), profile_(profile), streaming_(streaming) {}
     ~AsfSinkActivate() { tt::com_release_safe(bs_activate_); if (profile_) profile_->Release(); }
     HRESULT create(tt::IUnknown **out)
     {
@@ -3740,7 +3828,8 @@ HRESULT tt_mfx_create_asf_sink_for_types(IMFByteStream_ *bs, IMFMediaType_ *vide
     p_undo.end();
     if (hr < 0) { p->Release(); return hr; }
     sink->content_info()->set_profile_owned(p);
-    *out = sink;
+    IMFMediaSink_ *res = sink;
+    if (!tt_poke_copy(out, &res, sizeof(res))) { sink->Shutdown(); sink->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -3833,7 +3922,8 @@ static WINAPI HRESULT tt_MFCreateASFProfileFromPresentationDescriptor(IMFPresent
     }
     p_undo.end();
     if (hr < 0) { p->Release(); return hr; }
-    *out = p;
+    IMFASFProfile_ *res = p;
+    if (!tt_poke_copy(out, &res, sizeof(res))) { p->Release(); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreatePresentationDescriptorFromASFProfile(IMFASFProfile_ *profile, IMFPresentationDescriptor_ **out)
@@ -3879,9 +3969,11 @@ static WINAPI HRESULT tt_MFCreateASFIndexerByteStream(IMFByteStream_ *content, Q
     if (!content || !out) return E_INVALIDARG;
     if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     if (!tt_probe_com_iface(content, 10, true)) return E_INVALIDARG;
+    { tt::AppCall app; content->AddRef(); }
     IndexerByteStream *ibs = new (std::nothrow) IndexerByteStream(content, index_offset);
-    if (!ibs) return E_OUTOFMEMORY;
-    *out = ibs;
+    if (!ibs) { tt::com_release_safe(content); return E_OUTOFMEMORY; }
+    IMFByteStream_ *res = ibs;
+    if (!tt_poke_copy(out, &res, sizeof(res))) { ibs->Release(); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateASFStreamSelector(IMFASFProfile_ *profile, IMFASFStreamSelector_ **out)
@@ -3896,7 +3988,8 @@ static WINAPI HRESULT tt_MFCreateASFStreamSelector(IMFASFProfile_ *profile, IMFA
     hr = s->init(p);
     p->Release();
     if (hr < 0) { s->Release(); return hr; }
-    *out = s;
+    IMFASFStreamSelector_ *res = s;
+    if (!tt_poke_copy(out, &res, sizeof(res))) { s->Release(); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateASFMediaSink(IMFByteStream_ *bs, IMFMediaSink_ **out)
@@ -3905,8 +3998,10 @@ static WINAPI HRESULT tt_MFCreateASFMediaSink(IMFByteStream_ *bs, IMFMediaSink_ 
     if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     AsfSink *s = nullptr;
     HRESULT hr = create_asf_sink(bs, false, &s);
-    *out = s;
-    return hr;
+    if (hr < 0) return hr;
+    IMFMediaSink_ *res = s;
+    if (!tt_poke_copy(out, &res, sizeof(res))) { s->Shutdown(); s->Release(); return E_POINTER; }
+    return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateASFStreamingMediaSink(IMFByteStream_ *bs, IMFMediaSink_ **out)
 {
@@ -3914,8 +4009,10 @@ static WINAPI HRESULT tt_MFCreateASFStreamingMediaSink(IMFByteStream_ *bs, IMFMe
     if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     AsfSink *s = nullptr;
     HRESULT hr = create_asf_sink(bs, true, &s);
-    *out = s;
-    return hr;
+    if (hr < 0) return hr;
+    IMFMediaSink_ *res = s;
+    if (!tt_poke_copy(out, &res, sizeof(res))) { s->Shutdown(); s->Release(); return E_POINTER; }
+    return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateASFMediaSinkActivate(const WCHAR *file, IMFASFContentInfo_ *ci, IMFActivate_ **out)
 {
@@ -3930,7 +4027,8 @@ static WINAPI HRESULT tt_MFCreateASFMediaSinkActivate(const WCHAR *file, IMFASFC
     if (hr < 0) return hr;
     AsfSinkActivate *a = new (std::nothrow) AsfSinkActivate(std::move(path), nullptr, p, false);
     if (!a) { if (p) p->Release(); return E_OUTOFMEMORY; }
-    *out = a;
+    IMFActivate_ *res = a;
+    if (!tt_poke_copy(out, &res, sizeof(res))) { a->Release(); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateASFStreamingMediaSinkActivate(IMFActivate_ *bs_activate, IMFASFContentInfo_ *ci, IMFActivate_ **out)
@@ -3941,9 +4039,15 @@ static WINAPI HRESULT tt_MFCreateASFStreamingMediaSinkActivate(IMFActivate_ *bs_
     Profile *p = nullptr;
     HRESULT hr = profile_of(ci, &p);
     if (hr < 0) return hr;
+    {
+        tt::UnwindUndo p_undo(static_cast<tt::IUnknown *>(p), unwind_release_own);
+        { tt::AppCall app; bs_activate->AddRef(); }
+        p_undo.end();
+    }
     AsfSinkActivate *a = new (std::nothrow) AsfSinkActivate({}, bs_activate, p, true);
-    if (!a) { if (p) p->Release(); return E_OUTOFMEMORY; }
-    *out = a;
+    if (!a) { tt::com_release_safe(bs_activate); if (p) p->Release(); return E_OUTOFMEMORY; }
+    IMFActivate_ *res = a;
+    if (!tt_poke_copy(out, &res, sizeof(res))) { a->Release(); return E_POINTER; }
     return S_OK;
 }
 
