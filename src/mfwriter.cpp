@@ -1136,14 +1136,16 @@ public:
         if (s->mode == Stream::PASS || s->mode == Stream::NONE) return pass(s, smp, t, d);
         UINT disc = 0;
         if (!s->video && smp->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc) s->resync = true;
+        tt::CallRefs refs;
         IMFMediaBuffer_ *b = nullptr;
         DWORD n = 0;
         smp->GetBufferCount(&n);
         HRESULT hr = n == 1 ? smp->GetBufferByIndex(0, &b) : smp->ConvertToContiguousBuffer(&b);
-        if (hr < 0) return hr;
+        if (hr < 0 || !b) return hr < 0 ? hr : E_FAIL;
+        refs.hold(b);
         if (s->video) hr = video_sample(s, b, t, d);
         else hr = audio_sample(s, b, t, d);
-        b->Release();
+        refs.undo(b);
         if (hr >= 0) { tt::ScopedLock l(lock_); s->stats.llLastTimestampEncoded = t; s->stats.qwNumSamplesEncoded++; }
         return hr;
     }
@@ -1276,19 +1278,27 @@ public:
     HRESULT audio_sample(Stream *s, IMFMediaBuffer_ *b, LONGLONG t, LONGLONG d)
     {
         tt::CallRefs refs;
-        BYTE *p; DWORD len = 0;
+        BYTE *p = nullptr; DWORD len = 0;
         HRESULT hr = b->Lock(&p, nullptr, &len);
         if (hr < 0) return hr;
         refs.locked(b);
+        if (len && (!p || !tt_mem_readable(p, len))) return E_POINTER;
         int n = (int)(len / (DWORD)s->in_block);
         if (s->mode == Stream::CONVERT) {
             AVFrame *f = av.av_frame_alloc();
             if (!f) return E_OUTOFMEMORY;
+            tt::UnwindUndo f_undo(f, [](void *x) {
+                AVFrame *q = (AVFrame *)x;
+                av.av_channel_layout_uninit(&q->ch_layout);
+                q->extended_data = nullptr;
+                av.av_frame_free(&q);
+            }, /*at_end=*/true);
             f->data[0] = p; f->extended_data = f->data; f->linesize[0] = (int)len;
             f->nb_samples = n; f->format = s->in_sfmt; f->sample_rate = s->in_rate; f->pts = t;
             av.av_channel_layout_default(&f->ch_layout, s->in_ch);
             IMFSample_ *out = nullptr;
             hr = n ? tt_av_convert(s->conv, f, TB_100NS, AVRational{ 0, 1 }, &out) : S_OK;
+            f_undo.end();
             av.av_channel_layout_uninit(&f->ch_layout);
             f->extended_data = nullptr;
             av.av_frame_free(&f);

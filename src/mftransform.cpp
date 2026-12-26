@@ -220,6 +220,9 @@ static size_t custom_yuv_size(CustomYuvKind k, UINT32 w, UINT32 h)
 struct FallibleBytes {
     uint8_t *p_ = nullptr;
     size_t n_ = 0, cap_ = 0;
+    FallibleBytes() = default;
+    FallibleBytes(const FallibleBytes &) = delete;
+    FallibleBytes &operator=(const FallibleBytes &) = delete;
     ~FallibleBytes() { free(p_); }
     uint8_t *data() const { return p_; }
     size_t size() const { return n_; }
@@ -4455,7 +4458,7 @@ public:
                 DWORD avail = maxl - cur;
                 DWORD cp = slen < avail ? slen : avail;
                 if (cp) {
-                    if (!tt_mem_writable(dst + cur, cp)) return E_POINTER;
+                    if ((uintptr_t)dst > UINTPTR_MAX - (uintptr_t)cur || !tt_mem_writable(dst + cur, cp)) return E_POINTER;
                     memcpy(dst + cur, sp, cp);
                 }
                 refs.undo(sb);   /* Unlock before guest SetLength */

@@ -905,18 +905,16 @@ public:
         ComRef<IMFTimer_> t;
         ComRef<tt::IUnknown> k;
         ComRef<IMFMediaType_> old_cur;
-        std::deque<Item> *dropped = new (std::nothrow) std::deque<Item>();
-        std::deque<Item> dropped_local;
+        std::deque<Item> dropped;
         bool drop_stream_app = false;
         {
             tt::ScopedLock l(lock_);
-            if (shutdown_) { delete dropped; return MF_E_SHUTDOWN; }
+            if (shutdown_) return MF_E_SHUTDOWN;
             shutdown_ = true;
             drop_stream_app = stream_holds_app_;
             stream_holds_app_ = false;
             old_cur.swap(current_);
-            if (dropped) *dropped = std::move(items_);
-            else dropped_local = std::move(items_);
+            dropped = std::move(items_);
             clock.swap(clock_);
             t.swap(timer_);
             k.swap(timer_key_);
@@ -933,46 +931,43 @@ public:
                     pthread_cond_wait(&cond_, &lock_);   /* Win11 sweep170: sent=0; do not hang in DLL_PROCESS_DETACH */
             }
         }
-        /* LIFO teardown: even if CancelTimer / drop_items / RemoveClockStateSink unwinds via SEH,
-         * every COM ref, queue Shutdown, renderer shutdown, and drop_stream_app still runs. */
+        /* Register LIFO teardown matching original order on both normal return and SEH unwind:
+         * CancelTimer -> k/t drop -> queued samples Release -> queues Shutdown ->
+         * RemoveClockStateSink + clock drop -> r_->shutdown() -> old_cur drop -> drop_stream_app. */
         if (drop_stream_app) refs.hold(this);
         if (auto *cb = old_cur.take_box()) refs.hold(cb, [](void *p) { static_cast<ComBox<IMFMediaType_> *>(p)->drop(); });
+        refs.hold(this, [](void *p) { static_cast<Sink *>(p)->r_->shutdown(); });
+        struct ClkDrop { Sink *s; ComBox<IMFPresentationClock_> *box; };
+        if (auto *clk_box = clock.take_box()) {
+            if (auto *cd = new (std::nothrow) ClkDrop{ this, clk_box }) {
+                refs.hold(cd, [](void *p) {
+                    auto *d = static_cast<ClkDrop *>(p);
+                    auto *b = d->box;
+                    auto *s = d->s;
+                    delete d;
+                    tt::CallRefs crefs;
+                    crefs.hold(b, [](void *x) { static_cast<ComBox<IMFPresentationClock_> *>(x)->drop(); });
+                    { tt::AppCall app; b->ptr->RemoveClockStateSink(&s->clock_sink_); }
+                });
+            } else {
+                refs.hold(clk_box, [](void *p) { static_cast<ComBox<IMFPresentationClock_> *>(p)->drop(); });
+            }
+        }
         refs.hold(this, [](void *p) {
             auto *s = static_cast<Sink *>(p);
             s->stream_.queue()->Shutdown();
             s->events_.queue()->Shutdown();
-            s->r_->shutdown();
         });
-        auto *clk_box = clock.take_box();
-        if (clk_box) refs.hold(clk_box, [](void *p) { static_cast<ComBox<IMFPresentationClock_> *>(p)->drop(); });
-        if (dropped) {
-            struct DropCtx { Sink *s; std::deque<Item> *q; };
-            auto *dc = new (std::nothrow) DropCtx{ this, dropped };
-            if (dc) {
-                refs.hold(dc, [](void *p) {
-                    auto *d = static_cast<DropCtx *>(p);
-                    d->s->drop_items(*d->q, E_ABORT_);
-                    delete d->q;
-                    delete d;
-                });
-            } else {
-                dropped_local = std::move(*dropped);
-                delete dropped;
-                dropped = nullptr;
-            }
-        }
+        for (auto &i : dropped)
+            if (i.sample) refs.hold(i.sample, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
+        for (auto &i : dropped)
+            if (!i.sample) marker_done(i, E_ABORT_);
+        dropped.clear();
         auto *t_box = t.take_box();
         if (t_box) refs.hold(t_box, [](void *p) { static_cast<ComBox<IMFTimer_> *>(p)->drop(); });
         auto *k_box = k.take_box();
         if (k_box) refs.hold(k_box, [](void *p) { static_cast<ComBox<tt::IUnknown> *>(p)->drop(); });
         if (t_box && k_box) { tt::AppCall app; t_box->ptr->CancelTimer(k_box->ptr); }
-        if (k_box) refs.undo(k_box);
-        if (t_box) refs.undo(t_box);
-        if (!dropped_local.empty()) drop_items(dropped_local, E_ABORT_);
-        if (clk_box) {
-            { tt::AppCall app; clk_box->ptr->RemoveClockStateSink(&clock_sink_); }
-            refs.undo(clk_box);
-        }
         return S_OK;
     }
 };

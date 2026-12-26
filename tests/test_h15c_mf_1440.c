@@ -21,6 +21,7 @@
 #include <mfreadwrite.h>
 #include <mftransform.h>
 #include <mfmediaengine.h>
+#include <mfplay.h>
 #include <mferror.h>
 #include <d3d11.h>
 #include <math.h>
@@ -393,6 +394,7 @@ typedef struct ThrowClock {
     IMFPresentationClock iface;
     LONG refs;
     volatile LONG throw_on_remove;
+    volatile LONG remove_called;
 } ThrowClock;
 
 static HRESULT WINAPI tc_qi(IMFPresentationClock *T, REFIID r, void **o)
@@ -421,6 +423,7 @@ static HRESULT WINAPI tc_remsink(IMFPresentationClock *T, IMFClockStateSink *s)
 {
     ThrowClock *c = (ThrowClock *)T;
     (void)s;
+    InterlockedIncrement(&c->remove_called);
     if (InterlockedCompareExchange(&c->throw_on_remove, 0, 1) == 1)
         RaiseException(TEST_SEH_CODE, 0, 0, NULL);
     return S_OK;
@@ -479,7 +482,7 @@ static void test_h15c23_sink_shutdown_seh(void)
         act = NULL;
         CHECK(SUCCEEDED(hr) && sink != NULL, "H15C-23 ActivateObject hr=0x%08lx", (unsigned long)hr);
         if (SUCCEEDED(hr) && sink) {
-            ThrowClock clk = { { &g_tc_vtbl }, 1, 1 };
+            ThrowClock clk = { { &g_tc_vtbl }, 1, 1, 0 };
             IMFMediaSink_SetPresentationClock(sink, &clk.iface);
             g_seh_tid = GetCurrentThreadId();
             g_seh_caught = 0;
@@ -489,6 +492,7 @@ static void test_h15c23_sink_shutdown_seh(void)
             }
             g_seh_tid = 0;
             CHECK(g_seh_caught == 1, "H15C-23 Sink::Shutdown SEH caught=%ld", (long)g_seh_caught);
+            CHECK(clk.remove_called == 1, "H15C-23 Sink::Shutdown RemoveClockStateSink not called");
             CHECK(clk.refs == 1, "H15C-23 Sink::Shutdown leaked clock ref: clk.refs=%ld", (long)clk.refs);
             ULONG rem = IMFMediaSink_Release(sink);
             CHECK(rem == 0, "H15C-23 Sink::Shutdown leaked Sink ref: rem=%lu", (unsigned long)rem);
@@ -1282,6 +1286,7 @@ typedef struct ThrowSample {
     IMFSample iface;
     LONG refs;
     volatile LONG throw_gettime;
+    volatile LONG throw_release;
 } ThrowSample;
 static HRESULT WINAPI ts_qi(IMFSample *T, REFIID r, void **o)
 {
@@ -1292,7 +1297,14 @@ static HRESULT WINAPI ts_qi(IMFSample *T, REFIID r, void **o)
     *o = NULL; return E_NOINTERFACE;
 }
 static ULONG WINAPI ts_addref(IMFSample *T) { return (ULONG)InterlockedIncrement(&((ThrowSample *)T)->refs); }
-static ULONG WINAPI ts_release(IMFSample *T) { return (ULONG)InterlockedDecrement(&((ThrowSample *)T)->refs); }
+static ULONG WINAPI ts_release(IMFSample *T)
+{
+    ThrowSample *s = (ThrowSample *)T;
+    LONG r = InterlockedDecrement(&s->refs);
+    if (InterlockedCompareExchange(&s->throw_release, 0, 1) == 1)
+        RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    return (ULONG)r;
+}
 static HRESULT WINAPI ts_e1(IMFSample *T) { (void)T; return E_NOTIMPL; }
 static HRESULT WINAPI ts_gettime(IMFSample *T, LONGLONG *t)
 {
@@ -1302,7 +1314,96 @@ static HRESULT WINAPI ts_gettime(IMFSample *T, LONGLONG *t)
     *t = 0;
     return S_OK;
 }
+static HRESULT WINAPI ts_getdur(IMFSample *T, LONGLONG *d) { (void)T; *d = 10000; return S_OK; }
+static HRESULT WINAPI ts_getbufcnt(IMFSample *T, DWORD *n) { (void)T; *n = 1; return S_OK; }
+static HRESULT WINAPI ts_gettotlen(IMFSample *T, DWORD *l) { (void)T; *l = 64; return S_OK; }
 static IMFSampleVtbl g_ts_vtbl;
+
+typedef struct MfpCb {
+    IMFPMediaPlayerCallback iface;
+    LONG refs;
+    volatile LONG throw_on_set;
+    volatile LONG seen_set;
+    HANDLE got_ev;
+} MfpCb;
+static HRESULT WINAPI mfpcb_qi(IMFPMediaPlayerCallback *T, REFIID r, void **o)
+{
+    if (!o) return E_POINTER;
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IMFPMediaPlayerCallback)) {
+        InterlockedIncrement(&((MfpCb *)T)->refs); *o = T; return S_OK;
+    }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI mfpcb_addref(IMFPMediaPlayerCallback *T) { return (ULONG)InterlockedIncrement(&((MfpCb *)T)->refs); }
+static ULONG WINAPI mfpcb_release(IMFPMediaPlayerCallback *T) { return (ULONG)InterlockedDecrement(&((MfpCb *)T)->refs); }
+static void WINAPI mfpcb_event(IMFPMediaPlayerCallback *T, MFP_EVENT_HEADER *hdr)
+{
+    MfpCb *c = (MfpCb *)T;
+    if (hdr && hdr->eEventType == MFP_EVENT_TYPE_MEDIAITEM_SET) {
+        InterlockedIncrement(&c->seen_set);
+        if (c->got_ev) SetEvent(c->got_ev);
+        if (InterlockedCompareExchange(&c->throw_on_set, 0, 1) == 1)
+            RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    }
+}
+static IMFPMediaPlayerCallbackVtbl g_mfpcb_vtbl = { mfpcb_qi, mfpcb_addref, mfpcb_release, mfpcb_event };
+
+static void test_h15c19_mfplay_seh(void)
+{
+    typedef HRESULT (WINAPI *PFN_MFPCreateMediaPlayer)(LPCWSTR, BOOL, MFP_CREATION_OPTIONS, IMFPMediaPlayerCallback *, HWND, IMFPMediaPlayer **);
+    HMODULE hmfp = LoadLibraryA("mfplay.dll");
+    CHECK(hmfp != NULL, "H15C-19b LoadLibraryA(mfplay.dll)");
+    if (!hmfp) return;
+    PFN_MFPCreateMediaPlayer pCreate = (PFN_MFPCreateMediaPlayer)(void *)GetProcAddress(hmfp, "MFPCreateMediaPlayer");
+    CHECK(pCreate != NULL, "H15C-19b GetProcAddress(MFPCreateMediaPlayer)");
+    if (!pCreate) return;
+
+    BYTE wav[44 + 4096];
+    make_pcm_wav(wav, sizeof(wav));
+    MemBS bs;
+    mbs_init(&bs, wav, sizeof(wav), 0);
+
+    MfpCb cb = { { &g_mfpcb_vtbl }, 1, 1, 0, CreateEventA(NULL, TRUE, FALSE, NULL) };
+    IMFPMediaPlayer *player = NULL;
+    HRESULT hr = pCreate(NULL, FALSE, 0, &cb.iface, NULL, &player);
+    CHECK(SUCCEEDED(hr) && player != NULL, "H15C-19b MFPCreateMediaPlayer hr=0x%08lx", (unsigned long)hr);
+    if (SUCCEEDED(hr) && player) {
+        IMFPMediaItem *item = NULL;
+        hr = IMFPMediaPlayer_CreateMediaItemFromObject(player, (IUnknown *)&bs.iface, TRUE, 0, &item);
+        CHECK(SUCCEEDED(hr) && item != NULL, "H15C-19b CreateMediaItemFromObject hr=0x%08lx", (unsigned long)hr);
+        if (SUCCEEDED(hr) && item) {
+            hr = IMFPMediaPlayer_SetMediaItem(player, item);
+            CHECK(SUCCEEDED(hr), "H15C-19b SetMediaItem hr=0x%08lx", (unsigned long)hr);
+            /* Pump thread message queue inside VEH+longjmp so WM_MFP_EVENT invokes OnMediaPlayerEvent on this thread */
+            g_seh_tid = GetCurrentThreadId();
+            g_seh_caught = 0;
+            g_catch_av = 0;
+            DWORD deadline = GetTickCount() + 2000;
+            while (!cb.seen_set && GetTickCount() < deadline) {
+                MSG msg;
+                if (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+                    if (setjmp(g_seh_jmp) == 0) {
+                        DispatchMessageW(&msg);
+                    }
+                } else {
+                    MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT);
+                }
+            }
+            g_seh_tid = 0;
+            CHECK(cb.seen_set >= 1 && g_seh_caught == 1,
+                  "H15C-19b OnMediaPlayerEvent SEH seen=%ld caught=%ld", (long)cb.seen_set, (long)g_seh_caught);
+            IMFPMediaPlayer_Shutdown(player);
+            ULONG prem = IMFPMediaPlayer_Release(player);
+            CHECK(prem == 0, "H15C-19b player leaked after event SEH: prem=%lu", (unsigned long)prem);
+            ULONG irem = IMFPMediaItem_Release(item);
+            CHECK(irem == 0, "H15C-19b MediaItem leaked after OnMediaPlayerEvent SEH: irem=%lu", (unsigned long)irem);
+        } else {
+            IMFPMediaPlayer_Shutdown(player);
+            IMFPMediaPlayer_Release(player);
+        }
+    }
+    CloseHandle(cb.got_ev);
+}
 
 static void test_h15c23_writer_and_h15c10(void)
 {
@@ -1313,6 +1414,55 @@ static void test_h15c23_writer_and_h15c10(void)
     g_ts_vtbl.AddRef = ts_addref;
     g_ts_vtbl.Release = ts_release;
     g_ts_vtbl.GetSampleTime = ts_gettime;
+    g_ts_vtbl.GetSampleDuration = ts_getdur;
+    g_ts_vtbl.GetBufferCount = ts_getbufcnt;
+    g_ts_vtbl.GetTotalLength = ts_gettotlen;
+
+    /* Review finding #1: Sink::Shutdown with queued guest IMFSample throwing on Release() ->
+     * remaining queued sample MUST still be released AND RemoveClockStateSink MUST still run! */
+    {
+        IMFMediaType *pmt = make_pcm_mt(44100, 2, 16);
+        DummyGrabCb gcb = { { &g_dg_vtbl }, 1 };
+        IMFActivate *act = NULL;
+        if (SUCCEEDED(MFCreateSampleGrabberSinkActivate(pmt, &gcb.iface, &act)) && act) {
+            IMFMediaSink *gsink = NULL;
+            HRESULT ahr = IMFActivate_ActivateObject(act, &IID_IMFMediaSink, (void **)&gsink);
+            IMFActivate_Release(act);
+            if (SUCCEEDED(ahr) && gsink) {
+                ThrowClock clk = { { &g_tc_vtbl }, 1, 0, 0 };
+                IMFMediaSink_SetPresentationClock(gsink, &clk.iface);
+                IMFStreamSink *ss = NULL;
+                if (SUCCEEDED(IMFMediaSink_GetStreamSinkByIndex(gsink, 0, &ss)) && ss) {
+                    IMFClockStateSink *css = NULL;
+                    if (SUCCEEDED(IMFMediaSink_QueryInterface(gsink, &IID_IMFClockStateSink, (void **)&css)) && css) {
+                        IMFClockStateSink_OnClockPause(css, 0);
+                        IMFClockStateSink_Release(css);
+                    }
+                    ThrowSample s1 = { { &g_ts_vtbl }, 1, 0, 1 };
+                    ThrowSample s2 = { { &g_ts_vtbl }, 1, 0, 0 };
+                    HRESULT p1 = IMFStreamSink_ProcessSample(ss, &s1.iface);
+                    HRESULT p2 = IMFStreamSink_ProcessSample(ss, &s2.iface);
+                    CHECK(SUCCEEDED(p1) && SUCCEEDED(p2), "H15C-23 rev1 queue samples p1=0x%08lx p2=0x%08lx",
+                          (unsigned long)p1, (unsigned long)p2);
+                    g_seh_tid = GetCurrentThreadId();
+                    g_seh_caught = 0;
+                    g_catch_av = 0;
+                    if (setjmp(g_seh_jmp) == 0) {
+                        IMFMediaSink_Shutdown(gsink);
+                    }
+                    g_seh_tid = 0;
+                    CHECK(g_seh_caught == 1, "H15C-23 rev1 queued sample Release SEH caught=%ld", (long)g_seh_caught);
+                    CHECK(s2.refs == 1, "H15C-23 rev1 leaked second queued sample: s2.refs=%ld", (long)s2.refs);
+                    CHECK(clk.remove_called == 1, "H15C-23 rev1 RemoveClockStateSink skipped on sample SEH!");
+                    CHECK(clk.refs == 1, "H15C-23 rev1 leaked clock ref: clk.refs=%ld", (long)clk.refs);
+                    IMFStreamSink_Release(ss);
+                }
+                ULONG rem = IMFMediaSink_Release(gsink);
+                CHECK(rem == 0, "H15C-23 rev1 leaked Sink ref: rem=%lu", (unsigned long)rem);
+            }
+        }
+        if (pmt) IMFMediaType_Release(pmt);
+    }
 
     /* Create SinkWriter on an ArchiveMediaSink (MP4) */
     MemBS bs;
@@ -1329,7 +1479,7 @@ static void test_h15c23_writer_and_h15c10(void)
             hr = IMFSinkWriter_AddStream(sw, amt, &idx);
             if (SUCCEEDED(hr)) hr = IMFSinkWriter_BeginWriting(sw);
             if (SUCCEEDED(hr)) {
-                ThrowSample tsmp = { { &g_ts_vtbl }, 1, 1 };
+                ThrowSample tsmp = { { &g_ts_vtbl }, 1, 1, 0 };
                 g_seh_tid = GetCurrentThreadId();
                 g_seh_caught = 0;
                 g_catch_av = 0;
@@ -1346,6 +1496,39 @@ static void test_h15c23_writer_and_h15c10(void)
         IMFMediaSink_Release(sink);
     }
     free(bs.buf);
+
+    /* Review finding #4: Writer::process_sample + audio_sample with unwritable guest buffer pointer -> E_POINTER, no crash/leak */
+    {
+        MemBS wbs;
+        mbs_init(&wbs, NULL, 0, 1);
+        IMFSinkWriter *sw = NULL;
+        HRESULT whr = MFCreateSinkWriterFromURL(L".mp4", &wbs.iface, NULL, &sw);
+        if (SUCCEEDED(whr) && sw) {
+            DWORD idx = 0;
+            IMFMediaType *pcm = make_pcm_mt(44100, 2, 16);
+            whr = IMFSinkWriter_AddStream(sw, amt, &idx);
+            if (SUCCEEDED(whr)) whr = IMFSinkWriter_SetInputMediaType(sw, idx, pcm, NULL);
+            if (SUCCEEDED(whr)) whr = IMFSinkWriter_BeginWriting(sw);
+            if (SUCCEEDED(whr)) {
+                BadMFBuf bbuf = { { &g_bmb_vtbl }, 1, 0, (BYTE *)(uintptr_t)0x1, 4096, 1024 };
+                IMFSample *bsmp = NULL;
+                MFCreateSample(&bsmp);
+                IMFSample_AddBuffer(bsmp, &bbuf.iface);
+                IMFSample_SetSampleTime(bsmp, 0);
+                IMFSample_SetSampleDuration(bsmp, 58049);
+                HRESULT whr2 = IMFSinkWriter_WriteSample(sw, idx, bsmp);
+                IMFSample_Release(bsmp);
+                HRESULT fhr = IMFSinkWriter_Finalize(sw);
+                CHECK(whr2 == S_OK || whr2 == E_POINTER, "H15C-23 rev4 WriteSample unexpected hr=0x%08lx", (unsigned long)whr2);
+                CHECK(fhr == E_POINTER, "H15C-23 rev4 audio_sample bad ptr Finalize expected E_POINTER, got 0x%08lx", (unsigned long)fhr);
+                CHECK(bbuf.lock_count == 0, "H15C-23 rev4 audio_sample leaked lock_count=%ld", (long)bbuf.lock_count);
+                CHECK(bbuf.refs == 1, "H15C-23 rev4 process_sample leaked buffer ref! refs=%ld", (long)bbuf.refs);
+            }
+            if (pcm) IMFMediaType_Release(pcm);
+            IMFSinkWriter_Release(sw);
+        }
+        free(wbs.buf);
+    }
 
     /* H15C-10 sanity: StreamDescriptor, PresentationDescriptor, GetInputAvailableType across MFTs */
     IMFStreamDescriptor *sd = NULL;
@@ -1383,6 +1566,7 @@ int main(void)
     test_h15c17_mft_processoutput();
     test_h15c18_mfengine();
     test_h15c19_mfsource_worker_exit();
+    test_h15c19_mfplay_seh();
     test_h15c22_bufwrap_and_crop();
     test_h15c23_writer_and_h15c10();
 

@@ -345,7 +345,10 @@ public:
     {
         if (!cb) return nullptr;
         NotifyRef *r = NotifyRef::adopt(cb);
-        if (r) cb->AddRef();
+        if (!r) return nullptr;
+        tt::UnwindUndo u(r, [](void *p) { static_cast<NotifyRef *>(p)->drop(); });
+        { tt::AppCall app; cb->AddRef(); }
+        u.end();
         return r;
     }
     static void drop_notify(NotifyRef *n)
@@ -438,6 +441,9 @@ public:
     struct XferBuf {
         uint8_t *p_ = nullptr;
         size_t n_ = 0, cap_ = 0;
+        XferBuf() = default;
+        XferBuf(const XferBuf &) = delete;
+        XferBuf &operator=(const XferBuf &) = delete;
         ~XferBuf() { free(p_); }
         uint8_t *data() const { return p_; }
         size_t size() const { return n_; }

@@ -1912,7 +1912,8 @@ public:
         std::vector<IMFStreamDescriptor_ *> sds;
         sds.reserve(streams_.size());
         for (auto *s : streams_) sds.push_back(s->sd);
-        tt_mf_create_presentation_descriptor((DWORD)sds.size(), sds.data(), &pd_);
+        HRESULT pd_hr = tt_mf_create_presentation_descriptor((DWORD)sds.size(), sds.data(), &pd_);
+        if (pd_hr < 0 || !pd_) return pd_hr < 0 ? pd_hr : E_OUTOFMEMORY;
         bool have_video = false, have_audio = false;   /* the first stream of each type plays */
         for (size_t i = 0; i < streams_.size(); i++) {
             bool video = streams_[i]->st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;

@@ -883,8 +883,8 @@ public:
         }
         if (hr < 0 || !mft) return hr < 0 ? hr : E_NOINTERFACE;
         if (!tt_probe_com_iface(mft, 26, true)) return E_INVALIDARG;
-        auto *ref = tt_mf_ifaces::ComRef<IMFTransform_>::adopt(mft);
         mft_refs.give(mft);
+        auto *ref = tt_mf_ifaces::ComRef<IMFTransform_>::adopt(mft);
         if (!ref) return E_OUTOFMEMORY;
         tt_mf_ifaces::IMFSourceReaderCallback2_ *cb2 = nullptr;
         {
