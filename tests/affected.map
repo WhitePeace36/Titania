@@ -15497,3 +15497,13 @@ src/websocket.cpp         ^(test_h16l_xml_1440|WinHTTP)\b
 src/xmllite.cpp           ^(test_h16l_xml_1440|p2_web_436|msxml)\b
 src/msxml.cpp             ^(test_h16l_xml_1440|msxml)\b
 src/webservices_xml.cpp   ^(test_h16l_xml_1440|webservices)\b
+# test_h16k_dw_1440: Hunt-16 P5A DirectWrite/UIA/RichEdit/GDI+ (H16K-3..7, H16K-10..11, H16K-17..18)
+tests/test_h16k_dw_1440.c ^test_h16k_dw_1440\b
+src/dwrite.cpp            ^test_h16k_dw_1440\b
+src/dwrite_layout.cpp     ^test_h16k_dw_1440\b
+src/dwrite_fallback.cpp   ^test_h16k_dw_1440\b
+src/dwrite_fontset.cpp    ^test_h16k_dw_1440\b
+src/uiautomation.cpp      ^test_h16k_dw_1440\b
+src/richedit.cpp          ^test_h16k_dw_1440\b
+src/gdiplus.cpp           ^test_h16k_dw_1440\b
+src/gdiplus_metafile.cpp  ^test_h16k_dw_1440\b

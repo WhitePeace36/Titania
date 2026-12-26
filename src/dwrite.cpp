@@ -186,6 +186,19 @@ template <class T> void dwrite_release_safe(T *p)
     tt::CallOut app;
     p->Release();
 }
+template <class T> struct SelfPin {
+    T *p;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit SelfPin(T *x)
+        : p(x), undo(nullptr, [](void *v) { static_cast<T *>(v)->Release(); })
+    {
+        p->AddRef();
+        undo.held(p);
+    }
+    __attribute__((always_inline)) ~SelfPin() { undo.end(); p->Release(); }
+    SelfPin(const SelfPin &) = delete;
+    SelfPin &operator=(const SelfPin &) = delete;
+};
 template <class T> class CallOutPtr {
     T *p_ = nullptr;
 public:
@@ -845,11 +858,18 @@ std::shared_ptr<FaceData> open_custom_stream_face(IDWriteFontFileLoader *ldr, co
         if (out_hr) *out_hr = E_INVALIDARG;
         return nullptr;
     }
-    CustomFaceKey ck{ ldr, key && key_size ? std::string((const char *)key, key_size) : std::string(), index };
+    struct StreamFaceHold { CustomFaceKey ck; std::shared_ptr<FaceData> d; };
+    auto *hold = new (std::nothrow) StreamFaceHold{ { ldr, key && key_size ? std::string((const char *)key, key_size) : std::string(), index }, {} };
+    if (!hold) {
+        if (out_hr) *out_hr = E_OUTOFMEMORY;
+        return nullptr;
+    }
+    std::unique_ptr<StreamFaceHold> hold_own(hold);
+    tt::UnwindUndo hold_undo(hold, [](void *hp) { delete static_cast<StreamFaceHold *>(hp); });
     {
         tt::ScopedLock l(custom_stream_face_lock);
         auto &m = custom_stream_faces();
-        auto it = m.find(ck);
+        auto it = m.find(hold->ck);
         if (it != m.end()) {
             if (auto sp = it->second.lock()) return sp;
             m.erase(it);
@@ -869,33 +889,32 @@ std::shared_ptr<FaceData> open_custom_stream_face(IDWriteFontFileLoader *ldr, co
         return nullptr;
     }
     UINT64 size = 0; const void *p = NULL; void *ctx = NULL;
-    std::shared_ptr<FaceData> d;
     {
         tt::UnwindUndo s_undo(s, [](void *sp) { dwrite_release_safe((IDWriteFontFileStream *)sp); });
         { tt::CallOut app; if (s->GetFileSize(&size)) size = 0; }
         if (size && size <= (UINT64)INT32_MAX) { tt::CallOut app; if (s->ReadFileFragment(&p, 0, size, &ctx)) p = NULL; }
         if (p) {
-            d = open_face_memory(p, (size_t)size, index, out_hr);
+            hold->d = open_face_memory(p, (size_t)size, index, out_hr);
             tt::CallOut app;
             s->ReleaseFileFragment(ctx);
         }
         s_undo.end();
     }
     dwrite_release_safe(s);
-    if (d) {
+    if (hold->d) {
         tt::ScopedLock l(custom_stream_face_lock);
         auto &m = custom_stream_faces();
         if (m.size() > 128) {
             for (auto it = m.begin(); it != m.end(); )
                 it = it->second.expired() ? m.erase(it) : std::next(it);
         }
-        auto it = m.find(ck);
+        auto it = m.find(hold->ck);
         if (it != m.end()) {
             if (auto sp = it->second.lock()) return sp;
         }
-        m[std::move(ck)] = d;
+        m[std::move(hold->ck)] = hold->d;
     }
-    return d;
+    return std::move(hold->d);
 }
 
 struct FontFile final : tt::LiveCom<FontFile, IDWriteFontFile> {
@@ -909,9 +928,10 @@ struct FontFile final : tt::LiveCom<FontFile, IDWriteFontFile> {
     {
         if (!l || !tt_mem_writable(l, sizeof *l)) return E_INVALIDARG;
         *l = NULL;
+        SelfPin<FontFile> self_pin(this);
         IDWriteFontFileLoader *p = loader ? loader.get() : (IDWriteFontFileLoader *)&local_loader;
         if (!dwrite_addref_safe(p)) return E_INVALIDARG;
-        *l = p;
+        if (!tt_poke(l, p)) { dwrite_release_safe(p); return E_INVALIDARG; }
         return S_OK;
     }
     /* the face for index i: local files open directly, others are read through their stream */
@@ -924,8 +944,12 @@ struct FontFile final : tt::LiveCom<FontFile, IDWriteFontFile> {
     }
     HRESULT WINAPI Analyze(BOOL *supported, int *file_type, int *face_type, UINT32 *faces) override
     {
-        if (!supported || !file_type || !face_type || !faces) return E_INVALIDARG;
+        if (!supported || !file_type || !face_type || !faces ||
+            !tt_mem_writable(supported, sizeof *supported) || !tt_mem_writable(file_type, sizeof *file_type) ||
+            !tt_mem_writable(face_type, sizeof *face_type) || !tt_mem_writable(faces, sizeof *faces))
+            return E_INVALIDARG;
         *supported = FALSE; *file_type = 0; *face_type = 6 /* DWRITE_FONT_FACE_TYPE_UNKNOWN */; *faces = 0;
+        SelfPin<FontFile> self_pin(this);
         HRESULT shr = S_OK;
         auto d = face(0, &shr);
         if (!d) return FAILED(shr) ? shr : S_OK;
@@ -942,11 +966,9 @@ struct FontFile final : tt::LiveCom<FontFile, IDWriteFontFile> {
                 nf = (UINT32)d->face->num_faces;
             }
         }
-        *supported = sup;
+        if (!tt_poke(supported, sup)) return E_INVALIDARG;
         if (!sup) return S_OK;
-        *file_type = ft;
-        *face_type = facet;
-        *faces = nf;
+        if (!tt_poke(file_type, ft) || !tt_poke(face_type, facet) || !tt_poke(faces, nf)) return E_INVALIDARG;
         return S_OK;
     }
 };
@@ -2606,16 +2628,18 @@ struct GlyphRunAnalysis final : tt::Com<GlyphRunAnalysis, IDWriteGlyphRunAnalysi
             *cleartype = is_grayscale ? 0.0f : 1.0f;
             return S_OK;
         }
-        if (!tt_probe_com_slots(p, is_grayscale ? std::initializer_list<size_t>{ 3, 4 } : std::initializer_list<size_t>{ 3, 4, 5 }))
+        bool gray = is_grayscale;
+        if (!tt_probe_com_slots(p, gray ? std::initializer_list<size_t>{ 3, 4 } : std::initializer_list<size_t>{ 3, 4, 5 }))
             return E_INVALIDARG;
+        SelfPin<GlyphRunAnalysis> self_pin(this);
         FLOAT g = 0.0f, c = 0.0f, ct = 0.0f;
         {
             tt::CallOut app;
             g = p->GetGamma();
             c = p->GetEnhancedContrast();
-            ct = is_grayscale ? 0.0f : p->GetClearTypeLevel();
+            ct = gray ? 0.0f : p->GetClearTypeLevel();
         }
-        *gamma = g; *contrast = c; *cleartype = ct;
+        if (!tt_poke(gamma, g) || !tt_poke(contrast, c) || !tt_poke(cleartype, ct)) return E_INVALIDARG;
         return S_OK;
     }
 };
@@ -2632,7 +2656,9 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE
     const DWRITE_GLYPH_RUN_ *run = &own;
     if (!run->fontFace || (run->glyphCount && !run->glyphIndices) ||
         mode < 1 || mode > 5 /* DEFAULT and OUTLINE are not rasterized */ || measuring < 0 || measuring > 2 ||
-        !isfinite(run->fontEmSize) || !isfinite(ppd) || !(run->fontEmSize >= 0) || !(ppd > 0))
+        !isfinite(run->fontEmSize) || !isfinite(ppd) || !(run->fontEmSize >= 0) || !(ppd > 0) ||
+        !isfinite(m.m11) || !isfinite(m.m12) || !isfinite(m.m21) || !isfinite(m.m22) ||
+        !isfinite(m.dx) || !isfinite(m.dy) || !isfinite(ox) || !isfinite(oy))
         return E_INVALIDARG;
     if (run->glyphCount > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
     auto ff = as_font_face(run->fontFace);
@@ -2692,7 +2718,13 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE
     if (px > 16384.0f) px = 16384.0f;
     FT_F26Dot6 char_sz = (FT_F26Dot6)lround(px * 64);
     if (char_sz <= 0) { *out = a; return S_OK; }
-    FT_Matrix fm = { (FT_Fixed)lround(m.m11 * 65536), (FT_Fixed)lround(-m.m21 * 65536), (FT_Fixed)lround(-m.m12 * 65536), (FT_Fixed)lround(m.m22 * 65536) };
+    auto clamp_fixed = [](double v) -> FT_Fixed {
+        double s = v * 65536.0;
+        if (s < -2147483000.0) s = -2147483000.0;
+        else if (s > 2147483000.0) s = 2147483000.0;
+        return (FT_Fixed)lround(s);
+    };
+    FT_Matrix fm = { clamp_fixed(m.m11), clamp_fixed(-m.m21), clamp_fixed(-m.m12), clamp_fixed(m.m22) };
     /* sideways glyphs turn a quarter left (y-up: (x, y) -> (-y, x)) about their vertical origin */
     bool side = run->isSideways;
     if (side) fm = { fm.xy, -fm.xx, fm.yy, -fm.yx };
@@ -2719,6 +2751,10 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE
             if (side) { gx += (FLOAT)gmet[i].verticalOriginY * unit; gy += gmet[i].advanceWidth * unit / 2; }   /* the glyph's own origin */
             /* device position of the glyph origin, split into whole pixels and a 26.6 remainder */
             double dx = (gx * m.m11 + gy * m.m21) * ppd + m.dx, dy = (gx * m.m12 + gy * m.m22) * ppd + m.dy;
+            if (!isfinite(dx) || !isfinite(dy) || dx < -2147483000.0 || dx > 2147483000.0 || dy < -2147483000.0 || dy > 2147483000.0) {
+                if (!rtl) pen += advance;
+                continue;
+            }
             double ix = floor(dx), iy = floor(dy);
             FT_Vector delta = { (FT_Pos)lround((dx - ix) * 64), (FT_Pos)lround(-(dy - iy) * 64) };
             FT_Set_Transform(f, &fm, &delta);
@@ -3364,10 +3400,12 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
                     HRESULT ghr;
                     { tt::CallOut app; ghr = en->GetCurrentFontFile(&file); }
                     if (ghr != S_OK || !file) continue;
-                    auto ff = as_font_file(file);
-                    if (!ff && !tt_probe_com_iface(file, 6, true)) {
-                        dwrite_release_safe(file);
-                        continue;
+                    {
+                        auto ff = as_font_file(file);
+                        if (!ff && !tt_probe_com_iface(file, 6, true)) {
+                            dwrite_release_safe(file);
+                            continue;
+                        }
                     }
                     {
                         tt::UnwindUndo file_undo(file, [](void *p) { dwrite_release_safe((IDWriteFontFile *)p); });
@@ -3376,11 +3414,16 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
                         { tt::CallOut app; ahr = file->Analyze(&ok, &ft, &fct, &faces); }
                         if (FAILED(ahr)) ok = FALSE;
                         for (UINT32 i = 0; ok && i < faces; i++) {
-                            auto d = open_font_file_face(file, (int)i);
-                            if (!d) break;
-                            FontEntry e;
-                            if (ff) e.path = ff->unix_path;
                             if (!dwrite_addref_safe(file)) break;
+                            std::shared_ptr<FaceData> d;
+                            {
+                                tt::UnwindUndo add_undo(file, [](void *p) { dwrite_release_safe((IDWriteFontFile *)p); });
+                                d = open_font_file_face(file, (int)i);
+                                add_undo.end();
+                            }
+                            if (!d) { dwrite_release_safe(file); break; }
+                            FontEntry e;
+                            if (auto own_ff = as_font_file(file)) e.path = own_ff->unix_path;
                             e.file = CallOutPtr<IDWriteFontFile>(file); e.index = (int)i;
                             tt::ScopedLock fl(d->lock);
                             if (i == 0 && d->face->num_faces > 0 && faces > (UINT32)d->face->num_faces)
@@ -3496,7 +3539,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         }
         file->loader = CallOutPtr<IDWriteFontFileLoader>(l);
         file->publish();
-        *f = file;
+        if (!tt_poke(f, static_cast<IDWriteFontFile *>(file))) { file->Release(); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT WINAPI CreateFontFace(int type, UINT32 n, IDWriteFontFile *const *files, UINT32 index, int sims, IDWriteFontFace **face) override
@@ -4262,10 +4305,13 @@ struct InMemoryFontFileLoader final : tt::Com<InMemoryFontFileLoader, IDWriteInM
         *fontfile = NULL;
         if (!factory || !tt_probe_com_slots(factory, { 8 }) || (data_size && (!data || !tt_mem_readable(data, data_size)))) return E_INVALIDARG;
         if (owner && !tt_probe_com_slots(owner, { 1, 2 }, false)) return E_INVALIDARG;
+        SelfPin<InMemoryFontFileLoader> self_pin(this);
+        if (owner && !dwrite_addref_safe(owner)) return E_INVALIDARG;
+        tt::UnwindUndo owner_undo(owner, [](void *p) { if (p) dwrite_release_safe((tt::IUnknown *)p); });
         auto buf = tt::try_make_shared<InMemBuffer>();
-        if (!buf) return E_OUTOFMEMORY;
+        if (!buf) { owner_undo.end(); if (owner) dwrite_release_safe(owner); return E_OUTOFMEMORY; }
         if (owner) {
-            if (!dwrite_addref_safe(owner)) return E_INVALIDARG;
+            owner_undo.end();
             buf->owner = CallOutPtr<tt::IUnknown>(owner);
             buf->ext_ptr = data;
             buf->ext_size = data_size;
@@ -4382,23 +4428,36 @@ struct RemoteFontFileLoader final : tt::Com<RemoteFontFileLoader, IDWriteRemoteF
     {
         if (!fontfile || !tt_mem_writable(fontfile, sizeof *fontfile)) return E_INVALIDARG;
         *fontfile = NULL;
-        ws b, f;
-        if (!factory || !tt_probe_com_slots(factory, { 8 }) ||
-            !file_url || !tt_read_guest_wstr(file_url, f, 32768) || f.empty() ||
-            !tt_read_guest_wstr(base_url, b, 32768, true))
-            return E_INVALIDARG;
-        ws full;
-        if (!b.empty()) {
-            if (f.find(u"://") != ws::npos) full = std::move(f);
-            else {
-                if (b.back() != u'/' && f[0] != u'/') b.push_back(u'/');
-                full = b + f;
+        SelfPin<RemoteFontFileLoader> self_pin(this);
+        WCHAR *key_buf = nullptr;
+        UINT32 key_bytes = 0;
+        {
+            ws b, f;
+            if (!factory || !tt_probe_com_slots(factory, { 8 }) ||
+                !file_url || !tt_read_guest_wstr(file_url, f, 32768) || f.empty() ||
+                !tt_read_guest_wstr(base_url, b, 32768, true))
+                return E_INVALIDARG;
+            ws full;
+            if (!b.empty()) {
+                if (f.find(u"://") != ws::npos) full = std::move(f);
+                else {
+                    if (b.back() != u'/' && f[0] != u'/') b.push_back(u'/');
+                    full = b + f;
+                }
+            } else {
+                full = std::move(f);
             }
-        } else {
-            full = std::move(f);
+            key_bytes = (UINT32)((full.size() + 1) * 2);
+            key_buf = (WCHAR *)malloc(key_bytes);
+            if (!key_buf) return E_OUTOFMEMORY;
+            memcpy(key_buf, full.c_str(), key_bytes);
         }
-        tt::CallOut app;
-        return factory->CreateCustomFontFileReference(full.c_str(), (UINT32)((full.size() + 1) * 2), this, fontfile);
+        tt::UnwindUndo key_undo(key_buf, free);
+        HRESULT hr;
+        { tt::CallOut app; hr = factory->CreateCustomFontFileReference(key_buf, key_bytes, this, fontfile); }
+        key_undo.end();
+        free(key_buf);
+        return hr;
     }
 };
 
@@ -4416,8 +4475,10 @@ struct FontResource final : tt::Com<FontResource, IDWriteFontResource> {
         if (!fontfile || !tt_mem_writable(fontfile, sizeof *fontfile)) return E_INVALIDARG;
         *fontfile = NULL;
         if (file) {
-            if (!dwrite_addref_safe(file.get())) return E_INVALIDARG;
-            *fontfile = file.get();
+            SelfPin<FontResource> self_pin(this);
+            IDWriteFontFile *fp = file.get();
+            if (!dwrite_addref_safe(fp)) return E_INVALIDARG;
+            if (!tt_poke(fontfile, fp)) { dwrite_release_safe(fp); return E_INVALIDARG; }
             return S_OK;
         }
         IDWriteFontFile *lf = dwrite_local_file(unix_path);

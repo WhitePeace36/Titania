@@ -13,6 +13,7 @@
 #include "dwrite.h"
 #include "util/call_refs.h"
 #include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/read_once.h"
 #include "util/try_shared.h"
@@ -77,6 +78,19 @@ struct Mapping {
 typedef std::vector<std::shared_ptr<const Mapping>> Mappings;
 
 static void com_release_app(void *p) { tt::AppCall app; ((tt::IUnknown *)p)->Release(); }
+template <class T> struct SelfPin {
+    T *p;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit SelfPin(T *x)
+        : p(x), undo(nullptr, [](void *v) { static_cast<T *>(v)->Release(); })
+    {
+        p->AddRef();
+        undo.held(p);
+    }
+    __attribute__((always_inline)) ~SelfPin() { undo.end(); p->Release(); }
+    SelfPin(const SelfPin &) = delete;
+    SelfPin &operator=(const SelfPin &) = delete;
+};
 
 IDWriteFont *family_font(IDWriteFontCollection *c, const WCHAR *family, int weight, int style, int stretch, tt::CallRefs &refs)
 {
@@ -110,8 +124,12 @@ struct ClusterText {
     std::vector<UINT32> cps;   /* without the default-ignorable ones and controls; empty: nothing to show */
     bool control = false;
     UINT32 ignorable = 0;      /* the first default-ignorable character that is no variation selector */
-    ClusterText(const char16_t *t, int32_t n)
+    ClusterText() = default;
+    void reset(const char16_t *t, int32_t n)
     {
+        cps.clear();
+        control = false;
+        ignorable = 0;
         for (int32_t i = 0; i < n;) {
             UChar32 c; U16_NEXT(t, i, n, c);
             int type = u_charType(c);
@@ -145,10 +163,20 @@ struct OpenFont {
 bool shows(const OpenFont &f, const ClusterText &c, bool whole)
 {
     if (!f.face) return false;
-    std::vector<UINT16> glyphs(whole ? c.cps.size() : 1);
+    size_t n = whole ? c.cps.size() : 1;
+    UINT16 sbuf[64];
+    UINT16 *g = sbuf;
+    if (n > 64) {
+        g = (UINT16 *)malloc(n * sizeof(UINT16));
+        if (!g) return false;
+    }
+    tt::UnwindUndo g_undo(g != sbuf ? g : nullptr, free);
     HRESULT hr;
-    { tt::AppCall app; hr = f.face->GetGlyphIndices(c.cps.data(), (UINT32)glyphs.size(), glyphs.data()); }
-    return !hr && std::find(glyphs.begin(), glyphs.end(), 0) == glyphs.end();
+    { tt::AppCall app; hr = f.face->GetGlyphIndices(c.cps.data(), (UINT32)n, g); }
+    g_undo.end();
+    bool ok = !hr && std::find(g, g + n, (UINT16)0) == g + n;
+    if (g != sbuf) free(g);
+    return ok;
 }
 
 /* which font a cluster goes to: the base font, family b of mapping a, or the system font a */
@@ -237,8 +265,19 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
     if (base_family && !tt_read_guest_wstr(base_family, base_fam, 4096)) return E_INVALIDARG;
     if (!len) return S_OK;
 
+    SelfPin<FontFallback> self_pin(this);
     tt::CallRefs refs;
-    Mapper m{ maps, std::move(base_fam), {}, weight, style, stretch, refs, {}, {} };
+    struct MapWork {
+        Mapper m;
+        tt::TryBuf tb;
+        std::vector<int32_t> ends;
+        ClusterText c;
+    };
+    auto *wk = new (std::nothrow) MapWork{ { maps, std::move(base_fam), {}, weight, style, stretch, refs, {}, {} }, {}, {}, {} };
+    if (!wk) return E_OUTOFMEMORY;
+    std::unique_ptr<MapWork> wk_own(wk);
+    tt::UnwindUndo wk_undo(wk, [](void *p) { delete static_cast<MapWork *>(p); });
+    Mapper &m = wk->m;
     const WCHAR *l = nullptr; UINT32 ln = 0;
     HRESULT lhr;
     { tt::AppCall app; lhr = src->GetLocaleName(pos, &ln, &l); }
@@ -254,31 +293,31 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
     bool first = true, done = false;
     for (UINT32 piece = 64; !done;) {
         UINT32 want = std::min(len - start, piece);
-        tt::TryBuf tb;
-        HRESULT fhr = dwrite_fetch_text(src, pos + start, want, tb);
+        wk->tb.drop_front(wk->tb.size());
+        HRESULT fhr = dwrite_fetch_text(src, pos + start, want, wk->tb);
         if (FAILED(fhr)) return fhr;
-        const char16_t *tdata = (const char16_t *)tb.data();
-        UINT32 tlen = (UINT32)(tb.size() / sizeof(char16_t));
+        const char16_t *tdata = (const char16_t *)wk->tb.data();
+        UINT32 tlen = (UINT32)(wk->tb.size() / sizeof(char16_t));
         bool cut = tlen == want && want < len - start;
         if (cut && tlen && U16_IS_LEAD(tdata[tlen - 1])) tlen--;   /* half a character would end the cluster before it */
         if (!tlen) break;
         UBreakIterator *bi = dwrite_char_breaks((const WCHAR *)tdata, tlen);
-        std::vector<int32_t> ends;   /* kept: the program's collections may use the thread's iterator too */
-        if (bi) for (int32_t b = ubrk_next(bi); b != UBRK_DONE; b = ubrk_next(bi)) ends.push_back(b);
-        if (ends.empty()) ends.push_back((int32_t)tlen);
-        if (cut && (ends.size() > 1 || piece < MAX_CLUSTER)) ends.pop_back();   /* the last cluster may go on after the piece */
+        wk->ends.clear();   /* kept: the program's collections may use the thread's iterator too */
+        if (bi) for (int32_t b = ubrk_next(bi); b != UBRK_DONE; b = ubrk_next(bi)) wk->ends.push_back(b);
+        if (wk->ends.empty()) wk->ends.push_back((int32_t)tlen);
+        if (cut && (wk->ends.size() > 1 || piece < MAX_CLUSTER)) wk->ends.pop_back();   /* the last cluster may go on after the piece */
         int32_t at = 0;
-        for (int32_t end : ends) {
-            ClusterText c(tdata + at, end - at);
-            if (!c.cps.empty()) {
-                Choice now = m.choose(c, true);
+        for (int32_t end : wk->ends) {
+            wk->c.reset(tdata + at, end - at);
+            if (!wk->c.cps.empty()) {
+                Choice now = m.choose(wk->c, true);
                 if (first) run = now;
                 else if (!(now == run)) { done = true; break; }
             } else if (first && m.base.face) {
                 UINT16 g = 0;
                 HRESULT ghr = S_OK;
-                if (!c.control && c.ignorable) { tt::AppCall app; ghr = m.base.face->GetGlyphIndices(&c.ignorable, 1, &g); }
-                if (c.control || (c.ignorable && !ghr && g)) run = { Choice::BASE };
+                if (!wk->c.control && wk->c.ignorable) { tt::AppCall app; ghr = m.base.face->GetGlyphIndices(&wk->c.ignorable, 1, &g); }
+                if (wk->c.control || (wk->c.ignorable && !ghr && g)) run = { Choice::BASE };
             }
             first = false;
             at = end;
@@ -296,10 +335,15 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
     case Choice::MAPPED: out_scale = maps[run.a]->scale; [[fallthrough]];
     case Choice::SYSTEM: chosen = m.open(run).font; break;
     }
-    if (chosen) { tt::AppCall app; chosen->AddRef(); }
-    *mapped_len = start;
-    *scale = out_scale;
-    *mapped_font = chosen;
+    if (chosen) {
+        if (!tt_probe_com_slots(chosen, { 1 }, false)) return E_INVALIDARG;
+        tt::AppCall app;
+        chosen->AddRef();
+    }
+    if (!tt_poke(mapped_len, start) || !tt_poke(scale, out_scale) || !tt_poke(mapped_font, chosen)) {
+        if (chosen && tt_probe_com_slots(chosen, { 2 }, false)) com_release_app(chosen);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -319,6 +363,7 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
         return E_INVALIDARG;
     int weight = 400, stretch = 5, style = 0;
     dwrite_axes_to_wss(axis_values, num_values, &weight, &stretch, &style);
+    SelfPin<FontFallback> self_pin(this);
     tt::CallRefs refs;
     IDWriteFont *font = nullptr;
     HRESULT hr = MapCharacters(src, pos, len, base_coll, family_name, weight, style, stretch, mapped_len, &font, scale);
@@ -333,7 +378,11 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
     void *p = nullptr;
     { tt::AppCall app; hr = face->QueryInterface(IID_IDWriteFontFace5, &p); }
     if (FAILED(hr)) return hr;
-    *fontface = static_cast<IDWriteFontFace5 *>(p);
+    auto *ff5 = static_cast<IDWriteFontFace5 *>(p);
+    if (!tt_poke(fontface, ff5)) {
+        if (ff5 && tt_probe_com_slots(ff5, { 2 }, false)) com_release_app(ff5);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -381,6 +430,7 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
         if (locale) m.locale.assign((const char16_t *)locale, loc_len);
         if (base_family) m.base_family.assign((const char16_t *)base_family, base_len);
         m.scale = scale;
+        SelfPin<FallbackBuilder> self_pin(this);
         if (coll) {
             if (!tt_probe_com_slots(coll, { 2, 4, 5 })) return E_INVALIDARG;
             tt::UnwindUndo raw_undo(raw, [](void *p) { delete (Mapping *)p; });

@@ -11,6 +11,7 @@
 #include "gdiplus.h"
 #include "util/call_refs.h"
 #include "util/dib.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/read_once.h"
 #include "util/rwlock.h"
@@ -707,7 +708,11 @@ static WINAPI GpStatus tt_GdipLoadImageFromStream(IStream_ *s, GpImage **out)
     } else if (((GpStatus (WINAPI *)(IStream_ *, GpBitmap **))gp_api("gdiplus", "GdipCreateMetafileFromStream"))(s, &b) == Ok) {
         st = Ok;   /* EMF/WMF */
     }
-    *out = st == Ok ? b : nullptr;
+    GpImage *res = st == Ok ? static_cast<GpImage *>(b) : nullptr;
+    if (!tt_poke(out, res)) {
+        if (res) tt_GdipDisposeImage(res);
+        return InvalidParameter;
+    }
     return st;
 }
 static WINAPI GpStatus tt_GdipCreateBitmapFromStream(IStream_ *s, GpBitmap **out)
@@ -722,7 +727,11 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromStream(IStream_ *s, GpBitmap **out
         b->src_stream = s;
         b_undo.end();
     }
-    *out = st == Ok ? b : nullptr;
+    GpBitmap *res = st == Ok ? b : nullptr;
+    if (!tt_poke(out, res)) {
+        if (res) tt_GdipDisposeImage(res);
+        return InvalidParameter;
+    }
     return st;
 }
 static WINAPI GpStatus tt_GdipLoadImageFromFile(const WCHAR *name, GpImage **out)
@@ -794,9 +803,16 @@ GpStatus gp_bitmap_clone_area(GpBitmap *src, const GpRect &rc, GpBitmap **out)
         return InvalidParameter;
     return tt_GdipCloneBitmapAreaI(rc.X, rc.Y, rc.Width, rc.Height, src->fmt, src, out);
 }
+static INT safe_lrintf(REAL v)
+{
+    if (isnan(v)) return -1;
+    if (v <= -2147483520.0f) return INT_MIN;
+    if (v >= 2147483520.0f) return INT_MAX;
+    return (INT)lrintf(v);
+}
 static WINAPI GpStatus tt_GdipCloneBitmapArea(REAL x, REAL y, REAL w, REAL h, PixelFormat fmt, GpBitmap *src, GpBitmap **out)
 {
-    return tt_GdipCloneBitmapAreaI((INT)lrintf(x), (INT)lrintf(y), (INT)lrintf(w), (INT)lrintf(h), fmt, src, out);
+    return tt_GdipCloneBitmapAreaI(safe_lrintf(x), safe_lrintf(y), safe_lrintf(w), safe_lrintf(h), fmt, src, out);
 }
 static WINAPI GpStatus tt_GdipDisposeImage(GpImage *img)
 {
@@ -1478,12 +1494,12 @@ GpStatus gp_save_add(GpBitmap *b, GpBitmap *add, const void *params)
 }
 static WINAPI GpStatus tt_GdipSaveImageToStream(GpImage *img, IStream_ *s, const GUID *clsid, const EncoderParameters_ *params)
 {
-    if (!img || !s || !clsid) return InvalidParameter;
+    if (!gp_obj_valid(img, GP_KIND_IMAGE) || !s || !clsid) return InvalidParameter;
     return encode((GpBitmap *)img, s, clsid, params);
 }
 static WINAPI GpStatus tt_GdipSaveImageToFile(GpImage *img, const WCHAR *name, const GUID *clsid, const EncoderParameters_ *params)
 {
-    if (!img || !name || !clsid || !tt_mem_readable(clsid, sizeof(*clsid))) return InvalidParameter;
+    if (!gp_obj_valid(img, GP_KIND_IMAGE) || !name || !clsid || !tt_mem_readable(clsid, sizeof(*clsid))) return InvalidParameter;
     close_enc((GpBitmap *)img);
     /* the file first, as Windows: a path that cannot be created is Win32Error whatever the encoder (oracle
      * p14.gfx.gdip.save_bogus_encoder); an unknown encoder is then UnknownImageFormat from encode() */

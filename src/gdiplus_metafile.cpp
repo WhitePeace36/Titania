@@ -14,6 +14,7 @@
 #include "istream.h"
 #include "util/code_ptr.h"
 #include "util/endian.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
@@ -311,6 +312,13 @@ struct GpMeta {
 namespace {
 GpMeta *meta_of(GpImage *img) { return img && img->type == ImageTypeMetafile ? ((GpBitmap *)img)->meta : nullptr; }
 INT round_i(double v) { return to_int(floor(v + 0.5)); }
+LONG clamp_round_long(double v)
+{
+    if (isnan(v)) return 0;
+    if (v <= -2147483648.0) return INT_MIN;
+    if (v >= 2147483647.0) return INT_MAX;
+    return (LONG)llround(v);
+}
 
 bool fits_i16(REAL v) { return isfinite(v) && v >= -32768.0f && v <= 32767.0f && v == (REAL)(int16_t)v; }
 bool rect_fits_i16(const GpRectF &r) { return fits_i16(r.X) && fits_i16(r.Y) && fits_i16(r.Width) && fits_i16(r.Height); }
@@ -1466,8 +1474,8 @@ void meta_rec_fill_rects(GpGraphics *g, const GpBrush *br, const GpRectF *r, INT
             if (hb) {
                 HANDLE ob = gd.SelectObject(m->rec_dc, hb);
                 for (INT i = 0; i < n; i++) {
-                    int x = (int)lroundf(r[i].X), y = (int)lroundf(r[i].Y);
-                    int w = (int)lroundf(r[i].Width), h = (int)lroundf(r[i].Height);
+                    int x = (int)clamp_round_long(r[i].X), y = (int)clamp_round_long(r[i].Y);
+                    int w = (int)clamp_round_long(r[i].Width), h = (int)clamp_round_long(r[i].Height);
                     if (w > 0 && h > 0) gd.PatBlt(m->rec_dc, x, y, w, h, 0x00F00021u /* PATCOPY */);
                 }
                 gd.SelectObject(m->rec_dc, ob);
@@ -1550,11 +1558,12 @@ void meta_rec_draw_lines(GpGraphics *g, const GpPen *pen, const GpPointF *pts, I
         gd.ModifyWorldTransform(dc, &id, 2 /* MWT_LEFTMULTIPLY */);
         DWORD c = ((pen->brush.color >> 16) & 0xff) | (pen->brush.color & 0xff00) | ((pen->brush.color & 0xff) << 16);
         LOGBRUSH_ lb = { 0 /* BS_SOLID */, c, 0 };
-        HANDLE hp = gd.ExtCreatePen(0x10000 /* PS_GEOMETRIC */ | 0 /* PS_SOLID */, std::max<DWORD>(1, (DWORD)lrintf(pen->width)), &lb, 0, nullptr);
+        DWORD pw = (isfinite(pen->width) && pen->width > 1.0f) ? (pen->width >= 1000000.0f ? 1000000u : (DWORD)lrintf(pen->width)) : 1u;
+        HANDLE hp = gd.ExtCreatePen(0x10000 /* PS_GEOMETRIC */ | 0 /* PS_SOLID */, pw, &lb, 0, nullptr);
         HANDLE op = gd.SelectObject(dc, hp);
         HANDLE ob = gd.SelectObject(dc, gd.GetStockObject(5 /* NULL_BRUSH */));
         std::vector<POINT_> ip((size_t)n);
-        for (INT i = 0; i < n; i++) ip[(size_t)i] = { (LONG)lrintf(pts[i].X), (LONG)lrintf(pts[i].Y) };
+        for (INT i = 0; i < n; i++) ip[(size_t)i] = { clamp_round_long(pts[i].X), clamp_round_long(pts[i].Y) };
         gd.Polyline(dc, ip.data(), n);
         gd.SelectObject(dc, op);
         gd.SelectObject(dc, ob);
@@ -1737,8 +1746,8 @@ void gp_meta_end_recording(GpBitmap *b)
                 }
                 if (have && x1 > x0 && y1 > y0) {
                     RECTL_ nb = { (LONG)floor(x0), (LONG)floor(y0), (LONG)ceil(x1) - 1, (LONG)ceil(y1) - 1 };
-                    RECTL_ nf = { (LONG)llround(x0 * 2540.0 / dpix), (LONG)llround(y0 * 2540.0 / dpiy),
-                                  (LONG)llround(x1 * 2540.0 / dpix), (LONG)llround(y1 * 2540.0 / dpiy) };
+                    RECTL_ nf = { clamp_round_long(x0 * 2540.0 / dpix), clamp_round_long(y0 * 2540.0 / dpiy),
+                                  clamp_round_long(x1 * 2540.0 / dpix), clamp_round_long(y1 * 2540.0 / dpiy) };
                     memcpy(bits.p + 8, &nb, 16);
                     memcpy(bits.p + 24, &nf, 16);
                     HANDLE fixed = g.SetEnhMetaFileBits(n, bits.p);
@@ -1836,7 +1845,7 @@ static WINAPI GpStatus tt_GdipCreateMetafileFromWmf(HANDLE wmf, BOOL del, const 
 static WINAPI GpStatus tt_GdipCreateMetafileFromWmfFile(const WCHAR *file, const WmfPlaceable_ *pl, GpBitmap **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out) return InvalidParameter;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     *out = nullptr;
     if (!file) return InvalidParameter;
     wic_buf v;
@@ -1852,7 +1861,7 @@ static WINAPI GpStatus tt_GdipCreateMetafileFromWmfFile(const WCHAR *file, const
 static WINAPI GpStatus tt_GdipCreateMetafileFromFile(const WCHAR *file, GpBitmap **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out) return InvalidParameter;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     *out = nullptr;
     if (!file) return InvalidParameter;
     wic_buf v;
@@ -1862,19 +1871,26 @@ static WINAPI GpStatus tt_GdipCreateMetafileFromFile(const WCHAR *file, GpBitmap
 static WINAPI GpStatus tt_GdipCreateMetafileFromStream(IStream_ *s, GpBitmap **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out) return InvalidParameter;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     *out = nullptr;
     if (!s) return InvalidParameter;
     wic_buf v;
     if (GpStatus st = read_stream(s, v)) return st;
-    return from_bytes(v.p, v.n, out);
+    GpBitmap *res = nullptr;
+    GpStatus st = from_bytes(v.p, v.n, &res);
+    if (st != Ok) return st;
+    if (!tt_poke(out, res)) { delete res; return InvalidParameter; }
+    return Ok;
 }
 
 /* ================================================================== recording */
 static GpStatus record(const WCHAR *file, IStream_ *stream, HDC ref, INT type, const GpRectF *fr, INT unit, const WCHAR *desc, GpBitmap **out)
 {
-    if (!out) return InvalidParameter;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     *out = nullptr;
+    if (fr && !tt_mem_readable(fr, sizeof(*fr))) return InvalidParameter;
+    GpRectF fr_val = {};
+    if (fr) memcpy(&fr_val, fr, sizeof(fr_val));
     if (stream && !tt_probe_com_iface(stream, 14, true)) return InvalidParameter;
     if (!ref || type < EmfTypeEmfOnly || type > EmfTypeEmfPlusDual) return InvalidParameter;
     const Gdi &g = gdi();
@@ -1894,7 +1910,10 @@ static GpStatus record(const WCHAR *file, IStream_ *stream, HDC ref, INT type, c
         case FrameGdi: fx = fy = 1; break;
         default: return InvalidParameter;
         }
-        frame = RECTL_{ (LONG)lrintf(fr->X * fx), (LONG)lrintf(fr->Y * fy), (LONG)lrintf((fr->X + fr->Width) * fx), (LONG)lrintf((fr->Y + fr->Height) * fy) };
+        if (!isfinite(fr_val.X) || !isfinite(fr_val.Y) || !isfinite(fr_val.Width) || !isfinite(fr_val.Height))
+            return GenericError;
+        frame = RECTL_{ clamp_round_long((double)fr_val.X * fx), clamp_round_long((double)fr_val.Y * fy),
+                        clamp_round_long(((double)fr_val.X + fr_val.Width) * fx), clamp_round_long(((double)fr_val.Y + fr_val.Height) * fy) };
         if (frame.right <= frame.left || frame.bottom <= frame.top) return GenericError;
     }
     UINT mtype = (type == EmfTypeEmfPlusOnly) ? MetafileTypeEmfPlusOnly : (type == EmfTypeEmfPlusDual) ? MetafileTypeEmfPlusDual : MetafileTypeEmf;
@@ -1943,7 +1962,7 @@ static GpStatus record(const WCHAR *file, IStream_ *stream, HDC ref, INT type, c
         emit_ep(m, EmfPlusHeader, (type == EmfTypeEmfPlusDual) ? 1u : 0u, hb.v.data(), (UINT)hb.v.size());
     }
     b->flags &= ~0x40000u;
-    *out = b;
+    if (!tt_poke(out, b)) { delete b; return InvalidParameter; }
     return Ok;
 }
 static GpRectF rectf(const GpRect *r) { return GpRectF{ (REAL)r->X, (REAL)r->Y, (REAL)r->Width, (REAL)r->Height }; }
@@ -1962,7 +1981,7 @@ static WINAPI GpStatus tt_GdipRecordMetafileI(HDC ref, INT type, const GpRect *f
 static WINAPI GpStatus tt_GdipRecordMetafileFileName(const WCHAR *file, HDC ref, INT type, const GpRectF *fr, INT unit, const WCHAR *desc, GpBitmap **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out) return InvalidParameter;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     *out = nullptr;
     if (!file) return InvalidParameter;
     return record(file, nullptr, ref, type, fr, unit, desc, out);
@@ -1978,7 +1997,7 @@ static WINAPI GpStatus tt_GdipRecordMetafileFileNameI(const WCHAR *file, HDC ref
 static WINAPI GpStatus tt_GdipRecordMetafileStream(IStream_ *s, HDC ref, INT type, const GpRectF *fr, INT unit, const WCHAR *desc, GpBitmap **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out) return InvalidParameter;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     *out = nullptr;
     if (!s) return InvalidParameter;
     return record(nullptr, s, ref, type, fr, unit, desc, out);
@@ -2154,7 +2173,7 @@ static WINAPI GpStatus tt_GdipConvertToEmfPlusToStream(const GpGraphics *g, GpIm
         delete res;
         return !v.p && n ? OutOfMemory : Win32Error;
     }
-    *out = res;
+    if (!tt_poke(out, res)) { delete res; return InvalidParameter; }
     return Ok;
 }
 

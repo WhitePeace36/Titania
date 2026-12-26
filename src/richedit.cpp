@@ -291,9 +291,12 @@ void re_ole_release_item(re_ole_item &it)
 {
     tt::IUnknown *o = it.poleobj, *s = it.pstg, *site = it.polesite;
     it.poleobj = it.pstg = it.polesite = nullptr;
-    if (o && tt_probe_com_iface(o, 3, true)) { tt::AppCall app; o->Release(); }
-    if (s && tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); }
-    if (site && tt_probe_com_iface(site, 3, true)) { tt::AppCall app; site->Release(); }
+    auto rel = [](void *p) { if (p && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; ((tt::IUnknown *)p)->Release(); } };
+    tt::UnwindUndo site_u(site, rel);
+    tt::UnwindUndo s_u(s, rel);
+    rel(o);
+    s_u.end(); rel(s);
+    site_u.end(); rel(site);
 }
 void re_ole_entry_addref(re_ole_entry *en) { if (en) en->ref++; }
 void re_ole_entry_drop(re_ole_entry *en, std::vector<re_ole_item> &dead)
@@ -301,6 +304,15 @@ void re_ole_entry_drop(re_ole_entry *en, std::vector<re_ole_item> &dead)
     if (en && --en->ref == 0) {
         dead.push_back(en->item);
         delete en;
+    }
+}
+void re_ole_entry_release_now(void *p)
+{
+    auto *en = static_cast<re_ole_entry *>(p);
+    if (en && --en->ref == 0) {
+        re_ole_item it = en->item;
+        delete en;
+        re_ole_release_item(it);
     }
 }
 void re_ole_detach_vec(std::vector<re_ole_entry *> &v, std::vector<re_ole_item> &dead)
@@ -325,11 +337,21 @@ struct DeadOleGuard {
     std::vector<re_ole_item> *heap_items;
     std::vector<re_ole_item> fallback;
     tt::UnwindUndo guard;
+    static void drain(std::vector<re_ole_item> &v)
+    {
+        while (!v.empty()) {
+            re_ole_item it = v.back();
+            v.pop_back();
+            re_ole_release_item(it);
+        }
+    }
     static void cleanup(void *p)
     {
         auto *v = static_cast<std::vector<re_ole_item> *>(p);
         if (!v) return;
-        re_ole_release_items(*v);
+        tt::UnwindUndo retry(v, cleanup);
+        drain(*v);
+        retry.end();
         delete v;
     }
     __attribute__((always_inline)) DeadOleGuard()
@@ -339,8 +361,8 @@ struct DeadOleGuard {
     __attribute__((always_inline)) void flush()
     {
         guard.end();
-        if (heap_items) { cleanup(heap_items); heap_items = nullptr; }
-        else re_ole_release_items(fallback);
+        if (heap_items) { auto *v = heap_items; heap_items = nullptr; cleanup(v); }
+        else drain(fallback);
     }
     __attribute__((always_inline)) ~DeadOleGuard() { flush(); }
     DeadOleGuard(const DeadOleGuard &) = delete;
@@ -7624,6 +7646,9 @@ HRESULT WINAPI ole_GetObject(re_IRichEditOle *iface, LONG iob, void *p, DWORD fl
     if (in_reo.cbStruct != sizeof(tt_tom::REOBJECT_)) return E_INVALIDARG;
     re *e = iface->ed;
     if (!e || e->dead) return E_CO_RELEASED;
+    ReOuterPin outer_pin(iface->outer);
+    e = iface->ed;
+    if (!e || e->dead) return E_CO_RELEASED;
     LONG idx = -1, cp = 0;
     if (iob == -2 /* REO_IOB_USE_CP */) {
         LONG cur = 0;
@@ -7653,7 +7678,10 @@ HRESULT WINAPI ole_GetObject(re_IRichEditOle *iface, LONG iob, void *p, DWORD fl
         }
     }
     if (idx < 0 || (size_t)idx >= e->ole_objs.size()) return E_INVALIDARG;
-    re_ole_item it = e->ole_objs[(size_t)idx] ? e->ole_objs[(size_t)idx]->item : re_ole_item{};
+    re_ole_entry *en = e->ole_objs[(size_t)idx];
+    re_ole_item it = en ? en->item : re_ole_item{};
+    re_ole_entry_addref(en);
+    tt::UnwindUndo en_undo(en, re_ole_entry_release_now);
     tt_tom::REOBJECT_ out = in_reo;
     out.cp = cp;
     out.clsid = it.clsid;
@@ -7665,11 +7693,25 @@ HRESULT WINAPI ole_GetObject(re_IRichEditOle *iface, LONG iob, void *p, DWORD fl
     out.dvaspect = it.dvaspect;
     out.dwFlags = it.flags;
     out.dwUser = it.user;
-    memcpy(p, &out, sizeof(out));
-    if (out.poleobj && tt_probe_com_iface(out.poleobj, 3, true)) { tt::AppCall app; ((tt::IUnknown *)out.poleobj)->AddRef(); }
-    if (out.pstg && tt_probe_com_iface(out.pstg, 3, true)) { tt::AppCall app; ((tt::IUnknown *)out.pstg)->AddRef(); }
-    if (out.polesite && tt_probe_com_iface(out.polesite, 3, true)) { tt::AppCall app; ((tt::IUnknown *)out.polesite)->AddRef(); }
-    return S_OK;
+    auto safe_rel = [](void *q) { if (q && tt_probe_com_iface(q, 3, true)) { tt::AppCall app; ((tt::IUnknown *)q)->Release(); } };
+    tt::UnwindUndo r1((void *)nullptr, safe_rel);
+    tt::UnwindUndo r2((void *)nullptr, safe_rel);
+    tt::UnwindUndo r3((void *)nullptr, safe_rel);
+    bool g1 = false, g2 = false, g3 = false;
+    if (out.poleobj && tt_probe_com_iface(out.poleobj, 3, true)) { { tt::AppCall app; ((tt::IUnknown *)out.poleobj)->AddRef(); } r1.held(out.poleobj); g1 = true; }
+    if (out.pstg && tt_probe_com_iface(out.pstg, 3, true)) { { tt::AppCall app; ((tt::IUnknown *)out.pstg)->AddRef(); } r2.held(out.pstg); g2 = true; }
+    if (out.polesite && tt_probe_com_iface(out.polesite, 3, true)) { { tt::AppCall app; ((tt::IUnknown *)out.polesite)->AddRef(); } r3.held(out.polesite); g3 = true; }
+    bool ok = tt_poke_copy(p, &out, sizeof(out));
+    if (ok) {
+        r3.end(); r2.end(); r1.end();
+    } else {
+        r3.end(); if (g3) safe_rel(out.polesite);
+        r2.end(); if (g2) safe_rel(out.pstg);
+        r1.end(); if (g1) safe_rel(out.poleobj);
+    }
+    en_undo.end();
+    re_ole_entry_release_now(en);
+    return ok ? S_OK : E_INVALIDARG;
 }
 HRESULT WINAPI ole_InsertObject(re_IRichEditOle *iface, void *p)
 {
@@ -8238,19 +8280,27 @@ void re_ole_cleanup(re *e)
         h->ole_iface.ed = nullptr;
         if (h->doc_iface) h->doc_iface->ed = nullptr;
     }
-    std::vector<re_ole_item> dead;
-    re_ole_detach_vec(e->ole_objs, dead);
-    re_ole_detach_snaps(e->undo, dead);
-    re_ole_detach_snaps(e->redo, dead);
     tt::IUnknown *cb = e->ole_cb;
     e->ole_cb = nullptr;
     tt::IUnknown *mf = e->msg_filter;
     e->msg_filter = nullptr;
+    auto rel_unk = [](void *p) { if (p && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; ((tt::IUnknown *)p)->Release(); } };
+    auto rel_host = [](void *p) { if (p) { auto *x = (re_ole_host *)p; x->unk.lpVtbl->Release(&x->unk); } };
+    tt::UnwindUndo h_undo(h, rel_host);
+    tt::UnwindUndo mf_undo(mf, rel_unk);
+    tt::UnwindUndo cb_undo(cb, rel_unk);
+    DeadOleGuard dead;
+    re_ole_detach_vec(e->ole_objs, dead.vec());
+    re_ole_detach_snaps(e->undo, dead.vec());
+    re_ole_detach_snaps(e->redo, dead.vec());
     if (sel) sel->Release();
-    re_ole_release_items(dead);
-    if (cb && tt_probe_com_iface(cb, 3, true)) { tt::AppCall app; cb->Release(); }
-    if (mf && tt_probe_com_iface(mf, 3, true)) { tt::AppCall app; mf->Release(); }
-    if (h) h->unk.lpVtbl->Release(&h->unk);
+    dead.flush();
+    cb_undo.end();
+    rel_unk(cb);
+    mf_undo.end();
+    rel_unk(mf);
+    h_undo.end();
+    rel_host(h);
 }
 
 LRESULT re_selection_type(re *e)
