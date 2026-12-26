@@ -19,6 +19,7 @@
 #include "util/handle_rights.h"
 #include "util/rwlock.h"
 #include "util/named_object.h"
+#include "util/try_shared.h"
 #include "util/unwind_lock.h"
 #include "xwindow.h"
 #include "com.h"
@@ -1343,7 +1344,12 @@ static std::shared_ptr<kmt_mutex_obj> kmt_mutex_create_shm(uint64_t initial_key,
     __atomic_store_n(&shm->version, KMT_KM_SHM_VERSION, __ATOMIC_RELEASE);
     __atomic_store_n(&shm->magic, KMT_KM_SHM_MAGIC, __ATOMIC_RELEASE);
 
-    auto obj = std::make_shared<kmt_mutex_obj>();
+    auto obj = tt::try_make_shared<kmt_mutex_obj>();
+    if (!obj) {
+        munmap(map, KMT_KM_SHM_SIZE);
+        close(fd);
+        return nullptr;
+    }
     obj->shm_fd = fd;
     obj->shm = shm;
     obj->nt_shared = nt_shared;
@@ -1371,7 +1377,12 @@ static std::shared_ptr<kmt_mutex_obj> kmt_mutex_attach_shm(int fd, std::vector<B
         close(fd);
         return nullptr;
     }
-    auto obj = std::make_shared<kmt_mutex_obj>();
+    auto obj = tt::try_make_shared<kmt_mutex_obj>();
+    if (!obj) {
+        munmap(map, KMT_KM_SHM_SIZE);
+        close(fd);
+        return nullptr;
+    }
     obj->shm_fd = fd;
     obj->shm = shm;
     obj->nt_shared = true;
@@ -1381,7 +1392,8 @@ static std::shared_ptr<kmt_mutex_obj> kmt_mutex_attach_shm(int fd, std::vector<B
 
 static std::shared_ptr<kmt_fence_map> kmt_fence_map_create(uint64_t initial)
 {
-    auto m = std::make_shared<kmt_fence_map>();
+    auto m = tt::try_make_shared<kmt_fence_map>();
+    if (!m) return nullptr;
     m->p = (kmt_fence_shm *)kmt_page_create("kmt_fence", KMT_FS_SIZE, &m->fd);
     if (!m->p) return nullptr;
     m->p->fence_value = initial;
@@ -1393,7 +1405,12 @@ static std::shared_ptr<kmt_fence_map> kmt_fence_map_attach(int fd)
 {
     void *p = kmt_page_attach(fd, KMT_FS_SIZE);
     if (!p) return nullptr;
-    auto m = std::make_shared<kmt_fence_map>();
+    auto m = tt::try_make_shared<kmt_fence_map>();
+    if (!m) {
+        munmap(p, KMT_FS_SIZE);
+        close(fd);
+        return nullptr;
+    }
     m->p = (kmt_fence_shm *)p;
     m->fd = fd;
     if (__atomic_load_n(&m->p->magic, __ATOMIC_ACQUIRE) != KMT_FS_MAGIC) return nullptr;
@@ -2597,12 +2614,14 @@ static WINAPI NTSTATUS tt_D3DKMTCreateDevice(void *p)
     if (!kmt_find_open_adapter(d.hAdapter, &ent)) return KMT_STATUS_INVALID_PARAMETER;
 
     kmt_state *st = kmt();
+    auto alive = tt::try_make_shared<bool>(true);
+    if (!alive) return KMT_STATUS_NO_MEMORY;
     UINT hdev = 0;
     {
         tt::ScopedWrLock l(st->lock);
         hdev = alloc_handle_locked(st);
         if (!hdev) return KMT_STATUS_NO_MEMORY;
-        st->devices.push_back({ hdev, ent.adapter_idx, { ent.ad.luid_low, ent.ad.luid_high }, ent.ad.num_sources, KMT_DEFAULT_QUEUED_PRESENT_LIMIT, std::make_shared<bool>(true) });
+        st->devices.push_back({ hdev, ent.adapter_idx, { ent.ad.luid_low, ent.ad.luid_high }, ent.ad.num_sources, KMT_DEFAULT_QUEUED_PRESENT_LIMIT, std::move(alive) });
         kmt_fast_devices_rebuild_locked(st);
     }
     d.hDevice = hdev;
@@ -3887,7 +3906,8 @@ static NTSTATUS kmt_create_sync_impl(KMT_CREATESYNCHRONIZATIONOBJECT2 &d)
             return KMT_STATUS_INVALID_PARAMETER;
     }
 
-    auto obj = std::make_shared<kmt_sync_obj>();
+    auto obj = tt::try_make_shared<kmt_sync_obj>();
+    if (!obj) return KMT_STATUS_NO_MEMORY;
     obj->type = d.Info.Type;
     obj->shared = shared;
     obj->nt_shared = nt_shared;
@@ -3905,6 +3925,8 @@ static NTSTATUS kmt_create_sync_impl(KMT_CREATESYNCHRONIZATIONOBJECT2 &d)
         if (!obj->shm || !kmt_fence_watch_add(obj->shm)) return KMT_STATUS_NO_MEMORY;
     }
 
+    auto alive = tt::try_make_shared<bool>(true);
+    if (!alive) return KMT_STATUS_NO_MEMORY;
     kmt_state *st = kmt();
     UINT h_local = 0, h_global = 0;
     if (shared && !nt_shared) {
@@ -3921,7 +3943,7 @@ static NTSTATUS kmt_create_sync_impl(KMT_CREATESYNCHRONIZATIONOBJECT2 &d)
                 obj->global_handle = h_global;
                 st->global_syncs[h_global] = obj;
             }
-            st->syncs[h_local] = { h_local, d.hDevice, d.Info.Flags, obj, std::make_shared<bool>(true) };
+            st->syncs[h_local] = { h_local, d.hDevice, d.Info.Flags, obj, std::move(alive) };
             kmt_fast_syncs_rebuild_locked(st);
         }
     }
@@ -4085,7 +4107,8 @@ static WINAPI NTSTATUS tt_D3DKMTOpenSynchronizationObject(void *p)
             kmt_gsync_rec rec = {};
             if (kmt_gsync_read(path, &rec) && rec.type >= KMT_SYNC_MUTEX && rec.type <= KMT_SYNC_PERIODIC_MONITORED_FENCE) {
                 if (tt_proc_alive((pid_t)rec.pid, rec.proc_start)) {
-                    obj = std::make_shared<kmt_sync_obj>();
+                    obj = tt::try_make_shared<kmt_sync_obj>();
+                    if (!obj) return KMT_STATUS_NO_MEMORY;
                     obj->type = rec.type;
                     obj->shared = true;
                     obj->global_handle = d.hSharedHandle;
@@ -4094,12 +4117,14 @@ static WINAPI NTSTATUS tt_D3DKMTOpenSynchronizationObject(void *p)
         }
     }
     if (!obj) return KMT_STATUS_INVALID_PARAMETER;
+    auto alive = tt::try_make_shared<bool>(true);
+    if (!alive) return KMT_STATUS_NO_MEMORY;
     UINT h_local = 0;
     {
         tt::ScopedWrLock l(st->lock);
         h_local = alloc_handle_locked(st);
         if (!h_local) return KMT_STATUS_NO_MEMORY;
-        st->syncs[h_local] = { h_local, 0, KMT_SYNC_FLAG_SHARED, obj, std::make_shared<bool>(true) };
+        st->syncs[h_local] = { h_local, 0, KMT_SYNC_FLAG_SHARED, obj, std::move(alive) };
         kmt_fast_syncs_rebuild_locked(st);
     }
     d.hSyncObject = h_local;
@@ -4121,12 +4146,14 @@ static WINAPI NTSTATUS tt_D3DKMTOpenSyncObjectFromNtHandle(void *p)
     if (!bundle->sync) return KMT_STATUS_OBJECT_TYPE_MISMATCH;
 
     kmt_state *st = kmt();
+    auto alive = tt::try_make_shared<bool>(true);
+    if (!alive) return KMT_STATUS_NO_MEMORY;
     UINT h_local = 0;
     {
         tt::ScopedWrLock l(st->lock);
         h_local = alloc_handle_locked(st);
         if (!h_local) return KMT_STATUS_NO_MEMORY;
-        st->syncs[h_local] = { h_local, 0, KMT_SYNC_FLAG_SHARED | KMT_SYNC_FLAG_NT_SECURITY, bundle->sync, std::make_shared<bool>(true) };
+        st->syncs[h_local] = { h_local, 0, KMT_SYNC_FLAG_SHARED | KMT_SYNC_FLAG_NT_SECURITY, bundle->sync, std::move(alive) };
         kmt_fast_syncs_rebuild_locked(st);
     }
     d.hSyncObject = h_local;
@@ -4149,6 +4176,8 @@ static WINAPI NTSTATUS tt_D3DKMTOpenSyncObjectFromNtHandle2(void *p)
     if (!bundle->sync) return KMT_STATUS_OBJECT_TYPE_MISMATCH;
 
     kmt_state *st = kmt();
+    auto alive = tt::try_make_shared<bool>(true);
+    if (!alive) return KMT_STATUS_NO_MEMORY;
     UINT h_local = 0;
     {
         tt::ScopedWrLock l(st->lock);
@@ -4156,7 +4185,7 @@ static WINAPI NTSTATUS tt_D3DKMTOpenSyncObjectFromNtHandle2(void *p)
         h_local = alloc_handle_locked(st);
         if (!h_local) return KMT_STATUS_NO_MEMORY;
         UINT flags = d.Flags | KMT_SYNC_FLAG_SHARED | KMT_SYNC_FLAG_NT_SECURITY;
-        st->syncs[h_local] = { h_local, d.hDevice, flags, bundle->sync, std::make_shared<bool>(true) };
+        st->syncs[h_local] = { h_local, d.hDevice, flags, bundle->sync, std::move(alive) };
         kmt_fast_syncs_rebuild_locked(st);
     }
     d.hSyncObject = h_local;
@@ -4638,6 +4667,8 @@ static NTSTATUS kmt_create_mutex_impl(KMT_CREATEKEYEDMUTEX2 &d)
                                     priv.empty() ? nullptr : priv.data(), priv.size());
     if (!obj) return KMT_STATUS_NO_MEMORY;
 
+    auto alive = tt::try_make_shared<bool>(true);
+    if (!alive) return KMT_STATUS_NO_MEMORY;
     kmt_state *st = kmt();
     UINT h_local = 0, h_global = 0;
     if (!nt_shared) {
@@ -4656,7 +4687,7 @@ static NTSTATUS kmt_create_mutex_impl(KMT_CREATEKEYEDMUTEX2 &d)
             obj->global_handle = h_global;
             st->global_mutexes[h_global] = obj;
         }
-        st->mutexes[h_local] = { h_local, obj, std::make_shared<bool>(true) };
+        st->mutexes[h_local] = { h_local, obj, std::move(alive) };
     }
     d.hSharedHandle = h_global;
     d.hKeyedMutex = h_local;
@@ -4769,13 +4800,15 @@ static NTSTATUS kmt_open_mutex_common(const std::shared_ptr<kmt_mutex_obj> &obj,
         }
     }
 
+    auto alive = tt::try_make_shared<bool>(true);
+    if (!alive) return KMT_STATUS_NO_MEMORY;
     kmt_state *st = kmt();
     UINT h_local = 0;
     {
         tt::ScopedWrLock l(st->lock);
         h_local = alloc_handle_locked(st);
         if (!h_local) return KMT_STATUS_NO_MEMORY;
-        st->mutexes[h_local] = { h_local, obj, std::make_shared<bool>(true) };
+        st->mutexes[h_local] = { h_local, obj, std::move(alive) };
     }
     if (write_size_out && priv_buf && actual) memcpy(priv_buf, data_copy.data(), actual);
     if (write_size_out) *priv_size = actual;
@@ -5265,10 +5298,10 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
 
             std::shared_ptr<kmt_resource_obj> res_obj;
             if (ca_err == KMT_STATUS_SUCCESS && create_res) {
-                h_res = alloc_handle_locked(st);
-                if (!h_res) ca_err = KMT_STATUS_NO_MEMORY;
+                res_obj = tt::try_make_shared<kmt_resource_obj>();
+                if (!res_obj) ca_err = KMT_STATUS_NO_MEMORY;
+                else if (!(h_res = alloc_handle_locked(st))) ca_err = KMT_STATUS_NO_MEMORY;
                 else {
-                    res_obj = std::make_shared<kmt_resource_obj>();
                     res_obj->shared = create_shared;
                     res_obj->nt_shared = nt_shared;
                     res_obj->adapter_luid = dev->adapter_luid;
@@ -5569,6 +5602,15 @@ static NTSTATUS kmt_open_resource_common(UINT hDevice, const std::shared_ptr<kmt
         if (pKmRt && !km_copy.empty() && !kmt_probe_write(pKmRt, km_copy.size(), &pst)) return pst;
     }
 
+    std::shared_ptr<bool> km_alive, sync_alive;
+    if (opt_mutex) {
+        km_alive = tt::try_make_shared<bool>(true);
+        if (!km_alive) return KMT_STATUS_NO_MEMORY;
+    }
+    if (opt_sync) {
+        sync_alive = tt::try_make_shared<bool>(true);
+        if (!sync_alive) return KMT_STATUS_NO_MEMORY;
+    }
     kmt_state *st = kmt();
     UINT h_res = 0, h_km = 0, h_sync = 0;
     std::vector<UINT> new_allocs;
@@ -5590,12 +5632,12 @@ static NTSTATUS kmt_open_resource_common(UINT hDevice, const std::shared_ptr<kmt
         if (ok && opt_mutex) {
             h_km = alloc_handle_locked(st);
             if (!h_km) ok = false;
-            else st->mutexes[h_km] = { h_km, opt_mutex, std::make_shared<bool>(true) };
+            else st->mutexes[h_km] = { h_km, opt_mutex, std::move(km_alive) };
         }
         if (ok && opt_sync) {
             h_sync = alloc_handle_locked(st);
             if (!h_sync) ok = false;
-            else st->syncs[h_sync] = { h_sync, hDevice, KMT_SYNC_FLAG_SHARED | KMT_SYNC_FLAG_NT_SECURITY, opt_sync, std::make_shared<bool>(true) };
+            else st->syncs[h_sync] = { h_sync, hDevice, KMT_SYNC_FLAG_SHARED | KMT_SYNC_FLAG_NT_SECURITY, opt_sync, std::move(sync_alive) };
         }
         if (!ok) {
             if (h_sync) st->syncs.erase(h_sync);
@@ -6085,7 +6127,11 @@ bool tt_kmt_export_vk_memory_sd(int fd, bool nt_handle, const WCHAR *name, DWORD
         if (fd >= 0) close(fd);
         return false;
     }
-    auto res = std::make_shared<kmt_resource_obj>();
+    auto res = tt::try_make_shared<kmt_resource_obj>();
+    if (!res) {
+        close(fd);
+        return false;
+    }
     res->shared = true;
     res->nt_shared = nt_handle;
     res->adapter_luid = kmt_default_adapter_luid();
@@ -6097,7 +6143,8 @@ bool tt_kmt_export_vk_memory_sd(int fd, bool nt_handle, const WCHAR *name, DWORD
         std::shared_ptr<kmt_sync_obj> sync;
         std::shared_ptr<kmt_mutex_obj> bundle_km;
         if (res->keyed_mutex) {
-            sync = std::make_shared<kmt_sync_obj>();
+            sync = tt::try_make_shared<kmt_sync_obj>();
+            if (!sync) return false;
             sync->type = KMT_SYNC_MUTEX;
             sync->shared = true;
             sync->nt_shared = true;
@@ -6573,7 +6620,8 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
         }
     }
     if (has_res) {
-        res = std::make_shared<kmt_resource_obj>();
+        res = tt::try_make_shared<kmt_resource_obj>();
+        if (!res) { close_rx(); return nullptr; }
         res->shared = (hdr.flags & KMT_BF_RES_SHARED) != 0;
         res->nt_shared = true;
         res->adapter_luid.LowPart = (DWORD)(hdr.res_km_key & 0xFFFFFFFFu);
@@ -6597,7 +6645,8 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
         }
     }
     if (has_sync) {
-        sync = std::make_shared<kmt_sync_obj>();
+        sync = tt::try_make_shared<kmt_sync_obj>();
+        if (!sync) { close_rx(); return nullptr; }
         sync->type = hdr.sync_type;
         sync->shared = (hdr.flags & KMT_BF_SYNC_SHARED) != 0;
         sync->sw_sem = (hdr.flags & KMT_BF_SYNC_SW_SEM) != 0;
@@ -6618,7 +6667,8 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
         }
     }
     if (has_fence) {
-        fence = std::make_shared<kmt_fence_obj>();
+        fence = tt::try_make_shared<kmt_fence_obj>();
+        if (!fence) { close_rx(); return nullptr; }
         fence->nt_shared = true;
         if (idx_fence >= 0) { fence->fence_fd = rx_fds[idx_fence]; rx_fds[idx_fence] = -1; }
     }
@@ -6664,7 +6714,11 @@ bool tt_kmt_export_vk_semaphore_sd(int fd, bool nt_handle, const WCHAR *name, DW
         if (fd >= 0) close(fd);
         return false;
     }
-    auto sync = std::make_shared<kmt_sync_obj>();
+    auto sync = tt::try_make_shared<kmt_sync_obj>();
+    if (!sync) {
+        close(fd);
+        return false;
+    }
     sync->type = KMT_SYNC_MONITORED_FENCE;
     sync->shared = true;
     sync->nt_shared = nt_handle;
@@ -6796,7 +6850,11 @@ bool tt_kmt_export_vk_fence_sd(int fd, bool nt_handle, const WCHAR *name, DWORD 
         if (fd >= 0) close(fd);
         return false;
     }
-    auto fence = std::make_shared<kmt_fence_obj>();
+    auto fence = tt::try_make_shared<kmt_fence_obj>();
+    if (!fence) {
+        close(fd);
+        return false;
+    }
     fence->nt_shared = nt_handle;
     fence->fence_fd = fd; /* owned by fence; closed automatically by ~kmt_fence_obj on any error */
 
@@ -7689,7 +7747,8 @@ TT_EXPORTS("gdi32", gdi32_d3dkmt,
 /* Test hook (TITANIA_TEST_HOOKS=1, called via tt_xp_test(NULL, 12)): H14A-4 non-default adapter_luid wire round-trip. */
 int tt_kmt_h14a_test(void)
 {
-    auto res = std::make_shared<kmt_resource_obj>();
+    auto res = tt::try_make_shared<kmt_resource_obj>();
+    if (!res) return 0;
     res->shared = true;
     res->nt_shared = true;
     res->adapter_luid = { 0xCAFEBABEu, 0x12345678 };

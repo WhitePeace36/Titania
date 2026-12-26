@@ -28,6 +28,7 @@
  */
 #include "dwrite.h"
 #include "util/guest_array.h"
+#include "util/try_shared.h"
 #include "util/guest_probe.h"
 #include "util/read_once.h"
 #include "util/unwind_undo.h"
@@ -865,7 +866,8 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
             (const ShapeFeat *)feat_buf.data(), feat_buf.size() / sizeof(ShapeFeat), feat_hash, sideways != 0 };
         uint64_t key = shape_key(a);   /* of the text as given: GetGlyphPlacements gets that text */
         char16_t zero = substitute_digits(t, subst, sa->script);
-        std::shared_ptr<Shaped> sp = std::make_shared<Shaped>();
+        std::shared_ptr<Shaped> sp = tt::try_make_shared<Shaped>();
+        if (!sp) return E_OUTOFMEMORY;
         Shaped &s = *sp;
         std::shared_ptr<FaceData> d;
         HRESULT hr;

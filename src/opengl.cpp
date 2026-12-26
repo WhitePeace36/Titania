@@ -28,6 +28,7 @@
 #define EGL_NO_X11
 #define GL_GLEXT_PROTOTYPES
 #include "titania.h"
+#include "util/try_shared.h"
 #include "display.h"
 #include "gamma.h"
 #include "frame_trace.h"
@@ -3510,7 +3511,12 @@ static glctx *create_ctx(void *share_h, std::vector<EGLint> attrs, EGLenum api, 
         }
         share = it->second;
     }
-    std::shared_ptr<gl_share_group> group = share ? share->group : std::make_shared<gl_share_group>();
+    std::shared_ptr<gl_share_group> group = share ? share->group : tt::try_make_shared<gl_share_group>();
+    if (!group) {
+        pthread_mutex_unlock(&gl_lock);
+        if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
+        return nullptr;
+    }
     EGLContext share_ectx = share ? share->ctx : EGL_NO_CONTEXT;
     EGLDisplay edpy = share ? share->edpy : (use_pbuf_dpy && pbuf_dpy != EGL_NO_DISPLAY ? pbuf_dpy : dpy);
     if (share) group->creating++;

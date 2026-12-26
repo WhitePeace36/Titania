@@ -14,6 +14,7 @@
 #include "util/east_asian_fonts.h"
 #include "util/endian.h"
 #include "util/guest_array.h"
+#include "util/try_shared.h"
 #include <new>
 
 using namespace gp;
@@ -322,9 +323,8 @@ REAL gp_blend_factor(const GpBrush *b, REAL t)
 /* 257 premultiplied colours of a gradient from a (t = 0) to e (t = 1): Blend, InterpolationColors, gamma */
 std::shared_ptr<uint32_t[]> gp_gradient_lut(const GpBrush *b, ARGB a, ARGB e)
 {
-    uint32_t *raw = new (std::nothrow) uint32_t[1025];
-    if (!raw) return nullptr;
-    std::shared_ptr<uint32_t[]> lut(raw);
+    auto lut = tt::try_make_shared<uint32_t[]>(1025);
+    if (!lut) return nullptr;
     auto lin = [](UINT v) { return powf(v / 255.f, 2.2f); };
     auto mix = [&](ARGB p, ARGB q, REAL k) {
         ARGB r = 0;
@@ -2005,14 +2005,18 @@ static WINAPI GpStatus tt_GdipGetPenMiterLimit(GpPen *p, REAL *v) { if (!p || !v
 static WINAPI GpStatus tt_GdipSetPenCustomStartCap(GpPen *p, GpCustomLineCap *c)
 {
     if (!gp_obj_valid(p, GP_KIND_PEN) || !gp_obj_valid(c, GP_KIND_CAP)) return InvalidParameter;
-    p->custom_start = std::make_shared<const GpCustomLineCap>(*c);   /* the pen's own copy */
+    auto cap = tt::try_make_shared<const GpCustomLineCap>(*c);   /* the pen's own copy */
+    if (!cap) return OutOfMemory;
+    p->custom_start = std::move(cap);
     p->start_cap = LineCapCustom;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipSetPenCustomEndCap(GpPen *p, GpCustomLineCap *c)
 {
     if (!gp_obj_valid(p, GP_KIND_PEN) || !gp_obj_valid(c, GP_KIND_CAP)) return InvalidParameter;
-    p->custom_end = std::make_shared<const GpCustomLineCap>(*c);
+    auto cap = tt::try_make_shared<const GpCustomLineCap>(*c);
+    if (!cap) return OutOfMemory;
+    p->custom_end = std::move(cap);
     p->end_cap = LineCapCustom;
     return Ok;
 }
@@ -2042,8 +2046,13 @@ static WINAPI GpStatus tt_GdipCreateCustomLineCap(GpPath *fill, GpPath *stroke, 
     }
     GpCustomLineCap *c = new (std::nothrow) GpCustomLineCap();
     if (!c) return OutOfMemory;
-    if (stroke) c->stroke = std::make_shared<const GpPath>(*stroke);
-    else c->fill = std::make_shared<const GpPath>(*fill);
+    if (stroke) {
+        c->stroke = tt::try_make_shared<const GpPath>(*stroke);
+        if (!c->stroke) { delete c; return OutOfMemory; }
+    } else {
+        c->fill = tt::try_make_shared<const GpPath>(*fill);
+        if (!c->fill) { delete c; return OutOfMemory; }
+    }
     c->base_cap = basic_cap(base) ? base : LineCapFlat; c->base_inset = inset;
     gp_obj_reg(c, GP_KIND_CAP);
     *out = c;
@@ -2506,10 +2515,12 @@ static GpStatus new_texture(GpImage *img, const GpImageAttributes *a, INT wrap, 
         st = gp_bitmap_clone_area(src, rc, &copy);
         if (st != Ok) return st;
     }
+    auto tex = tt::try_wrap_shared<GpBitmap>(copy);
+    if (!tex) return OutOfMemory;
     GpBrush *b = new (std::nothrow) GpBrush();
-    if (!b) { delete copy; return OutOfMemory; }
+    if (!b) return OutOfMemory;
     b->type = BrushTypeTextureFill; b->wrap = wrap;
-    b->tex.reset(copy);
+    b->tex = std::move(tex);
     gp_obj_reg(b, GP_KIND_BRUSH);
     *out = b;
     return Ok;

@@ -8,6 +8,7 @@
  */
 #include "gdiplus_draw.h"
 #include "util/read_once.h"
+#include "util/try_shared.h"
 #include <new>
 
 using namespace gp;
@@ -150,7 +151,8 @@ static GpStatus new_path_gradient(const GpPath &p, ARGB center, INT wrap, GpBrus
 {
     std::vector<Poly> figs;
     flatten(p, GpMatrix(), FlatnessDefault, figs, nullptr);
-    auto poly = std::make_shared<std::vector<GpPointF>>();
+    auto poly = tt::try_make_shared<std::vector<GpPointF>>();
+    if (!poly) return OutOfMemory;
     for (const Poly &f : figs) poly->insert(poly->end(), f.begin(), f.end());
     if (p.pts.size() < 2 || poly->size() < 2) return OutOfMemory;   /* Windows */
     GpBrush *b = new (std::nothrow) GpBrush();

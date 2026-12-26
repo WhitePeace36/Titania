@@ -12,6 +12,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/read_once.h"
+#include "util/try_shared.h"
 #include <sys/stat.h>
 #include <math.h>
 #include <array>
@@ -615,7 +616,8 @@ struct FontSetEntry {
 
 std::shared_ptr<FontSetEntry> entry_from_desc(const DWriteFontDesc &d)
 {
-    auto e = std::make_shared<FontSetEntry>();
+    auto e = tt::try_make_shared<FontSetEntry>();
+    if (!e) return nullptr;
     e->unix_path = d.unix_path;
     e->file = d.file;
     e->index = d.index;
@@ -1398,7 +1400,8 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
         if (prop_count == 0) return AddFontFaceReference(ref);
 
         tt::CallRefs refs;
-        auto e = std::make_shared<FontSetEntry>();
+        auto e = tt::try_make_shared<FontSetEntry>();
+        if (!e) return E_OUTOFMEMORY;
         IDWriteFontFile *raw_f = nullptr;
         auto r = as_font_face_ref(ref);
         if (r) {
@@ -1467,7 +1470,8 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
         if (!tt_probe_com_iface(face, 3, true)) return E_INVALIDARG;
         refs.hold(face, com_release_app);
 
-        auto e = std::make_shared<FontSetEntry>();
+        auto e = tt::try_make_shared<FontSetEntry>();
+        if (!e) return E_OUTOFMEMORY;
         IDWriteFontFile *raw_f = nullptr;
         if (r) {
             e->unix_path = r->unix_path;
@@ -1526,7 +1530,8 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
                 continue;
             }
             refs.hold(ref, com_release_app);
-            auto e = std::make_shared<FontSetEntry>();
+            auto e = tt::try_make_shared<FontSetEntry>();
+            if (!e) return E_OUTOFMEMORY;
             IDWriteFontFile *f = NULL, *raw_f = nullptr;
             { tt::AppCall app; hr = ref->GetFontFile(&f); }
             if (!FAILED(hr) && f && tt_probe_com_iface(f, 3, true)) {
@@ -1615,7 +1620,8 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
         std::vector<FontProp> own;
         if (!read_props(props, num_properties, own)) return E_INVALIDARG;
         tt::CallRefs refs;
-        auto e = std::make_shared<FontSetEntry>();
+        auto e = tt::try_make_shared<FontSetEntry>();
+        if (!e) return E_OUTOFMEMORY;
         { tt::AppCall app; fontfile->AddRef(); }
         refs.hold(fontfile, com_release_app);
         e->unix_path = dwrite_font_file_unix_path(fontfile);
@@ -1676,7 +1682,11 @@ void build_system_fontset(void)
     if (!fs) return;
     fs->is_system = true;
     fs->entries.reserve(descs.size());
-    for (const DWriteFontDesc &d : descs) fs->entries.push_back(entry_from_desc(d));
+    for (const DWriteFontDesc &d : descs) {
+        auto e = entry_from_desc(d);
+        if (!e) { delete fs; return; }
+        fs->entries.push_back(std::move(e));
+    }
     fs->publish();
     system_fontset = fs;
 }
@@ -1730,7 +1740,11 @@ HRESULT dwrite_create_font_set1_from_descs(const std::vector<DWriteFontDesc> &de
     auto *fs = new (std::nothrow) tt_dwrite_fontset::FontSet();
     if (!fs) return E_OUTOFMEMORY;
     fs->entries.reserve(descs.size());
-    for (const DWriteFontDesc &d : descs) fs->entries.push_back(tt_dwrite_fontset::entry_from_desc(d));
+    for (const DWriteFontDesc &d : descs) {
+        auto e = tt_dwrite_fontset::entry_from_desc(d);
+        if (!e) { delete fs; return E_OUTOFMEMORY; }
+        fs->entries.push_back(std::move(e));
+    }
     fs->publish();
     *out = fs;
     return S_OK;

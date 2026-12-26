@@ -14543,3 +14543,21 @@ src/wic_codecs.cpp                   ^test_h14_p6b_d2d_1440\b
 src/wic_meta.cpp                     ^test_h14_p6b_d2d_1440\b
 src/wic_formats.cpp                  ^test_h14_p6b_d2d_1440\b
 tests/test_h14_p6b_d2d_1440.c        ^test_h14_p6b_d2d_1440\b
+# test_h14_sibs6g_1440: Hunt-14 SIB-P6-13/14 Graphics/DWrite/GDI+/Input zero-throwing try_make_shared/try_make_unique
+src/util/try_shared.h                ^test_h14_sibs6g_1440\b
+src/d3dkmt.cpp                       ^test_h14_sibs6g_1440\b
+src/d3dcompiler_link.cpp             ^test_h14_sibs6g_1440\b
+src/dwrite.cpp                       ^test_h14_sibs6g_1440\b
+src/dwrite_fontset.cpp               ^test_h14_sibs6g_1440\b
+src/dwrite_fallback.cpp              ^test_h14_sibs6g_1440\b
+src/dwrite_text.cpp                  ^test_h14_sibs6g_1440\b
+src/gdi_ddi_local_ext.cpp            ^test_h14_sibs6g_1440\b
+src/gdiplus_draw.cpp                 ^test_h14_sibs6g_1440\b
+src/gdiplus_metafile.cpp             ^test_h14_sibs6g_1440\b
+src/gdiplus_brush.cpp                ^test_h14_sibs6g_1440\b
+src/gdiplus_region.cpp               ^test_h14_sibs6g_1440\b
+src/vfw_codecs.cpp                   ^test_h14_sibs6g_1440\b
+src/opengl.cpp                       ^test_h14_sibs6g_1440\b
+src/mf_dxva_ifaces.cpp               ^test_h14_sibs6g_1440\b
+src/xinput.cpp                       ^test_h14_sibs6g_1440\b
+tests/test_h14_sibs6g_1440.c         ^test_h14_sibs6g_1440\b

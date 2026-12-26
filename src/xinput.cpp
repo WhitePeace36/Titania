@@ -35,6 +35,7 @@
 #include "util/fd_io.h"
 #include "util/poll_eintr.h"
 #include "util/steam_input_filter.h"
+#include "util/try_shared.h"
 #include <linux/input.h>
 #include <sys/inotify.h>
 #include <sys/eventfd.h>
@@ -945,7 +946,8 @@ void refresh_filter(bool force = false)   /* no lock held */
     pthread_mutex_unlock(&xi.lock);
     if (empty) return;
     if (!force && src && src->same()) return;
-    src = std::make_shared<const tt_si_source>(tt_si_source::now());
+    src = tt::try_make_shared<const tt_si_source>(tt_si_source::now());
+    if (!src) return;
     tt_si_policy pol;
     tt_si_load_policy(pol);
     RumbleJobs rjobs;
@@ -988,7 +990,12 @@ void open_device(const std::string &path)
         delete p;
         return;
     }
-    std::shared_ptr<const tt_si_source> src = std::make_shared<const tt_si_source>(tt_si_source::now());
+    std::shared_ptr<const tt_si_source> src = tt::try_make_shared<const tt_si_source>(tt_si_source::now());
+    if (!src) {
+        if (p->fd >= 0) close(p->fd);
+        delete p;
+        return;
+    }
     tt_si_policy pol;
     tt_si_load_policy(pol);
     p->hidden = tt_si_device_hidden(pol, TT_SI_EVDEV, p->vendor, p->product, p->name.c_str(), true);
@@ -1830,7 +1837,11 @@ static void lock_filtered()
         if (src && src == checked) return;
         pthread_mutex_unlock(&xi.lock);
         if (src && src->same()) { checked = std::move(src); continue; }
-        src = std::make_shared<const tt_si_source>(tt_si_source::now());
+        src = tt::try_make_shared<const tt_si_source>(tt_si_source::now());
+        if (!src) {
+            pthread_mutex_lock(&xi.lock);
+            return;
+        }
         tt_si_policy pol;
         tt_si_load_policy(pol);
         RumbleJobs rjobs;

@@ -28,6 +28,7 @@
  * always vtable-probed and NEVER invoked while holding any mutex.
  */
 #include "mf_dxva_ifaces.h"
+#include "util/try_shared.h"
 #include "util/com_box.h"
 #include "util/guest_array.h"
 #include "util/guest_probe.h"
@@ -2751,7 +2752,8 @@ public:
         std::u16string k;
         if (!read_wstr_opt(name, k)) return E_POINTER;
         if (k.empty()) return E_INVALIDARG;
-        auto holder = std::make_shared<PvHolder>();
+        auto holder = tt::try_make_shared<PvHolder>();
+        if (!holder) return E_OUTOFMEMORY;
         HRESULT hr = copy_safe_propvariant(values, &holder->val);
         if (hr < 0) return hr;
         std::shared_ptr<PvHolder> old;

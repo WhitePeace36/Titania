@@ -14,6 +14,7 @@
 #include "util/guest_probe.h"
 #include "util/live_com.h"
 #include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include "com.h"
 #include <pthread.h>
@@ -1543,7 +1544,8 @@ std::shared_ptr<parsed_type> parse_rdef_type(const unsigned char *d, size_t n, u
         ~prog_guard() { s.erase(k); }
     } pg{ in_progress, off };
 
-    auto t = std::make_shared<parsed_type>();
+    auto t = tt::try_make_shared<parsed_type>();
+    if (!t) return nullptr;
     uint32_t w0 = rd32(d + off + 0), w1 = rd32(d + off + 4), w2 = rd32(d + off + 8), mem_off = rd32(d + off + 12);
     t->desc.Class = w0 & 0xffffu;
     t->desc.Type = w0 >> 16;
@@ -1840,8 +1842,8 @@ struct LibReflType final : ID3D11ShaderReflectionType_ {
         if (data) {
             member_objs.reserve(data->members.size());
             for (const auto &m : data->members) {
-                auto obj = std::make_unique<LibReflType>();
-                if (!obj->init(m.type, m.offset, depth + 1, budget)) return false;
+                auto obj = tt::try_make_unique<LibReflType>();
+                if (!obj || !obj->init(m.type, m.offset, depth + 1, budget)) return false;
                 member_objs.push_back(std::move(obj));
             }
         }
@@ -1908,12 +1910,13 @@ struct LibReflCB final : ID3D11ShaderReflectionConstantBuffer_ {
         cb = c;
         vars.reserve(c->vars.size());
         for (const auto &pv : c->vars) {
-            auto vo = std::make_unique<LibReflVar>();
+            auto vo = tt::try_make_unique<LibReflVar>();
+            if (!vo) return false;
             vo->v = &pv;
             vo->cb = this;
             if (pv.type) {
-                vo->type_obj = std::make_unique<LibReflType>();
-                if (!vo->type_obj->init(pv.type, 0, 0, type_budget)) return false;
+                vo->type_obj = tt::try_make_unique<LibReflType>();
+                if (!vo->type_obj || !vo->type_obj->init(pv.type, 0, 0, type_budget)) return false;
             }
             vars.push_back(std::move(vo));
         }
@@ -1965,18 +1968,20 @@ struct LibFuncRefl final : ID3D11FunctionReflection_ {
         fn.desc.Name = fn.name.empty() ? nullptr : fn.name.c_str();
         cbs.reserve(fn.rdef.cbs.size());
         for (const auto &c : fn.rdef.cbs) {
-            auto obj = std::make_unique<LibReflCB>();
-            if (!obj->init(&c, type_budget)) return false;
+            auto obj = tt::try_make_unique<LibReflCB>();
+            if (!obj || !obj->init(&c, type_budget)) return false;
             cbs.push_back(std::move(obj));
         }
         params.reserve(fn.params.size());
         for (const auto &p : fn.params) {
-            auto obj = std::make_unique<LibParamRefl>();
+            auto obj = tt::try_make_unique<LibParamRefl>();
+            if (!obj) return false;
             obj->p = &p;
             params.push_back(std::move(obj));
         }
         if (fn.has_return) {
-            ret_param = std::make_unique<LibParamRefl>();
+            ret_param = tt::try_make_unique<LibParamRefl>();
+            if (!ret_param) return false;
             ret_param->p = &fn.ret_param;
         }
         return true;
@@ -2894,7 +2899,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
             params.push_back(std::move(fp));
         }
 
-        auto nd = std::shared_ptr<FlgNodeData>(new (std::nothrow) FlgNodeData());
+        auto nd = tt::try_make_shared<FlgNodeData>();
         if (!nd) return fail(E_OUTOFMEMORY, "error: out of memory\n");
         nd->graph_id = id;
         nd->kind = kind;
@@ -2937,7 +2942,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         auto mod_box = tt::ComBox<ID3D11Module_>::retain(mod);
         if (!mod_box) return fail(E_INVALIDARG, "error: invalid module interface\n");
 
-        auto nd = std::shared_ptr<FlgNodeData>(new (std::nothrow) FlgNodeData());
+        auto nd = tt::try_make_shared<FlgNodeData>();
         if (!nd) return fail(E_OUTOFMEMORY, "error: out of memory\n");
         nd->graph_id = id;
         nd->kind = FlgNodeKind::Call;
@@ -3299,7 +3304,7 @@ static WINAPI HRESULT tt_D3DLoadModule(const void *data, SIZE_T size, ID3D11Modu
     *module = nullptr;
     if (size < 32) return E_FAIL;
 
-    auto md = std::shared_ptr<ModuleData>(new (std::nothrow) ModuleData());
+    auto md = tt::try_make_shared<ModuleData>();
     if (!md) return E_OUTOFMEMORY;
 
     std::vector<dxbc_chunk> cs;
@@ -3376,7 +3381,11 @@ static WINAPI HRESULT tt_D3DReflectLibrary(const void *data, SIZE_T size, const 
     lr->funcs.reserve(funcs.size());
     size_t type_budget = 65536u;
     for (auto &f : funcs) {
-        auto fo = std::make_unique<LibFuncRefl>();
+        auto fo = tt::try_make_unique<LibFuncRefl>();
+        if (!fo) {
+            lr->Release();
+            return E_OUTOFMEMORY;
+        }
         if (!fo->init(std::move(f), type_budget)) {
             lr->Release();
             return E_FAIL;

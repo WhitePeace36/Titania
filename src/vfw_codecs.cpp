@@ -12,6 +12,7 @@
 #include "util/dib.h"
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
+#include "util/try_shared.h"
 #include "com.h"
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
@@ -907,9 +908,8 @@ static LRESULT av_vfw_driver_proc(AvVfwKind kind, DWORD_PTR id, HANDLE, UINT msg
     case DRV_QUERYCONFIGURE_:
         return 0;
     case DRV_OPEN_: {
-        auto *raw = new (std::nothrow) AvVfwInst();
-        if (!raw) return 0;
-        std::shared_ptr<AvVfwInst> inst(raw);
+        auto inst = tt::try_make_shared<AvVfwInst>();
+        if (!inst) return 0;
         inst->kind = kind;
         DWORD_PTR new_id = (DWORD_PTR)g_av_vfw_next_id.fetch_add(1, std::memory_order_relaxed);
         tt::ScopedLock l(g_av_vfw_mtx);

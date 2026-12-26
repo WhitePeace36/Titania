@@ -13,6 +13,7 @@
  */
 #include "gdiplus_draw.h"
 #include "util/crc32.h"
+#include "util/try_shared.h"
 
 using namespace gp;
 
@@ -38,7 +39,7 @@ const RgnApi &rgn_api()
 
 const INT inf_win[4] = { RGN_INF_MIN, RGN_INF_MIN, RGN_INF_MAX, RGN_INF_MAX };
 
-RTree mk(RNode &&n) { return std::make_shared<const RNode>(std::move(n)); }
+RTree mk(RNode &&n) { return tt::try_make_shared<const RNode>(std::move(n)); }
 
 /* 1/16 px fixed point, kept inside a range where the int conversions below cannot overflow */
 inline double snap(double v)
@@ -288,6 +289,7 @@ RTree gp::rn_path(const GpPath &p) { RNode n; n.kind = RN_PATH; n.path = p; retu
 /* literal: keep both rectangles of an intersection, as Windows records a region's combines (GdipGetRegionData) */
 RTree gp::rn_combine(const RTree &a, const RTree &b, int op, bool literal)
 {
+    if (!a || !b) return {};
     int ka = a->kind, kb = b->kind;
     switch (op) {
     case CombineModeReplace: return b;
@@ -363,6 +365,7 @@ RTree transform_leaf(const RTree &t, const GpMatrix &m)
 
 RTree gp::rn_transform(const RTree &t, const GpMatrix &m)
 {
+    if (!t) return {};
     if (m.m[0] == 1 && m.m[1] == 0 && m.m[2] == 0 && m.m[3] == 1 && m.m[4] == 0 && m.m[5] == 0) return t;
     struct Frame { const RNode *node; RTree left; bool right_started; };
     std::vector<Frame> st;
@@ -373,6 +376,7 @@ RTree gp::rn_transform(const RTree &t, const GpMatrix &m)
             cur = &(*cur)->a;
         }
         RTree res = transform_leaf(*cur, m);
+        if (!res) return {};
         for (;;) {
             if (st.empty()) return res;
             Frame &f = st.back();
@@ -386,6 +390,7 @@ RTree gp::rn_transform(const RTree &t, const GpMatrix &m)
             n.kind = RN_COMBINE; n.op = f.node->op; n.swapped = f.node->swapped; n.size = f.node->size;
             n.a = std::move(f.left); n.b = std::move(res);
             res = mk(std::move(n));
+            if (!res) return {};
             st.pop_back();
         }
     }
@@ -436,6 +441,7 @@ bool combine_bounds(int op, bool ha, const GpRectF &a, bool hb, const GpRectF &b
 /* float bounds; false: empty. Fully iterative post-order walk so deep trees cannot overflow the stack. */
 bool rn_bounds(const RTree &t, GpRectF *r)
 {
+    if (!t) return false;
     struct Frame { int op; const RNode *right; GpRectF left; bool has_left; bool right_started; };
     std::vector<Frame> st;
     const RNode *cur = t.get();
@@ -535,18 +541,24 @@ RTree from_hrgn(HANDLE h, GpStatus *st)
     RgnHdr hdr;
     memcpy(&hdr, buf.data(), sizeof hdr);
     if (hdr.dwSize < sizeof hdr || (size_t)hdr.dwSize + (size_t)hdr.nCount * sizeof(RECT_) > size) { *st = InvalidParameter; return nullptr; }
-    *st = Ok;
-    if (!hdr.nCount) return rn_empty();
-    const BYTE *rp = buf.data() + hdr.dwSize;
-    GpPath p;   /* a path of its rectangles, also for one (Windows: GdipGetRegionData gives RegionDataPath, flags 0x6000) */
-    p.fill = FillModeWinding;
-    for (DWORD i = 0; i < hdr.nCount; i++) {
-        RECT_ r;
-        memcpy(&r, rp + i * sizeof r, sizeof r);
-        p.pts.insert(p.pts.end(), { { (REAL)r.left, (REAL)r.top }, { (REAL)r.right, (REAL)r.top }, { (REAL)r.right, (REAL)r.bottom }, { (REAL)r.left, (REAL)r.bottom } });
-        p.types.insert(p.types.end(), { PathPointTypeStart, PathPointTypeLine, PathPointTypeLine, PathPointTypeLine | PathPointTypeCloseSubpath });
+    RTree res;
+    if (!hdr.nCount) {
+        res = rn_empty();
+    } else {
+        const BYTE *rp = buf.data() + hdr.dwSize;
+        GpPath p;   /* a path of its rectangles, also for one (Windows: GdipGetRegionData gives RegionDataPath, flags 0x6000) */
+        p.fill = FillModeWinding;
+        for (DWORD i = 0; i < hdr.nCount; i++) {
+            RECT_ r;
+            memcpy(&r, rp + i * sizeof r, sizeof r);
+            p.pts.insert(p.pts.end(), { { (REAL)r.left, (REAL)r.top }, { (REAL)r.right, (REAL)r.top }, { (REAL)r.right, (REAL)r.bottom }, { (REAL)r.left, (REAL)r.bottom } });
+            p.types.insert(p.types.end(), { PathPointTypeStart, PathPointTypeLine, PathPointTypeLine, PathPointTypeLine | PathPointTypeCloseSubpath });
+        }
+        res = rn_path(p);
     }
-    return rn_path(p);
+    if (!res) { *st = OutOfMemory; return nullptr; }
+    *st = Ok;
+    return res;
 }
 }
 
@@ -573,7 +585,7 @@ const Bands *gp::clip_bands(GpGraphics *g, const INT r[4])
 /* ================================================================== regions */
 static GpStatus reg_region(GpRegion *r, GpRegion **out)
 {
-    if (!r) { *out = nullptr; return OutOfMemory; }
+    if (!r || !r->t) { delete r; *out = nullptr; return OutOfMemory; }
     gp_obj_reg(r, GP_KIND_REGION);
     *out = r;
     return Ok;
@@ -618,8 +630,8 @@ static WINAPI GpStatus tt_GdipCloneRegion(GpRegion *r, GpRegion **out)
     return reg_region(new (std::nothrow) GpRegion{ r->t }, out);
 }
 static WINAPI GpStatus tt_GdipDeleteRegion(GpRegion *r) { if (!gp_obj_unreg(r, GP_KIND_REGION)) return InvalidParameter; delete r; return Ok; }
-static WINAPI GpStatus tt_GdipSetInfinite(GpRegion *r) { if (!r) return InvalidParameter; r->t = rn_infinite(); return Ok; }
-static WINAPI GpStatus tt_GdipSetEmpty(GpRegion *r) { if (!r) return InvalidParameter; r->t = rn_empty(); return Ok; }
+static WINAPI GpStatus tt_GdipSetInfinite(GpRegion *r) { if (!r) return InvalidParameter; RTree t = rn_infinite(); if (!t) return OutOfMemory; r->t = std::move(t); return Ok; }
+static WINAPI GpStatus tt_GdipSetEmpty(GpRegion *r) { if (!r) return InvalidParameter; RTree t = rn_empty(); if (!t) return OutOfMemory; r->t = std::move(t); return Ok; }
 /* Win11 normalises a negative rectangle combined into a region (unlike a clip rectangle, which then clips everything) */
 static RTree rect_leaf(REAL x, REAL y, REAL w, REAL h)
 {
@@ -630,25 +642,33 @@ static RTree rect_leaf(REAL x, REAL y, REAL w, REAL h)
 static WINAPI GpStatus tt_GdipCombineRegionRect(GpRegion *r, const GpRectF *rc, INT mode)
 {
     if (!r || !rc || !mode_ok(mode)) return InvalidParameter;
-    r->t = rn_combine(r->t, rect_leaf(rc->X, rc->Y, rc->Width, rc->Height), mode, true);
+    RTree t = rn_combine(r->t, rect_leaf(rc->X, rc->Y, rc->Width, rc->Height), mode, true);
+    if (!t) return OutOfMemory;
+    r->t = std::move(t);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipCombineRegionRectI(GpRegion *r, const GpRect *rc, INT mode)
 {
     if (!r || !rc || !mode_ok(mode)) return InvalidParameter;
-    r->t = rn_combine(r->t, rect_leaf((REAL)rc->X, (REAL)rc->Y, (REAL)rc->Width, (REAL)rc->Height), mode, true);
+    RTree t = rn_combine(r->t, rect_leaf((REAL)rc->X, (REAL)rc->Y, (REAL)rc->Width, (REAL)rc->Height), mode, true);
+    if (!t) return OutOfMemory;
+    r->t = std::move(t);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipCombineRegionPath(GpRegion *r, GpPath *p, INT mode)
 {
     if (!r || !gp_obj_valid(p, GP_KIND_PATH) || !mode_ok(mode)) return InvalidParameter;
-    r->t = rn_combine(r->t, rn_path(*p), mode, true);
+    RTree t = rn_combine(r->t, rn_path(*p), mode, true);
+    if (!t) return OutOfMemory;
+    r->t = std::move(t);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipCombineRegionRegion(GpRegion *r, GpRegion *r2, INT mode)
 {
     if (!r || !r2 || !mode_ok(mode)) return InvalidParameter;
-    r->t = rn_combine(r->t, r2->t, mode, true);
+    RTree t = rn_combine(r->t, r2->t, mode, true);
+    if (!t) return OutOfMemory;
+    r->t = std::move(t);
     return Ok;
 }
 /* Win11: a single rect or path reports its own float bounds, a combined region the bounds of its pixels */
@@ -698,7 +718,10 @@ static WINAPI GpStatus tt_GdipIsEqualRegion(GpRegion *r, GpRegion *r2, GpGraphic
 {
     if (!r || !r2 || !g || !res) return InvalidParameter; GP_LOCK(g);
     /* equal pixel sets: the xor covers nothing (stops at the first differing row) */
-    *res = r->t == r2->t || rn_is_empty(rn_combine(r->t, r2->t, CombineModeXor), device_matrix(g), inf_win);
+    if (r->t == r2->t) { *res = TRUE; return Ok; }
+    RTree xr = rn_combine(r->t, r2->t, CombineModeXor);
+    if (!xr) return OutOfMemory;
+    *res = rn_is_empty(xr, device_matrix(g), inf_win);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipIsVisibleRegionPoint(GpRegion *r, REAL x, REAL y, GpGraphics *g, BOOL *res)
@@ -927,12 +950,14 @@ static GpStatus parse_region_data(const BYTE *d, size_t n, RTree &out)
         }
         default: return InvalidParameter;
         }
+        if (!leaf) return OutOfMemory;
         /* a complete operand: the left one of its combine, or with the left one done, the combine itself */
         for (;;) {
             if (st.empty()) { out = std::move(leaf); return Ok; }
             Frame &f = st.back();
             if (!f.has_left) { f.left = std::move(leaf); f.has_left = true; break; }
             leaf = rn_combine(f.left, leaf, f.op, true);
+            if (!leaf) return OutOfMemory;
             st.pop_back();
         }
     }
@@ -974,7 +999,9 @@ static WINAPI GpStatus tt_GdipGetRegionHRgn(GpRegion *r, GpGraphics *g, HANDLE *
 static WINAPI GpStatus tt_GdipTransformRegion(GpRegion *r, GpMatrix *m)
 {
     if (!gp_obj_valid(r, GP_KIND_REGION) || !gp_obj_valid(m, GP_KIND_MATRIX)) return InvalidParameter;
-    r->t = rn_transform(r->t, *m);
+    RTree t = rn_transform(r->t, *m);
+    if (!t) return OutOfMemory;
+    r->t = std::move(t);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipTranslateRegion(GpRegion *r, REAL dx, REAL dy)
@@ -982,7 +1009,9 @@ static WINAPI GpStatus tt_GdipTranslateRegion(GpRegion *r, REAL dx, REAL dy)
     if (!r) return InvalidParameter;
     GpMatrix m;
     m.m[4] = dx; m.m[5] = dy;
-    r->t = rn_transform(r->t, m);
+    RTree t = rn_transform(r->t, m);
+    if (!t) return OutOfMemory;
+    r->t = std::move(t);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipTranslateRegionI(GpRegion *r, INT dx, INT dy) { return tt_GdipTranslateRegion(r, (REAL)dx, (REAL)dy); }
@@ -1006,10 +1035,12 @@ static WINAPI GpStatus tt_GdipFillRegion(GpGraphics *g, GpBrush *b, GpRegion *r)
 static GpStatus set_clip(GpGraphics *g, const RTree &dev, INT mode)
 {
     if (!mode_ok(mode)) return InvalidParameter;
+    if (!dev) return OutOfMemory;
     GP_LOCK(g);
     RTree cur = g->st.clip ? g->st.clip : rn_infinite();
     RTree t = rn_combine(cur, dev, mode);
     if (g->st.base_clip) t = rn_combine(t, g->st.base_clip, CombineModeIntersect);   /* inside a container */
+    if (!t) return OutOfMemory;
     g->st.clip = t->kind == RN_INFINITE ? nullptr : t;
     return Ok;
 }
@@ -1072,14 +1103,18 @@ static WINAPI GpStatus tt_GdipGetClip(GpGraphics *g, GpRegion *r)
 {
     if (!g || !r) return InvalidParameter;
     GP_LOCK(g);
-    r->t = world_clip(g);
+    RTree t = world_clip(g);
+    if (!t) return OutOfMemory;
+    r->t = std::move(t);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetClipBounds(GpGraphics *g, GpRectF *out)
 {
     if (!g || !out) return InvalidParameter;
     GP_LOCK(g);
-    if (!rn_bounds(world_clip(g), out)) *out = {};
+    RTree t = world_clip(g);
+    if (!t) return OutOfMemory;
+    if (!rn_bounds(t, out)) *out = {};
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetClipBoundsI(GpGraphics *g, GpRect *out)
@@ -1098,13 +1133,16 @@ static WINAPI GpStatus tt_GdipGetVisibleClipBounds(GpGraphics *g, GpRectF *out)
     *out = {};
     if (meta_is_recording(g)) {
         if (!g->st.clip) { *out = { (REAL)RGN_INF_MIN, (REAL)RGN_INF_MIN, (REAL)(RGN_INF_MAX - RGN_INF_MIN), (REAL)(RGN_INF_MAX - RGN_INF_MIN) }; return Ok; }
-        if (!rn_bounds(world_clip(g), out)) *out = {};
+        RTree wc = world_clip(g);
+        if (!wc) return OutOfMemory;
+        if (!rn_bounds(wc, out)) *out = {};
         return Ok;
     }
     INT win[4];
     if (!target_rect(g, win)) return Ok;
     RTree t = rn_combine(rn_rect((REAL)win[0], (REAL)win[1], (REAL)(win[2] - win[0]), (REAL)(win[3] - win[1])),
                          g->st.clip ? g->st.clip : rn_infinite(), CombineModeIntersect);
+    if (!t) return OutOfMemory;
     GpRectF d;
     if (!rn_bounds(t, &d)) return Ok;
     GpMatrix inv;
@@ -1148,7 +1186,9 @@ static WINAPI GpStatus tt_GdipTranslateClip(GpGraphics *g, REAL dx, REAL dy)
     if (!g->st.clip) return Ok;
     GpMatrix dm = device_matrix(g), m;
     m.m[4] = dx * dm.m[0] + dy * dm.m[2]; m.m[5] = dx * dm.m[1] + dy * dm.m[3];   /* world units */
-    g->st.clip = rn_transform(g->st.clip, m);
+    RTree t = rn_transform(g->st.clip, m);
+    if (!t) return OutOfMemory;
+    g->st.clip = std::move(t);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipTranslateClipI(GpGraphics *g, INT dx, INT dy) { return tt_GdipTranslateClip(g, (REAL)dx, (REAL)dy); }
@@ -1176,7 +1216,9 @@ static WINAPI GpStatus tt_GdipIsVisibleRect(GpGraphics *g, REAL x, REAL y, REAL 
     INT win[4];
     if (!target_rect(g, win)) return Ok;
     Bands rb;
-    rasterise(rn_transform(rn_rect(x, y, w, h), dm), GpMatrix(), win, rb);
+    RTree rt = rn_transform(rn_rect(x, y, w, h), dm);
+    if (!rt) return OutOfMemory;
+    rasterise(rt, GpMatrix(), win, rb);
     if (rb.empty()) return Ok;
     if (!g->st.clip) { *res = TRUE; return Ok; }
     Bands cb, both;

@@ -16,6 +16,7 @@
 #include "util/endian.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include <string>
 #include <string.h>
@@ -505,7 +506,8 @@ std::shared_ptr<const GpCustomLineCap> deser_custom_cap(Rd &r)
     r.skip(sz);
     uint32_t ver, type;
     if (!cr.u32(ver) || !cr.u32(type)) return nullptr;
-    auto cap = std::make_shared<GpCustomLineCap>();
+    auto cap = tt::try_make_shared<GpCustomLineCap>();
+    if (!cap) return nullptr;
     cap->type = (INT)type;
     if (type == CustomLineCapTypeAdjustableArrow) {
         uint32_t af, ss, se, sj; REAL ml, z;
@@ -522,15 +524,15 @@ std::shared_ptr<const GpCustomLineCap> deser_custom_cap(Rd &r)
         if (fl & 1u) {
             uint32_t ps; if (!cr.u32(ps) || !cr.ok(ps)) return nullptr;
             Rd pr{ cr.p + cr.o, ps, 0 }; cr.skip(ps);
-            auto fp = std::make_shared<GpPath>();
-            if (!deser_path(pr, *fp)) return nullptr;
+            auto fp = tt::try_make_shared<GpPath>();
+            if (!fp || !deser_path(pr, *fp)) return nullptr;
             cap->fill = fp;
         }
         if (fl & 2u) {
             uint32_t ps; if (!cr.u32(ps) || !cr.ok(ps)) return nullptr;
             Rd pr{ cr.p + cr.o, ps, 0 }; cr.skip(ps);
-            auto sp = std::make_shared<GpPath>();
-            if (!deser_path(pr, *sp)) return nullptr;
+            auto sp = tt::try_make_shared<GpPath>();
+            if (!sp || !deser_path(pr, *sp)) return nullptr;
             cap->stroke = sp;
         }
     }

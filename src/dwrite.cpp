@@ -28,6 +28,7 @@
 #include "util/filetime.h"
 #include "util/guest_array.h"
 #include "util/guest_raise.h"
+#include "util/try_shared.h"
 #include "util/read_once.h"
 #include "util/rwlock.h"
 #include "util/unwind_lock.h"
@@ -146,7 +147,8 @@ std::shared_ptr<FaceData> open_face_file(const std::string &path, int index)
         }
     }
     /* Open outside cache_lock so disk I/O and FreeType init never block cache lookups. */
-    auto d = std::make_shared<FaceData>();
+    auto d = tt::try_make_shared<FaceData>();
+    if (!d) return nullptr;
     if (FT_Init_FreeType(&d->lib) || FT_New_Face(d->lib, path.c_str(), index, &d->face)) {
         d->face = NULL;
         return nullptr;
@@ -247,7 +249,11 @@ std::shared_ptr<FaceData> open_face_memory(const void *p, size_t n, int index, H
         if (out_hr) *out_hr = E_INVALIDARG;
         return nullptr;
     }
-    auto d = std::make_shared<FaceData>();
+    auto d = tt::try_make_shared<FaceData>();
+    if (!d) {
+        if (out_hr) *out_hr = E_OUTOFMEMORY;
+        return nullptr;
+    }
     if (!(d->memory = (uint8_t *)malloc(n))) {
         if (out_hr) *out_hr = E_OUTOFMEMORY;
         return nullptr;
@@ -3122,8 +3128,8 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
         if (g.GetFontData) {
             DWORD sz = g.GetFontData(dc, 0, 0, NULL, 0);
             if (sz != 0 && sz != 0xFFFFFFFFu && sz <= (DWORD)INT32_MAX) {
-                auto data = std::make_shared<MemBlob>();
-                if (!(data->p = (uint8_t *)malloc(sz))) return E_OUTOFMEMORY;
+                auto data = tt::try_make_shared<MemBlob>();
+                if (!data || !(data->p = (uint8_t *)malloc(sz))) return E_OUTOFMEMORY;
                 data->n = sz;
                 if (g.GetFontData(dc, 0, 0, data->p, sz) == sz) {
                     HRESULT fhr = S_OK;
@@ -4211,7 +4217,8 @@ struct InMemoryFontFileLoader final : tt::Com<InMemoryFontFileLoader, IDWriteInM
         *fontfile = NULL;
         if (!factory || !tt_probe_com_slots(factory, { 8 }) || (data_size && (!data || !tt_mem_readable(data, data_size)))) return E_INVALIDARG;
         if (owner && !tt_probe_com_slots(owner, { 1, 2 }, false)) return E_INVALIDARG;
-        auto buf = std::make_shared<InMemBuffer>();
+        auto buf = tt::try_make_shared<InMemBuffer>();
+        if (!buf) return E_OUTOFMEMORY;
         if (owner) {
             if (!dwrite_addref_safe(owner)) return E_INVALIDARG;
             buf->owner = CallOutPtr<tt::IUnknown>(owner);
@@ -4527,7 +4534,8 @@ HRESULT dwrite_unpack_font_file(DWRITE_CONTAINER_TYPE_ container_type, const voi
         }
         uint8_t *dst = (uint8_t *)calloc(1, (size_t)need);
         if (!dst) return E_OUTOFMEMORY;
-        auto buf = std::make_shared<tt_dwrite::InMemBuffer>();
+        auto buf = tt::try_make_shared<tt_dwrite::InMemBuffer>();
+        if (!buf) { free(dst); return E_OUTOFMEMORY; }
         buf->owned_ptr.reset(dst);
         buf->owned_size = (UINT32)need;
         uint16_t sr = 1, es = 0;
@@ -4658,7 +4666,7 @@ int dwrite_fallback_index(const WCHAR *family, const WCHAR *locale, UINT32 cp, i
         }
     }
     if (!l) {
-        std::shared_ptr<FallbackList> made(make_fallback_list(d, fam, lang, weight, style));
+        auto made = tt::try_wrap_shared<FallbackList>(make_fallback_list(d, fam, lang, weight, style));
         if (!made) return -1;
         std::vector<std::shared_ptr<FallbackList>> evicted;   /* FcCharSetDestroy runs outside fallback_lock */
         {

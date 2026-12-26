@@ -25,6 +25,7 @@
  */
 #include "titania.h"
 #include "util/k32_alloc.h"
+#include "util/try_shared.h"
 #include "gdi_internal.h"
 #include "display.h"
 #include "user.h"
@@ -3120,9 +3121,8 @@ template <class F> F eng_fn(void **slot, const char *dll, const char *name)
 /* ---- Eng* semaphores, codepage, Unicode, time, modules ---- */
 static WINAPI void *tt_EngCreateSemaphore(void)
 {
-    auto *raw = new (std::nothrow) EngSemObj();
-    if (!raw) return nullptr;
-    std::shared_ptr<EngSemObj> sp(raw);
+    auto sp = tt::try_make_shared<EngSemObj>();
+    if (!sp) return nullptr;
     tt::ScopedLock l(g_eng_lock);
     void *h = (void *)((++g_eng_sem_seq << 2) | 2u);
     g_eng_sems.emplace(h, std::move(sp));

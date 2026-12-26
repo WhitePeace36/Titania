@@ -15,6 +15,7 @@
 #include "util/com_slots.h"
 #include "util/guest_probe.h"
 #include "util/read_once.h"
+#include "util/try_shared.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
@@ -387,7 +388,8 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
             raw_undo.end();
             m.coll = CollPtr(coll);
         }
-        std::shared_ptr<const Mapping> added(guard.release());
+        auto added = tt::try_wrap_shared<const Mapping>(guard.release());
+        if (!added) return E_OUTOFMEMORY;
         bool full = false;
         {
             tt::ScopedLock l(lock);
@@ -433,7 +435,16 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
 HRESULT dwrite_system_fallback(IDWriteFontFallback **out)
 {
     if (!out) return E_INVALIDARG;
-    static tt_dwrite_fallback::FontFallback *system = [] { auto m = std::make_shared<tt_dwrite_fallback::Mapping>(); m->system = true; auto *fb = new tt_dwrite_fallback::FontFallback({ m }); fb->publish(); return fb; }();
+    static tt_dwrite_fallback::FontFallback *system = []() -> tt_dwrite_fallback::FontFallback * {
+        auto m = tt::try_make_shared<tt_dwrite_fallback::Mapping>();
+        if (!m) return nullptr;
+        m->system = true;
+        auto *fb = new (std::nothrow) tt_dwrite_fallback::FontFallback({ std::move(m) });
+        if (!fb) return nullptr;
+        fb->publish();
+        return fb;
+    }();
+    if (!system) return E_OUTOFMEMORY;
     system->AddRef();
     *out = system;
     return S_OK;
