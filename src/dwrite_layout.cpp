@@ -105,6 +105,106 @@ bool valid_stretch(int s) { return s >= 1 && s <= 9; }
 
 /* ================================================================== format */
 
+/* Fallible COW POD buffer and refcounted immutable axis list (zero throwing STL under -fno-exceptions). */
+template <class T>
+class TryVec {
+    struct Buf { LONG rc; size_t cap; T a[1]; };
+    Buf *b_ = nullptr;
+    size_t n_ = 0;
+    void drop() noexcept { if (b_ && !__atomic_sub_fetch(&b_->rc, 1, __ATOMIC_ACQ_REL)) free(b_); b_ = nullptr; n_ = 0; }
+public:
+    TryVec() = default;
+    TryVec(const TryVec &o) noexcept : b_(o.b_), n_(o.n_) { if (b_) __atomic_add_fetch(&b_->rc, 1, __ATOMIC_RELAXED); }
+    TryVec &operator=(const TryVec &o) noexcept
+    {
+        if (this != &o) { drop(); b_ = o.b_; n_ = o.n_; if (b_) __atomic_add_fetch(&b_->rc, 1, __ATOMIC_RELAXED); }
+        return *this;
+    }
+    TryVec(TryVec &&o) noexcept : b_(o.b_), n_(o.n_) { o.b_ = nullptr; o.n_ = 0; }
+    TryVec &operator=(TryVec &&o) noexcept
+    {
+        if (this != &o) { drop(); b_ = o.b_; n_ = o.n_; o.b_ = nullptr; o.n_ = 0; }
+        return *this;
+    }
+    ~TryVec() { drop(); }
+    T *data() { return b_ ? b_->a : nullptr; }
+    const T *data() const { return b_ ? b_->a : nullptr; }
+    size_t size() const { return n_; }
+    bool empty() const { return n_ == 0; }
+    T *begin() { return data(); }
+    T *end() { return data() + n_; }
+    const T *begin() const { return data(); }
+    const T *end() const { return data() + n_; }
+    T &operator[](size_t i) { return b_->a[i]; }
+    const T &operator[](size_t i) const { return b_->a[i]; }
+    bool try_reserve(size_t need)
+    {
+        size_t cap = b_ ? b_->cap : 0;
+        bool shared = b_ && __atomic_load_n(&b_->rc, __ATOMIC_ACQUIRE) > 1;
+        if (need <= cap && !shared) return true;
+        size_t c = need > cap ? need : cap;
+        if (cap && c < cap + cap / 2) c = cap + cap / 2;
+        auto alloc_buf = [](size_t cnt) -> Buf * {
+            size_t abytes = 0, total = 0;
+            if (!tt::checked_mul(cnt, sizeof(T), &abytes) || !tt::checked_add(offsetof(Buf, a), abytes, &total)) return nullptr;
+            Buf *q = (Buf *)malloc(total);
+            if (q) { q->rc = 1; q->cap = cnt; }
+            return q;
+        };
+        Buf *q = alloc_buf(c);
+        if (!q && c > need) { c = need; q = alloc_buf(c); }
+        if (!q) return false;
+        if (n_) memcpy(q->a, b_->a, n_ * sizeof(T));
+        size_t old_n = n_;
+        drop();
+        b_ = q; n_ = old_n;
+        return true;
+    }
+    bool try_resize(size_t n)
+    {
+        if (n && !try_reserve(n)) return false;
+        if (n > n_) memset(b_->a + n_, 0, (n - n_) * sizeof(T));
+        n_ = n;
+        return true;
+    }
+    bool try_push_back(const T &v)
+    {
+        if (!try_reserve(n_ + 1)) return false;
+        b_->a[n_++] = v;
+        return true;
+    }
+};
+struct AxisBuf {
+    struct Impl { LONG rc; size_t n; DWRITE_FONT_AXIS_VALUE_ a[1]; };
+    Impl *p = nullptr;
+    AxisBuf() = default;
+    AxisBuf(const AxisBuf &o) noexcept : p(o.p) { if (p) __atomic_add_fetch(&p->rc, 1, __ATOMIC_RELAXED); }
+    AxisBuf(AxisBuf &&o) noexcept : p(o.p) { o.p = nullptr; }
+    ~AxisBuf() { reset(); }
+    AxisBuf &operator=(const AxisBuf &o) noexcept { if (this != &o) { reset(); p = o.p; if (p) __atomic_add_fetch(&p->rc, 1, __ATOMIC_RELAXED); } return *this; }
+    AxisBuf &operator=(AxisBuf &&o) noexcept { if (this != &o) { reset(); p = o.p; o.p = nullptr; } return *this; }
+    void reset() noexcept { if (p && !__atomic_sub_fetch(&p->rc, 1, __ATOMIC_ACQ_REL)) free(p); p = nullptr; }
+    void clear() noexcept { reset(); }
+    size_t size() const { return p ? p->n : 0; }
+    bool empty() const { return !p || !p->n; }
+    const DWRITE_FONT_AXIS_VALUE_ *data() const { return p ? p->a : nullptr; }
+    const DWRITE_FONT_AXIS_VALUE_ &operator[](size_t i) const { return p->a[i]; }
+    bool try_assign(const DWRITE_FONT_AXIS_VALUE_ *src, size_t n)
+    {
+        reset();
+        if (!n) return true;
+        size_t abytes = 0, total = 0;
+        if (!tt::checked_mul(n, sizeof(DWRITE_FONT_AXIS_VALUE_), &abytes) ||
+            !tt::checked_add(offsetof(Impl, a), abytes, &total)) return false;
+        Impl *q = (Impl *)malloc(total);
+        if (!q) return false;
+        q->rc = 1; q->n = n;
+        memcpy(q->a, src, abytes);
+        p = q;
+        return true;
+    }
+};
+
 struct FormatData {
     AppPtr<IDWriteFontCollection> coll;   /* null: the system collection */
     ws family, locale;
@@ -120,7 +220,7 @@ struct FormatData {
     int vorient = 0, optical = 0; BOOL last_wrap = TRUE;
     AppPtr<IDWriteFontFallback> fallback;   /* null: the system's */
     /* IDWriteTextFormat3 */
-    std::vector<DWRITE_FONT_AXIS_VALUE_> axes;
+    AxisBuf axes;
     DWRITE_AUTOMATIC_FONT_AXES_ auto_axes = DWRITE_AUTOMATIC_FONT_AXES_NONE_;
 };
 
@@ -337,12 +437,11 @@ template <class I> struct FormatImpl : I {
     /* IDWriteTextFormat3 */
     HRESULT WINAPI SetFontAxisValues(const DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count) override
     {
-        if (count > 4096) return E_OUTOFMEMORY;
         size_t cb = 0;
         if (count && (!values || !tt::checked_mul((size_t)count, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(values, cb)))
             return E_INVALIDARG;
-        std::vector<DWRITE_FONT_AXIS_VALUE_> copy;
-        if (count) copy.assign(values, values + count);
+        AxisBuf copy;
+        if (count && !copy.try_assign(values, count)) return E_OUTOFMEMORY;
         LockGuard g(mu);
         fd.axes = std::move(copy);
         dirty = true;
@@ -352,7 +451,7 @@ template <class I> struct FormatImpl : I {
     HRESULT WINAPI GetFontAxisValues(DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count) override
     {
         if (count && !values) return E_INVALIDARG;
-        std::vector<DWRITE_FONT_AXIS_VALUE_> copy;
+        AxisBuf copy;
         {
             LockGuard g(mu);
             if (count < fd.axes.size()) return E_NOT_SUFFICIENT_BUFFER_;
@@ -507,16 +606,20 @@ HRESULT read_format(IDWriteTextFormat *f, FormatData &d)
         tt::UnwindUndo f3_undo(f3, [](void *x) { release(static_cast<IDWriteTextFormat3 *>(x)); });
         UINT32 na = 0;
         { tt::CallOut app; na = f3->GetFontAxisValueCount(); }
-        if (na && na <= 4096) {
-            auto *gax = (DWRITE_FONT_AXIS_VALUE_ *)tt_heap_alloc((size_t)na * sizeof(DWRITE_FONT_AXIS_VALUE_), true);
+        if (na) {
+            size_t gbytes = 0;
+            if (!tt::checked_mul((size_t)na, sizeof(DWRITE_FONT_AXIS_VALUE_), &gbytes)) { f3_undo.end(); release(f3); return E_OUTOFMEMORY; }
+            auto *gax = (DWRITE_FONT_AXIS_VALUE_ *)tt_heap_alloc(gbytes, true);
             if (!gax) { f3_undo.end(); release(f3); return E_OUTOFMEMORY; }
             tt::UnwindUndo gax_undo(gax, tt_heap_free);
             HRESULT axhr;
             { tt::CallOut app; axhr = f3->GetFontAxisValues(gax, na); }
             gax_undo.end();
-            if (!FAILED(axhr)) d.axes.assign(gax, gax + na);
+            bool ok_copy = true;
+            if (!FAILED(axhr)) ok_copy = d.axes.try_assign(gax, na);
             else d.axes.clear();
             tt_heap_free(gax);
+            if (!ok_copy) { f3_undo.end(); release(f3); return E_OUTOFMEMORY; }
         }
         { tt::CallOut app; d.auto_axes = f3->GetAutomaticFontAxes(); }
         f3_undo.end();
@@ -649,7 +752,7 @@ struct RangeValues {
     BOOL underline = FALSE, strike = FALSE;
     BOOL kern = FALSE;                         /* IDWriteTextLayout1 */
     FLOAT lead = 0, trail = 0, min_adv = 0;
-    std::vector<DWRITE_FONT_AXIS_VALUE_> axes; /* IDWriteTextLayout4 */
+    AxisBuf axes; /* IDWriteTextLayout4 */
 };
 struct Props : RangeObjects, RangeValues {
     __attribute__((always_inline)) static bool same_name(const ws &a, const ws &b) { return a.size() == b.size() && !memcmp(a.data(), b.data(), a.size() * 2); }
@@ -679,10 +782,10 @@ struct Run {
     bool side = false; int angle = 0;         /* vertical text: a sideways (upright) run, DWRITE_GLYPH_ORIENTATION_ANGLE */
     FLOAT em = 0;                             /* font size: the range's, times a fallback's scale */
     FLOAT shift = 0;                          /* vertical text: the run's baseline below the line's (central) one */
-    std::vector<UINT16> clusters, glyphs;     /* clusters: per character, relative to the run */
-    std::vector<FLOAT> adv;
-    std::vector<DWRITE_GLYPH_OFFSET_> off;
-    std::vector<DWRITE_SHAPING_GLYPH_PROPERTIES_> gprops;
+    TryVec<UINT16> clusters, glyphs;          /* clusters: per character, relative to the run */
+    TryVec<FLOAT> adv;
+    TryVec<DWRITE_GLYPH_OFFSET_> off;
+    TryVec<DWRITE_SHAPING_GLYPH_PROPERTIES_> gprops;
     FLOAT ascent = 0, descent = 0, gap = 0, cap_height = 0;   /* DIPs */
     FLOAT ul_pos = 0, ul_thick = 0, st_pos = 0, st_thick = 0;
     bool inline_obj = false;
@@ -1197,48 +1300,48 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             r.ascent = r.descent = half;
         }
         const WCHAR *s = (const WCHAR *)text.data() + r.start;
-        auto *feats_ptr = new (std::nothrow) std::vector<DWRITE_FONT_FEATURE_>();
+        auto *feats_ptr = new (std::nothrow) TryVec<DWRITE_FONT_FEATURE_>();
         if (!feats_ptr) return E_OUTOFMEMORY;
-        std::unique_ptr<std::vector<DWRITE_FONT_FEATURE_>> feats_own(feats_ptr);
-        tt::UnwindUndo feats_undo(feats_ptr, [](void *x) { delete static_cast<std::vector<DWRITE_FONT_FEATURE_> *>(x); });
+        std::unique_ptr<TryVec<DWRITE_FONT_FEATURE_>> feats_own(feats_ptr);
+        tt::UnwindUndo feats_undo(feats_ptr, [](void *x) { delete static_cast<TryVec<DWRITE_FONT_FEATURE_> *>(x); });
         auto &feats = *feats_ptr;
         DWRITE_TYPOGRAPHIC_FEATURES_ tf = { NULL, 0 }; const DWRITE_TYPOGRAPHIC_FEATURES_ *tfp = &tf; UINT32 tlen = r.len;
-        if (p.kern) feats.push_back({ 0x6e72656b /* 'kern' */, 1 });   /* first: the range's typography may turn it off again */
+        if (p.kern && !feats.try_push_back({ 0x6e72656b /* 'kern' */, 1 })) return E_OUTOFMEMORY;   /* first: the range's typography may turn it off again */
         if (p.typo && tt_probe_com_slots(p.typo.get(), { 4, 5 }))
         {
             UINT32 n = 0;
             { tt::CallOut app; n = p.typo->GetFontFeatureCount(); }
-            if (n > 4096) n = 4096;
             for (UINT32 i = 0; i < n; i++) {
                 DWRITE_FONT_FEATURE_ f = {}; HRESULT fhr;
                 { tt::CallOut app; fhr = p.typo->GetFontFeature(i, &f); }
-                if (!fhr) feats.push_back(f);
+                if (!fhr && !feats.try_push_back(f)) return E_OUTOFMEMORY;
             }
         }
         tf = { feats.data(), (UINT32)feats.size() };
         UINT32 nf = feats.empty() ? 0 : 1;
-        UINT32 max = r.len * 3 / 2 + 16, count = 0;
-        auto *tprops_ptr = new (std::nothrow) std::vector<DWRITE_SHAPING_TEXT_PROPERTIES_>(r.len);
-        if (!tprops_ptr) return E_OUTOFMEMORY;
-        std::unique_ptr<std::vector<DWRITE_SHAPING_TEXT_PROPERTIES_>> tprops_own(tprops_ptr);
-        tt::UnwindUndo tprops_undo(tprops_ptr, [](void *x) { delete static_cast<std::vector<DWRITE_SHAPING_TEXT_PROPERTIES_> *>(x); });
-        auto &tprops = *tprops_ptr;
-        r.clusters.resize(r.len);
+        uint64_t max64 = (uint64_t)r.len + (uint64_t)r.len / 2 + 16;
+        UINT32 max = max64 > UINT32_MAX ? UINT32_MAX : (UINT32)max64, count = 0;
+        auto *tprops = r.len ? new (std::nothrow) DWRITE_SHAPING_TEXT_PROPERTIES_[r.len]() : nullptr;
+        if (r.len && !tprops) return E_OUTOFMEMORY;
+        std::unique_ptr<DWRITE_SHAPING_TEXT_PROPERTIES_[]> tprops_own(tprops);
+        tt::UnwindUndo tprops_undo(tprops, [](void *x) { delete[] static_cast<DWRITE_SHAPING_TEXT_PROPERTIES_ *>(x); });
+        if (!r.clusters.try_resize(r.len)) return E_OUTOFMEMORY;
         HRESULT hr;
         for (;;) {
-            r.glyphs.resize(max); r.gprops.resize(max);
+            if (!r.glyphs.try_resize(max) || !r.gprops.try_resize(max)) return E_OUTOFMEMORY;
             hr = an->GetGlyphs(s, r.len, r.face.get(), r.side, r.rtl, &r.sa, (const WCHAR *)p.locale.c_str(), NULL, nf ? &tfp : NULL, nf ? &tlen : NULL, nf,
-                               max, r.clusters.data(), tprops.data(), r.glyphs.data(), r.gprops.data(), &count);
-            if (hr != E_NOT_SUFFICIENT_BUFFER_ || max > 0x10000) break;
-            max *= 2;
+                               max, r.clusters.data(), tprops, r.glyphs.data(), r.gprops.data(), &count);
+            if (hr != E_NOT_SUFFICIENT_BUFFER_ || max >= UINT32_MAX) break;
+            max = max > UINT32_MAX / 2 ? UINT32_MAX : max * 2;
         }
         if (hr) return hr;
-        r.glyphs.resize(count); r.gprops.resize(count); r.adv.resize(count); r.off.resize(count);
+        if (!r.glyphs.try_resize(count) || !r.gprops.try_resize(count) || !r.adv.try_resize(count) || !r.off.try_resize(count))
+            return E_OUTOFMEMORY;
         if (mode == 0)
-            hr = an->GetGlyphPlacements(s, r.clusters.data(), tprops.data(), r.len, r.glyphs.data(), r.gprops.data(), count, r.face.get(), r.em, r.side, r.rtl,
+            hr = an->GetGlyphPlacements(s, r.clusters.data(), tprops, r.len, r.glyphs.data(), r.gprops.data(), count, r.face.get(), r.em, r.side, r.rtl,
                                         &r.sa, (const WCHAR *)p.locale.c_str(), nf ? &tfp : NULL, nf ? &tlen : NULL, nf, r.adv.data(), r.off.data());
         else
-            hr = an->GetGdiCompatibleGlyphPlacements(s, r.clusters.data(), tprops.data(), r.len, r.glyphs.data(), r.gprops.data(), count, r.face.get(), r.em, ppd,
+            hr = an->GetGdiCompatibleGlyphPlacements(s, r.clusters.data(), tprops, r.len, r.glyphs.data(), r.gprops.data(), count, r.face.get(), r.em, ppd,
                                                      has_xform ? &xform : NULL, mode == 2, r.side, r.rtl, &r.sa, (const WCHAR *)p.locale.c_str(),
                                                      nf ? &tfp : NULL, nf ? &tlen : NULL, nf, r.adv.data(), r.off.data());
         if (!hr && (p.lead || p.trail || p.min_adv))   /* SetCharacterSpacing: what Windows' layout applies, per cluster */
@@ -2278,12 +2381,11 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     /* ---- IDWriteTextLayout4 */
     HRESULT WINAPI SetFontAxisValues(const DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count, DWRITE_TEXT_RANGE_ r) override
     {
-        if (count > 4096) return E_OUTOFMEMORY;
         size_t cb = 0;
         if (count && (!values || !tt::checked_mul((size_t)count, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(values, cb)))
             return E_INVALIDARG;
-        std::vector<DWRITE_FONT_AXIS_VALUE_> copy;
-        if (count) copy.assign(values, values + count);
+        AxisBuf copy;
+        if (count && !copy.try_assign(values, count)) return E_OUTOFMEMORY;
         return set_range(r, [&](Props &p) { p.axes = copy; });
     }
     UINT32 WINAPI GetFontAxisValueCount(UINT32 pos) override
@@ -2294,7 +2396,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     {
         if (count && !values) return E_INVALIDARG;
         if (r && !tt_mem_writable(r, sizeof *r)) return E_INVALIDARG;
-        std::vector<DWRITE_FONT_AXIS_VALUE_> copy;
+        AxisBuf copy;
         DWRITE_TEXT_RANGE_ out_r = {};
         {
             LockGuard g(mu);
@@ -2686,14 +2788,13 @@ HRESULT dwrite_create_text_format3(const WCHAR *family, IDWriteFontCollection *c
     using namespace tt_dwrite_layout;
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
     *out = NULL;
-    if (num_axis > 4096) return E_OUTOFMEMORY;
     size_t cb = 0;
     if (!family || !locale || !(size > 0) ||
         (num_axis && (!axis_values || !tt::checked_mul((size_t)num_axis, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(axis_values, cb))))
         return E_INVALIDARG;
     if (c && !tt_probe_com_slots(c, { 4, 5 })) return E_INVALIDARG;
-    std::vector<DWRITE_FONT_AXIS_VALUE_> copy;
-    if (num_axis) copy.assign(axis_values, axis_values + num_axis);
+    AxisBuf copy;
+    if (num_axis && !copy.try_assign(axis_values, num_axis)) return E_OUTOFMEMORY;
     ws loc;
     if (!read_locale(locale, loc)) return E_INVALIDARG;
     int weight = 400, stretch = 5, style = 0;

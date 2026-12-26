@@ -16513,3 +16513,19 @@ src/p4_com_classes.cpp               ^test_h18_webws2_1440\b
 src/p4_doc_satellites.cpp            ^test_h18_webws2_1440\b
 src/p4_tail_w2.cpp                   ^test_h18_webws2_1440\b
 tests/test_h18_webws2_1440.c         ^test_h18_webws2_1440\b
+
+# test_h19_meddw_1440: Bug Hunt 19 Slice 4 Media/DShow/DWrite/GDI/D3DRM/COM P1+P2
+src/mf_ext_asf.cpp                   ^test_h19_meddw_1440\b
+src/mfformat.cpp                     ^test_h19_meddw_1440\b
+src/mfwriter.cpp                     ^test_h19_meddw_1440\b
+src/mfsession.cpp                    ^test_h19_meddw_1440\b
+src/mfsinks.cpp                      ^test_h19_meddw_1440\b
+src/mfsource.cpp                     ^test_h19_meddw_1440\b
+src/dshow_classes.cpp                ^test_h19_meddw_1440\b
+src/dwrite_layout.cpp                ^test_h19_meddw_1440\b
+src/dwrite_tables.cpp                ^test_h19_meddw_1440\b
+src/gdi_blit.cpp                     ^test_h19_meddw_1440\b
+src/d3drm.cpp                        ^test_h19_meddw_1440\b
+src/p3_com_sat.cpp                   ^test_h19_meddw_1440\b
+src/shlwapi_ui.cpp                   ^test_h19_meddw_1440\b
+tests/test_h19_meddw_1440.c          ^test_h19_meddw_1440\b

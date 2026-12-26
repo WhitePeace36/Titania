@@ -600,7 +600,11 @@ static void test_color(IDWriteFactory2 *f, IDWriteFontFace2 *face, IDWriteFontFa
     NOCOLOR(DWRITE_E_NOCOLOR, 2);
     g[0] = g[1] = gV; NOCOLOR(DWRITE_E_NOCOLOR, 0);
     run.glyphCount = 0; NOCOLOR(DWRITE_E_NOCOLOR, 0); run.glyphCount = 2;
+#ifdef _WIN64
+    run.glyphCount = 0xFFFFFFFF; NOCOLOR(E_INVALIDARG, 0); run.glyphCount = 2;
+#else
     run.glyphCount = 0xFFFFFFFF; NOCOLOR(E_OUTOFMEMORY, 0); run.glyphCount = 2;
+#endif
     run.fontFace = (IDWriteFontFace *)plain; NOCOLOR(DWRITE_E_NOCOLOR, 0);
     run.fontFace = NULL; NOCOLOR(E_INVALIDARG, 0);
     run.fontFace = (IDWriteFontFace *)&source; NOCOLOR(E_INVALIDARG, 0);   /* the program's own object */

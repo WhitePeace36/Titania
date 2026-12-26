@@ -24,7 +24,64 @@
 #include FT_MULTIPLE_MASTERS_H
 #include <math.h>
 #include <algorithm>
+#include <memory>
 #include <new>
+
+namespace {
+template <class T>
+class TryVec {
+    T *p_ = nullptr;
+    size_t n_ = 0, cap_ = 0;
+public:
+    TryVec() = default;
+    TryVec(const TryVec &) = delete;
+    TryVec &operator=(const TryVec &) = delete;
+    ~TryVec() { free(p_); }
+    T *data() { return p_; }
+    const T *data() const { return p_; }
+    size_t size() const { return n_; }
+    bool empty() const { return n_ == 0; }
+    T *begin() { return p_; }
+    T *end() { return p_ + n_; }
+    const T *begin() const { return p_; }
+    const T *end() const { return p_ + n_; }
+    T &operator[](size_t i) { return p_[i]; }
+    const T &operator[](size_t i) const { return p_[i]; }
+    void clear() { n_ = 0; }
+    bool try_reserve(size_t need)
+    {
+        if (need <= cap_) return true;
+        size_t c = need;
+        if (cap_ && need < cap_ + cap_ / 2) c = cap_ + cap_ / 2;
+        size_t bytes = 0;
+        if (!tt::checked_mul(c, sizeof(T), &bytes)) { c = need; if (!tt::checked_mul(c, sizeof(T), &bytes)) return false; }
+        T *q = (T *)realloc(p_, bytes);
+        if (!q && c > need) { if (!tt::checked_mul(need, sizeof(T), &bytes)) return false; q = (T *)realloc(p_, bytes); c = need; }
+        if (!q) return false;
+        p_ = q; cap_ = c;
+        return true;
+    }
+    bool try_resize(size_t n)
+    {
+        if (n > cap_ && !try_reserve(n)) return false;
+        if (n > n_) memset(p_ + n_, 0, (n - n_) * sizeof(T));
+        n_ = n;
+        return true;
+    }
+    bool try_push_back(const T &v)
+    {
+        if (n_ == cap_ && !try_reserve(n_ + 1)) return false;
+        p_[n_++] = v;
+        return true;
+    }
+    bool try_assign(const T *src, size_t n)
+    {
+        if (!try_resize(n)) return false;
+        if (n) memcpy(p_, src, n * sizeof(T));
+        return true;
+    }
+};
+}
 
 bool dwrite_select_charmap(FT_Face f)
 {
@@ -119,9 +176,10 @@ HRESULT dwrite_unicode_ranges(FaceData *d, UINT32 max, DWRITE_UNICODE_RANGE_ *ra
             FT_Face f = d->face;
             bool from_cmap = false;
             FT_ULong cmap_len = 0;
-            if (!FT_Load_Sfnt_Table(f, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, nullptr, &cmap_len) && cmap_len >= 4 && cmap_len <= 16u * 1024u * 1024u) {
-                std::vector<uint8_t> cmap(cmap_len);
-                if (!FT_Load_Sfnt_Table(f, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, cmap.data(), &cmap_len)) {
+            if (!FT_Load_Sfnt_Table(f, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, nullptr, &cmap_len) && cmap_len >= 4) {
+                std::unique_ptr<uint8_t, decltype(&free)> cmap_own((uint8_t *)malloc((size_t)cmap_len), free);
+                uint8_t *cmap = cmap_own.get();
+                if (cmap && !FT_Load_Sfnt_Table(f, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, cmap, &cmap_len)) {
                     auto rd16 = [&](size_t off) -> uint16_t { return (uint16_t)((cmap[off] << 8) | cmap[off + 1]); };
                     auto rd32 = [&](size_t off) -> uint32_t {
                         return ((uint32_t)cmap[off] << 24) | ((uint32_t)cmap[off + 1] << 16) | ((uint32_t)cmap[off + 2] << 8) | cmap[off + 3];
@@ -390,13 +448,14 @@ HRESULT dwrite_palette_entries(FaceData *d, UINT32 palette, UINT32 first, UINT32
 }
 
 /* run: the caller's own copy, since the font face may be the program's and change the run it gave us */
-HRESULT dwrite_run_advances(const DWRITE_GLYPH_RUN_ *run, int measuring, FLOAT ppd, const DWRITE_MATRIX_ *t, std::vector<FLOAT> &adv)
+static HRESULT dwrite_run_advances_into(const DWRITE_GLYPH_RUN_ *run, int measuring, FLOAT ppd, const DWRITE_MATRIX_ *t, TryVec<FLOAT> &adv)
 {
-    if (run->glyphCount > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
     if (!tt_probe_com_iface(run->fontFace, 3, true)) return E_INVALIDARG;
     void *p = nullptr;
+    GUID giid = IID_IDWriteFontFace1;
+    asm volatile("" : "+m"(giid));
     HRESULT hr;
-    { tt::AppCall app; hr = run->fontFace->QueryInterface(IID_IDWriteFontFace1, &p); }
+    { tt::AppCall app; hr = run->fontFace->QueryInterface(giid, &p); }
     if (FAILED(hr) || !p) return FAILED(hr) ? hr : E_NOINTERFACE;
     auto *face = static_cast<IDWriteFontFace1 *>(p);
     if (!tt_probe_com_slots(face, { 18, measuring ? (size_t)24 : (size_t)23 })) {
@@ -406,13 +465,16 @@ HRESULT dwrite_run_advances(const DWRITE_GLYPH_RUN_ *run, int measuring, FLOAT p
     tt::CallRefs refs;
     refs.hold(face, [](void *x) { tt::AppCall app; ((tt::IUnknown *)x)->Release(); });
     UINT32 n = run->glyphCount;
-    auto *g_units = n ? (INT32 *)tt_heap_alloc((size_t)n * sizeof(INT32), true) : nullptr;
+    size_t u_bytes = 0, i_bytes = 0;
+    if (n && (!tt::checked_mul((size_t)n, sizeof(INT32), &u_bytes) || !tt::checked_mul((size_t)n, sizeof(UINT16), &i_bytes)))
+        return E_OUTOFMEMORY;
+    auto *g_units = n ? (INT32 *)tt_heap_alloc(u_bytes, true) : nullptr;
     if (n && !g_units) return E_OUTOFMEMORY;
     tt::UnwindUndo u_undo(g_units, [](void *x) { if (x) tt_heap_free(x); });
-    auto *g_indices = (n && run->glyphIndices) ? (UINT16 *)tt_heap_alloc((size_t)n * sizeof(UINT16), false) : nullptr;
+    auto *g_indices = (n && run->glyphIndices) ? (UINT16 *)tt_heap_alloc(i_bytes, false) : nullptr;
     if (n && run->glyphIndices && !g_indices) { u_undo.end(); tt_heap_free(g_units); return E_OUTOFMEMORY; }
     tt::UnwindUndo i_undo(g_indices, [](void *x) { if (x) tt_heap_free(x); });
-    if (g_indices && !tt_peek_copy(g_indices, run->glyphIndices, (size_t)n * sizeof(UINT16))) {
+    if (g_indices && !tt_peek_copy(g_indices, run->glyphIndices, i_bytes)) {
         i_undo.end(); tt_heap_free(g_indices);
         u_undo.end(); tt_heap_free(g_units);
         return E_INVALIDARG;
@@ -428,10 +490,26 @@ HRESULT dwrite_run_advances(const DWRITE_GLYPH_RUN_ *run, int measuring, FLOAT p
     DWRITE_FONT_METRICS1_ m = {};
     { tt::AppCall app; face->GetMetrics(&m); }
     if (!m.base.designUnitsPerEm) { u_undo.end(); if (g_units) tt_heap_free(g_units); return E_FAIL; }
-    adv.resize(n);
+    if (!adv.try_resize(n)) { u_undo.end(); if (g_units) tt_heap_free(g_units); return E_OUTOFMEMORY; }
     for (UINT32 i = 0; i < n; i++) adv[i] = g_units[i] * run->fontEmSize / m.base.designUnitsPerEm;
     u_undo.end();
     if (g_units) tt_heap_free(g_units);
+    return S_OK;
+}
+
+HRESULT dwrite_run_advances(const DWRITE_GLYPH_RUN_ *run, int measuring, FLOAT ppd, const DWRITE_MATRIX_ *t, std::vector<FLOAT> &adv)
+{
+    TryVec<FLOAT> tmp;
+    HRESULT hr = dwrite_run_advances_into(run, measuring, ppd, t, tmp);
+    if (FAILED(hr)) return hr;
+    size_t cb = 0;
+    if (tmp.size() && (!tt::checked_mul(tmp.size(), sizeof(FLOAT), &cb) || cb > SIZE_MAX / 2)) return E_OUTOFMEMORY;
+    if (tmp.size()) {
+        void *probe = malloc(cb);
+        if (!probe) return E_OUTOFMEMORY;
+        free(probe);
+    }
+    adv.assign(tmp.begin(), tmp.end());
     return S_OK;
 }
 
@@ -449,18 +527,18 @@ struct ColorRuns final : tt::Com<ColorRuns, IDWriteColorGlyphRunEnumerator1> {
             if (tt_probe_com_iface(f, 3, true)) { tt::AppCall app; f->Release(); }
         }
     }
-    std::vector<UINT16> glyphs;
-    std::vector<FLOAT> adv, pen;              /* pen: each glyph's origin relative to the run's */
-    std::vector<DWRITE_GLYPH_OFFSET_> off;    /* empty: none */
-    std::vector<DWRITE_COLOR_F_> palette;
-    std::unordered_map<UINT16, std::vector<Layer>> layers;
-    std::vector<const std::vector<Layer> *> of;   /* per glyph */
+    TryVec<UINT16> glyphs;
+    TryVec<FLOAT> adv, pen;              /* pen: each glyph's origin relative to the run's */
+    TryVec<DWRITE_GLYPH_OFFSET_> off;    /* empty: none */
+    TryVec<DWRITE_COLOR_F_> palette;
+    std::unordered_map<UINT16, TryVec<Layer>> layers;
+    TryVec<const TryVec<Layer> *> of;   /* per glyph */
     size_t depth = 0, layer = 0; UINT32 next = 0;
     bool valid = false;
     FLOAT x = 0, y = 0;
     DWRITE_GLYPH_IMAGE_FORMATS_ image_format = DWRITE_GLYPH_IMAGE_FORMATS_COLR_;
     int measuring_mode = 0;
-    std::vector<UINT16> cur_glyphs;
+    TryVec<UINT16> cur_glyphs;
     DWRITE_COLOR_GLYPH_RUN1_ cur = {};
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -478,7 +556,9 @@ struct ColorRuns final : tt::Com<ColorRuns, IDWriteColorGlyphRunEnumerator1> {
             UINT32 first = next;
             UINT16 color = (*of[first])[layer].color;
             cur_glyphs.clear();
-            for (; next < n && of[next]->size() > layer && (*of[next])[layer].color == color; next++) cur_glyphs.push_back((*of[next])[layer].glyph);
+            for (; next < n && of[next]->size() > layer && (*of[next])[layer].color == color; next++) {
+                if (!cur_glyphs.try_push_back((*of[next])[layer].glyph)) return E_OUTOFMEMORY;
+            }
             cur.base.glyphRun.glyphCount = next - first;
             cur.base.glyphRun.glyphIndices = cur_glyphs.data();
             cur.base.glyphRun.glyphAdvances = adv.data() + first;
@@ -513,9 +593,9 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
     DWRITE_PAINT_FEATURE_LEVEL_ level = DWRITE_PAINT_FEATURE_LEVEL_COLR_V0_;
     DWRITE_COLOR_F_ text_color = { 0, 0, 0, 1 };
     UINT32 palette_index = 0;
-    std::vector<DWRITE_COLOR_F_> palette;
+    TryVec<DWRITE_COLOR_F_> palette;
     bool custom_palette = false;
-    std::vector<Layer> cur_layers;
+    TryVec<Layer> cur_layers;
     bool has_glyph = false;
     int depth = 0;       /* 0 = at root LAYERS, 1 = at child SOLID_GLYPH */
     size_t child_idx = 0;
@@ -527,8 +607,7 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
         dwrite_palette_size(data.get(), &np, &ne);
         palette.clear();
         if (np && ne && palette_index < np) {
-            palette.resize(ne);
-            if (FAILED(dwrite_palette_entries(data.get(), palette_index, 0, ne, palette.data())))
+            if (!palette.try_resize(ne) || FAILED(dwrite_palette_entries(data.get(), palette_index, 0, ne, palette.data())))
                 palette.clear();
         }
     }
@@ -569,8 +648,7 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
             FT_LayerIterator it = {};
             FT_UInt lg = 0, ci = 0;
             while (FT_Get_Color_Glyph_Layer(data->face, glyph_index, &lg, &ci, &it)) {
-                cur_layers.push_back({ (UINT16)lg, (UINT16)ci });
-                if (cur_layers.size() > 65536) break;
+                if (!cur_layers.try_push_back({ (UINT16)lg, (UINT16)ci })) return E_OUTOFMEMORY;
             }
         }
         if (cur_layers.empty()) {
@@ -604,12 +682,11 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
     }
     HRESULT WINAPI SetCustomColorPalette(const DWRITE_COLOR_F_ *entries, UINT32 count) override
     {
-        if (count > 65536) return E_OUTOFMEMORY;
         size_t cb = 0;
         if (count && (!entries || !tt::checked_mul((size_t)count, sizeof(DWRITE_COLOR_F_), &cb) || !tt_mem_readable(entries, cb)))
             return E_INVALIDARG;
+        if (!palette.try_assign(entries, count)) return E_OUTOFMEMORY;
         custom_palette = true;
-        palette.assign(entries, entries + count);
         return S_OK;
     }
     HRESULT WINAPI MoveToFirstChild(DWRITE_PAINT_ELEMENT_ *el, UINT32 struct_size) override
@@ -662,11 +739,19 @@ HRESULT dwrite_translate_color_run1(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *a
     if (!app_run || !tt_peek_copy(&own, app_run, sizeof own)) return E_INVALIDARG;
     const DWRITE_GLYPH_RUN_ *run = &own;
     if (!run->fontFace || (run->glyphCount && !run->glyphIndices) || measuring < 0 || measuring > 2) return E_INVALIDARG;
-    if (run->glyphCount > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
-    size_t cb = 0;
-    if (run->glyphCount && (!tt::checked_mul((size_t)run->glyphCount, sizeof(UINT16), &cb) || !tt_mem_readable(run->glyphIndices, cb))) return E_INVALIDARG;
-    if (run->glyphCount && run->glyphAdvances && (!tt::checked_mul((size_t)run->glyphCount, sizeof(FLOAT), &cb) || !tt_mem_readable(run->glyphAdvances, cb))) return E_INVALIDARG;
-    if (run->glyphCount && run->glyphOffsets && (!tt::checked_mul((size_t)run->glyphCount, sizeof(DWRITE_GLYPH_OFFSET_), &cb) || !tt_mem_readable(run->glyphOffsets, cb))) return E_INVALIDARG;
+    if (run->glyphCount) {
+        size_t cb = 0;
+        if (!tt::checked_mul((size_t)run->glyphCount, sizeof(UINT16), &cb)) return E_OUTOFMEMORY;
+        if (!tt_mem_readable(run->glyphIndices, cb)) return E_INVALIDARG;
+        if (run->glyphAdvances) {
+            if (!tt::checked_mul((size_t)run->glyphCount, sizeof(FLOAT), &cb)) return E_OUTOFMEMORY;
+            if (!tt_mem_readable(run->glyphAdvances, cb)) return E_INVALIDARG;
+        }
+        if (run->glyphOffsets) {
+            if (!tt::checked_mul((size_t)run->glyphCount, sizeof(DWRITE_GLYPH_OFFSET_), &cb)) return E_OUTOFMEMORY;
+            if (!tt_mem_readable(run->glyphOffsets, cb)) return E_INVALIDARG;
+        }
+    }
     if (!(desired_formats & (DWRITE_GLYPH_IMAGE_FORMATS_COLR_ | DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE_)))
         return DWRITE_E_NOCOLOR;
     std::shared_ptr<FaceData> d = dwrite_face_data(run->fontFace, nullptr);
@@ -680,51 +765,58 @@ HRESULT dwrite_translate_color_run1(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *a
     tt::ComPtr<tt_dwrite_tables::ColorRuns> r(raw);
     tt::UnwindUndo raw_undo(raw, [](void *p) { static_cast<tt_dwrite_tables::ColorRuns *>(p)->Release(); });
     r->cur.base.glyphRun = *run;
-    r->glyphs.resize(run->glyphCount);
-    if (run->glyphCount && !tt_peek_copy(r->glyphs.data(), run->glyphIndices, (size_t)run->glyphCount * sizeof(UINT16))) return E_INVALIDARG;
-    if (run->glyphOffsets && run->glyphCount) {
-        r->off.resize(run->glyphCount);
-        if (!tt_peek_copy(r->off.data(), run->glyphOffsets, (size_t)run->glyphCount * sizeof(DWRITE_GLYPH_OFFSET_))) return E_INVALIDARG;
-    }
-    if (run->glyphAdvances && run->glyphCount) {
-        r->adv.resize(run->glyphCount);
-        if (!tt_peek_copy(r->adv.data(), run->glyphAdvances, (size_t)run->glyphCount * sizeof(FLOAT))) return E_INVALIDARG;
+    if (run->glyphCount) {
+        if (!r->of.try_reserve(run->glyphCount) || !r->pen.try_reserve(run->glyphCount) ||
+            !r->glyphs.try_resize(run->glyphCount))
+            return E_OUTOFMEMORY;
+        if (!tt_peek_copy(r->glyphs.data(), run->glyphIndices, (size_t)run->glyphCount * sizeof(UINT16)))
+            return E_INVALIDARG;
+        if (run->glyphOffsets) {
+            if (!r->off.try_resize(run->glyphCount)) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(r->off.data(), run->glyphOffsets, (size_t)run->glyphCount * sizeof(DWRITE_GLYPH_OFFSET_)))
+                return E_INVALIDARG;
+        }
+        if (run->glyphAdvances) {
+            if (!r->adv.try_resize(run->glyphCount)) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(r->adv.data(), run->glyphAdvances, (size_t)run->glyphCount * sizeof(FLOAT)))
+                return E_INVALIDARG;
+        }
     }
     r->measuring_mode = measuring;
     r->image_format = (desired_formats & DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE_) && feature_level != DWRITE_PAINT_FEATURE_LEVEL_NONE_
         ? DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE_ : DWRITE_GLYPH_IMAGE_FORMATS_COLR_;
     bool color = false;
-    size_t total = 0;
     {
         tt::ScopedLock l(d->lock);
         for (UINT16 g : r->glyphs) {
             auto ins = r->layers.try_emplace(g);
-            std::vector<tt_dwrite_tables::Layer> &v = ins.first->second;
+            TryVec<tt_dwrite_tables::Layer> &v = ins.first->second;
             if (ins.second) {
                 FT_LayerIterator it = {};
                 FT_UInt lg = 0, ci = 0;
                 while (FT_Get_Color_Glyph_Layer(d->face, g, &lg, &ci, &it)) {
-                    v.push_back({ (UINT16)lg, (UINT16)ci });
-                    if (++total > 1u << 20) return E_OUTOFMEMORY;   /* a hostile font: layer lists that overlap */
+                    if (!v.try_push_back({ (UINT16)lg, (UINT16)ci })) return E_OUTOFMEMORY;
                 }
-                if (v.empty()) v.push_back({ g, 0xFFFF });
-                else color = true;
+                if (v.empty()) {
+                    if (!v.try_push_back({ g, 0xFFFF })) return E_OUTOFMEMORY;
+                } else color = true;
                 r->depth = std::max(r->depth, v.size());
             }
-            r->of.push_back(&v);   /* map nodes do not move */
+            if (!r->of.try_push_back(&v)) return E_OUTOFMEMORY;   /* map nodes do not move */
         }
     }
     if (!color) return DWRITE_E_NOCOLOR;   /* the caller draws the run as it is */
     HRESULT hr;
-    r->palette.resize(entries);
+    if (!r->palette.try_resize(entries)) return E_OUTOFMEMORY;
     if ((hr = dwrite_palette_entries(d.get(), palette, 0, entries, r->palette.data()))) return hr;
     d.reset();   /* drop FaceData before guest AppCalls so SEH unwind cannot leak it */
     if (!run->glyphAdvances) {
         own.glyphIndices = r->glyphs.data();
-        if ((hr = dwrite_run_advances(run, measuring, 1.0f, t, r->adv))) return hr;
+        if ((hr = dwrite_run_advances_into(run, measuring, 1.0f, t, r->adv))) return hr;
     }
     FLOAT pen = 0;
-    for (FLOAT a : r->adv) { r->pen.push_back(pen); pen += run->bidiLevel & 1 ? -a : a; }
+    if (!r->pen.try_reserve(r->adv.size())) return E_OUTOFMEMORY;
+    for (FLOAT a : r->adv) { if (!r->pen.try_push_back(pen)) return E_OUTOFMEMORY; pen += run->bidiLevel & 1 ? -a : a; }
     r->x = x; r->y = y;
     if (!tt_probe_com_iface(run->fontFace, 3, true)) return E_INVALIDARG;
     { tt::AppCall app; run->fontFace->AddRef(); }
@@ -787,7 +879,7 @@ DWRITE_GLYPH_IMAGE_FORMATS_ dwrite_face_image_formats(FaceData *d)
             uint32_t nsizes = ((uint32_t)hdr[4] << 24) | ((uint32_t)hdr[5] << 16) | ((uint32_t)hdr[6] << 8) | hdr[7];
             uint32_t max_sizes = (uint32_t)std::min<uint64_t>(nsizes, (len - 8u) / 48u);
             uint64_t need = 8u + (uint64_t)max_sizes * 48u;
-            if (max_sizes && need <= 16u * 1024u * 1024u) {
+            if (max_sizes && need <= SIZE_MAX) {
                 uint8_t *cblc = (uint8_t *)malloc((size_t)need);
                 if (cblc) {
                     FT_ULong rlen = (FT_ULong)need;
@@ -948,10 +1040,9 @@ std::vector<std::pair<std::u16string, std::u16string>> sfnt_names_locked(FT_Face
     std::vector<std::pair<std::u16string, std::u16string>> ms, mac;
     std::u16string unknown_ms;
     FT_UInt count = FT_Get_Sfnt_Name_Count(f);
-    if (count > 4096) count = 4096;
     for (FT_UInt i = 0; i < count; i++) {
         FT_SfntName sn;
-        if (FT_Get_Sfnt_Name(f, i, &sn) || sn.name_id != name_id || !sn.string || !sn.string_len || sn.string_len > 65536) continue;
+        if (FT_Get_Sfnt_Name(f, i, &sn) || sn.name_id != name_id || !sn.string || !sn.string_len) continue;
         if (sn.platform_id == TT_PLATFORM_MICROSOFT &&
             (sn.encoding_id == TT_MS_ID_UNICODE_CS || sn.encoding_id == TT_MS_ID_SYMBOL_CS) && (sn.string_len & 1) == 0) {
             std::u16string val;

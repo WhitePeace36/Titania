@@ -17,10 +17,12 @@
  * locks; every length read from ASF data or a program buffer is bounds-checked (tt::ByteReader).
  */
 #include "mf_ext.h"
+#include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/io_threads.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
@@ -520,7 +522,7 @@ HRESULT copy_stream_config(IMFASFStreamConfig_ *src, StreamConfig **out)
             DWORD alloc_cb = cb;
             BYTE *gbuf = (BYTE *)tt_heap_alloc(alloc_cb, false);
             if (!gbuf) { hr = E_OUTOFMEMORY; break; }
-            tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, true);
+            tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, false);
             { tt::AppCall app; hr = src->GetPayloadExtension(i, &e.id, &e.data_size, gbuf, &cb); }
             if (hr >= 0) {
                 DWORD copy_cb = cb <= alloc_cb ? cb : alloc_cb;
@@ -1882,23 +1884,30 @@ HRESULT extract_sample(IMFSample_ *s, WORD stream, LONGLONG adjust, const std::v
     if (dhr < 0) out->duration = 0;
     UINT clean = 0;
     HRESULT chr = E_FAIL;
-    if (!audio) { tt::AppCall app; chr = s->GetUINT32(MFSampleExtension_CleanPoint, &clean); }
+    if (!audio) {
+        GUID gk = MFSampleExtension_CleanPoint;
+        asm volatile("" : "+m"(gk));
+        tt::AppCall app;
+        chr = s->GetUINT32(gk, &clean);
+    }
     out->key = audio || (chr >= 0 && clean);
-    HRESULT hr = sample_bytes(s, &out->data, 64u << 20);
+    HRESULT hr = sample_bytes(s, &out->data, SIZE_MAX);
     if (hr < 0) return hr;
     Out o;
     for (const PayloadExt &e : exts) {
         UINT size = 0;
         std::vector<uint8_t> blob;
+        GUID gid = e.id;
+        asm volatile("" : "+m"(gid));
         HRESULT bshr;
-        { tt::AppCall app; bshr = s->GetBlobSize(e.id, &size); }
+        { tt::AppCall app; bshr = s->GetBlobSize(gid, &size); }
         if (bshr >= 0 && size && size <= 0xFFFF) {
             UINT alloc_sz = size;
             BYTE *gbuf = (BYTE *)tt_heap_alloc(alloc_sz, false);
             if (!gbuf) return E_OUTOFMEMORY;
-            tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, true);
+            tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, false);
             HRESULT bhr;
-            { tt::AppCall app; bhr = s->GetBlob(e.id, gbuf, alloc_sz, &size); }
+            { tt::AppCall app; bhr = s->GetBlob(gid, gbuf, alloc_sz, &size); }
             if (bhr >= 0) {
                 UINT copy_sz = size <= alloc_sz ? size : alloc_sz;
                 blob.assign(gbuf, gbuf + copy_sz);
@@ -2063,9 +2072,6 @@ HRESULT make_sample(const uint8_t *bytes, size_t n, LONGLONG time, bool key, IMF
 class Splitter final : public tt::Com<Splitter, IMFASFSplitter_> {
     struct Assembly { bool active = false; uint32_t object = 0, size = 0, pres = 0; bool key = false; tt::TryBuf data; };
     struct Ready { WORD stream = 0; LONGLONG time = 0; bool key = false; tt::TryBuf data; };
-    static constexpr uint32_t MAX_OBJECT = 64u << 20;
-    static constexpr size_t MAX_PENDING = 64u << 20;
-    static constexpr size_t MAX_READY_COUNT = 4096;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     bool init_ = false;
     DWORD flags_ = 0, psize_ = 0;
@@ -2083,18 +2089,15 @@ class Splitter final : public tt::Com<Splitter, IMFASFSplitter_> {
         if (!is_selected(p.stream)) return;
         Assembly &a = asm_[p.stream];
         if (p.offset == 0) {   /* a new media object (an unfinished one is lost) */
-            if (p.object_size > MAX_OBJECT) { a.active = false; a.data = tt::TryBuf(); return; }
             a.active = true; a.object = p.object; a.size = p.object_size; a.pres = p.pres_ms; a.key = p.key;
             a.data = tt::TryBuf();
         } else if (!a.active || a.object != p.object || a.data.size() != p.offset) { a.active = false; a.data = tt::TryBuf(); return; }
         if (p.len > a.size - a.data.size()) { a.active = false; a.data = tt::TryBuf(); return; }
         if (p.len && !a.data.append(p.data, p.len)) { a.active = false; a.data = tt::TryBuf(); return; }
         if (a.data.size() == a.size) {
-            if (ready_.size() < MAX_READY_COUNT && a.data.size() <= MAX_PENDING - ready_bytes_) {
-                QWORD ms = a.pres > preroll_ ? a.pres - preroll_ : 0;
-                ready_bytes_ += a.data.size();
-                ready_.push_back({ p.stream, ms_to_100ns_s(ms), a.key, std::move(a.data) });
-            }
+            QWORD ms = a.pres > preroll_ ? a.pres - preroll_ : 0;
+            ready_bytes_ += a.data.size();
+            ready_.push_back({ p.stream, ms_to_100ns_s(ms), a.key, std::move(a.data) });
             a.active = false;
             a.data = tt::TryBuf();
         }
@@ -2182,27 +2185,31 @@ public:
             tt::ScopedLock l(lock_);
             if (!init_) return MF_E_NOT_INITIALIZED;
         }
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        auto *copy = new (std::nothrow) tt::TryBuf();
+        if (!copy) return E_OUTOFMEMORY;
+        refs.hold(copy, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         BYTE *data = nullptr;
         DWORD max = 0, cur = 0;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = buf->Lock(&data, &max, &cur); }
         if (hr < 0) return hr;
-        tt::TryBuf copy;
+        refs.hold(buf, [](void *p) { tt::AppCall a; static_cast<IMFMediaBuffer_ *>(p)->Unlock(); });
         if (offset > cur || (length && length > cur - offset)) hr = E_INVALIDARG;
         else {
             DWORD n = length ? length : cur - offset;
             uintptr_t start = 0;
-            if (n > MAX_PENDING) hr = E_OUTOFMEMORY;
-            else if (n && (!data || !tt::checked_add<uintptr_t>((uintptr_t)data, offset, &start) ||
-                           !tt_mem_readable((const void *)start, n))) hr = E_INVALIDARG;
-            else if (n && !copy.append((const void *)start, n)) hr = E_OUTOFMEMORY;
+            if (n && (!data || !tt::checked_add<uintptr_t>((uintptr_t)data, offset, &start) ||
+                      !tt_mem_readable((const void *)start, n))) hr = E_INVALIDARG;
+            else if (n && !copy->append((const void *)start, n)) hr = E_OUTOFMEMORY;
         }
-        { tt::AppCall app; buf->Unlock(); }
+        refs.undo(buf);
         if (hr < 0) return hr;
         tt::ScopedLock l(lock_);
         if (!init_) return MF_E_NOT_INITIALIZED;
-        if (copy.size() > MAX_PENDING - pending_.size()) return E_OUTOFMEMORY;
-        if (!pending_.append(copy.data(), copy.size())) return E_OUTOFMEMORY;
+        if (!pending_.append(copy->data(), copy->size())) return E_OUTOFMEMORY;
         size_t at = 0;
         std::vector<Payload> payloads;
         while (psize_ && pending_.size() - at >= psize_) {
@@ -2488,13 +2495,16 @@ public:
         { tt::AppCall app; hr = bs->GetLength(&len); }
         if (hr >= 0) { tt::AppCall app; hr = bs->GetCurrentPosition(&pos); }
         if (hr < 0) { self_undo.end(); Release(); return hr; }
-        if (pos > len || len - pos > (64u << 20)) { self_undo.end(); Release(); return MF_E_ASF_INVALIDDATA_; }
+        if (pos > len) { self_undo.end(); Release(); return MF_E_ASF_INVALIDDATA_; }
+        if (len - pos > SIZE_MAX) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
         size_t total = (size_t)(len - pos);
-        tt::TryBuf data;
+        auto *data_p = new (std::nothrow) tt::TryBuf();
+        if (!data_p) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
+        tt::UnwindUndo data_undo(data_p, [](void *p) { if (p && !tt_unwind_ending) delete static_cast<tt::TryBuf *>(p); });
         constexpr size_t kChunk = 4096;
         uint8_t *chunk = (uint8_t *)tt_heap_alloc(kChunk, false);
-        if (!chunk) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
-        tt::UnwindUndo chunk_undo(chunk, tt_heap_free, true);
+        if (!chunk) { data_undo.end(); delete data_p; self_undo.end(); Release(); return E_OUTOFMEMORY; }
+        tt::UnwindUndo chunk_undo(chunk, tt_heap_free, false);
         size_t got = 0;
         while (hr >= 0 && got < total) {   /* the index objects, read unlocked */
             ULONG n_read = 0;
@@ -2502,11 +2512,14 @@ public:
             ULONG want = (ULONG)(rem < kChunk ? rem : kChunk);
             { tt::AppCall app; hr = bs->Read(chunk, want, &n_read); }
             if (hr >= 0 && (!n_read || n_read > want)) break;
-            if (hr >= 0 && !data.append(chunk, n_read)) { hr = E_OUTOFMEMORY; break; }
+            if (hr >= 0 && !data_p->append(chunk, n_read)) { hr = E_OUTOFMEMORY; break; }
             got += n_read;
         }
         chunk_undo.end();
         tt_heap_free(chunk);
+        tt::TryBuf data(std::move(*data_p));
+        data_undo.end();
+        delete data_p;
         if (hr < 0) { self_undo.end(); Release(); return hr; }
         std::vector<Index> found;
         tt::ByteReader r((const uint8_t *)data.data(), data.size());
@@ -2701,31 +2714,35 @@ public:
     {
         if (!buf) return E_POINTER;
         if (!tt_probe_com_iface(buf, 8, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         DWORD want = 0;
         HRESULT hr;
         { tt::AppCall app; hr = buf->GetMaxLength(&want); }
         if (hr < 0) return hr;
-        std::vector<uint8_t> part;
+        auto *part = new (std::nothrow) tt::TryBuf();
+        if (!part) return E_OUTOFMEMORY;
+        refs.hold(part, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         {
             tt::ScopedLock l(lock_);
             if (!init_) return MF_E_NOT_INITIALIZED;
             if (offset > completed_.size()) return E_INVALIDARG;
             size_t rem = completed_.size() - (size_t)offset;
             size_t take = rem < want ? rem : (size_t)want;
-            if (take) part.assign(completed_.begin() + (long)offset, completed_.begin() + (long)(offset + take));
+            if (take && !part->append(completed_.data() + (size_t)offset, take)) return E_OUTOFMEMORY;
         }
         BYTE *data = nullptr;
         DWORD max = 0, cur = 0;
         { tt::AppCall app; hr = buf->Lock(&data, &max, &cur); }
         if (hr < 0) return hr;
-        DWORD n = part.size() < max ? (DWORD)part.size() : max;
-        if (n && (!data || !tt_mem_writable(data, n))) { { tt::AppCall app; buf->Unlock(); } return E_INVALIDARG; }
-        if (n) memcpy(data, part.data(), n);
-        {
-            tt::AppCall app;
-            buf->Unlock();
-            return buf->SetCurrentLength(n);
-        }
+        refs.hold(buf, [](void *p) { tt::AppCall a; static_cast<IMFMediaBuffer_ *>(p)->Unlock(); });
+        DWORD n = part->size() < max ? (DWORD)part->size() : max;
+        if (n && (!data || !tt_mem_writable(data, n))) return E_INVALIDARG;
+        if (n) memcpy(data, part->data(), n);
+        refs.undo(buf);
+        { tt::AppCall app; hr = buf->SetCurrentLength(n); }
+        return hr;
     }
 };
 
@@ -3055,7 +3072,7 @@ HRESULT write_all(IMFByteStream_ *bs, const uint8_t *p, size_t n)
     size_t cap = n < 65536u ? n : 65536u;
     uint8_t *gbuf = (uint8_t *)tt_heap_alloc(cap, false);
     if (!gbuf) return E_OUTOFMEMORY;
-    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, true);
+    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, false);
     HRESULT hr = S_OK;
     while (n) {
         ULONG chunk = n > cap ? (ULONG)cap : (ULONG)n, wr = 0;
@@ -3094,10 +3111,12 @@ public:
         AddRef();
         tt::UnwindUndo self_undo(static_cast<tt::IUnknown *>(this), unwind_release_own);
         GUID major = {}, sub = {};
+        GUID g_major = MF_MT_MAJOR_TYPE, g_sub = MF_MT_SUBTYPE;
+        asm volatile("" : "+m"(g_major), "+m"(g_sub));
         {
             tt::AppCall app;
-            type->GetGUID(MF_MT_MAJOR_TYPE, &major);
-            type->GetGUID(MF_MT_SUBTYPE, &sub);
+            type->GetGUID(g_major, &major);
+            type->GetGUID(g_sub, &sub);
         }
         HRESULT hr;
         {
@@ -3601,7 +3620,7 @@ public:
         {
             tt::ScopedLock l(lock_);
             while ((writing_ || (!out_.empty() && write_hr_ >= 0)) && !shut_ && !tt_process_only_exiter())
-                pthread_cond_wait(&idle_, &lock_);
+                tt_cond_wait_look(&idle_, &lock_);
             is_shut = shut_;
             hlen = header_len_;
             wr = written_;
@@ -3770,7 +3789,13 @@ public:
     {
         IMFByteStream_ *bs = nullptr;
         HRESULT hr;
-        if (bs_activate_) { tt::AppCall app; hr = bs_activate_->ActivateObject(IID_IMFByteStream, (void **)&bs); if (hr < 0) bs = nullptr; }
+        if (bs_activate_) {
+            GUID giid = IID_IMFByteStream;
+            asm volatile("" : "+m"(giid));
+            tt::AppCall app;
+            hr = bs_activate_->ActivateObject(giid, (void **)&bs);
+            if (hr < 0) bs = nullptr;
+        }
         else hr = tt_mf_create_file(3 /* MF_ACCESSMODE_READWRITE */, 4 /* MF_OPENMODE_DELETE_IF_EXIST */, path_.data(), &bs);
         if (hr >= 0 && !bs) hr = E_UNEXPECTED_;
         AsfSink *sink = nullptr;

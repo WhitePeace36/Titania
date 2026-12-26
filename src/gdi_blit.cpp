@@ -286,22 +286,59 @@ static bool rop_uses_pat(DWORD rop) { uint8_t r = (uint8_t)(rop >> 16); return (
  * a stretch samples the source (nearest, or pixman's bilinear filter for HALFTONE). Every fetch
  * covers only the destination area that is visible, never the whole rectangle the caller passed. */
 template <class T>
-static inline void tls_trim(std::vector<T> &v, size_t max_bytes = 4u << 20)
-{
-    if (v.capacity() * sizeof(T) > max_bytes) std::vector<T>().swap(v);
-}
-static thread_local std::vector<int> fetch_cols;
-static thread_local std::vector<uint32_t> fetch_row, filt_part;
+class TryPix {
+    T *p_ = nullptr;
+    size_t n_ = 0, cap_ = 0;
+public:
+    TryPix() = default;
+    TryPix(const TryPix &) = delete;
+    TryPix &operator=(const TryPix &) = delete;
+    ~TryPix() { free(p_); }
+    T *data() { return p_; }
+    const T *data() const { return p_; }
+    size_t size() const { return n_; }
+    size_t capacity() const { return cap_; }
+    T &operator[](size_t i) { return p_[i]; }
+    const T &operator[](size_t i) const { return p_[i]; }
+    bool try_resize(size_t n)
+    {
+        if (n > cap_) {
+            size_t bytes = 0;
+            if (!tt::checked_mul(n, sizeof(T), &bytes)) return false;
+            T *q = (T *)realloc(p_, bytes);
+            if (!q) return false;
+            p_ = q;
+            cap_ = n;
+        }
+        n_ = n;
+        return true;
+    }
+    bool try_assign_zero(size_t n)
+    {
+        if (!try_resize(n)) return false;
+        if (n) memset(p_, 0, n * sizeof(T));
+        return true;
+    }
+    void trim(size_t max_bytes = 4u << 20)
+    {
+        if (cap_ * sizeof(T) > max_bytes) { free(p_); p_ = nullptr; n_ = cap_ = 0; }
+    }
+};
+template <class T>
+static inline void tls_trim(TryPix<T> &v, size_t max_bytes = 4u << 20) { v.trim(max_bytes); }
+static thread_local TryPix<int> fetch_cols;
+static thread_local TryPix<uint32_t> fetch_row, filt_part;
 /* all of the source or nothing: the fetches below return false when a row of the program's own memory cannot be read */
 /* nearest sampling of the destination pixels [ax0, ax1) x [ay0, ay1) (relative to a dw x dh rectangle) */
 static bool fetch_scaled(const src_info &s, double sx, double sy, double sw, double sh, long long dw, long long dh,
-                         long long ax0, long long ay0, long long ax1, long long ay1, std::vector<uint32_t> &out, bool keep_alpha)
+                         long long ax0, long long ay0, long long ax1, long long ay1, TryPix<uint32_t> &out, bool keep_alpha)
 {
     int aw = (int)(ax1 - ax0), ah = (int)(ay1 - ay0);
-    out.assign((size_t)aw * ah, 0);
+    size_t npix = 0;
+    if (aw < 0 || ah < 0 || !tt::checked_mul((size_t)aw, (size_t)ah, &npix) || !out.try_assign_zero(npix)) return false;
     const gdi_bitmap *b = s.b;
     /* the source column of every destination column, once */
-    if (fetch_cols.size() < (size_t)aw) fetch_cols.resize((size_t)aw);
+    if (fetch_cols.size() < (size_t)aw && !fetch_cols.try_resize((size_t)aw)) return false;
     int *cols = fetch_cols.data();
     int cx0 = b->w, cx1 = -1;
     for (int x = 0; x < aw; x++) {
@@ -311,7 +348,7 @@ static bool fetch_scaled(const src_info &s, double sx, double sy, double sw, dou
     }
     if (cx1 < cx0) { tls_trim(fetch_cols); return true; }
     size_t rlen = (size_t)(cx1 - cx0 + 1);
-    if (fetch_row.size() < rlen) fetch_row.resize(rlen);
+    if (fetch_row.size() < rlen && !fetch_row.try_resize(rlen)) { tls_trim(fetch_cols); return false; }
     uint32_t *row = fetch_row.data();
     int last_y = -1;
     bool ok = true;
@@ -334,10 +371,11 @@ static bool fetch_scaled(const src_info &s, double sx, double sy, double sw, dou
 }
 /* BLACKONWHITE (mode 1: AND) / WHITEONBLACK (mode 2: OR) downscale merge for [ax0, ax1) x [ay0, ay1). */
 static bool fetch_merge(const src_info &s, double sx, double sy, double sw, double sh, int dw, int dh,
-                        int ax0, int ay0, int ax1, int ay1, int mode, bool exc_x, bool exc_y, std::vector<uint32_t> &out)
+                        int ax0, int ay0, int ax1, int ay1, int mode, bool exc_x, bool exc_y, TryPix<uint32_t> &out)
 {
     int aw = ax1 - ax0, ah = ay1 - ay0;
-    out.assign((size_t)aw * (size_t)ah, 0);
+    size_t npix = 0;
+    if (aw < 0 || ah < 0 || !tt::checked_mul((size_t)aw, (size_t)ah, &npix) || !out.try_assign_zero(npix)) return false;
     const gdi_bitmap *b = s.b;
     bool is_or = (mode == 2);
     int cx0 = b->w, cx1 = -1;
@@ -355,7 +393,7 @@ static bool fetch_merge(const src_info &s, double sx, double sy, double sw, doub
     }
     if (cx1 < cx0) return true;
     size_t rlen = (size_t)(cx1 - cx0 + 1);
-    if (fetch_row.size() < rlen) fetch_row.resize(rlen);
+    if (fetch_row.size() < rlen && !fetch_row.try_resize(rlen)) return false;
     uint32_t *row = fetch_row.data();
     for (int y = 0; y < ah; y++) {
         double ry0 = floor(sy + (double)(ay0 + y) * sh / dh);
@@ -392,7 +430,7 @@ static bool fetch_merge(const src_info &s, double sx, double sy, double sw, doub
  * a zoomed image shown more than 32767 pixels in came out black.) False when the scale itself does
  * not fit (the caller samples the nearest pixels instead). */
 static bool fetch_filtered(const src_info &s, double sx, double sy, double sw, double sh, int dw, int dh,
-                           int ax0, int ay0, int ax1, int ay1, std::vector<uint32_t> &out, bool *read)
+                           int ax0, int ay0, int ax1, int ay1, TryPix<uint32_t> &out, bool *read)
 {
     const gdi_bitmap *b = s.b;
     double kx = sw / dw, ky = sh / dh;
@@ -400,10 +438,11 @@ static bool fetch_filtered(const src_info &s, double sx, double sy, double sw, d
     double u_min = sx + ax0 * kx, u_max = sx + ax1 * kx, v_min = sy + ay0 * ky, v_max = sy + ay1 * ky;
     if (!(u_min > -24000.0 && u_max - (b->w - 1) < 24000.0 && v_min > -24000.0 && v_max - (b->h - 1) < 24000.0)) return false;
     int aw = ax1 - ax0, ah = ay1 - ay0;
-    out.resize((size_t)aw * ah);
+    size_t npix = 0;
+    if (aw < 0 || ah < 0 || !tt::checked_mul((size_t)aw, (size_t)ah, &npix) || !out.try_resize(npix)) { *read = false; return true; }
     /* tiles of at most 4096 destination pixels that read at most ~8192 source pixels per side */
     int tw = (int)std::max(1.0, std::min(4096.0, 8192.0 / kx)), th = (int)std::max(1.0, std::min(4096.0, 8192.0 / ky));
-    std::vector<uint32_t> &part = filt_part;
+    TryPix<uint32_t> &part = filt_part;
     for (int y = 0; y < ah; y += th) {
         int hh = std::min(th, ah - y);
         /* the source rows the filter reads (one extra on each side); outside the source: its edge,
@@ -416,7 +455,12 @@ static bool fetch_filtered(const src_info &s, double sx, double sy, double sw, d
             int c0 = (int)std::max(0.0, std::min((double)b->w - 1, floor(u0) - 1)), c1 = (int)std::max((double)c0 + 1, std::min((double)b->w, ceil(u1) + 1));
             const uint32_t *bits; long stride;
             if (b->argb() && b->pitch > 0) { bits = (const uint32_t *)(b->top + (long)r0 * b->pitch) + c0; stride = b->pitch; }
-            else { part.resize((size_t)(c1 - c0) * (r1 - r0)); *read &= bitmap_to32(b, c0, r0, c1 - c0, r1 - r0, part.data(), c1 - c0); bits = part.data(); stride = (long)(c1 - c0) * 4; }
+            else {
+                size_t pcnt = 0;
+                if (!tt::checked_mul((size_t)(c1 - c0), (size_t)(r1 - r0), &pcnt) || !part.try_resize(pcnt)) { *read = false; tls_trim(filt_part); return true; }
+                *read &= bitmap_to32(b, c0, r0, c1 - c0, r1 - r0, part.data(), c1 - c0);
+                bits = part.data(); stride = (long)(c1 - c0) * 4;
+            }
             pixman_image_t *src = pixman_image_create_bits(PIXMAN_x8r8g8b8, c1 - c0, r1 - r0, (uint32_t *)bits, (int)stride);
             pixman_image_t *dst = pixman_image_create_bits(PIXMAN_x8r8g8b8, ww, hh, out.data() + (size_t)y * aw + x, aw * 4);
             pixman_transform_t t;
@@ -451,8 +495,8 @@ static RECT blit_rect(int x, int y, int w, int h)
     auto sat = [](long long v) { return (LONG)std::max<long long>(INT_MIN, std::min<long long>(INT_MAX, v)); };
     return { x, y, sat((long long)x + w), sat((long long)y + h) };
 }
-static thread_local std::vector<uint32_t> blit_row, blit_srow, blit_surf;
-static thread_local std::vector<int> blit_cols;
+static thread_local TryPix<uint32_t> blit_row, blit_srow, blit_surf;
+static thread_local TryPix<int> blit_cols;
 /* finish an unlocked mem-DC view writeback & dirty/bounds tracking after gdi_lock is re-acquired */
 static void blit_finish_unlocked(HDC dst_h, gdi_bitmap *db, bool dst_argb, const gdi_view &v,
                                  const RECT &vrect, const RECT &area, bool overwrite)
@@ -552,17 +596,21 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
                         size_t bpp_bytes = (size_t)(db_bpp / 8);
                         size_t len = (size_t)(x1 - x0) * bpp_bytes;
                         if (!db_kmt) memset(drow + (size_t)x0 * bpp_bytes, byte_val, len);
-                        else { blit_row.assign((len + 3) / 4, byte_val * 0x01010101u); tt_poke_copy(drow + (size_t)x0 * bpp_bytes, blit_row.data(), len); }
+                        else if (blit_row.try_resize((len + 3) / 4)) {
+                            memset(blit_row.data(), byte_val, len);
+                            tt_poke_copy(drow + (size_t)x0 * bpp_bytes, blit_row.data(), len);
+                        }
                     } else if (db_bpp == 4) {
                         if (!db_kmt) {
                             for (int xx = x0; xx < x1; xx++) { uint8_t m = xx & 1 ? 0x0F : 0xF0; drow[xx / 2] = (uint8_t)((drow[xx / 2] & ~m) | (byte_val ? m : 0)); }
                         } else {
                             size_t b0 = (size_t)x0 / 2, blen = (size_t)(x1 - 1) / 2 - b0 + 1;
-                            if (blit_row.size() < (blen + 3) / 4) blit_row.resize((blen + 3) / 4);
-                            uint8_t *tmp = (uint8_t *)blit_row.data();
-                            if (tt_copy_short(tmp, drow + b0, blen)) {
-                                for (int xx = x0; xx < x1; xx++) { uint8_t m = xx & 1 ? 0x0F : 0xF0; tmp[xx / 2 - b0] = (uint8_t)((tmp[xx / 2 - b0] & ~m) | (byte_val ? m : 0)); }
-                                tt_copy_short(drow + b0, tmp, blen);
+                            if (blit_row.size() >= (blen + 3) / 4 || blit_row.try_resize((blen + 3) / 4)) {
+                                uint8_t *tmp = (uint8_t *)blit_row.data();
+                                if (tt_copy_short(tmp, drow + b0, blen)) {
+                                    for (int xx = x0; xx < x1; xx++) { uint8_t m = xx & 1 ? 0x0F : 0xF0; tmp[xx / 2 - b0] = (uint8_t)((tmp[xx / 2 - b0] & ~m) | (byte_val ? m : 0)); }
+                                    tt_copy_short(drow + b0, tmp, blen);
+                                }
                             }
                         }
                     } else {
@@ -570,11 +618,12 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
                             for (int xx = x0; xx < x1; xx++) { uint8_t m = (uint8_t)(0x80 >> (xx & 7)); if (byte_val) drow[xx / 8] |= m; else drow[xx / 8] &= (uint8_t)~m; }
                         } else {
                             size_t b0 = (size_t)x0 / 8, blen = (size_t)(x1 - 1) / 8 - b0 + 1;
-                            if (blit_row.size() < (blen + 3) / 4) blit_row.resize((blen + 3) / 4);
-                            uint8_t *tmp = (uint8_t *)blit_row.data();
-                            if (tt_copy_short(tmp, drow + b0, blen)) {
-                                for (int xx = x0; xx < x1; xx++) { uint8_t m = (uint8_t)(0x80 >> (xx & 7)); if (byte_val) tmp[xx / 8 - b0] |= m; else tmp[xx / 8 - b0] &= (uint8_t)~m; }
-                                tt_copy_short(drow + b0, tmp, blen);
+                            if (blit_row.size() >= (blen + 3) / 4 || blit_row.try_resize((blen + 3) / 4)) {
+                                uint8_t *tmp = (uint8_t *)blit_row.data();
+                                if (tt_copy_short(tmp, drow + b0, blen)) {
+                                    for (int xx = x0; xx < x1; xx++) { uint8_t m = (uint8_t)(0x80 >> (xx & 7)); if (byte_val) tmp[xx / 8 - b0] |= m; else tmp[xx / 8 - b0] &= (uint8_t)~m; }
+                                    tt_copy_short(drow + b0, tmp, blen);
+                                }
                             }
                         }
                     }
@@ -610,7 +659,7 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
                 size_t cnt = (size_t)(x1 - x0);
                 int s0 = sxi + x0 - ox;
                 size_t s_from = (size_t)s0 * (size_t)sb_bpp / 8, s_len = ((size_t)(s0 % (8 / sb_bpp)) * (size_t)sb_bpp + cnt * (size_t)sb_bpp + 7) / 8;
-                if (guest && blit_row.size() < (cnt + 3) / 4 * 2) blit_row.resize((cnt + 3) / 4 * 2);
+                if (guest && blit_row.size() < (cnt + 3) / 4 * 2 && !blit_row.try_resize((cnt + 3) / 4 * 2)) continue;
                 uint8_t *copy = (uint8_t *)blit_row.data(), *dcopy = copy + (cnt + 3) / 4 * 4;
                 for (int yy = y0; yy < y1; yy++) {
                     uint8_t *drow = db->top + (long)yy * db->pitch;
@@ -704,28 +753,28 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
         gdi_unlock_scope unlock(can_unlock);
         /* stretched (nearest) sources: gathered per row through a column table; HALFTONE, flipped 1:1 and
          * overlapping sources: the visible part of the source first */
-        std::vector<uint32_t> &s = blit_surf; int sax0 = 0, say0 = 0, saw = 0;
+        TryPix<uint32_t> &s = blit_surf; int sax0 = 0, say0 = 0, saw = 0;
         bool direct = use_src && !scaled && !flip_x && !flip_y && !same;
         bool filtered = use_src && mode == 4 && scaled && !use_src->mono_ddb;
         bool merged = use_src && (mode == 1 || mode == 2) && scaled && (aw > dw + 1e-6 || ah > dh + 1e-6);
         bool gather = use_src && scaled && !filtered && !merged && !same;
-        std::vector<int> &cols = blit_cols; int gx0 = 0, gx1 = -1;
-        std::vector<uint32_t> &srow = blit_srow;
+        TryPix<int> &cols = blit_cols; int gx0 = 0, gx1 = -1;
+        TryPix<uint32_t> &srow = blit_srow;
+        bool have = true;   /* the source row (all of the source, when it is fetched at once) could be read */
         if (gather) {
             int aw2 = area.right - area.left;
-            if (cols.size() < (size_t)aw2) cols.resize((size_t)aw2);
+            if (cols.size() < (size_t)aw2 && !cols.try_resize((size_t)aw2)) have = false;
             gx0 = use_src->b->w;
-            for (int k = 0; k < aw2; k++) {
+            for (int k = 0; have && k < aw2; k++) {
                 int rel = area.left + k - ox; if (flip_x) rel = dw - 1 - rel;
                 int c = (int)floor(ax + (rel + 0.5) * aw / dw);
                 if (c < 0 || c >= use_src->b->w) c = -1; else { gx0 = std::min(gx0, c); gx1 = std::max(gx1, c); }
                 cols[k] = c;
             }
-            if (gx1 >= gx0 && !use_src->b->argb() && srow.size() < (size_t)(gx1 - gx0 + 1)) srow.resize((size_t)(gx1 - gx0 + 1));
+            if (have && gx1 >= gx0 && !use_src->b->argb() && srow.size() < (size_t)(gx1 - gx0 + 1) && !srow.try_resize((size_t)(gx1 - gx0 + 1))) have = false;
         }
         int last_sy = INT_MIN; const uint32_t *srcrow = nullptr;
-        bool have = true;   /* the source row (all of the source, when it is fetched at once) could be read */
-        if (use_src && !direct && !gather) {
+        if (have && use_src && !direct && !gather) {
             int rx0 = area.left - ox, ry0 = area.top - oy, rx1 = area.right - ox, ry1 = area.bottom - oy;
             if (flip_x) { int t = dw - rx1; rx1 = dw - rx0; rx0 = t; }
             if (flip_y) { int t = dh - ry1; ry1 = dh - ry0; ry0 = t; }
@@ -740,8 +789,8 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
         bool convert = use_src && (use_src->mono_ddb || use_src->to_mono);
         bool raw32 = direct && use_src->b->argb() && !convert;
         bool into_row = direct && r3 == 0xCC && !convert && !use_src->to_mono;   /* converted in place */
-        if (blit_row.size() < (size_t)(area.right - area.left)) blit_row.resize((size_t)(area.right - area.left));
-        for (int i = 0; i < n; i++) {
+        if (have && blit_row.size() < (size_t)(area.right - area.left) && !blit_row.try_resize((size_t)(area.right - area.left))) have = false;
+        for (int i = 0; have && i < n; i++) {
             int x0 = std::max<int>(area.left, bx[i].x1), y0 = std::max<int>(area.top, bx[i].y1), x1 = std::min<int>(area.right, bx[i].x2), y1 = std::min<int>(area.bottom, bx[i].y2);
             if (x0 >= x1) continue;
             int cnt = x1 - x0;
@@ -1046,7 +1095,7 @@ static WINAPI BOOL tt_MaskBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx
     gdi_view v;
     if (!gdi_begin(dc, &v, &area)) return TRUE;
     uint64_t npix = (uint64_t)aw * (uint64_t)ah;
-    if (npix == 0 || npix > (1ULL << 24) || npix > SIZE_MAX / (2 * sizeof(uint32_t))) {
+    if (npix == 0 || npix > SIZE_MAX / (2 * sizeof(uint32_t))) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
@@ -1288,7 +1337,7 @@ static WINAPI BOOL tt_GdiTransparentBlt(HDC hd, int x, int y, int w, int h, HDC 
     if (can_unlock) pin.pin(db, si.b, nullptr);
     {
         gdi_unlock_scope unlock(can_unlock);
-        std::vector<uint32_t> &s = blit_surf;
+        TryPix<uint32_t> &s = blit_surf;
         bool have = fetch_scaled(si_local, fsx, fsy, fsw, fsh, dwl, dhl, area.left - oxl, area.top - oyl, area.right - oxl, area.bottom - oyl, s, false);
         for (int i = 0; have && i < n; i++) {
             int x0 = std::max<int>(area.left, b[i].x1), y0 = std::max<int>(area.top, b[i].y1), x1 = std::min<int>(area.right, b[i].x2), y1 = std::min<int>(area.bottom, b[i].y2);

@@ -22,7 +22,10 @@
 #include "mf_d3d.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/guid.h"
+#include "util/io_threads.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
@@ -201,7 +204,12 @@ AVSampleFormat pcm_format(const GUID &sub, UINT bits)
     if (!tt_guid_eq(sub, MFAudioFormat_PCM)) return AV_SAMPLE_FMT_NONE;
     return bits == 8 ? AV_SAMPLE_FMT_U8 : bits == 16 || !bits ? AV_SAMPLE_FMT_S16 : bits == 32 ? AV_SAMPLE_FMT_S32 : AV_SAMPLE_FMT_NONE;
 }
-UINT get_u32(IMFAttributes_ *a, const GUID &k, UINT def) { UINT v; return a && a->GetUINT32(k, &v) >= 0 ? v : def; }
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
+UINT get_u32(IMFAttributes_ *a, const GUID &k, UINT def) { UINT v; return a && a->GetUINT32(StackGuid(k), &v) >= 0 ? v : def; }
 
 /* the planes of an uncompressed frame whose first row is at scan0, `pitch` bytes apart (negative:
  * bottom-up, single-plane formats only) */
@@ -696,7 +704,7 @@ public:
                 if (!on_worker()) wait_worker = true;
             }
             if (wait_worker) {
-                while (!exited_ && !tt_process_only_exiter()) pthread_cond_wait(&cond_, &lock_);
+                while (!exited_ && !tt_process_only_exiter()) tt_cond_wait_look(&cond_, &lock_);
             }
             pthread_mutex_unlock(&lock_);
             unref();
@@ -725,7 +733,7 @@ public:
         if (!attrs) return;
         IMFSinkWriterCallback_ *cb = nullptr;
         HRESULT ghr;
-        { tt::AppCall app; ghr = attrs->GetUnknown(MF_SINK_WRITER_ASYNC_CALLBACK, IID_IMFSinkWriterCallback, (void **)&cb); }
+        { tt::AppCall app; ghr = attrs->GetUnknown(StackGuid(MF_SINK_WRITER_ASYNC_CALLBACK), StackGuid(IID_IMFSinkWriterCallback), (void **)&cb); }
         if (ghr >= 0 && cb) {
             if (tt_probe_com_iface(cb, 5, true)) callback_ = cb;
             else tt::com_release_safe(cb);
@@ -733,7 +741,7 @@ public:
         if (callback_) {
             IMFSinkWriterCallback2_ *cb2 = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = callback_->QueryInterface(IID_IMFSinkWriterCallback2, (void **)&cb2); }
+            { tt::AppCall app; qhr = callback_->QueryInterface(StackGuid(IID_IMFSinkWriterCallback2), (void **)&cb2); }
             if (qhr >= 0 && cb2) {
                 if (tt_probe_com_iface(cb2, 7, true)) callback2_ = cb2;
                 else tt::com_release_safe(cb2);
@@ -1004,15 +1012,17 @@ public:
         if (cp->codec_id == AV_CODEC_ID_NONE) return MF_E_INVALIDMEDIATYPE;
         UINT32 size = 0;
         const GUID &key = s->video && (cp->codec_id == AV_CODEC_ID_H264 || cp->codec_id == AV_CODEC_ID_HEVC) ? MF_MT_MPEG_SEQUENCE_HEADER : MF_MT_USER_DATA;
-        if (s->target->GetBlobSize(key, &size) >= 0 && size && size <= 16u * 1024u * 1024u) {
+        if (s->target->GetBlobSize(key, &size) >= 0 && size) {
             std::unique_ptr<BYTE[]> blob(new (std::nothrow) BYTE[size]);
             if (!blob) return E_OUTOFMEMORY;
             if (s->target->GetBlob(key, blob.get(), size, &size) >= 0 && size) {
                 UINT skip = cp->codec_id == AV_CODEC_ID_AAC && size > 12 ? 12 : 0;   /* HEAACWAVEINFO's fields, then AudioSpecificConfig */
-                cp->extradata = (uint8_t *)av.av_mallocz((size_t)(size - skip) + AV_INPUT_BUFFER_PADDING_SIZE);
+                size_t extra_len = (size_t)(size - skip);
+                if (extra_len > (size_t)INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) return E_OUTOFMEMORY;
+                cp->extradata = (uint8_t *)av.av_mallocz(extra_len + AV_INPUT_BUFFER_PADDING_SIZE);
                 if (!cp->extradata) return E_OUTOFMEMORY;
-                memcpy(cp->extradata, blob.get() + skip, size - skip);
-                cp->extradata_size = (int)(size - skip);
+                memcpy(cp->extradata, blob.get() + skip, extra_len);
+                cp->extradata_size = (int)extra_len;
             }
         }
         if (s->video) {
@@ -1066,7 +1076,7 @@ public:
         pthread_mutex_unlock(&lock_);
         for (;;) {
             pthread_mutex_lock(&lock_);
-            while (ops_.empty() && !quit_ && !tt_process_only_exiter()) pthread_cond_wait(&cond_, &lock_);
+            while (ops_.empty() && !quit_ && !tt_process_only_exiter()) tt_cond_wait_look(&cond_, &lock_);
             if (quit_ || ops_.empty()) {
                 exited_ = true;
                 worker_undo.end();
@@ -1508,7 +1518,7 @@ public:
             /* without requests: wait unless enough is queued to throttle the application anyway */
             if (quit_ || s->out.empty() || (!all && s->out.size() < THROTTLE)) break;
             if (!s->sink || tt_process_only_exiter()) break;
-            if (!all) { pthread_cond_wait(&cond_, &lock_); continue; }
+            if (!all) { tt_cond_wait_look(&cond_, &lock_); continue; }
             if (!until.tv_sec) { clock_gettime(CLOCK_MONOTONIC, &until); until.tv_sec += 10; }   /* a sink that stopped requesting */
             if (pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &until)) break;
         }
@@ -1560,7 +1570,7 @@ public:
         pthread_mutex_unlock(&lock_);
         IMFFinalizableMediaSink_ *fin = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = sink_->QueryInterface(IID_IMFFinalizableMediaSink, (void **)&fin); }
+        { tt::AppCall app; qhr = sink_->QueryInterface(StackGuid(IID_IMFFinalizableMediaSink), (void **)&fin); }
         if (qhr >= 0 && fin) {
             tt::CallRefs refs;
             refs.hold(fin, [](void *p) { tt::com_release_safe(static_cast<IMFFinalizableMediaSink_ *>(p)); });
@@ -1573,7 +1583,7 @@ public:
                 { tt::AppCall app; r = fin->BeginFinalize(wait, nullptr); }
                 if (r >= 0) {
                     pthread_mutex_lock(&wait->lock_);
-                    while (!wait->result_ && !tt_process_only_exiter()) pthread_cond_wait(&wait->cond_, &wait->lock_);
+                    while (!wait->result_ && !tt_process_only_exiter()) tt_cond_wait_look(&wait->cond_, &wait->lock_);
                     IMFAsyncResult_ *res = wait->result_;
                     pthread_mutex_unlock(&wait->lock_);
                     if (res) { tt::AppCall app; r = fin->EndFinalize(res); }
@@ -1617,15 +1627,17 @@ public:
             if (state_ != INITIAL) return MF_E_INVALIDREQUEST;
         }
         if (!tt_probe_com_iface(type, 33, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         GUID major, sub;
         HRESULT mhr, shr = E_FAIL;
-        { tt::AppCall app; mhr = type->GetGUID(MF_MT_MAJOR_TYPE, &major); if (mhr >= 0) shr = type->GetGUID(MF_MT_SUBTYPE, &sub); }
+        { tt::AppCall app; mhr = type->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major); if (mhr >= 0) shr = type->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub); }
         if (mhr < 0 || shr < 0) return MF_E_INVALIDMEDIATYPE;
         bool video = tt_guid_eq(major, MFMediaType_Video);
         if (!video && !tt_guid_eq(major, MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
         UINT32 bps;
         { tt::AppCall app; bps = get_u32(type, MF_MT_AUDIO_BITS_PER_SAMPLE, 0); }
-        tt::CallRefs refs;
         IMFMediaType_ *target = nullptr;
         HRESULT thr = tt_mf_create_media_type(&target);
         if (thr < 0 || !target) return thr < 0 ? thr : E_OUTOFMEMORY;
@@ -1667,14 +1679,15 @@ public:
             refs.give(target);
             if (ss) refs.give(ss);
         }
-        *index = idx;
-        return S_OK;
+        return tt_poke(index, idx) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetInputMediaType(DWORD index, IMFMediaType_ *type, IMFAttributes_ *params) override
     {
         if (!type || !tt_probe_com_iface(type, 33, true)) return E_INVALIDARG;
         if (params && !tt_probe_com_iface(params, 33, true)) return E_INVALIDARG;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         IMFAttributes_ *cloned_params = nullptr;
         if (params) {
             if (tt_mf_create_attributes(&cloned_params) < 0 || !cloned_params) return E_OUTOFMEMORY;
@@ -1816,7 +1829,7 @@ public:
             IMFPresentationTimeSource_ *ts = nullptr;
             if (!create_clock || (hr = create_clock(&clock_)) < 0) return hr < 0 ? hr : E_FAIL;
             HRESULT qhr;
-            { tt::AppCall app; qhr = sink_->QueryInterface(IID_IMFPresentationTimeSource, (void **)&ts); }
+            { tt::AppCall app; qhr = sink_->QueryInterface(StackGuid(IID_IMFPresentationTimeSource), (void **)&ts); }
             if (qhr < 0) ts = nullptr;
             if (!ts && create_source && create_source(&ts) < 0) ts = nullptr;
             if (ts) { clock_->SetTimeSource(ts); tt::com_release_safe(ts); }
@@ -1849,6 +1862,8 @@ public:
     {
         if (!sample || !tt_probe_com_iface(sample, 46, true)) return E_INVALIDARG;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         { tt::AppCall app; sample->AddRef(); }
         refs.hold(sample, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
         LONGLONG t = 0;
@@ -1875,7 +1890,7 @@ public:
                 s->stats.qwNumSamplesReceived++;
                 /* never on the worker (WriteSample from OnMarker): it would wait for itself */
                 while (throttle_ && !on_worker() && s->queued >= THROTTLE && state_ == WRITING && error_ >= 0 && !quit_ && !exited_ && !tt_process_only_exiter())
-                    pthread_cond_wait(&cond_, &lock_);
+                    tt_cond_wait_look(&cond_, &lock_);
                 if (state_ != WRITING || quit_ || exited_) hr = error_ < 0 ? error_ : MF_E_INVALIDREQUEST;
                 else if (error_ < 0) hr = error_;
                 else {
@@ -1958,18 +1973,23 @@ public:
         enqueue(Op{ OP_FINALIZE, 0, nullptr, 0, nullptr });
         if (callback_) { pthread_mutex_unlock(&lock_); return S_OK; }   /* OnFinalize tells the result */
         while (state_ != FINALIZED && !exited_ && !quit_ && !tt_process_only_exiter())
-            pthread_cond_wait(&cond_, &lock_);
+            tt_cond_wait_look(&cond_, &lock_);
         HRESULT hr = (state_ == FINALIZED) ? final_hr_ : (error_ < 0 ? error_ : (HRESULT)0x80004004u /* E_ABORT */);
         pthread_mutex_unlock(&lock_);
         return hr;
     }
     HRESULT WINAPI GetServiceForStream(DWORD index, const GUID &service, const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *ps = tt_refiid_ptr(service);
-        if (!ps || !tt_mem_readable(ps, sizeof(GUID))) return E_POINTER;
-        GUID svc = *ps;
+        const GUID *pi = tt_refiid_ptr(iid);
+        if (!ps || !tt_mem_readable(ps, sizeof(GUID)) || !pi || !tt_mem_readable(pi, sizeof(GUID))) return E_POINTER;
+        GUID svc = *ps, giid = *pi;
+        asm volatile("" : "+m"(svc), "+m"(giid));
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(this);
         IMFMediaSink_ *sk = sink_;   /* immutable after open_sink() */
         bool use_file_sink = false;
         if (index == MEDIASINK) {
@@ -1990,27 +2010,44 @@ public:
                 }
             }
             if (box) {
-                tt::CallRefs refs;
-                refs.hold(box, [](void *p) { static_cast<MftBox *>(p)->drop(); });
+                self_refs.hold(box, [](void *p) { static_cast<MftBox *>(p)->drop(); });
                 HRESULT hr = MF_E_UNSUPPORTED_SERVICE;
-                if (box->p) { tt::AppCall app; hr = box->p->QueryInterface(iid, out); }
+                void *res = nullptr;
+                if (box->p && tt_probe_com_slots(box->p, { 0 }, true)) {
+                    tt::AppCall app;
+                    hr = box->p->QueryInterface(giid, &res);
+                }
+                if (hr >= 0 && res) {
+                    if (!tt_poke_copy(out, &res, sizeof(res))) {
+                        tt::com_release_safe(static_cast<tt::IUnknown *>(res));
+                        return E_POINTER;
+                    }
+                }
                 return hr;
             }
             return MF_E_UNSUPPORTED_SERVICE;
         }
-        if (use_file_sink) return file_sink_.QueryInterface(iid, out);
+        if (use_file_sink) return file_sink_.QueryInterface(giid, out);
+        if (!tt_probe_com_slots(sk, { 0 }, true)) return E_INVALIDARG;
         HRESULT hr = MF_E_UNSUPPORTED_SERVICE;
+        void *res = nullptr;
         if (tt_guid_eq(svc, GUID_NULL_)) {
             tt::AppCall app;
-            hr = sk->QueryInterface(iid, out);
+            hr = sk->QueryInterface(giid, &res);
         } else {
             IMFGetService_ *gs = nullptr;
-            { tt::AppCall app; hr = sk->QueryInterface(IID_IMFGetService, (void **)&gs); }
+            { tt::AppCall app; hr = sk->QueryInterface(StackGuid(IID_IMFGetService), (void **)&gs); }
             if (hr >= 0 && gs) {
-                tt::CallRefs refs;
-                refs.hold(gs, [](void *p) { tt::com_release_safe(static_cast<IMFGetService_ *>(p)); });
+                self_refs.hold(gs, [](void *p) { tt::com_release_safe(static_cast<IMFGetService_ *>(p)); });
+                if (!tt_probe_com_slots(gs, { 3 }, true)) return E_INVALIDARG;
                 tt::AppCall app;
-                hr = gs->GetService(svc, iid, out);
+                hr = gs->GetService(svc, giid, &res);
+            }
+        }
+        if (hr >= 0 && res) {
+            if (!tt_poke_copy(out, &res, sizeof(res))) {
+                tt::com_release_safe(static_cast<tt::IUnknown *>(res));
+                return E_POINTER;
             }
         }
         return hr;
@@ -2384,7 +2421,7 @@ static HRESULT create_writer(const WCHAR *url, IMFByteStream_ *bs, IMFMediaSink_
     else {
         GUID container;
         HRESULT ghr = E_FAIL;
-        if (attrs) { tt::AppCall app; ghr = attrs->GetGUID(MF_TRANSCODE_CONTAINERTYPE, &container); }
+        if (attrs) { tt::AppCall app; ghr = attrs->GetGUID(StackGuid(MF_TRANSCODE_CONTAINERTYPE), &container); }
         const GUID *c = ghr >= 0 ? &container : url ? extension_container(url) : nullptr;
         const char *muxer = c ? container_muxer(*c) : nullptr;
         if (!muxer) return E_INVALIDARG;
@@ -2420,7 +2457,7 @@ static WINAPI HRESULT tt_MFCreateSinkWriterFromURL(const WCHAR *url, IMFByteStre
     if (attrs && !tt_probe_com_iface(attrs, 18, true)) return E_INVALIDARG;
     GUID container;
     HRESULT ghr = E_FAIL;
-    if (attrs) { tt::AppCall app; ghr = attrs->GetGUID(MF_TRANSCODE_CONTAINERTYPE, &container); }
+    if (attrs) { tt::AppCall app; ghr = attrs->GetGUID(StackGuid(MF_TRANSCODE_CONTAINERTYPE), &container); }
     const GUID *c = ghr >= 0 ? &container : url ? extension_container(url) : nullptr;
     if (!c || !container_muxer(*c))
         return E_INVALIDARG;   /* no sink for that container (or nothing to tell it) */

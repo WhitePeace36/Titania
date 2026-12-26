@@ -18,6 +18,7 @@
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/unwind_undo.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
@@ -26,6 +27,7 @@
 #include "winrt.h"
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -2637,8 +2639,10 @@ struct RoPropertySetSerializerImpl final : IPropertySetSerializer_wt_ {
         if (!propertySet) return E_INVALIDARG;
         if (!tt_probe_com_slots(propertySet, {})) return E_POINTER;
         void *ps = nullptr;
+        GUID giid = IID_IPropertySet_wt_;
+        asm volatile("" : "+m"(giid));
         HRESULT hr;
-        { tt::AppCall app; hr = propertySet->QueryInterface(IID_IPropertySet_wt_, &ps); }
+        { tt::AppCall app; hr = propertySet->QueryInterface(giid, &ps); }
         if (hr < 0 || !ps) return E_INVALIDARG;
         tt::com_release_safe(static_cast<tt::IUnknown *>(ps));
         return E_FAIL;
@@ -2648,8 +2652,10 @@ struct RoPropertySetSerializerImpl final : IPropertySetSerializer_wt_ {
         if (!propertySet || !buffer) return E_INVALIDARG;
         if (!tt_probe_com_slots(propertySet, {})) return E_POINTER;
         void *ps = nullptr;
+        GUID giid = IID_IPropertySet_wt_;
+        asm volatile("" : "+m"(giid));
         HRESULT hr;
-        { tt::AppCall app; hr = propertySet->QueryInterface(IID_IPropertySet_wt_, &ps); }
+        { tt::AppCall app; hr = propertySet->QueryInterface(giid, &ps); }
         if (hr < 0 || !ps) return E_INVALIDARG;
         tt::com_release_safe(static_cast<tt::IUnknown *>(ps));
         return E_FAIL;
@@ -3461,12 +3467,12 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
     {
         if (!ws) return false;
         size_t len = 0;
-        if (!tt_safe_wcsnlen(ws, 8192, &len) || len >= 8192) return false;
+        if (!tt_peek_len(ws, &len) || len > (size_t)INT_MAX) return false;
         if (len == 0) { out.clear(); return true; }
-        int need = tt_utf16_to_utf8(ws, (int)len, nullptr, 0);
-        if (need <= 0) return false;
-        out.resize((size_t)need);
-        tt_utf16_to_utf8(ws, (int)len, out.data(), need);
+        char *u = tt_w2u(ws, (int)len);
+        if (!u) return false;
+        out.assign(u);
+        free(u);
         return true;
     }
 
@@ -4895,9 +4901,17 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
         if (!ppIUnk || !tt_mem_writable(ppIUnk, sizeof(*ppIUnk))) return E_INVALIDARG;
         *ppIUnk = nullptr;
         size_t slen = 0;
-        if (!szScope || !tt_safe_wcsnlen(szScope, 4096, &slen) || slen >= 4096) return E_INVALIDARG;
-        std::basic_string<WCHAR> scope_snap(szScope, slen);
-        char *u = tt_w2u(scope_snap.c_str(), (int)slen);
+        if (!szScope || !tt_peek_len(szScope, &slen)) return E_INVALIDARG;
+        if (slen > (size_t)INT_MAX) return E_OUTOFMEMORY;
+        size_t sbytes = 0;
+        if (!tt::checked_mul(slen + 1, sizeof(WCHAR), &sbytes)) return E_OUTOFMEMORY;
+        WCHAR *scope_buf = (WCHAR *)malloc(sbytes);
+        if (!scope_buf) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(scope_buf, szScope, slen * sizeof(WCHAR))) { free(scope_buf); return E_INVALIDARG; }
+        scope_buf[slen] = 0;
+        char *u = tt_w2u(scope_buf, (int)slen);
+        std::basic_string<WCHAR> scope_snap(scope_buf, slen);
+        free(scope_buf);
         char *up = u ? tt_win_to_unix(u) : nullptr;
         free(u);
         uint8_t *buf = nullptr;

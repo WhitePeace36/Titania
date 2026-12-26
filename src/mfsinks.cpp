@@ -35,6 +35,14 @@
 
 using namespace tt_mfattr;
 
+namespace {
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
+}
+
 extern long tt_com_apartment(void); /* src/misc.cpp */
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp: a wait for another thread in DLL_PROCESS_DETACH is endless */
 
@@ -850,7 +858,7 @@ public:
         IMFTimer_ *raw_t = nullptr;
         if (clock && (r_->use_clock_timer() || r_->is_grabber())) {
             HRESULT qhr;
-            { tt::AppCall app; qhr = clock->QueryInterface(IID_IMFTimer_, (void **)&raw_t); }
+            { tt::AppCall app; qhr = clock->QueryInterface(StackGuid(IID_IMFTimer_), (void **)&raw_t); }
             if (qhr >= 0 && raw_t) {
                 if (tt_probe_com_iface(raw_t, 5, true))
                     refs.hold(raw_t, [](void *p) { tt::com_release_safe(static_cast<IMFTimer_ *>(p)); });
@@ -939,7 +947,7 @@ public:
             }
             if (!self) {
                 while ((!render_tids_.empty() || thread_running_) && !tt_process_only_exiter())
-                    pthread_cond_wait(&cond_, &lock_);   /* Win11 sweep170: sent=0; do not hang in DLL_PROCESS_DETACH */
+                    tt_cond_wait_look(&cond_, &lock_);   /* Win11 sweep170: sent=0; do not hang in DLL_PROCESS_DETACH */
             }
         }
         /* Register LIFO teardown matching original order on both normal return and SEH unwind:
@@ -1094,7 +1102,7 @@ HRESULT WINAPI TypeHandler::GetMajorType(GUID *major)
     if (t) refs.hold(t);
     auto *cb = hold_comref(refs, cur);
     if (!fixed) {
-        if (cb) { tt::AppCall app; hr = cb->ptr->GetGUID(MF_MT_MAJOR_TYPE, &g); }
+        if (cb) { tt::AppCall app; hr = cb->ptr->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &g); }
         else if (t) hr = t->GetGUID(MF_MT_MAJOR_TYPE, &g);
         else hr = E_OUTOFMEMORY;
     }
@@ -1988,7 +1996,7 @@ HRESULT create_grabber(IMFAttributes_ *attrs, IMFMediaSink_ **out)
         refs.hold(b1, [](void *p) { static_cast<ComBox<IMFSampleGrabberSinkCallback_> *>(p)->drop(); });
         IMFSampleGrabberSinkCallback2_ *c2 = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = cb_box->ptr->QueryInterface(IID_IMFSampleGrabberSinkCallback2, (void **)&c2); }
+        { tt::AppCall app; qhr = cb_box->ptr->QueryInterface(StackGuid(IID_IMFSampleGrabberSinkCallback2), (void **)&c2); }
         if (qhr >= 0 && c2 && tt_probe_com_iface(c2, 12, true)) {
             ComRef<IMFSampleGrabberSinkCallback2_> gcb2;
             if (ComRef<IMFSampleGrabberSinkCallback2_>::adopt(c2, gcb2)) {
@@ -2007,7 +2015,7 @@ HRESULT create_grabber(IMFAttributes_ *attrs, IMFMediaSink_ **out)
     ULONGLONG off = 0;
     if (attrs && attrs->GetUINT64(MF_SAMPLEGRABBERSINK_SAMPLE_TIME_OFFSET, &off) >= 0) offset = (LONGLONG)off;
     GUID major = {};
-    { tt::AppCall app; raw_t->GetGUID(MF_MT_MAJOR_TYPE, &major); }
+    { tt::AppCall app; raw_t->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major); }
     Grabber *g = new (std::nothrow) Grabber(raw_t, b1, b2, ignore_clock, offset, major);
     if (!g) return E_OUTOFMEMORY;
     if (b2) refs.give(b2);
@@ -2231,13 +2239,13 @@ public:
     {
         GUID major, sub; UINT rate = 0, ch = 0, bits = 0, ba = 0, avg = 0;
         tt::AppCall app;
-        if (t->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || !guid_eq(major, MFMediaType_Audio)) return false;
-        if (t->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return false;
-        if (t->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate) < 0) return false;
-        if (t->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch) < 0) return false;
-        if (t->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits) < 0) return false;
-        if (t->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &ba) < 0) return false;
-        if (t->GetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &avg) < 0) return false;
+        if (t->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major) < 0 || !guid_eq(major, MFMediaType_Audio)) return false;
+        if (t->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub) < 0) return false;
+        if (t->GetUINT32(StackGuid(MF_MT_AUDIO_SAMPLES_PER_SECOND), &rate) < 0) return false;
+        if (t->GetUINT32(StackGuid(MF_MT_AUDIO_NUM_CHANNELS), &ch) < 0) return false;
+        if (t->GetUINT32(StackGuid(MF_MT_AUDIO_BITS_PER_SAMPLE), &bits) < 0) return false;
+        if (t->GetUINT32(StackGuid(MF_MT_AUDIO_BLOCK_ALIGNMENT), &ba) < 0) return false;
+        if (t->GetUINT32(StackGuid(MF_MT_AUDIO_AVG_BYTES_PER_SECOND), &avg) < 0) return false;
         if (rate != rate_ || ch != channels_) return false;
         if (!((guid_eq(sub, MFAudioFormat_Float) && bits == 32) || (guid_eq(sub, MFAudioFormat_PCM) && bits == 16))) return false;
         return ba == ch * (bits / 8) && avg == rate * ba;
@@ -2272,7 +2280,7 @@ public:
     void set_type(IMFMediaType_ *t) override
     {
         GUID sub = {};
-        { tt::AppCall app; t->GetGUID(MF_MT_SUBTYPE, &sub); }
+        { tt::AppCall app; t->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub); }
         tt::ScopedLock l(lock_);
         in_float_ = guid_eq(sub, MFAudioFormat_Float);
         in_bits_ = in_float_ ? 32 : 16;
@@ -2784,9 +2792,9 @@ public:
     {
         GUID major, sub; ULONGLONG fs = 0;
         tt::AppCall app;
-        if (t->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || !guid_eq(major, MFMediaType_Video)) return false;
-        if (t->GetGUID(MF_MT_SUBTYPE, &sub) < 0 || !(guid_eq(sub, MFVideoFormat_RGB32) || guid_eq(sub, MFVideoFormat_ARGB32))) return false;
-        return t->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0 && valid_size((UINT)(fs >> 32), (UINT)fs);
+        if (t->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major) < 0 || !guid_eq(major, MFMediaType_Video)) return false;
+        if (t->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub) < 0 || !(guid_eq(sub, MFVideoFormat_RGB32) || guid_eq(sub, MFVideoFormat_ARGB32))) return false;
+        return t->GetUINT64(StackGuid(MF_MT_FRAME_SIZE), &fs) >= 0 && valid_size((UINT)(fs >> 32), (UINT)fs);
     }
     DWORD type_count() override { return 2; }
     void type_at(DWORD i, IMFMediaType_ *t) override
@@ -2800,8 +2808,8 @@ public:
         bool has_par = false;
         {
             tt::AppCall app;
-            t->GetUINT64(MF_MT_FRAME_SIZE, &fs);
-            has_par = t->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &par) >= 0 && (UINT)par && (par >> 32);
+            t->GetUINT64(StackGuid(MF_MT_FRAME_SIZE), &fs);
+            has_par = t->GetUINT64(StackGuid(MF_MT_PIXEL_ASPECT_RATIO), &par) >= 0 && (UINT)par && (par >> 32);
         }
         UINT w = (UINT)(fs >> 32), h = (UINT)fs;
         tt::ScopedLock l(lock_);
@@ -3084,20 +3092,20 @@ bool archive_wave_params(IMFMediaType_ *t, WORD *out_tag, WORD *out_ch, DWORD *o
     if (!t || !tt_probe_com_iface(t, 11, true)) return false;
     GUID major = {}, sub = {};
     HRESULT ghr;
-    { tt::AppCall app; ghr = t->GetGUID(MF_MT_MAJOR_TYPE, &major); }
+    { tt::AppCall app; ghr = t->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major); }
     if (ghr < 0 || !guid_eq(major, MFMediaType_Audio)) return false;
-    { tt::AppCall app; ghr = t->GetGUID(MF_MT_SUBTYPE, &sub); }
+    { tt::AppCall app; ghr = t->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub); }
     if (ghr < 0) return false;
     WORD tag = 0;
     if (guid_eq(sub, MFAudioFormat_PCM)) tag = 1;           /* WAVE_FORMAT_PCM */
     else if (guid_eq(sub, MFAudioFormat_Float)) tag = 3;    /* WAVE_FORMAT_IEEE_FLOAT */
     else return false;
     UINT ch = 0, rate = 0, bits = 0;
-    { tt::AppCall app; ghr = t->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch); }
+    { tt::AppCall app; ghr = t->GetUINT32(StackGuid(MF_MT_AUDIO_NUM_CHANNELS), &ch); }
     if (ghr < 0 || !ch || ch > 64) return false;
-    { tt::AppCall app; ghr = t->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate); }
+    { tt::AppCall app; ghr = t->GetUINT32(StackGuid(MF_MT_AUDIO_SAMPLES_PER_SECOND), &rate); }
     if (ghr < 0 || !rate || rate > (UINT)INT_MAX) return false;
-    { tt::AppCall app; ghr = t->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits); }
+    { tt::AppCall app; ghr = t->GetUINT32(StackGuid(MF_MT_AUDIO_BITS_PER_SAMPLE), &bits); }
     if (ghr < 0) return false;
     if (tag == 1) {
         if (bits != 8 && bits != 16 && bits != 24 && bits != 32) return false;
@@ -3196,16 +3204,16 @@ bool archive_type_supported(ArchiveKind kind, const GUID &stream_major, IMFMedia
     }
     GUID major = {}, sub = {};
     HRESULT ghr;
-    { tt::AppCall app; ghr = t->GetGUID(MF_MT_MAJOR_TYPE, &major); }
+    { tt::AppCall app; ghr = t->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major); }
     if (ghr < 0 || !guid_eq(major, stream_major)) return false;
-    { tt::AppCall app; ghr = t->GetGUID(MF_MT_SUBTYPE, &sub); }
+    { tt::AppCall app; ghr = t->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub); }
     if (ghr < 0) return false;
     if (guid_eq(major, MFMediaType_Video)) {
         if (!archive_video_subtype_ok(kind, sub)) return false;
         /* Win11 (RUN18 part J, p19_sweep220): MPEG-4 family rejects bare H.264 / video without frame size. */
         if (archive_is_mp4_family(kind)) {
             UINT64 fs = 0;
-            { tt::AppCall app; ghr = t->GetUINT64(MF_MT_FRAME_SIZE, &fs); }
+            { tt::AppCall app; ghr = t->GetUINT64(StackGuid(MF_MT_FRAME_SIZE), &fs); }
             if (ghr < 0 || !(fs >> 32) || !(fs & 0xFFFFFFFFu)) return false;
         }
         return true;
@@ -3884,7 +3892,7 @@ public:
             tt::ScopedLock l(lock_);
             while (io_busy_ && !tt_process_only_exiter()) {
                 if (pthread_equal(pthread_self(), io_tid_)) return MF_E_INVALIDREQUEST;
-                pthread_cond_wait(&io_cond_, &lock_);
+                tt_cond_wait_look(&io_cond_, &lock_);
             }
             if (io_busy_) return MF_E_SHUTDOWN;
             if (shutdown_) return MF_E_STREAMSINK_REMOVED;
@@ -4015,7 +4023,7 @@ public:
         GUID major = MFMediaType_Video;
         if (mt) {
             HRESULT ghr;
-            { tt::AppCall app; ghr = mt->GetGUID(MF_MT_MAJOR_TYPE, &major); }
+            { tt::AppCall app; ghr = mt->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major); }
             if (ghr < 0) return MF_E_INVALIDMEDIATYPE;
             if (!archive_type_supported(kind_, major, mt)) return MF_E_INVALIDMEDIATYPE;
         }
@@ -4209,7 +4217,7 @@ public:
                     /* Reentrant Shutdown from inside IMFByteStream callback: defer muxer/bs teardown until FFmpeg unwinds */
                     close_pending_ = true;
                 } else {
-                    while (io_busy_ && !tt_process_only_exiter()) pthread_cond_wait(&io_cond_, &lock_);
+                    while (io_busy_ && !tt_process_only_exiter()) tt_cond_wait_look(&io_cond_, &lock_);
                     if (!io_busy_) {
                         detach_muxer_locked(
 #ifdef TT_HAVE_FFMPEG
@@ -4249,7 +4257,7 @@ public:
             tt::ScopedLock l(lock_);
             while (io_busy_ && !tt_process_only_exiter()) {
                 if (pthread_equal(pthread_self(), io_tid_)) return MF_E_INVALIDREQUEST;
-                pthread_cond_wait(&io_cond_, &lock_);
+                tt_cond_wait_look(&io_cond_, &lock_);
             }
             if (io_busy_) return MF_E_SHUTDOWN;
             if (shutdown_) return MF_E_SHUTDOWN;
@@ -4539,8 +4547,8 @@ HRESULT WINAPI ArchiveStreamSink::ProcessSample(IMFSample_ *sample)
         sample->GetSampleTime(&data.time);
         if (sample->GetSampleDuration(&data.duration) < 0) data.duration = 0;
         UINT clean = 0;
-        data.clean = (sample->GetUINT32(MFSampleExtension_CleanPoint, &clean) >= 0 && clean != 0);
-        data.has_dts = (sample->GetUINT64(MFSampleExtension_DecodeTimestamp, &data.dts) >= 0);
+        data.clean = (sample->GetUINT32(StackGuid(MFSampleExtension_CleanPoint), &clean) >= 0 && clean != 0);
+        data.has_dts = (sample->GetUINT64(StackGuid(MFSampleExtension_DecodeTimestamp), &data.dts) >= 0);
     }
 
     hr = sink_->write_sample(this, data);

@@ -7570,6 +7570,7 @@ run "test_p135_netodbc_1440 fifo_lock (SIB-FIFO-OPEN-14: WinINet index.dat.lock 
 run "test_p135_olecry_1440 (Post-Push-135 OLE/ORPC/Crypto/Wintrust/Audit tail: H18E-1/3/4/10/11/12, SIB-H18B-7-WTCAT, H18E-12-SAT-AUDIT)" "TEST_P135_OLECRY_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p135_olecry_1440.exe
 run "test_h18_gfxcap_1440 (Hunt-18 H18F-14: D2D1/D3DCompiler/GDI/OpenGL artificial cap removals)" "TEST_H18_GFXCAP_1440 OK" env -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h18_gfxcap_1440.exe
 run "test_h18_webws2_1440 (Bug Hunt 18 H18D-10 & H18F-14: ws2_32_ext/afd, jsproxy, p2_web, p3_nobuiltin_b/c, p4_com/doc/tail artificial cap removals + FIFO no-hang)" "TEST_H18_WEBWS2_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "command rm -rf \"\$D\"" EXIT; mkfifo "$D/test.fifo" || exit 1; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h18_webws2_1440.exe "Z:$D"'
+run "test_h19_meddw_1440 (Bug Hunt 19 Slice 4 Media/DShow/DWrite/GDI/D3DRM/COM P1+P2: H19D-1..7,9,10)" "TEST_H19_MEDDW_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h19_meddw_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

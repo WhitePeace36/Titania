@@ -21,6 +21,7 @@
 #include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/io_threads.h"
 #include "util/locked_copy.h"
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
@@ -40,6 +41,14 @@
 #include "util/poll_eintr.h"
 
 using namespace tt_mfattr;
+
+namespace {
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
+}
 
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
@@ -259,7 +268,7 @@ public:
         if (!s) return MF_E_ATTRIBUTENOTFOUND;
         if (!tt_probe_com_iface(s, 11, true)) return E_INVALIDARG;
         tt::AppCall app;
-        return s->GetGUID(MF_MT_MAJOR_TYPE, major);
+        return s->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), major);
     }
 };
 
@@ -1074,7 +1083,7 @@ static WINAPI HRESULT tt_MFCreateMFByteStreamOnStreamEx(tt::IUnknown *punk, IMFB
     if (!tt_probe_com_iface(punk, 3, true)) return E_INVALIDARG;
     IStream_ *stream = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = punk->QueryInterface(IID_IStream_, (void **)&stream); }
+    { tt::AppCall app; hr = punk->QueryInterface(StackGuid(IID_IStream_), (void **)&stream); }
     if (hr < 0 || !stream) return hr < 0 ? hr : E_NOINTERFACE;
     if (!tt_probe_com_iface(stream, 14, true)) {
         if (tt_probe_com_iface(stream, 3, true)) { tt::AppCall app; stream->Release(); }
@@ -2690,7 +2699,7 @@ bool tt_mf_source_origin(tt::IUnknown *source, char **url, IMFByteStream_ **bs)
     if (!source || !tt_probe_com_iface(source, 3, true)) return false;
     IOrigin *o = nullptr;
     HRESULT qhr;
-    { tt::AppCall app; qhr = source->QueryInterface(IID_TtMediaSource, (void **)&o); }
+    { tt::AppCall app; qhr = source->QueryInterface(StackGuid(IID_TtMediaSource), (void **)&o); }
     if (qhr < 0 || !o) return false;
     tt::CallRefs refs;
     refs.hold(o);
@@ -2789,7 +2798,7 @@ public:
     IMFAsyncResult_ *wait()
     {
         tt::ScopedLock l(m_);
-        while (!done_ && !tt_process_only_exiter()) pthread_cond_wait(&c_, &m_);   /* Win11 sweep170: sent=0 */
+        while (!done_ && !tt_process_only_exiter()) tt_cond_wait_look(&c_, &m_);   /* Win11 sweep170: sent=0 */
         IMFAsyncResult_ *r = res_;
         res_ = nullptr;
         return r;
@@ -2850,16 +2859,16 @@ HRESULT try_local_bytestream_handlers(IMFByteStream_ *bs, const WCHAR *url, DWOR
     std::vector<WCHAR> mime;
     IMFAttributes_ *attrs = nullptr;
     HRESULT ahr;
-    { tt::AppCall app; ahr = bs->QueryInterface(IID_IMFAttributes, (void **)&attrs); }
+    { tt::AppCall app; ahr = bs->QueryInterface(StackGuid(IID_IMFAttributes), (void **)&attrs); }
     if (ahr >= 0 && tt_probe_com_iface(attrs, 13, true)) {
         UINT mlen = 0;
         HRESULT slhr;
-        { tt::AppCall app; slhr = attrs->GetStringLength(MF_BYTESTREAM_CONTENT_TYPE, &mlen); }
+        { tt::AppCall app; slhr = attrs->GetStringLength(StackGuid(MF_BYTESTREAM_CONTENT_TYPE), &mlen); }
         if (slhr >= 0 && mlen > 0 && mlen < 512) {
             mime.resize(mlen + 1);
             UINT got = 0;
             HRESULT gshr;
-            { tt::AppCall app; gshr = attrs->GetString(MF_BYTESTREAM_CONTENT_TYPE, mime.data(), mlen + 1, &got); }
+            { tt::AppCall app; gshr = attrs->GetString(StackGuid(MF_BYTESTREAM_CONTENT_TYPE), mime.data(), mlen + 1, &got); }
             if (gshr >= 0) mime.resize(got);
             else mime.clear();
         }
@@ -2896,7 +2905,7 @@ HRESULT try_local_bytestream_handlers(IMFByteStream_ *bs, const WCHAR *url, DWOR
             if (tried && have_pos) { tt::AppCall app; bs->SetCurrentPosition(start_pos); }
             IMFByteStreamHandler_ *h = nullptr;
             HRESULT act_hr;
-            { tt::AppCall app; act_hr = act->ActivateObject(IID_IMFByteStreamHandler, (void **)&h); }
+            { tt::AppCall app; act_hr = act->ActivateObject(StackGuid(IID_IMFByteStreamHandler), (void **)&h); }
             if (act_hr >= 0 && tt_probe_com_iface(h, 7, true)) {
                 tried = true;
                 SyncResolveCallback *cb = new (std::nothrow) SyncResolveCallback;
@@ -2955,7 +2964,7 @@ HRESULT try_local_scheme_handlers(const WCHAR *url, DWORD flags, tt::IUnknown *p
         if (hr < 0) {
             IMFSchemeHandler_ *sh = nullptr;
             HRESULT act_hr;
-            { tt::AppCall app; act_hr = act->ActivateObject(IID_IMFSchemeHandler, (void **)&sh); }
+            { tt::AppCall app; act_hr = act->ActivateObject(StackGuid(IID_IMFSchemeHandler), (void **)&sh); }
             if (act_hr >= 0 && tt_probe_com_iface(sh, 6, true)) {
                 SyncResolveCallback *cb = new (std::nothrow) SyncResolveCallback;
                 if (!cb) { { tt::AppCall app; sh->Release(); } return E_OUTOFMEMORY; }
@@ -2973,7 +2982,7 @@ HRESULT try_local_scheme_handlers(const WCHAR *url, DWORD flags, tt::IUnknown *p
                             if ((flags & RES_MEDIASOURCE) && otype == OBJ_BYTESTREAM && tt_probe_com_iface(obj, 3, true)) {
                                 IMFByteStream_ *bs = nullptr;
                                 HRESULT qhr;
-                                { tt::AppCall app; qhr = obj->QueryInterface(IID_IMFByteStream, (void **)&bs); }
+                                { tt::AppCall app; qhr = obj->QueryInterface(StackGuid(IID_IMFByteStream), (void **)&bs); }
                                 if (qhr >= 0 && tt_probe_com_iface(bs, 18, true)) {
                                     hr = resolve_bytestream(bs, url, flags, props, type, out);
                                     { tt::AppCall app; bs->Release(); }
@@ -3371,7 +3380,7 @@ class SourceResolver final : public tt::Com<SourceResolver, IMFSourceResolver_> 
             if (obj && tt_probe_com_iface(obj, 3, true)) {
                 IMFMediaSource_ *s = nullptr;
                 HRESULT qhr;
-                { tt::AppCall app; qhr = obj->QueryInterface(IID_IMFMediaSource, (void **)&s); }
+                { tt::AppCall app; qhr = obj->QueryInterface(StackGuid(IID_IMFMediaSource), (void **)&s); }
                 if (qhr >= 0 && tt_probe_com_iface(s, 13, true)) { tt::AppCall app; s->Shutdown(); s->Release(); }
                 else if (qhr >= 0 && tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); }
                 { tt::AppCall app; obj->Release(); }

@@ -13,6 +13,8 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/peek_len.h"
+#include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "com.h"
@@ -568,8 +570,10 @@ struct ObjState {
     {
         if (!s) { tt::ScopedLock l(mu); name.clear(); return D3DRM_OK_; }
         size_t n = 0;
-        if (!tt_safe_strnlen(s, 1, 4096, &n) || n >= 4096) return E_INVALIDARG;
-        std::string tmp(s, n);
+        if (!tt_peek_len(s, &n)) return E_INVALIDARG;
+        tt::TryBuf tb;
+        if (n && !tb.append(s, n)) return E_OUTOFMEMORY;
+        std::string tmp(tb.data() ? tb.data() : "", tb.size());
         tt::ScopedLock l(mu);
         name.swap(tmp);
         return D3DRM_OK_;
@@ -1059,8 +1063,8 @@ public:
     bool inited_ = false;
     bool flip_y_ = false;              /* v1 IDirect3DRMTexture loads BMP top-down; v2/v3 keep bottom-up */
     D3DRMIMAGE_ owned_img_{};
-    std::vector<BYTE> owned_pixels_;
-    std::vector<D3DRMPALETTEENTRY_> owned_pal_;
+    TryVec<BYTE> owned_pixels_;
+    TryVec<D3DRMPALETTEENTRY_> owned_pal_;
     DWORD colors_ = 8, shades_ = 16, decal_scale_ = 0;
     D3DVALUE decal_w_ = 1.0f, decal_h_ = 1.0f;
     LONG decal_x_ = 0, decal_y_ = 0;
@@ -1224,7 +1228,7 @@ public:
     HRESULT init_file(const char *fn, bool from_load_tex)
     {
         size_t slen = 0;
-        if (!fn || !tt_safe_strnlen(fn, 1, 4096, &slen) || slen == 0 || slen >= 4096)
+        if (!fn || !tt_peek_len(fn, &slen) || slen == 0)
             return from_load_tex ? D3DRMERR_FILENOTFOUND_ : D3DRMERR_BADOBJECT_;
         tt::IUnknown *rm_i1 = grab_creator_i1();
         {
@@ -1235,25 +1239,34 @@ public:
                 return D3DRMERR_BADOBJECT_;
             }
         }
-        std::string wpath(fn, slen);
-        char *upath = tt_win_to_unix(wpath.c_str());
+        tt::TryBuf pbuf;
+        if (!pbuf.append(fn, slen) || !pbuf.append("", 1)) { if (rm_i1) rm_i1->Release(); return E_OUTOFMEMORY; }
+        char *upath = tt_win_to_unix(pbuf.data());
         if (!upath) { if (rm_i1) rm_i1->Release(); return from_load_tex ? D3DRMERR_FILENOTFOUND_ : D3DRMERR_BADOBJECT_; }
         FILE *fp = fopen(upath, "rbe");
         free(upath);
         if (!fp) { if (rm_i1) rm_i1->Release(); return from_load_tex ? D3DRMERR_FILENOTFOUND_ : D3DRMERR_BADOBJECT_; }
-        if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); if (rm_i1) rm_i1->Release(); return D3DRMERR_BADFILE_; }
-        long fsz = ftell(fp);
-        if (fsz < 54 || fsz > 64L * 1024L * 1024L) { fclose(fp); if (rm_i1) rm_i1->Release(); return D3DRMERR_BADFILE_; }
-        rewind(fp);
-        std::vector<BYTE> raw((size_t)fsz);
-        size_t got = fread(raw.data(), 1, (size_t)fsz, fp);
+        tt::TryBuf raw_buf;
+        {
+            BYTE chunk[2048];
+            for (;;) {
+                size_t got = fread(chunk, 1, sizeof(chunk), fp);
+                if (got && !raw_buf.append(chunk, got)) { fclose(fp); if (rm_i1) rm_i1->Release(); return E_OUTOFMEMORY; }
+                if (got < sizeof(chunk)) {
+                    if (ferror(fp)) { fclose(fp); if (rm_i1) rm_i1->Release(); return D3DRMERR_BADFILE_; }
+                    break;
+                }
+            }
+        }
         fclose(fp);
-        if (got != (size_t)fsz || raw[0] != 'B' || raw[1] != 'M') {
+        const BYTE *raw_p = (const BYTE *)raw_buf.data();
+        size_t raw_sz = raw_buf.size();
+        if (raw_sz < 54 || raw_p[0] != 'B' || raw_p[1] != 'M') {
             if (rm_i1) rm_i1->Release();
             return D3DRMERR_BADFILE_;
         }
-        auto rd32 = [&](size_t off) -> uint32_t { uint32_t v = 0; memcpy(&v, raw.data() + off, 4); return v; };
-        auto rd16 = [&](size_t off) -> uint16_t { uint16_t v = 0; memcpy(&v, raw.data() + off, 2); return v; };
+        auto rd32 = [&](size_t off) -> uint32_t { uint32_t v = 0; memcpy(&v, raw_p + off, 4); return v; };
+        auto rd16 = [&](size_t off) -> uint16_t { uint16_t v = 0; memcpy(&v, raw_p + off, 2); return v; };
         uint32_t pix_off = rd32(10);
         uint32_t hdr_sz = rd32(14);
         int32_t bw = (int32_t)rd32(18);
@@ -1261,25 +1274,27 @@ public:
         uint16_t bpp = rd16(28);
         uint32_t clr_used = rd32(46);
         uint64_t ah = bh_signed < 0 ? (uint64_t)(-(int64_t)bh_signed) : (uint64_t)bh_signed;
-        if (hdr_sz < 40 || bw <= 0 || ah == 0 || bw > 16384 || ah > 16384 || (bpp != 8 && bpp != 24)) {
+        if (hdr_sz < 40 || bw <= 0 || ah == 0 || ah > (uint64_t)INT32_MAX || (bpp != 8 && bpp != 24)) {
             if (rm_i1) rm_i1->Release();
             return D3DRMERR_BADFILE_;
         }
         uint32_t w = (uint32_t)bw;
         uint32_t h = (uint32_t)ah;
         bool src_top_down = bh_signed < 0;
-        uint32_t row_bytes = w * (bpp / 8u);
-        uint32_t padded_stride = (row_bytes + 3u) & ~3u;
-        uint32_t src_stride = padded_stride;
-        if (pix_off > raw.size()) {
+        uint64_t row_bytes64 = (uint64_t)w * (bpp / 8u);
+        uint64_t padded_stride64 = (row_bytes64 + 3ull) & ~3ull;
+        uint64_t src_stride64 = padded_stride64;
+        if (pix_off > raw_sz) {
             if (rm_i1) rm_i1->Release();
             return D3DRMERR_BADFILE_;
         }
-        size_t avail_pix = raw.size() - pix_off;
-        if ((uint64_t)padded_stride * h > avail_pix) {
-            if ((uint64_t)row_bytes * h <= avail_pix) src_stride = row_bytes;
+        size_t avail_pix = raw_sz - pix_off;
+        uint64_t need_padded = 0, need_tight = 0;
+        if (!tt::checked_mul(padded_stride64, (uint64_t)h, &need_padded) || need_padded > avail_pix) {
+            if (tt::checked_mul(row_bytes64, (uint64_t)h, &need_tight) && need_tight <= avail_pix) src_stride64 = row_bytes64;
             else { if (rm_i1) rm_i1->Release(); return D3DRMERR_BADFILE_; }
         }
+        size_t src_stride = (size_t)src_stride64;
         /* v1 keeps bottom-up BMP rows as stored (upside_down=FALSE); v2/v3 flip rows (upside_down=TRUE). */
         bool want_flip = flip_y_ ? src_top_down : !src_top_down;
         D3DRMIMAGE_ img{};
@@ -1287,26 +1302,29 @@ public:
         img.height = (int)h;
         img.aspectx = 1;
         img.aspecty = 1;
-        std::vector<BYTE> pixels;
-        std::vector<D3DRMPALETTEENTRY_> pal;
+        TryVec<BYTE> pixels;
+        TryVec<D3DRMPALETTEENTRY_> pal;
         if (bpp == 8) {
             uint64_t pal_off = 14ull + (uint64_t)hdr_sz;
             uint32_t ncolors = clr_used ? clr_used : 256u;
             if (ncolors > 256u) ncolors = 256u;
-            if (pal_off > raw.size() || (uint64_t)ncolors * 4u > raw.size() - pal_off) {
+            if (pal_off > raw_sz || (uint64_t)ncolors * 4u > raw_sz - pal_off) {
                 if (rm_i1) rm_i1->Release();
                 return D3DRMERR_BADFILE_;
             }
-            pal.resize(ncolors);
+            if (!pal.try_resize(ncolors)) { if (rm_i1) rm_i1->Release(); return E_OUTOFMEMORY; }
             for (uint32_t k = 0; k < ncolors; k++) {
-                const BYTE *q = raw.data() + (size_t)pal_off + k * 4u;
+                const BYTE *q = raw_p + (size_t)pal_off + k * 4u;
                 pal[k] = { q[2], q[1], q[0], 1 /* D3DRMPALETTE_READONLY */ };
             }
-            uint32_t dst_stride = w;
-            pixels.assign((size_t)dst_stride * h, 0);
+            size_t dst_stride = w, pix_bytes = 0;
+            if (!tt::checked_mul(dst_stride, (size_t)h, &pix_bytes) || !pixels.try_resize(pix_bytes, 0)) {
+                if (rm_i1) rm_i1->Release();
+                return E_OUTOFMEMORY;
+            }
             for (uint32_t y = 0; y < h; y++) {
                 uint32_t sy = want_flip ? (h - 1u - y) : y;
-                memcpy(pixels.data() + (size_t)y * dst_stride, raw.data() + pix_off + (size_t)sy * src_stride, w);
+                memcpy(pixels.data() + (size_t)y * dst_stride, raw_p + pix_off + (size_t)sy * src_stride, w);
             }
             img.depth = 8;
             img.rgb = 0;
@@ -1316,17 +1334,23 @@ public:
         } else {
             /* 24bpp: palettize if pixel count <= 256 (matching Windows d3drm), else 32bpp BGRX */
             if ((uint64_t)w * h <= 256u) {
-                uint32_t dst_stride = (w + 3u) & ~3u;
-                pixels.assign((size_t)dst_stride * h, 0);
-                pal.reserve((size_t)w * h);
+                size_t dst_stride = ((size_t)w + 3u) & ~3u;
+                size_t pix_bytes = dst_stride * (size_t)h;
+                if (!pixels.try_resize(pix_bytes, 0) || !pal.try_reserve((size_t)w * h)) {
+                    if (rm_i1) rm_i1->Release();
+                    return E_OUTOFMEMORY;
+                }
                 for (uint32_t y = 0; y < h; y++) {
                     uint32_t sy = want_flip ? (h - 1u - y) : y;
-                    const BYTE *srow = raw.data() + pix_off + (size_t)sy * src_stride;
+                    const BYTE *srow = raw_p + pix_off + (size_t)sy * src_stride;
                     BYTE *drow = pixels.data() + (size_t)y * dst_stride;
                     for (uint32_t x = 0; x < w; x++) {
                         BYTE b = srow[x * 3u], g = srow[x * 3u + 1u], r = srow[x * 3u + 2u];
                         drow[x] = (BYTE)pal.size();
-                        pal.push_back({ r, g, b, 1 /* D3DRMPALETTE_READONLY */ });
+                        if (!pal.try_push_back({ r, g, b, 1 /* D3DRMPALETTE_READONLY */ })) {
+                            if (rm_i1) rm_i1->Release();
+                            return E_OUTOFMEMORY;
+                        }
                     }
                 }
                 img.depth = 8;
@@ -1335,17 +1359,21 @@ public:
                 img.red_mask = 0xff; img.green_mask = 0xff; img.blue_mask = 0xff; img.alpha_mask = 0;
                 img.palette_size = (int)pal.size();
             } else {
-                uint32_t dst_stride = w * 4u;
-                pixels.resize((size_t)dst_stride * h);
+                size_t dst_stride = 0, pix_bytes = 0;
+                if (!tt::checked_mul((size_t)w, (size_t)4u, &dst_stride) || dst_stride > (size_t)INT32_MAX ||
+                    !tt::checked_mul(dst_stride, (size_t)h, &pix_bytes) || !pixels.try_resize(pix_bytes, 0)) {
+                    if (rm_i1) rm_i1->Release();
+                    return E_OUTOFMEMORY;
+                }
                 for (uint32_t y = 0; y < h; y++) {
                     uint32_t sy = want_flip ? (h - 1u - y) : y;
-                    const BYTE *srow = raw.data() + pix_off + (size_t)sy * src_stride;
+                    const BYTE *srow = raw_p + pix_off + (size_t)sy * src_stride;
                     BYTE *drow = pixels.data() + (size_t)y * dst_stride;
                     for (uint32_t x = 0; x < w; x++) {
-                        drow[x * 4u + 0u] = srow[x * 3u + 0u];
-                        drow[x * 4u + 1u] = srow[x * 3u + 1u];
-                        drow[x * 4u + 2u] = srow[x * 3u + 2u];
-                        drow[x * 4u + 3u] = 0xff;
+                        drow[(size_t)x * 4u + 0u] = srow[(size_t)x * 3u + 0u];
+                        drow[(size_t)x * 4u + 1u] = srow[(size_t)x * 3u + 1u];
+                        drow[(size_t)x * 4u + 2u] = srow[(size_t)x * 3u + 2u];
+                        drow[(size_t)x * 4u + 3u] = 0xff;
                     }
                 }
                 img.depth = 32;
@@ -1409,8 +1437,11 @@ public:
         {
             tt::ScopedLock l(st_.mu);
             if (image_ == &owned_img_) {
-                c->owned_pixels_ = owned_pixels_;
-                c->owned_pal_ = owned_pal_;
+                if (!c->owned_pixels_.try_copy_from(owned_pixels_) || !c->owned_pal_.try_copy_from(owned_pal_)) {
+                    l.unlock();
+                    c->release();
+                    return E_OUTOFMEMORY;
+                }
                 c->owned_img_ = owned_img_;
                 c->owned_img_.buffer1 = c->owned_pixels_.empty() ? nullptr : c->owned_pixels_.data();
                 c->owned_img_.palette = c->owned_pal_.empty() ? nullptr : c->owned_pal_.data();
@@ -1788,13 +1819,14 @@ public:
     }
     HRESULT WINAPI SetVertices(D3DRMGROUPINDEX id, unsigned idx, unsigned cnt, D3DRMVERTEX_ *vals) override
     {
-        if (cnt > 0x1000000u) return E_OUTOFMEMORY;
         if (cnt && !tt_probe_read_array(vals, cnt, sizeof(D3DRMVERTEX_))) return E_INVALIDARG;
         D3DRMVERTEX_ *snap = nullptr;
         if (cnt) {
-            snap = (D3DRMVERTEX_ *)malloc((size_t)cnt * sizeof(D3DRMVERTEX_));
+            size_t vbytes = 0;
+            if (!tt::checked_mul((size_t)cnt, sizeof(D3DRMVERTEX_), &vbytes)) return E_OUTOFMEMORY;
+            snap = (D3DRMVERTEX_ *)malloc(vbytes);
             if (!snap) return E_OUTOFMEMORY;
-            memcpy(snap, vals, (size_t)cnt * sizeof(D3DRMVERTEX_));
+            memcpy(snap, vals, vbytes);
         }
         HRESULT hr = D3DRM_OK_;
         {
@@ -1986,9 +2018,10 @@ static HRESULT xfile_read_source(void *source, D3DRMLOADOPTIONS flags, XBuf &out
         D3DRMLOADMEMORY_ m = *(const D3DRMLOADMEMORY_ *)source;
         if (!m.lpMemory) return E_INVALIDARG;
         if (m.dSize < 16u) return D3DRMERR_BADFILE_;
-        if (m.dSize > 64u * 1024u * 1024u) return E_OUTOFMEMORY;
+        size_t alloc_sz = 0;
+        if (!tt::checked_add<size_t>((size_t)m.dSize, 1u, &alloc_sz)) return E_OUTOFMEMORY;
         if (!tt_mem_readable(m.lpMemory, m.dSize)) return E_INVALIDARG;
-        out.data = (char *)malloc((size_t)m.dSize + 1u);
+        out.data = (char *)malloc(alloc_sz);
         if (!out.data) return E_OUTOFMEMORY;
         memcpy(out.data, m.lpMemory, m.dSize);
         out.data[m.dSize] = 0;
@@ -1997,25 +2030,36 @@ static HRESULT xfile_read_source(void *source, D3DRMLOADOPTIONS flags, XBuf &out
     }
     if (mode == D3DRMLOAD_FROMFILE_) {
         size_t slen = 0;
-        if (!source || !tt_safe_strnlen((const char *)source, 1, 4096, &slen) || slen == 0 || slen >= 4096)
+        if (!source || !tt_peek_len((const char *)source, &slen) || slen == 0)
             return E_INVALIDARG;
-        std::string wpath((const char *)source, slen);
-        char *upath = tt_win_to_unix(wpath.c_str());
+        tt::TryBuf pbuf;
+        if (!pbuf.append(source, slen) || !pbuf.append("", 1)) return E_OUTOFMEMORY;
+        char *upath = tt_win_to_unix(pbuf.data());
         if (!upath) return D3DRMERR_NOTFOUND_;
         FILE *fp = fopen(upath, "rbe");
         free(upath);
         if (!fp) return D3DRMERR_NOTFOUND_;
-        if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return D3DRMERR_BADFILE_; }
-        long sz = ftell(fp);
-        if (sz < 16 || sz > 64L * 1024L * 1024L) { fclose(fp); return sz < 16 ? D3DRMERR_BADFILE_ : E_OUTOFMEMORY; }
-        rewind(fp);
-        out.data = (char *)malloc((size_t)sz + 1u);
-        if (!out.data) { fclose(fp); return E_OUTOFMEMORY; }
-        size_t got = fread(out.data, 1, (size_t)sz, fp);
+        tt::TryBuf fbuf;
+        {
+            char chunk[2048];
+            for (;;) {
+                size_t got = fread(chunk, 1, sizeof(chunk), fp);
+                if (got && !fbuf.append(chunk, got)) { fclose(fp); return E_OUTOFMEMORY; }
+                if (got < sizeof(chunk)) {
+                    if (ferror(fp)) { fclose(fp); return D3DRMERR_BADFILE_; }
+                    break;
+                }
+            }
+        }
         fclose(fp);
-        if (got != (size_t)sz) { free(out.data); out.data = nullptr; return D3DRMERR_BADFILE_; }
-        out.data[got] = 0;
-        out.len = got;
+        if (fbuf.size() < 16) return D3DRMERR_BADFILE_;
+        size_t alloc_sz = 0;
+        if (!tt::checked_add(fbuf.size(), (size_t)1u, &alloc_sz)) return E_OUTOFMEMORY;
+        out.data = (char *)malloc(alloc_sz);
+        if (!out.data) return E_OUTOFMEMORY;
+        memcpy(out.data, fbuf.data(), fbuf.size());
+        out.data[fbuf.size()] = 0;
+        out.len = fbuf.size();
         return D3DRM_OK_;
     }
     if (mode == D3DRMLOAD_FROMRESOURCE_) {
@@ -2036,11 +2080,12 @@ static HRESULT xfile_read_source(void *source, D3DRMLOADOPTIONS flags, XBuf &out
         if (!hrsrc) return D3DRMERR_NOTFOUND_;
         DWORD sz = pSize(r.hModule, hrsrc);
         if (sz < 16u) return D3DRMERR_BADFILE_;
-        if (sz > 64u * 1024u * 1024u) return E_OUTOFMEMORY;
+        size_t alloc_sz = 0;
+        if (!tt::checked_add<size_t>((size_t)sz, 1u, &alloc_sz)) return E_OUTOFMEMORY;
         HANDLE hg = pLoad(r.hModule, hrsrc);
         void *ptr = hg ? pLock(hg) : nullptr;
         if (!ptr || !tt_mem_readable(ptr, sz)) return D3DRMERR_BADFILE_;
-        out.data = (char *)malloc((size_t)sz + 1u);
+        out.data = (char *)malloc(alloc_sz);
         if (!out.data) return E_OUTOFMEMORY;
         memcpy(out.data, ptr, sz);
         out.data[sz] = 0;
@@ -2167,7 +2212,8 @@ struct XTextParser {
     }
     bool parse_node(XNode &node, int depth)
     {
-        if (depth > 64 || ++nodes > 16384) return false;
+        (void)depth;
+        if (tt_stack_ends(65536)) return false;
         if (!read_ident(node.type)) return false;
         skip_ws();
         if (pos < len && x_is_ident0((unsigned char)s[pos])) read_ident(node.name);
@@ -2295,7 +2341,8 @@ struct XBinParser {
     }
     bool parse_body(XNode &node, int depth)
     {
-        if (depth > 64 || ++nodes > 16384) return false;
+        (void)depth;
+        if (tt_stack_ends(65536)) return false;
         while (pos < len) {
             uint16_t t = 0;
             if (!read_u16(t)) return false;
@@ -3081,10 +3128,14 @@ public:
         DWORD pos_rem = 0;
         if ((flags & D3DRMLOAD_BYNAME_) && obj_id) {
             size_t n = 0;
-            if (!tt_safe_strnlen((const char *)obj_id, 1, 4096, &n) || n >= 4096) {
+            if (!tt_peek_len((const char *)obj_id, &n)) {
                 roots_undo.end(); delete roots; self_undo.end(); release(); return E_INVALIDARG;
             }
-            name_buf.assign((const char *)obj_id, n);
+            tt::TryBuf nb;
+            if (n && !nb.append(obj_id, n)) {
+                roots_undo.end(); delete roots; self_undo.end(); release(); return E_OUTOFMEMORY;
+            }
+            name_buf.assign(nb.data() ? nb.data() : "", nb.size());
             by_name = name_buf.c_str();
         } else if ((flags & D3DRMLOAD_BYPOSITION_) && obj_id) {
             if (!tt_mem_readable(obj_id, sizeof(DWORD))) {
@@ -3276,8 +3327,10 @@ public:
         HRESULT WINAPI Save(const char *fn, DWORD, D3DRMSAVEOPTIONS) override
         {
             size_t slen = 0;
-            if (!fn || !tt_safe_strnlen(fn, 1, 4096, &slen) || slen == 0 || slen >= 4096) return D3DRMERR_BADVALUE_;
-            std::string wpath(fn, slen);
+            if (!fn || !tt_peek_len(fn, &slen) || slen == 0) return D3DRMERR_BADVALUE_;
+            tt::TryBuf pbuf;
+            if (!pbuf.append(fn, slen)) return E_OUTOFMEMORY;
+            std::string wpath(pbuf.data(), pbuf.size());
             TryVec<D3DVECTOR_> vs;
             std::vector<LoadedFace> lfs;
             std::string mname;
@@ -3335,15 +3388,15 @@ public:
         HRESULT WINAPI AddFaces(DWORD vc, D3DVECTOR_ *v, DWORD nc, D3DVECTOR_ *n, DWORD *fd, ID3DRMArray **arr) override { return b->add_faces_impl(vc, v, nc, n, fd, arr); }
         HRESULT WINAPI ReserveSpace(DWORD vc, DWORD nc, DWORD fc) override
         {
-            if (vc > 0x1000000u || nc > 0x1000000u || fc > 0x1000000u) return E_OUTOFMEMORY;
             TryVec<D3DVECTOR_> nv, nn;
             TryVec<UvPair> nuv;
             TryVec<D3DCOLOR> ncol;
             if (vc && (!nv.try_reserve(vc) || !nuv.try_reserve(vc) || !ncol.try_reserve(vc))) return E_OUTOFMEMORY;
             if (nc && !nn.try_reserve(nc)) return E_OUTOFMEMORY;
             if (fc) {
-                /* Reserve face-pointer array up to PRE_CAP without throwing bad_alloc on huge fc. */
-                void *fp = malloc((size_t)fc * sizeof(ComBox<ID3DRMFace2>));
+                size_t fbytes = 0;
+                if (!tt::checked_mul((size_t)fc, sizeof(ComBox<ID3DRMFace2>), &fbytes)) return E_OUTOFMEMORY;
+                void *fp = malloc(fbytes);
                 if (!fp) return E_OUTOFMEMORY;
                 free(fp);
             }
@@ -4287,10 +4340,14 @@ public:
         DWORD orig_pos = 0, pos_rem = 0;
         if ((flags & D3DRMLOAD_BYNAME_) && obj_id) {
             size_t n = 0;
-            if (!tt_safe_strnlen((const char *)obj_id, 1, 4096, &n) || n >= 4096) {
+            if (!tt_peek_len((const char *)obj_id, &n)) {
                 roots_undo.end(); delete roots; self_undo.end(); release(); return E_INVALIDARG;
             }
-            name_buf.assign((const char *)obj_id, n);
+            tt::TryBuf nb;
+            if (n && !nb.append(obj_id, n)) {
+                roots_undo.end(); delete roots; self_undo.end(); release(); return E_OUTOFMEMORY;
+            }
+            name_buf.assign(nb.data() ? nb.data() : "", nb.size());
             by_name = name_buf.c_str();
         } else if ((flags & D3DRMLOAD_BYPOSITION_) && obj_id) {
             if (!tt_mem_readable(obj_id, sizeof(DWORD))) {
@@ -4623,8 +4680,10 @@ public:
         HRESULT WINAPI Save(const char *fn, DWORD, D3DRMSAVEOPTIONS) override
         {
             size_t slen = 0;
-            if (!fn || !tt_safe_strnlen(fn, 1, 4096, &slen) || slen == 0 || slen >= 4096) return D3DRMERR_BADVALUE_;
-            std::string wpath(fn, slen);
+            if (!fn || !tt_peek_len(fn, &slen) || slen == 0) return D3DRMERR_BADVALUE_;
+            tt::TryBuf pbuf;
+            if (!pbuf.append(fn, slen)) return E_OUTOFMEMORY;
+            std::string wpath(pbuf.data(), pbuf.size());
             D3DRMMATRIX4D_ m{};
             std::string fname;
             {

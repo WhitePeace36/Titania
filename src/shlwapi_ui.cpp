@@ -641,9 +641,11 @@ static WINAPI DWORD tt_SHGetObjectCompatFlags(IUnknown *obj, const GUID *clsid)
     if (!clsid) {
         if (!tt_probe_com_slots(obj, {0}, false)) return 0;
         static const GUID IID_IPersist_ = { 0x0000010c, 0, 0, { 0xc0, 0, 0, 0, 0, 0, 0, 0x46 } };
+        GUID giid = IID_IPersist_;
+        asm volatile("" : "+m"(giid));
         void *p = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = obj->QueryInterface(IID_IPersist_, &p); }
+        { tt::AppCall app; qhr = obj->QueryInterface(giid, &p); }
         if (qhr < 0 || !p) return 0;
         tt::CallRefs refs;
         refs.hold(p, [](void *x) { tt::com_release_safe((IUnknown *)x); });
