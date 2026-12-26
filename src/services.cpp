@@ -2050,27 +2050,35 @@ static int spawn_host_exec(const char *host_cmd, const std::vector<std::string> 
     }
     /* System service hosts (services.exe, svchost.exe) are always 64-bit System32 on 64-bit Windows, even when
      * started by a 32-bit WOW64 process (bug: Battle.net Launcher spawned SysWOW64\services.exe/svchost.exe). */
-    char runtime[PATH_MAX] = {}, self_exe[PATH_MAX] = {};
-    if (!tt_exe_link_path("/proc/self/exe", self_exe)) return ENOENT;   /* (the environment's TITANIA32) */
+    struct SpawnPaths {
+        char runtime[PATH_MAX];
+        char self_exe[PATH_MAX];
+        char exec[PATH_MAX];
+        char cand[4][PATH_MAX];
+    };
+    std::unique_ptr<SpawnPaths> paths(new (std::nothrow) SpawnPaths());
+    if (!paths) return ENOMEM;
+    paths->runtime[0] = '\0';
+    paths->self_exe[0] = '\0';
+    paths->exec[0] = '\0';
+    if (!tt_exe_link_path("/proc/self/exe", paths->self_exe)) return ENOENT;   /* (the environment's TITANIA32) */
     bool use_64 = TT_64;
     if (!TT_64) {
         extern bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);
-        char cand[4][PATH_MAX];
         struct stat me;
         bool have_me = !stat("/proc/self/exe", &me);
-        if (tt_other_runtime_candidates(cand)) {
-            for (const auto &c : cand) {
+        if (tt_other_runtime_candidates(paths->cand)) {
+            for (const auto &c : paths->cand) {
                 if (!c[0] || access(c, X_OK)) continue;
                 struct stat st;
                 if (have_me && !stat(c, &st) && st.st_dev == me.st_dev && st.st_ino == me.st_ino) continue;
-                snprintf(runtime, sizeof runtime, "%s", c);
+                snprintf(paths->runtime, sizeof paths->runtime, "%s", c);
                 use_64 = true;
                 break;
             }
         }
     }
-    char exec[PATH_MAX];
-    const char *file = runtime[0] ? runtime : tt_runtime_exec(exec);
+    const char *file = paths->runtime[0] ? paths->runtime : tt_runtime_exec(paths->exec);
     struct HostRedirGuard {
         DWORD saved;
         explicit HostRedirGuard(bool off) : saved(tt_wow64_fsredir_off) { if (off) tt_wow64_fsredir_off = true; }
@@ -2084,7 +2092,7 @@ static int spawn_host_exec(const char *host_cmd, const std::vector<std::string> 
     std::vector<std::string> ev;
     bool has_tt32 = false;
     for (char **e = environ; *e; e++) if (keep_env(*e)) { if (!strncmp(*e, "TITANIA32=", 10)) has_tt32 = true; ev.push_back(*e); }
-    if (!TT_64 && use_64 && !has_tt32 && !strstr(self_exe, "-preloader")) ev.push_back(std::string("TITANIA32=") + self_exe);
+    if (!TT_64 && use_64 && !has_tt32 && !strstr(paths->self_exe, "-preloader")) ev.push_back(std::string("TITANIA32=") + paths->self_exe);
     ev.push_back(std::string("TITANIA_PREFIX=") + tt_prefix);
     ev.push_back("TITANIA_SERVICES_ENV=1");   /* its children's, too (proton.cpp) */
     ev.insert(ev.end(), extra_env.begin(), extra_env.end());

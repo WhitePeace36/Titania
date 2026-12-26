@@ -188,7 +188,7 @@ bool read_text(const std::string &path, std::string &out)
     out.clear();
     int fd = open_eintr(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    char buf[65536]; ssize_t n;
+    char buf[2048]; ssize_t n;
     for (;;) {
         n = read(fd, buf, sizeof buf);
         if (n < 0 && errno == EINTR) continue;

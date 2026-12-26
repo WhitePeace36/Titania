@@ -140,7 +140,7 @@ static inline bool tt_read_regular_file_buf(const char *path, Buf &out, size_t m
         return false;
     }
     if (st.st_size > 0) out.reserve((size_t)st.st_size);
-    uint8_t buf[8192];
+    uint8_t buf[2048];
     size_t total = 0;
     using Elem = typename Buf::value_type;
     for (;;) {

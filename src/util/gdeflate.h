@@ -27,6 +27,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <algorithm>
+#include <memory>
 #include <new>
 #include <vector>
 
@@ -84,6 +85,16 @@ struct HuffDec {
     uint16_t first_sym[kMaxCodeBits + 1];
     uint16_t syms[288];
     uint32_t max_bits = 0;
+
+    void clear()
+    {
+        memset(fast, 0, sizeof fast);
+        memset(count, 0, sizeof count);
+        memset(first_code, 0, sizeof first_code);
+        memset(first_sym, 0, sizeof first_sym);
+        memset(syms, 0, sizeof syms);
+        max_bits = 0;
+    }
 
     bool build(const uint8_t *lens, uint32_t num_syms, uint32_t max_allowed)
     {
@@ -261,7 +272,12 @@ static inline bool decompress_tile(const uint8_t *src, size_t src_size, uint8_t 
     r.init(src, src_size);
     size_t out_pos = 0;
     uint32_t bfinal = 0;
-    HuffDec litlen_dec, dist_dec, clen_dec;
+    struct DecompScratch { HuffDec litlen, dist, clen; };
+    std::unique_ptr<DecompScratch> sc(new (std::nothrow) DecompScratch);
+    if (!sc) return false;
+    HuffDec &litlen_dec = sc->litlen;
+    HuffDec &dist_dec = sc->dist;
+    HuffDec &clen_dec = sc->clen;
 
     do {
         r.refill_all();
@@ -349,7 +365,7 @@ static inline bool decompress_tile(const uint8_t *src, size_t src_size, uint8_t 
                 if (any_dist) {
                     if (!dist_dec.build(code_lens + nlit, ndist, kMaxCodeBits)) return false;
                 } else {
-                    dist_dec = HuffDec{};
+                    dist_dec.clear();
                 }
             }
 
@@ -633,31 +649,40 @@ static inline void encode_dist_sym(uint32_t dist, uint8_t &sym, uint16_t &ex)
 
 static inline bool encode_stored_tile(const uint8_t *src, size_t n, std::vector<uint8_t> &out)
 {
-    Stream32Writer w;
+    std::unique_ptr<Stream32Writer> w(new (std::nothrow) Stream32Writer());
+    if (!w) return false;
     size_t pos = 0;
     do {
         size_t chunk = n - pos;
         if (chunk > 65535u) chunk = 65535u;
         bool last = (pos + chunk == n);
-        w.mark_refill();
-        w.write_bits(0, last ? 1u : 0u, 3u); /* BFINAL | (BTYPE=0 << 1) */
-        w.mark_refill();
-        w.write_bits(0, (uint32_t)chunk, 16u);
+        w->mark_refill();
+        w->write_bits(0, last ? 1u : 0u, 3u); /* BFINAL | (BTYPE=0 << 1) */
+        w->mark_refill();
+        w->write_bits(0, (uint32_t)chunk, 16u);
         size_t rem = chunk;
         while (rem > 0) {
-            w.mark_refill();
+            w->mark_refill();
             size_t k = rem < kNumStreams ? rem : kNumStreams;
-            for (size_t s = 0; s < k; s++) w.write_bits((uint32_t)s, src[pos++], 8u);
+            for (size_t s = 0; s < k; s++) w->write_bits((uint32_t)s, src[pos++], 8u);
             rem -= k;
         }
     } while (pos < n);
-    return w.finish(out);
+    return w->finish(out);
 }
 
 static inline bool encode_dynamic_tile(const std::vector<LzToken> &toks, std::vector<uint8_t> &out)
 {
-    uint32_t ll_freq[kNumLitLenSyms] = {};
-    uint32_t d_freq[kNumDistSyms] = {};
+    struct DynScratch {
+        uint32_t ll_freq[kNumLitLenSyms] = {};
+        uint32_t d_freq[kNumDistSyms] = {};
+        HuffEnc cl_enc, ll_enc, d_enc;
+        Stream32Writer w;
+    };
+    std::unique_ptr<DynScratch> sc(new (std::nothrow) DynScratch());
+    if (!sc) return false;
+    uint32_t (&ll_freq)[kNumLitLenSyms] = sc->ll_freq;
+    uint32_t (&d_freq)[kNumDistSyms] = sc->d_freq;
     for (const auto &t : toks) {
         ll_freq[t.litlen]++;
         if (t.litlen > 256u) d_freq[t.dist_sym]++;
@@ -727,12 +752,14 @@ static inline bool encode_dynamic_tile(const std::vector<LzToken> &toks, std::ve
     uint32_t nclen = 19u;
     while (nclen > 4u && cl_lens[kClenOrder[nclen - 1u]] == 0) nclen--;
 
-    HuffEnc cl_enc, ll_enc, d_enc;
+    HuffEnc &cl_enc = sc->cl_enc;
+    HuffEnc &ll_enc = sc->ll_enc;
+    HuffEnc &d_enc = sc->d_enc;
     cl_enc.build_from_lens(cl_lens, 19);
     ll_enc.build_from_lens(ll_lens, nlit);
     d_enc.build_from_lens(d_lens, ndist);
 
-    Stream32Writer w;
+    Stream32Writer &w = sc->w;
     w.mark_refill();
     w.write_bits(0, 1u | (2u << 1), 3u); /* BFINAL=1, BTYPE=2 */
     w.mark_refill();
@@ -794,8 +821,9 @@ static inline bool compress_tile(const uint8_t *src, size_t n, int32_t level, st
     /* Fast hash-chain LZ77 over the 64 KiB tile */
     constexpr uint32_t kHashBits = 12u;
     constexpr uint32_t kHashSize = 1u << kHashBits;
-    int32_t head[kHashSize];
-    memset(head, -1, sizeof head);
+    std::unique_ptr<int32_t[]> head(new (std::nothrow) int32_t[kHashSize]);
+    if (!head) return false;
+    memset(head.get(), -1, kHashSize * sizeof(int32_t));
     std::vector<int32_t> prev(n, -1);
 
     uint32_t max_chain = (level == 1 /* FASTEST */) ? 4u : (level == 2 /* BEST_RATIO */) ? 48u : 16u;

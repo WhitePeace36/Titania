@@ -37,7 +37,7 @@ static inline int tt_tls_flush(SSL *ssl)
         if (sent < 0 && errno == EINTR) continue;
         /* (a peer that only asks for answers and never reads them does not get more than 1 MB of memory) */
         if (sent < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) && n < 1 << 20 ? 0 : -1;
-        char sink[16384];
+        char sink[2048];
         while (sent > 0) sent -= BIO_read(out, sink, (int)std::min<ssize_t>(sent, (ssize_t)sizeof sink));
     }
     return 1;

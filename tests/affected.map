@@ -15435,3 +15435,11 @@ tests/test_bodycam_hooks_1440.c ^test_bodycam_hooks_1440\b
 # test_nw_vm_1440: New World P0 VM noop MEM_DECOMMIT, PAGE_NOACCESS madvise, mprotect-before-madvise, FRAME_TRACE=1 fast paths
 tests/test_nw_vm_1440.c   ^test_nw_vm_1440\b
 src/kernel32_vm.cpp       ^test_nw_vm_1440\b
+# test_h16_frames_1440: Hunt-16 Stack-Guard / Large Frames (SIB-H16F-5/6/7/44/66/72)
+tests/test_h16_frames_1440.c ^test_h16_frames_1440\b
+src/util/fd_io.h          ^test_h16_frames_1440\b
+src/util/tls_out.h        ^test_h16_frames_1440\b
+src/util/gdeflate.h       ^(test_h16_frames_1440|test_p6c_dstorage_1440)\b
+src/mscms.cpp             ^test_h16_frames_1440\b
+src/redist.cpp            ^test_h16_frames_1440\b
+src/services.cpp          ^test_h16_frames_1440\b

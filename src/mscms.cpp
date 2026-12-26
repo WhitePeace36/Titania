@@ -1494,7 +1494,7 @@ static WINAPI HANDLE tt_OpenColorProfileW(const PROFILE_ *pr, DWORD access, DWOR
             if (!((BOOL (WINAPI *)(HANDLE, LONGLONG *))tt_cached_builtin(&s_size, "kernel32", "GetFileSizeEx"))(f, &n)) return nullptr;
             if (n <= 128 || n > 64 * 1024 * 1024) { tt_set_last_error(2011 /* ERROR_INVALID_PROFILE */); return nullptr; }
             auto rd_fn = (BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *))tt_cached_builtin(&s_read, "kernel32", "ReadFile");
-            BYTE chunk[65536];
+            BYTE chunk[2048];
             size_t rem = (size_t)n;
             while (rem > 0) {
                 DWORD want = rem > sizeof(chunk) ? (DWORD)sizeof(chunk) : (DWORD)rem;
