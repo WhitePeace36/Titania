@@ -2686,14 +2686,17 @@ void dng_free(const NCRYPT_ALLOC_PARA_ &mp, void *p)
 }
 
 struct DngGuestBuf {
+    BYTE *data;
     size_t len;
-    BYTE data[1];
 };
 void dng_drop_guest_buf(void *p)
 {
     auto *g = static_cast<DngGuestBuf *>(p);
-    if (g->len) OPENSSL_cleanse(g->data, g->len);
-    tt_heap_free(g);
+    if (g->data) {
+        if (g->len) tt_poke_zero(g->data, g->len);
+        tt_heap_free(g->data);
+    }
+    delete g;
 }
 
 void dng_drop_secret_vec(void *p)
@@ -3127,16 +3130,17 @@ static WINAPI LONG tt_NCryptStreamUpdate(void *h_stream, const BYTE *data, SIZE_
             rc = NTE_INVALID_PARAMETER__;
         } else {
             size_t out_len = out_buf->size();
-            auto *gb = static_cast<DngGuestBuf *>(tt_heap_alloc(offsetof(DngGuestBuf, data) + (out_len ? out_len : 1), true));
+            BYTE *gdata = static_cast<BYTE *>(tt_heap_alloc(out_len ? out_len : 1, true));
+            auto *gb = gdata ? new (std::nothrow) DngGuestBuf{ gdata, out_len } : nullptr;
             if (!gb) {
+                if (gdata) tt_heap_free(gdata);
                 rc = NTE_NO_MEMORY__;
             } else {
-                gb->len = out_len;
-                if (out_len) memcpy(gb->data, out_buf->data(), out_len);
+                if (out_len) memcpy(gdata, out_buf->data(), out_len);
                 dng_drop_secret_vec(out_buf);
                 out_buf = nullptr;
                 tt::UnwindUndo gb_undo(gb, dng_drop_guest_buf, true);
-                { tt::AppCall app; rc = cb(cb_ctx, gb->data, (SIZE_T)out_len, TRUE); }
+                { tt::AppCall app; rc = cb(cb_ctx, gdata, (SIZE_T)out_len, TRUE); }
                 gb_undo.end();
                 dng_drop_guest_buf(gb);
             }

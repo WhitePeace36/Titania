@@ -376,6 +376,8 @@ typedef struct {
     SIZE_T len;
     int calls;
     int non_guest_ptrs;
+    int non_heap_base;
+    int throw_seh;
 } StreamCap;
 
 static LONG WINAPI stream_cb(void *ctx, const BYTE *data, SIZE_T cb, BOOL is_final)
@@ -384,6 +386,11 @@ static LONG WINAPI stream_cb(void *ctx, const BYTE *data, SIZE_T cb, BOOL is_fin
     (void)is_final;
     cap->calls++;
     if (!is_guest_vm(data)) cap->non_guest_ptrs++;
+    if (!data || HeapSize(GetProcessHeap(), 0, data) == (SIZE_T)-1) cap->non_heap_base++;
+    if (cap->throw_seh) {
+        cap->throw_seh = 0;
+        RaiseException(0xE0170003u, 0, 0, NULL);
+    }
     if (cb > 0) {
         BYTE *nb = (BYTE *)realloc(cap->buf, cap->len + cb);
         if (!nb) return (LONG)0x8009000EL;
@@ -466,21 +473,52 @@ static void test_ncrypt_dpapi_ng(void)
         CHECK(fnOpenProt(hdesc, 0, NULL, &si, &hs) == 0 && hs, "NCryptStreamOpenToProtect mode=%d", empty_mode);
         CHECK(fnStreamUpd(hs, msg, msg_len, TRUE) == 0, "NCryptStreamUpdate protect mode=%d", empty_mode);
         fnStreamClose(hs);
-        CHECK(enc.calls == 1 && enc.non_guest_ptrs == 0 && enc.len > 0,
-              "H17G-6 stream protect guest ptr mode=%d calls=%d bad=%d len=%zu",
-              empty_mode, enc.calls, enc.non_guest_ptrs, (size_t)enc.len);
+        CHECK(enc.calls == 1 && enc.non_guest_ptrs == 0 && enc.non_heap_base == 0 && enc.len > 0,
+              "H17G-6 stream protect guest ptr mode=%d calls=%d bad=%d nhb=%d len=%zu",
+              empty_mode, enc.calls, enc.non_guest_ptrs, enc.non_heap_base, (size_t)enc.len);
 
         si.pvCallbackCtxt = &dec;
         hs = NULL;
         CHECK(fnOpenUnprot(&si, 0, NULL, &hs) == 0 && hs, "NCryptStreamOpenToUnprotect mode=%d", empty_mode);
         CHECK(fnStreamUpd(hs, enc.buf, enc.len, TRUE) == 0, "NCryptStreamUpdate unprotect mode=%d", empty_mode);
         fnStreamClose(hs);
-        CHECK(dec.calls == 1 && dec.non_guest_ptrs == 0 && dec.len == msg_len &&
+        CHECK(dec.calls == 1 && dec.non_guest_ptrs == 0 && dec.non_heap_base == 0 && dec.len == msg_len &&
               (msg_len == 0 || memcmp(dec.buf, msg, msg_len) == 0),
-              "H17G-6 stream unprotect guest ptr mode=%d calls=%d bad=%d len=%zu",
-              empty_mode, dec.calls, dec.non_guest_ptrs, (size_t)dec.len);
+              "H17G-6 stream unprotect guest ptr mode=%d calls=%d bad=%d nhb=%d len=%zu",
+              empty_mode, dec.calls, dec.non_guest_ptrs, dec.non_heap_base, (size_t)dec.len);
         free(enc.buf);
         free(dec.buf);
+    }
+
+    /* 1b. NCryptStreamUpdate callback SEH unwind + clean recovery on subsequent stream call */
+    {
+        const BYTE msg[] = "stream-seh-unwind-1440";
+        StreamCap cap = {0};
+        cap.throw_seh = 1;
+        NCRYPT_STREAM_INFO_T si = { stream_cb, &cap };
+        void *hs = NULL;
+        CHECK(fnOpenProt(hdesc, 0, NULL, &si, &hs) == 0 && hs, "NCryptStreamOpenToProtect SEH");
+        int caught = CATCH_CUSTOM_SEH(fnStreamUpd(hs, msg, sizeof(msg) - 1, TRUE));
+        CHECK(caught && g_exc_code == 0xE0170003u, "H17G-6 NCryptStreamUpdate SEH unwind caught=%d code=0x%lx",
+              caught, (unsigned long)g_exc_code);
+        CHECK(cap.non_guest_ptrs == 0 && cap.non_heap_base == 0, "H17G-6 stream SEH cb saw guest heap base");
+        fnStreamClose(hs);
+
+        /* Follow-up normal stream protect + unprotect succeeds cleanly */
+        StreamCap enc2 = {0}, dec2 = {0};
+        si.pvCallbackCtxt = &enc2;
+        hs = NULL;
+        CHECK(fnOpenProt(hdesc, 0, NULL, &si, &hs) == 0 && hs, "post-SEH stream protect open");
+        CHECK(fnStreamUpd(hs, msg, sizeof(msg) - 1, TRUE) == 0 && enc2.len > 0, "post-SEH stream protect update");
+        fnStreamClose(hs);
+        si.pvCallbackCtxt = &dec2;
+        hs = NULL;
+        CHECK(fnOpenUnprot(&si, 0, NULL, &hs) == 0 && hs, "post-SEH stream unprotect open");
+        CHECK(fnStreamUpd(hs, enc2.buf, enc2.len, TRUE) == 0 && dec2.len == sizeof(msg) - 1 &&
+              memcmp(dec2.buf, msg, dec2.len) == 0, "post-SEH stream unprotect roundtrip");
+        fnStreamClose(hs);
+        free(enc2.buf);
+        free(dec2.buf);
     }
 
     /* Prepare a sealed blob for UnprotectSecret tests */
