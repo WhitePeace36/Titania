@@ -5470,10 +5470,6 @@ public:
             if (rows) *rows = cached;
             return S_OK;
         }
-        struct PosRowGuard {
-            IRowsetLocate_ *loc;
-            ULONG_PTR hrow;
-        } pg{ nullptr, 0 };
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
@@ -5484,8 +5480,13 @@ public:
             return S_OK;
         }
         hold_com_safe(refs, loc);
-        pg.loc = loc;
-        refs.hold(&pg, [](void *p) {
+        struct PosRowGuard {
+            IRowsetLocate_ *loc;
+            ULONG_PTR hrow;
+        };
+        auto *pg = new (std::nothrow) PosRowGuard{ loc, 0 };
+        if (!pg) return E_OUTOFMEMORY;
+        refs.hold(pg, [](void *p) {
             auto *g = static_cast<PosRowGuard *>(p);
             if (g->hrow) {
                 ULONG_PTR hr_v = g->hrow;
@@ -5493,6 +5494,7 @@ public:
                 tt::AppCall app;
                 g->loc->ReleaseRows(1, &hr_v, nullptr, nullptr, nullptr);
             }
+            delete g;
         });
         ULONG_PTR bm_acc = ensure_bm_acc();
         BYTE first_bm = 1 /* DBBMK_FIRST */;
@@ -5512,14 +5514,14 @@ public:
             if (hr < 0 || got == 0) break;
             if (!rgh || !tt_mem_readable(rgh, sizeof(ULONG_PTR))) break;
             ULONG_PTR cur_hrow = rgh[0];
-            pg.hrow = cur_hrow;
+            pg->hrow = cur_hrow;
             total += got;
             if (bm_acc) {
                 BmRowBuf_ bbuf{};
                 { tt::AppCall app; loc->GetData(cur_hrow, bm_acc, &bbuf); }
                 cur_bm = bbuf.val;
             }
-            pg.hrow = 0;
+            pg->hrow = 0;
             { tt::AppCall app; loc->ReleaseRows(got, rgh, nullptr, nullptr, nullptr); }
             if (!bm_acc) break;
         }
