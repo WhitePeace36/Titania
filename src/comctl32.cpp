@@ -19,6 +19,7 @@
 #include "util/stdcall_takes.h"
 #include "util/endian.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
 #include "util/code_ptr.h"
 #include "util/com_slots.h"
 #include "util/str_conv.h"
@@ -2454,6 +2455,7 @@ void *tt_comctl32_syslink_proc(void)
 }
 bool tt_comctl32_register(const WCHAR *name)
 {
+    if (!name || (uintptr_t)name < 0x10000u) return false;
     bool v6 = comctl_v6_active();
     for (size_t idx = 0; idx < sizeof(class_names) / sizeof(*class_names); idx++) {
         const char *n = class_names[idx];
@@ -3356,6 +3358,7 @@ static WINAPI int tt_ImageList_ReplaceIcon(void *h, int i, HANDLE icon)
     typedef HANDLE (WINAPI *ci_t)(HANDLE);
     static void *ci_slot_; ci_t const ci = (ci_t)tt_cached_builtin(&ci_slot_, "user32", "CopyIcon");
     HANDLE copy = ci ? ci(icon) : icon;   /* the list owns a copy; the caller may destroy its icon */
+    if (ci && !copy) return -1;
     image im; im.icon = copy;
     if (i < 0) { p->images.push_back(im); il_grow_max(p, p->images.size()); p->atlas_dirty = true; return (int)p->images.size() - 1; }
     destroy_icon(p->images[(size_t)i].icon);
@@ -4447,7 +4450,10 @@ static INT_PTR WINAPI td_dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case TD_TDM_NAVIGATE_PAGE: {
         td_state *st = get_st(h);
         const TASKDIALOGCONFIG_ *nc = (const TASKDIALOGCONFIG_ *)lp;
-        if (!st || st->ended || !nc || !tt_mem_readable(nc, sizeof *nc)) return TRUE;
+        if (!st || st->ended || !nc || !tt_mem_readable(nc, sizeof(UINT))) return TRUE;
+        UINT cb = 0;
+        memcpy(&cb, nc, sizeof cb);
+        if (cb != sizeof(TASKDIALOGCONFIG_) || !tt_mem_readable(nc, sizeof(TASKDIALOGCONFIG_))) return TRUE;
         td_state next;
         if (!td_populate_state(next, nc)) return TRUE;
         if (st->has_timer) {
@@ -5873,11 +5879,8 @@ void il_unwind_release_iml(void *p)
     if (p) iml_Release((com_IImageList *)p);
 }
 
-HRESULT il_write_stream(void *h, DWORD dwFlags, void *pstm_ptr)
+HRESULT il_write_stream_body(void *h, DWORD dwFlags, com_IStream *stm)
 {
-    if (dwFlags != ILP_NORMAL_ && dwFlags != ILP_DOWNLEVEL_) return E_INVALIDARG;
-    com_IStream *stm = (com_IStream *)pstm_ptr;
-    if (!tt_probe_com_slots(stm, { 4 }, false)) return E_INVALIDARG;
     imagelist *p = il(h);
     if (!p) return E_INVALIDARG;
 
@@ -5989,8 +5992,6 @@ HRESULT il_write_stream(void *h, DWORD dwFlags, void *pstm_ptr)
 
     tt::UnwindUndo color_undo(color_dib, il_unwind_del_obj);
     tt::UnwindUndo mask_undo(mask_dib, il_unwind_del_obj);
-    com_IImageList *keep = iml_retain_handle(h);   /* the stream is the program's: its Write can destroy the list */
-    tt::UnwindUndo keep_undo(keep, il_unwind_release_iml);
     HRESULT hr = stm_write_all_hr(stm, &hdr, sizeof(hdr));
     if (hr >= 0) {
         uint16_t out_bpp = (uint16_t)il_effective_bpp(p->flags);
@@ -6005,12 +6006,25 @@ HRESULT il_write_stream(void *h, DWORD dwFlags, void *pstm_ptr)
         for (int i = 0; i < 11; i++) ext.overlay[i] = (int16_t)p->overlay[i + 5];
         hr = stm_write_all_hr(stm, &ext, sizeof(ext));
     }
-    keep_undo.end();
-    if (keep) iml_Release(keep);
     mask_undo.end();
     if (mask_dib) pDo(mask_dib);
     color_undo.end();
     pDo(color_dib);
+    return hr;
+}
+
+HRESULT il_write_stream(void *h, DWORD dwFlags, void *pstm_ptr)
+{
+    if (dwFlags != ILP_NORMAL_ && dwFlags != ILP_DOWNLEVEL_) return E_INVALIDARG;
+    com_IStream *stm = (com_IStream *)pstm_ptr;
+    if (!tt_probe_com_slots(stm, { 4 }, false)) return E_INVALIDARG;
+    /* Retain the imagelist handle before reading any fields: another thread or stream::Write can destroy it. */
+    com_IImageList *keep = iml_retain_handle(h);
+    if (!keep) return E_INVALIDARG;
+    tt::UnwindUndo keep_undo(keep, il_unwind_release_iml);
+    HRESULT hr = il_write_stream_body(h, dwFlags, stm);
+    keep_undo.end();
+    iml_Release(keep);
     return hr;
 }
 
@@ -7196,14 +7210,17 @@ static WINAPI HRESULT tt_DllInstall_comctl32(BOOL, LPCWSTR) { return S_OK; }
 
 static WINAPI BOOL tt_RegisterClassNameW(LPCWSTR lpClassName)
 {
-    if (!lpClassName) return FALSE;
-    tt_comctl32_register(lpClassName);
+    if (!lpClassName || (uintptr_t)lpClassName < 0x10000u) return FALSE;
+    std::u16string local_name;
+    if (!tt_read_guest_wstr(lpClassName, local_name, 256, false)) return FALSE;
+    const WCHAR *name = (const WCHAR *)local_name.c_str();
+    tt_comctl32_register(name);
     struct WNDCLASSW_ { UINT style; WNDPROC_ proc; int cbClsExtra, cbWndExtra; HINSTANCE inst; HANDLE icon, cursor, brush; const WCHAR *menu, *name; };
     typedef BOOL (WINAPI *gci_t)(HINSTANCE, LPCWSTR, WNDCLASSW_ *);
     auto pGci = u32<gci_t>("GetClassInfoW");
     DWORD saved = tt_get_last_error();
     WNDCLASSW_ wc = {};
-    if (pGci && pGci(NULL, lpClassName, &wc)) return TRUE;
+    if (pGci && pGci(NULL, name, &wc)) return TRUE;
     tt_set_last_error(saved);
     return FALSE;
 }
@@ -7428,23 +7445,24 @@ static_assert(sizeof(READERMODEINFO_cc) == (TT_64 ? 56 : 28), "READERMODEINFO la
 
 static WINAPI void tt_DoReaderMode(const READERMODEINFO_cc *prmi)
 {
-    if (!prmi || !tt_mem_readable(prmi, sizeof(*prmi))) {
+    READERMODEINFO_cc local = {};
+    if (!prmi || !tt_peek_copy(&local, prmi, sizeof(local))) {
         ULONG_PTR info[2] = { 0u, (ULONG_PTR)prmi };
         tt_RaiseException(0xC0000005u, 0, 2, info);
         return;
     }
-    if (prmi->cbSize != sizeof(*prmi) || !prmi->hwnd) return;
-    if (!tt_window_get(prmi->hwnd)) {
+    if (local.cbSize != sizeof(local) || !local.hwnd) return;
+    if (!tt_window_get(local.hwnd)) {
         tt_set_last_error(1400u /* ERROR_INVALID_WINDOW_HANDLE */);
         return;
     }
-    if (!prmi->pfnScroll || !tt_code_callable(prmi->pfnScroll)) {
-        ULONG_PTR info[2] = { 0u, (ULONG_PTR)prmi->pfnScroll };
+    if (!local.pfnScroll || !tt_code_callable(local.pfnScroll)) {
+        ULONG_PTR info[2] = { 0u, (ULONG_PTR)local.pfnScroll };
         tt_RaiseException(0xC0000005u, 0, 2, info);
         return;
     }
-    if (prmi->prc && !tt_mem_readable(prmi->prc, 16)) {
-        ULONG_PTR info[2] = { 0u, (ULONG_PTR)prmi->prc };
+    if (local.prc && !tt_mem_readable(local.prc, 16)) {
+        ULONG_PTR info[2] = { 0u, (ULONG_PTR)local.prc };
         tt_RaiseException(0xC0000005u, 0, 2, info);
         return;
     }

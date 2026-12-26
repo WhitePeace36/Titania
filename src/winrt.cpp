@@ -389,6 +389,7 @@ HRESULT WINAPI RestrictedTearOff::GetReference(BSTR_ *ref)
 }
 
 void set_error_slot(tt::IUnknown *u) { api<HRESULT (WINAPI *)(ULONG, tt::IUnknown *)>("ole32", "SetErrorInfo")(0, u); }
+void winrt_rel_restricted(void *p) { if (p) static_cast<RestrictedError *>(p)->Release(); }
 /* the message is cut at 512 characters (Windows' limit) */
 BOOL originate(HRESULT hr, const WCHAR *msg, uint32_t len, tt::IUnknown *language = nullptr)
 {
@@ -400,6 +401,7 @@ BOOL originate(HRESULT hr, const WCHAR *msg, uint32_t len, tt::IUnknown *languag
         return TRUE;   /* reported, but not kept */
     RestrictedError *e = new (std::nothrow) RestrictedError();
     if (!e) return FALSE;
+    tt::UnwindUndo e_undo(e, winrt_rel_restricted);
     e->hr = hr;
     e->desc = system_text(hr);
     if (msg && len) e->restricted.assign((const char16_t *)msg, len > 512 ? 512 : len);
@@ -414,6 +416,7 @@ BOOL originate(HRESULT hr, const WCHAR *msg, uint32_t len, tt::IUnknown *languag
         }
     }
     set_error_slot(static_cast<IErrorInfo_ *>(e));
+    e_undo.end();
     e->Release();
     return TRUE;
 }
@@ -459,15 +462,19 @@ static WINAPI HRESULT tt_SetRestrictedErrorInfo(IRestrictedErrorInfo_ *e)
     HRESULT qh;
     { tt::AppCall call; qh = e->QueryInterface(IID_IErrorInfo_, &ei); }
     if (qh == S_OK && ei) {
+        tt::UnwindUndo ei_undo(ei, tt_com_safe_release);
         set_error_slot((tt::IUnknown *)ei);
+        ei_undo.end();
         tt_com_safe_release(ei);
         return S_OK;
     }
     RestrictedError *w = new (std::nothrow) RestrictedError();
     if (!w) return E_OUTOFMEMORY;
+    tt::UnwindUndo w_undo(w, winrt_rel_restricted);
     { tt::AppCall call; e->AddRef(); }
     w->app = e;
     set_error_slot(static_cast<IErrorInfo_ *>(w));
+    w_undo.end();
     w->Release();
     return S_OK;
 }

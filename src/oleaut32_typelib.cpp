@@ -1116,7 +1116,15 @@ HRESULT WINAPI TypeInfoImpl::GetFuncDesc(UINT i, FUNCDESC **out)
             PARAMDESCEX *x = (PARAMDESCEX *)p; p += al(sizeof(PARAMDESCEX));
             x->cBytes = sizeof(PARAMDESCEX);
             tt_VariantInit(&x->varDefaultValue);
-            tt_VariantCopy(&x->varDefaultValue, &pa.def);
+            HRESULT vhr = tt_VariantCopy(&x->varDefaultValue, &pa.def);
+            if (vhr < 0) {
+                for (size_t j = 0; j < k; j++) {
+                    PARAMDESCEX *px = d->lprgelemdescParam[j].paramdesc.pparamdescex;
+                    if (px) tt_VariantClear(&px->varDefaultValue);
+                }
+                tt_heap_free(d);
+                return vhr;
+            }
             e.paramdesc.pparamdescex = x;
         }
     }
@@ -1145,7 +1153,8 @@ HRESULT WINAPI TypeInfoImpl::GetVarDesc(UINT i, VARDESC **out)
     if (v.varkind == VAR_CONST) {
         d->lpvarValue = (VARIANT *)p;
         tt_VariantInit(d->lpvarValue);
-        tt_VariantCopy(d->lpvarValue, &v.value);
+        HRESULT vhr = tt_VariantCopy(d->lpvarValue, &v.value);
+        if (vhr < 0) { tt_heap_free(d); return vhr; }
     } else d->oInst = v.oInst;
     p += al(sizeof(VARIANT));
     td_copy(d->elemdescVar.tdesc, v.td, p);
@@ -2049,8 +2058,52 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
         }
         return DISP_E_BADPARAMCOUNT;
     }
-    std::vector<int> src(np, -1);   /* the rgvarg index of each parameter */
-    SAFEARRAY *vararg_sa = nullptr;
+    struct InvokeState {
+        std::vector<int> src;
+        std::vector<Slot> sl;
+        std::vector<VARTYPE> vts;
+        std::vector<VARIANT *> ptrs;
+        SAFEARRAY *vararg_sa = nullptr;
+        IRecordInfo *rv_rec = nullptr;
+        void *rv_rec_mem = nullptr;
+    };
+    auto cleanup_invoke = [](void *p) {
+        auto *ist = (InvokeState *)p;
+        if (!ist) return;
+        if (ist->rv_rec) {   /* not handed out: the (cleared) record goes */
+            IRecordInfo *rec = ist->rv_rec;
+            void *mem = ist->rv_rec_mem;
+            ist->rv_rec = nullptr;
+            ist->rv_rec_mem = nullptr;
+            rec->RecordDestroy(mem);   /* review 164 F6: what a failed callee left in it, too */
+            rec->Release();
+        }
+        for (Slot &s : ist->sl) {
+            tt_VariantClear(&s.tmp);
+            tt::IUnknown *q = s.qi; s.qi = nullptr;
+            tt::com_release_safe(q);
+            tt::IUnknown *in = s.iface_in; s.iface_in = nullptr;
+            tt::com_release_safe(in);
+        }
+        if (ist->vararg_sa) {
+            SAFEARRAY *sa = ist->vararg_sa;
+            ist->vararg_sa = nullptr;
+            fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy")(sa);
+        }
+        delete ist;
+    };
+    InvokeState *ist = new (std::nothrow) InvokeState();
+    if (!ist) return E_OUTOFMEMORY;
+    tt::UnwindUndo ist_undo(ist, cleanup_invoke);
+    struct InvokeClean {
+        InvokeState *st;
+        tt::UnwindUndo *u;
+        void (*cb)(void *);
+        ~InvokeClean() { if (st) { u->end(); cb(st); } }
+    } invoke_clean{ ist, &ist_undo, cleanup_invoke };
+
+    ist->src.assign(np, -1);   /* the rgvarg index of each parameter */
+    std::vector<int> &src = ist->src;
     VARIANT vararg_var; tt_VariantInit(&vararg_var);
     if (is_vararg) {
         size_t fixed = nin - 1;
@@ -2059,18 +2112,18 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
             if (is_in(a)) src[a] = (int)(dp->cArgs - 1 - k++);
         UINT extra = dp->cArgs > fixed ? (UINT)(dp->cArgs - fixed) : 0;
         if (!extra) {
-            HRESULT ahr = fn<HRESULT (WINAPI *)(UINT, SAFEARRAY **)>("oleaut32", "SafeArrayAllocDescriptor")(1, &vararg_sa);
-            if (ahr < 0 || !vararg_sa) return ahr < 0 ? ahr : E_OUTOFMEMORY;
+            HRESULT ahr = fn<HRESULT (WINAPI *)(UINT, SAFEARRAY **)>("oleaut32", "SafeArrayAllocDescriptor")(1, &ist->vararg_sa);
+            if (ahr < 0 || !ist->vararg_sa) return ahr < 0 ? ahr : E_OUTOFMEMORY;
         } else {
-            vararg_sa = fn<SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG)>("oleaut32", "SafeArrayCreateVector")(VT_VARIANT, 0, extra);
-            if (!vararg_sa) return E_OUTOFMEMORY;
+            ist->vararg_sa = fn<SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG)>("oleaut32", "SafeArrayCreateVector")(VT_VARIANT, 0, extra);
+            if (!ist->vararg_sa) return E_OUTOFMEMORY;
             for (UINT i = 0; i < extra; i++) {
-                HRESULT chr = tt_VariantCopyInd(&((VARIANT *)vararg_sa->pvData)[i], &dp->rgvarg[extra - 1 - i]);
-                if (chr < 0) { fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy")(vararg_sa); return chr; }
+                HRESULT chr = tt_VariantCopyInd(&((VARIANT *)ist->vararg_sa->pvData)[i], &dp->rgvarg[extra - 1 - i]);
+                if (chr < 0) return chr;
             }
         }
         vararg_var.vt = VT_ARRAY | VT_VARIANT;
-        vararg_var.parray = vararg_sa;
+        vararg_var.parray = ist->vararg_sa;
     } else {
         for (UINT i = 0; i < dp->cNamedArgs; i++) {
             DISPID nd = dp->rgdispidNamedArgs[i];
@@ -2086,12 +2139,14 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
             if (is_in(a) && src[a] == -1) src[a] = (int)(dp->cArgs - 1 - k++);
         if (k < npos) return DISP_E_BADPARAMCOUNT;
     }
-    std::vector<Slot> sl(np);
-    std::vector<VARTYPE> vts(np);
-    std::vector<VARIANT *> ptrs(np);
+    ist->sl.resize(np);
+    ist->vts.resize(np);
+    ist->ptrs.resize(np);
+    std::vector<Slot> &sl = ist->sl;
+    std::vector<VARTYPE> &vts = ist->vts;
+    std::vector<VARIANT *> &ptrs = ist->ptrs;
     VARIANT rv; tt_VariantInit(&rv);
     VARTYPE rv_vt = VT_EMPTY;
-    IRecordInfo *rv_rec = nullptr;   /* a record retval's type (rv.rec.pvRecord: its memory) */
     bool rv_variant = false, has_rv = false;
     HRESULT hr = S_OK;
     for (size_t a = 0; a < np; a++) {
@@ -2121,8 +2176,12 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
             ITypeInfo *rti = nullptr;
             hr = resolve(ti, *p.td.lptdesc, r, 0, &rti);
             if (hr >= 0 && r.vt == VT_RECORD) {   /* a UDT: the callee fills a record of the type's size (review 110-2 F3) */
-                hr = rti ? tt_GetRecordInfoFromTypeInfo(rti, &rv_rec) : DISP_E_BADVARTYPE;   /* (a union has none) */
-                if (hr >= 0 && !(rv.rec.pvRecord = rv_rec->RecordCreate())) hr = E_OUTOFMEMORY;
+                hr = rti ? tt_GetRecordInfoFromTypeInfo(rti, &ist->rv_rec) : DISP_E_BADVARTYPE;   /* (a union has none) */
+                if (hr >= 0) {
+                    rv.rec.pvRecord = ist->rv_rec->RecordCreate();
+                    ist->rv_rec_mem = rv.rec.pvRecord;
+                    if (!rv.rec.pvRecord) hr = E_OUTOFMEMORY;
+                }
             }
             tt::com_release_safe(rti);
             if (hr < 0) break;
@@ -2172,38 +2231,41 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
         if (called && hr >= 0) {
             for (Slot &s : sl) {
                 if (!s.iface_wb) continue;
-                if (s.iface_in_flag && s.iface_cell == s.iface_in) {
-                    tt::com_release_safe(s.iface_in);
+                tt::IUnknown *in = s.iface_in;
+                tt::IUnknown *cell = s.iface_cell;
+                tt::IUnknown **wb_slot = s.iface_wb;
+                s.iface_in = nullptr;
+                s.iface_cell = nullptr;
+                s.iface_wb = nullptr;
+                if (s.iface_in_flag && cell == in) {
+                    tt::com_release_safe(in);
                 } else {
                     if (s.iface_out_flag) {
                         if (s.iface_in_flag) {
                             tt::IUnknown *old_u = nullptr;
-                            if (tt_peek_copy(&old_u, s.iface_wb, sizeof(old_u)) && old_u)
+                            if (tt_peek_copy(&old_u, wb_slot, sizeof(old_u)) && old_u)
                                 tt::com_release_safe(old_u);
                         }
-                        tt_poke(s.iface_wb, (tt::IUnknown *)nullptr);
-                        if (s.iface_cell) {
+                        tt_poke(wb_slot, (tt::IUnknown *)nullptr);
+                        if (cell) {
                             const GUID &back_iid = s.iface_want_disp ? IID_IDispatch_ : IID_IUnknown;
                             tt::IUnknown *wb = nullptr;
                             HRESULT qhr = E_FAIL;
-                            if (tt_probe_com_slots(s.iface_cell, { 0 })) {
+                            if (tt_probe_com_slots(cell, { 0 })) {
                                 tt::AppCall app;
-                                qhr = s.iface_cell->QueryInterface(back_iid, (void **)&wb);
+                                qhr = cell->QueryInterface(back_iid, (void **)&wb);
                             }
                             if (qhr >= 0 && wb) {
-                                tt_poke(s.iface_wb, wb);
-                                tt::com_release_safe(s.iface_cell);
+                                tt_poke(wb_slot, wb);
+                                tt::com_release_safe(cell);
                             } else {
-                                tt_poke(s.iface_wb, s.iface_cell);
+                                tt_poke(wb_slot, cell);
                             }
                         }
-                    } else if (s.iface_cell) {
-                        tt::com_release_safe(s.iface_cell);
+                    } else if (cell) {
+                        tt::com_release_safe(cell);
                     }
                 }
-                s.iface_in = nullptr;
-                s.iface_cell = nullptr;
-                s.iface_wb = nullptr;
             }
         }
         if (hr >= 0 && f->ret.vt == VT_HRESULT) {
@@ -2212,7 +2274,7 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
                 if (!rv_variant) rv.vt = VT_EMPTY;
                 hr = DISP_E_EXCEPTION;
             } else if (has_rv && !rv_variant) {
-                if (rv_vt == VT_RECORD) { rv.rec.pRecInfo = (tt::IUnknown *)rv_rec; rv_rec = nullptr; }   /* the VARIANT owns both */
+                if (rv_vt == VT_RECORD) { rv.rec.pRecInfo = (tt::IUnknown *)ist->rv_rec; ist->rv_rec = nullptr; ist->rv_rec_mem = nullptr; }   /* the VARIANT owns both */
                 rv.vt = rv_vt;
                 if ((hr = automation_string(&rv)) < 0) tt_VariantClear(&rv);
                 else if (res) *res = rv; else tt_VariantClear(&rv);
@@ -2223,16 +2285,6 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
             else tt_VariantClear(&out);
         }
     }
-    if (rv_rec) {   /* not handed out: the (cleared) record goes */
-        rv_rec->RecordDestroy(rv.rec.pvRecord);   /* review 164 F6: what a failed callee left in it, too */
-        rv_rec->Release();
-    }
-    for (Slot &s : sl) {
-        tt_VariantClear(&s.tmp);
-        tt::com_release_safe(s.qi);
-        tt::com_release_safe(s.iface_in);
-    }
-    if (vararg_sa) fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy")(vararg_sa);
     return hr;
 }
 

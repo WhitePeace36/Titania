@@ -11,6 +11,7 @@
 #include "com.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
 #include "util/code_ptr.h"
 #include "util/host_name.h"
 #include "util/win_path.h"
@@ -63,17 +64,19 @@ static WINAPI void *tt_ILCreateFromPathW(const WCHAR *path)
 {
     size_t len = 0;
     if (!path || !tt_safe_cwcsnlen(path, 32768, &len)) return nullptr;
-    if (!len || (len >= 2 && path[0] == ':' && path[1] == ':')) {   /* "" = Desktop, "::{CLSID}" = a shell folder */
+    wstr local(len, 0);
+    if (len && !tt_peek_copy(&local[0], path, len * sizeof(WCHAR))) return nullptr;
+    if (!len || (len >= 2 && local[0] == ':' && local[1] == ':')) {   /* "" = Desktop, "::{CLSID}" = a shell folder */
         void *pidl = nullptr;
         auto fn = (HRESULT (WINAPI *)(const WCHAR *, void *, void **, ULONG, ULONG *))tt_builtin_lookup("shell32", "SHParseDisplayName");
-        if (fn && fn(path, nullptr, &pidl, 0, nullptr) >= 0 && pidl) { tt_set_last_error(0); return pidl; }
+        if (fn && fn(local.c_str(), nullptr, &pidl, 0, nullptr) >= 0 && pidl) { tt_set_last_error(0); return pidl; }
         return nullptr;
     }
     /* the shell parses item by item and there is no item named ".." (Win11: a "x\..\y" path gives NULL) */
     for (size_t i = 0; i + 1 < len; i++)
-        if (path[i] == '.' && path[i + 1] == '.' && (!i || path[i - 1] == '\\' || path[i - 1] == '/') &&
-            (i + 2 == len || path[i + 2] == '\\' || path[i + 2] == '/')) return nullptr;
-    wstr f = full_path(path);
+        if (local[i] == '.' && local[i + 1] == '.' && (!i || local[i - 1] == '\\' || local[i - 1] == '/') &&
+            (i + 2 == len || local[i + 2] == '\\' || local[i + 2] == '/')) return nullptr;
+    wstr f = full_path(local.c_str());
     if (!exists(f)) return nullptr;
     return pidl_for(f);
 }
@@ -81,7 +84,9 @@ static WINAPI void *tt_ILCreateFromPathA(const char *path)
 {
     size_t len = 0;
     if (!path || !tt_safe_cstrnlen(path, 32768, &len)) return nullptr;
-    wstr w = to_wa(path);
+    std::string local(len, '\0');
+    if (len && !tt_peek_copy(&local[0], path, len)) return nullptr;
+    wstr w = to_wa(local);
     return tt_ILCreateFromPathW(w.c_str());
 }
 static WINAPI BOOL tt_SHGetPathFromIDListEx(const void *pidl, WCHAR *out, DWORD n, int flags)
@@ -1496,7 +1501,9 @@ static WINAPI short tt_GetFileTitleA(const char *file, char *buf, WORD n)
 {
     size_t len = 0;
     if (!file || !tt_safe_cstrnlen(file, 32768, &len) || len == 0) return -10;
-    wstr wf = to_wa(file);
+    std::string local(len, '\0');
+    if (!tt_peek_copy(&local[0], file, len)) return -10;
+    wstr wf = to_wa(local);
     wstr name = file_title_name(wf);
     std::string a = to_a(name.c_str());
     size_t need = a.size() + 1;

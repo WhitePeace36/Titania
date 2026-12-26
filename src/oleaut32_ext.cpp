@@ -3401,13 +3401,39 @@ struct DispTypeInfoImpl final : ITypeInfo {
             if (m.dispid == memid && (m.wFlags & wFlags)) {
                 UINT n = (UINT)m.params.size();
                 if (pDispParams->cArgs != n) return (HRESULT)0x8002000E; /* DISP_E_BADPARAMCOUNT */
-                std::vector<VARIANT> coerced(n);
-                std::vector<VARIANT> pass(n);
-                std::vector<VARIANT *> argp(n);
-                std::vector<VARTYPE> vts(n);
+                struct DispInvokeState {
+                    std::vector<VARIANT> coerced;
+                    std::vector<VARIANT> pass;
+                    std::vector<VARIANT *> argp;
+                    std::vector<VARTYPE> vts;
+                    explicit DispInvokeState(UINT n) : coerced(n), pass(n), argp(n), vts(n)
+                    {
+                        for (UINT i = 0; i < n; i++) {
+                            tt_VariantInit(&coerced[i]);
+                            tt_VariantInit(&pass[i]);
+                        }
+                    }
+                };
+                auto cleanup_disp = [](void *p) {
+                    auto *st = (DispInvokeState *)p;
+                    if (!st) return;
+                    for (VARIANT &v : st->coerced) tt_VariantClear(&v);
+                    delete st;
+                };
+                DispInvokeState *dst = new (std::nothrow) DispInvokeState(n);
+                if (!dst) return E_OUTOFMEMORY;
+                tt::UnwindUndo dst_undo(dst, cleanup_disp);
+                struct DispClean {
+                    DispInvokeState *st;
+                    tt::UnwindUndo *u;
+                    void (*fn)(void *);
+                    ~DispClean() { if (st) { u->end(); fn(st); } }
+                } clean{ dst, &dst_undo, cleanup_disp };
+                std::vector<VARIANT> &coerced = dst->coerced;
+                std::vector<VARIANT> &pass = dst->pass;
+                std::vector<VARIANT *> &argp = dst->argp;
+                std::vector<VARTYPE> &vts = dst->vts;
                 for (UINT i = 0; i < n; i++) {
-                    tt_VariantInit(&coerced[i]);
-                    tt_VariantInit(&pass[i]);
                     /* DISPPARAMS::rgvarg is in reverse order */
                     VARIANT &src = pDispParams->rgvarg[n - 1 - i];
                     const VARIANT *src_eff = (src.vt == (VT_BYREF | VT_VARIANT) && src.pvarVal) ? src.pvarVal : &src;
@@ -3458,7 +3484,6 @@ struct DispTypeInfoImpl final : ITypeInfo {
                         vts[i] = target;
                     }
                     if (hr < 0) {
-                        for (UINT j = 0; j <= i; j++) tt_VariantClear(&coerced[j]);
                         if (puArgErr) *puArgErr = n - 1 - i;
                         return hr;
                     }
@@ -3467,7 +3492,6 @@ struct DispTypeInfoImpl final : ITypeInfo {
                 auto dcf = ext_api<HRESULT (WINAPI *)(void *, ULONG_PTR, int, VARTYPE, UINT, VARTYPE *, VARIANT **, VARIANT *)>("oleaut32", "DispCallFunc");
                 HRESULT hr = dcf ? dcf(pvInstance, (ULONG_PTR)(m.iMeth * sizeof(void *)), m.cc, m.vtReturn, n,
                                        n ? vts.data() : nullptr, n ? argp.data() : nullptr, &ret) : E_FAIL;
-                for (UINT i = 0; i < n; i++) tt_VariantClear(&coerced[i]);
                 if (hr >= 0 && pVarResult) {
                     /* pVarResult is [out]: assign directly without calling VariantClear on uninitialized caller memory */
                     *pVarResult = ret;
@@ -5167,7 +5191,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
             return head;
         };
 
-        std::basic_string<WCHAR> lib_name = name.empty() ? std::basic_string<WCHAR>{ 'L','i','b',0 } : name;
+        std::basic_string<WCHAR> lib_name = name.empty() ? std::basic_string<WCHAR>{ 'L','i','b' } : name;
         int32_t lib_guid_off = has_guid ? add_guid(guid) : -1;
         int32_t lib_name_off = add_name(lib_name);
         int32_t lib_doc_off  = add_str(doc);
@@ -5188,7 +5212,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
             CreateTypeInfo2Impl *t = types[i];
             tt::ScopedLock tl(t->lock);
             int32_t tg = add_guid(t->guid);
-            int32_t tn = add_name(t->name.empty() ? std::basic_string<WCHAR>{ 'T',0 } : t->name);
+            int32_t tn = add_name(t->name.empty() ? std::basic_string<WCHAR>{ 'T' } : t->name);
             int32_t td_doc = add_str(t->doc);
 
             /* Build member blob for funcs + vars */

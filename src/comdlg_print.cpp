@@ -11,10 +11,13 @@
 #include "print.h"
 #include "ui.h"
 #include "com.h"
+#include "controls_ref.h"
 #include "util/code_ptr.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/sent_text.h"
+#include "util/unwind_undo.h"
+#include <new>
 #include <unordered_map>
 
 void tt_comdlg_set_error(DWORD e);
@@ -98,32 +101,48 @@ pthread_mutex_t &print_state_mu()
     static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
     return m;
 }
-std::unordered_map<HWND, void *> &print_state_map()
+std::unordered_map<HWND, tt::ctl_base *> &print_state_map()
 {
-    static std::unordered_map<HWND, void *> *mp = new std::unordered_map<HWND, void *>();
+    static std::unordered_map<HWND, tt::ctl_base *> *mp = new std::unordered_map<HWND, tt::ctl_base *>();
     return *mp;
 }
-void *get_user(HWND d)
+template <class T> void ctl_drop_user(void *p) { if (p) tt::ctl_release((T *)p); }
+template <class T> struct UserPin {
+    T *s;
+    tt::UnwindUndo *u;
+    ~UserPin() { if (s) { u->end(); tt::ctl_release(s); } }
+};
+bool has_user(HWND d)
+{
+    tt::ScopedLock g(print_state_mu());
+    return print_state_map().count(d) != 0;
+}
+template <class T> bool attach_user(HWND d, T *s)
+{
+    tt::ScopedLock g(print_state_mu());
+    auto &mp = print_state_map();
+    if (mp.count(d)) return false;
+    __atomic_add_fetch(&s->refs, 1u, __ATOMIC_RELAXED);
+    mp[d] = s;
+    return true;
+}
+template <class T> T *retain_user(HWND d)
 {
     tt::ScopedLock g(print_state_mu());
     auto &mp = print_state_map();
     auto it = mp.find(d);
-    return it == mp.end() ? nullptr : it->second;
+    if (it == mp.end() || !it->second) return nullptr;
+    auto *s = static_cast<T *>(it->second);
+    __atomic_add_fetch(&s->refs, 1u, __ATOMIC_RELAXED);
+    return s;
 }
-void set_user(HWND d, void *p)
-{
-    tt::ScopedLock g(print_state_mu());
-    auto &mp = print_state_map();
-    if (p) mp[d] = p;
-    else mp.erase(d);
-}
-void *take_user(HWND d)
+template <class T> T *take_user(HWND d)
 {
     tt::ScopedLock g(print_state_mu());
     auto &mp = print_state_map();
     auto it = mp.find(d);
     if (it == mp.end()) return nullptr;
-    void *p = it->second;
+    auto *p = static_cast<T *>(it->second);
     mp.erase(it);
     return p;
 }
@@ -345,23 +364,34 @@ tt_wstr selected_printer(HWND d, int id)
 }
 
 /* ---- the printer properties dialog */
+struct props_state : tt::ctl_base {
+    tt_devmodew dm = {};
+};
 INT_PTR WINAPI props_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == 0x110 /* WM_INITDIALOG */) {
-        tt_devmodew *dm = (tt_devmodew *)lp;
-        set_user(d, dm);
-        fill_papers(d, *dm);
-        set_check(d, chx1, dm->dmColor != 1);
+        if (has_user(d)) return FALSE;
+        props_state *s = (props_state *)lp;
+        if (!s || !attach_user(d, s)) return FALSE;
+        __atomic_add_fetch(&s->refs, 1u, __ATOMIC_RELAXED);
+        tt::UnwindUndo s_undo(s, ctl_drop_user<props_state>);
+        UserPin<props_state> pin{ s, &s_undo };
+        fill_papers(d, s->dm);
+        if (s->dead) return FALSE;
+        set_check(d, chx1, s->dm.dmColor != 1);
         return TRUE;
     }
     if (msg == 0x0082 /* WM_NCDESTROY */) {
-        take_user(d);
+        props_state *s = take_user<props_state>(d);
+        if (s) { s->dead = true; tt::ctl_release(s); }
         return FALSE;
     }
     if (msg == 0x111 /* WM_COMMAND */) {
-        tt_devmodew *dm = (tt_devmodew *)get_user(d);
+        props_state *s = retain_user<props_state>(d);
+        tt::UnwindUndo s_undo(s, ctl_drop_user<props_state>);
+        UserPin<props_state> pin{ s, &s_undo };
         WORD id = (WORD)wp;
-        if (id == IDOK_ && dm) { read_papers(d, dm); dm->dmColor = checked(d, chx1) ? 2 : 1; dm->dmFields |= 0x800 | 0x1; }
+        if (id == IDOK_ && s && !s->dead) { read_papers(d, &s->dm); s->dm.dmColor = checked(d, chx1) ? 2 : 1; s->dm.dmFields |= 0x800 | 0x1; }
         if (id == IDOK_ || id == IDCANCEL_) { end_dialog(d, id); return TRUE; }
     }
     return FALSE;
@@ -385,9 +415,13 @@ int tt_printer_properties_dialog(HWND owner, tt_devmodew *dm)
     t.item(CHECK | TAB | GROUP, 8, 46, 100, 10, chx1, C_BUTTON, u"&Color");
     t.item(DEFPUSH | TAB | GROUP, 116, 76, 50, 14, IDOK_, C_BUTTON, u"OK");
     t.item(TAB, 174, 76, 50, 14, IDCANCEL_, C_BUTTON, u"Cancel");
-    tt_devmodew copy = *dm;
-    INT_PTR r = run_dialog(owner, t, props_proc, &copy);
-    if (r == IDOK_) *dm = copy;
+    props_state *s = new (std::nothrow) props_state();
+    if (!s) return IDCANCEL_;
+    tt::UnwindUndo s_undo(s, ctl_drop_user<props_state>);
+    UserPin<props_state> own{ s, &s_undo };
+    s->dm = *dm;
+    INT_PTR r = run_dialog(owner, t, props_proc, s);
+    if (r == IDOK_) *dm = s->dm;
     return r == IDOK_ ? IDOK_ : IDCANCEL_;
 }
 
@@ -397,11 +431,11 @@ namespace {
 typedef UINT_PTR (WINAPI *comdlg_hook_t)(HWND, UINT, WPARAM, LPARAM);
 UINT_PTR call_print_hook(comdlg_hook_t fn, HWND d, UINT msg, WPARAM wp, LPARAM lp)
 {
-    if (!fn || !tt_code_executable((const void *)fn)) return 0;
+    if (!fn || !tt_code_callable((const void *)fn)) return 0;
     tt::AppCall app;
     return fn(d, msg, wp, lp);
 }
-struct print_state {
+struct print_state : tt::ctl_base {
     choice c;
     bool ex = false;
     DWORD flags = 0;
@@ -455,10 +489,16 @@ bool parse_ranges(const tt_wstr &text, DWORD min, DWORD max, DWORD max_ranges, s
 INT_PTR WINAPI print_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == 0x110) {
+        if (has_user(d)) return FALSE;
         print_state *s = (print_state *)lp;
-        set_user(d, s);
+        if (!s || !attach_user(d, s)) return FALSE;
+        __atomic_add_fetch(&s->refs, 1u, __ATOMIC_RELAXED);
+        tt::UnwindUndo s_undo(s, ctl_drop_user<print_state>);
+        UserPin<print_state> pin{ s, &s_undo };
         fill_printers(d, cmb4, s->c.printer);
+        if (s->dead) return FALSE;
         show_printer_info(d, s->c.printer);
+        if (s->dead) return FALSE;
         DWORD f = s->flags;
         set_check(d, rad1, !(f & (PD_SELECTION | PD_PAGENUMS | PD_CURRENTPAGE)));
         set_check(d, rad2, f & PD_SELECTION);
@@ -479,25 +519,32 @@ INT_PTR WINAPI print_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
             UI("user32", ShowWindow, BOOL (WINAPI *)(HWND, int));
             if (HWND c = GetDlgItem_(d, chx1)) ShowWindow_(c, 0);
         }
-        if (s->hook) {
+        if (!s->dead && s->hook) {
             UINT_PTR hr = call_print_hook(s->hook, d, 0x110, wp, (LPARAM)s->hook_lparam);
             if (hr) return (INT_PTR)hr;
         }
         return TRUE;
     }
     if (msg == 0x0082 /* WM_NCDESTROY */) {
-        print_state *s = (print_state *)take_user(d);
-        if (s && s->hook) call_print_hook(s->hook, d, msg, wp, lp);
+        print_state *s = take_user<print_state>(d);
+        if (s) {
+            tt::UnwindUndo drop_undo(s, ctl_drop_user<print_state>);
+            UserPin<print_state> drop{ s, &drop_undo };
+            s->dead = true;
+            if (s->hook) call_print_hook(s->hook, d, msg, wp, lp);
+        }
         return FALSE;
     }
-    print_state *s = (print_state *)get_user(d);
-    if (s && s->hook) {
+    print_state *s = retain_user<print_state>(d);
+    if (!s) return FALSE;
+    tt::UnwindUndo s_undo(s, ctl_drop_user<print_state>);
+    UserPin<print_state> pin{ s, &s_undo };
+    if (!s->dead && s->hook) {
         UINT_PTR hr = call_print_hook(s->hook, d, msg, wp, lp);
         if (hr) return (INT_PTR)hr;
-        s = (print_state *)get_user(d);
     }
     if (msg != 0x111) return FALSE;
-    if (!s) return FALSE;
+    if (s->dead) return FALSE;
     WORD id = (WORD)wp, code = (WORD)(wp >> 16);
     if (id == cmb4 && code == 1 /* CBN_SELCHANGE */) {
         tt_wstr p = selected_printer(d, cmb4);
@@ -567,7 +614,7 @@ tpl print_template(bool ex)
 }
 
 /* ---- Print Setup (PD_PRINTSETUP) and Page Setup */
-struct setup_state {
+struct setup_state : tt::ctl_base {
     choice c;
     bool page = false, metric = true;
     DWORD flags = 0;
@@ -601,10 +648,16 @@ bool parse_margin(const tt_wstr &s, bool metric, LONG *out)
 INT_PTR WINAPI setup_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == 0x110) {
+        if (has_user(d)) return FALSE;
         setup_state *s = (setup_state *)lp;
-        set_user(d, s);
+        if (!s || !attach_user(d, s)) return FALSE;
+        __atomic_add_fetch(&s->refs, 1u, __ATOMIC_RELAXED);
+        tt::UnwindUndo s_undo(s, ctl_drop_user<setup_state>);
+        UserPin<setup_state> pin{ s, &s_undo };
         fill_printers(d, cmb1, s->c.printer);
+        if (s->dead) return FALSE;
         fill_papers(d, s->c.dm);
+        if (s->dead) return FALSE;
         if (s->page) {
             set_text(d, edt4, margin_text(s->margin.left, s->metric)); set_text(d, edt5, margin_text(s->margin.top, s->metric));
             set_text(d, edt6, margin_text(s->margin.right, s->metric)); set_text(d, edt7, margin_text(s->margin.bottom, s->metric));
@@ -613,25 +666,32 @@ INT_PTR WINAPI setup_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
             enable(d, cmb2, !(s->flags & PSD_DISABLEPAPER));
             enable(d, cmb1, !(s->flags & PSD_DISABLEPRINTER));
         }
-        if (s->hook) {
+        if (!s->dead && s->hook) {
             UINT_PTR hr = call_print_hook(s->hook, d, 0x110, wp, (LPARAM)s->hook_lparam);
             if (hr) return (INT_PTR)hr;
         }
         return TRUE;
     }
     if (msg == 0x0082 /* WM_NCDESTROY */) {
-        setup_state *s = (setup_state *)take_user(d);
-        if (s && s->hook) call_print_hook(s->hook, d, msg, wp, lp);
+        setup_state *s = take_user<setup_state>(d);
+        if (s) {
+            tt::UnwindUndo drop_undo(s, ctl_drop_user<setup_state>);
+            UserPin<setup_state> drop{ s, &drop_undo };
+            s->dead = true;
+            if (s->hook) call_print_hook(s->hook, d, msg, wp, lp);
+        }
         return FALSE;
     }
-    setup_state *s = (setup_state *)get_user(d);
-    if (s && s->hook) {
+    setup_state *s = retain_user<setup_state>(d);
+    if (!s) return FALSE;
+    tt::UnwindUndo s_undo(s, ctl_drop_user<setup_state>);
+    UserPin<setup_state> pin{ s, &s_undo };
+    if (!s->dead && s->hook) {
         UINT_PTR hr = call_print_hook(s->hook, d, msg, wp, lp);
         if (hr) return (INT_PTR)hr;
-        s = (setup_state *)get_user(d);
     }
     if (msg != 0x111) return FALSE;
-    if (!s) return FALSE;
+    if (s->dead) return FALSE;
     WORD id = (WORD)wp, code = (WORD)(wp >> 16);
     if (id == cmb1 && code == 1) {
         tt_wstr p = selected_printer(d, cmb1);
@@ -690,8 +750,9 @@ tpl setup_template(bool page, bool metric)
 BOOL print_dlg(PRINTDLG_ *pd, bool wide)
 {
     tt_comdlg_set_error(0);
-    if (!pd) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
+    if (!pd || !tt_mem_readable(pd, sizeof(DWORD))) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
     if (pd->lStructSize != sizeof(PRINTDLG_)) { tt_comdlg_set_error(CDERR_STRUCTSIZE); return FALSE; }
+    if (!tt_mem_writable(pd, sizeof(PRINTDLG_))) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
     DWORD f = pd->Flags;
     if ((f & PD_ENABLEPRINTHOOK && !pd->lpfnPrintHook) || (f & PD_ENABLESETUPHOOK && !pd->lpfnSetupHook)) { tt_comdlg_set_error(CDERR_NOHOOK); return FALSE; }
     if (f & PD_RETURNDEFAULT) {
@@ -713,24 +774,36 @@ BOOL print_dlg(PRINTDLG_ *pd, bool wide)
     bool used_hook = false;
     INT_PTR r;
     if (f & PD_PRINTSETUP) {
-        setup_state s; s.c = c;
-        if (f & PD_ENABLESETUPHOOK) { s.hook = (comdlg_hook_t)pd->lpfnSetupHook; s.hook_lparam = pd; used_hook = true; }
-        r = run_dialog(pd->hwndOwner, setup_template(false, true), setup_proc, &s, wide);
-        c = s.c;
-    } else {
-        print_state s; s.c = c; s.flags = f;
-        s.min_page = pd->nMinPage; s.max_page = pd->nMaxPage < pd->nMinPage ? pd->nMinPage : pd->nMaxPage;
-        s.from = pd->nFromPage; s.to = pd->nToPage;
-        s.copies = pd->hDevMode && c.dm.dmCopies > 0 ? c.dm.dmCopies : pd->nCopies ? pd->nCopies : 1;
-        s.collate = (f & PD_COLLATE) || (pd->hDevMode && (f & PD_USEDEVMODECOPIESANDCOLLATE) && c.dm.dmCollate == 1);
-        if (f & PD_ENABLEPRINTHOOK) { s.hook = (comdlg_hook_t)pd->lpfnPrintHook; s.hook_lparam = pd; used_hook = true; }
-        r = run_dialog(pd->hwndOwner, print_template(false), print_proc, &s, wide);
+        setup_state *s = new (std::nothrow) setup_state();
+        if (!s) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }
+        tt::UnwindUndo s_undo(s, ctl_drop_user<setup_state>);
+        UserPin<setup_state> own{ s, &s_undo };
+        s->c = c;
+        if (f & PD_ENABLESETUPHOOK) { s->hook = (comdlg_hook_t)pd->lpfnSetupHook; s->hook_lparam = pd; used_hook = true; }
+        r = run_dialog(pd->hwndOwner, setup_template(false, true), setup_proc, s, wide);
         if (r == IDOK_) {
-            c = s.c;
-            pd->Flags = s.flags;
-            pd->nFromPage = s.from; pd->nToPage = s.to;
-            if (f & PD_USEDEVMODECOPIESANDCOLLATE) { c.dm.dmCopies = (short)s.copies; c.dm.dmCollate = s.collate ? 1 : 0; pd->nCopies = 1; }
-            else { c.dm.dmCopies = 1; pd->nCopies = (WORD)s.copies; if (s.collate) pd->Flags |= PD_COLLATE; }
+            if (!tt_mem_writable(pd, sizeof(PRINTDLG_))) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
+            c = s->c;
+        }
+    } else {
+        print_state *s = new (std::nothrow) print_state();
+        if (!s) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }
+        tt::UnwindUndo s_undo(s, ctl_drop_user<print_state>);
+        UserPin<print_state> own{ s, &s_undo };
+        s->c = c; s->flags = f;
+        s->min_page = pd->nMinPage; s->max_page = pd->nMaxPage < pd->nMinPage ? pd->nMinPage : pd->nMaxPage;
+        s->from = pd->nFromPage; s->to = pd->nToPage;
+        s->copies = pd->hDevMode && c.dm.dmCopies > 0 ? c.dm.dmCopies : pd->nCopies ? pd->nCopies : 1;
+        s->collate = (f & PD_COLLATE) || (pd->hDevMode && (f & PD_USEDEVMODECOPIESANDCOLLATE) && c.dm.dmCollate == 1);
+        if (f & PD_ENABLEPRINTHOOK) { s->hook = (comdlg_hook_t)pd->lpfnPrintHook; s->hook_lparam = pd; used_hook = true; }
+        r = run_dialog(pd->hwndOwner, print_template(false), print_proc, s, wide);
+        if (r == IDOK_) {
+            if (!tt_mem_writable(pd, sizeof(PRINTDLG_))) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
+            c = s->c;
+            pd->Flags = s->flags;
+            pd->nFromPage = s->from; pd->nToPage = s->to;
+            if (f & PD_USEDEVMODECOPIESANDCOLLATE) { c.dm.dmCopies = (short)s->copies; c.dm.dmCollate = s->collate ? 1 : 0; pd->nCopies = 1; }
+            else { c.dm.dmCopies = 1; pd->nCopies = (WORD)s->copies; if (s->collate) pd->Flags |= PD_COLLATE; }
         }
     }
     if (r != IDOK_) return FALSE;   /* cancelled: CommDlgExtendedError 0 */
@@ -795,7 +868,9 @@ HRESULT print_dlg_ex(PRINTDLGEX_ *pd, bool wide)
     tt_comdlg_set_error(0);
     /* Win11 26100: NULL faults reading lStructSize; a wrong size is E_INVALIDARG with CDERR_STRUCTSIZE */
     if (!pd) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return E_INVALIDARG_; }
+    if (!tt_mem_readable(pd, sizeof(DWORD))) return E_INVALIDARG_;
     if (pd->lStructSize != sizeof(PRINTDLGEX_)) { tt_comdlg_set_error(CDERR_STRUCTSIZE); return E_INVALIDARG_; }
+    if (!tt_mem_writable(pd, sizeof(PRINTDLGEX_))) return E_INVALIDARG_;
     DWORD f = pd->Flags;
     UI("user32", IsWindow, BOOL (WINAPI *)(HWND));
     UI("user32", GetDesktopWindow, HWND (WINAPI *)(void));
@@ -831,26 +906,31 @@ HRESULT print_dlg_ex(PRINTDLGEX_ *pd, bool wide)
         TT_FIXME("PrintDlgEx callbacks/property pages/templates are not supported: the builtin dialog shows without them\n");
     choice c;
     if (!choice_from_handles(&c, pd->hDevMode, pd->hDevNames, wide)) return E_INVALIDARG_;
-    print_state s; s.c = c; s.flags = f; s.ex = true;
-    s.min_page = pd->nMinPage; s.max_page = pd->nMaxPage < pd->nMinPage ? pd->nMinPage : pd->nMaxPage;
-    s.max_ranges = max_ranges > MAX_PRINT_PAGE_RANGES ? MAX_PRINT_PAGE_RANGES : max_ranges;
+    print_state *s = new (std::nothrow) print_state();
+    if (!s) return E_OUTOFMEMORY_;
+    tt::UnwindUndo s_undo(s, ctl_drop_user<print_state>);
+    UserPin<print_state> own{ s, &s_undo };
+    s->c = c; s->flags = f; s->ex = true;
+    s->min_page = pd->nMinPage; s->max_page = pd->nMaxPage < pd->nMinPage ? pd->nMinPage : pd->nMaxPage;
+    s->max_ranges = max_ranges > MAX_PRINT_PAGE_RANGES ? MAX_PRINT_PAGE_RANGES : max_ranges;
     if (!(f & PD_NOPAGENUMS) && n_ranges) {
-        s.ranges.reserve(n_ranges);
-        for (DWORD i = 0; i < n_ranges; i++) s.ranges.push_back(ranges_ptr[i]);
+        s->ranges.reserve(n_ranges);
+        for (DWORD i = 0; i < n_ranges; i++) s->ranges.push_back(ranges_ptr[i]);
     }
-    s.copies = pd->hDevMode && c.dm.dmCopies > 0 ? c.dm.dmCopies : pd->nCopies ? pd->nCopies : 1;
-    s.collate = (f & PD_COLLATE) || (pd->hDevMode && (f & PD_USEDEVMODECOPIESANDCOLLATE) && c.dm.dmCollate == 1);
-    INT_PTR r = run_dialog(pd->hwndOwner, print_template(true), print_proc, &s, wide);
+    s->copies = pd->hDevMode && c.dm.dmCopies > 0 ? c.dm.dmCopies : pd->nCopies ? pd->nCopies : 1;
+    s->collate = (f & PD_COLLATE) || (pd->hDevMode && (f & PD_USEDEVMODECOPIESANDCOLLATE) && c.dm.dmCollate == 1);
+    INT_PTR r = run_dialog(pd->hwndOwner, print_template(true), print_proc, s, wide);
+    if (!tt_mem_writable(pd, sizeof(PRINTDLGEX_))) return E_INVALIDARG_;
     if (r != IDOK_) { pd->dwResultAction = 0 /* PD_RESULT_CANCEL */; return S_OK; }
-    c = s.c;
-    pd->Flags = s.flags;
-    if ((s.flags & PD_PAGENUMS) && !(f & PD_NOPAGENUMS) && pd->lpPageRanges &&
-        tt_probe_write_array(pd->lpPageRanges, s.ranges.size(), sizeof(PRINTPAGERANGE_))) {
-        pd->nPageRanges = (DWORD)s.ranges.size();
-        for (size_t i = 0; i < s.ranges.size(); i++) pd->lpPageRanges[i] = s.ranges[i];
+    c = s->c;
+    pd->Flags = s->flags;
+    if ((s->flags & PD_PAGENUMS) && !(f & PD_NOPAGENUMS) && pd->lpPageRanges &&
+        tt_probe_write_array(pd->lpPageRanges, s->ranges.size(), sizeof(PRINTPAGERANGE_))) {
+        pd->nPageRanges = (DWORD)s->ranges.size();
+        for (size_t i = 0; i < s->ranges.size(); i++) pd->lpPageRanges[i] = s->ranges[i];
     }
-    if (f & PD_USEDEVMODECOPIESANDCOLLATE) { c.dm.dmCopies = (short)s.copies; c.dm.dmCollate = s.collate ? 1 : 0; pd->nCopies = 1; }
-    else { c.dm.dmCopies = 1; pd->nCopies = (DWORD)s.copies; if (s.collate) pd->Flags |= PD_COLLATE; }
+    if (f & PD_USEDEVMODECOPIESANDCOLLATE) { c.dm.dmCopies = (short)s->copies; c.dm.dmCollate = s->collate ? 1 : 0; pd->nCopies = 1; }
+    else { c.dm.dmCopies = 1; pd->nCopies = (DWORD)s->copies; if (s->collate) pd->Flags |= PD_COLLATE; }
     if (!choice_to_handles(c, &pd->hDevMode, &pd->hDevNames)) return E_OUTOFMEMORY_;
     if (f & (PD_RETURNDC | PD_RETURNIC)) pd->hDC = choice_dc(c, !(f & PD_RETURNDC));
     pd->dwResultAction = 1 /* PD_RESULT_PRINT */;
@@ -878,8 +958,9 @@ POINT paper_size(const tt_devmodew &dm, bool metric)
 BOOL page_setup_dlg(PAGESETUPDLG_ *ps, bool wide)
 {
     tt_comdlg_set_error(0);
-    if (!ps) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
+    if (!ps || !tt_mem_readable(ps, sizeof(DWORD))) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
     if (ps->lStructSize != sizeof(PAGESETUPDLG_)) { tt_comdlg_set_error(CDERR_STRUCTSIZE); return FALSE; }
+    if (!tt_mem_writable(ps, sizeof(PAGESETUPDLG_))) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
     DWORD f = ps->Flags;
     if ((f & PSD_ENABLEPAGESETUPHOOK && !ps->lpfnPageSetupHook) || (f & PSD_ENABLEPAGEPAINTHOOK && !ps->lpfnPagePaintHook)) { tt_comdlg_set_error(CDERR_NOHOOK); return FALSE; }
     bool metric = f & PSD_INHUNDREDTHSOFMILLIMETERS ? true : f & PSD_INTHOUSANDTHSOFINCHES ? false : locale_metric();
@@ -898,15 +979,19 @@ BOOL page_setup_dlg(PAGESETUPDLG_ *ps, bool wide)
     }
     if (f & (PSD_ENABLEPAGESETUPTEMPLATE | PSD_ENABLEPAGESETUPTEMPLATEHANDLE | PSD_ENABLEPAGEPAINTHOOK))
         TT_FIXME("PageSetupDlg templates/paint hooks are not supported: the builtin dialog shows without them\n");
-    setup_state s;
-    if (!choice_from_handles(&s.c, ps->hDevMode, ps->hDevNames, wide)) { tt_comdlg_set_error(PDERR_PRINTERNOTFOUND); return FALSE; }
-    s.page = true; s.metric = metric; s.flags = f; s.margin = margin;
-    if (f & PSD_ENABLEPAGESETUPHOOK) { s.hook = (comdlg_hook_t)ps->lpfnPageSetupHook; s.hook_lparam = ps; }
-    if (run_dialog(ps->hwndOwner, setup_template(true, metric), setup_proc, &s, wide) != IDOK_) return FALSE;
-    if (!choice_to_handles(s.c, &ps->hDevMode, &ps->hDevNames)) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }
-    ps->ptPaperSize = paper_size(s.c.dm, metric);
+    setup_state *s = new (std::nothrow) setup_state();
+    if (!s) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }
+    tt::UnwindUndo s_undo(s, ctl_drop_user<setup_state>);
+    UserPin<setup_state> own{ s, &s_undo };
+    if (!choice_from_handles(&s->c, ps->hDevMode, ps->hDevNames, wide)) { tt_comdlg_set_error(PDERR_PRINTERNOTFOUND); return FALSE; }
+    s->page = true; s->metric = metric; s->flags = f; s->margin = margin;
+    if (f & PSD_ENABLEPAGESETUPHOOK) { s->hook = (comdlg_hook_t)ps->lpfnPageSetupHook; s->hook_lparam = ps; }
+    if (run_dialog(ps->hwndOwner, setup_template(true, metric), setup_proc, s, wide) != IDOK_) return FALSE;
+    if (!tt_mem_writable(ps, sizeof(PAGESETUPDLG_))) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
+    if (!choice_to_handles(s->c, &ps->hDevMode, &ps->hDevNames)) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }
+    ps->ptPaperSize = paper_size(s->c.dm, metric);
     ps->rtMinMargin = {};
-    ps->rtMargin = s.margin;
+    ps->rtMargin = s->margin;
     return TRUE;
 }
 

@@ -14879,3 +14879,13 @@ src/shlwapi_ext.cpp                  ^test_h15i_shl_1440\b
 src/shlwapi_path.cpp                 ^test_h15i_shl_1440\b
 src/shell32_menu.cpp                 ^test_h15i_shl_1440\b
 tests/test_h15i_shl_1440.c           ^test_h15i_shl_1440\b
+src/comdlg_print.cpp                 ^test_h15g_ui_1440\b
+src/comdlg_extra.cpp                 ^test_h15g_ui_1440\b
+src/comdlg.cpp                       ^test_h15g_ui_1440\b
+src/comctl32.cpp                     ^test_h15g_ui_1440\b
+src/combobox.cpp                     ^test_h15g_ui_1440\b
+src/oleaut32_typelib.cpp             ^test_h15g_ui_1440\b
+src/oleaut32_ext.cpp                 ^test_h15g_ui_1440\b
+src/winrt.cpp                        ^test_h15g_ui_1440\b
+src/winrt_net.cpp                    ^test_h15g_ui_1440\b
+tests/test_h15g_ui_1440.c            ^test_h15g_ui_1440\b

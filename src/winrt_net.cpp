@@ -1744,7 +1744,14 @@ public:
         *v = nullptr;
         ComBox<IHostName> cur;
         { tt::ScopedLock l(lock_); cur = local_host_; }
-        if (cur) { { tt::AppCall app; cur->ptr->AddRef(); } *v = cur->ptr; }
+        if (cur) {
+            ComHolder<IHostName> *hnode = cur.detach();
+            tt::UnwindUndo h_undo(hnode, ComBox<IHostName>::release_holder);
+            { tt::AppCall app; hnode->ptr->AddRef(); }
+            *v = hnode->ptr;
+            h_undo.end();
+            ComBox<IHostName>::release_holder(hnode);
+        }
         return S_OK;
     }
     HRESULT WINAPI put_LocalHostName(IHostName *v) override
@@ -1763,7 +1770,14 @@ public:
         *v = nullptr;
         ComBox<IHostName> cur;
         { tt::ScopedLock l(lock_); cur = remote_host_; }
-        if (cur) { { tt::AppCall app; cur->ptr->AddRef(); } *v = cur->ptr; }
+        if (cur) {
+            ComHolder<IHostName> *hnode = cur.detach();
+            tt::UnwindUndo h_undo(hnode, ComBox<IHostName>::release_holder);
+            { tt::AppCall app; hnode->ptr->AddRef(); }
+            *v = hnode->ptr;
+            h_undo.end();
+            ComBox<IHostName>::release_holder(hnode);
+        }
         return S_OK;
     }
     HRESULT WINAPI put_RemoteHostName(IHostName *v) override

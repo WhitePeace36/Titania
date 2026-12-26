@@ -6,7 +6,9 @@
  */
 #include "titania.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/stdcall_takes.h"
+#include "util/unwind_undo.h"
 #include "controls_ref.h"
 #include "ui.h"
 #include <mutex>
@@ -154,7 +156,7 @@ enum {
 typedef UINT_PTR (WINAPI *hook_proc_t)(HWND, UINT, WPARAM, LPARAM);
 UINT_PTR call_comdlg_hook(void *fn, HWND d, UINT msg, WPARAM wp, LPARAM lp)
 {
-    if (!fn || !tt_code_executable(fn)) return 0;
+    if (!fn || !tt_code_callable(fn)) return 0;
     tt::AppCall app;
     return ((hook_proc_t)fn)(d, msg, wp, lp);
 }
@@ -261,6 +263,36 @@ void *take_dlg_state(HWND d)
     mp.erase(it);
     return p;
 }
+template <class T> void dlg_ctl_drop(void *p) { if (p) tt::ctl_release((T *)p); }
+template <class T> struct DlgPin {
+    T *s;
+    tt::UnwindUndo *u;
+    ~DlgPin() { if (s) { u->end(); tt::ctl_release(s); } }
+};
+bool has_dlg_state(HWND d)
+{
+    tt::ScopedLock g(dlg_state_mu());
+    return dlg_state_map().count(d) != 0;
+}
+template <class T> bool attach_dlg_state(HWND d, T *s)
+{
+    tt::ScopedLock g(dlg_state_mu());
+    auto &mp = dlg_state_map();
+    if (mp.count(d)) return false;
+    __atomic_add_fetch(&s->refs, 1u, __ATOMIC_RELAXED);
+    mp[d] = s;
+    return true;
+}
+template <class T> T *retain_dlg_state(HWND d)
+{
+    tt::ScopedLock g(dlg_state_mu());
+    auto &mp = dlg_state_map();
+    auto it = mp.find(d);
+    if (it == mp.end() || !it->second) return nullptr;
+    auto *s = static_cast<T *>(it->second);
+    __atomic_add_fetch(&s->refs, 1u, __ATOMIC_RELAXED);
+    return s;
+}
 
 enum : WORD { C_BUTTON = 0x80, C_EDIT = 0x81, C_STATIC = 0x82, C_COMBO = 0x85 };
 enum : DWORD {
@@ -349,6 +381,7 @@ void fr_sync_to_caller(HWND d, fr_state *s, DWORD action_flag)
 INT_PTR WINAPI fr_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == 0x0110 /* WM_INITDIALOG */) {
+        if (has_dlg_state(d)) return FALSE;
         fr_init_arg *arg = (fr_init_arg *)lp;
         if (!arg || !arg->s) return FALSE;
         tt::CtlRef<fr_state> pin(arg->s);
@@ -356,30 +389,37 @@ INT_PTR WINAPI fr_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         arg->attached = true;
         set_dlg_state(d, s);
         FINDREPLACE_ *fr = s->fr;
-        set_item_text(d, edt1, read_buf_str(fr->lpstrFindWhat, fr->wFindWhatLen, s->wide));
-        if (!pin.alive()) return FALSE;
-        if (s->replace && fr->lpstrReplaceWith && fr->wReplaceWithLen) {
-            set_item_text(d, edt2, read_buf_str(fr->lpstrReplaceWith, fr->wReplaceWithLen, s->wide));
+        FINDREPLACE_ fr_snap{};
+        if (!fr || !tt_peek_copy(&fr_snap, fr, sizeof(fr_snap))) return FALSE;
+        size_t csz = s->wide ? sizeof(WCHAR) : 1;
+        if (fr_snap.lpstrFindWhat && fr_snap.wFindWhatLen &&
+            tt_mem_readable(fr_snap.lpstrFindWhat, (size_t)fr_snap.wFindWhatLen * csz)) {
+            set_item_text(d, edt1, read_buf_str(fr_snap.lpstrFindWhat, fr_snap.wFindWhatLen, s->wide));
             if (!pin.alive()) return FALSE;
         }
-        set_check(d, chx1, (fr->Flags & FR_WHOLEWORD_) != 0);
+        if (s->replace && fr_snap.lpstrReplaceWith && fr_snap.wReplaceWithLen &&
+            tt_mem_readable(fr_snap.lpstrReplaceWith, (size_t)fr_snap.wReplaceWithLen * csz)) {
+            set_item_text(d, edt2, read_buf_str(fr_snap.lpstrReplaceWith, fr_snap.wReplaceWithLen, s->wide));
+            if (!pin.alive()) return FALSE;
+        }
+        set_check(d, chx1, (fr_snap.Flags & FR_WHOLEWORD_) != 0);
         if (!pin.alive()) return FALSE;
-        set_check(d, chx2, (fr->Flags & FR_MATCHCASE_) != 0);
+        set_check(d, chx2, (fr_snap.Flags & FR_MATCHCASE_) != 0);
         if (!pin.alive()) return FALSE;
-        if (fr->Flags & FR_NOWHOLEWORD_) { enable_item(d, chx1, false); if (!pin.alive()) return FALSE; }
-        if (fr->Flags & FR_NOMATCHCASE_) { enable_item(d, chx2, false); if (!pin.alive()) return FALSE; }
-        if (fr->Flags & FR_HIDEWHOLEWORD_) { show_item(d, chx1, false); if (!pin.alive()) return FALSE; }
-        if (fr->Flags & FR_HIDEMATCHCASE_) { show_item(d, chx2, false); if (!pin.alive()) return FALSE; }
+        if (fr_snap.Flags & FR_NOWHOLEWORD_) { enable_item(d, chx1, false); if (!pin.alive()) return FALSE; }
+        if (fr_snap.Flags & FR_NOMATCHCASE_) { enable_item(d, chx2, false); if (!pin.alive()) return FALSE; }
+        if (fr_snap.Flags & FR_HIDEWHOLEWORD_) { show_item(d, chx1, false); if (!pin.alive()) return FALSE; }
+        if (fr_snap.Flags & FR_HIDEMATCHCASE_) { show_item(d, chx2, false); if (!pin.alive()) return FALSE; }
         if (!s->replace) {
-            set_check(d, rad1, (fr->Flags & FR_DOWN_) == 0);
+            set_check(d, rad1, (fr_snap.Flags & FR_DOWN_) == 0);
             if (!pin.alive()) return FALSE;
-            set_check(d, rad2, (fr->Flags & FR_DOWN_) != 0);
+            set_check(d, rad2, (fr_snap.Flags & FR_DOWN_) != 0);
             if (!pin.alive()) return FALSE;
-            if (fr->Flags & FR_NOUPDOWN_) { enable_item(d, rad1, false); if (!pin.alive()) return FALSE; enable_item(d, rad2, false); if (!pin.alive()) return FALSE; }
-            if (fr->Flags & FR_HIDEUPDOWN_) { show_item(d, rad1, false); if (!pin.alive()) return FALSE; show_item(d, rad2, false); if (!pin.alive()) return FALSE; }
+            if (fr_snap.Flags & FR_NOUPDOWN_) { enable_item(d, rad1, false); if (!pin.alive()) return FALSE; enable_item(d, rad2, false); if (!pin.alive()) return FALSE; }
+            if (fr_snap.Flags & FR_HIDEUPDOWN_) { show_item(d, rad1, false); if (!pin.alive()) return FALSE; show_item(d, rad2, false); if (!pin.alive()) return FALSE; }
         }
-        if ((fr->Flags & FR_ENABLEHOOK_) && fr->lpfnHook && tt_code_executable(fr->lpfnHook)) {
-            return (INT_PTR)call_comdlg_hook(fr->lpfnHook, d, msg, wp, (LPARAM)fr);
+        if ((fr_snap.Flags & FR_ENABLEHOOK_) && fr_snap.lpfnHook && tt_code_callable(fr_snap.lpfnHook)) {
+            return (INT_PTR)call_comdlg_hook(fr_snap.lpfnHook, d, msg, wp, (LPARAM)fr);
         }
         return TRUE;
     }
@@ -387,7 +427,8 @@ INT_PTR WINAPI fr_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         fr_state *s = (fr_state *)take_dlg_state(d);
         if (s) {
             s->dead = true;
-            void *hook = (s->fr && (s->fr->Flags & FR_ENABLEHOOK_)) ? s->fr->lpfnHook : nullptr;
+            FINDREPLACE_ fr_snap{};
+            void *hook = (s->fr && tt_peek_copy(&fr_snap, s->fr, sizeof(fr_snap)) && (fr_snap.Flags & FR_ENABLEHOOK_)) ? fr_snap.lpfnHook : nullptr;
             tt::ctl_release(s);
             if (hook) call_comdlg_hook(hook, d, msg, wp, lp);
         }
@@ -395,8 +436,10 @@ INT_PTR WINAPI fr_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
     }
     tt::CtlRef<fr_state> pin = pin_fr_state(d);
     fr_state *s = pin.get();
-    if (pin.alive() && s->fr && (s->fr->Flags & FR_ENABLEHOOK_) && s->fr->lpfnHook) {
-        UINT_PTR hr = call_comdlg_hook(s->fr->lpfnHook, d, msg, wp, lp);
+    FINDREPLACE_ fr_snap{};
+    if (pin.alive() && s->fr && tt_peek_copy(&fr_snap, s->fr, sizeof(fr_snap)) &&
+        (fr_snap.Flags & FR_ENABLEHOOK_) && fr_snap.lpfnHook) {
+        UINT_PTR hr = call_comdlg_hook(fr_snap.lpfnHook, d, msg, wp, lp);
         if (hr) return (INT_PTR)hr;
     }
     if (!pin.alive()) return FALSE;
@@ -404,32 +447,33 @@ INT_PTR WINAPI fr_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         WORD id = (WORD)wp;
         UI("user32", SendMessageW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
         UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
+        auto notify_owner = [&]() {
+            FINDREPLACE_ cur{};
+            if (s->fr && tt_peek_copy(&cur, s->fr, sizeof(cur)) && SendMessageW_ && cur.hwndOwner)
+                SendMessageW_(cur.hwndOwner, s->find_msg, 0, (LPARAM)s->fr);
+        };
         if (id == IDOK_) {
             fr_sync_to_caller(d, s, FR_FINDNEXT_);
             if (!pin.alive()) return TRUE;
-            HWND owner = s->fr->hwndOwner; UINT fm = s->find_msg; FINDREPLACE_ *fr = s->fr;
-            if (SendMessageW_ && owner) SendMessageW_(owner, fm, 0, (LPARAM)fr);
+            notify_owner();
             return TRUE;
         }
         if (s->replace && id == psh1) {
             fr_sync_to_caller(d, s, FR_REPLACE_);
             if (!pin.alive()) return TRUE;
-            HWND owner = s->fr->hwndOwner; UINT fm = s->find_msg; FINDREPLACE_ *fr = s->fr;
-            if (SendMessageW_ && owner) SendMessageW_(owner, fm, 0, (LPARAM)fr);
+            notify_owner();
             return TRUE;
         }
         if (s->replace && id == psh2) {
             fr_sync_to_caller(d, s, FR_REPLACEALL_);
             if (!pin.alive()) return TRUE;
-            HWND owner = s->fr->hwndOwner; UINT fm = s->find_msg; FINDREPLACE_ *fr = s->fr;
-            if (SendMessageW_ && owner) SendMessageW_(owner, fm, 0, (LPARAM)fr);
+            notify_owner();
             return TRUE;
         }
         if (id == IDCANCEL_) {
             fr_sync_to_caller(d, s, FR_DIALOGTERM_);
             if (!pin.alive()) return TRUE;
-            HWND owner = s->fr->hwndOwner; UINT fm = s->find_msg; FINDREPLACE_ *fr = s->fr;
-            if (SendMessageW_ && owner) SendMessageW_(owner, fm, 0, (LPARAM)fr);
+            notify_owner();
             if (pin.alive() && DestroyWindow_) DestroyWindow_(d);
             return TRUE;
         }
@@ -438,8 +482,9 @@ INT_PTR WINAPI fr_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
         fr_sync_to_caller(d, s, FR_DIALOGTERM_);
         if (!pin.alive()) return TRUE;
-        HWND owner = s->fr->hwndOwner; UINT fm = s->find_msg; FINDREPLACE_ *fr = s->fr;
-        if (SendMessageW_ && owner) SendMessageW_(owner, fm, 0, (LPARAM)fr);
+        FINDREPLACE_ cur{};
+        if (s->fr && tt_peek_copy(&cur, s->fr, sizeof(cur)) && SendMessageW_ && cur.hwndOwner)
+            SendMessageW_(cur.hwndOwner, s->find_msg, 0, (LPARAM)s->fr);
         if (pin.alive() && DestroyWindow_) DestroyWindow_(d);
         return TRUE;
     }
@@ -534,8 +579,10 @@ HWND find_replace_common(FINDREPLACE_ *fr, bool replace, bool wide)
 
 /* ================================================================== ChooseColor */
 
-struct cc_state {
+struct cc_state : tt::ctl_base {
     CHOOSECOLOR_ *cc = nullptr;
+    DWORD flags = 0;
+    void *hook = nullptr;
     DWORD rgb = 0;
 };
 
@@ -555,40 +602,53 @@ static int parse_byte_field(HWND d, int id, int fallback)
 INT_PTR WINAPI cc_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == 0x0110 /* WM_INITDIALOG */) {
+        if (has_dlg_state(d)) return FALSE;
         cc_state *s = (cc_state *)lp;
-        if (!s) return FALSE;
-        set_dlg_state(d, s);
+        if (!s || !attach_dlg_state(d, s)) return FALSE;
+        __atomic_add_fetch(&s->refs, 1u, __ATOMIC_RELAXED);
+        tt::UnwindUndo s_undo(s, dlg_ctl_drop<cc_state>);
+        DlgPin<cc_state> pin{ s, &s_undo };
         char b[16];
         snprintf(b, sizeof b, "%u", (unsigned)(s->rgb & 0xFF));
         set_item_text(d, COLOR_RED, from_acp(b));
+        if (s->dead) return FALSE;
         snprintf(b, sizeof b, "%u", (unsigned)((s->rgb >> 8) & 0xFF));
         set_item_text(d, COLOR_GREEN, from_acp(b));
+        if (s->dead) return FALSE;
         snprintf(b, sizeof b, "%u", (unsigned)((s->rgb >> 16) & 0xFF));
         set_item_text(d, COLOR_BLUE, from_acp(b));
-        if ((s->cc->Flags & CC_ENABLEHOOK_) && s->cc->lpfnHook && tt_code_executable(s->cc->lpfnHook)) {
-            return (INT_PTR)call_comdlg_hook(s->cc->lpfnHook, d, msg, wp, (LPARAM)s->cc);
+        if (s->dead) return FALSE;
+        if ((s->flags & CC_ENABLEHOOK_) && s->hook && tt_code_callable(s->hook)) {
+            return (INT_PTR)call_comdlg_hook(s->hook, d, msg, wp, (LPARAM)s->cc);
         }
         return TRUE;
     }
     if (msg == 0x0082 /* WM_NCDESTROY */) {
         cc_state *s = (cc_state *)take_dlg_state(d);
-        if (s && s->cc && (s->cc->Flags & CC_ENABLEHOOK_) && s->cc->lpfnHook)
-            call_comdlg_hook(s->cc->lpfnHook, d, msg, wp, lp);
+        if (s) {
+            tt::UnwindUndo drop_undo(s, dlg_ctl_drop<cc_state>);
+            DlgPin<cc_state> drop{ s, &drop_undo };
+            s->dead = true;
+            if ((s->flags & CC_ENABLEHOOK_) && s->hook)
+                call_comdlg_hook(s->hook, d, msg, wp, lp);
+        }
         return FALSE;
     }
-    cc_state *s = (cc_state *)get_dlg_state(d);
-    if (s && s->cc && (s->cc->Flags & CC_ENABLEHOOK_) && s->cc->lpfnHook) {
-        UINT_PTR hr = call_comdlg_hook(s->cc->lpfnHook, d, msg, wp, lp);
+    cc_state *s = retain_dlg_state<cc_state>(d);
+    if (!s) return FALSE;
+    tt::UnwindUndo s_undo(s, dlg_ctl_drop<cc_state>);
+    DlgPin<cc_state> pin{ s, &s_undo };
+    if (!s->dead && (s->flags & CC_ENABLEHOOK_) && s->hook) {
+        UINT_PTR hr = call_comdlg_hook(s->hook, d, msg, wp, lp);
         if (hr) return (INT_PTR)hr;
-        s = (cc_state *)get_dlg_state(d);
     }
-    if (msg == 0x0111 /* WM_COMMAND */ && s) {
+    if (msg == 0x0111 /* WM_COMMAND */ && !s->dead) {
         WORD id = (WORD)wp;
         if (id == IDOK_) {
             int r = parse_byte_field(d, COLOR_RED, (int)(s->rgb & 0xFF));
             int g = parse_byte_field(d, COLOR_GREEN, (int)((s->rgb >> 8) & 0xFF));
             int b = parse_byte_field(d, COLOR_BLUE, (int)((s->rgb >> 16) & 0xFF));
-            s->rgb = (DWORD)((r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16));
+            if (!s->dead) s->rgb = (DWORD)((r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16));
             end_dlg(d, IDOK_);
             return TRUE;
         }
@@ -634,22 +694,31 @@ BOOL choose_color_common(CHOOSECOLOR_ *cc)
     t.item(DEFPUSH_ | TAB_, 46, 68, 50, 14, IDOK_, C_BUTTON, u"OK");
     t.item(TAB_, 104, 68, 50, 14, IDCANCEL_, C_BUTTON, u"Cancel");
 
-    cc_state s;
-    s.cc = cc;
-    s.rgb = (cc->Flags & CC_RGBINIT_) ? (cc->rgbResult & 0x00FFFFFFu) : 0;
+    cc_state *s = new (std::nothrow) cc_state();
+    if (!s) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE_); return FALSE; }
+    tt::UnwindUndo s_undo(s, dlg_ctl_drop<cc_state>);
+    DlgPin<cc_state> own{ s, &s_undo };
+    s->cc = cc;
+    s->flags = cc->Flags;
+    s->hook = cc->lpfnHook;
+    s->rgb = (cc->Flags & CC_RGBINIT_) ? (cc->rgbResult & 0x00FFFFFFu) : 0;
 
     UI("user32", DialogBoxIndirectParamW, INT_PTR (WINAPI *)(HINSTANCE, const void *, HWND, void *, LPARAM));
     if (!DialogBoxIndirectParamW_) { tt_comdlg_set_error(CDERR_DIALOGFAILURE_); return FALSE; }
-    INT_PTR r = DialogBoxIndirectParamW_(nullptr, t.t.data(), cc->hwndOwner, (void *)cc_dlg_proc, (LPARAM)&s);
+    INT_PTR r = DialogBoxIndirectParamW_(nullptr, t.t.data(), cc->hwndOwner, (void *)cc_dlg_proc, (LPARAM)s);
     if (r != IDOK_) return FALSE;
-    cc->rgbResult = s.rgb;
+    if (!tt_mem_writable(cc, sizeof(CHOOSECOLOR_))) { tt_comdlg_set_error(CDERR_INITIALIZATION_); return FALSE; }
+    cc->rgbResult = s->rgb;
     return TRUE;
 }
 
 /* ================================================================== ChooseFont */
 
-struct cf_state {
+struct cf_state : tt::ctl_base {
     CHOOSEFONT_ *cf = nullptr;
+    DWORD flags = 0;
+    void *hook = nullptr;
+    HDC hdc = nullptr;
     bool wide = true;
     LOGFONTW_ lf = {};
     INT point_size = 100;
@@ -690,21 +759,25 @@ static int WINAPI enum_font_cb(const void *elf, const void *ntm, DWORD font_type
 INT_PTR WINAPI cf_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == 0x0110 /* WM_INITDIALOG */) {
+        if (has_dlg_state(d)) return FALSE;
         cf_state *s = (cf_state *)lp;
-        if (!s) return FALSE;
-        set_dlg_state(d, s);
+        if (!s || !attach_dlg_state(d, s)) return FALSE;
+        __atomic_add_fetch(&s->refs, 1u, __ATOMIC_RELAXED);
+        tt::UnwindUndo s_undo(s, dlg_ctl_drop<cf_state>);
+        DlgPin<cf_state> pin{ s, &s_undo };
         /* Populate font families */
         UI("user32", GetDC, HDC (WINAPI *)(HWND));
         UI("user32", ReleaseDC, int (WINAPI *)(HWND, HDC));
         UI("gdi32", EnumFontFamiliesExW, int (WINAPI *)(HDC, void *, void *, LPARAM, DWORD));
         if (GetDC_ && EnumFontFamiliesExW_) {
-            HDC hdc = s->cf->hDC ? s->cf->hDC : GetDC_(nullptr);
+            HDC hdc = s->hdc ? s->hdc : GetDC_(nullptr);
             if (hdc) {
                 LOGFONTW_ q = {}; q.lfCharSet = 1 /* DEFAULT_CHARSET */;
                 EnumFontFamiliesExW_(hdc, &q, (void *)enum_font_cb, (LPARAM)d, 0);
-                if (!s->cf->hDC && ReleaseDC_) ReleaseDC_(nullptr, hdc);
+                if (!s->hdc && ReleaseDC_) ReleaseDC_(nullptr, hdc);
             }
         }
+        if (s->dead) return FALSE;
         if (s->lf.lfFaceName[0]) set_item_text(d, cmb1, s->lf.lfFaceName);
         else dlg_send(d, cmb1, 0x014E /* CB_SETCURSEL */, 0, 0);
 
@@ -724,34 +797,44 @@ INT_PTR WINAPI cf_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         dlg_send(d, cmb3, 0x014E, (WPARAM)sz_sel, 0);
         set_check(d, chx1, s->lf.lfStrikeOut != 0);
         set_check(d, chx2, s->lf.lfUnderline != 0);
-        if ((s->cf->Flags & CF_ENABLEHOOK_) && s->cf->lpfnHook && tt_code_executable(s->cf->lpfnHook)) {
-            return (INT_PTR)call_comdlg_hook(s->cf->lpfnHook, d, msg, wp, (LPARAM)s->cf);
+        if (!s->dead && (s->flags & CF_ENABLEHOOK_) && s->hook && tt_code_callable(s->hook)) {
+            return (INT_PTR)call_comdlg_hook(s->hook, d, msg, wp, (LPARAM)s->cf);
         }
         return TRUE;
     }
     if (msg == 0x0082 /* WM_NCDESTROY */) {
         cf_state *s = (cf_state *)take_dlg_state(d);
-        if (s && s->cf && (s->cf->Flags & CF_ENABLEHOOK_) && s->cf->lpfnHook)
-            call_comdlg_hook(s->cf->lpfnHook, d, msg, wp, lp);
+        if (s) {
+            tt::UnwindUndo drop_undo(s, dlg_ctl_drop<cf_state>);
+            DlgPin<cf_state> drop{ s, &drop_undo };
+            s->dead = true;
+            if ((s->flags & CF_ENABLEHOOK_) && s->hook)
+                call_comdlg_hook(s->hook, d, msg, wp, lp);
+        }
         return FALSE;
     }
-    cf_state *s = (cf_state *)get_dlg_state(d);
-    if (s && s->cf && (s->cf->Flags & CF_ENABLEHOOK_) && s->cf->lpfnHook) {
-        UINT_PTR hr = call_comdlg_hook(s->cf->lpfnHook, d, msg, wp, lp);
+    cf_state *s = retain_dlg_state<cf_state>(d);
+    if (!s) return FALSE;
+    tt::UnwindUndo s_undo(s, dlg_ctl_drop<cf_state>);
+    DlgPin<cf_state> pin{ s, &s_undo };
+    if (!s->dead && (s->flags & CF_ENABLEHOOK_) && s->hook) {
+        UINT_PTR hr = call_comdlg_hook(s->hook, d, msg, wp, lp);
         if (hr) return (INT_PTR)hr;
-        s = (cf_state *)get_dlg_state(d);
     }
-    if (msg == 0x0111 /* WM_COMMAND */ && s) {
+    if (msg == 0x0111 /* WM_COMMAND */ && !s->dead) {
         WORD id = (WORD)wp;
         if (id == IDOK_) {
             cd_wstr face = get_item_text(d, cmb1);
+            if (s->dead) return TRUE;
             if (!face.empty()) write_buf_str(s->lf.lfFaceName, 32, face, true);
             LRESULT st_idx = dlg_send(d, cmb2, 0x0147 /* CB_GETCURSEL */, 0, 0);
+            if (s->dead) return TRUE;
             if (st_idx >= 0) {
                 s->lf.lfWeight = (st_idx & 2) ? 700 : 400;
                 s->lf.lfItalic = (st_idx & 1) ? 1 : 0;
             }
             cd_wstr szs = get_item_text(d, cmb3);
+            if (s->dead) return TRUE;
             int64_t pts = 0;
             for (WCHAR c : szs) {
                 if (c >= '0' && c <= '9') {
@@ -765,7 +848,7 @@ INT_PTR WINAPI cf_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
             }
             s->lf.lfStrikeOut = is_checked(d, chx1) ? 1 : 0;
             s->lf.lfUnderline = is_checked(d, chx2) ? 1 : 0;
-            if (s->cf->Flags & CF_NOSCRIPTSEL_) {
+            if (s->flags & CF_NOSCRIPTSEL_) {
                 s->lf.lfCharSet = 1 /* DEFAULT_CHARSET */;
             } else {
                 bool found_sym = cf_ieq(s->lf.lfFaceName, "Symbol") || cf_ieq(s->lf.lfFaceName, "Wingdings") ||
@@ -821,30 +904,36 @@ BOOL choose_font_common(CHOOSEFONT_ *cf, bool wide)
         return FALSE;
     }
 
-    cf_state s;
-    s.cf = cf;
-    s.wide = wide;
-    s.lf.lfHeight = -13;
-    s.lf.lfWeight = 400;
-    s.point_size = 100;
-    write_buf_str(s.lf.lfFaceName, 32, (const WCHAR *)u"Arial", true);
+    cf_state *s = new (std::nothrow) cf_state();
+    if (!s) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE_); return FALSE; }
+    tt::UnwindUndo s_undo(s, dlg_ctl_drop<cf_state>);
+    DlgPin<cf_state> own{ s, &s_undo };
+    s->cf = cf;
+    s->flags = cf->Flags;
+    s->hook = cf->lpfnHook;
+    s->hdc = cf->hDC;
+    s->wide = wide;
+    s->lf.lfHeight = -13;
+    s->lf.lfWeight = 400;
+    s->point_size = 100;
+    write_buf_str(s->lf.lfFaceName, 32, (const WCHAR *)u"Arial", true);
     if (cf->Flags & CF_INITTOLOGFONTSTRUCT_) {
         if (wide) {
-            memcpy(&s.lf, cf->lpLogFont, sizeof(LOGFONTW_));
-            s.lf.lfFaceName[31] = 0;
+            memcpy(&s->lf, cf->lpLogFont, sizeof(LOGFONTW_));
+            s->lf.lfFaceName[31] = 0;
         } else {
             LOGFONTA_ la = {};
             memcpy(&la, cf->lpLogFont, sizeof la);
-            memcpy(&s.lf, &la, offsetof(LOGFONTA_, lfFaceName));
-            write_buf_str(s.lf.lfFaceName, 32, read_buf_str(la.lfFaceName, 32, false), true);
+            memcpy(&s->lf, &la, offsetof(LOGFONTA_, lfFaceName));
+            write_buf_str(s->lf.lfFaceName, 32, read_buf_str(la.lfFaceName, 32, false), true);
         }
-        if (s.lf.lfHeight) {
-            int64_t h = s.lf.lfHeight < 0 ? -(int64_t)s.lf.lfHeight : (int64_t)s.lf.lfHeight;
+        if (s->lf.lfHeight) {
+            int64_t h = s->lf.lfHeight < 0 ? -(int64_t)s->lf.lfHeight : (int64_t)s->lf.lfHeight;
             if (h > 1000000) h = 1000000;
             int64_t ps = (h * 720 + 48) / 96;
             if (ps < 10) ps = 10;
             if (ps > 16380) ps = 16380;
-            s.point_size = (INT)ps;
+            s->point_size = (INT)ps;
         }
     }
 
@@ -862,19 +951,28 @@ BOOL choose_font_common(CHOOSEFONT_ *cf, bool wide)
 
     UI("user32", DialogBoxIndirectParamW, INT_PTR (WINAPI *)(HINSTANCE, const void *, HWND, void *, LPARAM));
     if (!DialogBoxIndirectParamW_) { tt_comdlg_set_error(CDERR_DIALOGFAILURE_); return FALSE; }
-    INT_PTR r = DialogBoxIndirectParamW_(nullptr, t.t.data(), cf->hwndOwner, (void *)cf_dlg_proc, (LPARAM)&s);
+    INT_PTR r = DialogBoxIndirectParamW_(nullptr, t.t.data(), cf->hwndOwner, (void *)cf_dlg_proc, (LPARAM)s);
     if (r != IDOK_) return FALSE;
 
+    if (!tt_mem_writable(cf, sizeof(CHOOSEFONT_))) {
+        tt_comdlg_set_error(CDERR_INITIALIZATION_);
+        return FALSE;
+    }
+    void *dst_lf = cf->lpLogFont;
+    if (!dst_lf || !tt_mem_writable(dst_lf, wide ? sizeof(LOGFONTW_) : sizeof(LOGFONTA_))) {
+        tt_comdlg_set_error(CDERR_INITIALIZATION_);
+        return FALSE;
+    }
     if (wide) {
-        memcpy(cf->lpLogFont, &s.lf, sizeof(LOGFONTW_));
+        memcpy(dst_lf, &s->lf, sizeof(LOGFONTW_));
     } else {
         LOGFONTA_ la = {};
-        memcpy(&la, &s.lf, offsetof(LOGFONTA_, lfFaceName));
-        write_buf_str(la.lfFaceName, 32, read_buf_str(s.lf.lfFaceName, 32, true), false);
-        memcpy(cf->lpLogFont, &la, sizeof la);
+        memcpy(&la, &s->lf, offsetof(LOGFONTA_, lfFaceName));
+        write_buf_str(la.lfFaceName, 32, read_buf_str(s->lf.lfFaceName, 32, true), false);
+        memcpy(dst_lf, &la, sizeof la);
     }
-    cf->iPointSize = s.point_size;
-    cf->nFontType = 0x2000 /* SCREEN_FONTTYPE */ | (s.lf.lfWeight >= 600 ? 0x0100 /* BOLD_FONTTYPE */ : 0x0400 /* REGULAR_FONTTYPE */) | (s.lf.lfItalic ? 0x0200 /* ITALIC_FONTTYPE */ : 0);
+    cf->iPointSize = s->point_size;
+    cf->nFontType = 0x2000 /* SCREEN_FONTTYPE */ | (s->lf.lfWeight >= 600 ? 0x0100 /* BOLD_FONTTYPE */ : 0x0400 /* REGULAR_FONTTYPE */) | (s->lf.lfItalic ? 0x0200 /* ITALIC_FONTTYPE */ : 0);
     return TRUE;
 }
 

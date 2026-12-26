@@ -26,6 +26,7 @@
 #include "controls_ref.h"
 #include "nls.h"
 #include "util/sent_text.h"
+#include "util/unwind_undo.h"
 #include <wctype.h>
 
 #define LOWORD_(l) ((WORD)((ULONG_PTR)(l) & 0xFFFF))
@@ -928,14 +929,22 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             else if (code == 0x300 /* EN_CHANGE */) {
                 if (c->in_sync) return 0;
                 notify(c, CBN_EDITCHANGE);
+                if (c->dead) return 0;
                 if (c->dropped) {   /* the list follows what is typed */
                     int n = std::max(0, (int)send(c->edit, 0x000E, 0, 0));
+                    if (c->dead) return 0;
                     void *buf = calloc((size_t)n + 2, c->unicode ? 2 : 1);   /* one more: it ends even when a subclass fills it */
                     if (!buf) return 0;
+                    tt::UnwindUndo buf_undo(buf, free);
                     send(c->edit, 0x000D, (WPARAM)n + 1, (LPARAM)buf);
-                    LRESULT i = n ? send(c->list, LB_FINDSTRING, (WPARAM)-1, (LPARAM)buf) : CB_ERR;
-                    send(c->list, LB_SETCURSEL, (WPARAM)i, 0);
-                    if (i >= 0) send(c->list, LB_SETTOPINDEX, (WPARAM)i, 0);
+                    if (!c->dead) {
+                        LRESULT i = n ? send(c->list, LB_FINDSTRING, (WPARAM)-1, (LPARAM)buf) : CB_ERR;
+                        if (!c->dead) {
+                            send(c->list, LB_SETCURSEL, (WPARAM)i, 0);
+                            if (!c->dead && i >= 0) send(c->list, LB_SETTOPINDEX, (WPARAM)i, 0);
+                        }
+                    }
+                    buf_undo.end();
                     free(buf);
                 }
             } else if (code == 0x400 /* EN_UPDATE */) {
