@@ -1610,12 +1610,12 @@ static WINAPI HRESULT tt_ScriptShape(HDC hdc, void **psc, const WCHAR *chars, in
                                      SCRIPT_VISATTR_ *va, int *count)
 {
     if (!psc || !psa || !chars || n <= 0 || max < 0 || !out || !va || !count) return E_INVALIDARG;
-    if (n > USP_MAX_CHARS) return E_OUTOFMEMORY;
     if (!tt_mem_writable(psc, sizeof(*psc)) || !tt_mem_writable(psa, sizeof(*psa)) || !tt_mem_writable(count, sizeof(*count))) return E_INVALIDARG;
     if (!usp_buf_r(chars, n, sizeof(WCHAR))) return E_INVALIDARG;
     if (!logclust) { usp_cache *c; HRESULT hr = get_cache(hdc, psc, &c); return hr != S_OK ? hr : E_FAIL_; }
     int min_out = std::min(max, n);
     if (!usp_buf_w(logclust, n, sizeof(WORD)) || !usp_buf_w(out, min_out, sizeof(WORD)) || !usp_buf_w(va, min_out, sizeof(*va))) return E_INVALIDARG;
+    if (n > USP_MAX_CHARS) return E_OUTOFMEMORY;
     tt::guest_array<WCHAR, 256> in_chars((size_t)n);
     if (!in_chars.p) return E_OUTOFMEMORY;
     memcpy(in_chars.p, chars, (size_t)n * sizeof(WCHAR));
@@ -1627,12 +1627,12 @@ static WINAPI HRESULT tt_ScriptShapeOpenType(HDC hdc, void **psc, SCRIPT_ANALYSI
 {
     if (!psc || !tt_mem_writable(psc, sizeof(*psc))) return E_INVALIDARG;
     if (!psa || !chars || n <= 0 || max < 0 || !out || !char_props || !glyph_props || !count || nranges < 0) { tt_set_last_error(0); return E_INVALIDARG; }
-    if (n > USP_MAX_CHARS || nranges > USP_MAX_RANGES) return E_OUTOFMEMORY;
     if (!tt_mem_writable(psa, sizeof(*psa)) || !tt_mem_writable(count, sizeof(*count)) || !usp_buf_r(chars, n, sizeof(WCHAR)) || !usp_buf_w(char_props, n, sizeof(*char_props))) { tt_set_last_error(0); return E_INVALIDARG; }
     if (!logclust) { usp_cache *c; HRESULT hr = get_cache(hdc, psc, &c); return hr != S_OK ? hr : E_FAIL_; }
     int min_out = std::min(max, n);
     if (!usp_buf_w(logclust, n, sizeof(WORD)) || !usp_buf_w(out, min_out, sizeof(WORD)) || !usp_buf_w(glyph_props, min_out, sizeof(*glyph_props))) { tt_set_last_error(0); return E_INVALIDARG; }
     if (nranges && (!usp_buf_r(range_chars, nranges, sizeof(int)) || !usp_buf_r(range_props, nranges, sizeof(*range_props)))) { tt_set_last_error(0); return E_INVALIDARG; }
+    if (n > USP_MAX_CHARS || nranges > USP_MAX_RANGES) return E_OUTOFMEMORY;
     std::vector<range_features> ranges;
     int total_feats = 0;
     for (int i = 0, at = 0; i < nranges; i++) {
@@ -1646,8 +1646,8 @@ static WINAPI HRESULT tt_ScriptShapeOpenType(HDC hdc, void **psc, SCRIPT_ANALYSI
             TEXTRANGE_PROPERTIES_ rp = {};
             tt_read_once(rp, rp_ptr);
             if (rp.cotfRecords > 0 && rp.potfRecords) {
-                if (rp.cotfRecords > USP_MAX_FEATURES - total_feats) return E_OUTOFMEMORY;
                 if (!usp_buf_r(rp.potfRecords, rp.cotfRecords, sizeof(*rp.potfRecords))) return E_INVALIDARG;
+                if (rp.cotfRecords > USP_MAX_FEATURES - total_feats) return E_OUTOFMEMORY;
                 range_features rf;
                 rf.start = at;
                 rf.end = at + len;
@@ -1681,11 +1681,11 @@ static WINAPI HRESULT tt_ScriptPlace(HDC hdc, void **psc, const WORD *glyphs, in
                                      int *adv, GOFFSET_ *off, ABC_ *abc)
 {
     if (!psc || !psa || !va || !adv || !off || n < 0 || (n && !glyphs)) return E_INVALIDARG;
-    if (n > USP_MAX_CHARS) return E_OUTOFMEMORY;
     if (!tt_mem_writable(psc, sizeof(*psc)) || !tt_mem_readable(psa, sizeof(*psa)) || !usp_buf_r(glyphs, n, sizeof(WORD)) ||
         !usp_buf_r(va, n, sizeof(*va)) || !usp_buf_w(adv, n, sizeof(int)) || !usp_buf_w(off, n, sizeof(*off)) ||
         (abc && !tt_mem_writable(abc, sizeof(*abc))))
         return E_INVALIDARG;
+    if (n > USP_MAX_CHARS) return E_OUTOFMEMORY;
     return place(hdc, psc, glyphs, n, va, sizeof *va, psa, adv, off, abc);
 }
 static WINAPI HRESULT tt_ScriptPlaceOpenType(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG tag_script, ULONG tag_lang, int *range_chars,
@@ -1695,12 +1695,12 @@ static WINAPI HRESULT tt_ScriptPlaceOpenType(HDC hdc, void **psc, SCRIPT_ANALYSI
 {
     if (!psc || !tt_mem_writable(psc, sizeof(*psc))) return E_INVALIDARG;
     if (!psa || !glyph_props || !adv || !off || n < 0 || (n && !glyphs)) { tt_set_last_error(0); return E_INVALIDARG; }
-    if (n > USP_MAX_CHARS) return E_OUTOFMEMORY;
     if (!tt_mem_readable(psa, sizeof(*psa)) || !usp_buf_r(glyphs, n, sizeof(WORD)) || !usp_buf_r(glyph_props, n, sizeof(*glyph_props)) ||
         !usp_buf_w(adv, n, sizeof(int)) || !usp_buf_w(off, n, sizeof(*off)) || (abc && !tt_mem_writable(abc, sizeof(*abc)))) {
         tt_set_last_error(0);
         return E_INVALIDARG;
     }
+    if (n > USP_MAX_CHARS) return E_OUTOFMEMORY;
     return place(hdc, psc, glyphs, n, &glyph_props[0].sva, sizeof *glyph_props, psa, adv, off, abc);
 }
 

@@ -2,7 +2,7 @@
 # int3_way_signals.py TITANIA PROGRAM ARGUMENT...: runs a program that raises int3 (test_int3_way_1440 regs) as a debugger and sends its thread
 # Titania's stop signal at each instruction of the way into SIGTRAP's handler and out of it (seh_asm.S tt_trap_entry, tt_trap_go), one for each
 # int3: places that a storm meets once in a thousand stops or never. x86-64 only.
-import ctypes, os, signal, subprocess, sys
+import ctypes, os, signal, struct, subprocess, sys, tempfile
 
 libc = ctypes.CDLL(None, use_errno=True)
 libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
@@ -10,19 +10,45 @@ libc.ptrace.restype = ctypes.c_long
 TRACEME, CONT, GETREGS, SETREGS, SETOPTIONS = 0, 7, 12, 13, 0x4200
 CLONE, EXITKILL, RIP, STOP_SIGNAL, DUMP_SIGNAL = 8, 1 << 20, 16, signal.SIGRTMIN + 4, signal.SIGRTMIN + 6   # (glibc's SIGRTMIN: SIG_SUSPEND, SIG_STACKDUMP)
 
-names = {}
-for line in subprocess.run(["nm", sys.argv[1]], capture_output=True, text=True).stdout.splitlines():
-    part = line.split()
-    if len(part) == 3 and (part[2].startswith("tt_trap_") or part[2] in ("_Z11tt_sig_waitiP9siginfo_tPv", "_ZL17stackdump_handleriP9siginfo_tPv")):
-        names[part[2]] = int(part[0], 16)
-code = subprocess.run(["objdump", "-d", "--start-address=%d" % names["tt_trap_entry"], "--stop-address=%d" % (names["tt_trap_go_end"] + 1), sys.argv[1]], capture_output=True, text=True).stdout
-clines = [l for l in code.splitlines() if l.startswith(" ") and l.count("\t") >= 2]
+# Read ELF64 .symtab and tiny code slices directly: nm + 2x full-binary objdump on debug titania exceeds 5s.
+WANT = {b"tt_trap_entry", b"tt_trap_noted", b"tt_trap_go", b"tt_trap_go_sp", b"tt_trap_go_end",
+        b"_Z11tt_sig_waitiP9siginfo_tPv", b"_ZL17stackdump_handleriP9siginfo_tPv", b"_ZL10fault_mask"}
+names, sizes, text_secs = {}, {}, []
+with open(sys.argv[1], "rb") as f:
+    eh = f.read(64)
+    shoff = struct.unpack_from("<Q", eh, 40)[0]
+    shentsize, shnum = struct.unpack_from("<HH", eh, 58)
+    f.seek(shoff)
+    shdrs = [struct.unpack("<IIQQQQIIQQ", f.read(shentsize)[:64]) for _ in range(shnum)]
+    for sh_type, sh_flags, sh_addr, sh_off, sh_size, sh_link, _, _, _ in [(s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9]) for s in shdrs]:
+        if sh_type == 1 and (sh_flags & 4): text_secs.append((sh_addr, sh_off, sh_size))
+        elif sh_type == 2:   # SHT_SYMTAB
+            _, _, _, str_off, str_sz = shdrs[sh_link][1:6]
+            f.seek(str_off); strtab = f.read(str_sz)
+            f.seek(sh_off); symtab = f.read(sh_size)
+            for st_name, _, _, _, st_val, st_sz in struct.iter_unpack("<IBBHQQ", symtab):
+                if st_name:
+                    end = strtab.find(b"\0", st_name)
+                    nm = strtab[st_name:end]
+                    if nm in WANT: names[nm.decode()] = st_val; sizes[nm.decode()] = st_sz
+    def disasm_slice(vaddr, length):
+        for sa, so, ss in text_secs:
+            if sa <= vaddr and vaddr + length <= sa + ss:
+                f.seek(so + (vaddr - sa)); raw = f.read(length)
+                with tempfile.NamedTemporaryFile() as tf:
+                    tf.write(raw); tf.flush()
+                    out = subprocess.run(["objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "--adjust-vma=%#x" % vaddr, tf.name], capture_output=True, text=True).stdout
+                return [l for l in out.splitlines() if l.startswith(" ") and l.count("\t") >= 2]
+        raise RuntimeError("section not found for %#x" % vaddr)
+    clines = disasm_slice(names["tt_trap_entry"], names["tt_trap_go_end"] - names["tt_trap_entry"] + 16)
+    clines = [l for l in clines if int(l.split(":")[0], 16) <= names["tt_trap_go_end"]]
+    wcode = disasm_slice(names["_Z11tt_sig_waitiP9siginfo_tPv"], sizes["_Z11tt_sig_waitiP9siginfo_tPv"])
 places = [int(l.split(":")[0], 16) for l in clines]
 xrstor = next(int(l.split(":")[0], 16) for l in clines if "\txrstor" in l)
 clear_i = next(i for i, l in enumerate(clines) if "$0x0,0x38(%rsi)" in l)
 after_clear = int(clines[clear_i + 1].split(":")[0], 16)
-wcode = [l for l in subprocess.run(["objdump", "-d", "--disassemble=_Z11tt_sig_waitiP9siginfo_tPv", sys.argv[1]], capture_output=True, text=True).stdout.splitlines() if l.startswith(" ") and l.count("\t") >= 2]
-wait_masks = {int(wcode[i].split(":")[0], 16): int(wcode[i + 1].split(":")[0], 16) for i, l in enumerate(wcode) if "syscall@plt" in l and any("fault_mask" in wcode[k] for k in range(max(0, i - 8), i))}
+fmask_tag = "# %#x" % names["_ZL10fault_mask"]
+wait_masks = {int(wcode[i].split(":")[0], 16): int(wcode[i + 1].split(":")[0], 16) for i, l in enumerate(wcode) if "\tcall" in l and any(fmask_tag in wcode[k] for k in range(max(0, i - 8), i))}
 dump_fn = names["_ZL17stackdump_handleriP9siginfo_tPv"]
 assert names["tt_trap_go_sp"] in places and places[-1] == names["tt_trap_go_end"] and len(places) > 30 and wait_masks
 # Two-signal cases: S1 (SIG_SUSPEND) interrupts tt_trap_entry, tt_trap_go entry, xrstor64, and right after movq $0,56(%rsi); S2 (SIG_STACKDUMP) arrives in tt_sig_wait before rt_sigprocmask

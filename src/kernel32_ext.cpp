@@ -5236,11 +5236,7 @@ static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD
     if (cls == 11 /* ProcessMaxOverridePrefetchParameter */) {
         if (size != 4u) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
         if (!TT_64 || !info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-        if (p != (HANDLE)(LONG_PTR)-1) {
-            DWORD rights = 0;
-            if (!tt_ref_rights(p, TT_OBJ_PROCESS, &rights)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
-            if (!tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
-        }
+        /* Win11 26100 x64 ignores hProcess for this system-wide parameter (wave_939.c:110). */
         if (!tt_mem_writable(info, size)) return set_error_ret(ERROR_NOACCESS, FALSE);
         *(DWORD *)info = 1u;
         return TRUE;

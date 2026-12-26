@@ -1126,7 +1126,8 @@ static WINAPI DWORD64 tt_SymLoadModuleEx(HANDLE process, HANDLE file, const char
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return 0;
     }
-    tt::A16 wi(image ? img_s.c_str() : "", -1, tt_file_cp()), wm(modname ? mod_s.c_str() : "", -1, tt_file_cp());
+    /* read_guest_cstr already converted tt_file_cp() -> UTF-8 */
+    tt::U16 wi(image ? img_s.c_str() : ""), wm(modname ? mod_s.c_str() : "");
     return tt_SymLoadModuleExW(process, file, image ? wi.c_str() : nullptr, modname ? wm.c_str() : nullptr, base, size, data, flags);
 }
 static WINAPI DWORD64 tt_SymLoadModule64(HANDLE process, HANDLE file, const char *image, const char *modname, DWORD64 base, DWORD size)

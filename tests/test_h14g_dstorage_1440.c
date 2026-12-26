@@ -1241,7 +1241,7 @@ static void test_directml(void)
 /* ================================================================== amdxc64 (H14G-47, x64 only) */
 
 #ifdef _WIN64
-DEFINE_GUID(IID_IAmdExtFfxApi_, 0x014937ec, 0x9288, 0x446f, 0xa9, 0xac, 0xd7, 0x5d, 0x8e, 0x30, 0xd7, 0xde);
+DEFINE_GUID(IID_IAmdExtFfxApi_, 0xb58d6601, 0x7401, 0x4234, 0x81, 0x80, 0x6f, 0xeb, 0xfc, 0x0e, 0x48, 0x4c);
 
 typedef struct { const void *vtbl; LONG refs; } ThrowOuter;
 static HRESULT WINAPI to_qi(ThrowOuter *t, REFIID r, void **p)

@@ -306,7 +306,7 @@ uint64_t service(tt_comm *c)
             if (r < 0 && errno == EINTR) continue;
             if (r < 0) {
                 int e = errno;
-                if (e == EAGAIN || e == EWOULDBLOCK) break;
+                if (e == EAGAIN || e == EWOULDBLOCK || ((c->hup || c->gone) && c->count >= c->ring_cap && (e == EIO || e == EPIPE))) break;
                 if (e == EFAULT) { op->done = 0; err_st = 0xC0000005u /* STATUS_ACCESS_VIOLATION */; }
                 else { err_st = 0xC0000185u /* STATUS_IO_DEVICE_ERROR */; }
                 break;

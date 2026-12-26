@@ -1842,9 +1842,17 @@ void synth_exit_nt(target *t, DBGUI_WAIT_STATE_CHANGE_ *st, DWORD code)
 
 /* shared wait loop for WaitForDebugEvent(Ex) and NtWaitForDebugEvent / DbgUiWaitStateChange */
 NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool has_timeout, bool alertable,
-                      DEBUG_EVENT_ *win_ev, bool ex, DBGUI_WAIT_STATE_CHANGE_ *nt_ev)
+                      DEBUG_EVENT_ *win_ev, bool ex, DBGUI_WAIT_STATE_CHANGE_ *nt_ev, DEBUG_EVENT_ *guest_win_ev = nullptr)
 {
     AlertWakeGuard aw(alertable);
+    /* Probe guest DEBUG_EVENT only once an event is ready (never on timeout, preserving PAGE_GUARD on Win11). */
+    bool guest_probed = (win_ev == nullptr);
+    auto ensure_guest_writable = [&](NTSTATUS *pst) -> bool {
+        if (guest_probed) return true;
+        if (!tt_probe_write_range(guest_win_ev, sizeof *guest_win_ev, pst)) return false;
+        guest_probed = true;
+        return true;
+    };
     for (;;) {
         if (alertable && aw.me) {
             if (__atomic_exchange_n(&aw.me->user_alerted, 0, __ATOMIC_ACQ_REL)) return DBG_ST_ALERTED;
@@ -1865,8 +1873,10 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
         }
         /* Deliver buffered initial attach events first (zero-timeout WaitForDebugEvent sees them immediately),
          * never delivering a second event for a target whose current event has not yet been continued. */
+        bool need_probe = false;
         for (target *t : d->t) {
             if (!t->pending && t->attach_pos < t->attach_q.size()) {
+                if (!guest_probed) { need_probe = true; break; }
                 queued_ev q = t->attach_q[t->attach_pos++];
                 if (t->attach_pos >= t->attach_q.size()) { t->attach_q.clear(); t->attach_pos = 0; }
                 if (win_ev) convert_win(t, q.m, win_ev, ex, q.fd);
@@ -1874,6 +1884,12 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
                 pthread_mutex_unlock(&d->mu);
                 return DBG_ST_SUCCESS;
             }
+        }
+        if (need_probe) {
+            pthread_mutex_unlock(&d->mu);
+            NTSTATUS pst = 0;
+            if (!ensure_guest_writable(&pst)) return pst;
+            continue;
         }
         for (target *t : d->t) {
             if (t->hung && !t->exit_reported && !t->pending) {
@@ -1884,6 +1900,8 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
         }
         if (hung_pid) {
             pthread_mutex_unlock(&d->mu);
+            NTSTATUS pst = 0;
+            if (!ensure_guest_writable(&pst)) return pst;
             DWORD code = query_dead_exit_code(hung_ref.get());
             pthread_mutex_lock(&d->mu);
             target *t = find_target_locked(d, hung_pid);
@@ -1980,12 +1998,24 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
                 }
             }
 #endif
+            if (!guest_probed) {
+                queued_ev q = {};
+                q.m = m;
+                q.fd = fd;
+                t->attach_q.insert(t->attach_q.begin() + (ptrdiff_t)t->attach_pos, q);
+                need_probe = true;
+                break;
+            }
             if (win_ev) convert_win(t, m, win_ev, ex, fd);
             else convert_nt(t, m, nt_ev, fd);
             pthread_mutex_unlock(&d->mu);
             return DBG_ST_SUCCESS;
         }
         pthread_mutex_unlock(&d->mu);
+        if (need_probe) {
+            NTSTATUS pst = 0;
+            if (!ensure_guest_writable(&pst)) return pst;
+        }
     }
 }
 
@@ -2654,14 +2684,12 @@ static BOOL wait_event_win(DEBUG_EVENT_ *ev, DWORD ms, bool ex)
         tt_set_last_nt_error(st);
         return FALSE;
     }
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(ev, sizeof *ev, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
     bool has_timeout = ms != 0xFFFFFFFFu;
     uint64_t now = has_timeout ? tt_monotonic_100ns() : 0;
     uint64_t rel = (uint64_t)ms * 10000ull;
     uint64_t end = has_timeout ? (rel > UINT64_MAX - now ? UINT64_MAX : now + rel) : 0;
     DEBUG_EVENT_ out = {};
-    NTSTATUS st = wait_dbg_obj(dr.get(), d, end, has_timeout, false, &out, ex, nullptr);
+    NTSTATUS st = wait_dbg_obj(dr.get(), d, end, has_timeout, false, &out, ex, nullptr, ev);
     if (st == DBG_ST_TIMEOUT) { tt_set_last_nt_error(st); tt_set_last_error(121 /* ERROR_SEM_TIMEOUT */); return FALSE; }
     if (st != DBG_ST_SUCCESS) { tt_set_last_nt_error(st); return FALSE; }
     if (!tt_poke_copy(ev, &out, sizeof out)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }

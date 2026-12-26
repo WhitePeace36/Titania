@@ -321,12 +321,15 @@ static void test_h14h_13_access(void)
         if (pGetProcInfo) {
             DWORD v = 0;
 #ifdef _WIN64
+            /* Win11 26100 x64 ignores hProcess for system-wide ProcessMaxOverridePrefetchParameter (11) (wave_939.c:110). */
             SetLastError(0);
-            CHECK(!pGetProcInfo((HANDLE)(ULONG_PTR)0x12340, 11, &v, sizeof v) && GetLastError() == ERROR_INVALID_HANDLE,
-                  "GetProcessInformation(11) invalid handle -> ERROR_INVALID_HANDLE");
+            CHECK(pGetProcInfo((HANDLE)(ULONG_PTR)0x12340, 11, &v, sizeof v) && v == 1,
+                  "GetProcessInformation(11) invalid handle succeeds on Win11 x64");
+            v = 0;
             SetLastError(0);
-            CHECK(!pGetProcInfo(limited_proc, 11, &v, sizeof v) && GetLastError() == ERROR_ACCESS_DENIED,
-                  "GetProcessInformation(11) limited proc -> ERROR_ACCESS_DENIED");
+            CHECK(pGetProcInfo(limited_proc, 11, &v, sizeof v) && v == 1,
+                  "GetProcessInformation(11) limited proc succeeds on Win11 x64");
+            v = 0;
             SetLastError(0);
             CHECK(pGetProcInfo(GetCurrentProcess(), 11, &v, sizeof v) && v == 1,
                   "GetProcessInformation(11) self succeeds");

@@ -6476,9 +6476,9 @@ static hrec make_hrec(DWORD pid, DWORD h, const tt_object *o, uint64_t obj, ULON
              hcnt, std::max((ULONG)std::max(__atomic_load_n(&o->refs, __ATOMIC_ACQUIRE), 0), hcnt) };
 }
 /* this process's handles; objects: with their addresses */
-static void live_handles(bool objects, std::vector<hrec> &out)
+static void live_handles(bool objects, std::vector<hrec> &out, size_t hint = 0)
 {
-    std::vector<HANDLE> hs((size_t)tt_handle_enum(NULL, 0, false) + 16);
+    std::vector<HANDLE> hs((hint ? hint : (size_t)tt_handle_enum(NULL, 0, false)) + 64);
     const int got = tt_handle_enum(hs.data(), (int)hs.size(), false);
     const DWORD pid = tt_self_pid();
     for (int i = 0; i < got; i++) {
@@ -6539,11 +6539,11 @@ static bool remote_handles(DWORD pid, uint64_t start, const tt_handle_table &t, 
     /* objects made one after the other lie side by side, but in slots 64 apart (sync.cpp's stripes): in the order of their
      * addresses one read brings many of them */
     std::vector<std::pair<uint64_t, uint32_t>> order;
-    std::vector<uint8_t> window(8192 + 8);
+    std::vector<uint8_t> window(65536 + 8);
     uint64_t win_at = 0; size_t win_n = 0;
     auto object_at = [&](uint64_t at) -> const uint8_t * {
         if (at < win_at || at - win_at + t.object > win_n) {
-            const ssize_t got = tt_pread_some(fd, window.data(), 8192, win_at = at & ~4095ull);
+            const ssize_t got = tt_pread_some(fd, window.data(), 65536, win_at = at & ~4095ull);
             win_n = got > 0 ? (size_t)got : 0;
             /* (bug: with nothing mapped behind the first page the whole read fails, and its objects were left out) */
             if (at - win_at + t.object > win_n && rd(at, window.data(), t.object)) { win_at = at; win_n = t.object; }
@@ -6700,7 +6700,17 @@ static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
     }
     struct source { DWORD pid; uint64_t start; tt_handle_table t; };
     std::vector<source> others;
-    size_t count = (size_t)tt_handle_enum(NULL, 0, false);
+    const bool objects = tt_privilege_enabled(20 /* SeDebugPrivilege */);
+    size_t self_n = (size_t)tt_handle_enum(NULL, 0, false);
+    std::vector<hrec> live;
+    bool have_live = false;
+    /* Snapshot own handles before scanning /proc so same-process handle storms cannot outrun +0x2000 retries. */
+    if (buf && len >= hdr && self_n <= (len - hdr) / esz) {
+        live.reserve(self_n + 64);
+        live_handles(objects, live, self_n);
+        have_live = true;
+    }
+    size_t count = have_live ? live.size() : self_n;
     const uint64_t until = tt_monotonic_100ns() + 20000000;   /* 2 s for those that are starting, together */
     for (const tt_procinfo &p : tt_visible_processes()) {
         source s = { p.pid, 0, {} }; DWORD open;
@@ -6725,10 +6735,8 @@ static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
         return false;
     };
     if (!fits(count)) return ST_INFO_LENGTH_MISMATCH;   /* (the counts are enough to say so) */
-    const bool objects = tt_privilege_enabled(20 /* SeDebugPrivilege */);
-    std::vector<hrec> live;
     live.reserve(count + 64);
-    live_handles(objects, live);
+    if (!have_live) live_handles(objects, live, self_n);
     for (const source &s : others) remote_handles(s.pid, s.start, s.t, objects, live);
     if (!fits(live.size())) return ST_INFO_LENGTH_MISMATCH;   /* (opened meanwhile) */
     uint8_t *b = (uint8_t *)buf;
