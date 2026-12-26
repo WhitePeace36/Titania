@@ -379,17 +379,46 @@ static inline void pool_ref(tp_pool *p, int n = 1)
 {
     if (!p->is_default) __atomic_add_fetch(&p->refs, n, __ATOMIC_RELAXED);
 }
+static tp_pool *tp_pin_pool(tp_pool *p)
+{
+    if (!tp_valid(p, TP_KIND_POOL)) return nullptr;
+    tt::ScopedRdLock l(tp_reg_shard(p));
+    if (!tp_valid_locked(p, TP_KIND_POOL)) return nullptr;
+    if (p->is_default) return p;
+    int cur = __atomic_load_n(&p->refs, __ATOMIC_ACQUIRE);
+    while (cur > 0) {
+        if (__atomic_compare_exchange_n(&p->refs, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return p;
+    }
+    return nullptr;
+}
 /* Must be called WITHOUT p->lock or pools_lock held */
 static void pool_unref(tp_pool *p, int n = 1)
 {
-    if (p->is_default || __atomic_sub_fetch(&p->refs, n, __ATOMIC_ACQ_REL) != 0) return;
-    tp_unreg(p, TP_KIND_POOL);
-    pthread_mutex_lock(&pools_lock);
-    if (live_pools) for (auto it = live_pools->begin(); it != live_pools->end(); ++it)
-        if (*it == p) { live_pools->erase(it); break; }
-    pthread_mutex_unlock(&pools_lock);
-    pthread_mutex_destroy(&p->lock);
-    delete p;
+    if (p->is_default) return;
+    int old = __atomic_load_n(&p->refs, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (old > n) {
+            if (__atomic_compare_exchange_n(&p->refs, &old, old - n, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return;
+            continue;
+        }
+        /* Unregister under shard write lock before ref reaches 0 so tp_pin_pool cannot pin a dying pool. */
+        {
+            tt::ScopedWrLock l(tp_reg_shard(p));
+            old = __atomic_load_n(&p->refs, __ATOMIC_ACQUIRE);
+            if (old > n) continue;
+            __atomic_store_n(&p->refs, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&p->magic, (uint64_t)0, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_lock(&pools_lock);
+        if (live_pools) for (auto it = live_pools->begin(); it != live_pools->end(); ++it)
+            if (*it == p) { live_pools->erase(it); break; }
+        pthread_mutex_unlock(&pools_lock);
+        pthread_mutex_destroy(&p->lock);
+        delete p;
+        return;
+    }
 }
 /* (the pool goes with the memory, not in destroy: a thread that pinned the object can be about to lock it, cancel_queued) */
 inline item_owner::~item_owner() { if (pool) pool_unref(pool); pthread_mutex_destroy(&lock); pthread_cond_destroy(&idle); }
@@ -1016,12 +1045,23 @@ static void group_disassoc_done(cleanup_group *g)
     pthread_mutex_unlock(&g->lock);
     group_unref(g);
 }
-void group_add(item_owner *o)
+static cleanup_group *tp_pin_group(cleanup_group *g)
 {
-    if (!o->group) return;
-    o->owner_group = o->group;
-    group_ref(o->owner_group);
-    pthread_mutex_lock(&o->group->lock); group_list_push_back(o->group, o); pthread_mutex_unlock(&o->group->lock);
+    if (!tp_valid(g, TP_KIND_GROUP)) return nullptr;
+    tt::ScopedRdLock l(tp_reg_shard(g));
+    cleanup_group *res = nullptr;
+    if (tp_valid_locked(g, TP_KIND_GROUP)) {
+        res = g;
+        group_ref(res);
+    }
+    return res;
+}
+void group_add(item_owner *o, cleanup_group *g)
+{
+    if (!g) return;
+    o->group = g;
+    o->owner_group = g;   /* takes caller's pinned ref */
+    pthread_mutex_lock(&g->lock); group_list_push_back(g, o); pthread_mutex_unlock(&g->lock);
 }
 void group_remove(item_owner *o)
 {
@@ -1066,9 +1106,10 @@ void apply_env(item_owner *o, const callback_env *env)
     static constexpr size_t ENV_V1_CORE = offsetof(callback_env, ActivationContext);
     static constexpr size_t ENV_V1_FIN  = offsetof(callback_env, FinalizationCallback) + sizeof(void *);
     void *actctx = nullptr;
+    cleanup_group *grp = nullptr;
     if (env && tt_mem_readable(env, ENV_V1_CORE)) {
-        if (env->Pool && tp_valid(env->Pool, TP_KIND_POOL)) { o->pool = env->Pool; pool_ref(o->pool); }
-        if (env->CleanupGroup && tp_valid(env->CleanupGroup, TP_KIND_GROUP)) o->group = env->CleanupGroup;
+        if (env->Pool) o->pool = tp_pin_pool(env->Pool);
+        if (env->CleanupGroup) grp = tp_pin_group(env->CleanupGroup);
         o->cancel_cb = env->CancelCallback;
         o->race_dll = env->RaceDll;   /* (no module, or one that goes right now: not called, as recorded) */
         if (tt_mem_readable(env, ENV_V1_FIN)) { o->finalization_cb = env->FinalizationCallback; actctx = env->ActivationContext; }
@@ -1077,7 +1118,7 @@ void apply_env(item_owner *o, const callback_env *env)
     o->actctx = tt_actctx_hold(actctx);
     o->actctx_made = o->actctx && !actctx && o->kind != 'P';
     if (o->race_dll || o->actctx || o->finalization_cb) { o->run_bare = o->run; o->run = run_env; }
-    group_add(o);   /* last: from here on another thread may close it */
+    group_add(o, grp);   /* last: from here on another thread may close it */
 }
 
 /* ---- timers (host thread; queues callbacks) ---- */
@@ -1834,9 +1875,9 @@ static WINAPI BOOL tt_TrySubmitThreadpoolCallback(TP_SIMPLE_CALLBACK cb, void *c
     static constexpr size_t ENV_V1_CORE = offsetof(callback_env, ActivationContext);
     static constexpr size_t ENV_V1_FIN  = offsetof(callback_env, FinalizationCallback) + sizeof(void *);
     bool need_owned = false;
-    tp_pool *pool = nullptr;
+    tp_pool *pool_hint = nullptr;
     if (env && tt_mem_readable(env, ENV_V1_CORE)) {
-        if (env->Pool && tp_valid(env->Pool, TP_KIND_POOL)) pool = env->Pool;
+        pool_hint = env->Pool;
         if ((env->CleanupGroup && tp_valid(env->CleanupGroup, TP_KIND_GROUP)) || env->RaceDll) need_owned = true;
         if (!need_owned && tt_mem_readable(env, ENV_V1_FIN) && (env->FinalizationCallback || env->ActivationContext)) need_owned = true;
     }
@@ -1853,7 +1894,9 @@ static WINAPI BOOL tt_TrySubmitThreadpoolCallback(TP_SIMPLE_CALLBACK cb, void *c
     simple_pair *p = (simple_pair *)malloc(sizeof *p);
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     p->fn = (void *)cb; p->ctx = ctx;
+    tp_pool *pool = pool_hint ? tp_pin_pool(pool_hint) : nullptr;
     submit(&simple_owner, p, pool);
+    if (pool) pool_unref(pool);
     return TRUE;
 }
 
@@ -1878,16 +1921,17 @@ static WINAPI void tt_LeaveCriticalSectionWhenCallbackReturns(instance *in, void
 static WINAPI void tt_FreeLibraryWhenCallbackReturns(instance *in, HMODULE m) { if (in) { in->free_lib = m; in->at_end = true; } }
 /* TRUE when the pool can run its other callbacks meanwhile: a worker is idle or another can start (one starts now
  * when callbacks are queued); FALSE at the maximum, as on Windows */
-static WINAPI BOOL tt_CallbackMayRunLong(instance *in)
+static tp_pool *tp_pin_instance_pool(instance *in)
 {
-    if (!in || !tt_mem_writable(in, sizeof *in) || !in->pool ||
-        (in->pool != default_pool_get() && !tp_valid(in->pool, TP_KIND_POOL))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
+    if (!in || !tt_mem_writable(in, sizeof *in)) return nullptr;
+    tp_pool *p = in->pool;
+    if (!p) return nullptr;
+    return p == default_pool_get() ? p : tp_pin_pool(p);
+}
+static BOOL callback_may_run_long(instance *in, tp_pool *p)
+{
     if (in->may_run_long) return TRUE;
     in->may_run_long = true;   /* also when it fails: a repeat does not ask again (Wine sets it unconditionally too) */
-    tp_pool *p = in->pool;
     pthread_mutex_lock(&p->lock);
     p->long_running++;   /* until it returns (worker_main): later submits start workers past it */
     if (in->fin_guard) in->fin_guard->long_pool = p;
@@ -1896,6 +1940,17 @@ static WINAPI BOOL tt_CallbackMayRunLong(instance *in)
     int spawn = !p->idle && !p->jobs.empty() ? reserve_workers_locked(p, 1) : 0;
     pthread_mutex_unlock(&p->lock);
     if (spawn) start_workers(p, spawn);
+    return ok;
+}
+static WINAPI BOOL tt_CallbackMayRunLong(instance *in)
+{
+    tp_pool *p = tp_pin_instance_pool(in);
+    if (!p) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    BOOL ok = callback_may_run_long(in, p);
+    pool_unref(p);
     return ok;
 }
 namespace {
@@ -2332,18 +2387,16 @@ static WINAPI void tt_StartThreadpoolIo(tp_io *io)
     if (!io) return;
     item_owner *o = tp_pin_owner(io, TP_KIND_IO);
     if (!o) return;
-    bool started = false;
     {
         tt::ScopedRdLock rl(io_lock);
         pthread_mutex_lock(&o->lock);
-        if (!io->destroyed) {
+        if (!io->destroyed && !(__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_CLOSED)) {
             io->pending_ops++;
             owner_ref(o);
-            started = true;
+            __atomic_fetch_add(&o->state, ST_S_ONE, __ATOMIC_ACQ_REL);
         }
         pthread_mutex_unlock(&o->lock);
     }
-    if (started) __atomic_fetch_add(&o->state, ST_S_ONE, __ATOMIC_ACQ_REL);
     owner_unref(o);
 }
 /* an operation StartThreadpoolIo counted will not complete to the port (it failed, or completed synchronously on a
@@ -2439,11 +2492,12 @@ static WINAPI tp_pool *tt_CreateThreadpool(void *reserved)
 /* the pool goes once its pool objects are closed and its running workers finish; queued simple callbacks are dropped (Win11 26100 RUN30 KY.8) */
 static WINAPI void tt_CloseThreadpool(tp_pool *p)
 {
-    if (!tp_valid(p, TP_KIND_POOL) || p->is_default) return;
+    if (!tp_pin_pool(p)) return;
+    if (p->is_default) return;
     std::vector<void *> dropped_args;
     std::vector<std::pair<item_owner *, void *>> dropped_owned;
     pthread_mutex_lock(&p->lock);
-    if (p->closed) { pthread_mutex_unlock(&p->lock); return; }
+    if (p->closed) { pthread_mutex_unlock(&p->lock); pool_unref(p); return; }
     p->closed = true;
     for (auto it = p->jobs.begin(); it != p->jobs.end();) {
         if (it->owner == &simple_owner) {
@@ -2469,13 +2523,13 @@ static WINAPI void tt_CloseThreadpool(tp_pool *p)
         owner_done(o, DONE_QUEUED);
         if (held) race_free(held);
     }
-    pool_unref(p);
+    pool_unref(p, 2);   /* handle ref + our pin ref */
 }
 /* as Windows: a maximum of 0 is 1; the minimum follows a lower maximum (busy workers above it leave when done) */
 static WINAPI void tt_SetThreadpoolThreadMaximum(tp_pool *p, DWORD n)
 {
     TT_TRACE("SetThreadpoolThreadMaximum(%p, %lu)\n", (void *)p, (unsigned long)n);
-    if (!tp_valid(p, TP_KIND_POOL)) return;
+    if (!tp_pin_pool(p)) return;
     pthread_mutex_lock(&p->lock);
     p->max = n ? n : 1;
     if (p->min > p->max) p->min = p->max;
@@ -2493,6 +2547,7 @@ static WINAPI void tt_SetThreadpoolThreadMaximum(tp_pool *p, DWORD n)
     pthread_mutex_unlock(&p->lock);
     if (kick) injector_kick();
     if (spawn) start_workers(p, spawn);
+    pool_unref(p);
 }
 #ifndef STATUS_INVALID_HANDLE   /* (titania.h has only the SEH ones) */
 #define STATUS_INVALID_HANDLE ((NTSTATUS)0xC0000008)
@@ -2514,8 +2569,8 @@ static WINAPI void tt_SetThreadpoolThreadMaximum(tp_pool *p, DWORD n)
  * (Windows' ntdll!TpSetPoolMinThreads returns NTSTATUS; kernelbase!SetThreadpoolThreadMinimum wraps it) */
 static NTSTATUS pool_set_min(tp_pool *p, DWORD n)
 {
-    if (!tp_valid(p, TP_KIND_POOL)) return STATUS_INVALID_PARAMETER;
-    if (n > (DWORD)INT32_MAX) return STATUS_NO_MEMORY;
+    if (!tp_pin_pool(p)) return STATUS_INVALID_PARAMETER;
+    if (n > (DWORD)INT32_MAX) { pool_unref(p); return STATUS_NO_MEMORY; }
     pthread_mutex_lock(&p->lock);
     p->min = n;
     if (p->max < n) p->max = n;
@@ -2525,6 +2580,7 @@ static NTSTATUS pool_set_min(tp_pool *p, DWORD n)
     pthread_mutex_lock(&p->lock);
     bool ok = (DWORD)p->workers >= n;
     pthread_mutex_unlock(&p->lock);
+    pool_unref(p);
     return ok ? STATUS_SUCCESS : STATUS_NO_MEMORY;
 }
 static WINAPI BOOL tt_SetThreadpoolThreadMinimum(tp_pool *p, DWORD n)
@@ -2537,24 +2593,25 @@ static WINAPI BOOL tt_SetThreadpoolThreadMinimum(tp_pool *p, DWORD n)
 /* TP_POOL_STACK_INFORMATION { StackReserve, StackCommit }: the stacks of the workers started from now on */
 static WINAPI BOOL tt_SetThreadpoolStackInformation(tp_pool *p, const SIZE_T *info)
 {
-    if (!tp_valid(p, TP_KIND_POOL) || !info || !tt_mem_readable(info, 2 * sizeof(SIZE_T))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     SIZE_T vals[2];
-    memcpy(vals, info, sizeof vals);   /* stage guest buffer off-lock (may be unaligned) */
+    if (!info || !tt_peek_copy(vals, info, sizeof vals) || !tp_pin_pool(p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     pthread_mutex_lock(&p->lock);
     p->stack_reserve = vals[0];
     p->stack_commit = vals[1];
     pthread_mutex_unlock(&p->lock);
+    pool_unref(p);
     return TRUE;
 }
 static WINAPI BOOL tt_QueryThreadpoolStackInformation(tp_pool *p, SIZE_T *info)
 {
-    if (!tp_valid(p, TP_KIND_POOL) || !info || !tt_mem_writable(info, 2 * sizeof(SIZE_T))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!info || !tt_mem_writable(info, 2 * sizeof(SIZE_T)) || !tp_pin_pool(p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     SIZE_T vals[2];
     pthread_mutex_lock(&p->lock);
     vals[0] = p->stack_reserve;
     vals[1] = p->stack_commit;
     pthread_mutex_unlock(&p->lock);
-    memcpy(info, vals, sizeof vals);
+    pool_unref(p);
+    if (!tt_poke_copy(info, vals, sizeof vals)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 /* CloseThreadpoolCleanupGroupMembers takes its member while g->lock is still held (o->lock inside g->lock; nothing
@@ -2646,17 +2703,6 @@ static WINAPI cleanup_group *tt_CreateThreadpoolCleanupGroup(void)
     if (!g) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     tp_reg(g, TP_KIND_GROUP);
     return g;
-}
-static cleanup_group *tp_pin_group(cleanup_group *g)
-{
-    if (!tp_valid(g, TP_KIND_GROUP)) return nullptr;
-    tt::ScopedRdLock l(tp_reg_shard(g));
-    cleanup_group *res = nullptr;
-    if (tp_valid_locked(g, TP_KIND_GROUP)) {
-        res = g;
-        group_ref(res);
-    }
-    return res;
 }
 static inline void tp_spin_backoff(unsigned &spins)
 {
@@ -2817,11 +2863,12 @@ static WINAPI NTSTATUS tt_TpSimpleTryPost(TP_SIMPLE_CALLBACK cb, void *ctx, cons
 }
 static WINAPI NTSTATUS tt_TpCallbackMayRunLong(instance *in)
 {
-    if (!in || !tt_mem_writable(in, sizeof *in) || !in->pool ||
-        (in->pool != default_pool_get() && !tp_valid(in->pool, TP_KIND_POOL)))
-        return STATUS_INVALID_PARAMETER;
+    tp_pool *p = tp_pin_instance_pool(in);
+    if (!p) return STATUS_INVALID_PARAMETER;
     keep_last_error kle;
-    return tt_CallbackMayRunLong(in) ? STATUS_SUCCESS : STATUS_TOO_MANY_THREADS;
+    BOOL ok = callback_may_run_long(in, p);
+    pool_unref(p);
+    return ok ? STATUS_SUCCESS : STATUS_TOO_MANY_THREADS;
 }
 static WINAPI NTSTATUS tt_TpSetPoolMinThreads(tp_pool *p, DWORD n)
 {
@@ -2830,17 +2877,28 @@ static WINAPI NTSTATUS tt_TpSetPoolMinThreads(tp_pool *p, DWORD n)
 }
 static WINAPI NTSTATUS tt_TpSetPoolStackInformation(tp_pool *p, const SIZE_T *info)
 {
-    if (!p || !info || !tp_valid(p, TP_KIND_POOL)) return STATUS_INVALID_PARAMETER;
-    if (!tt_mem_readable(info, 2 * sizeof(SIZE_T))) return STATUS_ACCESS_VIOLATION;
-    keep_last_error kle;
-    return tt_SetThreadpoolStackInformation(p, info) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+    if (!p || !info || !tp_pin_pool(p)) return STATUS_INVALID_PARAMETER;
+    SIZE_T vals[2];
+    if (!tt_peek_copy(vals, info, sizeof vals)) { pool_unref(p); return STATUS_ACCESS_VIOLATION; }
+    pthread_mutex_lock(&p->lock);
+    p->stack_reserve = vals[0];
+    p->stack_commit = vals[1];
+    pthread_mutex_unlock(&p->lock);
+    pool_unref(p);
+    return STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS tt_TpQueryPoolStackInformation(tp_pool *p, SIZE_T *info)
 {
-    if (!p || !info || !tp_valid(p, TP_KIND_POOL)) return STATUS_INVALID_PARAMETER;
-    if (!tt_mem_writable(info, 2 * sizeof(SIZE_T))) return STATUS_ACCESS_VIOLATION;
-    keep_last_error kle;
-    return tt_QueryThreadpoolStackInformation(p, info) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+    if (!p || !info || !tp_pin_pool(p)) return STATUS_INVALID_PARAMETER;
+    if (!tt_mem_writable(info, 2 * sizeof(SIZE_T))) { pool_unref(p); return STATUS_ACCESS_VIOLATION; }
+    SIZE_T vals[2];
+    pthread_mutex_lock(&p->lock);
+    vals[0] = p->stack_reserve;
+    vals[1] = p->stack_commit;
+    pthread_mutex_unlock(&p->lock);
+    pool_unref(p);
+    if (!tt_poke_copy(info, vals, sizeof vals)) return STATUS_ACCESS_VIOLATION;
+    return STATUS_SUCCESS;
 }
 
 #define TP_ALIAS(tp, k32) { #tp, (void *)tt_##k32 }

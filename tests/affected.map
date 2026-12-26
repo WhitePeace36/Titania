@@ -14066,3 +14066,9 @@ src/wgi_ff.cpp                       ^test_h14d_dinput_1440\b
 src/xinput.cpp                       ^test_h14d_dinput_1440\b
 src/hid.cpp                          ^test_h14d_dinput_1440\b
 tests/test_h14d_dinput_1440.c        ^test_h14d_dinput_1440\b
+# test_h14e_tpiocp_1440: Hunt-14E threadpool/IOCP/sync/comm fixes (H14E-1/2/5/6/7/8/10 + comm.cpp:545)
+src/threadpool.cpp                   ^test_h14e_tpiocp_1440\b
+src/iocp.cpp                         ^test_h14e_tpiocp_1440\b
+src/sync.cpp                         ^test_h14e_tpiocp_1440\b
+src/comm.cpp                         ^test_h14e_tpiocp_1440\b
+tests/test_h14e_tpiocp_1440.c        ^test_h14e_tpiocp_1440\b

@@ -38,6 +38,7 @@
 #include "hid.h"
 #include "util/sig_entry.h"
 #include "util/known_wait.h"
+#include "util/unwind_undo.h"
 #include "util/apc_due.h"
 #include "util/sleep_flag.h"
 #include "util/apc_hold.h"
@@ -96,6 +97,10 @@ static inline void ov_wake_if_needed(OVERLAPPED_ *ov)
 }
 void tt_ov_wake_if_needed(void *ovp) { ov_wake_if_needed((OVERLAPPED_ *)ovp); }
 
+static void ov_wait_slot_undo(void *p)
+{
+    if (p) __atomic_sub_fetch((uint32_t *)p, 1, __ATOMIC_RELAXED);
+}
 /* file.cpp (NtReadFile/NtWriteFile) & ws2_32_sock.cpp (WSAGetOverlappedResult):
  * wait on an OVERLAPPED participating in the ov_wait_buckets Dekker protocol */
 void tt_ov_wait_sync(void *ovp)
@@ -103,10 +108,17 @@ void tt_ov_wait_sync(void *ovp)
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
     if (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) != ST_PENDING) return;
     uint32_t *slot = ov_wait_slot(ov);
+    tt::UnwindUndo slot_undo(nullptr, ov_wait_slot_undo, /*at_end=*/true);
+    tt_nosuspend_enter();
     __atomic_add_fetch(slot, 1, __ATOMIC_SEQ_CST);
+    slot_undo.held(slot);
+    tt_nosuspend_leave();
     while (__atomic_load_n(&ov->Internal, __ATOMIC_SEQ_CST) == ST_PENDING)
         tt_wait_syscall(SYS_futex, (uint32_t *)&ov->Internal, FUTEX_WAIT_PRIVATE, ST_PENDING, NULL, NULL, 0);
+    tt_nosuspend_enter();
+    slot_undo.end();
     __atomic_sub_fetch(slot, 1, __ATOMIC_RELAXED);
+    tt_nosuspend_leave();
 }
 /* WSAGetOverlappedResult told to wait: Windows waits for the OVERLAPPED's event when it has one, not for the status,
  * so a program that signals the event itself gets its answer while the status still says pending (bug: only the
@@ -647,7 +659,7 @@ WINAPI __attribute__((noinline, cold)) size_t ms_shared_take(port *p, packet *ou
 /* a post to a port with a sink: a thread pool's, or a shared one */
 WINAPI __attribute__((noinline, cold)) int ms_call_sink(port *p, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes, void *deferred_iosb, bool announced)
 {
-    if (!p->sh) { p->sink(key, ov, status, bytes); return 0; }
+    if (!__atomic_load_n(&p->sh, __ATOMIC_ACQUIRE)) { p->sink(key, ov, status, bytes); return 0; }
     if (deferred_iosb) ms_write_deferred_iosb(deferred_iosb, status, bytes);   /* (nobody else can) */
     const packet pk = { key, ov, status, bytes, 0, nullptr };
     tt_object *wake = nullptr;
@@ -678,7 +690,8 @@ bool port_share(port *p, int from)
     port_lock(p);
     const bool was = p->sh, made = !was && sh && !pthread_create(&t, &at, port_pump, p);   /* (it waits for the lock) */
     if (made) {
-        p->sh = sh; p->obj = nullptr;
+        __atomic_store_n(&p->sh, sh, __ATOMIC_RELEASE);
+        p->obj = nullptr;
         shared_waiting(p, has_runnable_waiter(p));
         __atomic_or_fetch(&p->closed, PORT_SHARED, __ATOMIC_RELEASE);
         ring_to_more(p);
@@ -1188,6 +1201,7 @@ void tt_iocp_wait_cancel(void *block, void **outer)
     tt_nosuspend_enter();   /* (off the list and posted again, or neither) */
     port_lock(p);
     const uint32_t st = w->state;
+    tt_object *obj = p->sh ? p->sh->obj : p->obj;
     tt_thread *handoff = nullptr;
     if (st == W_WAITING) {
         unlink_waiter(p, w);
@@ -1202,7 +1216,8 @@ void tt_iocp_wait_cancel(void *block, void **outer)
     } else {
         port_unlock(p);
     }
-    if (st == W_PACKET) iocp_post_wcp_ms<false, true>(p->sh ? p->sh->obj : p->obj, w->pk.key, w->pk.ov, w->pk.status, w->pk.bytes, w->pk.wcp_tag, w->pk.deferred_iosb);
+    if (st == W_PACKET)
+        iocp_post_wcp_ms<false, true>(obj, w->pk.key, w->pk.ov, w->pk.status, w->pk.bytes, w->pk.wcp_tag, w->pk.deferred_iosb);
     tt_nosuspend_leave();
 }
 
@@ -1439,7 +1454,9 @@ void tt_overlapped_complete(tt_object *o, void *ovp, DWORD status, ULONG_PTR byt
 
 void tt_overlapped_start(void *ovp)
 {
-    HANDLE ev = (HANDLE)((uintptr_t)((OVERLAPPED_ *)ovp)->hEvent & ~(uintptr_t)1);
+    void *hev = nullptr;
+    if (!ovp || !tt_peek_ptr(&((OVERLAPPED_ *)ovp)->hEvent, &hev)) return;
+    HANDLE ev = (HANDLE)((uintptr_t)hev & ~(uintptr_t)1);
     if (!ev) return;
     tt::Ref e = tt::handle(ev, TT_OBJ_EVENT);
     if (e) tt_event_reset(e.get());
@@ -1451,7 +1468,10 @@ void tt_overlapped_start(void *ovp)
 int tt_iocp_export(tt_object *o)
 {
     port *p = port_of(o);
-    return p && (p->sh || port_share(p, -1)) ? p->sh->pipe : -1;
+    if (!p) return -1;
+    shared_port *sh = __atomic_load_n(&p->sh, __ATOMIC_ACQUIRE);
+    if (!sh && port_share(p, -1)) sh = __atomic_load_n(&p->sh, __ATOMIC_ACQUIRE);
+    return sh ? sh->pipe : -1;
 }
 tt_object *tt_iocp_import(int fd)   /* takes fd */
 {
@@ -3135,6 +3155,7 @@ static __attribute__((noinline, cold)) bool ov_wait_alerted(OVERLAPPED_ *ov, DWO
 {
     tt_thread *me = tt_current();
     uint32_t *slot = ov_wait_slot(ov);
+    tt::UnwindUndo slot_undo(nullptr, ov_wait_slot_undo, /*at_end=*/true);
     uint64_t end = tt_monotonic_100ns() + (uint64_t)ms * 10000;
     int64_t end_ts[2] = { (int64_t)(end / 10000000), (int64_t)(end % 10000000) * 100 };   /* __kernel_timespec, 32-bit processes too */
     uint64_t qpc_target = 0;
@@ -3159,10 +3180,16 @@ static __attribute__((noinline, cold)) bool ov_wait_alerted(OVERLAPPED_ *ov, DWO
             { seq, (uintptr_t)&me->wake_seq, 2 /* FUTEX_32 */ | FUTEX_PRIVATE_FLAG, 0 },
             { ST_PENDING, (uintptr_t)&ov->Internal, 2 | FUTEX_PRIVATE_FLAG, 0 } };
         __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
+        tt_nosuspend_enter();
         __atomic_add_fetch(slot, 1, __ATOMIC_SEQ_CST);
+        slot_undo.held(slot);
+        tt_nosuspend_leave();
         bool slept = tt_wait_syscall(SYS_futex_waitv, w, 2, 0, ms != 0xFFFFFFFF ? end_ts : NULL, CLOCK_MONOTONIC) >= 0
             || errno == EAGAIN || errno == EINTR || errno == ETIMEDOUT;
+        tt_nosuspend_enter();
+        slot_undo.held(nullptr);
         __atomic_sub_fetch(slot, 1, __ATOMIC_RELAXED);
+        tt_nosuspend_leave();
         __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
         /* no futex_waitv here (a kernel before 5.16, a seccomp filter), or an OVERLAPPED it refuses (not aligned) */
         if (!slept && tt_wait_single((HANDLE)(LONG_PTR)-2, 1, true) == WAIT_IO_COMPLETION) return true;
@@ -3176,7 +3203,11 @@ static WINAPI __attribute__((noinline, cold)) TT_NOSP BOOL ov_wait_slow(HANDLE h
     bool timed_out = false;
     if (alertable && ov_wait_alerted(ov, ms, &timed_out)) { tt_set_last_error(WAIT_IO_COMPLETION); return FALSE; }
     uint32_t *slot = ov_wait_slot(ov);
+    tt::UnwindUndo slot_undo(nullptr, ov_wait_slot_undo, /*at_end=*/true);
+    tt_nosuspend_enter();
     __atomic_add_fetch(slot, 1, __ATOMIC_SEQ_CST);
+    slot_undo.held(slot);
+    tt_nosuspend_leave();
     struct timespec end = {};
     bool have_end = false;
     uint64_t qpc_target = 0;
@@ -3212,7 +3243,10 @@ static WINAPI __attribute__((noinline, cold)) TT_NOSP BOOL ov_wait_slow(HANDLE h
         }
         tt_wait_syscall(SYS_futex, (uint32_t *)&ov->Internal, FUTEX_WAIT_PRIVATE, ST_PENDING, tp, NULL, 0);
     }
+    tt_nosuspend_enter();
+    slot_undo.end();
     __atomic_sub_fetch(slot, 1, __ATOMIC_RELAXED);
+    tt_nosuspend_leave();
     if (timed_out && !((uintptr_t)h & 1)) { tt_set_last_error(WAIT_TIMEOUT); return FALSE; }
     DWORD st = (DWORD)__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
     *n = (DWORD)__atomic_load_n(&ov->InternalHigh, __ATOMIC_RELAXED);
@@ -3597,13 +3631,13 @@ static LONG open_iocp(HANDLE *out, DWORD access, const void *oa)
     DWORD granted_sd = 0;
     if (DWORD se = tt_object_access_check(found.get(), access, false, &granted_sd))
         return se == 1314 ? (LONG)0xC0000061 : (LONG)0xC0000022;
-    DWORD tracked = ((access & 0x02000000u) && granted_sd ? granted_sd : ((map_iocp_access(access) & ~0x00800000u) | (access & 0x01000000u))) | 0x00800000u;
+    DWORD tracked = ((access & 0x02000000u) && granted_sd ? (granted_sd | (access & 0x01000000u)) : ((map_iocp_access(access) & ~0x00800000u) | (access & 0x01000000u))) | 0x00800000u;
     HANDLE h = NULL;
     if (!named_reopen(iocp_name_lock, found.get(), tracked, &h)) return (LONG)0xC0000034;
     if (!h) return (LONG)0xC0000017;
-    found.release();
+    tt_object *expect = found.release();
     if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
-    memcpy(out, &h, sizeof h);
+    if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close_if(h, expect); return (LONG)0xC0000005; }
     return 0;
 }
 
@@ -3630,7 +3664,7 @@ static WINAPI LONG tt_NtAllocateReserveObject(HANDLE *out, const void *oa, ULONG
     HANDLE h = tt_handle_alloc_access(o, 0x001F0003u);
     if (!h) { tt_object_release(o); return (LONG)0xC0000017; }
     if (oa && (oa_copy.Attributes & 2)) tt_handle_set_flags(h, 1, 1);
-    memcpy(out, &h, sizeof h);
+    if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close_if(h, o); return (LONG)0xC0000005; }
     return 0;
 }
 
@@ -3658,8 +3692,13 @@ static TT_AI LONG iocp_ref_ms(HANDLE h, DWORD need_right, tt_object **out)
 }
 static WINAPI __attribute__((noinline, cold)) ULONG iocp_query_shared_depth_ms(port *p)
 {
+    port_lock(p);
+    shared_port *sh = p->sh;
+    ULONG more = sh ? (ULONG)sh->more.count : 0u;
+    int pipe_fd = sh ? sh->pipe : -1;
+    port_unlock(p);
     int n = 0;
-    return (!ioctl(p->sh->pipe, FIONREAD, &n)) ? (p->sh->more.count + (ULONG)n / (ULONG)sizeof(wire)) : 0u;
+    return (pipe_fd >= 0 && !ioctl(pipe_fd, FIONREAD, &n)) ? (more + (ULONG)n / (ULONG)sizeof(wire)) : more;
 }
 static WINAPI TT_NOSP LONG tt_NtQueryIoCompletion(HANDLE h, ULONG info_class, void *buf, ULONG len, ULONG *ret_len)
 {
@@ -3673,7 +3712,7 @@ static WINAPI TT_NOSP LONG tt_NtQueryIoCompletion(HANDLE h, ULONG info_class, vo
     if (LONG err = iocp_ref_ms(h, 0x1 /* IO_COMPLETION_QUERY_STATE */, &o)) return err;
     port *p = port_of(o);
     ULONG depth = p ? (ULONG)__atomic_load_n(&p->count, __ATOMIC_ACQUIRE) : 0;
-    if (__builtin_expect(p && p->sh != NULL, 0)) depth += iocp_query_shared_depth_ms(p);
+    if (__builtin_expect(p && __atomic_load_n(&p->sh, __ATOMIC_ACQUIRE) != NULL, 0)) depth += iocp_query_shared_depth_ms(p);
     iocp_oref_drop(o);
     memcpy(buf, &depth, sizeof depth);
     if (ret_len) memcpy(ret_len, &need, sizeof need);

@@ -3704,8 +3704,11 @@ static TT_AI DWORD signal_and_wait(HANDLE sig, HANDLE w, DWORD ms, BOOL alertabl
     if (o && __builtin_expect(o->type == TT_OBJ_PROCESS && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE), 0))
         ms_proc_sync(o);
     DWORD err = 0;
-    struct timespec ts;
+    struct timespec ts, end = {};
+    if (__builtin_expect(alertable && ms != INFINITE && ms != 0, 0)) wait_deadline(ms, &end);
     DWORD r = wait_core(o ? &o : NULL, o ? 1 : 0, false, ms_to_rel(ms, &ts), alertable, NULL, s, &err);
+    if (__builtin_expect(alertable && r == 0x101 && !ms_caller_is_titania(caller), 0))
+        r = wait_retry_alerted(o ? &o : NULL, o ? 1 : 0, false, ms, &end, alertable, NULL, &err);
     if (o) oref_drop(o);
     oref_drop(s);
     if (r == WAIT_FAILED) tt_set_last_error(err);
@@ -3748,9 +3751,12 @@ static WINAPI __attribute__((noinline, cold)) DWORD sleep_ex_slow(DWORD ms, BOOL
         ms_sched_yield();
         return 0;
     }
-    DWORD err;
-    struct timespec ts;
+    DWORD err = 0;
+    struct timespec ts, end = {};
+    if (alertable && ms != INFINITE && ms != 0) wait_deadline(ms, &end);
     DWORD r = wait_core(NULL, 0, false, ms_to_rel(ms, &ts), alertable != 0, NULL, NULL, &err);
+    if (__builtin_expect(alertable && r == 0x101, 0))
+        r = wait_retry_alerted(NULL, 0, false, ms, &end, true, NULL, &err);
     return (alertable && r == WAIT_IO_COMPLETION) ? r : 0;
 }
 struct tt_sleep_trace_rec {
@@ -7428,10 +7434,20 @@ static void fls_free_finish(void *p)
     }
     free(ctx);
 }
+static bool fls_free_test_oom(void)
+{
+    static const bool hooks = [] { const char *h = getenv("TITANIA_TEST_HOOKS"); return h && h[0] == '1'; }();
+    if (__builtin_expect(!hooks, 1)) return false;
+    char *v = tt_env_get("TITANIA_TEST_FLS_OOM");
+    bool on = v && v[0] == '1';
+    free(v);
+    return on;
+}
 /* the slot's callback runs (on this thread) for every non-NULL value of every thread and fiber;
  * keep the slot reserved (FLS_CB_FREEING_) until callbacks finish so FlsAlloc cannot reuse it mid-callback */
 static WINAPI BOOL tt_FlsFree(DWORD i)
 {
+    const bool test_oom = fls_free_test_oom();
     /* Guard FLS_CB_FREEING_ cleanup and vals against SEH unwind, longjmp, or thread exit in fls_wait_runs / cb */
     tt::UnwindUndo undo(nullptr, fls_free_finish, true);
     pthread_mutex_lock(&tls_lock);
@@ -7446,19 +7462,21 @@ static WINAPI BOOL tt_FlsFree(DWORD i)
     ch->callbacks[in_c].unknown = NULL;
     size_t n = 0, cap = 0;
     fls_free_ctx *ctx = NULL;
+    bool oom = false;
     pthread_mutex_lock(&fls_list_lock);
     for (FLS_LIST_ENTRY_ *e = g_fls_data.fls_list_head.Flink; e && e != &g_fls_data.fls_list_head; e = e->Flink) {
         TEB_FLS_DATA_ *d = (TEB_FLS_DATA_ *)e;
         void **dc = __atomic_load_n(&d->fls_data_chunks[c], __ATOMIC_ACQUIRE);
         if (!dc) continue;
         void *v = __atomic_exchange_n(&dc[in_c + 1], (void *)NULL, __ATOMIC_ACQ_REL);
-        if (!v) continue;
-        if (!cb) continue;
+        if (!v || !cb || oom) continue;
         if (n == cap) {
-            cap = cap ? cap * 2 : 16;
-            auto *nv = (fls_free_ctx *)realloc(ctx, offsetof(fls_free_ctx, vals) + cap * sizeof(void *));
-            if (!nv) break;
+            size_t ncap = cap ? cap * 2 : 16;
+            auto *nv = (cap && __builtin_expect(test_oom, 0)) ? nullptr :
+                (fls_free_ctx *)realloc(ctx, offsetof(fls_free_ctx, vals) + ncap * sizeof(void *));
+            if (!nv) { oom = true; continue; }
             ctx = nv;
+            cap = ncap;
         }
         ctx->vals[n++] = v;
     }

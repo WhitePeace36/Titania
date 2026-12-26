@@ -542,7 +542,21 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
         return FALSE;
     }
     bool is_ex = op->apc != nullptr;
-    if (ov && !is_ex) tt_overlapped_start(ov);
+    if (ov && !is_ex) {
+        void *hev = nullptr;
+        if (tt_is_nt_req(ov)) {
+            hev = ov->hEvent;
+        } else if (!tt_peek_ptr(&ov->hEvent, &hev)) {
+            pthread_mutex_unlock(&c->m);
+            delete op;
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+        if (HANDLE ev = (HANDLE)((uintptr_t)hev & ~(uintptr_t)1)) {
+            tt::Ref e = tt::handle(ev, TT_OBJ_EVENT);
+            if (e) tt_event_reset(e.get());
+        }
+    }
     if (op->kind == OP_READ) c->reads.push_back(op);
     else if (op->kind == OP_WRITE) c->writes.push_back(op);
     else if (c->history & c->mask) {   /* recorded since the last wait: done, under the lock that would install it */
