@@ -1288,6 +1288,14 @@ static WINAPI BOOL tt_WidenPath(HDC h)
     return TRUE;
 }
 namespace { void region_span(void *c, int y, int x0, int x1) { ((std::vector<pixman_box32_t> *)c)->push_back({ x0, y, x1, y + 1 }); } }
+static inline bool path_rgn_oom_hook(void)
+{
+    static const bool on = []() __attribute__((noinline, cold)) {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_GDI_PATH_RGN_OOM");
+        return h && strcmp(h, "1") == 0 && e && strcmp(e, "1") == 0;
+    }();
+    return on;
+}
 /* false (ERROR_NOT_ENOUGH_MEMORY) for a path of more rows than a region can hold in memory */
 static bool path_region(gdi_dc *dc, const figures &figs, pixman_region32_t *r)
 {
@@ -1296,7 +1304,10 @@ static bool path_region(gdi_dc *dc, const figures &figs, pixman_region32_t *r)
     for (const figure &f : figs) { if (f.x.size() < 3) continue; X.insert(X.end(), f.x.begin(), f.x.end()); Y.insert(Y.end(), f.y.begin(), f.y.end()); counts.push_back((int)f.x.size()); }
     if (!gdi_region_rows_ok(Y.data(), Y.size())) return false;
     gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), dc->s.polyfill == 2, region_span, &spans, -1e300, 1e300, true);
-    gdi_region_from_spans(r, spans);
+    if (__builtin_expect(path_rgn_oom_hook(), 0) || !gdi_region_from_spans(r, spans)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
     return true;
 }
 static WINAPI HGDIOBJ tt_PathToRegion(HDC h)

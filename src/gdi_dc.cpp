@@ -1935,11 +1935,14 @@ static WINAPI __attribute__((noinline)) HGDIOBJ select_palette_slow(HDC h, HGDIO
     if (!dc || !p) return nullptr;
     pal = p->handle;
     if (__builtin_expect(dc->mf != nullptr, 0)) mf_select_cold(dc, pal, p);
-    if (dc->type == G_METADC) { dc->s.palette = pal; dc_fast_publish(dc); return (HGDIOBJ)(uintptr_t)1; }
     HGDIOBJ old = dc->s.palette;
-    p->selected++; dc->s.palette = pal; deselect(gdi_get_locked(old));
-    dc_fast_publish(dc);
-    return old;
+    if (old != pal) {
+        if (!p->stock) p->selected++;
+        dc->s.palette = pal;
+        if (((uint32_t)(uintptr_t)old & 0x00800000u) == 0u) deselect(gdi_get_locked(old));
+        dc_fast_publish(dc);
+    }
+    return dc->type == G_METADC ? (HGDIOBJ)(uintptr_t)1 : old;
 }
 static WINAPI TT_NOSP HGDIOBJ tt_SelectPalette(HDC h, HGDIOBJ pal, BOOL bg)
 {

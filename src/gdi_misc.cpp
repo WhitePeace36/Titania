@@ -503,6 +503,19 @@ static WINAPI int tt_StartDocA(HDC h, const void *d)
     tt::A16 name(di->lpszDocName), out(di->lpszOutput);
     return start_doc(h, di->lpszDocName ? name.c_str() : nullptr, di->lpszOutput ? out.c_str() : nullptr);
 }
+static __attribute__((noinline, cold)) void print_test_sleep_ms(int ms)
+{
+    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
+    nanosleep(&ts, nullptr);
+}
+static inline bool startpage_race_hook(void)
+{
+    static const bool on = []() __attribute__((noinline, cold)) {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_GDI_STARTPAGE_RACE");
+        return h && strcmp(h, "1") == 0 && e && strcmp(e, "1") == 0;
+    }();
+    return on;
+}
 static WINAPI int tt_StartPage(HDC h)
 {
     int w, ht;
@@ -517,12 +530,16 @@ static WINAPI int tt_StartPage(HDC h)
     gdi_bitmap *page = new_bitmap(w, ht, 32);   /* outside the lock: ~140 MB at 600 dpi */
     if (!page) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return SP_OUTOFMEMORY_; }
     for (int y = 0; y < ht; y++) { uint32_t *row = (uint32_t *)(page->top + (size_t)y * page->pitch); for (int x = 0; x < w; x++) row[x] = 0xFFFFFF; }
+    if (__builtin_expect(startpage_race_hook(), 0)) {
+        static int once = 0;
+        if (__atomic_exchange_n(&once, 1, __ATOMIC_ACQ_REL) == 0) print_test_sleep_ms(80);
+    }
     gdi_guard g;
     gdi_dc *dc;
     gdi_print *p = print_dc(h, &dc);
-    if (!p || !p->job || p->in_page || p->m.phys_w != w || p->m.phys_h != ht) {   /* changed meanwhile */
+    if (!p || !p->job || p->busy || p->in_page || p->m.phys_w != w || p->m.phys_h != ht) {   /* changed meanwhile */
         destroy(page);
-        if (p && p->in_page) return 1;
+        if (p && p->in_page && !p->busy) return 1;
         if (p) tt_set_last_error(ERROR_INVALID_PARAMETER);
         return SP_ERROR_;
     }
@@ -545,6 +562,7 @@ static int end_page(HDC h)
     }
     bool ok = tt_print_job_page(p->job, (const uint32_t *)page->top, page->pitch / 4, page->w, page->h, m.dpi_x, m.dpi_y);
     DWORD e = tt_get_last_error();
+    if (__builtin_expect(startpage_race_hook(), 0)) print_test_sleep_ms(140);
     int (WINAPI *abort_proc)(HDC, int);
     {
         gdi_guard g;
@@ -553,10 +571,15 @@ static int end_page(HDC h)
         abort_proc = p->abort_proc;
     }
     if (!ok) { tt_set_last_error(e); return SP_ERROR_; }
-    if (abort_proc && !abort_proc(h, 0)) {   /* the program cancelled: the document is gone */
-        gdi_guard g;
-        if ((p = print_dc(h)) && p->job && !p->busy) { tt_print_job_abort(p->job); p->job = nullptr; }
-        return SP_APPABORT_;
+    if (abort_proc) {
+        if (!tt_code_callable((const void *)abort_proc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return SP_ERROR_; }
+        int cont;
+        { tt::AppCall app; cont = abort_proc(h, 0); }
+        if (!cont) {   /* the program cancelled: the document is gone */
+            gdi_guard g;
+            if ((p = print_dc(h)) && p->job && !p->busy) { tt_print_job_abort(p->job); p->job = nullptr; }
+            return SP_APPABORT_;
+        }
     }
     return 1;
 }
@@ -595,6 +618,7 @@ static WINAPI int tt_AbortDoc(HDC h)
 }
 static WINAPI int tt_SetAbortProc(HDC h, void *fn)
 {
+    if (fn && !tt_code_callable(fn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return SP_ERROR_; }
     gdi_guard g;
     gdi_print *p = print_dc(h);
     if (!p) return SP_ERROR_;

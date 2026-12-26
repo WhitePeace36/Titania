@@ -14,6 +14,7 @@
  */
 #include "gdi_internal.h"
 #include "util/ascii.h"
+#include "util/code_ptr.h"
 #include "util/guest_probe.h"
 #include "util/dib.h"
 #include "util/endian.h"
@@ -1670,7 +1671,9 @@ static WINAPI HGDIOBJ tt_CreateFontW(int h, int w, int esc, int orient, int weig
 static WINAPI HGDIOBJ tt_CreateFontA(int h, int w, int esc, int orient, int weight, DWORD italic, DWORD underline, DWORD strike, DWORD charset,
                                     DWORD outprec, DWORD clipprec, DWORD quality, DWORD pitch, LPCSTR face)
 {
-    tt::A16 f(face);
+    char buf[32] = {};
+    if (face) for (int i = 0; i < 31 && face[i]; i++) buf[i] = face[i];
+    tt::A16 f(face ? buf : nullptr);
     return tt_CreateFontW(h, w, esc, orient, weight, italic, underline, strike, charset, outprec, clipprec, quality, pitch, face ? f.c_str() : nullptr);
 }
 
@@ -3388,8 +3391,11 @@ static BOOL text_draw(gdi_dc *dc, gdi_font *font, gdi_face *f, int x, int y, UIN
     if (rc) drc = gdi_rect_to_dev(dc, rc);
     pixman_region32_t clip; gdi_clip_region(dc, &clip);
     if (rc && (opts & 4 /* ETO_CLIPPED */)) {
-        pixman_region32_t r; pixman_region32_init_rect(&r, drc.left + sx0, drc.top + sy0, (unsigned)std::max<LONG>(0, drc.right - drc.left), (unsigned)std::max<LONG>(0, drc.bottom - drc.top));
-        pixman_region32_intersect(&clip, &clip, &r); pixman_region32_fini(&r);
+        const pixman_box32_t *ce = pixman_region32_extents(&clip);
+        int64_t x0 = std::max<int64_t>((int64_t)drc.left + sx0, ce->x1), y0 = std::max<int64_t>((int64_t)drc.top + sy0, ce->y1);
+        int64_t x1 = std::min<int64_t>((int64_t)drc.right + sx0, ce->x2), y1 = std::min<int64_t>((int64_t)drc.bottom + sy0, ce->y2);
+        if (x0 < x1 && y0 < y1) pixman_region32_intersect_rect(&clip, &clip, (int)x0, (int)y0, (unsigned)(x1 - x0), (unsigned)(y1 - y0));
+        else { pixman_region32_fini(&clip); pixman_region32_init(&clip); }
     }
     bool lines = font->lf.lfUnderline || font->lf.lfStrikeOut;
     int thick = 0, under = 0;   /* the underline's height and its place below the baseline */
@@ -3441,8 +3447,13 @@ static BOOL text_draw(gdi_dc *dc, gdi_font *font, gdi_face *f, int x, int y, UIN
     RECT touched = { 1 << 30, 1 << 30, -(1 << 30), -(1 << 30) };
     gdi_paint bg; bg.color = gdi_dc_pixel(dc, dc->s.bk, false); bg.rop2 = 13;
     if (rc && (opts & 2 /* ETO_OPAQUE */)) {
-        gdi_paint_box(&v, &clip, &bg, drc.left + sx0, drc.top + sy0, drc.right + sx0, drc.bottom + sy0);
-        touched = { drc.left + sx0, drc.top + sy0, drc.right + sx0, drc.bottom + sy0 };
+        const pixman_box32_t *be = pixman_region32_extents(&clip);
+        int64_t x0 = std::max<int64_t>((int64_t)drc.left + sx0, be->x1), y0 = std::max<int64_t>((int64_t)drc.top + sy0, be->y1);
+        int64_t x1 = std::min<int64_t>((int64_t)drc.right + sx0, be->x2), y1 = std::min<int64_t>((int64_t)drc.bottom + sy0, be->y2);
+        if (x0 < x1 && y0 < y1) {
+            gdi_paint_box(&v, &clip, &bg, (int)x0, (int)y0, (int)x1, (int)y1);
+            touched = { (LONG)x0, (LONG)y0, (LONG)x1, (LONG)y1 };
+        }
     }
     if (dc->s.bkmode == 2 /* OPAQUE */ && n) {
         gdi_paint_box(&v, &clip, &bg, px + sx0, baseline - m.ascent + sy0, px + width + sx0, baseline + below + sy0);
@@ -3487,9 +3498,15 @@ static WINAPI BOOL tt_ExtTextOutA(HDC h, int x, int y, UINT opts, const RECT *rc
     if (!a.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (alen) memcpy(a.p, s, alen);
     a.p[alen] = '\0';
-    tt::A16 w(a.p);
-    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    int len = (int)tt_wcslen(w.c_str());
+    int len = alen ? tt_acp_to_utf16(a.p, (int)alen, nullptr, 0) : 0;
+    if (len < 0) len = 0;
+    tt::guest_array<WCHAR, max_shared_text> w((size_t)len + 1u);
+    if (!w.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (len) {
+        int got = tt_acp_to_utf16(a.p, (int)alen, w.p, len);
+        len = got > 0 ? std::min(got, len) : 0;
+    }
+    w.p[len] = 0;
     bool pdy = (opts & 0x2000u) != 0;
     size_t wdx_cnt = (dx && len != (int)n) ? (size_t)len * (pdy ? 2u : 1u) : 0u;
     tt::guest_array<int, 2 * max_shared_text> wdx(wdx_cnt);
@@ -3498,6 +3515,11 @@ static WINAPI BOOL tt_ExtTextOutA(HDC h, int x, int y, UINT opts, const RECT *rc
         int bi = 0, ialen = (int)alen;
         size_t out_i = 0;
         for (int i = 0; i < len; i++) {
+            if (i > 0 && w.p[i - 1] >= 0xD800 && w.p[i - 1] <= 0xDBFF && w.p[i] >= 0xDC00 && w.p[i] <= 0xDFFF) {
+                wdx.p[out_i++] = 0;
+                if (pdy) wdx.p[out_i++] = 0;
+                continue;
+            }
             int sum_x = 0, sum_y = 0, bytes = 1;
             if (bi < ialen) {
                 unsigned char c = (unsigned char)a.p[bi];
@@ -3515,7 +3537,7 @@ static WINAPI BOOL tt_ExtTextOutA(HDC h, int x, int y, UINT opts, const RECT *rc
         }
         dx = wdx.p;
     }
-    return text_done(text_out(h, x, y, opts, rc, w.c_str(), len, dx), n);
+    return text_done(text_out(h, x, y, opts, rc, w.p, len, dx), n);
 }
 static WINAPI BOOL tt_TextOutW(HDC h, int x, int y, LPCWSTR s, int n)
 {
@@ -4220,12 +4242,13 @@ static bool known_family(const WCHAR *face)
 /* EnumFontFamilies(Ex)/EnumFonts. With a face name: every style of that family (or the face with that
  * full name); without: the first style of every family. Ex: once per charset of the face (filtered
  * by lfCharSet), else once. The entries are collected under the GDI lock, the callback runs without it. */
-static int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bool ex)
+static int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bool ex, bool direct_guest = true)
 {
     pthread_once(&ft_once, ft_init);
     if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (!fn || (direct_guest && !tt_code_callable((const void *)fn))) return 0;
     LOGFONTW_ own;
-    if (want) { own = *want; want = &own; }   /* before the lock: it can fault */
+    if (want) { own = *want; own.lfFaceName[31] = 0; want = &own; }   /* before the lock: it can fault */
     int charset = want ? want->lfCharSet : 1;
     if (!valid_charset_filter(charset)) charset = 1;   /* an unknown charset: DEFAULT_CHARSET */
     std::string filter;
@@ -4349,7 +4372,8 @@ static int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bo
     }
     int r = 1;
     for (const enum_entry &e : out) {
-        r = fn(&e.elf, &e.ntm, e.font_type, l);
+        if (direct_guest) { tt::AppCall app; r = fn(&e.elf, &e.ntm, e.font_type, l); }
+        else r = fn(&e.elf, &e.ntm, e.font_type, l);
         if (!r) break;
     }
     return r;
@@ -4410,15 +4434,16 @@ static WINAPI int a_thunk(const ENUMLOGFONTEXW_ *e, const NEWTEXTMETRICEXW_ *tm,
     }
     memcpy(tma + 48, &tm->tm.tmItalic, 5);
     memcpy(tma + 56, &tm->ntmFlags, 40);
+    tt::AppCall app;
     return ((int (WINAPI *)(const void *, const void *, DWORD, LPARAM))c->fn)(&ea, tma, type, c->l);
 }
 static int enum_fonts_a(HDC h, const LOGFONTA_ *lf, void *fn, LPARAM l, bool ex)
 {
     if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-    if (!fn) return 0;
+    if (!fn || !tt_code_callable(fn)) return 0;
     LOGFONTW_ w = {}; if (lf) w = lf_from_a(lf);
     a_ctx c = { fn, l };
-    return enum_fonts(h, lf ? &w : nullptr, a_thunk, (LPARAM)&c, ex);
+    return enum_fonts(h, lf ? &w : nullptr, a_thunk, (LPARAM)&c, ex, false);
 }
 static WINAPI int tt_EnumFontFamiliesExA(HDC h, const LOGFONTA_ *lf, void *fn, LPARAM l, DWORD flags) { (void)flags; return enum_fonts_a(h, lf, fn, l, true); }
 static WINAPI int tt_EnumFontFamiliesW(HDC h, LPCWSTR family, font_enum_w fn, LPARAM l)
@@ -4435,7 +4460,7 @@ static WINAPI int tt_EnumFontFamiliesA(HDC h, LPCSTR family, void *fn, LPARAM l)
     if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (family && !family[0]) return 1;
     LOGFONTA_ lf = {}; lf.b[3] = 1;
-    if (family) snprintf(lf.face, sizeof lf.face, "%s", family);
+    if (family) for (int i = 0; i < 31 && family[i]; i++) lf.face[i] = family[i];
     return enum_fonts_a(h, &lf, fn, l, false);
 }
 static WINAPI int tt_EnumFontsA(HDC h, LPCSTR face, void *fn, LPARAM l) { return tt_EnumFontFamiliesA(h, face, fn, l); }
@@ -4790,7 +4815,7 @@ std::u16string visible(std::u16string_view s, size_t n, bool prefixes, int tabch
 }
 struct DRAWTEXTPARAMS_ { UINT cbSize; int iTabLength, iLeftMargin, iRightMargin; UINT uiLengthDrawn; };
 }
-static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params)
+static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params, bool *modified = nullptr)
 {
     /* Windows' order (Wine user32:text test_DrawTextCalcRect): with a bad DC nothing else is looked at (wild
      * string and rectangle pointers are fine, the last error stays), a count of 0 on a non-empty string answers
@@ -4936,7 +4961,10 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
                 s.resize((size_t)fit);
             else s.clear();
             s += e;
-            if ((fmt & DT_MODIFYSTRING) && n < 0 && lines.size() == 1) { size_t k = 0; for (; k < s.size() && k + 1 < text.size() + 4; k++) str[k] = s[k]; str[k] = 0; }
+            if ((fmt & DT_MODIFYSTRING) && (fmt & (DT_END_ELLIPSIS | DT_PATH_ELLIPSIS)) && n < 0 && lines.size() == 1) {
+                size_t k = 0; for (; k < s.size() && k + 1 < text.size() + 4; k++) str[k] = s[k]; str[k] = 0;
+                if (modified) *modified = true;
+            }
         }
         shown[i] = s;
         widest = std::max(widest, text_width(h, s));
@@ -4998,6 +5026,7 @@ static int draw_text_ex_a(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPAR
     if (!get_text_metrics_w(h, &tm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!n || (!s && n > 0)) return 0;
     if (n > 16 * 1024 * 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    bool nul_term = (n < 0);
     if (n < 0) {
         size_t sl = 0;
         if (s && !tt_safe_strnlen(s, 1, 0x1000000, &sl)) { tt_raise_av(false, s); return 0; }
@@ -5019,9 +5048,10 @@ static int draw_text_ex_a(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPAR
     if (got > wn) got = wn;
     memset(w.p + got, 0, ((size_t)(wn - got) + 5) * sizeof(WCHAR));
     wn = got;
-    bool modify = wn && fmt & DT_MODIFYSTRING;
-    int r = draw_text_ex_w(h, w.p, modify || !wn ? -1 : wn, rc, fmt, params);
-    if (modify && r) tt_utf16_to_acp(w.p, -1, s, n + 4);
+    bool modify = nul_term && wn && (fmt & DT_MODIFYSTRING) && (fmt & (DT_END_ELLIPSIS | DT_PATH_ELLIPSIS));
+    bool modified = false;
+    int r = draw_text_ex_w(h, w.p, modify || !wn ? -1 : wn, rc, fmt, params, &modified);
+    if (modify && r && modified) tt_utf16_to_acp(w.p, -1, s, n + 4);
     return s || !r ? r : 1;   /* a NULL string with a count of -1: 1 (sweep112, ptr.DrawTextA) */
 }
 static WINAPI int tt_DrawTextExA(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params) { return draw_text_ex_a(h, s, n, rc, fmt, params); }

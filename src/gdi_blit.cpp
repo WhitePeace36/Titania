@@ -23,12 +23,11 @@ static inline int blit_test_pause_ms(void)
 static BOOL fill_region_dev(gdi_dc *dc, const pixman_region32_t *dev_rgn, gdi_paint *p, bool allow_unlock = false)
 {
     if (!dc->surface || dc_no_draw(dc)) return TRUE;
-    pixman_region32_t clip, r;
+    pixman_region32_t clip;
     gdi_clip_region(dc, &clip);
-    pixman_region32_init(&r); pixman_region32_copy(&r, (pixman_region32_t *)dev_rgn);
-    pixman_region32_translate(&r, dc->origin.x, dc->origin.y);
-    pixman_region32_intersect(&clip, &clip, &r);
-    pixman_region32_fini(&r);
+    pixman_region32_translate(&clip, -dc->origin.x, -dc->origin.y);
+    pixman_region32_intersect(&clip, &clip, (pixman_region32_t *)dev_rgn);
+    pixman_region32_translate(&clip, dc->origin.x, dc->origin.y);
     int n; pixman_box32_t *b = pixman_region32_rectangles(&clip, &n);
     pixman_box32_t *e = pixman_region32_extents(&clip);
     RECT ch = { e->x1, e->y1, e->x2, e->y2 };
@@ -71,9 +70,14 @@ static BOOL fill_region_dev(gdi_dc *dc, const pixman_region32_t *dev_rgn, gdi_pa
 }
 static BOOL fill_rect_with(gdi_dc *dc, const RECT *lr, gdi_paint *p, bool allow_unlock = false)
 {
+    if (!dc->surface || dc_no_draw(dc)) return TRUE;
     RECT d = gdi_rect_to_dev(dc, lr);
-    if (d.right <= d.left || d.bottom <= d.top) return TRUE;
-    pixman_region32_t r; pixman_region32_init_rect(&r, d.left, d.top, (unsigned)(d.right - d.left), (unsigned)(d.bottom - d.top));
+    int64_t x0 = std::max<int64_t>(d.left, -(int64_t)dc->origin.x);
+    int64_t y0 = std::max<int64_t>(d.top, -(int64_t)dc->origin.y);
+    int64_t x1 = std::min<int64_t>(d.right, (int64_t)dc->surface->w - dc->origin.x);
+    int64_t y1 = std::min<int64_t>(d.bottom, (int64_t)dc->surface->h - dc->origin.y);
+    if (x1 <= x0 || y1 <= y0) return TRUE;
+    pixman_region32_t r; pixman_region32_init_rect(&r, (int)x0, (int)y0, (unsigned)(x1 - x0), (unsigned)(y1 - y0));
     BOOL ok = fill_region_dev(dc, &r, p, allow_unlock);
     pixman_region32_fini(&r);
     return ok;
@@ -90,7 +94,7 @@ static bool paint_for_brush(gdi_dc *dc, HGDIOBJ hb, gdi_paint *p)
     /* Windows selects the brush in and back out: a selected brush deleted meanwhile goes with the first step, the
      * second one then fails and the brush stays selected */
     gdi_obj *cur = gdi_get(dc->s.brush), *nb = hb ? gdi_get(hb, G_BRUSH) : nullptr;
-    if (cur && cur->doomed && nb && nb != cur) { nb->selected++; dc->s.brush = nb->handle; deselect(cur); dc_fast_publish(dc); }
+    if (cur && cur->doomed && nb && nb != cur) { if (!nb->stock) nb->selected++; dc->s.brush = nb->handle; deselect(cur); dc_fast_publish(dc); }
     HGDIOBJ old = dc->s.brush; int rop = dc->s.rop2;
     if (hb) dc->s.brush = hb;
     dc->s.rop2 = 13;
@@ -393,6 +397,8 @@ static bool fetch_filtered(const src_info &s, double sx, double sy, double sw, d
     const gdi_bitmap *b = s.b;
     double kx = sw / dw, ky = sh / dh;
     if (!(kx > 0 && ky > 0 && kx <= 1024 && ky <= 1024)) return false;
+    double u_min = sx + ax0 * kx, u_max = sx + ax1 * kx, v_min = sy + ay0 * ky, v_max = sy + ay1 * ky;
+    if (!(u_min > -24000.0 && u_max - (b->w - 1) < 24000.0 && v_min > -24000.0 && v_max - (b->h - 1) < 24000.0)) return false;
     int aw = ax1 - ax0, ah = ay1 - ay0;
     out.resize((size_t)aw * ah);
     /* tiles of at most 4096 destination pixels that read at most ~8192 source pixels per side */

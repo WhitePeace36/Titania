@@ -13980,3 +13980,10 @@ tests/test_h14e_ldrnt_1440.c         ^test_h14e_ldrnt_1440\b
 src/schannel.cpp                     ^test_h14f_schan_1440\b
 src/file_path.cpp                    ^test_h14f_schan_1440\b
 tests/test_h14f_schan_1440.c         ^test_h14f_schan_1440\b
+# test_h14b_gdi_1440: Hunt-14 P1B GDI fixes (H14B-14..17, 28, 35, 39, 40)
+src/gdi_dc.cpp                       ^test_h14b_gdi_1440\b
+src/gdi_blit.cpp                     ^test_h14b_gdi_1440\b
+src/gdi_draw.cpp                     ^test_h14b_gdi_1440\b
+src/gdi_misc.cpp                     ^test_h14b_gdi_1440\b
+src/gdi_text.cpp                     ^test_h14b_gdi_1440\b
+tests/test_h14b_gdi_1440.c           ^test_h14b_gdi_1440\b
