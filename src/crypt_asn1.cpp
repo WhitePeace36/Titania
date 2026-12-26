@@ -2770,12 +2770,14 @@ const char *cng_of(DWORD algid)
 }
 void oid_init()
 {
-    oid_infos = new std::vector<oid_info_entry *>();
+    oid_infos = new (std::nothrow) std::vector<oid_info_entry *>();
+    if (!oid_infos) return;
     size_t n = sizeof oid_table / sizeof oid_table[0];
     oid_infos->reserve(n);
     for (size_t i = 0; i < n; i++) {
         const oid_info_row &r = oid_table[i];
-        auto *e = new oid_info_entry();
+        auto *e = new (std::nothrow) oid_info_entry();
+        if (!e) break;
         e->oid_str = r.oid;
         e->name = u2w(r.name);
         memset(&e->info, 0, sizeof e->info);
@@ -2847,6 +2849,7 @@ static WINAPI const OID_INFO_ *tt_CryptFindOIDInfo(DWORD keytype, void *key, DWO
     }
     }
     pthread_once(&oid_once, oid_init);
+    if (!oid_infos) return nullptr;
     group &= 0xFFFF;   /* CRYPT_OID_INFO_OID_GROUP_BIT_LEN_MASK bits above */
     tt::ScopedRdLock lk(oid_info_lock);
     for (oid_info_entry *ep : *oid_infos) {
@@ -2875,6 +2878,7 @@ static WINAPI BOOL tt_CryptEnumOIDInfo(DWORD group, DWORD flags, void *arg, enum
     (void)flags;
     if (!cb || !tt_code_callable((const void *)cb)) return fail(E_INVALIDARG_);
     pthread_once(&oid_once, oid_init);
+    if (!oid_infos) return fail(ERROR_NOT_ENOUGH_MEMORY);
     group &= 0xFFFF;
     std::unique_ptr<std::vector<const OID_INFO_ *>> snap(new (std::nothrow) std::vector<const OID_INFO_ *>());
     if (!snap) return fail(14 /* ERROR_OUTOFMEMORY */);
@@ -3329,9 +3333,12 @@ oid_set *find_set(const char *name, bool create)
     }
     if (!create) return nullptr;
     tt::ScopedWrLock l(oid_lock);
-    if (!oid_sets) oid_sets = new std::vector<oid_set *>();
+    if (!oid_sets) oid_sets = new (std::nothrow) std::vector<oid_set *>();
+    if (!oid_sets) return nullptr;
     for (oid_set *s : *oid_sets) if (s->name == name) return s;   /* another thread made it meanwhile */
-    oid_set *s = new oid_set(); s->name = name;
+    oid_set *s = new (std::nothrow) oid_set();
+    if (!s) return nullptr;
+    s->name = name;
     oid_sets->push_back(s);
     return s;
 }
@@ -3345,12 +3352,14 @@ oid_set *as_oidset(void *h)
 }
 oid_func_addr *alloc_func_addr(HMODULE lib, bool own_lib, int initial_refs = 1)
 {
-    auto *a = new oid_func_addr();
+    auto *a = new (std::nothrow) oid_func_addr();
+    if (!a) return nullptr;
     a->refs = initial_refs;
     a->lib = lib;
     a->own_lib = own_lib;
     tt::ScopedWrLock l(oid_lock);
-    if (!oid_addrs) oid_addrs = new std::vector<oid_func_addr *>();
+    if (!oid_addrs) oid_addrs = new (std::nothrow) std::vector<oid_func_addr *>();
+    if (!oid_addrs) { delete a; return nullptr; }
     oid_addrs->push_back(a);
     return a;
 }
@@ -3504,7 +3513,9 @@ static WINAPI void *tt_CryptInitOIDFunctionSet(const char *name, DWORD flags)
     (void)flags;
     size_t nlen = 0;
     if (!name || !tt_safe_strnlen(name, 1, 512, &nlen) || nlen >= 512) return (void *)(intptr_t)fail(E_INVALIDARG_);
-    return find_set(name, true);
+    oid_set *s = find_set(name, true);
+    if (!s) return (void *)(intptr_t)fail(ERROR_NOT_ENOUGH_MEMORY);
+    return s;
 }
 static WINAPI BOOL tt_CryptInstallOIDFunctionAddress(HMODULE mod, DWORD enc, const char *name, DWORD n, const OID_FUNC_ENTRY_ *entries, DWORD flags)
 {
@@ -3526,6 +3537,7 @@ static WINAPI BOOL tt_CryptInstallOIDFunctionAddress(HMODULE mod, DWORD enc, con
         staged.push_back(std::move(f));
     }
     oid_set *s = find_set(name, true);
+    if (!s) return fail(ERROR_NOT_ENOUGH_MEMORY);
     tt::ScopedWrLock l(oid_lock);
     for (auto &f : staged) {
         if (flags & 1 /* CRYPT_INSTALL_OID_FUNC_BEFORE_FLAG */) s->funcs.insert(s->funcs.begin(), std::move(f));
@@ -3549,8 +3561,10 @@ static WINAPI BOOL tt_CryptGetOIDFunctionAddress(void *set, DWORD enc, const cha
     }
     void *f = lookup_oid_func(s, enc, oid);
     if (f) {
+        oid_func_addr *ha = alloc_func_addr(nullptr, false);
+        if (!ha) return fail(ERROR_NOT_ENOUGH_MEMORY);
         *fn = f;
-        *hfunc = alloc_func_addr(nullptr, false);
+        *hfunc = ha;
         return TRUE;
     }
     /* Fallback: check registry-registered OID function DLL */
@@ -3582,8 +3596,13 @@ static WINAPI BOOL tt_CryptGetOIDFunctionAddress(void *set, DWORD enc, const cha
                 HMODULE lib = nullptr;
                 void *addr = nullptr;
                 if (load_func_from_dll(dll, target_fn.c_str(), &lib, &addr)) {
+                    oid_func_addr *ha = alloc_func_addr(lib, true);
+                    if (!ha) {
+                        if (lib) if (auto fl = (BOOL (WINAPI *)(HMODULE))tt_builtin_lookup("kernel32", "FreeLibrary")) fl(lib);
+                        return fail(ERROR_NOT_ENOUGH_MEMORY);
+                    }
                     *fn = addr;
-                    *hfunc = alloc_func_addr(lib, true);
+                    *hfunc = ha;
                     return TRUE;
                 }
             }
@@ -3594,8 +3613,13 @@ static WINAPI BOOL tt_CryptGetOIDFunctionAddress(void *set, DWORD enc, const cha
             HMODULE lib = nullptr;
             void *addr = nullptr;
             if (load_func_from_dll((const WCHAR *)u"wintrust.dll", wvt, &lib, &addr)) {
+                oid_func_addr *ha = alloc_func_addr(lib, true);
+                if (!ha) {
+                    if (lib) if (auto fl = (BOOL (WINAPI *)(HMODULE))tt_builtin_lookup("kernel32", "FreeLibrary")) fl(lib);
+                    return fail(ERROR_NOT_ENOUGH_MEMORY);
+                }
                 *fn = addr;
-                *hfunc = alloc_func_addr(lib, true);
+                *hfunc = ha;
                 return TRUE;
             }
         }
@@ -3664,8 +3688,13 @@ static WINAPI BOOL tt_CryptGetDefaultOIDFunctionAddress(void *set, DWORD enc, co
         HMODULE lib = nullptr;
         void *addr = nullptr;
         if (!load_func_from_dll(dll, set_name.c_str(), &lib, &addr)) return fail(ERROR_FILE_NOT_FOUND);
+        oid_func_addr *ha = alloc_func_addr(lib, true);
+        if (!ha) {
+            if (lib) if (auto fl = (BOOL (WINAPI *)(HMODULE))tt_builtin_lookup("kernel32", "FreeLibrary")) fl(lib);
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
         *fn_out = addr;
-        *hfunc_inout = alloc_func_addr(lib, true);
+        *hfunc_inout = ha;
         return TRUE;
     }
 
@@ -3680,6 +3709,7 @@ static WINAPI BOOL tt_CryptGetDefaultOIDFunctionAddress(void *set, DWORD enc, co
             dlls = read_default_dlls(enc, set_name.c_str());
         }
         cur = alloc_func_addr(nullptr, false, 2 /* 1 caller + 1 in-flight */);
+        if (!cur) return fail(ERROR_NOT_ENOUGH_MEMORY);
         cur->dll_list = std::move(dlls);
         cur->dll_idx = 0;
         *hfunc_inout = cur;

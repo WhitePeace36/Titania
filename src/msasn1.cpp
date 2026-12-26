@@ -2319,13 +2319,14 @@ static WINAPI int tt_ASN1BEREncObjectIdentifier2(ASN1encoding_t enc, ASN1uint32_
 
 static WINAPI int tt_ASN1BEREncEoid(ASN1encoding_t enc, ASN1uint32_t tag, ASN1encodedOID_t *val)
 {
-    if (!valid_enc(enc) || !val || !tt_mem_readable(val, sizeof *val))
+    ASN1encodedOID_t vs{};
+    if (!valid_enc(enc) || !val || !tt_peek_copy(&vs, val, sizeof vs))
         return enc_fail(enc, ASN1_ERR_BADARGS_);
-    if (val->length == 0 || !val->value || !tt_mem_readable(val->value, val->length))
+    if (vs.length == 0 || !vs.value || !tt_mem_readable(vs.value, vs.length))
         return enc_fail(enc, ASN1_ERR_BADARGS_);
     if (!encode_tag_raw(enc, tag ? tag : 0x06u, false)) return 0;
-    if (!encode_length_raw(enc, val->length)) return 0;
-    return enc_put_bytes(enc, val->value, val->length) ? 1 : 0;
+    if (!encode_length_raw(enc, vs.length)) return 0;
+    return enc_put_bytes(enc, vs.value, vs.length) ? 1 : 0;
 }
 
 static WINAPI int tt_ASN1BERDotVal2Eoid(ASN1encoding_t enc, char *pszDotVal, ASN1encodedOID_t *pOut)
@@ -2365,13 +2366,14 @@ static WINAPI int tt_ASN1BERDotVal2Eoid(ASN1encoding_t enc, char *pszDotVal, ASN
 
 static WINAPI int tt_ASN1BEREoid2DotVal(ASN1decoding_t dec, ASN1encodedOID_t *pIn, char **ppszDotVal)
 {
-    if (!pIn || !tt_mem_readable(pIn, sizeof *pIn) || !ppszDotVal || !tt_mem_writable(ppszDotVal, sizeof *ppszDotVal))
+    ASN1encodedOID_t in{};
+    if (!pIn || !tt_peek_copy(&in, pIn, sizeof in) || !ppszDotVal || !tt_mem_writable(ppszDotVal, sizeof *ppszDotVal))
         return dec_fail(dec, ASN1_ERR_BADARGS_);
     *ppszDotVal = nullptr;
-    if (pIn->length == 0 || !pIn->value || !tt_mem_readable(pIn->value, pIn->length))
+    if (in.length == 0 || !in.value || !tt_mem_readable(in.value, in.length))
         return dec_fail(dec, ASN1_ERR_BADARGS_);
     std::vector<uint32_t> arcs;
-    if (!decode_oid_bytes(pIn->value, pIn->length, arcs))
+    if (!decode_oid_bytes(in.value, in.length, arcs))
         return dec_fail(dec, ASN1_ERR_CORRUPT_);
     std::string s;
     for (size_t i = 0; i < arcs.size(); i++) {
@@ -3444,17 +3446,18 @@ static WINAPI int tt_ASN1bitstring_cmp(ASN1bitstring_t *v1, ASN1bitstring_t *v2,
 static WINAPI int tt_ASN1octetstring_cmp(ASN1octetstring_t *v1, ASN1octetstring_t *v2)
 {
     if (v1 == v2) return 0;
-    if (!v1 || !v2 || !tt_mem_readable(v1, sizeof *v1) || !tt_mem_readable(v2, sizeof *v2))
+    ASN1octetstring_t s1{}, s2{};
+    if (!v1 || !v2 || !tt_peek_copy(&s1, v1, sizeof s1) || !tt_peek_copy(&s2, v2, sizeof s2))
         return v1 ? 1 : -1;
-    if ((v1->length && (!v1->value || !tt_mem_readable(v1->value, v1->length))) ||
-        (v2->length && (!v2->value || !tt_mem_readable(v2->value, v2->length))))
+    if ((s1.length && (!s1.value || !tt_mem_readable(s1.value, s1.length))) ||
+        (s2.length && (!s2.value || !tt_mem_readable(s2.value, s2.length))))
         return -1;
-    uint32_t minlen = v1->length < v2->length ? v1->length : v2->length;
+    uint32_t minlen = s1.length < s2.length ? s1.length : s2.length;
     if (minlen) {
-        int r = memcmp(v1->value, v2->value, minlen);
+        int r = memcmp(s1.value, s2.value, minlen);
         if (r != 0) return r;
     }
-    return (v1->length < v2->length) ? -1 : (v1->length > v2->length ? 1 : 0);
+    return (s1.length < s2.length) ? -1 : (s1.length > s2.length ? 1 : 0);
 }
 
 static WINAPI int tt_ASN1objectidentifier_cmp(ASN1objectidentifier_t *v1, ASN1objectidentifier_t *v2)

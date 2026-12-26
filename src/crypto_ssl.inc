@@ -315,7 +315,8 @@ static WINAPI LONG tt_SslOpenProvider(ULONG_PTR *ph_prov, const WCHAR *prov_name
         if (!cng_read_wstr(prov_name, s)) return NTE_INVALID_PARAMETER__;
         if (cng_upper(s) != "MICROSOFT SSL PROTOCOL PROVIDER") return NTE_NOT_FOUND__;
     }
-    auto *p = new ssl_prov();
+    auto *p = new (std::nothrow) ssl_prov();
+    if (!p) return NTE_NO_MEMORY__;
     ssl_register(p);
     *ph_prov = (ULONG_PTR)p;
     return 0;
@@ -605,7 +606,8 @@ static WINAPI LONG tt_SslCreateEphemeralKey(ULONG_PTR h_prov, ULONG_PTR *ph_key,
         if (pctx) EVP_PKEY_CTX_free(pctx);
     }
     if (!pk) { ERR_clear_error(); return NTE_FAIL__; }
-    auto *k = new ssl_key();
+    auto *k = new (std::nothrow) ssl_key();
+    if (!k) { EVP_PKEY_free(pk); return NTE_NO_MEMORY__; }
     k->kind = SSLK_ASYM;
     k->protocol = protocol ? protocol : 0x0303;
     k->suite = suite ? suite : 0xC02F;
@@ -632,7 +634,8 @@ static WINAPI LONG tt_SslCreateHandshakeHash(ULONG_PTR h_prov, ULONG_PTR *ph_has
         if (ctx) EVP_MD_CTX_free(ctx);
         return NTE_NO_MEMORY__;
     }
-    auto *h = new ssl_hash();
+    auto *h = new (std::nothrow) ssl_hash();
+    if (!h) { EVP_MD_CTX_free(ctx); return NTE_NO_MEMORY__; }
     h->protocol = protocol ? protocol : 0x0303;
     h->suite = suite;
     h->md = md;
@@ -721,7 +724,8 @@ static WINAPI LONG tt_SslCreateClientAuthHash(ULONG_PTR h_prov, ULONG_PTR *ph_ha
         if (ctx) EVP_MD_CTX_free(ctx);
         return NTE_NO_MEMORY__;
     }
-    auto *h = new ssl_hash();
+    auto *h = new (std::nothrow) ssl_hash();
+    if (!h) { EVP_MD_CTX_free(ctx); return NTE_NO_MEMORY__; }
     h->protocol = protocol;
     h->suite = suite;
     h->md = md;
@@ -767,7 +771,8 @@ static WINAPI LONG tt_SslGeneratePreMasterKey(ULONG_PTR h_prov, ULONG_PTR *ph_pm
         memcpy(pb_out, pms.data(), pms.size());
     }
     const SslSuiteDesc *s = ssl_find_suite(protocol, suite);
-    auto *k = new ssl_key();
+    auto *k = new (std::nothrow) ssl_key();
+    if (!k) { OPENSSL_cleanse(pms.data(), pms.size()); return NTE_NO_MEMORY__; }
     k->kind = SSLK_PREMASTER;
     k->protocol = protocol ? protocol : 0x0303;
     k->suite = suite ? suite : 0xC02F;
@@ -843,7 +848,8 @@ static WINAPI LONG tt_SslGenerateMasterKey(ULONG_PTR h_prov, ULONG_PTR h_priv, U
     if (!prf_ok) { OPENSSL_cleanse(master.data(), master.size()); return NTE_FAIL__; }
     if (pcb_res && tt_mem_writable(pcb_res, sizeof(*pcb_res))) *pcb_res = 0;
     (void)pb_out; (void)cb_out;
-    auto *mk = new ssl_key();
+    auto *mk = new (std::nothrow) ssl_key();
+    if (!mk) { OPENSSL_cleanse(master.data(), master.size()); return NTE_NO_MEMORY__; }
     mk->kind = SSLK_MASTER;
     mk->protocol = protocol ? protocol : 0x0303;
     mk->suite = suite ? suite : 0xC02F;
@@ -875,7 +881,8 @@ static WINAPI LONG tt_SslImportMasterKey(ULONG_PTR h_prov, ULONG_PTR h_priv, ULO
     std::vector<BYTE> master(48);
     if (!tls_prf(md, pb_enc, cb_enc, "master secret", seed.data(), seed.size(), master.data(), 48))
         return NTE_FAIL__;
-    auto *mk = new ssl_key();
+    auto *mk = new (std::nothrow) ssl_key();
+    if (!mk) { OPENSSL_cleanse(master.data(), master.size()); return NTE_NO_MEMORY__; }
     mk->kind = SSLK_MASTER;
     mk->protocol = protocol ? protocol : 0x0303;
     mk->suite = suite ? suite : 0xC02F;
@@ -917,7 +924,8 @@ static WINAPI LONG tt_SslGenerateSessionKeys(ULONG_PTR h_prov, ULONG_PTR h_maste
     if (!ok) return NTE_FAIL__;
     bool is_server = (flags & SSL_SERVER_FLAG_) != 0;
     auto make_sk = [&](bool client_dir) -> ssl_key * {
-        auto *sk = new ssl_key();
+        auto *sk = new (std::nothrow) ssl_key();
+        if (!sk) return nullptr;
         sk->kind = SSLK_SESSION;
         sk->protocol = proto;
         sk->suite = suite;
@@ -934,8 +942,12 @@ static WINAPI LONG tt_SslGenerateSessionKeys(ULONG_PTR h_prov, ULONG_PTR h_maste
     };
     /* Client writes with client_write_key, reads with server_write_key; server is opposite */
     ssl_key *wr = make_sk(!is_server);
-    ssl_key *rd = make_sk(is_server);
+    ssl_key *rd = wr ? make_sk(is_server) : nullptr;
     OPENSSL_cleanse(kb.data(), kb.size());
+    if (!rd) {
+        if (wr) ssl_close((ULONG_PTR)wr);
+        return NTE_NO_MEMORY__;
+    }
     *ph_read  = (ULONG_PTR)rd;
     *ph_write = (ULONG_PTR)wr;
     return 0;
@@ -996,7 +1008,8 @@ static WINAPI LONG tt_SslImportKey(ULONG_PTR h_prov, ULONG_PTR *ph_key, const WC
     const unsigned char *q = pb_blob;
     EVP_PKEY *pk = d2i_PUBKEY(nullptr, &q, (long)cb_blob);
     if (pk) {
-        auto *k = new ssl_key();
+        auto *k = new (std::nothrow) ssl_key();
+        if (!k) { EVP_PKEY_free(pk); return NTE_NO_MEMORY__; }
         k->kind = SSLK_ASYM;
         k->pkey = pk;
         ssl_register(k);
@@ -1014,7 +1027,8 @@ static WINAPI LONG tt_SslImportKey(ULONG_PTR h_prov, ULONG_PTR *ph_key, const WC
             tt::checked_add(off_iv, ilen, &moff) &&
             moff <= (size_t)cb_blob && ((size_t)cb_blob - moff) <= 64u) {
             const SslSuiteDesc *s = ssl_find_suite(hdr[0], hdr[1]);
-            auto *k = new ssl_key();
+            auto *k = new (std::nothrow) ssl_key();
+            if (!k) return NTE_NO_MEMORY__;
             k->kind = (slen == 48 && ilen == 0) ? SSLK_MASTER : SSLK_SESSION;
             k->protocol = hdr[0];
             k->suite = hdr[1];

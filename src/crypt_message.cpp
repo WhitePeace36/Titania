@@ -4,6 +4,7 @@
  * (crypt_cmsg.cpp), with Windows' parameter checks.
  */
 #include "crypt_int.h"
+#include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include <new>
@@ -58,7 +59,7 @@ bool verify_para_ok(const VERIFY_MESSAGE_PARA_ *p, VERIFY_MESSAGE_PARA_ *out)
     if (!tt_mem_readable(p, cb)) return false;
     VERIFY_MESSAGE_PARA_ snap{};
     memcpy(&snap, p, cb);
-    if (snap.pfnGetSignerCertificate && !tt_mem_readable((const void *)snap.pfnGetSignerCertificate, 1)) return false;
+    if (snap.pfnGetSignerCertificate && !tt_code_callable((const void *)snap.pfnGetSignerCertificate)) return false;
     if ((snap.dwMsgAndCertEncodingType & 0xFFFF0000) != 0x10000) return false;
     *out = snap;
     return true;
@@ -81,7 +82,7 @@ BOOL verify_signer(const VERIFY_MESSAGE_PARA_ *para, DWORD index, void *h, const
     tt::UnwindUndo store_undo(store, [](void *s) { api<close_store_t>("CertCloseStore")(s, 0); });
     const CERT_CONTEXT *c = nullptr;
     if (para->pfnGetSignerCertificate) {
-        if (!tt_mem_readable((const void *)para->pfnGetSignerCertificate, 1)) {
+        if (!tt_code_callable((const void *)para->pfnGetSignerCertificate)) {
             store_undo.end();
             api<close_store_t>("CertCloseStore")(store, 0);
             ci_undo.end();

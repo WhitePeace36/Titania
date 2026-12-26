@@ -23,6 +23,8 @@
 #include "util/as_process.h"
 #include "util/ascii.h"
 #include "util/close_error.h"
+#include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/reg_list.h"
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
@@ -144,8 +146,8 @@ struct store {
     store()
     {
         tt::ScopedWrLock l(store_table_lock);
-        if (!live_stores) live_stores = new std::unordered_set<void *>();
-        live_stores->insert(this);
+        if (!live_stores) live_stores = new (std::nothrow) std::unordered_set<void *>();
+        if (live_stores) live_stores->insert(this);
     }
 };
 
@@ -267,7 +269,9 @@ store *world()
     static store *w;
     store *s = __atomic_load_n(&w, __ATOMIC_ACQUIRE);
     if (s) return s;
-    store *n = new store(); n->permanent = true;
+    store *n = new (std::nothrow) store();
+    if (!n) return nullptr;
+    n->permanent = true;
     if (__atomic_compare_exchange_n(&w, &s, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return n;
     n->permanent = false;
     store_release(n);
@@ -276,8 +280,11 @@ store *world()
 /* a new context (one outside reference) */
 context *ctx_new(cdata *d, cprops *p, store *st)
 {
-    context *c = new context();
-    c->d = d; c->p = p; c->st = st ? st : world();
+    store *owner = st ? st : world();
+    if (!owner) return nullptr;
+    context *c = new (std::nothrow) context();
+    if (!c) return nullptr;
+    c->d = d; c->p = p; c->st = owner;
     memset(&c->pub, 0, sizeof c->pub);
     fill_pub(c);
     store_addref(c->st);   /* for the outside reference */
@@ -317,7 +324,8 @@ cdata *data_from_der(ctype t, const BYTE *der, size_t n, DWORD *err)
     if (der[0] != 0x30) { *err = E_ASN1_BADTAG; return nullptr; }
     tlv w;
     if (!der_read(der, n, w, err)) return nullptr;
-    cdata *d = new cdata();
+    cdata *d = new (std::nothrow) cdata();
+    if (!d) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
     d->type = t;
     d->der.assign(der, der + w.total);   /* trailing bytes are not part of it */
     if (t == CT_CERT || t == CT_CRL) {
@@ -631,10 +639,13 @@ int store_try_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWOR
     /* the permanent empty store (CertCreate*Context->hCertStore) stays empty and hands back a copy */
     if (s0 == world()) {
         if (out) {
-            __atomic_add_fetch(&d->refs, 1, __ATOMIC_ACQ_REL);
-            cprops *p = new cprops();
+            cprops *p = new (std::nothrow) cprops();
+            if (!p) return fail(ERROR_NOT_ENOUGH_MEMORY);
             if (src_props) { tt::ScopedLock l(src_props->lock); p->list = src_props->list; }
-            *out = ctx_new(d, p, world());
+            __atomic_add_fetch(&d->refs, 1, __ATOMIC_ACQ_REL);
+            context *c = ctx_new(d, p, world());
+            if (!c) { props_release(p); data_release(d); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+            *out = c;
         }
         return TRUE;
     }
@@ -665,8 +676,11 @@ int store_try_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWOR
                 }
                 if (stale || err) { ctx_release(existing); store_release(owner); return stale ? -1 : fail(err); }
             }
-            if (out) *out = (s0->kind == SK_COLLECTION) ? coll_wrap(s0, existing) : existing;
-            else ctx_release(existing);
+            if (out) {
+                context *w = (s0->kind == SK_COLLECTION) ? coll_wrap(s0, existing) : existing;
+                if (!w) { store_release(owner); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+                *out = w;
+            } else ctx_release(existing);
             store_release(owner);
             return TRUE;
         case ADD_NEWER: case ADD_NEWER_INHERIT:
@@ -683,15 +697,17 @@ int store_try_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWOR
     struct StoreRef { store *s; ~StoreRef() { store_release(s); } } sref{s};
     if (s->readonly && !loading) { if (existing) ctx_release(existing); return fail(E_ACCESSDENIED_); }
     /* a new stored context: a copy (own properties) or a link (shared properties) */
-    context *c = new context();
-    __atomic_add_fetch(&d->refs, 1, __ATOMIC_ACQ_REL);
-    c->d = d; c->st = s;
+    context *c = new (std::nothrow) context();
+    if (!c) { if (existing) ctx_release(existing); return fail(ERROR_NOT_ENOUGH_MEMORY); }
     if (link_to) { c->link = ctx_addref(link_to); c->p = link_to->p; __atomic_add_fetch(&c->p->refs, 1, __ATOMIC_ACQ_REL); }
     else {
-        c->p = new cprops();
+        c->p = new (std::nothrow) cprops();
+        if (!c->p) { delete c; if (existing) ctx_release(existing); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         if (src_props) for (const prop &x : props_of(src_props)) c->p->list.push_back({ x.id, x.v });
         if (existing && (disp == ADD_REPLACE_INHERIT || disp == ADD_NEWER_INHERIT)) copy_missing_props(c->p, existing->p);
     }
+    __atomic_add_fetch(&d->refs, 1, __ATOMIC_ACQ_REL);
+    c->d = d; c->st = s;
     memset(&c->pub, 0, sizeof c->pub);
     fill_pub(c);
     c->ext = 0;
@@ -795,7 +811,8 @@ bool has_prop(cprops *p, DWORD id)
 }
 context *coll_wrap(store *coll, context *child)
 {
-    context *c = new context();
+    context *c = new (std::nothrow) context();
+    if (!c) { ctx_release(child); return nullptr; }
     c->d = child->d; __atomic_add_fetch(&c->d->refs, 1, __ATOMIC_ACQ_REL);
     c->p = child->p; __atomic_add_fetch(&c->p->refs, 1, __ATOMIC_ACQ_REL);
     c->link = child;   /* takes the child's reference */
@@ -852,7 +869,7 @@ std::vector<context *> all_of(store *s, ctype t)
     std::vector<sibling> sibs;
     { tt::ScopedLock l(s->lock); sibs = s->sibs; for (auto &x : sibs) store_addref(x.s); }
     for (auto &x : sibs) {
-        for (context *c : all_of(x.s, t)) v.push_back(coll_wrap(s, c));
+        for (context *c : all_of(x.s, t)) if (context *w = coll_wrap(s, c)) v.push_back(w);
         store_release(x.s);
     }
     return v;
@@ -1084,7 +1101,8 @@ bool take_props(cprops *p, const std::vector<prop> &saved)
  * it, change it and enumerate from it. After a read error none goes: it may be a distrusted certificate */
 DWORD reg_refresh(store *s)
 {
-    store *now = new store();
+    store *now = new (std::nothrow) store();
+    if (!now) return ERROR_NOT_ENOUGH_MEMORY;
     now->kind = SK_REG; now->hkey = s->hkey; now->cert_dir = s->cert_dir;
     std::vector<context *> to_free, reindex;
     bool changed;
@@ -1138,7 +1156,8 @@ DWORD reg_refresh(store *s)
 }
 store *reg_store(HANDLE key, DWORD flags, DWORD *err, const std::string &cert_dir = std::string())
 {
-    store *s = new store();
+    store *s = new (std::nothrow) store();
+    if (!s) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
     s->kind = SK_REG; s->flags = flags; s->readonly = flags & OPEN_READONLY; s->cert_dir = cert_dir;
     /* our own handle: the caller may close theirs */
     HANDLE dup = nullptr;
@@ -1441,7 +1460,8 @@ store *host_root_store()
     if (store *s = __atomic_load_n(&host_roots, __ATOMIC_ACQUIRE)) { store_addref(s); return s; }
     tt::ScopedLock l(host_lock);
     if (host_roots) { store_addref(host_roots); return host_roots; }
-    store *s = new store();
+    store *s = new (std::nothrow) store();
+    if (!s) return nullptr;
     s->readonly = true; s->refs = 2;   /* one reference stays here */
     const char *paths[] = { getenv("SSL_CERT_FILE"), "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem", "/etc/ca-certificates/extracted/tls-ca-bundle.pem" };
     for (const char *path : paths) {
@@ -1509,7 +1529,7 @@ store *physical_store(DWORD loc, const std::string &name, DWORD flags, DWORD *er
     }
     return s;
 }
-store *collection_new() { store *s = new store(); s->kind = SK_COLLECTION; return s; }
+store *collection_new() { store *s = new (std::nothrow) store(); if (s) s->kind = SK_COLLECTION; return s; }
 /* the physical stores behind system stores are shared by every open in the process, so a
  * certificate one handle adds (or deletes) is seen through all others, chain engines included;
  * read-only opens get no add-enabled sibling instead of a read-only copy */
@@ -1536,7 +1556,8 @@ store *physical_shared(DWORD loc, const std::string &name, DWORD flags, DWORD *e
     store *winner = nullptr;
     {
         tt::ScopedWrLock l(phys_lock);
-        if (!phys_cache) phys_cache = new std::vector<std::pair<std::string, store *>>();
+        if (!phys_cache) phys_cache = new (std::nothrow) std::vector<std::pair<std::string, store *>>();
+        if (!phys_cache) return s;
         for (auto &e : *phys_cache) if (e.first == k) { store_addref(e.second); winner = e.second; break; }
         if (!winner) {
             store_addref(s);   /* the cache's reference */
@@ -1599,6 +1620,7 @@ store *system_store(DWORD loc, const std::string &name0, DWORD flags, DWORD *err
     std::string name = canon_name(name0);
     if (flags & OPEN_DELETE) { system_store_delete(loc, name, false, err); return nullptr; }
     store *coll = collection_new();
+    if (!coll) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
     coll->flags = flags;
     coll->readonly = (flags & OPEN_READONLY) != 0;
     coll->sys_name = name; coll->sys_loc = loc;
@@ -1623,7 +1645,7 @@ store *system_store(DWORD loc, const std::string &name0, DWORD flags, DWORD *err
     if (loc == LOC_CU && name != "MY" && name != "Request" && name != "UserDS") add(LOC_LM, false);
     if (loc == LOC_CU || loc == LOC_LM) { add(loc == LOC_CU ? LOC_CU_GP : LOC_LM_GP, false); }
     if (loc == LOC_LM || loc == LOC_CU) if (name == "Root" || name == "CA" || name == "Trust") add(LOC_LM_ENT, false);
-    if (name == "Root" || name == "AuthRoot") { store *h = host_root_store(); coll_add(coll, h, 0, 0); store_release(h); any = true; }
+    if (name == "Root" || name == "AuthRoot") { if (store *h = host_root_store()) { coll_add(coll, h, 0, 0); store_release(h); any = true; } }
     /* Root's .AuthRoot physical store: the machine's AuthRoot, where automatic root update puts the
      * Microsoft Root Program roots it installs (crypt_chain.cpp) */
     if (name == "Root" && (loc == LOC_CU || loc == LOC_LM)) {
@@ -1654,8 +1676,8 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
     }
     DWORD loc = (flags >> 16) & 0xFF;
     switch (id) {
-    case 2: { if (flags & OPEN_DELETE) { *err = ERROR_CALL_NOT_IMPLEMENTED; return nullptr; } store *s = new store(); s->flags = flags; s->readonly = false; return s; }
-    case 11: { if (flags & OPEN_DELETE) { *err = ERROR_CALL_NOT_IMPLEMENTED; return nullptr; } store *s = collection_new(); s->flags = flags; return s; }
+    case 2: { if (flags & OPEN_DELETE) { *err = ERROR_CALL_NOT_IMPLEMENTED; return nullptr; } store *s = new (std::nothrow) store(); if (!s) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; } s->flags = flags; s->readonly = false; return s; }
+    case 11: { if (flags & OPEN_DELETE) { *err = ERROR_CALL_NOT_IMPLEMENTED; return nullptr; } store *s = collection_new(); if (!s) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; } s->flags = flags; return s; }
     case 4: {   /* CERT_STORE_PROV_REG: an HKEY */
         if (!para) { *err = ERROR_INVALID_HANDLE; return nullptr; }
         if (flags & OPEN_DELETE) {
@@ -1702,7 +1724,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
         }
         size_t bs = full.find('\\');
         std::string name = full.substr(0, bs), phys = bs == std::string::npos ? ".Default" : full.substr(bs + 1);
-        if (!tt_ascii_strcasecmp(phys.c_str(), ".AuthRoot") || (!tt_ascii_strcasecmp(phys.c_str(), ".Default") && !tt_ascii_strcasecmp(name.c_str(), "AuthRoot"))) return host_root_store();
+        if (!tt_ascii_strcasecmp(phys.c_str(), ".AuthRoot") || (!tt_ascii_strcasecmp(phys.c_str(), ".Default") && !tt_ascii_strcasecmp(name.c_str(), "AuthRoot"))) { store *h = host_root_store(); if (!h) *err = ERROR_NOT_ENOUGH_MEMORY; return h; }
         if (!tt_ascii_strcasecmp(phys.c_str(), ".LocalMachine")) loc = LOC_LM;
         else if (!tt_ascii_strcasecmp(phys.c_str(), ".GroupPolicy")) loc = loc == LOC_LM ? LOC_LM_GP : LOC_CU_GP;
         else if (!tt_ascii_strcasecmp(phys.c_str(), ".Enterprise")) loc = LOC_LM_ENT;
@@ -1710,11 +1732,14 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
         return physical_store(loc, name, flags & ~0x00FF0000u, err);
     }
     case 5: case 6: {   /* PKCS7 / Serialized blob */
-        const BLOB *b = (const BLOB *)para;
         if (id == 6 && (flags & OPEN_DELETE)) { *err = ERROR_CALL_NOT_IMPLEMENTED; return nullptr; }
-        if (!b) { *err = E_INVALIDARG_; return nullptr; }
-        store *s = new store(); s->flags = flags;
-        bool ok = id == 5 ? load_pkcs7(s, b->pbData, b->cbData, err) : load_serialized(s, b->pbData, b->cbData, err);
+        BLOB b{};
+        if (!para || !tt_peek_copy(&b, para, sizeof b) ||
+            (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData)))) { *err = E_INVALIDARG_; return nullptr; }
+        store *s = new (std::nothrow) store();
+        if (!s) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
+        s->flags = flags;
+        bool ok = id == 5 ? load_pkcs7(s, b.pbData, b.cbData, err) : load_serialized(s, b.pbData, b.cbData, err);
         if (!ok) { if (id == 6) *err = ERROR_INVALID_DATA; store_release(s); return nullptr; }
         s->readonly = flags & OPEN_READONLY;
         return s;
@@ -1722,7 +1747,9 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
     case 1: {   /* CERT_STORE_PROV_MSG: the certificates and CRLs of a message */
         if (!para) { *err = E_INVALIDARG_; return nullptr; }
         typedef BOOL (WINAPI *param_t)(void *, DWORD, DWORD, void *, DWORD *);
-        store *s = new store(); s->flags = flags;
+        store *s = new (std::nothrow) store();
+        if (!s) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
+        s->flags = flags;
         DWORD n = 0, sz = 4;
         if (!api<param_t>("crypt32", "CryptMsgGetParam")((void *)para, 11 /* CMSG_CERT_COUNT_PARAM */, 0, &n, &sz)) { *err = tt_get_last_error(); store_release(s); return nullptr; }
         for (DWORD i = n; i-- > 0;) {
@@ -1748,7 +1775,9 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
     case 3: case 7: case 8: {   /* File (HANDLE), FILENAME_A, FILENAME_W */
         if (!para) { *err = id == 3 ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER; return nullptr; }
         if (id == 3 && (flags & OPEN_DELETE)) { *err = E_INVALIDARG_; return nullptr; }
-        store *s = new store(); s->kind = SK_FILE; s->flags = flags;
+        store *s = new (std::nothrow) store();
+        if (!s) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
+        s->kind = SK_FILE; s->flags = flags;
         s->readonly = (id != 3) && (flags & OPEN_READONLY); s->commit = flags & OPEN_FILE_COMMIT;
         if ((flags & OPEN_READONLY) && s->commit) { store_release(s); *err = E_INVALIDARG_; return nullptr; }
         tt::TryBuf f;
@@ -2009,6 +2038,7 @@ static WINAPI BOOL tt_CertSetStoreProperty(void *h, DWORD id, DWORD flags, const
     if (data) {
         if (!tt_mem_readable(data, sizeof(BLOB))) return fail(E_INVALIDARG_);
         BLOB b{}; memcpy(&b, data, sizeof b);
+        if (b.cbData > (64u << 20)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         if (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))) return fail(E_INVALIDARG_);
         if (b.cbData) payload.assign(b.pbData, b.pbData + b.cbData);
     }
@@ -2054,7 +2084,9 @@ static const void *create_ctx(ctype t, DWORD enc, const BYTE *der, DWORD n)
         if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertCreateCertificateContext(type=%d enc=%#x n=%u) failed: err=%#x\n", (int)t, (unsigned)enc, (unsigned)n, (unsigned)e);
         return (void *)(intptr_t)fail(e);
     }
-    context *c = ctx_new(d, new cprops(), nullptr);
+    cprops *p = new (std::nothrow) cprops();
+    context *c = p ? ctx_new(d, p, nullptr) : nullptr;
+    if (!c) { if (p) props_release(p); data_release(d); return (void *)(intptr_t)fail(ERROR_NOT_ENOUGH_MEMORY); }
     tt_set_last_error(0);
     return &c->pub;
 }
@@ -2103,8 +2135,12 @@ static BOOL add_encoded(ctype t, void *h, DWORD enc, const BYTE *der, DWORD n, D
             if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)E_INVALIDARG_);
             return fail(E_INVALIDARG_);
         }
-        if (out) *out = &ctx_new(d, new cprops(), nullptr)->pub;
-        else data_release(d);
+        if (out) {
+            cprops *p = new (std::nothrow) cprops();
+            context *c = p ? ctx_new(d, p, nullptr) : nullptr;
+            if (!c) { if (p) props_release(p); data_release(d); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+            *out = &c->pub;
+        } else data_release(d);
         return TRUE;
     }
     context *c = nullptr;
@@ -2151,9 +2187,12 @@ static BOOL add_context(ctype t, void *h, const void *pub, DWORD disp, const voi
             DWORD err = 0;
             cdata *d = data_from_der(t, c->d->der.data(), (DWORD)c->d->der.size(), &err);
             if (!d) return fail(err ? err : E_ASN1_CORRUPT);
-            cprops *p = new cprops();
+            cprops *p = new (std::nothrow) cprops();
+            if (!p) { data_release(d); return fail(ERROR_NOT_ENOUGH_MEMORY); }
             copy_missing_props(p, c->p);
-            *out = &ctx_new(d, p, nullptr)->pub;
+            context *nc = ctx_new(d, p, nullptr);
+            if (!nc) { props_release(p); data_release(d); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+            *out = &nc->pub;
         }
         return TRUE;
     }
@@ -2582,6 +2621,7 @@ BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
     } else {
         if (!tt_mem_readable(data, sizeof(BLOB))) return fail(E_INVALIDARG_);
         BLOB b{}; memcpy(&b, data, sizeof b);
+        if (b.cbData > (64u << 20)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         if (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))) return fail(E_INVALIDARG_);
         if (b.cbData) v.assign(b.pbData, b.pbData + b.cbData);
     }
@@ -2673,7 +2713,15 @@ static WINAPI BOOL tt_CertAddSerializedElementToStore(void *h, const BYTE *d, DW
     context *res = nullptr;
     BOOL r;
     if (s) r = store_add(s.get(), cd, p, nullptr, disp, out ? &res : nullptr);
-    else { r = TRUE; if (out) { __atomic_add_fetch(&cd->refs, 1, __ATOMIC_ACQ_REL); __atomic_add_fetch(&p->refs, 1, __ATOMIC_ACQ_REL); res = ctx_new(cd, p, nullptr); } }
+    else {
+        r = TRUE;
+        if (out) {
+            __atomic_add_fetch(&cd->refs, 1, __ATOMIC_ACQ_REL);
+            __atomic_add_fetch(&p->refs, 1, __ATOMIC_ACQ_REL);
+            res = ctx_new(cd, p, nullptr);
+            if (!res) { props_release(p); data_release(cd); r = fail(ERROR_NOT_ENOUGH_MEMORY); }
+        }
+    }
     props_release(p); data_release(cd);
     if (r) { if (type_out) *type_out = (DWORD)t + 1; if (out && res) *out = &res->pub; }
     return r;
@@ -2720,7 +2768,7 @@ static WINAPI BOOL tt_CertEnumSystemStore(DWORD flags, void *para, void *arg, en
     (void)para;
     DWORD loc = (flags >> 16) & 0xFF;
     if (!cb) return fail(ERROR_FILE_NOT_FOUND);
-    if (!tt_mem_readable((const void *)cb, 1)) return fail(ERROR_INVALID_PARAMETER);
+    if (!tt_code_callable((const void *)cb)) return fail(ERROR_INVALID_PARAMETER);
     if (!loc || loc > LOC_LM_ENT) return fail(flags ? (DWORD)ERROR_FILE_NOT_FOUND : (DWORD)E_INVALIDARG_);
     std::vector<std::string> names = { "MY", "Root", "Trust", "CA", "TrustedPublisher", "Disallowed", "AuthRoot", "TrustedPeople" };
     HANDLE k = nullptr;
@@ -2748,7 +2796,7 @@ namespace cr {
 const CERT_CONTEXT *cert_create(const BYTE *der, size_t n) { return tt_CertCreateCertificateContext(1, der, (DWORD)n); }
 X509 *cert_x509(const CERT_CONTEXT *c) { context *x = as_ctx(c); return x ? x->d->x : nullptr; }
 X509_CRL *crl_x509(const CRL_CONTEXT *c) { context *x = as_ctx(c); return x ? x->d->crl : nullptr; }
-void *store_new_memory() { return store_grant_handle(new store()); }
+void *store_new_memory() { return store_grant_handle(new (std::nothrow) store()); }
 bool store_add_der(void *s, const BYTE *der, size_t n) { return tt_CertAddEncodedCertificateToStore(s, 1, der, (DWORD)n, ADD_USE_EXISTING, nullptr); }
 std::string system_store_key(DWORD loc, const std::string &name)
 {
@@ -2902,7 +2950,12 @@ struct tls_trust_cache {
     X509_STORE *ossl_store = nullptr;
     unsigned ossl_store_gen = 0;
 };
-tls_trust_cache &tls_cache() { static tls_trust_cache *c = new tls_trust_cache(); return *c; }
+tls_trust_cache &tls_cache()
+{
+    alignas(tls_trust_cache) static unsigned char buf[sizeof(tls_trust_cache)];
+    static tls_trust_cache *c = new (buf) tls_trust_cache();
+    return *c;
+}
 std::atomic<bool> tls_disallowed_nonempty{ false };
 /* among the disallowed certificates: a Disallowed store could not be read, so every certificate may be in it */
 const std::string TLS_DISTRUST_UNREADABLE;
@@ -2910,8 +2963,9 @@ std::atomic<bool> tls_unreadable{ false };   /* that, or a Root or AuthRoot stor
 
 const std::vector<std::string> &ms_windows_root_ders()
 {
+    alignas(std::vector<std::string>) static unsigned char buf[sizeof(std::vector<std::string>)];
     static const std::vector<std::string> *ders = [] {
-        auto *v = new std::vector<std::string>();
+        auto *v = new (buf) std::vector<std::string>();
         v->reserve(N_MS_WINDOWS_ROOTS);
         for (const char *pem : MS_WINDOWS_ROOTS) {
             BIO *b = BIO_new_mem_buf(pem, (int)strlen(pem));

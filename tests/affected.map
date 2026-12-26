@@ -14084,3 +14084,23 @@ src/d2d1_geom.cpp                    ^test_h14_oomgfx_1440\b
 src/d2d1_list.cpp                    ^test_h14_oomgfx_1440\b
 src/d2d1_target.cpp                  ^test_h14_oomgfx_1440\b
 tests/test_h14_oomgfx_1440.c         ^test_h14_oomgfx_1440\b
+# test_h14_oomcry_1440: Hunt-14 crypto/cert OOM, callback NX, TOCTOU & probe fixes
+src/crypt32.cpp                      ^test_h14_oomcry_1440\b
+src/crypt32_ext.cpp                  ^test_h14_oomcry_1440\b
+src/crypt_asn1.cpp                   ^test_h14_oomcry_1440\b
+src/crypt_chain.cpp                  ^test_h14_oomcry_1440\b
+src/crypt_cmsg.cpp                   ^test_h14_oomcry_1440\b
+src/crypt_message.cpp                ^test_h14_oomcry_1440\b
+src/crypt_msg.cpp                    ^test_h14_oomcry_1440\b
+src/crypt_sip.cpp                    ^test_h14_oomcry_1440\b
+src/cryptnet.cpp                     ^test_h14_oomcry_1440\b
+src/crypto.cpp                       ^test_h14_oomcry_1440\b
+src/crypto_cng.inc                   ^test_h14_oomcry_1440\b
+src/crypto_cng_sym.inc               ^test_h14_oomcry_1440\b
+src/crypto_cng_asym.inc              ^test_h14_oomcry_1440\b
+src/crypto_capi_rsa.inc              ^test_h14_oomcry_1440\b
+src/crypto_ncrypt.inc                ^test_h14_oomcry_1440\b
+src/crypto_ssl.inc                   ^test_h14_oomcry_1440\b
+src/msasn1.cpp                       ^test_h14_oomcry_1440\b
+src/wintrust_cat.cpp                 ^test_h14_oomcry_1440\b
+tests/test_h14_oomcry_1440.c         ^test_h14_oomcry_1440\b

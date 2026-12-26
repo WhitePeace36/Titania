@@ -396,7 +396,8 @@ void chains_clear(cng_key *k) { for (auto *c : k->chains) delete c; k->chains.cl
 /* BCryptDuplicateKey: the copy continues the same messages (the caller's pbMacContext names them) */
 auth_chain *chain_clone(const auth_chain *c)
 {
-    auto *d = new auth_chain();
+    auto *d = new (std::nothrow) auth_chain();
+    if (!d) return nullptr;
     d->id = c->id; d->enc = c->enc; d->ks_off = c->ks_off; d->data = c->data; d->aad = c->aad; d->nonce = c->nonce; d->aad_len = c->aad_len;
     memcpy(d->ctr, c->ctr, 16); memcpy(d->tagmask, c->tagmask, 16); memcpy(d->ks, c->ks, 16);
     if (c->c && (!(d->c = EVP_CIPHER_CTX_new()) || !EVP_CIPHER_CTX_copy(d->c, c->c))) { delete d; return nullptr; }
@@ -418,7 +419,8 @@ NTSTATUS_ auth_crypt(cng_key *k, bool enc, const BYTE *in, ULONG cbin, auth_info
          * took over the first one's state */
         if (auth_chain *old = chain_find(k, mac_id(ai))) chain_drop(k, old);   /* the buffer starts a new message */
         if (k->chains.size() >= MAX_CHAINS) chain_drop(k, k->chains.front());
-        ch = new auth_chain();
+        ch = new (std::nothrow) auth_chain();
+        if (!ch) return ST_NO_MEMORY;
         do ch->id = new_chain_id(); while (chain_find(k, ch->id));
         ch->enc = enc;
         k->chains.push_back(ch);
@@ -687,7 +689,8 @@ NTSTATUS_ check_secret(const alg_desc *d, ULONG *cb)
 }
 cng_key *sym_key_new(cng_alg *a, const BYTE *secret, ULONG cb)
 {
-    cng_key *k = new cng_key();
+    cng_key *k = new (std::nothrow) cng_key();
+    if (!k) return nullptr;
     obj_ref(a);
     k->alg = a; k->d = a->d; k->mode = a->mode.load(); k->msg_block = a->msg_block.load(); k->eff_bits = a->eff_bits.load();
     k->key.assign(secret, secret + cb);
@@ -706,6 +709,7 @@ static NTSTATUS_ generate_sym(cng_alg *a, void **out, BYTE *obj, ULONG cbobj, BY
     if (obj && cbobj < a->d->object_len) return ST_BUFFER_TOO_SMALL;
     if (NTSTATUS_ st = check_secret(a->d, &cbsecret)) return st;
     cng_key *k = sym_key_new(a, secret, cbsecret);
+    if (!k) return ST_NO_MEMORY;
     if (mode >= 0) k->mode = mode;
     publish(k, MAGIC_KEY);
     *out = k;

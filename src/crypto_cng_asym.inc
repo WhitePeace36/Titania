@@ -88,7 +88,7 @@ struct cng_akey : cng_obj, pooled<cng_akey> {
 };
 struct cng_secret : cng_obj, pooled<cng_secret> { std::vector<unsigned char> z; ~cng_secret() { OPENSSL_cleanse(z.data(), z.size()); } };
 cng_akey *akey_get(void *h) { return obj_get<cng_akey>(h, MAGIC_AKEY); }
-cng_akey *akey_new() { return new cng_akey(); }   /* NCrypt: published by akey_publish */
+cng_akey *akey_new() { return new (std::nothrow) cng_akey(); }   /* NCrypt: published by akey_publish */
 void akey_publish(cng_akey *k) { publish(k, MAGIC_AKEY); }
 void akey_put(cng_akey *k) { if (k && k->magic.load() == MAGIC_AKEY) obj_destroy<cng_akey>(k, MAGIC_AKEY); else if (k) obj_put(k); }
 /* the key strength Windows reports: the size, except curve25519 (253) */
@@ -492,12 +492,15 @@ static WINAPI NTSTATUS_ tt_BCryptGenerateKeyPair(void *alg, void **out, ULONG bi
         if (curve < 0 && bits) curve = curve_of_bits((int)bits);
     }
     if (!st) {
-        cng_akey *k = new cng_akey();
-        obj_ref(a);
-        k->prov = a; k->alg = a->d->name; k->kind = kind; k->generic = (kind == AK_ECDH || kind == AK_ECDSA) && !a->d->curve;
-        k->curve = curve; k->bits = curve >= 0 ? curve_bits(curve) : (int)bits;
-        publish(k, MAGIC_AKEY);
-        *out = k;
+        cng_akey *k = new (std::nothrow) cng_akey();
+        if (!k) { st = ST_NO_MEMORY; }
+        else {
+            obj_ref(a);
+            k->prov = a; k->alg = a->d->name; k->kind = kind; k->generic = (kind == AK_ECDH || kind == AK_ECDSA) && !a->d->curve;
+            k->curve = curve; k->bits = curve >= 0 ? curve_bits(curve) : (int)bits;
+            publish(k, MAGIC_AKEY);
+            *out = k;
+        }
     }
     if (tt_debug) {
         extern bool tt_trace_budget(unsigned *n, const char *what);
@@ -810,7 +813,8 @@ static NTSTATUS_ import_pair(cng_alg *a, const WCHAR *type, cng_akey **out, cons
 {
     bool validate = !(flags & 8);   /* BCRYPT_NO_KEY_VALIDATION */
     struct put_unpublished { void operator()(cng_akey *k) const { obj_put(k); } };   /* never delete: a stale handle may hold a reference */
-    std::unique_ptr<cng_akey, put_unpublished> k(new cng_akey());
+    std::unique_ptr<cng_akey, put_unpublished> k(new (std::nothrow) cng_akey());
+    if (!k) return ST_NO_MEMORY;
     k->alg = a->d->name; k->kind = a->d->asym; k->generic = (k->kind == AK_ECDH || k->kind == AK_ECDSA) && !a->d->curve; k->finalized = true;
     NTSTATUS_ st;
     switch (k->kind) {
@@ -1116,6 +1120,7 @@ static WINAPI NTSTATUS_ tt_BCryptDuplicateKey(void *key, void **out, BYTE *obj, 
         if (obj && cbobj < k->d->object_len) return ST_BUFFER_TOO_SMALL;
         obj_lock l(k.get());
         cng_key *n = sym_key_new(k->alg, k->key.data(), (ULONG)k->key.size());
+        if (!n) return ST_NO_MEMORY;
         n->mode = k->mode; n->msg_block = k->msg_block; n->eff_bits = k->eff_bits; memcpy(n->vec, k->vec, sizeof n->vec);
         n->hkdf_hash = k->hkdf_hash; n->hkdf_final = k->hkdf_final; n->prk = k->prk;
         memcpy(n->S, k->S, sizeof n->S); n->si = k->si; n->sj = k->sj; n->rc4_ready = k->rc4_ready;
@@ -1153,25 +1158,30 @@ static WINAPI NTSTATUS_ tt_BCryptSecretAgreement(void *priv, void *pub, void **o
     else {
         EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_pkey(NULL, a->pk, NULL);
         size_t n = 0;
-        cng_secret *s = new cng_secret();
-        bool ok = c && EVP_PKEY_derive_init(c) > 0;
-        if (ok && a->kind == AK_DH) {   /* the same group: p and g (a named group's q is not in Windows' blobs) */
-            BIGNUM *p1 = NULL, *p2 = NULL, *g1 = NULL, *g2 = NULL;
-            ok = EVP_PKEY_get_bn_param(a->pk, OSSL_PKEY_PARAM_FFC_P, &p1) && EVP_PKEY_get_bn_param(b->pk, OSSL_PKEY_PARAM_FFC_P, &p2) &&
-                 EVP_PKEY_get_bn_param(a->pk, OSSL_PKEY_PARAM_FFC_G, &g1) && EVP_PKEY_get_bn_param(b->pk, OSSL_PKEY_PARAM_FFC_G, &g2) &&
-                 !BN_cmp(p1, p2) && !BN_cmp(g1, g2);
-            BN_free(p1); BN_free(p2); BN_free(g1); BN_free(g2);
-            ok = ok && EVP_PKEY_derive_set_peer_ex(c, b->pk, 0) > 0;
-        } else ok = ok && EVP_PKEY_derive_set_peer(c, b->pk) > 0;
-        if (ok && a->kind == AK_DH) EVP_PKEY_CTX_set_dh_pad(c, 1);   /* Z keeps the length of p */
-        ok = ok && EVP_PKEY_derive(c, NULL, &n) > 0;
-        if (ok) { s->z.resize(n); ok = EVP_PKEY_derive(c, s->z.data(), &n) > 0; s->z.resize(n); }
-        EVP_PKEY_CTX_free(c);
-        ERR_clear_error();
-        /* curve25519's shared secret is little-endian; the KDFs take Z big-endian as for the other curves */
-        if (ok && a->curve == CURVE_25519) std::reverse(s->z.begin(), s->z.end());
-        if (!ok) { obj_put(s); st = ST_INVALID_PARAMETER; }
-        else { publish(s, MAGIC_SECRET); *out = s; }
+        cng_secret *s = new (std::nothrow) cng_secret();
+        if (!s) {
+            EVP_PKEY_CTX_free(c);
+            st = ST_NO_MEMORY;
+        } else {
+            bool ok = c && EVP_PKEY_derive_init(c) > 0;
+            if (ok && a->kind == AK_DH) {   /* the same group: p and g (a named group's q is not in Windows' blobs) */
+                BIGNUM *p1 = NULL, *p2 = NULL, *g1 = NULL, *g2 = NULL;
+                ok = EVP_PKEY_get_bn_param(a->pk, OSSL_PKEY_PARAM_FFC_P, &p1) && EVP_PKEY_get_bn_param(b->pk, OSSL_PKEY_PARAM_FFC_P, &p2) &&
+                     EVP_PKEY_get_bn_param(a->pk, OSSL_PKEY_PARAM_FFC_G, &g1) && EVP_PKEY_get_bn_param(b->pk, OSSL_PKEY_PARAM_FFC_G, &g2) &&
+                     !BN_cmp(p1, p2) && !BN_cmp(g1, g2);
+                BN_free(p1); BN_free(p2); BN_free(g1); BN_free(g2);
+                ok = ok && EVP_PKEY_derive_set_peer_ex(c, b->pk, 0) > 0;
+            } else ok = ok && EVP_PKEY_derive_set_peer(c, b->pk) > 0;
+            if (ok && a->kind == AK_DH) EVP_PKEY_CTX_set_dh_pad(c, 1);   /* Z keeps the length of p */
+            ok = ok && EVP_PKEY_derive(c, NULL, &n) > 0;
+            if (ok) { s->z.resize(n); ok = EVP_PKEY_derive(c, s->z.data(), &n) > 0; s->z.resize(n); }
+            EVP_PKEY_CTX_free(c);
+            ERR_clear_error();
+            /* curve25519's shared secret is little-endian; the KDFs take Z big-endian as for the other curves */
+            if (ok && a->curve == CURVE_25519) std::reverse(s->z.begin(), s->z.end());
+            if (!ok) { obj_put(s); st = ST_INVALID_PARAMETER; }
+            else { publish(s, MAGIC_SECRET); *out = s; }
+        }
     }
     if (tt_debug) {
         extern bool tt_trace_budget(unsigned *n, const char *what);

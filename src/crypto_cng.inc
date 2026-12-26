@@ -36,23 +36,30 @@ struct cng_tail { void *next; cng_list *home; };   /* behind the object: the mag
 template <class T> struct pooled {
     static inline cng_list lists[16];
     static cng_tail *tail(void *p, size_t n) { return (cng_tail *)((char *)p + n); }
-    static void *operator new(size_t n)
+    static void *operator new(size_t n, const std::nothrow_t &) noexcept
     {
         cng_list &l = lists[(unsigned)sched_getcpu() % 16];
         {
             tt::ScopedLock lk(l.lock);
             if (void *p = l.head) { l.head = tail(p, n)->next; return p; }
         }
-        void *p = ::operator new(n + sizeof(cng_tail));
+        void *p = ::operator new(n + sizeof(cng_tail), std::nothrow);
+        if (!p) return nullptr;
         tail(p, n)->home = &l;
         return p;
     }
-    static void operator delete(void *p, size_t n)
+    static void *operator new(size_t n) = delete;
+    static void operator delete(void *p, size_t n) noexcept
     {
+        if (!p) return;
         cng_tail *t = tail(p, n);
         tt::ScopedLock lk(t->home->lock);
         t->next = t->home->head;
         t->home->head = p;
+    }
+    static void operator delete(void *p, const std::nothrow_t &) noexcept
+    {
+        if (p) operator delete(p, sizeof(T));
     }
 };
 /* handles below 64 KiB are never objects: the pseudo-handles (BCRYPT_*_ALG_HANDLE, small values
@@ -73,7 +80,8 @@ void publish(cng_obj *o, DWORD magic)
 {
     CngShard &sh = cng_shard(o);
     CryptoWrLock l(sh.lock);
-    if (!sh.set) sh.set = new std::unordered_set<void *>();
+    if (!sh.set) sh.set = new (std::nothrow) std::unordered_set<void *>();
+    if (!sh.set) return;
     o->magic.store(magic, std::memory_order_release);
     sh.set->insert(o);
 }
@@ -259,7 +267,8 @@ struct cng_alg : cng_obj, pooled<cng_alg> {
 };
 cng_alg *alg_new(const alg_desc *d, ULONG flags)
 {
-    cng_alg *a = new cng_alg();
+    cng_alg *a = new (std::nothrow) cng_alg();
+    if (!a) return nullptr;
     a->d = d; a->hmac = flags & 0x8; a->reusable = flags & 0x20;
     a->mode.store(d->def_mode);
     a->curve.store(0);
@@ -298,6 +307,7 @@ void pseudo_init()
         const alg_desc *d = alg_find(pseudo_defs[i].name);
         if (!d) continue;
         cng_alg *a = alg_new(d, pseudo_defs[i].hmac ? 0x8 : 0);
+        if (!a) continue;
         a->immortal = true;
         if (pseudo_defs[i].mode) a->mode.store(pseudo_defs[i].mode);
         publish(a, MAGIC_ALG);
@@ -548,6 +558,7 @@ static NTSTATUS_ open_alg(void **out, const WCHAR *id, const WCHAR *impl, ULONG 
     if ((flags & 0x20) && d->cls != CLS_HASH) return ST_INVALID_PARAMETER;  /* Win11 26100: BCRYPT_HASH_REUSABLE_FLAG on a non-hash (AES, RNG) */
     if ((flags & 0x8) && (d->hash == H_AES_CMAC || d->hash == H_AES_GMAC)) return ST_NOT_SUPPORTED;
     cng_alg *a = alg_new(d, flags);
+    if (!a) return ST_NO_MEMORY;
     publish(a, MAGIC_ALG);
     memcpy(out, &a, sizeof a);
     return ST_OK;
@@ -601,7 +612,8 @@ static NTSTATUS_ create_hash(cng_alg *a, void **out, ULONG cbobj, BYTE *obj, BYT
     bool mac = a->d->hash == H_AES_CMAC || a->d->hash == H_AES_GMAC;
     if (mac && cbsecret != 16 && cbsecret != 24 && cbsecret != 32) return ST_INVALID_PARAMETER;
     if (secret && !a->hmac && !mac) return ST_INVALID_PARAMETER;   /* a key for a plain hash (Windows 11; as BCryptHash) */
-    cng_hash *h = new cng_hash();
+    cng_hash *h = new (std::nothrow) cng_hash();
+    if (!h) return ST_NO_MEMORY;
     h->d = a->d; h->hmac = a->hmac; h->reusable = (flags & 0x20) || a->reusable;
     bool ok = true;
     if (h->hmac) ok = hmac_prepare(a->d->hash, secret, cbsecret, h->k0);
@@ -671,7 +683,8 @@ static WINAPI NTSTATUS_ tt_BCryptDuplicateHash(void *h, void **out, BYTE *obj, U
     if (obj && cbobj < x->d->object_len) return ST_BUFFER_TOO_SMALL;
     obj_lock l(x.get());
     if (x->spent) return ST_INVALID_HANDLE;
-    cng_hash *n = new cng_hash();
+    cng_hash *n = new (std::nothrow) cng_hash();
+    if (!n) return ST_NO_MEMORY;
     n->d = x->d; n->hmac = x->hmac; n->reusable = x->reusable; n->done = x->done; n->k0 = x->k0;
     memcpy(n->iv, x->iv, sizeof n->iv); n->ivlen = x->ivlen; n->mac_started = x->mac_started;
     bool ok = n->dg.copy_from(x->dg);

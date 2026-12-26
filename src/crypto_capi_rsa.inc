@@ -119,7 +119,8 @@ EVP_PKEY *from_private_blob(const BYTE *d, size_t n, DWORD *err)
 }
 capi_key *rsa_key(EVP_PKEY *pk, DWORD algid, DWORD flags, capi_prov *p)
 {
-    capi_key *k = new capi_key();
+    capi_key *k = new (std::nothrow) capi_key();
+    if (!k) return nullptr;
     if (pk) EVP_PKEY_up_ref(pk);
     k->pk = pk; k->algid = algid; k->flags = flags; k->prov_id = p ? p->id : 0;
     k->is_dss = p && p->is_dss;
@@ -512,7 +513,7 @@ bool pkey_store_file(const std::string &path, EVP_PKEY *k, DWORD flags)
 }
 EVP_PKEY *pkey_load_file(const std::string &path, DWORD *flags)
 {
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_regular_ro(path.c_str());
     if (fd < 0) return nullptr;
     std::vector<BYTE> f; BYTE buf[4096]; ssize_t r = 0;
     while ((r = tt_read_some_fd(fd, buf, sizeof buf)) > 0) f.insert(f.end(), buf, buf + r);
@@ -619,7 +620,8 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
     if ((flags & CRYPT_VERIFYCONTEXT_) == CRYPT_VERIFYCONTEXT_) {   /* the common case: no container, no file system */
         if (flags & CRYPT_DELETEKEYSET_) return fail(NTE_BAD_FLAGS);
         if (cont && !cont->empty()) return fail(NTE_BAD_FLAGS);
-        capi_prov *p = new capi_prov();
+        capi_prov *p = new (std::nothrow) capi_prov();
+        if (!p) return fail(ERROR_NOT_ENOUGH_MEMORY);
         p->base = name == "Microsoft Base Cryptographic Provider v1.0";
         p->enhanced = name == "Microsoft Enhanced Cryptographic Provider v1.0";
         p->is_dss = (type == 3 || type == 13 || type == 18);
@@ -643,7 +645,8 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
         } else {
             if (dir_exists(dir)) return fail(NTE_EXISTS__);
             std::string base = cr::key_dir("capi", machine), leaf = container_dir_leaf(container);
-            int bfd = open(base.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            int bfd;
+            do { bfd = open(base.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (bfd < 0 && errno == EINTR);
             if (bfd < 0) return fail(NTE_PERM__);
             static uint64_t tmp_seq = 0;
             std::string tleaf;
@@ -658,9 +661,11 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
                 if (merr != EEXIST) break;
             }
             if (merr) { close(bfd); return fail(NTE_PERM__); }
-            int tfd = openat(bfd, tleaf.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            int tfd;
+            do { tfd = openat(bfd, tleaf.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (tfd < 0 && errno == EINTR);
             if (tfd < 0) { (void)unlinkat(bfd, tleaf.c_str(), AT_REMOVEDIR); close(bfd); return fail(NTE_PERM__); }
-            int nfd = openat(tfd, "name", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            int nfd;
+            do { nfd = openat(tfd, "name", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600); } while (nfd < 0 && errno == EINTR);
             bool ok = nfd >= 0;
             if (ok) {
                 bool wok = tt_write_all_fd(nfd, container.data(), container.size());
@@ -677,7 +682,8 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
             close(tfd);
             if (tt_move_noreplace(bfd, tleaf.c_str(), bfd, leaf.c_str()) != 0) {
                 int e = errno;
-                int cfd = openat(bfd, tleaf.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                int cfd;
+                do { cfd = openat(bfd, tleaf.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (cfd < 0 && errno == EINTR);
                 if (cfd >= 0) { (void)unlinkat(cfd, "name", 0); close(cfd); }
                 (void)unlinkat(bfd, tleaf.c_str(), AT_REMOVEDIR);
                 close(bfd);
@@ -686,7 +692,8 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
             close(bfd);
         }
     } else if (!dir_exists(dir)) return fail(NTE_BAD_KEYSET__);
-    capi_prov *p = new capi_prov();
+    capi_prov *p = new (std::nothrow) capi_prov();
+    if (!p) return fail(ERROR_NOT_ENOUGH_MEMORY);
     p->verify = false; p->machine = machine; p->container = container; p->name = name; p->type = type;
     p->base = name == "Microsoft Base Cryptographic Provider v1.0";
     p->enhanced = name == "Microsoft Enhanced Cryptographic Provider v1.0";
@@ -831,7 +838,7 @@ static WINAPI BOOL tt_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DWO
             while (dirent *e = readdir(d)) {
                 if (e->d_name[0] == '.') continue;
                 if (!strncmp(e->d_name, "h_", 2)) {
-                    int nfd = open((base + "/" + e->d_name + "/name").c_str(), O_RDONLY | O_CLOEXEC);
+                    int nfd = tt_open_regular_ro((base + "/" + e->d_name + "/name").c_str());
                     if (nfd >= 0) {
                         std::string nm; char buf[512];
                         for (;;) {
@@ -921,6 +928,7 @@ static WINAPI BOOL tt_CryptGenKey(ULONG_PTR h, DWORD a, DWORD f, ULONG_PTR *out)
             if (bits & 63u) return fail(0xC000000Du /* STATUS_INVALID_PARAMETER */);
             if (f & CRYPT_PREGEN_) {
                 capi_key *ck = rsa_key(nullptr, CALG_DSS_SIGN_, f & 0xFFFF, p.get());
+                if (!ck) return fail(ERROR_NOT_ENOUGH_MEMORY);
                 ck->dss_bits = bits;
                 ULONG_PTR kh = (ULONG_PTR)ck; memcpy(out, &kh, sizeof kh);
                 return TRUE;
@@ -930,9 +938,10 @@ static WINAPI BOOL tt_CryptGenKey(ULONG_PTR h, DWORD a, DWORD f, ULONG_PTR *out)
             DWORD err = 0;
             if (!store_pair(p.get(), AT_SIGNATURE_, k, f & CRYPT_EXPORTABLE_, &err)) { EVP_PKEY_free(k); return fail(err); }
             capi_key *ck = rsa_key(k, CALG_DSS_SIGN_, f & 0xFFFF, p.get());
+            EVP_PKEY_free(k);
+            if (!ck) return fail(ERROR_NOT_ENOUGH_MEMORY);
             ck->dss_bits = bits;
             ULONG_PTR kh = (ULONG_PTR)ck; memcpy(out, &kh, sizeof kh);
-            EVP_PKEY_free(k);
             return TRUE;
         }
         if (a == AT_KEYEXCHANGE_ || a == CALG_DH_SF_ || a == CALG_DH_EPHEM_) {
@@ -946,6 +955,7 @@ static WINAPI BOOL tt_CryptGenKey(ULONG_PTR h, DWORD a, DWORD f, ULONG_PTR *out)
             DWORD alg = (a == AT_KEYEXCHANGE_) ? CALG_DH_SF_ : a;
             if (f & CRYPT_PREGEN_) {
                 capi_key *ck = rsa_key(nullptr, alg, f & 0xFFFF, p.get());
+                if (!ck) return fail(ERROR_NOT_ENOUGH_MEMORY);
                 ck->dss_bits = bits;
                 ULONG_PTR kh = (ULONG_PTR)ck; memcpy(out, &kh, sizeof kh);
                 return TRUE;
@@ -957,9 +967,10 @@ static WINAPI BOOL tt_CryptGenKey(ULONG_PTR h, DWORD a, DWORD f, ULONG_PTR *out)
                 if (!store_pair(p.get(), AT_KEYEXCHANGE_, k, f & CRYPT_EXPORTABLE_, &err)) { EVP_PKEY_free(k); return fail(err); }
             }
             capi_key *ck = rsa_key(k, alg, f & 0xFFFF, p.get());
+            EVP_PKEY_free(k);
+            if (!ck) return fail(ERROR_NOT_ENOUGH_MEMORY);
             ck->dss_bits = bits;
             ULONG_PTR kh = (ULONG_PTR)ck; memcpy(out, &kh, sizeof kh);
-            EVP_PKEY_free(k);
             return TRUE;
         }
         return sym_CryptGenKey(h, a, f, out);
@@ -974,9 +985,11 @@ static WINAPI BOOL tt_CryptGenKey(ULONG_PTR h, DWORD a, DWORD f, ULONG_PTR *out)
     if (!k) return fail(NTE_FAIL_);
     DWORD spec = spec_of_alg(a), err = 0;
     if (!store_pair(p.get(), spec, k, f & CRYPT_EXPORTABLE_, &err)) { EVP_PKEY_free(k); return fail(err); }
-    ULONG_PTR kh = (ULONG_PTR)rsa_key(k, spec == AT_SIGNATURE_ ? CALG_RSA_SIGN_ : CALG_RSA_KEYX_, f & 0xFFFF, p.get());
-    memcpy(out, &kh, sizeof kh);
+    capi_key *ck = rsa_key(k, spec == AT_SIGNATURE_ ? CALG_RSA_SIGN_ : CALG_RSA_KEYX_, f & 0xFFFF, p.get());
     EVP_PKEY_free(k);
+    if (!ck) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    ULONG_PTR kh = (ULONG_PTR)ck;
+    memcpy(out, &kh, sizeof kh);
     return TRUE;
 }
 static WINAPI BOOL tt_CryptGetUserKey(ULONG_PTR h, DWORD spec, ULONG_PTR *out)
@@ -999,6 +1012,7 @@ static WINAPI BOOL tt_CryptGetUserKey(ULONG_PTR h, DWORD spec, ULONG_PTR *out)
     DWORD alg = p->is_dss ? (spec == AT_SIGNATURE_ ? CALG_DSS_SIGN_ : CALG_DH_SF_)
                           : (spec == AT_SIGNATURE_ ? CALG_RSA_SIGN_ : CALG_RSA_KEYX_);
     capi_key *ck = rsa_key(pk, alg, exp ? CRYPT_EXPORTABLE_ : 0, p.get());
+    if (!ck) { EVP_PKEY_free(pk); return fail(ERROR_NOT_ENOUGH_MEMORY); }
     if (p->is_dss) ck->dss_bits = (((DWORD)EVP_PKEY_get_bits(pk) + 63u) & ~63u);
     *out = (ULONG_PTR)ck;
     EVP_PKEY_free(pk);
@@ -1011,8 +1025,9 @@ static WINAPI BOOL tt_CryptDuplicateKey(ULONG_PTR kk, DWORD *res, DWORD flags, U
     if (!k) return fail(ERROR_INVALID_PARAMETER);
     if (res || flags) return fail(ERROR_INVALID_PARAMETER);
     if (!out || !tt_mem_writable(out, sizeof *out)) return fail(ERROR_INVALID_PARAMETER);
-    capi_key *n = capi_reg(k->clone());
-    *out = (ULONG_PTR)n;
+    capi_key *n = k->clone();
+    if (!n) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    *out = (ULONG_PTR)capi_reg(n);
     return TRUE;
 }
 static WINAPI BOOL tt_CryptDestroyKey(ULONG_PTR k) { return sym_CryptDestroyKey(k); }
@@ -1033,9 +1048,10 @@ static WINAPI BOOL tt_CryptImportKey(ULONG_PTR h, const BYTE *data, DWORD len, U
             EVP_PKEY *k = dss_from_blob(data, len, false, &bits, seed);
             if (!k) return fail(NTE_BAD_DATA_);
             capi_key *ck = rsa_key(k, algid, flags, p.get());
+            EVP_PKEY_free(k);
+            if (!ck) return fail(ERROR_NOT_ENOUGH_MEMORY);
             ck->dss_bits = bits; memcpy(ck->dss_seed, seed, 24); ck->has_dss_seed = true;
             *out = (ULONG_PTR)ck;
-            EVP_PKEY_free(k);
             return TRUE;
         }
         if ((algid == CALG_DH_SF_ || algid == CALG_DH_EPHEM_) && pub) {
@@ -1073,8 +1089,10 @@ static WINAPI BOOL tt_CryptImportKey(ULONG_PTR h, const BYTE *data, DWORD len, U
         if (algid != CALG_RSA_KEYX_ && algid != CALG_RSA_SIGN_) return fail(NTE_BAD_ALGID);
         EVP_PKEY *k = cr::rsa_from_pubkeyblob(data, len);
         if (!k) return fail(NTE_BAD_DATA_);
-        *out = (ULONG_PTR)rsa_key(k, algid, flags, p.get());
+        capi_key *ck = rsa_key(k, algid, flags, p.get());
         EVP_PKEY_free(k);
+        if (!ck) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        *out = (ULONG_PTR)ck;
         return TRUE;
     }
     case 7: {   /* PRIVATEKEYBLOB: into the container */
@@ -1085,9 +1103,10 @@ static WINAPI BOOL tt_CryptImportKey(ULONG_PTR h, const BYTE *data, DWORD len, U
             if (!k) return fail(NTE_BAD_DATA_);
             if (!store_pair(p.get(), AT_SIGNATURE_, k, flags & CRYPT_EXPORTABLE_, &err)) { EVP_PKEY_free(k); return fail(err); }
             capi_key *ck = rsa_key(k, algid, flags, p.get());
+            EVP_PKEY_free(k);
+            if (!ck) return fail(ERROR_NOT_ENOUGH_MEMORY);
             ck->dss_bits = bits; memcpy(ck->dss_seed, seed, 24); ck->has_dss_seed = true;
             *out = (ULONG_PTR)ck;
-            EVP_PKEY_free(k);
             return TRUE;
         }
         if (algid != CALG_RSA_KEYX_ && algid != CALG_RSA_SIGN_) return fail(NTE_BAD_ALGID);
@@ -1114,8 +1133,10 @@ static WINAPI BOOL tt_CryptImportKey(ULONG_PTR h, const BYTE *data, DWORD len, U
         }
         DWORD spec = spec_of_alg(algid);
         if (!store_pair(p.get(), spec, k, flags & CRYPT_EXPORTABLE_, &err)) { EVP_PKEY_free(k); return fail(err); }
-        *out = (ULONG_PTR)rsa_key(k, algid, flags, p.get());
+        capi_key *ck = rsa_key(k, algid, flags, p.get());
         EVP_PKEY_free(k);
+        if (!ck) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        *out = (ULONG_PTR)ck;
         return TRUE;
     }
     case 1: {   /* SIMPLEBLOB: a session key encrypted with an exchange key */
@@ -1150,8 +1171,10 @@ static WINAPI BOOL tt_CryptImportKey(ULONG_PTR h, const BYTE *data, DWORD len, U
         }
         if (algid == CALG_AES_) algid = key.size() == 16 ? CALG_AES_128_ : key.size() == 24 ? CALG_AES_192_ : CALG_AES_256_;
         if (!sym_alg(algid)) { OPENSSL_cleanse(key.data(), key.size()); return fail(NTE_BAD_ALGID); }
-        *out = (ULONG_PTR)sym_new(algid, key.data(), (unsigned)key.size(), flags, nullptr, p.get());
+        capi_key *sk = sym_new(algid, key.data(), (unsigned)key.size(), flags, nullptr, p.get());
         OPENSSL_cleanse(key.data(), key.size());
+        if (!sk) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        *out = (ULONG_PTR)sk;
         return TRUE;
     }
     default: return sym_CryptImportKey(h, data, len, pub, flags, out);

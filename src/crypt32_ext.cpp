@@ -3,6 +3,7 @@
  * key-prov discovery, key identifier properties, I_CertUpdateStore, and I_Crypt* internal helpers.
  */
 #include "crypt_int.h"
+#include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
@@ -221,7 +222,7 @@ static void lru_destroy_entry(lru_entry *e)
     void *ctx = e->removal_ctx;
     e->magic = 0;
     delete e;
-    if (cb && tt_mem_readable((const void *)cb, 1)) {
+    if (cb && tt_code_callable((const void *)cb)) {
         tt::AppCall app;
         cb(data, ctx);
     }
@@ -463,7 +464,7 @@ typedef BOOL (WINAPI *enum_phys_cb)(const void *pvSys, DWORD dwFlags, const WCHA
 static WINAPI BOOL tt_CertEnumPhysicalStore(const void *sys_store, DWORD flags, void *arg, enum_phys_cb cb)
 {
     if (!cb) return fail(ERROR_FILE_NOT_FOUND);
-    if (!tt_mem_readable((const void *)cb, 1)) return fail(ERROR_INVALID_PARAMETER);
+    if (!tt_code_callable((const void *)cb)) return fail(ERROR_INVALID_PARAMETER);
     HANDLE root = nullptr;
     std::string sub;
     if (!extract_sys_store(sys_store, flags, root, sub)) return fail(ERROR_FILE_NOT_FOUND);
@@ -1046,7 +1047,7 @@ static WINAPI BOOL tt_I_CryptCreateLruCache(void *config, void **out)
     if (!config || !tt_mem_readable(config, sizeof(LRU_CONFIG_))) return fail(E_INVALIDARG_);
     LRU_CONFIG_ cfg{};
     memcpy(&cfg, config, sizeof cfg);
-    if (cfg.pfnOnRemoval && !tt_mem_readable((const void *)cfg.pfnOnRemoval, 1))
+    if (cfg.pfnOnRemoval && !tt_code_callable((const void *)cfg.pfnOnRemoval))
         return fail(ERROR_INVALID_PARAMETER);
     auto *c = new (std::nothrow) lru_cache();
     if (!c) return fail(ERROR_NOT_ENOUGH_MEMORY);
@@ -1656,7 +1657,7 @@ static WINAPI BOOL tt_CryptCloseAsyncHandle(void *hAsync)
     /* h is now unreachable from g_async_handles; keep it alive until callbacks finish and delete on SEH unwind too */
     tt::UnwindUndo h_undo(h, [](void *p) { delete (crypt_async_handle *)p; }, true);
     for (auto &it : h->params) {
-        if (it.pfn_free && tt_mem_readable((const void *)it.pfn_free, 1)) {
+        if (it.pfn_free && tt_code_callable((const void *)it.pfn_free)) {
             const char *oid_ptr = it.is_int_oid ? (const char *)it.int_oid : it.str_oid.c_str();
             tt::AppCall app;
             it.pfn_free(oid_ptr, it.pv);
@@ -1671,7 +1672,7 @@ static WINAPI BOOL tt_CryptSetAsyncParam(void *hAsync, const char *pszParamOid, 
 {
     bool is_int = false; ULONG_PTR iv = 0; std::string sv;
     if (!hAsync || !async_oid_parse(pszParamOid, is_int, iv, sv)) return fail(E_INVALIDARG_);
-    if (pfnFree && !tt_mem_readable(pfnFree, 1)) return fail(ERROR_INVALID_PARAMETER);
+    if (pfnFree && !tt_code_callable(pfnFree)) return fail(ERROR_INVALID_PARAMETER);
     async_param_item old_item{};
     bool had_old = false;
     {
@@ -1699,7 +1700,7 @@ static WINAPI BOOL tt_CryptSetAsyncParam(void *hAsync, const char *pszParamOid, 
         }
     }
     if (had_old && old_item.pfn_free && old_item.pv != pvParam &&
-        tt_mem_readable((const void *)old_item.pfn_free, 1)) {
+        tt_code_callable((const void *)old_item.pfn_free)) {
         const char *oid_ptr = old_item.is_int_oid ? (const char *)old_item.int_oid : old_item.str_oid.c_str();
         tt::AppCall app;
         old_item.pfn_free(oid_ptr, old_item.pv);
@@ -1812,7 +1813,7 @@ static WINAPI BOOL tt_CryptEnumOIDFunction(DWORD dwEncodingType, const char *psz
                                            const char *pszOID, DWORD dwFlags, void *pvArg, void *pfnEnumOIDFunc)
 {
     (void)dwEncodingType; (void)pszFuncName; (void)pszOID; (void)dwFlags; (void)pvArg;
-    if (!pfnEnumOIDFunc || !tt_mem_readable(pfnEnumOIDFunc, 1)) return fail(E_INVALIDARG_);
+    if (!pfnEnumOIDFunc || !tt_code_callable(pfnEnumOIDFunc)) return fail(E_INVALIDARG_);
     return TRUE;
 }
 
@@ -2311,7 +2312,7 @@ static WINAPI BOOL tt_CryptEnumKeyIdentifierProperties(const BLOB *key_id, DWORD
                                                        BOOL (WINAPI *cb)(const BLOB *, DWORD, void *, void *, DWORD, DWORD *, void **, DWORD *))
 {
     (void)reserved; (void)computer;
-    if (!cb || !tt_mem_readable((const void *)cb, 1)) return fail(ERROR_INVALID_PARAMETER);
+    if (!cb || !tt_code_callable((const void *)cb)) return fail(ERROR_INVALID_PARAMETER);
     keyid_name one{ flags & 0x00FF0000u, std::string() };
     if (key_id) {
         if (!tt_mem_readable(key_id, sizeof *key_id)) return fail(ERROR_INVALID_PARAMETER);
@@ -2397,7 +2398,7 @@ static WINAPI BOOL tt_CryptCreateKeyIdentifierFromCSP(DWORD enc, const char *typ
 static WINAPI BOOL tt_CertEnumSystemStoreLocation(DWORD flags, void *arg,
                                                    BOOL (WINAPI *cb)(const WCHAR *, DWORD, void *, void *))
 {
-    if (!cb || !tt_mem_readable((const void *)cb, 1)) return fail(ERROR_INVALID_PARAMETER);
+    if (!cb || !tt_code_callable((const void *)cb)) return fail(ERROR_INVALID_PARAMETER);
     static const struct { const char16_t *name; DWORD loc; } locs[] = {
         { u"CurrentUser", CERT_SYS_STORE_CURRENT_USER_ },
         { u"LocalMachine", CERT_SYS_STORE_LOCAL_MACHINE_ },
@@ -2417,12 +2418,15 @@ static WINAPI BOOL tt_CertEnumSystemStoreLocation(DWORD flags, void *arg,
 }
 static WINAPI BOOL tt_CertEnumSubjectInSortedCTL(const CTL_CONTEXT *ctl, void **state, BLOB *enc_id, BLOB *enc_attr)
 {
-    if (!ctl || !tt_mem_readable(ctl, sizeof *ctl) || !ctl->pCtlInfo || !tt_mem_readable(ctl->pCtlInfo, sizeof(CTL_INFO)) ||
+    CTL_CONTEXT cs{};
+    CTL_INFO ci{};
+    if (!ctl || !tt_peek_copy(&cs, ctl, sizeof cs) || !cs.pCtlInfo || !tt_peek_copy(&ci, cs.pCtlInfo, sizeof ci) ||
         !state || !tt_mem_writable(state, sizeof *state))
         return fail(ERROR_INVALID_PARAMETER);
     uintptr_t idx = (uintptr_t)*state;
-    if (idx >= ctl->pCtlInfo->cCTLEntry || !ctl->pCtlInfo->rgCTLEntry) return fail(E_NOT_FOUND);
-    const CTL_ENTRY &e = ctl->pCtlInfo->rgCTLEntry[idx];
+    if (idx >= ci.cCTLEntry || !ci.rgCTLEntry) return fail(E_NOT_FOUND);
+    CTL_ENTRY e{};
+    if (!tt_peek_copy(&e, ci.rgCTLEntry + idx, sizeof e)) return fail(ERROR_INVALID_PARAMETER);
     if (enc_id && tt_mem_writable(enc_id, sizeof *enc_id)) *enc_id = e.SubjectIdentifier;
     if (enc_attr && tt_mem_writable(enc_attr, sizeof *enc_attr)) { enc_attr->cbData = 0; enc_attr->pbData = nullptr; }
     *state = (void *)(idx + 1);
@@ -2665,7 +2669,7 @@ static WINAPI void tt_I_CryptEnableLruOfEntries(void *cache, void *unused)
 }
 static WINAPI void tt_I_CryptWalkAllLruCacheEntries(void *cache, BOOL (WINAPI *cb)(void *, void *), void *arg)
 {
-    if (!cb || !tt_mem_readable((const void *)cb, 1)) return;
+    if (!cb || !tt_code_callable((const void *)cb)) return;
     std::vector<lru_entry *> snap;
     pthread_mutex_lock(&lru_table_lock);
     auto *c = (lru_cache *)cache;

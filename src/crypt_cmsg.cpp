@@ -19,6 +19,7 @@
  * encryption RC2, RC4, DES, 3DES or AES in CBC mode. Signatures are RSA PKCS #1 v1.5 or ECDSA.
  */
 #include "crypt_cmsg_internal.h"
+#include <new>
 #include <unordered_set>
 
 namespace tt_cmsg {
@@ -455,8 +456,8 @@ static std::unordered_set<void *> *msg_handles;
 void msg_register(msg_t *m)
 {
     tt::ScopedLock l(msg_lock);
-    if (!msg_handles) msg_handles = new std::unordered_set<void *>();
-    msg_handles->insert(m);
+    if (!msg_handles) msg_handles = new (std::nothrow) std::unordered_set<void *>();
+    if (msg_handles) msg_handles->insert(m);
 }
 msg_t *msg_get(void *h)
 {
@@ -598,8 +599,8 @@ bool start_digests(msg_t *m)
         if (m->digests.count(a.oid)) continue;
         const EVP_MD *md = hash_md(a.oid);
         if (!md) continue;   /* a signer with it cannot be verified */
-        hasher *h = new hasher;
-        if (!h->init(md)) { delete h; continue; }
+        hasher *h = new (std::nothrow) hasher;
+        if (!h || !h->init(md)) { delete h; continue; }
         m->digests[a.oid] = h;
     }
     return true;

@@ -9,6 +9,7 @@
  * and flat files (reusing crypt_msg.cpp's Authenticode extraction & hashing).
  */
 #include "crypt_int.h"
+#include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/reg_list.h"
 #include "util/reg_set.h"
@@ -216,18 +217,22 @@ bool is_builtin_sip(const GUID_ &g)
 bool read_subject_bytes(const SIP_SUBJECTINFO_ *si, FileView &out)
 {
     if (!si) return false;
-    if (si->dwUnionChoice == 3 /* MSSIP_ADDINFO_BLOB */ && si->psBlob && tt_mem_readable(si->psBlob, sizeof *si->psBlob)) {
-        if (si->psBlob->cbStruct < sizeof *si->psBlob ||
-            !si->psBlob->pbMemObject || !si->psBlob->cbMemObject ||
-            si->psBlob->cbMemObject > MAX_SIP_BLOB_BYTES ||
-            !tt_mem_readable(si->psBlob->pbMemObject, si->psBlob->cbMemObject)) return false;
-        out.borrow(Bytes(si->psBlob->pbMemObject, si->psBlob->cbMemObject));
+    SIP_SUBJECTINFO_ sis{};
+    if (!tt_peek_copy(&sis, si, sizeof sis)) return false;
+    if (sis.dwUnionChoice == 3 /* MSSIP_ADDINFO_BLOB */ && sis.psBlob) {
+        MS_ADDINFO_BLOB_ blob{};
+        if (!tt_peek_copy(&blob, sis.psBlob, sizeof blob) ||
+            blob.cbStruct < sizeof blob ||
+            !blob.pbMemObject || !blob.cbMemObject ||
+            blob.cbMemObject > MAX_SIP_BLOB_BYTES ||
+            !tt_mem_readable(blob.pbMemObject, blob.cbMemObject)) return false;
+        out.borrow(Bytes(blob.pbMemObject, blob.cbMemObject));
         return true;
     }
-    if (si->hFile && si->hFile != (HANDLE)(intptr_t)-1) return map_handle(si->hFile, out);
+    if (sis.hFile && sis.hFile != (HANDLE)(intptr_t)-1) return map_handle(sis.hFile, out);
     size_t fn_len = 0;
-    if (si->pwsFileName && tt_safe_cwcsnlen(si->pwsFileName, 32768, &fn_len) && fn_len > 0)
-        return map_file_w(si->pwsFileName, out);
+    if (sis.pwsFileName && tt_safe_cwcsnlen(sis.pwsFileName, 32768, &fn_len) && fn_len > 0)
+        return map_file_w(sis.pwsFileName, out);
     return false;
 }
 
@@ -623,19 +628,20 @@ static bool pe_get_cert_entry(Bytes f, DWORD index,
 
 static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, DWORD *pdwEncodingType, DWORD dwIndex, DWORD *pcbSignedDataMsg, BYTE *pbSignedDataMsg)
 {
-    if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
-        pSubjectInfo->cbSize < sizeof *pSubjectInfo || pSubjectInfo->cbSize > 4096 ||
+    SIP_SUBJECTINFO_ sis{};
+    if (!pSubjectInfo || !tt_peek_copy(&sis, pSubjectInfo, sizeof sis) ||
+        sis.cbSize < sizeof sis || sis.cbSize > 4096 ||
         !pdwEncodingType || !tt_mem_writable(pdwEncodingType, sizeof *pdwEncodingType) ||
         !pcbSignedDataMsg || !tt_mem_writable(pcbSignedDataMsg, sizeof *pcbSignedDataMsg))
         return fail(ERROR_INVALID_PARAMETER);
 
     /* Custom SIP provider delegation (avoid recursing into our own builtin) */
-    if (pSubjectInfo->pgSubjectType && tt_mem_readable(pSubjectInfo->pgSubjectType, sizeof *pSubjectInfo->pgSubjectType) &&
-        !is_builtin_sip(*pSubjectInfo->pgSubjectType)) {
+    GUID_ subj{};
+    if (sis.pgSubjectType && tt_peek_copy(&subj, sis.pgSubjectType, sizeof subj) && !is_builtin_sip(subj)) {
         SipDepthGuard guard;
         if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
-        if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfGet &&
+        if (tt_CryptSIPLoad(&subj, 0, &d) && d.pfGet && tt_code_callable((const void *)d.pfGet) &&
             tt_builtin_thunk_target((const void *)d.pfGet) != (const void *)tt_CryptSIPGetSignedDataMsg) {
             tt::AppCall app;
             return d.pfGet(pSubjectInfo, pdwEncodingType, dwIndex, pcbSignedDataMsg, pbSignedDataMsg);
@@ -666,15 +672,16 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
     } else if (dwIndex != 0) {
         return fail(E_NO_MATCH);
     }
-    if (!has_sig && pSubjectInfo->dwUnionChoice == 3 /* MSSIP_ADDINFO_BLOB */ &&
-        pSubjectInfo->psBlob && tt_mem_readable(pSubjectInfo->psBlob, sizeof *pSubjectInfo->psBlob) &&
-        pSubjectInfo->psBlob->cbStruct >= sizeof *pSubjectInfo->psBlob &&
-        pSubjectInfo->psBlob->pbMemSignedMsg && pSubjectInfo->psBlob->cbMemSignedMsg &&
-        pSubjectInfo->psBlob->cbMemSignedMsg <= MAX_SIP_BLOB_BYTES &&
-        tt_mem_readable(pSubjectInfo->psBlob->pbMemSignedMsg, pSubjectInfo->psBlob->cbMemSignedMsg)) {
-        sig.assign(pSubjectInfo->psBlob->pbMemSignedMsg,
-                   pSubjectInfo->psBlob->pbMemSignedMsg + pSubjectInfo->psBlob->cbMemSignedMsg);
-        has_sig = true;
+    if (!has_sig && sis.dwUnionChoice == 3 /* MSSIP_ADDINFO_BLOB */ && sis.psBlob) {
+        MS_ADDINFO_BLOB_ blob{};
+        if (tt_peek_copy(&blob, sis.psBlob, sizeof blob) &&
+            blob.cbStruct >= sizeof blob &&
+            blob.pbMemSignedMsg && blob.cbMemSignedMsg &&
+            blob.cbMemSignedMsg <= MAX_SIP_BLOB_BYTES &&
+            tt_mem_readable(blob.pbMemSignedMsg, blob.cbMemSignedMsg)) {
+            sig.assign(blob.pbMemSignedMsg, blob.pbMemSignedMsg + blob.cbMemSignedMsg);
+            has_sig = true;
+        }
     }
     if (!has_file && !has_sig) return fail(ERROR_FILE_NOT_FOUND_);
     if (!has_sig || sig.empty()) return fail(TRUST_E_NOSIGNATURE_);
@@ -700,19 +707,21 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
 static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, DWORD dwEncodingType, DWORD *pdwIndex, DWORD cbSignedDataMsg, BYTE *pbSignedDataMsg)
 {
     (void)dwEncodingType;
-    if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
-        pSubjectInfo->cbSize < sizeof *pSubjectInfo || pSubjectInfo->cbSize > 4096 ||
+    SIP_SUBJECTINFO_ sis{};
+    if (!pSubjectInfo || !tt_peek_copy(&sis, pSubjectInfo, sizeof sis) ||
+        sis.cbSize < sizeof sis || sis.cbSize > 4096 ||
         !pdwIndex || !tt_mem_writable(pdwIndex, sizeof *pdwIndex) ||
         !cbSignedDataMsg || cbSignedDataMsg > MAX_SIP_BLOB_BYTES ||
         !pbSignedDataMsg || !tt_mem_readable(pbSignedDataMsg, cbSignedDataMsg))
         return fail(ERROR_INVALID_PARAMETER);
 
-    if (pSubjectInfo->pgSubjectType && tt_mem_readable(pSubjectInfo->pgSubjectType, sizeof *pSubjectInfo->pgSubjectType) &&
-        !is_builtin_sip(*pSubjectInfo->pgSubjectType)) {
+    GUID_ subj{};
+    bool has_subj = sis.pgSubjectType && tt_peek_copy(&subj, sis.pgSubjectType, sizeof subj);
+    if (has_subj && !is_builtin_sip(subj)) {
         SipDepthGuard guard;
         if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
-        if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfPut &&
+        if (tt_CryptSIPLoad(&subj, 0, &d) && d.pfPut && tt_code_callable((const void *)d.pfPut) &&
             tt_builtin_thunk_target((const void *)d.pfPut) != (const void *)tt_CryptSIPPutSignedDataMsg) {
             tt::AppCall app;
             return d.pfPut(pSubjectInfo, dwEncodingType, pdwIndex, cbSignedDataMsg, pbSignedDataMsg);
@@ -786,8 +795,7 @@ static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
         return TRUE;
     }
 
-    if ((pSubjectInfo->pgSubjectType && tt_mem_readable(pSubjectInfo->pgSubjectType, sizeof *pSubjectInfo->pgSubjectType) &&
-         guid_eq(*pSubjectInfo->pgSubjectType, GUID_SIP_CAT)) || (f.size() <= MAX_CAT_FILE_BYTES && is_catalog_bytes(f))) {
+    if ((has_subj && guid_eq(subj, GUID_SIP_CAT)) || (f.size() <= MAX_CAT_FILE_BYTES && is_catalog_bytes(f))) {
         /* a catalog is the signed message itself */
         if (!write_at(target_h, 0, pbSignedDataMsg, cbSignedDataMsg) || !truncate_at(target_h, cbSignedDataMsg)) {
             DWORD err = tt_get_last_error();
@@ -805,16 +813,17 @@ static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
 
 static WINAPI BOOL tt_CryptSIPRemoveSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, DWORD dwIndex)
 {
-    if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
-        pSubjectInfo->cbSize < sizeof *pSubjectInfo || pSubjectInfo->cbSize > 4096)
+    SIP_SUBJECTINFO_ sis{};
+    if (!pSubjectInfo || !tt_peek_copy(&sis, pSubjectInfo, sizeof sis) ||
+        sis.cbSize < sizeof sis || sis.cbSize > 4096)
         return fail(ERROR_INVALID_PARAMETER);
 
-    if (pSubjectInfo->pgSubjectType && tt_mem_readable(pSubjectInfo->pgSubjectType, sizeof *pSubjectInfo->pgSubjectType) &&
-        !is_builtin_sip(*pSubjectInfo->pgSubjectType)) {
+    GUID_ subj{};
+    if (sis.pgSubjectType && tt_peek_copy(&subj, sis.pgSubjectType, sizeof subj) && !is_builtin_sip(subj)) {
         SipDepthGuard guard;
         if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
-        if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfRemove &&
+        if (tt_CryptSIPLoad(&subj, 0, &d) && d.pfRemove && tt_code_callable((const void *)d.pfRemove) &&
             tt_builtin_thunk_target((const void *)d.pfRemove) != (const void *)tt_CryptSIPRemoveSignedDataMsg) {
             tt::AppCall app;
             return d.pfRemove(pSubjectInfo, dwIndex);
@@ -863,17 +872,18 @@ static WINAPI BOOL tt_CryptSIPRemoveSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo
 
 static WINAPI BOOL tt_CryptSIPCreateIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo, DWORD *pcbIndirectData, SIP_INDIRECT_DATA_ *pIndirectData)
 {
-    if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
-        pSubjectInfo->cbSize < sizeof *pSubjectInfo || pSubjectInfo->cbSize > 4096 ||
+    SIP_SUBJECTINFO_ sis{};
+    if (!pSubjectInfo || !tt_peek_copy(&sis, pSubjectInfo, sizeof sis) ||
+        sis.cbSize < sizeof sis || sis.cbSize > 4096 ||
         !pcbIndirectData || !tt_mem_writable(pcbIndirectData, sizeof *pcbIndirectData))
         return fail(ERROR_INVALID_PARAMETER);
 
-    if (pSubjectInfo->pgSubjectType && tt_mem_readable(pSubjectInfo->pgSubjectType, sizeof *pSubjectInfo->pgSubjectType) &&
-        !is_builtin_sip(*pSubjectInfo->pgSubjectType)) {
+    GUID_ subj{};
+    if (sis.pgSubjectType && tt_peek_copy(&subj, sis.pgSubjectType, sizeof subj) && !is_builtin_sip(subj)) {
         SipDepthGuard guard;
         if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
-        if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfCreate &&
+        if (tt_CryptSIPLoad(&subj, 0, &d) && d.pfCreate && tt_code_callable((const void *)d.pfCreate) &&
             tt_builtin_thunk_target((const void *)d.pfCreate) != (const void *)tt_CryptSIPCreateIndirectData) {
             tt::AppCall app;
             return d.pfCreate(pSubjectInfo, pcbIndirectData, pIndirectData);
@@ -881,13 +891,14 @@ static WINAPI BOOL tt_CryptSIPCreateIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
 
-    const char *alg_oid = "1.3.14.3.2.26"; /* szOID_OIWSEC_sha1 */
-    if (pSubjectInfo->DigestAlgorithm.pszObjId) {
+    std::string alg_oid_buf = "1.3.14.3.2.26"; /* szOID_OIWSEC_sha1 */
+    if (sis.DigestAlgorithm.pszObjId) {
         size_t oid_len = 0;
-        if (!tt_safe_cstrnlen(pSubjectInfo->DigestAlgorithm.pszObjId, 256, &oid_len))
+        if (!tt_safe_cstrnlen(sis.DigestAlgorithm.pszObjId, 256, &oid_len))
             return fail(ERROR_INVALID_PARAMETER);
-        if (oid_len > 0) alg_oid = pSubjectInfo->DigestAlgorithm.pszObjId;
+        if (oid_len > 0) alg_oid_buf.assign(sis.DigestAlgorithm.pszObjId, oid_len);
     }
+    const char *alg_oid = alg_oid_buf.c_str();
     const EVP_MD *md = md_of_oid(alg_oid);
     if (!md) return fail(NTE_BAD_ALGID_);
 
@@ -937,22 +948,24 @@ static WINAPI BOOL tt_CryptSIPCreateIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
 
 static WINAPI BOOL tt_CryptSIPVerifyIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo, SIP_INDIRECT_DATA_ *pIndirectData)
 {
+    SIP_SUBJECTINFO_ sis{};
+    SIP_INDIRECT_DATA_ ids{};
     size_t oid_len = 0;
-    if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
-        pSubjectInfo->cbSize < sizeof *pSubjectInfo || pSubjectInfo->cbSize > 4096 ||
-        !pIndirectData || !tt_mem_readable(pIndirectData, sizeof *pIndirectData) ||
-        !pIndirectData->DigestAlgorithm.pszObjId ||
-        !tt_safe_cstrnlen(pIndirectData->DigestAlgorithm.pszObjId, 256, &oid_len) || oid_len == 0 ||
-        !pIndirectData->Digest.pbData || !pIndirectData->Digest.cbData ||
-        !tt_mem_readable(pIndirectData->Digest.pbData, std::min<DWORD>(pIndirectData->Digest.cbData, 256)))
+    if (!pSubjectInfo || !tt_peek_copy(&sis, pSubjectInfo, sizeof sis) ||
+        sis.cbSize < sizeof sis || sis.cbSize > 4096 ||
+        !pIndirectData || !tt_peek_copy(&ids, pIndirectData, sizeof ids) ||
+        !ids.DigestAlgorithm.pszObjId ||
+        !tt_safe_cstrnlen(ids.DigestAlgorithm.pszObjId, 256, &oid_len) || oid_len == 0 ||
+        !ids.Digest.pbData || !ids.Digest.cbData ||
+        !tt_mem_readable(ids.Digest.pbData, std::min<DWORD>(ids.Digest.cbData, 256)))
         return fail(ERROR_INVALID_PARAMETER);
 
-    if (pSubjectInfo->pgSubjectType && tt_mem_readable(pSubjectInfo->pgSubjectType, sizeof *pSubjectInfo->pgSubjectType) &&
-        !is_builtin_sip(*pSubjectInfo->pgSubjectType)) {
+    GUID_ subj{};
+    if (sis.pgSubjectType && tt_peek_copy(&subj, sis.pgSubjectType, sizeof subj) && !is_builtin_sip(subj)) {
         SipDepthGuard guard;
         if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
-        if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfVerify &&
+        if (tt_CryptSIPLoad(&subj, 0, &d) && d.pfVerify && tt_code_callable((const void *)d.pfVerify) &&
             tt_builtin_thunk_target((const void *)d.pfVerify) != (const void *)tt_CryptSIPVerifyIndirectData) {
             tt::AppCall app;
             return d.pfVerify(pSubjectInfo, pIndirectData);
@@ -960,7 +973,8 @@ static WINAPI BOOL tt_CryptSIPVerifyIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
 
-    const EVP_MD *md = md_of_oid(pIndirectData->DigestAlgorithm.pszObjId);
+    std::string alg_oid(ids.DigestAlgorithm.pszObjId, oid_len);
+    const EVP_MD *md = md_of_oid(alg_oid.c_str());
     if (!md) return fail(NTE_BAD_ALGID_);
 
     FileView f;
@@ -969,8 +983,8 @@ static WINAPI BOOL tt_CryptSIPVerifyIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
     std::vector<unsigned char> digest;
     if (!compute_subject_digest(pSubjectInfo, f, md, digest, nullptr)) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
 
-    if (digest.size() != pIndirectData->Digest.cbData ||
-        memcmp(digest.data(), pIndirectData->Digest.pbData, digest.size()) != 0)
+    if (digest.size() != ids.Digest.cbData ||
+        memcmp(digest.data(), ids.Digest.pbData, digest.size()) != 0)
         return fail(TRUST_E_BAD_DIGEST_);
     return TRUE;
 }
@@ -1011,7 +1025,8 @@ static WINAPI BOOL tt_CryptSIPGetCaps(SIP_SUBJECTINFO_ *pSubjInfo, SIP_CAP_SET_V
                 custom_caps = (caps_t)load_sip_reg_func(subj, "GetCaps", mods);
             }
         }
-        if (custom_caps && tt_builtin_thunk_target((const void *)custom_caps) != (const void *)tt_CryptSIPGetCaps) {
+        if (custom_caps && tt_code_callable((const void *)custom_caps) &&
+            tt_builtin_thunk_target((const void *)custom_caps) != (const void *)tt_CryptSIPGetCaps) {
             SipDepthGuard guard;
             if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
             tt::AppCall app;

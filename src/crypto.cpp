@@ -10,6 +10,7 @@
  * crypt_msg.cpp (see crypt_int.h).
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/rwlock.h"
@@ -389,10 +390,11 @@ static inline CapiShard &capi_shard(const void *p)
 }
 template <class T> T *capi_reg(T *o)
 {
+    if (!o) return nullptr;
     CapiShard &sh = capi_shard(o);
     CryptoWrLock l(sh.lock);
-    if (!sh.set) sh.set = new std::unordered_set<const void *>();
-    sh.set->insert(o);
+    if (!sh.set) sh.set = new (std::nothrow) std::unordered_set<const void *>();
+    if (sh.set) sh.set->insert(o);
     return o;
 }
 template <class T> struct capi_ref {
@@ -1169,41 +1171,60 @@ static WINAPI BOOL tt_CryptSetHashParam(ULONG_PTR hh, DWORD param, const BYTE *d
     auto h = as_chash(hh);
     if (!h) return fail(ERROR_INVALID_PARAMETER);
     if (flags) return fail(NTE_BAD_FLAGS);
-    obj_lock hl(h.get());
     if (param == 6 /* HP_TLS1PRF_LABEL */ || param == 7 /* HP_TLS1PRF_SEED */) {
-        if (h->algid != 0x800A) return fail(NTE_BAD_TYPE);
         struct CRYPT_DATA_BLOB_ { DWORD cbData; const BYTE *pbData; };
-        if (!data || !tt_mem_readable(data, sizeof(CRYPT_DATA_BLOB_))) return fail(ERROR_INVALID_PARAMETER);
-        CRYPT_DATA_BLOB_ b = {}; memcpy(&b, data, sizeof b);
+        CRYPT_DATA_BLOB_ b{};
+        if (!data || !tt_peek_copy(&b, data, sizeof b)) return fail(ERROR_INVALID_PARAMETER);
         if (b.cbData > 65536u || (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))))
             return fail(ERROR_INVALID_PARAMETER);
+        std::vector<unsigned char> staged;
+        if (b.cbData) {
+            staged.resize(b.cbData);
+            if (!tt_peek_copy(staged.data(), b.pbData, b.cbData)) return fail(ERROR_INVALID_PARAMETER);
+        }
+        obj_lock hl(h.get());
+        if (h->algid != 0x800A) return fail(NTE_BAD_TYPE);
         auto &dst = (param == 6) ? h->tls_label : h->tls_seed;
-        if (b.cbData) dst.assign(b.pbData, b.pbData + b.cbData); else dst.clear();
+        dst = std::move(staged);
         return TRUE;
     }
     if (param == 5 /* HP_HMAC_INFO: { ALG_ID HashAlgid, BYTE *pbInnerString, DWORD cbInnerString, BYTE *pbOuterString, DWORD cbOuterString } */) {
-        if (h->algid != 0x8009) return fail(NTE_BAD_TYPE);
-        if (h->started) return fail(0x8009000C /* NTE_BAD_HASH_STATE */);
         struct HMAC_INFO_ { DWORD HashAlgid; const BYTE *pbInnerString; DWORD cbInnerString; const BYTE *pbOuterString; DWORD cbOuterString; };
-        if (!data || !tt_mem_readable(data, sizeof(HMAC_INFO_))) return fail(ERROR_INVALID_PARAMETER);
-        HMAC_INFO_ hi = {}; memcpy(&hi, data, sizeof(hi));
+        HMAC_INFO_ hi{};
+        if (!data || !tt_peek_copy(&hi, data, sizeof hi)) return fail(ERROR_INVALID_PARAMETER);
         if (hi.HashAlgid != 0x8001 && !md_by_algid(hi.HashAlgid, NULL)) return fail(NTE_BAD_ALGID);
         if (hi.cbInnerString > 4096u || hi.cbOuterString > 4096u) return fail(ERROR_INVALID_PARAMETER);
-        if (hi.cbInnerString && (!hi.pbInnerString || !tt_mem_readable(hi.pbInnerString, hi.cbInnerString))) return fail(ERROR_INVALID_PARAMETER);
-        if (hi.cbOuterString && (!hi.pbOuterString || !tt_mem_readable(hi.pbOuterString, hi.cbOuterString))) return fail(ERROR_INVALID_PARAMETER);
+        std::vector<unsigned char> inner, outer;
+        if (hi.cbInnerString) {
+            if (!hi.pbInnerString) return fail(ERROR_INVALID_PARAMETER);
+            inner.resize(hi.cbInnerString);
+            if (!tt_peek_copy(inner.data(), hi.pbInnerString, hi.cbInnerString)) return fail(ERROR_INVALID_PARAMETER);
+        }
+        if (hi.cbOuterString) {
+            if (!hi.pbOuterString) return fail(ERROR_INVALID_PARAMETER);
+            outer.resize(hi.cbOuterString);
+            if (!tt_peek_copy(outer.data(), hi.pbOuterString, hi.cbOuterString)) return fail(ERROR_INVALID_PARAMETER);
+        }
+        obj_lock hl(h.get());
+        if (h->algid != 0x8009) return fail(NTE_BAD_TYPE);
+        if (h->started) return fail(0x8009000C /* NTE_BAD_HASH_STATE */);
         h->hmac_algid = hi.HashAlgid;
         h->has_hmac_info = true;
-        if (hi.cbInnerString) h->hmac_inner.assign(hi.pbInnerString, hi.pbInnerString + hi.cbInnerString);
-        else h->hmac_inner.clear();
-        if (hi.cbOuterString) h->hmac_outer.assign(hi.pbOuterString, hi.pbOuterString + hi.cbOuterString);
-        else h->hmac_outer.clear();
+        h->hmac_inner = std::move(inner);
+        h->hmac_outer = std::move(outer);
         return TRUE;
     }
     if (param == 2 /* HP_HASHVAL */) {
-        if (!capi_start(h.get())) return fail(NTE_BAD_HASH);
-        DWORD sz = capi_hash_size(h.get());
-        if (!data || (sz && !tt_mem_readable(data, sz))) return fail(ERROR_INVALID_PARAMETER);
-        memcpy(h->h.value, data, sz); h->h.vlen = sz; h->h.done = true;
+        DWORD sz = 0;
+        {
+            obj_lock hl(h.get());
+            if (!capi_start(h.get())) return fail(NTE_BAD_HASH);
+            sz = capi_hash_size(h.get());
+        }
+        unsigned char hv[EVP_MAX_MD_SIZE];
+        if (!data || sz > sizeof hv || (sz && !tt_peek_copy(hv, data, sz))) return fail(ERROR_INVALID_PARAMETER);
+        obj_lock hl(h.get());
+        memcpy(h->h.value, hv, sz); h->h.vlen = sz; h->h.done = true;
         return TRUE;
     }
     return fail(NTE_BAD_TYPE);
@@ -1350,7 +1371,8 @@ static void des_parity(capi_key *k)
  * without CRYPT_NO_SALT (zeros); none otherwise, so 128-bit keys never have salt */
 static capi_key *sym_new(DWORD algid, const unsigned char *key, unsigned len, DWORD flags, const unsigned char *salt_src = nullptr, capi_prov *p = nullptr, size_t salt_src_len = 0)
 {
-    capi_key *k = new capi_key();
+    capi_key *k = new (std::nothrow) capi_key();
+    if (!k) return nullptr;
     if (algid == CALG_RC2_ && len > 64u) len = 64u;   /* rsaenh caps RC2 key length at 512 bits (64 bytes) */
     k->algid = algid; k->flags = flags; k->key.assign(key, key + len);
     k->prov_id = p ? p->id : 0;
@@ -1484,7 +1506,9 @@ static WINAPI BOOL sym_CryptImportKey(ULONG_PTR prov, const BYTE *data, DWORD le
         } else if (kl != want) {
             return fail(NTE_BAD_DATA_);
         }
-        *out = (ULONG_PTR)sym_new(algid, data + 12, kl, flags | CRYPT_NO_SALT_, nullptr, pv.get());
+        capi_key *nk = sym_new(algid, data + 12, kl, flags | CRYPT_NO_SALT_, nullptr, pv.get());
+        if (!nk) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        *out = (ULONG_PTR)nk;
         return TRUE;
     }
     capi_key *k = new (std::nothrow) capi_key();
@@ -1508,8 +1532,10 @@ static WINAPI BOOL sym_CryptGenKey(ULONG_PTR p, DWORD a, DWORD f, ULONG_PTR *k)
     if (!n) return fail(NTE_BAD_FLAGS);
     unsigned char key[32];
     RAND_bytes(key, (int)n);
-    *k = (ULONG_PTR)sym_new(a, key, n, f, nullptr, pv.get());
+    capi_key *nk = sym_new(a, key, n, f, nullptr, pv.get());
     OPENSSL_cleanse(key, sizeof key);
+    if (!nk) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    *k = (ULONG_PTR)nk;
     return TRUE;
 }
 /* CryptDeriveKey: the key is the start of the hash value; when the hash is shorter than the key,
@@ -1536,6 +1562,7 @@ static WINAPI BOOL tt_CryptDeriveKey(ULONG_PTR p, DWORD a, ULONG_PTR hh, DWORD f
             size_t koff = 2 * mac_len + (is_srv ? enc_len : 0);
             size_t ioff = 2 * mac_len + 2 * enc_len + (is_srv ? iv_len : 0);
             capi_key *nk = sym_new(h->schannel_enc_alg, h->tls_key_block.data() + koff, (unsigned)enc_len, f | CRYPT_NO_SALT_, nullptr, pv.get());
+            if (!nk) return fail(ERROR_NOT_ENOUGH_MEMORY);
             if (iv_len) { memcpy(nk->iv, h->tls_key_block.data() + ioff, iv_len); sym_reset(nk); }
             *k = (ULONG_PTR)nk;
             r = TRUE;
@@ -1571,9 +1598,10 @@ static WINAPI BOOL tt_CryptDeriveKey(ULONG_PTR p, DWORD a, ULONG_PTR hh, DWORD f
         }
         const unsigned char *ssrc = (!pad && hl > n) ? (buf + n) : nullptr;
         size_t slen = (!pad && hl > n) ? (size_t)(hl - n) : 0;
-        *k = (ULONG_PTR)sym_new(a, buf, n, f, ssrc, pv.get(), slen);   /* CRYPT_CREATE_SALT: the rest of the hash */
+        capi_key *nk = sym_new(a, buf, n, f, ssrc, pv.get(), slen);   /* CRYPT_CREATE_SALT: the rest of the hash */
         OPENSSL_cleanse(buf, sizeof buf);
-        r = TRUE;
+        if (!nk) r = fail(ERROR_NOT_ENOUGH_MEMORY);
+        else { *k = (ULONG_PTR)nk; r = TRUE; }
     }
     TT_TRACE("CryptDeriveKey(alg %#x, flags %#x) -> %d\n", a, f, r);
     return r;
@@ -2932,7 +2960,8 @@ struct MultiHashTable {
 };
 static MultiHashTable &mh_table()
 {
-    static MultiHashTable *t = new MultiHashTable();
+    alignas(MultiHashTable) static unsigned char buf[sizeof(MultiHashTable)];
+    static MultiHashTable *t = new (buf) MultiHashTable();
     return *t;
 }
 } // namespace

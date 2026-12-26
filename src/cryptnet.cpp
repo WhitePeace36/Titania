@@ -7,9 +7,11 @@
  */
 #include "crypt_int.h"
 #include "http.h"
+#include "util/code_ptr.h"
 #include "util/fd_io.h"
 #include "util/file_url.h"
 #include "util/filetime.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/url_pct.h"
 #include "util/k32_alloc.h"
@@ -117,7 +119,7 @@ __thread ThreadCancelState tls_cancel;
 
 bool is_cancelled()
 {
-    if (tls_cancel.installed && tls_cancel.pfn && tt_mem_readable((const void *)tls_cancel.pfn, 1)) {
+    if (tls_cancel.installed && tls_cancel.pfn && tt_code_callable((const void *)tls_cancel.pfn)) {
         tt::AppCall app;
         return tls_cancel.pfn(0, (void *)tls_cancel.arg) != FALSE;
     }
@@ -194,16 +196,18 @@ bool ext_value_readable(const EXT &ex)
 
 void collect_cert_cdp(const CERT_CONTEXT *c, int nid, UrlCollection &out)
 {
-    if (!c || !tt_mem_readable(c, sizeof *c) || !c->pCertInfo ||
-        !tt_mem_readable(c->pCertInfo, sizeof *c->pCertInfo)) return;
+    CERT_CONTEXT cs{};
+    CERT_INFO ci{};
+    if (!c || !tt_peek_copy(&cs, c, sizeof cs) || !cs.pCertInfo || !tt_peek_copy(&ci, cs.pCertInfo, sizeof ci)) return;
     const char *want_oid = (nid == NID_freshest_crl) ? "2.5.29.46" : "2.5.29.31";
+    DWORD cext = ci.cExtension;
+    const EXT *rg = ci.rgExtension;
     size_t ext_bytes = 0;
-    if (!c->pCertInfo->cExtension || !c->pCertInfo->rgExtension ||
-        !tt::checked_mul((size_t)c->pCertInfo->cExtension, sizeof(EXT), &ext_bytes) ||
-        !tt_mem_readable(c->pCertInfo->rgExtension, ext_bytes))
+    if (!cext || !rg || !tt::checked_mul((size_t)cext, sizeof(EXT), &ext_bytes) || !tt_mem_readable(rg, ext_bytes))
         return;
-    for (DWORD i = 0; i < c->pCertInfo->cExtension; i++) {
-        const EXT &ex = c->pCertInfo->rgExtension[i];
+    for (DWORD i = 0; i < cext; i++) {
+        EXT ex{};
+        if (!tt_peek_copy(&ex, rg + i, sizeof ex)) break;
         if (!ext_oid_eq(ex, want_oid) || !ext_value_readable(ex)) continue;
         const unsigned char *p = ex.Value.pbData;
         STACK_OF(DIST_POINT) *dps = d2i_CRL_DIST_POINTS(nullptr, &p, (long)ex.Value.cbData);
@@ -216,15 +220,17 @@ void collect_cert_cdp(const CERT_CONTEXT *c, int nid, UrlCollection &out)
 
 void collect_cert_aia(const CERT_CONTEXT *c, int want_nid, UrlCollection &out)
 {
-    if (!c || !tt_mem_readable(c, sizeof *c) || !c->pCertInfo ||
-        !tt_mem_readable(c->pCertInfo, sizeof *c->pCertInfo)) return;
+    CERT_CONTEXT cs{};
+    CERT_INFO ci{};
+    if (!c || !tt_peek_copy(&cs, c, sizeof cs) || !cs.pCertInfo || !tt_peek_copy(&ci, cs.pCertInfo, sizeof ci)) return;
+    DWORD cext = ci.cExtension;
+    const EXT *rg = ci.rgExtension;
     size_t ext_bytes = 0;
-    if (!c->pCertInfo->cExtension || !c->pCertInfo->rgExtension ||
-        !tt::checked_mul((size_t)c->pCertInfo->cExtension, sizeof(EXT), &ext_bytes) ||
-        !tt_mem_readable(c->pCertInfo->rgExtension, ext_bytes))
+    if (!cext || !rg || !tt::checked_mul((size_t)cext, sizeof(EXT), &ext_bytes) || !tt_mem_readable(rg, ext_bytes))
         return;
-    for (DWORD i = 0; i < c->pCertInfo->cExtension; i++) {
-        const EXT &ex = c->pCertInfo->rgExtension[i];
+    for (DWORD i = 0; i < cext; i++) {
+        EXT ex{};
+        if (!tt_peek_copy(&ex, rg + i, sizeof ex)) break;
         if (!ext_oid_eq(ex, "1.3.6.1.5.5.7.1.1") || !ext_value_readable(ex)) continue;
         const unsigned char *p = ex.Value.pbData;
         AUTHORITY_INFO_ACCESS *aia = d2i_AUTHORITY_INFO_ACCESS(nullptr, &p, (long)ex.Value.cbData);
@@ -237,17 +243,19 @@ void collect_cert_aia(const CERT_CONTEXT *c, int want_nid, UrlCollection &out)
 
 void collect_crl_ext(const CRL_CONTEXT *crl, int ext_nid, bool is_aia, UrlCollection &out)
 {
-    if (!crl || !tt_mem_readable(crl, sizeof *crl) || !crl->pCrlInfo ||
-        !tt_mem_readable(crl->pCrlInfo, sizeof *crl->pCrlInfo)) return;
+    CRL_CONTEXT cs{};
+    CRL_INFO ci{};
+    if (!crl || !tt_peek_copy(&cs, crl, sizeof cs) || !cs.pCrlInfo || !tt_peek_copy(&ci, cs.pCrlInfo, sizeof ci)) return;
     const char *want_oid = is_aia ? "1.3.6.1.5.5.7.1.1"
                          : (ext_nid == NID_freshest_crl ? "2.5.29.46" : "2.5.29.31");
+    DWORD cext = ci.cExtension;
+    const EXT *rg = ci.rgExtension;
     size_t ext_bytes = 0;
-    if (!crl->pCrlInfo->cExtension || !crl->pCrlInfo->rgExtension ||
-        !tt::checked_mul((size_t)crl->pCrlInfo->cExtension, sizeof(EXT), &ext_bytes) ||
-        !tt_mem_readable(crl->pCrlInfo->rgExtension, ext_bytes))
+    if (!cext || !rg || !tt::checked_mul((size_t)cext, sizeof(EXT), &ext_bytes) || !tt_mem_readable(rg, ext_bytes))
         return;
-    for (DWORD i = 0; i < crl->pCrlInfo->cExtension; i++) {
-        const EXT &ex = crl->pCrlInfo->rgExtension[i];
+    for (DWORD i = 0; i < cext; i++) {
+        EXT ex{};
+        if (!tt_peek_copy(&ex, rg + i, sizeof ex)) break;
         if (!ext_oid_eq(ex, want_oid) || !ext_value_readable(ex)) continue;
         const unsigned char *p = ex.Value.pbData;
         if (is_aia) {
@@ -268,17 +276,19 @@ void collect_crl_ext(const CRL_CONTEXT *crl, int ext_nid, bool is_aia, UrlCollec
 
 void collect_ctl_urls(const CTL_CONTEXT *ctl, bool next_update, UrlCollection &out)
 {
-    if (!ctl || !tt_mem_readable(ctl, sizeof *ctl) || !ctl->pCtlInfo ||
-        !tt_mem_readable(ctl->pCtlInfo, sizeof *ctl->pCtlInfo)) return;
+    CTL_CONTEXT cs{};
+    CTL_INFO ci{};
+    if (!ctl || !tt_peek_copy(&cs, ctl, sizeof cs) || !cs.pCtlInfo || !tt_peek_copy(&ci, cs.pCtlInfo, sizeof ci)) return;
     const char *want_oid = next_update ? "1.3.6.1.4.1.311.10.2" : "1.3.6.1.5.5.7.1.1";
+    DWORD cext = ci.cExtension;
+    const EXT *rg = ci.rgExtension;
     size_t ext_bytes = 0;
-    if (ctl->pCtlInfo->cExtension && (!ctl->pCtlInfo->rgExtension ||
-        !tt::checked_mul((size_t)ctl->pCtlInfo->cExtension, sizeof(EXT), &ext_bytes) ||
-        !tt_mem_readable(ctl->pCtlInfo->rgExtension, ext_bytes)))
+    if (!cext || !rg || !tt::checked_mul((size_t)cext, sizeof(EXT), &ext_bytes) || !tt_mem_readable(rg, ext_bytes))
         return;
-    for (DWORD i = 0; i < ctl->pCtlInfo->cExtension; i++) {
-        const EXT &ex = ctl->pCtlInfo->rgExtension[i];
-        if (!ex.pszObjId || strcmp(ex.pszObjId, want_oid) != 0) continue;
+    for (DWORD i = 0; i < cext; i++) {
+        EXT ex{};
+        if (!tt_peek_copy(&ex, rg + i, sizeof ex)) break;
+        if (!ext_oid_eq(ex, want_oid) || !ext_value_readable(ex)) continue;
         DWORD err = 0;
         if (next_update) {
             ALT_INFO *ai = (ALT_INFO *)decode_alloc(x509_type(X509_ALTERNATE_NAME_ID), ex.Value.pbData, ex.Value.cbData, &err);
@@ -962,19 +972,21 @@ int verify_ocsp_resp(const std::vector<BYTE> &resp_der, OCSP_CERTID *cid, X509 *
 int check_cert_via_ocsp(const CERT_CONTEXT *cert, const CERT_CONTEXT *issuer,
                         uint64_t when, uint64_t crl_now, bool cache_only, uint64_t deadline, DWORD *reason_out)
 {
-    if (!cert || !issuer || !cert->pbCertEncoded || !cert->cbCertEncoded || cert->cbCertEncoded > MAX_RETRIEVAL_BYTES ||
-        !tt_mem_readable(cert->pbCertEncoded, cert->cbCertEncoded) ||
-        !issuer->pbCertEncoded || !issuer->cbCertEncoded || issuer->cbCertEncoded > MAX_RETRIEVAL_BYTES ||
-        !tt_mem_readable(issuer->pbCertEncoded, issuer->cbCertEncoded))
+    CERT_CONTEXT cs{}, is{};
+    if (!cert || !issuer || !tt_peek_copy(&cs, cert, sizeof cs) || !tt_peek_copy(&is, issuer, sizeof is) ||
+        !cs.pbCertEncoded || !cs.cbCertEncoded || cs.cbCertEncoded > MAX_RETRIEVAL_BYTES ||
+        !tt_mem_readable(cs.pbCertEncoded, cs.cbCertEncoded) ||
+        !is.pbCertEncoded || !is.cbCertEncoded || is.cbCertEncoded > MAX_RETRIEVAL_BYTES ||
+        !tt_mem_readable(is.pbCertEncoded, is.cbCertEncoded))
         return -1;
     UrlCollection col;
-    collect_cert_aia(cert, NID_ad_OCSP, col);
+    collect_cert_aia(&cs, NID_ad_OCSP, col);
     if (col.urls.empty()) return -1;
 
-    const unsigned char *pc = cert->pbCertEncoded;
-    X509 *xc = d2i_X509(nullptr, &pc, (long)cert->cbCertEncoded);
-    const unsigned char *pi = issuer->pbCertEncoded;
-    X509 *xi = d2i_X509(nullptr, &pi, (long)issuer->cbCertEncoded);
+    const unsigned char *pc = cs.pbCertEncoded;
+    X509 *xc = d2i_X509(nullptr, &pc, (long)cs.cbCertEncoded);
+    const unsigned char *pi = is.pbCertEncoded;
+    X509 *xi = d2i_X509(nullptr, &pi, (long)is.cbCertEncoded);
     if (!xc || !xi) { X509_free(xc); X509_free(xi); return -1; }
 
     OCSP_CERTID *cid = OCSP_cert_to_id(EVP_sha1(), xc, xi);
@@ -1262,7 +1274,7 @@ static WINAPI BOOL tt_CryptRetrieveObjectByUrlA(const char *pszUrl, const char *
 
 static WINAPI BOOL tt_CryptInstallCancelRetrieval(PFN_CRYPT_CANCEL_RETRIEVAL_ pfnCancel, const void *pvArg, DWORD dwFlags, void *pvReserved)
 {
-    if (!pfnCancel || !tt_mem_readable((const void *)pfnCancel, 1) || dwFlags || pvReserved) return fail(ERROR_INVALID_PARAMETER);
+    if (!pfnCancel || !tt_code_callable((const void *)pfnCancel) || dwFlags || pvReserved) return fail(ERROR_INVALID_PARAMETER);
     if (tls_cancel.installed) return fail(ERROR_ALREADY_EXISTS_);
     tls_cancel.installed = true;
     tls_cancel.pfn = pfnCancel;
@@ -1669,7 +1681,7 @@ static WINAPI BOOL tt_I_CryptNetEnumUrlCacheEntry(DWORD dwFlags, const WCHAR *pw
             return fail(ERROR_INVALID_PARAMETER);
         }
     }
-    if (!pfnEnumCallback || !tt_mem_readable(pfnEnumCallback, 1)) {
+    if (!pfnEnumCallback || !tt_code_callable(pfnEnumCallback)) {
         tt_raise_av(0, pfnEnumCallback);
         return fail(ERROR_INVALID_PARAMETER);
     }

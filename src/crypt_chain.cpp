@@ -10,6 +10,7 @@
  * CRYPT_E_REVOCATION_OFFLINE (CERT_TRUST_REVOCATION_STATUS_UNKNOWN | IS_OFFLINE_REVOCATION).
  */
 #include "crypt_int.h"
+#include "util/code_ptr.h"
 #include "util/idn.h"
 #include "util/rwlock.h"
 #include "seh_diag.h"
@@ -28,6 +29,7 @@
 #include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <algorithm>
+#include <new>
 #include <unordered_set>
 
 using namespace cr;
@@ -73,7 +75,8 @@ struct engine {
 };
 engine *make_engine(bool machine, const ENGINE_CONFIG *cfg)
 {
-    engine *e = new engine();
+    engine *e = new (std::nothrow) engine();
+    if (!e) return nullptr;
     const char *mloc = nullptr; (void)mloc;
     e->roots = cfg && cfg->hRestrictedRoot ? store_dup(cfg->hRestrictedRoot) : system_store_open_loc("Root", machine);
     e->world = store_collection();
@@ -113,11 +116,13 @@ DWORD engine_load_error(const engine *e)
 engine *default_engines[3];
 pthread_rwlock_t engine_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_set<void *> *live_engines;
-void engine_register(engine *e)
+bool engine_register(engine *e)
 {
     tt::ScopedWrLock l(engine_lock);
-    if (!live_engines) live_engines = new std::unordered_set<void *>();
+    if (!live_engines) live_engines = new (std::nothrow) std::unordered_set<void *>();
+    if (!live_engines) return false;
     live_engines->insert(e);
+    return true;
 }
 /* HCCE_CURRENT_USER (NULL), HCCE_LOCAL_MACHINE (1), HCCE_SERIAL_LOCAL_MACHINE (2), or an engine */
 engine *get_engine(void *h, bool use_machine, DWORD *err)
@@ -136,6 +141,7 @@ engine *get_engine(void *h, bool use_machine, DWORD *err)
     engine *e = default_engines[id];
     if (!e) {
         e = make_engine(id != 0, nullptr);
+        if (!e) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
         e->permanent = true;
         __atomic_store_n(&default_engines[id], e, __ATOMIC_RELEASE);
     }
@@ -631,8 +637,8 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
         TT_TRACE("crypt32: automatic root update: %s not retrieved or not the listed certificate\n", url.c_str());
         tt::ScopedLock l(auto_lock);
         if (fr == FETCH_UNREACHABLE) { auto_offline_until = boottime_ms() + 5 * 60 * 1000; auto_offline_resolv = pre_resolv; break; }
-        if (!auto_failed) auto_failed = new std::vector<std::string>();
-        auto_failed->push_back(hex);
+        if (!auto_failed) auto_failed = new (std::nothrow) std::vector<std::string>();
+        if (auto_failed) auto_failed->push_back(hex);
     }
     /* AIA caIssuers (1.3.6.1.5.5.7.48.2): fetch missing intermediate CA certificates when online */
     if (!added && network) {
@@ -687,8 +693,8 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
                     }
                 }
                 tt::ScopedLock l(auto_lock);
-                if (!auto_failed) auto_failed = new std::vector<std::string>();
-                if (auto_failed->size() < 512) auto_failed->push_back(url);
+                if (!auto_failed) auto_failed = new (std::nothrow) std::vector<std::string>();
+                if (auto_failed && auto_failed->size() < 512) auto_failed->push_back(url);
             }
             tt_heap_free(aia);
         }
@@ -1190,7 +1196,11 @@ again:
             revs[i].checked = true;
         }
     }
-    chain_holder *h = new chain_holder();
+    chain_holder *h = new (std::nothrow) chain_holder();
+    if (!h) {
+        for (const CERT_CONTEXT *p : path) cert_free(p);
+        return nullptr;
+    }
     h->elems.resize(n); h->elem_p.resize(n); h->revs.resize(n);
     DWORD all_err = chain_err, all_info = 0;
     for (size_t i = 0; i < n; i++) {
@@ -1263,7 +1273,10 @@ static WINAPI BOOL tt_CertCreateCertificateChainEngine(ENGINE_CONFIG *cfg, void 
         if (missing) { *out = nullptr; return fail(ERROR_FILE_NOT_FOUND); }
     }
     engine *e = make_engine(snap.dwFlags & 8 /* CERT_CHAIN_USE_LOCAL_MACHINE_STORE */, &snap);
-    engine_register(e);
+    if (!e || !engine_register(e)) {
+        if (e) engine_release(e);
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
+    }
     *out = e;
     if (__builtin_expect(tt_debug >= 2, 0)) TT_TRACE("CertCreateCertificateChainEngine: ok eng=%p cbSize=%u flags=%#x\n",
                                 *out, (unsigned)snap.cbSize, (unsigned)snap.dwFlags);
@@ -1321,6 +1334,7 @@ static WINAPI BOOL tt_CertGetCertificateChain(void *eng, const CERT_CONTEXT *lea
     uint64_t when = time ? ft64(*time) : now_ft();
     chain_holder *h = build_chain(e, leaf, when, additional, para, flags);
     engine_release(e);
+    if (!h) return fail(ERROR_NOT_ENOUGH_MEMORY);
     *out = &h->ctx;
     if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertGetCertificateChain: %u elements, error %#x info %#x\n", h->simple.cElement, h->ctx.TrustStatus.dwErrorStatus, h->ctx.TrustStatus.dwInfoStatus);
     return TRUE;
@@ -1747,7 +1761,7 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
             if (!ok && (flags & 1 /* COMPARE_KEY_FLAG */)) ok = false;
         }
         if (ok && fbi.pfnFindCallback) {
-            if (!tt_mem_readable((const void *)fbi.pfnFindCallback, 1)) ok = false;   /* a bad callback rejects, never faults */
+            if (!tt_code_callable((const void *)fbi.pfnFindCallback)) ok = false;   /* a bad callback rejects, never faults */
             else { tt::AppCall app; ok = fbi.pfnFindCallback(c, fbi.pvFindArg) != FALSE; }
         }
         if (ok && (flags & 0x8000 /* CERT_CHAIN_FIND_BY_ISSUER_CACHE_ONLY_FLAG (bug: was 0x2000) */) == 0 && (ch->TrustStatus.dwErrorStatus & (T_NOT_SIGNATURE_VALID))) ok = false;
