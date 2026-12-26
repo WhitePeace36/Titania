@@ -659,6 +659,8 @@ typedef struct {
     LONG refs;
     int get_colors_calls;
     int init_custom_calls;
+    UINT expect_n;
+    const WICColor *last_init_ptr;
 } MockWicPalette;
 
 static HRESULT STDMETHODCALLTYPE mwp_qi(IWICPalette *p, REFIID r, void **o)
@@ -675,8 +677,10 @@ static HRESULT STDMETHODCALLTYPE mwp_init_custom(IWICPalette *iface, WICColor *c
 {
     MockWicPalette *p = (MockWicPalette *)iface;
     p->init_custom_calls++;
-    CHECK(n == 4, "wic: InitializeCustom n=%u", n);
-    check_guest_buf(c, "wic: wic_palette_set InitializeCustom colors");
+    p->last_init_ptr = c;
+    CHECK(n == p->expect_n, "wic: InitializeCustom n=%u (want %u)", n, p->expect_n);
+    if (n) check_guest_buf(c, "wic: wic_palette_set InitializeCustom colors");
+    else CHECK(c == NULL, "wic: wic_palette_set n==0 must pass NULL, got=%p", c);
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE mwp_init_bmp(IWICPalette *p, IWICBitmapSource *s, UINT c, BOOL t) { (void)p; (void)s; (void)c; (void)t; return E_NOTIMPL; }
@@ -705,6 +709,7 @@ typedef struct {
     LONG refs;
     int copy_calls;
     const char *tag;
+    int throw_on_copy;
 } MockWicSrc;
 
 static HRESULT STDMETHODCALLTYPE mws_qi(IWICBitmapSource *s, REFIID r, void **o)
@@ -726,6 +731,7 @@ static HRESULT STDMETHODCALLTYPE mws_copy(IWICBitmapSource *iface, const WICRect
     (void)rc; (void)stride;
     s->copy_calls++;
     check_guest_buf(buf, s->tag);
+    if (s->throw_on_copy) RaiseException(0xE0001440u, 0, 0, NULL);
     memset(buf, 0x5A, cb);
     return S_OK;
 }
@@ -803,7 +809,7 @@ static void test_wic(void)
     if (!fac) return;
 
     /* 5a. wic_palette_get (IWICPalette::InitializeFromPalette) */
-    MockWicPalette mpal = { &g_mwp_vtbl, 1, 0, 0 };
+    MockWicPalette mpal = { &g_mwp_vtbl, 1, 0, 0, 4, NULL };
     IWICPalette *pal = NULL;
     hr = IWICImagingFactory_CreatePalette(fac, &pal);
     CHECK(SUCCEEDED(hr) && pal != NULL, "CreatePalette hr=%#lx", (unsigned long)hr);
@@ -812,23 +818,44 @@ static void test_wic(void)
         CHECK(SUCCEEDED(hr) && mpal.get_colors_calls == 1,
               "InitializeFromPalette hr=%#lx calls=%d", (unsigned long)hr, mpal.get_colors_calls);
 
-        /* 5b. wic_palette_set (Bitmap::CopyPalette -> guest IWICPalette::InitializeCustom) */
+        /* 5b. wic_palette_set (Bitmap::CopyPalette -> guest IWICPalette::InitializeCustom, non-empty & empty n==0) */
         IWICBitmap *ibmp = NULL;
         hr = IWICImagingFactory_CreateBitmap(fac, 2, 2, &GUID_WICPixelFormat8bppIndexed, WICBitmapCacheOnLoad, &ibmp);
         CHECK(SUCCEEDED(hr) && ibmp != NULL, "CreateBitmap indexed hr=%#lx", (unsigned long)hr);
         if (ibmp) {
+            mpal.expect_n = 0;
+            hr = IWICBitmap_CopyPalette(ibmp, (IWICPalette *)&mpal);
+            CHECK(SUCCEEDED(hr) && mpal.init_custom_calls == 1 && mpal.last_init_ptr == NULL,
+                  "Bitmap::CopyPalette empty hr=%#lx calls=%d ptr=%p", (unsigned long)hr, mpal.init_custom_calls, mpal.last_init_ptr);
+            mpal.expect_n = 4;
             hr = IWICBitmap_SetPalette(ibmp, pal);
             CHECK(SUCCEEDED(hr), "Bitmap::SetPalette hr=%#lx", (unsigned long)hr);
             hr = IWICBitmap_CopyPalette(ibmp, (IWICPalette *)&mpal);
-            CHECK(SUCCEEDED(hr) && mpal.init_custom_calls == 1,
+            CHECK(SUCCEEDED(hr) && mpal.init_custom_calls == 2,
                   "Bitmap::CopyPalette hr=%#lx calls=%d", (unsigned long)hr, mpal.init_custom_calls);
             IWICBitmap_Release(ibmp);
         }
+
+        /* 5b2. wic_read_source (want == spf) via IWICPalette::InitializeFromBitmap + SEH unwind */
+        MockWicSrc rsrc = { &g_mws_vtbl, 1, 0, "wic: wic_read_source same-fmt gbuf", 0 };
+        hr = IWICPalette_InitializeFromBitmap(pal, (IWICBitmapSource *)&rsrc, 4, FALSE);
+        CHECK(SUCCEEDED(hr) && rsrc.copy_calls == 1,
+              "InitializeFromBitmap same-fmt hr=%#lx calls=%d", (unsigned long)hr, rsrc.copy_calls);
+        rsrc.throw_on_copy = 1;
+        g_veh_code = 0;
+        if (setjmp(g_veh_jmp) == 0) {
+            g_veh_armed = 1;
+            IWICPalette_InitializeFromBitmap(pal, (IWICBitmapSource *)&rsrc, 4, FALSE);
+            g_veh_armed = 0;
+        }
+        rsrc.throw_on_copy = 0;
+        CHECK(g_veh_code == 0xE0001440u, "wic_read_source same-fmt SEH unwind caught");
+
         IWICPalette_Release(pal);
     }
 
     /* 5c. Converter::CopyPixels -> guest IWICBitmapSource::CopyPixels */
-    MockWicSrc msrc = { &g_mws_vtbl, 1, 0, "wic: Converter::CopyPixels tmp" };
+    MockWicSrc msrc = { &g_mws_vtbl, 1, 0, "wic: Converter::CopyPixels tmp", 0 };
     IWICFormatConverter *conv = NULL;
     hr = IWICImagingFactory_CreateFormatConverter(fac, &conv);
     CHECK(SUCCEEDED(hr) && conv != NULL, "CreateFormatConverter hr=%#lx", (unsigned long)hr);

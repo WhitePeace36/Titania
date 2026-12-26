@@ -808,7 +808,7 @@ HRESULT wic_palette_set(IWICPalette_ *p, const WICColor *c, UINT n, DWORD type)
     }
     tt::UnwindUndo gc_undo(gc, [](void *x) { if (x) tt_heap_free(x); });
     HRESULT hr;
-    { tt::AppCall app; hr = p->InitializeCustom(gc ? gc : c, n); }
+    { tt::AppCall app; hr = p->InitializeCustom(gc, n); }
     gc_undo.end();
     if (gc) tt_heap_free(gc);
     if (SUCCEEDED(hr) && type != WICBitmapPaletteTypeCustom) {
@@ -877,16 +877,18 @@ HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, wic_buf &out
     UINT sstride = (UINT)sstride64;
     if (want == spf) {
         stride = sstride;
-        if (!out.alloc(ssize)) return E_OUTOFMEMORY;
         if (w && h) {
             BYTE *gbuf = (BYTE *)tt_heap_alloc(ssize ? ssize : 1, true);
             if (!gbuf) return E_OUTOFMEMORY;
             tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free);
             { tt::AppCall app; hr = src->CopyPixels(&r, stride, (UINT)ssize, gbuf); }
-            if (SUCCEEDED(hr) && ssize) memcpy(out.p, gbuf, ssize);
+            if (FAILED(hr)) { gbuf_undo.end(); tt_heap_free(gbuf); return hr; }
+            if (!out.alloc(ssize)) { gbuf_undo.end(); tt_heap_free(gbuf); return E_OUTOFMEMORY; }
+            if (ssize) memcpy(out.p, gbuf, ssize);
             gbuf_undo.end();
             tt_heap_free(gbuf);
-            if (FAILED(hr)) return hr;
+        } else if (!out.alloc(ssize)) {
+            return E_OUTOFMEMORY;
         }
         if (pal) *pal = spal;
         return S_OK;
