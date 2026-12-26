@@ -16482,3 +16482,13 @@ src/winhttp.cpp                      ^test_p135_netodbc_1440\b
 src/wininet.cpp                      ^test_p135_netodbc_1440\b
 src/odbc32.cpp                       ^test_p135_netodbc_1440\b
 tests/test_p135_netodbc_1440.c       ^test_p135_netodbc_1440\b
+# test_p135_olecry_1440: Post-Push-135 OLE/ORPC/Crypto/Wintrust/Audit tail
+src/ole32_ext.cpp                    ^test_p135_olecry_1440\b
+src/oleaut32_ext.cpp                 ^test_p135_olecry_1440\b
+src/ole32_propset.cpp                ^test_p135_olecry_1440\b
+src/orpc.cpp                         ^test_p135_olecry_1440\b
+src/crypt32.cpp                      ^test_p135_olecry_1440\b
+src/crypt32_ext.cpp                  ^test_p135_olecry_1440\b
+src/wintrust_cat.cpp                 ^test_p135_olecry_1440\b
+src/eat_grouped_sat.cpp              ^test_p135_olecry_1440\b
+tests/test_p135_olecry_1440.c        ^test_p135_olecry_1440\b

@@ -2019,8 +2019,9 @@ static WINAPI HRESULT tt_StgCreatePropSetStg(IStorage *stg, DWORD reserved, void
     if (!stg) return E_INVALIDARG;
     if (reserved > 1) return cfb::STG_E_INVALIDPARAMETER;
     if (!tt_probe_com_slots(stg, {0}, false)) return E_POINTER;
+    GUID giid = IID_IPropertySetStorage;
     tt::AppCall app;
-    return stg->QueryInterface(IID_IPropertySetStorage, out);
+    return stg->QueryInterface(giid, out);
 }
 
 /* the stream of a set on `unk`: itself (simple) or the "CONTENTS" stream of a storage */
@@ -2031,7 +2032,8 @@ static HRESULT set_stream(tt::IUnknown *unk, DWORD flags, bool create, IStream *
     if (flags & PROPSETFLAG_NONSIMPLE) {
         IStorage *st = nullptr;
         HRESULT hr;
-        { tt::AppCall app; hr = unk->QueryInterface(IID_IStorage, (void **)&st); }
+        GUID giid = IID_IStorage;
+        { tt::AppCall app; hr = unk->QueryInterface(giid, (void **)&st); }
         if (hr < 0 || !st) return hr < 0 ? hr : E_NOINTERFACE;
         if (!tt_probe_com_slots(st, { 1u, 2u, create ? 3u : 4u }, false)) { tt::com_release_safe(st); return E_POINTER; }
         tt::UnwindUndo st_u(st, unwind_release_unk);
@@ -2060,7 +2062,8 @@ static HRESULT set_stream(tt::IUnknown *unk, DWORD flags, bool create, IStream *
         return S_OK;
     }
     HRESULT hr;
-    { tt::AppCall app; hr = unk->QueryInterface(IID_IStream, (void **)s); }
+    GUID giid = IID_IStream;
+    { tt::AppCall app; hr = unk->QueryInterface(giid, (void **)s); }
     if (hr < 0 || !*s) return hr < 0 ? hr : E_NOINTERFACE;
     if (!tt_probe_com_slots(*s, {1, 2}, false)) {
         tt::com_release_safe(*s);

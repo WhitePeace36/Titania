@@ -5,6 +5,8 @@
 #include "crypt_int.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/reg_list.h"
@@ -73,13 +75,13 @@ static bool extract_sys_store(const void *pv, DWORD flags, HANDLE &root_out, std
         CERT_SYS_RELOC_PARA_ rp{};
         memcpy(&rp, pv, sizeof rp);
         size_t len = 0;
-        if (!rp.pwszSystemStore || !tt_safe_cwcsnlen(rp.pwszSystemStore, 512, &len) || len == 0) return false;
+        if (!rp.pwszSystemStore || !tt_peek_len(rp.pwszSystemStore, &len) || len == 0) return false;
         root_out = rp.hKeyBase ? rp.hKeyBase : sys_store_root(flags);
         path_out = w2u(rp.pwszSystemStore);
         return true;
     }
     size_t len = 0;
-    if (!tt_safe_cwcsnlen((const WCHAR *)pv, 512, &len) || len == 0) return false;
+    if (!tt_peek_len((const WCHAR *)pv, &len) || len == 0) return false;
     root_out = sys_store_root(flags);
     path_out = system_store_key(loc, w2u((const WCHAR *)pv));
     return true;
@@ -306,7 +308,7 @@ std::vector<size_t> g_asn1_mod_free_slots;
 static WINAPI BOOL tt_CertAddEncodedCertificateToSystemStoreW(const WCHAR *store_name, const BYTE *der, DWORD cb)
 {
     size_t len = 0;
-    if (!store_name || !tt_safe_cwcsnlen(store_name, 512, &len) || len == 0) return fail(E_INVALIDARG_);
+    if (!store_name || !tt_peek_len(store_name, &len) || len == 0) return fail(E_INVALIDARG_);
     auto open_sys = api<void *(WINAPI *)(ULONG_PTR, const WCHAR *)>("crypt32", "CertOpenSystemStoreW");
     auto add_enc = api<BOOL (WINAPI *)(void *, DWORD, const BYTE *, DWORD, DWORD, const CERT_CONTEXT **)>("crypt32", "CertAddEncodedCertificateToStore");
     auto close_st = api<BOOL (WINAPI *)(void *, DWORD)>("crypt32", "CertCloseStore");
@@ -324,7 +326,7 @@ static WINAPI BOOL tt_CertAddEncodedCertificateToSystemStoreA(const char *store_
 {
     if (!store_name) { tt_set_last_error(0); return FALSE; }
     size_t len = 0;
-    if (!tt_safe_cstrnlen(store_name, 512, &len) || len == 0) return fail(E_INVALIDARG_);
+    if (!tt_peek_len(store_name, &len) || len == 0) return fail(E_INVALIDARG_);
     tt::A16 w(store_name);
     return tt_CertAddEncodedCertificateToSystemStoreW(w.c_str(), der, cb);
 }
@@ -353,7 +355,7 @@ static WINAPI BOOL tt_CertUnregisterSystemStore(const void *store, DWORD flags)
 {
     if (!(flags & CERT_SYS_STORE_RELOCATE_FLAG_)) {
         size_t len = 0;
-        if (store && !tt_safe_cwcsnlen((const WCHAR *)store, 512, &len)) return fail(ERROR_FILE_NOT_FOUND);
+        if (store && !tt_peek_len((const WCHAR *)store, &len)) return fail(ERROR_FILE_NOT_FOUND);
         typedef void *(WINAPI *open_t)(const char *, DWORD, ULONG_PTR, DWORD, const void *);
         api<open_t>("crypt32", "CertOpenStore")((const char *)10 /* CERT_STORE_PROV_SYSTEM_W */, 0, 0, (flags & CERT_SYS_STORE_LOC_MASK_) | 0x10 /* CERT_STORE_DELETE_FLAG */, store);
         if (tt_get_last_error()) return FALSE;
@@ -437,7 +439,7 @@ static WINAPI BOOL tt_CertRegisterPhysicalStore(const void *sys_store, DWORD fla
 static WINAPI BOOL tt_CertUnregisterPhysicalStore(const void *sys_store, DWORD flags, const WCHAR *phys_name)
 {
     size_t plen = 0;
-    if (phys_name && !tt_safe_cwcsnlen(phys_name, 256, &plen)) return fail(ERROR_FILE_NOT_FOUND);
+    if (phys_name && !tt_peek_len(phys_name, &plen)) return fail(ERROR_FILE_NOT_FOUND);
     const bool reloc = flags & CERT_SYS_STORE_RELOCATE_FLAG_;
     if (!reloc && (!sys_store || (tt_mem_readable(sys_store, 2) && !*(const WCHAR *)sys_store))) return fail(E_INVALIDARG_);
     HANDLE root = nullptr;
@@ -476,97 +478,131 @@ static WINAPI BOOL tt_CertEnumPhysicalStore(const void *sys_store, DWORD flags, 
 {
     if (!cb) return fail(ERROR_FILE_NOT_FOUND);
     if (!tt_code_callable((const void *)cb)) return fail(ERROR_INVALID_PARAMETER);
-    HANDLE root = nullptr;
-    std::string sub;
-    if (!extract_sys_store(sys_store, flags, root, sub)) return fail(ERROR_FILE_NOT_FOUND);
 
     struct phys_rec {
         std::vector<WCHAR> name;
         std::string prov_str;
-        std::vector<BYTE> open_params;
+        tt::TryBuf open_params;
         CERT_PHYS_STORE_INFO_ info;
     };
     auto *recs_p = new (std::nothrow) std::vector<phys_rec>();
     if (!recs_p) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    tt::UnwindUndo recs_undo(recs_p, [](void *p) { delete (std::vector<phys_rec> *)p; }, false);
-    auto &recs = *recs_p;
-
-    /* Always include the .Default registry physical store */
     {
-        phys_rec def{};
-        def.name = u2w(".Default");
-        def.info.cbSize = sizeof(def.info);
-        def.info.pszOpenStoreProvider = (const char *)13 /* CERT_STORE_PROV_SYSTEM_REGISTRY_W */;
-        def.info.dwPriority = 0;
-        recs.push_back(std::move(def));
-    }
+        HANDLE root = nullptr;
+        std::string sub;
+        if (!extract_sys_store(sys_store, flags, root, sub)) { delete recs_p; return fail(ERROR_FILE_NOT_FOUND); }
+        auto &recs = *recs_p;
 
-    typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
-    typedef LONG (WINAPI *rq_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
-    typedef LONG (WINAPI *rc_t)(HANDLE);
-    auto ropen = api<ro_t>("advapi32", "RegOpenKeyExW");
-    auto rquery = api<rq_t>("advapi32", "RegQueryValueExW");
-    auto rclose = api<rc_t>("advapi32", "RegCloseKey");
-    if (ropen && rclose) {
-        std::vector<WCHAR> wphys = u2w(sub + "\\PhysicalStores");
-        HANDLE hk = nullptr;
-        std::vector<std::u16string> names;
-        if (!ropen(root, wphys.data(), 0, 0x20019, &hk)) tt_reg_list_keys(hk, names);
-        /* (a key that may not be read: as if it had none; Windows' answer is not recorded) */
-        if (hk) {
-            for (auto &n : names) {
-                const WCHAR *nm = (const WCHAR *)n.c_str();
-                if (!wicmp(nm, (const WCHAR *)u".Default")) continue;
-                phys_rec r{};
-                r.name.assign(nm, nm + n.size() + 1);
-                r.info.cbSize = sizeof(r.info);
-                r.info.pszOpenStoreProvider = (const char *)13;
-                HANDLE sk = nullptr;
-                if (rquery && ropen(hk, nm, 0, 0x20019, &sk) == 0 && sk) {
-                    DWORD t = 0, cb_sz = sizeof(DWORD);
-                    rquery(sk, (const WCHAR *)u"OpenFlags", nullptr, &t, (BYTE *)&r.info.dwOpenFlags, &cb_sz);
-                    cb_sz = sizeof(DWORD);
-                    rquery(sk, (const WCHAR *)u"Flags", nullptr, &t, (BYTE *)&r.info.dwFlags, &cb_sz);
-                    cb_sz = sizeof(DWORD);
-                    rquery(sk, (const WCHAR *)u"Priority", nullptr, &t, (BYTE *)&r.info.dwPriority, &cb_sz);
-                    cb_sz = sizeof(DWORD);
-                    rquery(sk, (const WCHAR *)u"OpenEncodingType", nullptr, &t, (BYTE *)&r.info.dwOpenEncodingType, &cb_sz);
-                    cb_sz = 0;
-                    if (rquery(sk, (const WCHAR *)u"OpenStoreProvider", nullptr, &t, nullptr, &cb_sz) == 0 && cb_sz > 0 && cb_sz <= 1024) {
-                        if (t == 4 && cb_sz == sizeof(DWORD)) {
-                            DWORD pid = 0;
-                            if (rquery(sk, (const WCHAR *)u"OpenStoreProvider", nullptr, &t, (BYTE *)&pid, &cb_sz) == 0 && pid)
-                                r.info.pszOpenStoreProvider = (const char *)(uintptr_t)pid;
-                        } else if (t == 1 && cb_sz >= 2) {
-                            std::vector<WCHAR> wbuf(cb_sz / 2 + 2, 0);   /* (cb_sz may be odd) */
-                            if (rquery(sk, (const WCHAR *)u"OpenStoreProvider", nullptr, &t, (BYTE *)wbuf.data(), &cb_sz) == 0)
-                                r.prov_str = w2u(wbuf.data());
+        /* Always include the .Default registry physical store */
+        {
+            phys_rec def{};
+            def.name = u2w(".Default");
+            def.info.cbSize = sizeof(def.info);
+            def.info.pszOpenStoreProvider = (const char *)13 /* CERT_STORE_PROV_SYSTEM_REGISTRY_W */;
+            def.info.dwPriority = 0;
+            recs.push_back(std::move(def));
+        }
+
+        typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+        typedef LONG (WINAPI *rq_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+        typedef LONG (WINAPI *rc_t)(HANDLE);
+        auto ropen = api<ro_t>("advapi32", "RegOpenKeyExW");
+        auto rquery = api<rq_t>("advapi32", "RegQueryValueExW");
+        auto rclose = api<rc_t>("advapi32", "RegCloseKey");
+        if (ropen && rclose) {
+            std::vector<WCHAR> wphys = u2w(sub + "\\PhysicalStores");
+            HANDLE hk = nullptr;
+            std::vector<std::u16string> names;
+            if (!ropen(root, wphys.data(), 0, 0x20019, &hk)) tt_reg_list_keys(hk, names);
+            /* (a key that may not be read: as if it had none; Windows' answer is not recorded) */
+            if (hk) {
+                for (auto &n : names) {
+                    const WCHAR *nm = (const WCHAR *)n.c_str();
+                    if (!wicmp(nm, (const WCHAR *)u".Default")) continue;
+                    phys_rec r{};
+                    r.name.assign(nm, nm + n.size() + 1);
+                    r.info.cbSize = sizeof(r.info);
+                    r.info.pszOpenStoreProvider = (const char *)13;
+                    HANDLE sk = nullptr;
+                    if (rquery && ropen(hk, nm, 0, 0x20019, &sk) == 0 && sk) {
+                        DWORD t = 0, cb_sz = sizeof(DWORD);
+                        rquery(sk, (const WCHAR *)u"OpenFlags", nullptr, &t, (BYTE *)&r.info.dwOpenFlags, &cb_sz);
+                        cb_sz = sizeof(DWORD);
+                        rquery(sk, (const WCHAR *)u"Flags", nullptr, &t, (BYTE *)&r.info.dwFlags, &cb_sz);
+                        cb_sz = sizeof(DWORD);
+                        rquery(sk, (const WCHAR *)u"Priority", nullptr, &t, (BYTE *)&r.info.dwPriority, &cb_sz);
+                        cb_sz = sizeof(DWORD);
+                        rquery(sk, (const WCHAR *)u"OpenEncodingType", nullptr, &t, (BYTE *)&r.info.dwOpenEncodingType, &cb_sz);
+                        cb_sz = 0;
+                        if (rquery(sk, (const WCHAR *)u"OpenStoreProvider", nullptr, &t, nullptr, &cb_sz) == 0 && cb_sz > 0) {
+                            if (t == 4 && cb_sz == sizeof(DWORD)) {
+                                DWORD pid = 0;
+                                if (rquery(sk, (const WCHAR *)u"OpenStoreProvider", nullptr, &t, (BYTE *)&pid, &cb_sz) == 0 && pid)
+                                    r.info.pszOpenStoreProvider = (const char *)(uintptr_t)pid;
+                            } else if (t == 1 && cb_sz >= 2) {
+                                size_t wcnt = (size_t)cb_sz / 2u + 2u;
+                                WCHAR *wbuf = (WCHAR *)calloc(wcnt, sizeof(WCHAR));
+                                if (wbuf) {
+                                    if (rquery(sk, (const WCHAR *)u"OpenStoreProvider", nullptr, &t, (BYTE *)wbuf, &cb_sz) == 0)
+                                        r.prov_str = w2u(wbuf);
+                                    free(wbuf);
+                                }
+                            }
                         }
+                        cb_sz = 0;
+                        if (rquery(sk, (const WCHAR *)u"OpenParameters", nullptr, &t, nullptr, &cb_sz) == 0 && cb_sz > 0) {
+                            BYTE *pbuf = (BYTE *)malloc(cb_sz);
+                            if (pbuf) {
+                                if (rquery(sk, (const WCHAR *)u"OpenParameters", nullptr, &t, pbuf, &cb_sz) == 0 && cb_sz > 0)
+                                    r.open_params.append(pbuf, cb_sz);
+                                free(pbuf);
+                            }
+                        }
+                        rclose(sk);
                     }
-                    cb_sz = 0;
-                    if (rquery(sk, (const WCHAR *)u"OpenParameters", nullptr, &t, nullptr, &cb_sz) == 0 && cb_sz > 0 && cb_sz <= 65536) {
-                        r.open_params.resize(cb_sz);
-                        if (rquery(sk, (const WCHAR *)u"OpenParameters", nullptr, &t, r.open_params.data(), &cb_sz) == 0)
-                            r.open_params.resize(cb_sz);
-                        else
-                            r.open_params.clear();
-                    }
-                    rclose(sk);
+                    recs.push_back(std::move(r));
                 }
-                recs.push_back(std::move(r));
+                rclose(hk);
             }
-            rclose(hk);
         }
     }
 
+    tt::UnwindUndo recs_undo(recs_p, [](void *p) { delete (std::vector<phys_rec> *)p; }, true);
+    auto &recs = *recs_p;
     for (auto &r : recs) {
-        if (!r.prov_str.empty()) r.info.pszOpenStoreProvider = r.prov_str.c_str();
-        if (!r.open_params.empty()) {
-            r.info.OpenParameters.cbData = (DWORD)r.open_params.size();
-            r.info.OpenParameters.pbData = r.open_params.data();
+        auto align8 = [](size_t v) -> size_t { return (v + 7u) & ~(size_t)7u; };
+        size_t info_sz = align8(sizeof(CERT_PHYS_STORE_INFO_));
+        size_t name_bytes = 0, prov_bytes = r.prov_str.empty() ? 0 : (r.prov_str.size() + 1u);
+        size_t total = info_sz, name_off = 0, prov_off = 0, params_off = 0;
+        if (!tt::checked_mul(r.name.size(), sizeof(WCHAR), &name_bytes) ||
+            !tt::checked_add(total, align8(name_bytes), &total) ||
+            !tt::checked_add(total, align8(prov_bytes), &total) ||
+            !tt::checked_add(total, r.open_params.size(), &total)) {
+            recs_undo.end(); delete recs_p; return fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        BYTE *gbuf = (BYTE *)tt_heap_alloc(total, true);
+        if (!gbuf) { recs_undo.end(); delete recs_p; return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, false);
+        auto *ginfo = (CERT_PHYS_STORE_INFO_ *)gbuf;
+        *ginfo = r.info;
+        name_off = info_sz;
+        WCHAR *gname = (WCHAR *)(gbuf + name_off);
+        memcpy(gname, r.name.data(), name_bytes);
+        prov_off = name_off + align8(name_bytes);
+        if (prov_bytes) {
+            memcpy(gbuf + prov_off, r.prov_str.c_str(), prov_bytes);
+            ginfo->pszOpenStoreProvider = (const char *)(gbuf + prov_off);
+        }
+        params_off = prov_off + align8(prov_bytes);
+        if (r.open_params.size()) {
+            memcpy(gbuf + params_off, r.open_params.data(), r.open_params.size());
+            ginfo->OpenParameters.cbData = (DWORD)r.open_params.size();
+            ginfo->OpenParameters.pbData = gbuf + params_off;
         }
         BOOL cont;
-        { tt::AppCall app; cont = cb(sys_store, flags, r.name.data(), &r.info, nullptr, arg); }
+        { tt::AppCall app; cont = cb(sys_store, flags, gname, ginfo, nullptr, arg); }
+        gbuf_undo.end();
+        tt_heap_free(gbuf);
         if (!cont) {
             recs_undo.end();
             delete recs_p;
@@ -824,20 +860,28 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
         return fail(E_INVALIDARG_);
     BLOB kid;
     memcpy(&kid, key_id, sizeof kid);
-    if (kid.cbData == 0 || kid.cbData > 1024 || !kid.pbData ||
-        !tt_mem_readable(kid.pbData, kid.cbData))
+    if (kid.cbData == 0 || !kid.pbData || !tt_mem_readable(kid.pbData, kid.cbData))
         return fail(E_INVALIDARG_);
     if (computer) {
         size_t clen = 0;
-        if (!tt_safe_wcsnlen(computer, 260, &clen)) return fail(E_INVALIDARG_);
+        if (!tt_peek_len(computer, &clen)) return fail(E_INVALIDARG_);
     }
+    size_t hex_len = 0;
+    if (!tt::checked_mul((size_t)kid.cbData, (size_t)2u, &hex_len))
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
+    tt::TryBuf kid_snap;
+    if (!kid_snap.append(kid.pbData, kid.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
     static const char hx[] = "0123456789ABCDEF";
-    std::string id_hex;
-    id_hex.reserve((size_t)kid.cbData * 2u);
-    for (DWORD i = 0; i < kid.cbData; i++) {
-        id_hex.push_back(hx[kid.pbData[i] >> 4]);
-        id_hex.push_back(hx[kid.pbData[i] & 15]);
+    char *hex_buf = (char *)malloc(hex_len + 1u);
+    if (!hex_buf) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    const BYTE *kbp = (const BYTE *)kid_snap.data();
+    for (size_t i = 0; i < kid_snap.size(); i++) {
+        hex_buf[i * 2] = hx[kbp[i] >> 4];
+        hex_buf[i * 2 + 1] = hx[kbp[i] & 15];
     }
+    hex_buf[hex_len] = 0;
+    std::string id_hex(hex_buf, hex_len);
+    free(hex_buf);
     keyid_name k{ flags & 0x00FF0000u, id_hex };
 
     /* Registry persistence path under SystemCertificates\Keys\<id_hex> */
@@ -882,8 +926,8 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
         KEY_PROV_INFO kpi{};
         memcpy(&kpi, data, sizeof kpi);
         size_t clen = 0, plen = 0;
-        if (kpi.pwszContainerName && !tt_safe_cwcsnlen(kpi.pwszContainerName, 1024, &clen)) return fail(E_INVALIDARG_);
-        if (kpi.pwszProvName && !tt_safe_cwcsnlen(kpi.pwszProvName, 1024, &plen)) return fail(E_INVALIDARG_);
+        if (kpi.pwszContainerName && !tt_peek_len(kpi.pwszContainerName, &clen)) return fail(E_INVALIDARG_);
+        if (kpi.pwszProvName && !tt_peek_len(kpi.pwszProvName, &plen)) return fail(E_INVALIDARG_);
         size_t pp_bytes = 0;
         if (kpi.cProvParam > 0 && (!kpi.rgProvParam || !tt::checked_mul((size_t)kpi.cProvParam, sizeof(KEY_PROV_PARAM), &pp_bytes) ||
                                    !tt_mem_readable(kpi.rgProvParam, pp_bytes)))
@@ -1471,7 +1515,7 @@ static WINAPI BOOL tt_I_CryptReadTrustedPublisherDWORDValueFromRegistry(const WC
     if (!val || !tt_mem_writable(val, sizeof(DWORD))) return fail(E_INVALIDARG_);
     *val = 0;
     size_t nlen = 0;
-    if (!name || !tt_safe_cwcsnlen(name, 256, &nlen) || nlen == 0) return fail(ERROR_FILE_NOT_FOUND);
+    if (!name || !tt_peek_len(name, &nlen) || nlen == 0) return fail(ERROR_FILE_NOT_FOUND);
     typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *rq_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *rc_t)(HANDLE);
@@ -1762,6 +1806,35 @@ static WINAPI BOOL tt_CryptCreateAsyncHandle(DWORD dwFlags, void **phAsync)
     return TRUE;
 }
 
+static void invoke_async_free_staged(PFN_CRYPT_ASYNC_PARAM_FREE_FUNC_ pfn, bool is_int,
+                                     ULONG_PTR int_oid, const char *str_oid, size_t str_len, void *pv)
+{
+    if (is_int) {
+        tt::AppCall app;
+        pfn((const char *)int_oid, pv);
+        return;
+    }
+    if (str_len < 256) {
+        char goid[256];
+        memcpy(goid, str_oid, str_len);
+        goid[str_len] = 0;
+        tt::AppCall app;
+        pfn(goid, pv);
+        return;
+    }
+    char *goid = (char *)tt_heap_alloc(str_len + 1u, false);
+    if (!goid) return;
+    memcpy(goid, str_oid, str_len);
+    goid[str_len] = 0;
+    tt::UnwindUndo oid_undo(goid, tt_heap_free, false);
+    {
+        tt::AppCall app;
+        pfn(goid, pv);
+    }
+    oid_undo.end();
+    tt_heap_free(goid);
+}
+
 static WINAPI BOOL tt_CryptCloseAsyncHandle(void *hAsync)
 {
     crypt_async_handle *h = nullptr;
@@ -1780,11 +1853,8 @@ static WINAPI BOOL tt_CryptCloseAsyncHandle(void *hAsync)
     /* h is now unreachable from g_async_handles; keep it alive until callbacks finish and delete on SEH unwind too */
     tt::UnwindUndo h_undo(h, [](void *p) { delete (crypt_async_handle *)p; }, true);
     for (auto &it : h->params) {
-        if (it.pfn_free && tt_code_callable((const void *)it.pfn_free)) {
-            const char *oid_ptr = it.is_int_oid ? (const char *)it.int_oid : it.str_oid.c_str();
-            tt::AppCall app;
-            it.pfn_free(oid_ptr, it.pv);
-        }
+        if (it.pfn_free && tt_code_callable((const void *)it.pfn_free))
+            invoke_async_free_staged(it.pfn_free, it.is_int_oid, it.int_oid, it.str_oid.c_str(), it.str_oid.size(), it.pv);
     }
     h_undo.end();
     delete h;
@@ -1793,40 +1863,70 @@ static WINAPI BOOL tt_CryptCloseAsyncHandle(void *hAsync)
 
 static WINAPI BOOL tt_CryptSetAsyncParam(void *hAsync, const char *pszParamOid, void *pvParam, void *pfnFree)
 {
-    bool is_int = false; ULONG_PTR iv = 0; std::string sv;
-    if (!hAsync || !async_oid_parse(pszParamOid, is_int, iv, sv)) return fail(E_INVALIDARG_);
-    if (pfnFree && !tt_code_callable(pfnFree)) return fail(ERROR_INVALID_PARAMETER);
-    async_param_item old_item{};
-    bool had_old = false;
+    PFN_CRYPT_ASYNC_PARAM_FREE_FUNC_ old_pfn = nullptr;
+    void *old_pv = nullptr;
+    bool old_is_int = true;
+    ULONG_PTR old_int_oid = 0;
+    char old_small_oid[256] = {};
+    char *old_heap_oid = nullptr;
     {
-        tt::ScopedLock lk(g_async_lock);
-        crypt_async_handle *h = async_find_locked(hAsync);
-        if (!h) return fail(E_INVALIDARG_);
-        tt::ScopedLock hlk(h->lock);
-        for (auto &it : h->params) {
-            if (async_oid_eq(it, is_int, iv, sv)) {
-                old_item = it;
-                had_old = true;
-                it.pv = pvParam;
-                it.pfn_free = (PFN_CRYPT_ASYNC_PARAM_FREE_FUNC_)pfnFree;
-                break;
+        bool is_int = false; ULONG_PTR iv = 0; std::string sv;
+        if (!hAsync || !async_oid_parse(pszParamOid, is_int, iv, sv)) return fail(E_INVALIDARG_);
+        if (pfnFree && !tt_code_callable(pfnFree)) return fail(ERROR_INVALID_PARAMETER);
+        async_param_item old_item{};
+        bool had_old = false;
+        {
+            tt::ScopedLock lk(g_async_lock);
+            crypt_async_handle *h = async_find_locked(hAsync);
+            if (!h) return fail(E_INVALIDARG_);
+            tt::ScopedLock hlk(h->lock);
+            for (auto &it : h->params) {
+                if (async_oid_eq(it, is_int, iv, sv)) {
+                    old_item = it;
+                    had_old = true;
+                    it.pv = pvParam;
+                    it.pfn_free = (PFN_CRYPT_ASYNC_PARAM_FREE_FUNC_)pfnFree;
+                    break;
+                }
+            }
+            if (!had_old) {
+                async_param_item ni;
+                ni.is_int_oid = is_int;
+                ni.int_oid = iv;
+                ni.str_oid = std::move(sv);
+                ni.pv = pvParam;
+                ni.pfn_free = (PFN_CRYPT_ASYNC_PARAM_FREE_FUNC_)pfnFree;
+                h->params.push_back(std::move(ni));
             }
         }
-        if (!had_old) {
-            async_param_item ni;
-            ni.is_int_oid = is_int;
-            ni.int_oid = iv;
-            ni.str_oid = std::move(sv);
-            ni.pv = pvParam;
-            ni.pfn_free = (PFN_CRYPT_ASYNC_PARAM_FREE_FUNC_)pfnFree;
-            h->params.push_back(std::move(ni));
+        if (had_old && old_item.pfn_free && old_item.pv != pvParam &&
+            tt_code_callable((const void *)old_item.pfn_free)) {
+            old_pfn = old_item.pfn_free;
+            old_pv = old_item.pv;
+            old_is_int = old_item.is_int_oid;
+            old_int_oid = old_item.int_oid;
+            if (!old_is_int) {
+                if (old_item.str_oid.size() < sizeof(old_small_oid)) {
+                    memcpy(old_small_oid, old_item.str_oid.c_str(), old_item.str_oid.size() + 1u);
+                } else {
+                    old_heap_oid = (char *)tt_heap_alloc(old_item.str_oid.size() + 1u, false);
+                    if (old_heap_oid) memcpy(old_heap_oid, old_item.str_oid.c_str(), old_item.str_oid.size() + 1u);
+                    else old_pfn = nullptr;
+                }
+            }
         }
     }
-    if (had_old && old_item.pfn_free && old_item.pv != pvParam &&
-        tt_code_callable((const void *)old_item.pfn_free)) {
-        const char *oid_ptr = old_item.is_int_oid ? (const char *)old_item.int_oid : old_item.str_oid.c_str();
-        tt::AppCall app;
-        old_item.pfn_free(oid_ptr, old_item.pv);
+    if (old_pfn) {
+        if (old_heap_oid) {
+            tt::UnwindUndo oid_undo(old_heap_oid, tt_heap_free, false);
+            { tt::AppCall app; old_pfn(old_heap_oid, old_pv); }
+            oid_undo.end();
+            tt_heap_free(old_heap_oid);
+        } else {
+            const char *oid_ptr = old_is_int ? (const char *)old_int_oid : old_small_oid;
+            tt::AppCall app;
+            old_pfn(oid_ptr, old_pv);
+        }
     }
     return TRUE;
 }
@@ -2468,79 +2568,130 @@ static WINAPI BOOL tt_CryptEnumKeyIdentifierProperties(const BLOB *key_id, DWORD
 {
     (void)reserved; (void)computer;
     if (!cb || !tt_code_callable((const void *)cb)) return fail(ERROR_INVALID_PARAMETER);
-    keyid_name one{ flags & 0x00FF0000u, std::string() };
-    if (key_id) {
-        if (!tt_mem_readable(key_id, sizeof *key_id)) return fail(ERROR_INVALID_PARAMETER);
-        BLOB kid{};
-        memcpy(&kid, key_id, sizeof kid);
-        if (kid.cbData && (!kid.pbData || !tt_mem_readable(kid.pbData, kid.cbData)))
-            return fail(ERROR_INVALID_PARAMETER);
-        std::vector<BYTE> kid_bytes;
-        if (kid.cbData) {
-            void *probe = malloc(kid.cbData);
-            if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
-            free(probe);
-            kid_bytes.resize(kid.cbData);
-            memcpy(kid_bytes.data(), kid.pbData, kid.cbData);
-        }
-        BLOB local_kid{ (DWORD)kid_bytes.size(), kid_bytes.empty() ? nullptr : kid_bytes.data() };
-        one.second = hex_blob(&local_kid);
-    }
     struct KeyIdEnumState {
         std::vector<std::pair<std::string, std::vector<keyid_prop>>> snap;
-        std::vector<BYTE> raw;
-        std::vector<DWORD> ids, lens;
-        std::vector<void *> datas;
     };
     auto *ks = new (std::nothrow) KeyIdEnumState();
     if (!ks) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    tt::UnwindUndo ks_undo(ks, [](void *p) { delete (KeyIdEnumState *)p; }, false);
-    auto &snap = ks->snap;
-    pthread_mutex_lock(&keyid_lock);
-    auto take = [&](const std::string &hex, const std::vector<keyid_prop> &props) {
-        std::vector<keyid_prop> sel;
-        for (const auto &p : props) if (!prop_id || p.id == prop_id) sel.push_back(p);
-        if (!prop_id || !sel.empty()) snap.emplace_back(hex, std::move(sel));
-    };
-    if (key_id) {
-        keyid_load_one_locked(one);
-        auto it = g_keyids.find(one);
-        DWORD err = it == g_keyids.end() ? ERROR_FILE_NOT_FOUND : keyid_corrupt(it->second) ? E_FILE_ERROR : 0;
-        if (err) { pthread_mutex_unlock(&keyid_lock); ks_undo.end(); delete ks; return fail(err); }
-        take(it->first.second, it->second);
-    } else {
-        keyid_load_all_locked(one.first);
-        for (const auto &e : g_keyids)
-            if (e.first.first == one.first && !keyid_corrupt(e.second)) take(e.first.second, e.second);
-    }
-    pthread_mutex_unlock(&keyid_lock);
-    for (auto &e : snap) {
-        ks->raw.clear();
-        ks->raw.reserve(e.first.size() / 2);
-        for (size_t i = 0; i + 1 < e.first.size(); i += 2) {
-            unsigned v = 0;
-            sscanf(e.first.c_str() + i, "%2x", &v);
-            ks->raw.push_back((BYTE)v);
+    {
+        keyid_name one{ flags & 0x00FF0000u, std::string() };
+        if (key_id) {
+            if (!tt_mem_readable(key_id, sizeof *key_id)) { delete ks; return fail(ERROR_INVALID_PARAMETER); }
+            BLOB kid{};
+            memcpy(&kid, key_id, sizeof kid);
+            if (kid.cbData && (!kid.pbData || !tt_mem_readable(kid.pbData, kid.cbData))) {
+                delete ks; return fail(ERROR_INVALID_PARAMETER);
+            }
+            tt::TryBuf kid_bytes;
+            if (kid.cbData && !kid_bytes.append(kid.pbData, kid.cbData)) {
+                delete ks; return fail(ERROR_NOT_ENOUGH_MEMORY);
+            }
+            BLOB local_kid{ (DWORD)kid_bytes.size(), kid_bytes.size() ? (BYTE *)kid_bytes.data() : nullptr };
+            one.second = hex_blob(&local_kid);
         }
-        BLOB kb{ (DWORD)ks->raw.size(), ks->raw.data() };
-        ks->ids.clear(); ks->lens.clear(); ks->datas.clear();
-        for (auto &p : e.second) {
-            if (p.id == 2) {   /* the callback sees a CRYPT_KEY_PROV_INFO, not the stored form; it stays in p.data */
-                std::vector<BYTE> kpi;
+        auto &snap = ks->snap;
+        pthread_mutex_lock(&keyid_lock);
+        auto take = [&](const std::string &hex, const std::vector<keyid_prop> &props) {
+            std::vector<keyid_prop> sel;
+            for (const auto &p : props) if (!prop_id || p.id == prop_id) sel.push_back(p);
+            if (!prop_id || !sel.empty()) snap.emplace_back(hex, std::move(sel));
+        };
+        if (key_id) {
+            keyid_load_one_locked(one);
+            auto it = g_keyids.find(one);
+            DWORD err = it == g_keyids.end() ? ERROR_FILE_NOT_FOUND : keyid_corrupt(it->second) ? E_FILE_ERROR : 0;
+            if (err) { pthread_mutex_unlock(&keyid_lock); delete ks; return fail(err); }
+            take(it->first.second, it->second);
+        } else {
+            keyid_load_all_locked(one.first);
+            for (const auto &e : g_keyids)
+                if (e.first.first == one.first && !keyid_corrupt(e.second)) take(e.first.second, e.second);
+        }
+        pthread_mutex_unlock(&keyid_lock);
+    }
+    tt::UnwindUndo ks_undo(ks, [](void *p) { delete (KeyIdEnumState *)p; }, true);
+    auto align8 = [](size_t v) -> size_t { return (v + 7u) & ~(size_t)7u; };
+    for (auto &e : ks->snap) {
+        size_t raw_len = e.first.size() / 2u;
+        size_t nprops = 0;
+        size_t payload_total = 0;
+        /* Pre-size guest buffer for BLOB + raw + ids + datas + lens + all property payloads */
+        for (const auto &p : e.second) {
+            size_t plen = 0;
+            if (p.id == 2) {
                 DWORD n = 0;
                 if (!kpi_out(p.data, nullptr, &n)) continue;
-                kpi.resize(n);
-                if (!kpi_out(p.data, kpi.data(), &n)) continue;
-                p.data.swap(kpi);
+                plen = n;
+            } else {
+                plen = p.data.size();
             }
-            ks->ids.push_back(p.id);
-            ks->datas.push_back(p.data.empty() ? nullptr : p.data.data());
-            ks->lens.push_back((DWORD)p.data.size());
+            if (!tt::checked_add(payload_total, align8(plen), &payload_total)) {
+                ks_undo.end(); delete ks; return fail(ERROR_NOT_ENOUGH_MEMORY);
+            }
+            nprops++;
         }
-        if (ks->ids.empty() && !e.second.empty()) continue;   /* only an unreadable prop 2 was selected */
+        if (nprops == 0 && !e.second.empty()) continue;   /* only an unreadable prop 2 was selected */
+        size_t ids_bytes = 0, datas_bytes = 0, lens_bytes = 0;
+        size_t total = align8(sizeof(BLOB));
+        if (!tt::checked_add(total, align8(raw_len), &total) ||
+            !tt::checked_mul(nprops, sizeof(DWORD), &ids_bytes) ||
+            !tt::checked_mul(nprops, sizeof(void *), &datas_bytes) ||
+            !tt::checked_mul(nprops, sizeof(DWORD), &lens_bytes) ||
+            !tt::checked_add(total, align8(ids_bytes), &total) ||
+            !tt::checked_add(total, align8(datas_bytes), &total) ||
+            !tt::checked_add(total, align8(lens_bytes), &total) ||
+            !tt::checked_add(total, payload_total, &total)) {
+            ks_undo.end(); delete ks; return fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        BYTE *gbuf = (BYTE *)tt_heap_alloc(total, true);
+        if (!gbuf) { ks_undo.end(); delete ks; return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, false);
+        size_t off = 0;
+        BLOB *gkb = (BLOB *)(gbuf + off); off += align8(sizeof(BLOB));
+        BYTE *graw = gbuf + off; off += align8(raw_len);
+        for (size_t i = 0; i < raw_len; i++) {
+            unsigned v = 0;
+            sscanf(e.first.c_str() + i * 2u, "%2x", &v);
+            graw[i] = (BYTE)v;
+        }
+        gkb->cbData = (DWORD)raw_len;
+        gkb->pbData = raw_len ? graw : nullptr;
+        DWORD *gids = (DWORD *)(gbuf + off); off += align8(ids_bytes);
+        void **gdatas = (void **)(gbuf + off); off += align8(datas_bytes);
+        DWORD *glens = (DWORD *)(gbuf + off); off += align8(lens_bytes);
+        size_t idx = 0;
+        for (const auto &p : e.second) {
+            if (p.id == 2) {
+                DWORD n = 0;
+                if (!kpi_out(p.data, nullptr, &n)) continue;
+                BYTE *dst = gbuf + off;
+                DWORD n2 = n;
+                if (!kpi_out(p.data, dst, &n2)) continue;
+                gids[idx] = p.id;
+                gdatas[idx] = n2 ? (void *)dst : nullptr;
+                glens[idx] = n2;
+                off += align8(n);
+                idx++;
+            } else {
+                gids[idx] = p.id;
+                if (!p.data.empty()) {
+                    BYTE *dst = gbuf + off;
+                    memcpy(dst, p.data.data(), p.data.size());
+                    gdatas[idx] = dst;
+                    glens[idx] = (DWORD)p.data.size();
+                    off += align8(p.data.size());
+                } else {
+                    gdatas[idx] = nullptr;
+                    glens[idx] = 0;
+                }
+                idx++;
+            }
+        }
         /* PFN_CRYPT_ENUM_KEYID_PROP: (id, flags, pvReserved, pvArg, ...) (bug: arg went in pvReserved, the computer name in pvArg) */
         BOOL cont;
-        { tt::AppCall app; cont = cb(&kb, flags, nullptr, arg, (DWORD)ks->ids.size(), ks->ids.data(), ks->datas.data(), ks->lens.data()); }
+        { tt::AppCall app; cont = cb(gkb, flags, nullptr, arg, (DWORD)idx, idx ? gids : nullptr, idx ? gdatas : nullptr, idx ? glens : nullptr); }
+        gbuf_undo.end();
+        tt_heap_free(gbuf);
         if (!cont) {
             ks_undo.end();
             delete ks;
@@ -2581,8 +2732,12 @@ static WINAPI BOOL tt_CertEnumSystemStoreLocation(DWORD flags, void *arg,
         { u"LocalMachineEnterprise", CERT_SYS_STORE_LM_ENT_ },
     };
     for (const auto &l : locs) {
+        WCHAR gname[32] = {};
+        size_t k = 0;
+        while (l.name[k] && k + 1 < 32) { gname[k] = (WCHAR)l.name[k]; k++; }
+        gname[k] = 0;
         BOOL cont;
-        { tt::AppCall app; cont = cb((const WCHAR *)l.name, flags | l.loc, nullptr, arg); }
+        { tt::AppCall app; cont = cb(gname, flags | l.loc, nullptr, arg); }
         if (!cont) return FALSE;
     }
     return TRUE;
@@ -2695,7 +2850,7 @@ static WINAPI BOOL tt_CertIsWeakHash(DWORD type, const WCHAR *obj_id, DWORD chai
     (void)type; (void)chain_flags; (void)cert; (void)ts; (void)usage;
     if (!obj_id) return FALSE;
     size_t n = 0;
-    if (!tt_safe_cwcsnlen(obj_id, 256, &n)) return FALSE;
+    if (!tt_peek_len(obj_id, &n)) return FALSE;
     return is_weak_hash_name_or_oid(obj_id) ? TRUE : FALSE;
 }
 static WINAPI BOOL tt_CertIsStrongHashToSign(const void *sig_alg, const WCHAR *hash_alg, const CERT_CONTEXT *cert)
@@ -2703,7 +2858,7 @@ static WINAPI BOOL tt_CertIsStrongHashToSign(const void *sig_alg, const WCHAR *h
     (void)sig_alg; (void)cert;
     if (hash_alg) {
         size_t n = 0;
-        if (!tt_safe_cwcsnlen(hash_alg, 256, &n)) return fail(ERROR_INVALID_PARAMETER);
+        if (!tt_peek_len(hash_alg, &n)) return fail(ERROR_INVALID_PARAMETER);
         return is_weak_hash_name_or_oid(hash_alg) ? FALSE : TRUE;
     }
     return TRUE;
@@ -2762,7 +2917,7 @@ static WINAPI BOOL tt_CryptRetrieveTimeStamp(const WCHAR *url, DWORD flags, DWOR
     if (tsa && tt_mem_writable(tsa, sizeof *tsa)) *tsa = nullptr;
     if (store && tt_mem_writable(store, sizeof *store)) *store = nullptr;
     size_t ulen = 0;
-    if (!url || !tt_safe_cwcsnlen(url, 4096, &ulen) || !ulen) return fail(ERROR_INVALID_PARAMETER);
+    if (!url || !tt_peek_len(url, &ulen) || !ulen) return fail(ERROR_INVALID_PARAMETER);
     if (data_len && (!data || !tt_mem_readable(data, data_len))) return fail(ERROR_INVALID_PARAMETER);
     return fail(E_NOT_FOUND);
 }
@@ -2903,7 +3058,7 @@ static WINAPI BOOL tt_I_CryptGetFileVersion(const WCHAR *file, DWORD *hi, DWORD 
     if (!hi || !tt_mem_writable(hi, sizeof *hi) || !lo || !tt_mem_writable(lo, sizeof *lo))
         return fail(ERROR_INVALID_PARAMETER);
     size_t n = 0;
-    if (!file || !tt_safe_cwcsnlen(file, 4096, &n) || !n) return fail(ERROR_INVALID_PARAMETER);
+    if (!file || !tt_safe_cwcsnlen(file, 32768, &n) || !n) return fail(ERROR_INVALID_PARAMETER);
     *hi = (10u << 16) | 0u;
     *lo = (26100u << 16) | 1u;
     return TRUE;

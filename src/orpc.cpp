@@ -953,7 +953,7 @@ void ei_put_bstr(Wr &w, WCHAR *b)
 {
     if (!b) { w.v<int32_t>(-1); return; }
     uint32_t n = tt_SysStringLen(b);
-    if (n > 0x100000u) n = 0x100000u;
+    if (n > (uint32_t)(INT32_MAX / sizeof(WCHAR))) n = (uint32_t)(INT32_MAX / sizeof(WCHAR));
     w.v<int32_t>((int32_t)n);
     if (n) w.put(b, (size_t)n * sizeof(WCHAR));
 }
@@ -962,10 +962,19 @@ bool ei_get_wstr(Rd &r, std::u16string &out, bool &present)
     int32_t n = r.v<int32_t>();
     if (r.err < 0) return false;
     if (n < 0) { present = false; out.clear(); return true; }
-    if ((uint32_t)n > 0x100000u || (size_t)(r.e - r.p) < (size_t)n * sizeof(WCHAR)) { r.err = (HRESULT)0x800706F7; return false; }
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) || (size_t)(r.e - r.p) < bytes) {
+        r.err = (HRESULT)0x800706F7;
+        return false;
+    }
     present = true;
+    if (bytes) {
+        void *probe = malloc(bytes + sizeof(WCHAR));
+        if (!probe) { r.err = E_OUTOFMEMORY; return false; }
+        free(probe);
+    }
     out.resize((size_t)n);
-    if (n) r.get(out.data(), (size_t)n * sizeof(WCHAR));
+    if (n) r.get(out.data(), bytes);
     return r.err >= 0;
 }
 void ei_write_wire(Wr &w, tt::IUnknown *u)
@@ -973,7 +982,8 @@ void ei_write_wire(Wr &w, tt::IUnknown *u)
     if (!u || !tt_probe_com_slots(u, { 0 }, false)) { w.v<uint8_t>(0); return; }
     tt_orpc_ei::IErrorInfo_ *ei = nullptr;
     HRESULT qhr;
-    { tt::AppCall app; qhr = u->QueryInterface(IID_IErrorInfo_orpc, (void **)&ei); }
+    GUID giid = IID_IErrorInfo_orpc;
+    { tt::AppCall app; qhr = u->QueryInterface(giid, (void **)&ei); }
     if (qhr < 0 || !ei) { w.v<uint8_t>(0); return; }
     if (!tt_probe_com_slots(ei, { 2, 3, 4, 5, 6, 7 }, false)) {
         safe_release(ei);
@@ -1032,7 +1042,8 @@ void ei_read_and_set(Rd &r)
     if (has_help) cei->SetHelpFile((const WCHAR *)help.c_str());
     cei->SetHelpContext(ctx);
     tt::IUnknown *ei = nullptr;
-    if (cei->QueryInterface(IID_IErrorInfo_orpc, (void **)&ei) >= 0 && ei) {
+    GUID giid = IID_IErrorInfo_orpc;
+    if (cei->QueryInterface(giid, (void **)&ei) >= 0 && ei) {
         tt_com_ei_set(ei);
         safe_release(ei);
     } else {
@@ -2226,7 +2237,8 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
     if (!itf || !tt_probe_com_slots(itf, { 0 }, false)) return E_NOINTERFACE;
     tt::IUnknown *id = nullptr;
     HRESULT qhr;
-    { tt::AppCall app; qhr = itf->QueryInterface(IID_IUnknown, (void **)&id); }
+    GUID giid = IID_IUnknown;
+    { tt::AppCall app; qhr = itf->QueryInterface(giid, (void **)&id); }
     if (qhr < 0 || !id) return E_NOINTERFACE;
     long apt = export_apt_override != -2 ? export_apt_override : tt_com_apartment();
     if (apt < 0) apt = 0;
@@ -2481,19 +2493,20 @@ int local_server_pe_bits(const WCHAR *cmd)
 {
     if (!cmd || !*cmd) return 0;
     while (*cmd == ' ' || *cmd == '\t') cmd++;
-    WCHAR exe[1024];
-    size_t n = 0;
+    const WCHAR *start = cmd;
     if (*cmd == '"') {
-        cmd++;
-        while (*cmd && *cmd != '"' && n + 1 < 1024) exe[n++] = *cmd++;
+        start = ++cmd;
+        while (*cmd && *cmd != '"') cmd++;
     } else {
-        while (*cmd && *cmd != ' ' && *cmd != '\t' && n + 1 < 1024) exe[n++] = *cmd++;
+        while (*cmd && *cmd != ' ' && *cmd != '\t') cmd++;
     }
-    exe[n] = 0;
+    size_t n = (size_t)(cmd - start);
     if (!n) return 0;
-    char exe8[2048];
-    if (tt_utf16_to_utf8(exe, -1, exe8, (int)sizeof exe8) <= 0) return 0;
-    char *unix_path = tt_win_to_unix(exe8);
+    int need = tt_utf16_to_utf8(start, (int)n, nullptr, 0);
+    if (need <= 0) return 0;
+    std::string exe8((size_t)need, '\0');
+    if (tt_utf16_to_utf8(start, (int)n, exe8.data(), need + 1) <= 0) return 0;
+    char *unix_path = tt_win_to_unix(exe8.c_str());
     if (!unix_path) return 0;
     uint8_t hdr[4096];
     int fd = tt_open_regular_ro(unix_path, nullptr);

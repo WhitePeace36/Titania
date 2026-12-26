@@ -32,6 +32,7 @@
 #include "util/base64.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/guest_probe.h"
 #include "util/com_alloc.h"
 #include "util/k32_alloc.h"
@@ -123,14 +124,36 @@ bool guid_eq(const sat_guid &a, const sat_guid &b)
     return memcmp(&a, &b, sizeof(sat_guid)) == 0;
 }
 
-bool read_astr(const char *s, size_t max_chars, std::string &out)
+bool read_astr(const char *s, size_t /*max_chars*/, std::string &out)
 {
-    return tt_read_guest_astr(s, out, max_chars);
+    out.clear();
+    if (!s) return false;
+    size_t n = 0;
+    if (!tt_peek_len(s, &n)) return false;
+    if (n) {
+        char *tmp = (char *)malloc(n);
+        if (!tmp) return false;
+        if (!tt_peek_copy(tmp, s, n)) { free(tmp); return false; }
+        out.assign(tmp, n);
+        free(tmp);
+    }
+    return true;
 }
 
-bool read_wstr(const WCHAR *s, size_t max_chars, std::u16string &out)
+bool read_wstr(const WCHAR *s, size_t /*max_chars*/, std::u16string &out)
 {
-    return tt_read_guest_wstr(s, out, max_chars);
+    out.clear();
+    if (!s) return false;
+    size_t n = 0, bytes = 0;
+    if (!tt_peek_len(s, &n) || !tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
+    if (n) {
+        char16_t *tmp = (char16_t *)malloc(bytes);
+        if (!tmp) return false;
+        if (!tt_peek_copy(tmp, s, bytes)) { free(tmp); return false; }
+        out.assign(tmp, n);
+        free(tmp);
+    }
+    return true;
 }
 
 bool read_us(const void *p, std::u16string &out, sat_unicode_string *snap_out = nullptr)
@@ -2032,8 +2055,9 @@ bool tt_audit_lookup_category_for_sub(const void *sub_guid16, void *cat_guid16_o
 
 static WINAPI BOOLEAN tt_AuditSetSystemPolicy(const audit_policy_info *policy, ULONG count)
 {
-    if (!policy || count == 0 || count > 1024 ||
-        !tt_mem_readable(policy, (size_t)count * sizeof(audit_policy_info))) {
+    size_t bytes = 0;
+    if (!policy || count == 0 || !tt::checked_mul((size_t)count, sizeof(audit_policy_info), &bytes) ||
+        !tt_mem_readable(policy, bytes)) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
@@ -2061,14 +2085,17 @@ static WINAPI BOOLEAN tt_AuditEnumeratePerUserPolicy(void **pp_sid_array)
 static WINAPI BOOLEAN tt_AuditQueryPerUserPolicy(const void *sid, const sat_guid *sub_guids,
                                                  ULONG count, audit_policy_info **pp_policy)
 {
-    if (!validate_sid_readable(sid) || !sub_guids || count == 0 || count > 1024 || !pp_policy ||
-        !tt_mem_readable(sub_guids, (size_t)count * sizeof(sat_guid)) ||
+    size_t in_bytes = 0, out_bytes = 0;
+    if (!validate_sid_readable(sid) || !sub_guids || count == 0 || !pp_policy ||
+        !tt::checked_mul((size_t)count, sizeof(sat_guid), &in_bytes) ||
+        !tt::checked_mul((size_t)count, sizeof(audit_policy_info), &out_bytes) ||
+        !tt_mem_readable(sub_guids, in_bytes) ||
         !tt_mem_writable(pp_policy, sizeof(*pp_policy))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
     *pp_policy = nullptr;
-    auto *out = (audit_policy_info *)tt_heap_alloc((size_t)count * sizeof(audit_policy_info), true);
+    auto *out = (audit_policy_info *)tt_heap_alloc(out_bytes, true);
     if (!out) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
     for (ULONG i = 0; i < count; i++) {
         memcpy(&out[i].SubCategoryGuid, &sub_guids[i], sizeof(sat_guid));
@@ -2081,8 +2108,10 @@ static WINAPI BOOLEAN tt_AuditQueryPerUserPolicy(const void *sid, const sat_guid
 
 static WINAPI BOOLEAN tt_AuditSetPerUserPolicy(const void *sid, const audit_policy_info *policy, ULONG count)
 {
-    if (!validate_sid_readable(sid) || !policy || count == 0 || count > 1024 ||
-        !tt_mem_readable(policy, (size_t)count * sizeof(audit_policy_info))) {
+    size_t bytes = 0;
+    if (!validate_sid_readable(sid) || !policy || count == 0 ||
+        !tt::checked_mul((size_t)count, sizeof(audit_policy_info), &bytes) ||
+        !tt_mem_readable(policy, bytes)) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
@@ -2092,14 +2121,17 @@ static WINAPI BOOLEAN tt_AuditSetPerUserPolicy(const void *sid, const audit_poli
 static WINAPI BOOLEAN tt_AuditComputeEffectivePolicyBySid(const void *sid, const sat_guid *sub_guids,
                                                           ULONG count, audit_policy_info **pp_policy)
 {
-    if (!validate_sid_readable(sid) || !sub_guids || count == 0 || count > 1024 || !pp_policy ||
-        !tt_mem_readable(sub_guids, (size_t)count * sizeof(sat_guid)) ||
+    size_t in_bytes = 0, out_bytes = 0;
+    if (!validate_sid_readable(sid) || !sub_guids || count == 0 || !pp_policy ||
+        !tt::checked_mul((size_t)count, sizeof(sat_guid), &in_bytes) ||
+        !tt::checked_mul((size_t)count, sizeof(audit_policy_info), &out_bytes) ||
+        !tt_mem_readable(sub_guids, in_bytes) ||
         !tt_mem_writable(pp_policy, sizeof(*pp_policy))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
     *pp_policy = nullptr;
-    auto *out = (audit_policy_info *)tt_heap_alloc((size_t)count * sizeof(audit_policy_info), true);
+    auto *out = (audit_policy_info *)tt_heap_alloc(out_bytes, true);
     if (!out) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
     for (ULONG i = 0; i < count; i++) {
         memcpy(&out[i].SubCategoryGuid, &sub_guids[i], sizeof(sat_guid));
@@ -2166,8 +2198,10 @@ static WINAPI BOOL tt_CredProtectW(BOOL f_as_self, WCHAR *psz_cred, DWORD cch_cr
                                    WCHAR *psz_prot, DWORD *pcch_max, DWORD *prot_type)
 {
     (void)f_as_self;
-    if (!psz_cred || cch_cred == 0 || cch_cred > 32768 || !pcch_max ||
-        !tt_mem_readable(psz_cred, (size_t)cch_cred * sizeof(WCHAR)) ||
+    size_t in_bytes = 0;
+    if (!psz_cred || cch_cred == 0 || !pcch_max ||
+        !tt::checked_mul((size_t)cch_cred, sizeof(WCHAR), &in_bytes) ||
+        !tt_mem_readable(psz_cred, in_bytes) ||
         !tt_mem_writable(pcch_max, sizeof(*pcch_max))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
@@ -2205,7 +2239,7 @@ static WINAPI BOOL tt_CredProtectA(BOOL f_as_self, char *psz_cred, DWORD cch_cre
                                    char *psz_prot, DWORD *pcch_max, DWORD *prot_type)
 {
     (void)f_as_self;
-    if (!psz_cred || cch_cred == 0 || cch_cred > 32768 || !pcch_max ||
+    if (!psz_cred || cch_cred == 0 || !pcch_max ||
         !tt_mem_readable(psz_cred, cch_cred) ||
         !tt_mem_writable(pcch_max, sizeof(*pcch_max))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
@@ -2243,8 +2277,10 @@ static WINAPI BOOL tt_CredUnprotectW(BOOL f_as_self, WCHAR *psz_prot, DWORD cch_
                                      WCHAR *psz_cred, DWORD *pcch_max)
 {
     (void)f_as_self;
-    if (!psz_prot || cch_prot == 0 || cch_prot > 65536 || !pcch_max ||
-        !tt_mem_readable(psz_prot, (size_t)cch_prot * sizeof(WCHAR)) ||
+    size_t in_bytes = 0;
+    if (!psz_prot || cch_prot == 0 || !pcch_max ||
+        !tt::checked_mul((size_t)cch_prot, sizeof(WCHAR), &in_bytes) ||
+        !tt_mem_readable(psz_prot, in_bytes) ||
         !tt_mem_writable(pcch_max, sizeof(*pcch_max))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
@@ -2303,7 +2339,7 @@ static WINAPI BOOL tt_CredUnprotectA(BOOL f_as_self, char *psz_prot, DWORD cch_p
                                      char *psz_cred, DWORD *pcch_max)
 {
     (void)f_as_self;
-    if (!psz_prot || cch_prot == 0 || cch_prot > 65536 || !pcch_max ||
+    if (!psz_prot || cch_prot == 0 || !pcch_max ||
         !tt_mem_readable(psz_prot, cch_prot) ||
         !tt_mem_writable(pcch_max, sizeof(*pcch_max))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
@@ -2489,7 +2525,7 @@ static WINAPI BOOL tt_CredRestoreCredentials(const WCHAR *path, void *key, DWORD
 static WINAPI BOOL tt_CredEncryptAndMarshalBinaryBlob(const BYTE *blob, DWORD cb_blob, WCHAR **out_str)
 {
     if (!out_str || !tt_mem_writable(out_str, sizeof(*out_str)) ||
-        !blob || cb_blob == 0 || cb_blob > 65536 || !tt_mem_readable(blob, cb_blob)) {
+        !blob || cb_blob == 0 || !tt_mem_readable(blob, cb_blob)) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
@@ -3207,11 +3243,11 @@ bool sechost_validate_and_copy_sd(const void *sd, std::vector<uint8_t> &out)
             DWORD off = 0;
             memcpy(&off, hdr + 4 + 4 * i, 4);
             if (!off) continue;
-            if (off < 20 || (off & 3u) != 0 || off > 0x100000u) return false;
-            size_t plen = 0;
+            if (off < 20 || (off & 3u) != 0) return false;
+            size_t plen = 0, pend = 0;
             if (!sechost_probe_sid_or_acl(base + off, i < 2, &plen)) return false;
-            if (plen > 0x100000u - (size_t)off) return false;
-            if ((size_t)off + plen > max_end) max_end = (size_t)off + plen;
+            if (!tt::checked_add((size_t)off, plen, &pend)) return false;
+            if (pend > max_end) max_end = pend;
         }
         /* Copy guest SD into private buffer first, re-verify offsets inside copy, then validate. */
         if (!tt_mem_readable(base, max_end)) return false;
@@ -3274,7 +3310,7 @@ bool sechost_validate_and_copy_sd(const void *sd, std::vector<uint8_t> &out)
     if (!fn_make_rel) return false;
     DWORD need = 0;
     fn_make_rel(abs_copy, nullptr, &need);
-    if (need < 20 || need > 0x100000u) return false;
+    if (need < 20) return false;
     out.resize(need);
     if (!fn_make_rel(abs_copy, out.data(), &need)) {
         out.clear();
@@ -3300,8 +3336,6 @@ static WINAPI DWORD tt_SetLocalRpcServerInterfaceSecurity(void *if_spec, void *s
         return ERR_INVALID_SD_;
     uintptr_t key = (uintptr_t)if_spec;
     tt::ScopedLock lk(g_local_rpc_sec_mu);
-    if (g_local_rpc_if_sec.size() >= 1024 && !g_local_rpc_if_sec.count(key))
-        g_local_rpc_if_sec.erase(g_local_rpc_if_sec.begin());
     g_local_rpc_if_sec[key] = LocalRpcSecPolicy{ std::move(sd_bytes), flags };
     return ERR_OK_;
 }
@@ -3323,8 +3357,6 @@ static WINAPI DWORD tt_SetLocalRpcServerProtseqSecurity(const WCHAR *protseq, co
         return ERR_INVALID_SD_;
     auto key = std::make_pair(ascii_to_u16(ps_ascii), std::move(ep_u16));
     tt::ScopedLock lk(g_local_rpc_sec_mu);
-    if (g_local_rpc_protseq_sec.size() >= 1024 && !g_local_rpc_protseq_sec.count(key))
-        g_local_rpc_protseq_sec.erase(g_local_rpc_protseq_sec.begin());
     g_local_rpc_protseq_sec[std::move(key)] = LocalRpcSecPolicy{ std::move(sd_bytes), flags };
     return ERR_OK_;
 }
@@ -3352,8 +3384,6 @@ static WINAPI DWORD tt_EnumerateIdentityProviders(DWORD flags, void **enum_ctx, 
         if (it == g_idp_enum_ctxs.end()) return ERR_INVALID_HANDLE_;
         return ERR_NO_MORE_ITEMS_;
     }
-    if (g_idp_enum_ctxs.size() >= 1024)
-        g_idp_enum_ctxs.erase(g_idp_enum_ctxs.begin());
     uintptr_t id = g_idp_enum_next_id++;
     if (!id) id = g_idp_enum_next_id++;
     while (g_idp_enum_ctxs.count(id)) {
@@ -3585,7 +3615,14 @@ static WINAPI DWORD tt_EncodeAttributeName(const WCHAR *name, DWORD len, WCHAR *
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERR_INVALID_PARAM_;
     *out = nullptr;
     if (out_len) { if (!tt_mem_writable(out_len, sizeof *out_len)) return ERR_INVALID_PARAM_; *out_len = 0; }
-    if (!name || !len || len > 4096 || !tt_mem_readable(name, (size_t)len * sizeof(WCHAR))) return ERR_INVALID_PARAM_;
+    size_t in_bytes = 0;
+    if (!name || !len || !tt::checked_mul((size_t)len, sizeof(WCHAR), &in_bytes) ||
+        !tt_mem_readable(name, in_bytes)) return ERR_INVALID_PARAM_;
+    size_t worst_bytes = 0;
+    if (!tt::checked_mul((size_t)len, (size_t)5u * sizeof(WCHAR), &worst_bytes)) return ERR_OUTOFMEMORY_;
+    void *probe = malloc(worst_bytes);
+    if (!probe) return ERR_OUTOFMEMORY_;
+    free(probe);
     std::u16string res;
     res.reserve(len);
     for (DWORD i = 0; i < len; i++) {
@@ -3616,7 +3653,12 @@ static WINAPI DWORD tt_DecodeAttributeName(const WCHAR *name, DWORD len, WCHAR *
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERR_INVALID_PARAM_;
     *out = nullptr;
     if (out_len) { if (!tt_mem_writable(out_len, sizeof *out_len)) return ERR_INVALID_PARAM_; *out_len = 0; }
-    if (!name || !len || len > 16384 || !tt_mem_readable(name, (size_t)len * sizeof(WCHAR))) return ERR_INVALID_PARAM_;
+    size_t in_bytes = 0;
+    if (!name || !len || !tt::checked_mul((size_t)len, sizeof(WCHAR), &in_bytes) ||
+        !tt_mem_readable(name, in_bytes)) return ERR_INVALID_PARAM_;
+    void *probe = malloc(in_bytes);
+    if (!probe) return ERR_OUTOFMEMORY_;
+    free(probe);
     std::u16string res;
     res.reserve(len);
     for (DWORD i = 0; i < len; i++) {
@@ -4456,7 +4498,7 @@ static WINAPI HRESULT tt_MatchExactGetIDsOfNames(void *pti, const sat_guid *riid
 {
     (void)pti; (void)riid; (void)names; (void)lcid; (void)case_sens;
     if (c_names > 0) {
-        if (!rg_dispid || c_names > 4096 || !tt_mem_writable(rg_dispid, (size_t)c_names * sizeof(LONG)))
+        if (!rg_dispid || !tt_probe_write_array(rg_dispid, c_names, sizeof(LONG)))
             return E_POINTER;
         for (UINT i = 0; i < c_names; i++) rg_dispid[i] = -1 /* DISPID_UNKNOWN */;
     }

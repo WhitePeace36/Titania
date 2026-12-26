@@ -25,6 +25,7 @@
 #include "util/close_error.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/guest_probe.h"
 #include "util/reg_list.h"
 #include "util/rwlock.h"
@@ -1705,11 +1706,11 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
         std::string name;
         if (id == 9 || id == 12) {
             std::string ap;
-            if (!tt_read_guest_astr((const char *)para, ap, 4096)) { *err = E_INVALIDARG_; return nullptr; }
+            if (!tt_read_guest_astr((const char *)para, ap, 32768)) { *err = E_INVALIDARG_; return nullptr; }
             name = tt::AU(ap.c_str()).c_str();   /* A: the ANSI code page */
         } else {
             std::u16string wp;
-            if (!tt_read_guest_wstr((const WCHAR *)para, wp, 4096)) { *err = E_INVALIDARG_; return nullptr; }
+            if (!tt_read_guest_wstr((const WCHAR *)para, wp, 32768)) { *err = E_INVALIDARG_; return nullptr; }
             name = w2u((const WCHAR *)wp.c_str());
         }
         if (!loc || loc > LOC_LM_ENT || loc == 3) { *err = is_sys_reg ? E_INVALIDARG_ : (DWORD)ERROR_FILE_NOT_FOUND; return nullptr; }
@@ -1731,7 +1732,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
     case 14: {   /* CERT_STORE_PROV_PHYSICAL_W: "Name\\Physical" */
         if (!para || (flags & 0x80000000u /* RELOCATE */)) { *err = E_INVALIDARG_; return nullptr; }
         std::u16string wp;
-        if (!tt_read_guest_wstr((const WCHAR *)para, wp, 4096)) { *err = E_INVALIDARG_; return nullptr; }
+        if (!tt_read_guest_wstr((const WCHAR *)para, wp, 32768)) { *err = E_INVALIDARG_; return nullptr; }
         std::string full = w2u((const WCHAR *)wp.c_str());
         if (flags & OPEN_DELETE) {   /* that one key (Win11 26100) */
             size_t at = full.rfind('\\');
@@ -1889,7 +1890,7 @@ static WINAPI void *tt_CertOpenStore(const char *provider, DWORD enc, ULONG_PTR 
 static WINAPI void *tt_CertOpenSystemStoreW(ULONG_PTR prov, const WCHAR *name)
 {
     size_t nlen = 0;
-    if (!name || !tt_safe_cwcsnlen(name, 512, &nlen) || nlen == 0) return (void *)(intptr_t)fail(E_INVALIDARG_);
+    if (!name || !tt_peek_len(name, &nlen) || nlen == 0) return (void *)(intptr_t)fail(E_INVALIDARG_);
     for (size_t i = 0; i < nlen; i++) if (name[i] == '\\' || name[i] == '/') return (void *)(intptr_t)fail(E_INVALIDARG_);
     return tt_CertOpenStore((const char *)10, 0, prov, 0x10000 /* CERT_SYSTEM_STORE_CURRENT_USER */, name);
 }
@@ -1897,7 +1898,7 @@ static WINAPI void *tt_CertOpenSystemStoreA(ULONG_PTR prov, const char *name)
 {
     if (!name) { tt_set_last_error(0); return nullptr; }
     size_t nlen = 0;
-    if (!tt_safe_cstrnlen(name, 512, &nlen) || nlen == 0) return (void *)(intptr_t)fail(E_INVALIDARG_);
+    if (!tt_peek_len(name, &nlen) || nlen == 0) return (void *)(intptr_t)fail(E_INVALIDARG_);
     for (size_t i = 0; i < nlen; i++) if (name[i] == '\\' || name[i] == '/') return (void *)(intptr_t)fail(E_INVALIDARG_);
     return tt_CertOpenStore((const char *)9, 0, prov, 0x10000, name);
 }
@@ -2023,8 +2024,8 @@ static bool coll_contains(store *root, store *target, std::vector<store *> &pinn
                 bool seen = false;
                 for (store *v : visited) if (v == ch) { seen = true; break; }
                 if (!seen) {
-                    if (visited.size() >= 1024) { found = true; }
-                    else { visited.push_back(ch); stack.push_back(ch); }
+                    visited.push_back(ch);
+                    stack.push_back(ch);
                 }
             }
         }
@@ -2309,8 +2310,10 @@ bool kpi_flatten(const KEY_PROV_INFO *k, std::vector<BYTE> &o)
     auto wl = [](const WCHAR *w, size_t *out) -> bool {
         if (!w) { *out = 0; return true; }
         size_t n = 0;
-        if (!tt_safe_cwcsnlen(w, 65536, &n) || n >= 65536) return false;
-        *out = (n + 1) * 2;
+        if (!tt_peek_len(w, &n)) return false;
+        size_t bytes = 0;
+        if (!tt::checked_mul(n + 1, sizeof(WCHAR), &bytes)) return false;
+        *out = bytes;
         return true;
     };
     size_t cn_len = 0, pn_len = 0, pp_bytes = 0, rpp_bytes = 0, size = sizeof(store_kpi);
@@ -2815,7 +2818,7 @@ static WINAPI BOOL tt_CertSaveStore(void *h, DWORD enc, DWORD as, DWORD to, void
     }
     case 3: case 4: {                                                                /* FILENAME_A / FILENAME_W */
         size_t flen = 0;
-        if (to == 3 ? !tt_safe_cstrnlen((const char *)para, 4096, &flen) : !tt_safe_cwcsnlen((const WCHAR *)para, 4096, &flen))
+        if (to == 3 ? !tt_safe_cstrnlen((const char *)para, 32768, &flen) : !tt_safe_cwcsnlen((const WCHAR *)para, 32768, &flen))
             return fail(E_INVALIDARG_);
         std::string path = unix_of(to == 3 ? std::string(tt::AU((const char *)para, tt_file_cp()).c_str()) : w2u((const WCHAR *)para));
         DWORD err = path.empty() ? ERROR_PATH_NOT_FOUND : write_unix(follow_link(path), d);
@@ -2838,7 +2841,6 @@ static WINAPI BOOL tt_CertEnumSystemStore(DWORD flags, void *para, void *arg, en
     struct EnumSysState {
         BYTE *gbuf = nullptr;
         std::vector<size_t> offs;
-        ~EnumSysState() { if (gbuf) tt_heap_free(gbuf); }
     };
     auto *st = new (std::nothrow) EnumSysState();
     if (!st) return fail(ERROR_NOT_ENOUGH_MEMORY);
@@ -2868,7 +2870,9 @@ static WINAPI BOOL tt_CertEnumSystemStore(DWORD flags, void *para, void *arg, en
         for (size_t i = 0; i < tmp.size(); i++)
             memcpy(st->gbuf + st->offs[i], tmp[i].data(), tmp[i].size() * sizeof(WCHAR));
     }
+    /* Split host state (at_end=true) from guest heap (at_end=false) so thread termination never calls RtlFreeHeap under tt_nosuspend. */
     tt::UnwindUndo st_undo(st, [](void *p) { delete (EnumSysState *)p; }, true);
+    tt::UnwindUndo gbuf_undo(st->gbuf, tt_heap_free, false);
     auto *info = (CertSysStoreInfo *)st->gbuf;
     for (size_t i = 0; i < st->offs.size(); i++) {
         info->cbSize = sizeof(*info);
@@ -2876,8 +2880,16 @@ static WINAPI BOOL tt_CertEnumSystemStore(DWORD flags, void *para, void *arg, en
         const WCHAR *wname = (const WCHAR *)(st->gbuf + st->offs[i]);
         BOOL cont;
         { tt::AppCall app; cont = cb(wname, flags & 0x00FF0000, info, nullptr, arg); }
-        if (!cont) { st_undo.end(); delete st; return FALSE; }
+        if (!cont) {
+            gbuf_undo.end();
+            tt_heap_free(st->gbuf);
+            st_undo.end();
+            delete st;
+            return FALSE;
+        }
     }
+    gbuf_undo.end();
+    tt_heap_free(st->gbuf);
     st_undo.end();
     delete st;
     return TRUE;

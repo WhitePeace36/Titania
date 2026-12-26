@@ -20,6 +20,8 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "util/k32_alloc.h"
 #include "util/call_refs.h"
 #include "util/try_shared.h"
@@ -1207,7 +1209,7 @@ static HANDLE gdip_bitmap_to_dib(void *bmp)
     INT fmt = 0;
     UINT w = 0, h = 0;
     if (!gfmt || !gw || !gh || !gps || !gp || !lock || !unlock || !cds) return nullptr;
-    if (gfmt(bmp, &fmt) || gw(bmp, &w) || gh(bmp, &h) || !w || !h || w > 65536 || h > 65536) return nullptr;
+    if (gfmt(bmp, &fmt) || gw(bmp, &w) || gh(bmp, &h) || !w || !h) return nullptr;
     UINT sbpp = (fmt >> 8) & 0xff;
     bool indexed = (fmt & 0x10000) && (sbpp == 1 || sbpp == 4 || sbpp == 8);
     if (!indexed && fmt != 0x21808 /* PixelFormat24bppRGB */) return nullptr;
@@ -2857,7 +2859,6 @@ HRESULT WINAPI OleFontPropBagTearOff::Save(tt::IUnknown *pPropBag, BOOL, BOOL)
  * ended (Windows' position there is not known; Wine does not restore it either). */
 static HRESULT read_picture_stream(IStream_ *stm, LONG lSize, uint8_t **out, size_t *total)
 {
-    constexpr size_t MAX_PIC_BYTES = 64u << 20;
     *out = nullptr; *total = 0;
     if (!stm || !tt_probe_com_iface(stm, 4, true)) return E_POINTER;
     static constexpr size_t STAGE_SZ = 64u * 1024u;
@@ -2877,32 +2878,45 @@ static HRESULT read_picture_stream(IStream_ *stm, LONG lSize, uint8_t **out, siz
         }
         return S_OK;
     };
+    bool has_limit = lSize > 0;
+    uint64_t limit = has_limit ? (uint64_t)lSize : 0;
     uint8_t first[8];
     size_t nfirst = 0;
-    for (unsigned headers = 0; ; headers++) {
+    for (;;) {
         /* never past the size the caller named: the stream may hold more objects behind a tiny picture */
-        size_t peek = lSize > 0 && (size_t)lSize < sizeof first ? (size_t)lSize : sizeof first;
+        size_t peek = (has_limit && limit < sizeof first) ? (size_t)limit : sizeof first;
         if (read_stm(first, peek, &nfirst) < 0) { stage_undo.end(); tt_heap_free(stage); return E_FAIL; }
         if (nfirst != sizeof first || memcmp(first, "lt\0\0", 4) != 0) break;
         uint32_t n = 0;
         memcpy(&n, first + 4, 4);
-        if (n > MAX_PIC_BYTES) { stage_undo.end(); tt_heap_free(stage); return E_OUTOFMEMORY; }
-        if (headers >= 4096) { stage_undo.end(); tt_heap_free(stage); return E_FAIL; }
         if (!n) { stage_undo.end(); tt_heap_free(stage); return S_OK; }
-        lSize = (LONG)n;
+        has_limit = true;
+        limit = n;
     }
-    if (lSize > 0 && (size_t)lSize > MAX_PIC_BYTES) { stage_undo.end(); tt_heap_free(stage); return E_OUTOFMEMORY; }
-    size_t limit = lSize > 0 ? (size_t)lSize : MAX_PIC_BYTES, cap = lSize > 0 ? limit : 16384, n = nfirst;
-    uint8_t *buf = (uint8_t *)malloc(cap);   /* nfirst <= cap: peek is bounded by lSize */
+    size_t cap = (has_limit && limit < 16384u) ? (size_t)limit : 16384u;
+    if (cap < nfirst) cap = nfirst;
+    if (cap == 0) cap = 16;
+    size_t n = nfirst;
+    uint8_t *buf = (uint8_t *)malloc(cap);
     if (!buf) { stage_undo.end(); tt_heap_free(stage); return E_OUTOFMEMORY; }
     tt::UnwindUndo buf_undo(buf, free);
-    memcpy(buf, first, nfirst);
+    if (nfirst) memcpy(buf, first, nfirst);
     for (;;) {
+        size_t want = cap - n;
+        if (has_limit && (uint64_t)want > limit - n) want = (size_t)(limit - n);
+        if (want == 0) break;
         size_t got = 0;
-        if (read_stm(buf + n, cap - n, &got) < 0) { buf_undo.end(); free(buf); stage_undo.end(); tt_heap_free(stage); return E_FAIL; }
+        if (read_stm(buf + n, want, &got) < 0) { buf_undo.end(); free(buf); stage_undo.end(); tt_heap_free(stage); return E_FAIL; }
         n += got;
-        if (n < cap || cap == limit) break;
-        size_t ncap = std::min(cap * 2, limit);
+        if (got < want || (has_limit && (uint64_t)n >= limit)) break;
+        size_t ncap = 0;
+        if (__builtin_mul_overflow(cap, (size_t)2, &ncap)) {
+            if (!has_limit || limit > SIZE_MAX || (size_t)limit <= cap) {
+                buf_undo.end(); free(buf); stage_undo.end(); tt_heap_free(stage); return E_OUTOFMEMORY;
+            }
+            ncap = (size_t)limit;
+        }
+        if (has_limit && (uint64_t)ncap > limit) ncap = (size_t)limit;
         uint8_t *nb = (uint8_t *)realloc(buf, ncap);
         if (!nb) { buf_undo.end(); free(buf); stage_undo.end(); tt_heap_free(stage); return E_OUTOFMEMORY; }
         buf = nb; cap = ncap;
@@ -3172,7 +3186,8 @@ static WINAPI HRESULT tt_OleSavePictureFile(IDispatch *lpdispPicture, BSTR bstrF
     if (!lpdispPicture || !bstrFileName || !tt_probe_com_iface(lpdispPicture, 3, true)) return E_INVALIDARG;
     IPicture_ *pic = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = lpdispPicture->QueryInterface(IID_IPicture_, (void **)&pic); }
+    GUID giid = IID_IPicture_;
+    { tt::AppCall app; hr = lpdispPicture->QueryInterface(giid, (void **)&pic); }
     if (hr < 0 || !pic || !tt_probe_com_iface(pic, 16, true)) {
         if (hr >= 0 && pic) tt::com_release_safe(pic);
         return E_NOINTERFACE;
@@ -3190,7 +3205,7 @@ static WINAPI HRESULT tt_OleSavePictureFile(IDispatch *lpdispPicture, BSTR bstrF
     pic_u.end();
     { tt::AppCall app; pic->Release(); }
     if (hr < 0) { stm_u.end(); stm->Release(); return hr; }
-    if (sz < 0 || (uint64_t)sz > (64u << 20)) { stm_u.end(); stm->Release(); return E_FAIL; }
+    if (sz < 0) { stm_u.end(); stm->Release(); return E_FAIL; }
 
     uint8_t *buf = nullptr;
     ULONG got = 0;
@@ -3232,9 +3247,8 @@ static WINAPI HRESULT tt_OleCreatePropertyFrameIndirect(OCPFIPARAMS_ *lpParams)
 {
     if (!lpParams || !tt_mem_readable(lpParams, sizeof(OCPFIPARAMS_))) return E_POINTER;
     if (lpParams->cbStructSize != sizeof(OCPFIPARAMS_)) return E_FAIL;
-    if (lpParams->cObjects > 65536 || lpParams->cPages > 1024) return E_INVALIDARG;
-    if (lpParams->cObjects && (!lpParams->lplpUnk || !tt_mem_readable(lpParams->lplpUnk, (size_t)lpParams->cObjects * sizeof(IUnknown *)))) return E_POINTER;
-    if (lpParams->cPages && (!lpParams->lpPages || !tt_mem_readable(lpParams->lpPages, (size_t)lpParams->cPages * sizeof(GUID)))) return E_POINTER;
+    if (lpParams->cObjects && (!lpParams->lplpUnk || !tt_probe_read_array(lpParams->lplpUnk, lpParams->cObjects, sizeof(IUnknown *)))) return E_POINTER;
+    if (lpParams->cPages && (!lpParams->lpPages || !tt_probe_read_array(lpParams->lpPages, lpParams->cPages, sizeof(GUID)))) return E_POINTER;
     /* Instantiate and release requested property pages if registered, without blocking on modal UI in headless mode */
     auto cci = ext_api<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
     ULONG created = 0;
@@ -3640,18 +3654,17 @@ static WINAPI HRESULT tt_CreateDispTypeInfo(INTERFACEDATA_ *pidata, LCID lcid, I
     bool have_data = pidata && tt_mem_readable(pidata, sizeof(*pidata));
     if (have_data) {
         if (pidata->cMembers && !pidata->pmethdata) return E_INVALIDARG;
-        if (pidata->cMembers > 65535) return E_INVALIDARG;
-        if (pidata->cMembers && !tt_mem_readable(pidata->pmethdata, (size_t)pidata->cMembers * sizeof(METHODDATA_)))
+        if (pidata->cMembers && !tt_probe_read_array(pidata->pmethdata, pidata->cMembers, sizeof(METHODDATA_)))
             have_data = false;
         if (have_data) {
             for (UINT i = 0; i < pidata->cMembers; i++) {
                 const METHODDATA_ &md = pidata->pmethdata[i];
-                if (md.cArgs > 1024 || (md.cArgs && !md.ppdata)) return E_INVALIDARG;
+                if (md.cArgs && !md.ppdata) return E_INVALIDARG;
                 size_t slen = 0;
-                if (md.szName && (!tt_safe_wcsnlen(md.szName, 65536, &slen) || slen >= 65536)) { have_data = false; break; }
-                if (md.cArgs && !tt_mem_readable(md.ppdata, (size_t)md.cArgs * sizeof(PARAMDATA_))) { have_data = false; break; }
+                if (md.szName && !tt_peek_len(md.szName, &slen)) { have_data = false; break; }
+                if (md.cArgs && !tt_probe_read_array(md.ppdata, md.cArgs, sizeof(PARAMDATA_))) { have_data = false; break; }
                 for (UINT k = 0; k < md.cArgs; k++) {
-                    if (md.ppdata[k].szName && (!tt_safe_wcsnlen(md.ppdata[k].szName, 65536, &slen) || slen >= 65536)) {
+                    if (md.ppdata[k].szName && !tt_peek_len(md.ppdata[k].szName, &slen)) {
                         have_data = false;
                         break;
                     }
@@ -3901,13 +3914,18 @@ static int32_t ctl_encode_td(std::vector<uint8_t> &seg_td, std::vector<uint8_t> 
     return (int32_t)(0x80000000u | (uint32_t)b);
 }
 
-static bool ctl_read_wstr(const WCHAR *p, std::basic_string<WCHAR> &out, bool allow_null = false, size_t max_units = 65536)
+static bool ctl_read_wstr(const WCHAR *p, std::basic_string<WCHAR> &out, bool allow_null = false)
 {
     out.clear();
     if (!p) return allow_null;
     size_t len = 0;
-    if (!tt_safe_cwcsnlen(p, max_units, &len)) return false;
-    out.assign(p, len);
+    if (!tt_peek_len(p, &len)) return false;
+    size_t bytes = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    std::unique_ptr<WCHAR, decltype(&free)> tmp(len ? (WCHAR *)malloc(bytes) : nullptr, free);
+    if (len && !tmp) return false;
+    if (len && !tt_peek_copy(tmp.get(), p, bytes)) return false;
+    out.assign(tmp.get(), len);
     return true;
 }
 
@@ -4113,7 +4131,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         if (!tt_mem_readable(fd, sizeof(*fd))) return E_POINTER;
         FUNCDESC flocal{};
         memcpy(&flocal, fd, sizeof(flocal));
-        if (flocal.cParams < 0 || flocal.cParams > 1024) return E_INVALIDARG;
+        if (flocal.cParams < 0) return E_INVALIDARG;
         if (flocal.cParamsOpt < -1 || flocal.cParamsOpt > flocal.cParams) return E_INVALIDARG;
         if (flocal.cParams > 0 && !flocal.lprgelemdescParam) return E_INVALIDARG;
         if (flocal.cParams > 0 && !tt_probe_read_array(flocal.lprgelemdescParam, (size_t)flocal.cParams, sizeof(ELEMDESC))) return E_POINTER;
@@ -4880,47 +4898,85 @@ void WINAPI CreateTypeInfoView::ReleaseVarDesc(VARDESC *p)
 }
 HRESULT WINAPI CreateTypeInfoView::GetIDsOfNames(WCHAR **rgszNames, UINT cNames, MEMBERID *pMemId)
 {
-    if (!rgszNames || !pMemId || !cNames || cNames > 65536u) return E_INVALIDARG;
-    for (UINT i = 0; i < cNames; i++) pMemId[i] = -1;
-    if (!rgszNames[0]) return E_INVALIDARG;
-    std::vector<std::pair<bool, std::basic_string<WCHAR>>> names_in;
-    names_in.reserve(cNames);
+    if (!rgszNames || !pMemId || !cNames) return E_INVALIDARG;
+    if (!tt_probe_write_array(pMemId, cNames, sizeof(MEMBERID)) ||
+        !tt_probe_read_array(rgszNames, cNames, sizeof(WCHAR *)))
+        return E_POINTER;
     for (UINT i = 0; i < cNames; i++) {
-        if (rgszNames[i]) names_in.push_back({ true, rgszNames[i] });
-        else names_in.push_back({ false, {} });
+        if (!tt_poke(&pMemId[i], (MEMBERID)-1)) return E_POINTER;
     }
-    std::vector<MEMBERID> ids(cNames, -1);
+    WCHAR *name0 = nullptr;
+    if (!tt_peek_copy(&name0, &rgszNames[0], sizeof(name0))) return E_POINTER;
+    if (!name0) return E_INVALIDARG;
+
+    size_t ids_bytes = 0, offs_bytes = 0;
+    if (!tt::checked_mul((size_t)cNames, sizeof(MEMBERID), &ids_bytes) ||
+        !tt::checked_mul((size_t)cNames, sizeof(size_t), &offs_bytes))
+        return E_OUTOFMEMORY;
+    std::unique_ptr<MEMBERID, decltype(&free)> ids((MEMBERID *)malloc(ids_bytes), free);
+    std::unique_ptr<size_t, decltype(&free)> offs((size_t *)malloc(offs_bytes), free);
+    if (!ids || !offs) return E_OUTOFMEMORY;
+
+    tt::TryBuf pool;
+    for (UINT i = 0; i < cNames; i++) {
+        ids.get()[i] = -1;
+        WCHAR *sp = nullptr;
+        if (!tt_peek_copy(&sp, &rgszNames[i], sizeof(sp))) return E_POINTER;
+        if (!sp) { offs.get()[i] = SIZE_MAX; continue; }
+        size_t slen = 0, sbytes = 0;
+        if (!tt_peek_len(sp, &slen)) return E_POINTER;
+        if (!tt::checked_mul(slen + 1, sizeof(WCHAR), &sbytes)) return E_OUTOFMEMORY;
+        size_t off = pool.size();
+        /* Stage string bytes fallibly in chunks so no throwing STL container runs on guest sizes */
+        WCHAR ch_buf[256];
+        size_t pos = 0;
+        while (pos < slen) {
+            size_t chunk = (slen - pos) < 256 ? (slen - pos) : 256;
+            if (!tt_peek_copy(ch_buf, sp + pos, chunk * sizeof(WCHAR))) return E_POINTER;
+            if (!pool.append(ch_buf, chunk * sizeof(WCHAR))) return E_OUTOFMEMORY;
+            pos += chunk;
+        }
+        WCHAR nul = 0;
+        if (!pool.append(&nul, sizeof(nul))) return E_OUTOFMEMORY;
+        offs.get()[i] = off;
+    }
+
+    auto name_at = [&](UINT i) -> const WCHAR * {
+        return offs.get()[i] == SIZE_MAX ? nullptr : reinterpret_cast<const WCHAR *>(pool.data() + offs.get()[i]);
+    };
+    const WCHAR *n0 = name_at(0);
     HRESULT hr = DISP_E_UNKNOWNNAME;
     {
         tt::ScopedLock l(parent->lock);
         for (const auto &f : parent->funcs) {
-            if (!f.name.empty() && ctl_ieq_wstr(f.name, names_in[0].second.c_str())) {
-                ids[0] = f.memid;
+            if (!f.name.empty() && ctl_ieq_wstr(f.name, n0)) {
+                ids.get()[0] = f.memid;
                 hr = S_OK;
                 for (UINT i = 1; i < cNames; i++) {
-                    if (names_in[i].first) {
+                    const WCHAR *ni = name_at(i);
+                    if (ni) {
                         for (size_t k = 0; k < f.params.size(); k++) {
-                            if (!f.params[k].name.empty() && ctl_ieq_wstr(f.params[k].name, names_in[i].second.c_str())) {
-                                ids[i] = (MEMBERID)k;
+                            if (!f.params[k].name.empty() && ctl_ieq_wstr(f.params[k].name, ni)) {
+                                ids.get()[i] = (MEMBERID)k;
                                 break;
                             }
                         }
                     }
-                    if (ids[i] == -1) hr = DISP_E_UNKNOWNNAME;
+                    if (ids.get()[i] == -1) hr = DISP_E_UNKNOWNNAME;
                 }
                 goto copy_ids;
             }
         }
         for (const auto &v : parent->vars) {
-            if (!v.name.empty() && ctl_ieq_wstr(v.name, names_in[0].second.c_str())) {
-                ids[0] = v.memid;
+            if (!v.name.empty() && ctl_ieq_wstr(v.name, n0)) {
+                ids.get()[0] = v.memid;
                 hr = S_OK;
                 goto copy_ids;
             }
         }
     }
 copy_ids:
-    for (UINT i = 0; i < cNames; i++) pMemId[i] = ids[i];
+    if (!tt_poke_copy(pMemId, ids.get(), ids_bytes)) return E_POINTER;
     return hr;
 }
 HRESULT WINAPI CreateTypeInfoView::GetImplTypeFlags(UINT index, INT *out)
@@ -5698,7 +5754,8 @@ void CreateTypeInfo2Impl::ensure_layout(int rec_depth)
                 ICreateTypeInfo_ *base_cti = nullptr;
                 bool local = false;
                 HRESULT qhr;
-                { tt::AppCall app; qhr = base_ti->QueryInterface(IID_ICreateTypeInfo_, (void **)&base_cti); }
+                GUID giid = IID_ICreateTypeInfo_;
+                { tt::AppCall app; qhr = base_ti->QueryInterface(giid, (void **)&base_cti); }
                 if (qhr >= 0 && base_cti) {
                     CreateTypeInfo2Impl *bimpl = nullptr;
                     CreateTypeLib2Impl *lib = nullptr;
@@ -6253,7 +6310,8 @@ HRESULT WINAPI CreateTypeInfo2Impl::AddRefTypeInfo(ITypeInfo *pTInfo, HREFTYPE *
     HREFTYPE out_href = 0;
     ICreateTypeInfo_ *cti = nullptr;
     HRESULT qhr;
-    { tt::AppCall app; qhr = pTInfo->QueryInterface(IID_ICreateTypeInfo_, (void **)&cti); }
+    GUID giid = IID_ICreateTypeInfo_;
+    { tt::AppCall app; qhr = pTInfo->QueryInterface(giid, (void **)&cti); }
     if (qhr >= 0 && cti) {
         {
             tt::ScopedLock ll(lib->lock);

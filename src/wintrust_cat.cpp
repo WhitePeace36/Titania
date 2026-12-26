@@ -10,6 +10,7 @@
 #include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/k32_alloc.h"
@@ -290,9 +291,7 @@ constexpr DWORD CRYPTCAT_ATTR_KNOWN_MASK_         =
     CRYPTCAT_ATTR_AUTHENTICATED_ | CRYPTCAT_ATTR_UNAUTHENTICATED_;
 
 constexpr DWORD CATCDF_MAGIC       = 0x46444343;
-constexpr size_t MAX_CDF_FILE_BYTES = 4 * 1024 * 1024;
-constexpr size_t MAX_CDF_LINES      = 65536;
-constexpr size_t MAX_CDF_CAT_ATTRS  = 4096;
+/* CDF parsing has no artificial file-size, line-count, or attribute-count caps; it streams in 64 KiB chunks into TryBuf. */
 
 struct CdfRawAttr {
     std::string value;
@@ -2603,9 +2602,9 @@ static WINAPI BOOL tt_CryptCATAdminCalcHashFromFileHandle2(void *h, HANDLE file,
 
 static WINAPI void *tt_CryptCATAdminAddCatalog(void *h, WCHAR *catalogFile, WCHAR *selectBaseName, DWORD flags)
 {
-    if (!catalogFile || flags || !tt_safe_cwcsnlen(catalogFile, 4096, nullptr))
+    if (!catalogFile || flags || !tt_safe_cwcsnlen(catalogFile, 32768, nullptr))
         return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
-    if (selectBaseName && !tt_safe_cwcsnlen(selectBaseName, 4096, nullptr))
+    if (selectBaseName && !tt_safe_cwcsnlen(selectBaseName, 32768, nullptr))
         return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
     GUID_ sub{};
     uint64_t admin_id = 0;
@@ -2630,8 +2629,8 @@ static WINAPI void *tt_CryptCATAdminAddCatalog(void *h, WCHAR *catalogFile, WCHA
     }
 
     FileView data;
-    if (!map_file_w(catalogFile, data, MAX_CAT_FILE_BYTES)) return (void *)(intptr_t)fail(ERROR_FILE_NOT_FOUND_);
-    if (data.empty() || data.file_size > MAX_CAT_FILE_BYTES || !is_catalog_bytes(data))
+    if (!map_file_w(catalogFile, data)) return (void *)(intptr_t)fail(ERROR_FILE_NOT_FOUND_);
+    if (data.empty() || !is_catalog_bytes(data))
         return (void *)(intptr_t)fail(11 /* ERROR_BAD_FORMAT */);
 
     std::string unix_dir, win_dir;
@@ -2669,7 +2668,7 @@ static WINAPI BOOL tt_CryptCATAdminRemoveCatalog(void *h, const WCHAR *catalogFi
 {
     if (!catalogFile) return fail(ERROR_INVALID_PARAMETER);
     size_t clen = 0;
-    if (!tt_safe_cwcsnlen(catalogFile, 4096, &clen)) return fail(0xC0000005u);
+    if (!tt_safe_cwcsnlen(catalogFile, 32768, &clen)) return fail(0xC0000005u);
     if (!clen || flags) return fail(ERROR_INVALID_PARAMETER);
     GUID_ sub{};
     {
@@ -2699,7 +2698,7 @@ static WINAPI BOOL tt_CryptCATAdminRemoveCatalog(void *h, const WCHAR *catalogFi
 
 static WINAPI BOOL tt_CryptCATAdminResolveCatalogPath(void *h, WCHAR *catalogFile, CATALOG_INFO_ *info, DWORD flags)
 {
-    if (!catalogFile || !info || flags || !tt_safe_cwcsnlen(catalogFile, 4096, nullptr) ||
+    if (!catalogFile || !info || flags || !tt_safe_cwcsnlen(catalogFile, 32768, nullptr) ||
         !tt_mem_writable(info, sizeof *info) || info->cbStruct != sizeof *info || !is_safe_cat_filename(catalogFile))
         return fail(ERROR_INVALID_PARAMETER);
     GUID_ sub{};
@@ -2801,8 +2800,16 @@ static WINAPI void *tt_CryptCATAdminEnumCatalogFromHash(void *h, BYTE *hash, DWO
                 int fd;
                 do { fd = open(p.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
                 if (fd < 0) continue;
+                struct stat fst;
+                bool rok = false;
                 std::vector<unsigned char> buf;
-                bool rok = read_all_fd(fd, buf, MAX_CAT_FILE_BYTES);
+                if (fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size > 0 && (uint64_t)fst.st_size <= SIZE_MAX) {
+                    void *probe = malloc((size_t)fst.st_size);
+                    if (probe) {
+                        free(probe);
+                        rok = read_all_fd(fd, buf, SIZE_MAX);
+                    }
+                }
                 close(fd);
                 if (!rok || buf.empty()) continue;
                 if (catalog_has_hash(buf, hash, len)) {
@@ -2894,16 +2901,16 @@ static WINAPI BOOL tt_CryptCATCatalogInfoFromContext(void *ctx, CATALOG_INFO_ *i
 /* ---- IsCatalogFile & CryptCAT* catalog store APIs ---- */
 static WINAPI BOOL tt_IsCatalogFile(HANDLE hFile, WCHAR *pwszFileName)
 {
-    FileView data;   /* a catalog is at most MAX_CAT_FILE_BYTES: a bigger file is not read */
+    FileView data;
     bool ok = false;
-    if (hFile && hFile != (HANDLE)(intptr_t)-1) ok = map_handle(hFile, data, MAX_CAT_FILE_BYTES);
+    if (hFile && hFile != (HANDLE)(intptr_t)-1) ok = map_handle(hFile, data);
     else if (pwszFileName) {
-        if (!tt_safe_cwcsnlen(pwszFileName, 4096, nullptr)) return fail(ERROR_INVALID_PARAMETER);
-        ok = map_file_w(pwszFileName, data, MAX_CAT_FILE_BYTES);
+        if (!tt_safe_cwcsnlen(pwszFileName, 32768, nullptr)) return fail(ERROR_INVALID_PARAMETER);
+        ok = map_file_w(pwszFileName, data);
     }
     else return fail(ERROR_INVALID_PARAMETER);
     if (!ok) return FALSE;
-    return data.file_size <= MAX_CAT_FILE_BYTES && is_catalog_bytes(data) ? TRUE : FALSE;
+    return is_catalog_bytes(data) ? TRUE : FALSE;
 }
 
 static WINAPI HANDLE tt_CryptCATOpen(WCHAR *pwszFileName, DWORD fdwOpenFlags, ULONG_PTR hProv, DWORD dwPublicVersion, DWORD dwEncodingType)
@@ -3032,7 +3039,7 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATAllocSortedMemberInfo(HANDLE hCatalog,
 {
     if (!pwszReferenceTag) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     size_t tl = 0;
-    if (!tt_safe_wcsnlen(pwszReferenceTag, 4096, &tl) || tl == 0 || tl >= 4096) {
+    if (!tt_peek_len(pwszReferenceTag, &tl) || tl == 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
@@ -3136,15 +3143,16 @@ static WINAPI BOOL tt_CryptCATVerifyMember(HANDLE hCatalog, CRYPTCATMEMBER_ *pCa
         CRYPTCATMEMBER_ cm{};
         memcpy(&cm, pCatMember, sizeof cm);
         if (cm.cbStruct != sizeof cm) return fail(ERROR_INVALID_PARAMETER);
-        if (cm.sEncodedIndirectData.cbData > 0 && cm.sEncodedIndirectData.cbData <= MAX_CAT_FILE_BYTES &&
+        if (cm.sEncodedIndirectData.cbData > 0 &&
             cm.sEncodedIndirectData.pbData &&
             tt_mem_readable(cm.sEncodedIndirectData.pbData, cm.sEncodedIndirectData.cbData)) {
-            std::vector<BYTE> enc_snap(cm.sEncodedIndirectData.pbData,
-                                       cm.sEncodedIndirectData.pbData + cm.sEncodedIndirectData.cbData);
-            OwnedIndirectData tmp;
-            if (decode_spc_indirect(enc_snap.data(), enc_snap.size(), tmp)) {
-                alg_oid = tmp.alg_oid;
-                expected_digest = tmp.digest;
+            tt::TryBuf enc_snap;
+            if (enc_snap.append(cm.sEncodedIndirectData.pbData, cm.sEncodedIndirectData.cbData)) {
+                OwnedIndirectData tmp;
+                if (decode_spc_indirect((const BYTE *)enc_snap.data(), enc_snap.size(), tmp)) {
+                    alg_oid = tmp.alg_oid;
+                    expected_digest = tmp.digest;
+                }
             }
         } else if (cm.pIndirectData && tt_mem_readable(cm.pIndirectData, sizeof(SIP_INDIRECT_DATA_))) {
             SIP_INDIRECT_DATA_ ind{};
@@ -3219,7 +3227,7 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATEnumerateMember(HANDLE hCatalog, CRYPT
 static WINAPI CRYPTCATMEMBER_ *tt_CryptCATGetMemberInfo(HANDLE hCatalog, WCHAR *pwszReferenceTag)
 {
     size_t tl = 0;
-    if (!pwszReferenceTag || !tt_safe_cwcsnlen(pwszReferenceTag, 4096, &tl) || tl >= 4096) {
+    if (!pwszReferenceTag || !tt_peek_len(pwszReferenceTag, &tl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
     std::vector<WCHAR> tag_copy(pwszReferenceTag, pwszReferenceTag + tl);
@@ -3254,7 +3262,7 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATEnumerateAttr(HANDLE hCatalog, CRYP
 static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATGetAttrInfo(HANDLE hCatalog, CRYPTCATMEMBER_ *pCatMember, WCHAR *pwszReferenceTag)
 {
     size_t tl = 0;
-    if (!pCatMember || !pwszReferenceTag || !tt_safe_cwcsnlen(pwszReferenceTag, 4096, &tl) || tl >= 4096) {
+    if (!pCatMember || !pwszReferenceTag || !tt_peek_len(pwszReferenceTag, &tl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
     std::vector<WCHAR> tag_copy(pwszReferenceTag, pwszReferenceTag + tl);
@@ -3289,7 +3297,7 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATEnumerateCatAttr(HANDLE hCatalog, C
 static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATGetCatAttrInfo(HANDLE hCatalog, WCHAR *pwszReferenceTag)
 {
     size_t tl = 0;
-    if (!pwszReferenceTag || !tt_safe_cwcsnlen(pwszReferenceTag, 4096, &tl) || tl >= 4096) {
+    if (!pwszReferenceTag || !tt_peek_len(pwszReferenceTag, &tl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
     std::vector<WCHAR> tag_copy(pwszReferenceTag, pwszReferenceTag + tl);
@@ -3309,7 +3317,7 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATPutMemberInfo(HANDLE hCatalog, WCHAR *
                                                         GUID_ *pgSubjectType, DWORD dwCertVersion, DWORD cbSIPIndirectData, BYTE *pbSIPIndirectData)
 {
     size_t tl = 0;
-    if (!pwszReferenceTag || !tt_safe_cwcsnlen(pwszReferenceTag, 4096, &tl) || tl == 0 || tl >= 4096) {
+    if (!pwszReferenceTag || !tt_peek_len(pwszReferenceTag, &tl) || tl == 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
     if (cbSIPIndirectData > 0 && (!pbSIPIndirectData || !tt_mem_readable(pbSIPIndirectData, 1))) {
@@ -3321,7 +3329,7 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATPutMemberInfo(HANDLE hCatalog, WCHAR *
     m->tag.assign(pwszReferenceTag, pwszReferenceTag + tl);
     m->tag.push_back(0);
     size_t fl = 0;
-    if (pwszFileName && tt_safe_cwcsnlen(pwszFileName, 4096, &fl) && fl > 0 && fl < 4096) {
+    if (pwszFileName && tt_peek_len(pwszFileName, &fl) && fl > 0) {
         m->filename.assign(pwszFileName, pwszFileName + fl);
         m->filename.push_back(0);
     }
@@ -3335,9 +3343,12 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATPutMemberInfo(HANDLE hCatalog, WCHAR *
          * pbSIPIndirectData points to a SIP_INDIRECT_DATA struct). */
         auto oid_data = std::unique_ptr<OwnedIndirectData>(new (std::nothrow) OwnedIndirectData());
         if (!oid_data) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-        if (pbSIPIndirectData[0] == 0x30 && cbSIPIndirectData <= MAX_CAT_FILE_BYTES &&
+        if (pbSIPIndirectData[0] == 0x30 &&
             tt_mem_readable(pbSIPIndirectData, cbSIPIndirectData) &&
             decode_spc_indirect(pbSIPIndirectData, cbSIPIndirectData, *oid_data)) {
+            void *probe = malloc(cbSIPIndirectData);
+            if (!probe) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+            free(probe);
             m->enc_indirect.assign(pbSIPIndirectData, pbSIPIndirectData + cbSIPIndirectData);
             m->indirect = std::move(oid_data);
         } else if (cbSIPIndirectData >= sizeof(SIP_INDIRECT_DATA_)) {
@@ -3347,17 +3358,25 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATPutMemberInfo(HANDLE hCatalog, WCHAR *
             SIP_INDIRECT_DATA_ tmp{};
             memcpy(&tmp, pbSIPIndirectData, sizeof tmp);
             size_t olen = 0;
-            if (tmp.Data.pszObjId && tt_safe_cstrnlen(tmp.Data.pszObjId, 256, &olen) && olen < 256)
+            if (tmp.Data.pszObjId && tt_peek_len(tmp.Data.pszObjId, &olen))
                 oid_data->data_oid.assign(tmp.Data.pszObjId, olen);
-            if (tmp.Data.Value.cbData && tmp.Data.Value.cbData <= MAX_CAT_FILE_BYTES &&
-                tmp.Data.Value.pbData && tt_mem_readable(tmp.Data.Value.pbData, tmp.Data.Value.cbData))
+            if (tmp.Data.Value.cbData &&
+                tmp.Data.Value.pbData && tt_mem_readable(tmp.Data.Value.pbData, tmp.Data.Value.cbData)) {
+                void *probe = malloc(tmp.Data.Value.cbData);
+                if (!probe) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+                free(probe);
                 oid_data->data_val.assign(tmp.Data.Value.pbData, tmp.Data.Value.pbData + tmp.Data.Value.cbData);
-            if (tmp.DigestAlgorithm.pszObjId && tt_safe_cstrnlen(tmp.DigestAlgorithm.pszObjId, 256, &olen) && olen < 256)
+            }
+            if (tmp.DigestAlgorithm.pszObjId && tt_peek_len(tmp.DigestAlgorithm.pszObjId, &olen))
                 oid_data->alg_oid.assign(tmp.DigestAlgorithm.pszObjId, olen);
-            if (tmp.DigestAlgorithm.Parameters.cbData && tmp.DigestAlgorithm.Parameters.cbData <= 65536 &&
+            if (tmp.DigestAlgorithm.Parameters.cbData &&
                 tmp.DigestAlgorithm.Parameters.pbData &&
-                tt_mem_readable(tmp.DigestAlgorithm.Parameters.pbData, tmp.DigestAlgorithm.Parameters.cbData))
+                tt_mem_readable(tmp.DigestAlgorithm.Parameters.pbData, tmp.DigestAlgorithm.Parameters.cbData)) {
+                void *probe = malloc(tmp.DigestAlgorithm.Parameters.cbData);
+                if (!probe) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+                free(probe);
                 oid_data->alg_params.assign(tmp.DigestAlgorithm.Parameters.pbData, tmp.DigestAlgorithm.Parameters.pbData + tmp.DigestAlgorithm.Parameters.cbData);
+            }
             if (tmp.Digest.cbData && tmp.Digest.cbData <= EVP_MAX_MD_SIZE &&
                 tmp.Digest.pbData && tt_mem_readable(tmp.Digest.pbData, tmp.Digest.cbData))
                 oid_data->digest.assign(tmp.Digest.pbData, tmp.Digest.pbData + tmp.Digest.cbData);
@@ -3376,18 +3395,20 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATPutMemberInfo(HANDLE hCatalog, WCHAR *
     return ret;
 }
 
-static constexpr DWORD MAX_CAT_ATTR_BYTES = 64u << 20;
-
 static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATPutAttrInfo(HANDLE hCatalog, CRYPTCATMEMBER_ *pCatMember, WCHAR *pwszReferenceTag,
                                                          DWORD dwAttrTypeAndAction, DWORD cbData, BYTE *pbData)
 {
     size_t tl = 0;
-    if (!pCatMember || !pwszReferenceTag || !tt_safe_cwcsnlen(pwszReferenceTag, 4096, &tl) || !tl || tl >= 4096) {
+    if (!pCatMember || !pwszReferenceTag || !tt_peek_len(pwszReferenceTag, &tl) || !tl) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
-    if (cbData > MAX_CAT_ATTR_BYTES) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     if (cbData > 0 && (!pbData || !tt_mem_readable(pbData, cbData))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+    }
+    if (cbData > 0) {
+        void *probe = malloc(cbData);
+        if (!probe) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+        free(probe);
     }
     auto ae = std::unique_ptr<CatAttrEntry>(new (std::nothrow) CatAttrEntry());
     if (!ae) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
@@ -3411,12 +3432,16 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATPutCatAttrInfo(HANDLE hCatalog, WCH
                                                             DWORD dwAttrTypeAndAction, DWORD cbData, BYTE *pbData)
 {
     size_t tl = 0;
-    if (!pwszReferenceTag || !tt_safe_cwcsnlen(pwszReferenceTag, 4096, &tl) || !tl || tl >= 4096) {
+    if (!pwszReferenceTag || !tt_peek_len(pwszReferenceTag, &tl) || !tl) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
-    if (cbData > MAX_CAT_ATTR_BYTES) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     if (cbData > 0 && (!pbData || !tt_mem_readable(pbData, cbData))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+    }
+    if (cbData > 0) {
+        void *probe = malloc(cbData);
+        if (!probe) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+        free(probe);
     }
     auto ae = std::unique_ptr<CatAttrEntry>(new (std::nothrow) CatAttrEntry());
     if (!ae) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
@@ -3610,9 +3635,14 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
     };
 
     int64_t fsz = 0;
-    if (!fn_size(hf, &fsz) || fsz < 0 || (uint64_t)fsz > MAX_CDF_FILE_BYTES) {
+    if (!fn_size(hf, &fsz) || fsz < 0) {
         drop_st();
         tt_set_last_error(ERROR_INVALID_DATA);
+        return nullptr;
+    }
+    if ((uint64_t)fsz > SIZE_MAX) {
+        drop_st();
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
 
@@ -3651,7 +3681,7 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
     if (raw_sz >= 2 && raw_p[0] == 0xFF && raw_p[1] == 0xFE) {
         size_t wcnt = (raw_sz - 2) / 2;
         size_t i = 0;
-        while (i < wcnt && cdf_lines.size() < MAX_CDF_LINES) {
+        while (i < wcnt) {
             DWORD line_off = (DWORD)(2 + i * 2);
             std::vector<WCHAR> wline;
             while (i < wcnt) {
@@ -3666,7 +3696,7 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
     } else {
         size_t start = (raw_sz >= 3 && raw_p[0] == 0xEF && raw_p[1] == 0xBB && raw_p[2] == 0xBF) ? 3 : 0;
         size_t pos = start;
-        while (pos < raw_sz && cdf_lines.size() < MAX_CDF_LINES) {
+        while (pos < raw_sz) {
             DWORD line_off = (DWORD)pos;
             size_t end = pos;
             while (end < raw_sz && raw_p[end] != '\n') end++;
@@ -3764,7 +3794,7 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
                         break;
                     }
                 }
-                if (!dup_key && raw_cat_attrs.size() < MAX_CDF_CAT_ATTRS)
+                if (!dup_key)
                     raw_cat_attrs.push_back(CdfRawAttr{ val, line });
             }
         } else if (sec == SEC_FILES) {
@@ -3783,8 +3813,7 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
             size_t dstart = tag.size();
             while (dstart > 0 && isdigit((unsigned char)tag[dstart - 1])) dstart--;
             if (dstart < tag.size() && dstart >= 5 && !strncasecmp(tag.c_str() + dstart - 4, "ATTR", 4)) {
-                if (pending_member_attrs.size() < MAX_CDF_CAT_ATTRS)
-                    pending_member_attrs.push_back(PendingMemberAttr{ tag.substr(0, dstart - 4), CdfRawAttr{ fpath, line } });
+                pending_member_attrs.push_back(PendingMemberAttr{ tag.substr(0, dstart - 4), CdfRawAttr{ fpath, line } });
                 continue;
             }
             if (tag.size() > 8 && !strcasecmp(tag.c_str() + tag.size() - 8, "ALTSIPID")) {
@@ -4180,7 +4209,7 @@ static bool cdf_enum_member_core(CRYPTCATCDF_ *pCDF, const CRYPTCATMEMBER_ *pPre
     std::vector<WCHAR> prev_tag_copy;
     if (pwszPrevCDFTag) {
         size_t tl = 0;
-        if (!tt_safe_wcsnlen(pwszPrevCDFTag, 4096, &tl) || tl >= 4096) {
+        if (!tt_peek_len(pwszPrevCDFTag, &tl)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return false;
         }
@@ -4464,7 +4493,7 @@ static CRYPTCATATTRIBUTE_ *cdf_enum_member_attrs_core(CRYPTCATCDF_ *pCDF, const 
 
     if (pwszMemberTag) {
         size_t tl = 0;
-        if (!tt_safe_wcsnlen(pwszMemberTag, 4096, &tl) || tl == 0 || tl >= 4096) {
+        if (!tt_peek_len(pwszMemberTag, &tl) || tl == 0) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return finish(nullptr);
         }
@@ -6072,10 +6101,14 @@ static WINAPI BOOL tt_MsCatConstructHashTag(DWORD cbDigest, BYTE *pbDigest, WCHA
 {
     if (!ppwszHashTag || !tt_mem_writable(ppwszHashTag, sizeof(WCHAR *))) return fail(ERROR_INVALID_PARAMETER);
     *ppwszHashTag = nullptr;
-    if (!cbDigest || cbDigest > 4096u || !pbDigest || !tt_mem_readable(pbDigest, cbDigest))
+    if (!cbDigest || !pbDigest || !tt_mem_readable(pbDigest, cbDigest))
         return fail(ERROR_INVALID_PARAMETER);
-    size_t chars = (size_t)cbDigest * 2u + 1u;
-    WCHAR *out = (WCHAR *)tt_LocalAlloc(0x0040u /* LPTR */, chars * sizeof(WCHAR));
+    size_t chars = 0, out_bytes = 0;
+    if (!tt::checked_mul((size_t)cbDigest, (size_t)2u, &chars) ||
+        !tt::checked_add(chars, (size_t)1u, &chars) ||
+        !tt::checked_mul(chars, sizeof(WCHAR), &out_bytes))
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
+    WCHAR *out = (WCHAR *)tt_LocalAlloc(0x0040u /* LPTR */, out_bytes);
     if (!out) return fail(ERROR_NOT_ENOUGH_MEMORY);
     static const char hex[] = "0123456789ABCDEF";
     for (DWORD i = 0; i < cbDigest; i++) {
@@ -6342,7 +6375,7 @@ static WINAPI LONG tt_ConfigCiPackageFamilyNameCheck(void *pProvData, const WCHA
     (void)dwFlags;
     if (!pProvData || !tt_mem_readable(pProvData, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     size_t n = 0;
-    if (pwszPfn && !tt_safe_wcsnlen(pwszPfn, 1024, &n)) return ERROR_INVALID_PARAMETER;
+    if (pwszPfn && !tt_peek_len(pwszPfn, &n)) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 
