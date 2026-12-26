@@ -691,7 +691,29 @@ static void test_h15c_14(HMODULE xa2_mod)
  * H15C-9: mmdevapi modMessage concurrent MODM_DATA vs MODM_CLOSE UAF
  * ========================================================================= */
 typedef DWORD (WINAPI *pfn_modMessage)(UINT, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR);
+typedef DWORD (WINAPI *pfn_midMessage)(UINT, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR);
 typedef struct MY_MIDIOPENDESC { HANDLE hMidi; DWORD_PTR callback, instance, devnode; } MY_MIDIOPENDESC;
+
+static volatile LONG g_mid_cb_hits;
+static volatile LONG g_mid_close_hits;
+static void CALLBACK h15c9_mid_cb(HANDLE h, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2)
+{
+    (void)h; (void)inst; (void)p1; (void)p2;
+    if (msg == MIM_DATA) InterlockedIncrement(&g_mid_cb_hits);
+    else if (msg == MIM_CLOSE) InterlockedIncrement(&g_mid_close_hits);
+}
+
+struct midm_send_arg {
+    HMIDIOUT vout;
+    volatile LONG stop;
+};
+static DWORD WINAPI midm_virtual_sender(void *p)
+{
+    struct midm_send_arg *a = (struct midm_send_arg *)p;
+    while (!InterlockedCompareExchange(&a->stop, 0, 0))
+        midiOutShortMsg(a->vout, 0x00403C90u);
+    return 0;
+}
 
 struct modm_race_arg {
     pfn_modMessage mod;
@@ -716,7 +738,8 @@ static void test_h15c_9(void)
     HMODULE mm = LoadLibraryA("mmdevapi.dll");
     NEED(mm != NULL, "LoadLibrary(mmdevapi) failed");
     pfn_modMessage mod = (pfn_modMessage)GetProcAddress(mm, "modMessage");
-    NEED(mod != NULL, "modMessage missing");
+    pfn_midMessage mid = (pfn_midMessage)GetProcAddress(mm, "midMessage");
+    NEED(mod != NULL && mid != NULL, "modMessage/midMessage missing");
 
     DWORD ndevs = mod(0, 1 /* MODM_GETNUMDEVS */, 0, 0, 0);
     NEED(ndevs > 0, "MODM_GETNUMDEVS == 0");
@@ -747,6 +770,48 @@ static void test_h15c_9(void)
         CHECK(mod(0, 7 /* MODM_DATA */, user, 0x00003C80u, 0) == MMSYSERR_INVALHANDLE,
               "H15C-9: post-close MODM_DATA[%d]", iter);
     }
+
+    /* Concurrent virtual MIDI In delivery (drv_midi_cb off-lock) vs MIDM_CLOSE stress */
+    UINT vin_id = (UINT)-1, vout_id = (UINT)-1;
+    UINT nin = mid(0, 53 /* MIDM_GETNUMDEVS */, 0, 0, 0);
+    for (UINT i = 0; i < nin; i++) {
+        MIDIINCAPSW c;
+        memset(&c, 0, sizeof(c));
+        if (mid(i, 54 /* MIDM_GETDEVCAPS */, 0, (DWORD_PTR)&c, sizeof(c)) == MMSYSERR_NOERROR &&
+            wcsstr(c.szPname, L"Virtual")) { vin_id = i; break; }
+    }
+    UINT nout = midiOutGetNumDevs();
+    for (UINT i = 0; i < nout; i++) {
+        MIDIOUTCAPSW c;
+        memset(&c, 0, sizeof(c));
+        if (midiOutGetDevCapsW(i, &c, sizeof(c)) == MMSYSERR_NOERROR &&
+            wcsstr(c.szPname, L"Virtual")) { vout_id = i; break; }
+    }
+    NEED(vin_id != (UINT)-1 && vout_id != (UINT)-1, "H15C-9: virtual MIDI devices missing (nin=%u nout=%u)", nin, nout);
+
+    HMIDIOUT vout = NULL;
+    NEED(midiOutOpen(&vout, vout_id, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR && vout != NULL,
+         "H15C-9: midiOutOpen(virtual) failed");
+    InterlockedExchange(&g_mid_cb_hits, 0);
+    InterlockedExchange(&g_mid_close_hits, 0);
+    struct midm_send_arg sa = { vout, 0 };
+    HANDLE sth = CreateThread(NULL, 0, midm_virtual_sender, &sa, 0, NULL);
+    for (int iter = 0; iter < 60; iter++) {
+        MY_MIDIOPENDESC d = { (HANDLE)(uintptr_t)(0x2000 + iter), (DWORD_PTR)h15c9_mid_cb, 0x55AAu, 0 };
+        DWORD_PTR user = 0;
+        r = mid(vin_id, 55 /* MIDM_OPEN */, (DWORD_PTR)&user, (DWORD_PTR)&d, CALLBACK_FUNCTION);
+        NEED(r == MMSYSERR_NOERROR && user != 0, "MIDM_OPEN[%d] r=%lu", iter, (unsigned long)r);
+        CHECK(mid(vin_id, 60 /* MIDM_START */, user, 0, 0) == MMSYSERR_NOERROR, "MIDM_START[%d]", iter);
+        if (iter & 1) Sleep(1);
+        CHECK(mid(vin_id, 56 /* MIDM_CLOSE */, user, 0, 0) == MMSYSERR_NOERROR, "MIDM_CLOSE[%d]", iter);
+        CHECK(mid(vin_id, 56 /* MIDM_CLOSE */, user, 0, 0) == MMSYSERR_INVALHANDLE, "double MIDM_CLOSE[%d]", iter);
+    }
+    InterlockedExchange(&sa.stop, 1);
+    if (sth) { WaitForSingleObject(sth, 2000); CloseHandle(sth); }
+    midiOutClose(vout);
+    CHECK(InterlockedCompareExchange(&g_mid_cb_hits, 0, 0) > 0, "H15C-9: expected MIM_DATA callbacks during virtual race");
+    CHECK(InterlockedCompareExchange(&g_mid_close_hits, 0, 0) == 60,
+          "H15C-9: expected 60 MIM_CLOSE callbacks, got %ld", (long)InterlockedCompareExchange(&g_mid_close_hits, 0, 0));
     FreeLibrary(mm);
 }
 
@@ -915,6 +980,28 @@ static void ac_init_call(void *p)
     struct ac_init_arg *a = (struct ac_init_arg *)p;
     a->hr = IAudioClient_Initialize(a->ac, AUDCLNT_SHAREMODE_SHARED, 0, 1000000, 0, a->wf, NULL);
 }
+static void ac_is_fmt_call(void *p)
+{
+    struct ac_init_arg *a = (struct ac_init_arg *)p;
+    WAVEFORMATEX *closest = NULL;
+    a->hr = IAudioClient_IsFormatSupported(a->ac, AUDCLNT_SHAREMODE_SHARED, a->wf, &closest);
+    if (closest) CoTaskMemFree(closest);
+}
+struct ac_wf_race_arg {
+    volatile WAVEFORMATEX *wf;
+    volatile LONG stop;
+};
+static DWORD WINAPI ac_wf_racer(void *p)
+{
+    struct ac_wf_race_arg *a = (struct ac_wf_race_arg *)p;
+    while (!InterlockedCompareExchange(&a->stop, 0, 0)) {
+        a->wf->nChannels = 0;
+        a->wf->nBlockAlign = 0;
+        a->wf->nChannels = 2;
+        a->wf->nBlockAlign = 4;
+    }
+    return 0;
+}
 
 struct sp_act_arg { MY_ISpatialAudioClient *sac; const PROPVARIANT *pv; void *out; HRESULT hr; };
 static void sp_act_call(void *p)
@@ -952,23 +1039,58 @@ static void test_h15c_15(void)
     CHECK(!caught && ia.hr == E_POINTER,
           "H15C-15A: unreadable wf Initialize caught=%d hr=0x%08lx", caught, (unsigned long)ia.hr);
 
+    memset(&sn, 0, sizeof(sn));
+    ia.hr = S_OK;
+    caught = seh_call(ac_is_fmt_call, &ia, &sn);
+    CHECK(!caught && ia.hr == E_POINTER,
+          "H15C-15A: unreadable wf IsFormatSupported caught=%d hr=0x%08lx", caught, (unsigned long)ia.hr);
+
     /* 16-byte PCMWAVEFORMAT placed right before PAGE_NOACCESS must still succeed with AUTOCONVERTPCM */
     WAVEFORMATEX *mix = NULL;
     hr = IAudioClient_GetMixFormat(ac, &mix);
-    if (hr == S_OK && mix) {
-        PCMWAVEFORMAT *pcm = (PCMWAVEFORMAT *)(g_noaccess - sizeof(PCMWAVEFORMAT));
-        pcm->wf.wFormatTag = WAVE_FORMAT_PCM;
-        pcm->wf.nChannels = mix->nChannels <= 2 ? mix->nChannels : 2;
-        pcm->wf.nSamplesPerSec = mix->nSamplesPerSec;
-        pcm->wBitsPerSample = 16;
-        pcm->wf.nBlockAlign = (WORD)(pcm->wf.nChannels * 2);
-        pcm->wf.nAvgBytesPerSec = pcm->wf.nSamplesPerSec * pcm->wf.nBlockAlign;
-        hr = IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, 0x80000000u /* AUTOCONVERTPCM */,
-                                     1000000, 0, (const WAVEFORMATEX *)pcm, NULL);
-        CHECK(hr == S_OK, "H15C-15A: 16B PCMWAVEFORMAT at page end hr=0x%08lx", (unsigned long)hr);
-        CoTaskMemFree(mix);
-    }
+    NEED(hr == S_OK && mix != NULL, "H15C-15A: GetMixFormat hr=0x%08lx", (unsigned long)hr);
+    PCMWAVEFORMAT *pcm = (PCMWAVEFORMAT *)(g_noaccess - sizeof(PCMWAVEFORMAT));
+    pcm->wf.wFormatTag = WAVE_FORMAT_PCM;
+    pcm->wf.nChannels = mix->nChannels <= 2 ? mix->nChannels : 2;
+    pcm->wf.nSamplesPerSec = mix->nSamplesPerSec;
+    pcm->wBitsPerSample = 16;
+    pcm->wf.nBlockAlign = (WORD)(pcm->wf.nChannels * 2);
+    pcm->wf.nAvgBytesPerSec = pcm->wf.nSamplesPerSec * pcm->wf.nBlockAlign;
+    hr = IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, 0x80000000u /* AUTOCONVERTPCM */,
+                                 1000000, 0, (const WAVEFORMATEX *)pcm, NULL);
+    CHECK(hr == S_OK, "H15C-15A: 16B PCMWAVEFORMAT at page end hr=0x%08lx", (unsigned long)hr);
     IAudioClient_Release(ac);
+
+    /* Concurrent wf TOCTOU stress on Initialize & IsFormatSupported: must never accept mutated invalid format */
+    WAVEFORMATEX rwf;
+    memset(&rwf, 0, sizeof(rwf));
+    rwf.wFormatTag = WAVE_FORMAT_PCM;
+    rwf.nChannels = 2;
+    rwf.nSamplesPerSec = mix->nSamplesPerSec;
+    rwf.wBitsPerSample = 16;
+    rwf.nBlockAlign = 4;
+    rwf.nAvgBytesPerSec = mix->nSamplesPerSec * 4;
+    CoTaskMemFree(mix);
+
+    struct ac_wf_race_arg wra = { &rwf, 0 };
+    HANDLE wth = CreateThread(NULL, 0, ac_wf_racer, &wra, 0, NULL);
+    int bad_buf = 0;
+    for (int i = 0; i < 80; i++) {
+        IAudioClient *ac2 = NULL;
+        if (IMMDevice_Activate(dev, &MY_IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&ac2) == S_OK && ac2) {
+            WAVEFORMATEX *cl = NULL;
+            IAudioClient_IsFormatSupported(ac2, AUDCLNT_SHAREMODE_SHARED, &rwf, &cl);
+            if (cl) CoTaskMemFree(cl);
+            if (IAudioClient_Initialize(ac2, AUDCLNT_SHAREMODE_SHARED, 0x80000000u, 1000000, 0, &rwf, NULL) == S_OK) {
+                UINT32 bs = 0;
+                if (IAudioClient_GetBufferSize(ac2, &bs) != S_OK || bs == 0) bad_buf++;
+            }
+            IAudioClient_Release(ac2);
+        }
+    }
+    InterlockedExchange(&wra.stop, 1);
+    if (wth) { WaitForSingleObject(wth, 2000); CloseHandle(wth); }
+    CHECK(bad_buf == 0, "H15C-15A: wf TOCTOU produced %d broken clients", bad_buf);
 
     /* Subtest B: SpatialAudioStream SEH unwind in NotifyObject->AddRef() & NotifyObject->Release() */
     MY_ISpatialAudioClient *sac = NULL;
@@ -1151,6 +1273,7 @@ static void test_h15c_22(void)
 
 int main(void)
 {
+    SetEnvironmentVariableA("TITANIA_VIRTUAL_MIDI", "1");
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(hr)) { printf("CoInitializeEx failed 0x%08lx\n", (unsigned long)hr); return 1; }
 
