@@ -14037,3 +14037,10 @@ src/d3d10.cpp                        ^test_h14b_d3d10_1440\b
 src/d3dcompiler.cpp                  ^test_h14b_d3d10_1440\b
 src/d3dcompiler_link.cpp             ^test_h14b_d3d10_1440\b
 tests/test_h14b_d3d10_1440.c         ^test_h14b_d3d10_1440\b
+# test_h14c_xaudio2_1440: Hunt-14 P2A XAudio2 (H14C-3/6/11/15/18)
+src/xaudio2.cpp                      ^test_h14c_xaudio2_1440\b
+src/xaudio2_internal.h               ^test_h14c_xaudio2_1440\b
+src/xaudio2_voice.cpp                ^test_h14c_xaudio2_1440\b
+src/xaudio2_fx.cpp                   ^test_h14c_xaudio2_1440\b
+src/xaudio2_hrtf.cpp                 ^test_h14c_xaudio2_1440\b
+tests/test_h14c_xaudio2_1440.c       ^test_h14c_xaudio2_1440\b

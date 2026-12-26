@@ -63,11 +63,19 @@ private:
     unsigned comb_len_[COMBS] = {}, comb_pos_[COMBS] = {};
     float comb_lp_[COMBS] = {};
 
-    static bool mono_float(const WAVEFORMATEX *f, WORD ch)
+    static bool mono_float(const WAVEFORMATEX *f, WORD ch, UINT32 *out_rate = nullptr)
     {
-        if (!f || f->wBitsPerSample != 32 || f->nChannels != ch || f->nSamplesPerSec < XAUDIO2_MIN_SAMPLE_RATE || f->nSamplesPerSec > XAUDIO2_MAX_SAMPLE_RATE) return false;
-        if (f->wFormatTag == 3) return true;
-        return f->wFormatTag == 0xFFFE && f->cbSize >= 22 && ((const WAVEFORMATEXTENSIBLE *)f)->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_;
+        if (!f || !tt_mem_readable(f, sizeof(WAVEFORMATEX))) return false;
+        WAVEFORMATEX w = {};
+        memcpy(&w, f, sizeof(w));
+        if (w.wBitsPerSample != 32 || w.nChannels != ch || w.nSamplesPerSec < XAUDIO2_MIN_SAMPLE_RATE || w.nSamplesPerSec > XAUDIO2_MAX_SAMPLE_RATE) return false;
+        if (w.wFormatTag == 3) { if (out_rate) *out_rate = w.nSamplesPerSec; return true; }
+        if (w.wFormatTag != 0xFFFE || w.cbSize < 22 || !tt_mem_readable(f, sizeof(WAVEFORMATEXTENSIBLE))) return false;
+        WAVEFORMATEXTENSIBLE ext = {};
+        memcpy(&ext, f, sizeof(ext));
+        if (ext.SubFormat != KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_) return false;
+        if (out_rate) *out_rate = w.nSamplesPerSec;
+        return true;
     }
     float distance_gain(float d) const
     {
@@ -145,7 +153,7 @@ public:
 
     HRESULT WINAPI GetRegistrationProperties(XAPO_REGISTRATION_PROPERTIES **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         auto *p = (XAPO_REGISTRATION_PROPERTIES *)tt_CoTaskMemAlloc(sizeof(XAPO_REGISTRATION_PROPERTIES));
         if (!p) { *out = nullptr; return E_OUTOFMEMORY; }
         memset(p, 0, sizeof(XAPO_REGISTRATION_PROPERTIES));
@@ -161,15 +169,22 @@ public:
      * rate when it gives one) */
     static HRESULT check_fmt(const WAVEFORMATEX *other, const WAVEFORMATEX *f, WORD ch, WAVEFORMATEX **supported)
     {
+        if (supported && !tt_mem_writable(supported, sizeof(*supported))) return E_POINTER;
         if (supported) *supported = nullptr;
-        if (!f) return E_POINTER;
-        bool rate_ok = !other || other->nSamplesPerSec == f->nSamplesPerSec;
+        if (!f || !tt_mem_readable(f, sizeof(WAVEFORMATEX))) return E_POINTER;
+        WAVEFORMATEX wf = {}, wo = {};
+        memcpy(&wf, f, sizeof(wf));
+        if (other) {
+            if (!tt_mem_readable(other, sizeof(WAVEFORMATEX))) return E_POINTER;
+            memcpy(&wo, other, sizeof(wo));
+        }
+        bool rate_ok = !other || wo.nSamplesPerSec == wf.nSamplesPerSec;
         if (mono_float(f, ch) && rate_ok) return S_OK;
         if (supported) {
             auto *n = (WAVEFORMATEX *)tt_CoTaskMemAlloc(sizeof(WAVEFORMATEX));
             if (!n) return E_OUTOFMEMORY;
             memset(n, 0, sizeof(WAVEFORMATEX));
-            UINT32 rate = other ? other->nSamplesPerSec : f->nSamplesPerSec;
+            UINT32 rate = other ? wo.nSamplesPerSec : wf.nSamplesPerSec;
             if (rate < XAUDIO2_MIN_SAMPLE_RATE || rate > XAUDIO2_MAX_SAMPLE_RATE) rate = 48000;
             n->wFormatTag = 3; n->nChannels = ch; n->nSamplesPerSec = rate; n->wBitsPerSample = 32;
             n->nBlockAlign = (WORD)(4 * ch); n->nAvgBytesPerSec = rate * 4 * ch;
@@ -188,10 +203,14 @@ public:
     HRESULT WINAPI Initialize(const void *, UINT32) override { return S_OK; }
     HRESULT WINAPI LockForProcess(UINT32 nin, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *in, UINT32 nout, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *out) override
     {
-        if (nin != 1 || nout != 1 || !in || !out) return E_INVALIDARG;
-        if (!mono_float(in->pFormat, 1) || !mono_float(out->pFormat, 2) || in->pFormat->nSamplesPerSec != out->pFormat->nSamplesPerSec)
+        if (nin != 1 || nout != 1 || !in || !out || !tt_mem_readable(in, sizeof(*in)) || !tt_mem_readable(out, sizeof(*out))) return E_INVALIDARG;
+        XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS in_s = {}, out_s = {};
+        memcpy(&in_s, in, sizeof(in_s));
+        memcpy(&out_s, out, sizeof(out_s));
+        UINT32 in_rate = 0, out_rate = 0;
+        if (!mono_float(in_s.pFormat, 1, &in_rate) || !mono_float(out_s.pFormat, 2, &out_rate) || in_rate != out_rate)
             return XAPO_E_FORMAT_UNSUPPORTED;
-        rate_ = in->pFormat->nSamplesPerSec;
+        rate_ = in_rate;
         for (int i = 0; i < COMBS; i++) comb_[i].assign((size_t)(16.7f * 3.0f * (float)rate_ / 1000.0f) + 2, 0.0f);   /* the Large room */
         {   /* not real time: the current parameters and the room for this rate, before the first Process */
             tt::ScopedLock l(lock_);
@@ -279,10 +298,20 @@ public:
     }
     void WINAPI TT_NOSP Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override
     {
-        if (!in || !out || !out->pBuffer) return;
-        UINT32 n = in->ValidFrameCount;
-        const float *s = in->BufferFlags == 1 /* XAPO_BUFFER_VALID */ ? (const float *)in->pBuffer : nullptr;
-        float *o = (float *)out->pBuffer;
+        if (!in || !out) return;
+        if (!probe_r(in, sizeof(*in)) || !probe_w(out, sizeof(*out))) return;
+        XAPO_PROCESS_BUFFER_PARAMETERS in_s = *in;
+        XAPO_PROCESS_BUFFER_PARAMETERS out_s = *out;
+        const bool valid_in = (in_s.BufferFlags == 1 /* XAPO_BUFFER_VALID */);
+        if (!out_s.pBuffer || (valid_in && !in_s.pBuffer)) return;
+        UINT32 n = in_s.ValidFrameCount;
+        uint64_t ib64 = (uint64_t)n * sizeof(float);
+        uint64_t ob64 = (uint64_t)n * 2u * sizeof(float);
+        if (ib64 > SIZE_MAX || ob64 > SIZE_MAX) return;
+        if (valid_in && ib64 && !probe_r(in_s.pBuffer, (size_t)ib64)) return;
+        if (ob64 && !probe_w(out_s.pBuffer, (size_t)ob64)) return;
+        const float *s = valid_in ? (const float *)in_s.pBuffer : nullptr;
+        float *o = (float *)out_s.pBuffer;
         out->ValidFrameCount = n;
         out->BufferFlags = 1;
         if (!enabled || !locked_) {   /* the dry source on both ears */
@@ -302,7 +331,7 @@ public:
     ~HrtfParams() { d_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = nullptr; return E_POINTER; }
         if (*piid == IID_IXAPOHrtfParameters) { AddRef(); *out = this; return S_OK; }
@@ -310,15 +339,17 @@ public:
     }
     HRESULT WINAPI SetSourcePosition(const HrtfPosition *p) override
     {
-        if (!p) return E_POINTER;
-        const HrtfPosition s = *p;   /* update runs under the lock */
+        if (!p || !tt_mem_readable(p, sizeof(*p))) return E_POINTER;
+        HrtfPosition s;
+        memcpy(&s, p, sizeof(s));   /* update runs under the lock */
         if (!finite_(s.x) || !finite_(s.y) || !finite_(s.z)) return E_INVALIDARG;
         return d_->update([&](auto &v) { v.pos[0] = s.x; v.pos[1] = s.y; v.pos[2] = s.z; });
     }
     HRESULT WINAPI SetSourceOrientation(const HrtfOrientation *o) override
     {
-        if (!o) return E_POINTER;
-        const HrtfOrientation s = *o;   /* update runs under the lock */
+        if (!o || !tt_mem_readable(o, sizeof(*o))) return E_POINTER;
+        HrtfOrientation s;
+        memcpy(&s, o, sizeof(s));   /* update runs under the lock */
         for (float f : s.element) if (!finite_(f)) return E_INVALIDARG;
         return d_->update([&](auto &v) { memcpy(v.rot, s.element, sizeof v.rot); });
     }
@@ -336,7 +367,7 @@ public:
 
 HRESULT WINAPI HrtfApo::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid) { *out = nullptr; return E_POINTER; }
     if (*piid == IID_IXAPOHrtfParameters) { *out = static_cast<IXAPOHrtfParameters *>(new (std::nothrow) HrtfParams(this)); return *out ? S_OK : E_OUTOFMEMORY; }
@@ -347,25 +378,43 @@ HRESULT WINAPI HrtfApo::QueryInterface(const GUID &iid, void **out)
  * gain at 1 m, no cutoff; omnidirectional */
 static HRESULT WINAPI tt_CreateHrtfApo(const HrtfApoInit *init, IXAPO **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     HrtfDistanceDecay dd = { 0, HRTF_MAX_GAIN_LIMIT, HRTF_MIN_GAIN_LIMIT, 1.0f, 3.402823466e+38f };
-    const HrtfDirectivity *dir = init ? init->directivity : nullptr;
-    if (init && init->distanceDecay) {
-        dd = *init->distanceDecay;
+    HrtfApoInit init_s = {};
+    if (init) {
+        if (!tt_mem_readable(init, sizeof(init_s))) return E_POINTER;
+        memcpy(&init_s, init, sizeof(init_s));
+    }
+    if (init_s.distanceDecay) {
+        if (!tt_mem_readable(init_s.distanceDecay, sizeof(dd))) return E_POINTER;
+        memcpy(&dd, init_s.distanceDecay, sizeof(dd));
         if ((dd.type != 0 && dd.type != 1) || !(dd.maxGain <= HRTF_MAX_GAIN_LIMIT && dd.maxGain >= HRTF_MIN_GAIN_LIMIT) ||
             !(dd.minGain >= HRTF_MIN_GAIN_LIMIT && dd.minGain <= dd.maxGain) || !(dd.unityGainDistance >= HRTF_MIN_UNITY_GAIN_DISTANCE) ||
             !(dd.cutoffDistance > dd.unityGainDistance))
             return E_INVALIDARG;
     }
-    if (dir) {
-        if (dir->type < HrtfOmniDirectional || dir->type > HrtfCone || !(dir->scaling >= 0 && dir->scaling <= 1)) return E_INVALIDARG;
-        if (dir->type == HrtfCardioid && !(((const HrtfDirectivityCardioid *)dir)->order > 0 &&
-                                         ((const HrtfDirectivityCardioid *)dir)->order <= 32)) return E_INVALIDARG;
-        if (dir->type == HrtfCone) {
-            auto *c = (const HrtfDirectivityCone *)dir;
-            if (!(c->innerAngle >= 0 && c->innerAngle <= c->outerAngle && c->outerAngle <= 6.2831853f)) return E_INVALIDARG;
+    union { HrtfDirectivity base; HrtfDirectivityCardioid card; HrtfDirectivityCone cone; } dir_s = {};
+    const HrtfDirectivity *dir = nullptr;
+    if (init_s.directivity) {
+        if (!tt_mem_readable(init_s.directivity, sizeof(HrtfDirectivity))) return E_POINTER;
+        memcpy(&dir_s.base, init_s.directivity, sizeof(HrtfDirectivity));
+        if (dir_s.base.type < HrtfOmniDirectional || dir_s.base.type > HrtfCone || !(dir_s.base.scaling >= 0 && dir_s.base.scaling <= 1))
+            return E_INVALIDARG;
+        if (dir_s.base.type == HrtfCardioid) {
+            if (!tt_mem_readable(init_s.directivity, sizeof(HrtfDirectivityCardioid))) return E_POINTER;
+            memcpy(&dir_s.card, init_s.directivity, sizeof(HrtfDirectivityCardioid));
+            if (dir_s.card.directivity.type != HrtfCardioid || !(dir_s.card.directivity.scaling >= 0 && dir_s.card.directivity.scaling <= 1) ||
+                !(dir_s.card.order > 0 && dir_s.card.order <= 32))
+                return E_INVALIDARG;
+        } else if (dir_s.base.type == HrtfCone) {
+            if (!tt_mem_readable(init_s.directivity, sizeof(HrtfDirectivityCone))) return E_POINTER;
+            memcpy(&dir_s.cone, init_s.directivity, sizeof(HrtfDirectivityCone));
+            if (dir_s.cone.directivity.type != HrtfCone || !(dir_s.cone.directivity.scaling >= 0 && dir_s.cone.directivity.scaling <= 1) ||
+                !(dir_s.cone.innerAngle >= 0 && dir_s.cone.innerAngle <= dir_s.cone.outerAngle && dir_s.cone.outerAngle <= 6.2831853f))
+                return E_INVALIDARG;
         }
+        dir = &dir_s.base;
     }
     *out = new (std::nothrow) HrtfApo(dd, dir);
     return *out ? S_OK : E_OUTOFMEMORY;
@@ -373,7 +422,7 @@ static HRESULT WINAPI tt_CreateHrtfApo(const HrtfApoInit *init, IXAPO **out)
 
 static HRESULT WINAPI tt_CreateHrtfApoWithDatasetType(const HrtfApoInit *init, UINT32 datasetType, IXAPO **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (datasetType > 2) return E_INVALIDARG;
     return tt_CreateHrtfApo(init, out);
@@ -399,7 +448,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IClassFactory }); }
     HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (outer) return (HRESULT)0x80040110;   /* CLASS_E_NOAGGREGATION */
         IXAPO *apo = nullptr;

@@ -30,44 +30,6 @@ inline float clampf(float v, float lo, float hi) { return !(v >= lo) ? lo : v > 
 inline float finite_in(float v) { return (v >= -1e6f && v <= 1e6f) ? v : (isfinite(v) ? (v > 0.0f ? 1e6f : -1e6f) : 0.0f); }
 inline size_t next_pow2(size_t n) { size_t p = 1; while (p < n && p < (SIZE_MAX >> 1)) p <<= 1; return p; }
 inline double sqrt_d(double v) { return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(v))); }
-/* Inline SSE2 float copy and page probers: zero SysV calls on RT WINAPI XAPO::Process paths (H13A-15) */
-inline void copy_floats(float *dst, const float *src, size_t n)
-{
-    size_t i = 0;
-    for (; i + 4 <= n; i += 4) {
-        _mm_storeu_ps(dst + i, _mm_loadu_ps(src + i));
-        __asm__ volatile("" : : : "memory");
-    }
-    for (; i < n; i++) {
-        dst[i] = src[i];
-        __asm__ volatile("" : : : "memory");
-    }
-}
-inline bool probe_r(const void *p, size_t n)
-{
-    if (!n) return true;
-    if (!p) return false;
-    uintptr_t a = (uintptr_t)p, last = a + n - 1;
-    if (last < a) return false;
-    for (;;) {
-        uint8_t b;
-        if (!tt_peek_u8((const void *)a, &b)) return false;
-        if ((a | 4095u) >= last) return true;
-        a = (a | 4095u) + 1;
-    }
-}
-inline bool probe_w(void *p, size_t n)
-{
-    if (!n) return true;
-    if (!p) return false;
-    uintptr_t a = (uintptr_t)p, last = a + n - 1;
-    if (last < a) return false;
-    for (;;) {
-        if (!tt_touch_write_byte((void *)a)) return false;
-        if ((a | 4095u) >= last) return true;
-        a = (a | 4095u) + 1;
-    }
-}
 
 /* common XAPO base: registration, format checks, locking; Derived implements process() */
 template <class D> class XapoBase : public tt::Com<D, IXAPO> {
@@ -81,7 +43,7 @@ public:
     XapoBase(const GUID &clsid, const char *name, UINT32 flags) : clsid_(clsid), name_(name), flags_(flags) {}
     HRESULT WINAPI GetRegistrationProperties(XAPO_REGISTRATION_PROPERTIES **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         auto *p = (XAPO_REGISTRATION_PROPERTIES *)tt_CoTaskMemAlloc(sizeof(XAPO_REGISTRATION_PROPERTIES));
         if (!p) { *out = nullptr; return E_OUTOFMEMORY; }
         memset(p, 0, sizeof(XAPO_REGISTRATION_PROPERTIES));
@@ -92,31 +54,46 @@ public:
         *out = p;
         return S_OK;
     }
-    static bool float_fmt(const WAVEFORMATEX *f)
+    static bool float_fmt(const WAVEFORMATEX *f, WAVEFORMATEX *snap = nullptr)
     {
-        if (!f || f->wBitsPerSample != 32) return false;
-        if (f->wFormatTag == 3) return true;
-        return f->wFormatTag == 0xFFFE && f->cbSize >= 22 && ((const WAVEFORMATEXTENSIBLE *)f)->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_;
+        if (!f || !tt_mem_readable(f, sizeof(WAVEFORMATEX))) return false;
+        WAVEFORMATEX w = {};
+        memcpy(&w, f, sizeof(w));
+        if (w.wBitsPerSample != 32) return false;
+        if (w.wFormatTag == 3) { if (snap) *snap = w; return true; }
+        if (w.wFormatTag != 0xFFFE || w.cbSize < 22 || !tt_mem_readable(f, sizeof(WAVEFORMATEXTENSIBLE))) return false;
+        WAVEFORMATEXTENSIBLE ext = {};
+        memcpy(&ext, f, sizeof(ext));
+        if (ext.SubFormat != KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_) return false;
+        if (snap) *snap = w;
+        return true;
     }
     HRESULT WINAPI IsInputFormatSupported(const WAVEFORMATEX *, const WAVEFORMATEX *in, WAVEFORMATEX **supported) override
     {
+        if (supported && !tt_mem_writable(supported, sizeof(*supported))) return E_POINTER;
         if (supported) *supported = nullptr;
         return float_fmt(in) ? S_OK : XAPO_E_FORMAT_UNSUPPORTED;
     }
     HRESULT WINAPI IsOutputFormatSupported(const WAVEFORMATEX *, const WAVEFORMATEX *out, WAVEFORMATEX **supported) override
     {
+        if (supported && !tt_mem_writable(supported, sizeof(*supported))) return E_POINTER;
         if (supported) *supported = nullptr;
         return float_fmt(out) ? S_OK : XAPO_E_FORMAT_UNSUPPORTED;
     }
     HRESULT WINAPI Initialize(const void *, UINT32) override { return S_OK; }
     HRESULT WINAPI LockForProcess(UINT32 nin, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *in, UINT32 nout, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *out) override
     {
-        if (nin != 1 || nout != 1 || !in || !out || !float_fmt(in->pFormat) || !float_fmt(out->pFormat)) return E_INVALIDARG;
-        if (in->pFormat->nSamplesPerSec != out->pFormat->nSamplesPerSec) return E_INVALIDARG;
-        UINT32 ich = in->pFormat->nChannels, och = out->pFormat->nChannels;
+        if (nin != 1 || nout != 1 || !in || !out || !tt_mem_readable(in, sizeof(*in)) || !tt_mem_readable(out, sizeof(*out))) return E_INVALIDARG;
+        XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS in_s = {}, out_s = {};
+        memcpy(&in_s, in, sizeof(in_s));
+        memcpy(&out_s, out, sizeof(out_s));
+        WAVEFORMATEX wi = {}, wo = {};
+        if (!float_fmt(in_s.pFormat, &wi) || !float_fmt(out_s.pFormat, &wo)) return E_INVALIDARG;
+        if (wi.nSamplesPerSec != wo.nSamplesPerSec) return E_INVALIDARG;
+        UINT32 ich = wi.nChannels, och = wo.nChannels;
         if (ich < 1 || ich > XAUDIO2_MAX_AUDIO_CHANNELS || och < 1 || och > XAUDIO2_MAX_AUDIO_CHANNELS) return E_INVALIDARG;
         if ((flags_ & XAPO_FLAG_CHANNELS_MUST_MATCH) && ich != och) return E_INVALIDARG;
-        in_ch_ = ich; out_ch_ = och; rate_ = in->pFormat->nSamplesPerSec; max_frames_ = in->MaxFrameCount;
+        in_ch_ = ich; out_ch_ = och; rate_ = wi.nSamplesPerSec; max_frames_ = in_s.MaxFrameCount;
         locked_ = true;
         static_cast<D *>(this)->locked();
         return S_OK;
@@ -212,16 +189,19 @@ public:
     void set_params(const void *, UINT32) {}
     void get_params(void *p, UINT32 n)
     {
-        if (!p || n < (TT_64 ? 20u : 12u)) return;   /* the SDK packs XAUDIO2FX_VOLUMEMETER_LEVELS: 20 bytes on x86-64, 12 on x86 */
-        auto *lv = (XAUDIO2FX_VOLUMEMETER_LEVELS *)p;
-        UINT32 ch = lv->ChannelCount < in_ch_ ? lv->ChannelCount : in_ch_;
+        constexpr UINT32 LV_SIZE = TT_64 ? 20u : 12u;   /* the SDK packs XAUDIO2FX_VOLUMEMETER_LEVELS: 20 bytes on x86-64, 12 on x86 */
+        if (!p || n < LV_SIZE || !tt_mem_readable(p, LV_SIZE)) return;
+        XAUDIO2FX_VOLUMEMETER_LEVELS lv = {};
+        memcpy(&lv, p, LV_SIZE);
+        UINT32 ch = lv.ChannelCount < in_ch_ ? lv.ChannelCount : in_ch_;
         float peak[XAUDIO2_MAX_AUDIO_CHANNELS], rms[XAUDIO2_MAX_AUDIO_CHANNELS];
         for (UINT32 c = 0; c < ch; c++) {
             peak[c] = u2f(__atomic_load_n(&peak_[c], __ATOMIC_RELAXED));
             rms[c] = u2f(__atomic_load_n(&rms_[c], __ATOMIC_RELAXED));
         }
-        if (lv->pPeakLevels) memcpy(lv->pPeakLevels, peak, ch * sizeof(float));
-        if (lv->pRMSLevels) memcpy(lv->pRMSLevels, rms, ch * sizeof(float));
+        size_t bytes = (size_t)ch * sizeof(float);
+        if (lv.pPeakLevels && bytes && tt_mem_writable(lv.pPeakLevels, bytes)) memcpy(lv.pPeakLevels, peak, bytes);
+        if (lv.pRMSLevels && bytes && tt_mem_writable(lv.pRMSLevels, bytes)) memcpy(lv.pRMSLevels, rms, bytes);
     }
 };
 
@@ -434,19 +414,30 @@ public:
     }
     void WINAPI TT_NOSP Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override
     {
-        if (!in || !out || !this->locked_ || !in->pBuffer || !out->pBuffer) return;
+        if (!in || !out || !this->locked_) return;
+        if (!probe_r(in, sizeof(*in)) || !probe_w(out, sizeof(*out))) return;
+        XAPO_PROCESS_BUFFER_PARAMETERS in_s = *in;
+        XAPO_PROCESS_BUFFER_PARAMETERS out_s = *out;
+        const bool valid_in = (in_s.BufferFlags == 1 /* XAPO_BUFFER_VALID */);
+        if (!out_s.pBuffer || (valid_in && !in_s.pBuffer)) return;
+        UINT32 n = in_s.ValidFrameCount, ich = in_ch_, och = out_ch_;
+        uint64_t ib64 = (uint64_t)n * (uint64_t)ich * sizeof(float);
+        uint64_t ob64 = (uint64_t)n * (uint64_t)och * sizeof(float);
+        if (ib64 > SIZE_MAX || ob64 > SIZE_MAX) return;
+        if (valid_in && ib64 && !probe_r(in_s.pBuffer, (size_t)ib64)) return;
+        if (ob64 && !probe_w(out_s.pBuffer, (size_t)ob64)) return;
         if (__builtin_expect(__atomic_load_n(&dirty_, __ATOMIC_ACQUIRE), 0)) sync_params_slow();
-        UINT32 n = in->ValidFrameCount;
-        const float *s = (const float *)in->pBuffer;
-        float *o = (float *)out->pBuffer;
+        const float *s = valid_in ? (const float *)in_s.pBuffer : nullptr;
+        float *o = (float *)out_s.pBuffer;
         out->ValidFrameCount = n;
-        out->BufferFlags = 1;
+        out->BufferFlags = enabled ? 1 /* XAPO_BUFFER_VALID */ : in_s.BufferFlags;
         /* a program may call this itself: its samples are copied in and out without the lock */
-        UINT32 ich = in_ch_, och = out_ch_, step = FX_CHUNK / (ich > och ? ich : och);
+        UINT32 step = FX_CHUNK / (ich > och ? ich : och);
         float si[FX_CHUNK], so[FX_CHUNK];
-        for (UINT32 k = 0; k < n; k += step, s += (size_t)step * ich, o += (size_t)step * och) {
+        for (UINT32 k = 0; k < n; k += step, o += (size_t)step * och) {
             UINT32 m = n - k < step ? n - k : step;
-            copy_floats(si, s, (size_t)m * ich);
+            if (s) { copy_floats(si, s, (size_t)m * ich); s += (size_t)step * ich; }
+            else zero_floats(si, (size_t)m * ich);
             if (!render(si, so, m, ich, och, enabled)) return;
             copy_floats(o, so, (size_t)m * och);
         }
@@ -616,7 +607,7 @@ public:
     }
     void set_params(const void *p, UINT32 n)
     {
-        if (!p || n != sizeof(P)) return;
+        if (!p || n != sizeof(P) || !tt_mem_readable(p, sizeof(P))) return;
         P v;
         memcpy(&v, p, sizeof v);
         tt::ScopedLock l(lock_);
@@ -627,7 +618,7 @@ public:
     }
     void get_params(void *p, UINT32 n)
     {
-        if (!p || n != sizeof(P)) return;
+        if (!p || n != sizeof(P) || !tt_mem_writable(p, sizeof(P))) return;
         P v;
         { tt::ScopedLock l(lock_); v = pending_; }
         memcpy(p, &v, sizeof v);
@@ -659,26 +650,35 @@ public:
         if (!probe_r(in, sizeof(*in)) || !probe_w(out, sizeof(*out))) return;
         XAPO_PROCESS_BUFFER_PARAMETERS in_s = *in;
         XAPO_PROCESS_BUFFER_PARAMETERS out_s = *out;
-        if (!in_s.pBuffer || !out_s.pBuffer) return;
+        const bool valid_in = (in_s.BufferFlags == 1 /* XAPO_BUFFER_VALID */);
+        if (!out_s.pBuffer || (valid_in && !in_s.pBuffer)) return;
         UINT32 n = in_s.ValidFrameCount, ch = this->in_ch_;
         uint64_t bytes64 = (uint64_t)n * (uint64_t)ch * sizeof(float);
         if (bytes64 > SIZE_MAX) return;
         size_t bytes = (size_t)bytes64;
         if (bytes) {
-            if (!probe_r(in_s.pBuffer, bytes) || !probe_w(out_s.pBuffer, bytes)) return;
-            if (out_s.pBuffer != in_s.pBuffer)
-                copy_floats((float *)out_s.pBuffer, (const float *)in_s.pBuffer, (size_t)n * ch);
+            if (valid_in && !probe_r(in_s.pBuffer, bytes)) return;
+            if (!probe_w(out_s.pBuffer, bytes)) return;
+            if (valid_in) {
+                if (out_s.pBuffer != in_s.pBuffer)
+                    copy_floats((float *)out_s.pBuffer, (const float *)in_s.pBuffer, (size_t)n * ch);
+            } else {
+                zero_floats((float *)out_s.pBuffer, (size_t)n * ch);
+            }
         }
         out->ValidFrameCount = n;
-        out->BufferFlags = in_s.BufferFlags;
         if (__builtin_expect(__atomic_load_n(&dirty_, __ATOMIC_ACQUIRE), 0)) sync_params_slow();
-        if (!enabled || static_cast<D *>(this)->idle()) return;
+        if (!enabled || static_cast<D *>(this)->idle()) {
+            out->BufferFlags = in_s.BufferFlags;
+            return;
+        }
+        out->BufferFlags = 1 /* XAPO_BUFFER_VALID */;
         /* a program may call this itself: its samples are copied in and out on the stack */
         float x[FX_CHUNK], *o = (float *)out_s.pBuffer;
         for (UINT32 k = 0, step = FX_CHUNK / ch; k < n; k += step, o += (size_t)step * ch) {
             UINT32 m = n - k < step ? n - k : step;
             copy_floats(x, o, (size_t)m * ch);
-            static_cast<D *>(this)->run(x, m, ch, in_s.BufferFlags == 1 /* XAPO_BUFFER_VALID */);
+            static_cast<D *>(this)->run(x, m, ch, valid_in);
             copy_floats(o, x, (size_t)m * ch);
         }
     }
@@ -1000,7 +1000,7 @@ void pan(float a, const float *az, const bool *skip, UINT32 n, float gain, float
 
 static HRESULT x3d_init(UINT32 mask, float speed, BYTE *handle)
 {
-    if (!handle || !(speed >= 0.000001f)) return E_INVALIDARG;   /* FLT_MIN and up */
+    if (!handle || !tt_mem_writable(handle, sizeof(X3DHandle)) || !(speed >= 0.000001f)) return E_INVALIDARG;   /* FLT_MIN and up */
     UINT32 n = __builtin_popcount(mask & 0x3FFFF);
     if (!n) return E_INVALIDARG;
     X3DHandle h = { mask, speed, n, { 0, 0 } };
@@ -1095,9 +1095,9 @@ static CDECL __attribute__((no_stack_protector)) void tt_X3DAudioCalculate(const
     if (flags & X3D_DELAY && dsp->pDelayTimes && dsp->DstChannelCount <= XAUDIO2_MAX_AUDIO_CHANNELS &&
         tt_mem_writable(dsp->pDelayTimes, (size_t)dsp->DstChannelCount * sizeof(float))) {   /* interaural delay, stereo only */
         for (UINT32 i = 0; i < dsp->DstChannelCount; i++) dsp->pDelayTimes[i] = 0;
-        if (h.mask == 3 && dist > 0 && dsp->DstChannelCount >= 2) {
+        if (h.mask == 3 && dist > 0 && dsp->DstChannelCount >= 2 && h.speed_of_sound > 0.0f) {
             float x = dot(d, right) / dist, itd = 1000.0f * 0.0875f * fabsf(x) / h.speed_of_sound;
-            dsp->pDelayTimes[x > 0 ? 0 : 1] = itd;   /* the ear away from the source hears it later */
+            dsp->pDelayTimes[x > 0 ? 0 : 1] = isfinite(itd) ? itd : 0.0f;   /* the ear away from the source hears it later */
         }
     }
     if (flags & X3D_LPF_DIRECT) dsp->LPFDirectCoefficient = curve(x3d_curve_ok(e->pLPFDirectCurve) ? e->pLPFDirectCurve : nullptr, nd, lpf_direct, 2) * cone_lpf;

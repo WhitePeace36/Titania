@@ -5,11 +5,13 @@
 #include "mmcss.h"
 #include "util/known_wait.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include <algorithm>
 #include <deque>
 #include <emmintrin.h>
 #include <math.h>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -369,12 +371,14 @@ struct FxParamsBox {
         }
     }
 };
-/* Unwind-safe off-lock pin for FxParamsBox (must be used without Engine::lock held). */
+/* Unwind-safe pin for FxParamsBox (allow_appcall=false only when Engine::lock is still held). */
 struct FxParamsPin {
-    struct Release { FxParamsBox *b; ~Release() { b->unpin(); } } rel;
+    struct Release { FxParamsBox *b; bool appcall; ~Release() { b->unpin(appcall); } } rel;
     tt_unwind_entry on_unwind;
-    __attribute__((always_inline)) explicit FxParamsPin(FxParamsBox *box)
-        : rel{ box }, on_unwind(box, [](void *p) { static_cast<FxParamsBox *>(p)->unpin(); }) {}
+    static void drop_app(void *p) { static_cast<FxParamsBox *>(p)->unpin(true); }
+    static void drop_noapp(void *p) { static_cast<FxParamsBox *>(p)->unpin(false); }
+    __attribute__((always_inline)) explicit FxParamsPin(FxParamsBox *box, bool allow_appcall = true)
+        : rel{ box, allow_appcall }, on_unwind(box, allow_appcall ? drop_app : drop_noapp) {}
     FxParamsPin(const FxParamsPin &) = delete;
     FxParamsPin &operator=(const FxParamsPin &) = delete;
 };
@@ -391,6 +395,83 @@ struct MasterClient {
 };
 void release_fx_list(std::vector<Fx> &list);
 void release_master_client(MasterClient &mc);
+/* Heap-owned vector<Fx> protected by tt::UnwindUndo so guest SEH/longjmp unwinds
+ * never leak COM refs or leave XAPOs locked. Keep as a local in the calling frame. */
+struct FxHold {
+    std::vector<Fx> *v;
+    tt::UnwindUndo undo;
+    static void drop(void *p)
+    {
+        auto *box = static_cast<std::vector<Fx> *>(p);
+        if (!box) return;
+        if (!tt_unwind_ending) release_fx_list(*box);
+        delete box;
+    }
+    __attribute__((always_inline)) FxHold()
+        : v(new (std::nothrow) std::vector<Fx>()), undo(v, drop) {}
+    ~FxHold()
+    {
+        if (!v) return;
+        if (!v->empty()) release_fx_list(*v);
+        undo.end();
+        delete v;
+    }
+    std::vector<Fx> &vec() { return *v; }
+    explicit operator bool() const { return v != nullptr; }
+    FxHold(const FxHold &) = delete;
+    FxHold &operator=(const FxHold &) = delete;
+};
+/* Inline SSE2 float copy/zero and page probers: zero SysV calls on RT WINAPI XAPO::Process paths (H13A-15). */
+inline void copy_floats(float *dst, const float *src, size_t n)
+{
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        _mm_storeu_ps(dst + i, _mm_loadu_ps(src + i));
+        __asm__ volatile("" : : : "memory");
+    }
+    for (; i < n; i++) {
+        dst[i] = src[i];
+        __asm__ volatile("" : : : "memory");
+    }
+}
+inline void zero_floats(float *dst, size_t n)
+{
+    __m128 z = _mm_setzero_ps();
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        _mm_storeu_ps(dst + i, z);
+        __asm__ volatile("" : : : "memory");
+    }
+    for (; i < n; i++) {
+        dst[i] = 0.0f;
+        __asm__ volatile("" : : : "memory");
+    }
+}
+inline bool probe_r(const void *p, size_t n)
+{
+    if (!n) return true;
+    if (!p) return false;
+    uintptr_t a = (uintptr_t)p, last = a + n - 1;
+    if (last < a) return false;
+    for (;;) {
+        uint8_t b;
+        if (!tt_peek_u8((const void *)a, &b)) return false;
+        if ((a | 4095u) >= last) return true;
+        a = (a | 4095u) + 1;
+    }
+}
+inline bool probe_w(void *p, size_t n)
+{
+    if (!n) return true;
+    if (!p) return false;
+    uintptr_t a = (uintptr_t)p, last = a + n - 1;
+    if (last < a) return false;
+    for (;;) {
+        if (!tt_touch_write_byte((void *)a)) return false;
+        if ((a | 4095u) >= last) return true;
+        a = (a | 4095u) + 1;
+    }
+}
 struct DpdsBuf {
     UINT32 *p = nullptr;
     size_t n = 0;
@@ -744,11 +825,16 @@ public:
     int busy_waiters = 0;   /* under lock */
     pthread_mutex_t busy_mx = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t busy_cv = PTHREAD_COND_INITIALIZER;
+    pthread_mutex_t stream_mx = PTHREAD_MUTEX_INITIALIZER;   /* serializes off-lock IAudioClient::Start/Stop (order: stream_mx -> lock) */
 
-    Engine()
+    Engine() = default;
+    bool init()
     {
-        wake = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
-        dev_event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
+        auto create_ev = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW");
+        if (!create_ev) return false;
+        wake = create_ev(nullptr, FALSE, FALSE, nullptr);
+        dev_event = create_ev(nullptr, FALSE, FALSE, nullptr);
+        if (!wake || !dev_event) return false;
         DWORD err = 0;
         thread = tt_thread_create_native((void *)+[](void *p) WINAPI -> DWORD {
             Engine *e = (Engine *)p;
@@ -759,10 +845,34 @@ public:
             if (own) delete e;   /* else the owner waits for this thread, then frees the engine */
             return 0;
         }, this, &err);
-        if (thread) {
-            if (auto gtid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId"))
-                __atomic_store_n(&thread_id, gtid(thread), __ATOMIC_RELEASE);
+        if (!thread) return false;
+        if (auto gtid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId"))
+            __atomic_store_n(&thread_id, gtid(thread), __ATOMIC_RELEASE);
+        return true;
+    }
+    IAudioClient_ *pin_master_client(bool *want_run)
+    {
+        EngineHold l(lock);
+        if (!master || !master->client) return nullptr;
+        IAudioClient_ *cl = master->client;
+        cl->AddRef();
+        *want_run = running && !quit;
+        return cl;
+    }
+    /* Synchronizes WASAPI render stream state OFF Engine::lock so PipeWire stalls never block the engine. */
+    void sync_master_stream()
+    {
+        IAudioClient_ *cl = nullptr;
+        {
+            tt::ScopedLock sl(stream_mx);
+            bool want_run = false;
+            cl = pin_master_client(&want_run);
+            if (cl) {
+                if (want_run) cl->Start();
+                else cl->Stop();
+            }
         }
+        if (cl) cl->Release();
     }
     /* the owner's final Release. From a callback (the engine thread, inside a pass) the engine cannot be
      * freed under its own stack, nor wait for itself: the thread stops after the callback and frees it.
@@ -789,9 +899,10 @@ public:
         if (thread) close_h(thread);
         while (!voices.empty()) destroy(voices.back(), true);
         if (dev_event) close_h(dev_event);
-        close_h(wake);
+        if (wake) close_h(wake);
         delete spare_commit;
         for (CommitScope *c = committing; c; c = c->prev) c->e = nullptr;
+        pthread_mutex_destroy(&stream_mx);
         pthread_cond_destroy(&busy_cv);
         pthread_mutex_destroy(&busy_mx);
     }
@@ -815,8 +926,11 @@ public:
                         params->p->SetParameters(data, sz);
                     });
                 } else {
+                    /* Engine::lock is held recursively: keep tt_nosuspend non-zero (allow_appcall=false),
+                     * while still pinning params against SEH unwind leaks and marking program execution. */
+                    FxParamsPin pin(params, false);
+                    tt_program_call prog;
                     params->p->SetParameters(data, sz);
-                    params->unpin(false);
                 }
             }
             break;
@@ -879,7 +993,8 @@ public:
     {
         EngineHold l(lock);
         if (pending.empty()) return S_OK;
-        CommitScope *scope = spare_commit ? spare_commit : new CommitScope;
+        CommitScope *scope = spare_commit ? spare_commit : new (std::nothrow) CommitScope;
+        if (!scope) return E_OUTOFMEMORY;
         spare_commit = nullptr;
         std::vector<Pending> &due = scope->due;
         size_t keep = 0;

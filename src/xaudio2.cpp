@@ -294,14 +294,25 @@ HRESULT open_device(Voice *v, LPCWSTR device, UINT32 ch, UINT32 rate)
     return S_OK;
 }
 
-/* Runs WITHOUT Engine::lock: guest XAPO UnlockForProcess / Release may acquire app locks or call XAudio2. */
+/* Runs WITHOUT Engine::lock: guest XAPO UnlockForProcess / Release may acquire app locks or call XAudio2.
+ * Each field is cleared before its guest call so an SEH unwind into FxHold::drop finishes remaining work without double-unlock/release. */
 void release_fx_list(std::vector<Fx> &list)
 {
     tt_program_call prog;
     for (Fx &f : list) {
-        if (f.locked) { { tt::AppCall app; f.xapo->UnlockForProcess(); } f.locked = false; }
-        if (f.params) { f.params->unpin(); f.params = nullptr; }
-        if (f.xapo) { tt::AppCall app; f.xapo->Release(); }
+        if (f.locked) {
+            f.locked = false;
+            if (f.xapo) { tt::AppCall app; f.xapo->UnlockForProcess(); }
+        }
+        if (FxParamsBox *p = f.params) {
+            f.params = nullptr;
+            p->unpin();
+        }
+        if (IXAPO *x = f.xapo) {
+            f.xapo = nullptr;
+            tt::AppCall app;
+            x->Release();
+        }
     }
     list.clear();
 }

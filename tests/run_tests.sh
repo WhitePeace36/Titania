@@ -6866,6 +6866,7 @@ run "test_h14a_vkwl_1440 noloader_gipa (H14A-11: libvulkan.so.1 missing vkGetIns
 run "test_h14b_u32win_1440 (H14B-2/18/19/21/22/23: non-LAA display, user32 probes/TOCTOU, EnumDisplayMonitors HDC, mixed-DPI DWP, create_window CBT/unwind, xwatch)" "TEST_H14B_U32WIN_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14b_u32win_1440.exe
 run "test_h14b_dcompgl_1440 (Hunt-14 P1B DComp & OpenGL: H14B-3/6/7/8/24/25/26/27/28/29/36/37)" "TEST_H14B_DCOMPGL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_WINE_DLLS="$PWD/$T" prlimit --core=1 ../titania test_h14b_dcompgl_1440.exe
 run "test_h14b_d3d10_1440 (Hunt-14 P1B d3d10/d3dcompiler/link: H14B-5/11/12/13/31/32/33/34)" "TEST_H14B_D3D10_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14b_d3d10_1440.exe
+run "test_h14c_xaudio2_1440 (Hunt-14 P2A XAudio2: H14C-3 NOSRC+FX relock, H14C-6 SEH unwind ref/lock leaks, H14C-11 silent-NULL tails+probes+X3D zero speed, H14C-15 off-lock Start/Stop, H14C-18 nothrow)" "TEST_H14C_XAUDIO2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_AUDIO_MOCK=480 prlimit --core=1 ../titania test_h14c_xaudio2_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
