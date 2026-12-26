@@ -945,11 +945,12 @@ static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *f
     si->si->props[pid] = std::move(p);
     return ERROR_SUCCESS;
 }
+static constexpr size_t MAX_SUMINFO_STR = 64u << 20;
 static WINAPI UINT tt_MsiSummaryInfoSetPropertyW(DWORD h, UINT pid, UINT type, int iv, FILETIME_ *ft, const WCHAR *s)
 {
     if (!remote_of(h, O_SUMINFO) && !get<SumInfoObj>(h, O_SUMINFO)) return ERROR_INVALID_HANDLE;
     ustr v;
-    if (s && type == 30 && !tt_read_guest_wstr(s, v)) return ERROR_INVALID_PARAMETER;
+    if (s && type == 30 && !tt_read_guest_wstr(s, v, MAX_SUMINFO_STR)) return ERROR_INVALID_PARAMETER;
     return suminfo_set(h, pid, type, iv, ft, (s && type == 30) ? &v : nullptr);
 }
 static WINAPI UINT tt_MsiSummaryInfoSetPropertyA(DWORD h, UINT pid, UINT type, int iv, FILETIME_ *ft, const char *s)
@@ -958,7 +959,7 @@ static WINAPI UINT tt_MsiSummaryInfoSetPropertyA(DWORD h, UINT pid, UINT type, i
     ustr v;
     if (s && type == 30) {
         std::string a;
-        if (!tt_read_guest_astr(s, a)) return ERROR_INVALID_PARAMETER;
+        if (!tt_read_guest_astr(s, a, MAX_SUMINFO_STR)) return ERROR_INVALID_PARAMETER;
         v = ansi_to_u16(a.c_str());
     }
     return suminfo_set(h, pid, type, iv, ft, (s && type == 30) ? &v : nullptr);

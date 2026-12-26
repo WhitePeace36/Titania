@@ -1031,6 +1031,39 @@ static void test_h16i_7_msi_suminfo(void)
         CHECK(MsiSummaryInfoSetPropertyW(hsi, 12, VT_FILETIME, 0, (FILETIME *)(uintptr_t)0x1234, NULL) == ERROR_INVALID_PARAMETER,
               "H16I-7: SetPropertyW bad ft ptr -> ERROR_INVALID_PARAMETER");
 
+        /* Regression: >32 KiB MSI summary strings must be accepted on both A and W */
+        {
+            const DWORD big_len = 40000;
+            char *big_a = (char *)malloc(big_len + 1);
+            char *out_a = (char *)malloc(big_len + 1);
+            WCHAR *big_w = (WCHAR *)malloc((big_len + 1) * sizeof(WCHAR));
+            WCHAR *out_w = (WCHAR *)malloc((big_len + 1) * sizeof(WCHAR));
+            CHECK(big_a && out_a && big_w && out_w, "H16I-7: alloc >32KiB buffers");
+            if (big_a && out_a && big_w && out_w) {
+                memset(big_a, 'A', big_len);
+                big_a[big_len] = 0;
+                for (DWORD i = 0; i < big_len; i++) big_w[i] = L'W';
+                big_w[big_len] = 0;
+
+                UINT dt = 0;
+                DWORD got = big_len + 1;
+                UINT ra = MsiSummaryInfoSetPropertyA(hsi, 6 /* PID_COMMENTS */, VT_LPSTR, 0, NULL, big_a);
+                CHECK(ra == ERROR_SUCCESS, "H16I-7: SetPropertyA >32KiB ok (r=%u)", ra);
+                ra = MsiSummaryInfoGetPropertyA(hsi, 6, &dt, NULL, NULL, out_a, &got);
+                CHECK(ra == ERROR_SUCCESS && dt == VT_LPSTR && got == big_len && memcmp(out_a, big_a, big_len) == 0,
+                      "H16I-7: GetPropertyA >32KiB roundtrip (r=%u dt=%u got=%lu)", ra, dt, (unsigned long)got);
+
+                dt = 0;
+                got = big_len + 1;
+                UINT rw = MsiSummaryInfoSetPropertyW(hsi, 6 /* PID_COMMENTS */, VT_LPSTR, 0, NULL, big_w);
+                CHECK(rw == ERROR_SUCCESS, "H16I-7: SetPropertyW >32KiB ok (r=%u)", rw);
+                rw = MsiSummaryInfoGetPropertyW(hsi, 6, &dt, NULL, NULL, out_w, &got);
+                CHECK(rw == ERROR_SUCCESS && dt == VT_LPSTR && got == big_len && memcmp(out_w, big_w, big_len * sizeof(WCHAR)) == 0,
+                      "H16I-7: GetPropertyW >32KiB roundtrip (r=%u dt=%u got=%lu)", rw, dt, (unsigned long)got);
+            }
+            free(big_a); free(out_a); free(big_w); free(out_w);
+        }
+
         /* Concurrent access on same MSIHANDLE */
         struct msi_race_ctx rc = { hsi, 0 };
         HANDLE th[4];
