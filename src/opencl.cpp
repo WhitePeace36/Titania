@@ -21,9 +21,11 @@
  */
 #include "titania.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include <atomic>
 #include <dlfcn.h>
+#include <memory>
 #include <pthread.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -140,6 +142,7 @@ constexpr cl_int CL_INVALID_QUEUE_PROPERTIES = -35;
 constexpr cl_int CL_INVALID_COMMAND_QUEUE    = -36;
 constexpr cl_int CL_INVALID_HOST_PTR         = -37;
 constexpr cl_int CL_INVALID_MEM_OBJECT       = -38;
+constexpr cl_mem_flags CL_MEM_READ_ONLY      = (1ULL << 2);
 constexpr cl_mem_flags CL_MEM_USE_HOST_PTR   = (1ULL << 3);
 constexpr cl_mem_flags CL_MEM_COPY_HOST_PTR  = (1ULL << 5);
 constexpr cl_int CL_INVALID_SAMPLER          = -41;
@@ -1043,9 +1046,7 @@ static WINAPI cl_int tt_clGetPlatformIDs(cl_uint num_entries, cl_platform_id *pl
     }
 
     cl_uint n = 0;
-    std::vector<cl_platform_id> tmp;
-    if (platforms) tmp.resize(num_entries, nullptr);
-    cl_int r = host_clGetPlatformIDs(num_entries, platforms ? tmp.data() : nullptr, &n);
+    cl_int r = host_clGetPlatformIDs(0, nullptr, &n);
     if (r == CL_PLATFORM_NOT_FOUND_KHR) {
         if (num_platforms) {
             cl_uint zero = 0;
@@ -1053,16 +1054,23 @@ static WINAPI cl_int tt_clGetPlatformIDs(cl_uint num_entries, cl_platform_id *pl
         }
         return r;
     }
-    if (r == CL_SUCCESS) {
-        static std::atomic<bool> icds_refreshed{false};
-        if (!icds_refreshed.exchange(true, std::memory_order_acq_rel))
-            tt_nostop_refresh();
-        if (num_platforms) memcpy(num_platforms, &n, sizeof(n));
-        cl_uint copy_n = n < num_entries ? n : num_entries;
-        if (platforms && copy_n > 0)
-            memcpy(platforms, tmp.data(), (size_t)copy_n * sizeof(cl_platform_id));
+    if (r != CL_SUCCESS) return r;
+    cl_uint cap = (platforms && n > 0) ? (n < num_entries ? n : num_entries) : 0;
+    std::unique_ptr<cl_platform_id, decltype(&free)> tmp(
+        cap ? (cl_platform_id *)calloc(cap, sizeof(cl_platform_id)) : nullptr, free);
+    if (cap && !tmp) return CL_OUT_OF_HOST_MEMORY;
+    if (cap) {
+        r = host_clGetPlatformIDs(cap, tmp.get(), &n);
+        if (r != CL_SUCCESS) return r;
     }
-    return r;
+    static std::atomic<bool> icds_refreshed{false};
+    if (!icds_refreshed.exchange(true, std::memory_order_acq_rel))
+        tt_nostop_refresh();
+    if (num_platforms) memcpy(num_platforms, &n, sizeof(n));
+    cl_uint copy_n = n < cap ? n : cap;
+    if (platforms && copy_n > 0)
+        memcpy(platforms, tmp.get(), (size_t)copy_n * sizeof(cl_platform_id));
+    return CL_SUCCESS;
 }
 
 static WINAPI cl_int tt_clGetPlatformInfo(cl_platform_id platform, cl_platform_info param_name,
@@ -1122,17 +1130,21 @@ static WINAPI cl_int tt_clGetDeviceIDs(cl_platform_id platform, cl_device_type d
         return CL_INVALID_PLATFORM;
 
     cl_uint n = 0;
-    std::vector<cl_device_id> tmp;
-    if (devices) tmp.resize(num_entries, nullptr);
-    cl_int r = host_clGetDeviceIDs(platform, device_type, num_entries,
-                                   devices ? tmp.data() : nullptr, &n);
-    if (r == CL_SUCCESS) {
-        if (num_devices) memcpy(num_devices, &n, sizeof(n));
-        cl_uint copy_n = n < num_entries ? n : num_entries;
-        if (devices && copy_n > 0)
-            memcpy(devices, tmp.data(), (size_t)copy_n * sizeof(cl_device_id));
+    cl_int r = host_clGetDeviceIDs(platform, device_type, 0, nullptr, &n);
+    if (r != CL_SUCCESS) return r;
+    cl_uint cap = (devices && n > 0) ? (n < num_entries ? n : num_entries) : 0;
+    std::unique_ptr<cl_device_id, decltype(&free)> tmp(
+        cap ? (cl_device_id *)calloc(cap, sizeof(cl_device_id)) : nullptr, free);
+    if (cap && !tmp) return CL_OUT_OF_HOST_MEMORY;
+    if (cap) {
+        r = host_clGetDeviceIDs(platform, device_type, cap, tmp.get(), &n);
+        if (r != CL_SUCCESS) return r;
     }
-    return r;
+    if (num_devices) memcpy(num_devices, &n, sizeof(n));
+    cl_uint copy_n = n < cap ? n : cap;
+    if (devices && copy_n > 0)
+        memcpy(devices, tmp.get(), (size_t)copy_n * sizeof(cl_device_id));
+    return CL_SUCCESS;
 }
 
 static WINAPI cl_int tt_clGetDeviceInfo(cl_device_id device, cl_device_info param_name,
@@ -1551,20 +1563,121 @@ static WINAPI cl_mem tt_clCreateSubBuffer(cl_mem buffer, cl_mem_flags flags, cl_
     return m;
 }
 
+static size_t opencl_image_elem_bytes(const cl_image_format &fmt)
+{
+    switch (fmt.image_channel_data_type) {
+    case 0x10D4u /* CL_UNORM_SHORT_565 */:
+    case 0x10D5u /* CL_UNORM_SHORT_555 */:
+        return 2;
+    case 0x10D6u /* CL_UNORM_INT_101010 */:
+    case 0x10DFu /* CL_UNORM_INT24 */:
+    case 0x10E0u /* CL_UNORM_INT_101010_2 */:
+        return 4;
+    default: break;
+    }
+    size_t ch_bytes = 0;
+    switch (fmt.image_channel_data_type) {
+    case 0x10D0u: case 0x10D2u: case 0x10D7u: case 0x10DAu: ch_bytes = 1; break;
+    case 0x10D1u: case 0x10D3u: case 0x10D8u: case 0x10DBu: case 0x10DDu: ch_bytes = 2; break;
+    case 0x10D9u: case 0x10DCu: case 0x10DEu: ch_bytes = 4; break;
+    default: return 0;
+    }
+    size_t nch = 0;
+    switch (fmt.image_channel_order) {
+    case 0x10B0u: case 0x10B1u: case 0x10B8u: case 0x10B9u: case 0x10BDu: case 0x10BEu: nch = 1; break;
+    case 0x10B2u: case 0x10B3u: case 0x10BAu: nch = 2; break;
+    case 0x10B4u: case 0x10BBu: case 0x10BFu: nch = 3; break;
+    case 0x10B5u: case 0x10B6u: case 0x10B7u: case 0x10BCu: case 0x10C0u: case 0x10C1u: case 0x10C2u: case 0x10C3u: nch = 4; break;
+    default: return 0;
+    }
+    return nch * ch_bytes;
+}
+
+static cl_int probe_image_host_ptr(cl_mem_flags flags, const cl_image_format &fmt,
+                                   const cl_image_desc &desc, void *host_ptr)
+{
+    if (!(flags & (CL_MEM_COPY_HOST_PTR | CL_MEM_USE_HOST_PTR)) || !host_ptr) return CL_SUCCESS;
+    const bool need_write = (flags & CL_MEM_USE_HOST_PTR) && !(flags & CL_MEM_READ_ONLY);
+    auto check_range = [&](size_t bytes) -> cl_int {
+        if (!bytes) return CL_SUCCESS;
+        if (!tt_mem_readable(host_ptr, bytes)) return CL_INVALID_HOST_PTR;
+        if (need_write && !tt_mem_writable(host_ptr, bytes)) return CL_INVALID_HOST_PTR;
+        return CL_SUCCESS;
+    };
+    size_t elem = opencl_image_elem_bytes(fmt);
+    if (!elem) return check_range(1);
+    if (!desc.image_width) return check_range(1);
+    size_t min_row = 0;
+    if (__builtin_mul_overflow(desc.image_width, elem, &min_row)) return CL_INVALID_HOST_PTR;
+    size_t row_pitch = desc.image_row_pitch ? desc.image_row_pitch : min_row;
+    if (row_pitch < min_row) return check_range(1);
+    size_t total = 0, extra = 0;
+    switch (desc.image_type) {
+    case 0x10F4u /* CL_MEM_OBJECT_IMAGE1D */:
+    case 0x10F6u /* CL_MEM_OBJECT_IMAGE1D_BUFFER */:
+        total = min_row;
+        break;
+    case 0x10F5u /* CL_MEM_OBJECT_IMAGE1D_ARRAY */: {
+        if (!desc.image_array_size) return check_range(1);
+        size_t sp = desc.image_slice_pitch ? desc.image_slice_pitch : row_pitch;
+        if (sp < min_row) return check_range(1);
+        if (desc.image_array_size > 1) {
+            if (__builtin_mul_overflow(desc.image_array_size - 1, sp, &extra) ||
+                __builtin_add_overflow(extra, min_row, &total)) return CL_INVALID_HOST_PTR;
+        } else total = min_row;
+        break;
+    }
+    case 0x10F1u /* CL_MEM_OBJECT_IMAGE2D */:
+        if (!desc.image_height) return check_range(1);
+        if (desc.image_height > 1) {
+            if (__builtin_mul_overflow(desc.image_height - 1, row_pitch, &extra) ||
+                __builtin_add_overflow(extra, min_row, &total)) return CL_INVALID_HOST_PTR;
+        } else total = min_row;
+        break;
+    case 0x10F2u /* CL_MEM_OBJECT_IMAGE3D */:
+    case 0x10F3u /* CL_MEM_OBJECT_IMAGE2D_ARRAY */: {
+        size_t slices = (desc.image_type == 0x10F2u) ? desc.image_depth : desc.image_array_size;
+        if (!desc.image_height || !slices) return check_range(1);
+        size_t min_slice = 0;
+        if (__builtin_mul_overflow(row_pitch, desc.image_height, &min_slice)) return CL_INVALID_HOST_PTR;
+        size_t sp = desc.image_slice_pitch ? desc.image_slice_pitch : min_slice;
+        if (sp < min_slice) return check_range(1);
+        size_t plane = min_row;
+        if (desc.image_height > 1) {
+            if (__builtin_mul_overflow(desc.image_height - 1, row_pitch, &extra) ||
+                __builtin_add_overflow(extra, min_row, &plane)) return CL_INVALID_HOST_PTR;
+        }
+        if (slices > 1) {
+            if (__builtin_mul_overflow(slices - 1, sp, &extra) ||
+                __builtin_add_overflow(extra, plane, &total)) return CL_INVALID_HOST_PTR;
+        } else total = plane;
+        break;
+    }
+    default:
+        return check_range(1);
+    }
+    return check_range(total);
+}
+
 static WINAPI cl_mem tt_clCreateImage(cl_context context, cl_mem_flags flags, const cl_image_format *image_format,
                                       const cl_image_desc *image_desc, void *host_ptr, cl_int *errcode_ret)
 {
     if (!probe_out_err(errcode_ret)) return nullptr;
-    if (!image_format || !tt_mem_readable(image_format, sizeof(cl_image_format)) ||
-        !image_desc || !tt_mem_readable(image_desc, sizeof(cl_image_desc))) {
+    cl_image_format fmt{};
+    cl_image_desc desc{};
+    if (!image_format || !tt_mem_readable(image_format, sizeof(fmt)) || !tt_peek_copy(&fmt, image_format, sizeof(fmt)) ||
+        !image_desc || !tt_mem_readable(image_desc, sizeof(desc)) || !tt_peek_copy(&desc, image_desc, sizeof(desc))) {
         set_err_safe(errcode_ret, CL_INVALID_VALUE);
         return nullptr;
     }
+    cl_int herr = probe_image_host_ptr(flags, fmt, desc, host_ptr);
+    if (herr != CL_SUCCESS) { set_err_safe(errcode_ret, herr); return nullptr; }
     cl_ensure_host();
     if (!valid_cl_obj(context)) { set_err_safe(errcode_ret, CL_INVALID_CONTEXT); return nullptr; }
+    if (desc.mem_object && !valid_cl_obj(desc.mem_object)) { set_err_safe(errcode_ret, CL_INVALID_MEM_OBJECT); return nullptr; }
     if (!host_clCreateImage) { set_err_safe(errcode_ret, CL_INVALID_OPERATION); return nullptr; }
     cl_int err = CL_SUCCESS;
-    cl_mem m = host_clCreateImage(context, flags, image_format, image_desc, host_ptr, &err);
+    cl_mem m = host_clCreateImage(context, flags, &fmt, &desc, host_ptr, &err);
     set_err_safe(errcode_ret, err);
     return m;
 }
@@ -1577,16 +1690,21 @@ static WINAPI cl_mem tt_clCreateImageWithProperties(cl_context context, const cl
     if (!probe_out_err(errcode_ret)) return nullptr;
     cl_int prop_err = validate_object_properties(properties);
     if (prop_err != CL_SUCCESS) { set_err_safe(errcode_ret, prop_err); return nullptr; }
-    if (!image_format || !tt_mem_readable(image_format, sizeof(cl_image_format)) ||
-        !image_desc || !tt_mem_readable(image_desc, sizeof(cl_image_desc))) {
+    cl_image_format fmt{};
+    cl_image_desc desc{};
+    if (!image_format || !tt_mem_readable(image_format, sizeof(fmt)) || !tt_peek_copy(&fmt, image_format, sizeof(fmt)) ||
+        !image_desc || !tt_mem_readable(image_desc, sizeof(desc)) || !tt_peek_copy(&desc, image_desc, sizeof(desc))) {
         set_err_safe(errcode_ret, CL_INVALID_VALUE);
         return nullptr;
     }
+    cl_int herr = probe_image_host_ptr(flags, fmt, desc, host_ptr);
+    if (herr != CL_SUCCESS) { set_err_safe(errcode_ret, herr); return nullptr; }
     cl_ensure_host();
     if (!valid_cl_obj(context)) { set_err_safe(errcode_ret, CL_INVALID_CONTEXT); return nullptr; }
+    if (desc.mem_object && !valid_cl_obj(desc.mem_object)) { set_err_safe(errcode_ret, CL_INVALID_MEM_OBJECT); return nullptr; }
     if (!host_clCreateImageWithProperties) { set_err_safe(errcode_ret, CL_INVALID_OPERATION); return nullptr; }
     cl_int err = CL_SUCCESS;
-    cl_mem m = host_clCreateImageWithProperties(context, properties, flags, image_format, image_desc, host_ptr, &err);
+    cl_mem m = host_clCreateImageWithProperties(context, properties, flags, &fmt, &desc, host_ptr, &err);
     set_err_safe(errcode_ret, err);
     return m;
 }
@@ -1596,15 +1714,23 @@ static WINAPI cl_mem tt_clCreateImage2D(cl_context context, cl_mem_flags flags, 
                                         void *host_ptr, cl_int *errcode_ret)
 {
     if (!probe_out_err(errcode_ret)) return nullptr;
-    if (!image_format || !tt_mem_readable(image_format, sizeof(cl_image_format))) {
+    cl_image_format fmt{};
+    if (!image_format || !tt_mem_readable(image_format, sizeof(fmt)) || !tt_peek_copy(&fmt, image_format, sizeof(fmt))) {
         set_err_safe(errcode_ret, CL_INVALID_VALUE);
         return nullptr;
     }
+    cl_image_desc desc{};
+    desc.image_type = 0x10F1u;
+    desc.image_width = image_width;
+    desc.image_height = image_height;
+    desc.image_row_pitch = image_row_pitch;
+    cl_int herr = probe_image_host_ptr(flags, fmt, desc, host_ptr);
+    if (herr != CL_SUCCESS) { set_err_safe(errcode_ret, herr); return nullptr; }
     cl_ensure_host();
     if (!valid_cl_obj(context)) { set_err_safe(errcode_ret, CL_INVALID_CONTEXT); return nullptr; }
     if (!host_clCreateImage2D) { set_err_safe(errcode_ret, CL_INVALID_OPERATION); return nullptr; }
     cl_int err = CL_SUCCESS;
-    cl_mem m = host_clCreateImage2D(context, flags, image_format, image_width, image_height, image_row_pitch, host_ptr, &err);
+    cl_mem m = host_clCreateImage2D(context, flags, &fmt, image_width, image_height, image_row_pitch, host_ptr, &err);
     set_err_safe(errcode_ret, err);
     return m;
 }
@@ -1615,15 +1741,25 @@ static WINAPI cl_mem tt_clCreateImage3D(cl_context context, cl_mem_flags flags, 
                                         void *host_ptr, cl_int *errcode_ret)
 {
     if (!probe_out_err(errcode_ret)) return nullptr;
-    if (!image_format || !tt_mem_readable(image_format, sizeof(cl_image_format))) {
+    cl_image_format fmt{};
+    if (!image_format || !tt_mem_readable(image_format, sizeof(fmt)) || !tt_peek_copy(&fmt, image_format, sizeof(fmt))) {
         set_err_safe(errcode_ret, CL_INVALID_VALUE);
         return nullptr;
     }
+    cl_image_desc desc{};
+    desc.image_type = 0x10F2u;
+    desc.image_width = image_width;
+    desc.image_height = image_height;
+    desc.image_depth = image_depth;
+    desc.image_row_pitch = image_row_pitch;
+    desc.image_slice_pitch = image_slice_pitch;
+    cl_int herr = probe_image_host_ptr(flags, fmt, desc, host_ptr);
+    if (herr != CL_SUCCESS) { set_err_safe(errcode_ret, herr); return nullptr; }
     cl_ensure_host();
     if (!valid_cl_obj(context)) { set_err_safe(errcode_ret, CL_INVALID_CONTEXT); return nullptr; }
     if (!host_clCreateImage3D) { set_err_safe(errcode_ret, CL_INVALID_OPERATION); return nullptr; }
     cl_int err = CL_SUCCESS;
-    cl_mem m = host_clCreateImage3D(context, flags, image_format, image_width, image_height, image_depth,
+    cl_mem m = host_clCreateImage3D(context, flags, &fmt, image_width, image_height, image_depth,
                                     image_row_pitch, image_slice_pitch, host_ptr, &err);
     set_err_safe(errcode_ret, err);
     return m;
@@ -2888,31 +3024,44 @@ static WINAPI cl_int tt_clEnqueueNativeKernel(cl_command_queue command_queue, wi
     uintptr_t cb_id = register_oneshot_cb((void *)user_func, nullptr);
     if (!cb_id) return CL_OUT_OF_HOST_MEMORY;
 
-    std::vector<uint8_t> wrapped(total_cb, 0);
+    std::unique_ptr<uint8_t, decltype(&free)> wrapped((uint8_t *)calloc(1, total_cb), free);
+    if (!wrapped) { cancel_oneshot_cb(cb_id); return CL_OUT_OF_HOST_MEMORY; }
     NativeKernelHeader hdr = { (uint64_t)cb_id, (uint64_t)cb_args };
-    memcpy(wrapped.data(), &hdr, sizeof(hdr));
-    if (cb_args > 0) memcpy(wrapped.data() + sizeof(hdr), args, cb_args);
+    memcpy(wrapped.get(), &hdr, sizeof(hdr));
+    if (cb_args > 0 && !tt_peek_copy(wrapped.get() + sizeof(hdr), args, cb_args)) {
+        cancel_oneshot_cb(cb_id);
+        return CL_INVALID_VALUE;
+    }
 
-    std::vector<const void *> wrapped_mem_loc;
+    size_t mem_loc_bytes = 0;
+    if (num_mem_objects > 0 && __builtin_mul_overflow((size_t)num_mem_objects, sizeof(const void *), &mem_loc_bytes)) {
+        cancel_oneshot_cb(cb_id);
+        return CL_OUT_OF_HOST_MEMORY;
+    }
+    std::unique_ptr<const void *, decltype(&free)> wrapped_mem_loc(
+        num_mem_objects ? (const void **)calloc(num_mem_objects, sizeof(const void *)) : nullptr, free);
     if (num_mem_objects > 0) {
-        wrapped_mem_loc.resize(num_mem_objects);
+        if (!wrapped_mem_loc) { cancel_oneshot_cb(cb_id); return CL_OUT_OF_HOST_MEMORY; }
         uintptr_t base = (uintptr_t)args;
         for (cl_uint i = 0; i < num_mem_objects; i++) {
             const void *loc = nullptr;
-            memcpy(&loc, args_mem_loc + i, sizeof(loc));
+            if (!tt_peek_copy(&loc, args_mem_loc + i, sizeof(loc))) {
+                cancel_oneshot_cb(cb_id);
+                return CL_INVALID_VALUE;
+            }
             uintptr_t uloc = (uintptr_t)loc;
             if (uloc < base || cb_args < sizeof(void *) || (uloc - base) > (cb_args - sizeof(void *))) {
                 cancel_oneshot_cb(cb_id);
                 return CL_INVALID_VALUE;
             }
-            wrapped_mem_loc[i] = wrapped.data() + sizeof(hdr) + (uloc - base);
+            wrapped_mem_loc.get()[i] = wrapped.get() + sizeof(hdr) + (uloc - base);
         }
     }
 
     cl_event ev = nullptr;
-    cl_int r = host_clEnqueueNativeKernel(command_queue, host_native_kernel_tramp, wrapped.data(), total_cb,
+    cl_int r = host_clEnqueueNativeKernel(command_queue, host_native_kernel_tramp, wrapped.get(), total_cb,
                                           num_mem_objects, mem_list,
-                                          num_mem_objects ? wrapped_mem_loc.data() : nullptr,
+                                          num_mem_objects ? wrapped_mem_loc.get() : nullptr,
                                           num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
     if (r != CL_SUCCESS) {
         cancel_oneshot_cb(cb_id);

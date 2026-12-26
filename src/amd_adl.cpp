@@ -23,6 +23,7 @@
 #include "util/unwind_undo.h"
 #include <dirent.h>
 #include <climits>
+#include <new>
 #include <vector>
 
 enum {
@@ -114,7 +115,8 @@ static ADLContextImpl *adl_default;    /* ADL_Main_Control_Create's */
 
 static ADLContextImpl *build(adl_malloc_t alloc)
 {
-    ADLContextImpl *c = new ADLContextImpl();
+    ADLContextImpl *c = new (std::nothrow) ADLContextImpl();
+    if (!c) return nullptr;
     c->alloc = alloc;
     const tt_gpu *g;
     int n = tt_gpu_list(&g);
@@ -165,6 +167,17 @@ static void adl_release(void *p)
     }
     if (del) delete c;
 }
+/* at_end=true unwind path: plain mutex lock without tt_nosuspend nesting (SIB-H14A-4). */
+static void adl_release_unwind(void *p)
+{
+    if (!p) return;
+    ADLContextImpl *c = static_cast<ADLContextImpl *>(p);
+    bool del = false;
+    tt_mutex_lock_plain(&adl_lock);
+    if (--c->refs == 0) del = true;
+    tt_mutex_unlock_plain(&adl_lock);
+    if (del) delete c;
+}
 struct Held {
     adl_malloc_t alloc = nullptr;
     int err = ADL_OK;
@@ -181,7 +194,7 @@ struct Held {
         return r;
     }
     __attribute__((always_inline)) explicit Held(void *h)
-        : c(acquire(h, &alloc, &err)), on_unwind(c, adl_release, true) {}
+        : c(acquire(h, &alloc, &err)), on_unwind(c, adl_release_unwind, true) {}
     ~Held()
     {
         on_unwind.end();
@@ -216,6 +229,7 @@ static CDECL int tt_ADL2_Main_Control_Create(adl_malloc_t alloc, int enum_connec
     if (!out) return ADL_ERR_NULL_POINTER;
     if (!tt_mem_writable(out, sizeof *out)) return ADL_ERR_INVALID_PARAM;
     ADLContextImpl *c = build(alloc);
+    if (!c) return ADL_ERR;
     {
         tt::ScopedLock l(adl_lock);
         c->next = adl_contexts; adl_contexts = c;
@@ -255,6 +269,7 @@ static CDECL int tt_ADL_Main_Control_Create(adl_malloc_t alloc, int enum_connect
         if (adl_default) { adl_default->alloc = alloc; return ADL_OK; }
     }
     ADLContextImpl *c = build(alloc);
+    if (!c) return ADL_ERR;
     {
         tt::ScopedLock l(adl_lock);
         if (adl_default) { adl_default->alloc = alloc; }

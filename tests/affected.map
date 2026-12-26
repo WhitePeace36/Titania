@@ -14388,3 +14388,10 @@ src/ntdll_nls_ext.cpp                ^test_h14_sibb_1440\b
 src/kernel32_heap.cpp                ^test_h14_sibb_1440\b
 src/threadpool.cpp                   ^test_h14_sibb_1440\b
 tests/test_h14_sibb_1440.c           ^test_h14_sibb_1440\b
+# test_h14_p112f_1440: Hunt-14 Wave p112-freed (dbghelp, advapi32_ext, setupapi_inf, opencl, amd_adl)
+src/dbghelp.cpp                      ^test_h14_p112f_1440\b
+src/advapi32_ext.cpp                 ^test_h14_p112f_1440\b
+src/setupapi_inf.cpp                 ^test_h14_p112f_1440\b
+src/opencl.cpp                       ^test_h14_p112f_1440\b
+src/amd_adl.cpp                      ^test_h14_p112f_1440\b
+tests/test_h14_p112f_1440.c          ^test_h14_p112f_1440\b

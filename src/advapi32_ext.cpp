@@ -872,7 +872,7 @@ static WINAPI BOOL tt_IsTokenRestricted(HANDLE tok)
     TokRef t(tok, 8 /* TOKEN_QUERY */);
     if (t.fail()) return FALSE;
     tt::ScopedLock l(t->lock);
-    return (t->nrestrict > 0 || !t->restrict_sids.empty()) ? TRUE : FALSE;
+    return (t->nrestrict > 0 || !t->restrict_sids.empty() || t->write_restricted) ? TRUE : FALSE;
 }
 
 static WINAPI BOOL tt_EqualDomainSid(void *sid1, void *sid2, BOOL *equal)
@@ -2398,27 +2398,37 @@ static WINAPI LONG tt_LsaStorePrivateData(HANDLE pol, LSA_US_ *key, LSA_US_ *dat
     }
 
     NTSTATUS pst = 0;
-    if (!tt_probe_read_range(data, sizeof(LSA_US_), &pst)) return (LONG)pst;
     LSA_US_ d{};
-    memcpy(&d, data, sizeof d);
+    if (!tt_probe_read_range(data, sizeof(LSA_US_), &pst) || !tt_peek_copy(&d, data, sizeof d))
+        return (LONG)pst;
     /* Bound so MaximumLength = Length + 2 never overflows WORD (0xFFFF). */
     if (d.Length > d.MaximumLength || d.Length > 0xFFFDu) return ST_INVALID_PARAMETER_;
-    if (d.Length > 0 && (!d.Buffer || !tt_probe_read_range(d.Buffer, d.Length, &pst)))
-        return d.Buffer ? (LONG)pst : ST_INVALID_PARAMETER_;
+    std::vector<BYTE> snap;
+    if (d.Length > 0) {
+        if (!d.Buffer) return ST_INVALID_PARAMETER_;
+        if (!tt_probe_read_range(d.Buffer, d.Length, &pst)) return (LONG)pst;
+        snap.resize(d.Length);
+        if (!tt_peek_copy(snap.data(), d.Buffer, d.Length)) {
+            explicit_bzero(snap.data(), snap.size());
+            return (LONG)0xC0000005u;
+        }
+    }
 
     tt::ScopedLock lk(lsa_ext_lock);
     for (auto &ep : g_lsa_priv_data) {
         if (ep->key_lower == kl) {
             if (!ep->data.empty()) explicit_bzero(ep->data.data(), ep->data.size());
-            ep->data.resize(d.Length);
-            if (d.Length > 0) memcpy(ep->data.data(), d.Buffer, d.Length);
+            ep->data = std::move(snap);
             return ST_SUCCESS_;
         }
     }
-    auto e = std::make_unique<lsa_private_entry>();
+    std::unique_ptr<lsa_private_entry> e(new (std::nothrow) lsa_private_entry());
+    if (!e) {
+        if (!snap.empty()) explicit_bzero(snap.data(), snap.size());
+        return ST_NO_MEMORY_;
+    }
     e->key_lower = std::move(kl);
-    e->data.resize(d.Length);
-    if (d.Length > 0) memcpy(e->data.data(), d.Buffer, d.Length);
+    e->data = std::move(snap);
     g_lsa_priv_data.push_back(std::move(e));
     return ST_SUCCESS_;
 }
@@ -2473,13 +2483,17 @@ static WINAPI LONG tt_LsaSetSecret(HANDLE secret_h, LSA_US_ *cur_val, LSA_US_ *o
         present = false;
         if (!u) return ST_SUCCESS_;
         NTSTATUS pst = 0;
-        if (!tt_probe_read_range(u, sizeof(LSA_US_), &pst)) return (LONG)pst;
-        LSA_US_ v{}; memcpy(&v, u, sizeof v);
-        if (v.Length > v.MaximumLength) return ST_INVALID_PARAMETER_;
+        LSA_US_ v{};
+        if (!tt_probe_read_range(u, sizeof(LSA_US_), &pst) || !tt_peek_copy(&v, u, sizeof v)) return (LONG)pst;
+        if (v.Length > v.MaximumLength || v.Length > 0xFFFDu) return ST_INVALID_PARAMETER_;
         if (v.Length > 0 && (!v.Buffer || !tt_probe_read_range(v.Buffer, v.Length, &pst)))
             return v.Buffer ? (LONG)pst : ST_INVALID_PARAMETER_;
         dst.resize(v.Length);
-        if (v.Length > 0) memcpy(dst.data(), v.Buffer, v.Length);
+        if (v.Length > 0 && !tt_peek_copy(dst.data(), v.Buffer, v.Length)) {
+            explicit_bzero(dst.data(), dst.size());
+            dst.clear();
+            return (LONG)0xC0000005u;
+        }
         present = true;
         return ST_SUCCESS_;
     };
@@ -2513,11 +2527,12 @@ static WINAPI LONG tt_LsaSetSecret(HANDLE secret_h, LSA_US_ *cur_val, LSA_US_ *o
 
 LONG tt_lsa_create_secret_impl(HANDLE pol, void *secret_name, DWORD access, HANDLE *secret_out)
 {
-    (void)access;
     if (!secret_out || !tt_mem_writable(secret_out, sizeof(*secret_out))) return ST_INVALID_PARAMETER_;
     *secret_out = nullptr;
     LONG st = lsa_check_policy_ext(pol, LSA_POL_CREATE_SECRET_);
     if (st) return st;
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
+        return (LONG)0xC0000061u /* STATUS_PRIVILEGE_NOT_HELD */;
     std::u16string name;
     if (!read_lsa_us((const LSA_US_ *)secret_name, name, false, &st)) return st;
     std::u16string nl = to_lower_u16(name);
@@ -2528,7 +2543,8 @@ LONG tt_lsa_create_secret_impl(HANDLE pol, void *secret_name, DWORD access, HAND
         for (const auto &r : g_lsa_secret_records) {
             if (r->name_lower == nl) return (LONG)0xC0000035u; /* STATUS_OBJECT_NAME_COLLISION */
         }
-        rec = std::make_shared<lsa_secret_record>();
+        rec.reset(new (std::nothrow) lsa_secret_record());
+        if (!rec) return ST_NO_MEMORY_;
         rec->name_lower = std::move(nl);
         g_lsa_secret_records.push_back(rec);
     }
@@ -2553,11 +2569,12 @@ LONG tt_lsa_create_secret_impl(HANDLE pol, void *secret_name, DWORD access, HAND
 
 LONG tt_lsa_open_secret_impl(HANDLE pol, void *secret_name, DWORD access, HANDLE *secret_out)
 {
-    (void)access;
     if (!secret_out || !tt_mem_writable(secret_out, sizeof(*secret_out))) return ST_INVALID_PARAMETER_;
     *secret_out = nullptr;
     LONG st = lsa_check_policy_ext(pol, 0);
     if (st) return st;
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
+        return (LONG)0xC0000061u /* STATUS_PRIVILEGE_NOT_HELD */;
     std::u16string name;
     if (!read_lsa_us((const LSA_US_ *)secret_name, name, false, &st)) return st;
     std::u16string nl = to_lower_u16(name);
@@ -2806,6 +2823,8 @@ static WINAPI LONG tt_LsaCreateTrustedDomainEx(HANDLE pol, TRUSTED_DOMAIN_INFO_E
     *dom_out = nullptr;
     LONG st = lsa_check_policy_ext(pol, LSA_POL_TRUST_ADMIN_);
     if (st) return st;
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
+        return (LONG)0xC0000061u /* STATUS_PRIVILEGE_NOT_HELD */;
     TRUSTED_DOMAIN_INFO_EX_ ti{};
     memcpy(&ti, info, sizeof ti);
     std::u16string name, flat;
@@ -2822,7 +2841,8 @@ static WINAPI LONG tt_LsaCreateTrustedDomainEx(HANDLE pol, TRUSTED_DOMAIN_INFO_E
         if (to_lower_u16(tdp->name) == nl || sid_eq(tdp->sid.b, sb.b))
             return ST_OBJECT_NAME_COLLISION_;
     }
-    auto td = std::make_shared<lsa_trusted_domain>();
+    std::shared_ptr<lsa_trusted_domain> td(new (std::nothrow) lsa_trusted_domain());
+    if (!td) return ST_NO_MEMORY_;
     td->name = std::move(name);
     td->flat_name = flat.empty() ? td->name : std::move(flat);
     td->sid_size = sid_len(sb.b);
@@ -2871,6 +2891,8 @@ static WINAPI LONG tt_LsaOpenTrustedDomainByName(HANDLE pol, LSA_US_ *name, DWOR
     *dom_out = nullptr;
     LONG st = lsa_check_policy_ext(pol, LSA_POL_VIEW_LOCAL_INFO_);
     if (st) return st;
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
+        return (LONG)0xC0000061u /* STATUS_PRIVILEGE_NOT_HELD */;
     std::u16string nm;
     if (!read_lsa_us(name, nm, false, &st)) return st;
     std::u16string nl = to_lower_u16(nm);
@@ -3514,7 +3536,12 @@ static DWORD open_efs_raw_utf8(const char *path, ULONG flags, void **ctx_out)
         tt_set_last_error(ERR_ACCESS_DENIED_);
         return ERR_ACCESS_DENIED_;
     }
-    auto *c = new efs_raw_ctx();
+    auto *c = new (std::nothrow) efs_raw_ctx();
+    if (!c) {
+        close(fd);
+        tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+        return ERR_NOT_ENOUGH_MEMORY_;
+    }
     c->fd = fd;
     c->flags = flags;
     {
@@ -3930,6 +3957,8 @@ LONG lsa_td_create_basic(HANDLE pol, const std::u16string &name, const void *sid
     *dom_out = nullptr;
     LONG st = lsa_check_policy_ext(pol, LSA_POL_TRUST_ADMIN_);
     if (st) return st;
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
+        return (LONG)0xC0000061u /* STATUS_PRIVILEGE_NOT_HELD */;
     if (name.empty() || name.size() > 32766) return ST_INVALID_PARAMETER_;
     NTSTATUS pst = 0;
     sid_buf sb;
@@ -3941,7 +3970,8 @@ LONG lsa_td_create_basic(HANDLE pol, const std::u16string &name, const void *sid
         if (to_lower_u16(tdp->name) == nl || sid_eq(tdp->sid.b, sb.b))
             return ST_OBJECT_NAME_COLLISION_;
     }
-    auto td = std::make_shared<lsa_trusted_domain>();
+    std::shared_ptr<lsa_trusted_domain> td(new (std::nothrow) lsa_trusted_domain());
+    if (!td) return ST_NO_MEMORY_;
     td->name = name;
     td->flat_name = name;
     td->sid_size = sid_len(sb.b);
@@ -3964,6 +3994,8 @@ LONG lsa_td_open_by_sid(HANDLE pol, const void *sid, DWORD access, HANDLE *dom_o
     *dom_out = nullptr;
     LONG st = lsa_check_policy_ext(pol, LSA_POL_VIEW_LOCAL_INFO_);
     if (st) return st;
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
+        return (LONG)0xC0000061u /* STATUS_PRIVILEGE_NOT_HELD */;
     NTSTATUS pst = 0;
     sid_buf sb;
     if (!sid_copy(sb, sid, &pst)) return ST_INVALID_PARAMETER_;
