@@ -1516,6 +1516,7 @@ HRESULT tt_mshtml_ev_put_on(const std::shared_ptr<EventTargetStore> &st, const s
     old = std::move(slot);
     slot = std::move(box);
     pthread_mutex_unlock(&stp->mu_);
+    old.reset();
     st_u.end();
     delete st_pin;
     return S_OK;
@@ -1556,9 +1557,9 @@ HRESULT tt_mshtml_ev_attach(const std::shared_ptr<EventTargetStore> &st, BSTR ev
     auto box = tt::ComBox<IDispatch>::retain(disp);
     if (!box) { st_u.end(); delete st_pin; return E_OUTOFMEMORY; }
     auto rem = EvRemovedPtr::create();
-    if (!rem) { st_u.end(); delete st_pin; return E_OUTOFMEMORY; }
+    if (!rem) { box.reset(); st_u.end(); delete st_pin; return E_OUTOFMEMORY; }
     VARIANT_BOOL vt = VARIANT_TRUE;
-    if (pfResult && !tt_poke_copy(pfResult, &vt, sizeof(vt))) { st_u.end(); delete st_pin; return E_POINTER; }
+    if (pfResult && !tt_poke_copy(pfResult, &vt, sizeof(vt))) { box.reset(); st_u.end(); delete st_pin; return E_POINTER; }
     pthread_mutex_lock(&stp->mu_);
     stp->attached_.push_back(AttachedHandler{ key, std::move(box), std::move(rem) });
     pthread_mutex_unlock(&stp->mu_);
@@ -1606,7 +1607,7 @@ HRESULT tt_mshtml_ev_add_listener(const std::shared_ptr<EventTargetStore> &st, B
     auto box = tt::ComBox<IDispatch>::retain(listener);
     if (!box) { st_u.end(); delete st_pin; return E_OUTOFMEMORY; }
     auto rem = EvRemovedPtr::create();
-    if (!rem) { st_u.end(); delete st_pin; return E_OUTOFMEMORY; }
+    if (!rem) { box.reset(); st_u.end(); delete st_pin; return E_OUTOFMEMORY; }
     pthread_mutex_lock(&stp->mu_);
     bool dup = false;
     for (const auto &e : stp->listeners_) {
@@ -1614,6 +1615,7 @@ HRESULT tt_mshtml_ev_add_listener(const std::shared_ptr<EventTargetStore> &st, B
     }
     if (!dup) stp->listeners_.push_back(DomListenerEntry{ key, std::move(box), cap, std::move(rem) });
     pthread_mutex_unlock(&stp->mu_);
+    box.reset();
     st_u.end();
     delete st_pin;
     return S_OK;

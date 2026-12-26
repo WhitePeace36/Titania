@@ -4270,9 +4270,10 @@ static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &
                         if (!nm) ret = E_INSTALL_FAILURE;
                         else {
                             tt::UnwindUndo nm_u(nm, [](void *x) { tt_heap_free(x); });
+                            WCHAR *nm_arg = nm;
                             DISPID did = -1;
                             HRESULT idhr;
-                            { tt::AppCall app; idhr = disp->GetIDsOfNames(g_iid_null, &nm, 1, 0x0409, &did); }
+                            { tt::AppCall app; idhr = disp->GetIDsOfNames(g_iid_null, &nm_arg, 1, 0x0409, &did); }
                             nm_u.end();
                             tt_heap_free(nm);
                             if (idhr >= 0) {

@@ -199,6 +199,20 @@ struct mb_call_ctx {
     HRESULT hr;
 };
 
+struct raypick_ctx {
+    void *fr;
+    void *arr;
+    HRESULT hr;
+};
+
+static void call_raypick(void *p)
+{
+    struct raypick_ctx *c = (struct raypick_ctx *)p;
+    float ray[6] = { 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f };
+    typedef HRESULT (WINAPI *fn_rp)(void *, void *, void *, DWORD, void **);
+    c->hr = ((fn_rp)(*(void ***)c->fr)[82])(c->fr, NULL, ray, 0, &c->arr);
+}
+
 static void call_hr_1p(void *p)
 {
     struct mb_call_ctx *c = (struct mb_call_ctx *)p;
@@ -302,6 +316,28 @@ static void test_d3drm(void)
             CHECK(v1.addrefs == v1.releases && v2.addrefs == v2.releases,
                   "SIB-H16CB-21: GetVisuals leaked ComBox on SEH (v1=%ld/%ld v2=%ld/%ld)",
                   (long)v1.addrefs, (long)v1.releases, (long)v2.addrefs, (long)v2.releases);
+        }
+    }
+
+    /* 1c2. Review R1 #1: D3DRMFrame2::RayPick (slot 82) SelfPin across visual AddRef() */
+    {
+        void *fr = NULL;
+        if (((fn_2p)(*(void ***)rm)[4])(rm, NULL, &fr) == S_OK && fr) {
+            MockUnk vis;
+            mu_init(&vis);
+            typedef HRESULT (WINAPI *fn_hr1)(void *, void *);
+            CHECK(((fn_hr1)(*(void ***)fr)[18])(fr, &vis) == S_OK, "d3drm RayPick AddVisual");
+            vis.reent_rel_target = fr;
+            struct raypick_ctx rctx = { fr, NULL, E_FAIL };
+            struct seh_node sn = { 0, 0 };
+            int caught = seh_run(call_raypick, &rctx, &sn);
+            CHECK(vis.reent_fired == 1, "d3drm RayPick reent fired");
+            CHECK(caught == 0 && vis.reent_rel_ret >= 1 && rctx.hr == S_OK && rctx.arr != NULL,
+                  "R1 #1: D3DRMFrame2::RayPick missing SelfPin (caught=%d ret=%lu hr=%#lx)",
+                  caught, (unsigned long)vis.reent_rel_ret, (unsigned long)rctx.hr);
+            if (rctx.arr) com_rel(rctx.arr);
+            CHECK(vis.addrefs == vis.releases, "d3drm RayPick balanced vis refs (%ld vs %ld)",
+                  (long)vis.addrefs, (long)vis.releases);
         }
     }
 
@@ -480,6 +516,8 @@ static HRESULT WINAPI msd_gids(void *s, const GUID *riid, LPOLESTR *names, UINT 
     if (cNames >= 1 && names && names[0]) {
         check_guest_ptr(names[0], (wcslen(names[0]) + 1) * sizeof(WCHAR), 0, "msi run_script GetIDsOfNames entry");
         CHECK(wcscmp(names[0], L"RunEntry") == 0, "msi run_script entry=%ls", names[0]);
+        /* R1 #3: Clobber guest-writable rgszNames[0] to ensure runtime frees its original allocation. */
+        names[0] = (LPOLESTR)(uintptr_t)0xDEAD;
         ids[0] = 42;
         return S_OK;
     }
@@ -993,6 +1031,7 @@ typedef struct MockDispH {
     int  check_inv_riid;
     int  inv_hits;
     IUnknown *reent_rel_on_addref;
+    void *ro_page_on_addref;
 } MockDispH;
 
 static HRESULT WINAPI mdh_qi(void *s, const GUID *r, void **p)
@@ -1009,6 +1048,12 @@ static ULONG WINAPI mdh_ar(void *s)
 {
     MockDispH *m = (MockDispH *)s;
     LONG n = InterlockedIncrement(&m->addrefs);
+    if (m->ro_page_on_addref) {
+        void *pg = m->ro_page_on_addref;
+        m->ro_page_on_addref = NULL;
+        DWORD oldp = 0;
+        VirtualProtect(pg, 4096, PAGE_READONLY, &oldp);
+    }
     if (m->reent_rel_on_addref) {
         IUnknown *u = m->reent_rel_on_addref;
         m->reent_rel_on_addref = NULL;
@@ -1092,6 +1137,19 @@ struct fire_ev_ctx {
     IHTMLElement3 *e3;
     BSTR ev;
 };
+struct attach_ev_ctx {
+    IHTMLElement2 *e2;
+    BSTR ev;
+    IDispatch *disp;
+    VARIANT_BOOL *pf;
+    HRESULT hr;
+};
+static void call_attach_ev(void *p)
+{
+    struct attach_ev_ctx *c = (struct attach_ev_ctx *)p;
+    c->hr = IHTMLElement2_attachEvent(c->e2, c->ev, c->disp, c->pf);
+}
+
 static void call_fire_ev(void *p)
 {
     struct fire_ev_ctx *c = (struct fire_ev_ctx *)p;
@@ -1298,6 +1356,44 @@ static void test_mshtml(void)
                     if (sp) IHTMLElement_Release(sp);
                 }
                 SysFreeString(btag);
+            }
+
+            /* Part 3: Review R1 #2: tt_mshtml_ev_attach error path (tt_poke_copy fails on RO pfResult
+             * after AddRef destroys sole element ref, and delete st_pin triggers stored handler Release SEH)
+             * must already have released stack ComBox box before delete st_pin! */
+            {
+                VARIANT_BOOL *ro_pf = (VARIANT_BOOL *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                BSTR btag = SysAllocString(L"span");
+                IHTMLElement *sp = NULL;
+                if (ro_pf && SUCCEEDED(IHTMLDocument2_createElement(doc, btag, &sp)) && sp) {
+                    IHTMLElement2 *e2 = NULL;
+                    if (SUCCEEDED(IHTMLElement_QueryInterface(sp, &kIID_IHTMLElement2_p128, (void **)&e2)) && e2) {
+                        IHTMLElement_Release(sp);
+                        sp = NULL;
+                        BSTR bev = SysAllocString(L"onclick");
+                        MockDispH existing, killer;
+                        memset(&existing, 0, sizeof(existing)); existing.vtbl = g_mdh_vtbl;
+                        memset(&killer, 0, sizeof(killer)); killer.vtbl = g_mdh_vtbl;
+                        VARIANT_BOOL ok0 = VARIANT_FALSE;
+                        CHECK(SUCCEEDED(IHTMLElement2_attachEvent(e2, bev, (IDispatch *)&existing, &ok0)),
+                              "R1 #2: attach existing handler");
+                        existing.throw_on_release_at = existing.releases + 1;
+                        killer.ro_page_on_addref = ro_pf;
+                        killer.reent_rel_on_addref = (IUnknown *)e2;
+                        struct attach_ev_ctx actx = { e2, bev, (IDispatch *)&killer, ro_pf, S_OK };
+                        struct seh_node sn = { 0, 0 };
+                        int caught = seh_run(call_attach_ev, &actx, &sn);
+                        CHECK(caught == 1 && sn.code == EX_P128_UNWIND,
+                              "R1 #2: delete st_pin SEH caught=%d", caught);
+                        CHECK(killer.addrefs == 1 && killer.releases == 1,
+                              "R1 #2: tt_mshtml_ev_attach leaked stack ComBox across delete st_pin (%ld vs %ld)",
+                              (long)killer.addrefs, (long)killer.releases);
+                        SysFreeString(bev);
+                    }
+                    if (sp) IHTMLElement_Release(sp);
+                }
+                SysFreeString(btag);
+                if (ro_pf) VirtualFree(ro_pf, 0, MEM_RELEASE);
             }
 
             IHTMLDocument2_Release(doc);

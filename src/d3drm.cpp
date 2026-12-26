@@ -4590,6 +4590,7 @@ public:
             if (!ray || !tt_mem_readable(ray, sizeof(*ray))) return D3DRMERR_BADVALUE_;
             D3DRMRAY_ rval{};
             memcpy(&rval, ray, sizeof(rval));
+            D3drmSelfPin self_pin(f);
             HeapVecPin<ComBox<tt::IUnknown>> snap;
             if (!snap) return E_OUTOFMEMORY;
             {
