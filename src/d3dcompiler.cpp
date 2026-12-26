@@ -24,8 +24,10 @@
 #include "util/file_save.h"
 #include "util/endian.h"
 #include "util/guest_array.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "com.h"
 #include <algorithm>
 #include <cstdio>
@@ -291,7 +293,7 @@ void *open_lib()
 
 bool load()
 {
-    pthread_mutex_lock(&vk_lock);
+    tt::ScopedLock lk(vk_lock);
     if (!vk.tried) {
         vk.tried = true;
         vk.lib = open_lib();
@@ -312,7 +314,6 @@ bool load()
             tt_log("d3dcompiler: no usable %s-bit libvkd3d-utils.so.1 (install %s); D3DCompile, D3DPreprocess, D3DReflect and "
                    "D3DDisassemble fail with ERROR_MOD_NOT_FOUND\n", sizeof(void *) == 8 ? "64" : "32", VKD3D_PACKAGE);
     }
-    pthread_mutex_unlock(&vk_lock);
     return vk.lib != nullptr;
 }
 
@@ -1014,6 +1015,116 @@ HRESULT no_compiler(ID3DBlob_ **errors)
     if (errors) new_blob_impl(msg, sizeof msg, errors);
     return MOD_NOT_FOUND;
 }
+/* Proxy for guest ID3DInclude passed to host libvkd3d-utils: enters tt::AppCall around Open/Close
+ * (so guest Win32/NT calls do not clobber x86_64 tt_sys_stack) and snapshots returned include bytes. */
+constexpr size_t MAX_D3DC_BYTES = 128u * 1024u * 1024u;
+constexpr size_t MAX_INCLUDE_BYTES = 64u * 1024u * 1024u;
+
+struct guest_include_proxy final : ID3DInclude_ {
+    ID3DInclude_ *inner;
+    struct opened { std::vector<char> copy; const void *guest_ptr; };
+    std::vector<opened *> files;
+    explicit guest_include_proxy(ID3DInclude_ *g) : inner(g) {}
+    ~guest_include_proxy() { for (auto *f : files) delete f; }
+    HRESULT WINAPI Open(int type, const char *name, const void *parent, const void **data, UINT *bytes) override
+    {
+        if (!data || !bytes) return E_INVALIDARG_;
+        *data = nullptr; *bytes = 0;
+        if (!tt_probe_com_iface(inner, 2, true)) return E_FAIL_;
+        const void *gparent = parent;
+        for (auto *f : files) if (parent && f->copy.data() == parent) { gparent = f->guest_ptr; break; }
+        const void *gdata = nullptr;
+        UINT gbytes = 0;
+        HRESULT hr = E_FAIL_;
+        { tt::AppCall app; hr = inner->Open(type, name, gparent, &gdata, &gbytes); }
+        if (hr < 0) return hr;
+        if (gbytes > MAX_INCLUDE_BYTES || (gbytes && !gdata)) {
+            if (gdata && tt_probe_com_iface(inner, 2, true)) { tt::AppCall app; inner->Close(gdata); }
+            return E_FAIL_;
+        }
+        auto *o = new (std::nothrow) opened();
+        if (!o) {
+            if (gdata && tt_probe_com_iface(inner, 2, true)) { tt::AppCall app; inner->Close(gdata); }
+            return E_OUTOFMEMORY_;
+        }
+        o->guest_ptr = gdata;
+        if (gbytes) {
+            o->copy.resize(gbytes);
+            if (!tt_peek_copy(o->copy.data(), gdata, gbytes)) {
+                delete o;
+                if (tt_probe_com_iface(inner, 2, true)) { tt::AppCall app; inner->Close(gdata); }
+                return E_FAIL_;
+            }
+        } else {
+            o->copy.push_back(0);
+        }
+        files.push_back(o);
+        *data = o->copy.data();
+        *bytes = gbytes;
+        return S_OK;
+    }
+    HRESULT WINAPI Close(const void *data) override
+    {
+        const void *gptr = data;
+        for (size_t i = 0; i < files.size(); i++) {
+            if (files[i]->copy.data() == data) {
+                gptr = files[i]->guest_ptr;
+                delete files[i];
+                files.erase(files.begin() + (long)i);
+                break;
+            }
+        }
+        if (!tt_probe_com_iface(inner, 2, true)) return E_FAIL_;
+        tt::AppCall app;
+        return inner->Close(gptr);
+    }
+};
+
+bool snapshot_macros(const SHADER_MACRO *defs, std::vector<std::string> &strs, std::vector<SHADER_MACRO> &out)
+{
+    strs.clear();
+    out.clear();
+    if (!defs) return true;
+    struct pair_idx { size_t n, d; bool has_d; };
+    std::vector<pair_idx> idx;
+    bool term = false;
+    for (size_t i = 0; i < 4096u; i++) {
+        SHADER_MACRO m{};
+        if (!tt_peek_copy(&m, defs + i, sizeof(m))) return false;
+        if (!m.Name) { term = true; break; }
+        std::string ns, ds;
+        if (!tt_read_guest_astr(m.Name, ns, 4096)) return false;
+        bool has_d = m.Definition != nullptr;
+        if (has_d && !tt_read_guest_astr(m.Definition, ds, 65536)) return false;
+        size_t ni = strs.size();
+        strs.push_back(std::move(ns));
+        size_t di = 0;
+        if (has_d) { di = strs.size(); strs.push_back(std::move(ds)); }
+        idx.push_back({ ni, di, has_d });
+    }
+    if (!term) return false;
+    out.reserve(idx.size() + 1);
+    for (const auto &p : idx)
+        out.push_back({ strs[p.n].c_str(), p.has_d ? strs[p.d].c_str() : nullptr });
+    out.push_back({ nullptr, nullptr });
+    return true;
+}
+
+bool snapshot_guest_bytes(const void *src, SIZE_T n, DxbcBuf &out, HRESULT *err_hr)
+{
+    if (!n) return true;
+    if (!src) { *err_hr = E_INVALIDARG_; return false; }
+    if (!tt_mem_readable(src, n)) { *err_hr = E_INVALIDARG_; return false; }
+    if (n > MAX_D3DC_BYTES) { *err_hr = E_OUTOFMEMORY_; return false; }
+    unsigned char *buf = (unsigned char *)malloc(n);
+    if (!buf) { *err_hr = E_OUTOFMEMORY_; return false; }
+    if (!tt_peek_copy(buf, src, n)) { free(buf); *err_hr = E_INVALIDARG_; return false; }
+    free(out.p);
+    out.p = buf;
+    out.n = n;
+    return true;
+}
+
 template <unsigned V> HRESULT compile2_impl(const void *data, SIZE_T size, const char *file, const WCHAR *wide_file,
                                             const SHADER_MACRO *defs, ID3DInclude_ *inc, const char *entry, const char *target,
                                             UINT flags, UINT eff, UINT sflags, const void *sdata, SIZE_T ssize,
@@ -1027,24 +1138,37 @@ template <unsigned V> HRESULT compile2_impl(const void *data, SIZE_T size, const
         if (!tt_mem_writable(errors, sizeof(*errors))) return E_INVALIDARG_;
         *errors = nullptr;
     }
-    size_t tlen = 0;
-    if (!target || !tt_safe_cstrnlen(target, 256, &tlen)) return E_INVALIDARG_;
+    std::string target_copy, file_copy, entry_copy;
+    if (!target || !tt_read_guest_astr(target, target_copy, 256)) return E_INVALIDARG_;
     if (!data) return size ? D3DERR_INVALIDCALL_ : E_FAIL_;
-    if (size > 0 && !tt_mem_readable(data, size)) return E_INVALIDARG_;
-    std::string file_copy;
-    if (file) {
-        if (!tt_read_guest_astr(file, file_copy, 32768)) return E_INVALIDARG_;
-        file = file_copy.c_str();
-    }
+    if (file && !tt_read_guest_astr(file, file_copy, 32768)) return E_INVALIDARG_;
+    if (entry && !tt_read_guest_astr(entry, entry_copy, 4096)) return E_INVALIDARG_;
+    std::vector<std::string> def_strs;
+    std::vector<SHADER_MACRO> def_copy;
+    if (!snapshot_macros(defs, def_strs, def_copy)) return E_INVALIDARG_;
+    if (inc && inc != STANDARD_INCLUDE && !tt_probe_com_iface(inc, 2, true)) return E_INVALIDARG_;
+    DxbcBuf data_snap, sdata_snap;
+    HRESULT snap_hr = E_INVALIDARG_;
+    if (!snapshot_guest_bytes(data, size, data_snap, &snap_hr)) return snap_hr;
+    if (ssize > 0 && !snapshot_guest_bytes(sdata, ssize, sdata_snap, &snap_hr)) return snap_hr;
     if (!load()) return no_compiler(errors);
     std_include si;
+    guest_include_proxy ginc(inc);
+    ID3DInclude_ *use_inc = inc;
     if (inc == STANDARD_INCLUDE) {
-        si.base = dir_of(wide_file ? std::u16string((const char16_t *)wide_file) : tt_acp_to_u16(file));
-        inc = &si;
+        si.base = dir_of(wide_file ? std::u16string((const char16_t *)wide_file) : tt_acp_to_u16(file ? file_copy.c_str() : nullptr));
+        use_inc = &si;
+    } else if (inc) {
+        use_inc = &ginc;
     }
     ID3DBlob_ *discard = nullptr;
     ID3DBlob_ **out_shader = shader ? shader : &discard;
-    HRESULT hr = vk.compile2(data, size, file, defs, inc, entry, target, flags, eff, sflags, sdata, ssize, out_shader, errors, V);
+    const void *use_data = size ? (const void *)data_snap.data() : (const void *)"";
+    const void *use_sdata = ssize ? (const void *)sdata_snap.data() : nullptr;
+    HRESULT hr = vk.compile2(use_data, size, file ? file_copy.c_str() : nullptr,
+                             defs ? def_copy.data() : nullptr, use_inc,
+                             entry ? entry_copy.c_str() : nullptr, target_copy.c_str(),
+                             flags, eff, sflags, use_sdata, ssize, out_shader, errors, V);
     if (discard) discard->Release();
     if (hr == E_NOTIMPL) hr = D3DERR_INVALIDCALL_;
     if (hr >= 0 && shader && *shader) { fix_dxbc_uint_neg(shader); fix_dxbc_sig_masks(*shader); }
@@ -1068,17 +1192,27 @@ template <unsigned V> HRESULT preprocess_impl(const void *d, SIZE_T n, const cha
         *err = nullptr;
     }
     if (!d || !out) return E_INVALIDARG_;
-    if (n > 0 && !tt_mem_readable(d, n)) return E_INVALIDARG_;
     std::string file_copy;
-    if (file) {
-        if (!tt_read_guest_astr(file, file_copy, 32768)) return E_INVALIDARG_;
-        file = file_copy.c_str();
-    }
+    if (file && !tt_read_guest_astr(file, file_copy, 32768)) return E_INVALIDARG_;
+    std::vector<std::string> def_strs;
+    std::vector<SHADER_MACRO> def_copy;
+    if (!snapshot_macros(defs, def_strs, def_copy)) return E_INVALIDARG_;
+    if (inc && inc != STANDARD_INCLUDE && !tt_probe_com_iface(inc, 2, true)) return E_INVALIDARG_;
+    DxbcBuf data_snap;
+    HRESULT snap_hr = E_INVALIDARG_;
+    if (!snapshot_guest_bytes(d, n, data_snap, &snap_hr)) return snap_hr;
     if (!load() || (!vk.preprocess && !vk.preprocess47)) return no_compiler(err);
     std_include si;
-    if (inc == STANDARD_INCLUDE) { si.base = dir_of(tt_acp_to_u16(file)); inc = &si; }
+    guest_include_proxy ginc(inc);
+    ID3DInclude_ *use_inc = inc;
+    if (inc == STANDARD_INCLUDE) { si.base = dir_of(tt_acp_to_u16(file ? file_copy.c_str() : nullptr)); use_inc = &si; }
+    else if (inc) { use_inc = &ginc; }
+    const void *use_d = n ? (const void *)data_snap.data() : (const void *)"";
+    const char *use_f = file ? file_copy.c_str() : nullptr;
+    const SHADER_MACRO *use_defs = defs ? def_copy.data() : nullptr;
     /* vkd3d before 2.1 preprocesses like 47 only; the preprocessor is the same for 46 */
-    return vk.preprocess ? vk.preprocess(d, n, file, defs, inc, out, err, V) : vk.preprocess47(d, n, file, defs, inc, out, err);
+    return vk.preprocess ? vk.preprocess(use_d, n, use_f, use_defs, use_inc, out, err, V)
+                         : vk.preprocess47(use_d, n, use_f, use_defs, use_inc, out, err);
 }
 void append_comments(std::string &out, const char *comments);
 HRESULT disassemble_dxbc_impl(const void *data, SIZE_T size, UINT flags, const char *comments, ID3DBlob_ **out)
@@ -1086,7 +1220,10 @@ HRESULT disassemble_dxbc_impl(const void *data, SIZE_T size, UINT flags, const c
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
     *out = nullptr;
     if (!data) return D3DERR_INVALIDCALL_;
-    if (!size || !tt_mem_readable(data, size)) return E_INVALIDARG_;
+    if (!size) return E_INVALIDARG_;
+    DxbcBuf snap;
+    HRESULT snap_hr = E_INVALIDARG_;
+    if (!snapshot_guest_bytes(data, size, snap, &snap_hr)) return snap_hr;
     std::string cmt;
     if (comments) {
         size_t clen = 0;
@@ -1094,10 +1231,10 @@ HRESULT disassemble_dxbc_impl(const void *data, SIZE_T size, UINT flags, const c
         cmt.assign(comments, clen);
     }
     std::vector<dxbc_chunk> cs;   /* (legacy SM1-3 bytecode has no container) */
-    if (size >= 4 && rd32((const unsigned char *)data) == TAG_DXBC && parse_dxbc(data, size, cs) && cs.empty())
+    if (snap.size() >= 4 && rd32(snap.data()) == TAG_DXBC && parse_dxbc(snap.data(), snap.size(), cs) && cs.empty())
         return E_FAIL_;           /* a container without chunks (Win11 26100) */
     if (!load() || !vk.disassemble) return MOD_NOT_FOUND;
-    HRESULT hr = vk.disassemble(data, size, flags, cmt.empty() ? nullptr : cmt.c_str(), out);
+    HRESULT hr = vk.disassemble(snap.data(), snap.size(), flags, cmt.empty() ? nullptr : cmt.c_str(), out);
     if (hr == S_OK && *out && !cmt.empty()) {
         const char *txt = (const char *)(*out)->GetBufferPointer();
         SIZE_T len = (*out)->GetBufferSize();
@@ -1301,6 +1438,10 @@ namespace {
 /* the descriptions of a shader (D3D12_SHADER_DESC: counts at fixed offsets), a constant buffer and a variable
  * (the name first); room for all */
 struct shader_desc { UINT Version; const char *Creator; UINT Flags, ConstantBuffers, BoundResources; UINT rest[64]; };
+struct shader_desc11 { UINT Version; const char *Creator; UINT fields[36]; };
+static_assert(sizeof(shader_desc11) == (TT_64 ? 160 : 152), "D3D11_SHADER_DESC layout");
+struct sig_desc11 { const char *SemanticName; UINT SemanticIndex, Register, SystemValueType, ComponentType; BYTE Mask, ReadWriteMask; UINT Stream, MinPrecision; };
+static_assert(sizeof(sig_desc11) == (TT_64 ? 40 : 32), "D3D11_SIGNATURE_PARAMETER_DESC layout");
 struct named_desc { const char *Name; UINT rest[32]; };
 struct bind_desc12 { const char *Name; UINT Type, BindPoint, BindCount, uFlags, ReturnType, Dimension, NumSamples, Space, uID; };
 constexpr size_t BIND_DESC11 = offsetof(bind_desc12, Space);   /* D3D11_SHADER_INPUT_BIND_DESC */
@@ -1310,22 +1451,39 @@ struct refl11 final : tt::Com<refl11, ShaderRefl> {
     explicit refl11(ShaderRefl *r) : in(r) {}
     ~refl11() { in->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID3D11ShaderReflection_, &IID_ID3D11ShaderReflection46_ }); }
-    HRESULT WINAPI GetDesc(void *d) override { return in->GetDesc(d); }
+    HRESULT WINAPI GetDesc(void *d) override
+    {
+        if (!d || !tt_mem_writable(d, sizeof(shader_desc11))) return E_INVALIDARG_;
+        shader_desc11 tmp{};
+        HRESULT hr = in->GetDesc(&tmp);
+        if (hr >= 0) memcpy(d, &tmp, sizeof tmp);
+        return hr;
+    }
     void *WINAPI GetConstantBufferByIndex(UINT i) override { return in->GetConstantBufferByIndex(i); }
     /* not found: vkd3d's own answer (its invalid object, whose methods fail, like Windows') */
-    void *WINAPI GetConstantBufferByName(const char *n) override { ShaderReflCB *c = cb_named(n); return c ? c : in->GetConstantBufferByName(n); }
+    void *WINAPI GetConstantBufferByName(const char *n) override
+    {
+        std::string nc;
+        if (n) {
+            if (!tt_read_guest_astr(n, nc, 4096)) return in->GetConstantBufferByName("");
+            n = nc.c_str();
+        }
+        ShaderReflCB *c = cb_named(n);
+        return c ? c : in->GetConstantBufferByName(n);
+    }
     static HRESULT bind11(HRESULT hr, const bind_desc12 &b, void *d) { if (hr >= 0) memcpy(d, &b, BIND_DESC11); return hr; }
     HRESULT WINAPI GetResourceBindingDesc(UINT i, void *d) override
-    { if (!d) return E_INVALIDARG_; bind_desc12 b{}; return bind11(in->GetResourceBindingDesc(i, &b), b, d); }
+    { if (!d || !tt_mem_writable(d, BIND_DESC11)) return E_INVALIDARG_; bind_desc12 b{}; return bind11(in->GetResourceBindingDesc(i, &b), b, d); }
     /* vkd3d 2.0 answers the lookups by index only: the by-name ones search those */
     HRESULT WINAPI GetResourceBindingDescByName(const char *n, void *d) override
     {
-        if (!d || !n) return E_INVALIDARG_;
+        std::string nc;
+        if (!d || !tt_mem_writable(d, BIND_DESC11) || !n || !tt_read_guest_astr(n, nc, 4096)) return E_INVALIDARG_;
         shader_desc sd{};
         if (in->GetDesc(&sd) < 0) return E_FAIL_;
         for (UINT i = 0; i < sd.BoundResources; i++) {
             bind_desc12 b{};
-            if (in->GetResourceBindingDesc(i, &b) >= 0 && b.Name && !strcmp(b.Name, n)) return bind11(S_OK, b, d);
+            if (in->GetResourceBindingDesc(i, &b) >= 0 && b.Name && nc == b.Name) return bind11(S_OK, b, d);
         }
         return E_INVALIDARG_;
     }
@@ -1356,10 +1514,40 @@ struct refl11 final : tt::Com<refl11, ShaderRefl> {
         }
         return nullptr;
     }
-    HRESULT WINAPI GetInputParameterDesc(UINT i, void *d) override { return in->GetInputParameterDesc(i, d); }
-    HRESULT WINAPI GetOutputParameterDesc(UINT i, void *d) override { return in->GetOutputParameterDesc(i, d); }
-    HRESULT WINAPI GetPatchConstantParameterDesc(UINT i, void *d) override { return in->GetPatchConstantParameterDesc(i, d); }
-    void *WINAPI GetVariableByName(const char *n) override { ShaderReflVar *v = var_named(n); return v ? v : in->GetVariableByName(n); }
+    HRESULT WINAPI GetInputParameterDesc(UINT i, void *d) override
+    {
+        if (!d || !tt_mem_writable(d, sizeof(sig_desc11))) return E_INVALIDARG_;
+        sig_desc11 tmp{};
+        HRESULT hr = in->GetInputParameterDesc(i, &tmp);
+        if (hr >= 0) memcpy(d, &tmp, sizeof tmp);
+        return hr;
+    }
+    HRESULT WINAPI GetOutputParameterDesc(UINT i, void *d) override
+    {
+        if (!d || !tt_mem_writable(d, sizeof(sig_desc11))) return E_INVALIDARG_;
+        sig_desc11 tmp{};
+        HRESULT hr = in->GetOutputParameterDesc(i, &tmp);
+        if (hr >= 0) memcpy(d, &tmp, sizeof tmp);
+        return hr;
+    }
+    HRESULT WINAPI GetPatchConstantParameterDesc(UINT i, void *d) override
+    {
+        if (!d || !tt_mem_writable(d, sizeof(sig_desc11))) return E_INVALIDARG_;
+        sig_desc11 tmp{};
+        HRESULT hr = in->GetPatchConstantParameterDesc(i, &tmp);
+        if (hr >= 0) memcpy(d, &tmp, sizeof tmp);
+        return hr;
+    }
+    void *WINAPI GetVariableByName(const char *n) override
+    {
+        std::string nc;
+        if (n) {
+            if (!tt_read_guest_astr(n, nc, 4096)) return in->GetVariableByName("");
+            n = nc.c_str();
+        }
+        ShaderReflVar *v = var_named(n);
+        return v ? v : in->GetVariableByName(n);
+    }
     UINT WINAPI GetMovInstructionCount() override { return in->GetMovInstructionCount(); }
     UINT WINAPI GetMovcInstructionCount() override { return in->GetMovcInstructionCount(); }
     UINT WINAPI GetConversionInstructionCount() override { return in->GetConversionInstructionCount(); }
@@ -1367,8 +1555,26 @@ struct refl11 final : tt::Com<refl11, ShaderRefl> {
     int WINAPI GetGSInputPrimitive() override { return in->GetGSInputPrimitive(); }
     BOOL WINAPI IsSampleFrequencyShader() override { return in->IsSampleFrequencyShader(); }
     UINT WINAPI GetNumInterfaceSlots() override { return in->GetNumInterfaceSlots(); }
-    HRESULT WINAPI GetMinFeatureLevel(int *l) override { return in->GetMinFeatureLevel(l); }
-    UINT WINAPI GetThreadGroupSize(UINT *x, UINT *y, UINT *z) override { return in->GetThreadGroupSize(x, y, z); }
+    HRESULT WINAPI GetMinFeatureLevel(int *l) override
+    {
+        if (!l || !tt_mem_writable(l, sizeof(*l))) return E_INVALIDARG_;
+        int tmp = 0;
+        HRESULT hr = in->GetMinFeatureLevel(&tmp);
+        if (hr >= 0) *l = tmp;
+        return hr;
+    }
+    UINT WINAPI GetThreadGroupSize(UINT *x, UINT *y, UINT *z) override
+    {
+        if ((x && !tt_mem_writable(x, sizeof(*x))) ||
+            (y && !tt_mem_writable(y, sizeof(*y))) ||
+            (z && !tt_mem_writable(z, sizeof(*z)))) return 0;
+        UINT tx = 0, ty = 0, tz = 0;
+        UINT r = in->GetThreadGroupSize(&tx, &ty, &tz);
+        if (x) *x = tx;
+        if (y) *y = ty;
+        if (z) *z = tz;
+        return r;
+    }
     uint64_t WINAPI GetRequiresFlags() override { return in->GetRequiresFlags(); }
 };
 
@@ -1471,20 +1677,24 @@ static WINAPI HRESULT tt_D3DSetBlobPart(const void *d, SIZE_T n, int part, UINT 
     *out = nullptr;
     if (part != BLOB_PRIVATE_DATA) return E_NOTIMPL;
     if (flags || (!data && size) || size > 0x7fffffff) return E_INVALIDARG_;
-    if (size && !tt_mem_readable(data, size)) return E_INVALIDARG_;
+    DxbcBuf part_snap;
+    HRESULT snap_hr = E_INVALIDARG_;
+    if (size && !snapshot_guest_bytes(data, size, part_snap, &snap_hr)) return snap_hr;
     DxbcBuf snap;
     std::vector<chunk> cs;
     HRESULT shr = snapshot_dxbc(d, n, snap, &cs, E_INVALIDARG_);
     if (shr < 0) return shr;
     std::erase_if(cs, [](const chunk &c) { return c.tag == TAG_PRIV; });
-    cs.push_back({ TAG_PRIV, (const unsigned char *)data, (uint32_t)size });
+    cs.push_back({ TAG_PRIV, size ? part_snap.data() : nullptr, (uint32_t)size });
     return build_dxbc(cs, out);
 }
 #define BLOB1(name, field) \
     static WINAPI HRESULT tt_##name(const void *d, SIZE_T n, ID3DBlob_ **out) \
     { if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_; *out = nullptr; \
-      if (!d || !n || !tt_mem_readable(d, n)) return E_FAIL_; \
-      if (!load() || !vk.field) return MOD_NOT_FOUND; return vk.field(d, n, out); }
+      if (!d || !n) return E_FAIL_; \
+      DxbcBuf snap; HRESULT snap_hr = E_FAIL_; \
+      if (!snapshot_guest_bytes(d, n, snap, &snap_hr)) return snap_hr == E_OUTOFMEMORY_ ? E_OUTOFMEMORY_ : E_FAIL_; \
+      if (!load() || !vk.field) return MOD_NOT_FOUND; return vk.field(snap.data(), snap.size(), out); }
 BLOB1(D3DGetDebugInfo, debug_info)
 BLOB1(D3DGetInputSignatureBlob, input_sig)
 BLOB1(D3DGetOutputSignatureBlob, output_sig)
@@ -2295,21 +2505,25 @@ const char *trace_reg_prefix(UINT reg_type)
     }
 }
 
-void format_trace_reg(std::string &out, const char *tag, const D3D11_TRACE_REGISTER_ &reg, const D3D11_TRACE_VALUE_ &val)
+bool format_trace_reg(tt::TryBuf &out, size_t max_bytes, const char *tag, const D3D11_TRACE_REGISTER_ &reg, const D3D11_TRACE_VALUE_ &val)
 {
     char buf[192];
     bool is_2d = (reg.RegType == 5 /* x */ || reg.RegType == 8 /* cb */ ||
                   reg.RegType == 19 /* vicp */ || reg.RegType == 20 /* vocp */);
+    int n = 0;
     if (is_2d) {
-        snprintf(buf, sizeof buf, "    // %s %s[%u][%u] = (0x%08x, 0x%08x, 0x%08x, 0x%08x) mask=0x%x\n",
-                 tag, trace_reg_prefix(reg.RegType), (unsigned)reg.Index2D[0], (unsigned)reg.Index2D[1],
-                 val.Bits[0], val.Bits[1], val.Bits[2], val.Bits[3], (unsigned)val.ValidMask);
+        n = snprintf(buf, sizeof buf, "    // %s %s[%u][%u] = (0x%08x, 0x%08x, 0x%08x, 0x%08x) mask=0x%x\n",
+                     tag, trace_reg_prefix(reg.RegType), (unsigned)reg.Index2D[0], (unsigned)reg.Index2D[1],
+                     val.Bits[0], val.Bits[1], val.Bits[2], val.Bits[3], (unsigned)val.ValidMask);
     } else {
-        snprintf(buf, sizeof buf, "    // %s %s%u = (0x%08x, 0x%08x, 0x%08x, 0x%08x) mask=0x%x\n",
-                 tag, trace_reg_prefix(reg.RegType), (unsigned)reg.Index1D,
-                 val.Bits[0], val.Bits[1], val.Bits[2], val.Bits[3], (unsigned)val.ValidMask);
+        n = snprintf(buf, sizeof buf, "    // %s %s%u = (0x%08x, 0x%08x, 0x%08x, 0x%08x) mask=0x%x\n",
+                     tag, trace_reg_prefix(reg.RegType), (unsigned)reg.Index1D,
+                     val.Bits[0], val.Bits[1], val.Bits[2], val.Bits[3], (unsigned)val.ValidMask);
     }
-    out += buf;
+    if (n <= 0) return true;
+    size_t len = (size_t)n < sizeof buf ? (size_t)n : sizeof(buf) - 1;
+    if (len >= max_bytes || out.size() >= max_bytes - len) return false;
+    return out.append(buf, len);
 }
 } // namespace
 
@@ -2348,8 +2562,17 @@ static WINAPI HRESULT tt_D3DDisassemble11Trace(const void *src, SIZE_T src_size,
     }
     bool use_vk = disasm_lines.size() == insts.size();
 
-    std::string text = "// Shader trace disassembly\n";
+    constexpr UINT MAX_TRACE_STEPS = 262144u;
+    constexpr size_t MAX_TRACE_TEXT = 64u * 1024u * 1024u;
+    tt::TryBuf text;
+    auto append_str = [&](const char *s, size_t n) -> bool {
+        if (n >= MAX_TRACE_TEXT || text.size() >= MAX_TRACE_TEXT - n) return false;
+        return text.append(s, n);
+    };
+    static const char hdr[] = "// Shader trace disassembly\n";
+    if (!append_str(hdr, sizeof(hdr) - 1)) return E_OUTOFMEMORY_;
     for (UINT k = 0; k < num_steps; k++) {
+        if (k >= MAX_TRACE_STEPS) return E_OUTOFMEMORY_;
         if (k > 0xffffffffu - start_step) break;
         UINT step_idx = start_step + k;
         D3D11_TRACE_STEP_ step{};
@@ -2359,33 +2582,35 @@ static WINAPI HRESULT tt_D3DDisassemble11Trace(const void *src, SIZE_T src_size,
             break;
         }
         char buf[160];
+        int n = 0;
         if (flags & DISASM_ENABLE_INST_CYCLE)
-            snprintf(buf, sizeof buf, "// step %u (inst %u, %s, cycle %llu)\n",
-                     step_idx, step.ID, step.InstructionActive ? "active" : "inactive",
-                     (unsigned long long)step.CurrentGlobalCycle);
+            n = snprintf(buf, sizeof buf, "// step %u (inst %u, %s, cycle %llu)\n",
+                         step_idx, step.ID, step.InstructionActive ? "active" : "inactive",
+                         (unsigned long long)step.CurrentGlobalCycle);
         else
-            snprintf(buf, sizeof buf, "// step %u (inst %u, %s)\n",
-                     step_idx, step.ID, step.InstructionActive ? "active" : "inactive");
-        text += buf;
+            n = snprintf(buf, sizeof buf, "// step %u (inst %u, %s)\n",
+                         step_idx, step.ID, step.InstructionActive ? "active" : "inactive");
+        if (n > 0 && !append_str(buf, (size_t)n < sizeof buf ? (size_t)n : sizeof(buf) - 1)) return E_OUTOFMEMORY_;
         if (step.ID < exec_to_all.size()) {
             size_t idx = exec_to_all[step.ID];
-            text += use_vk ? disasm_lines[idx] : format_sm4_inst_fallback(insts[idx]);
-            text += '\n';
+            const std::string line = use_vk ? disasm_lines[idx] : format_sm4_inst_fallback(insts[idx]);
+            if (!append_str(line.data(), line.size()) || !append_str("\n", 1)) return E_OUTOFMEMORY_;
         }
         for (UINT r = 0; r < step.NumRegistersRead; r++) {
             D3D11_TRACE_REGISTER_ reg{}; D3D11_TRACE_VALUE_ val{};
             HRESULT rhr = E_FAIL_;
             { tt::AppCall app; rhr = trace->GetReadRegister(step_idx, r, &reg, &val); }
-            if (rhr >= 0) format_trace_reg(text, "read", reg, val);
+            if (rhr >= 0 && !format_trace_reg(text, MAX_TRACE_TEXT, "read", reg, val)) return E_OUTOFMEMORY_;
         }
         for (UINT w = 0; w < step.NumRegistersWritten; w++) {
             D3D11_TRACE_REGISTER_ reg{}; D3D11_TRACE_VALUE_ val{};
             HRESULT whr = E_FAIL_;
             { tt::AppCall app; whr = trace->GetWrittenRegister(step_idx, w, &reg, &val); }
-            if (whr >= 0) format_trace_reg(text, "write", reg, val);
+            if (whr >= 0 && !format_trace_reg(text, MAX_TRACE_TEXT, "write", reg, val)) return E_OUTOFMEMORY_;
         }
     }
-    return new_blob(text.c_str(), text.size() + 1, out);
+    if (!text.append("", 1)) return E_OUTOFMEMORY_;
+    return new_blob(text.data(), text.size(), out);
 }
 
 static int g_d3dc_debug_mute = 0;

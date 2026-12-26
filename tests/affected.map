@@ -14032,3 +14032,8 @@ src/dcomp_animator.inc               ^test_h14b_dcompgl_1440\b
 src/dcomp_xform.inc                  ^test_h14b_dcompgl_1440\b
 src/opengl.cpp                       ^test_h14b_dcompgl_1440\b
 tests/test_h14b_dcompgl_1440.c       ^test_h14b_dcompgl_1440\b
+# test_h14b_d3d10_1440: Hunt-14 P1B d3d10, d3dcompiler, d3dcompiler_link (H14B-5/11/12/13/31/32/33/34)
+src/d3d10.cpp                        ^test_h14b_d3d10_1440\b
+src/d3dcompiler.cpp                  ^test_h14b_d3d10_1440\b
+src/d3dcompiler_link.cpp             ^test_h14b_d3d10_1440\b
+tests/test_h14b_d3d10_1440.c         ^test_h14b_d3d10_1440\b
