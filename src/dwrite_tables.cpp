@@ -728,13 +728,13 @@ HRESULT dwrite_translate_color_run1(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *a
     r->x = x; r->y = y;
     if (!tt_probe_com_iface(run->fontFace, 3, true)) return E_INVALIDARG;
     { tt::AppCall app; run->fontFace->AddRef(); }
-    IDWriteColorGlyphRunEnumerator1 *out_p = raw;
-    if (!tt_poke_copy(out, &out_p, sizeof out_p)) {
-        if (tt_probe_com_iface(run->fontFace, 3, true)) { tt::AppCall app; run->fontFace->Release(); }
-        return E_INVALIDARG;
-    }
     raw->face = run->fontFace;
     raw->AddRef();
+    IDWriteColorGlyphRunEnumerator1 *out_p = raw;
+    if (!tt_poke_copy(out, &out_p, sizeof out_p)) {
+        raw->Release();
+        return E_INVALIDARG;
+    }
     raw_undo.end();
     return S_OK;
 }

@@ -4,6 +4,7 @@
 #include "portal.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
+#include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "user32_rawpads.h"
 #include <limits.h>
@@ -494,7 +495,9 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
         if (!buf) return FALSE;
         if (slen && !tt_peek_copy(buf, (const WCHAR *)lp, slen * sizeof(WCHAR))) { free(buf); return FALSE; }
         buf[slen] = 0;
+        tt::UnwindUndo buf_undo(buf, free);
         set_title(w, buf);
+        buf_undo.end();
         free(buf);
         return TRUE;
     }
@@ -719,7 +722,9 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_a_slow(HWND h, UINT 
         WCHAR *u = tt_acp2w(buf, (int)slen);
         free(buf);
         if (!u) return FALSE;
+        tt::UnwindUndo u_undo(u, free);
         set_title(w, u);
+        u_undo.end();
         free(u);
         return TRUE;
     }

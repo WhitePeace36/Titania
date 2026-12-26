@@ -85,12 +85,22 @@ static int g_dpi_throw_on_parent = 0;
 static int g_dpi_throw_on_child = 0;
 static UINT g_dpi_last = 0;
 static int g_child_before_calls = 0;
+static HANDLE g_dpi_kill_thread = NULL;
+static int g_dpi_killed = 0;
 
 static LRESULT CALLBACK dpi_parent_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     if (m == 0x02E0 /* WM_DPICHANGED */) {
         g_dpi_calls++;
         g_dpi_last = LOWORD(wp);
+        if (g_dpi_kill_thread) {
+            HANDLE kt = g_dpi_kill_thread;
+            g_dpi_kill_thread = NULL;
+            TerminateThread(kt, 1);
+            WaitForSingleObject(kt, 5000);
+            g_dpi_killed = 1;
+            return 0;
+        }
         if (g_dpi_throw_on_parent) {
             g_dpi_throw_on_parent = 0;
             RaiseException(TEST_SEH_CODE, 0, 0, NULL);
@@ -98,6 +108,13 @@ static LRESULT CALLBACK dpi_parent_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     return DefWindowProcW(h, m, wp, lp);
+}
+
+static DWORD WINAPI dpi_xthread_mover(void *arg)
+{
+    HWND parent = (HWND)arg;
+    SetWindowPos(parent, NULL, 70, 70, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    return 0;
 }
 
 static LRESULT CALLBACK dpi_child_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
@@ -210,6 +227,33 @@ static void test_h17b11_dpi_unwind(void)
     CHECK(g_dpi_calls == 3 && g_dpi_last == 96,
           "H17B-11b subsequent WM_DPICHANGED delivered after child SEH unwind (calls=%d dpi=%u)", g_dpi_calls, g_dpi_last);
 
+    /* 1c (R1 #3): Cross-thread TerminateThread during WM_DPICHANGED must clear in_dpi_change (at_end=true) */
+    g_dpi_killed = 0;
+    CHECK(set_mon0_dpi_step(adapter, src_id, 1), "H17B-11c set step 1 for cross-thread terminate");
+    HANDLE th = CreateThread(NULL, 0, dpi_xthread_mover, parent, CREATE_SUSPENDED, NULL);
+    CHECK(th != NULL, "H17B-11c CreateThread");
+    if (th) {
+        g_dpi_kill_thread = th;
+        ResumeThread(th);
+        DWORD deadline = GetTickCount() + 4000;
+        while (!g_dpi_killed && GetTickCount() < deadline) {
+            MSG msg;
+            while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if (!g_dpi_killed) MsgWaitForMultipleObjects(1, &th, FALSE, 50, QS_ALLINPUT);
+        }
+        WaitForSingleObject(th, 5000);
+        CloseHandle(th);
+        CHECK(g_dpi_killed == 1 && g_dpi_calls == 4,
+              "H17B-11c cross-thread mover terminated inside WM_DPICHANGED (killed=%d calls=%d)", g_dpi_killed, g_dpi_calls);
+        CHECK(set_mon0_dpi_step(adapter, src_id, 0), "H17B-11c restore step 0");
+        SetWindowPos(parent, NULL, 80, 80, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        CHECK(g_dpi_calls == 5 && g_dpi_last == 96,
+              "H17B-11c subsequent WM_DPICHANGED delivered after cross-thread TerminateThread (calls=%d dpi=%u)", g_dpi_calls, g_dpi_last);
+    }
+
     DestroyWindow(child);
     DestroyWindow(parent);
 }
@@ -217,6 +261,22 @@ static void test_h17b11_dpi_unwind(void)
 /* =====================================================================
  * 2. SIB-ALIM-21 (src/user32_events.cpp): DefWindowProcW/A WM_SETTEXT > 65536
  * ===================================================================== */
+static int g_namechange_throw = 0;
+static int g_namechange_hits = 0;
+static HWND g_namechange_hwnd = NULL;
+
+static void CALLBACK namechange_hook(HWINEVENTHOOK hk, DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWORD t)
+{
+    (void)hk; (void)obj; (void)child; (void)tid; (void)t;
+    if (ev == EVENT_OBJECT_NAMECHANGE && h == g_namechange_hwnd) {
+        g_namechange_hits++;
+        if (g_namechange_throw) {
+            g_namechange_throw = 0;
+            RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+        }
+    }
+}
+
 static void test_sib_alim21_wm_settext(void)
 {
     HWND h = CreateWindowExW(0, L"STATIC", L"init", 0, 0, 0, 10, 10, NULL, NULL, GetModuleHandleW(NULL), NULL);
@@ -274,6 +334,39 @@ static void test_sib_alim21_wm_settext(void)
               "SIB-ALIM-21 W NULL clears title");
         CHECK(DefWindowProcA(h, WM_SETTEXT, 0, 0) == TRUE && DefWindowProcA(h, WM_GETTEXTLENGTH, 0, 0) == 0,
               "SIB-ALIM-21 A NULL clears title");
+
+        /* R1 #2: SEH unwind from in-context EVENT_OBJECT_NAMECHANGE hook during WM_SETTEXT W & A */
+        g_namechange_hwnd = h;
+        g_namechange_hits = 0;
+        HWINEVENTHOOK whk = SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, GetModuleHandleW(NULL),
+                                            namechange_hook, GetCurrentProcessId(), GetCurrentThreadId(),
+                                            WINEVENT_INCONTEXT);
+        CHECK(whk != NULL, "SIB-ALIM-21 R1-2 SetWinEventHook(INCONTEXT)");
+        if (whk) {
+            g_namechange_throw = 1;
+            g_veh_code = 0;
+            if (setjmp(g_veh_jmp) == 0) {
+                g_veh_armed = 1;
+                DefWindowProcW(h, WM_SETTEXT, 0, (LPARAM)big_w);
+                g_veh_armed = 0;
+            }
+            CHECK(g_veh_code == TEST_SEH_CODE && DefWindowProcW(h, WM_GETTEXTLENGTH, 0, 0) == BIG_LEN,
+                  "SIB-ALIM-21 R1-2 W NAMECHANGE SEH unwind clean (code=%#lx len=%ld)",
+                  (unsigned long)g_veh_code, (long)DefWindowProcW(h, WM_GETTEXTLENGTH, 0, 0));
+
+            g_namechange_throw = 1;
+            g_veh_code = 0;
+            if (setjmp(g_veh_jmp) == 0) {
+                g_veh_armed = 1;
+                DefWindowProcA(h, WM_SETTEXT, 0, (LPARAM)big_a);
+                g_veh_armed = 0;
+            }
+            CHECK(g_veh_code == TEST_SEH_CODE && DefWindowProcA(h, WM_GETTEXTLENGTH, 0, 0) == BIG_LEN,
+                  "SIB-ALIM-21 R1-2 A NAMECHANGE SEH unwind clean (code=%#lx len=%ld)",
+                  (unsigned long)g_veh_code, (long)DefWindowProcA(h, WM_GETTEXTLENGTH, 0, 0));
+            UnhookWinEvent(whk);
+        }
+        g_namechange_hwnd = NULL;
     }
     free(big_w);
     free(got_w);
@@ -400,6 +493,23 @@ static HRESULT STDMETHODCALLTYPE hk_face_adv(IDWriteFontFace2 *f, UINT32 n, cons
         RaiseException(TEST_SEH_CODE, 0, 0, NULL);
     }
     return hr;
+}
+
+static volatile LONG g_cr_steal_stop = 0;
+static void *volatile g_cr_shared_out = NULL;
+static volatile LONG g_cr_stolen = 0;
+
+static DWORD WINAPI cr_stealer_thread(void *arg)
+{
+    (void)arg;
+    while (!InterlockedCompareExchange(&g_cr_steal_stop, 0, 0)) {
+        void *p = InterlockedExchangePointer(&g_cr_shared_out, NULL);
+        if (p) {
+            IUnknown_Release((IUnknown *)p);
+            InterlockedIncrement(&g_cr_stolen);
+        }
+    }
+    return 0;
 }
 
 static ULONG STDMETHODCALLTYPE hk_face_addref(IDWriteFontFace2 *f)
@@ -601,6 +711,27 @@ static void test_h17b9_dwrite_color_run(void)
     CHECK(g_veh_code == TEST_SEH_CODE && !e_seh && get_refcount(face2) == rc_pre,
           "H17B-9e SEH unwind in fontFace->AddRef clean (code=%#lx rc=%lu/%lu)",
           (unsigned long)g_veh_code, (unsigned long)get_refcount(face2), (unsigned long)rc_pre);
+
+    /* 3f (R1 #1): Concurrent reader releasing *out immediately upon publish must not UAF or leak face */
+    g_cr_steal_stop = 0;
+    g_cr_shared_out = NULL;
+    g_cr_stolen = 0;
+    HANDLE sth = CreateThread(NULL, 0, cr_stealer_thread, NULL, 0, NULL);
+    if (sth) {
+        for (int iter = 0; iter < 64; iter++) {
+            hr = IDWriteFactory4_TranslateColorGlyphRun(f4, pt0, &run, NULL,
+                                                        DWRITE_GLYPH_IMAGE_FORMATS_COLR, DWRITE_MEASURING_MODE_NATURAL, NULL, 0,
+                                                        (IDWriteColorGlyphRunEnumerator1 **)(void *)&g_cr_shared_out);
+            void *left = InterlockedExchangePointer(&g_cr_shared_out, NULL);
+            if (left) IUnknown_Release((IUnknown *)left);
+        }
+        InterlockedExchange(&g_cr_steal_stop, 1);
+        WaitForSingleObject(sth, 5000);
+        CloseHandle(sth);
+        CHECK(get_refcount(face2) == rc_pre,
+              "H17B-9f R1-1 concurrent *out release no UAF / no face leak (stolen=%ld rc=%lu/%lu)",
+              (long)g_cr_stolen, (unsigned long)get_refcount(face2), (unsigned long)rc_pre);
+    }
 
     IDWriteFontFace2_Release(face2);
     IDWriteFactory2_UnregisterFontFileLoader(f2, &g_dw_loader);

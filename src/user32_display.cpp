@@ -1601,7 +1601,7 @@ void tt_user32::check_window_dpi_changed(tt_window *w, UINT new_dpi_override)
     if (old_h > 0) suggested.bottom = suggested.top + std::max(1, MulDiv_(old_h, (int)new_dpi, (int)old_dpi));
     HWND h = w->hwnd;
     bool pmv2 = ((w->dpi_ctx >> 4) & 0xfu) == 2u;
-    tt::UnwindUndo on_dpi((void *)h, [](void *p) { if (tt_window *x = tt_window_get((HWND)p)) x->in_dpi_change = false; });
+    tt::UnwindUndo on_dpi((void *)h, [](void *p) { if (tt_window *x = tt_window_get((HWND)p)) x->in_dpi_change = false; }, true);
     w->in_dpi_change = true;
     if (pmv2) notify_children_dpi_msg(w, 0x02E2 /* WM_DPICHANGED_BEFOREPARENT */);
     if ((w = tt_window_get(h)) && !w->destroyed) {

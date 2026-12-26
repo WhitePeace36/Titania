@@ -1712,7 +1712,6 @@ HRESULT WINAPI Bitmap::CopyFromRenderTarget(const D2D1_POINT_2U *dst, tt::IUnkno
     Bitmap *src_bmp = rt->target;
     src_bmp->AddRef();
     refs.hold(static_cast<ID2D1Bitmap1 *>(src_bmp));
-    rt->leave();
     return copy_in(p.x, p.y, { s.left, s.top, 0, s.left + cw, s.top + ch, 1 }, src_bmp->tex);
 }
 
