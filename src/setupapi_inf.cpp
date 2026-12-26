@@ -1515,8 +1515,29 @@ SourceInfo source_info(Inf *h, const ustr &file)
 
 /* ------------------------------------------------------------------ file queues */
 
-struct Media { ustr root, desc, tag, cab_dir; bool resolved = false, cabinet = false; };
-struct Op { DWORD style = 0; ustr src_path, src_file, dst_path, dst_file; std::shared_ptr<Media> media; };
+struct MediaRefCount {
+    std::atomic<uint32_t> n{1};
+    MediaRefCount() = default;
+    MediaRefCount(const MediaRefCount &) : n(1) {}
+    MediaRefCount &operator=(const MediaRefCount &) { return *this; }
+};
+struct Media { ustr root, desc, tag, cab_dir; bool resolved = false, cabinet = false; MediaRefCount refs; };
+template <class T> struct MediaPtr {
+    T *p = nullptr;
+    MediaPtr() = default;
+    explicit MediaPtr(T *raw) : p(raw) {}
+    MediaPtr(const MediaPtr &o) : p(o.p) { if (p) p->refs.n.fetch_add(1, std::memory_order_relaxed); }
+    MediaPtr(MediaPtr &&o) noexcept : p(o.p) { o.p = nullptr; }
+    ~MediaPtr() { reset(); }
+    MediaPtr &operator=(const MediaPtr &o) { if (this != &o) { reset(); p = o.p; if (p) p->refs.n.fetch_add(1, std::memory_order_relaxed); } return *this; }
+    MediaPtr &operator=(MediaPtr &&o) noexcept { if (this != &o) { reset(); p = o.p; o.p = nullptr; } return *this; }
+    void reset(T *raw = nullptr) { if (p && p->refs.n.fetch_sub(1, std::memory_order_acq_rel) == 1) delete p; p = raw; }
+    T *get() const { return p; }
+    T *operator->() const { return p; }
+    T &operator*() const { return *p; }
+    explicit operator bool() const { return p != nullptr; }
+};
+struct Op { DWORD style = 0; ustr src_path, src_file, dst_path, dst_file; MediaPtr<Media> media; };
 struct Queue {
     uint32_t magic = 0x51465354;   /* "TSFQ" */
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1527,13 +1548,13 @@ struct Queue {
     DWORD alt_first_major = 0, alt_first_minor = 0;
     ustr alt_catalog;
     std::vector<Op> copies, deletes, renames;
-    std::vector<std::shared_ptr<Media>> media;
+    std::vector<MediaPtr<Media>> media;
     ~Queue() { pthread_mutex_destroy(&mu); }
-    std::shared_ptr<Media> get_media(const ustr &root, const ustr &desc, const ustr &tag)
+    MediaPtr<Media> get_media(const ustr &root, const ustr &desc, const ustr &tag)
     {
         for (const auto &m : media) if (ieq(m->root, root) && ieq(m->desc, desc) && ieq(m->tag, tag)) return m;
-        std::shared_ptr<Media> m(new (std::nothrow) Media{ root, desc, tag, ustr(), false, false });
-        if (!m) return nullptr;
+        MediaPtr<Media> m(new (std::nothrow) Media{ root, desc, tag, ustr(), false, false });
+        if (!m) return {};
         media.push_back(m);
         return m;
     }
@@ -2007,7 +2028,7 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
         del_ops = q->deletes;
         ren_ops = q->renames;
         copy_ops = q->copies;
-        std::unordered_map<const Media *, std::shared_ptr<Media>> mclone;
+        std::unordered_map<const Media *, MediaPtr<Media>> mclone;
         for (Op &op : copy_ops) {
             if (!op.media) continue;
             auto &slot = mclone[op.media.get()];

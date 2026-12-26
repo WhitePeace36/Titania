@@ -389,6 +389,29 @@ struct lsa_private_entry {
 };
 std::vector<std::unique_ptr<lsa_private_entry>> g_lsa_priv_data;
 
+struct LsaRefCount {
+    std::atomic<uint32_t> n{1};
+    LsaRefCount() = default;
+    LsaRefCount(const LsaRefCount &) : n(1) {}
+    LsaRefCount &operator=(const LsaRefCount &) { return *this; }
+};
+template <class T> struct LsaRefPtr {
+    T *p = nullptr;
+    LsaRefPtr() = default;
+    explicit LsaRefPtr(T *raw) : p(raw) {}
+    LsaRefPtr(const LsaRefPtr &o) : p(o.p) { if (p) p->refs.n.fetch_add(1, std::memory_order_relaxed); }
+    LsaRefPtr(LsaRefPtr &&o) noexcept : p(o.p) { o.p = nullptr; }
+    ~LsaRefPtr() { reset(); }
+    LsaRefPtr &operator=(const LsaRefPtr &o) { if (this != &o) { reset(); p = o.p; if (p) p->refs.n.fetch_add(1, std::memory_order_relaxed); } return *this; }
+    LsaRefPtr &operator=(LsaRefPtr &&o) noexcept { if (this != &o) { reset(); p = o.p; o.p = nullptr; } return *this; }
+    void reset(T *raw = nullptr) { if (p && p->refs.n.fetch_sub(1, std::memory_order_acq_rel) == 1) delete p; p = raw; }
+    T *get() const { return p; }
+    T *operator->() const { return p; }
+    T &operator*() const { return *p; }
+    explicit operator bool() const { return p != nullptr; }
+    bool operator==(const LsaRefPtr &o) const { return p == o.p; }
+};
+
 struct lsa_trusted_domain {
     std::u16string name;
     std::u16string flat_name;
@@ -402,16 +425,17 @@ struct lsa_trusted_domain {
     std::vector<BYTE> auth_in;
     std::vector<BYTE> auth_out;
     std::vector<BYTE> sd_blob;
+    LsaRefCount refs;
     ~lsa_trusted_domain() {
         if (!auth_in.empty()) explicit_bzero(auth_in.data(), auth_in.size());
         if (!auth_out.empty()) explicit_bzero(auth_out.data(), auth_out.size());
     }
 };
 struct lsa_td_handle_obj {
-    std::shared_ptr<lsa_trusted_domain> rec;
+    LsaRefPtr<lsa_trusted_domain> rec;
     DWORD access = 0;
 };
-std::vector<std::shared_ptr<lsa_trusted_domain>> g_trusted_domains;
+std::vector<LsaRefPtr<lsa_trusted_domain>> g_trusted_domains;
 static void lsa_td_destroy(void *p) { delete (lsa_td_handle_obj *)p; }
 
 struct lsa_secret_record {
@@ -423,15 +447,16 @@ struct lsa_secret_record {
     int64_t cur_time = 0;
     int64_t old_time = 0;
     std::vector<BYTE> sd_blob;
+    LsaRefCount refs;
     ~lsa_secret_record() {
         if (!cur_val.empty()) explicit_bzero(cur_val.data(), cur_val.size());
         if (!old_val.empty()) explicit_bzero(old_val.data(), old_val.size());
     }
 };
 struct lsa_secret_obj {
-    std::shared_ptr<lsa_secret_record> rec;
+    LsaRefPtr<lsa_secret_record> rec;
 };
-std::vector<std::shared_ptr<lsa_secret_record>> g_lsa_secret_records;
+std::vector<LsaRefPtr<lsa_secret_record>> g_lsa_secret_records;
 static void lsa_secret_destroy(void *p) { delete (lsa_secret_obj *)p; }
 
 struct guid_ext_less {
@@ -2399,8 +2424,8 @@ static WINAPI LONG tt_LsaStorePrivateData(HANDLE pol, LSA_US_ *key, LSA_US_ *dat
 
     NTSTATUS pst = 0;
     LSA_US_ d{};
-    if (!tt_probe_read_range(data, sizeof(LSA_US_), &pst) || !tt_peek_copy(&d, data, sizeof d))
-        return (LONG)pst;
+    if (!tt_probe_read_range(data, sizeof(LSA_US_), &pst)) return (LONG)pst;
+    if (!tt_peek_copy(&d, data, sizeof d)) return (LONG)0xC0000005u;
     /* Bound so MaximumLength = Length + 2 never overflows WORD (0xFFFF). */
     if (d.Length > d.MaximumLength || d.Length > 0xFFFDu) return ST_INVALID_PARAMETER_;
     std::vector<BYTE> snap;
@@ -2484,7 +2509,8 @@ static WINAPI LONG tt_LsaSetSecret(HANDLE secret_h, LSA_US_ *cur_val, LSA_US_ *o
         if (!u) return ST_SUCCESS_;
         NTSTATUS pst = 0;
         LSA_US_ v{};
-        if (!tt_probe_read_range(u, sizeof(LSA_US_), &pst) || !tt_peek_copy(&v, u, sizeof v)) return (LONG)pst;
+        if (!tt_probe_read_range(u, sizeof(LSA_US_), &pst)) return (LONG)pst;
+        if (!tt_peek_copy(&v, u, sizeof v)) return (LONG)0xC0000005u;
         if (v.Length > v.MaximumLength || v.Length > 0xFFFDu) return ST_INVALID_PARAMETER_;
         if (v.Length > 0 && (!v.Buffer || !tt_probe_read_range(v.Buffer, v.Length, &pst)))
             return v.Buffer ? (LONG)pst : ST_INVALID_PARAMETER_;
@@ -2537,7 +2563,7 @@ LONG tt_lsa_create_secret_impl(HANDLE pol, void *secret_name, DWORD access, HAND
     if (!read_lsa_us((const LSA_US_ *)secret_name, name, false, &st)) return st;
     std::u16string nl = to_lower_u16(name);
 
-    std::shared_ptr<lsa_secret_record> rec;
+    LsaRefPtr<lsa_secret_record> rec;
     {
         tt::ScopedLock lk(lsa_ext_lock);
         for (const auto &r : g_lsa_secret_records) {
@@ -2579,7 +2605,7 @@ LONG tt_lsa_open_secret_impl(HANDLE pol, void *secret_name, DWORD access, HANDLE
     if (!read_lsa_us((const LSA_US_ *)secret_name, name, false, &st)) return st;
     std::u16string nl = to_lower_u16(name);
 
-    std::shared_ptr<lsa_secret_record> rec;
+    LsaRefPtr<lsa_secret_record> rec;
     {
         tt::ScopedLock lk(lsa_ext_lock);
         for (const auto &r : g_lsa_secret_records) {
@@ -2841,7 +2867,7 @@ static WINAPI LONG tt_LsaCreateTrustedDomainEx(HANDLE pol, TRUSTED_DOMAIN_INFO_E
         if (to_lower_u16(tdp->name) == nl || sid_eq(tdp->sid.b, sb.b))
             return ST_OBJECT_NAME_COLLISION_;
     }
-    std::shared_ptr<lsa_trusted_domain> td(new (std::nothrow) lsa_trusted_domain());
+    LsaRefPtr<lsa_trusted_domain> td(new (std::nothrow) lsa_trusted_domain());
     if (!td) return ST_NO_MEMORY_;
     td->name = std::move(name);
     td->flat_name = flat.empty() ? td->name : std::move(flat);
@@ -3970,7 +3996,7 @@ LONG lsa_td_create_basic(HANDLE pol, const std::u16string &name, const void *sid
         if (to_lower_u16(tdp->name) == nl || sid_eq(tdp->sid.b, sb.b))
             return ST_OBJECT_NAME_COLLISION_;
     }
-    std::shared_ptr<lsa_trusted_domain> td(new (std::nothrow) lsa_trusted_domain());
+    LsaRefPtr<lsa_trusted_domain> td(new (std::nothrow) lsa_trusted_domain());
     if (!td) return ST_NO_MEMORY_;
     td->name = name;
     td->flat_name = name;

@@ -1565,6 +1565,9 @@ static WINAPI cl_mem tt_clCreateSubBuffer(cl_mem buffer, cl_mem_flags flags, cl_
 
 static size_t opencl_image_elem_bytes(const cl_image_format &fmt)
 {
+    if (fmt.image_channel_order == 0x10BEu /* CL_DEPTH_STENCIL */ &&
+        fmt.image_channel_data_type == 0x10DEu /* CL_FLOAT */)
+        return 8;
     switch (fmt.image_channel_data_type) {
     case 0x10D4u /* CL_UNORM_SHORT_565 */:
     case 0x10D5u /* CL_UNORM_SHORT_555 */:

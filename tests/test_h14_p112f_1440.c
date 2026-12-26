@@ -341,6 +341,76 @@ static void test_dbghelp(void *noaccess)
     RemoveVectoredExceptionHandler(veh);
     CHECK(g_seh_hits == 3, "H14I-11 expected 3 SEH callback unwinds, got %ld", (long)g_seh_hits);
 
+    /* Review #4: NX / unmapped callback pointers rejected with FALSE + ERROR_INVALID_PARAMETER across dbghelp enum APIs */
+    BYTE *rw_nx = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(rw_nx != NULL, "VirtualAlloc(PAGE_READWRITE) failed");
+    if (rw_nx) {
+        typedef BOOL (WINAPI *pSymEnumSymbols)(HANDLE, DWORD64, const char *, void *, void *);
+        typedef BOOL (WINAPI *pSymEnumerateSymbols64)(HANDLE, DWORD64, void *, void *);
+        typedef BOOL (WINAPI *pSymEnumSourceFiles)(HANDLE, ULONG64, const char *, void *, void *);
+        typedef BOOL (WINAPI *pSymEnumTypes)(HANDLE, ULONG64, void *, void *);
+        typedef BOOL (WINAPI *pSymSearch)(HANDLE, ULONG64, DWORD, DWORD, const char *, DWORD64, void *, void *, DWORD);
+        typedef BOOL (WINAPI *pSymEnumSourceFileTokens)(HANDLE, ULONG64, void *);
+        typedef BOOL (WINAPI *pEnumDirTree)(HANDLE, const char *, const char *, char *, void *, void *);
+        pSymEnumSymbols fnEnumSyms = (pSymEnumSymbols)GetProcAddress(hDbg, "SymEnumSymbols");
+        pSymEnumerateSymbols64 fnEnumSyms64 = (pSymEnumerateSymbols64)GetProcAddress(hDbg, "SymEnumerateSymbols64");
+        pSymEnumSourceFiles fnEnumSrc = (pSymEnumSourceFiles)GetProcAddress(hDbg, "SymEnumSourceFiles");
+        pSymEnumTypes fnEnumTypes = (pSymEnumTypes)GetProcAddress(hDbg, "SymEnumTypes");
+        pSymSearch fnSearch = (pSymSearch)GetProcAddress(hDbg, "SymSearch");
+        pSymEnumSourceFileTokens fnEnumTok = (pSymEnumSourceFileTokens)GetProcAddress(hDbg, "SymEnumSourceFileTokens");
+        pEnumDirTree fnEnumDir = (pEnumDirTree)GetProcAddress(hDbg, "EnumDirTree");
+
+        void *bad_cbs[2] = { rw_nx, noaccess };
+        for (int bi = 0; bi < 2; bi++) {
+            void *bad_cb = bad_cbs[bi];
+            SetLastError(0);
+            CHECK(!fnEnumMod(hProc, (BOOL (WINAPI *)(const char *, DWORD64, void *))bad_cb, NULL) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "R1#4 SymEnumerateModules64 bad_cb[%d] err=%lu", bi, (unsigned long)GetLastError());
+            SetLastError(0);
+            CHECK(!fnEnumLoaded(hProc, (BOOL (WINAPI *)(const char *, DWORD64, ULONG, void *))bad_cb, NULL) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "R1#4 EnumerateLoadedModules64 bad_cb[%d] err=%lu", bi, (unsigned long)GetLastError());
+            SetLastError(0);
+            CHECK(!fnEnumProcs((BOOL (WINAPI *)(HANDLE, void *))bad_cb, NULL) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "R1#4 SymEnumProcesses bad_cb[%d] err=%lu", bi, (unsigned long)GetLastError());
+            if (fnEnumSyms) {
+                SetLastError(0);
+                CHECK(!fnEnumSyms(hProc, vbase, "*", bad_cb, NULL) && GetLastError() == ERROR_INVALID_PARAMETER,
+                      "R1#4 SymEnumSymbols bad_cb[%d] err=%lu", bi, (unsigned long)GetLastError());
+            }
+            if (fnEnumSyms64) {
+                SetLastError(0);
+                CHECK(!fnEnumSyms64(hProc, vbase, bad_cb, NULL) && GetLastError() == ERROR_INVALID_PARAMETER,
+                      "R1#4 SymEnumerateSymbols64 bad_cb[%d] err=%lu", bi, (unsigned long)GetLastError());
+            }
+            if (fnEnumSrc) {
+                SetLastError(0);
+                CHECK(!fnEnumSrc(hProc, vbase, "*", bad_cb, NULL) && GetLastError() == ERROR_INVALID_PARAMETER,
+                      "R1#4 SymEnumSourceFiles bad_cb[%d] err=%lu", bi, (unsigned long)GetLastError());
+            }
+            if (fnEnumTypes) {
+                SetLastError(0);
+                CHECK(!fnEnumTypes(hProc, vbase, bad_cb, NULL) && GetLastError() == ERROR_INVALID_PARAMETER,
+                      "R1#4 SymEnumTypes bad_cb[%d] err=%lu", bi, (unsigned long)GetLastError());
+            }
+            if (fnSearch) {
+                SetLastError(0);
+                CHECK(!fnSearch(hProc, vbase, 0, 0, "*", 0, bad_cb, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER,
+                      "R1#4 SymSearch bad_cb[%d] err=%lu", bi, (unsigned long)GetLastError());
+            }
+            if (fnEnumTok) {
+                SetLastError(0);
+                CHECK(!fnEnumTok(hProc, vbase, bad_cb) && GetLastError() == ERROR_INVALID_PARAMETER,
+                      "R1#4 SymEnumSourceFileTokens bad_cb[%d] err=%lu", bi, (unsigned long)GetLastError());
+            }
+            if (fnEnumDir) {
+                SetLastError(0);
+                CHECK(!fnEnumDir(hProc, "C:\\", "nonexistent", NULL, bad_cb, NULL) && GetLastError() == ERROR_INVALID_PARAMETER,
+                      "R1#4 EnumDirTree bad_cb[%d] err=%lu", bi, (unsigned long)GetLastError());
+            }
+        }
+        VirtualFree(rw_nx, 0, MEM_RELEASE);
+    }
+
     CHECK(fnClean(hProc), "SymCleanup failed");
     FreeLibrary(hDbg);
 }
@@ -706,6 +776,20 @@ static void test_opencl(void *noaccess)
         err = 0;
         void *m = fnImg3D((void *)(uintptr_t)0x1234, CL_MEM_COPY_HOST_PTR_, &fmt, 8, 8, 4, 0, 0, noaccess, &err);
         CHECK(m == NULL && err == CL_INVALID_HOST_PTR_, "H14G-8 clCreateImage3D bad host_ptr err=%d", (int)err);
+    }
+    /* Review #5: CL_DEPTH_STENCIL (0x10BE) + CL_FLOAT (0x10DE) is 8 bytes/pixel, so 4B before PAGE_NOACCESS must fail */
+    if (fnImg2D) {
+        BYTE *two_pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(two_pages != NULL, "VirtualAlloc(8K) failed");
+        if (two_pages) {
+            DWORD oldp = 0;
+            VirtualProtect(two_pages + 4096, 4096, PAGE_NOACCESS, &oldp);
+            CL_IMAGE_FMT_T ds_fmt = { 0x10BEu /* CL_DEPTH_STENCIL */, 0x10DEu /* CL_FLOAT */ };
+            err = 0;
+            void *m = fnImg2D((void *)(uintptr_t)0x1234, CL_MEM_COPY_HOST_PTR_, &ds_fmt, 1, 1, 0, two_pages + 4092, &err);
+            CHECK(m == NULL && err == CL_INVALID_HOST_PTR_, "R1#5 D32F_S8 4B-short host_ptr err=%d", (int)err);
+            VirtualFree(two_pages, 0, MEM_RELEASE);
+        }
     }
 
     FreeLibrary(hCl);

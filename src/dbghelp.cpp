@@ -229,6 +229,11 @@ template <class T> struct UnwindBox {
 };
 bool read_guest_cstr(const char *p, size_t max_len, std::string &out);
 bool read_guest_wstr(const WCHAR *p, size_t max_len, std::string &out);
+template <class C> bool read_guest_str_t(const C *p, size_t max_len, std::string &out)
+{
+    if constexpr (sizeof(C) == 1) return read_guest_cstr((const char *)p, max_len, out);
+    else return read_guest_wstr((const WCHAR *)p, max_len, out);
+}
 pthread_mutex_t sym_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 __attribute__((constructor)) static void sym_lock_region(void) { tt_mutex_region(&sym_lock); }
 std::vector<sym_process *> procs;
@@ -600,39 +605,50 @@ void load_symbols(sym_process *p, module_info &mi)
             tt::checked_add<uintptr_t>(b, dir_rva, &ed_addr) &&
             tt_peek_copy(&ed, (const void *)ed_addr, sizeof ed) &&
             ed.NumberOfFunctions <= 1048576u && ed.NumberOfNames <= 1048576u) {
-            auto peek_arr = [&](DWORD rva, void *dst, uint64_t bytes) -> bool {
-                if (!bytes) return true;
+            auto check_arr = [&](DWORD rva, uint64_t bytes, uintptr_t *addr_out) -> bool {
+                if (!bytes) { *addr_out = 0; return true; }
                 uintptr_t a = 0, e = 0;
-                return (uint64_t)rva + bytes <= mi.size &&
-                       tt::checked_add<uintptr_t>(b, rva, &a) &&
-                       tt::checked_add<uintptr_t>(a, (size_t)bytes, &e) &&
-                       tt_peek_copy(dst, (const void *)a, (size_t)bytes);
+                if ((uint64_t)rva + bytes > mi.size ||
+                    !tt::checked_add<uintptr_t>(b, rva, &a) ||
+                    !tt::checked_add<uintptr_t>(a, (size_t)bytes, &e)) return false;
+                *addr_out = a;
+                return true;
             };
-            std::vector<DWORD> funcs(ed.NumberOfFunctions), names(ed.NumberOfNames);
-            std::vector<WORD> ords(ed.NumberOfNames);
-            if (peek_arr(ed.AddressOfFunctions, funcs.data(), 4ull * ed.NumberOfFunctions) &&
-                peek_arr(ed.AddressOfNames, names.data(), 4ull * ed.NumberOfNames) &&
-                peek_arr(ed.AddressOfNameOrdinals, ords.data(), 2ull * ed.NumberOfNames)) {
-                DWORD lo = dir_rva, hi = dir_rva + dir_sz;
-                char nbuf[4096];
-                for (DWORD i = 0; i < ed.NumberOfNames; i++) {
-                    if (ords[i] >= ed.NumberOfFunctions) continue;
-                    DWORD rva = funcs[ords[i]];
-                    if (!rva || rva >= mi.size || (rva >= lo && rva < hi)) continue;   /* forwarders or out-of-image */
-                    if (names[i] >= mi.size) continue;
-                    uintptr_t na = 0;
-                    size_t max_n = std::min<size_t>(mi.size - names[i], sizeof(nbuf) - 1);
-                    if (!tt::checked_add<uintptr_t>(b, names[i], &na)) continue;
-                    size_t len = 0;
-                    bool ok_name = false;
-                    while (len < max_n) {
-                        uint8_t ch = 0;
-                        if (!tt_peek_u8((const void *)(na + len), &ch)) break;
-                        if (!ch) { ok_name = true; break; }
-                        nbuf[len++] = (char)ch;
+            uintptr_t fa = 0, na = 0, oa = 0;
+            uint64_t fbytes = 4ull * ed.NumberOfFunctions, nbytes = 4ull * ed.NumberOfNames, obytes = 2ull * ed.NumberOfNames;
+            if (check_arr(ed.AddressOfFunctions, fbytes, &fa) &&
+                check_arr(ed.AddressOfNames, nbytes, &na) &&
+                check_arr(ed.AddressOfNameOrdinals, obytes, &oa)) {
+                std::unique_ptr<DWORD, decltype(&free)> funcs(fbytes ? (DWORD *)malloc((size_t)fbytes) : nullptr, free);
+                std::unique_ptr<DWORD, decltype(&free)> names(nbytes ? (DWORD *)malloc((size_t)nbytes) : nullptr, free);
+                std::unique_ptr<WORD, decltype(&free)> ords(obytes ? (WORD *)malloc((size_t)obytes) : nullptr, free);
+                if ((!fbytes || (funcs && tt_peek_copy(funcs.get(), (const void *)fa, (size_t)fbytes))) &&
+                    (!nbytes || (names && tt_peek_copy(names.get(), (const void *)na, (size_t)nbytes))) &&
+                    (!obytes || (ords && tt_peek_copy(ords.get(), (const void *)oa, (size_t)obytes)))) {
+                    uint64_t lo = dir_rva, hi = (uint64_t)dir_rva + dir_sz;
+                    char nbuf[4096];
+                    for (DWORD i = 0; i < ed.NumberOfNames; i++) {
+                        WORD ord = ords.get()[i];
+                        if (ord >= ed.NumberOfFunctions) continue;
+                        DWORD rva = funcs.get()[ord];
+                        if (!rva || rva >= mi.size || ((uint64_t)rva >= lo && (uint64_t)rva < hi)) continue;   /* forwarders or out-of-image */
+                        DWORD nrva = names.get()[i];
+                        if (nrva >= mi.size) continue;
+                        uintptr_t naddr = 0;
+                        if (!tt::checked_add<uintptr_t>(b, nrva, &naddr)) continue;
+                        size_t max_n = std::min<size_t>(mi.size - nrva, sizeof(nbuf) - 1);
+                        max_n = std::min<size_t>(max_n, (size_t)(UINTPTR_MAX - naddr));
+                        size_t len = 0;
+                        bool ok_name = false;
+                        while (len < max_n) {
+                            uint8_t ch = 0;
+                            if (!tt_peek_u8((const void *)(naddr + len), &ch)) break;
+                            if (!ch) { ok_name = true; break; }
+                            nbuf[len++] = (char)ch;
+                        }
+                        if (!ok_name) continue;
+                        mi.syms.push_back({ mi.base + rva, std::string(nbuf, len) });
                     }
-                    if (!ok_name) continue;
-                    mi.syms.push_back({ mi.base + rva, std::string(nbuf, len) });
                 }
             }
         }
@@ -1572,18 +1588,26 @@ static WINAPI BOOL tt_SymGetSymPrev(HANDLE process, IMAGEHLP_SYMBOL_ *s)
     return sym_step(process, (DWORD64)s->Address, false, &n, &a) && fill_sym32(s, n, a);
 }
 template <class C> using enum_sym_cb = BOOL (WINAPI *)(SYMBOL_INFO_T<C> *, ULONG, void *);
-template <class C> static BOOL enum_symbols(HANDLE process, DWORD64 base, const char *mask, enum_sym_cb<C> cb, void *ctx)
+template <class C> static BOOL enum_symbols(HANDLE process, DWORD64 base, const C *raw_mask, enum_sym_cb<C> cb, void *ctx)
 {
     if (!process && !cb) return TRUE;
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    std::string m(mask ? mask : "*"), modpat = "*", fnpat = m;
-    size_t bang = m.find('!');
-    if (bang != std::string::npos) { modpat = m.substr(0, bang); fnpat = m.substr(bang + 1); }
+    if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     struct hit_sym { sym s; uint64_t modbase; ULONG idx; };
     UnwindBox<std::vector<hit_sym>> hits_box;   /* uint64_t: the i386 DWORD64 has an alignment attribute */
     if (!hits_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto &hits = *hits_box;
     {
+        std::string m("*");
+        if (raw_mask) {
+            if (!read_guest_str_t(raw_mask, 4096, m)) {
+                tt::ScopedLock l(sym_lock);
+                if (find_proc(process)) tt_set_last_error(ERROR_INVALID_PARAMETER_);
+                return FALSE;
+            }
+        }
+        std::string modpat = "*", fnpat = m;
+        size_t bang = m.find('!');
+        if (bang != std::string::npos) { modpat = m.substr(0, bang); fnpat = m.substr(bang + 1); }
         tt::ScopedLock l(sym_lock);
         sym_process *p = find_proc(process);
         if (!p) return FALSE;
@@ -1610,43 +1634,15 @@ template <class C> static BOOL enum_symbols(HANDLE process, DWORD64 base, const 
     return TRUE;
 }
 static WINAPI BOOL tt_SymEnumSymbols(HANDLE process, DWORD64 base, const char *mask, enum_sym_cb<char> cb, void *ctx)
-{
-    if (!process && !cb) return TRUE;
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    {
-        tt::ScopedLock l(sym_lock);
-        if (!find_proc(process)) return FALSE;
-    }
-    if (!mask) return enum_symbols(process, base, nullptr, cb, ctx);
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(mask, 4096, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    std::string raw(mask, len);
-    tt::AU u(raw.c_str(), tt_file_cp());
-    return enum_symbols(process, base, u.c_str() ? u.c_str() : raw.c_str(), cb, ctx);
-}
+{ return enum_symbols<char>(process, base, mask, cb, ctx); }
 static WINAPI BOOL tt_SymEnumSymbolsW(HANDLE process, DWORD64 base, const WCHAR *mask, enum_sym_cb<WCHAR> cb, void *ctx)
-{
-    if (!process && !cb) return TRUE;
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    {
-        tt::ScopedLock l(sym_lock);
-        if (!find_proc(process)) return FALSE;
-    }
-    if (!mask) return enum_symbols(process, base, nullptr, cb, ctx);
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(mask, 4096, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    std::basic_string<WCHAR> wcopy(mask, len);
-    tt::U8 u(wcopy.c_str());
-    return enum_symbols(process, base, u.c_str(), cb, ctx);
-}
+{ return enum_symbols<WCHAR>(process, base, mask, cb, ctx); }
 namespace {
 void load_pdb(sym_process *p, module_info &mi);
 bool read_pdb_sig_info(const char *unix_path, DWORD *out_sig, DWORD *out_age, uint8_t out_guid[16]);
 bool read_pe_sig_info(const char *unix_path, DWORD *out_ts, DWORD *out_imgsz,
                       std::string *out_pdb_name, uint8_t out_pdb_guid[16], DWORD *out_pdb_age, bool *out_has_rsds);
 bool paths_match_srcsrv(const std::string &entry, const std::string &query);
-bool read_guest_cstr(const char *p, size_t max_len, std::string &out);
-bool read_guest_wstr(const WCHAR *p, size_t max_len, std::string &out);
 
 struct IMAGEHLP_LINE64_ { DWORD SizeOfStruct; void *Key; DWORD LineNumber; char *FileName; DWORD64 Address; };
 struct IMAGEHLP_LINEW64_ { DWORD SizeOfStruct; void *Key; DWORD LineNumber; WCHAR *FileName; DWORD64 Address; };
@@ -1844,15 +1840,23 @@ done:
 template <class C> using enum_lines_cb_t = BOOL (WINAPI *)(SRCCODEINFO_T<C> *, void *);
 
 template <class C>
-BOOL enum_lines_t(HANDLE process, ULONG64 base, const char *obj_pat, const char *file_pat, enum_lines_cb_t<C> cb, void *ctx)
+BOOL enum_lines_t(HANDLE process, ULONG64 base, const C *raw_obj, const C *raw_file, enum_lines_cb_t<C> cb, void *ctx)
 {
     if (!process && !cb) return TRUE;
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     struct line_hit { DWORD64 modbase; size_t idx; line_entry e; };
     UnwindBox<std::vector<line_hit>> hits_box;
     if (!hits_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto &hits = *hits_box;
     {
+        std::string so, sf;
+        if ((raw_obj && !read_guest_str_t(raw_obj, 1024, so)) ||
+            (raw_file && !read_guest_str_t(raw_file, 1024, sf))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER_);
+            return FALSE;
+        }
+        const char *obj_pat = raw_obj ? so.c_str() : nullptr;
+        const char *file_pat = raw_file ? sf.c_str() : nullptr;
         tt::ScopedLock l(sym_lock);
         sym_process *p = find_proc(process);
         if (!p) return FALSE;
@@ -1966,19 +1970,9 @@ static WINAPI BOOL tt_SymGetLineNext(HANDLE process, IMAGEHLP_LINE_ *line) { ret
 static WINAPI BOOL tt_SymGetLinePrev(HANDLE process, IMAGEHLP_LINE_ *line) { return line_step_t(process, line, false); }
 #endif
 static WINAPI BOOL tt_SymEnumLines(HANDLE process, ULONG64 base, const char *obj, const char *file, enum_lines_cb_t<char> cb, void *ctx)
-{
-    std::string so, sf;
-    if (obj && !read_guest_cstr(obj, 1024, so)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    if (file && !read_guest_cstr(file, 1024, sf)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    return enum_lines_t<char>(process, base, obj ? so.c_str() : nullptr, file ? sf.c_str() : nullptr, cb, ctx);
-}
+{ return enum_lines_t<char>(process, base, obj, file, cb, ctx); }
 static WINAPI BOOL tt_SymEnumLinesW(HANDLE process, ULONG64 base, const WCHAR *obj, const WCHAR *file, enum_lines_cb_t<WCHAR> cb, void *ctx)
-{
-    std::string so, sf;
-    if (obj && !read_guest_wstr(obj, 1024, so)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    if (file && !read_guest_wstr(file, 1024, sf)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    return enum_lines_t<WCHAR>(process, base, obj ? so.c_str() : nullptr, file ? sf.c_str() : nullptr, cb, ctx);
-}
+{ return enum_lines_t<WCHAR>(process, base, obj, file, cb, ctx); }
 
 /* ------------------------------------------------------------------ PDB (MSF 7.00) TPI & srcsrv reader */
 namespace {
@@ -3721,32 +3715,33 @@ struct dev_ino_hash {
 
 struct tree_search_state {
     struct Frame { std::string unix_dir, win_dir; int depth; };
-    std::string pattern;
-    std::string found_win_path;
+    std::string root, inp, unix_root, pattern, found_win_path;
     std::unordered_set<std::pair<uint64_t, uint64_t>, dev_ino_hash> visited;
     std::vector<Frame> stack;
+    Frame cur{};
     std::vector<std::string> names;
+    std::string win_prefix, unix_prefix, uchild, wchild;
     std::string tmp_a;
     std::basic_string<WCHAR> tmp_w;
     bool (*cb)(const std::string &win_path, tree_search_state &st, void *ctx) = nullptr;
     void *cb_ctx = nullptr;
 };
 
-bool walk_dir_tree(const std::string &unix_root, const std::string &win_root, tree_search_state &st)
+bool walk_dir_tree(tree_search_state &st)
 {
     st.stack.clear();
-    st.stack.push_back({ unix_root, win_root, 0 });
+    st.stack.push_back({ st.unix_root, st.root, 0 });
     while (!st.stack.empty()) {
-        tree_search_state::Frame cur = std::move(st.stack.back());
+        st.cur = std::move(st.stack.back());
         st.stack.pop_back();
-        if (cur.depth > 64) continue;
+        if (st.cur.depth > 64) continue;
         struct stat dst;
-        if ((cur.depth == 0 ? stat(cur.unix_dir.c_str(), &dst) : lstat(cur.unix_dir.c_str(), &dst)) != 0 || !S_ISDIR(dst.st_mode))
+        if ((st.cur.depth == 0 ? stat(st.cur.unix_dir.c_str(), &dst) : lstat(st.cur.unix_dir.c_str(), &dst)) != 0 || !S_ISDIR(dst.st_mode))
             continue;
         std::pair<uint64_t, uint64_t> key = { (uint64_t)dst.st_dev, (uint64_t)dst.st_ino };
         if (!st.visited.insert(key).second) continue;
 
-        DIR *d = opendir(cur.unix_dir.c_str());
+        DIR *d = opendir(st.cur.unix_dir.c_str());
         if (!d) continue;
         st.names.clear();
         struct dirent *de;
@@ -3757,26 +3752,26 @@ bool walk_dir_tree(const std::string &unix_root, const std::string &win_root, tr
         closedir(d);
         std::sort(st.names.begin(), st.names.end());
 
-        std::string win_prefix = cur.win_dir;
-        if (!win_prefix.empty() && win_prefix.back() != '\\' && win_prefix.back() != '/')
-            win_prefix.push_back('\\');
-        std::string unix_prefix = cur.unix_dir;
-        if (!unix_prefix.empty() && unix_prefix.back() != '/')
-            unix_prefix.push_back('/');
+        st.win_prefix = st.cur.win_dir;
+        if (!st.win_prefix.empty() && st.win_prefix.back() != '\\' && st.win_prefix.back() != '/')
+            st.win_prefix.push_back('\\');
+        st.unix_prefix = st.cur.unix_dir;
+        if (!st.unix_prefix.empty() && st.unix_prefix.back() != '/')
+            st.unix_prefix.push_back('/');
 
         size_t sub_start = st.stack.size();
-        for (const std::string &nm : st.names) {
-            std::string uchild = unix_prefix + nm;
+        for (size_t ni = 0; ni < st.names.size(); ni++) {
+            st.uchild = st.unix_prefix + st.names[ni];
             struct stat cst;
-            if (lstat(uchild.c_str(), &cst) != 0) continue;
+            if (lstat(st.uchild.c_str(), &cst) != 0) continue;
             if (S_ISLNK(cst.st_mode)) continue; /* symlink safety */
-            std::string wchild = win_prefix + nm;
+            st.wchild = st.win_prefix + st.names[ni];
             if (S_ISDIR(cst.st_mode)) {
-                st.stack.push_back({ std::move(uchild), std::move(wchild), cur.depth + 1 });
+                st.stack.push_back({ std::move(st.uchild), std::move(st.wchild), st.cur.depth + 1 });
             } else if (S_ISREG(cst.st_mode)) {
-                if (wild_match(st.pattern.c_str(), nm.c_str())) {
-                    if (!st.cb || st.cb(wchild, st, st.cb_ctx)) {
-                        st.found_win_path = wchild;
+                if (wild_match(st.pattern.c_str(), st.names[ni].c_str())) {
+                    if (!st.cb || st.cb(st.wchild, st, st.cb_ctx)) {
+                        st.found_win_path = st.wchild;
                         return true;
                     }
                 }
@@ -3898,29 +3893,29 @@ static WINAPI BOOL tt_EnumDirTree(HANDLE process, const char *root_path, const c
                                   BOOL (WINAPI *cb)(const char *, void *), void *cb_data)
 {
     (void)process;
-    std::string root, inp;
-    if (!root_path || !input_path || !read_guest_cstr(root_path, 1024, root) ||
-        !read_guest_cstr(input_path, 1024, inp) ||
+    if (cb && !tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    UnwindBox<tree_search_state> st_box;
+    if (!st_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tree_search_state &st = *st_box;
+    if (!root_path || !input_path || !read_guest_cstr(root_path, 1024, st.root) ||
+        !read_guest_cstr(input_path, 1024, st.inp) ||
         (output_buf && !tt_mem_writable(output_buf, sizeof(char)))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
-    if (root.empty() || inp.empty()) { tt_set_last_error(18 /* ERROR_NO_MORE_FILES */); return FALSE; }
-    char *uroot = tt_win_to_unix(root.c_str());
+    if (st.root.empty() || st.inp.empty()) { tt_set_last_error(18 /* ERROR_NO_MORE_FILES */); return FALSE; }
+    char *uroot = tt_win_to_unix(st.root.c_str());
     if (!uroot) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
-    std::string unix_root(uroot);
+    st.unix_root.assign(uroot);
     free(uroot);
     struct stat rst;
-    if (stat(unix_root.c_str(), &rst) != 0 || !S_ISDIR(rst.st_mode)) {
+    if (stat(st.unix_root.c_str(), &rst) != 0 || !S_ISDIR(rst.st_mode)) {
         tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
         return FALSE;
     }
 
     struct cb_wrap_a { BOOL (WINAPI *cb)(const char *, void *); void *ctx; } wrap = { cb, cb_data };
-    UnwindBox<tree_search_state> st_box;
-    if (!st_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    tree_search_state &st = *st_box;
-    st.pattern = file_of_path(inp);
+    st.pattern = file_of_path(st.inp);
     if (cb) {
         st.cb = [](const std::string &wpath, tree_search_state &s, void *ctx) -> bool {
             cb_wrap_a *w = (cb_wrap_a *)ctx;
@@ -3930,7 +3925,7 @@ static WINAPI BOOL tt_EnumDirTree(HANDLE process, const char *root_path, const c
         };
         st.cb_ctx = &wrap;
     }
-    if (!walk_dir_tree(unix_root, root, st)) {
+    if (!walk_dir_tree(st)) {
         tt_set_last_error(ERROR_FILE_NOT_FOUND_);
         return FALSE;
     }
@@ -3945,29 +3940,29 @@ static WINAPI BOOL tt_EnumDirTreeW(HANDLE process, const WCHAR *root_path, const
                                    BOOL (WINAPI *cb)(const WCHAR *, void *), void *cb_data)
 {
     (void)process;
-    std::string root, inp;
-    if (!root_path || !input_path || !read_guest_wstr(root_path, 1024, root) ||
-        !read_guest_wstr(input_path, 1024, inp) ||
+    if (cb && !tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    UnwindBox<tree_search_state> st_box;
+    if (!st_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tree_search_state &st = *st_box;
+    if (!root_path || !input_path || !read_guest_wstr(root_path, 1024, st.root) ||
+        !read_guest_wstr(input_path, 1024, st.inp) ||
         (output_buf && !tt_mem_writable(output_buf, sizeof(WCHAR)))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
-    if (root.empty() || inp.empty()) { tt_set_last_error(18 /* ERROR_NO_MORE_FILES */); return FALSE; }
-    char *uroot = tt_win_to_unix(root.c_str());
+    if (st.root.empty() || st.inp.empty()) { tt_set_last_error(18 /* ERROR_NO_MORE_FILES */); return FALSE; }
+    char *uroot = tt_win_to_unix(st.root.c_str());
     if (!uroot) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
-    std::string unix_root(uroot);
+    st.unix_root.assign(uroot);
     free(uroot);
     struct stat rst;
-    if (stat(unix_root.c_str(), &rst) != 0 || !S_ISDIR(rst.st_mode)) {
+    if (stat(st.unix_root.c_str(), &rst) != 0 || !S_ISDIR(rst.st_mode)) {
         tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
         return FALSE;
     }
 
     struct cb_wrap_w { BOOL (WINAPI *cb)(const WCHAR *, void *); void *ctx; } wrap = { cb, cb_data };
-    UnwindBox<tree_search_state> st_box;
-    if (!st_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    tree_search_state &st = *st_box;
-    st.pattern = file_of_path(inp);
+    st.pattern = file_of_path(st.inp);
     if (cb) {
         st.cb = [](const std::string &wpath, tree_search_state &s, void *ctx) -> bool {
             cb_wrap_w *w = (cb_wrap_w *)ctx;
@@ -3977,7 +3972,7 @@ static WINAPI BOOL tt_EnumDirTreeW(HANDLE process, const WCHAR *root_path, const
         };
         st.cb_ctx = &wrap;
     }
-    if (!walk_dir_tree(unix_root, root, st)) {
+    if (!walk_dir_tree(st)) {
         tt_set_last_error(ERROR_FILE_NOT_FOUND_);
         return FALSE;
     }
@@ -4002,35 +3997,39 @@ static WINAPI BOOL tt_SearchTreeForFileW(const WCHAR *root_path, const WCHAR *in
 
 namespace {
 template <class C>
-BOOL sym_find_file_in_path_t(HANDLE process, const std::string *opt_search, const std::string &file_name,
+BOOL sym_find_file_in_path_t(HANDLE process, const C *raw_search, const C *raw_file,
                              void *id, DWORD two, DWORD three, DWORD flags,
                              C *found_file, BOOL (WINAPI *cb)(const C *, void *), void *ctx)
 {
     (void)three;
-    if (file_name.empty() || !found_file || !tt_mem_writable(found_file, sizeof(C))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER_);
-        return FALSE;
-    }
+    if (cb && !tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     struct find_path_state {
-        std::string sp, base, symstore_sub, dir, cand, tmp_a;
+        std::string sp, fn, base, symstore_sub, dir, cand, tmp_a;
         std::basic_string<WCHAR> tmp_w;
     };
     UnwindBox<find_path_state> st_box;
     if (!st_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto &st = *st_box;
+    bool has_sp = false;
+    if (raw_search) {
+        if (!read_guest_str_t(raw_search, 4096, st.sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        has_sp = !st.sp.empty();
+    }
+    if (!read_guest_str_t(raw_file, 1024, st.fn) || st.fn.empty() || !found_file || !tt_mem_writable(found_file, sizeof(C))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     {
         tt::ScopedLock l(sym_lock);
         sym_process *p = find_proc(process);
         if (!p) return FALSE;
-        if (opt_search && !opt_search->empty()) {
-            st.sp = *opt_search;
-        } else {
+        if (!has_sp) {
             char *u = tt_w2u(p->search.c_str(), -1);
             if (u) { st.sp.assign(u); free(u); }
         }
     }
 
-    st.base = file_of_path(file_name);
+    st.base = file_of_path(st.fn);
     if (st.base.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
 
     if (id && (flags & SSRVOPT_GUIDPTR_) && tt_mem_readable(id, 16)) {
@@ -4207,30 +4206,12 @@ BOOL sym_get_symbol_file_t(HANDLE process, const std::string *opt_sym_path, cons
 static WINAPI BOOL tt_SymFindFileInPath(HANDLE process, const char *search_path, const char *file_name,
                                         void *id, DWORD two, DWORD three, DWORD flags,
                                         char *found_file, BOOL (WINAPI *cb)(const char *, void *), void *ctx)
-{
-    std::string sp, fn;
-    bool has_sp = false;
-    if (search_path) {
-        if (!read_guest_cstr(search_path, 4096, sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-        has_sp = true;
-    }
-    if (!read_guest_cstr(file_name, 1024, fn) || fn.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    return sym_find_file_in_path_t<char>(process, has_sp ? &sp : nullptr, fn, id, two, three, flags, found_file, cb, ctx);
-}
+{ return sym_find_file_in_path_t<char>(process, search_path, file_name, id, two, three, flags, found_file, cb, ctx); }
 
 static WINAPI BOOL tt_SymFindFileInPathW(HANDLE process, const WCHAR *search_path, const WCHAR *file_name,
                                          void *id, DWORD two, DWORD three, DWORD flags,
                                          WCHAR *found_file, BOOL (WINAPI *cb)(const WCHAR *, void *), void *ctx)
-{
-    std::string sp, fn;
-    bool has_sp = false;
-    if (search_path) {
-        if (!read_guest_wstr(search_path, 4096, sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-        has_sp = true;
-    }
-    if (!read_guest_wstr(file_name, 1024, fn) || fn.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    return sym_find_file_in_path_t<WCHAR>(process, has_sp ? &sp : nullptr, fn, id, two, three, flags, found_file, cb, ctx);
-}
+{ return sym_find_file_in_path_t<WCHAR>(process, search_path, file_name, id, two, three, flags, found_file, cb, ctx); }
 
 static WINAPI BOOL tt_SymGetSymbolFile(HANDLE process, const char *sym_path, const char *image_file, DWORD type,
                                        char *sym_file, size_t c_sym_file, char *dbg_file, size_t c_dbg_file)
@@ -4532,19 +4513,25 @@ static_assert(sizeof(SOURCEFILE_T<WCHAR>) == 16, "SOURCEFILEW");
 template <class C> using enum_srcfiles_cb_t = BOOL (WINAPI *)(SOURCEFILE_T<C> *, void *);
 
 template <class C>
-static BOOL enum_source_files_t(HANDLE process, ULONG64 base, const char *mask, enum_srcfiles_cb_t<C> cb, void *ctx)
+static BOOL enum_source_files_t(HANDLE process, ULONG64 base, const C *raw_mask, enum_srcfiles_cb_t<C> cb, void *ctx)
 {
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     struct src_hit { uint64_t modbase; std::string file; };
     struct src_state { std::vector<src_hit> hits; std::string tmp_a; std::basic_string<WCHAR> tmp_w; };
     UnwindBox<src_state> st_box;
     if (!st_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto &hits = st_box->hits;
     {
+        if constexpr (sizeof(C) == 2) {
+            tt::ScopedLock l(sym_lock);
+            if (!find_proc(process)) return FALSE;
+        }
+        std::string ma;
+        if (raw_mask && !read_guest_str_t(raw_mask, 2048, ma)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
         tt::ScopedLock l(sym_lock);
         sym_process *p = find_proc(process);
         if (!p) return FALSE;
-        std::string m(mask && *mask ? mask : "*");
+        std::string m(!ma.empty() ? ma : "*");
         std::string modpat = "*", filepat = m;
         size_t bang = m.find('!');
         if (bang != std::string::npos) {
@@ -4590,31 +4577,34 @@ static BOOL enum_source_files_t(HANDLE process, ULONG64 base, const char *mask, 
 }
 
 static WINAPI BOOL tt_SymEnumSourceFiles(HANDLE process, ULONG64 base, const char *mask, enum_srcfiles_cb_t<char> cb, void *ctx)
-{
-    std::string ma;
-    if (mask && !read_guest_cstr(mask, 2048, ma)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    return enum_source_files_t<char>(process, base, mask ? ma.c_str() : nullptr, cb, ctx);
-}
+{ return enum_source_files_t<char>(process, base, mask, cb, ctx); }
 
 static WINAPI BOOL tt_SymEnumSourceFilesW(HANDLE process, ULONG64 base, const WCHAR *mask, enum_srcfiles_cb_t<WCHAR> cb, void *ctx)
-{
-    { tt::ScopedLock l(sym_lock); if (!find_proc(process)) return FALSE; }
-    std::string ma;
-    if (mask && !read_guest_wstr(mask, 2048, ma)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    return enum_source_files_t<WCHAR>(process, base, mask ? ma.c_str() : nullptr, cb, ctx);
-}
+{ return enum_source_files_t<WCHAR>(process, base, mask, cb, ctx); }
 
 template <class C>
-static BOOL enum_source_lines_t(HANDLE process, ULONG64 base, const char *obj, const char *file,
+static BOOL enum_source_lines_t(HANDLE process, ULONG64 base, const C *raw_obj, const C *raw_file,
                                 DWORD line_num, DWORD flags, enum_lines_cb_t<C> cb, void *ctx)
 {
     if (!process && !cb) return TRUE;
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     struct line_hit { uint64_t modbase; line_entry le; size_t idx; };
     UnwindBox<std::vector<line_hit>> hits_box;
     if (!hits_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto &hits = *hits_box;
     {
+        if constexpr (sizeof(C) == 2) {
+            tt::ScopedLock l(sym_lock);
+            if (!find_proc(process)) return FALSE;
+        }
+        std::string so, sf;
+        if ((raw_obj && !read_guest_str_t(raw_obj, 1024, so)) ||
+            (raw_file && !read_guest_str_t(raw_file, 1024, sf))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER_);
+            return FALSE;
+        }
+        const char *obj = raw_obj ? so.c_str() : nullptr;
+        const char *file = raw_file ? sf.c_str() : nullptr;
         tt::ScopedLock l(sym_lock);
         sym_process *p = find_proc(process);
         if (!p) return FALSE;
@@ -4674,34 +4664,31 @@ static BOOL enum_source_lines_t(HANDLE process, ULONG64 base, const char *obj, c
 
 static WINAPI BOOL tt_SymEnumSourceLines(HANDLE process, ULONG64 base, const char *obj, const char *file,
                                          DWORD line, DWORD flags, enum_lines_cb_t<char> cb, void *ctx)
-{
-    std::string so, sf;
-    if (obj && !read_guest_cstr(obj, 1024, so)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    if (file && !read_guest_cstr(file, 1024, sf)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    return enum_source_lines_t<char>(process, base, obj ? so.c_str() : nullptr, file ? sf.c_str() : nullptr, line, flags, cb, ctx);
-}
+{ return enum_source_lines_t<char>(process, base, obj, file, line, flags, cb, ctx); }
 
 static WINAPI BOOL tt_SymEnumSourceLinesW(HANDLE process, ULONG64 base, const WCHAR *obj, const WCHAR *file,
                                           DWORD line, DWORD flags, enum_lines_cb_t<WCHAR> cb, void *ctx)
-{
-    if (!process && !cb) return TRUE;
-    { tt::ScopedLock l(sym_lock); if (!find_proc(process)) return FALSE; }
-    std::string so, sf;
-    if (obj && !read_guest_wstr(obj, 1024, so)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    if (file && !read_guest_wstr(file, 1024, sf)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    return enum_source_lines_t<WCHAR>(process, base, obj ? so.c_str() : nullptr, file ? sf.c_str() : nullptr, line, flags, cb, ctx);
-}
+{ return enum_source_lines_t<WCHAR>(process, base, obj, file, line, flags, cb, ctx); }
 
 template <class C>
-static BOOL enum_types_t(HANDLE process, ULONG64 base, const char *mask, enum_sym_cb<C> cb, void *ctx)
+static BOOL enum_types_t(HANDLE process, ULONG64 base, const C *raw_mask, enum_sym_cb<C> cb, void *ctx)
 {
     if (!process && !cb) return TRUE;
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     struct type_hit { uint64_t modbase; ULONG id; DWORD tag; ULONG size; std::string name; };
     UnwindBox<std::vector<type_hit>> hits_box;
     if (!hits_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto &hits = *hits_box;
     {
+        if constexpr (sizeof(C) == 2) {
+            if (raw_mask) {
+                tt::ScopedLock l(sym_lock);
+                if (!find_proc(process)) return FALSE;
+            }
+        }
+        std::string ma;
+        if (raw_mask && !read_guest_str_t(raw_mask, 2048, ma)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        const char *mask = raw_mask ? ma.c_str() : nullptr;
         tt::ScopedLock l(sym_lock);
         sym_process *p = find_proc(process);
         if (!p) return FALSE;
@@ -4740,19 +4727,9 @@ static WINAPI BOOL tt_SymEnumTypes(HANDLE process, ULONG64 base, enum_sym_cb<cha
 static WINAPI BOOL tt_SymEnumTypesW(HANDLE process, ULONG64 base, enum_sym_cb<WCHAR> cb, void *ctx)
 { return enum_types_t<WCHAR>(process, base, nullptr, cb, ctx); }
 static WINAPI BOOL tt_SymEnumTypesByName(HANDLE process, ULONG64 base, const char *mask, enum_sym_cb<char> cb, void *ctx)
-{
-    std::string ma;
-    if (mask && !read_guest_cstr(mask, 2048, ma)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    return enum_types_t<char>(process, base, mask ? ma.c_str() : nullptr, cb, ctx);
-}
+{ return enum_types_t<char>(process, base, mask, cb, ctx); }
 static WINAPI BOOL tt_SymEnumTypesByNameW(HANDLE process, ULONG64 base, const WCHAR *mask, enum_sym_cb<WCHAR> cb, void *ctx)
-{
-    if (!process && !cb) return TRUE;
-    { tt::ScopedLock l(sym_lock); if (!find_proc(process)) return FALSE; }
-    std::string ma;
-    if (mask && !read_guest_wstr(mask, 2048, ma)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    return enum_types_t<WCHAR>(process, base, mask ? ma.c_str() : nullptr, cb, ctx);
-}
+{ return enum_types_t<WCHAR>(process, base, mask, cb, ctx); }
 
 static WINAPI BOOL tt_SymEnumerateModules64(HANDLE process, BOOL (WINAPI *cb)(const char *, DWORD64, void *), void *ctx)
 {
@@ -4764,7 +4741,7 @@ static WINAPI BOOL tt_SymEnumerateModules64(HANDLE process, BOOL (WINAPI *cb)(co
         tt::ScopedLock l(sym_lock);
         sym_process *p = find_proc(process);
         if (!p) return FALSE;
-        if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
         for (const auto &m : p->mods) st_box->hits.push_back({ m.name, m.base });
     }
     for (const auto &h : st_box->hits) {
@@ -4786,7 +4763,7 @@ static WINAPI BOOL tt_SymEnumerateModulesW64(HANDLE process, BOOL (WINAPI *cb)(c
         tt::ScopedLock l(sym_lock);
         sym_process *p = find_proc(process);
         if (!p) return FALSE;
-        if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
         for (const auto &m : p->mods) st_box->hits.push_back({ m.name, m.base });
     }
     for (const auto &h : st_box->hits) {
@@ -4809,7 +4786,7 @@ static WINAPI BOOL tt_SymEnumerateModules(HANDLE process, BOOL (WINAPI *cb)(cons
         tt::ScopedLock l(sym_lock);
         sym_process *p = find_proc(process);
         if (!p) return FALSE;
-        if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
         for (const auto &m : p->mods) st_box->hits.push_back({ m.name, m.base });
     }
     for (const auto &h : st_box->hits) {
@@ -4826,7 +4803,7 @@ static WINAPI BOOL tt_SymEnumerateSymbols64(HANDLE process, DWORD64 base,
                                             BOOL (WINAPI *cb)(const char *, DWORD64, ULONG, void *), void *ctx)
 {
     if (!process && !cb) return TRUE;
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     UnwindBox<std::vector<sym>> hits_box;
     if (!hits_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto &hits = *hits_box;
@@ -4852,7 +4829,7 @@ static WINAPI BOOL tt_SymEnumerateSymbols64(HANDLE process, DWORD64 base,
 static WINAPI BOOL tt_SymEnumerateSymbols(HANDLE process, ULONG base,
                                           BOOL (WINAPI *cb)(const char *, ULONG, ULONG, void *), void *ctx)
 {
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     UnwindBox<std::vector<sym>> hits_box;
     if (!hits_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto &hits = *hits_box;
@@ -4876,15 +4853,22 @@ static WINAPI BOOL tt_SymEnumerateSymbols(HANDLE process, ULONG base,
 #endif
 
 template <class C>
-static BOOL sym_search_t(HANDLE process, ULONG64 base, DWORD index, DWORD sym_tag, const char *mask,
+static BOOL sym_search_t(HANDLE process, ULONG64 base, DWORD index, DWORD sym_tag, const C *raw_mask,
                          DWORD64 address, enum_sym_cb<C> cb, void *ctx, DWORD options)
 {
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     struct hit { uint64_t modbase; uint64_t addr; ULONG idx; ULONG type_idx; ULONG size; DWORD flags; DWORD tag; std::string name; };
     UnwindBox<std::vector<hit>> hits_box;
     if (!hits_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto &hits = *hits_box;
     {
+        if constexpr (sizeof(C) == 2) {
+            tt::ScopedLock l(sym_lock);
+            if (!find_proc(process)) return FALSE;
+        }
+        std::string ma;
+        if (raw_mask && !read_guest_str_t(raw_mask, 2048, ma)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        const char *mask = raw_mask ? ma.c_str() : nullptr;
         tt::ScopedLock l(sym_lock);
         sym_process *p = find_proc(process);
         if (!p) return FALSE;
@@ -4946,20 +4930,11 @@ static BOOL sym_search_t(HANDLE process, ULONG64 base, DWORD index, DWORD sym_ta
 
 static WINAPI BOOL tt_SymSearch(HANDLE process, ULONG64 base, DWORD index, DWORD sym_tag, const char *mask,
                                 DWORD64 address, enum_sym_cb<char> cb, void *ctx, DWORD options)
-{
-    std::string ma;
-    if (mask && !read_guest_cstr(mask, 2048, ma)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    return sym_search_t<char>(process, base, index, sym_tag, mask ? ma.c_str() : nullptr, address, cb, ctx, options);
-}
+{ return sym_search_t<char>(process, base, index, sym_tag, mask, address, cb, ctx, options); }
 
 static WINAPI BOOL tt_SymSearchW(HANDLE process, ULONG64 base, DWORD index, DWORD sym_tag, const WCHAR *mask,
                                  DWORD64 address, enum_sym_cb<WCHAR> cb, void *ctx, DWORD options)
-{
-    { tt::ScopedLock l(sym_lock); if (!find_proc(process)) return FALSE; }
-    std::string ma;
-    if (mask && !read_guest_wstr(mask, 2048, ma)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    return sym_search_t<WCHAR>(process, base, index, sym_tag, mask ? ma.c_str() : nullptr, address, cb, ctx, options);
-}
+{ return sym_search_t<WCHAR>(process, base, index, sym_tag, mask, address, cb, ctx, options); }
 
 static WINAPI BOOL tt_SymSetScopeFromAddr(HANDLE process, ULONG64 addr)
 {
@@ -6080,19 +6055,21 @@ static BOOL walk(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME64_ *f,
             DWORD64 mb = find_mod_base(addr);
             return mb != 0 && remote_addr_in_code_section(process, rd, mb, addr);
         }
-        return tt::with_module_by_addr((void *)addr, [&](tt_module *m) -> bool {
-            if (!m || !m->base || m->builtin) return false;
-            uint16_t nsec = 0;
-            const IMAGE_SECTION_HEADER *sec = (const IMAGE_SECTION_HEADER *)tt_pe_probe_sections(tt_pe_probe_nt(m->base), &nsec);
-            if (!sec) return false;
-            DWORD64 rva = addr - (DWORD64)(uintptr_t)m->base;
-            for (WORD si = 0; si < nsec; si++) {
-                if (!(sec[si].Characteristics & 0x20000020u)) continue;
-                DWORD vsz = sec[si].VirtualSize ? sec[si].VirtualSize : sec[si].SizeOfRawData;
-                if (rva >= sec[si].VirtualAddress && rva < (DWORD64)sec[si].VirtualAddress + vsz) return true;
-            }
+        void *base = nullptr;
+        tt::with_module_by_addr((void *)addr, [&](tt_module *m) -> bool {
+            if (m && m->base && !m->builtin) base = m->base;
             return false;
         });
+        if (!base) return false;
+        std::vector<IMAGE_SECTION_HEADER> secs;
+        if (!peek_pe_sections(base, secs, 1024)) return false;
+        DWORD64 rva = addr - (DWORD64)(uintptr_t)base;
+        for (const auto &sh : secs) {
+            if (!(sh.Characteristics & 0x20000020u)) continue;
+            DWORD vsz = sh.VirtualSize ? sh.VirtualSize : sh.SizeOfRawData;
+            if (rva >= sh.VirtualAddress && rva < (DWORD64)sh.VirtualAddress + vsz) return true;
+        }
+        return false;
     };
     auto bridge_host_to_pe = [&](DWORD64 sp_in, DWORD64 &out_pc, DWORD64 &out_sp) -> bool {
         DWORD64 sp = sp_in & ~(DWORD64)7;
@@ -6184,19 +6161,21 @@ static BOOL walk(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME64_ *f,
             DWORD64 mb = find_mod_base((DWORD64)addr);
             return mb != 0 && remote_addr_in_code_section(process, rd, mb, (DWORD64)addr);
         }
-        return tt::with_module_by_addr((void *)(uintptr_t)addr, [&](tt_module *m) -> bool {
-            if (!m || !m->base || m->builtin) return false;
-            uint16_t nsec = 0;
-            const IMAGE_SECTION_HEADER *sec = (const IMAGE_SECTION_HEADER *)tt_pe_probe_sections(tt_pe_probe_nt(m->base), &nsec);
-            if (!sec) return false;
-            DWORD rva = addr - (DWORD)(uintptr_t)m->base;
-            for (WORD si = 0; si < nsec; si++) {
-                if (!(sec[si].Characteristics & 0x20000020u)) continue;
-                DWORD vsz = sec[si].VirtualSize ? sec[si].VirtualSize : sec[si].SizeOfRawData;
-                if (rva >= sec[si].VirtualAddress && rva < sec[si].VirtualAddress + vsz) return true;
-            }
+        void *base = nullptr;
+        tt::with_module_by_addr((void *)(uintptr_t)addr, [&](tt_module *m) -> bool {
+            if (m && m->base && !m->builtin) base = m->base;
             return false;
         });
+        if (!base) return false;
+        std::vector<IMAGE_SECTION_HEADER> secs;
+        if (!peek_pe_sections(base, secs, 1024)) return false;
+        DWORD64 rva = (DWORD64)addr - (DWORD64)(uintptr_t)base;
+        for (const auto &sh : secs) {
+            if (!(sh.Characteristics & 0x20000020u)) continue;
+            DWORD vsz = sh.VirtualSize ? sh.VirtualSize : sh.SizeOfRawData;
+            if (rva >= sh.VirtualAddress && rva < (DWORD64)sh.VirtualAddress + vsz) return true;
+        }
+        return false;
     };
     auto bridge_host_to_pe32 = [&](DWORD sp_in, DWORD limit_off, DWORD &out_pc, DWORD &out_sp) -> bool {
         DWORD sp = sp_in & ~3u;
@@ -6345,7 +6324,7 @@ static WINAPI BOOL tt_EnumerateLoadedModules64(HANDLE process, enum_mod64_t cb, 
     if (!st_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto &list = st_box->list;
     if (is_self(process)) {
-        if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
         tt::ModListRead rd;   /* FreeLibrary frees no module while it is held; the callbacks run outside it */
         TT_FOR_EACH_MODULE(m) {
             if (!m->base || (m->builtin && m->refcount <= 0)) continue;   /* (freed) */
@@ -6360,7 +6339,7 @@ static WINAPI BOOL tt_EnumerateLoadedModules64(HANDLE process, enum_mod64_t cb, 
             tt_set_last_error(rerr ? rerr : 0xC000000Bu);
             return FALSE;
         }
-        if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
         list.reserve(rmods.size());
         for (const auto &r : rmods) list.push_back({ r.path, { r.base, r.size } });
     }
@@ -6384,7 +6363,7 @@ static WINAPI BOOL tt_EnumerateLoadedModulesW64(HANDLE process, enum_modw64_t cb
             tt_set_last_error(rerr ? rerr : 0xC000000Bu);
             return FALSE;
         }
-        if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
         for (const auto &r : rmods) {
             BOOL cont;
             { tt::AppCall app; cont = cb(r.wpath.c_str(), r.base, r.size, ctx); }
@@ -6392,7 +6371,7 @@ static WINAPI BOOL tt_EnumerateLoadedModulesW64(HANDLE process, enum_modw64_t cb
         }
         return TRUE;
     }
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     UnwindBox<std::vector<std::pair<std::basic_string<WCHAR>, std::pair<uint64_t, ULONG>>>> list_box;
     if (!list_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto &list = *list_box;
@@ -6426,9 +6405,10 @@ namespace { struct m32ctx { enum_mod32_t cb; void *ctx; }; BOOL WINAPI to_m32(co
 static WINAPI BOOL tt_EnumerateLoadedModules(HANDLE process, enum_mod32_t cb, void *ctx)
 {
     if (!process) { tt_set_last_error(0xC0000008u); return FALSE; }
-    if (!cb && is_self(process)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    bool cb_ok = tt_code_callable((const void *)cb);
+    if (!cb_ok && is_self(process)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     m32ctx m = { cb, ctx };
-    return tt_EnumerateLoadedModules64(process, cb ? to_m32 : nullptr, &m);
+    return tt_EnumerateLoadedModules64(process, cb_ok ? to_m32 : nullptr, &m);
 }
 #endif
 static WINAPI IMAGE_NT_HEADERS *tt_ImageNtHeader(void *base)
@@ -7687,7 +7667,7 @@ static WINAPI BOOL tt_SymDeleteSymbolW(HANDLE process, ULONG64 base, const WCHAR
 
 static WINAPI BOOL tt_SymEnumProcesses(BOOL (WINAPI *cb)(HANDLE, void *), void *ctx)
 {
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     UnwindBox<std::vector<HANDLE>> handles_box;
     if (!handles_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto &handles = *handles_box;
@@ -7706,7 +7686,7 @@ static WINAPI BOOL tt_SymEnumProcesses(BOOL (WINAPI *cb)(HANDLE, void *), void *
 
 static WINAPI BOOL tt_SymEnumSourceFileTokens(HANDLE process, ULONG64 base, BOOL (WINAPI *cb)(void *, size_t))
 {
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     UnwindBox<std::vector<std::string>> toks_box;
     if (!toks_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto &toks = *toks_box;
@@ -7735,7 +7715,7 @@ static WINAPI BOOL tt_SymEnumSym(HANDLE process, ULONG64 base, enum_sym_cb<char>
 template <class C>
 static BOOL enum_symbols_for_addr_t(HANDLE process, DWORD64 addr, enum_sym_cb<C> cb, void *ctx)
 {
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     struct hit { uint64_t modbase; uint64_t saddr; ULONG idx; ULONG size; DWORD flags; DWORD tag; std::string name; };
     UnwindBox<std::vector<hit>> hits_box;
     if (!hits_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -7798,7 +7778,7 @@ static WINAPI BOOL tt_SymEnumSymbolsForAddrW(HANDLE process, DWORD64 addr, enum_
 static WINAPI BOOL tt_SymEnumerateSymbolsW64(HANDLE process, DWORD64 base,
                                              BOOL (WINAPI *cb)(const WCHAR *, DWORD64, ULONG, void *), void *ctx)
 {
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     struct sw_state { std::vector<sym> hits; std::basic_string<WCHAR> tmp; };
     UnwindBox<sw_state> st_box;
     if (!st_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -7826,7 +7806,7 @@ static WINAPI BOOL tt_SymEnumerateSymbolsW64(HANDLE process, DWORD64 base,
 static WINAPI BOOL tt_SymEnumerateSymbolsW(HANDLE process, ULONG base,
                                            BOOL (WINAPI *cb)(const WCHAR *, ULONG, ULONG, void *), void *ctx)
 {
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     struct sw_state { std::vector<sym> hits; std::basic_string<WCHAR> tmp; };
     UnwindBox<sw_state> st_box;
     if (!st_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
