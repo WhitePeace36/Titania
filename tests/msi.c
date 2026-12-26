@@ -2173,7 +2173,7 @@ static void test_rstrtmgr(void)
         DWORD rsz = 65536;
         CHECK(fn_resheap(&rsz) == ERROR_SUCCESS);
         rsz = 512u * 1024u * 1024u;
-        CHECK(fn_resheap(&rsz) == ERROR_NOT_ENOUGH_MEMORY);
+        CHECK(fn_resheap(&rsz) == ERROR_SUCCESS);
         rsz = 0;
         CHECK(fn_resheap(&rsz) == ERROR_SUCCESS);
     }

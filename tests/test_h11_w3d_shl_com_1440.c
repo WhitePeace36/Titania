@@ -524,7 +524,33 @@ static void test_h11w15_buffers(HMODULE shl)
     if (fnWrap) {
         IStream *stm = (IStream *)(uintptr_t)0x1;
         BYTE b[4] = { 1, 2, 3, 4 };
-        CHECK(fnWrap(b, 0x10000001u, 0, &stm) == E_OUTOFMEMORY && stm == NULL, "SHCreateStreamWrapper >256 MiB cap");
+        CHECK(fnWrap(b, 0x10000001u, 0, &stm) == E_INVALIDARG && stm == NULL, "SHCreateStreamWrapper unreadable >256 MiB");
+        /* Real >256 MiB buffer succeeds uncapped (Push 133 b50c67e5d) and cleans up cleanly */
+        const DWORD big_sz = 0x10000001u;
+        BYTE *big = (BYTE *)VirtualAlloc(NULL, big_sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(big != NULL, "VirtualAlloc >256 MiB for SHCreateStreamWrapper");
+        if (big) {
+            big[0] = 0x5Au;
+            big[big_sz - 1] = 0xA5u;
+            stm = NULL;
+            HRESULT hrw = fnWrap(big, big_sz, 0, &stm);
+            CHECK(hrw == S_OK && stm != NULL, "SHCreateStreamWrapper >256 MiB uncapped: hr=0x%lx", (unsigned long)hrw);
+            if (stm) {
+                STATSTG st;
+                memset(&st, 0, sizeof(st));
+                CHECK(IStream_Stat(stm, &st, STATFLAG_NONAME) == S_OK && st.cbSize.QuadPart == (ULONGLONG)big_sz,
+                      "SHCreateStreamWrapper >256 MiB Stat cbSize=%llu", (unsigned long long)st.cbSize.QuadPart);
+                BYTE first = 0, last = 0;
+                ULONG rd = 0;
+                CHECK(IStream_Read(stm, &first, 1, &rd) == S_OK && rd == 1 && first == 0x5Au, "SHCreateStreamWrapper >256 MiB first byte");
+                LARGE_INTEGER seek_end;
+                seek_end.QuadPart = -1;
+                CHECK(IStream_Seek(stm, seek_end, STREAM_SEEK_END, NULL) == S_OK, "SHCreateStreamWrapper >256 MiB seek end");
+                CHECK(IStream_Read(stm, &last, 1, &rd) == S_OK && rd == 1 && last == 0xA5u, "SHCreateStreamWrapper >256 MiB last byte");
+                IStream_Release(stm);
+            }
+            VirtualFree(big, 0, MEM_RELEASE);
+        }
     }
 
     /* 2. WinRT DataWriter: TryBuf round-trip + WriteBytes/WriteBuffer/WriteString/DetachBuffer + 64 MiB cap */
