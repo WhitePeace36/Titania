@@ -4164,13 +4164,19 @@ static void td_layout(HWND dlg, td_state *st)
     HDC dc = pGdc(dlg);
     if (!dc) return;
     HANDLE oldf = (font && pSo) ? pSo(dc, font) : nullptr;
-    struct TdDcUndo { HWND dlg; HDC dc; HANDLE oldf; };
-    TdDcUndo td_dc = { dlg, dc, oldf };
-    tt::UnwindUndo dc_undo(&td_dc, [](void *x) {
-        auto *g = static_cast<TdDcUndo *>(x);
-        if (g->oldf) { if (auto so = g32<HANDLE (WINAPI *)(HDC, HANDLE)>("SelectObject")) so(g->dc, g->oldf); }
-        if (auto rdc = u32<int (WINAPI *)(HWND, HDC)>("ReleaseDC")) rdc(g->dlg, g->dc);
-    });
+    struct TdDcUndo {
+        HWND dlg; HDC dc; HANDLE oldf;
+        static void cleanup(void *x)
+        {
+            auto *g = static_cast<TdDcUndo *>(x);
+            if (!g) return;
+            if (g->oldf) { if (auto so = g32<HANDLE (WINAPI *)(HDC, HANDLE)>("SelectObject")) so(g->dc, g->oldf); }
+            if (auto rdc = u32<int (WINAPI *)(HWND, HDC)>("ReleaseDC")) rdc(g->dlg, g->dc);
+            delete g;
+        }
+    };
+    auto *td_dc = new (std::nothrow) TdDcUndo{ dlg, dc, oldf };
+    tt::UnwindUndo dc_undo(td_dc, TdDcUndo::cleanup);
 
     int fh = 15;
     auto measure = [&](const std::u16string &s, int w, int &ow, int &oh) {
@@ -4261,8 +4267,11 @@ static void td_layout(HWND dlg, td_state *st)
     }
 
     dc_undo.end();
-    if (oldf && pSo) pSo(dc, oldf);
-    pRdc(dlg, dc);
+    if (td_dc) TdDcUndo::cleanup(td_dc);
+    else {
+        if (oldf && pSo) pSo(dc, oldf);
+        pRdc(dlg, dc);
+    }
     if (st->ended || st->nav_gen != gen) return;
 
     RECT wr = { 0, 0, cw, std::max(y, 80) };

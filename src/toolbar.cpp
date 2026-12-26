@@ -1076,8 +1076,8 @@ BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
     if (ansi) {
         std::string sk_a, vn_a;
         if (!tt_probe_copy_astr((const char *)sp->pszSubKey, sk_a) || !tt_probe_copy_astr((const char *)sp->pszValueName, vn_a)) return FALSE;
-        subkey = text_in(sk_a.c_str(), true);
-        valname = text_in(vn_a.c_str(), true);
+        subkey = tb_text_in(sk_a.c_str(), true);
+        valname = tb_text_in(vn_a.c_str(), true);
     } else {
         if (!tt_probe_copy_wstr((const WCHAR *)sp->pszSubKey, subkey) || !tt_probe_copy_wstr((const WCHAR *)sp->pszValueName, valname)) return FALSE;
     }
@@ -1106,14 +1106,11 @@ BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
         ns.cButtons = n;
         tb_notify(t, &ns.hdr, TBN_SAVE);
         if (t->dead) return FALSE;
-        struct HeapUndo { HANDLE heap; void *ptr; };
-        HeapUndo hu = { heap, nullptr };
-        tt::UnwindUndo buf_undo(&hu, [](void *x) {
-            auto *u = static_cast<HeapUndo *>(x);
-            if (u->ptr) {
+        tt::UnwindUndo buf_undo(nullptr, [](void *p) {
+            if (p) {
+                UI("kernel32", GetProcessHeap, HANDLE (WINAPI *)(void));
                 UI("kernel32", HeapFree, BOOL (WINAPI *)(HANDLE, DWORD, void *));
-                HeapFree_(u->heap, 0, u->ptr);
-                u->ptr = nullptr;
+                HeapFree_(GetProcessHeap_(), 0, p);
             }
         });
         DWORD *orig_buf = nullptr;
@@ -1122,18 +1119,19 @@ BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
             orig_cb = ns.cbData ? ns.cbData : 4;
             orig_buf = (DWORD *)HeapAlloc_(heap, 8 /* HEAP_ZERO_MEMORY */, orig_cb);
             if (!orig_buf) { buf_undo.end(); return FALSE; }
-            hu.ptr = orig_buf;
+            buf_undo.held(orig_buf);
             ns.pData = orig_buf;
             ns.pCurrent = orig_buf;
         }
         auto free_buf = [&]() {
             buf_undo.end();
-            if (hu.ptr) { HeapFree_(heap, 0, hu.ptr); hu.ptr = nullptr; }
+            if (orig_buf) { HeapFree_(heap, 0, orig_buf); orig_buf = nullptr; }
         };
         for (int i = 0; i < n && i < (int)t->buttons.size(); i++) {
             const button &b = t->buttons[(size_t)i];
             DWORD id = (is_sep(b) && b.id == 0) ? ((b.state & TBSTATE_HIDDEN) ? 0xFFFFFFFEu : 0xFFFFFFFFu) : (DWORD)b.id;
-            bool is_orig = orig_buf && ns.pData == orig_buf && ns.cbData <= orig_cb;
+            if (orig_buf && ns.pData == orig_buf && ns.cbData > orig_cb) { free_buf(); return FALSE; }
+            bool is_orig = orig_buf && ns.pData == orig_buf;
             if (!in_bounds(ns.pData, ns.cbData, ns.pCurrent) || (!is_orig && !tt_mem_writable(ns.pCurrent, sizeof(DWORD)))) {
                 free_buf();
                 return FALSE;
@@ -1144,7 +1142,8 @@ BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
             tb_notify(t, &ns.hdr, TBN_SAVE);
             if (t->dead) { free_buf(); return FALSE; }
         }
-        bool is_orig = orig_buf && ns.pData == orig_buf && ns.cbData <= orig_cb;
+        if (orig_buf && ns.pData == orig_buf && ns.cbData > orig_cb) { free_buf(); return FALSE; }
+        bool is_orig = orig_buf && ns.pData == orig_buf;
         if (ns.cbData && (!ns.pData || (!is_orig && !tt_mem_readable(ns.pData, ns.cbData)))) { free_buf(); return FALSE; }
         HANDLE key = nullptr;
         BOOL ok = FALSE;
@@ -1168,19 +1167,16 @@ BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
             HeapFree_(heap, 0, buf); RegCloseKey_(key); return FALSE;
         }
         RegCloseKey_(key);
-        struct HeapUndo { HANDLE heap; void *ptr; };
-        HeapUndo hu = { heap, buf };
-        tt::UnwindUndo buf_undo(&hu, [](void *x) {
-            auto *u = static_cast<HeapUndo *>(x);
-            if (u->ptr) {
+        tt::UnwindUndo buf_undo(buf, [](void *p) {
+            if (p) {
+                UI("kernel32", GetProcessHeap, HANDLE (WINAPI *)(void));
                 UI("kernel32", HeapFree, BOOL (WINAPI *)(HANDLE, DWORD, void *));
-                HeapFree_(u->heap, 0, u->ptr);
-                u->ptr = nullptr;
+                HeapFree_(GetProcessHeap_(), 0, p);
             }
         });
         auto free_buf = [&]() {
             buf_undo.end();
-            if (hu.ptr) { HeapFree_(heap, 0, hu.ptr); hu.ptr = nullptr; }
+            if (buf) { HeapFree_(heap, 0, buf); buf = nullptr; }
         };
         NMTBRESTORE_ nr = {};
         nr.pData = buf;
@@ -1190,6 +1186,7 @@ BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
         nr.cButtons = (int)(cb / sizeof(DWORD));
         nr.cbBytesPerRecord = sizeof(DWORD);
         if (tb_notify(t, &nr.hdr, TBN_RESTORE) || t->dead) { free_buf(); return FALSE; }
+        if (nr.pData == buf && nr.cbData > cb) { free_buf(); return FALSE; }
         int max_btns = (int)std::min<size_t>((size_t)nr.cbData / sizeof(DWORD), 65536u);
         int count = std::clamp(nr.cButtons, 0, max_btns);
         const DWORD *base_data = nr.pData;
@@ -1199,7 +1196,8 @@ BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
         t->buttons.clear();
         t->hot = t->down = -1;
         for (int i = 0; i < count && !t->dead; i++) {
-            if (nr.pData != base_data || !in_bounds(nr.pData, nr.cbData, nr.pCurrent) ||
+            if (nr.pData != base_data || (nr.pData == buf && nr.cbData > cb) ||
+                !in_bounds(nr.pData, nr.cbData, nr.pCurrent) ||
                 (uintptr_t)nr.pCurrent < min_cur || !tt_mem_readable(nr.pCurrent, sizeof(DWORD))) break;
             DWORD id = *nr.pCurrent++;
             min_cur = (uintptr_t)nr.pCurrent;
@@ -1349,7 +1347,7 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             a.fChanged = w->fChanged; a.iNewSelection = w->iNewSelection; a.iWhy = w->iWhy;
             size_t wlen = 0;
             while (wlen < 260 && w->szText[wlen]) wlen++;
-            text_out(std::u16string((const char16_t *)w->szText, wlen), a.szText, 260, true);
+            tb_text_out(std::u16string((const char16_t *)w->szText, wlen), a.szText, 260, true);
             return send(t->notify, m, a.hdr.idFrom, (LPARAM)&a);
         }
         return send(t->notify, m, nm ? nm->idFrom : wp, lp);

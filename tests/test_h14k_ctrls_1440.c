@@ -246,7 +246,7 @@ static void test_h14k_22_37_comctl32(void)
 }
 
 /* ---- H14K-7, H14K-8, H14K-42: toolbar ---- */
-static int g_tb_mode = 0; /* 1=corrupt save pData, 2=loop restore */
+static int g_tb_mode = 0; /* 1=corrupt save pData, 2=loop restore, 3=widen cbData on Titania buf */
 static int g_tb_restore_calls = 0;
 static LRESULT CALLBACK tb_host_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
@@ -258,6 +258,13 @@ static LRESULT CALLBACK tb_host_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                 ns->pData = (DWORD *)(void *)g_noaccess;
                 ns->pCurrent = (DWORD *)(void *)g_noaccess;
                 ns->cbData = 16;
+            }
+            return 0;
+        }
+        if (nm && nm->code == TBN_SAVE && g_tb_mode == 3) {
+            NMTBSAVE *ns = (NMTBSAVE *)lp;
+            if (ns->iItem == 0) {
+                ns->cbData = 0x10000; /* widen cbData while keeping Titania's orig_buf */
             }
             return 0;
         }
@@ -346,6 +353,11 @@ static void test_h14k_7_8_42_toolbar(void)
     CHECK(!SendMessageW(tb, TB_SAVERESTOREW, TRUE, (LPARAM)&sp),
           "H14K-7: TB_SAVERESTOREW should fail when TBN_SAVE mutates pData to noaccess");
 
+    /* R1-3: TBN_SAVE keeping Titania's orig_buf but widening cbData > orig_cb */
+    g_tb_mode = 3;
+    CHECK(!SendMessageW(tb, TB_SAVERESTOREW, TRUE, (LPARAM)&sp),
+          "H14K-7 R1-3: TB_SAVERESTOREW should fail when TBN_SAVE widens cbData on orig_buf");
+
     /* Save cleanly, then test H14K-7 restore monotonic/cap */
     g_tb_mode = 0;
     CHECK(SendMessageW(tb, TB_SAVERESTOREW, TRUE, (LPARAM)&sp) != 0,
@@ -365,9 +377,26 @@ static void test_h14k_7_8_42_toolbar(void)
 }
 
 /* ---- H14K-43: treeview TVITEM vs TVITEMEX OOB & unprobed & dead check ---- */
+static LRESULT CALLBACK tv_host_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_NOTIFY) {
+        NMHDR *nm = (NMHDR *)lp;
+        if (nm && (nm->code == TVN_GETDISPINFOW || nm->code == TVN_GETDISPINFOA)) {
+            NMTVDISPINFOW *di = (NMTVDISPINFOW *)lp;
+            if (di->item.mask & TVIF_TEXT) di->item.pszText = (LPWSTR)(void *)g_noaccess;
+            return 0;
+        }
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
 static void test_h14k_43_treeview(void)
 {
-    HWND host = CreateWindowExW(0, L"Static", L"H14K43", WS_OVERLAPPEDWINDOW,
+    WNDCLASSW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = tv_host_proc;
+    wc.lpszClassName = L"H14KTvHost";
+    RegisterClassW(&wc);
+    HWND host = CreateWindowExW(0, L"H14KTvHost", L"H14K43", WS_OVERLAPPEDWINDOW,
                                 0, 0, 300, 200, NULL, NULL, NULL, NULL);
     CHECK(host != NULL, "H14K-43: host failed");
     if (!host) return;
@@ -415,6 +444,25 @@ static void test_h14k_43_treeview(void)
     bad_txt.cchTextMax = 32;
     SendMessageW(tv, TVM_SETITEMW, 0, (LPARAM)&bad_txt);
     SendMessageW(tv, TVM_GETITEMW, 0, (LPARAM)&bad_txt);
+
+    /* R1-4: TVN_GETDISPINFO setting pszText = g_noaccess must not crash */
+    TVINSERTSTRUCTW cbtvis;
+    memset(&cbtvis, 0, sizeof(cbtvis));
+    cbtvis.hParent = TVI_ROOT;
+    cbtvis.hInsertAfter = TVI_LAST;
+    cbtvis.item.mask = TVIF_TEXT;
+    cbtvis.item.pszText = LPSTR_TEXTCALLBACKW;
+    HTREEITEM cbitem = (HTREEITEM)SendMessageW(tv, TVM_INSERTITEMW, 0, (LPARAM)&cbtvis);
+    CHECK(cbitem != NULL, "H14K-43 R1-4: insert callback item failed");
+    if (cbitem) {
+        TVITEMW gi;
+        memset(&gi, 0, sizeof(gi));
+        gi.mask = TVIF_HANDLE | TVIF_TEXT;
+        gi.hItem = cbitem;
+        gi.pszText = outbuf;
+        gi.cchTextMax = 32;
+        CHECK(SendMessageW(tv, TVM_GETITEMW, 0, (LPARAM)&gi) != 0, "H14K-43 R1-4: TVM_GETITEMW callback failed");
+    }
 
     DestroyWindow(host);
 }
@@ -718,14 +766,30 @@ static ULONG WINAPI ops_rl(IUnknown *u)
 }
 static const IUnknownVtbl g_ops_vtbl = { ops_qi, ops_ar, ops_rl };
 
-static int g_re_raise_en_change = 0;
+static int g_re_raise_en_change = 0; /* 1=RaiseException, 2=__builtin_longjmp */
+static void *g_re_bjb[5];
 static LRESULT CALLBACK re_host_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     if (m == WM_COMMAND && HIWORD(wp) == EN_CHANGE && g_re_raise_en_change) {
+        int mode = g_re_raise_en_change;
         g_re_raise_en_change = 0;
+        if (mode == 2) __builtin_longjmp(g_re_bjb, 1);
         RaiseException(0xE0001440u, 0, 0, NULL);
     }
     return DefWindowProcW(h, m, wp, lp);
+}
+static __attribute__((noinline)) void clobber_stack(void)
+{
+    volatile unsigned char buf[2048];
+    for (size_t i = 0; i < sizeof(buf); i++) buf[i] = 0xAA;
+}
+static __attribute__((noinline)) void call_import_bjb(H14K_REOle *ole, H14K_DObj *dobj)
+{
+    ole->lpVtbl->ImportDataObject(ole, dobj, CF_UNICODETEXT, NULL);
+}
+static __attribute__((noinline)) void call_re_settext_bjb(HWND re)
+{
+    SendMessageW(re, WM_SETTEXT, 0, (LPARAM)L"L1\r\nL2\r\nL3\r\nL4\r\nL5\r\nL6\r\nL7\r\nL8\r\nL9\r\nL10\r\nL11\r\nL12");
 }
 
 static const IID kIID_ITextDocument = { 0x8CC497C0u, 0xA1DFu, 0x11CEu, { 0x80, 0x98, 0x00, 0xAA, 0x00, 0x47, 0xBE, 0x5D } };
@@ -746,13 +810,15 @@ static HRESULT WINAPI sdr_getstart(H14K_TomRange *s, LONG *cp)
 }
 static HRESULT WINAPI sdr_getend(H14K_TomRange *s, LONG *cp) { (void)s; *cp = 4; return S_OK; }
 
-/* H14K-39 in_relayout SEH test */
-static int g_re_raise_scroll = 0;
+/* H14K-39 in_relayout SEH / longjmp test */
+static int g_re_raise_scroll = 0; /* 1=RaiseException, 2=__builtin_longjmp */
 static LRESULT CALLBACK re_sub_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR r)
 {
     (void)id; (void)r;
     if (g_re_raise_scroll && (m == WM_NCCALCSIZE || m == WM_STYLECHANGED)) {
+        int mode = g_re_raise_scroll;
         g_re_raise_scroll = 0;
+        if (mode == 2) __builtin_longjmp(g_re_bjb, 1);
         RaiseException(0xE0001440u, 0, 0, NULL);
     }
     return DefSubclassProc(h, m, wp, lp);
@@ -886,6 +952,21 @@ static void test_h14k_richedit(void)
             g_re_raise_en_change = 0;
             CHECK(caught6 == 1, "H14K-6: SEH unwind from EN_CHANGE not caught");
             CHECK(tracker.refs == 0, "H14K-6: STGMEDIUM pUnkForRelease leaked on SEH unwind (refs=%ld)", (long)tracker.refs);
+
+            /* R1-1: non-RtlUnwind __builtin_longjmp out of ole_ImportDataObject + stack clobber must NOT stack-UAF StgUndo/DeadOleGuard */
+            SendMessageW(re, WM_USER + 69 /* EM_SETEVENTMASK */, 0, 1 /* ENM_CHANGE */);
+            TrackUnk tracker2 = { &g_tu_vtbl, 0, NULL };
+            H14K_DObj dobj2 = { &g_do_vtbl, 2, NULL, NULL, &tracker2 };
+            volatile int jumped6 = 0;
+            g_re_raise_en_change = 2;
+            if (__builtin_setjmp(g_re_bjb) == 0) call_import_bjb(reole, &dobj2);
+            else jumped6 = 1;
+            g_re_raise_en_change = 0;
+            CHECK(jumped6 == 1, "H14K-6 R1-1: __builtin_longjmp not taken");
+            clobber_stack();
+            /* Trigger tt_undo_left() at a shallower stack frame than call_import_bjb -> ole_ImportDataObject */
+            GetWindowSubclass(re, dummy_subclass, 0, NULL);
+            CHECK(tracker2.refs == 0, "H14K-6 R1-1: StgUndo leaked after __builtin_longjmp+clobber (refs=%ld)", (long)tracker2.refs);
             SendMessageW(re, WM_USER + 69, 0, 0);
 
             /* H14K-20: TomRange NX COM + self-pin */
@@ -927,16 +1008,28 @@ static void test_h14k_richedit(void)
             reole->lpVtbl->Release(reole);
         }
 
-        /* H14K-39: in_relayout SEH unwind */
+        /* H14K-39: in_relayout SEH + __builtin_longjmp unwind (R1-2) */
         SetWindowSubclass(re, re_sub_proc, 99, 0);
         g_re_raise_scroll = 1;
         struct seh_node sn = {0};
         h14k_seh_call(do_re_settext, (void *)re, &sn);
         g_re_raise_scroll = 0;
-        RemoveWindowSubclass(re, re_sub_proc, 99);
         SendMessageW(re, WM_SETTEXT, 0, (LPARAM)L"A\r\nB\r\nC\r\nD");
         LRESULT lc = SendMessageW(re, EM_GETLINECOUNT, 0, 0);
         CHECK(lc == 4, "H14K-39: in_relayout stuck after SEH unwind (EM_GETLINECOUNT=%ld)", (long)lc);
+
+        /* R1-2: __builtin_longjmp out of ensure_layout -> direct EM_GETLINECOUNT must drain in_relayout via tt_undo_left() */
+        SendMessageW(re, WM_SETTEXT, 0, (LPARAM)L"Short");
+        SendMessageW(re, EM_GETLINECOUNT, 0, 0);
+        volatile int jumped39 = 0;
+        g_re_raise_scroll = 2;
+        if (__builtin_setjmp(g_re_bjb) == 0) call_re_settext_bjb(re);
+        else jumped39 = 1;
+        g_re_raise_scroll = 0;
+        RemoveWindowSubclass(re, re_sub_proc, 99);
+        clobber_stack();
+        LRESULT lc2 = SendMessageW(re, EM_GETLINECOUNT, 0, 0);
+        CHECK(lc2 >= 10, "H14K-39 R1-2: in_relayout stuck after __builtin_longjmp (jumped=%d lc2=%ld)", jumped39, (long)lc2);
     }
     if (host) DestroyWindow(host);
 }
