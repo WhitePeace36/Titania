@@ -1241,7 +1241,7 @@ IRawElementProviderSimple_ *invoke_provider_callback(HWND hwnd, int prov_type)
     pthread_mutex_lock(&g_uia_lock);
     cb = g_provider_callback;
     pthread_mutex_unlock(&g_uia_lock);
-    if (!cb || !hwnd) return nullptr;
+    if (!cb || !hwnd || !tt_code_callable((const void *)cb)) return nullptr;
     SAFEARRAY *sa = nullptr;
     { tt::AppCall app; sa = cb(hwnd, prov_type); }
     if (!sa || !tt_mem_readable(sa, sizeof(SAFEARRAY))) return nullptr;
@@ -1741,6 +1741,20 @@ public:
     HRESULT WINAPI RespondToWinEvent(DWORD idWinEvent, HWND hwnd, LONG idObject, LONG idChild, IProxyProviderWinEventSink_ *pSink) override;
 };
 
+template <class T> struct UiaSelfPin {
+    T *p;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit UiaSelfPin(T *x)
+        : p(x), undo(nullptr, [](void *v) { static_cast<T *>(v)->Release(); })
+    {
+        p->AddRef();
+        undo.held(p);
+    }
+    __attribute__((always_inline)) ~UiaSelfPin() { undo.end(); p->Release(); }
+    UiaSelfPin(const UiaSelfPin &) = delete;
+    UiaSelfPin &operator=(const UiaSelfPin &) = delete;
+};
+
 class UiaIAccessibleProvider final : public tt::Com<UiaIAccessibleProvider, IRawElementProviderSimple_> {
 public:
     IAccessible_uia_ *acc_;
@@ -1807,9 +1821,11 @@ public:
             AddRef();
             return S_OK;
         }
-        if (pattern_ && tt::com_addref_safe(pattern_)) {
-            if (!tt_poke_copy(pRetVal, &pattern_, sizeof pattern_)) {
-                tt::com_release_safe(pattern_);
+        UiaSelfPin<UiaIAccessibleProvider> self_pin(this);
+        IUnknown *pat = pattern_;
+        if (pat && tt::com_addref_safe(pat)) {
+            if (!tt_poke_copy(pRetVal, &pat, sizeof pat)) {
+                tt::com_release_safe(pat);
                 return E_POINTER;
             }
         }
@@ -1997,10 +2013,12 @@ HRESULT WINAPI LegacyAccTearOff::GetIAccessible(IAccessible_uia_ **ppAccessible)
 {
     if (!ppAccessible || !tt_mem_writable(ppAccessible, sizeof *ppAccessible)) return E_POINTER;
     *ppAccessible = nullptr;
-    if (!owner_->acc_) return S_OK;
-    if (!tt::com_addref_safe(owner_->acc_)) return E_FAIL;
-    if (!tt_poke_copy(ppAccessible, &owner_->acc_, sizeof owner_->acc_)) {
-        tt::com_release_safe(owner_->acc_);
+    UiaSelfPin<UiaIAccessibleProvider> self_pin(owner_);
+    IAccessible_uia_ *acc = owner_->acc_;
+    if (!acc) return S_OK;
+    if (!tt::com_addref_safe(acc)) return E_FAIL;
+    if (!tt_poke_copy(ppAccessible, &acc, sizeof acc)) {
+        tt::com_release_safe(acc);
         return E_POINTER;
     }
     return S_OK;
@@ -3184,7 +3202,7 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
     for (size_t i = 0; i < ds->targets.size(); ++i) {
         UiaEventSub *sub = ds->targets[i];
         ds->next = i;
-        if (sub->c_callback) {
+        if (sub->c_callback && tt_code_callable((const void *)sub->c_callback)) {
             SAFEARRAY *req_sa = nullptr;
             BSTR ts = nullptr;
             if (sender_node) build_single_node_cache(sender_node, sub->cache_props, &req_sa, &ts);
@@ -3664,13 +3682,34 @@ public:
         *cnt = 0;
         size_t n = children_.size();
         if (n == 0) return S_OK;
+        UiaSelfPin<ComMultiCondition> self_pin(this);
         size_t nb = n * sizeof(IUIAutomationCondition_ *);
         auto *buf = (IUIAutomationCondition_ **)tt_CoTaskMemAlloc(nb);
         if (!buf) return E_OUTOFMEMORY;
         memset(buf, 0, nb);
+        struct NativeArrState {
+            IUIAutomationCondition_ **buf;
+            size_t done;
+        };
+        auto *st = new (std::nothrow) NativeArrState{ buf, 0 };
+        if (!st) { tt_CoTaskMemFree(buf); return E_OUTOFMEMORY; }
+        tt::UnwindUndo arr_undo(st, [](void *p) {
+            auto *s = static_cast<NativeArrState *>(p);
+            IUIAutomationCondition_ **b = s->buf;
+            size_t d = s->done;
+            delete s;
+            for (size_t k = 0; k < d; ++k) tt::com_release_safe(b[k]);
+            tt_CoTaskMemFree(b);
+        });
         for (size_t i = 0; i < n; ++i) {
-            if (children_[i] && tt::com_addref_safe(children_[i])) buf[i] = children_[i];
+            IUIAutomationCondition_ *ch = children_[i];
+            if (ch && tt::com_addref_safe(ch)) {
+                buf[i] = ch;
+                st->done = i + 1;
+            }
         }
+        arr_undo.end();
+        delete st;
         int nc = (int)n;
         if (!uia_poke(arr, buf) || !uia_poke(cnt, nc)) {
             IUIAutomationCondition_ **z = nullptr;
@@ -3685,12 +3724,15 @@ public:
     {
         if (!sa_out || !tt_mem_writable(sa_out, sizeof *sa_out)) return E_POINTER;
         *sa_out = nullptr;
+        UiaSelfPin<ComMultiCondition> self_pin(this);
         SAFEARRAY *sa = sa_create_vec(VT_UNKNOWN, 0, (ULONG)children_.size());
         if (!sa) return E_OUTOFMEMORY;
+        tt::UnwindUndo sa_undo(sa, [](void *p) { sa_destroy(static_cast<SAFEARRAY *>(p)); });
         for (size_t i = 0; i < children_.size(); ++i) {
             LONG idx = (LONG)i;
             sa_put_elem(sa, &idx, children_[i]);
         }
+        sa_undo.end();
         if (!uia_poke(sa_out, sa)) {
             sa_destroy(sa);
             return E_POINTER;
@@ -3718,9 +3760,11 @@ public:
     {
         if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER;
         *c = nullptr;
-        if (child_ && tt::com_addref_safe(child_)) {
-            if (!uia_poke(c, child_)) {
-                tt::com_release_safe(child_);
+        UiaSelfPin<ComNotCondition> self_pin(this);
+        IUIAutomationCondition_ *ch = child_;
+        if (ch && tt::com_addref_safe(ch)) {
+            if (!uia_poke(c, ch)) {
+                tt::com_release_safe(ch);
                 return E_POINTER;
             }
         }
@@ -3818,20 +3862,6 @@ bool eval_com_condition(void *hnode, IUIAutomationCondition_ *cond, int depth)
     return false;
 }
 
-template <class T> struct UiaSelfPin {
-    T *p;
-    tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit UiaSelfPin(T *x)
-        : p(x), undo(nullptr, [](void *v) { static_cast<T *>(v)->Release(); })
-    {
-        p->AddRef();
-        undo.held(p);
-    }
-    __attribute__((always_inline)) ~UiaSelfPin() { undo.end(); p->Release(); }
-    UiaSelfPin(const UiaSelfPin &) = delete;
-    UiaSelfPin &operator=(const UiaSelfPin &) = delete;
-};
-
 class ComCacheRequest final : public tt::Com<ComCacheRequest, IUIAutomationCacheRequest_> {
 public:
     mutable pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
@@ -3839,15 +3869,21 @@ public:
     std::vector<int> patterns;
     int scope = Scope_Element;
     int mode = 1; /* AutomationElementMode_Full */
-    tt::ComBox<IUIAutomationCondition_> filter_;
+    tt::ComBoxNode<IUIAutomationCondition_> *filter_ = nullptr;
+
+    static void unref_filter_node(void *p)
+    {
+        if (p) static_cast<tt::ComBoxNode<IUIAutomationCondition_> *>(p)->release();
+    }
 
     explicit ComCacheRequest(IUIAutomationCondition_ *f)
         : filter_(tt::ComBoxNode<IUIAutomationCondition_>::adopt(f)) {}
     ~ComCacheRequest()
     {
-        tt::ComBox<IUIAutomationCondition_> old = std::move(filter_);
+        auto *old = filter_;
+        filter_ = nullptr;
         pthread_mutex_destroy(&mu_);
-        old.reset();
+        if (old) old->release();
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -3872,25 +3908,28 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
-        std::vector<int> p_copy, pat_copy;
-        int sc = Scope_Element, md = 1;
-        tt::ComBox<IUIAutomationCondition_> fsnap;
+        UiaSelfPin<ComCacheRequest> self_pin(this);
+        tt::ComBoxNode<IUIAutomationCondition_> *fnode = nullptr;
         {
             tt::ScopedLock g(mu_);
-            p_copy = props;
-            pat_copy = patterns;
-            sc = scope;
-            md = mode;
-            fsnap = filter_;
+            if (filter_) { filter_->pin(); fnode = filter_; }
         }
         IUIAutomationCondition_ *fclone = nullptr;
-        if (fsnap && tt::com_addref_safe(fsnap.get())) fclone = fsnap.get();
+        if (fnode) {
+            tt::UnwindUndo f_undo(fnode, unref_filter_node);
+            if (tt::com_addref_safe(fnode->ptr)) fclone = fnode->ptr;
+            f_undo.end();
+            fnode->release();
+        }
         ComCacheRequest *c = new (std::nothrow) ComCacheRequest(fclone);
         if (!c) { tt::com_release_safe(fclone); return E_OUTOFMEMORY; }
-        c->props = std::move(p_copy);
-        c->patterns = std::move(pat_copy);
-        c->scope = sc;
-        c->mode = md;
+        {
+            tt::ScopedLock g(mu_);
+            c->props = props;
+            c->patterns = patterns;
+            c->scope = scope;
+            c->mode = mode;
+        }
         IUIAutomationCacheRequest_ *res = c;
         if (!uia_poke(out, res)) { c->Release(); return E_POINTER; }
         return S_OK;
@@ -3914,11 +3953,18 @@ public:
     {
         if (!f || !tt_mem_writable(f, sizeof *f)) return E_POINTER;
         *f = nullptr;
-        tt::ComBox<IUIAutomationCondition_> snap;
-        { tt::ScopedLock g(mu_); snap = filter_; }
-        if (snap && tt::com_addref_safe(snap.get())) {
-            IUIAutomationCondition_ *fp = snap.get();
-            if (!uia_poke(f, fp)) { tt::com_release_safe(fp); return E_POINTER; }
+        tt::ComBoxNode<IUIAutomationCondition_> *fnode = nullptr;
+        {
+            tt::ScopedLock g(mu_);
+            if (filter_) { filter_->pin(); fnode = filter_; }
+        }
+        if (fnode) {
+            tt::UnwindUndo f_undo(fnode, unref_filter_node);
+            IUIAutomationCondition_ *fp = fnode->ptr;
+            bool ok = tt::com_addref_safe(fp);
+            f_undo.end();
+            fnode->release();
+            if (ok && !uia_poke(f, fp)) { tt::com_release_safe(fp); return E_POINTER; }
         }
         return S_OK;
     }
@@ -3931,15 +3977,15 @@ public:
         HRESULT qhr = E_FAIL;
         { tt::AppCall app; qhr = f->QueryInterface(IID_IUIAutomationCondition_, (void **)&ci); }
         if (qhr != S_OK || !ci) return E_FAIL;
-        tt::ComBox<IUIAutomationCondition_> next(tt::ComBoxNode<IUIAutomationCondition_>::adopt(ci));
+        auto *next = tt::ComBoxNode<IUIAutomationCondition_>::adopt(ci);
         if (!next) return E_OUTOFMEMORY;
-        tt::ComBox<IUIAutomationCondition_> old;
+        tt::ComBoxNode<IUIAutomationCondition_> *old = nullptr;
         {
             tt::ScopedLock g(mu_);
-            old = std::move(filter_);
-            filter_ = std::move(next);
+            old = filter_;
+            filter_ = next;
         }
-        old.reset();
+        if (old) old->release();
         return S_OK;
     }
     HRESULT WINAPI get_AutomationElementMode(int *m) override
@@ -6957,6 +7003,7 @@ static WINAPI HRESULT tt_UiaDisconnectAllProviders(void)
 
 static WINAPI void tt_UiaRegisterProviderCallback(UiaProviderCallback_ pCallback)
 {
+    if (pCallback && !tt_code_callable((const void *)pCallback)) return;
     pthread_mutex_lock(&g_uia_lock);
     g_provider_callback = pCallback;
     pthread_mutex_unlock(&g_uia_lock);
@@ -6968,7 +7015,7 @@ static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallb
     if (!huiaevent || !tt_mem_writable(huiaevent, sizeof *huiaevent))
         return E_INVALIDARG;
     *huiaevent = nullptr;
-    if (!huianode || !callback || !cache_req || !tt_mem_readable(cache_req, sizeof *cache_req))
+    if (!huianode || !callback || !tt_code_callable((const void *)callback) || !cache_req || !tt_mem_readable(cache_req, sizeof *cache_req))
         return E_INVALIDARG;
     if (prop_ids_count < 0 || prop_ids_count > 512) return E_INVALIDARG;
     if (prop_ids_count > 0 && (!prop_ids || !tt_mem_readable(prop_ids, (size_t)prop_ids_count * sizeof(int))))

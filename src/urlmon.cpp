@@ -40,7 +40,9 @@
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/guest_probe.h"
+#include "util/io_threads.h"
 #include "util/unwind_undo.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/k32_alloc.h"
 #include "util/reg_list.h"
 #include "util/token_serial.h"
@@ -838,6 +840,121 @@ struct ComPin {
     ComPin(const ComPin &) = delete;
     ComPin &operator=(const ComPin &) = delete;
 };
+
+/* Guest-heap staging buffer guarded by UnwindUndo(tt_heap_free) for outbound guest COM calls
+ * (avoids host .rodata/STL pointers > 2 GiB on non-LAA i386 and SEH unwind leaks). */
+struct GuestBuf {
+    void *p = nullptr;
+    tt::UnwindUndo undo_;
+    static void drop(void *x) { if (x) tt_heap_free(x); }
+    __attribute__((always_inline)) GuestBuf() : undo_(nullptr, drop) {}
+    __attribute__((always_inline)) ~GuestBuf() { reset(); }
+    void *alloc(size_t n)
+    {
+        reset();
+        p = tt_heap_alloc(n ? n : 1, false);
+        if (p) undo_.held(p);
+        return p;
+    }
+    void *copy(const void *src, size_t n)
+    {
+        if (!alloc(n)) return nullptr;
+        if (n && src) memcpy(p, src, n);
+        return p;
+    }
+    WCHAR *set_w(const char16_t *s, size_t n)
+    {
+        size_t bytes = 0;
+        if (!tt::checked_mul(n + 1, sizeof(WCHAR), &bytes)) return nullptr;
+        auto *w = static_cast<WCHAR *>(alloc(bytes));
+        if (!w) return nullptr;
+        if (n && s) memcpy(w, s, n * sizeof(WCHAR));
+        w[n] = 0;
+        return w;
+    }
+    WCHAR *set_w(const std::u16string &s) { return set_w(s.data(), s.size()); }
+    WCHAR *set_w_lit(const char16_t *s) { return set_w(s, s ? std::char_traits<char16_t>::length(s) : 0); }
+    char *set_a(const std::string &s)
+    {
+        auto *a = static_cast<char *>(alloc(s.size() + 1));
+        if (!a) return nullptr;
+        if (!s.empty()) memcpy(a, s.data(), s.size());
+        a[s.size()] = 0;
+        return a;
+    }
+    void reset()
+    {
+        void *old = p;
+        p = nullptr;
+        undo_.held(nullptr);
+        if (old) tt_heap_free(old);
+    }
+    WCHAR *w() const noexcept { return static_cast<WCHAR *>(p); }
+    char *a() const noexcept { return static_cast<char *>(p); }
+    GuestBuf(const GuestBuf &) = delete;
+    GuestBuf &operator=(const GuestBuf &) = delete;
+};
+
+static HRESULT um_bsc_progress(IBindStatusCallback_ *bsc, ULONG prog, ULONG maxp, ULONG code, const char16_t *s, size_t n)
+{
+    if (!bsc || !tt_probe_com_slots(bsc, { 6 }, false)) return S_OK;
+    GuestBuf gs;
+    const WCHAR *w = nullptr;
+    if (s) {
+        w = gs.set_w(s, n);
+        if (!w) return E_OUTOFMEMORY_;
+    }
+    tt::AppCall app;
+    return bsc->OnProgress(prog, maxp, code, w);
+}
+static inline HRESULT um_bsc_progress(IBindStatusCallback_ *bsc, ULONG prog, ULONG maxp, ULONG code, const std::u16string &s)
+{
+    return um_bsc_progress(bsc, prog, maxp, code, s.data(), s.size());
+}
+static inline HRESULT um_bsc_progress_lit(IBindStatusCallback_ *bsc, ULONG prog, ULONG maxp, ULONG code, const char16_t *lit)
+{
+    return um_bsc_progress(bsc, prog, maxp, code, lit, lit ? std::char_traits<char16_t>::length(lit) : 0);
+}
+static HRESULT um_bsc_stop(IBindStatusCallback_ *bsc, HRESULT hr, const std::u16string &res)
+{
+    if (!bsc || !tt_probe_com_slots(bsc, { 7 }, false)) return S_OK;
+    GuestBuf gs;
+    const WCHAR *w = nullptr;
+    if (!res.empty()) {
+        w = gs.set_w(res);
+        if (!w) return E_OUTOFMEMORY_;
+    }
+    tt::AppCall app;
+    return bsc->OnStopBinding(hr, w);
+}
+static HRESULT um_mp_put(IMonikerProp_um *mp, DWORD prop, const std::u16string &val)
+{
+    if (!mp || !tt_probe_com_slots(mp, { 3 }, false)) return E_FAIL_;
+    GuestBuf gs;
+    WCHAR *w = gs.set_w(val);
+    if (!w) return E_OUTOFMEMORY_;
+    tt::AppCall app;
+    return mp->PutProperty(prop, w);
+}
+static HRESULT um_hn_begin(IHttpNegotiate_um *hn, const std::u16string &url, WCHAR **extra)
+{
+    if (!hn || !tt_probe_com_slots(hn, { 3 }, false)) return E_FAIL_;
+    GuestBuf gu, ge;
+    WCHAR *wu = gu.set_w(url);
+    WCHAR *we = ge.set_w_lit(u"");
+    if (!wu || !we) return E_OUTOFMEMORY_;
+    tt::AppCall app;
+    return hn->BeginningTransaction(wu, we, 0, extra);
+}
+static HRESULT um_hn_resp(IHttpNegotiate_um *hn, DWORD status, const std::u16string &hdrs, WCHAR **extra)
+{
+    if (!hn || !tt_probe_com_slots(hn, { 4 }, false)) return E_FAIL_;
+    GuestBuf gh;
+    WCHAR *wh = gh.set_w(hdrs);
+    if (!wh) return E_OUTOFMEMORY_;
+    tt::AppCall app;
+    return hn->OnResponse(status, wh, nullptr, extra);
+}
 
 /* Safe guest string reading helpers */
 bool read_guest_wstr(const WCHAR *p, std::u16string &out, size_t max_len = MAX_URL_LEN)
@@ -2460,50 +2577,58 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
             tt::CallRefs self_ref;
             owner_->AddRef();
             self_ref.hold(owner_);
+            GuestBuf gtmp, graw;
+            if (!gtmp.alloc(256)) return E_OUTOFMEMORY_;
             DWORD hdr[7] = {};
             ULONG rd = 0;
             HRESULT hr;
-            { tt::AppCall app; hr = s->Read(hdr, sizeof(hdr), &rd); }
+            { tt::AppCall app; hr = s->Read(gtmp.p, sizeof(hdr), &rd); }
             if (FAILED(hr) || rd != sizeof(hdr)) return FAILED(hr) ? hr : E_FAIL_;
+            memcpy(hdr, gtmp.p, sizeof(hdr));
             DWORD prop_count = 0;
-            { tt::AppCall app; hr = s->Read(&prop_count, sizeof(prop_count), &rd); }
-            if (FAILED(hr) || rd != sizeof(prop_count) || prop_count > 32) return FAILED(hr) ? hr : E_FAIL_;
-            std::u16string raw;
+            { tt::AppCall app; hr = s->Read(gtmp.p, sizeof(prop_count), &rd); }
+            if (FAILED(hr) || rd != sizeof(prop_count)) return FAILED(hr) ? hr : E_FAIL_;
+            memcpy(&prop_count, gtmp.p, sizeof(prop_count));
+            if (prop_count > 32) return E_FAIL_;
+            size_t raw_n = 0;
             bool have_raw = false;
             for (DWORD i = 0; i < prop_count; i++) {
                 DWORD ph[2] = {};
-                { tt::AppCall app; hr = s->Read(ph, sizeof(ph), &rd); }
+                { tt::AppCall app; hr = s->Read(gtmp.p, sizeof(ph), &rd); }
                 if (FAILED(hr) || rd != sizeof(ph)) return FAILED(hr) ? hr : E_FAIL_;
+                memcpy(ph, gtmp.p, sizeof(ph));
                 DWORD prop_id = ph[0], prop_bytes = ph[1];
                 if (prop_bytes > 4u * 1024u * 1024u) return E_FAIL_;
                 if (prop_id == Uri_PROPERTY_RAW_URI_ && prop_bytes >= sizeof(WCHAR) && (prop_bytes % sizeof(WCHAR)) == 0) {
-                    size_t n = prop_bytes / sizeof(WCHAR);
-                    raw.resize(n);
-                    { tt::AppCall app; hr = s->Read(raw.data(), prop_bytes, &rd); }
+                    if (!graw.alloc(prop_bytes)) return E_OUTOFMEMORY_;
+                    { tt::AppCall app; hr = s->Read(graw.p, prop_bytes, &rd); }
                     if (FAILED(hr) || rd != prop_bytes) return FAILED(hr) ? hr : E_FAIL_;
-                    while (!raw.empty() && raw.back() == 0) raw.pop_back();
+                    raw_n = prop_bytes / sizeof(WCHAR);
+                    while (raw_n > 0 && graw.w()[raw_n - 1] == 0) raw_n--;
                     have_raw = true;
                 } else {
-                    BYTE skip[256];
                     DWORD rem = prop_bytes;
                     while (rem > 0) {
-                        DWORD chunk = rem < sizeof(skip) ? rem : (DWORD)sizeof(skip);
-                        { tt::AppCall app; hr = s->Read(skip, chunk, &rd); }
+                        DWORD chunk = rem < 256u ? rem : 256u;
+                        { tt::AppCall app; hr = s->Read(gtmp.p, chunk, &rd); }
                         if (FAILED(hr) || rd != chunk) return FAILED(hr) ? hr : E_FAIL_;
                         rem -= chunk;
                     }
                 }
             }
             if (!have_raw) return E_FAIL_;
+            std::u16string raw(reinterpret_cast<const char16_t *>(graw.w()), raw_n);
+            graw.reset();
+            gtmp.reset();
             ParsedUri parsed;
             hr = parse_uri(raw, hdr[3], parsed);
             if (FAILED(hr)) return hr;
             owner_->set_parsed(std::move(parsed));
             return S_OK;
         }
-        void collect_save_props(std::vector<DWORD> &out) const
+        size_t collect_save_props(DWORD out[10]) const
         {
-            out.clear();
+            size_t n = 0;
             const ParsedUri &u = owner_->u_;
             DWORD scheme = u.has(Uri_PROPERTY_SCHEME_) ? u.dw[Uri_PROPERTY_SCHEME_ - 15] : URL_SCHEME_UNKNOWN_;
             if (scheme == URL_SCHEME_HTTP_ || scheme == URL_SCHEME_FTP_ || scheme == URL_SCHEME_HTTPS_) {
@@ -2512,10 +2637,11 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
                     Uri_PROPERTY_PASSWORD_, Uri_PROPERTY_PATH_, Uri_PROPERTY_PORT_,
                     Uri_PROPERTY_QUERY_, Uri_PROPERTY_SCHEME_NAME_, Uri_PROPERTY_USER_NAME_
                 };
-                for (DWORD p : kOrder) if (u.has(p)) out.push_back(p);
+                for (DWORD p : kOrder) if (u.has(p)) out[n++] = p;
             } else if (u.has(Uri_PROPERTY_RAW_URI_)) {
-                out.push_back(Uri_PROPERTY_RAW_URI_);
+                out[n++] = Uri_PROPERTY_RAW_URI_;
             }
+            return n;
         }
         HRESULT save_impl(void *stm, bool for_marshal)
         {
@@ -2524,13 +2650,14 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
             tt::CallRefs self_ref;
             owner_->AddRef();
             self_ref.hold(owner_);
-            std::vector<DWORD> props;
-            collect_save_props(props);
+            DWORD props[10];
+            size_t nprops = collect_save_props(props);
             DWORD scheme = owner_->u_.has(Uri_PROPERTY_SCHEME_) ? owner_->u_.dw[Uri_PROPERTY_SCHEME_ - 15] : URL_SCHEME_UNKNOWN_;
             bool extra_empty_path = for_marshal && !owner_->u_.has(Uri_PROPERTY_PATH_) &&
                 (scheme == URL_SCHEME_HTTP_ || scheme == URL_SCHEME_FTP_ || scheme == URL_SCHEME_HTTPS_);
             uint64_t total = 8 * sizeof(DWORD);
-            for (DWORD p : props) {
+            for (size_t i = 0; i < nprops; i++) {
+                DWORD p = props[i];
                 if (p <= Uri_PROPERTY_USER_NAME_) {
                     const auto &sv = owner_->u_.str[p];
                     if (sv.size() > (0x7fffffffu / sizeof(WCHAR)) - 1u) return E_OUTOFMEMORY_;
@@ -2541,35 +2668,44 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
             }
             if (extra_empty_path) total += 3 * sizeof(DWORD);
             if (total > 0x7ffffffdu) return E_OUTOFMEMORY_;
+            GuestBuf gbuf;
             DWORD hdr[7] = { (DWORD)total + 2, 0, 0, owner_->u_.flags, 0, 0, 0 };
-            DWORD count = (DWORD)props.size() + (extra_empty_path ? 1u : 0u);
+            DWORD count = (DWORD)nprops + (extra_empty_path ? 1u : 0u);
             ULONG wr = 0;
             HRESULT hr;
-            { tt::AppCall app; hr = s->Write(hdr, sizeof(hdr), &wr); }
+            if (!gbuf.copy(hdr, sizeof(hdr))) return E_OUTOFMEMORY_;
+            { tt::AppCall app; hr = s->Write(gbuf.p, sizeof(hdr), &wr); }
             if (hr < 0) return hr;
-            { tt::AppCall app; hr = s->Write(&count, sizeof(count), &wr); }
+            if (!gbuf.copy(&count, sizeof(count))) return E_OUTOFMEMORY_;
+            { tt::AppCall app; hr = s->Write(gbuf.p, sizeof(count), &wr); }
             if (hr < 0) return hr;
-            for (DWORD p : props) {
+            for (size_t i = 0; i < nprops; i++) {
+                DWORD p = props[i];
                 if (p <= Uri_PROPERTY_USER_NAME_) {
                     const auto &sv = owner_->u_.str[p];
                     DWORD pb = (DWORD)((sv.size() + 1) * sizeof(WCHAR));
                     DWORD ph[2] = { p, pb };
-                    { tt::AppCall app; hr = s->Write(ph, sizeof(ph), &wr); }
+                    if (!gbuf.copy(ph, sizeof(ph))) return E_OUTOFMEMORY_;
+                    { tt::AppCall app; hr = s->Write(gbuf.p, sizeof(ph), &wr); }
                     if (hr < 0) return hr;
-                    { tt::AppCall app; hr = s->Write(sv.c_str(), pb, &wr); }
+                    if (!gbuf.set_w(sv)) return E_OUTOFMEMORY_;
+                    { tt::AppCall app; hr = s->Write(gbuf.p, pb, &wr); }
                     if (hr < 0) return hr;
                 } else {
                     DWORD ph[3] = { p, sizeof(DWORD), owner_->u_.dw[p - 15] };
-                    { tt::AppCall app; hr = s->Write(ph, sizeof(ph), &wr); }
+                    if (!gbuf.copy(ph, sizeof(ph))) return E_OUTOFMEMORY_;
+                    { tt::AppCall app; hr = s->Write(gbuf.p, sizeof(ph), &wr); }
                     if (hr < 0) return hr;
                 }
             }
             if (extra_empty_path) {
                 static const WCHAR kSlash[2] = { '/', 0 };
                 DWORD ph[2] = { Uri_PROPERTY_PATH_, (DWORD)sizeof(kSlash) };
-                { tt::AppCall app; hr = s->Write(ph, sizeof(ph), &wr); }
+                if (!gbuf.copy(ph, sizeof(ph))) return E_OUTOFMEMORY_;
+                { tt::AppCall app; hr = s->Write(gbuf.p, sizeof(ph), &wr); }
                 if (hr < 0) return hr;
-                { tt::AppCall app; hr = s->Write(kSlash, (DWORD)sizeof(kSlash), &wr); }
+                if (!gbuf.copy(kSlash, sizeof(kSlash))) return E_OUTOFMEMORY_;
+                { tt::AppCall app; hr = s->Write(gbuf.p, (DWORD)sizeof(kSlash), &wr); }
                 if (hr < 0) return hr;
             }
             return S_OK;
@@ -2577,13 +2713,14 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
         HRESULT WINAPI Save(void *stm, BOOL) override { return save_impl(stm, false); }
         uint64_t size_max_impl(bool for_marshal) const
         {
-            std::vector<DWORD> props;
-            collect_save_props(props);
+            DWORD props[10];
+            size_t nprops = collect_save_props(props);
             DWORD scheme = owner_->u_.has(Uri_PROPERTY_SCHEME_) ? owner_->u_.dw[Uri_PROPERTY_SCHEME_ - 15] : URL_SCHEME_UNKNOWN_;
             bool extra_empty_path = for_marshal && !owner_->u_.has(Uri_PROPERTY_PATH_) &&
                 (scheme == URL_SCHEME_HTTP_ || scheme == URL_SCHEME_FTP_ || scheme == URL_SCHEME_HTTPS_);
             uint64_t written = 8 * sizeof(DWORD);
-            for (DWORD p : props) {
+            for (size_t i = 0; i < nprops; i++) {
+                DWORD p = props[i];
                 if (p <= Uri_PROPERTY_USER_NAME_)
                     written += 2 * sizeof(DWORD) + (uint64_t)(owner_->u_.str[p].size() + 1) * sizeof(WCHAR);
                 else
@@ -2641,9 +2778,11 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
             uint64_t psize = owner_->pstm_.size_max_impl(true);
             if (psize > 0x7fffffffu - 2 * sizeof(DWORD)) return E_OUTOFMEMORY_;
             DWORD mhdr[2] = { (DWORD)(psize + 2 * sizeof(DWORD)), dwDestContext };
+            GuestBuf gmhdr;
+            if (!gmhdr.copy(mhdr, sizeof(mhdr))) return E_OUTOFMEMORY_;
             ULONG wr = 0;
             HRESULT hr;
-            { tt::AppCall app; hr = s->Write(mhdr, sizeof(mhdr), &wr); }
+            { tt::AppCall app; hr = s->Write(gmhdr.p, sizeof(mhdr), &wr); }
             if (FAILED(hr)) return hr;
             return owner_->pstm_.save_impl(pStm, true);
         }
@@ -2656,11 +2795,12 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
             tt::CallRefs self_ref;
             owner_->AddRef();
             self_ref.hold(owner_);
-            DWORD mhdr[2] = {};
+            GuestBuf gmhdr;
+            if (!gmhdr.alloc(2 * sizeof(DWORD))) return E_OUTOFMEMORY_;
             ULONG rd = 0;
             HRESULT hr;
-            { tt::AppCall app; hr = s->Read(mhdr, sizeof(mhdr), &rd); }
-            if (FAILED(hr) || rd != sizeof(mhdr)) return FAILED(hr) ? hr : E_FAIL_;
+            { tt::AppCall app; hr = s->Read(gmhdr.p, 2 * sizeof(DWORD), &rd); }
+            if (FAILED(hr) || rd != 2 * sizeof(DWORD)) return FAILED(hr) ? hr : E_FAIL_;
             hr = owner_->pstm_.Load(pStm);
             if (FAILED(hr)) return hr;
             return owner_->QueryInterface(riid, ppv);
@@ -5277,12 +5417,21 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
     std::u16string cur_url_;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cont_cv_ = PTHREAD_COND_INITIALIZER;
-    std::vector<pthread_t> cont_tids_;
+    std::vector<pid_t> cont_tids_;
 
+    void drop_ended_cont_locked()
+    {
+        for (size_t i = 0; i < cont_tids_.size(); ) {
+            if (tt_thread_tid_stopped(cont_tids_[i], false))
+                cont_tids_.erase(cont_tids_.begin() + (ptrdiff_t)i);
+            else
+                i++;
+        }
+    }
     bool has_other_cont_locked() const
     {
-        pthread_t self = pthread_self();
-        for (pthread_t t : cont_tids_) if (!pthread_equal(t, self)) return true;
+        pid_t self = tt_current()->tid;
+        for (pid_t t : cont_tids_) if (t != self) return true;
         return false;
     }
     ComSlot<tt::IUnknown> inner_unk_;
@@ -5584,10 +5733,10 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
     static void unwind_continue(void *p)
     {
         auto *self_obj = static_cast<BindProtocolObj *>(p);
-        pthread_t self = pthread_self();
+        pid_t self = tt_current()->tid;
         pthread_mutex_lock(&self_obj->mu_);
         for (size_t i = self_obj->cont_tids_.size(); i > 0; i--) {
-            if (pthread_equal(self_obj->cont_tids_[i - 1], self)) {
+            if (self_obj->cont_tids_[i - 1] == self) {
                 self_obj->cont_tids_.erase(self_obj->cont_tids_.begin() + (ptrdiff_t)(i - 1));
                 break;
             }
@@ -5604,7 +5753,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
          * aggregated protocol immediately before Continue() returns. */
         IInternetProtocol_um *raw = nullptr;
         ComPin<tt::IUnknown> iu;
-        pthread_t self = pthread_self();
+        pid_t self = tt_current()->tid;
         pthread_mutex_lock(&mu_);
         raw = inner_.get();
         if (raw) {
@@ -5623,7 +5772,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             }
             pthread_mutex_lock(&mu_);
             for (size_t i = cont_tids_.size(); i > 0; i--) {
-                if (pthread_equal(cont_tids_[i - 1], self)) {
+                if (cont_tids_[i - 1] == self) {
                     cont_tids_.erase(cont_tids_.begin() + (ptrdiff_t)(i - 1));
                     break;
                 }
@@ -5858,7 +6007,10 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         PROTOCOLFILTERDATA_um pfd = {};
         pfd.cbSize = sizeof(pfd);
         pfd.pProtocol = static_cast<IInternetProtocol_um *>(shim);
-        { tt::AppCall app; hr = sp_fp->Start((const WCHAR *)mime_u16.c_str(), shim->sink_iface(), &bi_to_, PI_FILTER_MODE_ | PI_FORCE_ASYNC_, (ULONG_PTR)&pfd); }
+        GuestBuf gmime;
+        WCHAR *gmime_w = gmime.set_w(mime_u16);
+        if (!gmime_w) return false;
+        { tt::AppCall app; hr = sp_fp->Start(gmime_w, shim->sink_iface(), &bi_to_, PI_FILTER_MODE_ | PI_FORCE_ASYNC_, (ULONG_PTR)&pfd); }
         if (FAILED(hr)) {
             ComPin<IInternetProtocol_um> drop_fp;
             ComPin<IInternetProtocolSink_um> drop_fs;
@@ -5880,7 +6032,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             { tt::AppCall app; os->ReportProgress(25 /* BINDSTATUS_LOADINGMIMEHANDLER */, nullptr); }
             if (from_verified) {
                 tt::AppCall app;
-                os->ReportProgress(13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (const WCHAR *)mime_u16.c_str());
+                os->ReportProgress(13 /* BINDSTATUS_MIMETYPEAVAILABLE */, gmime_w);
             }
         }
         return true;
@@ -6028,10 +6180,22 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
                     local_sniff, local_len,
                     prop_copy.empty() ? nullptr : (const WCHAR *)prop_copy.c_str(),
                     0, &sniffed, 0);
-                const WCHAR *report_mime = (SUCCEEDED(mhr) && sniffed) ? sniffed :
-                                           (prop_copy.empty() ? nullptr : (const WCHAR *)prop_copy.c_str());
-                if (report_mime && com_vtbl_ok(s.get(), 5)) { tt::AppCall app; s->ReportProgress(13 /* BINDSTATUS_MIMETYPEAVAILABLE */, report_mime); }
+                std::u16string().swap(url_copy);
+                GuestBuf gmime;
+                const WCHAR *report_mime = nullptr;
+                if (SUCCEEDED(mhr) && sniffed) {
+                    report_mime = sniffed;
+                } else if (!prop_copy.empty()) {
+                    report_mime = gmime.set_w(prop_copy);
+                }
+                std::u16string().swap(prop_copy);
+                {
+                    tt::UnwindUndo sn_free(sniffed, [](void *p) { if (p) tt_CoTaskMemFree(p); });
+                    if (report_mime && com_vtbl_ok(s.get(), 5)) { tt::AppCall app; s->ReportProgress(13 /* BINDSTATUS_MIMETYPEAVAILABLE */, report_mime); }
+                    sn_free.end();
+                }
                 if (sniffed) tt_CoTaskMemFree(sniffed);
+                gmime.reset();
                 return call_outer_report_data(s.get(), out_bscf, prog, maxp);
             }
 
@@ -6089,10 +6253,14 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         if (already) return E_FAIL_;
 
         if (can_redirect) {
+            GuestBuf gres;
+            WCHAR *gres_w = gres.set_w(res_copy);
+            std::u16string().swap(res_copy);
+            if (!gres_w) return E_OUTOFMEMORY_;
             if (rcb && com_vtbl_ok(rcb.get(), 4)) {
                 int16_t cancel = 0;
                 HRESULT rhr = E_FAIL_;
-                { tt::AppCall app; rhr = rcb->Redirect((const WCHAR *)res_copy.c_str(), &cancel); }
+                { tt::AppCall app; rhr = rcb->Redirect(gres_w, &cancel); }
                 if (FAILED(rhr) || cancel != 0) {
                     pthread_mutex_lock(&mu_);
                     reported_result_ = true;
@@ -6101,7 +6269,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
                     HRESULT rr; { tt::AppCall app; rr = s->ReportResult(hr, err, res); } return rr;
                 }
             }
-            if (com_vtbl_ok(s.get(), 5)) { tt::AppCall app; s->ReportProgress(3 /* BINDSTATUS_REDIRECTING */, (const WCHAR *)res_copy.c_str()); }
+            if (com_vtbl_ok(s.get(), 5)) { tt::AppCall app; s->ReportProgress(3 /* BINDSTATUS_REDIRECTING */, gres_w); }
 
             /* Tear down old protocol completely (including inner_unk_ so destructor runs before restart) */
             {
@@ -6114,8 +6282,11 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             FilterProtocolShim *o_shim = nullptr;
             std::vector<SwitchCopy *> o_copies;
             pthread_mutex_lock(&mu_);
-            while (has_other_cont_locked())
-                pthread_cond_wait(&cont_cv_, &mu_);
+            while (has_other_cont_locked() && !tt_process_only_exiter()) {
+                drop_ended_cont_locked();
+                if (!has_other_cont_locked()) break;
+                tt_cond_wait_look(&cont_cv_, &mu_);
+            }
             o_fp.hold(filter_proto_.take_node());
             o_fs.hold(filter_sink_.take_node());
             o_shim = filter_shim_; filter_shim_ = nullptr;
@@ -6131,11 +6302,12 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             proposed_mime_.clear();
             pthread_mutex_unlock(&mu_);
             for (SwitchCopy *sc : o_copies) delete sc;
+            std::vector<SwitchCopy *>().swap(o_copies);
             o_fp.reset(); o_fs.reset();
             if (o_shim) { o_shim->detach(); o_shim->Release(); }
             o_in.reset(); o_unk.reset();
 
-            HRESULT rshr = start_internal((const WCHAR *)res_copy.c_str(), nullptr, s.get(), bi.get(), gpi, 0, true);
+            HRESULT rshr = start_internal(gres_w, nullptr, s.get(), bi.get(), gpi, 0, true);
             if (FAILED(rshr)) {
                 bool need_rep = false;
                 pthread_mutex_lock(&mu_);
@@ -6279,11 +6451,18 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         pthread_mutex_unlock(&mu_);
         old_in.reset(); old_agg.reset(); old_s.reset(); old_bi.reset();
 
-        std::u16string clsid_str = tt_guid_format_w(clsid);
+        GuestBuf gu, gclsid;
+        if (!gu.set_w(u)) return E_OUTOFMEMORY_;
+        std::u16string().swap(u);
+        {
+            std::u16string clsid_str = tt_guid_format_w(clsid);
+            if (!gclsid.set_w(clsid_str)) return E_OUTOFMEMORY_;
+        }
         if (tt_probe_com_slots(pOIProtSink, { 4 }, false)) {
             tt::AppCall app;
-            pOIProtSink->ReportProgress(20 /* BINDSTATUS_PROTOCOLCLASSID */, (const WCHAR *)clsid_str.c_str());
+            pOIProtSink->ReportProgress(20 /* BINDSTATUS_PROTOCOLCLASSID */, gclsid.w());
         }
+        gclsid.reset();
 
         if (!is_redirect && pr != 0 && raw_qtarget) {
             IInternetPriority_um *ip = nullptr;
@@ -6306,7 +6485,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
                 IUri_ *use_uri = pUri;
                 IUri_ *created_uri = nullptr;
                 if (!use_uri) {
-                    if (SUCCEEDED(tt_CreateUri((const WCHAR *)u.c_str(), Uri_CREATE_FILE_USE_DOS_PATH_, 0, &created_uri)) && created_uri) {
+                    if (SUCCEEDED(tt_CreateUri(gu.w(), Uri_CREATE_FILE_USE_DOS_PATH_, 0, &created_uri)) && created_uri) {
                         refs.hold(created_uri);
                         use_uri = created_uri;
                     }
@@ -6317,7 +6496,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
                     hr = proto_ex->StartEx(use_uri, &sink_to_, &bi_to_, inner_pi, dwReserved);
                 } else if (raw_proto && tt_probe_com_slots(raw_proto, { 3 }, false)) {
                     tt::AppCall app;
-                    hr = raw_proto->Start((const WCHAR *)u.c_str(), &sink_to_, &bi_to_, inner_pi, dwReserved);
+                    hr = raw_proto->Start(gu.w(), &sink_to_, &bi_to_, inner_pi, dwReserved);
                 } else {
                     hr = E_FAIL_;
                 }
@@ -6327,14 +6506,14 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
                 refs.undo(proto_ex);
                 if (raw_proto && tt_probe_com_slots(raw_proto, { 3 }, false)) {
                     tt::AppCall app;
-                    hr = raw_proto->Start((const WCHAR *)u.c_str(), &sink_to_, &bi_to_, grfPI & PI_FORCE_ASYNC_, dwReserved);
+                    hr = raw_proto->Start(gu.w(), &sink_to_, &bi_to_, grfPI & PI_FORCE_ASYNC_, dwReserved);
                 } else {
                     hr = E_FAIL_;
                 }
             }
         } else if (raw_proto && tt_probe_com_slots(raw_proto, { 3 }, false)) {
             tt::AppCall app;
-            hr = raw_proto->Start((const WCHAR *)u.c_str(), &sink_to_, &bi_to_, grfPI & PI_FORCE_ASYNC_, dwReserved);
+            hr = raw_proto->Start(gu.w(), &sink_to_, &bi_to_, grfPI & PI_FORCE_ASYNC_, dwReserved);
         } else {
             hr = E_FAIL_;
         }
@@ -6459,8 +6638,11 @@ public:
         FilterProtocolShim *old_shim = nullptr;
         std::vector<SwitchCopy *> old_copies;
         pthread_mutex_lock(&mu_);
-        while (has_other_cont_locked())
-            pthread_cond_wait(&cont_cv_, &mu_);
+        while (has_other_cont_locked() && !tt_process_only_exiter()) {
+            drop_ended_cont_locked();
+            if (!has_other_cont_locked()) break;
+            tt_cond_wait_look(&cont_cv_, &mu_);
+        }
         terminated_ = true;
         old_fp.hold(filter_proto_.take_node());
         old_fs.hold(filter_sink_.take_node());
@@ -7601,7 +7783,8 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
             AddRef();
             in_callback_++;
             cb_undo.held(this);
-            { tt::AppCall app; phr = target->OnProgress(0, 0, out_code, text.empty() ? (const WCHAR *)u"" : (const WCHAR *)text.c_str()); }
+            phr = text.empty() ? um_bsc_progress_lit(target, 0, 0, out_code, u"")
+                               : um_bsc_progress(target, 0, 0, out_code, text);
             cb_undo.back();
             in_callback_--;
             cb_undo.end();
@@ -7627,9 +7810,9 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
             tt::CallRefs refs;
             if (want_file_ && !cache_file_.empty()) {
                 if (is_last) {
-                    if (tt_probe_com_slots(target, { 6 }, false)) { tt::AppCall app; target->OnProgress(sz, sz, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_.c_str()); }
+                    um_bsc_progress(target, sz, sz, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, url_);
                 } else if (!sent_dl_progress) {
-                    if (tt_probe_com_slots(target, { 6 }, false)) { tt::AppCall app; target->OnProgress(sz, maxp, 5 /* BINDSTATUS_DOWNLOADINGDATA */, (const WCHAR *)url_.c_str()); }
+                    um_bsc_progress(target, sz, maxp, 5 /* BINDSTATUS_DOWNLOADINGDATA */, url_);
                 }
                 if (!bind_->is_aborted()) {
                     FORMATETC_ fe = {};
@@ -7650,9 +7833,9 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
                 IStream_um *stm = build_delivery_stream(&sz);
                 if (stm) refs.hold(stm);
                 if (is_last) {
-                    if (tt_probe_com_slots(target, { 6 }, false)) { tt::AppCall app; target->OnProgress(sz, sz, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_.c_str()); }
+                    um_bsc_progress(target, sz, sz, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, url_);
                 } else if (!sent_dl_progress) {
-                    if (tt_probe_com_slots(target, { 6 }, false)) { tt::AppCall app; target->OnProgress(sz, maxp, 5 /* BINDSTATUS_DOWNLOADINGDATA */, (const WCHAR *)url_.c_str()); }
+                    um_bsc_progress(target, sz, maxp, 5 /* BINDSTATUS_DOWNLOADINGDATA */, url_);
                 }
                 if (stm && !bind_->is_aborted()) {
                     FORMATETC_ fe = {};
@@ -7684,16 +7867,16 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         if (bsc_ && tt_probe_com_slots(bsc_, { 6 }, false)) {
             if (!mime_sent_ && !direct_bind_ && !mime_.empty()) {
                 mime_sent_ = true;
-                tt::AppCall app; bsc_->OnProgress(0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (const WCHAR *)mime_.c_str());
+                um_bsc_progress(bsc_, 0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, mime_);
             }
-            { tt::AppCall app; bsc_->OnProgress(0, maxp, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_.c_str()); }
+            um_bsc_progress(bsc_, 0, maxp, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, url_);
             if (!cache_file_.empty() && !cache_sent_) {
                 cache_sent_ = true;
-                tt::AppCall app; bsc_->OnProgress(0, 0, 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, (const WCHAR *)cache_file_.c_str());
+                um_bsc_progress(bsc_, 0, 0, 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, cache_file_);
             }
             if (is_last) {
                 DWORD sz = ulong_size(body_->size());
-                tt::AppCall app; bsc_->OnProgress(sz, sz, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_.c_str());
+                um_bsc_progress(bsc_, sz, sz, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, url_);
             }
         }
         GUID clsid = {};
@@ -7701,9 +7884,13 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         if (!clsid_from_mime(mime_, &clsid)) {
             hr = (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */;
         } else {
-            std::u16string clsid_s = tt_guid_format_w(clsid);
+            GuestBuf gclsid;
+            {
+                std::u16string clsid_s = tt_guid_format_w(clsid);
+                gclsid.set_w(clsid_s);
+            }
             if (bsc_ && tt_probe_com_slots(bsc_, { 6 }, false)) {
-                { tt::AppCall app; bsc_->OnProgress(0, 0, 12 /* BINDSTATUS_CLASSIDAVAILABLE */, (const WCHAR *)clsid_s.c_str()); }
+                if (gclsid.w()) { tt::AppCall app; bsc_->OnProgress(0, 0, 12 /* BINDSTATUS_CLASSIDAVAILABLE */, gclsid.w()); }
                 { tt::AppCall app; bsc_->OnProgress(0, 0, 15 /* BINDSTATUS_BEGINSYNCOPERATION */, nullptr); }
             }
             auto cci = api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
@@ -7719,8 +7906,8 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
                 if (SUCCEEDED(mhr) && mp) {
                     refs.hold(mp, [](void *p) { tt::com_release_safe(static_cast<IMonikerProp_um *>(p)); });
                     if (tt_probe_com_slots(mp, { 3 }, false)) {
-                        if (!mime_.empty()) { tt::AppCall app; mp->PutProperty(0 /* MIMETYPEPROP */, (const WCHAR *)mime_.c_str()); }
-                        { tt::AppCall app; mp->PutProperty(2 /* CLASSIDPROP */, (const WCHAR *)clsid_s.c_str()); }
+                        if (!mime_.empty()) um_mp_put(mp, 0 /* MIMETYPEPROP */, mime_);
+                        if (gclsid.w()) { tt::AppCall app; mp->PutProperty(2 /* CLASSIDPROP */, gclsid.w()); }
                     }
                     refs.undo(mp);
                 }
@@ -7805,7 +7992,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
                 AddRef();
                 in_callback_++;
                 cb_undo.held(this);
-                { tt::AppCall app; bsc_->OnProgress(prog, maxp, 5 /* BINDSTATUS_DOWNLOADINGDATA */, (const WCHAR *)url_.c_str()); }
+                um_bsc_progress(bsc_, prog, maxp, 5 /* BINDSTATUS_DOWNLOADINGDATA */, url_);
                 cb_undo.back();
                 in_callback_--;
                 cb_undo.end();
@@ -7864,12 +8051,12 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
                 cb_undo.held(this);
                 if (!mime_sent_ && !direct_bind_ && !mime_.empty()) {
                     mime_sent_ = true;
-                    tt::AppCall app; bsc_->OnProgress(0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (const WCHAR *)mime_.c_str());
+                    um_bsc_progress(bsc_, 0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, mime_);
                 }
-                { tt::AppCall app; bsc_->OnProgress(0, maxp, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_.c_str()); }
+                um_bsc_progress(bsc_, 0, maxp, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, url_);
                 if (!cache_file_.empty() && !cache_sent_ && !bind_->is_aborted()) {
                     cache_sent_ = true;
-                    tt::AppCall app; bsc_->OnProgress(0, 0, 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, (const WCHAR *)cache_file_.c_str());
+                    um_bsc_progress(bsc_, 0, 0, 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, cache_file_);
                 }
                 cb_undo.back();
                 in_callback_--;
@@ -7900,18 +8087,18 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         if (!obj_mode_) {
             if (bsc_ && !bsc_stopped_) {
                 bsc_stopped_ = true;
-                if (tt_probe_com_slots(bsc_, { 7 }, false)) { tt::AppCall app; bsc_->OnStopBinding(hr, res.empty() ? nullptr : (const WCHAR *)res.c_str()); }
+                um_bsc_stop(bsc_, hr, res);
             }
         } else {
             if (storage_bsc_ && !storage_stopped_) {
                 storage_stopped_ = true;
-                if (tt_probe_com_slots(storage_bsc_, { 7 }, false)) { tt::AppCall app; storage_bsc_->OnStopBinding(hr, res.empty() ? nullptr : (const WCHAR *)res.c_str()); }
+                um_bsc_stop(storage_bsc_, hr, res);
             }
             if (!obj_created_ && FAILED(hr) && bsc_ && !bsc_stopped_) {
                 obj_created_ = true;
                 obj_hr_ = hr;
                 bsc_stopped_ = true;
-                if (tt_probe_com_slots(bsc_, { 7 }, false)) { tt::AppCall app; bsc_->OnStopBinding(hr, res.empty() ? nullptr : (const WCHAR *)res.c_str()); }
+                um_bsc_stop(bsc_, hr, res);
             }
         }
         IInternetProtocol_um *drop_proto = proto_;
@@ -7989,10 +8176,10 @@ public:
         if (storage_bsc_) {
             if (tt_probe_com_slots(storage_bsc_, { 3 }, false)) { tt::AppCall app; storage_bsc_->OnStartBinding(0xff, bind_); }
             if (tt_probe_com_slots(storage_bsc_, { 6 }, false)) {
-                if (!redirect_url_.empty()) { tt::AppCall app; storage_bsc_->OnProgress(0, 0, 3 /* BINDSTATUS_REDIRECTING */, (const WCHAR *)redirect_url_.c_str()); }
-                { tt::AppCall app; storage_bsc_->OnProgress(0, last_maxp_ ? last_maxp_ : sz, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str()); }
-                if (scheme_ == URL_SCHEME_FILE_ && !cache_file_.empty()) { tt::AppCall app; storage_bsc_->OnProgress(0, 0, 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, (const WCHAR *)cache_file_.c_str()); }
-                if (finish_now) { tt::AppCall app; storage_bsc_->OnProgress(sz, sz, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str()); }
+                if (!redirect_url_.empty()) um_bsc_progress(storage_bsc_, 0, 0, 3 /* BINDSTATUS_REDIRECTING */, redirect_url_);
+                um_bsc_progress(storage_bsc_, 0, last_maxp_ ? last_maxp_ : sz, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, url_str);
+                if (scheme_ == URL_SCHEME_FILE_ && !cache_file_.empty()) um_bsc_progress(storage_bsc_, 0, 0, 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, cache_file_);
+                if (finish_now) um_bsc_progress(storage_bsc_, sz, sz, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, url_str);
             }
             FORMATETC_ fe = {};
             fe.cfFormat = mime_clipformat(mime_);
@@ -8386,8 +8573,11 @@ static HRESULT bind_via_protocol(const std::u16string &url_str, IBindStatusCallb
 
     HRESULT shr = E_FAIL_;
     if (proto && tt_probe_com_slots(proto, { 3 }, false)) {
+        GuestBuf gu;
+        WCHAR *wu = gu.set_w(url_str);
+        if (!wu) return E_OUTOFMEMORY_;
         tt::AppCall app;
-        shr = proto->Start((const WCHAR *)url_str.c_str(), sink, sink->bind_info(), 0, 0);
+        shr = proto->Start(wu, sink, sink->bind_info(), 0, 0);
     }
     if (FAILED(shr) && shr != (HRESULT)0x8000000A /* E_PENDING */) {
         /* Win11: direct Start() failure delivers OnStopBinding(S_OK) while returning Start's error HR (unless aborted) */
@@ -8495,8 +8685,11 @@ static HRESULT bind_object_via_protocol(ttcom::IMoniker *moniker, ttcom::IBindCt
 
     HRESULT shr = E_FAIL_;
     if (proto && tt_probe_com_slots(proto, { 3 }, false)) {
+        GuestBuf gu;
+        WCHAR *wu = gu.set_w(url_str);
+        if (!wu) return E_OUTOFMEMORY_;
         tt::AppCall app;
-        shr = proto->Start((const WCHAR *)url_str.c_str(), sink, sink->bind_info(), 0, 0);
+        shr = proto->Start(wu, sink, sink->bind_info(), 0, 0);
     }
     if (FAILED(shr) && shr != (HRESULT)0x8000000A /* E_PENDING */) {
         if (!sink->is_done()) sink->force_stop(shr);
@@ -8555,9 +8748,8 @@ static HRESULT bind_object_via_protocol(ttcom::IMoniker *moniker, ttcom::IBindCt
                 if (SUCCEEDED(mhr) && mp) {
                     refs.hold(mp, [](void *p) { tt::com_release_safe(static_cast<IMonikerProp_um *>(p)); });
                     if (tt_probe_com_slots(mp, { 3 }, false)) {
-                        if (!mime.empty()) { tt::AppCall app; mp->PutProperty(0 /* MIMETYPEPROP */, (const WCHAR *)mime.c_str()); }
-                        std::u16string clsid_s = tt_guid_format_w(clsid);
-                        { tt::AppCall app; mp->PutProperty(2 /* CLASSIDPROP */, (const WCHAR *)clsid_s.c_str()); }
+                        if (!mime.empty()) um_mp_put(mp, 0 /* MIMETYPEPROP */, mime);
+                        um_mp_put(mp, 2 /* CLASSIDPROP */, tt_guid_format_w(clsid));
                     }
                     refs.undo(mp);
                 }
@@ -8732,18 +8924,23 @@ public:
         tt::CallRefs self_ref;
         AddRef();
         self_ref.hold(this);
+        GuestBuf gbuf;
+        if (!gbuf.alloc(sizeof(DWORD))) return E_OUTOFMEMORY_;
         DWORD cb = 0;
         ULONG rd = 0;
         HRESULT hr;
-        { tt::AppCall app; hr = s->Read(&cb, sizeof cb, &rd); }
+        { tt::AppCall app; hr = s->Read(gbuf.p, sizeof cb, &rd); }
         if (hr < 0 || rd != sizeof cb) return hr < 0 ? hr : STG_E_READFAULT_;
+        memcpy(&cb, gbuf.p, sizeof cb);
         if (cb < 2 || cb > 0x40000 || (cb & 1)) return E_FAIL_;
-        std::u16string buf(cb / 2, 0);
-        { tt::AppCall app; hr = s->Read(buf.data(), cb, &rd); }
+        if (!gbuf.alloc(cb + sizeof(WCHAR))) return E_OUTOFMEMORY_;
+        { tt::AppCall app; hr = s->Read(gbuf.p, cb, &rd); }
         if (hr < 0 || rd != cb) return hr < 0 ? hr : STG_E_READFAULT_;
-        while (!buf.empty() && buf.back() == 0) buf.pop_back();
+        size_t wn = cb / sizeof(WCHAR);
+        while (wn > 0 && gbuf.w()[wn - 1] == 0) wn--;
+        gbuf.w()[wn] = 0;
         IUri_ *new_uri = nullptr;
-        hr = tt_CreateUri((const WCHAR *)buf.c_str(), Uri_CREATE_CANONICALIZE_ | Uri_CREATE_ALLOW_RELATIVE_, 0, &new_uri);
+        hr = tt_CreateUri(gbuf.w(), Uri_CREATE_CANONICALIZE_ | Uri_CREATE_ALLOW_RELATIVE_, 0, &new_uri);
         if (hr < 0) return hr;
         ComPin<IUri_> next(tt::ComBoxNode<IUri_>::adopt(new_uri));
         if (!next) return E_OUTOFMEMORY_;
@@ -8761,13 +8958,19 @@ public:
         (void)fClearDirty;
         IStream_um *s = (IStream_um *)stm;
         if (!tt_probe_com_slots(s, { 4 }, false)) return E_POINTER;
-        std::u16string u = get_url_string();
-        DWORD cb = (DWORD)((u.size() + 1) * sizeof(WCHAR));
+        GuestBuf gcb, gu;
+        DWORD cb = 0;
+        {
+            std::u16string u = get_url_string();
+            cb = (DWORD)((u.size() + 1) * sizeof(WCHAR));
+            if (!gu.set_w(u)) return E_OUTOFMEMORY_;
+        }
+        if (!gcb.copy(&cb, sizeof cb)) return E_OUTOFMEMORY_;
         ULONG wr = 0;
         HRESULT hr;
-        { tt::AppCall app; hr = s->Write(&cb, sizeof cb, &wr); }
+        { tt::AppCall app; hr = s->Write(gcb.p, sizeof cb, &wr); }
         if (hr < 0 || wr != sizeof cb) return hr < 0 ? hr : STG_E_READFAULT_;
-        { tt::AppCall app; hr = s->Write(u.c_str(), cb, &wr); }
+        { tt::AppCall app; hr = s->Write(gu.p, cb, &wr); }
         if (hr < 0 || wr != cb) return hr < 0 ? hr : STG_E_READFAULT_;
         return S_OK;
     }
@@ -8885,7 +9088,7 @@ public:
                     IHttpNegotiate_um *hn = nullptr;
                     if (SUCCEEDED(bsc->QueryInterface(IID_IHttpNegotiate_um, (void **)&hn)) && hn) {
                         WCHAR *extra_hdrs = nullptr;
-                        HRESULT bthr = hn->BeginningTransaction((const WCHAR *)url_str.c_str(), (const WCHAR *)u"", 0, &extra_hdrs);
+                        HRESULT bthr = um_hn_begin(hn, url_str, &extra_hdrs);
                         if (extra_hdrs) tt_CoTaskMemFree(extra_hdrs);
                         hn->Release();
                         if (FAILED(bthr) || bind->is_aborted()) {
@@ -8904,11 +9107,11 @@ public:
                         hn2->Release();
                     }
                     if (http_host_first_find(host_u16))
-                        bsc->OnProgress(0, 0, 1 /* BINDSTATUS_FINDINGRESOURCE */, (const WCHAR *)host_u16.c_str());
+                        um_bsc_progress(bsc, 0, 0, 1 /* BINDSTATUS_FINDINGRESOURCE */, host_u16);
                     if (!bind->is_aborted())
-                        bsc->OnProgress(0, 0, 2 /* BINDSTATUS_CONNECTING */, (const WCHAR *)url_str.c_str());
+                        um_bsc_progress(bsc, 0, 0, 2 /* BINDSTATUS_CONNECTING */, url_str);
                     if (!bind->is_aborted())
-                        bsc->OnProgress(0, 0, 11 /* BINDSTATUS_SENDINGREQUEST */, (const WCHAR *)u"");
+                        um_bsc_progress_lit(bsc, 0, 0, 11 /* BINDSTATUS_SENDINGREQUEST */, u"");
                     if (bind->is_aborted()) {
                         bind->set_result(proto_clsid, (DWORD)0x80004004);
                         bsc->OnStopBinding((HRESULT)0x80004004, nullptr);
@@ -8943,7 +9146,7 @@ public:
                     IHttpNegotiate_um *hn = nullptr;
                     if (SUCCEEDED(bsc->QueryInterface(IID_IHttpNegotiate_um, (void **)&hn)) && hn) {
                         WCHAR *extra_req = nullptr;
-                        hn->OnResponse(status, (const WCHAR *)raw_hdrs.c_str(), nullptr, &extra_req);
+                        um_hn_resp(hn, status, raw_hdrs, &extra_req);
                         if (extra_req) tt_CoTaskMemFree(extra_req);
                         hn->Release();
                     }
@@ -8963,9 +9166,9 @@ public:
                     return err;
                 }
                 if (bsc) {
-                    bsc->OnProgress(0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (const WCHAR *)mime.c_str());
+                    um_bsc_progress(bsc, 0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, mime);
                     if (!bind->is_aborted())
-                        bsc->OnProgress(0, cl_val, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                        um_bsc_progress(bsc, 0, cl_val, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, url_str);
                     if (bind->is_aborted()) {
                         iclose(hUrl); iclose(hInet);
                         bind->set_result(proto_clsid, (DWORD)0x80004004);
@@ -8990,7 +9193,7 @@ public:
                     return err;
                 }
                 if (bsc) {
-                    bsc->OnProgress(ulong_size(body->size()), ulong_size(body->size()), 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                    um_bsc_progress(bsc, ulong_size(body->size()), ulong_size(body->size()), 6 /* BINDSTATUS_ENDDOWNLOADDATA */, url_str);
                     if (bind->is_aborted()) {
                         bind->set_result(proto_clsid, (DWORD)0x80004004);
                         bsc->OnStopBinding((HRESULT)0x80004004, nullptr);
@@ -9055,11 +9258,11 @@ public:
                     return err;
                 }
                 if (scheme == URL_SCHEME_FILE_)
-                    bsc->OnProgress(0, 0, 11 /* BINDSTATUS_SENDINGREQUEST */, (const WCHAR *)u"");
-                bsc->OnProgress(0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (const WCHAR *)mime.c_str());
-                bsc->OnProgress(0, ulong_size(body->size()), 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                    um_bsc_progress_lit(bsc, 0, 0, 11 /* BINDSTATUS_SENDINGREQUEST */, u"");
+                um_bsc_progress(bsc, 0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, mime);
+                um_bsc_progress(bsc, 0, ulong_size(body->size()), 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, url_str);
                 if (scheme == URL_SCHEME_FILE_ && !dos.empty())
-                    bsc->OnProgress(0, 0, 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, (const WCHAR *)dos.c_str());
+                    um_bsc_progress(bsc, 0, 0, 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, dos);
             }
             GUID clsid = {};
             HRESULT hr = S_OK;
@@ -9085,15 +9288,15 @@ public:
                 hr = (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */;
             } else {
                 std::u16string clsid_s = tt_guid_format_w(clsid);
-                if (bsc) bsc->OnProgress(0, 0, 12 /* BINDSTATUS_CLASSIDAVAILABLE */, (const WCHAR *)clsid_s.c_str());
+                if (bsc) um_bsc_progress(bsc, 0, 0, 12 /* BINDSTATUS_CLASSIDAVAILABLE */, clsid_s);
                 auto cci = api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
                 tt::IUnknown *unk = nullptr;
                 hr = cci ? cci(&clsid, nullptr, 5, &IID_IUnknown, (void **)&unk) : (HRESULT)0x80040154;
                 if (SUCCEEDED(hr) && unk) {
                     IMonikerProp_um *mp = nullptr;
                     if (SUCCEEDED(unk->QueryInterface(IID_IMonikerProp_um, (void **)&mp)) && mp) {
-                        if (!mime.empty()) mp->PutProperty(0 /* MIMETYPEPROP */, (const WCHAR *)mime.c_str());
-                        mp->PutProperty(2 /* CLASSIDPROP */, (const WCHAR *)clsid_s.c_str());
+                        if (!mime.empty()) um_mp_put(mp, 0 /* MIMETYPEPROP */, mime);
+                        um_mp_put(mp, 2 /* CLASSIDPROP */, clsid_s);
                         mp->Release();
                     }
                     IPersistMoniker_um *pm = nullptr;
@@ -9210,8 +9413,8 @@ public:
                         DWORD sz = ulong_size(cached->size());
                         if (bsc) {
                             bsc->OnStartBinding(0xff, cb_bind);
-                            bsc->OnProgress(0, sz, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
-                            bsc->OnProgress(sz, sz, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                            um_bsc_progress(bsc, 0, sz, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, url_str);
+                            um_bsc_progress(bsc, sz, sz, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, url_str);
                             if (stm) {
                                 FORMATETC_ fe = {};
                                 fe.dwAspect = 1; fe.lindex = -1; fe.tymed = TYMED_ISTREAM_;
@@ -9343,7 +9546,7 @@ public:
                     stm->Release();
                     return err;
                 }
-                if (bsc->OnProgress(0, 0, 11 /* BINDSTATUS_SENDINGREQUEST */, (const WCHAR *)u"") == (HRESULT)0x80004004)
+                if (um_bsc_progress_lit(bsc, 0, 0, 11 /* BINDSTATUS_SENDINGREQUEST */, u"") == (HRESULT)0x80004004)
                     bind->Abort();
                 std::u16string mime = u"application/octet-stream";
                 if (url_str.size() >= 4) {
@@ -9352,13 +9555,13 @@ public:
                     if (tail == ".html" || (tail.size() >= 4 && tail.compare(tail.size() - 4, 4, ".htm") == 0))
                         mime = u"text/html";
                 }
-                if (!bind->is_aborted() && bsc->OnProgress(0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (const WCHAR *)mime.c_str()) == (HRESULT)0x80004004)
+                if (!bind->is_aborted() && um_bsc_progress(bsc, 0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, mime) == (HRESULT)0x80004004)
                     bind->Abort();
-                if (!bind->is_aborted() && bsc->OnProgress(0, got, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str()) == (HRESULT)0x80004004)
+                if (!bind->is_aborted() && um_bsc_progress(bsc, 0, got, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, url_str) == (HRESULT)0x80004004)
                     bind->Abort();
-                if (!bind->is_aborted() && bsc->OnProgress(0, 0, 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, (const WCHAR *)dos.c_str()) == (HRESULT)0x80004004)
+                if (!bind->is_aborted() && um_bsc_progress(bsc, 0, 0, 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, dos) == (HRESULT)0x80004004)
                     bind->Abort();
-                if (!bind->is_aborted() && bsc->OnProgress(got, got, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str()) == (HRESULT)0x80004004)
+                if (!bind->is_aborted() && um_bsc_progress(bsc, got, got, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, url_str) == (HRESULT)0x80004004)
                     bind->Abort();
                 if (bind->is_aborted()) {
                     bind->set_result(CLSID_FileProtocol_um, (DWORD)0x80004004);
@@ -9438,7 +9641,7 @@ public:
                 IHttpNegotiate_um *hn = nullptr;
                 if (SUCCEEDED(bsc->QueryInterface(IID_IHttpNegotiate_um, (void **)&hn)) && hn) {
                     WCHAR *extra_hdrs = nullptr;
-                    HRESULT bthr = hn->BeginningTransaction((const WCHAR *)url_str.c_str(), (const WCHAR *)u"", 0, &extra_hdrs);
+                    HRESULT bthr = um_hn_begin(hn, url_str, &extra_hdrs);
                     if (extra_hdrs) tt_CoTaskMemFree(extra_hdrs);
                     hn->Release();
                     if (FAILED(bthr) || bind->is_aborted()) {
@@ -9458,11 +9661,11 @@ public:
                     hn2->Release();
                 }
                 if (http_host_first_find(host_u16))
-                    bsc->OnProgress(0, 0, 1 /* BINDSTATUS_FINDINGRESOURCE */, (const WCHAR *)host_u16.c_str());
+                    um_bsc_progress(bsc, 0, 0, 1 /* BINDSTATUS_FINDINGRESOURCE */, host_u16);
                 if (!bind->is_aborted())
-                    bsc->OnProgress(0, 0, 2 /* BINDSTATUS_CONNECTING */, (const WCHAR *)url_str.c_str());
+                    um_bsc_progress(bsc, 0, 0, 2 /* BINDSTATUS_CONNECTING */, url_str);
                 if (!bind->is_aborted())
-                    bsc->OnProgress(0, 0, 11 /* BINDSTATUS_SENDINGREQUEST */, (const WCHAR *)u"");
+                    um_bsc_progress_lit(bsc, 0, 0, 11 /* BINDSTATUS_SENDINGREQUEST */, u"");
                 if (bind->is_aborted()) {
                     bind->set_result(proto_clsid, (DWORD)0x80004004);
                     bsc->OnStopBinding((HRESULT)0x80004004, nullptr);
@@ -9512,7 +9715,7 @@ public:
                 IHttpNegotiate_um *hn = nullptr;
                 if (SUCCEEDED(bsc->QueryInterface(IID_IHttpNegotiate_um, (void **)&hn)) && hn) {
                     WCHAR *extra_req = nullptr;
-                    hn->OnResponse(status, (const WCHAR *)raw_hdrs.c_str(), nullptr, &extra_req);
+                    um_hn_resp(hn, status, raw_hdrs, &extra_req);
                     if (extra_req) tt_CoTaskMemFree(extra_req);
                     hn->Release();
                 }
@@ -9530,9 +9733,9 @@ public:
                 return err;
             }
             if (bsc) {
-                bsc->OnProgress(0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (const WCHAR *)mime.c_str());
+                um_bsc_progress(bsc, 0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, mime);
                 if (!bind->is_aborted())
-                    bsc->OnProgress(0, cl_val, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                    um_bsc_progress(bsc, 0, cl_val, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, url_str);
                 if (bind->is_aborted()) {
                     iclose(hUrl); iclose(hInet);
                     bind->set_result(proto_clsid, (DWORD)0x80004004);
@@ -9559,7 +9762,7 @@ public:
                     break;
                 }
                 if (bsc) {
-                    bsc->OnProgress(ulong_size(body.size()), cl_val, 5 /* BINDSTATUS_DOWNLOADINGDATA */, (const WCHAR *)url_str.c_str());
+                    um_bsc_progress(bsc, ulong_size(body.size()), cl_val, 5 /* BINDSTATUS_DOWNLOADINGDATA */, url_str);
                     if (bind->is_aborted()) { aborted = true; break; }
                 }
             }
@@ -9590,7 +9793,7 @@ public:
                 return E_OUTOFMEMORY_;
             }
             if (bsc) {
-                bsc->OnProgress(ulong_size(body.size()), ulong_size(body.size()), 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                um_bsc_progress(bsc, ulong_size(body.size()), ulong_size(body.size()), 6 /* BINDSTATUS_ENDDOWNLOADDATA */, url_str);
                 if (bind->is_aborted()) {
                     bind->set_result(proto_clsid, (DWORD)0x80004004);
                     bsc->OnStopBinding((HRESULT)0x80004004, nullptr);
@@ -9656,9 +9859,9 @@ public:
                 if (bind) {
                     bsc->OnStartBinding(0xff, bind);
                     if (pre_bindf & 1u /* BINDF_ASYNCHRONOUS */) {
-                        bsc->OnProgress(0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (const WCHAR *)u"text/html");
-                        bsc->OnProgress(0, 0, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
-                        bsc->OnProgress(0, 0, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                        um_bsc_progress_lit(bsc, 0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, u"text/html");
+                        um_bsc_progress(bsc, 0, 0, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, url_str);
+                        um_bsc_progress(bsc, 0, 0, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, url_str);
                     }
                     bind->set_result(CLSID_AboutProtocol_um, (DWORD)INET_E_DATA_NOT_AVAILABLE_);
                     bsc->OnStopBinding(INET_E_DATA_NOT_AVAILABLE_, nullptr);
@@ -9683,9 +9886,9 @@ public:
                     bind->Release(); bsc->Release(); stm->Release();
                     return err;
                 }
-                bsc->OnProgress(0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (const WCHAR *)u"text/html");
-                bsc->OnProgress(0, (ULONG)body.size(), 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
-                bsc->OnProgress((ULONG)body.size(), (ULONG)body.size(), 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                um_bsc_progress_lit(bsc, 0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, u"text/html");
+                um_bsc_progress(bsc, 0, (ULONG)body.size(), 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, url_str);
+                um_bsc_progress(bsc, (ULONG)body.size(), (ULONG)body.size(), 6 /* BINDSTATUS_ENDDOWNLOADDATA */, url_str);
                 FORMATETC_ fe = {};
                 fe.cfFormat = mime_clipformat(u"text/html");
                 fe.dwAspect = 1; fe.lindex = -1; fe.tymed = TYMED_ISTREAM_;
@@ -10028,22 +10231,28 @@ static bool resolve_pluggable_security_url(const std::u16string &in_url, DWORD p
         refs.hold(pinfo, rel_unk);
         if (!tt_probe_com_slots(pinfo, { 3 }, false)) break;
         DWORD cap = (DWORD)cur.size() + 1;
-        std::vector<WCHAR> buf(cap + 1, 0);
+        GuestBuf gcur, gbuf;
+        if (!gcur.set_w(cur) || !gbuf.alloc((size_t)(cap + 1) * sizeof(WCHAR))) break;
+        memset(gbuf.p, 0, (size_t)(cap + 1) * sizeof(WCHAR));
+        std::u16string().swap(sc);
+        std::u16string().swap(cur);
         DWORD got = 0;
         HRESULT hr = E_FAIL_;
-        { tt::AppCall app; hr = pinfo->ParseUrl((const WCHAR *)cur.c_str(), 3 /* PARSE_SECURITY_URL */, 0,
-                                                buf.data(), cap, &got, 0); }
+        { tt::AppCall app; hr = pinfo->ParseUrl(gcur.w(), 3 /* PARSE_SECURITY_URL */, 0,
+                                                gbuf.w(), cap, &got, 0); }
         if (hr == S_FALSE && got > cap && got <= 65536) {
             cap = got;
-            buf.assign(cap + 1, 0);
+            if (!gbuf.alloc((size_t)(cap + 1) * sizeof(WCHAR))) break;
+            memset(gbuf.p, 0, (size_t)(cap + 1) * sizeof(WCHAR));
             tt::AppCall app;
-            hr = pinfo->ParseUrl((const WCHAR *)cur.c_str(), 3 /* PARSE_SECURITY_URL */, 0,
-                                 buf.data(), cap, &got, 0);
+            hr = pinfo->ParseUrl(gcur.w(), 3 /* PARSE_SECURITY_URL */, 0,
+                                 gbuf.w(), cap, &got, 0);
         }
         refs.undo(pinfo);
+        read_guest_wstr(gcur.w(), cur);
         if (hr != S_OK) break;
         std::u16string next;
-        if (!read_guest_wstr(buf.data(), next) || next.empty()) break;
+        if (!read_guest_wstr(gbuf.w(), next) || next.empty()) break;
         changed = true;
         if (next == cur) break;
         cur = std::move(next);
@@ -10057,23 +10266,33 @@ static bool resolve_pluggable_security_url(const std::u16string &in_url, DWORD p
                 refs.hold(pinfo, rel_unk);
                 if (tt_probe_com_slots(pinfo, { 3 }, false)) {
                     DWORD cap = (DWORD)cur.size() + 1;
-                    std::vector<WCHAR> buf(cap + 1, 0);
-                    DWORD got = 0;
-                    HRESULT hr = E_FAIL_;
-                    { tt::AppCall app; hr = pinfo->ParseUrl((const WCHAR *)cur.c_str(), 17 /* PARSE_SECURITY_DOMAIN */, 0,
-                                                            buf.data(), cap, &got, 0); }
-                    if (hr == S_FALSE && got > cap && got <= 65536) {
-                        cap = got;
-                        buf.assign(cap + 1, 0);
-                        tt::AppCall app;
-                        hr = pinfo->ParseUrl((const WCHAR *)cur.c_str(), 17 /* PARSE_SECURITY_DOMAIN */, 0,
-                                             buf.data(), cap, &got, 0);
-                    }
-                    if (hr == S_OK) {
-                        std::u16string dom;
-                        if (read_guest_wstr(buf.data(), dom) && !dom.empty()) {
-                            cur = std::move(dom);
-                            changed = true;
+                    GuestBuf gcur, gbuf;
+                    if (gcur.set_w(cur) && gbuf.alloc((size_t)(cap + 1) * sizeof(WCHAR))) {
+                        memset(gbuf.p, 0, (size_t)(cap + 1) * sizeof(WCHAR));
+                        std::u16string().swap(sc);
+                        std::u16string().swap(cur);
+                        DWORD got = 0;
+                        HRESULT hr = E_FAIL_;
+                        { tt::AppCall app; hr = pinfo->ParseUrl(gcur.w(), 17 /* PARSE_SECURITY_DOMAIN */, 0,
+                                                                gbuf.w(), cap, &got, 0); }
+                        if (hr == S_FALSE && got > cap && got <= 65536) {
+                            cap = got;
+                            if (gbuf.alloc((size_t)(cap + 1) * sizeof(WCHAR))) {
+                                memset(gbuf.p, 0, (size_t)(cap + 1) * sizeof(WCHAR));
+                                tt::AppCall app;
+                                hr = pinfo->ParseUrl(gcur.w(), 17 /* PARSE_SECURITY_DOMAIN */, 0,
+                                                     gbuf.w(), cap, &got, 0);
+                            } else {
+                                hr = E_OUTOFMEMORY_;
+                            }
+                        }
+                        read_guest_wstr(gcur.w(), cur);
+                        if (hr == S_OK) {
+                            std::u16string dom;
+                            if (read_guest_wstr(gbuf.w(), dom) && !dom.empty()) {
+                                cur = std::move(dom);
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -10099,22 +10318,29 @@ HRESULT combine_uris_impl(IUri_ *base, IUri_ *rel, DWORD dwCombineFlags, IUri_ *
             tt::CallRefs refs;
             refs.hold(pinfo, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             if (tt_probe_com_slots(pinfo, { 4 }, false)) {
-                std::u16string b_url, r_url;
-                if (!iuri_get_str(base, Uri_PROPERTY_ABSOLUTE_URI_, b_url)) iuri_get_str(base, Uri_PROPERTY_RAW_URI_, b_url);
-                if (!iuri_get_str(rel, Uri_PROPERTY_RAW_URI_, r_url)) iuri_get_str(rel, Uri_PROPERTY_DISPLAY_URI_, r_url);
-                WCHAR cbuf[2085];
-                cbuf[0] = 0;
+                GuestBuf gb, gr, gcbuf;
+                {
+                    std::u16string b_url, r_url;
+                    if (!iuri_get_str(base, Uri_PROPERTY_ABSOLUTE_URI_, b_url)) iuri_get_str(base, Uri_PROPERTY_RAW_URI_, b_url);
+                    if (!iuri_get_str(rel, Uri_PROPERTY_RAW_URI_, r_url)) iuri_get_str(rel, Uri_PROPERTY_DISPLAY_URI_, r_url);
+                    if (!gb.set_w(b_url) || !gr.set_w(r_url) || !gcbuf.alloc(2085 * sizeof(WCHAR))) return E_OUTOFMEMORY_;
+                }
+                GuestBuf gsc;
+                if (!gsc.set_w(b_scheme)) return E_OUTOFMEMORY_;
+                std::u16string().swap(b_scheme);
+                gcbuf.w()[0] = 0;
                 DWORD clen = 0;
                 HRESULT phr = INET_E_DEFAULT_ACTION_;
-                { tt::AppCall app; phr = pinfo->CombineUrl((const WCHAR *)b_url.c_str(), (const WCHAR *)r_url.c_str(),
-                                                           dwCombineFlags, cbuf, 2085 /* INTERNET_MAX_URL_LENGTH + 1 */, &clen, 0); }
+                { tt::AppCall app; phr = pinfo->CombineUrl(gb.w(), gr.w(),
+                                                           dwCombineFlags, gcbuf.w(), 2085 /* INTERNET_MAX_URL_LENGTH + 1 */, &clen, 0); }
                 refs.undo(pinfo);
                 if (phr == S_OK) {
-                    cbuf[2084] = 0;
+                    gcbuf.w()[2084] = 0;
                     DWORD cf = (dwCombineFlags & URL_DONT_SIMPLIFY_) ? Uri_CREATE_NO_CANONICALIZE_ : Uri_CREATE_CANONICALIZE_;
-                    return tt_CreateUri(cbuf, cf | Uri_CREATE_ALLOW_RELATIVE_, 0, ppOut);
+                    return tt_CreateUri(gcbuf.w(), cf | Uri_CREATE_ALLOW_RELATIVE_, 0, ppOut);
                 }
                 if (phr != INET_E_DEFAULT_ACTION_ && FAILED(phr)) return phr;
+                read_guest_wstr(gsc.w(), b_scheme);
             }
         }
     }
@@ -10152,7 +10378,8 @@ HRESULT combine_uris_impl(IUri_ *base, IUri_ *rel, DWORD dwCombineFlags, IUri_ *
             pu.set_str(Uri_PROPERTY_RAW_URI_, raw);
         auto *obj = new (std::nothrow) UriObj(std::move(pu));
         if (!obj) return E_OUTOFMEMORY_;
-        *ppOut = obj;
+        IUri_ *out_u = obj;
+        if (!tt_poke(ppOut, out_u)) { obj->Release(); return E_POINTER; }
         return S_OK;
     }
 
@@ -10310,7 +10537,8 @@ HRESULT combine_uris_impl(IUri_ *base, IUri_ *rel, DWORD dwCombineFlags, IUri_ *
     if (FAILED(hr)) return hr;
     auto *obj = new (std::nothrow) UriObj(std::move(pu));
     if (!obj) return E_OUTOFMEMORY_;
-    *ppOut = obj;
+    IUri_ *out_u = obj;
+    if (!tt_poke(ppOut, out_u)) { obj->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -10468,14 +10696,16 @@ static WINAPI HRESULT tt_CreateIUriBuilder(IUri_ *pIUri, DWORD dwFlags, ULONG_PT
     *ppIUriBuilder = nullptr;
     if (dwFlags != 0 || dwReserved != 0) return E_INVALIDARG_;
     if (pIUri) {
-        if (!com_vtbl_ok(pIUri, 25)) return E_INVALIDARG_;
+        if (!com_vtbl_ok(pIUri, 27)) return E_INVALIDARG_;
         DWORD props = 0;
-        HRESULT hr = pIUri->GetProperties(&props);
+        HRESULT hr = E_FAIL_;
+        { tt::AppCall app; hr = pIUri->GetProperties(&props); }
         if (hr == (HRESULT)0x8000FFFFu /* E_UNEXPECTED */) return hr;
     }
     auto *obj = UriBuilderObj::create(pIUri);
     if (!obj) return E_OUTOFMEMORY_;
-    *ppIUriBuilder = obj;
+    IUriBuilder_ *out_b = obj;
+    if (!tt_poke(ppIUriBuilder, out_b)) { obj->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -10529,10 +10759,15 @@ static HRESULT parse_iuri(IUri_ *pIUri, DWORD ParseAction, DWORD dwFlags, WCHAR 
                 tt::CallRefs refs;
                 refs.hold(pinfo, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
                 if (tt_probe_com_slots(pinfo, { 3 }, false)) {
-                    std::u16string ustr;
-                    if (!iuri_get_str(pIUri, Uri_PROPERTY_ABSOLUTE_URI_, ustr)) iuri_get_str(pIUri, Uri_PROPERTY_RAW_URI_, ustr);
+                    GuestBuf gu;
+                    {
+                        std::u16string ustr;
+                        if (!iuri_get_str(pIUri, Uri_PROPERTY_ABSOLUTE_URI_, ustr)) iuri_get_str(pIUri, Uri_PROPERTY_RAW_URI_, ustr);
+                        if (!gu.set_w(ustr)) return E_OUTOFMEMORY_;
+                    }
+                    std::u16string().swap(scheme);
                     HRESULT phr = INET_E_DEFAULT_ACTION_;
-                    { tt::AppCall app; phr = pinfo->ParseUrl((const WCHAR *)ustr.c_str(), ParseAction, dwFlags,
+                    { tt::AppCall app; phr = pinfo->ParseUrl(gu.w(), ParseAction, dwFlags,
                                                              pwzResult, cchResult, pcchResult, 0); }
                     if (phr != INET_E_DEFAULT_ACTION_) return phr;
                 }
@@ -10750,10 +10985,15 @@ static WINAPI HRESULT tt_CoInternetParseUrl(const WCHAR *pwzUrl, DWORD ParseActi
                 tt::CallRefs refs;
                 refs.hold(pinfo, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
                 if (tt_probe_com_slots(pinfo, { 3 }, false)) {
+                    GuestBuf graw;
+                    if (!graw.set_w(raw)) return E_OUTOFMEMORY_;
+                    std::u16string().swap(sc);
+                    std::u16string().swap(raw);
                     HRESULT phr = INET_E_DEFAULT_ACTION_;
-                    { tt::AppCall app; phr = pinfo->ParseUrl((const WCHAR *)raw.c_str(), ParseAction, dwFlags,
+                    { tt::AppCall app; phr = pinfo->ParseUrl(graw.w(), ParseAction, dwFlags,
                                                              pszResult, cchResult, pcchResult, dwReserved); }
                     if (phr != INET_E_DEFAULT_ACTION_ && phr != E_NOTIMPL) return phr;
+                    read_guest_wstr(graw.w(), raw);
                 }
             }
         }
@@ -10761,7 +11001,7 @@ static WINAPI HRESULT tt_CoInternetParseUrl(const WCHAR *pwzUrl, DWORD ParseActi
 
     /* Win11 CoInternetParseUrl returns E_FAIL for PARSE_FRIENDLY/DOCUMENT/ANCHOR (supported by CoInternetParseIUri). */
     if (ParseAction == 2 || ParseAction == 5 || ParseAction == 6) {
-        *pcchResult = 0;
+        if (!tt_poke(pcchResult, (DWORD)0)) return E_POINTER;
         return E_FAIL_;
     }
 
@@ -12107,7 +12347,8 @@ static WINAPI HRESULT tt_CreateURLMonikerEx(ttcom::IMoniker *pMkCtx, const WCHAR
     if (!u_pin) return E_OUTOFMEMORY;
     UrlMoniker *mk = new (std::nothrow) UrlMoniker(ComSlot<IUri_>(u_pin.take()));
     if (!mk) return E_OUTOFMEMORY;
-    *ppmk = mk;
+    ttcom::IMoniker *out_mk = mk;
+    if (!tt_poke(ppmk, out_mk)) { mk->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -12149,7 +12390,8 @@ static WINAPI HRESULT tt_CreateURLMonikerEx2(ttcom::IMoniker *pMkCtx, IUri_ *pUr
     if (!u_pin) return E_OUTOFMEMORY;
     UrlMoniker *mk = new (std::nothrow) UrlMoniker(ComSlot<IUri_>(u_pin.take()));
     if (!mk) return E_OUTOFMEMORY;
-    *ppmk = mk;
+    ttcom::IMoniker *out_mk = mk;
+    if (!tt_poke(ppmk, out_mk)) { mk->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -12529,12 +12771,17 @@ static WINAPI HRESULT tt_RegisterMediaTypeClass(ttcom::IBindCtx *pBC, UINT ctype
     }
     if (pBC) {
         if (!tt_probe_com_slots(pBC, { 10 }, false)) return E_POINTER;
-        static const char16_t kBagKey[] = u"_TT_MEDIA_TYPE_CLASSES_";
+        auto *hitems = new (std::nothrow) std::vector<std::pair<std::string, GUID>>(std::move(items));
+        if (!hitems) return E_OUTOFMEMORY_;
+        tt::UnwindUndo items_undo(hitems, [](void *p) { delete static_cast<std::vector<std::pair<std::string, GUID>> *>(p); });
+        GuestBuf gkey, gtype;
+        WCHAR *key_w = gkey.set_w_lit(u"_TT_MEDIA_TYPE_CLASSES_");
+        if (!key_w) { items_undo.end(); delete hitems; return E_OUTOFMEMORY_; }
         tt::CallRefs refs;
         tt::IUnknown *unk = nullptr;
         IMediaTypeClassBag_ *bag = nullptr;
         HRESULT ghr;
-        { tt::AppCall app; ghr = pBC->GetObjectParam((WCHAR *)kBagKey, &unk); }
+        { tt::AppCall app; ghr = pBC->GetObjectParam(key_w, &unk); }
         if (SUCCEEDED(ghr) && unk) {
             refs.hold(unk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             if (tt_probe_com_slots(unk, { 0 }, false)) { tt::AppCall app; unk->QueryInterface(IID_IMediaTypeClassBag_, (void **)&bag); }
@@ -12542,21 +12789,27 @@ static WINAPI HRESULT tt_RegisterMediaTypeClass(ttcom::IBindCtx *pBC, UINT ctype
             refs.undo(unk);
         }
         if (!bag) {
-            if (!tt_probe_com_slots(pBC, { 9 }, false)) return E_POINTER;
+            if (!tt_probe_com_slots(pBC, { 9 }, false)) { items_undo.end(); delete hitems; return E_POINTER; }
             MediaTypeClassBagImpl *nb = new (std::nothrow) MediaTypeClassBagImpl();
-            if (!nb) return E_OUTOFMEMORY_;
+            if (!nb) { items_undo.end(); delete hitems; return E_OUTOFMEMORY_; }
             tt::UnwindUndo drop_nb(nb, [](void *p) { ((MediaTypeClassBagImpl *)p)->Release(); }, true);
             HRESULT hr;
-            { tt::AppCall app; hr = pBC->RegisterObjectParam((WCHAR *)kBagKey, nb); }
+            { tt::AppCall app; hr = pBC->RegisterObjectParam(key_w, nb); }
             drop_nb.end();
-            if (FAILED(hr)) { nb->Release(); return hr; }
+            if (FAILED(hr)) { nb->Release(); items_undo.end(); delete hitems; return hr; }
             bag = nb;
             refs.hold(bag, [](void *p) { tt::com_release_safe(static_cast<IMediaTypeClassBag_ *>(p)); });
         }
         if (tt_probe_com_slots(bag, { 3 }, false)) {
-            tt::AppCall app;
-            for (const auto &it : items) bag->SetClass(it.first.c_str(), &it.second);
+            for (const auto &it : *hitems) {
+                char *ta = gtype.set_a(it.first);
+                if (!ta) { items_undo.end(); delete hitems; return E_OUTOFMEMORY_; }
+                GUID g = it.second;
+                { tt::AppCall app; bag->SetClass(ta, &g); }
+            }
         }
+        items_undo.end();
+        delete hitems;
         return S_OK;
     }
     pthread_mutex_lock(&g_urlmon_ext_lock);
@@ -12580,10 +12833,15 @@ static WINAPI HRESULT tt_FindMediaTypeClass(ttcom::IBindCtx *pBC, const char *sz
     std::string low = to_lower_ascii_str(type_s);
     if (pBC) {
         if (!tt_probe_com_slots(pBC, { 10 }, false)) return E_POINTER;
-        static const char16_t kBagKey[] = u"_TT_MEDIA_TYPE_CLASSES_";
+        GuestBuf gkey, glow;
+        WCHAR *key_w = gkey.set_w_lit(u"_TT_MEDIA_TYPE_CLASSES_");
+        char *low_a = glow.set_a(low);
+        if (!key_w || !low_a) return E_OUTOFMEMORY_;
+        std::string().swap(type_s);
+        std::string().swap(low);
         tt::IUnknown *unk = nullptr;
         HRESULT ghr;
-        { tt::AppCall app; ghr = pBC->GetObjectParam((WCHAR *)kBagKey, &unk); }
+        { tt::AppCall app; ghr = pBC->GetObjectParam(key_w, &unk); }
         if (SUCCEEDED(ghr) && unk) {
             auto rel_unk = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
             tt::CallRefs refs;
@@ -12595,13 +12853,14 @@ static WINAPI HRESULT tt_FindMediaTypeClass(ttcom::IBindCtx *pBC, const char *sz
                 refs.hold(bag, rel_unk);
                 GUID g = {};
                 HRESULT hr = E_FAIL_;
-                if (tt_probe_com_slots(bag, { 4 }, false)) { tt::AppCall app; hr = bag->GetClass(low.c_str(), &g); }
+                if (tt_probe_com_slots(bag, { 4 }, false)) { tt::AppCall app; hr = bag->GetClass(low_a, &g); }
                 if (SUCCEEDED(hr)) {
                     if (!tt_poke_copy(pclsID, &g, sizeof g)) return E_POINTER;
                     return S_OK;
                 }
             }
         }
+        low.assign(low_a);
     }
     {
         pthread_mutex_lock(&g_urlmon_ext_lock);

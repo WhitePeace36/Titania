@@ -28,6 +28,8 @@
 #include "util/k32_alloc.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
+#include "util/code_ptr.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <dirent.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -1129,11 +1131,13 @@ void destroy_svc(void *p)
     svc_handle *sh = (svc_handle *)p;
     if (!sh) return;
     std::string last;
+    bool still_firing = false;
     {
         tt::ScopedLock lk(g_svc_lock);
         cancel_svc_watches_locked(sh);
-        while (sh->firing > 0)
-            pthread_cond_wait(&g_svc_fire_cv, &g_svc_lock);
+        while (sh->firing > 0 && !tt_process_only_exiter())
+            tt_cond_wait_look(&g_svc_fire_cv, &g_svc_lock);
+        still_firing = (sh->firing > 0);
         if (sh->builtin == -1) {
             std::string key = lower(sh->name);
             auto it = g_open_refs.find(key);
@@ -1147,7 +1151,7 @@ void destroy_svc(void *p)
         }
     }
     if (!last.empty()) finish_marked(last);
-    delete sh;
+    if (!still_firing) delete sh;
 }
 HANDLE new_handle(int kind, void *data, void (*destroy)(void *))
 {
@@ -3903,8 +3907,8 @@ DWORD disp_start_service(disp_state *d, const std::string &svc_name, DWORD svc_t
 template <class C> struct table_entry { C *name; void *proc; };
 template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide)
 {
-    std::string me = tt_service_name ? tt_service_name : "";
-    if (me.empty() || !table) { tt_set_last_error(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT); return FALSE; }   /* not started by the SCM */
+    const char *me_c = tt_service_name ? tt_service_name : "";
+    if (!*me_c || !table) { tt_set_last_error(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT); return FALSE; }   /* not started by the SCM */
     std::vector<std::pair<std::string, void *>> entries;
     for (size_t idx = 0; idx < 1024; idx++) {
         const table_entry<C> *e = table + idx;
@@ -3924,13 +3928,17 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
     d->wide = wide;
     d->stop_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     d->table = std::move(entries);
-    config cfg;
-    load_config(me, cfg);
-    registry_overlay(me, cfg, nullptr, nullptr);
-    DWORD svc_type = cfg.type ? cfg.type : 0x10;
+    DWORD svc_type = 0x10;
+    {
+        std::string me(me_c);
+        config cfg;
+        load_config(me, cfg);
+        registry_overlay(me, cfg, nullptr, nullptr);
+        if (cfg.type) svc_type = cfg.type;
+    }
     __atomic_store_n(&g_disp, d, __ATOMIC_RELEASE);
     socklen_t al; sockaddr_un a;
-    if (!proc_control_addr((DWORD)getpid(), tt_proc_start(getpid()), &a, &al)) tt_log("service %s: no private runtime directory: it cannot be controlled\n", me.c_str());
+    if (!proc_control_addr((DWORD)getpid(), tt_proc_start(getpid()), &a, &al)) tt_log("service %s: no private runtime directory: it cannot be controlled\n", me_c);
     else if ((d->ls = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) >= 0) {
         d->sun_path = a.sun_path;
         unlink(d->sun_path.c_str());   /* (the name is this process's alone: at most a file from before a reboot) */
@@ -3938,17 +3946,17 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
         bool bound = !bind(d->ls, (sockaddr *)&a, al);
         umask(um);
         if (!bound || listen(d->ls, 8)) {
-            tt_log("service %s: control channel: %s\n", me.c_str(), strerror(errno));
+            tt_log("service %s: control channel: %s\n", me_c, strerror(errno));
             close(d->ls);
             if (bound) unlink(d->sun_path.c_str());
             d->ls = -1;
             d->sun_path.clear();
         }
     }
-    if (DWORD err = disp_start_service(d, me, svc_type, true)) {
+    if (DWORD err = disp_start_service(d, std::string(me_c), svc_type, true)) {
         if (err == ERROR_SERVICE_NOT_IN_EXE) {
             status st; st.type = svc_type; st.state = SVC_STOPPED; st.exit = ERROR_SERVICE_NOT_IN_EXE;
-            (void)write_status(me, st);
+            (void)write_status(std::string(me_c), st);
         }
         if (d->ls >= 0) { unlink(d->sun_path.c_str()); close(d->ls); d->ls = -1; }
         if (d->stop_fd >= 0) close(d->stop_fd);
@@ -3987,64 +3995,76 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
         do { c = accept4(d->ls, nullptr, nullptr, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);
         if (c < 0) { if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) usleep(100000); continue; }   /* out of fds: the socket stays readable, no spin */
         tt::UnwindUndo c_undo((void *)(intptr_t)c, [](void *p) { close((int)(intptr_t)p); });
-        std::string line;
-        if (!tt_hb_peer_ok(c)) TT_TRACE("service %s: a control request from another user or a program that is not Titania refused\n", me.c_str());
-        else if (ctl_read_line(c, &line, 512, 2000)) {
-            const std::string prefix = std::string(CTL_TAG) + "\t";
-            if (line.size() <= prefix.size() || line.compare(0, prefix.size(), prefix)) {
-                char b[32]; snprintf(b, sizeof b, "badproto\t%d\n", CTL_PROTO);
-                ctl_write(c, b);
-                TT_TRACE("service %s: a control request of another protocol refused\n", me.c_str());
-            } else {
-                std::string rest = line.substr(prefix.size());
-                size_t tab = rest.find('\t');
-                std::string op = tab == std::string::npos ? rest : rest.substr(0, tab);
-                std::string target = tab == std::string::npos ? "" : rest.substr(tab + 1);
-                if (op == "start" && !target.empty()) {
-                    /* If caller already timed out and closed the socket while we were busy, drop the stale start. */
-                    char peek = 0;
-                    ssize_t pr = recv(c, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
-                    if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) { c_undo.end(); close(c); continue; }
-                    config tc;
-                    load_config(target, tc);
-                    registry_overlay(target, tc, nullptr, nullptr);
-                    DWORD rc = disp_start_service(d, target, tc.type ? tc.type : 0x20, false);
-                    char b[16]; snprintf(b, sizeof b, "%u\n", (unsigned)rc);
+        /* Scope all std::string parsing before guest AppCall so SEH unwind leaks zero strings. */
+        bool invoke_ctrl = false;
+        running *ctrl_r = nullptr;
+        DWORD ctrl_code = 0;
+        {
+            std::string line;
+            if (!tt_hb_peer_ok(c)) TT_TRACE("service %s: a control request from another user or a program that is not Titania refused\n", me_c);
+            else if (ctl_read_line(c, &line, 512, 2000)) {
+                const std::string prefix = std::string(CTL_TAG) + "\t";
+                if (line.size() <= prefix.size() || line.compare(0, prefix.size(), prefix)) {
+                    char b[32]; snprintf(b, sizeof b, "badproto\t%d\n", CTL_PROTO);
                     ctl_write(c, b);
+                    TT_TRACE("service %s: a control request of another protocol refused\n", me_c);
                 } else {
-                    char *end = nullptr;
-                    unsigned long code = strtoul(op.c_str(), &end, 10);
-                    if (!end || *end || end == op.c_str() || code > 0xFFFFFFFFul) {
-                        char b[32]; snprintf(b, sizeof b, "badproto\t%d\n", CTL_PROTO);
+                    std::string rest = line.substr(prefix.size());
+                    size_t tab = rest.find('\t');
+                    std::string op = tab == std::string::npos ? rest : rest.substr(0, tab);
+                    std::string target = tab == std::string::npos ? "" : rest.substr(tab + 1);
+                    if (op == "start" && !target.empty()) {
+                        /* If caller already timed out and closed the socket while we were busy, drop the stale start. */
+                        char peek = 0;
+                        ssize_t pr = recv(c, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+                        if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) { c_undo.end(); close(c); continue; }
+                        config tc;
+                        load_config(target, tc);
+                        registry_overlay(target, tc, nullptr, nullptr);
+                        DWORD rc = disp_start_service(d, target, tc.type ? tc.type : 0x20, false);
+                        char b[16]; snprintf(b, sizeof b, "%u\n", (unsigned)rc);
                         ctl_write(c, b);
                     } else {
-                        running *r = nullptr;
-                        {
+                        char *end = nullptr;
+                        unsigned long code = strtoul(op.c_str(), &end, 10);
+                        if (!end || *end || end == op.c_str() || code > 0xFFFFFFFFul) {
+                            char b[32]; snprintf(b, sizeof b, "badproto\t%d\n", CTL_PROTO);
+                            ctl_write(c, b);
+                        } else {
                             tt::ScopedLock dl(d->lock);
                             for (running *x : d->active) {
-                                if (target.empty() || !strcasecmp(x->name.c_str(), target.c_str())) { r = x; break; }
+                                if (target.empty() || !strcasecmp(x->name.c_str(), target.c_str())) { ctrl_r = x; break; }
                             }
+                            ctrl_code = (DWORD)code;
+                            invoke_ctrl = true;
                         }
-                        DWORD reply = ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
-                        if (r) {
-                            reply = 0;
-                            handler_ex hex; handler_plain h; void *ctx;
-                            bool again;
-                            { tt::ScopedLock l(r->lock); hex = r->hex; h = r->h; ctx = r->ctx; again = code == 1 && r->stop_sent; if (code == 1 && (hex || h)) r->stop_sent = true; }
-                            if (again) reply = ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
-                            else if (hex) {
-                                { tt::AppCall ac; reply = hex((DWORD)code, 0, nullptr, ctx); }
-                                if (code <= 10 || (code >= 128 && code <= 255)) reply = 0;
-                            } else if (h) {
-                                tt::AppCall ac;
-                                h((DWORD)code);
-                            } else reply = ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
-                        }
-                        char b[16]; snprintf(b, sizeof b, "%u\n", reply);
-                        ctl_write(c, b);
                     }
                 }
             }
+        }
+        if (invoke_ctrl) {
+            DWORD reply = ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
+            if (ctrl_r) {
+                reply = 0;
+                handler_ex hex; handler_plain h; void *ctx;
+                bool again;
+                {
+                    tt::ScopedLock l(ctrl_r->lock);
+                    hex = ctrl_r->hex; h = ctrl_r->h; ctx = ctrl_r->ctx;
+                    again = ctrl_code == 1 && ctrl_r->stop_sent;
+                    if (ctrl_code == 1 && (hex || h)) ctrl_r->stop_sent = true;
+                }
+                if (again) reply = ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
+                else if (hex && tt_code_callable((const void *)hex)) {
+                    { tt::AppCall ac; reply = hex(ctrl_code, 0, nullptr, ctx); }
+                    if (ctrl_code <= 10 || (ctrl_code >= 128 && ctrl_code <= 255)) reply = 0;
+                } else if (h && tt_code_callable((const void *)h)) {
+                    tt::AppCall ac;
+                    h(ctrl_code);
+                } else reply = ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
+            }
+            char b[16]; snprintf(b, sizeof b, "%u\n", reply);
+            ctl_write(c, b);
         }
         c_undo.end();
         close(c);
@@ -4056,13 +4076,17 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
         { tt::ScopedLock dl(d->lock); old_sfd = d->stop_fd; d->stop_fd = -1; }
         if (old_sfd >= 0) close(old_sfd);
     }
-    TT_TRACE("service %s: stopped, dispatcher returns\n", me.c_str());
+    TT_TRACE("service %s: stopped, dispatcher returns\n", me_c);
     return TRUE;
 }
 static WINAPI BOOL tt_StartServiceCtrlDispatcherW(const table_entry<WCHAR> *t) { return dispatcher(t, true); }
 static WINAPI BOOL tt_StartServiceCtrlDispatcherA(const table_entry<char> *t) { return dispatcher(t, false); }
 static void *register_handler(const std::string &name, handler_ex hex, handler_plain h, void *ctx)
 {
+    if ((hex && !tt_code_callable((const void *)hex)) || (h && !tt_code_callable((const void *)h))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
     disp_state *d = __atomic_load_n(&g_disp, __ATOMIC_ACQUIRE);
     if (!d) { tt_set_last_error(ERROR_SERVICE_DOES_NOT_EXIST); return nullptr; }
     running *r = nullptr;

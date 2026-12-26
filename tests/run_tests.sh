@@ -7360,6 +7360,7 @@ run "test_h17_ibtail_1440 (Hunt-17 Host-Box/Post-AppCall/at_end: SIB-H17IB-2/3/4
 run "test_h17_incscr_1440 (Hunt-17 .inc/UIA/Host-Box/Script/TaskSchd: SIB-H17IB-2/6/7/8/9/10, H17H-8/10, SIB-H16IO-2)" "TEST_H17_INCSCR_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h17_incscr_1440.exe
 run "test_h16_p6cj_1440 (Hunt-16 P6C: misc H16P-3 CoWaitForMultipleHandles/fsctl_via_nt + chakra JSRT SIB-H16HC-3/H16P-6/H16P-24)" "TEST_H16_P6CJ_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16_p6cj_1440.exe
 run "test_p128_dwdml_1440 (Push 128 DWrite/DirectML/GDI+: SetAutomaticFontAxes, SIB-H16CB2-18, H16O-1/SIB-H16CB-3, SIB-H16HC-2)" "TEST_P128_DWDML_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p128_dwdml_1440.exe
+run "test_p128_webui_1440 (Push 128 Web/UI/Services: urlmon SIB-H16P-2/CB2-16/IO-12/IO-23, msctf H16K-8/CB-19/29/CB2-20, uiautomation SIB-H16CB-17/29/CB2-9, shcore SIB-H16CB-11, services H16O-10/IO-11)" "TEST_P128_WEBUI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p128_webui_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

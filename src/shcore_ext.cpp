@@ -345,6 +345,8 @@ struct CompletedBoolOp final : IAsyncOpBool_ {
     {
         if (h && !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         tt::ComBoxNode<IAsyncCompletedHandler_> *node = nullptr;
         if (h) {
             node = tt::ComBoxNode<IAsyncCompletedHandler_>::retain(h);
@@ -362,8 +364,6 @@ struct CompletedBoolOp final : IAsyncOpBool_ {
             }
         }
         if (node) {
-            AddRef();
-            refs.hold(this);
             IAsyncCompletedHandler_ *cb = node->ptr;
             if (tt_probe_com_iface(cb, 4, true)) {
                 tt::AppCall app;
@@ -386,7 +386,10 @@ struct CompletedBoolOp final : IAsyncOpBool_ {
         if (node) {
             refs.hold(node, release_com_node<IAsyncCompletedHandler_>);
             if (!tt::com_addref_safe(node->ptr)) return E_FAIL;
-            *h = node->ptr;
+            if (!tt_poke(h, node->ptr)) {
+                tt::com_release_safe(node->ptr);
+                return E_POINTER;
+            }
         }
         return S_OK;
     }
@@ -479,6 +482,8 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
     {
         if (h && !tt_probe_com_iface(h, 3, true)) return E_INVALIDARG;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         tt::ComBoxNode<tt::IUnknown> *node = nullptr;
         if (h) {
             node = tt::ComBoxNode<tt::IUnknown>::retain(h);
@@ -512,7 +517,10 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
         if (node) {
             refs.hold(node, release_com_node<tt::IUnknown>);
             if (!tt::com_addref_safe(node->ptr)) return E_FAIL;
-            *h = node->ptr;
+            if (!tt_poke(h, node->ptr)) {
+                tt::com_release_safe(node->ptr);
+                return E_POINTER;
+            }
         }
         return S_OK;
     }
@@ -520,6 +528,8 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
     {
         if (h && !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         tt::ComBoxNode<IAsyncCompletedHandler_> *node = nullptr;
         if (h) {
             node = tt::ComBoxNode<IAsyncCompletedHandler_>::retain(h);
@@ -537,8 +547,6 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
             }
         }
         if (node) {
-            AddRef();
-            refs.hold(this);
             IAsyncCompletedHandler_ *cb = node->ptr;
             if (tt_probe_com_iface(cb, 4, true)) {
                 tt::AppCall app;
@@ -561,7 +569,10 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
         if (node) {
             refs.hold(node, release_com_node<IAsyncCompletedHandler_>);
             if (!tt::com_addref_safe(node->ptr)) return E_FAIL;
-            *h = node->ptr;
+            if (!tt_poke(h, node->ptr)) {
+                tt::com_release_safe(node->ptr);
+                return E_POINTER;
+            }
         }
         return S_OK;
     }
@@ -580,7 +591,10 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
         if (node) {
             refs.hold(node, release_com_node<IBuffer_>);
             if (!tt::com_addref_safe(node->ptr)) return E_FAIL;
-            *r = node->ptr;
+            if (!tt_poke(r, node->ptr)) {
+                tt::com_release_safe(node->ptr);
+                return E_POINTER;
+            }
         }
         return S_OK;
     }
@@ -651,6 +665,8 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
     {
         if (h && !tt_probe_com_iface(h, 3, true)) return E_INVALIDARG;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         tt::ComBoxNode<tt::IUnknown> *node = nullptr;
         if (h) {
             node = tt::ComBoxNode<tt::IUnknown>::retain(h);
@@ -684,7 +700,10 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
         if (node) {
             refs.hold(node, release_com_node<tt::IUnknown>);
             if (!tt::com_addref_safe(node->ptr)) return E_FAIL;
-            *h = node->ptr;
+            if (!tt_poke(h, node->ptr)) {
+                tt::com_release_safe(node->ptr);
+                return E_POINTER;
+            }
         }
         return S_OK;
     }
@@ -692,6 +711,8 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
     {
         if (h && !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         tt::ComBoxNode<IAsyncCompletedHandler_> *node = nullptr;
         if (h) {
             node = tt::ComBoxNode<IAsyncCompletedHandler_>::retain(h);
@@ -709,8 +730,6 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
             }
         }
         if (node) {
-            AddRef();
-            refs.hold(this);
             IAsyncCompletedHandler_ *cb = node->ptr;
             if (tt_probe_com_iface(cb, 4, true)) {
                 tt::AppCall app;
@@ -733,7 +752,10 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
         if (node) {
             refs.hold(node, release_com_node<IAsyncCompletedHandler_>);
             if (!tt::com_addref_safe(node->ptr)) return E_FAIL;
-            *h = node->ptr;
+            if (!tt_poke(h, node->ptr)) {
+                tt::com_release_safe(node->ptr);
+                return E_POINTER;
+            }
         }
         return S_OK;
     }

@@ -1982,6 +1982,7 @@ class ContextImpl final : public ITfContext_ {
                 return E_INVALIDARG;
             }
             if (!o_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
+            CtfSelfPin<ContextImpl> self_pin(o_);
             ULONG ucch = 0;
             if (cch == -1) {
                 if (!pchText) return E_INVALIDARG;
@@ -2030,6 +2031,7 @@ class ContextImpl final : public ITfContext_ {
             }
             if (!pDataObject || !tt_probe_com_iface(pDataObject, 3, true)) return E_INVALIDARG;
             if (!o_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
+            CtfSelfPin<ContextImpl> self_pin(o_);
             ComBox<ITextStoreACP_> acp = o_->retain_text_store();
             if (!acp || !tt_probe_com_iface(acp->ptr, 18, true)) return E_FAIL;
             auto *ah = acp.release_holder();
@@ -2501,6 +2503,7 @@ public:
         if (!pSelection || __builtin_mul_overflow((size_t)ulCount, sizeof(TF_SELECTION_), &bytes) ||
             !tt_mem_writable(pSelection, bytes))
             return E_INVALIDARG;
+        CtfSelfPin<ContextImpl> self_pin(this);
         ComBox<ITextStoreACP_> acp = retain_text_store();
         if (!acp) return S_OK;
         auto *ah = acp.release_holder();
@@ -2549,22 +2552,26 @@ public:
         if (!pSelection || __builtin_mul_overflow((size_t)ulCount, sizeof(TF_SELECTION_), &bytes) ||
             !tt_mem_readable(pSelection, bytes))
             return E_INVALIDARG;
+        ULONG cap = ulCount > 64 ? 64 : ulCount;
+        TF_SELECTION_ sel_snap[64];
+        if (!tt_peek_copy(sel_snap, pSelection, (size_t)cap * sizeof(TF_SELECTION_)))
+            return E_INVALIDARG;
+        CtfSelfPin<ContextImpl> self_pin(this);
         ComBox<ITextStoreACP_> acp = retain_text_store();
         if (!acp) return S_OK;
         auto *acp_h = acp.release_holder();
         tt::UnwindUndo acp_guard(acp_h, ComBox<ITextStoreACP_>::unref_holder);
-        ULONG cap = ulCount > 64 ? 64 : ulCount;
         TS_SELECTION_ACP_ tmp[64];
         HRESULT hr = S_OK;
         for (ULONG i = 0; i < cap; i++) {
             LONG start = 0, len = 0;
-            if (pSelection[i].range) {
-                if (!tt_probe_com_iface(pSelection[i].range, 3, true)) { hr = E_INVALIDARG; goto done; }
+            if (sel_snap[i].range) {
+                if (!tt_probe_com_iface(sel_snap[i].range, 3, true)) { hr = E_INVALIDARG; goto done; }
                 void *q = nullptr;
                 HRESULT qhr = E_NOINTERFACE;
                 {
                     tt::AppCall app;
-                    qhr = pSelection[i].range->QueryInterface(IID_ITfRangeACP_, &q);
+                    qhr = sel_snap[i].range->QueryInterface(IID_ITfRangeACP_, &q);
                 }
                 if (qhr == S_OK && q) {
                     auto *ra = (ITfRangeACP_ *)q;
@@ -2586,8 +2593,8 @@ public:
             }
             tmp[i].acpStart = start;
             tmp[i].acpEnd = acp_end;
-            tmp[i].style.ase = pSelection[i].style.ase;
-            tmp[i].style.fInterimChar = pSelection[i].style.fInterimChar;
+            tmp[i].style.ase = sel_snap[i].style.ase;
+            tmp[i].style.fInterimChar = sel_snap[i].style.fInterimChar;
         }
         if (tt_probe_com_iface(acp_h->ptr, 10, true)) {
             tt::AppCall app;
@@ -3731,6 +3738,7 @@ public:
 
     HRESULT WINAPI Deactivate() override
     {
+        CtfSelfPin<ThreadMgrImpl> self_pin(this);
         bool deactivated = false;
         std::vector<std::pair<GUID, ComBox<ITfTextInputProcessor_>>> tips;
         ComBox<ITfDocumentMgr_> prev_focus;
@@ -4446,11 +4454,27 @@ public:
         return *this;
     }
     ~PropVarRef() { reset(); }
+    static void unref_box(void *p)
+    {
+        auto *b = static_cast<PropVarBox *>(p);
+        if (b && __atomic_sub_fetch(&b->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            VARIANT tmp = b->v;
+            tt_VariantInit(&b->v);
+            delete b;
+            tt_VariantClear(&tmp);
+        }
+    }
+    PropVarBox *release_box() noexcept
+    {
+        PropVarBox *r = p_;
+        p_ = nullptr;
+        return r;
+    }
     void reset()
     {
         PropVarBox *old = p_;
         p_ = nullptr;
-        if (old && __atomic_sub_fetch(&old->refs, 1, __ATOMIC_ACQ_REL) == 0) delete old;
+        unref_box(old);
     }
     PropVarBox *operator->() const { return p_; }
     explicit operator bool() const { return p_ != nullptr; }
@@ -4521,21 +4545,44 @@ public:
 
     void detach_ctx_locked() { ctx_ = nullptr; }
 
+    static void drain_prop_spans(std::vector<PropSpan> *drop)
+    {
+        if (!drop) return;
+        tt::UnwindUndo drop_guard(drop, [](void *p) { delete static_cast<std::vector<PropSpan> *>(p); });
+        while (!drop->empty()) {
+            PropVarBox *vb = drop->back().val.release_box();
+            auto *sh = drop->back().store.release_holder();
+            drop->pop_back();
+            if (sh) {
+                tt::UnwindUndo vb_guard(vb, PropVarRef::unref_box);
+                ComBox<ITfPropertyStore_>::unref_holder(sh);
+                vb_guard.end();
+            }
+            if (vb) PropVarRef::unref_box(vb);
+        }
+        drop_guard.end();
+        delete drop;
+    }
+
     HRESULT set_span_value_internal(LONG s, LONG e, const VARIANT *v)
     {
-        PropVarRef vbox(new (std::nothrow) PropVarBox());
-        if (!vbox) return E_OUTOFMEMORY;
+        CtfSelfPin<PropertyImpl> self_pin(this);
+        auto *vb = new (std::nothrow) PropVarBox();
+        if (!vb) return E_OUTOFMEMORY;
         if (v) {
-            HRESULT hr = tt_VariantCopy(&vbox->v, v);
-            if (hr < 0) return hr;
+            tt::UnwindUndo vb_guard(vb, PropVarRef::unref_box);
+            HRESULT hr = tt_VariantCopy(&vb->v, v);
+            vb_guard.end();
+            if (hr < 0) { PropVarRef::unref_box(vb); return hr; }
         }
+        auto *drop = new (std::nothrow) std::vector<PropSpan>();
+        if (!drop) { PropVarRef::unref_box(vb); return E_OUTOFMEMORY; }
         PropSpan sp;
-        sp.start = s; sp.end = e; sp.val = std::move(vbox);
-        std::vector<PropSpan> drop;
+        sp.start = s; sp.end = e; sp.val = PropVarRef(vb);
         pthread_mutex_lock(&lock_);
         for (auto it = spans_.begin(); it != spans_.end(); ) {
             if (prop_spans_overlap(it->start, it->end, s, e)) {
-                drop.push_back(std::move(*it));
+                drop->push_back(std::move(*it));
                 it = spans_.erase(it);
             } else {
                 ++it;
@@ -4543,7 +4590,7 @@ public:
         }
         spans_.push_back(std::move(sp));
         pthread_mutex_unlock(&lock_);
-        drop.clear();
+        drain_prop_spans(drop);
         return S_OK;
     }
 
@@ -4649,9 +4696,16 @@ public:
             return hr;
         }
         if (!vbox) return S_OK;
+        auto *vb = vbox.release_box();
         VARIANT snap {};
         tt_VariantInit(&snap);
-        HRESULT hr = tt_VariantCopy(&snap, &vbox->v);
+        HRESULT hr = S_OK;
+        {
+            tt::UnwindUndo vb_guard(vb, PropVarRef::unref_box);
+            hr = tt_VariantCopy(&snap, &vb->v);
+            vb_guard.end();
+        }
+        PropVarRef::unref_box(vb);
         if (hr != S_OK) return hr;
         if (!ctf_poke(pvarValue, snap)) {
             tt_VariantClear(&snap);
@@ -4713,13 +4767,14 @@ public:
         if (!range_get_acp_bounds(pRange, &s, &e)) return E_INVALIDARG;
         ComBox<ITfPropertyStore_> box = retain_com(pPropStore, 6);
         if (!box) return E_OUTOFMEMORY;
+        auto *drop = new (std::nothrow) std::vector<PropSpan>();
+        if (!drop) return E_OUTOFMEMORY;
         PropSpan sp;
         sp.start = s; sp.end = e; sp.store = std::move(box);
-        std::vector<PropSpan> drop;
         pthread_mutex_lock(&lock_);
         for (auto it = spans_.begin(); it != spans_.end(); ) {
             if (prop_spans_overlap(it->start, it->end, s, e)) {
-                drop.push_back(std::move(*it));
+                drop->push_back(std::move(*it));
                 it = spans_.erase(it);
             } else {
                 ++it;
@@ -4727,7 +4782,7 @@ public:
         }
         spans_.push_back(std::move(sp));
         pthread_mutex_unlock(&lock_);
-        drop.clear();
+        drain_prop_spans(drop);
         return S_OK;
     }
     HRESULT WINAPI SetValue(TfEditCookie ec, ITfRange_ *pRange, const VARIANT *pvarValue) override
@@ -4756,14 +4811,15 @@ public:
         LONG s = 0, e = 0;
         bool all = (pRange == nullptr);
         if (!all && !range_get_acp_bounds(pRange, &s, &e)) return E_INVALIDARG;
-        std::vector<PropSpan> drop;
+        auto *drop = new (std::nothrow) std::vector<PropSpan>();
+        if (!drop) return E_OUTOFMEMORY;
         pthread_mutex_lock(&lock_);
         if (all) {
-            drop.swap(spans_);
+            drop->swap(spans_);
         } else {
             for (auto it = spans_.begin(); it != spans_.end(); ) {
                 if (prop_spans_overlap(it->start, it->end, s, e)) {
-                    drop.push_back(std::move(*it));
+                    drop->push_back(std::move(*it));
                     it = spans_.erase(it);
                 } else {
                     ++it;
@@ -4771,7 +4827,7 @@ public:
             }
         }
         pthread_mutex_unlock(&lock_);
-        drop.clear();
+        drain_prop_spans(drop);
         return S_OK;
     }
 };
@@ -4926,10 +4982,24 @@ public:
             com_safe_release(ra);
         }
         HRESULT hr = S_OK;
-        {
-            tt::AppCall app;
-            hr = target->SetText(ec, 0, (const WCHAR *)text_.c_str(), (LONG)text_.size());
+        size_t tlen = text_.size();
+        WCHAR *gtext = (WCHAR *)tt_heap_alloc((tlen + 1) * sizeof(WCHAR), false);
+        if (!gtext) {
+            self_guard.end();
+            Release();
+            return E_OUTOFMEMORY;
         }
+        if (tlen) memcpy(gtext, text_.data(), tlen * sizeof(WCHAR));
+        gtext[tlen] = 0;
+        {
+            tt::UnwindUndo text_guard(gtext, tt_heap_free);
+            {
+                tt::AppCall app;
+                hr = target->SetText(ec, 0, gtext, (LONG)tlen);
+            }
+            text_guard.end();
+        }
+        tt_heap_free(gtext);
         self_guard.end();
         Release();
         return hr;
@@ -4959,20 +5029,10 @@ static HRESULT context_serialize_property(ContextImpl *ctx, ITfProperty_ *pProp,
         tt::AppCall app;
         pProp->GetValue(ec, pRange, &val);
     }
-    BYTE stack_wire[16];
-    BYTE *wire_buf = stack_wire;
+    BYTE *wire_buf = nullptr;
     size_t wire_len = 0;
     uint16_t vt = (uint16_t)val.vt;
-    wire_buf[wire_len++] = (BYTE)(vt & 0xFF);
-    wire_buf[wire_len++] = (BYTE)(vt >> 8);
-    if (val.vt == VT_I4 || val.vt == VT_UI4 || val.vt == VT_ERROR) {
-        uint32_t u = (uint32_t)val.lVal;
-        for (int i = 0; i < 4; i++) wire_buf[wire_len++] = (BYTE)((u >> (i * 8)) & 0xFF);
-    } else if (val.vt == VT_BOOL || val.vt == VT_I2 || val.vt == VT_UI2) {
-        uint16_t u = (uint16_t)val.iVal;
-        wire_buf[wire_len++] = (BYTE)(u & 0xFF);
-        wire_buf[wire_len++] = (BYTE)(u >> 8);
-    } else if (val.vt == VT_BSTR && val.bstrVal) {
+    if (val.vt == VT_BSTR && val.bstrVal) {
         size_t slen = 0;
         if (!tt_safe_cwcsnlen(val.bstrVal, 0x100000, &slen)) {
             tt_VariantClear(&val);
@@ -4984,7 +5044,7 @@ static HRESULT context_serialize_property(ContextImpl *ctx, ITfProperty_ *pProp,
             return E_INVALIDARG;
         }
         size_t total = 6u + blen;
-        wire_buf = (BYTE *)malloc(total);
+        wire_buf = (BYTE *)tt_heap_alloc(total, false);
         if (!wire_buf) {
             tt_VariantClear(&val);
             return E_OUTOFMEMORY;
@@ -4994,19 +5054,35 @@ static HRESULT context_serialize_property(ContextImpl *ctx, ITfProperty_ *pProp,
         for (int i = 0; i < 4; i++) wire_buf[2 + i] = (BYTE)((blen >> (i * 8)) & 0xFF);
         if (blen) memcpy(wire_buf + 6, val.bstrVal, blen);
         wire_len = total;
+    } else {
+        wire_buf = (BYTE *)tt_heap_alloc(16, false);
+        if (!wire_buf) {
+            tt_VariantClear(&val);
+            return E_OUTOFMEMORY;
+        }
+        wire_buf[wire_len++] = (BYTE)(vt & 0xFF);
+        wire_buf[wire_len++] = (BYTE)(vt >> 8);
+        if (val.vt == VT_I4 || val.vt == VT_UI4 || val.vt == VT_ERROR) {
+            uint32_t u = (uint32_t)val.lVal;
+            for (int i = 0; i < 4; i++) wire_buf[wire_len++] = (BYTE)((u >> (i * 8)) & 0xFF);
+        } else if (val.vt == VT_BOOL || val.vt == VT_I2 || val.vt == VT_UI2) {
+            uint16_t u = (uint16_t)val.iVal;
+            wire_buf[wire_len++] = (BYTE)(u & 0xFF);
+            wire_buf[wire_len++] = (BYTE)(u >> 8);
+        }
     }
     tt_VariantClear(&val);
     ULONG written = 0;
     HRESULT whr = S_OK;
     {
-        tt::UnwindUndo wire_guard(wire_buf != stack_wire ? wire_buf : nullptr, free);
+        tt::UnwindUndo wire_guard(wire_buf, tt_heap_free);
         {
             tt::AppCall app;
             whr = ((ISeqStream_ *)pStream)->Write(wire_buf, (ULONG)wire_len, &written);
         }
         wire_guard.end();
     }
-    if (wire_buf != stack_wire) free(wire_buf);
+    tt_heap_free(wire_buf);
     if (whr < 0) return whr;
     TF_PERSISTENT_PROPERTY_HEADER_ACP_ hdr {};
     hdr.guidType = gtype;

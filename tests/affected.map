@@ -15892,3 +15892,10 @@ src/dwrite_fontset.cpp               ^test_p128_dwdml_1440\b
 src/directml.cpp                     ^test_p128_dwdml_1440\b
 src/gdiplus.cpp                      ^test_p128_dwdml_1440\b
 tests/test_p128_dwdml_1440.c         ^test_p128_dwdml_1440\b
+# test_p128_webui_1440: Push 128 Web/UI/Services (urlmon, msctf, uiautomation, shcore_ext, services)
+src/urlmon.cpp                       ^test_p128_webui_1440\b
+src/msctf.cpp                        ^test_p128_webui_1440\b
+src/uiautomation.cpp                 ^test_p128_webui_1440\b
+src/shcore_ext.cpp                   ^test_p128_webui_1440\b
+src/services.cpp                     ^test_p128_webui_1440\b
+tests/test_p128_webui_1440.c         ^test_p128_webui_1440\b
