@@ -348,7 +348,6 @@ bool delete_sip_reg_entry(const GUID_ &g, const char *func_subkey)
 
 bool try_custom_is_my_file_type(const char *subkey, bool by_name, HANDLE hFile, const WCHAR *fileName, GUID_ *pgSubject)
 {
-    std::vector<WCHAR> path = u2w(std::string(SIP_REG_PREFIX) + subkey);
     auto ropen = (reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
     auto rclose = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
     typedef HANDLE (WINAPI *loadlib_t)(const WCHAR *);
@@ -358,14 +357,17 @@ bool try_custom_is_my_file_type(const char *subkey, bool by_name, HANDLE hFile, 
     auto pget = (getproc_t)tt_builtin_lookup("kernel32", "GetProcAddress");
     auto pfree = (freelib_t)tt_builtin_lookup("kernel32", "FreeLibrary");
     HANDLE k = nullptr;
-    if (ropen((HANDLE)(ULONG_PTR)0x80000002, path.data(), 0, 0x20019, &k) != 0) return false;
+    {
+        std::vector<WCHAR> path = u2w(std::string(SIP_REG_PREFIX) + subkey);
+        if (ropen((HANDLE)(ULONG_PTR)0x80000002, path.data(), 0, 0x20019, &k) != 0) return false;
+    }
     tt::UnwindUndo k_undo(k, [](void *h) {
         if (auto rc = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey")) rc((HANDLE)h);
     });
     bool found = false;
     auto *subs = new (std::nothrow) std::vector<std::u16string>();
     if (!subs) { k_undo.end(); rclose(k); return false; }
-    tt::UnwindUndo subs_undo(subs, [](void *p) { delete (std::vector<std::u16string> *)p; }, true);
+    tt::UnwindUndo subs_undo(subs, [](void *p) { delete (std::vector<std::u16string> *)p; });
     tt_reg_list_keys(k, *subs);
     for (size_t i = 0; !found && i < subs->size(); i++) {
         HANDLE sk = nullptr;
@@ -381,8 +383,11 @@ bool try_custom_is_my_file_type(const char *subkey, bool by_name, HANDLE hFile, 
         tt::UnwindUndo mod_undo(mod, [](void *h) {
             if (auto pf = (freelib_t)tt_builtin_lookup("kernel32", "FreeLibrary")) pf((HANDLE)h);
         });
-        std::string fn8 = w2u(fn);
-        void *p = pget(mod, fn8.c_str());
+        void *p = nullptr;
+        {
+            std::string fn8 = w2u(fn);
+            p = pget(mod, fn8.c_str());
+        }
         if (p && tt_code_callable(p)) {
             if (by_name) {
                 typedef BOOL (WINAPI *fn2_t)(WCHAR *, GUID_ *);
@@ -615,10 +620,11 @@ static WINAPI BOOL tt_CryptSIPLoad(const GUID_ *pgSubject, DWORD dwFlags, SIP_DI
 }
 
 static bool pe_get_cert_entry(Bytes f, DWORD index,
-                              uint32_t *entry_len_out, std::vector<unsigned char> *payload_out,
-                              bool *has_table_out = nullptr)
+                              uint32_t *entry_len_out, tt::TryBuf *payload_out,
+                              bool *has_table_out = nullptr, bool *oom_out = nullptr)
 {
     if (has_table_out) *has_table_out = false;
+    if (oom_out) *oom_out = false;
     size_t dir = 0;
     if (!pe_sec_dir_offset(f, nullptr, nullptr, &dir)) return false;
     uint32_t off = rd32_s(f, dir), len = rd32_s(f, dir + 4);
@@ -635,7 +641,10 @@ static bool pe_get_cert_entry(Bytes f, DWORD index,
             uint16_t ctype = (uint16_t)(f[cur + 6] | ((uint16_t)f[cur + 7] << 8));
             if (ctype != 2 /* WIN_CERT_TYPE_PKCS_SIGNED_DATA */) return false;
             if (entry_len_out) *entry_len_out = (uint32_t)(((size_t)wl + 7u) & ~7u);
-            if (payload_out) payload_out->assign(f.begin() + cur + 8, f.begin() + cur + wl);
+            if (payload_out && wl > 8 && !payload_out->append(f.data() + cur + 8, wl - 8)) {
+                if (oom_out) *oom_out = true;
+                return false;
+            }
             return true;
         }
         cur += adv;
@@ -677,8 +686,9 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
     if (has_file) {
         if (is_pe_file(f)) {
             is_pe = true;
-            bool has_table = false;
-            has_sig = pe_get_cert_entry(f, dwIndex, &pe_entry_len, &sig, &has_table);
+            bool has_table = false, oom = false;
+            has_sig = pe_get_cert_entry(f, dwIndex, &pe_entry_len, &blob_sig, &has_table, &oom);
+            if (oom) return fail(ERROR_NOT_ENOUGH_MEMORY);
             if (!has_sig) return fail(has_table && dwIndex > 0 ? E_NO_MATCH : TRUST_E_NOSIGNATURE_);
         } else if (dwIndex != 0) {
             return fail(E_NO_MATCH);

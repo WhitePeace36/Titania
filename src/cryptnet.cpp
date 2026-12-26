@@ -480,7 +480,7 @@ bool fetch_http_url(const std::string &url, DWORD timeout_ms, size_t max_bytes, 
     if (!tt_http_available()) { err_out = ERROR_INTERNET_CANNOT_CONNECT_; return false; }
     tt_http_req *r = new (std::nothrow) tt_http_req();
     if (!r) { err_out = ERROR_NOT_ENOUGH_MEMORY; return false; }
-    tt::UnwindUndo r_undo(r, [](void *p) { auto *q = (tt_http_req *)p; tt_http_stop(q); delete q; }, true);
+    tt::UnwindUndo r_undo(r, [](void *p) { auto *q = (tt_http_req *)p; tt_http_stop(q); delete q; });
     auto finish = [&]() { r_undo.end(); tt_http_stop(r); delete r; };
     r->url = url;
     r->cookies = false;
@@ -882,7 +882,7 @@ bool post_http_ocsp(const std::string &url, const std::vector<BYTE> &req_der, DW
     if (!tt_http_available() || req_der.empty()) return false;
     tt_http_req *r = new (std::nothrow) tt_http_req();
     if (!r) return false;
-    tt::UnwindUndo r_undo(r, [](void *p) { auto *q = (tt_http_req *)p; tt_http_stop(q); delete q; }, true);
+    tt::UnwindUndo r_undo(r, [](void *p) { auto *q = (tt_http_req *)p; tt_http_stop(q); delete q; });
     auto finish = [&]() { r_undo.end(); tt_http_stop(r); delete r; };
     r->method = "POST";
     r->url = url;
@@ -989,10 +989,10 @@ int check_cert_via_ocsp(const CERT_CONTEXT *cert, const CERT_CONTEXT *issuer,
         !is.pbCertEncoded || !is.cbCertEncoded || is.cbCertEncoded > MAX_RETRIEVAL_BYTES ||
         !tt_mem_readable(is.pbCertEncoded, is.cbCertEncoded))
         return -1;
-    struct OcspBufs { UrlCollection col; std::vector<BYTE> req_der, resp_der; };
+    struct OcspBufs { UrlCollection col; std::vector<BYTE> req_der, resp_der; std::string req_hex, url, ckey, nkey; };
     auto *ob = new (std::nothrow) OcspBufs();
     if (!ob) return -1;
-    tt::UnwindUndo ob_undo(ob, [](void *p) { delete (OcspBufs *)p; }, true);
+    tt::UnwindUndo ob_undo(ob, [](void *p) { delete (OcspBufs *)p; });
     collect_cert_aia(&cs, NID_ad_OCSP, ob->col);
     if (ob->col.urls.empty()) { ob_undo.end(); delete ob; return -1; }
 
@@ -1025,42 +1025,42 @@ int check_cert_via_ocsp(const CERT_CONTEXT *cert, const CERT_CONTEXT *issuer,
     unsigned char rh[32] = {}; unsigned rhl = 0;
     EVP_Digest(ob->req_der.data(), ob->req_der.size(), rh, &rhl, EVP_sha256(), nullptr);
     static const char hx[] = "0123456789abcdef";
-    std::string req_hex; req_hex.reserve(64);
-    for (unsigned i = 0; i < 32; i++) { req_hex += hx[rh[i] >> 4]; req_hex += hx[rh[i] & 0xF]; }
+    ob->req_hex.reserve(64);
+    for (unsigned i = 0; i < 32; i++) { ob->req_hex += hx[rh[i] >> 4]; ob->req_hex += hx[rh[i] & 0xF]; }
 
     bool saw_stale = false;
     int verdict = -1;
     for (const auto &wu : ob->col.urls) {
-        std::string url = w2u(wu.data());
-        if (strncasecmp(url.c_str(), "http://", 7) != 0 && strncasecmp(url.c_str(), "https://", 8) != 0)
+        ob->url = w2u(wu.data());
+        if (strncasecmp(ob->url.c_str(), "http://", 7) != 0 && strncasecmp(ob->url.c_str(), "https://", 8) != 0)
             continue;
-        std::string ckey = "ocsp:" + url + ":" + req_hex;
+        ob->ckey = "ocsp:" + ob->url + ":" + ob->req_hex;
         ob->resp_der.clear();
-        if (cache_read(ckey, nullptr, 1024 * 1024, ob->resp_der)) {
+        if (cache_read(ob->ckey, nullptr, 1024 * 1024, ob->resp_der)) {
             int r = verify_ocsp_resp(ob->resp_der, cid, xi, when, crl_now, reason_out);
             if (r >= 0) { verdict = r; break; }
             if (r == -2) saw_stale = true;
         }
         if (cache_only || is_cancelled()) continue;
-        std::string nkey = "ocsp:" + url;
-        if (neg_cache_hit(nkey, nullptr)) continue;
+        ob->nkey = "ocsp:" + ob->url;
+        if (neg_cache_hit(ob->nkey, nullptr)) continue;
         uint64_t now = mono_ms();
         if (now >= deadline) break;
         uint64_t rem = deadline - now;
         DWORD rem_ms = rem > (uint64_t)INT_MAX ? (DWORD)INT_MAX : (DWORD)rem;
         ob->resp_der.clear();
-        if (post_http_ocsp(url, ob->req_der, rem_ms, ob->resp_der)) {
-            neg_cache_erase(nkey);
+        if (post_http_ocsp(ob->url, ob->req_der, rem_ms, ob->resp_der)) {
+            neg_cache_erase(ob->nkey);
             bool cacheable = false;
             int r = verify_ocsp_resp(ob->resp_der, cid, xi, when, crl_now, reason_out, &cacheable);
             if (r >= 0) {
-                if (cacheable) cache_write(ckey, ob->resp_der);
+                if (cacheable) cache_write(ob->ckey, ob->resp_der);
                 verdict = r;
                 break;
             }
             if (r == -2) saw_stale = true;
         } else if (!is_cancelled()) {
-            neg_cache_put(nkey, ERROR_INTERNET_TIMEOUT_);
+            neg_cache_put(ob->nkey, ERROR_INTERNET_TIMEOUT_);
         }
     }
     cid_undo.end();
@@ -1084,9 +1084,16 @@ BOOL retrieve_object_by_url_impl(const WCHAR *pszUrl, const char *pszObjectOid, 
 
     if (is_cancelled()) return fail(ERROR_CANCELLED_);
 
-    std::vector<WCHAR> url_w(url_len + 1, 0);
-    if (!tt_peek_copy(url_w.data(), pszUrl, url_len * sizeof(WCHAR))) return fail(ERROR_INVALID_PARAMETER);
-    std::string url = w2u(url_w.data());
+    struct RetrieveBufs { std::string url; std::vector<BYTE> raw; };
+    auto *rb = new (std::nothrow) RetrieveBufs();
+    if (!rb) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    tt::UnwindUndo raw_undo(rb, [](void *p) { delete (RetrieveBufs *)p; });
+    auto free_raw = [&]() { raw_undo.end(); delete rb; };
+    {
+        std::vector<WCHAR> url_w(url_len + 1, 0);
+        if (!tt_peek_copy(url_w.data(), pszUrl, url_len * sizeof(WCHAR))) { free_raw(); return fail(ERROR_INVALID_PARAMETER); }
+        rb->url = w2u(url_w.data());
+    }
     size_t max_bytes = DEFAULT_MAX_BYTES;
     FT resync_val{};
     const FT *resync = nullptr;
@@ -1111,34 +1118,30 @@ BOOL retrieve_object_by_url_impl(const WCHAR *pszUrl, const char *pszObjectOid, 
             http_status_ptr = &pAuxInfo->dwHttpStatusCode;
     }
 
-    auto *raw = new (std::nothrow) std::vector<BYTE>();
-    if (!raw) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    tt::UnwindUndo raw_undo(raw, [](void *p) { delete (std::vector<BYTE> *)p; }, true);
-    auto free_raw = [&]() { raw_undo.end(); delete raw; };
     DWORD err = 0;
 
-    if (!strncasecmp(url.c_str(), "file:", 5)) {
+    if (!strncasecmp(rb->url.c_str(), "file:", 5)) {
         if (!allow_file_scheme) { free_raw(); return fail(ERROR_FILE_NOT_FOUND_); }
-        if (!fetch_file_url(url, max_bytes, *raw, err)) { free_raw(); return fail(err); }
-    } else if (!strncasecmp(url.c_str(), "http://", 7) || !strncasecmp(url.c_str(), "https://", 8)) {
+        if (!fetch_file_url(rb->url, max_bytes, rb->raw, err)) { free_raw(); return fail(err); }
+    } else if (!strncasecmp(rb->url.c_str(), "http://", 7) || !strncasecmp(rb->url.c_str(), "https://", 8)) {
         bool from_cache = false;
         if (!(dwRetrievalFlags & CRYPT_WIRE_ONLY_RETRIEVAL_)) {
-            from_cache = cache_read(url, resync, max_bytes, *raw);
+            from_cache = cache_read(rb->url, resync, max_bytes, rb->raw);
         }
         if (!from_cache) {
             if (dwRetrievalFlags & CRYPT_CACHE_ONLY_RETRIEVAL_) { free_raw(); return fail(ERROR_FILE_NOT_FOUND_); }
-            if (!(dwRetrievalFlags & CRYPT_WIRE_ONLY_RETRIEVAL_) && !resync && neg_cache_hit(url, &err)) {
+            if (!(dwRetrievalFlags & CRYPT_WIRE_ONLY_RETRIEVAL_) && !resync && neg_cache_hit(rb->url, &err)) {
                 free_raw();
                 return fail(err);
             }
-            if (!fetch_http_url(url, dwTimeout, max_bytes, *raw, http_status_ptr, err)) {
+            if (!fetch_http_url(rb->url, dwTimeout, max_bytes, rb->raw, http_status_ptr, err)) {
                 if (err != ERROR_CANCELLED_ && !(dwRetrievalFlags & CRYPT_DONT_CACHE_RESULT_))
-                    neg_cache_put(url, err);
+                    neg_cache_put(rb->url, err);
                 free_raw();
                 return fail(err);
             }
-            neg_cache_erase(url);
-            if (!(dwRetrievalFlags & CRYPT_DONT_CACHE_RESULT_)) cache_write(url, *raw);
+            neg_cache_erase(rb->url);
+            if (!(dwRetrievalFlags & CRYPT_DONT_CACHE_RESULT_)) cache_write(rb->url, rb->raw);
         }
         if (from_cache_out) *from_cache_out = from_cache;
     } else {
@@ -1146,7 +1149,7 @@ BOOL retrieve_object_by_url_impl(const WCHAR *pszUrl, const char *pszObjectOid, 
         return fail(ERROR_FILE_NOT_FOUND_);
     }
 
-    bool dec_ok = decode_retrieved_object(pszObjectOid, dwRetrievalFlags, *raw, ppvObject, err);
+    bool dec_ok = decode_retrieved_object(pszObjectOid, dwRetrievalFlags, rb->raw, ppvObject, err);
     if (!dec_ok) {
         free_raw();
         return fail(err);
@@ -1156,7 +1159,7 @@ BOOL retrieve_object_by_url_impl(const WCHAR *pszUrl, const char *pszObjectOid, 
         tt_poke_copy(last_sync_ptr, &ft, sizeof ft);
     }
 
-    TT_TRACE("CryptRetrieveObjectByUrlW(%s, oid=%p, flags=%#x) -> OK (%zu bytes)\n", url.c_str(), pszObjectOid, dwRetrievalFlags, raw->size());
+    TT_TRACE("CryptRetrieveObjectByUrlW(%s, oid=%p, flags=%#x) -> OK (%zu bytes)\n", rb->url.c_str(), pszObjectOid, dwRetrievalFlags, rb->raw.size());
     free_raw();
     return TRUE;
 }

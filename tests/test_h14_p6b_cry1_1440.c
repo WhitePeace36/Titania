@@ -480,6 +480,29 @@ typedef DWORD (WINAPI *pfn_GetFriendlyA)(PCCERT_CONTEXT, LPSTR, DWORD);
 typedef LONG  (WINAPI *pfn_CertTrustInit)(void *);
 typedef BOOL  (WINAPI *pfn_CertTrustCertPolicy)(void *, DWORD, BOOL, DWORD);
 
+typedef struct {
+    DWORD cbSize; LPCSTR pszUsageIdentifier; DWORD dwKeySpec, dwAcquirePrivateKeyFlags, cIssuer;
+    CERT_NAME_BLOB *rgIssuer; PFN_CERT_CHAIN_FIND_BY_ISSUER_CALLBACK pfnFindCallback; void *pvFindArg;
+    DWORD *pdwIssuerChainIndex, *pdwIssuerElementIndex;
+} FIND_BY_ISSUER_EX;
+
+struct find_chain_seh_arg {
+    HCERTSTORE store;
+    FIND_BY_ISSUER_EX *fp;
+};
+static BOOL WINAPI find_chain_raise_cb(PCCERT_CONTEXT c, void *arg)
+{
+    (void)c; (void)arg;
+    RaiseException(0xE0001440u, 0, 0, NULL);
+    return TRUE;
+}
+static void call_find_chain_seh(void *p)
+{
+    struct find_chain_seh_arg *a = (struct find_chain_seh_arg *)p;
+    CertFindChainInStore(a->store, X509_ASN_ENCODING, CERT_CHAIN_FIND_BY_ISSUER_NO_KEY_FLAG,
+                         CERT_CHAIN_FIND_BY_ISSUER, a->fp, NULL);
+}
+
 static void test_h14p6b_22_probes(PCCERT_CONTEXT cert, PCCERT_CONTEXT cdp_cert)
 {
     /* 1. crypt_cmsg_param.cpp: unprobed CryptMsgControl under m->lock + CryptMsgGetAndVerifySigner + countersig */
@@ -522,6 +545,20 @@ static void test_h14p6b_22_probes(PCCERT_CONTEXT cert, PCCERT_CONTEXT cdp_cert)
                 vp.dwSignerType = CMSG_VERIFY_SIGNER_CERT;
                 vp.pvSigner = &bad_cert;
                 CHECK(!CryptMsgControl(hm, 0, CMSG_CTRL_VERIFY_SIGNATURE_EX, &vp), "CTRL_VERIFY_EX NULL pCertInfo");
+
+                /* CMSG_CTRL_ADD_CMS_SIGNER_INFO with bad nested pointers + ADD_SIGNER + Countersign + GetParam ro buf */
+                CMSG_CMS_SIGNER_INFO bad_si;
+                memset(&bad_si, 0, sizeof(bad_si));
+                bad_si.dwVersion = 1;
+                bad_si.SignerId.dwIdChoice = CERT_ID_ISSUER_SERIAL_NUMBER;
+                bad_si.SignerId.IssuerSerialNumber.Issuer.cbData = 16;
+                bad_si.SignerId.IssuerSerialNumber.Issuer.pbData = (BYTE *)g_noaccess;
+                bad_si.HashAlgorithm.pszObjId = (LPSTR)g_noaccess;
+                CHECK(!CryptMsgControl(hm, 0, CMSG_CTRL_ADD_CMS_SIGNER_INFO, &bad_si), "CTRL_ADD_CMS_SIGNER_INFO bad nested ptrs");
+                CHECK(!CryptMsgControl(hm, 0, CMSG_CTRL_ADD_SIGNER, g_noaccess), "CTRL_ADD_SIGNER noaccess");
+                CHECK(!CryptMsgCountersign(hm, 0, 1, (PCMSG_SIGNER_ENCODE_INFO)g_noaccess), "CryptMsgCountersign noaccess");
+                DWORD gl = 4096;
+                CHECK(!CryptMsgGetParam(hm, CMSG_CONTENT_PARAM, 0, g_ro_page, &gl), "CryptMsgGetParam ro buf");
 
                 /* CryptMsgGetAndVerifySigner unprobed out/index/stores */
                 CHECK(!CryptMsgGetAndVerifySigner(hm, 0, NULL, 0, (PCCERT_CONTEXT *)g_ro_page, NULL), "GetAndVerify ro signer");
@@ -602,11 +639,6 @@ static void test_h14p6b_22_probes(PCCERT_CONTEXT cert, PCCERT_CONTEXT cdp_cert)
 
         HCERTSTORE ms = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
         if (ms) {
-            typedef struct {
-                DWORD cbSize; LPCSTR pszUsageIdentifier; DWORD dwKeySpec, dwAcquirePrivateKeyFlags, cIssuer;
-                CERT_NAME_BLOB *rgIssuer; PFN_CERT_CHAIN_FIND_BY_ISSUER_CALLBACK pfnFindCallback; void *pvFindArg;
-                DWORD *pdwIssuerChainIndex, *pdwIssuerElementIndex;
-            } FIND_BY_ISSUER_EX;
             CertAddCertificateContextToStore(ms, cert, CERT_STORE_ADD_ALWAYS, NULL);
             FIND_BY_ISSUER_EX fp;
             memset(&fp, 0, sizeof(fp));
@@ -630,6 +662,36 @@ static void test_h14p6b_22_probes(PCCERT_CONTEXT cert, PCCERT_CONTEXT cdp_cert)
             CHECK(CertFindChainInStore(ms, X509_ASN_ENCODING, CERT_CHAIN_FIND_BY_ISSUER_NO_KEY_FLAG,
                                        CERT_CHAIN_FIND_BY_ISSUER, &fp, NULL) == NULL,
                   "CertFindChainInStore ro pdwIssuerChainIndex");
+
+            /* Oversized total issuer bytes (> 4 MiB cap) rejected cleanly without OOM abort */
+            BYTE *big_iss = (BYTE *)VirtualAlloc(NULL, 1u << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (big_iss) {
+                CERT_NAME_BLOB big_blobs[5];
+                for (int bi = 0; bi < 5; bi++) { big_blobs[bi].cbData = 1u << 20; big_blobs[bi].pbData = big_iss; }
+                memset(&fp, 0, sizeof(fp));
+                fp.cbSize = sizeof(fp);
+                fp.cIssuer = 5;
+                fp.rgIssuer = big_blobs;
+                CHECK(CertFindChainInStore(ms, X509_ASN_ENCODING, CERT_CHAIN_FIND_BY_ISSUER_NO_KEY_FLAG,
+                                           CERT_CHAIN_FIND_BY_ISSUER, &fp, NULL) == NULL &&
+                      GetLastError() == (DWORD)E_INVALIDARG,
+                      "CertFindChainInStore oversized total issuer bytes gle=0x%lx", (unsigned long)GetLastError());
+                VirtualFree(big_iss, 0, MEM_RELEASE);
+            }
+
+            /* SEH unwind out of pfnFindCallback with cIssuer > 0 (must free FindIssuerSnap/c/ch cleanly) */
+            CERT_NAME_BLOB match_iss = cert->pCertInfo->Issuer;
+            memset(&fp, 0, sizeof(fp));
+            fp.cbSize = sizeof(fp);
+            fp.cIssuer = 1;
+            fp.rgIssuer = &match_iss;
+            fp.pfnFindCallback = find_chain_raise_cb;
+            struct find_chain_seh_arg sarg = { ms, &fp };
+            struct seh_ctx sctx = { 0 };
+            int unwound = seh_call(call_find_chain_seh, &sarg, &sctx);
+            CHECK(unwound && sctx.code == 0xE0001440u,
+                  "CertFindChainInStore SEH unwind unwound=%d code=0x%lx", unwound, (unsigned long)sctx.code);
+
             CertCloseStore(ms, 0);
         }
 

@@ -166,140 +166,232 @@ const bytes *signer_digest(msg_t *m, DWORD i)
     return &h->final();
 }
 
-BOOL encode_get_param(msg_t *m, DWORD type, DWORD index, void *buf, DWORD *len)
+struct FallibleBytes {
+    BYTE *p = nullptr;
+    size_t n = 0;
+    FallibleBytes() = default;
+    ~FallibleBytes() { free(p); }
+    FallibleBytes(const FallibleBytes &) = delete;
+    FallibleBytes &operator=(const FallibleBytes &) = delete;
+    bool copy_host(const void *src, size_t len)
+    {
+        free(p); p = nullptr; n = 0;
+        if (!len) return true;
+        if (!src) return false;
+        p = (BYTE *)malloc(len);
+        if (!p) return false;
+        memcpy(p, src, len);
+        n = len;
+        return true;
+    }
+    bool copy_guest(const BYTE *src, DWORD len, DWORD max_bytes = 64u << 20)
+    {
+        free(p); p = nullptr; n = 0;
+        if (!src || !len || len > max_bytes) return false;
+        p = (BYTE *)malloc(len);
+        if (!p) return false;
+        if (!tt_peek_copy(p, src, len)) { free(p); p = nullptr; return false; }
+        n = len;
+        return true;
+    }
+    const BYTE *data() const { return p; }
+    size_t size() const { return n; }
+};
+bool peek_cstr(const char *src, size_t max_len, std::string &out)
+{
+    size_t n = 0;
+    if (!src || max_len > 256 || !tt_safe_cstrnlen(src, max_len, &n) || n >= max_len) return false;
+    char tmp[256];
+    if (n && !tt_peek_copy(tmp, src, n)) return false;
+    out.assign(tmp, n);
+    return true;
+}
+struct ParamResult {
+    enum Kind { K_ERR, K_BYTES, K_SIZE_ONLY, K_DECODE, K_ATTRS, K_CERT_ID, K_CERT_INFO, K_ALGID, K_RECIPIENT } kind = K_ERR;
+    DWORD err = 0;
+    size_t need = 0;
+    FallibleBytes fb;
+    bytes raw, raw2;
+    const char *dec_type = nullptr;
+    DWORD choice = 0;
+    bytes issuer, serial, keyid;
+    algid_t alg;
+    bool omit_null = false;
+    recipient_t recip;
+
+    bool set_err(DWORD e) { kind = K_ERR; err = e; return false; }
+    bool set_bytes(const void *d, size_t n, bool want_copy, DWORD cap)
+    {
+        need = n;
+        if (!want_copy || cap < n) { kind = K_SIZE_ONLY; return true; }
+        if (!fb.copy_host(d, n)) return set_err(ERROR_NOT_ENOUGH_MEMORY);
+        kind = K_BYTES;
+        return true;
+    }
+    bool set_dword(DWORD v, bool want_copy, DWORD cap) { return set_bytes(&v, 4, want_copy, cap); }
+    bool set_decode(const char *t, bytes &&der) { kind = K_DECODE; dec_type = t; raw = std::move(der); return true; }
+    bool set_attrs(const std::vector<attr_t> &a, const bytes &r = bytes())
+    {
+        if (a.empty()) return set_err(E_ATTRIBUTES_MISSING);
+        if (r.empty()) return set_decode(x509_type(48 /* PKCS_ATTRIBUTES */), attrs_der(a, 0x31));
+        kind = K_ATTRS;
+        raw = r; raw[0] = 0x31;
+        raw2 = attrs_der(a, 0x31);
+        return true;
+    }
+    bool set_cert_id(DWORD ch, const bytes &is, const bytes &sn, const bytes &kid)
+    {
+        kind = K_CERT_ID; choice = ch; issuer = is; serial = sn; keyid = kid;
+        return true;
+    }
+    bool set_cert_info(DWORD ch, const bytes &is, const bytes &sn, const bytes &kid)
+    {
+        kind = K_CERT_INFO; choice = ch; issuer = is; serial = sn; keyid = kid;
+        return true;
+    }
+    bool set_algid(const algid_t &a, bool om) { kind = K_ALGID; alg = a; omit_null = om; return true; }
+    bool set_recipient(const recipient_t &rc)
+    {
+        if (rc.choice > RC_MAIL_LIST) return set_err(E_UNKNOWN_ALGO);
+        kind = K_RECIPIENT; recip = rc;
+        return true;
+    }
+};
+
+void encode_get_param(msg_t *m, DWORD type, DWORD index, bool want_copy, DWORD cap, ParamResult &r)
 {
     switch (m->type) {
     case M_DATA:
         if (type != P_CONTENT && type != P_BARE) break;
-        if (m->streamed) return fail(E_INVALIDARG_);
-        { bytes b = data_bare(m); if (type == P_BARE) return put_bytes(b.data(), b.size(), buf, len); bytes c = content_info(OID_DATA, b); return put_bytes(c.data(), c.size(), buf, len); }
+        if (m->streamed) { r.set_err(E_INVALIDARG_); return; }
+        { bytes b = data_bare(m); if (type == P_BARE) { r.set_bytes(b.data(), b.size(), want_copy, cap); return; } bytes c = content_info(OID_DATA, b); r.set_bytes(c.data(), c.size(), want_copy, cap); return; }
     case M_HASHED:
         if (type == P_CONTENT || type == P_BARE) {
-            if (m->streamed) return fail(E_INVALIDARG_);
+            if (m->streamed) { r.set_err(E_INVALIDARG_); return; }
             bytes b = hashed_bare(m);
-            if (type == P_BARE) return put_bytes(b.data(), b.size(), buf, len);
-            bytes c = content_info(OID_DIGESTED, b); return put_bytes(c.data(), c.size(), buf, len);
+            if (type == P_BARE) { r.set_bytes(b.data(), b.size(), want_copy, cap); return; }
+            bytes c = content_info(OID_DIGESTED, b); r.set_bytes(c.data(), c.size(), want_copy, cap); return;
         }
-        if (type == P_COMPUTED_HASH) { const bytes &h = m->hash.final(); return put_bytes(h.data(), h.size(), buf, len); }
-        if (type == P_VERSION) { if (m->st != S_FINAL) return fail(E_MSG_ERROR); return dword_out(0, buf, len); }
+        if (type == P_COMPUTED_HASH) { const bytes &h = m->hash.final(); r.set_bytes(h.data(), h.size(), want_copy, cap); return; }
+        if (type == P_VERSION) { if (m->st != S_FINAL) { r.set_err(E_MSG_ERROR); return; } r.set_dword(0, want_copy, cap); return; }
         break;
     case M_SIGNED:
         if (type == P_CONTENT || type == P_BARE) {
-            if (m->streamed) return fail(E_INVALIDARG_);
+            if (m->streamed) { r.set_err(E_INVALIDARG_); return; }
             bytes b = signed_bare(m, false);
-            if (type == P_BARE) return put_bytes(b.data(), b.size(), buf, len);
-            bytes c = content_info(OID_SIGNED, b); return put_bytes(c.data(), c.size(), buf, len);
+            if (type == P_BARE) { r.set_bytes(b.data(), b.size(), want_copy, cap); return; }
+            bytes c = content_info(OID_SIGNED, b); r.set_bytes(c.data(), c.size(), want_copy, cap); return;
         }
         if (type == P_COMPUTED_HASH) {
-            if (index >= m->signers.size()) return fail(E_INVALID_INDEX);
+            if (index >= m->signers.size()) { r.set_err(E_INVALID_INDEX); return; }
             hasher &h = *m->signers[index].h;
-            if (h.done) return put_bytes(h.value.data(), h.value.size(), buf, len);
-            if (!h.c) return fail(NTE_BAD_ALGID_);
+            if (h.done) { r.set_bytes(h.value.data(), h.value.size(), want_copy, cap); return; }
+            if (!h.c) { r.set_err(NTE_BAD_ALGID_); return; }
             /* the hash so far, without finishing it */
             EVP_MD_CTX *c = EVP_MD_CTX_new();
             BYTE v[EVP_MAX_MD_SIZE]; unsigned l = 0;
             bool ok = c && EVP_MD_CTX_copy_ex(c, h.c) == 1 && EVP_DigestFinal_ex(c, v, &l) == 1;
             EVP_MD_CTX_free(c);
-            if (!ok) { ERR_clear_error(); return fail(ERROR_NOT_ENOUGH_MEMORY); }
-            return put_bytes(v, l, buf, len);
+            if (!ok) { ERR_clear_error(); r.set_err(ERROR_NOT_ENOUGH_MEMORY); return; }
+            r.set_bytes(v, l, want_copy, cap); return;
         }
         if (type == P_ENCODED_SIGNER) {
-            if (index >= m->signers.size()) return fail(E_INVALID_INDEX);
+            if (index >= m->signers.size()) { r.set_err(E_INVALID_INDEX); return; }
             bytes s = signer_der(m->signers[index]);
-            return put_bytes(s.data(), s.size(), buf, len);
+            r.set_bytes(s.data(), s.size(), want_copy, cap); return;
         }
-        if (type == P_VERSION) return dword_out(signed_version(m), buf, len);
+        if (type == P_VERSION) { r.set_dword(signed_version(m), want_copy, cap); return; }
         break;
     case M_ENVELOPED:
         if (type == P_CONTENT || type == P_BARE) {
-            if (m->streamed) return fail(E_INVALIDARG_);
+            if (m->streamed) { r.set_err(E_INVALIDARG_); return; }
             bytes b = enveloped_bare(m);
-            if (type == P_BARE) return put_bytes(b.data(), b.size(), buf, len);
-            bytes c = content_info(OID_ENVELOPED, b); return put_bytes(c.data(), c.size(), buf, len);
+            if (type == P_BARE) { r.set_bytes(b.data(), b.size(), want_copy, cap); return; }
+            bytes c = content_info(OID_ENVELOPED, b); r.set_bytes(c.data(), c.size(), want_copy, cap); return;
         }
         break;
     }
-    return fail(E_INVALID_MSG_TYPE);
+    r.set_err(E_INVALID_MSG_TYPE);
 }
 
-BOOL decode_get_param(msg_t *m, DWORD type, DWORD index, void *buf, DWORD *len)
+void decode_get_param(msg_t *m, DWORD type, DWORD index, bool want_copy, DWORD cap, ParamResult &r)
 {
-    if (type == P_TYPE) return dword_out(m->type, buf, len);
+    if (type == P_TYPE) { r.set_dword(m->type, want_copy, cap); return; }
     if (!m->started || (!m->done && !m->streamed)) {   /* nothing decoded yet */
         /* Win11 faults reading the missing content of a data or digested message; a signed one has none */
-        if (type == P_CONTENT && (m->type == M_DATA || m->type == M_HASHED)) return fail(STATUS_ACCESS_VIOLATION_);
-        if (type == P_CONTENT && m->type == M_SIGNED) return fail(ERROR_INVALID_DATA_);
-        return fail(E_INVALID_MSG_TYPE);
+        if (type == P_CONTENT && (m->type == M_DATA || m->type == M_HASHED)) { r.set_err(STATUS_ACCESS_VIOLATION_); return; }
+        if (type == P_CONTENT && m->type == M_SIGNED) { r.set_err(ERROR_INVALID_DATA_); return; }
+        r.set_err(E_INVALID_MSG_TYPE); return;
     }
     if (!m->done) {   /* streamed and not complete: what has been decoded so far */
         bool ready = m->type == M_ENVELOPED ? m->have_recipients && type != P_UNPROTECTED_ATTR && (type != P_ENVELOPE_ALG || m->have_ce) : false;
-        if (!ready && type != P_INNER) return fail(E_STREAM_NOT_READY);
+        if (!ready && type != P_INNER) { r.set_err(E_STREAM_NOT_READY); return; }
     }
     if (type == P_ENCODED_MESSAGE) {
         if (m->type == M_SIGNED && m->modified) {
-            if (m->streamed) return fail(E_INVALID_MSG_TYPE);   /* the content was not kept */
+            if (m->streamed) { r.set_err(E_INVALID_MSG_TYPE); return; }   /* the content was not kept */
             bytes b = signed_bare(m, true);
             bytes c = m->had_ci ? content_info(OID_SIGNED, b) : b;
-            return put_bytes(c.data(), c.size(), buf, len);
+            r.set_bytes(c.data(), c.size(), want_copy, cap); return;
         }
-        if (m->raw.empty()) return fail(E_INVALID_MSG_TYPE);
-        return put_bytes(m->raw.data(), m->raw.size(), buf, len);
+        if (m->raw.empty()) { r.set_err(E_INVALID_MSG_TYPE); return; }
+        r.set_bytes(m->raw.data(), m->raw.size(), want_copy, cap); return;
     }
     switch (m->type) {
     case M_DATA:
-        if (type == P_CONTENT) return put_bytes(m->content.data(), m->content.size(), buf, len);
+        if (type == P_CONTENT) { r.set_bytes(m->content.data(), m->content.size(), want_copy, cap); return; }
         break;
     case M_HASHED:
         switch (type) {
-        case P_VERSION: return dword_out(m->version, buf, len);
-        case P_HASH_ALG: return algid_out(m->hash_alg, true, buf, len);
-        case P_INNER: return put_bytes(m->inner.c_str(), m->inner.empty() ? 0 : m->inner.size() + 1, buf, len);
-        case P_CONTENT: if (m->flags & F_DETACHED) break; return put_bytes(m->content.data(), m->content.size(), buf, len);
-        case P_HASH_DATA: return put_bytes(m->digest.data(), m->digest.size(), buf, len);
-        case P_COMPUTED_HASH: if (!m->hash.c) return fail(NTE_BAD_ALGID_); { const bytes &h = m->hash.final(); return put_bytes(h.data(), h.size(), buf, len); }
+        case P_VERSION: r.set_dword(m->version, want_copy, cap); return;
+        case P_HASH_ALG: r.set_algid(m->hash_alg, true); return;
+        case P_INNER: r.set_bytes(m->inner.c_str(), m->inner.empty() ? 0 : m->inner.size() + 1, want_copy, cap); return;
+        case P_CONTENT: if (m->flags & F_DETACHED) break; r.set_bytes(m->content.data(), m->content.size(), want_copy, cap); return;
+        case P_HASH_DATA: r.set_bytes(m->digest.data(), m->digest.size(), want_copy, cap); return;
+        case P_COMPUTED_HASH: if (!m->hash.c) { r.set_err(NTE_BAD_ALGID_); return; } { const bytes &h = m->hash.final(); r.set_bytes(h.data(), h.size(), want_copy, cap); return; }
         }
         break;
     case M_SIGNED:
         switch (type) {
         case P_CONTENT:
-            if (m->streamed && m->content.empty()) return fail(E_INVALID_MSG_TYPE);
-            return put_bytes(m->content.data(), m->content.size(), buf, len);
-        case P_INNER: return put_bytes(m->inner.c_str(), m->inner.size() + 1, buf, len);
-        case P_SIGNER_COUNT: return dword_out((DWORD)m->signers.size(), buf, len);
-        case P_CERT_COUNT: { DWORD c = 0; for (auto &x : m->certs) if (x[0] == 0x30) c++; return dword_out(c, buf, len); }
-        case P_CRL_COUNT: return dword_out((DWORD)m->crls.size(), buf, len);
-        case P_ATTR_CERT_COUNT: { DWORD c = 0; for (auto &x : m->certs) if (x[0] != 0x30) c++; return dword_out(c, buf, len); }
-        case P_VERSION: return dword_out(m->version, buf, len);
+            if (m->streamed && m->content.empty()) { r.set_err(E_INVALID_MSG_TYPE); return; }
+            r.set_bytes(m->content.data(), m->content.size(), want_copy, cap); return;
+        case P_INNER: r.set_bytes(m->inner.c_str(), m->inner.size() + 1, want_copy, cap); return;
+        case P_SIGNER_COUNT: r.set_dword((DWORD)m->signers.size(), want_copy, cap); return;
+        case P_CERT_COUNT: { DWORD c = 0; for (auto &x : m->certs) if (x[0] == 0x30) c++; r.set_dword(c, want_copy, cap); return; }
+        case P_CRL_COUNT: r.set_dword((DWORD)m->crls.size(), want_copy, cap); return;
+        case P_ATTR_CERT_COUNT: { DWORD c = 0; for (auto &x : m->certs) if (x[0] != 0x30) c++; r.set_dword(c, want_copy, cap); return; }
+        case P_VERSION: r.set_dword(m->version, want_copy, cap); return;
         case P_CERT: case P_ATTR_CERT: {
             DWORD k = 0;
             for (auto &x : m->certs) if ((x[0] == 0x30) == (type == P_CERT) && k++ == index) {
-                if (type == P_CERT) return put_bytes(x.data(), x.size(), buf, len);
-                bytes c = x; c[0] = 0x30; return put_bytes(c.data(), c.size(), buf, len);
+                if (type == P_CERT) { r.set_bytes(x.data(), x.size(), want_copy, cap); return; }
+                bytes c = x; c[0] = 0x30; r.set_bytes(c.data(), c.size(), want_copy, cap); return;
             }
-            return fail(E_INVALID_INDEX);
+            r.set_err(E_INVALID_INDEX); return;
         }
-        case P_CRL: if (index >= m->crls.size()) return fail(E_INVALID_INDEX); return put_bytes(m->crls[index].data(), m->crls[index].size(), buf, len);
+        case P_CRL: if (index >= m->crls.size()) { r.set_err(E_INVALID_INDEX); return; } r.set_bytes(m->crls[index].data(), m->crls[index].size(), want_copy, cap); return;
         }
         if (type == P_SIGNER_INFO || type == P_SIGNER_CERT_INFO || type == P_SIGNER_HASH_ALG || type == P_SIGNER_AUTH || type == P_SIGNER_UNAUTH ||
             type == P_COMPUTED_HASH || type == P_ENCRYPTED_DIGEST || type == P_ENCODED_SIGNER || type == P_SIGNER_CERT_ID || type == P_CMS_SIGNER_INFO) {
-            if (index >= m->signers.size()) return fail(E_INVALID_INDEX);
+            if (index >= m->signers.size()) { r.set_err(E_INVALID_INDEX); return; }
             const signer_t &s = m->signers[index];
             switch (type) {
-            case P_SIGNER_INFO: return decode_out(x509_type(500), signer_v1_der(s), buf, len);
-            case P_CMS_SIGNER_INFO: return decode_out(x509_type(501), signer_der(s), buf, len);
-            case P_ENCODED_SIGNER: { bytes d = signer_der(s); return put_bytes(d.data(), d.size(), buf, len); }
-            case P_SIGNER_CERT_INFO: return cert_info_out(s.id_choice, s.issuer, s.serial, s.keyid, buf, len);
-            case P_SIGNER_CERT_ID: return cert_id_out(s.id_choice, s.issuer, s.serial, s.keyid, buf, len);
-            case P_SIGNER_HASH_ALG: return algid_out(s.hash, false, buf, len);
-            case P_SIGNER_AUTH: return attrs_out(s.auth, buf, len, s.auth_raw);
+            case P_SIGNER_INFO: r.set_decode(x509_type(500), signer_v1_der(s)); return;
+            case P_CMS_SIGNER_INFO: r.set_decode(x509_type(501), signer_der(s)); return;
+            case P_ENCODED_SIGNER: { bytes d = signer_der(s); r.set_bytes(d.data(), d.size(), want_copy, cap); return; }
+            case P_SIGNER_CERT_INFO: r.set_cert_info(s.id_choice, s.issuer, s.serial, s.keyid); return;
+            case P_SIGNER_CERT_ID: r.set_cert_id(s.id_choice, s.issuer, s.serial, s.keyid); return;
+            case P_SIGNER_HASH_ALG: r.set_algid(s.hash, false); return;
+            case P_SIGNER_AUTH: r.set_attrs(s.auth, s.auth_raw); return;
             case P_SIGNER_UNAUTH:
-                if (s.unauth_raw.empty()) { if (len) *len = 0; return fail(E_ATTRIBUTES_MISSING); }
-                return attrs_out(s.unauth, buf, len, s.unauth_raw);
-            case P_ENCRYPTED_DIGEST: return put_bytes(s.sig.data(), s.sig.size(), buf, len);
+                if (s.unauth_raw.empty()) { r.set_err(E_ATTRIBUTES_MISSING); return; }
+                r.set_attrs(s.unauth, s.unauth_raw); return;
+            case P_ENCRYPTED_DIGEST: r.set_bytes(s.sig.data(), s.sig.size(), want_copy, cap); return;
             case P_COMPUTED_HASH: {
                 const bytes *d = signer_digest(m, index);
-                if (!d) return fail(NTE_BAD_ALGID_);
-                return put_bytes(d->data(), d->size(), buf, len);
+                if (!d) { r.set_err(NTE_BAD_ALGID_); return; }
+                r.set_bytes(d->data(), d->size(), want_copy, cap); return;
             }
             }
         }
@@ -307,35 +399,35 @@ BOOL decode_get_param(msg_t *m, DWORD type, DWORD index, void *buf, DWORD *len)
     case M_ENVELOPED:
         switch (type) {
         case P_CONTENT:
-            if (m->decrypted) return put_bytes(m->content.data(), m->content.size(), buf, len);
-            if (m->streamed) return fail(E_NOT_DECRYPTED);
-            return put_bytes(m->encrypted.data(), m->encrypted.size(), buf, len);   /* Windows: the ciphertext until CMSG_CTRL_DECRYPT */
-        case P_INNER: return put_bytes(m->inner.c_str(), m->inner.size() + 1, buf, len);
-        case P_VERSION: return dword_out(m->version, buf, len);
-        case P_ENVELOPE_ALG: if (!m->have_ce) return fail(E_INVALID_MSG_TYPE); return algid_out(m->ce_alg, false, buf, len);
-        case P_RECIPIENT_COUNT: return dword_out(key_trans_count(m), buf, len);   /* key transport only (the CMS count has all) */
-        case P_CMS_RECIPIENT_COUNT: return dword_out((DWORD)m->recipients.size(), buf, len);
-        case P_CMS_RECIPIENT_INDEX: if (!m->decrypted) return fail(E_NOT_DECRYPTED); return dword_out(m->recipient_index, buf, len);
-        case P_RECIPIENT_INDEX: if (!m->decrypted) return fail(E_NOT_DECRYPTED); return dword_out(key_trans_count(m, m->recipient_index), buf, len);
-        case P_CMS_RECIPIENT_EKI: if (!m->decrypted) return fail(E_NOT_DECRYPTED); return dword_out(0, buf, len);
+            if (m->decrypted) { r.set_bytes(m->content.data(), m->content.size(), want_copy, cap); return; }
+            if (m->streamed) { r.set_err(E_NOT_DECRYPTED); return; }
+            r.set_bytes(m->encrypted.data(), m->encrypted.size(), want_copy, cap); return;   /* Windows: the ciphertext until CMSG_CTRL_DECRYPT */
+        case P_INNER: r.set_bytes(m->inner.c_str(), m->inner.size() + 1, want_copy, cap); return;
+        case P_VERSION: r.set_dword(m->version, want_copy, cap); return;
+        case P_ENVELOPE_ALG: if (!m->have_ce) { r.set_err(E_INVALID_MSG_TYPE); return; } r.set_algid(m->ce_alg, false); return;
+        case P_RECIPIENT_COUNT: r.set_dword(key_trans_count(m), want_copy, cap); return;   /* key transport only (the CMS count has all) */
+        case P_CMS_RECIPIENT_COUNT: r.set_dword((DWORD)m->recipients.size(), want_copy, cap); return;
+        case P_CMS_RECIPIENT_INDEX: if (!m->decrypted) { r.set_err(E_NOT_DECRYPTED); return; } r.set_dword(m->recipient_index, want_copy, cap); return;
+        case P_RECIPIENT_INDEX: if (!m->decrypted) { r.set_err(E_NOT_DECRYPTED); return; } r.set_dword(key_trans_count(m, m->recipient_index), want_copy, cap); return;
+        case P_CMS_RECIPIENT_EKI: if (!m->decrypted) { r.set_err(E_NOT_DECRYPTED); return; } r.set_dword(0, want_copy, cap); return;
         case P_RECIPIENT_INFO: {   /* the index-th key transport recipient */
             int k = key_trans_at(m, index);
-            if (k < 0) return fail(E_INVALID_INDEX);
-            const recipient_t &r = m->recipients[k];
-            return cert_info_out(r.id_choice, r.issuer, r.serial, r.keyid, buf, len);
+            if (k < 0) { r.set_err(E_INVALID_INDEX); return; }
+            const recipient_t &rc = m->recipients[k];
+            r.set_cert_info(rc.id_choice, rc.issuer, rc.serial, rc.keyid); return;
         }
         case P_CMS_RECIPIENT_INFO:
-            if (index >= m->recipients.size()) return fail(E_INVALID_INDEX);
-            return recipient_out(m->recipients[index], buf, len);
-        case P_UNPROTECTED_ATTR: return attrs_out(m->unprotected, buf, len);
-        case P_CERT_COUNT: return dword_out((DWORD)m->certs.size(), buf, len);
-        case P_CRL_COUNT: return dword_out((DWORD)m->crls.size(), buf, len);
-        case P_CERT: if (index >= m->certs.size()) return fail(E_INVALID_INDEX); return put_bytes(m->certs[index].data(), m->certs[index].size(), buf, len);
-        case P_CRL: if (index >= m->crls.size()) return fail(E_INVALID_INDEX); return put_bytes(m->crls[index].data(), m->crls[index].size(), buf, len);
+            if (index >= m->recipients.size()) { r.set_err(E_INVALID_INDEX); return; }
+            r.set_recipient(m->recipients[index]); return;
+        case P_UNPROTECTED_ATTR: r.set_attrs(m->unprotected); return;
+        case P_CERT_COUNT: r.set_dword((DWORD)m->certs.size(), want_copy, cap); return;
+        case P_CRL_COUNT: r.set_dword((DWORD)m->crls.size(), want_copy, cap); return;
+        case P_CERT: if (index >= m->certs.size()) { r.set_err(E_INVALID_INDEX); return; } r.set_bytes(m->certs[index].data(), m->certs[index].size(), want_copy, cap); return;
+        case P_CRL: if (index >= m->crls.size()) { r.set_err(E_INVALID_INDEX); return; } r.set_bytes(m->crls[index].data(), m->crls[index].size(), want_copy, cap); return;
         }
         break;
     }
-    return fail(E_INVALID_MSG_TYPE);
+    r.set_err(E_INVALID_MSG_TYPE);
 }
 }
 static WINAPI BOOL tt_CryptMsgGetParam(void *h, DWORD type, DWORD index, void *buf, DWORD *len)
@@ -345,13 +437,55 @@ static WINAPI BOOL tt_CryptMsgGetParam(void *h, DWORD type, DWORD index, void *b
     DWORD cur_len = 0;
     if (!len || !tt_mem_writable(len, sizeof *len) || !tt_peek_copy(&cur_len, len, sizeof cur_len))
         return fail(ERROR_INVALID_PARAMETER);
-    BOOL ok;
-    DWORD err = 0;
+    ParamResult res;
     {
         tt::UnwindLock l(m->lock);
-        ok = m->encode ? encode_get_param(m.get(), type, index, buf, &cur_len)
-                       : decode_get_param(m.get(), type, index, buf, &cur_len);
+        if (m->encode) encode_get_param(m.get(), type, index, buf != nullptr, cur_len, res);
+        else decode_get_param(m.get(), type, index, buf != nullptr, cur_len, res);
+    }
+    BOOL ok = FALSE;
+    DWORD err = 0;
+    switch (res.kind) {
+    case ParamResult::K_ERR:
+        err = res.err;
+        break;
+    case ParamResult::K_SIZE_ONLY:
+        cur_len = (DWORD)res.need;
+        if (!buf) ok = TRUE;
+        else err = ERROR_MORE_DATA;
+        break;
+    case ParamResult::K_BYTES:
+        ok = put_bytes(res.fb.data(), res.fb.size(), buf, &cur_len);
         if (!ok) err = tt_get_last_error();
+        break;
+    case ParamResult::K_DECODE:
+        ok = decode_out(res.dec_type, res.raw, buf, &cur_len);
+        if (!ok) err = tt_get_last_error();
+        break;
+    case ParamResult::K_ATTRS: {
+        DWORD probe = 0;
+        ok = decode_out(x509_type(48), res.raw, nullptr, &probe)
+                 ? decode_out(x509_type(48), res.raw, buf, &cur_len)
+                 : decode_out(x509_type(48), res.raw2, buf, &cur_len);
+        if (!ok) err = tt_get_last_error();
+        break;
+    }
+    case ParamResult::K_CERT_ID:
+        ok = cert_id_out(res.choice, res.issuer, res.serial, res.keyid, buf, &cur_len);
+        if (!ok) err = tt_get_last_error();
+        break;
+    case ParamResult::K_CERT_INFO:
+        ok = cert_info_out(res.choice, res.issuer, res.serial, res.keyid, buf, &cur_len);
+        if (!ok) err = tt_get_last_error();
+        break;
+    case ParamResult::K_ALGID:
+        ok = algid_out(res.alg, res.omit_null, buf, &cur_len);
+        if (!ok) err = tt_get_last_error();
+        break;
+    case ParamResult::K_RECIPIENT:
+        ok = recipient_out(res.recip, buf, &cur_len);
+        if (!ok) err = tt_get_last_error();
+        break;
     }
     if (ok) {
         if (!tt_poke(len, cur_len)) return fail(E_ACCESS_VIOLATION);
@@ -389,30 +523,20 @@ DWORD verify_signer_key(msg_t *m, DWORD i, EVP_PKEY *key)
 /* deep host snapshot of a guest CERT_PUBLIC_KEY_INFO so spki_key never touches guest memory under m->lock */
 struct OwnedSpki {
     std::string oid;
-    bytes par, pub;
+    FallibleBytes par, pub;
     SPKI s{};
     bool load(const SPKI *raw)
     {
         SPKI tmp{};
         if (!raw || !tt_peek_copy(&tmp, raw, sizeof tmp)) return false;
-        if (tmp.Algorithm.pszObjId) {
-            size_t n = 0;
-            if (!tt_safe_cstrnlen(tmp.Algorithm.pszObjId, 256, &n) || n >= 256) return false;
-            oid.assign(tmp.Algorithm.pszObjId, n);
-        }
-        if (tmp.Algorithm.Parameters.cbData) {
-            if (tmp.Algorithm.Parameters.cbData > (1u << 20) || !tmp.Algorithm.Parameters.pbData) return false;
-            par.resize(tmp.Algorithm.Parameters.cbData);
-            if (!tt_peek_copy(par.data(), tmp.Algorithm.Parameters.pbData, tmp.Algorithm.Parameters.cbData)) return false;
-        }
-        if (tmp.PublicKey.cbData) {
-            if (tmp.PublicKey.cbData > (1u << 20) || !tmp.PublicKey.pbData) return false;
-            pub.resize(tmp.PublicKey.cbData);
-            if (!tt_peek_copy(pub.data(), tmp.PublicKey.pbData, tmp.PublicKey.cbData)) return false;
-        }
+        if (tmp.Algorithm.pszObjId && !peek_cstr(tmp.Algorithm.pszObjId, 256, oid)) return false;
+        if (tmp.Algorithm.Parameters.cbData && !par.copy_guest(tmp.Algorithm.Parameters.pbData, tmp.Algorithm.Parameters.cbData, 1u << 20))
+            return false;
+        if (tmp.PublicKey.cbData && !pub.copy_guest(tmp.PublicKey.pbData, tmp.PublicKey.cbData, 1u << 20))
+            return false;
         s.Algorithm.pszObjId = tmp.Algorithm.pszObjId ? (char *)oid.c_str() : nullptr;
-        s.Algorithm.Parameters = { (DWORD)par.size(), par.empty() ? nullptr : par.data() };
-        s.PublicKey = { (DWORD)pub.size(), pub.empty() ? nullptr : pub.data(), tmp.PublicKey.cUnusedBits };
+        s.Algorithm.Parameters = { (DWORD)par.size(), par.size() ? par.p : nullptr };
+        s.PublicKey = { (DWORD)pub.size(), pub.size() ? pub.p : nullptr, tmp.PublicKey.cUnusedBits };
         return true;
     }
     bool load_signer(DWORD type, const void *pv)
@@ -439,12 +563,41 @@ struct OwnedSpki {
         return false;
     }
 };
-bool copy_der_guest(const BYTE *p, DWORD n, bytes &out, DWORD max_bytes = 64u << 20)
-{
-    if (!p || !n || n > max_bytes) return false;
-    out.resize(n);
-    return tt_peek_copy(out.data(), p, n);
-}
+struct OwnedCertInfo {
+    FallibleBytes issuer, serial;
+    bool has_issuer = true, has_serial = true;
+    std::vector<bytes> ski_vals;
+    OwnedSpki spki;
+    bool spki_ok = false;
+    bool load(const void *raw)
+    {
+        CERT_INFO cis{};
+        if (!raw || !tt_peek_copy(&cis, raw, sizeof cis)) return false;
+        if (cis.Issuer.cbData && !issuer.copy_guest(cis.Issuer.pbData, cis.Issuer.cbData, 1u << 20))
+            has_issuer = false;
+        if (cis.SerialNumber.cbData && !serial.copy_guest(cis.SerialNumber.pbData, cis.SerialNumber.cbData, 1u << 20))
+            has_serial = false;
+        if (cis.cExtension && cis.rgExtension && cis.cExtension <= 4096u) {
+            size_t ext_bytes = 0;
+            if (tt::checked_mul((size_t)cis.cExtension, sizeof(EXT), &ext_bytes) &&
+                tt_mem_readable(cis.rgExtension, ext_bytes)) {
+                for (DWORD e = 0; e < cis.cExtension; e++) {
+                    EXT ext{};
+                    if (!tt_peek_copy(&ext, &cis.rgExtension[e], sizeof ext)) break;
+                    std::string eoid;
+                    if (!peek_cstr(ext.pszObjId, 64, eoid) || eoid != "2.5.29.14") continue;
+                    FallibleBytes val;
+                    if (!val.copy_guest(ext.Value.pbData, ext.Value.cbData, 65536u)) continue;
+                    tlv t; DWORD err;
+                    if (der_read(val.data(), val.size(), t, &err) && t.tag == 0x04)
+                        ski_vals.emplace_back(t.v, t.v + t.len);
+                }
+            }
+        }
+        spki_ok = spki.load(&cis.SubjectPublicKeyInfo);
+        return true;
+    }
+};
 /* the key of a CERT_PUBLIC_KEY_INFO; RSA keys (or no algorithm) must hold an encoded RSAPublicKey */
 EVP_PKEY *spki_key(const SPKI *spki, DWORD *err)
 {
@@ -476,33 +629,19 @@ DWORD verify_signer_spki(msg_t *m, DWORD i, const SPKI *spki)
     EVP_PKEY_free(k);
     return e;
 }
-int signer_index_of(msg_t *m, const CERT_INFO *ci)
+int signer_index_of(msg_t *m, const OwnedCertInfo &ci)
 {
-    CERT_INFO cis{};
-    if (!ci || !tt_mem_readable(ci, sizeof cis) || !tt_peek_copy(&cis, ci, sizeof cis)) return -1;
     for (size_t i = 0; i < m->signers.size(); i++) {
         const signer_t &s = m->signers[i];
         if (s.id_choice == 1) {
-            if (s.issuer.size() == cis.Issuer.cbData &&
-                (!cis.Issuer.cbData || (cis.Issuer.pbData && tt_mem_readable(cis.Issuer.pbData, cis.Issuer.cbData) &&
-                                        !memcmp(s.issuer.data(), cis.Issuer.pbData, cis.Issuer.cbData))) &&
-                (!cis.SerialNumber.cbData || (cis.SerialNumber.pbData && tt_mem_readable(cis.SerialNumber.pbData, cis.SerialNumber.cbData))) &&
-                same_serial(s.serial.data(), (DWORD)s.serial.size(), cis.SerialNumber.pbData, cis.SerialNumber.cbData)) return (int)i;
+            if (ci.has_issuer && ci.has_serial &&
+                s.issuer.size() == ci.issuer.size() &&
+                (!ci.issuer.size() || !memcmp(s.issuer.data(), ci.issuer.data(), ci.issuer.size())) &&
+                same_serial(s.serial.data(), (DWORD)s.serial.size(), ci.serial.data(), (DWORD)ci.serial.size())) return (int)i;
         } else {   /* key identifier: the certificate's subject key identifier */
-            size_t ext_bytes = 0;
-            if (!cis.cExtension || !cis.rgExtension ||
-                !tt::checked_mul((size_t)cis.cExtension, sizeof(EXT), &ext_bytes) ||
-                !tt_mem_readable(cis.rgExtension, ext_bytes)) continue;
-            for (DWORD e = 0; e < cis.cExtension; e++) {
-                EXT ext{};
-                if (!tt_peek_copy(&ext, &cis.rgExtension[e], sizeof ext)) break;
-                size_t oid_len = 0;
-                if (!ext.pszObjId || !tt_safe_cstrnlen(ext.pszObjId, 64, &oid_len) || oid_len != 9 ||
-                    memcmp(ext.pszObjId, "2.5.29.14", 9) != 0) continue;
-                if (!ext.Value.cbData || !ext.Value.pbData || !tt_mem_readable(ext.Value.pbData, ext.Value.cbData)) continue;
-                tlv t; DWORD err;
-                if (der_read(ext.Value.pbData, ext.Value.cbData, t, &err) && t.tag == 0x04 &&
-                    t.len == s.keyid.size() && !memcmp(t.v, s.keyid.data(), t.len)) return (int)i;
+            for (const auto &ski : ci.ski_vals) {
+                if (ski.size() == s.keyid.size() && (!ski.size() || !memcmp(ski.data(), s.keyid.data(), ski.size())))
+                    return (int)i;
             }
         }
     }
@@ -548,18 +687,19 @@ bool decrypt_with(msg_t *m, ULONG_PTR prov, DWORD spec, const algid_t &kalg, con
     m->encrypted.clear();
     return TRUE;
 }
-/* CMSG_CTRL_ADD_SIGNER: a new signer over the decoded content */
-bool add_signer(msg_t *m, const SIGNER_ENCODE_INFO_ *e)
+/* CMSG_CTRL_ADD_SIGNER: sign and append a pre-parsed host signer_t under m->lock (always frees s.h) */
+bool add_signer_locked(msg_t *m, signer_t &s)
 {
-    if (!e) return fail(E_INVALIDARG_);
-    if (m->streamed || (m->flags & F_DETACHED) || !m->has_content) return fail(E_INVALIDARG_);   /* the content is not at hand */
-    signer_t s; DWORD err = 0;
-    if (!make_signer(*e, s, &err)) return fail(err);
+    if (m->encode || m->type != M_SIGNED || !m->done || m->streamed || (m->flags & F_DETACHED) || !m->has_content) {
+        delete s.h; s.h = nullptr;
+        return fail(E_INVALIDARG_);
+    }
+    DWORD err = 0;
     if (s.id_choice == 2 && m->version < 3) m->version = 3;
     if (!m->content_tlv) s.h->update(m->content.data(), m->content.size());
     else {   /* the inner content's value */
         tlv t;
-        if (!der_read(m->content.data(), m->content.size(), t, &err)) { delete s.h; return fail(err); }
+        if (!der_read(m->content.data(), m->content.size(), t, &err)) { delete s.h; s.h = nullptr; return fail(err); }
         s.h->update(t.v, t.len);
     }
     bool ok = sign_signer(m, s);
@@ -584,100 +724,120 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
     msg_ref mh(msg_get(h));
     msg_t *m = mh.get();
     if (!m) return fail(E_INVALIDARG_);
-    tt::UnwindLock l(m->lock);
-    if (m->encode) return fail(E_INVALIDARG_);   /* encoded messages take no controls */
+    bool enc = false, started = false, done = false, streamed = false, detached = false, has_content = false;
+    DWORD mtype = 0;
+    size_t nsigners = 0;
+    {
+        tt::UnwindLock l(m->lock);
+        enc = m->encode; mtype = m->type; started = m->started; done = m->done;
+        streamed = m->streamed; detached = (m->flags & F_DETACHED) != 0; has_content = m->has_content;
+        nsigners = m->signers.size();
+    }
+    if (enc) return fail(E_INVALIDARG_);   /* encoded messages take no controls */
     switch (ctrl) {
     case 1: {   /* CMSG_CTRL_VERIFY_SIGNATURE: the signer's CERT_INFO */
-        if (m->type != M_SIGNED) return fail(E_INVALID_MSG_TYPE);
-        if (!m->done) return fail(E_INVALID_MSG_TYPE);
-        CERT_INFO ci_snap{};
-        if (!para || !tt_peek_copy(&ci_snap, para, sizeof ci_snap)) return fail(E_INVALIDARG_);
+        if (mtype != M_SIGNED || !done) return fail(E_INVALID_MSG_TYPE);
+        OwnedCertInfo ci;
+        if (!ci.load(para)) return fail(E_INVALIDARG_);
+        tt::UnwindLock l(m->lock);
+        if (m->encode || m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
         if (m->signers.empty()) return fail(NTE_BAD_SIGNATURE_);
-        int i = signer_index_of(m, &ci_snap);
+        int i = signer_index_of(m, ci);
         if (i < 0) return fail(E_SIGNER_NOT_FOUND);
-        OwnedSpki spki;
-        if (!spki.load(&ci_snap.SubjectPublicKeyInfo)) return fail(E_INVALIDARG_);
-        DWORD e = verify_signer_spki(m, (DWORD)i, &spki.s);
+        if (!ci.spki_ok) return fail(E_INVALIDARG_);
+        DWORD e = verify_signer_spki(m, (DWORD)i, &ci.spki.s);
         return e ? fail(e) : TRUE;
     }
     case 19: {  /* CMSG_CTRL_VERIFY_SIGNATURE_EX */
-        if (m->type != M_SIGNED) return fail(E_INVALID_MSG_TYPE);
+        if (mtype != M_SIGNED) return fail(E_INVALID_MSG_TYPE);
         VERIFY_EX_PARA_ own{};
         if (!para || !tt_peek_copy(&own, para, sizeof own) || own.cbSize != sizeof own) return fail(ERROR_INVALID_PARAMETER);
-        const VERIFY_EX_PARA_ *v = &own;
-        if (!m->done) return fail(E_INVALID_MSG_TYPE);
-        if (v->dwSignerIndex >= m->signers.size()) return fail(E_SIGNER_NOT_FOUND);
-        if (v->dwSignerType < 1 || v->dwSignerType > 3) return fail(E_INVALIDARG_);   /* CMSG_VERIFY_SIGNER_NULL: unsigned signers are not supported */
         OwnedSpki spki;
-        if (!spki.load_signer(v->dwSignerType, v->pvSigner)) return fail(E_INVALIDARG_);
-        DWORD e = verify_signer_spki(m, v->dwSignerIndex, &spki.s);
+        bool spki_ok = (own.dwSignerType >= 1 && own.dwSignerType <= 3) && spki.load_signer(own.dwSignerType, own.pvSigner);
+        tt::UnwindLock l(m->lock);
+        if (m->encode || m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
+        if (own.dwSignerIndex >= m->signers.size()) return fail(E_SIGNER_NOT_FOUND);
+        if (own.dwSignerType < 1 || own.dwSignerType > 3) return fail(E_INVALIDARG_);   /* CMSG_VERIFY_SIGNER_NULL: unsigned signers are not supported */
+        if (!spki_ok) return fail(E_INVALIDARG_);
+        DWORD e = verify_signer_spki(m, own.dwSignerIndex, &spki.s);
         return e ? fail(e) : TRUE;
     }
-    case 5:     /* CMSG_CTRL_VERIFY_HASH */
+    case 5: {   /* CMSG_CTRL_VERIFY_HASH */
+        tt::UnwindLock l(m->lock);
         if (m->type != M_HASHED) return fail(E_INVALID_MSG_TYPE);
         if (!m->done) return fail(STATUS_ACCESS_VIOLATION_);   /* Windows faults on an empty message */
         if (!m->hash.c) return fail(NTE_BAD_ALGID_);
         if (m->hash.final().size() != m->digest.size()) return FALSE;   /* Win11 sets no error for a digest of another size */
         if (m->hash.final() != m->digest) return fail(E_HASH_VALUE);
         return TRUE;
+    }
     case 2: {   /* CMSG_CTRL_DECRYPT */
         DECRYPT_PARA_ own{};
         if (!para || !tt_peek_copy(&own, para, sizeof own) || own.cbSize != sizeof own) return fail(E_INVALIDARG_);
-        const DECRYPT_PARA_ *d = &own;
+        tt::UnwindLock l(m->lock);
         if (m->type != M_ENVELOPED || !m->started) return fail(E_INVALID_MSG_TYPE);
         if (!m->done && !m->have_recipients) return fail(E_STREAM_NOT_READY);
-        int k = key_trans_at(m, d->dwRecipientIndex);   /* the index of CMSG_RECIPIENT_INFO_PARAM: key transport only */
+        int k = key_trans_at(m, own.dwRecipientIndex);   /* the index of CMSG_RECIPIENT_INFO_PARAM: key transport only */
         if (k < 0) return fail(E_INVALID_INDEX);
         if (m->decrypted) return fail(E_ALREADY_DECRYPTED);
-        if (!d->hCryptProv) return fail(ERROR_INVALID_PARAMETER);
+        if (!own.hCryptProv) return fail(ERROR_INVALID_PARAMETER);
         const recipient_t &r = m->recipients[k];
-        if (!decrypt_with(m, d->hCryptProv, d->dwKeySpec, r.alg, r.key, (DWORD)k)) return FALSE;
-        if (flags & F_RELEASE) m->release_provs.push_back(d->hCryptProv);
+        if (!decrypt_with(m, own.hCryptProv, own.dwKeySpec, r.alg, r.key, (DWORD)k)) return FALSE;
+        if (flags & F_RELEASE) m->release_provs.push_back(own.hCryptProv);
         return TRUE;
     }
     case 16: {  /* CMSG_CTRL_KEY_TRANS_DECRYPT */
         KEY_TRANS_DECRYPT_PARA_ own{};
-        if (!para || !tt_peek_copy(&own, para, sizeof own)) return fail(E_INVALIDARG_);
-        const KEY_TRANS_DECRYPT_PARA_ *d = &own;
         KEY_TRANS_RECIPIENT_INFO_ kt{};
-        if (d->cbSize != sizeof *d || !d->pKeyTrans || !tt_peek_copy(&kt, d->pKeyTrans, sizeof kt)) return fail(E_INVALIDARG_);
-        if (m->type != M_ENVELOPED || !m->started) return fail(E_INVALID_MSG_TYPE);
-        if (!m->done && !m->have_recipients) return fail(E_STREAM_NOT_READY);
-        if (d->dwRecipientIndex >= m->recipients.size()) return fail(E_INVALID_INDEX);
-        if (m->decrypted) return fail(E_ALREADY_DECRYPTED);
-        if (!d->hCryptProv) return fail(ERROR_INVALID_PARAMETER);
+        if (!para || !tt_peek_copy(&own, para, sizeof own) || own.cbSize != sizeof own ||
+            !own.pKeyTrans || !tt_peek_copy(&kt, own.pKeyTrans, sizeof kt)) return fail(E_INVALIDARG_);
+        if (mtype != M_ENVELOPED || !started) return fail(E_INVALID_MSG_TYPE);
         algid_t ka;
-        if (kt.KeyEncryptionAlgorithm.pszObjId) {
-            size_t olen = 0;
-            if (!tt_safe_cstrnlen(kt.KeyEncryptionAlgorithm.pszObjId, 256, &olen) || olen >= 256) return fail(E_INVALIDARG_);
-            ka.oid.assign(kt.KeyEncryptionAlgorithm.pszObjId, olen);
-        }
+        if (kt.KeyEncryptionAlgorithm.pszObjId && !peek_cstr(kt.KeyEncryptionAlgorithm.pszObjId, 256, ka.oid))
+            return fail(E_INVALIDARG_);
         const BLOB &kp = kt.KeyEncryptionAlgorithm.Parameters;   /* the OAEP parameters */
         if (kp.cbData) {
-            if (!copy_der_guest(kp.pbData, kp.cbData, ka.par, 1u << 20)) return fail(E_INVALIDARG_);
+            FallibleBytes fb;
+            if (!fb.copy_guest(kp.pbData, kp.cbData, 1u << 20)) return fail(E_INVALIDARG_);
+            ka.par.assign(fb.data(), fb.data() + fb.size());
         }
         const BLOB &ekb = kt.EncryptedKey;
         bytes ek;
-        if (ekb.cbData && !copy_der_guest(ekb.pbData, ekb.cbData, ek, 1u << 20)) return fail(E_INVALIDARG_);
-        if (!decrypt_with(m, d->hCryptProv, d->dwKeySpec, ka, ek, d->dwRecipientIndex)) return FALSE;
-        if (flags & F_RELEASE) m->release_provs.push_back(d->hCryptProv);
+        if (ekb.cbData) {
+            FallibleBytes fb;
+            if (!fb.copy_guest(ekb.pbData, ekb.cbData, 1u << 20)) return fail(E_INVALIDARG_);
+            ek.assign(fb.data(), fb.data() + fb.size());
+        }
+        tt::UnwindLock l(m->lock);
+        if (m->type != M_ENVELOPED || !m->started) return fail(E_INVALID_MSG_TYPE);
+        if (!m->done && !m->have_recipients) return fail(E_STREAM_NOT_READY);
+        if (own.dwRecipientIndex >= m->recipients.size()) return fail(E_INVALID_INDEX);
+        if (m->decrypted) return fail(E_ALREADY_DECRYPTED);
+        if (!own.hCryptProv) return fail(ERROR_INVALID_PARAMETER);
+        if (!decrypt_with(m, own.hCryptProv, own.dwKeySpec, ka, ek, own.dwRecipientIndex)) return FALSE;
+        if (flags & F_RELEASE) m->release_provs.push_back(own.hCryptProv);
         return TRUE;
     }
     case 10: case 12: {   /* CMSG_CTRL_ADD_CERT / ADD_CRL: an encoded certificate / CRL */
-        if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
+        if (mtype != M_SIGNED || !done) return fail(E_INVALID_MSG_TYPE);
         BLOB b{};
-        bytes raw;
+        FallibleBytes raw;
         tlv t; DWORD err;
-        if (!para || !tt_peek_copy(&b, para, sizeof b) || !copy_der_guest(b.pbData, b.cbData, raw) ||
+        if (!para || !tt_peek_copy(&b, para, sizeof b) || !raw.copy_guest(b.pbData, b.cbData, 16u << 20) ||
             !der_read(raw.data(), raw.size(), t, &err) || t.tag != 0x30) return fail(E_ASN1_BADTAG);
-        (ctrl == 10 ? m->certs : m->crls).emplace_back(t.start, t.start + t.total);   /* the element (bug: trailing bytes went into the message) */
+        bytes elem(t.start, t.start + t.total);
+        tt::UnwindLock l(m->lock);
+        if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
+        (ctrl == 10 ? m->certs : m->crls).push_back(std::move(elem));   /* the element (bug: trailing bytes went into the message) */
         m->modified = true;
         return TRUE;
     }
     case 11: case 13: {   /* CMSG_CTRL_DEL_CERT / DEL_CRL: its index */
-        if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
+        if (mtype != M_SIGNED || !done) return fail(E_INVALID_MSG_TYPE);
         DWORD i = 0;
         if (!para || !tt_peek_copy(&i, para, sizeof i)) return fail(E_INVALIDARG_);
+        tt::UnwindLock l(m->lock);
+        if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
         auto &v = ctrl == 11 ? m->certs : m->crls;
         if (ctrl == 11) {   /* counted among the certificates proper */
             DWORD k = 0;
@@ -689,52 +849,59 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         return TRUE;
     }
     case 7: {   /* CMSG_CTRL_DEL_SIGNER: its index */
-        if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
+        if (mtype != M_SIGNED || !done) return fail(E_INVALID_MSG_TYPE);
         DWORD i = 0;
         if (!para || !tt_peek_copy(&i, para, sizeof i)) return fail(E_INVALIDARG_);
+        tt::UnwindLock l(m->lock);
+        if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
         if (i >= m->signers.size()) return fail(E_INVALID_INDEX);
         m->signers.erase(m->signers.begin() + i); m->modified = true;
         return TRUE;
     }
     case 8: {   /* CMSG_CTRL_ADD_SIGNER_UNAUTH_ATTR: an encoded Attribute */
-        if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
+        if (mtype != M_SIGNED || !done) return fail(E_INVALID_MSG_TYPE);
         ADD_UNAUTH_PARA_ own{};
         if (!para || !tt_peek_copy(&own, para, sizeof own) || own.cbSize != sizeof own) return fail(E_INVALIDARG_);
-        const ADD_UNAUTH_PARA_ *a = &own;
-        if (a->dwSignerIndex >= m->signers.size()) return fail(E_INVALID_INDEX);
-        bytes ablob;
+        if (own.dwSignerIndex >= nsigners) return fail(E_INVALID_INDEX);
+        FallibleBytes ablob;
         tlv t; DWORD err = 0;
-        if (!copy_der_guest(a->blob.pbData, a->blob.cbData, ablob, 16u << 20) ||
+        if (!ablob.copy_guest(own.blob.pbData, own.blob.cbData, 16u << 20) ||
             !der_read(ablob.data(), ablob.size(), t, &err)) return fail(err ? err : E_ASN1_EOD);
         bytes wrap = der_wrap(0x31, bytes(t.start, t.start + t.total));
         tlv w; der_read(wrap.data(), wrap.size(), w, &err);
         std::vector<attr_t> at;
         if (!read_attrs(w, at, &err)) return fail(err);
-        m->signers[a->dwSignerIndex].unauth.push_back(at[0]);
-        m->signers[a->dwSignerIndex].unauth_dirty = true;
+        tt::UnwindLock l(m->lock);
+        if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
+        if (own.dwSignerIndex >= m->signers.size()) return fail(E_INVALID_INDEX);
+        m->signers[own.dwSignerIndex].unauth.push_back(std::move(at[0]));
+        m->signers[own.dwSignerIndex].unauth_dirty = true;
         m->modified = true;
         return TRUE;
     }
     case 9: {   /* CMSG_CTRL_DEL_SIGNER_UNAUTH_ATTR */
-        if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
+        if (mtype != M_SIGNED || !done) return fail(E_INVALID_MSG_TYPE);
         DEL_UNAUTH_PARA_ own{};
         if (!para || !tt_peek_copy(&own, para, sizeof own) || own.cbSize != sizeof own) return fail(E_INVALIDARG_);
-        const DEL_UNAUTH_PARA_ *a = &own;
-        if (a->dwSignerIndex >= m->signers.size()) return fail(E_INVALID_INDEX);
-        auto &u = m->signers[a->dwSignerIndex].unauth;
-        if (a->dwUnauthAttrIndex >= u.size()) return fail(E_INVALID_INDEX);
-        u.erase(u.begin() + a->dwUnauthAttrIndex); m->modified = true;
-        m->signers[a->dwSignerIndex].unauth_dirty = true;
-        m->signers[a->dwSignerIndex].unauth_raw = u.empty() ? bytes() : attrs_der(u, 0xA1);
+        tt::UnwindLock l(m->lock);
+        if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
+        if (own.dwSignerIndex >= m->signers.size()) return fail(E_INVALID_INDEX);
+        auto &u = m->signers[own.dwSignerIndex].unauth;
+        if (own.dwUnauthAttrIndex >= u.size()) return fail(E_INVALID_INDEX);
+        u.erase(u.begin() + own.dwUnauthAttrIndex); m->modified = true;
+        m->signers[own.dwSignerIndex].unauth_dirty = true;
+        m->signers[own.dwSignerIndex].unauth_raw = u.empty() ? bytes() : attrs_der(u, 0xA1);
         return TRUE;
     }
     case 20: {  /* CMSG_CTRL_ADD_CMS_SIGNER_INFO: a CMSG_CMS_SIGNER_INFO as is */
-        if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
+        if (mtype != M_SIGNED || !done) return fail(E_INVALID_MSG_TYPE);
         if (!para || !tt_mem_readable(para, sizeof(CMS_SIGNER_INFO))) return fail(E_INVALIDARG_);
-        bytes der; DWORD err;
+        bytes der; DWORD err = 0;
         if (!encode(x509_type(501), para, der, &err)) return fail(err);
         tlv t; signer_t s;
         if (!der_read(der.data(), der.size(), t, &err) || !read_signer(t, s, &err)) return fail(err);
+        tt::UnwindLock l(m->lock);
+        if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
         algid_t ha = s.hash;
         bool known = false;
         for (auto &a : m->digest_algs) if (a.oid == ha.oid) known = true;
@@ -742,11 +909,16 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         m->signers.push_back(std::move(s)); m->modified = true;
         return TRUE;
     }
-    case 6:     /* CMSG_CTRL_ADD_SIGNER */
-        if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
-        return add_signer(m, (const SIGNER_ENCODE_INFO_ *)para);
+    case 6: {   /* CMSG_CTRL_ADD_SIGNER */
+        if (mtype != M_SIGNED || !done) return fail(E_INVALID_MSG_TYPE);
+        if (!para || streamed || detached || !has_content) return fail(E_INVALIDARG_);
+        signer_t s; DWORD err = 0;
+        if (!make_signer(*(const SIGNER_ENCODE_INFO_ *)para, s, &err)) return fail(err);
+        tt::UnwindLock l(m->lock);
+        return add_signer_locked(m, s);
+    }
     case 14: case 15: case 17: case 18: case 21:   /* attribute certificates, key agreement / mail list, strong signatures */
-        if (m->type == 0 || !m->started) return fail(E_INVALID_MSG_TYPE);
+        if (mtype == 0 || !started) return fail(E_INVALID_MSG_TYPE);
         return fail(E_CONTROL_TYPE);
     }
     return fail(E_CONTROL_TYPE);
@@ -929,8 +1101,8 @@ static WINAPI BOOL tt_CryptMsgVerifyCountersignatureEncodedEx(ULONG_PTR prov, DW
 {
     (void)prov; (void)flags; (void)reserved;
     if (!(enc & 0x10000) || !si || !csi || !signer) return fail(E_INVALIDARG_);
-    bytes si_buf, csi_buf;
-    if (!copy_der_guest(si, sil, si_buf, 16u << 20) || !copy_der_guest(csi, csil, csi_buf, 16u << 20))
+    FallibleBytes si_buf, csi_buf;
+    if (!si_buf.copy_guest(si, sil, 16u << 20) || !csi_buf.copy_guest(csi, csil, 16u << 20))
         return fail(E_INVALIDARG_);
     tlv t; DWORD err = 0;
     signer_t s, cs;
@@ -964,18 +1136,19 @@ static WINAPI BOOL tt_CryptMsgVerifyCountersignatureEncoded(ULONG_PTR prov, DWOR
 {
     if (!(enc & 0x10000) || !si || !csi || !ci) return fail(E_INVALIDARG_);
     CERT_INFO cis{};
-    bytes csi_buf;
-    if (!tt_peek_copy(&cis, ci, sizeof cis) || !copy_der_guest(csi, csil, csi_buf, 16u << 20))
+    FallibleBytes csi_buf;
+    if (!tt_peek_copy(&cis, ci, sizeof cis) || !csi_buf.copy_guest(csi, csil, 16u << 20))
         return fail(E_INVALIDARG_);
     /* the countersigner named by the certificate info */
     tlv t; DWORD err = 0; signer_t cs;
     if (!der_read(csi_buf.data(), csi_buf.size(), t, &err) || !read_signer(t, cs, &err)) return fail(err ? err : E_INVALIDARG_);
     if (cs.id_choice == 1) {
-        if (cs.issuer.size() != cis.Issuer.cbData ||
-            (cis.Issuer.cbData && (!cis.Issuer.pbData || !tt_mem_readable(cis.Issuer.pbData, cis.Issuer.cbData) ||
-                                   memcmp(cs.issuer.data(), cis.Issuer.pbData, cis.Issuer.cbData))) ||
-            (cis.SerialNumber.cbData && (!cis.SerialNumber.pbData || !tt_mem_readable(cis.SerialNumber.pbData, cis.SerialNumber.cbData))) ||
-            !same_serial(cs.serial.data(), (DWORD)cs.serial.size(), cis.SerialNumber.pbData, cis.SerialNumber.cbData))
+        FallibleBytes iss, ser;
+        if ((cis.Issuer.cbData && !iss.copy_guest(cis.Issuer.pbData, cis.Issuer.cbData, 1u << 20)) ||
+            (cis.SerialNumber.cbData && !ser.copy_guest(cis.SerialNumber.pbData, cis.SerialNumber.cbData, 1u << 20)) ||
+            cs.issuer.size() != iss.size() ||
+            (iss.size() && memcmp(cs.issuer.data(), iss.data(), iss.size())) ||
+            !same_serial(cs.serial.data(), (DWORD)cs.serial.size(), ser.data(), (DWORD)ser.size()))
             return fail(E_SIGNER_NOT_FOUND);
     }
     return tt_CryptMsgVerifyCountersignatureEncodedEx(prov, enc, si, sil, csi, csil, 1, &cis.SubjectPublicKeyInfo, 0, nullptr);
@@ -1004,8 +1177,8 @@ bool countersigners(const signer_t &target, DWORD n, const SIGNER_ENCODE_INFO_ *
 static WINAPI BOOL tt_CryptMsgCountersignEncoded(DWORD enc, const BYTE *si, DWORD sil, DWORD n, const SIGNER_ENCODE_INFO_ *infos, BYTE *out, DWORD *len)
 {
     if (!(enc & 0x10000) || !si || !len || !tt_mem_writable(len, sizeof *len)) return fail(E_INVALIDARG_);
-    bytes si_buf;
-    if (!copy_der_guest(si, sil, si_buf, 16u << 20)) return fail(E_INVALIDARG_);
+    FallibleBytes si_buf;
+    if (!si_buf.copy_guest(si, sil, 16u << 20)) return fail(E_INVALIDARG_);
     tlv t; DWORD err = 0; signer_t target;
     if (!der_read(si_buf.data(), si_buf.size(), t, &err) || !read_signer(t, target, &err)) return fail(err);
     std::vector<bytes> cs;
@@ -1018,13 +1191,20 @@ static WINAPI BOOL tt_CryptMsgCountersign(void *h, DWORD index, DWORD n, const S
     msg_ref mh(msg_get(h));
     msg_t *m = mh.get();
     if (!m) return fail(E_INVALIDARG_);
+    signer_t target;
+    {
+        tt::UnwindLock l(m->lock);
+        if (m->encode || m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
+        if (index >= m->signers.size()) return fail(E_INVALID_INDEX);
+        target.sig = m->signers[index].sig;
+    }
+    std::vector<bytes> cs; DWORD err = 0;
+    if (!countersigners(target, n, infos, cs, &err)) return fail(err);
     tt::UnwindLock l(m->lock);
     if (m->encode || m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
     if (index >= m->signers.size()) return fail(E_INVALID_INDEX);
-    std::vector<bytes> cs; DWORD err = 0;
-    if (!countersigners(m->signers[index], n, infos, cs, &err)) return fail(err);
     attr_t a; a.oid = "1.2.840.113549.1.9.6";   /* szOID_RSA_counterSign */
-    a.vals = cs;
+    a.vals = std::move(cs);
     m->signers[index].unauth.push_back(std::move(a));
     m->signers[index].unauth_dirty = true;
     m->signers[index].unauth_raw = attrs_der(m->signers[index].unauth, 0xA1);

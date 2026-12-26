@@ -1770,52 +1770,68 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
     if (!tt_mem_readable(para, copy_n)) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
     FIND_BY_ISSUER fbi = {};
     memcpy(&fbi, para, copy_n);
-    std::string usage_s;
+    struct FindIssuerSnap {
+        std::string usage_s;
+        std::vector<std::vector<BYTE>> issuer_bufs;
+        std::vector<BLOB> issuer_blobs;
+    };
+    auto *snap = new (std::nothrow) FindIssuerSnap();
+    if (!snap) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(ERROR_NOT_ENOUGH_MEMORY); }
+    tt::UnwindUndo snap_undo(snap, [](void *p) { delete (FindIssuerSnap *)p; });
+    auto free_snap = [&]() { snap_undo.end(); delete snap; };
     if (fbi.pszUsageIdentifier) {
         size_t ulen = 0;
         if (!tt_safe_cstrnlen(fbi.pszUsageIdentifier, 256, &ulen) || ulen >= 256) {
-            if (start) cert_free(start);
+            free_snap(); if (start) cert_free(start);
             return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_);
         }
-        usage_s.assign(fbi.pszUsageIdentifier, ulen);
+        char ubuf[256];
+        if (ulen && !tt_peek_copy(ubuf, fbi.pszUsageIdentifier, ulen)) {
+            free_snap(); if (start) cert_free(start);
+            return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_);
+        }
+        snap->usage_s.assign(ubuf, ulen);
     }
-    std::vector<std::vector<BYTE>> issuer_bufs;
-    std::vector<BLOB> issuer_blobs;
     if (fbi.cIssuer) {
-        size_t ib = 0;
-        if (fbi.cIssuer > 65536u || !fbi.rgIssuer ||
+        constexpr DWORD MAX_ISSUERS = 4096u;
+        constexpr size_t MAX_TOTAL_ISSUER_BYTES = 4u << 20;
+        size_t ib = 0, tot_bytes = 0;
+        if (fbi.cIssuer > MAX_ISSUERS || !fbi.rgIssuer ||
             !tt::checked_mul((size_t)fbi.cIssuer, sizeof(BLOB), &ib) ||
             !tt_mem_readable(fbi.rgIssuer, ib)) {
-            if (start) cert_free(start);
+            free_snap(); if (start) cert_free(start);
             return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_);
         }
-        issuer_bufs.resize(fbi.cIssuer);
-        issuer_blobs.resize(fbi.cIssuer);
+        snap->issuer_bufs.resize(fbi.cIssuer);
+        snap->issuer_blobs.resize(fbi.cIssuer);
         for (DWORD k = 0; k < fbi.cIssuer; k++) {
             BLOB b{};
             if (!tt_peek_copy(&b, fbi.rgIssuer + k, sizeof b) ||
-                (b.cbData && (b.cbData > (1u << 20) || !b.pbData || !tt_mem_readable(b.pbData, b.cbData)))) {
-                if (start) cert_free(start);
+                (b.cbData && (b.cbData > MAX_TOTAL_ISSUER_BYTES - tot_bytes ||
+                              !b.pbData || !tt_mem_readable(b.pbData, b.cbData)))) {
+                free_snap(); if (start) cert_free(start);
                 return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_);
             }
             if (b.cbData) {
-                issuer_bufs[k].resize(b.cbData);
-                if (!tt_peek_copy(issuer_bufs[k].data(), b.pbData, b.cbData)) {
-                    if (start) cert_free(start);
+                snap->issuer_bufs[k].resize(b.cbData);
+                if (!tt_peek_copy(snap->issuer_bufs[k].data(), b.pbData, b.cbData)) {
+                    free_snap(); if (start) cert_free(start);
                     return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_);
                 }
+                tot_bytes += b.cbData;
             }
-            issuer_blobs[k] = { (DWORD)issuer_bufs[k].size(), issuer_bufs[k].empty() ? nullptr : issuer_bufs[k].data() };
+            snap->issuer_blobs[k] = { (DWORD)snap->issuer_bufs[k].size(),
+                                      snap->issuer_bufs[k].empty() ? nullptr : snap->issuer_bufs[k].data() };
         }
     }
     if (fbi.cbSize >= sizeof(FIND_BY_ISSUER)) {
         if ((fbi.pdwIssuerChainIndex && !tt_mem_writable(fbi.pdwIssuerChainIndex, sizeof(DWORD))) ||
             (fbi.pdwIssuerElementIndex && !tt_mem_writable(fbi.pdwIssuerElementIndex, sizeof(DWORD)))) {
-            if (start) cert_free(start);
+            free_snap(); if (start) cert_free(start);
             return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_);
         }
     }
-    if (!store_is(s)) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
+    if (!store_is(s)) { free_snap(); if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
     typedef const CERT_CONTEXT *(WINAPI *enum_t)(void *, const CERT_CONTEXT *);
     enum_t en = api<enum_t>("crypt32", "CertEnumCertificatesInStore");
     /* the prev chain's end certificate is not necessarily a context of s: find its position */
@@ -1823,7 +1839,7 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
     if (start) {
         while ((c = en(s, c))) if (cert_same(c, start)) break;
         cert_free(start);
-        if (!c) return (const CHAIN *)(intptr_t)fail(E_NOT_FOUND);
+        if (!c) { free_snap(); return (const CHAIN *)(intptr_t)fail(E_NOT_FOUND); }
     }
     void *eng = flags & 0x8 /* CERT_CHAIN_FIND_BY_ISSUER_LOCAL_MACHINE_FLAG (bug: tested 0x8000, CACHE_ONLY) */ ? (void *)1 : nullptr;
     while ((c = en(s, c))) {
@@ -1838,7 +1854,7 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
             }
         }
         CHAIN_PARA cp; memset(&cp, 0, sizeof cp); cp.cbSize = offsetof(CHAIN_PARA, RequestedIssuancePolicy);
-        char *usage = fbi.pszUsageIdentifier ? (char *)usage_s.c_str() : nullptr;
+        char *usage = fbi.pszUsageIdentifier ? (char *)snap->usage_s.c_str() : nullptr;
         if (usage) { cp.RequestedUsage.Usage.cUsageIdentifier = 1; cp.RequestedUsage.Usage.rgpszUsageIdentifier = &usage; }
         const CHAIN *ch = nullptr;
         DWORD cflags = flags & 0x8 ? 8 : 0;
@@ -1852,7 +1868,7 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
                 for (DWORD j = 0; j < ch->rgpChain[i]->cElement && !ok; j++)
                     for (DWORD k = 0; k < fbi.cIssuer && !ok; k++) {
                         const CERT_CONTEXT *el = ch->rgpChain[i]->rgpElement[j]->pCertContext;
-                        if (el && el->pCertInfo && name_eq(el->pCertInfo->Issuer, issuer_blobs[k])) { ok = true; ci = i; ei = j; }
+                        if (el && el->pCertInfo && name_eq(el->pCertInfo->Issuer, snap->issuer_blobs[k])) { ok = true; ci = i; ei = j; }
                     }
             if (!ok && (flags & 1 /* COMPARE_KEY_FLAG */)) ok = false;
         }
@@ -1869,11 +1885,13 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
             ch_undo.end();
             c_undo.end();
             cert_free(c);
+            free_snap();
             return ch;
         }
         ch_undo.end();
         tt_CertFreeCertificateChain(ch);
     }
+    free_snap();
     return (const CHAIN *)(intptr_t)fail(E_NOT_FOUND);
 }
 
