@@ -2671,10 +2671,12 @@ again:
         if (gone[i]) {
             if (owner[i] & 1) pfd[i].revents = POLLIN;
             else {
-                if (rs) rs->fd_count = 0;
-                if (ws) ws->fd_count = 0;
-                if (es) es->fd_count = 0;
-                set_wsa(WSAENOTSOCK);
+                UINT zero = 0;
+                bool poke_ok = true;
+                if (rs && !tt_poke_copy(&rs->fd_count, &zero, sizeof zero)) poke_ok = false;
+                if (ws && !tt_poke_copy(&ws->fd_count, &zero, sizeof zero)) poke_ok = false;
+                if (es && !tt_poke_copy(&es->fd_count, &zero, sizeof zero)) poke_ok = false;
+                set_wsa(poke_ok ? WSAENOTSOCK : WSAEFAULT);
                 return SOCKET_ERROR;
             }
         }
@@ -2705,8 +2707,8 @@ again:
         }
     }
     int total = 0;
-    auto rebuild_set = [&](WS_FD_SET *set) {
-        if (!set) return;
+    auto rebuild_set = [&](WS_FD_SET *set) -> bool {
+        if (!set) return true;
         int want_bits = (set == rs ? 1 : 0) | (set == ws ? 2 : 0) | (set == es ? 4 : 0);
         SOCKET *arr = (SOCKET *)((char *)set + offsetof(WS_FD_SET, fd_array));
         UINT k = 0;
@@ -2715,13 +2717,15 @@ again:
             bool hit = ((want_bits & 1) && (owner[i] & 1) && (r & (POLLIN | POLLHUP | POLLERR))) ||
                        ((want_bits & 2) && (owner[i] & 2) && (r & POLLOUT)) ||
                        ((want_bits & 4) && (owner[i] & 4) && (r & (POLLPRI | POLLERR)));
-            if (hit) { arr[k++] = sock[i]; total++; }
+            if (hit) {
+                if (!tt_poke_copy(&arr[k], &sock[i], sizeof(SOCKET))) return false;
+                k++; total++;
+            }
         }
-        set->fd_count = k;
+        return tt_poke_copy(&set->fd_count, &k, sizeof k);
     };
-    rebuild_set(rs);
-    if (ws != rs) rebuild_set(ws);
-    if (es != rs && es != ws) rebuild_set(es);
+    if (!rebuild_set(rs) || (ws != rs && !rebuild_set(ws)) || (es != rs && es != ws && !rebuild_set(es)))
+        return fault();
     if (!total && woke > 0 && timeout_ns) {
         /* woken by something that is in none of the sets asked for (a hangup, a refused connect): such a socket is left out, and the
          * wait goes on for the rest of its time (bug: 0 at once, a loop around select ran without a pause) */
@@ -2758,14 +2762,14 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
     if (!user_writable(fds, (size_t)n * sizeof *fds)) return fault();
     pollfd psmall[32]; std::unique_ptr<pollfd[]> pbig;
     bool gsmall[32] = {}; std::unique_ptr<bool[]> gbig;
-    bool fsmall[32] = {}; std::unique_ptr<bool[]> fbig;
-    pollfd *p = psmall; bool *gone = gsmall; bool *fresh_idle = fsmall;
+    uint8_t fsmall[32] = {}; std::unique_ptr<uint8_t[]> fbig; /* bit 1: fresh_idle, bit 2: WP_RDNORM, bit 4: WP_WRNORM */
+    pollfd *p = psmall; bool *gone = gsmall; uint8_t *fl = fsmall;
     if (n > 32) {
         pbig.reset(new (std::nothrow) pollfd[n]);
         gbig.reset(new (std::nothrow) bool[n]());
-        fbig.reset(new (std::nothrow) bool[n]());
+        fbig.reset(new (std::nothrow) uint8_t[n]());
         if (!pbig || !gbig || !fbig) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
-        p = pbig.get(); gone = gbig.get(); fresh_idle = fbig.get();
+        p = pbig.get(); gone = gbig.get(); fl = fbig.get();
     }
     sref_array refs(n);
     if (!refs.ok()) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
@@ -2773,21 +2777,22 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
     bool bad_events = false;
     for (ULONG i = 0; i < n; i++) {
         sref &r = refs.p[i];
+        short in_ev = fds[i].events;
         /* what can be asked for; POLLPRI and POLLWRBAND are not, the rest only comes back */
-        if (fds[i].fd != INVALID_SOCKET && (fds[i].events & ~(WP_RDNORM | WP_RDBAND | WP_WRNORM))) bad_events = true;
+        if (fds[i].fd != INVALID_SOCKET && (in_ev & ~(WP_RDNORM | WP_RDBAND | WP_WRNORM))) bad_events = true;
         bool got = fds[i].fd != INVALID_SOCKET && r.get(fds[i].fd);
         p[i].fd = got ? r.fd : -1;
         if (got) valid_cnt++;
         short ev = 0;
-        if (fds[i].events & WP_RDNORM) ev |= POLLIN;
-        if (fds[i].events & WP_RDBAND) ev |= POLLPRI;
-        if (fds[i].events & WP_WRNORM) ev |= POLLOUT;
+        if (in_ev & WP_RDNORM) { ev |= POLLIN; fl[i] |= 2; }
+        if (in_ev & WP_RDBAND) ev |= POLLPRI;
+        if (in_ev & WP_WRNORM) { ev |= POLLOUT; fl[i] |= 4; }
         if (got && r.s && r.s->type == SOCK_STREAM) {
             int st = __atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE);
             if (st == ST_FRESH) {
                 /* Match tt_select: fresh unconnected TCP sockets report no events on Win11 (Linux poll gives immediate POLLHUP|POLLOUT). */
                 if (!__atomic_load_n(&r.s->errs[4], __ATOMIC_ACQUIRE)) {
-                    fresh_idle[i] = true;
+                    fl[i] |= 1;
                     p[i].fd = -1;
                     ev = 0;
                 }
@@ -2815,7 +2820,7 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
     r = 0;
     for (ULONG i = 0; i < n; i++) {
         short re = 0, h = p[i].revents;
-        bool pre_invalid = (p[i].fd < 0 && !fresh_idle[i]);
+        bool pre_invalid = (p[i].fd < 0 && !(fl[i] & 1));
         if (pre_invalid) {
             re |= WP_NVAL;   /* also INVALID_SOCKET in a mixed set, not counted (Win11 26100) */
         } else if (gone[i]) {
@@ -2826,12 +2831,14 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
                 int st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
                 if (st == ST_CONNECTING && (h & (POLLOUT | POLLERR | POLLHUP))) {
                     if (finish_connecting(s, (uint32_t)h)) {
-                        fds[i].revents = WP_ERR | WP_HUP | ((fds[i].events & WP_WRNORM) ? WP_WRNORM : 0);
+                        short err_re = (short)(WP_ERR | WP_HUP | ((fl[i] & 4) ? WP_WRNORM : 0));
+                        if (!tt_poke_copy(&fds[i].revents, &err_re, sizeof err_re)) return fault();
                         r++;
                         continue;
                     }
                 } else if (st == ST_FRESH && __atomic_load_n(&s->errs[4], __ATOMIC_ACQUIRE)) {
-                    fds[i].revents = WP_ERR | WP_HUP | ((fds[i].events & WP_WRNORM) ? WP_WRNORM : 0);
+                    short err_re = (short)(WP_ERR | WP_HUP | ((fl[i] & 4) ? WP_WRNORM : 0));
+                    if (!tt_poke_copy(&fds[i].revents, &err_re, sizeof err_re)) return fault();
                     r++;
                     continue;
                 }
@@ -2857,7 +2864,7 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
                 if (!getsockopt(p[i].fd, SOL_SOCKET, SO_OOBINLINE, &inl, &il) && inl) {
                     /* Linux keeps POLLPRI set after an inlined OOB byte is read; only report POLLRDNORM if data is queued. */
                     int avail = 0;
-                    if ((fds[i].events & WP_RDNORM) && !(re & WP_RDNORM) && !ioctl(p[i].fd, FIONREAD, &avail) && avail > 0) re |= WP_RDNORM;
+                    if ((fl[i] & 2) && !(re & WP_RDNORM) && !ioctl(p[i].fd, FIONREAD, &avail) && avail > 0) re |= WP_RDNORM;
                 } else re |= WP_RDBAND;
             }
             if (h & POLLOUT) re |= WP_WRNORM;
@@ -2866,7 +2873,7 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
             if (s && s->type == SOCK_STREAM && __atomic_load_n(&s->reset_err, __ATOMIC_ACQUIRE)) re |= WP_ERR | WP_HUP;
             if (h & POLLNVAL) re |= WP_NVAL;
         }
-        fds[i].revents = re;
+        if (!tt_poke_copy(&fds[i].revents, &re, sizeof re)) return fault();
         if (re && !pre_invalid) r++;
     }
     return wsa_ok(r);
@@ -2976,7 +2983,13 @@ static inline __attribute__((always_inline)) int wsa_send_to(SOCKET h, WSABUF *b
         if (dbg_send) trace_wsa_send(h, r.fd, n, dbg_total, ov, rc, true, 0, wsa_error, dbg_head, dbg_head_n);
         return rc;
     }
-    if (sent) *sent = (DWORD)k;
+    if (sent) {
+        DWORD d = (DWORD)k;
+        if (!tt_poke_copy(sent, &d, sizeof d)) {
+            if (dbg_send) trace_wsa_send(h, r.fd, n, dbg_total, ov, SOCKET_ERROR, true, d, WSAEFAULT, dbg_head, dbg_head_n);
+            return fault();
+        }
+    }
     if (ov) complete_sync_ov(r.o.get(), ov, cb, 0, (DWORD)k);
     if (dbg_send) trace_wsa_send(h, r.fd, n, dbg_total, ov, 0, true, (DWORD)k, 0, dbg_head, dbg_head_n);
     return wsa_ok(0);
@@ -3055,15 +3068,26 @@ static int wsa_recv_from_impl(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, DWO
         errno = e;
     }
     if (k < 0) {
-        if (errno == ETIMEDOUT && r.until) *flags = 0;   /* (sweep216 waitall.WSARecv.MSG_WAITALL.nothing) */
+        int e = errno;
+        if (e == ETIMEDOUT && r.until) {
+            DWORD z = 0;
+            if (!tt_poke_copy(flags, &z, sizeof z)) return fault();   /* (sweep216 waitall.WSARecv.MSG_WAITALL.nothing) */
+        }
+        errno = e;
         return fail();
     }
     if (from && fromlen && m.msg_namelen) addr_out(&ss, m.msg_namelen, from, fromlen);
-    if (recvd) *recvd = (DWORD)k;
-    if (flags) *flags = 0;
+    if (recvd) {
+        DWORD d = (DWORD)k;
+        if (!tt_poke_copy(recvd, &d, sizeof d)) return fault();
+    }
     bool trunc = (m.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM;
+    if (flags) {
+        DWORD wf = trunc ? 0x8000u : 0u; /* MSG_PARTIAL */
+        if (!tt_poke_copy(flags, &wf, sizeof wf)) return fault();
+    }
     if (ov) complete_sync_ov(r.o.get(), ov, cb, trunc ? S_BUFFER_OVERFLOW : 0, (DWORD)k);
-    if (trunc) { if (flags) *flags = 0x8000; /* MSG_PARTIAL */ set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }
+    if (trunc) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }
     return wsa_ok(0);
 }
 static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, DWORD *flags, void *from, int *fromlen, WSAOV *ov, void *cb)
@@ -3105,13 +3129,16 @@ WINAPI int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, 
     if (name && hm.msg_namelen) {
         int nl = ms.namelen;
         addr_out(&ss, hm.msg_namelen, name, &nl);
-        m->namelen = nl;
+        if (!tt_poke_copy(&m->namelen, &nl, sizeof nl)) return fault();
     }
     bool trunc = (hm.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM;
     ULONG wf = ctl_to_win(r.s, &hm, &ms) | (trunc ? WMSG_TRUNC : 0);
-    m->Control.len = ms.Control.len;
-    m->dwFlags = wf;
-    if (recvd) *recvd = (DWORD)k;
+    if (!tt_poke_copy(&m->Control.len, &ms.Control.len, sizeof ms.Control.len)) return fault();
+    if (!tt_poke_copy(&m->dwFlags, &wf, sizeof wf)) return fault();
+    if (recvd) {
+        DWORD d = (DWORD)k;
+        if (!tt_poke_copy(recvd, &d, sizeof d)) return fault();
+    }
     bool ctrunc = (wf & WMSG_CTRUNC) != 0;
     if (ov) complete_sync_ov(r.o.get(), ov, cb, (trunc || ctrunc) ? S_BUFFER_OVERFLOW : 0, (DWORD)k);
     if (trunc || ctrunc) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }   /* Windows: also for control data that did not fit */
@@ -3154,7 +3181,10 @@ WINAPI int tt_ws2::tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent,
     iov_list v; if (!v.set(r.s, ms.lpBuffers, ms.dwBufferCount)) return SOCKET_ERROR;
     ssize_t k = do_sendmsg_raw(r, v.p, (int)v.n, tl ? (sockaddr *)&ss : nullptr, tl, (int)flags, ctl_data, ctl_len, true, ov != nullptr);
     if (k < 0) return fail();
-    if (sent) *sent = (DWORD)k;
+    if (sent) {
+        DWORD d = (DWORD)k;
+        if (!tt_poke_copy(sent, &d, sizeof d)) return fault();
+    }
     if (ov) complete_sync_ov(r.o.get(), ov, cb, 0, (DWORD)k);
     return wsa_ok(0);
 }

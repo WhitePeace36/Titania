@@ -5035,7 +5035,8 @@ public:
     {
         if (!c || !tt_mem_writable(c, sizeof(LONG))) return E_POINTER;
         lazy_load_columns();
-        LONG n = 0; { tt::ScopedLock l(mu_); n = (LONG)items_.size(); } *c = n;
+        LONG n = 0; { tt::ScopedLock l(mu_); n = (LONG)items_.size(); }
+        if (!tt_poke(c, n)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI _NewEnum(IUnknown **o) override
@@ -5057,7 +5058,8 @@ public:
         }
         auto *en = new (std::nothrow) SimpleEnumVariantObj(std::move(vars));
         if (!en) return E_OUTOFMEMORY;
-        *o = static_cast<IUnknown *>(en);
+        IUnknown *out_u = static_cast<IUnknown *>(en);
+        if (!tt_poke(o, out_u)) { en->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Refresh() override { return S_OK; }
@@ -5074,8 +5076,9 @@ public:
             if (!safe_read_wstr(index.bstrVal, &want, true)) return E_INVALIDARG;
             for (auto &it : snap) {
                 if (it && it->ptr && ascii_ieq(it->ptr->name_copy(), want)) {
-                    it->ptr->AddRef();
-                    *o = it->ptr;
+                    Field_ *out_f = it->ptr;
+                    out_f->AddRef();
+                    if (!tt_poke(o, out_f)) { out_f->Release(); return E_POINTER; }
                     return S_OK;
                 }
             }
@@ -5085,8 +5088,9 @@ public:
         if (ado_variant_to_index(&index, &idx)) {
             if (idx < 0 || (size_t)idx >= snap.size() || !snap[(size_t)idx] || !snap[(size_t)idx]->ptr)
                 return AD_ERR_ITEMNOTFOUND_;
-            snap[(size_t)idx]->ptr->AddRef();
-            *o = snap[(size_t)idx]->ptr;
+            Field_ *out_f = snap[(size_t)idx]->ptr;
+            out_f->AddRef();
+            if (!tt_poke(o, out_f)) { out_f->Release(); return E_POINTER; }
             return S_OK;
         }
         return AD_ERR_ITEMNOTFOUND_;
@@ -5187,7 +5191,8 @@ public:
         vars_undo.end(); delete vars;
         snap_undo.end(); delete snap;
         if (!en) return E_OUTOFMEMORY;
-        *o = static_cast<IUnknown *>(en);
+        IUnknown *out_u = static_cast<IUnknown *>(en);
+        if (!tt_poke(o, out_u)) { en->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Refresh() override { return S_OK; }
@@ -5393,7 +5398,7 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
             memcpy(&find_v, val, sizeof(VARIANT));
 
             IRowset_ *rs = w_->qi_rowset({3, 4, 5, 6});
-            if (!rs) { *obt = 0; return DB_S_ENDOFROWSET_; }
+            if (!rs) { ULONG_PTR z = 0; if (!tt_poke(obt, z)) return E_INVALIDARG; return DB_S_ENDOFROWSET_; }
             hold_com_safe(refs, rs);
             IRowsetLocate_ *loc = (cbBm > 0) ? w_->qi_locate({9}) : nullptr;
             hold_com_safe(refs, loc);
@@ -5422,7 +5427,8 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
             bool first_iter = true;
             intptr_t step = (cRows < 0) ? -1 : 1;
             HRESULT ret_hr = DB_S_ENDOFROWSET_;
-            *obt = 0;
+            ULONG_PTR zero_obt = 0;
+            if (!tt_poke(obt, zero_obt)) return E_INVALIDARG;
             for (int iter = 0; iter < 1024; iter++) {
                 ULONG_PTR got = 0;
                 ULONG_PTR hrow_slot = 0;
@@ -5475,7 +5481,9 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
                     break;
                 }
                 if (matched) {
-                    if (*hrows && !tt_mem_writable(*hrows, sizeof(ULONG_PTR))) {
+                    ULONG_PTR *dst_hr = nullptr;
+                    if (!tt_peek_copy(&dst_hr, hrows, sizeof(dst_hr)) ||
+                        (dst_hr && !tt_mem_writable(dst_hr, sizeof(ULONG_PTR)))) {
                         fg->hrow = 0;
                         { tt::AppCall app; rs->ReleaseRows(1, &cur_hr, nullptr, nullptr, nullptr); }
                         ret_hr = E_INVALIDARG;
@@ -5483,12 +5491,33 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
                     }
                     { tt::AppCall app; rs->AddRefRows(1, &cur_hr, nullptr, nullptr); }
                     { tt::AppCall app; rs->ReleaseRows(1, &cur_hr, nullptr, nullptr, nullptr); }
-                    *obt = 1;
-                    if (!*hrows) {
-                        *hrows = (ULONG_PTR *)tt_CoTaskMemAlloc(sizeof(ULONG_PTR));
-                        if (!*hrows) { fg->hrow = 0; { tt::AppCall app; rs->ReleaseRows(1, &cur_hr, nullptr, nullptr, nullptr); } ret_hr = E_OUTOFMEMORY; break; }
+                    ULONG_PTR *alloc_hr = nullptr;
+                    ULONG_PTR *target_hr = dst_hr;
+                    if (!target_hr) {
+                        alloc_hr = (ULONG_PTR *)tt_CoTaskMemAlloc(sizeof(ULONG_PTR));
+                        if (!alloc_hr) {
+                            fg->hrow = 0;
+                            { tt::AppCall app; rs->ReleaseRows(1, &cur_hr, nullptr, nullptr, nullptr); }
+                            ret_hr = E_OUTOFMEMORY;
+                            break;
+                        }
+                        target_hr = alloc_hr;
                     }
-                    (*hrows)[0] = cur_hr;
+                    ULONG_PTR one = 1;
+                    bool ok = tt_poke(target_hr, cur_hr) &&
+                              (!alloc_hr || tt_poke(hrows, alloc_hr)) &&
+                              tt_poke(obt, one);
+                    if (!ok) {
+                        if (alloc_hr) {
+                            ULONG_PTR *null_hr = nullptr;
+                            (void)tt_poke(hrows, null_hr);
+                            tt_CoTaskMemFree(alloc_hr);
+                        }
+                        fg->hrow = 0;
+                        { tt::AppCall app; rs->ReleaseRows(1, &cur_hr, nullptr, nullptr, nullptr); }
+                        ret_hr = E_INVALIDARG;
+                        break;
+                    }
                     fg->hrow = 0;
                     ret_hr = S_OK;
                     break;
@@ -5739,8 +5768,8 @@ public:
         refs.hold(this);
         IRowsetLocate_ *loc = qi_locate({4, 6, 9});
         if (!loc) {
-            if (pos) *pos = 0;
-            if (rows) *rows = 0;
+            ULONG_PTR z = 0;
+            if ((pos && !tt_poke(pos, z)) || (rows && !tt_poke(rows, z))) return E_POINTER;
             return S_OK;
         }
         hold_com_safe(refs, loc);
@@ -5793,8 +5822,8 @@ public:
         cached_rows_valid_ = true;
         cached_rows_ = total;
         pthread_mutex_unlock(&mu_);
-        if (pos) *pos = 0;
-        if (rows) *rows = total;
+        ULONG_PTR z = 0;
+        if ((pos && !tt_poke(pos, z)) || (rows && !tt_poke(rows, total))) return E_POINTER;
         return S_OK;
     }
 };
@@ -6497,8 +6526,14 @@ public:
         tt_VariantInit(&vbuf.val);
         { tt::AppCall app; hr = rs->GetData(hrow, acc, &vbuf); }
         refs.undo(rs);
-        if (hr >= 0) *v = vbuf.val;
-        else tt_VariantClear(&vbuf.val);
+        if (hr >= 0) {
+            if (!tt_poke_copy(v, &vbuf.val, sizeof(VARIANT))) {
+                tt_VariantClear(&vbuf.val);
+                return E_POINTER;
+            }
+        } else {
+            tt_VariantClear(&vbuf.val);
+        }
         return hr;
     }
 
@@ -9923,7 +9958,7 @@ static HRESULT datainit_get_init_string(IUnknown *pDataSource, BYTE fIncludePass
 
     WCHAR *res = alloc_cotask_wstr(out);
     if (!res) return E_OUTOFMEMORY;
-    *ppwszInitString = res;
+    if (!tt_poke(ppwszInitString, res)) { tt_CoTaskMemFree(res); return E_POINTER; }
     return S_OK;
 }
 
@@ -10913,16 +10948,27 @@ public:
         VARIANT v;
         tt_VariantInit(&v);
         auto finish = [&]() -> HRESULT {
-            memcpy(pDst, &v, sizeof(VARIANT));
-            if (pcbDstLength) *pcbDstLength = sizeof(VARIANT);
-            if (pdbsDstStatus) *pdbsDstStatus = 0;
+            DBLENGTH_ vsz = sizeof(VARIANT);
+            DBSTATUS_ st_ok = 0;
+            if (!tt_poke_copy(pDst, &v, sizeof(VARIANT)) ||
+                (pcbDstLength && !tt_poke_copy(pcbDstLength, &vsz, sizeof(vsz))) ||
+                (pdbsDstStatus && !tt_poke_copy(pdbsDstStatus, &st_ok, sizeof(st_ok)))) {
+                VARIANT empty_v; tt_VariantInit(&empty_v);
+                (void)tt_poke_copy(pDst, &empty_v, sizeof(VARIANT));
+                tt_VariantClear(&v);
+                return E_INVALIDARG;
+            }
             return S_OK;
         };
         switch (wSrcType) {
         case 0: /* DBTYPE_EMPTY */ return finish();
         case 12: { /* DBTYPE_VARIANT: probed deep copy */
             HRESULT hr = safe_copy_variant_ind((const VARIANT *)pSrc, &v);
-            if (hr < 0) { if (pdbsDstStatus) *pdbsDstStatus = 1; return hr; }
+            if (hr < 0) {
+                DBSTATUS_ st_bad = 1;
+                if (pdbsDstStatus && !tt_poke_copy(pdbsDstStatus, &st_bad, sizeof(st_bad))) return E_INVALIDARG;
+                return hr;
+            }
             return finish();
         }
         case 16: /* DBTYPE_I1 */ if (!pSrc || !tt_mem_readable(pSrc, 1)) return E_INVALIDARG; v.vt = VT_I1; memcpy(&v.cVal, pSrc, 1); return finish();
@@ -11301,9 +11347,18 @@ public:
                     if (!tt_probe_com_slots(u, {})) return E_INVALIDARG;
                     { tt::AppCall app; u->AddRef(); }
                 }
-                memcpy(pDst, &u, sizeof(u));
-                if (pcbDstLength) *pcbDstLength = sizeof(IUnknown *);
-                if (pdbsDstStatus) *pdbsDstStatus = 0;
+                DBLENGTH_ ptr_sz = sizeof(IUnknown *);
+                DWORD st_ok = 0;
+                if (!tt_poke_copy(pDst, &u, sizeof(u)) ||
+                    (pcbDstLength && !tt_poke_copy(pcbDstLength, &ptr_sz, sizeof(ptr_sz))) ||
+                    (pdbsDstStatus && !tt_poke_copy(pdbsDstStatus, &st_ok, sizeof(st_ok)))) {
+                    if (u) {
+                        IUnknown *null_u = nullptr;
+                        (void)tt_poke_copy(pDst, &null_u, sizeof(null_u));
+                        tt::com_release_safe(u);
+                    }
+                    return E_INVALIDARG;
+                }
                 return S_OK;
             }
             if (wSrcType & 0x2000 /* DBTYPE_ARRAY */) {
@@ -11321,9 +11376,20 @@ public:
                     HRESULT hr = sa_copy(sa, &copy);
                     if (hr < 0) return hr;
                 }
-                memcpy(pDst, &copy, sizeof(copy));
-                if (pcbDstLength) *pcbDstLength = sizeof(SAFEARRAY *);
-                if (pdbsDstStatus) *pdbsDstStatus = 0;
+                DBLENGTH_ ptr_sz = sizeof(SAFEARRAY *);
+                DWORD st_ok = 0;
+                if (!tt_poke_copy(pDst, &copy, sizeof(copy)) ||
+                    (pcbDstLength && !tt_poke_copy(pcbDstLength, &ptr_sz, sizeof(ptr_sz))) ||
+                    (pdbsDstStatus && !tt_poke_copy(pdbsDstStatus, &st_ok, sizeof(st_ok)))) {
+                    if (copy) {
+                        SAFEARRAY *null_sa = nullptr;
+                        (void)tt_poke_copy(pDst, &null_sa, sizeof(null_sa));
+                        using fn_d = HRESULT (WINAPI *)(SAFEARRAY *);
+                        if (auto sa_destroy = lookup_fn<fn_d>("oleaut32", "SafeArrayDestroy"))
+                            sa_destroy(copy);
+                    }
+                    return E_INVALIDARG;
+                }
                 return S_OK;
             }
             DBLENGTH_ fsz = is_ptr_type(wSrcType) ? 0 : fixed_size(wSrcType);
@@ -16636,7 +16702,15 @@ class SpObjectTokenObj final : public tt::Com<SpObjectTokenObj, ISpObjectToken_>
                 }
                 BSTR b = nullptr;
                 HRESULT hr = GetDescription(locale, &b);
-                if (hr >= 0) { if (res) { res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b); }
+                if (hr >= 0) {
+                    if (res) {
+                        VARIANT tv; tt_VariantInit(&tv);
+                        tv.vt = VT_BSTR; tv.bstrVal = b;
+                        if (!tt_poke_copy(res, &tv, sizeof(VARIANT))) { tt_SysFreeString(b); return E_POINTER; }
+                    } else {
+                        tt_SysFreeString(b);
+                    }
+                }
                 return hr;
             }
             return DISP_E_MEMBERNOTFOUND;
@@ -18958,7 +19032,11 @@ class SpVoiceObj final : public ISpVoice_ {
                 LONG num = 0;
                 if (hr >= 0) hr = Speak(vt.bstrVal, fl, &num);
                 tt_VariantClear(&vt);
-                if (hr >= 0 && res) { res->vt = VT_I4; res->lVal = num; }
+                if (hr >= 0 && res) {
+                    VARIANT tv; tt_VariantInit(&tv);
+                    tv.vt = VT_I4; tv.lVal = num;
+                    if (!tt_poke_copy(res, &tv, sizeof(VARIANT))) return E_POINTER;
+                }
                 return hr;
             }
             if (id == 14 && (flags & 0x1u)) return Pause();
@@ -19144,7 +19222,13 @@ class SpVoiceObj final : public ISpVoice_ {
         HRESULT WINAPI Speak(BSTR text, DWORD flags, LONG *num) override
         {
             if (num && !tt_mem_writable(num, sizeof(LONG))) return E_POINTER;
-            ULONG u = 0; HRESULT hr = p_->Speak(text, flags, &u); if (hr >= 0 && num) *num = (LONG)u; return hr;
+            ULONG u = 0;
+            HRESULT hr = p_->Speak(text, flags, &u);
+            if (hr >= 0 && num) {
+                LONG ln = (LONG)u;
+                if (!tt_poke_copy(num, &ln, sizeof ln)) return E_POINTER;
+            }
+            return hr;
         }
         HRESULT WINAPI SpeakStream(ISpeechBaseStream_ *, DWORD, LONG *num) override
         {

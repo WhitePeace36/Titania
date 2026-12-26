@@ -727,8 +727,11 @@ DWORD query_to(const char *name, WORD type, DWORD opts, int cs, DNS_RECORD_ **ou
 {
     DNS_RECORD_ *r = nullptr;
     DWORD e = query(name, type, opts, cs, &r);
-    if (out) *out = r;
-    else free_list(r);
+    if (out) {
+        if (!tt_poke_copy(out, &r, sizeof r)) { free_list(r); return ERROR_INVALID_PARAMETER; }
+    } else {
+        free_list(r);
+    }
     return e;
 }
 } // namespace
@@ -1235,9 +1238,15 @@ static WINAPI LONG tt_DnsQueryEx(DNS_QUERY_REQUEST_ *req, DNS_QUERY_RESULT_ *res
     if (!rq.pQueryCompletionCallback) {
         DNS_RECORD_ *recs = nullptr;
         DWORD st = query(name.c_str(), rq.QueryType, opts, CS_UNICODE, &recs);
-        res->pQueryRecords = recs;
-        res->QueryStatus = (LONG)st;
-        return (LONG)st;
+        LONG lst = (LONG)st;
+        if (!tt_poke_copy(&res->pQueryRecords, &recs, sizeof recs) ||
+            !tt_poke_copy(&res->QueryStatus, &lst, sizeof lst)) {
+            DNS_RECORD_ *null_r = nullptr;
+            (void)tt_poke_copy(&res->pQueryRecords, &null_r, sizeof null_r);
+            free_list(recs);
+            return ERROR_INVALID_PARAMETER;
+        }
+        return lst;
     }
     async_query *q = new (std::nothrow) async_query;
     if (!q) return ERROR_NOT_ENOUGH_MEMORY;
@@ -4283,7 +4292,10 @@ static WINAPI LONG tt_DnsServiceBrowse(DNS_SERVICE_BROWSE_REQUEST_ *pRequest, DN
     }
     /* Write guest cancel handle outside sd_lock before exposing op in sd_active_browses. */
     void *tok_ptr = (void *)(uintptr_t)tok;
-    memcpy(&pCancel->reserved, &tok_ptr, sizeof tok_ptr);
+    if (!tt_poke_copy(&pCancel->reserved, &tok_ptr, sizeof tok_ptr)) {
+        delete op;
+        return ERROR_INVALID_PARAMETER;
+    }
 
     SdBuiltSet *built_set = new (std::nothrow) SdBuiltSet;
     if (!built_set) {
@@ -4420,7 +4432,10 @@ static WINAPI DWORD tt_DnsServiceRegister(DNS_SERVICE_REGISTER_REQUEST_ *pReques
     }
     if (pCancel) {
         void *tok_ptr = (void *)(uintptr_t)tok;
-        memcpy(&pCancel->reserved, &tok_ptr, sizeof tok_ptr);
+        if (!tt_poke_copy(&pCancel->reserved, &tok_ptr, sizeof tok_ptr)) {
+            delete op;
+            return ERROR_INVALID_PARAMETER;
+        }
     }
     bool conflict = false;
     {
@@ -4435,7 +4450,7 @@ static WINAPI DWORD tt_DnsServiceRegister(DNS_SERVICE_REGISTER_REQUEST_ *pReques
     if (conflict) {
         if (pCancel) {
             void *null_p = nullptr;
-            memcpy(&pCancel->reserved, &null_p, sizeof null_p);
+            (void)tt_poke_copy(&pCancel->reserved, &null_p, sizeof null_p);
         }
         return ERROR_ALREADY_EXISTS_;
     }
@@ -4455,7 +4470,7 @@ static WINAPI DWORD tt_DnsServiceRegister(DNS_SERVICE_REGISTER_REQUEST_ *pReques
             sd_unref_reg_locked(op);
         }
         if (!removed) return DNS_REQUEST_PENDING_; /* already cancelled or completed by another thread */
-        if (pCancel) { void *null_p = nullptr; memcpy(&pCancel->reserved, &null_p, sizeof null_p); }
+        if (pCancel) { void *null_p = nullptr; (void)tt_poke_copy(&pCancel->reserved, &null_p, sizeof null_p); }
         return ERROR_NOT_ENOUGH_MEMORY;
     }
     return DNS_REQUEST_PENDING_;
@@ -4685,7 +4700,10 @@ static WINAPI LONG tt_DnsServiceResolve(DNS_SERVICE_RESOLVE_REQUEST_ *pRequest, 
         op->token = tok;
     }
     void *tok_ptr = (void *)(uintptr_t)tok;
-    memcpy(&pCancel->reserved, &tok_ptr, sizeof tok_ptr);
+    if (!tt_poke_copy(&pCancel->reserved, &tok_ptr, sizeof tok_ptr)) {
+        delete op;
+        return ERROR_INVALID_PARAMETER;
+    }
 
     bool found_local = false;
     reg_service local_svc;
@@ -4739,7 +4757,7 @@ static WINAPI LONG tt_DnsServiceResolve(DNS_SERVICE_RESOLVE_REQUEST_ *pRequest, 
             delete arg;
             if (!removed) return (LONG)DNS_REQUEST_PENDING_; /* already cancelled or completed */
             void *null_p = nullptr;
-            memcpy(&pCancel->reserved, &null_p, sizeof null_p);
+            (void)tt_poke_copy(&pCancel->reserved, &null_p, sizeof null_p);
             return ERROR_NOT_ENOUGH_MEMORY;
         }
         return (LONG)DNS_REQUEST_PENDING_;
@@ -4753,7 +4771,7 @@ static WINAPI LONG tt_DnsServiceResolve(DNS_SERVICE_RESOLVE_REQUEST_ *pRequest, 
                 sd_ring_take_locked(sd_completed_tokens, tok);
             }
             void *null_p = nullptr;
-            memcpy(&pCancel->reserved, &null_p, sizeof null_p);
+            (void)tt_poke_copy(&pCancel->reserved, &null_p, sizeof null_p);
             tt_DnsServiceFreeInstance(cached_inst);
             delete d;
             return ERROR_NOT_ENOUGH_MEMORY;
@@ -4874,7 +4892,10 @@ static WINAPI LONG tt_DnsStartMulticastQuery(MDNS_QUERY_REQUEST_ *pQueryRequest,
     h.pSubscription = (void *)(uintptr_t)tok;
     h.stateNameData[0] = MDNS_HANDLE_MAGIC_;
     h.stateNameData[1] = tok;
-    memcpy(pHandle, &h, sizeof h);
+    if (!tt_poke_copy(pHandle, &h, sizeof h)) {
+        delete op;
+        return ERROR_INVALID_PARAMETER;
+    }
 
     SdBuiltSet *built_set = new (std::nothrow) SdBuiltSet;
     if (!built_set) {
@@ -6174,7 +6195,10 @@ static WINAPI LONG tt_DnsFindAuthoritativeZone(const char *pszName, DWORD dwFlag
         tt::ScopedLock l(dns_alloc_lock);
         dns_net_infos[ni] = dns_net_info_owned{ si, { ai } };
     }
-    *ppNetworkInfo = ni;
+    if (!tt_poke_copy(ppNetworkInfo, &ni, sizeof ni)) {
+        tt_DnsFreeNetworkInformation(ni);
+        return ERROR_INVALID_PARAMETER;
+    }
     return 0;
 }
 
@@ -6960,7 +6984,7 @@ static WINAPI DWORD tt_DnsValidateServerStatus(const void *sa, const WCHAR *quer
         tt_set_last_error(keep);
     }
     if (!st) st = validate_server_probe(ss, sl, q, qlen);
-    memcpy(status, &st, sizeof st);
+    if (!tt_poke_copy(status, &st, sizeof st)) return ERROR_INVALID_PARAMETER;
     return 0;
 }
 /* the old IP4 forms: their argument checks only */
@@ -8009,7 +8033,10 @@ static WINAPI int tt_Socket_RecvFrom(int s, void *buf, int len, void *sa, int *s
         sl = (socklen_t)sl_in;
         r = recvfrom(s, buf, (size_t)len, 0, (struct sockaddr *)sa, sa && salen ? &sl : nullptr);
     } while (r < 0 && errno == EINTR);
-    if (salen && tt_mem_writable(salen, sizeof *salen)) *salen = (int)sl;
+    if (salen) {
+        int out_sl = (int)sl;
+        if (!tt_poke_copy(salen, &out_sl, sizeof out_sl)) return -1;
+    }
     return (int)r;
 }
 static WINAPI DWORD tt_Socket_SetMulticastInterface(int s, const void *addr, DWORD if_idx, void *a4)

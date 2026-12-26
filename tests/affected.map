@@ -15211,3 +15211,8 @@ src/util/code_ptr.h                  ^(test_com_fast_1440|test_com_proxies_1440)
 src/util/com_slots.h                 ^(test_com_fast_1440|test_com_proxies_1440)\b
 src/shlwapi.cpp                      ^(test_com_fast_1440|test_com_proxies_1440|shlwapi)\b
 tests/test_com_fast_1440.c           ^test_com_fast_1440\b
+# test_h15_cln_f_1440: Hunt-15 Sibling Cleanup F (SIB-H15P6-26/27/13)
+src/ws2_32_sock.cpp                  ^test_h15_cln_f_1440\b
+src/dnsapi.cpp                       ^test_h15_cln_f_1440\b
+src/p4_com_classes.cpp               ^test_h15_cln_f_1440\b
+tests/test_h15_cln_f_1440.c          ^test_h15_cln_f_1440\b
