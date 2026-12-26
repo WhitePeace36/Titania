@@ -68,6 +68,8 @@ extern WINAPI NTSTATUS tt_nt_event_op(HANDLE h, int op, LONG *prev);
 extern WINAPI NTSTATUS tt_nt_release_mutant(HANDLE h, LONG *prev);
 extern WINAPI NTSTATUS tt_nt_release_semaphore(HANDLE h, LONG n, LONG *prev);
 extern WINAPI void tt_object_destroy_ms(tt_object *o);
+extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+extern bool tt_handle_close_if_force(HANDLE h, tt_object *expect);
 extern "C" WINAPI bool tt_thread_has_teb_ms(void);
 #define TT_NOSP __attribute__((no_stack_protector))
 
@@ -1528,9 +1530,8 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
                 if (!access) return ST_ACCESS_DENIED;
                 tt_object *o = dir_object_new(DIR_ROOT);
                 if (!o) return ST_NO_MEMORY;
-                HANDLE h = tt_handle_alloc_access(o, map_dir_access(access) | (access & 0x01000000u));
+                HANDLE h = tt_handle_alloc_flags_access(o, (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, map_dir_access(access) | (access & 0x01000000u));
                 if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-                if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
                 memcpy(out, &h, sizeof h);
                 return ST_OBJECT_NAME_EXISTS;
             }
@@ -1620,9 +1621,8 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
         extern void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len);
         tt_object_sd_set_raw(o, init_sd.data(), init_sd.size());
     }
-    HANDLE h = tt_handle_alloc_access(o, granted_acc);
+    HANDLE h = tt_handle_alloc_flags_access(o, (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, granted_acc);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     return ret_st;
 }
@@ -1775,9 +1775,8 @@ static NTSTATUS nt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, c
         extern void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len);
         tt_object_sd_set_raw(o, init_sd.data(), init_sd.size());
     }
-    HANDLE h = tt_handle_alloc_access(o, granted_acc);
+    HANDLE h = tt_handle_alloc_flags_access(o, (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, granted_acc);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     /* Win11 26100: NtCreateSymbolicLinkObject with OBJ_OPENIF on an existing symlink returns STATUS_SUCCESS. */
     return ST_SUCCESS;
@@ -1864,9 +1863,8 @@ static NTSTATUS nt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access, const 
     }
     tt_object *o = dir_object_new(dir);
     if (!o) { dyn_ns_release_handle(dir, true); return ST_NO_MEMORY; }
-    HANDLE h = tt_handle_alloc_access(o, mapped);
+    HANDLE h = tt_handle_alloc_flags_access(o, (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, mapped);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     return ST_SUCCESS;
 }
@@ -2043,9 +2041,8 @@ static NTSTATUS nt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, con
     symlink_obj *so = new (std::nothrow) symlink_obj{ std::move(target), dyn_link_id };
     if (!so) { tt_object_release(o); dyn_ns_release_handle(dyn_link_id, false); return ST_NO_MEMORY; }
     o->u.custom.kind = SYMLINK_KIND; o->u.custom.data = so; o->u.custom.destroy = symlink_destroy;
-    HANDLE h = tt_handle_alloc_access(o, mapped);
+    HANDLE h = tt_handle_alloc_flags_access(o, (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, mapped);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     return ST_SUCCESS;
 }
@@ -2128,11 +2125,10 @@ static WINAPI NTSTATUS tt_BaseGetNamedObjectDirectory(HANDLE *out)
         if (!o) return ST_NO_MEMORY;
         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
         tt::Ref o_hold(o);
-        d = tt_handle_alloc_access(o, map_dir_access(0xF000F));
+        d = tt_handle_alloc_flags_access(o, 2u /* HANDLE_FLAG_PROTECT_FROM_CLOSE */, map_dir_access(0xF000F));
         if (!d) { tt_object_release(o); return ST_NO_MEMORY; }
         HANDLE expected = NULL;
-        if (!__atomic_compare_exchange_n(&dir, &expected, d, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tt_handle_close_if(d, o_hold.get()); d = expected; }
-        else tt_handle_set_flags(d, 2, 2);   /* HANDLE_FLAG_PROTECT_FROM_CLOSE: the program cannot close it */
+        if (!__atomic_compare_exchange_n(&dir, &expected, d, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tt_handle_close_if_force(d, o_hold.get()); d = expected; }
     }
     memcpy(out, &d, sizeof d);
     return ST_SUCCESS;
@@ -2693,6 +2689,47 @@ static inline __attribute__((always_inline)) void keyed_bucket_unlock(keyed_buck
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0)) keyed_nosuspend_slow();
 }
+/* Plain bucket lock/unlock for at_end=true keyed_undo: no tt_nosuspend/tt_ns_blocked/TLS mutations. */
+static __attribute__((noinline, cold)) void keyed_lock_plain_slow(uint32_t *l)
+{
+    uint32_t v = __atomic_add_fetch(l, 2u, __ATOMIC_RELAXED);
+    for (;;) {
+        if (!(v & 1u)) {
+            if (__atomic_compare_exchange_n(l, &v, (v - 2u) | 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+            continue;
+        }
+        syscall(SYS_futex, l, FUTEX_WAIT_PRIVATE, v, NULL, NULL, 0);
+        v = __atomic_load_n(l, __ATOMIC_RELAXED);
+    }
+}
+static inline void keyed_bucket_lock_plain(keyed_bucket *b)
+{
+    uint32_t z = 0;
+    if (__builtin_expect(!__atomic_compare_exchange_n(&b->lock, &z, 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0))
+        keyed_lock_plain_slow(&b->lock);
+}
+static inline void keyed_bucket_unlock_plain(keyed_bucket *b)
+{
+    if (__builtin_expect(__atomic_sub_fetch(&b->lock, 1u, __ATOMIC_RELEASE) != 0, 0))
+        syscall(SYS_futex, &b->lock, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+}
+static keyed_entry *keyed_retired_head = nullptr;
+static WINAPI __attribute__((noinline, cold)) void keyed_drain_retired_slow(void)
+{
+    keyed_entry *list = __atomic_exchange_n(&keyed_retired_head, (keyed_entry *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        keyed_entry *next = list->next;
+        tt_object *o = list->o;
+        delete list;
+        if (o) keyed_oref_drop(o);
+        list = next;
+    }
+}
+static inline __attribute__((always_inline)) void keyed_drain_retired(void)
+{
+    if (__builtin_expect(__atomic_load_n(&keyed_retired_head, __ATOMIC_RELAXED) != nullptr, 0))
+        keyed_drain_retired_slow();
+}
 static inline __attribute__((always_inline)) void keyed_thread_unref_ms(tt_thread *t)
 {
     int r = __atomic_load_n(&t->refs, __ATOMIC_RELAXED);
@@ -2730,7 +2767,8 @@ ACCESS_MASK keyed_rights(ACCESS_MASK a)
     return a ? a : 0x00800000 /* TT_ACCESS_NONE */;
 }
 /* UnwindUndo callback (at_end=true): unlinks a heap-allocated keyed_entry if unmatched,
- * clears wake_sleeping, drops the keyed_event object ref, and frees the node. */
+ * clears wake_sleeping, drops the keyed_event object ref (deferring last-ref destroy off at_end=true),
+ * and frees the node. */
 static void keyed_undo(void *p)
 {
     keyed_entry *me = (keyed_entry *)p;
@@ -2739,7 +2777,7 @@ static void keyed_undo(void *p)
     tt_object *o = me->o;
     tt_thread *t = me->t;
     if (b) {
-        keyed_bucket_lock(b);
+        keyed_bucket_lock_plain(b);
         if (!__atomic_load_n(&me->done, __ATOMIC_ACQUIRE)) {
             keyed_entry *p2 = nullptr;
             for (keyed_entry **pp = &b->head; *pp; ) {
@@ -2752,10 +2790,19 @@ static void keyed_undo(void *p)
                 pp = &(*pp)->next;
             }
         }
-        keyed_bucket_unlock(b);
+        keyed_bucket_unlock_plain(b);
     }
     if (t) __atomic_store_n(&t->wake_sleeping, 0, __ATOMIC_RELAXED);
-    if (o) keyed_oref_drop(o);
+    if (o) {
+        int r = __atomic_load_n(&o->refs, __ATOMIC_RELAXED);
+        while (r > 1 && !__atomic_compare_exchange_n(&o->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+        if (r == 1) {
+            keyed_entry *head = __atomic_load_n(&keyed_retired_head, __ATOMIC_RELAXED);
+            do { me->next = head; }
+            while (!__atomic_compare_exchange_n(&keyed_retired_head, &head, me, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            return;
+        }
+    }
     delete me;
 }
 /* Blocking wait / alertable slow path of keyed_op (entered with b locked and caller owning ref o if non-NULL). */
@@ -2946,6 +2993,7 @@ static WINAPI TT_NOSP NTSTATUS keyed_op(HANDLE h, const void *key, BOOLEAN alert
      * 2. Optional Timeout != NULL -> ProbeForRead (STATUS_ACCESS_VIOLATION / STATUS_GUARD_PAGE_VIOLATION)
      * 3. Non-NULL KeyedEventHandle -> ObReferenceObjectByHandle (INVALID_HANDLE / OBJECT_TYPE_MISMATCH / ACCESS_DENIED) */
     if (__builtin_expect((ULONG_PTR)key & 1, 0)) return ST_INVALID_PARAMETER_1;
+    keyed_drain_retired();
     int64_t tv = 0;
     if (timeout) {
         NTSTATUS st = 0;
@@ -3024,6 +3072,7 @@ static WINAPI TT_NOSP NTSTATUS keyed_op(HANDLE h, const void *key, BOOLEAN alert
 DWORD tt_keyed_rights(DWORD access) { return keyed_rights(access); }   /* DuplicateHandle (sync.cpp) */
 static NTSTATUS nt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, ULONG flags)
 {
+    keyed_drain_retired();
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     if (TT_64) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }   /* Win11 26100 zeroes *out on entry; WoW64: tt_wow64_out */
@@ -3092,6 +3141,7 @@ static NTSTATUS nt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA 
 static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, ULONG flags) { return tt_wow64_out(nt_NtCreateKeyedEvent(out, access, oa, flags), out, oa); }
 static NTSTATUS nt_NtOpenKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
+    keyed_drain_retired();
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     if (TT_64) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }   /* Win11 26100 zeroes *out on entry; WoW64: tt_wow64_out */
@@ -3373,9 +3423,8 @@ static WINAPI NTSTATUS tt_NtOpenSession(HANDLE *out, ACCESS_MASK access, const O
     o->u.custom.kind = SESSION_KIND;
     o->u.custom.data = so;
     o->u.custom.destroy = session_destroy;
-    HANDLE h = tt_handle_alloc_access(o, map_session_access(access) | (access & 0x01000000u));
+    HANDLE h = tt_handle_alloc_flags_access(o, (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, map_session_access(access) | (access & 0x01000000u));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     return ST_SUCCESS;
 }

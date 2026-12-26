@@ -33,6 +33,7 @@
 #include "winmm_int.h"
 
 HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
 #endif
@@ -1204,18 +1205,26 @@ DWORD WINAPI player(void *arg)
     return 0;
 }
 
-/* ends playback (the position stays where it got to); a pending play notification is aborted */
-void stop_player(Device *d, bool abort_notify = true)
+/* ends playback (the position stays where it got to); a pending play notification is aborted.
+ * Returns false if ExitProcess prevented joining the player thread (caller must not free d). */
+bool stop_player(Device *d, bool abort_notify = true)
 {
     HANDLE t;
     {
         tt::ScopedLock l(d->lock);
-        if (!d->thread) return;
+        if (!d->thread) return true;
         if (d->running && !d->paused) d->pos_ms = std::min(d->to_ms, d->pos_ms + (double)(tt_monotonic_100ns() - d->started_at) / 10000.0 * d->speed());
         d->stop_req = true;
         t = d->thread;
     }
     pthread_cond_broadcast(&d->cv);
+    if (tt_process_only_exiter()) {
+        tt::ScopedLock l(d->lock);
+        d->running = false;
+        d->stop_req = false;
+        if (abort_notify && d->notify_pending) { post_notify(d->notify_hwnd, MCI_NOTIFY_ABORTED, d->id); d->notify_pending = false; }
+        return false;
+    }
     K32(DWORD (WINAPI *)(HANDLE, DWORD), "WaitForSingleObject")(t, 0xFFFFFFFF);   /* joined: never freed under it */
     K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(t);
     tt::ScopedLock l(d->lock);
@@ -1223,9 +1232,11 @@ void stop_player(Device *d, bool abort_notify = true)
     d->running = false;
     d->stop_req = false;
     if (abort_notify && d->notify_pending) { post_notify(d->notify_hwnd, MCI_NOTIFY_ABORTED, d->id); d->notify_pending = false; }
+    return true;
 }
 MCIERROR start_player(Device *d)
 {
+    if (tt_process_only_exiter()) return MCIERR_DRIVER_INTERNAL;
     if (MCIERROR r = open_output(d)) return r;
     tt::ScopedLock l(d->lock);
     d->running = true; d->paused = false; d->stop_req = false;
@@ -1266,7 +1277,7 @@ void destroy_video_hwnds(HWND vh, HWND ch, tt::UnwindLock *lk)
 /* closes a device; a thread waiting in "play ... wait" frees it when it wakes */
 void destroy(Device *d, tt::UnwindLock *lk = nullptr)
 {
-    stop_player(d);
+    bool joined = stop_player(d);
     devices.erase(std::remove(devices.begin(), devices.end(), d), devices.end());
     HWND vh = d->video_hwnd, ch = d->child_hwnd;
     d->video_hwnd = d->ext_hwnd = d->child_hwnd = nullptr;
@@ -1279,7 +1290,7 @@ void destroy(Device *d, tt::UnwindLock *lk = nullptr)
             pthread_cond_broadcast(&d->cv);
         }
     }
-    if (has_waiters) {
+    if (has_waiters || !joined) {
         destroy_video_hwnds(vh, ch, lk);
         return;
     }
@@ -1624,7 +1635,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             {
                 CmdUnlock u(cx.lk);
                 tt::ScopedLock l(d->lock);
-                while (!d->closed && d->play_gen == gen && d->running)
+                while (!d->closed && d->play_gen == gen && d->running && !tt_process_only_exiter())
                     pthread_cond_wait(&d->cv, &d->lock);
             }
             bool is_closed, last_waiter, superseded;

@@ -558,7 +558,8 @@ void synth_stop()
     HANDLE th = g.thread, ev = g.event;
     pthread_mutex_unlock(&g.life);
     if (ev) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(ev);
-    if (th && !tt_process_only_exiter()) api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(th, 0xFFFFFFFF);   /* no timeout: never free under it */
+    bool exiting = tt_process_only_exiter();
+    if (th && !exiting) api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(th, 0xFFFFFFFF);   /* no timeout: never free under it */
     pthread_mutex_lock(&g.life);
     { tt::ScopedLock gl(g.lock); g.event = nullptr; }
     g.thread = nullptr;
@@ -566,15 +567,18 @@ void synth_stop()
     g.stopper = 0;
     pthread_cond_broadcast(&g.cv);
     pthread_mutex_unlock(&g.life);
-    auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-    if (th) close_h(th);
-    if (ev) close_h(ev);
+    if (!exiting) {
+        auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        if (th) close_h(th);
+        if (ev) close_h(ev);
+    }
     pthread_mutex_lock(&g.life);
 }
 /* g.life held: until no thread is in synth_stop */
 void synth_settle()
 {
     while (g.stopper) {
+        if (tt_process_only_exiter()) { g.stopper = 0; break; }
         if (tt_thread_tid_stopped(g.stopper, false)) synth_stop();
         else tt_cond_wait_look(&g.cv, &g.life);
     }
@@ -1131,6 +1135,7 @@ MMRESULT open_handle(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD f
 {
     MidiPort port;
     if (!get_out_port(id, &port)) return MMSYSERR_BADDEVICEID;
+    if (stream && tt_process_only_exiter()) return MMSYSERR_NODRIVER;
     if (port.kind == PORT_SYNTH) {
         MMRESULT r = synth_acquire();
         if (r) return r;
@@ -1207,12 +1212,14 @@ MMRESULT close_handle(HANDLE h, bool is_stream = false)
         }
     }
     MidiOut *o = nullptr;
+    bool exiting = false;
     {
         tt::ScopedLock l(g.lock);
         o = find_locked(h);
         if (!o || (is_stream && !o->strm)) return MMSYSERR_INVALHANDLE;
         o->closing = true;
-        o->users.wait_out(&handles_idle, &g.lock);
+        exiting = tt_process_only_exiter();
+        if (!exiting) o->users.wait_out(&handles_idle, &g.lock);
     }
     if (o->strm) {   /* lock order: a stream's lock before g.lock (the player sends events holding it) */
         if (is_stream) {
@@ -1250,20 +1257,25 @@ MMRESULT close_handle(HANDLE h, bool is_stream = false)
         }
         pthread_cond_broadcast(&s->cv);
         if (self) return MMSYSERR_NOERROR;
-        api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(s->thread, 0xFFFFFFFF);   /* never free under the player */
-        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(s->thread);
-        delete s;
+        exiting = exiting || tt_process_only_exiter();
+        if (!exiting) {
+            api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(s->thread, 0xFFFFFFFF);   /* never free under the player */
+            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(s->thread);
+            delete s;
+        }
     }
     if (o->kind == PORT_SYNTH) {
         tt::ScopedLock l(g.lock);
         release_owned(o);
     }
-    if (o->alsa_enc) { alsa.p_snd_midi_event_free(o->alsa_enc); o->alsa_enc = nullptr; }
-    if (o->alsa_seq) { alsa.p_snd_seq_close(o->alsa_seq); o->alsa_seq = nullptr; }
     bool was_synth = o->kind == PORT_SYNTH;
     CbInfo cb = { (HANDLE)o, o->cb_type, o->cb, o->inst };
-    tt::kill_magic(o->magic);
-    delete o;
+    if (!exiting) {
+        if (o->alsa_enc) { alsa.p_snd_midi_event_free(o->alsa_enc); o->alsa_enc = nullptr; }
+        if (o->alsa_seq) { alsa.p_snd_seq_close(o->alsa_seq); o->alsa_seq = nullptr; }
+        tt::kill_magic(o->magic);
+        delete o;
+    }
     if (was_synth) synth_release();
     fire_cb(cb, MOM_CLOSE, 0);
     return MMSYSERR_NOERROR;
@@ -1880,6 +1892,7 @@ static WINAPI MMRESULT tt_midiInOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_P
     MidiPort port;
     if (!get_in_port(id, &port)) return MMSYSERR_BADDEVICEID;
     if (!check_callback(cb, flags)) return MMSYSERR_INVALPARAM;
+    if (port.kind == PORT_ALSA_SEQ && tt_process_only_exiter()) return MMSYSERR_NODRIVER;
     MidiIn *m = new (std::nothrow) MidiIn();
     if (!m) return MMSYSERR_NOMEM;
     m->dev = id;
@@ -1927,6 +1940,7 @@ static WINAPI MMRESULT tt_midiInOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_P
 static WINAPI MMRESULT tt_midiInClose(HANDLE h)
 {
     MidiIn *m = nullptr;
+    bool exiting = false;
     {
         tt::ScopedLock l(in_lock);
         m = find_in_locked(h);
@@ -1934,7 +1948,8 @@ static WINAPI MMRESULT tt_midiInClose(HANDLE h)
         if (!m->queued.empty()) return MIDIERR_STILLPLAYING;
         m->closing = true;
         m->running = false;
-        m->users.wait_out(&in_handles_idle, &in_lock);
+        exiting = tt_process_only_exiter();
+        if (!exiting) m->users.wait_out(&in_handles_idle, &in_lock);
         auto it = std::find(in_handles.begin(), in_handles.end(), m);
         if (it != in_handles.end()) in_handles.erase(it);
     }
@@ -1958,15 +1973,20 @@ static WINAPI MMRESULT tt_midiInClose(HANDLE h)
             (void)r;
         }
         if (self) return MMSYSERR_NOERROR;
-        api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(m->thread, 0xFFFFFFFF);
-        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(m->thread);
+        exiting = exiting || tt_process_only_exiter();
+        if (!exiting) {
+            api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(m->thread, 0xFFFFFFFF);
+            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(m->thread);
+        }
     }
-    if (m->wake_pipe[0] >= 0) { close(m->wake_pipe[0]); close(m->wake_pipe[1]); }
-    if (m->alsa_dec) alsa.p_snd_midi_event_free(m->alsa_dec);
-    if (m->alsa_seq) alsa.p_snd_seq_close(m->alsa_seq);
     CbInfo cb = { (HANDLE)m, m->cb_type, m->cb, m->inst };
-    tt::kill_magic(m->magic);
-    delete m;
+    if (!exiting) {
+        if (m->wake_pipe[0] >= 0) { close(m->wake_pipe[0]); close(m->wake_pipe[1]); }
+        if (m->alsa_dec) alsa.p_snd_midi_event_free(m->alsa_dec);
+        if (m->alsa_seq) alsa.p_snd_seq_close(m->alsa_seq);
+        tt::kill_magic(m->magic);
+        delete m;
+    }
     fire_cb(cb, MIM_CLOSE, 0, 0);
     return MMSYSERR_NOERROR;
 }

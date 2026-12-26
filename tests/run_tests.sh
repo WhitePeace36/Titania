@@ -7340,6 +7340,7 @@ while time.time() < end and not os.path.exists(f\"{d}/done\"):
    if not data: hconns.remove(s); s.close()
    else: s.send(bytes([1, data[0], len(data) & 0xff, (len(data) >> 8) & 0xff]))
 " "$D" "'$PAD32'" >/dev/null 2>&1 & FP=$!; i=0; until [ -f "$D/ready" ] || [ $i -ge 200 ]; do sleep 0.02; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_BUNDLED=1 TITANIA_INPUT_DIR="$D/in" TITANIA_HID_ROOT="$D/hid" prlimit --core=1 ../titania test_h17_hiddc_1440.exe; R=$?; touch "$D/done" 2>/dev/null; kill $FP 2>/dev/null; wait $FP 2>/dev/null; exit $R'
+run "test_h17_objmm_1440 (Hunt-17 SIB-H17AE-4 keyed_undo, H17E-8 BaseGetNamedObjectDirectory/OBJ_INHERIT, H17E-4 RtlResource, H17C-3 WinMM Wave/MIDI/MCI exit hangs)" "TEST_H17_OBJMM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 prlimit --core=1 ../titania test_h17_objmm_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

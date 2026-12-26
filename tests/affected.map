@@ -15733,3 +15733,10 @@ src/dinput.cpp                       ^test_h17_hiddc_1440\b
 src/user32_rawinput.cpp              ^test_h17_hiddc_1440\b
 src/dcomp.cpp                        ^test_h17_hiddc_1440\b
 tests/test_h17_hiddc_1440.c          ^test_h17_hiddc_1440\b
+src/ntdll_obj.cpp                    ^test_h17_objmm_1440\b
+src/rtl_sync.cpp                     ^test_h17_objmm_1440\b
+src/winmm_wave.cpp                   ^test_h17_objmm_1440\b
+src/winmm_midi.cpp                   ^test_h17_objmm_1440\b
+src/winmm_mci.cpp                    ^test_h17_objmm_1440\b
+src/msacm.cpp                        ^test_h17_objmm_1440\b
+tests/test_h17_objmm_1440.c          ^test_h17_objmm_1440\b

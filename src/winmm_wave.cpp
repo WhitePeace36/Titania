@@ -868,11 +868,13 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
     }
     if (!placed) {
         MMRESULT r = w->init_hr == S_OK ? MMSYSERR_ALLOCATED : MMSYSERR_NODRIVER;
-        { tt::ScopedLock l(w->lock); w->quit = true; }
-        k32_set_event(w->event);
-        k32_wait_single(w->thread, 0xFFFFFFFF);
-        k32_close_handle(w->thread); k32_close_handle(w->event);
-        delete w;
+        if (!tt_process_only_exiter()) {
+            { tt::ScopedLock l(w->lock); w->quit = true; }
+            k32_set_event(w->event);
+            k32_wait_single(w->thread, 0xFFFFFFFF);
+            k32_close_handle(w->thread); k32_close_handle(w->event);
+            delete w;
+        }
         return r;
     }
     *out = (HANDLE)w;
@@ -935,11 +937,13 @@ static WINAPI MMRESULT tt_waveOutClose(HANDLE h)
     }
     k32_set_event(w->event);
     if (self) return MMSYSERR_NOERROR;
-    k32_wait_single(w->thread, 0xFFFFFFFF);
     CbInfo cb = { (HANDLE)w, w->cb_type, w->cb, w->inst };
-    k32_close_handle(w->thread); k32_close_handle(w->event);
-    tt::kill_magic(w->magic);
-    delete w;
+    if (!tt_process_only_exiter()) {
+        k32_wait_single(w->thread, 0xFFFFFFFF);
+        k32_close_handle(w->thread); k32_close_handle(w->event);
+        tt::kill_magic(w->magic);
+        delete w;
+    }
     fire_cb(cb, WOM_CLOSE, 0);
     return MMSYSERR_NOERROR;
 }
@@ -1472,11 +1476,13 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
     }
     if (!placed) {
         MMRESULT r = w->init_hr == S_OK ? MMSYSERR_ALLOCATED : MMSYSERR_NODRIVER;
-        { tt::ScopedLock l(w->lock); w->quit = true; }
-        k32_set_event(w->event);
-        k32_wait_single(w->thread, 0xFFFFFFFF);
-        k32_close_handle(w->thread); k32_close_handle(w->event);
-        delete w;
+        if (!tt_process_only_exiter()) {
+            { tt::ScopedLock l(w->lock); w->quit = true; }
+            k32_set_event(w->event);
+            k32_wait_single(w->thread, 0xFFFFFFFF);
+            k32_close_handle(w->thread); k32_close_handle(w->event);
+            delete w;
+        }
         return r;
     }
     *out = (HANDLE)w;
@@ -1538,11 +1544,13 @@ static WINAPI MMRESULT tt_waveInClose(HANDLE h)
     }
     k32_set_event(w->event);
     if (self) return MMSYSERR_NOERROR;
-    k32_wait_single(w->thread, 0xFFFFFFFF);
     CbInfo cb = { (HANDLE)w, w->cb_type, w->cb, w->inst };
-    k32_close_handle(w->thread); k32_close_handle(w->event);
-    tt::kill_magic(w->magic);
-    delete w;
+    if (!tt_process_only_exiter()) {
+        k32_wait_single(w->thread, 0xFFFFFFFF);
+        k32_close_handle(w->thread); k32_close_handle(w->event);
+        tt::kill_magic(w->magic);
+        delete w;
+    }
     fire_cb(cb, WIM_CLOSE, 0);
     return MMSYSERR_NOERROR;
 }
@@ -2115,7 +2123,7 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
         while (ps_current) {   /* stop what plays and wait for it to go */
             /* its thread was ended, by ExitProcess before a DLL_PROCESS_DETACH or by the program (bug: waited for good)
              * shortcut: its waveOut handle stays open, and a loop goes on, if the program ends the thread of an SND_LOOP itself */
-            if (tt_thread_tid_stopped(ps_current->tid, false)) break;
+            if (tt_process_only_exiter() || tt_thread_tid_stopped(ps_current->tid, false)) break;
             api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(ps_current->stop);
             tt_cond_wait_look(&ps_cv, &ps_lock);
         }

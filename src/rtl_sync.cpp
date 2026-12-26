@@ -164,7 +164,7 @@ struct RWLOCK {
 };
 TT_AI void cs_enter(CRITICAL_SECTION *cs) { tt_sync_enter_cs(cs); }
 TT_AI void cs_leave(CRITICAL_SECTION *cs) { tt_sync_leave_cs(cs); }
-TT_COLD_FN static uintptr_t cold_wait_sem(uintptr_t h, uintptr_t) { tt_wait_single((HANDLE)h, INFINITE, false); return 0; }
+TT_COLD_FN static uintptr_t cold_wait_sem(uintptr_t h, uintptr_t) { return (uintptr_t)tt_wait_single((HANDLE)h, INFINITE, false); }
 }
 
 static WINAPI TT_NOSP void tt_RtlInitializeResource(RWLOCK *r)
@@ -201,9 +201,16 @@ static WINAPI TT_NOSP BOOLEAN tt_RtlAcquireResourceExclusive(RWLOCK *r, BOOLEAN 
         if (r->iNumberActive == 0) { r->iNumberActive = -1; r->hOwningThreadId = me; cs_leave(&r->rtlCS); return TRUE; }
         if (r->iNumberActive < 0 && r->hOwningThreadId == me) { r->iNumberActive--; cs_leave(&r->rtlCS); return TRUE; }
         if (!wait) { cs_leave(&r->rtlCS); return FALSE; }
+        HANDLE sem = r->hExclusiveReleaseSemaphore;
+        if (!sem) { cs_leave(&r->rtlCS); return FALSE; }
         r->uExclusiveWaiters++;
         cs_leave(&r->rtlCS);
-        TT_COLD_CALL(cold_wait_sem, r->hExclusiveReleaseSemaphore, 0);
+        if (__builtin_expect(TT_COLD_CALL(cold_wait_sem, sem, 0) != 0, 0)) {
+            cs_enter(&r->rtlCS);
+            if (r->uExclusiveWaiters) r->uExclusiveWaiters--;
+            cs_leave(&r->rtlCS);
+            return FALSE;
+        }
     }
 }
 static WINAPI TT_NOSP BOOLEAN tt_RtlAcquireResourceShared(RWLOCK *r, BOOLEAN wait)
@@ -218,9 +225,16 @@ static WINAPI TT_NOSP BOOLEAN tt_RtlAcquireResourceShared(RWLOCK *r, BOOLEAN wai
             r->iNumberActive++; cs_leave(&r->rtlCS); return TRUE;
         }
         if (!wait) { cs_leave(&r->rtlCS); return FALSE; }
+        HANDLE sem = r->hSharedReleaseSemaphore;
+        if (!sem) { cs_leave(&r->rtlCS); return FALSE; }
         r->uSharedWaiters++;
         cs_leave(&r->rtlCS);
-        TT_COLD_CALL(cold_wait_sem, r->hSharedReleaseSemaphore, 0);
+        if (__builtin_expect(TT_COLD_CALL(cold_wait_sem, sem, 0) != 0, 0)) {
+            cs_enter(&r->rtlCS);
+            if (r->uSharedWaiters) r->uSharedWaiters--;
+            cs_leave(&r->rtlCS);
+            return FALSE;
+        }
     }
 }
 static WINAPI TT_NOSP void tt_RtlReleaseResource(RWLOCK *r)
@@ -231,8 +245,8 @@ static WINAPI TT_NOSP void tt_RtlReleaseResource(RWLOCK *r)
     if (r->iNumberActive > 0) r->iNumberActive--;
     else if (r->iNumberActive < 0) { if (++r->iNumberActive == 0) r->hOwningThreadId = 0; }
     if (r->iNumberActive == 0) {   /* a writer first, else all readers */
-        if (r->uExclusiveWaiters) { r->uExclusiveWaiters--; tt_sync_release_sem(r->hExclusiveReleaseSemaphore, 1, NULL); }
-        else if (r->uSharedWaiters) { UINT n = r->uSharedWaiters; r->uSharedWaiters = 0; tt_sync_release_sem(r->hSharedReleaseSemaphore, (LONG)n, NULL); }
+        if (r->uExclusiveWaiters) { r->uExclusiveWaiters--; if (r->hExclusiveReleaseSemaphore) tt_sync_release_sem(r->hExclusiveReleaseSemaphore, 1, NULL); }
+        else if (r->uSharedWaiters) { UINT n = r->uSharedWaiters; r->uSharedWaiters = 0; if (r->hSharedReleaseSemaphore) tt_sync_release_sem(r->hSharedReleaseSemaphore, (LONG)n, NULL); }
     }
     cs_leave(&r->rtlCS);
 }
@@ -254,7 +268,7 @@ static WINAPI TT_NOSP void tt_RtlConvertExclusiveToShared(RWLOCK *r)
     cs_enter(&r->rtlCS);
     if (r->iNumberActive == -1) {
         r->iNumberActive = 1; r->hOwningThreadId = 0;
-        if (r->uSharedWaiters) { UINT n = r->uSharedWaiters; r->uSharedWaiters = 0; tt_sync_release_sem(r->hSharedReleaseSemaphore, (LONG)n, NULL); }
+        if (r->uSharedWaiters) { UINT n = r->uSharedWaiters; r->uSharedWaiters = 0; if (r->hSharedReleaseSemaphore) tt_sync_release_sem(r->hSharedReleaseSemaphore, (LONG)n, NULL); }
     }
     cs_leave(&r->rtlCS);
 }
