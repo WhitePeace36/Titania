@@ -1980,8 +1980,9 @@ bool read_file(const WCHAR *name, tt::TryBuf &out)
         if (h == (HANDLE)(LONG_PTR)-1) return false;
     }
     int64_t fsz = 0;
+    /* RIFF/WAVE wire format uses 32-bit chunk sizes (< 4 GiB). */
     bool ok = api<BOOL (WINAPI *)(HANDLE, int64_t *)>("kernel32", "GetFileSizeEx")(h, &fsz) &&
-              fsz >= 0 && (uint64_t)fsz <= (uint64_t)SIZE_MAX;
+              fsz >= 0 && (uint64_t)fsz <= 0xFFFFFFFFull;
     if (ok && fsz > 0) {
         auto rf = api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
         constexpr DWORD kChunk = 65536;
