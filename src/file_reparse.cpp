@@ -72,11 +72,7 @@ struct ReparseData {
     bool resize(uint64_t want) {
         if (want > (uint64_t)INT64_MAX) return false;
         if (want == size()) return true;
-        if (fd < 0 && want > INLINE_MAX) {
-            if (!promote_to_fd()) {
-                if (want > SIZE_MAX) return false;
-            }
-        }
+        if (fd < 0 && want > INLINE_MAX && !promote_to_fd()) return false;
         if (fd >= 0) {
             int r;
             do { r = ftruncate(fd, (off_t)want); } while (r < 0 && errno == EINTR);
@@ -606,7 +602,7 @@ NTSTATUS delete_reparse(tt_object *o, DWORD access, const void *in, ULONG inl)
                     if ((uint64_t)d >= saved_len) break;
                     off_t h = lseek(saved_fd, d, SEEK_HOLE);
                     cur = (uint64_t)d;
-                    end = (h < 0 || (uint64_t)h > saved_len) ? saved_len : (uint64_t)h;
+                    end = (h <= d || (uint64_t)h > saved_len) ? saved_len : (uint64_t)h;
                 }
             }
             while (cur < end) {
