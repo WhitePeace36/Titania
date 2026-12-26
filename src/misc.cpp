@@ -1852,7 +1852,7 @@ tt::IUnknown *tt_com_switch_call_context(tt::IUnknown *new_obj)
 static WINAPI LONG tt_CoGetCallContext(const GUID *iid, void **out)
 {
     if (!out) return E_INVALIDARG;
-    if (!tt_probe_write(out, sizeof *out)) return E_POINTER;
+    if (!tt_mem_writable(out, sizeof *out)) return E_POINTER;
     if (!iid) { *out = NULL; return E_INVALIDARG; }
     GUID giid;
     if (!tt_probe_read_guid(iid, &giid)) return E_POINTER;

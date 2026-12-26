@@ -1273,7 +1273,9 @@ void free_alt_mod(HMODULE alt)
 {
     if (!alt) return;
     KeepLastError keep;
-    tt_free_library(alt);
+    /* Alt-res handles are tagged datafile handles (h & 3 != 0); tt_FreeLibrary routes them to free_datafile (cycle-safe). */
+    API(fl, "kernel32", FreeLibrary, BOOL (WINAPI *FreeLibrary_t)(HMODULE));
+    if (fl) fl(alt);
 }
 
 std::u16string langid_to_folder(USHORT lid)

@@ -1484,7 +1484,7 @@ struct RenderingParamsPin {
     tt::ComBox<IDWriteRenderingParams> *box = nullptr;
     Factory *fac = nullptr;
     tt::UnwindUndo undo;
-    static void drop_box(void *p) { delete static_cast<tt::ComBox<IDWriteRenderingParams> *>(p); }
+    static void drop_box(void *p) { FUnlock u(t_flock_factory); delete static_cast<tt::ComBox<IDWriteRenderingParams> *>(p); }
     __attribute__((always_inline)) RenderingParamsPin(tt::ComBox<IDWriteRenderingParams> *b, Factory *f)
         : box(b), fac(f), undo(b, drop_box) {}
     __attribute__((always_inline)) void release_now()

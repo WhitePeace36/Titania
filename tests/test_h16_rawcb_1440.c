@@ -239,6 +239,8 @@ typedef NTSTATUS (WINAPI *PFN_LdrAddRefDll)(ULONG, HMODULE);
 typedef NTSTATUS (WINAPI *PFN_LdrQueryOptDelay)(HMODULE, const char *, const char *, ULONG);
 typedef NTSTATUS (WINAPI *PFN_LdrGetDllHandleByName)(const USTR_L *, const USTR_L *, HMODULE *);
 typedef NTSTATUS (WINAPI *PFN_LdrGetDllHandleEx)(ULONG, const WCHAR *, ULONG *, const USTR_L *, HMODULE *);
+typedef NTSTATUS (WINAPI *PFN_LdrLoadAltResEx)(HMODULE, USHORT, void **, SIZE_T *, ULONG);
+typedef BOOLEAN (WINAPI *PFN_LdrUnloadAltRes)(HMODULE);
 
 struct verify_seh_arg { PFN_LdrVerify fn; HANDLE hf; };
 static void call_verify_seh(void *p)
@@ -363,6 +365,45 @@ static void test_ntdll_ldr(void *nx)
         CHECK(st == STATUS_SUCCESS && g_ldhe_hook_hits == 1 && out_m == (HMODULE)(uintptr_t)0x12340000u,
               "LdrGetDllHandleByName hooked LdrGetDllHandleEx st=0x%08lx hits=%ld out=%p",
               (unsigned long)st, (long)g_ldhe_hook_hits, (void *)out_m);
+    }
+
+    /* R1 #1: free_alt_mod must unmap datafile handle via FreeLibrary (not leak via tt_free_library) */
+    PFN_LdrLoadAltResEx pLoadAlt = (PFN_LdrLoadAltResEx)(void *)GetProcAddress(nt, "LdrLoadAlternateResourceModuleEx");
+    PFN_LdrUnloadAltRes pUnloadAlt = (PFN_LdrUnloadAltRes)(void *)GetProcAddress(nt, "LdrUnloadAlternateResourceModule");
+    CHECK(pLoadAlt && pUnloadAlt, "resolve Ldr{Load,Unload}AlternateResourceModule");
+    if (pLoadAlt && pUnloadAlt) {
+        WCHAR dll_path[MAX_PATH] = { 0 };
+        HANDLE hd = make_minimal_pe_file(dll_path);
+        CHECK(hd != INVALID_HANDLE_VALUE, "create temp PE for alt-res test");
+        if (hd != INVALID_HANDLE_VALUE) {
+            CloseHandle(hd);
+            WCHAR mun_path[MAX_PATH + 8] = { 0 };
+            _snwprintf(mun_path, MAX_PATH + 7, L"%s.mun", dll_path);
+            CHECK(CopyFileW(dll_path, mun_path, FALSE) != 0, "copy temp PE to .mun");
+            HMODULE hdll = LoadLibraryExW(dll_path, NULL, DONT_RESOLVE_DLL_REFERENCES);
+            CHECK(hdll != NULL, "LoadLibraryExW(temp PE, DONT_RESOLVE_DLL_REFERENCES)");
+            if (hdll) {
+                void *alt_base = NULL;
+                SIZE_T alt_sz = 0;
+                st = pLoadAlt(hdll, 0, &alt_base, &alt_sz, 0x01000000u /* LDR_LOAD_ALT_RESOURCE_MUN_MODE */);
+                CHECK(st == STATUS_SUCCESS && alt_base != NULL && alt_sz > 0,
+                      "LdrLoadAlternateResourceModuleEx(MUN) st=0x%08lx base=%p sz=%lu",
+                      (unsigned long)st, alt_base, (unsigned long)alt_sz);
+                if (st == STATUS_SUCCESS && alt_base) {
+                    MEMORY_BASIC_INFORMATION mbi;
+                    memset(&mbi, 0, sizeof mbi);
+                    CHECK(VirtualQuery(alt_base, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT,
+                          "alt-res mapping committed before unload (state=0x%lx)", (unsigned long)mbi.State);
+                    CHECK(pUnloadAlt(hdll) == TRUE, "LdrUnloadAlternateResourceModule");
+                    memset(&mbi, 0, sizeof mbi);
+                    CHECK(VirtualQuery(alt_base, &mbi, sizeof mbi) && mbi.State == MEM_FREE,
+                          "R1 #1 free_alt_mod must unmap datafile (state=0x%lx, want MEM_FREE)", (unsigned long)mbi.State);
+                }
+                FreeLibrary(hdll);
+            }
+            DeleteFileW(mun_path);
+            DeleteFileW(dll_path);
+        }
     }
 }
 
@@ -617,6 +658,17 @@ static HRESULT WINAPI mctx_qi(MockCallCtx *c, REFIID r, void **out)
 }
 static ULONG WINAPI mctx_addref(MockCallCtx *c) { return (ULONG)InterlockedIncrement(&c->refs); }
 static ULONG WINAPI mctx_release(MockCallCtx *c) { return (ULONG)InterlockedDecrement(&c->refs); }
+static HRESULT WINAPI mctx_query_blanket(MockCallCtx *c, DWORD *authn, DWORD *authz, WCHAR **princ,
+                                         DWORD *authn_lvl, DWORD *imp_lvl, void **privs, DWORD *caps)
+{
+    (void)c; (void)princ; (void)privs;
+    if (authn) *authn = 10u;
+    if (authz) *authz = 0u;
+    if (authn_lvl) *authn_lvl = 6u;
+    if (imp_lvl) *imp_lvl = 3u;
+    if (caps) *caps = 0u;
+    return S_OK;
+}
 
 typedef struct {
     void **vtbl;
@@ -705,7 +757,17 @@ static void test_misc_com(void *nx)
     hr = CoGetCallContext(&IID_IUnknown, &got);
     CHECK(hr == E_POINTER && got == NULL, "CoGetCallContext(nx_ctx) hr=0x%08lx got=%p", (unsigned long)hr, got);
 
-    void *good_ctx_vtbl[3] = { (void *)mctx_qi, (void *)mctx_addref, (void *)mctx_release };
+    void *good_ctx_vtbl[4] = { (void *)mctx_qi, (void *)mctx_addref, (void *)mctx_release, (void *)mctx_query_blanket };
+    /* R1 #2: CoQueryClientBlanket passes a host-stack out-pointer to CoGetCallContext */
+    {
+        MockCallCtx qcb_ctx = { good_ctx_vtbl, 1, 0, NULL };
+        CoSwitchCallContext((IUnknown *)&qcb_ctx, &tmp_ctx);
+        DWORD authn = 0, authz = 99, authn_lvl = 0, imp_lvl = 0, caps = 99;
+        hr = CoQueryClientBlanket(&authn, &authz, NULL, &authn_lvl, &imp_lvl, NULL, &caps);
+        CHECK(hr == S_OK && authn == 10u && authn_lvl == 6u && imp_lvl == 3u && qcb_ctx.refs == 1,
+              "R1 #2 CoQueryClientBlanket hr=0x%08lx authn=%lu lvl=%lu refs=%ld",
+              (unsigned long)hr, (unsigned long)authn, (unsigned long)authn_lvl, (long)qcb_ctx.refs);
+    }
     void **out_page = (void **)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     MockCallCtx good_ctx = { good_ctx_vtbl, 1, 1, out_page };
     CoSwitchCallContext((IUnknown *)&good_ctx, &tmp_ctx);
@@ -773,7 +835,24 @@ typedef struct {
     int unmap_on_addref;
     void *page_to_unmap;
     int throw_on_get_rm;
+    ID2D1RenderTarget *clear_rt_on_get_rm;
+    HANDLE ev_go;
+    HANDLE ev_done;
+    int check_flock_on_release;
+    int flock_ok;
 } MockParams;
+
+static DWORD WINAPI flock_probe_thread(void *arg)
+{
+    MockParams *m = (MockParams *)arg;
+    WaitForSingleObject(m->ev_go, 5000);
+    if (m->clear_rt_on_get_rm) {
+        D2D1_TAG t1 = 0, t2 = 0;
+        ID2D1RenderTarget_GetTags(m->clear_rt_on_get_rm, &t1, &t2);
+    }
+    SetEvent(m->ev_done);
+    return 0;
+}
 
 static HRESULT WINAPI mp_qi(MockParams *m, REFIID r, void **p) { (void)m; (void)r; *p = NULL; return E_NOINTERFACE; }
 static ULONG WINAPI mp_addref(MockParams *m)
@@ -796,13 +875,26 @@ static ULONG WINAPI mp_addref(MockParams *m)
     }
     return r;
 }
-static ULONG WINAPI mp_release(MockParams *m) { return (ULONG)InterlockedDecrement(&m->refs); }
+static ULONG WINAPI mp_release(MockParams *m)
+{
+    ULONG r = (ULONG)InterlockedDecrement(&m->refs);
+    if (m->check_flock_on_release && m->ev_go && m->ev_done) {
+        m->check_flock_on_release = 0;
+        SetEvent(m->ev_go);
+        m->flock_ok = (WaitForSingleObject(m->ev_done, 2000) == WAIT_OBJECT_0);
+    }
+    return r;
+}
 static float WINAPI mp_f0(MockParams *m) { (void)m; return 1.0f; }
 static int WINAPI mp_i0(MockParams *m) { (void)m; return 0; }
 static int WINAPI mp_get_rm(MockParams *m)
 {
     if (m->throw_on_get_rm) {
         m->throw_on_get_rm = 0;
+        if (m->clear_rt_on_get_rm) {
+            /* Drop rt's ref so RenderingParamsPin::drop_box drops the last ComBoxNode ref on SEH unwind */
+            ID2D1RenderTarget_SetTextRenderingParams(m->clear_rt_on_get_rm, NULL);
+        }
         RaiseException(TEST_SEH_CODE, 0, 0, NULL);
     }
     return 0;
@@ -877,7 +969,7 @@ static void test_d2d1_target(void)
         ID2D1DCRenderTarget *dcrt = make_dc_rt(fac, &dc, &dib, &old);
         CHECK(dcrt != NULL, "CreateDCRenderTarget for SelfPin test");
         if (dcrt) {
-            MockParams mp = { mp_vtbl, 1, (IUnknown *)dcrt, 0, 0, NULL, 0 };
+            MockParams mp = { mp_vtbl, 1, (IUnknown *)dcrt, 0, 0, NULL, 0, NULL, NULL, NULL, 0, 0 };
             /* SetTextRenderingParams calls mp->AddRef(), which releases caller's last ref to dcrt */
             ID2D1RenderTarget_SetTextRenderingParams((ID2D1RenderTarget *)dcrt, (IDWriteRenderingParams *)&mp);
             /* Once SetTextRenderingParams returns, ComPin releases dcrt -> dcrt destroys r->params -> mp.refs returns to 1 */
@@ -893,7 +985,7 @@ static void test_d2d1_target(void)
         CHECK(dcrt != NULL, "CreateDCRenderTarget for GetTextRenderingParams/DrawTextLayout tests");
         if (dcrt) {
             ID2D1RenderTarget *rt = (ID2D1RenderTarget *)dcrt;
-            MockParams mp = { mp_vtbl, 1, NULL, 0, 0, NULL, 0 };
+            MockParams mp = { mp_vtbl, 1, NULL, 0, 0, NULL, 0, NULL, NULL, NULL, 0, 0 };
             ID2D1RenderTarget_SetTextRenderingParams(rt, (IDWriteRenderingParams *)&mp);
             CHECK(mp.refs == 2, "SetTextRenderingParams initial mp.refs=%ld", (long)mp.refs);
 
@@ -929,6 +1021,15 @@ static void test_d2d1_target(void)
             hr = ID2D1RenderTarget_CreateSolidColorBrush(rt, &col, NULL, &br);
             CHECK(hr == S_OK && br != NULL, "CreateSolidColorBrush hr=0x%08lx", (unsigned long)hr);
             if (br) {
+                /* R1 #3 + SIB-H16CB-30: drop_box on SEH unwind releases last ComBoxNode ref off-FLock */
+                HANDLE ev_go = CreateEventW(NULL, TRUE, FALSE, NULL);
+                HANDLE ev_done = CreateEventW(NULL, TRUE, FALSE, NULL);
+                mp.clear_rt_on_get_rm = rt;
+                mp.ev_go = ev_go;
+                mp.ev_done = ev_done;
+                mp.check_flock_on_release = 1;
+                mp.flock_ok = 0;
+                HANDLE th = CreateThread(NULL, 0, flock_probe_thread, &mp, 0, NULL);
                 mp.throw_on_get_rm = 1;
                 ID2D1RenderTarget_BeginDraw(rt);
                 sn.asked = 0; sn.code = 0;
@@ -937,7 +1038,12 @@ static void test_d2d1_target(void)
                 CHECK(caught == 1 && sn.code == TEST_SEH_CODE, "DrawTextLayout SEH caught=%d", caught);
                 ID2D1RenderTarget_EndDraw(rt, NULL, NULL);
                 ID2D1RenderTarget_SetTextRenderingParams(rt, NULL);
-                CHECK(mp.refs == 1, "SIB-H16CB-30 DrawTextLayout SEH unwind leaked ComBox rp (mp.refs=%ld, want 1)", (long)mp.refs);
+                if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+                if (ev_go) CloseHandle(ev_go);
+                if (ev_done) CloseHandle(ev_done);
+                CHECK(mp.refs == 1 && mp.flock_ok == 1,
+                      "SIB-H16CB-30 / R1 #3 DrawTextLayout SEH unwind ComBox rp & off-FLock Release (refs=%ld flock_ok=%d)",
+                      (long)mp.refs, mp.flock_ok);
                 ID2D1SolidColorBrush_Release(br);
             }
 
