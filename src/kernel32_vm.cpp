@@ -1,6 +1,7 @@
 /* kernel32_vm.cpp: virtual memory: the region table, VirtualAlloc/Free/Protect/Query, NtAllocateVirtualMemory & co, the address space layout (split from kernel32.cpp) */
 #include "kernel32_internal.h"
 #include "frame_trace.h"
+extern "C" { extern __attribute__((visibility("hidden"))) uint8_t tt_syscall_record; }   /* tt_debug || tt_trace_syscalls (syscall.cpp) */
 #include "seh_diag.h"
 #include "util/handle_rights.h"
 #include "util/pe_view.h"
@@ -1278,6 +1279,15 @@ static bool ws_evict_overlaps_locked(uintptr_t a, uintptr_t e)
     for (int k = 0; k < n; k++) {
         uintptr_t glo = rget(ws_evict[k].lo), ghi = rget(ws_evict[k].hi);
         if (ghi > a && glo < e) return true;
+    }
+    return false;
+}
+static bool ws_evict_covers_locked(uintptr_t a, uintptr_t e)
+{
+    int n = rget(nws_evict);
+    if (__builtin_expect(!n, 1)) return false;
+    for (int k = 0; k < n; k++) {
+        if (rget(ws_evict[k].lo) <= a && rget(ws_evict[k].hi) >= e) return true;
     }
     return false;
 }
@@ -3809,7 +3819,7 @@ static void *vm_map_locked(void *addr, size_t size, int prot, bool top_down, uin
                     /* Support reserving inside a 64 KiB pool unit whose head/hole was partially released
                      * by NtFreeVirtualMemory(MEM_RELEASE, size != 0): every unit in [a, a + span) must
                      * either be in vm_free or partially occupied by another region without overlapping [a, a + size). */
-                    if (!region_overlaps_locked(a, a + size)) {
+                    if (!region_overlaps_locked(a, a + size) && !vm_busy_overlaps_locked(a, a + size)) {
                         bool ok = true;
                         for (uintptr_t u = a; u < a + span; u += 0x10000) {
                             vm_free_node *un = vm_free_at(u);
@@ -4110,23 +4120,33 @@ private:
         tt_nosuspend_leave();
     }
 };
+bool tt_vm_any_locked;   /* the program has called VirtualLock */
+static uint64_t vm_unmap_gen;   /* bumped under mem_lock on MEM_RELEASE / MEM_DECOMMIT */
 /* a fresh reservation over private memory [a, a + size), mem_lock held; runs away.take_mapped + mmap(MAP_FIXED)
- * (and optional write-watch rearm) off mem_lock under vm_busy so concurrent vm_read readers are not starved. */
-static bool map_afresh_locked(uint8_t *a, size_t size, vm_away &away, bool rearm_ww = false)
+ * (or madvise(MADV_DONTNEED) alone when already PROT_NONE) and optional write-watch rearm off mem_lock under vm_busy
+ * so concurrent vm_read readers and VM mutators are not stalled behind kernel mmap_write_lock / TLB shootdowns. */
+static bool map_afresh_locked(uint8_t *a, size_t size, vm_away &away, bool rearm_ww = false, bool already_prot_none = false)
 {
     vm_away::span spans[16];
     int nspans = away.collect_committed(a, a + size, spans, 16);
-    bool pinned = (size >= VM_OFFLOCK_MIN || nspans > 0) && vm_busy_add_locked((uintptr_t)a, (uintptr_t)a + size);
+    bool use_madv = already_prot_none && !rearm_ww && nspans == 0 &&
+                    !__atomic_load_n(&tt_vm_any_locked, __ATOMIC_RELAXED);
+    bool pinned = (!use_madv || size >= VM_OFFLOCK_MIN || nspans > 0 ||
+                   __atomic_load_n(&mem_lock, __ATOMIC_RELAXED) > 1) &&
+                  vm_busy_add_locked((uintptr_t)a, (uintptr_t)a + size);
     if (pinned) {
         tt_nosuspend_enter();
         mem_lock_leave();
     }
     for (int i = 0; i < nspans; i++) away.take_mapped(spans[i].lo, spans[i].sz);
-    bool ok = mmap(a, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
-    if (!ok && away.n) {
-        mprotect(a, size, PROT_NONE);   /* (the contents are gone already) */
-        madvise(a, size, MADV_DONTNEED);
-        ok = true;
+    bool ok = use_madv && madvise(a, size, MADV_DONTNEED) == 0;
+    if (!ok) {
+        ok = mmap(a, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
+        if (!ok && away.n) {
+            mprotect(a, size, PROT_NONE);   /* (the contents are gone already) */
+            madvise(a, size, MADV_DONTNEED);
+            ok = true;
+        }
     }
     if (ok && rearm_ww) {
         extern void tt_write_watch_rearm(void *addr, size_t size);
@@ -4141,72 +4161,117 @@ static bool map_afresh_locked(uint8_t *a, size_t size, vm_away &away, bool rearm
 }
 /* Release a page-aligned subrange [a, a+sz) already erased from the region tree.
  * Outside the fast paths, processes each 64 KiB unit individually so straddling a pool boundary never munmaps inside a pool,
- * and only returns a 64 KiB pool unit to vm_give once zero regions remain in that unit.
+ * and only returns a 64 KiB pool unit to vm_give once zero regions and zero vm_busy ranges remain in that unit.
  * If clearing a pool slice fails, inserts a PROT_NONE tombstone (flags=16) so the poisoned unit is never recycled. */
-static void vm_release_subrange_locked(uint8_t *a, size_t sz, bool anon)
+static void vm_release_subrange_locked(uint8_t *a, size_t sz, bool anon, bool skip_pool_remap = false)
 {
     uintptr_t lo = (uintptr_t)a, hi = lo + sz;
-    vm_low_freed(lo, hi);
     uintptr_t u_lo = lo & ~(uintptr_t)0xFFFFu, u_hi = up64k(hi);
     /* O(1) fast paths: outside every pool, or inside one pool with no surviving region in its 64 KiB units */
     int pool = vm_npool ? vm_pool_of(u_lo, u_hi) : -1;
-    if (pool == -1) { munmap(a, sz); return; }
-    if (pool >= 0 && !region_overlaps_locked(u_lo, u_hi)) {
+    if (pool == -1) {
+        bool pinned = vm_busy_add_locked(lo, hi);
+        vm_unmap_gen++;
+        vm_changed();
+        if (pinned) { tt_nosuspend_enter(); mem_lock_leave(); }
+        munmap(a, sz);
+        if (pinned) { mem_lock_enter(); tt_nosuspend_leave(); vm_busy_remove_locked(lo, hi); }
+        vm_low_freed(lo, hi);
+        return;
+    }
+    if (pool >= 0 && !region_overlaps_locked(u_lo, u_hi) && !vm_busy_overlaps_locked(u_lo, u_hi)) {
+        if (skip_pool_remap && !__builtin_expect(vm_test_remap_fail, 0)) {
+            vm_low_freed(lo, hi);
+            vm_give(u_lo, u_hi);
+            return;
+        }
+        vm_unmap_gen++;
+        vm_changed();
+        tt_nosuspend_enter();
+        mem_lock_leave();
         bool remapped = !__builtin_expect(vm_test_remap_fail, 0) &&
                         mmap(a, sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
-        if (!remapped && !(anon && madvise(a, sz, MADV_DONTNEED) == 0 && mprotect(a, sz, PROT_NONE) == 0)) {
-            mprotect(a, sz, PROT_NONE);
+        bool ok = remapped || (anon && mprotect(a, sz, PROT_NONE) == 0 && madvise(a, sz, MADV_DONTNEED) == 0);
+        if (!ok) mprotect(a, sz, PROT_NONE);
+        mem_lock_enter();
+        tt_nosuspend_leave();
+        if (!ok) {
             region_insert((region){ a, a, sz, 0, MEM_PRIVATE, 1, MEM_RESERVE, 16 });
             return;
         }
+        vm_low_freed(lo, hi);
         vm_give(u_lo, u_hi);
         return;
     }
     /* slow path: straddles a pool boundary, or shares a 64 KiB unit with a surviving region */
+    vm_low_freed(lo, hi);
     for (uintptr_t u = u_lo; u < u_hi; u += 0x10000) {
         uintptr_t s_lo = lo > u ? lo : u;
         uintptr_t s_hi = hi < u + 0x10000 ? hi : u + 0x10000;
         size_t s_len = (size_t)(s_hi - s_lo);
         if (vm_npool && vm_pool_of(u, u + 0x10000) >= 0) {
-            bool remapped = !__builtin_expect(vm_test_remap_fail, 0) &&
-                            mmap((void *)s_lo, s_len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
-            if (!remapped) {
-                bool ok = anon && madvise((void *)s_lo, s_len, MADV_DONTNEED) == 0 && mprotect((void *)s_lo, s_len, PROT_NONE) == 0;
+            if (!skip_pool_remap || __builtin_expect(vm_test_remap_fail, 0)) {
+                bool pinned = vm_busy_add_locked(s_lo, s_hi);
+                if (pinned) { tt_nosuspend_enter(); mem_lock_leave(); }
+                bool remapped = !__builtin_expect(vm_test_remap_fail, 0) &&
+                                mmap((void *)s_lo, s_len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
+                bool ok = remapped || (anon && mprotect((void *)s_lo, s_len, PROT_NONE) == 0 && madvise((void *)s_lo, s_len, MADV_DONTNEED) == 0);
+                if (!ok) mprotect((void *)s_lo, s_len, PROT_NONE);
+                if (pinned) { mem_lock_enter(); tt_nosuspend_leave(); }
                 if (!ok) {
-                    mprotect((void *)s_lo, s_len, PROT_NONE);
                     region_insert((region){ (uint8_t *)s_lo, (uint8_t *)s_lo, s_len, 0, MEM_PRIVATE, 1, MEM_RESERVE, 16 });
+                    if (pinned) vm_busy_remove_locked(s_lo, s_hi);
                     continue;
                 }
+                if (pinned) vm_busy_remove_locked(s_lo, s_hi);
             }
-            if (!region_overlaps_locked(u, u + 0x10000)) vm_give(u, u + 0x10000);
+            if (!region_overlaps_locked(u, u + 0x10000) && !vm_busy_overlaps_locked(u, u + 0x10000))
+                vm_give(u, u + 0x10000);
         } else {
+            bool pinned = vm_busy_add_locked(s_lo, s_hi);
+            if (pinned) { tt_nosuspend_enter(); mem_lock_leave(); }
             munmap((void *)s_lo, s_len);
+            if (pinned) { mem_lock_enter(); tt_nosuspend_leave(); vm_busy_remove_locked(s_lo, s_hi); }
         }
     }
 }
 static void vm_unmap_locked(void *addr, size_t size, bool anon = false)
 {
     uintptr_t a = (uintptr_t)addr, e = up64k(a + size);
-    vm_low_freed(a, e);
     if (vm_npool && vm_pool_of(a, e) >= 0) {
         /* A free range of a pool must be a fresh reservation: vm_map_locked only changes its protection. Bug: a
          * failed re-reservation (ENOMEM: the kernel's limit on the number of mappings, when the range has to be cut
          * out of a larger one) was ignored, and the range went back to the pool with its old contents and access:
          * the next VirtualAlloc there returned memory that was not zero, a reservation there was accessible. */
-        if (__builtin_expect(vm_test_remap_fail, 0) || mmap(addr, e - a, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
-            /* anonymous memory: dropping the pages and the access gives the same, without a new mapping */
-            bool ok = anon && madvise(addr, e - a, MADV_DONTNEED) == 0 && mprotect(addr, e - a, PROT_NONE) == 0;
-            if (!ok) {   /* neither: the range is never handed out again (the address space is lost, not the program's data integrity) */
-                mprotect(addr, e - a, PROT_NONE);
-                static int said;
-                if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 4 && !mem_warn_kind) {
-                    mem_warn_kind = 2; mem_warn_lo = a; mem_warn_hi = e;
-                }
-                return;
+        vm_unmap_gen++;
+        vm_changed();
+        tt_nosuspend_enter();
+        mem_lock_leave();
+        bool remapped = !__builtin_expect(vm_test_remap_fail, 0) &&
+                        mmap(addr, e - a, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
+        /* anonymous memory: blocking access before dropping pages prevents concurrent dirtying between madvise and mprotect */
+        bool ok = remapped || (anon && mprotect(addr, e - a, PROT_NONE) == 0 && madvise(addr, e - a, MADV_DONTNEED) == 0);
+        if (!ok) mprotect(addr, e - a, PROT_NONE);
+        mem_lock_enter();
+        tt_nosuspend_leave();
+        if (!ok) {   /* neither: the range is never handed out again (the address space is lost, not the program's data integrity) */
+            static int said;
+            if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 4 && !mem_warn_kind) {
+                mem_warn_kind = 2; mem_warn_lo = a; mem_warn_hi = e;
             }
+            return;
         }
+        vm_low_freed(a, e);
         vm_give(a, e);
-    } else munmap(addr, size);
+    } else {
+        bool pinned = vm_busy_add_locked(a, a + size);
+        vm_unmap_gen++;
+        vm_changed();
+        if (pinned) { tt_nosuspend_enter(); mem_lock_leave(); }
+        munmap(addr, size);
+        if (pinned) { mem_lock_enter(); tt_nosuspend_leave(); vm_busy_remove_locked(a, a + size); }
+        vm_low_freed(a, e);
+    }
 }
 #ifdef __x86_64__
 /* Windows has its system DLLs at the same addresses in every process (injectors start LoadLibraryW, sandboxes patch
@@ -4909,9 +4974,6 @@ static bool reset_writable(const region &r)
     DWORD p = r.prot & 0x1FF;   /* (PAGE_GUARD included: such a page is not writable yet) */
     return r.state == MEM_COMMIT && r.type == MEM_PRIVATE && (p == 0x04 || p == 0x40);
 }
-bool tt_vm_any_locked;   /* the program has called VirtualLock */
-static uint64_t vm_unmap_gen;   /* bumped under mem_lock on MEM_RELEASE / MEM_DECOMMIT */
-
 /* MEM_RESET: like Windows the kernel takes the pages only when it needs memory (MADV_FREE; a write cancels that).
  * Without MADV_FREE the data simply stays. Bug: MADV_DONTNEED zeroed them at once, and put an image's written pages
  * back to the file's. Run madvise() under mem_lock in 64-page chunks (matching vm_reset_undo) so other threads' VM
@@ -5228,12 +5290,16 @@ static __attribute__((noinline, cold)) void trace_valloc_fail(void *addr, SIZE_T
              addr, (size_t)size, (unsigned)type, (unsigned)prot, (unsigned)err, c);
 }
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
+static WINAPI __attribute__((noinline, cold)) void *frame_count_alloc_ms(void *a)
+{
+    tt_frame_count(TT_CALL_ALLOC);
+    return a;
+}
 /* Pure ms_abi fast path for single-region MEM_COMMIT on existing private reservations (<64 KiB,
- * plain protection, unhooked tt_virtual_alloc_call): zero SysV calls and zero XMM6-15 spills. */
+ * plain protection): zero SysV calls and zero XMM6-15 spills even when TITANIA_FRAME_TRACE=1.
+ * Takes no new address space, so host_reserve (i386) would pass it through unchanged too. */
 WINAPI TT_NOSP void *tt_virtual_commit_fast_ms(void *addr, SIZE_T size, DWORD prot, SIZE_T *out_size)
 {
-    if (__builtin_expect(__atomic_load_n(&tt_virtual_alloc_call, __ATOMIC_RELAXED) != tt_virtual_alloc, 0))
-        return NULL;
     const uintptr_t umax = tt_probe_user_max();
     const uintptr_t raw = (uintptr_t)addr;
     if (__builtin_expect(raw < 0x10000u || !size || raw > umax || size > umax - raw + 1, 0))
@@ -5255,6 +5321,7 @@ WINAPI TT_NOSP void *tt_virtual_commit_fast_ms(void *addr, SIZE_T size, DWORD pr
             if (n->r.state == MEM_COMMIT && n->r.prot == sp) {
                 mem_lock_leave(false);
                 if (out_size) *out_size = len;
+                if (__builtin_expect(tt_frame_trace != 0, 0)) return frame_count_alloc_ms(a);
                 return a;
             }
             const int old_kprot = n->r.state == MEM_COMMIT ? win_to_prot_pure(n->r.prot, false) : PROT_NONE;
@@ -5263,6 +5330,7 @@ WINAPI TT_NOSP void *tt_virtual_commit_fast_ms(void *addr, SIZE_T size, DWORD pr
                 region_set_single_locked(n, a, len, sp, MEM_COMMIT);
                 mem_lock_leave(true);
                 if (out_size) *out_size = len;
+                if (__builtin_expect(tt_frame_trace != 0, 0)) return frame_count_alloc_ms(a);
                 return a;
             }
         }
@@ -5401,6 +5469,7 @@ vfree_retry:
     size_t awe_released_size = 0;
     uint64_t awe_released_gen = 0;
     void *wb_base = NULL; SIZE_T wb_size = 0;
+    bool did_change = true;
     uint8_t vf_tr_kind = 0;
     void *vf_tr_ab = nullptr, *vf_tr_rbase = nullptr;
     size_t vf_tr_total = 0, vf_tr_rsize = 0, vf_tr_req = 0;
@@ -5427,12 +5496,21 @@ vfree_retry:
             /* Revert a placeholder-replaced private allocation back to a placeholder */
             uint8_t *ab = n->r.alloc_base;
             size_t total = 0;
+            bool had_commit = false;
+            bool all_kprot_none = true;
+            uint16_t rflags = 0;
             for (region_node *k = region_find(ab); k && k->r.alloc_base == ab; k = region_next(k)) {
+                if (k->r.state == MEM_COMMIT) {
+                    had_commit = true;
+                    if (all_kprot_none && win_to_prot_pure(k->r.prot, false) != PROT_NONE &&
+                        !ws_evict_covers_locked((uintptr_t)k->r.base, (uintptr_t)(k->r.base + k->r.size)))
+                        all_kprot_none = false;
+                }
+                rflags |= k->r.flags;
                 uint8_t *e = k->r.base + k->r.size;
                 if ((size_t)(e - ab) > total) total = (size_t)(e - ab);
             }
             if (a_pg != ab || sz != total) { mem_lock_leave(); return (NTSTATUS)0xC0000018; }
-            uint16_t nfl = n->r.flags;
             uint64_t ngen = rget(n->r.awe_gen);
             bool was_watched = huge_freed_claim_locked(ab, total);
             bool filled = false;
@@ -5443,9 +5521,12 @@ vfree_retry:
                 if (pinned) { mem_lock_enter(); tt_nosuspend_leave(); vm_busy_remove_locked((uintptr_t)ab, (uintptr_t)ab + total); }
                 huge_freed_finish_locked(total, filled);
             }
-            if (!map_afresh_locked(ab, total, away)) { mem_lock_leave(); return (NTSTATUS)0xC0000017; }
-            if (nfl & 2) { awe_released_base = ab; awe_released_size = total; awe_released_gen = ngen; }
-            if (nfl & REG_F_WRITE_WATCH) {
+            if (had_commit || (rflags & (REG_F_HUGE_HINT | REG_F_WRITE_WATCH | 2u))) {
+                bool already_prot_none = all_kprot_none && !(rflags & (REG_F_HUGE_HINT | REG_F_WRITE_WATCH | 2u));
+                if (!map_afresh_locked(ab, total, away, false, already_prot_none)) { mem_lock_leave(); return (NTSTATUS)0xC0000017; }
+            }
+            if (rflags & 2) { awe_released_base = ab; awe_released_size = total; awe_released_gen = ngen; }
+            if (rflags & REG_F_WRITE_WATCH) {
                 extern void tt_write_watch_remove(void *base);
                 tt_write_watch_remove(ab);
             }
@@ -5482,13 +5563,19 @@ vfree_retry:
         if (vm_busy_wait_locked((uintptr_t)ab, (uintptr_t)ab + total)) goto vfree_retry;
         auto release_whole_locked = [&]() {
             bool had_commit = false;
+            bool all_kprot_none = true;
             uint16_t rflags = 0;
             vm_away::span away_spans[16];
             int n_away = away.collect_committed(ab, ab + total, away_spans, 16);
             bool was_watched = huge_freed_claim_locked(ab, total);
             for (region_node *k = first; k && k->r.alloc_base == ab; ) {
                 region_node *nxt = region_next(k);
-                if (k->r.state == MEM_COMMIT) had_commit = true;
+                if (k->r.state == MEM_COMMIT) {
+                    had_commit = true;
+                    if (all_kprot_none && win_to_prot_pure(k->r.prot, false) != PROT_NONE &&
+                        !ws_evict_covers_locked((uintptr_t)k->r.base, (uintptr_t)(k->r.base + k->r.size)))
+                        all_kprot_none = false;
+                }
                 rflags |= k->r.flags;
                 region_erase(k);
                 k = nxt;
@@ -5496,16 +5583,21 @@ vfree_retry:
             uintptr_t lo = (uintptr_t)ab, hi = lo + total;
             uintptr_t u_lo = lo & ~(uintptr_t)0xFFFFu, u_hi = up64k(hi);
             bool anon = (rflags & 2u) == 0;
+            bool plain_reserved = !had_commit && !(rflags & (REG_F_HUGE_HINT | REG_F_WRITE_WATCH | 2u));
             if (vm_npool && !__builtin_expect(vm_test_remap_fail, 0) &&
-                vm_pool_of(u_lo, u_hi) >= 0 && !region_overlaps_locked(u_lo, u_hi)) {
+                vm_pool_of(u_lo, u_hi) >= 0 && !region_overlaps_locked(u_lo, u_hi) &&
+                !vm_busy_overlaps_locked(u_lo, u_hi)) {
                 /* Pool VA [u_lo, u_hi): untouched MEM_RESERVE without huge-hint/write-watch/AWE needs zero syscalls.
-                 * Otherwise drop mem_lock across PAGEMAP_SCAN/write-watch/vm_away/mmap(MAP_FIXED, PROT_NONE) while
-                 * withholding [u_lo, u_hi) from vm_give under tt_nosuspend. */
-                if (!had_commit && !(rflags & (REG_F_HUGE_HINT | REG_F_WRITE_WATCH | 2u))) {
+                 * Otherwise drop mem_lock across PAGEMAP_SCAN/write-watch/vm_away/madvise-or-mmap(MAP_FIXED, PROT_NONE)
+                 * while withholding [u_lo, u_hi) from vm_give under tt_nosuspend. */
+                if (plain_reserved) {
                     vm_low_freed(lo, hi);
                     vm_give(u_lo, u_hi);
                     return;
                 }
+                bool use_madv = all_kprot_none && anon && n_away == 0 &&
+                                !(rflags & (REG_F_HUGE_HINT | REG_F_WRITE_WATCH | 2u)) &&
+                                !__atomic_load_n(&tt_vm_any_locked, __ATOMIC_RELAXED);
                 vm_unmap_gen++;
                 vm_changed();
                 tt_nosuspend_enter();
@@ -5516,7 +5608,8 @@ vfree_retry:
                     tt_write_watch_remove(ab);
                 }
                 for (int i = 0; i < n_away; i++) away.take_mapped(away_spans[i].lo, away_spans[i].sz);
-                bool ok = mmap(ab, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED ||
+                bool ok = (use_madv && madvise(ab, total, MADV_DONTNEED) == 0) ||
+                          mmap(ab, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED ||
                           (anon && mprotect(ab, total, PROT_NONE) == 0 && madvise(ab, total, MADV_DONTNEED) == 0);
                 if (!ok) mprotect(ab, total, PROT_NONE);
                 mem_lock_enter();
@@ -5560,13 +5653,12 @@ vfree_retry:
                 tt_write_watch_remove(ab);
             }
             for (int i = 0; i < n_away; i++) away.take_mapped(away_spans[i].lo, away_spans[i].sz);
-            vm_release_subrange_locked(ab, total, anon);
+            vm_release_subrange_locked(ab, total, anon, plain_reserved);
         };
         if (!size) {
             if (a_pg != ab) { mem_lock_leave(); return (NTSTATUS)0xC000009F; }             /* STATUS_FREE_VM_NOT_AT_BASE */
             if (n->r.flags & 2) { awe_released_base = ab; awe_released_size = total; awe_released_gen = rget(n->r.awe_gen); }
             if (TR) {
-                tt_frame_count(TT_CALL_FREE);
                 vf_tr_kind = tt_debug > 1; vf_tr_ab = ab; vf_tr_total = total;
                 vf_tr_rbase = n->r.base; vf_tr_rsize = n->r.size; vf_tr_rtype = n->r.type;
             }
@@ -5591,22 +5683,26 @@ vfree_retry:
                 uint8_t *end = a_pg + sz;
                 huge_freed_locked(ab, total, false);
                 away.take(a_pg, sz);
+                bool had_commit = false;
+                uint16_t rflags = 0;
                 for (region_node *k = first; k && k->r.alloc_base == ab; ) {
                     region_node *nxt = region_next(k);
                     uint8_t *kb = k->r.base, *ke = kb + k->r.size;
                     if (ke <= a_pg) { k = nxt; continue; }
                     if (kb >= end) { rput(k->r.alloc_base, end); k = nxt; continue; }
+                    if (k->r.state == MEM_COMMIT) had_commit = true;
+                    rflags |= k->r.flags;
                     region r = k->r;
                     region_erase(k);
                     if (kb < a_pg) region_insert((region){ kb, ab, (size_t)(a_pg - kb), r.prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
                     if (ke > end) region_insert((region){ end, end, (size_t)(ke - end), r.prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
                     k = nxt;
                 }
-                vm_release_subrange_locked(a_pg, sz, true);
                 if (is_ww) {
                     extern void tt_write_watch_on_partial_release(void *alloc_base, void *rel_base, size_t rel_size);
                     tt_write_watch_on_partial_release(ab, a_pg, sz);
                 }
+                vm_release_subrange_locked(a_pg, sz, true, !had_commit && !(rflags & (REG_F_HUGE_HINT | REG_F_WRITE_WATCH | 2u)));
                 wb_base = a_pg; wb_size = sz;
             }
         }
@@ -5637,17 +5733,37 @@ vfree_retry:
             mem_lock_leave();
             return hits_other ? (NTSTATUS)0xC000000D : (NTSTATUS)0xC000001A;
         }
-        bool is_ww = (n->r.flags & REG_F_WRITE_WATCH) != 0;
-        if (!map_afresh_locked(a, size, away, is_ww)) { mem_lock_leave(); return (NTSTATUS)0xC0000017; }   /* STATUS_NO_MEMORY */
-        region_set(a, size, 0, MEM_RESERVE);   /* reserved pages have no protection */
+        bool had_commit = false;
+        bool all_kprot_none = true;
+        uint16_t rflags = 0;
+        uint8_t *end = a + size;
+        for (region_node *k = n; k && k->r.base < end; k = region_next(k)) {
+            rflags |= k->r.flags;
+            if (k->r.state == MEM_COMMIT) {
+                had_commit = true;
+                if (all_kprot_none && win_to_prot_pure(k->r.prot, false) != PROT_NONE) {
+                    uint8_t *lo = k->r.base > a ? k->r.base : a;
+                    uint8_t *hi = k->r.base + k->r.size < end ? k->r.base + k->r.size : end;
+                    if (!ws_evict_covers_locked((uintptr_t)lo, (uintptr_t)hi))
+                        all_kprot_none = false;
+                }
+            }
+        }
+        if (had_commit) {
+            bool is_ww = (rflags & REG_F_WRITE_WATCH) != 0;
+            bool already_prot_none = all_kprot_none && !(rflags & (REG_F_HUGE_HINT | REG_F_WRITE_WATCH | 2u));
+            if (!map_afresh_locked(a, size, away, is_ww, already_prot_none)) { mem_lock_leave(); return (NTSTATUS)0xC0000017; }   /* STATUS_NO_MEMORY */
+            region_set(a, size, 0, MEM_RESERVE);   /* reserved pages have no protection */
+        } else {
+            did_change = false;
+        }
         if (TR) {
-            tt_frame_count(TT_CALL_FREE);
             vf_tr_kind = tt_debug > 1 ? 2 : 0; vf_tr_ab = a; vf_tr_total = (size_t)size; vf_tr_req = (size_t)req_size;
         }
         wb_base = a; wb_size = size;
     }
-    vm_unmap_gen++;
-    mem_lock_leave();
+    if (did_change) vm_unmap_gen++;
+    mem_lock_leave(did_change);
     if (TR && vf_tr_kind && tt_trace_budget(&vfree_traces, "VirtualFree")) {
         if (vf_tr_kind == 1)
             TT_TRACE("VirtualFree(%p): release %p+%#zx (region %p+%#zx type %#x)\n", addr, vf_tr_ab, vf_tr_total, vf_tr_rbase, vf_tr_rsize, vf_tr_rtype);
@@ -5666,14 +5782,17 @@ static __attribute__((noinline, cold)) NTSTATUS virtual_free_traced(void *addr, 
 {
     return virtual_free_as<true>(addr, size, type, out_base, out_size, secured_too);
 }
-static inline NTSTATUS virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, SIZE_T *out_size, bool secured_too)
+static inline NTSTATUS virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, SIZE_T *out_size, bool secured_too, bool count_frame = false)
 {
-    if (__builtin_expect(tt_trace_gate, 0)) return virtual_free_traced(addr, size, type, out_base, out_size, secured_too);
-    return virtual_free_as<false>(addr, size, type, out_base, out_size, secured_too);
+    NTSTATUS st = __builtin_expect(tt_debug > 1, 0)
+                      ? virtual_free_traced(addr, size, type, out_base, out_size, secured_too)
+                      : virtual_free_as<false>(addr, size, type, out_base, out_size, secured_too);
+    if (__builtin_expect(count_frame && tt_frame_trace != 0 && !st, 0)) tt_frame_count(TT_CALL_FREE);
+    return st;
 }
 NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, SIZE_T *out_size)
 {
-    return virtual_free(addr, size, type, out_base, out_size, false);
+    return virtual_free(addr, size, type, out_base, out_size, false, out_base != nullptr);
 }
 void tt_memory_free_secured(void *alloc_base) { virtual_free(alloc_base, 0, MEM_RELEASE, nullptr, nullptr, true); }   /* DeleteObject (gdi.cpp) */
 
@@ -5822,7 +5941,7 @@ static __attribute__((noinline, cold)) void trace_vfree_fail(void *addr, SIZE_T 
 static WINAPI __attribute__((noinline)) BOOL virtual_free_slow_ms(void *addr, SIZE_T size, DWORD type, const void *ra)
 {
     if (type == MEM_RELEASE && size) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
-    NTSTATUS st = tt_virtual_free(addr, size, type);
+    NTSTATUS st = virtual_free(addr, size, type, nullptr, nullptr, false, true);
     if (!st) return TRUE;
     DWORD err = (st == (NTSTATUS)0xC0000045 || st == (NTSTATUS)0xC000000D || st == (NTSTATUS)0xC00000F1 || st == (NTSTATUS)0xC00000F2) ? ERROR_INVALID_PARAMETER :
                 st == (NTSTATUS)0xC0000017 ? ERROR_NOT_ENOUGH_MEMORY : 487 /* ERROR_INVALID_ADDRESS */;
@@ -7103,10 +7222,16 @@ static __attribute__((noinline, cold)) NTSTATUS virtual_protect_traced(void *add
 {
     return virtual_protect_as<true>(addr, size, prot, old, probe_user, caller, caller_fp);
 }
+static inline NTSTATUS virtual_protect_untraced(void *addr, SIZE_T size, DWORD prot, DWORD *old, bool probe_user)
+{
+    NTSTATUS st = virtual_protect_as<false>(addr, size, prot, old, probe_user, nullptr, nullptr);
+    if (__builtin_expect(tt_frame_trace != 0 && !st, 0)) tt_frame_count(TT_CALL_PROTECT);
+    return st;
+}
 /* a macro: the caller's address is only worked out for the trace */
 #define VIRTUAL_PROTECT(addr, size, prot, old, probe_user, caller, caller_fp) \
-    (__builtin_expect(tt_trace_gate, 0) ? virtual_protect_traced(addr, size, prot, old, probe_user, caller, caller_fp) \
-                                        : virtual_protect_as<false>(addr, size, prot, old, probe_user, nullptr, nullptr))
+    (__builtin_expect(tt_syscall_record != 0, 0) ? virtual_protect_traced(addr, size, prot, old, probe_user, caller, caller_fp) \
+                                                 : virtual_protect_untraced(addr, size, prot, old, probe_user))
 NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
     return VIRTUAL_PROTECT(addr, size, prot, old, false, nullptr, nullptr);
@@ -7162,11 +7287,17 @@ static WINAPI __attribute__((noinline)) BOOL virtual_protect_slow_ms(void *addr,
     }
     return TRUE;
 }
+static WINAPI __attribute__((noinline, cold)) BOOL frame_count_protect_ms(void)
+{
+    tt_frame_count(TT_CALL_PROTECT);
+    return TRUE;
+}
 /* Pure ms_abi fast path for single-region committed private VirtualProtect (<64 KiB, plain prot):
- * zero SysV calls and zero XMM6-15 spills end-to-end (JIT W^X toggles, DRM/anti-cheat page flips). */
+ * zero SysV calls and zero XMM6-15 spills end-to-end (JIT W^X toggles, DRM/anti-cheat page flips),
+ * active even when TITANIA_FRAME_TRACE=1 (disabled only when tt_debug || tt_trace_syscalls). */
 static WINAPI TT_NOSP __attribute__((noipa)) BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
-    if (__builtin_expect(!tt_trace_gate && old != nullptr && size != 0 &&
+    if (__builtin_expect(!tt_syscall_record && old != nullptr && size != 0 &&
                          prot - 1 < 0x80 && !(prot & (prot - 1)) &&
                          (prot & 0xFF) != 0x08 && (prot & 0xFF) != 0x80, 1)) {
         const uintptr_t umax = tt_probe_user_max();
@@ -7197,6 +7328,7 @@ static WINAPI TT_NOSP __attribute__((noipa)) BOOL tt_VirtualProtect(void *addr, 
                             region_set_single_locked(n, a, len, sp);
                             mem_lock_leave(true);
                             tt_poke(old, old_prot);
+                            if (__builtin_expect(tt_frame_trace != 0, 0)) return frame_count_protect_ms();
                             return TRUE;
                         }
                         mem_lock_leave(false);

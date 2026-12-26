@@ -15432,3 +15432,6 @@ src/process_suspend.cpp   ^test_bodycam_hooks_1440\b
 src/anticheat.cpp         ^test_bodycam_hooks_1440\b
 src/unixlib.cpp           ^test_bodycam_hooks_1440\b
 tests/test_bodycam_hooks_1440.c ^test_bodycam_hooks_1440\b
+# test_nw_vm_1440: New World P0 VM noop MEM_DECOMMIT, PAGE_NOACCESS madvise, mprotect-before-madvise, FRAME_TRACE=1 fast paths
+tests/test_nw_vm_1440.c   ^test_nw_vm_1440\b
+src/kernel32_vm.cpp       ^test_nw_vm_1440\b
