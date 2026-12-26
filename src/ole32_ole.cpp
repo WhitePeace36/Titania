@@ -405,26 +405,6 @@ namespace {
 const WCHAR compobj_name[] = { 1, 'C', 'o', 'm', 'p', 'O', 'b', 'j', 0 };
 const WCHAR ole_name[] = { 1, 'O', 'l', 'e', 0 };
 constexpr DWORD UNICODE_MARKER = 0x71B239F4;
-void put32(std::vector<uint8_t> &b, DWORD v) { for (int i = 0; i < 4; i++) b.push_back((uint8_t)(v >> (i * 8))); }
-void put_ansi(std::vector<uint8_t> &b, const std::string &s) { if (s.empty()) { put32(b, 0); return; } put32(b, (DWORD)s.size() + 1); b.insert(b.end(), s.begin(), s.end()); b.push_back(0); }
-void put_wide(std::vector<uint8_t> &b, const std::u16string &s)
-{
-    if (s.empty()) { put32(b, 0); return; }
-    put32(b, (DWORD)s.size() + 1);
-    for (char16_t c : s) { b.push_back((uint8_t)c); b.push_back((uint8_t)(c >> 8)); }
-    b.push_back(0); b.push_back(0);
-}
-std::string narrow(const std::u16string &s) { std::string r(s.size() * 3 + 1, 0); int n = tt_utf16_to_utf8((const WCHAR *)s.c_str(), -1, r.data(), (int)r.size()); r.resize(n > 0 ? (size_t)n - 1 : 0); return r; }
-/* the clipboard format as MS-OLEDS writes it: 0 none, 0xFFFFFFFE + id for a standard format, the name for a registered one */
-void put_format(std::vector<uint8_t> &b, UINT cf, bool wide)
-{
-    if (!cf) { put32(b, 0); return; }
-    if (cf < 0xC000) { put32(b, 0xFFFFFFFE); put32(b, cf); return; }
-    WCHAR name[256] = {};
-    FN("user32", GetClipboardFormatNameW, int (WINAPI *)(UINT, WCHAR *, int));
-    if (GetClipboardFormatNameW_(cf, name, 256) <= 0) { put32(b, 0); return; }
-    if (wide) put_wide(b, std::u16string((const char16_t *)name)); else put_ansi(b, narrow(std::u16string((const char16_t *)name)));
-}
 struct OleBuf {
     tt::TryBuf *p;
     tt::UnwindUndo undo;
@@ -438,6 +418,68 @@ struct OleBuf {
     size_t size() const { return p ? p->size() : 0; }
     bool append(const void *s, size_t n) { return p && p->append(s, n); }
 };
+bool put32(OleBuf &b, DWORD v)
+{
+    uint8_t le[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
+    return b.append(le, 4);
+}
+bool utf16_to_utf8_try(const WCHAR *s, size_t len, tt::TryBuf &out)
+{
+    size_t i = 0;
+    char tmp[2048 * 3 + 4];
+    while (i < len) {
+        size_t chunk = std::min<size_t>(len - i, 2048);
+        if (chunk < len - i && s[i + chunk - 1] >= 0xD800 && s[i + chunk - 1] <= 0xDBFF)
+            chunk++;
+        int n = tt_utf16_to_utf8(s + i, (int)chunk, tmp, (int)sizeof(tmp));
+        if (n > 0 && !out.append(tmp, (size_t)n)) return false;
+        i += chunk;
+    }
+    return true;
+}
+bool utf8_to_utf16_try(const char *s, size_t len, tt::TryBuf &out)
+{
+    size_t i = 0;
+    WCHAR tmp[2048 + 4];
+    while (i < len) {
+        size_t chunk = std::min<size_t>(len - i, 2048);
+        if (i + chunk < len) {
+            size_t back = 0;
+            while (back < 3 && chunk > 1 && (((uint8_t)s[i + chunk] & 0xC0) == 0x80)) { chunk--; back++; }
+        }
+        int n = tt_utf8_to_utf16(s + i, (int)chunk, tmp, (int)(sizeof(tmp) / sizeof(tmp[0])));
+        if (n > 0 && !out.append(tmp, (size_t)n * sizeof(WCHAR))) return false;
+        i += chunk;
+    }
+    return true;
+}
+bool put_ansi_from_wide(OleBuf &b, const WCHAR *s, size_t len)
+{
+    if (!len) return put32(b, 0);
+    tt::TryBuf utf8;
+    if (!utf16_to_utf8_try(s, len, utf8) || utf8.size() >= UINT32_MAX) return false;
+    uint8_t nul = 0;
+    return put32(b, (DWORD)utf8.size() + 1) && b.append(utf8.data(), utf8.size()) && b.append(&nul, 1);
+}
+bool put_wide_span(OleBuf &b, const WCHAR *s, size_t len)
+{
+    if (!len) return put32(b, 0);
+    size_t bytes = 0;
+    if (len >= UINT32_MAX || !tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    WCHAR nul = 0;
+    return put32(b, (DWORD)len + 1) && b.append(s, bytes) && b.append(&nul, sizeof(nul));
+}
+/* the clipboard format as MS-OLEDS writes it: 0 none, 0xFFFFFFFE + id for a standard format, the name for a registered one */
+bool put_format(OleBuf &b, UINT cf, bool wide)
+{
+    if (!cf) return put32(b, 0);
+    if (cf < 0xC000) return put32(b, 0xFFFFFFFE) && put32(b, cf);
+    WCHAR name[256] = {};
+    FN("user32", GetClipboardFormatNameW, int (WINAPI *)(UINT, WCHAR *, int));
+    int n = GetClipboardFormatNameW_(cf, name, 256);
+    if (n <= 0) return put32(b, 0);
+    return wide ? put_wide_span(b, name, (size_t)n) : put_ansi_from_wide(b, name, (size_t)n);
+}
 void copy_stg_name(WCHAR (&dst)[16], const WCHAR *src)
 {
     size_t i = 0;
@@ -445,19 +487,28 @@ void copy_stg_name(WCHAR (&dst)[16], const WCHAR *src)
     dst[i] = 0;
 }
 struct reader {
+    struct slice { const uint8_t *p = nullptr; size_t n = 0; };
     const uint8_t *d = nullptr; size_t len = 0, p = 0; bool bad = false;
     reader(const uint8_t *buf, size_t n) : d(buf), len(n) {}
     DWORD u32() { if (p > len || len - p < 4) { bad = true; return 0; } DWORD v = d[p] | d[p + 1] << 8 | d[p + 2] << 16 | (DWORD)d[p + 3] << 24; p += 4; return v; }
-    std::string ansi() { DWORD n = u32(); if (bad || !n) return std::string(); if (n > len - p) { bad = true; return std::string(); } std::string s((const char *)&d[p], n - 1); p += n; return s; }
-    std::u16string wide()
+    slice ansi_slice()
     {
-        DWORD n = u32(); if (bad || !n) return std::u16string();
+        DWORD n = u32();
+        if (bad || !n) return {};
+        if (n > len - p) { bad = true; return {}; }
+        slice s{ &d[p], (size_t)n - 1 };
+        p += n;
+        return s;
+    }
+    slice wide_slice()
+    {
+        DWORD n = u32();
+        if (bad || !n) return {};
         size_t bytes = 0;
-        if (!tt::checked_mul((size_t)n, (size_t)2, &bytes) || bytes > len - p) { bad = true; return std::u16string(); }
-        std::u16string s;
-        s.reserve(n - 1);
-        for (DWORD i = 0; i + 1 < n; i++) s += (char16_t)(d[p + i * 2] | d[p + i * 2 + 1] << 8);
-        p += bytes; return s;
+        if (!tt::checked_mul((size_t)n, (size_t)2, &bytes) || bytes > len - p) { bad = true; return {}; }
+        slice s{ &d[p], (size_t)n - 1 };
+        p += bytes;
+        return s;
     }
     UINT format(bool wide_name)
     {
@@ -465,10 +516,19 @@ struct reader {
         if (bad || !m) return 0;
         if (m == 0xFFFFFFFF || m == 0xFFFFFFFE) return u32();
         p -= 4;
-        std::u16string name = wide_name ? wide() : u16(ansi().c_str());
-        if (bad || name.empty()) return 0;
+        tt::TryBuf wname;
+        WCHAR nul = 0;
+        if (wide_name) {
+            slice s = wide_slice();
+            if (bad || !s.n || !wname.append(s.p, s.n * sizeof(WCHAR)) || !wname.append(&nul, sizeof(nul))) return 0;
+        } else {
+            slice s = ansi_slice();
+            if (bad || !s.n) return 0;
+            size_t alen = strnlen(reinterpret_cast<const char *>(s.p), s.n);
+            if (!alen || !utf8_to_utf16_try(reinterpret_cast<const char *>(s.p), alen, wname) || !wname.append(&nul, sizeof(nul))) return 0;
+        }
         FN("user32", RegisterClipboardFormatW, UINT (WINAPI *)(const WCHAR *));
-        return RegisterClipboardFormatW_((const WCHAR *)name.c_str());
+        return RegisterClipboardFormatW_(reinterpret_cast<const WCHAR *>(wname.data()));
     }
 };
 HRESULT read_stream(IStorage_ *stg, const WCHAR *name, OleBuf *out)
@@ -548,25 +608,31 @@ static WINAPI HRESULT tt_WriteFmtUserTypeStg(IStorage_ *stg, WORD cf, const WCHA
     OleBuf payload;
     if (!payload.ok()) return E_OUTOFMEMORY_;
     {
-        std::u16string ut, progid;
+        tt::TryBuf ut_buf;
+        size_t ulen = 0;
         if (user_type) {
-            size_t ulen = 0;
             if (!tt_peek_len(user_type, &ulen)) return E_POINTER_;
-            ut.assign((const char16_t *)user_type, ulen);
+            size_t ubytes = 0;
+            if (ulen && (!tt::checked_mul(ulen, sizeof(WCHAR), &ubytes) || !ut_buf.append(user_type, ubytes)))
+                return E_OUTOFMEMORY_;
         }
+        const WCHAR *ut_ptr = reinterpret_cast<const WCHAR *>(ut_buf.data());
         WCHAR *pid = nullptr;
+        size_t pid_len = 0;
         FN("ole32", ProgIDFromCLSID, HRESULT (WINAPI *)(const GUID *, WCHAR **));
-        if (!tt_guid_eq(clsid, CLSID_NULL_) && ProgIDFromCLSID_(&clsid, &pid) >= 0 && pid) {
-            progid = (const char16_t *)pid;
-            tt_CoTaskMemFree(pid);
-        }
-        std::vector<uint8_t> b;
-        put32(b, 0xFFFE0001); put32(b, 0x00000A03); put32(b, 0xFFFFFFFF);
-        const uint8_t *g = (const uint8_t *)&clsid; b.insert(b.end(), g, g + 16);
-        put_ansi(b, narrow(ut)); put_format(b, cf, false); put_ansi(b, narrow(progid));
-        put32(b, UNICODE_MARKER);
-        put_wide(b, ut); put_format(b, cf, true); put_wide(b, progid);
-        if (!payload.append(b.data(), b.size())) return E_OUTOFMEMORY_;
+        if (!tt_guid_eq(clsid, CLSID_NULL_) && ProgIDFromCLSID_(&clsid, &pid) >= 0 && pid)
+            pid_len = tt_wcslen(pid);
+        bool ok = put32(payload, 0xFFFE0001) && put32(payload, 0x00000A03) && put32(payload, 0xFFFFFFFF) &&
+                  payload.append(&clsid, 16) &&
+                  put_ansi_from_wide(payload, ut_ptr, ulen) &&
+                  put_format(payload, cf, false) &&
+                  put_ansi_from_wide(payload, pid, pid_len) &&
+                  put32(payload, UNICODE_MARKER) &&
+                  put_wide_span(payload, ut_ptr, ulen) &&
+                  put_format(payload, cf, true) &&
+                  put_wide_span(payload, pid, pid_len);
+        if (pid) tt_CoTaskMemFree(pid);
+        if (!ok) return E_OUTOFMEMORY_;
     }
     return write_stream(stg, compobj_name, payload.data(), payload.size());
 }
@@ -581,20 +647,37 @@ static WINAPI HRESULT tt_ReadFmtUserTypeStg(IStorage_ *stg, WORD *cf, WCHAR **us
     if (hr < 0) return hr;
     reader r(raw.data(), raw.size());
     r.u32(); r.u32(); r.u32(); r.p += 16;                     /* header, CLSID */
-    std::u16string ut = u16(r.ansi().c_str());
+    reader::slice ut_ansi = r.ansi_slice();
     UINT fmt = r.format(false);
-    r.ansi();                                                  /* ProgID */
+    r.ansi_slice();                                            /* ProgID */
+    reader::slice ut_wide{};
     if (!r.bad && r.p + 4 <= r.len && r.u32() == UNICODE_MARKER) {
-        std::u16string w = r.wide();
+        reader::slice w = r.wide_slice();
         UINT wf = r.format(true);
-        if (!r.bad) { if (!w.empty()) ut = w; if (wf) fmt = wf; }
+        if (!r.bad) { if (w.n) ut_wide = w; if (wf) fmt = wf; }
     }
     if (r.len < 28) return (HRESULT)0x8003001E;                /* STG_E_READFAULT: not even the header */
     WORD wfmt = (WORD)fmt;
     WCHAR *ut_copy = nullptr;
     if (user_type) {
-        ut_copy = co_strdup((const WCHAR *)ut.c_str());
-        if (!ut_copy) return E_OUTOFMEMORY_;
+        if (ut_wide.p && ut_wide.n) {
+            size_t bytes = 0;
+            if (!tt::checked_mul(ut_wide.n + 1, sizeof(WCHAR), &bytes)) return E_OUTOFMEMORY_;
+            ut_copy = static_cast<WCHAR *>(tt_CoTaskMemAlloc(bytes));
+            if (!ut_copy) return E_OUTOFMEMORY_;
+            memcpy(ut_copy, ut_wide.p, ut_wide.n * sizeof(WCHAR));
+            ut_copy[ut_wide.n] = 0;
+        } else {
+            tt::TryBuf wbuf;
+            size_t alen = ut_ansi.p ? strnlen(reinterpret_cast<const char *>(ut_ansi.p), ut_ansi.n) : 0;
+            WCHAR nul = 0;
+            if ((alen && !utf8_to_utf16_try(reinterpret_cast<const char *>(ut_ansi.p), alen, wbuf)) ||
+                !wbuf.append(&nul, sizeof(nul)))
+                return E_OUTOFMEMORY_;
+            ut_copy = static_cast<WCHAR *>(tt_CoTaskMemAlloc(wbuf.size()));
+            if (!ut_copy) return E_OUTOFMEMORY_;
+            memcpy(ut_copy, wbuf.data(), wbuf.size());
+        }
     }
     if ((cf && !tt_poke_copy(cf, &wfmt, sizeof wfmt)) ||
         (user_type && !tt_poke_copy(user_type, &ut_copy, sizeof ut_copy))) {

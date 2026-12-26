@@ -3843,18 +3843,22 @@ public:
     {
         if (num_bytes < 0 || (num_bytes > 0 && (!data || !tt_mem_readable(data, (size_t)num_bytes))))
             return WBEM_E_INVALID_PARAMETER;
-        tt::TryBuf local_data;
+        struct FreeGuard { BYTE *p = nullptr; ~FreeGuard() { free(p); } } local_data;
         if (num_bytes > 0) {
-            WCHAR nul = 0;
-            if (!local_data.append(data, (size_t)num_bytes) || !local_data.append(&nul, sizeof(nul)))
+            size_t alloc_sz = 0;
+            if (!tt::checked_add((size_t)num_bytes, sizeof(WCHAR), &alloc_sz))
                 return WBEM_E_OUT_OF_MEMORY;
+            local_data.p = static_cast<BYTE *>(malloc(alloc_sz));
+            if (!local_data.p) return WBEM_E_OUT_OF_MEMORY;
+            memcpy(local_data.p, data, (size_t)num_bytes);
+            memset(local_data.p + num_bytes, 0, sizeof(WCHAR));
         }
         lock_obj();
         prop *pp = find_by_handle_mut_locked(handle);
         if (!pp) { unlock_obj(); return WBEM_E_INVALID_HANDLE_REQUEST; }
         prop &p = *pp;
         if (num_bytes == 0) { p.null = true; p.s.clear(); p.n = 0; p.d = 0.0; unlock_obj(); return S_OK; }
-        const BYTE *src = reinterpret_cast<const BYTE *>(local_data.data());
+        const BYTE *src = local_data.p;
         if (p.cim == CIM_STRING || p.cim == CIM_DATETIME || p.cim == CIM_REFERENCE) {
             if (num_bytes < 2 || (num_bytes & 1)) { unlock_obj(); return WBEM_E_INVALID_PARAMETER; }
             p.s = u8(reinterpret_cast<const WCHAR *>(src));
@@ -6098,13 +6102,60 @@ template <class T> struct WmiBox {
 
 class HiPerfEnum final : public tt::Com<HiPerfEnum, IWbemHiPerfEnum> {
     struct item { LONG id; WmiBox<IWbemObjectAccess> *obj; };
+    struct BoxList {
+        WmiBox<IWbemObjectAccess> **arr = nullptr;
+        size_t n = 0;
+        void drain()
+        {
+            while (n) {
+                auto *b = arr[--n];
+                arr[n] = nullptr;
+                if (b) b->release();
+            }
+        }
+        ~BoxList() { free(arr); }
+        static void cleanup(void *p)
+        {
+            auto *bl = static_cast<BoxList *>(p);
+            if (!bl) return;
+            if (!tt_unwind_ending) bl->drain();
+            delete bl;
+        }
+    };
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<item> items_;
+    item *items_ = nullptr;
+    size_t items_n_ = 0;
+    size_t items_cap_ = 0;
+    bool reserve_items_locked(size_t need)
+    {
+        if (need <= items_cap_) return true;
+        size_t cap = items_cap_ ? items_cap_ : 8;
+        while (cap < need) {
+            if (cap > SIZE_MAX / 2) { cap = need; break; }
+            cap *= 2;
+        }
+        size_t bytes = 0;
+        if (!tt::checked_mul(cap, sizeof(item), &bytes)) {
+            cap = need;
+            if (!tt::checked_mul(cap, sizeof(item), &bytes)) return false;
+        }
+        item *np = static_cast<item *>(realloc(items_, bytes));
+        if (!np && cap > need) {
+            cap = need;
+            if (!tt::checked_mul(cap, sizeof(item), &bytes)) return false;
+            np = static_cast<item *>(realloc(items_, bytes));
+        }
+        if (!np) return false;
+        items_ = np;
+        items_cap_ = cap;
+        return true;
+    }
 public:
     HiPerfEnum() = default;
     ~HiPerfEnum()
     {
-        for (auto &it : items_) it.obj->release();
+        for (size_t i = 0; i < items_n_; i++) items_[i].obj->release();
+        free(items_);
         pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemHiPerfEnum }); }
@@ -6179,12 +6230,17 @@ public:
         }
         HRESULT hr = S_OK;
         pthread_mutex_lock(&lock_);
-        for (ULONG i = 0; i < count; i++) {
-            bool dup = false;
-            for (const auto &it : items_) if (it.id == st->ids[i]) { dup = true; break; }
-            if (dup) { hr = WBEM_E_FAILED; break; }
-            items_.push_back({ st->ids[i], st->boxes[i] });
-            st->boxes[i] = nullptr;
+        size_t need = 0;
+        if (count && (!tt::checked_add(items_n_, (size_t)count, &need) || !reserve_items_locked(need))) {
+            hr = E_OUTOFMEMORY;
+        } else {
+            for (ULONG i = 0; i < count; i++) {
+                bool dup = false;
+                for (size_t j = 0; j < items_n_; j++) if (items_[j].id == st->ids[i]) { dup = true; break; }
+                if (dup) { hr = WBEM_E_FAILED; break; }
+                items_[items_n_++] = { st->ids[i], st->boxes[i] };
+                st->boxes[i] = nullptr;
+            }
         }
         pthread_mutex_unlock(&lock_);
         st->drain_boxes();
@@ -6197,51 +6253,69 @@ public:
     {
         if (flags != 0 || (count && (!ids || !tt_probe_read_array(ids, count, sizeof(LONG)))))
             return WBEM_E_INVALID_PARAMETER;
+        if (!count) return S_OK;
+        SelfPin<HiPerfEnum> self_pin(this);
         tt::TryBuf local_buf;
-        if (count && !local_buf.append(ids, (size_t)count * sizeof(LONG)))
+        if (!local_buf.append(ids, (size_t)count * sizeof(LONG)))
             return E_OUTOFMEMORY;
         const LONG *local_ids = reinterpret_cast<const LONG *>(local_buf.data());
-        std::vector<WmiBox<IWbemObjectAccess> *> doomed;
+        auto *doomed = new (std::nothrow) BoxList();
+        if (!doomed) return E_OUTOFMEMORY;
+        tt::UnwindUndo doomed_undo(doomed, BoxList::cleanup);
+        HRESULT hr = S_OK;
         pthread_mutex_lock(&lock_);
-        for (ULONG i = 0; i < count; i++) {
-            for (auto it = items_.begin(); it != items_.end(); ++it) {
-                if (it->id == local_ids[i]) { doomed.push_back(it->obj); items_.erase(it); break; }
+        size_t max_rm = std::min<size_t>((size_t)count, items_n_);
+        if (max_rm) {
+            size_t bytes = 0;
+            if (!tt::checked_mul(max_rm, sizeof(WmiBox<IWbemObjectAccess> *), &bytes) ||
+                !(doomed->arr = static_cast<WmiBox<IWbemObjectAccess> **>(malloc(bytes)))) {
+                hr = E_OUTOFMEMORY;
+            } else {
+                for (ULONG i = 0; i < count; i++) {
+                    for (size_t j = 0; j < items_n_; j++) {
+                        if (items_[j].id == local_ids[i]) {
+                            doomed->arr[doomed->n++] = items_[j].obj;
+                            if (j + 1 < items_n_) memmove(&items_[j], &items_[j + 1], (items_n_ - j - 1) * sizeof(item));
+                            items_n_--;
+                            break;
+                        }
+                    }
+                }
             }
         }
         pthread_mutex_unlock(&lock_);
-        for (auto *b : doomed) b->release();
-        return S_OK;
+        doomed->drain();
+        doomed_undo.back();
+        doomed_undo.end();
+        delete doomed;
+        return hr;
     }
     HRESULT WINAPI GetObjects(LONG flags, ULONG count, IWbemObjectAccess **objs, ULONG *returned) override
     {
         if (flags != 0 || !returned || !tt_mem_writable(returned, sizeof(*returned)) || (count && !objs))
             return WBEM_E_INVALID_PARAMETER;
-        auto *snap = new (std::nothrow) std::vector<WmiBox<IWbemObjectAccess> *>();
+        auto *snap = new (std::nothrow) BoxList();
         if (!snap) return E_OUTOFMEMORY;
-        auto drain_snap = [](std::vector<WmiBox<IWbemObjectAccess> *> *v) {
-            while (!v->empty()) { auto *b = v->back(); v->pop_back(); if (b) b->release(); }
-        };
-        auto drop_snap = [](void *p) {
-            auto *v = static_cast<std::vector<WmiBox<IWbemObjectAccess> *> *>(p);
-            if (!v) return;
-            if (!tt_unwind_ending) {
-                while (!v->empty()) { auto *b = v->back(); v->pop_back(); if (b) b->release(); }
-            }
-            delete v;
-        };
-        tt::UnwindUndo snap_undo(snap, drop_snap);
+        tt::UnwindUndo snap_undo(snap, BoxList::cleanup);
         ULONG n = 0;
+        bool oom = false;
         pthread_mutex_lock(&lock_);
-        n = (ULONG)items_.size();
-        if (count >= n) {
-            snap->reserve(n);
-            for (ULONG i = 0; i < n; i++) { items_[i].obj->retain(); snap->push_back(items_[i].obj); }
+        n = (ULONG)items_n_;
+        if (count >= n && n) {
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)n, sizeof(WmiBox<IWbemObjectAccess> *), &bytes) ||
+                !(snap->arr = static_cast<WmiBox<IWbemObjectAccess> **>(malloc(bytes)))) {
+                oom = true;
+            } else {
+                for (ULONG i = 0; i < n; i++) { items_[i].obj->retain(); snap->arr[snap->n++] = items_[i].obj; }
+            }
         }
         pthread_mutex_unlock(&lock_);
+        if (oom) { snap_undo.back(); snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
         *returned = n;
         if (count < n) { snap_undo.back(); snap_undo.end(); delete snap; return WBEM_E_BUFFER_TOO_SMALL; }
-        if (n && !tt_mem_writable(objs, (size_t)n * sizeof(*objs))) {
-            drain_snap(snap);
+        if (n && !tt_probe_write_array(objs, n, sizeof(*objs))) {
+            snap->drain();
             snap_undo.back();
             snap_undo.end();
             delete snap;
@@ -6249,7 +6323,7 @@ public:
         }
         HRESULT hr = S_OK;
         for (ULONG i = 0; i < n; i++) {
-            auto *b = (*snap)[i];
+            auto *b = snap->arr[i];
             IWbemObjectAccess *raw = b->p;
             bool added = tt::com_addref_safe(raw);
             if (!tt_poke(&objs[i], raw)) {
@@ -6257,10 +6331,10 @@ public:
                 hr = WBEM_E_INVALID_PARAMETER;
                 break;
             }
-            (*snap)[i] = nullptr;
+            snap->arr[i] = nullptr;
             b->release();
         }
-        drain_snap(snap);
+        snap->drain();
         snap_undo.back();
         snap_undo.end();
         delete snap;
@@ -6269,11 +6343,41 @@ public:
     HRESULT WINAPI RemoveAll(LONG flags) override
     {
         if (flags != 0) return WBEM_E_INVALID_PARAMETER;
-        std::vector<item> doomed;
+        SelfPin<HiPerfEnum> self_pin(this);
+        struct AllState {
+            item *arr = nullptr;
+            size_t n = 0;
+            void drain()
+            {
+                while (n) {
+                    auto *b = arr[--n].obj;
+                    arr[n].obj = nullptr;
+                    if (b) b->release();
+                }
+            }
+            ~AllState() { free(arr); }
+            static void cleanup(void *p)
+            {
+                auto *s = static_cast<AllState *>(p);
+                if (!s) return;
+                if (!tt_unwind_ending) s->drain();
+                delete s;
+            }
+        };
+        auto *doomed = new (std::nothrow) AllState();
+        if (!doomed) return E_OUTOFMEMORY;
+        tt::UnwindUndo doomed_undo(doomed, AllState::cleanup);
         pthread_mutex_lock(&lock_);
-        doomed.swap(items_);
+        doomed->arr = items_;
+        doomed->n = items_n_;
+        items_ = nullptr;
+        items_n_ = 0;
+        items_cap_ = 0;
         pthread_mutex_unlock(&lock_);
-        for (auto &it : doomed) it.obj->release();
+        doomed->drain();
+        doomed_undo.back();
+        doomed_undo.end();
+        delete doomed;
         return S_OK;
     }
 };

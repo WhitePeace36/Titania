@@ -4290,13 +4290,26 @@ static WINAPI HRESULT tt_ws_CreateItemArrayFromObjectArray(tt_windows_storage::I
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = poa->GetCount(&count); }
     if (FAILED(hr)) return hr;
-    auto *pidls = new (std::nothrow) std::vector<void *>();
+    struct PidlGuard {
+        tt::TryBuf *p;
+        tt::UnwindUndo undo;
+        static void drop(void *x)
+        {
+            auto *v = static_cast<tt::TryBuf *>(x);
+            if (!v) return;
+            size_t n = v->size() / sizeof(void *);
+            void *const *a = reinterpret_cast<void *const *>(v->data());
+            if (!tt_unwind_ending) { for (size_t j = 0; j < n; j++) tt_ws_ILFree(a[j]); }
+            delete v;
+        }
+        __attribute__((always_inline)) explicit PidlGuard(tt::TryBuf *x) : p(x), undo(x, drop) {}
+        __attribute__((always_inline)) ~PidlGuard() { undo.end(); drop(p); }
+        PidlGuard(const PidlGuard &) = delete;
+        PidlGuard &operator=(const PidlGuard &) = delete;
+    };
+    auto *pidls = new (std::nothrow) tt::TryBuf();
     if (!pidls) return E_OUTOFMEMORY;
-    tt::UnwindUndo pidls_undo(static_cast<void *>(pidls), [](void *p) {
-        auto *v = static_cast<std::vector<void *> *>(p);
-        for (void *id : *v) tt_ws_ILFree(id);
-        delete v;
-    });
+    PidlGuard pidls_guard(pidls);
     GUID g_si = tt_windows_storage::IID_IShellItem_;
     for (UINT i = 0; i < count; i++) {
         tt::IUnknown *item = nullptr;
@@ -4305,22 +4318,20 @@ static WINAPI HRESULT tt_ws_CreateItemArrayFromObjectArray(tt_windows_storage::I
         if (SUCCEEDED(ghr) && item) {
             tt::UnwindUndo item_undo(static_cast<void *>(item), [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             void *pidl = nullptr;
-            if (tt_probe_com_slots(item, { 0 }, false) && SUCCEEDED(tt_ws_SHGetIDListFromObject(item, &pidl)) && pidl)
-                pidls->push_back(pidl);
+            bool oom = false;
+            if (tt_probe_com_slots(item, { 0 }, false) && SUCCEEDED(tt_ws_SHGetIDListFromObject(item, &pidl)) && pidl) {
+                if (!pidls->append(&pidl, sizeof(pidl))) { tt_ws_ILFree(pidl); oom = true; }
+            }
             item_undo.end();
             tt::com_release_safe(item);
+            if (oom) return E_OUTOFMEMORY;
         }
     }
     void *arr = nullptr;
-    if (pidls->empty()) {
-        pidls_undo.end();
-        delete pidls;
+    size_t npidls = pidls->size() / sizeof(void *);
+    if (npidls == 0)
         return tt_ws_CShellItemArray_CreateInstance(nullptr, &iid, ppv);
-    }
-    hr = tt_ws_SHCreateShellItemArrayFromIDLists((UINT)pidls->size(), (const void *const *)pidls->data(), &arr);
-    pidls_undo.end();
-    for (void *p : *pidls) tt_ws_ILFree(p);
-    delete pidls;
+    hr = tt_ws_SHCreateShellItemArrayFromIDLists((UINT)npidls, reinterpret_cast<const void *const *>(pidls->data()), &arr);
     if (FAILED(hr) || !arr) return FAILED(hr) ? hr : E_FAIL;
     hr = ((tt::IUnknown *)arr)->QueryInterface(iid, ppv);
     ((tt::IUnknown *)arr)->Release();

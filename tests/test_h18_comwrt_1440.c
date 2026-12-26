@@ -340,6 +340,34 @@ static void test_h18e2_moniker(void)
     IMoniker_BindToObject(fm, (IBindCtx *)&dbc, NULL, &IID_IUnknown, &out);
     CHECK(dbc.drop_rc >= 1 && dbc.drop_rc != 999, "H18E-2 FileMoniker::BindToObject SelfPin (drop_rc=%lu)", (unsigned long)dbc.drop_rc);
 
+    /* R1 #6: FileMoniker::BindToStorage probes bad REFIID without crashing */
+    IMoniker *fm_bad = NULL;
+    CHECK(CreateFileMoniker(L"C:\\h18_bad_iid.txt", &fm_bad) == S_OK && fm_bad, "H18E-2 CreateFileMoniker bad REFIID");
+    if (fm_bad) {
+        out = NULL;
+        hr = IMoniker_BindToStorage(fm_bad, bc, NULL, (REFIID)(uintptr_t)0x1000, &out);
+        CHECK(hr == E_INVALIDARG, "R1#6 FileMoniker::BindToStorage(bad REFIID) expected E_INVALIDARG got %#lx", (unsigned long)hr);
+        IMoniker_Release(fm_bad);
+    }
+
+    /* R1 #6: CompositeMoniker::BindToObject self-pin across bc->GetRunningObjectTable */
+    IMoniker *cm_a = NULL, *cm_b = NULL, *cm = NULL;
+    if (CreateFileMoniker(L"C:\\h18_comp", &cm_a) == S_OK && CreateItemMoniker(L"!", L"Part", &cm_b) == S_OK) {
+        if (CreateGenericComposite(cm_a, cm_b, &cm) == S_OK && cm) {
+            memset(&dbc, 0, sizeof(dbc));
+            dbc.lpVtbl = &g_dbc_vtbl;
+            dbc.ref = 1;
+            dbc.victim = cm;
+            dbc.drop_rc = 999;
+            out = NULL;
+            IMoniker_BindToObject(cm, (IBindCtx *)&dbc, NULL, &IID_IUnknown, &out);
+            CHECK(dbc.drop_rc >= 1 && dbc.drop_rc != 999,
+                  "R1#6 CompositeMoniker::BindToObject SelfPin (drop_rc=%lu)", (unsigned long)dbc.drop_rc);
+        }
+        IMoniker_Release(cm_a);
+        IMoniker_Release(cm_b);
+    }
+
     IBindCtx_Release(bc);
 }
 
@@ -424,8 +452,13 @@ typedef struct {
     const uint8_t *rd_buf;
     size_t rd_len;
     size_t pos;
+    uint8_t *wr_buf;
+    size_t wr_len;
+    size_t wr_cap;
     int write_calls;
     int write_buf_guest;
+    IMoniker *drop_victim;
+    ULONG drop_rc;
 } TestOleStream;
 
 static HRESULT WINAPI tos_QI(IStream *i, REFIID r, void **p)
@@ -452,6 +485,17 @@ static HRESULT WINAPI tos_Write(IStream *iface, const void *pv, ULONG cb, ULONG 
     TestOleStream *s = (TestOleStream *)iface;
     s->write_calls++;
     if (cb == 0 || is_guest_addr(pv)) s->write_buf_guest++;
+    if (s->drop_victim) {
+        IMoniker *v = s->drop_victim;
+        s->drop_victim = NULL;
+        s->drop_rc = IMoniker_Release(v);
+    }
+    if (s->wr_buf && cb) {
+        if (s->wr_len + cb <= s->wr_cap) {
+            memcpy(s->wr_buf + s->wr_len, pv, cb);
+            s->wr_len += cb;
+        }
+    }
     if (pcbWritten) *pcbWritten = cb;
     return S_OK;
 }
@@ -601,6 +645,56 @@ static void test_h18e4_e12_ole32_ole(void)
               "H18E-12 ReadFmtUserTypeStg >1 MiB (hr=%#lx cf=%u ut=%ls)", (unsigned long)hr, (unsigned)cf, ut ? ut : L"(null)");
         if (ut) CoTaskMemFree(ut);
         free(blob);
+    }
+
+    /* R1 #3: WriteFmtUserTypeStg + ReadFmtUserTypeStg round-trip > 64 KiB user_type (100000 WCHARs) */
+    const size_t big_cch = 100000;
+    WCHAR *big_ut = (WCHAR *)malloc((big_cch + 1) * sizeof(WCHAR));
+    uint8_t *cap_buf = (uint8_t *)malloc(512 * 1024);
+    CHECK(big_ut && cap_buf, "R1#3 malloc big CompObj buffers");
+    if (big_ut && cap_buf) {
+        for (size_t i = 0; i < big_cch; i++) big_ut[i] = (WCHAR)(L'A' + (i % 26));
+        big_ut[0] = L'Q';
+        big_ut[big_cch - 1] = L'Z';
+        big_ut[big_cch] = 0;
+        stm.wr_buf = cap_buf;
+        stm.wr_len = 0;
+        stm.wr_cap = 512 * 1024;
+        hr = WriteFmtUserTypeStg((IStorage *)&stg, CF_UNICODETEXT, big_ut);
+        CHECK(hr == S_OK && stm.wr_len > 200000, "R1#3 WriteFmtUserTypeStg(100K chars) hr=%#lx len=%lu",
+              (unsigned long)hr, (unsigned long)stm.wr_len);
+        stm.wr_buf = NULL;
+        stm.rd_buf = cap_buf;
+        stm.rd_len = stm.wr_len;
+        stm.pos = 0;
+        CLIPFORMAT cf2 = 0;
+        LPOLESTR ut2 = NULL;
+        hr = ReadFmtUserTypeStg((IStorage *)&stg, &cf2, &ut2);
+        CHECK(hr == S_OK && cf2 == CF_UNICODETEXT && ut2 && wcslen(ut2) == big_cch &&
+              ut2[0] == L'Q' && ut2[big_cch - 1] == L'Z',
+              "R1#3 ReadFmtUserTypeStg(100K chars) round-trip hr=%#lx cf=%u len=%lu",
+              (unsigned long)hr, (unsigned)cf2, ut2 ? (unsigned long)wcslen(ut2) : 0ul);
+        if (ut2) CoTaskMemFree(ut2);
+    }
+    free(big_ut);
+    free(cap_buf);
+
+    /* R1 #6: FileMoniker::Save and ItemMoniker::Save SelfPin across IStream::Write */
+    IMoniker *fm_s = NULL;
+    if (CreateFileMoniker(L"C:\\h18_save_pin.txt", &fm_s) == S_OK && fm_s) {
+        stm.drop_victim = fm_s;
+        stm.drop_rc = 999;
+        hr = IMoniker_Save(fm_s, (IStream *)&stm, FALSE);
+        CHECK(hr == S_OK && stm.drop_rc >= 1 && stm.drop_rc != 999,
+              "R1#6 FileMoniker::Save SelfPin (hr=%#lx drop_rc=%lu)", (unsigned long)hr, (unsigned long)stm.drop_rc);
+    }
+    IMoniker *im_s = NULL;
+    if (CreateItemMoniker(L"!", L"SavePinItem", &im_s) == S_OK && im_s) {
+        stm.drop_victim = im_s;
+        stm.drop_rc = 999;
+        hr = IMoniker_Save(im_s, (IStream *)&stm, FALSE);
+        CHECK(hr == S_OK && stm.drop_rc >= 1 && stm.drop_rc != 999,
+              "R1#6 ItemMoniker::Save SelfPin (hr=%#lx drop_rc=%lu)", (unsigned long)hr, (unsigned long)stm.drop_rc);
     }
 }
 
@@ -1150,6 +1244,60 @@ static void cmp_seh_fn(void *p)
     (*a->obj)->CompareTo(a->obj, 0, a->other);
 }
 
+typedef struct {
+    IUnknownVtbl *lpVtbl;
+    LONG ref;
+    int raise_on_rel;
+} TrapHiPerfObj;
+static HRESULT WINAPI thpo_QI(IUnknown *i, REFIID r, void **p) { (void)r; IUnknown_AddRef(i); *p = i; return S_OK; }
+static ULONG WINAPI thpo_AddRef(IUnknown *i) { return (ULONG)InterlockedIncrement(&((TrapHiPerfObj *)i)->ref); }
+static ULONG WINAPI thpo_Release(IUnknown *i)
+{
+    TrapHiPerfObj *s = (TrapHiPerfObj *)i;
+    ULONG r = (ULONG)InterlockedDecrement(&s->ref);
+    if (s->raise_on_rel) {
+        s->raise_on_rel = 0;
+        RaiseException(H18_SEH_CODE, 0, 0, NULL);
+    }
+    return r;
+}
+static IUnknownVtbl g_thpo_vtbl = { thpo_QI, thpo_AddRef, thpo_Release };
+
+struct rem_seh_arg { IWbemHiPerfEnumVtbl_t **hpe; LONG ids[2]; };
+static void rem_seh_fn(void *p)
+{
+    struct rem_seh_arg *a = (struct rem_seh_arg *)p;
+    (*a->hpe)->RemoveObjects(a->hpe, 0, 2, a->ids);
+}
+
+typedef struct IObjArrVtbl {
+    HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
+    ULONG (WINAPI *AddRef)(void *);
+    ULONG (WINAPI *Release)(void *);
+    HRESULT (WINAPI *GetCount)(void *, UINT *);
+    HRESULT (WINAPI *GetAt)(void *, UINT, REFIID, void **);
+} IObjArrVtbl;
+typedef struct {
+    IObjArrVtbl *lpVtbl;
+    LONG ref;
+    int get_at_calls;
+    int get_at_iid_guest;
+} TrapObjArr;
+static HRESULT WINAPI toa_QI(void *i, REFIID r, void **p) { (void)r; InterlockedIncrement(&((TrapObjArr *)i)->ref); *p = i; return S_OK; }
+static ULONG WINAPI toa_AddRef(void *i) { return (ULONG)InterlockedIncrement(&((TrapObjArr *)i)->ref); }
+static ULONG WINAPI toa_Release(void *i) { return (ULONG)InterlockedDecrement(&((TrapObjArr *)i)->ref); }
+static HRESULT WINAPI toa_GetCount(void *i, UINT *c) { (void)i; *c = 2; return S_OK; }
+static HRESULT WINAPI toa_GetAt(void *iface, UINT idx, REFIID riid, void **ppv)
+{
+    TrapObjArr *s = (TrapObjArr *)iface;
+    (void)idx;
+    s->get_at_calls++;
+    if (is_guest_addr(riid)) s->get_at_iid_guest++;
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static IObjArrVtbl g_toa_vtbl = { toa_QI, toa_AddRef, toa_Release, toa_GetCount, toa_GetAt };
+
 static void test_h18e11_e12_wmi_and_storage(void)
 {
     /* Connect to WMI to obtain a real ClassObject */
@@ -1253,6 +1401,23 @@ static void test_h18e11_e12_wmi_and_storage(void)
                             CHECK(hr == S_OK, "H18E-12 HiPerfEnum::RemoveObjects(70000) expected S_OK got %#lx", (unsigned long)hr);
                             free(ids);
                         }
+                        /* R1 #4: HiPerfEnum::AddObjects + RemoveObjects SEH drains remaining doomed boxes */
+                        TrapHiPerfObj o1 = { &g_thpo_vtbl, 1, 0 };
+                        TrapHiPerfObj o2 = { &g_thpo_vtbl, 1, 0 };
+                        LONG add_ids[2] = { 901, 902 };
+                        void *add_objs[2] = { &o1, &o2 };
+                        hr = (*hpe)->AddObjects(hpe, 0, 2, add_ids, add_objs);
+                        CHECK(hr == S_OK && o1.ref == 2 && o2.ref == 2,
+                              "R1#4 HiPerfEnum::AddObjects(2) hr=%#lx refs=%ld,%ld", (unsigned long)hr, (long)o1.ref, (long)o2.ref);
+                        if (hr == S_OK) {
+                            o2.raise_on_rel = 1;
+                            struct rem_seh_arg ra = { hpe, { 901, 902 } };
+                            struct seh_ctx rctx = { 0 };
+                            int rcaught = seh_call(rem_seh_fn, &ra, &rctx);
+                            CHECK(rcaught == 1 && rctx.code == H18_SEH_CODE && o1.ref == 1 && o2.ref == 1,
+                                  "R1#4 HiPerfEnum::RemoveObjects SEH drained remaining boxes (caught=%d refs=%ld,%ld)",
+                                  rcaught, (long)o1.ref, (long)o2.ref);
+                        }
                         (*hpe)->Release(hpe);
                     }
                     (*cfg)->Release(cfg);
@@ -1291,6 +1456,20 @@ static void test_h18e11_e12_wmi_and_storage(void)
             }
             free(buf);
         }
+    }
+
+    /* R1 #5 & H18E-3: windows.storage CreateItemArrayFromObjectArray fallible TryBuf + guest IID */
+    typedef HRESULT (WINAPI *cia_fn_t)(void *, REFIID, void **);
+    cia_fn_t fnCia = hws ? (cia_fn_t)(void *)GetProcAddress(hws, "CreateItemArrayFromObjectArray") : NULL;
+    CHECK(fnCia != NULL, "R1#5 CreateItemArrayFromObjectArray export");
+    if (fnCia) {
+        TrapObjArr oa = { &g_toa_vtbl, 1, 0, 0 };
+        IUnknown *arr = NULL;
+        hr = fnCia(&oa, &IID_IUnknown, (void **)&arr);
+        CHECK(hr == S_OK && arr != NULL && oa.get_at_calls == 2 && oa.get_at_iid_guest == 2,
+              "R1#5 CreateItemArrayFromObjectArray hr=%#lx get_at=%d/%d",
+              (unsigned long)hr, oa.get_at_iid_guest, oa.get_at_calls);
+        if (arr) IUnknown_Release(arr);
     }
 }
 
@@ -1515,8 +1694,8 @@ static DWORD WINAPI big_hdr_http_server(void *arg)
         "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:a=\"http://www.w3.org/2005/08/addressing\">"
         "<s:Header><a:Action s:mustUnderstand=\"1\">urn:h18:EchoResp</a:Action></s:Header>"
         "<s:Body><H18Rep xmlns=\"urn:h18\"><b>777</b></H18Rep></s:Body></s:Envelope>";
-    /* Send > 256 KiB of HTTP headers before the SOAP body */
-    const size_t pad_len = 280 * 1024;
+    /* Send > 512 KiB of HTTP headers before the SOAP body (exercises O(N) incremental scan + TryBuf) */
+    const size_t pad_len = 520 * 1024;
     size_t cap = pad_len + 1024;
     char *resp = (char *)malloc(cap);
     if (resp) {
@@ -1535,6 +1714,8 @@ static DWORD WINAPI big_hdr_http_server(void *arg)
         }
         free(resp);
     }
+    shutdown(c, SD_SEND);
+    while (recv(c, req, sizeof(req), 0) > 0) {}
     closesocket(c);
     return 0;
 }

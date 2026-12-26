@@ -8103,26 +8103,6 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         }
         if (drop) drop->drop();
     }
-    static inline bool cond_wait_look_ns(pthread_cond_t *cv, pthread_mutex_t *mu, int64_t deadline_ns = -1)
-    {
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        int64_t now = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
-        int64_t until = now + 50000000LL;
-        if (deadline_ns >= 0) {
-            if (now >= deadline_ns) return false;
-            if (deadline_ns < until) until = deadline_ns;
-        }
-        ts = { (time_t)(until / 1000000000LL), (long)(until % 1000000000LL) };
-        tt_nosuspend_enter();
-        tt_ns_blocked++;
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        pthread_cond_clockwait(cv, mu, CLOCK_MONOTONIC, &ts);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        tt_ns_blocked--;
-        tt_nosuspend_leave();
-        return true;
-    }
     static void fire_handlers(Core *c, std::vector<HandlerEntry> Core::*member, tt::IInspectable *sender, tt::IInspectable *arg)
     {
         auto *snap = new (std::nothrow) std::vector<HandlerBox *>();
@@ -8187,7 +8167,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         {
             tt::ScopedLock l(core->mu);
             while (!core->worker_ready && !core->destroyed && !tt_process_only_exiter())
-                cond_wait_look_ns(&core->cv, &core->mu);
+                tt_cond_wait_look(&core->cv, &core->mu);
         }
 
         /* Brief window so an immediate Stop() sees Started -> Stopped directly without racing EnumerationCompleted */
@@ -8198,7 +8178,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             clock_gettime(CLOCK_MONOTONIC, &now_ts);
             int64_t dl_ns = (int64_t)now_ts.tv_sec * 1000000000LL + now_ts.tv_nsec + 15000000LL;
             while (!core->stop_req && !core->destroyed && !tt_process_only_exiter()) {
-                if (!cond_wait_look_ns(&core->cv, &core->mu, dl_ns)) break;
+                if (!tt_cond_wait_look(&core->cv, &core->mu, dl_ns)) break;
             }
             stopped_early = core->stop_req || core->destroyed || tt_process_only_exiter();
         }
@@ -8238,7 +8218,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             {
                 tt::ScopedLock l(core->mu);
                 while (!core->stop_req && !core->destroyed && !tt_process_only_exiter())
-                    cond_wait_look_ns(&core->cv, &core->mu);
+                    tt_cond_wait_look(&core->cv, &core->mu);
             }
         }
 
@@ -8246,7 +8226,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         {
             tt::ScopedLock l(core->mu);
             core->status = 4; /* Stopped */
-            fire_stop = !core->destroyed;
+            fire_stop = !core->destroyed && !tt_process_only_exiter();
         }
         if (fire_stop) fire_with_self(core, &Core::stopped, nullptr);
         core_undo.end();
@@ -8336,7 +8316,7 @@ public:
                 tt::ScopedLock l(c->mu);
                 while (__atomic_load_n(&c->worker_cb_active, __ATOMIC_ACQUIRE) &&
                        c->worker_tid != me && !tt_process_only_exiter())
-                    cond_wait_look_ns(&c->cv, &c->mu);
+                    tt_cond_wait_look(&c->cv, &c->mu);
             }
             c->release();
         }

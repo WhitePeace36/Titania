@@ -3420,9 +3420,10 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
         return E_OUTOFMEMORY;
     ch->recvRest.clear();
     BYTE buf[4096];
+    size_t scanFrom = 0;
     auto find_hdr_end = [&]() -> size_t {
-        if (raw.size() < 4) return std::string::npos;
-        const void *hit = memmem(raw.data(), raw.size(), "\r\n\r\n", 4);
+        if (raw.size() < 4 || scanFrom >= raw.size()) return std::string::npos;
+        const void *hit = memmem(raw.data() + scanFrom, raw.size() - scanFrom, "\r\n\r\n", 4);
         return hit ? (size_t)((const char *)hit - raw.data()) : std::string::npos;
     };
     size_t hdrEnd = find_hdr_end();
@@ -3431,69 +3432,80 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
         ssize_t n = read_some(buf, sizeof(buf));
         if (n == -2) return WS_E_OPERATION_TIMED_OUT;
         if (n <= 0) return raw.size() == 0 ? WS_S_END : WS_E_ENDPOINT_DISCONNECTED;
+        size_t prev = raw.size();
         if (!raw.append(buf, (size_t)n)) return E_OUTOFMEMORY;
+        scanFrom = prev >= 3 ? prev - 3 : 0;
         hdrEnd = find_hdr_end();
     }
 
     *closeAfterOut = true;
-    std::string headerBlock(raw.data(), hdrEnd);
-    std::string body(raw.data() + hdrEnd + 4, raw.size() - (hdrEnd + 4));
 
-    /* Parse headers */
-    size_t lineEnd = headerBlock.find("\r\n");
-    std::string firstLine = (lineEnd == std::string::npos) ? headerBlock : headerBlock.substr(0, lineEnd);
+    /* Parse headers directly over raw[0..hdrEnd) without copying the full header block */
+    const char *hdrPtr = raw.data();
+    const char *firstEnd = (const char *)memmem(hdrPtr, hdrEnd, "\r\n", 2);
+    size_t firstLen = firstEnd ? (size_t)(firstEnd - hdrPtr) : hdrEnd;
     int statusCode = 200;
     if (isResponse) {
-        size_t sp = firstLine.find(' ');
-        if (sp != std::string::npos) statusCode = atoi(firstLine.c_str() + sp + 1);
+        const char *sp = (const char *)memchr(hdrPtr, ' ', firstLen);
+        if (sp && (size_t)(sp - hdrPtr) + 1 < firstLen) {
+            char scBuf[16] = {};
+            size_t scLen = std::min<size_t>(firstLen - (size_t)(sp - hdrPtr) - 1, sizeof(scBuf) - 1);
+            memcpy(scBuf, sp + 1, scLen);
+            statusCode = atoi(scBuf);
+        }
     }
 
     bool hasContentLength = false;
     uint64_t contentLength = 0;
     bool chunked = false;
     bool connClose = false;
-    size_t pos = (lineEnd == std::string::npos) ? headerBlock.size() : lineEnd + 2;
-    while (pos < headerBlock.size()) {
-        size_t next = headerBlock.find("\r\n", pos);
-        std::string line = (next == std::string::npos) ? headerBlock.substr(pos) : headerBlock.substr(pos, next - pos);
-        size_t colon = line.find(':');
-        if (colon != std::string::npos) {
-            std::string k = line.substr(0, colon);
-            std::string v = line.substr(colon + 1);
-            while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+    size_t pos = firstEnd ? firstLen + 2 : hdrEnd;
+    while (pos < hdrEnd) {
+        const char *nl = (const char *)memmem(hdrPtr + pos, hdrEnd - pos, "\r\n", 2);
+        size_t lineLen = nl ? (size_t)(nl - (hdrPtr + pos)) : (hdrEnd - pos);
+        const char *linePtr = hdrPtr + pos;
+        const char *colon = (const char *)memchr(linePtr, ':', lineLen);
+        if (colon) {
+            size_t klen = (size_t)(colon - linePtr);
+            const char *vp = colon + 1;
+            size_t vlen = lineLen - klen - 1;
+            while (vlen && (*vp == ' ' || *vp == '\t')) { vp++; vlen--; }
+            std::string k(linePtr, klen);
+            std::string v(vp, vlen);
             msg->mappedHeaders.push_back({ k, v });
-            if (strcasecmp(k.c_str(), "Content-Length") == 0) {
-                std::string tv = v;
-                while (!tv.empty() && (tv.back() == ' ' || tv.back() == '\t')) tv.pop_back();
-                if (tv.empty() || tv[0] < '0' || tv[0] > '9') return WS_E_INVALID_FORMAT;
+            if (klen == 14 && strncasecmp(linePtr, "Content-Length", 14) == 0) {
+                size_t tvlen = vlen;
+                while (tvlen && (vp[tvlen - 1] == ' ' || vp[tvlen - 1] == '\t')) tvlen--;
+                if (!tvlen || tvlen > 32 || vp[0] < '0' || vp[0] > '9') return WS_E_INVALID_FORMAT;
+                char clBuf[36] = {};
+                memcpy(clBuf, vp, tvlen);
                 errno = 0;
                 char *ep = nullptr;
-                unsigned long long parsed = strtoull(tv.c_str(), &ep, 10);
+                unsigned long long parsed = strtoull(clBuf, &ep, 10);
                 if (errno != 0 || !ep || *ep != '\0') return WS_E_INVALID_FORMAT;
                 hasContentLength = true;
                 contentLength = (uint64_t)parsed;
-            } else if (strcasecmp(k.c_str(), "Transfer-Encoding") == 0 && strcasestr(v.c_str(), "chunked")) {
+            } else if (klen == 17 && strncasecmp(linePtr, "Transfer-Encoding", 17) == 0 && strcasestr(v.c_str(), "chunked")) {
                 chunked = true;
-            } else if (strcasecmp(k.c_str(), "Connection") == 0 && strcasestr(v.c_str(), "close")) {
+            } else if (klen == 10 && strncasecmp(linePtr, "Connection", 10) == 0 && strcasestr(v.c_str(), "close")) {
                 connClose = true;
-            } else if (strcasecmp(k.c_str(), "SOAPAction") == 0) {
-                std::string act = v;
-                if (act.size() >= 2 && act.front() == '"' && act.back() == '"')
-                    act = act.substr(1, act.size() - 2);
-                msg->transportAction = act;
+            } else if (klen == 10 && strncasecmp(linePtr, "SOAPAction", 10) == 0) {
+                const char *ap = vp;
+                size_t alen = vlen;
+                if (alen >= 2 && ap[0] == '"' && ap[alen - 1] == '"') { ap++; alen -= 2; }
+                msg->transportAction.assign(ap, alen);
             }
         }
-        if (next == std::string::npos) break;
-        pos = next + 2;
+        if (!nl) break;
+        pos += lineLen + 2;
     }
+    raw.drop_front(hdrEnd + 4);
 
     if (isResponse && (statusCode == 204 || statusCode == 304)) {
         ch->recvPayload = tt::TryBuf();
-        ch->recvRest = std::move(body);
+        if (raw.size()) ch->recvRest.assign(raw.data(), raw.size());
     } else if (chunked) {
-        tt::TryBuf bodyBuf;
-        if (!body.empty() && !bodyBuf.append(body.data(), body.size())) return E_OUTOFMEMORY;
-        body.clear();
+        tt::TryBuf bodyBuf = std::move(raw);
         tt::TryBuf decoded;
         bool trailers = false;   /* after the last chunk: header lines up to an empty one */
         size_t trailerBytes = 0;
@@ -3564,9 +3576,7 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
         if (contentLength > (uint64_t)maxMsg)
             return WS_E_QUOTA_EXCEEDED;
         size_t need = (size_t)contentLength;
-        tt::TryBuf bodyBuf;
-        if (!body.empty() && !bodyBuf.append(body.data(), body.size())) return E_OUTOFMEMORY;
-        body.clear();
+        tt::TryBuf bodyBuf = std::move(raw);
         while (bodyBuf.size() < need) {
             size_t rem = need - bodyBuf.size();
             size_t toRead = std::min(rem, sizeof(buf));
@@ -3585,10 +3595,8 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
     } else {
         /* Read until EOF */
         connClose = true;
-        if (body.size() > maxMsg) return WS_E_QUOTA_EXCEEDED;
-        tt::TryBuf bodyBuf;
-        if (!body.empty() && !bodyBuf.append(body.data(), body.size())) return E_OUTOFMEMORY;
-        body.clear();
+        if (raw.size() > maxMsg) return WS_E_QUOTA_EXCEEDED;
+        tt::TryBuf bodyBuf = std::move(raw);
         while (true) {
             ssize_t n = read_some(buf, sizeof(buf));
             if (n == -2) return WS_E_OPERATION_TIMED_OUT;

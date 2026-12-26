@@ -467,6 +467,9 @@ public:
     {
         IStream *s = (IStream *)stm;
         if (!s) return E_POINTER;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
         WORD cAnti; std::string a;
         HRESULT hr = get(s, &cAnti, 2);
         if (hr >= 0) hr = get_astr(s, a);
@@ -494,6 +497,9 @@ public:
     {
         IStream *s = (IStream *)stm;
         if (!s) return E_POINTER;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
         bool lossy = false;
         std::string a = to_ansi(path, &lossy);
         ansi_len = (DWORD)a.size() + 1;
@@ -576,16 +582,18 @@ public:
         *out = nullptr;
         if (!bc) return E_INVALIDARG;
         if (left) return E_NOTIMPL;
+        GUID giid{};
+        if (!tt_probe_guid_ref(iid, &giid)) return E_INVALIDARG;
         tt::CallRefs refs;
         AddRef();
         refs.hold(static_cast<IMoniker *>(this));
-        if (iid == tt_stg::IID_IStorage) {
+        if (giid == tt_stg::IID_IStorage) {
             DWORD m = bind_mode(bc);
             return api<HRESULT (WINAPI *)(const WCHAR *, void *, DWORD, void *, DWORD, void **)>("ole32", "StgOpenStorage")(
                 (const WCHAR *)path.c_str(), nullptr, m, nullptr, 0, out);
         }
-        if (iid == tt_stg::IID_IStream || iid == tt_stg::IID_ILockBytes) return E_FAIL;
-        return BindToObject(bc, nullptr, iid, out);
+        if (giid == tt_stg::IID_IStream || giid == tt_stg::IID_ILockBytes) return E_FAIL;
+        return BindToObject(bc, nullptr, giid, out);
     }
     HRESULT WINAPI IsEqual(IMoniker *other) override
     {
@@ -772,6 +780,9 @@ public:
     {
         IStream *s = (IStream *)stm;
         if (!s) return E_POINTER;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
         /* the delimiter: ANSI, then Unicode if the count says there is more; the item likewise */
         ustr parts[2];
         bool present[2] = { false, false };
@@ -800,6 +811,9 @@ public:
     {
         IStream *s = (IStream *)stm;
         if (!s) return E_POINTER;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
         const ustr *ps[2] = { &delim, &item };
         bool pres[2] = { has_delim || !delim.empty(), has_item || !item.empty() };
         for (int k = 0; k < 2; k++) {
@@ -1343,6 +1357,8 @@ public:
         *out = nullptr;
         if (!bc || !tt_probe_com_iface(bc, 9, true)) return E_INVALIDARG;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
         if (!left) {
             IRunningObjectTable *r = nullptr;
             HRESULT rhr = E_FAIL;
@@ -1392,6 +1408,8 @@ public:
         if (parts.size() < 2) return E_UNEXPECTED_;
         if (!tt_probe_com_iface(parts.back(), 10, true)) return E_UNEXPECTED_;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
         IMoniker *l = rest();
         if (!l) return E_OUTOFMEMORY;
         refs.hold(l, rel_moniker_safe);
