@@ -1483,27 +1483,47 @@ struct DmObjectCore {
         return dirty ? S_OK : S_FALSE;
     }
 
-    HRESULT load_stream(IStream_ *pStm, std::vector<uint8_t> *loaded_copy = nullptr)
+    HRESULT load_stream(IStream_ *pStm, void (*post_load)(void *, const uint8_t *, size_t) = nullptr, void *post_ctx = nullptr,
+                        bool *is_smf_out = nullptr, size_t *smf_end_out = nullptr)
     {
         tt::TryBuf loaded;
         HRESULT hr = read_entire_stream(pStm, loaded);
         if (hr < 0) return hr;
+        const uint8_t *p = (const uint8_t *)loaded.data();
+        const size_t n = loaded.size();
         if (tt_guid_eq(clsid, CLSID_DirectMusicSegment_)) {
-            bool ok_riff = loaded.size() >= 12 && memcmp(loaded.data(), "RIFF", 4) == 0 &&
-                (memcmp(loaded.data() + 8, "DMSG", 4) == 0 ||
-                 memcmp(loaded.data() + 8, "WAVE", 4) == 0 ||
-                 memcmp(loaded.data() + 8, "RMID", 4) == 0);
-            bool ok_midi = loaded.size() >= 14 && memcmp(loaded.data(), "MThd", 4) == 0;
+            bool ok_riff = n >= 12 && memcmp(p, "RIFF", 4) == 0 &&
+                (memcmp(p + 8, "DMSG", 4) == 0 ||
+                 memcmp(p + 8, "WAVE", 4) == 0 ||
+                 memcmp(p + 8, "RMID", 4) == 0);
+            bool ok_midi = n >= 14 && memcmp(p, "MThd", 4) == 0;
             if (!ok_riff && !ok_midi) return DMUS_E_UNSUPPORTED_STREAM_;
+        }
+        if (is_smf_out && smf_end_out) {
+            *is_smf_out = false;
+            *smf_end_out = 0;
+            if (n >= 14 && memcmp(p, "MThd", 4) == 0) {
+                uint32_t hdr_len = tt_rd32_be(p + 4);
+                size_t hdr_skip = hdr_len >= 6u ? (size_t)hdr_len : 6u;
+                size_t pos = hdr_skip > n - 8u ? n : 8u + hdr_skip;
+                while (pos < n) {
+                    if (pos + 4u > n) { pos = n; break; }
+                    if (memcmp(p + pos, "MTrk", 4) != 0) { pos += 4u; break; }
+                    if (pos + 8u > n) { pos = n; break; }
+                    uint32_t clen = tt_rd32_be(p + pos + 4u);
+                    pos += 8u;
+                    size_t avail = n - pos;
+                    pos += (clen < avail ? (size_t)clen : avail);
+                }
+                *is_smf_out = true;
+                *smf_end_out = pos;
+            }
         }
         DMUS_OBJECTDESC_ parsed = {};
         parsed.dwSize = sizeof(parsed);
         parsed.guidClass = clsid;
-        parse_riff_metadata((const uint8_t *)loaded.data(), loaded.size(), parsed);
-        if (loaded_copy) {
-            const uint8_t *p = (const uint8_t *)loaded.data();
-            loaded_copy->assign(p, p + loaded.size());
-        }
+        parse_riff_metadata(p, n, parsed);
+        if (post_load) post_load(post_ctx, p, n);
         {
             tt::ScopedLock l(mtx);
             raw_data = std::move(loaded);
@@ -1626,7 +1646,15 @@ public:
 };
 
 /* Embedded tear-off implementing IPersistStream (with optional post-load hook) */
-typedef void (*DmPostLoadHook)(void *ctx, const std::vector<uint8_t> &bytes);
+struct DmBytesView {
+    const uint8_t *p_;
+    size_t n_;
+    const uint8_t *data() const { return p_; }
+    size_t size() const { return n_; }
+    bool empty() const { return n_ == 0; }
+    uint8_t operator[](size_t i) const { return p_[i]; }
+};
+typedef void (*DmPostLoadHook)(void *ctx, DmBytesView bytes);
 class DmPersistTearOff final : public DMPersistStream {
     DMUnknown *outer_;
     DmObjectCore *core_;
@@ -1636,6 +1664,11 @@ class DmPersistTearOff final : public DMPersistStream {
     bool unimpl_clsid_ = false;
     bool unimpl_size_max_ = false;
     bool smf_pos_fix_ = false;
+    static void invoke_hook(void *p, const uint8_t *data, size_t len)
+    {
+        auto *self = static_cast<DmPersistTearOff *>(p);
+        if (self->hook_) self->hook_(self->hook_ctx_, DmBytesView{ data, len });
+    }
 public:
     DmPersistTearOff(DMUnknown *o, DmObjectCore *c, DmPostLoadHook h = nullptr, void *ctx = nullptr,
                      bool unimpl_save = false, bool unimpl_clsid = false, bool unimpl_size_max = false, bool smf_pos_fix = false)
@@ -1657,30 +1690,18 @@ public:
             { tt::AppCall app; shr = pStm->Seek(0, 1 /* STREAM_SEEK_CUR */, &cur); }
             if (shr == S_OK) { start_pos = cur; has_start = true; }
         }
-        std::vector<uint8_t> copy;
-        HRESULT hr = core_->load_stream(pStm, (hook_ || smf_pos_fix_) ? &copy : nullptr);
-        if (hr >= 0) {
-            if (smf_pos_fix_ && has_start && copy.size() >= 14 && memcmp(copy.data(), "MThd", 4) == 0) {
-                uint32_t hdr_len = tt_rd32_be(copy.data() + 4);
-                size_t hdr_skip = hdr_len >= 6u ? (size_t)hdr_len : 6u;
-                size_t pos = hdr_skip > copy.size() - 8u ? copy.size() : 8u + hdr_skip;
-                while (pos < copy.size()) {
-                    if (pos + 4u > copy.size()) { pos = copy.size(); break; }
-                    if (memcmp(copy.data() + pos, "MTrk", 4) != 0) { pos += 4u; break; }
-                    if (pos + 8u > copy.size()) { pos = copy.size(); break; }
-                    uint32_t clen = tt_rd32_be(copy.data() + pos + 4u);
-                    pos += 8u;
-                    size_t avail = copy.size() - pos;
-                    pos += (clen < avail ? (size_t)clen : avail);
-                }
-                uint64_t upos = pos;
-                if (upos <= (uint64_t)INT64_MAX && start_pos <= (uint64_t)INT64_MAX - upos &&
-                    tt_probe_com_iface(pStm, 6, true)) {
-                    tt::AppCall app;
-                    (void)pStm->Seek((int64_t)(start_pos + upos), 0 /* STREAM_SEEK_SET */, nullptr);
-                }
+        bool is_smf = false;
+        size_t smf_end = 0;
+        HRESULT hr = core_->load_stream(pStm, hook_ ? &invoke_hook : nullptr, this,
+                                        (smf_pos_fix_ && has_start) ? &is_smf : nullptr,
+                                        (smf_pos_fix_ && has_start) ? &smf_end : nullptr);
+        if (hr >= 0 && is_smf) {
+            uint64_t upos = smf_end;
+            if (upos <= (uint64_t)INT64_MAX && start_pos <= (uint64_t)INT64_MAX - upos &&
+                tt_probe_com_iface(pStm, 6, true)) {
+                tt::AppCall app;
+                (void)pStm->Seek((int64_t)(start_pos + upos), 0 /* STREAM_SEEK_SET */, nullptr);
             }
-            if (hook_) hook_(hook_ctx_, copy);
         }
         return hr;
     }
@@ -2802,7 +2823,7 @@ class DirectMusicCollectionObj final : public DMComBase<DirectMusicCollectionObj
     };
     std::vector<InstEntry> instruments_;
 
-    static void on_dls_loaded(void *ctx, const std::vector<uint8_t> &bytes)
+    static void on_dls_loaded(void *ctx, DmBytesView bytes)
     {
         auto *self = (DirectMusicCollectionObj *)ctx;
         if (bytes.size() < 12 || memcmp(bytes.data(), "RIFF", 4) != 0 || memcmp(bytes.data() + 8, "DLS ", 4) != 0)
@@ -3806,7 +3827,7 @@ class DirectMusicTrackObj final : public DMComBase<DirectMusicTrackObj, IDirectM
     ComRef<IDirectMusicChordMap_> chordmap_;
     std::vector<MidiSegEvent> seq_events_;
 
-    static void on_track_loaded(void *ctx, const std::vector<uint8_t> &bytes)
+    static void on_track_loaded(void *ctx, DmBytesView bytes)
     {
         auto *self = static_cast<DirectMusicTrackObj *>(ctx);
         if (self->kind_ == DmTrackKind::Band) {
@@ -4780,7 +4801,7 @@ class DirectMusicSegmentObj final : public DMComBase<DirectMusicSegmentObj, IDir
     ComRef<IDirectMusicGraph_> graph_;
     std::vector<DWORD> pchannels_;
     std::vector<GUID> notifs_;
-    static void on_segment_loaded(void *ctx, const std::vector<uint8_t> &bytes)
+    static void on_segment_loaded(void *ctx, DmBytesView bytes)
     {
         auto *self = static_cast<DirectMusicSegmentObj *>(ctx);
         std::vector<TrackEntry> new_tracks;
@@ -7664,15 +7685,15 @@ class DirectMusicSimpleObject final : public DMComBase<DirectMusicSimpleObject, 
     DmPersistTearOff persist_;
     pthread_mutex_t wave_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     WAVEFORMATEX_dm wave_fmt_ = { 1, 2, 22050, 88200, 4, 16, 0 };
-    std::vector<uint8_t> pcm_data_;
+    tt::TryBuf pcm_data_;
 
-    static void on_wave_load(void *ctx, const std::vector<uint8_t> &bytes)
+    static void on_wave_load(void *ctx, DmBytesView bytes)
     {
         auto *self = static_cast<DirectMusicSimpleObject *>(ctx);
         if (bytes.size() < 12 || memcmp(bytes.data(), "RIFF", 4) != 0 || memcmp(bytes.data() + 8, "WAVE", 4) != 0)
             return;
         WAVEFORMATEX_dm fmt = { 1, 2, 22050, 88200, 4, 16, 0 };
-        std::vector<uint8_t> pcm;
+        tt::TryBuf pcm;
         size_t pos = 12;
         while (pos + 8 <= bytes.size()) {
             char fcc[4]; uint32_t sz = 0;
@@ -7684,7 +7705,8 @@ class DirectMusicSimpleObject final : public DMComBase<DirectMusicSimpleObject, 
                 memset(&fmt, 0, sizeof(fmt));
                 memcpy(&fmt, bytes.data() + pos, std::min<size_t>(sz, sizeof(WAVEFORMATEX_dm)));
             } else if (!memcmp(fcc, "data", 4)) {
-                pcm.assign(bytes.data() + pos, bytes.data() + pos + sz);
+                pcm = tt::TryBuf();
+                if (!pcm.append(bytes.data() + pos, sz)) return;
             }
             pos += sz + (sz & 1u);
         }

@@ -1549,7 +1549,8 @@ void apply_foreign()
 HANDLE import_text_to_hglobal(UINT fmt, const char *data, size_t len, bool *oom)
 {
     if (oom) *oom = false;
-    const char *nul = data ? (const char *)memchr(data, 0, len) : nullptr;
+    if (!data) len = 0;
+    const char *nul = len ? (const char *)memchr(data, 0, len) : nullptr;
     if (nul) len = (size_t)(nul - data);
     if (len > (size_t)INT_MAX) { if (oom) *oom = true; return nullptr; }
     size_t bare_lf = 0;
@@ -1624,6 +1625,7 @@ HANDLE import_text_to_hglobal(UINT fmt, const char *data, size_t len, bool *oom)
 HANDLE import_to_hglobal(UINT fmt, const std::string &mime, const char *data, size_t len, bool *oom, bool allow_empty)
 {
     if (oom) *oom = false;
+    if (!data) len = 0;
     if (is_text(fmt)) return import_text_to_hglobal(fmt, data, len, oom);
     if (fmt == CF_DIB) {
         if (mime == "image/png") {
@@ -1632,7 +1634,7 @@ HANDLE import_to_hglobal(UINT fmt, const std::string &mime, const char *data, si
             if (!sb.empty() && !g && oom) *oom = true;
             return g;
         }
-        if (len <= 14 || !data || data[0] != 'B' || data[1] != 'M') return nullptr;
+        if (len <= 14 || data[0] != 'B' || data[1] != 'M') return nullptr;
         HANDLE g = global_from(data + 14, len - 14);
         if (!g && oom) *oom = true;
         return g;
@@ -1654,11 +1656,11 @@ HANDLE import_to_hglobal(UINT fmt, const std::string &mime, const char *data, si
         std::string d = html_import(std::string_view(data ? data : "", len));
         if (d.empty() && !allow_empty) return nullptr;
         HANDLE g = global_from(d.data(), d.size());
-        if (!g && !d.empty() && oom) *oom = true;
+        if (!g && oom) *oom = true;
         return g;
     }
     if (fmt == cf_rtf()) {
-        const char *nul = (data && len) ? (const char *)memchr(data, 0, len) : nullptr;
+        const char *nul = len ? (const char *)memchr(data, 0, len) : nullptr;
         size_t n = nul ? (size_t)(nul - data) : len;
         size_t bytes = 0;
         if (__builtin_add_overflow(n, (size_t)1, &bytes)) { if (oom) *oom = true; return nullptr; }
@@ -1684,7 +1686,7 @@ HANDLE import_to_hglobal(UINT fmt, const std::string &mime, const char *data, si
     }
     if (!len && (!allow_empty || is_image(fmt))) return nullptr;
     HANDLE g = global_from(data ? data : "", len);
-    if (!g && len && oom) *oom = true;
+    if (!g && oom) *oom = true;
     return g;
 }
 

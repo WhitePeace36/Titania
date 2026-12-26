@@ -2072,7 +2072,7 @@ static NetAsmInfo net_asm_info(const ustr &file)
             return false;
         }
         uint8_t sec_buf[40u * 64u];
-        for (uint16_t base = 0; base < num_sec; base += 64u) {
+        for (uint32_t base = 0; base < (uint32_t)num_sec; base += 64u) {
             uint16_t chunk = (uint16_t)std::min<uint32_t>(64u, (uint32_t)num_sec - base);
             if (!read_at(sec_off + (uint64_t)base * 40u, sec_buf, (size_t)chunk * 40u)) return false;
             for (uint16_t i = 0; i < chunk; i++) {

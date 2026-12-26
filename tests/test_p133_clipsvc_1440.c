@@ -142,6 +142,40 @@ static BOOL write_sparse_net4_dll(const char *path)
     return ok;
 }
 
+/* Build a crafted PE with 65500 sections and unmatched cor_rva (R1 #1 infinite-loop regression). */
+static BOOL write_many_sec_pe_dll(const char *path)
+{
+    uint8_t hdr[0x200];
+    memset(hdr, 0, sizeof(hdr));
+    wr16(hdr + 0x00, 0x5A4Du);
+    wr32(hdr + 0x3C, 0x80u);
+    wr32(hdr + 0x80, 0x00004550u);
+    wr16(hdr + 0x84, 0x014Cu);
+    wr16(hdr + 0x86, 65500u);      /* >= 65473 sections triggers uint16_t base += 64 wrap */
+    wr16(hdr + 0x94, 0xE0u);
+    wr16(hdr + 0x96, 0x2102u);
+    wr16(hdr + 0x98, 0x010Bu);
+    wr32(hdr + 0x98 + 32, 0x1000u);
+    wr32(hdr + 0x98 + 36, 0x200u);
+    wr32(hdr + 0x98 + 56, 0x4000u);
+    wr32(hdr + 0x98 + 60, 0x200u);
+    wr16(hdr + 0x98 + 68, 3u);
+    wr32(hdr + 0x98 + 92, 16u);
+    wr32(hdr + 0x98 + 96 + 14 * 8, 0x2000u); /* unmatched RVA -> walks all 65500 zeroed sections */
+    wr32(hdr + 0x98 + 96 + 14 * 8 + 4, 72u);
+
+    HANDLE hf = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return FALSE;
+    DWORD w = 0;
+    BOOL ok = WriteFile(hf, hdr, sizeof(hdr), &w, NULL) && w == sizeof(hdr);
+    LARGE_INTEGER end_pos;
+    end_pos.QuadPart = (LONGLONG)(0x178u + 65500u * 40u + 0x100u);
+    if (ok) ok = SetFilePointerEx(hf, end_pos, NULL, FILE_BEGIN);
+    if (ok) ok = SetEndOfFile(hf);
+    CloseHandle(hf);
+    return ok;
+}
+
 static void test_msi_net_asm_gt64m(void)
 {
     HMODULE hm = LoadLibraryA("msi.dll");
@@ -247,6 +281,84 @@ static void test_msi_net_asm_gt64m(void)
     UINT ur = pConfig(code, -1 /* INSTALLLEVEL_DEFAULT */, 2 /* INSTALLSTATE_ABSENT */);
     CHECK(ur == 0, "MsiConfigureProductA(ABSENT) -> %u", ur);
     CHECK(GetFileAttributesA(gac_file) == INVALID_FILE_ATTRIBUTES, "GAC file removed on uninstall");
+
+    /* R1 #1: crafted PE with 65500 sections & unmatched cor_rva must terminate (not infinite-loop) */
+    {
+        char bad_dll[MAX_PATH], bad_msi[MAX_PATH];
+        const char *bad_code = "{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A1449}";
+        snprintf(bad_dll, sizeof(bad_dll), "%s\\ManySec.dll", dir);
+        snprintf(bad_msi, sizeof(bad_msi), "%s\\manysec.msi", dir);
+        CHECK(write_many_sec_pe_dll(bad_dll), "write_many_sec_pe_dll");
+        DeleteFileA(bad_msi);
+        MSIHANDLE_t db2 = 0;
+        UINT r2 = pOpen(bad_msi, (LPCSTR)(ULONG_PTR)3, &db2);
+        CHECK(r2 == 0, "MsiOpenDatabaseA(manysec) -> %u", r2);
+        if (r2 == 0) {
+            msi_sql(db2, "CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` LONGCHAR NOT NULL LOCALIZABLE PRIMARY KEY `Property`)");
+            msi_sql(db2, "CREATE TABLE `Directory` (`Directory` CHAR(72) NOT NULL, `Directory_Parent` CHAR(72), `DefaultDir` CHAR(255) NOT NULL LOCALIZABLE PRIMARY KEY `Directory`)");
+            msi_sql(db2, "CREATE TABLE `Component` (`Component` CHAR(72) NOT NULL, `ComponentId` CHAR(38), `Directory_` CHAR(72) NOT NULL, `Attributes` SHORT NOT NULL, `Condition` CHAR(255), `KeyPath` CHAR(72) PRIMARY KEY `Component`)");
+            msi_sql(db2, "CREATE TABLE `Feature` (`Feature` CHAR(38) NOT NULL, `Feature_Parent` CHAR(38), `Title` CHAR(64) LOCALIZABLE, `Description` CHAR(255) LOCALIZABLE, `Display` SHORT, `Level` SHORT NOT NULL, `Directory_` CHAR(72), `Attributes` SHORT NOT NULL PRIMARY KEY `Feature`)");
+            msi_sql(db2, "CREATE TABLE `FeatureComponents` (`Feature_` CHAR(38) NOT NULL, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Feature_`, `Component_`)");
+            msi_sql(db2, "CREATE TABLE `File` (`File` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NULL, `FileName` CHAR(255) NOT NULL LOCALIZABLE, `FileSize` LONG NOT NULL, `Version` CHAR(72), `Language` CHAR(20), `Attributes` SHORT, `Sequence` LONG NOT NULL PRIMARY KEY `File`)");
+            msi_sql(db2, "CREATE TABLE `Media` (`DiskId` SHORT NOT NULL, `LastSequence` LONG NOT NULL, `DiskPrompt` CHAR(64) LOCALIZABLE, `Cabinet` CHAR(255), `VolumeLabel` CHAR(32), `Source` CHAR(72) PRIMARY KEY `DiskId`)");
+            msi_sql(db2, "CREATE TABLE `InstallExecuteSequence` (`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT PRIMARY KEY `Action`)");
+            msi_sql(db2, "CREATE TABLE `MsiAssembly` (`Component_` CHAR(72) NOT NULL, `Feature_` CHAR(38) NOT NULL, `File_Manifest` CHAR(72), `File_Application` CHAR(72), `Attributes` SHORT PRIMARY KEY `Component_`)");
+            msi_sql(db2, "CREATE TABLE `MsiAssemblyName` (`Component_` CHAR(72) NOT NULL, `Name` CHAR(255) NOT NULL, `Value` CHAR(255) NOT NULL PRIMARY KEY `Component_`, `Name`)");
+            char q2[512];
+            snprintf(q2, sizeof(q2), "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '%s')", bad_code);
+            msi_sql(db2, q2);
+            msi_sql(db2, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductName', 'Titania P133 ManySec')");
+            msi_sql(db2, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductVersion', '1.0.0')");
+            msi_sql(db2, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('Manufacturer', 'Titania')");
+            msi_sql(db2, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductLanguage', '1033')");
+            msi_sql(db2, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ALLUSERS', '1')");
+            msi_sql(db2, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('TARGETDIR', '', 'SourceDir')");
+            msi_sql(db2, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('INSTALLDIR', 'TARGETDIR', '.')");
+            msi_sql(db2, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, `KeyPath`) VALUES ('CMany', '{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A144A}', 'INSTALLDIR', 0, 'f_many')");
+            msi_sql(db2, "INSERT INTO `Feature` (`Feature`, `Title`, `Level`, `Attributes`) VALUES ('Main', 'Main', 1, 0)");
+            msi_sql(db2, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', 'CMany')");
+            msi_sql(db2, "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Attributes`, `Sequence`) VALUES ('f_many', 'CMany', 'ManySec.dll', 2620632, 8192, 1)");
+            msi_sql(db2, "INSERT INTO `MsiAssembly` (`Component_`, `Feature_`, `File_Manifest`, `Attributes`) VALUES ('CMany', 'Main', 'f_many', 0)");
+            msi_sql(db2, "INSERT INTO `MsiAssemblyName` (`Component_`, `Name`, `Value`) VALUES ('CMany', 'name', 'TtManySec')");
+            msi_sql(db2, "INSERT INTO `MsiAssemblyName` (`Component_`, `Name`, `Value`) VALUES ('CMany', 'version', '1.0.0.0')");
+            msi_sql(db2, "INSERT INTO `MsiAssemblyName` (`Component_`, `Name`, `Value`) VALUES ('CMany', 'culture', 'neutral')");
+            msi_sql(db2, "INSERT INTO `MsiAssemblyName` (`Component_`, `Name`, `Value`) VALUES ('CMany', 'publicKeyToken', '842CF8BE1DE50553')");
+            msi_sql(db2, "INSERT INTO `Media` (`DiskId`, `LastSequence`, `Cabinet`) VALUES (1, 1, '')");
+            msi_sql(db2, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('CostInitialize', '', 800)");
+            msi_sql(db2, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('FileCost', '', 900)");
+            msi_sql(db2, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('CostFinalize', '', 1000)");
+            msi_sql(db2, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('InstallValidate', '', 1400)");
+            msi_sql(db2, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('InstallInitialize', '', 1500)");
+            msi_sql(db2, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('ProcessComponents', '', 1600)");
+            msi_sql(db2, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('MsiUnpublishAssemblies', '', 3400)");
+            msi_sql(db2, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('RemoveFiles', '', 3500)");
+            msi_sql(db2, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('InstallFiles', '', 4000)");
+            msi_sql(db2, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('MsiPublishAssemblies', '', 4100)");
+            msi_sql(db2, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('RegisterProduct', '', 6100)");
+            msi_sql(db2, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('PublishFeatures', '', 6300)");
+            msi_sql(db2, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('PublishProduct', '', 6400)");
+            msi_sql(db2, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('InstallFinalize', '', 6600)");
+            MSIHANDLE_t si2 = 0;
+            if (pSum(db2, NULL, 8, &si2) == 0) {
+                pSumSet(si2, 7, 30, 0, NULL, sizeof(void *) == 8 ? "x64;1033" : "Intel;1033");
+                pSumSet(si2, 9, 30, 0, NULL, "{9A000000-0000-0000-0000-000000001449}");
+                pSumSet(si2, 14, 3, 200, NULL, NULL);
+                pSumSet(si2, 15, 3, 0, NULL, NULL);
+                pSumPersist(si2);
+                pMsiCloseHandle(si2);
+            }
+            CHECK(pCommit(db2) == 0, "MsiDatabaseCommit(manysec)");
+            pMsiCloseHandle(db2);
+        }
+        UINT ir2 = pInstall(bad_msi, install_dir_prop);
+        CHECK(ir2 == 0, "R1 #1: MsiInstallProductA(65500-section PE) completed without hanging -> %u", ir2);
+        pConfig(bad_code, -1, 2);
+        char inst_bad[MAX_PATH];
+        snprintf(inst_bad, sizeof(inst_bad), "%s\\inst\\ManySec.dll", dir);
+        DeleteFileA(inst_bad);
+        DeleteFileA(bad_msi);
+        DeleteFileA(bad_dll);
+    }
 
     char inst_sub[MAX_PATH];
     snprintf(inst_sub, sizeof(inst_sub), "%s\\inst\\BigNet4.dll", dir);
@@ -389,6 +501,35 @@ static void test_avifil32_caps(void)
         pFileRel(f);
     }
     DeleteFileW(path);
+
+    /* R1 #3: RIFF AVI with >INT32_MAX (0x80000001) extra chunk size must be rejected (no signed LONG wrap) */
+    {
+        WCHAR bad_avi[MAX_PATH];
+        swprintf(bad_avi, MAX_PATH, L"C:\\Windows\\Temp\\p133_bad_avi_%lu.avi", (unsigned long)GetCurrentProcessId());
+        HANDLE hf = CreateFileW(bad_avi, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            uint8_t buf[128];
+            memset(buf, 0, sizeof(buf));
+            /* RIFF <size> 'AVI ' with top-level extra chunk 'TST2' claiming 0x80000001 bytes */
+            memcpy(buf + 0, "RIFF", 4);
+            wr32(buf + 4, 0x80000020u);
+            memcpy(buf + 8, "AVI ", 4);
+            memcpy(buf + 12, "TST2", 4);
+            wr32(buf + 16, 0x80000001u);
+            DWORD w = 0;
+            WriteFile(hf, buf, 20, &w, NULL);
+            LARGE_INTEGER sz;
+            sz.QuadPart = 0x80000028LL;
+            SetFilePointerEx(hf, sz, NULL, FILE_BEGIN);
+            SetEndOfFile(hf);
+            CloseHandle(hf);
+            void *bf = NULL;
+            HRESULT bhr = pOpenW(&bf, bad_avi, OF_READ, NULL);
+            CHECK(bhr != S_OK && bf == NULL, "R1 #3: >INT32_MAX AVI extra chunk rejected hr=%#lx", (unsigned long)bhr);
+            if (bf) pFileRel(bf);
+            DeleteFileW(bad_avi);
+        }
+    }
     pExit();
 }
 
@@ -590,7 +731,7 @@ static void test_dmusic_caps_and_unwind(void)
         synth->lpVtbl->Release(synth);
     }
 
-    /* 3c. IDirectMusicObject::ParseDescriptor > 4 MiB stream */
+    /* 3c. IDirectMusicObject::ParseDescriptor + IPersistStream::Load > 4 MiB stream (R1 #4 zero-copy load_stream) */
     T_IDirectMusicObject *col = NULL;
     hr = CoCreateInstance(&T_CLSID_DirectMusicCollection, NULL, CLSCTX_INPROC_SERVER, &T_IID_IDirectMusicObject, (void **)&col);
     CHECK(hr == S_OK && col != NULL, "CoCreateInstance(DirectMusicCollection) hr=%#lx", (unsigned long)hr);
@@ -613,6 +754,16 @@ static void test_dmusic_caps_and_unwind(void)
                 desc.dwSize = sizeof(desc);
                 hr = col->lpVtbl->ParseDescriptor(col, stm, &desc);
                 CHECK(hr == S_OK, "SIB-ALIM-16: ParseDescriptor(5 MiB stream) hr=%#lx", (unsigned long)hr);
+                LARGE_INTEGER zero = {{ 0, 0 }};
+                IStream_Seek(stm, zero, STREAM_SEEK_SET, NULL);
+                IPersistStream *ps = NULL;
+                hr = col->lpVtbl->QueryInterface(col, &IID_IPersistStream, (void **)&ps);
+                CHECK(hr == S_OK && ps != NULL, "QI IPersistStream(Collection) hr=%#lx", (unsigned long)hr);
+                if (ps) {
+                    hr = IPersistStream_Load(ps, stm);
+                    CHECK(hr == S_OK, "R1 #4: IPersistStream::Load(5 MiB DLS) hr=%#lx", (unsigned long)hr);
+                    IPersistStream_Release(ps);
+                }
                 IStream_Release(stm);
             } else {
                 GlobalFree(hg);
