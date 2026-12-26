@@ -1815,12 +1815,12 @@ struct gl_rgba_buf {
     bool alloc(int w, int h, bool zero)
     {
         free(p); p = nullptr; n = 0;
-        if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return false;
-        uint64_t bytes = (uint64_t)w * (uint64_t)h * 4ull;
-        if (bytes > 256ull * 1024ull * 1024ull) return false;
-        p = (uint8_t *)(zero ? calloc(1, (size_t)bytes) : malloc((size_t)bytes));
+        if (w <= 0 || h <= 0) return false;
+        size_t px = 0, bytes = 0;
+        if (!tt::checked_mul((size_t)w, (size_t)h, &px) || !tt::checked_mul(px, (size_t)4u, &bytes)) return false;
+        p = (uint8_t *)(zero ? calloc(1, bytes) : malloc(bytes));
         if (!p) return false;
-        n = (size_t)bytes;
+        n = bytes;
         return true;
     }
     uint8_t *release(size_t *out_n) { uint8_t *r = p; if (out_n) *out_n = n; p = nullptr; n = 0; return r; }

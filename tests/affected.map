@@ -15916,3 +15916,17 @@ src/msi_package.cpp                  ^test_p128_drmmsi_1440\b
 src/mshtml_activex.cpp               ^test_p128_drmmsi_1440\b
 src/mshtml_events.cpp                ^test_p128_drmmsi_1440\b
 tests/test_p128_drmmsi_1440.c        ^test_p128_drmmsi_1440\b
+# test_alim_vmgfx_1440: Wave 1440 SIB-ALIM-4/5/8 + SIB-FCAP-12 (VM + Graphics/Imaging/Shaders)
+tests/test_alim_vmgfx_1440.c         ^test_alim_vmgfx_1440\b
+src/kernel32_vm.cpp                  ^test_alim_vmgfx_1440\b
+src/kernel32_nls_cal_ext.cpp         ^test_alim_vmgfx_1440\b
+src/gdi.cpp                          ^test_alim_vmgfx_1440\b
+src/wic.h                            ^test_alim_vmgfx_1440\b
+src/wic.cpp                          ^test_alim_vmgfx_1440\b
+src/d2d1.h                           ^test_alim_vmgfx_1440\b
+src/d2d1_ink.cpp                     ^test_alim_vmgfx_1440\b
+src/d2d1_effect_render.cpp           ^test_alim_vmgfx_1440\b
+src/d3d10.cpp                        ^test_alim_vmgfx_1440\b
+src/d3dcompiler_link.cpp             ^test_alim_vmgfx_1440\b
+src/metafile.cpp                     ^test_alim_vmgfx_1440\b
+src/opengl.cpp                       ^test_alim_vmgfx_1440\b

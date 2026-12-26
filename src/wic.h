@@ -425,13 +425,13 @@ static inline UINT wic_default_stride(UINT bpp, UINT w) { return (UINT)((((uint6
 /* Buffers sized by an image's header (review R2). With -fno-exceptions a std::vector that cannot allocate
  * ends the process, and a size computed in a 32-bit size_t wraps to a small buffer that the decode then
  * overruns. wic_alloc_size: a * b * c bytes, false when the product overflows or exceeds WIC_ALLOC_MAX (the
- * most a UINT buffer size can describe; 1 GiB in a 32-bit process). Such buffers come from malloc
- * (wic_buf), whose failure is E_OUTOFMEMORY instead of std::terminate. */
-constexpr uint64_t WIC_ALLOC_MAX = sizeof(void *) == 8 ? 0xFFFFFFFFull : 0x40000000ull;
+ * most a UINT buffer size can describe). Such buffers come from malloc (wic_buf), whose failure is
+ * E_OUTOFMEMORY instead of std::terminate. */
+constexpr uint64_t WIC_ALLOC_MAX = 0xFFFFFFFFull;
 static inline bool wic_alloc_size(uint64_t a, uint64_t b, uint64_t c, size_t *out)
 {
     uint64_t r;
-    if (__builtin_mul_overflow(a, b, &r) || __builtin_mul_overflow(r, c, &r) || r > WIC_ALLOC_MAX) return false;
+    if (__builtin_mul_overflow(a, b, &r) || __builtin_mul_overflow(r, c, &r) || r > WIC_ALLOC_MAX || r > SIZE_MAX) return false;
     *out = (size_t)r;
     return true;
 }

@@ -27,8 +27,6 @@ TT_GUID(IID_ID2D1TransformedImageSource, 0x7f1f79e5, 0x2796, 0x416c, 0x8f, 0x55,
 TT_GUID(CLSID_D2D12DAffineTransform_, 0x6aa97485, 0x6354, 0x4cfc, 0x90, 0x8c, 0xe4, 0xa7, 0x4f, 0x62, 0xc9, 0x6c);
 
 namespace {
-constexpr size_t MAX_ITEMS = sizeof(void *) == 4 ? 1u << 20 : 1u << 22;          /* segments or sprites (72 bytes): an error code, not an abort */
-constexpr size_t MAX_INK_POINTS = sizeof(void *) == 4 ? 1u << 21 : 1u << 24;     /* of the flattened pieces */
 enum : UINT32 { NIB_ROUND = 0, NIB_SQUARE = 1 };
 enum : UINT32 { RELEASE_SOURCE = 1, CACHE_ON_DEMAND = 2 };   /* D2D1_IMAGE_SOURCE_LOADING_OPTIONS */
 
@@ -114,11 +112,10 @@ struct Ink final : Com<Ink, ID2D1Ink> {
     {
         if (!n) return S_OK;
         if (!readable(s, n, sizeof *s, sizeof *s)) return E_INVALIDARG;
-        if (n > MAX_ITEMS) return E_OUTOFMEMORY;
         FallibleVec<D2D1_INK_BEZIER_SEGMENT> tmp;
         if (!tmp.assign(s, n)) return E_OUTOFMEMORY;
         FLock l(factory);
-        if (n > MAX_ITEMS - segs.size()) return E_OUTOFMEMORY;
+        if (n > UINT32_MAX - segs.size()) return E_OUTOFMEMORY;
         if (!segs.append(tmp.data(), n)) return E_OUTOFMEMORY;
         return S_OK;
     }
@@ -132,7 +129,7 @@ struct Ink final : Com<Ink, ID2D1Ink> {
     HRESULT WINAPI SetSegments(UINT32 at, const D2D1_INK_BEZIER_SEGMENT *s, UINT32 n) override
     {
         if (!n) return S_OK;   /* like the sprite batch's */
-        if (n > MAX_ITEMS || !readable(s, n, sizeof *s, sizeof *s)) return E_INVALIDARG;
+        if (!readable(s, n, sizeof *s, sizeof *s)) return E_INVALIDARG;
         {
             FLock l(factory);
             if (!there(at, n)) return E_INVALIDARG;
@@ -158,7 +155,7 @@ struct Ink final : Com<Ink, ID2D1Ink> {
     HRESULT WINAPI GetSegments(UINT32 at, D2D1_INK_BEZIER_SEGMENT *s, UINT32 n) override
     {
         if (!n) return S_OK;
-        if (n > MAX_ITEMS || !writable(s, n, sizeof *s)) return E_INVALIDARG;
+        if (!writable(s, n, sizeof *s)) return E_INVALIDARG;
         FallibleVec<D2D1_INK_BEZIER_SEGMENT> tmp;
         {
             FLock l(factory);
@@ -305,7 +302,6 @@ HRESULT ink_polys(tt::IUnknown *ink, tt::IUnknown *style, Factory *f, const Mat 
     for (const auto &s : k->segs) most = fmaxf(most, fmaxf(fabsf(s.point1.radius), fmaxf(fabsf(s.point2.radius), fabsf(s.point3.radius))));
     std::vector<Pt> unit, pts;
     nib_shape(shape, most * rs, tol, unit);
-    size_t total = 0;
     Poly piece;
     /* the nib moving from a to b */
     auto sweep = [&](const D2D1_INK_POINT &a, const D2D1_INK_POINT &b) {
@@ -316,9 +312,8 @@ HRESULT ink_polys(tt::IUnknown *ink, tt::IUnknown *style, Factory *f, const Mat 
                 pts.push_back(apply(m, { p->x + q.x, p->y + q.y }));
             }
         if (!hull(pts, piece) && (!flat || piece.p.empty())) return true;
-        total += piece.p.size();
         out->push_back(piece);
-        return total <= MAX_INK_POINTS;
+        return true;
     };
     D2D1_INK_POINT from = k->start;
     if (k->segs.empty()) sweep(from, from);   /* a dot */
@@ -392,7 +387,6 @@ struct SpriteBatch final : Com<SpriteBatch, ID2D1SpriteBatch> {
     {
         if (!n || !dst) return S_OK;
         if (!given(n, dst, src, col, xf, ds, ss, cs, xs)) return E_INVALIDARG;
-        if (n > MAX_ITEMS) return E_OUTOFMEMORY;
         FallibleVec<Sprite> tmp;
         if (!tmp.resize(n)) return E_OUTOFMEMORY;
         for (size_t i = 0; i < n; i++) {
@@ -404,7 +398,7 @@ struct SpriteBatch final : Com<SpriteBatch, ID2D1SpriteBatch> {
             if (xf) memcpy(&s.xf, (const BYTE *)xf + i * xs, sizeof s.xf);
         }
         FLock l(dev->factory);
-        if (n > MAX_ITEMS - sprites.size()) return E_OUTOFMEMORY;
+        if (n > UINT32_MAX - sprites.size()) return E_OUTOFMEMORY;
         if (!sprites.append(tmp.data(), n)) return E_OUTOFMEMORY;
         return S_OK;
     }
@@ -412,7 +406,7 @@ struct SpriteBatch final : Com<SpriteBatch, ID2D1SpriteBatch> {
                               const D2D1_MATRIX_3X2_F *xf, UINT32 ds, UINT32 ss, UINT32 cs, UINT32 xs) override
     {
         if (!n) return S_OK;
-        if (n > MAX_ITEMS || !given(n, dst, src, col, xf, ds, ss, cs, xs)) return E_INVALIDARG;
+        if (!given(n, dst, src, col, xf, ds, ss, cs, xs)) return E_INVALIDARG;
         {
             FLock l(dev->factory);
             if (!there(at, n)) return E_INVALIDARG;
@@ -443,7 +437,6 @@ struct SpriteBatch final : Com<SpriteBatch, ID2D1SpriteBatch> {
     HRESULT WINAPI GetSprites(UINT32 at, UINT32 n, D2D1_RECT_F *dst, D2D1_RECT_U *src, D2D1_COLOR_F *col, D2D1_MATRIX_3X2_F *xf) override
     {
         if (!n) return S_OK;
-        if (n > MAX_ITEMS) return E_INVALIDARG;
         if ((dst && !writable(dst, n, sizeof *dst)) || (src && !writable(src, n, sizeof *src)) || (col && !writable(col, n, sizeof *col)) ||
             (xf && !writable(xf, n, sizeof *xf)))
             return E_INVALIDARG;

@@ -147,10 +147,11 @@ struct SelfPin {
 
 class WicStream final : public PinCom<WicStream, IWICStream_> {
 public:
-    enum Kind { NONE, MEM, FILEMAP, INNER, REGION } kind = NONE;
+    enum Kind { NONE, MEM, FILEMAP, FILEFD, INNER, REGION } kind = NONE;
     BYTE *mem = nullptr; size_t size = 0, pos = 0;
+    int fd = -1; uint64_t fsize = 0, fpos = 0;
     IStream_ *inner = nullptr; uint64_t off = 0, max = 0, rpos = 0;
-    BYTE *owned_buf = nullptr;   /* CreateDecoderFromFileHandle: the file's content */
+    BYTE *owned_buf = nullptr;
     WicStream()
     {
         tt::ScopedLock l(g_wic_stream_lock);
@@ -162,6 +163,7 @@ public:
             tt::ScopedLock l(g_wic_stream_lock);
             wic_live_streams().erase(static_cast<const IWICStream_ *>(this));
         }
+        if (fd >= 0) close(fd);
         free(owned_buf);
         if (inner) { tt::AppCall app; inner->Release(); }
     }
@@ -183,6 +185,17 @@ public:
             if (k) memcpy(buf, mem + pos, k);
             pos += k;
             if (got) *got = (ULONG)k;
+            return S_OK;
+        }
+        case FILEFD: {
+            if (!buf) return E_INVALIDARG;
+            uint64_t avail = fpos < fsize ? fsize - fpos : 0;
+            size_t want = (size_t)std::min<uint64_t>(n, avail);
+            if (!want) { if (got) *got = 0; return S_OK; }
+            ssize_t r = tt_pread_some(fd, buf, want, fpos);
+            if (r < 0) return WIC_HR_WIN32(tt_errno_to_win(errno));
+            fpos += (uint64_t)r;
+            if (got) *got = (ULONG)r;
             return S_OK;
         }
         case INNER: { tt::AppCall app; return inner->Read(buf, n, got); }
@@ -212,7 +225,7 @@ public:
         SelfPin self_pin(static_cast<IWICStream_ *>(this));
         switch (kind) {
         case NONE: return WINCODEC_ERR_NOTINITIALIZED;
-        case FILEMAP: return E_ACCESSDENIED_;   /* STG_E_ACCESSDENIED for a read-only file */
+        case FILEMAP: case FILEFD: return E_ACCESSDENIED_;   /* STG_E_ACCESSDENIED for a read-only file */
         case MEM:
             if (!buf) return E_INVALIDARG;
             if ((uint64_t)pos + n > UINT32_MAX) return WIC_E_OVERFLOW;
@@ -261,8 +274,8 @@ public:
         if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
         SelfPin self_pin(static_cast<IWICStream_ *>(this));
         if (kind == INNER) { tt::AppCall app; return inner->Seek(move, origin, newpos); }
-        uint64_t cur = kind == REGION ? rpos : pos;
-        uint64_t end = kind == REGION ? region_end() : size;
+        uint64_t cur = kind == REGION ? rpos : (kind == FILEFD ? fpos : (uint64_t)pos);
+        uint64_t end = kind == REGION ? region_end() : (kind == FILEFD ? fsize : (uint64_t)size);
         uint64_t base;
         if (origin == 0) base = 0;
         else if (origin == 1) base = cur;
@@ -283,7 +296,9 @@ public:
             np = base - mag;
             if (np > end) return oob;
         }
-        if (kind == REGION) rpos = np; else pos = (size_t)np;
+        if (kind == REGION) rpos = np;
+        else if (kind == FILEFD) fpos = np;
+        else pos = (size_t)np;
         if (newpos) *newpos = np;
         return S_OK;
     }
@@ -328,7 +343,7 @@ public:
         if (!st) return E_INVALIDARG;
         memset(st, 0, sizeof *st);
         st->type = 2;   /* STGTY_STREAM */
-        st->cbSize = kind == REGION ? max : size;
+        st->cbSize = kind == REGION ? max : (kind == FILEFD ? fsize : (uint64_t)size);
         return S_OK;
     }
     HRESULT WINAPI Clone(IStream_ **out) override
@@ -377,26 +392,11 @@ public:
             if (e == EISDIR || e == EINVAL) return WIC_HR_WIN32(5);
             return WIC_HR_WIN32(e == ENOENT ? 2 : e == ENOTDIR ? 3 : tt_errno_to_win(e));
         }
-        constexpr uint64_t kMaxFile = sizeof(size_t) > 4 ? (512ULL << 20) : (256ULL << 20);
-        if (st.st_size < 0 || (uint64_t)st.st_size > kMaxFile) { close(fd); return E_OUTOFMEMORY; }
-        size_t want = (size_t)st.st_size, got = 0;
-        BYTE *buf = nullptr;
-        if (want) {
-            buf = (BYTE *)malloc(want);
-            if (!buf) { close(fd); return E_OUTOFMEMORY; }
-            if (!tt_read_all_fd(fd, buf, want, &got)) {
-                int re = errno;
-                free(buf);
-                close(fd);
-                return WIC_HR_WIN32(tt_errno_to_win(re));
-            }
-        }
-        close(fd);
-        owned_buf = buf;
-        mem = buf;
-        size = got;
-        pos = 0;
-        kind = FILEMAP;
+        if (st.st_size < 0) { close(fd); return E_OUTOFMEMORY; }
+        this->fd = fd;
+        fsize = (uint64_t)st.st_size;
+        fpos = 0;
+        kind = FILEFD;
         return S_OK;
     }
     HRESULT WINAPI InitializeFromMemory(BYTE *buf, DWORD n) override
@@ -426,6 +426,14 @@ HRESULT wic_create_stream(IWICStream_ **out)
     if (!s) return E_OUTOFMEMORY;
     *out = s;
     return S_OK;
+}
+
+static IWICStream_ *stream_from_fd(int fd, uint64_t fsize)
+{
+    WicStream *s = new (std::nothrow) WicStream();
+    if (!s) { close(fd); return nullptr; }
+    s->fd = fd; s->fsize = fsize; s->fpos = 0; s->kind = WicStream::FILEFD;
+    return s;
 }
 
 static IWICStream_ *stream_from_buf(BYTE *buf, size_t n)
@@ -512,6 +520,26 @@ HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out, bool exac
             out = std::move(b);
             return S_OK;
         }
+        if (ws->kind == WicStream::FILEFD) {
+            auto b = tt::try_make_shared<wic_bytes_buf>();
+            if (!b || ws->fsize > SIZE_MAX) { ws->Release(); return E_OUTOFMEMORY; }
+            if (ws->fsize) {
+                uint64_t off = 0;
+                BYTE chunk[65536];
+                while (off < ws->fsize) {
+                    size_t ask = (size_t)std::min<uint64_t>(sizeof chunk, ws->fsize - off);
+                    ssize_t r = tt_pread_some(ws->fd, chunk, ask, off);
+                    if (r < 0) { int e = errno; ws->Release(); return WIC_HR_WIN32(tt_errno_to_win(e)); }
+                    if (r == 0) break;
+                    if (!b->buf.append(chunk, (size_t)r)) { ws->Release(); return E_OUTOFMEMORY; }
+                    off += (uint64_t)r;
+                }
+            }
+            ws->Release();
+            b->p = (const BYTE *)b->buf.data(); b->n = b->buf.size();
+            out = std::move(b);
+            return S_OK;
+        }
         ws->Release();
     }
     uint64_t np;
@@ -522,9 +550,7 @@ HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out, bool exac
      * (no end position, Stat fails or says 0), until a Read returns nothing. Windows' decoders ignore Stat and read
      * what the format needs: the end position comes first (a Stat claiming less or more than there is), and data that
      * ends short of its format's end at the size (a growing or lazily sized stream) goes on to the end of the stream
-     * as without a size (stream_data_incomplete). Cap total bytes read at kMaxStream and grow via fallible TryBuf so
-     * huge or endless streams return E_OUTOFMEMORY instead of std::terminate. */
-    constexpr size_t kMaxStream = sizeof(size_t) > 4 ? (512u << 20) : (256u << 20);
+     * as without a size (stream_data_incomplete). Grow via fallible TryBuf so real OOM returns E_OUTOFMEMORY. */
     uint64_t size = 0;
     if (!stream_length(s, &size)) size = 0;
     constexpr size_t kChunk = 65536;
@@ -550,7 +576,7 @@ HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out, bool exac
         if (FAILED(hr) && lazy) break;   /* past the claimed size: an error is the end */
         if (FAILED(hr)) { ret = hr; break; }
         if (!got) break;
-        if (got > kMaxStream - raw_buf->size() || !raw_buf->append(tmp, got)) { ret = E_OUTOFMEMORY; break; }
+        if (!raw_buf->append(tmp, got)) { ret = E_OUTOFMEMORY; break; }
         if (hr == S_FALSE) break;
     }
     if (SUCCEEDED(ret)) {
@@ -2172,24 +2198,37 @@ public:
         static void *gfs_slot_; getfs_fn const gfs = (getfs_fn)tt_cached_builtin(&gfs_slot_, "kernel32", "GetFileSizeEx");
         int64_t size = 0, pos;
         if (!gfs((HANDLE)h, &size) || !sfp((HANDLE)h, 0, &pos, 0)) return WIC_HR_WIN32(tt_get_last_error());
-        constexpr int64_t kMaxFileBytes = 256LL << 20;
-        if (size < 0 || size > kMaxFileBytes || (uint64_t)size > SIZE_MAX) return E_OUTOFMEMORY;
-        BYTE *buf = size ? (BYTE *)malloc((size_t)size) : nullptr;
-        if (size && !buf) return E_OUTOFMEMORY;
-        size_t total = 0;
-        while (total < (size_t)size) {
-            DWORD chunk = (DWORD)std::min<size_t>((size_t)size - total, 16u << 20);
-            DWORD got = 0;
-            if (!rf((HANDLE)h, buf + total, chunk, &got, nullptr)) {
-                DWORD err = tt_get_last_error();
-                free(buf);
-                return WIC_HR_WIN32(err);
+        if (size < 0) return E_OUTOFMEMORY;
+        IWICStream_ *s = nullptr;
+        if (tt::Ref obj = tt::handle((HANDLE)h, TT_OBJ_FILE);
+            obj && obj->u.file.fd >= 0 && !obj->u.file.pipe && !obj->u.file.sock && !obj->u.file.hid && !obj->u.file.comm) {
+            struct stat st = {};
+            if (fstat(obj->u.file.fd, &st) == 0 && S_ISREG(st.st_mode)) {
+                int dupfd = fcntl(obj->u.file.fd, F_DUPFD_CLOEXEC, 0);
+                if (dupfd < 0) return WIC_HR_WIN32(tt_errno_to_win(errno));
+                s = stream_from_fd(dupfd, (uint64_t)size);
+                if (!s) return E_OUTOFMEMORY;
             }
-            if (!got) break;
-            total += got;
         }
-        IWICStream_ *s = stream_from_buf(buf, total);
-        if (!s) return E_OUTOFMEMORY;
+        if (!s) {
+            if ((uint64_t)size > SIZE_MAX) return E_OUTOFMEMORY;
+            BYTE *buf = size ? (BYTE *)malloc((size_t)size) : nullptr;
+            if (size && !buf) return E_OUTOFMEMORY;
+            size_t total = 0;
+            while (total < (size_t)size) {
+                DWORD chunk = (DWORD)std::min<size_t>((size_t)size - total, 16u << 20);
+                DWORD got = 0;
+                if (!rf((HANDLE)h, buf + total, chunk, &got, nullptr)) {
+                    DWORD err = tt_get_last_error();
+                    free(buf);
+                    return WIC_HR_WIN32(err);
+                }
+                if (!got) break;
+                total += got;
+            }
+            s = stream_from_buf(buf, total);
+            if (!s) return E_OUTOFMEMORY;
+        }
         HRESULT hr = CreateDecoderFromStream(s, vendor, opt, d);
         s->Release();
         return hr;

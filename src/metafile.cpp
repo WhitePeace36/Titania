@@ -1069,13 +1069,13 @@ void tt_mf_layout(gdi_dc *dc, DWORD layout)
     put32(m->d, layout);
     end(m, s);
 }
-/* EMR_GDICOMMENT: cbData, then the bytes padded to a DWORD. The whole EMF stays below 2 GiB (256 MiB on i386, where
- * the vector's growth could not find the room), so the header's DWORD sizes cannot wrap and a huge comment fails
- * instead of aborting on a failed allocation. */
+/* EMR_GDICOMMENT: cbData, then the bytes padded to a DWORD. The whole EMF stays below 2 GiB so the
+ * header's DWORD sizes cannot wrap, and room() checks fallible allocation before growing m->d. */
 bool tt_mf_comment(gdi_dc *dc, UINT n, const BYTE *data)
 {
     gdi_mf *m = dc->mf;
-    if ((uint64_t)m->d.size() + 12u + n + 3u > (sizeof(void *) == 8 ? 0x7FFFFFFFu : 0x10000000u)) return false;
+    if ((uint64_t)m->d.size() + 12u + n + 3u > 0x7FFFFFFFu) return false;
+    if (!room(m->d, (size_t)n + 16u)) return false;
     size_t s;
     begin(m, 70 /* EMR_GDICOMMENT */, 0, &s);
     put32(m->d, n);
@@ -1236,7 +1236,7 @@ bool read_file(const WCHAR *file, bytes *out)
 {
     tt::U8 u(file);
     char *p = tt_win_to_unix(u.c_str());
-    bool ok = p && tt_read_regular_file(p, *out, 64u << 20);
+    bool ok = p && tt_read_regular_file(p, *out, (size_t)INT32_MAX);
     free(p);
     return ok;
 }
@@ -1502,7 +1502,7 @@ static WINAPI UINT tt_GetEnhMetaFileBits(HGDIOBJ h, UINT n, BYTE *out) { return 
 static WINAPI HGDIOBJ tt_SetMetaFileBitsEx(UINT n, const BYTE *p)
 {
     bytes d;   /* checked is what is kept: another thread can change the program's */
-    if (!p || n < 18 || n > (256u << 20) || !put_guest(d, p, n)) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
+    if (!p || n < 18 || !put_guest(d, p, n)) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
     if (n & 1) return nullptr;   /* Win11: odd byte size fails without modifying LastError */
     if (!valid_wmf(d.data(), n)) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
     uint32_t words = n / 2;
@@ -1512,7 +1512,7 @@ static WINAPI HGDIOBJ tt_SetMetaFileBitsEx(UINT n, const BYTE *p)
 static WINAPI HGDIOBJ tt_SetEnhMetaFileBits(UINT n, const BYTE *p)
 {
     bytes d;
-    if (!p || n < 88 || n > (256u << 20) || !put_guest(d, p, n) || get32(d.data()) != 1) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
+    if (!p || n < 88 || !put_guest(d, p, n) || get32(d.data()) != 1) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
     if (!valid_emf(d.data(), n)) return nullptr;   /* Win11: leaves LastError unchanged on bad signature/alignment */
     return add_mf(G_ENHMETAFILE, std::move(d));
 }
@@ -1720,8 +1720,7 @@ bool dib_fits(const void *bih, uint64_t have)
 bool dib_record_valid(const uint8_t *rec, uint64_t size, uint64_t offbmi, uint64_t cbbmi, uint64_t offbits, uint64_t cbbits, UINT usage, BIH_ *bi_out = nullptr)
 {
     if (cbbmi < 40 || offbmi > size || cbbmi > size - offbmi || offbits > size || cbbits > size - offbits ||
-        cbbmi > (256u << 20) || cbbits > (256u << 20) || cbbmi + cbbits > size ||
-        cbbmi + cbbits > (256u << 20) || cbbmi > (uint64_t)SIZE_MAX - cbbits || usage > 2) return false;
+        cbbmi > (uint64_t)SIZE_MAX - cbbits || cbbmi + cbbits > size || usage > 2) return false;
     BIH_ bi; memcpy(&bi, rec + offbmi, sizeof bi);
     if (bi.biSize < 40 || bi.biWidth <= 0 || !bi.biHeight || !bi.biBitCount || bi.biBitCount > 32) return false;
     uint64_t hdr = std::max<uint64_t>(bi.biSize, bi.biCompression == 6 ? 56u : bi.biCompression == 3 ? 52u : 40u);
@@ -1820,7 +1819,8 @@ static WINAPI BOOL tt_PlayMetaFileRecord(HDC h, HGDIOBJ *table, const BYTE *rec,
     if (!h || !rec || !tt_mem_readable(rec, 6)) return FALSE;
     const gdi_fns &g = fns();
     DWORD words = get32(rec); WORD fn = get16(rec + 4);
-    if (words < 3 || (uint64_t)words * 2 > (256u << 20) || !tt_mem_readable(rec, (size_t)words * 2)) return FALSE;
+    uint64_t rec_bytes = (uint64_t)words * 2u;
+    if (words < 3 || rec_bytes > SIZE_MAX || !tt_mem_readable(rec, (size_t)rec_bytes)) return FALSE;
     if (table && nobjs && ((uint64_t)nobjs > (uint64_t)SIZE_MAX / sizeof(HGDIOBJ) || !tt_mem_readable(table, sizeof(HGDIOBJ)))) return FALSE;
     const uint8_t *p = rec + 6;
     size_t np = words >= 3 ? words - 3 : 0;            /* parameter words */
@@ -2039,7 +2039,7 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
     const gdi_fns &g = fns();
     const uint8_t *rec = (const uint8_t *)recp;
     DWORD type = get32(rec), size = get32(rec + 4);
-    if (size < 8 || size > (256u << 20) || !tt_mem_readable(rec, size)) return FALSE;
+    if (size < 8 || !tt_mem_readable(rec, size)) return FALSE;
     if (table && nobjs && ((uint64_t)nobjs > (uint64_t)SIZE_MAX / sizeof(HGDIOBJ) || !tt_mem_readable(table, sizeof(HGDIOBJ)))) return FALSE;
     if (!h && type != 1 && type != 14 && type != 70 && type != 38 && type != 39 && type != 40 &&
         type != 49 && type != 82 && type != 93 && type != 94 && type != 95) return FALSE;
@@ -2513,7 +2513,7 @@ bool extract_wmfc_emf(const BYTE *bits, UINT n, bytes *out)
         return false;
     uint16_t nchunks = get16(bits + off + 28);
     uint32_t total = get32(bits + off + 40);
-    if (!nchunks || !total || total > (64u << 20)) return false;
+    if (!nchunks || !total || total > n || !room(*out, total)) return false;
     out->clear();
     out->reserve(total);
     for (uint16_t c = 0; c < nchunks; c++) {
@@ -2535,7 +2535,7 @@ static WINAPI HGDIOBJ tt_SetWinMetaFileBits(UINT n, const BYTE *bits, HDC ref, c
 {
     bytes own;
     METAFILEPICT_ pict;
-    if (!bits || n < 18 || n > (256u << 20) || !put_guest(own, bits, n) ||
+    if (!bits || n < 18 || !put_guest(own, bits, n) ||
         (mfp && !tt_peek_copy(&pict, mfp, sizeof pict)) || !valid_wmf(own.data(), n)) {
         tt_set_last_error(ERROR_INVALID_DATA);
         return nullptr;

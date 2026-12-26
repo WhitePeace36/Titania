@@ -1456,7 +1456,7 @@ HRESULT WINAPI CbView::GetConstantBuffer(void **buf)
     *buf = nullptr;
     if (v->is_tbuffer) return D3DERR_INVALIDCALL_;
     if (!v->d3d_buf && v->owner && v->owner->dev && v->type) {
-        if (v->type->unpacked_size > 0x4000000u) return E_OUTOFMEMORY;
+        if (v->type->unpacked_size > UINT32_MAX - 15u) return E_OUTOFMEMORY;
         D3D10_BUFFER_DESC_ bd{};
         bd.ByteWidth = std::max<UINT>(16u, (v->type->unpacked_size + 15u) & ~15u);
         bd.Usage = 0; /* D3D10_USAGE_DEFAULT */
@@ -2959,7 +2959,6 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
     if (!fx) return E_OUTOFMEMORY;
     fx->is_fx41 = is_fx41;
 
-    uint64_t total_cb_bytes = 0, total_shader_bytes = 0, total_expr_bytes = 0;
     auto find_global_var = [&](const std::string &vn) -> EffectVarImpl * {
         for (auto *g : fx->globals) if (g->name == vn) return g;
         if (pool_fx) for (auto *g : pool_fx->globals) if (g->name == vn) return g;
@@ -2981,8 +2980,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
         } else if (aty == 6) {
             UINT elen = 0;
             if (rhs <= r.unstruct_len && r.unstruct_len - rhs >= 4 && r.rd32_u(rhs, elen) &&
-                elen <= r.unstruct_len - rhs - 4 && elen <= 0x4000000u - total_expr_bytes) {
-                total_expr_bytes += elen;
+                elen <= r.unstruct_len - rhs - 4) {
                 da.expr_blob.assign(r.unstruct + rhs + 4, r.unstruct + rhs + 4 + elen);
                 dst.push_back(std::move(da));
             }
@@ -2995,13 +2993,13 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
         if (!r.rd32(name_off) || !r.rd32(cb_sz) || !r.rd32(cb_flags) || !r.rd32(var_cnt) || !r.rd32(bind_pt) || !r.rd32(ann_cnt)) {
             fx->Release(); return E_FAIL;
         }
-        if (var_cnt > 4096u || cb_sz > 0x4000000u) { fx->Release(); return E_FAIL; }
+        if (var_cnt > 4096u || cb_sz > UINT32_MAX - 15u) { fx->Release(); return E_FAIL; }
         UINT alloc_sz = std::max<UINT>(16u, (cb_sz + 15u) & ~15u);
-        if (total_cb_bytes + alloc_sz > 0x4000000u) { fx->Release(); return E_OUTOFMEMORY; }
-        total_cb_bytes += alloc_sz;
         auto *cb = new (std::nothrow) EffectVarImpl();
         auto *cb_ty = new (std::nothrow) EffectTypeImpl();
-        if (!cb || !cb_ty) { delete cb; delete cb_ty; fx->Release(); return E_OUTOFMEMORY; }
+        void *volatile cb_probe = malloc(alloc_sz);
+        if (!cb || !cb_ty || !cb_probe) { free(cb_probe); delete cb; delete cb_ty; fx->Release(); return E_OUTOFMEMORY; }
+        free(cb_probe);
         fx->all_vars.push_back(cb);
         fx->all_types.push_back(cb_ty);
         cb->valid = true; cb->is_cb = true; cb->is_tbuffer = (cb_flags & 1u) != 0;
@@ -3083,8 +3081,6 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
                 }
                 UINT blen = 0;
                 if (bo && bo <= r.unstruct_len && r.unstruct_len - bo >= 4 && r.rd32_u(bo, blen) && blen <= r.unstruct_len - bo - 4) {
-                    if (blen > 0x4000000u - total_shader_bytes) { fx->Release(); return E_OUTOFMEMORY; }
-                    total_shader_bytes += blen;
                     se.blob.assign(r.unstruct + bo + 4, r.unstruct + bo + 4 + blen);
                     build_shader_sig_cache(se);
                 }
@@ -3343,8 +3339,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
                             if (aty == 5) {
                                 UINT elen = 0;
                                 if (u1 <= r.unstruct_len && r.unstruct_len - u1 >= 4 && r.rd32_u(u1, elen) &&
-                                    elen <= r.unstruct_len - u1 - 4 && elen <= 0x4000000u - total_expr_bytes) {
-                                    total_expr_bytes += elen;
+                                    elen <= r.unstruct_len - u1 - 4) {
                                     out_expr.assign(r.unstruct + u1 + 4, r.unstruct + u1 + 4 + elen);
                                 }
                             }
@@ -3392,8 +3387,6 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
                     if (r.rd32_u(rhs, bo)) {
                         if (r.rd32_u((uint64_t)rhs + 4u, so_off) && so_off) so_decl = r.str_u(so_off);
                         if (bo && bo <= r.unstruct_len && r.unstruct_len - bo >= 4 && r.rd32_u(bo, blen) && blen <= r.unstruct_len - bo - 4) {
-                            if (blen > 0x4000000u - total_shader_bytes) { fx->Release(); return E_OUTOFMEMORY; }
-                            total_shader_bytes += blen;
                             blob.assign(r.unstruct + bo + 4, r.unstruct + bo + 4 + blen);
                         }
                     }
@@ -3438,7 +3431,6 @@ static HRESULT create_effect_common(void *data, SIZE_T len, UINT fx_flags, void 
     if (!user_readable(dev, sizeof(void *))) return E_NOTIMPL;
     if (pool && !user_readable(pool, sizeof(void *))) return E_INVALIDARG;
     if (!user_readable(data, len)) return E_FAIL;
-    if (len > 128u * 1024u * 1024u) return E_OUTOFMEMORY;
     tt::ComPtr<d3d10_fx::EffectImpl> pfx;
     if (pool) {
         pfx = d3d10_fx::acquire_pool(pool);
@@ -3473,7 +3465,6 @@ static HRESULT create_effect_pool_common(void *data, SIZE_T len, UINT fx_flags, 
     if (!dev || !out) return D3DERR_INVALIDCALL_;
     if (!user_readable(dev, sizeof(void *))) return E_NOTIMPL;
     if (!user_readable(data, len)) return E_FAIL;
-    if (len > 128u * 1024u * 1024u) return E_OUTOFMEMORY;
     BYTE *snap = (BYTE *)malloc(len);
     if (!snap) return E_OUTOFMEMORY;
     if (!tt_peek_copy(snap, data, len)) { free(snap); return E_FAIL; }
@@ -3712,8 +3703,9 @@ static void restore_empty_fx10_cbuffers(const char *src, SIZE_T src_len, UINT fx
     }
 
     size_t tail_len = struct_len - cbs_end;
-    if (new_unstruct.size() > 0x4000000u || new_cbs.size() > 0x4000000u || tail_len > 0x4000000u) return;
-    UINT new_fx_sz = 76u + (UINT)new_unstruct.size() + (UINT)new_cbs.size() + (UINT)tail_len;
+    uint64_t new_fx_sz64 = 76ull + (uint64_t)new_unstruct.size() + (uint64_t)new_cbs.size() + (uint64_t)tail_len;
+    if (new_fx_sz64 > UINT32_MAX || new_fx_sz64 > SIZE_MAX) return;
+    UINT new_fx_sz = (UINT)new_fx_sz64;
     BYTE *new_fx = (BYTE *)malloc(new_fx_sz);
     if (!new_fx) return;
     hdr[1] = new_buf_count;
@@ -3751,7 +3743,6 @@ static WINAPI HRESULT tt_D3D10CompileEffectFromMemory(void *src, SIZE_T n, const
     tt_d3dc::DxbcBuf src_snap;
     const void *compile_src = src;
     if (src && n) {
-        if (n > 128u * 1024u * 1024u) return E_OUTOFMEMORY;
         src_snap.p = (unsigned char *)malloc(n);
         if (!src_snap.p) return E_OUTOFMEMORY;
         src_snap.n = n;

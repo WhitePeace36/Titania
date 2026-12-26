@@ -423,7 +423,7 @@ struct Fx {   /* the constants of src/d2d1_effects.hlsl */
 };
 static_assert(sizeof(Fx) == sizeof(Params));   /* they share cb_op */
 enum { CLAMP = 0, BORDER = 3 };                /* of Device::sampler */
-const double MAX_SIDE = 8192, MAX_AREA = 1 << 24;
+const double MAX_SIDE = 16384, MAX_AREA = 1 << 24;   /* D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION; coarse scale cap for far-away infinite rects */
 /* GPU work, in texel fetches. Cape Verde (GCN1, the slowest GPU this is tested on) does about 2^33 a second: a pass
  * of at most BAND is about 15 ms, a submission of at most WORK_PER_SUBMIT 30 ms, far below amdgpu's 2 s timeout
  * even when fetches are ten times as slow (16-bit textures, scattered reads). One top-level draw may take

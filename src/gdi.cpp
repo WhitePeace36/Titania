@@ -732,8 +732,12 @@ static WINAPI HGDIOBJ tt_CreatePatternBrush(HGDIOBJ hb)
     gdi_guard g;
     gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(hb, G_BITMAP));
     if (!b) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
-    if (b->w <= 0 || b->h <= 0 || (uint64_t)b->w * (uint64_t)b->h > (64u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    size_t npix = (size_t)((uint64_t)b->w * (uint64_t)b->h);
+    size_t npix = 0, pat_bytes = 0;
+    if (b->w <= 0 || b->h <= 0 || !tt::checked_mul((size_t)b->w, (size_t)b->h, &npix) ||
+        !tt::checked_mul(npix, sizeof(uint32_t), &pat_bytes) || pat_bytes > (size_t)INT32_MAX) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     gdi_brush *br = new (std::nothrow) gdi_brush();
     if (!br || !br->pattern.alloc(npix)) { delete br; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     br->type = G_BRUSH; br->style = 3; br->color = 0; br->hatch = 0;
@@ -1833,10 +1837,10 @@ extern "C" bool tt_gdi_rle_decode_mask(const dib_info *d, const void *bits, uint
     *out_buf = nullptr;
     if (out_mask) *out_mask = nullptr;
     if (!d || !bits || d->w <= 0 || d->h <= 0 || d->stride <= 0) return false;
-    if (!d->size_image || d->size_image > (64u << 20)) return false;
-    uint64_t total = (uint64_t)d->stride * (uint64_t)d->h;
-    uint64_t npix = (uint64_t)d->w * (uint64_t)d->h;
-    if (total > (64u << 20) || npix > (64u << 20)) return false;
+    if (!d->size_image) return false;
+    size_t total = 0, npix = 0;
+    if (!tt::checked_mul((size_t)d->stride, (size_t)d->h, &total) ||
+        !tt::checked_mul((size_t)d->w, (size_t)d->h, &npix)) return false;
     std::unique_ptr<uint8_t[]> src(new (std::nothrow) uint8_t[d->size_image]);
     if (!src || !tt_peek_copy(src.get(), bits, d->size_image)) return false;
     uint8_t *buf = (uint8_t *)calloc(1, total ? (size_t)total : 1);
@@ -2003,9 +2007,12 @@ WINAPI HGDIOBJ tt_gdi::tt_CreateDIBPatternBrushPt(const void *packed, UINT usage
         if (!dib_parse(info.bih(), usage, nullptr, false, &d)) return nullptr;
     }
     uint64_t ah = (uint64_t)(d.h < 0 ? -(int64_t)d.h : (int64_t)d.h);
-    uint64_t npix64 = (uint64_t)d.w * ah;
-    if (d.w <= 0 || d.h == 0 || npix64 > (64u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    size_t npix = (size_t)npix64;
+    size_t npix = 0, pat_bytes = 0;
+    if (d.w <= 0 || d.h == 0 || ah > SIZE_MAX || !tt::checked_mul((size_t)d.w, (size_t)ah, &npix) ||
+        !tt::checked_mul(npix, sizeof(uint32_t), &pat_bytes) || pat_bytes > (size_t)INT32_MAX) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     size_t bits_off = d.info_size + extra;
     size_t bits_bytes = 0;
     if ((uintptr_t)packed > UINTPTR_MAX - bits_off ||

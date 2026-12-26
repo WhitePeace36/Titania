@@ -279,15 +279,19 @@ static void vm_busy_remove_locked(uintptr_t lo, uintptr_t hi)
 }
 static int vm_guards;         /* atomic, stays set: PAGE_GUARD was used, the fault handlers ask tt_vm_fault */
 struct vm_change { vm_change() = default; vm_change(const vm_change &) = delete; ~vm_change() { vm_changed(); } };
-/* a thread, a heap and a write watch take some each; what is not used costs no memory (own_small_pages). (Bug: 8192, and VirtualQuery showed the
- * runtime's memory behind that as the program's.) shortcut: what comes after these is not hidden; a table that grows if a program has so many threads */
-static constexpr int HIDDEN_MAX = TT_64 ? 131072 : 65536;
+/* a thread, a heap and a write watch take some each; what is not used costs no memory (own_small_pages).
+ * Inline BSS backing holds the initial HIDDEN_INIT slots (matching test_vm_places smaps size); past that,
+ * hidden_grow_locked() allocates a larger hidden mmap slab dynamically (no artificial ceiling). */
+static constexpr int HIDDEN_INIT = TT_64 ? 131072 : 65536;
 /* Sorted, merged non-overlapping hidden spans published under hidden_seq (matching elf_spans) for
  * O(log N) binary-search readers; raw exact entries stay sorted under leaf mutex hidden_lock so
  * overlapping hide/unhide pairs never lose sibling spans. */
 struct hidden_span { uintptr_t lo, hi; };
-alignas(4096) static hidden_span hidden_mem[3][HIDDEN_MAX];
-static constexpr auto &hidden_raw = hidden_mem[0], &hidden_spans = hidden_mem[1], &hidden_tmp = hidden_mem[2];
+alignas(4096) static hidden_span hidden_mem[3][HIDDEN_INIT];
+static hidden_span *hidden_raw = hidden_mem[0];
+static hidden_span *hidden_spans = hidden_mem[1];
+static hidden_span *hidden_tmp = hidden_mem[2];
+static int hidden_cap = HIDDEN_INIT;
 /* The runtime's own variables are 40 MB of tables of which a program uses 1.5 MB, a few KB here and there: small pages. (Bug: with huge
  * pages always on each start filled 16 MB and more of them.) Before the first constructor, which would already get a huge one */
 extern "C" char __bss_start[], _end[];
@@ -300,8 +304,57 @@ static void own_small_pages(void)
 __attribute__((section(".preinit_array"), used)) static void (*const own_small_pages_first)(void) = own_small_pages;
 static int hidden_nraw;
 static int hidden_nspans;
-static unsigned hidden_seq;   /* seqlock over hidden_spans/hidden_nspans (odd while publishing) */
+static unsigned hidden_seq;   /* seqlock over hidden_spans/hidden_nspans/hidden_cap (odd while publishing) */
 static pthread_mutex_t hidden_lock = PTHREAD_MUTEX_INITIALIZER;
+uintptr_t tt_vm_hid_below2g = 0x7FFE0000u;
+uintptr_t tt_vm_hid_above2g = ~(uintptr_t)0;
+static bool hidden_grow_locked(void)
+{
+    if (hidden_cap > INT_MAX / 2) return false;
+    int ncap = hidden_cap * 2;
+    size_t slab_bytes = 0;
+    if (!tt::checked_mul((size_t)ncap, 3u * sizeof(hidden_span), &slab_bytes)) return false;
+    slab_bytes = (slab_bytes + 4095u) & ~(size_t)4095u;
+    if (!slab_bytes) return false;
+    void *p = mmap(NULL, slab_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return false;
+    madvise(p, slab_bytes, MADV_NOHUGEPAGE);
+    madvise(p, slab_bytes, MADV_DONTDUMP);
+    hidden_span *nraw = (hidden_span *)p;
+    hidden_span *nspans = nraw + ncap;
+    hidden_span *ntmp = nspans + ncap;
+    memcpy(nraw, hidden_raw, (size_t)hidden_nraw * sizeof(hidden_span));
+    memcpy(nspans, hidden_spans, (size_t)hidden_nspans * sizeof(hidden_span));
+    /* Publish new table pointers under seqlock; keep old mmap leaked safely (only grows exponentially) so
+     * lock-free hidden_read() readers can never fault on an unmapped old pointer mid-seqlock. */
+    unsigned q = __atomic_load_n(&hidden_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&hidden_seq, q + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    hidden_raw = nraw;
+    __atomic_store_n(&hidden_spans, nspans, __ATOMIC_RELAXED);
+    hidden_tmp = ntmp;
+    __atomic_store_n(&hidden_cap, ncap, __ATOMIC_RELAXED);
+    __atomic_store_n(&hidden_seq, q + 2, __ATOMIC_RELEASE);
+    /* Self-hide the new backing slab right into hidden_raw (we just doubled capacity, so room is guaranteed). */
+    uintptr_t slo = (uintptr_t)p, shi = slo + slab_bytes;
+    int l = 0, r = hidden_nraw;
+    while (l < r) {
+        int mid = (l + r) / 2;
+        if (hidden_raw[mid].lo < slo || (hidden_raw[mid].lo == slo && hidden_raw[mid].hi < shi)) l = mid + 1;
+        else r = mid;
+    }
+    if (l < hidden_nraw) memmove(&hidden_raw[l + 1], &hidden_raw[l], (size_t)(hidden_nraw - l) * sizeof(hidden_span));
+    hidden_raw[l] = { slo, shi };
+    hidden_nraw++;
+    if (slo < __atomic_load_n(&tt_vm_hid_below2g, __ATOMIC_RELAXED))
+        __atomic_store_n(&tt_vm_hid_below2g, slo, __ATOMIC_RELEASE);
+    if (shi > 0x7FFF0000u) {
+        uintptr_t a = slo > 0x7FFF0000u ? slo : 0x7FFF0000u;
+        if (a < __atomic_load_n(&tt_vm_hid_above2g, __ATOMIC_RELAXED))
+            __atomic_store_n(&tt_vm_hid_above2g, a, __ATOMIC_RELEASE);
+    }
+    return true;
+}
 template <class F> static bool hidden_read(F &&f)
 {
     for (int i = 0; i < 4; i++) {
@@ -360,8 +413,6 @@ static bool hidden_publish_one_locked(int l, hidden_span e, bool add)
     __atomic_store_n(&hidden_seq, q + 2, __ATOMIC_RELEASE);
     return true;
 }
-uintptr_t tt_vm_hid_below2g = 0x7FFE0000u;
-uintptr_t tt_vm_hid_above2g = ~(uintptr_t)0;
 static void vm_hide_range_impl(const void *base, size_t size, bool accessible)
 {
     if (!base || !size) return;
@@ -378,7 +429,9 @@ static void vm_hide_range_impl(const void *base, size_t size, bool accessible)
                 __atomic_store_n(&tt_vm_hid_above2g, a, __ATOMIC_RELEASE);
         }
     }
-    if (hidden_nraw < HIDDEN_MAX) {
+    bool grew = false;
+    if (hidden_nraw >= hidden_cap) grew = hidden_grow_locked();
+    if (hidden_nraw < hidden_cap) {
         int l = 0, r = hidden_nraw;
         while (l < r) {
             int mid = (l + r) / 2;
@@ -388,7 +441,7 @@ static void vm_hide_range_impl(const void *base, size_t size, bool accessible)
         if (l < hidden_nraw) memmove(&hidden_raw[l + 1], &hidden_raw[l], (size_t)(hidden_nraw - l) * sizeof(hidden_span));
         hidden_raw[l] = { lo, hi };
         hidden_nraw++;
-        if (!hidden_publish_one_locked(l, { lo, hi }, true)) hidden_publish_locked();
+        if (grew || !hidden_publish_one_locked(l, { lo, hi }, true)) hidden_publish_locked();
     }
     pthread_mutex_unlock(&hidden_lock);
     vm_changed();
@@ -423,20 +476,22 @@ static bool hidden_range_at(uintptr_t a, uintptr_t *hi_out)
     auto probe = [&]() {
         hit = false;
         int n = __atomic_load_n(&hidden_nspans, __ATOMIC_RELAXED);
-        if (n <= 0) return;
-        if (n > HIDDEN_MAX) n = HIDDEN_MAX;
-        if (a < __atomic_load_n(&hidden_spans[0].lo, __ATOMIC_RELAXED) ||
-            a >= __atomic_load_n(&hidden_spans[n - 1].hi, __ATOMIC_RELAXED))
+        int cap = __atomic_load_n(&hidden_cap, __ATOMIC_RELAXED);
+        const hidden_span *hs = __atomic_load_n(&hidden_spans, __ATOMIC_ACQUIRE);
+        if (n <= 0 || !hs) return;
+        if (n > cap) n = cap;
+        if (a < __atomic_load_n(&hs[0].lo, __ATOMIC_RELAXED) ||
+            a >= __atomic_load_n(&hs[n - 1].hi, __ATOMIC_RELAXED))
             return;
         int lo = 0, hi = n;
         while (lo < hi) {
             int m = (lo + hi) / 2;
-            if (__atomic_load_n(&hidden_spans[m].hi, __ATOMIC_RELAXED) <= a) lo = m + 1;
+            if (__atomic_load_n(&hs[m].hi, __ATOMIC_RELAXED) <= a) lo = m + 1;
             else hi = m;
         }
         if (lo < n) {
-            uintptr_t slo = __atomic_load_n(&hidden_spans[lo].lo, __ATOMIC_RELAXED);
-            uintptr_t shi = __atomic_load_n(&hidden_spans[lo].hi, __ATOMIC_RELAXED);
+            uintptr_t slo = __atomic_load_n(&hs[lo].lo, __ATOMIC_RELAXED);
+            uintptr_t shi = __atomic_load_n(&hs[lo].hi, __ATOMIC_RELAXED);
             if (a >= slo && a < shi) { hit = true; hhi = shi; }
         }
     };
@@ -456,19 +511,21 @@ bool tt_vm_hidden_first(uintptr_t qlo, uintptr_t qhi, uintptr_t *hit_lo_out)
     auto probe = [&]() {
         hit = false;
         int n = __atomic_load_n(&hidden_nspans, __ATOMIC_RELAXED);
-        if (n <= 0) return;
-        if (n > HIDDEN_MAX) n = HIDDEN_MAX;
-        if (qhi <= __atomic_load_n(&hidden_spans[0].lo, __ATOMIC_RELAXED) ||
-            qlo >= __atomic_load_n(&hidden_spans[n - 1].hi, __ATOMIC_RELAXED))
+        int cap = __atomic_load_n(&hidden_cap, __ATOMIC_RELAXED);
+        const hidden_span *hs = __atomic_load_n(&hidden_spans, __ATOMIC_ACQUIRE);
+        if (n <= 0 || !hs) return;
+        if (n > cap) n = cap;
+        if (qhi <= __atomic_load_n(&hs[0].lo, __ATOMIC_RELAXED) ||
+            qlo >= __atomic_load_n(&hs[n - 1].hi, __ATOMIC_RELAXED))
             return;
         int lo = 0, hi = n;
         while (lo < hi) {
             int m = (lo + hi) / 2;
-            if (__atomic_load_n(&hidden_spans[m].hi, __ATOMIC_RELAXED) <= qlo) lo = m + 1;
+            if (__atomic_load_n(&hs[m].hi, __ATOMIC_RELAXED) <= qlo) lo = m + 1;
             else hi = m;
         }
         if (lo < n) {
-            uintptr_t slo = __atomic_load_n(&hidden_spans[lo].lo, __ATOMIC_RELAXED);
+            uintptr_t slo = __atomic_load_n(&hs[lo].lo, __ATOMIC_RELAXED);
             if (slo < qhi) { hit = true; hlo = slo > qlo ? slo : qlo; }
         }
     };
@@ -506,27 +563,29 @@ static void hidden_clip_vma(uintptr_t page, uintptr_t *lo, uintptr_t *hi)
     auto probe = [&]() {
         out_lo = *lo; out_hi = *hi;
         int n = __atomic_load_n(&hidden_nspans, __ATOMIC_RELAXED);
-        if (n <= 0) return;
-        if (n > HIDDEN_MAX) n = HIDDEN_MAX;
-        if (out_hi <= __atomic_load_n(&hidden_spans[0].lo, __ATOMIC_RELAXED) ||
-            out_lo >= __atomic_load_n(&hidden_spans[n - 1].hi, __ATOMIC_RELAXED))
+        int cap = __atomic_load_n(&hidden_cap, __ATOMIC_RELAXED);
+        const hidden_span *hs = __atomic_load_n(&hidden_spans, __ATOMIC_ACQUIRE);
+        if (n <= 0 || !hs) return;
+        if (n > cap) n = cap;
+        if (out_hi <= __atomic_load_n(&hs[0].lo, __ATOMIC_RELAXED) ||
+            out_lo >= __atomic_load_n(&hs[n - 1].hi, __ATOMIC_RELAXED))
             return;
         int l = 0, r = n;
         while (l < r) {
             int m = (l + r) / 2;
-            if (__atomic_load_n(&hidden_spans[m].hi, __ATOMIC_RELAXED) <= page) l = m + 1;
+            if (__atomic_load_n(&hs[m].hi, __ATOMIC_RELAXED) <= page) l = m + 1;
             else r = m;
         }
         if (l > 0) {
-            uintptr_t plo = __atomic_load_n(&hidden_spans[l - 1].lo, __ATOMIC_RELAXED);
-            uintptr_t phi = __atomic_load_n(&hidden_spans[l - 1].hi, __ATOMIC_RELAXED);
+            uintptr_t plo = __atomic_load_n(&hs[l - 1].lo, __ATOMIC_RELAXED);
+            uintptr_t phi = __atomic_load_n(&hs[l - 1].hi, __ATOMIC_RELAXED);
             if (phi > out_lo && plo < out_hi && phi <= page) out_lo = phi;
         }
         int j = l;
-        if (j < n && __atomic_load_n(&hidden_spans[j].lo, __ATOMIC_RELAXED) <= page) j++;
+        if (j < n && __atomic_load_n(&hs[j].lo, __ATOMIC_RELAXED) <= page) j++;
         if (j < n) {
-            uintptr_t nlo = __atomic_load_n(&hidden_spans[j].lo, __ATOMIC_RELAXED);
-            uintptr_t nhi = __atomic_load_n(&hidden_spans[j].hi, __ATOMIC_RELAXED);
+            uintptr_t nlo = __atomic_load_n(&hs[j].lo, __ATOMIC_RELAXED);
+            uintptr_t nhi = __atomic_load_n(&hs[j].hi, __ATOMIC_RELAXED);
             if (nlo < out_hi && nhi > out_lo && nlo > page) out_hi = nlo;
         }
     };
@@ -1223,23 +1282,66 @@ static bool range_in_allocation(region_node *n, uint8_t *a, size_t len, bool com
     }
     return cur >= end;
 }
+/* Async-signal-safe, hidden-mmap-backed growable array for VM tracking tables (hguard, hnoacc, ws_evict).
+ * Starts on a small inline BSS buffer (zero allocs on common path) and doubles into a hidden anonymous mmap
+ * on overflow. Old slabs stay mapped so lock-free vm_read() seqlock readers never fault on a swapped pointer. */
+template <class T, int InitCap> struct vm_span_tab {
+    T init[InitCap];
+    T *data = init;
+    int cap = InitCap;
+    int count = 0;
+    bool ensure_locked(int need)
+    {
+        if (need <= cap) return true;
+        return grow_locked(need);
+    }
+    __attribute__((noinline, cold)) bool grow_locked(int need)
+    {
+        int ncap = cap;
+        while (ncap < need) {
+            if (ncap > INT_MAX / 2) return false;
+            ncap *= 2;
+        }
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)ncap, sizeof(T), &bytes)) return false;
+        bytes = (bytes + 4095u) & ~(size_t)4095u;
+        if (!bytes) return false;
+        void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) return false;
+        if (gettid() != getpid() || !getenv("EAC_LAUNCHERDIR"))
+            prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, (unsigned long)p, bytes, (unsigned long)"titania-vmpool");
+        tt_vm_hide_range(p, bytes);
+        T *np = (T *)p;
+        int n = rget(count);
+        if (n > 0) memcpy(np, data, (size_t)n * sizeof(T));
+        __atomic_store_n(&data, np, __ATOMIC_RELEASE);
+        rput(cap, ncap);
+        return true;
+    }
+};
 /* PAGE_GUARD on memory that has no region: stacks of host threads (a console handler runs on one), whatever else the
  * host mapped. VirtualProtect notes the range and the protection behind the guard here (mem_lock), so that the
  * first touch lifts it like any other guard page. Bug: such pages were made inaccessible and stayed so (no
  * region to take the guard from): every later access was an access violation, also malloc's own in the page. */
 struct host_guard { uintptr_t lo, hi; DWORD prot; };
-static host_guard hguard[128]; static int nhguard;
+static vm_span_tab<host_guard, 128> hguard_tab;
+static auto &hguard = hguard_tab.data;
+static auto &nhguard = hguard_tab.count;
 /* the pages whose guard a fault took off last, with their protection since: a second thread's fault there is retried. lift: which one this was */
 static struct { uintptr_t page; DWORD prot; unsigned lift; } hguard_lifted[4]; static unsigned hguard_nlifted;
 /* Guest-applied PAGE_NOACCESS on committed host memory (stack/heap, outside regions[]): kept separate from
  * hguard[] so SIGSEGV never treats PAGE_NOACCESS as a one-shot guard, while VirtualQuery reports MEM_COMMIT |
  * PAGE_NOACCESS and VirtualProtect can restore access later (distinguishing it from Linux PROT_NONE reserves). */
 struct host_noacc { uintptr_t lo, hi; };
-static host_noacc hnoacc[256]; static int nhnoacc;
+static vm_span_tab<host_noacc, 256> hnoacc_tab;
+static auto &hnoacc = hnoacc_tab.data;
+static auto &nhnoacc = hnoacc_tab.count;
 static int vm_host_noacc;   /* atomic: whether hnoacc has ever been used */
 /* Pages evicted from the working set by VirtualProtect(PAGE_NOACCESS) -> accessible protection: kept
  * PROT_NONE until first touch (tt_vm_fault / tt_vm_ws_materialize restores real prot) so QueryWorkingSetEx reports Valid=0. */
-static host_noacc ws_evict[256]; static int nws_evict;
+static vm_span_tab<host_noacc, 256> ws_evict_tab;
+static auto &ws_evict = ws_evict_tab.data;
+static auto &nws_evict = ws_evict_tab.count;
 static int vm_ws_evicted;   /* atomic: count of active ws_evict ranges */
 /* What is touched must be known only to a program that asks (tt_vm_page_ws_evicted). Until it does, and after WS_EXACT faults, a fault opens
  * the whole 64 KiB unit: one signal instead of one for each page.
@@ -1266,8 +1368,11 @@ static void ws_evict_restore_range_locked(uintptr_t a, uintptr_t e)
 static int ws_evict_find(uintptr_t a)
 {
     int n = rget(nws_evict);
+    int cap = rget(ws_evict_tab.cap);
+    if (n > cap) n = cap;
+    const host_noacc *arr = __atomic_load_n(&ws_evict, __ATOMIC_ACQUIRE);
     for (int k = 0; k < n; k++) {
-        uintptr_t lo = rget(ws_evict[k].lo), hi = rget(ws_evict[k].hi);
+        uintptr_t lo = rget(arr[k].lo), hi = rget(arr[k].hi);
         if (a >= lo && a < hi) return k;
     }
     return -1;
@@ -1276,8 +1381,11 @@ static bool ws_evict_overlaps_locked(uintptr_t a, uintptr_t e)
 {
     int n = rget(nws_evict);
     if (__builtin_expect(!n, 1)) return false;
+    int cap = rget(ws_evict_tab.cap);
+    if (n > cap) n = cap;
+    const host_noacc *arr = __atomic_load_n(&ws_evict, __ATOMIC_ACQUIRE);
     for (int k = 0; k < n; k++) {
-        uintptr_t glo = rget(ws_evict[k].lo), ghi = rget(ws_evict[k].hi);
+        uintptr_t glo = rget(arr[k].lo), ghi = rget(arr[k].hi);
         if (ghi > a && glo < e) return true;
     }
     return false;
@@ -1286,8 +1394,11 @@ static bool ws_evict_covers_locked(uintptr_t a, uintptr_t e)
 {
     int n = rget(nws_evict);
     if (__builtin_expect(!n, 1)) return false;
+    int cap = rget(ws_evict_tab.cap);
+    if (n > cap) n = cap;
+    const host_noacc *arr = __atomic_load_n(&ws_evict, __ATOMIC_ACQUIRE);
     for (int k = 0; k < n; k++) {
-        if (rget(ws_evict[k].lo) <= a && rget(ws_evict[k].hi) >= e) return true;
+        if (rget(arr[k].lo) <= a && rget(arr[k].hi) >= e) return true;
     }
     return false;
 }
@@ -1300,13 +1411,13 @@ static void ws_evict_remove_locked(uintptr_t a, uintptr_t e)
         if (ghi <= a || glo >= e) continue;
         if (glo < a && e < ghi) {
             rput(ws_evict[k].hi, a);
-            if (n < (int)(sizeof ws_evict / sizeof ws_evict[0])) {
+            if (ws_evict_tab.ensure_locked(n + 1)) {
                 rput(ws_evict[n].lo, e);
                 rput(ws_evict[n].hi, ghi);
                 n++;
                 rput(nws_evict, n);
             } else {
-                /* Table full on middle split: immediately restore real mprotect on tail [e, ghi) so it never stays PROT_NONE untracked. */
+                /* OOM on middle split: immediately restore real mprotect on tail [e, ghi) so it never stays PROT_NONE untracked. */
                 ws_evict_restore_range_locked(e, ghi);
             }
         } else if (glo < a) rput(ws_evict[k].hi, a);
@@ -1343,7 +1454,7 @@ static bool ws_evict_add_locked(uintptr_t a, uintptr_t e)
             k--;
         }
     }
-    if (n >= (int)(sizeof ws_evict / sizeof ws_evict[0])) return false;
+    if (!ws_evict_tab.ensure_locked(n + 1)) return false;
     rput(ws_evict[n].lo, a);
     rput(ws_evict[n].hi, e);
     n++;
@@ -1483,53 +1594,110 @@ bool tt_vm_ws_materialize(const void *addr, size_t len)
 }
 static int hnoacc_find(uintptr_t a)
 {
-    for (int k = 0; k < nhnoacc; k++) if (a >= hnoacc[k].lo && a < hnoacc[k].hi) return k;
+    int n = rget(nhnoacc);
+    int cap = rget(hnoacc_tab.cap);
+    if (n > cap) n = cap;
+    const host_noacc *arr = __atomic_load_n(&hnoacc, __ATOMIC_ACQUIRE);
+    for (int k = 0; k < n; k++) {
+        uintptr_t lo = rget(arr[k].lo), hi = rget(arr[k].hi);
+        if (a >= lo && a < hi) return k;
+    }
     return -1;
 }
 static void hnoacc_remove_locked(uintptr_t a, uintptr_t e)
 {
-    for (int k = 0; k < nhnoacc; k++) {
-        host_noacc g = hnoacc[k];
-        if (g.hi <= a || g.lo >= e) continue;
-        if (g.lo < a && e < g.hi) {
-            hnoacc[k].hi = a;
-            if (nhnoacc < (int)(sizeof hnoacc / sizeof hnoacc[0])) hnoacc[nhnoacc++] = (host_noacc){ e, g.hi };
-        } else if (g.lo < a) hnoacc[k].hi = a;
-        else if (e < g.hi) hnoacc[k].lo = e;
-        else { hnoacc[k] = hnoacc[--nhnoacc]; k--; }
+    int n = rget(nhnoacc);
+    for (int k = 0; k < n; k++) {
+        uintptr_t glo = rget(hnoacc[k].lo), ghi = rget(hnoacc[k].hi);
+        if (ghi <= a || glo >= e) continue;
+        if (glo < a && e < ghi) {
+            rput(hnoacc[k].hi, a);
+            if (hnoacc_tab.ensure_locked(n + 1)) {
+                rput(hnoacc[n].lo, e);
+                rput(hnoacc[n].hi, ghi);
+                n++;
+                rput(nhnoacc, n);
+            }
+        } else if (glo < a) rput(hnoacc[k].hi, a);
+        else if (e < ghi) rput(hnoacc[k].lo, e);
+        else {
+            n--;
+            if (k < n) {
+                rput(hnoacc[k].lo, rget(hnoacc[n].lo));
+                rput(hnoacc[k].hi, rget(hnoacc[n].hi));
+            }
+            rput(nhnoacc, n);
+            k--;
+        }
     }
 }
 static void hnoacc_add_locked(uintptr_t a, uintptr_t e)
 {
     hnoacc_remove_locked(a, e);
     /* coalesce with any touching entry */
-    for (int k = 0; k < nhnoacc; k++) {
-        if (hnoacc[k].hi == a) { a = hnoacc[k].lo; hnoacc[k] = hnoacc[--nhnoacc]; k--; }
-        else if (hnoacc[k].lo == e) { e = hnoacc[k].hi; hnoacc[k] = hnoacc[--nhnoacc]; k--; }
+    int n = rget(nhnoacc);
+    for (int k = 0; k < n; k++) {
+        uintptr_t glo = rget(hnoacc[k].lo), ghi = rget(hnoacc[k].hi);
+        if (ghi == a) {
+            a = glo; n--;
+            if (k < n) { rput(hnoacc[k].lo, rget(hnoacc[n].lo)); rput(hnoacc[k].hi, rget(hnoacc[n].hi)); }
+            rput(nhnoacc, n); k--;
+        } else if (glo == e) {
+            e = ghi; n--;
+            if (k < n) { rput(hnoacc[k].lo, rget(hnoacc[n].lo)); rput(hnoacc[k].hi, rget(hnoacc[n].hi)); }
+            rput(nhnoacc, n); k--;
+        }
     }
-    if (nhnoacc < (int)(sizeof hnoacc / sizeof hnoacc[0])) {
-        hnoacc[nhnoacc++] = (host_noacc){ a, e };
+    if (hnoacc_tab.ensure_locked(n + 1)) {
+        rput(hnoacc[n].lo, a);
+        rput(hnoacc[n].hi, e);
+        rput(nhnoacc, n + 1);
         __atomic_store_n(&vm_host_noacc, 1, __ATOMIC_RELEASE);
     }
 }
 static int hguard_find(uintptr_t a)
 {
-    for (int k = 0; k < nhguard; k++) if (a >= hguard[k].lo && a < hguard[k].hi) return k;
+    int n = rget(nhguard);
+    int cap = rget(hguard_tab.cap);
+    if (n > cap) n = cap;
+    const host_guard *arr = __atomic_load_n(&hguard, __ATOMIC_ACQUIRE);
+    for (int k = 0; k < n; k++) {
+        uintptr_t lo = rget(arr[k].lo), hi = rget(arr[k].hi);
+        if (a >= lo && a < hi) return k;
+    }
     return -1;
 }
 /* [a, e) is no longer guarded (the pages are the caller's business) */
 static void hguard_remove_locked(uintptr_t a, uintptr_t e)
 {
-    for (int k = 0; k < nhguard; k++) {
-        host_guard g = hguard[k];
-        if (g.hi <= a || g.lo >= e) continue;
-        if (g.lo < a && e < g.hi) {
-            hguard[k].hi = a;
-            if (nhguard < (int)(sizeof hguard / sizeof hguard[0])) hguard[nhguard++] = (host_guard){ e, g.hi, g.prot };
-            else mprotect((void *)e, g.hi - e, win_to_prot(g.prot));   /* no room to remember the rest: its guard is given up, not left in place */
-        } else if (g.lo < a) hguard[k].hi = a;
-        else if (e < g.hi) hguard[k].lo = e;
-        else { hguard[k] = hguard[--nhguard]; k--; }
+    int n = rget(nhguard);
+    for (int k = 0; k < n; k++) {
+        uintptr_t glo = rget(hguard[k].lo), ghi = rget(hguard[k].hi);
+        DWORD gprot = rget(hguard[k].prot);
+        if (ghi <= a || glo >= e) continue;
+        if (glo < a && e < ghi) {
+            rput(hguard[k].hi, a);
+            if (hguard_tab.ensure_locked(n + 1)) {
+                rput(hguard[n].lo, e);
+                rput(hguard[n].hi, ghi);
+                rput(hguard[n].prot, gprot);
+                n++;
+                rput(nhguard, n);
+            } else {
+                mprotect((void *)e, ghi - e, win_to_prot(gprot));   /* OOM on split: give up tail guard, never leave it stuck PROT_NONE */
+            }
+        } else if (glo < a) rput(hguard[k].hi, a);
+        else if (e < ghi) rput(hguard[k].lo, e);
+        else {
+            n--;
+            if (k < n) {
+                rput(hguard[k].lo, rget(hguard[n].lo));
+                rput(hguard[k].hi, rget(hguard[n].hi));
+                rput(hguard[k].prot, rget(hguard[n].prot));
+            }
+            rput(nhguard, n);
+            k--;
+        }
     }
 }
 /* VirtualProtect (mem_lock held): lifted pages in [a, e) have the protection prot now, 0: a guard again */
@@ -7006,7 +7174,7 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
             if (hguard[k].lo >= lo_a && hguard[k].hi <= hi_a) net_hg--;
             else if (hguard[k].lo < lo_a && hi_a < hguard[k].hi) net_hg++;
         }
-        bool guard = (prot & 0x100) && len && net_hg < (int)(sizeof hguard / sizeof hguard[0]);   /* table full: without the guard, never a page lost for good */
+        bool guard = (prot & 0x100) && len && hguard_tab.ensure_locked(net_hg + 1);   /* OOM: without the guard, never a page lost for good */
         /* nothing mapped there (ENOMEM): Windows' answer for an address that is not allocated */
         bool pinned = len >= VM_OFFLOCK_MIN && vm_busy_add_locked(lo_a, hi_a);
         if (pinned) {
@@ -7030,8 +7198,12 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
         hnoacc_remove_locked(lo_a, hi_a);
         hguard_lifted_protect(lo_a, hi_a, guard ? 0 : np);
         if (guard) {
-            if (nhguard < (int)(sizeof hguard / sizeof hguard[0])) {
-                hguard[nhguard++] = (host_guard){ lo_a, hi_a, np };
+            if (hguard_tab.ensure_locked(nhguard + 1)) {
+                int idx = nhguard;
+                rput(hguard[idx].lo, lo_a);
+                rput(hguard[idx].hi, hi_a);
+                rput(hguard[idx].prot, np);
+                rput(nhguard, idx + 1);
                 __atomic_store_n(&vm_guards, 1, __ATOMIC_RELAXED);
             } else {
                 mprotect(a, len, win_to_prot(np));
@@ -7130,7 +7302,7 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
             region_set_single_locked(n, a, len, sp);
         } else {
             bool pinned = (len >= VM_OFFLOCK_MIN || check_res) && vm_busy_add_locked((uintptr_t)a, (uintptr_t)(a + len));
-            bool ws_room = want_ws_evict && nws_evict < (int)(sizeof ws_evict / sizeof ws_evict[0]);
+            bool ws_room = want_ws_evict && ws_evict_tab.ensure_locked(nws_evict + 1);
             if (pinned) {
                 tt_nosuspend_enter();
                 mem_lock_leave();
@@ -7991,15 +8163,41 @@ static SIZE_T virtual_query_impl(const void *addr, void *mbi_, SIZE_T len, DWORD
         uintptr_t e; DWORD state, prot;
         auto look_host = [&] {
             e = e0; state = mbi->State; prot = mbi->Protect;
-            if (int k = hguard_find(b); k >= 0) {
-                if (hguard[k].hi < e) e = hguard[k].hi;
-                state = MEM_COMMIT; prot = hguard[k].prot | 0x100;
-            } else if (int na = hnoacc_find(b); na >= 0) {
-                if (hnoacc[na].hi < e) e = hnoacc[na].hi;
+            const host_guard *hg = __atomic_load_n(&hguard, __ATOMIC_ACQUIRE);
+            const host_noacc *hn = __atomic_load_n(&hnoacc, __ATOMIC_ACQUIRE);
+            int nhg = rget(nhguard), nhg_cap = rget(hguard_tab.cap);
+            if (nhg > nhg_cap) nhg = nhg_cap;
+            int nhn = rget(nhnoacc), nhn_cap = rget(hnoacc_tab.cap);
+            if (nhn > nhn_cap) nhn = nhn_cap;
+            int k = -1;
+            for (int j = 0; j < nhg; j++) {
+                uintptr_t lo = rget(hg[j].lo), hi = rget(hg[j].hi);
+                if (b >= lo && b < hi) { k = j; break; }
+            }
+            if (k >= 0) {
+                uintptr_t hi = rget(hg[k].hi);
+                if (hi < e) e = hi;
+                state = MEM_COMMIT; prot = rget(hg[k].prot) | 0x100;
+                return true;
+            }
+            int na = -1;
+            for (int j = 0; j < nhn; j++) {
+                uintptr_t lo = rget(hn[j].lo), hi = rget(hn[j].hi);
+                if (b >= lo && b < hi) { na = j; break; }
+            }
+            if (na >= 0) {
+                uintptr_t hi = rget(hn[na].hi);
+                if (hi < e) e = hi;
                 state = MEM_COMMIT; prot = 0x01;
-            } else {
-                for (int j = 0; j < nhguard && j < 128; j++) if (hguard[j].lo > b && hguard[j].lo < e) e = hguard[j].lo;
-                for (int j = 0; j < nhnoacc && j < 256; j++) if (hnoacc[j].lo > b && hnoacc[j].lo < e) e = hnoacc[j].lo;
+                return true;
+            }
+            for (int j = 0; j < nhg; j++) {
+                uintptr_t lo = rget(hg[j].lo);
+                if (lo > b && lo < e) e = lo;
+            }
+            for (int j = 0; j < nhn; j++) {
+                uintptr_t lo = rget(hn[j].lo);
+                if (lo > b && lo < e) e = lo;
             }
             return true;
         };

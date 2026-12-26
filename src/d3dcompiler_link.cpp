@@ -275,7 +275,6 @@ std::string to_lower_ascii(const std::string &s)
     return r;
 }
 
-constexpr size_t MAX_PP_OUTPUT = 16u * 1024u * 1024u;
 constexpr size_t MAX_PP_EXPANSION_STEPS = 1000000u;
 
 bool expand_macros_rec(const std::string &in, const std::unordered_map<std::string, std::string> &macros,
@@ -308,6 +307,37 @@ bool expand_macros_rec(const std::string &in, const std::unordered_map<std::stri
         } else {
             if (dst.size() >= max_out) return false;
             dst += in[i++];
+        }
+    }
+    return true;
+}
+
+bool expand_macros_buf(const std::string &in, const std::unordered_map<std::string, std::string> &macros,
+                       std::unordered_set<std::string> &active, tt::TryBuf &dst, size_t &steps, int depth)
+{
+    if (depth > 32) return false;
+    bool in_q = false;
+    for (size_t i = 0; i < in.size(); ) {
+        if (in[i] == '"') {
+            in_q = !in_q;
+            if (!dst.append(&in[i++], 1)) return false;
+        } else if (!in_q && (isalpha((unsigned char)in[i]) || in[i] == '_')) {
+            size_t j = i + 1;
+            while (j < in.size() && (isalnum((unsigned char)in[j]) || in[j] == '_')) j++;
+            std::string id = in.substr(i, j - i);
+            auto it = macros.find(id);
+            if (it != macros.end() && !active.count(id)) {
+                if (++steps > MAX_PP_EXPANSION_STEPS) return false;
+                active.insert(id);
+                bool ok = expand_macros_buf(it->second, macros, active, dst, steps, depth + 1);
+                active.erase(id);
+                if (!ok) return false;
+            } else {
+                if (!dst.append(id.data(), id.size())) return false;
+            }
+            i = j;
+        } else {
+            if (!dst.append(&in[i++], 1)) return false;
         }
     }
     return true;
@@ -488,10 +518,9 @@ static void asm_close_inc(ID3DInclude_ *h, const void *d, bool guest)
 
 bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                          std::unordered_map<std::string, std::string> &macros, ID3DInclude_ *inc, bool is_guest_inc,
-                         std::string &out, std::string &errors, size_t &steps, int depth)
+                         tt::TryBuf &out, std::string &errors, size_t &steps, int depth)
 {
     if (depth > 32) { errors += "error: #include nesting too deep\n"; return false; }
-    if (len > MAX_PP_OUTPUT) { errors += "error: input size limit exceeded\n"; return false; }
     if (len && (!src || !tt_mem_readable(src, len))) { errors += "error: unreadable shader source\n"; return false; }
 
     tt::guest_array<char, 256> snap(len ? len : 1);
@@ -524,11 +553,10 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
     std::vector<CondFrame> conds;
     auto is_active = [&]() { return conds.empty() || (conds.back().parent_active && conds.back().this_active); };
     auto append_nl = [&]() -> bool {
-        if (out.size() >= MAX_PP_OUTPUT) {
-            errors += "error: preprocessor output limit exceeded\n";
+        if (!out.append("\n", 1)) {
+            errors += "error: out of memory\n";
             return false;
         }
-        out += '\n';
         return true;
     };
 
@@ -632,12 +660,10 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                 macros.erase(line.substr(a, ne - a));
                 if (!append_nl()) return false;
             } else if (dir == "line") {
-                if (out.size() >= MAX_PP_OUTPUT || line.size() + 1 > MAX_PP_OUTPUT - out.size()) {
-                    errors += "error: preprocessor output limit exceeded\n";
+                if (!out.append(line.data(), line.size()) || !out.append("\n", 1)) {
+                    errors += "error: out of memory\n";
                     return false;
                 }
-                out += line;
-                out += '\n';
             } else if (dir == "include") {
                 if (!inc || a >= line.size() || (line[a] != '"' && line[a] != '<')) {
                     errors += "error: invalid or unsupported #include directive\n";
@@ -678,9 +704,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                         delete (AsmIncUndo *)p;
                         asm_close_inc(g.inc, g.data, g.guest);
                     });
-                    if (ibytes > MAX_PP_OUTPUT) {
-                        errors += "error: include file size limit exceeded\n";
-                    } else if (ibytes && !tt_mem_readable(idata, ibytes)) {
+                    if (ibytes && !tt_mem_readable(idata, ibytes)) {
                         errors += "error: unreadable include data\n";
                     } else {
                         ok = preprocess_asm_impl((const char *)idata, ibytes, inc_name.c_str(), macros, inc, is_guest_inc, out, errors, steps, depth + 1);
@@ -701,15 +725,13 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
             }
         } else if (is_active()) {
             if (macros.empty()) {
-                if (out.size() >= MAX_PP_OUTPUT || line.size() + 1 > MAX_PP_OUTPUT - out.size()) {
-                    errors += "error: preprocessor output limit exceeded\n";
+                if (!out.append(line.data(), line.size()) || !out.append("\n", 1)) {
+                    errors += "error: out of memory\n";
                     return false;
                 }
-                out += line;
-                out += '\n';
             } else {
                 std::unordered_set<std::string> active;
-                if (!expand_macros_rec(line, macros, active, out, MAX_PP_OUTPUT - 1, steps, 0)) {
+                if (!expand_macros_buf(line, macros, active, out, steps, 0)) {
                     errors += "error: macro expansion limit exceeded\n";
                     return false;
                 }
@@ -750,7 +772,14 @@ bool preprocess_asm(const char *src, size_t len, const char *filename, const SHA
         }
     }
     size_t steps = 0;
-    return preprocess_asm_impl(src, len, filename, macros, inc, is_guest_inc, out, errors, steps, 0);
+    tt::TryBuf pp_buf;
+    if (!preprocess_asm_impl(src, len, filename, macros, inc, is_guest_inc, pp_buf, errors, steps, 0))
+        return false;
+    void *volatile sp = malloc(pp_buf.size() + 1);
+    if (!sp) { errors += "error: out of memory\n"; return false; }
+    free(sp);
+    out.assign((const char *)pp_buf.data(), pp_buf.size());
+    return true;
 }
 
 bool parse_int_expr(const char *&p, int &out)
@@ -1594,11 +1623,11 @@ bool parse_rdef_chunk(const unsigned char *d, size_t n, parsed_rdef &out)
 
     uint32_t target_ver = out.target & 0xffffu;
     uint32_t res_stride = (target_ver >= 0x501) ? 40u : 32u;
-    if (res_count > 4096 || cb_count > 4096) return false;
 
     out.bindings.clear();
     if (res_count) {
-        if (res_off > n || (size_t)res_count * res_stride > n - res_off) return false;
+        size_t res_bytes = 0;
+        if (!tt::checked_mul((size_t)res_count, (size_t)res_stride, &res_bytes) || res_off > n || res_bytes > n - res_off) return false;
         out.bindings.reserve(res_count);
         for (uint32_t i = 0; i < res_count; i++) {
             size_t o = res_off + (size_t)i * res_stride;
@@ -1620,11 +1649,9 @@ bool parse_rdef_chunk(const unsigned char *d, size_t n, parsed_rdef &out)
     std::unordered_map<uint32_t, std::shared_ptr<parsed_type>> type_cache;
     std::unordered_set<uint32_t> in_progress;
     uint32_t var_stride = (target_ver >= 0x500) ? 40u : 24u;
-    constexpr size_t MAX_RDEF_VARS = 16384u;
-    const size_t max_def_bytes = std::min<size_t>(n, 64u * 1024u * 1024u);
-    size_t total_vars = 0, total_def_bytes = 0;
     if (cb_count) {
-        if (cb_off > n || (size_t)cb_count * 24 > n - cb_off) return false;
+        size_t cb_bytes = 0;
+        if (!tt::checked_mul((size_t)cb_count, (size_t)24u, &cb_bytes) || cb_off > n || cb_bytes > n - cb_off) return false;
         out.cbs.reserve(cb_count);
         for (uint32_t i = 0; i < cb_count; i++) {
             size_t o = cb_off + (size_t)i * 24;
@@ -1634,10 +1661,9 @@ bool parse_rdef_chunk(const unsigned char *d, size_t n, parsed_rdef &out)
             cb.size = rd32(d + o + 12);
             cb.flags = rd32(d + o + 16);
             cb.type = rd32(d + o + 20);
-            if (vcount > 4096 || vcount > MAX_RDEF_VARS - total_vars) return false;
-            total_vars += vcount;
             if (vcount) {
-                if (voff > n || (size_t)vcount * var_stride > n - voff) return false;
+                size_t var_bytes = 0;
+                if (!tt::checked_mul((size_t)vcount, (size_t)var_stride, &var_bytes) || voff > n || var_bytes > n - voff) return false;
                 cb.vars.reserve(vcount);
                 for (uint32_t j = 0; j < vcount; j++) {
                     size_t vo = voff + (size_t)j * var_stride;
@@ -1653,8 +1679,6 @@ bool parse_rdef_chunk(const unsigned char *d, size_t n, parsed_rdef &out)
                     }
                     uint32_t def_off = rd32(d + vo + 20);
                     if (def_off && v.size && def_off <= n && v.size <= n - def_off) {
-                        if (v.size > max_def_bytes - total_def_bytes) return false;
-                        total_def_bytes += v.size;
                         v.default_val.assign(d + def_off, d + def_off + v.size);
                     }
                     if (target_ver >= 0x500) {
@@ -3297,7 +3321,7 @@ static WINAPI HRESULT tt_D3DAssemble(const void *data, SIZE_T data_size, const c
         if (!tt_mem_writable(error_messages, sizeof(*error_messages)) || !tt_poke(error_messages, (ID3DBlob_ *)nullptr))
             return D3DXERR_INVALIDDATA_;
     }
-    if (!data || !data_size || data_size > MAX_PP_OUTPUT || !tt_mem_readable(data, data_size))
+    if (!data || !data_size || !tt_mem_readable(data, data_size))
         return D3DXERR_INVALIDDATA_;
 
     std::string fname;

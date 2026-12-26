@@ -2134,9 +2134,7 @@ static WINAPI BOOL tt_CreateVirtualBuffer(VIRTUAL_BUFFER_K2 *Buffer, SIZE_T Comm
         return FALSE;
     }
     constexpr SIZE_T kPage = 4096u;
-    constexpr SIZE_T kMaxVbSize = TT_64 ? (SIZE_T)(1ULL << 34) : (SIZE_T)(1u << 29);
-
-    if (CommitSize > kMaxVbSize || ReserveSize > kMaxVbSize) {
+    if (CommitSize > SIZE_MAX - (kPage - 1u) || ReserveSize > SIZE_MAX - (kPage - 1u)) {
         tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_K2);
         return FALSE;
     }
