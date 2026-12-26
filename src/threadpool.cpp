@@ -559,7 +559,7 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
         run_instance_actions(in);
         const int given = in.held ? tt_module_hold(in.held, -1) : 1;
         if (given != 1) last = in.held;
-        if (in.finalization_cb && (!last || given == -2)) {   /* (-2: not known) */
+        if (in.finalization_cb && (!last || given == -2) && tt_code_callable(in.finalization_cb)) {   /* (-2: not known) */
             /* WaitForThreadpoolWorkCallbacks returns before it (sweep440 dll.finalization_only, *.program_keeps_the_DLL); the close of a
              * cleanup group still waits for it, as for a callback that let go of its object */
             if (!in.disassociated && o->kind == 'W') tt_DisassociateCurrentThreadFromCallback(&in);
@@ -644,7 +644,7 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
         in.owner = nullptr;   /* (it may be freed) */
         if (last) {
             race_free(last);
-            if (in.finalization_cb) {
+            if (in.finalization_cb && tt_code_callable(in.finalization_cb)) {
                 tt::UnwindUndo long_undo(in.may_run_long ? p : nullptr, [](void *ptr) {
                     if (!ptr) return;
                     auto *pool = (tp_pool *)ptr;
@@ -999,7 +999,7 @@ static bool wait_idle_locked(item_owner *o)
 {
     while (st_outstanding(__atomic_load_n(&o->state, __ATOMIC_SEQ_CST))) {
         if (tt_process_only_exiter()) return false;
-        pthread_cond_wait(&o->idle, &o->lock);
+        tt_cond_wait_look(&o->idle, &o->lock);
     }
     return true;
 }
@@ -1116,6 +1116,12 @@ static bool env_valid_priority(const callback_env *env)
     DWORD ver = 0;
     memcpy(&ver, &env->Version, sizeof ver);
     if (ver != 1u && ver != 3u) return false;
+    if (tt_mem_readable(env, offsetof(callback_env, ActivationContext))) {
+        if (env->CancelCallback && !tt_code_callable(env->CancelCallback)) return false;
+    }
+    if (tt_mem_readable(env, offsetof(callback_env, FinalizationCallback) + sizeof(void *))) {
+        if (env->FinalizationCallback && !tt_code_callable(env->FinalizationCallback)) return false;
+    }
     if (ver == 3u && tt_mem_readable(env, sizeof(callback_env))) {
         DWORD prio = 0;
         memcpy(&prio, &env->CallbackPriority, sizeof prio);
@@ -1776,7 +1782,7 @@ static WINAPI item_owner *tt_CreateThreadpoolWork(TP_WORK_CALLBACK cb, void *ctx
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    if (!env_valid_priority(env)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!tt_code_callable((const void *)cb) || !env_valid_priority(env)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     item_owner *o = new (std::nothrow) item_owner();
     if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     o->kind = 'W'; o->cb = (void *)cb; o->ctx = ctx; o->run = run_work; o->destroy = destroy_work; o->free_mem = free_work;
@@ -2037,7 +2043,7 @@ static void destroy_timer(item_owner *o, bool plain)
 }
 static WINAPI tp_timer *tt_CreateThreadpoolTimer(TP_TIMER_CALLBACK cb, void *ctx, const callback_env *env)
 {
-    if (!cb || !env_valid_priority(env)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!cb || !tt_code_callable((const void *)cb) || !env_valid_priority(env)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     tp_timer *t = timer_thread_start() ? new (std::nothrow) tp_timer() : nullptr;
     if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     t->owner.kind = 'T'; t->owner.cb = (void *)cb; t->owner.ctx = ctx; t->owner.run = run_timer; t->owner.destroy = destroy_timer; t->owner.free_mem = free_timer;
@@ -2117,7 +2123,7 @@ static void destroy_wait(item_owner *o, bool plain)
 }
 static WINAPI wait_state *tt_CreateThreadpoolWait(TP_WAIT_CALLBACK cb, void *ctx, const callback_env *env)
 {
-    if (!cb || !env_valid_priority(env)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!cb || !tt_code_callable((const void *)cb) || !env_valid_priority(env)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     wait_state *w = new (std::nothrow) wait_state();
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     w->owner.kind = 'A'; w->owner.cb = (void *)cb; w->owner.ctx = ctx; w->owner.run = run_wait; w->owner.destroy = destroy_wait; w->owner.free_mem = free_wait;
@@ -2395,7 +2401,7 @@ static void destroy_io(item_owner *o, bool plain)
 /* the TP_IO of h, or null with the Win32 error in *err (no SetLastError: ntdll's TpAllocIoCompletion shares it) */
 static tp_io *io_alloc(HANDLE h, void *cb, bool native, void *ctx, const callback_env *env, DWORD *err)
 {
-    if (!cb || !env_valid_priority(env)) { *err = ERROR_INVALID_PARAMETER; return nullptr; }
+    if (!cb || !tt_code_callable(cb) || !env_valid_priority(env)) { *err = ERROR_INVALID_PARAMETER; return nullptr; }
     void *mem = tt_heap_alloc(sizeof(tp_io), true);
     if (!mem) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
     tp_io *io = new (mem) tp_io();
@@ -2497,8 +2503,8 @@ static WINAPI void tt_CloseThreadpoolIo(tp_io *io)
 /* the legacy pool: func(error, bytes, overlapped) for every completion of h; flags is reserved */
 static WINAPI BOOL tt_BindIoCompletionCallback(HANDLE h, OVERLAPPED_COMPLETION fn, ULONG flags)
 {
-    if (flags != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    DWORD err = fn ? io_bind(h, { nullptr, (void *)fn }, nullptr) : ERROR_INVALID_PARAMETER;
+    if (flags != 0 || !fn || !tt_code_callable((const void *)fn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD err = io_bind(h, { nullptr, (void *)fn }, nullptr);
     if (err) { tt_set_last_error(err); return FALSE; }
     return TRUE;
 }
@@ -2812,7 +2818,7 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
         while (bs->next < bs->items.size()) {
             const batch_item bi = bs->items[bs->next];
             bool closed_by_group = close_claimed(bi.o, bi.claim, &bs->next);
-            if (bi.cancel_cb && closed_by_group) {   /* also without cancel (sweep212 tpgroup.*; bug: the contexts leaked) */
+            if (bi.cancel_cb && closed_by_group && tt_code_callable(bi.cancel_cb)) {   /* also without cancel (sweep212 tpgroup.*; bug: the contexts leaked) */
                 tt::AppCall ac;
                 ((void (WINAPI *)(void *, void *))bi.cancel_cb)(bi.obj_ctx, ctx);
             }
@@ -2821,7 +2827,8 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
     }
     group_undo.back();
     pthread_mutex_lock(&g->lock);
-    while (g->active_disassoc > self_disassoc_count(g)) pthread_cond_wait(&g->disassoc_cv, &g->lock);
+    while (g->active_disassoc > self_disassoc_count(g) && !tt_process_only_exiter())
+        tt_cond_wait_look(&g->disassoc_cv, &g->lock);
     pthread_mutex_unlock(&g->lock);
     tt_nosuspend_enter();
     group_undo.end();
@@ -2850,21 +2857,21 @@ static WINAPI NTSTATUS tt_TpAllocPool(tp_pool **out, void *reserved)
 }
 static WINAPI NTSTATUS tt_TpAllocWork(item_owner **out, TP_WORK_CALLBACK cb, void *ctx, const callback_env *env)
 {
-    if (!out || !cb || !tt_mem_writable(out, sizeof(*out)) || !env_valid_priority(env)) return STATUS_INVALID_PARAMETER;
+    if (!out || !cb || !tt_code_callable((const void *)cb) || !tt_mem_writable(out, sizeof(*out)) || !env_valid_priority(env)) return STATUS_INVALID_PARAMETER;
     keep_last_error kle;
     *out = tt_CreateThreadpoolWork(cb, ctx, env);
     return *out ? 0 : STATUS_NO_MEMORY;
 }
 static WINAPI NTSTATUS tt_TpAllocTimer(tp_timer **out, TP_TIMER_CALLBACK cb, void *ctx, const callback_env *env)
 {
-    if (!out || !cb || !tt_mem_writable(out, sizeof(*out)) || !env_valid_priority(env)) return STATUS_INVALID_PARAMETER;
+    if (!out || !cb || !tt_code_callable((const void *)cb) || !tt_mem_writable(out, sizeof(*out)) || !env_valid_priority(env)) return STATUS_INVALID_PARAMETER;
     keep_last_error kle;
     *out = tt_CreateThreadpoolTimer(cb, ctx, env);
     return *out ? 0 : STATUS_NO_MEMORY;
 }
 static WINAPI NTSTATUS tt_TpAllocWait(wait_state **out, TP_WAIT_CALLBACK cb, void *ctx, const callback_env *env)
 {
-    if (!out || !cb || !tt_mem_writable(out, sizeof(*out)) || !env_valid_priority(env)) return STATUS_INVALID_PARAMETER;
+    if (!out || !cb || !tt_code_callable((const void *)cb) || !tt_mem_writable(out, sizeof(*out)) || !env_valid_priority(env)) return STATUS_INVALID_PARAMETER;
     keep_last_error kle;
     *out = tt_CreateThreadpoolWait(cb, ctx, env);
     return *out ? 0 : STATUS_NO_MEMORY;
@@ -3092,7 +3099,7 @@ static WINAPI HANDLE tt_CreateTimerQueue(void)
 }
 static WINAPI BOOL tt_CreateTimerQueueTimer(HANDLE *out, HANDLE queue, WAITORTIMER cb, void *ctx, DWORD due, DWORD period, ULONG flags)
 {
-    if (!out || !tt_mem_writable(out, sizeof(HANDLE))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!out || !cb || !tt_code_callable((const void *)cb) || !tt_mem_writable(out, sizeof(HANDLE))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     timer_queue *q = queue ? tp_pin_tqueue(queue) : &default_queue;
     if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     legacy_timer *l = new (std::nothrow) legacy_timer{ 0, nullptr, cb, ctx, q, false, (uint8_t)(period == 0 ? 1 : 0), flags, 1 };
@@ -3174,7 +3181,8 @@ static BOOL delete_timer(legacy_timer *l, HANDLE completion, bool claimed)
         if (!in_timer_thread && (__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_DROP)) { pthread_mutex_unlock(&o->lock); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         o->idle_waiters++;
         __atomic_fetch_or(&o->state, ST_DROP | ST_WAITERS, __ATOMIC_SEQ_CST);
-        while (st_running(__atomic_load_n(&o->state, __ATOMIC_SEQ_CST)) > 1) pthread_cond_wait(&o->idle, &o->lock);
+        while (st_running(__atomic_load_n(&o->state, __ATOMIC_SEQ_CST)) > 1 && !tt_process_only_exiter())
+            tt_cond_wait_look(&o->idle, &o->lock);
         if (--o->idle_waiters == 0) __atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST);
         pthread_mutex_unlock(&o->lock);
         cancel_queued(o);
@@ -3299,7 +3307,7 @@ static void WINAPI legacy_wait_cb(instance *in, void *ctx, wait_state *w, DWORD 
 }
 static BOOL register_wait(HANDLE *out, HANDLE h, WAITORTIMER cb, void *ctx, ULONG ms, ULONG flags)
 {
-    if (!out || !cb || !h || h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2 /* GetCurrentThread() */ || !tt_mem_writable(out, sizeof(HANDLE))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!out || !cb || !tt_code_callable((const void *)cb) || !h || h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2 /* GetCurrentThread() */ || !tt_mem_writable(out, sizeof(HANDLE))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     legacy_wait *l = new (std::nothrow) legacy_wait{ 0, nullptr, cb, ctx };
     if (!l) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     l->w = tt_CreateThreadpoolWait(legacy_wait_cb, l, nullptr);
@@ -3356,7 +3364,8 @@ static WINAPI BOOL tt_UnregisterWaitEx(HANDLE wait, HANDLE completion)
         if (__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_DROP) { pthread_mutex_unlock(&o->lock); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         o->idle_waiters++;
         __atomic_fetch_or(&o->state, ST_DROP | ST_WAITERS, __ATOMIC_SEQ_CST);
-        while (st_running(__atomic_load_n(&o->state, __ATOMIC_SEQ_CST)) > (self ? 1 : 0)) pthread_cond_wait(&o->idle, &o->lock);
+        while (st_running(__atomic_load_n(&o->state, __ATOMIC_SEQ_CST)) > (self ? 1 : 0) && !tt_process_only_exiter())
+            tt_cond_wait_look(&o->idle, &o->lock);
         if (--o->idle_waiters == 0) __atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST);
         pthread_mutex_unlock(&o->lock);
         cancel_queued(o);

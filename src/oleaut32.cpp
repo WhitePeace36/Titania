@@ -1073,7 +1073,12 @@ static bool sa_bytes(const SAFEARRAY *psa, ULONG first, size_t *out)
     return true;
 }
 /* 16 bytes in front of the descriptor hold the IID (FADF_HAVEIID at -16), the IRecordInfo (FADF_RECORD at -sizeof(void*)) or the VARTYPE at -4 */
-static IRecordInfo *sa_rec(SAFEARRAY *psa) { return ((IRecordInfo **)psa)[-1]; }
+static bool sa_probe_desc(SAFEARRAY *psa, bool writable = false, USHORT *dims_out = nullptr);
+static IRecordInfo *sa_rec(SAFEARRAY *psa)
+{
+    void *p = nullptr;
+    return (uintptr_t)psa >= sizeof(IRecordInfo *) && tt_peek_ptr((IRecordInfo **)psa - 1, &p) ? (IRecordInfo *)p : nullptr;
+}
 static constexpr USHORT FADF_CREATEVECTOR_ = 0x2000;
 static constexpr USHORT FADF_CALLS_ = FADF_RECORD | FADF_VARIANT | FADF_UNKNOWN | FADF_DISPATCH;   /* copying or clearing a cell can call the program */
 static bool vt_calls(VARTYPE vt) { return vt == VT_UNKNOWN || vt == VT_DISPATCH || vt == VT_RECORD || (vt & (VT_ARRAY | VT_BYREF)) == VT_ARRAY; }   /* the same for one VARIANT */
@@ -1142,7 +1147,7 @@ static SaTail *sa_tail(SAFEARRAY *psa)   /* nullptr: no such descriptor */
 {
     SaTail *t = (SaTail *)(psa->rgsabound + psa->cDims);
     uint64_t key = 0;
-    return !((uintptr_t)t & 7) && tt_peek_copy(&key, &t->key, sizeof(key)) && key == sa_key(t) ? t : nullptr;
+    return !((uintptr_t)t & 7) && tt_peek_copy(&key, &t->key, sizeof(key)) && key == sa_key(t) && tt_mem_writable(t, sizeof(*t)) ? t : nullptr;
 }
 /* the call that was releasing the cells is gone or loses them: those it has released are the array's no more */
 static void sa_left(SAFEARRAY *psa, SaTail *t)
@@ -1154,7 +1159,7 @@ static void sa_left(SAFEARRAY *psa, SaTail *t)
 /* an exception or a longjmp out of the program's method. After a jump nobody reported the descriptor can be gone: its key is, too */
 static void sa_unwound(void *psa)
 {
-    SaTail *t = psa && tt_mem_readable(psa, sizeof(SAFEARRAY)) ? sa_tail((SAFEARRAY *)psa) : nullptr;
+    SaTail *t = psa && sa_probe_desc((SAFEARRAY *)psa, true) ? sa_tail((SAFEARRAY *)psa) : nullptr;
     if (!t) return;
     if (t->gone) t->done = 0;   /* a block of the program can be freed by now */
     sa_left((SAFEARRAY *)psa, t);
@@ -1173,7 +1178,15 @@ struct SaMark {
         if (t->mark) sa_left(a, t);
         t->mark = this; t->pv = p; t->gone = false;
     }
-    bool own() const { return t ? t->mark == this : psa->pvData == pv; }
+    bool own() const
+    {
+        if (t) {
+            void *m = nullptr;
+            return tt_peek_ptr((const void *const *)&t->mark, &m) && m == this;
+        }
+        void *cur_pv = nullptr;
+        return tt_peek_ptr(&psa->pvData, &cur_pv) && cur_pv == pv;
+    }
     bool end()   /* true: the program has destroyed the array, the caller frees the descriptor */
     {
         if (!t || !own()) return false;
@@ -1191,7 +1204,7 @@ static bool sa_live(SaTail *t, const void *frame)
     return (uintptr_t)m > (uintptr_t)frame && (uintptr_t)m < TEB_FIELD(uintptr_t, TEB_StackBase) && tt_peek_word((const size_t *)&m->t, &of) && of == (size_t)t;
 }
 } // namespace
-static bool sa_probe_desc(SAFEARRAY *psa, bool writable = false, USHORT *dims_out = nullptr)
+static bool sa_probe_desc(SAFEARRAY *psa, bool writable, USHORT *dims_out)
 {
     if (!psa) return false;
     if (writable ? !tt_mem_writable(psa, sizeof(SAFEARRAY)) : !tt_mem_readable(psa, sizeof(SAFEARRAY))) return false;
@@ -1251,7 +1264,7 @@ static WINAPI HRESULT tt_SafeArrayAllocData(SAFEARRAY *psa) { return sa_alloc_da
 static void sa_free_record_info(SAFEARRAY *psa)
 {
     SaMark m(psa, nullptr);
-    if (IRecordInfo *ri = sa_rec(psa)) { ((IRecordInfo **)psa)[-1] = nullptr; variant_unk_release_ms(ri); }
+    if (IRecordInfo *ri = sa_rec(psa)) { tt_poke((IRecordInfo **)psa - 1, (IRecordInfo *)nullptr); variant_unk_release_ms(ri); }
     m.end();
 }
 /* nobody else keeps the descriptor */
@@ -1364,14 +1377,21 @@ static HRESULT sa_drop_data(SAFEARRAY *psa, bool *gone)
     } else {
         sa_clear_cells(c, &m);
         const bool own = m.own();
+        USHORT now_dims = 0;
+        const bool desc_ok = sa_probe_desc(psa, true, &now_dims);
         if (!keep && (own || !m.t || !m.t->mark)) {   /* (mark: another thread releases them now) */
-            const SaCells now = sa_cells(psa, dims);   /* from a Redim inside, perhaps with objects */
-            psa->pvData = NULL;
-            if (!own || now.pv != c.pv) { if (!(now.feat & FADF_RECORD)) sa_clear_cells(now); sa_free_data(now.pv); }
+            if (desc_ok) {
+                const SaCells now = sa_cells(psa, now_dims);   /* from a Redim inside, perhaps with objects */
+                tt_poke(&psa->pvData, (void *)NULL);
+                if (!own || now.pv != c.pv) { if (!(now.feat & FADF_RECORD)) sa_clear_cells(now); sa_free_data(now.pv); }
+            }
             if (own) sa_free_data(c.pv);
         }
         *gone = m.end();
         if (keep && !own) return S_OK;
+        if (keep) { if (size_t bytes = 0; c.pv && c.bytes(&bytes)) memset(c.pv, 0, bytes); }
+        else if (desc_ok) { USHORT f = psa->fFeatures & ~FADF_CREATEVECTOR_; tt_poke_copy(&psa->fFeatures, &f, sizeof(f)); }
+        return S_OK;
     }
     if (keep) { if (size_t bytes = 0; c.pv && c.bytes(&bytes)) memset(c.pv, 0, bytes); }
     else psa->fFeatures &= ~FADF_CREATEVECTOR_;
@@ -1734,18 +1754,21 @@ static WINAPI __attribute__((noinline)) HRESULT sa_variant_copy_held(SAFEARRAY *
     if (hr < 0) return hr;
     sa_clear_variant(to);   /* VT_EMPTY in its Release (Win11 26100, sweep191) */
     if ((hr = tt_VariantClear(to)) < 0) { tt_VariantClear(&copy); return hr; }   /* what that Release has put there */
-    *to = copy;
+    if (!tt_poke_copy(to, &copy, sizeof(copy))) { tt_VariantClear(&copy); return E_INVALIDARG; }
     return S_OK;
 }
 /* an interface cell gets u: the old object's Release while the cell still has it, then the store (Win11 26100, sweep191). What that
  * Release has put into the cell goes, too */
-static void sa_replace(IUnknown **cell, IUnknown *u)
+static bool sa_replace(IUnknown **cell, IUnknown *u)
 {
     IUnknown *old = *cell;
     if (old) variant_unk_release_ms(old);
-    IUnknown *put = *cell;
-    *cell = u;
-    if (put && put != old) variant_unk_release_ms(put);
+    void *put_raw = nullptr;
+    bool read_ok = tt_peek_ptr(cell, &put_raw);
+    IUnknown *put = (IUnknown *)put_raw;
+    bool wrote_ok = tt_poke(cell, u);
+    if (read_ok && put && put != old) variant_unk_release_ms(put);
+    return wrote_ok;
 }
 /* SafeArrayGetElement of an array with 65535 locks takes one of them away (Win11 26100) */
 static HRESULT sa_get_full(SAFEARRAY *psa) { tt_SafeArrayUnlock(psa); return E_UNEXPECTED_; }
@@ -1797,8 +1820,8 @@ static WINAPI HRESULT tt_SafeArrayPutElement(SAFEARRAY *psa, LONG *idx, void *va
         SaHold hold(psa, true);
         if (hold.full) return E_UNEXPECTED_;
         if (u && *(IUnknown **)cell && !tt_probe_com_iface(u, 3, true)) return E_INVALIDARG;   /* before the old one goes */
-        sa_replace((IUnknown **)cell, u);   /* before the new one's AddRef (Win11 26100) */
-        if (u && (hr = variant_unk_addref_ms(u)) < 0) *(IUnknown **)cell = NULL;
+        if (!sa_replace((IUnknown **)cell, u)) return E_INVALIDARG;   /* before the new one's AddRef (Win11 26100) */
+        if (u && (hr = variant_unk_addref_ms(u)) < 0) tt_poke((IUnknown **)cell, (IUnknown *)NULL);
         return hr;
     }
     if (!val || !tt_mem_readable(val, cb) || !tt_mem_writable(cell, cb)) return E_INVALIDARG;
@@ -1840,9 +1863,12 @@ static WINAPI __attribute__((no_stack_protector)) HRESULT tt_SafeArrayGetElement
         IUnknown *u = *(IUnknown **)cell;
         if (u) {
             HRESULT ahr = variant_unk_addref_ms(u);
-            if (ahr < 0) { *(IUnknown **)out = NULL; return ahr; }
+            if (ahr < 0) { tt_poke((IUnknown **)out, (IUnknown *)NULL); return ahr; }
         }
-        *(IUnknown **)out = u;
+        if (!tt_poke((IUnknown **)out, u)) {
+            if (u) variant_unk_release_ms(u);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     if (!tt_mem_writable(out, cb) || !tt_mem_readable(cell, cb)) return E_INVALIDARG;
@@ -1946,6 +1972,15 @@ static WINAPI HRESULT tt_SafeArrayCopy(SAFEARRAY *psa, SAFEARRAY **out)
     if (!sa_probe_desc(psa, false, &dims)) return E_INVALIDARG;
     SaCells c = sa_cells(psa, dims);
     if (!c.cb) return E_INVALIDARG;
+    uint8_t prefix_iid[16] = {};
+    uint32_t prefix_vt = 0;
+    if ((c.feat & FADF_RECORD) && ((uintptr_t)psa < sizeof(IRecordInfo *) || !tt_mem_readable((IRecordInfo **)psa - 1, sizeof(IRecordInfo *))))
+        return E_INVALIDARG;
+    if ((c.feat & FADF_HAVEIID) && ((uintptr_t)psa < 16 || !tt_peek_copy(prefix_iid, (uint8_t *)psa - 16, 16)))
+        return E_INVALIDARG;
+    if (!(c.feat & FADF_RECORD) && !(c.feat & FADF_HAVEIID) && (c.feat & FADF_HAVEVARTYPE) &&
+        ((uintptr_t)psa < 4 || !tt_peek_copy(&prefix_vt, (uint8_t *)psa - 4, 4)))
+        return E_INVALIDARG;
     /* FADF_RECORD with data proceeds through AddRef -> AllocData -> SaHold -> SafeArrayDestroy (Win11 26100, sweep166) */
     if (!(c.ri && c.pv) && __builtin_expect(psa->cLocks >= 0xFFFF, 0)) return E_UNEXPECTED_;
     SAFEARRAY *n;
@@ -1954,8 +1989,8 @@ static WINAPI HRESULT tt_SafeArrayCopy(SAFEARRAY *psa, SAFEARRAY **out)
     n->fFeatures = c.feat & ~(FADF_STATIC | FADF_EMBEDDED | FADF_AUTO | FADF_FIXEDSIZE | FADF_CREATEVECTOR_);
     n->cbElements = c.cb;
     memcpy(n->rgsabound, psa->rgsabound, sizeof(SAFEARRAYBOUND) * dims);
-    if (c.feat & FADF_HAVEIID) memcpy((uint8_t *)n - 16, (uint8_t *)psa - 16, 16);
-    else if (!(c.feat & FADF_RECORD) && (c.feat & FADF_HAVEVARTYPE)) memcpy((uint8_t *)n - 4, (uint8_t *)psa - 4, 4);
+    if (c.feat & FADF_HAVEIID) memcpy((uint8_t *)n - 16, prefix_iid, 16);
+    else if (!(c.feat & FADF_RECORD) && (c.feat & FADF_HAVEVARTYPE)) memcpy((uint8_t *)n - 4, &prefix_vt, 4);
     /* From here on the program is called. The record info's AddRef has no lock and can change the array: after it only the cells
      * are read again, as on Windows; c has the rest. */
     if (c.ri) {
@@ -1963,16 +1998,18 @@ static WINAPI HRESULT tt_SafeArrayCopy(SAFEARRAY *psa, SAFEARRAY **out)
         ((IRecordInfo **)n)[-1] = c.ri;
     }
     if (c.pv) {
+        USHORT now_dims = 0;
+        if (!sa_probe_desc(psa, false, &now_dims)) { tt_SafeArrayDestroy(n); return E_INVALIDARG; }
         if ((hr = tt_SafeArrayAllocData(n)) >= 0) {
             SaHold hold(psa, c.feat & FADF_CALLS_);
-            const SaCells d = sa_cells(n, dims), now = sa_cells(psa, dims);
+            const SaCells d = sa_cells(n, dims), now = sa_cells(psa, now_dims);
             c.pv = now.pv;
             c.n = now.n < d.n ? now.n : d.n;
             hr = hold.full ? E_UNEXPECTED_ : sa_copy_cells(c, d, true);
         }
         if (hr < 0) { tt_SafeArrayDestroy(n); return hr; }
     }
-    *out = n;
+    if (!tt_poke(out, n)) { tt_SafeArrayDestroy(n); return E_INVALIDARG; }
     return S_OK;
 }
 /* only the rightmost (most significant, stored first) bound can change */
@@ -2033,7 +2070,11 @@ static WINAPI HRESULT tt_SafeArraySetRecordInfo(SAFEARRAY *psa, IUnknown *ri)
     SaMark m(psa, nullptr);
     if (IUnknown *old = *slot) variant_unk_release_ms(old);
     if (ri) hr = variant_unk_addref_ms(ri);
-    *slot = hr >= 0 ? ri : NULL;
+    IUnknown *next = hr >= 0 ? ri : NULL;
+    if (!tt_poke(slot, next)) {
+        if (next) variant_unk_release_ms(next);
+        hr = E_INVALIDARG;
+    }
     if (m.end()) sa_free_descriptor(psa);
     return hr;
 }
@@ -2043,9 +2084,12 @@ static WINAPI HRESULT tt_SafeArrayGetRecordInfo(SAFEARRAY *psa, IUnknown **ri)
     IUnknown *u = ((IUnknown **)psa)[-1];
     if (u) {
         HRESULT ahr = variant_unk_addref_ms(u);
-        if (ahr < 0) { *ri = NULL; return ahr; }
+        if (ahr < 0) { tt_poke(ri, (IUnknown *)NULL); return ahr; }
     }
-    *ri = u;
+    if (!tt_poke(ri, u)) {
+        if (u) variant_unk_release_ms(u);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 

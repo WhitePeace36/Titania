@@ -3163,10 +3163,13 @@ static void sio_on_thread_gone(tt_thread *t)
     if (!__atomic_load_n(&sio_on_head, __ATOMIC_ACQUIRE)) return;
     {
         tt::ScopedLock l(sio_on_lock);
-        for (tt_sio_on *w = sio_on_head; w; w = w->next) {
+        for (tt_sio_on *w = sio_on_head, *next; w; w = next) {
+            next = w->next;
             if (w->t != t) continue;
-            if (w->prev) w->prev->next = w->next; else sio_on_head = w->next;
-            if (w->next) w->next->prev = w->prev;
+            if (w->prev) w->prev->next = next; else sio_on_head = next;
+            if (next) next->prev = w->prev;
+            w->prev = w->next = nullptr;
+            w->t = nullptr;
         }
     }
     sio_out_wake();
@@ -3431,15 +3434,50 @@ static WINAPI __attribute__((noinline, cold)) BOOL ov_result_diag(HANDLE h, OVER
            (unsigned long)(uintptr_t)int_out, (unsigned)gle);
     return ret;
 }
-static WINAPI TT_NOSP BOOL tt_GetOverlappedResultEx(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL alertable)
+static WINAPI __attribute__((noinline)) BOOL ov_result_ex_slow(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL alertable)
 {
     if (__builtin_expect(tt_debug >= 1, 0)) return ov_result_diag(h, ov, n, ms, alertable, true);
     return ov_result(h, ov, n, ms, alertable, true);
 }
+static WINAPI __attribute__((noinline)) BOOL ov_result_slow(HANDLE h, OVERLAPPED_ *ov, DWORD *n, BOOL wait)
+{
+    DWORD ms = wait ? 0xFFFFFFFFu : 0u;
+    if (__builtin_expect(tt_debug >= 1, 0)) return ov_result_diag(h, ov, n, ms, FALSE, false);
+    return ov_result(h, ov, n, ms, FALSE, false);
+}
+static WINAPI TT_NOSP BOOL tt_GetOverlappedResultEx(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL alertable)
+{
+    if (__builtin_expect(tt_debug <= 0 && ov && n, 1)) {
+        ULONG_PTR cur = __atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(cur != ST_PENDING, 1)) {
+            if (__builtin_expect((!ms || ((uintptr_t)h & 1)) && (int32_t)(DWORD)cur >= 0, 1)) {
+                *n = (DWORD)__atomic_load_n(&ov->InternalHigh, __ATOMIC_RELAXED);
+                tt_set_last_error(0);
+                return TRUE;
+            }
+        } else if (!ms) {
+            tt_set_last_error(996 /* ERROR_IO_INCOMPLETE */);
+            return FALSE;
+        }
+    }
+    return ov_result_ex_slow(h, ov, n, ms, alertable);
+}
 static WINAPI TT_NOSP BOOL tt_GetOverlappedResult(HANDLE h, OVERLAPPED_ *ov, DWORD *n, BOOL wait)
 {
-    if (__builtin_expect(tt_debug >= 1, 0)) return ov_result_diag(h, ov, n, wait ? 0xFFFFFFFF : 0, FALSE, false);
-    return ov_result(h, ov, n, wait ? 0xFFFFFFFF : 0, FALSE, false);
+    if (__builtin_expect(tt_debug <= 0 && ov && n, 1)) {
+        ULONG_PTR cur = __atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(cur != ST_PENDING, 1)) {
+            if (__builtin_expect((int32_t)(DWORD)cur >= 0, 1)) {
+                *n = (DWORD)__atomic_load_n(&ov->InternalHigh, __ATOMIC_RELAXED);
+                tt_set_last_error(0);
+                return TRUE;
+            }
+        } else if (!wait) {
+            tt_set_last_error(996 /* ERROR_IO_INCOMPLETE */);
+            return FALSE;
+        }
+    }
+    return ov_result_slow(h, ov, n, wait);
 }
 
 /* ================================================================== ntdll */

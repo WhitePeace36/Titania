@@ -345,6 +345,7 @@ void tt_com_revoke_apartment(long apt)
     if (!tt_com_has_any_apartment()) com_unload_all_servers();
 }
 
+static WINAPI HRESULT tt_CoRevokeClassObject(DWORD cookie);
 static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *obj, DWORD ctx, DWORD flags, DWORD *cookie)
 {
     long apt = tt_com_apartment();
@@ -354,7 +355,7 @@ static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *
     GUID local_clsid;
     if (!tt_peek_copy(&local_clsid, clsid, sizeof(local_clsid)) || !tt_mem_writable(cookie, sizeof(DWORD))) return E_INVALIDARG;
     if (!tt_probe_com_iface(obj, 3, true)) return E_INVALIDARG;
-    *cookie = 0;
+    if (!tt_poke(cookie, (DWORD)0)) return E_INVALIDARG;
     if (flags & REGCLS_MULTIPLEUSE) ctx |= CLSCTX_INPROC_SERVER;   /* MULTIPLEUSE implies in-process use */
     { tt::AppCall app; obj->AddRef(); }
     DWORD k = 0;
@@ -372,7 +373,10 @@ static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *
         tt_rpc_server_start();
     }
     if (publish) orpc::publish_class(local_clsid, true);
-    *cookie = k;
+    if (!tt_poke(cookie, k)) {
+        tt_CoRevokeClassObject(k);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_CoRevokeClassObject(DWORD cookie)
@@ -2024,7 +2028,7 @@ public:
     {
         if (!obj || !name || !cookie || (flags & ~3u /* ROTFLAGS_REGISTRATIONKEEPSALIVE | ALLOWANYCLIENT */)) return E_INVALIDARG;
         if (!tt_mem_writable(cookie, sizeof(*cookie))) return E_POINTER;
-        *cookie = 0;
+        if (!tt_poke(cookie, (DWORD)0)) return E_INVALIDARG;
         if (!tt_probe_com_iface(obj, 3, true) || !tt_probe_com_iface(name, 23, true)) return E_INVALIDARG;
         IMoniker *reduced = nullptr;
         FILETIME ft = {};

@@ -14,6 +14,7 @@
  */
 #include "ws2_32_internal.h"
 #include "util/code_ptr.h"
+#include "util/leaf.h"
 #include "util/guest_copy.h"
 #include "util/poll_eintr.h"
 #include "util/vm_known.h"
@@ -785,7 +786,7 @@ static WINAPI int tt_WSACleanup(void)
 /* Winsock calls before WSAStartup or after the last WSACleanup fail with WSANOTINITIALISED, as on
  * Windows (bug: they worked, hiding app bugs that fail on Windows) */
 bool tt_ws2::not_started() { if (__builtin_expect(__atomic_load_n(&wsa_started, __ATOMIC_RELAXED) > 0, 1)) return false; set_wsa(WSANOTINITIALISED); return true; }
-static WINAPI int tt_WSAGetLastError(void) { return (int)tt_get_last_error(); }
+static WINAPI int tt_WSAGetLastError(void) { TT_LEAF(); return (int)tt_get_last_error(); }
 static WINAPI void tt_WSASetLastError(int e) { set_wsa(e); }
 
 

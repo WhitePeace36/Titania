@@ -4240,6 +4240,7 @@ struct PropSysStoreFactoryTearOff final : IDelayedPropertyStoreFactory {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
         *ppv = nullptr;
         if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+        GUID target = read_guid(riid);
         if (pUnkFactory) {
             if (!tt_probe_com_iface(pUnkFactory, 3, true)) return E_INVALIDARG_;
             ICreateObject *co = nullptr;
@@ -4253,15 +4254,21 @@ struct PropSysStoreFactoryTearOff final : IDelayedPropertyStoreFactory {
                     co_undo.end();
                 }
                 tt::com_release_safe(co);
-                if (hr >= 0 && *ppv) return hr;
-                *ppv = nullptr;
+                void *got = nullptr;
+                if (hr >= 0 && tt_peek_ptr(ppv, &got) && got) return hr;
+                if (!tt_poke(ppv, (void *)nullptr)) return E_POINTER_;
             }
         }
         auto *s = new (std::nothrow) MemoryPropertyStore();
         if (!s) return E_OUTOFMEMORY_;
         if (!(flags & 2u /* GPS_READWRITE */)) s->set_persist_flags(1u);
-        HRESULT hr = s->QueryInterface(*riid, ppv);
+        void *res = nullptr;
+        HRESULT hr = s->QueryInterface(target, &res);
         s->Release();
+        if (hr >= 0 && !tt_poke(ppv, res)) {
+            if (res) tt::com_release_safe(static_cast<tt::IUnknown *>(res));
+            return E_POINTER_;
+        }
         return hr;
     }
     HRESULT WINAPI GetPropertyStoreForKeys(const PROPERTYKEY *rgKeys, UINT cKeys, DWORD flags, const GUID *riid, void **ppv) override
@@ -4612,12 +4619,8 @@ public:
 
 }   /* namespace */
 
-static WINAPI HRESULT tt_PSCreatePropertyStoreFromPropertySetStorage(tt::IUnknown *ppss, DWORD grfMode, const GUID *riid, void **ppv)
+static HRESULT ps_create_store_from_pss(tt::IUnknown *ppss, DWORD grfMode, const GUID &target, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
-    *ppv = nullptr;
-    if (!tt_probe_com_iface(ppss, 3, true) || !riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG_;
-    GUID target = read_guid(riid);
     IPropertySetStorage_ps *pss = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = ppss->QueryInterface(IID_IPropertySetStorage_ps, (void **)&pss); }
@@ -4628,9 +4631,23 @@ static WINAPI HRESULT tt_PSCreatePropertyStoreFromPropertySetStorage(tt::IUnknow
     }
     PropSetStoreAdapter *store = new (std::nothrow) PropSetStoreAdapter(pss, grfMode);
     if (!store) { tt::com_release_safe(pss); return E_OUTOFMEMORY_; }
-    hr = store->QueryInterface(target, ppv);
+    void *res = nullptr;
+    hr = store->QueryInterface(target, &res);
     store->Release();
+    if (hr >= 0 && !tt_poke(ppv, res)) {
+        if (res) tt::com_release_safe(static_cast<tt::IUnknown *>(res));
+        return E_POINTER_;
+    }
     return hr;
+}
+
+static WINAPI HRESULT tt_PSCreatePropertyStoreFromPropertySetStorage(tt::IUnknown *ppss, DWORD grfMode, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
+    *ppv = nullptr;
+    if (!tt_probe_com_iface(ppss, 3, true) || !riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG_;
+    GUID target = read_guid(riid);
+    return ps_create_store_from_pss(ppss, grfMode, target, ppv);
 }
 
 static WINAPI HRESULT tt_PSCreatePropertyStoreFromObject(tt::IUnknown *punk, DWORD grfMode, const GUID *riid, void **ppv)
@@ -4659,15 +4676,16 @@ static WINAPI HRESULT tt_PSCreatePropertyStoreFromObject(tt::IUnknown *punk, DWO
     if (target == IID_IPropertyStoreCache_ || target == IID_INamedPropertyStore_) {
         HRESULT hr;
         { tt::AppCall app; hr = punk->QueryInterface(target, ppv); }
-        if (hr >= 0 && *ppv) return S_OK;
-        *ppv = nullptr;
+        void *got = nullptr;
+        if (hr >= 0 && tt_peek_ptr(ppv, &got) && got) return S_OK;
+        if (!tt_poke(ppv, (void *)nullptr)) return E_POINTER_;
     }
 
     IPropertySetStorage_ps *pss = nullptr;
     { tt::AppCall app; qhr = punk->QueryInterface(IID_IPropertySetStorage_ps, (void **)&pss); }
     if (qhr >= 0 && pss) {
         tt::UnwindUndo pss_undo(static_cast<void *>(pss), ps_com_rel);
-        HRESULT hr = tt_PSCreatePropertyStoreFromPropertySetStorage(pss, grfMode, riid, ppv);
+        HRESULT hr = ps_create_store_from_pss(pss, grfMode, target, ppv);
         pss_undo.end();
         tt::com_release_safe(pss);
         return hr;
@@ -6098,6 +6116,7 @@ static WINAPI HRESULT tt_PSCreateMultiplexPropertyStore(tt::IUnknown **prgpunkSt
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG_;
+    GUID target = read_guid(riid);
     if (cStores) {
         if (!prgpunkStores) return E_INVALIDARG_;
         if (cStores > 4096u) return E_OUTOFMEMORY_;
@@ -6113,11 +6132,14 @@ static WINAPI HRESULT tt_PSCreateMultiplexPropertyStore(tt::IUnknown **prgpunkSt
     constexpr DWORD kMaxMultiplexProps = 65536u;
     DWORD total_added = 0;
     for (DWORD i = 0; i < cStores; i++) {
-        if (!prgpunkStores[i]) continue;
-        if (!tt_probe_com_slots(prgpunkStores[i], { 0 }, false)) return E_INVALIDARG_;
+        void *store_raw = nullptr;
+        if (!tt_peek_ptr(prgpunkStores + i, &store_raw)) return E_INVALIDARG_;
+        tt::IUnknown *store_unk = static_cast<tt::IUnknown *>(store_raw);
+        if (!store_unk) continue;
+        if (!tt_probe_com_slots(store_unk, { 0 }, false)) return E_INVALIDARG_;
         IPropertyStore_ *ps = nullptr;
         HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall app; qhr = prgpunkStores[i]->QueryInterface(IID_IPropertyStore_, (void **)&ps); }
+        { tt::AppCall app; qhr = store_unk->QueryInterface(IID_IPropertyStore_, (void **)&ps); }
         if (qhr >= 0 && ps) {
             refs.hold(ps, ps_com_rel);
             if (tt_probe_com_slots(ps, { 3, 4, 5 }, false)) {
@@ -6153,7 +6175,13 @@ static WINAPI HRESULT tt_PSCreateMultiplexPropertyStore(tt::IUnknown **prgpunkSt
             refs.undo(ps);
         }
     }
-    return m->QueryInterface(*riid, ppv);
+    void *res = nullptr;
+    HRESULT hr = m->QueryInterface(target, &res);
+    if (hr >= 0 && !tt_poke(ppv, res)) {
+        if (res) tt::com_release_safe(static_cast<tt::IUnknown *>(res));
+        return E_POINTER_;
+    }
+    return hr;
 }
 
 static WINAPI HRESULT tt_PSCreateDelayedMultiplexPropertyStore(DWORD flags, void *pdpsf, const DWORD *rgStoreIds,

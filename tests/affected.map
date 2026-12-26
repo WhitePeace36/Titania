@@ -15802,3 +15802,13 @@ src/win32u_ext.cpp                   ^test_fcap_pepdb_1440\b
 src/shortcuts.cpp                    ^test_fcap_pepdb_1440\b
 src/esent.cpp                        ^test_fcap_pepdb_1440\b
 tests/test_fcap_pepdb_1440.c         ^test_fcap_pepdb_1440\b
+# test_h16_sib_p127_1440: Hunt-16 Sibling Pack P127 (registry, oleaut32, iocp, ws2_32, threadpool, ole32_ext, com_runtime, propsys)
+tests/test_h16_sib_p127_1440.c       ^test_h16_sib_p127_1440\b
+src/registry.cpp                     ^test_h16_sib_p127_1440\b
+src/oleaut32.cpp                     ^test_h16_sib_p127_1440\b
+src/iocp.cpp                         ^test_h16_sib_p127_1440\b
+src/ws2_32.cpp                       ^test_h16_sib_p127_1440\b
+src/threadpool.cpp                   ^test_h16_sib_p127_1440\b
+src/ole32_ext.cpp                    ^test_h16_sib_p127_1440\b
+src/com_runtime.cpp                  ^test_h16_sib_p127_1440\b
+src/propsys.cpp                      ^test_h16_sib_p127_1440\b

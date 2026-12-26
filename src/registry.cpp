@@ -25,6 +25,7 @@
 #include "titania.h"
 #include <new>
 #include "util/handle_rights.h"
+#include "util/unwind_undo.h"
 #include "nt_io.h"
 #include "util/reg_name.h"
 #include "util/reg_internal.h"
@@ -580,8 +581,29 @@ uint32_t reg_lock_drops = 0;             /* LEAK-6: threads currently holding a 
 uint32_t deferred_free_n = 0;
 std::vector<Key *> deferred_free;        /* protected by watches_lock; freed under RegLock when reg_lock_drops == 0 */
 struct RegDropGuard {
-    RegDropGuard() { __atomic_add_fetch(&reg_lock_drops, 1, __ATOMIC_ACQ_REL); }
-    ~RegDropGuard() { __atomic_sub_fetch(&reg_lock_drops, 1, __ATOMIC_ACQ_REL); }
+    alignas(tt::UnwindUndo) unsigned char undo_buf_[sizeof(tt::UnwindUndo)];
+    bool has_undo_ = false;
+    __attribute__((always_inline)) RegDropGuard()
+    {
+        if (tt_thread_has_teb()) {
+            new (undo_buf_) tt::UnwindUndo(nullptr, [](void *p) {
+                if (p) __atomic_sub_fetch(&reg_lock_drops, 1, __ATOMIC_ACQ_REL);
+            }, /*at_end=*/true, /*record=*/false);
+            has_undo_ = true;
+        }
+        tt_nosuspend_enter();
+        __atomic_add_fetch(&reg_lock_drops, 1, __ATOMIC_ACQ_REL);
+        if (has_undo_) reinterpret_cast<tt::UnwindUndo *>(undo_buf_)->held(&reg_lock_drops);
+        tt_nosuspend_leave();
+    }
+    __attribute__((always_inline)) ~RegDropGuard()
+    {
+        tt_nosuspend_enter();
+        if (has_undo_) reinterpret_cast<tt::UnwindUndo *>(undo_buf_)->end();
+        __atomic_sub_fetch(&reg_lock_drops, 1, __ATOMIC_ACQ_REL);
+        tt_nosuspend_leave();
+        if (has_undo_) reinterpret_cast<tt::UnwindUndo *>(undo_buf_)->~UnwindUndo();
+    }
     RegDropGuard(const RegDropGuard &) = delete;
     RegDropGuard &operator=(const RegDropGuard &) = delete;
 };
@@ -1900,13 +1922,11 @@ void hive_lock(int hive, bool exclusive)
             tt_nosuspend_enter();
             pthread_mutex_lock(&h.compact_mu);
             reg_unlock();
-            tt_nosuspend_enter();
             tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
             while ((exclusive && h.compacting) || h.flock_busy ||
                    (h.ex_owner_valid && !pthread_equal(h.ex_owner, self)))
                 pthread_cond_wait(&h.compact_cv, &h.compact_mu);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-            tt_nosuspend_leave();
             pthread_mutex_unlock(&h.compact_mu);
             tt_nosuspend_leave();
             reg_wrlock();
@@ -4022,11 +4042,9 @@ void ensure_loaded()
         RegDropGuard dg;
         pthread_mutex_lock(&reg.init_mu);
         reg_unlock();
-        tt_nosuspend_enter();
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
         while (reg.init_busy) pthread_cond_wait(&reg.init_cv, &reg.init_mu);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        tt_nosuspend_leave();
         pthread_mutex_unlock(&reg.init_mu);
         tt_nosuspend_leave();
         reg_wrlock();
