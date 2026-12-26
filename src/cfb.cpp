@@ -13,8 +13,35 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
+#include <new>
 #include <stdlib.h>
 #include <string.h>
+
+namespace {
+template <class U>
+struct TrySharedAlloc {
+    using value_type = U;
+    void *buf;
+    explicit TrySharedAlloc(void *b) noexcept : buf(b) {}
+    template <class V> TrySharedAlloc(const TrySharedAlloc<V> &o) noexcept : buf(o.buf) {}
+    U *allocate(size_t n) noexcept {
+        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64 bytes");
+        static_assert(alignof(U) <= alignof(void *), "shared_ptr control block over-aligned");
+        return n == 1 ? static_cast<U *>(buf) : nullptr;
+    }
+    void deallocate(U *p, size_t) noexcept { free(p); }
+    template <class V> bool operator==(const TrySharedAlloc<V> &o) const noexcept { return buf == o.buf; }
+    template <class V> bool operator!=(const TrySharedAlloc<V> &o) const noexcept { return buf != o.buf; }
+};
+template <class T, class... Args>
+std::shared_ptr<T> try_shared(Args &&...args) noexcept {
+    void *cb = malloc(64);
+    if (!cb) return nullptr;
+    T *p = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!p) { free(cb); return nullptr; }
+    return std::shared_ptr<T>(p, std::default_delete<T>(), TrySharedAlloc<char>(cb));
+}
+}
 
 namespace cfb {
 
@@ -1278,8 +1305,8 @@ static bool info_meta_eq(const Info &a, const Info &b)
 static bool ov_unshare_buf(std::shared_ptr<Buf> &p)
 {
     if (!p || p.use_count() <= 1) return true;
-    auto nd = std::make_shared<Buf>();
-    if (!nd->resize(p->size())) return false;
+    auto nd = try_shared<Buf>();
+    if (!nd || !nd->resize(p->size())) return false;
     if (nd->size()) memcpy(nd->data(), p->data(), nd->size());
     p = std::move(nd);
     return true;
@@ -1356,7 +1383,11 @@ HRESULT Overlay::create(uint32_t p, const ustr &name, uint8_t type, uint32_t *ou
     c.inf.name = name; c.inf.type = type;
     if (type == T_STORAGE) c.inf.ctime = c.inf.mtime = filetime_now();
     c.up = p; c.loaded = true; c.dirty = true; c.gen = gen_next++;
-    if (type == T_STREAM) { c.own = true; c.data = std::make_shared<Buf>(); }
+    if (type == T_STREAM) {
+        c.own = true;
+        c.data = try_shared<Buf>();
+        if (!c.data) return STG_E_INSUFFICIENTMEMORY;
+    }
     nodes.push_back(std::move(c));
     *out = (uint32_t)nodes.size() - 1;
     nodes[p].kids.push_back(*out);
@@ -1419,8 +1450,8 @@ HRESULT Overlay::cow(uint32_t n)
     if (nodes[n].own) return S_OK;
     const uint64_t sz = nodes[n].inf.size;
     const uint32_t bn = nodes[n].b;
-    auto d = std::make_shared<Buf>();
-    if (!d->resize(sz)) return STG_E_INSUFFICIENTMEMORY;
+    auto d = try_shared<Buf>();
+    if (!d || !d->resize(sz)) return STG_E_INSUFFICIENTMEMORY;
     size_t got = 0;
     HRESULT hr = sz ? base->read(bn, 0, d->data(), d->size(), &got) : S_OK;
     if (hr < 0) return hr;
@@ -1454,7 +1485,8 @@ HRESULT Overlay::set_size(uint32_t n, uint64_t size)
     if (!nodes[n].own && size < nodes[n].inf.size) {
         /* shrinking: copy only what stays */
         const uint32_t bn = nodes[n].b;
-        auto d = std::make_shared<Buf>();
+        auto d = try_shared<Buf>();
+        if (!d) return STG_E_INSUFFICIENTMEMORY;
         if (!d->resize(size)) return STG_E_MEDIUMFULL;
         size_t got = 0;
         HRESULT hr = size ? base->read(bn, 0, d->data(), d->size(), &got) : S_OK;

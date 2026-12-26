@@ -46,7 +46,34 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <new>
 #include <set>
+
+namespace {
+template <class U>
+struct TrySharedAlloc {
+    using value_type = U;
+    void *buf;
+    explicit TrySharedAlloc(void *b) noexcept : buf(b) {}
+    template <class V> TrySharedAlloc(const TrySharedAlloc<V> &o) noexcept : buf(o.buf) {}
+    U *allocate(size_t n) noexcept {
+        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64 bytes");
+        static_assert(alignof(U) <= alignof(void *), "shared_ptr control block over-aligned");
+        return n == 1 ? static_cast<U *>(buf) : nullptr;
+    }
+    void deallocate(U *p, size_t) noexcept { free(p); }
+    template <class V> bool operator==(const TrySharedAlloc<V> &o) const noexcept { return buf == o.buf; }
+    template <class V> bool operator!=(const TrySharedAlloc<V> &o) const noexcept { return buf != o.buf; }
+};
+template <class T, class... Args>
+std::shared_ptr<T> try_shared(Args &&...args) noexcept {
+    void *cb = malloc(64);
+    if (!cb) return nullptr;
+    T *p = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!p) { free(cb); return nullptr; }
+    return std::shared_ptr<T>(p, std::default_delete<T>(), TrySharedAlloc<char>(cb));
+}
+}
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -124,7 +151,7 @@ struct tt_dirwatch {
     bool known = false;            /* blind: state is what they were like. Not at the first look, which says "enumerate again": what changed since the call is not known */
     uint64_t state = 0;
     /* one thread at a time reads and handles the events (lock order: drain -> dw_lock); outlives the watch for the others */
-    std::shared_ptr<dw_drain> drain = std::make_shared<dw_drain>();
+    std::shared_ptr<dw_drain> drain;
     std::string root;
     std::string at;                /* the same directory for the kernel, also when one above it gets another name */
     int at_fd = -1;                /* what at goes through; only with subtree */
@@ -1376,6 +1403,8 @@ static tt_dirwatch *watch_build(const char *root, int fd, bool subtree, DWORD fi
     if (!start()) return nullptr;
     tt_dirwatch *w = new (std::nothrow) tt_dirwatch();
     if (!w) return nullptr;
+    w->drain = try_shared<dw_drain>();
+    if (!w->drain) { delete w; return nullptr; }
     pthread_mutex_lock(&dw_lock);
     const bool joined = instance_join_locked(w);
     pthread_mutex_unlock(&dw_lock);

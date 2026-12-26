@@ -38,6 +38,30 @@
 
 namespace {
 
+template <class U>
+struct TrySharedAlloc {
+    using value_type = U;
+    void *buf;
+    explicit TrySharedAlloc(void *b) noexcept : buf(b) {}
+    template <class V> TrySharedAlloc(const TrySharedAlloc<V> &o) noexcept : buf(o.buf) {}
+    U *allocate(size_t n) noexcept {
+        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64 bytes");
+        static_assert(alignof(U) <= alignof(void *), "shared_ptr control block over-aligned");
+        return n == 1 ? static_cast<U *>(buf) : nullptr;
+    }
+    void deallocate(U *p, size_t) noexcept { free(p); }
+    template <class V> bool operator==(const TrySharedAlloc<V> &o) const noexcept { return buf == o.buf; }
+    template <class V> bool operator!=(const TrySharedAlloc<V> &o) const noexcept { return buf != o.buf; }
+};
+template <class T, class... Args>
+std::shared_ptr<T> try_shared(Args &&...args) noexcept {
+    void *cb = malloc(64);
+    if (!cb) return nullptr;
+    T *p = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!p) { free(cb); return nullptr; }
+    return std::shared_ptr<T>(p, std::default_delete<T>(), TrySharedAlloc<char>(cb));
+}
+
 /* ================================================================== common helpers */
 
 template <class F>
@@ -1007,7 +1031,8 @@ static MMRESULT_ acm_stream_open(AcmCodecKind k, LPARAM lp1)
     if (!acm_codec_pair_ok(k, s, d)) return ACMERR_NOTPOSSIBLE_;
     if (si.fdwOpen & ACM_STREAMOPENF_QUERY_) return MMSYSERR_NOERROR_;
 
-    auto st = std::make_shared<AcmDrvStream>();
+    auto st = try_shared<AcmDrvStream>();
+    if (!st) return MMSYSERR_NOMEM_;
     st->kind = k;
     st->src = s;
     st->dst = d;

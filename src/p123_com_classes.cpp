@@ -47,7 +47,34 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <new>
 #include <string>
+
+namespace {
+template <class U>
+struct TrySharedAlloc {
+    using value_type = U;
+    void *buf;
+    explicit TrySharedAlloc(void *b) noexcept : buf(b) {}
+    template <class V> TrySharedAlloc(const TrySharedAlloc<V> &o) noexcept : buf(o.buf) {}
+    U *allocate(size_t n) noexcept {
+        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64 bytes");
+        static_assert(alignof(U) <= alignof(void *), "shared_ptr control block over-aligned");
+        return n == 1 ? static_cast<U *>(buf) : nullptr;
+    }
+    void deallocate(U *p, size_t) noexcept { free(p); }
+    template <class V> bool operator==(const TrySharedAlloc<V> &o) const noexcept { return buf == o.buf; }
+    template <class V> bool operator!=(const TrySharedAlloc<V> &o) const noexcept { return buf != o.buf; }
+};
+template <class T, class... Args>
+std::shared_ptr<T> try_shared(Args &&...args) noexcept {
+    void *cb = malloc(64);
+    if (!cb) return nullptr;
+    T *p = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!p) { free(cb); return nullptr; }
+    return std::shared_ptr<T>(p, std::default_delete<T>(), TrySharedAlloc<char>(cb));
+}
+}
 #include <unordered_map>
 #include <vector>
 
@@ -3605,7 +3632,7 @@ static std::shared_ptr<XmlNode> build_xml_elem(xmlNodePtr node)
     if (!node) return nullptr;
     if (node->type == XML_ELEMENT_NODE) {
         std::u16string tag = node->name ? ascii_upper_u16(tt_utf8_to_u16((const char *)node->name, strlen((const char *)node->name))) : u"";
-        auto el = std::shared_ptr<XmlNode>(new (std::nothrow) XmlNode(0 /* XMLELEMTYPE_ELEMENT */, std::move(tag)));
+        auto el = try_shared<XmlNode>(0 /* XMLELEMTYPE_ELEMENT */, std::move(tag));
         if (!el) return nullptr;
         for (xmlAttrPtr a = node->properties; a; a = a->next) {
             if (!a->name) continue;
@@ -3618,11 +3645,11 @@ static std::shared_ptr<XmlNode> build_xml_elem(xmlNodePtr node)
         for (xmlNodePtr c = node->children; c; c = c->next) {
             if (c->type == XML_PI_NODE) {
                 std::u16string ptag = c->name ? ascii_upper_u16(tt_utf8_to_u16((const char *)c->name, strlen((const char *)c->name))) : u"";
-                auto pi = std::shared_ptr<XmlNode>(new (std::nothrow) XmlNode(5 /* XMLELEMTYPE_PI */, std::move(ptag)));
+                auto pi = try_shared<XmlNode>(5 /* XMLELEMTYPE_PI */, std::move(ptag));
                 if (pi) el->append_child_node(pi);
                 if (c->content && c->content[0]) {
                     std::u16string ptxt = tt_utf8_to_u16((const char *)c->content, strlen((const char *)c->content));
-                    auto tx = std::shared_ptr<XmlNode>(new (std::nothrow) XmlNode(1 /* XMLELEMTYPE_TEXT */, u""));
+                    auto tx = try_shared<XmlNode>(1 /* XMLELEMTYPE_TEXT */, u"");
                     if (tx) { tx->set_text_direct(ptxt); el->append_child_node(tx); }
                 }
                 continue;
@@ -3642,14 +3669,14 @@ static std::shared_ptr<XmlNode> build_xml_elem(xmlNodePtr node)
             }
             if (all_ws) return nullptr;
         }
-        auto el = std::shared_ptr<XmlNode>(new (std::nothrow) XmlNode(1 /* XMLELEMTYPE_TEXT */, u""));
+        auto el = try_shared<XmlNode>(1 /* XMLELEMTYPE_TEXT */, u"");
         if (!el) return nullptr;
         el->set_text_direct(txt);
         return el;
     }
     if (node->type == XML_COMMENT_NODE) {
         std::u16string txt = node->content ? tt_utf8_to_u16((const char *)node->content, strlen((const char *)node->content)) : u"";
-        auto el = std::shared_ptr<XmlNode>(new (std::nothrow) XmlNode(2 /* XMLELEMTYPE_COMMENT */, u""));
+        auto el = try_shared<XmlNode>(2 /* XMLELEMTYPE_COMMENT */, u"");
         if (!el) return nullptr;
         el->set_text_direct(txt);
         return el;
@@ -3657,7 +3684,7 @@ static std::shared_ptr<XmlNode> build_xml_elem(xmlNodePtr node)
     if (node->type == XML_PI_NODE) {
         std::u16string tag = node->name ? ascii_upper_u16(tt_utf8_to_u16((const char *)node->name, strlen((const char *)node->name))) : u"";
         std::u16string txt = node->content ? tt_utf8_to_u16((const char *)node->content, strlen((const char *)node->content)) : u"";
-        auto el = std::shared_ptr<XmlNode>(new (std::nothrow) XmlNode(5 /* XMLELEMTYPE_PI */, std::move(tag)));
+        auto el = try_shared<XmlNode>(5 /* XMLELEMTYPE_PI */, std::move(tag));
         if (!el) return nullptr;
         el->set_text_direct(txt);
         return el;
@@ -4305,7 +4332,7 @@ public:
             if (!safe_read_wstr(v1.bstrVal, &tag)) return E_INVALIDARG;
             tag = ascii_upper_u16(tag);
         }
-        auto node = std::shared_ptr<XmlNode>(new (std::nothrow) XmlNode(t, std::move(tag)));
+        auto node = try_shared<XmlNode>(t, std::move(tag));
         if (!node) return E_OUTOFMEMORY;
         auto *el = new (std::nothrow) XmlElemObj(std::move(node));
         if (!el) return E_OUTOFMEMORY;

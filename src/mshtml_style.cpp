@@ -15,6 +15,32 @@
 #include <new>
 #include <unordered_map>
 
+namespace {
+template <class U>
+struct TrySharedAlloc {
+    using value_type = U;
+    void *buf;
+    explicit TrySharedAlloc(void *b) noexcept : buf(b) {}
+    template <class V> TrySharedAlloc(const TrySharedAlloc<V> &o) noexcept : buf(o.buf) {}
+    U *allocate(size_t n) noexcept {
+        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64 bytes");
+        static_assert(alignof(U) <= alignof(void *), "shared_ptr control block over-aligned");
+        return n == 1 ? static_cast<U *>(buf) : nullptr;
+    }
+    void deallocate(U *p, size_t) noexcept { free(p); }
+    template <class V> bool operator==(const TrySharedAlloc<V> &o) const noexcept { return buf == o.buf; }
+    template <class V> bool operator!=(const TrySharedAlloc<V> &o) const noexcept { return buf != o.buf; }
+};
+template <class T, class... Args>
+std::shared_ptr<T> try_shared(Args &&...args) noexcept {
+    void *cb = malloc(64);
+    if (!cb) return nullptr;
+    T *p = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!p) { free(cb); return nullptr; }
+    return std::shared_ptr<T>(p, std::default_delete<T>(), TrySharedAlloc<char>(cb));
+}
+}
+
 namespace tt_mshtml {
 
 #define ST_GUID(name, d1, d2, d3, b0, b1, b2, b3, b4, b5, b6, b7) \
@@ -1156,7 +1182,7 @@ struct CssStyleStore {
 
 std::shared_ptr<CssStyleStore> tt_mshtml_create_style_store()
 {
-    return std::shared_ptr<CssStyleStore>(new (std::nothrow) CssStyleStore());
+    return try_shared<CssStyleStore>();
 }
 
 void tt_mshtml_style_store_sync_from_attr(const std::shared_ptr<CssStyleStore> &store,

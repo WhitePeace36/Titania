@@ -17,7 +17,34 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
+#include <new>
 #include <string>
+
+namespace {
+template <class U>
+struct TrySharedAlloc {
+    using value_type = U;
+    void *buf;
+    explicit TrySharedAlloc(void *b) noexcept : buf(b) {}
+    template <class V> TrySharedAlloc(const TrySharedAlloc<V> &o) noexcept : buf(o.buf) {}
+    U *allocate(size_t n) noexcept {
+        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64 bytes");
+        static_assert(alignof(U) <= alignof(void *), "shared_ptr control block over-aligned");
+        return n == 1 ? static_cast<U *>(buf) : nullptr;
+    }
+    void deallocate(U *p, size_t) noexcept { free(p); }
+    template <class V> bool operator==(const TrySharedAlloc<V> &o) const noexcept { return buf == o.buf; }
+    template <class V> bool operator!=(const TrySharedAlloc<V> &o) const noexcept { return buf != o.buf; }
+};
+template <class T, class... Args>
+std::shared_ptr<T> try_shared(Args &&...args) noexcept {
+    void *cb = malloc(64);
+    if (!cb) return nullptr;
+    T *p = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!p) { free(cb); return nullptr; }
+    return std::shared_ptr<T>(p, std::default_delete<T>(), TrySharedAlloc<char>(cb));
+}
+}
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -307,7 +334,8 @@ static std::shared_ptr<DrmXmlNode> drm_parse_xml(const std::u16string &xml)
                xml[pos] != u'\n' && xml[pos] != u'/' && xml[pos] != u'>')
             ++pos;
         if (pos == name_start) return nullptr;
-        auto node = std::make_shared<DrmXmlNode>();
+        auto node = try_shared<DrmXmlNode>();
+        if (!node) return nullptr;
         node->tag = xml.substr(name_start, pos - name_start);
         bool self_close = false;
         while (pos < n) {
@@ -841,14 +869,16 @@ static WINAPI HRESULT tt_DRMInitEnvironment(UINT eSecurityProviderType, UINT eSp
         !tt_read_guest_wstr(wszMachineCredentials, mc, kMaxDrmStr, true))
         return E_INVALIDARG;
 
-    auto env = std::make_shared<DrmEnvObj>();
+    auto env = try_shared<DrmEnvObj>();
+    if (!env) return E_OUTOFMEMORY;
     env->sec_provider_type = eSecurityProviderType;
     env->spec_type = eSpecification;
     env->sec_provider = sp.empty() ? u"SoftwareSecRep" : std::move(sp);
     env->manifest = std::move(mf);
     env->machine_creds = std::move(mc);
 
-    auto lib = std::make_shared<DrmLibObj>();
+    auto lib = try_shared<DrmLibObj>();
+    if (!lib) return E_OUTOFMEMORY;
     lib->provider = env->sec_provider;
     lib->creds = env->manifest;
     lib->spec_type = eSpecification;
@@ -1020,7 +1050,8 @@ static WINAPI HRESULT tt_DRMLoadLibrary(DRMENVHANDLE_ hEnv, UINT eSpecification,
         auto it = g_msdrm_handles.find(hEnv);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::Env)
             return E_DRM_INVALID_HANDLE_;
-        auto lib = std::make_shared<DrmLibObj>();
+        auto lib = try_shared<DrmLibObj>();
+        if (!lib) return E_OUTOFMEMORY;
         lib->provider = std::move(prov);
         lib->creds = std::move(creds);
         lib->spec_type = eSpecification;
@@ -1103,7 +1134,8 @@ static WINAPI HRESULT tt_DRMCreateEnablingPrincipal(DRMENVHANDLE_ hEnv, DRMHANDL
         if (eit == g_msdrm_handles.end() || eit->second.kind != DrmHandleKind::Env ||
             lit == g_msdrm_handles.end() || lit->second.kind != DrmHandleKind::Library)
             return E_DRM_INVALID_HANDLE_;
-        auto pr = std::make_shared<DrmPrincipalObj>();
+        auto pr = try_shared<DrmPrincipalObj>();
+        if (!pr) return E_OUTOFMEMORY;
         pr->obj_type = std::move(obj);
         pr->id_type = std::move(id_type);
         pr->id_val = std::move(id_val);
@@ -1199,7 +1231,8 @@ static WINAPI HRESULT tt_DRMCreateBoundLicense(DRMENVHANDLE_ hEnv, DRMBOUNDLICEN
     if (!parsed) return E_DRM_INVALID_LICENSE_;
 
     /* Build bound license tree with queryable right/principal/license objects & attributes */
-    auto root = std::make_shared<DrmBoundNode>();
+    auto root = try_shared<DrmBoundNode>();
+    if (!root) return E_OUTOFMEMORY;
     root->type = u"license";
     std::string chain_u8 = tt_u16_to_utf8(chain);
     root->key_seed = tt_fnv1a_64(chain_u8.data(), chain_u8.size());
@@ -1232,13 +1265,15 @@ static WINAPI HRESULT tt_DRMCreateBoundLicense(DRMENVHANDLE_ hEnv, DRMBOUNDLICEN
     if (rights.empty()) rights.push_back(u"VIEW");
 
     for (const auto &rname : rights) {
-        auto rn = std::make_shared<DrmBoundNode>();
+        auto rn = try_shared<DrmBoundNode>();
+        if (!rn) return E_OUTOFMEMORY;
         rn->type = u"right";
         rn->key_seed = root->key_seed;
         rn->attrs.emplace_back(u"name", rname);
         root->children.push_back(std::move(rn));
     }
-    auto pn = std::make_shared<DrmBoundNode>();
+    auto pn = try_shared<DrmBoundNode>();
+    if (!pn) return E_OUTOFMEMORY;
     pn->type = u"principal";
     pn->key_seed = root->key_seed;
     pn->attrs.emplace_back(u"id-type", u"Windows");
@@ -1386,7 +1421,8 @@ static HRESULT drm_create_crypto(DRMHANDLE_ hBoundLicense, WCHAR *wszRight, DRMH
             if (ait == g_msdrm_handles.end() || ait->second.kind != DrmHandleKind::Library)
                 return E_DRM_INVALID_HANDLE_;
         }
-        auto cr = std::make_shared<DrmCryptoObj>();
+        auto cr = try_shared<DrmCryptoObj>();
+        if (!cr) return E_OUTOFMEMORY;
         cr->encryptor = encryptor;
         cr->key_seed = bit->second.bound->key_seed;
         cr->right_name = std::move(right);
@@ -1515,7 +1551,8 @@ static WINAPI HRESULT tt_DRMCreateClientSession(DRMCALLBACK_ pfnCallback, UINT u
         !tt_read_guest_wstr(wszGroupID, gid, kMaxDrmStr, true))
         return E_INVALIDARG;
 
-    auto sess = std::make_shared<DrmSessionObj>();
+    auto sess = try_shared<DrmSessionObj>();
+    if (!sess) return E_OUTOFMEMORY;
     sess->is_storage = false;
     sess->callback = pfnCallback;
     sess->group_provider = std::move(gpt);
@@ -1554,7 +1591,8 @@ static WINAPI HRESULT tt_DRMCreateLicenseStorageSession(DRMENVHANDLE_ hEnv, DRMH
             lit == g_msdrm_handles.end() || lit->second.kind != DrmHandleKind::Library ||
             cit == g_msdrm_handles.end() || cit->second.kind != DrmHandleKind::ClientSession)
             return E_DRM_INVALID_HANDLE_;
-        auto st = std::make_shared<DrmSessionObj>();
+        auto st = try_shared<DrmSessionObj>();
+        if (!st) return E_OUTOFMEMORY;
         st->is_storage = true;
         st->callback = cit->second.session->callback;
         st->group_provider = cit->second.session->group_provider;
@@ -1859,7 +1897,8 @@ static WINAPI HRESULT tt_DRMCreateUser(WCHAR *wszUserName, WCHAR *wszUserId, WCH
         !tt_read_guest_wstr(wszUserId, id, kMaxDrmStr, true) ||
         !tt_read_guest_wstr(wszUserIdType, idt, kMaxDrmStr, true))
         return E_INVALIDARG;
-    auto u = std::make_shared<DrmUserObj>();
+    auto u = try_shared<DrmUserObj>();
+    if (!u) return E_OUTOFMEMORY;
     u->name = std::move(name);
     u->id = id.empty() ? u->name : std::move(id);
     u->id_type = idt.empty() ? u"Windows" : std::move(idt);
@@ -1905,7 +1944,8 @@ static WINAPI HRESULT tt_DRMCreateRight(WCHAR *wszRightName, SYSTEMTIME_ *pstFro
     if (!tt_read_guest_wstr(wszRightName, name, kMaxDrmStr, false) || name.empty()) return E_INVALIDARG;
     if (cExtendedInfo > 256u) return E_INVALIDARG;
 
-    auto r = std::make_shared<DrmRightObj>();
+    auto r = try_shared<DrmRightObj>();
+    if (!r) return E_OUTOFMEMORY;
     r->name = std::move(name);
     if (!drm_read_opt_systime(pstFrom, &r->from, &r->has_from) ||
         !drm_read_opt_systime(pstUntil, &r->until, &r->has_until))
@@ -1988,7 +2028,8 @@ static WINAPI HRESULT tt_DRMCreateIssuanceLicense(SYSTEMTIME_ *pstTimeFrom, SYST
                                                    DRMHANDLE_ hBoundLicense, DRMPUBHANDLE_ *phIssuanceLicense)
 {
     if (!phIssuanceLicense || !tt_mem_writable(phIssuanceLicense, sizeof(DRMPUBHANDLE_))) return E_INVALIDARG;
-    auto il = std::make_shared<DrmIssuanceObj>();
+    auto il = try_shared<DrmIssuanceObj>();
+    if (!il) return E_OUTOFMEMORY;
     if (!drm_read_opt_systime(pstTimeFrom, &il->from, &il->has_from) ||
         !drm_read_opt_systime(pstTimeUntil, &il->until, &il->has_until))
         return E_DRM_INVALID_TIMEINFO_;

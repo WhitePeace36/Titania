@@ -38,6 +38,32 @@
 #include <unordered_map>
 #include <vector>
 
+namespace {
+template <class U>
+struct TrySharedAlloc {
+    using value_type = U;
+    void *buf;
+    explicit TrySharedAlloc(void *b) noexcept : buf(b) {}
+    template <class V> TrySharedAlloc(const TrySharedAlloc<V> &o) noexcept : buf(o.buf) {}
+    U *allocate(size_t n) noexcept {
+        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64 bytes");
+        static_assert(alignof(U) <= alignof(void *), "shared_ptr control block over-aligned");
+        return n == 1 ? static_cast<U *>(buf) : nullptr;
+    }
+    void deallocate(U *p, size_t) noexcept { free(p); }
+    template <class V> bool operator==(const TrySharedAlloc<V> &o) const noexcept { return buf == o.buf; }
+    template <class V> bool operator!=(const TrySharedAlloc<V> &o) const noexcept { return buf != o.buf; }
+};
+template <class T, class... Args>
+std::shared_ptr<T> try_shared(Args &&...args) noexcept {
+    void *cb = malloc(64);
+    if (!cb) return nullptr;
+    T *p = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!p) { free(cb); return nullptr; }
+    return std::shared_ptr<T>(p, std::default_delete<T>(), TrySharedAlloc<char>(cb));
+}
+}
+
 extern int tt_dbg_vsnprintf(char *buf, size_t size, const char *fmt, const void *args);
 
 #ifdef __x86_64__
@@ -2330,7 +2356,8 @@ static WINAPI HRESULT tt_LdapOpenObject2(const WCHAR *szDomainName, const WCHAR 
     (void)szDn; (void)pCredentials;
     if (!ppLdapHandle || !tt_mem_writable(ppLdapHandle, sizeof(*ppLdapHandle))) return E_POINTER_;
     *ppLdapHandle = nullptr;
-    auto sp = std::make_shared<AdsLdpSession>();
+    auto sp = try_shared<AdsLdpSession>();
+    if (!sp) return E_OUTOFMEMORY_;
     if (szServerName) read_wstr(szServerName, sp->server, 512);
     if (szDomainName) read_wstr(szDomainName, sp->domain, 512);
     if (sp->server.empty()) sp->server = sp->domain.empty() ? local_computer_dns() : sp->domain;
@@ -2626,7 +2653,8 @@ static WINAPI HRESULT tt_LdapSearchExtS(void *hLdap, const WCHAR *base, ULONG sc
     std::u16string b, f;
     if (base) read_wstr(base, b, 16384);
     if (filter) read_wstr(filter, f, 16384);
-    auto m = std::make_unique<AdsLdapMsg>();
+    std::unique_ptr<AdsLdapMsg> m(new (std::nothrow) AdsLdapMsg());
+    if (!m) return E_OUTOFMEMORY_;
     m->results = run_session_search(*sp, b, scope, f, attrs, attrsonly);
     if (sizelimit && m->results.size() > sizelimit) m->results.resize(sizelimit);
     *res = store_msg(std::move(m));
@@ -2828,7 +2856,8 @@ static WINAPI HRESULT tt_LdapSearchInitPage(void *hLdap, const WCHAR *base, ULON
     std::u16string b, f;
     if (base) read_wstr(base, b, 16384);
     if (filter) read_wstr(filter, f, 16384);
-    auto ps = std::make_unique<AdsPageSearch>();
+    std::unique_ptr<AdsPageSearch> ps(new (std::nothrow) AdsPageSearch());
+    if (!ps) return E_OUTOFMEMORY_;
     ps->ld = sp;
     ps->all_results = run_session_search(*sp, b, scope, f, attrs, attrsonly);
     if (sizelimit && ps->all_results.size() > sizelimit) ps->all_results.resize(sizelimit);
@@ -2862,7 +2891,8 @@ static WINAPI HRESULT tt_LdapGetNextPageS(void *hLdap, void *hSearch, void *time
     } else {
         size_t take = page_size ? std::min<size_t>(page_size, ps.all_results.size() - ps.offset)
                                 : (ps.all_results.size() - ps.offset);
-        m = std::make_unique<AdsLdapMsg>();
+        m.reset(new (std::nothrow) AdsLdapMsg());
+        if (!m) { pthread_mutex_unlock(&g_ldap_mu); return E_OUTOFMEMORY_; }
         m->results.assign(ps.all_results.begin() + ps.offset, ps.all_results.begin() + ps.offset + take);
         ps.offset += take;
     }
@@ -2895,7 +2925,8 @@ static WINAPI HRESULT tt_LdapFirstEntry(void *hLdap, void *res, void **ppEntry)
         pthread_mutex_unlock(&g_ldap_mu);
         return S_OK_;
     }
-    auto cur = std::make_unique<AdsLdapEntryCursor>();
+    std::unique_ptr<AdsLdapEntryCursor> cur(new (std::nothrow) AdsLdapEntryCursor());
+    if (!cur) { pthread_mutex_unlock(&g_ldap_mu); return E_OUTOFMEMORY_; }
     cur->msg = it->second.get();
     cur->index = 0;
     void *key = cur.get();
@@ -2917,7 +2948,8 @@ static WINAPI HRESULT tt_LdapNextEntry(void *hLdap, void *pEntry, void **ppNextE
         pthread_mutex_unlock(&g_ldap_mu);
         return S_OK_;
     }
-    auto cur = std::make_unique<AdsLdapEntryCursor>();
+    std::unique_ptr<AdsLdapEntryCursor> cur(new (std::nothrow) AdsLdapEntryCursor());
+    if (!cur) { pthread_mutex_unlock(&g_ldap_mu); return E_OUTOFMEMORY_; }
     cur->msg = it->second->msg;
     cur->index = it->second->index + 1;
     void *key = cur.get();
@@ -2976,7 +3008,8 @@ static WINAPI HRESULT tt_LdapFirstAttribute(void *hLdap, void *pEntry, void **pp
         pthread_mutex_unlock(&g_ldap_mu);
         return S_OK_;
     }
-    auto iter = std::make_unique<AdsAttrIter>();
+    std::unique_ptr<AdsAttrIter> iter(new (std::nothrow) AdsAttrIter());
+    if (!iter) { pthread_mutex_unlock(&g_ldap_mu); return E_OUTOFMEMORY_; }
     for (const auto &akv : e->attrs) iter->names.push_back(akv.second.first);
     std::u16string first = iter->names[0];
     iter->next_idx = 1;
@@ -3311,7 +3344,8 @@ static std::shared_ptr<SchemaCacheObj> get_or_create_schema(const std::u16string
         pthread_mutex_unlock(&g_schema_mu);
         return sp;
     }
-    auto sp = std::make_shared<SchemaCacheObj>();
+    auto sp = try_shared<SchemaCacheObj>();
+    if (!sp) { pthread_mutex_unlock(&g_schema_mu); return nullptr; }
     sp->server = key;
     g_schemas_by_server[key] = sp;
     g_schemas[sp.get()] = sp;
@@ -3326,6 +3360,7 @@ static WINAPI HRESULT tt_SchemaOpen(const WCHAR *szServer, void **phSchema, void
     std::u16string srv;
     if (szServer) read_wstr(szServer, srv, 512);
     auto sp = get_or_create_schema(srv, true);
+    if (!sp) return E_OUTOFMEMORY_;
     *phSchema = sp.get();
     return S_OK_;
 }
@@ -3600,6 +3635,7 @@ static WINAPI HRESULT tt_ADsCreateAttributeDefinition(const WCHAR *pszAttrName, 
     if (!pszAttrName || !read_wstr(pszAttrName, name, 256) || name.empty() || !pAttrDef)
         return E_INVALIDARG_;
     auto sp = get_or_create_schema(u"localhost");
+    if (!sp) return E_OUTOFMEMORY_;
     pthread_mutex_lock(&sp->mu);
     for (const auto &p : sp->props) {
         if (u16_ieq(p.name, name)) {
@@ -3618,6 +3654,7 @@ static WINAPI HRESULT tt_ADsWriteAttributeDefinition(const WCHAR *pszAttrName, c
     if (!pszAttrName || !read_wstr(pszAttrName, name, 256) || name.empty() || !pAttrDef)
         return E_INVALIDARG_;
     auto sp = get_or_create_schema(u"localhost");
+    if (!sp) return E_OUTOFMEMORY_;
     pthread_mutex_lock(&sp->mu);
     for (auto &p : sp->props) {
         if (u16_ieq(p.name, name)) {
@@ -3636,6 +3673,7 @@ static WINAPI HRESULT tt_ADsDeleteAttributeDefinition(const WCHAR *pszAttrName)
     if (!pszAttrName || !read_wstr(pszAttrName, name, 256) || name.empty())
         return E_INVALIDARG_;
     auto sp = get_or_create_schema(u"localhost");
+    if (!sp) return E_OUTOFMEMORY_;
     pthread_mutex_lock(&sp->mu);
     auto it = std::find_if(sp->props.begin(), sp->props.end(),
                            [&](const auto &p) { return u16_ieq(p.name, name); });
@@ -3654,6 +3692,7 @@ static WINAPI HRESULT tt_ADsCreateClassDefinition(const WCHAR *pszClassName, con
     if (!pszClassName || !read_wstr(pszClassName, name, 256) || name.empty() || !pClassDef)
         return E_INVALIDARG_;
     auto sp = get_or_create_schema(u"localhost");
+    if (!sp) return E_OUTOFMEMORY_;
     pthread_mutex_lock(&sp->mu);
     for (const auto &c : sp->classes) {
         if (u16_ieq(c.name, name)) {
@@ -3672,6 +3711,7 @@ static WINAPI HRESULT tt_ADsWriteClassDefinition(const WCHAR *pszClassName, cons
     if (!pszClassName || !read_wstr(pszClassName, name, 256) || name.empty() || !pClassDef)
         return E_INVALIDARG_;
     auto sp = get_or_create_schema(u"localhost");
+    if (!sp) return E_OUTOFMEMORY_;
     pthread_mutex_lock(&sp->mu);
     for (auto &c : sp->classes) {
         if (u16_ieq(c.name, name)) {
@@ -3690,6 +3730,7 @@ static WINAPI HRESULT tt_ADsDeleteClassDefinition(const WCHAR *pszClassName)
     if (!pszClassName || !read_wstr(pszClassName, name, 256) || name.empty())
         return E_INVALIDARG_;
     auto sp = get_or_create_schema(u"localhost");
+    if (!sp) return E_OUTOFMEMORY_;
     pthread_mutex_lock(&sp->mu);
     auto it = std::find_if(sp->classes.begin(), sp->classes.end(),
                            [&](const auto &c) { return u16_ieq(c.name, name); });
@@ -3717,6 +3758,7 @@ static WINAPI HRESULT tt_ADsEnumAttributes(const WCHAR *szServer, const WCHAR *s
     std::u16string srv;
     if (szServer) read_wstr(szServer, srv, 512);
     auto sp = get_or_create_schema(srv);
+    if (!sp) return E_OUTOFMEMORY_;
     std::vector<std::u16string> snap;
     pthread_mutex_lock(&sp->mu);
     snap.reserve(sp->props.size());
@@ -3742,6 +3784,7 @@ static WINAPI HRESULT tt_ADsEnumClasses(WCHAR **pClassNames, DWORD dwNumClasses,
         !tt_mem_writable(pdwNumRet, sizeof(DWORD)))
         return E_POINTER_;
     auto sp = get_or_create_schema(u"localhost");
+    if (!sp) return E_OUTOFMEMORY_;
     std::vector<std::u16string> snap;
     pthread_mutex_lock(&sp->mu);
     snap.reserve(sp->classes.size());
@@ -3936,8 +3979,10 @@ static WINAPI HRESULT tt_ADSIOpenDSObject(const WCHAR *pszDNName, const WCHAR *p
         dn = path;
     }
 
-    auto obj = std::make_unique<AdsiObjectHandle>();
-    obj->sess = std::make_shared<AdsLdpSession>();
+    std::unique_ptr<AdsiObjectHandle> obj(new (std::nothrow) AdsiObjectHandle());
+    if (!obj) return E_OUTOFMEMORY_;
+    obj->sess = try_shared<AdsLdpSession>();
+    if (!obj->sess) return E_OUTOFMEMORY_;
     obj->sess->server = srv.empty() ? local_computer_dns() : srv;
     obj->sess->port = port;
     obj->ads_path = path;
@@ -4227,7 +4272,8 @@ static WINAPI HRESULT tt_ADSIExecuteSearch(void *hDSObject, const WCHAR *pszSear
         attr_ptrs.push_back(nullptr);
     }
 
-    auto sh = std::make_unique<AdsSearchHandle>();
+    std::unique_ptr<AdsSearchHandle> sh(new (std::nothrow) AdsSearchHandle());
+    if (!sh) return E_OUTOFMEMORY_;
     sh->ld = sess;
     sh->prefs = prefs;
     sh->rows = run_session_search(*sess, base, prefs.dwSearchScope, filt,
@@ -4416,7 +4462,8 @@ static WINAPI HRESULT tt_ADsHelperGetCurrentRowMessage(void *hSearchHandle, void
         return E_INVALIDARG_;
     }
     void *ld = sp.get();
-    auto m = std::make_unique<AdsLdapMsg>();
+    std::unique_ptr<AdsLdapMsg> m(new (std::nothrow) AdsLdapMsg());
+    if (!m) { pthread_mutex_unlock(&g_ldap_mu); return E_OUTOFMEMORY_; }
     m->results.push_back(it->second->rows[(size_t)it->second->cur_row]);
     pthread_mutex_unlock(&g_ldap_mu);
     if (ppLdapHandle && tt_mem_writable(ppLdapHandle, sizeof(*ppLdapHandle))) *ppLdapHandle = ld;
@@ -4633,7 +4680,8 @@ static WINAPI HRESULT tt_ADsExecuteSearch(void *hLdap, const WCHAR *szPath, cons
         }
         attr_ptrs.push_back(nullptr);
     }
-    auto sh = std::make_unique<AdsSearchHandle>();
+    std::unique_ptr<AdsSearchHandle> sh(new (std::nothrow) AdsSearchHandle());
+    if (!sh) return E_OUTOFMEMORY_;
     sh->ld = sp;
     tt_LdapInitializeSearchPreferences(&sh->prefs, TRUE);
     sh->rows = run_session_search(*sp, base, 2 /* SUBTREE */, filt,

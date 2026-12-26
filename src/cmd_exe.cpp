@@ -22,7 +22,34 @@
 #include "util/find_end.h"
 #include <deque>
 #include <memory>
+#include <new>
 #include <algorithm>
+
+namespace {
+template <class U>
+struct TrySharedAlloc {
+    using value_type = U;
+    void *buf;
+    explicit TrySharedAlloc(void *b) noexcept : buf(b) {}
+    template <class V> TrySharedAlloc(const TrySharedAlloc<V> &o) noexcept : buf(o.buf) {}
+    U *allocate(size_t n) noexcept {
+        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64 bytes");
+        static_assert(alignof(U) <= alignof(void *), "shared_ptr control block over-aligned");
+        return n == 1 ? static_cast<U *>(buf) : nullptr;
+    }
+    void deallocate(U *p, size_t) noexcept { free(p); }
+    template <class V> bool operator==(const TrySharedAlloc<V> &o) const noexcept { return buf == o.buf; }
+    template <class V> bool operator!=(const TrySharedAlloc<V> &o) const noexcept { return buf != o.buf; }
+};
+template <class T, class... Args>
+std::shared_ptr<T> try_shared(Args &&...args) noexcept {
+    void *cb = malloc(64);
+    if (!cb) return nullptr;
+    T *p = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!p) { free(cb); return nullptr; }
+    return std::shared_ptr<T>(p, std::default_delete<T>(), TrySharedAlloc<char>(cb));
+}
+}
 #include <atomic>
 #include <signal.h>
 #include <string.h>
@@ -3149,7 +3176,8 @@ bool load_batch(Ctx &c, const ws &file, const ws &invoked, const ws &args, IO io
     c.file = full_path(file);
     ws t;
     if (!read_text_file(c.file, t, nullptr, GetConsoleCP_()())) { fail(io, u"The batch file cannot be found.\n"); return false; }
-    auto lines = std::make_shared<std::vector<ws>>();
+    auto lines = try_shared<std::vector<ws>>();
+    if (!lines) return false;
     for (size_t b = 0; b < t.size(); ) {
         size_t e = t.find_first_of(u"\r\n", b);
         if (e == ws::npos) e = t.size();

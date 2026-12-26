@@ -14513,3 +14513,19 @@ src/user32_misc.cpp                  ^test_h14_sibp6_p1_1440\b
 src/kernel32_console_vdm_ext.cpp     ^test_h14_sibp6_p1_1440\b
 src/kernelbase_nls_ext.cpp           ^test_h14_sibp6_p1_1440\b
 tests/test_h14_sibp6_p1_1440.c       ^test_h14_sibp6_p1_1440\b
+# test_h14_sibs6c_1440: Hunt-14 P6 COM/Satellite/Sys (SIB-H14P6A-OLEAUT-VCT + SIB-P6-13/14)
+src/oleaut32.cpp                     ^test_h14_sibs6c_1440\b
+src/p3_nobuiltin_b.cpp               ^test_h14_sibs6c_1440\b
+src/p123_com_classes.cpp             ^test_h14_sibs6c_1440\b
+src/p4_doc_satellites.cpp            ^test_h14_sibs6c_1440\b
+src/p3_adsldpc.cpp                   ^test_h14_sibs6c_1440\b
+src/dssenh.cpp                       ^test_h14_sibs6c_1440\b
+src/cfb.cpp                          ^test_h14_sibs6c_1440\b
+src/profile.cpp                      ^test_h14_sibs6c_1440\b
+src/propsheet.cpp                    ^test_h14_sibs6c_1440\b
+src/mshtml_style.cpp                 ^test_h14_sibs6c_1440\b
+src/mm_drivers.cpp                   ^test_h14_sibs6c_1440\b
+src/cmd_exe.cpp                      ^test_h14_sibs6c_1440\b
+src/dirwatch.cpp                     ^test_h14_sibs6c_1440\b
+src/rstrtmgr.cpp                     ^test_h14_sibs6c_1440\b
+tests/test_h14_sibs6c_1440.c         ^test_h14_sibs6c_1440\b

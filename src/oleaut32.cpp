@@ -723,6 +723,43 @@ HRESULT tt_ole_bstr_from_cy(CY_ c, LCID l, BSTR *o);
 WINAPI HRESULT tt_ole_dec_from_r8(double v, DECIMAL_ *o);
 HRESULT tt_ole_dec_from_i8(LONGLONG v, DECIMAL_ *o);
 HRESULT tt_ole_dec_from_cy(CY_ c, DECIMAL_ *o);
+static bool variant_owns_res(VARTYPE vt)
+{
+    if (vt & VT_BYREF) return false;
+    return (vt & VT_ARRAY) || vt == VT_BSTR || vt == VT_UNKNOWN || vt == VT_DISPATCH || vt == VT_RECORD;
+}
+static bool variant_may_call_guest(VARTYPE vt)
+{
+    if (vt & VT_BYREF) return false;
+    return (vt & VT_ARRAY) || vt == VT_UNKNOWN || vt == VT_DISPATCH || vt == VT_RECORD;
+}
+static void variant_heap_clear_delete(void *p)
+{
+    VARIANT *v = static_cast<VARIANT *>(p);
+    VARIANT tmp = *v;
+    delete v;
+    tt_VariantClear(&tmp);
+}
+static __attribute__((noinline)) HRESULT variant_replace_dst(VARIANT *dst, VARIANT *val)
+{
+    if (!variant_owns_res(val->vt) || !variant_may_call_guest(dst->vt)) {
+        HRESULT hr = tt_VariantClear(dst);
+        if (hr < 0) tt_VariantClear(val);
+        else { *dst = *val; val->vt = VT_EMPTY; }
+        return hr;
+    }
+    VARIANT *hv = new (std::nothrow) VARIANT;
+    if (!hv) { tt_VariantClear(val); return E_OUTOFMEMORY; }
+    *hv = *val;
+    val->vt = VT_EMPTY;
+    tt::UnwindUndo hv_undo(hv, variant_heap_clear_delete);
+    HRESULT hr = tt_VariantClear(dst);
+    hv_undo.end();
+    if (hr < 0) { variant_heap_clear_delete(hv); return hr; }
+    *dst = *hv;
+    delete hv;
+    return S_OK;
+}
 extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *src, LCID lcid, USHORT flags, VARTYPE vt)
 {
     if (!dst || !src) return E_INVALIDARG;
@@ -733,7 +770,7 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
     HRESULT hr = tt_VariantCopyInd(&s, src);                     /* also makes dst == src safe */
     if (hr < 0) return hr;
     VARIANT r; tt_VariantInit(&r); r.vt = vt;
-    if (s.vt == vt) { hr = tt_VariantClear(dst); if (hr < 0) tt_VariantClear(&s); else *dst = s; return hr; }
+    if (s.vt == vt) return variant_replace_dst(dst, &s);
     if (s.vt == VT_DISPATCH && vt != VT_UNKNOWN) {   /* an object converts through its value property (DISPID_VALUE) */
         VARIANT v; tt_VariantInit(&v);
         DISPPARAMS dp = {};
@@ -751,7 +788,21 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
         }
         if (hr < 0) return DISP_E_TYPEMISMATCH;
         /* one level only: an object whose value is an object again converts to nothing */
-        hr = v.vt == VT_DISPATCH || v.vt == VT_UNKNOWN ? DISP_E_TYPEMISMATCH : tt_VariantChangeTypeEx(dst, &v, lcid, flags, vt);
+        if (v.vt == VT_DISPATCH || v.vt == VT_UNKNOWN) {
+            tt_VariantClear(&v);
+            return DISP_E_TYPEMISMATCH;
+        }
+        if (variant_owns_res(v.vt)) {
+            VARIANT *hv = new (std::nothrow) VARIANT;
+            if (!hv) { tt_VariantClear(&v); return E_OUTOFMEMORY; }
+            *hv = v;
+            tt::UnwindUndo hv_undo(hv, variant_heap_clear_delete);
+            hr = tt_VariantChangeTypeEx(dst, hv, lcid, flags, vt);
+            hv_undo.end();
+            variant_heap_clear_delete(hv);
+            return hr;
+        }
+        hr = tt_VariantChangeTypeEx(dst, &v, lcid, flags, vt);
         tt_VariantClear(&v);
         return hr;
     }
@@ -763,10 +814,7 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
         if (len && s.bstrVal) memcpy(sa->pvData, s.bstrVal, len);
         r.parray = sa;
         tt_VariantClear(&s);
-        hr = tt_VariantClear(dst);
-        if (hr < 0) { tt_VariantClear(&r); return hr; }
-        *dst = r;
-        return S_OK;
+        return variant_replace_dst(dst, &r);
     }
     if (vt & (VT_BYREF | VT_ARRAY | VT_VECTOR)) { tt_VariantClear(&s); return DISP_E_TYPEMISMATCH; }
     if (s.vt == VT_NULL) { tt_VariantClear(&s); return vt == VT_NULL ? S_OK : DISP_E_TYPEMISMATCH; }
@@ -867,7 +915,20 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
         if (s.vt == VT_UNKNOWN || s.vt == VT_DISPATCH) {
             if (!s.punkVal) r.punkVal = NULL;
             else if (!tt_probe_com_iface(s.punkVal, 3, true)) hr = DISP_E_TYPEMISMATCH;
-            else { tt::AppCall app; hr = s.punkVal->QueryInterface(vt == VT_DISPATCH ? IID_IDispatch_ : IID_IUnknown_, (void **)&r.punkVal); }
+            else {
+                IUnknown *punk = s.punkVal;
+                s.punkVal = nullptr; s.vt = VT_EMPTY;
+                tt::UnwindUndo punk_undo(static_cast<void *>(punk), [](void *p) { variant_unk_release_ms(static_cast<IUnknown *>(p)); });
+                { tt::AppCall app; hr = punk->QueryInterface(vt == VT_DISPATCH ? IID_IDispatch_ : IID_IUnknown_, (void **)&r.punkVal); }
+                punk_undo.end();
+                if (hr >= 0 && r.punkVal) {
+                    tt::UnwindUndo out_undo(static_cast<void *>(r.punkVal), [](void *p) { variant_unk_release_ms(static_cast<IUnknown *>(p)); });
+                    variant_unk_release_ms(punk);
+                    out_undo.end();
+                } else {
+                    variant_unk_release_ms(punk);
+                }
+            }
             if (hr < 0) hr = DISP_E_TYPEMISMATCH;
         } else hr = DISP_E_TYPEMISMATCH;
         break;
@@ -875,10 +936,7 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
     }
     tt_VariantClear(&s);
     if (hr < 0) return hr;
-    hr = tt_VariantClear(dst);
-    if (hr < 0) { tt_VariantClear(&r); return hr; }
-    *dst = r;
-    return S_OK;
+    return variant_replace_dst(dst, &r);
 }
 
 /* Var*From* helpers games and launchers use, as thin wrappers over VariantChangeType */

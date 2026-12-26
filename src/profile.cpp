@@ -28,6 +28,33 @@
 #include "util/file_save.h"
 #include "util/rwlock.h"
 #include "util/str_conv.h"
+#include <new>
+
+namespace {
+template <class U>
+struct TrySharedAlloc {
+    using value_type = U;
+    void *buf;
+    explicit TrySharedAlloc(void *b) noexcept : buf(b) {}
+    template <class V> TrySharedAlloc(const TrySharedAlloc<V> &o) noexcept : buf(o.buf) {}
+    U *allocate(size_t n) noexcept {
+        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64 bytes");
+        static_assert(alignof(U) <= alignof(void *), "shared_ptr control block over-aligned");
+        return n == 1 ? static_cast<U *>(buf) : nullptr;
+    }
+    void deallocate(U *p, size_t) noexcept { free(p); }
+    template <class V> bool operator==(const TrySharedAlloc<V> &o) const noexcept { return buf == o.buf; }
+    template <class V> bool operator!=(const TrySharedAlloc<V> &o) const noexcept { return buf != o.buf; }
+};
+template <class T, class... Args>
+std::shared_ptr<T> try_shared(Args &&...args) noexcept {
+    void *cb = malloc(64);
+    if (!cb) return nullptr;
+    T *p = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!p) { free(cb); return nullptr; }
+    return std::shared_ptr<T>(p, std::default_delete<T>(), TrySharedAlloc<char>(cb));
+}
+}
 #include <sys/stat.h>
 #include <wctype.h>
 #include <atomic>
@@ -276,12 +303,12 @@ static void ensure_index(ini_file &f);
 
 static std::shared_ptr<const ini_file> empty_ini_snap()
 {
-    static const auto empty = [] {
-        auto p = std::make_shared<ini_file>();
-        p->indexed = true;
-        return std::shared_ptr<const ini_file>(std::move(p));
+    static const ini_file empty_val = [] {
+        ini_file f;
+        f.indexed = true;
+        return f;
     }();
-    return empty;
+    return std::shared_ptr<const ini_file>(std::shared_ptr<const ini_file>(), &empty_val);
 }
 static bool ini_fresh(const ini_file &f, const struct stat &st)
 {
@@ -316,7 +343,8 @@ static std::shared_ptr<IniEntry> get_or_create_entry(const std::string &key)
         if (victim == ini_cache.end()) break;
         ini_cache.erase(victim);
     }
-    auto e = std::make_shared<IniEntry>();
+    auto e = try_shared<IniEntry>();
+    if (!e) return nullptr;
     e->last_use.store(now, std::memory_order_relaxed);
     ini_cache.emplace(key, e);
     return e;
@@ -490,6 +518,7 @@ static std::shared_ptr<const ini_file> load_read(const ws &file)
         if (snap && ini_fresh(*snap, st)) return snap;
     } else {
         entry = get_or_create_entry(key);
+        if (!entry) return empty_ini_snap();
     }
     tt::ScopedLock io(entry->io_mu);
     uint64_t gen0 = 0;
@@ -516,7 +545,8 @@ static std::shared_ptr<const ini_file> load_read(const ws &file)
     if (locked) tt_flock_unlock_ns(fileno(fp));
     fclose(fp);
     data.resize(got);
-    auto nf = std::make_shared<ini_file>();
+    auto nf = try_shared<ini_file>();
+    if (!nf) return empty_ini_snap();
     parse_file_data(*nf, data, st2);
     {
         tt::ScopedWrLock wr(ini_rwlock);
