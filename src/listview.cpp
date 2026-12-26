@@ -2872,8 +2872,12 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0200: {   /* WM_MOUSEMOVE: track hover/leave and drag threshold */
         if (v->ex & (0x0008 | 0x0040 | 0x0080 /* LVS_EX_TRACKSELECT | ONECLICKACTIVATE | TWOCLICKACTIVATE */)) {
             UI("user32", TrackMouseEvent, BOOL (WINAPI *)(void *));
-            struct { DWORD cb, flags; HWND hwnd; DWORD hover; } tme = { sizeof tme, 2 /* TME_LEAVE */, h, v->hover_time };
-            TrackMouseEvent_(&tme);
+            struct Tme { DWORD cb, flags; HWND hwnd; DWORD hover; };
+            tt::GuestScratch<Tme> tme;
+            if (tme) {
+                *tme.get() = { sizeof(Tme), 2 /* TME_LEAVE */, h, v->hover_time };
+                TrackMouseEvent_(tme.get());
+            }
         }
         if (get_capture() == h && valid(v, v->down_item) && !v->dragging) {
             int dx = (short)UI_LOWORD(lp) - v->down.x, dy = (short)UI_HIWORD(lp) - v->down.y;

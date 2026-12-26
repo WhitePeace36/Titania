@@ -378,22 +378,28 @@ struct StdIdentityHandler final : tt::IUnknown {
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !safe_read_range(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || (!outer && *piid == IID_IStdIdentity_)) {
+        GUID giid;
+        memcpy(&giid, piid, sizeof(GUID));
+        if (giid == IID_IUnknown || (!outer && giid == IID_IStdIdentity_)) {
             AddRef();
             *out = static_cast<tt::IUnknown *>(this);
             return S_OK;
         }
-        if (*piid == IID_IMarshal_ || (outer && *piid == IID_IStdIdentity_)) {
-            if (outer) {
-                if (!tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
-                tt::AppCall app;
-                outer->AddRef();
-            } else {
-                AddRef();
-            }
-            *out = (*piid == IID_IMarshal_)
+        if (giid == IID_IMarshal_ || (outer && giid == IID_IStdIdentity_)) {
+            void *res = (giid == IID_IMarshal_)
                 ? static_cast<void *>(static_cast<IMarshal_ *>(&marshal_tearoff))
                 : static_cast<void *>(static_cast<tt::IUnknown *>(&marshal_tearoff));
+            if (outer) {
+                if (!tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
+                { tt::AppCall app; outer->AddRef(); }
+                if (!tt_poke(out, res)) {
+                    tt_com_safe_release(outer);
+                    return E_POINTER;
+                }
+            } else {
+                AddRef();
+                *out = res;
+            }
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -604,22 +610,28 @@ struct AggIdHandler final : tt::IUnknown {
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !safe_read_range(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || (!outer && *piid == IID_IStdIdentity_)) {
+        GUID giid;
+        memcpy(&giid, piid, sizeof(GUID));
+        if (giid == IID_IUnknown || (!outer && giid == IID_IStdIdentity_)) {
             AddRef();
             *out = static_cast<tt::IUnknown *>(this);
             return S_OK;
         }
-        if (*piid == IID_IMarshal_ || (outer && *piid == IID_IStdIdentity_)) {
-            if (outer) {
-                if (!tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
-                tt::AppCall app;
-                outer->AddRef();
-            } else {
-                AddRef();
-            }
-            *out = (*piid == IID_IMarshal_)
+        if (giid == IID_IMarshal_ || (outer && giid == IID_IStdIdentity_)) {
+            void *res = (giid == IID_IMarshal_)
                 ? static_cast<void *>(static_cast<IMarshal_ *>(&marshal_tearoff))
                 : static_cast<void *>(static_cast<tt::IUnknown *>(&marshal_tearoff));
+            if (outer) {
+                if (!tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
+                { tt::AppCall app; outer->AddRef(); }
+                if (!tt_poke(out, res)) {
+                    tt_com_safe_release(outer);
+                    return E_POINTER;
+                }
+            } else {
+                AddRef();
+                *out = res;
+            }
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -1995,10 +2007,24 @@ static WINAPI HRESULT tt_InternalCoRegisterDisconnectCallback(const GUID *riid, 
         }
     }
     if (!added) {
-        { tt::AppCall app; pUnk->Release(); }
+        tt_com_safe_release(pUnk);
         return E_OUTOFMEMORY;
     }
-    *ppvCookie = (void *)cid;
+    if (!tt_poke(ppvCookie, (void *)cid)) {
+        tt::IUnknown *drop = nullptr;
+        {
+            tt::ScopedLock l(g_state_lock);
+            for (size_t i = 0; i < g_disconnect_cookies.size(); i++) {
+                if (g_disconnect_cookies[i].cookie_id == cid) {
+                    drop = g_disconnect_cookies[i].punk;
+                    g_disconnect_cookies.erase(g_disconnect_cookies.begin() + (long)i);
+                    break;
+                }
+            }
+        }
+        if (drop) tt_com_safe_release(drop);
+        return E_POINTER;
+    }
     return S_OK;
 }
 

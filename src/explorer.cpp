@@ -18,6 +18,7 @@
 #include "titania.h"
 #include "com.h"
 #include "proclist.h"
+#include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
@@ -1032,10 +1033,16 @@ public:
             if (d) {
                 tt::UnwindUndo undo_snap(snap, [](void *p) { static_cast<ExpDispRef *>(p)->drop(); });
                 { tt::AppCall app; d->AddRef(); }
+                if (!tt_poke_copy(o, &d, sizeof d)) {
+                    tt::com_release_safe(d);
+                    undo_snap.end();
+                    snap->drop();
+                    return E_POINTER;
+                }
                 undo_snap.end();
             }
             snap->drop();
-            if (d) { *o = d; return S_OK; }
+            if (d) return S_OK;
         }
         return S_FALSE;
     }
@@ -1058,18 +1065,34 @@ public:
                 if (!rgvar || !tt::checked_mul((size_t)celt, sizeof(VAR), &bytes) || !tt_mem_writable(rgvar, bytes))
                     return E_POINTER;
             }
+            size_t cur = pos_;
             ULONG n = 0;
-            while (n < celt && pos_ < items_.size()) {
-                memset(&rgvar[n], 0, sizeof(VAR));
-                ExpDispRef *r = items_[pos_++];
+            tt::CallRefs refs;
+            while (n < celt && cur < items_.size()) {
+                VAR v{};
+                ExpDispRef *r = items_[cur];
                 if (r && r->ptr) {
-                    { tt::AppCall app; r->ptr->AddRef(); }
-                    rgvar[n].vt = 9 /* VT_DISPATCH */;
-                    rgvar[n].p = r->ptr;
+                    IDispatch_ *d = r->ptr;
+                    { tt::AppCall app; d->AddRef(); }
+                    refs.hold(d, [](void *p) { tt::com_release_safe(static_cast<IDispatch_ *>(p)); });
+                    v.vt = 9 /* VT_DISPATCH */;
+                    v.p = d;
                 }
+                if (!tt_poke_copy(&rgvar[n], &v, sizeof(VAR))) {
+                    if (n) tt_poke_zero(rgvar, (size_t)n * sizeof(VAR));
+                    return E_POINTER;
+                }
+                cur++;
                 n++;
             }
-            if (fetched) *fetched = n;
+            if (fetched && !tt_poke_copy(fetched, &n, sizeof(n))) {
+                if (n) tt_poke_zero(rgvar, (size_t)n * sizeof(VAR));
+                return E_POINTER;
+            }
+            for (size_t i = pos_; i < cur; i++) {
+                if (items_[i] && items_[i]->ptr) refs.give(items_[i]->ptr);
+            }
+            pos_ = cur;
             return n == celt ? S_OK : S_FALSE;
         }
         HRESULT WINAPI Skip(ULONG celt) override

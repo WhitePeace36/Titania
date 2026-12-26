@@ -7345,6 +7345,7 @@ run "test_h17_aecore_1440 (Hunt-17 SIB-H17AE-1/2/3/6/9/10/11 at_end PlainLock/de
 run "test_open_sibs_1440 (kernel32_more TT_LEAF pure-leaf exports: RtlGet/SetLastWin32Error, RtlGetLastNtStatus, RtlInitString, NtQuery/SetDebugFilterState, SetSystem/LocalTime)" "TEST_OPEN_SIBS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_open_sibs_1440.exe
 run "test_h16_hdrs_1440 (Hunt-16 Shared Headers: SIB-H16CB2-19 xaudio2_internal, SIB-H16CB-4 d2d1_internal, SIB-H16CB-32 disp_table, SIB-H16IO-13 mf_ext)" "TEST_H16_HDRS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16_hdrs_1440.exe
 run "test_h16_p6cf_1440 (Hunt-16 P6C/P5A free-file fixes: H16P-14/17/18/19/20/23, H16K-16)" "TEST_H16_P6CF_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16_p6cf_1440.exe
+run "test_p128_postio_1440 (Hunt-16 Siblings: SIB-H16IO-18/22/28 post-AppCall raw writes + rollback, SIB-H16P-4/8/9 host-ptr probes)" "TEST_P128_POSTIO_1440 OK" env TITANIA_PRINT_CUPS=0 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p128_postio_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

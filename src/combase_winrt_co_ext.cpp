@@ -571,7 +571,10 @@ struct AggStdMarshalInner final : tt::IUnknown {
         if (*piid == IID_IMarshal_) {
             if (!tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
             { tt::AppCall app; outer->AddRef(); }
-            *out = &marshal_iface;
+            if (!tt_poke(out, static_cast<void *>(&marshal_iface))) {
+                tt_com_safe_release(outer);
+                return E_POINTER;
+            }
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -1591,8 +1594,12 @@ static WINAPI HRESULT tt_RoGetMatchingRestrictedErrorInfo(HRESULT hrIn, void **p
                     if (cur_hr == hrIn) {
                         /* Preserve the matching error info in the thread slot (SetRestrictedErrorInfo AddRefs) */
                         if (set_rei) set_rei(cur);
+                        if (!tt_poke(ppRestrictedErrorInfo, static_cast<void *>(cur))) {
+                            cur_undo.end();
+                            tt_com_safe_release(cur);
+                            return E_POINTER;
+                        }
                         cur_undo.end();
-                        *ppRestrictedErrorInfo = cur;
                         return S_OK;
                     }
                 }
@@ -1647,8 +1654,11 @@ static WINAPI HRESULT tt_RoInspectCapturedStackBackTrace(UINT_PTR targetErrorInf
 #if !TT_64
     if (local_hdr.frames_addr > 0xFFFFFFFFull) return E_INVALIDARG;
 #endif
-    *frameCount = local_hdr.frame_count;
-    *targetBackTraceAddress = (UINT_PTR)local_hdr.frames_addr;
+    if (!tt_poke(frameCount, local_hdr.frame_count)) return E_INVALIDARG;
+    if (!tt_poke(targetBackTraceAddress, (UINT_PTR)local_hdr.frames_addr)) {
+        tt_poke(frameCount, (UINT32)0);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -1694,7 +1704,7 @@ static WINAPI HRESULT tt_RoInspectThreadErrorInfo(UINT_PTR targetTebAddress, USH
     if (hr < 0) return hr;
     if (magic != CAPTURED_ERR_MAGIC) return E_FAIL;
 
-    *targetErrorInfoAddress = (UINT_PTR)blk;
+    if (!tt_poke(targetErrorInfoAddress, (UINT_PTR)blk)) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -1823,8 +1833,11 @@ static WINAPI HRESULT tt_WindowsInspectString(UINT_PTR targetHString, USHORT mac
 #if !TT_64
     if (buf_addr > 0xFFFFFFFFull) return E_INVALIDARG;
 #endif
-    *length = slen;
-    *targetStringAddress = (UINT_PTR)buf_addr;
+    if (!tt_poke(length, slen)) return E_INVALIDARG;
+    if (!tt_poke(targetStringAddress, (UINT_PTR)buf_addr)) {
+        tt_poke(length, (UINT32)0);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -2868,7 +2881,13 @@ static WINAPI HRESULT tt_ReleaseFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC **ppFun
             return E_INVALIDARG;
         }
         for (ULONG i = 0; i < count; i++) {
-            if (ppFuncDescs[i]) { tt::AppCall app; pTypeInfo->ReleaseFuncDesc(ppFuncDescs[i]); }
+            FUNCDESC *fd = nullptr;
+            if (!tt_peek_copy(&fd, &ppFuncDescs[i], sizeof(fd))) {
+                arr_undo.end();
+                if (found) tt_CoTaskMemFree(ppFuncDescs);
+                return E_INVALIDARG;
+            }
+            if (fd) { tt::AppCall app; pTypeInfo->ReleaseFuncDesc(fd); }
         }
     }
     /* Only CoTaskMemFree arrays tracked from GetFuncDescs (never free untrusted guest pointers) */
@@ -3136,8 +3155,11 @@ static WINAPI HRESULT tt_WindowsInspectString2(uint64_t targetHString, USHORT ma
     }
     if (slen > 0x7FFFFFF0u / sizeof(WCHAR) || (slen > 0 && buf_addr == 0))
         return E_INVALIDARG;
-    *length = slen;
-    *targetStringAddress = buf_addr;
+    if (!tt_poke(length, slen)) return E_INVALIDARG;
+    if (!tt_poke_copy(targetStringAddress, &buf_addr, sizeof(buf_addr))) {
+        tt_poke(length, (UINT32)0);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 

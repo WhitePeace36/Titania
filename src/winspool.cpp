@@ -407,18 +407,23 @@ void tt_devmode_a_to_w(const tt_devmodea *a, tt_devmodew *w)
     w->dmDriverExtra = 0;
 }
 
-static bool safe_read_devmode(const void *in, bool wide, tt_devmodew *w)
+static bool safe_read_devmode(const void *in, bool wide, tt_devmodew *w, bool clamp_user = true)
 {
     memset(w, 0, sizeof(*w));
     if (!in) return true;
-    NTSTATUS pst = 0;
+    auto readable = [&](const void *p, size_t len) -> bool {
+        if (!len) return true;
+        if (!clamp_user) return tt_mem_readable(p, len);
+        NTSTATUS pst = 0;
+        return tt_probe_read_range(p, len, &pst);
+    };
     size_t min_hdr = wide ? (offsetof(tt_devmodew, dmSize) + sizeof(WORD)) : (offsetof(tt_devmodea, dmSize) + sizeof(WORD));
-    if (!tt_probe_read_range(in, min_hdr, &pst)) return false;
+    if (!readable(in, min_hdr)) return false;
     WORD raw_sz = 0;
     memcpy(&raw_sz, (const uint8_t *)in + (wide ? offsetof(tt_devmodew, dmSize) : offsetof(tt_devmodea, dmSize)), sizeof(raw_sz));
     size_t max_sz = wide ? sizeof(tt_devmodew) : sizeof(tt_devmodea);
     size_t n = raw_sz < max_sz ? (size_t)raw_sz : max_sz;
-    if (n && !tt_probe_read_range(in, n, &pst)) return false;
+    if (n && !readable(in, n)) return false;
     if (wide) {
         memcpy(w, in, n);
         w->dmSize = (WORD)n;
@@ -510,7 +515,8 @@ bool tt_printer_devmode(const WCHAR *name, const void *in, bool wide, tt_devmode
     if (!tt_ext_default_devmode(p.name, out)) default_devmode(p, out);
     if (in) {
         tt_devmodew w;
-        if (!safe_read_devmode(in, wide, &w)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+        /* Internal callers (e.g. comdlg_print setup_proc) may pass host-heap tt_devmodew pointers (> 0x7FFEFFFF on non-LAA i386). */
+        if (!safe_read_devmode(in, wide, &w, false)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
         merge_devmode(out, &w);
     }
     return true;
@@ -1422,9 +1428,17 @@ static WINAPI BOOL tt_IsValidDevmodeA(const void *dm, size_t size) { return vali
 static int device_caps(const WCHAR *device, WORD cap, void *out, const void *devmode, bool wide)
 {
     tt_printer_desc p;
-    tt_devmodew dm;
-    if (!device || !tt_printer_find(device, &p) || !tt_printer_devmode(device, devmode, wide, &dm)) {
-        if (tt_get_last_error() != ERROR_INVALID_PARAMETER) tt_set_last_error(ERROR_INVALID_PRINTER_NAME_);
+    tt_devmodew dm, raw_dm;
+    if (!device || !tt_printer_find(device, &p)) {
+        tt_set_last_error(ERROR_INVALID_PRINTER_NAME_);
+        return -1;
+    }
+    if (devmode && !safe_read_devmode(devmode, wide, &raw_dm)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return -1;
+    }
+    if (!tt_printer_merge_devmode(device, devmode ? &raw_dm : nullptr, &dm)) {
+        tt_set_last_error(ERROR_INVALID_PRINTER_NAME_);
         return -1;
     }
     cups_queue q;

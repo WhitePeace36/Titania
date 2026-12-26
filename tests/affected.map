@@ -15767,3 +15767,13 @@ src/ntdll_nls_ext.cpp                ^test_h16_p6cf_1440\b
 src/upnp.cpp                         ^test_h16_p6cf_1440\b
 src/dwrite_analysis.cpp              ^test_h16_p6cf_1440\b
 tests/test_h16_p6cf_1440.c           ^test_h16_p6cf_1440\b
+# test_p128_postio_1440: Hunt-16 Siblings (SIB-H16IO-18/22/28, SIB-H16P-4/8/9)
+src/combase_internal_ext.cpp         ^test_p128_postio_1440\b
+src/combase_winrt_co_ext.cpp         ^test_p128_postio_1440\b
+src/explorer.cpp                     ^test_p128_postio_1440\b
+src/mapi32.cpp                       ^test_p128_postio_1440\b
+src/odbc32.cpp                       ^test_p128_postio_1440\b
+src/listview.cpp                     ^test_p128_postio_1440\b
+src/toolbar.cpp                      ^test_p128_postio_1440\b
+src/winspool.cpp                     ^test_p128_postio_1440\b
+tests/test_p128_postio_1440.c        ^test_p128_postio_1440\b

@@ -4190,7 +4190,7 @@ static bool write_driver_or_translator_reg(
 
     ++usage;
     reg_set_dword_w(h_drv, u"UsageCount", usage);
-    if (out_usage && tt_probe_write(out_usage, sizeof(DWORD))) *out_usage = usage;
+    if (out_usage && tt_mem_writable(out_usage, sizeof(DWORD))) *out_usage = usage;
 
     reg_close(h_drv);
     reg_close(h_root);
@@ -4209,7 +4209,7 @@ static bool remove_driver_or_translator_reg(const char16_t *group_key, const std
             inst_push_error(ODBC_ERROR_COMPONENT_NOT_FOUND_, u"Component not found");
             return false;
         }
-        if (out_usage && tt_probe_write(out_usage, sizeof(DWORD))) *out_usage = 0;
+        if (out_usage && tt_mem_writable(out_usage, sizeof(DWORD))) *out_usage = 0;
         return true;
     }
 
@@ -4240,7 +4240,7 @@ static bool remove_driver_or_translator_reg(const char16_t *group_key, const std
         }
     }
     reg_close(h_root);
-    if (ok && out_usage && tt_probe_write(out_usage, sizeof(DWORD))) *out_usage = usage;
+    if (ok && out_usage && tt_mem_writable(out_usage, sizeof(DWORD))) *out_usage = usage;
     return ok;
 }
 
@@ -4859,8 +4859,8 @@ static WINAPI BOOL tt_SQLInstallDriverExW(LPCWSTR lpszDriver, LPCWSTR lpszPathIn
     if (!write_driver_or_translator_reg(u"ODBC Drivers", items, path_in, out_path, lpdwUsageCount)) return FALSE;
 
     WORD len = static_cast<WORD>(out_path.size());
-    if (pcbPathOut && tt_probe_write(pcbPathOut, sizeof(WORD))) *pcbPathOut = len;
-    if (lpszPathOut && cbPathOutMax > len && tt_probe_write(lpszPathOut, (len + 1) * sizeof(WCHAR))) {
+    if (pcbPathOut && tt_mem_writable(pcbPathOut, sizeof(WORD))) *pcbPathOut = len;
+    if (lpszPathOut && cbPathOutMax > len && tt_mem_writable(lpszPathOut, static_cast<size_t>(len + 1) * sizeof(WCHAR))) {
         memcpy(lpszPathOut, out_path.data(), len * sizeof(WCHAR));
         lpszPathOut[len] = 0;
         return TRUE;
@@ -4886,8 +4886,8 @@ static WINAPI BOOL tt_SQLInstallDriverEx(LPCSTR lpszDriver, LPCSTR lpszPathIn, L
 
     std::string out_path = u16_to_a(out_path_w);
     WORD len = static_cast<WORD>(out_path.size());
-    if (pcbPathOut && tt_probe_write(pcbPathOut, sizeof(WORD))) *pcbPathOut = len;
-    if (lpszPathOut && cbPathOutMax > len && tt_probe_write(lpszPathOut, len + 1)) {
+    if (pcbPathOut && tt_mem_writable(pcbPathOut, sizeof(WORD))) *pcbPathOut = len;
+    if (lpszPathOut && cbPathOutMax > len && tt_mem_writable(lpszPathOut, static_cast<size_t>(len) + 1)) {
         memcpy(lpszPathOut, out_path.data(), len);
         lpszPathOut[len] = '\0';
         return TRUE;
@@ -4900,16 +4900,14 @@ static WINAPI BOOL tt_SQLInstallDriverW(LPCWSTR lpszInfFile, LPCWSTR lpszDriver,
 {
     inst_clear_errors();
     if (lpszInfFile) return FALSE;
-    DWORD usage = 0;
-    return tt_SQLInstallDriverExW(lpszDriver, nullptr, lpszPath, cbPathMax, pcbPathOut, 2 /* ODBC_INSTALL_COMPLETE */, &usage);
+    return tt_SQLInstallDriverExW(lpszDriver, nullptr, lpszPath, cbPathMax, pcbPathOut, 2 /* ODBC_INSTALL_COMPLETE */, nullptr);
 }
 
 static WINAPI BOOL tt_SQLInstallDriver(LPCSTR lpszInfFile, LPCSTR lpszDriver, LPSTR lpszPath, WORD cbPathMax, WORD *pcbPathOut)
 {
     inst_clear_errors();
     if (lpszInfFile) return FALSE;
-    DWORD usage = 0;
-    return tt_SQLInstallDriverEx(lpszDriver, nullptr, lpszPath, cbPathMax, pcbPathOut, 2, &usage);
+    return tt_SQLInstallDriverEx(lpszDriver, nullptr, lpszPath, cbPathMax, pcbPathOut, 2, nullptr);
 }
 
 static WINAPI BOOL tt_SQLRemoveDriverW(LPCWSTR lpszDriver, BOOL fRemoveDSN, DWORD *lpdwUsageCount)
@@ -4946,8 +4944,8 @@ static WINAPI BOOL tt_SQLInstallTranslatorExW(LPCWSTR lpszTranslator, LPCWSTR lp
     if (!write_driver_or_translator_reg(u"ODBC Translators", items, path_in, out_path, lpdwUsageCount)) return FALSE;
 
     WORD len = static_cast<WORD>(out_path.size());
-    if (pcbPathOut && tt_probe_write(pcbPathOut, sizeof(WORD))) *pcbPathOut = len;
-    if (lpszPathOut && cbPathOutMax > len && tt_probe_write(lpszPathOut, (len + 1) * sizeof(WCHAR))) {
+    if (pcbPathOut && tt_mem_writable(pcbPathOut, sizeof(WORD))) *pcbPathOut = len;
+    if (lpszPathOut && cbPathOutMax > len && tt_mem_writable(lpszPathOut, static_cast<size_t>(len + 1) * sizeof(WCHAR))) {
         memcpy(lpszPathOut, out_path.data(), len * sizeof(WCHAR));
         lpszPathOut[len] = 0;
         return TRUE;
@@ -4973,8 +4971,8 @@ static WINAPI BOOL tt_SQLInstallTranslatorEx(LPCSTR lpszTranslator, LPCSTR lpszP
 
     std::string out_path = u16_to_a(out_path_w);
     WORD len = static_cast<WORD>(out_path.size());
-    if (pcbPathOut && tt_probe_write(pcbPathOut, sizeof(WORD))) *pcbPathOut = len;
-    if (lpszPathOut && cbPathOutMax > len && tt_probe_write(lpszPathOut, len + 1)) {
+    if (pcbPathOut && tt_mem_writable(pcbPathOut, sizeof(WORD))) *pcbPathOut = len;
+    if (lpszPathOut && cbPathOutMax > len && tt_mem_writable(lpszPathOut, static_cast<size_t>(len) + 1)) {
         memcpy(lpszPathOut, out_path.data(), len);
         lpszPathOut[len] = '\0';
         return TRUE;

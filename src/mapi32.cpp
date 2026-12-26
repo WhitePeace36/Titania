@@ -3079,8 +3079,14 @@ static WINAPI SCODE tt_ScDupPropset(INT cValues, SPropValue *lpProps, PFN_ALLOCA
     { tt::AppCall app; sc = lpAlloc(cb ? cb : 8, &dst); }
     if (sc != S_OK) return sc;
     sc = copy_props_impl(cValues, lpProps, dst, &cb, cb ? cb : 8);
-    if (sc != S_OK) return sc;
-    *lppNewProps = (SPropValue *)dst;
+    if (sc != S_OK) {
+        mapi_free_buffer(dst);
+        return sc;
+    }
+    if (!tt_poke(lppNewProps, (SPropValue *)dst)) {
+        mapi_free_buffer(dst);
+        return MAPI_E_INVALID_PARAMETER;
+    }
     return S_OK;
 }
 

@@ -1383,8 +1383,14 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         bool is_button; int hit = hit_test(t, pt, &is_button);
         if ((tb_style(t) & TBSTYLE_FLAT) && !t->captured) {
             UI("user32", TrackMouseEvent, BOOL (WINAPI *)(void *));
-            struct { DWORD cb, flags; HWND h; DWORD hover; } tme = { sizeof tme, 2 /* TME_LEAVE */, h, 0 };
-            TrackMouseEvent_(&tme);
+            {
+                struct Tme { DWORD cb, flags; HWND h; DWORD hover; };
+                tt::GuestScratch<Tme> tme;
+                if (tme) {
+                    *tme.get() = { sizeof(Tme), 2 /* TME_LEAVE */, h, 0 };
+                    TrackMouseEvent_(tme.get());
+                }
+            }
             if (!t->anchor || is_button) { set_hot(t, is_button ? hit : -1, HICF_MOUSE); if (t->dead) return 0; }
         }
         if (t->captured && t->down >= 0 && t->down < (int)t->buttons.size()) {   /* pressed while the pointer stays on the button */
