@@ -2,6 +2,7 @@
 #include "gdi_internal.h"
 #include "util/guest_array.h"
 #include "util/try_shared.h"
+#include "util/unwind_undo.h"
 #include "xwindow.h"
 #include <memory>
 #include <new>
@@ -1319,6 +1320,19 @@ static WINAPI TT_NOSP HWND tt_WindowFromDC(HDC h)
 }
 typedef struct { HDC hdc; BOOL fErase; RECT rcPaint; BOOL fRestore, fIncUpdate; BYTE rgbReserved[32]; } PAINTSTRUCT_;
 void tt_window_painted(void);   /* user32.cpp */
+static void begin_paint_undo(void *p)
+{
+    HDC hdc = (HDC)p;
+    if (!hdc) return;
+    {
+        gdi_guard g;
+        if (gdi_dc *d = gdi_get_dc(hdc)) {
+            d->in_paint = false;
+            if (d->paint_rgn) { pixman_region32_fini(d->paint_rgn); delete d->paint_rgn; d->paint_rgn = nullptr; }
+        }
+    }
+    release_dc_impl(nullptr, hdc);
+}
 /* BeginPaint: the update region becomes the DC's clip and is validated; WM_NCPAINT if the frame is
  * due, WM_ERASEBKGND only if an erase was asked for (it erases the update region, nothing else). */
 static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps)
@@ -1339,7 +1353,9 @@ static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps)
         pixman_region32_fini(&upd);
         if (erase) {
             if (HDC tmp = window_dc(h, false)) {
+                tt::UnwindUndo tmp_u((void *)tmp, begin_paint_undo);
                 sm(h, 0x0014 /* WM_ERASEBKGND */, (WPARAM)tmp, 0);
+                tmp_u.end();
                 tt_ReleaseDC(h, tmp);
             }
         }
@@ -1399,7 +1415,9 @@ static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps)
     }
     pixman_region32_fini(&upd);
     if (erase) {
+        tt::UnwindUndo dc_u((void *)dc, begin_paint_undo);
         BOOL fe = !sm(h, 0x0014 /* WM_ERASEBKGND */, (WPARAM)dc, 0);
+        dc_u.end();
         if (tt_mem_writable(&ps->fErase, sizeof ps->fErase)) ps->fErase = fe;
     }
     return dc;

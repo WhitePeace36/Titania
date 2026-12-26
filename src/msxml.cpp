@@ -23,6 +23,7 @@
 #include "util/file_save.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/guest_probe.h"
 #include "util/io_threads.h"
 #include "util/disp_result.h"
@@ -742,7 +743,7 @@ static bool parse_nonneg_index(const WCHAR *s, LONG *out)
 }
 
 std::string utf8(const WCHAR *w);
-static bool safe_utf8(const WCHAR *w, std::string *out, size_t max_chars = 65536);
+static bool safe_utf8(const WCHAR *w, std::string *out);
 static void release_com_safe(void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); }
 struct SelfPin {
     IUnknown *p = nullptr;
@@ -858,11 +859,11 @@ BSTR bstr8n(const std::string &s) { WCHAR *w = tt_u2w(s.c_str(), (int)s.size());
 std::string utf8(const WCHAR *w) { if (!w) return ""; char *u = tt_w2u(w, -1); std::string s(u); free(u); return s; }
 const xmlChar *X(const std::string &s) { return (const xmlChar *)s.c_str(); }
 HRESULT str_out(BSTR *out, BSTR v) { if (!out || !tt_mem_writable(out, sizeof(BSTR))) { tt_SysFreeString(v); return E_INVALIDARG; } *out = v; return S_OK; }
-static bool safe_utf8(const WCHAR *w, std::string *out, size_t max_chars)
+static bool safe_utf8(const WCHAR *w, std::string *out)
 {
     if (!w) { out->clear(); return true; }
     size_t len = 0;
-    if (!tt_safe_cwcsnlen(w, max_chars, &len)) return false;
+    if (!tt_peek_len(w, &len) || len > (size_t)INT_MAX) return false;
     char *u = tt_w2u(w, (int)len);
     if (!u) return false;
     out->assign(u);
@@ -963,7 +964,6 @@ HRESULT tt_VariantCopyInd_(VARIANT *d, const VARIANT *s)
                 if (!tt_peek_copy(&sa, sa_p, sizeof(sa))) return E_INVALIDARG;
                 if (sa.cDims == 1 && sa.cbElements == 1) {
                     size_t n = sa.rgsabound[0].cElements;
-                    if (n > (128u << 20)) return E_OUTOFMEMORY;
                     if (n && (!sa.pvData || !tt_mem_readable(sa.pvData, n))) return E_INVALIDARG;
                 }
             }
@@ -982,7 +982,6 @@ static HRESULT read_byte_safearray(SAFEARRAY *sa_in, tt::TryBuf *out)
     if (!tt_peek_copy(&sa, sa_in, sizeof(sa))) return E_INVALIDARG;
     if (sa.cDims != 1 || sa.cbElements != 1) return E_INVALIDARG;
     size_t n = sa.rgsabound[0].cElements;
-    if (n > (128u << 20)) return E_OUTOFMEMORY;
     if (!n) return S_OK;
     if (!sa.pvData || !tt_mem_readable(sa.pvData, n)) return E_INVALIDARG;
     char chunk[8192];
@@ -1085,10 +1084,9 @@ FILE *open_url(std::string u)
 }
 static std::string read_all(FILE *f)
 {
-    constexpr size_t kMaxXmlFileBytes = 128u * 1024u * 1024u;
     std::string bytes; std::vector<char> buf(65536); size_t n;
     while ((n = fread(buf.data(), 1, buf.size(), f)) > 0) {
-        if (n > kMaxXmlFileBytes - bytes.size()) {
+        if (n > bytes.max_size() - bytes.size()) {
             bytes.clear();
             break;
         }
@@ -2355,8 +2353,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             if (writing) {
                 LOCK;
                 if (my_gen == owner->write_stream_gen) {
-                    if (write_buf.size() <= (128u << 20))
-                        owner->parse(std::string_view(write_buf.data() ? write_buf.data() : "", write_buf.size()), false, nullptr);
+                    owner->parse(std::string_view(write_buf.data() ? write_buf.data() : "", write_buf.size()), false, nullptr);
                     owner->dirty = false;
                 }
             }
@@ -2410,11 +2407,8 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
                 owner->replace(nd);
                 owner->dirty = false;
             }
-            if (cb) {
-                constexpr size_t MAX_DOCSTREAM_BYTES = 128u << 20;
-                if (cb > MAX_DOCSTREAM_BYTES - write_buf.size() || !write_buf.append(pv, cb))
-                    return E_OUTOFMEMORY;
-            }
+            if (cb && !write_buf.append(pv, cb))
+                return E_OUTOFMEMORY;
             if (pcbWritten) *pcbWritten = cb;
             return S_OK;
         }
@@ -4456,7 +4450,7 @@ struct NodeList final : IXMLDOMSelection {
     HRESULT WINAPI put_expr(BSTR expr) override
     {
         std::string s;
-        if (expr && !safe_utf8(expr, &s, 1u << 20)) return E_INVALIDARG;
+        if (expr && !safe_utf8(expr, &s)) return E_INVALIDARG;
         std::vector<NodeUnk *> drop;
         HRESULT hr;
         {
@@ -4603,7 +4597,7 @@ struct NodeList final : IXMLDOMSelection {
         if (!v || !tt_mem_writable(v, sizeof(VARIANT))) return E_INVALIDARG;
         tt_VariantInit(v);
         std::string nm;
-        if (!name || !safe_utf8(name, &nm, 256)) return E_INVALIDARG;
+        if (!name || !safe_utf8(name, &nm)) return E_INVALIDARG;
         LOCK;
         Document *d = cur_doc();
         if (nm == "SelectionLanguage") {
@@ -4622,7 +4616,7 @@ struct NodeList final : IXMLDOMSelection {
     {
         SelfPin self_pin(this);
         std::string nm;
-        if (!name || !safe_utf8(name, &nm, 256)) return E_INVALIDARG;
+        if (!name || !safe_utf8(name, &nm)) return E_INVALIDARG;
         VARIANT sv; tt_VariantInit(&sv);
         HRESULT chr = tt_VariantChangeType(&sv, &v, 0, VT_BSTR);
         if (chr < 0) return E_INVALIDARG;
@@ -5270,7 +5264,7 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
         *out = NULL;
         std::string n;
-        if (!safe_utf8(name, &n, 65536)) return E_INVALIDARG;
+        if (!safe_utf8(name, &n)) return E_INVALIDARG;
         LOCK;
         for (const auto &kv : parse_pseudo(pi)) {
             if (kv.first == n) { *out = make_attr_locked(kv.first, kv.second); return *out ? S_OK : E_OUTOFMEMORY; }
@@ -5312,7 +5306,7 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
         }
         if (!name) return E_INVALIDARG;
         std::string n;
-        if (!safe_utf8(name, &n, 65536)) return E_INVALIDARG;
+        if (!safe_utf8(name, &n)) return E_INVALIDARG;
         LOCK;
         auto items = parse_pseudo(pi);
         std::string rebuilt, removed_val;
@@ -8079,7 +8073,9 @@ static xmlDocPtr parse_external(const std::string &bytes, const char *uri, xmlDi
     pc->_private = &g;
     pc->sax->internalSubset = guard_subset;
     PolicyScope ps(&pol);
-    xmlDocPtr d = xmlCtxtReadMemory(pc, bytes.data(), (int)bytes.size(), uri, NULL, options | XML_PARSE_NONET | XML_PARSE_NOWARNING | XML_PARSE_NOERROR);
+    xmlDocPtr d = bytes.size() <= (size_t)INT_MAX
+        ? xmlCtxtReadMemory(pc, bytes.data(), (int)bytes.size(), uri, NULL, options | XML_PARSE_NONET | XML_PARSE_NOWARNING | XML_PARSE_NOERROR | XML_PARSE_HUGE)
+        : NULL;
     if (d && g.hit != S_OK) { xmlFreeDoc(d); d = NULL; }
     xmlFreeParserCtxt(pc);
     return d;
@@ -8837,7 +8833,7 @@ HRESULT WINAPI Document::getElementsByTagName(BSTR name, IXMLDOMNodeList **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *)) || !name) return E_INVALIDARG;
     std::string tag;
-    if (!safe_utf8(name, &tag, 65536)) return E_INVALIDARG;
+    if (!safe_utf8(name, &tag)) return E_INVALIDARG;
     LOCK;
     std::vector<xmlNodePtr> v; elements_by_tag((xmlNodePtr)xdoc, tag, v);
     *out = static_list(v, this);
@@ -9173,7 +9169,7 @@ struct XslProcessor final : IXSLProcessor {
     {
         /* libxslt has no API for an initial mode: only the default mode is supported */
         std::string mm, uu;
-        if (!safe_utf8(m, &mm, 65536) || !safe_utf8(uri, &uu, 65536)) return E_INVALIDARG;
+        if (!safe_utf8(m, &mm) || !safe_utf8(uri, &uu)) return E_INVALIDARG;
         if (!mm.empty()) return E_NOTIMPL;
         LOCK;
         mode = std::move(mm); mode_uri = std::move(uu);
@@ -9485,7 +9481,7 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
     HRESULT WINAPI add(BSTR uri, VARIANT var) override
     {
         std::string u;
-        if (!safe_utf8(uri, &u, 65536)) return E_INVALIDARG;
+        if (!safe_utf8(uri, &u)) return E_INVALIDARG;
         if ((var.vt & VT_BYREF) && !var.byref) return E_INVALIDARG;
         SelfPin self_pin(this);
         tt::CallRefs refs;
@@ -9518,7 +9514,9 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         xmlDocPtr d = NULL;
         if (v.vt == VT_BSTR) {   /* a schema file */
             /* its location is the base of xs:import/xs:include */
-            d = xmlReadMemory(file_bytes.data(), (int)file_bytes.size(), base_url(file_path).c_str(), NULL, XML_PARSE_NONET | XML_PARSE_NOWARNING | XML_PARSE_NOERROR);
+            d = file_bytes.size() <= (size_t)INT_MAX
+                ? xmlReadMemory(file_bytes.data(), (int)file_bytes.size(), base_url(file_path).c_str(), NULL, XML_PARSE_NONET | XML_PARSE_NOWARNING | XML_PARSE_NOERROR | XML_PARSE_HUGE)
+                : NULL;
         } else if ((v.vt == VT_DISPATCH || v.vt == VT_UNKNOWN) && v.punkVal) {
             if (SchemaCache *other = our_cache(v.punkVal)) { if (copied_doc) xmlFreeDoc(copied_doc); HRESULT hr = addCollection(other); return hr; }
             if (!copied_doc) return E_INVALIDARG;
@@ -9559,7 +9557,7 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = NULL;
         std::string u;
-        if (!safe_utf8(uri, &u, 65536)) return E_INVALIDARG;
+        if (!safe_utf8(uri, &u)) return E_INVALIDARG;
         IXMLDOMNode *res = NULL;
         {
             LOCK;
@@ -9586,7 +9584,7 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
     {
         if (ver >= 6) return E_NOTIMPL;
         std::string u;
-        if (!safe_utf8(uri, &u, 65536)) return E_INVALIDARG;
+        if (!safe_utf8(uri, &u)) return E_INVALIDARG;
         LOCK;
         for (size_t i = 0; i < entries.size(); i++) if (entries[i].uri == u) { free_entry(entries[i]); entries.erase(entries.begin() + i); break; }
         return S_OK;
@@ -10275,14 +10273,13 @@ HRESULT tt_msxml_read_stream(IUnknown *u, std::string *out)
     char *buf = (char *)tt_heap_alloc(65536, false);
     if (!buf) return E_OUTOFMEMORY;
     refs.hold(buf, tt_heap_free);
-    constexpr size_t kMaxStreamBytes = 128u * 1024u * 1024u;
     while (left) {
         ULONG want = left < 65536u ? (ULONG)left : 65536u, got = 0;
         HRESULT hr;
         { tt::AppCall app; hr = st->Read(buf, want, &got); }
         if (hr < 0 || !got) break;
         if (got > want) got = want;   /* a stream that reports more than it was asked for */
-        if (got > kMaxStreamBytes - out->size()) { out->clear(); return E_OUTOFMEMORY; }
+        if ((size_t)got > out->max_size() - out->size()) { out->clear(); return E_OUTOFMEMORY; }
         out->append(buf, got);
         if (hr == S_FALSE) break;
         if (left != ~0ull && !(left -= got) && !exact) left = ~0ull;   /* past a Stat hint: on to the real end */
@@ -10308,10 +10305,10 @@ bool tt_msxml_xslt_transform(const std::string &xml_bytes, const std::string &xs
     msx::PolicyScope policy_(&msx::no_loads);
     if (!msx::xslt_load()) return false;
     xmlDocPtr xdoc = xmlReadMemory(xml_bytes.data(), (int)xml_bytes.size(), "input.xml", NULL,
-                                   XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+                                   XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING | XML_PARSE_HUGE);
     if (!xdoc) return false;
     xmlDocPtr sdoc = xmlReadMemory(xsl_bytes.data(), (int)xsl_bytes.size(), "style.xsl", NULL,
-                                   XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+                                   XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING | XML_PARSE_HUGE);
     if (!sdoc) { xmlFreeDoc(xdoc); return false; }
     HRESULT hr = S_OK;
     xsltStylesheetPtr st = msx::xslt_compile((xmlNodePtr)sdoc, &hr);

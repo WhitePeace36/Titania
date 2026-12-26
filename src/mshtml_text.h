@@ -12,7 +12,7 @@
 
 namespace tt_mshtml {
 
-constexpr size_t kMaxHtml = 2u << 20;   /* bytes read and characters kept of one page */
+constexpr size_t kMaxHtml = SIZE_MAX;   /* unbounded (bounded only by real OOM) */
 constexpr uint8_t kHtmlBold = 7;
 
 /* style[i] of text[i]: low half the font (0 normal, 1..6 a heading's, 7 bold), high half the indent level */

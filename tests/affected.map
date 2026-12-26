@@ -15930,3 +15930,12 @@ src/d3d10.cpp                        ^test_alim_vmgfx_1440\b
 src/d3dcompiler_link.cpp             ^test_alim_vmgfx_1440\b
 src/metafile.cpp                     ^test_alim_vmgfx_1440\b
 src/opengl.cpp                       ^test_alim_vmgfx_1440\b
+# test_alim_xwxml_1440: H17H-11-GDI-BEGINPAINT + SIB-ALIM-6 + SIB-ALIM-17 (gdi_region, mshtml_xhr, mshtml_dom, mshtml_text, msxml, webservices*)
+tests/test_alim_xwxml_1440.c         ^test_alim_xwxml_1440\b
+src/gdi_region.cpp                   ^test_alim_xwxml_1440\b
+src/mshtml_xhr.cpp                   ^test_alim_xwxml_1440\b
+src/mshtml_dom.cpp                   ^test_alim_xwxml_1440\b
+src/mshtml_text.h                    ^test_alim_xwxml_1440\b
+src/msxml.cpp                        ^test_alim_xwxml_1440\b
+src/webservices.cpp                  ^test_alim_xwxml_1440\b
+src/webservices_xml.cpp              ^test_alim_xwxml_1440\b

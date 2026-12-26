@@ -13,6 +13,7 @@
 #include "util/com_slots.h"
 #include "util/disp_result.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/locked_copy.h"
 #include "util/unwind_undo.h"
 #include "wic.h"
@@ -85,9 +86,6 @@ struct DomSelfPin {
 void tt_mshtml_ev_drop_script_handlers(const std::shared_ptr<EventTargetStore> &st);
 
 static constexpr size_t kMaxDomDepth   = 512;
-static constexpr size_t kMaxDomNodes   = 200000;
-static constexpr size_t kMaxDomAttrs   = 256;   /* per element: each new one is compared with all before it */
-static constexpr size_t kMaxStrLen     = 16u * 1024u * 1024u;
 static constexpr HRESULT kEUnexpected  = (HRESULT)0x8000FFFFu;
 static constexpr HRESULT kDispEUnknown = (HRESULT)0x80020006u;
 static constexpr HRESULT kDispEMember  = (HRESULT)0x80020003u;
@@ -1289,7 +1287,13 @@ static inline bool read_bstr_d(BSTR b, std::u16string &out, bool *was_null = nul
     out.clear();
     if (was_null) *was_null = (b == nullptr);
     if (!b) return true;
-    return tt_read_guest_wstr(reinterpret_cast<const WCHAR *>(b), out, kMaxStrLen);
+    size_t len = 0, bytes = 0;
+    if (!tt_peek_len(reinterpret_cast<const WCHAR *>(b), &len)) return false;
+    if (!len) return true;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || len > out.max_size()) return false;
+    out.resize(len);
+    if (!tt_peek_copy(&out[0], b, bytes)) { out.clear(); return false; }
+    return true;
 }
 
 static inline std::u16string to_upper_u16(const std::u16string &s)
@@ -1548,8 +1552,7 @@ struct DomTree : std::enable_shared_from_this<DomTree> {
     float document_mode_ = 11.0f; /* 5, 7, 8, 9, 10, 11 */
     LONG next_unique_num_ = 1;
     size_t node_count_ = 0;
-    size_t max_nodes_ = kMaxDomNodes;
-    size_t max_attrs_ = kMaxDomAttrs;   /* per element */
+    size_t max_attrs_ = SIZE_MAX;   /* 0 in tt_mshtml_html_to_text (attrs unused for plain-text render) */
     DomNode *root_ = nullptr;     /* strong ref owned by DomTree, detached in teardown */
     std::u16string raw_xmlview_body_; /* preserved verbatim for CLSID_XMLView */
     std::u16string selection_type_ = u"None";
@@ -5463,7 +5466,7 @@ HRESULT WINAPI DomAttr::Attr3Sub::get_ownerElement(void **p)
 static DomNode *create_node_locked(const std::shared_ptr<DomTree> &tree, DomNodeType type,
                                    const std::u16string &name, const std::u16string &data)
 {
-    if (!tree || tree->node_count_ >= tree->max_nodes_) return nullptr;
+    if (!tree) return nullptr;
     auto *n = new (std::nothrow) DomNode(tree, type, name, data);
     if (n) tree->node_count_++;
     return n;
@@ -11455,7 +11458,6 @@ HtmlText tt_mshtml_dom_to_text(const std::shared_ptr<DomTree> &tree)
     bool space = false;            /* white space seen, not written yet */
     bool marker = false;           /* a list item's marker was written last: its text goes beside it */
     uint8_t style = 0;
-    size_t left = kMaxHtml;        /* nodes and characters still read: a program can add text without end */
     auto put = [&](char16_t c) { out.text.push_back(c); out.style.push_back(style); };
     auto end_line = [&](int want) {
         space = false;
@@ -11466,16 +11468,13 @@ HtmlText tt_mshtml_dom_to_text(const std::shared_ptr<DomTree> &tree)
 
     pthread_mutex_lock(&tree->mu_);
     if (tree->root_) stack.push_back({ tree->root_, 0, INLINE, 0, false });
-    while (!stack.empty() && left && out.text.size() < kMaxHtml) {
+    while (!stack.empty()) {
         Frame &f = stack.back();
         style = f.style;
         if (f.next < f.node->children_.size()) {
             DomNode *n = f.node->children_[f.next++];
-            left--;
             if (n->type_ == DOM_NODE_TEXT) {
                 for (char16_t c : n->data_) {
-                    if (!left) break;
-                    left--;
                     if (f.pre && c == u'\n') { put(c); newlines++; marker = false; continue; }
                     if (f.pre && c == u'\t') c = u' ';
                     if (c < 0x20 || (c == u' ' && !f.pre)) { if (!f.pre) space = true; continue; }
@@ -11527,7 +11526,6 @@ HtmlText tt_mshtml_html_to_text(const std::u16string &html)
 {
     auto tree = tt_mshtml_create_dom_tree(nullptr, false);
     if (!tree) return {};
-    tree->max_nodes_ = 50000;   /* any page a program shows lands here; a node takes about 2 KB */
     tree->max_attrs_ = 0;       /* none is read here */
     tt_mshtml_dom_ingest_html(tree, html, false);
     HtmlText out = tt_mshtml_dom_to_text(tree);
@@ -12050,12 +12048,6 @@ HRESULT tt_mshtml_dom_adopt_node(const std::shared_ptr<DomTree> &tree, void *src
             DomNode *cur = walk.back(); walk.pop_back();
             moved_nodes++;
             for (DomNode *ch : cur->children_) walk.push_back(ch);
-        }
-        if (tree->node_count_ + moved_nodes > kMaxDomNodes) {
-            pthread_mutex_unlock(&t2->mu_);
-            pthread_mutex_unlock(&t1->mu_);
-            n->Release();
-            return E_OUTOFMEMORY;
         }
         if (n->parent_) {
             auto &sibs = n->parent_->children_;

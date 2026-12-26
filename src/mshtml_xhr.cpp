@@ -8,6 +8,7 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/take_msg.h"
 #include "http.h"
 #include "util/ascii.h"
@@ -1052,11 +1053,17 @@ void tt_mshtml_fetch_url_async(const std::u16string &url, bool picture,
 
 /* ================================================================== Helpers */
 
-static bool read_bstr_x(BSTR b, std::u16string &out, size_t max_len = 65536)
+static bool read_bstr_x(BSTR b, std::u16string &out)
 {
     out.clear();
     if (!b) return true;
-    return tt_read_guest_wstr(reinterpret_cast<const WCHAR *>(b), out, max_len);
+    size_t len = 0, bytes = 0;
+    if (!tt_peek_len(reinterpret_cast<const WCHAR *>(b), &len)) return false;
+    if (!len) return true;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || len > out.max_size()) return false;
+    out.resize(len);
+    if (!tt_peek_copy(&out[0], b, bytes)) { out.clear(); return false; }
+    return true;
 }
 
 static BSTR utf8_to_bstr(const std::string &s)
@@ -1102,17 +1109,17 @@ static std::string resolve_xhr_url(const std::u16string &base_u16, const std::u1
     return tt_u16_to_utf8(req_u16);
 }
 
-static HRESULT append_bstr_utf8_x(BSTR b, tt::TryBuf &out, size_t max_units)
+static HRESULT append_bstr_utf8_x(BSTR b, tt::TryBuf &out)
 {
     if (!b) return S_OK;
     size_t len = 0;
-    if (!tt_safe_cwcsnlen(reinterpret_cast<const WCHAR *>(b), max_units, &len)) return E_INVALIDARG;
+    if (!tt_peek_len(reinterpret_cast<const WCHAR *>(b), &len)) return E_INVALIDARG;
     size_t off = 0;
     while (off < len) {
         size_t take = len - off;
         if (take > 4096) take = 4096;
         WCHAR wbuf[4096];
-        memcpy(wbuf, b + off, take * sizeof(WCHAR));
+        if (!tt_peek_copy(wbuf, b + off, take * sizeof(WCHAR))) return E_INVALIDARG;
         /* Keep surrogate pairs intact across chunk boundaries */
         if (take > 1 && off + take < len && wbuf[take - 1] >= 0xD800 && wbuf[take - 1] <= 0xDBFF)
             take--;
@@ -1139,7 +1146,7 @@ static HRESULT extract_body_bytes(const VARIANT &in, tt::TryBuf &out, bool *is_t
     case VT_ERROR:
         return S_OK;
     case VT_BSTR: {
-        HRESULT hr = append_bstr_utf8_x(v.bstrVal, out, 16u * 1024u * 1024u);
+        HRESULT hr = append_bstr_utf8_x(v.bstrVal, out);
         if (hr < 0) return hr;
         if (is_text) *is_text = true;
         return S_OK;
@@ -1152,7 +1159,6 @@ static HRESULT extract_body_bytes(const VARIANT &in, tt::TryBuf &out, bool *is_t
             memcpy(&sa, v.parray, sizeof(sa));
             if (sa.cDims < 1) return E_INVALIDARG;
             ULONG n = sa.rgsabound[0].cElements;
-            if (n > 64u * 1024u * 1024u) return E_OUTOFMEMORY;
             if (n > 0) {
                 if (!sa.pvData || !tt_mem_readable(sa.pvData, n)) return E_INVALIDARG;
                 if (!out.append(sa.pvData, n)) return E_OUTOFMEMORY;
@@ -1163,7 +1169,7 @@ static HRESULT extract_body_bytes(const VARIANT &in, tt::TryBuf &out, bool *is_t
         VARIANT c;
         tt_VariantInit(&c);
         if (tt_VariantChangeType(&c, &v, 0, VT_BSTR) < 0) return E_INVALIDARG;
-        HRESULT hr = append_bstr_utf8_x(c.bstrVal, out, 16u * 1024u * 1024u);
+        HRESULT hr = append_bstr_utf8_x(c.bstrVal, out);
         tt_VariantClear(&c);
         if (hr < 0) return hr;
         if (is_text) *is_text = true;
@@ -1288,10 +1294,10 @@ static size_t mshtml_xhr_max_body()
         if (getenv("TITANIA_TEST_HOOKS")) {
             if (const char *s = getenv("TITANIA_TEST_XHR_MAX_BODY")) {
                 unsigned long long v = strtoull(s, nullptr, 10);
-                if (v > 0 && v < (128ull << 20)) return (size_t)v;
+                if (v > 0 && v < (unsigned long long)SIZE_MAX) return (size_t)v;
             }
         }
-        return 128u * 1024u * 1024u;
+        return SIZE_MAX;
     }();
     return cap;
 }

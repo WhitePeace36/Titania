@@ -591,7 +591,7 @@ static void error_clear_locked(WS_ERROR *e) {
 
 static bool ensure_fault_heap_locked(WS_ERROR *e) {
     if (e->faultHeap) return true;
-    return SUCCEEDED(WsCreateHeap(16u * 1024u * 1024u, 0, nullptr, 0, &e->faultHeap, nullptr));
+    return SUCCEEDED(WsCreateHeap(SIZE_MAX, 0, nullptr, 0, &e->faultHeap, nullptr));
 }
 
 static bool snap_ws_string(const WS_STRING *s, WS_STRING &out) {
@@ -918,7 +918,7 @@ HRESULT WINAPI WsSetFaultErrorProperty(WS_ERROR *error, WS_FAULT_ERROR_PROPERTY_
     WS_FAULT tmpFault{};
     if (id == WS_FAULT_ERROR_PROPERTY_FAULT) {
         if (valueSize != sizeof(WS_FAULT)) return E_INVALIDARG;
-        HRESULT chr = WsCreateHeap(16u * 1024u * 1024u, 0, nullptr, 0, &tmpFaultHeap, nullptr);
+        HRESULT chr = WsCreateHeap(SIZE_MAX, 0, nullptr, 0, &tmpFaultHeap, nullptr);
         if (FAILED(chr)) return chr;
         chr = deep_copy_fault(tmpFaultHeap, (const WS_FAULT *)value, &tmpFault);
         if (FAILED(chr)) {
@@ -1046,7 +1046,7 @@ HRESULT WINAPI WsGetFaultErrorDetail(WS_ERROR *error,
     /* Clone detail buffer under error->lock so concurrent reset/free cannot UAF during read */
     WS_HEAP *snapHeap = nullptr;
     WS_XML_BUFFER *detailClone = nullptr;
-    HRESULT hr = WsCreateHeap(4u * 1024u * 1024u, 0, nullptr, 0, &snapHeap, nullptr);
+    HRESULT hr = WsCreateHeap(SIZE_MAX, 0, nullptr, 0, &snapHeap, nullptr);
     if (SUCCEEDED(hr)) hr = deep_copy_xml_buffer(snapHeap, error->fault.detail, &detailClone);
     pthread_mutex_unlock(&error->lock);
     if (FAILED(hr)) {
@@ -1097,7 +1097,7 @@ HRESULT WINAPI WsSetFaultErrorDetail(WS_ERROR *error,
 
     /* Serialize outside error->lock so guest WS_CUSTOM_TYPE callbacks never run under lock */
     WS_HEAP *tmpHeap = nullptr;
-    HRESULT hr = WsCreateHeap(4u * 1024u * 1024u, 0, nullptr, 0, &tmpHeap, nullptr);
+    HRESULT hr = WsCreateHeap(SIZE_MAX, 0, nullptr, 0, &tmpHeap, nullptr);
     if (FAILED(hr)) return hr;
     tt::UnwindUndo heap_u(tmpHeap, [](void *p) { if (p) WsFreeHeap((WS_HEAP *)p); });
     WS_XML_BUFFER *tmpBuf = nullptr;
@@ -1571,8 +1571,7 @@ static SIZE_T url_temp_heap_size(ULONG lenA, ULONG lenB) {
     if (!tt::checked_add((size_t)lenA, (size_t)lenB, &sum) ||
         !tt::checked_mul(sum, (size_t)16, &scaled) ||
         !tt::checked_add(scaled, (size_t)65536, &total))
-        return 4u * 1024u * 1024u;
-    if (total > 4u * 1024u * 1024u) total = 4u * 1024u * 1024u;
+        return SIZE_MAX;
     return (SIZE_T)total;
 }
 
