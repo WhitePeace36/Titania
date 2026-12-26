@@ -966,8 +966,16 @@ static WINAPI BOOL tt_SetThreadToken(HANDLE *th, HANDLE t)
     /* the primary thread of a child that has not started (Chromium's sandbox: its target's initial token).
      * OpenThreadToken on it keeps giving this token after the child reverted (Windows: ERROR_NO_TOKEN) - enough for Chromium */
     if (rthr) {
-        std::vector<uint8_t> blob(k ? token_blob(k, nullptr, 0) : 0);
-        if (k) token_blob(k, blob.data(), (uint32_t)blob.size());
+        std::vector<uint8_t> blob;
+        if (k) {
+            uint32_t cap = token_blob(k, nullptr, 0);
+            for (;;) {
+                blob.resize(cap);
+                uint32_t got = token_blob(k, blob.data(), cap);
+                if (got <= cap) { blob.resize(got); break; }
+                cap = got;
+            }
+        }
         if (DWORD e = tt_rthread_set_token(rthr, blob.data(), (uint32_t)blob.size())) { token_unref(k); tt_set_last_error(e); return FALSE; }
         token *old;
         { tt::ScopedLock l(imp_lock); old = (token *)rthr->u.thread.rtoken; rthr->u.thread.rtoken = k; }
@@ -2174,7 +2182,9 @@ static WINAPI BOOL tt_ConvertSidToStringSidW(const void *s, WCHAR **out)
     sid_buf sb;
     if (!sid_copy(sb, s)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
     if (!tt_mem_writable(out, sizeof *out)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    char *a = sid_string(sb.b); size_t n = strlen(a);
+    char *a = sid_string(sb.b);
+    if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    size_t n = strlen(a);
     WCHAR *w = (WCHAR *)tt_local_alloc((n + 1) * 2, false);
     if (!w) { free(a); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (size_t i = 0; i <= n; i++) w[i] = (WCHAR)a[i];
@@ -2188,7 +2198,9 @@ static WINAPI BOOL tt_ConvertSidToStringSidA(const void *s, char **out)
     sid_buf sb;
     if (!sid_copy(sb, s)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
     if (!tt_mem_writable(out, sizeof *out)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    char *a = sid_string(sb.b); size_t n = strlen(a);
+    char *a = sid_string(sb.b);
+    if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    size_t n = strlen(a);
     char *r = (char *)tt_local_alloc(n + 1, false);
     if (!r) { free(a); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     memcpy(r, a, n + 1); free(a);

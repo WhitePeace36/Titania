@@ -51,6 +51,7 @@
 #include <fcntl.h>
 #include <map>
 #include <memory>
+#include <new>
 #include <pthread.h>
 #include <string>
 #include <sys/stat.h>
@@ -72,6 +73,7 @@ constexpr LONG ST_ACCESS_DENIED_             = (LONG)0xC0000022u;
 constexpr LONG ST_OBJECT_NAME_NOT_FOUND_     = (LONG)0xC0000034u;
 constexpr LONG ST_OBJECT_NAME_COLLISION_     = (LONG)0xC0000035u;
 constexpr LONG ST_NO_SUCH_PRIVILEGE_         = (LONG)0xC0000060u;
+constexpr LONG ST_PRIVILEGE_NOT_HELD_        = (LONG)0xC0000061u;
 constexpr LONG ST_INVALID_SECURITY_DESCR_    = (LONG)0xC0000079u;
 constexpr LONG ST_INSUFFICIENT_RESOURCES_    = (LONG)0xC000009Au;
 constexpr LONG ST_NOT_FOUND_                 = (LONG)0xC0000225u;
@@ -445,6 +447,7 @@ constexpr size_t G_ALL_PRIV_COUNT = sizeof(g_all_privs) / sizeof(g_all_privs[0])
 pthread_mutex_t g_lsa3_lock = PTHREAD_MUTEX_INITIALIZER;
 
 struct lsa_account_record {
+    uint32_t refs = 1;
     sid_buf sid{};
     DWORD   sid_size = 0;
     std::vector<LUID_AND_ATTRS_> privileges;
@@ -453,12 +456,40 @@ struct lsa_account_record {
     std::vector<BYTE> sd_blob;
 };
 
+struct lsa_acct_ref {
+    lsa_account_record *p = nullptr;
+    lsa_acct_ref() = default;
+    explicit lsa_acct_ref(lsa_account_record *r) : p(r) {}
+    lsa_acct_ref(const lsa_acct_ref &o) : p(o.p) { if (p) __atomic_add_fetch(&p->refs, 1, __ATOMIC_RELAXED); }
+    lsa_acct_ref(lsa_acct_ref &&o) noexcept : p(o.p) { o.p = nullptr; }
+    ~lsa_acct_ref() { reset(); }
+    lsa_acct_ref &operator=(const lsa_acct_ref &o) {
+        if (this != &o) {
+            if (o.p) __atomic_add_fetch(&o.p->refs, 1, __ATOMIC_RELAXED);
+            reset();
+            p = o.p;
+        }
+        return *this;
+    }
+    lsa_acct_ref &operator=(lsa_acct_ref &&o) noexcept {
+        if (this != &o) { reset(); p = o.p; o.p = nullptr; }
+        return *this;
+    }
+    void reset() {
+        if (p && __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) == 0) delete p;
+        p = nullptr;
+    }
+    lsa_account_record *operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+    bool operator==(const lsa_acct_ref &o) const { return p == o.p; }
+};
+
 struct lsa_account_handle_obj {
-    std::shared_ptr<lsa_account_record> rec;
+    lsa_acct_ref rec;
     DWORD granted = 0;
 };
 
-std::vector<std::shared_ptr<lsa_account_record>> g_lsa_accounts;
+std::vector<lsa_acct_ref> g_lsa_accounts;
 
 static void lsa_account_destroy(void *p) { delete (lsa_account_handle_obj *)p; }
 
@@ -496,7 +527,7 @@ static DWORD map_account_access(DWORD desired)
     return granted;
 }
 
-static LONG lsa_check_account(HANDLE h, DWORD need, std::shared_ptr<lsa_account_record> &rec_out, DWORD *granted_out = nullptr)
+static LONG lsa_check_account(HANDLE h, DWORD need, lsa_acct_ref &rec_out, DWORD *granted_out = nullptr)
 {
     rec_out.reset();
     if (!h) return ST_INVALID_HANDLE_;
@@ -692,6 +723,8 @@ static WINAPI LONG tt_LsaOpenPolicySce(LSA_US_ *system, LSA_OBJ_ATTRS_ *attrs, D
     }
     if ((access & ~0xF31F1FFFu) != 0)
         return (LONG)0xC0000022;
+    if ((access & ACCESS_SYSTEM_SECURITY_) && !priv_enabled(8 /* SeSecurityPrivilege */))
+        return ST_PRIVILEGE_NOT_HELD_;
     DWORD granted = map_policy_access(access);
     HANDLE h = lsa_alloc_custom_handle('L', (intptr_t)(uintptr_t)granted);
     if (!h) return ST_INSUFFICIENT_RESOURCES_;
@@ -728,6 +761,8 @@ static WINAPI LONG tt_LsaCreateAccount(HANDLE pol, void *account_sid, DWORD desi
     sid_buf local_sid{};
     DWORD local_sid_size = 0;
     if (!copy_lsa_sid_param(account_sid, &local_sid, &local_sid_size, &st)) return st;
+    if ((desired_access & ACCESS_SYSTEM_SECURITY_) && !priv_enabled(8 /* SeSecurityPrivilege */))
+        return ST_PRIVILEGE_NOT_HELD_;
 
     HANDLE h = nullptr;
     {
@@ -735,7 +770,9 @@ static WINAPI LONG tt_LsaCreateAccount(HANDLE pol, void *account_sid, DWORD desi
         for (const auto &a : g_lsa_accounts) {
             if (sid_eq(a->sid.b, local_sid.b)) return ST_OBJECT_NAME_COLLISION_;
         }
-        auto rec = std::make_shared<lsa_account_record>();
+        auto *raw = new (std::nothrow) lsa_account_record();
+        if (!raw) return ST_NO_MEMORY_;
+        lsa_acct_ref rec(raw);
         rec->sid = local_sid;
         rec->sid_size = local_sid_size;
         rec->quotas = default_quotas();
@@ -763,8 +800,10 @@ static WINAPI LONG tt_LsaOpenAccount(HANDLE pol, void *account_sid, DWORD desire
     sid_buf local_sid{};
     DWORD local_sid_size = 0;
     if (!copy_lsa_sid_param(account_sid, &local_sid, &local_sid_size, &st)) return st;
+    if ((desired_access & ACCESS_SYSTEM_SECURITY_) && !priv_enabled(8 /* SeSecurityPrivilege */))
+        return ST_PRIVILEGE_NOT_HELD_;
 
-    std::shared_ptr<lsa_account_record> found;
+    lsa_acct_ref found;
     {
         tt::ScopedLock lk(g_lsa3_lock);
         for (const auto &a : g_lsa_accounts) {
@@ -783,7 +822,7 @@ static WINAPI LONG tt_LsaOpenAccount(HANDLE pol, void *account_sid, DWORD desire
 static WINAPI LONG tt_LsaAddPrivilegesToAccount(HANDLE acct_h, void *privileges)
 {
     SaveLastError save_le;
-    std::shared_ptr<lsa_account_record> rec;
+    lsa_acct_ref rec;
     LONG st = lsa_check_account(acct_h, ACCOUNT_ADJUST_PRIVILEGES_, rec);
     if (st) return st;
     if (!privileges) return ST_INVALID_PARAMETER_;
@@ -819,7 +858,7 @@ static WINAPI LONG tt_LsaAddPrivilegesToAccount(HANDLE acct_h, void *privileges)
 static WINAPI LONG tt_LsaRemovePrivilegesFromAccount(HANDLE acct_h, BOOLEAN all_privs, void *privileges)
 {
     SaveLastError save_le;
-    std::shared_ptr<lsa_account_record> rec;
+    lsa_acct_ref rec;
     LONG st = lsa_check_account(acct_h, ACCOUNT_ADJUST_PRIVILEGES_, rec);
     if (st) return st;
 
@@ -865,7 +904,7 @@ static WINAPI LONG tt_LsaEnumeratePrivilegesOfAccount(HANDLE acct_h, void **priv
     if (!tt_probe_write_range(privs_out, sizeof(void *), &pst)) return (LONG)pst;
     *privs_out = nullptr;
 
-    std::shared_ptr<lsa_account_record> rec;
+    lsa_acct_ref rec;
     LONG st = lsa_check_account(acct_h, ACCOUNT_VIEW_, rec);
     if (st) return st;
 
@@ -976,7 +1015,7 @@ static WINAPI LONG tt_LsaGetQuotasForAccount(HANDLE acct_h, QUOTA_LIMITS_ *quota
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(quotas_out, sizeof(QUOTA_LIMITS_), &pst)) return (LONG)pst;
 
-    std::shared_ptr<lsa_account_record> rec;
+    lsa_acct_ref rec;
     LONG st = lsa_check_account(acct_h, ACCOUNT_VIEW_, rec);
     if (st) return st;
 
@@ -996,7 +1035,7 @@ static WINAPI LONG tt_LsaSetQuotasForAccount(HANDLE acct_h, QUOTA_LIMITS_ *quota
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(quotas_in, sizeof(QUOTA_LIMITS_), &pst)) return (LONG)pst;
 
-    std::shared_ptr<lsa_account_record> rec;
+    lsa_acct_ref rec;
     LONG st = lsa_check_account(acct_h, ACCOUNT_ADJUST_QUOTAS_, rec);
     if (st) return st;
 
@@ -1018,7 +1057,7 @@ static WINAPI LONG tt_LsaGetSystemAccessAccount(HANDLE acct_h, ULONG *access_out
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(access_out, sizeof(ULONG), &pst)) return (LONG)pst;
 
-    std::shared_ptr<lsa_account_record> rec;
+    lsa_acct_ref rec;
     LONG st = lsa_check_account(acct_h, ACCOUNT_VIEW_, rec);
     if (st) return st;
 
@@ -1034,7 +1073,7 @@ static WINAPI LONG tt_LsaGetSystemAccessAccount(HANDLE acct_h, ULONG *access_out
 static WINAPI LONG tt_LsaSetSystemAccessAccount(HANDLE acct_h, ULONG access)
 {
     SaveLastError save_le;
-    std::shared_ptr<lsa_account_record> rec;
+    lsa_acct_ref rec;
     LONG st = lsa_check_account(acct_h, ACCOUNT_ADJUST_SYS_ACCESS_, rec);
     if (st) return st;
 
@@ -1091,16 +1130,17 @@ static WINAPI LONG tt_LsaQuerySecurityObject(HANDLE obj_h, DWORD sec_info, void 
     DWORD granted = 0;
     bool valid = lsa_handle_sd_get(obj_h, stored, &granted);
     if (!valid) {
-        std::shared_ptr<lsa_account_record> rec;
+        lsa_acct_ref rec;
         LONG st = lsa_check_account(obj_h, 0, rec, &granted);
         if (st) return ST_INVALID_HANDLE_;
         tt::ScopedLock lk(g_lsa3_lock);
         stored = rec->sd_blob;
     }
 
-    if ((sec_info & 0x17u) && !(granted & READ_CONTROL_))
+    DWORD eff_info = sec_info & 0x1Fu;
+    if ((eff_info & 0x17u) && !(granted & READ_CONTROL_))
         return ST_ACCESS_DENIED_;
-    if ((sec_info & 0x08u) && !(granted & ACCESS_SYSTEM_SECURITY_))
+    if ((eff_info & 0x08u) && !(granted & ACCESS_SYSTEM_SECURITY_))
         return ST_ACCESS_DENIED_;
 
     if (stored.empty()) stored = make_default_lsa_sd();
@@ -1108,7 +1148,7 @@ static WINAPI LONG tt_LsaQuerySecurityObject(HANDLE obj_h, DWORD sec_info, void 
     if (!view_sd((const SD_ *)stored.data(), stored.size(), v))
         stored = make_default_lsa_sd();
     view_sd((const SD_ *)stored.data(), stored.size(), v);
-    std::vector<BYTE> filtered = finish_sd(v, sec_info ? (sec_info & 0x1Fu) : 0x07u, nullptr);
+    std::vector<BYTE> filtered = finish_sd(v, eff_info, nullptr);
     if (filtered.empty()) return ST_NO_MEMORY_;
 
     void *blk = tt_heap_alloc(filtered.size(), false);
@@ -1131,7 +1171,7 @@ static WINAPI LONG tt_LsaSetSecurityObject(HANDLE obj_h, DWORD sec_info, void *s
     std::vector<BYTE> cur;
     DWORD granted = 0;
     bool is_ext_lsa = lsa_handle_sd_get(obj_h, cur, &granted);
-    std::shared_ptr<lsa_account_record> acct_rec;
+    lsa_acct_ref acct_rec;
     if (!is_ext_lsa) {
         LONG st = lsa_check_account(obj_h, 0, acct_rec, &granted);
         if (st) return ST_INVALID_HANDLE_;
@@ -1794,7 +1834,7 @@ static BOOL logon_user_ex_u16(const std::u16string &user, bool has_dom, const st
 
     void *lsid = nullptr;
     if (ppLogonSid) {
-        sid_buf sb = make_sid(5, { 5, 0, 0x1000u });
+        sid_buf sb = make_sid(5, { 5, 0, 0x10000u });
         DWORD sl = sid_len(sb.b);
         lsid = tt_local_alloc(sl, true);
         if (!lsid) {

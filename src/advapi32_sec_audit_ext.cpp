@@ -41,6 +41,7 @@
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "util/unwind_undo.h"
+#include "util/code_ptr.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -703,14 +704,12 @@ static WINAPI BOOLEAN tt_AuditSetGlobalSaclA(const char *obj_type, ACL_ *p_acl)
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
+    std::vector<BYTE> acl_snap;
     if (p_acl) {
         NTSTATUS pst = 0;
-        if (!probe_acl_read(p_acl, &pst)) {
-            tt_set_last_nt_error(pst);
-            return FALSE;
-        }
-        if (!acl_ok(p_acl)) {
-            tt_set_last_error(ERR_INVALID_ACL_);
+        if (!acl_copy(acl_snap, p_acl, &pst)) {
+            if (pst) tt_set_last_nt_error(pst);
+            else tt_set_last_error(ERR_INVALID_ACL_);
             return FALSE;
         }
     }
@@ -721,7 +720,7 @@ static WINAPI BOOLEAN tt_AuditSetGlobalSaclA(const char *obj_type, ACL_ *p_acl)
         tt_set_last_error(ERR_CALL_NOT_IMPL_);
         return FALSE;
     }
-    return wfn(reinterpret_cast<const WCHAR *>(w.c_str()), p_acl);
+    return wfn(reinterpret_cast<const WCHAR *>(w.c_str()), p_acl ? acl_snap.data() : nullptr);
 }
 
 /* ================================================================== 3. SD / RMControl / AccessMask / Condition / Domain SDDL (10) */
@@ -836,7 +835,7 @@ static WINAPI BOOL tt_GetStringConditionFromBinary(const BYTE *bin_cond, DWORD b
         tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
-    std::u16string u16 = tt_acp_to_u16(cond_str);
+    std::u16string u16 = tt_utf8_to_u16(cond_str);
     WCHAR *w = local_dup_wstr(u16);
     if (!w) {
         tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
@@ -851,12 +850,10 @@ static bool probe_optional_sid(const void *sid)
 {
     if (!sid) return true;
     NTSTATUS pst = 0;
-    if (!probe_sid_read(sid, &pst)) {
-        tt_set_last_nt_error(pst);
-        return false;
-    }
-    if (!sid_valid(sid)) {
-        tt_set_last_error(ERR_INVALID_SID_);
+    sid_buf sb;
+    if (!sid_copy(sb, sid, &pst)) {
+        if (pst) tt_set_last_nt_error(pst);
+        else tt_set_last_error(ERR_INVALID_SID_);
         return false;
     }
     return true;
@@ -1237,20 +1234,34 @@ static WINAPI DWORD tt_FreeInheritedFromArray(INHERITED_FROM_S_<WCHAR> *arr, WOR
 
 /* ---- 4c. TreeResetNamedSecurityInfoA & TreeSetNamedSecurityInfoA ---- */
 
+struct TreeSecSnap {
+    sid_buf owner{}, group{};
+    std::vector<BYTE> dacl, sacl;
+    bool has_owner = false, has_group = false, has_dacl = false, has_sacl = false;
+};
+
 static DWORD probe_tree_inputs(const char *obj_name, DWORD sec_info, void *owner, void *group,
-                               ACL_ *dacl, ACL_ *sacl, std::u16string &wname_out)
+                               ACL_ *dacl, ACL_ *sacl, std::u16string &wname_out, TreeSecSnap &snap)
 {
     std::string a;
     if (!safe_read_astr(obj_name, MAX_STR_CHARS_, a) || a.empty()) return ERR_INVALID_PARAMETER_;
     NTSTATUS pst = 0;
-    if ((sec_info & OWNER_SEC_INFO_) && owner && (!probe_sid_read(owner, &pst) || !sid_valid(owner)))
-        return ERR_INVALID_SID_;
-    if ((sec_info & GROUP_SEC_INFO_) && group && (!probe_sid_read(group, &pst) || !sid_valid(group)))
-        return ERR_INVALID_SID_;
-    if ((sec_info & DACL_SEC_INFO_) && dacl && (!probe_acl_read(dacl, &pst) || !acl_ok(dacl)))
-        return ERR_INVALID_ACL_;
-    if ((sec_info & SACL_SEC_INFO_) && sacl && (!probe_acl_read(sacl, &pst) || !acl_ok(sacl)))
-        return ERR_INVALID_ACL_;
+    if ((sec_info & OWNER_SEC_INFO_) && owner) {
+        if (!sid_copy(snap.owner, owner, &pst)) return ERR_INVALID_SID_;
+        snap.has_owner = true;
+    }
+    if ((sec_info & GROUP_SEC_INFO_) && group) {
+        if (!sid_copy(snap.group, group, &pst)) return ERR_INVALID_SID_;
+        snap.has_group = true;
+    }
+    if ((sec_info & DACL_SEC_INFO_) && dacl) {
+        if (!acl_copy(snap.dacl, dacl, &pst)) return ERR_INVALID_ACL_;
+        snap.has_dacl = true;
+    }
+    if ((sec_info & SACL_SEC_INFO_) && sacl) {
+        if (!acl_copy(snap.sacl, sacl, &pst)) return ERR_INVALID_ACL_;
+        snap.has_sacl = true;
+    }
     wname_out = tt_acp_to_u16(a);
     return ERR_SUCCESS_;
 }
@@ -1295,6 +1306,7 @@ static WINAPI void tree_ansi_progress_thunk(WCHAR *obj_name, DWORD status, int *
         free(heap_buf);
         tt_nosuspend_leave();
     } else {
+        tt::AppCall app;
         ctx->cb(p, status, invoke_setting, ctx->args, sec_set);
     }
 }
@@ -1305,14 +1317,20 @@ static WINAPI DWORD tt_TreeResetNamedSecurityInfoA(char *obj_name, int obj_type,
 {
     SaveLastError sle;
     std::u16string wname;
-    DWORD perr = probe_tree_inputs(obj_name, sec_info, owner, group, dacl, sacl, wname);
+    TreeSecSnap snap;
+    DWORD perr = probe_tree_inputs(obj_name, sec_info, owner, group, dacl, sacl, wname, snap);
     if (perr) return perr;
+    if (progress && !tt_code_callable(progress)) return ERR_INVALID_PARAMETER_;
     typedef DWORD (WINAPI *wfn_t)(WCHAR *, int, DWORD, void *, void *, ACL_ *, ACL_ *, BOOL, void *, int, void *);
     auto wfn = lookup_api<wfn_t>("advapi32", "TreeResetNamedSecurityInfoW");
     if (!wfn) return ERR_CALL_NOT_IMPL_;
     TreeAnsiProgressCtx ctx{ reinterpret_cast<fn_progress_a_t>(progress), args };
     return wfn(reinterpret_cast<WCHAR *>(const_cast<char16_t *>(wname.c_str())), obj_type, sec_info,
-               owner, group, dacl, sacl, keep_explicit,
+               snap.has_owner ? snap.owner.b : owner,
+               snap.has_group ? snap.group.b : group,
+               snap.has_dacl ? reinterpret_cast<ACL_ *>(snap.dacl.data()) : dacl,
+               snap.has_sacl ? reinterpret_cast<ACL_ *>(snap.sacl.data()) : sacl,
+               keep_explicit,
                progress ? reinterpret_cast<void *>(tree_ansi_progress_thunk) : nullptr, pis,
                progress ? &ctx : args);
 }
@@ -1323,14 +1341,20 @@ static WINAPI DWORD tt_TreeSetNamedSecurityInfoA(char *obj_name, int obj_type, D
 {
     SaveLastError sle;
     std::u16string wname;
-    DWORD perr = probe_tree_inputs(obj_name, sec_info, owner, group, dacl, sacl, wname);
+    TreeSecSnap snap;
+    DWORD perr = probe_tree_inputs(obj_name, sec_info, owner, group, dacl, sacl, wname, snap);
     if (perr) return perr;
+    if (progress && !tt_code_callable(progress)) return ERR_INVALID_PARAMETER_;
     typedef DWORD (WINAPI *wfn_t)(WCHAR *, int, DWORD, void *, void *, ACL_ *, ACL_ *, DWORD, void *, int, void *);
     auto wfn = lookup_api<wfn_t>("advapi32", "TreeSetNamedSecurityInfoW");
     if (!wfn) return ERR_CALL_NOT_IMPL_;
     TreeAnsiProgressCtx ctx{ reinterpret_cast<fn_progress_a_t>(progress), args };
     return wfn(reinterpret_cast<WCHAR *>(const_cast<char16_t *>(wname.c_str())), obj_type, sec_info,
-               owner, group, dacl, sacl, action,
+               snap.has_owner ? snap.owner.b : owner,
+               snap.has_group ? snap.group.b : group,
+               snap.has_dacl ? reinterpret_cast<ACL_ *>(snap.dacl.data()) : dacl,
+               snap.has_sacl ? reinterpret_cast<ACL_ *>(snap.sacl.data()) : sacl,
+               action,
                progress ? reinterpret_cast<void *>(tree_ansi_progress_thunk) : nullptr, pis,
                progress ? &ctx : args);
 }

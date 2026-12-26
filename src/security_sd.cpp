@@ -4,6 +4,8 @@
 #include "util/guid.h"
 #include "util/sd_tail.h"
 #include "util/sid.h"
+#include "util/guest_copy.h"
+#include "util/str_conv.h"
 #include <openssl/sha.h>
 
 /* ------------------------------------------------------------------ SDDL */
@@ -247,7 +249,10 @@ static WINAPI BOOL tt_ConvertStringSecurityDescriptorToSecurityDescriptorA(const
     if (!tt_safe_cstrnlen(s, 65536, &slen) || !tt_mem_writable(out, sizeof *out) || (len && !tt_mem_writable(len, sizeof *len))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
-    return sddl_to_sd(s, rev, out, len);
+    std::string snap(slen, '\0');
+    if (slen && !tt_peek_copy(&snap[0], s, slen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    std::string u8 = tt_u16_to_utf8(tt_acp_to_u16(snap));
+    return sddl_to_sd(u8.c_str(), rev, out, len);
 }
 static WINAPI BOOL tt_ConvertStringSecurityDescriptorToSecurityDescriptorW(const WCHAR *s, DWORD rev, void **out, ULONG *len)
 {
@@ -623,7 +628,7 @@ static WINAPI BOOL tt_DeleteAce(ACL_ *acl, DWORD i)
  * revision 3; the ACL's revision is raised to the one given. */
 static WINAPI BOOL tt_AddAce(ACL_ *acl, DWORD rev, DWORD start, void *list, DWORD list_len)
 {
-    if (!acl || !tt_mem_readable(acl, sizeof(ACL_)) || rev > 0xFFu || !list) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!acl || !tt_mem_readable(acl, sizeof(ACL_)) || rev < 2u || rev > 4u || !list) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     ACL_ hdr; tt_read_once(hdr, acl);
     if (hdr.AclSize < sizeof(ACL_) || !tt_mem_writable(acl, hdr.AclSize) || hdr.AclRevision < 2 || hdr.AclRevision > 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (list_len > (DWORD)(hdr.AclSize - sizeof(ACL_))) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }

@@ -14185,3 +14185,13 @@ src/avrt.cpp                         ^test_h14g_dstorage_1440\b
 src/vk_gamma.cpp                     ^test_h14g_dstorage_1440\b
 src/gl_gamma.cpp                     ^test_h14g_dstorage_1440\b
 tests/test_h14g_dstorage_1440.c      ^test_h14g_dstorage_1440\b
+# test_h14i_secreg_1440: Hunt-14 P4C Security & Registry (H14I-4/11/25/26/27/28/30/31/32/34/35/36 + LT-C2-07-ADVA)
+src/security.cpp                     ^test_h14i_secreg_1440\b
+src/security_access.cpp              ^test_h14i_secreg_1440\b
+src/security_aclapi.cpp              ^test_h14i_secreg_1440\b
+src/security_objects.cpp             ^test_h14i_secreg_1440\b
+src/security_sd.cpp                  ^test_h14i_secreg_1440\b
+src/advapi32_lsa_efs_safer.cpp       ^test_h14i_secreg_1440\b
+src/advapi32_sec_audit_ext.cpp       ^test_h14i_secreg_1440\b
+src/registry.cpp                     ^test_h14i_secreg_1440\b
+tests/test_h14i_secreg_1440.c        ^test_h14i_secreg_1440\b

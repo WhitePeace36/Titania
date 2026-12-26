@@ -23,6 +23,7 @@
  *   by any process of the prefix; notifications are one-shot, as on Windows.
  */
 #include "titania.h"
+#include <new>
 #include "util/handle_rights.h"
 #include "nt_io.h"
 #include "util/reg_name.h"
@@ -878,7 +879,8 @@ Key *child(Key *k, std::u16string_view sub, bool create, bool *created = nullptr
     /* the cap keeps every recursive tree walker (compaction's write_key, free_tree, clone, ...) off a stack overflow,
      * also for an over-deep chain in an older log being replayed */
     if (!create || k->depth >= REG_MAX_DEPTH) return nullptr;
-    Key *c = new Key;
+    Key *c = new (std::nothrow) Key;
+    if (!c) return nullptr;
     c->name = name_of(u16(sub)); set_parent(c, k); c->hive = k->hive; c->depth = k->depth + 1; c->write_time = now_ft();
     c->mounted = mounted || (k->mounted && !vol);
     c->vol = vol || k->vol || c->mounted;
@@ -2182,7 +2184,7 @@ void map_gen(bool take_session_lock = true)
     }
     const bool already = reg.gen != nullptr;
     if (already && (!take_session_lock || reg.gen_fd >= 0 || is_service_host())) return;
-    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    int fd = (int)TEMP_FAILURE_RETRY(open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644));
     /* (a user who may never open it compacts: a log of an earlier boot needs that. Shortcut: killed between the renames he leaves
      * no mark, and what processes with registry.gen write until one without, or a new one, finishes it is lost) */
     if (!already) reg.gen_shut = fd < 0 && errno != EACCES && errno != EPERM;
@@ -6789,12 +6791,15 @@ namespace {
 Key *clone(const Key *src, LONG *stop = nullptr)
 {
     ensure_values(src);
-    Key *k = new Key;
+    Key *k = new (std::nothrow) Key;
+    if (!k) return nullptr;
     k->name = src->name; k->cls = src->cls; k->link = src->link; k->values.assign(src->values); k->write_time = src->write_time; k->vol = src->vol;
     for (auto &c : src->children) {
         if (stop && !*stop) *stop = c.second->link ? ERROR_INVALID_PARAMETER : need_key(c.second, KEY_QUERY | KEY_ENUM);
         if (stop && *stop) break;
-        Key *d = clone(c.second, stop); set_parent(d, k); k->children.set(c.first, d);
+        Key *d = clone(c.second, stop);
+        if (!d) { destroy(k); return nullptr; }
+        set_parent(d, k); k->children.set(c.first, d);
     }
     return k;
 }
@@ -6994,7 +6999,8 @@ LONG load_tree(const std::string &path, Key *root, bool *saw_sd = nullptr, bool 
                 u16 l = lower(name);
                 auto it = parent->children.find(l);
                 if (it != parent->children.end()) return it->second;
-                Key *c = new Key;
+                Key *c = new (std::nothrow) Key;
+                if (!c) return nullptr;
                 c->name = name;
                 set_parent(c, parent);
                 c->hive = parent->hive;
@@ -7192,6 +7198,7 @@ LONG copy_tree(HANDLE hsrc, const char16_t *sub, HANDLE hdst)
     if (!s->cls.empty()) return ERROR_INVALID_PARAMETER;   /* Win11 26100 refuses a source key with a class, copying nothing */
     LONG stop = 0;
     Key *copy = clone(s, s == &reg.machine ? nullptr : &stop);   /* (HKLM: without its closed subkeys) */
+    if (!copy) return ERROR_NOT_ENOUGH_MEMORY;
     if (s == &reg.machine || d == &reg.machine) drop_closed(copy);
     bool ok = true;
     LONG e = ERROR_SUCCESS;
@@ -7259,7 +7266,7 @@ LONG save_file_error(const std::string &path, int e)
 {
     if (e == ENOENT || e == ENOTDIR) return ERROR_PATH_NOT_FOUND;
     LONG r = save_error(e);
-    if (r == 112) if (int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644); fd >= 0) close(fd);
+    if (r == 112) if (int fd = (int)TEMP_FAILURE_RETRY(open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644)); fd >= 0) close(fd);
     return r == 1016 ? tt_errno_to_win(e) : r;
 }
 /* the key as a hive file's bytes; path: the file they are for, which must not be there */
@@ -7567,7 +7574,8 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
             if (e == EWOULDBLOCK) return 32 /* ERROR_SHARING_VIOLATION */;
         }
     }
-    Key *root = new Key;
+    Key *root = new (std::nothrow) Key;
+    if (!root) { if (file_lfd >= 0) close(file_lfd); return ERROR_NOT_ENOUGH_MEMORY; }
     root->name = u"AppKey";
     FileId id = file_id(path);
     bool saw_sd = false, saw_link = false;
@@ -8165,7 +8173,8 @@ bool tt_key_export(tt_object *o, std::string *path, uint32_t *flags, int *view)
 static Key *clone_persistent(const Key *src)
 {
     ensure_values(src);
-    Key *k = new Key;
+    Key *k = new (std::nothrow) Key;
+    if (!k) return nullptr;
     k->name = src->name;
     k->cls = src->cls; k->link = src->link;
     if (!src->vol) {
@@ -8174,6 +8183,7 @@ static Key *clone_persistent(const Key *src)
         for (auto &c : src->children) {
             if (c.second->vol) continue;
             Key *d = clone_persistent(c.second);
+            if (!d) { destroy(k); return nullptr; }
             set_parent(d, k);
             k->children.set(c.first, d);
         }
@@ -8212,6 +8222,7 @@ LONG tt_reg_save_merged(HANDLE high, HANDLE low, const char16_t *file)
     struct stat st;
     if (!stat(path.c_str(), &st)) return ERROR_ALREADY_EXISTS;
     Key *merged = clone_persistent(lk);
+    if (!merged) return ERROR_NOT_ENOUGH_MEMORY;
     if (hk->vol && lk->vol) merged->vol = true;
     overlay_persistent(merged, hk);
     if (lk == &reg.machine || hk == &reg.machine) drop_closed(merged);
@@ -8279,7 +8290,7 @@ bool tt_key_dup_access(HANDLE src, DWORD granted, DWORD access, DWORD opts, DWOR
  * over and the "#" line after them): only that head is read, the file size says the rest */
 static bool log_has_changes(int hive)
 {
-    int fd = open(log_path(hive).c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = (int)TEMP_FAILURE_RETRY(open(log_path(hive).c_str(), O_RDONLY | O_CLOEXEC));
     if (fd < 0) return false;
     struct stat st;
     std::string s;
@@ -8486,7 +8497,8 @@ static Key *hklm_snap_walk(tt_reg_hklm_snap *s, const std::string &key)
 }
 tt_reg_hklm_snap *tt_reg_hklm_open(const std::string &prefix)
 {
-    auto *s = new tt_reg_hklm_snap;
+    auto *s = new (std::nothrow) tt_reg_hklm_snap;
+    if (!s) return nullptr;
     if (tt_prefix && *tt_prefix && prefix == tt_prefix && __atomic_load_n(&reg.loaded, __ATOMIC_ACQUIRE)) {
         s->live = true;
         return s;
@@ -9362,8 +9374,8 @@ static WINAPI LONG tt_RegConnectRegistryW(LPCWSTR machine, HANDLE k, HANDLE *out
     HANDLE p = predefined(k);
     if (p != HKEY_LOCAL_MACHINE && p != HKEY_USERS && p != HKEY_PERFORMANCE_DATA) return ERROR_INVALID_HANDLE;
     if (!out) return ERROR_INVALID_PARAMETER;
-    if (machine && *machine) {
-        const WCHAR *m = machine;
+    if (m16.s && *m16.s) {
+        const WCHAR *m = (const WCHAR *)m16.s;
         if (m[0] == '\\' && m[1] == '\\') m += 2;
         typedef BOOL (WINAPI *gcn_t)(LPWSTR, DWORD *);
         WCHAR me[64]; DWORD n = 64;
@@ -9375,7 +9387,7 @@ static WINAPI LONG tt_RegConnectRegistryW(LPCWSTR machine, HANDLE k, HANDLE *out
     *out = k;
     return ERROR_SUCCESS;
 }
-static WINAPI LONG tt_RegConnectRegistryA(LPCSTR machine, HANDLE k, HANDLE *out) { TT_REG_CALL_ARGS(str_ok(machine) && out_ok(out)); u16 m = from_a(machine); return tt_RegConnectRegistryW(machine ? (LPCWSTR)m.c_str() : nullptr, k, out); }
+static WINAPI LONG tt_RegConnectRegistryA(LPCSTR machine, HANDLE k, HANDLE *out) { StrA m(machine); TT_REG_CALL_ARGS(m.ok && out_ok(out)); return tt_RegConnectRegistryW((LPCWSTR)m.s, k, out); }
 /* HKCU\Software\Classes: the user's part of HKCR */
 static WINAPI LONG tt_RegOpenUserClassesRoot(HANDLE token, DWORD opt, DWORD sam, HANDLE *out)
 {

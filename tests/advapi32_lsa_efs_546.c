@@ -386,9 +386,30 @@ static void test_lsa(HMODULE adv)
     PSECURITY_DESCRIPTOR qsd = NULL;
     CHECK(fQuerySec(pol_zero, DACL_SECURITY_INFORMATION, &qsd) == (LONG)0xC0000022 && qsd == NULL,
           "LsaQuerySecurityObject zero-access -> ACCESS_DENIED");
-    CHECK(fOpenSce(NULL, &oa, ACCESS_SYSTEM_SECURITY, &pol_sacl) == 0 && pol_sacl != NULL, "LsaOpenPolicySce ACCESS_SYSTEM_SECURITY");
-    CHECK(fQuerySec(pol_sacl, SACL_SECURITY_INFORMATION, &qsd) == 0 && qsd != NULL && IsValidSecurityDescriptor(qsd),
-          "LsaQuerySecurityObject SACL with ACCESS_SYSTEM_SECURITY");
+    /* Win11 26100 (own-tests/table.tsv:394): ACCESS_SYSTEM_SECURITY requires SeSecurityPrivilege */
+    CHECK(fOpenSce(NULL, &oa, ACCESS_SYSTEM_SECURITY, &pol_sacl) == (LONG)0xC0000061 && pol_sacl == NULL,
+          "LsaOpenPolicySce ACCESS_SYSTEM_SECURITY without SeSecurityPrivilege -> PRIVILEGE_NOT_HELD");
+    {
+        HANDLE ptok_s = NULL;
+        LUID sec_luid = { 0, 0 };
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &ptok_s) &&
+            LookupPrivilegeValueW(NULL, L"SeSecurityPrivilege", &sec_luid)) {
+            TOKEN_PRIVILEGES tp_s;
+            tp_s.PrivilegeCount = 1;
+            tp_s.Privileges[0].Luid = sec_luid;
+            tp_s.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            AdjustTokenPrivileges(ptok_s, FALSE, &tp_s, 0, NULL, NULL);
+            CHECK(fOpenSce(NULL, &oa, ACCESS_SYSTEM_SECURITY, &pol_sacl) == 0 && pol_sacl != NULL,
+                  "LsaOpenPolicySce ACCESS_SYSTEM_SECURITY with SeSecurityPrivilege");
+            CHECK(fQuerySec(pol_sacl, SACL_SECURITY_INFORMATION, &qsd) == 0 && qsd != NULL && IsValidSecurityDescriptor(qsd),
+                  "LsaQuerySecurityObject SACL with ACCESS_SYSTEM_SECURITY");
+            tp_s.Privileges[0].Attributes = 0;
+            AdjustTokenPrivileges(ptok_s, FALSE, &tp_s, 0, NULL, NULL);
+            CloseHandle(ptok_s);
+        } else {
+            CHECK(0, "enable SeSecurityPrivilege for LsaOpenPolicySce");
+        }
+    }
     if (qsd) {
         CHECK(fSetSec(pol_zero, DACL_SECURITY_INFORMATION, qsd) == (LONG)0xC0000022,
               "LsaSetSecurityObject zero-access -> ACCESS_DENIED");

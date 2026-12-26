@@ -2,6 +2,7 @@
 #include "security_internal.h"
 #include "util/guest_copy.h"
 #include "util/guid.h"
+#include "util/str_conv.h"
 
 /* ------------------------------------------------------------------ descriptor parts (absolute or self-relative) */
 
@@ -237,17 +238,20 @@ static WINAPI BOOL tt_GetAclInformation(ACL_ *acl, void *info, DWORD len, int cl
 
 /* ------------------------------------------------------------------ descriptor -> SDDL */
 
-static void sddl_put_sid(std::string &o, const void *sid)
+static bool sddl_put_sid(std::string &o, const void *sid)
 {
-    for (const wk &w : known) if (w.alias) { sid_buf b = wk_sid(w); if (sid_eq(sid, b.b)) { o += w.alias; return; } }
+    for (const wk &w : known) if (w.alias) { sid_buf b = wk_sid(w); if (sid_eq(sid, b.b)) { o += w.alias; return true; } }
     sid_buf ud = make_sid(5, { 84, 0, 0, 0, 0, 0 });
-    if (sid_eq(sid, ud.b)) { o += "UD"; return; }
+    if (sid_eq(sid, ud.b)) { o += "UD"; return true; }
     /* the computer's own administrator and guest accounts (the other domain aliases name a domain's groups) */
     for (DWORD rid : { 500u, 501u }) {
         sid_buf a = account_domain_sid(); memcpy(a.b + 8 + 4 * a.b[1], &rid, 4); a.b[1]++;
-        if (sid_eq(sid, a.b)) { o += rid == 500 ? "LA" : "LG"; return; }
+        if (sid_eq(sid, a.b)) { o += rid == 500 ? "LA" : "LG"; return true; }
     }
-    char *n = sid_string(sid); o += n; free(n);
+    char *n = sid_string(sid);
+    if (!n) return false;
+    o += n; free(n);
+    return true;
 }
 static void sddl_put_rights(std::string &o, DWORD mask, bool label)
 {
@@ -437,7 +441,7 @@ static bool lit_at(const BYTE *b, size_t n, size_t &i, std::string &s, int depth
         return true;
     }
     if (t == 0x18) { s = "#"; char h[3]; for (DWORD k = 0; k < l; k++) { snprintf(h, sizeof h, "%02x", d[k]); s += h; } return true; }
-    if (t == 0x51) { if (l < 8 || !sid_valid(d) || sid_len(d) > l) return false; std::string x; sddl_put_sid(x, d); s = "SID(" + x + ")"; return true; }
+    if (t == 0x51) { if (l < 8 || !sid_valid(d) || sid_len(d) > l) return false; std::string x; if (!sddl_put_sid(x, d)) return false; s = "SID(" + x + ")"; return true; }
     if (t == 0x50) {
         size_t end = i, save = i - l; i = save;
         s = "{";
@@ -527,7 +531,7 @@ static bool sddl_put_acl(std::string &o, ULONG &slack, const ACL_ *acl, WORD ctr
             }
             o += ";";
         }
-        sddl_put_sid(o, sid);
+        if (!sddl_put_sid(o, sid)) return false;
         if (callback && sid + sid_len(sid) < p + size) {
             std::string c;
             if (!cond::decompile(sid + sid_len(sid), p + size - (sid + sid_len(sid)), c)) return false;
@@ -544,8 +548,8 @@ static bool sd_to_sddl(const SD_ *sd, DWORD what, std::string &o, DWORD *err, UL
     if (!probe_sd_hdr(sd, &rev, &ctrl, part)) { *err = ERROR_NOACCESS; return false; }
     if (rev != 1) { *err = ERROR_INVALID_SECURITY_DESCR; return false; }
     sid_buf sid;
-    if ((what & 1) && part[0]) { if (!sid_copy(sid, part[0]) || !sid_valid(sid.b)) { *err = ERROR_INVALID_SID; return false; } o += "O:"; sddl_put_sid(o, sid.b); }
-    if ((what & 2) && part[1]) { if (!sid_copy(sid, part[1]) || !sid_valid(sid.b)) { *err = ERROR_INVALID_SID; return false; } o += "G:"; sddl_put_sid(o, sid.b); }
+    if ((what & 1) && part[0]) { if (!sid_copy(sid, part[0]) || !sid_valid(sid.b)) { *err = ERROR_INVALID_SID; return false; } o += "O:"; if (!sddl_put_sid(o, sid.b)) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; } }
+    if ((what & 2) && part[1]) { if (!sid_copy(sid, part[1]) || !sid_valid(sid.b)) { *err = ERROR_INVALID_SID; return false; } o += "G:"; if (!sddl_put_sid(o, sid.b)) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; } }
     if ((what & 4) && (ctrl & 0x4)) { o += "D:"; if (!sddl_put_acl(o, slack, (const ACL_ *)part[3], ctrl, false)) { *err = ERROR_INVALID_ACL; return false; } }
     if ((what & 0x18) && (ctrl & 0x10)) {   /* the SACL, or only its labels (LABEL_SECURITY_INFORMATION) */
         o += "S:";
@@ -569,14 +573,15 @@ static WINAPI BOOL tt_ConvertSecurityDescriptorToStringSecurityDescriptorW(const
     std::string o;
     ULONG slack = 0;
     if (!sd_to_sddl_checked(sd, rev, what, out, len, o, slack)) return FALSE;
+    std::u16string u16 = tt_utf8_to_u16(o);
     /* sized from the reported estimate below, as Windows, so a caller copying *len characters stays inside the block */
-    WCHAR *w = (WCHAR *)tt_local_alloc((o.size() + std::max<ULONG>(slack, 1)) * 2, true);
+    WCHAR *w = (WCHAR *)tt_local_alloc((u16.size() + std::max<ULONG>(slack, 1)) * 2, true);
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    for (size_t i = 0; i <= o.size(); i++) w[i] = (WCHAR)(BYTE)o.c_str()[i];
+    memcpy(w, u16.c_str(), (u16.size() + 1) * sizeof(WCHAR));
     *out = w;
     /* Windows' size estimate, not the text: no terminator, one more per ACE, hex rights at 10 characters
      * (Win11 26100: "" 0, "D:" 2, "D:P(A;OICI;FA;;;SY)(A;;0x1200a9;;;BU)" 41) */
-    if (len) *len = (ULONG)o.size() + slack;
+    if (len) *len = (ULONG)u16.size() + slack;
     tt_set_last_error(0);
     return TRUE;
 }
@@ -585,11 +590,12 @@ static WINAPI BOOL tt_ConvertSecurityDescriptorToStringSecurityDescriptorA(const
     std::string o;
     ULONG slack = 0;
     if (!sd_to_sddl_checked(sd, rev, what, out, len, o, slack)) return FALSE;
-    char *a = (char *)tt_local_alloc(o.size() + 1, false);
+    std::string acp = tt_u16_to_acp(tt_utf8_to_u16(o));
+    char *a = (char *)tt_local_alloc(acp.size() + 1, false);
     if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    memcpy(a, o.c_str(), o.size() + 1);
+    memcpy(a, acp.c_str(), acp.size() + 1);
     *out = a;
-    if (len) *len = (ULONG)o.size() + 1;
+    if (len) *len = (ULONG)acp.size() + 1;
     tt_set_last_error(0);
     return TRUE;
 }

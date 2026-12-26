@@ -13,6 +13,7 @@
 #include "util/named_object.h"
 #include <fcntl.h>
 #include <limits.h>
+#include <new>
 
 /* ---- files and directories */
 static std::string parent_dir(const std::string &p)
@@ -72,7 +73,10 @@ static bool dir_cache_get(const std::string &p, const dir_id &id, eff_dacl &out)
 static void dir_cache_put(const std::string &p, const dir_id &id, const eff_dacl &d, uint64_t g)
 {
     tt::ScopedLock l(dir_cache_lock);
-    if (!dir_cache) dir_cache = new std::vector<dir_cache_entry>();
+    if (!dir_cache) {
+        dir_cache = new (std::nothrow) std::vector<dir_cache_entry>();
+        if (!dir_cache) return;
+    }
     for (auto &e : *dir_cache) if (e.path == p) { e.d = d; e.gen = g; e.when = now_ms(); e.id = id; return; }
     if (dir_cache->size() >= 128) dir_cache->erase(dir_cache->begin(), dir_cache->begin() + 64);
     dir_cache->push_back({ p, d, g, now_ms(), id });

@@ -6,6 +6,7 @@
 #include "util/fd_io.h"
 #include "util/try_alloc.h"
 #include "util/wow64_out.h"
+#include "util/unwind_undo.h"
 #include <errno.h>
 #include <sys/mman.h>
 #include <new>
@@ -1339,10 +1340,18 @@ static BOOL create_process_token(HANDLE tok, const WCHAR *app, WCHAR *cmd, void 
         DWORD il; { tt::ScopedLock l(t.t->lock); il = token_il(t.t); }
         TT_TRACE("CreateProcessAsUser: %s token, integrity 0x%x: %s\n", restricted ? "a restricted" : "an unrestricted", (unsigned)il, cmd ? tt::U8(cmd).c_str() : "");
     }
+    token *held = t.t;
+    t.t = nullptr;
+    tt::UnwindUndo tok_undo(held, [](void *p) { token_unref((token *)p); }, true);
+    tt::UnwindUndo sp_undo([]() -> void * { return spawn_token; }, [](void *p) { spawn_token = (token *)p; });
     token *saved = spawn_token;
-    spawn_token = t.t;
+    spawn_token = held;
     BOOL r = create_process_w(app, cmd, pa, ta, inh, flags, env, dir, si, pi);
+    sp_undo.back();
     spawn_token = saved;
+    sp_undo.end();
+    tok_undo.end();
+    token_unref(held);
     return r;
 }
 /* Scoped primary token override for NtCreateUserProcess (PS_ATTRIBUTE_TOKEN): validates tok (requiring
@@ -1375,9 +1384,22 @@ static WINAPI BOOL tt_CreateProcessAsUserA(HANDLE tok, const char *app, char *cm
 {   /* STARTUPINFOA and the environment block as CreateProcessA (spawn.cpp) passes them */
     WCHAR *c = cmd ? tt_acp2w(cmd, -1) : NULL;
     if (tt_ansi_cmdline_refused(cmd, c)) { free(c); return FALSE; }
-    WCHAR *a = app ? tt_acp2w(app, -1) : NULL, *d = dir ? tt_acp2w(dir, -1) : NULL;
+    tt::UnwindUndo c_undo(c, free, true);
+    WCHAR *a = app ? tt_acp2w(app, -1) : NULL;
+    tt::UnwindUndo a_undo(a, free, true);
+    WCHAR *d = dir ? tt_acp2w(dir, -1) : NULL;
+    tt::UnwindUndo d_undo(d, free, true);
+    if ((app && !a) || (dir && !d)) {
+        d_undo.end(); free(d);
+        a_undo.end(); free(a);
+        c_undo.end(); free(c);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     BOOL r = create_process_token(tok, a, c, pa, ta, inh, flags, env, d, si, pi);
-    free(a); free(c); free(d);
+    d_undo.end(); free(d);
+    a_undo.end(); free(a);
+    c_undo.end(); free(c);
     return r;
 }
 static WINAPI BOOL tt_CreateProcessWithTokenW(HANDLE tok, DWORD logon, const WCHAR *app, WCHAR *cmd, DWORD flags, void *env, const WCHAR *dir, void *si, void *pi)
@@ -1624,6 +1646,8 @@ static WINAPI LONG tt_LsaOpenPolicy(void *system, void *attrs, DWORD access, HAN
     }
     if ((access & ~0xF31F1FFFu) != 0)
         return ST_LSA_ACCESS_DENIED_;
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
+        return ST_PRIVILEGE_NOT_HELD_;
     DWORD granted = lsa_map_policy_access(access);
     HANDLE h = scm_handle('L', (intptr_t)(uintptr_t)granted);
     if (!h) return (LONG)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES: handle table full (as LsaOpenPolicy's sibling in advapi32_lsa_efs_safer.cpp) */
