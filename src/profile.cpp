@@ -25,6 +25,7 @@
 #include "nls.h"
 #include "codepage.h"
 #include "timezones.h"
+#include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
@@ -550,28 +551,29 @@ static std::shared_ptr<const ini_file> load_read(const ws &file)
         gen0 = entry->flush_gen;
     }
     if (snap && ini_fresh(*snap, st)) return snap;
-    FILE *fp = fopen(key.c_str(), "rbe");
-    if (!fp) return empty_ini_snap();
     struct stat st2;
-    if (fstat(fileno(fp), &st2) || !S_ISREG(st2.st_mode)) { fclose(fp); return empty_ini_snap(); }
+    int fd = tt_open_regular_ro(key.c_str(), &st2);
+    if (fd < 0) return empty_ini_snap();
     /* not while a writer is at it (half a file); but some other program's lock does not stop a read */
-    bool locked;
-    (void)tt_save_flock(fileno(fp), LOCK_SH, 200, &locked);
-    if (fstat(fileno(fp), &st2) || st2.st_size < 0 || (uint64_t)st2.st_size > SIZE_MAX) {
-        if (locked) tt_flock_unlock_ns(fileno(fp));
-        fclose(fp);
+    bool locked = false;
+    (void)tt_save_flock(fd, LOCK_SH, 200, &locked);
+    if (fstat(fd, &st2) || !S_ISREG(st2.st_mode) || st2.st_size < 0 || (uint64_t)st2.st_size > SIZE_MAX) {
+        if (locked) tt_flock_unlock_ns(fd);
+        close(fd);
         return empty_ini_snap();
     }
     size_t want = (size_t)st2.st_size;
     char *raw = want ? (char *)malloc(want) : nullptr;
     if (want && !raw) {
-        if (locked) tt_flock_unlock_ns(fileno(fp));
-        fclose(fp);
+        if (locked) tt_flock_unlock_ns(fd);
+        close(fd);
         return empty_ini_snap();
     }
-    size_t got = want ? fread(raw, 1, want, fp) : 0;
-    if (locked) tt_flock_unlock_ns(fileno(fp));
-    fclose(fp);
+    size_t got = 0;
+    bool read_ok = !want || tt_read_all_fd(fd, raw, want, &got);
+    if (locked) tt_flock_unlock_ns(fd);
+    close(fd);
+    if (!read_ok) { free(raw); return empty_ini_snap(); }
     auto nf = try_shared<ini_file>();
     if (!nf) { free(raw); return empty_ini_snap(); }
     parse_file_data(*nf, std::string_view(raw ? raw : "", got), st2);

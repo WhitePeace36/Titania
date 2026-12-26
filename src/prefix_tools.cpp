@@ -224,23 +224,29 @@ void rm_tree_path(const std::string &path)
     }
 }
 
-bool clone_regular_file(int src_dfd, int dst_dfd, const char *name, const struct stat &st)
+[[gnu::noinline]] bool clone_regular_file(int src_dfd, int dst_dfd, const char *name)
 {
-    mode_t orig_mode = st.st_mode & 07777;
-    int sfd = openat(src_dfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int sfd;
+    do { sfd = openat(src_dfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC); } while (sfd < 0 && errno == EINTR);
     if (sfd < 0) return false;
+    struct stat fst;
+    if (fstat(sfd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+        close(sfd);
+        return false;
+    }
+    mode_t orig_mode = fst.st_mode & 07777;
     int dfd = openat(dst_dfd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, orig_mode | 0600);
     if (dfd < 0) {
         close(sfd);
         return false;
     }
     bool ok = true;
-    if (st.st_size > 0) {
+    if (fst.st_size > 0) {
         if (ioctl(dfd, FICLONE, sfd) != 0) {
             int err = errno;
             if (err == EXDEV || err == EOPNOTSUPP || err == EINVAL || err == ENOSYS ||
                 err == ENOTTY || err == EBADF || err == EPERM || err == EACCES || err == ETXTBSY) {
-                ok = copy_fd_fallback(sfd, dfd, st.st_size);
+                ok = copy_fd_fallback(sfd, dfd, fst.st_size);
             } else {
                 ok = false;
             }
@@ -249,7 +255,7 @@ bool clone_regular_file(int src_dfd, int dst_dfd, const char *name, const struct
     if (ok) {
         if (!tt_copy_xattrs(sfd, dfd) && errno != ENOTSUP && errno != EOPNOTSUPP) ok = false;
         (void)fchmod(dfd, orig_mode);
-        struct timespec ts[2] = { st.st_atim, st.st_mtim };
+        struct timespec ts[2] = { fst.st_atim, fst.st_mtim };
         (void)futimens(dfd, ts);
     }
     int cr = close(dfd);
@@ -317,7 +323,7 @@ bool clone_dir_fd(int src_dfd, int dst_dfd, int depth, bool is_prefix_root, bool
             close(dsub);
             close(ssub);
         } else if (S_ISREG(st.st_mode)) {
-            if (!clone_regular_file(src_dfd, dst_dfd, de->d_name, st)) { ok = false; break; }
+            if (!clone_regular_file(src_dfd, dst_dfd, de->d_name)) { ok = false; break; }
         }
     }
     closedir(d);
@@ -686,15 +692,14 @@ int cmd_kill_prefix(const char *pfx_arg)
 
 bool file_starts_with(const std::string &path, const char *magic)
 {
-    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return false;
     size_t ml = strlen(magic);
     char b[64];
-    if (ml > sizeof b) { close(fd); return false; }
-    ssize_t n;
-    do n = read(fd, b, ml); while (n < 0 && errno == EINTR);
+    if (ml > sizeof b) return false;
+    int fd = tt_open_regular_ro(path.c_str(), nullptr, true);
+    if (fd < 0) return false;
+    bool ok = tt_read_all_fd(fd, b, ml) && !memcmp(b, magic, ml);
     close(fd);
-    return n == (ssize_t)ml && !memcmp(b, magic, ml);
+    return ok;
 }
 
 bool is_valid_titania_prefix(const std::string &canon)

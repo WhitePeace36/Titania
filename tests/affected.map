@@ -16588,3 +16588,19 @@ src/marshal.cpp                      ^test_s119_wave2_1440\b
 src/oleclip.cpp                      ^test_s119_wave2_1440\b
 src/user32_events.cpp                ^test_s119_wave2_1440\b
 tests/test_s119_wave2_1440.c         ^test_s119_wave2_1440\b
+
+# SIB-FIFO-OPEN Part 1: non-blocking S_ISREG FIFO rejection across 12 sibling groups
+src/oleaut32_typelib.cpp          ^test_sib_fifo_open_p1_1440\b
+src/shfileinfo.cpp                ^test_sib_fifo_open_p1_1440\b
+src/profile.cpp                   ^test_sib_fifo_open_p1_1440\b
+src/process_env.cpp               ^test_sib_fifo_open_p1_1440\b
+src/amd_ags.cpp                   ^test_sib_fifo_open_p1_1440\b
+src/setupapi_inf.cpp              ^test_sib_fifo_open_p1_1440\b
+src/msi_ext.cpp                   ^test_sib_fifo_open_p1_1440\b
+src/dwrite.cpp                    ^test_sib_fifo_open_p1_1440\b
+src/proton.cpp                    ^test_sib_fifo_open_p1_1440\b
+src/redist.cpp                    ^test_sib_fifo_open_p1_1440\b
+src/process.cpp                   ^test_sib_fifo_open_p1_1440\b
+src/kernel32_vm.cpp               ^test_sib_fifo_open_p1_1440\b
+src/prefix_tools.cpp              ^test_sib_fifo_open_p1_1440\b
+tests/test_sib_fifo_open_p1_1440.c ^test_sib_fifo_open_p1_1440\b

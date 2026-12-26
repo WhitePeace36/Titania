@@ -25,6 +25,7 @@
 #include "util/call_refs.h"
 #include "util/com_slots.h"
 #include "util/east_asian_fonts.h"
+#include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/guest_array.h"
 #include "util/guest_raise.h"
@@ -485,27 +486,36 @@ void build_system(void)
         if (!strcmp(wf, "Segoe UI Emoji")) {
             bool has_cpal = false;
             for (int fi : c->families[target].fonts) {
-                FILE *fp = fopen(c->fonts[fi].path.c_str(), "rbe");
-                if (!fp) continue;
+                int fd = tt_open_regular_ro(c->fonts[fi].path.c_str());
+                if (fd < 0) continue;
                 uint8_t hdr[12];
-                if (fread(hdr, 1, 12, fp) == 12) {
-                    uint32_t off = 0;
+                if (tt_pread_all(fd, hdr, 12, 0)) {
+                    uint64_t off = 0;
                     if (!memcmp(hdr, "ttcf", 4)) {
                         uint8_t o4[4];
-                        if (fread(o4, 1, 4, fp) == 4) off = ((uint32_t)o4[0] << 24) | ((uint32_t)o4[1] << 16) | ((uint32_t)o4[2] << 8) | o4[3];
-                        if (!off || fseek(fp, (long)off, SEEK_SET) != 0 || fread(hdr, 1, 12, fp) != 12) off = ~0u;
+                        if (tt_pread_all(fd, o4, 4, 12)) off = ((uint64_t)o4[0] << 24) | ((uint64_t)o4[1] << 16) | ((uint64_t)o4[2] << 8) | o4[3];
+                        if (!off || !tt_pread_all(fd, hdr, 12, off)) off = UINT64_MAX;
                     }
-                    if (off != ~0u) {
+                    if (off != UINT64_MAX) {
                         uint16_t nt = (uint16_t)((hdr[4] << 8) | hdr[5]);
-                        if (nt > 256) nt = 256;
-                        for (uint16_t ti = 0; ti < nt; ti++) {
-                            uint8_t rec[16];
-                            if (fread(rec, 1, 16, fp) != 16) break;
-                            if (!memcmp(rec, "CPAL", 4)) { has_cpal = true; break; }
+                        uint8_t chunk[512];
+                        uint64_t pos = off + 12u;
+                        for (uint32_t ti = 0; ti < nt; ) {
+                            uint32_t batch = nt - ti;
+                            if (batch > sizeof(chunk) / 16u) batch = sizeof(chunk) / 16u;
+                            ssize_t got = tt_pread_some(fd, chunk, (size_t)batch * 16u, pos);
+                            if (got < 16) break;
+                            uint32_t recs = (uint32_t)(got / 16);
+                            for (uint32_t ri = 0; ri < recs; ri++) {
+                                if (!memcmp(chunk + ri * 16u, "CPAL", 4)) { has_cpal = true; break; }
+                            }
+                            if (has_cpal || recs < batch) break;
+                            ti += recs;
+                            pos += (uint64_t)recs * 16u;
                         }
                     }
                 }
-                fclose(fp);
+                close(fd);
                 if (has_cpal) break;
             }
             if (!has_cpal) continue;

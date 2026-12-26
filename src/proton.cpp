@@ -368,10 +368,9 @@ pthread_mutex_t StageLock::mu = PTHREAD_MUTEX_INITIALIZER;
 /* src copied into dirfd under a temporary name, tmp */
 static bool stage_copy_at(int dirfd, const char *src, char (&tmp)[128], struct stat *src_st_out, struct stat *dst_st_out)
 {
-    int sfd = open(src, O_RDONLY | O_CLOEXEC);
-    if (sfd < 0) return false;
     struct stat sst;
-    if (fstat(sfd, &sst) || !S_ISREG(sst.st_mode)) { close(sfd); return false; }
+    int sfd = tt_open_regular_ro(src, &sst);
+    if (sfd < 0) return false;
     static uint64_t seq;
     snprintf(tmp, sizeof tmp, ".titania-stage.%d-%llu.tmp", (int)getpid(), (unsigned long long)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
     unlinkat(dirfd, tmp, 0);
@@ -408,11 +407,15 @@ static bool stage_copy_at(int dirfd, const char *src, char (&tmp)[128], struct s
 static std::vector<StageRec> read_manifest(const std::string &path)
 {
     std::vector<StageRec> out;
-    FILE *f = fopen(path.c_str(), "re");
-    if (!f) return out;
-    char line[4608];
-    while (fgets(line, sizeof line, f)) {
-        size_t len = strlen(line);
+    int fd = tt_open_regular_ro(path.c_str());
+    if (fd < 0) return out;
+    FILE *f = fdopen(fd, "r");
+    if (!f) { close(fd); return out; }
+    char *line = nullptr;
+    size_t cap = 0;
+    ssize_t n;
+    while ((n = getline(&line, &cap, f)) >= 0) {
+        size_t len = (size_t)n;
         while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = 0;
         std::vector<const char *> flds;
         char *p = line;
@@ -436,6 +439,7 @@ static std::vector<StageRec> read_manifest(const std::string &path)
         r.dst_ino = strtoull(flds[8], NULL, 10);
         if (!r.name.empty()) out.push_back(std::move(r));
     }
+    free(line);
     fclose(f);
     return out;
 }
@@ -477,17 +481,23 @@ static bool rec_matches_dst(const StageRec &r, const struct stat &st)
     for (int64_t g = 1; g <= 1000000000; g *= 10) if (st.st_mtim.tv_nsec == r.dst_nsec / g * g) return true;   /* 7z, NTFS: 100 ns, exFAT: 10 ms */
     return false;
 }
-static bool files_equal_at(int dirfd, const char *dst_name, const char *src_path, uint64_t size)
+[[gnu::noinline]] static bool files_equal_at(int dirfd, const char *dst_name, const char *src_path, uint64_t size)
 {
-    int dfd = (int)TEMP_FAILURE_RETRY(openat(dirfd, dst_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    int dfd = (int)TEMP_FAILURE_RETRY(openat(dirfd, dst_name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
     if (dfd < 0) return false;
-    int sfd = (int)TEMP_FAILURE_RETRY(open(src_path, O_RDONLY | O_CLOEXEC));
+    struct stat dst_st;
+    if (fstat(dfd, &dst_st) != 0 || !S_ISREG(dst_st.st_mode)) { close(dfd); return false; }
+    int sfd = tt_open_regular_ro(src_path);
     if (sfd < 0) { close(dfd); return false; }
-    uint8_t a[4096], b[4096];
+    uint8_t sbuf[1024];
+    uint8_t *hbuf = (uint8_t *)malloc(8192);
+    uint8_t *a = hbuf ? hbuf : sbuf;
+    size_t csz = hbuf ? 4096u : sizeof(sbuf) / 2u;
+    uint8_t *b = a + csz;
     uint64_t left = size;
     bool eq = true;
     while (left > 0) {
-        size_t chunk = left < sizeof a ? (size_t)left : sizeof a;
+        size_t chunk = left < csz ? (size_t)left : csz;
         if (!tt_read_all_fd(dfd, a, chunk) || !tt_read_all_fd(sfd, b, chunk) || memcmp(a, b, chunk) != 0) {
             eq = false;
             break;
@@ -498,6 +508,7 @@ static bool files_equal_at(int dirfd, const char *dst_name, const char *src_path
         uint8_t extra;
         if (tt_read_some_fd(dfd, &extra, 1) != 0 || tt_read_some_fd(sfd, &extra, 1) != 0) eq = false;
     }
+    free(hbuf);
     close(sfd);
     close(dfd);
     return eq;
@@ -1416,7 +1427,16 @@ static void nvngx_stage(const std::string &sys, const std::string &drv, bool wri
         }
     }
     std::string had;
-    if (FILE *f = fopen(legacy_rec.c_str(), "re")) { char l[4200]; while (fgets(l, sizeof l, f)) had += l; fclose(f); }
+    if (int fd = tt_open_regular_ro(legacy_rec.c_str()); fd >= 0) {
+        char buf[1024];
+        for (;;) {
+            ssize_t r = tt_read_some_fd(fd, buf, sizeof buf);
+            if (r < 0) { had.clear(); break; }
+            if (r == 0) break;
+            had.append(buf, (size_t)r);
+        }
+        close(fd);
+    }
     int dirfd = open(sys.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dirfd < 0) return;
     std::vector<StageRec> recs = read_manifest(mp);

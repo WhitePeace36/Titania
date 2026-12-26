@@ -11,6 +11,7 @@
  *  - ExtractIcon(Ex): the real icons of an executable's icon groups or of a .ico file.
  */
 #include "titania.h"
+#include "util/fd_io.h"
 #include "util/pe_view.h"
 #include "shell32_ns.h"
 #include "nls.h"
@@ -293,14 +294,19 @@ DWORD_PTR exe_type(const ustr &path)
 {
     tt::U8 u((const WCHAR *)path.c_str());
     char *p = tt_win_to_unix(u.c_str());
-    FILE *f = p ? fopen(p, "rbe") : nullptr;
+    int fd = p ? tt_open_regular_ro(p) : -1;
     free(p);
-    if (!f) return 0;
-    unsigned char h[4096] = {};
-    size_t n = fread(h, 1, sizeof h, f); fclose(f);
-    if (n < 64 || h[0] != 'M' || h[1] != 'Z') return 0;
+    if (fd < 0) return 0;
+    unsigned char *h = (unsigned char *)malloc(4096);
+    if (!h) { close(fd); return 0; }
+    size_t n = 0;
+    bool ok = tt_read_all_fd(fd, h, 4096, &n);
+    close(fd);
+    if (!ok || n < 64 || h[0] != 'M' || h[1] != 'Z') { free(h); return 0; }
     tt_pe_view pe{};
-    if (!tt_pe_parse(h, n, &pe, false)) return 0x5A4D;                                    /* 'MZ': DOS */
+    bool parsed = tt_pe_parse(h, n, &pe, false);
+    free(h);
+    if (!parsed) return 0x5A4D;                                    /* 'MZ': DOS */
     if (pe.subsystem == 3 /* CUI */) return 0x4550;
     return 0x4550 | (DWORD_PTR)((pe.subsys_major << 8 | pe.subsys_minor) & 0xFFFF) << 16;
 }

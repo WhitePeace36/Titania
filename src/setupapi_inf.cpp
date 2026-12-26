@@ -4835,6 +4835,26 @@ enum : UINT {
 pthread_mutex_t setup_log_lock = PTHREAD_MUTEX_INITIALIZER;
 int g_setup_log_refs = 0;
 
+int open_setup_log_fd(const char *u, bool erase)
+{
+    int oflags = O_WRONLY | O_CREAT | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW | (erase ? O_TRUNC : O_APPEND);
+    int fd;
+    do { fd = open(u, oflags, 0644); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        set_error(errno == ENXIO ? ERR_ACCESS_DENIED : tt_errno_to_win(errno));
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        set_error(ERR_ACCESS_DENIED);
+        return -1;
+    }
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    return fd;
+}
+
 WINAPI BOOL tt_SetupOpenLog(BOOL erase)
 {
     tt::ScopedLock l(setup_log_lock);
@@ -4844,11 +4864,9 @@ WINAPI BOOL tt_SetupOpenLog(BOOL erase)
     char *u = tt_win_to_unix(u8(logp).c_str());
     if (!u) { set_error(ERR_PATH_NOT_FOUND); return FALSE; }
     if (DWORD e = tt_save_share_check(u)) { free(u); set_error(e); return FALSE; }
-    int oflags = O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | (erase ? O_TRUNC : O_APPEND);
-    int fd;
-    do { fd = open(u, oflags, 0644); } while (fd < 0 && errno == EINTR);
+    int fd = open_setup_log_fd(u, erase != FALSE);
     free(u);
-    if (fd < 0) { set_error(tt_errno_to_win(errno)); return FALSE; }
+    if (fd < 0) return FALSE;
     close(fd);
     g_setup_log_refs++;
     set_error(0);
@@ -4865,10 +4883,9 @@ BOOL setup_log_error_impl(const ustr *msg, DWORD severity)
     if (!in_drive_c(logp)) { set_error(ERR_ACCESS_DENIED); return FALSE; }
     char *u = tt_win_to_unix(u8(logp).c_str());
     if (!u) { set_error(ERR_PATH_NOT_FOUND); return FALSE; }
-    int fd;
-    do { fd = open(u, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0644); } while (fd < 0 && errno == EINTR);
+    int fd = open_setup_log_fd(u, false);
     free(u);
-    if (fd < 0) { set_error(tt_errno_to_win(errno)); return FALSE; }
+    if (fd < 0) return FALSE;
     static const char *const kSev[] = { "Information", "Warning", "Error", "FatalError" };
     std::string line = std::string("[") + kSev[severity] + "] " + u8(*msg) + "\r\n";
     bool ok = safe_write_all_fd(fd, line.data(), line.size());

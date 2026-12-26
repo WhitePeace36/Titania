@@ -3906,7 +3906,7 @@ bool tt_other_runtime_candidates(char cand[4][PATH_MAX])
 static void run_in_other_runtime(char **argv, const char *exe)
 {
     bool close_fd = spawn_exe_fd < 0;
-    int fd = close_fd ? open(exe, O_RDONLY | O_CLOEXEC) : spawn_exe_fd;
+    int fd = close_fd ? tt_open_regular_ro(exe) : spawn_exe_fd;
     if (fd < 0) return;
     uint8_t h[4096];
     ssize_t n = tt_pread_some(fd, h, sizeof h, 0);

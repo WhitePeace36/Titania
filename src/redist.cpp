@@ -186,7 +186,7 @@ ssize_t pread_all(int fd, void *buf, size_t len, off_t off)
 bool read_text(const std::string &path, std::string &out)
 {
     out.clear();
-    int fd = open_eintr(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_regular_ro(path.c_str());
     if (fd < 0) return false;
     char buf[2048]; ssize_t n;
     for (;;) {
@@ -309,7 +309,7 @@ bool zip_extract(const std::string &zip, const char *member, const std::string &
 }
 std::string sha256_file(const std::string &path)
 {
-    int fd = open_eintr(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_regular_ro(path.c_str());
     if (fd < 0) return "";
     EVP_MD_CTX *c = EVP_MD_CTX_new();
     EVP_DigestInit_ex(c, EVP_sha256(), NULL);
@@ -1538,11 +1538,11 @@ std::string verify_tree(const Entry &e, const std::string &dir, const std::strin
  * package: NAME," or a Windows Installer log's "Action start HH:MM:SS: NAME."; "" when there is none */
 std::string log_activity(const std::string &path, bool burn)
 {
-    int fd = open_eintr(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return "";
     struct stat st;
+    int fd = tt_open_regular_ro(path.c_str(), &st);
+    if (fd < 0) return "";
     std::string t;
-    if (!fstat(fd, &st) && st.st_size > 0) {
+    if (st.st_size > 0) {
         uint64_t from = st.st_size > 32768 ? (uint64_t)(st.st_size - 32768) : 0;
         t.resize((size_t)((uint64_t)st.st_size - from));
         ssize_t n = tt_pread_some(fd, &t[0], t.size(), from);

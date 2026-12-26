@@ -9059,7 +9059,7 @@ static uintptr_t eos_pending_lo, eos_pending_sz;
 /* a 64-bit program's file header flags and DLL characteristics */
 static bool exe_flags(const char *exe, uint16_t *file, uint16_t *dll)
 {
-    int fd = open(exe, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_regular_ro(exe);
     if (fd < 0) return false;
     uint8_t h[0x40]; uint32_t pe = 0; uint8_t nt[24 + 72];
     bool ok = tt_pread_all(fd, h, sizeof h, 0) && h[0] == 'M' && h[1] == 'Z' && (pe = tt_rd32_le(h + 0x3C), true) &&
@@ -9385,7 +9385,7 @@ void tt_address_space_prepare(const char *exe, char **argv)
     const char *force = getenv("PROTON_FORCE_LARGE_ADDRESS_AWARE");
     bool laa = force && *force && strcmp(force, "0");
     bool want_preload = false;
-    int fd = open(exe, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_regular_ro(exe);
     if (fd >= 0) {
         uint8_t h[0x40]; uint32_t pe = 0; uint8_t fh[24];
         if (tt_pread_all(fd, h, sizeof h, 0) && h[0] == 'M' && h[1] == 'Z' && (pe = tt_rd32_le(h + 0x3C), true) &&

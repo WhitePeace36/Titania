@@ -30,8 +30,10 @@
 #include "amd_gpu.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/pe_view.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <new>
@@ -198,42 +200,56 @@ static_assert(offsetof(AGSContext, ver) == 0 && sizeof(Ver) == 4 && alignof(AGSC
 namespace {
 
 /* ---- which AGS the game ships */
-bool has_export(const std::vector<uint8_t> &f, const char *want)
+bool has_export(const tt::TryBuf &f, const char *want)
 {
+    const uint8_t *p = (const uint8_t *)f.data();
+    size_t sz = f.size();
     tt_pe_view v{};
     uint32_t exp_rva = 0, exp_sz = 0;
-    if (!want || !tt_pe_parse(f.data(), f.size(), &v) || !tt_pe_dir(&v, 0, &exp_rva, &exp_sz) || !exp_rva)
+    if (!want || !p || !tt_pe_parse(p, sz, &v) || !tt_pe_dir(&v, 0, &exp_rva, &exp_sz) || !exp_rva)
         return false;
     size_t ed = tt_pe_rva_to_off(&v, exp_rva, 40u);
     if (ed == TT_PE_NO_OFF) return false;
-    uint32_t n = tt_pe_rd32(f.data() + ed + 24u);
-    if (n > 4096u) n = 4096u;
-    uint32_t names_rva = tt_pe_rd32(f.data() + ed + 32u);
-    if (!n || !names_rva) return false;
-    size_t names = tt_pe_rva_to_off(&v, names_rva, n * 4u);
+    uint32_t n = tt_pe_rd32(p + ed + 24u);
+    uint32_t names_rva = tt_pe_rd32(p + ed + 32u);
+    if (!n || !names_rva || (size_t)n > sz / 4u) return false;
+    size_t names = tt_pe_rva_to_off(&v, names_rva, (size_t)n * 4u);
     if (names == TT_PE_NO_OFF) return false;
     size_t l = strlen(want);
     for (uint32_t i = 0; i < n; i++) {
-        uint32_t nrva = tt_pe_rd32(f.data() + names + (size_t)i * 4u);
+        uint32_t nrva = tt_pe_rd32(p + names + (size_t)i * 4u);
         size_t s = tt_pe_rva_to_off(&v, nrva, 1u);
-        if (s == TT_PE_NO_OFF || l >= f.size() - s) continue;
-        if (!memcmp(f.data() + s, want, l + 1)) return true;
+        if (s == TT_PE_NO_OFF || l >= sz - s) continue;
+        if (!memcmp(p + s, want, l + 1)) return true;
     }
     return false;
 }
 /* the game's AGS: its file version, else its exports; 0 when there is no file (LoadLibrary of the bare name) */
 unsigned game_version(void)
 {
-    char path[4096];
-    if (!tt_loader_replaced_native(AGS_DLL, path, sizeof path)) return 0;
+    char *path = (char *)malloc(4096);
+    if (!path) return 0;
+    if (!tt_loader_replaced_native(AGS_DLL, path, 4096)) { free(path); return 0; }
     uint32_t ms, ls;
-    if (tt_pe_file_version(path, &ms, &ls)) return AGS_MAKE_VERSION(ms >> 16, ms & 0xFFFF, ls >> 16);
-    std::vector<uint8_t> f;
-    if (FILE *fp = fopen(path, "rbe")) {
-        std::vector<uint8_t> buf(65536); size_t r;
-        while ((r = fread(buf.data(), 1, buf.size(), fp)) > 0 && f.size() < (64u << 20)) f.insert(f.end(), buf.data(), buf.data() + r);
-        fclose(fp);
+    if (tt_pe_file_version(path, &ms, &ls)) { free(path); return AGS_MAKE_VERSION(ms >> 16, ms & 0xFFFF, ls >> 16); }
+    int fd = tt_open_regular_ro(path);
+    free(path);
+    if (fd < 0) return 0;
+    tt::TryBuf f;
+    uint8_t sbuf[1024];
+    uint8_t *hbuf = (uint8_t *)malloc(65536u);
+    uint8_t *chunk = hbuf ? hbuf : sbuf;
+    size_t csz = hbuf ? 65536u : sizeof(sbuf);
+    bool ok = true;
+    for (;;) {
+        ssize_t r = tt_read_some_fd(fd, chunk, csz);
+        if (r < 0) { ok = false; break; }
+        if (r == 0) break;
+        if (!f.append(chunk, (size_t)r)) { ok = false; break; }
     }
+    free(hbuf);
+    close(fd);
+    if (!ok || !f.size()) return 0;
     /* releases without a version resource (an update of 5.4.1 shipped one): judge by the API */
     /* Proton's own amd_ags_x64.dll (in prefixes Proton made) serves every version and exports both entry points:
      * it says nothing about the game */

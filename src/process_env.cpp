@@ -13,6 +13,7 @@
 #include "util/wow64_mirror.h"
 #include "util/rwlock.h"
 #include "util/host_move.h"
+#include "util/fd_io.h"
 #include "util/fd_sync.h"
 #include "util/file_times.h"
 #include "util/xattr_copy.h"
@@ -1772,13 +1773,16 @@ static const char *user_name(void) { return tt_user_name(); }
  * prefix records it (with the count); a new prefix only gets the marker. */
 static bool is_64bit_image(int dfd, const char *name)
 {
-    int fd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd;
+    do { fd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
     uint8_t h[512];
-    ssize_t n;
-    do { n = read(fd, h, sizeof h); } while (n < 0 && errno == EINTR);
+    size_t n = 0;
+    bool ok = tt_read_all_fd(fd, h, sizeof h, &n);
     close(fd);
-    if (n < 0x40 || h[0] != 'M' || h[1] != 'Z') return false;
+    if (!ok || n < 0x40 || h[0] != 'M' || h[1] != 'Z') return false;
     uint32_t pe; memcpy(&pe, h + 0x3C, 4);
     if (pe > (uint32_t)n - 6 || memcmp(h + pe, "PE\0\0", 4)) return false;
     uint16_t m; memcpy(&m, h + pe + 4, 2);
@@ -1786,8 +1790,11 @@ static bool is_64bit_image(int dfd, const char *name)
 }
 static bool migrate_copy(int from, const char *name, int to, mode_t mode)
 {
-    int in = openat(from, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int in;
+    do { in = openat(from, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC); } while (in < 0 && errno == EINTR);
     if (in < 0) return false;
+    struct stat st;
+    if (fstat(in, &st) != 0 || !S_ISREG(st.st_mode)) { close(in); return false; }
     static uint64_t seq;
     char tmp[NAME_MAX + 32];
     snprintf(tmp, sizeof tmp, ".tt-wow64-%d-%llu.tmp", (int)getpid(), (unsigned long long)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
@@ -3570,11 +3577,12 @@ static char *pfr_nt_path_to_unix(const std::u16string &s_in, std::string *new_na
 static bool pfr_copy_replace(const char *usrc, const char *udst, bool replace)
 {
     int sfd;
-    do sfd = open(usrc, O_RDONLY | O_CLOEXEC | O_NOFOLLOW); while (sfd < 0 && errno == EINTR);
+    do sfd = open(usrc, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW); while (sfd < 0 && errno == EINTR);
     if (sfd < 0) return false;
     struct stat st;
     tt_btime birth;   /* (i386: times after January 2038) */
-    if (tt_stat_birth(sfd, "", AT_EMPTY_PATH, &st, &birth)) { close(sfd); return false; }
+    if (tt_stat_birth(sfd, "", AT_EMPTY_PATH, &st, &birth)) { int e = errno; close(sfd); errno = e; return false; }
+    if (!S_ISREG(st.st_mode)) { close(sfd); errno = S_ISDIR(st.st_mode) ? EISDIR : EINVAL; return false; }
     const char *sl = strrchr(udst, '/');
     std::string tmp(udst, sl ? (size_t)(sl - udst) + 1 : 0);
     static unsigned pfr_seq;
@@ -3586,11 +3594,14 @@ static bool pfr_copy_replace(const char *usrc, const char *udst, bool replace)
     do dfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     while (dfd < 0 && errno == EINTR);
     if (dfd < 0) { close(sfd); return false; }
-    char buf[8192];
+    char sbuf[1024];
+    char *hbuf = (char *)malloc(65536);
+    char *buf = hbuf ? hbuf : sbuf;
+    size_t bsz = hbuf ? 65536u : sizeof(sbuf);
     int err = 0;
     for (;;) {
         ssize_t r;
-        do r = read(sfd, buf, sizeof buf); while (r < 0 && errno == EINTR);
+        do r = read(sfd, buf, bsz); while (r < 0 && errno == EINTR);
         if (r < 0) { err = errno; break; }
         if (r == 0) break;
         ssize_t off = 0;
@@ -3602,6 +3613,7 @@ static bool pfr_copy_replace(const char *usrc, const char *udst, bool replace)
         }
         if (err) break;
     }
+    free(hbuf);
     if (!err) {   /* (what the other file system does not know, FAT, stays behind; what a full disk does not take is an error) */
         const tt_ftime times[2] = { tt_atime(st, birth), tt_mtime(st, birth) };
         errno = 0;

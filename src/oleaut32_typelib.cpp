@@ -2425,12 +2425,12 @@ HRESULT file_bytes(const WCHAR *path, int res, tt::TryBuf &d)
     char *unix_path = u ? tt_win_to_unix(u) : nullptr;
     free(u);
     if (!unix_path) return TYPE_E_CANTLOADLIBRARY;
-    FILE *fp = fopen(unix_path, "rbe");
+    int fd = tt_open_regular_ro(unix_path);
     free(unix_path);
-    if (!fp) return TYPE_E_CANTLOADLIBRARY;
+    if (fd < 0) return TYPE_E_CANTLOADLIBRARY;
     char mz[2] = { 0, 0 };
-    bool pe = fread(mz, 1, 2, fp) == 2 && mz[0] == 'M' && mz[1] == 'Z';
-    fclose(fp);
+    bool pe = tt_read_all_fd(fd, mz, 2) && mz[0] == 'M' && mz[1] == 'Z';
+    close(fd);
     if (pe) return read_resource(path, res, d);
     if (res != 1) return TYPE_E_CANTLOADLIBRARY;   /* a resource number of a file that has none */
     return read_file(path, d);

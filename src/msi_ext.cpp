@@ -145,9 +145,17 @@ std::shared_ptr<Blob> load_unix_stream_blob(const std::string &path, UINT *err_o
 /* Stream an fd-backed Blob to disk in 64 KiB chunks without loading the whole file into RAM. */
 bool export_fd_blob_to_file(int src_fd, uint64_t size, const std::string &dst_unix)
 {
-    std::string tmp = dst_unix + ".tmp";
+    size_t sl = dst_unix.rfind('/');
+    std::string dir = sl != std::string::npos ? dst_unix.substr(0, sl + 1) : std::string();
+    static uint64_t seq;
+    std::string tmp;
     int dfd = -1;
-    do { dfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); } while (dfd < 0 && errno == EINTR);
+    for (int tries = 0; tries < 64; tries++) {
+        uint64_t n = __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED);
+        tmp = dir + ".tt-msi-" + std::to_string((unsigned)getpid()) + "-" + std::to_string((unsigned long long)n) + ".tmp";
+        do { dfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644); } while (dfd < 0 && errno == EINTR);
+        if (dfd >= 0 || errno != EEXIST) break;
+    }
     if (dfd < 0) return false;
     uint8_t sbuf[2048];
     uint8_t *hbuf = (uint8_t *)malloc(65536u);
