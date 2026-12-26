@@ -15539,3 +15539,17 @@ src/hnetcfg.cpp                      ^test_h16nop_com_1440\b
 src/taskschd.cpp                     ^test_h16nop_com_1440\b
 src/hlink.cpp                        ^test_h16nop_com_1440\b
 tests/test_h16nop_com_1440.c         ^test_h16nop_com_1440\b
+# test_h16_condwait_1440: Hunt-16 SIB-H16IO-7/10/11/14/15 condwait exiter/look + NW-PERF TT_LEAF
+src/audio.cpp                        ^test_h16_condwait_1440\b
+src/audio_pw.cpp                     ^test_h16_condwait_1440\b
+src/vcruntime.cpp                    ^test_h16_condwait_1440\b
+src/comctl32.cpp                     ^test_h16_condwait_1440\b
+src/winmm_wave.cpp                   ^test_h16_condwait_1440\b
+src/winmm_midi.cpp                   ^test_h16_condwait_1440\b
+src/rpc_rt.cpp                       ^test_h16_condwait_1440\b
+src/cfgmgr32_ext.cpp                 ^test_h16_condwait_1440\b
+src/schannel.cpp                     ^test_h16_condwait_1440\b
+src/crypt32_ext.cpp                  ^test_h16_condwait_1440\b
+src/ws2_32_dns.cpp                   ^test_h16_condwait_1440\b
+src/msacm.cpp                        ^test_h16_condwait_1440\b
+tests/test_h16_condwait_1440.c       ^test_h16_condwait_1440\b

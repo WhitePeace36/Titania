@@ -21,6 +21,8 @@
 #include "util/plain_lock.h"
 #include "util/mpeg_audio.h"
 #include "util/unwind_lock.h"
+#include "util/io_threads.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <cmath>
 #include <set>
 #include <vector>
@@ -910,6 +912,7 @@ static WINAPI MMRESULT tt_acmStreamOpen(HANDLE *phas, HANDLE had, const void *ws
 static WINAPI MMRESULT tt_acmStreamClose(HANDLE has, DWORD flags)
 {
     Stream *st;
+    bool exiting = false;
     {
         tt::ScopedLock l(lock);
         st = streams.count((Stream *)has) ? (Stream *)has : nullptr;
@@ -918,10 +921,11 @@ static WINAPI MMRESULT tt_acmStreamClose(HANDLE has, DWORD flags)
         if (st->converting) return ACMERR_BUSY;   /* a conversion on another thread is in progress */
         /* other calls (size, reset, prepare...) are short: wait for them (bug: ACMERR_BUSY for those too) */
         st->closing = true;
-        while (st->users) pthread_cond_wait(&idle, &lock);
+        while (st->users && !tt_process_only_exiter()) tt_cond_wait_look(&idle, &lock);
+        exiting = (st->users != 0);
         streams.erase(st);
     }
-    delete st;
+    if (!exiting) delete st;
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_acmStreamSize(HANDLE has, DWORD in, DWORD *out, DWORD flags)

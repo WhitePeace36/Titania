@@ -7,6 +7,8 @@
 #include "util/host_clock.h"
 #include "util/idn.h"
 #include "util/rwlock.h"
+#include "util/io_threads.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <array>
 #include <limits>
 #include <new>
@@ -1238,8 +1240,9 @@ struct gai_req {
     int64_t timeout_ms;                       /* -1: none */
     pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; pthread_cond_t c = PTHREAD_COND_INITIALIZER;
     bool looked_up = false, cancelled = false, abandoned = false, ov_done = false;
+    tt::Ref worker;
     int err = 0; ws_addrinfoexw *res = nullptr;
-    int refs = 2;                             /* the lookup thread and the waiter */
+    int refs = 3;                             /* lookup thread, waiter thread, and creator until worker is stored */
     ~gai_req() { free(name); free(service); pthread_cond_destroy(&c); pthread_mutex_destroy(&m); }
 };
 pthread_mutex_t gai_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1414,9 +1417,17 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
         pthread_mutex_unlock(&q->m);
         if (pr) gai_unref(q);
         gai_unref(q);
+        gai_unref(q);
         set_wsa(WSAENOBUFS);
         return WSAENOBUFS;
     }
+    {
+        tt::Ref tr = tt::handle(th, TT_OBJ_THREAD);
+        pthread_mutex_lock(&q->m);
+        q->worker = std::move(tr);
+        pthread_mutex_unlock(&q->m);
+    }
+    gai_unref(q);
     tt_handle_close(th);
     set_wsa(WSA_IO_PENDING);
     return WSA_IO_PENDING;
@@ -1442,7 +1453,10 @@ static WINAPI int tt_GetAddrInfoExCancel(HANDLE *h)
     pthread_mutex_lock(&found->m);
     found->cancelled = true;
     pthread_cond_broadcast(&found->c);
-    while (!found->ov_done) pthread_cond_wait(&found->c, &found->m);
+    while (!found->ov_done && !tt_process_only_exiter()) {
+        if (found->worker && __atomic_load_n(&found->worker->u.thread.t->finished, __ATOMIC_ACQUIRE)) break;
+        tt_cond_wait_look(&found->c, &found->m);
+    }
     pthread_mutex_unlock(&found->m);
     gai_unref(found);
     return 0;

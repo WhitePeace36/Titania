@@ -14,6 +14,7 @@
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
 #include "util/unwind_undo.h"
+#include "util/leaf.h"
 #ifdef __x86_64__
 #include "cxx_throw.h"
 #endif
@@ -480,6 +481,7 @@ static CDECL void tt___std_type_info_destroy_list(void *list)
 }
 static CDECL TT_NOSP int tt___std_type_info_compare(const type_info_data *a, const type_info_data *b)
 {
+    TT_LEAF();
     if (a == b) return 0;
     return ascii_cmp(a->decorated + 1, b->decorated + 1);
 }

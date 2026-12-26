@@ -29,6 +29,8 @@
 #include "util/poll_eintr.h"
 #include "util/sd_tail.h"
 #include "util/win_id.h"
+#include "util/io_threads.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "ntdll_alpc_internal.h"
 #include "orpc.h"
 #include "rpc_server_flag.h"
@@ -672,8 +674,8 @@ bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
             }
             {
                 tt::ScopedLock sl(g_srv_drain_lock);
-                while (__atomic_load_n(&b->refs, __ATOMIC_ACQUIRE) > 1)
-                    pthread_cond_wait(&g_bind_cv, &g_srv_drain_lock);
+                while (__atomic_load_n(&b->refs, __ATOMIC_ACQUIRE) > 1 && !tt_process_only_exiter())
+                    tt_cond_wait_look(&g_bind_cv, &g_srv_drain_lock);
             }
             tt_rpcrt4_ext_binding_freed(b);
         }
@@ -1861,7 +1863,7 @@ static WINAPI LONG tt_RpcServerUnregisterIf(const RPC_INTERFACE_ *spec, const GU
         itfs->erase(itfs->begin() + (long)k);
     }
     if (gone.empty()) return !spec ? 1716 /* RPC_S_UNKNOWN_MGR_TYPE */ : RPC_S_UNKNOWN_IF;
-    if (wait) for (auto &calls : gone) while (*calls) pthread_cond_wait(&srv_cond, &srv_lock);
+    if (wait) for (auto &calls : gone) while (*calls && !tt_process_only_exiter()) tt_cond_wait_look(&srv_cond, &srv_lock);
     return 0;
 }
 static WINAPI LONG tt_RpcServerUnregisterIfEx(const RPC_INTERFACE_ *spec, const GUID *mgr, int rundown)
@@ -1882,8 +1884,8 @@ static WINAPI LONG tt_RpcServerListen(unsigned minthreads, unsigned maxcalls, un
     stop_requested = false;
     if (dontwait) return 0;
     listen_waiters++;
-    while (!stop_requested) pthread_cond_wait(&srv_cond, &srv_lock);
-    while (active_calls) pthread_cond_wait(&srv_cond, &srv_lock);
+    while (!stop_requested && !tt_process_only_exiter()) tt_cond_wait_look(&srv_cond, &srv_lock);
+    while (active_calls && !tt_process_only_exiter()) tt_cond_wait_look(&srv_cond, &srv_lock);
     listen_waiters--;
     listening = false;
     stop_requested = false;
@@ -1904,8 +1906,8 @@ static WINAPI LONG tt_RpcMgmtWaitServerListen(void)
     tt::ScopedLock l(srv_lock);
     if (!listening) return RPC_S_NOT_LISTENING;
     listen_waiters++;
-    while (!stop_requested && listening) pthread_cond_wait(&srv_cond, &srv_lock);
-    while (active_calls) pthread_cond_wait(&srv_cond, &srv_lock);
+    while (!stop_requested && listening && !tt_process_only_exiter()) tt_cond_wait_look(&srv_cond, &srv_lock);
+    while (active_calls && !tt_process_only_exiter()) tt_cond_wait_look(&srv_cond, &srv_lock);
     listen_waiters--;
     listening = false;
     stop_requested = false;

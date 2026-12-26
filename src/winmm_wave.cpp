@@ -31,6 +31,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_raise.h"
 #include "util/io_threads.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/unwind_lock.h"
 #include "util/try_alloc.h"
 #include "util/win_id.h"
@@ -831,9 +832,26 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
         delete w;
         return MMSYSERR_NOMEM;
     }
+    bool stopped = false;
     {
         tt::ScopedLock l(w->lock);
-        while (!w->ready) pthread_cond_wait(&w->cv, &w->lock);
+        while (!w->ready) {
+            if (tt_process_only_exiter()) { stopped = true; break; }
+            tt::Ref tr = tt::handle(w->thread, TT_OBJ_THREAD);
+            if (!tr || __atomic_load_n(&tr->u.thread.t->finished, __ATOMIC_ACQUIRE)) { stopped = true; break; }
+            tr = tt::Ref();
+            tt_cond_wait_look(&w->cv, &w->lock);
+        }
+    }
+    if (stopped) {
+        if (!tt_process_only_exiter()) {
+            { tt::ScopedLock l(w->lock); w->quit = true; }
+            k32_set_event(w->event);
+            k32_wait_single(w->thread, 0xFFFFFFFF);
+            k32_close_handle(w->thread); k32_close_handle(w->event);
+            delete w;
+        }
+        return MMSYSERR_NODRIVER;
     }
     bool placed = false;
     if (w->init_hr == S_OK) {
@@ -873,6 +891,7 @@ static WINAPI MMRESULT tt_waveOutClose(HANDLE h)
     }
     wave_out *w = nullptr;
     int slot_idx = -1;
+    bool exiting = false;
     {
         tt::ScopedLock l(handles_lock);
         for (int i = 0; i < 64; i++) {
@@ -884,9 +903,17 @@ static WINAPI MMRESULT tt_waveOutClose(HANDLE h)
             }
         }
         if (!w) return MMSYSERR_INVALHANDLE;
-        while (__atomic_load_n(&out_tab.slots[slot_idx].refs, __ATOMIC_ACQUIRE) != WAVE_SLOT_CLOSING)
-            pthread_cond_wait(&handles_idle, &handles_lock);
+        while (__atomic_load_n(&out_tab.slots[slot_idx].refs, __ATOMIC_ACQUIRE) != WAVE_SLOT_CLOSING) {
+            if (tt_process_only_exiter()) { exiting = true; break; }
+            tt_cond_wait_look(&handles_idle, &handles_lock);
+        }
+        if (exiting) {
+            __atomic_fetch_and(&out_tab.mask, ~(1ULL << slot_idx), __ATOMIC_RELEASE);
+            __atomic_store_n(&out_tab.slots[slot_idx].w, (wave_out *)nullptr, __ATOMIC_RELEASE);
+            __atomic_store_n(&out_tab.slots[slot_idx].refs, 0u, __ATOMIC_RELEASE);
+        }
     }
+    if (exiting) return MMSYSERR_NOERROR;
     bool self = api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == w->tid;
     bool busy = false;
     {
@@ -1408,9 +1435,26 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
         delete w;
         return MMSYSERR_NOMEM;
     }
+    bool stopped = false;
     {
         tt::ScopedLock l(w->lock);
-        while (!w->ready) pthread_cond_wait(&w->cv, &w->lock);
+        while (!w->ready) {
+            if (tt_process_only_exiter()) { stopped = true; break; }
+            tt::Ref tr = tt::handle(w->thread, TT_OBJ_THREAD);
+            if (!tr || __atomic_load_n(&tr->u.thread.t->finished, __ATOMIC_ACQUIRE)) { stopped = true; break; }
+            tr = tt::Ref();
+            tt_cond_wait_look(&w->cv, &w->lock);
+        }
+    }
+    if (stopped) {
+        if (!tt_process_only_exiter()) {
+            { tt::ScopedLock l(w->lock); w->quit = true; }
+            k32_set_event(w->event);
+            k32_wait_single(w->thread, 0xFFFFFFFF);
+            k32_close_handle(w->thread); k32_close_handle(w->event);
+            delete w;
+        }
+        return MMSYSERR_NODRIVER;
     }
     bool placed = false;
     if (w->init_hr == S_OK) {
@@ -1449,6 +1493,7 @@ static WINAPI MMRESULT tt_waveInClose(HANDLE h)
     }
     wave_in *w = nullptr;
     int slot_idx = -1;
+    bool exiting = false;
     {
         tt::ScopedLock l(handles_lock);
         for (int i = 0; i < 64; i++) {
@@ -1460,9 +1505,17 @@ static WINAPI MMRESULT tt_waveInClose(HANDLE h)
             }
         }
         if (!w) return MMSYSERR_INVALHANDLE;
-        while (__atomic_load_n(&in_tab.slots[slot_idx].refs, __ATOMIC_ACQUIRE) != WAVE_SLOT_CLOSING)
-            pthread_cond_wait(&handles_idle, &handles_lock);
+        while (__atomic_load_n(&in_tab.slots[slot_idx].refs, __ATOMIC_ACQUIRE) != WAVE_SLOT_CLOSING) {
+            if (tt_process_only_exiter()) { exiting = true; break; }
+            tt_cond_wait_look(&handles_idle, &handles_lock);
+        }
+        if (exiting) {
+            __atomic_fetch_and(&in_tab.mask, ~(1ULL << slot_idx), __ATOMIC_RELEASE);
+            __atomic_store_n(&in_tab.slots[slot_idx].w, (wave_in *)nullptr, __ATOMIC_RELEASE);
+            __atomic_store_n(&in_tab.slots[slot_idx].refs, 0u, __ATOMIC_RELEASE);
+        }
     }
+    if (exiting) return MMSYSERR_NOERROR;
     bool self = api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == w->tid;
     bool busy = false;
     {

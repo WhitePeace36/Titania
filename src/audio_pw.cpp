@@ -17,6 +17,7 @@
  * about one period plus one quantum queued.
  */
 #include "audio_be.h"
+#include "util/leaf.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
@@ -798,6 +799,7 @@ public:
     }
     uint32_t WINAPI TT_NOSP buffered_frames(uint32_t period) override
     {
+        TT_LEAF();
         uint32_t q = __atomic_load_n(&quantum_, __ATOMIC_RELAXED);
         return period + (q > period ? q : period);   /* one period ahead of the next quantum */
     }
@@ -810,6 +812,7 @@ public:
     uint32_t underrun_seq() const override { return __atomic_load_n(&underrun_seq_, __ATOMIC_ACQUIRE); }
     uint32_t WINAPI TT_NOSP writable() override
     {
+        TT_LEAF();
         uint32_t q = __atomic_load_n(&quantum_, __ATOMIC_RELAXED);
         uint64_t target = (uint64_t)period_ + (q > period_ ? q : period_);
         if (target > cap_) target = cap_;

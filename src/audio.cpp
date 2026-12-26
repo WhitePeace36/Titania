@@ -40,6 +40,8 @@
 #include "audio_be.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
+#include "util/io_threads.h"
+#include "util/leaf.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "mmcss.h"
 #include "com_server.h"
@@ -3244,9 +3246,9 @@ public:
         }
         return qi(*piid, out, { &IID_IAudioClock });
     }
-    HRESULT WINAPI TT_NOSP GetFrequency(UINT64 *f) override { if (!f) return E_POINTER; *f = c_->frequency(); return S_OK; }
+    HRESULT WINAPI TT_NOSP GetFrequency(UINT64 *f) override { TT_LEAF(); if (!f) return E_POINTER; *f = c_->frequency(); return S_OK; }
     HRESULT WINAPI TT_NOSP GetPosition(UINT64 *pos, UINT64 *qpc) override { if (!pos) return E_POINTER; return c_->position(pos, qpc, false); }
-    HRESULT WINAPI TT_NOSP GetCharacteristics(DWORD *c) override { if (!c) return E_POINTER; *c = 1; /* AUDIOCLOCK_CHARACTERISTIC_FIXED_FREQ */ return S_OK; }
+    HRESULT WINAPI TT_NOSP GetCharacteristics(DWORD *c) override { TT_LEAF(); if (!c) return E_POINTER; *c = 1; /* AUDIOCLOCK_CHARACTERISTIC_FIXED_FREQ */ return S_OK; }
 };
 
 /* session volume: from IAudioClient::GetService and IAudioSessionManager::GetSimpleAudioVolume */
@@ -3884,11 +3886,18 @@ class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolume
     {
         Volume cv;
         bool mute;
+        tt::UnwindUndo send_undo((void *)nullptr, [](void *p) {
+            if (!p) return;
+            { tt::PlainLock pl(be.vlock); ((Device *)p)->vol_sending = false; }
+            pthread_cond_broadcast(&be.vcond);
+        }, /*at_end=*/true);
         {
             tt::ScopedLock l(be.vlock);
-            while (d_->vol_sending)
-                pthread_cond_wait(&be.vcond, &be.vlock);
+            while (d_->vol_sending && !tt_process_only_exiter())
+                tt_cond_wait_look(&be.vcond, &be.vlock);
+            if (d_->vol_sending) return (HRESULT)0x80004004 /* E_ABORT */;
             d_->vol_sending = true;
+            send_undo.held(d_);
             /* one request in flight at a time per device: PipeWire answers a request with the state the node last
              * reported, so mute on + mute off sent back to back would leave the device muted. A report that
              * shows the change ends the wait, matching or not (a volume it rounds never matched: every call of
@@ -3898,7 +3907,7 @@ class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolume
                 clock_gettime(CLOCK_MONOTONIC, &dl);
                 dl.tv_nsec += 250 * 1000000L;
                 if (dl.tv_nsec >= 1000000000L) { dl.tv_nsec -= 1000000000L; dl.tv_sec++; }
-                while (d_->want_until && now_100ns() < d_->want_until && !d_->answered) {
+                while (d_->want_until && now_100ns() < d_->want_until && !d_->answered && !tt_process_only_exiter()) {
                     int rc = pthread_cond_clockwait(&be.vcond, &be.vlock, CLOCK_MONOTONIC, &dl);
                     if (rc && rc != EINTR) break;
                 }
@@ -3907,6 +3916,7 @@ class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolume
             HRESULT hr = modify();
             if (hr != CHANGED) {
                 d_->vol_sending = false;
+                send_undo.end();
                 pthread_cond_broadcast(&be.vcond);
                 return hr;
             }
@@ -3921,6 +3931,7 @@ class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolume
         {
             tt::ScopedLock l(be.vlock);
             d_->vol_sending = false;
+            send_undo.end();
             pthread_cond_broadcast(&be.vcond);
         }
         post_volume_event(d_, ctx ? *ctx : GUID_NULL_);

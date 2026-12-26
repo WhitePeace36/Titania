@@ -10,6 +10,8 @@
 #include "util/reg_list.h"
 #include "util/reg_set.h"
 #include "util/unwind_undo.h"
+#include "util/io_threads.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <algorithm>
 #include <climits>
 #include <openssl/evp.h>
@@ -1512,8 +1514,8 @@ static WINAPI BOOL tt_I_CryptUninstallAsn1Module(DWORD h)
         if (h == 0 || h > g_asn1_mods.size() || !g_asn1_mods[h - 1].active || g_asn1_mods[h - 1].removing)
             return fail(E_INVALIDARG_);
         g_asn1_mods[h - 1].removing = true;
-        while (g_asn1_mods[h - 1].pins > 0) {
-            pthread_cond_wait(&asn1_mod_cv, &asn1_mod_lock);
+        while (g_asn1_mods[h - 1].pins > 0 && !tt_process_only_exiter()) {
+            tt_cond_wait_look(&asn1_mod_cv, &asn1_mod_lock);
         }
         enc = g_asn1_mods[h - 1].encoder;
         dec = g_asn1_mods[h - 1].decoder;

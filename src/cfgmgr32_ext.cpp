@@ -33,6 +33,8 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/sized_read.h"
+#include "util/io_threads.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <algorithm>
 #include <atomic>
 #include <climits>
@@ -3850,8 +3852,10 @@ static WINAPI void tt_DevCloseObjectQuery(HANDLE query)
         tt::ScopedLock l(ctx->mu);
         ctx->state = DQ_STATE_CLOSED;
         if (!async_close) {
-            while (!ctx->worker_done && (!self || ctx->worker_tid != self))
-                pthread_cond_wait(&ctx->cv, &ctx->mu);
+            while (!ctx->worker_done && (!self || ctx->worker_tid != self) && !tt_process_only_exiter()) {
+                if (ctx->worker_tid && tt_thread_tid_stopped(ctx->worker_tid, false)) break;
+                tt_cond_wait_look(&ctx->cv, &ctx->mu);
+            }
         } else if (ctx->worker_done && !ctx->close_notified) {
             ctx->close_notified = true;
             need_close_cb = true;

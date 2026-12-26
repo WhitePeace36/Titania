@@ -38,6 +38,7 @@
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/known_wait.h"
 #include "util/unwind_undo.h"
 #include "mmcss.h"
@@ -557,7 +558,7 @@ void synth_stop()
     HANDLE th = g.thread, ev = g.event;
     pthread_mutex_unlock(&g.life);
     if (ev) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(ev);
-    if (th) api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(th, 0xFFFFFFFF);   /* no timeout: never free under it */
+    if (th && !tt_process_only_exiter()) api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(th, 0xFFFFFFFF);   /* no timeout: never free under it */
     pthread_mutex_lock(&g.life);
     { tt::ScopedLock gl(g.lock); g.event = nullptr; }
     g.thread = nullptr;
@@ -594,7 +595,23 @@ MMRESULT synth_acquire()
         g.thread = ev ? tt_thread_create_native((void *)render_thread, nullptr, &err) : nullptr;
         if (!g.thread) { g.init_hr = E_OUTOFMEMORY; g.ready = true; }
     }
-    while (!g.ready) pthread_cond_wait(&g.cv, &g.life);
+    while (!g.ready) {
+        if (tt_process_only_exiter()) {
+            g.init_hr = E_FAIL;
+            g.ready = true;
+            pthread_cond_broadcast(&g.cv);
+            break;
+        }
+        tt::Ref tr = g.thread ? tt::handle(g.thread, TT_OBJ_THREAD) : tt::Ref();
+        if (g.thread && (!tr || __atomic_load_n(&tr->u.thread.t->finished, __ATOMIC_ACQUIRE))) {
+            g.init_hr = E_FAIL;
+            g.ready = true;
+            pthread_cond_broadcast(&g.cv);
+            break;
+        }
+        tr = tt::Ref();
+        tt_cond_wait_look(&g.cv, &g.life);
+    }
     HRESULT hr = g.init_hr;
     if (hr == S_OK) return MMSYSERR_NOERROR;
     bool last = false;

@@ -23,6 +23,8 @@
 #include "util/plain_lock.h"
 #include "util/tls_certs.h"
 #include "util/unwind_undo.h"
+#include "util/io_threads.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "fingerprint.h"
 #include "nls.h"
 unsigned tt_tls_trust_generation(void);                                              /* src/crypt32.cpp */
@@ -533,7 +535,7 @@ struct CtxLock {
     sch_ctx *c;
     explicit CtxLock(sch_ctx *ctx) : c(ctx) {
         pthread_mutex_lock(&c->lock);
-        while (c->revoking) pthread_cond_wait(&c->rev_cond, &c->lock);
+        while (c->revoking && !tt_process_only_exiter()) tt_cond_wait_look(&c->rev_cond, &c->lock);
     }
     ~CtxLock() { if (c) pthread_mutex_unlock(&c->lock); }
     CtxLock(const CtxLock &) = delete;
