@@ -518,6 +518,41 @@ static void test_h14h_24_tx_move(void)
         CHECK(GetFileAttributesW(f1) != INVALID_FILE_ATTRIBUTES, "h14h24 src still exists after rollback");
         CHECK(GetFileAttributesW(f2) == INVALID_FILE_ATTRIBUTES, "h14h24 dst does not exist after rollback");
     }
+
+    /* R1 review regression: MoveFileTransactedW dir fallback SEH unwind must not leak KTM tx refcount / tx_hold_name */
+    BOOL (WINAPI *pMoveK32TxW)(LPCWSTR, LPCWSTR, LPPROGRESS_ROUTINE, LPVOID, DWORD, HANDLE) =
+        (BOOL (WINAPI *)(LPCWSTR, LPCWSTR, LPPROGRESS_ROUTINE, LPVOID, DWORD, HANDLE))
+        GetProcAddress(GetModuleHandleA("kernel32.dll"), "MoveFileTransactedW");
+    if (pMoveK32TxW) {
+        WCHAR d1[MAX_PATH], d2[MAX_PATH], f3[MAX_PATH];
+        swprintf(d1, MAX_PATH, L"%sh14h24_d1_%lu", dir, (unsigned long)GetCurrentProcessId());
+        swprintf(d2, MAX_PATH, L"%sh14h24_d2_%lu", dir, (unsigned long)GetCurrentProcessId());
+        swprintf(f3, MAX_PATH, L"%sh14h24_c_%lu.tmp", dir, (unsigned long)GetCurrentProcessId());
+        RemoveDirectoryW(d1); RemoveDirectoryW(d2); DeleteFileW(f3);
+        CreateDirectoryW(d1, NULL);
+
+        HANDLE tx2 = pCreateTx(NULL, NULL, 0, 0, 0, 0, NULL);
+        CHECK(tx2 != INVALID_HANDLE_VALUE && tx2 != NULL, "CreateTransaction R1");
+        if (tx2 != INVALID_HANDLE_VALUE && tx2 != NULL) {
+            CHECK(pMoveK32TxW(f1, f2, NULL, NULL, 0, tx2), "stage f1->f2 in tx2");
+            g_seh_code = 0;
+            if (setjmp(g_seh_jb) == 0) {
+                g_seh_armed = 1;
+                pMoveK32TxW(d1, d2, move_seh_cb, NULL, 0, tx2);
+                g_seh_armed = 0;
+                CHECK(0, "MoveFileTransactedW dir fallback SEH cb did not fault");
+            } else {
+                CHECK(g_seh_code == EXCEPTION_ACCESS_VIOLATION, "MoveFileTransactedW dir fallback caught AV");
+            }
+            /* Closing tx2 without explicit rollback must drop refs to 0 and release tx_hold_name on f1/f2 */
+            CloseHandle(tx2);
+            SetLastError(0);
+            BOOL mv_ok = MoveFileExW(f1, f3, MOVEFILE_REPLACE_EXISTING);
+            CHECK(mv_ok, "non-tx MoveFileExW after tx2 SEH+CloseHandle succeeds (not 6800 CONFLICT)");
+            if (mv_ok) MoveFileExW(f3, f1, MOVEFILE_REPLACE_EXISTING);
+        }
+        RemoveDirectoryW(d1); RemoveDirectoryW(d2); DeleteFileW(f3);
+    }
     DeleteFileW(f1); DeleteFileW(f2);
 }
 
