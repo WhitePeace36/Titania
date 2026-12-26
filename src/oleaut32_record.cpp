@@ -15,6 +15,7 @@
 #include "util/com_slots.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
 #include <atomic>
 #include <string>
@@ -110,7 +111,16 @@ public:
         for (const Field &f : fields) clear_field(f, (uint8_t *)p + f.off);
         return S_OK;
     }
-    /* a deep copy of field f from s over d (d holds raw bytes of s: nothing of its own) */
+    static void zero_owned_field(const Field &f, uint8_t *d)
+    {
+        if (f.vt & VT_ARRAY) { *(void **)d = nullptr; return; }
+        switch (f.vt) {
+        case VT_BSTR: case VT_UNKNOWN: case VT_DISPATCH: *(void **)d = nullptr; break;
+        case VT_VARIANT: tt_VariantInit((VARIANT *)d); break;
+        case VT_RECORD: memset(d, 0, f.size); break;
+        }
+    }
+    /* a deep copy of field f from s over d (d has owned fields zeroed) */
     static HRESULT copy_field(const Field &f, const uint8_t *s, uint8_t *d)
     {
         if (f.vt & VT_ARRAY) {
@@ -121,10 +131,11 @@ public:
         case VT_BSTR: if (*(BSTR const *)s && !(*(BSTR *)d = bstr_copy(*(BSTR const *)s))) return E_OUTOFMEMORY; break;
         case VT_UNKNOWN: case VT_DISPATCH: {
             tt::IUnknown *u = *(tt::IUnknown *const *)s;
+            *(void **)d = nullptr;
             if (u) {
-                if (!tt_probe_com_iface(u, 3, true)) { *(void **)d = nullptr; return E_INVALIDARG; }
-                tt::AppCall app;
-                u->AddRef();
+                if (!tt_probe_com_iface(u, 3, true)) return E_INVALIDARG;
+                { tt::AppCall app; u->AddRef(); }
+                *(void **)d = u;
             }
             break;
         }
@@ -139,14 +150,12 @@ public:
         if (src == dst) return S_OK;
         RecordClear(dst);
         memcpy(dst, src, size);
+        /* Zero every owned pointer/subrecord before any AppCall so SEH unwind never leaves dst aliasing src */
+        for (const Field &f : fields) zero_owned_field(f, (uint8_t *)dst + f.off);
         HRESULT res = S_OK;
-        for (const Field &f : fields) {   /* every owned field gets its own copy (none left shared on failure) */
-            uint8_t *d = (uint8_t *)dst + f.off;
-            if (res < 0) { if (f.vt & VT_ARRAY || f.vt == VT_BSTR || f.vt == VT_UNKNOWN || f.vt == VT_DISPATCH) memset(d, 0, f.size);
-                           else if (f.vt == VT_VARIANT) tt_VariantInit((VARIANT *)d); else if (f.vt == VT_RECORD) memset(d, 0, f.size);
-                           continue; }
-            HRESULT hr = copy_field(f, (const uint8_t *)src + f.off, d);
-            if (hr < 0) res = hr;
+        for (const Field &f : fields) {
+            HRESULT hr = copy_field(f, (const uint8_t *)src + f.off, (uint8_t *)dst + f.off);
+            if (hr < 0) { res = hr; break; }
         }
         return res;
     }
@@ -306,8 +315,29 @@ public:
  * DAG of k fields of the next type cost k^depth objects), and the fields made in all, bounded */
 struct Build {
     std::unordered_map<ITypeInfo *, IRecordInfo *> done;
+    struct HeldAttr { ITypeInfo *ti; TYPEATTR *a; };
+    struct HeldVar { ITypeInfo *ti; VARDESC *vd; };
+    std::vector<HeldAttr> attrs;
+    std::vector<HeldVar> vars;
+    std::vector<IRecordInfo *> subs;
+    std::vector<RecordInfo *> recs;
+    std::vector<ITypeInfo *> refs;
     size_t fields = 0;
-    ~Build() { for (auto &d : done) d.second->Release(); }
+    ~Build()
+    {
+        while (!vars.empty()) {
+            HeldVar x = vars.back(); vars.pop_back();
+            if (tt_probe_com_slots(x.ti, { 21 }, false)) { tt::AppCall app; x.ti->ReleaseVarDesc(x.vd); }
+        }
+        while (!attrs.empty()) {
+            HeldAttr x = attrs.back(); attrs.pop_back();
+            if (tt_probe_com_slots(x.ti, { 19 }, false)) { tt::AppCall app; x.ti->ReleaseTypeAttr(x.a); }
+        }
+        while (!subs.empty()) { auto *s = subs.back(); subs.pop_back(); tt::com_release_safe(s); }
+        while (!recs.empty()) { auto *r = recs.back(); recs.pop_back(); r->Release(); }
+        while (!refs.empty()) { auto *t = refs.back(); refs.pop_back(); tt::com_release_safe(t); }
+        for (auto &d : done) d.second->Release();
+    }
 };
 constexpr size_t MAX_FIELDS = 1u << 20;
 HRESULT make(Build &b, ITypeInfo *ti, IRecordInfo **out, int depth);
@@ -352,11 +382,17 @@ HRESULT field_vt(Build &b, ITypeInfo *owner, const TYPEDESC &td, VARTYPE *vt, UL
     HRESULT hr;
     { tt::AppCall app; hr = owner->GetRefTypeInfo(td.hreftype, &ref); }
     if (hr < 0 || !ref) return hr < 0 ? hr : TYPE_E_CANTLOADLIBRARY;
-    if (!tt_probe_com_slots(ref, { 3, 19 })) { tt::com_release_safe(ref); return E_INVALIDARG; }
+    b.refs.push_back(ref);
+    if (!tt_probe_com_slots(ref, { 3, 19 })) { b.refs.pop_back(); tt::com_release_safe(ref); return E_INVALIDARG; }
     TYPEATTR *a = nullptr;
     { tt::AppCall app; hr = ref->GetTypeAttr(&a); }
-    if (hr < 0 || !a) { tt::com_release_safe(ref); return hr < 0 ? hr : E_FAIL; }
-    if (!tt_mem_readable(a, sizeof(TYPEATTR))) { { tt::AppCall app; ref->ReleaseTypeAttr(a); } tt::com_release_safe(ref); return E_POINTER; }
+    if (hr < 0 || !a) { b.refs.pop_back(); tt::com_release_safe(ref); return hr < 0 ? hr : E_FAIL; }
+    b.attrs.push_back({ ref, a });
+    if (!tt_mem_readable(a, sizeof(TYPEATTR))) {
+        b.attrs.pop_back(); { tt::AppCall app; ref->ReleaseTypeAttr(a); }
+        b.refs.pop_back(); tt::com_release_safe(ref);
+        return E_POINTER;
+    }
     switch (a->typekind) {
     case TKIND_ALIAS: hr = field_vt(b, ref, a->tdescAlias, vt, sz, sub, depth + 1); break;
     case TKIND_ENUM: *vt = VT_I4; *sz = 4; break;
@@ -370,7 +406,9 @@ HRESULT field_vt(Build &b, ITypeInfo *owner, const TYPEDESC &td, VARTYPE *vt, UL
     case TKIND_UNION: *vt = VT_CARRAY; *sz = a->cbSizeInstance; break;   /* plain bytes */
     default: hr = DISP_E_BADVARTYPE; break;
     }
+    b.attrs.pop_back();
     { tt::AppCall app; ref->ReleaseTypeAttr(a); }
+    b.refs.pop_back();
     tt::com_release_safe(ref);
     return hr;
 }
@@ -401,48 +439,65 @@ HRESULT make(Build &b, ITypeInfo *ti, IRecordInfo **out, int depth)
     HRESULT hr;
     { tt::AppCall app; hr = ti->GetTypeAttr(&a); }
     if (hr < 0 || !a) return hr < 0 ? hr : E_FAIL;
-    if (!tt_mem_readable(a, sizeof(TYPEATTR))) { { tt::AppCall app; ti->ReleaseTypeAttr(a); } return E_POINTER; }
+    b.attrs.push_back({ ti, a });
+    if (!tt_mem_readable(a, sizeof(TYPEATTR))) { b.attrs.pop_back(); { tt::AppCall app; ti->ReleaseTypeAttr(a); } return E_POINTER; }
     if (a->typekind == TKIND_ALIAS && a->tdescAlias.vt == VT_USERDEFINED) {   /* typedef struct tagX X: the record */
         HREFTYPE href = a->tdescAlias.hreftype;
+        b.attrs.pop_back();
         { tt::AppCall app; ti->ReleaseTypeAttr(a); }
         if (!tt_probe_com_slots(ti, { 14 }, false)) return E_INVALIDARG;
         ITypeInfo *ref = nullptr;
         { tt::AppCall app; hr = ti->GetRefTypeInfo(href, &ref); }
         if (hr < 0 || !ref) return hr < 0 ? hr : TYPE_E_CANTLOADLIBRARY;
+        b.refs.push_back(ref);
         hr = make(b, ref, out, depth + 1);
+        b.refs.pop_back();
         tt::com_release_safe(ref);
         return hr;
     }
-    if (a->typekind != TKIND_RECORD) { { tt::AppCall app; ti->ReleaseTypeAttr(a); } return E_INVALIDARG; }
+    if (a->typekind != TKIND_RECORD) { b.attrs.pop_back(); { tt::AppCall app; ti->ReleaseTypeAttr(a); } return E_INVALIDARG; }
     RecordInfo *r = new (std::nothrow) RecordInfo;
-    if (!r) { { tt::AppCall app; ti->ReleaseTypeAttr(a); } return E_OUTOFMEMORY; }
-    { tt::AppCall app; ti->AddRef(); } r->ti = ti;
+    if (!r) { b.attrs.pop_back(); { tt::AppCall app; ti->ReleaseTypeAttr(a); } return E_OUTOFMEMORY; }
+    b.recs.push_back(r);
     r->guid = a->guid; r->size = a->cbSizeInstance;
     WORD nvars = a->cVars;
+    b.attrs.pop_back();
     { tt::AppCall app; ti->ReleaseTypeAttr(a); }
-    if ((b.fields += nvars) > MAX_FIELDS) { r->Release(); return TYPE_E_CANTLOADLIBRARY; }
-    if (tt_probe_com_slots(ti, { 12 }, false)) { tt::AppCall app; ti->GetDocumentation(-1 /* MEMBERID_NIL */, &r->name, nullptr, nullptr, nullptr); }
-    if (nvars && !tt_probe_com_slots(ti, { 6, 21 }, false)) { r->Release(); return E_INVALIDARG; }
+    { tt::AppCall app; ti->AddRef(); }
+    r->ti = ti;
+    if ((b.fields += nvars) > MAX_FIELDS) { b.recs.pop_back(); r->Release(); return TYPE_E_CANTLOADLIBRARY; }
+    if (tt_probe_com_slots(ti, { 12 }, false)) {
+        BSTR doc_name = nullptr;
+        HRESULT dhr;
+        { tt::AppCall app; dhr = ti->GetDocumentation(-1 /* MEMBERID_NIL */, &doc_name, nullptr, nullptr, nullptr); }
+        if (dhr >= 0) r->name = doc_name;
+    }
+    if (nvars && !tt_probe_com_slots(ti, { 6, 21 }, false)) { b.recs.pop_back(); r->Release(); return E_INVALIDARG; }
     bool has_names = tt_probe_com_slots(ti, { 7 }, false);
     for (WORD i = 0; i < nvars && hr >= 0; i++) {
         VARDESC *vd = nullptr;
         { tt::AppCall app; hr = ti->GetVarDesc(i, &vd); }
         if (hr < 0 || !vd) { if (hr >= 0) hr = E_FAIL; break; }
-        if (!tt_mem_readable(vd, sizeof(VARDESC))) { { tt::AppCall app; ti->ReleaseVarDesc(vd); } hr = E_POINTER; break; }
+        b.vars.push_back({ ti, vd });
+        if (!tt_mem_readable(vd, sizeof(VARDESC))) { b.vars.pop_back(); { tt::AppCall app; ti->ReleaseVarDesc(vd); } hr = E_POINTER; break; }
         if (vd->varkind == VAR_PERINSTANCE) {
             RecordInfo::Field f{};
             f.off = vd->oInst;
             hr = field_vt(b, ti, vd->elemdescVar.tdesc, &f.vt, &f.size, &f.sub, depth);
+            if (f.sub) b.subs.push_back(f.sub);
             if (hr >= 0 && (f.off > r->size || f.size > r->size - f.off)) hr = TYPE_E_CANTLOADLIBRARY;   /* inside the record */
             BSTR nm = nullptr; UINT got = 0;
             HRESULT nhr = E_FAIL;
             if (hr >= 0 && has_names) { tt::AppCall app; nhr = ti->GetNames(vd->memid, &nm, 1, &got); }
             if (hr >= 0 && nhr >= 0 && got && nm) { f.name = nm; tt_SysFreeString(nm); }
+            if (f.sub) b.subs.pop_back();
             if (hr >= 0) r->fields.push_back(f); else tt::com_release_safe(f.sub);
         }
+        b.vars.pop_back();
         { tt::AppCall app; ti->ReleaseVarDesc(vd); }
     }
     if (hr >= 0 && overlaps(r->fields)) hr = TYPE_E_CANTLOADLIBRARY;
+    b.recs.pop_back();
     if (hr < 0) { r->Release(); return hr; }
     r->AddRef(); b.done.emplace(ti, r);
     *out = r;
@@ -455,8 +510,13 @@ extern "C" WINAPI HRESULT tt_GetRecordInfoFromTypeInfo(ITypeInfo *ti, IRecordInf
     if (!ti || !out) return E_INVALIDARG;
     if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    Build b;
-    return make(b, ti, out, 0);
+    Build *b = new (std::nothrow) Build();
+    if (!b) return E_OUTOFMEMORY;
+    tt::UnwindUndo b_undo(static_cast<void *>(b), [](void *p) { delete static_cast<Build *>(p); });
+    HRESULT hr = make(*b, ti, out, 0);
+    b_undo.end();
+    delete b;
+    return hr;
 }
 /* review 164 F4: a record src may stand for one of type dti (dri: that type's IRecordInfo, if any): Windows'
  * IsMatchingType compares the GUIDs only, so records without one (GUID_NULL) all match; here the record must be at

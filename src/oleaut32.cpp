@@ -286,7 +286,7 @@ static WINAPI HRESULT tt_VarBstrCat(BSTR a, BSTR b, BSTR *out)
 {
     if (!out) return E_INVALIDARG;
     UINT ba = tt_SysStringByteLen(a), bb = tt_SysStringByteLen(b);
-    if (bb > 0xFFFFFFF0u - ba) return E_OUTOFMEMORY;
+    if (ba > 0xFFFFFFF0u || bb > 0xFFFFFFF0u - ba) return E_OUTOFMEMORY;
     BSTR r = tt_SysAllocStringByteLen(NULL, ba + bb);
     if (!r) return E_OUTOFMEMORY;
     if (ba) memcpy(r, a, ba);
@@ -738,12 +738,18 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
         VARIANT v; tt_VariantInit(&v);
         DISPPARAMS dp = {};
         static const GUID iid_null = {};
-        if (s.pdispVal && tt_probe_com_iface(s.pdispVal, 7, true)) {
-            tt::AppCall app;
-            hr = s.pdispVal->Invoke(0 /* DISPID_VALUE */, iid_null, lcid, 2 /* DISPATCH_PROPERTYGET */, &dp, &v, nullptr, nullptr);
-        } else hr = E_FAIL;
-        tt_VariantClear(&s);
-        if (hr < 0) { tt_VariantClear(&v); return DISP_E_TYPEMISMATCH; }
+        IDispatch *disp = s.pdispVal;
+        s.pdispVal = nullptr; s.vt = VT_EMPTY;
+        if (disp && tt_probe_com_iface(disp, 7, true)) {
+            tt::UnwindUndo disp_undo(static_cast<void *>(disp), [](void *p) { variant_unk_release_ms(static_cast<IUnknown *>(p)); });
+            { tt::AppCall app; hr = disp->Invoke(0 /* DISPID_VALUE */, iid_null, lcid, 2 /* DISPATCH_PROPERTYGET */, &dp, &v, nullptr, nullptr); }
+            disp_undo.end();
+            variant_unk_release_ms(disp);
+        } else {
+            if (disp) variant_unk_release_ms(disp);
+            hr = E_FAIL;
+        }
+        if (hr < 0) return DISP_E_TYPEMISMATCH;
         /* one level only: an object whose value is an object again converts to nothing */
         hr = v.vt == VT_DISPATCH || v.vt == VT_UNKNOWN ? DISP_E_TYPEMISMATCH : tt_VariantChangeTypeEx(dst, &v, lcid, flags, vt);
         tt_VariantClear(&v);
@@ -1661,9 +1667,11 @@ static WINAPI __attribute__((noinline)) HRESULT sa_record_copy_held(SAFEARRAY *p
 {
     SaHold hold(psa, true);
     if (hold.full) return E_UNEXPECTED_;
-    variant_unk_addref_ms(ri);
+    if (variant_unk_addref_ms(ri) < 0) return E_INVALIDARG;
+    tt::UnwindUndo ri_undo(static_cast<void *>(ri), [](void *p) { variant_unk_release_ms(static_cast<IUnknown *>(p)); });
     HRESULT hr;
     { tt::AppCall app; hr = ri->RecordCopy(from, to); }
+    ri_undo.end();
     variant_unk_release_ms(ri);
     return hr;
 }

@@ -21,6 +21,7 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/k32_alloc.h"
+#include "util/call_refs.h"
 #include "util/unwind_undo.h"
 #include <math.h>
 #include <pthread.h>
@@ -1389,8 +1390,9 @@ struct FontPoint final : IConnectionPoint_ {
         void unpin()
         {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                if (p) p->Release();
+                tt::IUnknown *u = p;
                 delete this;
+                tt::com_release_safe(u);
             }
         }
     };
@@ -1730,15 +1732,27 @@ struct OleFontImpl final : IFont_ {
 
 std::vector<tt::IUnknown *> FontPoint::snapshot()
 {
-    std::vector<SinkRef> boxes;
+    tt::CallRefs refs;
+    std::vector<SinkBox *> boxes;
     {
         tt::ScopedLock l(o->lock);
         boxes.reserve(sinks.size());
-        for (const auto &s : sinks) boxes.push_back(s.second);
+        for (const auto &s : sinks) {
+            SinkBox *b = s.second.operator->();
+            b->pin();
+            boxes.push_back(b);
+        }
     }
+    for (SinkBox *b : boxes) refs.hold(b, [](void *p) { static_cast<SinkBox *>(p)->unpin(); });
     std::vector<tt::IUnknown *> v;
     v.reserve(boxes.size());
-    for (const auto &b : boxes) { tt::com_addref_safe(b->p); v.push_back(b->p); }
+    for (SinkBox *b : boxes) {
+        if (tt::com_addref_safe(b->p)) {
+            v.push_back(b->p);
+            refs.hold(b->p, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+        }
+    }
+    for (tt::IUnknown *u : v) refs.give(u);
     return v;
 }
 HRESULT WINAPI FontPoint::QueryInterface(const GUID &id, void **out)
@@ -1848,23 +1862,29 @@ void OleFontImpl::changed(LONG dispid)
     static const char16_t *const names[] = { u"Name", nullptr, u"Size", u"Bold", u"Italic", u"Underline", u"Strikethrough", u"Weight", u"Charset" };
     static const GUID null_iid = {};
     AddRef();   /* a sink may drop the program's last reference */
-    for (tt::IUnknown *u : points.events.snapshot()) {   /* FontChanged(PropertyName) */
+    tt::CallRefs refs;
+    refs.hold(this, [](void *p) { static_cast<OleFontImpl *>(p)->Release(); });
+    auto evs = points.events.snapshot();
+    for (tt::IUnknown *u : evs) refs.hold(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+    for (tt::IUnknown *u : evs) {   /* FontChanged(PropertyName) */
         VARIANT arg; tt_VariantInit(&arg);
         arg.vt = VT_BSTR;
         arg.bstrVal = tt_SysAllocString((const WCHAR *)names[dispid]);
+        if (arg.bstrVal) refs.hold(arg.bstrVal, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
         DISPPARAMS dp = { &arg, nullptr, 1, 0 };
         if (tt_probe_com_iface(u, 7, true)) {
             tt::AppCall app;
             ((IDispatch *)u)->Invoke(9 /* DISPID_FONT_CHANGED */, null_iid, 0, 1 /* DISPATCH_METHOD */, &dp, nullptr, nullptr, nullptr);
         }
-        tt_VariantClear(&arg);
-        tt::com_release_safe(u);
+        if (arg.bstrVal) refs.undo(arg.bstrVal);
+        refs.undo(u);
     }
-    for (tt::IUnknown *u : points.notify.snapshot()) {
+    auto nots = points.notify.snapshot();
+    for (tt::IUnknown *u : nots) refs.hold(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+    for (tt::IUnknown *u : nots) {
         if (tt_probe_com_iface(u, 4, true)) { tt::AppCall app; ((IPropertyNotifySink_ *)u)->OnChanged(dispid); }
-        tt::com_release_safe(u);
+        refs.undo(u);
     }
-    Release();
 }
 HRESULT WINAPI OleFontDispTearOff::QueryInterface(const GUID &iid, void **out) { return o->QueryInterface(iid, out); }
 ULONG WINAPI OleFontDispTearOff::AddRef() { return o->AddRef(); }
@@ -2498,7 +2518,11 @@ struct OlePictureImpl final : IPicture_ {
         }
         ULONG written = 0;
         HRESULT hr;
-        { tt::AppCall app; hr = pStream->Write(buf, (ULONG)buf_sz, &written); }
+        {
+            tt::UnwindUndo buf_undo(buf, free);
+            { tt::AppCall app; hr = pStream->Write(buf, (ULONG)buf_sz, &written); }
+            buf_undo.end();
+        }
         free(buf);
         if (pCbSize) *pCbSize = (LONG)written;
         return hr;
@@ -2657,7 +2681,8 @@ HRESULT WINAPI OleFontPropBagTearOff::Load(tt::IUnknown *pPropBag, tt::IUnknown 
         HRESULT hr;
         { tt::AppCall app; hr = ((tt_oleaut_com::IPropertyBag_font *)pPropBag)->Read((const WCHAR *)font_props[i].name, &v, pErrorLog); }
         if (hr == E_INVALIDARG) continue;   /* a property the bag does not have keeps its value */
-        if (hr >= 0) hr = tt_VariantChangeTypeEx(&t, &v, 0x0409, 0, font_props[i].vt);
+        if (hr < 0) return hr;
+        hr = tt_VariantChangeTypeEx(&t, &v, 0x0409, 0, font_props[i].vt);
         if (hr >= 0) switch (i) {
             case 0: hr = o->put_Name(t.bstrVal); break;
             case 1: hr = o->put_Size(t.cyVal); break;
@@ -2689,7 +2714,11 @@ HRESULT WINAPI OleFontPropBagTearOff::Save(tt::IUnknown *pPropBag, BOOL, BOOL)
         v[5].boolVal = o->italic ? -1 : 0;
         v[6].boolVal = o->strikethrough ? -1 : 0;
     }
-    for (int i = 0; i < 7 && hr >= 0; i++) { tt::AppCall app; hr = ((tt_oleaut_com::IPropertyBag_font *)pPropBag)->Write((const WCHAR *)font_props[i].name, &v[i]); }
+    {
+        tt::UnwindUndo bstr_undo(static_cast<void *>(v[0].bstrVal), [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
+        for (int i = 0; i < 7 && hr >= 0; i++) { tt::AppCall app; hr = ((tt_oleaut_com::IPropertyBag_font *)pPropBag)->Write((const WCHAR *)font_props[i].name, &v[i]); }
+        bstr_undo.end();
+    }
     tt_VariantClear(&v[0]);
     return hr < 0 ? hr : S_OK;
 }
@@ -2733,17 +2762,20 @@ static HRESULT read_picture_stream(IStream_ *stm, LONG lSize, uint8_t **out, siz
     size_t limit = lSize > 0 ? (size_t)lSize : MAX_PIC_BYTES, cap = lSize > 0 ? limit : 16384, n = nfirst;
     uint8_t *buf = (uint8_t *)malloc(cap);   /* nfirst <= cap: peek is bounded by lSize */
     if (!buf) return E_OUTOFMEMORY;
+    tt::UnwindUndo buf_undo(buf, free);
     memcpy(buf, first, nfirst);
     for (;;) {
         size_t got = 0;
-        if (read_stm(buf + n, cap - n, &got) < 0) { free(buf); return E_FAIL; }
+        if (read_stm(buf + n, cap - n, &got) < 0) { buf_undo.end(); free(buf); return E_FAIL; }
         n += got;
         if (n < cap || cap == limit) break;
         size_t ncap = std::min(cap * 2, limit);
         uint8_t *nb = (uint8_t *)realloc(buf, ncap);
-        if (!nb) { free(buf); return E_OUTOFMEMORY; }
+        if (!nb) { buf_undo.end(); free(buf); return E_OUTOFMEMORY; }
         buf = nb; cap = ncap;
+        buf_undo.held(buf);
     }
+    buf_undo.end();
     if (!n) { free(buf); return E_FAIL; }
     *out = buf; *total = n;
     return S_OK;
@@ -2775,20 +2807,22 @@ HRESULT WINAPI OlePicPersistTearOff::Save(IStream_ *pStm, BOOL)
     IStream_ *mem = nullptr;
     HRESULT hr = csohg(nullptr, TRUE, &mem);
     if (hr < 0) return hr;
+    tt::CallRefs refs;
+    refs.hold(mem, [](void *p) { tt::com_release_safe(static_cast<IStream_ *>(p)); });
     LONG sz = 0;
     hr = o->SaveAsFile(mem, TRUE, &sz);
-    if (hr < 0 || sz < 0 || (uint64_t)sz > (64u << 20)) { mem->Release(); return hr < 0 ? hr : E_FAIL; }
+    if (hr < 0 || sz < 0 || (uint64_t)sz > (64u << 20)) return hr < 0 ? hr : E_FAIL;
     uint32_t hdr[2] = { 0x0000746Cu, (uint32_t)sz };
     hr = stream_write_exact(pStm, hdr, 8);
     if (hr >= 0 && sz > 0) {
         mem->Seek(0, 0, nullptr);
         uint8_t *buf = (uint8_t *)malloc((size_t)sz);
-        if (!buf) { mem->Release(); return E_OUTOFMEMORY; }
+        if (!buf) return E_OUTOFMEMORY;
+        refs.hold(buf, free);
         hr = stream_read_exact(mem, buf, (ULONG)sz);
         if (hr >= 0) hr = stream_write_exact(pStm, buf, (ULONG)sz);
-        free(buf);
+        refs.undo(buf);
     }
-    mem->Release();
     return hr;
 }
 HRESULT WINAPI OlePicPersistTearOff::GetSizeMax(uint64_t *pcbSize)
@@ -3065,7 +3099,7 @@ static WINAPI HRESULT tt_OleCreatePropertyFrameIndirect(OCPFIPARAMS_ *lpParams)
         for (ULONG i = 0; i < lpParams->cPages; i++) {
             IUnknown *page = nullptr;
             if (cci(&lpParams->lpPages[i], nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IPropertyPage_, (void **)&page) == S_OK && page) {
-                page->Release();
+                tt::com_release_safe(page);
                 created++;
             }
         }
@@ -4338,6 +4372,7 @@ static void ctl_td_layout(CreateTypeInfoView *view, int syskind, const CtlTypeDe
             } dg(alias_depth, saved_depth, depth_undo);
             ITypeInfo *ref = nullptr;
             if (view->GetRefTypeInfo(td.hreftype, &ref) >= 0 && ref) {
+                tt::UnwindUndo ref_undo(static_cast<void *>(ref), [](void *p) { tt::com_release_safe(static_cast<ITypeInfo *>(p)); });
                 if (tt_probe_com_slots(ref, { 3, 19 })) {
                     TYPEATTR *ra = nullptr;
                     HRESULT ghr;
@@ -4350,6 +4385,7 @@ static void ctl_td_layout(CreateTypeInfoView *view, int syskind, const CtlTypeDe
                         { tt::AppCall app; ref->ReleaseTypeAttr(ra); }
                     }
                 }
+                ref_undo.end();
                 tt::com_release_safe(ref);
             }
         }
@@ -4365,6 +4401,7 @@ HRESULT WINAPI CreateTypeInfoView::GetTypeAttr(TYPEATTR **out)
     parent->ensure_layout();
     TYPEATTR *ta = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
     if (!ta) return E_OUTOFMEMORY;
+    tt::UnwindUndo ta_undo(ta, tt_heap_free);
     int tkind = 0;
     CtlTypeDesc alias_copy;
     uint32_t bslots = 0;
@@ -4416,10 +4453,11 @@ HRESULT WINAPI CreateTypeInfoView::GetTypeAttr(TYPEATTR **out)
         ta->tdescAlias.vt = alias_copy.vt;
     } else if (tkind == 6 /* TKIND_ALIAS */) {
         ctl_td_layout(this, sk, alias_copy, &ta->cbSizeInstance, &ta->cbAlignment);
-        if (!ctl_build_td(alias_copy, &ta->tdescAlias)) { ReleaseTypeAttr(ta); return E_OUTOFMEMORY; }
+        if (!ctl_build_td(alias_copy, &ta->tdescAlias)) { ta_undo.end(); ReleaseTypeAttr(ta); return E_OUTOFMEMORY; }
     } else {
         ta->tdescAlias.vt = alias_copy.vt;
     }
+    ta_undo.end();
     *out = ta;
     return S_OK;
 }
@@ -4907,15 +4945,13 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
     HRESULT WINAPI SaveAllChanges() override
     {
         std::vector<CreateTypeInfo2Impl *> snap;
-        struct SnapGuard {
-            std::vector<CreateTypeInfo2Impl *> &s;
-            ~SnapGuard() { for (auto *t : s) t->Release(); }
-        } snap_guard{ snap };
+        tt::CallRefs snap_refs;
         {
             tt::ScopedLock lib_lk(lock);
             snap = types;
             for (auto *t : snap) t->pin_ref();
         }
+        for (auto *t : snap) snap_refs.hold(t, [](void *p) { static_cast<CreateTypeInfo2Impl *>(p)->Release(); });
         for (auto *t : snap) t->ensure_layout();
         /* Precompute {cbSizeInstance, cbAlignment} off-lock with a real view so nested VT_USERDEFINED records/unions/aliases resolve cleanly */
         std::map<CreateTypeInfo2Impl *, std::pair<ULONG, WORD>> pre_layout;
@@ -5382,6 +5418,7 @@ void CreateTypeInfo2Impl::ensure_layout(int rec_depth)
     if (have_impl && (my_kind == 3 /* TKIND_INTERFACE */ || my_kind == 4 /* TKIND_DISPATCH */)) {
         ITypeInfo *base_ti = nullptr;
         if (ti_view.GetRefTypeInfo(impl0, &base_ti) >= 0 && base_ti) {
+            tt::UnwindUndo bti_undo(static_cast<void *>(base_ti), [](void *p) { tt::com_release_safe(static_cast<ITypeInfo *>(p)); });
             if (tt_probe_com_iface(base_ti, 3, true)) {
                 ICreateTypeInfo_ *base_cti = nullptr;
                 bool local = false;
@@ -5404,9 +5441,14 @@ void CreateTypeInfo2Impl::ensure_layout(int rec_depth)
                         }
                         lib->Release();
                     }
-                    tt::com_release_safe(base_cti);
+                    {
+                        tt::UnwindUndo bimpl_hold(static_cast<void *>(bimpl), [](void *p) { if (p) static_cast<CreateTypeInfo2Impl *>(p)->Release(); });
+                        tt::com_release_safe(base_cti);
+                        bimpl_hold.end();
+                    }
                     if (bimpl) {
                         local = true;
+                        tt::UnwindUndo bimpl_undo(static_cast<void *>(bimpl), [](void *p) { static_cast<CreateTypeInfo2Impl *>(p)->Release(); });
                         bimpl->ensure_layout(rec_depth + 1);
                         {
                             tt::ScopedLock bl(bimpl->lock);
@@ -5414,6 +5456,7 @@ void CreateTypeInfo2Impl::ensure_layout(int rec_depth)
                             b_vft = bimpl->cb_size_vft;
                             b_slots = bimpl->base_vft_slots + (uint32_t)bimpl->funcs.size();
                         }
+                        bimpl_undo.end();
                         bimpl->Release();
                     }
                 }
@@ -5432,8 +5475,9 @@ void CreateTypeInfo2Impl::ensure_layout(int rec_depth)
                         { tt::AppCall app; base_ti->ReleaseTypeAttr(bta); }
                     }
                 }
-                tt::com_release_safe(base_ti);
             }
+            bti_undo.end();
+            tt::com_release_safe(base_ti);
         }
     }
     tt::ScopedLock l(lock);

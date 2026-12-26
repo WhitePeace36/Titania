@@ -768,14 +768,48 @@ struct NamedStoreTearOff final : INamedPropertyStore_ {
 };
 
 class MemoryPropertyStore final : public IPropertyStoreCache_ {
+    /* Refcounted immutable PROPVARIANT box so GetValue* copies off-lock without COM/HeapLock deadlock */
+    struct PvBox {
+        LONG refs = 1;
+        PROPVARIANT val = {};
+        void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+        void unpin()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                PROPVARIANT v = val;
+                delete this;
+                pv_clear(&v);
+            }
+        }
+        static void unpin_cb(void *p) { static_cast<PvBox *>(p)->unpin(); }
+        static PvBox *make_copy(const PROPVARIANT *src, HRESULT *hr_out)
+        {
+            PROPVARIANT tmp = {};
+            HRESULT hr = pv_copy(&tmp, src);
+            if (hr < 0) { *hr_out = hr; return nullptr; }
+            auto *b = new (std::nothrow) PvBox();
+            if (!b) { pv_clear(&tmp); *hr_out = E_OUTOFMEMORY_; return nullptr; }
+            b->val = tmp;
+            *hr_out = S_OK;
+            return b;
+        }
+        static PvBox *adopt(PROPVARIANT &owned)
+        {
+            auto *b = new (std::nothrow) PvBox();
+            if (!b) { pv_clear(&owned); return nullptr; }
+            b->val = owned;
+            memset(&owned, 0, sizeof(owned));
+            return b;
+        }
+    };
     struct Entry {
         PROPERTYKEY key;
-        PROPVARIANT val;
+        PvBox *val;
         DWORD state;
     };
     struct NamedEntry {
         std::u16string name;
-        PROPVARIANT val;
+        PvBox *val;
     };
     LONG refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
@@ -797,8 +831,8 @@ class MemoryPropertyStore final : public IPropertyStoreCache_ {
     ~MemoryPropertyStore()
     {
         if (init_stream_) tt::com_release_safe(init_stream_);
-        for (auto &e : items_) pv_clear(&e.val);
-        for (auto &n : named_) pv_clear(&n.val);
+        for (auto &e : items_) { PvBox *b = e.val; e.val = nullptr; if (b) b->unpin(); }
+        for (auto &n : named_) { PvBox *b = n.val; n.val = nullptr; if (b) b->unpin(); }
         pthread_mutex_destroy(&lock_);
     }
 
@@ -875,10 +909,9 @@ public:
 
     HRESULT WINAPI GetCount(DWORD *cProps) override
     {
-        if (!cProps) return E_POINTER_;
-        pthread_mutex_lock(&lock_);
-        DWORD n = (DWORD)items_.size();
-        pthread_mutex_unlock(&lock_);
+        if (!cProps || !tt_mem_writable(cProps, sizeof(DWORD))) return E_POINTER_;
+        DWORD n = 0;
+        { tt::ScopedLock lk(lock_); n = (DWORD)items_.size(); }
         memcpy(cProps, &n, sizeof n);
         return S_OK;
     }
@@ -888,12 +921,13 @@ public:
         if (!pkey || !tt_mem_writable(pkey, sizeof(PROPERTYKEY))) return E_POINTER_;
         PROPERTYKEY k{};
         HRESULT hr = E_INVALIDARG_;
-        pthread_mutex_lock(&lock_);
-        if (iProp < items_.size()) {
-            k = items_[iProp].key;
-            hr = S_OK;
+        {
+            tt::ScopedLock lk(lock_);
+            if (iProp < items_.size()) {
+                k = items_[iProp].key;
+                hr = S_OK;
+            }
         }
-        pthread_mutex_unlock(&lock_);
         if (hr >= 0) memcpy(pkey, &k, sizeof k);
         return hr;
     }
@@ -905,16 +939,22 @@ public:
         if (!key || !tt_mem_readable(key, sizeof(PROPERTYKEY))) { write_pv(pv, empty); return E_POINTER_; }
         PROPERTYKEY k = read_pkey(key);
         if (k.fmtid == FMTID_NamedProperties_) { write_pv(pv, empty); return E_FAIL_; }
+        PvBox *box = nullptr;
+        {
+            tt::ScopedLock lk(lock_);
+            Entry *e = find_locked(k);
+            if (e && e->val) { box = e->val; box->pin(); }
+        }
         PROPVARIANT tmp = {};
         bool have = false;
         HRESULT hr = S_OK;
-        pthread_mutex_lock(&lock_);
-        Entry *e = find_locked(k);
-        if (e) {
-            hr = pv_copy(&tmp, &e->val);
+        if (box) {
+            tt::UnwindUndo box_undo(static_cast<void *>(box), PvBox::unpin_cb);
+            hr = pv_copy(&tmp, &box->val);
             have = (hr >= 0);
+            box_undo.end();
+            box->unpin();
         }
-        pthread_mutex_unlock(&lock_);
         if (have) memcpy(pv, &tmp, sizeof tmp);
         else write_pv(pv, empty);
         return hr;
@@ -925,23 +965,23 @@ public:
         if (!key || !pv || !tt_mem_readable(key, sizeof(PROPERTYKEY)) || !tt_mem_readable(pv, sizeof(PROPVARIANT))) return E_POINTER_;
         PROPERTYKEY k = read_pkey(key);
         if (k.fmtid == FMTID_NamedProperties_) return E_FAIL_;
-        PROPVARIANT src = {}, tmp = {};
+        PROPVARIANT src = {};
         memcpy(&src, pv, sizeof src);
-        HRESULT hr = pv_copy(&tmp, &src);
+        HRESULT hr = S_OK;
+        PvBox *nb = PvBox::make_copy(&src, &hr);
         if (hr < 0) return hr;
-        PROPVARIANT old = {};
-        bool has_old = false;
-        pthread_mutex_lock(&lock_);
-        Entry *e = find_locked(k);
-        if (e) {
-            old = e->val;
-            has_old = true;
-            e->val = tmp;
-        } else {
-            items_.push_back({ k, tmp, PSC_NORMAL_ });
+        PvBox *old = nullptr;
+        {
+            tt::ScopedLock lk(lock_);
+            Entry *e = find_locked(k);
+            if (e) {
+                old = e->val;
+                e->val = nb;
+            } else {
+                items_.push_back({ k, nb, PSC_NORMAL_ });
+            }
         }
-        pthread_mutex_unlock(&lock_);
-        if (has_old) pv_clear(&old);
+        if (old) old->unpin();
         return S_OK;
     }
 
@@ -954,11 +994,12 @@ public:
         if (!key || !tt_mem_readable(key, sizeof(PROPERTYKEY))) { memcpy(pstate, &st, sizeof st); return E_POINTER_; }
         PROPERTYKEY k = read_pkey(key);
         if (k.fmtid == FMTID_NamedProperties_) { memcpy(pstate, &st, sizeof st); return E_FAIL_; }
-        pthread_mutex_lock(&lock_);
-        Entry *e = find_locked(k);
         HRESULT hr = TYPE_E_ELEMENTNOTFOUND_;
-        if (e) { st = e->state; hr = S_OK; }
-        pthread_mutex_unlock(&lock_);
+        {
+            tt::ScopedLock lk(lock_);
+            Entry *e = find_locked(k);
+            if (e) { st = e->state; hr = S_OK; }
+        }
         memcpy(pstate, &st, sizeof st);
         return hr;
     }
@@ -971,16 +1012,34 @@ public:
         if (!key || !tt_mem_readable(key, sizeof(PROPERTYKEY))) { write_pv(pv, empty); memcpy(pstate, &st, sizeof st); return E_POINTER_; }
         PROPERTYKEY k = read_pkey(key);
         if (k.fmtid == FMTID_NamedProperties_) { write_pv(pv, empty); memcpy(pstate, &st, sizeof st); return E_FAIL_; }
+        PvBox *box = nullptr;
+        DWORD found_st = PSC_NORMAL_;
+        bool found = false;
+        {
+            tt::ScopedLock lk(lock_);
+            Entry *e = find_locked(k);
+            if (e) {
+                found = true;
+                found_st = e->state;
+                box = e->val;
+                if (box) box->pin();
+            }
+        }
         PROPVARIANT tmp = {};
         bool have = false;
         HRESULT hr = TYPE_E_ELEMENTNOTFOUND_;
-        pthread_mutex_lock(&lock_);
-        Entry *e = find_locked(k);
-        if (e) {
-            hr = pv_copy(&tmp, &e->val);
-            if (hr >= 0) { have = true; st = e->state; }
+        if (found) {
+            if (box) {
+                tt::UnwindUndo box_undo(static_cast<void *>(box), PvBox::unpin_cb);
+                hr = pv_copy(&tmp, &box->val);
+                box_undo.end();
+                box->unpin();
+                if (hr >= 0) { have = true; st = found_st; }
+            } else {
+                hr = S_OK;
+                st = found_st;
+            }
         }
-        pthread_mutex_unlock(&lock_);
         if (have) memcpy(pv, &tmp, sizeof tmp);
         else write_pv(pv, empty);
         memcpy(pstate, &st, sizeof st);
@@ -989,43 +1048,45 @@ public:
 
     HRESULT WINAPI SetState(const PROPERTYKEY *key, DWORD state) override
     {
-        if (!key) return E_POINTER_;
+        if (!key || !tt_mem_readable(key, sizeof(PROPERTYKEY))) return E_POINTER_;
         PROPERTYKEY k = read_pkey(key);
         if (k.fmtid == FMTID_NamedProperties_) return E_FAIL_;
-        pthread_mutex_lock(&lock_);
-        Entry *e = find_locked(k);
         HRESULT hr = TYPE_E_ELEMENTNOTFOUND_;
-        if (e) { e->state = state; hr = S_OK; }
-        pthread_mutex_unlock(&lock_);
+        {
+            tt::ScopedLock lk(lock_);
+            Entry *e = find_locked(k);
+            if (e) { e->state = state; hr = S_OK; }
+        }
         return hr;
     }
 
     HRESULT WINAPI SetValueAndState(const PROPERTYKEY *key, const PROPVARIANT *pv, DWORD state) override
     {
-        if (!key) return E_POINTER_;
+        if (!key || !tt_mem_readable(key, sizeof(PROPERTYKEY))) return E_POINTER_;
         PROPERTYKEY k = read_pkey(key);
         if (k.fmtid == FMTID_NamedProperties_) return E_FAIL_;
-        PROPVARIANT tmp = {};
+        PvBox *nb = nullptr;
         if (pv) {
+            if (!tt_mem_readable(pv, sizeof(PROPVARIANT))) return E_POINTER_;
             PROPVARIANT src = {};
             memcpy(&src, pv, sizeof src);
-            HRESULT hr = pv_copy(&tmp, &src);
+            HRESULT hr = S_OK;
+            nb = PvBox::make_copy(&src, &hr);
             if (hr < 0) return hr;
         }
-        PROPVARIANT old = {};
-        bool has_old = false;
-        pthread_mutex_lock(&lock_);
-        Entry *e = find_locked(k);
-        if (e) {
-            old = e->val;
-            has_old = true;
-            e->val = tmp;
-            e->state = state;
-        } else {
-            items_.push_back({ k, tmp, state });
+        PvBox *old = nullptr;
+        {
+            tt::ScopedLock lk(lock_);
+            Entry *e = find_locked(k);
+            if (e) {
+                old = e->val;
+                e->val = nb;
+                e->state = state;
+            } else {
+                items_.push_back({ k, nb, state });
+            }
         }
-        pthread_mutex_unlock(&lock_);
-        if (has_old) pv_clear(&old);
+        if (old) old->unpin();
         return S_OK;
     }
 
@@ -1036,16 +1097,22 @@ public:
         PV empty = {};
         std::u16string name;
         if (!pszName || !tt_read_guest_wstr(pszName, name)) { write_pv(pv, empty); return E_INVALIDARG_; }
+        PvBox *box = nullptr;
+        {
+            tt::ScopedLock lk(lock_);
+            NamedEntry *e = find_named_locked((const WCHAR *)name.c_str());
+            if (e && e->val) { box = e->val; box->pin(); }
+        }
         PROPVARIANT tmp = {};
         bool have = false;
         HRESULT hr = S_OK;
-        pthread_mutex_lock(&lock_);
-        NamedEntry *e = find_named_locked((const WCHAR *)name.c_str());
-        if (e) {
-            hr = pv_copy(&tmp, &e->val);
+        if (box) {
+            tt::UnwindUndo box_undo(static_cast<void *>(box), PvBox::unpin_cb);
+            hr = pv_copy(&tmp, &box->val);
             have = (hr >= 0);
+            box_undo.end();
+            box->unpin();
         }
-        pthread_mutex_unlock(&lock_);
         if (have) memcpy(pv, &tmp, sizeof tmp);
         else write_pv(pv, empty);
         return hr;
@@ -1057,40 +1124,39 @@ public:
         if (!tt_mem_readable(pv, sizeof(PROPVARIANT))) return E_POINTER_;
         std::u16string name;
         if (!tt_read_guest_wstr(pszName, name)) return E_INVALIDARG_;
-        PROPVARIANT src = {}, tmp = {};
+        PROPVARIANT src = {};
         memcpy(&src, pv, sizeof src);
+        PvBox *nb = nullptr;
         if (src.vt != VT_EMPTY) {
-            HRESULT hr = pv_copy(&tmp, &src);
+            HRESULT hr = S_OK;
+            nb = PvBox::make_copy(&src, &hr);
             if (hr < 0) return hr;
         }
-        PROPVARIANT old = {};
-        bool has_old = false;
-        pthread_mutex_lock(&lock_);
-        NamedEntry *e = find_named_locked((const WCHAR *)name.c_str());
-        if (src.vt == VT_EMPTY) {
-            if (e) {
+        PvBox *old = nullptr;
+        {
+            tt::ScopedLock lk(lock_);
+            NamedEntry *e = find_named_locked((const WCHAR *)name.c_str());
+            if (src.vt == VT_EMPTY) {
+                if (e) {
+                    old = e->val;
+                    named_.erase(named_.begin() + (e - named_.data()));
+                }
+            } else if (e) {
                 old = e->val;
-                has_old = true;
-                named_.erase(named_.begin() + (e - named_.data()));
+                e->val = nb;
+            } else {
+                named_.push_back({ std::move(name), nb });
             }
-        } else if (e) {
-            old = e->val;
-            has_old = true;
-            e->val = tmp;
-        } else {
-            named_.push_back({ std::move(name), tmp });
         }
-        pthread_mutex_unlock(&lock_);
-        if (has_old) pv_clear(&old);
+        if (old) old->unpin();
         return S_OK;
     }
 
     HRESULT get_name_count(DWORD *pdwCount)
     {
         if (!pdwCount || !tt_mem_writable(pdwCount, sizeof(DWORD))) return E_POINTER_;
-        pthread_mutex_lock(&lock_);
-        DWORD n = (DWORD)named_.size();
-        pthread_mutex_unlock(&lock_);
+        DWORD n = 0;
+        { tt::ScopedLock lk(lock_); n = (DWORD)named_.size(); }
         memcpy(pdwCount, &n, sizeof n);
         return S_OK;
     }
@@ -1101,12 +1167,13 @@ public:
         *pbstrName = nullptr;
         std::u16string s;
         bool found = false;
-        pthread_mutex_lock(&lock_);
-        if (iProp < named_.size()) {
-            s = named_[iProp].name;
-            found = true;
+        {
+            tt::ScopedLock lk(lock_);
+            if (iProp < named_.size()) {
+                s = named_[iProp].name;
+                found = true;
+            }
         }
-        pthread_mutex_unlock(&lock_);
         if (!found) return E_INVALIDARG_;
         WCHAR *b = bstr_alloc_len((const WCHAR *)s.c_str(), (UINT)s.size());
         if (!b) return E_OUTOFMEMORY_;
@@ -1116,9 +1183,8 @@ public:
     HRESULT set_persist_flags(DWORD flags)
     {
         if (flags & ~3u) return E_INVALIDARG_;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk(lock_);
         persist_flags_ = flags;
-        pthread_mutex_unlock(&lock_);
         return S_OK;
     }
 
@@ -1236,7 +1302,8 @@ public:
             for (const auto &e : items_) {
                 if (!(e.key.fmtid == fmt)) continue;
                 std::vector<BYTE> vbuf;
-                if (!encode_pv(vbuf, e.val)) continue;
+                PROPVARIANT empty_pv = {};
+                if (!encode_pv(vbuf, e.val ? e.val->val : empty_pv)) continue;
                 DWORD rec_sz = (DWORD)(4 + 4 + 1 + vbuf.size());
                 /* align record size to 4 bytes */
                 size_t pad = (4 - (rec_sz & 3u)) & 3u;
@@ -1257,7 +1324,8 @@ public:
             append_bytes(out, &FMTID_NamedProperties_, 16);
             for (const auto &n : named_) {
                 std::vector<BYTE> vbuf;
-                if (!encode_pv(vbuf, n.val)) continue;
+                PROPVARIANT empty_pv = {};
+                if (!encode_pv(vbuf, n.val ? n.val->val : empty_pv)) continue;
                 DWORD cb_name = (DWORD)((n.name.size() + 1) * 2);
                 DWORD rec_sz = (DWORD)(4 + 4 + 1 + cb_name + vbuf.size());
                 size_t pad = (4 - (rec_sz & 3u)) & 3u;
@@ -1282,12 +1350,13 @@ public:
         if (cb == 0) {
             std::vector<Entry> old_items;
             std::vector<NamedEntry> old_named;
-            pthread_mutex_lock(&lock_);
-            old_items.swap(items_);
-            old_named.swap(named_);
-            pthread_mutex_unlock(&lock_);
-            for (auto &e : old_items) pv_clear(&e.val);
-            for (auto &n : old_named) pv_clear(&n.val);
+            {
+                tt::ScopedLock lk(lock_);
+                old_items.swap(items_);
+                old_named.swap(named_);
+            }
+            for (auto &e : old_items) if (e.val) e.val->unpin();
+            for (auto &n : old_named) if (n.val) n.val->unpin();
             return S_OK;
         }
         if (cb > 64u * 1024u * 1024u) return E_OUTOFMEMORY_;
@@ -1326,13 +1395,17 @@ public:
                     while (!nm.empty() && nm.back() == 0) nm.pop_back();
                     PROPVARIANT val = {};
                     if (!decode_pv(p + voff + 9 + cb_name, rec_sz - 9 - cb_name, val)) { ok = false; break; }
-                    new_named.push_back({ std::move(nm), val });
+                    PvBox *box = PvBox::adopt(val);
+                    if (!box) { ok = false; break; }
+                    new_named.push_back({ std::move(nm), box });
                 } else {
                     DWORD pid = 0;
                     memcpy(&pid, p + voff + 4, 4);
                     PROPVARIANT val = {};
                     if (!decode_pv(p + voff + 9, rec_sz - 9, val)) { ok = false; break; }
-                    new_items.push_back({ { fmt, pid }, val, PSC_NORMAL_ });
+                    PvBox *box = PvBox::adopt(val);
+                    if (!box) { ok = false; break; }
+                    new_items.push_back({ { fmt, pid }, box, PSC_NORMAL_ });
                 }
                 voff += rec_sz;
             }
@@ -1341,20 +1414,21 @@ public:
             off += blk_sz;
         }
         if (!parsed_any) {
-            for (auto &e : new_items) pv_clear(&e.val);
-            for (auto &n : new_named) pv_clear(&n.val);
+            for (auto &e : new_items) if (e.val) e.val->unpin();
+            for (auto &n : new_named) if (n.val) n.val->unpin();
             return E_INVALIDARG_;
         }
         std::vector<Entry> old_items;
         std::vector<NamedEntry> old_named;
-        pthread_mutex_lock(&lock_);
-        old_items.swap(items_);
-        old_named.swap(named_);
-        items_.swap(new_items);
-        named_.swap(new_named);
-        pthread_mutex_unlock(&lock_);
-        for (auto &e : old_items) pv_clear(&e.val);
-        for (auto &n : old_named) pv_clear(&n.val);
+        {
+            tt::ScopedLock lk(lock_);
+            old_items.swap(items_);
+            old_named.swap(named_);
+            items_.swap(new_items);
+            named_.swap(new_named);
+        }
+        for (auto &e : old_items) if (e.val) e.val->unpin();
+        for (auto &n : old_named) if (n.val) n.val->unpin();
         return S_OK;
     }
 
@@ -1365,9 +1439,8 @@ public:
         *ppsps = nullptr;
         *pcb = 0;
         std::vector<BYTE> data;
-        pthread_mutex_lock(&lock_);
-        HRESULT hr = serialize_locked(data);
-        pthread_mutex_unlock(&lock_);
+        HRESULT hr;
+        { tt::ScopedLock lk(lock_); hr = serialize_locked(data); }
         if (hr < 0) return hr;
         if (data.empty()) return S_OK;
         void *buf = co_alloc(data.size());
@@ -1383,9 +1456,8 @@ public:
         if (!pcb || !tt_mem_writable(pcb, sizeof(*pcb))) return E_POINTER_;
         *pcb = 0;
         std::vector<BYTE> data;
-        pthread_mutex_lock(&lock_);
-        HRESULT hr = serialize_locked(data);
-        pthread_mutex_unlock(&lock_);
+        HRESULT hr;
+        { tt::ScopedLock lk(lock_); hr = serialize_locked(data); }
         if (hr < 0) return hr;
         *pcb = (DWORD)data.size();
         return S_OK;
@@ -1397,9 +1469,8 @@ public:
         *pcbWritten = 0;
         if (cb > 0 && (!psps || !tt_mem_writable(psps, cb))) return E_POINTER_;
         std::vector<BYTE> data;
-        pthread_mutex_lock(&lock_);
-        HRESULT hr = serialize_locked(data);
-        pthread_mutex_unlock(&lock_);
+        HRESULT hr;
+        { tt::ScopedLock lk(lock_); hr = serialize_locked(data); }
         if (hr < 0) return hr;
         if (data.size() > cb) return HRESULT_INSUFFICIENT_BUFFER_;
         if (!data.empty()) memcpy(psps, data.data(), data.size());
@@ -1410,9 +1481,8 @@ public:
     HRESULT is_property_writable(const PROPERTYKEY *key)
     {
         if (!key || !tt_mem_readable(key, sizeof(*key))) return E_POINTER_;
-        pthread_mutex_lock(&lock_);
-        bool ro = (persist_flags_ & 1u /* FPSPS_READONLY */) != 0;
-        pthread_mutex_unlock(&lock_);
+        bool ro = false;
+        { tt::ScopedLock lk(lock_); ro = (persist_flags_ & 1u /* FPSPS_READONLY */) != 0; }
         return ro ? S_FALSE : S_OK;
     }
 
@@ -1421,16 +1491,12 @@ public:
         size_t len = 0;
         if (!pszFilePath || !tt_safe_wcsnlen(pszFilePath, 32768, &len) || len == 0) return E_INVALIDARG_;
         std::u16string local_path((const char16_t *)pszFilePath, len);
-        pthread_mutex_lock(&lock_);
-        if (initialized_) {
-            pthread_mutex_unlock(&lock_);
-            return (HRESULT)0x800704DF /* HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED) */;
-        }
+        tt::ScopedLock lk(lock_);
+        if (initialized_) return (HRESULT)0x800704DF /* HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED) */;
         initialized_ = true;
         init_file_ = std::move(local_path);
         init_mode_ = grfMode;
         if ((grfMode & 3u) == 0 /* STGM_READ */) persist_flags_ |= 1u;
-        pthread_mutex_unlock(&lock_);
         return S_OK;
     }
 
@@ -1440,19 +1506,24 @@ public:
         AddRef();
         tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) { static_cast<MemoryPropertyStore *>(p)->Release(); });
         { tt::AppCall app; pstream->AddRef(); }
-        pthread_mutex_lock(&lock_);
-        if (initialized_) {
-            pthread_mutex_unlock(&lock_);
+        bool already = false;
+        {
+            tt::ScopedLock lk(lock_);
+            if (initialized_) {
+                already = true;
+            } else {
+                initialized_ = true;
+                init_mode_ = grfMode;
+                init_stream_ = pstream;
+                if ((grfMode & 3u) == 0 /* STGM_READ */) persist_flags_ |= 1u;
+            }
+        }
+        if (already) {
             tt::com_release_safe(pstream);
             self_undo.end();
             Release();
             return (HRESULT)0x800704DF /* HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED) */;
         }
-        initialized_ = true;
-        init_mode_ = grfMode;
-        init_stream_ = pstream;
-        if ((grfMode & 3u) == 0 /* STGM_READ */) persist_flags_ |= 1u;
-        pthread_mutex_unlock(&lock_);
         self_undo.end();
         Release();
         return S_OK;
@@ -1502,19 +1573,21 @@ public:
         if (!(flags & 2u /* GPS_READWRITE */)) copy->set_persist_flags(1u /* FPSPS_READONLY */);
         /* Snapshot matching values into host memory under lock_ (never call pv_copy/guest HeapLock under lock_). */
         std::vector<std::pair<PROPERTYKEY, std::vector<BYTE>>> encoded;
-        pthread_mutex_lock(&lock_);
-        for (const auto &e : items_) {
-            if (!keys.empty()) {
-                bool match = false;
-                for (const auto &k : keys) {
-                    if (k == e.key) { match = true; break; }
+        {
+            tt::ScopedLock lk(lock_);
+            PROPVARIANT empty_pv = {};
+            for (const auto &e : items_) {
+                if (!keys.empty()) {
+                    bool match = false;
+                    for (const auto &k : keys) {
+                        if (k == e.key) { match = true; break; }
+                    }
+                    if (!match) continue;
                 }
-                if (!match) continue;
+                std::vector<BYTE> vbuf;
+                if (encode_pv(vbuf, e.val ? e.val->val : empty_pv)) encoded.push_back({ e.key, std::move(vbuf) });
             }
-            std::vector<BYTE> vbuf;
-            if (encode_pv(vbuf, e.val)) encoded.push_back({ e.key, std::move(vbuf) });
         }
-        pthread_mutex_unlock(&lock_);
         for (const auto &kv : encoded) {
             PROPVARIANT tmp = {};
             if (decode_pv(kv.second.data(), kv.second.size(), tmp)) {
@@ -3999,29 +4072,28 @@ HRESULT parse_prop_desc_list(const WCHAR *pszPropList, const GUID *riid, void **
 
 HRESULT register_schema_impl(const WCHAR *pszPath)
 {
-    if (!pszPath || !*pszPath) return E_INVALIDARG_;
-    std::u16string path((const char16_t *)pszPath, tt_wcslen(pszPath));
-    pthread_mutex_lock(&schema_lock);
+    std::u16string path;
+    if (!pszPath || !tt_read_guest_wstr(pszPath, path) || path.empty()) return E_INVALIDARG_;
+    tt::ScopedLock lk(schema_lock);
     bool exists = false;
     for (const auto &s : registered_schemas) {
-        if (!wcsicmp_ascii((const WCHAR *)s.c_str(), pszPath)) { exists = true; break; }
+        if (!wcsicmp_ascii((const WCHAR *)s.c_str(), (const WCHAR *)path.c_str())) { exists = true; break; }
     }
     if (!exists) registered_schemas.push_back(std::move(path));
-    pthread_mutex_unlock(&schema_lock);
     return S_OK;
 }
 
 HRESULT unregister_schema_impl(const WCHAR *pszPath)
 {
-    if (!pszPath || !*pszPath) return E_INVALIDARG_;
-    pthread_mutex_lock(&schema_lock);
+    std::u16string path;
+    if (!pszPath || !tt_read_guest_wstr(pszPath, path) || path.empty()) return E_INVALIDARG_;
+    tt::ScopedLock lk(schema_lock);
     for (auto it = registered_schemas.begin(); it != registered_schemas.end(); ++it) {
-        if (!wcsicmp_ascii((const WCHAR *)it->c_str(), pszPath)) {
+        if (!wcsicmp_ascii((const WCHAR *)it->c_str(), (const WCHAR *)path.c_str())) {
             registered_schemas.erase(it);
             break;
         }
     }
-    pthread_mutex_unlock(&schema_lock);
     return S_OK;
 }
 
@@ -4079,10 +4151,11 @@ struct PropSysStoreFactoryTearOff final : IDelayedPropertyStoreFactory {
             if (qhr == S_OK && co) {
                 HRESULT hr = E_FAIL_;
                 if (tt_probe_com_iface(co, 4, true)) {
-                    tt::AppCall app;
-                    hr = co->CreateObject(&CLSID_InMemoryPropertyStore_, nullptr, riid, ppv);
+                    tt::UnwindUndo co_undo(static_cast<void *>(co), ps_com_rel);
+                    { tt::AppCall app; hr = co->CreateObject(&CLSID_InMemoryPropertyStore_, nullptr, riid, ppv); }
+                    co_undo.end();
                 }
-                if (tt_probe_com_iface(co, 3, true)) { tt::AppCall app; co->Release(); }
+                tt::com_release_safe(co);
                 if (hr >= 0 && *ppv) return hr;
                 *ppv = nullptr;
             }
@@ -4459,8 +4532,10 @@ static WINAPI HRESULT tt_PSCreatePropertyStoreFromObject(tt::IUnknown *punk, DWO
     if (qhr >= 0 && ps) {
         HRESULT hr = E_FAIL_;
         if (tt_probe_com_iface(ps, 3, true)) {
+            tt::UnwindUndo ps_undo(static_cast<void *>(ps), ps_com_rel);
             { tt::AppCall app; hr = ps->QueryInterface(target, ppv); }
-            { tt::AppCall app; ps->Release(); }
+            ps_undo.end();
+            tt::com_release_safe(ps);
         }
         return hr;
     }
@@ -4468,13 +4543,16 @@ static WINAPI HRESULT tt_PSCreatePropertyStoreFromObject(tt::IUnknown *punk, DWO
         HRESULT hr;
         { tt::AppCall app; hr = punk->QueryInterface(target, ppv); }
         if (hr >= 0 && *ppv) return S_OK;
+        *ppv = nullptr;
     }
 
     IPropertySetStorage_ps *pss = nullptr;
     { tt::AppCall app; qhr = punk->QueryInterface(IID_IPropertySetStorage_ps, (void **)&pss); }
     if (qhr >= 0 && pss) {
+        tt::UnwindUndo pss_undo(static_cast<void *>(pss), ps_com_rel);
         HRESULT hr = tt_PSCreatePropertyStoreFromPropertySetStorage(pss, grfMode, riid, ppv);
-        if (tt_probe_com_iface(pss, 3, true)) { tt::AppCall app; pss->Release(); }
+        pss_undo.end();
+        tt::com_release_safe(pss);
         return hr;
     }
     return E_NOINTERFACE_;
@@ -4627,14 +4705,19 @@ class PropertyChangeArrayImpl final : public IPropertyChangeArray_ps {
     LONG refs_ = 1;
     std::vector<IPropertyChange_ps *> items_;   /* every call into an item can come back and change this list */
 
-    static void drop(IPropertyChange_ps *p) { tt::AppCall app; p->Release(); }
+    static void drop(IPropertyChange_ps *p) { tt::com_release_safe(p); }
+    static void rel_self(void *p) { static_cast<PropertyChangeArrayImpl *>(p)->Release(); }
     /* item i has the key k; the item is held while it is called */
     bool has_key(size_t i, const PROPERTYKEY &k)
     {
         IPropertyChange_ps *it = items_[i];
+        if (!tt_probe_com_iface(it, 5, true) || !tt::com_addref_safe(it)) return false;
+        tt::UnwindUndo it_undo(static_cast<void *>(it), ps_com_rel);
         PROPERTYKEY ek{};
         HRESULT hr;
-        { tt::AppCall app; it->AddRef(); hr = it->GetPropertyKey(&ek); it->Release(); }
+        { tt::AppCall app; hr = it->GetPropertyKey(&ek); }
+        it_undo.end();
+        tt::com_release_safe(it);
         return hr >= 0 && ek.pid == k.pid && ek.fmtid == k.fmtid;
     }
 public:
@@ -4670,28 +4753,41 @@ public:
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
         *ppv = nullptr;
         if (!riid || !tt_mem_readable(riid, sizeof(*riid)) || iIndex >= items_.size()) return E_INVALIDARG_;
+        GUID target = read_guid(riid);
         IPropertyChange_ps *it = items_[iIndex];
-        tt::AppCall app;
-        it->AddRef();
-        HRESULT hr = it->QueryInterface(*riid, ppv);
-        it->Release();
+        if (!tt::com_addref_safe(it)) return E_FAIL_;
+        tt::UnwindUndo it_undo(static_cast<void *>(it), ps_com_rel);
+        HRESULT hr;
+        { tt::AppCall app; hr = it->QueryInterface(target, ppv); }
+        it_undo.end();
+        tt::com_release_safe(it);
         return hr;
     }
     HRESULT WINAPI InsertAt(UINT iIndex, IPropertyChange_ps *ppropChange) override {
         if (!tt_probe_com_iface(ppropChange, 5, true) || iIndex > items_.size()) return E_INVALIDARG_;
-        { tt::AppCall app; ppropChange->AddRef(); }
-        if (iIndex > items_.size()) { drop(ppropChange); return E_INVALIDARG_; }
+        AddRef();
+        tt::UnwindUndo self_undo(static_cast<void *>(this), rel_self);
+        if (!tt::com_addref_safe(ppropChange)) { self_undo.end(); Release(); return E_INVALIDARG_; }
+        if (iIndex > items_.size()) { drop(ppropChange); self_undo.end(); Release(); return E_INVALIDARG_; }
         items_.insert(items_.begin() + iIndex, ppropChange);
+        self_undo.end();
+        Release();
         return S_OK;
     }
     HRESULT WINAPI Append(IPropertyChange_ps *ppropChange) override {
         if (!tt_probe_com_iface(ppropChange, 5, true)) return E_INVALIDARG_;
-        { tt::AppCall app; ppropChange->AddRef(); }
+        AddRef();
+        tt::UnwindUndo self_undo(static_cast<void *>(this), rel_self);
+        if (!tt::com_addref_safe(ppropChange)) { self_undo.end(); Release(); return E_INVALIDARG_; }
         items_.push_back(ppropChange);
+        self_undo.end();
+        Release();
         return S_OK;
     }
     HRESULT WINAPI AppendOrReplace(IPropertyChange_ps *ppropChange) override {
         if (!tt_probe_com_iface(ppropChange, 5, true)) return E_INVALIDARG_;
+        AddRef();
+        tt::UnwindUndo self_undo(static_cast<void *>(this), rel_self);
         PROPERTYKEY k{};
         HRESULT ghr;
         { tt::AppCall app; ghr = ppropChange->GetPropertyKey(&k); }
@@ -4699,14 +4795,19 @@ public:
             for (size_t i = 0; i < items_.size(); i++) {
                 IPropertyChange_ps *old = items_[i];
                 if (!has_key(i, k)) continue;
-                { tt::AppCall app; ppropChange->AddRef(); }
+                if (!tt::com_addref_safe(ppropChange)) { self_undo.end(); Release(); return E_INVALIDARG_; }
                 if (i >= items_.size() || items_[i] != old) { drop(ppropChange); break; }   /* gone meanwhile: append */
                 items_[i] = ppropChange;
                 drop(old);
+                self_undo.end();
+                Release();
                 return S_OK;
             }
         }
-        return Append(ppropChange);
+        HRESULT hr = Append(ppropChange);
+        self_undo.end();
+        Release();
+        return hr;
     }
     HRESULT WINAPI RemoveAt(UINT iIndex) override {
         if (iIndex >= items_.size()) return E_INVALIDARG_;
@@ -4718,9 +4819,14 @@ public:
     HRESULT WINAPI IsKeyInArray(const PROPERTYKEY *key) override {
         if (!key || !tt_mem_readable(key, sizeof(*key))) return E_INVALIDARG_;
         PROPERTYKEY k = read_pkey(key);
+        AddRef();
+        tt::UnwindUndo self_undo(static_cast<void *>(this), rel_self);
+        HRESULT hr = E_FAIL_;
         for (size_t i = 0; i < items_.size(); i++)
-            if (has_key(i, k)) return S_OK;
-        return E_FAIL_;
+            if (has_key(i, k)) { hr = S_OK; break; }
+        self_undo.end();
+        Release();
+        return hr;
     }
 };
 
@@ -5797,11 +5903,27 @@ static WINAPI HRESULT tt_PSFormatPropertyValue(IPropertyStore_ *pps, IPropertyDe
     HRESULT hr;
     { tt::AppCall app; hr = ppd->GetPropertyKey(&key); }
     if (hr < 0) return hr;
-    PROPVARIANT pv = {};
-    { tt::AppCall app; hr = pps->GetValue(&key, &pv); }
-    if (hr < 0) return hr;
-    { tt::AppCall app; hr = ppd->FormatForDisplay(&pv, pdff, ppszDisplay); }
-    pv_clear(&pv);
+    PROPVARIANT *pv = (PROPVARIANT *)calloc(1, sizeof(PROPVARIANT));
+    if (!pv) return E_OUTOFMEMORY_;
+    {
+        tt::UnwindUndo alloc_undo(pv, free);
+        { tt::AppCall app; hr = pps->GetValue(&key, pv); }
+        alloc_undo.end();
+    }
+    if (hr < 0) { free(pv); return hr; }
+    {
+        tt::UnwindUndo pv_undo(pv, [](void *p) {
+            auto *v = static_cast<PROPVARIANT *>(p);
+            PROPVARIANT tmp = *v;
+            free(v);
+            pv_clear(&tmp);
+        });
+        { tt::AppCall app; hr = ppd->FormatForDisplay(pv, pdff, ppszDisplay); }
+        pv_undo.end();
+    }
+    PROPVARIANT tmp = *pv;
+    free(pv);
+    pv_clear(&tmp);
     return hr;
 }
 
@@ -6236,9 +6358,13 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadStr(IPropertyBag_ps *bag, const WCHAR
     HRESULT hr = pb_read_var(bag, name, VT_BSTR, &v);
     if (hr < 0) return hr;
     if (v.pwszVal) {
-        size_t i = 0;
-        while (i + 1 < (size_t)cch && v.pwszVal[i]) { buf[i] = v.pwszVal[i]; i++; }
-        buf[i] = 0;
+        size_t max_copy = (size_t)cch - 1;
+        size_t probe = max_copy ? max_copy : 1;
+        size_t len = 0;
+        if (!tt_safe_wcsnlen(v.pwszVal, probe, &len)) return E_POINTER_;
+        size_t copy = len < max_copy ? len : max_copy;
+        if (copy) memcpy(buf, v.pwszVal, copy * sizeof(WCHAR));
+        buf[copy] = 0;
     }
     pb_var_clear(&v);
     return S_OK;
@@ -6250,7 +6376,8 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadStrAlloc(IPropertyBag_ps *bag, const 
     PROPVARIANT v{};
     HRESULT hr = pb_read_var(bag, name, VT_BSTR, &v);
     if (hr < 0) return hr;
-    size_t n = v.pwszVal ? tt_wcslen(v.pwszVal) : 0;
+    size_t n = 0;
+    if (v.pwszVal && !tt_safe_cwcsnlen(v.pwszVal, 1u << 20, &n)) return E_POINTER_;
     WCHAR *out = (WCHAR *)tt_CoTaskMemAlloc((n + 1) * sizeof(WCHAR));
     if (!out) { pb_var_clear(&v); return E_OUTOFMEMORY; }
     if (n) memcpy(out, v.pwszVal, n * sizeof(WCHAR));
