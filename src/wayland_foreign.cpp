@@ -718,15 +718,15 @@ int tt_wl_h14a_foreign_test(HWND h)
         struct tt_wl_embed *live = ww ? tt_wl_embed_create() : NULL;
         int mfd = live ? memfd_create("h14a-emb", MFD_CLOEXEC) : -1;
         if (mfd >= 0 && tt_fd_fill(mfd, 4096)) {
-            struct wl_buffer *b_op = tt_wl_shm_create(mfd, 16, 16, 64, WL_SHM_FORMAT_XRGB8888, NULL, NULL);
-            struct wl_buffer *b_al = tt_wl_shm_create(mfd, 16, 16, 64, WL_SHM_FORMAT_ARGB8888, NULL, NULL);
+            auto noop_done = +[](void *) {};
+            struct wl_buffer *b_op = tt_wl_shm_create(mfd, 16, 16, 64, WL_SHM_FORMAT_XRGB8888, noop_done, NULL);
+            struct wl_buffer *b_al = tt_wl_shm_create(mfd, 16, 16, 64, WL_SHM_FORMAT_ARGB8888, noop_done, NULL);
             if (b_op && b_al) {
                 tt_wl_lock();
                 live->placed = true;
                 live->pos = { 0, 0, 16, 16 }; live->vis = { 0, 0, 16, 16 };
                 live->sx = 1.0; live->sy = 1.0;
                 tt_wl_unlock();
-                auto noop_done = +[](void *) {};
                 bool ok1 = tt_wl_embed_present(live, b_op, 16, 16, NULL, noop_done, NULL, NULL);
                 bool op1 = live->opaque;
                 bool ok2 = tt_wl_embed_present(live, b_al, 16, 16, NULL, noop_done, NULL, NULL);
