@@ -647,7 +647,10 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
         }
         ULONGLONG nr = (ULONGLONG)n, nw = (ULONGLONG)wr;
         if (pcbRead && !tt_poke_copy(pcbRead, &nr, sizeof(nr))) return STG_E_INVALIDPOINTER_;
-        if (pcbWritten && !tt_poke_copy(pcbWritten, &nw, sizeof(nw))) return STG_E_INVALIDPOINTER_;
+        if (pcbWritten && !tt_poke_copy(pcbWritten, &nw, sizeof(nw))) {
+            if (pcbRead) { ULONGLONG z = 0; (void)tt_poke_copy(pcbRead, &z, sizeof(z)); }
+            return STG_E_INVALIDPOINTER_;
+        }
         return hr;
     }
 

@@ -215,7 +215,7 @@ struct FontFaceReference final : tt::LiveCom<FontFaceReference, IDWriteFontFaceR
 
     ~FontFaceReference()
     {
-        if (IDWriteFontFile *f = file.load(std::memory_order_relaxed)) f->Release();
+        if (IDWriteFontFile *f = file.load(std::memory_order_relaxed)) tt::com_release_safe(f);
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -859,7 +859,8 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
             if (entries[i]->matches_identity(opath, ofile, oidx, osims)) {
                 UINT32 idx_val = (UINT32)i;
                 BOOL ex_val = TRUE;
-                if (!tt_poke(index, idx_val) || !tt_poke(exists, ex_val)) return E_INVALIDARG;
+                if (!tt_poke(index, idx_val)) return E_INVALIDARG;
+                if (!tt_poke(exists, ex_val)) { (void)tt_poke(index, 0xFFFFFFFFu); return E_INVALIDARG; }
                 return S_OK;
             }
         }
@@ -880,7 +881,8 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
             if (entries[i]->matches_identity(opath, ofile.get(), oidx, osims)) {
                 UINT32 idx_val = (UINT32)i;
                 BOOL ex_val = TRUE;
-                if (!tt_poke(index, idx_val) || !tt_poke(exists, ex_val)) return E_INVALIDARG;
+                if (!tt_poke(index, idx_val)) return E_INVALIDARG;
+                if (!tt_poke(exists, ex_val)) { (void)tt_poke(index, 0xFFFFFFFFu); return E_INVALIDARG; }
                 return S_OK;
             }
         }
@@ -1107,7 +1109,10 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (!fs) return E_OUTOFMEMORY;
         fs->entries = std::move(picked);
         fs->publish();
-        *fontset = fs;
+        if (!tt_poke(fontset, static_cast<IDWriteFontSet1 *>(fs))) {
+            fs->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     /* Slot 2 of IDWriteFontSet1: GetFilteredFonts(indices, num_indices, fontset) */
@@ -1131,7 +1136,10 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (!fs) return E_OUTOFMEMORY;
         fs->entries = std::move(picked);
         fs->publish();
-        *fontset = fs;
+        if (!tt_poke(fontset, static_cast<IDWriteFontSet1 *>(fs))) {
+            fs->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     /* Slot 3 of IDWriteFontSet1: GetFilteredFonts(axis_ranges, num_ranges, select_any_range, fontset) */

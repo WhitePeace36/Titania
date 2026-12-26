@@ -129,8 +129,12 @@ HRESULT hand_out(const tt::TryBuf &v, DWORD *cb, BYTE **data)
     BYTE *p = (BYTE *)co_alloc(v.size() ? v.size() : 1);
     if (!p) return E_OUTOFMEMORY;
     if (v.size()) memcpy(p, v.data(), v.size());
-    *cb = (DWORD)v.size();
-    *data = p;
+    DWORD sz = (DWORD)v.size();
+    if (!tt_poke(cb, sz) || !tt_poke(data, p)) {
+        (void)tt_poke(cb, (DWORD)0);
+        co_free(p);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -1925,8 +1929,8 @@ static WINAPI HRESULT tt_MFReadSequencerSegmentOffset(const PROPVARIANT *var, DW
     }
     tt::com_release_safe(a);
     if (hr < 0) return E_INVALIDARG;
-    *id = v;
-    *offset = (LONGLONG)o;
+    LONGLONG off = (LONGLONG)o;
+    if (!tt_poke(id, (DWORD)v) || !tt_poke_copy(offset, &off, sizeof(off))) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -2201,7 +2205,7 @@ public:
     HRESULT set_profile(IMFTranscodeProfile_ *p) { if (!p || !tt_probe_com_iface(p, 9, true)) return E_INVALIDARG; return swap_ref(profile_, p); }
     HRESULT sink_info(MF_TRANSCODE_SINK_INFO_ *info)
     {
-        if (!info) return E_POINTER;
+        if (!info || !tt_mem_writable(info, sizeof *info)) return E_POINTER;
         memset(info, 0, sizeof *info);
         GuestObjRef<IMFTranscodeProfile_> *p = take_ref(profile_);
         if (!p) return MF_E_TRANSCODE_INVALID_PROFILE_;
@@ -2209,10 +2213,14 @@ public:
         HRESULT hr = read_targets(p->ptr, &t);
         p->drop();
         if (hr < 0) return hr;
-        info->dwVideoStreamID = t.video_id();
-        info->dwAudioStreamID = t.audio_id();
-        info->pVideoMediaType = t.video; t.video = nullptr;   /* the caller releases them */
-        info->pAudioMediaType = t.audio; t.audio = nullptr;
+        MF_TRANSCODE_SINK_INFO_ out = {};
+        out.dwVideoStreamID = t.video_id();
+        out.dwAudioStreamID = t.audio_id();
+        out.pVideoMediaType = t.video;
+        out.pAudioMediaType = t.audio;
+        if (!tt_poke_copy(info, &out, sizeof out)) return E_POINTER;
+        t.video = nullptr;   /* the caller releases them */
+        t.audio = nullptr;
         return S_OK;
     }
     HRESULT create(tt::IUnknown **out)
@@ -3304,7 +3312,7 @@ class TwoDOnOneDBuffer final : public tt::Com<TwoDOnOneDBuffer, IMFMediaBuffer_>
             if (hr >= 0) {
                 BYTE *s0 = o->bottom_up_ ? (base + (size_t)(o->height_ - 1u) * o->row_bytes_) : base;
                 LONG pt = o->bottom_up_ ? -(LONG)o->row_bytes_ : (LONG)o->row_bytes_;
-                if (!tt_poke(scanline0, s0) || !tt_poke(pitch, pt)) {
+                if (!tt_poke(pitch, pt) || !tt_poke(scanline0, s0)) {
                     o->Unlock();
                     return E_POINTER;
                 }
@@ -3388,8 +3396,12 @@ class TwoDOnOneDBuffer final : public tt::Com<TwoDOnOneDBuffer, IMFMediaBuffer_>
                 BYTE *s0 = o->bottom_up_ ? (base + (size_t)(o->height_ - 1u) * o->row_bytes_) : base;
                 LONG pt = o->bottom_up_ ? -(LONG)o->row_bytes_ : (LONG)o->row_bytes_;
                 DWORD tb = o->total_bytes_;
-                if (!tt_poke(scanline0, s0) || !tt_poke(pitch, pt) ||
-                    !tt_poke(start, base) || !tt_poke(len, tb)) {
+                if (!tt_poke(pitch, pt) || !tt_poke(len, tb) || !tt_poke(scanline0, s0)) {
+                    o->Unlock();
+                    return E_POINTER;
+                }
+                if (!tt_poke(start, base)) {
+                    (void)tt_poke(scanline0, (BYTE *)nullptr);
                     o->Unlock();
                     return E_POINTER;
                 }
@@ -3493,7 +3505,7 @@ public:
             DWORD cl = 0;
             if (cur) { tt::ScopedLock l(lock_); cl = cur_len_; }
             DWORD tb = total_bytes_;
-            if (!tt_poke(data, base) || (max && !tt_poke(max, tb)) || (cur && !tt_poke(cur, cl))) {
+            if ((max && !tt_poke(max, tb)) || (cur && !tt_poke(cur, cl)) || !tt_poke(data, base)) {
                 Unlock();
                 return E_POINTER;
             }
@@ -4388,7 +4400,7 @@ static WINAPI HRESULT tt_MFCreateWICBitmapBuffer(const GUID *riid, void *bmp, vo
     tt::com_release_safe(src);
     buf_undo.end();
     if (hr < 0) { buf->Release(); return hr; }
-    *out = buf;
+    if (!tt_poke(out, static_cast<void *>(buf))) { buf->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -4463,8 +4475,8 @@ static WINAPI HRESULT tt_MFCreateMediaTypeFromProperties(void *props, void **out
         }
         refs.undo(ps);
     }
+    if (!tt_poke(out, static_cast<void *>(mt))) return E_POINTER;
     refs.give(mt);
-    *out = mt;
     return S_OK;
 }
 
@@ -4473,7 +4485,8 @@ static WINAPI HRESULT tt_MFCreatePropertiesFromMediaType(void *mt, const GUID *r
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
     *out = nullptr;
     if (!mt) return E_POINTER;
-    if (!riid || !tt_mem_readable(riid, sizeof *riid)) return E_INVALIDARG;
+    GUID want_iid = {};
+    if (!riid || !tt_peek_copy(&want_iid, riid, sizeof want_iid)) return E_INVALIDARG;
     auto *attrs = static_cast<IMFAttributes_ *>(mt);
     if (!tt_probe_com_iface(attrs, 32, true)) return E_INVALIDARG;
     tt::CallRefs refs;
@@ -4494,7 +4507,14 @@ static WINAPI HRESULT tt_MFCreatePropertiesFromMediaType(void *mt, const GUID *r
             tt_PropVariantClear(&pv);
         }
     }
-    if (hr >= 0) hr = ps->QueryInterface(*riid, out);
+    if (hr >= 0) {
+        void *res = nullptr;
+        hr = ps->QueryInterface(want_iid, &res);
+        if (hr >= 0 && !tt_poke(out, res)) {
+            tt::com_release_safe(static_cast<tt::IUnknown *>(res));
+            return E_POINTER;
+        }
+    }
     return hr;
 }
 
@@ -4828,7 +4848,7 @@ static WINAPI HRESULT tt_MFCreateMuxSink(GUID guidOutputSubType, void *pOutputAt
     t.video = nullptr;
     t.audio = nullptr;
     if (hr < 0) return hr;
-    *ppMuxSink = sink;
+    if (!tt_poke(ppMuxSink, static_cast<void *>(sink))) { sink->Release(); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateProtectedEnvironmentAccess(void **ppAccess)

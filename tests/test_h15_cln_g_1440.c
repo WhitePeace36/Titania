@@ -65,6 +65,8 @@ static const GUID MY_IID_IDWriteFontFileStream =
     { 0x6d4865fe, 0x0ab8, 0x4d91, { 0x8f, 0x62, 0x5d, 0xd6, 0xbe, 0x34, 0xa3, 0xe0 } };
 static const GUID MY_IID_IDWriteFontFaceReference =
     { 0x5e7fa7ca, 0xdde3, 0x424c, { 0x89, 0xf0, 0x9f, 0xcd, 0x6f, 0xed, 0x58, 0xcd } };
+static const GUID MY_IID_IDWriteFontSet1 =
+    { 0x7e9fda85, 0x6c92, 0x4053, { 0xbc, 0x47, 0x7a, 0xe3, 0x53, 0x0d, 0xb4, 0xd3 } };
 
 typedef HRESULT (WINAPI *pfn_DWriteCreateFactory)(DWORD, REFIID, IUnknown **);
 
@@ -137,6 +139,7 @@ typedef struct EvilDwFile {
     LONG refs;
     EvilDwLoader *ldr;
     void *ro_on_addref;
+    void *ro_on_loader;
 } EvilDwFile;
 
 static HRESULT WINAPI dw_file_qi(void *self, REFIID iid, void **out)
@@ -168,6 +171,7 @@ static HRESULT WINAPI dw_file_key(void *self, const void **k, UINT32 *ks)
 static HRESULT WINAPI dw_file_loader(void *self, void **out)
 {
     EvilDwFile *f = (EvilDwFile *)self;
+    if (f->ro_on_loader) arm_ro(f->ro_on_loader);
     if (!out) return E_POINTER;
     InterlockedIncrement(&f->ldr->refs);
     *out = f->ldr;
@@ -201,7 +205,7 @@ static void test_dwrite(void)
     void *page = alloc_out_page();
     EvilDwStream stm = { g_dw_stm_vtbl, 1, page };
     EvilDwLoader ldr = { g_dw_ldr_vtbl, 1, &stm };
-    EvilDwFile file = { g_dw_file_vtbl, 1, &ldr, NULL };
+    EvilDwFile file = { g_dw_file_vtbl, 1, &ldr, NULL, NULL };
 
     /* IDWriteFactory3 slot 33: CreateFontFaceReference(IDWriteFontFile*, UINT32, int, IDWriteFontFaceReference**) */
     typedef HRESULT (WINAPI *pfn_CreateFFR)(void *, void *, UINT32, int, void **);
@@ -227,6 +231,38 @@ static void test_dwrite(void)
         file.ro_on_addref = NULL;
         CHECK(hr == E_INVALIDARG, "CreateFontFaceReference on RO out expected E_INVALIDARG got 0x%08lx", (unsigned long)hr);
         CHECK(file.refs == refs_before, "CreateFontFaceReference leaked file ref: %ld vs %ld", (long)file.refs, (long)refs_before);
+
+        /* R1 #3: FontSet::GetFirstFontResources post-AppCall RO out */
+        void *builder = NULL;
+        hr = ((HRESULT (WINAPI *)(void *, void **))fvtbl[36])(fac3, &builder);
+        CHECK(SUCCEEDED(hr) && builder != NULL, "CreateFontSetBuilder hr=0x%08lx", (unsigned long)hr);
+        if (SUCCEEDED(hr) && builder) {
+            void **bvtbl = *(void ***)builder;
+            typedef struct { int id; const WCHAR *val; const WCHAR *loc; } DwpProp;
+            DwpProp prop = { 1 /* FAMILY_NAME */, L"TestFam", L"en-us" };
+            /* IDWriteFontSetBuilder slot 3: AddFontFaceReference(ref, props, count), slot 6: CreateFontSet */
+            hr = ((HRESULT (WINAPI *)(void *, void *, const void *, UINT32))bvtbl[3])(builder, ffr, &prop, 1);
+            CHECK(SUCCEEDED(hr), "FontSetBuilder::AddFontFaceReference hr=0x%08lx", (unsigned long)hr);
+            void *fs = NULL;
+            hr = ((HRESULT (WINAPI *)(void *, void **))bvtbl[6])(builder, &fs);
+            CHECK(SUCCEEDED(hr) && fs != NULL, "FontSetBuilder::CreateFontSet hr=0x%08lx", (unsigned long)hr);
+            if (SUCCEEDED(hr) && fs) {
+                void *fs1 = NULL;
+                hr = ((HRESULT (WINAPI *)(void *, REFIID, void **))(*(void ***)fs)[0])(fs, &MY_IID_IDWriteFontSet1, &fs1);
+                CHECK(SUCCEEDED(hr) && fs1 != NULL, "QI IDWriteFontSet1 hr=0x%08lx", (unsigned long)hr);
+                if (SUCCEEDED(hr) && fs1) {
+                    arm_rw(page);
+                    file.ro_on_loader = page;
+                    /* IDWriteFontSet1 slot 14: GetFirstFontResources */
+                    hr = ((HRESULT (WINAPI *)(void *, void **))(*(void ***)fs1)[14])(fs1, (void **)page);
+                    file.ro_on_loader = NULL;
+                    CHECK(hr == E_INVALIDARG, "GetFirstFontResources RO out expected E_INVALIDARG got 0x%08lx", (unsigned long)hr);
+                    ((ULONG (WINAPI *)(void *))(*(void ***)fs1)[2])(fs1);
+                }
+                ((ULONG (WINAPI *)(void *))(*(void ***)fs)[2])(fs);
+            }
+            ((ULONG (WINAPI *)(void *))bvtbl[2])(builder);
+        }
 
         ((ULONG (WINAPI *)(void *))rvtbl[2])(ffr);
     }
@@ -343,6 +379,10 @@ static void test_xps(void)
 
 /* ================================================================== 3. dmusic.cpp */
 
+static const GUID MY_CLSID_DirectMusic =
+    { 0x636b9f10, 0x0c7d, 0x11d1, { 0x95, 0xb2, 0x00, 0x20, 0xaf, 0xdc, 0x74, 0x21 } };
+static const GUID MY_IID_IDirectMusic8 =
+    { 0x2d3629f7, 0x813d, 0x4939, { 0x85, 0x08, 0xf0, 0x5c, 0x6b, 0x75, 0xfd, 0x97 } };
 static const GUID MY_CLSID_DMPerf =
     { 0xd2ac2881, 0xb39b, 0x11d1, { 0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd } };
 static const GUID MY_IID_DMPerf8 =
@@ -356,10 +396,16 @@ typedef struct EvilDmClock {
     void **vtbl;
     LONG refs;
     void *ro_page;
+    void *ro_on_addref;
 } EvilDmClock;
 
 static HRESULT WINAPI dmc_qi(void *s, REFIID i, void **o) { (void)s; (void)i; if (o) *o = NULL; return E_NOINTERFACE; }
-static ULONG WINAPI dmc_add(void *s) { return (ULONG)InterlockedIncrement(&((EvilDmClock *)s)->refs); }
+static ULONG WINAPI dmc_add(void *s)
+{
+    EvilDmClock *c = (EvilDmClock *)s;
+    if (c->ro_on_addref) arm_ro(c->ro_on_addref);
+    return (ULONG)InterlockedIncrement(&c->refs);
+}
 static ULONG WINAPI dmc_rel(void *s) { return (ULONG)InterlockedDecrement(&((EvilDmClock *)s)->refs); }
 static HRESULT WINAPI dmc_gettime(void *s, int64_t *t)
 {
@@ -458,6 +504,31 @@ static HRESULT dm_create_via_dll(const char *dll, REFCLSID clsid, REFIID iid, vo
 
 static void test_dmusic(void)
 {
+    /* R1 #5 (both x64 & i386): DirectMusicObj::GetMasterClock post-AddRef RO out + no ref leak */
+    {
+        void *dm = NULL;
+        HRESULT hr = dm_create_via_dll("dmusic.dll", &MY_CLSID_DirectMusic, &MY_IID_IDirectMusic8, &dm);
+        CHECK(SUCCEEDED(hr) && dm != NULL, "Create(DirectMusic8) hr=0x%08lx", (unsigned long)hr);
+        if (SUCCEEDED(hr) && dm) {
+            void *page = alloc_out_page();
+            EvilDmClock mclk = { g_dmc_vtbl, 1, NULL, NULL };
+            void **dvtbl = *(void ***)dm;
+            /* IDirectMusic8 slot 12: SetExternalMasterClock, slot 7: GetMasterClock */
+            hr = ((HRESULT (WINAPI *)(void *, void *))dvtbl[12])(dm, &mclk);
+            CHECK(SUCCEEDED(hr), "DirectMusic8::SetExternalMasterClock hr=0x%08lx", (unsigned long)hr);
+            LONG rbefore = mclk.refs;
+            arm_rw(page);
+            mclk.ro_on_addref = page;
+            hr = ((HRESULT (WINAPI *)(void *, GUID *, void **))dvtbl[7])(dm, NULL, (void **)page);
+            mclk.ro_on_addref = NULL;
+            CHECK(hr == E_POINTER, "DirectMusic8::GetMasterClock RO out expected E_POINTER got 0x%08lx", (unsigned long)hr);
+            CHECK(mclk.refs == rbefore, "DirectMusic8::GetMasterClock leaked clock ref: %ld vs %ld", (long)mclk.refs, (long)rbefore);
+            ((ULONG (WINAPI *)(void *))dvtbl[2])(dm);
+            CHECK(mclk.refs == 1, "DirectMusic8 final clock refs=%ld", (long)mclk.refs);
+            VirtualFree(page, 0, MEM_RELEASE);
+        }
+    }
+
 #ifndef _WIN64
     void *perf = NULL;
     HRESULT hr = dm_create_via_dll("dmime.dll", &MY_CLSID_DMPerf, &MY_IID_DMPerf8, &perf);
@@ -465,7 +536,7 @@ static void test_dmusic(void)
     if (FAILED(hr) || !perf) return;
 
     void *page = alloc_out_page();
-    EvilDmClock clk = { g_dmc_vtbl, 1, NULL };
+    EvilDmClock clk = { g_dmc_vtbl, 1, NULL, NULL };
     EvilDm8 dm8 = { g_dm8_vtbl, 1, &clk };
     void **pvtbl = *(void ***)perf;
 
@@ -710,10 +781,24 @@ typedef struct EvilAttrs {
     void *ro_page;
 } EvilAttrs;
 
-static HRESULT WINAPI ea_qi(void *s, REFIID i, void **o) { (void)s; (void)i; if (o) *o = NULL; return E_NOINTERFACE; }
+static HRESULT WINAPI ea_qi(void *s, REFIID i, void **o)
+{
+    EvilAttrs *a = (EvilAttrs *)s;
+    (void)i;
+    if (o) *o = NULL;
+    if (a->ro_page) arm_ro(a->ro_page);
+    return E_NOINTERFACE;
+}
 static ULONG WINAPI ea_add(void *s) { return (ULONG)InterlockedIncrement(&((EvilAttrs *)s)->refs); }
 static ULONG WINAPI ea_rel(void *s) { return (ULONG)InterlockedDecrement(&((EvilAttrs *)s)->refs); }
 static HRESULT WINAPI ea_stub(void *s) { (void)s; return E_NOTIMPL; }
+static HRESULT WINAPI ea_get_count(void *s, UINT32 *cnt)
+{
+    EvilAttrs *a = (EvilAttrs *)s;
+    if (a->ro_page) arm_ro(a->ro_page);
+    if (cnt) *cnt = 0;
+    return S_OK;
+}
 static HRESULT WINAPI ea_copy_all(void *s, void *dst)
 {
     EvilAttrs *a = (EvilAttrs *)s;
@@ -721,7 +806,11 @@ static HRESULT WINAPI ea_copy_all(void *s, void *dst)
     if (a->ro_page) arm_ro(a->ro_page);
     return S_OK;
 }
-static void *g_ea_vtbl[33];
+static HRESULT WINAPI ea_ev_type(void *s, DWORD *t) { (void)s; if (t) *t = 1; return S_OK; }
+static HRESULT WINAPI ea_ev_ext(void *s, GUID *g) { (void)s; if (g) memset(g, 0, sizeof(*g)); return S_OK; }
+static HRESULT WINAPI ea_ev_stat(void *s, HRESULT *h) { (void)s; if (h) *h = S_OK; return S_OK; }
+static HRESULT WINAPI ea_ev_val(void *s, void *pv) { (void)s; if (pv) memset(pv, 0, 24); return S_OK; }
+static void *g_ea_vtbl[37];
 
 /* 5d: Minimal custom IMFMediaSource + IMFCollection for AggregateSource */
 typedef struct EvilMfSrc {
@@ -903,6 +992,30 @@ static void test_mf_ext(void)
                     CHECK(hr == E_POINTER, "TwoD::Lock2DSize RO out expected E_POINTER got 0x%08lx", (unsigned long)hr);
                     CHECK(b1d.lock_bal == 0, "TwoD::Lock2DSize left inner locked: %ld", (long)b1d.lock_bal);
 
+                    /* R1 #2: Split-page partial-write rollback (scanline0 on RW page, start on RO page) */
+                    void *page_rw = alloc_out_page();
+                    *(BYTE **)page_rw = (BYTE *)(uintptr_t)0x1234;
+                    LONG pitch_rw = 0;
+                    DWORD len_rw = 0;
+                    arm_rw(page);
+                    b1d.ro_on_lock = page;
+                    hr = ((pfn_Lock2DSize)v2[10])(i2d, 1, (BYTE **)page_rw, &pitch_rw, (BYTE **)page, &len_rw);
+                    b1d.ro_on_lock = NULL;
+                    CHECK(hr == E_POINTER, "TwoD::Lock2DSize split-page expected E_POINTER got 0x%08lx", (unsigned long)hr);
+                    CHECK(b1d.lock_bal == 0, "TwoD::Lock2DSize split-page left inner locked: %ld", (long)b1d.lock_bal);
+                    CHECK(*(BYTE **)page_rw == NULL, "TwoD::Lock2DSize split-page left dangling scanline0=%p", *(BYTE **)page_rw);
+
+                    /* Split-page rollback on TwoDOnOneDBuffer::Lock (data on RW page, cur on RO page) */
+                    *(BYTE **)page_rw = NULL;
+                    arm_rw(page);
+                    b1d.ro_on_lock = page;
+                    hr = ((pfn_Lock)v1[3])(b2d, (BYTE **)page_rw, NULL, (DWORD *)page);
+                    b1d.ro_on_lock = NULL;
+                    CHECK(hr == E_POINTER, "TwoDOnOneDBuffer::Lock split-page expected E_POINTER got 0x%08lx", (unsigned long)hr);
+                    CHECK(b1d.lock_bal == 0, "TwoDOnOneDBuffer::Lock split-page left inner locked: %ld", (long)b1d.lock_bal);
+                    CHECK(*(BYTE **)page_rw == NULL, "TwoDOnOneDBuffer::Lock split-page left dangling data=%p", *(BYTE **)page_rw);
+                    VirtualFree(page_rw, 0, MEM_RELEASE);
+
                     ((ULONG (WINAPI *)(void *))v2[2])(i2d);
                 }
                 ((ULONG (WINAPI *)(void *))v1[2])(b2d);
@@ -911,10 +1024,12 @@ static void test_mf_ext(void)
         }
     }
 
-    /* 5c: MFCreateDeviceSourceActivate post-CopyAllItems RO out */
+    /* 5c: MFCreateDeviceSourceActivate + R1 #4 (MFSerializeEvent, MFCreateMediaTypeFromProperties, MFCreatePropertiesFromMediaType) */
     {
-        for (int i = 0; i < 33; i++) g_ea_vtbl[i] = ea_stub;
-        g_ea_vtbl[0] = ea_qi; g_ea_vtbl[1] = ea_add; g_ea_vtbl[2] = ea_rel; g_ea_vtbl[32] = ea_copy_all;
+        for (int i = 0; i < 37; i++) g_ea_vtbl[i] = ea_stub;
+        g_ea_vtbl[0] = ea_qi; g_ea_vtbl[1] = ea_add; g_ea_vtbl[2] = ea_rel;
+        g_ea_vtbl[30] = ea_get_count; g_ea_vtbl[32] = ea_copy_all;
+        g_ea_vtbl[33] = ea_ev_type; g_ea_vtbl[34] = ea_ev_ext; g_ea_vtbl[35] = ea_ev_stat; g_ea_vtbl[36] = ea_ev_val;
         typedef HRESULT (WINAPI *pfn_CreateDevAct)(void *, void **);
         pfn_CreateDevAct create_da = (pfn_CreateDevAct)GetProcAddress(mf, "MFCreateDeviceSourceActivate");
         CHECK(create_da != NULL, "MFCreateDeviceSourceActivate missing");
@@ -923,6 +1038,34 @@ static void test_mf_ext(void)
             arm_rw(page);
             HRESULT hr = create_da(&ea, (void **)page);
             CHECK(hr == E_POINTER, "MFCreateDeviceSourceActivate RO out expected E_POINTER got 0x%08lx", (unsigned long)hr);
+        }
+
+        typedef HRESULT (WINAPI *pfn_SerEv)(void *, DWORD *, BYTE **);
+        typedef HRESULT (WINAPI *pfn_MTFromProps)(void *, void **);
+        typedef HRESULT (WINAPI *pfn_PropsFromMT)(void *, REFIID, void **);
+        pfn_SerEv ser_ev = (pfn_SerEv)GetProcAddress(mfplat, "MFSerializeEvent");
+        pfn_MTFromProps mt_from_p = (pfn_MTFromProps)GetProcAddress(mfplat, "MFCreateMediaTypeFromProperties");
+        pfn_PropsFromMT p_from_mt = (pfn_PropsFromMT)GetProcAddress(mfplat, "MFCreatePropertiesFromMediaType");
+        if (ser_ev) {
+            EvilAttrs ea = { g_ea_vtbl, 1, page };
+            DWORD cb_rw = 999;
+            arm_rw(page);
+            HRESULT hr = ser_ev(&ea, &cb_rw, (BYTE **)page);
+            CHECK(hr == E_POINTER, "MFSerializeEvent RO data expected E_POINTER got 0x%08lx", (unsigned long)hr);
+            CHECK(cb_rw == 0, "MFSerializeEvent did not roll back *cb on RO data: %lu", (unsigned long)cb_rw);
+        }
+        if (mt_from_p) {
+            EvilAttrs ea = { g_ea_vtbl, 1, page };
+            arm_rw(page);
+            HRESULT hr = mt_from_p(&ea, (void **)page);
+            CHECK(hr == E_POINTER, "MFCreateMediaTypeFromProperties RO out expected E_POINTER got 0x%08lx", (unsigned long)hr);
+        }
+        if (p_from_mt) {
+            EvilAttrs ea = { g_ea_vtbl, 1, page };
+            arm_rw(page);
+            memcpy(page, &IID_IUnknown, sizeof(GUID));
+            HRESULT hr = p_from_mt(&ea, (REFIID)page, (void **)((char *)page + 32));
+            CHECK(hr == E_POINTER, "MFCreatePropertiesFromMediaType RO out expected E_POINTER got 0x%08lx", (unsigned long)hr);
         }
     }
 

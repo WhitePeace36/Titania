@@ -2377,7 +2377,7 @@ public:
         }
         if (clk) {
             if (!tt::com_addref_safe(clk.get())) return E_POINTER;
-            *ppClock = clk.get();
+            if (!tt_poke(ppClock, clk.get())) { dm_callref_release(clk.get()); return E_POINTER; }
             return S_OK;
         }
         auto *mc = new (std::nothrow) DmMasterClock();
@@ -3461,7 +3461,7 @@ public:
         if (pguidClock) memcpy(pguidClock, &cg, sizeof(GUID));
         if (ppReferenceClock && clk) {
             if (!tt::com_addref_safe(clk.get())) return E_POINTER;
-            *ppReferenceClock = clk.get();
+            if (!tt_poke(ppReferenceClock, clk.get())) { dm_callref_release(clk.get()); return E_POINTER; }
         }
         return S_OK;
     }
@@ -4379,7 +4379,7 @@ public:
         }
         if (t) {
             if (!tt::com_addref_safe(t.get())) return E_POINTER;
-            *ppTool = t.get();
+            if (!tt_poke(ppTool, t.get())) { dm_callref_release(t.get()); return E_POINTER; }
         }
         return S_OK;
     }
@@ -4597,7 +4597,7 @@ public:
         { tt::ScopedLock l(mtx_); s = segment_; }
         if (!s) return DMUS_E_NOT_FOUND_;
         if (!tt::com_addref_safe(s.get())) return E_POINTER;
-        *ppSegment = s.get();
+        if (!tt_poke(ppSegment, s.get())) { dm_callref_release(s.get()); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetStartTime(MUSIC_TIME_ *pmtStart) override
@@ -5002,7 +5002,7 @@ public:
         }
         if (!found) return DMUS_E_NOT_FOUND_;
         if (!tt::com_addref_safe(found.get())) return E_POINTER;
-        *ppTrack = found.get();
+        if (!tt_poke(ppTrack, found.get())) { dm_callref_release(found.get()); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetTrackGroup(IDirectMusicTrack8_ *pTrack, DWORD *pdwGroupBits) override
@@ -5063,7 +5063,7 @@ public:
         { tt::ScopedLock l(mtx_); g = graph_; }
         if (!g) return DMUS_E_NOT_FOUND_;
         if (!tt::com_addref_safe(g.get())) return E_POINTER;
-        *ppGraph = g.get();
+        if (!tt_poke(ppGraph, g.get())) { dm_callref_release(g.get()); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI SetGraph(IDirectMusicGraph_ *pGraph) override
@@ -5939,7 +5939,10 @@ public:
 
         if (ppDirectSound && created_ds) {
             created_ds.get()->AddRef();
-            *ppDirectSound = created_ds.get();
+            if (!tt_poke(ppDirectSound, static_cast<void *>(created_ds.get()))) {
+                created_ds.get()->Release();
+                return E_POINTER;
+            }
         }
 
         DWORD req_voices = 64, req_rate = 22050;
@@ -5949,7 +5952,7 @@ public:
             ap_copy.clsidDefaultSynth = CLSID_DirectMusicSynth_;
             req_voices = ap_copy.dwVoices;
             req_rate = ap_copy.dwSampleRate;
-            memcpy(pParams, &ap_copy, sizeof(ap_copy));
+            if (!tt_poke_copy(pParams, &ap_copy, sizeof(ap_copy))) return E_POINTER;
         }
 
         /* Attach default software synth port */
@@ -6640,7 +6643,7 @@ public:
         { tt::ScopedLock l(mtx_); g = graph_; }
         if (!g) return DMUS_E_NOT_FOUND_;
         if (!tt::com_addref_safe(g.get())) return E_POINTER;
-        *ppGraph = g.get();
+        if (!tt_poke(ppGraph, g.get())) { dm_callref_release(g.get()); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI SetGraph(IDirectMusicGraph_ *pGraph) override
@@ -7072,7 +7075,7 @@ public:
         { tt::ScopedLock l(mtx_); ap = default_ap_; }
         if (!ap) return S_FALSE;
         if (!tt::com_addref_safe(ap.get())) return E_POINTER;
-        *ppAudioPath = ap.get();
+        if (!tt_poke(ppAudioPath, ap.get())) { dm_callref_release(ap.get()); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetParamEx(const GUID *rguidType, DWORD, DWORD dwGroupBits, DWORD dwIndex, MUSIC_TIME_ mtTime, MUSIC_TIME_ *pmtNext, void *pParam) override
@@ -7723,8 +7726,13 @@ public:
         }
         if (holder->kind == VarHolder::Var) return tt_VariantCopy(pvarValue, &holder->var);
         if (holder->obj && !tt::com_addref_safe(holder->obj.get())) return E_POINTER;
-        pvarValue->vt = VT_UNKNOWN;
-        pvarValue->punkVal = (tt::IUnknown *)holder->obj.get();
+        VARIANT out_v = {};
+        out_v.vt = VT_UNKNOWN;
+        out_v.punkVal = (tt::IUnknown *)holder->obj.get();
+        if (!tt_poke_copy(pvarValue, &out_v, sizeof(out_v))) {
+            if (holder->obj) dm_callref_release(holder->obj.get());
+            return E_POINTER;
+        }
         return S_OK;
     }
 
