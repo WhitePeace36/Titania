@@ -13976,3 +13976,7 @@ tests/test_sib_wmv_p4_1440.c         ^test_sib_wmv_p4_1440\b
 src/ntdll_ldr.cpp                    ^test_h14e_ldrnt_1440\b
 src/proton_ntdll.cpp                 ^test_h14e_ldrnt_1440\b
 tests/test_h14e_ldrnt_1440.c         ^test_h14e_ldrnt_1440\b
+# test_h14f_schan_1440: H14F-3/13/14 schannel SECBUFFER_EMPTY scan, SSPI probes, CopyFileEx/CopyFile2 callback & cancel guards
+src/schannel.cpp                     ^test_h14f_schan_1440\b
+src/file_path.cpp                    ^test_h14f_schan_1440\b
+tests/test_h14f_schan_1440.c         ^test_h14f_schan_1440\b

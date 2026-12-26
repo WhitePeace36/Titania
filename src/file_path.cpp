@@ -3,11 +3,13 @@
 #include "file_internal.h"
 #include "prefix_tools.h"
 #include "nls.h"
+#include "util/code_ptr.h"
 #include "util/ctime_proof.h"
 #include "util/dir_sort.h"
 #include "util/dos_attrib.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
+#include "util/guest_copy.h"
 #include "util/dos_wild.h"
 #include "util/drive_links.h"
 #include "util/close_error.h"
@@ -1366,6 +1368,14 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
 {
     tt::Malloc<char> own_a(call.own_a), own_b(call.own_b);
     if (!a || !b) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    if ((call.ex && !tt_code_callable((const void *)call.ex)) || (call.two && !tt_code_callable((const void *)call.two))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (call.cancel) {
+        uint32_t cv = 0;
+        if (!tt_peek_u32(call.cancel, &cv)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    }
     HANDLE h1 = create_file(a, GENERIC_READ, 7, OPEN_EXISTING, 0);
     if (h1 == INVALID_HANDLE_VALUE) return FALSE;
     tt::Ref s = tt::handle(h1);
@@ -1449,9 +1459,14 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
     };
     auto report = [&](int what, uint64_t n = 0) -> bool {
         if (!call.two && (what == C2_CHUNK_STARTED || what == C2_STREAM_FINISHED)) return true;
-        if (call.cancel && *(volatile BOOL *)call.cancel) { err = 1235 /* ERROR_REQUEST_ABORTED */; return false; }
+        if (call.cancel) {
+            uint32_t cv = 0;
+            if (!tt_peek_u32(call.cancel, &cv)) { err = ERROR_NOACCESS; return false; }
+            if (cv) { err = 1235 /* ERROR_REQUEST_ABORTED */; return false; }
+        }
         const uint64_t size = st->parts[k].size;
         if (call.ex && (what == C2_STREAM_STARTED || what == C2_CHUNK_FINISHED)) {
+            if (!tt_code_callable((const void *)call.ex)) { err = ERROR_INVALID_PARAMETER; return false; }
             LARGE_INTEGER_ t, dn, sz, sd;
             t.QuadPart = (LONGLONG)total; dn.QuadPart = (LONGLONG)done; sz.QuadPart = (LONGLONG)size; sd.QuadPart = (LONGLONG)part_done;
             DWORD r;
@@ -1459,6 +1474,7 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
             return answer((int)r);
         }
         if (!call.two) return true;
+        if (!tt_code_callable((const void *)call.two)) { err = ERROR_INVALID_PARAMETER; return false; }
         copy2_message m = { (DWORD)what, 0, (DWORD)k + 1, 0, h1, h2, {} };
         uint64_t *v = m.v;
         if (what == C2_CHUNK_STARTED || what == C2_CHUNK_FINISHED) { *v++ = chunk; *v++ = n; }
@@ -1507,7 +1523,7 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
             tt_nosuspend_leave();
         }
         /* (sweep117: a routine that cancels hears once more, but not when it was told the end of the stream) */
-        if (err && !told && call.two) {
+        if (err && !told && call.two && tt_code_callable((const void *)call.two)) {
             copy2_error m = { C2_ERROR, 0, 4 /* COPYFILE2_PHASE_WRITE_DESTINATION */, (DWORD)k + 1, (LONG)(0x80070000u | (err & 0xFFFF)), 0, { chunk, st->parts[k].size, part_done, total, done } };
             tt::AppCall app;
             call.two(&m, call.data);
@@ -1561,8 +1577,10 @@ static WINAPI BOOL tt_CopyFileExA(LPCSTR a, LPCSTR b, copy_progress_t p, void *d
 typedef struct { DWORD dwSize, dwCopyFlags; BOOL *pfCancel; copy2_progress_t pProgressRoutine; void *pvCallbackContext; } COPYFILE2_EXTENDED_PARAMETERS_;
 static WINAPI LONG tt_CopyFile2(LPCWSTR a, LPCWSTR b, COPYFILE2_EXTENDED_PARAMETERS_ *ep)
 {
+    COPYFILE2_EXTENDED_PARAMETERS_ ep_s{};
+    if (ep && !tt_peek_copy(&ep_s, ep, sizeof ep_s)) return (LONG)(0x80070000u | ERROR_NOACCESS);
     char *x = a ? tt_w2u(a, -1) : nullptr, *y = b ? tt_w2u(b, -1) : nullptr;
-    if (copy_file(x, y, ep ? ep->dwCopyFlags : 0, ep ? copy_calls{ nullptr, ep->pProgressRoutine, ep->pvCallbackContext, ep->pfCancel, false, false, x, y } : copy_calls{ nullptr, nullptr, nullptr, nullptr, false, false, x, y })) return 0;
+    if (copy_file(x, y, ep ? ep_s.dwCopyFlags : 0, ep ? copy_calls{ nullptr, ep_s.pProgressRoutine, ep_s.pvCallbackContext, ep_s.pfCancel, false, false, x, y } : copy_calls{ nullptr, nullptr, nullptr, nullptr, false, false, x, y })) return 0;
     return (LONG)(0x80070000u | (tt_get_last_error() & 0xFFFF));   /* HRESULT_FROM_WIN32 */
 }
 

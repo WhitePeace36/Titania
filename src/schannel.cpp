@@ -1301,7 +1301,8 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
         if (cst != SEC_E_OK) return cst;
     }
     if (!out || !tt_mem_writable(out, sizeof(*out))) { X509_free(cred_cert); EVP_PKEY_free(cred_pkey); return SEC_E_INVALID_PARAMETER; }
-    sch_cred *c = new sch_cred;
+    sch_cred *c = new (std::nothrow) sch_cred;
+    if (!c) { X509_free(cred_cert); EVP_PKEY_free(cred_pkey); return SEC_E_INSUFFICIENT_MEMORY; }
     c->cred_use = use & 3u;
     c->is_server = (use & 1u) != 0;
     c->is_dtls = (protocols & (ALL_DTLS_CLIENT | ALL_DTLS_SERVER)) != 0;
@@ -1864,7 +1865,7 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, SecHandle *cred_h, ctx_re
         if (!cr->is_dtls) {
             size_t need = 0;
             if (!complete_records(tok.data(), tok.size(), &need)) {
-                if (in_s.count > 1 && btype(in_s.bufs[1]) == SECBUFFER_EMPTY) put_buf(&in_s.guest[1], SECBUFFER_MISSING, need);
+                if (int ei = snap_find(in_s, SECBUFFER_EMPTY); ei >= 0) put_buf(&in_s.guest[ei], SECBUFFER_MISSING, need);
                 return SEC_E_INCOMPLETE_MESSAGE;
             }
         }
@@ -1951,7 +1952,7 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, SecHandle *cred_h, ctx_re
                 size_t need = 0;
                 used = complete_records(tok.data(), tok.size(), &need);
                 if (!used) {
-                    if (in_s.count > 1 && btype(in_s.bufs[1]) == SECBUFFER_EMPTY) put_buf(&in_s.guest[1], SECBUFFER_MISSING, need);
+                    if (int ei = snap_find(in_s, SECBUFFER_EMPTY); ei >= 0) put_buf(&in_s.guest[ei], SECBUFFER_MISSING, need);
                     return SEC_E_INCOMPLETE_MESSAGE;
                 }
                 if (answer) used = first_record(tok.data(), tok.size(), &need);
@@ -2031,7 +2032,9 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, SecHandle *cred_h, ctx_re
     } else {
         c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
     }
-    if (extra && in_s.count > 1) put_buf(&in_s.guest[1], SECBUFFER_EXTRA, extra);
+    if (extra && has_in) {
+        if (int ei = snap_find(in_s, SECBUFFER_EMPTY); ei >= 0) put_buf(&in_s.guest[ei], SECBUFFER_EXTRA, extra);
+    }
     if (attr) tt_poke(attr, (ULONG)((req & 0x0009C5FDu /* never MUTUAL_AUTH (Win11 26100, q1440.mutual.*) */) | 0x10000u /* ASC_RET_STREAM */ | (c->is_dtls ? 0x00000400u /* ASC_RET_DATAGRAM */ : 0u)));
     return st;
 }
@@ -2387,7 +2390,8 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
             return SEC_E_INSUFFICIENT_MEMORY;
         }
         if (newctx && !tt_mem_writable(newctx, sizeof *newctx)) return SEC_E_INVALID_PARAMETER;
-        sch_ctx *nc = new sch_ctx;
+        sch_ctx *nc = new (std::nothrow) sch_ctx;
+        if (!nc) return SEC_E_INSUFFICIENT_MEMORY;
         nc->target = target;
         nc->min_ver = cr->min_ver; nc->max_ver = cr->max_ver;
         nc->is_dtls = cr->is_dtls;
@@ -2517,7 +2521,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
                     size_t need;
                     used = complete_records(tok.data(), tok.size(), &need);
                     if (!used) {
-                        if (in_s.count > 1 && btype(in_s.bufs[1]) == SECBUFFER_EMPTY) put_buf(&in_s.guest[1], SECBUFFER_MISSING, need);
+                        if (int ei = snap_find(in_s, SECBUFFER_EMPTY); ei >= 0) put_buf(&in_s.guest[ei], SECBUFFER_MISSING, need);
                         return SEC_E_INCOMPLETE_MESSAGE;
                     }
                     BIO_write(c->rb, tok.data(), (int)used);
@@ -2636,7 +2640,9 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
     } else {
         c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
     }
-    if (extra && in_s.count > 1) put_buf(&in_s.guest[1], SECBUFFER_EXTRA, extra);   /* bytes past the handshake: the program passes them to DecryptMessage */
+    if (extra && has_in) {
+        if (int ei = snap_find(in_s, SECBUFFER_EMPTY); ei >= 0) put_buf(&in_s.guest[ei], SECBUFFER_EXTRA, extra);
+    }   /* bytes past the handshake: the program passes them to DecryptMessage */
     /* the ISC_RET_* bits mirror the ISC_REQ_* bits Schannel honours (clients compare them) */
     if (attr) tt_poke(attr, (ULONG)((req & 0x0009C5FFu) | 0x8000u /* STREAM */ | (c->is_dtls ? ISC_REQ_DATAGRAM : 0u)));
     const int64_t forever = (c->is_dtls && is_new) ? 0ll : 0x7FFFFFFFFFFFFFFFll;
@@ -2861,6 +2867,7 @@ void *remote_cert(sch_ctx *c)
     X509 *leaf = SSL_get1_peer_certificate(c->ssl);
     if (!leaf || !open || !add) { if (leaf) X509_free(leaf); return nullptr; }
     void *store = open((const char *)2 /* CERT_STORE_PROV_MEMORY */, 0, 0, 0, nullptr);
+    if (!store) { X509_free(leaf); return nullptr; }
     STACK_OF(X509) *chain = conn_chain(c);
     for (int i = 0; chain && i < sk_X509_num(chain); i++) {
         X509 *x = sk_X509_value(chain, i);
@@ -3418,49 +3425,92 @@ static const PkgDef *find_pkg_def(const std::string &n)
     if (!strcasecmp(n.c_str(), "TSSSP")) return &k_pkgs[7];
     return nullptr;
 }
+/* 0: fault, 1: valid (out set), 2: >=256 chars (no known SSPI package) */
+static int read_pkg_name_w(const WCHAR *name, std::string &out)
+{
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(name, 256, &len)) return 0;
+    if (len >= 256) return 2;
+    WCHAR buf[256];
+    if (len && !tt_peek_copy(buf, name, len * sizeof(WCHAR))) return 0;
+    buf[len] = 0;
+    out = u8(buf);
+    return 1;
+}
+static int read_pkg_name_a(const char *name, std::string &out)
+{
+    size_t len = 0;
+    if (!tt_safe_strnlen(name, 1, 256, &len)) return 0;
+    if (len >= 256) return 2;
+    char buf[256];
+    if (len && !tt_peek_copy(buf, name, len)) return 0;
+    out.assign(buf, len);
+    return 1;
+}
 static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoW(const WCHAR *name, SecPkgInfoW **info)
 {
     if (!name) return SEC_E_SECPKG_NOT_FOUND;
-    const PkgDef *d = find_pkg_def(u8(name));
+    std::string pname;
+    int r = read_pkg_name_w(name, pname);
+    if (!r) return SEC_E_INVALID_PARAMETER;
+    const PkgDef *d = r == 1 ? find_pkg_def(pname) : nullptr;
     if (!d) return SEC_E_SECPKG_NOT_FOUND;
-    if (!info) return SEC_E_INVALID_PARAMETER;
-    *info = pack_pkg_info<SecPkgInfoW, WCHAR>(d, 1);
-    return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY;
+    if (!info || !tt_mem_writable(info, sizeof(*info))) return SEC_E_INVALID_PARAMETER;
+    SecPkgInfoW *p = pack_pkg_info<SecPkgInfoW, WCHAR>(d, 1);
+    if (!p) return SEC_E_INSUFFICIENT_MEMORY;
+    if (!tt_poke(info, p)) { ctx_buf_free(p); return SEC_E_INVALID_PARAMETER; }
+    return SEC_E_OK;
 }
 static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoA(const char *name, SecPkgInfoA **info)
 {
     if (!name) return SEC_E_SECPKG_NOT_FOUND;
-    const PkgDef *d = find_pkg_def(name);
+    std::string pname;
+    int r = read_pkg_name_a(name, pname);
+    if (!r) return SEC_E_INVALID_PARAMETER;
+    const PkgDef *d = r == 1 ? find_pkg_def(pname) : nullptr;
     if (!d) return SEC_E_SECPKG_NOT_FOUND;
-    if (!info) return SEC_E_INVALID_PARAMETER;
-    *info = pack_pkg_info<SecPkgInfoA, char>(d, 1);
-    return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY;
-}
-static WINAPI SECURITY_STATUS tt_EnumerateSecurityPackagesW(ULONG *n, SecPkgInfoW **info)
-{
-    if (!n || !info) return SEC_E_INVALID_PARAMETER;
-    constexpr ULONG count = (ULONG)(sizeof k_pkgs / sizeof k_pkgs[0]);
-    *info = pack_pkg_info<SecPkgInfoW, WCHAR>(k_pkgs, count);
-    if (!*info) return SEC_E_INSUFFICIENT_MEMORY;
-    *n = count;
+    if (!info || !tt_mem_writable(info, sizeof(*info))) return SEC_E_INVALID_PARAMETER;
+    SecPkgInfoA *p = pack_pkg_info<SecPkgInfoA, char>(d, 1);
+    if (!p) return SEC_E_INSUFFICIENT_MEMORY;
+    if (!tt_poke(info, p)) { ctx_buf_free(p); return SEC_E_INVALID_PARAMETER; }
     return SEC_E_OK;
 }
-static WINAPI SECURITY_STATUS tt_EnumerateSecurityPackagesA(ULONG *n, SecPkgInfoA **info)
+template <class P, class C> static SECURITY_STATUS enum_pkg_info(ULONG *n, P **info)
 {
-    if (!n || !info) return SEC_E_INVALID_PARAMETER;
+    if (!n || !info || !tt_mem_writable(n, sizeof(*n)) || !tt_mem_writable(info, sizeof(*info))) return SEC_E_INVALID_PARAMETER;
     constexpr ULONG count = (ULONG)(sizeof k_pkgs / sizeof k_pkgs[0]);
-    *info = pack_pkg_info<SecPkgInfoA, char>(k_pkgs, count);
-    if (!*info) return SEC_E_INSUFFICIENT_MEMORY;
-    *n = count;
+    P *p = pack_pkg_info<P, C>(k_pkgs, count);
+    if (!p) return SEC_E_INSUFFICIENT_MEMORY;
+    if (!tt_poke(n, count) || !tt_poke(info, p)) { ctx_buf_free(p); return SEC_E_INVALID_PARAMETER; }
     return SEC_E_OK;
 }
+static WINAPI SECURITY_STATUS tt_EnumerateSecurityPackagesW(ULONG *n, SecPkgInfoW **info) { return enum_pkg_info<SecPkgInfoW, WCHAR>(n, info); }
+static WINAPI SECURITY_STATUS tt_EnumerateSecurityPackagesA(ULONG *n, SecPkgInfoA **info) { return enum_pkg_info<SecPkgInfoA, char>(n, info); }
 static WINAPI SECURITY_STATUS tt_FreeContextBuffer(void *p) { return ctx_buf_free(p) ? SEC_E_OK : SEC_E_INVALID_HANDLE; }
 
 /* ---- credentials and contexts ---- */
 static WINAPI SECURITY_STATUS tt_AcquireCredentialsHandleW(const WCHAR *principal, const WCHAR *package, ULONG use, void *logon, void *auth, void *fn, void *arg, SecHandle *cred, int64_t *expiry)
-{ (void)principal; (void)logon; (void)fn; (void)arg; return acquire(u8(package), use, auth, cred, expiry); }
+{
+    (void)principal; (void)logon; (void)fn; (void)arg;
+    std::string pname;
+    if (package) {
+        int r = read_pkg_name_w(package, pname);
+        if (!r) return SEC_E_INVALID_PARAMETER;
+        if (r == 2) return SEC_E_SECPKG_NOT_FOUND;
+    }
+    return acquire(pname, use, auth, cred, expiry);
+}
 static WINAPI SECURITY_STATUS tt_AcquireCredentialsHandleA(const char *principal, const char *package, ULONG use, void *logon, void *auth, void *fn, void *arg, SecHandle *cred, int64_t *expiry)
-{ (void)principal; (void)logon; (void)fn; (void)arg; return acquire(package ? package : "", use, auth, cred, expiry); }
+{
+    (void)principal; (void)logon; (void)fn; (void)arg;
+    std::string pname;
+    if (package) {
+        int r = read_pkg_name_a(package, pname);
+        if (!r) return SEC_E_INVALID_PARAMETER;
+        if (r == 2) return SEC_E_SECPKG_NOT_FOUND;
+    }
+    return acquire(pname, use, auth, cred, expiry);
+}
 static WINAPI SECURITY_STATUS tt_FreeCredentialsHandle(SecHandle *h)
 {
     if (!h || !tt_mem_readable(h, sizeof(SecHandle)) || !tt_mem_writable(h, sizeof(SecHandle))) return SEC_E_INVALID_HANDLE;
