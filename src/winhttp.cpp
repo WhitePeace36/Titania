@@ -1373,7 +1373,11 @@ static WINAPI BOOL tt_WinHttpWriteData(void *r, const void *buf, DWORD n, DWORD 
         return FALSE;
     }
     if (DWORD e = write()) { tt_set_last_error(e); return FALSE; }
-    if (!h->async) { if (written) *written = n; tt_set_last_error(0); return TRUE; }
+    if (!h->async) {
+        if (written && !tt_poke(written, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        tt_set_last_error(0);
+        return TRUE;
+    }
     if (!post_job(hp, [hp, n] { DWORD w = n; if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) notify(hp, 0x100000 /* WRITE_COMPLETE */, &w, sizeof w); })) {
         tt_set_last_error(__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) ? 6 /* ERROR_INVALID_HANDLE */ : ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
@@ -1507,7 +1511,7 @@ static WINAPI BOOL tt_WinHttpQueryDataAvailable(void *r, DWORD *avail)
         size_t k = tt_http_avail(h->req, true);
         tt_http_err e = !k ? tt_http_get_err(h->req) : TT_HTTP_OK;
         if (!k && e != TT_HTTP_OK && e != TT_HTTP_CANCELLED) { tt_set_last_error(map_err(e)); return FALSE; }
-        if (avail) *avail = (DWORD)k;
+        if (avail && !tt_poke(avail, (DWORD)k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         tt_set_last_error(0);
         return TRUE;
     }
@@ -1526,7 +1530,7 @@ static WINAPI BOOL tt_WinHttpQueryDataAvailable(void *r, DWORD *avail)
                     return finish_async_inline(hp, strand, WINHTTP_MAX_INLINE_DEPTH - 1, [hp, err] { fail_async(hp, 2 /* API_QUERY_DATA_AVAILABLE */, err); });
                 }
                 DWORD dn = (DWORD)k;
-                if (avail) *avail = dn;
+                if (avail && !tt_poke(avail, dn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
                 return finish_async_inline(hp, strand, WINHTTP_MAX_INLINE_DEPTH - 1, [hp, dn] {
                     DWORD v = dn;
                     if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) notify(hp, 0x40000 /* DATA_AVAILABLE */, &v, sizeof v);
@@ -1534,7 +1538,7 @@ static WINAPI BOOL tt_WinHttpQueryDataAvailable(void *r, DWORD *avail)
             }
         }
     }
-    if (avail) *avail = 0;
+    if (avail && !tt_poke(avail, (DWORD)0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!post_job(hp, [hp] {
         size_t k = tt_http_avail(hp->req, true);
         tt_http_err e = !k ? tt_http_get_err(hp->req) : TT_HTTP_OK;
@@ -1561,7 +1565,7 @@ static WINAPI BOOL tt_WinHttpReadData(void *r, void *buf, DWORD n, DWORD *got)
             tt_set_last_error(err ? err : ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        if (got) *got = (DWORD)k;
+        if (got && !tt_poke(got, (DWORD)k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         tt_set_last_error(0);
         return TRUE;
     }
@@ -1581,14 +1585,14 @@ static WINAPI BOOL tt_WinHttpReadData(void *r, void *buf, DWORD n, DWORD *got)
                     return finish_async_inline(hp, strand, WINHTTP_MAX_INLINE_DEPTH, [hp, err] { fail_async(hp, 3 /* API_READ_DATA */, err); });
                 }
                 DWORD dn = (DWORD)k;
-                if (got) *got = dn;
+                if (got && !tt_poke(got, dn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
                 return finish_async_inline(hp, strand, WINHTTP_MAX_INLINE_DEPTH, [hp, buf, dn] {
                     if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) notify(hp, 0x80000 /* READ_COMPLETE */, buf, dn);
                 });
             }
         }
     }
-    if (got) *got = 0;
+    if (got && !tt_poke(got, (DWORD)0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!post_job(hp, [hp, buf, n] {
         long k = tt_http_read(hp->req, buf, n, false);
         if (k < 0) {
@@ -1756,7 +1760,13 @@ static WINAPI BOOL tt_WinHttpQueryAuthSchemes(void *r, DWORD *supported, DWORD *
 {
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
-    if (!supported || !first || !target) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!supported || !first || !target ||
+        !tt_mem_writable(supported, sizeof *supported) ||
+        !tt_mem_writable(first, sizeof *first) ||
+        !tt_mem_writable(target, sizeof *target)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (!response_received(h.get())) {
         tt_set_last_error(4317 /* ERROR_INVALID_OPERATION */);
         return FALSE;
@@ -1765,16 +1775,51 @@ static WINAPI BOOL tt_WinHttpQueryAuthSchemes(void *r, DWORD *supported, DWORD *
     DWORD level = proxy ? 41 : 40, idx = 0, sup = 0, fst = 0;
     std::string v;
     while (!tt_http_query(h->req, level, "", &idx, v)) {
-        std::string s = v.substr(0, v.find(' '));
-        DWORD b = !strcasecmp(s.c_str(), "Basic") ? 1 : !strcasecmp(s.c_str(), "NTLM") ? 2 : !strcasecmp(s.c_str(), "Passport1.4") ? 4 :
-                  !strcasecmp(s.c_str(), "Digest") ? 8 : !strcasecmp(s.c_str(), "Negotiate") ? 16 : 0;
-        if (b && !fst) fst = b;
-        sup |= b;
+        size_t pos = 0, n = v.size();
+        while (pos < n) {
+            /* Split top-level comma-separated items, ignoring commas inside quoted-strings. */
+            size_t end = pos;
+            bool in_q = false;
+            while (end < n) {
+                char ch = v[end];
+                if (in_q) {
+                    if (ch == '\\' && end + 1 < n) end += 2;
+                    else { if (ch == '"') in_q = false; end++; }
+                } else {
+                    if (ch == '"') { in_q = true; end++; }
+                    else if (ch == ',') break;
+                    else end++;
+                }
+            }
+            size_t a = pos, b = end;
+            while (a < b && (v[a] == ' ' || v[a] == '\t')) a++;
+            while (b > a && (v[b - 1] == ' ' || v[b - 1] == '\t')) b--;
+            if (a < b) {
+                size_t t = a;
+                while (t < b && v[t] != ' ' && v[t] != '\t' && v[t] != '=') t++;
+                size_t after = t;
+                while (after < b && (v[after] == ' ' || v[after] == '\t')) after++;
+                /* Skip auth-param entries ("key=value"); everything else begins with an auth-scheme token. */
+                if (after >= b || v[after] != '=') {
+                    std::string s = v.substr(a, t - a);
+                    DWORD bit = !tt_ascii_strcasecmp(s.c_str(), "Basic") ? 1 :
+                                !tt_ascii_strcasecmp(s.c_str(), "NTLM") ? 2 :
+                                !tt_ascii_strcasecmp(s.c_str(), "Passport1.4") ? 4 :
+                                !tt_ascii_strcasecmp(s.c_str(), "Digest") ? 8 :
+                                !tt_ascii_strcasecmp(s.c_str(), "Negotiate") ? 16 : 0;
+                    if (bit && !fst) fst = bit;
+                    sup |= bit;
+                }
+            }
+            pos = end < n ? end + 1 : n;
+        }
     }
     if (!sup) { tt_set_last_error(4317 /* ERROR_INVALID_OPERATION */); return FALSE; }
-    *supported = sup;
-    *first = fst;
-    *target = proxy ? 1 : 0;
+    DWORD tgt = proxy ? 1 : 0;
+    if (!tt_poke(supported, sup) || !tt_poke(first, fst) || !tt_poke(target, tgt)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     tt_set_last_error(0);
     return TRUE;
 }
@@ -2652,7 +2697,7 @@ static WINAPI DWORD tt_WinHttpWebSocketReceive(void *s, void *buf, DWORD len, DW
             tt_ws_recv_end(w->conn);
             if (e == ERROR_WINHTTP_CONNECTION_ERROR && __atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) e = ERROR_WINHTTP_OPERATION_CANCELLED;
         }
-        if (!e) { *got = g; *type = t; }
+        if (!e && (!tt_poke(got, g) || !tt_poke(type, t))) return ERROR_INVALID_PARAMETER;
         return e;
     }
     if (!tt_mem_writable(buf, len)) return ERROR_INVALID_PARAMETER;
@@ -2758,10 +2803,11 @@ static WINAPI DWORD tt_WinHttpWebSocketQueryCloseStatus(void *s, USHORT *status,
     }
     if (r.size() <= len && !r.empty() && !tt_mem_writable(reason, r.size()))
         return ERROR_INVALID_PARAMETER;
-    *status = st;
-    *got = (DWORD)r.size();
+    if (!tt_poke_copy(status, &st, sizeof st) || !tt_poke(got, (DWORD)r.size()))
+        return ERROR_INVALID_PARAMETER;
     if (r.size() > len) return ERROR_INSUFFICIENT_BUFFER;
-    if (!r.empty()) memcpy(reason, r.data(), r.size());
+    if (!r.empty() && !tt_poke_copy(reason, r.data(), r.size()))
+        return ERROR_INVALID_PARAMETER;
     return 0;
 }
 

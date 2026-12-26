@@ -3,6 +3,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
+#include "util/named_object.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "netlist.h"
@@ -1053,10 +1054,12 @@ WINAPI int tt_ws2::tt_WSADuplicateSocketW(SOCKET h, DWORD pid, WSAPROTOCOL_INFOW
     /* a new handle of the same socket in the target process (the handle broker for another one);
      * WSASocket(FROM_PROTOCOL_INFO) there takes it over. The socket lives until its last handle closes. */
     uint32_t v = 0;
+    HANDLE same_proc_h = NULL;
     if (tt_linux_id(pid) == getpid()) {
-        __atomic_add_fetch(&r.o->refs, 1, __ATOMIC_ACQ_REL);
-        HANDLE d = tt_handle_alloc(r.o.get());
+        if (!tt_object_handle_pin(r.o.get())) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
+        HANDLE d = tt_handle_alloc_counted(r.o.get(), 0, false, /*counted=*/true);
         if (!d) { tt_object_release(r.o.get()); set_wsa(WSAEMFILE); return SOCKET_ERROR; }
+        same_proc_h = d;
         v = (uint32_t)(uintptr_t)d;
     } else {
         ::tt_sock_mark_shared(r.o.get());
@@ -1069,7 +1072,8 @@ WINAPI int tt_ws2::tt_WSADuplicateSocketW(SOCKET h, DWORD pid, WSAPROTOCOL_INFOW
             return SOCKET_ERROR;
         }
     }
-    protocol_info(info, r.s->family, r.s->type, r.s->proto);
+    WSAPROTOCOL_INFOW_ tmp = {};
+    protocol_info(&tmp, r.s->family, r.s->type, r.s->proto);
     if (v < 0x01000000u) {
         DWORD pf = (1u << 28) |
                    (r.s->nonblock ? (1u << 24) : 0u) |
@@ -1078,7 +1082,12 @@ WINAPI int tt_ws2::tt_WSADuplicateSocketW(SOCKET h, DWORD pid, WSAPROTOCOL_INFOW
                    (r.s->sync_io ? (1u << 27) : 0u);
         v |= pf;
     }
-    info->dwProviderReserved = v;
+    tmp.dwProviderReserved = v;
+    if (!tt_poke_copy(info, &tmp, sizeof tmp)) {
+        if (same_proc_h) tt_handle_close(same_proc_h);
+        set_wsa(WSAEFAULT);
+        return SOCKET_ERROR;
+    }
     return 0;
 }
 
@@ -1317,7 +1326,7 @@ void tt_ws2::notify_drain()
         if (port) { tt_iocp_post(port, key, nullptr, 0, ev); tt_object_release(port); }
     }
 }
-static DWORD notify_register(tt_object *port, SockNotifyReg_ &r)
+static DWORD notify_register(tt_object *port, const SockNotifyReg_ &r)
 {
     if (r.operation != 0x01u /* ENABLE */ && r.operation != 0x02u /* DISABLE */ && r.operation != 0x04u /* REMOVE */) return WSAEINVAL;
     if (r.operation == 0x01u) {
@@ -1463,8 +1472,13 @@ void tt_ws2_psn_on_dequeue(tt_object *port, const tt_psn_deq_entry *entries, siz
         socks = it->second;
         for (tt_sock *s : socks) __atomic_add_fetch(&s->o->refs, 1, __ATOMIC_ACQ_REL);
     }
-    if (removed > 64) removed = 64;
-    uint64_t used_mask = 0;
+    uint8_t used_stk[256] = {};
+    std::unique_ptr<uint8_t[]> used_heap;
+    uint8_t *used = used_stk;
+    if (removed > sizeof used_stk) {
+        used_heap.reset(new (std::nothrow) uint8_t[removed]());
+        used = used_heap.get();
+    }
     for (tt_sock *s : socks) {
         pthread_mutex_lock(&s->m);
         sock_notify *n = s->notify;
@@ -1472,10 +1486,10 @@ void tt_ws2_psn_on_dequeue(tt_object *port, const tt_psn_deq_entry *entries, siz
             sock_notify_ext *ex = psn_ext(n);
             if (ex->level_queued) {
                 for (size_t i = 0; i < removed; i++) {
-                    if (used_mask & (1ull << i)) continue;
+                    if (used && used[i]) continue;
                     if (entries[i].ov == nullptr && entries[i].key == n->key &&
                         entries[i].bytes == ex->queued_ev) {
-                        used_mask |= (1ull << i);
+                        if (used) used[i] = 1;
                         ex->level_queued = false;
                         ex->queued_ev = 0;
                         break;
@@ -1498,23 +1512,28 @@ static WINAPI DWORD tt_ProcessSocketNotifications(HANDLE iocp, uint32_t reg_cnt,
     if (got_cnt && !user_writable(got_cnt, sizeof *got_cnt)) return ERROR_INVALID_PARAMETER;
     tt::Ref port = iocp ? tt::handle(iocp, TT_OBJ_IOCP) : tt::Ref();
     if (!port) return ERROR_INVALID_HANDLE;
+    tt::guest_array<SockNotifyReg_, 32> snap(reg_cnt);
     if (reg_cnt > 0) {
         size_t bytes = 0;
         if (!regs || __builtin_mul_overflow((size_t)reg_cnt, sizeof(SockNotifyReg_), &bytes) || !user_writable(regs, bytes))
             return ERROR_INVALID_PARAMETER;
+        if (!snap.p) return ERROR_NOT_ENOUGH_MEMORY;
+        if (!snap.read(regs, reg_cnt)) return ERROR_INVALID_PARAMETER;
         for (uint32_t i = 0; i < reg_cnt; i++) {
             sref sr;
-            if (!sr.get(regs[i].socket) || __atomic_load_n(&sr.s->closed, __ATOMIC_ACQUIRE) || sr.fd < 0) return WSAENOTSOCK;
+            if (!sr.get(snap.p[i].socket) || __atomic_load_n(&sr.s->closed, __ATOMIC_ACQUIRE) || sr.fd < 0) return WSAENOTSOCK;
         }
     }
     if (comp_cnt > 0) {
         size_t bytes = 0;
         if (__builtin_mul_overflow((size_t)comp_cnt, sizeof(OverlappedEntry_), &bytes) || !user_writable(entries, bytes))
             return ERROR_INVALID_PARAMETER;
-        *got_cnt = 0;
+        if (!tt_poke(got_cnt, (uint32_t)0)) return ERROR_INVALID_PARAMETER;
     }
-    for (uint32_t i = 0; i < reg_cnt; i++)
-        regs[i].registration_result = notify_register(port.get(), regs[i]);
+    for (uint32_t i = 0; i < reg_cnt; i++) {
+        DWORD res = notify_register(port.get(), snap.p[i]);
+        if (!tt_poke(&regs[i].registration_result, res)) return ERROR_INVALID_PARAMETER;
+    }
     if (comp_cnt == 0) return 0;
     typedef BOOL (WINAPI *gqcse_t)(HANDLE, OverlappedEntry_ *, ULONG, ULONG *, DWORD, BOOL);
     static void *gqcse_slot;

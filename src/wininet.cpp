@@ -33,6 +33,7 @@ DWORD tt_ws_query_close(tt_ws_conn *c, USHORT *status, std::string &reason);    
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/http_url.h"
+#include "util/unwind_undo.h"
 #include "util/http_verb.h"
 #include "util/io_threads.h"
 #include "util/k32_alloc.h"
@@ -299,7 +300,7 @@ struct inet {
     std::atomic<int> refs{ 1 };
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     inet *parent = nullptr;
-    bool async = false, closed = false, closing_worker = false;
+    bool async = false, closed = false, closing_worker = false, cb_wide = false;
     status_cb cb = nullptr; DWORD_PTR ctx = 0; DWORD flags = 0;
     long connect_ms = 60000, recv_ms = 0, send_ms = 0, data_send_ms = 0, data_recv_ms = 0;   /* INTERNET_OPTION_*_TIMEOUT */
     std::atomic<DWORD> sec_flags{0};
@@ -426,6 +427,41 @@ void notify(inet *h, DWORD status, void *info, DWORD len)
     pthread_mutex_unlock(&h->mu);
     if (cb && ctx && tt_code_callable((const void *)cb)) { tt::AppCall app; cb(h->self, ctx, status, info, len); }
 }
+void notify_str(inet *h, DWORD status, const std::string &s)
+{
+    pthread_mutex_lock(&h->mu);
+    status_cb cb = h->cb;
+    bool wide = h->cb_wide;
+    DWORD_PTR ctx = h->ctx;
+    pthread_mutex_unlock(&h->mu);
+    if (!cb || !ctx || !tt_code_callable((const void *)cb)) return;
+    if (wide) {
+        int need = tt_utf8_to_utf16(s.c_str(), -1, nullptr, 0);
+        if (need <= 0) need = 1;
+        tt::GuestScratch<WCHAR[256]> stk;
+        WCHAR *buf = (need <= 256 && stk) ? *stk.get() : (WCHAR *)tt_heap_alloc((size_t)need * sizeof(WCHAR), false);
+        if (!buf) return;
+        bool heap_buf = (!stk || buf != *stk.get());
+        if (tt_utf8_to_utf16(s.c_str(), -1, buf, need) <= 0) { buf[0] = 0; need = 1; }
+        tt::UnwindUndo free_buf(heap_buf ? (void *)buf : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+        { tt::AppCall app; cb(h->self, ctx, status, buf, (DWORD)need); }
+        free_buf.end();
+        if (heap_buf) tt_heap_free(buf);
+    } else {
+        tt::UA a(s.c_str());
+        const char *as = a.c_str();
+        size_t need = strlen(as) + 1;
+        tt::GuestScratch<char[256]> stk;
+        char *buf = (need <= 256 && stk) ? *stk.get() : (char *)tt_heap_alloc(need, false);
+        if (!buf) return;
+        bool heap_buf = (!stk || buf != *stk.get());
+        memcpy(buf, as, need);
+        tt::UnwindUndo free_buf(heap_buf ? (void *)buf : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+        { tt::AppCall app; cb(h->self, ctx, status, buf, (DWORD)need); }
+        free_buf.end();
+        if (heap_buf) tt_heap_free(buf);
+    }
+}
 void complete(inet *h, DWORD_PTR result, DWORD error)
 {
     if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) return;
@@ -522,6 +558,7 @@ inet *create_internal(int kind, inet *parent, DWORD_PTR ctx)
     if (parent) {
         pthread_mutex_lock(&parent->mu);
         h->cb = parent->cb;
+        h->cb_wide = parent->cb_wide;
         pthread_mutex_unlock(&parent->mu);
         h->async = parent->async;
         for (int i = 0; i < 5; i++) *tmo_slot(h, i) = *tmo_slot(parent, i);
@@ -779,8 +816,7 @@ DWORD finish_send(inet *h)
         first_resolve = !g_resolved_hosts || g_resolved_hosts->find(host) == g_resolved_hosts->end();
         pthread_mutex_unlock(&g_resolved_mu);
         if (first_resolve) {
-            std::string hbuf = host;
-            notify(h, 10 /* RESOLVING_NAME */, hbuf.data(), (DWORD)(hbuf.size() + 1));
+            notify_str(h, 10 /* RESOLVING_NAME */, host);
             if (is_closed()) return (DWORD)ERR(17);
         }
     }
@@ -795,15 +831,12 @@ DWORD finish_send(inet *h)
                 if (!g_resolved_hosts) g_resolved_hosts = new (std::nothrow) std::unordered_set<std::string>();
                 if (g_resolved_hosts && g_resolved_hosts->size() < 256) g_resolved_hosts->insert(host);
                 pthread_mutex_unlock(&g_resolved_mu);
-                std::string ibuf = ip;
-                notify(h, 11 /* NAME_RESOLVED */, ibuf.data(), (DWORD)(ibuf.size() + 1));
+                notify_str(h, 11 /* NAME_RESOLVED */, ip);
                 if (is_closed()) return (DWORD)ERR(17);
             }
-            std::string ibuf1 = ip;
-            notify(h, 20 /* CONNECTING_TO_SERVER */, ibuf1.data(), (DWORD)(ibuf1.size() + 1));
+            notify_str(h, 20 /* CONNECTING_TO_SERVER */, ip);
             if (is_closed()) return (DWORD)ERR(17);
-            std::string ibuf2 = ip;
-            notify(h, 21 /* CONNECTED_TO_SERVER */, ibuf2.data(), (DWORD)(ibuf2.size() + 1));
+            notify_str(h, 21 /* CONNECTED_TO_SERVER */, ip);
             if (is_closed()) return (DWORD)ERR(17);
         }
         notify(h, 30 /* SENDING_REQUEST */, nullptr, 0);
@@ -827,8 +860,7 @@ DWORD finish_send(inet *h)
     if (h->req->follow && !eff.empty() && tt_canonical_http_url(eff) != tt_canonical_http_url(h->url)) {
         notify(h, 41 /* RESPONSE_RECEIVED */, &n, sizeof n);
         if (is_closed()) return (DWORD)ERR(17);
-        std::string rbuf = eff;
-        notify(h, 110 /* INTERNET_STATUS_REDIRECT */, rbuf.data(), (DWORD)(rbuf.size() + 1));
+        notify_str(h, 110 /* INTERNET_STATUS_REDIRECT */, eff);
         if (is_closed()) return (DWORD)ERR(17);
         notify(h, 30 /* SENDING_REQUEST */, nullptr, 0);
         if (is_closed()) return (DWORD)ERR(17);
@@ -1618,8 +1650,7 @@ template <class C> static BOOL send_ex(void *r, inet_buffers<C> *in)
     return run(hp, [hp] {
         if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) { hp->send_ex_failed.store(true, std::memory_order_release); return (DWORD)ERR(17); }
         if (hp->parent && !hp->parent->host.empty()) {
-            std::string host = hp->parent->host;
-            notify(hp, 10 /* RESOLVING_NAME */, (void *)host.c_str(), (DWORD)(host.size() + 1));
+            notify_str(hp, 10 /* RESOLVING_NAME */, hp->parent->host);
             if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) { hp->send_ex_failed.store(true, std::memory_order_release); return (DWORD)ERR(17); }
         }
         if (!tt_http_wait_sent(hp->req, 0)) {
@@ -3025,7 +3056,7 @@ static WINAPI BOOL tt_InternetSetOptionExA(HANDLE h, DWORD opt, void *buf, DWORD
     return set_option<char>(h, opt, buf, len);
 }
 
-static void *set_callback(void *hh, void *cb)
+static void *set_callback(void *hh, void *cb, bool wide)
 {
     if (!hh) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return (void *)(LONG_PTR)-1; }
     if (cb && !tt_code_callable(cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (void *)(LONG_PTR)-1; }
@@ -3034,12 +3065,13 @@ static void *set_callback(void *hh, void *cb)
     pthread_mutex_lock(&h->mu);
     void *old = (void *)h->cb;
     h->cb = (status_cb)cb;
+    h->cb_wide = wide;
     pthread_mutex_unlock(&h->mu);
     return old;
 }
-static WINAPI void *tt_InternetSetStatusCallbackW(HANDLE h, void *cb) { return set_callback(h, cb); }
-static WINAPI void *tt_InternetSetStatusCallbackA(HANDLE h, void *cb) { return set_callback(h, cb); }
-static WINAPI void *tt_InternetSetStatusCallback(HANDLE h, void *cb) { return set_callback(h, cb); }
+static WINAPI void *tt_InternetSetStatusCallbackW(HANDLE h, void *cb) { return set_callback(h, cb, true); }
+static WINAPI void *tt_InternetSetStatusCallbackA(HANDLE h, void *cb) { return set_callback(h, cb, false); }
+static WINAPI void *tt_InternetSetStatusCallback(HANDLE h, void *cb) { return set_callback(h, cb, false); }
 
 static bool inet_close_ws_handle(HANDLE hh);
 

@@ -14,6 +14,7 @@
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/idn.h"
+#include "util/io_threads.h"
 #include "util/poll_eintr.h"
 #include "util/random.h"
 #include "util/str_conv.h"
@@ -33,6 +34,8 @@
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <time.h>
+
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -256,8 +259,9 @@ void free_list(DNS_RECORD_ *r)
                 tt::ScopedLock l(dns_alloc_lock);
                 tracked = dns_cache_nodes.erase(c) != 0;
                 if (tracked) {
-                    name = c->pszName;
-                    n = c->pNext;
+                    void *np = nullptr, *nextp = nullptr;
+                    if (tt_peek_ptr(&c->pszName, &np)) name = (WCHAR *)np;
+                    if (tt_peek_ptr(&c->pNext, &nextp)) n = (DNS_CACHE_ENTRY_ *)nextp;
                     if (name) free_name = dns_cache_names.erase(name) != 0;
                 }
             }
@@ -2787,6 +2791,7 @@ struct mdns_query_op {
     MDNS_QUERY_HANDLE_ *caller_handle = nullptr;
     std::deque<DNS_RECORD_ *> queue;
     bool dispatching = false;
+    pid_t dispatch_tid = 0;
     bool cancelled = false;
     int refs = 1;
 };
@@ -2875,6 +2880,7 @@ int sd_wakeup_fd = -1;
 int sd_sock4 = -1;
 int sd_sock6 = -1;
 int sd_pump_state = 0; /* 0 = stopped, 1 = starting, 2 = running */
+pid_t sd_pump_starter_tid = 0;
 
 thread_local void *sd_in_cb_op = nullptr;
 
@@ -3335,6 +3341,7 @@ void unwind_query_end(void *p)
     if (!op) return;
     tt_mutex_lock_plain(&sd_lock);
     op->dispatching = false;
+    op->dispatch_tid = 0;
     pthread_cond_broadcast(&sd_cond);
     bool del = (--op->refs == 0);
     tt_mutex_unlock_plain(&sd_lock);
@@ -3381,12 +3388,14 @@ WINAPI DWORD mdns_query_worker_thread(void *p)
         bool done = false;
         {
             tt::ScopedLock l(sd_lock);
+            op->dispatch_tid = tt_current()->tid;
             if (op->cancelled || op->queue.empty()) {
                 while (!op->queue.empty()) {
                     if (op->queue.front()) trash.push_back(op->queue.front());
                     op->queue.pop_front();
                 }
                 op->dispatching = false;
+                op->dispatch_tid = 0;
                 pthread_cond_broadcast(&sd_cond);
                 sd_unref_query_locked(op, trash);
                 u_drain.end();
@@ -3446,6 +3455,7 @@ void launch_query_workers(const std::vector<mdns_query_op *> &list)
             {
                 tt::ScopedLock l(sd_lock);
                 op->dispatching = false;
+                op->dispatch_tid = 0;
                 pthread_cond_broadcast(&sd_cond);
                 sd_unref_query_locked(op, trash);
             }
@@ -3976,15 +3986,23 @@ WINAPI DWORD mdns_pump_thread(void *)
  * lock-order inversions with CreateThread / loader locks. */
 void mdns_ensure_started()
 {
+    struct unstoppable { bool on = false; ~unstoppable() { if (on) tt_nosuspend_leave(); } } starting;
     int wfd = -1, s4 = -1, s6 = -1;
     {
         tt::ScopedLock l(sd_lock);
-        while (sd_pump_state == 1) {
-            if (sd_shutdown_in_progress()) return;
-            pthread_cond_wait(&sd_cond, &sd_lock);
+        while (sd_pump_state == 1 && !sd_shutdown_in_progress() && !tt_process_only_exiter()) {
+            if (sd_pump_starter_tid && tt_thread_tid_stopped(sd_pump_starter_tid, false)) {
+                sd_pump_state = 0;
+                sd_pump_starter_tid = 0;
+                break;
+            }
+            tt_cond_wait_look(&sd_cond, &sd_lock);
         }
-        if (sd_pump_state == 2) return;
+        if (sd_pump_state == 2 || sd_shutdown_in_progress() || tt_process_only_exiter()) return;
         sd_pump_state = 1;
+        sd_pump_starter_tid = tt_current()->tid;
+        starting.on = true;
+        tt_nosuspend_enter();
         wfd = __atomic_load_n(&sd_wakeup_fd, __ATOMIC_ACQUIRE);
         s4 = __atomic_load_n(&sd_sock4, __ATOMIC_ACQUIRE);
         s6 = __atomic_load_n(&sd_sock6, __ATOMIC_ACQUIRE);
@@ -4001,10 +4019,14 @@ void mdns_ensure_started()
         s6 = open_mdns_sock6();
         if (s6 >= 0) __atomic_store_n(&sd_sock6, s6, __ATOMIC_RELEASE);
     }
-    bool ok = (wfd >= 0) && spawn(mdns_pump_thread, nullptr);
+    DWORD err = 0;
+    HANDLE th = (wfd >= 0) ? tt_thread_create_internal(64 << 10, mdns_pump_thread, nullptr, 0, nullptr, &err) : NULL;
+    if (th) tt_handle_close(th);
+    bool ok = th != NULL;
     {
         tt::ScopedLock l(sd_lock);
         sd_pump_state = ok ? 2 : 0;
+        sd_pump_starter_tid = 0;
         pthread_cond_broadcast(&sd_cond);
     }
 }
@@ -5015,8 +5037,11 @@ static WINAPI LONG tt_DnsStopMulticastQuery(MDNS_QUERY_HANDLE_ *pHandle)
         }
 
         /* Wait for any in-flight callback unless called from inside that callback or during shutdown. */
-        if (sd_in_cb_op != op && !sd_shutdown_in_progress()) {
-            while (op->dispatching) pthread_cond_wait(&sd_cond, &sd_lock);
+        if (sd_in_cb_op != op && !sd_shutdown_in_progress() && !tt_process_only_exiter()) {
+            while (op->dispatching && !sd_shutdown_in_progress() && !tt_process_only_exiter()) {
+                if (op->dispatch_tid && tt_thread_tid_stopped(op->dispatch_tid, false)) break;
+                tt_cond_wait_look(&sd_cond, &sd_lock);
+            }
         }
         sd_unref_query_locked(op, trash);
     }

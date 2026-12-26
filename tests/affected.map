@@ -15829,3 +15829,11 @@ src/dsound_capture.cpp               ^test_h17_medaud_1440\b
 src/dshow_source.cpp                 ^test_h17_medaud_1440\b
 src/avrt.cpp                         ^test_h17_medaud_1440\b
 tests/test_h17_medaud_1440.c         ^test_h17_medaud_1440\b
+src/ws2_32_ext.cpp                   ^test_h17_netvk_1440\b
+src/wininet.cpp                      ^test_h17_netvk_1440\b
+src/winhttp.cpp                      ^test_h17_netvk_1440\b
+src/iphlpapi.cpp                     ^test_h17_netvk_1440\b
+src/dnsapi.cpp                       ^test_h17_netvk_1440\b
+src/pipe.cpp                         ^test_h17_netvk_1440\b
+src/vulkan.cpp                       ^test_h17_netvk_1440\b
+tests/test_h17_netvk_1440.c          ^test_h17_netvk_1440\b

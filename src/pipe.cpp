@@ -39,7 +39,12 @@
 #include "util/apc_due.h"
 #include "util/sleep_flag.h"
 #include "util/apc_hold.h"
+#include "util/guest_array.h"
 #include "util/guest_copy.h"
+#include "util/io_threads.h"
+#include "util/named_object.h"
+
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "nt_io.h"
 #include "nt_due.h"
 #include "async_behind.h"
@@ -3775,10 +3780,15 @@ static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD stat
     uint64_t wait_cur_d_seq = 0;
     bool completing = false;
     auto wait_barriers_locked = [&]() {
-        while (wait_op_seq && p->xpw && p->xpw->seq == wait_op_seq &&
+        while (!tt_process_only_exiter() && wait_op_seq && p->xpw && p->xpw->seq == wait_op_seq &&
                ((wait_ov && p->xpw->ov == wait_ov) || (wait_cur_d_seq && p->xpw->cur_d && p->xpw->cur_d_seq == wait_cur_d_seq)))
-            pthread_cond_wait(&p->xpw_cv, &p->fd_lock);
-        p->xpw_completing.wait(&p->xpw_cv, &p->fd_lock);
+            tt_cond_wait_look(&p->xpw_cv, &p->fd_lock);
+        if (!tt_process_only_exiter()) {
+            p->xpw_completing.waiters++;
+            while (p->xpw_completing.under_way && !tt_process_only_exiter())
+                tt_cond_wait_look(&p->xpw_cv, &p->fd_lock);
+            p->xpw_completing.waiters--;
+        }
     };
     {
         tt::ScopedLock l(p->fd_lock);
@@ -5845,13 +5855,12 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
     DWORD granted = (access & 1 ? 0x120089u : 0) | (access & 2 ? 0x120116u : 0)
                   | (open_mode & (0x00040000u /* WRITE_DAC */ | 0x00080000u /* WRITE_OWNER */));
     o->u.file.access = granted;
-    HANDLE h = tt_handle_alloc_access(o, granted | (open_mode & 0x01000000u) | 0x00800000u);
+    HANDLE h = tt_handle_alloc_counted(o, granted | (open_mode & 0x01000000u) | 0x00800000u, sa_inherit, /*counted=*/false);
     if (!h) {
         tt_object_release(o);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
-    if (sa_inherit) tt_handle_set_flags(h, 1, 1);
     if (pipe_dbg_budget()) {
         int se = errno;
         TT_TRACE("CreateNamedPipeW('%s' om=%#x pm=%#x max=%u) -> %p (slot=%d)\n", name, (unsigned)open_mode, (unsigned)pipe_mode, (unsigned)max_inst, h, slot);
@@ -6131,9 +6140,8 @@ static HANDLE pipe_open_dir(DWORD access, bool overlapped, bool inherit, bool de
     o->u.file.overlapped = overlapped;
     o->u.file.access = granted;
     o->u.file.pipe = p;
-    HANDLE h = tt_handle_alloc_access(o, granted | (access & 0x01000000u) | 0x00800000u);
+    HANDLE h = tt_handle_alloc_counted(o, granted | (access & 0x01000000u) | 0x00800000u, inherit, /*counted=*/false);
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-    if (inherit) tt_handle_set_flags(h, 1, 1);
     tt_set_last_error(0);
     return h;
 }
@@ -7938,12 +7946,18 @@ NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULO
         if (p->dir_dev) return (NTSTATUS)0xC00000AF;   /* STATUS_ILLEGAL_FUNCTION: \Device\NamedPipe without trailing '\' */
         if (inl < 14) return ST_INVALID_PARAMETER;
         if (!in || !tt_mem_readable(in, inl)) return (NTSTATUS)0xC0000005;
-        LONGLONG t = *(LONGLONG *)in;
-        ULONG nl = *(ULONG *)((char *)in + 8);
-        bool specified = *((BOOLEAN *)in + 12);
+        uint8_t hdr[14];
+        if (!tt_peek_copy(hdr, in, sizeof hdr)) return (NTSTATUS)0xC0000005;
+        LONGLONG t = 0; ULONG nl = 0;
+        memcpy(&t, hdr, 8);
+        memcpy(&nl, hdr + 8, 4);
+        bool specified = hdr[12] != 0;
         if (nl > inl - 14 || (nl & 1)) return ST_INVALID_PARAMETER;
-        std::u16string nm((const char16_t *)((char *)in + 14), nl / 2);
-        std::u16string full = u"\\\\.\\pipe\\" + nm;
+        tt::guest_array<char16_t, 128> nmbuf(nl / 2);
+        if (nl && !nmbuf.p) return (NTSTATUS)0xC0000017 /* STATUS_NO_MEMORY */;
+        if (nl && !tt_peek_copy(nmbuf.p, (const uint8_t *)in + 14, nl)) return (NTSTATUS)0xC0000005;
+        std::u16string full = u"\\\\.\\pipe\\";
+        if (nl) full.append(nmbuf.p, nl / 2);
         DWORD ms = specified ? tt_nt_timeout_val_ms(t) : 0;
         return wait_named_pipe_impl((const WCHAR *)full.c_str(), ms, !specified) ? 0 : fail();
     }

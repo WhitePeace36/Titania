@@ -18,7 +18,14 @@
 #include "nt_io.h"
 #include "util/guid.h"
 #include "util/completing.h"
+#include "util/io_threads.h"
+#include "util/known_wait.h"
 #include "util/k32_alloc.h"
+#include <climits>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "proclist.h"
 #include "fingerprint.h"
 #include "display.h"
@@ -1221,6 +1228,7 @@ tt_completing ip_completing;    /* popped NotifyAddr/RouteChange waiters (note_l
 uint64_t nsi_gen = 0;
 std::vector<mib_sub *> subs;
 uint64_t note_gen;
+uint32_t note_gen_word = 0;   /* atomic futex word for off-lock sync NotifyAddrChange/NotifyRouteChange/NSI waits */
 int monitor_state = 0;   /* 0 = stopped, 1 = starting, 2 = running */
 std::vector<std::pair<void (*)(void *), void *>> addr_hooks;   /* ws2_32's SIO_ADDRESS_LIST_CHANGE: called once at the next change */
 std::vector<std::pair<void (*)(void *), void *>> listeners;    /* netprofm: called at every change */
@@ -1435,7 +1443,9 @@ WINAPI DWORD monitor(void *arg)
             if (!nsi_done.empty()) nsi_completing.begin();
             note_gen++;
             nsi_gen++;
+            __atomic_add_fetch(&note_gen_word, 1u, __ATOMIC_RELEASE);
             pthread_cond_broadcast(&note_cond);
+            syscall(SYS_futex, &note_gen_word, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
         }
         if (!ip_done.empty() || !nsi_done.empty()) {
             for (OV_ *ov : ip_done) tt_overlapped_complete(nullptr, ov, 0, 0, false);
@@ -1474,7 +1484,7 @@ WINAPI DWORD monitor(void *arg)
     close(fd);
     delete ms;
     tt::ScopedLock l(note_lock);
-    while (monitor_state == 1) pthread_cond_wait(&note_cond, &note_lock);
+    while (monitor_state == 1 && !tt_process_only_exiter()) tt_cond_wait_look(&note_cond, &note_lock);
     monitor_state = 0;   /* the next caller starts another (bug: notifications stopped for good) */
     pthread_cond_broadcast(&note_cond);
     return 0;
@@ -1484,8 +1494,8 @@ void start_monitor()
     struct unstoppable { bool on = false; ~unstoppable() { if (on) tt_nosuspend_leave(); } } starting;
     {
         tt::ScopedLock l(note_lock);
-        while (monitor_state == 1) pthread_cond_wait(&note_cond, &note_lock);
-        if (monitor_state == 2) return;
+        while (monitor_state == 1 && !tt_process_only_exiter()) tt_cond_wait_look(&note_cond, &note_lock);
+        if (monitor_state == 2 || tt_process_only_exiter()) return;
         monitor_state = 1;
         starting.on = true;   /* (bug: a caller terminated before it started the monitor left all later ones waiting for it) */
         tt_nosuspend_enter();
@@ -1538,10 +1548,12 @@ HANDLE notify_handle()   /* the handle NotifyAddrChange hands out: a manual-rese
 DWORD notify(std::vector<ip_waiter> &w, HANDLE *h, OV_ *ov)
 {
     start_monitor();
-    if (!ov) {   /* synchronous: wait for the next change */
-        tt::ScopedLock l(note_lock);
-        uint64_t g = note_gen;
-        while (note_gen == g) pthread_cond_wait(&note_cond, &note_lock);
+    if (!ov) {   /* synchronous: wait off-lock for the next change so Suspend/TerminateThread/ExitProcess never hang */
+        uint32_t g = __atomic_load_n(&note_gen_word, __ATOMIC_ACQUIRE);
+        while (__atomic_load_n(&note_gen_word, __ATOMIC_ACQUIRE) == g && !tt_process_only_exiter()) {
+            tt_known_wait kw;
+            syscall(SYS_futex, &note_gen_word, FUTEX_WAIT_PRIVATE, g, nullptr, nullptr, 0);
+        }
         return NO_ERROR_;
     }
     if (!tt_mem_writable(ov, sizeof *ov) || (h && !tt_mem_writable(h, sizeof *h))) return ERR_INVALID_PARAMETER;
@@ -1723,7 +1735,8 @@ static WINAPI DWORD tt_CancelMibChangeNotify2(HANDLE h)
             static BOOLEAN (WINAPI *shutdown_in_progress)(void) =
                 (BOOLEAN (WINAPI *)(void))tt_builtin_lookup("ntdll", "RtlDllShutdownInProgress");
             if (!shutdown_in_progress || !shutdown_in_progress())
-                while (s->running > own) pthread_cond_wait(&note_cond, &note_lock);
+                while (s->running > own && !tt_process_only_exiter() && (!shutdown_in_progress || !shutdown_in_progress()))
+                    tt_cond_wait_look(&note_cond, &note_lock);
             sub_unref_locked(s);
             tt_set_last_error(0);
             return NO_ERROR_;
@@ -4229,9 +4242,11 @@ DWORD nsi_request_change(uint32_t mod_tag, uint32_t table, void *ovr_p, HANDLE *
 {
     start_monitor();
     if (!ovr_p) {
-        tt::ScopedLock l(note_lock);
-        uint64_t g = nsi_gen;
-        while (nsi_gen == g) pthread_cond_wait(&note_cond, &note_lock);
+        uint32_t g = __atomic_load_n(&note_gen_word, __ATOMIC_ACQUIRE);
+        while (__atomic_load_n(&note_gen_word, __ATOMIC_ACQUIRE) == g && !tt_process_only_exiter()) {
+            tt_known_wait kw;
+            syscall(SYS_futex, &note_gen_word, FUTEX_WAIT_PRIVATE, g, nullptr, nullptr, 0);
+        }
         return NO_ERROR_;
     }
     OV_ *ov = (OV_ *)ovr_p;
