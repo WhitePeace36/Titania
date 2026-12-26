@@ -645,15 +645,7 @@ static CDECL int tt_ADL2_Display_DisplayMapConfig_Get(void *ctx, int i, int *nma
     }
     if (!tt_poke_copy(maps, &mbuf, sizeof mbuf)) return ADL_ERR_INVALID_PARAM;
     memset(mbuf, 0, mbytes);
-    size_t tbytes = sizeof(ADLDisplayTarget) * (size_t)n;
-    ADLDisplayTarget *tbuf = (ADLDisplayTarget *)adl_call_alloc(h.alloc, tbytes);
-    if (!tbuf || !tt_mem_writable(tbuf, tbytes)) {
-        ADLDisplayTarget *nullp = nullptr;
-        (void)tt_poke_copy(targets, &nullp, sizeof nullp);
-        return ADL_ERR;
-    }
-    if (!tt_poke_copy(targets, &tbuf, sizeof tbuf)) return ADL_ERR_INVALID_PARAM;
-    memset(tbuf, 0, tbytes);
+    /* Populate mbuf BEFORE the second guest allocator callback so mbuf is never written after it. */
     for (int k = 0; k < n; k++) {
         const Adapter &ad = h.c->adapters[(size_t)as[k]];
         const tt_gpu_display &d = h.c->displays[(size_t)ad.display];
@@ -670,8 +662,20 @@ static CDECL int tt_ADL2_Display_DisplayMapConfig_Get(void *ctx, int i, int *nma
         m.iFirstDisplayTargetArrayIndex = k;
         m.iDisplayMapMask = 0xF;
         m.iDisplayMapValue = 4;            /* ADL_DISPLAY_DISPLAYMAP_MANNER_SINGLE */
+    }
+    size_t tbytes = sizeof(ADLDisplayTarget) * (size_t)n;
+    ADLDisplayTarget *tbuf = (ADLDisplayTarget *)adl_call_alloc(h.alloc, tbytes);
+    if (!tbuf || !tt_mem_writable(tbuf, tbytes)) {
+        ADLDisplayTarget *nullp = nullptr;
+        (void)tt_poke_copy(targets, &nullp, sizeof nullp);
+        return ADL_ERR;
+    }
+    if (!tt_poke_copy(targets, &tbuf, sizeof tbuf)) return ADL_ERR_INVALID_PARAM;
+    memset(tbuf, 0, tbytes);
+    for (int k = 0; k < n; k++) {
+        const Adapter &ad = h.c->adapters[(size_t)as[k]];
         ADLDisplayTarget &t = tbuf[k];
-        t.displayID = m.displayMode.displayID;
+        t.displayID = { ad.display, ad.display, as[k], as[k] };
         t.iDisplayMapIndex = k;
         t.iDisplayTargetMask = t.iDisplayTargetValue = 1;   /* ADL_DISPLAY_DISPLAYTARGET_PREFERRED */
     }

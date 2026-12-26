@@ -1206,7 +1206,8 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
     std::vector<WCHAR> alias_buf;
     if (alias) {
         size_t alen = 0;
-        if (!tt_safe_cwcsnlen(alias, 0x8000, &alen)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
+        if (!tt_safe_wcsnlen(alias, 0x8000, &alen)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
+        if (alen >= 0x8000) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
         alias_buf.resize(alen + 1, 0);
         if (alen && !tt_peek_copy(alias_buf.data(), alias, alen * sizeof(WCHAR))) {
             tt_set_last_error(ERROR_NOACCESS);
@@ -1358,7 +1359,7 @@ static WINAPI HANDLE tt_CreateBoundaryDescriptorW(LPCWSTR name, ULONG flags)
 {
     if (!name || (flags & ~1u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     size_t len = 0;
-    if (!tt_safe_cwcsnlen(name, 0x8000, &len)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
+    if (!tt_safe_wcsnlen(name, 0x8000, &len)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
     if (len > 0x7FFF) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     std::vector<WCHAR> name_copy(len);
     if (len && !tt_peek_copy(name_copy.data(), name, len * sizeof(WCHAR))) {
@@ -1381,7 +1382,7 @@ static WINAPI HANDLE tt_CreateBoundaryDescriptorA(LPCSTR name, ULONG flags)
 {
     if (!name) return tt_CreateBoundaryDescriptorW(NULL, flags);
     size_t len = 0;
-    if (!tt_safe_cstrnlen(name, 0x8000, &len)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
+    if (!tt_safe_strnlen(name, 1, 0x8000, &len)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
     if (len > 0x7FFF) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     std::string copy(len, '\0');
     if (len && !tt_peek_copy(copy.data(), name, len)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }

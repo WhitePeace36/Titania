@@ -1480,7 +1480,7 @@ static HRESULT drm_run_crypto(DRMHANDLE_ hCryptoProvider, UINT iPosition, UINT c
     }
     if (cNumInBytes > 0 && !tt_mem_writable(pbOutData, cNumInBytes)) return E_INVALIDARG;
     if (cNumInBytes > 0) {
-        constexpr UINT kChunk = 4096u; /* multiple of 8 for exact splitmix64 block alignment */
+        constexpr UINT kChunk = 1024u; /* multiple of 8, <= 2 KiB stack so i386 guard pages are never jumped */
         BYTE in_chunk[kChunk];
         BYTE out_chunk[kChunk];
         uintptr_t in_a = (uintptr_t)pbInData, out_a = (uintptr_t)pbOutData;
@@ -2844,7 +2844,7 @@ static WINAPI HRESULT tt_DRMEncode(WCHAR *wszAlgID, UINT uDataLen, BYTE *pbDecod
         uintptr_t in_s = (uintptr_t)pbDecodedData, in_e = in_s + uDataLen;
         uintptr_t out_s = (uintptr_t)wszEncodedString, out_e = out_s + (size_t)need * sizeof(WCHAR);
         if (in_s < out_e && out_s < in_e) {
-            BYTE tmp[4096];
+            BYTE tmp[1024];
             for (UINT off = 0; off < uDataLen; ) {
                 UINT n = std::min<UINT>((UINT)sizeof(tmp), uDataLen - off);
                 if (!tt_peek_copy(tmp, pbDecodedData + off, n)) return E_INVALIDARG;
@@ -2855,9 +2855,9 @@ static WINAPI HRESULT tt_DRMEncode(WCHAR *wszAlgID, UINT uDataLen, BYTE *pbDecod
             from_guest = false;
         }
     }
-    constexpr UINT kInChunk = 3072u; /* 1024 * 3 bytes -> 4096 WCHARs */
+    constexpr UINT kInChunk = 768u; /* 256 * 3 bytes -> 1024 WCHARs (~2.75 KiB total stack) */
     BYTE in_chunk[kInChunk];
-    WCHAR out_chunk[4096];
+    WCHAR out_chunk[1024];
     UINT out_pos = 0;
     for (UINT off = 0; off < uDataLen; ) {
         UINT n = std::min<UINT>(kInChunk, uDataLen - off);

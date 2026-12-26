@@ -175,8 +175,12 @@ HANDLE set_characteristics(const WCHAR *name, const Task &t, DWORD *index)
 WCHAR *to_wide(const char *s, DWORD *err_out = nullptr)
 {
     size_t slen = 0;
-    if (!tt_safe_cstrnlen(s, 520, &slen)) {
+    if (!tt_safe_strnlen(s, 1, 520, &slen)) {
         if (err_out) *err_out = ERROR_NOACCESS;
+        return nullptr;
+    }
+    if (slen >= 520) {
+        if (err_out) *err_out = ERR_INVALID_TASK_NAME;
         return nullptr;
     }
     std::string copy(slen, '\0');
@@ -235,13 +239,14 @@ static WINAPI HANDLE tt_AvSetMmThreadCharacteristicsW(LPCWSTR name, DWORD *index
 {
     if (!name) { tt_set_last_error(ERR_INVALID_TASK_NAME); return nullptr; }
     size_t nlen = 0;
-    if (!tt_safe_cwcsnlen(name, 260, &nlen)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
+    if (!tt_safe_wcsnlen(name, 260, &nlen)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
+    if (!index) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    if (nlen >= 260) { tt_set_last_error(ERR_INVALID_TASK_NAME); return nullptr; }
     std::u16string safe_name(nlen, u'\0');
     if (nlen && !tt_peek_copy(safe_name.data(), name, nlen * sizeof(WCHAR))) {
         tt_set_last_error(ERROR_NOACCESS);
         return nullptr;
     }
-    if (!index) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     Task t;
     if (!read_task((const WCHAR *)safe_name.c_str(), &t)) { tt_set_last_error(ERR_INVALID_TASK_NAME); return nullptr; }
     return set_characteristics((const WCHAR *)safe_name.c_str(), t, index);
@@ -263,17 +268,18 @@ static WINAPI HANDLE tt_AvSetMmMaxThreadCharacteristicsW(LPCWSTR first, LPCWSTR 
 {
     if (!first || !second) { tt_set_last_error(ERR_INVALID_TASK_NAME); return nullptr; }
     size_t flen = 0, slen = 0;
-    if (!tt_safe_cwcsnlen(first, 260, &flen) || !tt_safe_cwcsnlen(second, 260, &slen)) {
+    if (!tt_safe_wcsnlen(first, 260, &flen) || !tt_safe_wcsnlen(second, 260, &slen)) {
         tt_set_last_error(ERROR_NOACCESS);
         return nullptr;
     }
+    if (!index) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    if (flen >= 260 || slen >= 260) { tt_set_last_error(ERR_INVALID_TASK_NAME); return nullptr; }
     std::u16string sfirst(flen, u'\0'), ssecond(slen, u'\0');
     if ((flen && !tt_peek_copy(sfirst.data(), first, flen * sizeof(WCHAR))) ||
         (slen && !tt_peek_copy(ssecond.data(), second, slen * sizeof(WCHAR)))) {
         tt_set_last_error(ERROR_NOACCESS);
         return nullptr;
     }
-    if (!index) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     Task a, b;
     if (!read_task((const WCHAR *)sfirst.c_str(), &a) || !read_task((const WCHAR *)ssecond.c_str(), &b)) {
         tt_set_last_error(ERR_INVALID_TASK_NAME);

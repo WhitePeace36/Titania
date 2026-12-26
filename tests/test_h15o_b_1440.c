@@ -20,7 +20,10 @@
  *   - H15O-35 (src/rtl_ext.cpp): RtlCompareUnicodeStrings x64 64-to-32 truncation/sign-flip
  */
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include <http.h>
 #include <objbase.h>
 #include <rpc.h>
 #include <rpcndr.h>
@@ -368,6 +371,12 @@ static void test_session(void)
         CHECK(!caught && FAILED(ra.hr), "H15O-14: RegisterApplicationRestart(NOACCESS) caught=%d hr=0x%lx", caught, (unsigned long)ra.hr);
         /* Lock must not be wedged */
         CHECK(pRegRst(L"--h15o-ok", 0) == S_OK, "H15O-14: RegisterApplicationRestart after bad ptr succeeds");
+        /* Valid 1024-char cmd must return E_INVALIDARG (0x80070057), NOT E_POINTER! */
+        WCHAR long_cmd[1026];
+        for (int i = 0; i < 1024; i++) long_cmd[i] = L'x';
+        long_cmd[1024] = 0;
+        HRESULT hr_long = pRegRst(long_cmd, 0);
+        CHECK(hr_long == E_INVALIDARG, "H15O-14: RegisterApplicationRestart 1024-char -> E_INVALIDARG (got 0x%lx)", (unsigned long)hr_long);
     }
 
     HMODULE hWts = LoadLibraryA("wtsapi32.dll");
@@ -379,6 +388,10 @@ static void test_session(void)
             BOOL ok = fnSendA(NULL, 0, (LPSTR)"T", 0x80000001u, (LPSTR)"M", 1, 0, 0, &resp, FALSE);
             CHECK(!ok && GetLastError() == ERROR_INVALID_PARAMETER, "H15O-14: WTSSendMessageA >INT_MAX title_len rejected ok=%d le=%lu",
                   ok, (unsigned long)GetLastError());
+            /* Empty title/msg (len 0 -> wt/wx == NULL) must succeed with IDASYNC and zero UB */
+            resp = 0;
+            ok = fnSendA(NULL, 0, (LPSTR)"", 0, (LPSTR)"", 0, 0, 0, &resp, FALSE);
+            CHECK(ok && resp == 32001u, "H15O-14: WTSSendMessageA empty len=0 ok=%d resp=%lu", ok, (unsigned long)resp);
         }
     }
 
@@ -430,6 +443,20 @@ static void test_shobj(void)
     caught = seh_call(call_bd_a, &ba, &sc);
     CHECK(!caught && ba.h == NULL, "H15O-15: CreateBoundaryDescriptorA(NOACCESS) caught=%d h=%p", caught, ba.h);
 
+    /* Valid 32768-char names must return ERROR_NOT_ENOUGH_MEMORY (NOT ERROR_NOACCESS!) */
+    WCHAR *long_w = (WCHAR *)malloc(32770 * sizeof(WCHAR));
+    char *long_a = (char *)malloc(32770);
+    if (long_w && long_a) {
+        for (int i = 0; i < 32768; i++) { long_w[i] = L'A'; long_a[i] = 'A'; }
+        long_w[32768] = 0; long_a[32768] = 0;
+        SetLastError(0);
+        CHECK(pCreateBDW(long_w, 0) == NULL && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
+              "H15O-15: CreateBoundaryDescriptorW 32768-char -> ERROR_NOT_ENOUGH_MEMORY (le=%lu)", (unsigned long)GetLastError());
+        SetLastError(0);
+        CHECK(pCreateBDA(long_a, 0) == NULL && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
+              "H15O-15: CreateBoundaryDescriptorA 32768-char -> ERROR_NOT_ENOUGH_MEMORY (le=%lu)", (unsigned long)GetLastError());
+    }
+
     HANDLE bd = pCreateBDW(L"H15O_BD_Test", 0);
     CHECK(bd != NULL, "H15O-15: valid CreateBoundaryDescriptorW");
     if (bd) {
@@ -437,8 +464,96 @@ static void test_shobj(void)
         sc.code = 0;
         caught = seh_call(call_pns, &pa, &sc);
         CHECK(!caught && pa.h == NULL, "H15O-15: CreatePrivateNamespaceW(NOACCESS alias) caught=%d h=%p", caught, pa.h);
+        if (long_w) {
+            SetLastError(0);
+            CHECK(pCreatePNS(NULL, bd, long_w) == NULL && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "H15O-15: CreatePrivateNamespaceW 32768-char alias -> ERROR_INVALID_PARAMETER (le=%lu)", (unsigned long)GetLastError());
+        }
         pDeleteBD(bd);
     }
+    free(long_w);
+    free(long_a);
+}
+
+/* ============================================================================
+ * 4b. H15O-19: src/httpapi.cpp (HTTP_RECV_BODY_FILL_BUFFER rollback/integrity)
+ * ============================================================================ */
+static void test_httpapi(void)
+{
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return;
+    HTTPAPI_VERSION ver = { 1, 0 };
+    if (HttpInitialize(ver, HTTP_INITIALIZE_SERVER, NULL) != NO_ERROR) { WSACleanup(); return; }
+
+    HANDLE q = NULL;
+    if (HttpCreateHttpHandle(&q, 0) == NO_ERROR && q) {
+        WCHAR url[128];
+        unsigned short port = 0;
+        for (unsigned short p = 43210; p < 43260; p++) {
+            swprintf(url, 128, L"http://127.0.0.1:%u/h15o19/", (unsigned)p);
+            if (HttpAddUrl(q, url, NULL) == NO_ERROR) { port = p; break; }
+        }
+        CHECK(port != 0, "H15O-19: HttpAddUrl ephemeral port");
+        if (port) {
+            SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            struct sockaddr_in sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sin_family = AF_INET;
+            sa.sin_port = htons(port);
+            sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            if (s != INVALID_SOCKET && connect(s, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
+                static char body_in[6000];
+                for (int i = 0; i < (int)sizeof(body_in); i++) body_in[i] = (char)('a' + (i % 26));
+                char hdr[256];
+                int hlen = snprintf(hdr, sizeof(hdr),
+                    "POST /h15o19/ HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: 6000\r\nConnection: close\r\n\r\n",
+                    (unsigned)port);
+                send(s, hdr, hlen, 0);
+                /* Send first 2500 bytes, then the rest after pending FILL_BUFFER starts */
+                send(s, body_in, 2500, 0);
+
+                static BYTE req_buf[4096];
+                ULONG got = 0;
+                ULONG r = HttpReceiveHttpRequest(q, HTTP_NULL_ID, 0, (PHTTP_REQUEST)req_buf, sizeof(req_buf), &got, NULL);
+                CHECK(r == NO_ERROR, "H15O-19: HttpReceiveHttpRequest r=%lu", (unsigned long)r);
+                if (r == NO_ERROR) {
+                    HTTP_REQUEST *req = (HTTP_REQUEST *)req_buf;
+                    /* 1) FILL_BUFFER with unwritable buf -> ERROR_NOACCESS must NOT drop any body bytes */
+                    ULONG r_bad = HttpReceiveRequestEntityBody(q, req->RequestId, 1 /* HTTP_RECV_BODY_FILL_BUFFER */,
+                                                               g_readonly, 2048, &got, NULL);
+                    CHECK(r_bad == ERROR_NOACCESS, "H15O-19: FILL_BUFFER RO buf -> ERROR_NOACCESS (got %lu)", (unsigned long)r_bad);
+
+                    /* 2) Async FILL_BUFFER for full 6000 bytes: consumes initial 2500 + queues pending op */
+                    static char body_out[6000];
+                    memset(body_out, 0, sizeof(body_out));
+                    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+                    OVERLAPPED ov;
+                    memset(&ov, 0, sizeof(ov));
+                    ov.hEvent = ev;
+                    ULONG r_pend = HttpReceiveRequestEntityBody(q, req->RequestId, 1 /* HTTP_RECV_BODY_FILL_BUFFER */,
+                                                                body_out, sizeof(body_out), NULL, &ov);
+                    CHECK(r_pend == ERROR_IO_PENDING || r_pend == NO_ERROR,
+                          "H15O-19: FILL_BUFFER async start r=%lu", (unsigned long)r_pend);
+                    send(s, body_in + 2500, 3500, 0);
+                    if (r_pend == ERROR_IO_PENDING) {
+                        DWORD wr = WaitForSingleObject(ev, 3000);
+                        DWORD xfer = 0;
+                        BOOL ok = GetOverlappedResult(q, &ov, &xfer, FALSE);
+                        CHECK(wr == WAIT_OBJECT_0 && ok && xfer == 6000,
+                              "H15O-19: FILL_BUFFER async completed wr=%lu ok=%d xfer=%lu",
+                              (unsigned long)wr, ok, (unsigned long)xfer);
+                    }
+                    CHECK(memcmp(body_out, body_in, 6000) == 0, "H15O-19: FILL_BUFFER body bytes intact (zero loss)");
+                    CloseHandle(ev);
+                }
+            }
+            if (s != INVALID_SOCKET) closesocket(s);
+            HttpRemoveUrl(q, url);
+        }
+        CloseHandle(q);
+    }
+    HttpTerminate(HTTP_INITIALIZE_SERVER, NULL);
+    WSACleanup();
 }
 
 /* ============================================================================
@@ -560,6 +675,24 @@ static void test_avrt(void)
     sc.code = 0;
     caught = seh_call(call_av_max_a, &ama, &sc);
     CHECK(!caught && ama.h == NULL, "H15O-21: AvSetMmMaxThreadCharacteristicsA(NOACCESS second) caught=%d h=%p", caught, ama.h);
+
+    /* Valid overlong task names (>= 260 WCHARs / 520 ANSI) must return ERROR_INVALID_TASK_NAME (1550),
+     * and preserve ERROR_INVALID_HANDLE (6) when index == NULL! */
+    WCHAR long_task_w[300];
+    char long_task_a[540];
+    for (int i = 0; i < 299; i++) long_task_w[i] = L'A';
+    long_task_w[299] = 0;
+    for (int i = 0; i < 539; i++) long_task_a[i] = 'A';
+    long_task_a[539] = 0;
+    SetLastError(0);
+    CHECK(pSetW(long_task_w, &idx) == NULL && GetLastError() == 1550u /* ERROR_INVALID_TASK_NAME */,
+          "H15O-21: AvSetMmThreadCharacteristicsW long name -> 1550 (le=%lu)", (unsigned long)GetLastError());
+    SetLastError(0);
+    CHECK(pSetW(long_task_w, NULL) == NULL && GetLastError() == ERROR_INVALID_HANDLE,
+          "H15O-21: AvSetMmThreadCharacteristicsW long name + NULL index -> ERROR_INVALID_HANDLE (le=%lu)", (unsigned long)GetLastError());
+    SetLastError(0);
+    CHECK(pSetMaxA("Audio", long_task_a, &idx) == NULL && GetLastError() == 1550u,
+          "H15O-21: AvSetMmMaxThreadCharacteristicsA long second -> 1550 (le=%lu)", (unsigned long)GetLastError());
 
     idx = 0;
     HANDLE h = pSetW(L"Audio", &idx);
@@ -781,11 +914,12 @@ static void test_authz(void)
 /* ============================================================================
  * 10. H15O-26: src/amd_adl.cpp
  * ============================================================================ */
-static int g_adl_mode = 0; /* 0=NULL, 1=RO buf, 2=protect out_ptr */
+static int g_adl_mode = 0; /* 0=NULL, 1=RO buf, 2=protect out_ptr, 3=DisplayMapConfig protect mbuf on 2nd alloc */
 static void *g_adl_protect_out = NULL;
+static void *g_adl_first_buf = NULL;
+static int g_adl_alloc_seq = 0;
 static void * __cdecl adl_test_alloc(int size)
 {
-    (void)size;
     if (g_adl_mode == 0) return NULL;
     if (g_adl_mode == 1) return g_readonly;
     if (g_adl_mode == 2 && g_adl_protect_out) {
@@ -793,11 +927,28 @@ static void * __cdecl adl_test_alloc(int size)
         VirtualProtect(g_adl_protect_out, 4096, PAGE_READONLY, &oldp);
         return calloc(1, (size_t)(size > 0 ? size : 16));
     }
+    if (g_adl_mode == 3) {
+        g_adl_alloc_seq++;
+        if (g_adl_alloc_seq == 1) {
+            g_adl_first_buf = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            return g_adl_first_buf;
+        }
+        if (g_adl_first_buf) {
+            DWORD oldp = 0;
+            VirtualProtect(g_adl_first_buf, 4096, PAGE_READONLY, &oldp);
+        }
+        return calloc(1, (size_t)(size > 0 ? size : 16));
+    }
     return calloc(1, (size_t)(size > 0 ? size : 16));
 }
 
 struct adl_x2_args { int (__cdecl *fn)(void *, void **); void *ctx; void **out; int rc; };
 static void call_adl_x2(void *p) { struct adl_x2_args *a = (struct adl_x2_args *)p; a->rc = a->fn(a->ctx, a->out); }
+struct adl_map_args {
+    int (__cdecl *fn)(void *, int, int *, void **, int *, void **, int);
+    void *ctx; int *nm; void **m; int *nt; void **t; int rc;
+};
+static void call_adl_map(void *p) { struct adl_map_args *a = (struct adl_map_args *)p; a->rc = a->fn(a->ctx, -1, a->nm, a->m, a->nt, a->t, 0); }
 
 static void test_amd_adl(void)
 {
@@ -852,6 +1003,20 @@ static void test_amd_adl(void)
             CHECK(!caught && xa.rc != 0, "H15O-26: AdapterInfoX2_Get post-alloc RO out caught=%d rc=%d", caught, xa.rc);
             g_adl_protect_out = NULL;
             VirtualFree(out_page, 0, MEM_RELEASE);
+        }
+        /* Mode 3: DisplayMapConfig_Get 2nd alloc makes mbuf PAGE_READONLY -> must not SIGSEGV */
+        int (__cdecl *pMapCfg)(void *, int, int *, void **, int *, void **, int) =
+            (int (__cdecl *)(void *, int, int *, void **, int *, void **, int))(void *)GetProcAddress(hAdl, "ADL2_Display_DisplayMapConfig_Get");
+        if (pMapCfg) {
+            int nm = 0, nt = 0;
+            void *mp = NULL, *tp = NULL;
+            g_adl_mode = 3; g_adl_alloc_seq = 0; g_adl_first_buf = NULL;
+            struct adl_map_args ma = { pMapCfg, ctx, &nm, &mp, &nt, &tp, -1 };
+            sc.code = 0;
+            caught = seh_call(call_adl_map, &ma, &sc);
+            CHECK(!caught, "H15O-26: DisplayMapConfig_Get 2nd-alloc RO mbuf caught=%d rc=%d", caught, ma.rc);
+            if (g_adl_first_buf) { VirtualFree(g_adl_first_buf, 0, MEM_RELEASE); g_adl_first_buf = NULL; }
+            if (tp) free(tp);
         }
     }
     pDestroy(ctx);
@@ -1262,6 +1427,7 @@ int main(void)
     test_p4_satellites();
     test_session();
     test_shobj();
+    test_httpapi();
     test_hhctrl();
     test_avrt();
     test_qmgr();

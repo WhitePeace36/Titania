@@ -603,7 +603,7 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
             (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
             return FALSE;
         }
-        BYTE tmp[4096];
+        BYTE tmp[1024];
         for (DWORD off = 0; off < n; ) {
             DWORD ch = std::min<DWORD>((DWORD)sizeof(tmp), n - off);
             if (!tt_peek_copy(tmp, d + 4 + off, ch) || !tt_poke_copy(s + off, tmp, ch)) {
@@ -636,7 +636,7 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
             return FALSE;
         }
         size_t total_b = (size_t)n * sizeof(WCHAR);
-        BYTE tmp[4096];
+        BYTE tmp[1024];
         for (size_t off = 0; off < total_b; ) {
             size_t ch = std::min<size_t>(sizeof(tmp), total_b - off);
             if (!tt_peek_copy(tmp, d + 4 + off, ch) || !tt_poke_copy((BYTE *)s + off, tmp, ch)) {
@@ -667,7 +667,7 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
             (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
             return FALSE;
         }
-        BYTE tmp[4096];
+        BYTE tmp[1024];
         for (DWORD off = 0; off < n; ) {
             DWORD ch = std::min<DWORD>((DWORD)sizeof(tmp), n - off);
             if (!tt_peek_copy(tmp, d + 4 + off, ch) || !tt_poke_copy(b + off, tmp, ch)) {

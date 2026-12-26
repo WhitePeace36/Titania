@@ -1727,7 +1727,20 @@ static WINAPI BOOL tt_WTSSendMessageW(HANDLE srv, DWORD session, LPWSTR title, D
         if (!tt_poke_copy(response, &resp, sizeof resp)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         return TRUE;
     }
-    wts_msg *m = new (std::nothrow) wts_msg{ std::u16string((const char16_t *)title, title_len / 2), std::u16string((const char16_t *)msg, msg_len / 2),
+    std::u16string title_s, msg_s;
+    if (title_len >= 2) {
+        title_s.resize(title_len / 2);
+        if (!tt_peek_copy(title_s.data(), title, title_s.size() * sizeof(WCHAR))) {
+            tt_set_last_error(ERROR_NOACCESS); return FALSE;
+        }
+    }
+    if (msg_len >= 2) {
+        msg_s.resize(msg_len / 2);
+        if (!tt_peek_copy(msg_s.data(), msg, msg_s.size() * sizeof(WCHAR))) {
+            tt_set_last_error(ERROR_NOACCESS); return FALSE;
+        }
+    }
+    wts_msg *m = new (std::nothrow) wts_msg{ std::move(title_s), std::move(msg_s),
                               style, timeout ? (timeout > 0xFFFFFFFEu / 1000 ? 0xFFFFFFFEu : timeout * 1000) : 0xFFFFFFFFu };
     if (!m) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     tt::UnwindUndo m_undo(m, [](void *p) { delete static_cast<wts_msg *>(p); });
@@ -2552,7 +2565,7 @@ static WINAPI HRESULT tt_RegisterApplicationRestart(const WCHAR *cmd, DWORD flag
     std::vector<WCHAR> local_cmd;
     if (cmd) {
         size_t n = 0;
-        if (!tt_safe_cwcsnlen(cmd, 1024, &n)) return (HRESULT)0x80004003;   /* E_POINTER */
+        if (!tt_safe_wcsnlen(cmd, 1024, &n)) return (HRESULT)0x80004003;   /* E_POINTER */
         if (n >= 1024 /* RESTART_MAX_CMD_LINE */) return (HRESULT)0x80070057;   /* E_INVALIDARG */
         local_cmd.resize(n + 1, 0);
         if (n && !tt_peek_copy(local_cmd.data(), cmd, n * sizeof(WCHAR))) return (HRESULT)0x80004003;
