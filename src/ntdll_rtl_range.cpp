@@ -10,7 +10,9 @@
 #include "util/guid.h"
 #include "util/base64.h"
 #include <algorithm>
+#include <atomic>
 #include <memory>
+#include <new>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1499,7 +1501,29 @@ static WINAPI void tt_RtlFillMemoryNonTemporal(void *dst, SIZE_T len, BYTE val)
 
 namespace {
 
+struct MemRefCount {
+    std::atomic<uint32_t> n{1};
+    MemRefCount() = default;
+    MemRefCount(const MemRefCount &) : n(1) {}
+    MemRefCount &operator=(const MemRefCount &) { return *this; }
+};
+template <class T> struct MemRefPtr {
+    T *p = nullptr;
+    MemRefPtr() = default;
+    explicit MemRefPtr(T *raw) : p(raw) {}
+    MemRefPtr(const MemRefPtr &o) : p(o.p) { if (p) p->refs.n.fetch_add(1, std::memory_order_relaxed); }
+    MemRefPtr(MemRefPtr &&o) noexcept : p(o.p) { o.p = nullptr; }
+    ~MemRefPtr() { reset(); }
+    MemRefPtr &operator=(const MemRefPtr &o) { if (this != &o) { reset(); p = o.p; if (p) p->refs.n.fetch_add(1, std::memory_order_relaxed); } return *this; }
+    MemRefPtr &operator=(MemRefPtr &&o) noexcept { if (this != &o) { reset(); p = o.p; o.p = nullptr; } return *this; }
+    void reset(T *raw = nullptr) { if (p && p->refs.n.fetch_sub(1, std::memory_order_acq_rel) == 1) delete p; p = raw; }
+    T *get() const { return p; }
+    T *operator->() const { return p; }
+    T &operator*() const { return *p; }
+    explicit operator bool() const { return p != nullptr; }
+};
 struct MemLookasideObj {
+    MemRefCount refs;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     SIZE_T block_size = 64;
     std::vector<void *> free_list;
@@ -1511,9 +1535,10 @@ struct MemLookasideObj {
 };
 pthread_mutex_t g_mla_mu = PTHREAD_MUTEX_INITIALIZER;
 uintptr_t g_mla_next = 0x5A000002u;
-std::unordered_map<uintptr_t, std::shared_ptr<MemLookasideObj>> g_mla_map;
+std::unordered_map<uintptr_t, MemRefPtr<MemLookasideObj>> g_mla_map;
 
 struct MemZoneObj {
+    MemRefCount refs;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     SIZE_T seg_size = 4096;
     struct Seg { uint8_t *base; SIZE_T cap; SIZE_T used; };
@@ -1525,7 +1550,7 @@ struct MemZoneObj {
 };
 pthread_mutex_t g_mzone_mu = PTHREAD_MUTEX_INITIALIZER;
 uintptr_t g_mzone_next = 0x5B000002u;
-std::unordered_map<uintptr_t, std::shared_ptr<MemZoneObj>> g_mzone_map;
+std::unordered_map<uintptr_t, MemRefPtr<MemZoneObj>> g_mzone_map;
 
 } // namespace
 
@@ -1537,7 +1562,8 @@ static WINAPI NTSTATUS tt_RtlCreateMemoryBlockLookaside(void **out, ULONG flags,
     if (!out) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
     *out = nullptr;
-    auto o = std::make_shared<MemLookasideObj>();
+    MemRefPtr<MemLookasideObj> o(new (std::nothrow) MemLookasideObj());
+    if (!o) return ST_INSUFFICIENT_RESOURCES;
     o->block_size = max_block ? (SIZE_T)max_block : 64u;
     pthread_mutex_lock(&g_mla_mu);
     uintptr_t id = (g_mla_next += 4u) | 2u;
@@ -1549,7 +1575,7 @@ static WINAPI NTSTATUS tt_RtlCreateMemoryBlockLookaside(void **out, ULONG flags,
 
 static WINAPI NTSTATUS tt_RtlDestroyMemoryBlockLookaside(void *h)
 {
-    std::shared_ptr<MemLookasideObj> o;
+    MemRefPtr<MemLookasideObj> o;
     pthread_mutex_lock(&g_mla_mu);
     auto it = g_mla_map.find((uintptr_t)h);
     if (it != g_mla_map.end()) { o = std::move(it->second); g_mla_map.erase(it); }
@@ -1563,7 +1589,7 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryBlockLookaside(void *h, ULONG size, v
     if (!block) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(block, sizeof *block, &pst)) return pst;
     *block = nullptr;
-    std::shared_ptr<MemLookasideObj> o;
+    MemRefPtr<MemLookasideObj> o;
     pthread_mutex_lock(&g_mla_mu);
     auto it = g_mla_map.find((uintptr_t)h);
     if (it != g_mla_map.end()) o = it->second;
@@ -1589,7 +1615,7 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryBlockLookaside(void *h, ULONG size, v
 static WINAPI NTSTATUS tt_RtlFreeMemoryBlockLookaside(void *h, void *block)
 {
     if (!block) return ST_INVALID_PARAMETER;
-    std::shared_ptr<MemLookasideObj> o;
+    MemRefPtr<MemLookasideObj> o;
     pthread_mutex_lock(&g_mla_mu);
     auto it = g_mla_map.find((uintptr_t)h);
     if (it != g_mla_map.end()) o = it->second;
@@ -1610,7 +1636,7 @@ static WINAPI NTSTATUS tt_RtlFreeMemoryBlockLookaside(void *h, void *block)
 static WINAPI NTSTATUS tt_RtlExtendMemoryBlockLookaside(void *h, ULONG inc) { (void)inc; return h ? ST_SUCCESS : ST_INVALID_PARAMETER; }
 static WINAPI NTSTATUS tt_RtlResetMemoryBlockLookaside(void *h)
 {
-    std::shared_ptr<MemLookasideObj> o;
+    MemRefPtr<MemLookasideObj> o;
     pthread_mutex_lock(&g_mla_mu);
     auto it = g_mla_map.find((uintptr_t)h);
     if (it != g_mla_map.end()) o = it->second;
@@ -1636,7 +1662,8 @@ static WINAPI NTSTATUS tt_RtlCreateMemoryZone(void **out, SIZE_T init_size, ULON
     if (!out) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
     *out = nullptr;
-    auto o = std::make_shared<MemZoneObj>();
+    MemRefPtr<MemZoneObj> o(new (std::nothrow) MemZoneObj());
+    if (!o) return ST_INSUFFICIENT_RESOURCES;
     o->seg_size = std::max<SIZE_T>(init_size, 4096u);
     pthread_mutex_lock(&g_mzone_mu);
     uintptr_t id = (g_mzone_next += 4u) | 2u;
@@ -1648,7 +1675,7 @@ static WINAPI NTSTATUS tt_RtlCreateMemoryZone(void **out, SIZE_T init_size, ULON
 
 static WINAPI NTSTATUS tt_RtlDestroyMemoryZone(void *h)
 {
-    std::shared_ptr<MemZoneObj> o;
+    MemRefPtr<MemZoneObj> o;
     pthread_mutex_lock(&g_mzone_mu);
     auto it = g_mzone_map.find((uintptr_t)h);
     if (it != g_mzone_map.end()) { o = std::move(it->second); g_mzone_map.erase(it); }
@@ -1662,7 +1689,7 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryZone(void *h, SIZE_T size, void **blo
     if (!block) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(block, sizeof *block, &pst)) return pst;
     *block = nullptr;
-    std::shared_ptr<MemZoneObj> o;
+    MemRefPtr<MemZoneObj> o;
     pthread_mutex_lock(&g_mzone_mu);
     auto it = g_mzone_map.find((uintptr_t)h);
     if (it != g_mzone_map.end()) o = it->second;
@@ -1689,7 +1716,7 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryZone(void *h, SIZE_T size, void **blo
 static WINAPI NTSTATUS tt_RtlExtendMemoryZone(void *h, SIZE_T inc) { (void)inc; return h ? ST_SUCCESS : ST_INVALID_PARAMETER; }
 static WINAPI NTSTATUS tt_RtlResetMemoryZone(void *h)
 {
-    std::shared_ptr<MemZoneObj> o;
+    MemRefPtr<MemZoneObj> o;
     pthread_mutex_lock(&g_mzone_mu);
     auto it = g_mzone_map.find((uintptr_t)h);
     if (it != g_mzone_map.end()) o = it->second;

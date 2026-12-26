@@ -189,15 +189,39 @@ ustr join(const ustr &a, const ustr &b)
 
 /* ------------------------------------------------------------------ INF files */
 
+struct SetupRefCount {
+    std::atomic<uint32_t> n{1};
+    SetupRefCount() = default;
+    SetupRefCount(const SetupRefCount &) : n(1) {}
+    SetupRefCount &operator=(const SetupRefCount &) { return *this; }
+};
+template <class T> struct SetupRefPtr {
+    T *p = nullptr;
+    SetupRefPtr() = default;
+    SetupRefPtr(std::nullptr_t) noexcept : p(nullptr) {}
+    explicit SetupRefPtr(T *raw) : p(raw) {}
+    SetupRefPtr(const SetupRefPtr &o) : p(o.p) { if (p) p->refs.n.fetch_add(1, std::memory_order_relaxed); }
+    SetupRefPtr(SetupRefPtr &&o) noexcept : p(o.p) { o.p = nullptr; }
+    ~SetupRefPtr() { reset(); }
+    SetupRefPtr &operator=(const SetupRefPtr &o) { if (this != &o) { reset(); p = o.p; if (p) p->refs.n.fetch_add(1, std::memory_order_relaxed); } return *this; }
+    SetupRefPtr &operator=(SetupRefPtr &&o) noexcept { if (this != &o) { reset(); p = o.p; o.p = nullptr; } return *this; }
+    void reset(T *raw = nullptr) { if (p && p->refs.n.fetch_sub(1, std::memory_order_acq_rel) == 1) delete p; p = raw; }
+    T *get() const { return p; }
+    T *operator->() const { return p; }
+    T &operator*() const { return *p; }
+    explicit operator bool() const { return p != nullptr; }
+};
+
 struct Line { bool has_key = false; ustr key; std::vector<ustr> fields; };
 struct Section { ustr name; std::vector<Line> lines; };
 struct Inf {
+    SetupRefCount refs;
     uint32_t magic = 0x464E4954;   /* "TINF" */
     std::vector<Section> sections;
     int strings = -1;
     ustr path;                       /* full Windows path */
     UINT style = INF_STYLE_WIN4;
-    std::shared_ptr<Inf> next;       /* appended files (protected by head_owner->mu or mu) */
+    SetupRefPtr<Inf> next;           /* appended files (protected by head_owner->mu or mu) */
     Inf *head_owner = nullptr;       /* head of appended list for child nodes */
     std::map<int, ustr> dirids;      /* SetupSetDirectoryId (protected by mu) */
     mutable pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -211,9 +235,9 @@ struct Inf {
 
     ~Inf()
     {
-        std::shared_ptr<Inf> cur = std::move(next);
+        SetupRefPtr<Inf> cur = std::move(next);
         while (cur) {
-            std::shared_ptr<Inf> nxt = std::move(cur->next);
+            SetupRefPtr<Inf> nxt = std::move(cur->next);
             cur = std::move(nxt);
         }
         pthread_mutex_destroy(&mu);
@@ -241,8 +265,8 @@ struct Inf {
 };
 pthread_mutex_t infs_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t g_dyn_strings_lock = PTHREAD_MUTEX_INITIALIZER;   /* after infs_lock */
-std::unordered_map<void *, std::shared_ptr<Inf>> infs;   /* open handles (only the head of each appended list) */
-std::shared_ptr<Inf> inf_of(void *h)
+std::unordered_map<void *, SetupRefPtr<Inf>> infs;   /* open handles (only the head of each appended list) */
+SetupRefPtr<Inf> inf_of(void *h)
 {
     tt::ScopedLock l(infs_lock);
     auto it = infs.find(h);
@@ -264,7 +288,7 @@ bool probe_opt_wstr(const WCHAR *s, ustr &out) { if (!s) { out.clear(); return t
 bool probe_opt_astr(const char *s, ustr &out) { if (!s) { out.clear(); return true; } return probe_astr_in(s, out); }
 
 struct InfCtxPin {
-    std::shared_ptr<Inf> head;
+    SetupRefPtr<Inf> head;
     Inf *cur = nullptr;
     INFCONTEXT c = {};   /* the context as ctx_file read it: the program can change its own at any time */
     explicit operator bool() const { return cur != nullptr; }
@@ -275,7 +299,7 @@ InfCtxPin ctx_file(const INFCONTEXT *c)
 {
     if (!c || !tt_mem_readable(c, sizeof *c)) return {};
     const INFCONTEXT s = *c;
-    std::shared_ptr<Inf> head = inf_of(s.Inf);
+    SetupRefPtr<Inf> head = inf_of(s.Inf);
     if (!head) return {};
     tt::ScopedLock l(head->mu);
     for (Inf *f = head.get(); f; f = f->next.get())
@@ -753,7 +777,7 @@ void *open_inf(const ustr &name, UINT style, UINT *err_line, bool reverse_search
         }
     }
     if (!f) { set_error(err); return (void *)-1; }
-    std::shared_ptr<Inf> sp(f);
+    SetupRefPtr<Inf> sp(f);
     {
         tt::ScopedLock l(infs_lock);
         infs.emplace(f, sp);
@@ -783,7 +807,7 @@ WINAPI void *tt_SetupOpenInfFileA(const char *name, const char *cls, UINT style,
 }
 WINAPI void tt_SetupCloseInfFile(void *h)
 {
-    std::shared_ptr<Inf> dead;
+    SetupRefPtr<Inf> dead;
     {
         tt::ScopedLock l(infs_lock);
         auto it = infs.find(h);
@@ -812,7 +836,7 @@ BOOL append_inf(void *parent, const ustr *name, UINT *err_line)
     for (ustr n : names) {
         if (n.find_first_of(u"\\/") == ustr::npos) n = join(dir_of(p->path), n);
         DWORD err = 0;
-        std::shared_ptr<Inf> c(parse_inf(full_path(n), INF_STYLE_WIN4 | INF_STYLE_OLDNT, err_line, err));
+        SetupRefPtr<Inf> c(parse_inf(full_path(n), INF_STYLE_WIN4 | INF_STYLE_OLDNT, err_line, err));
         if (!c) { set_error(err); return FALSE; }
         c->head_owner = p.get();
         tt::ScopedLock l(p->mu);
@@ -1273,7 +1297,7 @@ BOOL get_inf_information(const void *spec, DWORD search, bool wide, SP_INF_INFOR
     if (search == INFINFO_INF_SPEC_IS_HINF && !spec) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     if (!spec) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (req && !tt_mem_writable(req, sizeof(*req))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    std::shared_ptr<Inf> head;
+    SetupRefPtr<Inf> head;
     bool own = false;
     if (search == INFINFO_INF_SPEC_IS_HINF) {
         if (!(head = inf_of((void *)spec))) { set_error(ERR_INVALID_HANDLE); return FALSE; }
@@ -1515,30 +1539,11 @@ SourceInfo source_info(Inf *h, const ustr &file)
 
 /* ------------------------------------------------------------------ file queues */
 
-struct MediaRefCount {
-    std::atomic<uint32_t> n{1};
-    MediaRefCount() = default;
-    MediaRefCount(const MediaRefCount &) : n(1) {}
-    MediaRefCount &operator=(const MediaRefCount &) { return *this; }
-};
-struct Media { ustr root, desc, tag, cab_dir; bool resolved = false, cabinet = false; MediaRefCount refs; };
-template <class T> struct MediaPtr {
-    T *p = nullptr;
-    MediaPtr() = default;
-    explicit MediaPtr(T *raw) : p(raw) {}
-    MediaPtr(const MediaPtr &o) : p(o.p) { if (p) p->refs.n.fetch_add(1, std::memory_order_relaxed); }
-    MediaPtr(MediaPtr &&o) noexcept : p(o.p) { o.p = nullptr; }
-    ~MediaPtr() { reset(); }
-    MediaPtr &operator=(const MediaPtr &o) { if (this != &o) { reset(); p = o.p; if (p) p->refs.n.fetch_add(1, std::memory_order_relaxed); } return *this; }
-    MediaPtr &operator=(MediaPtr &&o) noexcept { if (this != &o) { reset(); p = o.p; o.p = nullptr; } return *this; }
-    void reset(T *raw = nullptr) { if (p && p->refs.n.fetch_sub(1, std::memory_order_acq_rel) == 1) delete p; p = raw; }
-    T *get() const { return p; }
-    T *operator->() const { return p; }
-    T &operator*() const { return *p; }
-    explicit operator bool() const { return p != nullptr; }
-};
+struct Media { ustr root, desc, tag, cab_dir; bool resolved = false, cabinet = false; SetupRefCount refs; };
+template <class T> using MediaPtr = SetupRefPtr<T>;
 struct Op { DWORD style = 0; ustr src_path, src_file, dst_path, dst_file; MediaPtr<Media> media; };
 struct Queue {
+    SetupRefCount refs;
     uint32_t magic = 0x51465354;   /* "TSFQ" */
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::atomic<DWORD> flags{0};
@@ -1560,8 +1565,8 @@ struct Queue {
     }
 };
 pthread_mutex_t queues_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<void *, std::shared_ptr<Queue>> queues;
-std::shared_ptr<Queue> queue_of(void *h)
+std::unordered_map<void *, SetupRefPtr<Queue>> queues;
+SetupRefPtr<Queue> queue_of(void *h)
 {
     tt::ScopedLock l(queues_lock);
     auto it = queues.find(h);
@@ -1570,7 +1575,7 @@ std::shared_ptr<Queue> queue_of(void *h)
 
 WINAPI void *tt_SetupOpenFileQueue(void)
 {
-    std::shared_ptr<Queue> q(new (std::nothrow) Queue);
+    SetupRefPtr<Queue> q(new (std::nothrow) Queue);
     if (!q) { set_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     void *h = q.get();
     tt::ScopedLock l(queues_lock);
@@ -1579,7 +1584,7 @@ WINAPI void *tt_SetupOpenFileQueue(void)
 }
 WINAPI BOOL tt_SetupCloseFileQueue(void *h)
 {
-    std::shared_ptr<Queue> dead;
+    SetupRefPtr<Queue> dead;
     {
         tt::ScopedLock l(queues_lock);
         auto it = queues.find(h);
@@ -8744,7 +8749,7 @@ WINAPI BOOL tt_pSetupSetSystemSourceFlags(DWORD flags)
 
 /* ---- updspapi.dll: UpdSpSetDynamicString* + 74 setupapi forwarders ---- */
 
-static DWORD updsp_set_dynamic_string_u16(const std::shared_ptr<Inf> &f, const ustr &k, const ustr &v)
+static DWORD updsp_set_dynamic_string_u16(const SetupRefPtr<Inf> &f, const ustr &k, const ustr &v)
 {
     ustr fk = fold(k);
     /* not into [Strings]: growing sections/lines would free what concurrent readers point at */

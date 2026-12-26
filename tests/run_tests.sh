@@ -6967,6 +6967,7 @@ run "test_h14_p6b_sec2_1440 (Hunt-14 P6B Security/Crypto 2: H14P6B-1/21/22/23/24
 run "test_h14_p6c_rem_1440 (Hunt-14 P6C/P6A rem: H14P6A-2/20, H14P6C-2/3/4/5/6/7/9/12/14/16)" "TEST_H14_P6C_REM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_p6c_rem_1440.exe
 run "test_h14_sib_rem_1440 (Hunt-14 remaining siblings: SIB-H14B-1/10, SIB-H14D-1/8/9, SIB-H14A-4, SIB-P6-13/14)" "TEST_H14_SIB_REM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_sib_rem_1440.exe
 run "test_h14_sib_p0_1440 (Hunt-14 Push-114 Sibling P0/P1/P2: SIB-P6-1/2/3/5/7/13/14/15/17/18/19/21/26, SIB-H14A-1/4, H14K-COMCTL-IML-UW)" "TEST_H14_SIB_P0_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_sib_p0_1440.exe
+run "test_h14_sibs6n_1440 (Hunt-14 SIB-P6-13/14 NT/KBase/OLE32/MSI/RPC/SetupAPI/Toolbar/Env non-throwing allocs)" "TEST_H14_SIBS6N_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_sibs6n_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

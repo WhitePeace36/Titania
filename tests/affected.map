@@ -14657,3 +14657,17 @@ src/msvcrt.cpp                       ^test_h14_sib_p0_1440\b
 src/msi_package.cpp                  ^test_h14_sib_p0_1440\b
 src/comctl32.cpp                     ^test_h14_sib_p0_1440\b
 tests/test_h14_sib_p0_1440.c         ^test_h14_sib_p0_1440\b
+# test_h14_sibs6n_1440: Hunt-14 SIB-P6-13/14 NT/KBase/OLE32/MSI-DB/RPC/SetupAPI/Toolbar/Env non-throwing allocs
+src/msi_db.cpp                       ^test_h14_sibs6n_1440\b
+src/ntdll_syscalls_ext.cpp           ^test_h14_sibs6n_1440\b
+src/ntdll_rtl_range.cpp              ^test_h14_sibs6n_1440\b
+src/ntdll_obj.cpp                    ^test_h14_sibs6n_1440\b
+src/kernelbase_state_ext.cpp         ^test_h14_sibs6n_1440\b
+src/ole32_propset.cpp                ^test_h14_sibs6n_1440\b
+src/ole32_storage.cpp                ^test_h14_sibs6n_1440\b
+src/rpcrt4_ext.cpp                   ^test_h14_sibs6n_1440\b
+src/rpc_rt.cpp                       ^test_h14_sibs6n_1440\b
+src/setupapi_inf.cpp                 ^test_h14_sibs6n_1440\b
+src/toolbar.cpp                      ^test_h14_sibs6n_1440\b
+src/process_env.cpp                  ^test_h14_sibs6n_1440\b
+tests/test_h14_sibs6n_1440.c         ^test_h14_sibs6n_1440\b

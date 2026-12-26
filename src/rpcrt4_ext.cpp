@@ -18,6 +18,8 @@
 #include "util/unwind_undo.h"
 #include <arpa/inet.h>
 #include <atomic>
+#include <cstddef>
+#include <cstdlib>
 #include <errno.h>
 #include <fcntl.h>
 #include <list>
@@ -1441,16 +1443,47 @@ struct RpcSsThreadState {
     ~RpcSsThreadState() { pthread_mutex_destroy(&mu); }
 };
 static std::unordered_map<void *, std::weak_ptr<RpcSsThreadState>> g_live_rpcss;
+template <class U>
+struct PreallocCbAlloc {
+    using value_type = U;
+    void *cb = nullptr;
+    explicit PreallocCbAlloc(void *p) noexcept : cb(p) {}
+    template <class V> PreallocCbAlloc(const PreallocCbAlloc<V> &o) noexcept : cb(o.cb) {}
+    U *allocate(size_t n) noexcept
+    {
+        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64B");
+        static_assert(alignof(U) <= alignof(std::max_align_t), "shared_ptr control block exceeds max_align_t");
+        if (n != 1) return nullptr;
+        return static_cast<U *>(cb);
+    }
+    void deallocate(U *p, size_t) noexcept { std::free(p); }
+    template <class V> bool operator==(const PreallocCbAlloc<V> &o) const noexcept { return cb == o.cb; }
+    template <class V> bool operator!=(const PreallocCbAlloc<V> &o) const noexcept { return cb != o.cb; }
+};
+template <class T, class... Args>
+static std::shared_ptr<T> try_shared(Args &&...args)
+{
+    void *cb = std::malloc(64);
+    if (!cb) return {};
+    T *raw = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!raw) { std::free(cb); return {}; }
+    return std::shared_ptr<T>(raw, std::default_delete<T>{}, PreallocCbAlloc<char>(cb));
+}
+
 struct RpcSsThreadSlot {
     std::shared_ptr<RpcSsThreadState> own;
     std::weak_ptr<RpcSsThreadState> active;
-    RpcSsThreadSlot() : own(std::make_shared<RpcSsThreadState>()) {
-        tt::ScopedLock l(g_rpc_ext_lock);
-        g_live_rpcss[own.get()] = own;
+    RpcSsThreadSlot() : own(try_shared<RpcSsThreadState>()) {
+        if (own) {
+            tt::ScopedLock l(g_rpc_ext_lock);
+            g_live_rpcss[own.get()] = own;
+        }
     }
     ~RpcSsThreadSlot() {
-        tt::ScopedLock l(g_rpc_ext_lock);
-        g_live_rpcss.erase(own.get());
+        if (own) {
+            tt::ScopedLock l(g_rpc_ext_lock);
+            g_live_rpcss.erase(own.get());
+        }
     }
 };
 thread_local RpcSsThreadSlot t_rpcss;
@@ -1458,6 +1491,13 @@ static std::shared_ptr<RpcSsThreadState> rpcss_cur(void)
 {
     if (auto sp = t_rpcss.active.lock()) return sp;
     t_rpcss.active.reset();
+    if (!t_rpcss.own) {
+        if (auto sp = try_shared<RpcSsThreadState>()) {
+            tt::ScopedLock l(g_rpc_ext_lock);
+            g_live_rpcss[sp.get()] = sp;
+            t_rpcss.own = std::move(sp);
+        }
+    }
     return t_rpcss.own;
 }
 thread_local HANDLE t_trans_event = nullptr;
@@ -1732,12 +1772,14 @@ static WINAPI void tt_tree_size_ndr(void *s, RPC_MESSAGE_ *m, char *fmt, unsigne
 static WINAPI void tt_RpcSsEnableAllocate(void)
 {
     auto st = rpcss_cur();
+    if (!st) return;
     tt::ScopedLock l(st->mu);
     st->enabled = true;
 }
 static WINAPI void tt_RpcSsDisableAllocate(void)
 {
     auto st = rpcss_cur();
+    if (!st) return;
     void **ptrs = nullptr;
     size_t n = 0;
     void (WINAPI *fn)(void *) = nullptr;
@@ -1772,6 +1814,7 @@ static WINAPI void tt_RpcSsDisableAllocate(void)
 static WINAPI void *tt_RpcSsAllocate(SIZE_T sz)
 {
     auto st = rpcss_cur();
+    if (!st) return nullptr;
     void *(WINAPI *af)(SIZE_T) = nullptr;
     {
         tt::ScopedLock l(st->mu);
@@ -1795,6 +1838,7 @@ static WINAPI void tt_RpcSsFree(void *p)
 {
     if (!p) return;
     auto st = rpcss_cur();
+    if (!st) { tt_heap_free(p); return; }
     void (WINAPI *ff)(void *) = nullptr;
     {
         tt::ScopedLock l(st->mu);
@@ -1822,6 +1866,7 @@ static WINAPI void tt_RpcSsSetThreadHandle(void *id)
 static WINAPI void tt_RpcSsSetClientAllocFree(void *(WINAPI *af)(SIZE_T), void (WINAPI *ff)(void *))
 {
     auto st = rpcss_cur();
+    if (!st) return;
     tt::ScopedLock l(st->mu);
     st->alloc_fn = af;
     st->free_fn = ff;
@@ -1830,9 +1875,9 @@ static WINAPI void tt_RpcSsSwapClientAllocFree(void *(WINAPI *af)(SIZE_T), void 
                                                void *(WINAPI **old_af)(SIZE_T), void (WINAPI **old_ff)(void *))
 {
     auto st = rpcss_cur();
-    void *(WINAPI *prev_a)(SIZE_T) = nullptr;
-    void (WINAPI *prev_f)(void *) = nullptr;
-    {
+    void *(WINAPI *prev_a)(SIZE_T) = default_rpcss_alloc;
+    void (WINAPI *prev_f)(void *) = default_rpcss_free;
+    if (st) {
         tt::ScopedLock l(st->mu);
         prev_a = st->alloc_fn ? st->alloc_fn : default_rpcss_alloc;
         prev_f = st->free_fn ? st->free_fn : default_rpcss_free;
@@ -1842,7 +1887,14 @@ static WINAPI void tt_RpcSsSwapClientAllocFree(void *(WINAPI *af)(SIZE_T), void 
     if (old_af && tt_mem_writable(old_af, sizeof(void *))) *old_af = prev_a;
     if (old_ff && tt_mem_writable(old_ff, sizeof(void *))) *old_ff = prev_f;
 }
-static WINAPI LONG tt_RpcSmEnableAllocate(void) { tt_RpcSsEnableAllocate(); return RPC_S_OK_LOCAL; }
+static WINAPI LONG tt_RpcSmEnableAllocate(void)
+{
+    auto st = rpcss_cur();
+    if (!st) return (LONG)RPC_S_OUT_OF_MEMORY_;
+    tt::ScopedLock l(st->mu);
+    st->enabled = true;
+    return RPC_S_OK_LOCAL;
+}
 static WINAPI LONG tt_RpcSmDisableAllocate(void) { tt_RpcSsDisableAllocate(); return RPC_S_OK_LOCAL; }
 static WINAPI void *tt_RpcSmAllocate(SIZE_T sz, LONG *st)
 {
@@ -1854,8 +1906,9 @@ static WINAPI LONG tt_RpcSmFree(void *p) { tt_RpcSsFree(p); return RPC_S_OK_LOCA
 static WINAPI LONG tt_RpcSmClientFree(void *p) { tt_RpcSsFree(p); return RPC_S_OK_LOCAL; }
 static WINAPI void *tt_RpcSmGetThreadHandle(LONG *st)
 {
-    if (st && tt_mem_writable(st, sizeof(LONG))) *st = RPC_S_OK_LOCAL;
-    return tt_RpcSsGetThreadHandle();
+    void *h = tt_RpcSsGetThreadHandle();
+    if (st && tt_mem_writable(st, sizeof(LONG))) *st = h ? RPC_S_OK_LOCAL : (LONG)RPC_S_OUT_OF_MEMORY_;
+    return h;
 }
 static WINAPI LONG tt_RpcSmSetThreadHandle(void *id) { tt_RpcSsSetThreadHandle(id); return RPC_S_OK_LOCAL; }
 static WINAPI LONG tt_RpcSmSetClientAllocFree(void *(WINAPI *af)(SIZE_T), void (WINAPI *ff)(void *))
@@ -2662,7 +2715,8 @@ static WINAPI void tt_I_RpcRequestMutex(void **m)
         void *cur = nullptr;
         if (!tt_peek_ptr(m, &cur)) return;
         if (!cur) {
-            obj = std::make_shared<RpcMutexObj>();
+            obj = try_shared<RpcMutexObj>();
+            if (!obj) return;
             void *key = obj.get();
             if (!tt_poke(m, key)) return;
             g_rpc_mutexes[key] = obj;

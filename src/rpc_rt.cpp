@@ -33,6 +33,9 @@
 #include "orpc.h"
 #include "rpc_server_flag.h"
 #include <atomic>
+#include <cstddef>
+#include <cstdlib>
+#include <new>
 #include <dirent.h>
 #include <fcntl.h>
 #include <memory>
@@ -510,6 +513,33 @@ bool send_client_token_if_needed(int fd, uint64_t *tok_serial, uint32_t *imp_lev
 }
 
 /* ------------------------------------------------------------------ the server */
+
+template <class U>
+struct PreallocCbAlloc {
+    using value_type = U;
+    void *cb = nullptr;
+    explicit PreallocCbAlloc(void *p) noexcept : cb(p) {}
+    template <class V> PreallocCbAlloc(const PreallocCbAlloc<V> &o) noexcept : cb(o.cb) {}
+    U *allocate(size_t n) noexcept
+    {
+        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64B");
+        static_assert(alignof(U) <= alignof(std::max_align_t), "shared_ptr control block exceeds max_align_t");
+        if (n != 1) return nullptr;
+        return static_cast<U *>(cb);
+    }
+    void deallocate(U *p, size_t) noexcept { std::free(p); }
+    template <class V> bool operator==(const PreallocCbAlloc<V> &o) const noexcept { return cb == o.cb; }
+    template <class V> bool operator!=(const PreallocCbAlloc<V> &o) const noexcept { return cb != o.cb; }
+};
+template <class T, class... Args>
+static std::shared_ptr<T> try_shared(Args &&...args)
+{
+    void *cb = std::malloc(64);
+    if (!cb) return {};
+    T *raw = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!raw) { std::free(cb); return {}; }
+    return std::shared_ptr<T>(raw, std::default_delete<T>{}, PreallocCbAlloc<char>(cb));
+}
 
 struct Itf {
     const RPC_INTERFACE_ *spec;
@@ -1795,7 +1825,8 @@ static LONG register_if(const RPC_INTERFACE_ *spec, const GUID *mgr, void *epv, 
     i.flags = flags;
     i.callback = cb;
     i.max_size = max_size;
-    i.calls = std::make_shared<int>(0);
+    i.calls = try_shared<int>(0);
+    if (!i.calls) return RPC_S_OUT_OF_MEMORY;
     i.sd = std::move(sd);
     itfs->push_back(std::move(i));
     return 0;

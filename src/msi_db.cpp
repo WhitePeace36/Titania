@@ -15,6 +15,8 @@
 #include "util/str_conv.h"
 #include "util/save_beside.h"
 #include <algorithm>
+#include <cstddef>
+#include <cstdlib>
 #include <new>
 #include <tuple>
 #include <fcntl.h>
@@ -23,6 +25,35 @@
 #include <unistd.h>
 
 namespace msi {
+
+namespace {
+template <class U>
+struct PreallocCbAlloc {
+    using value_type = U;
+    void *cb = nullptr;
+    explicit PreallocCbAlloc(void *p) noexcept : cb(p) {}
+    template <class V> PreallocCbAlloc(const PreallocCbAlloc<V> &o) noexcept : cb(o.cb) {}
+    U *allocate(size_t n) noexcept
+    {
+        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64B");
+        static_assert(alignof(U) <= alignof(std::max_align_t), "shared_ptr control block exceeds max_align_t");
+        if (n != 1) return nullptr;
+        return static_cast<U *>(cb);
+    }
+    void deallocate(U *p, size_t) noexcept { std::free(p); }
+    template <class V> bool operator==(const PreallocCbAlloc<V> &o) const noexcept { return cb == o.cb; }
+    template <class V> bool operator!=(const PreallocCbAlloc<V> &o) const noexcept { return cb != o.cb; }
+};
+template <class T, class... Args>
+std::shared_ptr<T> try_shared(Args &&...args)
+{
+    void *cb = std::malloc(64);
+    if (!cb) return {};
+    T *raw = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!raw) { std::free(cb); return {}; }
+    return std::shared_ptr<T>(raw, std::default_delete<T>{}, PreallocCbAlloc<char>(cb));
+}
+} // namespace
 
 /* ================================================================== strings */
 
@@ -873,7 +904,8 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
         codepage = 0;
         strings.assign(5, ustr());   /* 0: header; 1..4: reserved bootstrap slots (Win11 _StringPool layout) */
         str_ids.clear();
-        suminfo = std::make_shared<SummaryInfo>();
+        suminfo = try_shared<SummaryInfo>();
+        if (!suminfo) return 14 /* ERROR_OUTOFMEMORY */;
         /* {000C1084-0000-0000-C000-000000000046}: an installer package */
         static const uint8_t pkg[16] = { 0x84, 0x10, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 };
         memcpy(clsid, pkg, 16);
@@ -955,7 +987,8 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
     /* table data is read on first use */
     tstream_index = tstreams;
     auto si = stored_streams.find(SUMINFO_NAME);
-    suminfo = std::make_shared<SummaryInfo>();
+    suminfo = try_shared<SummaryInfo>();
+    if (!suminfo) return 14 /* ERROR_OUTOFMEMORY */;
     if (si != stored_streams.end()) {
         std::vector<uint8_t> d;
         if (stg.read_stream(si->second, d)) suminfo->load(d);
@@ -970,12 +1003,14 @@ Table *Database::table(const ustr &name)
     if (memory_only && (name == u"_Streams" || name == u"_Storages")) return nullptr;
     if (virtual_table(name)) {
         /* virtual tables, rebuilt on each use */
-        auto t = std::make_unique<Table>();
+        std::unique_ptr<Table> t(new (std::nothrow) Table());
+        if (!t) return nullptr;
         t->name = name;
         t->temporary = true;
         if (name == u"#_FolderCache") {
             t->cols = { { u"FolderId", T_VALID | T_STRING | T_KEY | 72 }, { u"FolderPath", T_VALID | T_STRING | 0 } };
-            auto r = std::make_shared<Row>();
+            auto r = try_shared<Row>();
+            if (!r) return nullptr;
             r->v = { Field::of(ustr(u"WindowsFolder")), Field::of(ustr(u"C:\\windows\\")) };
             t->rows.push_back(r);
         } else if (name == u"_Property") {
@@ -983,7 +1018,8 @@ Table *Database::table(const ustr &name)
             std::vector<std::pair<ustr, ustr>> kv;
             pkg_props_cb(kv);
             for (auto &pr : kv) {
-                auto r = std::make_shared<Row>();
+                auto r = try_shared<Row>();
+                if (!r) return nullptr;
                 r->v = { Field::of(pr.first), Field::of(pr.second) };
                 t->rows.push_back(r);
             }
@@ -998,12 +1034,12 @@ Table *Database::table(const ustr &name)
             std::stable_sort(names.begin(), names.end(), [&](const ustr &a, const ustr &b) {
                 return intern(a) < intern(b);
             });
-            for (auto &n : names) { auto r = std::make_shared<Row>(); r->v = { Field::of(n) }; t->rows.push_back(r); }
+            for (auto &n : names) { auto r = try_shared<Row>(); if (!r) return nullptr; r->v = { Field::of(n) }; t->rows.push_back(r); }
             if (pkg_props_cb && std::find(names.begin(), names.end(), u"_Property") == names.end()) {
-                auto r = std::make_shared<Row>(); r->v = { Field::of(ustr(u"_Property")) }; t->rows.push_back(r);
+                auto r = try_shared<Row>(); if (!r) return nullptr; r->v = { Field::of(ustr(u"_Property")) }; t->rows.push_back(r);
             }
             if (memory_only && std::find(names.begin(), names.end(), u"#_FolderCache") == names.end()) {
-                auto r = std::make_shared<Row>(); r->v = { Field::of(ustr(u"#_FolderCache")) }; t->rows.push_back(r);
+                auto r = try_shared<Row>(); if (!r) return nullptr; r->v = { Field::of(ustr(u"#_FolderCache")) }; t->rows.push_back(r);
             }
         } else if (name == u"_Columns") {
             t->cols = { { u"Table", T_VALID | T_STRING | T_KEY | 64 }, { u"Number", T_VALID | T_KEY | 2 }, { u"Name", T_VALID | T_STRING | 64 }, { u"Type", T_VALID | 2 } };
@@ -1018,7 +1054,8 @@ Table *Database::table(const ustr &name)
                 int colnum = 1;
                 for (size_t i = 0; i < x->cols.size(); i++) {
                     if (x->cols[i].type & T_TEMPORARY) continue;
-                    auto r = std::make_shared<Row>();
+                    auto r = try_shared<Row>();
+                    if (!r) return nullptr;
                     r->v = { Field::of(n), Field::of(colnum++), Field::of(x->cols[i].name), Field::of(x->cols[i].type) };
                     t->rows.push_back(r);
                 }
@@ -1030,10 +1067,10 @@ Table *Database::table(const ustr &name)
                 (suminfo && !suminfo->props.empty())) {
                 if (!std::count(names.begin(), names.end(), SUMINFO_NAME)) names.push_back(SUMINFO_NAME);
             }
-            for (auto &n : names) { auto r = std::make_shared<Row>(); r->v = { Field::of(n), Field() }; r->v[1].k = Field::STR; r->v[1].s = n; t->rows.push_back(r); }
+            for (auto &n : names) { auto r = try_shared<Row>(); if (!r) return nullptr; r->v = { Field::of(n), Field() }; r->v[1].k = Field::STR; r->v[1].s = n; t->rows.push_back(r); }
         } else {
             t->cols = { { u"Name", T_VALID | T_STRING | T_KEY | 62 }, { u"Data", T_VALID | T_STRING | T_NULLABLE } };
-            for (auto &n : storage_names()) { auto r = std::make_shared<Row>(); r->v = { Field::of(n), Field() }; r->v[1].k = Field::STORAGE; r->v[1].s = n; t->rows.push_back(r); }
+            for (auto &n : storage_names()) { auto r = try_shared<Row>(); if (!r) return nullptr; r->v = { Field::of(n), Field() }; r->v[1].k = Field::STORAGE; r->v[1].s = n; t->rows.push_back(r); }
         }
         Table *p = t.get();
         virtuals[name] = std::move(t);
@@ -1043,7 +1080,8 @@ Table *Database::table(const ustr &name)
     if (it != tables.end()) return it->second.get();
     auto ci = columns.find(name);
     if (ci == columns.end()) return nullptr;
-    auto t = std::make_unique<Table>();
+    std::unique_ptr<Table> t(new (std::nothrow) Table());
+    if (!t) return nullptr;
     t->name = name;
     t->cols = ci->second;
     auto ti = tstream_index.find(name);
@@ -1062,7 +1100,7 @@ Table *Database::table(const ustr &name)
         size_t nrows = rs ? d.size() / rs : 0;
         if (nrows > MAX_TABLE_ROWS) return nullptr;
         t->rows.reserve(nrows);
-        for (size_t r = 0; r < nrows; r++) { auto row = std::make_shared<Row>(); row->v.resize(t->cols.size()); t->rows.push_back(row); }
+        for (size_t r = 0; r < nrows; r++) { auto row = try_shared<Row>(); if (!row) return nullptr; row->v.resize(t->cols.size()); t->rows.push_back(row); }
         size_t base = 0;
         for (size_t c = 0; c < t->cols.size(); c++) {
             int type = t->cols[c].type;
@@ -1136,19 +1174,22 @@ std::shared_ptr<Blob> Database::stream(const ustr &name)
     auto n = new_streams.find(name);
     if (n != new_streams.end()) return track(n->second);
     if (name == SUMINFO_NAME && suminfo && !suminfo->props.empty()) {
-        auto b = std::make_shared<Blob>();
+        auto b = try_shared<Blob>();
+        if (!b) return nullptr;
         b->data = suminfo->save();
         return track(b);
     }
     auto x = ext_streams.find(name);
     if (x != ext_streams.end()) {
-        auto b = std::make_shared<Blob>();
+        auto b = try_shared<Blob>();
+        if (!b) return nullptr;
         if (!x->second.owner->stg.read_stream(x->second.idx, b->data)) return nullptr;
         return track(b);
     }
     auto s = stored_streams.find(name);
     if (s == stored_streams.end() || std::count(deleted_streams.begin(), deleted_streams.end(), name)) return nullptr;
-    auto b = std::make_shared<Blob>();
+    auto b = try_shared<Blob>();
+    if (!b) return nullptr;
     if (!stg.read_stream(s->second, b->data)) return nullptr;
     return track(b);
 }
@@ -1332,7 +1373,8 @@ UINT Database::commit()
     for (auto &n : storage_names()) {
         auto it = new_storages.find(n);
         if (it != new_storages.end()) {
-            auto s = std::make_unique<Storage>();
+            std::unique_ptr<Storage> s(new (std::nothrow) Storage());
+            if (!s) return 14 /* ERROR_OUTOFMEMORY */;
             if (!it->second || !s->open_mem(it->second->data.data(), it->second->data.size())) return E_FUNCTION_FAILED;
             subs.push_back({ n, s.get(), 0 });
             opened_subs.push_back(std::move(s));
@@ -1457,8 +1499,10 @@ struct Parser {
     std::unique_ptr<Expr> make_expr()
     {
         if (nodes >= MAX_EXPR_NODES) return nullptr;
+        std::unique_ptr<Expr> e(new (std::nothrow) Expr());
+        if (!e) return nullptr;
         nodes++;
-        return std::make_unique<Expr>();
+        return e;
     }
     const Token &peek() { return t[p]; }
     bool kw(const char *k)
@@ -2089,7 +2133,8 @@ void commit_streams(Database *db, Table *t, Row &r)
 
 UINT sql_prepare(Database *db, const ustr &sql, std::shared_ptr<Query> &q)
 {
-    q = std::make_shared<Query>();
+    q = try_shared<Query>();
+    if (!q) return 14 /* ERROR_OUTOFMEMORY */;
     Parser ps;
     ps.q = q.get();
     if (!tokenize(sql, ps.t) || !ps.parse()) return E_BAD_QUERY_SYNTAX;
@@ -2250,7 +2295,8 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
         }
         if (t->temporary && (t->name == u"_Tables" || t->name == u"_Columns")) return E_FUNCTION_FAILED;
         if (db->read_only && !q.temporary && !t->temporary) return E_FUNCTION_FAILED;   /* Win11: only TEMPORARY rows */
-        auto r = std::make_shared<Row>();
+        auto r = try_shared<Row>();
+        if (!r) return 14 /* ERROR_OUTOFMEMORY */;
         r->v.resize(t->cols.size());
         for (size_t i = 0; i < q.ins_cols.size(); i++) {
             UINT e = store_field(db, t, *r, q.ins_cols[i].ci, param_or_const(q.values[i].get(), params));
@@ -2349,7 +2395,8 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
     case Query::CREATE: {
         const ustr &n = q.from[0];
         if (db->table(n)) return E_BAD_QUERY_SYNTAX;
-        auto t = std::make_unique<Table>();
+        std::unique_ptr<Table> t(new (std::nothrow) Table());
+        if (!t) return 14 /* ERROR_OUTOFMEMORY */;
         t->name = n;
         t->cols = q.create;
         bool all_temp = true;
@@ -2598,7 +2645,8 @@ UINT view_modify(View *v, int mode, Record *rec)
             return ERROR_SUCCESS;
         }
         if (mode == 4 && (db->virtual_table(t->name) || !own_row())) return E_FUNCTION_FAILED;   /* REPLACE: a fetched record (Win11 26100) */
-        auto r = std::make_shared<Row>();
+        auto r = try_shared<Row>();
+        if (!r) return 14 /* ERROR_OUTOFMEMORY */;
         r->v.resize(t->cols.size());
         if (to_row(*r)) return E_FUNCTION_FAILED;
         auto old = t->find(keys_of(*r));

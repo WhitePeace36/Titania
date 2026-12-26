@@ -21,7 +21,11 @@
 #include "util/unwind_undo.h"
 #include <pthread.h>
 #include <string.h>
+#include <cstddef>
+#include <cstdlib>
 #include <map>
+#include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -32,6 +36,33 @@ using cfb::ustr;
 template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 
 namespace {
+
+template <class U>
+struct PreallocCbAlloc {
+    using value_type = U;
+    void *cb = nullptr;
+    explicit PreallocCbAlloc(void *p) noexcept : cb(p) {}
+    template <class V> PreallocCbAlloc(const PreallocCbAlloc<V> &o) noexcept : cb(o.cb) {}
+    U *allocate(size_t n) noexcept
+    {
+        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64B");
+        static_assert(alignof(U) <= alignof(std::max_align_t), "shared_ptr control block exceeds max_align_t");
+        if (n != 1) return nullptr;
+        return static_cast<U *>(cb);
+    }
+    void deallocate(U *p, size_t) noexcept { std::free(p); }
+    template <class V> bool operator==(const PreallocCbAlloc<V> &o) const noexcept { return cb == o.cb; }
+    template <class V> bool operator!=(const PreallocCbAlloc<V> &o) const noexcept { return cb != o.cb; }
+};
+template <class T, class... Args>
+std::shared_ptr<T> try_shared(Args &&...args)
+{
+    void *cb = std::malloc(64);
+    if (!cb) return {};
+    T *raw = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!raw) { std::free(cb); return {}; }
+    return std::shared_ptr<T>(raw, std::default_delete<T>{}, PreallocCbAlloc<char>(cb));
+}
 
 TT_GUID(FMTID_SummaryInformation_, 0xF29F85E0, 0x4FF9, 0x1068, 0xAB, 0x91, 0x08, 0x00, 0x2B, 0x27, 0xB3, 0xD9);
 TT_GUID(FMTID_DocSummaryInformation_, 0xD5CDD502, 0x2E9C, 0x101B, 0x93, 0x97, 0x08, 0x00, 0x2B, 0x2C, 0xF9, 0xAE);
@@ -945,9 +976,11 @@ public:
             if (x.first == PID_BEHAVIOR) { if (v.u16() == VT_UI4) { v.u16(); if (v.u32() & 1) flags |= PROPSETFLAG_CASE_SENSITIVE; } continue; }
             PV val;
             if (!get_value(v, val, cp, 0)) return cfb::STG_E_INVALIDHEADER;
+            auto owned = try_shared<OwnedPV>(val);
+            if (!owned) { pv_clear(&val); return E_OUTOFMEMORY; }
             auto it = props.find(x.first);
             if (it != props.end() && defer) defer->push_back(std::move(it->second));
-            props[x.first] = std::make_shared<OwnedPV>(val);
+            props[x.first] = std::move(owned);
         }
         rebuild_name_index();
         return S_OK;
@@ -1206,7 +1239,9 @@ public:
             PV c{};
             HRESULT hr = pv_copy(&c, &v);
             if (hr < 0) return hr;
-            staged_objs[i] = std::make_shared<OwnedPV>(c);
+            auto owned = try_shared<OwnedPV>(c);
+            if (!owned) { pv_clear(&c); return E_OUTOFMEMORY; }
+            staged_objs[i] = std::move(owned);
         }
         std::vector<std::shared_ptr<OwnedPV>> to_clear;
         HRESULT res = S_OK;
@@ -1405,9 +1440,11 @@ public:
         {
             tt::CallLock l(&lock);
             if (reverted()) return cfb::STG_E_REVERTED;
+            auto items = try_shared<std::vector<PropEnum::Item>>();
+            if (!items) return E_OUTOFMEMORY;
             e = new (std::nothrow) PropEnum();
             if (!e) return E_OUTOFMEMORY;
-            e->items = std::make_shared<std::vector<PropEnum::Item>>();
+            e->items = std::move(items);
             for (auto &p : props) {
                 auto it = names.find(p.first);
                 e->items->push_back({ it == names.end() ? ustr() : it->second, it != names.end(), p.first, p.second->v.vt });
@@ -1743,7 +1780,8 @@ public:
         if (hr < 0 || !e) return hr < 0 ? hr : E_FAIL;
         tt::UnwindUndo e_u(e, unwind_release_unk);
         if (!tt_probe_com_slots(e, {2, 3}, false)) { e_u.end(); tt::com_release_safe(e); return E_POINTER; }
-        auto items = std::make_shared<std::vector<STATPROPSETSTG_>>();
+        auto items = try_shared<std::vector<STATPROPSETSTG_>>();
+        if (!items) { e_u.end(); tt::com_release_safe(e); return E_OUTOFMEMORY; }
         STATSTG st;
         ULONG got;
         for (;;) {

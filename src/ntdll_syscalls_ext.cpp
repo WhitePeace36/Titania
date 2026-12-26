@@ -49,6 +49,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <dirent.h>
@@ -191,6 +193,35 @@ DWORD tt_port_rights(DWORD access)
     if (access & 0x02000000u /* MAXIMUM_ALLOWED */) r |= tt_alpc::PORT_ALL_ACCESS;
     return r ? r : 0x00800000u; /* TT_ACCESS_NONE */
 }
+
+namespace {
+template <class U>
+struct PreallocCbAlloc {
+    using value_type = U;
+    void *cb = nullptr;
+    explicit PreallocCbAlloc(void *p) noexcept : cb(p) {}
+    template <class V> PreallocCbAlloc(const PreallocCbAlloc<V> &o) noexcept : cb(o.cb) {}
+    U *allocate(size_t n) noexcept
+    {
+        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64B");
+        static_assert(alignof(U) <= alignof(std::max_align_t), "shared_ptr control block exceeds max_align_t");
+        if (n != 1) return nullptr;
+        return static_cast<U *>(cb);
+    }
+    void deallocate(U *p, size_t) noexcept { std::free(p); }
+    template <class V> bool operator==(const PreallocCbAlloc<V> &o) const noexcept { return cb == o.cb; }
+    template <class V> bool operator!=(const PreallocCbAlloc<V> &o) const noexcept { return cb != o.cb; }
+};
+template <class T, class... Args>
+std::shared_ptr<T> try_shared(Args &&...args)
+{
+    void *cb = std::malloc(64);
+    if (!cb) return {};
+    T *raw = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!raw) { std::free(cb); return {}; }
+    return std::shared_ptr<T>(raw, std::default_delete<T>{}, PreallocCbAlloc<char>(cb));
+}
+} // namespace
 
 namespace tt_alpc {
 
@@ -533,7 +564,8 @@ NTSTATUS create_port_common(HANDLE *out, const OA_ *oa, SIZE_T max_conn, SIZE_T 
     std::vector<BYTE> sd;
     if ((st = tt_sd_for_new(oa_copy.SecurityDescriptor, TT_OBJ_CUSTOM, KIND_PORT_CONN, &sd))) return st;
 
-    auto ch = std::make_shared<PortChannel>();
+    auto ch = try_shared<PortChannel>();
+    if (!ch) return ST_NO_MEMORY;
     ch->sd = std::move(sd);
     ch->is_alpc = is_alpc;
     ch->is_conn_port = true;
@@ -612,7 +644,8 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
     std::shared_ptr<PortChannel> srv;
     if ((st = lookup_named_port(name, srv))) { trace_port_fail(st); return st; }
 
-    auto client_ch = std::make_shared<PortChannel>();
+    auto client_ch = try_shared<PortChannel>();
+    if (!client_ch) { trace_port_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
     client_ch->is_alpc = true;
     client_ch->port_flags = pa.Flags;
     client_ch->server = srv;
@@ -738,7 +771,8 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
     std::shared_ptr<PortChannel> srv;
     if ((st = lookup_named_port(name, srv))) { trace_lpc_fail(st); return st; }
 
-    auto client_ch = std::make_shared<PortChannel>();
+    auto client_ch = try_shared<PortChannel>();
+    if (!client_ch) { trace_lpc_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
     client_ch->server = srv;
     client_ch->max_msg_len = srv->max_msg_len;
     ULONG mid = __atomic_fetch_add(&g_next_msg_id, 1, __ATOMIC_RELAXED);
@@ -874,7 +908,11 @@ static WINAPI NTSTATUS tt_NtAcceptConnectPort(HANDLE *out, ULONG_PTR port_ctx, P
         return ST_OK;
     }
 
-    auto server_comm = std::make_shared<PortChannel>();
+    auto server_comm = try_shared<PortChannel>();
+    if (!server_comm) {
+        reject_client();
+        return ST_NO_MEMORY;
+    }
     server_comm->port_context = port_ctx;
     server_comm->max_msg_len = srv->max_msg_len;
     server_comm->peer = client_ch;
@@ -1223,7 +1261,11 @@ static WINAPI NTSTATUS tt_NtAlpcAcceptConnectPort(HANDLE *out, HANDLE conn_port,
         return ST_OK;
     }
 
-    auto server_comm = std::make_shared<PortChannel>();
+    auto server_comm = try_shared<PortChannel>();
+    if (!server_comm) {
+        reject_client();
+        return ST_NO_MEMORY;
+    }
     server_comm->is_alpc = true;
     server_comm->port_context = (ULONG_PTR)port_ctx;
     server_comm->max_msg_len = srv->max_msg_len;

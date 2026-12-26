@@ -32,6 +32,7 @@
 #include "util/guest_probe.h"
 #include "util/take_msg.h"
 #include "util/unwind_undo.h"
+#include <new>
 #include <vector>
 
 using namespace tt_ui;
@@ -613,7 +614,12 @@ bool add_buttons(toolbar *t, int at, int n, const BYTE *src, bool ansi)
         if (is_sep(b)) {   /* Win11 26100: a separator keeps no string; a <= 0 width becomes the default */
             if (b.image <= 0) b.image = SEPARATOR_WIDTH;
             b.str = -1;
-        } else if (tb.iString != -1 && (ULONG_PTR)tb.iString >= 0x10000) { b.text = std::make_unique<std::u16string>(tb_text_in((const void *)tb.iString, ansi)); need_recalc = true; }
+        } else if (tb.iString != -1 && (ULONG_PTR)tb.iString >= 0x10000) {
+            std::unique_ptr<std::u16string> txt(new (std::nothrow) std::u16string(tb_text_in((const void *)tb.iString, ansi)));
+            if (!txt) { t->buttons.erase(t->buttons.begin() + at, t->buttons.begin() + at + k); return false; }
+            b.text = std::move(txt);
+            need_recalc = true;
+        }
         else { b.str = tb.iString; }
         t->buttons.insert(t->buttons.begin() + at + k, std::move(b));
     }
@@ -877,6 +883,11 @@ LRESULT set_button_info(toolbar *t, WPARAM id, const TBBUTTONINFO_ *bi, bool ans
     if ((snap.dwMask & TBIF_COMMAND) && (i = set_id(t, i, snap.idCommand)) < 0) return TRUE;
     if (t->dead || i >= (int)t->buttons.size()) return TRUE;
     button &b = t->buttons[(size_t)i];
+    std::unique_ptr<std::u16string> new_text;
+    if ((snap.dwMask & TBIF_TEXT) && snap.pszText && snap.pszText != LPSTR_TEXTCALLBACK_) {
+        new_text.reset(new (std::nothrow) std::u16string(tb_text_in(snap.pszText, ansi)));
+        if (!new_text) return FALSE;
+    }
     bool relayout_needed = false;
     if (snap.dwMask & TBIF_IMAGE) b.image = snap.iImage;
     if (snap.dwMask & TBIF_LPARAM) b.data = snap.lParam;
@@ -885,7 +896,7 @@ LRESULT set_button_info(toolbar *t, WPARAM id, const TBBUTTONINFO_ *bi, bool ans
     if (snap.dwMask & TBIF_STYLE) { b.style = snap.fsStyle; relayout_needed = true; }
     if (snap.dwMask & TBIF_TEXT) {
         if (snap.pszText == LPSTR_TEXTCALLBACK_ || !snap.pszText) { b.text.reset(); b.str = -1; }
-        else b.text = std::make_unique<std::u16string>(tb_text_in(snap.pszText, ansi));
+        else b.text = std::move(new_text);
         relayout_needed = true;
     }
     if (relayout_needed) relayout(t); else invalidate_button(t, i);

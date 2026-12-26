@@ -30,8 +30,11 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <algorithm>
+#include <cstddef>
+#include <cstdlib>
 #include <list>
 #include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -717,19 +720,47 @@ void *storage_vtbl;
 pthread_mutex_t live_storage_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<const void *, Storage *> live_storages;
 
+template <class U>
+struct PreallocCbAlloc {
+    using value_type = U;
+    void *cb = nullptr;
+    explicit PreallocCbAlloc(void *p) noexcept : cb(p) {}
+    template <class V> PreallocCbAlloc(const PreallocCbAlloc<V> &o) noexcept : cb(o.cb) {}
+    U *allocate(size_t n) noexcept
+    {
+        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64B");
+        static_assert(alignof(U) <= alignof(std::max_align_t), "shared_ptr control block exceeds max_align_t");
+        if (n != 1) return nullptr;
+        return static_cast<U *>(cb);
+    }
+    void deallocate(U *p, size_t) noexcept { std::free(p); }
+    template <class V> bool operator==(const PreallocCbAlloc<V> &o) const noexcept { return cb == o.cb; }
+    template <class V> bool operator!=(const PreallocCbAlloc<V> &o) const noexcept { return cb != o.cb; }
+};
+template <class T, class... Args>
+static std::shared_ptr<T> try_shared(Args &&...args)
+{
+    void *cb = std::malloc(64);
+    if (!cb) return {};
+    T *raw = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!raw) { std::free(cb); return {}; }
+    return std::shared_ptr<T>(raw, std::default_delete<T>{}, PreallocCbAlloc<char>(cb));
+}
+
 class Storage final : public IStorage {
     LONG refs_ = 1;
 public:
     Doc *doc;
     ElemRef e;                          /* where it is in the parent's view (a root: the file, node 0) */
-    std::shared_ptr<Scope> me = std::make_shared<Scope>();
+    std::shared_ptr<Scope> me;
     DWORD mode;
     bool root;
     /* the view children live in */
     cfb::Tree *vt = nullptr;
     uint32_t vn = 0;
 
-    Storage(Doc *d, const ElemRef &r, DWORD m, bool is_root, std::unique_ptr<cfb::Overlay> ov) : doc(d), e(r), mode(m), root(is_root)
+    Storage(Doc *d, const ElemRef &r, DWORD m, bool is_root, std::unique_ptr<cfb::Overlay> ov, std::shared_ptr<Scope> sc)
+        : doc(d), e(r), me(std::move(sc)), mode(m), root(is_root)
     {
         __atomic_store_n(&storage_vtbl, *(void **)static_cast<IStorage *>(this), __ATOMIC_RELEASE);
         doc->ref();
@@ -741,12 +772,14 @@ public:
     }
     static Storage *create(Doc *d, const ElemRef &r, DWORD m, bool is_root)
     {
+        auto sc = try_shared<Scope>();
+        if (!sc) return nullptr;
         std::unique_ptr<cfb::Overlay> ov;
         if (m & STGM_TRANSACTED) {
             ov.reset(new (std::nothrow) cfb::Overlay(r.tree, r.node));
             if (!ov) return nullptr;
         }
-        return new (std::nothrow) Storage(d, r, m, is_root, std::move(ov));
+        return new (std::nothrow) Storage(d, r, m, is_root, std::move(ov), std::move(sc));
     }
     void publish()
     {
@@ -1405,9 +1438,10 @@ public:
         if (!valid()) return cfb::STG_E_REVERTED;
         if (!(mode & STGM_TRANSACTED)) return S_OK;
         /* objects opened below are reverted: a new scope for the new view */
+        std::shared_ptr<Scope> fresh = try_shared<Scope>();
+        if (!fresh) return cfb::STG_E_INSUFFICIENTMEMORY;
         std::unique_ptr<cfb::Overlay> ov = std::move(me->ov);
         me->alive = false;
-        std::shared_ptr<Scope> fresh = std::make_shared<Scope>();
         fresh->up = me->up;
         fresh->at_tree = me->at_tree; fresh->at_node = me->at_node;
         fresh->ov = std::move(ov);

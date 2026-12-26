@@ -22,10 +22,13 @@
 #include "util/unwind_undo.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdlib>
 #include <deque>
 #include <errno.h>
 #include <limits.h>
 #include <memory>
+#include <new>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -409,6 +412,33 @@ static std::u16string get_system_packages_base()
     return tt_utf8_to_u16(base);
 }
 
+template <class U>
+struct PreallocCbAlloc {
+    using value_type = U;
+    void *cb = nullptr;
+    explicit PreallocCbAlloc(void *p) noexcept : cb(p) {}
+    template <class V> PreallocCbAlloc(const PreallocCbAlloc<V> &o) noexcept : cb(o.cb) {}
+    U *allocate(size_t n) noexcept
+    {
+        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64B");
+        static_assert(alignof(U) <= alignof(std::max_align_t), "shared_ptr control block exceeds max_align_t");
+        if (n != 1) return nullptr;
+        return static_cast<U *>(cb);
+    }
+    void deallocate(U *p, size_t) noexcept { std::free(p); }
+    template <class V> bool operator==(const PreallocCbAlloc<V> &o) const noexcept { return cb == o.cb; }
+    template <class V> bool operator!=(const PreallocCbAlloc<V> &o) const noexcept { return cb != o.cb; }
+};
+template <class T, class... Args>
+static std::shared_ptr<T> try_shared(Args &&...args)
+{
+    void *cb = std::malloc(64);
+    if (!cb) return {};
+    T *raw = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!raw) { std::free(cb); return {}; }
+    return std::shared_ptr<T>(raw, std::default_delete<T>{}, PreallocCbAlloc<char>(cb));
+}
+
 static std::shared_ptr<StateRepo> get_or_create_repo_locked(const std::u16string &user_sid,
                                                             const std::u16string &pkg_family)
 {
@@ -438,7 +468,8 @@ static std::shared_ptr<StateRepo> get_or_create_repo_locked(const std::u16string
         if (g_state_repos.size() >= MAX_STATE_REPOS_KB3) return nullptr;
     }
 
-    auto repo = std::make_shared<StateRepo>();
+    auto repo = try_shared<StateRepo>();
+    if (!repo) return nullptr;
     repo->repo_key = key;
     repo->user_sid = user_sid;
     repo->pkg_family = pkg_family;
@@ -514,7 +545,8 @@ static std::shared_ptr<StateContainerNode> get_root_container_locked(StateRepo &
     }
     if (!create) return nullptr;
     if (repo.total_containers >= MAX_CONTAINERS_PER_REPO) return nullptr;
-    auto node = std::make_shared<StateContainerNode>();
+    auto node = try_shared<StateContainerNode>();
+    if (!node) return nullptr;
     node->orig_name = u"";
     node->depth = 0;
     repo.roots.emplace(location, node);
@@ -1036,7 +1068,11 @@ static HANDLE open_or_create_subpath_locked(std::shared_ptr<StateRepo> repo,
                 *err_out = ERR_OUTOFMEMORY_KB3;
                 return nullptr;
             }
-            auto child = std::make_shared<StateContainerNode>();
+            auto child = try_shared<StateContainerNode>();
+            if (!child) {
+                *err_out = ERR_OUTOFMEMORY_KB3;
+                return nullptr;
+            }
             child->orig_name = segs[i];
             child->depth = cur->depth + 1;
             cur->children.emplace(key, child);
@@ -2275,14 +2311,16 @@ static WINAPI HRESULT tt_BemCreateReference(const GUID *iid, void *interface_ins
     if (!tt_probe_read_val(iid, &gid)) return HR_E_POINTER_KB3;
     if (free_callback && !tt_probe_read((const void *)free_callback, 1)) return HR_E_POINTER_KB3;
 
-    tt::ScopedLock lk(g_bem_mu);
-    uint16_t slot = 0, gen = 0;
-    if (!alloc_slot_locked(g_bem_refs, g_bem_refs_free, MAX_BEM_REFS_KB3, slot, gen)) return HR_E_OUTOFMEM_KB3;
-    auto target = std::make_shared<BemRefTarget>();
+    auto target = try_shared<BemRefTarget>();
+    if (!target) return HR_E_OUTOFMEM_KB3;
     target->iid = gid;
     target->iface = interface_instance;
     target->free_cb = free_callback;
     target->refs = 1;
+
+    tt::ScopedLock lk(g_bem_mu);
+    uint16_t slot = 0, gen = 0;
+    if (!alloc_slot_locked(g_bem_refs, g_bem_refs_free, MAX_BEM_REFS_KB3, slot, gen)) return HR_E_OUTOFMEM_KB3;
     g_bem_refs[slot].target = std::move(target);
     void *h = (void *)encode_handle(TAG_BEM_REF_KB3, gen, slot);
     lk.unlock();
