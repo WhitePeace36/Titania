@@ -5266,6 +5266,7 @@ public:
         auto *st = new (std::nothrow) CondArrayState();
         if (!st) return E_OUTOFMEMORY;
         tt::UnwindUndo guard(st, CondArrayState::cleanup);
+        bool oom = false;
         if (cnt > 0) {
             IUnknown **data = nullptr;
             if (sa_access(sa, (void **)&data) < 0 || !data || !tt_mem_readable(data, bytes)) {
@@ -5283,16 +5284,15 @@ public:
                 if (qhr == S_OK && tt_probe_com_iface(ci, 3, true)) {
                     if (!st->v.append(&ci, sizeof ci)) {
                         tt::com_release_safe(ci);
-                        CondArrayState::cleanup(st);
-                        guard.end();
-                        return E_OUTOFMEMORY;
+                        oom = true;
+                        break;
                     }
                 }
             }
             st->sa = nullptr;
             sa_unaccess(sa);
         }
-        auto *res = new (std::nothrow) MultiCond(AdoptTag{});
+        auto *res = oom ? nullptr : new (std::nothrow) MultiCond(AdoptTag{});
         if (!res) {
             size_t n = st->v.size() / sizeof(IUIAutomationCondition_ *);
             auto *arr = reinterpret_cast<IUIAutomationCondition_ *const *>(st->v.data());
