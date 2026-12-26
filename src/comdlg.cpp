@@ -12,6 +12,7 @@
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/code_ptr.h"
 #include "util/host_name.h"
 #include "util/win_path.h"
@@ -531,7 +532,7 @@ struct MinFolderView2_cd final : public tt::IUnknown {
                         if (full.back() != '\\' && full.back() != '/') full.push_back('\\');
                         full += fd.name;
                         found.push_back(std::move(full));
-                    } while (found.size() < 4096 && fnf(h, &fd));
+                    } while (fnf(h, &fd));
                     fc(h);
                 }
             }
@@ -1021,27 +1022,26 @@ std::vector<std::pair<wstr, wstr>> filter_pairs(const void *p, bool wide)
 {
     std::vector<std::pair<wstr, wstr>> out;
     if (!p) return out;
-    size_t total = 0;
     if (wide) {
         const WCHAR *s = (const WCHAR *)p;
-        while (out.size() < 4096 && total < 65536 && tt_mem_readable(s, sizeof(WCHAR)) && *s) {
+        while (tt_mem_readable(s, sizeof(WCHAR)) && *s) {
             size_t n1 = 0, n2 = 0;
-            if (!tt_safe_cwcsnlen(s, 65536 - total, &n1)) break;
-            wstr n(s, n1); s += n1 + 1; total += n1 + 1;
-            if (total >= 65536 || !tt_mem_readable(s, sizeof(WCHAR)) || !*s) break;
-            if (!tt_safe_cwcsnlen(s, 65536 - total, &n2)) break;
-            wstr sp(s, n2); s += n2 + 1; total += n2 + 1;
+            if (!tt_peek_len(s, &n1)) break;
+            wstr n(s, n1); s += n1 + 1;
+            if (!tt_mem_readable(s, sizeof(WCHAR)) || !*s) break;
+            if (!tt_peek_len(s, &n2)) break;
+            wstr sp(s, n2); s += n2 + 1;
             out.push_back({ std::move(n), std::move(sp) });
         }
     } else {
         const char *s = (const char *)p;
-        while (out.size() < 4096 && total < 65536 && tt_mem_readable(s, 1) && *s) {
+        while (tt_mem_readable(s, 1) && *s) {
             size_t n1 = 0, n2 = 0;
-            if (!tt_safe_cstrnlen(s, 65536 - total, &n1)) break;
-            std::string n(s, n1); s += n1 + 1; total += n1 + 1;
-            if (total >= 65536 || !tt_mem_readable(s, 1) || !*s) break;
-            if (!tt_safe_cstrnlen(s, 65536 - total, &n2)) break;
-            std::string sp(s, n2); s += n2 + 1; total += n2 + 1;
+            if (!tt_peek_len(s, &n1)) break;
+            std::string n(s, n1); s += n1 + 1;
+            if (!tt_mem_readable(s, 1) || !*s) break;
+            if (!tt_peek_len(s, &n2)) break;
+            std::string sp(s, n2); s += n2 + 1;
             out.push_back({ to_wa(n), to_wa(sp) });
         }
     }
@@ -2217,7 +2217,8 @@ protected:
                 IFileDialogEvents_ *ev = snap->evs[i];
                 IFileDialogControlEvents *ce = nullptr;
                 HRESULT qhr;
-                { tt::AppCall app; qhr = ev->QueryInterface(IID_IFileDialogControlEvents, (void **)&ce); }
+                GUID iid_ce = IID_IFileDialogControlEvents;
+                { tt::AppCall app; qhr = ev->QueryInterface(iid_ce, (void **)&ce); }
                 if (qhr == S_OK && ce) {
                     {
                         tt::UnwindUndo ce_guard(ce, com_unwind_release);
@@ -2644,19 +2645,42 @@ public:
         if (!specs) return E_INVALIDARG;
         if (!types_.empty()) return E_UNEXPECTED;
         if (!n) return S_OK;
-        if (n > 4096u || !tt_probe_read_array(specs, n, sizeof(COMDLG_FILTERSPEC_)))
+        if (!tt_probe_read_array(specs, n, sizeof(COMDLG_FILTERSPEC_)))
             return E_INVALIDARG;
+        size_t vec_bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(std::pair<wstr, wstr>), &vec_bytes))
+            return E_OUTOFMEMORY;
+        void *volatile probe = malloc(vec_bytes);
+        if (!probe) return E_OUTOFMEMORY;
+        free(probe);
         std::vector<std::pair<wstr, wstr>> tmp;
         tmp.reserve(n);
         for (UINT i = 0; i < n; i++) {
             COMDLG_FILTERSPEC_ sp{};
             memcpy(&sp, &specs[i], sizeof(sp));
-            std::u16string name, spec;
-            if (!tt_read_guest_wstr(sp.pszName, name, 32768, true) ||
-                !tt_read_guest_wstr(sp.pszSpec, spec, 32768, true))
-                return E_INVALIDARG;
-            tmp.emplace_back(wstr((const WCHAR *)name.data(), name.size()),
-                             wstr((const WCHAR *)spec.data(), spec.size()));
+            auto read_opt = [](const WCHAR *p, wstr &dst) -> int {
+                dst.clear();
+                if (!p) return 1;
+                size_t len = 0, bytes = 0;
+                if (!tt_peek_len(p, &len)) return 0;
+                if (!len) return 1;
+                if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || len > dst.max_size()) return -1;
+                size_t cap = len < 14 ? 14 : len;
+                size_t ac = 0, ab = 0;
+                if (!tt::checked_add(cap, (size_t)1, &ac) || !tt::checked_mul(ac, sizeof(WCHAR), &ab)) return -1;
+                void *volatile pr = malloc(ab);
+                if (!pr) return -1;
+                free(pr);
+                dst.resize(len);
+                if (!tt_peek_copy(&dst[0], p, bytes)) { dst.clear(); return 0; }
+                return 1;
+            };
+            wstr name, spec;
+            int r1 = read_opt(sp.pszName, name);
+            if (r1 <= 0) return r1 < 0 ? E_OUTOFMEMORY : E_INVALIDARG;
+            int r2 = read_opt(sp.pszSpec, spec);
+            if (r2 <= 0) return r2 < 0 ? E_OUTOFMEMORY : E_INVALIDARG;
+            tmp.emplace_back(std::move(name), std::move(spec));
         }
         types_ = std::move(tmp);
         return S_OK;
@@ -2836,7 +2860,8 @@ public:
                 } else {
                     tt::UnwindUndo gs_undo(nf_out.heap ? (void *)nf_out.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
                     *nf_out.get() = nullptr;
-                    { tt::AppCall app; qhr = unk->QueryInterface(IID_IShellItemFilter, (void **)nf_out.get()); }
+                    GUID iid_flt = IID_IShellItemFilter;
+                    { tt::AppCall app; qhr = unk->QueryInterface(iid_flt, (void **)nf_out.get()); }
                     nf = *nf_out.get();
                 }
             }

@@ -31,6 +31,8 @@
 #include "user.h"
 
 #include <limits.h>
+#include <memory>
+#include <new>
 #include <pthread.h>
 #include <stdint.h>
 #include <string.h>
@@ -212,9 +214,7 @@ struct PALETTEENTRY_GDI_ {
 };
 static_assert(sizeof(PALETTEENTRY_GDI_) == 4, "PALETTEENTRY size");
 
-constexpr size_t MAX_DIBV5_BYTES_       = 64u * 1024u * 1024u;
 constexpr size_t MAX_SIDE_MAP_PRUNE_    = 64u;
-constexpr size_t MAX_DD_ATTACHED_       = 256u;
 
 /* ---- Builtin lookup helper ---- */
 template <class F>
@@ -1416,23 +1416,14 @@ static WINAPI BOOL tt_GdiEntry11(void *pSurfaceFrom, void *pSurfaceTo)
         return FALSE;
     }
     auto *sfrom = static_cast<dd_surf_km_obj *>(ofrom->u.custom.data);
-    bool ok = true;
     {
         tt::ScopedLock l(g_ddi_local_lock);
         if (std::find(sfrom->attached.begin(), sfrom->attached.end(), hto) == sfrom->attached.end()) {
-            if (sfrom->attached.size() >= MAX_DD_ATTACHED_) {
-                ok = false;
-            } else {
-                sfrom->attached.push_back(hto);
-            }
+            sfrom->attached.push_back(hto);
         }
     }
     tt_object_release(oto);
     tt_object_release(ofrom);
-    if (!ok) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return FALSE;
-    }
     return TRUE;
 }
 
@@ -2191,7 +2182,7 @@ static WINAPI HANDLE tt_GdiConvertMetaFilePict(HANDLE hmf)
 static WINAPI HANDLE tt_GdiConvertBitmapV5(const void *lpBits, DWORD cbBits,
                                            HANDLE hPal, DWORD iFormat)
 {
-    if (!lpBits || cbBits < 40u || cbBits > MAX_DIBV5_BYTES_) {
+    if (!lpBits || cbBits < 40u) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
@@ -2211,23 +2202,27 @@ static WINAPI HANDLE tt_GdiConvertBitmapV5(const void *lpBits, DWORD cbBits,
         tt_set_last_error(nt_probe_to_win32(pst));
         return nullptr;
     }
-    /* Single guest snapshot — zero TOCTOU */
-    std::vector<uint8_t> src(cbBits);
-    memcpy(src.data(), lpBits, cbBits);
+    /* Single guest snapshot — zero TOCTOU, fallible allocation */
+    std::unique_ptr<uint8_t[]> src(new (std::nothrow) uint8_t[cbBits]);
+    if (!src) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    memcpy(src.get(), lpBits, cbBits);
 
     BIH hdr = {};
-    memcpy(&hdr, src.data(), sizeof hdr);
-    if (hdr.biSize < 40u || hdr.biSize > cbBits || hdr.biSize > 4096u) {
+    memcpy(&hdr, src.get(), sizeof hdr);
+    if (hdr.biSize < 40u || hdr.biSize > cbBits) {
         tt_set_last_error(ERR_INVALID_DATA_);
         return nullptr;
     }
-    if (hdr.biWidth <= 0 || hdr.biWidth > 32768 ||
+    if (hdr.biWidth <= 0 ||
         hdr.biHeight == 0 || hdr.biHeight == INT32_MIN) {
         tt_set_last_error(ERR_INVALID_DATA_);
         return nullptr;
     }
     uint32_t abs_h = (uint32_t)(hdr.biHeight < 0 ? -(int64_t)hdr.biHeight : (int64_t)hdr.biHeight);
-    if (abs_h == 0u || abs_h > 32768u || hdr.biPlanes != 1u) {
+    if (abs_h == 0u || hdr.biPlanes != 1u) {
         tt_set_last_error(ERR_INVALID_DATA_);
         return nullptr;
     }
@@ -2258,10 +2253,10 @@ static WINAPI HANDLE tt_GdiConvertBitmapV5(const void *lpBits, DWORD cbBits,
                 tt_set_last_error(ERR_INVALID_DATA_);
                 return nullptr;
             }
-            memcpy(masks, src.data() + 40u, src_masks_bytes);
+            memcpy(masks, src.get() + 40u, src_masks_bytes);
         }
     } else if (has_bitfields && hdr.biSize >= 52u) {
-        memcpy(masks, src.data() + 40u, hdr.biSize >= 56u ? 16u : 12u);
+        memcpy(masks, src.get() + 40u, hdr.biSize >= 56u ? 16u : 12u);
     }
     if (has_bitfields && (!masks[0] || !masks[1] || !masks[2])) {
         tt_set_last_error(ERR_INVALID_DATA_);
@@ -2284,15 +2279,16 @@ static WINAPI HANDLE tt_GdiConvertBitmapV5(const void *lpBits, DWORD cbBits,
     if (!tt::checked_add((size_t)hdr.biSize, src_masks_bytes, &table_off) ||
         !tt::checked_mul(colors, (size_t)4u, &table_bytes) ||
         !tt::checked_add(table_off, table_bytes, &bits_off) ||
-        bits_off > src.size()) {
+        bits_off > (size_t)cbBits) {
         tt_set_last_error(ERR_INVALID_DATA_);
         return nullptr;
     }
 
     uint64_t row_bits = (uint64_t)(uint32_t)hdr.biWidth * (uint64_t)hdr.biBitCount;
     uint64_t stride64 = ((row_bits + 31u) / 32u) * 4u;
-    uint64_t img64 = stride64 * (uint64_t)abs_h;
-    if (img64 == 0u || img64 > MAX_DIBV5_BYTES_ || (uint64_t)(src.size() - bits_off) < img64) {
+    uint64_t img64 = 0;
+    if (!tt::checked_mul(stride64, (uint64_t)abs_h, &img64) ||
+        img64 == 0u || img64 > (uint64_t)UINT32_MAX || (uint64_t)((size_t)cbBits - bits_off) < img64) {
         tt_set_last_error(ERR_INVALID_DATA_);
         return nullptr;
     }
@@ -2305,15 +2301,19 @@ static WINAPI HANDLE tt_GdiConvertBitmapV5(const void *lpBits, DWORD cbBits,
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return nullptr;
         }
-        std::vector<uint8_t> dib_hdr(hdr_total, 0);
+        std::unique_ptr<uint8_t[]> dib_hdr(new (std::nothrow) uint8_t[hdr_total]());
+        if (!dib_hdr) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
         BIH out_hdr = hdr;
         out_hdr.biSize = 40u;
         out_hdr.biCompression = has_bitfields ? 3u : 0u;
         out_hdr.biSizeImage = (DWORD)img_bytes;
         out_hdr.biClrUsed = (DWORD)colors;
-        memcpy(dib_hdr.data(), &out_hdr, 40u);
-        if (dst_masks) memcpy(dib_hdr.data() + 40u, masks, 12u);
-        if (table_bytes) memcpy(dib_hdr.data() + 40u + dst_masks, src.data() + table_off, table_bytes);
+        memcpy(dib_hdr.get(), &out_hdr, 40u);
+        if (dst_masks) memcpy(dib_hdr.get() + 40u, masks, 12u);
+        if (table_bytes) memcpy(dib_hdr.get() + 40u + dst_masks, src.get() + table_off, table_bytes);
 
         typedef HGDIOBJ (WINAPI *cdib_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
         static void *s_cdib;
@@ -2323,9 +2323,9 @@ static WINAPI HANDLE tt_GdiConvertBitmapV5(const void *lpBits, DWORD cbBits,
             return nullptr;
         }
         void *dib_bits = nullptr;
-        HGDIOBJ hbm = pCdib(nullptr, dib_hdr.data(), 0, &dib_bits, nullptr, 0);
+        HGDIOBJ hbm = pCdib(nullptr, dib_hdr.get(), 0, &dib_bits, nullptr, 0);
         if (!hbm) return nullptr;
-        if (dib_bits) memcpy(dib_bits, src.data() + bits_off, img_bytes);
+        if (dib_bits) memcpy(dib_bits, src.get() + bits_off, img_bytes);
         return (HANDLE)hbm;
     }
 
@@ -2352,8 +2352,8 @@ static WINAPI HANDLE tt_GdiConvertBitmapV5(const void *lpBits, DWORD cbBits,
         out_hdr.biClrUsed = (DWORD)colors;
         memcpy(dst, &out_hdr, 40u);
         if (dst_masks) memcpy(dst + 40u, masks, 12u);
-        if (table_bytes) memcpy(dst + 40u + dst_masks, src.data() + table_off, table_bytes);
-        memcpy(dst + prefix, src.data() + bits_off, img_bytes);
+        if (table_bytes) memcpy(dst + 40u + dst_masks, src.get() + table_off, table_bytes);
+        memcpy(dst + prefix, src.get() + bits_off, img_bytes);
         tt_GlobalUnlock(hg);
         return hg;
     }
@@ -2374,7 +2374,7 @@ static WINAPI HANDLE tt_GdiConvertBitmapV5(const void *lpBits, DWORD cbBits,
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
-    memcpy(dst, src.data(), hdr.biSize);
+    memcpy(dst, src.get(), hdr.biSize);
     write_off<DWORD>(dst, 0u, (DWORD)v5_hdr_sz);
     write_off<DWORD>(dst, 20u, (DWORD)img_bytes);
     write_off<DWORD>(dst, 32u, (DWORD)colors);
@@ -2388,8 +2388,8 @@ static WINAPI HANDLE tt_GdiConvertBitmapV5(const void *lpBits, DWORD cbBits,
     /* Never leave dangling embedded ICC profile offsets past HGLOBAL end (bV5ProfileData/Size at 112/116) */
     write_off<DWORD>(dst, 112u, 0u);
     write_off<DWORD>(dst, 116u, 0u);
-    if (table_bytes) memcpy(dst + v5_hdr_sz, src.data() + table_off, table_bytes);
-    memcpy(dst + prefix, src.data() + bits_off, img_bytes);
+    if (table_bytes) memcpy(dst + v5_hdr_sz, src.get() + table_off, table_bytes);
+    memcpy(dst + prefix, src.get() + bits_off, img_bytes);
     tt_GlobalUnlock(hg);
     return hg;
 }
@@ -3270,14 +3270,15 @@ static WINAPI void tt_EngFreeModule(HANDLE h)
 /* ---- Eng* surfaces, clips, palettes, drawing & UMPD ---- */
 static WINAPI HANDLE tt_EngCreateBitmap(SIZE sizl, LONG lWidth, ULONG iFormat, DWORD fl, void *pvBits)
 {
-    if (sizl.cx <= 0 || sizl.cy <= 0 || sizl.cx > 32768 || sizl.cy > 32768 || lWidth == INT32_MIN) return nullptr;
+    if (sizl.cx <= 0 || sizl.cy <= 0 || lWidth == INT32_MIN) return nullptr;
     ULONG bpp = (iFormat == 1) ? 1u : (iFormat == 2) ? 4u : (iFormat == 3) ? 8u :
                 (iFormat == 4) ? 16u : (iFormat == 5) ? 24u : 32u;
     int64_t stride64 = lWidth ? (int64_t)lWidth : (int64_t)(((uint64_t)sizl.cx * bpp + 31u) / 32u * 4u);
     uint64_t abs_stride = (stride64 < 0) ? (uint64_t)(-stride64) : (uint64_t)stride64;
     if (abs_stride == 0 || abs_stride > 0x7FFFFFFFull) return nullptr;
-    uint64_t total = abs_stride * (uint64_t)sizl.cy;
-    if (total == 0 || total > 64u * 1024u * 1024u) return nullptr;
+    uint64_t total = 0;
+    if (!tt::checked_mul(abs_stride, (uint64_t)sizl.cy, &total) ||
+        total == 0 || total > (uint64_t)UINT32_MAX || total > (uint64_t)SIZE_MAX) return nullptr;
     auto *s = new (std::nothrow) EngSurfObj{};
     if (!s) return nullptr;
     s->cx = sizl.cx; s->cy = sizl.cy; s->cjBits = (ULONG)total;
@@ -3407,8 +3408,14 @@ static WINAPI HANDLE tt_EngCreatePalette(ULONG iMode, ULONG cColors, const ULONG
     if (!p) return nullptr;
     p->flType = iMode;
     p->cColors = cColors;
-    if (cColors && cColors <= 65536u && pulColors && tt_mem_readable(pulColors, (size_t)cColors * sizeof(ULONG)))
+    size_t cbytes = 0;
+    if (cColors && pulColors && tt::checked_mul((size_t)cColors, sizeof(ULONG), &cbytes) &&
+        tt_mem_readable(pulColors, cbytes)) {
+        void *volatile probe = malloc(cbytes);
+        if (!probe) { delete p; return nullptr; }
+        free(probe);
         p->colors.assign(pulColors, pulColors + cColors);
+    }
     HANDLE h = nullptr;
     {
         tt::ScopedLock l(g_eng_lock);
@@ -3492,7 +3499,7 @@ static WINAPI BOOL tt_EngQueryEMFInfo(HANDLE hdev, void *pEmfInfo)
 static WINAPI HANDLE tt_BRUSHOBJ_hGetColorTransform(void *pbo) { (void)pbo; return nullptr; }
 static WINAPI void *tt_BRUSHOBJ_pvAllocRbrush(void *pbo, ULONG cj)
 {
-    if (!pbo || !cj || cj > 16u * 1024u * 1024u) return nullptr;
+    if (!pbo || !cj) return nullptr;
     BYTE *slot = (BYTE *)pbo + offsetof(BRUSHOBJ_, pvRbrush);
     if (!tt_mem_writable(slot, sizeof(void *))) return nullptr;
     void *mem = tt_heap_alloc(cj, true);
@@ -3521,8 +3528,7 @@ static WINAPI ULONG tt_CLIPOBJ_cEnumStart(void *pco, BOOL bAll, ULONG iType, ULO
     (void)bAll; (void)iType; (void)iDir; (void)cLimit;
     if (pco && tt_mem_readable(pco, sizeof(EngClipObj))) {
         tt::ScopedLock l(g_eng_lock);
-        if (g_clip_enum_done.size() < 4096 || g_clip_enum_done.count(pco))
-            g_clip_enum_done[pco] = false;
+        g_clip_enum_done[pco] = false;
     }
     return 1u;
 }
@@ -3539,8 +3545,7 @@ static WINAPI BOOL tt_CLIPOBJ_bEnum(void *pco, ULONG cj, ULONG *pul)
         auto it = g_clip_enum_done.find(pco);
         if (it != g_clip_enum_done.end() && it->second) already_done = true;
         else if (cj >= sizeof(ULONG) + sizeof(RECT)) {
-            if (g_clip_enum_done.size() < 4096 || it != g_clip_enum_done.end())
-                g_clip_enum_done[pco] = true;
+            g_clip_enum_done[pco] = true;
         }
     }
     if (!already_done && cj >= sizeof(ULONG) + sizeof(RECT)) {

@@ -9,6 +9,7 @@
 #include "shlwapi_int.h"
 #include "oleauto.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
@@ -59,7 +60,8 @@ template <class... A> HRESULT qi_call(IUnknown *u, const GUID &iid, int slot, A.
     if (!tt_probe_com_iface(u, 3, true)) return E_FAIL;
     void *p = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = u->QueryInterface(iid, &p); }
+    GUID g = iid;
+    { tt::AppCall app; hr = u->QueryInterface(g, &p); }
     if (failed(hr) || !p) return failed(hr) ? hr : E_NOINTERFACE;
     tt::CallRefs refs;
     refs.hold(p, release_safe);
@@ -86,14 +88,16 @@ template <class F> HRESULT for_each_sink(void *point, const GUID *iid, const GUI
         if (tt_probe_com_iface(cd.unk, 3, true)) {
             bool got_sink = false;
             if (iid) {
+                GUID g = *iid;
                 HRESULT qhr;
-                { tt::AppCall app; qhr = cd.unk->QueryInterface(*iid, &sink); }
+                { tt::AppCall app; qhr = cd.unk->QueryInterface(g, &sink); }
                 got_sink = (qhr >= 0 && sink);
             }
             if (!got_sink && fallback) {
                 sink = nullptr;
+                GUID fg = *fallback;
                 HRESULT qhr;
-                { tt::AppCall app; qhr = cd.unk->QueryInterface(*fallback, &sink); }
+                { tt::AppCall app; qhr = cd.unk->QueryInterface(fg, &sink); }
                 got_sink = (qhr >= 0 && sink);
             }
             if (got_sink) {
@@ -113,14 +117,16 @@ HRESULT simple_invoke(void *point, const GUID *iid, DISPID id, DISPPARAMS *param
     DISPPARAMS empty = { nullptr, nullptr, 0, 0 };
     return for_each_sink(point, iid, &IID_IDispatch_, [&](void *d) {
         if (!tt_probe_com_iface(d, 7, true)) return;
+        GUID null_iid = IID_NULL_;
         tt::AppCall app;
-        ((IDispatch *)d)->Invoke(id, IID_NULL_, 0, 1 /* DISPATCH_METHOD */, params ? params : &empty, nullptr, nullptr, nullptr);
+        ((IDispatch *)d)->Invoke(id, null_iid, 0, 1 /* DISPATCH_METHOD */, params ? params : &empty, nullptr, nullptr, nullptr);
     });
 }
 HRESULT find_point(IUnknown *container, const GUID &iid, void **point)
 {
     *point = nullptr;
-    return qi_call(container, IID_IConnectionPointContainer_, 4 /* FindConnectionPoint */, &iid, point);
+    GUID g = iid;
+    return qi_call(container, IID_IConnectionPointContainer_, 4 /* FindConnectionPoint */, &g, point);
 }
 /* SHPackDispParams' (VARTYPE, value) pairs, stored last argument first as DISPPARAMS wants */
 HRESULT pack_params(DISPPARAMS *params, VARIANT *vars, UINT n, tt_va_list ap)
@@ -186,7 +192,8 @@ static WINAPI HRESULT tt_IUnknown_QueryService(IUnknown *obj, const GUID *sid, c
     if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!obj || !sid || !iid || !tt_mem_readable(sid, sizeof(*sid)) || !tt_mem_readable(iid, sizeof(*iid))) return E_FAIL;
-    return qi_call(obj, IID_IServiceProvider_, 3 /* QueryService */, sid, iid, out);
+    GUID gsid = *sid, giid = *iid;
+    return qi_call(obj, IID_IServiceProvider_, 3 /* QueryService */, &gsid, &giid, out);
 }
 static WINAPI HRESULT tt_IUnknown_QueryServiceForWebBrowserApp(IUnknown *obj, const GUID *iid, void **out)
 {
@@ -233,7 +240,8 @@ static WINAPI HRESULT tt_IUnknown_GetWindow(IUnknown *obj, HWND *out)
     for (const GUID *g : ifaces) {
         void *p = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = obj->QueryInterface(*g, &p); }
+        GUID lg = *g;
+        { tt::AppCall app; qhr = obj->QueryInterface(lg, &p); }
         if (qhr == S_OK && p) {
             tt::CallRefs refs;
             refs.hold(p, release_safe);
@@ -253,7 +261,8 @@ static WINAPI HRESULT tt_IUnknown_EnableModeless(IUnknown *obj, BOOL enable)
     for (auto &e : t) {
         void *p = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = obj->QueryInterface(*e.iid, &p); }
+        GUID lg = *e.iid;
+        { tt::AppCall app; qhr = obj->QueryInterface(lg, &p); }
         if (qhr == S_OK && p) {
             tt::CallRefs refs;
             refs.hold(p, release_safe);
@@ -269,10 +278,12 @@ static WINAPI HRESULT tt_IUnknown_GetClassID(IUnknown *obj, GUID *clsid)
     if (!tt_probe_com_iface(obj, 3, true)) return E_FAIL;
     void *p = nullptr;
     HRESULT qhr;
-    { tt::AppCall app; qhr = obj->QueryInterface(IID_IPersist_, &p); }
+    GUID g1 = IID_IPersist_;
+    { tt::AppCall app; qhr = obj->QueryInterface(g1, &p); }
     if (qhr != S_OK || !p) {
         p = nullptr;
-        { tt::AppCall app; qhr = obj->QueryInterface(IID_IPersistFolder_, &p); }
+        GUID g2 = IID_IPersistFolder_;
+        { tt::AppCall app; qhr = obj->QueryInterface(g2, &p); }
         if (qhr != S_OK || !p) return E_FAIL;
     }
     tt::CallRefs refs;
@@ -334,10 +345,11 @@ static WINAPI BOOL tt_SHIsSameObject(IUnknown *a, IUnknown *b)
     IUnknown *x = nullptr, *y = nullptr;
     bool same = false;
     HRESULT h1, h2 = E_FAIL;
-    { tt::AppCall app; h1 = a->QueryInterface(IID_IUnknown, (void **)&x); }
+    GUID g_unk = IID_IUnknown;
+    { tt::AppCall app; h1 = a->QueryInterface(g_unk, (void **)&x); }
     if (h1 == S_OK) {
         if (x) refs.hold(x, release_safe);
-        { tt::AppCall app; h2 = b->QueryInterface(IID_IUnknown, (void **)&y); }
+        { tt::AppCall app; h2 = b->QueryInterface(g_unk, (void **)&y); }
         if (h2 == S_OK) {
             if (y) refs.hold(y, release_safe);
             same = (x == y);
@@ -353,8 +365,9 @@ static WINAPI HRESULT tt_SHWeakQueryInterface(IUnknown *outer, IUnknown *inner, 
     if (!tt_probe_com_iface(outer, 3, true) || !tt_probe_com_iface(inner, 3, true) ||
         !iid || !tt_mem_readable(iid, sizeof(*iid)))
         return E_INVALIDARG;
+    GUID lg = *iid;
     HRESULT hr;
-    { tt::AppCall app; hr = inner->QueryInterface(*iid, out); }
+    { tt::AppCall app; hr = inner->QueryInterface(lg, out); }
     if (hr == S_OK && *out) { tt::AppCall app; outer->Release(); }
     return hr;
 }
@@ -415,8 +428,9 @@ static WINAPI HRESULT tt_IConnectionPoint_InvokeWithCancel(void *point, DISPID i
     return for_each_sink(point, have ? &iid : nullptr, &IID_IDispatch_, [&](void *d) {
         if (cancel && *cancel) return;
         if (!tt_probe_com_iface(d, 7, true)) return;
+        GUID null_iid = IID_NULL_;
         tt::AppCall app;
-        ((IDispatch *)d)->Invoke(id, IID_NULL_, 0, 1 /* DISPATCH_METHOD */, params ? params : &empty, nullptr, nullptr, nullptr);
+        ((IDispatch *)d)->Invoke(id, null_iid, 0, 1 /* DISPATCH_METHOD */, params ? params : &empty, nullptr, nullptr, nullptr);
     });
 }
 static WINAPI HRESULT tt_IConnectionPoint_OnChanged(void *point, DISPID id)
@@ -715,8 +729,9 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadStream(IUnknown *bag, const WCHAR *na
     tt::CallRefs refs;
     refs.hold(unk, release_safe);
     if (tt_probe_com_slots(unk, {0}, false)) {
+        GUID g_stm = IID_IStream_;
         tt::AppCall app;
-        hr = unk->QueryInterface(IID_IStream_, out);
+        hr = unk->QueryInterface(g_stm, out);
     } else {
         hr = E_FAIL;
     }
@@ -813,13 +828,15 @@ static WINAPI HRESULT tt_IUnknown_HandleIRestrict(IUnknown *obj, const GUID *id,
     if (!tt_probe_com_iface(obj, 3, true)) return E_NOTIMPL;
     void *sp = nullptr;
     HRESULT qhr;
-    { tt::AppCall app; qhr = obj->QueryInterface(IID_IServiceProvider_, &sp); }
+    GUID g_sp = IID_IServiceProvider_;
+    { tt::AppCall app; qhr = obj->QueryInterface(g_sp, &sp); }
     if (failed(qhr) || !sp) return E_NOTIMPL;
     tt::CallRefs refs;
     refs.hold(sp, release_safe);
     if (!tt_probe_com_iface(sp, 4, true)) return E_NOTIMPL;
     void *r = nullptr;
-    HRESULT hr = call<HRESULT>(sp, 3 /* QueryService */, &SID_SRestrictionHandler_, &IID_IRestrict_, &r);
+    GUID g_sid = SID_SRestrictionHandler_, g_ir = IID_IRestrict_;
+    HRESULT hr = call<HRESULT>(sp, 3 /* QueryService */, &g_sid, &g_ir, &r);
     if (!failed(hr) && r) refs.hold(r, release_safe);
     refs.undo(sp);
     if (failed(hr) || !r) return failed(hr) ? hr : E_NOINTERFACE;
@@ -837,7 +854,8 @@ static WINAPI HRESULT tt_SHIsExpandableFolder(void *folder, const void *pidl)
 {
     if (!tt_probe_com_iface(folder, 11, true) || !pidl || !tt_mem_readable(pidl, 2)) return E_INVALIDARG;
     void *qi = nullptr;
-    if (failed(call<HRESULT>(folder, 10 /* IShellFolder::GetUIObjectOf */, (HWND)nullptr, (UINT)1, &pidl, &IID_IQueryInfo_,
+    GUID g_qi = IID_IQueryInfo_;
+    if (failed(call<HRESULT>(folder, 10 /* IShellFolder::GetUIObjectOf */, (HWND)nullptr, (UINT)1, &pidl, &g_qi,
                              (UINT *)nullptr, &qi)) || !qi)
         return S_FALSE;
     tt::CallRefs refs;
@@ -855,9 +873,10 @@ namespace { struct CMINVOKECOMMANDINFO_ { DWORD cbSize, fMask; HWND hwnd; const 
 static WINAPI HRESULT tt_SHInvokeCommand(HWND hwnd, void *folder, const void *pidl, const char *verb)
 {
     if (!tt_probe_com_iface(folder, 11, true)) return E_FAIL;
-    if ((ULONG_PTR)verb >> 16 && !tt_safe_cstrnlen(verb, 4096, nullptr)) return E_INVALIDARG;
+    if ((ULONG_PTR)verb >> 16 && !tt_peek_len(verb, nullptr)) return E_INVALIDARG;
     void *cm = nullptr;
-    HRESULT hr = call<HRESULT>(folder, 10 /* GetUIObjectOf */, hwnd, (UINT)1, &pidl, &IID_IContextMenu_, (UINT *)nullptr, &cm);
+    GUID g_cm = IID_IContextMenu_;
+    HRESULT hr = call<HRESULT>(folder, 10 /* GetUIObjectOf */, hwnd, (UINT)1, &pidl, &g_cm, (UINT *)nullptr, &cm);
     if (failed(hr) || !cm) return failed(hr) ? hr : E_FAIL;
     tt::CallRefs refs;
     refs.hold(cm, release_safe);

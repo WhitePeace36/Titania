@@ -24,6 +24,7 @@
 #include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/guest_array.h"
+#include "util/try_alloc.h"
 #include <memory>
 #include <new>
 #include <queue>
@@ -590,7 +591,6 @@ void tt_mf_patblt(gdi_dc *dc, int x, int y, int w, int h, DWORD rop)
 /* Snapshot and probe a guest DIB header + palette once with 64-bit overflow checks. */
 static bool mf_dib_snapshot(const void *bih, UINT usage, bool for_emf, bytes *out_bmi, size_t *out_nbits, size_t *out_stride, int *out_comp)
 {
-    static constexpr uint64_t MAX_DIB_BYTES = 256ull << 20;
     uint32_t sz = 0;
     if (!bih || usage > 2 || !tt_peek_copy(&sz, bih, 4)) return false;
     if (sz == 12) {
@@ -600,9 +600,8 @@ static bool mf_dib_snapshot(const void *bih, UINT usage, bool for_emf, bytes *ou
         uint32_t w = get16(core + 4), h = get16(core + 6), bpp = get16(core + 10);
         if (!w || !h || !bpp || bpp > 32) return false;
         uint64_t stride64 = (((uint64_t)w * (uint64_t)bpp + 31u) / 32u) * 4u;
-        if (stride64 > MAX_DIB_BYTES || stride64 > MAX_DIB_BYTES / h) return false;
-        uint64_t nbits64 = stride64 * (uint64_t)h;
-        if (nbits64 > (uint64_t)SIZE_MAX) return false;
+        uint64_t nbits64 = 0;
+        if (!tt::checked_mul(stride64, (uint64_t)h, &nbits64) || nbits64 > (uint64_t)SIZE_MAX) return false;
         size_t pal_src_bytes = 0;
         uint32_t nc = (bpp <= 8 && usage != 2) ? (1u << bpp) : 0u;
         if (nc) {
@@ -631,7 +630,7 @@ static bool mf_dib_snapshot(const void *bih, UINT usage, bool for_emf, bytes *ou
         if (out_comp) *out_comp = 0;
         return true;
     }
-    if (sz < sizeof(BIH_) || sz > (16u << 20)) return false;
+    if (sz < sizeof(BIH_)) return false;
     BIH_ bi;
     if (!tt_peek_copy(&bi, bih, sizeof bi)) return false;
     bi.biSize = sz;
@@ -642,18 +641,17 @@ static bool mf_dib_snapshot(const void *bih, UINT usage, bool for_emf, bytes *ou
     uint32_t max_clr = (bi.biBitCount > 0 && bi.biBitCount <= 8) ? (1u << bi.biBitCount) : 0u;
     uint32_t colors = (bi.biBitCount > 0 && bi.biBitCount <= 8) ? (bi.biClrUsed && bi.biClrUsed <= max_clr ? bi.biClrUsed : max_clr) : 0u;
     uint64_t entry = usage == 2 ? 0u : (usage == 1 ? 2u : 4u);
-    uint64_t bmi64 = table + (uint64_t)colors * entry;
-    if (bmi64 > MAX_DIB_BYTES || bmi64 > (uint64_t)SIZE_MAX) return false;
+    uint64_t bmi64 = 0;
+    if (!tt::checked_add(table, (uint64_t)colors * entry, &bmi64) || bmi64 > (uint64_t)SIZE_MAX) return false;
     uint64_t stride64 = (((uint64_t)bi.biWidth * (uint64_t)bi.biBitCount + 31u) / 32u) * 4u;
     uint64_t ah = (uint64_t)(bi.biHeight < 0 ? -(int64_t)bi.biHeight : (int64_t)bi.biHeight);
     uint64_t nbits64 = 0;
     if (comp == 1 || comp == 2) {
         nbits64 = bi.biSizeImage;
     } else {
-        if (stride64 > MAX_DIB_BYTES || (ah && stride64 > MAX_DIB_BYTES / ah)) return false;
-        nbits64 = stride64 * ah;
+        if (!tt::checked_mul(stride64, ah, &nbits64)) return false;
     }
-    if (nbits64 > MAX_DIB_BYTES || nbits64 > (uint64_t)SIZE_MAX) return false;
+    if (nbits64 > (uint64_t)SIZE_MAX) return false;
     if (!put_guest(*out_bmi, bih, (size_t)bmi64)) return false;
     memcpy(out_bmi->data(), &bi, sizeof bi);
     *out_stride = (size_t)stride64;
@@ -1576,9 +1574,15 @@ static WINAPI UINT tt_GetEnhMetaFileDescriptionA(HGDIOBJ h, UINT n, char *out)
 {
     UINT nd = tt_GetEnhMetaFileDescriptionW(h, 0, nullptr);
     if (nd == (UINT)-1 || !nd) return nd;
-    std::vector<WCHAR> w(nd); tt_GetEnhMetaFileDescriptionW(h, nd, w.data());
-    std::string a;
-    for (UINT i = 0; i < nd; i++) { if (!w[i]) { a += '\0'; continue; } char b[8]; WCHAR one[2] = { w[i], 0 }; int k = tt_utf16_to_acp(one, -1, b, 8); a.append(b, k > 0 ? (size_t)k - 1 : 0); }
+    std::unique_ptr<WCHAR[]> w(new (std::nothrow) WCHAR[nd]);
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (UINT)-1; }
+    tt_GetEnhMetaFileDescriptionW(h, nd, w.get());
+    tt::TryBuf a;
+    for (UINT i = 0; i < nd; i++) {
+        if (!w[i]) { char z = '\0'; if (!a.append(&z, 1)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (UINT)-1; } continue; }
+        char b[8]; WCHAR one[2] = { w[i], 0 }; int k = tt_utf16_to_acp(one, -1, b, 8);
+        if (k > 1 && !a.append(b, (size_t)k - 1)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (UINT)-1; }
+    }
     if (!out) return (UINT)a.size();
     UINT c = n < a.size() ? n : (UINT)a.size();
     if (c && !tt_mem_writable(out, c)) { tt_set_last_error(ERROR_NOACCESS); return (UINT)-1; }
@@ -1765,7 +1769,7 @@ bool dib_record_valid(const uint8_t *rec, uint64_t size, uint64_t offbmi, uint64
     if (bi_out) *bi_out = bi;
     return true;
 }
-static bool wmf_dib_bmi(const uint8_t *src, uint64_t avail, UINT usage, BIH_ &bi, std::vector<uint8_t> &bmi, uint64_t &bmi_sz)
+static bool wmf_dib_bmi(const uint8_t *src, uint64_t avail, UINT usage, BIH_ &bi, std::unique_ptr<uint8_t[]> &bmi, uint64_t &bmi_sz)
 {
     if (avail < sizeof(BIH_) || usage > 2) return false;
     memcpy(&bi, src, sizeof bi);
@@ -1779,9 +1783,10 @@ static bool wmf_dib_bmi(const uint8_t *src, uint64_t avail, UINT usage, BIH_ &bi
     }
     if (hdr > avail || pal > avail - hdr) return false;
     bmi_sz = hdr + pal;
-    if (bmi_sz > (16u << 20) || bmi_sz > SIZE_MAX || !dib_fits(&bi, avail - bmi_sz)) return false;
-    bmi.resize((size_t)bmi_sz);
-    memcpy(bmi.data(), src, (size_t)bmi_sz);
+    if (bmi_sz > SIZE_MAX || !dib_fits(&bi, avail - bmi_sz)) return false;
+    bmi.reset(new (std::nothrow) uint8_t[(size_t)bmi_sz]);
+    if (!bmi) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    memcpy(bmi.get(), src, (size_t)bmi_sz);
     return true;
 }
 struct emf_map_state {
@@ -1886,24 +1891,36 @@ static WINAPI BOOL tt_PlayMetaFileRecord(HDC h, HGDIOBJ *table, const BYTE *rec,
     case 0x061D: g.PatBlt(h, P(5), P(4), P(3), P(2), D(0)); break;
     case 0x0324: case 0x0325: {
         int n = P(0); if (n < 0 || (size_t)n * 2 + 1 > np) return FALSE;
-        std::vector<POINT> pts((size_t)n);
-        for (int i = 0; i < n; i++) pts[(size_t)i] = { P(1 + i * 2), P(2 + i * 2) };
-        if (fn == 0x0324) g.Polygon(h, pts.data(), n); else g.Polyline(h, pts.data(), n);
+        std::unique_ptr<POINT[]> pts;
+        if (n > 0) {
+            pts.reset(new (std::nothrow) POINT[(size_t)n]);
+            if (!pts) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            for (int i = 0; i < n; i++) pts[(size_t)i] = { P(1 + i * 2), P(2 + i * 2) };
+        }
+        if (fn == 0x0324) g.Polygon(h, pts.get(), n); else g.Polyline(h, pts.get(), n);
         break;
     }
     case 0x0538: {
         int npoly = P(0); if (npoly <= 0 || (size_t)npoly + 1 > np) return FALSE;
         size_t avail_pts = (np - 1 - (size_t)npoly) / 2;
-        std::vector<int> counts((size_t)npoly); size_t total = 0;
+        std::unique_ptr<int[]> counts(new (std::nothrow) int[(size_t)npoly]);
+        if (!counts) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        size_t total = 0;
         for (int i = 0; i < npoly; i++) {
             int c = P(1 + (size_t)i);
             if (c < 0 || (size_t)c > avail_pts - total) return FALSE;
             counts[(size_t)i] = c;
             total += (size_t)c;
         }
-        std::vector<POINT> pts(total);
-        for (size_t i = 0; i < total; i++) pts[i] = { P(1 + (size_t)npoly + i * 2), P(2 + (size_t)npoly + i * 2) };
-        g.PolyPolygon(h, pts.data(), counts.data(), npoly);
+        std::unique_ptr<POINT[]> pts;
+        if (total > 0) {
+            size_t pbytes = 0;
+            if (!tt::checked_mul(total, sizeof(POINT), &pbytes)) return FALSE;
+            pts.reset(new (std::nothrow) POINT[total]);
+            if (!pts) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            for (size_t i = 0; i < total; i++) pts[i] = { P(1 + (size_t)npoly + i * 2), P(2 + (size_t)npoly + i * 2) };
+        }
+        g.PolyPolygon(h, pts.get(), counts.get(), npoly);
         break;
     }
     case 0x02FA: store(table, nobjs, g.CreatePen(P(0), P(1), D(3))); break;
@@ -1920,8 +1937,11 @@ static WINAPI BOOL tt_PlayMetaFileRecord(HDC h, HGDIOBJ *table, const BYTE *rec,
     }
     case 0x00F7: {
         int n = P(1); if (n < 0 || 2 + (size_t)n * 2 > np) return FALSE;
-        std::vector<uint8_t> lp(4 + (size_t)n * 4); memcpy(lp.data(), p, 4 + (size_t)n * 4);
-        store(table, nobjs, g.CreatePalette(lp.data()));
+        size_t lpsz = 4 + (size_t)n * 4;
+        std::unique_ptr<uint8_t[]> lp(new (std::nothrow) uint8_t[lpsz]);
+        if (!lp) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        memcpy(lp.get(), p, lpsz);
+        store(table, nobjs, g.CreatePalette(lp.get()));
         break;
     }
     case 0x012D: { UINT i = (UINT)(uint16_t)P(0); if (table && i < nobjs && tt_mem_readable(&table[i], sizeof(HGDIOBJ)) && table[i]) g.SelectObject(h, table[i]); break; }
@@ -1932,11 +1952,11 @@ static WINAPI BOOL tt_PlayMetaFileRecord(HDC h, HGDIOBJ *table, const BYTE *rec,
         if (np < 11 + 20) return FALSE;
         uint64_t nbytes = (uint64_t)np * 2;
         if (nbytes < 22) return FALSE;
-        BIH_ bi; std::vector<uint8_t> bmi; uint64_t bmi_sz = 0;
+        BIH_ bi; std::unique_ptr<uint8_t[]> bmi; uint64_t bmi_sz = 0;
         UINT usage = (UINT)(uint16_t)P(2);
         if (!wmf_dib_bmi(p + 22, nbytes - 22, usage, bi, bmi, bmi_sz)) return FALSE;
         const uint8_t *bits = p + 22 + bmi_sz;
-        g.StretchDIBits(h, P(10), P(9), P(8), P(7), P(6), P(5), P(4), P(3), bits, bmi.data(), usage, D(0));
+        g.StretchDIBits(h, P(10), P(9), P(8), P(7), P(6), P(5), P(4), P(3), bits, bmi.get(), usage, D(0));
         break;
     }
     case 0x0B41: case 0x0940: {   /* DIBSTRETCHBLT / DIBBITBLT: rop, [sh, sw,] sy, sx, h, w, y, x, BITMAPINFO */
@@ -1944,11 +1964,11 @@ static WINAPI BOOL tt_PlayMetaFileRecord(HDC h, HGDIOBJ *table, const BYTE *rec,
         if (np <= k + 20) { /* no bitmap: a PatBlt */ g.PatBlt(h, P(k - 1), P(k - 2), P(k - 3), P(k - 4), D(0)); break; }
         uint64_t nbytes = (uint64_t)np * 2;
         if (nbytes < (uint64_t)k * 2) return FALSE;
-        BIH_ bi; std::vector<uint8_t> bmi; uint64_t bmi_sz = 0;
+        BIH_ bi; std::unique_ptr<uint8_t[]> bmi; uint64_t bmi_sz = 0;
         if (!wmf_dib_bmi(p + k * 2, nbytes - (uint64_t)k * 2, 0, bi, bmi, bmi_sz)) return FALSE;
         const uint8_t *bits = p + k * 2 + bmi_sz;
         int sw = stretch ? P(3) : P(5), sh = stretch ? P(2) : P(4), sx = stretch ? P(5) : P(3), sy = stretch ? P(4) : P(2);
-        g.StretchDIBits(h, P(k - 1), P(k - 2), P(k - 3), P(k - 4), sx, sy, sw, sh, bits, bmi.data(), 0, D(0));
+        g.StretchDIBits(h, P(k - 1), P(k - 2), P(k - 3), P(k - 4), sx, sy, sw, sh, bits, bmi.get(), 0, D(0));
         break;
     }
     case 0x0521: {   /* TEXTOUT: count, string (even), y, x */
@@ -2312,7 +2332,7 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
         BIH_ bi;
         if (!dib_record_valid(rec, size, offbmi, cbbmi, offbits, cbbits, usage, &bi)) return FALSE;
         uint64_t bh64 = (uint64_t)llabs((long long)bi.biHeight);
-        if (bi.biWidth > 16384 || bh64 > 16384) return FALSE;
+        if (bh64 > (uint64_t)INT32_MAX) return FALSE;
         int bw = bi.biWidth, bh = (int)bh64;
         BIH_ dbi = { sizeof dbi, bw, -bh, 1, 32, 0, 0, 0, 0, 0, 0 };
         void *bits = nullptr;
@@ -2364,7 +2384,7 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
         BIH_ bi;
         if (!dib_record_valid(rec, size, offbmi, cbbmi, offbits, cbbits, usage, &bi)) return FALSE;
         uint64_t bh64 = (uint64_t)llabs((long long)bi.biHeight);
-        if (bi.biWidth > 16384 || bh64 > 16384) return FALSE;
+        if (bh64 > (uint64_t)INT32_MAX) return FALSE;
         int bw = bi.biWidth, bh = (int)bh64;
         BIH_ dbi = { sizeof dbi, bw, -bh, 1, 32, 0, 0, 0, 0, 0, 0 };
         void *bits = nullptr;

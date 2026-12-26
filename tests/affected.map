@@ -16226,3 +16226,14 @@ src/shdocvw.cpp                      ^test_h18_shlweb_1440\b
 src/p2_launcher_ui_classes.cpp       ^test_h18_shlweb_1440\b
 src/msxml_http.cpp                   ^test_h18_shlweb_1440\b
 tests/test_h18_shlweb_1440.c         ^test_h18_shlweb_1440\b
+
+# test_h18_oomgdi_1440: Hunt-18 Slice 6 P1 OOM-abort (H18F-11), .rodata IIDs (H18F-12), and artificial limits (H18F-14)
+src/mshtml_dom.cpp                   ^test_h18_oomgdi_1440\b
+src/mshtml_xhr.cpp                   ^test_h18_oomgdi_1440\b
+src/gdi_text.cpp                     ^test_h18_oomgdi_1440\b
+src/gdi_ddi_local_ext.cpp            ^test_h18_oomgdi_1440\b
+src/metafile.cpp                     ^test_h18_oomgdi_1440\b
+src/comdlg.cpp                       ^test_h18_oomgdi_1440\b
+src/shlwapi_com.cpp                  ^test_h18_oomgdi_1440\b
+src/shell32_ui.cpp                   ^test_h18_oomgdi_1440\b
+tests/test_h18_oomgdi_1440.c         ^test_h18_oomgdi_1440\b

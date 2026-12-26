@@ -1053,16 +1053,59 @@ void tt_mshtml_fetch_url_async(const std::u16string &url, bool picture,
 
 /* ================================================================== Helpers */
 
-static bool read_bstr_x(BSTR b, std::u16string &out)
+static bool try_assign_str_x(std::string &dst, const char *p, size_t n)
 {
-    out.clear();
-    if (!b) return true;
-    size_t len = 0, bytes = 0;
-    if (!tt_peek_len(reinterpret_cast<const WCHAR *>(b), &len)) return false;
-    if (!len) return true;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || len > out.max_size()) return false;
-    out.resize(len);
-    if (!tt_peek_copy(&out[0], b, bytes)) { out.clear(); return false; }
+    dst.clear();
+    if (!n) return true;
+    if (n > dst.max_size()) return false;
+    if (n > dst.capacity()) {
+        std::string().swap(dst);
+        size_t cap = n < 30 ? 30 : n, ab = 0;
+        if (!tt::checked_add(cap, (size_t)1, &ab)) return false;
+        void *volatile pr = malloc(ab);
+        if (!pr) return false;
+        free(pr);
+    }
+    dst.assign(p, n);
+    return true;
+}
+
+static HRESULT read_bstr_u16_x(BSTR b, tt::TryBuf &out, size_t *out_len)
+{
+    out = tt::TryBuf();
+    if (out_len) *out_len = 0;
+    if (!b) return S_OK;
+    size_t len = 0;
+    if (!tt_peek_len(reinterpret_cast<const WCHAR *>(b), &len)) return E_INVALIDARG;
+    size_t off = 0;
+    while (off < len) {
+        size_t take = len - off;
+        if (take > 4096) take = 4096;
+        WCHAR wbuf[4096];
+        if (!tt_peek_copy(wbuf, b + off, take * sizeof(WCHAR))) { out = tt::TryBuf(); return E_INVALIDARG; }
+        if (!out.append(wbuf, take * sizeof(WCHAR))) { out = tt::TryBuf(); return E_OUTOFMEMORY; }
+        off += take;
+    }
+    WCHAR nul = 0;
+    if (!out.append(&nul, sizeof(WCHAR))) { out = tt::TryBuf(); return E_OUTOFMEMORY; }
+    if (out_len) *out_len = len;
+    return S_OK;
+}
+
+static bool append_u16_utf8_x(const WCHAR *s, size_t len, tt::TryBuf &out)
+{
+    size_t off = 0;
+    while (off < len) {
+        size_t take = len - off;
+        if (take > 4096) take = 4096;
+        if (take > 1 && off + take < len && s[off + take - 1] >= 0xD800 && s[off + take - 1] <= 0xDBFF)
+            take--;
+        char u8[4096 * 3 + 4];
+        int n = tt_utf16_to_utf8(s + off, (int)take, u8, (int)sizeof(u8));
+        if (n < 0) return false;
+        if (n > 0 && !out.append(u8, (size_t)n)) return false;
+        off += take;
+    }
     return true;
 }
 
@@ -1090,23 +1133,33 @@ static BSTR utf8_response_to_bstr(const char *s, size_t len)
     return b;
 }
 
-static std::string resolve_xhr_url(const std::u16string &base_u16, const std::u16string &req_u16)
+static bool resolve_xhr_url(const std::u16string &base_u16, const WCHAR *req, size_t req_len, tt::TryBuf &out_u8)
 {
-    if (req_u16.find(u"://") != std::u16string::npos || base_u16.empty())
-        return tt_u16_to_utf8(req_u16);
+    out_u8 = tt::TryBuf();
+    bool has_scheme = false;
+    for (size_t i = 0; i + 2 < req_len; i++) {
+        if (req[i] == ':' && req[i + 1] == '/' && req[i + 2] == '/') { has_scheme = true; break; }
+    }
+    if (has_scheme || base_u16.empty())
+        return append_u16_utf8_x(req, req_len, out_u8);
     typedef HRESULT (WINAPI *comb_fn)(const WCHAR *, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD *, DWORD);
     static void *comb_slot_;
     comb_fn const comb = (comb_fn)tt_cached_builtin(&comb_slot_, "urlmon", "CoInternetCombineUrl");
     if (comb) {
-        WCHAR buf[4096] = {};
+        WCHAR sbuf[4096] = {};
         DWORD cch = 0;
-        HRESULT hr = comb(reinterpret_cast<const WCHAR *>(base_u16.c_str()),
-                          reinterpret_cast<const WCHAR *>(req_u16.c_str()),
-                          0, buf, 4096, &cch, 0);
-        if (hr >= 0 && buf[0])
-            return tt_u16_to_utf8(reinterpret_cast<const char16_t *>(buf), tt_wcslen(buf));
+        HRESULT hr = comb(reinterpret_cast<const WCHAR *>(base_u16.c_str()), req, 0, sbuf, 4096, &cch, 0);
+        if (hr >= 0 && sbuf[0])
+            return append_u16_utf8_x(sbuf, tt_wcslen(sbuf), out_u8);
+        if (hr == E_POINTER && cch > 0 && cch < UINT32_MAX) {
+            std::unique_ptr<WCHAR[]> dbuf(new (std::nothrow) WCHAR[(size_t)cch + 1]);
+            if (!dbuf) return false;
+            DWORD cch2 = 0;
+            if (comb(reinterpret_cast<const WCHAR *>(base_u16.c_str()), req, 0, dbuf.get(), cch + 1, &cch2, 0) >= 0 && dbuf[0])
+                return append_u16_utf8_x(dbuf.get(), tt_wcslen(dbuf.get()), out_u8);
+        }
     }
-    return tt_u16_to_utf8(req_u16);
+    return append_u16_utf8_x(req, req_len, out_u8);
 }
 
 static HRESULT append_bstr_utf8_x(BSTR b, tt::TryBuf &out)
@@ -1316,10 +1369,11 @@ static HRESULT read_http_body_all(tt_http_req *r, tt::TryBuf &out)
     }
 }
 
-static bool is_valid_http_method(const std::string &m)
+static bool is_valid_http_method(const char *s, size_t n)
 {
-    if (m.empty()) return false;
-    for (unsigned char c : m) {
+    if (!n) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
         if (c <= 0x20u || c >= 0x7Fu) return false;
         if (c == '(' || c == ')' || c == '<' || c == '>' || c == '@' ||
             c == ',' || c == ';' || c == ':' || c == '\\' || c == '"' ||
@@ -1999,12 +2053,19 @@ public:
     HRESULT WINAPI open(BSTR bstrMethod, BSTR bstrUrl, VARIANT varAsync, VARIANT varUser, VARIANT varPassword) override
     {
         SelfPin<HtmlXhrObj> pin(this);
-        std::u16string m16, u16;
-        if (!bstrMethod || !read_bstr_x(bstrMethod, m16) || m16.empty()) return E_INVALIDARG;
-        if (!bstrUrl || !read_bstr_x(bstrUrl, u16) || u16.empty()) return E_INVALIDARG;
+        if (!bstrMethod || !bstrUrl) return E_INVALIDARG;
+        tt::TryBuf m8, u16_buf;
+        HRESULT mhr = append_bstr_utf8_x(bstrMethod, m8);
+        if (mhr < 0) return mhr;
+        if (!m8.size() || !is_valid_http_method(m8.data(), m8.size())) return E_INVALIDARG;
+        size_t u16_len = 0;
+        HRESULT uhr = read_bstr_u16_x(bstrUrl, u16_buf, &u16_len);
+        if (uhr < 0) return uhr;
+        if (!u16_len) return E_INVALIDARG;
 
-        std::string method = tt_u16_to_utf8(m16);
-        if (!is_valid_http_method(method)) return E_INVALIDARG;
+        std::string method;
+        if (!try_assign_str_x(method, m8.data(), m8.size())) return E_OUTOFMEMORY;
+        m8 = tt::TryBuf();
         for (char &ch : method) ch = (char)tt_ascii_toupper((unsigned char)ch);
 
         bool async_flag = true;
@@ -2026,20 +2087,32 @@ public:
         if (varUser.vt != VT_EMPTY && varUser.vt != VT_ERROR && varUser.vt != VT_NULL) {
             VARIANT c; tt_VariantInit(&c);
             if (tt_VariantChangeType(&c, &varUser, 0, VT_BSTR) >= 0 && c.bstrVal) {
-                std::u16string tmp; if (read_bstr_x(c.bstrVal, tmp)) user = tt_u16_to_utf8(tmp);
+                tt::TryBuf tmp;
+                if (append_bstr_utf8_x(c.bstrVal, tmp) >= 0) {
+                    if (!try_assign_str_x(user, tmp.data(), tmp.size())) { tt_VariantClear(&c); return E_OUTOFMEMORY; }
+                }
             }
             tt_VariantClear(&c);
         }
         if (varPassword.vt != VT_EMPTY && varPassword.vt != VT_ERROR && varPassword.vt != VT_NULL) {
             VARIANT c; tt_VariantInit(&c);
             if (tt_VariantChangeType(&c, &varPassword, 0, VT_BSTR) >= 0 && c.bstrVal) {
-                std::u16string tmp; if (read_bstr_x(c.bstrVal, tmp)) pass = tt_u16_to_utf8(tmp);
+                tt::TryBuf tmp;
+                if (append_bstr_utf8_x(c.bstrVal, tmp) >= 0) {
+                    if (!try_assign_str_x(pass, tmp.data(), tmp.size())) { tt_VariantClear(&c); return E_OUTOFMEMORY; }
+                }
             }
             tt_VariantClear(&c);
         }
 
         std::u16string base = host_ ? host_->host_get_url() : std::u16string();
-        std::string resolved = resolve_xhr_url(base, u16);
+        tt::TryBuf res_u8;
+        if (!resolve_xhr_url(base, reinterpret_cast<const WCHAR *>(u16_buf.data()), u16_len, res_u8))
+            return E_OUTOFMEMORY;
+        u16_buf = tt::TryBuf();
+        std::string resolved;
+        if (!try_assign_str_x(resolved, res_u8.data(), res_u8.size())) return E_OUTOFMEMORY;
+        res_u8 = tt::TryBuf();
 
         {
             tt::ScopedLock l(mu_);
@@ -2295,16 +2368,19 @@ public:
         /* Win11 checks out-pointer BEFORE bstrHeader (NULL, NULL -> E_POINTER) */
         if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
         *p = nullptr;
-        std::u16string h16;
-        if (!bstrHeader || !read_bstr_x(bstrHeader, h16) || h16.empty()) return E_INVALIDARG;
-        std::string hh = tt_u16_to_utf8(h16);
+        if (!bstrHeader) return E_INVALIDARG;
+        tt::TryBuf h8;
+        HRESULT hhr = append_bstr_utf8_x(bstrHeader, h8);
+        if (hhr < 0) return hhr;
+        if (!h8.size()) return E_INVALIDARG;
         std::string out;
         bool found = false;
         {
             tt::ScopedLock l(mu_);
             if (ready_state_ < 2) return E_FAIL;
             for (const auto &kv : resp_headers_) {
-                if (!strcasecmp(kv.first.c_str(), hh.c_str())) {
+                if (kv.first.size() == h8.size() &&
+                    tt_ascii_strncasecmp(kv.first.data(), h8.data(), h8.size()) == 0) {
                     if (found) out += ", ";
                     out += kv.second;
                     found = true;
@@ -2323,13 +2399,21 @@ public:
 
     HRESULT WINAPI setRequestHeader(BSTR bstrHeader, BSTR bstrValue) override
     {
-        std::u16string h16, v16;
-        if (!bstrHeader || !read_bstr_x(bstrHeader, h16) || h16.empty()) return E_INVALIDARG;
-        if (!read_bstr_x(bstrValue, v16)) return E_INVALIDARG;
-        std::string hh = tt_u16_to_utf8(h16);
-        std::string vv = tt_u16_to_utf8(v16);
-        if (hh.find_first_of(":\r\n") != std::string::npos || vv.find_first_of("\r\n") != std::string::npos)
+        if (!bstrHeader) return E_INVALIDARG;
+        tt::TryBuf h8, v8;
+        HRESULT hhr = append_bstr_utf8_x(bstrHeader, h8);
+        if (hhr < 0) return hhr;
+        if (!h8.size()) return E_INVALIDARG;
+        HRESULT vhr = append_bstr_utf8_x(bstrValue, v8);
+        if (vhr < 0) return vhr;
+        if (memchr(h8.data(), ':', h8.size()) || memchr(h8.data(), '\r', h8.size()) || memchr(h8.data(), '\n', h8.size()) ||
+            (v8.size() && (memchr(v8.data(), '\r', v8.size()) || memchr(v8.data(), '\n', v8.size()))))
             return E_INVALIDARG;
+        std::string hh, vv;
+        if (!try_assign_str_x(hh, h8.data(), h8.size())) return E_OUTOFMEMORY;
+        h8 = tt::TryBuf();
+        if (!try_assign_str_x(vv, v8.data(), v8.size())) return E_OUTOFMEMORY;
+        v8 = tt::TryBuf();
         tt::ScopedLock l(mu_);
         if (ready_state_ != 1 || in_flight_) return E_FAIL;
         for (auto &kv : req_headers_) {
@@ -2772,14 +2856,27 @@ public:
 
     HRESULT WINAPI open(BSTR bstrMethod, BSTR bstrUrl) override
     {
-        std::u16string m16, u16;
-        if (!bstrMethod || !read_bstr_x(bstrMethod, m16) || m16.empty()) return E_INVALIDARG;
-        if (!bstrUrl || !read_bstr_x(bstrUrl, u16) || u16.empty()) return E_INVALIDARG;
-        std::string method = tt_u16_to_utf8(m16);
-        if (!is_valid_http_method(method)) return E_INVALIDARG;
+        if (!bstrMethod || !bstrUrl) return E_INVALIDARG;
+        tt::TryBuf m8, u16_buf;
+        HRESULT mhr = append_bstr_utf8_x(bstrMethod, m8);
+        if (mhr < 0) return mhr;
+        if (!m8.size() || !is_valid_http_method(m8.data(), m8.size())) return E_INVALIDARG;
+        size_t u16_len = 0;
+        HRESULT uhr = read_bstr_u16_x(bstrUrl, u16_buf, &u16_len);
+        if (uhr < 0) return uhr;
+        if (!u16_len) return E_INVALIDARG;
+        std::string method;
+        if (!try_assign_str_x(method, m8.data(), m8.size())) return E_OUTOFMEMORY;
+        m8 = tt::TryBuf();
         for (char &ch : method) ch = (char)tt_ascii_toupper((unsigned char)ch);
         std::u16string base = host_ ? host_->host_get_url() : std::u16string();
-        std::string resolved = resolve_xhr_url(base, u16);
+        tt::TryBuf res_u8;
+        if (!resolve_xhr_url(base, reinterpret_cast<const WCHAR *>(u16_buf.data()), u16_len, res_u8))
+            return E_OUTOFMEMORY;
+        u16_buf = tt::TryBuf();
+        std::string resolved;
+        if (!try_assign_str_x(resolved, res_u8.data(), res_u8.size())) return E_OUTOFMEMORY;
+        res_u8 = tt::TryBuf();
         tt::ScopedLock l(mu_);
         gen_++;
         pending_events_.clear();

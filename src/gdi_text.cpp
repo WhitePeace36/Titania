@@ -28,7 +28,10 @@
 #include <sys/time.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <memory>
+#include <new>
 #include <string>
+#include <string_view>
 #include <fontconfig/fontconfig.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -157,9 +160,9 @@ void load_vert_subst(FT_Face face, std::unordered_map<uint16_t, uint16_t> &out)
     FT_ULong len = 0;
     if (!face || FT_Load_Sfnt_Table(face, FT_MAKE_TAG('G', 'S', 'U', 'B'), 0, nullptr, &len) || len < 10)
         return;
-    std::vector<uint8_t> buf(len);
-    if (FT_Load_Sfnt_Table(face, FT_MAKE_TAG('G', 'S', 'U', 'B'), 0, buf.data(), &len)) return;
-    const uint8_t *d = buf.data();
+    std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[len]);
+    if (!buf || FT_Load_Sfnt_Table(face, FT_MAKE_TAG('G', 'S', 'U', 'B'), 0, buf.get(), &len)) return;
+    const uint8_t *d = buf.get();
     size_t feat_off = tt_rd16_be(d + 6);
     size_t look_off = tt_rd16_be(d + 8);
     if (!feat_off || !look_off || feat_off + 2 > len || look_off + 2 > len) return;
@@ -279,16 +282,18 @@ char_range font_char_range(ft_file *file)
     FT_Face face = file->face;
     TT_OS2 *os2 = FT_IS_SFNT(face) ? (TT_OS2 *)FT_Get_Sfnt_Table(face, FT_SFNT_OS2) : nullptr;
     FT_ULong len = 0;
-    std::vector<uint8_t> cmap;
+    std::unique_ptr<uint8_t[]> cmap;
+    size_t cmap_len = 0;
     if (os2 && !FT_Load_Sfnt_Table(face, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, nullptr, &len) && len >= 4) {
-        cmap.resize(len);
-        if (FT_Load_Sfnt_Table(face, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, cmap.data(), &len)) cmap.clear();
+        cmap.reset(new (std::nothrow) uint8_t[len]);
+        if (cmap && !FT_Load_Sfnt_Table(face, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, cmap.get(), &len)) cmap_len = len;
+        else cmap.reset();
     }
     /* (o: up to 2^32 - 1 from the file, more than o + 2 can hold on i386) */
-    auto be16 = [&](size_t o) -> unsigned { return o < cmap.size() && cmap.size() - o >= 2 ? (unsigned)cmap[o] << 8 | cmap[o + 1] : 0; };
-    auto be32 = [&](size_t o) -> size_t { return o + 4 <= cmap.size() ? (size_t)be16(o) << 16 | be16(o + 2) : 0; };
+    auto be16 = [&](size_t o) -> unsigned { return o < cmap_len && cmap_len - o >= 2 ? (unsigned)cmap[o] << 8 | cmap[o + 1] : 0; };
+    auto be32 = [&](size_t o) -> size_t { return o + 4 <= cmap_len ? (size_t)be16(o) << 16 | be16(o + 2) : 0; };
     size_t uni = 0, sym = 0;
-    for (unsigned i = 0, n = be16(2); !cmap.empty() && i < n; i++) {
+    for (unsigned i = 0, n = be16(2); cmap_len && i < n; i++) {
         unsigned plat = be16(4 + i * 8), enc = be16(6 + i * 8);
         if (plat == 3 && enc == 1 && !uni) uni = be32(8 + i * 8);
         if (plat == 3 && enc == 0 && !sym) sym = be32(8 + i * 8);
@@ -653,26 +658,46 @@ template <class F> void enum_hklm_values(const char16_t *path, F fn)
     auto close = (RegCloseKey_t)tt_builtin_lookup("advapi32", "RegCloseKey");
     HANDLE k;
     if (!open || !enumv || !close || open((HANDLE)(LONG_PTR)(LONG)0x80000002, (const WCHAR *)path, 0, 0x20019 /* KEY_READ */, &k)) return;
-    std::vector<WCHAR> name(16384), data(4096);   /* value names are at most 16383 characters */
+    std::unique_ptr<WCHAR[]> name(new (std::nothrow) WCHAR[16384]);   /* value names are at most 16383 characters */
+    size_t data_cap = 4096;
+    std::unique_ptr<WCHAR[]> data(new (std::nothrow) WCHAR[data_cap]);
+    if (!name || !data) { close(k); return; }
     for (DWORD i = 0;; i++) {
-        DWORD nl = (DWORD)name.size(), dl = (DWORD)(data.size() * 2 - 2), type = 0;
-        LONG r = enumv(k, i, name.data(), &nl, nullptr, &type, (BYTE *)data.data(), &dl);
+        DWORD nl = 16384, dl = (DWORD)(data_cap * 2 - 2), type = 0;
+        LONG r = enumv(k, i, name.get(), &nl, nullptr, &type, (BYTE *)data.get(), &dl);
         if (r == 234 /* ERROR_MORE_DATA */) {
             size_t need = (size_t)(dl / 2) + 2;
-            if (need <= data.size()) need = data.size() * 2;
-            data.resize(need);
+            if (need <= data_cap) {
+                if (!tt::checked_mul(data_cap, (size_t)2, &need)) break;
+            }
+            size_t need_bytes = 0;
+            if (!tt::checked_mul(need, sizeof(WCHAR), &need_bytes) || need_bytes - 2 > UINT32_MAX) break;
+            std::unique_ptr<WCHAR[]> next(new (std::nothrow) WCHAR[need]);
+            if (!next) break;
+            data = std::move(next);
+            data_cap = need;
             i--;
             continue;
         }
         if (r) break;
-        name[std::min<size_t>(nl, name.size() - 1)] = 0;
-        size_t chars = std::min<size_t>(dl / 2, data.size() - 1);
+        name[std::min<size_t>(nl, 16383)] = 0;
+        size_t chars = std::min<size_t>(dl / 2, data_cap - 1);
         data[chars] = 0;
-        fn(std::u16string((const char16_t *)name.data()), type, std::u16string((const char16_t *)data.data(), chars));
+        fn(std::u16string_view((const char16_t *)name.get()), type, std::u16string_view((const char16_t *)data.get(), chars));
     }
     close(k);
 }
-std::string utf8(const std::u16string &s) { tt::U8 u((const WCHAR *)s.c_str()); return u.c_str(); }
+std::string utf8_view(std::u16string_view s)
+{
+    if (s.empty()) return {};
+    if (s.size() > (size_t)INT_MAX) return {};
+    int need = tt_utf16_to_utf8((const WCHAR *)s.data(), (int)s.size(), nullptr, 0);
+    if (need <= 0) return {};
+    std::unique_ptr<char[]> tmp(new (std::nothrow) char[(size_t)need]);
+    if (!tmp) return {};
+    tt_utf16_to_utf8((const WCHAR *)s.data(), (int)s.size(), tmp.get(), need);
+    return std::string(tmp.get(), (size_t)need);
+}
 /* "Face,charset" -> face and charset (-1 without one) */
 void split_charset(const std::string &v, std::string *face, int *cs)
 {
@@ -689,21 +714,23 @@ void load_substitutes()
     subst_generation = font_generation;
     substitutes.clear(); font_links.clear();
     enum_hklm_values(u"Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes",
-        [](const std::u16string &name, DWORD type, const std::u16string &data) {
+        [](std::u16string_view name, DWORD type, std::u16string_view data) {
             if (type != 1 /* REG_SZ */ && type != 2 /* REG_EXPAND_SZ */) return;
             subst_entry e; std::string from;
-            split_charset(utf8(name), &from, &e.from_charset);
-            split_charset(utf8(std::u16string(data.c_str())), &e.to, &e.to_charset);
+            size_t z = data.find(u'\0');
+            if (z != std::u16string_view::npos) data = data.substr(0, z);
+            split_charset(utf8_view(name), &from, &e.from_charset);
+            split_charset(utf8_view(data), &e.to, &e.to_charset);
             if (!from.empty() && !e.to.empty()) substitutes[lower(from)].push_back(e);
         });
     enum_hklm_values(u"Software\\Microsoft\\Windows NT\\CurrentVersion\\FontLink\\SystemLink",
-        [](const std::u16string &name, DWORD type, const std::u16string &data) {
+        [](std::u16string_view name, DWORD type, std::u16string_view data) {
             if (type != 7 /* REG_MULTI_SZ */ && type != 1 /* REG_SZ */) return;
-            std::vector<std::string> &faces = font_links[lower(utf8(name))];
+            std::vector<std::string> &faces = font_links[lower(utf8_view(name))];
             for (size_t at = 0; at < data.size();) {   /* "FILE.TTF,Face Name[,scale,scale]" per string */
                 size_t end = data.find(u'\0', at);
-                if (end == std::u16string::npos) end = data.size();
-                std::string line = utf8(data.substr(at, end - at));
+                if (end == std::u16string_view::npos) end = data.size();
+                std::string line = utf8_view(data.substr(at, end - at));
                 size_t c = line.find(',');
                 if (c != std::string::npos) {
                     std::string face = line.substr(c + 1);
@@ -855,25 +882,25 @@ bool vdmx_lookup(FT_Face face, int ppem, int height_target, int *out_ppem, int *
     FT_ULong len = 0;
     if (FT_Load_Sfnt_Table(face, FT_MAKE_TAG('V', 'D', 'M', 'X'), 0, nullptr, &len) || len < 6)
         return false;
-    std::vector<uint8_t> buf(len);
-    if (FT_Load_Sfnt_Table(face, FT_MAKE_TAG('V', 'D', 'M', 'X'), 0, buf.data(), &len)) return false;
-    uint16_t num_ratios = tt_rd16_be(buf.data() + 4);
+    std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[len]);
+    if (!buf || FT_Load_Sfnt_Table(face, FT_MAKE_TAG('V', 'D', 'M', 'X'), 0, buf.get(), &len)) return false;
+    uint16_t num_ratios = tt_rd16_be(buf.get() + 4);
     size_t ratios_end = 6 + (size_t)num_ratios * 4;
     size_t offs_end = ratios_end + (size_t)num_ratios * 2;
     if (offs_end > len) return false;
     size_t group_off = 0;
     for (uint16_t i = 0; i < num_ratios; i++) {
-        const uint8_t *r = buf.data() + 6 + (size_t)i * 4;
+        const uint8_t *r = buf.get() + 6 + (size_t)i * 4;
         if (r[0] != 1) continue;   /* Windows GDI matches bCharSet == 1 (non-zero default character set) */
         if ((r[1] == 0 && r[2] == 0 && r[3] == 0) || (r[1] == 1 && r[2] <= 1 && r[3] >= 1)) {
-            group_off = tt_rd16_be(buf.data() + ratios_end + (size_t)i * 2);
+            group_off = tt_rd16_be(buf.get() + ratios_end + (size_t)i * 2);
             break;
         }
     }
     if (!group_off || group_off + 4 > len) return false;
-    uint16_t recs = tt_rd16_be(buf.data() + group_off);
+    uint16_t recs = tt_rd16_be(buf.get() + group_off);
     if (group_off + 4 + (size_t)recs * 6 > len) return false;
-    const uint8_t *vt = buf.data() + group_off + 4;
+    const uint8_t *vt = buf.get() + group_off + 4;
     if (height_target > 0) {
         bool found = false;
         int best_pel = 0, best_ymax = 0, best_ymin = 0;
@@ -2664,27 +2691,30 @@ static WINAPI DWORD tt_GetKerningPairsA(HDC h, DWORD n, void *pairs)
     if (!n && pairs) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     DWORD total = tt_GetKerningPairsW(h, 0, nullptr);
     if (!total) return 0;
-    std::vector<KERNINGPAIR_> w(total);
-    DWORD got = tt_GetKerningPairsW(h, total, w.data());
-    std::vector<KERNINGPAIR_> out;
-    if (pairs) out.reserve(std::min<DWORD>(n, got));
+    size_t w_bytes = 0;
+    if (!tt::checked_mul((size_t)total, sizeof(KERNINGPAIR_), &w_bytes)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    std::unique_ptr<KERNINGPAIR_[]> w(new (std::nothrow) KERNINGPAIR_[total]);
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    DWORD got = tt_GetKerningPairsW(h, total, w.get());
     DWORD c = 0;
     for (DWORD i = 0; i < got; i++) {
-        const KERNINGPAIR_ &k = w[i];
+        KERNINGPAIR_ k = w[i];
         int f = acp_single(k.wFirst), sc = acp_single(k.wSecond);
         if (f < 0 || sc < 0) continue;
         if (pairs) {
             if (c >= n) break;
-            KERNINGPAIR_ a = k;
-            a.wFirst = (WORD)f;
-            a.wSecond = (WORD)sc;
-            out.push_back(a);
+            k.wFirst = (WORD)f;
+            k.wSecond = (WORD)sc;
+            w[c] = k;   /* compact in-place: c <= i always */
         }
         c++;
     }
     if (!pairs) return c;
-    size_t bytes = (size_t)out.size() * sizeof(KERNINGPAIR_);
-    return tt_mem_writable(pairs, bytes) && tt_poke_copy(pairs, out.data(), bytes) ? (DWORD)out.size() : 0;   /* Win11: the last error stays */
+    size_t bytes = (size_t)c * sizeof(KERNINGPAIR_);
+    return tt_mem_writable(pairs, bytes) && tt_poke_copy(pairs, w.get(), bytes) ? c : 0;   /* Win11: the last error stays */
 }
 /* GCP_* flags of the selected font (as Wine derives them): DBCS code pages, Arabic shaping, kerning pairs */
 static WINAPI DWORD tt_GetFontLanguageInfo(HDC h)
@@ -2718,10 +2748,11 @@ static WINAPI DWORD tt_GetFontUnicodeRanges(HDC h, void *gs)
     }
     DWORD size = (DWORD)(16 + ranges.size() * 4);
     if (!gs) return size;
-    std::vector<uint8_t> o(size);
-    DWORD v[4] = { size, 0, total, (DWORD)ranges.size() }; memcpy(o.data(), v, 16);
-    for (size_t i = 0; i < ranges.size(); i++) { WORD r[2] = { (WORD)ranges[i].first, (WORD)ranges[i].second }; memcpy(o.data() + 16 + i * 4, r, 4); }
-    return tt_mem_writable(gs, size) && tt_poke_copy(gs, o.data(), size) ? size : 0;   /* Win11: the last error stays */
+    std::unique_ptr<uint8_t[]> o(new (std::nothrow) uint8_t[size]);
+    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    DWORD v[4] = { size, 0, total, (DWORD)ranges.size() }; memcpy(o.get(), v, 16);
+    for (size_t i = 0; i < ranges.size(); i++) { WORD r[2] = { (WORD)ranges[i].first, (WORD)ranges[i].second }; memcpy(o.get() + 16 + i * 4, r, 4); }
+    return tt_mem_writable(gs, size) && tt_poke_copy(gs, o.get(), size) ? size : 0;   /* Win11: the last error stays */
 }
 static WINAPI BOOL tt_GetRasterizerCaps(void *st, UINT n)
 {

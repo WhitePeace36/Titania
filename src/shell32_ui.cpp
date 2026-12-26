@@ -13,6 +13,7 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/code_ptr.h"
 #include "util/locked_copy.h"
 #include "util/unwind_undo.h"
@@ -2093,13 +2094,18 @@ public:
     }
     HRESULT WINAPI SetSortColumns(const void *rgSortColumns, int cColumns) override
     {
-        if (cColumns < 0 || cColumns > 64) return E_INVALIDARG;
+        if (cColumns < 0) return E_INVALIDARG;
         std::vector<SortCol_u32> cols;
         if (cColumns > 0) {
             if (!rgSortColumns) return E_INVALIDARG;
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)cColumns, sizeof(SortCol_u32), &bytes)) return E_OUTOFMEMORY;
             if (!tt_probe_read_array(rgSortColumns, (size_t)cColumns, sizeof(SortCol_u32))) return E_POINTER;
+            void *volatile probe = malloc(bytes);
+            if (!probe) return E_OUTOFMEMORY;
+            free(probe);
             cols.resize((size_t)cColumns);
-            memcpy(cols.data(), rgSortColumns, (size_t)cColumns * sizeof(SortCol_u32));
+            memcpy(cols.data(), rgSortColumns, bytes);
         }
         tt::ScopedLock l(view_mtx_);
         sort_cols_ = std::move(cols);
@@ -2643,7 +2649,6 @@ static WINAPI HANDLE tt_DuplicateIcon(HINSTANCE hInst, HANDLE hIcon)
 
 static pthread_mutex_t g_sh_img_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<std::u16string, int> g_sh_img_cache;
-static constexpr size_t MAX_SH_IMG_CACHE = 4096;
 
 static WINAPI void tt_FreeIconList(HANDLE hIconList, int iIndex)
 {
@@ -2878,16 +2883,24 @@ static WINAPI HRESULT tt_SHLoadNonloadedIconOverlayIdentifiers() { return S_OK; 
 static WINAPI void tt_SHUpdateImageW(const WCHAR *pszHashItem, int iIndex, UINT uFlags, int iImageIndex)
 {
     tt_set_last_error(0);
-    size_t len = 0;
-    if (!pszHashItem || !tt_safe_wcsnlen(pszHashItem, 4096, &len) || len == 0 || len == 4096) return;
-    std::u16string key((const char16_t *)pszHashItem, len);
+    size_t len = 0, bytes = 0;
+    if (!pszHashItem || !tt_peek_len(pszHashItem, &len) || len == 0 ||
+        !tt::checked_mul(len, sizeof(WCHAR), &bytes)) return;
+    std::u16string key;
+    if (len > key.capacity()) {
+        size_t cap = len < 14 ? 14 : len, ac = 0, ab = 0;
+        if (!tt::checked_add(cap, (size_t)1, &ac) || !tt::checked_mul(ac, sizeof(char16_t), &ab)) return;
+        void *volatile pr = malloc(ab);
+        if (!pr) return;
+        free(pr);
+    }
+    key.resize(len);
+    if (!tt_peek_copy(&key[0], pszHashItem, bytes)) return;
     char suffix[48];
     snprintf(suffix, sizeof(suffix), "|%d|%u", iIndex, uFlags);
     for (const char *p = suffix; *p; p++) key.push_back((char16_t)(unsigned char)*p);
     {
         tt::ScopedLock lk(g_sh_img_lock);
-        if (g_sh_img_cache.size() >= MAX_SH_IMG_CACHE && g_sh_img_cache.find(key) == g_sh_img_cache.end())
-            g_sh_img_cache.clear();
         g_sh_img_cache[key] = iImageIndex;
     }
     auto notify = (void (WINAPI *)(LONG, UINT, const void *, const void *))tt_builtin_lookup("shell32", "SHChangeNotify");
@@ -2902,9 +2915,11 @@ static WINAPI void tt_SHUpdateImageA(const char *pszHashItem, int iIndex, UINT u
 {
     tt_set_last_error(0);
     size_t len = 0;
-    if (!pszHashItem || !tt_safe_strnlen(pszHashItem, 1, 4096, &len) || len == 0 || len == 4096) return;
-    std::string s(pszHashItem, len);
-    WCHAR *w = tt_acp2w(s.c_str(), -1);
+    if (!pszHashItem || !tt_peek_len(pszHashItem, &len) || len == 0) return;
+    std::unique_ptr<char[]> s(new (std::nothrow) char[len + 1]);
+    if (!s || !tt_peek_copy(s.get(), pszHashItem, len)) return;
+    s[len] = '\0';
+    WCHAR *w = tt_acp2w(s.get(), -1);
     if (!w) return;
     tt_SHUpdateImageW(w, iIndex, uFlags, iImageIndex);
     free(w);
@@ -3252,7 +3267,8 @@ static WINAPI HANDLE tt_SHCreatePropSheetExtArrayEx(HKEY hKey, const WCHAR *pszS
             }
             if (got_guid) {
                 IShellPropSheetExt_u32 *ext = nullptr;
-                if (co_create(&clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IShellPropSheetExt_u32, (void **)&ext) == S_OK && ext) {
+                GUID iid_pse = IID_IShellPropSheetExt_u32;
+                if (co_create(&clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &iid_pse, (void **)&ext) == S_OK && ext) {
                     bool keep = true;
                     if (pdtobj) {
                         tt::UnwindUndo undo_ext(ext, [](void *x) { tt::com_release_safe(static_cast<IShellPropSheetExt_u32 *>(x)); });
@@ -4595,7 +4611,8 @@ static WINAPI HRESULT tt_SHOpenOrGetFolderView(const void *pidl, DWORD flags, co
     HRESULT hr = E_FAIL;
     if (pidl) {
         auto bto = TT_BUILTIN_FN("shell32", SHBindToObject, HRESULT, tt::IUnknown *, const void *, void *, const GUID *, void **);
-        if (bto) hr = bto(nullptr, pidl, nullptr, &IID_SF, (void **)&sf);
+        GUID iid_sf = IID_SF;
+        if (bto) hr = bto(nullptr, pidl, nullptr, &iid_sf, (void **)&sf);
     } else {
         auto gdf = TT_BUILTIN_FN("shell32", SHGetDesktopFolder, HRESULT, void **);
         if (gdf) hr = gdf((void **)&sf);

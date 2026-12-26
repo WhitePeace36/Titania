@@ -1291,6 +1291,19 @@ static inline bool read_bstr_d(BSTR b, std::u16string &out, bool *was_null = nul
     if (!tt_peek_len(reinterpret_cast<const WCHAR *>(b), &len)) return false;
     if (!len) return true;
     if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || len > out.max_size()) return false;
+    if (len > out.capacity()) {
+        /* Fallible probe before libstdc++ throwing operator new (-fno-exceptions).
+         * shortcut: another thread can take the memory between free and resize. */
+        std::u16string().swap(out);
+        size_t cap = len < 14 ? 14 : len;
+        size_t alloc_chars = 0, alloc_bytes = 0;
+        if (!tt::checked_add(cap, (size_t)1, &alloc_chars) ||
+            !tt::checked_mul(alloc_chars, sizeof(char16_t), &alloc_bytes))
+            return false;
+        void *volatile probe = malloc(alloc_bytes);
+        if (!probe) return false;
+        free(probe);
+    }
     out.resize(len);
     if (!tt_peek_copy(&out[0], b, bytes)) { out.clear(); return false; }
     return true;
