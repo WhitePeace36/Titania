@@ -81,7 +81,7 @@ struct WinUsbOp {
     uint64_t issuer = 0;
     uint64_t deadline_ns = 0;
     void *ov = nullptr;
-    WinUsbSyncResult *sync = nullptr;
+    std::shared_ptr<WinUsbSyncResult> sync;
     UCHAR *guest_buf = nullptr;
     ULONG guest_len = 0;
     std::unique_ptr<uint8_t, decltype(&free)> data{ nullptr, &free };
@@ -168,7 +168,6 @@ void complete_done_locked(WinUsbAsync *a)
     if (a->done.empty()) return;
     std::vector<WinUsbOp *> v;
     v.swap(a->done);
-    std::vector<WinUsbSyncResult *> syncs;
     a->completing.begin();
     pthread_mutex_unlock(&a->mu);
     for (WinUsbOp *op : v) {
@@ -205,14 +204,15 @@ void complete_done_locked(WinUsbAsync *a)
         if (op->sync) {
             op->sync->win_err = win_err;
             op->sync->bytes = bytes;
-            syncs.push_back(op->sync);
         } else {
             tt_overlapped_complete(a->dev_obj, op->ov, st, bytes, false);
         }
-        delete op;
     }
     pthread_mutex_lock(&a->mu);
-    for (WinUsbSyncResult *sr : syncs) sr->done = true;
+    for (WinUsbOp *op : v) {
+        if (op->sync) op->sync->done = true;
+        delete op;
+    }
     a->completing.end(&a->cv);
     pthread_cond_broadcast(&a->cv);
 }
@@ -403,13 +403,14 @@ BOOL submit_sync_interrupt(void *iface, UCHAR pipe_id, bool is_in, UCHAR *buf, U
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    auto res = tt::try_make_shared<WinUsbSyncResult>();
+    if (!res) { tt_object_release(pin); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     WinUsbOp *op = new (std::nothrow) WinUsbOp();
     if (!op) { tt_object_release(pin); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    WinUsbSyncResult res{};
     op->iface_id = iface_id;
     op->pipe_id = pipe_id;
     op->is_in = is_in;
-    op->sync = &res;
+    op->sync = res;
     op->guest_buf = buf;
     op->guest_len = buf_len;
     op->issuer = tt_issuer();
@@ -458,15 +459,15 @@ BOOL submit_sync_interrupt(void *iface, UCHAR pipe_id, bool is_in, UCHAR *buf, U
         return FALSE;
     }
     wake_reaper(async.get());
-    while (!res.done) {
+    while (!res->done) {
         complete_done_locked(async.get());
-        if (res.done) break;
+        if (res->done) break;
         pthread_cond_wait(&async->cv, &async->mu);
     }
     pthread_mutex_unlock(&async->mu);
     tt_object_release(pin);
-    if (res.win_err) { tt_set_last_error(res.win_err); return FALSE; }
-    if (len_out && !tt_poke(len_out, res.bytes)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (res->win_err) { tt_set_last_error(res->win_err); return FALSE; }
+    if (len_out && !tt_poke(len_out, res->bytes)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 

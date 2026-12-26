@@ -465,10 +465,18 @@ static void WINAPI dq_throw_cb(HANDLE h, void *ctx, const void *act)
 {
     (void)h; (void)ctx; (void)act;
     if (g_dq_ev) SetEvent(g_dq_ev);
-    /* Force worker SEH unwind via unhandled custom exception caught by VEH or longjmp?
-     * Use setjmp/longjmp? No, dq_worker_cb runs on a threadpool thread; raising an exception
-     * that unwinds dq_worker_cb requires a handler on that thread, so we just verify normal
-     * completion + SwDevice/EnumPwrSchemes longjmp unwind here. */
+}
+
+static HANDLE g_dq_term_entered = NULL;
+static HANDLE g_dq_term_hold = NULL;
+static volatile DWORD g_dq_term_tid = 0;
+static void WINAPI dq_term_cb(HANDLE h, void *ctx, const void *act)
+{
+    (void)h; (void)ctx; (void)act;
+    if (InterlockedCompareExchange((volatile LONG *)&g_dq_term_tid, (LONG)GetCurrentThreadId(), 0) == 0) {
+        if (g_dq_term_entered) SetEvent(g_dq_term_entered);
+        if (g_dq_term_hold) WaitForSingleObject(g_dq_term_hold, 5000);
+    }
 }
 
 static void test_h16j7_h16j11_h16j15_pwr_cfg(void *noaccess, void *ro)
@@ -531,7 +539,7 @@ static void test_h16j7_h16j11_h16j15_pwr_cfg(void *noaccess, void *ro)
     CHECK(jumped == 1 && hsw != NULL, "H16J-7 SwDeviceCreate longjmp jumped=%d hsw=%p", jumped, hsw);
     if (hsw) p_swcl(hsw);
 
-    /* H16J-7: DevCreateObjectQuery smoke */
+    /* H16J-7: DevCreateObjectQuery smoke + TerminateThread during DQ_ACTION_ADD unwind */
     g_dq_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
     HANDLE hdq = NULL;
     HRESULT dqhr = p_dqc(3 /* DevObjectTypeDevice */, 0, 0, NULL, 0, NULL, (void *)dq_throw_cb, NULL, &hdq);
@@ -541,6 +549,34 @@ static void test_h16j7_h16j11_h16j15_pwr_cfg(void *noaccess, void *ro)
         p_dqcl(hdq);
     }
     if (g_dq_ev) { CloseHandle(g_dq_ev); g_dq_ev = NULL; }
+
+    g_dq_term_tid = 0;
+    g_dq_term_entered = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_dq_term_hold = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE hdq2 = NULL;
+    HRESULT dqhr2 = p_dqc(3 /* DevObjectTypeDevice */, 0, 0, NULL, 0, NULL, (void *)dq_term_cb, NULL, &hdq2);
+    CHECK(SUCCEEDED(dqhr2) && hdq2 != NULL, "H16J-7 DevCreateObjectQuery(term) hr=%#lx", (unsigned long)dqhr2);
+    if (hdq2) {
+        if (WaitForSingleObject(g_dq_term_entered, 2000) == WAIT_OBJECT_0 && g_dq_term_tid != 0) {
+            typedef LONG (WINAPI *nt_term_t)(HANDLE, LONG);
+            HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+            nt_term_t p_ntterm = ntdll ? (nt_term_t)(void *)GetProcAddress(ntdll, "NtTerminateThread") : NULL;
+            HANDLE ht = OpenThread(THREAD_TERMINATE | SYNCHRONIZE, FALSE, g_dq_term_tid);
+            CHECK(ht != NULL && p_ntterm != NULL, "H16J-7 OpenThread/NtTerminateThread worker tid=%lu", (unsigned long)g_dq_term_tid);
+            if (ht && p_ntterm) {
+                LONG tst = p_ntterm(ht, 0);
+                CHECK(tst == 0, "H16J-7 NtTerminateThread dq_worker_cb st=%#lx", (unsigned long)tst);
+                WaitForSingleObject(ht, 2000);
+                CloseHandle(ht);
+            } else if (ht) {
+                CloseHandle(ht);
+            }
+        }
+        SetEvent(g_dq_term_hold);
+        p_dqcl(hdq2);
+    }
+    if (g_dq_term_entered) { CloseHandle(g_dq_term_entered); g_dq_term_entered = NULL; }
+    if (g_dq_term_hold) { CloseHandle(g_dq_term_hold); g_dq_term_hold = NULL; }
 }
 
 /* ---- H16J-8: scanf NULL input / stream / format invalid-parameter handler ---- */

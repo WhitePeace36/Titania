@@ -3608,10 +3608,10 @@ static void WINAPI dq_worker_cb(void *tp_instance, void *data)
     {
         auto *found = new (std::nothrow) std::vector<OwnedDevObject>();
         struct FoundGuard { std::vector<OwnedDevObject> *p; ~FoundGuard() { delete p; } } found_guard{ found };
-        tt::UnwindUndo found_undo(found, [](void *p) { delete (std::vector<OwnedDevObject> *)p; }, true);
         if (found) {
             collect_matching_objects(ctx->type, ctx->flags, ctx->req_keys, ctx->filters,
                                      ctx->has_restrict_ids ? &ctx->restrict_ids : nullptr, *found);
+            tt::UnwindUndo found_undo(found, [](void *p) { delete (std::vector<OwnedDevObject> *)p; }, true);
 
             for (const auto &obj : *found) {
                 {
