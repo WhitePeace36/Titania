@@ -14,6 +14,7 @@
 #include <msacm.h>
 #include <vfw.h>
 #include <stdint.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -534,13 +535,32 @@ static void test_msacm_choose(void *nx)
 
 /* ================================================================== 7. msvfw32.cpp */
 
+static jmp_buf g_vfw_jb;
+static volatile int g_vfw_catch = 0;
+static volatile DWORD g_vfw_exc = 0;
+static int g_vfw_close_msgs = 0;
+
+static LONG CALLBACK vfw_unwind_veh(PEXCEPTION_POINTERS ep)
+{
+    if (g_vfw_catch && ep->ExceptionRecord->ExceptionCode == 0xE0001440u) {
+        g_vfw_catch = 0;
+        g_vfw_exc = ep->ExceptionRecord->ExceptionCode;
+        longjmp(g_vfw_jb, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static LRESULT CALLBACK valid_vfw_proc(DWORD_PTR id, HDRVR hdrvr, UINT msg, LPARAM lp1, LPARAM lp2)
 {
     (void)id; (void)hdrvr; (void)lp1; (void)lp2;
-    if (msg == DRV_LOAD || msg == DRV_ENABLE || msg == DRV_OPEN ||
-        msg == DRV_CLOSE || msg == DRV_DISABLE || msg == DRV_FREE)
+    if (msg == DRV_LOAD || msg == DRV_ENABLE || msg == DRV_OPEN)
         return 1;
+    if (msg == DRV_CLOSE || msg == DRV_DISABLE || msg == DRV_FREE) {
+        g_vfw_close_msgs++;
+        return 1;
+    }
     if (msg == ICM_USER + 5) return 0x1234;
+    if (msg == ICM_USER + 6) RaiseException(0xE0001440u, 0, 0, NULL);
     return ICERR_UNSUPPORTED;
 }
 
@@ -595,12 +615,25 @@ static void test_msvfw32(void *nx)
         VirtualFree(stub, 0, MEM_RELEASE);
     }
 
-    /* 3. Normal valid C DRIVERPROC works end-to-end */
+    /* 3. Normal valid C DRIVERPROC works end-to-end + SEH unwind out of ICSendMessage does not leak inflight */
     HIC h_ok = pOpenFn(ICTYPE_VIDEO, fcc, ICMODE_QUERY, (FARPROC)valid_vfw_proc);
     CHECK(h_ok != NULL, "msvfw32: ICOpenFunction(valid)");
     if (h_ok) {
         CHECK(pSend(h_ok, ICM_USER + 5, 0, 0) == 0x1234, "msvfw32: ICSendMessage(valid)");
-        CHECK(pClose(h_ok) == ICERR_OK, "msvfw32: ICClose(valid)");
+        PVOID veh = AddVectoredExceptionHandler(1, vfw_unwind_veh);
+        g_vfw_exc = 0;
+        if (!setjmp(g_vfw_jb)) {
+            g_vfw_catch = 1;
+            pSend(h_ok, ICM_USER + 6, 0, 0);
+            g_vfw_catch = 0;
+        } else {
+            g_vfw_catch = 0;
+        }
+        if (veh) RemoveVectoredExceptionHandler(veh);
+        CHECK(g_vfw_exc == 0xE0001440u, "msvfw32: ICSendMessage SEH unwind caught (%#lx)", (unsigned long)g_vfw_exc);
+        g_vfw_close_msgs = 0;
+        CHECK(pClose(h_ok) == ICERR_OK, "msvfw32: ICClose(valid) after unwind");
+        CHECK(g_vfw_close_msgs == 3, "msvfw32: ICClose delivered CLOSE/DISABLE/FREE after unwind (got %d)", g_vfw_close_msgs);
     }
 
     FreeLibrary(h);

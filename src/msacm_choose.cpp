@@ -9,6 +9,7 @@
  */
 #include "ui.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/k32_alloc.h"
 #include <climits>
 #include <cstdint>
@@ -228,6 +229,17 @@ State *state_of(HWND d)
     return (State *)GetPropW_(d, (const WCHAR *)u"tt_acmchoose");
 }
 
+bool call_hook(const CHOOSE<WCHAR> *c, HWND d, UINT msg, WPARAM wp, LPARAM lp, UINT *out = nullptr)
+{
+    if (!(c->fdwStyle & S_HOOK)) return false;
+    UINT (WINAPI *hook)(HWND, UINT, WPARAM, LPARAM) = nullptr;
+    if (!tt_peek_copy(&hook, &c->pfnHook, sizeof hook) || !tt_code_callable((const void *)hook)) return false;
+    UINT r = 0;
+    { tt::AppCall app; r = hook(d, msg, wp, lp); }
+    if (out) *out = r;
+    return true;
+}
+
 INT_PTR WINAPI choose_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
 {
     State *s = state_of(d);
@@ -237,10 +249,8 @@ INT_PTR WINAPI choose_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         SetPropW_(d, (const WCHAR *)u"tt_acmchoose", (HANDLE)s);
         init(d, *s);
         /* the hook sees WM_INITDIALOG after the lists are filled, with lCustData (as for the common dialogs) */
-        if ((s->c->fdwStyle & S_HOOK) && tt_code_callable((const void *)s->c->pfnHook)) {
-            tt::AppCall app;
-            return (INT_PTR)s->c->pfnHook(d, msg, wp, s->c->lCustData);
-        }
+        UINT hr = 0;
+        if (call_hook(s->c, d, msg, wp, s->c->lCustData, &hr)) return (INT_PTR)hr;
         return TRUE;
     }
     if (!s) return FALSE;
@@ -248,17 +258,11 @@ INT_PTR WINAPI choose_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         /* remove in WM_NCDESTROY (not WM_DESTROY) so hooks still receive WM_DESTROY, child teardown and WM_NCDESTROY */
         UI("user32", RemovePropW, HANDLE (WINAPI *)(HWND, const WCHAR *));
         RemovePropW_(d, (const WCHAR *)u"tt_acmchoose");
-        if ((s->c->fdwStyle & S_HOOK) && tt_code_callable((const void *)s->c->pfnHook)) {
-            tt::AppCall app;
-            s->c->pfnHook(d, msg, wp, lp);
-        }
+        call_hook(s->c, d, msg, wp, lp);
         return FALSE;
     }
-    if ((s->c->fdwStyle & S_HOOK) && tt_code_callable((const void *)s->c->pfnHook)) {
-        UINT r = 0;
-        { tt::AppCall app; r = s->c->pfnHook(d, msg, wp, lp); }
-        if (r) return (INT_PTR)r;
-    }
+    UINT r = 0;
+    if (call_hook(s->c, d, msg, wp, lp, &r) && r) return (INT_PTR)r;
     if (msg != WM_COMMAND_) return FALSE;
     switch (UI_LOWORD(wp)) {
     case 1 /* IDOK */: end_dialog(d, accept(d, *s)); return TRUE;

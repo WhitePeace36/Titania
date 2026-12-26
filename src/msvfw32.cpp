@@ -2612,11 +2612,23 @@ static WINAPI LRESULT tt_ICSendMessage(HANDLE hic, UINT msg, DWORD_PTR dw1, DWOR
     DRIVERPROC_ proc = nullptr;
     DWORD_PTR drv_id = 0;
     HANDLE hdrv = nullptr;
+    tt::UnwindUndo undo_inflight(nullptr, [](void *p) {
+        if (!p) return;
+        auto *he = static_cast<HicEntry *>(p);
+        bool fin = false;
+        {
+            tt::ScopedLock l(g_ic_lock);
+            he->inflight--;
+            fin = (he->inflight == 0 && he->closing);
+        }
+        if (fin) free_hic_entry(he);
+    }, true);
     {
         tt::ScopedLock l(g_ic_lock);
         e = find_hic_locked(hic);
         if (!e) return ICERR_BADHANDLE_;
         e->inflight++;
+        undo_inflight.held(e);
         proc = e->proc;
         drv_id = e->drv_id;
         hdrv = e->hdrv;
@@ -2635,6 +2647,7 @@ static WINAPI LRESULT tt_ICSendMessage(HANDLE hic, UINT msg, DWORD_PTR dw1, DWOR
     {
         tt::ScopedLock l(g_ic_lock);
         e->inflight--;
+        undo_inflight.end();
         finish = (e->inflight == 0 && e->closing);
     }
     if (finish) teardown_hic(e);
