@@ -38,6 +38,7 @@
 #include "util/rwlock.h"
 #include "util/pe_view.h"
 #include "util/fd_io.h"
+#include "util/guest_copy.h"
 #include "util/file_sources.h"
 #include "util/guest_copy.h"
 #include "nt_internal.h"
@@ -2605,10 +2606,9 @@ static WINAPI BOOL tt_GetCurrentActCtx(HANDLE *h)
     HANDLE cur = nullptr;
     ACTCTX_STACK_ *stk = *(ACTCTX_STACK_ *volatile *)(tt_teb() + (TT_64 ? 0x2c8 : 0x1a8));
     RTL_ACTCTX_FRAME_ *fr = nullptr;
-    NTSTATUS pst = 0;
-    if (stk && tt_probe_read_val(&stk->ActiveFrame, &fr, &pst) && fr) {
+    if (stk && tt_peek_copy(&fr, &stk->ActiveFrame, sizeof(fr)) && fr) {
         void *ctx_ptr = nullptr;
-        if (tt_probe_read_val(&fr->ActivationContext, &ctx_ptr, &pst))
+        if (tt_peek_copy(&ctx_ptr, &fr->ActivationContext, sizeof(ctx_ptr)))
             cur = (HANDLE)ctx_ptr;
     }
     if (cur) ctx_give(ctx_ref(cur));
@@ -2958,8 +2958,8 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
         bool ok = false;
         with_sxs_sets(c, allow_proc, [&](const sxs_set *cs, const sxs_set *ps) {
             const sxs_set *set = cs ? cs : ps;
-            if (set && q.asm_idx < set->asm_infos.size() && q.file_idx < set->asm_infos[q.asm_idx].files.size()) {
-                fname = set->asm_infos[q.asm_idx].files[q.file_idx];
+            if (set && q.asm_idx >= 1 && q.asm_idx <= set->asm_infos.size() && q.file_idx < set->asm_infos[q.asm_idx - 1].files.size()) {
+                fname = set->asm_infos[q.asm_idx - 1].files[q.file_idx];
                 ok = true;
             }
             return ok;
@@ -3675,7 +3675,8 @@ static NTSTATUS rtl_find_actctx_section_string_impl(ULONG flags, const void *ext
     DWORD saved = tt_get_last_error();
     KEYED_DATA dummy_kd = {};
     dummy_kd.cbSize = sizeof dummy_kd;
-    BOOL ok = tt_FindActCtxSectionStringW(flags, ext, id, (LPCWSTR)s.c_str(), data ? data : &dummy_kd);
+    ULONG eff_flags = data ? flags : (flags & ~(ULONG)FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX);
+    BOOL ok = tt_FindActCtxSectionStringW(eff_flags, ext, id, (LPCWSTR)s.c_str(), data ? data : &dummy_kd);
     DWORD err = tt_get_last_error();
     tt_set_last_error(saved);
     return ok ? 0 : actctx_err_to_nt(err);

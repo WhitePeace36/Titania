@@ -1779,6 +1779,14 @@ struct DedicatedStartCtx {
     int32_t apartment_type;
     HANDLE ready_ev;
     HRESULT hr;
+    LONG refs;
+    void release()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (ready_ev) cm_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(ready_ev);
+            delete this;
+        }
+    }
 };
 
 struct MSG_cm {
@@ -1809,16 +1817,18 @@ DWORD WINAPI dq_worker_main(void *arg)
 
     HWND hwnd = create_dq_message_window();
     if (!hwnd) {
-        ctx->hr = E_FAIL;
+        __atomic_store_n(&ctx->hr, E_FAIL, __ATOMIC_RELEASE);
         cm_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(ev);
+        ctx->release();
         if (com_inited) cm_api<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
         q->Release();
         return 1;
     }
 
     q->attach_thread(cm_current_tid(), hwnd);
-    ctx->hr = S_OK;
+    __atomic_store_n(&ctx->hr, S_OK, __ATOMIC_RELEASE);
     cm_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(ev);
+    ctx->release();
 
     /* Pump Win32 messages until ShutdownQueueAsync posts WM_QUIT */
     typedef BOOL (WINAPI *gm_t)(MSG_cm *, HWND, UINT, UINT);
@@ -1990,13 +2000,19 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
 
     DispatcherQueueImpl *q = new (std::nothrow) DispatcherQueueImpl(true);
     if (!q) { cm_api<ch_t>("kernel32", "CloseHandle")(ev); return E_OUTOFMEMORY; }
+    DedicatedStartCtx *ctx = new (std::nothrow) DedicatedStartCtx{ q, options.apartmentType, ev, E_FAIL, 2 };
+    if (!ctx) {
+        cm_api<ch_t>("kernel32", "CloseHandle")(ev);
+        q->Release();
+        return E_OUTOFMEMORY;
+    }
     q->AddRef();   /* worker thread owns a reference */
-    DedicatedStartCtx ctx = { q, options.apartmentType, ev, E_FAIL };
 
     DWORD err = 0;
-    HANDLE th = tt_thread_create_native((void *)dq_worker_main, &ctx, &err);
+    HANDLE th = tt_thread_create_native((void *)dq_worker_main, ctx, &err);
     if (!th) {
-        cm_api<ch_t>("kernel32", "CloseHandle")(ev);
+        ctx->release(); /* worker's ref */
+        ctx->release(); /* caller's ref (closes ev and deletes ctx) */
         q->Release();   /* release worker's ref */
         q->Release();   /* release our ref */
         return E_OUTOFMEMORY;
@@ -2005,13 +2021,14 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
     HANDLE waits[2] = { ev, th };
     if (!tt_process_only_exiter())
         cm_api<wfmo_t>("kernel32", "WaitForMultipleObjects")(2, waits, FALSE, 0xFFFFFFFFu /* INFINITE */);
-    cm_api<ch_t>("kernel32", "CloseHandle")(ev);
-    if (ctx.hr < 0) {
+    HRESULT start_hr = __atomic_load_n(&ctx->hr, __ATOMIC_ACQUIRE);
+    ctx->release();
+    if (start_hr < 0) {
         if (!tt_process_only_exiter())
             cm_api<wfso_t>("kernel32", "WaitForSingleObject")(th, 5000);
         cm_api<ch_t>("kernel32", "CloseHandle")(th);
         q->Release();
-        return ctx.hr;
+        return start_hr;
     }
 
     DispatcherQueueControllerImpl *ctrl = new (std::nothrow) DispatcherQueueControllerImpl(q, th);
@@ -3070,41 +3087,51 @@ static WINAPI NTSTATUS tt_PsmTimerStart(void *timer, uint64_t limit_100ns)
 static WINAPI NTSTATUS tt_PsmTimerElapsedResourceTimeGet(void *timer, uint64_t *elapsed_100ns)
 {
     if (!elapsed_100ns || !tt_mem_writable(elapsed_100ns, sizeof(*elapsed_100ns))) return (NTSTATUS)0xC000000D;
-    *elapsed_100ns = 0;
+    uint64_t zero = 0;
+    if (!tt_poke_copy(elapsed_100ns, &zero, sizeof(zero))) return (NTSTATUS)0xC0000005;
     if (!timer) return (NTSTATUS)0xC000000D;
-    pthread_mutex_lock(&g_bi_psm_lock);
-    for (const auto &p : g_psm_timers) {
-        if (p.first == (uintptr_t)timer) {
-            if (p.second.running) {
-                uint64_t now = cm_mono_ns();
-                *elapsed_100ns = (now > p.second.start_ns) ? (now - p.second.start_ns) / 100ull : 0;
+    uint64_t val = 0;
+    bool found = false;
+    {
+        tt::ScopedLock lk(g_bi_psm_lock);
+        for (const auto &p : g_psm_timers) {
+            if (p.first == (uintptr_t)timer) {
+                found = true;
+                if (p.second.running) {
+                    uint64_t now = cm_mono_ns();
+                    val = (now > p.second.start_ns) ? (now - p.second.start_ns) / 100ull : 0;
+                }
+                break;
             }
-            pthread_mutex_unlock(&g_bi_psm_lock);
-            return 0;
         }
     }
-    pthread_mutex_unlock(&g_bi_psm_lock);
-    return (NTSTATUS)0xC0000008;
+    if (!found) return (NTSTATUS)0xC0000008;
+    return tt_poke_copy(elapsed_100ns, &val, sizeof(val)) ? 0 : (NTSTATUS)0xC0000005;
 }
 static WINAPI NTSTATUS tt_PsmTimerRemainingResourceTimeGet(void *timer, uint64_t *rem_100ns)
 {
     if (!rem_100ns || !tt_mem_writable(rem_100ns, sizeof(*rem_100ns))) return (NTSTATUS)0xC000000D;
-    *rem_100ns = 0;
+    uint64_t zero = 0;
+    if (!tt_poke_copy(rem_100ns, &zero, sizeof(zero))) return (NTSTATUS)0xC0000005;
     if (!timer) return (NTSTATUS)0xC000000D;
-    pthread_mutex_lock(&g_bi_psm_lock);
-    for (const auto &p : g_psm_timers) {
-        if (p.first == (uintptr_t)timer) {
-            if (p.second.running) {
-                uint64_t now = cm_mono_ns();
-                uint64_t elapsed = (now > p.second.start_ns) ? (now - p.second.start_ns) : 0;
-                *rem_100ns = (p.second.limit_ns > elapsed) ? (p.second.limit_ns - elapsed) / 100ull : 0;
+    uint64_t val = 0;
+    bool found = false;
+    {
+        tt::ScopedLock lk(g_bi_psm_lock);
+        for (const auto &p : g_psm_timers) {
+            if (p.first == (uintptr_t)timer) {
+                found = true;
+                if (p.second.running) {
+                    uint64_t now = cm_mono_ns();
+                    uint64_t elapsed = (now > p.second.start_ns) ? (now - p.second.start_ns) : 0;
+                    val = (p.second.limit_ns > elapsed) ? (p.second.limit_ns - elapsed) / 100ull : 0;
+                }
+                break;
             }
-            pthread_mutex_unlock(&g_bi_psm_lock);
-            return 0;
         }
     }
-    pthread_mutex_unlock(&g_bi_psm_lock);
-    return (NTSTATUS)0xC0000008;
+    if (!found) return (NTSTATUS)0xC0000008;
+    return tt_poke_copy(rem_100ns, &val, sizeof(val)) ? 0 : (NTSTATUS)0xC0000005;
 }
 static WINAPI NTSTATUS tt_PsmTimerCleanup(void *timer)
 {

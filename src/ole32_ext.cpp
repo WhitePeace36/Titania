@@ -540,7 +540,9 @@ public:
         HRESULT shr = E_FAIL;
         { tt::AppCall app; shr = right->IsSystemMoniker(&sys); }
         if (shr == S_OK && sys == 3 /* MKSYS_ANTIMONIKER */) {
-            return S_OK;
+            DWORD n = tt_moniker_anti_count(right);
+            if (n <= 1) return S_OK;
+            return tt_moniker_anti_create(n - 1, (void **)out);
         }
         if (only_not_generic) return (HRESULT)0x800401E2; /* MK_E_NEEDGENERIC */
         return api<HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **)>("ole32", "CreateGenericComposite")(this, right, out);
@@ -823,7 +825,7 @@ public:
             if (n <= 1) return S_OK;
             return tt_moniker_anti_create(n - 1, (void **)out);
         }
-        if (only_not_generic) return (HRESULT)0x800401EA;
+        if (only_not_generic) return (HRESULT)0x800401E2; /* MK_E_NEEDGENERIC */
         return api<HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **)>("ole32", "CreateGenericComposite")(this, right, out);
     }
     HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override { return enum_atomic_moniker(out, E_POINTER); }

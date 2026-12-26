@@ -965,22 +965,29 @@ public:
         if (!key || !pv || !tt_mem_readable(key, sizeof(PROPERTYKEY)) || !tt_mem_readable(pv, sizeof(PROPVARIANT))) return E_POINTER_;
         PROPERTYKEY k = read_pkey(key);
         if (k.fmtid == FMTID_NamedProperties_) return E_FAIL_;
+        { tt::ScopedLock lk(lock_); if (persist_flags_ & 1u /* FPSPS_READONLY */) return STG_E_ACCESSDENIED_; }
         PROPVARIANT src = {};
         memcpy(&src, pv, sizeof src);
         HRESULT hr = S_OK;
         PvBox *nb = PvBox::make_copy(&src, &hr);
         if (hr < 0) return hr;
         PvBox *old = nullptr;
+        bool ro = false;
         {
             tt::ScopedLock lk(lock_);
-            Entry *e = find_locked(k);
-            if (e) {
-                old = e->val;
-                e->val = nb;
+            if (persist_flags_ & 1u /* FPSPS_READONLY */) {
+                ro = true;
             } else {
-                items_.push_back({ k, nb, PSC_NORMAL_ });
+                Entry *e = find_locked(k);
+                if (e) {
+                    old = e->val;
+                    e->val = nb;
+                } else {
+                    items_.push_back({ k, nb, PSC_NORMAL_ });
+                }
             }
         }
+        if (ro) { if (nb) nb->unpin(); return STG_E_ACCESSDENIED_; }
         if (old) old->unpin();
         return S_OK;
     }
@@ -1065,6 +1072,7 @@ public:
         if (!key || !tt_mem_readable(key, sizeof(PROPERTYKEY))) return E_POINTER_;
         PROPERTYKEY k = read_pkey(key);
         if (k.fmtid == FMTID_NamedProperties_) return E_FAIL_;
+        { tt::ScopedLock lk(lock_); if (persist_flags_ & 1u /* FPSPS_READONLY */) return STG_E_ACCESSDENIED_; }
         PvBox *nb = nullptr;
         if (pv) {
             if (!tt_mem_readable(pv, sizeof(PROPVARIANT))) return E_POINTER_;
@@ -1075,17 +1083,23 @@ public:
             if (hr < 0) return hr;
         }
         PvBox *old = nullptr;
+        bool ro = false;
         {
             tt::ScopedLock lk(lock_);
-            Entry *e = find_locked(k);
-            if (e) {
-                old = e->val;
-                e->val = nb;
-                e->state = state;
+            if (persist_flags_ & 1u /* FPSPS_READONLY */) {
+                ro = true;
             } else {
-                items_.push_back({ k, nb, state });
+                Entry *e = find_locked(k);
+                if (e) {
+                    old = e->val;
+                    e->val = nb;
+                    e->state = state;
+                } else {
+                    items_.push_back({ k, nb, state });
+                }
             }
         }
+        if (ro) { if (nb) nb->unpin(); return STG_E_ACCESSDENIED_; }
         if (old) old->unpin();
         return S_OK;
     }
@@ -1122,6 +1136,7 @@ public:
     {
         if (!pszName || !pv) return E_INVALIDARG_;
         if (!tt_mem_readable(pv, sizeof(PROPVARIANT))) return E_POINTER_;
+        { tt::ScopedLock lk(lock_); if (persist_flags_ & 1u /* FPSPS_READONLY */) return STG_E_ACCESSDENIED_; }
         std::u16string name;
         if (!tt_read_guest_wstr(pszName, name)) return E_INVALIDARG_;
         PROPVARIANT src = {};
@@ -1133,21 +1148,27 @@ public:
             if (hr < 0) return hr;
         }
         PvBox *old = nullptr;
+        bool ro = false;
         {
             tt::ScopedLock lk(lock_);
-            NamedEntry *e = find_named_locked((const WCHAR *)name.c_str());
-            if (src.vt == VT_EMPTY) {
-                if (e) {
-                    old = e->val;
-                    named_.erase(named_.begin() + (e - named_.data()));
-                }
-            } else if (e) {
-                old = e->val;
-                e->val = nb;
+            if (persist_flags_ & 1u /* FPSPS_READONLY */) {
+                ro = true;
             } else {
-                named_.push_back({ std::move(name), nb });
+                NamedEntry *e = find_named_locked((const WCHAR *)name.c_str());
+                if (src.vt == VT_EMPTY) {
+                    if (e) {
+                        old = e->val;
+                        named_.erase(named_.begin() + (e - named_.data()));
+                    }
+                } else if (e) {
+                    old = e->val;
+                    e->val = nb;
+                } else {
+                    named_.push_back({ std::move(name), nb });
+                }
             }
         }
+        if (ro) { if (nb) nb->unpin(); return STG_E_ACCESSDENIED_; }
         if (old) old->unpin();
         return S_OK;
     }
@@ -3567,7 +3588,10 @@ public:
             return E_OUTOFMEMORY_;
         }
         auto *item = new (std::nothrow) PropertyEnumTypeImpl(std::move(copy));
-        if (!item) return E_OUTOFMEMORY_;
+        if (!item) {
+            pv_clear(&copy.value); pv_clear(&copy.min_val); pv_clear(&copy.set_val);
+            return E_OUTOFMEMORY_;
+        }
         HRESULT hr = item->QueryInterface(*riid, ppv);
         item->Release();
         return hr;
@@ -4657,9 +4681,8 @@ class SimplePropertyChange final : public IPropertyChange_ps {
     PROPERTYKEY key_ = {};
     PROPVARIANT val_ = {};
 public:
-    SimplePropertyChange(DWORD flags, const PROPERTYKEY &k, const PROPVARIANT *pv) : flags_(flags), key_(k) {
-        if (pv) pv_copy(&val_, pv);
-    }
+    SimplePropertyChange(DWORD flags, const PROPERTYKEY &k, PROPVARIANT owned_val)
+        : flags_(flags), key_(k), val_(owned_val) {}
     ~SimplePropertyChange() { pv_clear(&val_); }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
@@ -5097,6 +5120,8 @@ static WINAPI HRESULT tt_InitPropVariantFromPropVariantVectorElem(const PROPVARI
     if (!esz || !tt::checked_mul((size_t)iElem, esz, &elem_off)) return E_INVALIDARG_;
     void *data = nullptr;
     if (sa_access(psa, &data) < 0) return E_INVALIDARG_;
+    if (!data) { sa_unaccess(psa); return E_INVALIDARG_; }
+    tt::UnwindUndo sa_undo(psa, [](void *p) { if (p) sa_unaccess(p); });
     HRESULT hr = S_OK;
     const BYTE *src = (const BYTE *)data + elem_off;
     if (base == VT_BSTR) {
@@ -5122,6 +5147,7 @@ static WINAPI HRESULT tt_InitPropVariantFromPropVariantVectorElem(const PROPVARI
     } else {
         hr = E_INVALIDARG_;
     }
+    sa_undo.end();
     sa_unaccess(psa);
     return hr;
 }
@@ -6055,8 +6081,13 @@ static WINAPI HRESULT tt_PSCreateSimplePropertyChange(DWORD flags, const PROPERT
     if (!key || !riid || !tt_mem_readable(key, sizeof(*key)) || !tt_mem_readable(riid, sizeof(*riid)))
         return E_INVALIDARG_;
     if (propvar && !tt_mem_readable(propvar, sizeof(PV))) return E_INVALIDARG_;
-    auto *chg = new (std::nothrow) tt_propsys_ext::SimplePropertyChange(flags, read_pkey(key), propvar);
-    if (!chg) return E_OUTOFMEMORY_;
+    PROPVARIANT copied = {};
+    if (propvar) {
+        HRESULT chr = pv_copy(&copied, propvar);
+        if (chr < 0) return chr;
+    }
+    auto *chg = new (std::nothrow) tt_propsys_ext::SimplePropertyChange(flags, read_pkey(key), copied);
+    if (!chg) { pv_clear(&copied); return E_OUTOFMEMORY_; }
     HRESULT hr = chg->QueryInterface(*riid, ppv);
     chg->Release();
     return hr;
@@ -6083,12 +6114,17 @@ static WINAPI HRESULT tt_PSCreatePropertyChangeArray(const PROPERTYKEY *rgpropke
     }
     auto *arr = new (std::nothrow) tt_propsys_ext::PropertyChangeArrayImpl();
     if (!arr) return E_OUTOFMEMORY_;
+    tt::UnwindUndo arr_undo(arr, [](void *p) { if (p) static_cast<tt_propsys_ext::PropertyChangeArrayImpl *>(p)->Release(); });
     for (UINT i = 0; i < cChanges; i++) {
-        auto *c = new (std::nothrow) tt_propsys_ext::SimplePropertyChange(rgflags[i], read_pkey(&rgpropkey[i]), &rgpropvar[i]);
-        if (!c) { arr->Release(); return E_OUTOFMEMORY_; }
+        PROPVARIANT copied = {};
+        HRESULT chr = pv_copy(&copied, &rgpropvar[i]);
+        if (chr < 0) { arr_undo.end(); arr->Release(); return chr; }
+        auto *c = new (std::nothrow) tt_propsys_ext::SimplePropertyChange(rgflags[i], read_pkey(&rgpropkey[i]), copied);
+        if (!c) { pv_clear(&copied); arr_undo.end(); arr->Release(); return E_OUTOFMEMORY_; }
         arr->Append(c);
         c->Release();
     }
+    arr_undo.end();
     HRESULT hr = arr->QueryInterface(*riid, ppv);
     arr->Release();
     return hr;
@@ -6361,7 +6397,7 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadStr(IPropertyBag_ps *bag, const WCHAR
         size_t max_copy = (size_t)cch - 1;
         size_t probe = max_copy ? max_copy : 1;
         size_t len = 0;
-        if (!tt_safe_wcsnlen(v.pwszVal, probe, &len)) return E_POINTER_;
+        if (!tt_safe_wcsnlen(v.pwszVal, probe, &len)) { pb_var_clear(&v); return E_POINTER_; }
         size_t copy = len < max_copy ? len : max_copy;
         if (copy) memcpy(buf, v.pwszVal, copy * sizeof(WCHAR));
         buf[copy] = 0;
@@ -6377,7 +6413,7 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadStrAlloc(IPropertyBag_ps *bag, const 
     HRESULT hr = pb_read_var(bag, name, VT_BSTR, &v);
     if (hr < 0) return hr;
     size_t n = 0;
-    if (v.pwszVal && !tt_safe_cwcsnlen(v.pwszVal, 1u << 20, &n)) return E_POINTER_;
+    if (v.pwszVal && !tt_safe_cwcsnlen(v.pwszVal, 1u << 20, &n)) { pb_var_clear(&v); return E_POINTER_; }
     WCHAR *out = (WCHAR *)tt_CoTaskMemAlloc((n + 1) * sizeof(WCHAR));
     if (!out) { pb_var_clear(&v); return E_OUTOFMEMORY; }
     if (n) memcpy(out, v.pwszVal, n * sizeof(WCHAR));
@@ -6395,8 +6431,10 @@ static WINAPI HRESULT tt_PSPropertyBag_WriteStr(IPropertyBag_ps *bag, const WCHA
         b = tt_SysAllocStringLen(val, (UINT)len);
         if (!b) return E_OUTOFMEMORY;
     }
+    tt::UnwindUndo b_undo(b, [](void *p) { if (p) tt_SysFreeString(static_cast<WCHAR *>(p)); });
     PROPVARIANT v{}; v.vt = VT_BSTR; v.pwszVal = b;
     HRESULT hr = pb_write_var(bag, name, &v);
+    b_undo.end();
     if (b) tt_SysFreeString(b);
     return hr;
 }

@@ -1258,7 +1258,9 @@ struct RasRefFactory final : tt::IActivationFactory {
             if (!stream) return E_POINTER;
             void *vtbl = nullptr;
             tt_guest_read(&vtbl, stream, sizeof(vtbl));
-            tt_guest_need(vtbl, sizeof(void *));
+            void *qi_fn = nullptr;
+            tt_guest_read(&qi_fn, vtbl, sizeof(qi_fn));
+            if (!tt_code_callable(qi_fn)) tt_raise_av(false, qi_fn);
             IRandomAccessStream_ *ras = nullptr;
             HRESULT hr = E_NOINTERFACE;
             { tt::AppCall app; hr = stream->QueryInterface(IID_IRandomAccessStream, (void **)&ras); }

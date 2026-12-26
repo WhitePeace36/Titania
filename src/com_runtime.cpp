@@ -32,6 +32,7 @@
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/memory_fault.h"
 #include "util/unwind_undo.h"
@@ -350,7 +351,8 @@ static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *
     if (apt < 0) return CO_E_NOTINITIALIZED;   /* before the arguments */
     if (!(ctx & 0x7u) || (ctx & ~0x3Fu) || (flags & ~0x1Fu) || ((flags & 3u) == 3u)) return E_INVALIDARG;
     if (!cookie || !obj || !clsid) return E_INVALIDARG;
-    if (!tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_writable(cookie, sizeof(DWORD))) return E_INVALIDARG;
+    GUID local_clsid;
+    if (!tt_peek_copy(&local_clsid, clsid, sizeof(local_clsid)) || !tt_mem_writable(cookie, sizeof(DWORD))) return E_INVALIDARG;
     if (!tt_probe_com_iface(obj, 3, true)) return E_INVALIDARG;
     *cookie = 0;
     if (flags & REGCLS_MULTIPLEUSE) ctx |= CLSCTX_INPROC_SERVER;   /* MULTIPLEUSE implies in-process use */
@@ -360,8 +362,8 @@ static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *
     {
         tt::ScopedWrLock l(classes_lock);
         do { k = ++next_cookie; } while (!k || classes.count(k));
-        classes.emplace(k, reg_class{ *clsid, obj, ctx, flags, k, apt, false, 0, false });
-        classes_by_clsid[*clsid].push_back(k);
+        classes.emplace(k, reg_class{ local_clsid, obj, ctx, flags, k, apt, false, 0, false });
+        classes_by_clsid[local_clsid].push_back(k);
         __atomic_store_n(&classes_live_count, (int)classes.size(), __ATOMIC_RELEASE);
         publish = (ctx & CLSCTX_LOCAL_SERVER) && !(flags & REGCLS_SUSPENDED) && !local_suspended;
     }
@@ -369,7 +371,7 @@ static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *
         orpc::prepare_apartment();   /* activations from other processes run in this apartment */
         tt_rpc_server_start();
     }
-    if (publish) orpc::publish_class(*clsid, true);
+    if (publish) orpc::publish_class(local_clsid, true);
     *cookie = k;
     return S_OK;
 }
@@ -2161,13 +2163,17 @@ static WINAPI HRESULT tt_RegisterActiveObject(tt::IUnknown *obj, const GUID *cls
 {
     if (!obj || !clsid || !reg) return E_INVALIDARG;
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED;
-    if (!tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_writable(reg, sizeof(DWORD)) || !tt_probe_com_iface(obj, 3, true)) return E_INVALIDARG;
+    GUID local_clsid;
+    if (!tt_peek_copy(&local_clsid, clsid, sizeof(local_clsid)) || !tt_mem_writable(reg, sizeof(DWORD)) || !tt_probe_com_iface(obj, 3, true))
+        return E_INVALIDARG;
     *reg = 0;
     tt::IUnknown *u = nullptr;   /* the object's identity is registered, as Windows does */
     HRESULT qhr;
     { tt::AppCall app; qhr = obj->QueryInterface(IID_IUnknown, (void **)&u); }
     if (qhr < 0 || !u || !tt_probe_com_iface(u, 3, true)) return E_NOINTERFACE;
-    HRESULT hr = rot_register(flags & 1 /* ACTIVEOBJECT_WEAK */ ? 0 : 1, u, nullptr, active_comp(*clsid), nullptr, reg);
+    tt::UnwindUndo u_undo(u, [](void *p) { if (p) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+    HRESULT hr = rot_register(flags & 1 /* ACTIVEOBJECT_WEAK */ ? 0 : 1, u, nullptr, active_comp(local_clsid), nullptr, reg);
+    u_undo.end();
     tt::com_release_safe(u);
     return hr == MK_S_MONIKERALREADYREGISTERED ? S_OK : hr;
 }
@@ -2195,15 +2201,48 @@ static WINAPI HRESULT tt_GetActiveObject(const GUID *clsid, void *reserved, tt::
 namespace {
 class StringEnum final : public tt::Com<StringEnum, IEnumString> {
     std::vector<WCHAR *> items_; size_t pos_ = 0;
+    StringEnum(std::vector<WCHAR *> &&items, size_t pos) : items_(std::move(items)), pos_(pos) {}
 public:
-    StringEnum(const std::vector<WCHAR *> &v, size_t pos) : pos_(pos) { for (WCHAR *s : v) items_.push_back(tt_co_wcsdup_alloc(s)); }
+    static StringEnum *create(const std::vector<WCHAR *> &v, size_t pos)
+    {
+        std::vector<WCHAR *> duped;
+        duped.reserve(v.size());
+        for (WCHAR *s : v) {
+            WCHAR *d = tt_co_wcsdup_alloc(s);
+            if (!d) {
+                for (WCHAR *p : duped) tt_CoTaskMemFree(p);
+                return nullptr;
+            }
+            duped.push_back(d);
+        }
+        StringEnum *e = new (std::nothrow) StringEnum(std::move(duped), pos);
+        if (!e) {
+            for (WCHAR *p : duped) tt_CoTaskMemFree(p);
+            return nullptr;
+        }
+        return e;
+    }
     ~StringEnum() { for (WCHAR *s : items_) tt_CoTaskMemFree(s); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumString }); }
     HRESULT WINAPI Next(ULONG n, WCHAR **out, ULONG *fetched) override
     {
         if (!out || (n > 1 && !fetched)) return E_INVALIDARG;
+        if (fetched && !tt_probe_write_obj(fetched)) return E_POINTER;
+        if (n == 0) { if (fetched) *fetched = 0; return S_OK; }
+        if (!tt_probe_write_array(out, n, sizeof(WCHAR *))) return E_POINTER;
         ULONG k = 0;
-        while (k < n && pos_ < items_.size()) out[k++] = tt_co_wcsdup_alloc(items_[pos_++]);
+        size_t start = pos_;
+        while (k < n && pos_ < items_.size()) {
+            WCHAR *d = tt_co_wcsdup_alloc(items_[pos_]);
+            if (!d) {
+                for (ULONG j = 0; j < k; j++) { tt_CoTaskMemFree(out[j]); out[j] = nullptr; }
+                pos_ = start;
+                if (fetched) *fetched = 0;
+                return E_OUTOFMEMORY;
+            }
+            out[k++] = d;
+            pos_++;
+        }
         if (fetched) *fetched = k;
         return k == n ? S_OK : S_FALSE;
     }
@@ -2212,7 +2251,8 @@ public:
     HRESULT WINAPI Clone(IEnumString **out) override
     {
         if (!out) return E_INVALIDARG;
-        *out = new (std::nothrow) StringEnum(items_, pos_);
+        if (!tt_probe_write_obj(out)) return E_POINTER;
+        *out = StringEnum::create(items_, pos_);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
 };
@@ -2307,6 +2347,7 @@ public:
         if (!dup) return E_OUTOFMEMORY;
         if (klen) memcpy(dup, key, klen * sizeof(WCHAR));
         dup[klen] = 0;
+        tt::UnwindUndo dup_undo(dup, [](void *p) { if (p) tt_heap_free(p); });
         { tt::AppCall app; obj->AddRef(); }
         pthread_mutex_lock(&lock_);
         long i = find_param(dup);
@@ -2325,6 +2366,7 @@ public:
             dup = nullptr;
         }
         pthread_mutex_unlock(&lock_);
+        dup_undo.end();
         if (dup) tt_heap_free(dup);
         if (old) tt::com_release_safe(old);
         return S_OK;

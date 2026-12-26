@@ -1042,7 +1042,9 @@ public:
     HRESULT WINAPI Next(ULONG n, IMoniker **out, ULONG *fetched) override
     {
         if (!out) return E_INVALIDARG;
-        if (n == 0) { *out = nullptr; if (fetched) *fetched = 0; return S_OK; }
+        if (fetched && !tt_probe_write_obj(fetched)) return E_POINTER;
+        if (n == 0) { if (fetched) *fetched = 0; return S_OK; }
+        if (!tt_probe_write_array(out, n, sizeof(IMoniker *))) return E_POINTER;
         ULONG k = 0;
         for (; k < n && at < list.size(); k++, at++) {
             out[k] = list[at];

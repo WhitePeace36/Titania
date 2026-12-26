@@ -13,6 +13,7 @@
  *    UpdateDCOMSettings (5, registered in ole32 -> inherited by combase)
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/com_alloc.h"
 #include "winrt.h"
 #include "com.h"
@@ -432,7 +433,7 @@ static WINAPI BOOL tt_combase_ndr_find_iface(const ProxyFileInfo_ **list, const 
         ProxyFileInfo_ info;
         if (!tt_probe_read_val(f, &info, &st)) return FALSE;
         if (info.pIIDLookupRtn) {
-            if (!tt_probe_read_range((const void *)info.pIIDLookupRtn, 1, &st)) return FALSE;
+            if (!tt_code_callable((const void *)info.pIIDLookupRtn)) return FALSE;
             int idx = 0;
             int hit = 0;
             { tt::AppCall app; hit = info.pIIDLookupRtn(riid, &idx); }
