@@ -16469,3 +16469,9 @@ src/cryptnet.cpp                     ^test_h18_crycap_1440\b
 src/cryptui.cpp                      ^test_h18_crycap_1440\b
 src/crypto_ssl.inc                   ^test_h18_crycap_1440\b
 tests/test_h18_crycap_1440.c         ^test_h18_crycap_1440\b
+# test_h18_gdipa19_1440: Hunt 18 H18F-12/H18F-14/H10G-13-P4-LOC (gdiplus_image, wic_codecs, p2_inst_ext, dwrite_analysis)
+src/gdiplus_image.cpp                ^test_h18_gdipa19_1440\b
+src/wic_codecs.cpp                   ^test_h18_gdipa19_1440\b
+src/p2_inst_ext.cpp                  ^test_h18_gdipa19_1440\b
+src/dwrite_analysis.cpp              ^test_h18_gdipa19_1440\b
+tests/test_h18_gdipa19_1440.c        ^test_h18_gdipa19_1440\b

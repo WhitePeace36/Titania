@@ -81,7 +81,8 @@ std::vector<IWICMetadataReader_ *> blocks_of(tt::IUnknown *u)
     IWICMetadataBlockReader_ *br = nullptr;
     if (!u) return r;
     HRESULT qhr;
-    { tt::AppCall app; qhr = u->QueryInterface(IID_IWICMetadataBlockReader, (void **)&br); }
+    GUID iid_br = IID_IWICMetadataBlockReader;
+    { tt::AppCall app; qhr = u->QueryInterface(iid_br, (void **)&br); }
     if (qhr != S_OK || !br) return r;
     UINT n = 0;
     { tt::AppCall app; br->GetCount(&n); }
@@ -122,7 +123,8 @@ void ifd_props(IWICMetadataReader_ *m, std::vector<GpProp> &out, int depth)
             if (v.vt == VT_UNKNOWN && v.punkVal && depth < 3) {
                 IWICMetadataReader_ *sub = nullptr;
                 HRESULT qhr;
-                { tt::AppCall app; qhr = ((tt::IUnknown *)v.punkVal)->QueryInterface(IID_IUnknown, (void **)&sub); }
+                GUID iid_unk = IID_IUnknown;
+                { tt::AppCall app; qhr = ((tt::IUnknown *)v.punkVal)->QueryInterface(iid_unk, (void **)&sub); }
                 if (qhr == S_OK) subs.push_back(sub);
             } else pv_to_prop(v, (USHORT)id.uhVal, out);
         }
@@ -325,7 +327,8 @@ void gp_read_props(IWICBitmapDecoder_ *dec, UINT index, GpBitmap *b)
                     if (ghr == S_OK && v.vt == VT_UNKNOWN && v.punkVal) {
                         IWICMetadataReader_ *ifd = nullptr;
                         HRESULT qhr;
-                        { tt::AppCall app; qhr = ((tt::IUnknown *)v.punkVal)->QueryInterface(IID_IUnknown, (void **)&ifd); }
+                        GUID iid_unk = IID_IUnknown;
+                        { tt::AppCall app; qhr = ((tt::IUnknown *)v.punkVal)->QueryInterface(iid_unk, (void **)&ifd); }
                         if (qhr == S_OK) { ifd_props(ifd, out, 0); { tt::AppCall app; ifd->Release(); } }
                     }
                     wic_pv_clear(&id); wic_pv_clear(&v);
@@ -719,7 +722,8 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromDirectDrawSurface(tt::IUnknown *su
     tt::CallRefs refs;
     GpIDDS7_ *s = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = surf->QueryInterface(IID_IDirectDrawSurface7_, (void **)&s); }
+    GUID iid_dds7 = IID_IDirectDrawSurface7_;
+    { tt::AppCall app; hr = surf->QueryInterface(iid_dds7, (void **)&s); }
     if (hr != S_OK || !s) return InvalidParameter;
     if (!tt_probe_com_slots(s, { 25, 32 }, true)) {
         if (tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); }

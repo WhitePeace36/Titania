@@ -27,6 +27,7 @@
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/com_slots.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -265,14 +266,38 @@ inline bool failed_hr(HRESULT hr) { return hr < 0; }
 
 typedef std::u16string u16str;
 
-bool probe_astr(const char *s, std::string &out, size_t max_len = 32768)
+bool probe_astr(const char *s, std::string &out)
 {
-    return tt_read_guest_astr(s, out, max_len);
+    out.clear();
+    size_t len = 0;
+    if (!s || !tt_peek_len(s, &len)) return false;
+    if (!len) return true;
+    if (len == SIZE_MAX) return false;
+    std::unique_ptr<char[]> tmp(new (std::nothrow) char[len]);
+    if (!tmp || !tt_peek_copy(tmp.get(), s, len)) return false;
+    void *probe = malloc(len + 1);
+    if (!probe) return false;
+    free(probe);
+    out.assign(tmp.get(), len);
+    return true;
 }
 
-bool probe_wstr(const WCHAR *s, u16str &out, size_t max_len = 32768)
+bool probe_wstr(const WCHAR *s, u16str &out)
 {
-    return tt_read_guest_wstr(s, out, max_len);
+    out.clear();
+    size_t len = 0, bytes = 0, alloc_bytes = 0;
+    if (!s || !tt_peek_len(s, &len)) return false;
+    if (!len) return true;
+    if (len == SIZE_MAX || !tt::checked_mul(len, sizeof(WCHAR), &bytes) ||
+        !tt::checked_mul(len + 1, sizeof(WCHAR), &alloc_bytes))
+        return false;
+    std::unique_ptr<char16_t[]> tmp(new (std::nothrow) char16_t[len]);
+    if (!tmp || !tt_peek_copy(tmp.get(), s, bytes)) return false;
+    void *probe = malloc(alloc_bytes);
+    if (!probe) return false;
+    free(probe);
+    out.assign(tmp.get(), len);
+    return true;
 }
 
 u16str u8_to_u16(const std::string &s)
@@ -1522,23 +1547,31 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
     HRESULT WINAPI SetProperty(DWORD id, const void *pv, DWORD cb) override
     {
         if (pv && cb > 0 && !tt_mem_readable(pv, cb)) return E_INVALIDARG;
-        constexpr DWORD kMaxAsmPropBytes = 65536u;
-        if (id == ASM_NAME_NAME && pv && cb >= 2) {
-            if (cb > kMaxAsmPropBytes) return E_OUTOFMEMORY;
+        auto assign_prop = [&](u16str &dst) -> HRESULT {
             size_t cnt = cb / 2;
-            name_.resize(cnt);
-            memcpy(&name_[0], pv, cnt * 2);
-            while (!name_.empty() && name_.back() == 0) name_.pop_back();
+            size_t bytes = cnt * 2;
+            size_t alloc_bytes = 0;
+            if (cnt == SIZE_MAX || !tt::checked_mul(cnt + 1, sizeof(char16_t), &alloc_bytes))
+                return E_OUTOFMEMORY;
+            std::unique_ptr<char16_t[]> tmp(new (std::nothrow) char16_t[cnt]);
+            if (!tmp) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(tmp.get(), pv, bytes)) return E_INVALIDARG;
+            while (cnt > 0 && tmp[cnt - 1] == 0) cnt--;
+            /* Pre-probe fallible allocation of size+1 before touching std::u16string */
+            if (!tt::checked_mul(cnt + 1, sizeof(char16_t), &alloc_bytes)) return E_OUTOFMEMORY;
+            void *probe = malloc(alloc_bytes);
+            if (!probe) return E_OUTOFMEMORY;
+            free(probe);
+            dst.assign(tmp.get(), cnt);
             return S_OK;
+        };
+        if (id == ASM_NAME_NAME && pv && cb >= 2) {
+            return assign_prop(name_);
         }
         if (id == ASM_NAME_CULTURE && pv && cb >= 2) {
-            if (cb > kMaxAsmPropBytes) return E_OUTOFMEMORY;
-            size_t cnt = cb / 2;
-            language_.resize(cnt);
-            memcpy(&language_[0], pv, cnt * 2);
-            while (!language_.empty() && language_.back() == 0) language_.pop_back();
-            has_language_ = true;
-            return S_OK;
+            HRESULT hr = assign_prop(language_);
+            if (hr == S_OK) has_language_ = true;
+            return hr;
         }
         return S_OK;
     }
@@ -1550,7 +1583,10 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
         if (pv && cap > 0 && !tt_mem_writable(pv, cap)) return E_INVALIDARG;
         auto copy_wstr = [&](const u16str &s) -> HRESULT {
             if (s.empty()) { *pcb = 0; return S_OK; }
-            DWORD need = (DWORD)((s.size() + 1) * sizeof(WCHAR));
+            size_t need_sz = 0;
+            if (s.size() == SIZE_MAX || !tt::checked_mul(s.size() + 1, sizeof(WCHAR), &need_sz) || need_sz > UINT32_MAX)
+                return E_OUTOFMEMORY;
+            DWORD need = (DWORD)need_sz;
             if (!pv || cap < need) { *pcb = need; return (HRESULT)0x8007007Au /* ERROR_INSUFFICIENT_BUFFER */; }
             memcpy(pv, s.c_str(), need);
             *pcb = need;
@@ -1632,13 +1668,16 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
         (void)flags;
         if (!pcc || !tt_mem_writable(pcc, sizeof(DWORD))) return E_INVALIDARG;
         u16str d = build_display_name();
+        if (d.size() >= UINT32_MAX) return E_OUTOFMEMORY;
         DWORD need = (DWORD)(d.size() + 1);
+        size_t need_bytes = 0;
+        if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &need_bytes)) return E_OUTOFMEMORY;
         if (!buf || *pcc < need) {
             *pcc = need;
             return (HRESULT)0x8007007Au;
         }
-        if (!tt_mem_writable(buf, need * sizeof(WCHAR))) return E_INVALIDARG;
-        memcpy(buf, d.c_str(), need * sizeof(WCHAR));
+        if (!tt_mem_writable(buf, need_bytes)) return E_INVALIDARG;
+        memcpy(buf, d.c_str(), need_bytes);
         *pcc = need;
         return S_OK;
     }
@@ -1652,13 +1691,16 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
     HRESULT WINAPI GetName(DWORD *pcc, WCHAR *buf) override
     {
         if (!pcc || !tt_mem_writable(pcc, sizeof(DWORD))) return E_INVALIDARG;
+        if (name_.size() >= UINT32_MAX) return E_OUTOFMEMORY;
         DWORD need = (DWORD)(name_.size() + 1);
+        size_t need_bytes = 0;
+        if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &need_bytes)) return E_OUTOFMEMORY;
         if (!buf || *pcc < need) {
             *pcc = need;
             return (HRESULT)0x8007007Au;
         }
-        if (!tt_mem_writable(buf, need * sizeof(WCHAR))) return E_INVALIDARG;
-        memcpy(buf, name_.c_str(), need * sizeof(WCHAR));
+        if (!tt_mem_writable(buf, need_bytes)) return E_INVALIDARG;
+        memcpy(buf, name_.c_str(), need_bytes);
         *pcc = need;
         return S_OK;
     }
@@ -2196,14 +2238,14 @@ static WINAPI BOOL tt_SxsLookupClrGuid(DWORD flags, const GUID *clsid, HANDLE ac
         SIZE_T qneed = 0;
         DWORD qflags = kd.hActCtx ? 0u : 0x4u /* QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX */;
         pQuery(qflags, kd.hActCtx, &roster, 3 /* AssemblyDetailedInformationInActivationContext */, nullptr, 0, &qneed);
-        if (qneed >= 64 + sizeof(const WCHAR *) && qneed <= (1u << 20)) {
-            std::vector<uint8_t> qbuf(qneed);
+        if (qneed >= 64 + sizeof(const WCHAR *)) {
+            std::unique_ptr<uint8_t[]> qbuf(new (std::nothrow) uint8_t[qneed]);
             SIZE_T qgot = 0;
-            if (pQuery(qflags, kd.hActCtx, &roster, 3, qbuf.data(), qbuf.size(), &qgot)) {
+            if (qbuf && pQuery(qflags, kd.hActCtx, &roster, 3, qbuf.get(), qneed, &qgot)) {
                 uint32_t id_len = 0;
                 const WCHAR *id_ptr = nullptr;
-                memcpy(&id_len, qbuf.data() + 4, 4);
-                memcpy(&id_ptr, qbuf.data() + 64, sizeof(id_ptr));
+                memcpy(&id_len, qbuf.get() + 4, 4);
+                memcpy(&id_ptr, qbuf.get() + 64, sizeof(id_ptr));
                 if (id_ptr && id_len >= 2 && tt_mem_readable(id_ptr, id_len))
                     copy_u16_bytes(asm_ident, (const uint8_t *)id_ptr, id_len);
             }
@@ -4228,8 +4270,12 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
             (void)rd.uvli(); /* unknown_count */
             if (options & PATCH_OPT_INTERLEAVE_) {
                 uint64_t ic = rd.uvli();
-                if (rd.err || ic > 65536) return ERR_PATCH_CORRUPT_;
-                for (uint64_t k = 0; k + 1 < ic * 3; k++) (void)rd.uvli();
+                uint64_t nvals = 0;
+                if (rd.err || !tt::checked_mul(ic, 3ull, &nvals)) return ERR_PATCH_CORRUPT_;
+                uint64_t need = nvals ? (nvals - 1ull) : 0ull;
+                if (need > (uint64_t)(rd.end - rd.p)) return ERR_PATCH_CORRUPT_;
+                for (uint64_t k = 0; k < need && !rd.err; k++) (void)rd.uvli();
+                if (rd.err) return ERR_PATCH_CORRUPT_;
             }
             uint64_t ssz = rd.uvli();
             if (rd.err || (!test_only && ssz > (uint64_t)(rd.end - rd.p))) return ERR_PATCH_CORRUPT_;

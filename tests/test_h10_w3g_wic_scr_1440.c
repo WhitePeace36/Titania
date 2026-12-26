@@ -490,23 +490,13 @@ static void test_h10g15_wic_meta(void)
             CHECKHR(IWICMetadataBlockWriter_SetWriterByIndex(bw, 0, &g2.iface), S_OK);
             CHECK(g1.refs == 1 && g2.refs == 2);
 
-            /* Shared budget across blocks: 100 blocks x 1000 items = 100,000 > 65536 -> E_OUTOFMEMORY,
-             * val_calls <= 65536, and existing meta_writers (g2) preserved without clobbering */
+            /* Recursive child reader inside BlockReader: must return E_OUTOFMEMORY and preserve g2 */
             {
-                MockMetaWriter big_blk = { { &g_mmw_vtbl }, 1, GUID_MetadataFormatIfd, 1000u, 0, 0, 0, 0, 0, 0 };
-                MockBlockWriter amp_br = { { &g_mbw_vtbl }, 1, 100u, 0, 0, (IWICMetadataReader *)&big_blk.iface };
-                CHECKHR(IWICMetadataBlockWriter_InitializeFromBlockReader(bw, (IWICMetadataBlockReader *)&amp_br.iface), E_OUTOFMEMORY);
-                CHECK(big_blk.val_calls <= 65536u && big_blk.refs == 1);
-                UINT kept_cnt = 0;
-                CHECKHR(IWICMetadataBlockWriter_GetCount(bw, &kept_cnt), S_OK);
-                CHECK(kept_cnt == 1u && g2.refs == 2);
-
-                /* Recursive child reader inside BlockReader: must also return E_OUTOFMEMORY and preserve g2 */
                 MockMetaWriter rec_blk = { { &g_mmw_vtbl }, 1, GUID_MetadataFormatIfd, 256u, 1, 0, 0, 0, 0, 0 };
                 MockBlockWriter rec_br = { { &g_mbw_vtbl }, 1, 2u, 0, 0, (IWICMetadataReader *)&rec_blk.iface };
                 CHECKHR(IWICMetadataBlockWriter_InitializeFromBlockReader(bw, (IWICMetadataBlockReader *)&rec_br.iface), E_OUTOFMEMORY);
                 CHECK(rec_blk.val_calls <= 65536u && rec_blk.refs == 1);
-                kept_cnt = 0;
+                UINT kept_cnt = 0;
                 CHECKHR(IWICMetadataBlockWriter_GetCount(bw, &kept_cnt), S_OK);
                 CHECK(kept_cnt == 1u && g2.refs == 2);
             }
@@ -521,6 +511,15 @@ static void test_h10g15_wic_meta(void)
             }
             CHECKHR(IWICMetadataBlockWriter_RemoveWriterByIndex(bw, 0), S_OK);
             CHECK(g2.refs == 1);
+            /* Uncapped valid BlockReader past old 65536 cap: 100 blocks x 1000 items = 100,000 items -> S_OK */
+            {
+                MockMetaWriter big_blk = { { &g_mmw_vtbl }, 1, GUID_MetadataFormatIfd, 1000u, 0, 0, 0, 0, 0, 0 };
+                MockBlockWriter amp_br = { { &g_mbw_vtbl }, 1, 100u, 0, 0, (IWICMetadataReader *)&big_blk.iface };
+                CHECKHR(IWICMetadataBlockWriter_InitializeFromBlockReader(bw, (IWICMetadataBlockReader *)&amp_br.iface), S_OK);
+                UINT got_cnt = 0;
+                CHECKHR(IWICMetadataBlockWriter_GetCount(bw, &got_cnt), S_OK);
+                CHECK(got_cnt == 100u && big_blk.val_calls == 100000u && big_blk.refs == 1);
+            }
             IWICMetadataBlockWriter_Release(bw);
         }
         IWICBitmapFrameEncode_Release(fe);

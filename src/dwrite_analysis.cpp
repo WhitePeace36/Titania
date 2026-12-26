@@ -32,11 +32,15 @@
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/read_once.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include <limits.h>
 #include <math.h>
 #include <algorithm>
+#include <memory>
 #define U_SHOW_CPLUSPLUS_API 0
 #define U_HIDE_OBSOLETE_UTF_OLD_H 1
 #include <unicode/uchar.h>
@@ -287,30 +291,57 @@ unsigned script_tags(const ScriptInfo *s, UINT32 *tags /* [5] */)
 }
 /* the OpenType language system tags of a locale, best first. shortcut: needs the host's HarfBuzz (its BCP 47 table);
  * without it only the default language systems are used, upgrade with a table of our own if hosts without it matter */
-unsigned language_tags(const WCHAR *locale, UINT32 *tags /* [4] */)
+unsigned language_tags_n(const WCHAR *locale, size_t len, UINT32 *tags /* [4] */)
 {
 #ifdef TT_HAVE_HARFBUZZ
     static const bool no_hb = getenv("TITANIA_DWRITE_NO_HARFBUZZ") != nullptr;
-    const tt_hb_api *hb = locale && !no_hb ? tt_harfbuzz() : nullptr;
-    if (!hb) return 0;
-    std::u16string loc;
-    if (!tt_read_guest_wstr(locale, loc, 85) || loc.empty()) return 0;
-    char tag[86];
-    size_t i = 0;
-    for (; i < loc.size() && i + 1 < sizeof tag; i++) {
-        if (loc[i] > 0x7E) return 0;   /* BCP 47 is ASCII */
-        tag[i] = (char)loc[i];
+    const tt_hb_api *hb = locale && len && !no_hb ? tt_harfbuzz() : nullptr;
+    if (!hb || len > (size_t)INT_MAX) return 0;
+    char sbuf[128];
+    std::unique_ptr<char[]> hbuf;
+    char *tag = sbuf;
+    if (len >= sizeof sbuf) {
+        hbuf.reset(new (std::nothrow) char[len + 1]);
+        if (!hbuf) return 0;
+        tag = hbuf.get();
     }
-    tag[i] = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (locale[i] > 0x7E) return 0;   /* BCP 47 is ASCII */
+        tag[i] = (char)locale[i];
+    }
+    tag[len] = 0;
     hb_tag_t st[3], lt[4];
     unsigned ns = 3, nl = 4;
-    hb->ot_tags_from_script_and_language(HB_SCRIPT_UNKNOWN, hb->language_from_string(tag, -1), &ns, st, &nl, lt);
+    hb->ot_tags_from_script_and_language(HB_SCRIPT_UNKNOWN, hb->language_from_string(tag, (int)len), &ns, st, &nl, lt);
     for (unsigned k = 0; k < nl; k++) tags[k] = lt[k];
     return nl;
 #else
-    (void)locale; (void)tags;
+    (void)locale; (void)len; (void)tags;
     return 0;
 #endif
+}
+
+/* Fault-safe, unbounded guest locale probe + HarfBuzz language tag extraction via tt_peek_len/tt_peek_copy.
+ * Returns S_OK on valid/NULL locale, E_INVALIDARG on unreadable guest memory, E_OUTOFMEMORY on OOM. */
+HRESULT peek_locale_tags(const WCHAR *locale, UINT32 *tags /* [4] */, unsigned *out_nl)
+{
+    *out_nl = 0;
+    if (!locale) return S_OK;
+    size_t len = 0, bytes = 0;
+    if (!tt_peek_len(locale, &len)) return E_INVALIDARG;
+    if (!len) return S_OK;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return E_OUTOFMEMORY;
+    WCHAR sbuf[128];
+    std::unique_ptr<WCHAR[]> hbuf;
+    WCHAR *dst = sbuf;
+    if (len > 128) {
+        hbuf.reset(new (std::nothrow) WCHAR[len]);
+        if (!hbuf) return E_OUTOFMEMORY;
+        dst = hbuf.get();
+    }
+    if (!tt_peek_copy(dst, locale, bytes)) return E_INVALIDARG;
+    *out_nl = language_tags_n(dst, len, tags);
+    return S_OK;
 }
 
 /* GSUB or GPOS */
@@ -400,7 +431,7 @@ struct Layout : FaceTable {
 /* ================================================================== baselines */
 
 /* the BASE table's value; false when it has none */
-bool base_value(IDWriteFontFace *face, int baseline, bool vertical, const ScriptInfo *si, const WCHAR *locale, INT32 *out)
+bool base_value(IDWriteFontFace *face, int baseline, bool vertical, const ScriptInfo *si, const UINT32 *lt, unsigned nl, INT32 *out)
 {
     FaceTable base(face, "BASE");
     size_t axis = base.n >= 8 && base.u16(0) == 1 ? base.at(0, vertical ? 6 : 4) : 0;
@@ -419,8 +450,6 @@ bool base_value(IDWriteFontFace *face, int baseline, bool vertical, const Script
     if (baseline == 7 /* MINIMUM */ || baseline == 8 /* MAXIMUM */) {
         /* the locale's language system's extents, else the script's default ones */
         auto minmax = [&]() -> size_t {
-            UINT32 lt[4];
-            unsigned nl = language_tags(locale, lt);
             for (unsigned l = 0; l < nl; l++)
                 for (uint32_t i = 0, c = base.u16(script + 4); i < c; i++)
                     if (base.u32(script + 6 + 6 * (size_t)i) == lt[l]) return base.at(script, script + 10 + 6 * (size_t)i);
@@ -528,13 +557,12 @@ HRESULT WINAPI DWriteTextAnalyzer2::ApplyCharacterSpacing(FLOAT leading, FLOAT t
 {
     if (!(min_advance >= 0)) {   /* Windows clears a separate output first */
         size_t ocb = 0;
-        if (out_advances && out_advances != advances && glyph_count <= DWRITE_MAX_GLYPHS &&
+        if (out_advances && out_advances != advances &&
             tt::checked_mul((size_t)glyph_count, sizeof(FLOAT), &ocb) && tt_mem_writable(out_advances, ocb))
             memset(out_advances, 0, ocb);
         return E_INVALIDARG;
     }
     if (!len || !glyph_count) return S_OK;
-    if (len > DWRITE_MAX_TEXT || glyph_count > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
     size_t ccb = 0, acb = 0, ocb = 0, pcb = 0;
     if (!clusters || !advances || !offsets || !props || !out_advances || !out_offsets ||
         !tt::checked_mul((size_t)len, sizeof(UINT16), &ccb) || !tt_mem_readable(clusters, ccb) ||
@@ -550,7 +578,9 @@ HRESULT WINAPI DWriteTextAnalyzer2::ApplyCharacterSpacing(FLOAT leading, FLOAT t
     if (start >= glyph_count) return E_INVALIDARG;
     /* glyphs before the first cluster stay as they are */
     for (UINT32 g = 0; g < start; g++) { out_advances[g] = advances[g]; out_offsets[g] = offsets[g]; }
-    std::vector<FLOAT> deltas;
+    FLOAT deltas_fixed[64];
+    std::unique_ptr<FLOAT[]> deltas_heap;
+    size_t deltas_cap = 64;
     for (UINT32 i = 0; i < len;) {
         UINT32 next = i + 1, end = glyph_count;
         for (; next < len; next++) {
@@ -558,8 +588,15 @@ HRESULT WINAPI DWriteTextAnalyzer2::ApplyCharacterSpacing(FLOAT leading, FLOAT t
             if (c != start) { end = c; break; }
         }
         if (end <= start || end > glyph_count) return E_INVALIDARG;
-        if (deltas.size() < end - start) deltas.resize(end - start);
-        space_cluster(leading, trailing, min_advance, start, end, advances, offsets, props, out_advances, out_offsets, deltas.data());
+        size_t need = end - start;
+        if (need > deltas_cap) {
+            std::unique_ptr<FLOAT[]> grown(new (std::nothrow) FLOAT[need]);
+            if (!grown) return E_OUTOFMEMORY;
+            deltas_heap = std::move(grown);
+            deltas_cap = need;
+        }
+        FLOAT *dp = deltas_heap ? deltas_heap.get() : deltas_fixed;
+        space_cluster(leading, trailing, min_advance, start, end, advances, offsets, props, out_advances, out_offsets, dp);
         i = next; start = end;
     }
     return S_OK;
@@ -574,19 +611,12 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetBaseline(IDWriteFontFace *face, int basel
     if (!baseline) baseline = vertical ? 2 /* CENTRAL */ : 1 /* ROMAN */;
     const ScriptInfo *si = script_info(sa.script);
     if (!face || !tt_probe_com_iface(face, 18, true) || baseline < 0 || baseline > 8 /* MAXIMUM */ || !si) return E_INVALIDARG;
-    WCHAR loc_buf[257];
-    bool has_loc = false;
-    {
-        std::u16string loc;
-        if (!tt_read_guest_wstr(locale, loc, 256, true)) return E_INVALIDARG;
-        if (!loc.empty()) {
-            memcpy(loc_buf, loc.data(), loc.size() * sizeof(WCHAR));
-            loc_buf[loc.size()] = 0;
-            has_loc = true;
-        }
-    }
+    UINT32 lt[4];
+    unsigned nl = 0;
+    HRESULT lhr = peek_locale_tags(locale, lt, &nl);
+    if (FAILED(lhr)) return lhr;
     INT32 coord = 0;
-    if (base_value(face, baseline, vertical, si, has_loc ? loc_buf : nullptr, &coord)) {
+    if (base_value(face, baseline, vertical, si, lt, nl, &coord)) {
         if (!tt_poke(coordinate, coord) || !tt_poke(exists, (BOOL)TRUE)) return E_INVALIDARG;
         return S_OK;
     }
@@ -730,7 +760,6 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetJustificationOpportunities(IDWriteFontFac
     const ScriptInfo *si = script_info(sa.script);
     if (!si || !(em >= 0)) return E_INVALIDARG;
     if (!glyph_count) return S_OK;
-    if (glyph_count > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
     size_t pcb = 0, jcb = 0;
     if (!props || !jo ||
         !tt::checked_mul((size_t)glyph_count, sizeof(DWRITE_SHAPING_GLYPH_PROPERTIES_), &pcb) || !tt_mem_readable(props, pcb) ||
@@ -768,7 +797,6 @@ HRESULT WINAPI DWriteTextAnalyzer2::JustifyGlyphAdvances(FLOAT width, UINT32 gly
     const FLOAT *advances, const DWRITE_GLYPH_OFFSET_ *offsets, FLOAT *out_advances, DWRITE_GLYPH_OFFSET_ *out_offsets)
 {
     if (!glyph_count) return S_OK;
-    if (glyph_count > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
     size_t jcb = 0, acb = 0, ocb = 0;
     if (!jo || !advances || !offsets || !out_advances || !out_offsets || !isfinite(width) ||
         !tt::checked_mul((size_t)glyph_count, sizeof(DWRITE_JUSTIFICATION_OPPORTUNITY_), &jcb) || !tt_mem_readable(jo, jcb) ||
@@ -808,10 +836,11 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetJustifiedGlyphs(IDWriteFontFace *face, FL
     *actual_count = 0;
     const ScriptInfo *si = script_info(sa.script);
     if (!si) return E_INVALIDARG;
-    if (len > DWRITE_MAX_TEXT) return E_OUTOFMEMORY;
+    size_t ccb = 0;
     if (len && (!clusters || !out_clusters ||
-        !tt_mem_readable(clusters, (size_t)len * sizeof(UINT16)) ||
-        !tt_mem_writable(out_clusters, (size_t)len * sizeof(UINT16))))
+        !tt::checked_mul((size_t)len, sizeof(UINT16), &ccb) ||
+        !tt_mem_readable(clusters, ccb) ||
+        !tt_mem_writable(out_clusters, ccb)))
         return E_INVALIDARG;
     if (glyph_count > 0xFFFF) return E_INVALIDARG;   /* the cluster map holds 16-bit glyph positions */
     if (glyph_count && (!glyphs || !advances || !justified_advances || !justified_offsets || !props ||
@@ -944,9 +973,8 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetTypographicFeatures(IDWriteFontFace *face
     UINT32 st[5], lt[4];
     unsigned ns = script_tags(si, st), nl = 0;
     {
-        std::u16string loc;
-        if (!tt_read_guest_wstr(locale, loc, 256, true)) return E_INVALIDARG;
-        nl = language_tags(loc.empty() ? nullptr : (const WCHAR *)loc.c_str(), lt);
+        HRESULT lhr = peek_locale_tags(locale, lt, &nl);
+        if (FAILED(lhr)) return lhr;
     }
     auto *found = new (std::nothrow) std::vector<UINT32>;
     if (!found) return E_OUTOFMEMORY;
@@ -975,7 +1003,6 @@ HRESULT WINAPI DWriteTextAnalyzer2::CheckTypographicFeature(IDWriteFontFace *fac
     const ScriptInfo *si = script_info(sa.script);
     if (!face || !tt_probe_com_iface(face, 18, true) || !si || (glyph_count && (!glyphs || !applies))) return E_INVALIDARG;
     if (!glyph_count) return S_OK;
-    if (glyph_count > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
     size_t gcb = 0;
     if (!tt::checked_mul((size_t)glyph_count, sizeof(UINT16), &gcb) ||
         !tt_mem_readable(glyphs, gcb) || !tt_mem_writable(applies, glyph_count))
@@ -983,9 +1010,8 @@ HRESULT WINAPI DWriteTextAnalyzer2::CheckTypographicFeature(IDWriteFontFace *fac
     UINT32 st[5], lt[4], want = __builtin_bswap32(feature);
     unsigned ns = script_tags(si, st), nl = 0;
     {
-        std::u16string loc;
-        if (!tt_read_guest_wstr(locale, loc, 256, true)) return E_INVALIDARG;
-        nl = language_tags(loc.empty() ? nullptr : (const WCHAR *)loc.c_str(), lt);
+        HRESULT lhr = peek_locale_tags(locale, lt, &nl);
+        if (FAILED(lhr)) return lhr;
     }
     struct CheckFeatState {
         std::unique_ptr<UINT16[]> glyphs;

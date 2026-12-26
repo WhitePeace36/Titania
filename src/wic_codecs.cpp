@@ -17,6 +17,7 @@
 #include "util/endian.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
@@ -28,13 +29,15 @@
 #include <dlfcn.h>
 #include <math.h>
 #include <pthread.h>
+#include <unistd.h>
 #include <wctype.h>
 #include <algorithm>
+#include <memory>
 #include <new>
 #include <unordered_set>
 
 void *tt_bundled_dlopen(const char *soname, int flags);   /* proton.cpp: Titania's own lib/<arch>/<soname>, else the host's */
-HRESULT wic_create_metadata_writer_from_reader_budgeted(IWICMetadataReader_ *r, const GUID *vendor, size_t *budget, IWICMetadataWriter_ **out);
+HRESULT wic_create_metadata_writer_from_reader(IWICMetadataReader_ *r, const GUID *vendor, IWICMetadataWriter_ **out);
 
 static inline uint16_t le16(const BYTE *p) { return tt_rd16_le(p); }
 static inline uint32_t le32(const BYTE *p) { return tt_rd32_le(p); }
@@ -67,20 +70,104 @@ struct SelfPin {
     SelfPin(const SelfPin &) = delete;
     SelfPin &operator=(const SelfPin &) = delete;
 };
+static bool wic_codecs_count_fits_ram(UINT cnt, size_t elem_sz)
+{
+    size_t est = 0;
+    if (cnt == 0) return true;
+    if (!tt::checked_mul((size_t)cnt, elem_sz, &est)) return false;
+    if (cnt > 1024u) {
+        long pages = sysconf(_SC_PHYS_PAGES), psize = sysconf(_SC_PAGE_SIZE);
+        uint64_t phys = (pages > 0 && psize > 0) ? (uint64_t)pages * (uint64_t)psize : 0;
+        if (phys && (uint64_t)est > phys) return false;
+    }
+    return true;
+}
+
+template <class T>
+struct FalliblePtrList {
+    T **p_ = nullptr;
+    size_t n_ = 0, cap_ = 0;
+    ~FalliblePtrList() { free(p_); }
+    FalliblePtrList() = default;
+    FalliblePtrList(const FalliblePtrList &) = delete;
+    FalliblePtrList &operator=(const FalliblePtrList &) = delete;
+    size_t size() const { return n_; }
+    bool empty() const { return n_ == 0; }
+    T *&operator[](size_t i) { return p_[i]; }
+    T *const &operator[](size_t i) const { return p_[i]; }
+    T **begin() { return p_; }
+    T **end() { return p_ + n_; }
+    T *const *begin() const { return p_; }
+    T *const *end() const { return p_ + n_; }
+    bool reserve(size_t want)
+    {
+        if (want <= cap_) return true;
+        size_t bytes = 0;
+        if (!tt::checked_mul(want, sizeof(T *), &bytes)) return false;
+        T **q = (T **)realloc(p_, bytes);
+        if (!q) return false;
+        p_ = q;
+        cap_ = want;
+        return true;
+    }
+    bool push_back(T *v)
+    {
+        if (n_ == cap_) {
+            size_t nc = cap_ ? cap_ + cap_ / 2 + 1 : 8;
+            if (nc < n_ + 1) nc = n_ + 1;
+            if (!reserve(nc) && !reserve(n_ + 1)) return false;
+        }
+        p_[n_++] = v;
+        return true;
+    }
+    void erase_at(size_t i)
+    {
+        if (i >= n_) return;
+        if (i + 1 < n_) memmove(p_ + i, p_ + i + 1, (n_ - i - 1) * sizeof(T *));
+        n_--;
+    }
+    void swap(FalliblePtrList &o)
+    {
+        std::swap(p_, o.p_);
+        std::swap(n_, o.n_);
+        std::swap(cap_, o.cap_);
+    }
+};
+
 class PropBag final : public tt::Com<PropBag, IPropertyBag2_> {
 public:
-    struct Prop { std::u16string name; USHORT vt; PROPVARIANT v; };
-    std::vector<Prop> props;
-    ~PropBag() { for (auto &p : props) tt_VariantClear((VARIANT *)&p.v); }
+    struct Prop {
+        std::unique_ptr<char16_t[]> name;
+        size_t name_len = 0;
+        USHORT vt = 0;
+        PROPVARIANT v = {};
+    };
+    std::unique_ptr<Prop[]> props;
+    size_t props_n = 0;
+    ~PropBag() { for (size_t i = 0; i < props_n; i++) tt_VariantClear((VARIANT *)&props[i].v); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IPropertyBag2_ }); }
     Prop *find(const WCHAR *n)
     {
-        std::u16string q;
-        if (!n || !tt_read_guest_wstr(n, q, 65536)) return nullptr;
-        for (auto &p : props) {
-            const char16_t *a = p.name.c_str(); const char16_t *b = q.c_str();
-            while (*a && tt_upcase16_hot(*a) == tt_upcase16_hot(*b)) { a++; b++; }
-            if (!*a && !*b) return &p;
+        size_t len = 0;
+        if (!n || !tt_peek_len(n, &len)) return nullptr;
+        size_t bytes = 0;
+        if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return nullptr;
+        WCHAR sbuf[128];
+        std::unique_ptr<WCHAR[]> hbuf;
+        WCHAR *q = sbuf;
+        if (len >= 128) {
+            hbuf.reset(new (std::nothrow) WCHAR[len + 1]);
+            if (!hbuf) return nullptr;
+            q = hbuf.get();
+        }
+        if (bytes && !tt_peek_copy(q, n, bytes)) return nullptr;
+        q[len] = 0;
+        for (size_t i = 0; i < props_n; i++) {
+            Prop &p = props[i];
+            if (p.name_len != len) continue;
+            size_t j = 0;
+            while (j < len && tt_upcase16_hot(p.name[j]) == tt_upcase16_hot((char16_t)q[j])) j++;
+            if (j == len) return &p;
         }
         return nullptr;
     }
@@ -136,18 +223,18 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI CountProperties(ULONG *n) override { if (!n) return E_INVALIDARG; *n = (ULONG)props.size(); return S_OK; }
+    HRESULT WINAPI CountProperties(ULONG *n) override { if (!n) return E_INVALIDARG; *n = (ULONG)props_n; return S_OK; }
     HRESULT WINAPI GetPropertyInfo(ULONG first, ULONG n, PROPBAG2_ *pp, ULONG *got) override
     {
         if (!pp || !got) return E_INVALIDARG;
         if (!n && !first) { *got = 0; return S_OK; }
-        if (first >= props.size() || n > props.size() - first) return WINCODEC_ERR_VALUEOUTOFRANGE;
+        if (first >= props_n || n > props_n - first) return WINCODEC_ERR_VALUEOUTOFRANGE;
         for (ULONG i = 0; i < n; i++) {
             const Prop &p = props[first + i];
             memset(&pp[i], 0, sizeof pp[i]);
             pp[i].dwType = 1;   /* PROPBAG2_TYPE_DATA */
             pp[i].vt = p.vt;
-            pp[i].pstrName = tt_co_wcsdup_alloc((const WCHAR *)p.name.c_str());
+            pp[i].pstrName = tt_co_wcsdup_alloc((const WCHAR *)p.name.get());
             if (!pp[i].pstrName) {
                 for (ULONG j = 0; j < i; j++) { tt_CoTaskMemFree(pp[j].pstrName); pp[j].pstrName = nullptr; }
                 *got = 0;
@@ -167,9 +254,18 @@ HRESULT wic_create_property_bag(const wic_bag_prop *props, UINT n, IPropertyBag2
     *out = nullptr;
     PropBag *b = new (std::nothrow) PropBag();
     if (!b) return E_OUTOFMEMORY;
+    if (n) {
+        b->props.reset(new (std::nothrow) PropBag::Prop[n]);
+        if (!b->props) { b->Release(); return E_OUTOFMEMORY; }
+    }
     for (UINT i = 0; i < n; i++) {
-        PropBag::Prop p;
-        for (const char *c = props[i].name; *c; c++) p.name += (char16_t)*c;
+        PropBag::Prop &p = b->props[i];
+        size_t len = strlen(props[i].name);
+        p.name.reset(new (std::nothrow) char16_t[len + 1]);
+        if (!p.name) { b->Release(); return E_OUTOFMEMORY; }
+        for (size_t j = 0; j < len; j++) p.name[j] = (char16_t)(unsigned char)props[i].name[j];
+        p.name[len] = 0;
+        p.name_len = len;
         p.vt = props[i].vt;
         memset(&p.v, 0, sizeof p.v);
         if (!props[i].init_empty) {
@@ -181,7 +277,7 @@ HRESULT wic_create_property_bag(const wic_bag_prop *props, UINT n, IPropertyBag2
             default: p.v.uhVal = (uint64_t)(int64_t)props[i].def; break;
             }
         }
-        b->props.push_back(p);
+        b->props_n = i + 1;
     }
     *out = b;
     return S_OK;
@@ -190,23 +286,47 @@ HRESULT wic_create_property_bag_from_pb2(const PROPBAG2_ *opts, UINT n, IPropert
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
-    if (n && (!opts || (uint64_t)n * sizeof(*opts) > SIZE_MAX || !tt_mem_readable(opts, (size_t)n * sizeof(*opts))))
+    size_t opts_bytes = 0;
+    if (n && (!opts || !tt::checked_mul((size_t)n, sizeof(*opts), &opts_bytes) || !tt_mem_readable(opts, opts_bytes)))
         return E_INVALIDARG;
-    if (n > 65536u) return E_OUTOFMEMORY;
+    if (!wic_codecs_count_fits_ram(n, sizeof(PropBag::Prop))) return E_OUTOFMEMORY;
     PropBag *b = new (std::nothrow) PropBag();
     if (!b) return E_OUTOFMEMORY;
+    if (n) {
+        b->props.reset(new (std::nothrow) PropBag::Prop[n]);
+        if (!b->props) { b->Release(); return E_OUTOFMEMORY; }
+    }
     for (UINT i = 0; i < n; i++) {
         PROPBAG2_ opt;
-        memcpy(&opt, (const BYTE *)opts + (size_t)i * sizeof(opt), sizeof(opt));
-        PropBag::Prop p;
-        if (!opt.pstrName || !tt_read_guest_wstr(opt.pstrName, p.name, 65536)) {
+        if (!tt_peek_copy(&opt, (const BYTE *)opts + (size_t)i * sizeof(opt), sizeof(opt))) {
             b->Release();
             return E_INVALIDARG;
         }
+        size_t len = 0, bytes = 0;
+        if (!opt.pstrName || !tt_peek_len(opt.pstrName, &len)) {
+            b->Release();
+            return E_INVALIDARG;
+        }
+        if (len == SIZE_MAX || !tt::checked_mul(len, sizeof(WCHAR), &bytes)) {
+            b->Release();
+            return E_OUTOFMEMORY;
+        }
+        PropBag::Prop &p = b->props[i];
+        p.name.reset(new (std::nothrow) char16_t[len + 1]);
+        if (!p.name) {
+            b->Release();
+            return E_OUTOFMEMORY;
+        }
+        if (bytes && !tt_peek_copy(p.name.get(), opt.pstrName, bytes)) {
+            b->Release();
+            return E_INVALIDARG;
+        }
+        p.name[len] = 0;
+        p.name_len = len;
         p.vt = opt.vt;
         memset(&p.v, 0, sizeof p.v);
         p.v.vt = p.vt;
-        b->props.push_back(std::move(p));
+        b->props_n = i + 1;
     }
     *out = b;
     return S_OK;
@@ -1360,10 +1480,9 @@ struct EncFrame {
     IPropertyBag2_ *bag = nullptr;
     IWICMetadataQueryWriter_ *meta = nullptr;
     bool initialized = false, committed = false, unexpected_size = false;
-    std::vector<IWICMetadataWriter_ *> meta_writers;
+    FalliblePtrList<IWICMetadataWriter_> meta_writers;
     ~EncFrame() { for (auto *w : meta_writers) tt::com_release_safe(w); if (bag) tt::com_release_safe(bag); if (meta) meta->Release(); }
 };
-constexpr UINT kMaxMetaBlocks = 65536u;
 
 struct EncKind {
     const wic_bag_prop *props; UINT nprops;
@@ -1376,7 +1495,7 @@ struct EncKind {
 
 class BlockWriterEnum final : public tt::Com<BlockWriterEnum, IEnumUnknown_> {
 public:
-    std::vector<tt::IUnknown *> items;
+    FalliblePtrList<tt::IUnknown> items;
     size_t pos = 0;
     ~BlockWriterEnum() { for (auto *u : items) tt::com_release_safe(u); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IEnumUnknown_ }); }
@@ -1391,32 +1510,32 @@ public:
         size_t avail = start < items.size() ? items.size() - start : 0;
         ULONG take = (size_t)n < avail ? n : (ULONG)avail;
         tt::CallRefs refs;
-        auto *staged = new (std::nothrow) std::vector<tt::IUnknown *>();
-        if (!staged) return E_OUTOFMEMORY;
-        tt::UnwindUndo staged_undo(staged, [](void *p) { delete static_cast<std::vector<tt::IUnknown *> *>(p); });
-        staged->reserve(take);
+        size_t staged_bytes = 0;
+        if (take && !tt::checked_mul((size_t)take, sizeof(tt::IUnknown *), &staged_bytes)) return E_OUTOFMEMORY;
+        tt::IUnknown **staged = take ? (tt::IUnknown **)malloc(staged_bytes) : nullptr;
+        if (take && !staged) return E_OUTOFMEMORY;
+        tt::UnwindUndo staged_undo(staged, [](void *p) { free(p); });
         for (ULONG i = 0; i < take; i++) {
             tt::IUnknown *u = items[start + i];
             { tt::AppCall app; u->AddRef(); }
             refs.hold(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-            staged->push_back(u);
+            staged[i] = u;
         }
-        ULONG k = (ULONG)staged->size();
         bool ok = true;
         size_t done = 0;
-        if (k > 0) ok = tt_poke_copy(out, staged->data(), (size_t)k * sizeof(*out), &done);
-        if (ok && fetched && !tt_poke(fetched, k)) ok = false;
+        if (take > 0) ok = tt_poke_copy(out, staged, (size_t)take * sizeof(*out), &done);
+        if (ok && fetched && !tt_poke(fetched, take)) ok = false;
         if (!ok) {
             if (done) tt_poke_zero(out, done);
             staged_undo.end();
-            delete staged;
+            free(staged);
             return E_INVALIDARG;
         }
-        pos = start + k;
-        for (tt::IUnknown *u : *staged) refs.give(u);
+        pos = start + take;
+        for (ULONG i = 0; i < take; i++) refs.give(staged[i]);
         staged_undo.end();
-        delete staged;
-        return k == n ? S_OK : S_FALSE;
+        free(staged);
+        return take == n ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override
     {
@@ -1434,10 +1553,20 @@ public:
         BlockWriterEnum *e = new (std::nothrow) BlockWriterEnum();
         if (!e) return E_OUTOFMEMORY;
         tt::UnwindUndo e_undo(e, [](void *p) { ((BlockWriterEnum *)p)->Release(); });
+        if (items.size() && !e->items.reserve(items.size())) {
+            e_undo.end();
+            e->Release();
+            return E_OUTOFMEMORY;
+        }
         for (size_t i = 0; i < items.size(); i++) {
             tt::IUnknown *u = items[i];
             { tt::AppCall app; u->AddRef(); }
-            e->items.push_back(u);
+            if (!e->items.push_back(u)) {
+                tt::com_release_safe(u);
+                e_undo.end();
+                e->Release();
+                return E_OUTOFMEMORY;
+            }
         }
         e->pos = pos;
         if (!tt_poke(out, static_cast<IEnumUnknown_ *>(e))) {
@@ -1944,8 +2073,9 @@ HRESULT WINAPI FrameEncode::Initialize(IPropertyBag2_ *opts)
     f->initialized = true;
     if (*enc->codec->container == GUID_ContainerFormatJpeg && f->meta_writers.empty()) {
         IWICMetadataWriter_ *app0 = nullptr;
-        if (SUCCEEDED(wic_create_metadata_writer(&GUID_MetadataFormatApp0, nullptr, 0, &app0)) && app0)
-            f->meta_writers.push_back(app0);
+        if (SUCCEEDED(wic_create_metadata_writer(&GUID_MetadataFormatApp0, nullptr, 0, &app0)) && app0) {
+            if (!f->meta_writers.push_back(app0)) app0->Release();
+        }
     }
     return S_OK;
 }
@@ -2000,11 +2130,20 @@ HRESULT WINAPI FrameEncodeBlockWriter::GetEnumerator(IEnumUnknown_ **e)
     BlockWriterEnum *en = new (std::nothrow) BlockWriterEnum();
     if (!en) return E_OUTOFMEMORY;
     tt::UnwindUndo en_undo(en, [](void *p) { ((BlockWriterEnum *)p)->Release(); });
-    en->items.reserve(std::min<size_t>(fe->f->meta_writers.size(), kMaxMetaBlocks));
-    for (size_t i = 0; i < fe->f->meta_writers.size() && en->items.size() < kMaxMetaBlocks; i++) {
+    if (fe->f->meta_writers.size() && !en->items.reserve(fe->f->meta_writers.size())) {
+        en_undo.end();
+        en->Release();
+        return E_OUTOFMEMORY;
+    }
+    for (size_t i = 0; i < fe->f->meta_writers.size(); i++) {
         IWICMetadataWriter_ *w = fe->f->meta_writers[i];
         { tt::AppCall app; w->AddRef(); }
-        en->items.push_back(w);
+        if (!en->items.push_back(w)) {
+            tt::com_release_safe(w);
+            en_undo.end();
+            en->Release();
+            return E_OUTOFMEMORY;
+        }
     }
     if (!tt_poke(e, static_cast<IEnumUnknown_ *>(en))) {
         en_undo.end();
@@ -2022,34 +2161,35 @@ HRESULT WINAPI FrameEncodeBlockWriter::InitializeFromBlockReader(IWICMetadataBlo
     HRESULT hr;
     { tt::AppCall app; hr = r->GetCount(&n); }
     if (FAILED(hr)) return hr;
-    if (n > kMaxMetaBlocks) return E_OUTOFMEMORY;
-    auto *next = new (std::nothrow) std::vector<IWICMetadataWriter_ *>();
+    if (!wic_codecs_count_fits_ram(n, sizeof(IWICMetadataWriter_ *))) return E_OUTOFMEMORY;
+    if (n > 1024u) {
+        void *probe = malloc((size_t)n * sizeof(IWICMetadataWriter_ *));
+        if (!probe) return E_OUTOFMEMORY;
+        free(probe);
+    }
+    auto *next = new (std::nothrow) FalliblePtrList<IWICMetadataWriter_>();
     if (!next) return E_OUTOFMEMORY;
     tt::UnwindUndo next_undo(next, [](void *p) {
-        auto *v = (std::vector<IWICMetadataWriter_ *> *)p;
+        auto *v = (FalliblePtrList<IWICMetadataWriter_> *)p;
         for (auto *w : *v) if (w) tt::com_release_safe(w);
         delete v;
     });
-    auto release_vec = [](std::vector<IWICMetadataWriter_ *> *v) {
+    auto release_vec = [](FalliblePtrList<IWICMetadataWriter_> *v) {
         for (auto *&w : *v) { IWICMetadataWriter_ *cur = w; w = nullptr; if (cur) tt::com_release_safe(cur); }
     };
-    next->reserve(std::min<UINT>(n, 256u));
-    size_t budget = kMaxMetaBlocks;
+    if (n && !next->reserve(std::min<UINT>(n, 256u))) {
+        next_undo.end();
+        delete next;
+        return E_OUTOFMEMORY;
+    }
     for (UINT i = 0; i < n; i++) {
-        if (budget == 0) {
-            release_vec(next);
-            next_undo.end();
-            delete next;
-            return E_OUTOFMEMORY;
-        }
-        budget--;
         IWICMetadataReader_ *mr = nullptr;
         HRESULT rhr;
         { tt::AppCall app; rhr = r->GetReaderByIndex(i, &mr); }
         if (SUCCEEDED(rhr) && mr) {
             tt::UnwindUndo mr_undo(mr, [](void *p) { tt::com_release_safe((IWICMetadataReader_ *)p); });
             IWICMetadataWriter_ *mw = nullptr;
-            HRESULT whr = wic_create_metadata_writer_from_reader_budgeted(mr, nullptr, &budget, &mw);
+            HRESULT whr = wic_create_metadata_writer_from_reader(mr, nullptr, &mw);
             if (whr == E_OUTOFMEMORY) {
                 if (mw) mw->Release();
                 mr_undo.end();
@@ -2059,12 +2199,22 @@ HRESULT WINAPI FrameEncodeBlockWriter::InitializeFromBlockReader(IWICMetadataBlo
                 delete next;
                 return E_OUTOFMEMORY;
             }
-            if (SUCCEEDED(whr) && mw) next->push_back(mw);
+            if (SUCCEEDED(whr) && mw) {
+                if (!next->push_back(mw)) {
+                    mw->Release();
+                    mr_undo.end();
+                    tt::com_release_safe(mr);
+                    release_vec(next);
+                    next_undo.end();
+                    delete next;
+                    return E_OUTOFMEMORY;
+                }
+            }
             mr_undo.end();
             tt::com_release_safe(mr);
         }
     }
-    std::swap(fe->f->meta_writers, *next);
+    fe->f->meta_writers.swap(*next);
     release_vec(next);
     next_undo.end();
     delete next;
@@ -2087,10 +2237,13 @@ HRESULT WINAPI FrameEncodeBlockWriter::GetWriterByIndex(UINT i, IWICMetadataWrit
 HRESULT WINAPI FrameEncodeBlockWriter::AddWriter(IWICMetadataWriter_ *w)
 {
     if (!tt_probe_com_slots(w, { 3, 5, 6, 7, 9, 11 })) return E_INVALIDARG;
-    if (fe->f->meta_writers.size() >= kMaxMetaBlocks) return E_OUTOFMEMORY;
     SelfPin self_pin(static_cast<IWICBitmapFrameEncode_ *>(fe));
+    if (fe->f->meta_writers.size() == SIZE_MAX) return E_OUTOFMEMORY;
     { tt::AppCall app; w->AddRef(); }
-    fe->f->meta_writers.push_back(w);
+    if (!fe->f->meta_writers.push_back(w)) {
+        tt::com_release_safe(w);
+        return E_OUTOFMEMORY;
+    }
     return S_OK;
 }
 HRESULT WINAPI FrameEncodeBlockWriter::SetWriterByIndex(UINT i, IWICMetadataWriter_ *w)
@@ -2109,7 +2262,7 @@ HRESULT WINAPI FrameEncodeBlockWriter::RemoveWriterByIndex(UINT i)
     if (i >= fe->f->meta_writers.size()) return E_INVALIDARG;
     SelfPin self_pin(static_cast<IWICBitmapFrameEncode_ *>(fe));
     IWICMetadataWriter_ *old = fe->f->meta_writers[i];
-    fe->f->meta_writers.erase(fe->f->meta_writers.begin() + i);
+    fe->f->meta_writers.erase_at(i);
     tt::com_release_safe(old);
     return S_OK;
 }
