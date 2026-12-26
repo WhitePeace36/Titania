@@ -73,7 +73,13 @@ static WINAPI __attribute__((no_stack_protector)) void tt_SetLastErrorEx(DWORD e
 
 static WINAPI HANDLE tt_OpenDesktopA(LPCSTR name, DWORD flags, BOOL inherit, DWORD access)
 {
-    WCHAR *w = name ? tt_acp2w(name, -1) : nullptr;   /* the ANSI code page (bug: UTF-8) */
+    WCHAR *w = nullptr;
+    if (name) {
+        size_t nlen = 0;
+        if (!tt_safe_cstrnlen(name, 32768, &nlen)) { set_error(998 /* ERROR_NOACCESS */); return nullptr; }
+        w = tt_acp2w(name, (int)nlen);   /* the ANSI code page (bug: UTF-8) */
+        if (!w) { set_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    }
     HANDLE h = u32<HANDLE (WINAPI *)(const WCHAR *, DWORD, BOOL, DWORD)>("OpenDesktopW")(w, flags, inherit, access);
     free(w);
     return h;
@@ -122,7 +128,10 @@ static WINAPI BOOL tt_ShutdownBlockReasonCreate(HWND h, const WCHAR *reason)
     if (!u32<BOOL (WINAPI *)(HWND)>("IsWindow")(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
     if (!tt_window_get(h)) { set_error(ERROR_ACCESS_DENIED_); return FALSE; }
     if (!reason) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::u16string text((const char16_t *)reason);
+    size_t rlen = 0;
+    if (!tt_safe_wcsnlen(reason, 32768, &rlen)) { set_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (rlen >= 32768) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::u16string text((const char16_t *)reason, rlen);
     tt::ScopedLock l(sbr_lock);
     if (!sbr) {
         sbr = new (std::nothrow) std::map<HWND, std::u16string>;
@@ -147,6 +156,9 @@ static WINAPI BOOL tt_ShutdownBlockReasonQuery(HWND h, WCHAR *buf, DWORD *len)
 {
     if (!u32<BOOL (WINAPI *)(HWND)>("IsWindow")(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
     if (!len) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_readable(len, sizeof(DWORD)) || !tt_mem_writable(len, sizeof(DWORD))) { set_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    DWORD cap = 0;
+    memcpy(&cap, len, sizeof(DWORD));
     std::u16string text;
     {
         tt::ScopedLock l(sbr_lock);
@@ -156,8 +168,9 @@ static WINAPI BOOL tt_ShutdownBlockReasonQuery(HWND h, WCHAR *buf, DWORD *len)
     }
     DWORD need = (DWORD)text.size() + 1;
     if (!buf) { *len = need; return TRUE; }
-    if (*len < need) { *len = need; set_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    memcpy(buf, text.c_str(), need * sizeof(WCHAR));
+    if (cap < need) { *len = need; set_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(buf, (size_t)need * sizeof(WCHAR))) { set_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    memcpy(buf, text.c_str(), (size_t)need * sizeof(WCHAR));
     *len = need;
     return TRUE;
 }

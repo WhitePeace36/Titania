@@ -14395,3 +14395,20 @@ src/setupapi_inf.cpp                 ^test_h14_p112f_1440\b
 src/opencl.cpp                       ^test_h14_p112f_1440\b
 src/amd_adl.cpp                      ^test_h14_p112f_1440\b
 tests/test_h14_p112f_1440.c          ^test_h14_p112f_1440\b
+# test_h14_p6a_uigdi_1440: Hunt-14 P6A UI/GDI slice (H14P6A-3/5/10/11/12/13/14/15/20/23/24)
+src/user32_mag_desk_ime_ext.cpp      ^test_h14_p6a_uigdi_1440\b
+src/user32_ui_ext.cpp                ^test_h14_p6a_uigdi_1440\b
+src/user32_more.cpp                  ^test_h14_p6a_uigdi_1440\b
+src/msgbox.cpp                       ^test_h14_p6a_uigdi_1440\b
+src/tooltips.cpp                     ^test_h14_p6a_uigdi_1440\b
+src/syslink.cpp                      ^test_h14_p6a_uigdi_1440\b
+src/stdctrls.cpp                     ^test_h14_p6a_uigdi_1440\b
+src/trackbar.cpp                     ^test_h14_p6a_uigdi_1440\b
+src/gdi_region.cpp                   ^test_h14_p6a_uigdi_1440\b
+src/gdi_ext.cpp                      ^test_h14_p6a_uigdi_1440\b
+src/uxtheme_ext.cpp                  ^test_h14_p6a_uigdi_1440\b
+src/win32u_ext.cpp                   ^test_h14_p6a_uigdi_1440\b
+src/trayicon.cpp                     ^test_h14_p6a_uigdi_1440\b
+src/xembed.cpp                       ^test_h14_p6a_uigdi_1440\b
+src/atlthunk.cpp                     ^test_h14_p6a_uigdi_1440\b
+tests/test_h14_p6a_uigdi_1440.c      ^test_h14_p6a_uigdi_1440\b

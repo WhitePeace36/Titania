@@ -26,6 +26,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
+#include <new>
 #include <vector>
 #include <deque>
 
@@ -281,7 +282,8 @@ client *open_client(HWND e, HWND parent)
     if (getsockopt(s, SOL_SOCKET, SO_PEERCRED, &cr, &cl) || cr.pid <= 0) { close(s); return NULL; }
     if (cr.pid != pid) TT_TRACE("window %p: composed by process %d (the parent's process %d is embedded there)\n", e, (int)cr.pid, (int)pid);
     pid = cr.pid;
-    client *c = new client();
+    client *c = new (std::nothrow) client();
+    if (!c) { close(s); return NULL; }
     /* shortcut: not asked again when a window above parent gets another parent */
     c->bitmap_there = tt_xwin_owner(bitmap_window(parent, &c->parent_none), NULL) == pid;
     pixman_region32_init(&c->layers);

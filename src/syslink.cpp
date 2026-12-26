@@ -300,7 +300,7 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0008: s->focused = false; invalidate(h); return 0;
     case 0x0087: {   /* WM_GETDLGCODE: Tab stays inside while there are more links that way */
         LRESULT r = 0x80;   /* DLGC_WANTCHARS */
-        const MSG *msg = (const MSG *)lp;
+        const MSG *msg = (lp && tt_mem_readable((const void *)lp, sizeof(MSG))) ? (const MSG *)lp : nullptr;
         if (msg && msg->message == 0x0100 && msg->wParam == 0x09 && next_link(s, s->focus, key_down(0x10) ? -1 : 1) >= 0) r |= 0x2 /* DLGC_WANTTAB */;
         if (msg && msg->message == 0x0100 && msg->wParam == 0x0D && !(style_of(h) & LWS_IGNORERETURN) && s->focus >= 0) r |= 0x4 /* DLGC_WANTALLKEYS */;
         return r;
@@ -334,7 +334,12 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0020: {   /* WM_SETCURSOR: the hand over links */
         if (UI_LOWORD(lp) == 1) {
             UI("user32", GetCursorPos, BOOL (WINAPI *)(POINT *)); UI("user32", SetCursor, HANDLE (WINAPI *)(HANDLE)); UI("user32", LoadCursorW, HANDLE (WINAPI *)(HINSTANCE, const WCHAR *));
-            POINT p; GetCursorPos_(&p); screen_to_client(h, &p);
+            POINT p = {};
+            {
+                tt::GuestScratch<POINT> pt;
+                if (GetCursorPos_ && pt && GetCursorPos_(pt.get())) p = *pt.get();
+            }
+            screen_to_client(h, &p);
             if (hit(s, p) >= 0) { SetCursor_(LoadCursorW_(nullptr, (const WCHAR *)(ULONG_PTR)32649 /* IDC_HAND */)); return TRUE; }
         }
         return defproc(h, m, wp, lp);
@@ -344,7 +349,7 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0400 + 0x300: {   /* LM_HITTEST */
         LHITTESTINFO_ *hi = (LHITTESTINFO_ *)lp;
-        if (!hi) return FALSE;
+        if (!hi || !tt_mem_readable(hi, sizeof(*hi)) || !tt_mem_writable(hi, sizeof(*hi))) return FALSE;
         int i = hit(s, hi->pt);
         if (i < 0) return FALSE;
         hi->item.mask = LIF_ITEMINDEX | LIF_STATE | LIF_ITEMID | LIF_URL;
@@ -352,6 +357,7 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return TRUE;
     }
     case 0x0400 + 0x301: {   /* LM_GETIDEALHEIGHT / LM_GETIDEALSIZE: wParam the width, lParam a SIZE */
+        if (lp && !tt_mem_writable((void *)lp, sizeof(SIZE))) return 0;
         if (s->markup.empty()) {
             if (lp) { ((SIZE *)lp)->cx = 0; ((SIZE *)lp)->cy = 0; }
             return -1;
@@ -370,6 +376,7 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0400 + 0x302: {   /* LM_SETITEM */
         LITEM_ *it = (LITEM_ *)lp;
+        if (!it || !tt_mem_readable(it, sizeof(*it))) return FALSE;
         int i = find(s, it);
         if (i < 0) return FALSE;
         link &l = s->links[(size_t)i];
@@ -392,6 +399,7 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0400 + 0x303: {   /* LM_GETITEM */
         LITEM_ *it = (LITEM_ *)lp;
+        if (!it || !tt_mem_readable(it, sizeof(*it)) || !tt_mem_writable(it, sizeof(*it))) return FALSE;
         int i = find(s, it);
         if (i < 0) return FALSE;
         link &l = s->links[(size_t)i];

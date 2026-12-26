@@ -6942,6 +6942,7 @@ run "test_h14l_webxml_1440 (Hunt-14 P5C wldap32/httpapi/webservices/msxml/msxml_
 run "test_h14_p111f_1440 (Hunt-14 Push 111 freed files: dshow_base H14G-20/24/43/44, dnsapi H14L-13/14/31/50/51, rpcrt4_ext H14J-14/37/SIB-H14B-8, combase H14J-5/10)" "TEST_H14_P111F_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_p111f_1440.exe
 run "test_h14_sibb_1440 (Hunt-14 sibling scan Class A/B/D: rtworkq handover, non-LAA i386 GuestScratch/unclamped probes, ntdll KeepLastError)" "TEST_H14_SIBB_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_sibb_1440.exe
 run "test_h14_p112f_1440 (Hunt-14 Wave p112-freed: dbghelp, advapi32_ext, setupapi_inf, opencl, amd_adl fixes)" "TEST_H14_P112F_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_p112f_1440.exe
+run "test_h14_p6a_uigdi_1440 (Hunt-14 P6A UI/GDI: H14P6A-3/5/10/11/12/13/14/15/20/23/24)" "TEST_H14_P6A_UIGDI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_p6a_uigdi_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -1316,7 +1316,7 @@ static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps)
         w = tt_window_get(h);
         if (!w || w->destroyed) return nullptr;
     }   /* the frame first, as Windows does */
-    if (!ps) {
+    if (!ps || !tt_mem_writable(ps, sizeof *ps)) {
         pixman_region32_t upd; pixman_region32_init(&upd);
         bool erase = false, full_upd = false;
         tt_window_take_update(w, &upd, &erase, &full_upd);
@@ -1327,7 +1327,7 @@ static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps)
                 tt_ReleaseDC(h, tmp);
             }
         }
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_error(ps ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER);
         return nullptr;
     }
     memset(ps, 0, sizeof *ps);
@@ -1382,7 +1382,10 @@ static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps)
         }
     }
     pixman_region32_fini(&upd);
-    if (erase) ps->fErase = !sm(h, 0x0014 /* WM_ERASEBKGND */, (WPARAM)dc, 0);
+    if (erase) {
+        BOOL fe = !sm(h, 0x0014 /* WM_ERASEBKGND */, (WPARAM)dc, 0);
+        if (tt_mem_writable(&ps->fErase, sizeof ps->fErase)) ps->fErase = fe;
+    }
     return dc;
 }
 void tt_user_painted(void);   /* user32_msg.cpp */

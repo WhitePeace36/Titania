@@ -19,7 +19,9 @@
 #include "nls.h"
 #include "user.h"
 #include "controls_ref.h"
+#include "util/code_ptr.h"
 #include "util/k32_alloc.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -1442,9 +1444,16 @@ bool replace_sel(HWND h, edit *e, std::u16string ins, bool undoable, bool notify
 std::u16string from_lparam(HWND h, LPARAM lp)
 {
     if (!lp) return {};
+    constexpr size_t MAX_EDIT_STR = 1u << 24;
     tt_window *w = tt_window_get(h);
-    if (w && w->unicode) return std::u16string((const char16_t *)lp);
-    WCHAR *u = tt_acp2w((const char *)lp, -1);   /* an ANSI window: the ANSI code page */
+    size_t len = 0;
+    if (w && w->unicode) {
+        if (!tt_safe_cwcsnlen((const WCHAR *)lp, MAX_EDIT_STR, &len) || !len) return {};
+        return std::u16string((const char16_t *)lp, len);
+    }
+    if (!tt_safe_cstrnlen((const char *)lp, MAX_EDIT_STR, &len) || !len) return {};
+    WCHAR *u = tt_acp2w((const char *)lp, (int)len);   /* an ANSI window: the ANSI code page */
+    if (!u) return {};
     std::u16string s((const char16_t *)u);
     free(u);
     return s;
@@ -1458,24 +1467,41 @@ int word_right(const std::u16string &t, int p) { int n = (int)t.size(); while (p
  * always gets them. At the line's start (end) the caret moves to the previous line's end (the next line's start). */
 int edit_word_move(HWND, edit *e, int c, bool left)
 {
-    if (!e->wordbreak) return left ? word_left(e->text, c) : word_right(e->text, c);
+    if (!e->wordbreak || !tt_code_callable(e->wordbreak)) return left ? word_left(e->text, c) : word_right(e->text, c);
     const auto &ls = ensure_lines(e);
     int ln = line_of(ls, c), st = ls[ln], len = line_end(e->text, ls, ln) - st;
     if (left && c <= st) return ln > 0 ? line_end(e->text, ls, ln - 1) : 0;
     if (!left && c >= st + len) return ln + 1 < (int)ls.size() ? ls[ln + 1] : (int)e->text.size();
-    std::u16string line = e->text.substr((size_t)st, (size_t)len);
-    int r;
+    int r = 0;
     if (e->hloc_unicode || e->wordbreak == (void *)tt_path_word_break) {
-        r = ((int (WINAPI *)(WCHAR *, int, int, int))e->wordbreak)((WCHAR *)line.data(), c - st, len, left ? 0 : 1);
+        WCHAR *wbuf = (WCHAR *)malloc(((size_t)len + 1) * sizeof(WCHAR));
+        if (!wbuf) return left ? word_left(e->text, c) : word_right(e->text, c);
+        if (len > 0) memcpy(wbuf, e->text.data() + st, (size_t)len * sizeof(WCHAR));
+        wbuf[len] = 0;
+        {
+            tt::UnwindUndo wbuf_undo(wbuf, free, true);
+            tt::AppCall app;
+            r = ((int (WINAPI *)(WCHAR *, int, int, int))e->wordbreak)(wbuf, c - st, len, left ? 0 : 1);
+        }
+        free(wbuf);
+        if (e->dead) return 0;
     } else {
         /* offsets are bytes there: map the caret in and the answer back (DBCS code pages) */
-        char *a = tt_w2acp((const WCHAR *)line.c_str(), len), *pre = tt_w2acp((const WCHAR *)line.c_str(), c - st);
+        char *a = tt_w2acp((const WCHAR *)(e->text.c_str() + st), len);
+        char *pre = tt_w2acp((const WCHAR *)(e->text.c_str() + st), c - st);
         if (!a || !pre) { free(a); free(pre); return left ? word_left(e->text, c) : word_right(e->text, c); }
+        int pre_len = (int)strlen(pre);
+        free(pre);
         int alen = (int)strlen(a);
-        r = ((int (WINAPI *)(char *, int, int, int))e->wordbreak)(a, (int)strlen(pre), alen, left ? 0 : 1);
+        {
+            tt::UnwindUndo a_undo(a, free, true);
+            tt::AppCall app;
+            r = ((int (WINAPI *)(char *, int, int, int))e->wordbreak)(a, pre_len, alen, left ? 0 : 1);
+        }
+        if (e->dead) { free(a); return 0; }
         WCHAR *u = r > 0 ? tt_acp2w(a, r < alen ? r : alen) : nullptr;
         if (r > 0) r = u ? (int)tt_wcslen(u) : 0;
-        free(u); free(pre); free(a);
+        free(u); free(a);
     }
     /* the procedure may have changed the text (SetWindowText) or destroyed the window: stay inside the current text */
     int sz = e->dead ? 0 : (int)e->text.size(), p = st + (r < 0 ? 0 : r > len ? len : r);
@@ -1596,9 +1622,11 @@ void edit_key(HWND h, edit *e, WPARAM vk)
     const auto &ls = ensure_lines(e);
     switch (vk) {
     case 0x25: c = ctrl ? edit_word_move(h, e, c, true) : (!shift && sel_lo(e) != sel_hi(e)) ? sel_lo(e) : c > 0 ? c - 1 : 0;   /* VK_LEFT */
+        if (e->dead) return;
         if (c > 0 && c < (int)e->text.size() && e->text[c - 1] == u'\r' && e->text[c] == u'\n') c--;
         break;
     case 0x27: c = ctrl ? edit_word_move(h, e, c, false) : (!shift && sel_lo(e) != sel_hi(e)) ? sel_hi(e) : c < n ? c + 1 : n;  /* VK_RIGHT */
+        if (e->dead) return;
         if (c > 0 && c < (int)e->text.size() && e->text[c - 1] == u'\r' && e->text[c] == u'\n') c++;
         break;
     case 0x24: c = ctrl || !ml ? 0 : ls[line_of(ls, c)]; break;                                                        /* VK_HOME */

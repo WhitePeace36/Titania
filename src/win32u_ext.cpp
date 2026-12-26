@@ -1302,7 +1302,10 @@ static bool w32_read_sfnt_names(const WCHAR *nt_path, size_t wlen, std::string &
     std::u16string wp((const char16_t *)p, n);
     tt::U8 u8((const WCHAR *)wp.c_str());
     char *up = tt_win_to_unix(u8.c_str());
-    int fd = up ? open(up, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;
+    int fd = -1;
+    if (up) {
+        do { fd = open(up, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
+    }
     free(up);
     if (fd < 0) return false;
     struct stat st{};

@@ -270,7 +270,11 @@ void show(tooltip *t, int i, bool track)
             x0 = (tr.left + tr.right - sz.cx) / 2; y0 = tr.bottom + 2;
         } else {
             UI("user32", GetCursorPos, BOOL (WINAPI *)(POINT *));
-            POINT p = {}; GetCursorPos_(&p);
+            POINT p = {};
+            {
+                tt::GuestScratch<POINT> pt;
+                if (GetCursorPos_ && pt && GetCursorPos_(pt.get())) p = *pt.get();
+            }
             x0 = p.x; y0 = p.y + 20;
         }
         set_window_pos(t->hwnd, (HWND)-1, x0, y0, sz.cx, sz.cy, 0x0010 | 0x0200 | show_flag /* NOACTIVATE | NOOWNERZORDER */);
@@ -511,7 +515,11 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         else if (wp == TIMER_HIDE) { if (!t->tracking) hide(t); }
         else if (wp == TIMER_LEAVE && !t->tracking && t->current >= 0) {   /* hide when the pointer left the tool */
             UI("user32", GetCursorPos, BOOL (WINAPI *)(POINT *)); UI("user32", WindowFromPoint, HWND (WINAPI *)(POINT));
-            POINT p = {}; GetCursorPos_(&p);
+            POINT p = {};
+            {
+                tt::GuestScratch<POINT> pt;
+                if (GetCursorPos_ && pt && GetCursorPos_(pt.get())) p = *pt.get();
+            }
             HWND under = WindowFromPoint_(p);
             if (!ref.alive()) return 0;
             if (under != h && hit(t, under, p) != t->current) { t->hover = -1; hide(t); }

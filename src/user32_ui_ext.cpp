@@ -1544,7 +1544,10 @@ static WINAPI DWORD tt_DragObject(HWND hwndParent, HWND hwndFrom, UINT fmt, ULON
     di.hwndSink = target;
     di.wFmt = fmt;
     di.dwData = data;
-    if (pGcp) pGcp(&di.ptDrop);
+    if (pGcp) {
+        tt::GuestScratch<POINT> pt;
+        if (pt && pGcp(pt.get())) di.ptDrop = *pt.get();
+    }
     LRESULT q = pSm ? pSm(target, 0x022B /* WM_QUERYDROPOBJECT */, (WPARAM)0, (LPARAM)&di) : 0;
     if (!q) return 0;
     LRESULT d = pSm(target, 0x022A /* WM_DROPOBJECT */, (WPARAM)0, (LPARAM)&di);

@@ -7,7 +7,8 @@
  * W^X design: each 4 KiB slab is backed by an anonymous memfd dual-mapped as
  * PROT_READ|PROT_WRITE (for writing thunk instructions) and PROT_READ|PROT_EXEC
  * (for executing thunks as WNDPROC) — neither mapping is ever RWX. If memfd_create
- * is unavailable, falls back to a private page toggled between RW and RX under lock.
+ * is unavailable, falls back to a private RWX page (matching Windows PAGE_EXECUTE_READWRITE
+ * without stripping PROT_EXEC from sibling thunks), or a 1-slot-per-page RW<->RX page.
  */
 #include "titania.h"
 #include <sys/mman.h>
@@ -24,6 +25,7 @@ struct ThunkSlab {
     BYTE *rw_base = nullptr;
     BYTE *rx_base = nullptr;
     bool dual_mapped = false;
+    bool need_mprotect = false;
     uint64_t used_mask[2] = { 0, 0 }; /* 128 slots */
 };
 
@@ -49,6 +51,7 @@ bool alloc_slab(ThunkSlab &slab)
                 slab.rw_base = (BYTE *)rw;
                 slab.rx_base = (BYTE *)rx;
                 slab.dual_mapped = true;
+                slab.need_mprotect = false;
                 return true;
             }
             if (rw != MAP_FAILED) munmap(rw, THUNK_PAGE_SIZE);
@@ -57,8 +60,18 @@ bool alloc_slab(ThunkSlab &slab)
             close(fd);
         }
     }
-    /* Fallback: single mapping toggled RW <-> RX under g_thunk_lock (never RWX) */
-    void *p = tt_vm_mmap_user(THUNK_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    /* Fallback 1: private RWX page (never toggles PROT_EXEC, safe for concurrent sibling thunks) */
+    void *p = tt_vm_mmap_user(THUNK_PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p != MAP_FAILED) {
+        memset(p, 0xCC, THUNK_PAGE_SIZE);
+        slab.rw_base = (BYTE *)p;
+        slab.rx_base = (BYTE *)p;
+        slab.dual_mapped = false;
+        slab.need_mprotect = false;
+        return true;
+    }
+    /* Fallback 2: 1-slot-per-page RW <-> RX toggle when kernel forbids both memfd exec and RWX */
+    p = tt_vm_mmap_user(THUNK_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return false;
     memset(p, 0xCC, THUNK_PAGE_SIZE);
     if (mprotect(p, THUNK_PAGE_SIZE, PROT_READ | PROT_EXEC) != 0) {
@@ -68,6 +81,7 @@ bool alloc_slab(ThunkSlab &slab)
     slab.rw_base = (BYTE *)p;
     slab.rx_base = (BYTE *)p;
     slab.dual_mapped = false;
+    slab.need_mprotect = true;
     return true;
 }
 
@@ -96,7 +110,7 @@ static WINAPI void *tt_AtlThunk_AllocateData(void)
 {
     tt::ScopedLock lk(g_thunk_lock);
     for (auto &slab : g_slabs) {
-        if (!slab.dual_mapped) continue; /* fallback slabs stay 1-slot-per-page so mprotect never affects siblings */
+        if (slab.need_mprotect) continue; /* mprotect slabs stay 1-slot-per-page so PROT_EXEC is never stripped from siblings */
         for (size_t s = 0; s < THUNK_SLOTS_PER_PAGE; s++) {
             uint64_t bit = 1ull << (s % 64);
             if (!(slab.used_mask[s / 64] & bit)) {
@@ -154,7 +168,7 @@ static WINAPI void tt_AtlThunk_InitData(void *thunk, void *proc, SIZE_T first_pa
 
     BYTE *dst = slab.rw_base + slot * THUNK_SLOT_SIZE;
     BYTE *exec_addr = slab.rx_base + slot * THUNK_SLOT_SIZE;
-    if (!slab.dual_mapped) {
+    if (slab.need_mprotect) {
         if (mprotect(slab.rw_base, THUNK_PAGE_SIZE, PROT_READ | PROT_WRITE) != 0) return;
         memcpy(dst, code, THUNK_SLOT_SIZE);
         mprotect(slab.rw_base, THUNK_PAGE_SIZE, PROT_READ | PROT_EXEC);
@@ -189,15 +203,8 @@ static WINAPI void tt_AtlThunk_FreeData(void *thunk)
         g_slabs.erase(g_slabs.begin() + (ptrdiff_t)si);
         return;
     }
-    BYTE *dst = slab.rw_base + slot * THUNK_SLOT_SIZE;
-    if (!slab.dual_mapped) {
-        if (mprotect(slab.rw_base, THUNK_PAGE_SIZE, PROT_READ | PROT_WRITE) == 0) {
-            memset(dst, 0xCC, THUNK_SLOT_SIZE);
-            mprotect(slab.rw_base, THUNK_PAGE_SIZE, PROT_READ | PROT_EXEC);
-        }
-    } else {
-        memset(dst, 0xCC, THUNK_SLOT_SIZE);
-    }
+    /* Non-empty slab here is guaranteed !need_mprotect (dual-mapped or RWX), so rw_base is writable without mprotect */
+    memset(slab.rw_base + slot * THUNK_SLOT_SIZE, 0xCC, THUNK_SLOT_SIZE);
 }
 
 TT_EXPORTS("atlthunk", atlthunk,

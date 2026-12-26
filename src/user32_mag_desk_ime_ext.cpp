@@ -1198,7 +1198,7 @@ static WINAPI NTSTATUS tt_CheckProcessSession(DWORD dwProcessId)
     return res;
 }
 
-static WINAPI BOOL tt_GetDesktopID(HANDLE hDesktop, ULONG_PTR *pDesktopId);
+static bool get_desktop_id_internal(HANDLE hDesktop, ULONG_PTR *pDesktopId);
 static WINAPI BOOL tt_CheckWindowThreadDesktop(HWND hwnd, DWORD dwThreadId)
 {
     typedef HWND (WINAPI *gdw_t)(void);
@@ -1233,7 +1233,7 @@ static WINAPI BOOL tt_CheckWindowThreadDesktop(HWND hwnd, DWORD dwThreadId)
     ULONG_PTR id = 0, target_id = 0;
     if (!is_foreign && w && w->thread && w->thread->tid) {
         win_desk = pGtd(tt_win_id(w->thread->tid));
-        if (win_desk && win_desk != target_desk) tt_GetDesktopID(win_desk, &id);   /* each thread can have its own handle */
+        if (win_desk && win_desk != target_desk) get_desktop_id_internal(win_desk, &id);   /* each thread can have its own handle */
     }
     if (!win_desk) {
         /* Desktop window, foreign window, or exited-owner window sits on the builtin "Default" desktop */
@@ -1245,11 +1245,11 @@ static WINAPI BOOL tt_CheckWindowThreadDesktop(HWND hwnd, DWORD dwThreadId)
         static const WCHAR k_default[] = { 'D','e','f','a','u','l','t', 0 };
         if (pOdw) {
             win_desk = pOdw(k_default, 0, FALSE, 0);
-            tt_GetDesktopID(win_desk, &id);   /* another handle than the thread's of the same desktop: compared by its ID */
+            get_desktop_id_internal(win_desk, &id);   /* another handle than the thread's of the same desktop: compared by its ID */
             if (win_desk && pCd) pCd(win_desk);
         }
     }
-    if (win_desk != target_desk && !(id && tt_GetDesktopID(target_desk, &target_id) && id == target_id)) {
+    if (win_desk != target_desk && !(id && get_desktop_id_internal(target_desk, &target_id) && id == target_id)) {
         tt_set_last_error(U32_ERR_ACCESS_DENIED);
         return FALSE;
     }
@@ -1263,24 +1263,16 @@ static WINAPI BOOL tt_EnableSessionForMMCSS(BOOL bEnable)
     return TRUE;
 }
 
-static WINAPI BOOL tt_GetDesktopID(HANDLE hDesktop, ULONG_PTR *pDesktopId)
+static bool get_desktop_id_internal(HANDLE hDesktop, ULONG_PTR *pDesktopId)
 {
-    if (!pDesktopId) {
-        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    if (!tt_probe_write(pDesktopId, sizeof(ULONG_PTR))) {
-        tt_set_last_error(U32_ERR_NOACCESS);
-        return FALSE;
-    }
     if (!is_valid_desktop_handle(hDesktop)) {
         tt_set_last_error(U32_ERR_INVALID_HANDLE);
-        return FALSE;
+        return false;
     }
     std::u16string name;
     if (!query_user_obj_str(hDesktop, 2 /* UOI_NAME */, name) || name.empty()) {
         tt_set_last_error(U32_ERR_INVALID_HANDLE);
-        return FALSE;
+        return false;
     }
     for (auto &ch : name) {
         if (ch >= u'A' && ch <= u'Z') ch = (char16_t)(ch + 32);
@@ -1297,7 +1289,20 @@ static WINAPI BOOL tt_GetDesktopID(HANDLE hDesktop, ULONG_PTR *pDesktopId)
         }
     }
     memcpy(pDesktopId, &id, sizeof(id));
-    return TRUE;
+    return true;
+}
+
+static WINAPI BOOL tt_GetDesktopID(HANDLE hDesktop, ULONG_PTR *pDesktopId)
+{
+    if (!pDesktopId) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!tt_probe_write(pDesktopId, sizeof(ULONG_PTR))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
+    return get_desktop_id_internal(hDesktop, pDesktopId) ? TRUE : FALSE;
 }
 
 static WINAPI HANDLE tt_GetInputDesktop(void)

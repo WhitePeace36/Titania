@@ -450,8 +450,8 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 22: return t->page;   /* TBM_GETPAGESIZE */
     case 0x0400 + 23: { LONG o = t->line; t->line = (LONG)lp; return o; }   /* TBM_SETLINESIZE */
     case 0x0400 + 24: return t->line;   /* TBM_GETLINESIZE */
-    case 0x0400 + 25: if (lp) *(RECT *)lp = t->thumb; return lp != 0;     /* TBM_GETTHUMBRECT */
-    case 0x0400 + 26: if (lp) *(RECT *)lp = t->channel; return lp != 0;   /* TBM_GETCHANNELRECT */
+    case 0x0400 + 25: if (!lp || !tt_mem_writable((void *)lp, sizeof(RECT))) return FALSE; *(RECT *)lp = t->thumb; return TRUE;     /* TBM_GETTHUMBRECT */
+    case 0x0400 + 26: if (!lp || !tt_mem_writable((void *)lp, sizeof(RECT))) return FALSE; *(RECT *)lp = t->channel; return TRUE;   /* TBM_GETCHANNELRECT */
     case 0x0400 + 27:   /* TBM_SETTHUMBLENGTH */
         if (tb_style(t) & TBS_FIXEDLENGTH) { t->thumb_len = (UINT)wp; calc_channel(t); update_thumb(t); paint_now(h); }
         return 0;

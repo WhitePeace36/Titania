@@ -14,7 +14,9 @@
 #include <vector>
 #include "util/close_error.h"
 #include "util/code_ptr.h"
+#include "util/guest_probe.h"
 #include "util/lru_map.h"
+#include "util/str_conv.h"
 #include "util/unwind_undo.h"
 
 namespace {
@@ -438,20 +440,31 @@ static WINAPI BOOL tt_UpdateICMRegKeyA(DWORD reserved, LPSTR lpszCMID, LPSTR lps
 
 static WINAPI BOOL tt_CreateScalableFontResourceW(DWORD fdwHidden, LPCWSTR lpszFontRes, LPCWSTR lpszFontFile, LPCWSTR lpszCurrentPath)
 {
-    if (!lpszFontRes || !lpszFontRes[0] || !lpszFontFile || !lpszFontFile[0]) {
+    if (!lpszFontRes || !lpszFontFile) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::u16string res_str, file_str, cur_str;
+    if (!tt_read_guest_wstr(lpszFontRes, res_str, 32768) ||
+        !tt_read_guest_wstr(lpszFontFile, file_str, 32768) ||
+        !tt_read_guest_wstr(lpszCurrentPath, cur_str, 32768, true)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    if (res_str.empty() || file_str.empty()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     std::u16string src_path;
-    if (lpszCurrentPath && lpszCurrentPath[0]) {
-        src_path = (const char16_t *)lpszCurrentPath;
+    if (!cur_str.empty()) {
+        src_path = cur_str;
         char16_t last = src_path.back();
-        char16_t first = lpszFontFile[0];
+        char16_t first = file_str[0];
         if (last != u'\\' && last != u'/' && first != u'\\' && first != u'/') src_path.push_back(u'\\');
         else if ((last == u'\\' || last == u'/') && (first == u'\\' || first == u'/')) src_path.pop_back();
-        src_path += (const char16_t *)lpszFontFile;
+        src_path += file_str;
     } else {
-        src_path = (const char16_t *)lpszFontFile;
+        src_path = file_str;
     }
     tt::U8 src_u8((const WCHAR *)src_path.c_str());
     char *unix_src = tt_win_to_unix(src_u8.c_str());
@@ -470,7 +483,7 @@ static WINAPI BOOL tt_CreateScalableFontResourceW(DWORD fdwHidden, LPCWSTR lpszF
     auto pWf = g_fn<wf_t>(&s2, "kernel32", "WriteFile");
     auto pCh = g_fn<ch_t>(&s3, "kernel32", "CloseHandle");
     if (!pCf || !pWf || !pCh) return FALSE;
-    HANDLE h = pCf(lpszFontRes, 0x40000000u /* GENERIC_WRITE */, 0, nullptr, 1 /* CREATE_NEW */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+    HANDLE h = pCf((LPCWSTR)res_str.c_str(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr, 1 /* CREATE_NEW */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
     if (h == (HANDLE)(intptr_t)-1) return FALSE;
     /* Minimal MZ/FOT header referencing font file path */
     uint8_t hdr[64] = { 'M', 'Z', (uint8_t)(fdwHidden ? 1 : 0), 0, 'F', 'O', 'T', 0 };
@@ -485,9 +498,17 @@ static WINAPI BOOL tt_CreateScalableFontResourceW(DWORD fdwHidden, LPCWSTR lpszF
 static WINAPI BOOL tt_CreateScalableFontResourceA(DWORD fdwHidden, LPCSTR lpszFontRes, LPCSTR lpszFontFile, LPCSTR lpszCurrentPath)
 {
     if (!lpszFontRes || !lpszFontFile) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::u16string r = acp_to_u16(lpszFontRes);
-    std::u16string f = acp_to_u16(lpszFontFile);
-    std::u16string p = lpszCurrentPath ? acp_to_u16(lpszCurrentPath) : u"";
+    std::string ra, fa, pa;
+    if (!tt_read_guest_astr(lpszFontRes, ra, 32768) ||
+        !tt_read_guest_astr(lpszFontFile, fa, 32768) ||
+        !tt_read_guest_astr(lpszCurrentPath, pa, 32768, true)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    std::u16string r, f, p;
+    tt_acp_to_u16(ra, r);
+    tt_acp_to_u16(fa, f);
+    if (lpszCurrentPath) tt_acp_to_u16(pa, p);
     return tt_CreateScalableFontResourceW(fdwHidden, (LPCWSTR)r.c_str(), (LPCWSTR)f.c_str(), lpszCurrentPath ? (LPCWSTR)p.c_str() : nullptr);
 }
 
@@ -629,10 +650,16 @@ static WINAPI void *tt_GdiConvertToDevmodeW(const void *dmA_ptr)
 
 static WINAPI HANDLE tt_GdiGetSpoolFileHandle(LPWSTR pwszPrinterName, void *pDevmode, LPWSTR pwszDocName)
 {
+    std::u16string printer, doc;
+    if (!tt_read_guest_wstr(pwszPrinterName, printer, 32768, true) ||
+        !tt_read_guest_wstr(pwszDocName, doc, 32768, true)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return nullptr;
+    }
     spool_handle_obj *s = new (std::nothrow) spool_handle_obj();
     if (!s) return nullptr;
-    if (pwszPrinterName) s->printer = (const char16_t *)pwszPrinterName;
-    if (pwszDocName) s->doc = (const char16_t *)pwszDocName;
+    s->printer = std::move(printer);
+    s->doc = std::move(doc);
     if (pDevmode && tt_mem_readable(pDevmode, 72)) {
         const WORD *w = (const WORD *)pDevmode;
         WORD dmSize = w[34]; /* offset 68 in DEVMODEW */
@@ -774,23 +801,33 @@ static WINAPI BOOL tt_GetCharWidthInfo(HDC hdc, void *info_ptr)
 
 static WINAPI BOOL tt_GetFontResourceInfoW(LPCWSTR name, DWORD *size, void *buffer, DWORD type)
 {
-    if (!name || !name[0] || !size || !tt_mem_writable(size, sizeof(DWORD))) {
+    if (!name || !size || !tt_mem_readable(size, sizeof(DWORD)) || !tt_mem_writable(size, sizeof(DWORD))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    std::u16string name_s;
+    if (!tt_read_guest_wstr(name, name_s, 32768)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    if (name_s.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    DWORD cap = 0;
+    memcpy(&cap, size, sizeof(DWORD));
     if (type == 1 /* QFR_DESCRIPTION */ || type == 4 /* QFR_FILENAME */) {
-        size_t len = tt_wcslen(name);
-        DWORD bytes = (DWORD)((len + 1) * sizeof(WCHAR));
-        if (!buffer || *size == 0) { *size = bytes; return TRUE; }
-        if (*size < bytes || !tt_mem_writable(buffer, bytes)) { *size = bytes; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        memcpy(buffer, name, bytes);
+        DWORD bytes = (DWORD)((name_s.size() + 1) * sizeof(WCHAR));
+        if (!buffer || cap == 0) { *size = bytes; return TRUE; }
+        if (cap < bytes || !tt_mem_writable(buffer, bytes)) { *size = bytes; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        memcpy(buffer, name_s.c_str(), bytes);
         *size = bytes;
         return TRUE;
     }
     if (type == 3 /* QFR_ISTRUETYPE */) {
         DWORD bytes = sizeof(BOOL);
-        if (!buffer || *size == 0) { *size = bytes; return TRUE; }
-        if (*size < bytes || !tt_mem_writable(buffer, bytes)) { *size = bytes; return FALSE; }
+        if (!buffer || cap == 0) { *size = bytes; return TRUE; }
+        if (cap < bytes || !tt_mem_writable(buffer, bytes)) { *size = bytes; return FALSE; }
         *(BOOL *)buffer = TRUE;
         *size = bytes;
         return TRUE;
@@ -798,12 +835,12 @@ static WINAPI BOOL tt_GetFontResourceInfoW(LPCWSTR name, DWORD *size, void *buff
     if (type == 2 /* QFR_LOGFONT */) {
         struct LF_ { LONG a[5]; BYTE b[8]; WCHAR face[32]; };
         DWORD bytes = sizeof(LF_);
-        if (!buffer || *size == 0) { *size = bytes; return TRUE; }
-        if (*size < bytes || !tt_mem_writable(buffer, bytes)) { *size = bytes; return FALSE; }
+        if (!buffer || cap == 0) { *size = bytes; return TRUE; }
+        if (cap < bytes || !tt_mem_writable(buffer, bytes)) { *size = bytes; return FALSE; }
         LF_ lf = {};
         lf.a[0] = -16; lf.a[4] = 400;
-        size_t c = std::min(tt_wcslen(name), (size_t)31);
-        memcpy(lf.face, name, c * sizeof(WCHAR));
+        size_t c = std::min(name_s.size(), (size_t)31);
+        memcpy(lf.face, name_s.data(), c * sizeof(WCHAR));
         memcpy(buffer, &lf, bytes);
         *size = bytes;
         return TRUE;

@@ -43,6 +43,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <deque>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -555,7 +556,8 @@ void run(Job &j)
     switch (j.msg) {
     case NIM_ADD_:
         if (ic) return;
-        ic = new Icon();
+        ic = new (std::nothrow) Icon();
+        if (!ic) return;
         ic->hwnd = q.hwnd; ic->id = q.id; ic->by_guid = q.level >= 3 && (q.flags & NIF_GUID_); ic->guid = q.guid;
         if (q.flags & NIF_MESSAGE_) ic->cbmsg = q.cbmsg;
         if (q.flags & NIF_TIP_) ic->tip = u8(q.tip);
@@ -750,7 +752,8 @@ BOOL notify(DWORD msg, Req &q)
     if (msg == NIM_ADD_ && !exists && !g) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }   /* Explorer refuses a window that is not there */
     if (msg == NIM_SETVERSION_ && q.level >= 2 && q.version > 4) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }
     /* the caller's side of the work: pixels, the program's name, the message number (before the thread runs) */
-    Job *j = new Job();
+    Job *j = new (std::nothrow) Job();
+    if (!j) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if ((msg == NIM_ADD_ || msg == NIM_MODIFY_) && (q.flags & NIF_ICON_)) icon_pixels(q.icon, &j->iw, &j->ih, &j->argb, (q.flags & NIF_INFO_) ? &j->brgba : nullptr);
     if ((msg == NIM_ADD_ || msg == NIM_MODIFY_) && (q.flags & NIF_INFO_) && q.level >= 2 && (q.info_flags & 0xF) == NIIF_USER_) {
         if (q.level >= 4 && q.balloon_icon) { j->brgba.clear(); icon_pixels(q.balloon_icon, &j->bw, &j->bh, nullptr, &j->brgba); }

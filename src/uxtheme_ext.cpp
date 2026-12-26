@@ -10,6 +10,7 @@
 #include "xwindow.h"
 #include "com.h"
 #include <pthread.h>
+#include <string>
 #include <unordered_map>
 
 extern int tt_ux_theme_class(HANDLE h);
@@ -335,20 +336,23 @@ static WINAPI HRESULT tt_GetThemeBool(HANDLE hTheme, int iPartId, int iStateId, 
 static WINAPI HRESULT tt_GetThemeDocumentationProperty(LPCWSTR pszThemeName, LPCWSTR pszPropertyName, LPWSTR pszValueBuff, int cchMaxValChars)
 {
     if (!pszThemeName || !pszPropertyName || !pszValueBuff) return UX_E_POINTER;
-    if (!tt_mem_readable(pszThemeName, sizeof(WCHAR)) || !tt_mem_readable(pszPropertyName, sizeof(WCHAR))) return UX_E_POINTER;
-    if (cchMaxValChars <= 0 || !pszThemeName[0]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return UX_E_INVALIDARG; }
+    size_t tlen = 0, plen = 0;
+    if (!tt_safe_wcsnlen(pszThemeName, 32768, &tlen) || !tt_safe_wcsnlen(pszPropertyName, 260, &plen)) return UX_E_POINTER;
+    if (cchMaxValChars <= 0 || tlen == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return UX_E_INVALIDARG; }
+    std::u16string prop_s((const char16_t *)pszPropertyName, plen);
+    const WCHAR *prop_w = (const WCHAR *)prop_s.c_str();
     static const WCHAR v_disp[] = { 'W','i','n','d','o','w','s',' ','A','e','r','o',0 };
     static const WCHAR v_comp[] = { 'M','i','c','r','o','s','o','f','t',' ','C','o','r','p','o','r','a','t','i','o','n',0 };
     static const WCHAR v_ver[]  = { '1','.','0',0 };
     static const WCHAR v_empty[] = { 0 };
     const WCHAR *val = nullptr;
-    if (ux_wstr_ieq(pszPropertyName, "DisplayName") || ux_wstr_ieq(pszPropertyName, "Tooltip") || ux_wstr_ieq(pszPropertyName, "Description"))
+    if (ux_wstr_ieq(prop_w, "DisplayName") || ux_wstr_ieq(prop_w, "Tooltip") || ux_wstr_ieq(prop_w, "Description"))
         val = v_disp;
-    else if (ux_wstr_ieq(pszPropertyName, "Company") || ux_wstr_ieq(pszPropertyName, "Author") || ux_wstr_ieq(pszPropertyName, "Copyright"))
+    else if (ux_wstr_ieq(prop_w, "Company") || ux_wstr_ieq(prop_w, "Author") || ux_wstr_ieq(prop_w, "Copyright"))
         val = v_comp;
-    else if (ux_wstr_ieq(pszPropertyName, "Version"))
+    else if (ux_wstr_ieq(prop_w, "Version"))
         val = v_ver;
-    else if (ux_wstr_ieq(pszPropertyName, "URL"))
+    else if (ux_wstr_ieq(prop_w, "URL"))
         val = v_empty;
     else {
         tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND */);
