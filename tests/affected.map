@@ -14779,3 +14779,13 @@ src/fiber.cpp                        ^test_h15e_vm_1440\b
 src/sync.cpp                         ^test_h15e_vm_1440\b
 src/registry.cpp                     ^test_h15e_vm_1440\b
 tests/test_h15e_vm_1440.c            ^test_h15e_vm_1440\b
+src/winmm_driver.cpp                 ^test_sib_h15_s8b_1440\b
+src/msi_remote.cpp                   ^test_sib_h15_s8b_1440\b
+src/fusion.cpp                       ^test_sib_h15_s8b_1440\b
+src/shdocvw.cpp                      ^test_sib_h15_s8b_1440\b
+src/regsvr32.cpp                     ^test_sib_h15_s8b_1440\b
+src/builtin_programs.cpp             ^test_sib_h15_s8b_1440\b
+src/odbc32.cpp                       ^test_sib_h15_s8b_1440\b
+src/setupapi_inf.cpp                 ^test_sib_h15_s8b_1440\b
+src/msi_package.cpp                  ^test_sib_h15_s8b_1440\b
+tests/test_sib_h15_s8b_1440.c        ^test_sib_h15_s8b_1440\b

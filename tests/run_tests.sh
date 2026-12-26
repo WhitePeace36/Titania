@@ -7010,6 +7010,7 @@ run "test_h15e_ldr_1440 (Hunt-15 P3A Core Loader/Kernel32: H15E-6 LdrResFindReso
 run "test_h15a_vkwl_1440 (Hunt-15 P1A DXCore/Vulkan/D3DKMT: H15A-1 GetAdapterByLuid race, H15A-4 calibrated_timestamps TOCTOU, H15A-5 ext_append_cloned_pnext checks, H15A-6 vkCreateInstance reset, H15A-8 d3dkmt no double close)" "TEST_H15A_VKWL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h15a_vkwl_1440.exe
 run "test_h15c_aud_1440 (Hunt-15 P2A Audio: H15C-2/4/5/9/13/14/15/22)" "TEST_H15C_AUD_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15c_aud_1440.exe
 run "test_h15e_vm_1440 (Hunt-15 P3A Core VM/Sync/Fiber/Registry: H15E-1/2/4/5/10/11/12/13)" "TEST_H15E_VM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15e_vm_1440.exe
+run "test_sib_h15_s8b_1440 (Hunt-15 Sibling S8b: GetProcAddress tt_code_callable + AppCall across winmm_driver, msi_remote, fusion, shdocvw, regsvr32, rundll32, odbc32, setupapi_inf, msi_package)" "TEST_SIB_H15_S8B_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_h15_s8b_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

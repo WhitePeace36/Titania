@@ -10,7 +10,9 @@
 #include "titania.h"
 #include "util/arg_quote.h"
 #include "util/ascii.h"
+#include "util/code_ptr.h"
 #include "util/k32_alloc.h"
+#include "util/unwind_undo.h"
 #include <string>
 #include <vector>
 
@@ -57,7 +59,9 @@ int regsvr32_main()
         api<const WCHAR *(WINAPI *)(void)>("kernel32", "GetCommandLineW")(), &argc);
     if (!argv) return 1;
     bool silent = false, unreg = false, install = false, noreg = false;
-    const WCHAR *cmdline = (const WCHAR *)u"";
+    tt::GuestScratch<WCHAR> empty_cmd;
+    tt::UnwindUndo empty_undo(empty_cmd.heap ? (void *)empty_cmd.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+    const WCHAR *cmdline = empty_cmd ? empty_cmd.get() : (const WCHAR *)u"";
     std::vector<WCHAR *> dlls;
     for (int i = 1; i < argc; i++) {
         WCHAR *a = argv[i];
@@ -87,15 +91,20 @@ int regsvr32_main()
             rc = 3;
             continue;
         }
-        auto proc = [&](const char *n) { return api<void *(WINAPI *)(HANDLE, const char *)>("kernel32", "GetProcAddress")(m, n); };
+        auto proc = [&](const char *n) -> void * {
+            void *p = api<void *(WINAPI *)(HANDLE, const char *)>("kernel32", "GetProcAddress")(m, n);
+            return (p && tt_code_callable(p)) ? p : nullptr;
+        };
         typedef LONG (WINAPI *reg_t)(void);
         typedef LONG (WINAPI *inst_t)(BOOL, const WCHAR *);
+        auto call_reg = [](reg_t f) { tt::AppCall app; return f(); };
+        auto call_inst = [](inst_t f, BOOL b, const WCHAR *cl) { tt::AppCall app; return f(b, cl); };
         bool ok = true;
         /* registering: DllRegisterServer, then DllInstall(TRUE); unregistering: DllInstall(FALSE), then DllUnregisterServer */
         if (unreg && install) {
             inst_t f = (inst_t)proc("DllInstall");
             if (!f) { message(silent, 0x10, "The module \"%s\" was loaded but the entry-point DllInstall was not found.", name.c_str()); rc = 4; ok = false; }
-            else if (LONG hr = f(FALSE, cmdline); hr < 0) { message(silent, 0x10, "DllInstall in \"%s\" failed with error code 0x%08x.", name.c_str(), (DWORD)hr); rc = 5; ok = false; }
+            else if (LONG hr = call_inst(f, FALSE, cmdline); hr < 0) { message(silent, 0x10, "DllInstall in \"%s\" failed with error code 0x%08x.", name.c_str(), (DWORD)hr); rc = 5; ok = false; }
         }
         if (ok && !noreg) {
             const char *ep = unreg ? "DllUnregisterServer" : "DllRegisterServer";
@@ -103,7 +112,7 @@ int regsvr32_main()
             if (!f) {
                 char b[128]; snprintf(b, sizeof b, "The module \"%%s\" was loaded but the entry-point %s was not found.", ep);
                 message(silent, 0x10, b, name.c_str()); rc = 4; ok = false;
-            } else if (LONG hr = f(); hr < 0) {
+            } else if (LONG hr = call_reg(f); hr < 0) {
                 char b[128]; snprintf(b, sizeof b, "The module \"%%s\" was loaded but the call to %s failed with error code 0x%%08x.", ep);
                 message(silent, 0x10, b, name.c_str(), (DWORD)hr); rc = 5; ok = false;
             }
@@ -111,12 +120,13 @@ int regsvr32_main()
         if (ok && install && !unreg) {
             inst_t f = (inst_t)proc("DllInstall");
             if (!f) { message(silent, 0x10, "The module \"%s\" was loaded but the entry-point DllInstall was not found.", name.c_str()); rc = 4; ok = false; }
-            else if (LONG hr = f(TRUE, cmdline); hr < 0) { message(silent, 0x10, "DllInstall in \"%s\" failed with error code 0x%08x.", name.c_str(), (DWORD)hr); rc = 5; ok = false; }
+            else if (LONG hr = call_inst(f, TRUE, cmdline); hr < 0) { message(silent, 0x10, "DllInstall in \"%s\" failed with error code 0x%08x.", name.c_str(), (DWORD)hr); rc = 5; ok = false; }
         }
         if (ok) message(silent, 0x40, unreg ? "DllUnregisterServer in %s succeeded." : "DllRegisterServer in %s succeeded.", name.c_str());
         api<BOOL (WINAPI *)(HANDLE)>("kernel32", "FreeLibrary")(m);
     }
     api<void (WINAPI *)(void)>("ole32", "OleUninitialize")();
+    empty_undo.end();
     tt_LocalFree(argv);
     return rc;
 }

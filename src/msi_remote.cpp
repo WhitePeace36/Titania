@@ -13,6 +13,7 @@
  */
 #include "msi.h"
 #include "com_server.h"
+#include "util/code_ptr.h"
 #include <algorithm>
 #include <new>
 #include <poll.h>
@@ -503,7 +504,7 @@ int ca_server_main(void *rd, void *wr)
         void *h = k32<ll_t>("LoadLibraryW")(wc(dll));
         void *fn = h ? k32<void *(WINAPI *)(void *, const char *)>("GetProcAddress")(h, u8(entry).c_str()) : nullptr;
         if (!h) done.u(DONE_NO_DLL).u(k32<DWORD (WINAPI *)(void)>("GetLastError")());
-        else if (!fn) done.u(DONE_NO_EXPORT).u(0);
+        else if (!fn || !tt_code_callable(fn)) done.u(DONE_NO_EXPORT).u(0);
         else {
             Ptr<Remote> session(new (std::nothrow) Remote(hinst, O_PACKAGE, false));
             if (!session) {
@@ -514,7 +515,7 @@ int ca_server_main(void *rd, void *wr)
                 struct CaCall { UINT (WINAPI *fn)(DWORD); DWORD hs; UINT r; };
                 CaCall cc = { (UINT (WINAPI *)(DWORD))fn, hs, E_INSTALL_FAILURE };
                 DWORD ex = 0;
-                UINT r = tt_seh_guard([](void *a) { CaCall *c = (CaCall *)a; c->r = c->fn(c->hs); }, &cc, nullptr, nullptr, &ex)
+                UINT r = tt_seh_guard([](void *a) { tt::AppCall app; CaCall *c = (CaCall *)a; c->r = c->fn(c->hs); }, &cc, nullptr, nullptr, &ex)
                     ? cc.r : E_INSTALL_FAILURE;
                 /* what the action leaves open is closed now, as Windows closes a custom action's handles */
                 handle_close_all();

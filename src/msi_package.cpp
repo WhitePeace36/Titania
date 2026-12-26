@@ -4903,7 +4903,7 @@ static UINT act_selfreg(Package *p, bool unreg)
             HMODULE hm = k32<HMODULE (WINAPI *)(const WCHAR *)>("LoadLibraryW")(wc(target));
             if (hm) {
                 auto fn = (HRESULT (WINAPI *)())k32<void *(WINAPI *)(HMODULE, const char *)>("GetProcAddress")(hm, unreg ? "DllUnregisterServer" : "DllRegisterServer");
-                if (fn) {
+                if (fn && tt_code_callable((const void *)fn)) {
                     DWORD ex = 0;
                     tt_seh_guard([](void *a) { tt::AppCall app; ((HRESULT (WINAPI *)())a)(); }, (void *)fn, nullptr, nullptr, &ex);
                 }

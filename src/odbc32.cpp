@@ -605,6 +605,7 @@ struct DescRecData {
 template <class Fn, class... Args>
 static auto odbc_call_drv(Fn fn, Args... args) -> decltype(fn(args...))
 {
+    if (!fn || !tt_code_callable(reinterpret_cast<const void *>(fn))) return SQL_ERROR_;
     tt::AppCall ac;
     return fn(args...);
 }
@@ -747,7 +748,9 @@ static OdbcDriverRef load_odbc_driver(const std::u16string &dll_path, SQLINTEGER
     }
     drv->mod = mod;
     auto load_sym = [&](auto &fn, const char *name) {
-        fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(pGpa(mod, name));
+        void *p = pGpa(mod, name);
+        if (p && !tt_code_callable(p)) p = nullptr;
+        fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(p);
     };
     load_sym(drv->pSQLAllocHandle, "SQLAllocHandle");
     load_sym(drv->pSQLFreeHandle, "SQLFreeHandle");

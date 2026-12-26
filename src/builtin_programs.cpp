@@ -26,6 +26,7 @@
 #include "titania.h"
 #include "builtin_image.h"
 #include "util/boot_id.h"
+#include "util/code_ptr.h"
 #include "util/ctime_proof.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
@@ -150,16 +151,32 @@ static int tt_rundll32_main(void)
         return tt_get_last_error() == 193 /* ERROR_BAD_EXE_FORMAT */ && tt_run_in_syswow64(u"rundll32.exe", args, &code) ? (int)code : 1;
     }
     std::string epW = ep + "W";
-    if (auto fn = (void (WINAPI *)(HWND, HINSTANCE, const WCHAR *, int))gpa(mod, epW.c_str())) {
-        fn(nullptr, (HINSTANCE)mod, p, 1 /* SW_SHOWNORMAL */);
+    if (void *fw = gpa(mod, epW.c_str())) {
+        if (tt_code_callable(fw)) {
+            tt::AppCall app;
+            ((void (WINAPI *)(HWND, HINSTANCE, const WCHAR *, int))fw)(nullptr, (HINSTANCE)mod, p, 1 /* SW_SHOWNORMAL */);
+        }
     } else {
         std::string epA = ep + "A";
         void *f = gpa(mod, epA.c_str());
         if (!f) f = gpa(mod, ep.c_str());
-        if (f) {
+        if (f && tt_code_callable(f)) {
             char *args_a = tt_w2u(p, -1);
-            ((void (WINAPI *)(HWND, HINSTANCE, const char *, int))f)(nullptr, (HINSTANCE)mod, args_a ? args_a : "", 1);
-            free(args_a);
+            size_t alen = args_a ? strlen(args_a) : 0;
+            char *g_args = (char *)tt_heap_alloc(alen + 1, true);
+            if (g_args) {
+                if (alen) memcpy(g_args, args_a, alen);
+                free(args_a);
+                tt::UnwindUndo args_undo(g_args, [](void *ptr) { tt_heap_free(ptr); });
+                {
+                    tt::AppCall app;
+                    ((void (WINAPI *)(HWND, HINSTANCE, const char *, int))f)(nullptr, (HINSTANCE)mod, g_args, 1);
+                }
+                args_undo.end();
+                tt_heap_free(g_args);
+            } else {
+                free(args_a);
+            }
         }
     }
     if (fl) fl(mod);

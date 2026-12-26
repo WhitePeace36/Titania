@@ -2576,7 +2576,7 @@ BOOL register_section(Inf *h, const ustr &section, bool unreg, file_cb cb, void 
             if (flags & 1) {
                 typedef LONG (WINAPI *reg_t)(void);
                 reg_t fn = (reg_t)k32<gpa_t>("GetProcAddress")(m, unreg ? "DllUnregisterServer" : "DllRegisterServer");
-                if (!fn) { st.FailureCode = 2 /* SPREG_GETPROCADDR */; st.Win32Error = last_error(); }
+                if (!fn || !tt_code_callable((const void *)fn)) { st.FailureCode = 2 /* SPREG_GETPROCADDR */; st.Win32Error = fn ? 127u /* ERROR_PROC_NOT_FOUND */ : last_error(); }
                 else {
                     LONG hr;
                     { tt::AppCall app; hr = fn(); }
@@ -2586,7 +2586,7 @@ BOOL register_section(Inf *h, const ustr &section, bool unreg, file_cb cb, void 
             if ((flags & 2) && !st.FailureCode) {
                 typedef LONG (WINAPI *inst_t)(BOOL, const WCHAR *);
                 inst_t fn = (inst_t)k32<gpa_t>("GetProcAddress")(m, "DllInstall");
-                if (!fn) { st.FailureCode = 2; st.Win32Error = last_error(); }
+                if (!fn || !tt_code_callable((const void *)fn)) { st.FailureCode = 2; st.Win32Error = fn ? 127u /* ERROR_PROC_NOT_FOUND */ : last_error(); }
                 else {
                     LONG hr;
                     { tt::AppCall app; hr = fn(!unreg, wc(args)); }

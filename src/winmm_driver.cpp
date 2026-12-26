@@ -77,16 +77,23 @@ bool lib_name(const WCHAR *name, const WCHAR *section, WCHAR *out, DWORD n)
                section, name, (const WCHAR *)u"", out, n, (const WCHAR *)u"system.ini") > 0;
 }
 
+LRESULT call_driver(DRIVERPROC proc, DWORD_PTR id, HANDLE h, UINT msg, LPARAM lp1, LPARAM lp2)
+{
+    if (!proc || !tt_code_callable((const void *)proc)) return 0;
+    tt::AppCall app;
+    return proc(id, h, msg, lp1, lp2);
+}
+
 /* DRV_CLOSE, and DRV_DISABLE + DRV_FREE for the module's last instance, then its reference; under seq */
 void teardown(Driver *d)
 {
     HMODULE mod = d->mod;
     {
         tt::UnwindLock s(seq);
-        d->proc(d->id, d->h, DRV_CLOSE, d->close_lp1, d->close_lp2);
+        call_driver(d->proc, d->id, d->h, DRV_CLOSE, d->close_lp1, d->close_lp2);
         bool last;
         { tt::ScopedLock l(lock); last = !module_in_use(mod, d); }
-        if (last) { d->proc(d->id, d->h, DRV_DISABLE, 0, 0); d->proc(d->id, d->h, DRV_FREE, 0, 0); }
+        if (last) { call_driver(d->proc, d->id, d->h, DRV_DISABLE, 0, 0); call_driver(d->proc, d->id, d->h, DRV_FREE, 0, 0); }
         unlist(d);
     }
     delete d;
@@ -106,7 +113,7 @@ HANDLE try_open(const WCHAR *spec, LPARAM lp2)
     HMODULE m = K32(HMODULE (WINAPI *)(const WCHAR *), "LoadLibraryW")(file);
     if (!m) return nullptr;
     DRIVERPROC proc = (DRIVERPROC)K32(void *(WINAPI *)(HMODULE, const char *), "GetProcAddress")(m, "DriverProc");
-    if (!proc) { K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")(m); return nullptr; }
+    if (!proc || !tt_code_callable((const void *)proc)) { K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")(m); return nullptr; }
     Driver *d = new (std::nothrow) Driver{ nullptr, m, proc };
     if (!d) { K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")(m); return nullptr; }
     /* one sequence at a time: a failed DRV_LOAD fails openers that waited for it, and no DRV_LOAD runs
@@ -120,14 +127,14 @@ HANDLE try_open(const WCHAR *spec, LPARAM lp2)
             d->h = (HANDLE)(next_handle += 4);
             drivers.push_back(d);
         }
-        bool ok = !first || (proc(0, d->h, DRV_LOAD, 0, 0) && (proc(0, d->h, DRV_ENABLE, 0, 0), true));
-        DWORD_PTR id = ok ? (DWORD_PTR)proc(0, d->h, DRV_OPEN, (LPARAM)args, lp2) : 0;
+        bool ok = !first || (call_driver(proc, 0, d->h, DRV_LOAD, 0, 0) && (call_driver(proc, 0, d->h, DRV_ENABLE, 0, 0), true));
+        DWORD_PTR id = ok ? (DWORD_PTR)call_driver(proc, 0, d->h, DRV_OPEN, (LPARAM)args, lp2) : 0;
         if (id) {
             tt::ScopedLock l(lock);
             d->id = id; d->ready = true;
             return d->h;
         }
-        if (ok && first) { proc(0, d->h, DRV_DISABLE, 0, 0); proc(0, d->h, DRV_FREE, 0, 0); }
+        if (ok && first) { call_driver(proc, 0, d->h, DRV_DISABLE, 0, 0); call_driver(proc, 0, d->h, DRV_FREE, 0, 0); }
         unlist(d);
     }
     delete d;
@@ -164,7 +171,7 @@ static WINAPI LRESULT tt_SendDriverMessage(HANDLE h, UINT msg, LPARAM lp1, LPARA
 {
     Driver *d;
     { tt::ScopedLock l(lock); d = find(h); if (!d) return 0; d->inflight++; }
-    LRESULT r = d->proc(d->id, h, msg, lp1, lp2);
+    LRESULT r = call_driver(d->proc, d->id, h, msg, lp1, lp2);
     bool finish;
     { tt::ScopedLock l(lock); finish = !--d->inflight && d->closing; }
     if (finish) teardown(d);

@@ -10,6 +10,7 @@
  * InstallCustomModule, NukeDownloadedCache).
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/dir_rm.h"
 #include "util/guest_probe.h"
 #include "util/pe_view.h"
@@ -658,13 +659,26 @@ static std::string get_clr_version_utf8()
             typedef HRESULT (WINAPI *get_cor_ver_fn)(WCHAR *, DWORD, DWORD *);
             auto fn = (get_cor_ver_fn)gpa(hm, "GetCORVersion");
             std::string res;
-            if (fn) {
-                WCHAR ver[128] = {};
-                DWORD len = 0;
-                if (fn(ver, 128, &len) == S_OK && ver[0]) {
-                    std::u16string u;
-                    if (tt_read_guest_wstr(ver, u, 128) && !u.empty())
-                        res = tt_u16_to_utf8(u);
+            if (fn && tt_code_callable((const void *)fn)) {
+                struct CorVerBuf { WCHAR ver[128]; DWORD len; };
+                tt::GuestScratch<CorVerBuf> buf;
+                if (buf) {
+                    tt::UnwindUndo hm_undo(hm, [](void *p) {
+                        if (auto f = (fl_fn)tt_builtin_lookup("kernel32", "FreeLibrary"))
+                            f((HMODULE)p);
+                    });
+                    tt::UnwindUndo buf_undo(buf.heap ? (void *)buf.get() : nullptr, [](void *p) {
+                        if (p) tt_heap_free(p);
+                    });
+                    HRESULT hr;
+                    { tt::AppCall app; hr = fn(buf->ver, 128, &buf->len); }
+                    buf_undo.end();
+                    hm_undo.end();
+                    if (hr == S_OK && buf->ver[0]) {
+                        std::u16string u;
+                        if (tt_read_guest_wstr(buf->ver, u, 128) && !u.empty())
+                            res = tt_u16_to_utf8(u);
+                    }
                 }
             }
             fl(hm);

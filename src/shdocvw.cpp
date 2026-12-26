@@ -23,7 +23,9 @@
 #include "util/guest_probe.h"
 #include "util/com_slots.h"
 #include "util/com_box.h"
+#include "util/code_ptr.h"
 #include "util/call_refs.h"
+#include "util/unwind_undo.h"
 #include "util/locked_copy.h"
 #include "util/oleaut_decl.h"
 #include "util/file_save.h"
@@ -2746,17 +2748,27 @@ static WINAPI HRESULT tt_shdocvw_DllGetClassObject(const GUID *rclsid, const GUI
     if (*rclsid == CLSID_WebBrowser_ || *rclsid == CLSID_WebBrowser_V1_ ||
         *rclsid == CLSID_InternetExplorer_ || *rclsid == CLSID_CUrlHistory_ ||
         *rclsid == CLSID_TaskbarList_) {
-        static void *gm_s, *gp_s;
-        auto gm = shdoc_fn<getmodw_fn>(&gm_s, "kernel32", "GetModuleHandleW");
+        typedef BOOL (WINAPI *gmhew_fn)(DWORD, LPCWSTR, HMODULE *);
+        typedef BOOL (WINAPI *fl_fn)(HMODULE);
+        static void *gmhe_s, *gp_s, *fl_s;
+        auto gmhe = shdoc_fn<gmhew_fn>(&gmhe_s, "kernel32", "GetModuleHandleExW");
         auto gp = shdoc_fn<getproc_fn>(&gp_s, "kernel32", "GetProcAddress");
+        auto fl = shdoc_fn<fl_fn>(&fl_s, "kernel32", "FreeLibrary");
         static const WCHAR ieframe_w[] = { 'i','e','f','r','a','m','e','.','d','l','l', 0 };
-        HMODULE h = gm ? gm(ieframe_w) : nullptr;
-        if (h && gp) {
+        HMODULE h = nullptr;
+        if (gmhe && gp && fl && gmhe(0, ieframe_w, &h) && h) {
             auto fn = (dllgco_fn)gp(h, "DllGetClassObject");
-            if (fn) {
-                HRESULT hr = fn(rclsid, riid, ppv);
-                if (SUCCEEDED(hr)) return hr;
+            HRESULT hr = CLASS_E_CLASSNOTAVAILABLE;
+            if (fn && tt_code_callable((const void *)fn)) {
+                tt::UnwindUndo h_undo(h, [](void *p) {
+                    if (auto f = (fl_fn)tt_builtin_lookup("kernel32", "FreeLibrary"))
+                        f((HMODULE)p);
+                });
+                { tt::AppCall app; hr = fn(rclsid, riid, ppv); }
+                h_undo.end();
             }
+            fl(h);
+            if (SUCCEEDED(hr)) return hr;
         }
         if (*rclsid == CLSID_WebBrowser_ || *rclsid == CLSID_WebBrowser_V1_) {
             HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
