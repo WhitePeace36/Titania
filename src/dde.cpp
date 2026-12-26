@@ -16,6 +16,7 @@
 #include "util/guest_copy.h"
 #include "util/k32_alloc.h"
 #include "util/take_msg.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "nls.h"
 #include "user.h"
@@ -897,34 +898,44 @@ struct RawDdeState {
     LPARAM reply_lp = 0;
 };
 
-static std::vector<uint8_t> dde_exec_w_to_a(const uint8_t *in, size_t in_len)
+static bool dde_exec_w_to_a(const uint8_t *in, size_t in_len, tt::TryBuf &out)
 {
+    out = tt::TryBuf();
     typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
     auto w2m = (w2m_t)tt_builtin_lookup("kernel32", "WideCharToMultiByte");
     size_t wlen = in_len / 2;
     const WCHAR *wsrc = reinterpret_cast<const WCHAR *>(in);
     size_t slen = 0;
     while (slen < wlen && wsrc[slen] != 0) slen++;
-    if (!w2m) return std::vector<uint8_t>(1, 0);
+    const uint8_t z = 0;
+    if (!w2m) return out.append(&z, 1);
     int need = slen ? w2m(0 /* CP_ACP */, 0, wsrc, (int)slen, nullptr, 0, nullptr, nullptr) : 0;
     if (need < 0) need = 0;
-    std::vector<uint8_t> out((size_t)need + 1, 0);
-    if (need > 0) w2m(0 /* CP_ACP */, 0, wsrc, (int)slen, reinterpret_cast<char *>(out.data()), need, nullptr, nullptr);
-    return out;
+    char *tmp = (char *)calloc((size_t)need + 1, 1);
+    if (!tmp) return false;
+    if (need > 0) w2m(0 /* CP_ACP */, 0, wsrc, (int)slen, tmp, need, nullptr, nullptr);
+    bool ok = out.append(tmp, (size_t)need + 1);
+    free(tmp);
+    return ok;
 }
 
-static std::vector<uint8_t> dde_exec_a_to_w(const uint8_t *in, size_t in_len)
+static bool dde_exec_a_to_w(const uint8_t *in, size_t in_len, tt::TryBuf &out)
 {
+    out = tt::TryBuf();
     typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
     auto m2w = (m2w_t)tt_builtin_lookup("kernel32", "MultiByteToWideChar");
     size_t slen = 0;
     while (slen < in_len && in[slen] != 0) slen++;
-    if (!m2w) return std::vector<uint8_t>(2, 0);
+    const WCHAR z = 0;
+    if (!m2w) return out.append(&z, sizeof(z));
     int need = slen ? m2w(0 /* CP_ACP */, 0, reinterpret_cast<const char *>(in), (int)slen, nullptr, 0) : 0;
     if (need < 0) need = 0;
-    std::vector<uint8_t> out(((size_t)need + 1) * sizeof(WCHAR), 0);
-    if (need > 0) m2w(0 /* CP_ACP */, 0, reinterpret_cast<const char *>(in), (int)slen, reinterpret_cast<WCHAR *>(out.data()), need);
-    return out;
+    WCHAR *tmp = (WCHAR *)calloc((size_t)need + 1, sizeof(WCHAR));
+    if (!tmp) return false;
+    if (need > 0) m2w(0 /* CP_ACP */, 0, reinterpret_cast<const char *>(in), (int)slen, tmp, need);
+    bool ok = out.append(tmp, ((size_t)need + 1) * sizeof(WCHAR));
+    free(tmp);
+    return ok;
 }
 
 static LRESULT raw_dde_cli_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, bool wide)
@@ -1053,7 +1064,7 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
                 if (hConv) {
                     WORD ackSvc = svc_str.empty() ? 0 : gaa((const WCHAR *)svc_str.c_str());
                     WORD ackTop = top_str.empty() ? 0 : gaa((const WCHAR *)top_str.c_str());
-                    LPARAM ack_lp = (LPARAM)(int32_t)(((DWORD)ackTop << 16) | (WORD)ackSvc);
+                    LPARAM ack_lp = (LPARAM)(DWORD)(((DWORD)ackTop << 16) | (WORD)ackSvc);
                     sm(cli, 0x03E4 /* WM_DDE_ACK */, (WPARAM)h, ack_lp);
                     if (!(af_cmd & CBF_SKIP_CONNECT_CONFIRMS_))
                         call_dde_cb(cb, XTYP_CONNECT_CONFIRM_, 0, hConv, hszTop, hszSvc, nullptr, 0, 0);
@@ -1183,18 +1194,25 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
         }
         WORD pflags = 0;
         UINT wFmt = 0;
-        std::vector<uint8_t> bytes;
+        tt::TryBuf bytes;
         bool valid_poke = false;
         SIZE_T sz = tt_GlobalSize(hPoke);
         if (sz >= 4 && sz <= (16u << 20)) {
             if (BYTE *p = (BYTE *)tt_GlobalLock(hPoke)) {
                 SHORT fmt = 0;
-                memcpy(&pflags, p, 2);
-                memcpy(&fmt, p + 2, 2);
-                wFmt = (UINT)(USHORT)fmt;
-                if (sz > 4) bytes.assign(p + 4, p + sz);
+                bool ok = tt_peek_copy(&pflags, p, 2) && tt_peek_copy(&fmt, p + 2, 2);
+                if (ok) {
+                    wFmt = (UINT)(USHORT)fmt;
+                    uint8_t tmp[1024];
+                    size_t off = 0, pay = (size_t)(sz - 4);
+                    while (off < pay && ok) {
+                        size_t take = std::min(pay - off, sizeof tmp);
+                        ok = tt_peek_copy(tmp, p + 4 + off, take) && bytes.append(tmp, take);
+                        off += take;
+                    }
+                }
                 tt_GlobalUnlock(hPoke);
-                valid_poke = true;
+                valid_poke = ok;
             }
         }
         WCHAR item_buf[260] = {};
@@ -1214,7 +1232,7 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
                         hsz_add_internal_ref_locked(hszTop);
                         hszItem = item_str.empty() ? nullptr : hsz_intern_locked(0, item_str, true);
                         cb = in->cb;
-                        hData = data_alloc_locked(inst_id, bytes.empty() ? nullptr : bytes.data(), bytes.size(), 0, wFmt, false);
+                        hData = data_alloc_locked(inst_id, bytes.size() ? (const uint8_t *)bytes.data() : nullptr, bytes.size(), 0, wFmt, false);
                         break;
                     }
                 }
@@ -1260,11 +1278,19 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
             return 0;
         }
 
-        std::vector<uint8_t> bytes;
+        tt::TryBuf bytes;
         SIZE_T sz = tt_GlobalSize(hMem);
         if (sz > 0 && sz <= (16u << 20)) {
             if (void *p = tt_GlobalLock(hMem)) {
-                bytes.assign((const uint8_t *)p, (const uint8_t *)p + sz);
+                uint8_t tmp[1024];
+                size_t off = 0;
+                bool ok = true;
+                while (off < sz && ok) {
+                    size_t take = std::min((size_t)sz - off, sizeof tmp);
+                    ok = tt_peek_copy(tmp, (const uint8_t *)p + off, take) && bytes.append(tmp, take);
+                    off += take;
+                }
+                if (!ok) bytes = tt::TryBuf();
                 tt_GlobalUnlock(hMem);
             }
         }
@@ -1273,15 +1299,20 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
         bool cli_unicode = is_uni_win ? (is_uni_win(cli) != FALSE) : true;
         /* Win11 DDEML server-side WM_DDE_EXECUTE A/W heuristic (matches MaybeTranslateExecuteData):
          * ASCII-leading UTF-16LE (b[0] != 0 && b[1] == 0) is recognized as Unicode; otherwise ANSI. */
-        bool looks_uni = (bytes.size() >= 2 && bytes[0] != 0 && bytes[1] == 0);
-        if (!bytes.empty()) {
+        const uint8_t *bptr = (const uint8_t *)bytes.data();
+        bool looks_uni = (bytes.size() >= 2 && bptr[0] != 0 && bptr[1] == 0);
+        if (bytes.size() > 0) {
+            tt::TryBuf conv;
             if (!srv_unicode) {
-                if (looks_uni) bytes = dde_exec_w_to_a(bytes.data(), bytes.size());
+                if (looks_uni && dde_exec_w_to_a(bptr, bytes.size(), conv)) bytes.swap(conv);
             } else {
-                if (!looks_uni) bytes = dde_exec_a_to_w(bytes.data(), bytes.size());
-                else if (!cli_unicode) {
-                    std::vector<uint8_t> a = dde_exec_w_to_a(bytes.data(), bytes.size());
-                    bytes = dde_exec_a_to_w(a.data(), a.size());
+                if (!looks_uni) {
+                    if (dde_exec_a_to_w(bptr, bytes.size(), conv)) bytes.swap(conv);
+                } else if (!cli_unicode) {
+                    tt::TryBuf a;
+                    if (dde_exec_w_to_a(bptr, bytes.size(), a) &&
+                        dde_exec_a_to_w((const uint8_t *)a.data(), a.size(), conv))
+                        bytes.swap(conv);
                 }
             }
         }
@@ -1297,7 +1328,7 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
                     hszTop = kv.second->hsz_topic;
                     hsz_add_internal_ref_locked(hszTop);
                     cb = in->cb;
-                    hData = data_alloc_locked(inst_id, bytes.empty() ? nullptr : bytes.data(), bytes.size(), 0, 0, false);
+                    hData = data_alloc_locked(inst_id, bytes.size() ? (const uint8_t *)bytes.data() : nullptr, bytes.size(), 0, 0, false);
                     break;
                 }
             }
@@ -1385,6 +1416,48 @@ static void register_raw_dde_cls(void)
     }
 }
 
+struct RawInitUndo {
+    HWND cli = nullptr;
+    WORD aSvc = 0;
+    WORD aTop = 0;
+    RawDdeState st = {};
+};
+static void raw_init_unwind(void *p)
+{
+    auto *u = (RawInitUndo *)p;
+    if (!u) return;
+    if (auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW"))
+        swl(u->cli, -21 /* GWLP_USERDATA */, 0);
+    if (auto gda = (WORD (WINAPI *)(WORD))tt_builtin_lookup("kernel32", "GlobalDeleteAtom")) {
+        if (u->aSvc) gda(u->aSvc);
+        if (u->aTop) gda(u->aTop);
+    }
+    if (auto dw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow"))
+        dw(u->cli);
+    delete u;
+}
+
+struct RawTxUndo {
+    HWND cli = nullptr;
+    UINT base_type = 0;
+    WORD aItem = 0;
+    void *sent_hg = nullptr;
+    RawDdeState st = {};
+};
+static void raw_tx_unwind(void *p)
+{
+    auto *u = (RawTxUndo *)p;
+    if (!u) return;
+    if (auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW"))
+        swl(u->cli, -21 /* GWLP_USERDATA */, 0);
+    if (u->sent_hg && (!u->st.got_reply || u->base_type == XTYP_EXECUTE_)) tt_GlobalFree(u->sent_hg);
+    if (u->aItem) {
+        if (auto gda = (WORD (WINAPI *)(WORD))tt_builtin_lookup("kernel32", "GlobalDeleteAtom"))
+            gda(u->aItem);
+    }
+    delete u;
+}
+
 static HANDLE establish_raw_conv(DWORD client_inst_id, HANDLE hszService, HANDLE hszTopic, const CONVCONTEXT_ &cc)
 {
     std::u16string svc, top;
@@ -1420,17 +1493,30 @@ static HANDLE establish_raw_conv(DWORD client_inst_id, HANDLE hszService, HANDLE
     WORD aSvc = svc.empty() ? 0 : gaa(reinterpret_cast<const WCHAR *>(svc.c_str()));
     WORD aTop = top.empty() ? 0 : gaa(reinterpret_cast<const WCHAR *>(top.c_str()));
 
-    RawDdeState st = {};
-    st.initiating = true;
-    swl(cli, -21 /* GWLP_USERDATA */, (LONG_PTR)&st);
-    LPARAM lp = (LPARAM)(int32_t)(((DWORD)aTop << 16) | (WORD)aSvc);
-    sm((HWND)(LONG_PTR)0xFFFF /* HWND_BROADCAST */, 0x03E0 /* WM_DDE_INITIATE */, (WPARAM)cli, lp);
+    RawInitUndo *iu = new (std::nothrow) RawInitUndo{ cli, aSvc, aTop, {} };
+    if (!iu) {
+        if (aSvc) gda(aSvc);
+        if (aTop) gda(aTop);
+        dw(cli);
+        return nullptr;
+    }
+    iu->st.initiating = true;
+    {
+        tt::UnwindUndo init_undo(iu, raw_init_unwind);
+        swl(cli, -21 /* GWLP_USERDATA */, (LONG_PTR)&iu->st);
+        LPARAM lp = (LPARAM)(DWORD)(((DWORD)aTop << 16) | (WORD)aSvc);
+        sm((HWND)(LONG_PTR)0xFFFF /* HWND_BROADCAST */, 0x03E0 /* WM_DDE_INITIATE */, (WPARAM)cli, lp);
+        init_undo.end();
+    }
     swl(cli, -21 /* GWLP_USERDATA */, 0);
+
+    HWND ack_server = iu->st.ack_server;
+    delete iu;
 
     if (aSvc) gda(aSvc);
     if (aTop) gda(aTop);
 
-    if (!st.ack_server) {
+    if (!ack_server) {
         dw(cli);
         return nullptr;
     }
@@ -1459,7 +1545,7 @@ static HANDLE establish_raw_conv(DWORD client_inst_id, HANDLE hszService, HANDLE
     c->convst = XST_CONNECTED_;
     c->ctx = cc;
     c->raw_client = cli;
-    c->raw_server = st.ack_server;
+    c->raw_server = ack_server;
     hsz_add_internal_ref_locked(hszService);
     hsz_add_internal_ref_locked(hszService);
     hsz_add_internal_ref_locked(hszTopic);
@@ -1505,89 +1591,103 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
         return nullptr;
     }
 
+    RawTxUndo *tu = new (std::nothrow) RawTxUndo{ cli_hwnd, base_type, 0, nullptr, {} };
+    if (!tu) {
+        pthread_mutex_lock(&dde_lock); set_inst_err_locked(cli_inst_id, DMLERR_MEMORY_ERROR_); pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
     RawDdeState st = {};
-    swl(cli_hwnd, -21 /* GWLP_USERDATA */, (LONG_PTR)&st);
     WORD aItem = 0;
     void *sent_hg = nullptr;
     BOOL posted = FALSE;
-    if (base_type == XTYP_REQUEST_) {
-        aItem = gaa(reinterpret_cast<const WCHAR *>(item_str.c_str()));
-        LPARAM lp = (LPARAM)(int32_t)(((DWORD)aItem << 16) | (WORD)wFmt);
-        posted = pm(srv_hwnd, 0x03E6 /* WM_DDE_REQUEST */, (WPARAM)cli_hwnd, lp);
-    } else if (base_type == XTYP_POKE_) {
-        aItem = gaa(reinterpret_cast<const WCHAR *>(item_str.c_str()));
-        void *hg = tt_GlobalAlloc(0x0002 /* GMEM_MOVEABLE */, 4 + in_len);
-        if (hg) {
-            BYTE *p = (BYTE *)tt_GlobalLock(hg);
-            if (p) {
-                WORD flags = 0x2000; /* fRelease = TRUE */
-                SHORT fmt = (SHORT)wFmt;
-                memcpy(p, &flags, 2);
-                memcpy(p + 2, &fmt, 2);
-                if (in_len) memcpy(p + 4, in_bytes, in_len);
-                tt_GlobalUnlock(hg);
-                LPARAM lp = pack(0x03E7 /* WM_DDE_POKE */, (UINT_PTR)hg, aItem);
-                posted = pm(srv_hwnd, 0x03E7 /* WM_DDE_POKE */, (WPARAM)cli_hwnd, lp);
-                if (posted) sent_hg = hg;
-                else { free_lp(0x03E7, lp); tt_GlobalFree(hg); }
-            } else tt_GlobalFree(hg);
-        }
-    } else if (base_type == XTYP_EXECUTE_) {
-        std::vector<uint8_t> conv_buf;
-        const uint8_t *send_ptr = in_bytes;
-        size_t send_len = in_len;
-        if (in_bytes && in_len && iwu) {
-            bool cli_uni = iwu(cli_hwnd) != FALSE;
-            bool srv_uni = iwu(srv_hwnd) != FALSE;
-            if (conv_unicode && (!cli_uni || !srv_uni)) {
-                conv_buf = dde_exec_w_to_a(in_bytes, in_len);
-                send_ptr = conv_buf.data(); send_len = conv_buf.size();
-            } else if (!conv_unicode && cli_uni && srv_uni) {
-                conv_buf = dde_exec_a_to_w(in_bytes, in_len);
-                send_ptr = conv_buf.data(); send_len = conv_buf.size();
+    {
+        tt::UnwindUndo tx_undo(tu, raw_tx_unwind);
+        swl(cli_hwnd, -21 /* GWLP_USERDATA */, (LONG_PTR)&tu->st);
+        if (base_type == XTYP_REQUEST_) {
+            tu->aItem = gaa(reinterpret_cast<const WCHAR *>(item_str.c_str()));
+            LPARAM lp = (LPARAM)(DWORD)(((DWORD)tu->aItem << 16) | (WORD)wFmt);
+            posted = pm(srv_hwnd, 0x03E6 /* WM_DDE_REQUEST */, (WPARAM)cli_hwnd, lp);
+        } else if (base_type == XTYP_POKE_) {
+            tu->aItem = gaa(reinterpret_cast<const WCHAR *>(item_str.c_str()));
+            void *hg = tt_GlobalAlloc(0x0002 /* GMEM_MOVEABLE */, 4 + in_len);
+            if (hg) {
+                BYTE *p = (BYTE *)tt_GlobalLock(hg);
+                if (p) {
+                    WORD flags = 0x2000; /* fRelease = TRUE */
+                    SHORT fmt = (SHORT)wFmt;
+                    memcpy(p, &flags, 2);
+                    memcpy(p + 2, &fmt, 2);
+                    if (in_len) memcpy(p + 4, in_bytes, in_len);
+                    tt_GlobalUnlock(hg);
+                    LPARAM lp = pack(0x03E7 /* WM_DDE_POKE */, (UINT_PTR)hg, tu->aItem);
+                    posted = pm(srv_hwnd, 0x03E7 /* WM_DDE_POKE */, (WPARAM)cli_hwnd, lp);
+                    if (posted) tu->sent_hg = hg;
+                    else { free_lp(0x03E7, lp); tt_GlobalFree(hg); }
+                } else tt_GlobalFree(hg);
+            }
+        } else if (base_type == XTYP_EXECUTE_) {
+            tt::TryBuf conv_buf;
+            const uint8_t *send_ptr = in_bytes;
+            size_t send_len = in_len;
+            if (in_bytes && in_len && iwu) {
+                bool cli_uni = iwu(cli_hwnd) != FALSE;
+                bool srv_uni = iwu(srv_hwnd) != FALSE;
+                if (conv_unicode && (!cli_uni || !srv_uni)) {
+                    if (dde_exec_w_to_a(in_bytes, in_len, conv_buf)) {
+                        send_ptr = (const uint8_t *)conv_buf.data(); send_len = conv_buf.size();
+                    }
+                } else if (!conv_unicode && cli_uni && srv_uni) {
+                    if (dde_exec_a_to_w(in_bytes, in_len, conv_buf)) {
+                        send_ptr = (const uint8_t *)conv_buf.data(); send_len = conv_buf.size();
+                    }
+                }
+            }
+            void *hg = tt_GlobalAlloc(0x0002 /* GMEM_MOVEABLE */, send_len ? send_len : 1);
+            if (hg) {
+                BYTE *p = (BYTE *)tt_GlobalLock(hg);
+                if (p) {
+                    if (send_len) memcpy(p, send_ptr, send_len);
+                    else p[0] = 0;
+                    tt_GlobalUnlock(hg);
+                    posted = pm(srv_hwnd, 0x03E8 /* WM_DDE_EXECUTE */, (WPARAM)cli_hwnd, (LPARAM)hg);
+                    if (posted) tu->sent_hg = hg;
+                    else tt_GlobalFree(hg);
+                } else tt_GlobalFree(hg);
             }
         }
-        void *hg = tt_GlobalAlloc(0x0002 /* GMEM_MOVEABLE */, send_len ? send_len : 1);
-        if (hg) {
-            BYTE *p = (BYTE *)tt_GlobalLock(hg);
-            if (p) {
-                if (send_len) memcpy(p, send_ptr, send_len);
-                else p[0] = 0;
-                tt_GlobalUnlock(hg);
-                posted = pm(srv_hwnd, 0x03E8 /* WM_DDE_EXECUTE */, (WPARAM)cli_hwnd, (LPARAM)hg);
-                if (posted) sent_hg = hg;
-                else tt_GlobalFree(hg);
-            } else tt_GlobalFree(hg);
+        if (posted) {
+            uint64_t t0 = tt_monotonic_100ns() / 10000;
+            uint64_t limit = (dwTimeout == 0xFFFFFFFFu) ? 5000 : dwTimeout;
+            tt::GuestScratch<MSG> msg;
+            if (msg) {
+                tt::UnwindUndo msg_undo(msg.heap ? (void *)msg.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+                while (!tu->st.got_reply) {
+                    while (tt_user_take_msg(msg.get(), nullptr, 0x03E0 /* WM_DDE_FIRST */, 0x03E8 /* WM_DDE_LAST */) ||
+                           tt_user_take_msg(msg.get(), cli_hwnd, 0, 0)) {
+                        disp(msg.get());
+                        if (tu->st.got_reply) break;
+                    }
+                    if (tu->st.got_reply) break;
+                    uint64_t elapsed = (tt_monotonic_100ns() / 10000) - t0;
+                    if (elapsed >= limit) break;
+                    DWORD rem = (DWORD)(limit - elapsed);
+                    mwmo(0, nullptr, FALSE, rem > 50 ? 50 : rem, 0x04FF /* QS_ALLINPUT */);
+                }
+            }
         }
+        tx_undo.end();
     }
+    swl(cli_hwnd, -21 /* GWLP_USERDATA */, 0);
+    st = tu->st;
+    aItem = tu->aItem;
+    sent_hg = tu->sent_hg;
+    delete tu;
+
     if (!posted) {
-        swl(cli_hwnd, -21 /* GWLP_USERDATA */, 0);
         if (aItem) gda(aItem);
         pthread_mutex_lock(&dde_lock); set_inst_err_locked(cli_inst_id, 0x400Cu /* DMLERR_POSTMSG_FAILED */); pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
-
-    uint64_t t0 = tt_monotonic_100ns() / 10000;
-    uint64_t limit = (dwTimeout == 0xFFFFFFFFu) ? 5000 : dwTimeout;
-    {
-        tt::GuestScratch<MSG> msg;
-        if (msg) {
-            tt::UnwindUndo msg_undo(msg.heap ? (void *)msg.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
-            while (!st.got_reply) {
-                while (tt_user_take_msg(msg.get(), nullptr, 0x03E0 /* WM_DDE_FIRST */, 0x03E8 /* WM_DDE_LAST */) ||
-                       tt_user_take_msg(msg.get(), cli_hwnd, 0, 0)) {
-                    disp(msg.get());
-                    if (st.got_reply) break;
-                }
-                if (st.got_reply) break;
-                uint64_t elapsed = (tt_monotonic_100ns() / 10000) - t0;
-                if (elapsed >= limit) break;
-                DWORD rem = (DWORD)(limit - elapsed);
-                mwmo(0, nullptr, FALSE, rem > 50 ? 50 : rem, 0x04FF /* QS_ALLINPUT */);
-            }
-        }
-    }
-    swl(cli_hwnd, -21 /* GWLP_USERDATA */, 0);
 
     if (!st.got_reply) {
         if (sent_hg) tt_GlobalFree(sent_hg);
@@ -1630,7 +1730,12 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
             } else if (p) tt_GlobalUnlock((void *)lo);
         }
         if (aItem) gda(aItem);
-        if (pdwResult) *pdwResult = 0 /* DDE_FNOTPROCESSED */;
+        DWORD zero_res = 0 /* DDE_FNOTPROCESSED */;
+        if (pdwResult && !tt_poke_copy(pdwResult, &zero_res, sizeof zero_res)) {
+            if (res_h) { pthread_mutex_lock(&dde_lock); data_handles.erase((uintptr_t)res_h); pthread_mutex_unlock(&dde_lock); }
+            pthread_mutex_lock(&dde_lock); set_inst_err_locked(cli_inst_id, DMLERR_INVALIDPARAMETER_); pthread_mutex_unlock(&dde_lock);
+            return nullptr;
+        }
         /* Win11: fAckReq on a WM_DDE_DATA response to XTYP_REQUEST sets DMLERR_MEMORY_ERROR without posting WM_DDE_ACK. */
         if (!res_h || ack_req) {
             pthread_mutex_lock(&dde_lock); set_inst_err_locked(cli_inst_id, DMLERR_MEMORY_ERROR_); pthread_mutex_unlock(&dde_lock);
@@ -1645,7 +1750,10 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
         DWORD status = (DWORD)(WORD)lo;
         if (sent_hg && (base_type == XTYP_EXECUTE_ || (base_type == XTYP_POKE_ && !(status & 0x8000 /* DDE_FACK */))))
             tt_GlobalFree(sent_hg);
-        if (pdwResult) *pdwResult = status;
+        if (pdwResult && !tt_poke_copy(pdwResult, &status, sizeof status)) {
+            pthread_mutex_lock(&dde_lock); set_inst_err_locked(cli_inst_id, DMLERR_INVALIDPARAMETER_); pthread_mutex_unlock(&dde_lock);
+            return nullptr;
+        }
         if (base_type == XTYP_REQUEST_) {
             pthread_mutex_lock(&dde_lock); set_inst_err_locked(cli_inst_id, DMLERR_NOTPROCESSED_); pthread_mutex_unlock(&dde_lock);
             return nullptr;
@@ -3010,9 +3118,9 @@ static WINAPI HANDLE tt_DdeClientTransaction(BYTE *pData, DWORD cbData, HANDLE h
     pthread_mutex_unlock(&dde_lock);
 
     if (is_async) {
-        if (pdwResult) memcpy(pdwResult, &async_tx_id, sizeof async_tx_id);
+        bool res_ok = !pdwResult || tt_poke_copy(pdwResult, &async_tx_id, sizeof async_tx_id);
         HANDLE xact_data = result_handle;
-        if (result_handle && cli_cb) {
+        if (res_ok && result_handle && cli_cb) {
             tt::UnwindUndo u_top(hTopic, dde_unwind_release_hsz);
             tt::UnwindUndo u_item(hszItem, dde_unwind_release_hsz);
             tt::UnwindUndo u_xd(xact_data, dde_unwind_erase_data);
@@ -3021,16 +3129,27 @@ static WINAPI HANDLE tt_DdeClientTransaction(BYTE *pData, DWORD cbData, HANDLE h
         pthread_mutex_lock(&dde_lock);
         if (xact_data) {
             if (DdeData *xd = find_data_locked(xact_data)) {
-                if (!xd->app_owned) data_handles.erase((uintptr_t)xact_data);
+                if (!xd->app_owned || !res_ok) data_handles.erase((uintptr_t)xact_data);
             }
         }
+        if (!res_ok) set_inst_err_locked(cli_inst_id, DMLERR_INVALIDPARAMETER_);
         hsz_release_internal_ref_locked(hTopic);
         hsz_release_internal_ref_locked(hszItem);
         pthread_mutex_unlock(&dde_lock);
-        return result_handle ? dde_true_handle() : nullptr;
+        return (res_ok && result_handle) ? dde_true_handle() : nullptr;
     }
 
-    if (pdwResult) memcpy(pdwResult, &out_flags, sizeof out_flags);
+    if (pdwResult && !tt_poke_copy(pdwResult, &out_flags, sizeof out_flags)) {
+        pthread_mutex_lock(&dde_lock);
+        if (result_handle && result_handle != dde_true_handle()) {
+            if (DdeData *rd = find_data_locked(result_handle)) {
+                if (!rd->app_owned) data_handles.erase((uintptr_t)result_handle);
+            }
+        }
+        set_inst_err_locked(cli_inst_id, DMLERR_INVALIDPARAMETER_);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
     return result_handle;
 }
 

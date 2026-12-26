@@ -6,6 +6,7 @@
  * Entries are kept sorted by (Start, End) in RTL_RANGE_LIST::ListHead.
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/crc32.h"
 #include "util/guid.h"
 #include "util/base64.h"
@@ -166,7 +167,7 @@ static void free_all_entries(RTL_RANGE_LIST_ *list)
 }
 
 static bool entry_conflicts(RTL_RANGE_ENTRY_ *e, ULONG flags, UCHAR attr_mask,
-    void *ctx, conflict_cb_t cb)
+    void *ctx, conflict_cb_t cb, NTSTATUS *cb_status)
 {
     if ((flags & RTL_RANGE_LIST_SHARED_OK_) && (e->Range.Flags & RTL_RANGE_SHARED_))
         return false;
@@ -174,8 +175,15 @@ static bool entry_conflicts(RTL_RANGE_ENTRY_ *e, ULONG flags, UCHAR attr_mask,
         return false;
     if ((e->Range.Attributes & attr_mask) != 0)
         return false;
-    if (cb && cb(ctx, &e->Range) != FALSE)
-        return false;
+    if (cb) {
+        if (!tt_code_callable((const void *)cb)) {
+            *cb_status = (NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */;
+            return false;
+        }
+        BOOLEAN ok;
+        { tt::AppCall app; ok = cb(ctx, &e->Range); }
+        if (ok != FALSE) return false;
+    }
     return true;
 }
 
@@ -415,13 +423,16 @@ static WINAPI NTSTATUS tt_RtlIsRangeAvailable(RTL_RANGE_LIST_ *list, ULONGLONG s
         RTL_RANGE_ENTRY_ *ce = entry_from_link(cur);
         if (ce->Range.Start > end) break;
         if (ranges_overlap(start, end, ce->Range.Start, ce->Range.End)) {
-            if (entry_conflicts(ce, flags, attr_mask, ctx, cb)) {
-                *available = FALSE;
+            NTSTATUS cb_st = ST_SUCCESS;
+            bool conf = entry_conflicts(ce, flags, attr_mask, ctx, cb, &cb_st);
+            if (cb_st != ST_SUCCESS) return cb_st;
+            if (conf) {
+                if (!tt_probe_write_val(available, (BOOLEAN)FALSE, &st)) return st;
                 return ST_SUCCESS;
             }
         }
     }
-    *available = TRUE;
+    if (!tt_probe_write_val(available, (BOOLEAN)TRUE, &st)) return st;
     return ST_SUCCESS;
 }
 
@@ -449,14 +460,17 @@ static WINAPI NTSTATUS tt_RtlFindRange(RTL_RANGE_LIST_ *list, ULONGLONG minimum,
             RTL_RANGE_ENTRY_ *ce = entry_from_link(cur);
             if (ce->Range.Start > cand_end) break;
             if (ranges_overlap(cand, cand_end, ce->Range.Start, ce->Range.End)) {
-                if (entry_conflicts(ce, flags, attr_mask, ctx, cb)) {
+                NTSTATUS cb_st = ST_SUCCESS;
+                bool conf = entry_conflicts(ce, flags, attr_mask, ctx, cb, &cb_st);
+                if (cb_st != ST_SUCCESS) return cb_st;
+                if (conf) {
                     if (!blocked || ce->Range.End > blocker_end) blocker_end = ce->Range.End;
                     blocked = true;
                 }
             }
         }
         if (!blocked) {
-            *start_out = cand;
+            if (!tt_probe_write_val(start_out, cand, &st)) return st;
             return ST_SUCCESS;
         }
         if (blocker_end == UINT64_MAX) return ST_UNSUCCESSFUL;
@@ -1935,7 +1949,9 @@ static WINAPI ULONG64 tt_RtlIoDecodeMemIoResource(const IO_RES_DESC_ *desc, ULON
 static WINAPI NTSTATUS tt_RtlIoEncodeMemIoResource(IO_RES_DESC_ *desc, UCHAR type, ULONG64 len, ULONG64 align,
                                                    ULONG64 min_a, ULONG64 max_a)
 {
+    NTSTATUS pst = ST_SUCCESS;
     if (!desc) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(desc, sizeof(*desc), &pst)) return pst;
     if (type == 7 /* CmResourceTypeMemoryLarge */) {
         USHORT flag = 0;
         ULONG shift = 0;

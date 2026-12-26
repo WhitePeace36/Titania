@@ -1637,7 +1637,15 @@ public:
 
 /* ---- IDStorageQueue / 1 / 2 ---- */
 
-class DsQueue final : public tt::Com<DsQueue, IDStorageQueue2> {
+class DsQueue final : public IDStorageQueue2 {
+    LONG com_refs_ = 1;
+    LONG alive_refs_ = 1;
+
+    void drop_alive_ref()
+    {
+        if (__atomic_sub_fetch(&alive_refs_, 1, __ATOMIC_ACQ_REL) == 0) delete this;
+    }
+
     struct Cmd {
         INT32 type = DS_CMD_REQUEST;
         bool cancelled = false;
@@ -1972,7 +1980,14 @@ class DsQueue final : public tt::Com<DsQueue, IDStorageQueue2> {
 
     static DWORD WINAPI worker_entry(void *arg)
     {
-        static_cast<DsQueue *>(arg)->worker_loop();
+        DsQueue *q = static_cast<DsQueue *>(arg);
+        q->worker_loop();
+        {
+            tt::ScopedLock l(q->lock_);
+            q->worker_done_ = true;
+            pthread_cond_broadcast(&q->cv_);
+        }
+        q->drop_alive_ref();
         return 0;
     }
 
@@ -2001,9 +2016,13 @@ public:
 
     bool start_worker()
     {
+        __atomic_add_fetch(&alive_refs_, 1, __ATOMIC_ACQ_REL);
         DWORD err = 0;
         HANDLE th = tt_thread_create_native((void *)worker_entry, this, &err);
-        if (!th) return false;
+        if (!th) {
+            __atomic_sub_fetch(&alive_refs_, 1, __ATOMIC_ACQ_REL);
+            return false;
+        }
         tt::ScopedLock l(lock_);
         worker_thread_ = th;
         worker_started_ = true;
@@ -2012,13 +2031,25 @@ public:
 
     ~DsQueue()
     {
-        Close();
+        if (!closed_) Close();
+        if (worker_thread_ && k32().CloseHandle) { k32().CloseHandle(worker_thread_); worker_thread_ = nullptr; }
         if (err_ev_obj_) { tt_object_release(err_ev_obj_); err_ev_obj_ = nullptr; }
         if (err_ev_handle_ && k32().CloseHandle) { k32().CloseHandle(err_ev_handle_); err_ev_handle_ = nullptr; }
         if (factory_ref_) { factory_ref_->Release(); factory_ref_ = nullptr; }
         pthread_cond_destroy(&cv_);
         pthread_mutex_destroy(&lock_);
         pthread_mutex_destroy(&err_lock_);
+    }
+
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&com_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&com_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            Close();
+            drop_alive_ref();
+        }
+        return (ULONG)r;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -2210,15 +2241,18 @@ public:
             }
         }
         if (th) {
+            bool joined = false;
             if (k32().WaitForSingleObject && !tt_process_is_shutting_down())
-                k32().WaitForSingleObject(th, INFINITE);
+                joined = (k32().WaitForSingleObject(th, INFINITE) == 0);
             HANDLE close_th = nullptr;
             {
                 tt::ScopedLock l(lock_);
                 if (closer_tid_ == me) {
-                    close_th = worker_thread_;
-                    worker_thread_ = nullptr;
-                    worker_done_ = true;
+                    if (joined || worker_done_) {
+                        close_th = worker_thread_;
+                        worker_thread_ = nullptr;
+                        worker_done_ = true;
+                    }
                     closer_tid_ = 0;
                     pthread_cond_broadcast(&cv_);
                 }

@@ -26,6 +26,7 @@
 #include "util/flock_ns.h"
 #include "util/poll_eintr.h"
 #include "util/k32_alloc.h"
+#include "util/guest_copy.h"
 #include "util/io_threads.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -3564,14 +3565,26 @@ template <class C> static BOOL name_lookup(HANDLE scm, const C *raw_in, C *out, 
 {
     if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD cur_len = 0;
+    if (!tt_mem_writable(len, sizeof(*len)) || !tt_peek_copy(&cur_len, len, sizeof(cur_len))) {
+        tt_set_last_error(ERROR_INVALID_ADDRESS_);
+        return FALSE;
+    }
     if (!raw_in) {
-        if constexpr (sizeof(C) == 1) { if (!out) *len = 1; }
-        tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */);
+        if constexpr (sizeof(C) == 1) {
+            if (!out) { DWORD one = 1; (void)tt_poke_copy(len, &one, sizeof one); }
+        }
+        tt_set_last_error(ERROR_INVALID_ADDRESS_);
         return FALSE;
     }
     std::string in;
-    if constexpr (sizeof(C) == 1) in = a8(raw_in);
-    else in = w8(raw_in);
+    bool in_ok = false;
+    if constexpr (sizeof(C) == 1) in_ok = probe_a8(raw_in, in, false);
+    else in_ok = probe_w8(raw_in, in, false);
+    if (!in_ok) {
+        tt_set_last_error(ERROR_INVALID_ADDRESS_);
+        return FALSE;
+    }
     std::string r;
     for (int k = 0; k < NBUILTIN && r.empty(); k++) if (!strcasecmp(display ? builtins[k].name : builtins[k].display, in.c_str())) r = display ? builtins[k].display : builtins[k].name;
     if (r.empty()) for (const std::string &n : installed()) {
@@ -3580,11 +3593,21 @@ template <class C> static BOOL name_lookup(HANDLE scm, const C *raw_in, C *out, 
     }
     if (r.empty()) {
         if constexpr (sizeof(C) == 1) {
-            if (!out || *len == 0) *len = 1;
-            else out[0] = 0;
+            if (!out || cur_len == 0) {
+                DWORD one = 1;
+                if (!tt_poke_copy(len, &one, sizeof one)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+            } else {
+                C zero = 0;
+                if (!tt_poke_copy(out, &zero, sizeof zero)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+            }
         } else {
-            if (!out || *len < 2) *len = 2;
-            else out[0] = 0;
+            if (!out || cur_len < 2) {
+                DWORD two = 2;
+                if (!tt_poke_copy(len, &two, sizeof two)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+            } else {
+                C zero = 0;
+                if (!tt_poke_copy(out, &zero, sizeof zero)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+            }
         }
         tt_set_last_error(ERROR_SERVICE_DOES_NOT_EXIST);
         return FALSE;
@@ -3597,20 +3620,41 @@ template <class C> static BOOL name_lookup(HANDLE scm, const C *raw_in, C *out, 
          * (2 * wlen) on insufficient buffer and leave *len unchanged on success (advapi32:service). */
         tt::U16 w(r.c_str());
         DWORD wbytes = (DWORD)(tt_wcslen(w.c_str()) * 2);
-        if (!out || *len < o.size() + 1) { *len = wbytes; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
-        memcpy(out, o.data(), o.size()); out[o.size()] = 0;
+        if (!out || cur_len < o.size() + 1) {
+            if (!tt_poke_copy(len, &wbytes, sizeof wbytes)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+            tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
+            return FALSE;
+        }
+        if (!tt_mem_writable(out, (o.size() + 1) * sizeof(C))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+        C zero = 0;
+        if ((!o.empty() && !tt_poke_copy(out, o.data(), o.size())) ||
+            !tt_poke_copy(out + o.size(), &zero, sizeof zero)) {
+            tt_set_last_error(ERROR_INVALID_ADDRESS_);
+            return FALSE;
+        }
         return TRUE;
     } else {
         tt::U16 w(r.c_str()); o.assign(w.c_str(), w.c_str() + tt_wcslen(w.c_str()));
     }
-    if (!out || *len < o.size() + 1) {
-        if (out && *len > 0 && tt_mem_writable(out, sizeof(C))) out[0] = 0;
-        *len = (DWORD)o.size();
+    if (!out || cur_len < o.size() + 1) {
+        if (out && cur_len > 0) {
+            C zero = 0;
+            (void)tt_poke_copy(out, &zero, sizeof zero);
+        }
+        DWORD need = (DWORD)o.size();
+        if (!tt_poke_copy(len, &need, sizeof need)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
         return FALSE;
     }
-    memcpy(out, o.data(), o.size() * sizeof(C)); out[o.size()] = 0;
-    *len = (DWORD)o.size();
+    if (!tt_mem_writable(out, (o.size() + 1) * sizeof(C))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+    C zero = 0;
+    DWORD written = (DWORD)o.size();
+    if ((!o.empty() && !tt_poke_copy(out, o.data(), o.size() * sizeof(C))) ||
+        !tt_poke_copy(out + o.size(), &zero, sizeof zero) ||
+        !tt_poke_copy(len, &written, sizeof written)) {
+        tt_set_last_error(ERROR_INVALID_ADDRESS_);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_GetServiceDisplayNameW(HANDLE scm, const WCHAR *n, WCHAR *out, DWORD *len) { return name_lookup(scm, n, out, len, true); }

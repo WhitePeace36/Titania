@@ -98,9 +98,9 @@ static bool read_wstr(const WCHAR *s, std::u16string &out, size_t max_len = 4096
 static std::string str_lower(const std::string &s) { return tt_ascii_lower_str(s); }
 static std::u16string ansi_to_u16(const std::string &s) { return tt_acp_to_u16(s); }
 
-static bool read_file_bytes_w(const WCHAR *path, std::vector<uint8_t> &out)
+static bool read_file_bytes_w(const WCHAR *path, tt::TryBuf &out)
 {
-    out.clear();
+    out = tt::TryBuf();
     using cf_t = HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     using rf_t = BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *);
     using gs_t = BOOL (WINAPI *)(HANDLE, int64_t *);
@@ -115,12 +115,20 @@ static bool read_file_bytes_w(const WCHAR *path, std::vector<uint8_t> &out)
     if (h == (HANDLE)(intptr_t)-1 || !h) return false;
     int64_t sz = 0;
     if (!gs(h, &sz) || sz < 0 || sz > 256 * 1024 * 1024) { ch(h); return false; }
-    out.resize((size_t)sz);
+    if (sz == 0) { ch(h); return true; }
+    size_t want = (size_t)sz;
+    size_t chunk_cap = std::min<size_t>(want, 64u * 1024u);
+    std::unique_ptr<uint8_t[], decltype(&free)> tmp((uint8_t *)malloc(chunk_cap), free);
+    if (!tmp) { ch(h); tt_set_last_error(8u /* ERROR_NOT_ENOUGH_MEMORY */); return false; }
     size_t off = 0;
-    while (off < out.size()) {
-        DWORD chunk = (DWORD)std::min<size_t>(out.size() - off, 1u << 20);
+    while (off < want) {
+        DWORD chunk = (DWORD)std::min<size_t>(want - off, chunk_cap);
         DWORD got = 0;
-        if (!rf(h, out.data() + off, chunk, &got, nullptr) || got == 0) { ch(h); out.clear(); return false; }
+        if (!rf(h, tmp.get(), chunk, &got, nullptr) || got == 0 || !out.append(tmp.get(), got)) {
+            ch(h);
+            out = tt::TryBuf();
+            return false;
+        }
         off += got;
     }
     ch(h);
@@ -132,7 +140,7 @@ static bool write_file_bytes_w(const WCHAR *path, const uint8_t *data, size_t le
     return !tt_save_file(path, data, len, 0);
 }
 
-static bool read_file_bytes_a(const char *path, std::vector<uint8_t> &out)
+static bool read_file_bytes_a(const char *path, tt::TryBuf &out)
 {
     std::string a;
     if (!read_cstr(path, a, 32768) || a.empty()) return false;
@@ -377,7 +385,8 @@ struct DdThkSurface {
     HDC active_dc = nullptr;
     HBITMAP_ active_bmp = nullptr;
     HGDIOBJ_ prev_bmp = nullptr;
-    std::vector<uint8_t> pixels;
+    std::unique_ptr<uint8_t[], decltype(&free)> pixels{nullptr, free};
+    size_t pixels_size = 0;
     std::vector<HANDLE> attached;
 };
 
@@ -514,7 +523,13 @@ static WINAPI HANDLE tt_OsThunkDdCreateSurfaceObject(HANDLE hDirectDrawLocal, HA
         return nullptr;
     }
     surf->dd = hDirectDrawLocal;
-    surf->pixels.resize(64 * 64 * 4, 0);
+    constexpr size_t kDefSurfBytes = 64u * 64u * 4u;
+    surf->pixels.reset((uint8_t *)calloc(1, kDefSurfBytes));
+    if (!surf->pixels) {
+        pthread_mutex_unlock(&g_ddthk_mu);
+        return nullptr;
+    }
+    surf->pixels_size = kDefSurfBytes;
     surf->width = 64;
     surf->height = 64;
     surf->pitch = 64 * 4;
@@ -589,7 +604,13 @@ static WINAPI DWORD tt_OsThunkDdCreateSurface(HANDLE hDirectDraw, HANDLE *hSurfa
     surf->pitch = w * 4;
     size_t bytes = (size_t)w * (size_t)h * 4;
     if (bytes > 64u * 1024u * 1024u) bytes = 64u * 1024u * 1024u;
-    surf->pixels.assign(bytes, 0);
+    surf->pixels.reset((uint8_t *)calloc(1, bytes));
+    if (!surf->pixels) {
+        pthread_mutex_unlock(&g_ddthk_mu);
+        puCreateSurfaceData->ddRVal = DDERR_OUTOFMEMORY_;
+        return DDHAL_DRIVER_HANDLED_;
+    }
+    surf->pixels_size = bytes;
     DWORD add = (DWORD)bytes;
     surf->vram_bytes = add;
     oit->second->vram_used = (add > UINT32_MAX - oit->second->vram_used)
@@ -688,7 +709,7 @@ static WINAPI DWORD tt_OsThunkDdLock(HANDLE hSurface, DD_LOCKDATA_ *puLockData, 
         return DDHAL_DRIVER_HANDLED_;
     }
     s.locked = true;
-    void *data_ptr = s.pixels.empty() ? nullptr : s.pixels.data();
+    void *data_ptr = s.pixels_size ? s.pixels.get() : nullptr;
     pthread_mutex_unlock(&g_ddthk_mu);
     puLockData->lpSurfData = data_ptr;
     puLockData->ddRVal = DD_OK_;
@@ -767,8 +788,8 @@ static WINAPI DWORD tt_OsThunkDdBlt(HANDLE hSurfaceDest, HANDLE hSurfaceSrc, voi
         return DDHAL_DRIVER_NOTHANDLED_;
     }
     if (sit != g_dd_surfs.end() && dit != sit) {
-        size_t n = std::min(dit->second->pixels.size(), sit->second->pixels.size());
-        if (n) memcpy(dit->second->pixels.data(), sit->second->pixels.data(), n);
+        size_t n = std::min(dit->second->pixels_size, sit->second->pixels_size);
+        if (n) memcpy(dit->second->pixels.get(), sit->second->pixels.get(), n);
     }
     pthread_mutex_unlock(&g_ddthk_mu);
     return DDHAL_DRIVER_HANDLED_;
@@ -794,6 +815,7 @@ static WINAPI DWORD tt_OsThunkDdFlip(HANDLE hSurfaceCurrent, HANDLE hSurfaceTarg
         return DDHAL_DRIVER_NOTHANDLED_;
     }
     std::swap(c->second->pixels, t->second->pixels);
+    std::swap(c->second->pixels_size, t->second->pixels_size);
     pthread_mutex_unlock(&g_ddthk_mu);
     puFlipData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
@@ -1175,13 +1197,13 @@ static WINAPI DWORD tt_OsThunkD3dDrawPrimitives2(HANDLE hCmdBuf, HANDLE hVBuf,
     auto vit = g_dd_surfs.find(hVBuf);
     if (cit != g_dd_surfs.end()) {
         has_cmd = true;
-        cmd_ptr = (ULONG_PTR)cit->second->pixels.data();
-        cmd_sz = (DWORD)cit->second->pixels.size();
+        cmd_ptr = (ULONG_PTR)cit->second->pixels.get();
+        cmd_sz = (DWORD)cit->second->pixels_size;
     }
     if (vit != g_dd_surfs.end()) {
         has_vtx = true;
-        vtx_ptr = (ULONG_PTR)vit->second->pixels.data();
-        vtx_sz = (DWORD)vit->second->pixels.size();
+        vtx_ptr = (ULONG_PTR)vit->second->pixels.get();
+        vtx_sz = (DWORD)vit->second->pixels_size;
     }
     pthread_mutex_unlock(&g_ddthk_mu);
     if (has_cmd) {
@@ -1651,9 +1673,9 @@ static void build_delta_ops(const uint8_t *src, size_t slen,
 
 static bool apply_pa30_bytes(const uint8_t *src, size_t slen,
                              const uint8_t *delta, size_t dlen,
-                             std::vector<uint8_t> &out)
+                             tt::TryBuf &out)
 {
-    out.clear();
+    out = tt::TryBuf();
     if (!delta || dlen < sizeof(PA30_HDR_) || memcmp(delta, "PA30", 4) != 0) {
         tt_set_last_error(ERR_INVALID_DATA_);
         return false;
@@ -1672,39 +1694,42 @@ static bool apply_pa30_bytes(const uint8_t *src, size_t slen,
         return false;
     }
     size_t target_sz = (size_t)hdr.target_size;
-    out.reserve(std::min<size_t>(target_sz, 64u * 1024u));
     size_t pos = 0;
     for (uint32_t i = 0; i < hdr.op_count; i++) {
-        if (pos >= pay_len) { tt_set_last_error(ERR_INVALID_DATA_); out.clear(); return false; }
+        if (pos >= pay_len) { tt_set_last_error(ERR_INVALID_DATA_); out = tt::TryBuf(); return false; }
         uint8_t op = pay[pos++];
         if (op == 0x01u) {
             uint32_t n = 0;
             if (!decode_u32_le(pay, pay_len, pos, n) ||
                 n > pay_len - pos || n > target_sz - out.size()) {
-                tt_set_last_error(ERR_INVALID_DATA_); out.clear(); return false;
+                tt_set_last_error(ERR_INVALID_DATA_); out = tt::TryBuf(); return false;
             }
-            out.insert(out.end(), pay + pos, pay + pos + n);
+            if (!out.append(pay + pos, n)) {
+                tt_set_last_error(ERR_NOT_ENOUGH_MEM_); out = tt::TryBuf(); return false;
+            }
             pos += n;
         } else if (op == 0x02u) {
             uint32_t soff = 0, mlen = 0;
             if (!decode_u32_le(pay, pay_len, pos, soff) ||
                 !decode_u32_le(pay, pay_len, pos, mlen) ||
                 !src || soff > slen || mlen > slen - soff || mlen > target_sz - out.size()) {
-                tt_set_last_error(ERR_INVALID_DATA_); out.clear(); return false;
+                tt_set_last_error(ERR_INVALID_DATA_); out = tt::TryBuf(); return false;
             }
-            out.insert(out.end(), src + soff, src + soff + mlen);
+            if (!out.append(src + soff, mlen)) {
+                tt_set_last_error(ERR_NOT_ENOUGH_MEM_); out = tt::TryBuf(); return false;
+            }
         } else {
-            tt_set_last_error(ERR_INVALID_DATA_); out.clear(); return false;
+            tt_set_last_error(ERR_INVALID_DATA_); out = tt::TryBuf(); return false;
         }
     }
     if (out.size() != (size_t)hdr.target_size) {
-        tt_set_last_error(ERR_INVALID_DATA_); out.clear(); return false;
+        tt_set_last_error(ERR_INVALID_DATA_); out = tt::TryBuf(); return false;
     }
     DELTA_HASH_ check{};
-    if (!delta_compute_hash(hdr.hash_alg_id, out.data(), out.size(), check) ||
+    if (!delta_compute_hash(hdr.hash_alg_id, (const uint8_t *)out.data(), out.size(), check) ||
         check.HashSize != hdr.hash_size ||
         memcmp(check.HashValue, hdr.target_hash, hdr.hash_size) != 0) {
-        tt_set_last_error(ERR_INVALID_DATA_); out.clear(); return false;
+        tt_set_last_error(ERR_INVALID_DATA_); out = tt::TryBuf(); return false;
     }
     return true;
 }
@@ -1797,7 +1822,8 @@ static WINAPI BOOL tt_CreateDeltaW(DELTA_FILE_TYPE_ FileTypeSet, DELTA_FLAG_TYPE
 {
     (void)lpSourceOptionsName; (void)lpTargetOptionsName; (void)GlobalOptions;
     if (!lpTargetName || !lpDeltaName) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
-    std::vector<uint8_t> src, tgt, d;
+    tt::TryBuf src, tgt;
+    std::vector<uint8_t> d;
     if (lpSourceName && !read_file_bytes_w(lpSourceName, src)) {
         tt_set_last_error(ERR_FILE_NOT_FOUND_);
         return FALSE;
@@ -1807,7 +1833,7 @@ static WINAPI BOOL tt_CreateDeltaW(DELTA_FILE_TYPE_ FileTypeSet, DELTA_FLAG_TYPE
         return FALSE;
     }
     if (!create_pa30_bytes(FileTypeSet, SetFlags, ResetFlags,
-                           src.data(), src.size(), tgt.data(), tgt.size(),
+                           (const uint8_t *)src.data(), src.size(), (const uint8_t *)tgt.data(), tgt.size(),
                            lpTargetFileTime, HashAlgId, d))
         return FALSE;
     if (!write_file_bytes_w(lpDeltaName, d.data(), d.size())) {
@@ -1842,7 +1868,7 @@ static WINAPI BOOL tt_CreateDeltaA(DELTA_FILE_TYPE_ FileTypeSet, DELTA_FLAG_TYPE
 static bool apply_delta_dispatch(DELTA_FLAG_TYPE_ apply_flags,
                                  const uint8_t *src, size_t slen,
                                  const uint8_t *delta, size_t dlen,
-                                 std::vector<uint8_t> &out)
+                                 tt::TryBuf &out)
 {
     if (dlen >= 4 && memcmp(delta, "PA19", 4) == 0) {
         if (!(apply_flags & DELTA_APPLY_ALLOW_PA19_)) {
@@ -1856,13 +1882,25 @@ static bool apply_delta_dispatch(DELTA_FLAG_TYPE_ apply_flags,
         ULONG need = 0;
         fn(delta, (ULONG)dlen, src, (ULONG)slen, nullptr, 0, &need, 0, nullptr, nullptr);
         if (!need) return false;
-        out.resize(need);
-        ULONG got = 0;
-        if (!fn(delta, (ULONG)dlen, src, (ULONG)slen, out.data(), need, &got, 0, nullptr, nullptr)) {
-            out.clear();
+        if (need > 256u * 1024u * 1024u) {
+            tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
             return false;
         }
-        out.resize(got);
+        std::unique_ptr<uint8_t[], decltype(&free)> tmp((uint8_t *)malloc(need), free);
+        if (!tmp) {
+            tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
+            return false;
+        }
+        ULONG got = 0;
+        if (!fn(delta, (ULONG)dlen, src, (ULONG)slen, tmp.get(), need, &got, 0, nullptr, nullptr) || got > need) {
+            out = tt::TryBuf();
+            return false;
+        }
+        out = tt::TryBuf();
+        if (!out.append(tmp.get(), got)) {
+            tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
+            return false;
+        }
         return true;
     }
     return apply_pa30_bytes(src, slen, delta, dlen, out);
@@ -1882,13 +1920,13 @@ static WINAPI BOOL tt_ApplyDeltaB(DELTA_FLAG_TYPE_ ApplyFlags, DELTA_INPUT_ Sour
         tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
-    std::vector<uint8_t> out;
+    tt::TryBuf out;
     if (!apply_delta_dispatch(ApplyFlags, (const uint8_t *)Source.lpcStart, Source.uSize,
                               (const uint8_t *)Delta.lpcStart, Delta.uSize, out))
         return FALSE;
     void *buf = delta_alloc(out.size());
     if (!buf) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
-    if (!out.empty()) memcpy(buf, out.data(), out.size());
+    if (out.size()) memcpy(buf, out.data(), out.size());
     lpTarget->lpStart = buf;
     lpTarget->uSize = out.size();
     return TRUE;
@@ -1902,7 +1940,7 @@ static WINAPI BOOL tt_ApplyDeltaProvidedB(DELTA_FLAG_TYPE_ ApplyFlags, DELTA_INP
         tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
-    std::vector<uint8_t> out;
+    tt::TryBuf out;
     if (!apply_delta_dispatch(ApplyFlags, (const uint8_t *)Source.lpcStart, Source.uSize,
                               (const uint8_t *)Delta.lpcStart, Delta.uSize, out))
         return FALSE;
@@ -1911,7 +1949,7 @@ static WINAPI BOOL tt_ApplyDeltaProvidedB(DELTA_FLAG_TYPE_ ApplyFlags, DELTA_INP
         tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
-    if (!out.empty()) memcpy(lpTarget, out.data(), out.size());
+    if (out.size()) memcpy(lpTarget, out.data(), out.size());
     return TRUE;
 }
 
@@ -1919,7 +1957,7 @@ static WINAPI BOOL tt_ApplyDeltaW(DELTA_FLAG_TYPE_ ApplyFlags, const WCHAR *lpSo
                                   const WCHAR *lpDeltaName, const WCHAR *lpTargetName)
 {
     if (!lpDeltaName || !lpTargetName) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
-    std::vector<uint8_t> src, delta, out;
+    tt::TryBuf src, delta, out;
     if (lpSourceName && !read_file_bytes_w(lpSourceName, src)) {
         tt_set_last_error(ERR_FILE_NOT_FOUND_);
         return FALSE;
@@ -1928,9 +1966,9 @@ static WINAPI BOOL tt_ApplyDeltaW(DELTA_FLAG_TYPE_ ApplyFlags, const WCHAR *lpSo
         tt_set_last_error(ERR_FILE_NOT_FOUND_);
         return FALSE;
     }
-    if (!apply_delta_dispatch(ApplyFlags, src.data(), src.size(), delta.data(), delta.size(), out))
+    if (!apply_delta_dispatch(ApplyFlags, (const uint8_t *)src.data(), src.size(), (const uint8_t *)delta.data(), delta.size(), out))
         return FALSE;
-    if (!write_file_bytes_w(lpTargetName, out.data(), out.size())) {
+    if (!write_file_bytes_w(lpTargetName, (const uint8_t *)out.data(), out.size())) {
         tt_set_last_error(ERR_ACCESS_DENIED_);
         return FALSE;
     }
@@ -1992,7 +2030,7 @@ static WINAPI BOOL tt_GetDeltaInfoW(const WCHAR *lpDeltaName, DELTA_HEADER_INFO_
         tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
-    std::vector<uint8_t> d;
+    tt::TryBuf d;
     if (!read_file_bytes_w(lpDeltaName, d)) { tt_set_last_error(ERR_FILE_NOT_FOUND_); return FALSE; }
     DELTA_INPUT_ in{};
     in.lpcStart = d.data();
@@ -2049,7 +2087,7 @@ static WINAPI BOOL tt_GetDeltaSignatureW(DELTA_FILE_TYPE_ FileTypeSet, DWORD Has
                                          const WCHAR *lpSourceName, DELTA_HASH_ *lpHash)
 {
     if (!lpSourceName || !lpHash) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
-    std::vector<uint8_t> src;
+    tt::TryBuf src;
     if (!read_file_bytes_w(lpSourceName, src)) { tt_set_last_error(ERR_FILE_NOT_FOUND_); return FALSE; }
     DELTA_INPUT_ in{};
     in.lpcStart = src.data();
@@ -3243,9 +3281,9 @@ class CifFileObj final : public ICifRWFile_ {
     std::map<std::string, CifRefPtr<CifCompData>> comps_;
 public:
     CifFileObj(std::string path, bool rw) : path_(std::move(path)), rw_(rw) {
-        std::vector<uint8_t> raw;
+        tt::TryBuf raw;
         if (!path_.empty() && read_file_bytes_a(path_.c_str(), raw)) {
-            std::string txt((const char *)raw.data(), raw.size());
+            std::string txt(raw.data() ? raw.data() : "", raw.size());
             std::string sec;
             size_t pos = 0;
             while (pos < txt.size()) {
@@ -3775,11 +3813,11 @@ static WINAPI HRESULT tt_DownloadFile(const char *szUrl, const char *szFilename,
         return (HRESULT)0x800C0008; /* INET_E_DOWNLOAD_FAILURE */
     const std::u16string &first = is_file ? dec : raw;
     const std::u16string &second = is_file ? raw : dec;
-    std::vector<uint8_t> data;
+    tt::TryBuf data;
     if ((first.empty() || !read_file_bytes_w(reinterpret_cast<const WCHAR *>(first.c_str()), data)) &&
         (second.empty() || second == first || !read_file_bytes_w(reinterpret_cast<const WCHAR *>(second.c_str()), data)))
         return (HRESULT)0x800C0008; /* INET_E_DOWNLOAD_FAILURE */
-    return write_file_bytes_a(f.c_str(), data.data(), data.size()) ? S_OK_ : E_FAIL_;
+    return write_file_bytes_a(f.c_str(), (const uint8_t *)data.data(), data.size()) ? S_OK_ : E_FAIL_;
 }
 
 static WINAPI HRESULT tt_PurgeDownloadDirectory(const char *szDownloadDir)

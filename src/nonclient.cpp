@@ -179,8 +179,10 @@ void tt_nc_paint(HWND h, WPARAM wp)
         if (SelectClipRgn_) SelectClipRgn_(d.dc, clip);
     }
     if (!rect_empty(n.sizebox)) {
-        g.fill(n.sizebox, sysbrush(COLOR_BTNFACE));
-        if (!child && (w->style & WS_THICKFRAME_)) g.fctl(n.sizebox, 3 /* DFC_SCROLL */, 8 /* DFCS_SCROLLSIZEGRIP */);
+        if (tt_window *w2 = tt_window_get(h)) {
+            g.fill(n.sizebox, sysbrush(COLOR_BTNFACE));
+            if (!child && (w2->style & WS_THICKFRAME_)) g.fctl(n.sizebox, 3 /* DFC_SCROLL */, 8 /* DFCS_SCROLLSIZEGRIP */);
+        }
     }
     if (clip) {
         UI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, HANDLE));

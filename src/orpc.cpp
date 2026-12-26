@@ -32,7 +32,10 @@
 #include "util/com_slots.h"
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include "util/io_threads.h"
 #include "util/memory_fault.h"
 #include "util/oleaut_decl.h"
@@ -1651,18 +1654,28 @@ struct ClientChannel final : ChannelBase {
     }
     HRESULT WINAPI SendReceive(RPCOLEMESSAGE_ *msg, ULONG *status) override
     {
-        if (status) *status = 0;
-        if (!msg) return E_INVALIDARG;
+        if (status) {
+            ULONG zero = 0;
+            if (!tt_poke_copy(status, &zero, sizeof zero)) return E_POINTER;
+        }
+        RPCOLEMESSAGE_ snap = {};
+        if (!msg || !tt_mem_writable(msg, sizeof(*msg)) || !tt_peek_copy(&snap, msg, sizeof snap))
+            return E_INVALIDARG;
+        if (snap.BufferLength > 0 && (!snap.Buffer || !tt_mem_readable(snap.Buffer, snap.BufferLength)))
+            return E_INVALIDARG;
         if (__atomic_load_n(&disconnected, __ATOMIC_ACQUIRE)) return CO_E_OBJNOTCONNECTED_;
         Wr w;
         msg_start(w);
-        w.put(msg->Buffer, msg->BufferLength);
-        tt_heap_free(msg->Buffer);
-        msg->Buffer = nullptr;
-        msg->BufferLength = 0;
+        if (snap.BufferLength > 0) w.put(snap.Buffer, snap.BufferLength);
+        if (snap.Buffer) tt_heap_free(snap.Buffer);
+        snap.Buffer = nullptr;
+        snap.BufferLength = 0;
+        if (!tt_poke_copy(&msg->Buffer, &snap.Buffer, sizeof(snap.Buffer)) ||
+            !tt_poke_copy(&msg->BufferLength, &snap.BufferLength, sizeof(snap.BufferLength)))
+            return E_POINTER;
         Hdr h; Rd r;
         ConnGuard used_conn;
-        HRESULT hr = rpc(pid, w, M_CALL, oid, iid, msg->ProcNum & ~0x8000u /* RPC_FLAGS_VALID_BIT of /Os proxies */, AUX_NDR, &h, &r, &used_conn.c);
+        HRESULT hr = rpc(pid, w, M_CALL, oid, iid, snap.ProcNum & ~0x8000u /* RPC_FLAGS_VALID_BIT of /Os proxies */, AUX_NDR, &h, &r, &used_conn.c);
         if (hr < 0) { tt_com_ei_set(nullptr); return hr; }
         int32_t fault = r.v<int32_t>();
         uint32_t ndr_len = r.v<uint32_t>();
@@ -1673,24 +1686,41 @@ struct ClientChannel final : ChannelBase {
                 void *b = ndr_buffer(ndr_len);
                 if (!b) { tt_com_ei_set(nullptr); return E_OUTOFMEMORY; }
                 if (ndr_len) memcpy(b, r.p, ndr_len);
-                msg->Buffer = b;
-                msg->BufferLength = (ULONG)ndr_len;
-                msg->DataRepresentation = 0x10;
+                ULONG blen = (ULONG)ndr_len, drep = 0x10;
+                if (!tt_poke_copy(&msg->Buffer, &b, sizeof b) ||
+                    !tt_poke_copy(&msg->BufferLength, &blen, sizeof blen) ||
+                    !tt_poke_copy(&msg->DataRepresentation, &drep, sizeof drep)) {
+                    tt_heap_free(b);
+                    tt_com_ei_set(nullptr);
+                    return E_POINTER;
+                }
             }
             r.p += ndr_len;
             ei_read_and_set(r);
-            if (fault) { if (status) *status = (ULONG)fault; return RPC_E_FAULT_; }
+            if (fault) {
+                ULONG f = (ULONG)fault;
+                if (status) (void)tt_poke_copy(status, &f, sizeof f);
+                return RPC_E_FAULT_;
+            }
             return S_OK;
         }
         tt_com_ei_set(nullptr);
-        if (fault) { if (status) *status = (ULONG)fault; return RPC_E_FAULT_; }
+        if (fault) {
+            ULONG f = (ULONG)fault;
+            if (status) (void)tt_poke_copy(status, &f, sizeof f);
+            return RPC_E_FAULT_;
+        }
         size_t n = (size_t)(r.e - r.p);
         void *b = ndr_buffer(n);
         if (!b) return E_OUTOFMEMORY;
         memcpy(b, r.p, n);
-        msg->Buffer = b;
-        msg->BufferLength = (ULONG)n;
-        msg->DataRepresentation = 0x10;
+        ULONG blen = (ULONG)n, drep = 0x10;
+        if (!tt_poke_copy(&msg->Buffer, &b, sizeof b) ||
+            !tt_poke_copy(&msg->BufferLength, &blen, sizeof blen) ||
+            !tt_poke_copy(&msg->DataRepresentation, &drep, sizeof drep)) {
+            tt_heap_free(b);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI IsConnected() override { return __atomic_load_n(&disconnected, __ATOMIC_ACQUIRE) ? S_FALSE : S_OK; }
@@ -2546,19 +2576,73 @@ bool orpc::run_sta_calls(void)
     return true;
 }
 namespace {
-struct StaCall { void (*f)(void *); void *arg; HANDLE done; HRESULT hr; };
-void sta_call_run(void *p) { StaCall *c = (StaCall *)p; c->f(c->arg); fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(c->done); }
-void sta_call_fail(void *p) { StaCall *c = (StaCall *)p; c->hr = RPC_E_DISCONNECTED_; fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(c->done); }
-struct MtaCall { void (*f)(void *); void *arg; bool finished; };
+struct StaCall {
+    void (*f)(void *);
+    void *arg;
+    HANDLE done;
+    HRESULT hr;
+    LONG refs;
+    void unref()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (done) tt_handle_close(done);
+            delete this;
+        }
+    }
+};
+void sta_call_run(void *p)
+{
+    StaCall *c = (StaCall *)p;
+    c->f(c->arg);
+    fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(c->done);
+    c->unref();
+}
+void sta_call_fail(void *p)
+{
+    StaCall *c = (StaCall *)p;
+    c->hr = RPC_E_DISCONNECTED_;
+    fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(c->done);
+    c->unref();
+}
+void sta_call_unwind(void *p)
+{
+    StaCall *c = (StaCall *)p;
+    if (!tt_unwind_ending && c->done)
+        fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(c->done, INFINITE);
+    c->unref();
+}
+
+struct MtaCall {
+    void (*f)(void *);
+    void *arg;
+    HANDLE t;
+    bool finished;
+    LONG refs;
+    void unref()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this;
+    }
+};
+void mta_call_unwind(void *p)
+{
+    MtaCall *c = (MtaCall *)p;
+    bool waited = false;
+    if (!tt_unwind_ending && c->t)
+        waited = (fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(c->t, INFINITE) == 0);
+    if (c->t) { tt_handle_close(c->t); c->t = nullptr; }
+    if (waited) delete c; else c->unref();
+}
 DWORD WINAPI mta_call_thread(void *p)
 {
     MtaCall *c = (MtaCall *)p;
     tt_com_set_dispatcher_mta(true);
     c->f(c->arg);
-    c->finished = true;
+    __atomic_store_n(&c->finished, true, __ATOMIC_RELEASE);
     tt_com_set_dispatcher_mta(false);
+    c->unref();
     return 0;
 }
+void restore_export_apt_override(void *p) { export_apt_override = (long)(intptr_t)p; }
 }
 HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
 {
@@ -2567,26 +2651,49 @@ HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
         /* COMW-2: STA calling an MTA object in the same process runs on an MTA thread while the STA pumps via
          * CoWaitForMultipleHandles directly on the thread handle (survives ExitThread/TerminateThread/uncaught SEH). */
         if (!tt_com_mta_alive() || tt_process_only_exiter()) return RPC_E_DISCONNECTED_;
-        MtaCall c = { f, arg, false };
+        MtaCall *c = new (std::nothrow) MtaCall{ f, arg, nullptr, false, 2 };
+        if (!c) return E_OUTOFMEMORY;
         DWORD err = 0;
-        HANDLE t = tt_thread_create_native((void *)mta_call_thread, &c, &err);
-        if (!t) return E_OUTOFMEMORY;
-        DWORD index;
-        if (fn<HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *)>("ole32", "CoWaitForMultipleHandles")(0, INFINITE, 1, &t, &index) < 0)
-            fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(t, INFINITE);
+        HANDLE t = tt_thread_create_native((void *)mta_call_thread, c, &err);
+        if (!t) { delete c; return E_OUTOFMEMORY; }
+        c->t = t;
+        bool waited = false;
+        {
+            tt::UnwindUndo undo(c, mta_call_unwind, true);
+            DWORD index;
+            if (fn<HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *)>("ole32", "CoWaitForMultipleHandles")(0, INFINITE, 1, &t, &index) >= 0)
+                waited = true;
+            else
+                waited = (fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(t, INFINITE) == 0);
+            undo.end();
+        }
+        bool ok = __atomic_load_n(&c->finished, __ATOMIC_ACQUIRE);
         tt_handle_close(t);
-        return c.finished ? S_OK : (HRESULT)0x800706BEu /* RPC_S_CALL_FAILED */;
+        c->t = nullptr;
+        /* Once thread t has exited, deleting c directly also reclaims it if ExitThread/TerminateThread skipped unref. */
+        if (waited) delete c; else c->unref();
+        return ok ? S_OK : (HRESULT)0x800706BEu /* RPC_S_CALL_FAILED */;
     }
     if (here <= 0 || here == apt) return run_in(apt, f, arg);
-    StaCall c = { f, arg, fn<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, TRUE, FALSE, nullptr), S_OK };
-    if (!c.done) return E_OUTOFMEMORY;
-    if (run_async(apt, sta_call_run, &c, sta_call_fail)) {
+    HANDLE done = fn<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, TRUE, FALSE, nullptr);
+    if (!done) return E_OUTOFMEMORY;
+    StaCall *c = new (std::nothrow) StaCall{ f, arg, done, S_OK, 2 };
+    if (!c) { tt_handle_close(done); return E_OUTOFMEMORY; }
+    if (!run_async(apt, sta_call_run, c, sta_call_fail)) {
+        tt_handle_close(done);
+        delete c;
+        return RPC_E_DISCONNECTED_;
+    }
+    {
+        tt::UnwindUndo undo(c, sta_call_unwind, true);
         DWORD index;
-        if (fn<HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *)>("ole32", "CoWaitForMultipleHandles")(0, INFINITE, 1, &c.done, &index) < 0)
-            fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(c.done, INFINITE);   /* c must outlive the call */
-    } else c.hr = RPC_E_DISCONNECTED_;
-    fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(c.done);
-    return c.hr;
+        if (fn<HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *)>("ole32", "CoWaitForMultipleHandles")(0, INFINITE, 1, &c->done, &index) < 0)
+            fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(c->done, INFINITE);
+        undo.end();
+    }
+    HRESULT hr = c->hr;
+    c->unref();
+    return hr;
 }
 
 namespace {
@@ -2750,9 +2857,12 @@ const char *orpc::com_directory(void) { return com_ok() ? com_dir() : nullptr; }
 /* the class object exported for the apartment that registered it */
 HRESULT tt_orpc_export_class(tt::IUnknown *obj, const GUID &iid, DWORD dest, long apt, ObjRef *out)
 {
+    tt::UnwindUndo undo([]() -> void * { return (void *)(intptr_t)export_apt_override; }, restore_export_apt_override);
+    long prev = export_apt_override;
     export_apt_override = apt;
     HRESULT hr = export_itf(obj, iid, dest, out);
-    export_apt_override = -2;
+    undo.back();
+    export_apt_override = prev;
     return hr;
 }
 

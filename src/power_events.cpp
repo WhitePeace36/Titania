@@ -3,6 +3,7 @@
 #include "util/code_ptr.h"
 #include "util/nosuspend.h"
 #include "util/sent_messages.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
 #include <atomic>
 #include <vector>
@@ -26,8 +27,26 @@ tt_thread *teller;
 std::atomic<uint64_t> supply_known{0};   /* the status that was told last: 1 << 32 | tt_power_status_refresh() */
 
 template<class F> F user32(const char *name) { return (F)tt_builtin_lookup("user32", name); }
+void clear_running(void *p)
+{
+    if (!p) return;
+    tt::NoSuspend region;
+    tt::ScopedLock l(lock);
+    running = 0;
+    pthread_cond_broadcast(&changed);
+}
+void clear_teller(void *p)
+{
+    if (!p) return;
+    tt::NoSuspend region;
+    tt::ScopedLock l(lock);
+    teller_on = false;
+    teller = nullptr;
+    pthread_cond_broadcast(&changed);
+}
 void call_back(uint32_t id, ULONG pbt, void *setting)
 {
+    tt::UnwindUndo undo(nullptr, clear_running, true);
     tt_power_subscribe sub = {};
     {
         tt::NoSuspend region;
@@ -35,11 +54,13 @@ void call_back(uint32_t id, ULONG pbt, void *setting)
         for (auto &e : listeners) if (e.id == id) sub = e.sub;
         if (!sub.cb) return;   /* unregistered meanwhile */
         running = id;
+        undo.held((void *)(uintptr_t)1);
     }
     if (tt_code_callable((const void *)sub.cb)) { tt::AppCall app; sub.cb(sub.ctx, pbt, setting); }
     tt::NoSuspend region;
     tt::ScopedLock l(lock);
     running = 0;
+    undo.end();
     pthread_cond_broadcast(&changed);
 }
 /* only on the teller's thread: the answers to its SendMessageCallback come there, some long after the event `number` */
@@ -87,13 +108,14 @@ void tell_all(const Event &ev, const std::vector<Listener> &list)
 }
 WINAPI DWORD tell(void *)
 {
+    tt::UnwindUndo teller_undo((void *)(uintptr_t)1, clear_teller, true);
     for (;;) {
         Event ev;
         std::vector<Listener> list;
         {
             tt::NoSuspend region;
             tt::ScopedLock l(lock);
-            if (events.empty()) { teller_on = false; teller = nullptr; return 0; }
+            if (events.empty()) { teller_on = false; teller = nullptr; teller_undo.end(); pthread_cond_broadcast(&changed); return 0; }
             teller = tt_current();
             ev = events.front();
             events.erase(events.begin());

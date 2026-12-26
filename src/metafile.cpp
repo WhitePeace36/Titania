@@ -23,6 +23,7 @@
 #include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/guest_array.h"
+#include <memory>
 #include <new>
 #include <queue>
 #include <string>
@@ -1923,9 +1924,9 @@ static WINAPI BOOL tt_PlayMetaFileRecord(HDC h, HGDIOBJ *table, const BYTE *rec,
     }
     case 0x0521: {   /* TEXTOUT: count, string (even), y, x */
         int n = P(0); size_t sw = ((size_t)n + 1) / 2; if (n < 0 || 1 + sw + 2 > np) return FALSE;
-        std::string s((const char *)p + 2, (size_t)n);
-        WCHAR *w = tt_u2w(s.c_str(), -1);
-        g.ExtTextOutW(h, P(2 + sw), P(1 + sw), 0, nullptr, w, (UINT)tt_wcslen(w), nullptr);
+        WCHAR *w = n ? tt_acp2w((const char *)p + 2, n) : nullptr;
+        if (n && !w) return FALSE;
+        g.ExtTextOutW(h, P(2 + sw), P(1 + sw), 0, nullptr, w ? w : (const WCHAR *)u"", w ? (UINT)tt_wcslen(w) : 0, nullptr);
         free(w);
         break;
     }
@@ -1934,9 +1935,9 @@ static WINAPI BOOL tt_PlayMetaFileRecord(HDC h, HGDIOBJ *table, const BYTE *rec,
         size_t at = 4; RECT r = {}; const RECT *pr = nullptr;
         if (opt & (0x2 | 0x4)) { r = { P(4), P(5), P(6), P(7) }; pr = &r; at = 8; }
         if (n < 0 || at + ((size_t)n + 1) / 2 > np) return FALSE;
-        std::string s((const char *)p + at * 2, (size_t)n);
-        WCHAR *w = tt_u2w(s.c_str(), -1);
-        g.ExtTextOutW(h, x, y, opt, pr, w, (UINT)tt_wcslen(w), nullptr);
+        WCHAR *w = n ? tt_acp2w((const char *)p + at * 2, n) : nullptr;
+        if (n && !w) return FALSE;
+        g.ExtTextOutW(h, x, y, opt, pr, w ? w : (const WCHAR *)u"", w ? (UINT)tt_wcslen(w) : 0, nullptr);
         free(w);
         break;
     }
@@ -2118,14 +2119,17 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
         bool small = type >= 85;
         uint64_t n = (uint32_t)L(4);
         if ((small ? 5 + n : 5 + n * 2) > np) return FALSE;   /* 64-bit: a huge count cannot wrap; 16-bit POINTS is 1 DWORD */
-        std::vector<POINT> pts(n);
+        size_t bytes_n = 0;
+        if (__builtin_mul_overflow((size_t)n, sizeof(POINT), &bytes_n)) return FALSE;
+        std::unique_ptr<POINT[], decltype(&free)> pts(n ? (POINT *)malloc(bytes_n) : nullptr, free);
+        if (n && !pts) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         for (uint64_t i = 0; i < n; i++) pts[i] = small ? POINT{ s16(p + 20 + i * 4), s16(p + 22 + i * 4) } : POINT{ L(5 + i * 2), L(6 + i * 2) };
         switch (small ? type - 83 : type) {
-        case 2: g.PolyBezier(h, pts.data(), n); break;
-        case 3: g.Polygon(h, pts.data(), (int)n); break;
-        case 4: g.Polyline(h, pts.data(), (int)n); break;
-        case 5: g.PolyBezierTo(h, pts.data(), n); break;
-        case 6: g.PolylineTo(h, pts.data(), n); break;
+        case 2: g.PolyBezier(h, pts.get(), n); break;
+        case 3: g.Polygon(h, pts.get(), (int)n); break;
+        case 4: g.Polyline(h, pts.get(), (int)n); break;
+        case 5: g.PolyBezierTo(h, pts.get(), n); break;
+        case 6: g.PolylineTo(h, pts.get(), n); break;
         }
         break;
     }
@@ -2136,11 +2140,16 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
         if ((small ? 6 + npoly + total : 6 + npoly + total * 2) > np) return FALSE;
         uint64_t sum = 0; for (uint64_t i = 0; i < npoly; i++) sum += (uint32_t)L(6 + i);
         if (sum != total) return FALSE;                               /* the counts must add up to the points */
-        std::vector<int> counts(npoly); for (uint64_t i = 0; i < npoly; i++) counts[i] = L(6 + i);
+        size_t c_bytes = 0, p_bytes = 0;
+        if (__builtin_mul_overflow((size_t)npoly, sizeof(int), &c_bytes) ||
+            __builtin_mul_overflow((size_t)total, sizeof(POINT), &p_bytes)) return FALSE;
+        std::unique_ptr<int[], decltype(&free)> counts(npoly ? (int *)malloc(c_bytes) : nullptr, free);
+        std::unique_ptr<POINT[], decltype(&free)> pts(total ? (POINT *)malloc(p_bytes) : nullptr, free);
+        if ((npoly && !counts) || (total && !pts)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        for (uint64_t i = 0; i < npoly; i++) counts[i] = L(6 + i);
         const uint8_t *pp = p + (6 + npoly) * 4;
-        std::vector<POINT> pts(total);
         for (uint64_t i = 0; i < total; i++) pts[i] = small ? POINT{ s16(pp + i * 4), s16(pp + i * 4 + 2) } : POINT{ s32(pp + i * 8), s32(pp + i * 8 + 4) };
-        g.PolyPolygon(h, pts.data(), counts.data(), (int)npoly);
+        g.PolyPolygon(h, pts.get(), counts.get(), (int)npoly);
         break;
     }
     case 38: { uint32_t i = (uint32_t)L(0); if (slot_ok(i)) { if (table[i]) g.DeleteObject(table[i]); table[i] = g.CreatePen(L(1), L(2), (COLORREF)L(4)); } break; }
@@ -2150,9 +2159,13 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
         if (ns > np - 11) return FALSE;
         if (slot_ok(i)) {
             struct { UINT style; COLORREF c; ULONG_PTR hatch; } lb = { (UINT)L(7), (COLORREF)L(8), (ULONG_PTR)(uint32_t)L(9) };
-            std::vector<DWORD> st(ns); for (uint32_t k = 0; k < ns; k++) st[k] = (DWORD)L(11 + k);
+            size_t st_bytes = 0;
+            if (__builtin_mul_overflow((size_t)ns, sizeof(DWORD), &st_bytes)) return FALSE;
+            std::unique_ptr<DWORD[], decltype(&free)> st(ns ? (DWORD *)malloc(st_bytes) : nullptr, free);
+            if (ns && !st) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            for (uint32_t k = 0; k < ns; k++) st[k] = (DWORD)L(11 + k);
             if (table[i]) g.DeleteObject(table[i]);
-            table[i] = g.ExtCreatePen((DWORD)L(5), (DWORD)L(6), &lb, ns, ns ? st.data() : nullptr);
+            table[i] = g.ExtCreatePen((DWORD)L(5), (DWORD)L(6), &lb, ns, ns ? st.get() : nullptr);
         }
         break;
     }
@@ -2167,10 +2180,12 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
             if (offbits == offbmi + cbbmi) {
                 table[i] = g.CreateDIBPatternBrushPt(rec + offbmi, usage);
             } else {
-                bytes packed((size_t)(cbbmi + cbbits));
-                memcpy(packed.data(), rec + offbmi, (size_t)cbbmi);
-                memcpy(packed.data() + (size_t)cbbmi, rec + offbits, (size_t)cbbits);
-                table[i] = g.CreateDIBPatternBrushPt(packed.data(), usage);
+                size_t total_dib = (size_t)(cbbmi + cbbits);
+                std::unique_ptr<uint8_t[], decltype(&free)> packed((uint8_t *)malloc(total_dib), free);
+                if (!packed) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                memcpy(packed.get(), rec + offbmi, (size_t)cbbmi);
+                memcpy(packed.get() + (size_t)cbbmi, rec + offbits, (size_t)cbbits);
+                table[i] = g.CreateDIBPatternBrushPt(packed.get(), usage);
             }
         }
         break;
@@ -2182,7 +2197,14 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
     }
     case 49: {
         uint32_t i = (uint32_t)L(0), n = np >= 2 ? (uint32_t)get16(p + 6) : 0;
-        if (slot_ok(i) && 2 + n <= np) { std::vector<uint8_t> lp(4 + n * 4); memcpy(lp.data(), p + 4, lp.size()); if (table[i]) g.DeleteObject(table[i]); table[i] = g.CreatePalette(lp.data()); }
+        if (slot_ok(i) && 2 + n <= np) {
+            size_t lp_bytes = 4 + (size_t)n * 4;
+            std::unique_ptr<uint8_t[], decltype(&free)> lp((uint8_t *)malloc(lp_bytes), free);
+            if (!lp) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            memcpy(lp.get(), p + 4, lp_bytes);
+            if (table[i]) g.DeleteObject(table[i]);
+            table[i] = g.CreatePalette(lp.get());
+        }
         break;
     }
     case 37: { HGDIOBJ o = obj((uint32_t)L(0)); if (o) g.SelectObject(h, o); break; }
@@ -2262,12 +2284,22 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
         int x = L(7), y = L(8); uint32_t n = (uint32_t)L(9), offs = (uint32_t)L(10); UINT opt = (UINT)L(11);
         RECT r = { L(12), L(13), L(14), L(15) }; uint32_t offdx = (uint32_t)L(16);
         if ((uint64_t)offs + (uint64_t)n * 2 > size) return FALSE;   /* 64 bits: n * 2 wrapped */
-        std::vector<WCHAR> s(n + 1, 0); memcpy(s.data(), rec + offs, (size_t)n * 2);
+        size_t s_bytes = 0;
+        if (__builtin_mul_overflow((size_t)n + 1, sizeof(WCHAR), &s_bytes)) return FALSE;
+        std::unique_ptr<WCHAR[], decltype(&free)> s((WCHAR *)calloc(1, s_bytes), free);
+        if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (n) memcpy(s.get(), rec + offs, (size_t)n * 2);
         /* ETO_PDY: an x and a y advance per character (bug: n were copied, ExtTextOutW read 2n) */
         uint64_t ndx = (uint64_t)n * (opt & 0x2000 ? 2 : 1);
-        std::vector<int> dx;
-        if (offdx && (uint64_t)offdx + ndx * 4 <= size) { dx.resize((size_t)ndx); memcpy(dx.data(), rec + offdx, (size_t)ndx * 4); }
-        g.ExtTextOutW(h, x, y, opt, (opt & 6) ? &r : nullptr, s.data(), n, dx.empty() ? nullptr : dx.data());
+        std::unique_ptr<int[], decltype(&free)> dx(nullptr, free);
+        if (offdx && ndx && (uint64_t)offdx + ndx * 4 <= size) {
+            size_t dx_bytes = 0;
+            if (__builtin_mul_overflow((size_t)ndx, sizeof(int), &dx_bytes)) return FALSE;
+            dx.reset((int *)malloc(dx_bytes));
+            if (!dx) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            memcpy(dx.get(), rec + offdx, dx_bytes);
+        }
+        g.ExtTextOutW(h, x, y, opt, (opt & 6) ? &r : nullptr, s.get(), n, dx.get());
         break;
     }
     case 114: {   /* EMR_ALPHABLEND */

@@ -2340,9 +2340,12 @@ static WINAPI BOOL tt_InitializeContext(void *buf, DWORD flags, CONTEXT **ctx, D
 /* feature 0: the x87 part of the FXSAVE image, 1: its XMM registers, 2 and up: the XSTATE (CONTEXT_XSTATE only) */
 static WINAPI void *tt_LocateXStateFeature(CONTEXT *c, DWORD feature, DWORD *len)
 {
-    if (!c || (c->ContextFlags & CONTEXT_ARCH) != CONTEXT_ARCH) return NULL;
+    NTSTATUS st = ST_SUCCESS;
+    if (!c || !tt_probe_read_range(c, sizeof(*c), &st)) return NULL;
+    if ((c->ContextFlags & CONTEXT_ARCH) != CONTEXT_ARCH) return NULL;
     if (feature >= 2)
         return (c->ContextFlags & kXState) == kXState ? tt_RtlLocateExtendedFeature((CONTEXT_EX_ *)(c + 1), feature, (ULONG *)len) : NULL;
+    if (len && !tt_probe_write_range(len, sizeof(*len), &st)) return NULL;
 #ifdef __x86_64__
     BYTE *fx = (BYTE *)&c->FltSave;
 #else
@@ -2355,7 +2358,10 @@ static WINAPI void *tt_LocateXStateFeature(CONTEXT *c, DWORD feature, DWORD *len
  * Mask; a context without CONTEXT_XSTATE takes none of those */
 static WINAPI BOOL tt_SetXStateFeaturesMask(CONTEXT *c, DWORD64 mask)
 {
-    if (!c || (c->ContextFlags & CONTEXT_ARCH) != CONTEXT_ARCH) return xs_fail(ST_INVALID_PARAMETER);
+    NTSTATUS st = ST_SUCCESS;
+    if (!c) return xs_fail(ST_INVALID_PARAMETER);
+    if (!tt_probe_write_range(c, sizeof(*c), &st)) return xs_fail(st);
+    if ((c->ContextFlags & CONTEXT_ARCH) != CONTEXT_ARCH) return xs_fail(ST_INVALID_PARAMETER);
     /* i386: XState feature 0 (x87) and 1 (SSE) both live in FXSAVE (CONTEXT_EXTENDED_REGISTERS 0x20), matching Windows */
     if (mask & 3) c->ContextFlags |= TT_64 ? CONTEXT_ARCH | 0x8u : CONTEXT_ARCH | 0x20u;
     if ((c->ContextFlags & kXState) != kXState) return (mask & ~3ull) ? xs_fail(ST_NOT_SUPPORTED) : TRUE;
@@ -2364,7 +2370,10 @@ static WINAPI BOOL tt_SetXStateFeaturesMask(CONTEXT *c, DWORD64 mask)
 }
 static WINAPI BOOL tt_GetXStateFeaturesMask(CONTEXT *c, DWORD64 *mask)
 {
-    if (!c || !mask || (c->ContextFlags & CONTEXT_ARCH) != CONTEXT_ARCH) return xs_fail(ST_INVALID_PARAMETER);
+    NTSTATUS st = ST_SUCCESS;
+    if (!c || !mask) return xs_fail(ST_INVALID_PARAMETER);
+    if (!tt_probe_read_range(c, sizeof(*c), &st) || !tt_probe_write_range(mask, sizeof(*mask), &st)) return xs_fail(st);
+    if ((c->ContextFlags & CONTEXT_ARCH) != CONTEXT_ARCH) return xs_fail(ST_INVALID_PARAMETER);
 #ifdef __x86_64__
     *mask = (c->ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT ? 3 : 0;
 #else

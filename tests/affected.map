@@ -14968,3 +14968,16 @@ src/richedit_rtf.cpp                 ^test_h15k_ui_1440\b
 src/mlang.cpp                        ^test_h15k_ui_1440\b
 src/msctf.cpp                        ^test_h15k_ui_1440\b
 tests/test_h15k_ui_1440.c            ^test_h15k_ui_1440\b
+src/taskschd.cpp                     ^test_h15o_a_1440\b
+src/orpc.cpp                         ^test_h15o_a_1440\b
+src/dde.cpp                          ^test_h15o_a_1440\b
+src/nonclient.cpp                    ^test_h15o_a_1440\b
+src/atl.cpp                          ^test_h15o_a_1440\b
+src/ntdll_rtl_range.cpp              ^test_h15o_a_1440\b
+src/power_events.cpp                 ^test_h15o_a_1440\b
+src/services.cpp                     ^test_h15o_a_1440\b
+src/ntdll_rtl_ext.cpp                ^test_h15o_a_1440\b
+src/metafile.cpp                     ^test_h15o_a_1440\b
+src/p3_zero_empty.cpp                ^test_h15o_a_1440\b
+src/dstorage.cpp                     ^test_h15o_a_1440\b
+tests/test_h15o_a_1440.c             ^test_h15o_a_1440\b

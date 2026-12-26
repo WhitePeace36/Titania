@@ -1180,7 +1180,8 @@ struct MonthlyDOWTrigger final : TriggerT<MonthlyDOWTrigger, IMonthlyDOWTrigger_
         Node *x = find(p.root, "ScheduleByMonthDayOfWeek/Weeks", true);
         if (!x) return E_OUTOFMEMORY;
         for (size_t i = x->kids.size(); i-- > 0;) if (x->kids[i]->text != "Last") detach(x->kids[i]);
-        for (int w = 0; w < 4; w++) if (v & (1 << w)) { Node *k = node_new("Week"); if (!k) return E_OUTOFMEMORY; k->text = std::to_string(w + 1); x->kids.insert(x->kids.begin() + w, k); k->parent = x; }
+        size_t pos = 0;
+        for (int w = 0; w < 4; w++) if (v & (1 << w)) { Node *k = node_new("Week"); if (!k) return E_OUTOFMEMORY; k->text = std::to_string(w + 1); x->kids.insert(x->kids.begin() + (ptrdiff_t)pos++, k); k->parent = x; }
         return S_OK;
     }
     HRESULT WINAPI get_MonthsOfYear(short *v) override { return gmask("ScheduleByMonthDayOfWeek/Months", MONTH_NAMES, 12, v); }
