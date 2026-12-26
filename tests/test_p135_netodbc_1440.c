@@ -1,0 +1,1017 @@
+/*
+ * test_p135_netodbc_1440.c — Push-135 Network & ODBC regression tests:
+ *   - Golden-Red #5 (src/odbc32.cpp): SQLGetEnvAttr ignores StringLengthPtr for integer attrs
+ *   - H18D-7  (src/schannel.cpp): extract_alpn_list multi-entry scan (NPN before ALPN),
+ *             ext_len <= cbBuffer - 4 bounds check, >4096-byte buffer, tt_peek_copy safety
+ *   - H18D-12 (src/http.cpp, src/winhttp.cpp): WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL (133)
+ *             enables HTTP/2 over TLS & WINHTTP_OPTION_HTTP_PROTOCOL_USED (134) reports it
+ *   - H18D-10 (src/http.cpp, src/winhttp.cpp, src/wininet.cpp, src/schannel.cpp):
+ *             remove artificial caps (4096 resp headers, 65536 ext headers, 16 MiB URL/hdr,
+ *             4096 per-conn opts, 65536 UrlCacheCheckEntriesExist, 8 MiB FTP/Gopher listings)
+ *   - H18D-11 (src/wininet.cpp): tcp_timeout_ms honors >= 300000 ms and INFINITE timeouts
+ */
+#define SECURITY_WIN32
+#define _WIN32_WINNT 0x0A00
+#include <winsock2.h>
+#include <windows.h>
+#include <wincrypt.h>
+#include <security.h>
+#include <schannel.h>
+#include <wininet.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+#ifndef SECBUFFER_APPLICATION_PROTOCOLS
+#define SECBUFFER_APPLICATION_PROTOCOLS 18
+#endif
+#ifndef SECPKG_ATTR_APPLICATION_PROTOCOL
+#define SECPKG_ATTR_APPLICATION_PROTOCOL 0x23
+#endif
+#ifndef SP_PROT_TLS1_2_CLIENT
+#define SP_PROT_TLS1_2_CLIENT 0x00000800
+#endif
+#ifndef SP_PROT_TLS1_2_SERVER
+#define SP_PROT_TLS1_2_SERVER 0x00000400
+#endif
+#ifndef WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL
+#define WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL 133
+#endif
+#ifndef WINHTTP_OPTION_HTTP_PROTOCOL_USED
+#define WINHTTP_OPTION_HTTP_PROTOCOL_USED 134
+#endif
+#ifndef WINHTTP_PROTOCOL_FLAG_HTTP2
+#define WINHTTP_PROTOCOL_FLAG_HTTP2 0x1
+#endif
+
+static int g_checks = 0, g_fails = 0;
+#define CHECK(c, ...) do { \
+    g_checks++; \
+    if (!(c)) { \
+        g_fails++; \
+        printf("FAIL line %d: ", __LINE__); \
+        printf(__VA_ARGS__); \
+        printf("\n"); \
+        fflush(stdout); \
+    } \
+} while (0)
+
+typedef struct {
+    DWORD ProtoNegoStatus;
+    DWORD ProtoNegoExt;
+    BYTE  ProtocolIdSize;
+    BYTE  ProtocolId[255];
+} MY_SEC_APP_PROTO;
+
+typedef struct {
+    DWORD dwStructSize;
+    LPWSTR lpszScheme; DWORD dwSchemeLength; int nScheme;
+    LPWSTR lpszHostName; DWORD dwHostNameLength; WORD nPort;
+    LPWSTR lpszUserName; DWORD dwUserNameLength;
+    LPWSTR lpszPassword; DWORD dwPasswordLength;
+    LPWSTR lpszUrlPath; DWORD dwUrlPathLength;
+    LPWSTR lpszExtraInfo; DWORD dwExtraInfoLength;
+} MY_WH_URL_COMPONENTSW;
+
+typedef struct { const void *name; const void *value; } MY_WH_EXT_HEADER;
+
+static int send_all_sock(SOCKET s, const void *buf, size_t n)
+{
+    const char *p = (const char *)buf;
+    size_t sent = 0;
+    while (sent < n) {
+        int r = send(s, p + sent, (int)(n - sent), 0);
+        if (r <= 0) return 0;
+        sent += (size_t)r;
+    }
+    return 1;
+}
+
+static SOCKET listen_loopback(unsigned short *port_out)
+{
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return INVALID_SOCKET;
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = 0;
+    if (bind(s, (struct sockaddr *)&sa, sizeof sa) != 0 || listen(s, 8) != 0) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    int sl = sizeof sa;
+    if (getsockname(s, (struct sockaddr *)&sa, &sl) != 0) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    *port_out = ntohs(sa.sin_port);
+    return s;
+}
+
+static PCCERT_CONTEXT make_self_signed_cert(void)
+{
+    BYTE name[128];
+    DWORD len = sizeof name;
+    HCRYPTPROV prov = 0;
+    HCRYPTKEY key = 0;
+    WCHAR cont[64];
+    swprintf(cont, 64, L"p135_netodbc_%lu", (unsigned long)GetCurrentProcessId());
+    if (!CertStrToNameW(X509_ASN_ENCODING, L"CN=127.0.0.1", CERT_X500_NAME_STR, NULL, name, &len, NULL) ||
+        !CryptAcquireContextW(&prov, cont, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_NEWKEYSET) ||
+        !CryptGenKey(prov, AT_KEYEXCHANGE, (2048u << 16) | CRYPT_EXPORTABLE, &key))
+        return NULL;
+    CryptDestroyKey(key);
+    CERT_NAME_BLOB subj = { len, name };
+    CRYPT_KEY_PROV_INFO kpi = { cont, (WCHAR *)MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, 0, 0, NULL, AT_KEYEXCHANGE };
+    PCCERT_CONTEXT cc = CertCreateSelfSignCertificate(prov, &subj, 0, &kpi, NULL, NULL, NULL, NULL);
+    CryptReleaseContext(prov, 0);
+    return cc;
+}
+
+/* =========================================================================
+ * 1. Golden-Red #5: odbc32 SQLGetEnvAttr ignores StringLength for int attrs
+ * ========================================================================= */
+static void test_odbc_env_attr(void)
+{
+    HMODULE hm = LoadLibraryA("odbc32.dll");
+    CHECK(hm != NULL, "LoadLibraryA(odbc32.dll) failed");
+    if (!hm) return;
+
+    typedef short (WINAPI *fn_Alloc)(short, void *, void **);
+    typedef short (WINAPI *fn_Free)(short, void *);
+    typedef short (WINAPI *fn_Set)(void *, long, void *, long);
+    typedef short (WINAPI *fn_Get)(void *, long, void *, long, long *);
+    fn_Alloc pAlloc = (fn_Alloc)(void *)GetProcAddress(hm, "SQLAllocHandle");
+    fn_Free  pFree  = (fn_Free)(void *)GetProcAddress(hm, "SQLFreeHandle");
+    fn_Set   pSet   = (fn_Set)(void *)GetProcAddress(hm, "SQLSetEnvAttr");
+    fn_Get   pGet   = (fn_Get)(void *)GetProcAddress(hm, "SQLGetEnvAttr");
+    CHECK(pAlloc && pFree && pSet && pGet, "odbc32 exports missing");
+    if (!pAlloc || !pFree || !pSet || !pGet) { FreeLibrary(hm); return; }
+
+    void *noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(noacc != NULL, "VirtualAlloc noacc");
+    void *henv = NULL;
+    CHECK(pAlloc(1, NULL, &henv) == 0 && henv != NULL, "SQLAllocHandle ENV");
+    if (henv && noacc) {
+        CHECK(pSet(henv, 200 /* SQL_ATTR_ODBC_VERSION */, (void *)(uintptr_t)3, 0) == 0, "SQLSetEnvAttr");
+        unsigned long val = 0;
+        long slen = -1;
+        short rc = pGet(henv, 200, &val, sizeof(val), &slen);
+        CHECK(rc == 0 && val == 3 && slen == -1,
+              "ODBC SQLGetEnvAttr touched StringLength: rc=%d val=%lu slen=%ld", rc, val, slen);
+
+        val = 0;
+        rc = pGet(henv, 200, &val, sizeof(val), (long *)noacc);
+        CHECK(rc == 0 && val == 3,
+              "ODBC SQLGetEnvAttr probed noacc StringLength: rc=%d val=%lu", rc, val);
+
+        rc = pGet(henv, 200, noacc, sizeof(val), &slen);
+        CHECK(rc == -1, "ODBC SQLGetEnvAttr noacc Value expected -1 got %d", rc);
+        pFree(1, henv);
+    }
+    if (noacc) VirtualFree(noacc, 0, MEM_RELEASE);
+    FreeLibrary(hm);
+}
+
+/* =========================================================================
+ * 2. H18D-7: Schannel extract_alpn_list multi-entry, bounds, >4096
+ * ========================================================================= */
+static void put_le32(BYTE *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put_le16(BYTE *p, uint16_t v) { memcpy(p, &v, 2); }
+
+static int run_alpn_handshake(CredHandle *ccred, CredHandle *scred,
+                              BYTE *c_alpn, ULONG c_alpn_len,
+                              BYTE *s_alpn, ULONG s_alpn_len,
+                              MY_SEC_APP_PROTO *out_ap)
+{
+    static BYTE c_tok[16384], s_tok[16384];
+    CtxtHandle cctx = { 0, 0 }, sctx = { 0, 0 };
+    ULONG cattr = 0, sattr = 0;
+    TimeStamp ttl;
+    int have_c = 0, have_s = 0, c_done = 0, s_done = 0;
+    ULONG c_out_len = 0, s_out_len = 0;
+
+    for (int step = 0; step < 12 && (!c_done || !s_done); step++) {
+        if (!c_done) {
+            SecBuffer inb[2];
+            SecBufferDesc ind = { SECBUFFER_VERSION, 0, inb };
+            if (!have_c) {
+                inb[0].cbBuffer = c_alpn_len;
+                inb[0].BufferType = SECBUFFER_APPLICATION_PROTOCOLS;
+                inb[0].pvBuffer = c_alpn;
+                ind.cBuffers = 1;
+            } else {
+                inb[0].cbBuffer = s_out_len;
+                inb[0].BufferType = SECBUFFER_TOKEN;
+                inb[0].pvBuffer = s_tok;
+                inb[1].cbBuffer = 0;
+                inb[1].BufferType = SECBUFFER_EMPTY;
+                inb[1].pvBuffer = NULL;
+                ind.cBuffers = 2;
+            }
+            SecBuffer outb = { sizeof c_tok, SECBUFFER_TOKEN, c_tok };
+            SecBufferDesc outd = { SECBUFFER_VERSION, 1, &outb };
+            SECURITY_STATUS st = InitializeSecurityContextW(
+                ccred, have_c ? &cctx : NULL, (WCHAR *)L"127.0.0.1",
+                ISC_REQ_CONFIDENTIALITY | ISC_REQ_STREAM | ISC_REQ_MANUAL_CRED_VALIDATION,
+                0, SECURITY_NATIVE_DREP, &ind, 0, &cctx, &outd, &cattr, &ttl);
+            if (st != SEC_E_OK && st != SEC_I_CONTINUE_NEEDED) goto fail;
+            have_c = 1;
+            c_out_len = outb.cbBuffer;
+            if (st == SEC_E_OK) c_done = 1;
+        }
+        if (!s_done && c_out_len > 0) {
+            SecBuffer inb[3];
+            SecBufferDesc ind = { SECBUFFER_VERSION, 0, inb };
+            inb[0].cbBuffer = c_out_len;
+            inb[0].BufferType = SECBUFFER_TOKEN;
+            inb[0].pvBuffer = c_tok;
+            if (!have_s) {
+                inb[1].cbBuffer = s_alpn_len;
+                inb[1].BufferType = SECBUFFER_APPLICATION_PROTOCOLS;
+                inb[1].pvBuffer = s_alpn;
+                inb[2].cbBuffer = 0;
+                inb[2].BufferType = SECBUFFER_EMPTY;
+                inb[2].pvBuffer = NULL;
+                ind.cBuffers = 3;
+            } else {
+                inb[1].cbBuffer = 0;
+                inb[1].BufferType = SECBUFFER_EMPTY;
+                inb[1].pvBuffer = NULL;
+                ind.cBuffers = 2;
+            }
+            SecBuffer outb = { sizeof s_tok, SECBUFFER_TOKEN, s_tok };
+            SecBufferDesc outd = { SECBUFFER_VERSION, 1, &outb };
+            SECURITY_STATUS st = AcceptSecurityContext(
+                scred, have_s ? &sctx : NULL, &ind,
+                ASC_REQ_CONFIDENTIALITY | ASC_REQ_STREAM,
+                SECURITY_NATIVE_DREP, &sctx, &outd, &sattr, &ttl);
+            if (st != SEC_E_OK && st != SEC_I_CONTINUE_NEEDED) goto fail;
+            have_s = 1;
+            s_out_len = outb.cbBuffer;
+            c_out_len = 0;
+            if (st == SEC_E_OK) s_done = 1;
+        }
+    }
+    if (!c_done || !s_done) goto fail;
+    memset(out_ap, 0, sizeof *out_ap);
+    SECURITY_STATUS qst = QueryContextAttributesW(&cctx, SECPKG_ATTR_APPLICATION_PROTOCOL, out_ap);
+    DeleteSecurityContext(&cctx);
+    DeleteSecurityContext(&sctx);
+    return qst == SEC_E_OK ? 1 : 0;
+fail:
+    if (have_c) DeleteSecurityContext(&cctx);
+    if (have_s) DeleteSecurityContext(&sctx);
+    return 0;
+}
+
+static void test_schannel_alpn(PCCERT_CONTEXT cert)
+{
+    SCHANNEL_CRED cc_cfg, sc_cfg;
+    memset(&cc_cfg, 0, sizeof cc_cfg);
+    cc_cfg.dwVersion = SCHANNEL_CRED_VERSION;
+    cc_cfg.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
+    cc_cfg.dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS;
+
+    memset(&sc_cfg, 0, sizeof sc_cfg);
+    sc_cfg.dwVersion = SCHANNEL_CRED_VERSION;
+    sc_cfg.grbitEnabledProtocols = SP_PROT_TLS1_2_SERVER;
+    sc_cfg.cCreds = 1;
+    sc_cfg.paCred = &cert;
+
+    CredHandle ccred = { 0, 0 }, scred = { 0, 0 };
+    TimeStamp ttl;
+    CHECK(AcquireCredentialsHandleW(NULL, (WCHAR *)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &cc_cfg, NULL, NULL, &ccred, &ttl) == SEC_E_OK,
+          "AcquireCredentialsHandleW client");
+    CHECK(AcquireCredentialsHandleW(NULL, (WCHAR *)UNISP_NAME_W, SECPKG_CRED_INBOUND, NULL, &sc_cfg, NULL, NULL, &scred, &ttl) == SEC_E_OK,
+          "AcquireCredentialsHandleW server");
+
+    /* 2a. Multi-entry SEC_APPLICATION_PROTOCOLS: entry 0 = NPN(1), entry 1 = ALPN(2) "h2" */
+    {
+        BYTE buf[64];
+        memset(buf, 0, sizeof buf);
+        /* Entry 0 at off=4: ext=1 (NPN), list_len=7, "\x06spdy/3" -> 13 bytes (4..17)
+         * Entry 1 at off=17: ext=2 (ALPN), list_len=3, "\x02h2" -> 9 bytes (17..26)
+         * ProtocolListsSize = 13 + 9 = 22; total buffer = 26 bytes */
+        put_le32(buf + 0, 22);
+        put_le32(buf + 4, 1); /* NPN */
+        put_le16(buf + 8, 7);
+        buf[10] = 6; memcpy(buf + 11, "spdy/3", 6);
+        put_le32(buf + 17, 2); /* ALPN */
+        put_le16(buf + 21, 3);
+        buf[23] = 2; memcpy(buf + 24, "h2", 2);
+
+        MY_SEC_APP_PROTO ap;
+        int ok = run_alpn_handshake(&ccred, &scred, buf, 26, buf, 26, &ap);
+        CHECK(ok && ap.ProtoNegoStatus == 1 && ap.ProtoNegoExt == 2 &&
+              ap.ProtocolIdSize == 2 && memcmp(ap.ProtocolId, "h2", 2) == 0,
+              "H18D-7 multi-entry ALPN failed: ok=%d st=%lu ext=%lu sz=%u",
+              ok, (unsigned long)ap.ProtoNegoStatus, (unsigned long)ap.ProtoNegoExt, (unsigned)ap.ProtocolIdSize);
+    }
+
+    /* 2b. >4096-byte SEC_APPLICATION_PROTOCOLS (5000-byte entry 0 NPN + entry 1 ALPN "h2") */
+    {
+        ULONG npn_list_len = 5000;
+        ULONG total_lists = (6u + npn_list_len) + (6u + 3u);
+        ULONG total_cb = 4u + total_lists;
+        BYTE *big = (BYTE *)calloc(1, total_cb);
+        CHECK(big != NULL, "calloc big alpn");
+        if (big) {
+            put_le32(big + 0, total_lists);
+            put_le32(big + 4, 1);
+            put_le16(big + 8, (uint16_t)npn_list_len);
+            ULONG off = 10u + npn_list_len;
+            put_le32(big + off, 2);
+            put_le16(big + off + 4, 3);
+            big[off + 6] = 2; big[off + 7] = 'h'; big[off + 8] = '2';
+
+            MY_SEC_APP_PROTO ap;
+            int ok = run_alpn_handshake(&ccred, &scred, big, total_cb, big, total_cb, &ap);
+            CHECK(ok && ap.ProtoNegoStatus == 1 && ap.ProtoNegoExt == 2 &&
+                  ap.ProtocolIdSize == 2 && memcmp(ap.ProtocolId, "h2", 2) == 0,
+                  "H18D-7 >4096-byte ALPN failed: ok=%d st=%lu ext=%lu sz=%u",
+                  ok, (unsigned long)ap.ProtoNegoStatus, (unsigned long)ap.ProtoNegoExt, (unsigned)ap.ProtocolIdSize);
+            free(big);
+        }
+    }
+
+    /* 2c. ext_len == cbBuffer (4 bytes past end of cbBuffer!) right against PAGE_NOACCESS -> rejected cleanly */
+    {
+        BYTE *pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(pages != NULL, "VirtualAlloc alpn guard");
+        if (pages) {
+            DWORD oldp = 0;
+            VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &oldp);
+            BYTE *tail = pages + 4096 - 16;
+            put_le32(tail + 0, 16); /* bogus: 4 + 16 = 20 > cbBuffer(16)! */
+            put_le32(tail + 4, 2);
+            put_le16(tail + 8, 3);
+            tail[10] = 2; tail[11] = 'h'; tail[12] = '2';
+
+            BYTE good[13];
+            put_le32(good + 0, 9);
+            put_le32(good + 4, 2);
+            put_le16(good + 8, 3);
+            good[10] = 2; good[11] = 'h'; good[12] = '2';
+
+            MY_SEC_APP_PROTO ap;
+            int ok = run_alpn_handshake(&ccred, &scred, tail, 16, good, 13, &ap);
+            CHECK(ok && ap.ProtoNegoStatus != 1,
+                  "H18D-7 ext_len > cbBuffer-4 should not negotiate ALPN: ok=%d st=%lu",
+                  ok, (unsigned long)ap.ProtoNegoStatus);
+            VirtualFree(pages, 0, MEM_RELEASE);
+        }
+    }
+
+    FreeCredentialsHandle(&ccred);
+    FreeCredentialsHandle(&scred);
+}
+
+/* =========================================================================
+ * 3. H18D-12: WinHTTP HTTP/2 option 133 / 134 + H18D-10 4200 resp headers
+ * ========================================================================= */
+struct h2_srv_ctx {
+    SOCKET ls;
+    PCCERT_CONTEXT cert;
+    volatile LONG stop;
+};
+
+static int tls_send_plain(SOCKET cl, CtxtHandle *sctx, SecPkgContext_StreamSizes *ss, const BYTE *data, DWORD len)
+{
+    BYTE *buf = (BYTE *)malloc(ss->cbHeader + len + ss->cbTrailer);
+    if (!buf) return 0;
+    memcpy(buf + ss->cbHeader, data, len);
+    SecBuffer sb[4] = {
+        { ss->cbHeader, SECBUFFER_STREAM_HEADER, buf },
+        { len, SECBUFFER_DATA, buf + ss->cbHeader },
+        { ss->cbTrailer, SECBUFFER_STREAM_TRAILER, buf + ss->cbHeader + len },
+        { 0, SECBUFFER_EMPTY, NULL }
+    };
+    SecBufferDesc sbd = { SECBUFFER_VERSION, 4, sb };
+    SECURITY_STATUS st = EncryptMessage(sctx, 0, &sbd, 0);
+    int ok = (st == SEC_E_OK) && send_all_sock(cl, buf, sb[0].cbBuffer + sb[1].cbBuffer + sb[2].cbBuffer);
+    free(buf);
+    return ok;
+}
+
+static DWORD WINAPI h2_srv_thread(void *arg)
+{
+    struct h2_srv_ctx *c = (struct h2_srv_ctx *)arg;
+    SCHANNEL_CRED sc_cfg;
+    memset(&sc_cfg, 0, sizeof sc_cfg);
+    sc_cfg.dwVersion = SCHANNEL_CRED_VERSION;
+    sc_cfg.grbitEnabledProtocols = SP_PROT_TLS1_2_SERVER;
+    sc_cfg.cCreds = 1;
+    sc_cfg.paCred = &c->cert;
+    CredHandle scred = { 0, 0 };
+    TimeStamp ttl;
+    if (AcquireCredentialsHandleW(NULL, (WCHAR *)UNISP_NAME_W, SECPKG_CRED_INBOUND, NULL, &sc_cfg, NULL, NULL, &scred, &ttl) != SEC_E_OK)
+        return 1;
+
+    /* Server offers ALPN ["h2", "http/1.1"] */
+    BYTE alpn[22];
+    put_le32(alpn + 0, 18);
+    put_le32(alpn + 4, 2);
+    put_le16(alpn + 8, 12);
+    alpn[10] = 2; memcpy(alpn + 11, "h2", 2);
+    alpn[13] = 8; memcpy(alpn + 14, "http/1.1", 8);
+
+    while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(c->ls, &rfds);
+        struct timeval tv = { 0, 50000 };
+        if (select(0, &rfds, NULL, NULL, &tv) <= 0) continue;
+        SOCKET cl = accept(c->ls, NULL, NULL);
+        if (cl == INVALID_SOCKET) continue;
+        DWORD rto = 3000;
+        setsockopt(cl, SOL_SOCKET, SO_RCVTIMEO, (const char *)&rto, sizeof rto);
+
+        CtxtHandle sctx = { 0, 0 };
+        int have_s = 0, done = 0;
+        BYTE wire[16384], out_tok[16384], plain[16384];
+        DWORD wlen = 0, plen = 0;
+
+        while (!done && wlen < sizeof wire) {
+            int r = recv(cl, (char *)wire + wlen, (int)(sizeof wire - wlen), 0);
+            if (r <= 0) break;
+            wlen += (DWORD)r;
+            for (;;) {
+                SecBuffer inb[3] = {
+                    { wlen, SECBUFFER_TOKEN, wire },
+                    { 0, SECBUFFER_EMPTY, NULL },
+                    { 0, SECBUFFER_EMPTY, NULL }
+                };
+                SecBufferDesc ind = { SECBUFFER_VERSION, 2, inb };
+                if (!have_s) {
+                    inb[1].cbBuffer = sizeof alpn;
+                    inb[1].BufferType = SECBUFFER_APPLICATION_PROTOCOLS;
+                    inb[1].pvBuffer = alpn;
+                    ind.cBuffers = 3;
+                }
+                SecBuffer outb = { sizeof out_tok, SECBUFFER_TOKEN, out_tok };
+                SecBufferDesc outd = { SECBUFFER_VERSION, 1, &outb };
+                ULONG sattr = 0;
+                SECURITY_STATUS st = AcceptSecurityContext(
+                    &scred, have_s ? &sctx : NULL, &ind,
+                    ASC_REQ_CONFIDENTIALITY | ASC_REQ_STREAM,
+                    SECURITY_NATIVE_DREP, &sctx, &outd, &sattr, &ttl);
+                if (st == SEC_E_INCOMPLETE_MESSAGE) break;
+                if (st != SEC_E_OK && st != SEC_I_CONTINUE_NEEDED) { wlen = 0; goto close_cl; }
+                have_s = 1;
+                if (outb.cbBuffer > 0 && !send_all_sock(cl, out_tok, outb.cbBuffer)) goto close_cl;
+                DWORD extra = 0;
+                for (ULONG i = 0; i < ind.cBuffers; i++)
+                    if (inb[i].BufferType == SECBUFFER_EXTRA) extra = inb[i].cbBuffer;
+                if (extra && extra < wlen) { memmove(wire, wire + (wlen - extra), extra); wlen = extra; }
+                else wlen = 0;
+                if (st == SEC_E_OK) { done = 1; break; }
+                if (!wlen) break;
+            }
+        }
+        if (!done) goto close_cl;
+
+        MY_SEC_APP_PROTO ap;
+        memset(&ap, 0, sizeof ap);
+        QueryContextAttributesW(&sctx, SECPKG_ATTR_APPLICATION_PROTOCOL, &ap);
+        int is_h2 = (ap.ProtoNegoStatus == 1 && ap.ProtocolIdSize == 2 && memcmp(ap.ProtocolId, "h2", 2) == 0);
+        SecPkgContext_StreamSizes ss;
+        if (QueryContextAttributesW(&sctx, SECPKG_ATTR_STREAM_SIZES, &ss) != SEC_E_OK) goto close_cl;
+
+        if (is_h2) {
+            /* Send empty server SETTINGS frame immediately */
+            BYTE srv_settings[9] = { 0,0,0, 4, 0, 0,0,0,0 };
+            tls_send_plain(cl, &sctx, &ss, srv_settings, 9);
+        }
+
+        int replied = 0;
+        for (int tries = 0; tries < 20 && !replied; tries++) {
+            if (wlen == 0) {
+                int r = recv(cl, (char *)wire, sizeof wire, 0);
+                if (r <= 0) break;
+                wlen = (DWORD)r;
+            }
+            while (wlen > 0) {
+                SecBuffer db[4] = {
+                    { wlen, SECBUFFER_DATA, wire },
+                    { 0, SECBUFFER_EMPTY, NULL },
+                    { 0, SECBUFFER_EMPTY, NULL },
+                    { 0, SECBUFFER_EMPTY, NULL }
+                };
+                SecBufferDesc dbd = { SECBUFFER_VERSION, 4, db };
+                SECURITY_STATUS st = DecryptMessage(&sctx, &dbd, 0, NULL);
+                if (st == SEC_E_INCOMPLETE_MESSAGE) {
+                    int r = recv(cl, (char *)wire + wlen, (int)(sizeof wire - wlen), 0);
+                    if (r <= 0) goto close_cl;
+                    wlen += (DWORD)r;
+                    continue;
+                }
+                if (st != SEC_E_OK) goto close_cl;
+                DWORD extra = 0;
+                for (int i = 0; i < 4; i++) {
+                    if (db[i].BufferType == SECBUFFER_DATA && db[i].cbBuffer > 0) {
+                        DWORD take = db[i].cbBuffer;
+                        if (plen + take > sizeof plain) take = sizeof plain - plen;
+                        memcpy(plain + plen, db[i].pvBuffer, take);
+                        plen += take;
+                    } else if (db[i].BufferType == SECBUFFER_EXTRA) {
+                        extra = db[i].cbBuffer;
+                    }
+                }
+                if (extra && extra < wlen) { memmove(wire, wire + (wlen - extra), extra); wlen = extra; }
+                else wlen = 0;
+            }
+            if (is_h2) {
+                /* Wait for 24-byte client preface + a HEADERS frame (type=1) */
+                if (plen >= 24 && memcmp(plain, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24) == 0) {
+                    DWORD off = 24;
+                    while (off + 9 <= plen) {
+                        uint32_t flen = ((uint32_t)plain[off] << 16) | ((uint32_t)plain[off + 1] << 8) | plain[off + 2];
+                        BYTE ftype = plain[off + 3];
+                        BYTE fflags = plain[off + 4];
+                        uint32_t sid = (((uint32_t)plain[off + 5] & 0x7Fu) << 24) | ((uint32_t)plain[off + 6] << 16) |
+                                       ((uint32_t)plain[off + 7] << 8) | plain[off + 8];
+                        if (off + 9 + flen > plen) break;
+                        if (ftype == 4 && !(fflags & 1)) {
+                            BYTE ack[9] = { 0,0,0, 4, 1, 0,0,0,0 };
+                            tls_send_plain(cl, &sctx, &ss, ack, 9);
+                        } else if (ftype == 1 && sid != 0) {
+                            /* HEADERS (:status: 200 -> 0x88) + DATA ("h2ok", END_STREAM) */
+                            BYTE resp[23] = {
+                                0,0,1, 1, 0x04, (BYTE)(sid >> 24), (BYTE)(sid >> 16), (BYTE)(sid >> 8), (BYTE)sid,
+                                0x88,
+                                0,0,4, 0, 0x01, (BYTE)(sid >> 24), (BYTE)(sid >> 16), (BYTE)(sid >> 8), (BYTE)sid,
+                                'h','2','o','k'
+                            };
+                            tls_send_plain(cl, &sctx, &ss, resp, sizeof resp);
+                            replied = 1;
+                            break;
+                        }
+                        off += 9 + flen;
+                    }
+                }
+            } else {
+                if (plen >= 4 && memcmp(plain + plen - 4, "\r\n\r\n", 4) == 0) {
+                    const char *r11 = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nh1ok";
+                    tls_send_plain(cl, &sctx, &ss, (const BYTE *)r11, (DWORD)strlen(r11));
+                    replied = 1;
+                }
+            }
+        }
+        Sleep(30);
+close_cl:
+        if (have_s) DeleteSecurityContext(&sctx);
+        closesocket(cl);
+    }
+    FreeCredentialsHandle(&scred);
+    return 0;
+}
+
+struct many_hdr_ctx { SOCKET ls; volatile LONG stop; };
+static DWORD WINAPI many_hdr_srv(void *arg)
+{
+    struct many_hdr_ctx *c = (struct many_hdr_ctx *)arg;
+    while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+        fd_set rfds; FD_ZERO(&rfds); FD_SET(c->ls, &rfds);
+        struct timeval tv = { 0, 50000 };
+        if (select(0, &rfds, NULL, NULL, &tv) <= 0) continue;
+        SOCKET cl = accept(c->ls, NULL, NULL);
+        if (cl == INVALID_SOCKET) continue;
+        char req[1024];
+        if (recv(cl, req, sizeof req - 1, 0) > 0) {
+            const char *head = "HTTP/1.1 200 OK\r\n";
+            send_all_sock(cl, head, strlen(head));
+            char chunk[500];
+            for (int i = 0; i < 100; i++) memcpy(chunk + i * 5, "X:1\r\n", 5);
+            for (int j = 0; j < 42; j++) send_all_sock(cl, chunk, sizeof chunk);
+            const char *tail = "Content-Length: 2\r\n\r\nok";
+            send_all_sock(cl, tail, strlen(tail));
+        }
+        closesocket(cl);
+    }
+    return 0;
+}
+
+static void test_winhttp_h2_and_caps(PCCERT_CONTEXT cert)
+{
+    HMODULE wh = LoadLibraryA("winhttp.dll");
+    CHECK(wh != NULL, "LoadLibraryA(winhttp.dll)");
+    if (!wh) return;
+
+    typedef void *(WINAPI *fn_Open)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
+    typedef void *(WINAPI *fn_Conn)(void *, LPCWSTR, WORD, DWORD);
+    typedef void *(WINAPI *fn_Req)(void *, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR *, DWORD);
+    typedef BOOL  (WINAPI *fn_AddH)(void *, LPCWSTR, DWORD, DWORD);
+    typedef DWORD (WINAPI *fn_AddEx)(void *, DWORD, ULONGLONG, ULONGLONG, DWORD, const MY_WH_EXT_HEADER *);
+    typedef BOOL  (WINAPI *fn_SetOpt)(void *, DWORD, void *, DWORD);
+    typedef BOOL  (WINAPI *fn_QOpt)(void *, DWORD, void *, DWORD *);
+    typedef BOOL  (WINAPI *fn_Send)(void *, LPCWSTR, DWORD, void *, DWORD, DWORD, DWORD_PTR);
+    typedef BOOL  (WINAPI *fn_Recv)(void *, void *);
+    typedef BOOL  (WINAPI *fn_Read)(void *, void *, DWORD, DWORD *);
+    typedef BOOL  (WINAPI *fn_QHdr)(void *, DWORD, LPCWSTR, void *, DWORD *, DWORD *);
+    typedef BOOL  (WINAPI *fn_Close)(void *);
+    typedef BOOL  (WINAPI *fn_CreateUrl)(MY_WH_URL_COMPONENTSW *, DWORD, LPWSTR, DWORD *);
+
+    fn_Open pOpen = (fn_Open)(void *)GetProcAddress(wh, "WinHttpOpen");
+    fn_Conn pConn = (fn_Conn)(void *)GetProcAddress(wh, "WinHttpConnect");
+    fn_Req  pReq  = (fn_Req)(void *)GetProcAddress(wh, "WinHttpOpenRequest");
+    fn_AddH pAddH = (fn_AddH)(void *)GetProcAddress(wh, "WinHttpAddRequestHeaders");
+    fn_AddEx pAddEx = (fn_AddEx)(void *)GetProcAddress(wh, "WinHttpAddRequestHeadersEx");
+    fn_SetOpt pSetOpt = (fn_SetOpt)(void *)GetProcAddress(wh, "WinHttpSetOption");
+    fn_QOpt pQOpt = (fn_QOpt)(void *)GetProcAddress(wh, "WinHttpQueryOption");
+    fn_Send pSend = (fn_Send)(void *)GetProcAddress(wh, "WinHttpSendRequest");
+    fn_Recv pRecv = (fn_Recv)(void *)GetProcAddress(wh, "WinHttpReceiveResponse");
+    fn_Read pRead = (fn_Read)(void *)GetProcAddress(wh, "WinHttpReadData");
+    fn_QHdr pQHdr = (fn_QHdr)(void *)GetProcAddress(wh, "WinHttpQueryHeaders");
+    fn_Close pClose = (fn_Close)(void *)GetProcAddress(wh, "WinHttpCloseHandle");
+    fn_CreateUrl pCreateUrl = (fn_CreateUrl)(void *)GetProcAddress(wh, "WinHttpCreateUrl");
+
+    /* 3a. H18D-12: HTTP/2 over loopback TLS with option 133 -> option 134 == 1 */
+    unsigned short h2port = 0;
+    SOCKET h2ls = listen_loopback(&h2port);
+    CHECK(h2ls != INVALID_SOCKET, "listen_loopback h2");
+    if (h2ls != INVALID_SOCKET) {
+        struct h2_srv_ctx h2ctx = { h2ls, cert, 0 };
+        HANDLE th = CreateThread(NULL, 0, h2_srv_thread, &h2ctx, 0, NULL);
+
+        void *ses = pOpen(L"p135/1.0", 1 /* NO_PROXY */, NULL, NULL, 0);
+        DWORD proto = WINHTTP_PROTOCOL_FLAG_HTTP2;
+        CHECK(pSetOpt(ses, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &proto, sizeof proto),
+              "H18D-12 WinHttpSetOption(133, HTTP2) gle=%lu", GetLastError());
+        void *con = pConn(ses, L"127.0.0.1", h2port, 0);
+        void *rq = pReq(con, L"GET", L"/h2", NULL, NULL, NULL, 0x00800000u /* WINHTTP_FLAG_SECURE */);
+        DWORD sfl = 0x3300u; /* IGNORE_UNKNOWN_CA | DATE | CN | WRONG_USAGE */
+        pSetOpt(rq, 31 /* SECURITY_FLAGS */, &sfl, sizeof sfl);
+        BOOL ok = pSend(rq, NULL, 0, NULL, 0, 0, 0) && pRecv(rq, NULL);
+        CHECK(ok, "H18D-12 HTTP/2 request failed gle=%lu", GetLastError());
+        if (ok) {
+            DWORD used = 99, ulen = sizeof used;
+            CHECK(pQOpt(rq, WINHTTP_OPTION_HTTP_PROTOCOL_USED, &used, &ulen) && used == WINHTTP_PROTOCOL_FLAG_HTTP2,
+                  "H18D-12 option 134 expected 1 (HTTP2) got %lu gle=%lu", (unsigned long)used, GetLastError());
+            WCHAR ver[32] = {0}; DWORD vlen = sizeof ver;
+            CHECK(pQHdr(rq, 18 /* WINHTTP_QUERY_VERSION */, NULL, ver, &vlen, NULL) && wcscmp(ver, L"HTTP/2.0") == 0,
+                  "H18D-12 version expected HTTP/2.0 got '%ls'", ver);
+            char body[16] = {0}; DWORD got = 0;
+            CHECK(pRead(rq, body, sizeof body - 1, &got) && got == 4 && memcmp(body, "h2ok", 4) == 0,
+                  "H18D-12 body mismatch got=%lu '%s'", (unsigned long)got, body);
+        }
+        pClose(rq);
+        pClose(con);
+        pClose(ses);
+
+        /* Default session without option 133 -> stays HTTP/1.1, option 134 == 0 */
+        ses = pOpen(L"p135/1.0", 1, NULL, NULL, 0);
+        con = pConn(ses, L"127.0.0.1", h2port, 0);
+        rq = pReq(con, L"GET", L"/h1", NULL, NULL, NULL, 0x00800000u);
+        pSetOpt(rq, 31, &sfl, sizeof sfl);
+        ok = pSend(rq, NULL, 0, NULL, 0, 0, 0) && pRecv(rq, NULL);
+        CHECK(ok, "H18D-12 HTTP/1.1 default request failed gle=%lu", GetLastError());
+        if (ok) {
+            DWORD used = 99, ulen = sizeof used;
+            CHECK(pQOpt(rq, WINHTTP_OPTION_HTTP_PROTOCOL_USED, &used, &ulen) && used == 0,
+                  "H18D-12 HTTP/1.1 option 134 expected 0 got %lu", (unsigned long)used);
+            char body[16] = {0}; DWORD got = 0;
+            CHECK(pRead(rq, body, sizeof body - 1, &got) && got == 4 && memcmp(body, "h1ok", 4) == 0,
+                  "H18D-12 HTTP/1.1 body mismatch got=%lu '%s'", (unsigned long)got, body);
+        }
+        pClose(rq);
+        pClose(con);
+        pClose(ses);
+
+        InterlockedExchange(&h2ctx.stop, 1);
+        closesocket(h2ls);
+        WaitForSingleObject(th, 5000);
+        CloseHandle(th);
+    }
+
+    /* 3b. H18D-10 (http.cpp): 4200 normal response headers (<64 KiB max_resp_hdr) succeed */
+    unsigned short mport = 0;
+    SOCKET mls = listen_loopback(&mport);
+    if (mls != INVALID_SOCKET) {
+        struct many_hdr_ctx mctx = { mls, 0 };
+        HANDLE th = CreateThread(NULL, 0, many_hdr_srv, &mctx, 0, NULL);
+        void *ses = pOpen(L"p135/1.0", 1, NULL, NULL, 0);
+        void *con = pConn(ses, L"127.0.0.1", mport, 0);
+        void *rq = pReq(con, L"GET", L"/many", NULL, NULL, NULL, 0);
+        BOOL ok = pSend(rq, NULL, 0, NULL, 0, 0, 0) && pRecv(rq, NULL);
+        CHECK(ok, "H18D-10 4200 response headers failed gle=%lu", GetLastError());
+        pClose(rq); pClose(con); pClose(ses);
+        InterlockedExchange(&mctx.stop, 1);
+        closesocket(mls);
+        WaitForSingleObject(th, 5000);
+        CloseHandle(th);
+    }
+
+    /* 3c. H18D-10 (winhttp.cpp): WinHttpAddRequestHeadersEx 70000 headers + 17 MiB AddRequestHeaders + 17 MiB CreateUrl */
+    {
+        void *ses = pOpen(L"p135/1.0", 1, NULL, NULL, 0);
+        void *con = pConn(ses, L"127.0.0.1", 80, 0);
+        void *rq = pReq(con, L"GET", L"/", NULL, NULL, NULL, 0);
+        DWORD cnt = 70000u;
+        MY_WH_EXT_HEADER *arr = (MY_WH_EXT_HEADER *)calloc(cnt, sizeof *arr);
+        if (arr && rq) {
+            for (DWORD i = 0; i < cnt; i++) { arr[i].name = "X-A"; arr[i].value = "1"; }
+            DWORD r = pAddEx(rq, 0x20000000u, 0, 0, cnt, arr);
+            CHECK(r == 0, "H18D-10 WinHttpAddRequestHeadersEx 70000 failed r=%lu", (unsigned long)r);
+            free(arr);
+        }
+        /* 17 MiB header via WinHttpAddRequestHeaders */
+        DWORD big_chars = (17u << 20);
+        WCHAR *big_w = (WCHAR *)malloc((big_chars + 16) * sizeof(WCHAR));
+        if (big_w && rq) {
+            memcpy(big_w, L"X-Big: ", 7 * sizeof(WCHAR));
+            for (DWORD i = 7; i < big_chars; i++) big_w[i] = L'a';
+            big_w[big_chars] = 0;
+            CHECK(pAddH(rq, big_w, big_chars, 0x20000000u),
+                  "H18D-10 WinHttpAddRequestHeaders 17M chars failed gle=%lu", GetLastError());
+
+            /* 17 MiB path component in WinHttpCreateUrl (size query) */
+            big_w[0] = L'/';
+            MY_WH_URL_COMPONENTSW uc;
+            memset(&uc, 0, sizeof uc);
+            uc.dwStructSize = sizeof uc;
+            uc.nScheme = 1;
+            uc.lpszHostName = (LPWSTR)L"example.com";
+            uc.dwHostNameLength = 11;
+            uc.nPort = 80;
+            uc.lpszUrlPath = big_w;
+            uc.dwUrlPathLength = big_chars;
+            DWORD need = 0;
+            SetLastError(0);
+            BOOL cu = pCreateUrl(&uc, 0, NULL, &need);
+            CHECK(!cu && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need > big_chars,
+                  "H18D-10 WinHttpCreateUrl 17M path failed: ok=%d gle=%lu need=%lu",
+                  cu, GetLastError(), (unsigned long)need);
+            free(big_w);
+        }
+        if (rq) pClose(rq);
+        if (con) pClose(con);
+        if (ses) pClose(ses);
+    }
+    FreeLibrary(wh);
+}
+
+/* =========================================================================
+ * 4. H18D-10 + H18D-11: WinINet caps & >=300s / INFINITE timeouts
+ * ========================================================================= */
+struct ftp_srv_ctx { SOCKET ls; volatile LONG stop; };
+
+static DWORD WINAPI ftp_srv_thread(void *arg)
+{
+    struct ftp_srv_ctx *c = (struct ftp_srv_ctx *)arg;
+    while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+        fd_set rfds; FD_ZERO(&rfds); FD_SET(c->ls, &rfds);
+        struct timeval tv = { 0, 50000 };
+        if (select(0, &rfds, NULL, NULL, &tv) <= 0) continue;
+        SOCKET cl = accept(c->ls, NULL, NULL);
+        if (cl == INVALID_SOCKET) continue;
+        send_all_sock(cl, "220 p135-ftp\r\n", 14);
+        SOCKET dls = INVALID_SOCKET;
+        char line[512];
+        for (;;) {
+            int r = recv(cl, line, sizeof line - 1, 0);
+            if (r <= 0) break;
+            line[r] = 0;
+            if (!strncmp(line, "USER", 4)) send_all_sock(cl, "331 ok\r\n", 8);
+            else if (!strncmp(line, "PASS", 4)) send_all_sock(cl, "230 ok\r\n", 8);
+            else if (!strncmp(line, "TYPE", 4)) send_all_sock(cl, "200 ok\r\n", 8);
+            else if (!strncmp(line, "PWD", 3)) send_all_sock(cl, "257 \"/\"\r\n", 9);
+            else if (!strncmp(line, "PASV", 4)) {
+                if (dls != INVALID_SOCKET) closesocket(dls);
+                unsigned short dp = 0;
+                dls = listen_loopback(&dp);
+                char pb[64];
+                snprintf(pb, sizeof pb, "227 Entering Passive Mode (127,0,0,1,%u,%u)\r\n", dp >> 8, dp & 255);
+                send_all_sock(cl, pb, strlen(pb));
+            } else if (!strncmp(line, "LIST", 4)) {
+                send_all_sock(cl, "150 list\r\n", 10);
+                SOCKET dcl = (dls != INVALID_SOCKET) ? accept(dls, NULL, NULL) : INVALID_SOCKET;
+                if (dcl != INVALID_SOCKET) {
+                    /* Send > 8 MiB (~8.6 MiB): 38000 lines * ~235 bytes + final sentinel entry */
+                    char blk[240 * 64];
+                    char one[240];
+                    int ol = snprintf(one, sizeof one,
+                        "-rw-r--r-- 1 u g 100 Jan 01 00:00 "
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt\r\n");
+                    for (int k = 0; k < 64; k++) memcpy(blk + k * ol, one, (size_t)ol);
+                    for (int b = 0; b < 600; b++) {
+                        if (!send_all_sock(dcl, blk, (size_t)(ol * 64))) break;
+                    }
+                    const char *tail = "-rw-r--r-- 1 u g 42 Jan 01 00:00 z_last_9mib.bin\r\n";
+                    send_all_sock(dcl, tail, strlen(tail));
+                    closesocket(dcl);
+                }
+                send_all_sock(cl, "226 done\r\n", 10);
+            } else if (!strncmp(line, "QUIT", 4)) {
+                send_all_sock(cl, "221 bye\r\n", 9);
+                break;
+            } else {
+                send_all_sock(cl, "200 ok\r\n", 8);
+            }
+        }
+        if (dls != INVALID_SOCKET) closesocket(dls);
+        closesocket(cl);
+    }
+    return 0;
+}
+
+static DWORD WINAPI gopher_srv_thread(void *arg)
+{
+    struct ftp_srv_ctx *c = (struct ftp_srv_ctx *)arg;
+    while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+        fd_set rfds; FD_ZERO(&rfds); FD_SET(c->ls, &rfds);
+        struct timeval tv = { 0, 50000 };
+        if (select(0, &rfds, NULL, NULL, &tv) <= 0) continue;
+        SOCKET cl = accept(c->ls, NULL, NULL);
+        if (cl == INVALID_SOCKET) continue;
+        char req[256];
+        recv(cl, req, sizeof req - 1, 0);
+        /* Send > 8 MiB (~8.6 MiB) Gopher menu + final sentinel item */
+        char one[920];
+        one[0] = '0';
+        memset(one + 1, 'd', 400);
+        one[401] = '\t';
+        one[402] = '/';
+        memset(one + 403, 's', 400);
+        int ol = 803 + snprintf(one + 803, sizeof one - 803, "\t127.0.0.1\t70\r\n");
+        for (int i = 0; i < 11000; i++) {
+            if (!send_all_sock(cl, one, (size_t)ol)) break;
+        }
+        const char *tail = "0z_last_gopher_9mib\t/sentinel\t127.0.0.1\t70\r\n.\r\n";
+        send_all_sock(cl, tail, strlen(tail));
+        closesocket(cl);
+    }
+    return 0;
+}
+
+static void test_wininet_caps_and_timeouts(void)
+{
+    HMODULE wi = GetModuleHandleA("wininet.dll");
+    if (!wi) wi = LoadLibraryA("wininet.dll");
+    typedef DWORD (WINAPI *fn_CheckExist)(const WCHAR **, DWORD, BOOL *);
+    fn_CheckExist pCheckExist = wi ? (fn_CheckExist)(void *)GetProcAddress(wi, "UrlCacheCheckEntriesExist") : NULL;
+
+    /* 4a. H18D-10: PER_CONNECTION_OPTION with 4097 options succeeds */
+    HINTERNET ses = InternetOpenA("p135-inet", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
+    CHECK(ses != NULL, "InternetOpenA");
+    if (ses) {
+        const DWORD cnt = 4097;
+        INTERNET_PER_CONN_OPTIONA *opts = (INTERNET_PER_CONN_OPTIONA *)calloc(cnt, sizeof *opts);
+        if (opts) {
+            for (DWORD i = 0; i < cnt; i++) opts[i].dwOption = INTERNET_PER_CONN_FLAGS;
+            INTERNET_PER_CONN_OPTION_LISTA list;
+            memset(&list, 0, sizeof list);
+            list.dwSize = sizeof list;
+            list.dwOptionCount = cnt;
+            list.pOptions = opts;
+            DWORD sz = sizeof list;
+            BOOL ok = InternetQueryOptionA(ses, INTERNET_OPTION_PER_CONNECTION_OPTION, &list, &sz);
+            CHECK(ok && opts[cnt - 1].Value.dwValue == PROXY_TYPE_DIRECT,
+                  "H18D-10 PER_CONNECTION_OPTION 4097 failed ok=%d gle=%lu", ok, GetLastError());
+            free(opts);
+        }
+    }
+
+    /* 4b. H18D-10: UrlCacheCheckEntriesExist with 70000 entries succeeds */
+    if (pCheckExist) {
+        const DWORD cnt = 70000;
+        const WCHAR **urls = (const WCHAR **)malloc(cnt * sizeof(WCHAR *));
+        BOOL *exist = (BOOL *)malloc(cnt * sizeof(BOOL));
+        if (urls && exist) {
+            for (DWORD i = 0; i < cnt; i++) urls[i] = L"http://nonexistent-p135.invalid/x";
+            DWORD r = pCheckExist(urls, cnt, exist);
+            CHECK(r == 0 && exist[0] == FALSE && exist[cnt - 1] == FALSE,
+                  "H18D-10 UrlCacheCheckEntriesExist 70000 failed r=%lu", (unsigned long)r);
+        }
+        free(urls);
+        free(exist);
+    }
+
+    /* 4c. H18D-10: InternetCreateUrlA with 17 MiB path component succeeds (size query) */
+    {
+        DWORD big_n = (17u << 20);
+        char *big_a = (char *)malloc(big_n + 1);
+        if (big_a) {
+            big_a[0] = '/';
+            memset(big_a + 1, 'p', big_n - 1);
+            big_a[big_n] = 0;
+            URL_COMPONENTSA uc;
+            memset(&uc, 0, sizeof uc);
+            uc.dwStructSize = sizeof uc;
+            uc.nScheme = INTERNET_SCHEME_HTTP;
+            uc.lpszHostName = (char *)"example.com";
+            uc.dwHostNameLength = 11;
+            uc.nPort = 80;
+            uc.lpszUrlPath = big_a;
+            uc.dwUrlPathLength = big_n;
+            DWORD need = 0;
+            SetLastError(0);
+            BOOL ok = InternetCreateUrlA(&uc, 0, NULL, &need);
+            CHECK(!ok && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need > big_n,
+                  "H18D-10 InternetCreateUrlA 17M path failed ok=%d gle=%lu need=%lu",
+                  ok, GetLastError(), (unsigned long)need);
+            free(big_a);
+        }
+    }
+
+    /* 4d. H18D-10 + H18D-11: FTP >8 MiB listing + >=300000ms and INFINITE timeouts */
+    unsigned short fport = 0;
+    SOCKET fls = listen_loopback(&fport);
+    if (fls != INVALID_SOCKET && ses) {
+        struct ftp_srv_ctx fctx = { fls, 0 };
+        HANDLE th = CreateThread(NULL, 0, ftp_srv_thread, &fctx, 0, NULL);
+
+        DWORD t300 = 300000u;
+        DWORD tinf = 0xFFFFFFFFu;
+        CHECK(InternetSetOptionA(ses, INTERNET_OPTION_CONNECT_TIMEOUT, &t300, sizeof t300), "set connect 300s");
+        CHECK(InternetSetOptionA(ses, INTERNET_OPTION_RECEIVE_TIMEOUT, &tinf, sizeof tinf), "set recv INFINITE");
+        CHECK(InternetSetOptionA(ses, INTERNET_OPTION_SEND_TIMEOUT, &t300, sizeof t300), "set send 300s");
+
+        HINTERNET conn = InternetConnectA(ses, "127.0.0.1", fport, "u", "p", INTERNET_SERVICE_FTP, INTERNET_FLAG_PASSIVE, 0);
+        CHECK(conn != NULL, "H18D-10/11 FTP InternetConnectA failed gle=%lu", GetLastError());
+        if (conn) {
+            WIN32_FIND_DATAA fd;
+            HINTERNET fh = FtpFindFirstFileA(conn, NULL, &fd, 0, 0);
+            CHECK(fh != NULL, "H18D-10 FtpFindFirstFileA >8MiB failed gle=%lu", GetLastError());
+            int found_last = 0;
+            DWORD count = 0;
+            if (fh) {
+                do {
+                    count++;
+                    if (strcmp(fd.cFileName, "z_last_9mib.bin") == 0) found_last = 1;
+                } while (InternetFindNextFileA(fh, &fd));
+                InternetCloseHandle(fh);
+            }
+            CHECK(found_last == 1 && count > 38000,
+                  "H18D-10 FtpFindFirstFileA truncated at 8 MiB: count=%lu found_last=%d",
+                  (unsigned long)count, found_last);
+            InternetCloseHandle(conn);
+        }
+        InterlockedExchange(&fctx.stop, 1);
+        closesocket(fls);
+        WaitForSingleObject(th, 5000);
+        CloseHandle(th);
+    }
+
+    /* 4e. H18D-10: Gopher >8 MiB menu not truncated */
+    unsigned short gport = 0;
+    SOCKET gls = listen_loopback(&gport);
+    if (gls != INVALID_SOCKET && ses) {
+        struct ftp_srv_ctx gctx = { gls, 0 };
+        HANDLE th = CreateThread(NULL, 0, gopher_srv_thread, &gctx, 0, NULL);
+        HINTERNET gconn = InternetConnectA(ses, "127.0.0.1", gport, NULL, NULL, INTERNET_SERVICE_GOPHER, 0, 0);
+        CHECK(gconn != NULL, "H18D-10 Gopher InternetConnectA failed gle=%lu", GetLastError());
+        if (gconn) {
+            GOPHER_FIND_DATAA gd;
+            HINTERNET gh = GopherFindFirstFileA(gconn, NULL, NULL, &gd, 0, 0);
+            CHECK(gh != NULL, "H18D-10 GopherFindFirstFileA >8MiB failed gle=%lu", GetLastError());
+            int found_last = 0;
+            DWORD count = 0;
+            if (gh) {
+                do {
+                    count++;
+                    if (strcmp(gd.DisplayString, "z_last_gopher_9mib") == 0) found_last = 1;
+                } while (InternetFindNextFileA(gh, &gd));
+                InternetCloseHandle(gh);
+            }
+            CHECK(found_last == 1 && count > 11000,
+                  "H18D-10 GopherFindFirstFileA truncated at 8 MiB: count=%lu found_last=%d",
+                  (unsigned long)count, found_last);
+            InternetCloseHandle(gconn);
+        }
+        InterlockedExchange(&gctx.stop, 1);
+        closesocket(gls);
+        WaitForSingleObject(th, 5000);
+        CloseHandle(th);
+    }
+
+    if (ses) InternetCloseHandle(ses);
+}
+
+int main(void)
+{
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+
+    test_odbc_env_attr();
+
+    PCCERT_CONTEXT cert = make_self_signed_cert();
+    CHECK(cert != NULL, "make_self_signed_cert");
+    if (cert) {
+        test_schannel_alpn(cert);
+        test_winhttp_h2_and_caps(cert);
+        CertFreeCertificateContext(cert);
+    }
+    test_wininet_caps_and_timeouts();
+
+    WSACleanup();
+    printf("test_p135_netodbc_1440: %d checks, %d failures\n", g_checks, g_fails);
+    if (g_fails) return 1;
+    printf("TEST_P135_NETODBC_1440 OK\n");
+    return 0;
+}

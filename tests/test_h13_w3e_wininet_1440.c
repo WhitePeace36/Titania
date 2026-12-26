@@ -115,26 +115,26 @@ static void test_h13c7_uc2_blobs(HMODULE hInet)
     r = pUpdate(NULL, url, NULL, 16);
     CHECK(r == ERROR_INVALID_PARAMETER, "UrlCacheUpdateEntryExtraData NULL expected 87 got %lu", r);
 
-    /* 2. Oversized blob (> 64 MiB cap) on sparse VirtualAlloc mapping -> ERROR_NOT_ENOUGH_MEMORY */
+    /* 2. >64 MiB blob on sparse VirtualAlloc mapping succeeds without artificial 64 MiB cap (SIB-ALIM-6) */
     const DWORD over_cap = (64u << 20) + 4096u;
     BYTE *big = (BYTE *)VirtualAlloc(NULL, over_cap, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     CHECK(big != NULL, "VirtualAlloc(64MiB+4K) failed gle=%lu", GetLastError());
     if (big) {
+        big[0] = 0xAB;
+        big[over_cap - 1] = 0xCD;
         SetLastError(0);
         ok = pCommit(L"http://h13c7.example.invalid/huge", 1, ft, ft, big, over_cap);
-        CHECK(!ok && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
-              "CommitUrlCacheEntryBinaryBlob >64MiB expected FALSE/8 got ok=%d gle=%lu",
-              ok, GetLastError());
+        CHECK(ok, "CommitUrlCacheEntryBinaryBlob >64MiB expected TRUE got ok=%d gle=%lu", ok, GetLastError());
 
         r = pUpdate(NULL, url, big, over_cap);
-        CHECK(r == ERROR_NOT_ENOUGH_MEMORY,
-              "UrlCacheUpdateEntryExtraData >64MiB expected 8 got %lu", r);
+        CHECK(r == 0, "UrlCacheUpdateEntryExtraData >64MiB expected 0 got %lu", r);
 
-        /* Verify existing blob was untouched after rejected update */
-        out_len = sizeof(out);
-        ok = pGet(url, NULL, NULL, NULL, NULL, out, &out_len);
-        CHECK(ok && out_len == sizeof(payload2) && memcmp(out, payload2, sizeof(payload2)) == 0,
-              "existing blob corrupted after rejected >64MiB update");
+        /* Verify stored >64 MiB blob length is preserved */
+        out_len = 0;
+        SetLastError(0);
+        ok = pGet(url, NULL, NULL, NULL, NULL, NULL, &out_len);
+        CHECK(!ok && GetLastError() == ERROR_INSUFFICIENT_BUFFER && out_len == over_cap,
+              "GetUrlCacheEntryBinaryBlob >64MiB size query ok=%d gle=%lu len=%lu", ok, GetLastError(), out_len);
 
         VirtualFree(big, 0, MEM_RELEASE);
     }
@@ -230,18 +230,17 @@ static void test_h13c9_per_conn_option(void)
               "QueryOptionA at cap=4096 failed ok=%d err=%lu gle=%lu",
               ok, list.dwOptionError, GetLastError());
 
-        /* 2. Over cap (4097) MUST fail with ERROR_NOT_ENOUGH_MEMORY for both Query & Set (A & W) */
+        /* 2. 4097 options succeeds without artificial 4096 cap for both Query & Set (A & W) (H18D-10) */
         list.dwOptionCount = over_cap;
         sz = sizeof(list);
         SetLastError(0);
         ok = InternetQueryOptionA(ses, INTERNET_OPTION_PER_CONNECTION_OPTION, &list, &sz);
-        CHECK(!ok && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
-              "QueryOptionA over_cap expected FALSE/8 got ok=%d gle=%lu", ok, GetLastError());
+        CHECK(ok && list.dwOptionError == 0 && opts[over_cap - 1].Value.dwValue == PROXY_TYPE_DIRECT,
+              "QueryOptionA over_cap expected TRUE got ok=%d gle=%lu", ok, GetLastError());
 
         SetLastError(0);
         ok = InternetSetOptionA(ses, INTERNET_OPTION_PER_CONNECTION_OPTION, &list, sizeof(list));
-        CHECK(!ok && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
-              "SetOptionA over_cap expected FALSE/8 got ok=%d gle=%lu", ok, GetLastError());
+        CHECK(ok, "SetOptionA over_cap expected TRUE got ok=%d gle=%lu", ok, GetLastError());
 
         INTERNET_PER_CONN_OPTION_LISTW listw;
         memset(&listw, 0, sizeof(listw));
@@ -251,13 +250,12 @@ static void test_h13c9_per_conn_option(void)
         sz = sizeof(listw);
         SetLastError(0);
         ok = InternetQueryOptionW(ses, INTERNET_OPTION_PER_CONNECTION_OPTION, &listw, &sz);
-        CHECK(!ok && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
-              "QueryOptionW over_cap expected FALSE/8 got ok=%d gle=%lu", ok, GetLastError());
+        CHECK(ok && listw.dwOptionError == 0 && opts[over_cap - 1].Value.dwValue == PROXY_TYPE_DIRECT,
+              "QueryOptionW over_cap expected TRUE got ok=%d gle=%lu", ok, GetLastError());
 
         SetLastError(0);
         ok = InternetSetOptionW(ses, INTERNET_OPTION_PER_CONNECTION_OPTION, &listw, sizeof(listw));
-        CHECK(!ok && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
-              "SetOptionW over_cap expected FALSE/8 got ok=%d gle=%lu", ok, GetLastError());
+        CHECK(ok, "SetOptionW over_cap expected TRUE got ok=%d gle=%lu", ok, GetLastError());
 
         /* 3. Integer overflow dwOptionCount -> ERROR_INVALID_PARAMETER */
         list.dwOptionCount = 0x40000000u;

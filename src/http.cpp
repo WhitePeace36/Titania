@@ -844,10 +844,7 @@ struct ChunkTrack {
         auto it = map.find(r);
         if (it != map.end() && it->second.chunked) {
             auto &e = it->second.ends;
-            if (e.empty() || end_off > e.back()) {
-                if (e.size() >= 4096) e.back() = end_off;
-                else e.push_back(end_off);
-            }
+            if (e.empty() || end_off > e.back()) e.push_back(end_off);
         }
         pthread_mutex_unlock(&mu);
     }
@@ -901,11 +898,62 @@ struct RespTmoMap {
     }
 };
 RespTmoMap &resp_tmo() { static RespTmoMap *p = new RespTmoMap; return *p; }
+struct HttpProtoMap {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    struct Entry { DWORD enabled = 0; DWORD used = 0; };
+    std::unordered_map<const tt_http_req *, Entry> map;
+    void set_enabled(const tt_http_req *r, DWORD flags)
+    {
+        pthread_mutex_lock(&mu);
+        if (flags) map[r] = { flags, 0 };
+        else map.erase(r);
+        pthread_mutex_unlock(&mu);
+    }
+    DWORD get_enabled(const tt_http_req *r)
+    {
+        pthread_mutex_lock(&mu);
+        auto it = map.find(r);
+        DWORD v = it == map.end() ? 0u : it->second.enabled;
+        pthread_mutex_unlock(&mu);
+        return v;
+    }
+    void set_used(const tt_http_req *r, DWORD used)
+    {
+        pthread_mutex_lock(&mu);
+        auto it = map.find(r);
+        if (it != map.end()) it->second.used = used;
+        else if (used) map[r] = { 0u, used };
+        pthread_mutex_unlock(&mu);
+    }
+    DWORD get_used(const tt_http_req *r)
+    {
+        pthread_mutex_lock(&mu);
+        auto it = map.find(r);
+        DWORD v = it == map.end() ? 0u : it->second.used;
+        pthread_mutex_unlock(&mu);
+        return v;
+    }
+    void erase(const tt_http_req *r)
+    {
+        pthread_mutex_lock(&mu);
+        map.erase(r);
+        pthread_mutex_unlock(&mu);
+    }
+};
+HttpProtoMap &http_proto() { static HttpProtoMap *p = new HttpProtoMap; return *p; }
 } // namespace
 
 void tt_http_set_resp_timeout(tt_http_req *r, long ms)
 {
     if (r) resp_tmo().set(r, ms);
+}
+void tt_http_set_http_protocols(tt_http_req *r, DWORD flags)
+{
+    if (r) http_proto().set_enabled(r, flags);
+}
+DWORD tt_http_protocol_used(const tt_http_req *r)
+{
+    return r ? http_proto().get_used(r) : 0u;
 }
 
 tt_http_req::tt_http_req() { pthread_mutex_init(&start_mu, nullptr); pthread_mutex_init(&mu, nullptr); pthread_cond_init(&cv, nullptr); }
@@ -914,6 +962,7 @@ tt_http_req::~tt_http_req()
     tt_http_stop(this);
     chunk_track().reset(this);
     resp_tmo().erase(this);
+    http_proto().erase(this);
     if (ws_curl) { ws_curl_cleanup((CURL *)ws_curl); cu.slist_free_all((curl_slist *)ws_hdrs); }   /* an upgrade nobody completed */
     box_unref(ws_box); ws_box = nullptr;
     share_unref(ws_share); ws_share = nullptr;
@@ -1174,18 +1223,15 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
             char *eff = nullptr;
             cu.easy_getinfo(((xfer *)u)->h, CURLINFO_EFFECTIVE_URL, &eff);
             if (eff) r->effective_url = eff;   /* after redirects: the URL this response came from */
+            long hv = 0;
+            cu.easy_getinfo(((xfer *)u)->h, CURLINFO_HTTP_VERSION, &hv);
+            http_proto().set_used(r, (hv == CURL_HTTP_VERSION_2_0 || r->version == "HTTP/2.0") ? 0x1u : 0u);
             r->last_data_ms = now_ms();
             if (auth_wait) r->auth_wait = true;
             else { r->headers_done = true; r->sent = true; pthread_cond_broadcast(&r->cv); }
         }
     } else {
         xfer *x = (xfer *)u;
-        if (x->hdr_lines >= 4096 || r->resp.size() >= 4096) {
-            r->err = TT_HTTP_PROTOCOL;
-            r->errtext = "too many response headers";
-            pthread_mutex_unlock(&r->mu);
-            return 0;
-        }
         x->hdr_lines++;
         size_t c = line.find(':');
         std::string sc_val;
@@ -1853,7 +1899,10 @@ void transfer_one(tt_http_req *r)
     cu.easy_setopt(h, CURLOPT_ERRORBUFFER, errbuf);
     cu.easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
     if (cu_version >= 0x075700) cu.easy_setopt(h, CURLOPT_QUICK_EXIT, 1L);   /* see multi_new */
-    cu.easy_setopt(h, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
+    DWORD proto_flags = http_proto().get_enabled(r);
+    http_proto().set_used(r, 0u);
+    cu.easy_setopt(h, CURLOPT_HTTP_VERSION,
+                   (!r->websocket && (proto_flags & 0x1u)) ? (long)CURL_HTTP_VERSION_2TLS : (long)CURL_HTTP_VERSION_1_1);
     cu.easy_setopt(h, CURLOPT_HTTPHEADER, hl);
     cu.easy_setopt(h, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
     cu.easy_setopt(h, CURLOPT_HEADERFUNCTION, on_header); cu.easy_setopt(h, CURLOPT_HEADERDATA, &x);
@@ -1957,7 +2006,12 @@ void transfer_one(tt_http_req *r)
     if (x.hop_hl) cu.easy_setopt(h, CURLOPT_HTTPHEADER, hl);
     cu.slist_free_all(x.hop_hl);
     char *eff = nullptr;
-    if (early_err == TT_HTTP_OK) cu.easy_getinfo(h, CURLINFO_EFFECTIVE_URL, &eff);
+    if (early_err == TT_HTTP_OK) {
+        cu.easy_getinfo(h, CURLINFO_EFFECTIVE_URL, &eff);
+        long hv = 0;
+        cu.easy_getinfo(h, CURLINFO_HTTP_VERSION, &hv);
+        if (hv == CURL_HTTP_VERSION_2_0) http_proto().set_used(r, 0x1u);
+    }
     pthread_mutex_lock(&r->mu);
     if (eff) r->effective_url = eff;
     if (r->auth_wait) { r->auth_wait = false; r->headers_done = true; }   /* a final 401/407 without a body */

@@ -1571,6 +1571,7 @@ static WINAPI SQLRETURN tt_SQLSetEnvAttr(SQLHENV EnvironmentHandle, SQLINTEGER A
 static WINAPI SQLRETURN tt_SQLGetEnvAttr(SQLHENV EnvironmentHandle, SQLINTEGER Attribute, SQLPOINTER Value, SQLINTEGER BufferLength, SQLINTEGER *StringLength)
 {
     (void)BufferLength;
+    (void)StringLength;
     SQLUINTEGER out = 0;
     bool no_handle = false;
     {
@@ -1598,11 +1599,7 @@ static WINAPI SQLRETURN tt_SQLGetEnvAttr(SQLHENV EnvironmentHandle, SQLINTEGER A
     if (Value && !tt_probe_write(Value, sizeof(SQLUINTEGER))) {
         return no_handle ? SQL_ERROR_ : push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
     }
-    if (StringLength && !tt_probe_write(StringLength, sizeof(SQLINTEGER))) {
-        return no_handle ? SQL_ERROR_ : push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-    }
     if (Value) memcpy(Value, &out, sizeof(out));
-    if (StringLength) *StringLength = static_cast<SQLINTEGER>(sizeof(SQLUINTEGER));
     return SQL_SUCCESS_;
 }
 

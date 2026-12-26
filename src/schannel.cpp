@@ -951,10 +951,10 @@ static std::string capture_current_sam_user()
     if (ott && gti && las && ott((HANDLE)(intptr_t)-2, 0x0008 /* TOKEN_QUERY */, TRUE, &tok)) {
         DWORD need = 0;
         gti(tok, 1 /* TokenUser */, nullptr, 0, &need);
-        if (need >= sizeof(void *) && need <= 4096) {
-            std::vector<uint8_t> tb(need);
-            if (gti(tok, 1, tb.data(), need, &need)) {
-                void *sid = *(void **)tb.data();
+        if (need >= sizeof(void *)) {
+            tt::guest_array<uint8_t, 512> tb(need);
+            if (tb.p && gti(tok, 1, tb.p, need, &need)) {
+                void *sid = *(void **)tb.p;
                 char uname[256] = {}, dname[256] = {};
                 DWORD ul = sizeof uname, dl = sizeof dname, use = 0;
                 if (sid && las(nullptr, sid, uname, &ul, dname, &dl, &use)) {
@@ -968,12 +968,12 @@ static std::string capture_current_sam_user()
     }
     auto ex = (ex_t)tt_builtin_lookup("secur32", "GetUserNameExA");
     ULONG n = 0;
-    if (ex && !ex(2 /* NameSamCompatible */, nullptr, &n) && n > 0 && n <= 512) {
-        std::string s(n, '\0');
-        if (ex(2, s.data(), &n)) {
-            if (!s.empty() && s.back() == '\0') s.pop_back();
+    if (ex && !ex(2 /* NameSamCompatible */, nullptr, &n) && n > 0) {
+        tt::guest_array<char, 256> s(n);
+        if (s.p && ex(2, s.p, &n)) {
+            size_t slen = strnlen(s.p, n);
             tt_set_last_error(saved_err);
-            return s;
+            return std::string(s.p, slen);
         }
     }
     tt_set_last_error(saved_err);
@@ -1002,15 +1002,21 @@ static int parse_winnt_auth_id(const void *auth, std::string *out_user, bool *ou
     if (!(id.Flags & 3u /* SEC_WINNT_AUTH_IDENTITY_ANSI | SEC_WINNT_AUTH_IDENTITY_UNICODE */)) return -1;
     bool unicode = (id.Flags & 2u /* SEC_WINNT_AUTH_IDENTITY_UNICODE */) != 0;
     auto rd_str = [&](const void *p, ULONG len) -> std::string {
-        if (!p || !len || len > 512) return {};
+        if (!p || !len) return {};
         if (unicode) {
-            if (!tt_mem_readable(p, (size_t)len * sizeof(WCHAR))) return {};
-            std::vector<WCHAR> w(len + 1, 0);
-            memcpy(w.data(), p, (size_t)len * sizeof(WCHAR));
-            return u8(w.data());
+            size_t bytes = 0, wcnt = 0;
+            if (!tt::checked_mul((size_t)len, sizeof(WCHAR), &bytes) || !tt::checked_add((size_t)len, (size_t)1, &wcnt) ||
+                !tt_mem_readable(p, bytes))
+                return {};
+            tt::guest_array<WCHAR, 256> w(wcnt);
+            if (!w.p || !tt_peek_copy(w.p, p, bytes)) return {};
+            w.p[len] = 0;
+            return u8(w.p);
         }
         if (!tt_mem_readable(p, len)) return {};
-        return std::string((const char *)p, len);
+        tt::guest_array<char, 256> a(len);
+        if (!a.p || !tt_peek_copy(a.p, p, len)) return {};
+        return std::string(a.p, len);
     };
     std::string u = rd_str(id.User, id.UserLength);
     std::string d = rd_str(id.Domain, id.DomainLength);
@@ -1031,23 +1037,38 @@ inline void wr_le32(uint8_t *p, uint32_t v) { tt_wr32_le(p, v); }
 
 static bool extract_alpn_list(SecBufferDesc *in, std::vector<uint8_t> *out)
 {
-    SecBuffer *ab = find(in, SECBUFFER_APPLICATION_PROTOCOLS);
-    if (!ab || !ab->pvBuffer || ab->cbBuffer < 10 || ab->cbBuffer > 4096 || !tt_mem_readable(ab->pvBuffer, ab->cbBuffer))
-        return false;
-    const uint8_t *p = (const uint8_t *)ab->pvBuffer;
+    SecBufSnap s;
+    if (!snap_bufdesc(in, s, false)) return false;
+    int ai = snap_find(s, SECBUFFER_APPLICATION_PROTOCOLS);
+    if (ai < 0) return false;
+    const SecBuffer ab = s.bufs[ai];
+    if (!ab.pvBuffer || ab.cbBuffer < 10) return false;
+    tt::guest_array<uint8_t, 512> copy(ab.cbBuffer);
+    if (!copy.p || !copy.read(ab.pvBuffer, ab.cbBuffer)) return false;
+    const uint8_t *p = copy.p;
     uint32_t ext_len = rd_le32(p);
-    uint32_t ext_type = rd_le32(p + 4);
-    uint16_t list_len = rd_le16(p + 8);
-    if (ext_type != 2u /* ALPN */ || !list_len || 10u + list_len > ab->cbBuffer || ext_len > ab->cbBuffer) return false;
-    const uint8_t *list = p + 10;
-    size_t pos = 0;
-    while (pos < list_len) {
-        uint8_t len = list[pos];
-        if (!len || pos + 1u + len > list_len) return false;
-        pos += 1u + len;
+    if (ext_len < 6u || ext_len > ab.cbBuffer - 4u) return false;
+    size_t end = 4u + (size_t)ext_len;
+    size_t off = 4u;
+    while (off + 6u <= end) {
+        uint32_t ext_type = rd_le32(p + off);
+        uint16_t list_len = rd_le16(p + off + 4u);
+        if ((size_t)list_len > end - (off + 6u)) return false;
+        if (ext_type == 2u /* SecApplicationProtocolNegotiationExt_ALPN */) {
+            if (!list_len) return false;
+            const uint8_t *list = p + off + 6u;
+            size_t pos = 0;
+            while (pos < list_len) {
+                uint8_t len = list[pos];
+                if (!len || pos + 1u + len > list_len) return false;
+                pos += 1u + len;
+            }
+            out->assign(list, list + list_len);
+            return true;
+        }
+        off += 6u + (size_t)list_len;
     }
-    out->assign(list, list + list_len);
-    return true;
+    return false;
 }
 
 static int alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen,
@@ -1590,7 +1611,7 @@ SECURITY_STATUS ntlm_read_in_token(SecBufferDesc *in, const uint8_t **ptr, size_
     int ti = snap_find(s, SECBUFFER_TOKEN);
     if (ti < 0) return SEC_E_INVALID_TOKEN;
     const SecBuffer tin = s.bufs[ti];
-    if (!tin.pvBuffer || !tin.cbBuffer || tin.cbBuffer > 65536 || !tt_mem_readable(tin.pvBuffer, tin.cbBuffer))
+    if (!tin.pvBuffer || !tin.cbBuffer || !tt_mem_readable(tin.pvBuffer, tin.cbBuffer))
         return SEC_E_INVALID_TOKEN;
     *ptr = (const uint8_t *)tin.pvBuffer;
     *len = tin.cbBuffer;
@@ -4049,20 +4070,25 @@ static WINAPI SECURITY_STATUS tt_ExportSecurityContext(SecHandle *h, ULONG fFlag
     size_t total = 0;
     {
         CtxLock l(c.get());
-        std::vector<uint8_t> sess_der;
-        auto wipe_der = [&]() { if (!sess_der.empty()) explicit_bzero(sess_der.data(), sess_der.size()); };
+        std::unique_ptr<uint8_t[]> sess_der;
+        size_t sess_len = 0;
+        auto wipe_der = [&]() { if (sess_der && sess_len) explicit_bzero(sess_der.get(), sess_len); };
         if (SSL_SESSION *s = SSL_get1_session(c->ssl)) {
             int n = i2d_SSL_SESSION(s, nullptr);
-            if (n > 0 && n <= 65536) {
-                sess_der.resize((size_t)n);
-                unsigned char *p = sess_der.data();
-                if (i2d_SSL_SESSION(s, &p) != n) { wipe_der(); sess_der.clear(); }
+            if (n > 0) {
+                sess_der.reset(new (std::nothrow) uint8_t[(size_t)n]);
+                if (sess_der) {
+                    sess_len = (size_t)n;
+                    unsigned char *p = sess_der.get();
+                    if (i2d_SSL_SESSION(s, &p) != n) { wipe_der(); sess_der.reset(); sess_len = 0; }
+                }
             }
             SSL_SESSION_free(s);
         }
-        if (c->target.size() > 4096) { wipe_der(); return SEC_E_INTERNAL_ERROR; }
+        if (c->target.size() > UINT32_MAX || sess_len > UINT32_MAX) { wipe_der(); return SEC_E_INTERNAL_ERROR; }
         total = sizeof(ExportedCtxHdr);
-        if (!tt::checked_add(total, c->target.size(), &total) || !tt::checked_add(total, sess_der.size(), &total)) {
+        if (!tt::checked_add(total, c->target.size(), &total) || !tt::checked_add(total, sess_len, &total) ||
+            total > UINT32_MAX) {
             wipe_der();
             return SEC_E_INSUFFICIENT_MEMORY;
         }
@@ -4076,13 +4102,13 @@ static WINAPI SECURITY_STATUS tt_ExportSecurityContext(SecHandle *h, ULONG fFlag
         hdr.max_ver = c->max_ver;
         hdr.flags = (c->manual ? 1u : 0u) | (c->no_reconnect ? 2u : 0u) | c->revocation;
         hdr.target_len = (uint32_t)c->target.size();
-        hdr.sess_len = (uint32_t)sess_der.size();
+        hdr.sess_len = (uint32_t)sess_len;
         memcpy(hdr.sign_key, c->sign_key, sizeof hdr.sign_key);
         memcpy(blob, &hdr, sizeof hdr);
         explicit_bzero(&hdr, sizeof hdr);
         size_t off = sizeof hdr;
         if (!c->target.empty()) { memcpy(blob + off, c->target.data(), c->target.size()); off += c->target.size(); }
-        if (!sess_der.empty()) { memcpy(blob + off, sess_der.data(), sess_der.size()); off += sess_der.size(); }
+        if (sess_len) { memcpy(blob + off, sess_der.get(), sess_len); off += sess_len; }
         wipe_der();
     }
     pPackedContext->pvBuffer = blob;
@@ -4101,8 +4127,7 @@ static SECURITY_STATUS import_context_impl(const std::string &pkg, SecBuffer *pP
     if (!pPackedContext || !tt_mem_readable(pPackedContext, sizeof(SecBuffer))) return SEC_E_INVALID_TOKEN;
     SecBuffer sb = {};
     if (!tt_peek_copy(&sb, pPackedContext, sizeof(sb))) return SEC_E_INVALID_TOKEN;
-    constexpr size_t MAX_EXPORTED_CTX = sizeof(ExportedCtxHdr) + 4096u + 65536u;
-    if (!sb.pvBuffer || sb.cbBuffer < sizeof(ExportedCtxHdr) || sb.cbBuffer > MAX_EXPORTED_CTX ||
+    if (!sb.pvBuffer || sb.cbBuffer < sizeof(ExportedCtxHdr) ||
         !tt_mem_readable(sb.pvBuffer, sb.cbBuffer))
         return SEC_E_INVALID_TOKEN;
 
@@ -4124,10 +4149,9 @@ static SECURITY_STATUS import_context_impl(const std::string &pkg, SecBuffer *pP
         wipe_hdr();
         return SEC_E_INVALID_TOKEN;
     }
-    if (hdr.target_len > 4096 || hdr.sess_len > 65536) { wipe_hdr(); return SEC_E_INVALID_TOKEN; }
     size_t need = sizeof(ExportedCtxHdr);
     if (!tt::checked_add(need, (size_t)hdr.target_len, &need) || !tt::checked_add(need, (size_t)hdr.sess_len, &need) ||
-        need > sb.cbBuffer) {
+        need != sb.cbBuffer || (sizeof(long) < 8 && hdr.sess_len > (uint32_t)LONG_MAX)) {
         wipe_hdr();
         return SEC_E_INVALID_TOKEN;
     }
@@ -4668,18 +4692,21 @@ static WINAPI void tt_SspiZeroAuthIdentity(void *auth_id)
         if (!tt_mem_writable(auth_id, sizeof(SspiAuthIdEx1))) return;
         SspiAuthIdEx1 *h = (SspiAuthIdEx1 *)auth_id;
         size_t unit = (h->Flags & SSPI_ID_UNICODE) ? sizeof(WCHAR) : 1u;
-        if (h->Password && h->PasswordLength > 0 && h->PasswordLength <= 32768) {
-            size_t sz = (size_t)h->PasswordLength * unit;
-            if (tt_mem_writable(h->Password, sz)) explicit_bzero(h->Password, sz);
+        size_t sz = 0;
+        if (h->Password && h->PasswordLength > 0 && tt::checked_mul((size_t)h->PasswordLength, unit, &sz) &&
+            tt_mem_writable(h->Password, sz)) {
+            explicit_bzero(h->Password, sz);
         }
         h->PasswordLength = 0;
         return;
     }
     if (tt_mem_readable(auth_id, sizeof(SspiAuthIdLegacy))) {
         SspiAuthIdLegacy *h = (SspiAuthIdLegacy *)auth_id;
-        if (h->Password && h->PasswordLength > 0 && h->PasswordLength <= 32768) {
-            size_t sz = (size_t)h->PasswordLength * ((h->Flags & SSPI_ID_UNICODE) ? sizeof(WCHAR) : 1u);
-            if (tt_mem_writable(h->Password, sz)) explicit_bzero(h->Password, sz);
+        size_t sz = 0;
+        if (h->Password && h->PasswordLength > 0 &&
+            tt::checked_mul((size_t)h->PasswordLength, (h->Flags & SSPI_ID_UNICODE) ? sizeof(WCHAR) : 1u, &sz) &&
+            tt_mem_writable(h->Password, sz)) {
+            explicit_bzero(h->Password, sz);
         }
     }
 }

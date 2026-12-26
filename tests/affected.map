@@ -16475,3 +16475,10 @@ src/wic_codecs.cpp                   ^test_h18_gdipa19_1440\b
 src/p2_inst_ext.cpp                  ^test_h18_gdipa19_1440\b
 src/dwrite_analysis.cpp              ^test_h18_gdipa19_1440\b
 tests/test_h18_gdipa19_1440.c        ^test_h18_gdipa19_1440\b
+# test_p135_netodbc_1440: Push-135 Network & ODBC (H18D-7/10/11/12 + Golden-Red #5)
+src/schannel.cpp                     ^test_p135_netodbc_1440\b
+src/http.cpp                         ^test_p135_netodbc_1440\b
+src/winhttp.cpp                      ^test_p135_netodbc_1440\b
+src/wininet.cpp                      ^test_p135_netodbc_1440\b
+src/odbc32.cpp                       ^test_p135_netodbc_1440\b
+tests/test_p135_netodbc_1440.c       ^test_p135_netodbc_1440\b

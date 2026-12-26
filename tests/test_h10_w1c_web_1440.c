@@ -359,18 +359,21 @@ static void test_h10w3_winhttp(void)
         DWORD r = pAddEx(hReq, 0x20000000u /* WINHTTP_ADDREQ_FLAG_ADD */, 0, 0, 1, &okHdr);
         CHECK(r == 0, "H10W-3 normal AddRequestHeadersEx failed: %lu", (unsigned long)r);
 
-        /* count > 65536 rejected cleanly */
+        /* count=70000 succeeds without artificial 65536 cap (H18D-10) */
         DWORD bigCnt = 70000u;
         WH_EXT_HEADER *arr = (WH_EXT_HEADER *)calloc(bigCnt, sizeof(WH_EXT_HEADER));
         if (arr) {
             for (DWORD i = 0; i < bigCnt; i++) { arr[i].name = "X-A"; arr[i].value = "1"; }
             r = pAddEx(hReq, 0x20000000u, 0, 0, bigCnt, arr);
-            CHECK(r == ERROR_NOT_ENOUGH_MEMORY || r == ERROR_INVALID_PARAMETER,
-                  "H10W-3 count=70000 expected cap error, got %lu", (unsigned long)r);
+            CHECK(r == 0, "H10W-3 count=70000 expected 0, got %lu", (unsigned long)r);
             free(arr);
         }
 
-        /* 600 headers x 32000 bytes (~19.2 MiB > 16 MiB cap) rejected cleanly */
+        /* Integer overflow count (0x40000000) still rejected cleanly with ERROR_INVALID_PARAMETER */
+        r = pAddEx(hReq, 0x20000000u, 0, 0, 0x40000000u, &okHdr);
+        CHECK(r == ERROR_INVALID_PARAMETER, "H10W-3 overflow count expected 87, got %lu", (unsigned long)r);
+
+        /* 600 headers x 32000 bytes (~19.2 MiB) succeeds without artificial 16 MiB cap (H18D-10) */
         char *bigVal = (char *)malloc(32001);
         WH_EXT_HEADER *arr2 = (WH_EXT_HEADER *)calloc(600, sizeof(WH_EXT_HEADER));
         if (bigVal && arr2) {
@@ -378,8 +381,7 @@ static void test_h10w3_winhttp(void)
             bigVal[32000] = '\0';
             for (int i = 0; i < 600; i++) { arr2[i].name = "X-Big"; arr2[i].value = bigVal; }
             r = pAddEx(hReq, 0x20000000u, 0, 0, 600, arr2);
-            CHECK(r == ERROR_NOT_ENOUGH_MEMORY || r == ERROR_INVALID_PARAMETER,
-                  "H10W-3 19MiB combined expected cap error, got %lu", (unsigned long)r);
+            CHECK(r == 0, "H10W-3 19MiB combined expected 0, got %lu", (unsigned long)r);
         }
         free(arr2);
         free(bigVal);

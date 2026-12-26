@@ -243,12 +243,12 @@ static void test_http_hdr(void)
     CHECK(!ok && gle == 12152, "H7P-2 4200 colon-less lines should fail 12152 (got ok=%d gle=%lu)", ok, gle);
     pClose(rq);
 
-    /* 1d. 4200 normal headers (< 64 KiB total) must be rejected by 4096-line cap (12152) */
+    /* 1d. 4200 normal headers (< 64 KiB max_resp_hdr) succeed without artificial 4096-line cap */
     rq = pReq(con, L"GET", L"/many", NULL, NULL, NULL, 0);
     SetLastError(0);
     ok = pSend(rq, NULL, 0, NULL, 0, 0, 0) && pRecv(rq, NULL);
     gle = GetLastError();
-    CHECK(!ok && gle == 12152, "H7P-2 4200 headers should fail 12152 (got ok=%d gle=%lu)", ok, gle);
+    CHECK(ok, "H7P-2 4200 headers (<64 KiB max_resp_hdr) should succeed (got ok=%d gle=%lu)", ok, gle);
     pClose(rq);
 
     /* 1e. Normalized line expansion past max_resp_hdr must be rejected (12152) */

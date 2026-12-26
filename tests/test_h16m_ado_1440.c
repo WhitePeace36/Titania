@@ -177,18 +177,23 @@ static void test_h16m16_odbc_getenvattr(void *noacc)
     unsigned long val = 0;
     long slen = 0x12345678L;
     short rc = pGet(henv, 200, &val, sizeof(val), &slen);
-    CHECK(rc == 0 && val == 3 && slen == 4,
-          "H16M-16: SQLGetEnvAttr rc=%d val=%lu slen=%ld (expected 0, 3, 4)", rc, val, slen);
+    /* Win11 26100 & ODBC spec: integer attributes ignore StringLengthPtr completely. */
+    CHECK(rc == 0 && val == 3 && slen == 0x12345678L,
+          "H16M-16: SQLGetEnvAttr rc=%d val=%lu slen=0x%lx (expected 0, 3, untouched)", rc, val, (unsigned long)slen);
 
-    /* Value == NULL with valid StringLength still writes sizeof(SQLINTEGER)=4 */
+    /* Value == NULL with valid StringLength leaves StringLength untouched */
     slen = -1;
     rc = pGet(henv, 200, NULL, 0, &slen);
-    CHECK(rc == 0 && slen == 4, "H16M-16: SQLGetEnvAttr(Value=NULL) rc=%d slen=%ld (expected 0, 4)", rc, slen);
+    CHECK(rc == 0 && slen == -1, "H16M-16: SQLGetEnvAttr(Value=NULL) rc=%d slen=%ld (expected 0, -1)", rc, slen);
 
-    /* Unwritable StringLength -> SQL_ERROR + HY009 */
+    /* Unwritable StringLength is ignored for integer attributes -> SQL_SUCCESS */
     val = 0xDEADBEEFu;
     rc = pGet(henv, 200, &val, sizeof(val), (long *)noacc);
-    CHECK(rc == -1 /* SQL_ERROR */, "H16M-16: SQLGetEnvAttr(noacc StringLength) rc=%d (expected -1)", rc);
+    CHECK(rc == 0 && val == 3, "H16M-16: SQLGetEnvAttr(noacc StringLength) rc=%d val=%lu (expected 0, 3)", rc, val);
+
+    /* Unwritable Value -> SQL_ERROR + HY009 */
+    rc = pGet(henv, 200, noacc, sizeof(val), &slen);
+    CHECK(rc == -1 /* SQL_ERROR */, "H16M-16: SQLGetEnvAttr(noacc Value) rc=%d (expected -1)", rc);
     unsigned char state[8] = {0};
     long native_err = 0;
     unsigned char msg[128] = {0};
@@ -199,13 +204,15 @@ static void test_h16m16_odbc_getenvattr(void *noacc)
         CHECK(0, "H16M-16: SQLGetDiagRecA failed after HY009");
     }
 
-    /* NULL handle + SQL_ATTR_CONNECTION_POOLING (201) */
+    /* NULL handle + SQL_ATTR_CONNECTION_POOLING (201): ignores StringLength, probes Value */
     slen = 0x11223344L;
     val = 99;
     rc = pGet(NULL, 201, &val, sizeof(val), &slen);
-    CHECK(rc == 0 && slen == 4, "H16M-16: SQLGetEnvAttr(NULL, POOLING) rc=%d slen=%ld", rc, slen);
+    CHECK(rc == 0 && slen == 0x11223344L, "H16M-16: SQLGetEnvAttr(NULL, POOLING) rc=%d slen=0x%lx", rc, (unsigned long)slen);
     rc = pGet(NULL, 201, &val, sizeof(val), (long *)noacc);
-    CHECK(rc == -1, "H16M-16: SQLGetEnvAttr(NULL, POOLING, noacc) rc=%d (expected -1)", rc);
+    CHECK(rc == 0, "H16M-16: SQLGetEnvAttr(NULL, POOLING, noacc slen) rc=%d (expected 0)", rc);
+    rc = pGet(NULL, 201, noacc, sizeof(val), &slen);
+    CHECK(rc == -1, "H16M-16: SQLGetEnvAttr(NULL, POOLING, noacc Value) rc=%d (expected -1)", rc);
 
     pFree(1, henv);
 }

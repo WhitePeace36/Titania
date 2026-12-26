@@ -32,6 +32,7 @@ DWORD tt_ws_query_close(tt_ws_conn *c, USHORT *status, std::string &reason);    
 #include "util/fnv1a.h"
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/http_url.h"
 #include "util/unwind_undo.h"
 #include "util/http_verb.h"
@@ -285,7 +286,7 @@ LastRespState get_last_resp()
 struct inet;
 void unref(inet *h);
 int ftp_close_data_unlocked(inet *file_h, bool forced_abort);
-constexpr size_t MAX_TABLE_ENTRIES = 16384;
+int tcp_timeout_ms(long v, long fallback = 15000);
 inline bool has_crlf(const std::string &s)
 {
     return s.find('\r') != std::string::npos || s.find('\n') != std::string::npos;
@@ -495,21 +496,88 @@ std::string a8(const char *s, int n = -1)
     tt::AU u(b.c_str());
     return u.c_str();
 }
-bool safe_a8(const char *s, std::string &out, size_t max_len = 8192)
+bool w_to_u8_fallible(const WCHAR *w, size_t n, std::string &out, bool *oom = nullptr)
+{
+    if (oom) *oom = false;
+    out.clear();
+    if (!w || !n) return true;
+    tt::TryBuf tb;
+    constexpr size_t CHUNK = 65536;
+    WCHAR *tmp = (WCHAR *)malloc((CHUNK + 1) * sizeof(WCHAR));
+    if (!tmp) { if (oom) *oom = true; return false; }
+    size_t off = 0;
+    while (off < n) {
+        size_t take = (n - off) < CHUNK ? (n - off) : CHUNK;
+        if (!tt_peek_copy(tmp, w + off, take * sizeof(WCHAR))) { free(tmp); return false; }
+        if (off + take < n && tmp[take - 1] >= 0xD800 && tmp[take - 1] <= 0xDBFF) {
+            if (!tt_peek_copy(tmp + take, w + off + take, sizeof(WCHAR))) { free(tmp); return false; }
+            take++;
+        }
+        char *s = tt_w2u(tmp, (int)take);
+        if (!s) { free(tmp); if (oom) *oom = true; return false; }
+        bool ok = tb.append(s, strlen(s));
+        free(s);
+        if (!ok) { free(tmp); if (oom) *oom = true; return false; }
+        off += take;
+    }
+    free(tmp);
+    if (!tb.size()) return true;
+    void *probe = malloc(tb.size() + 1);
+    if (!probe) { if (oom) *oom = true; return false; }
+    free(probe);
+    out.assign(tb.data(), tb.size());
+    return true;
+}
+bool a_to_a8_fallible(const char *s, size_t n, std::string &out, bool *oom = nullptr)
+{
+    if (oom) *oom = false;
+    out.clear();
+    if (!s || !n) return true;
+    tt::TryBuf tb;
+    constexpr size_t CHUNK = 65536;
+    char *tmp = (char *)malloc(CHUNK);
+    if (!tmp) { if (oom) *oom = true; return false; }
+    size_t off = 0;
+    while (off < n) {
+        size_t take = (n - off) < CHUNK ? (n - off) : CHUNK;
+        if (!tt_peek_copy(tmp, s + off, take)) { free(tmp); return false; }
+        std::string piece = a8(tmp, (int)take);
+        if (!tb.append(piece.data(), piece.size())) { free(tmp); if (oom) *oom = true; return false; }
+        off += take;
+    }
+    free(tmp);
+    if (!tb.size()) return true;
+    void *probe = malloc(tb.size() + 1);
+    if (!probe) { if (oom) *oom = true; return false; }
+    free(probe);
+    out.assign(tb.data(), tb.size());
+    return true;
+}
+bool a_raw_fallible(const char *s, size_t n, std::string &out, bool *oom = nullptr)
+{
+    if (oom) *oom = false;
+    out.clear();
+    if (!s || !n) return true;
+    void *probe = malloc(n + 1);
+    if (!probe) { if (oom) *oom = true; return false; }
+    free(probe);
+    out.resize(n);
+    if (!tt_peek_copy(out.data(), s, n)) { out.clear(); return false; }
+    return true;
+}
+bool safe_a8(const char *s, std::string &out, size_t /*max_len*/ = 0)
 {
     if (!s) { out.clear(); return true; }
     size_t n = 0;
-    if (!tt_safe_strnlen(s, 1, max_len, &n)) return false;
-    out = a8(s, (int)n);
-    return true;
+    if (!tt_peek_len(s, &n)) return false;
+    return a_to_a8_fallible(s, n, out);
 }
-bool safe_u8(const WCHAR *w, std::string &out, size_t max_len = 8192)
+bool safe_u8(const WCHAR *w, std::string &out, size_t /*max_len*/ = 0)
 {
     if (!w) { out.clear(); return true; }
     size_t n = 0;
-    if (!tt_safe_wcsnlen(w, max_len, &n)) return false;
-    out = u8(w, (int)n);
-    return true;
+    if (!tt_peek_len(w, &n)) return false;
+    return w_to_u8_fallible(w, n, out);
 }
 /* a user name or password for a tt_wipe'd string: as safe_a8 and safe_u8, and no copy stays behind */
 template <class C> bool safe_secret(const C *p, std::string &out)
@@ -945,8 +1013,8 @@ int tcp_connect_host(const std::string &host, WORD port, long connect_ms, long r
         tt_set_last_error(ERROR_INTERNET_NAME_NOT_RESOLVED);
         return -1;
     }
-    int ms = (connect_ms > 0 && connect_ms < 300000) ? (int)connect_ms : 15000;
-    int rcv_ms = (recv_ms > 0 && recv_ms < 300000) ? (int)recv_ms : ms;
+    int ms = tcp_timeout_ms(connect_ms, 15000);
+    (void)recv_ms;
     int fd = -1;
     bool aborted = false;
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
@@ -987,7 +1055,6 @@ int tcp_connect_host(const std::string &host, WORD port, long connect_ms, long r
     }
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl >= 0 && (fl & O_NONBLOCK)) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
-    (void)rcv_ms;
     return fd;
 }
 
@@ -998,23 +1065,27 @@ uint64_t tcp_mono_ns()
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-int tcp_timeout_ms(long v, long fallback = 15000)
+int tcp_timeout_ms(long v, long fallback)
 {
-    if (v > 0 && v < 300000) return (int)v;
-    return (fallback > 0 && fallback < 300000) ? (int)fallback : 15000;
+    uint32_t u = (uint32_t)v;
+    if (u == 0xFFFFFFFFu) return -1;
+    if (u > 0) return u > (uint32_t)INT_MAX ? INT_MAX : (int)u;
+    uint32_t fb = (uint32_t)fallback;
+    if (fb == 0xFFFFFFFFu) return -1;
+    return fb > 0 ? (fb > (uint32_t)INT_MAX ? INT_MAX : (int)fb) : 15000;
 }
 
 int inet_send_timeout_ms(const inet *h)
 {
     if (!h) return 15000;
-    long v = h->send_ms > 0 ? h->send_ms : h->connect_ms;
+    long v = h->send_ms != 0 ? h->send_ms : h->connect_ms;
     return tcp_timeout_ms(v, 15000);
 }
 
 int inet_recv_timeout_ms(const inet *h)
 {
     if (!h) return 15000;
-    long v = h->recv_ms > 0 ? h->recv_ms : h->connect_ms;
+    long v = h->recv_ms != 0 ? h->recv_ms : h->connect_ms;
     return tcp_timeout_ms(v, 15000);
 }
 
@@ -1032,6 +1103,10 @@ bool tcp_send_all(int fd, const void *data, size_t len, int timeout_ms = 15000)
         }
         if (w == 0) return false;
         if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) return false;
+        if (timeout_ms < 0) {
+            if (tt_poll_fd_eintr(fd, POLLOUT, -1) <= 0) return false;
+            continue;
+        }
         uint64_t now = tcp_mono_ns();
         if (!dl) dl = now + (uint64_t)(timeout_ms > 0 ? timeout_ms : 15000) * 1000000ull;
         if (now >= dl) { errno = ETIMEDOUT; return false; }
@@ -1049,6 +1124,10 @@ ssize_t tcp_recv_some(int fd, void *buf, size_t len, int flags, int timeout_ms)
         ssize_t r = recv(fd, buf, len, flags | MSG_DONTWAIT);
         if (r >= 0) return r;
         if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) return -1;
+        if (timeout_ms < 0) {
+            if (tt_poll_fd_eintr(fd, POLLIN, -1) <= 0) return -1;
+            continue;
+        }
         uint64_t now = tcp_mono_ns();
         if (!dl) dl = now + (uint64_t)(timeout_ms > 0 ? timeout_ms : 15000) * 1000000ull;
         if (now >= dl) { errno = ETIMEDOUT; return -1; }
@@ -1541,27 +1620,42 @@ static BOOL add_headers(void *r, const std::string &text, DWORD mod)
 static WINAPI BOOL tt_HttpAddRequestHeadersW(HANDLE r, const WCHAR *hd, DWORD n, DWORD mod)
 {
     if (!hd || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (n != (DWORD)-1 && (n > (16u << 20) || !tt_mem_readable(hd, (size_t)n * sizeof(WCHAR)))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
-    }
     size_t slen = 0;
-    if (n == (DWORD)-1 && !tt_safe_cwcsnlen(hd, 16u << 20, &slen)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    if (n == (DWORD)-1) {
+        if (!tt_peek_len(hd, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    } else {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) || !tt_mem_readable(hd, bytes)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+        }
+        slen = n;
     }
-    if (!*hd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return add_headers(r, u8(hd, n == (DWORD)-1 ? -1 : (int)n), mod);
+    if (!slen || !*hd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::string htext;
+    bool oom = false;
+    if (!w_to_u8_fallible(hd, slen, htext, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    return add_headers(r, htext, mod);
 }
 static WINAPI BOOL tt_HttpAddRequestHeadersA(HANDLE r, const char *hd, DWORD n, DWORD mod)
 {
     if (!get(r, K_REQUEST)) return FALSE;
-    if (hd && n != (DWORD)-1 && (n > (16u << 20) || !tt_mem_readable(hd, n))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
-    }
     size_t slen = 0;
-    if (hd && n == (DWORD)-1 && !tt_safe_cstrnlen(hd, 16u << 20, &slen)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    if (hd) {
+        if (n == (DWORD)-1) {
+            if (!tt_peek_len(hd, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        } else {
+            if (n && !tt_mem_readable(hd, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            slen = n;
+        }
     }
-    return add_headers(r, araw(hd, n == (DWORD)-1 ? -1 : (int)n), mod);
+    std::string htext;
+    bool oom = false;
+    if (hd && slen && !a_raw_fallible(hd, slen, htext, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    return add_headers(r, htext, mod);
 }
 
 static BOOL send_request(void *r, const std::string &hdrs, const void *opt, DWORD optlen)
@@ -1575,34 +1669,51 @@ static BOOL send_request(void *r, const std::string &hdrs, const void *opt, DWOR
 static WINAPI BOOL tt_HttpSendRequestW(HANDLE r, const WCHAR *hd, DWORD n, void *opt, DWORD optlen)
 {
     if (!get(r, K_REQUEST)) return FALSE;
-    if (hd && n != (DWORD)-1 && (n > (16u << 20) || !tt_mem_readable(hd, (size_t)n * sizeof(WCHAR)))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
-    }
     size_t slen = 0;
-    if (hd && n == (DWORD)-1 && !tt_safe_cwcsnlen(hd, 16u << 20, &slen)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    if (hd) {
+        if (n == (DWORD)-1) {
+            if (!tt_peek_len(hd, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        } else {
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) || (bytes && !tt_mem_readable(hd, bytes))) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+            }
+            slen = n;
+        }
     }
     if (optlen) {
         if (!opt) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (!tt_mem_readable(opt, optlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
-    return send_request(r, u8(hd, n == (DWORD)-1 || !hd ? -1 : (int)n), opt, optlen);
+    std::string htext;
+    bool oom = false;
+    if (hd && slen && !w_to_u8_fallible(hd, slen, htext, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    return send_request(r, htext, opt, optlen);
 }
 static WINAPI BOOL tt_HttpSendRequestA(HANDLE r, const char *hd, DWORD n, void *opt, DWORD optlen)
 {
     if (!get(r, K_REQUEST)) return FALSE;
-    if (hd && n != (DWORD)-1 && (n > (16u << 20) || !tt_mem_readable(hd, n))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
-    }
     size_t slen = 0;
-    if (hd && n == (DWORD)-1 && !tt_safe_cstrnlen(hd, 16u << 20, &slen)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    if (hd) {
+        if (n == (DWORD)-1) {
+            if (!tt_peek_len(hd, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        } else {
+            if (n && !tt_mem_readable(hd, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            slen = n;
+        }
     }
     if (optlen) {
         if (!opt) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (!tt_mem_readable(opt, optlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
-    return send_request(r, araw(hd, n == (DWORD)-1 || !hd ? -1 : (int)n), opt, optlen);
+    std::string htext;
+    bool oom = false;
+    if (hd && slen && !a_raw_fallible(hd, slen, htext, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    return send_request(r, htext, opt, optlen);
 }
 
 /* HttpSendRequestEx / InternetWriteFile / HttpEndRequest: a body written in pieces */
@@ -1621,14 +1732,19 @@ template <class C> static BOOL send_ex(void *r, inet_buffers<C> *in)
             DWORD hlen = in_copy.dwHeadersLength;
             size_t slen = 0;
             if (hlen == 0 || hlen == (DWORD)-1) {
-                bool ok = sizeof(C) == 1 ? tt_safe_cstrnlen((const char *)in_copy.lpcszHeader, 16u << 20, &slen)
-                                         : tt_safe_cwcsnlen((const WCHAR *)in_copy.lpcszHeader, 16u << 20, &slen);
-                if (!ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-            } else if (hlen > (16u << 20) || !tt_mem_readable(in_copy.lpcszHeader, (size_t)hlen * sizeof(C))) {
-                tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+                if (!tt_peek_len(in_copy.lpcszHeader, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            } else {
+                size_t bytes = 0;
+                if (!tt::checked_mul((size_t)hlen, sizeof(C), &bytes) || !tt_mem_readable(in_copy.lpcszHeader, bytes)) {
+                    tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+                }
+                slen = hlen;
             }
-            hd = sizeof(C) == 1 ? araw((const char *)in_copy.lpcszHeader, (hlen == 0 || hlen == (DWORD)-1) ? -1 : (int)hlen)
-                                : u8((const WCHAR *)in_copy.lpcszHeader, (hlen == 0 || hlen == (DWORD)-1) ? -1 : (int)hlen);
+            bool oom = false;
+            bool ok = true;
+            if constexpr (sizeof(C) == 1) ok = a_raw_fallible((const char *)in_copy.lpcszHeader, slen, hd, &oom);
+            else ok = w_to_u8_fallible((const WCHAR *)in_copy.lpcszHeader, slen, hd, &oom);
+            if (!ok) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE; }
         }
         if (in_copy.dwBufferLength) {
             if (!in_copy.lpvBuffer) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -2280,7 +2396,6 @@ template <class C> static std::string per_conn_name(const PerConnOptionList_ &li
     return n;
 }
 
-constexpr DWORD MAX_PER_CONN_OPTS = 4096;
 static bool is_per_conn_str_opt(DWORD opt) { return opt == 2 || opt == 3 || opt == 4 || opt == 6 || opt == 9; }
 
 template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *len)
@@ -2310,10 +2425,6 @@ template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *
     if (!tt::checked_mul((size_t)list.dwOptionCount, sizeof(PerConnOption_), &arr_bytes) ||
         (arr_bytes && !tt_mem_writable(list.pOptions, arr_bytes))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    if (list.dwOptionCount > MAX_PER_CONN_OPTS) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
     /* Validate all option codes before allocating any output strings (no leak on partial failure). */
@@ -2436,10 +2547,6 @@ template <class C> static BOOL set_per_conn_option(inet *s, void *buf, DWORD len
     if (!tt::checked_mul((size_t)list.dwOptionCount, sizeof(PerConnOption_), &arr_bytes) ||
         (arr_bytes && !tt_mem_readable(list.pOptions, arr_bytes))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    if (list.dwOptionCount > MAX_PER_CONN_OPTS) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
     /* Probe/decode all strings and validate all options BEFORE acquiring any mutex or mutating state. */
@@ -3199,32 +3306,45 @@ static void *open_url(void *s, const std::string &url, const std::string &hdrs, 
 static WINAPI HANDLE tt_InternetOpenUrlW(HANDLE s, const WCHAR *u, const WCHAR *h, DWORD n, DWORD f, DWORD_PTR c)
 {
     size_t ulen = 0, hlen = 0;
-    if (u && !tt_safe_cwcsnlen(u, 1u << 20, &ulen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (u && !tt_peek_len(u, &ulen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (h) {
         if (n == (DWORD)-1) {
-            if (!tt_safe_cwcsnlen(h, 16u << 20, &hlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-        } else if (n > (16u << 20) || (n && !tt_mem_readable(h, (size_t)n * sizeof(WCHAR)))) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+            if (!tt_peek_len(h, &hlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
         } else {
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) || (bytes && !tt_mem_readable(h, bytes))) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+            }
             hlen = n;
         }
     }
-    return open_url(s, u ? u8(u, (int)ulen) : std::string(), h && hlen ? u8(h, (int)hlen) : std::string(), f, c);
+    std::string su, sh;
+    bool oom = false;
+    if ((u && ulen && !w_to_u8_fallible(u, ulen, su, &oom)) ||
+        (h && hlen && !w_to_u8_fallible(h, hlen, sh, &oom))) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return nullptr;
+    }
+    return open_url(s, su, sh, f, c);
 }
 static WINAPI HANDLE tt_InternetOpenUrlA(HANDLE s, const char *u, const char *h, DWORD n, DWORD f, DWORD_PTR c)
 {
     size_t ulen = 0, hlen = 0;
-    if (u && !tt_safe_cstrnlen(u, 1u << 20, &ulen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (u && !tt_peek_len(u, &ulen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (h) {
         if (n == (DWORD)-1) {
-            if (!tt_safe_cstrnlen(h, 16u << 20, &hlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-        } else if (n > (16u << 20) || (n && !tt_mem_readable(h, (size_t)n))) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+            if (!tt_peek_len(h, &hlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
         } else {
+            if (n && !tt_mem_readable(h, (size_t)n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
             hlen = n;
         }
     }
-    return open_url(s, u ? a8(u, (int)ulen) : std::string(), h && hlen ? araw(h, (int)hlen) : std::string(), f, c);
+    std::string su, sh;
+    bool oom = false;
+    if ((u && ulen && !a_to_a8_fallible(u, ulen, su, &oom)) ||
+        (h && hlen && !a_raw_fallible(h, hlen, sh, &oom))) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return nullptr;
+    }
+    return open_url(s, su, sh, f, c);
 }
 
 /* ---- URL cracking ---- */
@@ -3452,22 +3572,26 @@ static WINAPI BOOL tt_InternetCrackUrlW(const WCHAR *url, DWORD n, DWORD flags, 
 static WINAPI BOOL tt_InternetCrackUrlA(const char *url, DWORD n, DWORD flags, url_components<char> *uc)
 { return internet_crack_url(url, n, flags, uc); }
 /* InternetCreateUrl: components back into a URL */
-constexpr DWORD MAX_INET_URL_COMP_LEN = 16u << 20;
-template <class C> static bool comp_raw(const C *s, DWORD n, std::vector<C> &r)
+template <class C> static bool comp_raw(const C *s, DWORD n, std::vector<C> &r, bool *oom = nullptr)
 {
     r.clear();
     if (!s) return true;
-    if (n > MAX_INET_URL_COMP_LEN) return false;
     size_t l = 0;
     if (n) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(C), &bytes) || !tt_mem_readable(s, bytes)) return false;
         if (!tt_safe_strnlen(s, sizeof(C), n, &l)) return false;
     } else {
-        if (!tt_safe_strnlen(s, sizeof(C), MAX_INET_URL_COMP_LEN + 1, &l) || l > MAX_INET_URL_COMP_LEN)
-            return false;
+        if (!tt_peek_len(s, &l)) return false;
     }
     if (l) {
+        size_t bytes = 0;
+        if (!tt::checked_mul(l, sizeof(C), &bytes)) { if (oom) *oom = true; return false; }
+        void *probe = malloc(bytes);
+        if (!probe) { if (oom) *oom = true; return false; }
+        free(probe);
         r.resize(l);
-        if (!tt_peek_copy(r.data(), s, l * sizeof(C))) { r.clear(); return false; }
+        if (!tt_peek_copy(r.data(), s, bytes)) { r.clear(); return false; }
     }
     return true;
 }
@@ -3486,18 +3610,14 @@ template <class C> static BOOL create_url(url_components<C> *uc, DWORD flags, C 
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
     if (ucv.lpszPassword && !ucv.lpszUserName) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (ucv.dwSchemeLength > MAX_INET_URL_COMP_LEN || ucv.dwHostNameLength > MAX_INET_URL_COMP_LEN ||
-        ucv.dwUserNameLength > MAX_INET_URL_COMP_LEN || ucv.dwPasswordLength > MAX_INET_URL_COMP_LEN ||
-        ucv.dwUrlPathLength > MAX_INET_URL_COMP_LEN || ucv.dwExtraInfoLength > MAX_INET_URL_COMP_LEN) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
-    }
     static const char *const s_names[] = { "", "ftp", "gopher", "http", "https", "file", "news", "mailto", "socks", "javascript", "vbscript", "res" };
+    bool oom = false;
     std::vector<C> v_scheme, v_host, v_path, v_extra;
-    if (!comp_raw(ucv.lpszScheme, ucv.dwSchemeLength, v_scheme) ||
-        !comp_raw(ucv.lpszHostName, ucv.dwHostNameLength, v_host) ||
-        !comp_raw(ucv.lpszUrlPath, ucv.dwUrlPathLength, v_path) ||
-        !comp_raw(ucv.lpszExtraInfo, ucv.dwExtraInfoLength, v_extra)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    if (!comp_raw(ucv.lpszScheme, ucv.dwSchemeLength, v_scheme, &oom) ||
+        !comp_raw(ucv.lpszHostName, ucv.dwHostNameLength, v_host, &oom) ||
+        !comp_raw(ucv.lpszUrlPath, ucv.dwUrlPathLength, v_path, &oom) ||
+        !comp_raw(ucv.lpszExtraInfo, ucv.dwExtraInfoLength, v_extra, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE;
     }
     std::string scheme = v_scheme.empty() ? std::string()
         : (sizeof(C) == 1 ? a8((const char *)v_scheme.data(), (int)v_scheme.size())
@@ -4079,11 +4199,6 @@ static BOOL set_persite_decision(const std::string &host, DWORD decision)
     if (decision == 0 /* COOKIE_STATE_UNKNOWN */) {
         g_persite_cookies->erase(k);
     } else {
-        if (g_persite_cookies->find(k) == g_persite_cookies->end() && g_persite_cookies->size() >= MAX_TABLE_ENTRIES) {
-            pthread_mutex_unlock(&g_persite_mu);
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return FALSE;
-        }
         (*g_persite_cookies)[k] = decision;
     }
     pthread_mutex_unlock(&g_persite_mu);
@@ -4219,11 +4334,6 @@ static DWORD internet_dial_impl(HANDLE hwnd, const std::string &conn, DWORD flag
         *out_conn = 0;
         return ERROR_NOT_ENOUGH_MEMORY;
     }
-    if (g_dial_conns->size() >= MAX_TABLE_ENTRIES) {
-        pthread_mutex_unlock(&g_dial_mu);
-        *out_conn = 0;
-        return ERROR_INTERNET_OUT_OF_HANDLES;
-    }
     DWORD_PTR id = ++g_dial_next;
     g_dial_conns->insert(id);
     pthread_mutex_unlock(&g_dial_mu);
@@ -4260,11 +4370,6 @@ static BOOL set_dial_state_impl(const std::string &name, DWORD state, DWORD rese
     pthread_mutex_lock(&g_dial_mu);
     if (!g_dial_states) g_dial_states = new (std::nothrow) std::map<std::string, DWORD>();
     if (!g_dial_states) {
-        pthread_mutex_unlock(&g_dial_mu);
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return FALSE;
-    }
-    if (g_dial_states->find(name) == g_dial_states->end() && g_dial_states->size() >= MAX_TABLE_ENTRIES) {
         pthread_mutex_unlock(&g_dial_mu);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
@@ -4314,11 +4419,6 @@ static WINAPI BOOL tt_InternetLockRequestFile(HANDLE hreq, HANDLE *out_lock)
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
-    }
-    if (g_req_locks->size() >= MAX_TABLE_ENTRIES) {
-        pthread_mutex_unlock(&g_reqlock_mu);
-        tt_set_last_error(ERROR_INTERNET_OUT_OF_HANDLES);
-        return FALSE;
     }
     h->req_locks.fetch_add(1, std::memory_order_relaxed);
     ref(h.get());
@@ -4859,15 +4959,15 @@ template <class C> HANDLE ftp_find_first_impl(HANDLE c, const std::string &searc
     ch->ftp_list_fd = dfd;
     bool closing = ch->io_closing;
     pthread_mutex_unlock(&ch->mu);
-    std::string listing;
+    tt::TryBuf listing;
+    bool list_oom = false;
     if (!closing) {
-        char tmp[4096];
+        char tmp[65536];
         int rm = inet_recv_timeout_ms(ch.get());
         for (;;) {
             ssize_t r = tcp_recv_some(dfd, tmp, sizeof tmp, 0, rm);
             if (r <= 0) break;
-            if (listing.size() + (size_t)r > 8 * 1024 * 1024) break;
-            listing.append(tmp, (size_t)r);
+            if (!listing.append(tmp, (size_t)r)) { list_oom = true; break; }
         }
     }
     pthread_mutex_lock(&ch->mu);
@@ -4882,15 +4982,17 @@ template <class C> HANDLE ftp_find_first_impl(HANDLE c, const std::string &searc
     }
     ftp_read_reply(ch.get(), rep);
     lease.release();
+    if (list_oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
 
     std::vector<FtpFindItem> items;
-    size_t pos = 0;
-    while (pos < listing.size()) {
-        size_t nl = listing.find('\n', pos);
-        size_t end = (nl == std::string::npos) ? listing.size() : nl;
-        ftp_parse_list_line(listing.substr(pos, end - pos), items);
-        if (nl == std::string::npos) break;
-        pos = nl + 1;
+    const char *ldata = listing.data();
+    size_t lsz = listing.size(), pos = 0;
+    while (pos < lsz) {
+        const char *nl = (const char *)memchr(ldata + pos, '\n', lsz - pos);
+        size_t end = nl ? (size_t)(nl - ldata) : lsz;
+        ftp_parse_list_line(std::string(ldata + pos, end - pos), items);
+        if (!nl) break;
+        pos = end + 1;
     }
     if (items.empty()) {
         tt_set_last_error(ERROR_NO_MORE_ITEMS);
@@ -5428,22 +5530,24 @@ template <class C> HANDLE gopher_find_first_impl(HANDLE c, const std::string &lo
     if (!search.empty()) { req.push_back('\t'); req += search; }
     req += "\r\n";
     if (!tcp_send_all(fd, req.data(), req.size(), inet_send_timeout_ms(ch.get()))) { close(fd); tt_set_last_error(ERROR_GOPHER_PROTOCOL_ERROR); return nullptr; }
-    std::string resp;
-    char tmp[4096];
+    tt::TryBuf resp;
+    bool resp_oom = false;
+    char tmp[65536];
     int rm = inet_recv_timeout_ms(ch.get());
     for (;;) {
         ssize_t r = tcp_recv_some(fd, tmp, sizeof tmp, 0, rm);
         if (r <= 0) break;
-        if (resp.size() + (size_t)r > 8 * 1024 * 1024) break;
-        resp.append(tmp, (size_t)r);
+        if (!resp.append(tmp, (size_t)r)) { resp_oom = true; break; }
     }
     close(fd);
+    if (resp_oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     std::vector<GopherFindItem> items;
-    size_t pos = 0;
-    while (pos < resp.size()) {
-        size_t nl = resp.find('\n', pos);
-        size_t end = (nl == std::string::npos) ? resp.size() : nl;
-        std::string line = resp.substr(pos, end - pos);
+    const char *rdata = resp.data();
+    size_t rsz = resp.size(), pos = 0;
+    while (pos < rsz) {
+        const char *nl = (const char *)memchr(rdata + pos, '\n', rsz - pos);
+        size_t end = nl ? (size_t)(nl - rdata) : rsz;
+        std::string line(rdata + pos, end - pos);
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line == ".") break;
         char tc = 0; std::string disp, lsel, lh; WORD lp = 0; DWORD lf = 0;
@@ -5454,8 +5558,8 @@ template <class C> HANDLE gopher_find_first_impl(HANDLE c, const std::string &lo
             it.locator = line;
             items.push_back(std::move(it));
         }
-        if (nl == std::string::npos) break;
-        pos = nl + 1;
+        if (!nl) break;
+        pos = end + 1;
     }
     if (items.empty()) { tt_set_last_error(ERROR_NO_MORE_ITEMS); return nullptr; }
     if (!fill_gopher_find<C>(items[0], find_data)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
@@ -5965,16 +6069,20 @@ std::string extract_ext_from_path(const std::string &path)
 bool read_all_fd(int fd, std::vector<BYTE> &out)
 {
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 64 * 1024 * 1024) return false;
-    out.resize((size_t)st.st_size);
-    size_t off = 0;
-    while (off < out.size()) {
-        ssize_t r = read(fd, out.data() + off, out.size() - off);
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return false;
+    tt::TryBuf tb;
+    char chunk[65536];
+    for (;;) {
+        ssize_t r = read(fd, chunk, sizeof chunk);
         if (r < 0) { if (errno == EINTR) continue; return false; }
         if (r == 0) break;
-        off += (size_t)r;
+        if (!tb.append(chunk, (size_t)r)) return false;
     }
-    out.resize(off);
+    if (!tb.size()) { out.clear(); return true; }
+    void *probe = malloc(tb.size());
+    if (!probe) return false;
+    free(probe);
+    out.assign((const BYTE *)tb.data(), (const BYTE *)tb.data() + tb.size());
     return true;
 }
 
@@ -6037,7 +6145,6 @@ ino_t g_cache_idx_ino = 0;
 off_t g_cache_idx_size = 0;
 struct timespec g_cache_idx_mtim = {};
 struct timespec g_cache_idx_ctim = {};
-constexpr size_t MAX_CACHE_ENTRIES = 8192;
 constexpr uint64_t CACHE_COMPACT_MIN = 64 * 1024;
 
 struct CacheIndexSnap { bool changed = false; };
@@ -6384,7 +6491,7 @@ void sync_cache_index_locked(bool initial)
     int fd;
     do { fd = open(idx.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 64 * 1024 * 1024) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
         close(fd);
         return;
     }
@@ -6392,7 +6499,12 @@ void sync_cache_index_locked(bool initial)
                      st.st_dev == g_cache_idx_dev && st.st_ino == g_cache_idx_ino &&
                      st.st_size > g_cache_idx_size;
     if (same_file) {
-        size_t delta = (size_t)(st.st_size - g_cache_idx_size);
+        uint64_t delta64 = (uint64_t)(st.st_size - g_cache_idx_size);
+        if (delta64 > (uint64_t)SIZE_MAX) { close(fd); return; }
+        size_t delta = (size_t)delta64;
+        void *probe = malloc(delta ? delta : 1);
+        if (!probe) { close(fd); return; }
+        free(probe);
         std::vector<BYTE> tail(delta);
         size_t got = 0;
         while (got < delta) {
@@ -6746,26 +6858,9 @@ BOOL cache_commit_entry(const std::string &url, const std::string &local_file_wi
     e.owned_file = !local_unix.empty() && is_inside_dir(local_unix, g_cache_dir_unix);
 
     (*g_cache_entries)[url] = std::move(e);
-    std::vector<std::string> evict_unlinks;
-    while (g_cache_entries->size() > MAX_CACHE_ENTRIES) {
-        auto victim = g_cache_entries->end();
-        ULONGLONG oldest = UINT64_MAX;
-        for (auto it2 = g_cache_entries->begin(); it2 != g_cache_entries->end(); ++it2) {
-            if (it2->first == url) continue;
-            if (it2->second.lock_count > 0 || (it2->second.entry_type & 0x00000004u /* STICKY_CACHE_ENTRY */)) continue;
-            if (it2->second.last_access < oldest) { oldest = it2->second.last_access; victim = it2; }
-        }
-        if (victim == g_cache_entries->end()) break;
-        if (victim->second.owned_file && !victim->second.local_file_unix.empty())
-            evict_unlinks.push_back(victim->second.local_file_unix);
-        std::string gone = victim->first;
-        g_cache_entries->erase(victim);
-        (void)snap_gone_locked(gone);
-    }
     CacheIndexSnap idx_snap = snap_entry_locked((*g_cache_entries)[url]);
     pthread_mutex_unlock(&g_cache_mu);
     if (!old_unlink.empty()) safe_unlink_cache_file(old_unlink);
-    for (const auto &u : evict_unlinks) safe_unlink_cache_file(u);
     flush_index_unlocked(idx_snap);
     tt_set_last_error(0);
     return TRUE;
@@ -6803,28 +6898,23 @@ template <class C> BOOL cache_set_info(const std::string &url, const CacheEntryI
     memcpy(&snap, info, sizeof snap);
     std::string new_headers;
     if ((fc & UC_FC_HEADERINFO) && snap.lpHeaderInfo) {
-        constexpr size_t MAX_HDR_CHARS = 16u << 20;
         size_t hlen = (size_t)snap.dwHeaderInfoSize;
-        if (hlen > MAX_HDR_CHARS) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         if (hlen > 0) {
-            if (!tt_mem_readable(snap.lpHeaderInfo, hlen * sizeof(C))) {
+            size_t bytes = 0;
+            if (!tt::checked_mul(hlen, sizeof(C), &bytes) || !tt_mem_readable(snap.lpHeaderInfo, bytes)) {
                 tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
             }
-            if constexpr (std::is_same_v<C, char>) new_headers = a8(snap.lpHeaderInfo, (int)hlen);
-            else new_headers = u8(snap.lpHeaderInfo, (int)hlen);
         } else {
-            size_t slen = 0;
-            if constexpr (std::is_same_v<C, char>) {
-                if (!tt_safe_cstrnlen(snap.lpHeaderInfo, MAX_HDR_CHARS, &slen)) {
-                    tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
-                }
-                new_headers = a8(snap.lpHeaderInfo, (int)slen);
-            } else {
-                if (!tt_safe_cwcsnlen(snap.lpHeaderInfo, MAX_HDR_CHARS, &slen)) {
-                    tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
-                }
-                new_headers = u8(snap.lpHeaderInfo, (int)slen);
+            if (!tt_peek_len(snap.lpHeaderInfo, &hlen)) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
             }
+        }
+        bool oom = false;
+        bool ok = true;
+        if constexpr (std::is_same_v<C, char>) ok = a_to_a8_fallible(snap.lpHeaderInfo, hlen, new_headers, &oom);
+        else ok = w_to_u8_fallible(snap.lpHeaderInfo, hlen, new_headers, &oom);
+        if (!ok) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE;
         }
         while (!new_headers.empty() && new_headers.back() == '\0') new_headers.pop_back();
     }
@@ -7116,11 +7206,6 @@ template <class C> HANDLE cache_retrieve_stream(const std::string &url, void *in
             tt_set_last_error(ERROR_FILE_NOT_FOUND);
             return nullptr;
         }
-        if (g_cache_streams->size() >= MAX_TABLE_ENTRIES) {
-            pthread_mutex_unlock(&g_cache_mu);
-            tt_set_last_error(ERROR_INTERNET_OUT_OF_HANDLES);
-            return nullptr;
-        }
         /* Pin entry and copy path before dropping g_cache_mu so blocking disk I/O runs unlocked. */
         e.lock_count++;
         local_path = e.local_file_unix;
@@ -7159,13 +7244,6 @@ template <class C> HANDLE cache_retrieve_stream(const std::string &url, void *in
     CacheEntry snap;
     uintptr_t hid = 0;
     pthread_mutex_lock(&g_cache_mu);
-    if (g_cache_streams->size() >= MAX_TABLE_ENTRIES) {
-        close(fd);
-        delete st;
-        cache_unpin_entry_unlock(url, entry_id);
-        tt_set_last_error(ERROR_INTERNET_OUT_OF_HANDLES);
-        return nullptr;
-    }
     CacheEntry *ep = nullptr;
     auto eit = g_cache_entries->find(url);
     if (eit != g_cache_entries->end() && eit->second.id == entry_id) {
@@ -7253,11 +7331,6 @@ template <class C> HANDLE cache_find_first(const std::string &pattern, void *inf
     if (!cb || !tt_mem_writable(cb, sizeof *cb) || (info && *cb == 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     pthread_mutex_lock(&g_cache_mu);
     ensure_cache_init_locked();
-    if (g_cache_enums->size() >= MAX_TABLE_ENTRIES) {
-        pthread_mutex_unlock(&g_cache_mu);
-        tt_set_last_error(ERROR_INTERNET_OUT_OF_HANDLES);
-        return nullptr;
-    }
     std::vector<std::string> matched;
     for (const auto &kv : *g_cache_entries) {
         if (match_search_pattern(kv.second, pattern)) matched.push_back(kv.first);
@@ -7281,12 +7354,6 @@ template <class C> HANDLE cache_find_first(const std::string &pattern, void *inf
     en->urls = std::move(matched);
     en->pos = 1;
     pthread_mutex_lock(&g_cache_mu);
-    if (g_cache_enums->size() >= MAX_TABLE_ENTRIES) {
-        pthread_mutex_unlock(&g_cache_mu);
-        delete en;
-        tt_set_last_error(ERROR_INTERNET_OUT_OF_HANDLES);
-        return nullptr;
-    }
     uintptr_t hid = ++g_cache_enum_next;
     (*g_cache_enums)[hid] = en;
     pthread_mutex_unlock(&g_cache_mu);
@@ -7360,12 +7427,20 @@ static WINAPI BOOL tt_CommitUrlCacheEntryW(const WCHAR *url, const WCHAR *local_
     }
     std::string h;
     if (hdrs) {
-        if (hdr_chars > (16u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         size_t slen = 0;
-        if (hdr_chars ? !tt_mem_readable(hdrs, (size_t)hdr_chars * sizeof(WCHAR)) : !tt_safe_cwcsnlen(hdrs, 16u << 20, &slen)) {
+        if (hdr_chars) {
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)hdr_chars, sizeof(WCHAR), &bytes) || !tt_mem_readable(hdrs, bytes)) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+            }
+            slen = hdr_chars;
+        } else if (!tt_peek_len(hdrs, &slen)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
         }
-        h = hdr_chars ? u8(hdrs, (int)hdr_chars) : u8(hdrs);
+        bool oom = false;
+        if (!w_to_u8_fallible(hdrs, slen, h, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE;
+        }
         while (!h.empty() && h.back() == '\0') h.pop_back();
     }
     return cache_commit_entry(su, sf, expire_ft, mod_ft, entry_type, h, se, so, ow);
@@ -7381,12 +7456,17 @@ static WINAPI BOOL tt_CommitUrlCacheEntryA(const char *url, const char *local_fi
     }
     std::string h;
     if (hdrs) {
-        if (hdr_bytes > (16u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         size_t slen = 0;
-        if (hdr_bytes ? !tt_mem_readable(hdrs, hdr_bytes) : !tt_safe_cstrnlen((const char *)hdrs, 16u << 20, &slen)) {
+        if (hdr_bytes) {
+            if (!tt_mem_readable(hdrs, hdr_bytes)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            slen = hdr_bytes;
+        } else if (!tt_peek_len((const char *)hdrs, &slen)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
         }
-        h = hdr_bytes ? a8((const char *)hdrs, (int)hdr_bytes) : a8((const char *)hdrs);
+        bool oom = false;
+        if (!a_to_a8_fallible((const char *)hdrs, slen, h, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE;
+        }
         while (!h.empty() && h.back() == '\0') h.pop_back();
     }
     return cache_commit_entry(su, sf, expire_ft, mod_ft, entry_type, h, se, so);
@@ -7631,11 +7711,6 @@ static WINAPI HANDLE tt_FindFirstUrlCacheGroup(DWORD flags, DWORD filter, void *
     }
     pthread_mutex_lock(&g_cache_mu);
     ensure_cache_init_locked();
-    if (g_cache_group_enums->size() >= MAX_TABLE_ENTRIES) {
-        pthread_mutex_unlock(&g_cache_mu);
-        tt_set_last_error(ERROR_INTERNET_OUT_OF_HANDLES);
-        return nullptr;
-    }
     if (g_cache_groups->empty()) {
         pthread_mutex_unlock(&g_cache_mu);
         tt_set_last_error(ERROR_NO_MORE_ITEMS);
@@ -7832,11 +7907,6 @@ template <class C> static HANDLE cache_find_first_ex(const std::string &pattern,
     }
     pthread_mutex_lock(&g_cache_mu);
     ensure_cache_init_locked();
-    if (g_cache_enums->size() >= MAX_TABLE_ENTRIES) {
-        pthread_mutex_unlock(&g_cache_mu);
-        tt_set_last_error(ERROR_INTERNET_OUT_OF_HANDLES);
-        return nullptr;
-    }
     std::vector<std::string> matched;
     for (const auto &kv : *g_cache_entries) {
         const CacheEntry &e = kv.second;
@@ -7864,12 +7934,6 @@ template <class C> static HANDLE cache_find_first_ex(const std::string &pattern,
     en->urls = std::move(matched);
     en->pos = 1;
     pthread_mutex_lock(&g_cache_mu);
-    if (g_cache_enums->size() >= MAX_TABLE_ENTRIES) {
-        pthread_mutex_unlock(&g_cache_mu);
-        delete en;
-        tt_set_last_error(ERROR_INTERNET_OUT_OF_HANDLES);
-        return nullptr;
-    }
     uintptr_t hid = ++g_cache_enum_next;
     (*g_cache_enums)[hid] = en;
     pthread_mutex_unlock(&g_cache_mu);
@@ -8009,11 +8073,6 @@ template <class C> static HANDLE find_first_container_impl(DWORD *modified, void
     }
     pthread_mutex_lock(&g_cache_mu);
     ensure_cache_init_locked();
-    if (g_cache_container_enums->size() >= MAX_TABLE_ENTRIES) {
-        pthread_mutex_unlock(&g_cache_mu);
-        tt_set_last_error(ERROR_INTERNET_OUT_OF_HANDLES);
-        return nullptr;
-    }
     if (g_cache_containers->empty()) {
         pthread_mutex_unlock(&g_cache_mu);
         tt_set_last_error(ERROR_NO_MORE_ITEMS);
@@ -8028,12 +8087,6 @@ template <class C> static HANDLE find_first_container_impl(DWORD *modified, void
     en->items = std::move(items);
     en->pos = 1;
     pthread_mutex_lock(&g_cache_mu);
-    if (g_cache_container_enums->size() >= MAX_TABLE_ENTRIES) {
-        pthread_mutex_unlock(&g_cache_mu);
-        delete en;
-        tt_set_last_error(ERROR_INTERNET_OUT_OF_HANDLES);
-        return nullptr;
-    }
     uintptr_t hid = ++g_cache_enum_next;
     (*g_cache_container_enums)[hid] = en;
     pthread_mutex_unlock(&g_cache_mu);
@@ -9371,21 +9424,25 @@ static WINAPI DWORD tt_UrlCacheCheckEntriesExist(const WCHAR **urls, DWORD count
     if (!urls || !exist || __builtin_mul_overflow((size_t)count, sizeof(WCHAR *), &ub) || !tt_mem_readable(urls, ub) ||
         __builtin_mul_overflow((size_t)count, sizeof(BOOL), &eb) || !tt_mem_writable(exist, eb))
         return ERROR_INVALID_PARAMETER;
-    if (count > 65536) return ERROR_NOT_ENOUGH_MEMORY;
-    std::vector<std::string> parsed(count);
-    std::vector<bool> valid(count, false);
-    for (DWORD i = 0; i < count; i++) {
-        if (urls[i] && inet_safe_wstr(urls[i], parsed[i], 8192)) valid[i] = true;
+    tt::guest_array<BOOL, 256> res(count);
+    if (!res.p) return ERROR_NOT_ENOUGH_MEMORY;
+    constexpr DWORD BATCH = 256;
+    std::string parsed[BATCH];
+    bool valid[BATCH];
+    for (DWORD base = 0; base < count; base += BATCH) {
+        DWORD n = (count - base) < BATCH ? (count - base) : BATCH;
+        for (DWORD i = 0; i < n; i++) {
+            const WCHAR *up = nullptr;
+            parsed[i].clear();
+            valid[i] = tt_peek_copy(&up, &urls[base + i], sizeof up) && up && safe_u8(up, parsed[i]);
+        }
+        pthread_mutex_lock(&g_cache_mu);
+        ensure_cache_init_locked();
+        for (DWORD i = 0; i < n; i++)
+            res.p[base + i] = (valid[i] && g_cache_entries->count(parsed[i])) ? TRUE : FALSE;
+        pthread_mutex_unlock(&g_cache_mu);
     }
-    std::vector<BOOL> res(count, FALSE);
-    pthread_mutex_lock(&g_cache_mu);
-    ensure_cache_init_locked();
-    for (DWORD i = 0; i < count; i++) {
-        res[i] = (valid[i] && g_cache_entries->count(parsed[i])) ? TRUE : FALSE;
-    }
-    pthread_mutex_unlock(&g_cache_mu);
-    memcpy(exist, res.data(), eb);
-    return 0;
+    return tt_poke_copy(exist, res.p, eb) ? 0u : (DWORD)ERROR_INVALID_PARAMETER;
 }
 static WINAPI void tt_UrlCacheCloseEntryHandle(HANDLE h)
 {
@@ -9534,7 +9591,6 @@ static WINAPI DWORD tt_UrlCacheFindFirstEntry(const WCHAR *prefix, DWORD flags, 
         if (pfx.empty() || kv.first.compare(0, pfx.size(), pfx) == 0) en->urls.push_back(kv.first);
     }
     if (en->urls.empty()) { delete en; pthread_mutex_unlock(&g_cache_mu); return ERROR_NO_MORE_ITEMS; }
-    if (g_cache_enums->size() >= MAX_TABLE_ENTRIES) { delete en; pthread_mutex_unlock(&g_cache_mu); return ERROR_NOT_ENOUGH_MEMORY; }
     CacheEntry first = (*g_cache_entries)[en->urls[0]];
     en->pos = 1;
     uintptr_t id = ++g_cache_enum_next;
