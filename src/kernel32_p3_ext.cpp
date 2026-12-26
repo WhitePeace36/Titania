@@ -28,6 +28,7 @@ extern void tt_ov_wake_if_needed(void *ovp);
 extern void tt_complete_io_apc(tt_thread *th, void (WINAPI *apc)(DWORD, DWORD, void *), void *ov, DWORD nt_status, DWORD bytes);
 extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h);
 extern void tt_pipe_shared(tt_object *o);
+extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
 extern ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest);
 #include "nls.h"
 #include "util/stdcall_takes.h"
@@ -2941,14 +2942,13 @@ static HANDLE create_mailslot_common(const std::string &key, DWORD max_msg_size,
         g_mailslot_objs[o] = mh;
         __atomic_add_fetch(&g_mailslot_count, 1, __ATOMIC_RELEASE);
     }
-    HANDLE h = tt_handle_alloc_access(o, mapped | 0x00800000u);
+    HANDLE h = ::tt_handle_alloc_flags_access(o, (oa_attrs & 2u /* OBJ_INHERIT */) ? 1u : 0u, mapped | 0x00800000u);
     if (!h) {
         tt_object_release(o);
         if (nt_err) *nt_err = (NTSTATUS)0xC0000017;
         else tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
-    if (oa_attrs & 2u /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
     return h;
 }
 

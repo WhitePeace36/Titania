@@ -8,6 +8,7 @@
 #include "util/sig_entry.h"
 #include "util/str_conv.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include "util/wow64_mirror.h"
 #include "proclist.h"
 #include "nt_hook_call.h"
@@ -976,18 +977,24 @@ static __attribute__((noinline)) LONG get_thread_desc_via_nt(void *fn, HANDLE h,
     *out = NULL;
     tt::GuestScratch<ULONG> ret_len;
     if (!ret_len) return (LONG)0x8007000E;
+    tt::UnwindUndo ret_undo(ret_len.heap ? (void *)ret_len.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
     ULONG cap = (ULONG)sizeof(UNICODE_STRING) + 256u;
     uint8_t *qbuf = (uint8_t *)tt_heap_alloc(cap, true);
     if (!qbuf) return (LONG)0x8007000E;
+    tt::UnwindUndo qbuf_undo(qbuf, tt_heap_free);
     *ret_len.get() = 0;
     NTSTATUS st = tt_hooked_nt(fn, h, 38 /* ThreadNameInformation */, qbuf, cap, ret_len.get());
     if ((st == (NTSTATUS)0xC0000023 || st == (NTSTATUS)0xC0000004) && *ret_len.get() > cap && *ret_len.get() <= 0x20000u) {
+        qbuf_undo.held(nullptr);
         tt_heap_free(qbuf);
         cap = *ret_len.get();
         qbuf = (uint8_t *)tt_heap_alloc(cap, true);
-        if (!qbuf) return (LONG)0x8007000E;
+        if (!qbuf) { qbuf_undo.end(); ret_undo.end(); return (LONG)0x8007000E; }
+        qbuf_undo.held(qbuf);
         st = tt_hooked_nt(fn, h, 38 /* ThreadNameInformation */, qbuf, cap, ret_len.get());
     }
+    qbuf_undo.end();
+    ret_undo.end();
     if (st < 0) { tt_heap_free(qbuf); return (LONG)((ULONG)st | 0x10000000u); }
     UNICODE_STRING us = {};
     memcpy(&us, qbuf, sizeof us);

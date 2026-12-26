@@ -2261,7 +2261,7 @@ struct spawn_opts {
     bool batch = false;
     bool inherit = false;
     bool has_handle_list = false;
-    std::vector<HANDLE> handle_list;
+    tt::TryBuf handle_list;
     DWORD attr_ppid = 0;   /* PROC_THREAD_ATTRIBUTE_PARENT_PROCESS's process: the child's InheritedFromUniqueProcessId (0: us) */
     uint64_t mit[2] = {};
     uint32_t child_policy = 0;
@@ -2451,11 +2451,16 @@ static DWORD listed_handle_error(HANDLE h)
 static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *proc_out = nullptr, tt::Ref *thr_out = nullptr)
 {
     if (opt.cmd.size() > 32766) return 206 /* ERROR_FILENAME_EXCED_RANGE */;   /* (recorded, sweep413 q1440.length; bug: the child got a part of it, or nothing) */
-    if (opt.has_handle_list) {   /* a handle twice in PROC_THREAD_ATTRIBUTE_HANDLE_LIST: ERROR_INVALID_PARAMETER (Win11 26100) */
-        std::vector<HANDLE> l = opt.handle_list;
-        for (HANDLE &h : l) h = tt_handle_untag(h);
-        std::sort(l.begin(), l.end());
-        if (std::adjacent_find(l.begin(), l.end()) != l.end()) return ERROR_INVALID_PARAMETER;
+    if (opt.has_handle_list && opt.handle_list.size() > sizeof(HANDLE)) {   /* a handle twice in PROC_THREAD_ATTRIBUTE_HANDLE_LIST: ERROR_INVALID_PARAMETER (Win11 26100) */
+        size_t n = opt.handle_list.size() / sizeof(HANDLE);
+        HANDLE *l = (HANDLE *)malloc(n * sizeof(HANDLE));
+        if (!l) return ERROR_NOT_ENOUGH_MEMORY;
+        const HANDLE *src = (const HANDLE *)opt.handle_list.data();
+        for (size_t i = 0; i < n; i++) l[i] = tt_handle_untag(src[i]);
+        std::sort(l, l + n);
+        bool dup = std::adjacent_find(l, l + n) != l + n;
+        free(l);
+        if (dup) return ERROR_INVALID_PARAMETER;
     }
     /* Windows resolves the executable image relative to the caller's current directory, never
      * lpCurrentDirectory. Canonicalize a relative opt.exe to an absolute path here (preserving
@@ -2582,13 +2587,19 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
                 if (from_parent(hv) < 0) { abort_inh(); return ERROR_TOO_MANY_OPEN_FILES; }
             }
         } else {
-            std::vector<HANDLE> hs;
+            std::vector<HANDLE> hs_inh;
+            const HANDLE *hptr = nullptr;
+            size_t hcnt = 0;
             if (opt.has_handle_list) {
-                hs = opt.handle_list;
+                hptr = (const HANDLE *)opt.handle_list.data();
+                hcnt = opt.handle_list.size() / sizeof(HANDLE);
             } else {
-                hs = inheritable_handles();
+                hs_inh = inheritable_handles();
+                hptr = hs_inh.data();
+                hcnt = hs_inh.size();
             }
-            for (HANDLE h : hs) {
+            for (size_t hi = 0; hi < hcnt; hi++) {
+                HANDLE h = hptr[hi];
                 tt_inherit_entry e; int fd; std::string path;
                 h = tt_handle_untag(h);   /* (bug: a tagged handle in PROC_THREAD_ATTRIBUTE_HANDLE_LIST was skipped) */
                 if ((intptr_t)h < 0) continue;
@@ -3147,10 +3158,10 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
 }
 
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
-static NTSTATUS spawn_validate_jobs(const std::vector<HANDLE> &job_list, bool breakaway, DWORD parent);
-static NTSTATUS spawn_assign_jobs(HANDLE hproc, const std::vector<HANDLE> &job_list, bool breakaway, DWORD parent);
+static NTSTATUS spawn_validate_jobs(const tt::TryBuf &job_list, bool breakaway, DWORD parent);
+static NTSTATUS spawn_assign_jobs(HANDLE hproc, const tt::TryBuf &job_list, bool breakaway, DWORD parent);
 static DWORD spawn_job_error(NTSTATUS st);
-static bool spawn_has_jobs(const std::vector<HANDLE> &job_list, bool breakaway, DWORD parent, bool *ours);
+static bool spawn_has_jobs(const tt::TryBuf &job_list, bool breakaway, DWORD parent, bool *ours);
 static void spawn_joined(tt_object *o);
 
 extern "C" DWORD tt_manifest_start_error(const char *exe);   /* src/actctx.cpp */
@@ -3239,7 +3250,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     if (DWORD me = opt.batch ? 0 : tt_manifest_start_error(opt.exe.c_str())) { tt_set_last_error(me); return FALSE; }
     opt.envb = env ? env_block_from(env, (flags & 0x400 /* CREATE_UNICODE_ENVIRONMENT */) != 0) : env_block_of_parent();
     opt.inherit = inherit != 0;
-    std::vector<HANDLE> job_list;
+    tt::TryBuf job_list;
     if (flags & 0x80000 /* EXTENDED_STARTUPINFO_PRESENT */) {
         if (!si || !tt_mem_readable(si, sizeof(STARTUPINFOW_)) || si->cb != sizeof(STARTUPINFOW_) + sizeof(void *) ||
             !tt_mem_readable((const BYTE *)si + sizeof(STARTUPINFOW_), sizeof(void *))) {
@@ -3252,6 +3263,17 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         if (al && tt_mem_readable(al, offsetof(attr_list_, a))) {
             DWORD used = al->count;
             if (used <= 64 && (!used || tt_mem_readable(al->a, used * sizeof(attr_entry_)))) {
+                auto append_guest_handles = [](tt::TryBuf &dst, const void *src, SIZE_T bytes) -> DWORD {
+                    HANDLE chunk[256]; /* <= 2048 B on x64 */
+                    for (SIZE_T off = 0; off < bytes; ) {
+                        SIZE_T n = bytes - off;
+                        if (n > sizeof chunk) n = sizeof chunk;
+                        if (!tt_peek_copy(chunk, (const uint8_t *)src + off, n)) return ERROR_NOACCESS;
+                        if (!dst.append(chunk, n)) return ERROR_NOT_ENOUGH_MEMORY;
+                        off += n;
+                    }
+                    return 0;
+                };
                 for (DWORD i = 0; i < used; i++) {
                     if (al->a[i].attr == 0x20002 /* PROC_THREAD_ATTRIBUTE_HANDLE_LIST */) {
                         if (!inherit) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -3261,7 +3283,10 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
                             tt_set_last_error(ERROR_INVALID_PARAMETER);
                             return FALSE;
                         }
-                        for (SIZE_T k = 0; k < cnt; k++) opt.handle_list.push_back(((HANDLE *)al->a[i].value)[k]);
+                        if (DWORD ae = append_guest_handles(opt.handle_list, al->a[i].value, cnt * sizeof(HANDLE))) {
+                            tt_set_last_error(ae);
+                            return FALSE;
+                        }
                     } else if (al->a[i].attr == 0x20000 /* PROC_THREAD_ATTRIBUTE_PARENT_PROCESS */) {
                         HANDLE ph;
                         if (al->a[i].size != sizeof ph || !al->a[i].value || !tt_mem_readable(al->a[i].value, sizeof ph)) {
@@ -3272,8 +3297,11 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
                         if (NTSTATUS st = parent_attr_pid(ph, &opt.attr_ppid)) { tt_set_last_nt_error(st); return FALSE; }
                     } else if (al->a[i].attr == 0x2000D /* PROC_THREAD_ATTRIBUTE_JOB_LIST */) {
                         SIZE_T cnt = al->a[i].size / sizeof(HANDLE);
-                        if (cnt && cnt <= 4096 && al->a[i].value && tt_mem_readable(al->a[i].value, cnt * sizeof(HANDLE))) {
-                            for (SIZE_T k = 0; k < cnt; k++) job_list.push_back(((HANDLE *)al->a[i].value)[k]);
+                        if (cnt && (al->a[i].size % sizeof(HANDLE)) == 0 && al->a[i].value && tt_mem_readable(al->a[i].value, cnt * sizeof(HANDLE))) {
+                            if (DWORD ae = append_guest_handles(job_list, al->a[i].value, cnt * sizeof(HANDLE))) {
+                                tt_set_last_error(ae);
+                                return FALSE;
+                            }
                         }
                     } else if (al->a[i].attr == 0x20007u /* PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY */) {
                         if ((al->a[i].size == 4 || al->a[i].size == 8 || al->a[i].size == 16) &&
@@ -3306,8 +3334,11 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
             }
         }
     }
-    if (!opt.attr_ppid || opt.attr_ppid == (DWORD)getpid())   /* (another parent's: spawn_child) */
-        for (HANDLE h : opt.handle_list) if (listed_handle_error(h)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!opt.attr_ppid || opt.attr_ppid == (DWORD)getpid()) {   /* (another parent's: spawn_child) */
+        const HANDLE *hl = (const HANDLE *)opt.handle_list.data();
+        size_t hn = opt.handle_list.size() / sizeof(HANDLE);
+        for (size_t i = 0; i < hn; i++) if (listed_handle_error(hl[i])) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    }
     bool breakaway = (flags & 0x01000000 /* CREATE_BREAKAWAY_FROM_JOB */) != 0;
     if (NTSTATUS vst = spawn_validate_jobs(job_list, breakaway, opt.attr_ppid)) {
         tt_set_last_error(spawn_job_error(vst));
@@ -5952,7 +5983,7 @@ static bool held_job_applies(const tt_spawn_shared *sh, uint32_t i, DWORD parent
     if (spawn_no_job()) return false;
     return !parent || (held_job_ask(sh, i, (pid_t)parent, JOB_SERVE_IS_MEMBER, &out) && out == JOB_IN);
 }
-static NTSTATUS spawn_validate_jobs(const std::vector<HANDLE> &job_list, bool breakaway, DWORD parent)
+static NTSTATUS spawn_validate_jobs(const tt::TryBuf &job_list, bool breakaway, DWORD parent)
 {
     if (breakaway) {
         bool local;
@@ -5973,9 +6004,11 @@ static NTSTATUS spawn_validate_jobs(const std::vector<HANDLE> &job_list, bool br
         if (!local && n && held_job_ask(sh, n - 1, 0, 1 | 2 | 4 | 8, &out) && out == JOB_DENIED)
             return J_ACCESS_DENIED;
     }
-    for (HANDLE jh : job_list) {
+    const HANDLE *jptr = (const HANDLE *)job_list.data();
+    size_t jn = job_list.size() / sizeof(HANDLE);
+    for (size_t ji = 0; ji < jn; ji++) {
         tt::Ref jr; job *j; DWORD jrights;
-        if (NTSTATUS st = job_ref(jh, jr, &j, &jrights)) return st;
+        if (NTSTATUS st = job_ref(jptr[ji], jr, &j, &jrights)) return st;
         if (!tt_rights_all(jrights, JOB_ACCESS_ASSIGN_PROCESS)) return J_ACCESS_DENIED;
     }
     return J_SUCCESS;
@@ -6007,23 +6040,25 @@ static NTSTATUS held_jobs_assign(tt_object *o, bool breakaway, bool &skipping, b
 /* perhaps a job to put a new process into: it does not run before it is in there (bug: it ran, and started others, outside).
  * *ours: one of them has KILL_ON_JOB_CLOSE and ends with us. shortcut: only when no other process ever had a handle of it (in
  * doubt nobody is ended); until holders are one shared list (MULTI-4) */
-static bool spawn_has_jobs(const std::vector<HANDLE> &job_list, bool breakaway, DWORD parent, bool *ours)
+static bool spawn_has_jobs(const tt::TryBuf &job_list, bool breakaway, DWORD parent, bool *ours)
 {
     const auto ends_with_us = [](const job *j) { return (j->limit_flags & 0x2000u /* KILL_ON_JOB_CLOSE */) && !j->owner && j->obj && !job_shared_locked(j); };
-    for (HANDLE jh : job_list) {
+    const HANDLE *jptr = (const HANDLE *)job_list.data();
+    size_t jn = job_list.size() / sizeof(HANDLE);
+    for (size_t ji = 0; ji < jn; ji++) {
         tt::Ref jr; job *j; DWORD jrights;
-        if (job_ref(jh, jr, &j, &jrights)) continue;
+        if (job_ref(jptr[ji], jr, &j, &jrights)) continue;
         tt::ScopedLock l(job_lock);
         *ours |= ends_with_us(j);
     }
-    if (spawn_no_job()) return !job_list.empty();
+    if (spawn_no_job()) return jn != 0;
     uint32_t fl;
     {
         tt::ScopedLock l(job_lock);
         fl = (breakaway ? 1u : 0u) | 2u | (own_jobs_locked(parent) ? 0u : 4u) | 8u;
         const size_t keep = kept_jobs_locked(breakaway, parent);
         for (size_t i = 0; i < keep; i++) *ours |= ends_with_us(self_jobs[i]);
-        if (keep || !job_list.empty()) return true;
+        if (keep || jn != 0) return true;
     }
     job_ends_wait();   /* (one may be closed right now, and we end) */
     /* one that breaks away from all of them does not wait: it lives on when its creator is ended with its job meanwhile */
@@ -6042,7 +6077,7 @@ static void spawn_joined(tt_object *o)
     tt_spawn_shared *sh = o->u.process.shared;
     if (__atomic_fetch_and(&sh->suspended, ~4u, __ATOMIC_ACQ_REL) == 4u) futex(&sh->suspended, FUTEX_WAKE, 1);
 }
-static NTSTATUS spawn_assign_jobs(HANDLE hproc, const std::vector<HANDLE> &job_list, bool breakaway, DWORD parent)
+static NTSTATUS spawn_assign_jobs(HANDLE hproc, const tt::TryBuf &job_list, bool breakaway, DWORD parent)
 {
     tt::Ref proc_ref = tt::handle(hproc, TT_OBJ_PROCESS);
     bool skipping = true, innermost = true;
@@ -6080,8 +6115,10 @@ static NTSTATUS spawn_assign_jobs(HANDLE hproc, const std::vector<HANDLE> &job_l
             __atomic_store_n(&sh->job_n, n, __ATOMIC_RELEASE);
         }
     }
-    for (HANDLE jh : job_list) {
-        if (NTSTATUS st = job_assign(jh, hproc, false)) return st;
+    const HANDLE *jptr = (const HANDLE *)job_list.data();
+    size_t jn = job_list.size() / sizeof(HANDLE);
+    for (size_t ji = 0; ji < jn; ji++) {
+        if (NTSTATUS st = job_assign(jptr[ji], hproc, false)) return st;
     }
     return J_SUCCESS;
 }
@@ -6913,7 +6950,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     ULONG_PTR req_machine = 0;
     int std_handle_state = -1;
     bool has_handle_list = false;
-    std::vector<HANDLE> handle_list, job_list;
+    tt::TryBuf handle_list, job_list;
     struct out_slot { void *ptr; SIZE_T *ret; };
     std::vector<out_slot> out_cid, out_img, out_teb;
 
@@ -6973,24 +7010,27 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
             has_debug = true;
             break;
         }
-        case UP_ATTR_HANDLE_LIST: {
-            if (has_handle_list_attr) return UP_INVALID_PARAMETER;
-            if (a.Size > 65536 || a.Size % sizeof(HANDLE) != 0) return UP_INFO_LENGTH_MISMATCH;
-            if (a.Size > 0 && !tt_probe_read_range(a.ValuePtr, a.Size, &pst)) return pst;
-            has_handle_list_attr = true;
-            has_handle_list = (ProcessFlags & UP_PROC_INHERIT_HANDLES) != 0;
-            handle_list.resize(a.Size / sizeof(HANDLE));
-            if (a.Size) memcpy(handle_list.data(), a.ValuePtr, a.Size);
-            break;
-        }
+        case UP_ATTR_HANDLE_LIST:
         case UP_ATTR_JOB_LIST: {
-            if (a.Size > 65536 || a.Size % sizeof(HANDLE) != 0) return UP_INFO_LENGTH_MISMATCH;
+            bool is_hl = (a.Attribute == UP_ATTR_HANDLE_LIST);
+            if (is_hl && has_handle_list_attr) return UP_INVALID_PARAMETER;
+            if (a.Size % sizeof(HANDLE) != 0) return UP_INFO_LENGTH_MISMATCH;
             if (a.Size > 0 && !tt_probe_read_range(a.ValuePtr, a.Size, &pst)) return pst;
-            size_t cnt = a.Size / sizeof(HANDLE);
-            if (job_list.size() + cnt > 4096) return UP_INFO_LENGTH_MISMATCH;
-            size_t old_n = job_list.size();
-            job_list.resize(old_n + cnt);
-            if (cnt) memcpy(job_list.data() + old_n, a.ValuePtr, a.Size);
+            if (is_hl) {
+                has_handle_list_attr = true;
+                has_handle_list = (ProcessFlags & UP_PROC_INHERIT_HANDLES) != 0;
+            }
+            tt::TryBuf &dst = is_hl ? handle_list : job_list;
+            if (a.Size > 0) {
+                HANDLE chunk[256]; /* <= 2048 B on x64 */
+                for (SIZE_T off = 0; off < a.Size; ) {
+                    SIZE_T n = a.Size - off;
+                    if (n > sizeof chunk) n = sizeof chunk;
+                    if (!tt_peek_copy(chunk, (const uint8_t *)a.ValuePtr + off, n)) return (NTSTATUS)0xC0000005;
+                    if (!dst.append(chunk, n)) return (NTSTATUS)0xC0000017;
+                    off += n;
+                }
+            }
             break;
         }
         case UP_ATTR_STD_HANDLE_INFO: {
@@ -7025,19 +7065,25 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         if (NTSTATUS st = tt_dbg_validate_port(debug_handle)) return st;
     }
     if (has_token && !token_handle) return UP_INVALID_HANDLE;
-    if (!has_handle_list && !handle_list.empty()) return UP_INVALID_PARAMETER;   /* (recorded, sweep424 q1440.nt.another_parent.flags_0) */
+    if (!has_handle_list && handle_list.size() != 0) return UP_INVALID_PARAMETER;   /* (recorded, sweep424 q1440.nt.another_parent.flags_0) */
     if (has_handle_list) {
-        for (HANDLE lh : handle_list) {
-            HANDLE uh = tt_handle_untag(lh);
+        const HANDLE *hl = (const HANDLE *)handle_list.data();
+        size_t hn = handle_list.size() / sizeof(HANDLE);
+        for (size_t i = 0; i < hn; i++) {
+            HANDLE uh = tt_handle_untag(hl[i]);
             if (!uh || (intptr_t)uh < 0) return UP_INVALID_HANDLE;
             if (parent_pid && parent_pid != (DWORD)getpid()) continue;   /* (spawn_child) */
             if (listed_handle_error(uh)) return UP_INVALID_PARAMETER;   /* (recorded, sweep424: not there or not inheritable) */
         }
     }
-    for (HANDLE jh : job_list) {
-        tt::Ref jr; job *j; DWORD jrights;
-        if (NTSTATUS st = job_ref(jh, jr, &j, &jrights)) return st;
-        if (!tt_rights_all(jrights, JOB_ACCESS_ASSIGN_PROCESS)) return J_ACCESS_DENIED;
+    {
+        const HANDLE *jl = (const HANDLE *)job_list.data();
+        size_t jn = job_list.size() / sizeof(HANDLE);
+        for (size_t i = 0; i < jn; i++) {
+            tt::Ref jr; job *j; DWORD jrights;
+            if (NTSTATUS st = job_ref(jl[i], jr, &j, &jrights)) return st;
+            if (!tt_rights_all(jrights, JOB_ACCESS_ASSIGN_PROCESS)) return J_ACCESS_DENIED;
+        }
     }
 
     auto write_fail_info = [&](ULONG state, USHORT dll_chars = 0) {

@@ -1908,7 +1908,8 @@ static WINAPI NTSTATUS tt_RtlGetPersistedStateLocation(const WCHAR *src_id, cons
     if (!def_path) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
     size_t n = 0;
-    if (!tt_safe_wcsnlen(def_path, 4096, &n)) return ST_ACCESS_VIOLATION;
+    if (!tt_safe_wcsnlen(def_path, 32768, &n)) return ST_ACCESS_VIOLATION;
+    if (n >= 32768) return ST_INVALID_PARAMETER;
     std::u16string snap;
     if (n) {
         snap.resize(n);
@@ -1942,8 +1943,7 @@ static WINAPI NTSTATUS tt_RtlQueryModuleInformation(ULONG *info_len, ULONG size_
     if (!info_len) return ST_INVALID_PARAMETER;
     if (size_per_mod != sizeof(void *) && size_per_mod != sizeof(entry)) return (NTSTATUS)0xC00000F0;   /* STATUS_INVALID_PARAMETER_2 */
     static void *s_qsi_hk;
-    typedef NTSTATUS (WINAPI *NtQuerySystemInformation_t)(int, void *, ULONG, ULONG *);
-    auto qsi_hk = (NtQuerySystemInformation_t)tt_ntdll_hooked(&s_qsi_hk, "NtQuerySystemInformation");
+    void *qsi_hk = tt_ntdll_hooked(&s_qsi_hk, "NtQuerySystemInformation");
     NTSTATUS st = 0; ULONG have, cap = 0, got = 0, n = 0;
     if (!tt_probe_read_val(info_len, &have, &st) || !tt_probe_write_range(info_len, sizeof *info_len, &st)) return st;
     struct qmi_sc_t { ULONG cap, got; };
@@ -1952,7 +1952,7 @@ static WINAPI NTSTATUS tt_RtlQueryModuleInformation(ULONG *info_len, ULONG size_
     if (qsi_hk) {
         if (!gsc) return (NTSTATUS)0xC0000017;
         tt::UnwindUndo undo_gsc(gsc, tt_heap_free);
-        { tt::AppCall app; st = qsi_hk(11, nullptr, 0, &gsc->cap); }
+        st = tt_hooked_nt(qsi_hk, 11, (void *)nullptr, (ULONG)0, &gsc->cap);
         undo_gsc.end();
         cap = gsc->cap;
     } else {
@@ -1972,7 +1972,7 @@ static WINAPI NTSTATUS tt_RtlQueryModuleInformation(ULONG *info_len, ULONG size_
             gsc->got = 0;
             tt::UnwindUndo undo_gsc(gsc, tt_heap_free);
             tt::UnwindUndo undo_raw(raw_buf, tt_heap_free);
-            { tt::AppCall app; st = qsi_hk(11, raw_buf, cap, &gsc->got); }
+            st = tt_hooked_nt(qsi_hk, 11, raw_buf, cap, &gsc->got);
             undo_raw.end();
             undo_gsc.end();
             got = gsc->got;
@@ -2428,6 +2428,8 @@ static WINAPI void tt_ExpInterlockedPopEntrySListFault(void) {}
 static WINAPI void tt_ExpInterlockedPopEntrySListResume(void) {}
 static CDECL void tt___misaligned_access(void) {}
 
+TT_NT_BRIDGE(RtlQueryModuleInformation)
+
 TT_EXPORTS("ntdll", ntdll_proc_rtl,
     TT_X(RtlSetProcessIsCritical), TT_X(RtlSetThreadIsCritical), TT_X(RtlSetThreadPoolStartFunc),
     TT_X(RtlCheckProcessParameters), TT_X(RtlInitializeContext), TT_X(RtlRemoteCall), TT_X(RtlQueueApcWow64Thread),
@@ -2500,7 +2502,7 @@ TT_EXPORTS("ntdll", ntdll_proc_rtl,
     TT_X(RtlIsNonEmptyDirectoryReparsePointAllowed), TT_X(RtlIsStateSeparationEnabled),
     TT_X(RtlOsDeploymentState), TT_X(RtlGetPersistedStateLocation),
     TT_X(RtlQueryImageMitigationPolicy), TT_X(RtlSetImageMitigationPolicy),
-    TT_X(RtlQueryModuleInformation), TT_X(RtlQueryRegistryValueWithFallback),
+    TT_XNT(RtlQueryModuleInformation), TT_X(RtlQueryRegistryValueWithFallback),
     TT_X(RtlQueryResourcePolicy), TT_X(RtlQueryValidationRunlevel), TT_X(RtlSwitchedVVI),
     /* Process / Env / Heap / Debug / Context / Enclave / Wow64 / Fiber / Misc (78) */
     TT_X(RtlDeregisterSecureMemoryCacheCallback), TT_X(RtlDelayExecution),

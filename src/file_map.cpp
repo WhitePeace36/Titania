@@ -338,14 +338,31 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
     /* Stage in a private anonymous mapping and publish onto base via zero-copy mremap: base stays
      * PROT_NONE until regions[] is registered, so concurrent VirtualProtect/UnmapViewOfFile on base
      * cannot fault fill_image() (e.g. on TEB-less tt-hbroker) or pollute hnoacc[]. */
-    uint8_t *tmp = (uint8_t *)mmap(NULL, img_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t *tmp = (uint8_t *)mmap(NULL, img_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (tmp == MAP_FAILED) { rollback_sec_base(); tt_vm_unmap(base, view_sz); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    tt_vm_hide_range(tmp, img_size);
+    if (mprotect(tmp, img_size, PROT_READ | PROT_WRITE) != 0) {
+        tt_vm_unhide_range(tmp, img_size);
+        munmap(tmp, img_size);
+        rollback_sec_base();
+        tt_vm_unmap(base, view_sz);
+        *err = ERROR_NOT_ENOUGH_MEMORY;
+        return NULL;
+    }
     bool ok = fill_image(tmp);
     if (reloc_failed) rollback_sec_base();
-    if (!ok) { munmap(tmp, img_size); rollback_sec_base(); tt_vm_unmap(base, view_sz); return NULL; }
+    if (!ok) { (void)mprotect(tmp, img_size, PROT_NONE); tt_vm_unhide_range(tmp, img_size); munmap(tmp, img_size); rollback_sec_base(); tt_vm_unmap(base, view_sz); return NULL; }
     size_t off_sz = (size_t)off;
-    if (mprotect(tmp + off_sz, view_sz, PROT_NONE) != 0 ||
-        mremap(tmp + off_sz, view_sz, view_sz, MREMAP_MAYMOVE | MREMAP_FIXED, base) == MAP_FAILED) {
+    if (mprotect(tmp, img_size, PROT_NONE) != 0) {
+        tt_vm_unhide_range(tmp, img_size);
+        munmap(tmp, img_size);
+        rollback_sec_base();
+        tt_vm_unmap(base, view_sz);
+        *err = ERROR_NOT_ENOUGH_MEMORY;
+        return NULL;
+    }
+    tt_vm_unhide_range(tmp, img_size);
+    if (mremap(tmp + off_sz, view_sz, view_sz, MREMAP_MAYMOVE | MREMAP_FIXED, base) == MAP_FAILED) {
         munmap(tmp, img_size);
         rollback_sec_base();
         tt_vm_unmap(base, view_sz);
@@ -459,9 +476,8 @@ static DWORD file_map_to_section_access(DWORD access)
 }
 static HANDLE alloc_handle_sa_access(tt_object *o, const void *sa, DWORD access)
 {
-    HANDLE h = tt_handle_alloc_access(o, access);
-    if (h && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
-    return h;
+    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+    return tt_handle_alloc_flags_access(o, tt_sa_inherit(sa) ? 1u : 0u, access);
 }
 static void file_map_track(tt_object *o, int fd, DWORD prot, const struct stat *known = nullptr, tt_share **early = nullptr);   /* known: the stat of fd; early: its mark, taken over */
 /* the caller's handle is counted (util/named_object.h); NULL: the last error is set */
@@ -1195,9 +1211,9 @@ HANDLE tt_section_from_pe_fd(int fd, DWORD access, bool inherit)
     o->u.mapping.size = l.image_size;
     o->u.mapping.prot = 0x20 /* PAGE_EXECUTE_READ */ | 0x1000000 /* SEC_IMAGE */;
     file_map_track(o, fd, o->u.mapping.prot);
-    HANDLE h = tt_handle_alloc_access(o, access);
+    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+    HANDLE h = tt_handle_alloc_flags_access(o, inherit ? 1u : 0u, access);
     if (!h) { tt_object_release(o); return NULL; }
-    if (inherit) tt_handle_set_flags(h, 1, 1);
     return h;
 }
 

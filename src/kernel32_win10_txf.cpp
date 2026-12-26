@@ -26,6 +26,7 @@
 #include "util/named_object.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/win_id.h"
 #include "codepage.h"
 
@@ -837,8 +838,9 @@ static WINAPI BOOL tt_SetFileShortNameW(HANDLE file, LPCWSTR short_name)
         return FALSE;
     }
     std::u16string sn;
-    if (!tt_probe_copy_wstr(short_name, sn, 260)) {
-        tt_set_last_error(ERR_NOACCESS);
+    DWORD perr = 0;
+    if (!tt_probe_copy_wstr_err(short_name, sn, 32768, &perr)) {
+        tt_set_last_error(perr);
         return FALSE;
     }
     return set_file_short_name_impl(file, sn);
@@ -851,8 +853,9 @@ static WINAPI BOOL tt_SetFileShortNameA(HANDLE file, LPCSTR short_name)
         return FALSE;
     }
     std::string sn;
-    if (!tt_probe_copy_astr(short_name, sn, 260)) {
-        tt_set_last_error(ERR_NOACCESS);
+    DWORD perr = 0;
+    if (!tt_probe_copy_astr_err(short_name, sn, 32768, &perr)) {
+        tt_set_last_error(perr);
         return FALSE;
     }
     tt::A16 wn(sn.c_str(), -1, tt_file_cp());
@@ -1146,19 +1149,16 @@ static WINAPI BOOL tt_SetNamedPipeAttribute(HANDLE pipe, DWORD attr_type, LPSTR 
         return FALSE;
     }
     std::string name;
-    if (!tt_probe_copy_astr(attr_name, name, 1024)) {
-        tt_set_last_error(ERR_NOACCESS);
+    DWORD perr = 0;
+    if (!tt_probe_copy_astr_err(attr_name, name, 32768, &perr)) {
+        tt_set_last_error(perr);
         return FALSE;
     }
     if (name.empty()) {
         tt_set_last_error(ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (attr_val_len > 65536u) {
-        tt_set_last_error(ERR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    std::vector<uint8_t> val;
+    tt::TryBuf val;
     if (attr_val_len > 0) {
         if (!attr_val) {
             tt_set_last_error(ERR_INVALID_PARAMETER);
@@ -1168,11 +1168,23 @@ static WINAPI BOOL tt_SetNamedPipeAttribute(HANDLE pipe, DWORD attr_type, LPSTR 
             tt_set_last_error(ERR_NOACCESS);
             return FALSE;
         }
-        val.resize((size_t)attr_val_len);
-        memcpy(val.data(), attr_val, (size_t)attr_val_len);
+        BYTE chunk[2048];
+        for (size_t off = 0; off < (size_t)attr_val_len; ) {
+            size_t n = (size_t)attr_val_len - off;
+            if (n > sizeof chunk) n = sizeof chunk;
+            if (!tt_peek_copy(chunk, (const BYTE *)attr_val + off, n)) {
+                tt_set_last_error(ERR_NOACCESS);
+                return FALSE;
+            }
+            if (!val.append(chunk, n)) {
+                tt_set_last_error(ERR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            off += n;
+        }
     }
 
-    if (!tt_pipe_set_attr(f.get(), attr_type, name, val.data(), val.size())) {
+    if (!tt_pipe_set_attr(f.get(), attr_type, name, (const uint8_t *)val.data(), val.size())) {
         tt_set_last_error(ERR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }

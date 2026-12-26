@@ -13,6 +13,7 @@
 #include "util/handle_rights.h"
 #include "util/pe_view.h"
 #include "util/sd_probe.h"
+#include "util/unwind_undo.h"
 #include "fingerprint.h"
 #include "nt_hook_call.h"
 #include "nt_internal.h"
@@ -1632,7 +1633,14 @@ static WINAPI DWORD tt_Wow64SuspendThread(HANDLE hThread)
     if (!prev) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (DWORD)-1; }
     static void *s_hk;
     void *hk = tt_ntdll_hooked(&s_hk, "RtlWow64SuspendThread");   /* a program's hook on it */
-    NTSTATUS st = hk ? tt_hooked_nt(hk, hThread, prev.get()) : fn(hThread, prev.get());
+    NTSTATUS st;
+    if (hk) {
+        tt::UnwindUndo prev_undo(prev.heap ? (void *)prev.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+        st = tt_hooked_nt(hk, hThread, prev.get());
+        prev_undo.end();
+    } else {
+        st = fn(hThread, prev.get());
+    }
     if (st != 0) {
         tt_set_last_nt_error(st);
         return (DWORD)-1;
@@ -1919,6 +1927,9 @@ bool tt_kernelbase_developer_mode_enabled(void)
     return dev_mode_enabled_impl();
 }
 
+TT_NT_BRIDGE(Wow64SuspendThread)
+TT_NT_BRIDGE(TerminateProcessOnMemoryExhaustion)
+
 TT_EXPORTS("kernelbase", kernelbase_win10_sec,
     /* Enclave (5) */
     TT_X(CreateEnclave),
@@ -1954,10 +1965,10 @@ TT_EXPORTS("kernelbase", kernelbase_win10_sec,
     TT_X(QueryProcessAffinityUpdateMode),
     TT_X(GetProcessorSystemCycleTime),
     TT_X(SetFileIoOverlappedRange),
-    TT_X(Wow64SuspendThread),
+    TT_XNT(Wow64SuspendThread),
     TT_X(Wow64SetThreadDefaultGuestMachine),
     TT_X(SetComputerNameEx2W),
-    TT_X(TerminateProcessOnMemoryExhaustion),
+    TT_XNT(TerminateProcessOnMemoryExhaustion),
     /* Remote Pointer Encoding (2) */
     /* OS Boot / Manufacturing / CEIP / WTS / Alignment (6) */
     TT_X(CeipIsOptedIn),

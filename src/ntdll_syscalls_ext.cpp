@@ -28,6 +28,7 @@
  */
 #include "titania.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
 #include "util/handle_rights.h"
 #include "util/fd_sync.h"
@@ -2547,13 +2548,13 @@ static WINAPI NTSTATUS tt_NtEnumerateSystemEnvironmentValuesEx(ULONG info_class,
     if (!tt_privilege_enabled(22 /* SeSystemEnvironmentPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
     if (info_class != 1 && info_class != 2) return ST_INVALID_PARAMETER;
 
-    if (access("/sys/firmware/efi/efivars", F_OK) != 0) return ST_NOT_IMPLEMENTED;
-    DIR *d = opendir("/sys/firmware/efi/efivars");
+    std::string efivars_dir = std::string(tt_efi_root()) + "/efivars";
+    if (access(efivars_dir.c_str(), F_OK) != 0) return ST_NOT_IMPLEMENTED;
+    DIR *d = opendir(efivars_dir.c_str());
     if (!d) return errno == EACCES ? ST_PRIVILEGE_NOT_HELD : ST_NOT_IMPLEMENTED;
 
-    constexpr size_t MAX_ENUM_BYTES = 4u * 1024u * 1024u;
-    std::vector<BYTE> out;
-    size_t prev_off = (size_t)-1;
+    tt::TryBuf out, prev_entry;
+    bool oom = false;
     while (dirent *e = readdir(d)) {
         const char *fn = e->d_name;
         size_t flen = strlen(fn);
@@ -2569,74 +2570,87 @@ static WINAPI NTSTATUS tt_NtEnumerateSystemEnvironmentValuesEx(ULONG info_class,
         size_t name_bytes = (wchars + 1) * sizeof(WCHAR);
 
         ULONG attr_v = 0;
-        std::vector<BYTE> val_bytes;
+        tt::TryBuf raw;
         if (info_class == 2) {
             int fd = openat(dirfd(d), fn, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
             if (fd < 0) { free(wn); continue; }
             struct stat fst{};
-            bool ok = fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size >= 4 && fst.st_size <= 65536;
+            bool ok = fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode);
             if (ok) {
-                std::vector<BYTE> raw((size_t)fst.st_size);
-                size_t got = 0;
-                while (got < raw.size()) {
-                    ssize_t nr = read(fd, raw.data() + got, raw.size() - got);
+                BYTE chunk[2048];
+                for (;;) {
+                    ssize_t nr = read(fd, chunk, sizeof chunk);
                     if (nr < 0 && errno == EINTR) continue;
-                    if (nr <= 0) break;
-                    got += (size_t)nr;
+                    if (nr < 0) { ok = false; break; }
+                    if (nr == 0) break;
+                    if (!raw.append(chunk, (size_t)nr)) { oom = true; ok = false; break; }
                 }
-                if (got >= 4) {
+                if (ok && raw.size() >= 4) {
                     memcpy(&attr_v, raw.data(), 4);
-                    if (got > 4) val_bytes.assign(raw.begin() + 4, raw.begin() + got);
                 } else {
                     ok = false;
                 }
             }
             close(fd);
+            if (oom) { free(wn); break; }
             if (!ok) { free(wn); continue; }
         }
 
+        size_t val_len = raw.size() > 4 ? (raw.size() - 4) : 0;
         size_t hdr_sz = (info_class == 1) ? (4u + 16u) : (16u + 16u);
         size_t val_off = 0, raw_sz = 0, entry_sz = 0;
         if (__builtin_add_overflow(hdr_sz, name_bytes, &val_off)) { free(wn); continue; }
         if (info_class == 2) {
             if (__builtin_add_overflow(val_off, (size_t)3u, &val_off)) { free(wn); continue; }
             val_off &= ~(size_t)3u;
-            if (__builtin_add_overflow(val_off, val_bytes.size(), &raw_sz)) { free(wn); continue; }
+            if (__builtin_add_overflow(val_off, val_len, &raw_sz)) { free(wn); continue; }
         } else {
             raw_sz = val_off;
         }
         if (__builtin_add_overflow(raw_sz, (size_t)3u, &entry_sz)) { free(wn); continue; }
         entry_sz &= ~(size_t)3u;
         size_t new_total = 0;
-        if (__builtin_add_overflow(out.size(), entry_sz, &new_total) || new_total > MAX_ENUM_BYTES) {
+        if (__builtin_add_overflow(out.size(), prev_entry.size(), &new_total) ||
+            __builtin_add_overflow(new_total, entry_sz, &new_total) ||
+            new_total > UINT32_MAX || val_len > UINT32_MAX || val_off > UINT32_MAX) {
             free(wn);
+            oom = true;
             break;
         }
 
-        size_t cur_off = out.size();
-        if (prev_off != (size_t)-1) {
-            ULONG delta = (ULONG)(cur_off - prev_off);
-            memcpy(out.data() + prev_off, &delta, sizeof delta);
-        }
-        out.resize(new_total, 0);
+        tt::TryBuf cur;
+        static const BYTE zpad[4] = {};
+        ULONG zero = 0;
+        bool app_ok = cur.append(&zero, 4);
         if (info_class == 1) {
-            /* VARIABLE_NAME: NextEntryOffset (0), VendorGuid, Name[] */
-            memcpy(out.data() + cur_off + 4, &g, 16);
-            memcpy(out.data() + cur_off + 20, wn, name_bytes);
+            app_ok = app_ok && cur.append(&g, 16) && cur.append(wn, name_bytes);
         } else {
-            /* VARIABLE_NAME_AND_VALUE: NextEntryOffset (0), ValueOffset, ValueLength, Attributes, VendorGuid, Name[], Value[] */
-            ULONG vo = (ULONG)val_off, vl = (ULONG)val_bytes.size();
-            memcpy(out.data() + cur_off + 4, &vo, 4);
-            memcpy(out.data() + cur_off + 8, &vl, 4);
-            memcpy(out.data() + cur_off + 12, &attr_v, 4);
-            memcpy(out.data() + cur_off + 16, &g, 16);
-            memcpy(out.data() + cur_off + 32, wn, name_bytes);
-            if (!val_bytes.empty()) memcpy(out.data() + cur_off + val_off, val_bytes.data(), val_bytes.size());
+            ULONG vo = (ULONG)val_off, vl = (ULONG)val_len;
+            size_t name_pad = val_off - (32u + name_bytes);
+            app_ok = app_ok && cur.append(&vo, 4) && cur.append(&vl, 4) && cur.append(&attr_v, 4) &&
+                     cur.append(&g, 16) && cur.append(wn, name_bytes) &&
+                     (!name_pad || cur.append(zpad, name_pad)) &&
+                     (!val_len || cur.append(raw.data() + 4, val_len));
         }
-        prev_off = cur_off;
+        size_t tail_pad = entry_sz - cur.size();
+        app_ok = app_ok && (!tail_pad || cur.append(zpad, tail_pad));
         free(wn);
+        if (!app_ok) { oom = true; break; }
+
+        if (prev_entry.size() > 0) {
+            ULONG delta = (ULONG)prev_entry.size();
+            if (!out.append(&delta, 4) || !out.append(prev_entry.data() + 4, prev_entry.size() - 4)) {
+                oom = true;
+                break;
+            }
+        }
+        prev_entry = std::move(cur);
     }
     closedir(d);
+    if (!oom && prev_entry.size() > 0) {
+        if (!out.append(prev_entry.data(), prev_entry.size())) oom = true;
+    }
+    if (oom) return ST_NO_MEMORY;
 
     ULONG total = (ULONG)out.size();
     memcpy(len, &total, sizeof total);
@@ -3553,6 +3567,8 @@ static WINAPI NTSTATUS tt_RtlWow64SuspendThread(HANDLE thread_h, ULONG *prev_cou
     return fn ? fn(thread_h, prev_count) : ST_NOT_IMPLEMENTED;
 }
 
+TT_NT_BRIDGE(RtlWow64SuspendThread)
+
 static WINAPI CROSS_PROCESS_WORK_ENTRY_ *tt_RtlWow64PopAllCrossProcessWorkFromWorkList(CROSS_PROCESS_WORK_HDR_ *list, BOOLEAN *flush_out)
 {
     if (!list || !tt_mem_writable(list, sizeof *list)) return nullptr;
@@ -3732,7 +3748,7 @@ TT_EXPORTS("ntdll", ntdll_syscalls_ext,
     TT_X(RtlCreateUserProcess),
     TT_X(RtlOpenCrossProcessEmulatorWorkConnection),
     TT_X(RtlWow64GetSharedInfoProcess),
-    TT_X(RtlWow64SuspendThread),
+    TT_XNT(RtlWow64SuspendThread),
     TT_X(RtlWow64PopAllCrossProcessWorkFromWorkList),
     TT_X(RtlWow64PopCrossProcessWorkFromFreeList),
     TT_X(RtlWow64PushCrossProcessWorkOntoFreeList),
@@ -3740,9 +3756,11 @@ TT_EXPORTS("ntdll", ntdll_syscalls_ext,
     TT_X(RtlWow64RequestCrossProcessHeavyFlush))
 /* exports only one bitness of ntdll has (Windows) */
 #ifdef __x86_64__
+TT_NT_BRIDGE(RtlWow64GetThreadContext)
+TT_NT_BRIDGE(RtlWow64SetThreadContext)
 TT_EXPORTS("ntdll", ntdll_syscalls_ext_x64,
-    TT_X(RtlWow64GetThreadContext),
-    TT_X(RtlWow64SetThreadContext),
+    TT_XNT(RtlWow64GetThreadContext),
+    TT_XNT(RtlWow64SetThreadContext),
     TT_X(RtlWow64GetThreadSelectorEntry))
 #else
 TT_EXPORTS("ntdll", ntdll_syscalls_ext_wow64,

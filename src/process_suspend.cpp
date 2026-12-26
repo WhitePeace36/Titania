@@ -2601,8 +2601,16 @@ static void susp_alloc(tt_thread *t)
         }
     }
     if (!__atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE)) {
-        void *n = mmap(NULL, PE_ALL * sizeof(pe_rec), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);   /* (only what is used costs memory) */
-        if (n != MAP_FAILED) __atomic_store_n(&pe_recs, (pe_rec *)n, __ATOMIC_RELEASE);
+        void *n = mmap(NULL, PE_ALL * sizeof(pe_rec), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);   /* (only what is used costs memory) */
+        if (n != MAP_FAILED) {
+            tt_vm_hide_range(n, PE_ALL * sizeof(pe_rec));
+            if (mprotect(n, PE_ALL * sizeof(pe_rec), PROT_READ | PROT_WRITE) == 0)
+                __atomic_store_n(&pe_recs, (pe_rec *)n, __ATOMIC_RELEASE);
+            else {
+                tt_vm_unhide_range(n, PE_ALL * sizeof(pe_rec));
+                munmap(n, PE_ALL * sizeof(pe_rec));
+            }
+        }
     }
 }
 #ifdef __x86_64__

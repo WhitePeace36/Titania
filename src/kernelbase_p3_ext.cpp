@@ -3362,6 +3362,9 @@ void tt_clear_tz_override(void)
     __atomic_store_n(&tt_tz_is_set, false, __ATOMIC_RELEASE);
 }
 
+TT_NT_BRIDGE(VirtualProtectFromApp)
+TT_NT_BRIDGE(UnmapViewOfFile2)
+
 /* kernelbase-only exports (listed in src/kernelbase_only.inc; CopyMemoryNonTemporal is owned by Topic 452) */
 TT_EXPORTS("kernelbase", kernelbase_p3_ext,
     TT_X(ConvertAuxiliaryCounterToPerformanceCounter),
@@ -3385,9 +3388,9 @@ TT_EXPORTS("kernelbase", kernelbase_p3_ext,
     TT_X(QuirkIsEnabled3),
     TT_X(RemapPredefinedHandleInternal),
     TT_X(SetProcessGroupAffinity),
-    TT_X(UnmapViewOfFile2),
+    TT_XNT(UnmapViewOfFile2),
     TT_X(VirtualAllocFromApp),
-    TT_X(VirtualProtectFromApp))
+    TT_XNT(VirtualProtectFromApp))
 
 /* Shared kernelbase + kernel32 exports */
 TT_EXPORTS("kernel32", kernelbase_shared_p3_ext,

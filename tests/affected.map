@@ -16426,3 +16426,18 @@ src/stdctrls.cpp                     ^test_h19_gfxvk_1440\b
 src/dinput.cpp                       ^test_h19_gfxvk_1440\b
 src/user32_events.cpp                ^test_h19_gfxvk_1440\b
 tests/test_h19_gfxvk_1440.c          ^test_h19_gfxvk_1440\b
+
+# test_h19_coreac_1440: Bug Hunt 19 Slice 1 Core / Anti-Cheat / Handle-Inherit / SEH / Caps (H19A-4/5/6/7/8)
+src/file_map.cpp                     ^test_h19_coreac_1440\b
+src/kernel32_p3_ext.cpp              ^test_h19_coreac_1440\b
+src/ntdll_proc_rtl.cpp               ^test_h19_coreac_1440\b
+src/kernelbase_p3_ext.cpp            ^test_h19_coreac_1440\b
+src/kernelbase_win10_sec.cpp         ^test_h19_coreac_1440\b
+src/ntdll_sysinfo.cpp                ^test_h19_coreac_1440\b
+src/ntdll_syscalls_ext.cpp           ^test_h19_coreac_1440\b
+src/process_suspend.cpp              ^test_h19_coreac_1440\b
+src/process_thread.cpp               ^test_h19_coreac_1440\b
+src/ntdll_ktm_syscalls.cpp           ^test_h19_coreac_1440\b
+src/spawn.cpp                        ^test_h19_coreac_1440\b
+src/kernel32_win10_txf.cpp           ^test_h19_coreac_1440\b
+tests/test_h19_coreac_1440.c         ^test_h19_coreac_1440\b

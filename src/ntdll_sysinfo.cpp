@@ -31,6 +31,7 @@
 #include "fingerprint.h"
 #include "nt_hook_call.h"
 #include "util/endian.h"
+#include "util/guest_copy.h"
 #include "util/fd_io.h"
 #include "util/guid.h"
 #include "util/pe_view.h"
@@ -1041,18 +1042,6 @@ pthread_mutex_t cpuset_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<ULONG> process_sets;                            /* SetProcessDefaultCpuSets */
 std::unordered_map<uint64_t, std::vector<ULONG>> thread_sets;  /* SetThreadSelectedCpuSets, by t->serial */
 
-/* ids -> a mask of logical indexes; false: an unknown id */
-bool sets_mask(const ULONG *ids, ULONG n, uint64_t *mask)
-{
-    int cpus = tt_ncpus();
-    if (cpus > 64) cpus = 64;   /* one 64-bit mask (bug: undefined shifts past 64 CPUs) */
-    *mask = 0;
-    for (ULONG i = 0; i < n; i++) {
-        if (ids[i] < 0x100 || ids[i] >= 0x100u + (ULONG)cpus) return false;
-        *mask |= 1ull << (ids[i] - 0x100);
-    }
-    return true;
-}
 tt_thread *thread_of_handle(HANDLE h, tt::Ref &ref, DWORD *rights)
 {
     *rights = 0;
@@ -1062,13 +1051,41 @@ tt_thread *thread_of_handle(HANDLE h, tt::Ref &ref, DWORD *rights)
 }
 bool copy_ids(const ULONG *ids, ULONG count, std::vector<ULONG> &local, uint64_t *mask)
 {
-    if ((count && !ids) || count > 65536u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
-    if (count) {
-        if (!tt_mem_readable(ids, (size_t)count * sizeof(ULONG))) { tt_set_last_error(ERROR_NOACCESS); return false; }
-        local.resize(count);
-        memcpy(local.data(), ids, (size_t)count * sizeof(ULONG));
+    if (count && !ids) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    *mask = 0;
+    local.clear();
+    if (!count) return true;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)count, sizeof(ULONG), &bytes) || !tt_mem_readable(ids, bytes)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return false;
     }
-    if (!sets_mask(local.data(), count, mask)) { tt_set_last_error(813 /* ERROR_CPU_SET_INVALID */); return false; }
+    int cpus = tt_ncpus();
+    if (cpus > 64) cpus = 64;   /* one 64-bit mask (bug: undefined shifts past 64 CPUs) */
+    uint64_t m = 0;
+    ULONG chunk[512];   /* 2048 B stack buffer */
+    for (ULONG off = 0; off < count; ) {
+        ULONG n = count - off;
+        if (n > 512u) n = 512u;
+        if (!tt_peek_copy(chunk, ids + off, (size_t)n * sizeof(ULONG))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return false;
+        }
+        for (ULONG i = 0; i < n; i++) {
+            ULONG id = chunk[i];
+            if (id < 0x100u || id >= 0x100u + (ULONG)cpus) {
+                tt_set_last_error(813 /* ERROR_CPU_SET_INVALID */);
+                return false;
+            }
+            uint64_t bit = 1ull << (id - 0x100u);
+            if (!(m & bit)) {
+                m |= bit;
+                local.push_back(id);
+            }
+        }
+        off += n;
+    }
+    *mask = m;
     return true;
 }
 BOOL give_ids(const std::vector<ULONG> &v, ULONG *out, ULONG count, ULONG *required)
@@ -1192,11 +1209,11 @@ static DWORD fw_get(const WCHAR *name, const WCHAR *guid, void *buf, DWORD size,
     if (!tt_privilege_enabled(22)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD_); return 0; }
     if (!name || !guid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     size_t nlen = 0, glen = 0;
-    if (!tt_safe_wcsnlen(name, 4096, &nlen) || !tt_safe_wcsnlen(guid, 128, &glen)) {
+    if (!tt_safe_wcsnlen(name, 32768, &nlen) || !tt_safe_wcsnlen(guid, 128, &glen)) {
         tt_set_last_error(ERROR_NOACCESS);
         return 0;
     }
-    if (nlen >= 4096 || glen == 0 || glen >= 128) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (nlen >= 32768 || glen == 0 || glen >= 128) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     std::vector<WCHAR> nbuf(nlen + 1);
     if (nlen) memcpy(nbuf.data(), name, nlen * sizeof(WCHAR));
     nbuf[nlen] = 0;
@@ -1233,11 +1250,11 @@ static WINAPI DWORD tt_GetFirmwareEnvironmentVariableExA(const char *name, const
     if (!tt_privilege_enabled(22)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD_); return 0; }
     if (!name || !guid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     size_t nlen = 0, glen = 0;
-    if (!tt_safe_strnlen(name, 1, 4096, &nlen) || !tt_safe_strnlen(guid, 1, 128, &glen)) {
+    if (!tt_safe_strnlen(name, 1, 32768, &nlen) || !tt_safe_strnlen(guid, 1, 128, &glen)) {
         tt_set_last_error(ERROR_NOACCESS);
         return 0;
     }
-    if (nlen >= 4096 || glen == 0 || glen >= 128) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (nlen >= 32768 || glen == 0 || glen >= 128) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     std::string ns(name, nlen), gs(guid, glen);
     tt::A16 nw(ns.c_str()), gw(gs.c_str());
     return fw_get(nw, gw, buf, size, attrs);
@@ -1250,9 +1267,9 @@ static BOOL fw_set(const WCHAR *name, const WCHAR *guid, const void *val, DWORD 
     if (!tt_privilege_enabled(22)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD_); return FALSE; }
     if (!name || !guid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     size_t nlen = 0, glen = 0;
-    if (!tt_safe_wcsnlen(name, 4096, &nlen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!tt_safe_wcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (!tt_safe_wcsnlen(guid, 128, &glen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (nlen == 0 || nlen >= 4096 || glen == 0 || glen >= 128) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (nlen == 0 || nlen >= 32768 || glen == 0 || glen >= 128) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (size > 0 && (!val || !tt_mem_readable(val, size))) {
         tt_set_last_error(val ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1275,9 +1292,9 @@ static WINAPI BOOL tt_SetFirmwareEnvironmentVariableA(const char *n, const char 
     if (!tt_privilege_enabled(22)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD_); return FALSE; }
     if (!n || !g) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     size_t nlen = 0, glen = 0;
-    if (!tt_safe_strnlen(n, 1, 4096, &nlen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!tt_safe_strnlen(n, 1, 32768, &nlen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (!tt_safe_strnlen(g, 1, 128, &glen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (nlen == 0 || nlen >= 4096 || glen == 0 || glen >= 128) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (nlen == 0 || nlen >= 32768 || glen == 0 || glen >= 128) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string ns(n, nlen), gs(g, glen);
     tt::A16 nw(ns.c_str()), gw(gs.c_str());
     return fw_set(nw, gw, v, s);
@@ -1289,7 +1306,9 @@ TT_EXPORTS("kernel32", firmware, TT_X(IsSystemResumeAutomatic), TT_X(GetFirmware
     TT_X(GetFirmwareEnvironmentVariableA), TT_X(GetFirmwareEnvironmentVariableExW), TT_X(GetFirmwareEnvironmentVariableExA),
     TT_X(SetFirmwareEnvironmentVariableW), TT_X(SetFirmwareEnvironmentVariableA), TT_X(SetFirmwareEnvironmentVariableExW),
     TT_X(SetFirmwareEnvironmentVariableExA))
+TT_NT_BRIDGE(RtlGetNativeSystemInformation)
+
 TT_EXPORTS("ntdll", ntdll_sysinfo, TT_X(NtQuerySystemInformationEx), { "ZwQuerySystemInformationEx", (void *)tt_NtQuerySystemInformationEx },
-    TT_X(RtlGetNativeSystemInformation))
+    TT_XNT(RtlGetNativeSystemInformation))
 TT_EXPORTS("kernel32", cpusets, TT_X(GetSystemCpuSetInformation), TT_X(SetProcessDefaultCpuSets), TT_X(GetProcessDefaultCpuSets),
     TT_X(SetThreadSelectedCpuSets), TT_X(GetThreadSelectedCpuSets))

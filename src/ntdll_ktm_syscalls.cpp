@@ -33,6 +33,7 @@
 #include "util/fd_io.h"
 #include "util/fd_sync.h"
 #include "util/host_move.h"
+#include "util/try_alloc.h"
 #include "util/random.h"
 #include "util/readdir.h"
 #include "util/named_object.h"
@@ -101,8 +102,17 @@ constexpr ULONG OBJ_INHERIT_          = 0x00000002u;
 constexpr ULONG OBJ_CASE_INSENSITIVE_ = 0x00000040u;
 constexpr ULONG OBJ_OPENIF_           = 0x00000080u;
 constexpr DWORD ACCESS_NONE_SENTINEL  = 0x00800000u; /* matches ntdll_eventpair.cpp TT_ACCESS_NONE */
-constexpr size_t MAX_KTM_STRING_CHARS = 1024;
-constexpr ULONG MAX_KTM_BLOB_BYTES    = 16u * 1024u * 1024u;
+
+struct KtmProtoBlob {
+    tt_ktm::KtmGuid id{};
+    tt::TryBuf info;
+    ULONG opts = 0;
+};
+std::unordered_map<const tt_ktm::rm_state *, std::vector<KtmProtoBlob>> &rm_protos()
+{
+    static auto *m = new std::unordered_map<const tt_ktm::rm_state *, std::vector<KtmProtoBlob>>();
+    return *m;
+}
 
 constexpr bool IS64 = sizeof(void *) == 8;
 
@@ -219,7 +229,7 @@ inline bool read_guid(const tt_ktm::KtmGuid *p, tt_ktm::KtmGuid &out, NTSTATUS *
     return true;
 }
 
-bool read_us(const UNICODE_STRING *us, std::u16string &out, NTSTATUS *st, size_t max_chars = MAX_KTM_STRING_CHARS)
+bool read_us(const UNICODE_STRING *us, std::u16string &out, NTSTATUS *st)
 {
     out.clear();
     if (!rd(us, sizeof(UNICODE_STRING), sizeof(ULONG), st)) return false;
@@ -230,10 +240,6 @@ bool read_us(const UNICODE_STRING *us, std::u16string &out, NTSTATUS *st, size_t
         return false;
     }
     if (!u.Length) return true;
-    if (u.Length / 2 > max_chars) {
-        if (st) *st = ST_INVALID_PARAMETER;
-        return false;
-    }
     if (!rd(u.Buffer, u.Length, sizeof(WCHAR), st)) return false;
     out.resize(u.Length / 2);
     memcpy(&out[0], u.Buffer, u.Length);
@@ -996,6 +1002,7 @@ void rm_destroy(void *p)
             auto &reg = ktm_reg();
             tt::ScopedLock lk(reg.mu);
             reg_erase_if_match_locked(reg.rms, r->id, p);
+            rm_protos().erase(r);
         }
         delete r;
     }
@@ -1991,28 +1998,38 @@ static WINAPI NTSTATUS tt_NtRegisterProtocolAddressInformation(HANDLE rm_handle,
     if (!protocol_id) return ST_INVALID_PARAMETER;
     tt_ktm::KtmGuid pid{};
     if (!read_guid(protocol_id, pid, &st)) return st;
-    if (info_size > MAX_KTM_BLOB_BYTES) return ST_INVALID_PARAMETER;
     if (info_size > 0 && !rd(info, info_size, 1, &st)) return st;
     if (create_opts & ~tt_ktm::CRM_OPT_MAX) return ST_INVALID_PARAMETER;
 
     tt_ktm::KtmRef<tt_ktm::rm_state> r;
     if (NTSTATUS hst = ref_rm(rm_handle, tt_ktm::RM_REGISTER_PROTOCOL, r)) return hst;
 
-    std::vector<BYTE> blob;
+    tt::TryBuf blob;
     if (info_size > 0) {
-        blob.resize(info_size);
-        memcpy(blob.data(), info, info_size);
-    }
-    auto &reg = tt_ktm::ktm_reg();
-    tt::ScopedLock lk(reg.mu);
-    for (auto &e : r->protocols) {
-        if (tt_ktm::guid_eq(e.id, pid)) {
-            e.info = std::move(blob);
-            e.opts = create_opts;
-            return ST_OK;
+        BYTE chunk[2048];
+        for (size_t off = 0; off < info_size; ) {
+            size_t n = info_size - off;
+            if (n > sizeof chunk) n = sizeof chunk;
+            if (!tt_peek_copy(chunk, (const BYTE *)info + off, n)) return ST_ACCESS_VIOLATION;
+            if (!blob.append(chunk, n)) return ST_NO_MEMORY;
+            off += n;
         }
     }
-    r->protocols.push_back({ pid, std::move(blob), create_opts });
+    tt::TryBuf old_blob;
+    {
+        auto &reg = tt_ktm::ktm_reg();
+        tt::ScopedLock lk(reg.mu);
+        auto &plist = rm_protos()[r.operator->()];
+        for (auto &e : plist) {
+            if (tt_ktm::guid_eq(e.id, pid)) {
+                old_blob = std::move(e.info);
+                e.info = std::move(blob);
+                e.opts = create_opts;
+                return ST_OK;
+            }
+        }
+        plist.push_back({ pid, std::move(blob), create_opts });
+    }
     return ST_OK;
 }
 
@@ -2193,13 +2210,13 @@ static WINAPI NTSTATUS tt_NtSetInformationTransaction(HANDLE tx_handle, ULONG in
         if (info_len < sizeof(TRANSACTION_PROPERTIES_HEADER_)) return ST_INFO_LENGTH_MISMATCH;
         TRANSACTION_PROPERTIES_HEADER_ hdr{};
         memcpy(&hdr, info, sizeof hdr);
-        if ((hdr.DescriptionLength & 1u) != 0) return ST_INVALID_PARAMETER;
+        if ((hdr.DescriptionLength & 1u) != 0 || hdr.DescriptionLength > 0xFFFEu) return ST_INVALID_PARAMETER;
         if (hdr.DescriptionLength > info_len - sizeof(TRANSACTION_PROPERTIES_HEADER_)) return ST_INVALID_PARAMETER;
-        if (hdr.DescriptionLength / 2 > MAX_KTM_STRING_CHARS) return ST_INVALID_PARAMETER;
         std::u16string dstr;
         if (hdr.DescriptionLength > 0) {
             dstr.resize(hdr.DescriptionLength / 2);
-            memcpy(&dstr[0], (const BYTE *)info + sizeof(TRANSACTION_PROPERTIES_HEADER_), hdr.DescriptionLength);
+            if (!tt_peek_copy(&dstr[0], (const BYTE *)info + sizeof(TRANSACTION_PROPERTIES_HEADER_), hdr.DescriptionLength))
+                return ST_ACCESS_VIOLATION;
         }
         auto &reg = tt_ktm::ktm_reg();
         tt::ScopedLock lk(reg.mu);
@@ -2262,7 +2279,6 @@ static WINAPI NTSTATUS tt_NtPropagationComplete(HANDLE rm_handle, ULONG request_
                                                 ULONG buf_len, const void *buf)
 {
     NTSTATUS st = 0;
-    if (buf_len > MAX_KTM_BLOB_BYTES) return ST_INVALID_PARAMETER;
     if (buf_len > 0 && !rd(buf, buf_len, 1, &st)) return st;
 
     tt_ktm::KtmRef<tt_ktm::rm_state> r;
@@ -2459,7 +2475,6 @@ static WINAPI NTSTATUS tt_NtSetInformationEnlistment(HANDLE en_handle, ULONG inf
                                                      const void *info, ULONG info_len)
 {
     NTSTATUS st = 0;
-    if (info_len > MAX_KTM_BLOB_BYTES) return ST_INVALID_PARAMETER;
     if (info_len > 0 && !rd(info, info_len, 1, &st)) return st;
 
     tt_ktm::KtmRef<tt_ktm::enlist_state> e;
