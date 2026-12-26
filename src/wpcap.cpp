@@ -16,6 +16,7 @@
 #include "util/file_save.h"
 #include "util/file_url.h"
 #include "util/guest_copy.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <arpa/inet.h>
 #include <atomic>
@@ -1318,7 +1319,7 @@ static void pcap_handle_destroy(PcapHandle *p)
 {
     HostPcapApi &h = host_pcap();
     if (p->host && h.close_fn) h.close_fn(p->host);
-    if (p->win_fp && tt_thread_has_teb()) close_guest_fp(p->win_fp);
+    if (p->win_fp && !tt_unwind_ending && !tt_nosuspend && tt_thread_has_teb()) close_guest_fp(p->win_fp);
     if (p->fp) fclose(p->fp);
     if (p->owned_osfd) tt_handle_close(p->owned_osfd);
     if (p->event_handle) tt_handle_close(p->event_handle);

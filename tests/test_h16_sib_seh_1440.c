@@ -296,6 +296,10 @@ static int (__cdecl *p_pcap_loop)(void *, int, pcap_handler_t, unsigned char *);
 
 static int g_pcap_calls = 0;
 static int g_pcap_raise = 0;
+static void *g_pcap_term_fp = NULL;
+static HANDLE g_pcap_term_ready = NULL;
+static HANDLE g_pcap_term_hold = NULL;
+static void (__cdecl *p_msvcrt_lock_file)(void *) = NULL;
 
 static void __cdecl pcap_close_in_cb(unsigned char *user, const void *hdr, const unsigned char *bytes)
 {
@@ -303,6 +307,21 @@ static void __cdecl pcap_close_in_cb(unsigned char *user, const void *hdr, const
     g_pcap_calls++;
     p_pcap_close((void *)user);
     if (g_pcap_raise) RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+}
+
+static void __cdecl pcap_close_lock_wait_cb(unsigned char *user, const void *hdr, const unsigned char *bytes)
+{
+    (void)hdr; (void)bytes;
+    p_pcap_close((void *)user);
+    if (g_pcap_term_fp && p_msvcrt_lock_file) p_msvcrt_lock_file(g_pcap_term_fp);
+    SetEvent(g_pcap_term_ready);
+    WaitForSingleObject(g_pcap_term_hold, 10000);
+}
+
+static DWORD WINAPI pcap_term_worker(void *arg)
+{
+    p_pcap_dispatch(arg, 4, pcap_close_lock_wait_cb, (unsigned char *)arg);
+    return 0;
 }
 
 static void call_pcap_dispatch_seh(void *arg)
@@ -384,16 +403,43 @@ static void test_h16p5_wpcap(void)
         CHECK(g_pcap_calls == 1 && r == -2, "H16P-5 loop close-in-cb calls=%d r=%d", g_pcap_calls, r);
     }
 
-    /* 3. pcap_dispatch where callback calls pcap_close(p) AND raises SEH */
+    /* 3. pcap_dispatch where callback calls pcap_close(p) AND raises SEH (with pcap_file(p) open) */
+    void *(__cdecl *p_pcap_file)(void *) = (void *(__cdecl *)(void *))(void *)GetProcAddress(wp, "pcap_file");
+    HMODULE msvcrt = LoadLibraryA("msvcrt.dll");
+    p_msvcrt_lock_file = msvcrt ? (void (__cdecl *)(void *))(void *)GetProcAddress(msvcrt, "_lock_file") : NULL;
+    CHECK(p_pcap_file && p_msvcrt_lock_file, "H16P-5 pcap_file / msvcrt!_lock_file exports");
+
     void *p3 = p_open_offline(path, errbuf);
     CHECK(p3 != NULL, "H16P-5 open_offline 3: %s", errbuf);
     if (p3) {
+        if (p_pcap_file) CHECK(p_pcap_file(p3) != NULL, "H16P-5 pcap_file(p3)");
         g_pcap_calls = 0; g_pcap_raise = 1;
         struct seh_node sn = { 0, 0, 0 };
         int caught = h16s_seh_call(call_pcap_dispatch_seh, p3, &sn);
         CHECK(caught && sn.code == TEST_SEH_CODE && g_pcap_calls == 1,
               "H16P-5 dispatch SEH unwind caught=%d code=0x%08lx calls=%d", caught, (unsigned long)sn.code, g_pcap_calls);
         g_pcap_raise = 0;
+    }
+
+    /* 4. TerminateThread while callback holds _lock_file(pcap_file(p)) after pcap_close(p) must not deadlock */
+    void *p4 = p_open_offline(path, errbuf);
+    CHECK(p4 != NULL, "H16P-5 open_offline 4: %s", errbuf);
+    if (p4 && p_pcap_file && p_msvcrt_lock_file) {
+        g_pcap_term_fp = p_pcap_file(p4);
+        CHECK(g_pcap_term_fp != NULL, "H16P-5 pcap_file(p4)");
+        g_pcap_term_ready = CreateEventA(NULL, TRUE, FALSE, NULL);
+        g_pcap_term_hold = CreateEventA(NULL, TRUE, FALSE, NULL);
+        HANDLE th = CreateThread(NULL, 0, pcap_term_worker, p4, 0, NULL);
+        CHECK(th != NULL, "H16P-5 CreateThread pcap_term_worker");
+        if (th) {
+            CHECK(WaitForSingleObject(g_pcap_term_ready, 5000) == WAIT_OBJECT_0, "H16P-5 wait term_ready");
+            CHECK(TerminateThread(th, 0), "H16P-5 TerminateThread");
+            CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "H16P-5 wait terminated worker");
+            CloseHandle(th);
+        }
+        CloseHandle(g_pcap_term_ready);
+        CloseHandle(g_pcap_term_hold);
+        g_pcap_term_fp = NULL;
     }
 
     DeleteFileA(path);
