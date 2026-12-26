@@ -179,12 +179,12 @@ bool tt_parse_pci_bdf(const std::string &dev_dir, const char *real_path,
     }
     return false;
 }
-static uint64_t parse_pci_resource_vram(const std::string &dev_dir)
+[[gnu::noinline]] static uint64_t parse_pci_resource_vram(const std::string &dev_dir)
 {
-    char buf[4096] = { 0 };
-    if (!read_file(dev_dir + "/resource", buf, sizeof buf - 1)) return 0;
+    std::string buf(4096, '\0');
+    if (!read_file(dev_dir + "/resource", buf.data(), buf.size() - 1)) return 0;
     uint64_t best = 0;
-    for (char *p = buf; p && *p; ) {
+    for (char *p = buf.data(); p && *p; ) {
         char *nl = strchr(p, '\n');
         if (nl) *nl = 0;
         unsigned long long s = 0, e = 0, fl = 0;
@@ -1264,10 +1264,9 @@ static void scan_adapters(std::vector<tt_display_adapter> &out)
         long cls = read_hex(dev + "/class", 0x030000);
         if (((uint32_t)cls >> 16) != 0x03) continue;
         if (!tt_drm_card_reachable(c, dev, ven)) continue;
-        char real[PATH_MAX] = { 0 };
-        const char *rp = realpath(dev.c_str(), real);
+        char *rp = realpath(dev.c_str(), nullptr);
         std::string key = rp ? rp : dev;
-        if (std::find(seen_real.begin(), seen_real.end(), key) != seen_real.end()) continue;
+        if (std::find(seen_real.begin(), seen_real.end(), key) != seen_real.end()) { free(rp); continue; }
         seen_real.push_back(key);
 
         tt_display_adapter a;
@@ -1282,6 +1281,7 @@ static void scan_adapters(std::vector<tt_display_adapter> &out)
         a.hash = tt_display_sysfs_hash(key.c_str());
         snprintf(a.sysfs_dev, sizeof a.sysfs_dev, "%s", dev.c_str());
         bool have_bdf = tt_parse_pci_bdf(dev, rp, a.pci_domain, a.pci_bus, a.pci_dev, a.pci_func);
+        free(rp);
 
         uint64_t vram_sysfs = read_u64(dev + "/mem_info_vram_total", 0);
         if (a.ven == 0x8086 && a.pci_bus == 0 && a.pci_dev == 2) {

@@ -2079,6 +2079,7 @@ wayland_tests() {  # compositor-label
     fi
     run "test_h14a_vkwl_1440 on Wayland (Hunt-14 P1A: H14A-7 probe_x/opaque_state defaults, H14A-8 present_surface alpha/pend_seq, H14A-9 Wayland proxy & before_attach)" "TEST_H14A_VKWL_WESTON_1440 OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h14a_vkwl_1440.exe --weston
     run "test_h15a_vkwl_1440 on Wayland (Hunt-15 P1A: H15A-2 fix_extent race, H15A-3 embed remote_frame OOM, H15A-7 Wayland NULL proxy guards)" "TEST_H15A_VKWL_WESTON_1440 OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h15a_vkwl_1440.exe --weston
+    run "test_h16a_vk_1440 on Wayland (Hunt-16 P1A: H16A-4 vk10 device_modifiers KHR/NULL, H16A-3 drain_nonblock <4KiB stack, H16A-1 mixed remote+local present, H16A-5 present_timing fault-safe)" "TEST_H16A_VK_WESTON_1440 OK" env TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16a_vk_1440.exe --weston
 }
 #@ wayland
 
@@ -7070,6 +7071,8 @@ run "test_h15_cln_d_1440 (Hunt-15 Sibling Cleanup D: richedit spoofed outer vtab
 run "test_h16b_gfx_1440 (Hunt-16 P1B GDI & User32 Hooks: LineDDA AppCall/callable, cwp/msgfilter poke, ellipse/AngleArc clamp, gdi/surface nothrow)" "TEST_H16B_GFX_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16b_gfx_1440.exe
 run "test_com_fast_1440 (tt_vm_code_executable vm_vq_cache fast path & VirtualProtect invalidation, com_slots IUnknown dedup, Stream::membuf 128B small_buf)" "TEST_COM_FAST_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_com_fast_1440.exe
 run "test_h15_cln_f_1440 (Hunt-15 Sibling Cleanup F: SIB-H15P6-26 ws2_32_sock, SIB-H15P6-27 dnsapi, SIB-H15P6-13 p4_com_classes post-wait/post-AppCall tt_poke_copy)" "TEST_H15_CLN_F_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h15_cln_f_1440.exe
+run "test_h16a_vk_1440 (Hunt-16 P1A: H16A-1 non-LAA i386 VkQueue & vk32_arena spill, H16A-3 scan_adapters & vkSetHdrMetadataEXT <4KiB stack)" "TEST_H16A_VK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16a_vk_1440.exe
+run "test_h16a_vk_1440 icd (Hunt-16 P1A: H16A-1 arena spill, H16A-2 keyed-mutex timeout_ms & tt_vk_km_flush during shm->releasing)" "TEST_H16A_VK_ICD_1440 OK" ${NO_VK:+skip="TEST_H16A_VK_ICD_1440 SKIP"} env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server VK_DRIVER_FILES="$PWD/$T/env_gpu_icd.json" TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16a_vk_1440.exe --icd
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

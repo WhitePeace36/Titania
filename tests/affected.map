@@ -15216,3 +15216,8 @@ src/ws2_32_sock.cpp                  ^test_h15_cln_f_1440\b
 src/dnsapi.cpp                       ^test_h15_cln_f_1440\b
 src/p4_com_classes.cpp               ^test_h15_cln_f_1440\b
 tests/test_h15_cln_f_1440.c          ^test_h15_cln_f_1440\b
+# test_h16a_vk_1440: Hunt-16 P1A Vulkan/D3DKMT/Display (H16A-1..5)
+src/vulkan.cpp                       ^test_h16a_vk_1440\b
+src/d3dkmt.cpp                       ^test_h16a_vk_1440\b
+src/display.cpp                      ^test_h16a_vk_1440\b
+tests/test_h16a_vk_1440.c            ^test_h16a_vk_1440\b

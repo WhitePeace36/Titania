@@ -6047,26 +6047,41 @@ std::shared_ptr<kmt_mutex_obj> tt_kmt_create_vk_keyed_mutex(uint64_t initial_key
 int tt_kmt_vk_keyed_mutex_acquire(const std::shared_ptr<kmt_mutex_obj> &km, uint64_t key, uint32_t timeout_ms)
 {
     if (!km || !km->shm) return -1;
-    {
-        uint32_t my_pid = kmt_my_pid();
-        uint64_t my_start = kmt_my_start();
-        kmt_mutex_shm *shm = km->shm;
-        KmtShmGuard g(shm);
-        while (shm->held && shm->owner_pid == my_pid && shm->owner_start == my_start && shm->owner_local == 0) {
-            if (!shm->releasing) return -2;   /* Win11: double-acquiring a Vulkan-owned keyed mutex fails with VK_ERROR_UNKNOWN */
-            uint32_t seq = __atomic_load_n(&shm->wait_seq, __ATOMIC_RELAXED);
-            shm->waiters = 1;
-            g.unlock();
-            kmt_futex_wait_rel(&shm->wait_seq, seq, nullptr);
-            g.relock();
-        }
-    }
     bool immediate = (timeout_ms == 0);
     bool timed = (timeout_ms != 0 && timeout_ms != 0xFFFFFFFFu);
     struct timespec deadline = {};
     if (timed) {
         clock_gettime(CLOCK_MONOTONIC, &deadline);
         deadline = kmt_ts_add_ms(deadline, timeout_ms);
+    }
+    {
+        uint32_t my_pid = kmt_my_pid();
+        uint64_t my_start = kmt_my_start();
+        kmt_mutex_shm *shm = km->shm;
+        bool flushed = false;
+        KmtShmGuard g(shm);
+        while (shm->held && shm->owner_pid == my_pid && shm->owner_start == my_start && shm->owner_local == 0) {
+            if (!shm->releasing) return -2;   /* Win11: double-acquiring a Vulkan-owned keyed mutex fails with VK_ERROR_UNKNOWN */
+            if (!flushed) {
+                flushed = true;
+                g.unlock();
+                tt_vk_km_flush();
+                g.relock();
+                continue;
+            }
+            if (immediate) return 1;
+            struct timespec now = {};
+            if (timed) {
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                if (kmt_ts_ge(now, deadline)) return 1;
+            }
+            uint32_t seq = __atomic_load_n(&shm->wait_seq, __ATOMIC_RELAXED);
+            shm->waiters = 1;
+            g.unlock();
+            if (timed) kmt_futex_wait_abs_mono(&shm->wait_seq, seq, &deadline);
+            else       kmt_futex_wait_rel(&shm->wait_seq, seq, nullptr);
+            g.relock();
+        }
     }
     NTSTATUS st = kmt_acquire_mutex_shm(km, nullptr, 0, key, timed, immediate, deadline, nullptr, nullptr);
     if (st == KMT_STATUS_SUCCESS) return 0;
