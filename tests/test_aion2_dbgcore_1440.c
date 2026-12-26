@@ -323,9 +323,13 @@ static void test_sibling_dlls(void)
         PFN_DllGetClassObject dgco = (PFN_DllGetClassObject)GetProcAddress(htwin, "DllGetClassObject");
         CHECK(dgco != NULL, "SIB-DLL-4: twinui!DllGetClassObject");
         if (dgco) {
+            /* Unaligned GUID pointer check (R1 #2) */
+            uint8_t unaligned_c[sizeof(GUID) + 1], unaligned_i[sizeof(GUID) + 1];
+            memcpy(unaligned_c + 1, &CLSID_AppActMgr_, sizeof(GUID));
+            memcpy(unaligned_i + 1, &IID_IClassFactory_, sizeof(GUID));
             void *cf = NULL;
-            HRESULT hr = dgco(&CLSID_AppActMgr_, &IID_IClassFactory_, &cf);
-            CHECK(SUCCEEDED(hr) && cf != NULL, "SIB-DLL-4: twinui!DllGetClassObject(ApplicationActivationManager)");
+            HRESULT hr = dgco((const GUID *)(unaligned_c + 1), (const GUID *)(unaligned_i + 1), &cf);
+            CHECK(SUCCEEDED(hr) && cf != NULL, "SIB-DLL-4: twinui!DllGetClassObject(unaligned CLSID_AppActMgr)");
             if (cf) ((ULONG (WINAPI **)(void *))(*(void **)cf))[2](cf);
         }
     }
@@ -336,7 +340,14 @@ static void test_sibling_dlls(void)
     HMODULE hclb_api = LoadLibraryA("ext-ms-win-com-clbcatq-l1-1-0.dll");
     CHECK(hclb_api != NULL, "SIB-DLL-5: LoadLibraryA(ext-ms-win-com-clbcatq-l1-1-0.dll)");
     if (hclb) {
-        CHECK(GetProcAddress(hclb, "DllGetClassObject") != NULL, "SIB-DLL-5: clbcatq!DllGetClassObject");
+        PFN_DllGetClassObject clb_dgco = (PFN_DllGetClassObject)GetProcAddress(hclb, "DllGetClassObject");
+        CHECK(clb_dgco != NULL, "SIB-DLL-5: clbcatq!DllGetClassObject");
+        if (clb_dgco) {
+            /* R1 #1: clbcatq!DllGetClassObject must NOT expose unrelated global COM CLSIDs */
+            void *cf = (void *)(uintptr_t)0x1234;
+            HRESULT hr = clb_dgco(&CLSID_NetFwPolicy2_, &IID_IClassFactory_, &cf);
+            CHECK(hr == (HRESULT)0x80040111 && cf == NULL, "SIB-DLL-5: clbcatq!DllGetClassObject rejects unrelated CLSID");
+        }
         CHECK(GetProcAddress(hclb, "DllCanUnloadNow") != NULL, "SIB-DLL-5: clbcatq!DllCanUnloadNow");
         PFN_GetCatalogObject gco = (PFN_GetCatalogObject)GetProcAddress(hclb, "GetCatalogObject");
         CHECK(gco != NULL, "SIB-DLL-5: clbcatq!GetCatalogObject");
@@ -377,9 +388,12 @@ static void test_sibling_dlls(void)
         PFN_DllGetClassObject dgco = (PFN_DllGetClassObject)GetProcAddress(hfw, "DllGetClassObject");
         CHECK(dgco != NULL, "SIB-DLL-6: firewallapi!DllGetClassObject");
         if (dgco) {
+            uint8_t unaligned_c[sizeof(GUID) + 1], unaligned_i[sizeof(GUID) + 1];
+            memcpy(unaligned_c + 1, &CLSID_NetFwPolicy2_, sizeof(GUID));
+            memcpy(unaligned_i + 1, &IID_IClassFactory_, sizeof(GUID));
             void *cf = NULL;
-            HRESULT hr = dgco(&CLSID_NetFwPolicy2_, &IID_IClassFactory_, &cf);
-            CHECK(SUCCEEDED(hr) && cf != NULL, "SIB-DLL-6: firewallapi!DllGetClassObject(CLSID_NetFwPolicy2)");
+            HRESULT hr = dgco((const GUID *)(unaligned_c + 1), (const GUID *)(unaligned_i + 1), &cf);
+            CHECK(SUCCEEDED(hr) && cf != NULL, "SIB-DLL-6: firewallapi!DllGetClassObject(unaligned CLSID_NetFwPolicy2)");
             if (cf) ((ULONG (WINAPI **)(void *))(*(void **)cf))[2](cf);
         }
     }
@@ -705,6 +719,28 @@ static void test_ntdll_ldr_streaming_260m(const char *tmp)
     }
     if (hsmall != INVALID_HANDLE_VALUE) CloseHandle(hsmall);
     if (hbig != INVALID_HANDLE_VALUE) CloseHandle(hbig);
+
+    /* R1 #3: Corrupt PE with unterminated import DLL name (fills to EOF with non-NUL) must not crash/abort */
+    {
+        uint8_t bad_pe[0x400];
+        memcpy(bad_pe, pe, sizeof bad_pe);
+        memset(bad_pe + 0x260, 'A', sizeof(bad_pe) - 0x260);
+        wr32(bad_pe + 0x80 + 0x18 + 0x40, 0u);
+        wr32(bad_pe + 0x80 + 0x18 + 0x40, calc_pe_checksum(bad_pe, sizeof bad_pe, sizeof bad_pe));
+        char bad_path[MAX_PATH];
+        snprintf(bad_path, sizeof bad_path, "%s\\bad_unterm_imp.exe", tmp);
+        if (write_all_file(bad_path, bad_pe, sizeof bad_pe)) {
+            HANDLE hbad = CreateFileA(bad_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+            if (hbad != INVALID_HANDLE_VALUE) {
+                g_imp_cb_seen = 0;
+                NTSTATUS_T stb = pVer(hbad, on_import_dll, NULL, NULL);
+                CHECK(stb == 0 && g_imp_cb_seen == 0, "SIB-FCAP-3 R1#3: unterminated import string skipped safely");
+                char hbuf[16] = { 0 };
+                CHECK(pHash(hbad, hbuf, 1) == 0, "SIB-FCAP-3 R1#3: RtlComputeImportTableHash handles unterminated name");
+                CloseHandle(hbad);
+            }
+        }
+    }
 }
 
 int main(void)

@@ -2728,7 +2728,7 @@ bool parse_pdb_file(const char *unix_path, module_info &mi, HANDLE proc_handle)
                                 tt_vm_read(proc_handle, (const void *)(uintptr_t)mi.base, hdr, sizeof hdr, &got, false) &&
                                 got >= 1024;
                             tt_set_last_error(saved_err);
-                            if (rok && tt_pe_parse(hdr, got, &pev, true) && pev.num_sections <= 1024) {
+                            if (rok && tt_pe_parse(hdr, got, &pev, true)) {
                                 for (uint16_t si = 0; si < pev.num_sections; si++) {
                                     IMAGE_SECTION_HEADER sh = {};
                                     memcpy(&sh, hdr + pev.sections_off + (size_t)si * sizeof sh, sizeof sh);
@@ -2741,7 +2741,7 @@ bool parse_pdb_file(const char *unix_path, module_info &mi, HANDLE proc_handle)
                             });
                             if (allow_local) {
                                 std::vector<IMAGE_SECTION_HEADER> secs;
-                                if (peek_pe_sections((const void *)(uintptr_t)mi.base, secs, 1024)) {
+                                if (peek_pe_sections((const void *)(uintptr_t)mi.base, secs, 65535)) {
                                     for (const auto &sh : secs) sec_rvas.push_back(sh.VirtualAddress);
                                 }
                             }
@@ -2791,7 +2791,10 @@ bool parse_pdb_file(const char *unix_path, module_info &mi, HANDLE proc_handle)
                         size_t mp = 64;
                         /* a crafted DBI can name one stream (itself one repeated block) from every module record:
                          * parse each stream once, and never copy more than the file holds in total */
-                        std::vector<bool> mod_done(nstreams);
+                        MsfBuf mod_done;
+                        size_t mod_done_bytes = ((size_t)nstreams + 7u) / 8u;
+                        if (!mod_done.alloc(mod_done_bytes)) break;
+                        memset(mod_done.data(), 0, mod_done.size());
                         uint64_t mod_bytes = 0;
                         while (mp + 64 <= mod_end) {   /* each record moves mp on by at least 66 bytes */
                             uint16_t mod_stream = 0xFFFFu;
@@ -2807,8 +2810,9 @@ bool parse_pdb_file(const char *unix_path, module_info &mi, HANDLE proc_handle)
                             no = (no + 3u) & ~(size_t)3u;
                             mp = no;
 
-                            if (mod_stream >= nstreams || (!c13_sz && sym_sz <= 4) || mod_done[mod_stream]) continue;
-                            mod_done[mod_stream] = true;
+                            if (mod_stream >= nstreams || (!c13_sz && sym_sz <= 4) ||
+                                (mod_done.data()[mod_stream >> 3] & (uint8_t)(1u << (mod_stream & 7u)))) continue;
+                            mod_done.data()[mod_stream >> 3] |= (uint8_t)(1u << (mod_stream & 7u));
                             uint32_t msz = stream_size_at(mod_stream);
                             if (msz == 0xFFFFFFFFu || (uint64_t)msz > f.size - mod_bytes) continue;
                             MsfBuf ms;
@@ -6933,18 +6937,19 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
             }
         }
     }
-    struct user_stream_snap { ULONG32 type; MsfBuf data; };
+    struct user_stream_snap { ULONG32 type = 0; MsfBuf data; };
     struct md_state {
-        std::vector<user_stream_snap> user_streams;
+        user_stream_snap *user_streams = nullptr;
+        size_t user_stream_cnt = 0;
         std::vector<thread_dump> threads;
         std::vector<module_dump> modules;
         std::vector<module_dump> kept_mods;
         std::vector<thread_dump> kept_threads;
         std::basic_string<WCHAR> tmp_wname;
+        ~md_state() { delete[] user_streams; }
     };
     UnwindBox<md_state> md_box;
     if (!md_box) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    auto &user_streams = md_box->user_streams;
     if (user) {
         if (!tt_mem_readable(user, sizeof(*user))) return fail(ERROR_INVALID_PARAMETER_);
         MINIDUMP_USER_STREAM_INFORMATION_ ui = {};
@@ -6958,8 +6963,9 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
             if (!arr_buf.alloc(arr_bytes)) return fail(ERROR_NOT_ENOUGH_MEMORY);
             memcpy(arr_buf.data(), ui.UserStreamArray, arr_bytes);
             const MINIDUMP_USER_STREAM_ *arr = (const MINIDUMP_USER_STREAM_ *)arr_buf.data();
+            md_box->user_streams = new (std::nothrow) user_stream_snap[ui.UserStreamCount];
+            if (!md_box->user_streams) return fail(ERROR_NOT_ENOUGH_MEMORY);
             uint64_t total_user_bytes = 0;
-            user_streams.reserve(ui.UserStreamCount);
             for (ULONG i = 0; i < ui.UserStreamCount; i++) {
                 const MINIDUMP_USER_STREAM_ &u = arr[i];
                 if (u.BufferSize > 0) {
@@ -6968,13 +6974,12 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
                         !tt_mem_readable(u.Buffer, u.BufferSize))
                         return fail(ERROR_INVALID_PARAMETER_);
                 }
-                user_stream_snap s;
+                user_stream_snap &s = md_box->user_streams[md_box->user_stream_cnt++];
                 s.type = u.Type;
                 if (u.BufferSize > 0) {
                     if (!s.data.alloc(u.BufferSize)) return fail(ERROR_NOT_ENOUGH_MEMORY);
                     memcpy(s.data.data(), u.Buffer, u.BufferSize);
                 }
-                user_streams.push_back(std::move(s));
             }
         }
     }
@@ -7156,7 +7161,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
     std::vector<MD_DIR> dirs;
     bool want_thread_info = (type & 0x1000 /* MiniDumpWithThreadInfo */) != 0;
     bool want_token = (type & 0x40000 /* MiniDumpWithTokenInformation */) != 0;
-    size_t nstreams = 8u + (want_thread_info ? 1u : 0u) + (want_token ? 1u : 0u) + (has_exc ? 1u : 0u) + user_streams.size();
+    size_t nstreams = 8u + (want_thread_info ? 1u : 0u) + (want_token ? 1u : 0u) + (has_exc ? 1u : 0u) + md_box->user_stream_cnt;
     size_t dir_bytes = 0;
     if (!tt::checked_mul(nstreams, sizeof(MD_DIR), &dir_bytes)) return fail(ERROR_INVALID_PARAMETER_);
     ULONG32 dir_rva = w.add_zeros(dir_bytes);
@@ -7240,7 +7245,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
                 if (!m.base || m.base > (ULONG64)(uintptr_t)-1) continue;
                 if (!remote) {
                     std::vector<IMAGE_SECTION_HEADER> secs;
-                    if (!peek_pe_sections((const void *)(uintptr_t)m.base, secs, 1024)) continue;
+                    if (!peek_pe_sections((const void *)(uintptr_t)m.base, secs, 65535)) continue;
                     for (const auto &sh : secs) {
                         if (!(sh.Characteristics & 0x20000020u /* IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE */)) continue;
                         DWORD vsz = sh.VirtualSize ? sh.VirtualSize : sh.SizeOfRawData;
@@ -7321,7 +7326,8 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
         ULONG32 rva = w.add(&es, sizeof es);
         dirs.push_back({ 6 /* ExceptionStream */, { (ULONG32)sizeof es, rva } });
     }
-    for (const user_stream_snap &u : user_streams) {
+    for (size_t ui_i = 0; ui_i < md_box->user_stream_cnt; ui_i++) {
+        const user_stream_snap &u = md_box->user_streams[ui_i];
         ULONG32 rva = !u.data.empty() ? w.add(u.data.data(), u.data.size()) : (ULONG32)w.buf.size();
         dirs.push_back({ u.type, { (ULONG32)u.data.size(), rva } });
     }

@@ -2523,9 +2523,12 @@ static WINAPI HRESULT tt_twinui_DllGetClassObject(const GUID *clsid, const GUID 
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
+    GUID c, i;
+    memcpy(&c, clsid, sizeof c);
+    memcpy(&i, iid, sizeof i);
     static const GUID kAam = { 0x45ba127d, 0x10a8, 0x46ea, { 0x8a, 0xb7, 0x56, 0xea, 0x90, 0x78, 0x94, 0x3c } };
-    if (*clsid != kAam) return (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */;
-    return tt_com_builtin_class_object(*clsid, *iid, out);
+    if (c != kAam) return (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */;
+    return tt_com_builtin_class_object(c, i, out);
 }
 
 static WINAPI HRESULT tt_firewallapi_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
@@ -2533,6 +2536,9 @@ static WINAPI HRESULT tt_firewallapi_DllGetClassObject(const GUID *clsid, const 
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
+    GUID c, i;
+    memcpy(&c, clsid, sizeof c);
+    memcpy(&i, iid, sizeof i);
     static const GUID kKnown[] = {
         { 0x304ce942, 0x6e39, 0x40d8, { 0x94, 0x3a, 0xb9, 0x13, 0xc4, 0x0c, 0x9c, 0xd4 } }, /* CLSID_NetFwMgr */
         { 0xe2b3c97f, 0x6ae1, 0x41ac, { 0x81, 0x7a, 0xf6, 0xf9, 0x21, 0x66, 0xd7, 0xdd } }, /* CLSID_NetFwPolicy2 */
@@ -2543,7 +2549,7 @@ static WINAPI HRESULT tt_firewallapi_DllGetClassObject(const GUID *clsid, const 
         { 0xcc19079b, 0x8272, 0x4d73, { 0xbb, 0x70, 0xcd, 0xb5, 0x33, 0x52, 0x7b, 0x61 } }, /* CLSID_NetFwProducts */
         { 0xae1e00aa, 0x3fd5, 0x403c, { 0x8a, 0x27, 0x2b, 0xbd, 0xc3, 0x0c, 0xd0, 0xe1 } }, /* CLSID_UPnPNAT */
     };
-    for (const GUID &g : kKnown) if (*clsid == g) return tt_com_builtin_class_object(*clsid, *iid, out);
+    for (const GUID &g : kKnown) if (c == g) return tt_com_builtin_class_object(c, i, out);
     return (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */;
 }
 
@@ -2552,7 +2558,7 @@ static WINAPI HRESULT tt_clbcatq_DllGetClassObject(const GUID *clsid, const GUID
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
-    return tt_dll_get_class_object(clsid, iid, out);
+    return (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */;
 }
 
 static WINAPI HRESULT tt_clbcatq_GetCatalogObject(const GUID *riid, void **ppv)
