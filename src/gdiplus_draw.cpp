@@ -14,6 +14,7 @@
 #include "util/east_asian_fonts.h"
 #include "util/endian.h"
 #include "util/guest_array.h"
+#include "util/guest_probe.h"
 #include "util/try_shared.h"
 #include <new>
 
@@ -1744,8 +1745,8 @@ static WINAPI GpStatus tt_GdipIsMatrixIdentity(const GpMatrix *m, BOOL *r)
 }
 static WINAPI GpStatus tt_GdipTransformMatrixPoints(const GpMatrix *m, GpPointF *pts, INT n)
 {
-    if (!gp_obj_valid(m, GP_KIND_MATRIX) || !pts || n <= 0 || n > (1 << 20) ||
-        !tt_mem_writable(pts, (size_t)n * sizeof(*pts))) return InvalidParameter;
+    if (!gp_obj_valid(m, GP_KIND_MATRIX) || !pts || n <= 0 ||
+        !tt_probe_write_array(pts, (size_t)n, sizeof(*pts))) return InvalidParameter;
     for (INT i = 0; i < n; i++) pts[i] = xf(*m, pts[i].X, pts[i].Y);
     return Ok;
 }
@@ -1960,8 +1961,8 @@ static size_t pen_dashes(const GpPen *p, const REAL **out)
 static WINAPI GpStatus tt_GdipSetPenDashArray(GpPen *p, const REAL *d, INT n)
 {
     if (!gp_obj_valid(p, GP_KIND_PEN) || !d || n <= 0) return InvalidParameter;
-    if (n > (1 << 20)) return OutOfMemory;
-    if (!tt_mem_readable(d, (size_t)n * sizeof(*d))) return InvalidParameter;
+    if ((uint64_t)(UINT)n * sizeof(*d) > UINT32_MAX) return OutOfMemory;
+    if (!tt_probe_read_array(d, (size_t)n, sizeof(*d))) return InvalidParameter;
     for (INT i = 0; i < n; i++) if (!(d[i] > 0) || !isfinite(d[i])) return InvalidParameter;   /* Windows: 0 and negative entries */
     p->custom_dash.assign(d, d + n);
     p->dash_style = DashStyleCustom;
@@ -2175,24 +2176,27 @@ static WINAPI GpStatus tt_GdipFillRectangles(GpGraphics *g, GpBrush *b, const Gp
     GpStatus st = check(g, b);
     if (st != Ok) return st;
     GP_LOCK(g);
-    if (!gp_obj_valid(b, GP_KIND_BRUSH) || !r || n <= 0 || n > (1 << 20) ||
-        !tt_mem_readable(r, (size_t)n * sizeof(*r))) return InvalidParameter;
+    if (!gp_obj_valid(b, GP_KIND_BRUSH) || !r || n <= 0 ||
+        !tt_probe_read_array(r, (size_t)n, sizeof(*r))) return InvalidParameter;
     if (meta_is_recording(g)) { meta_rec_fill_rects(g, b, r, n); return Ok; }
     for (INT i = 0; i < n && st == Ok; i++) st = tt_GdipFillRectangle(g, b, r[i].X, r[i].Y, r[i].Width, r[i].Height);
     return st;
 }
 static WINAPI GpStatus tt_GdipFillRectanglesI(GpGraphics *g, GpBrush *b, const GpRect *r, INT n)
 {
-    if (n > (1 << 20)) return OutOfMemory;
+    if (n > 0 && (uint64_t)(UINT)n * sizeof(GpRectF) > UINT32_MAX) return OutOfMemory;
     GpStatus st = check(g, b);
     if (st != Ok) return st;
     GP_LOCK(g);
     if (!gp_obj_valid(b, GP_KIND_BRUSH) || !r || n <= 0 ||
-        !tt_mem_readable(r, (size_t)n * sizeof(*r))) return InvalidParameter;
+        !tt_probe_read_array(r, (size_t)n, sizeof(*r))) return InvalidParameter;
     if (meta_is_recording(g)) {
-        std::vector<GpRectF> rf((size_t)n);
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(GpRectF), &bytes)) return OutOfMemory;
+        std::unique_ptr<GpRectF[], decltype(&free)> rf((GpRectF *)malloc(bytes), &free);
+        if (!rf) return OutOfMemory;
         for (INT i = 0; i < n; i++) rf[(size_t)i] = { (REAL)r[i].X, (REAL)r[i].Y, (REAL)r[i].Width, (REAL)r[i].Height };
-        meta_rec_fill_rects(g, b, rf.data(), n);
+        meta_rec_fill_rects(g, b, rf.get(), n);
         return Ok;
     }
     for (INT i = 0; i < n && st == Ok; i++) st = tt_GdipFillRectangleI(g, b, r[i].X, r[i].Y, r[i].Width, r[i].Height);
@@ -2213,9 +2217,9 @@ static WINAPI GpStatus tt_GdipFillPolygon(GpGraphics *g, GpBrush *b, const GpPoi
     GpStatus st = check(g, b);
     if (st != Ok) return st;
     GP_LOCK(g);
-    if (!gp_obj_valid(b, GP_KIND_BRUSH) || !p || n <= 0 || n > (1 << 20) ||
+    if (!gp_obj_valid(b, GP_KIND_BRUSH) || !p || n <= 0 ||
         (mode != FillModeAlternate && mode != FillModeWinding) ||
-        !tt_mem_readable(p, (size_t)n * sizeof(*p))) return InvalidParameter;
+        !tt_probe_read_array(p, (size_t)n, sizeof(*p))) return InvalidParameter;
     if (n < 3) return Ok;
     GpMatrix dm = device_matrix(g);
     Poly poly(n);
@@ -2225,11 +2229,14 @@ static WINAPI GpStatus tt_GdipFillPolygon(GpGraphics *g, GpBrush *b, const GpPoi
 static WINAPI GpStatus tt_GdipFillPolygonI(GpGraphics *g, GpBrush *b, const GpPoint *p, INT n, INT mode)
 {
     if (!p || n <= 0) return InvalidParameter;
-    if (n > (1 << 20)) return OutOfMemory;
-    if (!tt_mem_readable(p, (size_t)n * sizeof(*p))) return InvalidParameter;
-    std::vector<GpPointF> f(n);
+    if ((uint64_t)(UINT)n * sizeof(GpPointF) > UINT32_MAX) return OutOfMemory;
+    if (!tt_probe_read_array(p, (size_t)n, sizeof(*p))) return InvalidParameter;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(GpPointF), &bytes)) return OutOfMemory;
+    std::unique_ptr<GpPointF[], decltype(&free)> f((GpPointF *)malloc(bytes), &free);
+    if (!f) return OutOfMemory;
     for (INT i = 0; i < n; i++) f[i] = { (REAL)p[i].X, (REAL)p[i].Y };
-    return tt_GdipFillPolygon(g, b, f.data(), n, mode);
+    return tt_GdipFillPolygon(g, b, f.get(), n, mode);
 }
 static WINAPI GpStatus tt_GdipFillPolygon2(GpGraphics *g, GpBrush *b, const GpPointF *p, INT n) { return tt_GdipFillPolygon(g, b, p, n, FillModeAlternate); }
 static WINAPI GpStatus tt_GdipFillPolygon2I(GpGraphics *g, GpBrush *b, const GpPoint *p, INT n) { return tt_GdipFillPolygonI(g, b, p, n, FillModeAlternate); }
@@ -2237,7 +2244,7 @@ static WINAPI GpStatus tt_GdipFillPolygon2I(GpGraphics *g, GpBrush *b, const GpP
 static WINAPI GpStatus tt_GdipDrawLines(GpGraphics *g, GpPen *pen, const GpPointF *p, INT n)
 {
     if (!g || !pen || !gp_obj_valid(pen, GP_KIND_PEN)) return InvalidParameter;
-    if (!p || n < 2 || n > (1 << 20) || !tt_mem_readable(p, (size_t)n * sizeof(*p))) return InvalidParameter;
+    if (!p || n < 2 || !tt_probe_read_array(p, (size_t)n, sizeof(*p))) return InvalidParameter;
     GP_LOCK(g);
     if (pen->unit == UnitPixel && pen->width <= 0.0f) return Ok;
     if (meta_is_recording(g)) { meta_rec_draw_lines(g, pen, p, n); return Ok; }
@@ -2246,11 +2253,14 @@ static WINAPI GpStatus tt_GdipDrawLines(GpGraphics *g, GpPen *pen, const GpPoint
 static WINAPI GpStatus tt_GdipDrawLinesI(GpGraphics *g, GpPen *pen, const GpPoint *p, INT n)
 {
     if (!p || n < 2) return InvalidParameter;
-    if (n > (1 << 20)) return OutOfMemory;
-    if (!tt_mem_readable(p, (size_t)n * sizeof(*p))) return InvalidParameter;
-    std::vector<GpPointF> f(n);
+    if ((uint64_t)(UINT)n * sizeof(GpPointF) > UINT32_MAX) return OutOfMemory;
+    if (!tt_probe_read_array(p, (size_t)n, sizeof(*p))) return InvalidParameter;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(GpPointF), &bytes)) return OutOfMemory;
+    std::unique_ptr<GpPointF[], decltype(&free)> f((GpPointF *)malloc(bytes), &free);
+    if (!f) return OutOfMemory;
     for (INT i = 0; i < n; i++) f[i] = { (REAL)p[i].X, (REAL)p[i].Y };
-    return tt_GdipDrawLines(g, pen, f.data(), n);
+    return tt_GdipDrawLines(g, pen, f.get(), n);
 }
 static WINAPI GpStatus tt_GdipDrawLine(GpGraphics *g, GpPen *pen, REAL x1, REAL y1, REAL x2, REAL y2)
 {
@@ -2263,18 +2273,21 @@ static WINAPI GpStatus tt_GdipDrawPolygon(GpGraphics *g, GpPen *pen, const GpPoi
     GpStatus st = check(g, pen);
     if (st != Ok) return st;
     GP_LOCK(g);
-    if (!gp_obj_valid(pen, GP_KIND_PEN) || !p || n < 2 || n > (1 << 20) ||
-        !tt_mem_readable(p, (size_t)n * sizeof(*p))) return InvalidParameter;
+    if (!gp_obj_valid(pen, GP_KIND_PEN) || !p || n < 2 ||
+        !tt_probe_read_array(p, (size_t)n, sizeof(*p))) return InvalidParameter;
     return stroke_world(g, pen, p, n, true);
 }
 static WINAPI GpStatus tt_GdipDrawPolygonI(GpGraphics *g, GpPen *pen, const GpPoint *p, INT n)
 {
     if (!p || n < 2) return InvalidParameter;
-    if (n > (1 << 20)) return OutOfMemory;
-    if (!tt_mem_readable(p, (size_t)n * sizeof(*p))) return InvalidParameter;
-    std::vector<GpPointF> f(n);
+    if ((uint64_t)(UINT)n * sizeof(GpPointF) > UINT32_MAX) return OutOfMemory;
+    if (!tt_probe_read_array(p, (size_t)n, sizeof(*p))) return InvalidParameter;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(GpPointF), &bytes)) return OutOfMemory;
+    std::unique_ptr<GpPointF[], decltype(&free)> f((GpPointF *)malloc(bytes), &free);
+    if (!f) return OutOfMemory;
     for (INT i = 0; i < n; i++) f[i] = { (REAL)p[i].X, (REAL)p[i].Y };
-    return tt_GdipDrawPolygon(g, pen, f.data(), n);
+    return tt_GdipDrawPolygon(g, pen, f.get(), n);
 }
 static WINAPI GpStatus tt_GdipDrawRectangle(GpGraphics *g, GpPen *pen, REAL x, REAL y, REAL w, REAL h)
 {
@@ -2291,24 +2304,27 @@ static WINAPI GpStatus tt_GdipDrawRectangles(GpGraphics *g, GpPen *pen, const Gp
     GpStatus st = check(g, pen);
     if (st != Ok) return st;
     GP_LOCK(g);
-    if (!gp_obj_valid(pen, GP_KIND_PEN) || !r || n <= 0 || n > (1 << 20) ||
-        !tt_mem_readable(r, (size_t)n * sizeof(*r))) return InvalidParameter;
+    if (!gp_obj_valid(pen, GP_KIND_PEN) || !r || n <= 0 ||
+        !tt_probe_read_array(r, (size_t)n, sizeof(*r))) return InvalidParameter;
     if (meta_is_recording(g)) { meta_rec_draw_rects(g, pen, r, n); return Ok; }
     for (INT i = 0; i < n && st == Ok; i++) st = tt_GdipDrawRectangle(g, pen, r[i].X, r[i].Y, r[i].Width, r[i].Height);
     return st;
 }
 static WINAPI GpStatus tt_GdipDrawRectanglesI(GpGraphics *g, GpPen *pen, const GpRect *r, INT n)
 {
-    if (n > (1 << 20)) return OutOfMemory;
+    if (n > 0 && (uint64_t)(UINT)n * sizeof(GpRectF) > UINT32_MAX) return OutOfMemory;
     GpStatus st = check(g, pen);
     if (st != Ok) return st;
     GP_LOCK(g);
     if (!gp_obj_valid(pen, GP_KIND_PEN) || !r || n <= 0 ||
-        !tt_mem_readable(r, (size_t)n * sizeof(*r))) return InvalidParameter;
+        !tt_probe_read_array(r, (size_t)n, sizeof(*r))) return InvalidParameter;
     if (meta_is_recording(g)) {
-        std::vector<GpRectF> rf((size_t)n);
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(GpRectF), &bytes)) return OutOfMemory;
+        std::unique_ptr<GpRectF[], decltype(&free)> rf((GpRectF *)malloc(bytes), &free);
+        if (!rf) return OutOfMemory;
         for (INT i = 0; i < n; i++) rf[(size_t)i] = { (REAL)r[i].X, (REAL)r[i].Y, (REAL)r[i].Width, (REAL)r[i].Height };
-        meta_rec_draw_rects(g, pen, rf.data(), n);
+        meta_rec_draw_rects(g, pen, rf.get(), n);
         return Ok;
     }
     for (INT i = 0; i < n && st == Ok; i++) st = tt_GdipDrawRectangleI(g, pen, r[i].X, r[i].Y, r[i].Width, r[i].Height);
@@ -2671,7 +2687,7 @@ static WINAPI GpStatus tt_GdipDrawImagePointsRect(GpGraphics *g, GpImage *img, c
 static WINAPI GpStatus tt_GdipDrawImagePointsRectI(GpGraphics *g, GpImage *img, const GpPoint *p, INT n, INT sx, INT sy, INT sw, INT sh,
                                                    INT unit, const GpImageAttributes *a, void *cb, void *cbdata)
 {
-    if (n > (1 << 20)) return OutOfMemory;
+    if (n > 0 && (uint64_t)(UINT)n * sizeof(GpPointF) > UINT32_MAX) return OutOfMemory;
     if (!p || n != 3 || !tt_mem_readable(p, 3 * sizeof(*p))) return tt_GdipDrawImagePointsRect(g, img, nullptr, p ? n : 0, 0, 0, 0, 0, unit, a, cb, cbdata);
     GpPointF f[3] = { { (REAL)p[0].X, (REAL)p[0].Y }, { (REAL)p[1].X, (REAL)p[1].Y }, { (REAL)p[2].X, (REAL)p[2].Y } };
     return tt_GdipDrawImagePointsRect(g, img, f, 3, (REAL)sx, (REAL)sy, (REAL)sw, (REAL)sh, unit, a, cb, cbdata);
@@ -2684,7 +2700,7 @@ static WINAPI GpStatus tt_GdipDrawImagePoints(GpGraphics *g, GpImage *img, const
 }
 static WINAPI GpStatus tt_GdipDrawImagePointsI(GpGraphics *g, GpImage *img, const GpPoint *p, INT n)
 {
-    if (n > (1 << 20)) return OutOfMemory;
+    if (n > 0 && (uint64_t)(UINT)n * sizeof(GpPointF) > UINT32_MAX) return OutOfMemory;
     if (!gp_obj_valid(g, GP_KIND_GRAPHICS) || !gp_obj_valid(img, GP_KIND_IMAGE)) return InvalidParameter;
     GpBitmap *b = (GpBitmap *)img;
     return tt_GdipDrawImagePointsRectI(g, img, p, n, 0, 0, (INT)b->w, (INT)b->h, UnitPixel, nullptr, nullptr, nullptr);
@@ -2996,11 +3012,11 @@ static WINAPI GpStatus tt_GdipDrawString(GpGraphics *g, const WCHAR *s, INT n, c
     if (!g || !s || !font || !rect || !brush || !tt_mem_readable(rect, sizeof(*rect)) || !rect_finite(rect)) return InvalidParameter;
     if (n == -1) {
         size_t slen = 0;
-        if (!tt_safe_wcsnlen(s, 1 << 20, &slen)) return InvalidParameter;
+        if (!tt_safe_wcsnlen(s, (size_t)INT_MAX, &slen)) return InvalidParameter;
         n = (INT)slen;
     }
-    if (n < 0 || n > (1 << 20)) return InvalidParameter;
-    if (n && !tt_mem_readable(s, (size_t)n * sizeof(WCHAR))) return InvalidParameter;
+    if (n < 0) return InvalidParameter;
+    if (n && !tt_probe_read_array(s, (size_t)n, sizeof(WCHAR))) return InvalidParameter;
     GP_LOCK(g);
     if (!gp_obj_valid(font, GP_KIND_FONT) || !gp_obj_valid(brush, GP_KIND_BRUSH) ||
         (fmt && !gp_obj_valid(fmt, GP_KIND_STRFMT)))
@@ -3084,11 +3100,11 @@ static WINAPI GpStatus tt_GdipDrawDriverString(GpGraphics *g, const WORD *text, 
     if (!gp_obj_valid(g, GP_KIND_GRAPHICS) || !text || !gp_obj_valid(font, GP_KIND_FONT) || !gp_obj_valid(brush, GP_KIND_BRUSH) || !pos || (m && !gp_obj_valid(m, GP_KIND_MATRIX))) return InvalidParameter;
     if (n == -1) {
         size_t slen = 0;
-        if (!tt_safe_wcsnlen(text, 65536, &slen)) return InvalidParameter;
+        if (!tt_safe_wcsnlen(text, (size_t)INT_MAX, &slen)) return InvalidParameter;
         n = (INT)slen;
     }
-    if (n < 0 || n > 65536) return InvalidParameter;   /* Windows ignores unknown option bits (0x10, 0x100) */
-    if (n && (!tt_mem_readable(text, (size_t)n * sizeof(WORD)) || !tt_mem_readable(pos, (flags & 4) ? sizeof(GpPointF) : (size_t)n * sizeof(GpPointF)))) return InvalidParameter;
+    if (n < 0) return InvalidParameter;   /* Windows ignores unknown option bits (0x10, 0x100) */
+    if (n && (!tt_probe_read_array(text, (size_t)n, sizeof(WORD)) || !tt_probe_read_array(pos, (flags & 4) ? 1u : (size_t)n, sizeof(GpPointF)))) return InvalidParameter;
     if (flags & 2 /* Vertical */) return NotImplemented;   /* Windows: unsupported too */
     GP_LOCK(g);
     if (!n) return Ok;
@@ -3106,8 +3122,15 @@ static WINAPI GpStatus tt_GdipDrawDriverString(GpGraphics *g, const WORD *text, 
     TEXTMETRIC_ tm = {};
     f.GetTextMetricsW(dc, &tm);
     /* the device positions of the glyph origins; with RealizedAdvance only the first is given */
-    std::vector<GpPointF> dp((size_t)n);
-    std::vector<INT> dx((size_t)n);
+    size_t dp_bytes = 0, dx_bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(GpPointF), &dp_bytes) || !tt::checked_mul((size_t)n, sizeof(INT), &dx_bytes)) {
+        f.SelectObject(dc, oldf); if (hf) f.DeleteObject(hf); f.DeleteDC(dc); return OutOfMemory;
+    }
+    std::unique_ptr<GpPointF[], decltype(&free)> dp((GpPointF *)malloc(dp_bytes), &free);
+    std::unique_ptr<INT[], decltype(&free)> dx((INT *)malloc(dx_bytes), &free);
+    if (!dp || !dx) {
+        f.SelectObject(dc, oldf); if (hf) f.DeleteObject(hf); f.DeleteDC(dc); return OutOfMemory;
+    }
     auto ext = (BOOL (WINAPI *)(HDC, const WORD *, int, int, int *, int *, void *))gp_api("gdi32", (flags & 1) ? "GetTextExtentExPointW" : "GetTextExtentExPointI");
     for (INT i = 0; i < n; i++) {
         INT fit = 0, a = 0; LONG sz[2];
@@ -3176,11 +3199,11 @@ static WINAPI GpStatus tt_GdipMeasureString(GpGraphics *g, const WCHAR *s, INT n
         (lines && !tt_mem_writable(lines, sizeof(*lines)))) return InvalidParameter;
     if (n == -1) {
         size_t slen = 0;
-        if (!tt_safe_wcsnlen(s, 1 << 20, &slen)) return InvalidParameter;
+        if (!tt_safe_wcsnlen(s, (size_t)INT_MAX, &slen)) return InvalidParameter;
         n = (INT)slen;
     }
-    if (n < 0 || n > (1 << 20)) return InvalidParameter;
-    if (n && !tt_mem_readable(s, (size_t)n * sizeof(WCHAR))) return InvalidParameter;
+    if (n < 0) return InvalidParameter;
+    if (n && !tt_probe_read_array(s, (size_t)n, sizeof(WCHAR))) return InvalidParameter;
     GP_LOCK(g);
     GpMatrix dm = device_matrix(g);
     REAL scale, em = font_px(g, font, &scale);

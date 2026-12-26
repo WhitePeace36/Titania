@@ -7,6 +7,7 @@
  * Status codes follow Windows as Wine's tests record them (brush.c, pen.c, matrix.c, graphics.c, image.c).
  */
 #include "gdiplus_draw.h"
+#include "util/guest_probe.h"
 #include "util/read_once.h"
 #include "util/try_shared.h"
 #include <new>
@@ -34,8 +35,8 @@ INT round_i(REAL v) { return to_int(floor((double)v + 0.5)); }
 GpStatus set_blend(GpBrush *b, const REAL *f, const REAL *p, INT n)
 {
     if (!f || !p || n <= 0) return InvalidParameter;
-    if (n > (1 << 20)) return OutOfMemory;
-    if (!tt_mem_readable(f, (size_t)n * sizeof(*f)) || !tt_mem_readable(p, (size_t)n * sizeof(*p)) ||
+    if ((uint64_t)(UINT)n * sizeof(*f) > UINT32_MAX) return OutOfMemory;
+    if (!tt_probe_read_array(f, (size_t)n, sizeof(*f)) || !tt_probe_read_array(p, (size_t)n, sizeof(*p)) ||
         (n >= 2 && (p[0] != 0 || p[n - 1] != 1))) return InvalidParameter;
     b->blend_f.assign(f, f + n); b->blend_p.assign(p, p + n);
     return Ok;
@@ -84,8 +85,8 @@ GpStatus linear_blend(GpBrush *b, REAL focus, REAL scale)
 GpStatus set_preset(GpBrush *b, const ARGB *c, const REAL *p, INT n)
 {
     if (!c || !p || n < 2) return InvalidParameter;
-    if (n > (1 << 20)) return OutOfMemory;
-    if (!tt_mem_readable(c, (size_t)n * sizeof(*c)) || !tt_mem_readable(p, (size_t)n * sizeof(*p)) || p[0] != 0 || p[n - 1] != 1) return InvalidParameter;
+    if ((uint64_t)(UINT)n * sizeof(*c) > UINT32_MAX) return OutOfMemory;
+    if (!tt_probe_read_array(c, (size_t)n, sizeof(*c)) || !tt_probe_read_array(p, (size_t)n, sizeof(*p)) || p[0] != 0 || p[n - 1] != 1) return InvalidParameter;
     b->preset_c.assign(c, c + n); b->preset_p.assign(p, p + n);
     return Ok;
 }
@@ -177,19 +178,22 @@ static WINAPI GpStatus tt_GdipCreatePathGradient(const GpPointF *pts, INT n, INT
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
-    if (!pts || n <= 0 || n > (1 << 20)) return OutOfMemory;
-    if (wrap < WrapModeTile || wrap > WrapModeClamp || !tt_mem_readable(pts, (size_t)n * sizeof(*pts))) return InvalidParameter;
+    if (!pts || n <= 0 || (uint64_t)(UINT)n * sizeof(*pts) > UINT32_MAX) return OutOfMemory;
+    if (wrap < WrapModeTile || wrap > WrapModeClamp || !tt_probe_read_array(pts, (size_t)n, sizeof(*pts))) return InvalidParameter;
     return path_from_points(pts, n, wrap, out);
 }
 static WINAPI GpStatus tt_GdipCreatePathGradientI(const GpPoint *pts, INT n, INT wrap, GpBrush **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
-    if (!pts || n <= 0 || n > (1 << 20)) return OutOfMemory;
-    if (wrap < WrapModeTile || wrap > WrapModeClamp || !tt_mem_readable(pts, (size_t)n * sizeof(*pts))) return InvalidParameter;
-    std::vector<GpPointF> f(n);
+    if (!pts || n <= 0 || (uint64_t)(UINT)n * sizeof(GpPointF) > UINT32_MAX) return OutOfMemory;
+    if (wrap < WrapModeTile || wrap > WrapModeClamp || !tt_probe_read_array(pts, (size_t)n, sizeof(*pts))) return InvalidParameter;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(GpPointF), &bytes)) return OutOfMemory;
+    std::unique_ptr<GpPointF[], decltype(&free)> f((GpPointF *)malloc(bytes), &free);
+    if (!f) return OutOfMemory;
     for (INT i = 0; i < n; i++) f[i] = GpPointF{ (REAL)pts[i].X, (REAL)pts[i].Y };
-    return path_from_points(f.data(), n, wrap, out);
+    return path_from_points(f.get(), n, wrap, out);
 }
 static WINAPI GpStatus tt_GdipCreatePathGradientFromPath(const GpPath *p, GpBrush **out)
 {
@@ -309,8 +313,8 @@ static WINAPI GpStatus tt_GdipRotatePenTransform(GpPen *p, REAL a, INT order) { 
 static WINAPI GpStatus tt_GdipSetPenCompoundArray(GpPen *p, const REAL *a, INT n)
 {
     if (!gp_obj_valid(p, GP_KIND_PEN) || !a || n < 2 || (n & 1)) return InvalidParameter;
-    if (n > (1 << 20)) return OutOfMemory;
-    if (!tt_mem_readable(a, (size_t)n * sizeof(*a))) return InvalidParameter;
+    if ((uint64_t)(UINT)n * sizeof(*a) > UINT32_MAX) return OutOfMemory;
+    if (!tt_probe_read_array(a, (size_t)n, sizeof(*a))) return InvalidParameter;
     for (INT i = 0; i < n; i++)
         if (!(a[i] >= 0 && a[i] <= 1) || (i && a[i] < a[i - 1])) return InvalidParameter;
     p->compound.assign(a, a + n);
@@ -386,8 +390,8 @@ static WINAPI GpStatus tt_GdipShearMatrix(GpMatrix *m, REAL x, REAL y, INT order
 }
 static WINAPI GpStatus tt_GdipTransformMatrixPointsI(const GpMatrix *m, GpPoint *pts, INT n)
 {
-    if (n > (1 << 20)) return OutOfMemory;
-    if (!gp_obj_valid(m, GP_KIND_MATRIX) || !pts || n <= 0 || !tt_mem_writable(pts, (size_t)n * sizeof(*pts))) return InvalidParameter;
+    if (n > 0 && (uint64_t)(UINT)n * sizeof(GpPointF) > UINT32_MAX) return OutOfMemory;
+    if (!gp_obj_valid(m, GP_KIND_MATRIX) || !pts || n <= 0 || !tt_probe_write_array(pts, (size_t)n, sizeof(*pts))) return InvalidParameter;
     for (INT i = 0; i < n; i++) {
         GpPointF p = xf(*m, (REAL)pts[i].X, (REAL)pts[i].Y);
         pts[i] = GpPoint{ round_i(p.X), round_i(p.Y) };
@@ -396,8 +400,8 @@ static WINAPI GpStatus tt_GdipTransformMatrixPointsI(const GpMatrix *m, GpPoint 
 }
 static WINAPI GpStatus tt_GdipVectorTransformMatrixPoints(const GpMatrix *m, GpPointF *pts, INT n)
 {
-    if (!gp_obj_valid(m, GP_KIND_MATRIX) || !pts || n <= 0 || n > (1 << 20) ||
-        !tt_mem_writable(pts, (size_t)n * sizeof(*pts))) return InvalidParameter;
+    if (!gp_obj_valid(m, GP_KIND_MATRIX) || !pts || n <= 0 ||
+        !tt_probe_write_array(pts, (size_t)n, sizeof(*pts))) return InvalidParameter;
     for (INT i = 0; i < n; i++) {
         REAL x = pts[i].X, y = pts[i].Y;
         pts[i] = GpPointF{ x * m->m[0] + y * m->m[2], x * m->m[1] + y * m->m[3] };
@@ -406,8 +410,8 @@ static WINAPI GpStatus tt_GdipVectorTransformMatrixPoints(const GpMatrix *m, GpP
 }
 static WINAPI GpStatus tt_GdipVectorTransformMatrixPointsI(const GpMatrix *m, GpPoint *pts, INT n)
 {
-    if (!gp_obj_valid(m, GP_KIND_MATRIX) || !pts || n <= 0 || n > (1 << 20) ||
-        !tt_mem_writable(pts, (size_t)n * sizeof(*pts))) return InvalidParameter;
+    if (!gp_obj_valid(m, GP_KIND_MATRIX) || !pts || n <= 0 ||
+        !tt_probe_write_array(pts, (size_t)n, sizeof(*pts))) return InvalidParameter;
     for (INT i = 0; i < n; i++) {
         REAL x = (REAL)pts[i].X, y = (REAL)pts[i].Y;
         pts[i] = GpPoint{ round_i(x * m->m[0] + y * m->m[2]), round_i(x * m->m[1] + y * m->m[3]) };
@@ -639,8 +643,8 @@ static WINAPI GpStatus tt_GdipSetImageAttributesRemapTable(GpImageAttributes *a,
     GpAdjust &d = a->a[type];
     if (on) {
         if (!map || !n) return InvalidParameter;
-        if (n > (1u << 20)) return OutOfMemory;
-        if (!tt_mem_readable(map, (size_t)n * 2 * sizeof(*map))) return InvalidParameter;
+        if ((uint64_t)n * 2u * sizeof(*map) > UINT32_MAX) return OutOfMemory;
+        if (!tt_probe_read_array(map, (size_t)n, 2u * sizeof(*map))) return InvalidParameter;
         d.remap.clear();
         for (UINT i = 0; i < n; i++) d.remap.push_back({ map[2 * i], map[2 * i + 1] });
     }
@@ -672,7 +676,7 @@ static WINAPI GpStatus tt_GdipGetImageAttributesAdjustedPalette(GpImageAttribute
     if (!a || !pal || !adj_type_ok(type) || type == 0 || !tt_mem_readable(pal, 8)) return InvalidParameter;
     UINT cnt = 0;
     tt_read_once(cnt, pal + 1);
-    if (!cnt || cnt > (1u << 20) || !tt_mem_writable(pal + 2, 4 * (size_t)cnt)) return InvalidParameter;
+    if (!cnt || !tt_probe_write_array(pal + 2, cnt, 4u)) return InvalidParameter;
     const GpAdjust &d = a->get(type);
     for (UINT i = 0; i < cnt; i++) {
         UINT v = 0;

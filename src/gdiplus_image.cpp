@@ -415,12 +415,17 @@ static WINAPI GpStatus tt_GdipSetPropertyItem(GpImage *img, const PropertyItem_ 
     PropertyItem_ snap;
     memcpy(&snap, item, sizeof(snap));
     if (snap.length && !snap.value) return InvalidParameter;
-    if (snap.length > (1u << 28)) return OutOfMemory;   /* a bounded vector: no std::terminate */
+    if (snap.length > UINT32_MAX - (UINT)sizeof(PropertyItem_)) return OutOfMemory;
     if (snap.length && !tt_mem_readable(snap.value, snap.length)) return InvalidParameter;
     if (img->type != ImageTypeBitmap) return NotImplemented;
     if (snap.type < PropertyTagTypeByte || snap.type > PropertyTagTypeDouble) return InvalidParameter;
     GpProp np{ snap.id, snap.type, {} };
-    if (snap.length) np.v.assign((const BYTE *)snap.value, (const BYTE *)snap.value + snap.length);
+    if (snap.length) {
+        void *chk = malloc(snap.length);
+        if (!chk) return OutOfMemory;
+        free(chk);
+        np.v.assign((const BYTE *)snap.value, (const BYTE *)snap.value + snap.length);
+    }
     for (GpProp &p : img->props) if (p.id == snap.id) { p = std::move(np); return Ok; }
     img->props.push_back(std::move(np));
     return Ok;
@@ -613,7 +618,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromGdiDib(const BIH_ *info, void *bit
     if (!info || !bits || !tt_mem_readable(info, sizeof(BIH_))) return InvalidParameter;
     BIH_ bi;
     memcpy(&bi, info, sizeof bi);
-    if (bi.biSize < sizeof(BIH_) || bi.biSize > (16u << 20) || !tt_mem_readable(info, bi.biSize)) return InvalidParameter;
+    if (bi.biSize < sizeof(BIH_) || !tt_mem_readable(info, bi.biSize)) return InvalidParameter;
     if (bi.biWidth <= 0 || !bi.biHeight || bi.biHeight == INT_MIN) return InvalidParameter;
     UINT h = (UINT)(bi.biHeight < 0 ? -bi.biHeight : bi.biHeight);
     PixelFormat fmt;

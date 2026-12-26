@@ -2260,23 +2260,28 @@ class PresentationClock final : public tt::Com<PresentationClock, IClock> {
     void untrack_timer(ClockTimerKey *k);
     void start_poll();
     void stop_poll();
-    static void poll_unwound(void *arg)
+    static void poll_unwound_end(void *arg)
     {
         if (!arg) return;
         PresentationClock *c = static_cast<PresentationClock *>(arg);
-        bool last = false;
         tt_mutex_lock_plain(&c->lock_);
         if (tt_unwind_ending) {
             LONG cur = __atomic_load_n(&c->int_refs_, __ATOMIC_ACQUIRE);
             while (cur > 1 && !__atomic_compare_exchange_n(&c->int_refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-        } else {
-            last = __atomic_sub_fetch(&c->int_refs_, 1, __ATOMIC_ACQ_REL) == 0;
         }
         c->has_poll_tid_ = false;
         c->poll_running_ = false;
         pthread_cond_broadcast(&c->poll_cond_);
         tt_mutex_unlock_plain(&c->lock_);
-        if (last) { tt_program_call prog; delete c; }
+    }
+    static void poll_unwound_ref(void *arg)
+    {
+        if (!arg) return;
+        PresentationClock *c = static_cast<PresentationClock *>(arg);
+        if (!__atomic_sub_fetch(&c->int_refs_, 1, __ATOMIC_ACQ_REL)) {
+            tt_program_call prog;
+            delete c;
+        }
     }
     static void poll_proc(void *arg);
 
@@ -2769,7 +2774,8 @@ void PresentationClock::stop_poll()
 void PresentationClock::poll_proc(void *arg)
 {
     PresentationClock *c = static_cast<PresentationClock *>(arg);
-    tt::UnwindUndo poll_undo(c, poll_unwound, /*at_end=*/true);
+    tt::UnwindUndo ref_undo(c, poll_unwound_ref, /*at_end=*/false);
+    tt::UnwindUndo poll_undo(c, poll_unwound_end, /*at_end=*/true);
     tt_own_thread own;
     constexpr int64_t MIN_WAIT_NS = 1000000LL;        /* 1 ms floor against stalled custom clocks / huge rates */
     constexpr int64_t MAX_WAIT_NS = 3600000000000LL;  /* 1 h cap so tv_sec never overflows 32-bit time_t on i386 */
@@ -2915,6 +2921,7 @@ void PresentationClock::poll_proc(void *arg)
     /* the reference first: stop_poll waits for poll_running_, and after it the program's last Release has to be the end
      * of the clock and of what it holds of the program (the time source can be on the program's stack) */
     poll_undo.end();
+    ref_undo.end();
     bool last = !__atomic_sub_fetch(&c->int_refs_, 1, __ATOMIC_ACQ_REL);
     c->has_poll_tid_ = false;
     c->poll_running_ = false;
@@ -4956,59 +4963,60 @@ public:
         }
         Topology *t = Topology::from(topo);
         if (!t) return E_INVALIDARG;
-        AutoRel<Topology> t_guard{ t };
-        struct RelNodes { std::vector<Node *> v; ~RelNodes() { for (auto *x : v) x->Release(); } } snap;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        refs.hold(t);
+        auto *snap = new (std::nothrow) std::vector<Node *>();
+        if (!snap) return E_OUTOFMEMORY;
+        refs.hold(snap, [](void *p) {
+            auto *v = static_cast<std::vector<Node *> *>(p);
+            for (auto *x : *v) x->Release();
+            delete v;
+        });
         {
             tt::ScopedLock tl(t->mutex());
-            snap.v = t->nodes_;
-            for (auto *x : snap.v) x->grab_ref();
+            *snap = t->nodes_;
+            for (auto *x : *snap) x->grab_ref();
         }
-        for (auto *n : snap.v) {   /* source nodes are checked at once */
+        for (auto *n : *snap) {   /* source nodes are checked at once */
             if (n->type_ != MF_TOPOLOGY_SOURCESTREAM_NODE) continue;
+            tt::CallRefs irefs;
             tt::IUnknown *u = nullptr;
             IMFPresentationDescriptor_ *pd = nullptr;
             IMFStreamDescriptor_ *sd = nullptr;
             HRESULT uhr = n->GetUnknown(MF_TOPONODE_SOURCE, IID_IMFMediaSource, (void **)&u);
-            if (uhr < 0 || !u || !tt_probe_com_iface(u, 13, true)) {
-                if (uhr >= 0 && u) tt::com_release_safe(u);
+            if (uhr >= 0 && u) irefs.hold(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            if (uhr < 0 || !u || !tt_probe_com_iface(u, 13, true))
                 return MF_E_TOPO_MISSING_SOURCE;
-            }
-            { tt::AppCall app; u->Release(); }
+            irefs.undo(u);
             HRESULT pdhr = n->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, IID_IMFPresentationDescriptor, (void **)&pd);
-            if (pdhr < 0 || !pd || !tt_probe_com_iface(pd, 38, true)) {
-                if (pdhr >= 0 && pd) tt::com_release_safe(pd);
+            if (pdhr >= 0 && pd) irefs.hold(pd, [](void *p) { tt::com_release_safe(static_cast<IMFPresentationDescriptor_ *>(p)); });
+            if (pdhr < 0 || !pd || !tt_probe_com_iface(pd, 38, true))
                 return MF_E_TOPO_MISSING_PRESENTATION_DESCRIPTOR;
-            }
             HRESULT sdhr = n->GetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, IID_IMFStreamDescriptor, (void **)&sd);
-            if (sdhr < 0 || !sd || !tt_probe_com_iface(sd, 35, true)) {
-                if (sdhr >= 0 && sd) tt::com_release_safe(sd);
-                { tt::AppCall app; pd->Release(); }
+            if (sdhr >= 0 && sd) irefs.hold(sd, [](void *p) { tt::com_release_safe(static_cast<IMFStreamDescriptor_ *>(p)); });
+            if (sdhr < 0 || !sd || !tt_probe_com_iface(sd, 35, true))
                 return MF_E_TOPO_MISSING_STREAM_DESCRIPTOR;
-            }
             DWORD id = 0, count = 0;
             bool selected = false;
-            {
-                tt::AppCall app;
-                sd->GetStreamIdentifier(&id);
-                sd->Release();
-                pd->GetStreamDescriptorCount(&count);
-            }
+            { tt::AppCall app; sd->GetStreamIdentifier(&id); }
+            irefs.undo(sd);
+            { tt::AppCall app; pd->GetStreamDescriptorCount(&count); }
             for (DWORD i = 0; i < count; i++) {
                 BOOL sel = FALSE; IMFStreamDescriptor_ *x = nullptr; DWORD xid = 0;
                 HRESULT bhr;
                 { tt::AppCall app; bhr = pd->GetStreamDescriptorByIndex(i, &sel, &x); }
-                if (bhr < 0 || !tt_probe_com_iface(x, 35, true)) {
-                    if (bhr >= 0 && tt_probe_com_iface(x, 3, true)) { tt::AppCall app; x->Release(); }
+                if (bhr >= 0 && x) irefs.hold(x, [](void *p) { tt::com_release_safe(static_cast<IMFStreamDescriptor_ *>(p)); });
+                if (bhr < 0 || !x || !tt_probe_com_iface(x, 35, true)) {
+                    if (bhr >= 0 && x) irefs.undo(x);
                     continue;
                 }
-                {
-                    tt::AppCall app;
-                    x->GetStreamIdentifier(&xid);
-                    x->Release();
-                }
+                { tt::AppCall app; x->GetStreamIdentifier(&xid); }
+                irefs.undo(x);
                 if (xid == id && sel) selected = true;
             }
-            { tt::AppCall app; pd->Release(); }
+            irefs.undo(pd);
             if (!selected) return MF_E_TOPO_STREAM_DESCRIPTOR_NOT_SELECTED;
         }
         topo->AddRef();

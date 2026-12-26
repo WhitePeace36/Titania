@@ -956,9 +956,8 @@ public:
                     if (inflateInit(&zs) == Z_OK) {
                         zs.next_in = (Bytef *)comp;
                         zs.avail_in = (uInt)clen;
-                        std::vector<BYTE> dec;
+                        tt::TryBuf dec;
                         BYTE buf[4096];
-                        constexpr size_t kMaxIcc = 4u << 20;
                         int ret = Z_OK;
                         bool overflow = false;
                         while (ret == Z_OK) {
@@ -966,12 +965,11 @@ public:
                             zs.avail_out = sizeof buf;
                             ret = inflate(&zs, Z_NO_FLUSH);
                             size_t have = sizeof buf - zs.avail_out;
-                            if (have > kMaxIcc - dec.size()) { overflow = true; break; }
-                            if (have) dec.insert(dec.end(), buf, buf + have);
+                            if (have && !dec.append(buf, have)) { overflow = true; break; }
                         }
                         inflateEnd(&zs);
-                        if (!overflow && !dec.empty() && ret == Z_STREAM_END) {
-                            out = std::move(dec);
+                        if (!overflow && dec.size() && ret == Z_STREAM_END) {
+                            out.assign((const BYTE *)dec.data(), (const BYTE *)dec.data() + dec.size());
                             return true;
                         }
                     }
@@ -998,9 +996,12 @@ HRESULT wic_png_to_bgra(const BYTE *p, size_t n, wic_buf &out, UINT &w, UINT &h)
     w = f.w; h = f.h;
     /* review R2: the sizes the header claims, checked (a 70000 x 70000 PNG wrapped to a small buffer in a 32-bit
      * process and the decode wrote past it; in a 64-bit one the allocation failure terminated the process) */
-    size_t tsz, osz;
-    uint64_t st = 0;
-    if (!tt_dib_stride(w, pf->bpp, &st) || !wic_alloc_size(st, h, 1, &tsz) || !wic_alloc_size(w, 4, h, &osz)) return E_OUTOFMEMORY;
+    uint64_t st = 0, tsz64 = 0, osz64 = 0;
+    if (!tt_dib_stride(w, pf->bpp, &st) || st > UINT32_MAX || w > UINT32_MAX / 4u ||
+        !tt::checked_mul(st, (uint64_t)h, &tsz64) || tsz64 > UINT32_MAX ||
+        !tt::checked_mul((uint64_t)w * 4u, (uint64_t)h, &osz64) || osz64 > UINT32_MAX)
+        return E_OUTOFMEMORY;
+    size_t tsz = (size_t)tsz64, osz = (size_t)osz64;
     wic_buf tmp;
     if (!tmp.alloc(tsz) || !out.alloc(osz)) return E_OUTOFMEMORY;
     if (FAILED(hr = be.decode(0, tmp.p, (UINT)st))) return hr;
@@ -1542,8 +1543,8 @@ public:
             if (need > SIZE_MAX || !tt_mem_readable(px, (size_t)need)) return E_INVALIDARG;
         }
         if (!f->px.p) {
-            size_t bytes = 0;
-            if (!wic_alloc_size(st64, f->h, 1, &bytes) || bytes > 0x7fffffffu || !f->px.alloc(bytes)) return E_OUTOFMEMORY;
+            uint64_t bytes64 = 0;
+            if (!tt::checked_mul(st64, (uint64_t)f->h, &bytes64) || bytes64 > UINT32_MAX || !f->px.alloc((size_t)bytes64)) return E_OUTOFMEMORY;
             f->stride = (UINT)st64;
         }
         for (UINT y = 0; y < lines; y++) {
@@ -2190,7 +2191,7 @@ static HRESULT png_write(tt::TryBuf &out, EncFrame &f)
     else { ct = PNG_COLOR_TYPE_GRAY; depth = f.pf->bpp; swap = depth == 16; }
     size_t rows_bytes = 0;
     wic_buf rows_buf;
-    if (!wic_alloc_size(f.h, sizeof(png_bytep), 1, &rows_bytes) || !rows_buf.alloc(rows_bytes))
+    if (!tt::checked_mul((size_t)f.h, sizeof(png_bytep), &rows_bytes) || !rows_buf.alloc(rows_bytes))
         return E_OUTOFMEMORY;
     png_bytep *rows = (png_bytep *)(void *)rows_buf.p;
     for (UINT y = 0; y < f.h; y++) rows[y] = f.px.p + (size_t)y * f.stride;
@@ -2280,7 +2281,7 @@ static HRESULT bmp_write(tt::TryBuf &out, EncFrame &f)
     if (f.w > 0x7fffffffu || !tt_dib_size(f.w, f.h, bpp, &rstride, &img_bytes, 0xffffffffull - off))
         return WINCODEC_ERR_IMAGESIZEOUTOFRANGE;
     uint64_t total = off + img_bytes;
-    if (total > WIC_ALLOC_MAX) return E_OUTOFMEMORY;
+    if (total > SIZE_MAX) return E_OUTOFMEMORY;
     bool ok = out.append("BM", 2) && put32(out, (uint32_t)total) && put32(out, 0) && put32(out, (uint32_t)off) &&
               put32(out, hsize) && put32(out, f.w) && put32(out, f.h) && put16(out, 1) && put16(out, (uint16_t)bpp) &&
               put32(out, v5 || bf ? 3 : 0) && put32(out, (uint32_t)(rstride * f.h)) &&
@@ -2487,8 +2488,6 @@ static HRESULT tiff_write_multi(tt::TryBuf &out, const std::vector<std::shared_p
         uint64_t strip_bytes64 = (uint64_t)rb * f.h;
         if (strip_bytes64 > 0x7fffffffull || (uint64_t)out.size() + strip_bytes64 + 4096ull > 0xffffffffull)
             return WINCODEC_ERR_IMAGESIZEOUTOFRANGE;
-        if ((uint64_t)out.size() + strip_bytes64 > WIC_ALLOC_MAX)
-            return E_OUTOFMEMORY;
         uint32_t strip_off = (uint32_t)out.size();
         uint32_t strip_bytes = (uint32_t)strip_bytes64;
         if (swap_bgr) {

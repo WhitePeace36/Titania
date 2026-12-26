@@ -1717,7 +1717,7 @@ public:
     {
         const GUID *pid = tt_refiid_ptr(id);
         if (!pid || !tt_mem_readable(pid, sizeof(GUID))) return E_INVALIDARG;
-        if (!buf || !size || size > (64u << 20) || !tt_mem_readable(buf, size)) return E_INVALIDARG;
+        if (!buf || !size || !tt_mem_readable(buf, size)) return E_INVALIDARG;
         GUID g = *pid;
         {
             FLock l(dev_->factory);
@@ -1789,7 +1789,8 @@ public:
         UINT32 ch = p.channelDepth == 1u ? 1u : 4u;
         UINT32 bpp = bpc * ch;
         uint64_t total = (uint64_t)ext[0] * ext[1] * ext[2] * bpp;
-        if (!total || total > (64u << 20)) return E_INVALIDARG;
+        if (!total) return E_INVALIDARG;
+        if (total > SIZE_MAX) return E_OUTOFMEMORY;
         FallibleVec<BYTE> buf;
         if (!buf.resize_zero((size_t)total)) return E_OUTOFMEMORY;
         auto *rt = new (std::nothrow) ResourceTextureImpl(p.dimensions, ext, bpp, p.bufferPrecision, p.channelDepth, p.filter, em, std::move(buf));
@@ -1834,7 +1835,7 @@ public:
         if (!props_raw || !tt_mem_readable(props_raw, sizeof(D2D1_VERTEX_BUFFER_PROPS_))) return E_INVALIDARG;
         D2D1_VERTEX_BUFFER_PROPS_ props{};
         memcpy(&props, props_raw, sizeof(props));
-        if (!props.byteWidth || props.byteWidth > 0x4000000u) return E_INVALIDARG;
+        if (!props.byteWidth) return E_INVALIDARG;
         GUID id{};
         bool has_id = false;
         auto &vb_list = vb_cache_ ? vb_cache_->buffers : dev_->vertex_buffers;
@@ -2270,10 +2271,10 @@ HRESULT WINAPI Factory::RegisterEffectFromString(const GUID &clsid, const WCHAR 
 {
     const GUID *pclsid = tt_refiid_ptr(clsid);
     if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
-    if (!xml || !factory_fn || !tt_code_callable(factory_fn) || (n && !b) || n > 65536u) return E_INVALIDARG;
+    if (!xml || !factory_fn || !tt_code_callable(factory_fn) || (n && !b)) return E_INVALIDARG;
     if (n && (n > SIZE_MAX / sizeof(PropertyBinding_) || !tt_mem_readable(b, (size_t)n * sizeof(PropertyBinding_)))) return E_INVALIDARG;
     std::u16string xml_u16;
-    if (!tt_read_guest_wstr(xml, xml_u16, 1u << 20)) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(xml, xml_u16, SIZE_MAX)) return E_INVALIDARG;
     GUID g = *pclsid;
     if (desc_of(g)) return E_INVALIDARG;
     auto cd = tt::try_make_shared<CustomEffectDesc>();
@@ -2287,7 +2288,7 @@ HRESULT WINAPI Factory::RegisterEffectFromString(const GUID &clsid, const WCHAR 
         memcpy(&bind, (const BYTE *)b + (size_t)i * sizeof(bind), sizeof(bind));
         if (!bind.propertyName) return D2DERR_INVALID_PROPERTY;
         std::u16string bname_u16;
-        if (!tt_read_guest_wstr(bind.propertyName, bname_u16, 65536)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(bind.propertyName, bname_u16, SIZE_MAX)) return E_INVALIDARG;
         if (bind.setFunction && !tt_code_callable((const void *)bind.setFunction)) return E_INVALIDARG;
         if (bind.getFunction && !tt_code_callable((const void *)bind.getFunction)) return E_INVALIDARG;
         std::string bn = tt_u16_to_utf8(bname_u16);

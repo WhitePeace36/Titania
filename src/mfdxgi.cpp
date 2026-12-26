@@ -685,7 +685,7 @@ public:
                 } else {
                     uint64_t sz64 = (uint64_t)row_bytes_ * rows_;
                     uint64_t map_span = (uint64_t)map_.RowPitch * (rows_ - 1) + row_bytes_;
-                    if (sz64 > 256ull * 1024ull * 1024ull) { unmap(0); hr = E_OUTOFMEMORY; }
+                    if (sz64 > SIZE_MAX || map_span > SIZE_MAX) { unmap(0); hr = E_OUTOFMEMORY; }
                     else if (!tt_mem_writable(map_.pData, (size_t)map_span)) { unmap(0); hr = E_FAIL; }
                     else {
                         size_t need = sz64 ? (size_t)sz64 : 1u;

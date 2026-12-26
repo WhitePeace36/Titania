@@ -16079,3 +16079,17 @@ src/user32_events.cpp                ^test_h17_uid2d_1440\b
 src/dwrite_tables.cpp                ^test_h17_uid2d_1440\b
 src/d2d1_target.cpp                  ^test_h17_uid2d_1440\b
 tests/test_h17_uid2d_1440.c          ^test_h17_uid2d_1440\b
+# test_alim_mfgdi_1440: SIB-ALIM-8 (DShow/MF/GDI+/WIC/D2D1), SIB-H17IB-1/2, SIB-H17AE-14/16, H17C-9
+src/dshow_classes.cpp                ^test_alim_mfgdi_1440\b
+src/mfdxgi.cpp                       ^test_alim_mfgdi_1440\b
+src/mfsource.cpp                     ^test_alim_mfgdi_1440\b
+src/mfsession.cpp                    ^test_alim_mfgdi_1440\b
+src/mf_dxva_ifaces.cpp               ^test_alim_mfgdi_1440\b
+src/gdiplus_image.cpp                ^test_alim_mfgdi_1440\b
+src/gdiplus_path.cpp                 ^test_alim_mfgdi_1440\b
+src/gdiplus_brush.cpp                ^test_alim_mfgdi_1440\b
+src/gdiplus_draw.cpp                 ^test_alim_mfgdi_1440\b
+src/wic_convert.cpp                  ^test_alim_mfgdi_1440\b
+src/wic_codecs.cpp                   ^test_alim_mfgdi_1440\b
+src/d2d1_effect.cpp                  ^test_alim_mfgdi_1440\b
+tests/test_alim_mfgdi_1440.c         ^test_alim_mfgdi_1440\b

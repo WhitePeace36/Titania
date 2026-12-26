@@ -1208,9 +1208,9 @@ public:
          * the counts only when the whole copy succeeded */
         BYTE *chunk = nullptr;
         if (!inside && total_r < cb) {
-            chunk = (BYTE *)malloc((size_t)piece);
+            chunk = (BYTE *)tt_heap_alloc((size_t)piece, false);
             if (!chunk) return E_OUTOFMEMORY;
-            refs.hold(chunk, free);
+            refs.hold(chunk, [](void *p) { tt_heap_free(p); });
         }
         while (!inside && total_r < cb) {
             ULONG want = (ULONG)(cb - total_r < piece ? cb - total_r : piece), got = 0, put = 0;
@@ -1650,8 +1650,6 @@ namespace {
 class MediaSource;
 struct IOrigin : tt_mf_ifaces::IMFMediaSourceEx_ { MediaSource *self; };
 
-constexpr size_t MAX_STREAM_QUEUE_BYTES = 32u * 1024u * 1024u;
-constexpr size_t MAX_STREAM_QUEUE_PACKETS = 8192u;
 static size_t av_pkt_bytes(const AVPacket *p) { return (p && p->size > 0) ? (size_t)p->size : 0u; }
 
 class SourceStream final : public EventGen<SourceStream, IMFMediaStream_> {
@@ -1670,7 +1668,6 @@ public:
     bool active = false, was_active = false, eos = false, active_thin = false;
     std::deque<AVPacket *> packets;
     size_t packet_bytes = 0;
-    bool queue_capped = false;
     std::deque<SampleReq> requests;   /* tokens (nullptr allowed) + requested thin state */
     ~SourceStream();
     MediaSource *acquire_source();
@@ -1683,18 +1680,6 @@ public:
     void push_packet(AVPacket *p)
     {
         size_t sz = av_pkt_bytes(p);
-        while (!packets.empty() && (packets.size() >= MAX_STREAM_QUEUE_PACKETS || packet_bytes + sz > MAX_STREAM_QUEUE_BYTES)) {
-            if (!queue_capped) {
-                queue_capped = true;
-                tt_log("mf: media source stream %d packet queue capped at %zu bytes / %zu packets; dropping oldest\n",
-                       av_index, packet_bytes, packets.size());
-            }
-            AVPacket *old = packets.front();
-            packets.pop_front();
-            size_t osz = av_pkt_bytes(old);
-            packet_bytes = packet_bytes > osz ? packet_bytes - osz : 0;
-            av.av_packet_free(&old);
-        }
         packets.push_back(p);
         packet_bytes += sz;
     }
@@ -1711,7 +1696,6 @@ public:
         for (AVPacket *p : packets) av.av_packet_free(&p);
         packets.clear();
         packet_bytes = 0;
-        queue_capped = false;
     }
     void clear()
     {
@@ -1814,16 +1798,19 @@ public:
                 if (cap_seek) {
                     tt::AppCall app;
                     lhr = bs->GetLength(&blen);
-                    if (lhr >= 0 && blen > 0 && blen <= 4u * 1024u * 1024u)
+                    if (lhr >= 0 && blen > 0)
                         shr = bs->SetCurrentPosition(0);
                 }
-                if (cap_seek && lhr >= 0 && blen > 0 && blen <= 4u * 1024u * 1024u && shr >= 0) {
+                if (cap_seek && lhr >= 0 && blen > 0 && shr >= 0) {
                     ULONG want = (ULONG)(blen < kMaxProbe ? blen : kMaxProbe), got = 0;
-                    hdr_buf.resize(want);
-                    HRESULT rhr;
-                    { tt::AppCall app; rhr = bs->Read(hdr_buf.data(), want, &got); }
-                    if (rhr >= 0 && got <= want) hdr_buf.resize(got);
-                    else hdr_buf.clear();
+                    BYTE *gbuf = (BYTE *)tt_heap_alloc(want, false);
+                    if (gbuf) {
+                        tt::CallRefs grefs;
+                        grefs.hold(gbuf, [](void *p) { tt_heap_free(p); });
+                        HRESULT rhr;
+                        { tt::AppCall app; rhr = bs->Read(gbuf, want, &got); }
+                        if (rhr >= 0 && got <= want) hdr_buf.assign(gbuf, gbuf + got);
+                    }
                 }
             }
         }
@@ -2423,26 +2410,29 @@ public:
         src->worker_ = false;
         tt_mutex_unlock_plain(&src->lock_);
     }
-    static void worker_unref_unwind(void *p)
+    static void worker_unref_end(void *p)
+    {
+        if (!p || !tt_unwind_ending) return;
+        MediaSource *src = (MediaSource *)p;
+        /* at_end: cannot run guest COM Release; drop worker's int_refs_ while caller still holds >= 1 */
+        LONG cur = __atomic_load_n(&src->int_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 1) {
+            if (__atomic_compare_exchange_n(&src->int_refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                break;
+        }
+    }
+    static void worker_unref_seh(void *p)
     {
         if (!p) return;
         MediaSource *src = (MediaSource *)p;
-        if (!tt_unwind_ending) {
-            src->drain_pending_close();
-            src->unref();
-        } else {
-            /* at_end: cannot run guest COM Release; drop worker's int_refs_ while caller still holds >= 1 */
-            LONG cur = __atomic_load_n(&src->int_refs_, __ATOMIC_ACQUIRE);
-            while (cur > 1) {
-                if (__atomic_compare_exchange_n(&src->int_refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                    break;
-            }
-        }
+        src->drain_pending_close();
+        src->unref();
     }
     static void worker(void *p)
     {
         MediaSource *src = (MediaSource *)p;
-        tt::UnwindUndo ref_undo((void *)src, worker_unref_unwind, /*at_end=*/true);
+        tt::UnwindUndo end_ref_undo((void *)src, worker_unref_end, /*at_end=*/true);
+        tt::UnwindUndo ref_undo((void *)src, worker_unref_seh, /*at_end=*/false);
         tt::UnwindUndo w_undo((void *)src, worker_leave, /*at_end=*/true);
         for (;;) {
             std::vector<tt::IUnknown *> drop;
@@ -2463,6 +2453,7 @@ public:
             if (done) break;
         }
         ref_undo.end();
+        end_ref_undo.end();
         src->unref();
     }
 };
@@ -3207,10 +3198,14 @@ HRESULT resolve_url(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *t
                 sent += (size_t)n;
             }
             if (sent < req.size()) { close(sock); free(u); return NS_E_SERVER_NOT_FOUND_; }
-            std::string resp;
+            std::string hdrs;
+            int mfd = -1;
+            uint64_t body_len = 0;
+            uint64_t expected_len = 0;
+            bool have_hdrs = false, has_cl = false;
             char buf[4096];
             bool clean_eof = false;
-            bool oom = false;
+            HRESULT http_err = S_OK;
             for (;;) {
                 int rem = http_remaining_ms(deadline);
                 if (rem <= 0 || tt_poll_fd_eintr(sock, POLLIN, rem) <= 0) break;
@@ -3220,51 +3215,57 @@ HRESULT resolve_url(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *t
                     break;
                 }
                 if (n == 0) { clean_eof = true; break; }
-                if (resp.size() + (size_t)n > 32u * 1024u * 1024u) { oom = true; break; }
-                resp.append(buf, (size_t)n);
+                if (!have_hdrs) {
+                    hdrs.append(buf, (size_t)n);
+                    size_t hdr_end = hdrs.find("\r\n\r\n");
+                    if (hdr_end == std::string::npos) continue;
+                    if (hdr_end < 12 || strncasecmp(hdrs.c_str(), "HTTP/", 5) != 0) { http_err = NS_E_SERVER_NOT_FOUND_; break; }
+                    std::string tail = hdrs.substr(hdr_end + 4);
+                    hdrs.resize(hdr_end);
+                    int status_code = 0;
+                    size_t sp = hdrs.find(' ');
+                    if (sp != std::string::npos) status_code = atoi(hdrs.c_str() + sp + 1);
+                    if (status_code == 404) { http_err = NS_E_FILE_NOT_FOUND_; break; }
+                    if (status_code < 200 || status_code >= 300) { http_err = E_FAIL; break; }
+                    const char *p = hdrs.c_str();
+                    while (*p) {
+                        const char *eol = strstr(p, "\r\n");
+                        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+                        if (len > 15 && !strncasecmp(p, "Content-Length:", 15)) {
+                            const char *v = p + 15, *end = p + len;
+                            while (v < end && (*v == ' ' || *v == '\t')) v++;
+                            bool valid_cl = (v < end);
+                            while (v < end && *v != ' ' && *v != '\t') {
+                                if (*v < '0' || *v > '9' || expected_len > (UINT64_MAX - 9ULL) / 10ULL) { valid_cl = false; break; }
+                                expected_len = expected_len * 10ULL + (uint64_t)(*v++ - '0');
+                            }
+                            if (!valid_cl) { http_err = NS_E_SERVER_NOT_FOUND_; break; }
+                            has_cl = true;
+                            break;
+                        }
+                        if (!eol) break;
+                        p = eol + 2;
+                    }
+                    if (http_err < 0) break;
+                    mfd = memfd_create("tt_mf_http", MFD_CLOEXEC);
+                    if (mfd < 0) { http_err = E_OUTOFMEMORY; break; }
+                    if (!tail.empty()) {
+                        if (!tt_write_all_fd(mfd, tail.data(), tail.size())) { http_err = E_FAIL; break; }
+                        body_len += tail.size();
+                    }
+                    have_hdrs = true;
+                } else {
+                    if (!tt_write_all_fd(mfd, buf, (size_t)n)) { http_err = E_FAIL; break; }
+                    body_len += (uint64_t)n;
+                }
             }
             close(sock);
-            if (oom) { free(u); return E_OUTOFMEMORY; }
-            if (!clean_eof) { free(u); return NS_E_SERVER_NOT_FOUND_; }
-            size_t hdr_end = resp.find("\r\n\r\n");
-            if (hdr_end == std::string::npos || hdr_end < 12 || strncasecmp(resp.c_str(), "HTTP/", 5) != 0) {
+            if (http_err < 0) { if (mfd >= 0) close(mfd); free(u); return http_err; }
+            if (!clean_eof || !have_hdrs || (has_cl && body_len < expected_len)) {
+                if (mfd >= 0) close(mfd);
                 free(u);
                 return NS_E_SERVER_NOT_FOUND_;
             }
-            std::string hdrs = resp.substr(0, hdr_end);
-            int status_code = 0;
-            size_t sp = hdrs.find(' ');
-            if (sp != std::string::npos) status_code = atoi(hdrs.c_str() + sp + 1);
-            if (status_code == 404) { free(u); return NS_E_FILE_NOT_FOUND_; }
-            if (status_code < 200 || status_code >= 300) { free(u); return E_FAIL; }
-            const char *body = resp.data() + hdr_end + 4;
-            size_t body_len = resp.size() - (hdr_end + 4);
-            /* If Content-Length is specified, reject truncated bodies */
-            {
-                const char *p = hdrs.c_str();
-                while (*p) {
-                    const char *eol = strstr(p, "\r\n");
-                    size_t len = eol ? (size_t)(eol - p) : strlen(p);
-                    if (len > 15 && !strncasecmp(p, "Content-Length:", 15)) {
-                        const char *v = p + 15;
-                        const char *end = p + len;
-                        while (v < end && (*v == ' ' || *v == '\t')) v++;
-                        uint64_t expected_len = 0;
-                        bool valid_cl = (v < end);
-                        while (v < end && *v != ' ' && *v != '\t') {
-                            if (*v < '0' || *v > '9' || expected_len > 32ULL * 1024ULL * 1024ULL) { valid_cl = false; break; }
-                            expected_len = expected_len * 10ULL + (uint64_t)(*v++ - '0');
-                        }
-                        if (!valid_cl || body_len < expected_len) { free(u); return NS_E_SERVER_NOT_FOUND_; }
-                        break;
-                    }
-                    if (!eol) break;
-                    p = eol + 2;
-                }
-            }
-            int mfd = memfd_create("tt_mf_http", MFD_CLOEXEC);
-            if (mfd < 0) { free(u); return E_OUTOFMEMORY; }
-            if (body_len && !tt_write_all_fd(mfd, body, body_len)) { close(mfd); free(u); return E_FAIL; }
             lseek(mfd, 0, SEEK_SET);
             FileStream *fs = new (std::nothrow) FileStream(mfd, 1 /* READ */);
             if (!fs) { close(mfd); free(u); return E_OUTOFMEMORY; }

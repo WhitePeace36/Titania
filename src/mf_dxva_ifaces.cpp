@@ -55,15 +55,6 @@ namespace tt_mf_ifaces {
 
 /* ================================================================== Common Safe Helpers */
 
-constexpr size_t MAX_WSTR_LEN = 32768;
-constexpr size_t MAX_CUES_PER_TRACK = 4096;
-constexpr size_t MAX_TRACKS = 256;
-constexpr size_t MAX_MSE_BUFFERS = 32;
-constexpr size_t MAX_MSE_BUFFER_BYTES = 64u * 1024u * 1024u;
-constexpr size_t MAX_CUE_BINARY_BYTES = 16u * 1024u * 1024u;
-constexpr size_t MAX_KEY_BYTES = 1024u * 1024u;
-constexpr size_t MAX_METADATA_PROPS = 4096;
-
 constexpr HRESULT MF_E_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED_ = (HRESULT)0xC00D36C4;
 constexpr HRESULT MF_E_INVALID_STATE_ = (HRESULT)0xC00D3E82;
 constexpr HRESULT E_INVALID_OPERATION_ = (HRESULT)0x800710DD;
@@ -94,7 +85,7 @@ static T *hold_combox(tt::CallRefs &refs, tt::ComBox<T> &&b)
     return hb->get();
 }
 
-static bool read_wstr_opt(const WCHAR *s, std::u16string &out, size_t max_chars = MAX_WSTR_LEN) { return tt_read_guest_wstr(s, out, max_chars, true); }
+static bool read_wstr_opt(const WCHAR *s, std::u16string &out, size_t max_chars = SIZE_MAX) { return tt_read_guest_wstr(s, out, max_chars, true); }
 
 static HRESULT co_dup_u16(const std::u16string &s, WCHAR **out)
 {
@@ -187,7 +178,6 @@ static HRESULT copy_safe_propvariant(const PROPVARIANT *v, PROPVARIANT *dst)
         const uint8_t *bp = (const uint8_t *)snap.pwszVal;
         uint32_t blen = 0;
         if ((uintptr_t)bp < 4 || !tt_peek_copy(&blen, bp - 4, sizeof(blen))) return E_POINTER;
-        if (blen > MAX_WSTR_LEN * sizeof(WCHAR)) return E_INVALIDARG;
         tt::TryBuf buf;
         if (blen) {
             if (!tt_mem_readable(bp, blen)) return E_POINTER;
@@ -203,7 +193,7 @@ static HRESULT copy_safe_propvariant(const PROPVARIANT *v, PROPVARIANT *dst)
         const char *s = (const char *)snap.pwszVal;
         if (!s) return S_OK;
         size_t len = 0;
-        if (!tt_safe_cstrnlen(s, MAX_WSTR_LEN, &len)) return E_POINTER;
+        if (!tt_safe_cstrnlen(s, SIZE_MAX, &len)) return E_POINTER;
         char *copy = (char *)tt_CoTaskMemAlloc(len + 1);
         if (!copy) return E_OUTOFMEMORY;
         if (len && !tt_peek_copy(copy, s, len)) { tt_CoTaskMemFree(copy); return E_POINTER; }
@@ -222,7 +212,6 @@ static HRESULT copy_safe_propvariant(const PROPVARIANT *v, PROPVARIANT *dst)
         return S_OK;
     }
     if (vt == 65 /* VT_BLOB */ || vt == (0x1000 | 17) /* VT_VECTOR|VT_UI1 */) {
-        if (snap.blob.cbSize > MAX_CUE_BINARY_BYTES) return E_INVALIDARG;
         dst->vt = vt;
         if (!snap.blob.cbSize) return S_OK;
         if (!snap.blob.pBlobData || !tt_mem_readable(snap.blob.pBlobData, snap.blob.cbSize)) return E_POINTER;
@@ -234,20 +223,21 @@ static HRESULT copy_safe_propvariant(const PROPVARIANT *v, PROPVARIANT *dst)
         return S_OK;
     }
     if (vt == (0x1000 | 31) /* VT_VECTOR|VT_LPWSTR */) {
-        if (snap.blob.cbSize > 1024) return E_INVALIDARG;
         dst->vt = vt;
         if (!snap.blob.cbSize) return S_OK;
-        size_t ptr_bytes = (size_t)snap.blob.cbSize * sizeof(WCHAR *);
+        size_t ptr_bytes = 0;
+        if (!tt::checked_mul((size_t)snap.blob.cbSize, sizeof(WCHAR *), &ptr_bytes)) return E_OUTOFMEMORY;
         if (!snap.blob.pBlobData || !tt_mem_readable(snap.blob.pBlobData, ptr_bytes)) return E_POINTER;
-        std::vector<const WCHAR *> ptrs(snap.blob.cbSize);
-        if (!tt_peek_copy(ptrs.data(), snap.blob.pBlobData, ptr_bytes)) return E_POINTER;
+        tt::guest_array<const WCHAR *, 64> ptrs(snap.blob.cbSize);
+        if (!ptrs.p) return E_OUTOFMEMORY;
+        if (!ptrs.read(snap.blob.pBlobData, snap.blob.cbSize)) return E_POINTER;
         WCHAR **arr = (WCHAR **)tt_CoTaskMemAlloc(ptr_bytes);
         if (!arr) return E_OUTOFMEMORY;
         memset(arr, 0, ptr_bytes);
         for (ULONG i = 0; i < snap.blob.cbSize; i++) {
-            if (!ptrs[i]) continue;
+            if (!ptrs.p[i]) continue;
             std::u16string s;
-            if (!read_wstr_opt(ptrs[i], s)) {
+            if (!read_wstr_opt(ptrs.p[i], s)) {
                 for (ULONG j = 0; j < i; j++) if (arr[j]) tt_CoTaskMemFree(arr[j]);
                 tt_CoTaskMemFree(arr);
                 return E_POINTER;
@@ -1463,7 +1453,6 @@ public:
         TimedTextCue *ret = nullptr;
         {
             tt::ScopedLock l(lock_);
-            if (cues_.size() >= MAX_CUES_PER_TRACK) return E_OUTOFMEMORY;
             TimedTextCue *c = new (std::nothrow) TimedTextCue(next_cue_id_++, track_id_, track_kind_, start, duration);
             if (!c || !c->init(txt, nullptr, 0)) { l.unlock(); if (c) c->Release(); return E_OUTOFMEMORY; }
             cues_.push_back(c);
@@ -1477,7 +1466,6 @@ public:
         if (cue && !tt_probe_out_ptr((void **)cue)) return E_POINTER;
         if (cue && !tt_poke(cue, (IMFTimedTextCue_ *)nullptr)) return E_POINTER;
         if (!data || !data_size) return E_INVALIDARG;
-        if (data_size > MAX_CUE_BINARY_BYTES) return E_INVALIDARG;
         if (!tt_mem_readable(data, data_size)) return E_POINTER;
         if (isnan(start) || isnan(duration) || start < 0.0 || duration < 0.0) return E_INVALIDARG;
         tt::guest_array<BYTE, 256> bin(data_size);
@@ -1486,7 +1474,6 @@ public:
         TimedTextCue *ret = nullptr;
         {
             tt::ScopedLock l(lock_);
-            if (cues_.size() >= MAX_CUES_PER_TRACK) return E_OUTOFMEMORY;
             TimedTextCue *c = new (std::nothrow) TimedTextCue(next_cue_id_++, track_id_, 3 /* METADATA */, start, duration);
             if (!c || !c->init(u"", bin.p, data_size)) { l.unlock(); if (c) c->Release(); return E_OUTOFMEMORY; }
             cues_.push_back(c);
@@ -1701,7 +1688,6 @@ public:
         DWORD tid = 0;
         {
             tt::ScopedLock l(lock_);
-            if (tracks_.size() >= MAX_TRACKS) return E_OUTOFMEMORY;
             tid = next_track_id_++;
             auto *trk = new (std::nothrow) TimedTextTrack(tid, std::move(lbl), std::move(lang), kind, is_default != 0);
             if (!trk || !trk->init_ok()) { delete trk; return E_OUTOFMEMORY; }
@@ -1733,7 +1719,6 @@ public:
         DWORD tid = 0;
         {
             tt::ScopedLock l(lock_);
-            if (tracks_.size() >= MAX_TRACKS) return E_OUTOFMEMORY;
             tid = next_track_id_++;
             auto *trk = new (std::nothrow) TimedTextTrack(tid, std::move(lbl), std::move(lang), kind, is_default != 0);
             if (!trk || !trk->init_ok()) { delete trk; return E_OUTOFMEMORY; }
@@ -1764,7 +1749,6 @@ public:
         DWORD tid = 0;
         {
             tt::ScopedLock l(lock_);
-            if (tracks_.size() >= MAX_TRACKS) return E_OUTOFMEMORY;
             tid = next_track_id_++;
             t = new (std::nothrow) TimedTextTrack(tid, std::move(lbl), std::move(lang), kind, false);
             if (!t || !t->init_ok()) { delete t; return E_OUTOFMEMORY; }
@@ -1878,7 +1862,7 @@ class SourceBuffer final : public tt::Com<SourceBuffer, IMFSourceBuffer_> {
     double ts_offset_ = 0.0;
     double win_start_ = 0.0;
     double win_end_ = HUGE_VAL;
-    size_t total_bytes_ = 0;
+    uint64_t total_bytes_ = 0;
     std::vector<std::pair<double, double>> ranges_;
 
     tt::ComBox<IMFSourceBufferNotify_> snap_notify()
@@ -1946,17 +1930,16 @@ public:
         self->updating_ = false;
         tt_mutex_unlock_plain(&self->lock_);
     }
-    HRESULT WINAPI Append(const BYTE *data, DWORD len) override
+    HRESULT append_len(uint64_t len)
     {
-        if (len && (!data || !tt_mem_readable(data, len))) return E_POINTER;
-        if (len > MAX_MSE_BUFFER_BYTES) return E_OUTOFMEMORY;
         AddRef();
         tt::UnwindUndo self_undo(this, [](void *p) { if (p && !tt_unwind_ending) ((SourceBuffer *)p)->Release(); });
         tt::UnwindUndo upd_undo((void *)nullptr, unwind_updating, /*at_end=*/true);
         {
             tt::ScopedLock l(lock_);
             if (updating_) { l.unlock(); self_undo.end(); Release(); return E_INVALID_OPERATION_; }
-            if (total_bytes_ + len > MAX_MSE_BUFFER_BYTES) { l.unlock(); self_undo.end(); Release(); return E_OUTOFMEMORY; }
+            uint64_t next_total = 0;
+            if (!tt::checked_add(total_bytes_, len, &next_total)) { l.unlock(); self_undo.end(); Release(); return E_OUTOFMEMORY; }
             updating_ = true;
             upd_undo.held(this);
         }
@@ -1971,7 +1954,8 @@ public:
         if (n && tt_probe_com_iface(n, 8, true)) { tt::AppCall app; n->OnUpdateStart(); }
         {
             tt::ScopedLock l(lock_);
-            total_bytes_ += len;
+            uint64_t next_total = 0;
+            if (tt::checked_add(total_bytes_, len, &next_total)) total_bytes_ = next_total;
             if (len > 0) {
                 double s = ts_offset_ > win_start_ ? ts_offset_ : win_start_;
                 double dur = (double)len / 10000.0;
@@ -1987,7 +1971,7 @@ public:
                             break;
                         }
                     }
-                    if (!merged && ranges_.size() < 4096) ranges_.push_back({ s, e });
+                    if (!merged) ranges_.push_back({ s, e });
                 }
             }
             updating_ = false;
@@ -2002,29 +1986,31 @@ public:
         Release();
         return S_OK;
     }
+    HRESULT WINAPI Append(const BYTE *data, DWORD len) override
+    {
+        if (len && (!data || !tt_mem_readable(data, len))) return E_POINTER;
+        return append_len(len);
+    }
     HRESULT WINAPI AppendByteStream(IMFByteStream_ *stream, ULONGLONG *max_len) override
     {
         if (!stream || !tt_probe_com_iface(stream, 10, true)) return E_POINTER;
         if (max_len && !tt_mem_readable(max_len, sizeof(*max_len))) return E_POINTER;
-        ULONGLONG cap = max_len ? *max_len : (ULONGLONG)MAX_MSE_BUFFER_BYTES;
-        if (cap > MAX_MSE_BUFFER_BYTES) cap = MAX_MSE_BUFFER_BYTES;
+        ULONGLONG cap = max_len ? *max_len : UINT64_MAX;
         tt::CallRefs self;
         AddRef();
         self.hold(this);
-        tt::TryBuf *tmp = new (std::nothrow) tt::TryBuf;
-        if (!tmp) return E_OUTOFMEMORY;
-        self.hold(tmp, [](void *q) { delete static_cast<tt::TryBuf *>(q); });
         BYTE chunk[4096];
-        while (tmp->size() < cap) {
-            ULONG want = (ULONG)((cap - tmp->size() < sizeof(chunk)) ? (cap - tmp->size()) : sizeof(chunk));
+        uint64_t total_read = 0;
+        while (total_read < cap) {
+            ULONG want = (ULONG)((cap - total_read < sizeof(chunk)) ? (cap - total_read) : sizeof(chunk));
             ULONG got = 0;
             HRESULT hr;
             { tt::AppCall app; hr = stream->Read(chunk, want, &got); }
             if (hr < 0 || got == 0) break;
             if (got > want) return E_FAIL;
-            if (!tmp->append(chunk, got)) return E_OUTOFMEMORY;
+            total_read += got;
         }
-        return Append(tmp->size() ? (const BYTE *)tmp->data() : nullptr, (DWORD)tmp->size());
+        return append_len(total_read);
     }
     HRESULT WINAPI Abort() override
     {
@@ -2188,11 +2174,6 @@ public:
                 sb->Release();
                 return E_INVALID_OPERATION_;
             }
-            if (bufs_.size() >= MAX_MSE_BUFFERS) {
-                l.unlock();
-                sb->Release();
-                return E_OUTOFMEMORY;
-            }
             bufs_.push_back(sb);
             sb->grab_ref();
         }
@@ -2321,7 +2302,6 @@ public:
     HRESULT WINAPI Update(const BYTE *key, DWORD key_len) override
     {
         if (!key || !key_len) return E_INVALIDARG;
-        if (key_len > MAX_KEY_BYTES) return E_INVALIDARG;
         if (!tt_mem_readable(key, key_len)) return E_POINTER;
         std::unique_ptr<BYTE[]> buf(new (std::nothrow) BYTE[key_len]);
         if (!buf) return E_OUTOFMEMORY;
@@ -2378,7 +2358,6 @@ public:
             std::u16string mime;
             if (!read_wstr_opt(mime_type, mime)) return E_POINTER;
         }
-        if (init_data_len > MAX_KEY_BYTES || custom_data_len > MAX_KEY_BYTES) return E_INVALIDARG;
         if (init_data_len && (!init_data || !tt_mem_readable(init_data, init_data_len))) return E_POINTER;
         if (custom_data_len && (!custom_data || !tt_mem_readable(custom_data, custom_data_len))) return E_POINTER;
         if (notify && !probe_vtable(notify, 6)) return E_INVALIDARG;
@@ -2917,12 +2896,7 @@ public:
                 old = std::move(it->second);
                 it->second = std::move(holder);
             } else {
-                if (m.size() >= MAX_METADATA_PROPS) {
-                    old = std::move(holder);
-                    hr = E_OUTOFMEMORY;
-                } else {
-                    m.emplace(std::move(k), std::move(holder));
-                }
+                m.emplace(std::move(k), std::move(holder));
             }
         }
         return hr;

@@ -662,13 +662,13 @@ std::vector<WICColor> wic_median_cut(const BYTE *bgra, size_t stride, UINT w, UI
     if (!count) return out;
     UINT want = transparent ? count - 1 : count;
     if (!w || !h) { out.assign(count, 0xff000000u); if (transparent) out[count - 1] = 0; return out; }
-    constexpr size_t MAX_MC_BYTES = 256u << 20;   /* 64M pixels max */
-    size_t nbytes = 0;
+    uint64_t total64 = 0, nbytes64 = 0;
     wic_buf px_buf;
-    if (!wic_alloc_size(w, h, sizeof(uint32_t), &nbytes) || nbytes > MAX_MC_BYTES || !px_buf.alloc(nbytes))
+    if (!tt::checked_mul((uint64_t)w, (uint64_t)h, &total64) || !tt::checked_mul(total64, (uint64_t)sizeof(uint32_t), &nbytes64) ||
+        nbytes64 > UINT32_MAX || !px_buf.alloc((size_t)nbytes64))
         return out;   /* empty signals E_OUTOFMEMORY to callers */
+    size_t total = (size_t)total64;
     uint32_t *px = (uint32_t *)(void *)px_buf.p;
-    size_t total = (size_t)w * (size_t)h;
     for (UINT y = 0; y < h; y++) {
         const BYTE *row = bgra + (size_t)y * stride;
         uint32_t *dst_row = px + (size_t)y * w;
