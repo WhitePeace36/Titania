@@ -8,9 +8,11 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/crc32.h"
 #include "util/fd_io.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/file_save.h"
@@ -1501,13 +1503,20 @@ static JsErrorCode js_invoke_fn(JsContextObj *ctx, JsValueObj *fn, bool is_const
 
     if (fn->native_fn) {
         if (!tt_code_callable((const void *)fn->native_fn)) return JsErrorInvalidArgument;
-        std::vector<JsValueRef> gargs(argc);
-        for (uint16_t i = 0; i < argc; i++) gargs[i] = (JsValueRef)argv[i];
+        JsValueRef *gargs = nullptr;
+        if (argc) {
+            gargs = (JsValueRef *)tt_heap_alloc((size_t)argc * sizeof(JsValueRef), false);
+            if (!gargs) return JsErrorOutOfMemory;
+            for (uint16_t i = 0; i < argc; i++) gargs[i] = (JsValueRef)argv[i];
+        }
+        tt::UnwindUndo gargs_undo(gargs, tt_heap_free);
         JsValueRef rv = nullptr;
         {
             tt::AppCall ac;
-            rv = fn->native_fn((JsValueRef)fn, is_construct, argc ? gargs.data() : nullptr, argc, fn->native_state);
+            rv = fn->native_fn((JsValueRef)fn, is_construct, gargs, argc, fn->native_state);
         }
+        gargs_undo.end();
+        if (gargs) tt_heap_free(gargs);
         if (ctx->has_exception) return JsErrorScriptException;
         JsValueObj *ro = nullptr;
         if (rv && is_valid_value(rv, &ro)) *out_res = ro;
@@ -1598,28 +1607,55 @@ static WINAPI JsErrorCode tt_JsCreateRuntime(JsRuntimeAttributes attributes, JsT
     return JsNoError;
 }
 
+static void js_rt_unpin(void *p)
+{
+    if (p) static_cast<JsRuntimeObj *>(p)->active_ctx_count.fetch_sub(1);
+}
+
 static WINAPI JsErrorCode tt_JsCollectGarbage(JsRuntimeHandle runtime)
 {
+    if (!runtime) return JsErrorInvalidArgument;
+    tt::UnwindUndo pin_undo((void *)nullptr, js_rt_unpin, true);
     JsRuntimeObj *rt = nullptr;
-    if (!is_valid_runtime(runtime, &rt)) return JsErrorInvalidArgument;
+    {
+        JsState &st = js_state();
+        tt::ScopedLock lk(st.mu);
+        auto *cand = (JsRuntimeObj *)runtime;
+        if (st.runtimes.find(cand) == st.runtimes.end() || cand->magic != kJsRuntimeMagic)
+            return JsErrorInvalidArgument;
+        cand->active_ctx_count.fetch_add(1);
+        pin_undo.held(cand);
+        rt = cand;
+    }
+    auto unpin = [&]() {
+        tt::NoStop ns;
+        rt->active_ctx_count.fetch_sub(1);
+        pin_undo.end();
+    };
+    using ObjCbList = std::vector<std::pair<JsObjectBeforeCollectCallback, std::pair<JsRef, void *>>>;
+    auto *obj_cbs = new (std::nothrow) ObjCbList();
+    if (!obj_cbs) { unpin(); return JsErrorOutOfMemory; }
+    tt::UnwindUndo cbs_undo(obj_cbs, [](void *p) { delete static_cast<ObjCbList *>(p); });
     JsBeforeCollectCallback bc = nullptr;
     void *bc_state = nullptr;
-    std::vector<std::pair<JsObjectBeforeCollectCallback, std::pair<JsRef, void *>>> obj_cbs;
     {
         tt::ScopedLock lk(rt->mu);
         bc = rt->before_collect_cb;
         bc_state = rt->before_collect_state;
         for (JsValueObj *v : rt->values) {
             if (v->before_collect_cb && v->ext_ref.load(std::memory_order_relaxed) == 0)
-                obj_cbs.push_back({v->before_collect_cb, {(JsRef)v, v->before_collect_state}});
+                obj_cbs->push_back({v->before_collect_cb, {(JsRef)v, v->before_collect_state}});
         }
     }
     if (bc && tt_code_callable((const void *)bc)) { tt::AppCall ac; bc(bc_state); }
-    for (auto &item : obj_cbs) {
+    for (auto &item : *obj_cbs) {
         if (!tt_code_callable((const void *)item.first)) continue;
         tt::AppCall ac;
         item.first(item.second.first, item.second.second);
     }
+    cbs_undo.end();
+    delete obj_cbs;
+    unpin();
     return JsNoError;
 }
 
@@ -1714,11 +1750,6 @@ static WINAPI JsErrorCode tt_JsDisposeRuntime(JsRuntimeHandle runtime)
     return JsNoError;
 }
 
-static void js_rt_unpin(void *p)
-{
-    if (p) static_cast<JsRuntimeObj *>(p)->active_ctx_count.fetch_sub(1);
-}
-
 static WINAPI JsErrorCode tt_JsCreateContext(JsRuntimeHandle runtime, JsContextRef *newContext)
 {
     if (!newContext || !tt_mem_writable(newContext, sizeof(*newContext))) return JsErrorNullArgument;
@@ -1777,7 +1808,10 @@ static WINAPI JsErrorCode tt_JsCreateContext(JsRuntimeHandle runtime, JsContextR
         tt::ScopedLock lk(st.mu);
         st.contexts.insert(ctx);
     }
-    *newContext = (JsContextRef)ctx;
+    if (!tt_poke(newContext, (JsContextRef)ctx)) {
+        unpin();
+        return JsErrorNullArgument;
+    }
     unpin();
     return JsNoError;
 }
@@ -3109,7 +3143,7 @@ static WINAPI JsErrorCode tt_JsCallFunction(JsValueRef function, JsValueRef *arg
     JsValueObj *res = ctx->val_undef;
     e = js_invoke_fn(ctx, fn, false, args.empty() ? nullptr : args.data(), argumentCount, &res);
     if (e != JsNoError) return e;
-    if (result) *result = (JsValueRef)res;
+    if (result && !tt_poke(result, (JsValueRef)res)) return JsErrorNullArgument;
     return JsNoError;
 }
 
@@ -3143,7 +3177,7 @@ static WINAPI JsErrorCode tt_JsConstructObject(JsValueRef function, JsValueRef *
     JsValueObj *res = inst;
     e = js_invoke_fn(ctx, fn, true, args.data(), (uint16_t)args.size(), &res);
     if (e != JsNoError) return e;
-    *result = (JsValueRef)((res && is_object_type(res->type)) ? res : inst);
+    if (!tt_poke(result, (JsValueRef)((res && is_object_type(res->type)) ? res : inst))) return JsErrorNullArgument;
     return JsNoError;
 }
 
@@ -3265,7 +3299,7 @@ static WINAPI JsErrorCode tt_JsRunScript(const WCHAR *script, JsSourceContext so
     ev.src = std::move(code);
     JsValueObj *r = ev.eval_program();
     if (ev.err != JsNoError) return ev.err;
-    if (result) *result = (JsValueRef)(r ? r : ctx->val_undef);
+    if (result && !tt_poke(result, (JsValueRef)(r ? r : ctx->val_undef))) return JsErrorNullArgument;
     return JsNoError;
 }
 
@@ -3548,26 +3582,32 @@ static WINAPI JsErrorCode tt_JsValueToVariant(JsValueRef object, VARIANT *varian
     if (e != JsNoError) return e;
     JsValueObj *v = nullptr;
     if (!is_valid_value(object, &v)) return JsErrorInvalidArgument;
-    tt_VariantInit(variant);
+    VARIANT out_v;
+    tt_VariantInit(&out_v);
     switch (v->type) {
-    case JsUndefined: variant->vt = VT_EMPTY; break;
-    case JsNull:      variant->vt = VT_NULL;  break;
-    case JsBoolean:   variant->vt = VT_BOOL;  variant->boolVal = v->bool_val ? VARIANT_TRUE : VARIANT_FALSE; break;
-    case JsNumber:    variant->vt = VT_R8;    variant->dblVal = v->num_val; break;
+    case JsUndefined: out_v.vt = VT_EMPTY; break;
+    case JsNull:      out_v.vt = VT_NULL;  break;
+    case JsBoolean:   out_v.vt = VT_BOOL;  out_v.boolVal = v->bool_val ? VARIANT_TRUE : VARIANT_FALSE; break;
+    case JsNumber:    out_v.vt = VT_R8;    out_v.dblVal = v->num_val; break;
     case JsString: {
         BSTR b = tt_SysAllocStringLen((const WCHAR *)v->str_val.data(), (UINT)v->str_val.size());
         if (!b && !v->str_val.empty()) return JsErrorOutOfMemory;
-        variant->vt = VT_BSTR;
-        variant->bstrVal = b;
+        out_v.vt = VT_BSTR;
+        out_v.bstrVal = b;
         break;
     }
     default: {
         IUnknown *unk = v->inspectable;
         if (unk && !tt::com_addref_safe(unk)) return JsErrorInvalidArgument;
-        variant->vt = VT_UNKNOWN;
-        variant->punkVal = unk;
+        out_v.vt = VT_UNKNOWN;
+        out_v.punkVal = unk;
         break;
     }
+    }
+    if (!tt_poke_copy(variant, &out_v, sizeof(out_v))) {
+        if (out_v.vt == VT_UNKNOWN && out_v.punkVal) tt::com_release_safe(out_v.punkVal);
+        else if (out_v.vt == VT_BSTR && out_v.bstrVal) tt_SysFreeString(out_v.bstrVal);
+        return JsErrorNullArgument;
     }
     return JsNoError;
 }
@@ -3576,44 +3616,53 @@ static WINAPI JsErrorCode tt_JsVariantToValue(VARIANT *variant, JsValueRef *valu
 {
     if (!variant || !value || !tt_mem_readable(variant, sizeof(*variant)) || !tt_mem_writable(value, sizeof(*value)))
         return JsErrorNullArgument;
+    VARIANT vsnap;
+    if (!tt_peek_copy(&vsnap, variant, sizeof(vsnap))) return JsErrorNullArgument;
     *value = nullptr;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx);
     if (e != JsNoError) return e;
-    switch (variant->vt) {
-    case VT_EMPTY: *value = (JsValueRef)ctx->val_undef; return JsNoError;
-    case VT_NULL:  *value = (JsValueRef)ctx->val_null;  return JsNoError;
-    case VT_BOOL:  *value = (JsValueRef)(variant->boolVal ? ctx->val_true : ctx->val_false); return JsNoError;
-    case VT_I1:    *value = (JsValueRef)js_make_number(ctx, (double)variant->cVal);  return *value ? JsNoError : JsErrorOutOfMemory;
-    case VT_UI1:   *value = (JsValueRef)js_make_number(ctx, (double)variant->bVal);  return *value ? JsNoError : JsErrorOutOfMemory;
-    case VT_I2:    *value = (JsValueRef)js_make_number(ctx, (double)variant->iVal);  return *value ? JsNoError : JsErrorOutOfMemory;
-    case VT_UI2:   *value = (JsValueRef)js_make_number(ctx, (double)variant->uiVal); return *value ? JsNoError : JsErrorOutOfMemory;
-    case VT_I4:    *value = (JsValueRef)js_make_number(ctx, (double)variant->lVal);  return *value ? JsNoError : JsErrorOutOfMemory;
-    case VT_UI4:   *value = (JsValueRef)js_make_number(ctx, (double)variant->ulVal); return *value ? JsNoError : JsErrorOutOfMemory;
-    case VT_INT:   *value = (JsValueRef)js_make_number(ctx, (double)variant->intVal);return *value ? JsNoError : JsErrorOutOfMemory;
-    case VT_UINT:  *value = (JsValueRef)js_make_number(ctx, (double)variant->uintVal);return *value ? JsNoError : JsErrorOutOfMemory;
-    case VT_R4:    *value = (JsValueRef)js_make_number(ctx, (double)variant->fltVal);return *value ? JsNoError : JsErrorOutOfMemory;
-    case VT_R8:    *value = (JsValueRef)js_make_number(ctx, variant->dblVal);        return *value ? JsNoError : JsErrorOutOfMemory;
+    JsValueObj *out_val = nullptr;
+    switch (vsnap.vt) {
+    case VT_EMPTY: out_val = ctx->val_undef; break;
+    case VT_NULL:  out_val = ctx->val_null;  break;
+    case VT_BOOL:  out_val = vsnap.boolVal ? ctx->val_true : ctx->val_false; break;
+    case VT_I1:    out_val = js_make_number(ctx, (double)vsnap.cVal);   break;
+    case VT_UI1:   out_val = js_make_number(ctx, (double)vsnap.bVal);   break;
+    case VT_I2:    out_val = js_make_number(ctx, (double)vsnap.iVal);   break;
+    case VT_UI2:   out_val = js_make_number(ctx, (double)vsnap.uiVal);  break;
+    case VT_I4:    out_val = js_make_number(ctx, (double)vsnap.lVal);   break;
+    case VT_UI4:   out_val = js_make_number(ctx, (double)vsnap.ulVal);  break;
+    case VT_INT:   out_val = js_make_number(ctx, (double)vsnap.intVal); break;
+    case VT_UINT:  out_val = js_make_number(ctx, (double)vsnap.uintVal);break;
+    case VT_R4:    out_val = js_make_number(ctx, (double)vsnap.fltVal); break;
+    case VT_R8:    out_val = js_make_number(ctx, vsnap.dblVal);         break;
     case VT_BSTR: {
         std::u16string s;
-        if (variant->bstrVal && !read_guest_wstr(variant->bstrVal, &s)) return JsErrorInvalidArgument;
-        JsValueObj *sv = js_make_string(ctx, s);
-        if (!sv) return JsErrorOutOfMemory;
-        *value = (JsValueRef)sv;
-        return JsNoError;
+        if (vsnap.bstrVal && !read_guest_wstr(vsnap.bstrVal, &s)) return JsErrorInvalidArgument;
+        out_val = js_make_string(ctx, s);
+        break;
     }
     case VT_UNKNOWN:
     case VT_DISPATCH: {
-        IUnknown *unk = (IUnknown *)variant->punkVal;
+        IUnknown *unk = (IUnknown *)vsnap.punkVal;
+        tt::CallRefs refs;
+        if (unk) {
+            if (!tt::com_addref_safe(unk)) return JsErrorInvalidArgument;
+            refs.hold(unk, [](void *q) { tt::com_release_safe(static_cast<IUnknown *>(q)); });
+        }
         JsValueObj *ov = js_alloc_value(ctx, JsObject);
         if (!ov) return JsErrorOutOfMemory;
-        if (unk && !tt::com_addref_safe(unk)) return JsErrorInvalidArgument;
         ov->inspectable = unk;
-        *value = (JsValueRef)ov;
-        return JsNoError;
+        if (unk) refs.give(unk);
+        out_val = ov;
+        break;
     }
     default: return JsErrorInvalidArgument;
     }
+    if (!out_val) return JsErrorOutOfMemory;
+    if (!tt_poke(value, (JsValueRef)out_val)) return JsErrorNullArgument;
+    return JsNoError;
 }
 
 static WINAPI JsErrorCode tt_JsInspectableToObject(IUnknown *inspectable, JsValueRef *value)
@@ -3624,11 +3673,14 @@ static WINAPI JsErrorCode tt_JsInspectableToObject(IUnknown *inspectable, JsValu
     JsErrorCode e = require_current_ctx(&ctx);
     if (e != JsNoError) return e;
     if (!tt_probe_com_iface(inspectable, 3, true)) return JsErrorInvalidArgument;
+    if (!tt::com_addref_safe(inspectable)) return JsErrorInvalidArgument;
+    tt::CallRefs refs;
+    refs.hold(inspectable, [](void *q) { tt::com_release_safe(static_cast<IUnknown *>(q)); });
     JsValueObj *ov = js_alloc_value(ctx, JsObject);
     if (!ov) return JsErrorOutOfMemory;
-    if (!tt::com_addref_safe(inspectable)) return JsErrorInvalidArgument;
     ov->inspectable = inspectable;
-    *value = (JsValueRef)ov;
+    refs.give(inspectable);
+    if (!tt_poke(value, (JsValueRef)ov)) return JsErrorNullArgument;
     return JsNoError;
 }
 
@@ -3641,8 +3693,12 @@ static WINAPI JsErrorCode tt_JsObjectToInspectable(JsValueRef value, IUnknown **
     if (e != JsNoError) return e;
     JsValueObj *v = nullptr;
     if (!is_valid_value(value, &v) || !is_object_type(v->type)) return JsErrorInvalidArgument;
-    if (!v->inspectable || !tt::com_addref_safe(v->inspectable)) return JsErrorInvalidArgument;
-    *inspectable = v->inspectable;
+    IUnknown *insp = v->inspectable;
+    if (!insp || !tt::com_addref_safe(insp)) return JsErrorInvalidArgument;
+    if (!tt_poke(inspectable, insp)) {
+        tt::com_release_safe(insp);
+        return JsErrorNullArgument;
+    }
     return JsNoError;
 }
 

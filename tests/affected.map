@@ -15562,3 +15562,13 @@ src/kernelbase_nls_ext.cpp           ^test_h16_rawcb_1440\b
 src/misc.cpp                         ^test_h16_rawcb_1440\b
 src/d2d1_target.cpp                  ^test_h16_rawcb_1440\b
 tests/test_h16_rawcb_1440.c          ^test_h16_rawcb_1440\b
+# Hunt-16 P6 GPU/Media/Satellites (w1440-h16-p6-gpu)
+src/dstorage.cpp                     ^test_h16op_gpu_1440\b
+src/metafile.cpp                     ^test_h16op_gpu_1440\b
+src/atom.cpp                         ^test_h16op_gpu_1440\b
+src/mfsinks.cpp                      ^test_h16op_gpu_1440\b
+src/mfreader.cpp                     ^test_h16op_gpu_1440\b
+src/mf_dxva_ifaces.cpp               ^test_h16op_gpu_1440\b
+src/mf_video_classes.cpp             ^test_h16op_gpu_1440\b
+src/p3_nobuiltin_c.cpp               ^test_h16op_gpu_1440\b
+tests/test_h16op_gpu_1440.c          ^test_h16op_gpu_1440\b

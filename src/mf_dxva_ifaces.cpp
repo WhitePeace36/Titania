@@ -84,6 +84,16 @@ static bool probe_guid_ref(const GUID &g)
     return probe_guid_ptr(g) != nullptr;
 }
 
+template <class T>
+static T *hold_combox(tt::CallRefs &refs, tt::ComBox<T> &&b)
+{
+    if (!b) return nullptr;
+    auto *hb = new (std::nothrow) tt::ComBox<T>(std::move(b));
+    if (!hb) return nullptr;
+    refs.hold(hb, [](void *q) { delete static_cast<tt::ComBox<T> *>(q); });
+    return hb->get();
+}
+
 static bool read_wstr_opt(const WCHAR *s, std::u16string &out, size_t max_chars = MAX_WSTR_LEN) { return tt_read_guest_wstr(s, out, max_chars, true); }
 
 static HRESULT co_dup_u16(const std::u16string &s, WCHAR **out)
@@ -558,17 +568,19 @@ public:
         HRESULT st;
         { tt::AppCall app; st = result->GetStatus(); }
         if (taskid) {
-            *taskid = 0;
+            DWORD tid = 0;
             tt::IUnknown *obj = nullptr;
             HRESULT ghr;
             { tt::AppCall app; ghr = result->GetObject(&obj); }
             if (ghr >= 0 && obj) {
+                tt::CallRefs refs;
+                refs.hold(obj, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); });
                 if (TaskIdObj *tok = acquire_own_task_id(obj)) {
-                    *taskid = tok->task_id;
+                    tid = tok->task_id;
                     tok->Release();
                 }
-                tt::com_release_safe(obj);
             }
+            if (!tt_poke(taskid, tid)) return E_POINTER;
         }
         return st;
     }
@@ -669,6 +681,9 @@ public:
     void set_topology(IMFTopology_ *t)
     {
         if (agg_owner()) return;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
         tt::ComBox<IMFTopology_> nr = t ? tt::ComBox<IMFTopology_>::retain(t) : tt::ComBox<IMFTopology_>{};
         if (t && !nr) return;
         tt::ComBox<IMFTopology_> old;
@@ -756,7 +771,12 @@ public:
                                  void **objects, DWORD *num_objects) override
     {
         if (!num_objects || !tt_mem_writable(num_objects, sizeof(*num_objects))) return E_POINTER;
-        if (!probe_guid_ref(service) || !probe_guid_ref(riid)) return E_INVALIDARG;
+        const GUID *psvc = probe_guid_ptr(service);
+        const GUID *piid = probe_guid_ptr(riid);
+        if (!psvc || !piid) return E_INVALIDARG;
+        GUID svc_g, iid_g;
+        memcpy(&svc_g, psvc, sizeof(svc_g));
+        memcpy(&iid_g, piid, sizeof(iid_g));
         if (lookup_type > 5 /* MF_SERVICE_LOOKUP_GLOBAL */) return E_INVALIDARG;
         DWORD cap = *num_objects;
         if (!cap) return E_INVALIDARG;
@@ -766,10 +786,12 @@ public:
         if (!host_ || !tt_probe_com_iface(host_, 4, true)) return MF_E_UNSUPPORTED_SERVICE;
         void *obj = nullptr;
         HRESULT hr;
-        { tt::AppCall app; hr = host_->GetService(service, riid, &obj); }
+        { tt::AppCall app; hr = host_->GetService(svc_g, iid_g, &obj); }
         if (hr < 0 || !obj) return hr < 0 ? hr : MF_E_UNSUPPORTED_SERVICE;
-        *objects = obj;
-        *num_objects = 1;
+        if (!tt_poke(objects, obj) || !tt_poke(num_objects, (DWORD)1)) {
+            tt::com_release_safe(static_cast<tt::IUnknown *>(obj));
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -800,6 +822,8 @@ public:
         auto fn_node = (create_node_t)tt_builtin_lookup("mf", "MFCreateTopologyNode");
         if (!fn_topo || !fn_node) return E_UNEXPECTED_;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         auto hold_c = [&](void *p) { if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); }); };
         IMFTopology_ *t = nullptr;
         HRESULT hr = fn_topo(&t);
@@ -831,8 +855,8 @@ public:
                 refs.undo(sd);
             }
         }
+        if (!tt_poke(topology, t)) return E_POINTER;
         refs.give(t);
-        *topology = t;
         return S_OK;
     }
 };
@@ -979,20 +1003,24 @@ public:
     {
         if (pRemoteResult && !tt_probe_com_iface(pRemoteResult, 3, true)) return E_INVALIDARG;
         if (!inner_) return S_OK;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        auto hold_c = [&](void *p) { if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); }); };
         IMFAsyncResult_ *res = nullptr;
         if (pRemoteResult) {
             HRESULT qhr;
             { tt::AppCall app; qhr = pRemoteResult->QueryInterface(IID_IMFAsyncResult, (void **)&res); }
             if (qhr < 0) res = nullptr;
-            else if (res && !tt_probe_com_iface(res, 6, true)) {
-                tt::com_release_safe(res);
-                res = nullptr;
+            else if (res) {
+                hold_c(res);
+                if (!tt_probe_com_iface(res, 6, true)) {
+                    refs.undo(res);
+                    res = nullptr;
+                }
             }
         }
-        tt::CallRefs refs;
-        auto hold_c = [&](void *p) { if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); }); };
         if (res) {
-            hold_c(res);
             HRESULT r;
             {
                 tt::AppCall app;
@@ -1017,10 +1045,21 @@ public:
 /* ================================================================== 2. Timed Text (10 interfaces) */
 
 class TimedTextBinary final : public tt::Com<TimedTextBinary, IMFTimedTextBinary_> {
-    tt::TryBuf data_;
+    BYTE *data_ = nullptr;
+    DWORD len_ = 0;
 public:
     TimedTextBinary() = default;
-    bool init(const BYTE *p, DWORD n) { return !p || !n || data_.append(p, n); }
+    ~TimedTextBinary() { if (data_) tt_heap_free(data_); }
+    bool init(const BYTE *p, DWORD n)
+    {
+        if (!p || !n) return true;
+        BYTE *b = static_cast<BYTE *>(tt_heap_alloc(n, false));
+        if (!b) return false;
+        memcpy(b, p, n);
+        data_ = b;
+        len_ = n;
+        return true;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
@@ -1033,8 +1072,8 @@ public:
             !tt_mem_writable(data, sizeof(*data)) ||
             !tt_mem_writable(length, sizeof(*length)))
             return E_POINTER;
-        *data = data_.size() ? (const BYTE *)data_.data() : nullptr;
-        *length = (DWORD)data_.size();
+        *data = len_ ? data_ : nullptr;
+        *length = len_;
         return S_OK;
     }
 };
@@ -1614,6 +1653,9 @@ public:
     HRESULT WINAPI RegisterNotifications(IMFTimedTextNotify_ *notify) override
     {
         if (notify && !tt_probe_com_iface(notify, 10, true)) return E_INVALIDARG;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
         tt::ComBox<IMFTimedTextNotify_> nr = notify ? tt::ComBox<IMFTimedTextNotify_>::retain(notify) : tt::ComBox<IMFTimedTextNotify_>{};
         if (notify && !nr) return E_OUTOFMEMORY;
         tt::ComBox<IMFTimedTextNotify_> old;
@@ -1846,8 +1888,8 @@ class SourceBuffer final : public tt::Com<SourceBuffer, IMFSourceBuffer_> {
     }
 public:
     void grab_ref() { tt::Com<SourceBuffer, IMFSourceBuffer_>::AddRef(); }
-    SourceBuffer(std::u16string mime, IMFSourceBufferNotify_ *notify)
-        : mime_(std::move(mime)), notify_(notify ? tt::ComBox<IMFSourceBufferNotify_>::retain(notify) : tt::ComBox<IMFSourceBufferNotify_>{}) {}
+    SourceBuffer(std::u16string mime, tt::ComBox<IMFSourceBufferNotify_> notify)
+        : mime_(std::move(mime)), notify_(std::move(notify)) {}
     ~SourceBuffer() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1966,18 +2008,23 @@ public:
         if (max_len && !tt_mem_readable(max_len, sizeof(*max_len))) return E_POINTER;
         ULONGLONG cap = max_len ? *max_len : (ULONGLONG)MAX_MSE_BUFFER_BYTES;
         if (cap > MAX_MSE_BUFFER_BYTES) cap = MAX_MSE_BUFFER_BYTES;
-        tt::TryBuf tmp;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
+        tt::TryBuf *tmp = new (std::nothrow) tt::TryBuf;
+        if (!tmp) return E_OUTOFMEMORY;
+        self.hold(tmp, [](void *q) { delete static_cast<tt::TryBuf *>(q); });
         BYTE chunk[4096];
-        while (tmp.size() < cap) {
-            ULONG want = (ULONG)((cap - tmp.size() < sizeof(chunk)) ? (cap - tmp.size()) : sizeof(chunk));
+        while (tmp->size() < cap) {
+            ULONG want = (ULONG)((cap - tmp->size() < sizeof(chunk)) ? (cap - tmp->size()) : sizeof(chunk));
             ULONG got = 0;
             HRESULT hr;
             { tt::AppCall app; hr = stream->Read(chunk, want, &got); }
             if (hr < 0 || got == 0) break;
             if (got > want) return E_FAIL;
-            if (!tmp.append(chunk, got)) return E_OUTOFMEMORY;
+            if (!tmp->append(chunk, got)) return E_OUTOFMEMORY;
         }
-        return Append(tmp.size() ? (const BYTE *)tmp.data() : nullptr, (DWORD)tmp.size());
+        return Append(tmp->size() ? (const BYTE *)tmp->data() : nullptr, (DWORD)tmp->size());
     }
     HRESULT WINAPI Abort() override
     {
@@ -2086,8 +2133,9 @@ public:
     }
     void fire_open()
     {
-        if (auto n = snap_notify()) {
-            if (tt_probe_com_iface(n.get(), 6, true)) { tt::AppCall app; n->OnSourceOpen(); }
+        tt::CallRefs refs;
+        if (auto *n = hold_combox(refs, snap_notify())) {
+            if (tt_probe_com_iface(n, 6, true)) { tt::AppCall app; n->OnSourceOpen(); }
         }
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -2125,7 +2173,12 @@ public:
         std::u16string mime;
         if (!read_wstr_opt(type, mime)) return E_POINTER;
         if (!mime_is_supported(mime)) return MF_E_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED_;
-        SourceBuffer *sb = new (std::nothrow) SourceBuffer(std::move(mime), notify);
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
+        tt::ComBox<IMFSourceBufferNotify_> nb = notify ? tt::ComBox<IMFSourceBufferNotify_>::retain(notify) : tt::ComBox<IMFSourceBufferNotify_>{};
+        if (notify && !nb) return E_OUTOFMEMORY;
+        SourceBuffer *sb = new (std::nothrow) SourceBuffer(std::move(mime), std::move(nb));
         if (!sb) return E_OUTOFMEMORY;
         {
             tt::ScopedLock l(lock_);
@@ -2142,7 +2195,18 @@ public:
             bufs_.push_back(sb);
             sb->grab_ref();
         }
-        *source_buffer = sb;
+        if (!tt_poke(source_buffer, static_cast<IMFSourceBuffer_ *>(sb))) {
+            bool erased = false;
+            {
+                tt::ScopedLock l(lock_);
+                for (size_t i = bufs_.size(); i--;) {
+                    if (bufs_[i] == sb) { bufs_.erase(bufs_.begin() + (ptrdiff_t)i); erased = true; break; }
+                }
+            }
+            if (erased) sb->Release();
+            sb->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI RemoveSourceBuffer(IMFSourceBuffer_ *source_buffer) override
@@ -2170,8 +2234,9 @@ public:
             tt::ScopedLock l(lock_);
             ready_state_ = 3 /* MF_MSE_READY_ENDED */;
         }
-        if (auto n = snap_notify()) {
-            if (tt_probe_com_iface(n.get(), 6, true)) { tt::AppCall app; n->OnSourceEnded(); }
+        tt::CallRefs refs;
+        if (auto *n = hold_combox(refs, snap_notify())) {
+            if (tt_probe_com_iface(n, 6, true)) { tt::AppCall app; n->OnSourceEnded(); }
         }
         return S_OK;
     }
@@ -2216,10 +2281,8 @@ class MediaKeySession final : public tt::Com<MediaKeySession, IMFMediaKeySession
     std::unique_ptr<BYTE[]> key_data_;
     size_t key_len_ = 0;
 public:
-    MediaKeySession(std::u16string ks, std::u16string sid, IMFMediaKeySessionNotify_ *notify)
-        : key_system_(std::move(ks)), session_id_(std::move(sid)),
-          notify_(notify ? tt::ComBox<IMFMediaKeySessionNotify_>::retain(notify) : tt::ComBox<IMFMediaKeySessionNotify_>{}) {}
-    bool init_ok(IMFMediaKeySessionNotify_ *notify) const { return !notify || (bool)notify_; }
+    MediaKeySession(std::u16string ks, std::u16string sid, tt::ComBox<IMFMediaKeySessionNotify_> notify)
+        : key_system_(std::move(ks)), session_id_(std::move(sid)), notify_(std::move(notify)) {}
     ~MediaKeySession() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2272,7 +2335,11 @@ public:
             key_len_ = key_len;
             n = notify_;
         }
-        if (n && tt_probe_com_iface(n.get(), 6, true)) { tt::AppCall app; n->KeyAdded(); }
+        old_key.reset();
+        tt::CallRefs refs;
+        if (auto *np = hold_combox(refs, std::move(n))) {
+            if (tt_probe_com_iface(np, 6, true)) { tt::AppCall app; np->KeyAdded(); }
+        }
         return S_OK;
     }
     HRESULT WINAPI Close() override
@@ -2306,12 +2373,20 @@ public:
     {
         if (!tt_probe_out_ptr((void **)session)) return E_POINTER;
         *session = nullptr;
-        std::u16string mime;
-        if (!read_wstr_opt(mime_type, mime)) return E_POINTER;
+        {
+            std::u16string mime;
+            if (!read_wstr_opt(mime_type, mime)) return E_POINTER;
+        }
         if (init_data_len > MAX_KEY_BYTES || custom_data_len > MAX_KEY_BYTES) return E_INVALIDARG;
         if (init_data_len && (!init_data || !tt_mem_readable(init_data, init_data_len))) return E_POINTER;
         if (custom_data_len && (!custom_data || !tt_mem_readable(custom_data, custom_data_len))) return E_POINTER;
         if (notify && !probe_vtable(notify, 6)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        tt::ComBox<IMFMediaKeySessionNotify_> nb = notify ? tt::ComBox<IMFMediaKeySessionNotify_>::retain(notify) : tt::ComBox<IMFMediaKeySessionNotify_>{};
+        if (notify && !nb) return E_OUTOFMEMORY;
+        tt::ComBox<IMFMediaKeySessionNotify_> nb_call = nb;
         std::u16string ks, sid;
         {
             tt::ScopedLock l(lock_);
@@ -2321,17 +2396,25 @@ public:
             snprintf(buf, sizeof(buf), "%u", next_session_id_++);
             for (const char *p = buf; *p; p++) sid.push_back((char16_t)(unsigned char)*p);
         }
-        MediaKeySession *s = new (std::nothrow) MediaKeySession(ks, sid, notify);
-        if (!s || !s->init_ok(notify)) { if (s) s->Release(); return E_OUTOFMEMORY; }
-        *session = s;
-        if (notify) {
-            static const BYTE kReq[] = { '{', '}' };
-            const BYTE *msg = (init_data && init_data_len) ? init_data : kReq;
-            DWORD msg_len = (init_data && init_data_len) ? init_data_len : (DWORD)sizeof(kReq);
-            tt::CallRefs refs;
+        MediaKeySession *s = new (std::nothrow) MediaKeySession(std::move(ks), std::move(sid), std::move(nb));
+        if (!s) return E_OUTOFMEMORY;
+        if (!tt_poke(session, static_cast<IMFMediaKeySession_ *>(s))) {
+            s->Release();
+            return E_POINTER;
+        }
+        if (auto *np = hold_combox(refs, std::move(nb_call))) {
+            const BYTE *msg = (init_data && init_data_len) ? init_data : nullptr;
+            DWORD msg_len = (init_data && init_data_len) ? init_data_len : 2u;
+            if (!msg) {
+                BYTE *kbuf = static_cast<BYTE *>(tt_heap_alloc(2, false));
+                if (!kbuf) return S_OK;
+                kbuf[0] = '{'; kbuf[1] = '}';
+                refs.hold(kbuf, tt_heap_free);
+                msg = kbuf;
+            }
             BSTR dst = tt_SysAllocString((const WCHAR *)u"");
             if (dst) refs.hold(dst, [](void *q) { tt_SysFreeString(static_cast<BSTR>(q)); });
-            { tt::AppCall app; notify->KeyMessage(dst, msg, msg_len); }
+            { tt::AppCall app; np->KeyMessage(dst, msg, msg_len); }
         }
         return S_OK;
     }
@@ -2619,6 +2702,8 @@ public:
             if (closed_) return MF_E_SHUTDOWN;
         }
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         auto hold_c = [&](void *p) { if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); }); };
         HRESULT write_hr = S_OK;
         IMFMediaBuffer_ *buf = nullptr;
@@ -3057,7 +3142,10 @@ public:
     HRESULT WINAPI SetOutputDevice(tt::IUnknown *output_device) override
     {
         if (output_device && !tt_probe_com_iface(output_device, 3, true)) return E_INVALIDARG;
-        if (output_device) { tt::AppCall app; output_device->AddRef(); }
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
+        if (output_device && !tt::com_addref_safe(output_device)) return E_INVALIDARG;
         tt::IUnknown *old = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -3173,6 +3261,9 @@ public:
     HRESULT WINAPI SetPresentationClock(IMFPresentationClock_ *clock) override
     {
         if (clock && !tt_probe_com_iface(clock, 16, true)) return E_INVALIDARG;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
         tt::ComBox<IMFPresentationClock_> nr = clock ? tt::ComBox<IMFPresentationClock_>::retain(clock) : tt::ComBox<IMFPresentationClock_>{};
         if (clock && !nr) return E_OUTOFMEMORY;
         tt::ComBox<IMFPresentationClock_> old;
@@ -3193,8 +3284,10 @@ public:
             cr = clock_;
         }
         if (!cr) return MF_E_NO_CLOCK;
-        if (!tt::com_addref_safe(cr.get())) return MF_E_NO_CLOCK;
-        *clock = cr.get();
+        tt::CallRefs refs;
+        auto *p = hold_combox(refs, std::move(cr));
+        if (!p || !tt::com_addref_safe(p)) return MF_E_NO_CLOCK;
+        if (!tt_poke(clock, p)) { tt::com_release_safe(p); return E_POINTER; }
         return S_OK;
     }
 };
@@ -3458,6 +3551,11 @@ HRESULT create_media_source_extension(DWORD, IMFAttributes_ *attrs, const GUID &
 {
     if (!tt_probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
+    const GUID *piid = probe_guid_ptr(iid);
+    if (!piid) return E_INVALIDARG;
+    GUID iid_g;
+    memcpy(&iid_g, piid, sizeof(iid_g));
+    tt::CallRefs refs;
     IMFMediaSourceExtensionNotify_ *notify = nullptr;
     if (attrs) {
         if (!tt_probe_com_iface(attrs, 18, true)) return E_INVALIDARG;
@@ -3466,18 +3564,16 @@ HRESULT create_media_source_extension(DWORD, IMFAttributes_ *attrs, const GUID &
         if (ghr < 0) {
             notify = nullptr;
         } else if (notify) {
-            if (!tt_probe_com_iface(notify, 6, true)) {
-                tt::com_release_safe(notify);
-                return E_INVALIDARG;
-            }
+            refs.hold(notify, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); });
+            if (!tt_probe_com_iface(notify, 6, true)) return E_INVALIDARG;
         }
     }
     MediaSourceExtension *mse = new (std::nothrow) MediaSourceExtension(notify);
-    tt::com_release_safe(notify);
+    if (notify) refs.undo(notify);
     if (!mse || !mse->init_ok(notify)) { if (mse) mse->Release(); return E_OUTOFMEMORY; }
-    HRESULT hr = mse->QueryInterface(iid, out);
+    refs.hold(mse);
+    HRESULT hr = mse->QueryInterface(iid_g, out);
     if (hr >= 0) mse->fire_open();
-    mse->Release();
     return hr;
 }
 

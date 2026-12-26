@@ -295,6 +295,7 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
         UINT fmt = o.pix == AV_PIX_FMT_NV12 ? (UINT)DXGI_NV12_ : o.pix == AV_PIX_FMT_BGR0 ? (UINT)DXGI_B8G8R8X8_UNORM_
                  : o.pix == AV_PIX_FMT_BGRA ? (UINT)DXGI_B8G8R8A8_UNORM_ : 0;
         if (!fmt || (fmt == DXGI_NV12_ && ((o.w | o.h) & 1))) return;
+        SelfPin<SourceReader> self_pin(this);
         tt::CallRefs refs;
         IMFMediaBuffer_ *mem = nullptr, *tex = nullptr;
         BYTE *p = nullptr; DWORD len = 0;
@@ -340,11 +341,15 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
             tt_d3d::protect(ds->dev);
             UINT pitch = fmt == DXGI_NV12_ ? (UINT)o.w : (UINT)o.w * 4;
             UINT bind = o.bind ? o.bind : D3D11_BIND_SHADER_RESOURCE_ | (fmt == DXGI_NV12_ ? 0u : (UINT)D3D11_BIND_RENDER_TARGET_);
+            TtTexturePool *pool = nullptr;
             {
-                UnwindLock tl(tex_lock_);
-                tt::AppCall app;   /* the program's device */
+                tt::ScopedLock tl(tex_lock_);
                 if (!pool_) pool_ = tt_mf_texture_pool_create();
-                tt_mf_texture_pool_buffer(pool_, ds->dev, (UINT)o.w, (UINT)o.h, fmt, bind, p, pitch, &tex);
+                pool = pool_;
+            }
+            if (pool) {
+                tt::AppCall app;   /* the program's device */
+                tt_mf_texture_pool_buffer(pool, ds->dev, (UINT)o.w, (UINT)o.h, fmt, bind, p, pitch, &tex);
             }
         }
         if (tex) refs.hold(tex);

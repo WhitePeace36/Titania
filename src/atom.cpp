@@ -117,7 +117,6 @@ done:
     if (!(*atom = a)) return ST_INVALID_PARAMETER;
     return ST_SUCCESS;
 }
-static size_t name_len(const WCHAR *n) { return (uintptr_t)n < 0x10000 ? 0 : tt_wcslen(n); }
 
 /* "#n" for an integer atom into buf (cap characters, NUL included); the length without the NUL */
 static size_t int_name(ATOM_ a, char16_t *buf, size_t cap)
@@ -619,12 +618,21 @@ void tt_atom_test_claim(uint32_t fake_cookie)
 
 static NTST shared_add(int which, const WCHAR *name, size_t len, ATOM_ *atom)
 {
-    NTST s = classify(name, len, atom);
+    char16_t snap[MAX_ATOM_LEN + 1];
+    const WCHAR *use = name;
+    if ((uintptr_t)name >= 0x10000) {
+        if (!len) return ST_OBJECT_NAME_INVALID;
+        if (len > MAX_ATOM_LEN) return ST_INVALID_PARAMETER;
+        if (!tt_peek_copy(snap, name, len * sizeof(char16_t))) return (NTST)STATUS_ACCESS_VIOLATION;
+        snap[len] = 0;
+        use = (const WCHAR *)snap;
+    }
+    NTST s = classify(use, len, atom);
     if (s != ST_MORE_ENTRIES) return s;
     shared_file *f = shared_map();
     if (!f) return ST_NO_MEMORY;
     shared_table *t = &f->t[which];
-    const char16_t *n = (const char16_t *)name;
+    const char16_t *n = snap;
     uint32_t h = name_hash(n, len);
     shared_lock l(f);
     uint32_t first = which == 1 ? USER_ATOM_FIRST : GLOBAL_ATOM_FIRST;
@@ -661,13 +669,23 @@ static NTST shared_add(int which, const WCHAR *name, size_t len, ATOM_ *atom)
 }
 static NTST shared_find(int which, const WCHAR *name, size_t len, ATOM_ *atom)
 {
-    NTST s = classify(name, len, atom);
+    char16_t snap[MAX_ATOM_LEN + 1];
+    const WCHAR *use = name;
+    if ((uintptr_t)name >= 0x10000) {
+        if (!len) return ST_OBJECT_NAME_INVALID;
+        if (len > MAX_ATOM_LEN) return ST_INVALID_PARAMETER;
+        if (!tt_peek_copy(snap, name, len * sizeof(char16_t))) return (NTST)STATUS_ACCESS_VIOLATION;
+        snap[len] = 0;
+        use = (const WCHAR *)snap;
+    }
+    NTST s = classify(use, len, atom);
     if (s != ST_MORE_ENTRIES) return s;
     shared_file *f = shared_map();
     if (!f) return ST_OBJECT_NAME_NOT_FOUND;
-    const char16_t *n = (const char16_t *)name;
+    const char16_t *n = snap;
+    uint32_t h = name_hash(n, len);
     shared_lock l(f);
-    int i = shared_lookup(f, which, which == 1 ? USER_ATOM_FIRST : GLOBAL_ATOM_FIRST, n, len, name_hash(n, len));
+    int i = shared_lookup(f, which, which == 1 ? USER_ATOM_FIRST : GLOBAL_ATOM_FIRST, n, len, h);
     if (i < 0) return ST_OBJECT_NAME_NOT_FOUND;
     *atom = (ATOM_)(MAXINTATOM_ + i);
     return ST_SUCCESS;
@@ -714,8 +732,13 @@ static bool shared_info(int which, ATOM_ a, char16_t *name, size_t *len, ULONG *
  * user atom table. 0 and the last error on failure. */
 UINT tt_user_atom_add(const WCHAR *name)
 {
+    size_t len = 0;
+    if ((uintptr_t)name >= 0x10000 && !tt_safe_wcsnlen(name, MAX_ATOM_LEN + 1, &len)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
     ATOM_ a = 0;
-    if (!ok_or_error(shared_add(1, name, name_len(name), &a))) return 0;
+    if (!ok_or_error(shared_add(1, name, len, &a))) return 0;
     return a;
 }
 /* the name of a registered format/message, NUL-terminated in buf (n characters); its length or 0 */
@@ -956,7 +979,9 @@ static WINAPI ATOM_ tt_GlobalAddAtomW(const WCHAR *s)
 {
     ATOM_ a = 0;
     if (integral(s, &a)) return a;
-    if (!ok_or_error(shared_add(0, s, tt_wcslen(s), &a))) return 0;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(s, MAX_ATOM_LEN + 1, &len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (!ok_or_error(shared_add(0, s, len, &a))) return 0;
     return a;
 }
 static WINAPI ATOM_ tt_GlobalAddAtomA(const char *s)
@@ -982,7 +1007,9 @@ static WINAPI ATOM_ tt_GlobalFindAtomW(const WCHAR *s)
 {
     ATOM_ a = 0;
     if (integral(s, &a)) return a;
-    if (!ok_or_error(shared_find(0, s, tt_wcslen(s), &a))) return 0;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(s, MAX_ATOM_LEN + 1, &len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (!ok_or_error(shared_find(0, s, len, &a))) return 0;
     return a;
 }
 static WINAPI ATOM_ tt_GlobalFindAtomA(const char *s)
@@ -1124,7 +1151,12 @@ static WINAPI UINT tt_GetAtomNameA(ATOM_ a, char *buf, int count)
 static WINAPI ATOM_ tt_GlobalAddAtomWrapW(const WCHAR *s) { return tt_GlobalAddAtomW(s); }
 static WINAPI UINT tt_RegisterClipboardFormatWrapW(const WCHAR *s)
 {
-    if (!s || ((uintptr_t)s >= 0x10000 && !*s)) { tt_set_last_error(87); return 0; }
+    if (!s) { tt_set_last_error(87); return 0; }
+    if ((uintptr_t)s >= 0x10000) {
+        WCHAR c = 0;
+        if (!tt_peek_u16(s, &c)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        if (!c) { tt_set_last_error(87); return 0; }
+    }
     return tt_user_atom_add(s);
 }
 static WINAPI UINT tt_RegisterWindowMessageWrapW(const WCHAR *s) { return tt_RegisterClipboardFormatWrapW(s); }

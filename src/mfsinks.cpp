@@ -20,6 +20,7 @@
 #include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/io_threads.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "mf_ffmpeg.h"
@@ -108,6 +109,12 @@ public:
     static ComRef from_box(ComBox<T> *b) { ComRef r; r.b_ = b; return r; }
     T *export_ref() const { T *p = get(); if (p) { tt::AppCall app; p->AddRef(); } return p; }
 };
+template <class T> static ComBox<T> *hold_comref(tt::CallRefs &refs, ComRef<T> &r)
+{
+    ComBox<T> *b = r.take_box();
+    if (b) refs.hold(b, [](void *p) { static_cast<ComBox<T> *>(p)->drop(); });
+    return b;
+}
 }   /* namespace */
 
 TT_GUID(IID_IMFFinalizableMediaSink, 0xeaecb74a, 0x9a50, 0x42ce, 0x95, 0x41, 0x6a, 0x7f, 0x57, 0xaa, 0x4a, 0xd7);
@@ -650,29 +657,31 @@ public:
             has_presenter_tid_ = true;
         }
         for (;;) {
-            ComRef<IMFPresentationClock_> clock;
-            {
-                tt::ScopedLock l(lock_);
-                while (!shutdown_ && (items_.empty() || state_ != RUNNING || timer_))
-                    pthread_cond_wait(&cond_, &lock_);
-                if (shutdown_) {
-                    /* the reference first: Shutdown waits for thread_running_, and after it the caller's last Release has to be the
-                     * end of the sink and of what it holds of the program */
-                    pres_undo.end();
-                    bool last = !__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL);
-                    thread_running_ = false;
-                    pthread_cond_broadcast(&cond_);
-                    return last;
-                }
-                clock = clock_;
-            }
             LONGLONG now = 0;
-            if (clock) {
-                ComBox<IMFPresentationClock_> *cb = clock.take_box();
-                tt::UnwindUndo clk_undo(cb, release_clock_unwind);
-                { tt::AppCall app; cb->ptr->GetTime(&now); }
-                clk_undo.end();
-                cb->drop();
+            {
+                ComRef<IMFPresentationClock_> clock;
+                {
+                    tt::ScopedLock l(lock_);
+                    while (!shutdown_ && (items_.empty() || state_ != RUNNING || timer_))
+                        pthread_cond_wait(&cond_, &lock_);
+                    if (shutdown_) {
+                        /* the reference first: Shutdown waits for thread_running_, and after it the caller's last Release has to be the
+                         * end of the sink and of what it holds of the program */
+                        pres_undo.end();
+                        bool last = !__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL);
+                        thread_running_ = false;
+                        pthread_cond_broadcast(&cond_);
+                        return last;
+                    }
+                    clock = clock_;
+                }
+                if (clock) {
+                    ComBox<IMFPresentationClock_> *cb = clock.take_box();
+                    tt::UnwindUndo clk_undo(cb, release_clock_unwind);
+                    { tt::AppCall app; cb->ptr->GetTime(&now); }
+                    clk_undo.end();
+                    cb->drop();
+                }
             }
             IMFSample_ *smp = nullptr;
             Renderer::Due d = Renderer::WAIT;
@@ -823,6 +832,9 @@ public:
     }
     HRESULT WINAPI SetPresentationClock(IMFPresentationClock_ *clock) override
     {
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
@@ -835,7 +847,6 @@ public:
             if (thr < 0 || !ts) return MF_E_CLOCK_NO_TIME_SOURCE;
             tt::com_release_safe(ts);
         }
-        tt::CallRefs refs;
         IMFTimer_ *raw_t = nullptr;
         if (clock && (r_->use_clock_timer() || r_->is_grabber())) {
             HRESULT qhr;
@@ -852,8 +863,10 @@ public:
         if (!ComRef<IMFPresentationClock_>::retain(clock, next)) return E_OUTOFMEMORY;
         ComRef<IMFTimer_> next_t, old_t;
         if (raw_t) {
+            ComBox<IMFTimer_> *tbox = new (std::nothrow) ComBox<IMFTimer_>(raw_t);
+            if (!tbox) return E_OUTOFMEMORY;
             refs.give(raw_t);
-            ComRef<IMFTimer_>::adopt(raw_t, next_t);
+            next_t = ComRef<IMFTimer_>::from_box(tbox);
         }
         ComRef<tt::IUnknown> old_k;
         {
@@ -868,12 +881,9 @@ public:
             timer_gen_++;
             wake();   /* without a timer the presenter's */
         }
-        auto *old_box = old.take_box();
-        auto *old_t_box = old_t.take_box();
-        auto *old_k_box = old_k.take_box();
-        if (old_box) refs.hold(old_box, [](void *p) { static_cast<ComBox<IMFPresentationClock_> *>(p)->drop(); });
-        if (old_t_box) refs.hold(old_t_box, [](void *p) { static_cast<ComBox<IMFTimer_> *>(p)->drop(); });
-        if (old_k_box) refs.hold(old_k_box, [](void *p) { static_cast<ComBox<tt::IUnknown> *>(p)->drop(); });
+        auto *old_box = hold_comref(refs, old);
+        auto *old_t_box = hold_comref(refs, old_t);
+        auto *old_k_box = hold_comref(refs, old_k);
         if (old_t_box && old_k_box) { tt::AppCall app; old_t_box->ptr->CancelTimer(old_k_box->ptr); }
         if (old_k_box) refs.undo(old_k_box);
         if (old_t_box) refs.undo(old_t_box);
@@ -884,7 +894,7 @@ public:
     }
     HRESULT WINAPI GetPresentationClock(IMFPresentationClock_ **clock) override
     {
-        if (!clock) return E_POINTER;
+        if (!clock || !tt_mem_writable(clock, sizeof(*clock))) return E_POINTER;
         *clock = nullptr;
         ComRef<IMFPresentationClock_> snap;
         {
@@ -892,8 +902,11 @@ public:
             if (shutdown_) return MF_E_SHUTDOWN;
             snap = clock_;
         }
-        if (!snap) { *clock = nullptr; return MF_E_NO_CLOCK; }
-        *clock = snap.export_ref();
+        if (!snap) return MF_E_NO_CLOCK;
+        tt::CallRefs refs;
+        auto *b = hold_comref(refs, snap);
+        if (!b || !tt::com_addref_safe(b->ptr)) return MF_E_NO_CLOCK;
+        if (!tt_poke(clock, b->ptr)) { tt::com_release_safe(b->ptr); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Shutdown() override
@@ -956,15 +969,13 @@ public:
             s->stream_.shutdown_queue();
             s->events_.shutdown_queue();
         });
+        auto *t_box = hold_comref(refs, t);
+        auto *k_box = hold_comref(refs, k);
         for (auto &i : dropped)
             if (i.sample) refs.hold(i.sample, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
         for (auto &i : dropped)
             if (!i.sample) marker_done(i, E_ABORT_);
         dropped.clear();
-        auto *t_box = t.take_box();
-        if (t_box) refs.hold(t_box, [](void *p) { static_cast<ComBox<IMFTimer_> *>(p)->drop(); });
-        auto *k_box = k.take_box();
-        if (k_box) refs.hold(k_box, [](void *p) { static_cast<ComBox<tt::IUnknown> *>(p)->drop(); });
         if (t_box && k_box) { tt::AppCall app; t_box->ptr->CancelTimer(k_box->ptr); }
         return S_OK;
     }
@@ -1018,8 +1029,12 @@ HRESULT WINAPI TypeHandler::GetMediaTypeByIndex(DWORD i, IMFMediaType_ **type)
 HRESULT WINAPI TypeHandler::SetCurrentMediaType(IMFMediaType_ *type)
 {
     if (type && !tt_probe_com_iface(type, 33, true)) return E_POINTER;
+    tt::CallRefs refs;
+    sink->AddRef();
+    refs.hold(sink);
     ComRef<IMFMediaType_> next, old;
     if (type && !ComRef<IMFMediaType_>::retain(type, next)) return E_OUTOFMEMORY;
+    auto *next_box = hold_comref(refs, next);
     bool ok = type ? sink->r_->supports(type) : false;
     HRESULT hr = S_OK;
     {
@@ -1029,9 +1044,13 @@ HRESULT WINAPI TypeHandler::SetCurrentMediaType(IMFMediaType_ *type)
         else if (!ok) hr = MF_E_INVALIDMEDIATYPE;
         else {
             old.swap(sink->current_);
-            sink->current_.swap(next);
+            if (next_box) {
+                refs.give(next_box);
+                sink->current_ = ComRef<IMFMediaType_>::from_box(next_box);
+            }
         }
     }
+    hold_comref(refs, old);
     if (hr >= 0) sink->r_->set_type(type);
     return hr;
 }
@@ -1046,7 +1065,10 @@ HRESULT WINAPI TypeHandler::GetCurrentMediaType(IMFMediaType_ **type)
         if (!sink->current_) return MF_E_NOT_INITIALIZED;
         snap = sink->current_;
     }
-    *type = snap.export_ref();
+    tt::CallRefs refs;
+    auto *b = hold_comref(refs, snap);
+    if (!b || !tt::com_addref_safe(b->ptr)) return MF_E_NOT_INITIALIZED;
+    if (!tt_poke(type, b->ptr)) { tt::com_release_safe(b->ptr); return E_POINTER; }
     return S_OK;
 }
 HRESULT WINAPI TypeHandler::GetMajorType(GUID *major)
@@ -1068,13 +1090,15 @@ HRESULT WINAPI TypeHandler::GetMajorType(GUID *major)
             if (tt_mf_create_media_type(&t) >= 0 && t) sink->r_->type_at(0, t);
         }
     }
+    tt::CallRefs refs;
+    if (t) refs.hold(t);
+    auto *cb = hold_comref(refs, cur);
     if (!fixed) {
-        if (cur) { tt::AppCall app; hr = cur.get()->GetGUID(MF_MT_MAJOR_TYPE, &g); }
+        if (cb) { tt::AppCall app; hr = cb->ptr->GetGUID(MF_MT_MAJOR_TYPE, &g); }
         else if (t) hr = t->GetGUID(MF_MT_MAJOR_TYPE, &g);
         else hr = E_OUTOFMEMORY;
     }
-    if (t) t->Release();
-    if (hr >= 0) *major = g;
+    if (hr >= 0 && !tt_poke_copy(major, &g, sizeof(g))) return E_POINTER;
     return hr;
 }
 
@@ -1447,9 +1471,14 @@ HRESULT WINAPI ClockSink::OnClockStart(LONGLONG system, LONGLONG offset)
         }
         sink->wake();
     }
-    if (t && k) { tt::AppCall app; t.get()->CancelTimer(k.get()); }
-    k.reset();
-    t.reset();
+    tt::CallRefs refs;
+    sink->AddRef();
+    refs.hold(sink);
+    auto *tb = hold_comref(refs, t);
+    auto *kb = hold_comref(refs, k);
+    if (tb && kb) { tt::AppCall app; tb->ptr->CancelTimer(kb->ptr); }
+    if (kb) refs.undo(kb);
+    if (tb) refs.undo(tb);
     if (!dropped.empty()) sink->drop_items(dropped, E_ABORT_, false);
     sink->schedule_timer();
     if (!sink->r_->time_source()) sink->r_->clock_start(system, offset);
@@ -1481,9 +1510,14 @@ HRESULT WINAPI ClockSink::OnClockStop(LONGLONG)
         }
         sink->wake();
     }
-    if (t && k) { tt::AppCall app; t.get()->CancelTimer(k.get()); }
-    k.reset();
-    t.reset();
+    tt::CallRefs refs;
+    sink->AddRef();
+    refs.hold(sink);
+    auto *tb = hold_comref(refs, t);
+    auto *kb = hold_comref(refs, k);
+    if (tb && kb) { tt::AppCall app; tb->ptr->CancelTimer(kb->ptr); }
+    if (kb) refs.undo(kb);
+    if (tb) refs.undo(tb);
     sink->drop_items(dropped, E_ABORT_);
     sink->stream_.event(MEStreamSinkStopped);
     if (!sink->r_->time_source()) sink->r_->clock_stop();
@@ -1888,12 +1922,20 @@ public:
             if (tt_probe_com_iface(b1->ptr, 11, true)) { tt::AppCall app; b1->ptr->OnProcessSample(major_, flags, t, d, p, len); }
         }
     }
-    void clock_start(LONGLONG sys, LONGLONG off) override { if (auto c = acquire_cb()) if (tt_probe_com_iface(c.get(), 11, true)) { tt::AppCall app; c.get()->OnClockStart(sys, off); } }
-    void clock_stop() override { if (auto c = acquire_cb()) if (tt_probe_com_iface(c.get(), 11, true)) { tt::AppCall app; c.get()->OnClockStop(0); } }
-    void clock_pause() override { if (auto c = acquire_cb()) if (tt_probe_com_iface(c.get(), 11, true)) { tt::AppCall app; c.get()->OnClockPause(0); } }
-    void clock_restart() override { if (auto c = acquire_cb()) if (tt_probe_com_iface(c.get(), 11, true)) { tt::AppCall app; c.get()->OnClockRestart(0); } }
-    void clock_rate(float r) override { if (auto c = acquire_cb()) if (tt_probe_com_iface(c.get(), 11, true)) { tt::AppCall app; c.get()->OnClockSetRate(0, r); } }
-    void clock_set(IMFPresentationClock_ *clk) override { if (auto c = acquire_cb()) if (tt_probe_com_iface(c.get(), 11, true)) { tt::AppCall app; c.get()->OnSetPresentationClock(clk); } }
+    template <class F> void call_cb(F &&fn)
+    {
+        ComRef<IMFSampleGrabberSinkCallback_> c = acquire_cb();
+        if (!c) return;
+        tt::CallRefs refs;
+        auto *b = hold_comref(refs, c);
+        if (b && tt_probe_com_iface(b->ptr, 11, true)) { tt::AppCall app; fn(b->ptr); }
+    }
+    void clock_start(LONGLONG sys, LONGLONG off) override { call_cb([&](IMFSampleGrabberSinkCallback_ *cb) { cb->OnClockStart(sys, off); }); }
+    void clock_stop() override { call_cb([](IMFSampleGrabberSinkCallback_ *cb) { cb->OnClockStop(0); }); }
+    void clock_pause() override { call_cb([](IMFSampleGrabberSinkCallback_ *cb) { cb->OnClockPause(0); }); }
+    void clock_restart() override { call_cb([](IMFSampleGrabberSinkCallback_ *cb) { cb->OnClockRestart(0); }); }
+    void clock_rate(float r) override { call_cb([&](IMFSampleGrabberSinkCallback_ *cb) { cb->OnClockSetRate(0, r); }); }
+    void clock_set(IMFPresentationClock_ *clk) override { call_cb([&](IMFSampleGrabberSinkCallback_ *cb) { cb->OnSetPresentationClock(clk); }); }
     void shutdown() override
     {
         ComRef<IMFSampleGrabberSinkCallback_> c1;
@@ -1903,7 +1945,10 @@ public:
             c1.swap(cb_);
             c2.swap(cb2_);
         }
-        if (c1 && tt_probe_com_iface(c1.get(), 11, true)) { tt::AppCall app; c1.get()->OnShutdown(); }
+        tt::CallRefs refs;
+        auto *b1 = hold_comref(refs, c1);
+        hold_comref(refs, c2);
+        if (b1 && tt_probe_com_iface(b1->ptr, 11, true)) { tt::AppCall app; b1->ptr->OnShutdown(); }
     }
 };
 
@@ -2335,50 +2380,76 @@ public:
         for (;;) {
             renew();
             {
-                tt::UnwindLock l(lock_);
-                if (shut_down_ || !client_ || !render_ || !p) break;
-                if (gen_ != render_gen_) break;
-                if (ts_state_ == MFCLOCK_STATE_PAUSED) { pthread_cond_wait(&cond_, &lock_); continue; }
-                if (!bpf) { bpf = in_bits_ / 8 * channels_; frames = len / bpf; }
-                else if (bpf != in_bits_ / 8 * channels_) break;   /* the type changed between pieces */
-                UINT32 pad = 0;
-                HRESULT hr = client_->GetCurrentPadding(&pad);
-                if (hr == tt::AUDIO_DEVICE_LOST && !lost_) { lost_ = true; continue; }
-                if (hr < 0) break;
-                BYTE *dst = nullptr;
-                UINT quiet = std::min((UINT)(silence_ * rate_ / 10000000), bufsize_ > pad ? bufsize_ - pad : 0u);
-                silence_ = 0;
-                if (quiet && render_->GetBuffer(quiet, &dst) >= 0) { render_->ReleaseBuffer(quiet, 2 /* AUDCLNT_BUFFERFLAGS_SILENT */); pad += quiet; aud_written_ += quiet; }
-                UINT n = std::min(frames - done, bufsize_ > pad ? bufsize_ - pad : 0u);
-                if (n && render_->GetBuffer(n, &dst) < 0) break;
-                if (n) {
-                    tt::UnwindUndo rel_undo(render_, [](void *r) { static_cast<tt_wasapi::IAudioRenderClient *>(r)->ReleaseBuffer(0, 0); });
-                    float *o = (float *)dst;
-                    float g = mute_ ? 0.0f : master_;
-                    {
-                        tt::AppCall app;   /* reads the program's buffer */
-                        for (UINT i = 0; i < n; i++)
-                            for (UINT c = 0; c < channels_; c++) {
-                                size_t k = (size_t)(done + i) * channels_ + c;
-                                float v = in_float_ ? ((float *)p)[k] : ((int16_t *)p)[k] / 32768.0f;
-                                o[(size_t)i * channels_ + c] = v * g * chan_[c];
-                            }
-                    }
-                    rel_undo.end();
-                    render_->ReleaseBuffer(n, 0);
-                    aud_written_ += n;
-                    if (!playing_) { client_->Start(); playing_ = true; }
-                    done += n;
-                    end_ = t + (LONGLONG)done * 10000000 / rate_;
-                    aud_origin_ = end_ - ticks_to_100ns(aud_written_, rate_);
-                    aud_idle_ = false;
-                    extend_locked(end_);
+                tt::ScopedLock l(lock_);
+                if (shut_down_ || !client_ || !render_ || !p || gen_ != render_gen_ || tt_process_only_exiter()) break;
+                if (ts_state_ == MFCLOCK_STATE_PAUSED) {
+                    tt_cond_wait_look(&cond_, &lock_);
+                    continue;
                 }
-                if (done >= frames) break;
-                UINT want = std::min(frames - done, std::max<UINT>(bufsize_ / 4, 1u));
-                int64_t wait_ns = rate_ ? (int64_t)want * 1000000000LL / rate_ : 20000000LL;
-                if (keep_.active() && wait_ns > 200000000LL) wait_ns = 200000000LL;
-                if (wait_ns < 5000000LL) wait_ns = 5000000LL;
+            }
+            int64_t wait_ns = 0;
+            bool stop = false, paused = false;
+            {
+                tt::UnwindLock l(lock_);
+                if (shut_down_ || !client_ || !render_ || !p || gen_ != render_gen_) { stop = true; }
+                else if (ts_state_ == MFCLOCK_STATE_PAUSED) { paused = true; }
+                else {
+                    if (!bpf) { bpf = in_bits_ / 8 * channels_; frames = len / bpf; }
+                    else if (bpf != in_bits_ / 8 * channels_) { stop = true; }
+                    if (!stop) {
+                        UINT32 pad = 0;
+                        HRESULT hr = client_->GetCurrentPadding(&pad);
+                        if (hr == tt::AUDIO_DEVICE_LOST && !lost_) { lost_ = true; paused = true; }
+                        else if (hr < 0) { stop = true; }
+                        else {
+                            BYTE *dst = nullptr;
+                            UINT quiet = std::min((UINT)(silence_ * rate_ / 10000000), bufsize_ > pad ? bufsize_ - pad : 0u);
+                            silence_ = 0;
+                            if (quiet && render_->GetBuffer(quiet, &dst) >= 0) { render_->ReleaseBuffer(quiet, 2 /* AUDCLNT_BUFFERFLAGS_SILENT */); pad += quiet; aud_written_ += quiet; }
+                            UINT n = std::min(frames - done, bufsize_ > pad ? bufsize_ - pad : 0u);
+                            if (n && render_->GetBuffer(n, &dst) < 0) { stop = true; }
+                            else {
+                                if (n) {
+                                    tt::UnwindUndo rel_undo(render_, [](void *r) { static_cast<tt_wasapi::IAudioRenderClient *>(r)->ReleaseBuffer(0, 0); });
+                                    float *o = (float *)dst;
+                                    float g = mute_ ? 0.0f : master_;
+                                    {
+                                        tt::AppCall app;   /* reads the program's buffer */
+                                        for (UINT i = 0; i < n; i++)
+                                            for (UINT c = 0; c < channels_; c++) {
+                                                size_t k = (size_t)(done + i) * channels_ + c;
+                                                float v = in_float_ ? ((float *)p)[k] : ((int16_t *)p)[k] / 32768.0f;
+                                                o[(size_t)i * channels_ + c] = v * g * chan_[c];
+                                            }
+                                    }
+                                    rel_undo.end();
+                                    render_->ReleaseBuffer(n, 0);
+                                    aud_written_ += n;
+                                    if (!playing_) { client_->Start(); playing_ = true; }
+                                    done += n;
+                                    end_ = t + (LONGLONG)done * 10000000 / rate_;
+                                    aud_origin_ = end_ - ticks_to_100ns(aud_written_, rate_);
+                                    aud_idle_ = false;
+                                    extend_locked(end_);
+                                }
+                                if (done >= frames) { stop = true; }
+                                else {
+                                    UINT want = std::min(frames - done, std::max<UINT>(bufsize_ / 4, 1u));
+                                    wait_ns = rate_ ? (int64_t)want * 1000000000LL / rate_ : 20000000LL;
+                                    if (keep_.active() && wait_ns > 200000000LL) wait_ns = 200000000LL;
+                                    if (wait_ns < 5000000LL) wait_ns = 5000000LL;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (stop) break;
+            if (paused) continue;
+            if (wait_ns > 0) {
+                tt::ScopedLock l(lock_);
+                if (shut_down_ || gen_ != render_gen_ || tt_process_only_exiter()) break;
+                if (ts_state_ == MFCLOCK_STATE_PAUSED) continue;
                 struct timespec ts;
                 clock_gettime(CLOCK_MONOTONIC, &ts);
                 int64_t ns = (int64_t)ts.tv_nsec + wait_ns;
@@ -3930,6 +4001,9 @@ public:
             return shutdown_ ? MF_E_SHUTDOWN : MF_E_STREAMSINKS_FIXED;
         }
         if (mt && !tt_probe_com_iface(mt, 33, true)) return E_POINTER;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         GUID major = MFMediaType_Video;
         if (mt) {
             HRESULT ghr;
@@ -3954,7 +4028,23 @@ public:
             streams_.push_back(s);
             if (out) AddRef();
         }
-        if (out) *out = s;
+        if (out && !tt_poke(out, static_cast<IMFStreamSink_ *>(s))) {
+            ArchiveStreamSink *rollback = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                for (size_t i = 0; i < streams_.size(); i++) {
+                    if (streams_[i] == s) {
+                        rollback = s;
+                        streams_.erase(streams_.begin() + (ptrdiff_t)i);
+                        for (size_t j = i; j < streams_.size(); j++) streams_[j]->idx_ = j;
+                        break;
+                    }
+                }
+            }
+            delete rollback;
+            Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI RemoveStreamSink(DWORD id) override
@@ -4033,6 +4123,9 @@ public:
     HRESULT WINAPI SetPresentationClock(IMFPresentationClock_ *clock) override
     {
         if (clock && !tt_probe_com_iface(clock, 13, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         ComRef<IMFPresentationClock_> next, old, add;
         if (!ComRef<IMFPresentationClock_>::retain(clock, next)) return E_OUTOFMEMORY;
         {
@@ -4043,30 +4136,33 @@ public:
             clock_.swap(next);
             add = clock_;
         }
-        if (old) { { tt::AppCall app; old.get()->RemoveClockStateSink(&clock_sink_); } old.reset(); }
+        auto *old_b = hold_comref(refs, old);
+        auto *add_b = hold_comref(refs, add);
+        if (old_b) { { tt::AppCall app; old_b->ptr->RemoveClockStateSink(&clock_sink_); } refs.undo(old_b); }
         HRESULT hr = S_OK;
-        if (add) {
-            { tt::AppCall app; hr = add.get()->AddClockStateSink(&clock_sink_); }
+        if (add_b) {
+            { tt::AppCall app; hr = add_b->ptr->AddClockStateSink(&clock_sink_); }
             if (hr < 0) {
                 ComRef<IMFPresentationClock_> rollback;
                 {
                     tt::ScopedLock l(lock_);
-                    if (clock_.get() == add.get()) rollback.swap(clock_);
+                    if (clock_.get() == add_b->ptr) rollback.swap(clock_);
                 }
+                hold_comref(refs, rollback);
             } else {
                 bool stale = false;
                 {
                     tt::ScopedLock l(lock_);
-                    stale = shutdown_ || clock_.get() != add.get();
+                    stale = shutdown_ || clock_.get() != add_b->ptr;
                 }
-                if (stale) { tt::AppCall app; add.get()->RemoveClockStateSink(&clock_sink_); }
+                if (stale) { tt::AppCall app; add_b->ptr->RemoveClockStateSink(&clock_sink_); }
             }
         }
         return hr;
     }
     HRESULT WINAPI GetPresentationClock(IMFPresentationClock_ **clock) override
     {
-        if (!clock) return E_POINTER;
+        if (!clock || !tt_mem_writable(clock, sizeof(*clock))) return E_POINTER;
         if (kind_ != ARCHIVE_MPEG4) *clock = nullptr;
         ComRef<IMFPresentationClock_> snap;
         {
@@ -4075,7 +4171,10 @@ public:
             snap = clock_;
         }
         if (!snap) return MF_E_NO_CLOCK;
-        *clock = snap.export_ref();
+        tt::CallRefs refs;
+        auto *b = hold_comref(refs, snap);
+        if (!b || !tt::com_addref_safe(b->ptr)) return MF_E_NO_CLOCK;
+        if (!tt_poke(clock, b->ptr)) { tt::com_release_safe(b->ptr); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Shutdown() override
@@ -4122,11 +4221,13 @@ public:
         if (sink_q) { sink_q.get()->Shutdown(); sink_q.reset(); }
         for (const auto &q : queues) q.get()->Shutdown();
         queues.clear();
-        if (clock) { { tt::AppCall app; clock.get()->RemoveClockStateSink(&clock_sink_); } clock.reset(); }
+        tt::CallRefs refs;
+        hold_comref(refs, bs);
+        auto *clk_b = hold_comref(refs, clock);
+        if (clk_b) { { tt::AppCall app; clk_b->ptr->RemoveClockStateSink(&clock_sink_); } refs.undo(clk_b); }
 #ifdef TT_HAVE_FFMPEG
         archive_free_ffmpeg(fmt, io);
 #endif
-        bs.reset();
         return S_OK;
     }
 
@@ -4587,15 +4688,15 @@ HRESULT tt_mfx_create_av_sink(ArchiveKind kind, IMFByteStream_ *bs, IMFMediaType
     refs.hold(sink);
     if (video && !sink->add_fixed_stream(MFMediaType_Video, video, 1)) return E_OUTOFMEMORY;
     if (audio && !sink->add_fixed_stream(MFMediaType_Audio, audio, 2)) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IMFMediaSink_ *>(sink))) return E_POINTER;
     refs.give(sink);
-    *out = sink;
     return S_OK;
 }
 
 static HRESULT create_audio_archive_sink(ArchiveKind kind, IMFByteStream_ *bs, IMFMediaType_ *audio, bool audio_required, IMFMediaSink_ **out)
 {
     if (!mf_com_ready()) return (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!bs && kind == ARCHIVE_MP3) tt_raise_av();   /* Win11: the stream is used unchecked */
     if (!bs || (audio_required && !audio)) return kind == ARCHIVE_ADTS ? E_INVALIDARG : E_POINTER;
@@ -4607,8 +4708,8 @@ static HRESULT create_audio_archive_sink(ArchiveKind kind, IMFByteStream_ *bs, I
     tt::CallRefs refs;
     refs.hold(sink);
     if (!sink->add_fixed_stream(MFMediaType_Audio, audio, kind == ARCHIVE_WAVE ? 1 : 0)) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IMFMediaSink_ *>(sink))) return E_POINTER;
     refs.give(sink);
-    *out = sink;
     return S_OK;
 }
 

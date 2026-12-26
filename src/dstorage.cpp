@@ -9,6 +9,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/call_refs.h"
 #include "util/gdeflate.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -18,6 +19,7 @@
 #include "util/filetime.h"
 #include "util/fd_io.h"
 #include "util/io_threads.h"
+#include "util/unwind_undo.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/io_uring.h>
@@ -527,12 +529,12 @@ struct DsBuf {
         if (this != &o) { reset(); ptr = o.ptr; len = o.len; o.ptr = nullptr; o.len = 0; }
         return *this;
     }
-    void reset() { if (ptr) { free(ptr); ptr = nullptr; } len = 0; }
+    void reset() { if (ptr) { tt_heap_free(ptr); ptr = nullptr; } len = 0; }
     bool alloc(size_t n)
     {
         reset();
         if (n == 0) return true;
-        uint8_t *p = static_cast<uint8_t *>(malloc(n));
+        uint8_t *p = static_cast<uint8_t *>(tt_heap_alloc(n, false));
         if (!p) return false;
         ptr = p;
         len = n;
@@ -1485,6 +1487,7 @@ public:
         HRESULT whr = wait_inflight();
         if (whr < 0) return whr;
 
+        if (!tt_probe_com_iface(dst_res, 11, true)) return E_INVALIDARG;
         DS_D3D12_RESOURCE_DESC desc = {};
         auto get_desc = (DS_D3D12_RESOURCE_DESC *(WINAPI *)(tt::IUnknown *, DS_D3D12_RESOURCE_DESC *))com_vslot(dst_res, 10);
         { tt::AppCall app; get_desc(dst_res, &desc); }
@@ -1495,6 +1498,7 @@ public:
         rdesc.DepthOrArraySize = (desc.Dimension == 4 /* TEXTURE3D */) ? (UINT16)(box.back - box.front) : (UINT16)1;
         rdesc.MipLevels = 1;
 
+        if (!dev_ || !tt_probe_com_iface(dev_, 39, true)) return E_FAIL;
         DS_D3D12_PLACED_FOOTPRINT fp = {};
         UINT32 num_rows = 0;
         UINT64 row_bytes = 0, total_bytes = 0;
@@ -1548,6 +1552,7 @@ public:
         HRESULT whr = wait_inflight();
         if (whr < 0) return whr;
 
+        if (!tt_probe_com_iface(dst_res, 11, true)) return E_INVALIDARG;
         DS_D3D12_RESOURCE_DESC desc = {};
         auto get_desc = (DS_D3D12_RESOURCE_DESC *(WINAPI *)(tt::IUnknown *, DS_D3D12_RESOURCE_DESC *))com_vslot(dst_res, 10);
         { tt::AppCall app; get_desc(dst_res, &desc); }
@@ -1560,19 +1565,26 @@ public:
         if (count64 == 0 || count64 > 65536u) return E_INVALIDARG;
         uint32_t count = (uint32_t)count64;
 
-        std::vector<DS_D3D12_PLACED_FOOTPRINT> fps(count);
-        std::vector<UINT32> rows(count, 0);
-        std::vector<uint64_t> rbytes(count, 0);
+        if (!dev_ || !tt_probe_com_iface(dev_, 39, true)) return E_FAIL;
+        size_t fps_sz = (size_t)count * sizeof(DS_D3D12_PLACED_FOOTPRINT);
+        size_t rbytes_sz = (size_t)count * sizeof(uint64_t);
+        size_t rows_sz = (size_t)count * sizeof(UINT32);
+        void *gbuf = tt_heap_alloc(fps_sz + rbytes_sz + rows_sz, true);
+        if (!gbuf) return E_OUTOFMEMORY;
+        tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free);
+        auto *fps = static_cast<DS_D3D12_PLACED_FOOTPRINT *>(gbuf);
+        auto *rbytes = reinterpret_cast<uint64_t *>(static_cast<uint8_t *>(gbuf) + fps_sz);
+        auto *rows = reinterpret_cast<UINT32 *>(static_cast<uint8_t *>(gbuf) + fps_sz + rbytes_sz);
         UINT64 total_bytes = 0;
         auto get_fp = (void (WINAPI *)(tt::IUnknown *, const DS_D3D12_RESOURCE_DESC *, UINT32, UINT32, UINT64,
                                        DS_D3D12_PLACED_FOOTPRINT *, UINT32 *, uint64_t *, UINT64 *))com_vslot(dev_, 38);
-        { tt::AppCall app; get_fp(dev_, &desc, first_sub, count, 0, fps.data(), rows.data(), rbytes.data(), &total_bytes); }
-        if (total_bytes == 0 || total_bytes == UINT64_MAX || total_bytes > SIZE_MAX) return E_INVALIDARG;
+        { tt::AppCall app; get_fp(dev_, &desc, first_sub, count, 0, fps, rows, rbytes, &total_bytes); }
+        if (total_bytes == 0 || total_bytes == UINT64_MAX || total_bytes > SIZE_MAX) { gbuf_undo.end(); tt_heap_free(gbuf); return E_INVALIDARG; }
 
         tt::IUnknown *stg = ensure_staging(total_bytes);
-        if (!stg) return E_OUTOFMEMORY;
+        if (!stg) { gbuf_undo.end(); tt_heap_free(gbuf); return E_OUTOFMEMORY; }
         void *mapped = nullptr;
-        if (!map_staging(stg, &mapped, total_bytes)) return E_FAIL;
+        if (!map_staging(stg, &mapped, total_bytes)) { gbuf_undo.end(); tt_heap_free(gbuf); return E_FAIL; }
 
         size_t src_off = 0;
         HRESULT copy_hr = S_OK;
@@ -1595,10 +1607,10 @@ public:
             }
         }
         unmap_staging(stg);
-        if (copy_hr < 0) return copy_hr;
+        if (copy_hr < 0) { gbuf_undo.end(); tt_heap_free(gbuf); return copy_hr; }
 
-        if (!reset_cmd()) return E_FAIL;
-        if (!tt_probe_com_iface(cl_, 17, true)) return E_FAIL;
+        if (!reset_cmd()) { gbuf_undo.end(); tt_heap_free(gbuf); return E_FAIL; }
+        if (!tt_probe_com_iface(cl_, 17, true)) { gbuf_undo.end(); tt_heap_free(gbuf); return E_FAIL; }
         auto copy_tex = (void (WINAPI *)(tt::IUnknown *, const DS_D3D12_TEXTURE_COPY_LOCATION *, UINT32, UINT32, UINT32,
                                          const DS_D3D12_TEXTURE_COPY_LOCATION *, const DS_D3D12_BOX *))com_vslot(cl_, 16);
         for (uint32_t i = 0; i < count; i++) {
@@ -1609,6 +1621,8 @@ public:
             tt::AppCall app;
             copy_tex(cl_, &dloc, 0, 0, 0, &sloc, nullptr);
         }
+        gbuf_undo.end();
+        tt_heap_free(gbuf);
         return submit_and_wait();
     }
 
@@ -2003,7 +2017,6 @@ public:
         pthread_condattr_destroy(&a);
 
         if (factory_ref_) factory_ref_->AddRef();
-        if (desc_.Device) uploader_.set_device(desc_.Device);
         err_ev_handle_ = k32().CreateEventW ? k32().CreateEventW(nullptr, TRUE, FALSE, nullptr) : nullptr;
         if (err_ev_handle_) err_ev_obj_ = tt_handle_get(err_ev_handle_, TT_OBJ_EVENT);
 
@@ -2012,6 +2025,11 @@ public:
             gstate().active_queues++;
             counted_ = true;
         }
+    }
+
+    void init_device()
+    {
+        if (desc_.Device) uploader_.set_device(desc_.Device);
     }
 
     bool start_worker()
@@ -2031,7 +2049,7 @@ public:
 
     ~DsQueue()
     {
-        if (!closed_) Close();
+        if (!closed_) close_impl(false);
         if (worker_thread_ && k32().CloseHandle) { k32().CloseHandle(worker_thread_); worker_thread_ = nullptr; }
         if (err_ev_obj_) { tt_object_release(err_ev_obj_); err_ev_obj_ = nullptr; }
         if (err_ev_handle_ && k32().CloseHandle) { k32().CloseHandle(err_ev_handle_); err_ev_handle_ = nullptr; }
@@ -2072,6 +2090,10 @@ public:
         if (!tt_probe_read_obj(request)) return;
         DSTORAGE_REQUEST snap = {};
         memcpy(&snap, request, sizeof snap);
+
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
 
         Cmd c;
         c.type = DS_CMD_REQUEST;
@@ -2145,6 +2167,9 @@ public:
     void WINAPI EnqueueSignal(tt::IUnknown *fence, UINT64 value) override
     {
         if (!fence || !tt_probe_com_iface(fence, 11, true)) return;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
         safe_guest_addref(fence);
 
         Cmd c;
@@ -2203,30 +2228,15 @@ public:
         }
     }
 
-    void WINAPI Close() override
-    {
+    struct CloseState {
+        DsQueue *q;
         std::deque<Cmd> leftover;
-        bool dec_global = false;
+        size_t idx = 0;
         bool cleanup_here = false;
-        {
-            tt::ScopedLock l(lock_);
-            if (!closed_) {
-                closed_ = true;
-                __atomic_store_n(&abort_flag_, true, __ATOMIC_RELEASE);
-                leftover.swap(staged_);
-                dec_global = counted_;
-                counted_ = false;
-                pthread_cond_broadcast(&cv_);
-            }
-            if (!worker_started_ && dec_global) cleanup_here = true;
-        }
-        if (custom_q_) custom_q_->wake_waiters();
-        if (dec_global) {
-            tt::ScopedLock gl(gstate().lock);
-            if (gstate().active_queues > 0) gstate().active_queues--;
-        }
-        for (auto &c : leftover) release_cmd_refs(c);
+    };
 
+    void join_worker()
+    {
         const pid_t me = (pid_t)syscall(SYS_gettid);
         HANDLE th = nullptr;
         {
@@ -2259,7 +2269,82 @@ public:
             }
             if (close_th && k32().CloseHandle) k32().CloseHandle(close_th);
         }
-        if (cleanup_here) uploader_.cleanup();
+    }
+
+    static void close_state_drain(void *p)
+    {
+        auto *cs = static_cast<CloseState *>(p);
+        if (!cs) return;
+        if (!tt_unwind_ending) {
+            if (cs->idx < cs->leftover.size()) {
+                tt::UnwindUndo cont(cs, close_state_drain);
+                while (cs->idx < cs->leftover.size()) {
+                    size_t i = cs->idx++;
+                    release_cmd_refs(cs->leftover[i]);
+                }
+                cont.end();
+            }
+            cs->q->join_worker();
+            if (cs->cleanup_here) {
+                cs->cleanup_here = false;
+                cs->q->uploader_.cleanup();
+            }
+        }
+        delete cs;
+    }
+
+    void close_impl(bool pin_self)
+    {
+        if (pin_self) __atomic_add_fetch(&alive_refs_, 1, __ATOMIC_ACQ_REL);
+        tt::UnwindUndo self_pin(pin_self ? this : nullptr, [](void *p) {
+            if (p && !tt_unwind_ending) static_cast<DsQueue *>(p)->drop_alive_ref();
+        });
+
+        auto *cs = new (std::nothrow) CloseState{ this, {}, 0, false };
+        bool dec_global = false;
+        {
+            tt::ScopedLock l(lock_);
+            if (!closed_) {
+                closed_ = true;
+                __atomic_store_n(&abort_flag_, true, __ATOMIC_RELEASE);
+                if (cs) cs->leftover.swap(staged_);
+                else staged_.clear();
+                dec_global = counted_;
+                counted_ = false;
+                pthread_cond_broadcast(&cv_);
+            }
+            if (!worker_started_ && dec_global && cs) cs->cleanup_here = true;
+        }
+        if (custom_q_) custom_q_->wake_waiters();
+        if (dec_global) {
+            tt::ScopedLock gl(gstate().lock);
+            if (gstate().active_queues > 0) gstate().active_queues--;
+        }
+        if (cs) {
+            tt::UnwindUndo cs_undo(cs, close_state_drain);
+            while (cs->idx < cs->leftover.size()) {
+                size_t i = cs->idx++;
+                release_cmd_refs(cs->leftover[i]);
+            }
+            join_worker();
+            if (cs->cleanup_here) {
+                cs->cleanup_here = false;
+                uploader_.cleanup();
+            }
+            cs_undo.end();
+            delete cs;
+        } else {
+            join_worker();
+        }
+        if (pin_self) {
+            self_pin.end();
+            drop_alive_ref();
+        }
+    }
+
+    void WINAPI Close() override
+    {
+        close_impl(true);
     }
 
     HANDLE WINAPI GetErrorEvent() override
@@ -2361,13 +2446,11 @@ public:
 
         DsQueue *q = new (std::nothrow) DsQueue(snap, std::move(name), &custom_q_, static_cast<IDStorageFactory *>(this));
         if (!q) return E_OUTOFMEMORY;
-        if (!q->start_worker()) {
-            q->Release();
-            return E_FAIL;
-        }
-        HRESULT hr = q->QueryInterface(iid, ppv);
-        q->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(q);
+        q->init_device();
+        if (!q->start_worker()) return E_FAIL;
+        return q->QueryInterface(iid, ppv);
     }
 
     HRESULT WINAPI OpenFile(const WCHAR *path, const GUID &riid, void **ppv) override
