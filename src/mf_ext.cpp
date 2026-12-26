@@ -293,15 +293,23 @@ struct StmSrc {
 template <class Src> HRESULT pv_read_chunked(Src &s, size_t cb, tt::TryBuf &out)
 {
     out = tt::TryBuf();
+    if (!cb) return S_OK;
+    auto *tmp = new (std::nothrow) tt::TryBuf();
+    if (!tmp) return E_OUTOFMEMORY;
+    tt::UnwindUndo tmp_undo(tmp, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, true);
     uint8_t buf[4096];
     size_t rem = cb;
+    HRESULT hr = S_OK;
     while (rem) {
         size_t take = rem < sizeof(buf) ? rem : sizeof(buf);
-        if (!s.read(buf, take)) return E_INVALIDDATA_;
-        if (!out.append(buf, take)) return E_OUTOFMEMORY;
+        if (!s.read(buf, take)) { hr = E_INVALIDDATA_; break; }
+        if (!tmp->append(buf, take)) { hr = E_OUTOFMEMORY; break; }
         rem -= take;
     }
-    return S_OK;
+    if (hr >= 0) out.swap(*tmp);
+    tmp_undo.end();
+    delete tmp;
+    return hr;
 }
 
 typedef WCHAR *(WINAPI *sysalloc_t)(const char *, UINT);   /* SysAllocStringByteLen */
@@ -1955,14 +1963,17 @@ static WINAPI HRESULT tt_MFReadSequencerSegmentOffset(const PROPVARIANT *var, DW
     { tt::AppCall app; hr = unk->QueryInterface(attr_iid, (void **)&a); }
     if (hr < 0 || !a) return E_INVALIDARG;
     if (!tt_probe_com_iface(a, 9, true)) { tt::com_release_safe(a); return E_INVALIDARG; }
+    tt::CallRefs refs;
+    refs.hold(a, [](void *p) { tt::com_release_safe(static_cast<IMFAttributes_ *>(p)); });
     UINT v = 0;
     ULONGLONG o = 0;
+    GUID k_elem = MF_TOPONODE_SEQUENCE_ELEMENTID, k_off = MF_EVENT_PRESENTATION_TIME_OFFSET;
     {
         tt::AppCall app;
-        hr = a->GetUINT32(MF_TOPONODE_SEQUENCE_ELEMENTID, &v);
-        if (hr >= 0) hr = a->GetUINT64(MF_EVENT_PRESENTATION_TIME_OFFSET, &o);
+        hr = a->GetUINT32(k_elem, &v);
+        if (hr >= 0) hr = a->GetUINT64(k_off, &o);
     }
-    tt::com_release_safe(a);
+    refs.undo(a);
     if (hr < 0) return E_INVALIDARG;
     LONGLONG off = (LONGLONG)o;
     if (!tt_poke(id, (DWORD)v) || !tt_poke_copy(offset, &off, sizeof(off))) return E_INVALIDARG;
@@ -2102,9 +2113,11 @@ HRESULT read_targets(IMFTranscodeProfile_ *profile, TranscodeTargets *t)
         if (!c || !tt_probe_com_iface(c, 33, true)) {
             hr = MF_E_TRANSCODE_NO_CONTAINERTYPE_;
         } else {
+            GUID k_ct = MF_TRANSCODE_CONTAINERTYPE_mfx, container = {};
             HRESULT ghr;
-            { tt::AppCall app; ghr = c->GetGUID(MF_TRANSCODE_CONTAINERTYPE_mfx, &t->container); }
+            { tt::AppCall app; ghr = c->GetGUID(k_ct, &container); }
             if (ghr < 0) hr = MF_E_TRANSCODE_NO_CONTAINERTYPE_;
+            else t->container = container;
         }
     }
     if (hr >= 0) { tt::AppCall app; hr = profile->GetAudioAttributes(&a); if (hr < 0) a = nullptr; else if (a) hold_c(a); }

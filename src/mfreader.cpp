@@ -427,8 +427,9 @@ public:
             { tt::AppCall app; attrs->AddRef(); }
             attrs_ = attrs;
             IMFSourceReaderCallback_ *cb = nullptr;
+            GUID k_cb = MF_SOURCE_READER_ASYNC_CALLBACK, iid_cb = IID_IMFSourceReaderCallback;
             HRESULT ghr;
-            { tt::AppCall app; ghr = attrs->GetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, IID_IMFSourceReaderCallback, (void **)&cb); }
+            { tt::AppCall app; ghr = attrs->GetUnknown(k_cb, iid_cb, (void **)&cb); }
             if (ghr >= 0 && cb) {
                 if (tt_probe_com_iface(cb, 6, true)) callback_ = cb;
                 else tt::com_release_safe(cb);
@@ -455,7 +456,12 @@ public:
                 else tt::com_release_safe(dm);
             }
         }
-        if (attrs) { tt::AppCall app; attrs->GetUINT32(MF_SA_D3D11_BINDFLAGS, &bind_extra_); }   /* the textures' bind flags (default: shader resource, + render target for RGB) */
+        if (attrs) {
+            GUID k_bind = MF_SA_D3D11_BINDFLAGS;
+            UINT32 bind = bind_extra_;
+            { tt::AppCall app; attrs->GetUINT32(k_bind, &bind); }
+            bind_extra_ = bind;
+        }   /* the textures' bind flags (default: shader resource, + render target for RGB) */
         if (bs) { { tt::AppCall app; bs->AddRef(); } bytes_ = bs; }
         HRESULT hr;
         { tt::AppCall app; hr = tt_av_open(url, bs, &fmt_, &io_); }
@@ -1025,15 +1031,22 @@ public:
         BYTE tmp[4096];
         if (bs) {
             if (!tt_probe_com_slots(bs, { 7, 9 })) return false;
+            auto *rawp = new (std::nothrow) tt::TryBuf();
+            if (!rawp) return false;
+            tt::UnwindUndo raw_undo(rawp, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, true);
             { tt::AppCall app; bs->SetCurrentPosition(0); }
+            bool ok = true;
             for (;;) {
                 ULONG got = 0;
                 HRESULT rhr;
                 { tt::AppCall app; rhr = bs->Read(tmp, sizeof tmp, &got); }
                 if (rhr < 0 || !got) break;
-                if (got > sizeof tmp) return false;
-                if (!raw.append(tmp, got)) return false;
+                if (got > sizeof tmp || !rawp->append(tmp, got)) { ok = false; break; }
             }
+            if (ok) raw.swap(*rawp);
+            raw_undo.end();
+            delete rawp;
+            if (!ok) return false;
         } else if (url && *url) {
             FILE *f = fopen(url, "rbe");
             if (!f) return false;

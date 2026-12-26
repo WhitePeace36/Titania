@@ -146,8 +146,12 @@ typedef HRESULT (WINAPI *pAppendPv_t)(PROPVARIANT *, const PROPVARIANT *);
 typedef HRESULT (WINAPI *pExtractPv_t)(const PROPVARIANT *, ULONG, PROPVARIANT *);
 typedef HRESULT (WINAPI *pDestroyPv_t)(PROPVARIANT *);
 typedef HRESULT (WINAPI *pMFCreateSRFromSource_t)(IMFMediaSource *, IMFAttributes *, IMFSourceReader **);
+typedef HRESULT (WINAPI *pMFCreateSRFromUrl_t)(LPCWSTR, IMFAttributes *, IMFSourceReader **);
+typedef HRESULT (WINAPI *pMFCreateSRFromBs_t)(IMFByteStream *, IMFAttributes *, IMFSourceReader **);
 typedef HRESULT (WINAPI *pMFCreateStreamDesc_t)(DWORD, DWORD, IMFMediaType **, IMFStreamDescriptor **);
 typedef HRESULT (WINAPI *pMFCreatePresDesc_t)(DWORD, IMFStreamDescriptor **, IMFPresentationDescriptor **);
+typedef HRESULT (WINAPI *pMFReadSeqSegOff_t)(const PROPVARIANT *, DWORD *, LONGLONG *);
+typedef HRESULT (WINAPI *pMFCreateTranscodeTopo_t)(IMFMediaSource *, LPCWSTR, void *, IMFTopology **);
 
 static pMFCreateMediaType_t    g_MFCreateMediaType;
 static pMFCreateWfx_t          g_MFCreateWfx;
@@ -166,8 +170,12 @@ static pAppendPv_t             g_AppendPv;
 static pExtractPv_t            g_ExtractPv;
 static pDestroyPv_t            g_DestroyPv;
 static pMFCreateSRFromSource_t g_MFCreateSRFromSource;
+static pMFCreateSRFromUrl_t    g_MFCreateSRFromUrl;
+static pMFCreateSRFromBs_t     g_MFCreateSRFromBs;
 static pMFCreateStreamDesc_t   g_MFCreateStreamDesc;
 static pMFCreatePresDesc_t     g_MFCreatePresDesc;
+static pMFReadSeqSegOff_t      g_MFReadSeqSegOff;
+static pMFCreateTranscodeTopo_t g_MFCreateTranscodeTopo;
 
 /* ============================================================================
  * 1. H17C-6: MFCreateWaveFormatExFromMFMediaType inverted GUID !memcmp
@@ -305,6 +313,7 @@ typedef struct {
     int bad_write_ptr;
     int read_calls, write_calls;
     int raise_on_write;
+    int raise_on_read_at;
 } GuestCheckStream;
 
 static HRESULT WINAPI gcs_qi(IStream *This, REFIID riid, void **ppv)
@@ -326,6 +335,7 @@ static HRESULT WINAPI gcs_read(IStream *This, void *pv, ULONG cb, ULONG *pcbRead
     s->read_calls++;
     if (cb && !is_guest_addr(pv)) s->bad_read_ptr++;
     if (pcbRead && !is_guest_addr(pcbRead)) s->bad_read_ptr++;
+    if (s->raise_on_read_at && s->read_calls >= s->raise_on_read_at) RaiseException(P132_SEH_CODE, 0, 0, NULL);
     size_t avail = s->pos < s->len ? s->len - s->pos : 0;
     ULONG take = cb < avail ? cb : (ULONG)avail;
     if (take) memcpy(pv, s->buf + s->pos, take);
@@ -544,7 +554,7 @@ static void test_mf_ext_hostbox_and_limits(void)
     /* 3. PropVariantToStream / PropVariantFromStream (VT_BSTR) guest-staged stream buffers */
     if (g_PvToStream && g_PvFromStream) {
         BYTE sbuf[4096];
-        GuestCheckStream st = { { &g_gcs_vtbl }, 1, sbuf, 0, sizeof sbuf, 0, 0, 0, 0, 0, 0 };
+        GuestCheckStream st = { { &g_gcs_vtbl }, 1, sbuf, 0, sizeof sbuf, 0, 0, 0, 0, 0, 0, 0 };
         PROPVARIANT in_pv, out_pv;
         memset(&in_pv, 0, sizeof in_pv);
         memset(&out_pv, 0, sizeof out_pv);
@@ -1062,14 +1072,14 @@ static void test_dsound_bufcfg_hostbox_and_17m(void)
         src_buf[sz17 / 2] = 0xAD;
         src_buf[sz17 - 1] = 0xBE;
 
-        GuestCheckStream rstm = { { &g_gcs_vtbl }, 1, src_buf, sz17, sz17, 0, 0, 0, 0, 0, 0 };
+        GuestCheckStream rstm = { { &g_gcs_vtbl }, 1, src_buf, sz17, sz17, 0, 0, 0, 0, 0, 0, 0 };
         hr = IPersistStream_Load(ps, &rstm.iface);
         CHECK(hr == S_OK, "SIB-ALIM-16 BufferConfig::Load 17 MiB hr=0x%lx", (unsigned long)hr);
         CHECK(rstm.read_calls > 0 && rstm.bad_read_ptr == 0,
               "BufferConfig::Load reads=%d bad_read=%d", rstm.read_calls, rstm.bad_read_ptr);
 
         if (hr == S_OK) {
-            GuestCheckStream wstm = { { &g_gcs_vtbl }, 1, dst_buf, 0, sz17, 0, 0, 0, 0, 0, 0 };
+            GuestCheckStream wstm = { { &g_gcs_vtbl }, 1, dst_buf, 0, sz17, 0, 0, 0, 0, 0, 0, 0 };
             hr = IPersistStream_Save(ps, &wstm.iface, TRUE);
             CHECK(hr == S_OK && wstm.len == sz17, "BufferConfig::Save 17 MiB hr=0x%lx len=%zu", (unsigned long)hr, wstm.len);
             CHECK(wstm.write_calls > 0 && wstm.bad_write_ptr == 0,
@@ -1078,7 +1088,7 @@ static void test_dsound_bufcfg_hostbox_and_17m(void)
                   "BufferConfig 17 MiB round-trip bytes match");
 
             /* SEH unwind inside Save::Write must not crash or deadlock */
-            GuestCheckStream seh_stm = { { &g_gcs_vtbl }, 1, dst_buf, 0, sz17, 0, 0, 0, 0, 0, 1 };
+            GuestCheckStream seh_stm = { { &g_gcs_vtbl }, 1, dst_buf, 0, sz17, 0, 0, 0, 0, 0, 1, 0 };
             struct ds_save_arg sa = { ps, &seh_stm.iface };
             struct seh_ctx ctx = { 0 };
             int caught = seh_call(call_ds_save_seh, &sa, &ctx);
@@ -1094,7 +1104,248 @@ static void test_dsound_bufcfg_hostbox_and_17m(void)
     IPersistStream_Release(ps);
 }
 
-int main(void)
+/* ============================================================================
+ * 9. R1 Review Regression Tests (Findings 1-4):
+ *    - R1-1: pv_read_chunked SEH unwind in PropVariantFromStream
+ *    - R1-2: SourceReader::open guest-addr check for MF_SA_D3D11_BINDFLAGS & ASYNC_CALLBACK
+ *    - R1-3: MFReadSequencerSegmentOffset & MFCreateTranscodeTopology guest-addr checks
+ *    - R1-4: WavSourceReader::open SEH unwind in MFCreateSourceReaderFromByteStream
+ * ============================================================================ */
+struct pv_seh_arg { IStream *stm; };
+static void call_pv_from_seh(void *p)
+{
+    struct pv_seh_arg *a = (struct pv_seh_arg *)p;
+    PROPVARIANT out;
+    memset(&out, 0, sizeof out);
+    g_PvFromStream(a->stm, &out);
+}
+
+typedef struct {
+    IMFAttributes iface;
+    LONG refs;
+    int qi_calls, u32_calls, u64_calls, guid_calls;
+    int bad_qi_iid, bad_u32_key, bad_u32_out, bad_u64_key, bad_u64_out, bad_guid_key, bad_guid_out;
+} R1GuestAttrs;
+
+static HRESULT WINAPI r1a_qi(IMFAttributes *T, REFIID r, void **p)
+{
+    R1GuestAttrs *a = (R1GuestAttrs *)T;
+    a->qi_calls++;
+    if (!is_guest_addr(r)) a->bad_qi_iid++;
+    if (!p) return E_POINTER; *p = NULL;
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IMFAttributes)) {
+        InterlockedIncrement(&a->refs); *p = T; return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI r1a_ar(IMFAttributes *T) { return (ULONG)InterlockedIncrement(&((R1GuestAttrs *)T)->refs); }
+static ULONG WINAPI r1a_rel(IMFAttributes *T) { return (ULONG)InterlockedDecrement(&((R1GuestAttrs *)T)->refs); }
+static HRESULT WINAPI r1a_u32(IMFAttributes *T, REFGUID k, UINT32 *v)
+{
+    R1GuestAttrs *a = (R1GuestAttrs *)T;
+    a->u32_calls++;
+    if (!is_guest_addr(k)) a->bad_u32_key++;
+    if (!is_guest_addr(v)) a->bad_u32_out++;
+    *v = 77;
+    return S_OK;
+}
+static HRESULT WINAPI r1a_u64(IMFAttributes *T, REFGUID k, UINT64 *v)
+{
+    R1GuestAttrs *a = (R1GuestAttrs *)T;
+    a->u64_calls++;
+    if (!is_guest_addr(k)) a->bad_u64_key++;
+    if (!is_guest_addr(v)) a->bad_u64_out++;
+    *v = 123456ULL;
+    return S_OK;
+}
+static HRESULT WINAPI r1a_guid(IMFAttributes *T, REFGUID k, GUID *v)
+{
+    R1GuestAttrs *a = (R1GuestAttrs *)T;
+    a->guid_calls++;
+    if (!is_guest_addr(k)) a->bad_guid_key++;
+    if (!is_guest_addr(v)) a->bad_guid_out++;
+    *v = L_MFAudioFormat_PCM;
+    return S_OK;
+}
+static IMFAttributesVtbl g_r1a_vtbl = {
+    r1a_qi, r1a_ar, r1a_rel,
+    (void *)gev_stub1, (void *)gev_stub_t, (void *)gev_cmpi, (void *)gev_cmp,
+    r1a_u32, r1a_u64, (void *)gev_dbl, r1a_guid,
+    (void *)gev_slen, (void *)gev_str, (void *)gev_astr, (void *)gev_blen, (void *)gev_blob, (void *)gev_ablob, (void *)gev_unk,
+    (void *)gev_seti, (void *)gev_del, (void *)gev_delall, (void *)gev_su32, (void *)gev_su64, (void *)gev_sdbl, (void *)gev_sguid, (void *)gev_sstr, (void *)gev_sblob, (void *)gev_sunk,
+    (void *)gev_lock, (void *)gev_lock, (void *)gev_cnt, (void *)gev_idx, (void *)gev_copy
+};
+
+typedef struct R1TransProf R1TransProf;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(R1TransProf *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(R1TransProf *);
+    ULONG   (WINAPI *Release)(R1TransProf *);
+    HRESULT (WINAPI *SetAudioAttributes)(R1TransProf *, IMFAttributes *);
+    HRESULT (WINAPI *GetAudioAttributes)(R1TransProf *, IMFAttributes **);
+    HRESULT (WINAPI *SetVideoAttributes)(R1TransProf *, IMFAttributes *);
+    HRESULT (WINAPI *GetVideoAttributes)(R1TransProf *, IMFAttributes **);
+    HRESULT (WINAPI *SetContainerAttributes)(R1TransProf *, IMFAttributes *);
+    HRESULT (WINAPI *GetContainerAttributes)(R1TransProf *, IMFAttributes **);
+} R1TransProfVtbl;
+struct R1TransProf { const R1TransProfVtbl *lpVtbl; LONG refs; R1GuestAttrs *cont; };
+static HRESULT WINAPI r1tp_qi(R1TransProf *T, REFIID r, void **p) { (void)r; *p = T; InterlockedIncrement(&T->refs); return S_OK; }
+static ULONG WINAPI r1tp_ar(R1TransProf *T) { return (ULONG)InterlockedIncrement(&T->refs); }
+static ULONG WINAPI r1tp_rel(R1TransProf *T) { return (ULONG)InterlockedDecrement(&T->refs); }
+static HRESULT WINAPI r1tp_sa(R1TransProf *T, IMFAttributes *a) { (void)T; (void)a; return S_OK; }
+static HRESULT WINAPI r1tp_ga(R1TransProf *T, IMFAttributes **a) { (void)T; *a = NULL; return MF_E_ATTRIBUTENOTFOUND; }
+static HRESULT WINAPI r1tp_gc(R1TransProf *T, IMFAttributes **a) { InterlockedIncrement(&T->cont->refs); *a = &T->cont->iface; return S_OK; }
+static const R1TransProfVtbl g_r1tp_vtbl = { r1tp_qi, r1tp_ar, r1tp_rel, r1tp_sa, r1tp_ga, r1tp_sa, r1tp_ga, r1tp_sa, r1tp_gc };
+
+typedef struct R1SehBs R1SehBs;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(R1SehBs *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(R1SehBs *);
+    ULONG   (WINAPI *Release)(R1SehBs *);
+    HRESULT (WINAPI *GetCapabilities)(R1SehBs *, DWORD *);
+    HRESULT (WINAPI *GetLength)(R1SehBs *, QWORD *);
+    HRESULT (WINAPI *SetLength)(R1SehBs *, QWORD);
+    HRESULT (WINAPI *GetCurrentPosition)(R1SehBs *, QWORD *);
+    HRESULT (WINAPI *SetCurrentPosition)(R1SehBs *, QWORD);
+    HRESULT (WINAPI *IsEndOfStream)(R1SehBs *, BOOL *);
+    HRESULT (WINAPI *Read)(R1SehBs *, BYTE *, ULONG, ULONG *);
+    HRESULT (WINAPI *BeginRead)(R1SehBs *, BYTE *, ULONG, IMFAsyncCallback *, IUnknown *);
+    HRESULT (WINAPI *EndRead)(R1SehBs *, IMFAsyncResult *, ULONG *);
+    HRESULT (WINAPI *Write)(R1SehBs *, const BYTE *, ULONG, ULONG *);
+    HRESULT (WINAPI *BeginWrite)(R1SehBs *, const BYTE *, ULONG, IMFAsyncCallback *, IUnknown *);
+    HRESULT (WINAPI *EndWrite)(R1SehBs *, IMFAsyncResult *, ULONG *);
+    HRESULT (WINAPI *Seek)(R1SehBs *, MFBYTESTREAM_SEEK_ORIGIN, LONGLONG, DWORD, QWORD *);
+    HRESULT (WINAPI *Flush)(R1SehBs *);
+    HRESULT (WINAPI *Close)(R1SehBs *);
+} R1SehBsVtbl;
+struct R1SehBs { const R1SehBsVtbl *lpVtbl; LONG refs; int reads; };
+static HRESULT WINAPI r1bs_qi(R1SehBs *T, REFIID r, void **p) { (void)r; *p = T; InterlockedIncrement(&T->refs); return S_OK; }
+static ULONG WINAPI r1bs_ar(R1SehBs *T) { return (ULONG)InterlockedIncrement(&T->refs); }
+static ULONG WINAPI r1bs_rel(R1SehBs *T) { return (ULONG)InterlockedDecrement(&T->refs); }
+static HRESULT WINAPI r1bs_caps(R1SehBs *T, DWORD *c) { (void)T; *c = 1; return S_OK; }
+static HRESULT WINAPI r1bs_len(R1SehBs *T, QWORD *l) { (void)T; *l = 16384; return S_OK; }
+static HRESULT WINAPI r1bs_slen(R1SehBs *T, QWORD l) { (void)T; (void)l; return E_NOTIMPL; }
+static HRESULT WINAPI r1bs_gpos(R1SehBs *T, QWORD *p) { (void)T; *p = 0; return S_OK; }
+static HRESULT WINAPI r1bs_spos(R1SehBs *T, QWORD p) { (void)T; (void)p; return S_OK; }
+static HRESULT WINAPI r1bs_eos(R1SehBs *T, BOOL *e) { (void)T; *e = FALSE; return S_OK; }
+static HRESULT WINAPI r1bs_read(R1SehBs *T, BYTE *pb, ULONG cb, ULONG *got)
+{
+    T->reads++;
+    if (T->reads == 1) {
+        memset(pb, 0, cb);
+        if (cb >= 12) { memcpy(pb, "RIFF", 4); memcpy(pb + 8, "WAVE", 4); }
+        *got = cb;
+        return S_OK;
+    }
+    RaiseException(P132_SEH_CODE, 0, 0, NULL);
+    return E_FAIL;
+}
+static HRESULT WINAPI r1bs_br(R1SehBs *T, BYTE *b, ULONG c, IMFAsyncCallback *cb, IUnknown *u) { (void)T; (void)b; (void)c; (void)cb; (void)u; return E_NOTIMPL; }
+static HRESULT WINAPI r1bs_er(R1SehBs *T, IMFAsyncResult *r, ULONG *c) { (void)T; (void)r; (void)c; return E_NOTIMPL; }
+static HRESULT WINAPI r1bs_wr(R1SehBs *T, const BYTE *b, ULONG c, ULONG *w) { (void)T; (void)b; (void)c; (void)w; return E_NOTIMPL; }
+static HRESULT WINAPI r1bs_bwr(R1SehBs *T, const BYTE *b, ULONG c, IMFAsyncCallback *cb, IUnknown *u) { (void)T; (void)b; (void)c; (void)cb; (void)u; return E_NOTIMPL; }
+static HRESULT WINAPI r1bs_seek(R1SehBs *T, MFBYTESTREAM_SEEK_ORIGIN o, LONGLONG d, DWORD f, QWORD *p) { (void)T; (void)o; (void)d; (void)f; if (p) *p = 0; return S_OK; }
+static HRESULT WINAPI r1bs_ok(R1SehBs *T) { (void)T; return S_OK; }
+static const R1SehBsVtbl g_r1bs_vtbl = {
+    r1bs_qi, r1bs_ar, r1bs_rel, r1bs_caps, r1bs_len, r1bs_slen, r1bs_gpos, r1bs_spos, r1bs_eos,
+    r1bs_read, r1bs_br, r1bs_er, r1bs_wr, r1bs_bwr, r1bs_er, r1bs_seek, r1bs_ok, r1bs_ok
+};
+struct bs_seh_arg { R1SehBs *bs; };
+static void call_sr_bs_seh(void *p)
+{
+    struct bs_seh_arg *a = (struct bs_seh_arg *)p;
+    IMFSourceReader *sr = NULL;
+    g_MFCreateSRFromBs((IMFByteStream *)a->bs, NULL, &sr);
+    if (sr) IMFSourceReader_Release(sr);
+}
+
+static void test_r1_review_regressions(void)
+{
+    /* R1-1: pv_read_chunked SEH unwind after >=1 chunk must not crash/leak */
+    if (g_PvFromStream) {
+        BYTE buf[16384];
+        memset(buf, 0x55, sizeof buf);
+        WORD hdr[2] = { VT_BLOB, 0 };
+        DWORD cb = 12000;
+        memcpy(buf, hdr, 4);
+        memcpy(buf + 4, &cb, 4);
+        /* reads 1=hdr(4), 2=cb(4), 3=chunk1(4096), 4=chunk2 -> raise SEH */
+        GuestCheckStream st = { { &g_gcs_vtbl }, 1, buf, sizeof buf, sizeof buf, 0, 0, 0, 0, 0, 0, 4 };
+        struct pv_seh_arg pa = { &st.iface };
+        struct seh_ctx ctx = { 0 };
+        int caught = seh_call(call_pv_from_seh, &pa, &ctx);
+        CHECK(caught && ctx.code == P132_SEH_CODE && st.read_calls >= 4,
+              "R1-1 pv_read_chunked SEH unwind caught=%d reads=%d", caught, st.read_calls);
+    }
+
+    /* R1-2: SourceReader::open guest-addr check on MF_SA_D3D11_BINDFLAGS & ASYNC_CALLBACK */
+    if (g_MFCreateSRFromUrl) {
+        WCHAR tdir[MAX_PATH], tfile[MAX_PATH];
+        GetTempPathW(MAX_PATH, tdir);
+        GetTempFileNameW(tdir, L"r12", 0, tfile);
+        HANDLE hf = CreateFileW(tfile, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            DWORD bw = 0;
+            WriteFile(hf, "not_a_real_media_file", 21, &bw, NULL);
+            CloseHandle(hf);
+        }
+        DummyNotify dn = { { &g_dn_vtbl }, 1 };
+        GuestEngineAttrs ga;
+        memset(&ga, 0, sizeof ga);
+        ga.iface.lpVtbl = &g_gea_vtbl;
+        ga.refs = 1;
+        ga.cb = &dn;
+        IMFSourceReader *sr = NULL;
+        g_MFCreateSRFromUrl(tfile, &ga.iface, &sr);
+        if (sr) IMFSourceReader_Release(sr);
+        DeleteFileW(tfile);
+        CHECK(ga.u32_calls >= 1 && ga.unk_calls >= 2,
+              "R1-2 SourceReader::open attrs u32=%d unk=%d", ga.u32_calls, ga.unk_calls);
+        CHECK(ga.bad_u32_key == 0 && ga.bad_u32_out == 0 && ga.bad_unk_key == 0 && ga.bad_unk_iid == 0,
+              "R1-2 SourceReader::open bad u32_k=%d u32_o=%d unk_k=%d unk_i=%d",
+              ga.bad_u32_key, ga.bad_u32_out, ga.bad_unk_key, ga.bad_unk_iid);
+    }
+
+    /* R1-3a: MFReadSequencerSegmentOffset guest-addr check on IID + attribute keys */
+    if (g_MFReadSeqSegOff) {
+        R1GuestAttrs ra;
+        memset(&ra, 0, sizeof ra);
+        ra.iface.lpVtbl = &g_r1a_vtbl;
+        ra.refs = 1;
+        PROPVARIANT pv;
+        memset(&pv, 0, sizeof pv);
+        pv.vt = VT_UNKNOWN;
+        pv.punkVal = (IUnknown *)&ra.iface;
+        DWORD sid = 0; LONGLONG off = 0;
+        HRESULT hr = g_MFReadSeqSegOff(&pv, &sid, &off);
+        CHECK(hr == S_OK && sid == 77 && off == 123456LL, "R1-3a MFReadSequencerSegmentOffset hr=0x%lx", (unsigned long)hr);
+        CHECK(ra.qi_calls >= 1 && ra.u32_calls >= 1 && ra.u64_calls >= 1 &&
+              ra.bad_qi_iid == 0 && ra.bad_u32_key == 0 && ra.bad_u32_out == 0 && ra.bad_u64_key == 0 && ra.bad_u64_out == 0,
+              "R1-3a bad qi=%d u32=%d/%d u64=%d/%d",
+              ra.bad_qi_iid, ra.bad_u32_key, ra.bad_u32_out, ra.bad_u64_key, ra.bad_u64_out);
+    }
+
+    /* R1-3b: MFCreateTranscodeTopology guest-addr check on MF_TRANSCODE_CONTAINERTYPE & &t->container */
+    if (g_MFCreateTranscodeTopo) {
+        R1GuestAttrs ca;
+        memset(&ca, 0, sizeof ca);
+        ca.iface.lpVtbl = &g_r1a_vtbl;
+        ca.refs = 1;
+        R1TransProf prof = { &g_r1tp_vtbl, 1, &ca };
+        IMFTopology *topo = NULL;
+        g_MFCreateTranscodeTopo((IMFMediaSource *)(uintptr_t)0x1, L"C:\\r1.mp4", &prof, &topo);
+        if (topo) IMFTopology_Release(topo);
+        /* Also invoke with valid mock source so container GetGUID runs */
+        MockSource msrc = { { &g_msrc_vtbl }, 1, NULL, NULL, NULL };
+        g_MFCreateTranscodeTopo(&msrc.iface, L"C:\\r1.mp4", &prof, &topo);
+        if (topo) IMFTopology_Release(topo);
+        CHECK(ca.guid_calls >= 1 && ca.bad_guid_key == 0 && ca.bad_guid_out == 0,
+              "R1-3b MFCreateTranscodeTopology calls=%d bad_key=%d bad_out=%d",
+              ca.guid_calls, ca.bad_guid_key, ca.bad_guid_out);
+    }
+}
+
+int main(int argc, char **argv)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     HMODULE mfplat = LoadLibraryW(L"mfplat.dll");
@@ -1106,6 +1357,22 @@ int main(void)
     pMFStartup_t  pStartup  = (pMFStartup_t)GetProcAddress(mfplat, "MFStartup");
     pMFShutdown_t pShutdown = (pMFShutdown_t)GetProcAddress(mfplat, "MFShutdown");
     CHECK(pStartup && pStartup(MF_VERSION, 0) == S_OK, "MFStartup");
+
+    if (argc >= 2 && strcmp(argv[1], "--wav-seh") == 0) {
+        g_MFCreateSRFromBs = (pMFCreateSRFromBs_t)GetProcAddress(mfrw, "MFCreateSourceReaderFromByteStream");
+        int ok = 0;
+        if (g_MFCreateSRFromBs) {
+            R1SehBs bs = { &g_r1bs_vtbl, 1, 0 };
+            struct bs_seh_arg ba = { &bs };
+            struct seh_ctx ctx = { 0 };
+            int caught = seh_call(call_sr_bs_seh, &ba, &ctx);
+            ok = (caught && ctx.code == P132_SEH_CODE && bs.reads >= 2);
+            CHECK(ok, "R1-4 WavSourceReader SEH unwind caught=%d reads=%d", caught, bs.reads);
+        }
+        if (pShutdown) pShutdown();
+        CoUninitialize();
+        return ok ? 0 : 2;
+    }
 
     g_MFCreateMediaType    = (pMFCreateMediaType_t)GetProcAddress(mfplat, "MFCreateMediaType");
     g_MFCreateWfx          = (pMFCreateWfx_t)GetProcAddress(mfplat, "MFCreateWaveFormatExFromMFMediaType");
@@ -1124,8 +1391,12 @@ int main(void)
     g_ExtractPv            = (pExtractPv_t)GetProcAddress(mf, "ExtractPropVariant");
     g_DestroyPv            = (pDestroyPv_t)GetProcAddress(mfplat, "DestroyPropVariant");
     g_MFCreateSRFromSource = (pMFCreateSRFromSource_t)GetProcAddress(mfrw, "MFCreateSourceReaderFromMediaSource");
+    g_MFCreateSRFromUrl    = (pMFCreateSRFromUrl_t)GetProcAddress(mfrw, "MFCreateSourceReaderFromURL");
+    g_MFCreateSRFromBs     = (pMFCreateSRFromBs_t)GetProcAddress(mfrw, "MFCreateSourceReaderFromByteStream");
     g_MFCreateStreamDesc   = (pMFCreateStreamDesc_t)GetProcAddress(mfplat, "MFCreateStreamDescriptor");
     g_MFCreatePresDesc     = (pMFCreatePresDesc_t)GetProcAddress(mfplat, "MFCreatePresentationDescriptor");
+    g_MFReadSeqSegOff      = (pMFReadSeqSegOff_t)GetProcAddress(mf, "MFReadSequencerSegmentOffset");
+    g_MFCreateTranscodeTopo= (pMFCreateTranscodeTopo_t)GetProcAddress(mf, "MFCreateTranscodeTopology");
 
     test_h17c6_wfx_subtypes();
     test_mfplat_ser_attrs_over_64m();
@@ -1135,6 +1406,7 @@ int main(void)
     test_mfengine_create_hostbox();
     test_audio_ring_over_64m();
     test_dsound_bufcfg_hostbox_and_17m();
+    test_r1_review_regressions();
 
     if (pShutdown) pShutdown();
     CoUninitialize();
