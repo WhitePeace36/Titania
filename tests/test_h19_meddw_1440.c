@@ -530,6 +530,84 @@ static void test_h19_mf(void)
                 (void)w->vt->SetInputMediaType(w, 0, (IUnknown *)&mt, NULL);
                 CHECK(mt.release_on_copy == NULL, "SetInputMediaType SelfPin survived self-release");
             }
+
+            /* R1 #3: BeginWriting SelfPin UAF (release Writer inside sink->QI(IID_IMFPresentationTimeSource)) */
+            sk.hang_finalize = 1;
+            sk.release_on_addstream = NULL;
+            sk.release_on_qi = NULL;
+            sk.qi_calls = 0; sk.all_on_stack = 1;
+            w = NULL;
+            if (pCreateSW((IUnknown *)&sk, NULL, &w) == S_OK && w) {
+                MockMT mt = { &mt_vt, 0, 1, NULL };
+                DWORD idx = 0;
+                if (w->vt->AddStream(w, (IUnknown *)&mt, &idx) == S_OK) {
+                    sk.release_on_qi = (IUnknown *)w;
+                    (void)w->vt->BeginWriting(w);
+                    CHECK(sk.qi_calls >= 1 && sk.all_on_stack, "BeginWriting stack IID_IMFPresentationTimeSource (calls=%d stack=%d)", sk.qi_calls, sk.all_on_stack);
+                    CHECK(sk.release_on_qi == NULL, "BeginWriting SelfPin survived self-release");
+                } else {
+                    w->vt->Release(w);
+                }
+            }
+            sk.hang_finalize = 0;
+        }
+    }
+
+    /* R1 #2: mfsource wrapper_qi_opt (MFCreateMFByteStreamWrapper) stack-local IIDs */
+    {
+        typedef HRESULT (WINAPI *wrap_fn)(IUnknown *, IUnknown **);
+        wrap_fn pWrap = (wrap_fn)(void *)GetProcAddress(mfplat, "MFCreateMFByteStreamWrapper");
+        if (pWrap) {
+            typedef struct MockBS MockBS;
+            typedef struct { void *slots[18]; } MockBSVtbl;
+            struct MockBS { const MockBSVtbl *vt; int qi_calls; int all_on_stack; };
+            /* Reuse StackQiMock-like layout with 18 non-null vtable slots */
+            MockBSVtbl bsvt;
+            for (int i = 0; i < 18; i++) bsvt.slots[i] = (void *)mmt_stub;
+            bsvt.slots[0] = (void *)sq_qi;
+            bsvt.slots[1] = (void *)sq_addref;
+            bsvt.slots[2] = (void *)sq_release;
+            StackQiMock mbs;
+            mbs.vt = (const StackQiMockVtbl *)&bsvt;
+            mbs.qi_calls = 0;
+            mbs.all_on_stack = 1;
+            mbs.release_target = NULL;
+            IUnknown *wrapped = NULL;
+            HRESULT hr = pWrap((IUnknown *)&mbs, &wrapped);
+            CHECK(hr == S_OK && wrapped != NULL, "MFCreateMFByteStreamWrapper hr=0x%lx", (unsigned long)hr);
+            CHECK(mbs.qi_calls >= 1 && mbs.all_on_stack, "wrapper_qi_opt passed stack-local IIDs (calls=%d stack=%d)", mbs.qi_calls, mbs.all_on_stack);
+            if (wrapped) wrapped->lpVtbl->Release(wrapped);
+        }
+    }
+
+    /* R1 #2: mfsinks archive_u32 stack-local MF_MT_* GUIDs via MP3 media sink IsMediaTypeSupported */
+    {
+        typedef HRESULT (WINAPI *mp3_fn)(IUnknown *, IUnknown **);
+        typedef HRESULT (WINAPI *tfile_fn)(DWORD, DWORD, const WCHAR *, IUnknown **);
+        mp3_fn pMp3 = (mp3_fn)(void *)GetProcAddress(mf, "MFCreateMP3MediaSink");
+        tfile_fn pTmp = (tfile_fn)(void *)GetProcAddress(mfplat, "MFCreateTempFile");
+        if (pMp3 && pTmp) {
+            IUnknown *bs = NULL, *sink = NULL;
+            if (pTmp(2, 0, L"h19", &bs) == S_OK && bs) {
+                if (pMp3(bs, &sink) == S_OK && sink) {
+                    typedef struct { void *s[16]; } V16;
+                    typedef struct { const V16 *vt; } O16;
+                    O16 *sk16 = (O16 *)sink, *ss = NULL, *mth = NULL;
+                    /* GetStreamSinkByIndex is slot 6; GetMediaTypeHandler is slot 9; IsMediaTypeSupported is slot 3 */
+                    if (((HRESULT (WINAPI *)(void *, DWORD, void **))sk16->vt->s[6])(sk16, 0, (void **)&ss) == S_OK && ss) {
+                        if (((HRESULT (WINAPI *)(void *, void **))ss->vt->s[9])(ss, (void **)&mth) == S_OK && mth) {
+                            MockMT mt = { &mt_vt, 0, 1, NULL };
+                            (void)((HRESULT (WINAPI *)(void *, void *, void **))mth->vt->s[3])(mth, &mt, NULL);
+                            CHECK(mt.guid_calls >= 2 && mt.all_on_stack, "mfsinks archive IsMediaTypeSupported/archive_u32 stack GUIDs (calls=%d stack=%d)", mt.guid_calls, mt.all_on_stack);
+                            ((IUnknown *)mth)->lpVtbl->Release((IUnknown *)mth);
+                        }
+                        ((IUnknown *)ss)->lpVtbl->Release((IUnknown *)ss);
+                    }
+                    ((HRESULT (WINAPI *)(void *))sk16->vt->s[10])(sk16); /* Shutdown */
+                    sink->lpVtbl->Release(sink);
+                }
+                bs->lpVtbl->Release(bs);
+            }
         }
     }
 
@@ -696,6 +774,27 @@ static void test_h19_dshow(void)
         SysFreeString(b);
         ((IUnknown *)wmp)->lpVtbl->Release((IUnknown *)wmp);
     }
+
+    /* R1 #2: WmpConnectionPoint::Advise stack-local IID */
+    wmp = NULL;
+    if (CoCreateInstance(&kCLSID_WindowsMediaPlayer, NULL, CLSCTX_INPROC_SERVER, &kIID_IWMPPlayer4, (void **)&wmp) == S_OK && wmp) {
+        static const GUID kIID_ICPC = { 0xB196B284, 0xBAB4, 0x101A, { 0xB6,0x9C,0x00,0xAA,0x00,0x34,0x1D,0x07 } };
+        static const GUID kIID_WMPEv = { 0x6bf52a51, 0x394a, 0x11d3, { 0xb1,0x53,0x00,0xc0,0x4f,0x79,0xfa,0xa6 } };
+        AnyObj *cpc = NULL, *cp = NULL;
+        if (((IUnknown *)wmp)->lpVtbl->QueryInterface((IUnknown *)wmp, &kIID_ICPC, (void **)&cpc) == S_OK && cpc) {
+            /* IConnectionPointContainer::FindConnectionPoint is slot 4 */
+            if (((HRESULT (WINAPI *)(void *, REFIID, void **))cpc->vt->s[4])(cpc, &kIID_WMPEv, (void **)&cp) == S_OK && cp) {
+                StackQiMock m = { &kSqVtbl, 0, 1, NULL };
+                DWORD cookie = 0;
+                /* IConnectionPoint::Advise is slot 5 */
+                (void)((HRESULT (WINAPI *)(void *, IUnknown *, DWORD *))cp->vt->s[5])(cp, (IUnknown *)&m, &cookie);
+                CHECK(m.qi_calls >= 1 && m.all_on_stack, "WmpConnectionPoint::Advise passed stack-local IID (calls=%d stack=%d)", m.qi_calls, m.all_on_stack);
+                ((IUnknown *)cp)->lpVtbl->Release((IUnknown *)cp);
+            }
+            ((IUnknown *)cpc)->lpVtbl->Release((IUnknown *)cpc);
+        }
+        ((IUnknown *)wmp)->lpVtbl->Release((IUnknown *)wmp);
+    }
 }
 
 /* ==================================================================
@@ -758,6 +857,37 @@ static void test_h19_dwrite_d3drm_gdi(void)
             }
             ((IUnknown *)fac)->lpVtbl->Release((IUnknown *)fac);
         }
+        /* R1 #2/#5: dwrite_run_advances stack-local IID_IDWriteFontFace1 + probe-before-alloc */
+        {
+            static const GUID IID_IDWriteFactory2_t = { 0x0439fc60, 0xca44, 0x4994, { 0x8d,0xee,0x3a,0x9a,0xf7,0xb7,0x32,0xec } };
+            DwObj *fac2 = NULL;
+            if (pCreate && pCreate(0, &IID_IDWriteFactory2_t, (IUnknown **)&fac2) == S_OK && fac2) {
+                typedef struct { void *s[20]; } FfVtbl;
+                FfVtbl ffvt;
+                for (int i = 0; i < 20; i++) ffvt.s[i] = (void *)mmt_stub;
+                ffvt.s[0] = (void *)sq_qi;
+                ffvt.s[1] = (void *)sq_addref;
+                ffvt.s[2] = (void *)sq_release;
+                StackQiMock mff;
+                mff.vt = (const StackQiMockVtbl *)&ffvt;
+                mff.qi_calls = 0; mff.all_on_stack = 1; mff.release_target = NULL;
+                typedef struct {
+                    void *fontFace; float fontEmSize; UINT32 glyphCount;
+                    const UINT16 *glyphIndices; const float *glyphAdvances;
+                    const void *glyphOffsets; BOOL isSideways; UINT32 bidiLevel;
+                } DwGlyphRun;
+                UINT16 g1[2] = { 1, 2 };
+                DwGlyphRun gr = { &mff, 16.0f, 2, g1, NULL, NULL, FALSE, 0 };
+                IUnknown *ana = NULL;
+                /* IDWriteFactory::CreateGlyphRunAnalysis is slot 23 */
+                (void)((HRESULT (WINAPI *)(void *, const DwGlyphRun *, float, const void *, int, int, float, float, void **))fac2->vt->s[23])(
+                    fac2, &gr, 1.0f, NULL, 0, 0, 0.0f, 0.0f, (void **)&ana);
+                if (ana) ana->lpVtbl->Release(ana);
+                if (mff.qi_calls > 0)
+                    CHECK(mff.all_on_stack, "dwrite_run_advances passed stack-local IID_IDWriteFontFace1");
+                ((IUnknown *)fac2)->lpVtbl->Release((IUnknown *)fac2);
+            }
+        }
     }
 
     /* d3drm: SetName > 4096 bytes & ReserveSpace OOM without abort */
@@ -785,7 +915,18 @@ static void test_h19_dwrite_d3drm_gdi(void)
                 /* IDirect3DRMMeshBuilder::ReserveSpace is slot 24: >0x1000000 artificial cap removed */
                 hr = ((HRESULT (WINAPI *)(void *, DWORD, DWORD, DWORD))mb->vt->s[24])(mb, 0, 0, 0x01000001u);
                 CHECK(hr == S_OK, "D3DRM::ReserveSpace(fc=0x01000001 > 0x1000000 cap) -> S_OK (got 0x%lx)", (unsigned long)hr);
+
+                /* SIB-FIFO-OPEN-2: MeshBuilder::Load (slot 11) rejects non-regular files (Z:\dev\zero) without hanging */
+                hr = ((HRESULT (WINAPI *)(void *, void *, void *, DWORD, void *, void *))mb->vt->s[11])(
+                    mb, (void *)"Z:\\dev\\zero", NULL, 0 /* D3DRMLOAD_FROMFILE */, NULL, NULL);
+                CHECK(hr == (HRESULT)0x88760314L, "SIB-FIFO-OPEN-2 MeshBuilder::Load(Z:\\dev\\zero) -> D3DRMERR_BADFILE (got 0x%lx)", (unsigned long)hr);
                 ((IUnknown *)mb)->lpVtbl->Release((IUnknown *)mb);
+            }
+            /* SIB-FIFO-OPEN-1: IDirect3DRM::LoadTexture (slot 23) rejects non-regular files (Z:\dev\zero) without hanging */
+            {
+                void *tex = NULL;
+                HRESULT hr = ((HRESULT (WINAPI *)(void *, const char *, void **))rm->vt->s[23])(rm, "Z:\\dev\\zero", &tex);
+                CHECK(hr == (HRESULT)0x88760314L && tex == NULL, "SIB-FIFO-OPEN-1 LoadTexture(Z:\\dev\\zero) -> D3DRMERR_BADFILE (got 0x%lx)", (unsigned long)hr);
             }
             ((IUnknown *)rm)->lpVtbl->Release((IUnknown *)rm);
         }

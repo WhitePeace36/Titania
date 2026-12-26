@@ -1172,7 +1172,7 @@ public:
         if (smp->GetSampleDuration(&d) < 0) d = 0;
         if (s->mode == Stream::PASS || s->mode == Stream::NONE) return pass(s, smp, t, d);
         UINT disc = 0;
-        if (!s->video && smp->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc) s->resync = true;
+        if (!s->video && smp->GetUINT32(StackGuid(MFSampleExtension_Discontinuity), &disc) >= 0 && disc) s->resync = true;
         tt::CallRefs refs;
         IMFMediaBuffer_ *b = nullptr;
         DWORD n = 0;
@@ -1207,11 +1207,11 @@ public:
         if (pkt && av.av_new_packet(pkt, (int)len) >= 0) {
             if (len) memcpy(pkt->data, p, len);
             UINT clean = 0;
-            if (!s->video || (smp->GetUINT32(MFSampleExtension_CleanPoint, &clean) >= 0 && clean)) pkt->flags |= AV_PKT_FLAG_KEY;
+            if (!s->video || (smp->GetUINT32(StackGuid(MFSampleExtension_CleanPoint), &clean) >= 0 && clean)) pkt->flags |= AV_PKT_FLAG_KEY;
             /* B-frames: the encoder's decode time (hardware MFTs set it), increasing; never after the PTS */
             UINT64 dt = 0;
             pkt->pts = av.av_rescale_q(t, TB_100NS, s->st->time_base);
-            pkt->dts = smp->GetUINT64(MFSampleExtension_DecodeTimestamp, &dt) >= 0 ? av.av_rescale_q((LONGLONG)dt, TB_100NS, s->st->time_base) : pkt->pts;
+            pkt->dts = smp->GetUINT64(StackGuid(MFSampleExtension_DecodeTimestamp), &dt) >= 0 ? av.av_rescale_q((LONGLONG)dt, TB_100NS, s->st->time_base) : pkt->pts;
             if (s->last_dts != AV_NOPTS_VALUE && pkt->dts <= s->last_dts) pkt->dts = s->last_dts + 1;
             if (pkt->pts < pkt->dts) pkt->pts = pkt->dts;
             s->last_dts = pkt->dts;
@@ -1238,7 +1238,7 @@ public:
         tt::CallRefs refs;
         IMF2DBuffer_ *b2 = nullptr;
         BYTE *scan0 = nullptr; LONG pitch = 0;
-        HRESULT qhr = b->QueryInterface(IID_IMF2DBuffer, (void **)&b2);
+        HRESULT qhr = b->QueryInterface(StackGuid(IID_IMF2DBuffer), (void **)&b2);
         if (qhr < 0) b2 = nullptr;
         if (b2) refs.hold(b2);
         bool locked2d = b2 && b2->Lock2D(&scan0, &pitch) >= 0;
@@ -1782,6 +1782,9 @@ public:
     }
     HRESULT WINAPI BeginWriting() override
     {
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         {
             tt::ScopedLock l(lock_);
             if (streams_.empty() || state_ != INITIAL) return MF_E_INVALIDREQUEST;

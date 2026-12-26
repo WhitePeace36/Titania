@@ -142,8 +142,10 @@ public:
         size_t cap = b_ ? b_->cap : 0;
         bool shared = b_ && __atomic_load_n(&b_->rc, __ATOMIC_ACQUIRE) > 1;
         if (need <= cap && !shared) return true;
-        size_t c = need > cap ? need : cap;
-        if (cap && c < cap + cap / 2) c = cap + cap / 2;
+        size_t min_c = need > n_ ? need : n_;
+        size_t c = min_c > cap ? min_c : cap;
+        size_t grow = 0;
+        if (cap && tt::checked_add(cap, cap / 2, &grow) && c < grow) c = grow;
         auto alloc_buf = [](size_t cnt) -> Buf * {
             size_t abytes = 0, total = 0;
             if (!tt::checked_mul(cnt, sizeof(T), &abytes) || !tt::checked_add(offsetof(Buf, a), abytes, &total)) return nullptr;
@@ -152,7 +154,7 @@ public:
             return q;
         };
         Buf *q = alloc_buf(c);
-        if (!q && c > need) { c = need; q = alloc_buf(c); }
+        if (!q && c > min_c) { c = min_c; q = alloc_buf(c); }
         if (!q) return false;
         if (n_) memcpy(q->a, b_->a, n_ * sizeof(T));
         size_t old_n = n_;

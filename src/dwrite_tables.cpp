@@ -468,6 +468,8 @@ static HRESULT dwrite_run_advances_into(const DWRITE_GLYPH_RUN_ *run, int measur
     size_t u_bytes = 0, i_bytes = 0;
     if (n && (!tt::checked_mul((size_t)n, sizeof(INT32), &u_bytes) || !tt::checked_mul((size_t)n, sizeof(UINT16), &i_bytes)))
         return E_OUTOFMEMORY;
+    if (n && run->glyphIndices && !tt_mem_readable(run->glyphIndices, i_bytes))
+        return E_INVALIDARG;
     auto *g_units = n ? (INT32 *)tt_heap_alloc(u_bytes, true) : nullptr;
     if (n && !g_units) return E_OUTOFMEMORY;
     tt::UnwindUndo u_undo(g_units, [](void *x) { if (x) tt_heap_free(x); });
@@ -503,13 +505,14 @@ HRESULT dwrite_run_advances(const DWRITE_GLYPH_RUN_ *run, int measuring, FLOAT p
     HRESULT hr = dwrite_run_advances_into(run, measuring, ppd, t, tmp);
     if (FAILED(hr)) return hr;
     size_t cb = 0;
-    if (tmp.size() && (!tt::checked_mul(tmp.size(), sizeof(FLOAT), &cb) || cb > SIZE_MAX / 2)) return E_OUTOFMEMORY;
+    if (tmp.size() && (tmp.size() > adv.max_size() || !tt::checked_mul(tmp.size(), sizeof(FLOAT), &cb))) return E_OUTOFMEMORY;
     if (tmp.size()) {
         void *probe = malloc(cb);
+        asm volatile("" : "+r"(probe) :: "memory");
         if (!probe) return E_OUTOFMEMORY;
         free(probe);
     }
-    adv.assign(tmp.begin(), tmp.end());
+    std::vector<FLOAT>(tmp.begin(), tmp.end()).swap(adv);
     return S_OK;
 }
 

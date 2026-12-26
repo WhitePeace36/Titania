@@ -3469,9 +3469,20 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
         size_t len = 0;
         if (!tt_peek_len(ws, &len) || len > (size_t)INT_MAX) return false;
         if (len == 0) { out.clear(); return true; }
-        char *u = tt_w2u(ws, (int)len);
+        size_t wbytes = 0;
+        if (!tt::checked_mul(len, sizeof(WCHAR), &wbytes)) return false;
+        std::unique_ptr<WCHAR, decltype(&free)> snap((WCHAR *)malloc(wbytes), free);
+        if (!snap || !tt_peek_copy(snap.get(), ws, wbytes)) return false;
+        char *u = tt_w2u(snap.get(), (int)len);
+        snap.reset();
         if (!u) return false;
-        out.assign(u);
+        size_t ulen = strlen(u);
+        if (ulen > out.max_size()) { free(u); return false; }
+        void *probe = malloc(ulen + 1);
+        asm volatile("" : "+r"(probe) :: "memory");
+        if (!probe) { free(u); return false; }
+        free(probe);
+        std::string(u, ulen).swap(out);
         free(u);
         return true;
     }
@@ -4905,13 +4916,11 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
         if (slen > (size_t)INT_MAX) return E_OUTOFMEMORY;
         size_t sbytes = 0;
         if (!tt::checked_mul(slen + 1, sizeof(WCHAR), &sbytes)) return E_OUTOFMEMORY;
-        WCHAR *scope_buf = (WCHAR *)malloc(sbytes);
+        std::unique_ptr<WCHAR, decltype(&free)> scope_buf((WCHAR *)malloc(sbytes), free);
         if (!scope_buf) return E_OUTOFMEMORY;
-        if (!tt_peek_copy(scope_buf, szScope, slen * sizeof(WCHAR))) { free(scope_buf); return E_INVALIDARG; }
-        scope_buf[slen] = 0;
-        char *u = tt_w2u(scope_buf, (int)slen);
-        std::basic_string<WCHAR> scope_snap(scope_buf, slen);
-        free(scope_buf);
+        if (!tt_peek_copy(scope_buf.get(), szScope, slen * sizeof(WCHAR))) return E_INVALIDARG;
+        scope_buf.get()[slen] = 0;
+        char *u = tt_w2u(scope_buf.get(), (int)slen);
         char *up = u ? tt_win_to_unix(u) : nullptr;
         free(u);
         uint8_t *buf = nullptr;
@@ -4933,7 +4942,7 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
                 &buf, &rd, CLDB_E_FILE_CORRUPT_);
             close(fd);
             if (ehr < 0) return ehr;
-        } else if (is_system_foundation_winmd(scope_snap.c_str())) {
+        } else if (is_system_foundation_winmd(scope_buf.get())) {
             buf = build_windows_foundation_winmd(&rd);
             if (!buf) return E_OUTOFMEMORY;
         } else {
@@ -4943,7 +4952,12 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
         if (!m) { free(buf); return E_OUTOFMEMORY; }
         m->image = buf;
         m->image_size = rd;
-        m->scope_name = std::move(scope_snap);
+        if (slen > m->scope_name.max_size()) { m->Release(); return E_OUTOFMEMORY; }
+        void *sprobe = malloc(sbytes);
+        asm volatile("" : "+r"(sprobe) :: "memory");
+        if (!sprobe) { m->Release(); return E_OUTOFMEMORY; }
+        free(sprobe);
+        std::basic_string<WCHAR>(scope_buf.get(), slen).swap(m->scope_name);
         if (!m->meta.parse(buf, rd)) { m->Release(); return CLDB_E_FILE_CORRUPT_; }
         HRESULT hr = m->QueryInterface(riid, (void **)ppIUnk);
         m->Release();

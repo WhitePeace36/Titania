@@ -3082,7 +3082,7 @@ UINT archive_u32(IMFAttributes_ *a, const GUID &k, UINT def)
     if (!a) return def;
     UINT v = 0;
     HRESULT hr;
-    { tt::AppCall app; hr = a->GetUINT32(k, &v); }
+    { tt::AppCall app; hr = a->GetUINT32(StackGuid(k), &v); }
     return hr >= 0 ? v : def;
 }
 

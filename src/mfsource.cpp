@@ -1479,7 +1479,7 @@ static T *wrapper_qi_opt(IMFByteStream_ *stream, const GUID &iid, size_t slots, 
 {
     T *p = nullptr;
     HRESULT qhr;
-    { tt::AppCall app; qhr = stream->QueryInterface(iid, (void **)&p); }
+    { tt::AppCall app; qhr = stream->QueryInterface(StackGuid(iid), (void **)&p); }
     if (qhr < 0 || !p || !tt_probe_com_iface(p, slots, true)) {
         if (qhr >= 0 && p && probe_com_slot(p, 2)) tt::com_release_safe(p);
         return nullptr;

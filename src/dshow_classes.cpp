@@ -413,11 +413,16 @@ static bool safe_read_wstr(const WCHAR *s, size_t max_chars, std::u16string *out
     size_t len = 0;
     if (!tt_peek_len(s, &len)) return false;
     if (!len) return true;
-    size_t bytes = 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    tt::TryBuf tb;
-    if (!tb.append(s, bytes)) return false;
-    out->assign((const char16_t *)tb.data(), len);
+    size_t bytes = 0, u16_alloc = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || len > out->max_size() ||
+        !tt::checked_mul(len + 1, sizeof(char16_t), &u16_alloc)) return false;
+    std::unique_ptr<WCHAR, decltype(&free)> tmp((WCHAR *)malloc(bytes), free);
+    if (!tmp || !tt_peek_copy(tmp.get(), s, bytes)) return false;
+    void *probe = malloc(u16_alloc);
+    asm volatile("" : "+r"(probe) :: "memory");
+    if (!probe) return false;
+    free(probe);
+    std::u16string((const char16_t *)tmp.get(), len).swap(*out);
     return true;
 }
 
@@ -8646,7 +8651,7 @@ IMediaSeeking_ *SeekingPassThruSeeking::upstream()
     HRESULT hr = p->ConnectedTo(&peer);
     if (hr < 0 || !peer) return nullptr;
     IMediaSeeking_ *ms = nullptr;
-    HRESULT qhr = peer->QueryInterface(IID_IMediaSeeking, (void **)&ms);
+    HRESULT qhr = peer->QueryInterface(StackGuid(IID_IMediaSeeking), (void **)&ms);
     peer->Release();
     return (qhr >= 0 && ms) ? ms : nullptr;
 }
@@ -11471,7 +11476,7 @@ public:
             if (!has_rc) { rc = { 0, 0, (LONG)w, (LONG)h }; has_rc = true; }
         } else {
             /* frames are copied through IDirectDrawSurface, whichever version the caller passed */
-            HRESULT qhr = pSurface->QueryInterface(IID_IDirectDrawSurface_AMS, (void **)&surf);
+            HRESULT qhr = pSurface->QueryInterface(StackGuid(IID_IDirectDrawSurface_AMS), (void **)&surf);
             if (qhr < 0 || !surf) return qhr < 0 ? qhr : E_NOINTERFACE;
             DDSD2_VMR desc{};
             desc.dwSize = kDdsdV1Size;
@@ -12016,7 +12021,7 @@ public:
                 pin->Release();
                 if (chr >= 0 && peer) {
                     IMediaSeeking_ *ms = nullptr;
-                    HRESULT qhr = peer->QueryInterface(IID_IMediaSeeking, (void **)&ms);
+                    HRESULT qhr = peer->QueryInterface(StackGuid(IID_IMediaSeeking), (void **)&ms);
                     peer->Release();
                     if (qhr >= 0 && ms) {
                         LONGLONG dur = 0;
@@ -12169,7 +12174,7 @@ IMediaSeeking_ *MediaStreamFilterSeeking::upstream()
         pin->Release();
         if (chr >= 0 && peer) {
             IMediaSeeking_ *ms = nullptr;
-            HRESULT qhr = peer->QueryInterface(IID_IMediaSeeking, (void **)&ms);
+            HRESULT qhr = peer->QueryInterface(StackGuid(IID_IMediaSeeking), (void **)&ms);
             peer->Release();
             if (qhr >= 0 && ms) return ms;
         }
@@ -12588,7 +12593,7 @@ public:
             s->Release();
             created_by_us = true;
         } else if (pStreamObject) {
-            if (pStreamObject->QueryInterface(IID_IAMMediaStream_, (void **)&raw_ams) < 0 || !raw_ams)
+            if (pStreamObject->QueryInterface(StackGuid(IID_IAMMediaStream_), (void **)&raw_ams) < 0 || !raw_ams)
                 return MS_E_PURPOSEID_;
             GUID sp{};
             if (raw_ams->GetInformation(&sp, nullptr) < 0 || sp != purpose) {
@@ -13437,7 +13442,7 @@ public:
             IPin_ *up = nullptr;
             if (in_->ConnectedTo(&up) >= 0 && up) {
                 IMediaSeeking_ *sk = nullptr;
-                if (up->QueryInterface(IID_IMediaSeeking, (void **)&sk) >= 0 && sk) {
+                if (up->QueryInterface(StackGuid(IID_IMediaSeeking), (void **)&sk) >= 0 && sk) {
                     LONGLONG cur = 0, stop = 0;
                     sk->GetPositions(&cur, &stop);
                     sk->Release();
@@ -18864,7 +18869,7 @@ public:
         GUID iid = iid_;
         tt::IUnknown *sink = nullptr;   /* L9: sink must support iid_ (or IDispatch for _WMPOCXEvents dispinterface) */
         HRESULT qhr;
-        { tt::AppCall app; qhr = pUnkSink->QueryInterface(iid, (void **)&sink); }
+        { tt::AppCall app; qhr = pUnkSink->QueryInterface(StackGuid(iid), (void **)&sink); }
         if (qhr < 0 || !sink) {
             if (!(iid == IID__WMPOCXEvents_)) return CONNECT_E_CANNOTCONNECT_;
             { tt::AppCall app; qhr = pUnkSink->QueryInterface(StackGuid(IID_IDispatch_), (void **)&sink); }
@@ -19616,18 +19621,21 @@ public:
         if (!tt_probe_com_slots(m, { 8, 9, 18, 19, 20 })) return E_INVALIDARG;
         auto free_bstr = [](void *x) { tt_SysFreeString(static_cast<BSTR>(x)); };
         BSTR bu = nullptr, bn = nullptr;
-        std::u16string u, n;
+        struct MediaStrs { std::u16string u, n; };
+        auto *ms = new (std::nothrow) MediaStrs();
+        if (!ms) return E_OUTOFMEMORY;
+        refs.hold(ms, [](void *x) { delete static_cast<MediaStrs *>(x); });
         {
             HRESULT uhr = E_FAIL;
             { tt::AppCall app; uhr = m->get_sourceURL(&bu); }
-            if (uhr == S_OK && bu) { refs.hold(bu, free_bstr); safe_read_wstr(bu, 4096, &u); refs.undo(bu); }
+            if (uhr == S_OK && bu) { refs.hold(bu, free_bstr); safe_read_wstr(bu, 4096, &ms->u); refs.undo(bu); }
             HRESULT nhr = E_FAIL;
             { tt::AppCall app; nhr = m->get_name(&bn); }
-            if (nhr == S_OK && bn) { refs.hold(bn, free_bstr); safe_read_wstr(bn, 4096, &n); refs.undo(bn); }
+            if (nhr == S_OK && bn) { refs.hold(bn, free_bstr); safe_read_wstr(bn, 4096, &ms->n); refs.undo(bn); }
         }
         /* Real Windows (Wine wmp/tests/media.c:540) returns a distinct IWMPMedia wrapper after
          * put_currentMedia(m), while repeated get_currentMedia calls share that cached object (M6). */
-        auto *copy = new (std::nothrow) WmpMediaImpl(u, n);
+        auto *copy = new (std::nothrow) WmpMediaImpl(ms->u, ms->n);
         if (!copy) return E_OUTOFMEMORY;
         refs.hold(copy, [](void *x) { static_cast<WmpMediaImpl *>(x)->Release(); });
         {
@@ -19662,12 +19670,13 @@ public:
         site = client_site_;
         old.swap(cur_media_);
         cur_media_.swap(next);
-        cur_media_url_ = u;
-        cur_media_name_ = std::move(n);
-        url_ = std::move(u);
+        cur_media_url_ = ms->u;
+        cur_media_name_ = std::move(ms->n);
+        url_ = std::move(ms->u);
         has_cur_media_ = true;
         open_state_ = 13;
         pthread_mutex_unlock(&lock_);
+        refs.undo(ms);
         old.reset();
         tt::IUnknown *site_raw = nullptr;
         if (!hold_shared(refs, std::move(site), &site_raw)) return E_OUTOFMEMORY;
