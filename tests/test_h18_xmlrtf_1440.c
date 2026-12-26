@@ -653,6 +653,67 @@ static void test_richedit_and_rtf_caps(void)
         free(rtf);
     }
 
+    /* 2d. R1 #4: TOM ITextFont::SetName > 256 WCHARs (300 chars) */
+    {
+        static const GUID kIID_ITextDocument =
+            { 0x8CC497C0, 0xA1DF, 0x11CE, { 0x80,0x98, 0x00,0xAA,0x00,0x47,0xBE,0x5D } };
+        typedef struct MyTomFontVtbl {
+            HRESULT (STDMETHODCALLTYPE *QI)(void *, REFIID, void **);
+            ULONG (STDMETHODCALLTYPE *AddRef)(void *);
+            ULONG (STDMETHODCALLTYPE *Release)(void *);
+            void *disp[4]; /* 3..6 */
+            void *pad0[29]; /* 7..35: GetDuplicate..SetLanguageID */
+            HRESULT (STDMETHODCALLTYPE *GetName)(void *, BSTR *); /* 36 */
+            HRESULT (STDMETHODCALLTYPE *SetName)(void *, BSTR);   /* 37 */
+        } MyTomFontVtbl;
+        typedef struct MyTomRangeVtbl {
+            HRESULT (STDMETHODCALLTYPE *QI)(void *, REFIID, void **);
+            ULONG (STDMETHODCALLTYPE *AddRef)(void *);
+            ULONG (STDMETHODCALLTYPE *Release)(void *);
+            void *disp[4]; /* 3..6 */
+            void *pad0[11]; /* 7..17: GetText..SetEnd */
+            HRESULT (STDMETHODCALLTYPE *GetFont)(void *, void **); /* 18 */
+        } MyTomRangeVtbl;
+        typedef struct MyTomDocVtbl {
+            HRESULT (STDMETHODCALLTYPE *QI)(void *, REFIID, void **);
+            ULONG (STDMETHODCALLTYPE *AddRef)(void *);
+            ULONG (STDMETHODCALLTYPE *Release)(void *);
+            void *disp[4]; /* 3..6 */
+            void *pad0[17]; /* 7..23: GetName..Redo */
+            HRESULT (STDMETHODCALLTYPE *Range)(void *, LONG, LONG, void **); /* 24 */
+        } MyTomDocVtbl;
+        IUnknown *ole = NULL;
+        SendMessageW(hwnd, EM_GETOLEINTERFACE, 0, (LPARAM)&ole);
+        if (ole) {
+            struct { const MyTomDocVtbl *v; } *td = NULL;
+            if (SUCCEEDED(IUnknown_QueryInterface(ole, &kIID_ITextDocument, (void **)&td)) && td) {
+                SetWindowTextW(hwnd, L"Hello");
+                struct { const MyTomRangeVtbl *v; } *rng = NULL;
+                if (SUCCEEDED(td->v->Range(td, 0, 5, (void **)&rng)) && rng) {
+                    struct { const MyTomFontVtbl *v; } *fnt = NULL;
+                    if (SUCCEEDED(rng->v->GetFont(rng, (void **)&fnt)) && fnt) {
+                        WCHAR lname[301];
+                        for (int i = 0; i < 300; i++) lname[i] = L'F';
+                        lname[300] = 0;
+                        BSTR bn = SysAllocString(lname);
+                        HRESULT shr = fnt->v->SetName(fnt, bn);
+                        SysFreeString(bn);
+                        BSTR got_n = NULL;
+                        HRESULT ghr = fnt->v->GetName(fnt, &got_n);
+                        CHECK(shr == S_OK && ghr == S_OK && got_n != NULL && SysStringLen(got_n) == 300,
+                              "TOM ITextFont::SetName 300-char failed: shr=0x%08lx ghr=0x%08lx len=%u",
+                              (unsigned long)shr, (unsigned long)ghr, got_n ? SysStringLen(got_n) : 0u);
+                        if (got_n) SysFreeString(got_n);
+                        fnt->v->Release(fnt);
+                    }
+                    rng->v->Release(rng);
+                }
+                td->v->Release(td);
+            }
+            IUnknown_Release(ole);
+        }
+    }
+
     DestroyWindow(hwnd);
 }
 
@@ -1218,6 +1279,94 @@ static void test_winspool_ext_caps(void)
             free(dst);
         }
     }
+
+    /* 5f. R1 #4: ConfigurePortW > 32768-char port name accepted (returns ERROR_NOT_SUPPORTED, not ERROR_INVALID_PARAMETER) */
+    {
+        typedef BOOL (WINAPI *cfgp_t)(LPWSTR, HWND, LPWSTR);
+        cfgp_t pCfg = (cfgp_t)GetProcAddress(hws, "ConfigurePortW");
+        if (pCfg) {
+            const size_t n = 40000;
+            WCHAR *pname = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
+            for (size_t i = 0; i < n; i++) pname[i] = L'P';
+            pname[n] = 0;
+            SetLastError(0);
+            BOOL ok = pCfg(NULL, NULL, pname);
+            DWORD err = GetLastError();
+            CHECK(!ok && err == ERROR_NOT_SUPPORTED,
+                  "ConfigurePortW 40000-char port expected ERROR_NOT_SUPPORTED (50), got ok=%d err=%lu",
+                  (int)ok, (unsigned long)err);
+            free(pname);
+        }
+    }
+}
+
+/* R1 #1: Fresh thread with minimal initial stack commit (4 KiB guard page live) calling
+ * SetPrinterDataExW and ShellLink PersistFile::Load must never skip over the stack guard page. */
+static DWORD WINAPI fresh_stack_worker(LPVOID arg)
+{
+    const WCHAR *lnk_path = (const WCHAR *)arg;
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+
+    HMODULE hws = GetModuleHandleW(L"winspool.drv");
+    typedef BOOL (WINAPI *op_t)(LPWSTR, HANDLE *, void *);
+    typedef BOOL (WINAPI *cp_t)(HANDLE);
+    typedef DWORD (WINAPI *set_t)(HANDLE, LPCWSTR, LPCWSTR, DWORD, LPBYTE, DWORD);
+    typedef DWORD (WINAPI *del_t)(HANDLE, LPCWSTR, LPCWSTR);
+    op_t pOpen = (op_t)GetProcAddress(hws, "OpenPrinterW");
+    cp_t pClose = (cp_t)GetProcAddress(hws, "ClosePrinter");
+    set_t pSet = (set_t)GetProcAddress(hws, "SetPrinterDataExW");
+    del_t pDel = (del_t)GetProcAddress(hws, "DeletePrinterDataExW");
+    HANDLE hp = NULL;
+    if (pOpen && pOpen((LPWSTR)L"Microsoft Print to PDF", &hp, NULL) && hp) {
+        BYTE *b = (BYTE *)malloc(128u * 1024u);
+        memset(b, 0x7E, 128u * 1024u);
+        DWORD rc = pSet(hp, L"H18Guard", L"StkVal", REG_BINARY, b, 128u * 1024u);
+        CHECK(rc == ERROR_SUCCESS, "fresh-stack SetPrinterDataExW failed rc=%lu", (unsigned long)rc);
+        if (pDel) pDel(hp, L"H18Guard", L"StkVal");
+        free(b);
+        pClose(hp);
+    }
+
+    IShellLinkW *sl = NULL;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&sl)) && sl) {
+        IPersistFile *pf = NULL;
+        if (SUCCEEDED(IShellLinkW_QueryInterface(sl, &IID_IPersistFile, (void **)&pf)) && pf) {
+            HRESULT hr = IPersistFile_Load(pf, lnk_path, STGM_READ);
+            CHECK(hr == S_OK, "fresh-stack ShellLink PersistFile::Load failed hr=0x%08lx", (unsigned long)hr);
+            IPersistFile_Release(pf);
+        }
+        IShellLinkW_Release(sl);
+    }
+
+    CoUninitialize();
+    return 0;
+}
+
+static void test_fresh_stack_guard_page(void)
+{
+    static const BYTE clsid_sl[16] = { 0x01,0x14,0x02,0x00,0x00,0x00,0x00,0x00,0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 };
+    BYTE lnk[80] = { 0 };
+    wr32_le(lnk + 0, 0x4C);
+    memcpy(lnk + 4, clsid_sl, 16);
+    WCHAR tmpdir[MAX_PATH] = { 0 }, path[MAX_PATH] = { 0 };
+    GetTempPathW(MAX_PATH, tmpdir);
+    swprintf(path, MAX_PATH, L"%sh18_guard_%lu.lnk", tmpdir, (unsigned long)GetCurrentProcessId());
+    HANDLE hf = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf != INVALID_HANDLE_VALUE) {
+        DWORD wr = 0;
+        WriteFile(hf, lnk, sizeof(lnk), &wr, NULL);
+        CloseHandle(hf);
+        HANDLE th = CreateThread(NULL, 4096, fresh_stack_worker, path, 0, NULL);
+        CHECK(th != NULL, "CreateThread fresh_stack_worker");
+        if (th) {
+            DWORD w = WaitForSingleObject(th, 5000);
+            DWORD ec = 0xDEADu;
+            GetExitCodeThread(th, &ec);
+            CHECK(w == WAIT_OBJECT_0 && ec == 0, "fresh_stack_worker w=%lu ec=0x%lx", (unsigned long)w, (unsigned long)ec);
+            CloseHandle(th);
+        }
+        DeleteFileW(path);
+    }
 }
 
 int main(void)
@@ -1230,6 +1379,7 @@ int main(void)
     test_mshtml_style_and_location_caps();
     test_shelllink_caps();
     test_winspool_ext_caps();
+    test_fresh_stack_guard_page();
 
     CoUninitialize();
     if (g_fail) {

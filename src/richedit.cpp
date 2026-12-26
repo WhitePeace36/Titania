@@ -5806,9 +5806,9 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
     HRESULT WINAPI SetName(WCHAR *v) override
     {
         if (!live()) return E_CO_RELEASED;
-        std::u16string nm;
-        if (!v || !tt_read_guest_wstr(v, nm, 256, false)) return E_INVALIDARG;
-        cf.face = intern(nm);
+        size_t n = 0;
+        if (!v || !tt_peek_len(v, &n)) return E_INVALIDARG;
+        cf.face = intern(std::u16string((const char16_t *)v, n));
         commit(TF_NAME);
         return S_OK;
     }
@@ -7031,7 +7031,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         if (!tt_peek_len(bstr, &plen)) return E_INVALIDARG;
         if (!plen) return S_FALSE;
         int n = len(ed);
-        if ((int)plen > n) return S_FALSE;
+        if (n < 0 || plen > (size_t)n) return S_FALSE;
         LONG lo, hi; get_bounds(lo, hi);
         bool mcase = (flags & 4 /* tomMatchCase */) != 0;
         bool mword = (flags & 2 /* tomMatchWord */) != 0;

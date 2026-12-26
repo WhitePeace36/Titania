@@ -130,16 +130,30 @@ struct ext_packer {
     DWORD cb;
     size_t need;
     bool wide;
-    ext_packer(void *b, DWORD n, size_t structs, bool w) : buf((uint8_t *)b), cb(n), need(structs), wide(w) {}
-    bool fits() const { return buf && need <= cb; }
+    bool overflow = false;
+    ext_packer(void *b, DWORD n, size_t structs, bool w)
+        : buf((uint8_t *)b), cb(n), need(structs), wide(w), overflow(structs > (size_t)UINT32_MAX) {}
+    bool fits() const { return !overflow && buf && need <= cb; }
+    bool align_add(size_t align_mask, size_t add, size_t *off_out)
+    {
+        size_t off = 0, next = 0;
+        if (overflow || !tt::checked_add(need, align_mask, &off)) { overflow = true; return false; }
+        off &= ~align_mask;
+        if (!tt::checked_add(off, add, &next) || next > (size_t)UINT32_MAX) { overflow = true; return false; }
+        need = next;
+        *off_out = off;
+        return true;
+    }
     /* the A functions report and need the W layout's size, as winspool.cpp's packer */
     void *str(const tt_wstr &s)
     {
-        size_t off = need + (need & 1), n = (s.size() + 1) * 2;
+        size_t n = 0;
+        if (s.size() == SIZE_MAX || !tt::checked_mul<size_t>(s.size() + 1, 2, &n)) { overflow = true; return nullptr; }
         std::string a;
         if (!wide) a = tt_ws_to_acp(s);
-        need = off + (a.size() + 1 > n ? a.size() + 1 : n);
-        if (!fits()) return nullptr;
+        size_t add = (a.size() + 1 > n) ? (a.size() + 1) : n;
+        size_t off = 0;
+        if (!align_add(1, add, &off) || !fits()) return nullptr;
         if (wide) memcpy(buf + off, s.c_str(), n);
         else memcpy(buf + off, a.c_str(), a.size() + 1);
         return buf + off;
@@ -147,19 +161,17 @@ struct ext_packer {
     void *str_opt(const tt_wstr &s) { return s.empty() ? nullptr : str(s); }
     void *blob(const void *data, size_t len)
     {
-        size_t off = (need + sizeof(void *) - 1) & ~(sizeof(void *) - 1);
-        need = off + len;
-        if (!fits()) return nullptr;
+        size_t off = 0;
+        if (!align_add(sizeof(void *) - 1, len, &off) || !fits()) return nullptr;
         if (len && data) memcpy(buf + off, data, len);
         return buf + off;
     }
     void *devmode(const tt_devmodew *dm)
     {
         if (!dm) return nullptr;
-        size_t off = (need + sizeof(void *) - 1) & ~(sizeof(void *) - 1);
+        size_t off = 0;
         size_t n = wide ? sizeof(tt_devmodew) : sizeof(tt_devmodea);
-        need = off + sizeof(tt_devmodew);
-        if (!fits()) return nullptr;
+        if (!align_add(sizeof(void *) - 1, sizeof(tt_devmodew), &off) || !fits()) return nullptr;
         if (wide) memcpy(buf + off, dm, n);
         else { tt_devmodea a; tt_devmode_w_to_a(dm, &a); memcpy(buf + off, &a, n); }
         return buf + off;
@@ -944,15 +956,15 @@ static BOOL configure_port_impl(const WCHAR *server, HWND hwnd, const WCHAR *por
 {
     (void)hwnd;
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
-    std::u16string port_copy;
-    if (!port || !tt_read_guest_wstr(port, port_copy) || port_copy.empty()) {
+    tt_wstr wport;
+    if (!read_wstr_nonempty(port, wport)) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
     s.init_defaults_locked();
-    for (const auto &p : s.ports) if (tt_ws_same_name(p.name, (const WCHAR *)port_copy.c_str())) return TRUE;
+    for (const auto &p : s.ports) if (tt_ws_same_name(p.name, wport.c_str())) return TRUE;
     tt_set_last_error(ERR_NOT_SUPPORTED_);
     return FALSE;
 }
@@ -2033,13 +2045,17 @@ static DWORD set_printer_data_ex_impl(HANDLE hp, const WCHAR *key, const WCHAR *
     if (cb) {
         RegBuf *staged = new (std::nothrow) RegBuf();
         if (!staged) return ERR_NOT_ENOUGH_MEM_;
-        uint8_t chunk[65536];
+        uint8_t stack_chunk[2048];
+        uint8_t *heap_chunk = cb > sizeof(stack_chunk) ? (uint8_t *)malloc(65536) : nullptr;
+        uint8_t *chunk = heap_chunk ? heap_chunk : stack_chunk;
+        size_t chunk_sz = heap_chunk ? 65536 : sizeof(stack_chunk);
         for (size_t off = 0; off < cb; ) {
-            size_t take = (cb - off) > sizeof(chunk) ? sizeof(chunk) : (cb - off);
-            if (!tt_peek_copy(chunk, data + off, take)) { staged->unpin(); return ERR_INVALID_PARAM_; }
-            if (!staged->buf.append(chunk, take)) { staged->unpin(); return ERR_NOT_ENOUGH_MEM_; }
+            size_t take = (cb - off) > chunk_sz ? chunk_sz : (cb - off);
+            if (!tt_peek_copy(chunk, data + off, take)) { free(heap_chunk); staged->unpin(); return ERR_INVALID_PARAM_; }
+            if (!staged->buf.append(chunk, take)) { free(heap_chunk); staged->unpin(); return ERR_NOT_ENOUGH_MEM_; }
             off += take;
         }
+        free(heap_chunk);
         if (!wide && (type == 1 /* REG_SZ */ || type == 2 /* REG_EXPAND_SZ */)) {
             RegBuf *conv = new (std::nothrow) RegBuf();
             if (!conv) { staged->unpin(); return ERR_NOT_ENOUGH_MEM_; }
@@ -2292,7 +2308,10 @@ static DWORD enum_printer_data_ex_impl(HANDLE hp, const WCHAR *key, void *buf, D
             }
             if (!key_found) return ERR_FILE_NOT_FOUND_;
             if (items.empty()) return ERR_SUCCESS_;
-            ext_packer pk(buf, cb, sizeof(printer_enum_values_) * items.size(), wide);
+            size_t structs_sz = 0;
+            if (!tt::checked_mul<size_t>(sizeof(printer_enum_values_), items.size(), &structs_sz))
+                return ERR_NOT_ENOUGH_MEM_;
+            ext_packer pk(buf, cb, structs_sz, wide);
             for (size_t i = 0; i < items.size(); i++) {
                 bool w = pk.fits();
                 printer_enum_values_ ev = {};
@@ -2320,6 +2339,7 @@ static DWORD enum_printer_data_ex_impl(HANDLE hp, const WCHAR *key, void *buf, D
                 }
                 if (w && pk.fits()) memcpy(pk.buf + i * sizeof(printer_enum_values_), &ev, sizeof ev);
             }
+            if (pk.overflow) return ERR_NOT_ENOUGH_MEM_;
             *needed = (DWORD)pk.need;
             if (!pk.fits()) return ERR_MORE_DATA_;
             *count = (DWORD)items.size();
@@ -2670,7 +2690,7 @@ static BOOL xcv_data_impl(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWORD cbI
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
     bool is_port_valid = xcv_name_eq(dataName, u"PortIsValid");
-    /* PortIsValid ignores cbIn and bounds-probes inData via tt_safe_wcsnlen below. */
+    /* PortIsValid ignores cbIn and bounds-probes inData via tt_peek_len below. */
     if (!is_port_valid && cbIn && (!inData || !tt_probe_read_range(inData, cbIn, &st))) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
@@ -3355,12 +3375,12 @@ WINAPI BOOL localui_add_port(LPCWSTR srv, HWND hwnd, LPCWSTR monitor, LPWSTR *ou
 WINAPI BOOL localui_configure_port(LPCWSTR srv, HWND hwnd, LPCWSTR port)
 {
     if (!is_local_server(srv)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
-    std::u16string port_copy;
-    if (!port || !tt_read_guest_wstr(port, port_copy) || port_copy.empty()) {
+    tt_wstr wport;
+    if (!read_wstr_nonempty(port, wport)) {
         tt_set_last_error(ERR_UNKNOWN_PORT_);
         return FALSE;
     }
-    BOOL r = configure_port_impl(srv, hwnd, (const WCHAR *)port_copy.c_str());
+    BOOL r = configure_port_impl(srv, hwnd, wport.c_str());
     if (!r && tt_get_last_error() == ERR_NOT_SUPPORTED_) tt_set_last_error(ERR_UNKNOWN_PORT_);
     return r;
 }

@@ -755,7 +755,7 @@ HRESULT WINAPI PersistFile::Load(const WCHAR *name, DWORD mode)
     HANDLE h = create(given.c_str(), 0x80000000 /* GENERIC_READ */, 3 /* FILE_SHARE_READ | WRITE */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (h == (HANDLE)(LONG_PTR)-1) return HR_WIN32(last_error());
     tt::TryBuf buf;
-    uint8_t chunk[16384];
+    uint8_t chunk[2048];
     DWORD got = 0;
     while (read(h, chunk, sizeof chunk, &got, nullptr) && got) {
         if (!buf.append(chunk, got)) { close(h); return E_OUTOFMEMORY; }
