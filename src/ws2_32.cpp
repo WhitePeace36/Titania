@@ -993,16 +993,29 @@ static inline uint32_t rel_next_epoch()
     __atomic_store_n(&rel_epoch, ep, __ATOMIC_SEQ_CST);
     return ep;
 }
+/* SIB-SIGQ-4: clear reactor_kicked only when SIG_SOCKWAKE is actually delivered to this reactor thread. */
+void tt_ws2_iowake_on_reactor(void)
+{
+    uint8_t slot = reactor_slot;
+    if (slot) __atomic_and_fetch(&reactor_kicked, ~(1u << (slot - 1u)), __ATOMIC_SEQ_CST);
+}
 static void wake_sleeping_reactors(uint32_t wake_mask)
 {
-    uint32_t kick = wake_mask & ~__atomic_fetch_or(&reactor_kicked, wake_mask, __ATOMIC_ACQ_REL);
+    uint32_t kick = wake_mask & ~__atomic_fetch_or(&reactor_kicked, wake_mask, __ATOMIC_SEQ_CST);
     if (!kick) return;
     pid_t pid = getpid();
     for (int j = 0; j < REACTOR_THREADS; j++) {
         if (!(kick & (1u << j))) continue;
         pid_t tid = __atomic_load_n(&reactor_tid[j], __ATOMIC_ACQUIRE);
-        if (!tid || syscall(SYS_tgkill, pid, tid, SIG_SOCKWAKE) != 0)
-            __atomic_and_fetch(&reactor_kicked, ~(1u << j), __ATOMIC_RELEASE);
+        bool sent = false;
+        if (tid) {
+            for (int tries = 0; tries < 8; tries++) {
+                if (syscall(SYS_tgkill, pid, tid, SIG_SOCKWAKE) == 0) { sent = true; break; }
+                if (errno != EAGAIN) break;
+                syscall(SYS_sched_yield);
+            }
+        }
+        if (!sent) __atomic_and_fetch(&reactor_kicked, ~(1u << j), __ATOMIC_RELEASE);
     }
 }
 static void rel_quiescent(int id, uint32_t *my_ep)
@@ -1079,15 +1092,11 @@ static void *reactor(void *arg)
         if (__builtin_expect(__atomic_load_n(&rel_pending, __ATOMIC_SEQ_CST) &&
                              my_rel_epoch != __atomic_load_n(&rel_epoch, __ATOMIC_SEQ_CST), 0)) {
             __atomic_and_fetch(&reactor_sleeping, ~(1u << id), __ATOMIC_SEQ_CST);
-            if (__builtin_expect(__atomic_load_n(&reactor_kicked, __ATOMIC_ACQUIRE) & (1u << id), 0))
-                __atomic_and_fetch(&reactor_kicked, ~(1u << id), __ATOMIC_SEQ_CST);
             rel_quiescent(id, &my_rel_epoch);
             continue;
         }
         int n = epoll_pwait(ep_fd, evs, 16, wait, open_mask);
         __atomic_and_fetch(&reactor_sleeping, ~(1u << id), __ATOMIC_SEQ_CST);
-        if (__builtin_expect(__atomic_load_n(&reactor_kicked, __ATOMIC_ACQUIRE) & (1u << id), 0))
-            __atomic_and_fetch(&reactor_kicked, ~(1u << id), __ATOMIC_SEQ_CST);
         if (n < 0) {   /* keep serving: a dead reactor left every queued OVERLAPPED pending for good */
             if (errno != EINTR) {
                 TT_TRACE("winsock reactor: epoll_wait failed: errno %d\n", errno);
@@ -1763,11 +1772,22 @@ void tt_ws2::udp_recverr(int fd, int family, bool on)
     if (family == AF_INET6) setsockopt(fd, IPPROTO_IPV6, IPV6_RECVERR, &v, sizeof v);
     if (!on) udp_errq_take(fd, 0);
 }
+extern bool tt_iowake_kick(tt_thread *t);
+extern void tt_iowake_drain(tt_thread *t);
+static void wake_waiter(const sock_waiter *w)
+{
+    if (w->t) { tt_iowake_kick(w->t); return; }
+    pid_t pid = getpid();
+    for (int tries = 0; tries < 8; tries++) {
+        if (syscall(SYS_tgkill, pid, w->tid, SIG_SOCKWAKE) == 0 || errno != EAGAIN) break;
+        syscall(SYS_sched_yield);
+    }
+}
 /* a send took the reset that receives wait for: the kernel wakes nobody for it any more. locked: s->m held */
 static __attribute__((noinline, cold)) void udp_reset_wake(tt_sock *s, bool locked)
 {
     const int err = errno;
-    { tt::ScopedLock l(s->wm); for (sock_waiter *w = s->waiters; w; w = w->next) syscall(SYS_tgkill, getpid(), w->tid, SIG_SOCKWAKE); }
+    { tt::ScopedLock l(s->wm); for (sock_waiter *w = s->waiters; w; w = w->next) wake_waiter(w); }
     if (!locked) pthread_mutex_lock(&s->m);
     if (!s->closed && s->in_epoll && (s->armed & EPOLLIN)) {   /* the reactor looks after the queue: a datagram socket is writable (process) */
         epoll_event e = {}; e.data.ptr = s; e.events = s->armed | EPOLLOUT | EPOLLONESHOT;
@@ -3559,13 +3579,16 @@ tt_object *tt_ws2::sock_create(int fd, int family, int type, int proto)
     s->provider = true;
     return o;
 }
+extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
 SOCKET tt_ws2::sock_publish(tt_object *o, bool inherit, tt::Ref *keep)
 {
     if (keep) {
         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
         *keep = tt::Ref(o);
     }
-    HANDLE h = tt_handle_alloc_access(o, 0x0016019Fu /* FILE_GENERIC_READ | FILE_GENERIC_WRITE | WRITE_DAC */);
+    /* SIB-H17HR-9: install OBJ_INHERIT (bit 0) and WSA socket tag (bit 2 = 4u) atomically before publication. */
+    HANDLE h = tt_handle_alloc_flags_access(o, (uint8_t)((inherit ? 1u : 0u) | 4u),
+                                            0x0016019Fu /* FILE_GENERIC_READ | FILE_GENERIC_WRITE | WRITE_DAC */);
     if (!h) {
         o->u.file.fd = -1;   /* caller closes fd on INVALID_SOCKET */
         if (keep) *keep = tt::Ref();
@@ -3573,8 +3596,6 @@ SOCKET tt_ws2::sock_publish(tt_object *o, bool inherit, tt::Ref *keep)
         set_wsa(WSAEMFILE);
         return INVALID_SOCKET;
     }
-    if (inherit) tt_handle_set_flags(h, 1, 1);   /* sockets are inheritable unless WSA_FLAG_NO_HANDLE_INHERIT */
-    wsa_handle_register((SOCKET)h);
     return (SOCKET)h;
 }
 
@@ -3942,13 +3963,14 @@ const sigset_t *tt_ws2::sockwake_open_mask()
 void tt_ws2::abort_waiters_locked(tt_sock *s)
 {
     tt::ScopedLock l(s->wm);
-    for (sock_waiter *w = s->waiters; w; w = w->next) { __atomic_store_n(&w->aborted, true, __ATOMIC_RELEASE); syscall(SYS_tgkill, getpid(), w->tid, SIG_SOCKWAKE); }
+    for (sock_waiter *w = s->waiters; w; w = w->next)
+        if (!__atomic_exchange_n(&w->aborted, true, __ATOMIC_ACQ_REL)) wake_waiter(w);
 }
 /* the waiters for the queue behind this flag look again */
 __attribute__((noinline, cold)) void tt_ws2::queue_kick(tt_sock *s, const uint32_t *waiting)
 {
     tt::ScopedLock l(s->wm);
-    for (sock_waiter *w = s->waiters; w; w = w->next) if (w->queue == waiting) syscall(SYS_tgkill, getpid(), w->tid, SIG_SOCKWAKE);
+    for (sock_waiter *w = s->waiters; w; w = w->next) if (w->queue == waiting) wake_waiter(w);
 }
 /* registers w to sleep on fd, the caller's (an sref's) descriptor; -1 (errno EINTR) when the socket
  * was closed or moved to another descriptor (TF_REUSE_SOCKET) since: the caller's I/O would go to the
@@ -4014,7 +4036,7 @@ struct SockWaitCancelCtx {
 void sock_wait_q_cancel(void *p)
 {
     auto *c = (SockWaitCancelCtx *)p;
-    if (c->me) __atomic_store_n(&c->me->sock_wait, 0, __ATOMIC_RELAXED);
+    if (c->me) __atomic_and_fetch(&c->me->sock_wait, ~1u, __ATOMIC_RELEASE);
     tt_ws2::waiter_remove(c->s, c->w);
     if (c->has_sio && c->w->t) tt_sio_drop(c->w->t);
     if (c->in_blocking_ptr) *c->in_blocking_ptr = false;
@@ -4069,6 +4091,7 @@ bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool 
                 timespec one = { 0, timeout_ns == 0 ? 0 : 1000000 };
                 r = ppoll(&p, 1, &one, open);
                 waiter_remove(s, &w);
+                if (w.t && (__atomic_load_n(&w.t->sock_wait, __ATOMIC_ACQUIRE) & 2u)) tt_iowake_drain(w.t);
             }
             if (__atomic_load_n(&w.aborted, __ATOMIC_ACQUIRE)) { errno = EINTR; break; }
             if (r > 0 && !udp_err_nothing(s, p, ev)) { ok = true; break; }
@@ -4108,12 +4131,13 @@ bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool 
                 ts = { (time_t)sec, (long)(left % 1000000000LL) };
                 tp = &ts;
             }
-            if (me) __atomic_store_n(&me->sock_wait, 1, __ATOMIC_SEQ_CST);
+            if (me) __atomic_or_fetch(&me->sock_wait, 1u, __ATOMIC_SEQ_CST);
             if (me && tt_apc_due(me)) { timespec z = {}; r = ppoll(&p, 1, &z, open); if (!r) { r = -1; errno = EINTR; } }   /* ready wins over APCs */
             else { tt_known_wait known; r = ppoll(&p, 1, tp, open); }
             e = errno;
-            if (me) __atomic_store_n(&me->sock_wait, 0, __ATOMIC_RELAXED);
+            if (me) __atomic_and_fetch(&me->sock_wait, ~1u, __ATOMIC_RELEASE);
             waiter_remove(s, &w);
+            if (w.t && (__atomic_load_n(&w.t->sock_wait, __ATOMIC_ACQUIRE) & 2u)) tt_iowake_drain(w.t);
         }
         if (__atomic_load_n(&w.aborted, __ATOMIC_ACQUIRE)) { errno = EINTR; return false; }
         if (r > 0) { if (!udp_err_nothing(s, p, ev)) return true; }
@@ -4157,8 +4181,8 @@ int tt_ws2::wait_queue(sref &r, bool read, DWORD ms, bool alertable, bool mind_s
 /* the kick for a thread in a Winsock wait that got a user APC (sync.cpp tt_queue_apc) */
 void tt_sock_apc_kick(tt_thread *t)
 {
-    pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
-    if (tid) syscall(SYS_tgkill, getpid(), tid, SIG_SOCKWAKE);
+    if (!(__atomic_load_n(&t->sock_wait, __ATOMIC_ACQUIRE) & 1u)) return;
+    tt_iowake_kick(t);
 }
 /* blocking or non-blocking receive into an iovec list. MSG_WAITALL: what comes first, as without it; the caller goes on */
 ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool force_block)

@@ -16006,3 +16006,8 @@ src/version.cpp           ^test_aion2_dbgcore_1440\b
 src/actctx.cpp            ^test_aion2_dbgcore_1440\b
 src/com_runtime.cpp       ^test_aion2_dbgcore_1440\b
 src/ntdll_ldr.cpp         ^test_aion2_dbgcore_1440\b
+# test_sigq_iocp_1440: Wave 2 SIG_IOWAKE/SIG_SOCKWAKE SigQ coalescing + H17E-1/5/8 + SIB-H17HR-9/10
+src/iocp.cpp                         ^test_sigq_iocp_1440\b
+src/ws2_32.cpp                       ^test_sigq_iocp_1440\b
+src/ws2_32_sock.cpp                  ^test_sigq_iocp_1440\b
+tests/test_sigq_iocp_1440.c          ^test_sigq_iocp_1440\b

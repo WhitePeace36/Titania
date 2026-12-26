@@ -2513,12 +2513,14 @@ static int poll_sockets(pollfd *p, sref *refs, size_t n, int64_t timeout_ns, boo
             if (pend) { unregister(n); r = 0; break; }
             timespec ts;
             timespec *tp = rem_ts(ts);
-            __atomic_store_n(&me->sock_wait, 1, __ATOMIC_SEQ_CST);
+            extern void tt_iowake_drain(tt_thread *t);
+            __atomic_or_fetch(&me->sock_wait, 1u, __ATOMIC_SEQ_CST);
             if (__atomic_load_n(&me->apcs, __ATOMIC_SEQ_CST)) { timespec z = {}; r = ppoll(p, n, &z, open); if (!r) { r = -1; errno = EINTR; } }   /* ready wins over APCs */
             else { tt_known_wait known; r = ppoll(p, n, tp, open); }
             int e = errno;
-            __atomic_store_n(&me->sock_wait, 0, __ATOMIC_RELAXED);
+            __atomic_and_fetch(&me->sock_wait, ~1u, __ATOMIC_RELEASE);
             unregister(n);   /* before APCs run: they may close a socket or end the thread */
+            if (__atomic_load_n(&me->sock_wait, __ATOMIC_ACQUIRE) & 2u) tt_iowake_drain(me);
             bool aborted = false;
             for (size_t i = 0; i < n; i++) if (sk(i) && __atomic_load_n(&w[i].aborted, __ATOMIC_ACQUIRE)) aborted = true;
             if (aborted) { r = 0; break; }

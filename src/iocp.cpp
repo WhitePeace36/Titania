@@ -1603,8 +1603,21 @@ extern void tt_ws2_psn_on_dequeue(tt_object *port, const tt_psn_deq_entry *entri
 static WINAPI __attribute__((noinline, cold)) void ms_psn_pre_dequeue(tt_object *o) { tt_ws2_psn_pre_dequeue(o); }
 static WINAPI __attribute__((noinline, cold)) void ms_psn_on_dequeue(tt_object *o, const packet *pk, size_t n)
 {
-    tt_psn_deq_entry e[64];
-    if (n > 64) n = 64;
+    tt_psn_deq_entry stk[64];
+    std::unique_ptr<tt_psn_deq_entry[]> heap;
+    tt_psn_deq_entry *e = stk;
+    if (n > 64) {
+        heap.reset(new (std::nothrow) tt_psn_deq_entry[n]);
+        if (heap) e = heap.get();
+        else {
+            for (size_t off = 0; off < n; off += 64) {
+                size_t k = (n - off) > 64 ? 64 : (n - off);
+                for (size_t i = 0; i < k; i++) stk[i] = { pk[off + i].key, pk[off + i].ov, (DWORD)pk[off + i].bytes };
+                tt_ws2_psn_on_dequeue(o, stk, k);
+            }
+            return;
+        }
+    }
     for (size_t i = 0; i < n; i++) e[i] = { pk[i].key, pk[i].ov, (DWORD)pk[i].bytes };
     tt_ws2_psn_on_dequeue(o, e, n);
 }
@@ -2527,6 +2540,7 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
             TT_TRACE("iocp connect_pipe: eventfd failed errno=%d -> STATUS_INSUFFICIENT_RESOURCES\n", errno);
         __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
         ov_wake_if_needed(ov);
+        transfer_done(o, skip_pipe_done);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return false;
     }
@@ -2535,6 +2549,7 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
         close(cfd);
         __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
         ov_wake_if_needed(ov);
+        transfer_done(o, skip_pipe_done);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return false;
     }
@@ -2575,6 +2590,7 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
         if (__builtin_expect(tt_debug >= 2, 0))
             TT_TRACE("iocp connect_pipe: pthread_create failed rc=%d -> STATUS_INSUFFICIENT_RESOURCES\n", pt_rc);
         { tt::ScopedLock l(pend_lock); pend_erase_locked(p); }
+        transfer_done(o, skip_pipe_done);
         close(p->cancel); inflight_end(p); tt_object_release(o); delete p;
         tt_ov_store(ov, 0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0);
         ov_wake_if_needed(ov);
@@ -2624,23 +2640,25 @@ extern bool tt_uring_finishing(const tt_object *o);
 extern "C" volatile int tt_process_exiting;
 /* a request of the object (worker(): of any) is completing right now */
 static bool any_finishing(const tt_object *o) { return __atomic_load_n(&pend_finishing, __ATOMIC_SEQ_CST) || tt_uring_finishing(o); }
+static bool pend_cancel_busy(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
+{
+    tt::ScopedLock l(pend_lock);
+    for (pending *p : pend)
+        if ((!o || p->o == o) && (!ov || p->ov == ov) && (!only || p->issuer == only->serial) && (p->cancelled || p->finishing)) return true;
+    return false;
+}
 /* the lists first: an operation leaves them and enters cancel_left in one critical section */
 static bool cancel_busy(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
 {
-    {
-        tt::ScopedLock l(pend_lock);
-        for (pending *p : pend)
-            if ((!o || p->o == o) && (!ov || p->ov == ov) && (!only || p->issuer == only->serial) && (p->cancelled || p->finishing)) return true;
-    }
-    return tt_uring_cancel_busy(o, ov, only) || __atomic_load_n(&cancel_left, __ATOMIC_SEQ_CST);
+    return pend_cancel_busy(o, ov, only) || tt_uring_cancel_busy(o, ov, only) || __atomic_load_n(&cancel_left, __ATOMIC_SEQ_CST);
 }
 /* A pipe end: until what was cancelled has completed (OVERLAPPED, event, port packet), as NPFS completes it inside
  * CancelIoEx. A program that cancels, drains its port and closes the handle on that completion (mio) has the instance
  * gone before it creates the next one (bug: the completion came a moment later from the worker or the reaper, the
  * instance was still there, and a CreateNamedPipeW with another access mode failed with ERROR_ACCESS_DENIED: tokio's
  * test_named_pipe_access). Bounded (100 ms): an operation that does not finish (a pipe's lock may be held by another
- * process) does not hold the caller. drain: the handle or the thread goes away, and the kernel writes into the buffer of
- * a file request until it is done, so those are waited for up to 5 minutes. */
+ * process) does not hold the caller. drain: the handle or the thread goes away, and the kernel or fallback worker()
+ * writes into the buffer/OVERLAPPED until it is done, so those are waited for up to 5 minutes. */
 static void cancel_wait(tt_object *o, OVERLAPPED_ *ov, tt_thread *only, bool drain = false)
 {
     uint64_t start = tt_monotonic_100ns();
@@ -2649,7 +2667,8 @@ static void cancel_wait(tt_object *o, OVERLAPPED_ *ov, tt_thread *only, bool dra
         tt_sleep_flag_set(&cancel_waiters);   /* (after seq is read: whoever clears it moves seq) */
         if (!cancel_busy(o, ov, only)) break;
         if (uint64_t t = tt_monotonic_100ns() - start; t >= 1000000 &&
-            !(drain && t < 5 * 60 * 10000000ull && !__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) && tt_uring_cancel_busy(o, ov, only, true))) break;
+            !(drain && t < 5 * 60 * 10000000ull && !__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) &&
+              (tt_uring_cancel_busy(o, ov, only, true) || pend_cancel_busy(o, ov, only)))) break;
         struct timespec ts = { 0, 10000000 };
         syscall(SYS_futex, &cancel_seq, FUTEX_WAIT_PRIVATE, seq, &ts, NULL, 0);
     }
@@ -2861,7 +2880,14 @@ static WINAPI BOOL tt_CancelIo(HANDLE h)
 
 /* ------------------------------------------------------------------ synchronous I/O cancellation (tt::SyncIo, titania.h) */
 extern bool tt_signal_foreign(int sig, siginfo_t *si, void *ucv);   /* syscall.cpp: a host handler took a delivery from outside */
-static void iowake_handler(int sig, siginfo_t *si, void *ucv) { tt_signal_foreign(sig, si, ucv); }
+extern void tt_ws2_iowake_on_reactor(void);                         /* ws2_32.cpp: clear reactor_kicked bit on SIG_SOCKWAKE delivery */
+static void iowake_handler(int sig, siginfo_t *si, void *ucv)
+{
+    if (tt_signal_foreign(sig, si, ucv)) return;
+    tt_ws2_iowake_on_reactor();
+    if (tt_thread_has_teb())
+        __atomic_and_fetch(&tt_current()->sock_wait, ~2u, __ATOMIC_SEQ_CST);
+}
 static int iowake_ready;
 void tt_iowake_prepare(void)
 {
@@ -2884,6 +2910,29 @@ static void sio_drain()
     }
     errno = e;
 }
+/* Coalesced SIG_IOWAKE/SIG_SOCKWAKE kick (bit 1 of tt_thread::sock_wait caps queued RT signals to <= 1 per thread). */
+bool tt_iowake_kick(tt_thread *t)
+{
+    if (!t) return false;
+    pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
+    if (!tid) return false;
+    if (__atomic_fetch_or(&t->sock_wait, 2u, __ATOMIC_SEQ_CST) & 2u) return true;
+    pid_t pid = getpid();
+    for (int tries = 0; tries < 8; tries++) {
+        if (syscall(SYS_tgkill, pid, tid, SIG_IOWAKE) == 0) return true;
+        if (errno != EAGAIN) break;
+        syscall(SYS_sched_yield);
+    }
+    int e = errno;
+    __atomic_and_fetch(&t->sock_wait, ~2u, __ATOMIC_RELEASE);
+    errno = e;
+    return false;
+}
+void tt_iowake_drain(tt_thread *t)
+{
+    sio_drain();
+    if (t) __atomic_and_fetch(&t->sock_wait, ~2u, __ATOMIC_SEQ_CST);
+}
 bool tt::SyncIo::begin()
 {
     if (t_ || !on_) return on_;
@@ -2905,7 +2954,7 @@ bool tt::SyncIo::begin()
         if (__atomic_compare_exchange_n(&t_->sio, &v, ((v + 4) & ~3u) | 1 /* a new generation */, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) break;
     }
     if (v & 3) __atomic_store_n(&t_->sio_iosb, tt_sio_io, __ATOMIC_RELEASE);
-    if ((v & 3) == 2) sio_drain();
+    if ((v & 3) == 2) tt_iowake_drain(t_);
     t_->sio_frame = this;
     t_->sio_stack = t_->stack_base;
     own_ = true;
@@ -2913,15 +2962,17 @@ bool tt::SyncIo::begin()
 }
 void tt::SyncIo::end()
 {
-    if ((__atomic_fetch_and(&t_->sio, ~3u, __ATOMIC_ACQ_REL) & 3) == 2) sio_drain();   /* cancelled: take the kick */
+    uint32_t old = __atomic_fetch_and(&t_->sio, ~3u, __ATOMIC_ACQ_REL);
+    if ((old & 3) == 2 || (__atomic_load_n(&t_->sock_wait, __ATOMIC_ACQUIRE) & 2u)) tt_iowake_drain(t_);
 }
 /* t is the caller (or terminated victim on TerminateThread): clear sio mark; only drain SIG_IOWAKE on t's own thread. */
 void tt_sio_drop(tt_thread *t)
 {
     if (!t) return;
-    if ((__atomic_fetch_and(&t->sio, ~3u, __ATOMIC_ACQ_REL) & 3) == 2 &&
-        tt_thread_has_teb() && t == tt_current())
-        sio_drain();
+    uint32_t old = __atomic_fetch_and(&t->sio, ~3u, __ATOMIC_ACQ_REL);
+    if (tt_thread_has_teb() && t == tt_current() &&
+        ((old & 3) == 2 || (__atomic_load_n(&t->sock_wait, __ATOMIC_ACQUIRE) & 2u)))
+        tt_iowake_drain(t);
 }
 int tt::SyncIo::poll(struct pollfd *p, unsigned long n, int ms)
 {
@@ -3077,8 +3128,11 @@ static bool sio_cancel(tt_thread *t, void *iosb)
         if ((v & 3) != 1) return false;
         if (iosb && __atomic_load_n(&t->sio_iosb, __ATOMIC_RELAXED) != iosb) return false;
     } while (!__atomic_compare_exchange_n(&t->sio, &v, v ^ 3 /* 1 -> 2 */, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE));
-    pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
-    if (tid) syscall(SYS_tgkill, getpid(), tid, SIG_IOWAKE);
+    if (!tt_iowake_kick(t) && errno == EAGAIN) {
+        uint32_t cur = v ^ 3;
+        __atomic_compare_exchange_n(&t->sio, &cur, v, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+        return false;
+    }
     return true;
 }
 /* the synchronous transfers that may block (tt_sio_on, nt_io.h); a handful at a time */
@@ -3606,13 +3660,15 @@ LONG iocp_expand_root(const IOCP_OA_ &oa_copy, std::u16string &name, bool &has_n
 }
 } // namespace
 
+extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+extern HANDLE tt_handle_alloc_counted(tt_object *o, DWORD access, bool inherit, bool counted);
 /* A further handle to a named port or packet. false: its last handle was closed since it was found, so its name is free
- * again and the port shut down (bug: the caller got a handle to that port). */
-static bool named_reopen(pthread_mutex_t &lock, tt_object *o, DWORD access, HANDLE *h)
+ * again and the port shut down (H17E-1: pin o->handles so reopen never resurrects 0 -> 1). */
+static bool named_reopen(tt_object *o, DWORD access, bool inherit, HANDLE *h)
 {
-    tt::ScopedLock l(lock);
-    if (__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0) return false;
-    *h = tt_handle_alloc_access(o, access);
+    if (!tt_object_handle_pin(o)) return false;
+    *h = tt_handle_alloc_counted(o, access, inherit, /*counted=*/true);
+    if (!*h) tt_object_release(o);
     return true;
 }
 
@@ -3683,11 +3739,9 @@ static LONG create_iocp(HANDLE *out, DWORD access, void *oa, ULONG threads)
                 return se == 1314 ? (LONG)0xC0000061 : (LONG)0xC0000022;
             DWORD tracked = ((access & 0x02000000u) && granted_sd ? (granted_sd | (access & 0x01000000u)) : ((map_iocp_access(access) & ~0x00800000u) | (access & 0x01000000u))) | 0x00800000u;
             HANDLE h = NULL;
-            if (!named_reopen(iocp_name_lock, existing.get(), tracked, &h)) goto again;
+            if (!named_reopen(existing.get(), tracked, (oa_copy.Attributes & 2) != 0, &h)) goto again;
             if (!h) return (LONG)0xC0000017;
-            tt_object *expect = existing.release();
-            if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
-            if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close_if(h, expect); return (LONG)0xC0000005; }
+            if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close_if(h, existing.get()); return (LONG)0xC0000005; }
             return (LONG)0x40000000; /* STATUS_OBJECT_NAME_EXISTS */
         }
         struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, oa_copy.SecurityDescriptor, (oa_copy.Attributes & 2) != 0 };
@@ -3722,11 +3776,10 @@ static LONG create_iocp(HANDLE *out, DWORD access, void *oa, ULONG threads)
                 tt_object_sd_set_raw(o, init_sd.data(), init_sd.size());
             }
             __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); /* registry ref before publishing h */
-            h = tt_handle_alloc_access(o, map_iocp_access(access) | (access & 0x01000000u));
+            h = tt_handle_alloc_flags_access(o, (oa_copy.Attributes & 2) ? 1u : 0u, map_iocp_access(access) | (access & 0x01000000u));
             if (!h) { tt_object_release(o); tt_object_release(o); return (LONG)0xC0000017; }
             expect = o;
             v.push_back({ std::move(name_u16), o });
-            if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
         }
         if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close_if(h, expect); return (LONG)0xC0000005; }
         return 0;
@@ -3745,9 +3798,8 @@ static LONG create_iocp(HANDLE *out, DWORD access, void *oa, ULONG threads)
     ((port *)o->u.iocp.port)->obj = o;
     port_init_limit((port *)o->u.iocp.port, threads);
     if (sa.sd) tt_object_created(o, sa_p);
-    HANDLE h = tt_handle_alloc_access(o, map_iocp_access(access) | (access & 0x01000000u));
+    HANDLE h = tt_handle_alloc_flags_access(o, (oa && (oa_copy.Attributes & 2 /* OBJ_INHERIT */)) ? 1u : 0u, map_iocp_access(access) | (access & 0x01000000u));
     if (!h) { tt_object_release(o); return (LONG)0xC0000017; }
-    if (oa && (oa_copy.Attributes & 2 /* OBJ_INHERIT */)) tt_handle_set_flags(h, 1, 1);
     if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close_if(h, o); return (LONG)0xC0000005; }
     return 0;
 }
@@ -3803,11 +3855,9 @@ static LONG open_iocp(HANDLE *out, DWORD access, const void *oa)
         return se == 1314 ? (LONG)0xC0000061 : (LONG)0xC0000022;
     DWORD tracked = ((access & 0x02000000u) && granted_sd ? (granted_sd | (access & 0x01000000u)) : ((map_iocp_access(access) & ~0x00800000u) | (access & 0x01000000u))) | 0x00800000u;
     HANDLE h = NULL;
-    if (!named_reopen(iocp_name_lock, found.get(), tracked, &h)) return (LONG)0xC0000034;
+    if (!named_reopen(found.get(), tracked, (oa_copy.Attributes & 2) != 0, &h)) return (LONG)0xC0000034;
     if (!h) return (LONG)0xC0000017;
-    tt_object *expect = found.release();
-    if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
-    if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close_if(h, expect); return (LONG)0xC0000005; }
+    if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close_if(h, found.get()); return (LONG)0xC0000005; }
     return 0;
 }
 
@@ -3831,9 +3881,8 @@ static WINAPI LONG tt_NtAllocateReserveObject(HANDLE *out, const void *oa, ULONG
     o->u.custom.data = new (std::nothrow) reserve_obj{ type };
     if (!o->u.custom.data) { tt_object_release(o); return (LONG)0xC0000017; }
     o->u.custom.destroy = reserve_destroy;
-    HANDLE h = tt_handle_alloc_access(o, 0x001F0003u);
+    HANDLE h = tt_handle_alloc_flags_access(o, (oa && (oa_copy.Attributes & 2)) ? 1u : 0u, 0x001F0003u);
     if (!h) { tt_object_release(o); return (LONG)0xC0000017; }
-    if (oa && (oa_copy.Attributes & 2)) tt_handle_set_flags(h, 1, 1);
     if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close_if(h, o); return (LONG)0xC0000005; }
     return 0;
 }
@@ -4177,11 +4226,9 @@ static LONG create_wcp(HANDLE *out, DWORD access, const void *oa)
                 return se == 1314 ? (LONG)0xC0000061 : (LONG)0xC0000022;
             DWORD eff = ((access & 0x02000000u) && granted_sd ? (granted_sd | (access & 0x01000000u)) : tracked) | 0x00800000u;
             HANDLE h = NULL;
-            if (!named_reopen(wcp_name_lock, existing.get(), eff, &h)) goto again;
+            if (!named_reopen(existing.get(), eff, (oa_copy.Attributes & 2) != 0, &h)) goto again;
             if (!h) return (LONG)0xC0000017;
-            tt_object *expect = existing.release();
-            if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
-            if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close_if(h, expect); return (LONG)0xC0000005; }
+            if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close_if(h, existing.get()); return (LONG)0xC0000005; }
             return (LONG)0x40000000; /* STATUS_OBJECT_NAME_EXISTS */
         }
         struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, oa_copy.SecurityDescriptor, (oa_copy.Attributes & 2) != 0 };
@@ -4213,11 +4260,10 @@ static LONG create_wcp(HANDLE *out, DWORD access, const void *oa)
             }
             tt_wcp_set_last_close_cb(o, wcp_unregister_named_if_last);
             __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); /* registry ref before publishing h */
-            h = tt_handle_alloc_access(o, tracked);
+            h = tt_handle_alloc_flags_access(o, (oa_copy.Attributes & 2) ? 1u : 0u, tracked);
             if (!h) { tt_object_release(o); tt_object_release(o); return (LONG)0xC0000017; }
             expect = o;
             v.push_back({ std::move(name_u16), o });
-            if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
         }
         if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close_if(h, expect); return (LONG)0xC0000005; }
         return 0;
@@ -4232,9 +4278,8 @@ static LONG create_wcp(HANDLE *out, DWORD access, const void *oa)
     tt_object *o = tt_wcp_object_new();
     if (!o) return (LONG)0xC0000017;
     if (sa.sd) tt_object_created(o, sa_p);
-    HANDLE h = tt_handle_alloc_access(o, tracked);
+    HANDLE h = tt_handle_alloc_flags_access(o, (oa && (oa_copy.Attributes & 2 /* OBJ_INHERIT */)) ? 1u : 0u, tracked);
     if (!h) { tt_object_release(o); return (LONG)0xC0000017; }
-    if (oa && (oa_copy.Attributes & 2 /* OBJ_INHERIT */)) tt_handle_set_flags(h, 1, 1);
     if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close_if(h, o); return (LONG)0xC0000005; }
     return 0;
 }

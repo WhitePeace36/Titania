@@ -7435,6 +7435,8 @@ run "test_bbit_preloader_1440 stamps (BattleBit 671860: static wine*-preloader p
 run "test_bbit_preloader_1440 kill_case (--kill-prefix /proc scan recognizes static wine*-preloader)" "BBIT PRELOADER OK" sh ../../tests/test_bbit_preloader_1440.sh "$PWD/$B" kill_case
 run "test_bbit_preloader_1440 symbols (own_functions resolves Titania symtab under static wine*-preloader)" "BBIT PRELOADER OK" sh ../../tests/test_bbit_preloader_1440.sh "$PWD/$B" symbols
 run "test_aion2_dbgcore_1440 (Aion2 dbgcore/EAT forwarder, SIB-DLL-1..7, SIB-ALIM-7 dbghelp caps, SIB-FCAP-3 ntdll_ldr 260M PE)" "TEST_AION2_DBGCORE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_aion2_dbgcore_1440.exe
+run "test_sigq_iocp_1440 (Wave 2 SIG_IOWAKE/SIG_SOCKWAKE SigQ coalescing + H17E-1/8 + SIB-H17HR-9/10)" "TEST_SIGQ_IOCP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sigq_iocp_1440.exe
+run "test_sigq_iocp_1440 drain (H17E-5: CloseHandle/thread exit waits >100ms for non-uring worker() completion; TITANIA_TEST_IO_PAUSE hook)" "TEST_SIGQ_IOCP_1440 DRAIN OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_IO_PAUSE=220 TITANIA_IO_URING=0 prlimit --core=1 ../titania test_sigq_iocp_1440.exe --drain-test
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
