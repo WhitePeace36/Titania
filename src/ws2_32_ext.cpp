@@ -2,6 +2,7 @@
 #include "ws2_32_internal.h"
 #include "util/code_ptr.h"
 #include "util/guest_array.h"
+#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "netlist.h"
@@ -182,6 +183,21 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     (void)sent;   /* only for a ConnectEx that finishes at once, and it never does on Windows */
     return submit_pending(r.s, op) == 0;   /* also a refusal the host knows already arrives as the completion (bug: FALSE with WSAECONNREFUSED, no completion) */
 }
+static bool ov_init_pending_locked(WSAOV *ov, bool has_cb, bool zero_high)
+{
+    void *hevp = nullptr;
+    if (!has_cb && !tt_peek_ptr(&ov->hEvent, &hevp)) return false;
+    if (zero_high && !tt_poke(&ov->InternalHigh, (ULONG_PTR)0)) return false;
+    if (!tt_poke(&ov->Internal, (ULONG_PTR)S_PENDING)) return false;
+    if (!has_cb) {
+        HANDLE ev = (HANDLE)((uintptr_t)hevp & ~(uintptr_t)1);
+        if (ev) {
+            tt::Ref e = tt::handle(ev, TT_OBJ_EVENT);
+            if (e) tt_event_reset(e.get());
+        }
+    }
+    return true;
+}
 /* queue an operation that completes later even when it could finish now (TransmitFile, TransmitPackets
  * report ERROR_IO_PENDING on Windows) */
 static int submit_pending(tt_sock *s, sock_op *op)
@@ -190,9 +206,9 @@ static int submit_pending(tt_sock *s, sock_op *op)
     if (!user_writable(ov, sizeof *ov)) { discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     pthread_mutex_lock(&s->m);
     if (s->closed) { pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
-    if (!op->cb) tt_overlapped_start(ov);
-    ov->InternalHigh = 0;
-    __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+    if (!ov_init_pending_locked(ov, op->cb != nullptr, true)) {
+        pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR;
+    }
     s->wq.push_back(op);
     op_mark_busy(op);
     __atomic_store_n(&s->wq_len, (uint32_t)s->wq.size(), __ATOMIC_RELEASE);
@@ -354,19 +370,21 @@ static WINAPI BOOL tt_DisconnectEx(SOCKET h, WSAOV *ov, DWORD flags, DWORD reser
     pthread_mutex_lock(&r.s->m);
     if (r.s->closed) { pthread_mutex_unlock(&r.s->m); if (op) discard(op); set_wsa(WSAENOTSOCK); return FALSE; }
     if (r.s->snd_buf || !r.s->wq.empty()) {
-        __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_SEQ_CST);
-        qlen_wake(r.s, &r.s->wq_waiting);
         if (ov) {
+            if (!ov_init_pending_locked(ov, false, true)) {
+                pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAEFAULT); return FALSE;
+            }
+            __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_SEQ_CST);
+            qlen_wake(r.s, &r.s->wq_waiting);
             op->kind = OP_XMIT;
             op->xflags = TF_DISCONNECT | (flags & TF_REUSE_SOCKET);
-            tt_overlapped_start(ov);
-            ov->InternalHigh = 0;
-            __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
             r.s->wq.push_back(op);
             op_mark_busy(op);
             __atomic_store_n(&r.s->wq_len, (uint32_t)r.s->wq.size(), __ATOMIC_RELEASE);
             return queued_unlock(r.s) == 0;
         }
+        __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_SEQ_CST);
+        qlen_wake(r.s, &r.s->wq_waiting);
         pthread_mutex_unlock(&r.s->m);
         sock_op *sop = new (std::nothrow) sock_op();
         if (!sop) { set_wsa(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -676,9 +694,9 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
             op->xflags = 0x2000747A;
             pthread_mutex_lock(&r.s->m);
             if (r.s->closed) { pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
-            if (!cb) tt_overlapped_start(ov);
-            ov->InternalHigh = 0;
-            __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+            if (!ov_init_pending_locked(ov, cb != nullptr, true)) {
+                pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR;
+            }
             r.s->notes.push_back(op);
             op_mark_busy(op);
             pthread_mutex_unlock(&r.s->m);
@@ -696,9 +714,9 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
             if (!op) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
             pthread_mutex_lock(&r.s->m);
             if (r.s->closed) { pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
-            if (!cb) tt_overlapped_start(ov);
-            ov->InternalHigh = 0;
-            __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+            if (!ov_init_pending_locked(ov, cb != nullptr, true)) {
+                pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR;
+            }
             r.s->notes.push_back(op);
             op_mark_busy(op);
             bool arm = !r.s->note_armed; r.s->note_armed = true;

@@ -1,5 +1,6 @@
 /* ws2_32_sock.cpp: the BSD-style API, setsockopt/getsockopt, select/poll, WSASend/WSARecv (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
+#include "util/code_ptr.h"
 #include "util/read_once.h"
 #include "util/poll_eintr.h"
 #include "util/known_wait.h"
@@ -1033,12 +1034,13 @@ static __attribute__((noinline)) int accept_condition(accept_cond_t cond, DWORD_
     if (!getsockname(fd, (sockaddr *)&own, &own_len)) addr_out(&own, own_len, callee, &callee_len); else callee_len = 0;
     WSABUF id = { (ULONG)caller_len, caller }, me = { (ULONG)callee_len, callee }, none = { 0, nullptr };
     unsigned group = 0;
-    return cond(&id, &none, nullptr, nullptr, &me, &none, &group, data);
+    { tt::AppCall app; return cond(&id, &none, nullptr, nullptr, &me, &none, &group, data); }
 }
 static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t cond, DWORD_PTR data)
 {
     sref r; if (!r.get(h)) return INVALID_SOCKET;
     if (a && len && !addr_buf_ok(a, len, r.s->family)) { fault(); return INVALID_SOCKET; }   /* checked before a connection is taken */
+    if (cond && !tt_code_callable((const void *)cond)) { set_wsa(WSAEFAULT); return INVALID_SOCKET; }
     sockaddr_storage ss; socklen_t n;
     int fd = -1;
     if (__builtin_expect(__atomic_load_n(&r.s->deferred_fd, __ATOMIC_RELAXED) >= 0, 0)) {   /* a deferred connection is still the first in line */
@@ -1058,6 +1060,7 @@ static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t co
     if (fd >= 0 || e == EAGAIN) reenable(r.s, WS_FD_ACCEPT, fd >= 0);
     if (fd < 0) { errno = e; fail(); return INVALID_SOCKET; }
     if (cond) {
+        if (!tt_code_callable((const void *)cond)) { close(fd); set_wsa(WSAEFAULT); return INVALID_SOCKET; }
         int verdict = accept_condition(cond, data, fd, &ss, n);
         if (verdict == 2 /* CF_DEFER */) {
             /* On Windows the connection stays in the listen queue; here it is parked in one slot that accept,

@@ -1,5 +1,6 @@
 /* ws2_32_ws1.cpp: Winsock 1.1 leftovers, A variants, wsock32, catalogue administration (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
+#include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/read_once.h"
@@ -24,7 +25,7 @@ static WINAPI FARPROC tt_WSASetBlockingHook(FARPROC f)
 {
     if (not_started()) return nullptr;
     if (winsock2_caller()) { set_wsa(WSAEOPNOTSUPP); return nullptr; }
-    if (!f) { set_wsa(WSAEFAULT); return nullptr; }
+    if (!f || !tt_code_callable((const void *)f)) { set_wsa(WSAEFAULT); return nullptr; }
     FARPROC prev = blocking_hook ? blocking_hook : (FARPROC)tt_default_blocking_hook;
     blocking_hook = f;
     return prev;
@@ -65,7 +66,7 @@ static WINAPI DWORD post_thread_main(void *)
         post_item it = post_queue.front();
         post_queue.pop_front();
         pthread_mutex_unlock(&post_lock);
-        { tt::AppCall app; it.fn(it.h, it.msg, it.wp, it.lp); }
+        if (tt_code_callable((const void *)it.fn)) { tt::AppCall app; it.fn(it.h, it.msg, it.wp, it.lp); }
     }
 }
 bool tt_ws2::post_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -80,6 +81,7 @@ bool tt_ws2::post_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 static WINAPI int tt_WSApSetPostRoutine(void *routine)
 {
     if (not_started()) return SOCKET_ERROR;
+    if (routine && !tt_code_callable(routine)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (routine) {
         tt::ScopedLock lk(post_lock);
         if (!post_thread_up) {
@@ -107,15 +109,20 @@ static WINAPI int tt_WSANtohl(SOCKET s, ULONG v, ULONG *o) { if (wsa_swap_check(
 static WINAPI int tt_GetNameInfoW(const void *sa, int salen, WCHAR *host, DWORD hl, WCHAR *serv, DWORD sl, int flags)
 {
     if (not_started()) return WSANOTINITIALISED;
+    bool want_h = host && hl, want_s = serv && sl;
     char h[NI_MAXHOST], sv[NI_MAXSERV];
-    int r = tt_getnameinfo(sa, salen, host ? h : nullptr, host ? (DWORD)sizeof h : 0, serv ? sv : nullptr, serv ? (DWORD)sizeof sv : 0, flags);
+    int r = tt_getnameinfo(sa, salen, want_h ? h : nullptr, want_h ? (DWORD)sizeof h : 0, want_s ? sv : nullptr, want_s ? (DWORD)sizeof sv : 0, flags);
     if (r) return r;
+    if ((want_h && (hl > SIZE_MAX / sizeof(WCHAR) || !user_writable(host, (size_t)hl * sizeof(WCHAR)))) ||
+        (want_s && (sl > SIZE_MAX / sizeof(WCHAR) || !user_writable(serv, (size_t)sl * sizeof(WCHAR))))) {
+        set_wsa(WSAEFAULT); return WSAEFAULT;
+    }
     int hneed = 0, sneed = 0;
-    if (host) {   /* a short host buffer: WSAEFAULT, untouched; a short service buffer: its first characters without a NUL (Win11 26100 sweep162 names) */
+    if (want_h) {   /* a short host buffer: WSAEFAULT, untouched; a short service buffer: its first characters without a NUL (Win11 26100 sweep162 names) */
         hneed = tt_utf8_to_utf16(h, -1, nullptr, 0);
         if (hneed <= 0 || (DWORD)hneed > hl) { set_wsa(WSAEFAULT); return WSAEFAULT; }
     }
-    if (serv && sl) {
+    if (want_s) {
         sneed = tt_utf8_to_utf16(sv, -1, nullptr, 0);
         if (sneed <= 0) { set_wsa(WSAEFAULT); return WSAEFAULT; }
     }
@@ -145,13 +152,18 @@ static WINAPI int tt_WSAEnumProtocolsA(int *protos, char *buf, DWORD *len)
     if (n < 0) return n;
     DWORD need = (DWORD)(n * WSAPROTOCOL_INFOA_SIZE);
     if (!buf || *len < need) { *len = need; set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+    if (need && !user_writable(buf, need)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     for (int i = 0; i < n; i++) protocol_w_to_a(&w[i], buf + i * WSAPROTOCOL_INFOA_SIZE);
     return n;
 }
 static WINAPI int tt_WSADuplicateSocketA(SOCKET h, DWORD pid, char *info)
 {
     WSAPROTOCOL_INFOW_ w;
-    if (!info) { sref r; if (!r.get(h)) return SOCKET_ERROR; if (!pid || (int)pid < 0) { set_wsa(WSAEINVAL); return SOCKET_ERROR; } set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!info || !user_writable(info, WSAPROTOCOL_INFOA_SIZE)) {
+        sref r; if (!r.get(h)) return SOCKET_ERROR;
+        if (!pid || (int)pid < 0) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        set_wsa(WSAEFAULT); return SOCKET_ERROR;
+    }
     if (tt_WSADuplicateSocketW(h, pid, &w)) return SOCKET_ERROR;
     protocol_w_to_a(&w, info);
     return 0;

@@ -1,5 +1,6 @@
 /* ws2_32_dns.cpp: name resolution, protocols, WSAAsyncGetXByY, GetAddrInfoExW, address strings (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
+#include "util/code_ptr.h"
 #include "util/guest_array.h"
 #include "iphlpapi_shared.h"
 #include "rpc_server_flag.h"
@@ -1325,7 +1326,7 @@ static WINAPI DWORD gai_thread(void *p)
     pthread_mutex_unlock(&q->m);
     tt_nosuspend_leave();
     gai_unref(q);
-    if (cb) { tt::AppCall app; cb((DWORD)r, 0, ov); }
+    if (cb && tt_code_callable((const void *)cb)) { tt::AppCall app; cb((DWORD)r, 0, ov); }
     return 0;
 }
 static int copy_guest_wstr(const WCHAR *src, size_t len, WCHAR **out)
@@ -1381,6 +1382,7 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     if (!user_writable(ov, sizeof *ov)) { free(name_snap); free(serv_snap); set_wsa(WSAEFAULT); return WSAEFAULT; }
     HANDLE ov_ev = ov->hEvent;
     if (cb && ov_ev) { free(name_snap); free(serv_snap); set_wsa(WSAEINVAL); return WSAEINVAL; }   /* a completion routine or an event, not both (documented) */
+    if (cb && !tt_code_callable((const void *)cb)) { free(name_snap); free(serv_snap); set_wsa(WSAEFAULT); return WSAEFAULT; }
     if (!name && !service) { *result = nullptr; set_wsa(WSAHOST_NOT_FOUND); return WSAHOST_NOT_FOUND; }   /* nothing to look up: fails at once, no completion */
     ov->Pointer = result;   /* as Windows leaves it */
     gai_req *q = new (std::nothrow) gai_req();

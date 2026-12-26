@@ -49,14 +49,29 @@ uint32_t afd_exit_watch;                   /* atomic count of linked polls with 
 }
 uint64_t tt_ws2::afd_next;                 /* atomic: the earliest deadline, 0: none (the reactor's timeout) */
 
-static int connect_err_status(int wsa)
+static int wsa_err_status(int wsa, int fallback_errno)
 {
-    int e = wsa == WSAECONNREFUSED ? ECONNREFUSED : wsa == WSAETIMEDOUT ? ETIMEDOUT :
-            wsa == WSAENETUNREACH ? ENETUNREACH : wsa == WSAEHOSTUNREACH ? EHOSTUNREACH :
-            wsa == WSAECONNRESET ? ECONNRESET : wsa == WSAECONNABORTED ? ECONNABORTED :
-            wsa == WSAEACCES ? EACCES : ECONNREFUSED;
-    return (int)errno_status(e);
+    switch (wsa) {
+    case 0: return 0;
+    case WSAECONNREFUSED:  return (int)errno_status(ECONNREFUSED);
+    case WSAETIMEDOUT:     return (int)errno_status(ETIMEDOUT);
+    case WSAENETUNREACH:   return (int)errno_status(ENETUNREACH);
+    case WSAENETDOWN:      return (int)errno_status(ENETDOWN);
+    case WSAEHOSTUNREACH:  return (int)errno_status(EHOSTUNREACH);
+    case WSAECONNRESET:    return (int)errno_status(ECONNRESET);
+    case WSAECONNABORTED:  return (int)errno_status(ECONNABORTED);
+    case WSAEACCES:        return (int)errno_status(EACCES);
+    case WSAEADDRNOTAVAIL: return (int)errno_status(EADDRNOTAVAIL);
+    case WSAEADDRINUSE:    return (int)errno_status(EADDRINUSE);
+    case WSAENOBUFS:       return (int)errno_status(ENOBUFS);
+    case WSAESHUTDOWN:     return (int)errno_status(ESHUTDOWN);
+    case WSAENOTCONN:      return (int)errno_status(ENOTCONN);
+    case WSAEINVAL:        return (int)errno_status(EINVAL);
+    case WSAEFAULT:        return (int)errno_status(EFAULT);
+    default:               return (int)errno_status(fallback_errno);
+    }
 }
+static int connect_err_status(int wsa) { return wsa_err_status(wsa, ECONNREFUSED); }
 /* s->m held: the poll events the socket has now; *status: of a failed connection; *rev_out: host poll revents */
 static int afd_flags(tt_sock *s, int *status, int *rev_out = nullptr)
 {
@@ -587,13 +602,16 @@ static NTSTATUS afd_get_events(tt_sock *s, HANDLE ev, void *out, ULONG outl, ULO
         if (m.poll == P_CONNECT_ERR && !err) continue;
         if (m.poll == P_CONNECT && err) continue;
         x.flags |= m.poll;
-        if (m.poll == P_CONNECT_ERR) x.status[8] = (int)0xC0000236;   /* STATUS_CONNECTION_REFUSED */
+        if (err) {
+            int idx = __builtin_ctz((unsigned)m.poll);
+            x.status[idx] = m.poll == P_CONNECT_ERR ? connect_err_status(err) : wsa_err_status(err, ECONNABORTED);
+        }
     }
     __atomic_store_n(&s->recorded, s->recorded & ~got, __ATOMIC_RELAXED);
     if (e) tt_event_reset(e.get());
     pthread_mutex_unlock(&s->m);
     memcpy(out, &x, sizeof x);
-    (void)info;
+    if (info) *info = sizeof x;
     return 0;
 }
 /* NtDeviceIoControlFile on a socket or \Device\Afd; the buffers are probed. False: not AFD's */
