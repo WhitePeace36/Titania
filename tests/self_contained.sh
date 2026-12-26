@@ -29,6 +29,7 @@ for l in libxkbcommon.so.0 libssl.so.3; do gcc -shared -fPIC -Wl,-soname,$l -o "
 gcc -o "$T/hostlinked/titania" "$T/m.c" -Wl,--no-as-needed "$T/fl/libxkbcommon.so.0" "$T/fl/libssl.so.3"
 gcc -o "$T/clean/titania" "$T/m.c"
 : >"$T/hostlinked/ntdll.so"; : >"$T/clean/ntdll.so"
+for d in "$T/hostlinked" "$T/clean"; do command cp "$T/clean/titania" "$d/wine64-preloader" && command cp "$T/clean/titania" "$d/wine-preloader"; done
 # a deps/ with every component build.sh requires
 for c in dxvk/x64 vkd3d-proton/x64 vkd3d/x64 vkd3d/x86 ffmpeg/x86_64/VERSION ffmpeg/i386/VERSION lib/x86_64 lib/i386 fonts lsteamclient/LICENSE; do
     mkdir -p "$T/sd/$c"

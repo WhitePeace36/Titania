@@ -23,8 +23,8 @@ NAME=Titania-9.9-lutris
 # where Lutris looks for Proton versions: its wine runner directory (settings.WINE_DIR)
 OUT=$T/data/lutris/runners/wine
 # (the runtimes without debug information are made once a day and after each build of them; the package is made of those)
-make_fixtures() { for b in "$B" "$B32"; do [ ! -x "$b/titania" ] || { mkdir -p "$S/${b##*/}" && command cp "$b/ntdll.so" "$S/${b##*/}/" && strip --strip-debug -o "$S/${b##*/}/titania" "$b/titania"; } || return 1; done; }
-fixtures $(ls "$B/titania" "$B32/titania" 2>/dev/null)
+make_fixtures() { for b in "$B" "$B32"; do [ ! -x "$b/titania" ] || { pre=wine64-preloader; case ${b##*/} in build32*) pre=wine-preloader ;; esac; mkdir -p "$S/${b##*/}" && command cp "$b/ntdll.so" "$b/$pre" "$S/${b##*/}/" && strip --strip-debug -o "$S/${b##*/}/titania" "$b/titania"; } || return 1; done; }
+fixtures $(ls "$B/titania" "$B/wine64-preloader" "$B32/titania" "$B32/wine-preloader" 2>/dev/null)
 BUILD=$S/${B##*/} BUILD32=$S/build32 DEPS=$T/deps ALLOW_PARTIAL=1 STRIP=0 VERSION=9.9-lutris sh packaging/steam/build.sh build "$OUT" >"$T/build.log" 2>&1
 ck "build succeeds" '[ $? -eq 0 ] || { cat "$T/build.log"; false; }'
 P=$OUT/$NAME
