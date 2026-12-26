@@ -17,6 +17,7 @@
  * Audio renderers write PCM ahead of its time (200 ms) into a streaming buffer that plays from Run.
  */
 #include "dshow.h"
+#include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/guest_copy.h"
@@ -25,7 +26,9 @@
 #include "util/guid.h"
 #include "util/locked_copy.h"
 #include "util/nosuspend.h"
+#include "util/plain_lock.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 
 extern bool tt_process_in_exit_process(void);
 extern bool tt_process_only_exiter(void);
@@ -727,7 +730,7 @@ struct VrwState {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     VideoRenderer *r = nullptr;
-    std::vector<DWORD> active_tids;
+    uint32_t active = 0;
     void addref() { refs.fetch_add(1, std::memory_order_acq_rel); }
     void release()
     {
@@ -741,30 +744,45 @@ struct VrwState {
 struct VrwPin {
     VrwState *st = nullptr;
     VideoRenderer *r = nullptr;
-    DWORD tid = 0;
-    explicit VrwPin(VrwState *s) : st(s)
+    tt::UnwindUndo undo_;
+    static void undo_fn(void *arg)
+    {
+        auto *s = static_cast<VrwState *>(arg);
+        if (!s) return;
+        {
+            tt::PlainLock l(s->mu);
+            tt_pin_drop(s);
+            if (s->active) --s->active;
+            pthread_cond_broadcast(&s->cv);
+        }
+        s->release();
+    }
+    __attribute__((always_inline)) explicit VrwPin(VrwState *s)
+        : st(s), undo_(nullptr, undo_fn, true)
     {
         if (!st) return;
-        st->addref();
         tt::ScopedLock l(st->mu);
-        if (st->r) {
+        if (st->r && tt_pin_add(st)) {
+            st->addref();
             r = st->r;
-            tid = w32.GetCurrentThreadId();
-            st->active_tids.push_back(tid);
+            st->active++;
+            undo_.held(st);
         }
     }
     ~VrwPin()
     {
-        if (!st) return;
-        if (r) {
+        if (!r || !st) return;
+        {
             tt::ScopedLock l(st->mu);
-            for (size_t i = st->active_tids.size(); i-- > 0; ) {
-                if (st->active_tids[i] == tid) { st->active_tids.erase(st->active_tids.begin() + (ptrdiff_t)i); break; }
-            }
+            tt_pin_drop(st);
+            if (st->active) --st->active;
             pthread_cond_broadcast(&st->cv);
+            undo_.end();
         }
         st->release();
     }
+    VrwPin(const VrwPin &) = delete;
+    VrwPin &operator=(const VrwPin &) = delete;
 };
 
 template <class T> struct DsrRefPtr {
@@ -800,7 +818,12 @@ struct Notify9State {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     VideoRenderer *r = nullptr;
-    std::vector<DWORD> active_tids;
+    uint32_t active = 0;
+    void addref() { refs.fetch_add(1, std::memory_order_relaxed); }
+    void release()
+    {
+        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
+    }
     ~Notify9State()
     {
         pthread_cond_destroy(&cv);
@@ -808,28 +831,47 @@ struct Notify9State {
     }
 };
 struct Notify9Pin {
-    DsrRefPtr<Notify9State> st;
+    Notify9State *st = nullptr;
     VideoRenderer *r = nullptr;
-    DWORD tid = 0;
-    explicit Notify9Pin(const DsrRefPtr<Notify9State> &s) : st(s)
+    tt::UnwindUndo undo_;
+    static void undo_fn(void *arg)
+    {
+        auto *s = static_cast<Notify9State *>(arg);
+        if (!s) return;
+        {
+            tt::PlainLock l(s->mu);
+            tt_pin_drop(s);
+            if (s->active) --s->active;
+            pthread_cond_broadcast(&s->cv);
+        }
+        s->release();
+    }
+    __attribute__((always_inline)) explicit Notify9Pin(const DsrRefPtr<Notify9State> &s)
+        : st(s.p), undo_(nullptr, undo_fn, true)
     {
         if (!st) return;
         tt::ScopedLock l(st->mu);
-        if (st->r) {
+        if (st->r && tt_pin_add(st)) {
+            st->addref();
             r = st->r;
-            tid = w32.GetCurrentThreadId();
-            st->active_tids.push_back(tid);
+            st->active++;
+            undo_.held(st);
         }
     }
     ~Notify9Pin()
     {
         if (!r || !st) return;
-        tt::ScopedLock l(st->mu);
-        for (size_t i = st->active_tids.size(); i-- > 0; ) {
-            if (st->active_tids[i] == tid) { st->active_tids.erase(st->active_tids.begin() + (ptrdiff_t)i); break; }
+        {
+            tt::ScopedLock l(st->mu);
+            tt_pin_drop(st);
+            if (st->active) --st->active;
+            pthread_cond_broadcast(&st->cv);
+            undo_.end();
         }
-        pthread_cond_broadcast(&st->cv);
+        st->release();
     }
+    Notify9Pin(const Notify9Pin &) = delete;
+    Notify9Pin &operator=(const Notify9Pin &) = delete;
 };
 class AllocNotify final : public IVMRSurfaceAllocatorNotify9_ {
 public:
@@ -1459,16 +1501,12 @@ public:
     void destroy() override
     {
         if (notify9_state_) {
-            DWORD self_tid = w32.GetCurrentThreadId();
-            pthread_mutex_lock(&notify9_state_->mu);
+            tt_undo_left();
+            tt::ScopedLock l(notify9_state_->mu);
             notify9_state_->r = nullptr;
-            for (;;) {
-                size_t other = 0;
-                for (DWORD t : notify9_state_->active_tids) if (t != self_tid) ++other;
-                if (other == 0) break;
+            uint32_t own = tt_pin_count(notify9_state_.p);
+            while (notify9_state_->active > own && !tt_process_only_exiter())
                 tt::cond_wait_answering(&notify9_state_->cv, &notify9_state_->mu);   /* NotifyEvent calls the graph's sink */
-            }
-            pthread_mutex_unlock(&notify9_state_->mu);
         }
         destroy_window();
         Renderer::destroy();
@@ -2169,14 +2207,12 @@ public:
         }
         DWORD self_tid = w32.GetCurrentThreadId();
         if (st) {
+            tt_undo_left();
             tt::ScopedLock l(st->mu);
             st->r = nullptr;
-            for (;;) {
-                bool busy = false;
-                for (DWORD t : st->active_tids) if (t != self_tid) { busy = true; break; }
-                if (!busy) break;
+            uint32_t own = tt_pin_count(st);
+            while (st->active > own && !tt_process_only_exiter())
                 tt::cond_wait_answering(&st->cv, &st->mu);
-            }
         }
         if (h) {
             if (tid && self_tid != tid) {
@@ -2358,10 +2394,11 @@ public:
     }
     void present7()
     {
+        tt::CallRefs refs;
         ApBox *a7_box = nullptr;
         ApBox *p7_box = nullptr;
         DWORD_PTR id = 0;
-        DsrRefPtr<Surfaces7Box> s7_box;
+        Surfaces7Box *s7_raw = nullptr;
         IDirectDrawSurface7_r_ *surf = nullptr;
         {
             tt::ScopedLock p(present_lock_);
@@ -2369,18 +2406,25 @@ public:
             a7_box = alloc7_box_; a7_box->pin();
             p7_box = pres7_box_; if (p7_box) p7_box->pin();
             id = alloc7_id_;
-            s7_box = surfaces7_;
-            size_t cnt = s7_box->v.size();
+            s7_raw = surfaces7_.p;
+            s7_raw->refs.fetch_add(1, std::memory_order_relaxed);
+            size_t cnt = s7_raw->v.size();
             if (cnt > 1) {
                 size_t back_cnt = cnt - 1;
                 size_t idx = cnt - 1 - (present7_idx_++ % back_cnt);
-                surf = s7_box->v[idx];
+                surf = s7_raw->v[idx];
             } else {
-                surf = s7_box->v[0];
+                surf = s7_raw->v[0];
             }
         }
+        refs.hold(a7_box, [](void *x) { static_cast<ApBox *>(x)->unpin(); });
+        if (p7_box) refs.hold(p7_box, [](void *x) { static_cast<ApBox *>(x)->unpin(); });
+        refs.hold(s7_raw, [](void *x) {
+            auto *b = static_cast<Surfaces7Box *>(x);
+            if (b->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete b;
+        });
         if (surf) {
-            static_cast<IVMRSurfaceAllocator7_ *>(a7_box->p)->PrepareSurface(id, surf, 0);
+            { tt::AppCall app; static_cast<IVMRSurfaceAllocator7_ *>(a7_box->p)->PrepareSurface(id, surf, 0); }
             VMRPRESENTATIONINFO7_ pi{};
             FrameRef pixels, raw;
             GUID raw_sub = {};
@@ -2407,7 +2451,10 @@ public:
             if (!pixels.empty() || !raw.empty()) {
                 DDSURFACEDESC2_r_ ddsd{};
                 ddsd.dwSize = sizeof(ddsd);
-                if (surf->Lock(nullptr, &ddsd, 0x00000001u /* DDLOCK_WAIT */ | 0x00000020u /* DDLOCK_WRITEONLY */, nullptr) >= 0) {
+                HRESULT lhr;
+                { tt::AppCall app; lhr = surf->Lock(nullptr, &ddsd, 0x00000001u /* DDLOCK_WAIT */ | 0x00000020u /* DDLOCK_WRITEONLY */, nullptr); }
+                if (lhr >= 0) {
+                    refs.hold(surf, [](void *x) { tt::AppCall app; static_cast<IDirectDrawSurface7_r_ *>(x)->Unlock(nullptr); });
                     if (ddsd.lpSurface && ddsd.lPitch > 0) {
                         UINT dfmt = D3DFMT_UNKNOWN;
                         const DDPIXELFORMAT_r_ &pf = ddsd.ddpfPixelFormat;
@@ -2425,14 +2472,11 @@ public:
                         if (can_upload_surface(dfmt, pixels, raw, raw_sub) && dw > 0 && dh > 0)
                             write_surface_bits((BYTE *)ddsd.lpSurface, (INT)ddsd.lPitch, dfmt, sh, fw, dw, dh, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up);
                     }
-                    surf->Unlock(nullptr);
+                    refs.undo(surf);
                 }
             }
-            if (p7_box) static_cast<IVMRImagePresenter7_ *>(p7_box->p)->PresentImage(id, &pi);
+            if (p7_box) { tt::AppCall app; static_cast<IVMRImagePresenter7_ *>(p7_box->p)->PresentImage(id, &pi); }
         }
-        s7_box.reset();
-        if (p7_box) p7_box->unpin();
-        a7_box->unpin();
     }
     HRESULT init_device(DWORD req_bufs = 0)
     {
@@ -2531,13 +2575,13 @@ public:
     }
     void present()
     {
+        tt::CallRefs refs;
         ApBox *alloc_b = nullptr;
         ApBox *pres_b = nullptr;
         DWORD_PTR id = 0;
         DWORD idx = 0;
-        DsrRefPtr<Surfaces9Box> s9_box;
+        Surfaces9Box *s9_raw = nullptr;
         IDirect3DSurface9_ *surf = nullptr;
-        bool release_surf = false;
         {
             tt::ScopedLock p(present_lock_);
             DWORD n = surfaces_;
@@ -2547,18 +2591,25 @@ public:
             alloc_b = alloc9_box_; alloc_b->pin();
             pres_b = presenter_box_; if (pres_b) pres_b->pin();
             if (surfaces9_ && idx < surfaces9_->v.size()) {
-                s9_box = surfaces9_;
-                surf = s9_box->v[idx];
+                s9_raw = surfaces9_.p;
+                s9_raw->refs.fetch_add(1, std::memory_order_relaxed);
+                surf = s9_raw->v[idx];
             }
+        }
+        refs.hold(alloc_b, [](void *x) { static_cast<ApBox *>(x)->unpin(); });
+        if (pres_b) refs.hold(pres_b, [](void *x) { static_cast<ApBox *>(x)->unpin(); });
+        if (s9_raw) {
+            refs.hold(s9_raw, [](void *x) {
+                auto *b = static_cast<Surfaces9Box *>(x);
+                if (b->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete b;
+            });
         }
         IDirect3DSurface9_ *old_staging = nullptr;
         if (!surf) {
-            if (static_cast<IVMRSurfaceAllocator9_ *>(alloc_b->p)->GetSurface(id, idx, 0, &surf) < 0 || !surf) {
-                if (pres_b) pres_b->unpin();
-                alloc_b->unpin();
-                return;
-            }
-            release_surf = true;
+            HRESULT ghr;
+            { tt::AppCall app; ghr = static_cast<IVMRSurfaceAllocator9_ *>(alloc_b->p)->GetSurface(id, idx, 0, &surf); }
+            if (ghr < 0 || !surf) return;
+            refs.hold(surf, [](void *x) { tt::com_release_safe(static_cast<IDirect3DSurface9_ *>(x)); });
         }
         VMR9PresentationInfo pi = {};
         pi.lpSurf = surf;
@@ -2582,20 +2633,25 @@ public:
                 raw_bottom_up = raw_bottom_up_;
             }
         }
-        if (!pixels.empty() || !raw.empty())
+        if (!pixels.empty() || !raw.empty()) {
             old_staging = upload(surf, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up, fw, fh);
-        if (pres_b) static_cast<IVMRImagePresenter9_ *>(pres_b->p)->PresentImage(id, &pi);
-        if (old_staging) old_staging->Release();
-        if (release_surf) surf->Release();
-        s9_box.reset();
-        if (pres_b) pres_b->unpin();
-        alloc_b->unpin();
+            if (old_staging) refs.hold(old_staging, [](void *x) { tt::com_release_safe(static_cast<IDirect3DSurface9_ *>(x)); });
+        }
+        if (pres_b) { tt::AppCall app; static_cast<IVMRImagePresenter9_ *>(pres_b->p)->PresentImage(id, &pi); }
+    }
+    static bool plane_writable(BYTE *base, size_t off_bytes, size_t pitch, size_t rows, size_t row_bytes)
+    {
+        if (!base || !rows || !row_bytes) return false;
+        size_t span = 0, need = 0;
+        if (!tt::checked_mul(rows - 1u, pitch, &span) || !tt::checked_add(span, row_bytes, &need)) return false;
+        if ((uintptr_t)base > UINTPTR_MAX - off_bytes) return false;
+        return tt_mem_writable(base + off_bytes, need);
     }
     static void copy_rows(BYTE *dst, INT pitch, const uint8_t *src, LONG src_w, LONG w, LONG h, bool opaque)
     {
-        if (pitch <= 0 || src_w <= 0 || w <= 0 || h <= 0) return;
+        if (!dst || pitch <= 0 || src_w <= 0 || w <= 0 || h <= 0) return;
         LONG cw = std::min(w, std::min(src_w, (LONG)((size_t)pitch / 4u)));
-        if (cw <= 0) return;
+        if (cw <= 0 || !plane_writable(dst, 0, (size_t)pitch, (size_t)h, (size_t)cw * 4u)) return;
         for (LONG y = 0; y < h; y++) {
             uint32_t *d = (uint32_t *)(dst + (size_t)pitch * (size_t)y);
             const uint32_t *s = (const uint32_t *)(src + (size_t)y * (size_t)src_w * 4u);
@@ -2633,7 +2689,7 @@ public:
                                    const FrameRef &pixels, const FrameRef &raw,
                                    const GUID &raw_sub, size_t raw_stride, LONG raw_src_h, bool raw_bottom_up)
     {
-        if (dst_pitch <= 0 || w <= 0 || h <= 0) return;
+        if (!dst || dst_pitch <= 0 || w <= 0 || h <= 0) return;
         UINT rf = subtype_to_d3dfmt(raw_sub);
         if (!raw.empty() && rf == dst_fmt && raw_stride > 0 && raw_src_h >= h) {
             if (dst_fmt == D3DFMT_NV12) {
@@ -2642,11 +2698,16 @@ public:
                 size_t uv_row = ((size_t)w + 1u) & ~1u;
                 if (raw.size() >= raw_stride * ((size_t)raw_src_h + uv_src_h)) {
                     size_t y_copy = std::min((size_t)w, std::min(raw_stride, (size_t)dst_pitch));
+                    size_t uv_copy = std::min(uv_row, std::min(raw_stride, (size_t)dst_pitch));
+                    size_t uv_off = 0;
+                    if (!tt::checked_mul((size_t)surf_h, (size_t)dst_pitch, &uv_off) ||
+                        !plane_writable(dst, 0, (size_t)dst_pitch, (size_t)h, y_copy) ||
+                        !plane_writable(dst, uv_off, (size_t)dst_pitch, uv_h, uv_copy))
+                        return;
                     for (LONG y = 0; y < h; y++)
                         memcpy(dst + (size_t)y * (size_t)dst_pitch, raw.data() + (size_t)y * raw_stride, y_copy);
                     const BYTE *src_uv = raw.data() + (size_t)raw_src_h * raw_stride;
-                    BYTE *dst_uv = dst + (size_t)surf_h * (size_t)dst_pitch;
-                    size_t uv_copy = std::min(uv_row, std::min(raw_stride, (size_t)dst_pitch));
+                    BYTE *dst_uv = dst + uv_off;
                     for (size_t y = 0; y < uv_h; y++)
                         memcpy(dst_uv + y * (size_t)dst_pitch, src_uv + y * raw_stride, uv_copy);
                 }
@@ -2660,13 +2721,21 @@ public:
                 size_t uv_h = ((size_t)h + 1u) / 2u;
                 if (raw.size() >= raw_stride * (size_t)raw_src_h + 2u * uv_src_stride * uv_src_h) {
                     size_t y_copy = std::min((size_t)w, std::min(raw_stride, (size_t)dst_pitch));
+                    size_t uv_copy = std::min(uv_w, std::min(uv_src_stride, uv_dst_pitch));
+                    size_t v_off = 0, uv_plane_sz = 0, u_off = 0;
+                    if (!tt::checked_mul((size_t)surf_h, (size_t)dst_pitch, &v_off) ||
+                        !tt::checked_mul(((size_t)surf_h + 1u) / 2u, uv_dst_pitch, &uv_plane_sz) ||
+                        !tt::checked_add(v_off, uv_plane_sz, &u_off) ||
+                        !plane_writable(dst, 0, (size_t)dst_pitch, (size_t)h, y_copy) ||
+                        !plane_writable(dst, v_off, uv_dst_pitch, uv_h, uv_copy) ||
+                        !plane_writable(dst, u_off, uv_dst_pitch, uv_h, uv_copy))
+                        return;
                     for (LONG y = 0; y < h; y++)
                         memcpy(dst + (size_t)y * (size_t)dst_pitch, raw.data() + (size_t)y * raw_stride, y_copy);
                     const BYTE *src_v = raw.data() + (size_t)raw_src_h * raw_stride;
                     const BYTE *src_u = src_v + uv_src_h * uv_src_stride;
-                    BYTE *dst_v = dst + (size_t)surf_h * (size_t)dst_pitch;
-                    BYTE *dst_u = dst_v + (((size_t)surf_h + 1u) / 2u) * uv_dst_pitch;
-                    size_t uv_copy = std::min(uv_w, std::min(uv_src_stride, uv_dst_pitch));
+                    BYTE *dst_v = dst + v_off;
+                    BYTE *dst_u = dst + u_off;
                     for (size_t y = 0; y < uv_h; y++) {
                         memcpy(dst_v + y * uv_dst_pitch, src_v + y * uv_src_stride, uv_copy);
                         memcpy(dst_u + y * uv_dst_pitch, src_u + y * uv_src_stride, uv_copy);
@@ -2676,7 +2745,8 @@ public:
             }
             if (dst_fmt == D3DFMT_YUY2 || dst_fmt == D3DFMT_UYVY) {
                 size_t row_bytes = std::min((((size_t)w + 1u) & ~1u) * 2u, std::min(raw_stride, (size_t)dst_pitch));
-                if (raw.size() >= raw_stride * (size_t)raw_src_h) {
+                if (raw.size() >= raw_stride * (size_t)raw_src_h &&
+                    plane_writable(dst, 0, (size_t)dst_pitch, (size_t)h, row_bytes)) {
                     for (LONG y = 0; y < h; y++)
                         memcpy(dst + (size_t)y * (size_t)dst_pitch, raw.data() + (size_t)y * raw_stride, row_bytes);
                 }
@@ -2685,7 +2755,8 @@ public:
             size_t bpp = (dst_fmt == D3DFMT_R8G8B8) ? 3u
                        : (dst_fmt == D3DFMT_X8R8G8B8 || dst_fmt == D3DFMT_A8R8G8B8) ? 4u : 2u;
             size_t row_bytes = std::min((size_t)w * bpp, std::min(raw_stride, (size_t)dst_pitch));
-            if (raw.size() >= raw_stride * (size_t)raw_src_h) {
+            if (raw.size() >= raw_stride * (size_t)raw_src_h &&
+                plane_writable(dst, 0, (size_t)dst_pitch, (size_t)h, row_bytes)) {
                 for (LONG y = 0; y < h; y++) {
                     size_t sy = raw_bottom_up ? (size_t)(raw_src_h - 1 - y) : (size_t)y;
                     BYTE *drow = dst + (size_t)y * (size_t)dst_pitch;
@@ -2710,6 +2781,7 @@ public:
             return;
         }
         if (raw.empty() || raw_stride == 0 || raw_src_h < h) return;
+        if (!plane_writable(dst, 0, (size_t)dst_pitch, (size_t)h, (size_t)cw * 4u)) return;
         auto clamp8 = [](int v) -> BYTE { return (BYTE)(v < 0 ? 0 : (v > 255 ? 255 : v)); };
         auto yuv_to_bgra = [&](BYTE *px, int Y, int U, int V) {
             int c = 298 * (Y - 16), u = U - 128, v = V - 128;
@@ -2787,7 +2859,9 @@ public:
                                size_t raw_stride, LONG raw_src_h, bool raw_bottom_up, LONG fw, LONG fh)
     {
         D3DSURFACE_DESC_ d = {};
-        if (surf->GetDesc(&d) < 0) return nullptr;
+        HRESULT dhr;
+        { tt::AppCall app; dhr = surf->GetDesc(&d); }
+        if (dhr < 0) return nullptr;
         if (!can_upload_surface(d.Format, pixels, raw, raw_sub)) return nullptr;
         /* Mesa 26.3 lavapipe SIGSEGVs in handle_compute_pipeline when DXVK runs YUV unpack compute shaders
          * on D3DPOOL_DEFAULT NV12/YV12/YUY2/UYVY surfaces; skip YUV GPU upload only on lavapipe. */
@@ -2796,14 +2870,21 @@ public:
             return nullptr;
         LONG w = (LONG)d.Width < fw ? (LONG)d.Width : fw, h = (LONG)d.Height < fh ? (LONG)d.Height : fh;
         if (w <= 0 || h <= 0) return nullptr;
-        D3DLOCKED_RECT_ lr;
+        tt::CallRefs refs;
+        auto unlock_surf = [](void *x) { tt::AppCall app; static_cast<IDirect3DSurface9_ *>(x)->UnlockRect(); };
+        auto rel_surf = [](void *x) { tt::com_release_safe(static_cast<IDirect3DSurface9_ *>(x)); };
+        D3DLOCKED_RECT_ lr = {};
         /* Lock directly when supported (non-default pool, dynamic textures, and lockable default-pool offscreen surfaces);
          * fall back to a system-memory staging surface + UpdateSurface for non-lockable default-pool targets/textures. */
-        if ((d.Pool != D3DPOOL_DEFAULT || (d.Usage & 0x200 /* D3DUSAGE_DYNAMIC */) || !(d.Usage & 1 /* D3DUSAGE_RENDERTARGET */)) &&
-            surf->LockRect(&lr, nullptr, 0) >= 0) {
-            write_surface_bits((BYTE *)lr.pBits, lr.Pitch, d.Format, d.Height, fw, w, h, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up);
-            surf->UnlockRect();
-            return nullptr;
+        if (d.Pool != D3DPOOL_DEFAULT || (d.Usage & 0x200 /* D3DUSAGE_DYNAMIC */) || !(d.Usage & 1 /* D3DUSAGE_RENDERTARGET */)) {
+            HRESULT lhr;
+            { tt::AppCall app; lhr = surf->LockRect(&lr, nullptr, 0); }
+            if (lhr >= 0) {
+                refs.hold(surf, unlock_surf);
+                write_surface_bits((BYTE *)lr.pBits, lr.Pitch, d.Format, d.Height, fw, w, h, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up);
+                refs.undo(surf);
+                return nullptr;
+            }
         }
         ApBox *dev_b = nullptr;
         IDirect3DSurface9_ *stg = nullptr;
@@ -2815,29 +2896,47 @@ public:
             stg = staging_;
             staging_ = nullptr;
         }
+        refs.hold(dev_b, [](void *x) { static_cast<ApBox *>(x)->unpin(); });
+        if (stg) refs.hold(stg, rel_surf);
         IDirect3DDevice9_ *dev = static_cast<IDirect3DDevice9_ *>(dev_b->p);
         IDirect3DSurface9_ *old_staging = nullptr;
         if (stg) {
             D3DSURFACE_DESC_ sd = {};
-            stg->GetDesc(&sd);
+            { tt::AppCall app; stg->GetDesc(&sd); }
             if (sd.Width != d.Width || sd.Height != d.Height || sd.Format != d.Format) { old_staging = stg; stg = nullptr; }
         }
-        if (!stg && dev->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM, &stg, nullptr) < 0) stg = nullptr;
-        if (stg && stg->LockRect(&lr, nullptr, 0) >= 0) {
-            write_surface_bits((BYTE *)lr.pBits, lr.Pitch, d.Format, d.Height, fw, w, h, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up);
-            stg->UnlockRect();
-            if (dev->UpdateSurface(stg, nullptr, surf, nullptr) < 0 && surf->LockRect(&lr, nullptr, 0) >= 0) {
-                /* a surface UpdateSurface cannot write (not in the default pool): lock it */
+        if (!stg) {
+            HRESULT chr;
+            { tt::AppCall app; chr = dev->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM, &stg, nullptr); }
+            if (chr < 0) stg = nullptr;
+            else if (stg) refs.hold(stg, rel_surf);
+        }
+        if (stg) {
+            HRESULT lhr;
+            { tt::AppCall app; lhr = stg->LockRect(&lr, nullptr, 0); }
+            if (lhr >= 0) {
+                refs.hold(stg, unlock_surf);
                 write_surface_bits((BYTE *)lr.pBits, lr.Pitch, d.Format, d.Height, fw, w, h, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up);
-                surf->UnlockRect();
+                refs.undo(stg);
+                HRESULT uhr;
+                { tt::AppCall app; uhr = dev->UpdateSurface(stg, nullptr, surf, nullptr); }
+                if (uhr < 0) {
+                    HRESULT flhr;
+                    { tt::AppCall app; flhr = surf->LockRect(&lr, nullptr, 0); }
+                    if (flhr >= 0) {
+                        /* a surface UpdateSurface cannot write (not in the default pool): lock it */
+                        refs.hold(surf, unlock_surf);
+                        write_surface_bits((BYTE *)lr.pBits, lr.Pitch, d.Format, d.Height, fw, w, h, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up);
+                        refs.undo(surf);
+                    }
+                }
             }
         }
         if (stg) {
             tt::ScopedLock p(present_lock_);
-            if (dev_box_ == dev_b && !staging_) { staging_ = stg; stg = nullptr; }
+            if (dev_box_ == dev_b && !staging_) { staging_ = stg; refs.give(stg); }
         }
-        if (stg) stg->Release();
-        dev_b->unpin();
+        if (old_staging) refs.give(old_staging);
         return old_staging;
     }
     bool connected_() { return in_->connected(); }
@@ -3964,6 +4063,7 @@ HRESULT AllocNotify::ChangeD3DDevice(IDirect3DDevice9_ *d, HMONITOR m)
     HRESULT hr = S_OK;
     VideoRenderer::ApBox *reinit_alloc = nullptr;
     DWORD_PTR reinit_id = 0;
+    bool need_term = false;
     DsrRefPtr<VideoRenderer::Surfaces9Box> old_surfs9;
     {
         tt::ScopedLock p(r->present_lock_);   /* not lock_: called from PresentImage on the streaming thread */
@@ -3981,16 +4081,20 @@ HRESULT AllocNotify::ChangeD3DDevice(IDirect3DDevice9_ *d, HMONITOR m)
             reinit_alloc->pin();
             reinit_id = r->alloc_id_;
             r->surfaces_ = 0;
+            need_term = !r->alloc9_terminated_;
+            r->alloc9_terminated_ = true;
         }
     }
+    tt::CallRefs refs;
+    if (old_dev) refs.hold(old_dev, [](void *x) { static_cast<VideoRenderer::ApBox *>(x)->unpin(); });
+    if (old_staging) refs.hold(old_staging, [](void *x) { tt::com_release_safe(static_cast<IDirect3DSurface9_ *>(x)); });
+    if (reinit_alloc) refs.hold(reinit_alloc, [](void *x) { static_cast<VideoRenderer::ApBox *>(x)->unpin(); });
     old_surfs9.reset();
     if (reinit_alloc) {
-        static_cast<IVMRSurfaceAllocator9_ *>(reinit_alloc->p)->TerminateDevice(reinit_id);
-        reinit_alloc->unpin();
+        if (need_term) { tt::AppCall app; static_cast<IVMRSurfaceAllocator9_ *>(reinit_alloc->p)->TerminateDevice(reinit_id); }
+        refs.undo(reinit_alloc);
         hr = r->init_device();
     }
-    if (old_staging) old_staging->Release();
-    if (old_dev) old_dev->unpin();
     return hr;
 }
 HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, IDirect3DSurface9_ **s)

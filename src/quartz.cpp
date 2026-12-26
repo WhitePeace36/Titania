@@ -3484,9 +3484,16 @@ HRESULT Position::get_Duration(REFTIME *t)
     *t = d / 1e7;
     return hr;
 }
+static bool reftime_to_100ns(REFTIME t, LONGLONG *out)
+{
+    if (!isfinite(t) || t < 0.0 || t > 922337203685.0) return false;
+    *out = (LONGLONG)(t * 1e7);
+    return true;
+}
 HRESULT Position::put_CurrentPosition(REFTIME t)
 {
-    LONGLONG p = (LONGLONG)(t * 1e7);
+    LONGLONG p = 0;
+    if (!reftime_to_100ns(t, &p)) return E_INVALIDARG;
     return g->ms_.SetPositions(&p, AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning);
 }
 HRESULT Position::get_CurrentPosition(REFTIME *t)
@@ -3507,7 +3514,8 @@ HRESULT Position::get_StopTime(REFTIME *t)
 }
 HRESULT Position::put_StopTime(REFTIME t)
 {
-    LONGLONG p = (LONGLONG)(t * 1e7);
+    LONGLONG p = 0;
+    if (!reftime_to_100ns(t, &p)) return E_INVALIDARG;
     return g->ms_.SetPositions(nullptr, AM_SEEKING_NoPositioning, &p, AM_SEEKING_AbsolutePositioning);
 }
 HRESULT Position::put_Rate(double r) { return g->ms_.SetRate(r); }

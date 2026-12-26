@@ -304,8 +304,16 @@ HRESULT WINAPI GrabMemInput::ReceiveCanBlock() { return pin_->mem_.ReceiveCanBlo
 
 HRESULT GrabIn::check_type(const AM_MEDIA_TYPE *mt)
 {
+    if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return S_FALSE;
     Grabber *g = (Grabber *)filter_;
-    if (!grab_mt_match(g->want_, mt)) return S_FALSE;
+    AM_MEDIA_TYPE want = {};
+    {
+        tt::ScopedLock l(g->lock_);
+        want.majortype = g->want_.majortype;
+        want.subtype = g->want_.subtype;
+        want.formattype = g->want_.formattype;
+    }
+    if (!grab_mt_match(want, mt)) return S_FALSE;
     IPin_ *out_peer = nullptr;
     if (g->out_->ConnectedTo(&out_peer) >= 0 && out_peer) {
         HRESULT hr = out_peer->QueryAccept(mt);
@@ -328,8 +336,16 @@ HRESULT WINAPI GrabIn::EnumMediaTypes(IEnumMediaTypes_ **out)
 }
 HRESULT GrabOut::check_type(const AM_MEDIA_TYPE *mt)
 {
+    if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return S_FALSE;
     Grabber *g = (Grabber *)filter_;
-    if (!grab_mt_match(g->want_, mt)) return S_FALSE;
+    AM_MEDIA_TYPE want = {};
+    {
+        tt::ScopedLock l(g->lock_);
+        want.majortype = g->want_.majortype;
+        want.subtype = g->want_.subtype;
+        want.formattype = g->want_.formattype;
+    }
+    if (!grab_mt_match(want, mt)) return S_FALSE;
     IPin_ *in_peer = nullptr;
     if (g->in_->ConnectedTo(&in_peer) >= 0 && in_peer) {
         HRESULT hr = in_peer->QueryAccept(mt);

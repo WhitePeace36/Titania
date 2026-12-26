@@ -23,7 +23,9 @@
 #include "util/dib.h"
 #include "util/file_url.h"
 #include "util/locked_copy.h"
+#include "util/plain_lock.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
 #include <deque>
 
@@ -688,6 +690,8 @@ public:
     HRESULT on_connect(IPin_ *peer) override;
     bool open_decoder();
     void add_palette(AVPacket *pkt);
+    AVPacket *cur_pkt_ = nullptr;
+    static void thread_undo(void *arg);
     static void thread(void *p);
     int process(AVFrame *f);   /* 0 ok, 1 delivery stopped, 2 past the stop position */
     int deliver_video(AVFrame *f, LONGLONG t, LONGLONG dur);
@@ -712,6 +716,7 @@ public:
     bool quit_ = false, streaming_ = false, stopping_ = false, stop_pending_ = false;
     uint32_t stop_gen_ = 0;
     HANDLE demux_ = nullptr;
+    AVPacket *demux_pkt_ = nullptr;
     std::vector<SplitOut *> streams_;       /* the pins being streamed (connected, decoder open) */
     LONGLONG start_ = 0, stop_ = 0;         /* media times of the segment */
     double rate_ = 1.0;
@@ -790,8 +795,10 @@ public:
             return E_OUTOFMEMORY;
         }
         fmt_->pb = io_;
-        if (av.avformat_open_input(&fmt_, nullptr, nullptr, nullptr) < 0) { fmt_ = nullptr; close(); return VFW_E_UNSUPPORTED_STREAM; }
-        if (av.avformat_find_stream_info(fmt_, nullptr) < 0) { close(); return VFW_E_UNSUPPORTED_STREAM; }
+        tt::UnwindUndo open_undo(this, [](void *x) { static_cast<Splitter *>(x)->close(); }, /*at_end=*/false);
+        if (av.avformat_open_input(&fmt_, nullptr, nullptr, nullptr) < 0) { open_undo.end(); fmt_ = nullptr; close(); return VFW_E_UNSUPPORTED_STREAM; }
+        if (av.avformat_find_stream_info(fmt_, nullptr) < 0) { open_undo.end(); close(); return VFW_E_UNSUPPORTED_STREAM; }
+        open_undo.end();
         t0_ = fmt_->start_time != AV_NOPTS_VALUE ? fmt_->start_time * 10 : 0;
         duration_ = fmt_->duration != AV_NOPTS_VALUE ? fmt_->duration * 10 : 0;
         int nv = 0, na = 0;
@@ -855,9 +862,24 @@ public:
         return v;
     }
     LONGLONG media_time(int64_t pts, AVRational tb) { return tt_av_to_100ns(pts, tb) - t0_; }
+    static void demux_undo(void *arg)
+    {
+        Splitter *s = static_cast<Splitter *>(arg);
+        if (!s) return;
+        AVPacket *pkt = nullptr;
+        {
+            tt::PlainLock l(s->q_lock_);
+            pkt = s->demux_pkt_;
+            s->demux_pkt_ = nullptr;
+            for (auto *o : s->streams_) o->eof_ = true;
+            pthread_cond_broadcast(&s->q_cond_);
+        }
+        if (pkt) av.av_packet_free(&pkt);
+    }
     static void demux(void *p)
     {
         Splitter *s = (Splitter *)p;
+        tt::UnwindUndo undo(s, demux_undo, /*at_end=*/true);
         std::vector<SplitOut *> act = s->streams_;
         for (;;) {
             pthread_mutex_lock(&s->q_lock_);
@@ -881,8 +903,13 @@ public:
             if (s->quit_ || !any_open) { pthread_mutex_unlock(&s->q_lock_); break; }
             pthread_mutex_unlock(&s->q_lock_);
             AVPacket *pkt = av.av_packet_alloc();
+            {
+                tt::ScopedLock ql(s->q_lock_);
+                s->demux_pkt_ = pkt;
+            }
             int r = pkt ? av.av_read_frame(s->fmt_, pkt) : AVERROR(ENOMEM);   /* out of memory ends the stream */
             pthread_mutex_lock(&s->q_lock_);
+            s->demux_pkt_ = nullptr;
             if (r < 0) {
                 for (auto *o : act) o->eof_ = true;
                 pthread_cond_broadcast(&s->q_cond_);
@@ -896,6 +923,7 @@ public:
             pthread_mutex_unlock(&s->q_lock_);
             if (pkt) av.av_packet_free(&pkt);
         }
+        undo.end();
     }
     void snap_allocs(tt::CallRefs &refs, std::vector<IMemAllocator_ *> &out)
     {
@@ -1509,16 +1537,38 @@ int SplitOut::process(AVFrame *f)
     if (t >= 0 && t + dur <= s_->start_) return 0;
     return deliver_audio(f, t);
 }
+void SplitOut::thread_undo(void *arg)
+{
+    SplitOut *o = static_cast<SplitOut *>(arg);
+    if (!o || !o->s_) return;
+    Splitter *s = o->s_;
+    std::deque<AVPacket *> drop;
+    AVPacket *pkt = nullptr;
+    {
+        tt::PlainLock l(s->q_lock_);
+        pkt = o->cur_pkt_;
+        o->cur_pkt_ = nullptr;
+        o->eof_ = true;
+        drop.swap(o->q_);
+        pthread_cond_broadcast(&s->q_cond_);
+    }
+    if (pkt) av.av_packet_free(&pkt);
+    for (auto *q : drop) av.av_packet_free(&q);
+    if (o->frame_) av.av_frame_unref(o->frame_);
+}
 void SplitOut::thread(void *p)
 {
     SplitOut *o = (SplitOut *)p;
     Splitter *s = o->s_;
+    tt::UnwindUndo undo(o, thread_undo, /*at_end=*/true);
     auto finish_q = [&]() {
         std::deque<AVPacket *> drop;
         pthread_mutex_lock(&s->q_lock_);
+        o->cur_pkt_ = nullptr;
         o->eof_ = true;
         drop.swap(o->q_);
         pthread_cond_broadcast(&s->q_cond_);
+        undo.end();
         pthread_mutex_unlock(&s->q_lock_);
         for (auto *pkt : drop) av.av_packet_free(&pkt);
     };
@@ -1533,7 +1583,7 @@ void SplitOut::thread(void *p)
         while (!s->quit_ && o->q_.empty() && !o->eof_) pthread_cond_wait(&s->q_cond_, &s->q_lock_);
         if (s->quit_) { pthread_mutex_unlock(&s->q_lock_); break; }
         AVPacket *pkt = nullptr;
-        if (!o->q_.empty()) { pkt = o->q_.front(); o->q_.pop_front(); pthread_cond_broadcast(&s->q_cond_); }
+        if (!o->q_.empty()) { pkt = o->q_.front(); o->q_.pop_front(); o->cur_pkt_ = pkt; pthread_cond_broadcast(&s->q_cond_); }
         pthread_mutex_unlock(&s->q_lock_);
         bool drain = !pkt;
         int res = 0;
@@ -1548,7 +1598,10 @@ void SplitOut::thread(void *p)
                 av.av_frame_unref(f);
             }
         }
-        if (pkt) av.av_packet_free(&pkt);   /* (sets pkt to nullptr) */
+        if (pkt) {
+            { tt::ScopedLock ql(s->q_lock_); o->cur_pkt_ = nullptr; }
+            av.av_packet_free(&pkt);   /* (sets pkt to nullptr) */
+        }
         if (res == 1) break;           /* downstream stopped taking samples */
         if (res == 2 || drain) { eos = true; break; }
     }
