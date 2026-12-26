@@ -9,6 +9,7 @@
  * decodes straight into the caller's buffer.
  */
 #include "wic.h"
+#include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -1385,16 +1386,35 @@ public:
         size_t out_bytes = 0;
         if (n && (!tt::checked_mul((size_t)n, sizeof(*out), &out_bytes) || !tt_mem_writable(out, out_bytes))) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IEnumUnknown_ *>(this));
-        ULONG k = 0;
-        for (; k < n && pos < items.size(); k++, pos++) {
-            tt::IUnknown *u = items[pos];
+        size_t start = pos;
+        size_t avail = start < items.size() ? items.size() - start : 0;
+        ULONG take = (size_t)n < avail ? n : (ULONG)avail;
+        tt::CallRefs refs;
+        auto *staged = new (std::nothrow) std::vector<tt::IUnknown *>();
+        if (!staged) return E_OUTOFMEMORY;
+        tt::UnwindUndo staged_undo(staged, [](void *p) { delete static_cast<std::vector<tt::IUnknown *> *>(p); });
+        staged->reserve(take);
+        for (ULONG i = 0; i < take; i++) {
+            tt::IUnknown *u = items[start + i];
             { tt::AppCall app; u->AddRef(); }
-            if (!tt_poke(out + k, u)) {
-                tt::com_release_safe(u);
-                return E_INVALIDARG;
-            }
+            refs.hold(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            staged->push_back(u);
         }
-        if (fetched && !tt_poke(fetched, k)) return E_INVALIDARG;
+        ULONG k = (ULONG)staged->size();
+        bool ok = true;
+        size_t done = 0;
+        if (k > 0) ok = tt_poke_copy(out, staged->data(), (size_t)k * sizeof(*out), &done);
+        if (ok && fetched && !tt_poke(fetched, k)) ok = false;
+        if (!ok) {
+            if (done) tt_poke_zero(out, done);
+            staged_undo.end();
+            delete staged;
+            return E_INVALIDARG;
+        }
+        pos = start + k;
+        for (tt::IUnknown *u : *staged) refs.give(u);
+        staged_undo.end();
+        delete staged;
         return k == n ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override
@@ -1959,18 +1979,21 @@ HRESULT WINAPI FrameEncodeBlockWriter::GetCount(UINT *c)
 }
 HRESULT WINAPI FrameEncodeBlockWriter::GetReaderByIndex(UINT i, IWICMetadataReader_ **r)
 {
-    if (!r) return E_INVALIDARG;
+    if (!r || !tt_mem_writable(r, sizeof(*r))) return E_INVALIDARG;
     *r = nullptr;
     if (i >= fe->f->meta_writers.size()) return E_INVALIDARG;
     SelfPin self_pin(static_cast<IWICBitmapFrameEncode_ *>(fe));
     IWICMetadataWriter_ *w = fe->f->meta_writers[i];
     { tt::AppCall app; w->AddRef(); }
-    *r = w;
+    if (!tt_poke(r, static_cast<IWICMetadataReader_ *>(w))) {
+        tt::com_release_safe(w);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 HRESULT WINAPI FrameEncodeBlockWriter::GetEnumerator(IEnumUnknown_ **e)
 {
-    if (!e) return E_INVALIDARG;
+    if (!e || !tt_mem_writable(e, sizeof(*e))) return E_INVALIDARG;
     *e = nullptr;
     SelfPin self_pin(static_cast<IWICBitmapFrameEncode_ *>(fe));
     BlockWriterEnum *en = new (std::nothrow) BlockWriterEnum();
@@ -1982,8 +2005,12 @@ HRESULT WINAPI FrameEncodeBlockWriter::GetEnumerator(IEnumUnknown_ **e)
         { tt::AppCall app; w->AddRef(); }
         en->items.push_back(w);
     }
+    if (!tt_poke(e, static_cast<IEnumUnknown_ *>(en))) {
+        en_undo.end();
+        en->Release();
+        return E_INVALIDARG;
+    }
     en_undo.end();
-    *e = en;
     return S_OK;
 }
 HRESULT WINAPI FrameEncodeBlockWriter::InitializeFromBlockReader(IWICMetadataBlockReader_ *r)
@@ -2044,13 +2071,16 @@ HRESULT WINAPI FrameEncodeBlockWriter::InitializeFromBlockReader(IWICMetadataBlo
 }
 HRESULT WINAPI FrameEncodeBlockWriter::GetWriterByIndex(UINT i, IWICMetadataWriter_ **w)
 {
-    if (!w) return E_INVALIDARG;
+    if (!w || !tt_mem_writable(w, sizeof(*w))) return E_INVALIDARG;
     *w = nullptr;
     if (i >= fe->f->meta_writers.size()) return E_INVALIDARG;
     SelfPin self_pin(static_cast<IWICBitmapFrameEncode_ *>(fe));
     IWICMetadataWriter_ *cur = fe->f->meta_writers[i];
     { tt::AppCall app; cur->AddRef(); }
-    *w = cur;
+    if (!tt_poke(w, cur)) {
+        tt::com_release_safe(cur);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 HRESULT WINAPI FrameEncodeBlockWriter::AddWriter(IWICMetadataWriter_ *w)

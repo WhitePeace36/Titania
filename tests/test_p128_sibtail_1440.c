@@ -820,21 +820,30 @@ static int sub_shdocvw_gco(void)
     FlushInstructionCache(GetCurrentProcess(), ie_gco, 16);
 
     GUID *page = (GUID *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!page) return 5;
+    void **ppv_page = (void **)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!page || !ppv_page) return 5;
     page[0] = CLSID_WebBrowser_t;
     page[1] = IID_IClassFactory;
     g_shdocvw_prot_page = page;
     void *ppv = NULL;
     HRESULT hr = sh_gco(&page[0], &page[1], &ppv);
     VirtualProtect(page, 4096, PAGE_READWRITE, &old);
-    VirtualFree(page, 0, MEM_RELEASE);
-    if (SUCCEEDED(hr) && ppv) {
-        IUnknown_Release((IUnknown *)ppv);
+    if (FAILED(hr) || !ppv) {
+        VirtualFree(page, 0, MEM_RELEASE);
+        VirtualFree(ppv_page, 0, MEM_RELEASE);
         CoUninitialize();
-        return 0;
+        return 10;
     }
+    IUnknown_Release((IUnknown *)ppv);
+
+    /* R1 finding 1: protect ppv inside ieframe!DllGetClassObject so fallback tt_com_builtin_class_object hits tt_poke */
+    g_shdocvw_prot_page = ppv_page;
+    HRESULT hr2 = sh_gco(&page[0], &page[1], ppv_page);
+    VirtualProtect(ppv_page, 4096, PAGE_READWRITE, &old);
+    VirtualFree(page, 0, MEM_RELEASE);
+    VirtualFree(ppv_page, 0, MEM_RELEASE);
     CoUninitialize();
-    return 10;
+    return (hr2 == E_INVALIDARG) ? 0 : 11;
 }
 
 /* =====================================================================
@@ -1181,11 +1190,203 @@ static void test_xmllite_iids(void)
     }
 }
 
+/* R1 finding 2: shell32_fs ClassMonikerImpl::BindToObject non-host-heap clsid + non-.rodata act_iid */
+typedef struct FakeClassAct {
+    IClassActivatorVtbl *lpVtbl;
+    LONG refs;
+    int called;
+    int clsid_ok;
+    int riid_ok;
+} FakeClassAct;
+
+static HRESULT STDMETHODCALLTYPE fca_QI(IClassActivator *T, REFIID r, void **p) { (void)T; (void)r; if (p) *p = NULL; return E_NOINTERFACE; }
+static ULONG STDMETHODCALLTYPE fca_AddRef(IClassActivator *T) { return (ULONG)InterlockedIncrement(&((FakeClassAct *)T)->refs); }
+static ULONG STDMETHODCALLTYPE fca_Release(IClassActivator *T) { return (ULONG)InterlockedDecrement(&((FakeClassAct *)T)->refs); }
+static HRESULT STDMETHODCALLTYPE fca_GetClassObject(IClassActivator *T, REFCLSID rclsid, DWORD ctx, LCID lcid, REFIID riid, void **ppv)
+{
+    FakeClassAct *s = (FakeClassAct *)T;
+    (void)ctx; (void)lcid;
+    s->called++;
+    s->clsid_ok = is_guest_stack_or_heap_ptr(rclsid);
+    s->riid_ok = is_guest_stack_or_heap_ptr(riid);
+    if (ppv) *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static IClassActivatorVtbl g_fca_vtbl = { fca_QI, fca_AddRef, fca_Release, fca_GetClassObject };
+
+typedef struct FakeLeftMk {
+    IMonikerVtbl *lpVtbl;
+    LONG refs;
+    FakeClassAct *act;
+    int bind_riid_ok;
+} FakeLeftMk;
+
+static HRESULT STDMETHODCALLTYPE flm_QI(IMoniker *T, REFIID r, void **p) { (void)T; (void)r; if (p) *p = NULL; return E_NOINTERFACE; }
+static ULONG STDMETHODCALLTYPE flm_AddRef(IMoniker *T) { return (ULONG)InterlockedIncrement(&((FakeLeftMk *)T)->refs); }
+static ULONG STDMETHODCALLTYPE flm_Release(IMoniker *T) { return (ULONG)InterlockedDecrement(&((FakeLeftMk *)T)->refs); }
+static HRESULT STDMETHODCALLTYPE flm_GetClassID(IMoniker *T, CLSID *c) { (void)T; (void)c; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE flm_IsDirty(IMoniker *T) { (void)T; return S_FALSE; }
+static HRESULT STDMETHODCALLTYPE flm_Load(IMoniker *T, IStream *s) { (void)T; (void)s; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE flm_Save(IMoniker *T, IStream *s, BOOL b) { (void)T; (void)s; (void)b; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE flm_GetSizeMax(IMoniker *T, ULARGE_INTEGER *n) { (void)T; (void)n; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE flm_BindToObject(IMoniker *T, IBindCtx *pbc, IMoniker *pmk, REFIID riid, void **ppv)
+{
+    FakeLeftMk *s = (FakeLeftMk *)T;
+    (void)pbc; (void)pmk;
+    s->bind_riid_ok = is_guest_stack_or_heap_ptr(riid);
+    InterlockedIncrement(&s->act->refs);
+    *ppv = s->act;
+    return S_OK;
+}
+static IMonikerVtbl g_flm_vtbl = {
+    flm_QI, flm_AddRef, flm_Release, flm_GetClassID, flm_IsDirty, flm_Load, flm_Save, flm_GetSizeMax,
+    flm_BindToObject, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+};
+
+static void test_shell32_class_moniker(void)
+{
+    HMODULE h = LoadLibraryA("shell32.dll");
+    CHECK(h != NULL, "load shell32.dll");
+    if (!h) return;
+    typedef HRESULT (WINAPI *mk_fn)(IMoniker **);
+    mk_fn fn = (mk_fn)GetProcAddress(h, "SHCreateQueryCancelAutoPlayMoniker");
+    CHECK(fn != NULL, "SHCreateQueryCancelAutoPlayMoniker");
+    if (!fn) return;
+    IMoniker *mk = NULL;
+    HRESULT hr = fn(&mk);
+    CHECK(SUCCEEDED(hr) && mk != NULL, "SHCreateQueryCancelAutoPlayMoniker hr=0x%08lx", (unsigned long)hr);
+    if (!mk) return;
+    FakeClassAct act = { &g_fca_vtbl, 1, 0, 0, 0 };
+    FakeLeftMk lmk = { &g_flm_vtbl, 1, &act, 0 };
+    void *out = NULL;
+    IMoniker_BindToObject(mk, NULL, (IMoniker *)&lmk, &IID_IUnknown, &out);
+    CHECK(lmk.bind_riid_ok, "ClassMonikerImpl::BindToObject passed host .rodata act_iid to pmkToLeft->BindToObject");
+    CHECK(act.called == 1 && act.clsid_ok && act.riid_ok,
+          "ClassMonikerImpl::BindToObject passed host-heap clsid_ to IClassActivator::GetClassObject (called=%d clsid=%d riid=%d)",
+          act.called, act.clsid_ok, act.riid_ok);
+    CHECK(act.refs == 1, "IClassActivator ref leaked (refs=%ld)", (long)act.refs);
+    IMoniker_Release(mk);
+}
+
+/* R1 finding 3: wic_codecs BlockWriterEnum::Next 2-item rollback + FrameEncodeBlockWriter::GetEnumerator/GetWriterByIndex */
+DEFINE_GUID(IID_IWICMetadataBlockWriter_t, 0x08fb9676, 0xb444, 0x41e8, 0x8d, 0xbe, 0x6a, 0x53, 0xa5, 0x42, 0xbf, 0xf1);
+typedef struct IWICMetadataBlockWriter_t IWICMetadataBlockWriter_t;
+typedef struct IWICMetadataBlockWriter_tVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IWICMetadataBlockWriter_t *, REFIID, void **);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(IWICMetadataBlockWriter_t *);
+    ULONG   (STDMETHODCALLTYPE *Release)(IWICMetadataBlockWriter_t *);
+    HRESULT (STDMETHODCALLTYPE *GetContainerFormat)(IWICMetadataBlockWriter_t *, GUID *);
+    HRESULT (STDMETHODCALLTYPE *GetCount)(IWICMetadataBlockWriter_t *, UINT *);
+    HRESULT (STDMETHODCALLTYPE *GetReaderByIndex)(IWICMetadataBlockWriter_t *, UINT, IUnknown **);
+    HRESULT (STDMETHODCALLTYPE *GetEnumerator)(IWICMetadataBlockWriter_t *, IEnumUnknown **);
+    HRESULT (STDMETHODCALLTYPE *InitializeFromBlockReader)(IWICMetadataBlockWriter_t *, IUnknown *);
+    HRESULT (STDMETHODCALLTYPE *GetWriterByIndex)(IWICMetadataBlockWriter_t *, UINT, IUnknown **);
+    HRESULT (STDMETHODCALLTYPE *AddWriter)(IWICMetadataBlockWriter_t *, IUnknown *);
+    HRESULT (STDMETHODCALLTYPE *SetWriterByIndex)(IWICMetadataBlockWriter_t *, UINT, IUnknown *);
+    HRESULT (STDMETHODCALLTYPE *RemoveWriterByIndex)(IWICMetadataBlockWriter_t *, UINT);
+} IWICMetadataBlockWriter_tVtbl;
+struct IWICMetadataBlockWriter_t { IWICMetadataBlockWriter_tVtbl *lpVtbl; };
+
+typedef struct FakeMetaWriter {
+    void **lpVtbl;
+    LONG refs;
+    void *protect_page;
+} FakeMetaWriter;
+
+static HRESULT STDMETHODCALLTYPE fmw_QI(void *T, REFIID r, void **p) { (void)T; (void)r; if (p) *p = NULL; return E_NOINTERFACE; }
+static ULONG STDMETHODCALLTYPE fmw_AddRef(void *T)
+{
+    FakeMetaWriter *s = (FakeMetaWriter *)T;
+    ULONG r = (ULONG)InterlockedIncrement(&s->refs);
+    if (s->protect_page) {
+        DWORD old = 0;
+        VirtualProtect(s->protect_page, 4096, PAGE_NOACCESS, &old);
+        s->protect_page = NULL;
+    }
+    return r;
+}
+static ULONG STDMETHODCALLTYPE fmw_Release(void *T) { return (ULONG)InterlockedDecrement(&((FakeMetaWriter *)T)->refs); }
+static HRESULT STDMETHODCALLTYPE fmw_Stub(void *T) { (void)T; return E_NOTIMPL; }
+static void *g_fmw_vtbl[14] = {
+    (void *)fmw_QI, (void *)fmw_AddRef, (void *)fmw_Release,
+    (void *)fmw_Stub, (void *)fmw_Stub, (void *)fmw_Stub, (void *)fmw_Stub,
+    (void *)fmw_Stub, (void *)fmw_Stub, (void *)fmw_Stub, (void *)fmw_Stub,
+    (void *)fmw_Stub, (void *)fmw_Stub, (void *)fmw_Stub
+};
+
+static int sub_wic_blockwriter(void)
+{
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IWICImagingFactory *fac = NULL;
+    if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&fac))) return 2;
+    IWICBitmapEncoder *enc = NULL;
+    if (FAILED(IWICImagingFactory_CreateEncoder(fac, &GUID_ContainerFormatPng, NULL, &enc))) return 3;
+    IStream *stm = make_mem_stream((const BYTE *)"", 0);
+    if (!stm || FAILED(IWICBitmapEncoder_Initialize(enc, stm, WICBitmapEncoderNoCache))) return 4;
+    IWICBitmapFrameEncode *fe = NULL;
+    if (FAILED(IWICBitmapEncoder_CreateNewFrame(enc, &fe, NULL)) || FAILED(IWICBitmapFrameEncode_Initialize(fe, NULL))) return 5;
+    IWICMetadataBlockWriter_t *mbw = NULL;
+    if (FAILED(IWICBitmapFrameEncode_QueryInterface(fe, &IID_IWICMetadataBlockWriter_t, (void **)&mbw)) || !mbw) return 6;
+
+    FakeMetaWriter w0 = { g_fmw_vtbl, 1, NULL };
+    FakeMetaWriter w1 = { g_fmw_vtbl, 1, NULL };
+    if (FAILED(mbw->lpVtbl->AddWriter(mbw, (IUnknown *)&w0))) return 7;
+    if (FAILED(mbw->lpVtbl->AddWriter(mbw, (IUnknown *)&w1))) return 8;
+
+    void *page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!page) return 9;
+    DWORD old = 0;
+
+    /* 3a: GetWriterByIndex protects out inside AddRef -> E_INVALIDARG + no ref leak */
+    LONG r0 = w0.refs;
+    w0.protect_page = page;
+    HRESULT hr = mbw->lpVtbl->GetWriterByIndex(mbw, 0, (IUnknown **)page);
+    VirtualProtect(page, 4096, PAGE_READWRITE, &old);
+    if (hr != E_INVALIDARG || w0.refs != r0) return 10;
+
+    /* 3b: GetEnumerator protects out inside w1->AddRef -> E_INVALIDARG + no ref leak on w0 or w1 */
+    r0 = w0.refs;
+    LONG r1 = w1.refs;
+    w1.protect_page = page;
+    hr = mbw->lpVtbl->GetEnumerator(mbw, (IEnumUnknown **)page);
+    VirtualProtect(page, 4096, PAGE_READWRITE, &old);
+    if (hr != E_INVALIDARG || w0.refs != r0 || w1.refs != r1) return 11;
+
+    /* 3c: BlockWriterEnum::Next 2-item rollback when 2nd item's AddRef protects out */
+    IEnumUnknown *en = NULL;
+    if (FAILED(mbw->lpVtbl->GetEnumerator(mbw, &en)) || !en) return 12;
+    r0 = w0.refs; r1 = w1.refs;
+    ULONG fetched = 99;
+    w1.protect_page = page;
+    hr = IEnumUnknown_Next(en, 2, (IUnknown **)page, &fetched);
+    VirtualProtect(page, 4096, PAGE_READWRITE, &old);
+    if (hr != E_INVALIDARG || w0.refs != r0 || w1.refs != r1) return 13;
+
+    /* Verify pos was NOT advanced: subsequent Next(2) returns both items */
+    IUnknown *got[2] = { NULL, NULL };
+    fetched = 0;
+    hr = IEnumUnknown_Next(en, 2, got, &fetched);
+    if (hr != S_OK || fetched != 2 || got[0] != (IUnknown *)&w0 || got[1] != (IUnknown *)&w1) return 14;
+    IUnknown_Release(got[0]);
+    IUnknown_Release(got[1]);
+
+    IEnumUnknown_Release(en);
+    VirtualFree(page, 0, MEM_RELEASE);
+    mbw->lpVtbl->Release(mbw);
+    IWICBitmapFrameEncode_Release(fe);
+    IWICBitmapEncoder_Release(enc);
+    IStream_Release(stm);
+    IWICImagingFactory_Release(fac);
+    CoUninitialize();
+    return (w0.refs == 1 && w1.refs == 1) ? 0 : 15;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strncmp(argv[1], "--sub=", 6) == 0) {
         const char *s = argv[1] + 6;
         if (strcmp(s, "wic_qcap") == 0)        return sub_wic_qcap();
+        if (strcmp(s, "wic_blockwriter") == 0) return sub_wic_blockwriter();
         if (strcmp(s, "p2_nstc") == 0)         return sub_p2_nstc();
         if (strcmp(s, "shdocvw_gco") == 0)     return sub_shdocvw_gco();
         if (strcmp(s, "shell32_propstg") == 0) return sub_shell32_propstg();
@@ -1200,11 +1401,15 @@ int main(int argc, char **argv)
     test_shelllink();
     test_p2_launcher_propbag();
     test_shdocvw_folder_shortcut();
+    test_shell32_class_moniker();
     test_xmllite_iids();
 
     int rc;
     rc = run_child("wic_qcap", 3000);
     CHECK(rc == 0, "wic_codecs Decoder::QueryCapability post-AppCall raw *caps failed (rc=%d)", rc);
+
+    rc = run_child("wic_blockwriter", 3000);
+    CHECK(rc == 0, "wic_codecs BlockWriterEnum::Next / FrameEncodeBlockWriter post-AppCall rollback failed (rc=%d)", rc);
 
     rc = run_child("p2_nstc", 3000);
     CHECK(rc == 0, "p2_launcher NstcItemArrayImpl::GetItemAt SelfPin/poke failed (rc=%d)", rc);

@@ -249,6 +249,7 @@ public:
         *ppv = nullptr;
         GUID iid;
         if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
+        GUID clsid = clsid_;
         SelfPin pin(this);
         if (pmkToLeft) {
             if (!tt_probe_com_slots(pmkToLeft, { 8 })) return E_INVALIDARG;
@@ -264,14 +265,14 @@ public:
             }
             {
                 tt::UnwindUndo undo_act(act, [](void *x) { tt::com_release_safe(static_cast<IClassActivator_fs *>(x)); });
-                { tt::AppCall app; hr = act->GetClassObject(clsid_, 23 /* CLSCTX_ALL */, 0, iid, ppv); }
+                { tt::AppCall app; hr = act->GetClassObject(clsid, 23 /* CLSCTX_ALL */, 0, iid, ppv); }
                 undo_act.end();
             }
             tt::com_release_safe(act);
             return hr;
         }
         auto fn = TT_BUILTIN_FN("ole32", CoGetClassObject, HRESULT, const GUID *, DWORD, void *, const GUID *, void **);
-        return fn ? fn(&clsid_, 23 /* CLSCTX_ALL */, nullptr, &iid, ppv) : E_FAIL;
+        return fn ? fn(&clsid, 23 /* CLSCTX_ALL */, nullptr, &iid, ppv) : E_FAIL;
     }
     HRESULT WINAPI BindToStorage(void *, IMoniker_fs *, const GUID &, void **ppv) override
     {
