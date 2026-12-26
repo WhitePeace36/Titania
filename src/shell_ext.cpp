@@ -6366,17 +6366,24 @@ static WINAPI HRESULT tt_AccessibleObjectFromWindow(HWND hwnd, DWORD dwId, const
     static void *slot_;
     auto pSmto = (smto_t)tt_cached_builtin(&slot_, "user32", "SendMessageTimeoutW");
     if (pSmto) {
-        tt::GuestScratch<DWORD_PTR> lres;
-        if (lres) {
-            *lres.get() = 0;
-            tt::UnwindUndo lr_undo(lres.heap ? (void *)lres.get() : nullptr, [](void *p) { tt_heap_free(p); });
-            LRESULT ok = pSmto(hwnd, 0x003Du /* WM_GETOBJECT */, (WPARAM)0xFFFFFFFFu, (LPARAM)(DWORD)dwId, 0x2u /* SMTO_ABORTIFHUNG */, 1000, lres.get());
-            lr_undo.end();
-            if (ok) {
-                LRESULT lr = (LRESULT)*lres.get();
-                if (lr > 0) return tt_ObjectFromLresult(lr, riid, 0, ppvObject);
-                if (lr < 0) return (HRESULT)lr;
+        bool got = false;
+        LRESULT lr = 0;
+        {
+            tt::GuestScratch<DWORD_PTR> lres;
+            if (lres) {
+                *lres.get() = 0;
+                tt::UnwindUndo lr_undo(lres.heap ? (void *)lres.get() : nullptr, [](void *p) { tt_heap_free(p); });
+                LRESULT ok = pSmto(hwnd, 0x003Du /* WM_GETOBJECT */, (WPARAM)0xFFFFFFFFu, (LPARAM)(DWORD)dwId, 0x2u /* SMTO_ABORTIFHUNG */, 1000, lres.get());
+                lr_undo.end();
+                if (ok) {
+                    got = true;
+                    lr = (LRESULT)*lres.get();
+                }
             }
+        }
+        if (got) {
+            if (lr > 0) return tt_ObjectFromLresult(lr, riid, 0, ppvObject);
+            if (lr < 0) return (HRESULT)lr;
         }
     }
     return tt_CreateStdAccessibleObject(hwnd, (LONG)dwId, riid, ppvObject);
@@ -6582,22 +6589,37 @@ static WINAPI HRESULT tt_AccessibleChildren(IAccessible_acc *paccContainer, LONG
     if (total <= iChildStart) return S_FALSE;
     LONG n = (total - iChildStart < cChildren) ? (total - iChildStart) : cChildren;
     bool has_get_child = tt_probe_com_slots(paccContainer, { 9 }, false);
+    tt::CallRefs refs;
+    auto *out = new (std::nothrow) std::vector<AccVar_>();
+    if (!out) return E_OUTOFMEMORY;
+    tt::UnwindUndo out_undo(out, [](void *p) { delete static_cast<std::vector<AccVar_> *>(p); });
+    out->reserve((size_t)n);
     for (LONG i = 0; i < n; i++) {
         AccVar_ id = {}; id.vt = VT_I4; id.lVal = iChildStart + i + 1;
         IDispatch_acc *disp = nullptr;
         HRESULT chr = E_FAIL;
         if (has_get_child) { tt::AppCall app; chr = paccContainer->get_accChild(id, &disp); }
         if (chr == S_OK && disp) {
+            refs.hold(disp, acc_com_rel);
             AccVar_ dv = {}; dv.vt = VT_DISPATCH; dv.pdispVal = disp;
-            if (!tt_poke_copy(&rgvarChildren[i], &dv, sizeof dv)) {
-                tt::com_release_safe(static_cast<tt::IUnknown *>(disp));
-                return E_POINTER;
-            }
+            out->push_back(dv);
         } else {
-            if (!tt_poke_copy(&rgvarChildren[i], &id, sizeof id)) return E_POINTER;
+            out->push_back(id);
         }
     }
-    if (!tt_poke_copy(pcObtained, &n, sizeof n)) return E_POINTER;
+    bool ok = tt_poke_copy(rgvarChildren, out->data(), (size_t)n * sizeof(AccVar_)) &&
+              tt_poke_copy(pcObtained, &n, sizeof n);
+    if (!ok) {
+        tt_poke_zero(rgvarChildren, (size_t)n * sizeof(AccVar_));
+        out_undo.end();
+        delete out;
+        return E_POINTER;
+    }
+    for (const AccVar_ &v : *out) {
+        if (v.vt == VT_DISPATCH && v.pdispVal) refs.give(v.pdispVal);
+    }
+    out_undo.end();
+    delete out;
     return (n == cChildren) ? S_OK : S_FALSE;
 }
 
@@ -6640,14 +6662,15 @@ static WINAPI HRESULT tt_WindowFromAccessibleObject(IAccessible_acc *pacc, HWND 
         }
         if (nav_hr == S_OK) {
             if (end.vt == VT_I4 && end.lVal != 0) {
-                *phwnd = (HWND)(intptr_t)(int32_t)end.lVal;
+                HWND h = (HWND)(intptr_t)(int32_t)end.lVal;
                 acc_var_clear(&end);
+                if (!tt_poke_copy(phwnd, &h, sizeof h)) return E_POINTER;
                 return S_OK;
             }
             acc_var_clear(&end);
         }
         if (!tt_probe_com_slots(cur, { 7 }, false)) {
-            *phwnd = nullptr;
+            tt_poke(phwnd, (HWND)nullptr);
             return E_FAIL;
         }
         IDispatch_acc *parent_disp = nullptr;
@@ -6657,7 +6680,7 @@ static WINAPI HRESULT tt_WindowFromAccessibleObject(IAccessible_acc *pacc, HWND 
         refs.undo(cur);
         cur = nullptr;
         if (hr != S_OK || !parent_disp) {
-            *phwnd = nullptr;
+            tt_poke(phwnd, (HWND)nullptr);
             return (hr == S_OK) ? S_FALSE : hr;
         }
         if (!tt_probe_com_slots(parent_disp, { 0 }, false)) return E_FAIL;

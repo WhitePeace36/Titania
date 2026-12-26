@@ -235,6 +235,8 @@ struct FakeAcc {
     void *protect_page;
     SIZE_T protect_size;
     HWND win;
+    LONG child_count;
+    int no_olewin;
 };
 
 static FakeAcc *acc_from_ow(IOleWindow *ow)
@@ -259,7 +261,7 @@ static HRESULT WINAPI fa_qi(IAccessible *self, REFIID riid, void **out)
         *out = self;
         return S_OK;
     }
-    if (IsEqualIID(riid, &IID_IOleWindow)) {
+    if (IsEqualIID(riid, &IID_IOleWindow) && !a->no_olewin) {
         InterlockedIncrement(&a->refs);
         *out = (void *)&a->owVtbl;
         return S_OK;
@@ -274,7 +276,12 @@ static HRESULT WINAPI fa_gti(IAccessible *s, UINT i, LCID l, ITypeInfo **p) { (v
 static HRESULT WINAPI fa_gids(IAccessible *s, REFIID r, LPOLESTR *n, UINT c, LCID l, DISPID *d) { (void)s; (void)r; (void)n; (void)c; (void)l; (void)d; return E_NOTIMPL; }
 static HRESULT WINAPI fa_inv(IAccessible *s, DISPID d, REFIID r, LCID l, WORD w, DISPPARAMS *p, VARIANT *v, EXCEPINFO *e, UINT *a) { (void)s; (void)d; (void)r; (void)l; (void)w; (void)p; (void)v; (void)e; (void)a; return E_NOTIMPL; }
 static HRESULT WINAPI fa_get_parent(IAccessible *s, IDispatch **p) { (void)s; if (p) *p = NULL; return S_FALSE; }
-static HRESULT WINAPI fa_get_child_cnt(IAccessible *s, LONG *p) { (void)s; if (p) *p = 1; return S_OK; }
+static HRESULT WINAPI fa_get_child_cnt(IAccessible *s, LONG *p)
+{
+    FakeAcc *a = (FakeAcc *)s;
+    if (p) *p = a->child_count > 0 ? a->child_count : 1;
+    return S_OK;
+}
 static HRESULT WINAPI fa_get_child(IAccessible *self, VARIANT vc, IDispatch **ppd)
 {
     (void)vc;
@@ -294,7 +301,21 @@ static HRESULT WINAPI fa_help_topic(IAccessible *s, BSTR *f, VARIANT v, LONG *id
 static HRESULT WINAPI fa_get_var(IAccessible *s, VARIANT *p) { (void)s; if (p) VariantInit(p); return S_FALSE; }
 static HRESULT WINAPI fa_select(IAccessible *s, LONG f, VARIANT v) { (void)s; (void)f; (void)v; return S_OK; }
 static HRESULT WINAPI fa_loc(IAccessible *s, LONG *x, LONG *y, LONG *w, LONG *h, VARIANT v) { (void)s; (void)x; (void)y; (void)w; (void)h; (void)v; return S_FALSE; }
-static HRESULT WINAPI fa_nav(IAccessible *s, LONG d, VARIANT st, VARIANT *en) { (void)s; (void)d; (void)st; if (en) VariantInit(en); return S_FALSE; }
+static HRESULT WINAPI fa_nav(IAccessible *s, LONG d, VARIANT st, VARIANT *en)
+{
+    (void)st;
+    FakeAcc *a = (FakeAcc *)s;
+    if (d == 10 /* NAVDIR_INTERNAL_HWND */) {
+        maybe_protect(a);
+        if (en && a->win) {
+            en->vt = VT_I4;
+            en->lVal = (LONG)(intptr_t)a->win;
+            return S_OK;
+        }
+    }
+    if (en) VariantInit(en);
+    return S_FALSE;
+}
 static HRESULT WINAPI fa_hit(IAccessible *s, LONG x, LONG y, VARIANT *p) { (void)s; (void)x; (void)y; if (p) { p->vt = VT_I4; p->lVal = CHILDID_SELF; } return S_OK; }
 static HRESULT WINAPI fa_do_def(IAccessible *s, VARIANT v) { (void)s; (void)v; return S_OK; }
 static HRESULT WINAPI fa_put_str(IAccessible *s, VARIANT v, BSTR b) { (void)s; (void)v; (void)b; return E_NOTIMPL; }
@@ -411,8 +432,8 @@ static void test_sib_h15p4_12_and_p6_12_oleacc(void)
     CHECK(out_page != NULL, "VirtualAlloc out_page");
     if (!out_page) { DestroyWindow(hw); return; }
 
-    FakeAcc child = { &g_fa_vtbl, &g_fa_ow_vtbl, 1, NULL, S_OK, NULL, 0, hw };
-    FakeAcc root = { &g_fa_vtbl, &g_fa_ow_vtbl, 1, &child, S_OK, out_page, ps, hw };
+    FakeAcc child = { &g_fa_vtbl, &g_fa_ow_vtbl, 1, NULL, S_OK, NULL, 0, hw, 0, 0 };
+    FakeAcc root = { &g_fa_vtbl, &g_fa_ow_vtbl, 1, &child, S_OK, out_page, ps, hw, 1, 0 };
     g_wm_acc = &root;
     DWORD oldp = 0;
 
@@ -451,13 +472,30 @@ static void test_sib_h15p4_12_and_p6_12_oleacc(void)
     CHECK(root.refs == 1, "WindowFromAccessibleObject zero ref leak");
     VirtualProtect(out_page, ps, PAGE_READWRITE, &oldp);
 
-    /* SIB-H15P6-12 (5): AccessibleChildren where get_accChild protects rgvarChildren & pcObtained */
-    root.child_hr = S_OK;
-    VARIANT *vars = (VARIANT *)out_page;
-    LONG *obtained = (LONG *)(out_page + 256);
-    hr = pAc((IAccessible *)&root, 0, 1, vars, obtained);
-    CHECK(hr == E_POINTER, "AccessibleChildren post-AppCall RO -> E_POINTER");
-    CHECK(child.refs == 1, "AccessibleChildren zero child ref leak");
+    /* SIB-H15P6-12 (4b): WindowFromAccessibleObject accNavigate(NAVDIR_INTERNAL_HWND) protects phwnd RO */
+    root.no_olewin = 1;
+    hr = pWfao((IAccessible *)&root, phwnd);
+    CHECK(hr == E_POINTER, "WindowFromAccessibleObject accNavigate post-AppCall RO -> E_POINTER");
+    CHECK(root.refs == 1, "WindowFromAccessibleObject accNavigate zero ref leak");
+    root.no_olewin = 0;
+    VirtualProtect(out_page, ps, PAGE_READWRITE, &oldp);
+
+    /* SIB-H15P6-12 (5): AccessibleChildren cChildren=2 with pcObtained on separate page protected RO -> zero leak of both refs */
+    BYTE *cnt_page = (BYTE *)VirtualAlloc(NULL, ps, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(cnt_page != NULL, "VirtualAlloc cnt_page");
+    if (cnt_page) {
+        root.child_count = 2;
+        root.child_hr = S_OK;
+        root.protect_page = cnt_page;
+        VARIANT *vars = (VARIANT *)out_page;
+        LONG *obtained = (LONG *)cnt_page;
+        hr = pAc((IAccessible *)&root, 0, 2, vars, obtained);
+        CHECK(hr == E_POINTER, "AccessibleChildren multi-child separate RO pcObtained -> E_POINTER");
+        CHECK(child.refs == 1, "AccessibleChildren multi-child zero ref leak");
+        VirtualFree(cnt_page, 0, MEM_RELEASE);
+    }
+    root.child_count = 1;
+    root.protect_page = out_page;
     VirtualProtect(out_page, ps, PAGE_READWRITE, &oldp);
 
     /* Valid baseline AccessibleObjectFromEvent still works */
@@ -532,7 +570,7 @@ static HRESULT CALLBACK td_test_cb(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LO
         } else if (g_td_mode == 3) {
             if (g_td_prot_page) {
                 DWORD oldp = 0;
-                VirtualProtect(g_td_prot_page, g_td_prot_size, PAGE_READONLY, &oldp);
+                CHECK(VirtualProtect(g_td_prot_page, g_td_prot_size, PAGE_READONLY, &oldp), "TD protect ro_btn");
             }
             SendMessageW(hwnd, WM_USER + 102 /* TDM_CLICK_BUTTON */, IDOK, 0);
         }
@@ -632,7 +670,7 @@ static void test_sib_h15p4_18_taskdialog(void)
         g_td_prot_page = ro_btn;
         g_td_prot_size = si.dwPageSize;
         hr = pTdi(&cfg, ro_btn, NULL, NULL);
-        CHECK(hr == E_POINTER || hr == S_OK, "TaskDialogIndirect post-callback RO button no crash");
+        CHECK(hr == E_POINTER, "TaskDialogIndirect post-callback RO button returns E_POINTER");
         VirtualFree(ro_btn, 0, MEM_RELEASE);
     }
 
