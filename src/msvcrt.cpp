@@ -1007,12 +1007,11 @@ static CDECL TT_SCAN_FN void *tt_memchr(const void *s, int c, size_t n)
     size_t i = tt_scan((const uint8_t *)s, n, [k](__m128i v) TT_SCAN_FN { return _mm_cmpeq_epi8(v, k); });
     return i < n ? (uint8_t *)s + i : nullptr;
 }
-template <bool U> static CDECL __attribute__((noinline)) TT_SCAN_FN int memicmp_slow_ms(const void *a, const void *b, size_t n, void *l)
+template <bool U> static CDECL __attribute__((noinline, cold)) int memicmp_slow_ms(const void *a, const void *b, size_t n, void *l)
 {
     if ((!a || !b) && n) { tt_crt_invalid_parameter(); errno = EINVAL; return 2147483647 /* _NLSCMPERROR */; }
     const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b, *m = l ? crt_case_of(l, false, U) : crt_lower_cur<U>();
-    size_t i = m != crt_lower_ascii ? 0 : tt_mismatch(x, y, n, [](__m128i u, __m128i v) TT_SCAN_FN { return _mm_cmpeq_epi8(tt_scan_lower<uint8_t>(u), tt_scan_lower<uint8_t>(v)); });
-    for (; i < n; i++) { int c = m[x[i]] - m[y[i]]; if (c) return c; }
+    for (size_t i = 0; i < n; i++) { int c = m[x[i]] - m[y[i]]; if (c) return c; }
     return 0;
 }
 template <bool U> static inline __attribute__((always_inline)) TT_SCAN_FN int memicmp_fast(const void *a, const void *b, size_t n, void *l)
@@ -1024,12 +1023,15 @@ template <bool U> static inline __attribute__((always_inline)) TT_SCAN_FN int me
     const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b;
     size_t i = x[0] != y[0] ? 0 : tt_mismatch(x, y, n, [](__m128i u, __m128i v) TT_SCAN_FN { return _mm_cmpeq_epi8(u, v); });
     if (i >= n) return 0;
-    unsigned char cx = x[i], cy = y[i];
-    if ((unsigned)(cx - 'A') < 26u) cx += 32;
-    if ((unsigned)(cy - 'A') < 26u) cy += 32;
-    if (cx != cy) return (int)cx - (int)cy;
-    if (++i >= n) return 0;
-    return memicmp_slow_ms<U>(x + i, y + i, n - i, nullptr);
+    const unsigned char *lt = __atomic_load_n(&crt_lower_ascii, __ATOMIC_RELAXED);
+    for (; i < n; i++) {
+        unsigned char cx = x[i], cy = y[i];
+        if (cx != cy) {
+            int d = (int)lt[cx] - (int)lt[cy];
+            if (d) return d;
+        }
+    }
+    return 0;
 }
 template <bool U> static CDECL TT_SCAN_FN int memicmp_l_(const void *a, const void *b, size_t n, void *l) { return memicmp_fast<U>(a, b, n, l); }
 template <bool U> static CDECL TT_SCAN_FN int memicmp_(const void *a, const void *b, size_t n) { return memicmp_fast<U>(a, b, n, nullptr); }

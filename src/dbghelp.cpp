@@ -7061,19 +7061,27 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
                           0x0004 /* ThreadWriteContext */ | 0x0010 /* ThreadWriteInstructionWindow */;
         if (type & 0x1000 /* MiniDumpWithThreadInfo */) thr_flags |= 0x0040 /* ThreadWriteThreadInfo */;
         auto &kept_mods = md_box->kept_mods;
+        DbgGuestBuf g_fullpath, g_cv;
         for (module_dump &m : modules) {
             MINIDUMP_CALLBACK_INPUT_ in = {}; MINIDUMP_CALLBACK_OUTPUT_ out = {};
             in.IncludeModule.BaseOfImage = m.base;
             out.ModuleWriteFlags = mod_flags;
             if (!invoke_cb(4 /* IncludeModuleCallback */, pid, process, in, out)) continue;
             { tt::U16 wname(m.name.c_str()); md_box->tmp_wname = wname.c_str() ? wname.c_str() : (const WCHAR *)u""; }
+            WCHAR *g_fp = g_fullpath.copy_w(md_box->tmp_wname.c_str());
+            if (!g_fp) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            void *g_cvp = nullptr;
+            if (!m.cv.empty()) {
+                g_cvp = g_cv.copy_bytes(m.cv.data(), m.cv.size());
+                if (!g_cvp) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            }
             in = {}; out = {};
-            in.Module.FullPath = (WCHAR *)md_box->tmp_wname.c_str();
+            in.Module.FullPath = g_fp;
             in.Module.BaseOfImage = m.base;
             in.Module.SizeOfImage = m.size;
             in.Module.CheckSum = m.checksum;
             in.Module.TimeDateStamp = m.stamp;
-            in.Module.CvRecord = m.cv.empty() ? nullptr : m.cv.data();
+            in.Module.CvRecord = g_cvp;
             in.Module.SizeOfCvRecord = (ULONG)m.cv.size();
             out.ModuleWriteFlags = mod_flags;
             if (!invoke_cb(0 /* ModuleCallback */, pid, process, in, out)) continue;

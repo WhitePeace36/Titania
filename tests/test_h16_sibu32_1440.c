@@ -535,6 +535,53 @@ typedef BOOL (WINAPI *pSymFindFileInPathW)(HANDLE, PCWSTR, PCWSTR, PVOID, DWORD,
 typedef HANDLE (WINAPI *pFindDebugInfoFileEx)(PCSTR, PCSTR, PSTR, BOOL (WINAPI *)(HANDLE, PCSTR, PVOID), PVOID);
 typedef void (WINAPI *pWinDbgExtensionDllInit)(void *, WORD, WORD);
 typedef void (WINAPI *pWdbgCmd)(HANDLE, HANDLE, ULONG64, ULONG, PCSTR);
+typedef BOOL (WINAPI *pMiniDumpWriteDump)(HANDLE, DWORD, HANDLE, ULONG, void *, void *, void *);
+
+#pragma pack(push, 4)
+struct md_cb_module {
+    PWCHAR FullPath;
+    ULONG64 BaseOfImage;
+    ULONG SizeOfImage;
+    ULONG CheckSum;
+    ULONG TimeDateStamp;
+    VS_FIXEDFILEINFO VersionInfo;
+    PVOID CvRecord;
+    ULONG SizeOfCvRecord;
+    PVOID MiscRecord;
+    ULONG SizeOfMiscRecord;
+};
+struct md_cb_input {
+    ULONG ProcessId;
+    HANDLE ProcessHandle;
+    ULONG CallbackType;
+    union {
+        struct md_cb_module Module;
+        unsigned char pad[1536];
+    };
+};
+struct md_cb_info {
+    BOOL (WINAPI *CallbackRoutine)(PVOID, struct md_cb_input *, PVOID);
+    PVOID CallbackParam;
+};
+#pragma pack(pop)
+
+struct md_cb_state {
+    int mod_calls;
+    int bad_fullpath;
+    int bad_cv;
+};
+
+static BOOL WINAPI minidump_mod_cb(PVOID param, struct md_cb_input *in, PVOID out)
+{
+    struct md_cb_state *s = (struct md_cb_state *)param;
+    (void)out;
+    if (in && in->CallbackType == 0 /* ModuleCallback */) {
+        s->mod_calls++;
+        if (!in->Module.FullPath || !is_guest_addr(in->Module.FullPath)) s->bad_fullpath++;
+        if (in->Module.CvRecord && !is_guest_addr(in->Module.CvRecord)) s->bad_cv++;
+    }
+    return TRUE;
+}
 
 struct wdbg_apis_hdr {
     ULONG nSize;
@@ -774,6 +821,27 @@ static void test_dbghelp(void)
               "wdbg_eval calls=%d bad=%d", g_wdbg_eval_calls, g_wdbg_eval_bad);
         CHECK(g_wdbg_out_calls >= 1 && g_wdbg_out_bad == 0,
               "wdbg_out calls=%d bad=%d", g_wdbg_out_calls, g_wdbg_out_bad);
+    }
+
+    pMiniDumpWriteDump fnMd = (pMiniDumpWriteDump)GetProcAddress(hm, "MiniDumpWriteDump");
+    if (fnMd) {
+        char dmp_path[MAX_PATH] = {0};
+        snprintf(dmp_path, sizeof(dmp_path), "%s\\tt_sibu32_%lu.dmp", tdir, (unsigned long)GetCurrentProcessId());
+        HANDLE df = CreateFileA(dmp_path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(df != INVALID_HANDLE_VALUE, "CreateFileA(%s) failed", dmp_path);
+        if (df != INVALID_HANDLE_VALUE) {
+            struct md_cb_state ms = {0};
+            struct md_cb_info ci;
+            ci.CallbackRoutine = minidump_mod_cb;
+            ci.CallbackParam = &ms;
+            BOOL ok = fnMd(proc, GetCurrentProcessId(), df, 0 /* MiniDumpNormal */, NULL, NULL, &ci);
+            CHECK(ok, "MiniDumpWriteDump failed: 0x%08lx", GetLastError());
+            CHECK(ms.mod_calls >= 1, "MiniDump ModuleCallback calls=%d", ms.mod_calls);
+            CHECK(ms.bad_fullpath == 0 && ms.bad_cv == 0,
+                  "MiniDump ModuleCallback non-guest ptrs: fullpath=%d cv=%d", ms.bad_fullpath, ms.bad_cv);
+            CloseHandle(df);
+            DeleteFileA(dmp_path);
+        }
     }
 
     if (fnClean) fnClean(proc);
