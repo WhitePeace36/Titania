@@ -15,6 +15,8 @@
 #include "util/guest_copy.h"
 #include "util/fp_mask.h"
 #include "util/decimal_digits.h"
+#include "util/unwind_undo.h"
+#include <new>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -554,17 +556,40 @@ BSTR bstr_from_ascii_num(const char *buf, LCID lcid)
  * default-property evaluation allocates a fresh VARIANT. */
 struct ResolvedVar {
     VARIANT v;
-    bool owned = false;
-    ResolvedVar() { tt_VariantInit(&v); }
-    ~ResolvedVar() { if (owned) tt_VariantClear(&v); }
+    VARIANT *owned = nullptr;
+    tt::UnwindUndo undo;
+    static void drop_owned(void *p)
+    {
+        if (!p) return;
+        auto *pv = static_cast<VARIANT *>(p);
+        tt_VariantClear(pv);
+        delete pv;
+    }
+    __attribute__((always_inline)) ResolvedVar() : undo(nullptr, drop_owned) { tt_VariantInit(&v); }
+    __attribute__((always_inline)) ~ResolvedVar() { clear(); undo.end(); }
+    void clear()
+    {
+        if (owned) {
+            VARIANT *pv = owned;
+            owned = nullptr;
+            undo.held(nullptr);
+            drop_owned(pv);
+        }
+        tt_VariantInit(&v);
+    }
+    void adopt_raw(VARIANT *pv)
+    {
+        owned = pv;
+        undo.held(pv);
+        v = *pv;
+    }
     ResolvedVar(const ResolvedVar &) = delete;
     ResolvedVar &operator=(const ResolvedVar &) = delete;
 };
 HRESULT variant_resolve(const VARIANT *src, ResolvedVar &out, bool deref_byref = false, bool nested = false)
 {
     if (!src) return E_INVALIDARG;
-    if (out.owned) { tt_VariantClear(&out.v); out.owned = false; }
-    tt_VariantInit(&out.v);
+    out.clear();
     VARIANT s;
     if (!tt_peek_copy(&s, src, sizeof(s))) return E_INVALIDARG;
     if (s.vt & VT_ARRAY) return DISP_E_TYPEMISMATCH;   /* wins over every other flag */
@@ -598,11 +623,16 @@ HRESULT variant_resolve(const VARIANT *src, ResolvedVar &out, bool deref_byref =
     for (int depth = 0; depth < 8 && out.v.vt == VT_DISPATCH; depth++) {
         VARIANT next;
         HRESULT hr = disp_get_default(out.v.pdispVal, 0x409, &next);
-        if (out.owned) tt_VariantClear(&out.v);
-        out.owned = false;
-        if (hr < 0) return hr;
-        out.v = next;
-        out.owned = true;
+        if (hr < 0) { out.clear(); return hr; }
+        auto *pv = new (std::nothrow) VARIANT;
+        if (!pv) { tt_VariantClear(&next); out.clear(); return E_OUTOFMEMORY; }
+        *pv = next;
+        {
+            tt::UnwindUndo next_u(pv, ResolvedVar::drop_owned);
+            out.clear();
+            next_u.end();
+        }
+        out.adopt_raw(pv);
     }
     return S_OK;
 }
@@ -2174,20 +2204,23 @@ static WINAPI HRESULT tt_VarCat(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
         return var_commit(pvarResult, res);
     }
     BSTR bl = nullptr, br = nullptr;
+    tt::UnwindUndo bl_undo(nullptr, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
     if (l.vt != VT_NULL && l.vt != VT_EMPTY) {
         VARIANT tmp; tt_VariantInit(&tmp);
         USHORT fl = (l.vt == VT_BOOL) ? VARIANT_ALPHABOOL : 0;
         hr = tt_VariantChangeTypeEx(&tmp, &l, 0x409, fl, VT_BSTR);
         if (hr < 0) return hr;
         bl = tmp.bstrVal;
+        bl_undo.held(bl);
     }
     if (r.vt != VT_NULL && r.vt != VT_EMPTY) {
         VARIANT tmp; tt_VariantInit(&tmp);
         USHORT fl = (r.vt == VT_BOOL) ? VARIANT_ALPHABOOL : 0;
         hr = tt_VariantChangeTypeEx(&tmp, &r, 0x409, fl, VT_BSTR);
-        if (hr < 0) { tt_SysFreeString(bl); return hr; }
+        if (hr < 0) { bl_undo.end(); tt_SysFreeString(bl); return hr; }
         br = tmp.bstrVal;
     }
+    bl_undo.end();
     auto vbc = oa_api<HRESULT (WINAPI *)(BSTR, BSTR, BSTR *)>("oleaut32", "VarBstrCat");
     BSTR out_bstr = nullptr;
     hr = vbc ? vbc(bl, br, &out_bstr) : E_FAIL;

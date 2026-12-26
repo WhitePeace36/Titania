@@ -16,6 +16,7 @@
 #include "iphlpapi_shared.h"
 #include "fingerprint.h"
 #include "orpc.h"
+#include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -567,26 +568,30 @@ public:
     HRESULT WINAPI put_Completed(IAsyncOpHandler *h) override
     {
         if (h && !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         ComBox<IAsyncOpHandler> box = retain_com(h);
         if (h && !box) return E_OUTOFMEMORY;
+        ComHolder<IAsyncOpHandler> *hnode = box.detach();
+        if (hnode) refs.hold(hnode, ComBox<IAsyncOpHandler>::release_holder);
         HRESULT err = S_OK;
         {
             tt::ScopedLock l(lock_);
             if (closed()) err = E_ILLEGAL_METHOD_CALL_;
             else if (handler_set_) err = E_ILLEGAL_DELEGATE_ASSIGNMENT_;
-            else { handler_set_ = true; handler_ = box; }
+            else {
+                handler_set_ = true;
+                if (hnode) {
+                    __atomic_add_fetch(&hnode->refs, 1, __ATOMIC_RELAXED);
+                    handler_ = ComBox<IAsyncOpHandler>(hnode);
+                }
+            }
         }
         if (err < 0) return err;
-        if (box) {
-            ComHolder<IAsyncOpHandler> *hnode = box.detach();
-            tt::UnwindUndo h_undo(hnode, ComBox<IAsyncOpHandler>::release_holder);
-            AddRef();
-            tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) { static_cast<CompletedAsyncObj *>(p)->Release(); });
-            { tt::AppCall app; hnode->ptr->Invoke(static_cast<IAsyncOp_Obj *>(this), 1 /* Completed */); }
-            self_undo.end();
-            Release();
-            h_undo.end();
-            ComBox<IAsyncOpHandler>::release_holder(hnode);
+        if (hnode) {
+            tt::AppCall app;
+            hnode->ptr->Invoke(static_cast<IAsyncOp_Obj *>(this), 1 /* Completed */);
         }
         return S_OK;
     }
@@ -603,8 +608,14 @@ public:
         if (cur) {
             ComHolder<IAsyncOpHandler> *hnode = cur.detach();
             tt::UnwindUndo h_undo(hnode, ComBox<IAsyncOpHandler>::release_holder);
-            { tt::AppCall app; hnode->ptr->AddRef(); }
-            *h = hnode->ptr;
+            IAsyncOpHandler *out_h = hnode->ptr;
+            { tt::AppCall app; out_h->AddRef(); }
+            if (!tt_poke(h, out_h)) {
+                tt::com_release_safe(out_h);
+                h_undo.end();
+                ComBox<IAsyncOpHandler>::release_holder(hnode);
+                return E_POINTER;
+            }
             h_undo.end();
             ComBox<IAsyncOpHandler>::release_holder(hnode);
         }
@@ -623,8 +634,14 @@ public:
         if (res) {
             ComHolder<IInspectable> *rnode = res.detach();
             tt::UnwindUndo r_undo(rnode, ComBox<IInspectable>::release_holder);
-            { tt::AppCall app; rnode->ptr->AddRef(); }
-            *out = rnode->ptr;
+            IInspectable *out_r = rnode->ptr;
+            { tt::AppCall app; out_r->AddRef(); }
+            if (!tt_poke(out, out_r)) {
+                tt::com_release_safe(out_r);
+                r_undo.end();
+                ComBox<IInspectable>::release_holder(rnode);
+                return E_POINTER;
+            }
             r_undo.end();
             ComBox<IInspectable>::release_holder(rnode);
         }
@@ -691,9 +708,12 @@ public:
         if (!out_ok(v)) return E_POINTER;
         *v = nullptr;
         if (i >= items.size()) return E_BOUNDS;
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(this);
         IInspectable *item = items[i];
         { tt::AppCall app; item->AddRef(); }
-        *v = item;
+        if (!tt_poke(v, item)) { tt::com_release_safe(item); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_Size(UINT32 *v) override { if (!out_ok(v)) return E_POINTER; *v = (UINT32)items.size(); return S_OK; }
@@ -702,27 +722,30 @@ public:
         if (!idx || !found || !tt_mem_writable(idx, sizeof(*idx)) || !tt_mem_writable(found, sizeof(*found)))
             return E_POINTER;
         *idx = 0; *found = 0;
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(this);
         IUnknown *target = nullptr;
         if (item) {
             if (!tt_probe_com_iface(item, 3, true)) return E_INVALIDARG;
             tt::AppCall app;
             if (item->QueryInterface(IID_IUnknown, (void **)&target) < 0) target = nullptr;
         }
-        {
-            tt::UnwindUndo undo_target(target, [](void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); });
-            for (UINT32 k = 0; k < items.size(); k++) {
-                IUnknown *cur = nullptr;
-                HRESULT qhr;
-                { tt::AppCall app; qhr = items[k]->QueryInterface(IID_IUnknown, (void **)&cur); }
-                if (qhr == S_OK && cur) {
-                    bool eq = (cur == target);
-                    tt::com_release_safe(cur);
-                    if (eq) { *idx = k; *found = 1; break; }
+        if (target) self_refs.hold(target, [](void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); });
+        for (UINT32 k = 0; k < items.size(); k++) {
+            IUnknown *cur = nullptr;
+            HRESULT qhr;
+            { tt::AppCall app; qhr = items[k]->QueryInterface(IID_IUnknown, (void **)&cur); }
+            if (qhr == S_OK && cur) {
+                bool eq = (cur == target);
+                tt::com_release_safe(cur);
+                if (eq) {
+                    BYTE one = 1;
+                    if (!tt_poke(idx, k) || !tt_poke_copy(found, &one, sizeof(one))) return E_POINTER;
+                    break;
                 }
             }
-            undo_target.end();
         }
-        tt::com_release_safe(target);
         return S_OK;
     }
     HRESULT WINAPI GetMany(UINT32 start, UINT32 cap, IInspectable **out, UINT32 *n) override
@@ -736,13 +759,25 @@ public:
             memset(out, 0, bytes);
         }
         if (start > items.size()) return E_BOUNDS;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        auto *staged = new (std::nothrow) std::vector<IInspectable *>();
+        if (!staged) return E_OUTOFMEMORY;
+        refs.hold(staged, [](void *p) { delete static_cast<std::vector<IInspectable *> *>(p); });
         UINT32 k = 0;
         for (; k < cap && start + k < items.size(); k++) {
             IInspectable *item = items[start + k];
             { tt::AppCall app; item->AddRef(); }
-            out[k] = item;
+            refs.hold(item, [](void *p) { tt::com_release_safe(static_cast<IInspectable *>(p)); });
+            staged->push_back(item);
         }
-        *n = k;
+        if (k && !tt_poke_copy(out, staged->data(), (size_t)k * sizeof(*out))) return E_POINTER;
+        if (!tt_poke(n, k)) {
+            if (k) tt_poke_zero(out, (size_t)k * sizeof(*out));
+            return E_POINTER;
+        }
+        for (IInspectable *item : *staged) refs.give(item);
         return S_OK;
     }
 };
@@ -764,6 +799,9 @@ HRESULT WINAPI ObjIterator::get_Current(IInspectable **v)
 {
     if (!out_ok(v)) return E_POINTER;
     *v = nullptr;
+    tt::CallRefs self_refs;
+    AddRef();
+    self_refs.hold(this);
     IInspectable *item = nullptr;
     {
         tt::ScopedLock l(lock_);
@@ -771,7 +809,7 @@ HRESULT WINAPI ObjIterator::get_Current(IInspectable **v)
         item = v_->items[i_];
     }
     { tt::AppCall app; item->AddRef(); }
-    *v = item;
+    if (!tt_poke(v, item)) { tt::com_release_safe(item); return E_POINTER; }
     return S_OK;
 }
 HRESULT WINAPI ObjIterator::get_HasCurrent(BYTE *v)
@@ -803,6 +841,12 @@ HRESULT WINAPI ObjIterator::GetMany(UINT32 cap, IInspectable **out, UINT32 *n)
         if (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &bytes) || !tt_mem_writable(out, bytes))
             return E_POINTER;
     }
+    tt::CallRefs refs;
+    AddRef();
+    refs.hold(this);
+    auto *staged = new (std::nothrow) std::vector<IInspectable *>();
+    if (!staged) return E_OUTOFMEMORY;
+    refs.hold(staged, [](void *p) { delete static_cast<std::vector<IInspectable *> *>(p); });
     UINT32 start = 0, k = 0;
     {
         tt::ScopedLock l(lock_);
@@ -812,9 +856,15 @@ HRESULT WINAPI ObjIterator::GetMany(UINT32 cap, IInspectable **out, UINT32 *n)
     for (UINT32 j = 0; j < k; j++) {
         IInspectable *item = v_->items[start + j];
         { tt::AppCall app; item->AddRef(); }
-        out[j] = item;
+        refs.hold(item, [](void *p) { tt::com_release_safe(static_cast<IInspectable *>(p)); });
+        staged->push_back(item);
     }
-    *n = k;
+    if (k && !tt_poke_copy(out, staged->data(), (size_t)k * sizeof(*out))) return E_POINTER;
+    if (!tt_poke(n, k)) {
+        if (k) tt_poke_zero(out, (size_t)k * sizeof(*out));
+        return E_POINTER;
+    }
+    for (IInspectable *item : *staged) refs.give(item);
     return S_OK;
 }
 
@@ -1765,8 +1815,14 @@ public:
         if (cur) {
             ComHolder<IHostName> *hnode = cur.detach();
             tt::UnwindUndo h_undo(hnode, ComBox<IHostName>::release_holder);
-            { tt::AppCall app; hnode->ptr->AddRef(); }
-            *v = hnode->ptr;
+            IHostName *out_h = hnode->ptr;
+            { tt::AppCall app; out_h->AddRef(); }
+            if (!tt_poke(v, out_h)) {
+                tt::com_release_safe(out_h);
+                h_undo.end();
+                ComBox<IHostName>::release_holder(hnode);
+                return E_POINTER;
+            }
             h_undo.end();
             ComBox<IHostName>::release_holder(hnode);
         }
@@ -1775,6 +1831,9 @@ public:
     HRESULT WINAPI put_LocalHostName(IHostName *v) override
     {
         if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG;
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(this);
         ComBox<IHostName> next = retain_com(v), old;
         if (v && !next) return E_OUTOFMEMORY;
         { tt::ScopedLock l(lock_); old = std::move(local_host_); local_host_ = std::move(next); }
@@ -1791,8 +1850,14 @@ public:
         if (cur) {
             ComHolder<IHostName> *hnode = cur.detach();
             tt::UnwindUndo h_undo(hnode, ComBox<IHostName>::release_holder);
-            { tt::AppCall app; hnode->ptr->AddRef(); }
-            *v = hnode->ptr;
+            IHostName *out_h = hnode->ptr;
+            { tt::AppCall app; out_h->AddRef(); }
+            if (!tt_poke(v, out_h)) {
+                tt::com_release_safe(out_h);
+                h_undo.end();
+                ComBox<IHostName>::release_holder(hnode);
+                return E_POINTER;
+            }
             h_undo.end();
             ComBox<IHostName>::release_holder(hnode);
         }
@@ -1801,6 +1866,9 @@ public:
     HRESULT WINAPI put_RemoteHostName(IHostName *v) override
     {
         if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG;
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(this);
         ComBox<IHostName> next = retain_com(v), old;
         if (v && !next) return E_OUTOFMEMORY;
         { tt::ScopedLock l(lock_); old = std::move(remote_host_); remote_host_ = std::move(next); }
@@ -1818,10 +1886,17 @@ class EndpointPairFactory final : public tt::IActivationFactory {
             if (!out_ok(out)) return E_POINTER;
             *out = nullptr;
             if ((lh && !tt_probe_com_iface(lh, 3, true)) || (rh && !tt_probe_com_iface(rh, 3, true))) return E_INVALIDARG;
-            ComBox<IHostName> lbox = retain_com(lh), rbox = retain_com(rh);
-            if ((lh && !lbox) || (rh && !rbox)) return E_OUTOFMEMORY;
-            *out = new (std::nothrow) EndpointPairObj(std::move(lbox), ls, std::move(rbox), rs);
-            return *out ? S_OK : E_OUTOFMEMORY;
+            ComBox<IHostName> lbox = retain_com(lh);
+            if (lh && !lbox) return E_OUTOFMEMORY;
+            ComHolder<IHostName> *lnode = lbox.detach();
+            tt::UnwindUndo l_undo(lnode, ComBox<IHostName>::release_holder);
+            ComBox<IHostName> rbox = retain_com(rh);
+            if (rh && !rbox) { l_undo.end(); ComBox<IHostName>::release_holder(lnode); return E_OUTOFMEMORY; }
+            l_undo.end();
+            auto *obj = new (std::nothrow) EndpointPairObj(ComBox<IHostName>(lnode), ls, std::move(rbox), rs);
+            if (!obj) return E_OUTOFMEMORY;
+            if (!tt_poke(out, static_cast<IEndpointPair *>(obj))) { obj->Release(); return E_POINTER; }
+            return S_OK;
         }
     } factory_{ this };
 public:
@@ -2108,7 +2183,7 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
                 undo_view.end();
                 if (hr < 0) { view->Release(); return hr; }
             }
-            *value = view;
+            if (!tt_poke(value, static_cast<IVectorView_Obj *>(view))) { view->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI add_NetworkStatusChanged(INetworkStatusChangedEventHandler *handler, EventRegistrationToken *cookie) override
@@ -2126,7 +2201,17 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
                 tok = next_status_token++;
                 status_sinks().push_back({ tok, std::move(box), apt });
             }
-            cookie->value = tok;
+            if (!tt_poke_copy(&cookie->value, &tok, sizeof(tok))) {
+                ComBox<INetworkStatusChangedEventHandler> gone;
+                {
+                    tt::ScopedLock l(status_lock);
+                    auto &v = status_sinks();
+                    for (auto it = v.begin(); it != v.end(); ++it) {
+                        if (it->token == tok) { gone = std::move(it->handler); v.erase(it); break; }
+                    }
+                }
+                return E_POINTER;
+            }
             pthread_once(&status_listen_once, start_status_listener);
             return S_OK;
         }

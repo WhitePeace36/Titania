@@ -2540,7 +2540,7 @@ struct OlePictureImpl final : IPicture_ {
             if (desc.picType == PICTYPE_ENHMETAFILE) emf = desc.emf.hemf;
             if (!raw_data.empty() && (fSaveMemCopy || keep_orig)) {
                 buf_sz = raw_data.size();
-                buf = (uint8_t *)malloc(buf_sz);
+                buf = (uint8_t *)tt_heap_alloc(buf_sz, false);
                 if (!buf) return E_OUTOFMEMORY;
                 memcpy(buf, raw_data.data(), buf_sz);
             } else if ((desc.picType == PICTYPE_BITMAP && desc.bmp.hbitmap) || (desc.picType == PICTYPE_ICON && desc.icon.hicon)) {
@@ -2598,7 +2598,7 @@ struct OlePictureImpl final : IPicture_ {
                     memcpy(f + 22, image.data(), image.size());
                 }
                 buf_sz = file.size();
-                buf = (uint8_t *)malloc(buf_sz);
+                buf = (uint8_t *)tt_heap_alloc(buf_sz, false);
                 if (!buf) return E_OUTOFMEMORY;
                 memcpy(buf, file.data(), buf_sz);
             }
@@ -2607,21 +2607,21 @@ struct OlePictureImpl final : IPicture_ {
             if (!fSaveMemCopy) return E_FAIL;
             auto gb = ext_api<UINT (WINAPI *)(HANDLE, UINT, uint8_t *)>("gdi32", "GetEnhMetaFileBits");
             buf_sz = gb ? gb(emf, 0, nullptr) : 0;
-            if (buf_sz && !(buf = (uint8_t *)malloc(buf_sz))) return E_OUTOFMEMORY;
+            if (buf_sz && !(buf = (uint8_t *)tt_heap_alloc(buf_sz, false))) return E_OUTOFMEMORY;
             if (buf_sz) buf_sz = gb(emf, (UINT)buf_sz, buf);
         }
         if (!buf || !buf_sz) {   /* nothing to save (no picture): S_OK, *pCbSize untouched */
-            free(buf);
+            if (buf) tt_heap_free(buf);
             return S_OK;
         }
         ULONG written = 0;
         HRESULT hr;
         {
-            tt::UnwindUndo buf_undo(buf, free);
+            tt::UnwindUndo buf_undo(buf, tt_heap_free);
             { tt::AppCall app; hr = pStream->Write(buf, (ULONG)buf_sz, &written); }
             buf_undo.end();
         }
-        free(buf);
+        tt_heap_free(buf);
         if (pCbSize && !tt_poke(pCbSize, (LONG)written)) return E_POINTER;
         return hr;
     }
@@ -4103,7 +4103,15 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         int sk = ctl_lib_syskind(this);
         uint32_t ptr_sz = (sk == 3 /* SYS_WIN64 */) ? 8u : 4u;
         if (flocal.oVft && (((uint16_t)flocal.oVft) % ptr_sz) != 0) return E_INVALIDARG;
-        CtlFunc f = {};
+        SelfPin self_pin(static_cast<ICreateTypeInfo2_ *>(this));
+        struct FuncStage {
+            CtlFunc f = {};
+            std::vector<ELEMDESC> elems;
+        };
+        auto *fs = new (std::nothrow) FuncStage();
+        if (!fs) return E_OUTOFMEMORY;
+        tt::UnwindUndo fs_u(fs, [](void *p) { delete static_cast<FuncStage *>(p); });
+        CtlFunc &f = fs->f;
         f.memid = flocal.memid;
         f.funckind = flocal.funckind;
         f.invkind = inv;
@@ -4112,19 +4120,31 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         f.oVft = flocal.oVft;
         f.explicit_oVft = (flocal.oVft != 0);
         f.flags = flocal.wFuncFlags;
-        if (!CtlTypeDesc::from_td(&flocal.elemdescFunc.tdesc, f.ret_td)) return E_POINTER;
+        if (!CtlTypeDesc::from_td(&flocal.elemdescFunc.tdesc, f.ret_td)) { fs_u.end(); delete fs; return E_POINTER; }
+        if (flocal.cParams > 0) {
+            fs->elems.resize((size_t)flocal.cParams);
+            if (!tt_peek_copy(fs->elems.data(), flocal.lprgelemdescParam, (size_t)flocal.cParams * sizeof(ELEMDESC))) {
+                fs_u.end(); delete fs; return E_POINTER;
+            }
+        }
         f.params.reserve((size_t)flocal.cParams);
         for (int i = 0; i < flocal.cParams; i++) {
             CtlParam p;
-            if (!CtlTypeDesc::from_td(&flocal.lprgelemdescParam[i].tdesc, p.td)) return E_POINTER;
-            p.flags = flocal.lprgelemdescParam[i].paramdesc.wParamFlags;
-            if ((p.flags & 0x20 /* PARAMFLAG_FHASDEFAULT */) && flocal.lprgelemdescParam[i].paramdesc.pparamdescex) {
-                PARAMDESCEX *pdex = flocal.lprgelemdescParam[i].paramdesc.pparamdescex;
-                if (!tt_mem_readable(pdex, sizeof(*pdex))) return E_POINTER;
-                auto ov = tt::try_make_shared<CtlOwnedVar>();
-                if (!ov) return E_OUTOFMEMORY;
-                HRESULT hr = tt_VariantCopy(&ov->v, &pdex->varDefaultValue);
-                if (hr < 0) return hr;
+            if (!CtlTypeDesc::from_td(&fs->elems[(size_t)i].tdesc, p.td)) { fs_u.end(); delete fs; return E_POINTER; }
+            p.flags = fs->elems[(size_t)i].paramdesc.wParamFlags;
+            if ((p.flags & 0x20 /* PARAMFLAG_FHASDEFAULT */) && fs->elems[(size_t)i].paramdesc.pparamdescex) {
+                PARAMDESCEX pdex{};
+                if (!tt_peek_copy(&pdex, fs->elems[(size_t)i].paramdesc.pparamdescex, sizeof(pdex))) {
+                    fs_u.end(); delete fs; return E_POINTER;
+                }
+                auto *ov_raw = new (std::nothrow) CtlOwnedVar();
+                if (!ov_raw) { fs_u.end(); delete fs; return E_OUTOFMEMORY; }
+                tt::UnwindUndo ov_u(ov_raw, [](void *q) { delete static_cast<CtlOwnedVar *>(q); });
+                HRESULT hr = tt_VariantCopy(&ov_raw->v, &pdex.varDefaultValue);
+                ov_u.end();
+                if (hr < 0) { delete ov_raw; fs_u.end(); delete fs; return hr; }
+                auto ov = tt::try_wrap_shared<CtlOwnedVar>(ov_raw);
+                if (!ov) { fs_u.end(); delete fs; return E_OUTOFMEMORY; }
                 if (p.td.vt == VT_INT && ov->v.vt == VT_INT) ov->v.vt = VT_I4;
                 else if (p.td.vt == VT_UINT && ov->v.vt == VT_UINT) ov->v.vt = VT_UI4;
                 p.defval = std::move(ov);
@@ -4134,12 +4154,14 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         }
         {
             tt::ScopedLock l(lock);
-            if (index > funcs.size()) return (HRESULT)0x8002802B; /* TYPE_E_ELEMENTNOTFOUND */
-            if (funcs.size() >= 0xFFFFu) return E_OUTOFMEMORY;
+            if (index > funcs.size()) { fs_u.end(); delete fs; return (HRESULT)0x8002802B; /* TYPE_E_ELEMENTNOTFOUND */ }
+            if (funcs.size() >= 0xFFFFu) { fs_u.end(); delete fs; return E_OUTOFMEMORY; }
             if (index == funcs.size()) funcs.push_back(std::move(f));
             else funcs.insert(funcs.begin() + index, std::move(f));
             layout_dirty = true;
         }
+        fs_u.end();
+        delete fs;
         return S_OK;
     }
     HRESULT WINAPI AddImplType(UINT index, HREFTYPE href) override
@@ -4224,20 +4246,27 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
             else if (tkind == 4 /* TKIND_DISPATCH */) ok = (vk == 3 /* VAR_DISPATCH */);
             if (!ok) return (HRESULT)0x800288BD; /* TYPE_E_BADMODULEKIND */
         }
+        SelfPin self_pin(static_cast<ICreateTypeInfo2_ *>(this));
+        CtlOwnedVar *ov_raw = nullptr;
+        if (vlocal.varkind == 2 /* VAR_CONST */) {
+            ov_raw = new (std::nothrow) CtlOwnedVar();
+            if (!ov_raw) return E_OUTOFMEMORY;
+            if (vlocal.lpvarValue) {
+                if (!tt_mem_readable(vlocal.lpvarValue, sizeof(VARIANT))) { delete ov_raw; return E_POINTER; }
+                tt::UnwindUndo ov_u(ov_raw, [](void *p) { delete static_cast<CtlOwnedVar *>(p); });
+                HRESULT hr = tt_VariantCopy(&ov_raw->v, vlocal.lpvarValue);
+                ov_u.end();
+                if (hr < 0) { delete ov_raw; return hr; }
+            }
+        }
         CtlVar v = {};
         v.memid = vlocal.memid;
         v.varkind = vlocal.varkind;
-        if (!CtlTypeDesc::from_td(&vlocal.elemdescVar.tdesc, v.td)) return E_POINTER;
+        if (!CtlTypeDesc::from_td(&vlocal.elemdescVar.tdesc, v.td)) { delete ov_raw; return E_POINTER; }
         v.flags = vlocal.wVarFlags;
-        if (vlocal.varkind == 2 /* VAR_CONST */) {
-            auto ov = tt::try_make_shared<CtlOwnedVar>();
-            if (!ov) return E_OUTOFMEMORY;
-            if (vlocal.lpvarValue) {
-                if (!tt_mem_readable(vlocal.lpvarValue, sizeof(VARIANT))) return E_POINTER;
-                HRESULT hr = tt_VariantCopy(&ov->v, vlocal.lpvarValue);
-                if (hr < 0) return hr;
-            }
-            v.value = std::move(ov);
+        if (ov_raw) {
+            v.value = tt::try_wrap_shared<CtlOwnedVar>(ov_raw);
+            if (!v.value) return E_OUTOFMEMORY;
         } else {
             v.oInst = vlocal.oInst;
         }
@@ -4438,10 +4467,17 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         if (!pg || !v || !tt_mem_readable(pg, sizeof(GUID)) || !tt_mem_readable(v, sizeof(VARIANT))) return E_INVALIDARG;
         GUID key = *pg;
         if (v->vt == VT_EMPTY) return (HRESULT)0x80020008; /* DISP_E_BADVARTYPE */
-        auto entry = tt::try_make_shared<CtlCustVar>();
+        SelfPin self_pin(static_cast<ICreateTypeInfo2_ *>(this));
+        auto *raw = new (std::nothrow) CtlCustVar();
+        if (!raw) return E_OUTOFMEMORY;
+        {
+            tt::UnwindUndo raw_u(raw, [](void *p) { delete static_cast<CtlCustVar *>(p); });
+            HRESULT hr = tt_VariantCopy(&raw->v, v);
+            raw_u.end();
+            if (hr < 0) { delete raw; return hr; }
+        }
+        auto entry = tt::try_wrap_shared<CtlCustVar>(raw);
         if (!entry) return E_OUTOFMEMORY;
-        HRESULT hr = tt_VariantCopy(&entry->v, v);
-        if (hr < 0) return hr;
         std::shared_ptr<CtlCustVar> old;
         {
             tt::ScopedLock l(lock);
@@ -5114,10 +5150,17 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
         if (!pg || !v || !tt_mem_readable(pg, sizeof(GUID)) || !tt_mem_readable(v, sizeof(VARIANT))) return E_INVALIDARG;
         GUID key = *pg;
         if (v->vt == VT_EMPTY) return (HRESULT)0x80020008;
-        auto entry = tt::try_make_shared<CtlCustVar>();
+        SelfPin self_pin(static_cast<ICreateTypeLib2_ *>(this));
+        auto *raw = new (std::nothrow) CtlCustVar();
+        if (!raw) return E_OUTOFMEMORY;
+        {
+            tt::UnwindUndo raw_u(raw, [](void *p) { delete static_cast<CtlCustVar *>(p); });
+            HRESULT hr = tt_VariantCopy(&raw->v, v);
+            raw_u.end();
+            if (hr < 0) { delete raw; return hr; }
+        }
+        auto entry = tt::try_wrap_shared<CtlCustVar>(raw);
         if (!entry) return E_OUTOFMEMORY;
-        HRESULT hr = tt_VariantCopy(&entry->v, v);
-        if (hr < 0) return hr;
         std::shared_ptr<CtlCustVar> old;
         {
             tt::ScopedLock l(lock);

@@ -995,10 +995,14 @@ constexpr size_t al(size_t n) { return (n + 15) & ~(size_t)15; }
 HRESULT WINAPI TypeInfoImpl::GetTypeAttr(TYPEATTR **out)
 {
     if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     size_t n = al(sizeof(TYPEATTR)) + td_extra(t->alias);
     TYPEATTR *a = (TYPEATTR *)xalloc(n);
     if (!a) return E_OUTOFMEMORY;
+    tt::UnwindUndo a_undo(a, tt_heap_free);
+    AddRef();
+    tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) { static_cast<TypeInfoImpl *>(p)->Release(); });
     a->guid = t->guid; a->lcid = lib->L.lcid; a->memidConstructor = a->memidDestructor = MEMBERID_NIL;
     a->cbSizeInstance = t->size; a->typekind = kind;
     a->cFuncs = (WORD)nfuncs(); a->cVars = (WORD)t->vars.size();
@@ -1045,6 +1049,7 @@ HRESULT WINAPI TypeInfoImpl::GetTypeAttr(TYPEATTR **out)
                     ITypeInfo *ref = nullptr;
                     TYPEATTR *ra = nullptr;
                     if (GetRefTypeInfo(t->alias.hreftype, &ref) >= 0 && ref) {
+                        tt::UnwindUndo ref_undo(static_cast<void *>(ref), [](void *q) { tt::com_release_safe(static_cast<ITypeInfo *>(q)); });
                         if (tt_probe_com_slots(ref, { 3, 19 })) {
                             HRESULT ghr;
                             { tt::AppCall app; ghr = ref->GetTypeAttr(&ra); }
@@ -1056,6 +1061,7 @@ HRESULT WINAPI TypeInfoImpl::GetTypeAttr(TYPEATTR **out)
                                 { tt::AppCall app; ref->ReleaseTypeAttr(ra); }
                             }
                         }
+                        ref_undo.end();
                         tt::com_release_safe(ref);
                     }
                 }
@@ -1064,7 +1070,16 @@ HRESULT WINAPI TypeInfoImpl::GetTypeAttr(TYPEATTR **out)
     }
     uint8_t *p = (uint8_t *)a + al(sizeof(TYPEATTR));
     td_copy(a->tdescAlias, t->alias, p);
-    *out = a;
+    if (!tt_poke(out, a)) {
+        a_undo.end();
+        tt_heap_free(a);
+        self_undo.end();
+        Release();
+        return E_POINTER;
+    }
+    a_undo.end();
+    self_undo.end();
+    Release();
     return S_OK;
 }
 HRESULT WINAPI TypeInfoImpl::GetFuncDesc(UINT i, FUNCDESC **out)
@@ -1300,10 +1315,27 @@ HRESULT WINAPI TypeInfoImpl::GetDocumentation(MEMBERID id, BSTR *name, BSTR *doc
         }
         return TYPE_E_ELEMENTNOTFOUND;
     }
-    if (name) *name = bstr(nm);
-    if (doc) *doc = bstr(dc);
-    if (ctx) *ctx = c;
-    if (file) *file = bstr(lib->L.helpfile);
+    if ((name && !tt_mem_writable(name, sizeof(*name))) ||
+        (doc && !tt_mem_writable(doc, sizeof(*doc))) ||
+        (ctx && !tt_mem_writable(ctx, sizeof(*ctx))) ||
+        (file && !tt_mem_writable(file, sizeof(*file))))
+        return E_POINTER;
+    BSTR bn = name ? bstr(nm) : nullptr;
+    BSTR bd = doc ? bstr(dc) : nullptr;
+    BSTR bf = file ? bstr(lib->L.helpfile) : nullptr;
+    if ((name && !tt_poke(name, bn)) ||
+        (doc && !tt_poke(doc, bd)) ||
+        (ctx && !tt_poke(ctx, c)) ||
+        (file && !tt_poke(file, bf))) {
+        BSTR z = nullptr;
+        if (name) tt_poke(name, z);
+        if (doc) tt_poke(doc, z);
+        if (file) tt_poke(file, z);
+        if (bn) tt_SysFreeString(bn);
+        if (bd) tt_SysFreeString(bd);
+        if (bf) tt_SysFreeString(bf);
+        return E_POINTER;
+    }
     return S_OK;
 }
 HRESULT WINAPI TypeInfoImpl::GetDocumentation2(MEMBERID id, LCID, BSTR *hs, DWORD *ctx, BSTR *dll)
@@ -1669,21 +1701,27 @@ extern "C" WINAPI HRESULT tt_DispCallFunc(void *inst, ULONG_PTR ovft, int cc, VA
     if (!TT_64 && cc == CC_STDCALL && esp_delta != 0) return DISP_E_BADCALLEE;
     if (!res || hidden) return S_OK;
     if (rvt == VT_EMPTY || rvt == VT_VOID) {
-        res->vt = VT_EMPTY;
-        if (TT_64) res->llVal = (LONGLONG)out[0];
+        VARTYPE vt_empty = VT_EMPTY;
+        if (!tt_poke_copy(&res->vt, &vt_empty, sizeof(vt_empty))) return E_INVALIDARG;
+        if (TT_64) {
+            LONGLONG ll = (LONGLONG)out[0];
+            if (!tt_poke_copy(&res->llVal, &ll, sizeof(ll))) return E_INVALIDARG;
+        }
         return S_OK;
     }
-    tt_VariantInit(res);
+    VARIANT rv;
+    tt_VariantInit(&rv);
     switch (rvt) {
     case VT_R4:
-        if (TT_64) memcpy(&res->fltVal, &out[1], 4);
-        else { double d; memcpy(&d, &out[1], 8); res->fltVal = (float)d; }
+        if (TT_64) memcpy(&rv.fltVal, &out[1], 4);
+        else { double d; memcpy(&d, &out[1], 8); rv.fltVal = (float)d; }
         break;
-    case VT_R8: case VT_DATE: memcpy(&res->dblVal, &out[1], 8); break;
-    case VT_I8: case VT_UI8: case VT_CY: res->llVal = (LONGLONG)out[0]; break;
-    default: res->llVal = TT_64 ? (LONGLONG)out[0] : (LONGLONG)(uint32_t)out[0]; break;
+    case VT_R8: case VT_DATE: memcpy(&rv.dblVal, &out[1], 8); break;
+    case VT_I8: case VT_UI8: case VT_CY: rv.llVal = (LONGLONG)out[0]; break;
+    default: rv.llVal = TT_64 ? (LONGLONG)out[0] : (LONGLONG)(uint32_t)out[0]; break;
     }
-    res->vt = rvt;
+    rv.vt = rvt;
+    if (!tt_poke_copy(res, &rv, sizeof(rv))) return E_INVALIDARG;
     return S_OK;
 }
 

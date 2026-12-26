@@ -423,22 +423,24 @@ public:
     HRESULT WINAPI put_Completed(IAsyncActionCompletedHandler_CM *handler) override
     {
         if (handler && !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         AsyncHandlerNode *node = nullptr;
         if (handler) {
             { tt::AppCall app; handler->AddRef(); }
             node = new (std::nothrow) AsyncHandlerNode{ 1, handler };
             if (!node) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
+            refs.hold(node, [](void *p) { static_cast<AsyncHandlerNode *>(p)->release(); });
         }
         AsyncHandlerNode *to_invoke = nullptr;
         pthread_mutex_lock(&lock_);
         if (closed_) {
             pthread_mutex_unlock(&lock_);
-            if (node) node->release();
             return E_ILLEGAL_METHOD_CALL_;
         }
         if (handler_assigned_) {
             pthread_mutex_unlock(&lock_);
-            if (node) node->release();
             return E_ILLEGAL_DELEGATE_ASSIGNMENT_;
         }
         handler_assigned_ = true;
@@ -451,10 +453,8 @@ public:
             }
         }
         pthread_mutex_unlock(&lock_);
+        if (node) refs.give(node);
         if (to_invoke) {
-            tt::CallRefs refs;
-            AddRef();
-            refs.hold(this);
             refs.hold(to_invoke, [](void *p) { static_cast<AsyncHandlerNode *>(p)->release(); });
             { tt::AppCall app; to_invoke->handler->Invoke(this, ASYNC_COMPLETED_); }
         }
@@ -477,8 +477,10 @@ public:
             tt::CallRefs refs;
             refs.hold(node, [](void *p) { static_cast<AsyncHandlerNode *>(p)->release(); });
             IAsyncActionCompletedHandler_CM *h = node->handler;
-            if (h) { tt::AppCall app; h->AddRef(); }
-            *handler = h;
+            if (h) {
+                { tt::AppCall app; h->AddRef(); }
+                if (!tt_poke(handler, h)) { tt::com_release_safe(h); return E_POINTER; }
+            }
         }
         return S_OK;
     }

@@ -24,6 +24,7 @@
 #include "util/bluez_dbus.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/io_threads.h"
 #include "util/locked_copy.h"
 #include "util/guid.h"
 #include "util/live_com.h"
@@ -1488,7 +1489,10 @@ public:
         if (!tt_probe_out_ptr((void **)cur)) return E_POINTER;
         *cur = nullptr;
         if (idx_ >= items_.size()) return E_BOUNDS;
-        if ((*cur = items_[idx_])) { tt::AppCall app; (*cur)->AddRef(); }
+        SelfPin self_pin(static_cast<IIterator_<tt::IInspectable *> *>(this));
+        tt::IInspectable *el = items_[idx_];
+        if (el) { tt::AppCall app; el->AddRef(); }
+        if (!tt_poke(cur, el)) { if (el) tt::com_release_safe(el); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_HasCurrent(uint8_t *has) override { if (!tt_probe_write_obj(has)) return E_POINTER; *has = idx_ < items_.size(); return S_OK; }
@@ -1505,10 +1509,28 @@ public:
         *actual = 0;
         size_t bytes = 0;
         if (cap && (!tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !val || !tt_mem_writable(val, bytes))) return E_POINTER;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        auto *staged = new (std::nothrow) std::vector<tt::IInspectable *>();
+        if (!staged) return E_OUTOFMEMORY;
+        refs.hold(staged, [](void *p) { delete static_cast<std::vector<tt::IInspectable *> *>(p); });
         uint32_t n = 0;
-        for (; n < cap && idx_ < items_.size(); n++, idx_++)
-            if ((val[n] = items_[idx_])) { tt::AppCall app; val[n]->AddRef(); }
-        *actual = n;
+        for (; n < cap && idx_ + n < items_.size(); n++) {
+            tt::IInspectable *el = items_[idx_ + n];
+            if (el) {
+                { tt::AppCall app; el->AddRef(); }
+                refs.hold(el, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
+            }
+            staged->push_back(el);
+        }
+        if (n && !tt_poke_copy(val, staged->data(), (size_t)n * sizeof(void *))) return E_POINTER;
+        if (!tt_poke(actual, n)) {
+            if (n) tt_poke_zero(val, (size_t)n * sizeof(void *));
+            return E_POINTER;
+        }
+        idx_ += n;
+        for (tt::IInspectable *el : *staged) if (el) refs.give(el);
         return S_OK;
     }
 };
@@ -2383,7 +2405,7 @@ public:
         refs.undo(stm);
         auto *op = new (std::nothrow) CompletedAsyncOp<uint32_t>(IID_IAsyncOp_UINT32, written, whr);
         if (!op) return E_OUTOFMEMORY;
-        *operation = op;
+        if (!tt_poke(operation, static_cast<IAsyncOperation_<uint32_t> *>(op))) { op->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI FlushAsync(IAsyncOperation_<uint8_t> **operation) override
@@ -2437,15 +2459,9 @@ public:
             refs.undo(os);
         }
         refs.undo(stm);
-        if (fhr < 0) {
-            auto *op = new (std::nothrow) CompletedAsyncOp<uint8_t>(IID_IAsyncOp_Boolean, 0, fhr);
-            if (!op) return E_OUTOFMEMORY;
-            *operation = op;
-            return S_OK;
-        }
-        auto *op = new (std::nothrow) CompletedAsyncOp<uint8_t>(IID_IAsyncOp_Boolean, 1, S_OK);
+        auto *op = new (std::nothrow) CompletedAsyncOp<uint8_t>(IID_IAsyncOp_Boolean, fhr < 0 ? 0 : 1, fhr < 0 ? fhr : S_OK);
         if (!op) return E_OUTOFMEMORY;
-        *operation = op;
+        if (!tt_poke(operation, static_cast<IAsyncOperation_<uint8_t> *>(op))) { op->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI DetachBuffer(IBuffer_ **buffer) override
@@ -5021,7 +5037,7 @@ class ToastNotificationFactory final : public tt::IActivationFactory {
             auto *obj = new (std::nothrow) ToastNotificationImpl(content);
             if (!obj) return E_OUTOFMEMORY;
             refs.give(content);
-            *value = obj;
+            if (!tt_poke(value, static_cast<IToastNotification_ *>(obj))) { obj->Release(); return E_POINTER; }
             return S_OK;
         }
     };
@@ -8025,12 +8041,28 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
 
     static HRESULT add_handler(Core *c, std::vector<HandlerEntry> &list, IDevWatcherHandler_ *h, EventRegistrationToken *tok)
     {
-        if (!tt::com_addref_safe(h)) return E_INVALIDARG;
+        c->retain();
+        tt::UnwindUndo c_undo(c, [](void *p) { static_cast<Core *>(p)->release(); });
+        if (!tt::com_addref_safe(h)) { c_undo.end(); c->release(); return E_INVALIDARG; }
         auto *box = new (std::nothrow) HandlerBox(h);
-        if (!box) { tt::com_release_safe(h); return E_OUTOFMEMORY; }
+        if (!box) { tt::com_release_safe(h); c_undo.end(); c->release(); return E_OUTOFMEMORY; }
         int64_t t = next_event_token();
         { tt::ScopedLock l(c->mu); list.push_back({ t, box }); }
-        tok->value = t;
+        if (!tt_poke_copy(&tok->value, &t, sizeof(t))) {
+            HandlerBox *drop = nullptr;
+            {
+                tt::ScopedLock l(c->mu);
+                for (auto it = list.begin(); it != list.end(); ++it) {
+                    if (it->token == t) { drop = it->box; list.erase(it); break; }
+                }
+            }
+            if (drop) drop->drop();
+            c_undo.end();
+            c->release();
+            return E_POINTER;
+        }
+        c_undo.end();
+        c->release();
         return S_OK;
     }
     static void remove_handler(Core *c, std::vector<HandlerEntry> &list, EventRegistrationToken tok)
@@ -9690,6 +9722,7 @@ class GraphicsCaptureSessionImpl final : public IGraphicsCaptureSession_ {
     bool started_ = false;
     bool closed_ = false;
     bool closing_ = false;
+    pid_t closing_tid_ = 0;
     std::string portal_session_;
     tt_screencast::PwStream pw_;
     int portal_cancel_fd_ = -1;
@@ -10112,6 +10145,7 @@ public:
     {
         if (!tt_probe_write_obj(t)) return E_POINTER;
         if (!h || !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IDirect3D11CaptureFramePool_ *>(this));
         int64_t tok = next_event_token();
         auto *box = tt::ComBoxNode<tt::IUnknown>::retain(h);
         if (!box) return E_OUTOFMEMORY;
@@ -10122,7 +10156,17 @@ public:
             else arrived_handlers_.push_back({ tok, box });
         }
         if (was_closed) { box->release(); return RO_E_CLOSED_; }
-        t->value = tok;
+        if (!tt_poke_copy(&t->value, &tok, sizeof(tok))) {
+            tt::ComBoxNode<tt::IUnknown> *drop = nullptr;
+            {
+                tt::ScopedLock l(mu_);
+                for (auto it = arrived_handlers_.begin(); it != arrived_handlers_.end(); ++it) {
+                    if (it->first == tok) { drop = it->second; arrived_handlers_.erase(it); break; }
+                }
+            }
+            if (drop) drop->release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI remove_FrameArrived(EventRegistrationToken t) override
@@ -10141,6 +10185,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)result)) return E_POINTER;
         if (!item || !tt_probe_com_iface(item, 8, true)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IDirect3D11CaptureFramePool_ *>(this));
         {
             tt::ScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
@@ -10148,7 +10193,7 @@ public:
         if (!tt::com_addref_safe(item)) return E_INVALIDARG;
         auto *sess = new (std::nothrow) GraphicsCaptureSessionImpl(this, item);
         if (!sess) { tt::com_release_safe(item); return E_OUTOFMEMORY; }
-        *result = sess;
+        if (!tt_poke(result, static_cast<IGraphicsCaptureSession_ *>(sess))) { sess->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_DispatcherQueue(tt::IInspectable **v) override
@@ -10179,19 +10224,33 @@ HRESULT GraphicsCaptureSessionImpl::close_session()
 {
     bool join_portal = false;
     pthread_t pth{};
+    pid_t me = tt_current() ? tt_current()->tid : 0;
+    tt::UnwindUndo close_undo(nullptr, [](void *p) {
+        auto *self = static_cast<GraphicsCaptureSessionImpl *>(p);
+        if (!self) return;
+        tt_mutex_lock_plain(&self->mu_);
+        self->closing_ = false;
+        self->closing_tid_ = 0;
+        pthread_cond_broadcast(&self->close_cv_);
+        tt_mutex_unlock_plain(&self->mu_);
+    }, /*at_end=*/true);
     {
         tt::ScopedLock l(mu_);
-        while (closing_) {
-            tt_nosuspend_enter();
-            tt_ns_blocked++;
-            pthread_cond_wait(&close_cv_, &mu_);
-            tt_ns_blocked--;
-            tt_nosuspend_leave();
+        while (closing_ && !tt_process_only_exiter()) {
+            if (closing_tid_ && tt_thread_tid_stopped(closing_tid_, false)) {
+                closing_ = false;
+                closing_tid_ = 0;
+                break;
+            }
+            tt_cond_wait_look(&close_cv_, &mu_);
         }
+        if (closing_ && tt_process_only_exiter()) return S_OK;
         if (closed_ && !portal_thread_active_) return S_OK;
         closed_ = true;
         started_ = false;
         closing_ = true;
+        closing_tid_ = me;
+        close_undo.held(this);
         if (portal_cancel_fd_ >= 0) {
             uint64_t one = 1;
             while (write(portal_cancel_fd_, &one, sizeof one) < 0 && errno == EINTR) {}
@@ -10217,6 +10276,8 @@ HRESULT GraphicsCaptureSessionImpl::close_session()
     {
         tt::ScopedLock l(mu_);
         closing_ = false;
+        closing_tid_ = 0;
+        close_undo.end();
         pthread_cond_broadcast(&close_cv_);
     }
     return S_OK;
@@ -10787,6 +10848,7 @@ public:
     HRESULT WINAPI put_Progress(tt::IUnknown *h) override
     {
         if (h && !tt_probe_com_iface(h, 3, true)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IAsyncOpProg_Deploy_ *>(this));
         CbBox<tt::IUnknown> *nb = h ? CbBox<tt::IUnknown>::make(h) : nullptr;
         if (h && !nb) return E_OUTOFMEMORY;
         CbBox<tt::IUnknown> *old = nullptr;
@@ -10809,8 +10871,14 @@ public:
         }
         if (b) {
             tt::UnwindUndo b_undo(b, [](void *p) { static_cast<CbBox<tt::IUnknown> *>(p)->release(); });
-            { tt::AppCall app; b->p->AddRef(); }
-            *h = b->p;
+            tt::IUnknown *out_h = b->p;
+            { tt::AppCall app; out_h->AddRef(); }
+            if (!tt_poke(h, out_h)) {
+                tt::com_release_safe(out_h);
+                b_undo.end();
+                b->release();
+                return E_POINTER;
+            }
             b_undo.end();
             b->release();
         }
@@ -10819,6 +10887,7 @@ public:
     HRESULT WINAPI put_Completed(IAsyncOpProgCompleted_Deploy_ *h) override
     {
         if (h && !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IAsyncOpProg_Deploy_ *>(this));
         {
             tt::ScopedLock l(mu_);
             if (completed_assigned_) return E_ILLEGAL_DELEGATE_ASSIGNMENT_;
@@ -10842,11 +10911,7 @@ public:
         }
         if (nb) {
             tt::UnwindUndo nb_undo(nb, [](void *p) { static_cast<CbBox<IAsyncOpProgCompleted_Deploy_> *>(p)->release(); });
-            AddRef();
-            tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) { static_cast<DeploymentAsyncOpImpl *>(p)->Release(); });
             { tt::AppCall app; nb->p->Invoke(this, 1 /* Completed */); }
-            self_undo.end();
-            Release();
             nb_undo.end();
             nb->release();
         }
@@ -10863,8 +10928,14 @@ public:
         }
         if (b) {
             tt::UnwindUndo b_undo(b, [](void *p) { static_cast<CbBox<IAsyncOpProgCompleted_Deploy_> *>(p)->release(); });
-            { tt::AppCall app; b->p->AddRef(); }
-            *h = b->p;
+            IAsyncOpProgCompleted_Deploy_ *out_h = b->p;
+            { tt::AppCall app; out_h->AddRef(); }
+            if (!tt_poke(h, out_h)) {
+                tt::com_release_safe(out_h);
+                b_undo.end();
+                b->release();
+                return E_POINTER;
+            }
             b_undo.end();
             b->release();
         }
@@ -11384,8 +11455,10 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
                 DWORD e = tt_get_last_error();
                 hr = pm_hr_from_win32(e ? e : 2);
             }
-            *op = new (std::nothrow) CompletedAsyncAction(hr);
-            return *op ? S_OK : E_OUTOFMEMORY;
+            auto *res = new (std::nothrow) CompletedAsyncAction(hr);
+            if (!res) return E_OUTOFMEMORY;
+            if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+            return S_OK;
         }
         auto cp = tt_copy_file_over;
         if (cp && cp((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), option == 1 ? FALSE : TRUE)) {
@@ -11393,13 +11466,17 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
             std::u16string nn = (sep == std::u16string::npos) ? dst_path : dst_path.substr(sep + 1);
             auto *nf = new (std::nothrow) StorageFileItemImpl(std::move(dst_path), std::move(nn));
             if (!nf) return E_OUTOFMEMORY;
-            *op = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_StorageFile_pm_, nf, S_OK, true);
+            auto *res = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_StorageFile_pm_, nf, S_OK, true);
             nf->Release();
-            return *op ? S_OK : E_OUTOFMEMORY;
+            if (!res) return E_OUTOFMEMORY;
+            if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+            return S_OK;
         }
         DWORD e = tt_get_last_error();
-        *op = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_StorageFile_pm_, nullptr, pm_hr_from_win32(e ? e : 2), true);
-        return *op ? S_OK : E_OUTOFMEMORY;
+        auto *res = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_StorageFile_pm_, nullptr, pm_hr_from_win32(e ? e : 2), true);
+        if (!res) return E_OUTOFMEMORY;
+        if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+        return S_OK;
     }
 public:
     StorageFileItemImpl(std::u16string path, std::u16string name) : path_(std::move(path)), name_(std::move(name)) { item_.outer = this; }
@@ -11451,9 +11528,11 @@ public:
         StorageStreamTransactionImpl *tx = (hr >= 0 && ras) ? new (std::nothrow) StorageStreamTransactionImpl(ras) : nullptr;
         if (ras) { tt::AppCall app; ras->Release(); }
         if (hr >= 0 && !tx) return E_OUTOFMEMORY;
-        *op = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_StorageStreamTx_pm_, tx, hr >= 0 ? S_OK : hr, true);
+        auto *res = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_StorageStreamTx_pm_, tx, hr >= 0 ? S_OK : hr, true);
         if (tx) tx->Release();
-        return *op ? S_OK : E_OUTOFMEMORY;
+        if (!res) return E_OUTOFMEMORY;
+        if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI CopyOverloadDefaultNameAndOptions(IStorageFolder_pm_ *dst, tt::IInspectable **op) override { return copy_or_move(dst, nullptr, 2, false, op); }
     HRESULT WINAPI CopyOverloadDefaultOptions(IStorageFolder_pm_ *dst, HSTRING n, tt::IInspectable **op) override { return copy_or_move(dst, n, 2, false, op); }
@@ -11485,8 +11564,10 @@ public:
         { tt::ScopedLock l(mu_); src_path = path_; }
         auto cp = tt_copy_file_over;
         hr = (cp && cp((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), FALSE)) ? S_OK : pm_hr_from_win32(tt_get_last_error() ? tt_get_last_error() : 2);
-        *op = new (std::nothrow) CompletedAsyncAction(hr);
-        return *op ? S_OK : E_OUTOFMEMORY;
+        auto *res = new (std::nothrow) CompletedAsyncAction(hr);
+        if (!res) return E_OUTOFMEMORY;
+        if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI MoveOverloadDefaultNameAndOptions(IStorageFolder_pm_ *dst, tt::IInspectable **op) override { return copy_or_move(dst, nullptr, 2, true, op); }
     HRESULT WINAPI MoveOverloadDefaultOptions(IStorageFolder_pm_ *dst, HSTRING n, tt::IInspectable **op) override { return copy_or_move(dst, n, 2, true, op); }
@@ -11525,8 +11606,10 @@ public:
         } else {
             hr = pm_hr_from_win32(tt_get_last_error() ? tt_get_last_error() : 2);
         }
-        *op = new (std::nothrow) CompletedAsyncAction(hr);
-        return *op ? S_OK : E_OUTOFMEMORY;
+        auto *res = new (std::nothrow) CompletedAsyncAction(hr);
+        if (!res) return E_OUTOFMEMORY;
+        if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+        return S_OK;
     }
 };
 
@@ -12416,7 +12499,7 @@ public:
         }
         DeploymentAsyncOpImpl *o = new (std::nothrow) DeploymentAsyncOpImpl(ext_hr);
         if (!o) return E_OUTOFMEMORY;
-        *op = o;
+        if (!tt_poke(op, static_cast<tt::IInspectable *>(o))) { o->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI UpdatePackageAsync(tt::IInspectable *uri, tt::IInspectable *deps, uint32_t opts, tt::IInspectable **op) override
@@ -12491,7 +12574,7 @@ public:
         }
         DeploymentAsyncOpImpl *o = new (std::nothrow) DeploymentAsyncOpImpl(ext_hr);
         if (!o) return E_OUTOFMEMORY;
-        *op = o;
+        if (!tt_poke(op, static_cast<tt::IInspectable *>(o))) { o->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI FindPackages(IIterable_<tt::IInspectable *> **pkgs) override { return make_default_pkgs(pkgs); }
@@ -12707,7 +12790,9 @@ class AppCapabilityFactory final : public tt::IActivationFactory {
         {
             if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
             if (!caps || !tt_probe_com_iface(caps, 3, true)) return E_INVALIDARG;
-            std::map<std::u16string, int32_t> result;
+            auto *result = new (std::nothrow) std::map<std::u16string, int32_t>();
+            if (!result) return E_OUTOFMEMORY;
+            tt::UnwindUndo res_u(result, [](void *p) { delete static_cast<std::map<std::u16string, int32_t> *>(p); });
             IIterable_<HSTRING> *iterable = nullptr;
             HRESULT qhr = E_NOINTERFACE;
             { tt::AppCall app; qhr = caps->QueryInterface(IID_IIterable_HSTRING, (void **)&iterable); }
@@ -12733,7 +12818,7 @@ class AppCapabilityFactory final : public tt::IActivationFactory {
                             { tt::AppCall app; hr = it->get_Current(&cur); }
                             if (hr >= 0) {
                                 std::u16string s;
-                                if (read_hstring_u16(cur, s) && !s.empty()) result[std::move(s)] = 4 /* Allowed */;
+                                if (read_hstring_u16(cur, s) && !s.empty()) (*result)[std::move(s)] = 4 /* Allowed */;
                                 if (cur) tt_hstring_delete(cur);
                             }
                             uint8_t next = 0;
@@ -12747,11 +12832,15 @@ class AppCapabilityFactory final : public tt::IActivationFactory {
                     }
                 }
             }
-            auto *mv = new (std::nothrow) AppCapMapViewImpl(std::move(result));
+            auto *mv = new (std::nothrow) AppCapMapViewImpl(std::move(*result));
+            res_u.end();
+            delete result;
             if (!mv) return E_OUTOFMEMORY;
-            *op = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_MapView_AppCapAccess_, mv, S_OK, true);
+            auto *res_op = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_MapView_AppCapAccess_, mv, S_OK, true);
             mv->Release();
-            return *op ? S_OK : E_OUTOFMEMORY;
+            if (!res_op) return E_OUTOFMEMORY;
+            if (!tt_poke(op, static_cast<tt::IInspectable *>(res_op))) { res_op->Release(); return E_POINTER; }
+            return S_OK;
         }
         HRESULT WINAPI RequestAccessForCapabilitiesForUserAsync(tt::IInspectable *, tt::IInspectable *caps, tt::IInspectable **op) override
         { return RequestAccessForCapabilitiesAsync(caps, op); }
@@ -14033,7 +14122,7 @@ public:
         if (!tt_probe_out_ptr((void **)item)) return E_POINTER;
         std::vector<tt::IInspectable *> snap = snapshot(idx, 1);
         if (snap.empty()) return E_BOUNDS;
-        *item = snap[0];
+        if (!tt_poke(item, snap[0])) { if (snap[0]) tt::com_release_safe(snap[0]); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_Size(uint32_t *sz) override { if (!tt_probe_write_obj(sz)) return E_POINTER; uint32_t n = 0; { tt::ScopedLock l(mu_); n = (uint32_t)items_.size(); } *sz = n; return S_OK; }
@@ -14045,7 +14134,7 @@ public:
         auto *view = new (std::nothrow) InspectableVectorViewImpl(
             kVecViewConstraint, IID_IIterable_SpeechRecConstraint_, IID_IIterator_SpeechRecConstraint_, std::move(snap));
         if (!view) { for (auto *p : snap) if (p) { tt::AppCall app; p->Release(); } return E_OUTOFMEMORY; }
-        *v = view;
+        if (!tt_poke(v, static_cast<IVectorView_<tt::IInspectable *> *>(view))) { view->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI IndexOf(tt::IInspectable *val, uint32_t *idx, uint8_t *found) override
