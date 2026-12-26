@@ -915,6 +915,11 @@ static WINAPI int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWORKEVENTS_
     if (!reset_ev) { reset_ev = k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent"); __atomic_store_n(&pResetEvent, reset_ev, __ATOMIC_RELEASE); }
     int errs[10] = {};
     pthread_mutex_lock(&r.s->m);
+    if (ev && (!reset_ev || !reset_ev(ev))) {   /* validate/reset before mutating recorded events (H16F-9) */
+        pthread_mutex_unlock(&r.s->m);
+        set_wsa(WSAEINVAL);
+        return SOCKET_ERROR;
+    }
     if (r.s->deferred_reenable) flush_deferred_locked(r.s);
     LONG got = r.s->ev ? r.s->recorded & r.s->mask : 0;   /* recorded events outside the mask stay for a later selection */
     if (__builtin_expect(tt_debug > 1, 0) && got) {
@@ -924,7 +929,6 @@ static WINAPI int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWORKEVENTS_
     }
     for (int i = 0; i < 10; i++) if ((got >> i) & 1) errs[i] = r.s->errs[i];
     __atomic_store_n(&r.s->recorded, r.s->recorded & ~got, __ATOMIC_RELAXED);
-    if (ev && reset_ev) reset_ev(ev);   /* under the lock: a new event cannot slip between */
     pthread_mutex_unlock(&r.s->m);
     ne->lNetworkEvents = got;
     for (int i = 0; i < 10; i++) if ((got >> i) & 1) ne->iErrorCode[i] = errs[i];   /* the codes of events not reported stay as the caller left them (Windows) */
@@ -1080,6 +1084,9 @@ WINAPI int tt_ws2::tt_WSADuplicateSocketW(SOCKET h, DWORD pid, WSAPROTOCOL_INFOW
 
 /* ------------------------------------------------------------------ ProcessSocketNotifications (Windows 11 / Server 2025) */
 
+uint32_t tt_ws2_psn_level_active = 0;
+struct tt_psn_deq_entry { ULONG_PTR key; void *ov; DWORD bytes; };
+
 namespace {
 struct SockNotifyReg_ {
     SOCKET socket;
@@ -1115,6 +1122,7 @@ void psn_level_add(tt_object *port, tt_sock *s)
 {
     auto &v = g_psn_level[port];
     if (std::find(v.begin(), v.end(), s) == v.end()) v.push_back(s);
+    __atomic_store_n(&tt_ws2_psn_level_active, (uint32_t)g_psn_level.size(), __ATOMIC_RELEASE);
 }
 void psn_level_del(tt_object *port, tt_sock *s)
 {
@@ -1123,6 +1131,7 @@ void psn_level_del(tt_object *port, tt_sock *s)
     auto &v = it->second;
     v.erase(std::remove(v.begin(), v.end(), s), v.end());
     if (v.empty()) g_psn_level.erase(it);
+    __atomic_store_n(&tt_ws2_psn_level_active, (uint32_t)g_psn_level.size(), __ATOMIC_RELEASE);
 }
 void psn_disarm_locked(sock_notify *n, int fd)
 {
@@ -1381,7 +1390,9 @@ static DWORD notify_register(tt_object *port, SockNotifyReg_ &r)
                         notify_arm_locked(s, fd);   /* keep armed in nt_fd so concurrent waiters / GQCS wake on future edges */
                     }
                 } else if (int err = notify_arm_locked(s, fd)) {
-                    n->enabled = false; res = (DWORD)errno_to_wsa(err);
+                    n->enabled = false;
+                    { tt::ScopedLock pl(g_psn_mu); psn_level_del(port, s); }
+                    res = (DWORD)errno_to_wsa(err);
                 }
             } else if (int err = notify_arm_locked(s, fd)) {
                 n->enabled = false; res = (DWORD)errno_to_wsa(err);
@@ -1439,9 +1450,11 @@ static void psn_level_pump(tt_object *port)
         tt_object_release(s->o);
     }
 }
-static void psn_level_dequeued(tt_object *port, const OverlappedEntry_ *entries, ULONG removed)
+void tt_ws2_psn_pre_dequeue(tt_object *port) { psn_level_pump(port); }
+
+void tt_ws2_psn_on_dequeue(tt_object *port, const tt_psn_deq_entry *entries, size_t removed)
 {
-    if (!removed) return;
+    if (!removed || !entries) return;
     std::vector<tt_sock *> socks;
     {
         tt::ScopedLock pl(g_psn_mu);
@@ -1450,34 +1463,23 @@ static void psn_level_dequeued(tt_object *port, const OverlappedEntry_ *entries,
         socks = it->second;
         for (tt_sock *s : socks) __atomic_add_fetch(&s->o->refs, 1, __ATOMIC_ACQ_REL);
     }
-    /* Snapshot guest entries off-lock via fault-safe copy + fallible alloc so a concurrent unmap
-     * never faults under s->m and large removed counts never abort on OOM. */
-    tt::guest_array<OverlappedEntry_, 32> snap(removed);
-    ULONG snap_n = 0;
-    if (snap.p) {
-        size_t copied = 0;
-        tt_peek_copy(snap.p, entries, (size_t)removed * sizeof(OverlappedEntry_), &copied);
-        snap_n = (ULONG)(copied / sizeof(OverlappedEntry_));
-    }
-    bool truncated = snap_n < removed;
+    if (removed > 64) removed = 64;
+    uint64_t used_mask = 0;
     for (tt_sock *s : socks) {
         pthread_mutex_lock(&s->m);
         sock_notify *n = s->notify;
         if (n && n->enabled && n->port == port && !s->closed) {
             sock_notify_ext *ex = psn_ext(n);
             if (ex->level_queued) {
-                bool matched = false;
-                for (ULONG i = 0; i < snap_n; i++) {
-                    if (snap.p[i].overlapped == nullptr && snap.p[i].completion_key == n->key &&
-                        snap.p[i].bytes_transferred == ex->queued_ev) {
-                        snap.p[i].overlapped = (WSAOV *)(uintptr_t)1;
-                        matched = true;
+                for (size_t i = 0; i < removed; i++) {
+                    if (used_mask & (1ull << i)) continue;
+                    if (entries[i].ov == nullptr && entries[i].key == n->key &&
+                        entries[i].bytes == ex->queued_ev) {
+                        used_mask |= (1ull << i);
+                        ex->level_queued = false;
+                        ex->queued_ev = 0;
                         break;
                     }
-                }
-                if (matched || truncated) {
-                    ex->level_queued = false;
-                    ex->queued_ev = 0;
                 }
             }
         }
@@ -1514,7 +1516,6 @@ static WINAPI DWORD tt_ProcessSocketNotifications(HANDLE iocp, uint32_t reg_cnt,
     for (uint32_t i = 0; i < reg_cnt; i++)
         regs[i].registration_result = notify_register(port.get(), regs[i]);
     if (comp_cnt == 0) return 0;
-    psn_level_pump(port.get());
     typedef BOOL (WINAPI *gqcse_t)(HANDLE, OverlappedEntry_ *, ULONG, ULONG *, DWORD, BOOL);
     static void *gqcse_slot;
     auto gqcse = (gqcse_t)tt_cached_builtin(&gqcse_slot, "kernel32", "GetQueuedCompletionStatusEx");
@@ -1523,9 +1524,7 @@ static WINAPI DWORD tt_ProcessSocketNotifications(HANDLE iocp, uint32_t reg_cnt,
     if (!removed) return ERROR_NOT_ENOUGH_MEMORY;
     *removed.get() = 0;
     if (gqcse(iocp, entries, comp_cnt, removed.get(), timeout_ms, FALSE)) {
-        ULONG n = *removed.get();
-        uint32_t out_n = (uint32_t)n;
-        psn_level_dequeued(port.get(), entries, n);
+        uint32_t out_n = (uint32_t)*removed.get();
         if (!tt_poke_copy(got_cnt, &out_n, sizeof out_n)) return ERROR_INVALID_PARAMETER;
         return 0;
     }

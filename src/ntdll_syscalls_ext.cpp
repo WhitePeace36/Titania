@@ -2018,9 +2018,11 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
     }
 
     NTSTATUS done_st = (!is_write && total == 0 && len > 0) ? ST_END_OF_FILE : ST_OK;
-    tt_object *port = (!apc && apc_ctx) ? __atomic_load_n(&f->port, __ATOMIC_ACQUIRE) : nullptr;
-    ULONG_PTR port_key = port ? f->port_key : 0;
-    if (port && (done_st != ST_OK || (__atomic_load_n(&f->port_flags, __ATOMIC_ACQUIRE) & 1u /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS */))) port = nullptr;
+    tt_object *port = nullptr;
+    ULONG_PTR port_key = 0;
+    if (!apc && apc_ctx && done_st == ST_OK &&
+        !(__atomic_load_n(&f->port_flags, __ATOMIC_ACQUIRE) & 1u /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS */))
+        tt_iocp_load_binding(f.get(), &port, &port_key);
     if (port) tt_iocp_announce(port);
     tt_ov_store(iosb, (DWORD)done_st, done_st == ST_OK ? (ULONG_PTR)total : 0);
     tt_ov_wake_if_needed(iosb);

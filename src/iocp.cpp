@@ -1201,11 +1201,48 @@ WINAPI TT_NOSP int iocp_post_wcp_ms(tt_object *o, ULONG_PTR key, void *ov, DWORD
     return 0;
 }
 }
+/* Cross-TU wait_q unwind hook (tag == nullptr distinguishes from iocp.cpp waiter whose first field t is non-NULL).
+ * Registered on t->wait_q with low bits 2 so SetThreadContext, SEH/longjmp, and TerminateThread all invoke cancel(). */
+struct alignas(8) tt_wait_q_hook {
+    void *tag;
+    void *outer;
+    void (*cancel)(void *ctx);
+    void *ctx;
+};
+static_assert(alignof(tt_wait_q_hook) >= 4);
+void tt_wait_q_push(tt_wait_q_hook *h, void (*cancel)(void *), void *ctx)
+{
+    h->tag = nullptr;
+    h->cancel = cancel;
+    h->ctx = ctx;
+    tt_thread *me = tt_thread_has_teb() ? tt_current() : nullptr;
+    if (!me) { h->outer = nullptr; return; }
+    tt_nosuspend_enter();
+    h->outer = __atomic_load_n(&me->wait_q, __ATOMIC_RELAXED);
+    __atomic_store_n(&me->wait_q, (void *)((uintptr_t)h | 2u), __ATOMIC_RELEASE);
+    tt_nosuspend_leave();
+}
+void tt_wait_q_pop(tt_wait_q_hook *h)
+{
+    tt_thread *me = tt_thread_has_teb() ? tt_current() : nullptr;
+    if (!me) return;
+    tt_nosuspend_enter();
+    if (__atomic_load_n(&me->wait_q, __ATOMIC_ACQUIRE) == (void *)((uintptr_t)h | 2u))
+        __atomic_store_n(&me->wait_q, h->outer, __ATOMIC_RELEASE);
+    tt_nosuspend_leave();
+}
+
 /* sync.cpp (cancel_wait, tt_wait_unwound): the thread this wait block belongs to was ended, or left the wait in a way of its own.
  * Off the port before its stack goes; a packet it was handed and did not take goes to the next waiter or to the head of the queue.
  * (Bug: the entry stayed, the next packet went into the ended thread's stack and was lost.) */
 void tt_iocp_wait_cancel(void *block, void **outer)
 {
+    if (*(void **)block == nullptr) {
+        tt_wait_q_hook *h = (tt_wait_q_hook *)block;
+        *outer = h->outer;
+        if (h->cancel) h->cancel(h->ctx);
+        return;
+    }
     waiter *w = (waiter *)block;
     port *p = w->p;
     *outer = w->outer;
@@ -1558,6 +1595,20 @@ static WINAPI HANDLE tt_CreateIoCompletionPort(HANDLE file, HANDLE existing, ULO
     pthread_mutex_unlock(&bind_lock);
     return ret;
 }
+/* H16F-1: ws2_32_ext.cpp ProcessSocketNotifications SN_LEVEL|SN_PERSISTENT hooks (zero overhead when inactive). */
+struct tt_psn_deq_entry { ULONG_PTR key; void *ov; DWORD bytes; };
+extern uint32_t tt_ws2_psn_level_active;
+extern void tt_ws2_psn_pre_dequeue(tt_object *port);
+extern void tt_ws2_psn_on_dequeue(tt_object *port, const tt_psn_deq_entry *entries, size_t n);
+static WINAPI __attribute__((noinline, cold)) void ms_psn_pre_dequeue(tt_object *o) { tt_ws2_psn_pre_dequeue(o); }
+static WINAPI __attribute__((noinline, cold)) void ms_psn_on_dequeue(tt_object *o, const packet *pk, size_t n)
+{
+    tt_psn_deq_entry e[64];
+    if (n > 64) n = 64;
+    for (size_t i = 0; i < n; i++) e[i] = { pk[i].key, pk[i].ov, (DWORD)pk[i].bytes };
+    tt_ws2_psn_on_dequeue(o, e, n);
+}
+
 static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatus(HANDLE h, DWORD *bytes, ULONG_PTR *key, OVERLAPPED_ **ov, DWORD ms)
 {
     NTSTATUS pst = 0;
@@ -1585,8 +1636,12 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatus(HANDLE h, DWORD *bytes, 
         iocp_oref_drop(o);
         return FALSE;
     }
+    if (__builtin_expect(__atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
+        ms_psn_pre_dequeue(o);
     packet pk; size_t n;
     int r = port_remove(port_of(o), &pk, 1, &n, ms, false);
+    if (__builtin_expect(r == PR_OK && n > 0 && __atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
+        ms_psn_on_dequeue(o, &pk, n);
     iocp_oref_drop(o);
     if (__builtin_expect(r != PR_OK, 0)) {
         tt_set_last_error(r == PR_ABANDONED ? 735 /* ERROR_ABANDONED_WAIT_0 */ : WAIT_TIMEOUT);
@@ -1630,8 +1685,12 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatusEx(HANDLE h, OVERLAPPED_E
         iocp_oref_drop(o);
         return FALSE;
     }
+    if (__builtin_expect(__atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
+        ms_psn_pre_dequeue(o);
     packet pk[64]; size_t n;
     int r = port_remove(port_of(o), pk, count > 64 ? 64 : count, &n, ms, alertable);
+    if (__builtin_expect(r == PR_OK && n > 0 && __atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
+        ms_psn_on_dequeue(o, pk, n);
     iocp_oref_drop(o);
     if (__builtin_expect(r != PR_OK, 0)) {
         ULONG zero = 0;
@@ -3076,6 +3135,25 @@ tt_sio_on::~tt_sio_on()
     }
     sio_out_wake();
 }
+void tt_sio_on_unlink(tt_sio_on *s)
+{
+    if (!s || !s->t) return;
+    bool found = false;
+    {
+        tt::ScopedLock l(sio_on_lock);
+        for (tt_sio_on *w = sio_on_head; w; w = w->next) {
+            if (w == s) {
+                if (w->prev) w->prev->next = w->next; else sio_on_head = w->next;
+                if (w->next) w->next->prev = w->prev;
+                w->prev = w->next = nullptr;
+                found = true;
+                break;
+            }
+        }
+        s->t = nullptr;
+    }
+    if (found) sio_out_wake();
+}
 /* a terminated thread's transfer: its stack goes, and with it the entry (bug: CancelIoEx said that it ended the read) */
 static void sio_on_thread_gone(tt_thread *t)
 {
@@ -3574,10 +3652,12 @@ static LONG create_iocp(HANDLE *out, DWORD access, void *oa, ULONG threads)
         struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, oa_copy.SecurityDescriptor, (oa_copy.Attributes & 2) != 0 };
         std::vector<BYTE> init_sd;
         if (sa.sd) {
-            if (DWORD se = tt_sa_check(&sa))
+            tt_sa_copy own;
+            const void *sa_p = &sa;
+            if (DWORD se = own.check(sa_p))
                 return (LONG)tt_sa_status(se, (NTSTATUS)0xC000000D);
             extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out);
-            tt_sa_build_sd_for_type(TT_OBJ_IOCP, 0, &sa, &init_sd);
+            tt_sa_build_sd_for_type(TT_OBJ_IOCP, 0, sa_p, &init_sd);
         }
         HANDLE h = NULL;
         tt_object *expect = nullptr;
@@ -3611,8 +3691,10 @@ static LONG create_iocp(HANDLE *out, DWORD access, void *oa, ULONG threads)
         return 0;
     }
     struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, oa ? oa_copy.SecurityDescriptor : nullptr, (oa && (oa_copy.Attributes & 2)) != 0 };
+    tt_sa_copy own;
+    const void *sa_p = &sa;
     if (sa.sd) {
-        if (DWORD se = tt_sa_check(&sa))
+        if (DWORD se = own.check(sa_p))
             return (LONG)tt_sa_status(se, (NTSTATUS)0xC000000D);
     }
     tt_object *o = tt_object_new(TT_OBJ_IOCP);
@@ -3621,7 +3703,7 @@ static LONG create_iocp(HANDLE *out, DWORD access, void *oa, ULONG threads)
     if (!o->u.iocp.port) { tt_object_release(o); return (LONG)0xC0000017; }
     ((port *)o->u.iocp.port)->obj = o;
     port_init_limit((port *)o->u.iocp.port, threads);
-    if (sa.sd) tt_object_created(o, &sa);
+    if (sa.sd) tt_object_created(o, sa_p);
     HANDLE h = tt_handle_alloc_access(o, map_iocp_access(access) | (access & 0x01000000u));
     if (!h) { tt_object_release(o); return (LONG)0xC0000017; }
     if (oa && (oa_copy.Attributes & 2 /* OBJ_INHERIT */)) tt_handle_set_flags(h, 1, 1);
@@ -3811,8 +3893,12 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, voi
         if (__builtin_expect(!tt_probe_read_i64(timeout, &tv, &st), 0)) { iocp_oref_drop(o); return (LONG)st; }
         ms = ms_nt_timeout_val_ms(tv);
     }
+    if (__builtin_expect(__atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
+        ms_psn_pre_dequeue(o);
     packet pk; size_t n;
     int r = port_remove(port_of(o), &pk, 1, &n, ms, false);
+    if (__builtin_expect(r == PR_OK && n > 0 && __atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
+        ms_psn_on_dequeue(o, &pk, n);
     iocp_oref_drop(o);
     if (__builtin_expect(r != PR_OK, 0)) {
         if (r == PR_ABANDONED) return 0x80;   /* STATUS_ABANDONED_WAIT_0 */
@@ -3848,8 +3934,12 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULO
         if (__builtin_expect(!tt_probe_read_i64(timeout, &tv, &st), 0)) { iocp_oref_drop(o); return (LONG)st; }
         ms = ms_nt_timeout_val_ms(tv);
     }
+    if (__builtin_expect(__atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
+        ms_psn_pre_dequeue(o);
     packet pk[64]; size_t n;
     int r = port_remove(port_of(o), pk, count > 64 ? 64 : count, &n, ms, alertable);
+    if (__builtin_expect(r == PR_OK && n > 0 && __atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
+        ms_psn_on_dequeue(o, pk, n);
     iocp_oref_drop(o);
     ULONG w = (ULONG)n;
     if (__builtin_expect(!tt_poke_copy(written, &w, sizeof w), 0)) return (LONG)0xC0000005;
@@ -3877,9 +3967,13 @@ LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *go
     if (got) *got = 0;
     port *p = port_of(o);
     if (!p || !max) return (LONG)0xC000000D;
+    if (__builtin_expect(__atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
+        ms_psn_pre_dequeue(o);
     packet pk[64];
     size_t n = 0;
     int r = port_remove(p, pk, max > 64 ? 64 : max, &n, ms, alertable, cancel_flag);
+    if (__builtin_expect(r == PR_OK && n > 0 && __atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
+        ms_psn_on_dequeue(o, pk, n);
     if (got) *got = n;
     if (r == PR_ALERTED) { run_apcs_now(); return 0xC0; /* STATUS_USER_APC */ }
     if (r != PR_OK) return r == PR_ABANDONED ? 0x80 : 0x102;
@@ -4052,10 +4146,12 @@ static LONG create_wcp(HANDLE *out, DWORD access, const void *oa)
         struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, oa_copy.SecurityDescriptor, (oa_copy.Attributes & 2) != 0 };
         std::vector<BYTE> init_sd;
         if (sa.sd) {
-            if (DWORD se = tt_sa_check(&sa))
+            tt_sa_copy own;
+            const void *sa_p = &sa;
+            if (DWORD se = own.check(sa_p))
                 return (LONG)tt_sa_status(se, (NTSTATUS)0xC000000D);
             extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out);
-            tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, TT_WCP_KIND, &sa, &init_sd);
+            tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, TT_WCP_KIND, sa_p, &init_sd);
         }
         HANDLE h = NULL;
         tt_object *expect = nullptr;
@@ -4086,13 +4182,15 @@ static LONG create_wcp(HANDLE *out, DWORD access, const void *oa)
         return 0;
     }
     struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, oa ? oa_copy.SecurityDescriptor : nullptr, (oa && (oa_copy.Attributes & 2)) != 0 };
+    tt_sa_copy own;
+    const void *sa_p = &sa;
     if (sa.sd) {
-        if (DWORD se = tt_sa_check(&sa))
+        if (DWORD se = own.check(sa_p))
             return (LONG)tt_sa_status(se, (NTSTATUS)0xC000000D);
     }
     tt_object *o = tt_wcp_object_new();
     if (!o) return (LONG)0xC0000017;
-    if (sa.sd) tt_object_created(o, &sa);
+    if (sa.sd) tt_object_created(o, sa_p);
     HANDLE h = tt_handle_alloc_access(o, tracked);
     if (!h) { tt_object_release(o); return (LONG)0xC0000017; }
     if (oa && (oa_copy.Attributes & 2 /* OBJ_INHERIT */)) tt_handle_set_flags(h, 1, 1);

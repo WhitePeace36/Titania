@@ -97,6 +97,52 @@ static const size_t LIST_AT_ONCE = 64;         /* new directories listed before 
 static const size_t NAMES_AT_ONCE = 1000;      /* the same: no further directory after so many names */
 static const size_t EVENTS_AT_ONCE = 4096;     /* events handled before others may have the locks (handle_events) */
 DWORD tt_ntstatus_to_dos_error(NTSTATUS s);   /* kernel32.cpp */
+struct alignas(8) tt_wait_q_hook { void *tag; void *outer; void (*cancel)(void *); void *ctx; };
+extern void tt_wait_q_push(tt_wait_q_hook *h, void (*cancel)(void *), void *ctx);   /* iocp.cpp */
+extern void tt_wait_q_pop(tt_wait_q_hook *h);
+extern void tt_sio_on_unlink(tt_sio_on *s);
+
+/* Heap-allocated refcounted sync wait state (SIB-H16W-2): watcher never writes into a redirected thread's stack. */
+struct dw_sync {
+    uint32_t done = 0;
+    uint32_t state = 0;   /* bit 0 (1): watcher done; bit 1 (2): caller gone; bit 2 (4): abandoned */
+    DWORD bytes = 0;
+    NTSTATUS status = 0;
+    dw_sync *next_free = nullptr;
+};
+static dw_sync *g_dw_sync_retire = nullptr;
+static void dw_sync_reap()
+{
+    dw_sync *list = __atomic_exchange_n(&g_dw_sync_retire, (dw_sync *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        dw_sync *nx = list->next_free;
+        delete list;
+        list = nx;
+    }
+}
+static void dw_sync_drop(dw_sync *sw, uint32_t bit)
+{
+    if (!sw) return;
+    uint32_t prev = __atomic_fetch_or(&sw->state, bit, __ATOMIC_ACQ_REL);
+    if ((prev & bit) == 0 && ((prev | bit) & 3u) == 3u) delete sw;
+}
+static void dw_sync_abandon_async(dw_sync *sw)
+{
+    if (!sw) return;
+    uint32_t prev = __atomic_fetch_or(&sw->state, 2u | 4u, __ATOMIC_ACQ_REL);
+    if ((prev & 2u) == 0 && (prev & 1u) != 0) {
+        dw_sync *head = __atomic_load_n(&g_dw_sync_retire, __ATOMIC_RELAXED);
+        do { sw->next_free = head; }
+        while (!__atomic_compare_exchange_n(&g_dw_sync_retire, &head, sw, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    }
+}
+struct dw_sync_cancel_ctx { dw_sync *sw; tt_sio_on *sio_on; };
+static void dw_sync_wait_cancel(void *cp)
+{
+    auto *c = (dw_sync_cancel_ctx *)cp;
+    if (c->sio_on) tt_sio_on_unlink(c->sio_on);
+    dw_sync_abandon_async(c->sw);
+}
 
 struct dw_req {
     void *buf = nullptr;
@@ -106,9 +152,7 @@ struct dw_req {
     dw_cb cb = nullptr;
     tt_object *thread = nullptr;   /* completion routine / NT APC target (reference) */
     uint64_t issuer = 0;           /* tt_issuer(): CancelIo cancels only the calling thread's requests */
-    uint32_t *sync_done = nullptr;
-    DWORD *sync_bytes = nullptr;
-    NTSTATUS *sync_status = nullptr;
+    dw_sync *sync = nullptr;
     /* NtNotifyChangeDirectoryFile direct async completion (zero temporary OVERLAPPED) */
     void *nt_iosb = nullptr;
     tt_object *nt_event = nullptr;
@@ -548,9 +592,7 @@ struct dw_completion {
     DWORD bytes = 0;
     void *buf = nullptr;
     std::vector<uint8_t> data;
-    uint32_t *sync_done = nullptr;
-    DWORD *sync_bytes = nullptr;
-    NTSTATUS *sync_status = nullptr;
+    dw_sync *sync = nullptr;
     void *nt_iosb = nullptr;
     tt_object *nt_event = nullptr;
     void *nt_apc = nullptr;
@@ -566,12 +608,19 @@ static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bo
 {
     while (!w->reqs.empty() && (!w->queue.empty() || w->overflow || w->deleted)) {
         dw_req &r = w->reqs.front();
+        if (r.sync && (__atomic_load_n(&r.sync->state, __ATOMIC_ACQUIRE) & 4u)) {
+            dw_sync *dead = r.sync;
+            r.sync = nullptr;
+            w->reqs.pop_front();
+            dw_sync_drop(dead, 1u);
+            continue;
+        }
         /* If completing an overlapped or event-less NT request on the watcher thread, pin owner before
          * dropping dw_lock. If owner's refcount already reached 0, tt_dirwatch_destroy is about to cancel. */
         bool want_sig = (((r.nt_iosb && !r.nt_event) || (r.nt_gen && !r.nt_iosb)) && w->owner != nullptr);
         bool want_port = (r.nt_iosb && !r.nt_apc && r.nt_apc_ctx && w->owner != nullptr);
         bool pinned = false;
-        if (take_owner_ref && !r.sync_done && w->owner && ((!(r.cb && r.thread) && r.ov) || want_sig || want_port)) {
+        if (take_owner_ref && !r.sync && w->owner && ((!(r.cb && r.thread) && r.ov) || want_sig || want_port)) {
             if (!tt_object_try_ref(w->owner)) return;
             pinned = true;
         }
@@ -647,7 +696,7 @@ static dw_completion finish_req_locked(tt_object *owner, dw_req &r, NTSTATUS sta
                                        std::vector<uint8_t> data)
 {
     dw_completion comp;
-    if (r.sync_done) {
+    if (r.sync) {
         comp.has = true;
         comp.owner = owner;
         comp.owner_ref = owner_pinned && owner != nullptr;
@@ -656,10 +705,8 @@ static dw_completion finish_req_locked(tt_object *owner, dw_req &r, NTSTATUS sta
         comp.bytes = bytes;
         comp.buf = r.buf;
         comp.data = std::move(data);
-        comp.sync_done = r.sync_done;
-        comp.sync_bytes = r.sync_bytes;
-        comp.sync_status = r.sync_status;
-        r.sync_done = nullptr;
+        comp.sync = r.sync;
+        r.sync = nullptr;
     } else if (r.nt_iosb) {
         comp.has = true;
         comp.owner = owner;
@@ -698,17 +745,26 @@ static dw_completion finish_req_locked(tt_object *owner, dw_req &r, NTSTATUS sta
 static void complete_unlocked(dw_completion &c)
 {
     if (!c.has) return;
+    if (c.sync && (__atomic_load_n(&c.sync->state, __ATOMIC_ACQUIRE) & 4u)) {
+        dw_sync_drop(c.sync, 1u);
+        c.sync = nullptr;
+        return;
+    }
     if (!c.data.empty()) {
         if (!c.buf || !tt_poke_copy(c.buf, c.data.data(), c.data.size())) {
             c.status = ST_NOTIFY_ENUM_DIR_;
             c.bytes = 0;
         }
     }
-    if (c.sync_done) {
-        *c.sync_bytes = c.bytes;
-        *c.sync_status = c.status;
-        __atomic_store_n(c.sync_done, 1, __ATOMIC_RELEASE);
-        syscall(SYS_futex, c.sync_done, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+    if (c.sync) {
+        if (!(__atomic_load_n(&c.sync->state, __ATOMIC_ACQUIRE) & 4u)) {
+            c.sync->bytes = c.bytes;
+            c.sync->status = c.status;
+            __atomic_store_n(&c.sync->done, 1, __ATOMIC_RELEASE);
+            syscall(SYS_futex, &c.sync->done, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+        }
+        dw_sync_drop(c.sync, 1u);
+        c.sync = nullptr;
         return;
     }
     if (c.nt_iosb) {
@@ -1440,7 +1496,7 @@ static void watch_register_locked(tt_dirwatch *w)
  * and 0 bytes (recorded on 10.0.26100). A synchronous one keeps 995: CloseHandle would wait for it there. */
 static NTSTATUS end_status(const tt_dirwatch *w, const dw_req &r)
 {
-    return !r.sync_done && w->owner && __atomic_load_n(&w->owner->handles, __ATOMIC_ACQUIRE) <= 0 ? ST_NOTIFY_CLEANUP : ST_CANCELLED;
+    return !r.sync && w->owner && __atomic_load_n(&w->owner->handles, __ATOMIC_ACQUIRE) <= 0 ? ST_NOTIFY_CLEANUP : ST_CANCELLED;
 }
 [[nodiscard]] static int watch_free_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, tt_object **ev_out = nullptr)
 {
@@ -1501,7 +1557,7 @@ static void cancel_if_closed_locked(tt_object *o, tt_dirwatch *w, std::vector<dw
     if (__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0) {
         const bool io_closed = tt_io_closed(o);
         const bool sync_handle = !o->u.file.overlapped;
-        cancel_reqs_locked(w, comps, [&](const dw_req &r) { return !(r.sync_done && sync_handle) || io_closed; });
+        cancel_reqs_locked(w, comps, [&](const dw_req &r) { return !(r.sync && sync_handle) || io_closed; });
     }
 }
 /* iocp.cpp: CancelIo/CancelIoEx (ov NULL: all) and the last CloseHandle. A synchronous request too (bug: never
@@ -1533,7 +1589,7 @@ bool tt_dirwatch_cancel_sync(uint64_t serial)
     bool hit = false;
     pthread_mutex_lock(&dw_lock);
     for (auto &e : live)
-        hit |= cancel_reqs_locked(e.second, &comps, [&](const dw_req &r) { return r.sync_done && r.issuer == serial; }, true);
+        hit |= cancel_reqs_locked(e.second, &comps, [&](const dw_req &r) { return r.sync && r.issuer == serial; }, true);
     if (!comps.empty()) dw_completing.begin();
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
@@ -1541,6 +1597,7 @@ bool tt_dirwatch_cancel_sync(uint64_t serial)
 }
 void tt_dirwatch_thread_gone(tt_thread *t)
 {
+    if (__atomic_load_n(&g_dw_sync_retire, __ATOMIC_ACQUIRE)) dw_sync_reap();
     if (!t || !t->serial || !__atomic_load_n(&live_count, __ATOMIC_ACQUIRE)) return;
     uint64_t serial = t->serial;
     std::vector<dw_completion> comps;
@@ -1585,15 +1642,22 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     if (!o || o->u.file.fd < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!o->u.file.is_dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* a file: STATUS_INVALID_PARAMETER (Win11 26100) */
     if (acc && !(acc & 1 /* FILE_LIST_DIRECTORY */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    uint32_t done = 0; DWORD sbytes = 0; NTSTATUS sstatus = 0;
+    if (__atomic_load_n(&g_dw_sync_retire, __ATOMIC_ACQUIRE)) dw_sync_reap();
+    dw_sync *sw = nullptr;
+    if (!ov) {
+        sw = new (std::nothrow) dw_sync();
+        if (!sw) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    }
     tt_sio_on sio_on(!ov && !o->u.file.overlapped ? o.get() : nullptr);
+    tt_wait_q_hook wait_hook;
+    dw_sync_cancel_ctx wait_ctx = { sw, !ov && !o->u.file.overlapped ? &sio_on : nullptr };
     std::vector<dw_completion> comps;
     tt_dirwatch *discard = nullptr;
     catch_up(o.get());
     if (!__atomic_load_n(&o->u.file.watch, __ATOMIC_ACQUIRE)) {
         std::string root = dir_path(o.get());
         tt_dirwatch *nw = watch_build(root.c_str(), o->u.file.fd, subtree, filter);
-        if (!nw) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (!nw) { delete sw; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         pthread_mutex_lock(&dw_lock);
         if (!o->u.file.watch) {
             nw->owner = o.get();
@@ -1625,8 +1689,10 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     tt_dirwatch *w = o->u.file.watch;
     dw_req r;
     r.buf = buf; r.len = len; r.zero_buf = (len == 0); r.ov = ov; r.issuer = tt_issuer();
-    if (!ov) { r.sync_done = &done; r.sync_bytes = &sbytes; r.sync_status = &sstatus; }
-    else {
+    if (!ov) {
+        r.sync = sw;
+        tt_wait_q_push(&wait_hook, dw_sync_wait_cancel, &wait_ctx);
+    } else {
         if (!cb && !ov_ev) {
             if (++w->nt_gen == 0) w->nt_gen = 1;
             r.nt_gen = w->nt_gen;
@@ -1646,7 +1712,12 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     if (discard) watch_discard(discard);
     complete_all_unlocked(comps);
     if (ov) return TRUE;   /* pending or already completed: the result arrives through the OVERLAPPED */
-    while (!__atomic_load_n(&done, __ATOMIC_ACQUIRE)) tt_wait_syscall(SYS_futex, &done, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
+    while (!__atomic_load_n(&sw->done, __ATOMIC_ACQUIRE))
+        tt_wait_syscall(SYS_futex, &sw->done, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
+    tt_wait_q_pop(&wait_hook);
+    DWORD sbytes = sw->bytes;
+    NTSTATUS sstatus = sw->status;
+    dw_sync_drop(sw, 2u);
     if ((LONG)sstatus < 0) { tt_set_last_nt_error(sstatus); return FALSE; }   /* 995, 5 (deleted) */
     if (ret) tt_poke(ret, sbytes);
     return TRUE;
@@ -1683,9 +1754,16 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
     }
 
     if (apc && __atomic_load_n(&o->port, __ATOMIC_ACQUIRE)) return (NTSTATUS)0xC000000D;
+    if (__atomic_load_n(&g_dw_sync_retire, __ATOMIC_ACQUIRE)) dw_sync_reap();
     bool async = o->u.file.overlapped;
-    uint32_t done = 0; DWORD sbytes = 0; NTSTATUS sstatus = 0;
+    dw_sync *sw = nullptr;
+    if (!async) {
+        sw = new (std::nothrow) dw_sync();
+        if (!sw) return (NTSTATUS)0xC000009A;
+    }
     tt_sio_on sio_on(!async ? o.get() : nullptr);
+    tt_wait_q_hook wait_hook;
+    dw_sync_cancel_ctx wait_ctx = { sw, !async ? &sio_on : nullptr };
     std::vector<dw_completion> comps;
     tt_dirwatch *discard = nullptr;
     catch_up(o.get());
@@ -1695,7 +1773,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
         pthread_mutex_unlock(&dw_lock);
         std::string root = dir_path(o.get());
         tt_dirwatch *nw = watch_build(root.c_str(), o->u.file.fd, subtree != 0, filter);
-        if (!nw) return (NTSTATUS)0xC0000017;
+        if (!nw) { delete sw; return (NTSTATUS)0xC0000017; }
         pthread_mutex_lock(&dw_lock);
         w = o->u.file.watch;
         if (!w) {
@@ -1713,7 +1791,8 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
     r.buf = buf; r.len = len; r.zero_buf = (len == 0); r.issuer = tt_issuer();
     if (!async) {
         if (ev_ref) tt_event_reset(ev_ref.get());
-        r.sync_done = &done; r.sync_bytes = &sbytes; r.sync_status = &sstatus;
+        r.sync = sw;
+        tt_wait_q_push(&wait_hook, dw_sync_wait_cancel, &wait_ctx);
     } else {
         /* Windows resets FileObject->Event on every async NT I/O start; it is only re-signaled on
          * completion when no caller Event was supplied and no newer async notify superseded it. */
@@ -1748,8 +1827,12 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
         for (const auto &c : comps) if (c.nt_iosb == iosb && c.status != ST_NOTIFY_CLEANUP) return c.status;
         return ST_PENDING_;
     }
-    while (!__atomic_load_n(&done, __ATOMIC_ACQUIRE))
-        tt_wait_syscall(SYS_futex, &done, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
+    while (!__atomic_load_n(&sw->done, __ATOMIC_ACQUIRE))
+        tt_wait_syscall(SYS_futex, &sw->done, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
+    tt_wait_q_pop(&wait_hook);
+    DWORD sbytes = sw->bytes;
+    NTSTATUS sstatus = sw->status;
+    dw_sync_drop(sw, 2u);
     if (tt_mem_writable(iosb, sizeof(NT_IOSB_))) {
         tt_ov_store(iosb, (DWORD)sstatus, sbytes);
         tt_ov_wake_if_needed(iosb);

@@ -7203,6 +7203,7 @@ run "test_nw_perf_crt_1440 frame_trace (Sleep(0)/SleepEx fast-path & late_active
 run "test_h16g_com2_1440 (Hunt-16 P4A COM/WinRT/OLE Worker 2: H16G-12/14/15/16/17/18/19/22 SelfPin, SEH, tt_poke, 8K frame)" "TEST_H16G_COM2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16g_com2_1440.exe
 run "test_h16g_com1_1440 (Hunt-16 P4A COM/OLE/OLEAut32/TypeLib 1: H16G-1/3/5/6/7/8/9/10/11/13/22/23)" "TEST_H16G_COM1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16g_com1_1440.exe
 run "test_h16_sib_sp_1440 (Hunt-16 Systemic Siblings: shared_ptr OOM/SEH leaks, gethostname, NX callback probes)" "TEST_H16_SIB_SP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16_sib_sp_1440.exe
+run "test_h16f_pipe_1440 (Hunt-16 P3B Core IOCP/Pipe/Winsock/DirWatch/FileLock: H15E-3, H16F-1/3/4/5/9/11, SIB-H16SA-9, SIB-H16W-2/3/7/8)" "TEST_H16F_PIPE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16f_pipe_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

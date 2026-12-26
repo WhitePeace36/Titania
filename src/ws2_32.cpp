@@ -2451,9 +2451,8 @@ void tt_ws2::complete_sync_ov(tt_object *o, WSAOV *ov, void *cb, DWORD st, DWORD
 {
     if (!cb) tt_overlapped_complete(o, ov, st, bytes, true);
     else {
-        ov->InternalHigh = bytes;
-        __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
-        tt_ov_wake_if_needed(ov);
+        if (tt_poke(&ov->InternalHigh, (ULONG_PTR)bytes) && tt_poke<true>(&ov->Internal, (ULONG_PTR)st))
+            tt_ov_wake_if_needed(ov);
         apc_args *a = (apc_args *)malloc(sizeof *a);
         if (a) {
             *a = { (ws_cb)cb, routine_err(st, file_ex), bytes, ov, file_ex };
@@ -3999,6 +3998,34 @@ static bool udp_err_nothing(tt_sock *s, const pollfd &p, short ev)
 {
     return (p.revents & POLLERR) && !(p.revents & ev) && is_udp(s) && !udp_poll_err(s, p.fd);
 }
+/* SIB-H16W-8: wait_q hook (iocp.cpp) so SetThreadContext / SEH / TerminateThread unlink stack sock_waiter. */
+struct alignas(8) tt_wait_q_hook { void *tag; void *outer; void (*cancel)(void *); void *ctx; };
+extern void tt_wait_q_push(tt_wait_q_hook *h, void (*cancel)(void *), void *ctx);
+extern void tt_wait_q_pop(tt_wait_q_hook *h);
+namespace {
+struct SockWaitCancelCtx {
+    tt_sock *s;
+    sock_waiter *w;
+    tt_thread *me;
+    bool has_sio;
+    bool *in_blocking_ptr;
+};
+void sock_wait_q_cancel(void *p)
+{
+    auto *c = (SockWaitCancelCtx *)p;
+    if (c->me) __atomic_store_n(&c->me->sock_wait, 0, __ATOMIC_RELAXED);
+    tt_ws2::waiter_remove(c->s, c->w);
+    if (c->has_sio && c->w->t) tt_sio_drop(c->w->t);
+    if (c->in_blocking_ptr) *c->in_blocking_ptr = false;
+}
+struct SockWaitQGuard {
+    tt_wait_q_hook hook;
+    SockWaitCancelCtx ctx;
+    SockWaitQGuard(tt_sock *s, sock_waiter *w, tt_thread *me, bool has_sio, bool *in_blk)
+        : ctx{ s, w, me, has_sio, in_blk } { tt_wait_q_push(&hook, sock_wait_q_cancel, &ctx); }
+    ~SockWaitQGuard() { tt_wait_q_pop(&hook); }
+};
+} // namespace
 /* alertable: a Winsock call (Windows runs APCs in them); ReadFile/WriteFile on a socket are not */
 bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool alertable, const queue_wait *q)
 {
@@ -4031,13 +4058,17 @@ bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool 
                 if (!more || cancel_blocking) break;
             }
             if (cancel_blocking) { errno = EINTR; break; }
-            int fd = waiter_add(s, &w, cfd);
-            if (fd < 0) break;
-            if (queue_over()) { ok = true; break; }
-            pollfd p = { q ? -1 : fd, ev, 0 };
-            timespec one = { 0, timeout_ns == 0 ? 0 : 1000000 };
-            r = ppoll(&p, 1, &one, open);
-            waiter_remove(s, &w);
+            pollfd p = { q ? -1 : -1, ev, 0 };
+            {
+                SockWaitQGuard wg(s, &w, nullptr, false, &in_blocking);
+                int fd = waiter_add(s, &w, cfd);
+                if (fd < 0) break;
+                if (queue_over()) { ok = true; break; }
+                p.fd = q ? -1 : fd;
+                timespec one = { 0, timeout_ns == 0 ? 0 : 1000000 };
+                r = ppoll(&p, 1, &one, open);
+                waiter_remove(s, &w);
+            }
             if (__atomic_load_n(&w.aborted, __ATOMIC_ACQUIRE)) { errno = EINTR; break; }
             if (r > 0 && !udp_err_nothing(s, p, ev)) { ok = true; break; }
             if (timeout_ns >= 0 && mono_ns() >= end) { errno = ETIMEDOUT; break; }
@@ -4057,27 +4088,32 @@ bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool 
     if (s->sync_io) sio.begin();
     for (;;) {
         if (sio.cancelled()) { errno = ECANCELED; return false; }
-        int fd = waiter_add(s, &w, cfd);
-        if (fd < 0) return false;
-        if (queue_over()) return true;
-        pollfd p = { q ? -1 : fd, ev, 0 };   /* (none for a queue: its operations take the readiness) */
-        timespec ts, *tp = nullptr;
-        if (timeout_ns == 0) {
-            ts = { 0, 0 };
-            tp = &ts;
-        } else if (timeout_ns > 0) {
-            int64_t now = mono_ns(), left = now < end ? end - now : 0;
-            int64_t sec = left / 1000000000LL;
-            if (sec > INT_MAX) sec = INT_MAX;
-            ts = { (time_t)sec, (long)(left % 1000000000LL) };
-            tp = &ts;
+        pollfd p = { -1, ev, 0 };   /* (none for a queue: its operations take the readiness) */
+        int e = 0;
+        {
+            SockWaitQGuard wg(s, &w, me, s->sync_io != 0, nullptr);
+            int fd = waiter_add(s, &w, cfd);
+            if (fd < 0) return false;
+            if (queue_over()) return true;
+            p.fd = q ? -1 : fd;
+            timespec ts, *tp = nullptr;
+            if (timeout_ns == 0) {
+                ts = { 0, 0 };
+                tp = &ts;
+            } else if (timeout_ns > 0) {
+                int64_t now = mono_ns(), left = now < end ? end - now : 0;
+                int64_t sec = left / 1000000000LL;
+                if (sec > INT_MAX) sec = INT_MAX;
+                ts = { (time_t)sec, (long)(left % 1000000000LL) };
+                tp = &ts;
+            }
+            if (me) __atomic_store_n(&me->sock_wait, 1, __ATOMIC_SEQ_CST);
+            if (me && tt_apc_due(me)) { timespec z = {}; r = ppoll(&p, 1, &z, open); if (!r) { r = -1; errno = EINTR; } }   /* ready wins over APCs */
+            else { tt_known_wait known; r = ppoll(&p, 1, tp, open); }
+            e = errno;
+            if (me) __atomic_store_n(&me->sock_wait, 0, __ATOMIC_RELAXED);
+            waiter_remove(s, &w);
         }
-        if (me) __atomic_store_n(&me->sock_wait, 1, __ATOMIC_SEQ_CST);
-        if (me && tt_apc_due(me)) { timespec z = {}; r = ppoll(&p, 1, &z, open); if (!r) { r = -1; errno = EINTR; } }   /* ready wins over APCs */
-        else { tt_known_wait known; r = ppoll(&p, 1, tp, open); }
-        int e = errno;
-        if (me) __atomic_store_n(&me->sock_wait, 0, __ATOMIC_RELAXED);
-        waiter_remove(s, &w);
         if (__atomic_load_n(&w.aborted, __ATOMIC_ACQUIRE)) { errno = EINTR; return false; }
         if (r > 0) { if (!udp_err_nothing(s, p, ev)) return true; }
         else if (r < 0 && e == EINTR && sio.cancelled()) { errno = ECANCELED; return false; }
@@ -4451,15 +4487,15 @@ int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, bo
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     sref r; r.o = tt::Ref(o); r.s = o->u.file.sock;
     if (!r.hold()) return no(0xC0000008);
-    if (done) *done = 0;
+    if (done && !tt_poke(done, (DWORD)0)) return no(0xC0000005);
     if (ovp && cb && __atomic_load_n(&o->port, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     /* a file object made for overlapped I/O (socket(), WSA_FLAG_OVERLAPPED); an AF_UNIX one waits (sweep162 closesocket_during.ReadFile_unix) */
     if (!ovp && !r.s->sync_io && r.s->family != AF_UNIX) return no(0xC000000D);
     WSAOV *ov = (WSAOV *)ovp;
     if (ov && !user_writable(ov, sizeof *ov)) return no(0xC0000005);
     if (ov && !cb) {
-        ov->InternalHigh = 0;
-        __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);   /* ReadFile itself: it stays when the call fails */
+        if (!tt_poke(&ov->InternalHigh, (ULONG_PTR)0) ||
+            !tt_poke<true>(&ov->Internal, (ULONG_PTR)S_PENDING)) return no(0xC0000005);   /* ReadFile itself: it stays when the call fails */
     }
     bool stream = r.s->type == SOCK_STREAM;
     if (!write && !stream && r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.s, r.fd)) return no(0xC000000D);
@@ -4484,8 +4520,9 @@ int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, bo
     ssize_t k = write ? do_sendmsg(r, &v, 1, nullptr, 0, 0, nullptr, false, true) : do_recvmsg(r, &m, 0, false, true);
     if (k < 0) return no(!write ? recv_status(r.s, errno) : errno == EMSGSIZE ? 0xC0000206 : errno_status(errno));
     DWORD st = (m.msg_flags & MSG_TRUNC) && !stream ? S_BUFFER_OVERFLOW : 0;   /* the rest of the datagram is gone */
-    if (done) *done = (DWORD)k;
-    if (ov) complete_sync_ov(o, ov, cb, st, (DWORD)k, cb != nullptr);
+    DWORD got = (DWORD)k;
+    if (done && !tt_poke_copy(done, &got, sizeof got)) return no(0xC0000005);
+    if (ov) complete_sync_ov(o, ov, cb, st, got, cb != nullptr);
     return st ? no(st) : 1;
 }
 

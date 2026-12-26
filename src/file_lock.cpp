@@ -74,8 +74,24 @@ struct tt_flocks {
     bool dead = false;       /* last handle closed; removed from flocks_files (l->mu held) */
     std::vector<fl_kwait *> kw;   /* the threads in fl_wait_other (l->mu held) */
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;   /* per-file lock guarding r, kfd, hinted, sleepers, dead, kw */
+    tt_flocks *next_free = nullptr;   /* deferred retire list for async-signal-safe wait_q cancel */
 };   /* one per file */
+struct alignas(8) tt_wait_q_hook { void *tag; void *outer; void (*cancel)(void *); void *ctx; };
+extern void tt_wait_q_push(tt_wait_q_hook *h, void (*cancel)(void *), void *ctx);   /* iocp.cpp */
+extern void tt_wait_q_pop(tt_wait_q_hook *h);
+extern void tt_sio_on_unlink(tt_sio_on *s);
 namespace {
+tt_flocks *g_fl_retire = nullptr;
+void fl_reap_retired()
+{
+    tt_flocks *list = __atomic_exchange_n(&g_fl_retire, (tt_flocks *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        tt_flocks *nx = list->next_free;
+        pthread_mutex_destroy(&list->mu);
+        delete list;
+        list = nx;
+    }
+}
 /* how a lock request completes: LockFileEx's OVERLAPPED, or NtLockFile's IO_STATUS_BLOCK, event, APC and context */
 struct lk_nt { IO_STATUS_BLOCK_ *io; tt_object *ev; void *apc; void *ctx; };
 /* a lock request that waits on an overlapped handle: a native thread grants it and completes it */
@@ -877,6 +893,7 @@ bool tt_flocks_cancel_sync(uint64_t serial)
 }
 void tt_flocks_thread_gone(tt_thread *t)
 {
+    if (__atomic_load_n(&g_fl_retire, __ATOMIC_ACQUIRE)) fl_reap_retired();
     if (!t || !t->serial || !__atomic_load_n(&flocks_nwaits, __ATOMIC_ACQUIRE)) return;
     uint64_t serial = t->serial;
     std::vector<tt_flocks *> to_unref;
@@ -1045,15 +1062,61 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
     fl_ref(l);
     pthread_mutex_unlock(&flocks_map_m);
     struct FlRef { tt_flocks *p; ~FlRef() { fl_unref(p); } } l_guard{ l };
+    if (__atomic_load_n(&g_fl_retire, __ATOMIC_ACQUIRE)) fl_reap_retired();
     int hint_retries = 0;
     sync_lk_wait sw = { l, o.get(), tt_issuer(), false, {} };
     bool sw_listed = false;
     std::optional<tt_sio_on> on;   /* a synchronous handle: the last CloseHandle waits for this call (iocp.cpp sio_close_wait) */
     bool close_waits = false;
+    tt_wait_q_hook wait_hook;
+    struct FlSyncCancelCtx {
+        sync_lk_wait *sw;
+        bool *sw_listed;
+        std::optional<tt_sio_on> *on;
+    } wait_ctx = { &sw, &sw_listed, &on };
+    auto fl_sync_wait_cancel = [](void *cp) {
+        auto *c = (FlSyncCancelCtx *)cp;
+        sync_lk_wait *w = c->sw;
+        bool removed = false;
+        {
+            tt::ScopedLock wg(flocks_wait_m);
+            for (size_t i = 0; i < flocks_sync_waits.size(); i++) {
+                if (flocks_sync_waits[i] == w) {
+                    flocks_sync_waits.erase(flocks_sync_waits.begin() + (long)i);
+                    removed = true;
+                    break;
+                }
+            }
+            if (removed) {
+                *c->sw_listed = false;
+                fl_update_nwaits();
+            }
+            {
+                FLock g(w->l);
+                fl_unlist(w->l, w->kw);
+                if (w->kw.fd >= 0) {
+                    if (!w->kw.excl) {
+                        struct flock fl = {};
+                        fl.l_type = F_UNLCK; fl.l_whence = SEEK_SET;
+                        fcntl(w->kw.fd, F_OFD_SETLK, &fl);
+                    }
+                    close(w->kw.fd);
+                    w->kw.fd = -1;
+                }
+            }
+        }
+        if (c->on && c->on->has_value()) tt_sio_on_unlink(&(**c->on));
+        if (removed && w->l && __atomic_sub_fetch(&w->l->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            tt_flocks *head = __atomic_load_n(&g_fl_retire, __ATOMIC_RELAXED);
+            do { w->l->next_free = head; }
+            while (!__atomic_compare_exchange_n(&g_fl_retire, &head, w->l, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        }
+    };
     auto sw_unlist = [&]() {       /* outside l->mu */
         if (!sw_listed) return;
-        sw_listed = false;
         tt::ScopedLock wg(flocks_wait_m);
+        tt_wait_q_pop(&wait_hook);
+        sw_listed = false;
         for (size_t i = 0; i < flocks_sync_waits.size(); i++)
             if (flocks_sync_waits[i] == &sw) { flocks_sync_waits.erase(flocks_sync_waits.begin() + (long)i); break; }
         fl_update_nwaits();
@@ -1085,6 +1148,7 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
                 flocks_sync_waits.push_back(&sw);
                 sw_listed = true;
                 fl_update_nwaits();
+                tt_wait_q_push(&wait_hook, fl_sync_wait_cancel, &wait_ctx);
             }
             fl_lock(l);
             continue;   /* re-check sw.cancelled and try_lock after lock drop */
@@ -1328,12 +1392,12 @@ static NTSTATUS nt_lock_handle(HANDLE h)
 static WINAPI NTSTATUS tt_NtLockFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IO_STATUS_BLOCK_ *io, const LARGE_INTEGER_ *off,
                                      const LARGE_INTEGER_ *len, ULONG key, BOOLEAN fail_now, BOOLEAN excl)
 {
-    if (NTSTATUS st = nt_lock_handle(h)) return st;
     NTSTATUS pst = 0;
     int64_t off_val = 0, len_val = 0;
     if (!tt_probe_write_iosb(io, &pst)) return pst;
     if (!tt_probe_read_i64((const LONGLONG *)off, &off_val, &pst)) return pst;
     if (!tt_probe_read_i64((const LONGLONG *)len, &len_val, &pst)) return pst;
+    if (NTSTATUS st = nt_lock_handle(h)) return st;
     if (apc) { tt::Ref f = tt::handle(h, TT_OBJ_FILE); if (f && __atomic_load_n(&f->port, __ATOMIC_ACQUIRE)) return (NTSTATUS)0xC000000D; }   /* an APC and a port: STATUS_INVALID_PARAMETER */
     tt::Ref ev_ref;
     if (ev) {
@@ -1354,17 +1418,20 @@ static WINAPI NTSTATUS tt_NtLockFile(HANDLE h, HANDLE ev, void *apc, void *ctx, 
 }
 static WINAPI NTSTATUS tt_NtUnlockFile(HANDLE h, IO_STATUS_BLOCK_ *io, const LARGE_INTEGER_ *off, const LARGE_INTEGER_ *len, ULONG key)
 {
-    if (NTSTATUS st = nt_lock_handle(h)) return st;
     NTSTATUS pst = 0;
     int64_t off_val = 0, len_val = 0;
     if (!tt_probe_write_iosb(io, &pst)) return pst;
     if (!tt_probe_read_i64((const LONGLONG *)off, &off_val, &pst)) return pst;
     if (!tt_probe_read_i64((const LONGLONG *)len, &len_val, &pst)) return pst;
+    if (NTSTATUS st = nt_lock_handle(h)) return st;
     DWORD saved = tt_get_last_error();
     BOOL ok = unlock_range(h, (uint64_t)off_val, (uint64_t)len_val, key);
     NTSTATUS st = ok ? 0 : lock_status(tt_get_last_error(), (NTSTATUS)0xC0000054);
     tt_set_last_error(saved);
-    if (ok || st == (NTSTATUS)0xC000007E /* STATUS_RANGE_NOT_LOCKED */) { IO_STATUS_BLOCK_ out = { st, 0 }; memcpy(io, &out, sizeof out); }
+    if (ok || st == (NTSTATUS)0xC000007E /* STATUS_RANGE_NOT_LOCKED */) {
+        IO_STATUS_BLOCK_ out = { st, 0 };
+        if (!tt_poke_copy(io, &out, sizeof out)) return (NTSTATUS)0xC0000005;
+    }
     return st;
 }
 TT_EXPORTS("ntdll", file_nt_lock, TT_X(NtLockFile), TT_X(NtUnlockFile),
