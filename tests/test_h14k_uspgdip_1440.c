@@ -618,6 +618,7 @@ static void test_usp10_all(void)
 /* ================================================================== DirectWrite tests */
 
 static const GUID kIID_IDWriteFactory = { 0xb859ee5a, 0xd838, 0x4b5b, { 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48 } };
+static const GUID kIID_IDWriteFactory3 = { 0x9a1b41c3, 0xd3bb, 0x466a, { 0x87, 0xfc, 0xfe, 0x67, 0x55, 0x6a, 0x3b, 0x65 } };
 static const GUID kIID_IDWriteFactory4 = { 0x4b0b5bd3, 0x0797, 0x4549, { 0x8a, 0xc5, 0xfe, 0x91, 0x5c, 0xc5, 0x38, 0x56 } };
 static const GUID kIID_IDWriteFactory5 = { 0x958db99a, 0xbe2a, 0x4f09, { 0xaf, 0x7d, 0x65, 0x18, 0x98, 0x03, 0xd1, 0xd3 } };
 static const GUID kIID_IDWriteGdiInterop1 = { 0x4556be70, 0x3abd, 0x4f70, { 0x90, 0xbe, 0x42, 0x17, 0x80, 0xa6, 0xf5, 0x15 } };
@@ -668,6 +669,30 @@ static HRESULT WINAPI rdl_create(void *self, const void *k, UINT32 ks, void **ou
     return S_OK;
 }
 static void *g_rdl_vtbl[4] = { (void *)rdl_qi, (void *)rdl_addref, (void *)rdl_release, (void *)rdl_create };
+
+/* --- Custom IDWriteFontFileLoader whose Release raises SEH when armed (R1 review: dwrite_font_files_equal lb leak) --- */
+typedef struct {
+    void **vtbl;
+    LONG refs;
+    int arm_raise_release;
+} RaiseRelLoader;
+static ULONG WINAPI rrl_addref(void *s) { return (ULONG)InterlockedIncrement(&((RaiseRelLoader *)s)->refs); }
+static ULONG WINAPI rrl_release(void *s)
+{
+    RaiseRelLoader *l = (RaiseRelLoader *)s;
+    LONG r = InterlockedDecrement(&l->refs);
+    if (l->arm_raise_release) RaiseException(0xE0001420u, 0, 0, NULL);
+    return (ULONG)r;
+}
+static HRESULT WINAPI rrl_create(void *s, const void *k, UINT32 ks, void **out) { (void)s; (void)k; (void)ks; if (out) *out = NULL; return E_FAIL; }
+static void *g_rrl_vtbl[4] = { (void *)rdl_qi, (void *)rrl_addref, (void *)rrl_release, (void *)rrl_create };
+
+typedef struct { void *ref_a; void *ref_b; } FfEqArg;
+static void call_ffref_equals(void *p)
+{
+    FfEqArg *a = (FfEqArg *)p;
+    VCALL(a->ref_a, 5, BOOL, (void *, void *))(a->ref_a, a->ref_b);
+}
 
 static void call_ff_analyze(void *ff)
 {
@@ -811,6 +836,42 @@ static void test_dwrite_all(void)
             VCALL(ff, 2, ULONG, (void *))(ff);
         }
         VCALL(fac, 14, HRESULT, (void *, void *))(fac, &ldr); /* UnregisterFontFileLoader */
+    }
+
+    /* --- R1 review: dwrite_font_files_equal SEH unwind releases lb when la->Release raises --- */
+    {
+        void *fac3 = NULL;
+        if (VCALL(fac, 0, HRESULT, (void *, const GUID *, void **))(fac, &kIID_IDWriteFactory3, &fac3) == S_OK && fac3) {
+            RaiseRelLoader la = { g_rrl_vtbl, 1, 0 }, lb = { g_rrl_vtbl, 1, 0 };
+            VCALL(fac, 13, HRESULT, (void *, void *))(fac, &la);
+            VCALL(fac, 13, HRESULT, (void *, void *))(fac, &lb);
+            void *ffa = NULL, *ffb = NULL, *refa = NULL, *refb = NULL;
+            UINT32 ka = 1, kb = 2;
+            VCALL(fac, 8, HRESULT, (void *, const void *, UINT32, void *, void **))(fac, &ka, sizeof(ka), &la, &ffa);
+            VCALL(fac, 8, HRESULT, (void *, const void *, UINT32, void *, void **))(fac, &kb, sizeof(kb), &lb, &ffb);
+            if (ffa && ffb) {
+                /* IDWriteFactory3 slot 33: CreateFontFaceReference(file, index, sims, &ref) */
+                VCALL(fac3, 33, HRESULT, (void *, void *, UINT32, int, void **))(fac3, ffa, 0, 0, &refa);
+                VCALL(fac3, 33, HRESULT, (void *, void *, UINT32, int, void **))(fac3, ffb, 0, 0, &refb);
+                if (refa && refb) {
+                    LONG lb_before = lb.refs;
+                    la.arm_raise_release = 1;
+                    FfEqArg arg = { refa, refb };
+                    struct seh_ctx ctx = { 0 };
+                    int caught = seh_call(call_ffref_equals, &arg, &ctx);
+                    la.arm_raise_release = 0;
+                    CHECK(caught && ctx.code == 0xE0001420u, "R1 dwrite_font_files_equal SEH caught (caught=%d code=0x%08lX)", caught, (unsigned long)ctx.code);
+                    CHECK(lb.refs == lb_before, "R1 dwrite_font_files_equal released lb on la->Release SEH unwind (before=%ld after=%ld)", (long)lb_before, (long)lb.refs);
+                }
+                if (refb) VCALL(refb, 2, ULONG, (void *))(refb);
+                if (refa) VCALL(refa, 2, ULONG, (void *))(refa);
+            }
+            if (ffb) VCALL(ffb, 2, ULONG, (void *))(ffb);
+            if (ffa) VCALL(ffa, 2, ULONG, (void *))(ffa);
+            VCALL(fac, 14, HRESULT, (void *, void *))(fac, &lb);
+            VCALL(fac, 14, HRESULT, (void *, void *))(fac, &la);
+            VCALL(fac3, 2, ULONG, (void *))(fac3);
+        }
     }
 
     /* --- H14K-17: GdiInterop1 NX COM probes --- */

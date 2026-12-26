@@ -3932,6 +3932,8 @@ HRESULT WINAPI GdiInterop::CreateFontFromLOGFONT(const LOGFONTW_ *lf, IDWriteFon
     if (!lf || !tt_mem_readable(lf, sizeof *lf)) return E_INVALIDARG;
     WCHAR face[33];
     copy_lf_face(lf, face);
+    int weight = lf->lfWeight ? (int)lf->lfWeight : 400;
+    int style = lf->lfItalic ? 2 : 0;
     tt::ComPtr<IDWriteFontCollection> owned_sys;
     IDWriteFontCollection *c = coll;
     if (!c) {
@@ -3958,7 +3960,7 @@ HRESULT WINAPI GdiInterop::CreateFontFromLOGFONT(const LOGFONTW_ *lf, IDWriteFon
     if (!tt_probe_com_slots(f, { 7 })) { dwrite_release_safe(f); return E_INVALIDARG; }
     {
         tt::UnwindUndo f_undo(f, [](void *p) { dwrite_release_safe((IDWriteFontFamily *)p); });
-        { tt::CallOut app; hr = f->GetFirstMatchingFont(lf->lfWeight ? (int)lf->lfWeight : 400, 5, lf->lfItalic ? 2 : 0, font); }
+        { tt::CallOut app; hr = f->GetFirstMatchingFont(weight, 5, style, font); }
         f_undo.end();
     }
     dwrite_release_safe(f);
@@ -4054,18 +4056,18 @@ bool dwrite_font_files_equal(IDWriteFontFile *a, IDWriteFontFile *b)
     auto fa = as_font_file(a), fb = as_font_file(b);
     if (fa && fb && !fa->unix_path.empty() && !fb->unix_path.empty()) return fa->unix_path == fb->unix_path;
     if (!tt_probe_com_slots(a, { 3, 4 }) || !tt_probe_com_slots(b, { 3, 4 })) return false;
+    tt::CallRefs held;
     IDWriteFontFileLoader *la = NULL, *lb = NULL;
     HRESULT hra, hrb;
     { tt::CallOut app; hra = a->GetLoader(&la); }
+    if (la) held.hold(la, [](void *p) { dwrite_release_safe((IDWriteFontFileLoader *)p); });
     if (FAILED(hra) || !la) return false;
-    {
-        tt::UnwindUndo la_undo(la, [](void *p) { dwrite_release_safe((IDWriteFontFileLoader *)p); });
-        { tt::CallOut app; hrb = b->GetLoader(&lb); }
-        la_undo.end();
-    }
-    if (FAILED(hrb) || !lb) { dwrite_release_safe(la); return false; }
+    { tt::CallOut app; hrb = b->GetLoader(&lb); }
+    if (lb) held.hold(lb, [](void *p) { dwrite_release_safe((IDWriteFontFileLoader *)p); });
+    if (FAILED(hrb) || !lb) return false;
     bool same_loader = (la == lb);
-    dwrite_release_safe(la); dwrite_release_safe(lb);
+    held.undo(la);
+    held.undo(lb);
     if (!same_loader) return false;
     const void *ka = NULL, *kb = NULL; UINT32 sa = 0, sb = 0;
     { tt::CallOut app; hra = a->GetReferenceKey(&ka, &sa); }

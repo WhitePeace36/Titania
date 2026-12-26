@@ -715,7 +715,8 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             c = changes;
             dirty = true;
             {
-                LaidData laid = std::move(*L.get());   /* nobody else has it: Draw holds the layout */
+                LaidData laid;
+                if (L.get()) laid = std::move(*L.get());   /* nobody else has it: Draw holds the layout */
                 auto coll = std::move(fd.coll); auto sign = std::move(fd.sign); auto fallback = std::move(fd.fallback);
                 for (auto it = spans.begin(); it != spans.end(); ) {
                     UINT32 at = it->first;
@@ -724,7 +725,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 }
             }
             settle();
-        } while (c != changes || !L->spans.empty() || fd.sign || fd.fallback);
+        } while (c != changes || (L.get() && !L->spans.empty()) || fd.sign || fd.fallback);
     }
     /* an analysis that was left half way may have left L as anything: it stays behind */
     void settle() { if (__builtin_expect(mu.aborted, 0)) renew(); }
@@ -1095,6 +1096,11 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     /* WINAPI: else the callers save XMM6 to 15, also when nothing has changed */
     __attribute__((noinline)) HRESULT WINAPI analyze_changed()
     {
+        if (!L.get()) {
+            Laid *nl = new (std::nothrow) Laid();
+            if (!nl) return E_OUTOFMEMORY;
+            L.reset(nl);
+        }
         if (!enter()) return E_OUTOFMEMORY;
         const bool all = dirty || lost;
         const FLOAT w = maxw, h = maxh;   /* the metrics give the box as it is now, whatever the lines are made for (q1440.effect.GetMetrics.AddRef.SetMaxWidth_60) */
