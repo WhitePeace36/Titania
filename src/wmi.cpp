@@ -6281,7 +6281,8 @@ class Refresher final : public tt::Com<Refresher, IWbemRefresher> {
             if (!tt_probe_com_iface(co, 3, true)) break;
             IWbemObjectAccess *acc = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = co->QueryInterface(IID_IWbemObjectAccess, (void **)&acc); }
+            GUID iid = IID_IWbemObjectAccess;
+            { tt::AppCall app; qhr = co->QueryInterface(iid, (void **)&acc); }
             if (SUCCEEDED(qhr) && acc) {
                 refs.hold(acc, [](void *p) { tt::com_release_safe(static_cast<IWbemObjectAccess *>(p)); });
                 if (tt_probe_com_iface(acc, 3, true)) {
@@ -6380,10 +6381,10 @@ public:
         if (ctx && !tt_probe_com_iface(ctx, 3, true)) return WBEM_E_INVALID_PARAMETER;
         SelfPin<Refresher> self_pin(this);
         tt::CallRefs refs;
-        auto *rp = new (std::nothrow) VARIANT();
+        auto *rp = static_cast<VARIANT *>(tt_heap_alloc(sizeof(VARIANT), true));
         if (!rp) return E_OUTOFMEMORY;
         tt_VariantInit(rp);
-        refs.hold(rp, [](void *p) { auto *v = static_cast<VARIANT *>(p); tt_VariantClear(v); delete v; });
+        refs.hold(rp, [](void *p) { auto *v = static_cast<VARIANT *>(p); VARIANT tmp = *v; tt_heap_free(v); tt_VariantClear(&tmp); });
         HRESULT hr = wmi_guest_get(tmpl, u"__RELPATH", rp);
         WCHAR ch0 = 0;
         if (SUCCEEDED(hr) && rp->vt == VT_BSTR && rp->bstrVal) {
@@ -6536,6 +6537,12 @@ public:
         static thread_local std::vector<Refresher *> active_refreshers;
         for (Refresher *r : active_refreshers) if (r == this) return S_OK;
 
+        struct RefreshScratch {
+            IWbemClassObject *fresh;
+            BSTR pn;
+            VARIANT v;
+            LONG cim;
+        };
         struct RefreshState {
             std::vector<Refresher *> *active = nullptr;
             Refresher *self = nullptr;
@@ -6544,9 +6551,7 @@ public:
             std::vector<child_entry> snap_children;
             BSTR bp = nullptr;
             IWbemClassObject *fresh = nullptr;
-            BSTR pn = nullptr;
-            VARIANT v{};
-            bool has_v = false;
+            RefreshScratch *gs = nullptr;
             static void cleanup(void *p) {
                 auto *st = (RefreshState *)p;
                 if (st->active) {
@@ -6559,13 +6564,23 @@ public:
                         }
                     }
                 }
-                if (st->has_v) { st->has_v = false; tt_VariantClear(&st->v); }
-                if (st->pn) { BSTR x = st->pn; st->pn = nullptr; tt_SysFreeString(x); }
-                if (st->bp) { BSTR x = st->bp; st->bp = nullptr; tt_SysFreeString(x); }
-                if (st->fresh) {
-                    IWbemClassObject *f = st->fresh; st->fresh = nullptr;
-                    if (tt_probe_com_iface(f, 3, true)) { tt::AppCall app; f->Release(); }
+                VARIANT v{};
+                tt_VariantInit(&v);
+                BSTR pn = nullptr;
+                IWbemClassObject *gs_fresh = nullptr;
+                if (RefreshScratch *gs = st->gs) {
+                    st->gs = nullptr;
+                    v = gs->v;
+                    pn = gs->pn;
+                    gs_fresh = gs->fresh;
+                    tt_heap_free(gs);
                 }
+                tt_VariantClear(&v);
+                if (pn) tt_SysFreeString(pn);
+                if (st->bp) { BSTR x = st->bp; st->bp = nullptr; tt_SysFreeString(x); }
+                IWbemClassObject *f = st->fresh; st->fresh = nullptr;
+                if (!f) f = gs_fresh;
+                if (f && tt_probe_com_iface(f, 3, true)) { tt::AppCall app; f->Release(); }
                 for (auto &e : st->snap_objs) {
                     auto *ns = e.ns; e.ns = nullptr; if (ns) ns->release();
                     auto *ob = e.obj; e.obj = nullptr; if (ob) ob->release();
@@ -6585,7 +6600,10 @@ public:
 
         auto *st = new (std::nothrow) RefreshState();
         if (!st) return WBEM_E_OUT_OF_MEMORY;
-        tt_VariantInit(&st->v);
+        auto *gs = static_cast<RefreshScratch *>(tt_heap_alloc(sizeof(RefreshScratch), true));
+        if (!gs) { delete st; return WBEM_E_OUT_OF_MEMORY; }
+        tt_VariantInit(&gs->v);
+        st->gs = gs;
         this->AddRef();
         st->self = this;
         tt::UnwindUndo undo(st, RefreshState::cleanup, false);
@@ -6604,45 +6622,45 @@ public:
         for (auto &e : st->snap_objs) {
             if (!e.path.empty() && tt_probe_com_iface(e.ns->p, 7, true)) {
                 st->bp = bstr(e.path);
+                st->gs->fresh = nullptr;
                 HRESULT hr;
-                { tt::AppCall app; hr = e.ns->p->GetObject(st->bp, 0, nullptr, &st->fresh, nullptr); }
+                { tt::AppCall app; hr = e.ns->p->GetObject(st->bp, 0, nullptr, &st->gs->fresh, nullptr); }
                 if (st->bp) { BSTR x = st->bp; st->bp = nullptr; tt_SysFreeString(x); }
-                if (SUCCEEDED(hr) && st->fresh) {
+                st->fresh = SUCCEEDED(hr) ? st->gs->fresh : nullptr;
+                st->gs->fresh = nullptr;
+                if (st->fresh) {
                     /* update every property on e.obj in-place so caller's existing pointer + handles stay valid */
                     if (tt_probe_com_iface(st->fresh, 11, true)) {
                         HRESULT bhr;
                         { tt::AppCall app; bhr = st->fresh->BeginEnumeration(0); }
                         if (SUCCEEDED(bhr)) {
                             for (;;) {
-                                st->pn = nullptr;
-                                tt_VariantInit(&st->v);
-                                st->has_v = false;
-                                LONG cim = 0;
+                                st->gs->pn = nullptr;
+                                tt_VariantInit(&st->gs->v);
+                                st->gs->cim = 0;
                                 HRESULT nhr;
-                                { tt::AppCall app; nhr = st->fresh->Next(0, &st->pn, &st->v, &cim, nullptr); }
+                                { tt::AppCall app; nhr = st->fresh->Next(0, &st->gs->pn, &st->gs->v, &st->gs->cim, nullptr); }
                                 if (nhr != S_OK) {
-                                    if (st->pn) { BSTR x = st->pn; st->pn = nullptr; tt_SysFreeString(x); }
-                                    tt_VariantClear(&st->v);
+                                    if (st->gs->pn) { BSTR x = st->gs->pn; st->gs->pn = nullptr; tt_SysFreeString(x); }
+                                    VARIANT tv = st->gs->v; tt_VariantInit(&st->gs->v);
+                                    tt_VariantClear(&tv);
                                     break;
                                 }
-                                st->has_v = true;
-                                if (st->pn) {
+                                if (st->gs->pn) {
                                     if (tt_probe_com_iface(e.obj->p, 6, true)) {
                                         tt::AppCall app;
-                                        e.obj->p->Put(st->pn, 0, &st->v, cim);
+                                        e.obj->p->Put(st->gs->pn, 0, &st->gs->v, st->gs->cim);
                                     }
-                                    BSTR x = st->pn; st->pn = nullptr; tt_SysFreeString(x);
+                                    BSTR x = st->gs->pn; st->gs->pn = nullptr; tt_SysFreeString(x);
                                 }
-                                st->has_v = false;
-                                tt_VariantClear(&st->v);
+                                VARIANT tv = st->gs->v; tt_VariantInit(&st->gs->v);
+                                tt_VariantClear(&tv);
                             }
                             { tt::AppCall app; st->fresh->EndEnumeration(); }
                         }
                     }
                     IWbemClassObject *f = st->fresh; st->fresh = nullptr;
                     if (tt_probe_com_iface(f, 3, true)) { tt::AppCall app; f->Release(); }
-                } else {
-                    st->fresh = nullptr;
                 }
             }
             auto *ns = e.ns; e.ns = nullptr; if (ns) ns->release();

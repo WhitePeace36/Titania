@@ -278,7 +278,8 @@ static bool wminet_acquire_obj_access(tt::IUnknown *ptr, size_t slot, IWbemObjec
     if (!w4_com_slots_ok(ptr, {0})) return false;
     void *qi_out = nullptr;
     HRESULT qhr = E_NOINTERFACE;
-    { tt::AppCall app; qhr = ptr->QueryInterface(kIID_IWbemObjectAccess_w4, &qi_out); }
+    GUID iid = kIID_IWbemObjectAccess_w4;
+    { tt::AppCall app; qhr = ptr->QueryInterface(iid, &qi_out); }
     if (SUCCEEDED(qhr) && qi_out && w4_com_slots_ok(qi_out, {2, slot})) {
         *out = static_cast<IWbemObjectAccess_w4 *>(qi_out);
         *release_out = true;
@@ -1152,12 +1153,17 @@ static WINAPI HRESULT tt_wminet_demux_sink(tt::IUnknown *pIUnknown, BOOL isLocal
             } else {
                 hr = E_FAIL;
             }
-            if (SUCCEEDED(hr) && *ppIUnknown) return S_OK;
-            *ppIUnknown = nullptr;
+            tt::IUnknown *out_unk = nullptr;
+            if (!tt_peek_copy(&out_unk, ppIUnknown, sizeof(out_unk))) return E_POINTER;
+            if (SUCCEEDED(hr) && out_unk) return S_OK;
+            if (!tt_poke(ppIUnknown, (tt::IUnknown *)nullptr)) return E_POINTER;
         }
     }
     if (!tt::com_addref_safe(pIUnknown)) return E_INVALIDARG;
-    *ppIUnknown = pIUnknown;
+    if (!tt_poke(ppIUnknown, pIUnknown)) {
+        tt::com_release_safe(pIUnknown);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -4875,10 +4881,18 @@ static BOOL ess_encode_impl(BYTE tag_id, const void *pvStructInfo, DWORD dwFlags
         }
         if (!custom_alloc) buf = tt_LocalAlloc(0x0040u /* LPTR */, total);
         if (!buf) { tt_set_last_error(ERROR_OUTOFMEMORY); return FALSE; }
-        if (!tt_mem_writable(buf, total)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        memcpy(buf, der, total);
-        *(void **)pvEncoded = buf;
-        *pcbEncoded = total;
+        if (!tt_poke_copy(buf, der, total) || !tt_poke(pcbEncoded, total) || !tt_poke((void **)pvEncoded, buf)) {
+            if (custom_alloc) {
+                if (para.pfnFree && tt_code_callable((const void *)para.pfnFree)) {
+                    tt::AppCall app;
+                    para.pfnFree(buf);
+                }
+            } else {
+                tt_LocalFree(buf);
+            }
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         return TRUE;
     }
     if (!pvEncoded) {
@@ -4917,6 +4931,8 @@ static BOOL ess_decode_impl(BYTE expected_tag, const BYTE *pbEncoded, DWORD cbEn
         tt_set_last_error(0x80093102u);
         return FALSE;
     }
+    BYTE payload[256];
+    memcpy(payload, pbEncoded + 7, plen);
     if (dwFlags & 0x00008000u /* CRYPT_DECODE_ALLOC_FLAG */) {
         if (!tt_probe_out_ptr((void **)pvStructInfo)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -4939,10 +4955,18 @@ static BOOL ess_decode_impl(BYTE expected_tag, const BYTE *pbEncoded, DWORD cbEn
         }
         if (!custom_alloc) buf = tt_LocalAlloc(0x0040u /* LPTR */, plen);
         if (!buf) { tt_set_last_error(ERROR_OUTOFMEMORY); return FALSE; }
-        if (!tt_mem_writable(buf, plen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        memcpy(buf, pbEncoded + 7, plen);
-        *(void **)pvStructInfo = buf;
-        *pcbStructInfo = plen;
+        if (!tt_poke_copy(buf, payload, plen) || !tt_poke(pcbStructInfo, plen) || !tt_poke((void **)pvStructInfo, buf)) {
+            if (custom_alloc) {
+                if (para.pfnFree && tt_code_callable((const void *)para.pfnFree)) {
+                    tt::AppCall app;
+                    para.pfnFree(buf);
+                }
+            } else {
+                tt_LocalFree(buf);
+            }
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         return TRUE;
     }
     if (!pvStructInfo) {
@@ -4959,7 +4983,7 @@ static BOOL ess_decode_impl(BYTE expected_tag, const BYTE *pbEncoded, DWORD cbEn
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    memcpy(pvStructInfo, pbEncoded + 7, plen);
+    memcpy(pvStructInfo, payload, plen);
     return TRUE;
 }
 
@@ -5998,7 +6022,10 @@ static WINAPI HRESULT tt_MimeEditCreateMimeDocument(tt::IUnknown *pUnkOuter, tt:
     if (pMsg) {
         if (!w4_com_slots_ok(pMsg, {1})) return E_INVALIDARG;
         if (!tt::com_addref_safe(pMsg)) return E_INVALIDARG;
-        *ppMsg = pMsg;
+        if (!tt_poke(ppMsg, (void *)pMsg)) {
+            tt::com_release_safe(pMsg);
+            return E_POINTER;
+        }
         return S_OK;
     }
     return inetcomm_create_clsid(kCLSID_IMimeMessage_w4, kIID_IMimeMessage_w4, ppMsg);
@@ -6008,17 +6035,23 @@ static WINAPI HRESULT tt_MimeEditDocumentFromStream(IStream_w4 *pStream, const G
 {
     if (!tt_probe_out_ptr(ppv)) return E_POINTER;
     if (!w4_com_slots_ok(pStream, {3}) || !tt_probe_read_guid(riid)) return E_INVALIDARG;
+    GUID iid_snap{};
+    if (!tt_peek_copy(&iid_snap, riid, sizeof(iid_snap))) return E_INVALIDARG;
     IMimeMessageTree_w4 *msg = nullptr;
     HRESULT hr = inetcomm_create_clsid(kCLSID_IMimeMessage_w4, kIID_IMimeMessage_w4, (void **)&msg);
     if (FAILED(hr) || !msg) return FAILED(hr) ? hr : E_FAIL;
     tt::CallRefs refs;
     w4_hold_com(refs, msg);
     if (!w4_com_slots_ok(msg, {0, 5, 8})) return E_FAIL;
+    auto *g_iid = static_cast<GUID *>(tt_heap_alloc(sizeof(GUID), false));
+    if (!g_iid) return E_OUTOFMEMORY;
+    *g_iid = iid_snap;
+    refs.hold(g_iid, tt_heap_free);
     {
         tt::AppCall app;
         msg->InitNew();
         hr = msg->Load(pStream);
-        if (SUCCEEDED(hr)) hr = msg->QueryInterface(*riid, ppv);
+        if (SUCCEEDED(hr)) hr = msg->QueryInterface(*g_iid, ppv);
     }
     return hr;
 }
@@ -6263,54 +6296,76 @@ static WINAPI HRESULT tt_HrSaveAttachToFile(IMimeMessageTree_w4 *pMsg, HANDLE hA
 {
     if (!tt_probe_out_ptr((void **)ppszFileName)) return E_POINTER;
     if (!w4_com_slots_ok(pMsg, {16})) return E_INVALIDARG;
-    std::u16string fname = u"attachment.dat";
-    std::vector<BYTE> data;
-    {
-        tt::CallRefs refs;
-        IMimeBody_w4 *body = nullptr;
+    struct SaveAttachState {
+        std::u16string fname = u"attachment.dat";
+        std::vector<BYTE> data;
+    };
+    struct SaveAttachScratch {
+        GUID iid;
+        IMimeBody_w4 *body;
+        LPSTR disp;
+        IStream_w4 *stm;
+        ULONG got;
+        BYTE buf[4096];
+    };
+    tt::CallRefs refs;
+    auto *st = new (std::nothrow) SaveAttachState();
+    if (!st) return E_OUTOFMEMORY;
+    refs.hold(st, [](void *p) { delete static_cast<SaveAttachState *>(p); });
+    if (hAttach) {
+        auto *gs = static_cast<SaveAttachScratch *>(tt_heap_alloc(sizeof(SaveAttachScratch), true));
+        if (!gs) return E_OUTOFMEMORY;
+        gs->iid = kIID_IMimeBody_w4;
+        refs.hold(gs, tt_heap_free);
         HRESULT bhr = E_FAIL;
-        if (hAttach) { tt::AppCall app; bhr = pMsg->BindToObject(hAttach, kIID_IMimeBody_w4, (void **)&body); }
-        if (SUCCEEDED(bhr) && body) {
+        { tt::AppCall app; bhr = pMsg->BindToObject(hAttach, gs->iid, (void **)&gs->body); }
+        if (SUCCEEDED(bhr) && gs->body) {
+            IMimeBody_w4 *body = gs->body;
             w4_hold_com(refs, body);
             if (w4_com_slots_ok(body, {30})) {
-                LPSTR disp = nullptr;
+                gs->disp = nullptr;
                 HRESULT dhr = E_FAIL;
-                { tt::AppCall app; dhr = body->GetDisplayName(&disp); }
-                if (SUCCEEDED(dhr) && disp) {
+                { tt::AppCall app; dhr = body->GetDisplayName(&gs->disp); }
+                if (SUCCEEDED(dhr) && gs->disp) {
                     std::string d;
-                    if (w4_read_astr(disp, d, 512) && !d.empty()) {
+                    if (w4_read_astr(gs->disp, d, 512) && !d.empty()) {
                         size_t sl = d.find_last_of("\\/:");
                         std::string base = (sl == std::string::npos) ? d : d.substr(sl + 1u);
                         if (!base.empty() && base != "." && base != "..")
-                            fname = tt_acp_to_u16(base.c_str(), base.size());
+                            st->fname = tt_acp_to_u16(base.c_str(), base.size());
                     }
-                    tt_CoTaskMemFree(disp);
+                    tt_CoTaskMemFree(gs->disp);
+                    gs->disp = nullptr;
                 }
             }
             if (w4_com_slots_ok(body, {36})) {
-                IStream_w4 *stm = nullptr;
+                gs->stm = nullptr;
                 HRESULT shr = E_FAIL;
-                { tt::AppCall app; shr = body->GetData(10, &stm); }
-                if (SUCCEEDED(shr) && stm) {
+                { tt::AppCall app; shr = body->GetData(10, &gs->stm); }
+                if (SUCCEEDED(shr) && gs->stm) {
+                    IStream_w4 *stm = gs->stm;
                     w4_hold_com(refs, stm);
                     if (w4_com_slots_ok(stm, {3})) {
-                        BYTE buf[4096];
                         for (;;) {
-                            ULONG got = 0;
+                            gs->got = 0;
                             HRESULT hr = E_FAIL;
-                            { tt::AppCall app; hr = stm->Read(buf, sizeof(buf), &got); }
+                            { tt::AppCall app; hr = stm->Read(gs->buf, sizeof(gs->buf), &gs->got); }
                             if (FAILED(hr)) return hr;
-                            if (got > sizeof(buf)) got = sizeof(buf);
+                            ULONG got = gs->got;
+                            if (got > sizeof(gs->buf)) got = sizeof(gs->buf);
                             if (got > 0) {
-                                if (data.size() + got > (16u << 20)) return (HRESULT)0x80030070u;
-                                data.insert(data.end(), buf, buf + got);
+                                if (st->data.size() + got > (16u << 20)) return (HRESULT)0x80030070u;
+                                st->data.insert(st->data.end(), gs->buf, gs->buf + got);
                             }
                             if (got == 0) break;
                         }
                     }
+                    refs.undo(stm);
                 }
             }
+            refs.undo(body);
         }
+        refs.undo(gs);
     }
     typedef DWORD (WINAPI *gtp_t)(DWORD, LPWSTR);
     auto gtp = w4_api<gtp_t>("kernel32", "GetTempPathW");
@@ -6328,7 +6383,7 @@ static WINAPI HRESULT tt_HrSaveAttachToFile(IMimeMessageTree_w4 *pMsg, HANDLE hA
         }
     }
     if (full.empty()) return E_FAIL;
-    full += fname;
+    full += st->fname;
     typedef HANDLE (WINAPI *cfw_t)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
@@ -6343,9 +6398,9 @@ static WINAPI HRESULT tt_HrSaveAttachToFile(IMimeMessageTree_w4 *pMsg, HANDLE hA
     }
     size_t off = 0;
     HRESULT whr = S_OK;
-    while (off < data.size()) {
+    while (off < st->data.size()) {
         DWORD wr = 0;
-        if (!wf(hf, data.data() + off, (DWORD)(data.size() - off), &wr, nullptr) || wr == 0) {
+        if (!wf(hf, st->data.data() + off, (DWORD)(st->data.size() - off), &wr, nullptr) || wr == 0) {
             DWORD err = tt_get_last_error();
             whr = err ? (HRESULT)(0x80070000u | (err & 0xFFFFu)) : E_FAIL;
             break;
@@ -6354,8 +6409,13 @@ static WINAPI HRESULT tt_HrSaveAttachToFile(IMimeMessageTree_w4 *pMsg, HANDLE hA
     }
     ch(hf);
     if (FAILED(whr)) return whr;
-    *ppszFileName = w4_co_strdup_w(full);
-    return *ppszFileName ? S_OK : E_OUTOFMEMORY;
+    LPWSTR out_name = w4_co_strdup_w(full);
+    if (!out_name) return E_OUTOFMEMORY;
+    if (!tt_poke(ppszFileName, out_name)) {
+        tt_CoTaskMemFree(out_name);
+        return E_POINTER;
+    }
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_HrSaveAttachmentAs(HWND hwnd, void *pMsg, void *pAttach)

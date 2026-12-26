@@ -1653,10 +1653,12 @@ public:
     HRESULT WINAPI GetLocation(UINT cch, WCHAR *s, UINT *actual) override { return copy_location(location, cch, s, actual); }
     static QueryReader *make_nested(IWICMetadataReader_ *r, const std::u16string &loc)
     {
+        GUID fmt = {};
+        { tt::AppCall app; r->GetMetadataFormat(&fmt); }
+        if (!tt::com_addref_safe(r)) return nullptr;
         QueryReader *q = new (std::nothrow) QueryReader();
-        if (!q) return nullptr;
-        { tt::AppCall app; r->GetMetadataFormat(&q->container); }
-        { tt::AppCall app; r->AddRef(); }
+        if (!q) { tt::com_release_safe(r); return nullptr; }
+        q->container = fmt;
         q->blocks.push_back(r); q->nested = true; q->location = loc;
         q->publish();
         return q;
@@ -2038,10 +2040,12 @@ public:
     }
     static QueryWriter *make_nested(IWICMetadataReader_ *r, const std::u16string &loc)
     {
+        GUID fmt = {};
+        { tt::AppCall app; r->GetMetadataFormat(&fmt); }
+        if (!tt::com_addref_safe(r)) return nullptr;
         QueryWriter *q = new (std::nothrow) QueryWriter();
-        if (!q) return nullptr;
-        { tt::AppCall app; r->GetMetadataFormat(&q->container); }
-        { tt::AppCall app; r->AddRef(); }
+        if (!q) { tt::com_release_safe(r); return nullptr; }
+        q->container = fmt;
         q->nested_reader = r;
         q->location = loc;
         q->publish();
@@ -3099,16 +3103,17 @@ static HRESULT wic_create_metadata_writer_from_reader_depth(IWICMetadataReader_ 
         if (cnt > *budget) { w_undo.end(); w->Release(); return E_OUTOFMEMORY; }
         struct PvTriple { PROPVARIANT sc, id, val; };
         auto clear_one = [](PROPVARIANT &v) { PROPVARIANT tmp = v; memset(&v, 0, sizeof v); wic_pv_clear(&tmp); };
-        PvTriple *pvs = new (std::nothrow) PvTriple{};
+        PvTriple *pvs = static_cast<PvTriple *>(tt_heap_alloc(sizeof(PvTriple), true));
         if (!pvs) { w_undo.end(); w->Release(); return E_OUTOFMEMORY; }
         tt::UnwindUndo pv_undo(pvs, [](void *x) {
             auto *t = (PvTriple *)x;
-            wic_pv_clear(&t->sc); wic_pv_clear(&t->id); wic_pv_clear(&t->val);
-            delete t;
+            PvTriple tmp = *t;
+            tt_heap_free(t);
+            wic_pv_clear(&tmp.sc); wic_pv_clear(&tmp.id); wic_pv_clear(&tmp.val);
         });
         for (UINT i = 0; i < cnt; i++) {
             if (*budget == 0) {
-                pv_undo.end(); delete pvs;
+                pv_undo.end(); tt_heap_free(pvs);
                 w_undo.end(); w->Release();
                 return E_OUTOFMEMORY;
             }
@@ -3127,7 +3132,7 @@ static HRESULT wic_create_metadata_writer_from_reader_depth(IWICMetadataReader_ 
                             sub_r_undo.end();
                             tt::com_release_safe(sub_r);
                             clear_one(pvs->sc); clear_one(pvs->id); clear_one(pvs->val);
-                            pv_undo.end(); delete pvs;
+                            pv_undo.end(); tt_heap_free(pvs);
                             w_undo.end(); w->Release();
                             return E_OUTOFMEMORY;
                         }
@@ -3147,10 +3152,10 @@ static HRESULT wic_create_metadata_writer_from_reader_depth(IWICMetadataReader_ 
             }
         }
         pv_undo.end();
-        delete pvs;
+        tt_heap_free(pvs);
     }
     w_undo.end();
-    *out = w;
+    if (!tt_poke(out, w)) { w->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -3218,13 +3223,13 @@ HRESULT wic_query_reader_from_block_reader(IWICMetadataBlockReader_ *br, IWICMet
     HRESULT hr;
     { tt::AppCall app; hr = br->GetContainerFormat(&container); }
     if (FAILED(hr)) return hr;
+    if (!tt::com_addref_safe(br)) return E_INVALIDARG;
     QueryReader *q = new (std::nothrow) QueryReader();
-    if (!q) return E_OUTOFMEMORY;
+    if (!q) { tt::com_release_safe(br); return E_OUTOFMEMORY; }
     q->container = container;
-    { tt::AppCall app; br->AddRef(); }
     q->block_reader = br;
     q->publish();
-    *out = q;
+    if (!tt_poke(out, static_cast<IWICMetadataQueryReader_ *>(q))) { q->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -3236,12 +3241,12 @@ HRESULT wic_query_writer_from_block_writer(IWICMetadataBlockWriter_ *bw, IWICMet
     HRESULT hr;
     { tt::AppCall app; hr = bw->GetContainerFormat(&container); }
     if (FAILED(hr)) return hr;
+    if (!tt::com_addref_safe(bw)) return E_INVALIDARG;
     QueryWriter *q = new (std::nothrow) QueryWriter();
-    if (!q) return E_OUTOFMEMORY;
+    if (!q) { tt::com_release_safe(bw); return E_OUTOFMEMORY; }
     q->container = container;
-    { tt::AppCall app; bw->AddRef(); }
     q->block_writer = bw;
     q->publish();
-    *out = q;
+    if (!tt_poke(out, static_cast<IWICMetadataQueryWriter_ *>(q))) { q->Release(); return E_INVALIDARG; }
     return S_OK;
 }

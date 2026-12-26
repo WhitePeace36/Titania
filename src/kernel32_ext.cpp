@@ -3072,7 +3072,7 @@ static WINAPI BOOL tt_K32EnumPageFilesW(BOOL (WINAPI *cb)(void *, ENUM_PAGE_FILE
         sc->info = { sizeof(ENUM_PAGE_FILE_INFORMATION_), 0, (SIZE_T)total_pg, (SIZE_T)used_pg, (SIZE_T)used_pg };
         static const WCHAR pf[16] = { 'C', ':', '\\', 'p', 'a', 'g', 'e', 'f', 'i', 'l', 'e', '.', 's', 'y', 's', 0 };
         memcpy(sc->pf, pf, sizeof pf);
-        tt::UnwindUndo undo(sc.heap ? (void *)sc.get() : nullptr, undo_k32_guest_heap, true);
+        tt::UnwindUndo undo(sc.heap ? (void *)sc.get() : nullptr, undo_k32_guest_heap, false);
         BOOL ok;
         {
             tt::AppCall app;
@@ -3098,7 +3098,7 @@ static WINAPI BOOL tt_K32EnumPageFilesA(BOOL (WINAPI *cb)(void *, ENUM_PAGE_FILE
         if (!sc) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
         sc->info = { sizeof(ENUM_PAGE_FILE_INFORMATION_), 0, (SIZE_T)total_pg, (SIZE_T)used_pg, (SIZE_T)used_pg };
         memcpy(sc->pf, "C:\\pagefile.sys", 16);
-        tt::UnwindUndo undo(sc.heap ? (void *)sc.get() : nullptr, undo_k32_guest_heap, true);
+        tt::UnwindUndo undo(sc.heap ? (void *)sc.get() : nullptr, undo_k32_guest_heap, false);
         BOOL ok;
         {
             tt::AppCall app;

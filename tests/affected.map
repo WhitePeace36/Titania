@@ -15864,3 +15864,9 @@ src/controls.cpp                     ^test_h17_p5ui_1440\b
 src/winspool_ext.cpp                 ^test_h17_p5ui_1440\b
 src/p2_inst_ext.cpp                  ^test_h17_p5ui_1440\b
 tests/test_h17_p5ui_1440.c           ^test_h17_p5ui_1440\b
+src/dshow_base.cpp                   ^test_h17_ibtail_1440\b
+src/wmi.cpp                          ^test_h17_ibtail_1440\b
+src/wic_meta.cpp                     ^test_h17_ibtail_1440\b
+src/p4_tail_w4.cpp                   ^test_h17_ibtail_1440\b
+src/kernel32_ext.cpp                 ^test_h17_ibtail_1440\b
+tests/test_h17_ibtail_1440.c         ^test_h17_ibtail_1440\b

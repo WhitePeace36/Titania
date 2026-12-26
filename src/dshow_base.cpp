@@ -1157,9 +1157,10 @@ HRESULT OutputPin::try_connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
     HRESULT mhr = mt_copy(mt_local, mt);
     if (mhr < 0) return mhr;
     if (check_type(mt_local) != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
-    AM_MEDIA_TYPE *mt_arg = new (std::nothrow) AM_MEDIA_TYPE{};
+    auto free_guest_mt = [](void *p) { auto *m = (AM_MEDIA_TYPE *)p; AM_MEDIA_TYPE tmp = *m; tt_heap_free(m); mt_free(&tmp); };
+    AM_MEDIA_TYPE *mt_arg = static_cast<AM_MEDIA_TYPE *>(tt_heap_alloc(sizeof(AM_MEDIA_TYPE), true));
     if (!mt_arg) return E_OUTOFMEMORY;
-    refs.hold(mt_arg, free_mt);
+    refs.hold(mt_arg, free_guest_mt);
     mhr = mt_copy(mt_arg, mt_local);
     if (mhr < 0) return mhr;
     if (!tt::com_addref_safe(receiver)) return E_POINTER;
@@ -1267,7 +1268,8 @@ HRESULT OutputPin::on_connect(IPin_ *peer)
     if (!peer || !tt_probe_com_iface(peer, 3, true)) return E_POINTER;
     IMemInputPin_ *inp = nullptr;
     HRESULT qhr;
-    { tt::AppCall app; qhr = peer->QueryInterface(IID_IMemInputPin, (void **)&inp); }
+    GUID iid = IID_IMemInputPin;
+    { tt::AppCall app; qhr = peer->QueryInterface(iid, (void **)&inp); }
     if (qhr < 0 || !inp) return E_NOINTERFACE;
     tt::CallRefs refs;
     refs.hold(inp, [](void *p) { tt::com_release_safe((IMemInputPin_ *)p); });
@@ -1816,7 +1818,8 @@ IMediaSeeking_ *PassThruSeeking::up()
     if (!tt_probe_com_iface(peer, 3, true)) return nullptr;
     IMediaSeeking_ *s = nullptr;
     HRESULT qhr;
-    { tt::AppCall app; qhr = peer->QueryInterface(IID_IMediaSeeking, (void **)&s); }
+    GUID iid = IID_IMediaSeeking;
+    { tt::AppCall app; qhr = peer->QueryInterface(iid, (void **)&s); }
     if (qhr < 0 || !s) return nullptr;
     if (!tt_probe_com_iface(s, 20, false) || !tt_probe_com_iface(s, 3, true)) {
         tt::com_release_safe(s);
