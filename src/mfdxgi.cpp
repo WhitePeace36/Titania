@@ -16,12 +16,15 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/io_threads.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
 #include <memory>
 #include <vector>
 #include <new>
+
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 using namespace tt_mfattr;
 
@@ -526,10 +529,11 @@ public:
         bool need_map = false;
         {
             tt::ScopedLock l(lock_);
-            while (mapping_) {
+            while (mapping_ && !tt_process_only_exiter()) {
                 if (pthread_equal(map_owner_, self_tid)) return MF_E_UNEXPECTED;
-                pthread_cond_wait(&map_cv_, &lock_);
+                tt_cond_wait_look(&map_cv_, &lock_);
             }
+            if (mapping_) return MF_E_SHUTDOWN;
             if (linear_ptr_) return MF_E_UNEXPECTED;
             if (!locks_) {
                 mapping_ = true;
@@ -595,10 +599,11 @@ public:
         DWORD uflags = 0;
         {
             tt::ScopedLock l(lock_);
-            while (mapping_) {
+            while (mapping_ && !tt_process_only_exiter()) {
                 if (pthread_equal(map_owner_, self_tid)) return MF_E_UNEXPECTED;
-                pthread_cond_wait(&map_cv_, &lock_);
+                tt_cond_wait_look(&map_cv_, &lock_);
             }
+            if (mapping_) return MF_E_SHUTDOWN;
             if (!locks_ || linear_ptr_) return HRESULT_ERROR_WAS_UNLOCKED;
             if (--locks_) return S_OK;
             uflags = lock_flags_;
@@ -645,10 +650,11 @@ public:
         bool need_map = false;
         {
             tt::ScopedLock l(lock_);
-            while (mapping_) {
+            while (mapping_ && !tt_process_only_exiter()) {
                 if (pthread_equal(map_owner_, self_tid)) return MF_E_UNEXPECTED;
-                pthread_cond_wait(&map_cv_, &lock_);
+                tt_cond_wait_look(&map_cv_, &lock_);
             }
+            if (mapping_) return MF_E_SHUTDOWN;
             if (linear_ptr_) {
                 if (!tt_poke(data, linear_ptr_) || (max && !tt_poke(max, out_sz)) || (cur && !tt_poke(cur, out_sz)))
                     return E_POINTER;
@@ -729,10 +735,11 @@ public:
         bool was_direct = false;
         {
             tt::ScopedLock l(lock_);
-            while (mapping_) {
+            while (mapping_ && !tt_process_only_exiter()) {
                 if (pthread_equal(map_owner_, self_tid)) return MF_E_UNEXPECTED;
-                pthread_cond_wait(&map_cv_, &lock_);
+                tt_cond_wait_look(&map_cv_, &lock_);
             }
+            if (mapping_) return MF_E_SHUTDOWN;
             if (!linear_ptr_) return HRESULT_ERROR_WAS_UNLOCKED;
             if (--locks_) return S_OK;
             was_direct = linear_direct_;
@@ -925,15 +932,21 @@ HRESULT WINAPI DxgiIface::GetUnknown(const GUID &key, const GUID &iid, void **ou
     if (!tt_probe_out_ptr(out)) return E_POINTER;
     GUID k, g;
     if (!tt_probe_guid_ref(key, &k) || !tt_probe_guid_ref(iid, &g)) return E_POINTER;
-    tt::ComBox<tt::IUnknown> sp;
+    auto *sp = new (std::nothrow) tt::ComBox<tt::IUnknown>();
+    if (!sp) return E_OUTOFMEMORY;
+    tt::UnwindUndo sp_undo(sp, [](void *p) { if (p && !tt_unwind_ending) delete static_cast<tt::ComBox<tt::IUnknown> *>(p); });
     {
         tt::ScopedLock l(b->lock_);
-        for (auto &p : b->private_) if (p.first == k) { sp = p.second; break; }
+        for (auto &p : b->private_) if (p.first == k) { *sp = p.second; break; }
     }
-    if (!sp) return MF_E_NOT_FOUND;
-    if (!tt_probe_com_iface(sp.get(), 3, true)) return E_NOINTERFACE;
-    tt::AppCall app;
-    return sp->QueryInterface(g, out);
+    if (!*sp) { sp_undo.end(); delete sp; return MF_E_NOT_FOUND; }
+    if (!tt_probe_com_iface(sp->get(), 3, true)) { sp_undo.end(); delete sp; return E_NOINTERFACE; }
+    HRESULT hr;
+    { tt::AppCall app; hr = (*sp)->QueryInterface(g, out); }
+    sp_undo.back();
+    sp_undo.end();
+    delete sp;
+    return hr;
 }
 HRESULT WINAPI DxgiIface::SetUnknown(const GUID &key, tt::IUnknown *unk)
 {

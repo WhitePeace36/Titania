@@ -154,12 +154,18 @@ static DShowRef slot_pin(const void *key)
     }
     return DShowRef(b);
 }
+static void unpin_dshow_box(void *p) { if (p && !tt_unwind_ending) static_cast<DShowBox *>(p)->unpin(); }
 static tt::IUnknown *slot_addref(const void *key)
 {
-    DShowRef box = slot_pin(key);
-    if (!box || !box->p) return nullptr;
-    if (!tt::com_addref_safe(box->p)) return nullptr;
-    return box->p;
+    DShowBox *b = slot_pin(key).detach();
+    if (!b) return nullptr;
+    tt::UnwindUndo u(b, unpin_dshow_box);
+    tt::IUnknown *p = b->p;
+    bool ok = p && tt::com_addref_safe(p);
+    u.back();
+    u.end();
+    b->unpin();
+    return ok ? p : nullptr;
 }
 } // namespace
 
@@ -1108,32 +1114,36 @@ static void connect_unwound(void *self)
 {
     if (tt_unwind_ending) return;   /* (Release is the program's) */
     BasePin *p = (BasePin *)self;
-    DShowRef drop;
+    DShowBox *drop = nullptr;
     AM_MEDIA_TYPE old_mt = {};
     IMemInputPin_ *input = nullptr;
     IMemAllocator_ *alloc = nullptr;
     {
         tt::UnwindLock l(p->filter_->lock_);
         p->peer_ = nullptr;
-        drop = slot_take(&p->peer_);
+        drop = slot_take(&p->peer_).detach();
         old_mt = p->mt_; memset(&p->mt_, 0, sizeof p->mt_);
         if (p->dir_ == PINDIR_OUTPUT) {
             input = ((OutputPin *)p)->input_; ((OutputPin *)p)->input_ = nullptr;
             alloc = ((OutputPin *)p)->alloc_; ((OutputPin *)p)->alloc_ = nullptr;
         }
     }
+    tt::CallRefs refs;
+    if (drop) refs.hold(drop, unpin_dshow_box);
+    if (input) refs.hold(input, [](void *x) { tt::com_release_safe((IMemInputPin_ *)x); });
+    if (alloc) refs.hold(alloc, [](void *x) { tt::com_release_safe((IMemAllocator_ *)x); });
     if (old_mt.pUnk) weak_drain(&p->mt_);
     mt_free(&old_mt);
     if (alloc) {
         weak_drain(&((OutputPin *)p)->alloc_);
-        tt::CallRefs refs;
-        refs.hold(alloc, [](void *x) { tt::com_release_safe((IMemAllocator_ *)x); });
         if (tt_probe_com_slots(alloc, { 6 })) {
             tt::AppCall app;
             alloc->Decommit();
         }
+        refs.undo(alloc);
     }
-    tt::com_release_safe(input);
+    if (input) refs.undo(input);
+    if (drop) refs.undo(drop);
 }
 HRESULT OutputPin::try_connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
 {
@@ -1314,7 +1324,7 @@ HRESULT OutputPin::Disconnect()
 {
     IMemAllocator_ *alloc = nullptr;
     IMemInputPin_ *input = nullptr;
-    DShowRef peer_box;
+    DShowBox *peer_box = nullptr;
     AM_MEDIA_TYPE old_mt = {};
     {
         tt::UnwindLock l(filter_->lock_);
@@ -1323,23 +1333,26 @@ HRESULT OutputPin::Disconnect()
         alloc = alloc_; alloc_ = nullptr;
         input = input_; input_ = nullptr;
         peer_ = nullptr;
-        peer_box = slot_take(&peer_);
+        peer_box = slot_take(&peer_).detach();
         old_mt = mt_; memset(&mt_, 0, sizeof mt_);
         on_disconnect();
     }
+    tt::CallRefs refs;
+    if (peer_box) refs.hold(peer_box, unpin_dshow_box);
+    if (input) refs.hold(input, [](void *p) { tt::com_release_safe((IMemInputPin_ *)p); });
+    if (alloc) refs.hold(alloc, [](void *p) { tt::com_release_safe((IMemAllocator_ *)p); });
     if (old_mt.pUnk) weak_drain(&mt_);
     mt_free(&old_mt);
     if (alloc) {
         weak_drain(&alloc_);
-        tt::CallRefs refs;
-        refs.hold(alloc, [](void *p) { tt::com_release_safe((IMemAllocator_ *)p); });
         if (tt_probe_com_slots(alloc, { 6 })) {
             tt::AppCall app;
             alloc->Decommit();
         }
+        refs.undo(alloc);
     }
-    tt::com_release_safe(input);
-    peer_box.reset();
+    if (input) refs.undo(input);
+    if (peer_box) refs.undo(peer_box);
     return S_OK;
 }
 
@@ -1687,27 +1700,30 @@ HRESULT BaseFilter::GetState(DWORD ms, FILTER_STATE *state)
 }
 HRESULT BaseFilter::SetSyncSource(IReferenceClock_ *clock)
 {
+    FilterPin self_pin(this);
     DShowRef cbox;
     if (clock) {
         if (!tt_probe_com_iface(clock, 3, true)) return E_POINTER;
-        tt::com_addref_safe(clock);
+        if (!tt::com_addref_safe(clock)) return E_POINTER;
         cbox = slot_make(clock);
         if (!cbox) { tt::com_release_safe(clock); return E_OUTOFMEMORY; }
     }
-    DShowRef old;
+    DShowBox *old = nullptr;
     {
         tt::ScopedLock l(lock_);
         clock_ = clock;
-        old = slot_swap(&clock_, std::move(cbox));
+        old = slot_swap(&clock_, std::move(cbox)).detach();
         cond_broadcast();
     }
-    old.reset();
+    if (old) old->unpin();
     return S_OK;
 }
 HRESULT BaseFilter::GetSyncSource(IReferenceClock_ **clock)
 {
-    if (!clock) return E_POINTER;
-    *clock = static_cast<IReferenceClock_ *>(slot_addref(&clock_));
+    if (!clock || !tt_mem_writable(clock, sizeof(*clock))) return E_POINTER;
+    *clock = nullptr;
+    auto *c = static_cast<IReferenceClock_ *>(slot_addref(&clock_));
+    if (!tt_poke(clock, c)) { tt::com_release_safe(c); return E_POINTER; }
     return S_OK;
 }
 HRESULT BaseFilter::EnumPins(IEnumPins_ **out)

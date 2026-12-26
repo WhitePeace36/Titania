@@ -14,7 +14,11 @@
  * Value types follow WMI: strings and uint64 as VT_BSTR, uint16 and (u)int32 as VT_I4, sint8/16 VT_I2, booleans VT_BOOL.
  */
 #include "wmi_internal.h"
+#include "util/call_refs.h"
+#include "util/com_box.h"
 #include "util/filetime.h"
+#include "util/guest_copy.h"
+#include "util/io_threads.h"
 #include "util/time64.h"
 #include "util/guest_probe.h"
 #include "util/reg_list.h"
@@ -53,12 +57,90 @@
 #include <string>
 #include <vector>
 extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 using namespace ttwmi;
 
 /* ------------------------------------------------------------------ data model */
 
 namespace {
+template <class T>
+struct SelfPin {
+    T *self;
+    tt::UnwindUndo undo;
+    static void rel(void *p) { if (p && !tt_unwind_ending) static_cast<T *>(p)->Release(); }
+    __attribute__((always_inline)) explicit SelfPin(T *p) : self(p), undo(nullptr, rel)
+    {
+        self->AddRef();
+        undo.held(self);
+    }
+    __attribute__((always_inline)) ~SelfPin()
+    {
+        undo.back();
+        undo.end();
+        self->Release();
+    }
+    SelfPin(const SelfPin &) = delete;
+    SelfPin &operator=(const SelfPin &) = delete;
+};
+
+static HRESULT wmi_guest_get(IWbemClassObject *obj, const char16_t *name, size_t len, VARIANT *out)
+{
+    struct GetBuf { VARIANT v; WCHAR name[1]; };
+    auto *buf = static_cast<GetBuf *>(tt_heap_alloc(offsetof(GetBuf, name) + (len + 1) * sizeof(WCHAR), false));
+    if (!buf) return E_OUTOFMEMORY;
+    tt_VariantInit(&buf->v);
+    memcpy(buf->name, name, len * sizeof(WCHAR));
+    buf->name[len] = 0;
+    tt::UnwindUndo u_buf(buf, tt_heap_free);
+    HRESULT hr;
+    { tt::AppCall app; hr = obj->Get(buf->name, 0, &buf->v, nullptr, nullptr); }
+    *out = buf->v;
+    u_buf.end();
+    tt_heap_free(buf);
+    return hr;
+}
+template <size_t N>
+static HRESULT wmi_guest_get(IWbemClassObject *obj, const char16_t (&name)[N], VARIANT *out)
+{
+    return wmi_guest_get(obj, name, N - 1, out);
+}
+static HRESULT wmi_guest_get_u8(IWbemClassObject *obj, const std::string &name, VARIANT *out)
+{
+    struct GetBuf { VARIANT v; WCHAR name[1]; };
+    GetBuf *buf = nullptr;
+    {
+        std::u16string pn = tt_utf8_to_u16(name);
+        buf = static_cast<GetBuf *>(tt_heap_alloc(offsetof(GetBuf, name) + (pn.size() + 1) * sizeof(WCHAR), false));
+        if (!buf) return E_OUTOFMEMORY;
+        tt_VariantInit(&buf->v);
+        memcpy(buf->name, pn.data(), pn.size() * sizeof(WCHAR));
+        buf->name[pn.size()] = 0;
+    }
+    tt::UnwindUndo u_buf(buf, tt_heap_free);
+    HRESULT hr;
+    { tt::AppCall app; hr = obj->Get(buf->name, 0, &buf->v, nullptr, nullptr); }
+    *out = buf->v;
+    u_buf.end();
+    tt_heap_free(buf);
+    return hr;
+}
+template <size_t N>
+static HRESULT wmi_guest_ctx_get(IWbemContext *ctx, const char16_t (&name)[N], VARIANT *out)
+{
+    struct GetBuf { VARIANT v; WCHAR name[N]; };
+    auto *buf = static_cast<GetBuf *>(tt_heap_alloc(sizeof(GetBuf), false));
+    if (!buf) return E_OUTOFMEMORY;
+    tt_VariantInit(&buf->v);
+    memcpy(buf->name, name, N * sizeof(WCHAR));
+    tt::UnwindUndo u_buf(buf, tt_heap_free);
+    HRESULT hr;
+    { tt::AppCall app; hr = ctx->GetValue(buf->name, 0, &buf->v); }
+    *out = buf->v;
+    u_buf.end();
+    tt_heap_free(buf);
+    return hr;
+}
 struct VarBox {
     VARIANT v;
     VarBox() { tt_VariantInit(&v); }
@@ -2978,13 +3060,15 @@ public:
     }
     HRESULT WINAPI SetValue(LPCWSTR name, LONG flags, VARIANT *val) override
     {
-        if (!name || !*name || flags != 0 || !val) return WBEM_E_INVALID_PARAMETER;
+        if (!name || flags != 0 || !val || !tt_mem_readable(name, sizeof(WCHAR)) || !*name) return WBEM_E_INVALID_PARAMETER;
+        SelfPin<Context> self_pin(this);
         VARIANT copy; tt_VariantInit(&copy);
         HRESULT hr = variant_copy_ind(&copy, val);
         if (FAILED(hr)) return hr;
         auto box = VarBox::take(copy);
         if (!box) return WBEM_E_OUT_OF_MEMORY;
-        std::u16string key((const char16_t *)name);
+        std::u16string key;
+        if (!tt_read_guest_wstr(name, key) || key.empty()) return WBEM_E_INVALID_PARAMETER;
         std::shared_ptr<const VarBox> old;
         pthread_mutex_lock(&lock_);
         bool found = false;
@@ -3050,6 +3134,7 @@ class ClassObject final : public tt::Com<ClassObject, IWbemObjectAccess> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t user_cv_ = PTHREAD_COND_INITIALIZER;
     pthread_t user_owner_{};
+    pid_t user_owner_tid_ = 0;
     int user_locks_ = 0;
     object o_;
     LONG next_handle_ = 1;
@@ -3060,8 +3145,15 @@ class ClassObject final : public tt::Com<ClassObject, IWbemObjectAccess> {
     {
         pthread_mutex_lock(&lock_);
         pthread_t me = pthread_self();
-        while (user_locks_ > 0 && !pthread_equal(user_owner_, me))
-            pthread_cond_wait(&user_cv_, &lock_);
+        while (user_locks_ > 0 && !pthread_equal(user_owner_, me) && !tt_process_only_exiter()) {
+            if (user_owner_tid_ && tt_thread_tid_stopped(user_owner_tid_, false)) {
+                user_locks_ = 0;
+                user_owner_tid_ = 0;
+                pthread_cond_broadcast(&user_cv_);
+                break;
+            }
+            tt_cond_wait_look(&user_cv_, &lock_);
+        }
     }
     void unlock_obj() { pthread_mutex_unlock(&lock_); }
 
@@ -3498,22 +3590,21 @@ public:
         unlock_obj();
 
         VARIANT vc; tt_VariantInit(&vc);
-        HRESULT ghr;
-        { tt::AppCall app; ghr = other->Get((LPCWSTR)u"__CLASS", 0, &vc, nullptr, nullptr); }
+        HRESULT ghr = wmi_guest_get(other, u"__CLASS", &vc);
         if (FAILED(ghr)) return WBEM_S_DIFFERENT;
         std::string ocls = vc.vt == VT_BSTR ? u8(vc.bstrVal) : "";
         tt_VariantClear(&vc);
         if (!ieq(my_cls, ocls)) return WBEM_S_DIFFERENT;
 
         VARIANT vg; tt_VariantInit(&vg);
-        { tt::AppCall app; ghr = other->Get((LPCWSTR)u"__GENUS", 0, &vg, nullptr, nullptr); }
+        ghr = wmi_guest_get(other, u"__GENUS", &vg);
         if (SUCCEEDED(ghr)) {
             bool match_g = (vg.vt != VT_I4) || (vg.lVal == my_genus);
             tt_VariantClear(&vg);
             if (!match_g) return WBEM_S_DIFFERENT;
         }
         VARIANT vp; tt_VariantInit(&vp);
-        { tt::AppCall app; ghr = other->Get((LPCWSTR)u"__PROPERTY_COUNT", 0, &vp, nullptr, nullptr); }
+        ghr = wmi_guest_get(other, u"__PROPERTY_COUNT", &vp);
         if (SUCCEEDED(ghr)) {
             bool match_c = (vp.vt != VT_I4) || ((size_t)vp.lVal == my_props.size());
             tt_VariantClear(&vp);
@@ -3567,8 +3658,7 @@ public:
         for (const prop_snap &ps : my_props) {
             prop tmp = { ps.name, ps.cim, ps.s, ps.n, ps.null, ps.d, {}, 0, false, ps.bytes, ps.i32s, ps.strs };
             VARIANT ov; tt_VariantInit(&ov);
-            std::u16string pn = u16(ps.name);
-            { tt::AppCall app; ghr = other->Get((LPCWSTR)pn.c_str(), 0, &ov, nullptr, nullptr); }
+            ghr = wmi_guest_get_u8(other, ps.name, &ov);
             if (FAILED(ghr)) return WBEM_S_DIFFERENT;
             VARIANT mv; fill_variant(tmp, &mv);
             bool same = (mv.vt == ov.vt);
@@ -3888,7 +3978,10 @@ public:
     {
         if (flags != 0) return WBEM_E_INVALID_PARAMETER;
         lock_obj();
-        user_owner_ = pthread_self();
+        pthread_t me = pthread_self();
+        if (user_locks_ > 0 && !pthread_equal(user_owner_, me)) user_locks_ = 0;
+        user_owner_ = me;
+        user_owner_tid_ = tt_current()->tid;
         user_locks_++;
         unlock_obj();
         return S_OK;
@@ -3901,7 +3994,10 @@ public:
             pthread_mutex_unlock(&lock_);
             return WBEM_E_FAILED;
         }
-        if (--user_locks_ == 0) pthread_cond_broadcast(&user_cv_);
+        if (--user_locks_ == 0) {
+            user_owner_tid_ = 0;
+            pthread_cond_broadcast(&user_cv_);
+        }
         pthread_mutex_unlock(&lock_);
         return S_OK;
     }
@@ -4136,8 +4232,11 @@ public:
         if (!copy || !tt_mem_writable(copy, sizeof(*copy))) return E_INVALIDARG;
         *copy = nullptr;
         if (!proxy || !tt_probe_com_iface(proxy, 3, true)) return E_INVALIDARG;
-        { tt::AppCall app; proxy->AddRef(); }
-        *copy = proxy;
+        if (!tt::com_addref_safe(proxy)) return E_INVALIDARG;
+        if (!tt_poke(copy, proxy)) {
+            tt::com_release_safe(proxy);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
 };
@@ -5228,8 +5327,7 @@ public:
                 if (in_params) {
                     VARIANT sv;
                     tt_VariantInit(&sv);
-                    HRESULT ghr;
-                    { tt::AppCall app; ghr = in_params->Get((const WCHAR *)u"StartMode", 0, &sv, nullptr, nullptr); }
+                    HRESULT ghr = wmi_guest_get(in_params, u"StartMode", &sv);
                     if (SUCCEEDED(ghr) && sv.vt == VT_BSTR && sv.bstrVal)
                         smode = u8(sv.bstrVal);
                     tt_VariantClear(&sv);
@@ -5268,18 +5366,18 @@ public:
                 VARIANT v;
                 HRESULT ghr;
                 tt_VariantInit(&v);
-                { tt::AppCall app; ghr = in_params->Get((const WCHAR *)u"hDefKey", 0, &v, nullptr, nullptr); }
+                ghr = wmi_guest_get(in_params, u"hDefKey", &v);
                 if (SUCCEEDED(ghr)) {
                     if (v.vt == VT_I4 || v.vt == VT_UI4) hdef = (uint32_t)v.ulVal;
                 }
                 tt_VariantClear(&v);
                 tt_VariantInit(&v);
-                { tt::AppCall app; ghr = in_params->Get((const WCHAR *)u"sSubKeyName", 0, &v, nullptr, nullptr); }
+                ghr = wmi_guest_get(in_params, u"sSubKeyName", &v);
                 if (SUCCEEDED(ghr) && v.vt == VT_BSTR && v.bstrVal)
                     subkey.assign((const char16_t *)v.bstrVal);
                 tt_VariantClear(&v);
                 tt_VariantInit(&v);
-                { tt::AppCall app; ghr = in_params->Get((const WCHAR *)u"sValueName", 0, &v, nullptr, nullptr); }
+                ghr = wmi_guest_get(in_params, u"sValueName", &v);
                 if (SUCCEEDED(ghr) && v.vt == VT_BSTR && v.bstrVal)
                     valname.assign((const char16_t *)v.bstrVal);
                 tt_VariantClear(&v);
@@ -5287,9 +5385,8 @@ public:
             DWORD view = 0;   /* the half of the registry the caller asked for (__ProviderArchitecture); else the program's */
             if (ctx && tt_probe_com_iface(ctx, 10, true)) {
                 VARIANT v;
-                HRESULT ghr;
                 tt_VariantInit(&v);
-                { tt::AppCall app; ghr = ctx->GetValue((const WCHAR *)u"__ProviderArchitecture", 0, &v); }
+                HRESULT ghr = wmi_guest_ctx_get(ctx, u"__ProviderArchitecture", &v);
                 if (SUCCEEDED(ghr) && (v.vt == VT_I4 || v.vt == VT_UI4)) view = v.ulVal == 32 ? 0x200 /* KEY_WOW64_32KEY */ : v.ulVal == 64 ? 0x100 /* KEY_WOW64_64KEY */ : 0;
                 tt_VariantClear(&v);
             }
@@ -5315,8 +5412,7 @@ public:
                 bool has_val = false;
                 if (rc == 0 && in_params) {
                     VARIANT v; tt_VariantInit(&v);
-                    HRESULT ghr;
-                    { tt::AppCall app; ghr = in_params->Get((const WCHAR *)u"sValue", 0, &v, nullptr, nullptr); }
+                    HRESULT ghr = wmi_guest_get(in_params, u"sValue", &v);
                     if (SUCCEEDED(ghr) && v.vt == VT_BSTR) {
                         if (v.bstrVal) sval.assign((const char16_t *)v.bstrVal);
                         has_val = true;
@@ -5344,8 +5440,7 @@ public:
                 bool has_val = false;
                 if (rc == 0 && in_params) {
                     VARIANT v; tt_VariantInit(&v);
-                    HRESULT ghr;
-                    { tt::AppCall app; ghr = in_params->Get((const WCHAR *)u"uValue", 0, &v, nullptr, nullptr); }
+                    HRESULT ghr = wmi_guest_get(in_params, u"uValue", &v);
                     if (SUCCEEDED(ghr)) {
                         if (v.vt == VT_I4 || v.vt == VT_INT) { uv = (uint32_t)v.lVal; has_val = true; }
                         else if (v.vt == VT_UI4 || v.vt == VT_UINT) { uv = (uint32_t)v.ulVal; has_val = true; }
@@ -5390,9 +5485,7 @@ public:
                 bool has_val = false;
                 if (rc == 0 && in_params) {
                     VARIANT v; tt_VariantInit(&v);
-                    HRESULT ghr;
-                    const WCHAR *pn = is_bin ? (const WCHAR *)u"uValue" : (const WCHAR *)u"sValue";
-                    { tt::AppCall app; ghr = in_params->Get(pn, 0, &v, nullptr, nullptr); }
+                    HRESULT ghr = is_bin ? wmi_guest_get(in_params, u"uValue", &v) : wmi_guest_get(in_params, u"sValue", &v);
                     if (SUCCEEDED(ghr) && (v.vt & VT_ARRAY) && v.parray) {
                         LONG cim = is_bin ? (CIM_UINT8 | CIM_FLAG_ARRAY) : (CIM_STRING | CIM_FLAG_ARRAY);
                         if (prop_from_variant(vp, &v, cim) && !vp.null) has_val = true;
@@ -5439,8 +5532,7 @@ public:
                 DWORD req = 3u /* KEY_QUERY_VALUE | KEY_SET_VALUE */;
                 if (in_params) {
                     VARIANT v; tt_VariantInit(&v);
-                    HRESULT ghr;
-                    { tt::AppCall app; ghr = in_params->Get((const WCHAR *)u"uRequired", 0, &v, nullptr, nullptr); }
+                    HRESULT ghr = wmi_guest_get(in_params, u"uRequired", &v);
                     if (SUCCEEDED(ghr) && (v.vt == VT_I4 || v.vt == VT_UI4)) req = (DWORD)v.ulVal;
                     tt_VariantClear(&v);
                 }
@@ -5637,8 +5729,7 @@ public:
                 LONG rc = 0;
                 VARIANT v;
                 tt_VariantInit(&v);
-                HRESULT ghr;
-                { tt::AppCall app; ghr = in_params->Get((const WCHAR *)u"Drive", 0, &v, nullptr, nullptr); }
+                HRESULT ghr = wmi_guest_get(in_params, u"Drive", &v);
                 if (SUCCEEDED(ghr) && v.vt != VT_NULL && v.vt != VT_EMPTY) {
                     size_t dlen = 0;
                     if (v.vt != VT_BSTR) {
@@ -5671,14 +5762,14 @@ public:
                 VARIANT v;
                 HRESULT ghr;
                 tt_VariantInit(&v);
-                { tt::AppCall app; ghr = in_params->Get((const WCHAR *)u"CommandLine", 0, &v, nullptr, nullptr); }
+                ghr = wmi_guest_get(in_params, u"CommandLine", &v);
                 if (SUCCEEDED(ghr) && v.vt == VT_BSTR && v.bstrVal && v.bstrVal[0]) {
                     cmd.assign((const char16_t *)v.bstrVal);
                     has_cmd = true;
                 }
                 tt_VariantClear(&v);
                 tt_VariantInit(&v);
-                { tt::AppCall app; ghr = in_params->Get((const WCHAR *)u"CurrentDirectory", 0, &v, nullptr, nullptr); }
+                ghr = wmi_guest_get(in_params, u"CurrentDirectory", &v);
                 if (SUCCEEDED(ghr) && v.vt == VT_BSTR && v.bstrVal && v.bstrVal[0]) {
                     dir.assign((const char16_t *)v.bstrVal);
                     has_dir = true;
@@ -5792,8 +5883,7 @@ public:
             VARIANT v;
             if (in_params) {
                 tt_VariantInit(&v);
-                HRESULT ghr;
-                { tt::AppCall app; ghr = in_params->Get((const WCHAR *)u"Reason", 0, &v, nullptr, nullptr); }
+                HRESULT ghr = wmi_guest_get(in_params, u"Reason", &v);
                 if (SUCCEEDED(ghr)) {
                     if (v.vt == VT_I4 || v.vt == VT_UI4) reason = (DWORD)v.ulVal;
                 }
@@ -5870,9 +5960,16 @@ public:
 
 class SinkStub final : public tt::Com<SinkStub, IWbemObjectSink> {
     IWbemObjectSink *inner_;
+    explicit SinkStub(IWbemObjectSink *owned) : inner_(owned) {}
 public:
-    explicit SinkStub(IWbemObjectSink *s) : inner_(s) { { tt::AppCall app; inner_->AddRef(); } }
-    ~SinkStub() { if (tt_probe_com_iface(inner_, 3, true)) { tt::AppCall app; inner_->Release(); } }
+    static SinkStub *create(IWbemObjectSink *s)
+    {
+        if (!s || !tt::com_addref_safe(s)) return nullptr;
+        auto *ss = new (std::nothrow) SinkStub(s);
+        if (!ss) tt::com_release_safe(s);
+        return ss;
+    }
+    ~SinkStub() { tt::com_release_safe(inner_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemObjectSink }); }
     HRESULT WINAPI Indicate(LONG count, IWbemClassObject **objs) override
     {
@@ -5903,16 +6000,22 @@ public:
         HRESULT qhr;
         { tt::AppCall app; qhr = object->QueryInterface(IID_IWbemObjectSink, (void **)&sink); }
         if (SUCCEEDED(qhr) && sink) {
-            if (!tt_probe_com_iface(sink, 5, true)) {
-                if (tt_probe_com_iface(sink, 3, true)) { tt::AppCall app; sink->Release(); }
-                return WBEM_E_INVALID_PARAMETER;
-            }
-            *stub = new (std::nothrow) SinkStub(sink);
-            { tt::AppCall app; sink->Release(); }
-            return *stub ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            tt::CallRefs refs;
+            refs.hold(sink, [](void *p) { tt::com_release_safe(static_cast<IWbemObjectSink *>(p)); });
+            if (!tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
+            SinkStub *ss = SinkStub::create(sink);
+            if (!ss) return WBEM_E_OUT_OF_MEMORY;
+            refs.hold(ss);
+            refs.undo(sink);
+            if (!tt_poke(stub, static_cast<tt::IUnknown *>(ss))) return WBEM_E_INVALID_PARAMETER;
+            refs.give(ss);
+            return S_OK;
         }
-        { tt::AppCall app; object->AddRef(); }
-        *stub = object;
+        if (!tt::com_addref_safe(object)) return WBEM_E_INVALID_PARAMETER;
+        if (!tt_poke(stub, object)) {
+            tt::com_release_safe(object);
+            return WBEM_E_INVALID_PARAMETER;
+        }
         return S_OK;
     }
     HRESULT WINAPI CreateSinkStub(IWbemObjectSink *sink, DWORD flags, LPCWSTR reserved, IWbemObjectSink **stub) override
@@ -5921,8 +6024,13 @@ public:
         if (!stub || !tt_mem_writable(stub, sizeof(*stub))) return WBEM_E_INVALID_PARAMETER;
         *stub = nullptr;
         if (!sink || !tt_probe_com_iface(sink, 5, true) || reserved != nullptr) return WBEM_E_INVALID_PARAMETER;
-        *stub = new (std::nothrow) SinkStub(sink);
-        return *stub ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        SinkStub *ss = SinkStub::create(sink);
+        if (!ss) return WBEM_E_OUT_OF_MEMORY;
+        if (!tt_poke(stub, static_cast<IWbemObjectSink *>(ss))) {
+            ss->Release();
+            return WBEM_E_INVALID_PARAMETER;
+        }
+        return S_OK;
     }
 };
 
@@ -5933,19 +6041,21 @@ template <class T> struct WmiBox {
     LONG refs;
     static WmiBox *make(T *obj)
     {
-        if (!obj) return nullptr;
+        if (!obj || !tt::com_addref_safe(obj)) return nullptr;
         WmiBox *b = new (std::nothrow) WmiBox{ obj, 1 };
-        if (b) { tt::AppCall app; obj->AddRef(); }
+        if (!b) tt::com_release_safe(obj);
         return b;
     }
     void retain() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (p && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; p->Release(); }
+            T *old = p;
             delete this;
+            if (!tt_unwind_ending) tt::com_release_safe(old);
         }
     }
+    static void drop_fn(void *x) { if (x && !tt_unwind_ending) static_cast<WmiBox *>(x)->release(); }
 };
 
 class HiPerfEnum final : public tt::Com<HiPerfEnum, IWbemHiPerfEnum> {
@@ -5967,37 +6077,67 @@ public:
         if (count && (!tt_mem_readable(ids, (size_t)count * sizeof(LONG)) ||
                       !tt_mem_readable(objs, (size_t)count * sizeof(IWbemObjectAccess *))))
             return WBEM_E_INVALID_PARAMETER;
-        std::vector<LONG> local_ids;
-        std::vector<IWbemObjectAccess *> local_objs;
+        SelfPin<HiPerfEnum> self_pin(this);
+        struct AddState {
+            std::vector<LONG> ids;
+            std::vector<IWbemObjectAccess *> objs;
+            std::vector<WmiBox<IWbemObjectAccess> *> boxes;
+            static void cleanup(void *p)
+            {
+                auto *st = static_cast<AddState *>(p);
+                if (!st) return;
+                if (!tt_unwind_ending) {
+                    while (!st->boxes.empty()) {
+                        auto *b = st->boxes.back();
+                        st->boxes.pop_back();
+                        if (b) b->release();
+                    }
+                }
+                delete st;
+            }
+        };
+        auto *st = new (std::nothrow) AddState();
+        if (!st) return E_OUTOFMEMORY;
+        tt::UnwindUndo st_undo(st, AddState::cleanup);
         if (count) {
-            local_ids.assign(ids, ids + count);
-            local_objs.assign(objs, objs + count);
+            st->ids.assign(ids, ids + count);
+            st->objs.assign(objs, objs + count);
         }
         for (ULONG i = 0; i < count; i++) {
-            if (!local_objs[i] || !tt_probe_com_iface(local_objs[i], 3, true)) return WBEM_E_INVALID_PARAMETER;
+            if (!st->objs[i] || !tt_probe_com_iface(st->objs[i], 3, true)) {
+                st_undo.end();
+                AddState::cleanup(st);
+                return WBEM_E_INVALID_PARAMETER;
+            }
         }
-        std::vector<WmiBox<IWbemObjectAccess> *> boxes;
-        boxes.reserve(count);
+        st->boxes.reserve(count);
         for (ULONG i = 0; i < count; i++) {
-            WmiBox<IWbemObjectAccess> *b = WmiBox<IWbemObjectAccess>::make(local_objs[i]);
+            WmiBox<IWbemObjectAccess> *b = WmiBox<IWbemObjectAccess>::make(st->objs[i]);
             if (!b) {
-                for (auto *x : boxes) x->release();
+                st_undo.end();
+                AddState::cleanup(st);
                 return E_OUTOFMEMORY;
             }
-            boxes.push_back(b);
+            st->boxes.push_back(b);
         }
         HRESULT hr = S_OK;
-        ULONG added = 0;
         pthread_mutex_lock(&lock_);
         for (ULONG i = 0; i < count; i++) {
             bool dup = false;
-            for (const auto &it : items_) if (it.id == local_ids[i]) { dup = true; break; }
+            for (const auto &it : items_) if (it.id == st->ids[i]) { dup = true; break; }
             if (dup) { hr = WBEM_E_FAILED; break; }
-            items_.push_back({ local_ids[i], boxes[i] });
-            added++;
+            items_.push_back({ st->ids[i], st->boxes[i] });
+            st->boxes[i] = nullptr;
         }
         pthread_mutex_unlock(&lock_);
-        for (ULONG i = added; i < count; i++) boxes[i]->release();
+        while (!st->boxes.empty()) {
+            auto *b = st->boxes.back();
+            st->boxes.pop_back();
+            if (b) b->release();
+        }
+        st_undo.back();
+        st_undo.end();
+        delete st;
         return hr;
     }
     HRESULT WINAPI RemoveObjects(LONG flags, ULONG count, LONG *ids) override
@@ -6022,27 +6162,50 @@ public:
     {
         if (flags != 0 || !returned || !tt_mem_writable(returned, sizeof(*returned)) || (count && !objs))
             return WBEM_E_INVALID_PARAMETER;
-        std::vector<WmiBox<IWbemObjectAccess> *> snap;
+        auto *snap = new (std::nothrow) std::vector<WmiBox<IWbemObjectAccess> *>();
+        if (!snap) return E_OUTOFMEMORY;
+        auto drop_snap = [](void *p) {
+            auto *v = static_cast<std::vector<WmiBox<IWbemObjectAccess> *> *>(p);
+            if (!v) return;
+            if (!tt_unwind_ending) {
+                while (!v->empty()) { auto *b = v->back(); v->pop_back(); if (b) b->release(); }
+            }
+            delete v;
+        };
+        tt::UnwindUndo snap_undo(snap, drop_snap);
         ULONG n = 0;
         pthread_mutex_lock(&lock_);
         n = (ULONG)items_.size();
         if (count >= n) {
-            snap.reserve(n);
-            for (ULONG i = 0; i < n; i++) { items_[i].obj->retain(); snap.push_back(items_[i].obj); }
+            snap->reserve(n);
+            for (ULONG i = 0; i < n; i++) { items_[i].obj->retain(); snap->push_back(items_[i].obj); }
         }
         pthread_mutex_unlock(&lock_);
         *returned = n;
-        if (count < n) return WBEM_E_BUFFER_TOO_SMALL;
+        if (count < n) { snap_undo.end(); delete snap; return WBEM_E_BUFFER_TOO_SMALL; }
         if (n && !tt_mem_writable(objs, (size_t)n * sizeof(*objs))) {
-            for (auto *b : snap) b->release();
+            snap_undo.end();
+            drop_snap(snap);
             return WBEM_E_INVALID_PARAMETER;
         }
+        HRESULT hr = S_OK;
         for (ULONG i = 0; i < n; i++) {
-            if (tt_probe_com_iface(snap[i]->p, 3, true)) { tt::AppCall app; snap[i]->p->AddRef(); }
-            objs[i] = snap[i]->p;
-            snap[i]->release();
+            auto *b = (*snap)[i];
+            (*snap)[i] = nullptr;
+            IWbemObjectAccess *raw = b->p;
+            tt::com_addref_safe(raw);
+            if (!tt_poke(&objs[i], raw)) {
+                tt::com_release_safe(raw);
+                b->release();
+                hr = WBEM_E_INVALID_PARAMETER;
+                break;
+            }
+            b->release();
         }
-        return S_OK;
+        snap_undo.back();
+        snap_undo.end();
+        drop_snap(snap);
+        return hr;
     }
     HRESULT WINAPI RemoveAll(LONG flags) override
     {
@@ -6091,16 +6254,16 @@ class Refresher final : public tt::Com<Refresher, IWbemRefresher> {
     static HRESULT populate_hiperf(IWbemServices *ns, const std::u16string &cls, HiPerfEnum *he)
     {
         if (!ns || !tt_probe_com_iface(ns, 19, true)) return WBEM_E_INVALID_PARAMETER;
+        tt::CallRefs refs;
         IEnumWbemClassObject *e = nullptr;
         BSTR bcls = bstr(cls);
+        if (bcls) refs.hold(bcls, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
         HRESULT hr;
         { tt::AppCall app; hr = ns->CreateInstanceEnum(bcls, 0, nullptr, &e); }
-        tt_SysFreeString(bcls);
+        if (bcls) refs.undo(bcls);
         if (FAILED(hr) || !e) return FAILED(hr) ? hr : WBEM_E_FAILED;
-        if (!tt_probe_com_iface(e, 5, true)) {
-            if (tt_probe_com_iface(e, 3, true)) { tt::AppCall app; e->Release(); }
-            return WBEM_E_FAILED;
-        }
+        refs.hold(e, [](void *p) { tt::com_release_safe(static_cast<IEnumWbemClassObject *>(p)); });
+        if (!tt_probe_com_iface(e, 5, true)) return WBEM_E_FAILED;
         he->RemoveAll(0);
         LONG idx = 1;
         for (;;) {
@@ -6108,21 +6271,23 @@ class Refresher final : public tt::Com<Refresher, IWbemRefresher> {
             HRESULT nhr;
             { tt::AppCall app; nhr = e->Next(0, 1, &co, &got); }
             if (FAILED(nhr) || got == 0 || !co) break;
+            refs.hold(co, [](void *p) { tt::com_release_safe(static_cast<IWbemClassObject *>(p)); });
             if (!tt_probe_com_iface(co, 3, true)) break;
             IWbemObjectAccess *acc = nullptr;
             HRESULT qhr;
             { tt::AppCall app; qhr = co->QueryInterface(IID_IWbemObjectAccess, (void **)&acc); }
             if (SUCCEEDED(qhr) && acc) {
+                refs.hold(acc, [](void *p) { tt::com_release_safe(static_cast<IWbemObjectAccess *>(p)); });
                 if (tt_probe_com_iface(acc, 3, true)) {
                     LONG id = idx++;
                     he->AddObjects(0, 1, &id, &acc);
-                    { tt::AppCall app; acc->Release(); }
                 }
+                refs.undo(acc);
             }
-            { tt::AppCall app; co->Release(); }
+            refs.undo(co);
             if (nhr == WBEM_S_FALSE) break;
         }
-        { tt::AppCall app; e->Release(); }
+        refs.undo(e);
         return S_OK;
     }
 
@@ -6156,35 +6321,47 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(*out))) return WBEM_E_INVALID_PARAMETER;
         *out = nullptr;
         if (id && !tt_mem_writable(id, sizeof(*id))) return WBEM_E_INVALID_PARAMETER;
-        std::u16string spath;
-        if (!ns || !tt_probe_com_iface(ns, 7, true) || !path || !tt_read_guest_wstr(path, spath) || spath.empty())
+        SelfPin<Refresher> self_pin(this);
+        tt::CallRefs refs;
+        auto *spath = new (std::nothrow) std::u16string();
+        if (!spath) return E_OUTOFMEMORY;
+        refs.hold(spath, [](void *p) { delete static_cast<std::u16string *>(p); });
+        if (!ns || !tt_probe_com_iface(ns, 7, true) || !path || !tt_read_guest_wstr(path, *spath) || spath->empty())
             return WBEM_E_INVALID_PARAMETER;
         if (ctx && !tt_probe_com_iface(ctx, 3, true)) return WBEM_E_INVALID_PARAMETER;
-        BSTR bp = bstr(spath);
+        BSTR bp = bstr(*spath);
+        if (bp) refs.hold(bp, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
         IWbemClassObject *co = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = ns->GetObject(bp, 0, ctx, &co, nullptr); }
-        tt_SysFreeString(bp);
+        if (bp) refs.undo(bp);
         if (FAILED(hr) || !co) return FAILED(hr) ? hr : WBEM_E_NOT_FOUND;
-        if (!tt_probe_com_iface(co, 6, true)) {
-            if (tt_probe_com_iface(co, 3, true)) { tt::AppCall app; co->Release(); }
-            return WBEM_E_FAILED;
-        }
+        refs.hold(co, [](void *p) { tt::com_release_safe(static_cast<IWbemClassObject *>(p)); });
+        if (!tt_probe_com_iface(co, 6, true)) return WBEM_E_FAILED;
         auto *ns_box = WmiBox<IWbemServices>::make(ns);
+        if (!ns_box) return E_OUTOFMEMORY;
+        refs.hold(ns_box, WmiBox<IWbemServices>::drop_fn);
         auto *co_box = WmiBox<IWbemClassObject>::make(co);
-        if (!ns_box || !co_box) {
-            if (ns_box) ns_box->release();
-            if (co_box) co_box->release();
-            { tt::AppCall app; co->Release(); }
-            return E_OUTOFMEMORY;
+        if (!co_box) return E_OUTOFMEMORY;
+        refs.hold(co_box, WmiBox<IWbemClassObject>::drop_fn);
+        bool ok = false;
+        {
+            tt::ScopedLock l(lock_);
+            LONG new_id = next_id_;
+            if (tt_poke(out, co)) {
+                if (!id || tt_poke(id, new_id)) {
+                    next_id_ = new_id + 1;
+                    objs_.push_back({ new_id, ns_box, std::move(*spath), co_box });
+                    refs.give(co_box);
+                    refs.give(ns_box);
+                    refs.give(co);
+                    ok = true;
+                } else {
+                    tt_poke(out, (IWbemClassObject *)nullptr);
+                }
+            }
         }
-        pthread_mutex_lock(&lock_);
-        LONG new_id = next_id_++;
-        objs_.push_back({ new_id, ns_box, std::move(spath), co_box });
-        pthread_mutex_unlock(&lock_);
-        *out = co;
-        if (id) *id = new_id;
-        return S_OK;
+        return ok ? S_OK : WBEM_E_INVALID_PARAMETER;
     }
 
     HRESULT add_object_by_template(IWbemServices *ns, IWbemClassObject *tmpl, LONG flags, IWbemContext *ctx, IWbemClassObject **out, LONG *id)
@@ -6195,38 +6372,48 @@ public:
         if (!ns || !tt_probe_com_iface(ns, 7, true) || !tmpl || !tt_probe_com_iface(tmpl, 13, true))
             return WBEM_E_INVALID_PARAMETER;
         if (ctx && !tt_probe_com_iface(ctx, 3, true)) return WBEM_E_INVALID_PARAMETER;
-        VARIANT rp; tt_VariantInit(&rp);
-        HRESULT hr;
-        { tt::AppCall app; hr = tmpl->Get((LPCWSTR)u"__RELPATH", 0, &rp, nullptr, nullptr); }
-        if (SUCCEEDED(hr) && rp.vt == VT_BSTR && rp.bstrVal && *rp.bstrVal) {
-            hr = add_object_by_path(ns, rp.bstrVal, flags, ctx, out, id);
-            tt_VariantClear(&rp);
+        SelfPin<Refresher> self_pin(this);
+        tt::CallRefs refs;
+        auto *rp = new (std::nothrow) VARIANT();
+        if (!rp) return E_OUTOFMEMORY;
+        tt_VariantInit(rp);
+        refs.hold(rp, [](void *p) { auto *v = static_cast<VARIANT *>(p); tt_VariantClear(v); delete v; });
+        HRESULT hr = wmi_guest_get(tmpl, u"__RELPATH", rp);
+        if (SUCCEEDED(hr) && rp->vt == VT_BSTR && rp->bstrVal && *rp->bstrVal) {
+            hr = add_object_by_path(ns, rp->bstrVal, flags, ctx, out, id);
             return hr;
         }
-        tt_VariantClear(&rp);
+        refs.undo(rp);
         /* fallback: clone template directly */
         IWbemClassObject *clone = nullptr;
         { tt::AppCall app; hr = tmpl->Clone(&clone); }
         if (FAILED(hr) || !clone) return FAILED(hr) ? hr : WBEM_E_FAILED;
-        if (!tt_probe_com_iface(clone, 6, true)) {
-            if (tt_probe_com_iface(clone, 3, true)) { tt::AppCall app; clone->Release(); }
-            return WBEM_E_FAILED;
-        }
+        refs.hold(clone, [](void *p) { tt::com_release_safe(static_cast<IWbemClassObject *>(p)); });
+        if (!tt_probe_com_iface(clone, 6, true)) return WBEM_E_FAILED;
         auto *ns_box = WmiBox<IWbemServices>::make(ns);
+        if (!ns_box) return E_OUTOFMEMORY;
+        refs.hold(ns_box, WmiBox<IWbemServices>::drop_fn);
         auto *cl_box = WmiBox<IWbemClassObject>::make(clone);
-        if (!ns_box || !cl_box) {
-            if (ns_box) ns_box->release();
-            if (cl_box) cl_box->release();
-            { tt::AppCall app; clone->Release(); }
-            return E_OUTOFMEMORY;
+        if (!cl_box) return E_OUTOFMEMORY;
+        refs.hold(cl_box, WmiBox<IWbemClassObject>::drop_fn);
+        bool ok = false;
+        {
+            tt::ScopedLock l(lock_);
+            LONG new_id = next_id_;
+            if (tt_poke(out, clone)) {
+                if (!id || tt_poke(id, new_id)) {
+                    next_id_ = new_id + 1;
+                    objs_.push_back({ new_id, ns_box, u"", cl_box });
+                    refs.give(cl_box);
+                    refs.give(ns_box);
+                    refs.give(clone);
+                    ok = true;
+                } else {
+                    tt_poke(out, (IWbemClassObject *)nullptr);
+                }
+            }
         }
-        pthread_mutex_lock(&lock_);
-        LONG new_id = next_id_++;
-        objs_.push_back({ new_id, ns_box, u"", cl_box });
-        pthread_mutex_unlock(&lock_);
-        *out = clone;
-        if (id) *id = new_id;
-        return S_OK;
+        return ok ? S_OK : WBEM_E_INVALID_PARAMETER;
     }
 
     HRESULT add_refresher(IWbemRefresher *child, LONG flags, LONG *id)
@@ -6235,14 +6422,23 @@ public:
         if (id && !tt_mem_writable(id, sizeof(*id))) return WBEM_E_INVALID_PARAMETER;
         if (!child || child == static_cast<IWbemRefresher *>(this) || !tt_probe_com_iface(child, 4, true))
             return WBEM_E_INVALID_PARAMETER;
+        SelfPin<Refresher> self_pin(this);
+        tt::CallRefs refs;
         auto *ch_box = WmiBox<IWbemRefresher>::make(child);
         if (!ch_box) return E_OUTOFMEMORY;
-        pthread_mutex_lock(&lock_);
-        LONG new_id = next_id_++;
-        children_.push_back({ new_id, ch_box });
-        pthread_mutex_unlock(&lock_);
-        if (id) *id = new_id;
-        return S_OK;
+        refs.hold(ch_box, WmiBox<IWbemRefresher>::drop_fn);
+        bool ok = false;
+        {
+            tt::ScopedLock l(lock_);
+            LONG new_id = next_id_;
+            if (!id || tt_poke(id, new_id)) {
+                next_id_ = new_id + 1;
+                children_.push_back({ new_id, ch_box });
+                refs.give(ch_box);
+                ok = true;
+            }
+        }
+        return ok ? S_OK : WBEM_E_INVALID_PARAMETER;
     }
 
     HRESULT add_enum(IWbemServices *ns, LPCWSTR cls, LONG flags, IWbemContext *ctx, IWbemHiPerfEnum **out, LONG *id)
@@ -6251,29 +6447,43 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(*out))) return WBEM_E_INVALID_PARAMETER;
         *out = nullptr;
         if (id && !tt_mem_writable(id, sizeof(*id))) return WBEM_E_INVALID_PARAMETER;
-        std::u16string scls;
-        if (!ns || !tt_probe_com_iface(ns, 19, true) || !cls || !tt_read_guest_wstr(cls, scls) || scls.empty())
+        SelfPin<Refresher> self_pin(this);
+        tt::CallRefs refs;
+        auto *scls = new (std::nothrow) std::u16string();
+        if (!scls) return E_OUTOFMEMORY;
+        refs.hold(scls, [](void *p) { delete static_cast<std::u16string *>(p); });
+        if (!ns || !tt_probe_com_iface(ns, 19, true) || !cls || !tt_read_guest_wstr(cls, *scls) || scls->empty())
             return WBEM_E_INVALID_PARAMETER;
         if (ctx && !tt_probe_com_iface(ctx, 3, true)) return WBEM_E_INVALID_PARAMETER;
         HiPerfEnum *he = new (std::nothrow) HiPerfEnum();
         if (!he) return E_OUTOFMEMORY;
-        HRESULT hr = populate_hiperf(ns, scls, he);
-        if (FAILED(hr)) { he->Release(); return hr; }
+        refs.hold(he);
+        HRESULT hr = populate_hiperf(ns, *scls, he);
+        if (FAILED(hr)) return hr;
         auto *ns_box = WmiBox<IWbemServices>::make(ns);
+        if (!ns_box) return E_OUTOFMEMORY;
+        refs.hold(ns_box, WmiBox<IWbemServices>::drop_fn);
         auto *en_box = WmiBox<HiPerfEnum>::make(he);
-        if (!ns_box || !en_box) {
-            if (ns_box) ns_box->release();
-            if (en_box) en_box->release();
-            he->Release();
-            return E_OUTOFMEMORY;
+        if (!en_box) return E_OUTOFMEMORY;
+        refs.hold(en_box, WmiBox<HiPerfEnum>::drop_fn);
+        bool ok = false;
+        {
+            tt::ScopedLock l(lock_);
+            LONG new_id = next_id_;
+            if (tt_poke(out, static_cast<IWbemHiPerfEnum *>(he))) {
+                if (!id || tt_poke(id, new_id)) {
+                    next_id_ = new_id + 1;
+                    enums_.push_back({ new_id, ns_box, std::move(*scls), en_box });
+                    refs.give(en_box);
+                    refs.give(ns_box);
+                    refs.give(he);
+                    ok = true;
+                } else {
+                    tt_poke(out, (IWbemHiPerfEnum *)nullptr);
+                }
+            }
         }
-        pthread_mutex_lock(&lock_);
-        LONG new_id = next_id_++;
-        enums_.push_back({ new_id, ns_box, std::move(scls), en_box });
-        pthread_mutex_unlock(&lock_);
-        *out = he;
-        if (id) *id = new_id;
-        return S_OK;
+        return ok ? S_OK : WBEM_E_INVALID_PARAMETER;
     }
 
     HRESULT remove_item(LONG id, LONG flags)

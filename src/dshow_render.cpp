@@ -1155,6 +1155,16 @@ public:
             return true;
         }
     };
+    struct UnwindFrameRef {
+        FrameRef r;
+        tt::UnwindUndo u;
+        static void drop_fn(void *p) { if (p) static_cast<FrameBuf *>(p)->unpin(); }
+        __attribute__((always_inline)) UnwindFrameRef() : u(nullptr, drop_fn, true) {}
+        __attribute__((always_inline)) void set(FrameBuf *b) { r.reset(b); u.held(b); }
+        __attribute__((always_inline)) ~UnwindFrameRef() { u.back(); u.end(); }
+        UnwindFrameRef(const UnwindFrameRef &) = delete;
+        UnwindFrameRef &operator=(const UnwindFrameRef &) = delete;
+    };
     pthread_mutex_t frame_lock_ = PTHREAD_MUTEX_INITIALIZER;   /* frame and geometry (not the filter lock: painting) */
     FrameRef frame_;  /* the frame shown, top-down 32 bpp */
     BITMAPINFOHEADER_ raw_bih_ = {};
@@ -2426,7 +2436,7 @@ public:
         if (surf) {
             { tt::AppCall app; static_cast<IVMRSurfaceAllocator7_ *>(a7_box->p)->PrepareSurface(id, surf, 0); }
             VMRPRESENTATIONINFO7_ pi{};
-            FrameRef pixels, raw;
+            UnwindFrameRef pixels, raw;
             GUID raw_sub = {};
             size_t raw_stride = 0;
             LONG fw = 0, fh = 0, raw_src_h = 0;
@@ -2439,16 +2449,17 @@ public:
                 pi.rtEnd = frame_end_;
                 pi.szAspectRatio = { arx_, ary_ };
                 fw = w_; fh = h_;
-                if (!frame_.empty()) pixels = frame_;
+                if (!frame_.empty()) { frame_.b->pin(); pixels.set(frame_.b); }
                 if (!raw_frame_.empty()) {
-                    raw = raw_frame_;
+                    raw_frame_.b->pin();
+                    raw.set(raw_frame_.b);
                     raw_sub = raw_sub_;
                     raw_stride = raw_stride_;
                     raw_src_h = raw_src_h_;
                     raw_bottom_up = raw_bottom_up_;
                 }
             }
-            if (!pixels.empty() || !raw.empty()) {
+            if (!pixels.r.empty() || !raw.r.empty()) {
                 DDSURFACEDESC2_r_ ddsd{};
                 ddsd.dwSize = sizeof(ddsd);
                 HRESULT lhr;
@@ -2469,8 +2480,8 @@ public:
                         LONG dw = (ddsd.dwWidth && (LONG)ddsd.dwWidth < fw) ? (LONG)ddsd.dwWidth : fw;
                         LONG dh = (ddsd.dwHeight && (LONG)ddsd.dwHeight < fh) ? (LONG)ddsd.dwHeight : fh;
                         UINT sh = ddsd.dwHeight ? ddsd.dwHeight : (UINT)dh;
-                        if (can_upload_surface(dfmt, pixels, raw, raw_sub) && dw > 0 && dh > 0)
-                            write_surface_bits((BYTE *)ddsd.lpSurface, (INT)ddsd.lPitch, dfmt, sh, fw, dw, dh, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up);
+                        if (can_upload_surface(dfmt, pixels.r, raw.r, raw_sub) && dw > 0 && dh > 0)
+                            write_surface_bits((BYTE *)ddsd.lpSurface, (INT)ddsd.lPitch, dfmt, sh, fw, dw, dh, pixels.r, raw.r, raw_sub, raw_stride, raw_src_h, raw_bottom_up);
                     }
                     refs.undo(surf);
                 }
@@ -2613,7 +2624,7 @@ public:
         }
         VMR9PresentationInfo pi = {};
         pi.lpSurf = surf;
-        FrameRef pixels, raw;
+        UnwindFrameRef pixels, raw;
         GUID raw_sub = {};
         size_t raw_stride = 0;
         LONG fw = 0, fh = 0, raw_src_h = 0;
@@ -2624,17 +2635,18 @@ public:
             pi.rtStart = frame_start_; pi.rtEnd = frame_end_;
             pi.szAspectRatio = { arx_, ary_ };
             fw = w_; fh = h_;
-            if (!frame_.empty()) pixels = frame_;
+            if (!frame_.empty()) { frame_.b->pin(); pixels.set(frame_.b); }
             if (!raw_frame_.empty()) {
-                raw = raw_frame_;
+                raw_frame_.b->pin();
+                raw.set(raw_frame_.b);
                 raw_sub = raw_sub_;
                 raw_stride = raw_stride_;
                 raw_src_h = raw_src_h_;
                 raw_bottom_up = raw_bottom_up_;
             }
         }
-        if (!pixels.empty() || !raw.empty()) {
-            old_staging = upload(surf, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up, fw, fh);
+        if (!pixels.r.empty() || !raw.r.empty()) {
+            old_staging = upload(surf, pixels.r, raw.r, raw_sub, raw_stride, raw_src_h, raw_bottom_up, fw, fh);
             if (old_staging) refs.hold(old_staging, [](void *x) { tt::com_release_safe(static_cast<IDirect3DSurface9_ *>(x)); });
         }
         if (pres_b) { tt::AppCall app; static_cast<IVMRImagePresenter9_ *>(pres_b->p)->PresentImage(id, &pi); }
@@ -3794,6 +3806,9 @@ HRESULT BasicVideoImpl::GetPreferredAspectRatio(LONG *x, LONG *y)
 HRESULT FilterConfig::SetImageCompositor(tt::IUnknown *c)
 {
     if (!c || !tt_probe_com_iface(c)) return E_POINTER;
+    tt::CallRefs self_pin;
+    r->AddRef();
+    self_pin.hold(r);
     if (!tt::com_addref_safe(c)) return E_POINTER;
     VideoRenderer::ApBox *nb = VideoRenderer::ApBox::adopt(c);
     if (!nb) return E_OUTOFMEMORY;
@@ -4528,6 +4543,9 @@ HRESULT OverlayImpl::Advise(tt::IUnknown *notify, DWORD interests)
     if (window_only()) return E_NOTIMPL;
     if (!notify || !tt_probe_com_iface(notify)) return E_POINTER;
     if (!interests) return E_INVALIDARG;   /* (26100, sweep269) */
+    tt::CallRefs self_pin;
+    r->AddRef();
+    self_pin.hold(r);
     if (!tt::com_addref_safe(notify)) return E_POINTER;
     VideoRenderer::ApBox *nb = VideoRenderer::ApBox::adopt(notify);
     if (!nb) return E_OUTOFMEMORY;
@@ -4719,6 +4737,9 @@ HRESULT VideoRenderer::DDrawVideoStub::SetDirectDraw(void *dd)
 {
     auto *u = static_cast<tt::IUnknown *>(dd);
     if (u && !tt_probe_com_iface(u)) return E_POINTER;
+    tt::CallRefs self_pin;
+    r_->AddRef();
+    self_pin.hold(r_);
     VideoRenderer::ApBox *nb = nullptr;
     if (u) {
         if (!tt::com_addref_safe(u)) return E_POINTER;
@@ -4737,9 +4758,14 @@ HRESULT VideoRenderer::DDrawVideoStub::GetDirectDraw(void **dd)
     VideoRenderer::ApBox *b = nullptr;
     { tt::ScopedLock l(r_->lock_); b = r_->ddv_ddraw_; if (b) b->pin(); }
     if (!b) return S_FALSE;
-    if (!tt::com_addref_safe(b->p)) { b->unpin(); return E_FAIL; }
-    *dd = b->p;
+    tt::UnwindUndo b_undo(b, [](void *p) { if (p && !tt_unwind_ending) static_cast<VideoRenderer::ApBox *>(p)->unpin(); });
+    tt::IUnknown *raw = b->p;
+    bool ok = tt::com_addref_safe(raw);
+    b_undo.back();
+    b_undo.end();
     b->unpin();
+    if (!ok) return E_FAIL;
+    if (!tt_poke(dd, (void *)raw)) { tt::com_release_safe(raw); return E_POINTER; }
     return S_OK;
 }
 HRESULT VideoRenderer::DDrawVideoStub::GetSurfaceType(DWORD *st)
@@ -5080,6 +5106,15 @@ public:
         HRESULT WINAPI GetClassID(GUID *c) override { if (!c) return E_POINTER; *c = r_->clsid_; return S_OK; }
         HRESULT WINAPI InitNew() override { return S_OK; }
         /* the sound device, for the next connection: a device moniker's bag names it (bug: always the default one) */
+        struct PropBagScratch { VARIANT v; WCHAR name[16]; };
+        static PropBagScratch *alloc_prop_scratch(const WCHAR *prop)
+        {
+            auto *sc = static_cast<PropBagScratch *>(tt_heap_alloc(sizeof(PropBagScratch), true));
+            if (!sc) return nullptr;
+            tt_VariantInit(&sc->v);
+            for (size_t i = 0; i < 15 && prop[i]; ++i) sc->name[i] = prop[i];
+            return sc;
+        }
         HRESULT WINAPI Load(IPropertyBag_r_ *bag, void *log) override
         {
             if (!bag) return S_OK;
@@ -5087,13 +5122,17 @@ public:
             tt::CallRefs self_pin;
             r_->AddRef();
             self_pin.hold(r_);
+            PropBagScratch *sc = alloc_prop_scratch(r_->device_property());
+            if (!sc) return E_OUTOFMEMORY;
+            tt::UnwindUndo sc_undo(sc, tt_heap_free);
             GUID guid{};
             UINT id = WAVE_MAPPER_;
-            VARIANT v;
-            tt_VariantInit(&v);
-            v.vt = r_->dsound_ ? VT_BSTR : VT_I4;
+            sc->v.vt = r_->dsound_ ? VT_BSTR : VT_I4;
             HRESULT hr;
-            { tt::AppCall app; hr = bag->Read(r_->device_property(), &v, log); }
+            { tt::AppCall app; hr = bag->Read(sc->name, &sc->v, log); }
+            VARIANT v = sc->v;
+            sc_undo.end();
+            tt_heap_free(sc);
             bool bad = false;
             if (hr >= 0 && r_->dsound_) {
                 std::u16string s;
@@ -5116,20 +5155,24 @@ public:
             tt::CallRefs self_pin;
             r_->AddRef();
             self_pin.hold(r_);
-            VARIANT v;
-            tt_VariantInit(&v);
+            PropBagScratch *sc = alloc_prop_scratch(r_->device_property());
+            if (!sc) return E_OUTOFMEMORY;
+            tt::UnwindUndo sc_undo(sc, tt_heap_free);
             if (r_->dsound_) {
-                v.vt = VT_BSTR;
-                v.bstrVal = tt_SysAllocString((const WCHAR *)tt_guid_format_w(tt::locked_copy(r_->dev_lock_, r_->ds_guid_)).c_str());
-                if (!v.bstrVal) return E_OUTOFMEMORY;
+                sc->v.vt = VT_BSTR;
+                sc->v.bstrVal = tt_SysAllocString((const WCHAR *)tt_guid_format_w(tt::locked_copy(r_->dev_lock_, r_->ds_guid_)).c_str());
+                if (!sc->v.bstrVal) { sc_undo.end(); tt_heap_free(sc); return E_OUTOFMEMORY; }
             } else {
-                v.vt = VT_I4;
-                v.lVal = (LONG)tt::locked_copy(r_->dev_lock_, r_->wave_id_);
+                sc->v.vt = VT_I4;
+                sc->v.lVal = (LONG)tt::locked_copy(r_->dev_lock_, r_->wave_id_);
             }
-            tt::UnwindUndo bstr_undo(r_->dsound_ ? (void *)v.bstrVal : nullptr, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); }, false);
+            tt::UnwindUndo bstr_undo(r_->dsound_ ? (void *)sc->v.bstrVal : nullptr, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); }, false);
             HRESULT hr;
-            { tt::AppCall app; hr = bag->Write(r_->device_property(), &v); }
+            { tt::AppCall app; hr = bag->Write(sc->name, &sc->v); }
+            VARIANT v = sc->v;
             bstr_undo.end();
+            sc_undo.end();
+            tt_heap_free(sc);
             tt_VariantClear(&v);
             return hr;
         }

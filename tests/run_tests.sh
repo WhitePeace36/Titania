@@ -7228,6 +7228,17 @@ run "test_h16_rawcb_1440 (SIB-H16CB2-1/4/5/8, hook-chain ntdll_ldr, H16P-1/2 mis
 run "test_h16op_gpu_1440 (Hunt-16 P6 GPU/Media/Satellites: dstorage/metafile/atom/mfsinks/mfreader/mf_dxva_ifaces/mf_video_classes/chakra SelfPin, post-AppCall tt_poke, NX cb, guest-range ptrs)" "TEST_H16OP_GPU_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16op_gpu_1440.exe
 run "test_h16_p6sat_1440 (Hunt-16 P6B Satellites & Siblings: H16O-6/11/15, SIB-H16P-4/9, SIB-H16CB-18/29, SIB-H16IO-20/28, SIB-H16CB2-17)" "TEST_H16_P6SAT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16_p6sat_1440.exe
 run "test_h16_sib_shl_1440 (Hunt-16 SIB-H16IO-15/22/27, SIB-H16CB-29, H16O-13/14/15: d3d10, dx8vb, shell32_pidl, shell_ext, shell32_ui, amd_adl, amd_gpu, gamingtcui)" "TEST_H16_SIB_SHL_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "rm -rf \"\$D\"" EXIT; mkdir -p "$D/card0/device" && printf "0x1002\n" >"$D/card0/device/vendor" && printf "0x744c\n" >"$D/card0/device/device" && printf "0x030000\n" >"$D/card0/device/class" && env -u PROTON_HIDE_AMD_GPU -u WINE_HIDE_AMD_GPU WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_DRM_ROOT="$D" TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16_sib_shl_1440.exe'
+run "test_h16_sib_mf_1440 (Hunt-16 Sibling Scan WMI/WGI/MF/DShow: SIB-H16CB-7/8/10/13/16/27/28, SIB-H16IO-13/15/24, SIB-H16CB2-12/19)" "TEST_H16_SIB_MF_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$FP 2>/dev/null; command rm -rf \"\$D\"" EXIT; mkdir -p "$D/in" || exit 1; python3 -I -c "
+import os, select, socket, struct, sys, time
+d, is32 = sys.argv[1], bool(sys.argv[2])
+evf = \"iiHHi\" if is32 else \"llHHi\"
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind(f\"{d}/new-event1\"); s.listen(8); s.setblocking(False); os.rename(f\"{d}/new-event1\", f\"{d}/in/event1\")
+hdr = b\"TITANIA-PAD 1\\nname Microsoft X-Box 360 pad\\nid 045e 028e\\nbus 3\\nkey 0x130 0x131 0x133 0x134 0x136 0x137 0x13a 0x13b 0x13c 0x13d 0x13e\\nabs 0 -32768 32767\\nabs 1 -32768 32767\\nabs 3 -32768 32767\\nabs 4 -32768 32767\\nabs 2 0 255\\nabs 5 0 255\\nabs 16 -1 1\\nabs 17 -1 1\\nend\\n\" + struct.pack(evf, 0, 0, 0, 0, 0)
+open(f\"{d}/ready\", \"w\").write(\"ok\")
+conns = []; end = time.time() + 25
+while time.time() < end and not os.path.exists(f\"{d}/done\"):
+ if select.select([s], [], [], 0.01)[0]: c, _ = s.accept(); c.sendall(hdr); conns.append(c)
+" "$D" "'$PAD32'" >/dev/null 2>&1 & FP=$!; i=0; until [ -f "$D/ready" ] || [ $i -ge 200 ]; do sleep 0.02; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D/in" prlimit --core=1 ../titania test_h16_sib_mf_1440.exe; R=$?; touch "$D/done" 2>/dev/null; kill $FP 2>/dev/null; wait $FP 2>/dev/null; exit $R'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

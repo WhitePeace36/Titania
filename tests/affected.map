@@ -15590,3 +15590,12 @@ src/amd_adl.cpp                      ^test_h16_sib_shl_1440\b
 src/amd_gpu.cpp                      ^test_h16_sib_shl_1440\b
 src/gamingtcui.cpp                   ^test_h16_sib_shl_1440\b
 tests/test_h16_sib_shl_1440.c        ^test_h16_sib_shl_1440\b
+src/wmi.cpp                          ^test_h16_sib_mf_1440\b
+src/wgi.cpp                          ^test_h16_sib_mf_1440\b
+src/mfplay.cpp                       ^test_h16_sib_mf_1440\b
+src/mfbuffer.cpp                     ^test_h16_sib_mf_1440\b
+src/mfdxgi.cpp                       ^test_h16_sib_mf_1440\b
+src/mfwriter.cpp                     ^test_h16_sib_mf_1440\b
+src/dshow_base.cpp                   ^test_h16_sib_mf_1440\b
+src/dshow_render.cpp                 ^test_h16_sib_mf_1440\b
+tests/test_h16_sib_mf_1440.c         ^test_h16_sib_mf_1440\b

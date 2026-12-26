@@ -298,6 +298,7 @@ template <class T> class ComRef {
 public:
     ComBox<T> *raw_box() const { return b_; }
     ComBox<T> *take_box() { ComBox<T> *t = b_; b_ = nullptr; return t; }
+    static ComRef from_box(ComBox<T> *b) noexcept { ComRef r; r.b_ = b; return r; }
     ComRef() = default;
     ComRef(const ComRef &o) : b_(o.b_) { if (b_) b_->grab(); }
     ComRef(ComRef &&o) noexcept : b_(o.b_) { o.b_ = nullptr; }
@@ -344,6 +345,63 @@ public:
     explicit operator bool() const { return b_ && b_->ptr; }
     void reset() { if (b_) { ComBox<T> *t = b_; b_ = nullptr; t->drop(); } }
     T *export_ref() const { T *p = get(); if (p) { tt::AppCall app; p->AddRef(); } return p; }
+};
+
+template <class T>
+struct SelfPin {
+    T *self;
+    tt::UnwindUndo undo;
+    static void rel(void *p) { if (p && !tt_unwind_ending) static_cast<T *>(p)->Release(); }
+    __attribute__((always_inline)) explicit SelfPin(T *p) : self(p), undo(nullptr, rel)
+    {
+        self->AddRef();
+        undo.held(self);
+    }
+    __attribute__((always_inline)) ~SelfPin()
+    {
+        undo.back();
+        undo.end();
+        self->Release();
+    }
+    SelfPin(const SelfPin &) = delete;
+    SelfPin &operator=(const SelfPin &) = delete;
+};
+
+template <class T>
+struct ComBoxPin {
+    ComBox<T> *b = nullptr;
+    tt::UnwindUndo undo;
+    static void drop_fn(void *p) { if (p && !tt_unwind_ending) static_cast<ComBox<T> *>(p)->drop(); }
+    __attribute__((always_inline)) ComBoxPin() : undo(nullptr, drop_fn) {}
+    __attribute__((always_inline)) explicit ComBoxPin(ComRef<T> &&r) : b(r.take_box()), undo(b, drop_fn) {}
+    __attribute__((always_inline)) ~ComBoxPin() { reset(); }
+    void take(ComRef<T> &r)
+    {
+        reset();
+        b = r.take_box();
+        undo.held(b);
+    }
+    ComBox<T> *give_box()
+    {
+        ComBox<T> *old = b;
+        b = nullptr;
+        undo.end();
+        return old;
+    }
+    void reset()
+    {
+        if (b) {
+            ComBox<T> *old = b;
+            b = nullptr;
+            undo.back();
+            undo.end();
+            old->drop();
+        }
+    }
+    T *get() const { return b ? b->ptr : nullptr; }
+    explicit operator bool() const { return b && b->ptr; }
+    ComBoxPin(const ComBoxPin &) = delete;
+    ComBoxPin &operator=(const ComBoxPin &) = delete;
 };
 
 class WaveMediaSource;
@@ -1720,31 +1778,37 @@ public:
             if (s) { s->Shutdown(); s->Release(); }
             return E_OUTOFMEMORY;
         }
+        ComBoxPin<IMFMediaSession_> s_pin(std::move(s_ref));
         if (s) s->Release();
         if (pc && !ComRef<IMFPresentationClock_>::adopt(pc, pc_ref)) {
-            if (s_ref) s_ref.get()->Shutdown();
+            if (s_pin) s_pin.get()->Shutdown();
             return E_OUTOFMEMORY;
         }
+        ComBoxPin<IMFPresentationClock_> pc_pin(std::move(pc_ref));
         bool shut = false;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_ || gen != gen_) {
                 shut = true;
             } else {
-                old_s.swap(session_); session_.swap(s_ref);
-                old_pc.swap(clock_); clock_.swap(pc_ref);
+                old_s.swap(session_);
+                session_ = ComRef<IMFMediaSession_>::from_box(s_pin.give_box());
+                old_pc.swap(clock_);
+                clock_ = ComRef<IMFPresentationClock_>::from_box(pc_pin.give_box());
                 topo_ready_ = false;
                 session_started_ = false;
                 session_paused_ = false;
             }
         }
         if (shut) {
-            pc_ref.reset();
-            if (s_ref) s_ref.get()->Shutdown();
+            pc_pin.reset();
+            if (s_pin) s_pin.get()->Shutdown();
             return MF_E_SHUTDOWN;
         }
-        old_pc.reset();
-        if (old_s) { old_s.get()->Shutdown(); old_s.reset(); }
+        ComBoxPin<IMFMediaSession_> old_s_pin(std::move(old_s));
+        ComBoxPin<IMFPresentationClock_> old_pc_pin(std::move(old_pc));
+        old_pc_pin.reset();
+        if (old_s_pin) { old_s_pin.get()->Shutdown(); old_s_pin.reset(); }
         return S_OK;
     }
 
@@ -3156,11 +3220,12 @@ HRESULT MediaItem::inspect_streams(const GUID &want_major, BOOL *pfHas, BOOL *pf
     if (!pfHas && !pfSelected) return E_POINTER;
     if ((pfHas && !tt_probe_write_obj(pfHas)) || (pfSelected && !tt_probe_write_obj(pfSelected))) return E_POINTER;
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
-    ComRef<IMFPresentationDescriptor_> pd;
+    ComRef<IMFPresentationDescriptor_> pd_tmp;
     {
         tt::ScopedLock l(lock_);
-        pd = pd_;
+        pd_tmp = pd_;
     }
+    ComBoxPin<IMFPresentationDescriptor_> pd(std::move(pd_tmp));
     BOOL has = FALSE, sel_any = FALSE;
     if (pd) {
         tt::CallRefs refs;
@@ -3195,8 +3260,8 @@ HRESULT MediaItem::inspect_streams(const GUID &want_major, BOOL *pfHas, BOOL *pf
             refs.undo(sd);
         }
     }
-    if (pfHas) *pfHas = has;
-    if (pfSelected) *pfSelected = sel_any;
+    if (pfHas && !tt_poke(pfHas, has)) return E_POINTER;
+    if (pfSelected && !tt_poke(pfSelected, sel_any)) return E_POINTER;
     return S_OK;
 }
 HRESULT WINAPI MediaItem::HasVideo(BOOL *pfHasVideo, BOOL *pfSelected)
@@ -3233,21 +3298,23 @@ HRESULT WINAPI MediaItem::GetNumberOfStreams(DWORD *pdwStreamCount)
 {
     if (!tt_probe_write_obj(pdwStreamCount)) return E_POINTER;
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
-    ComRef<IMFPresentationDescriptor_> pd;
-    { tt::ScopedLock l(lock_); pd = pd_; }
+    ComRef<IMFPresentationDescriptor_> pd_tmp;
+    { tt::ScopedLock l(lock_); pd_tmp = pd_; }
+    ComBoxPin<IMFPresentationDescriptor_> pd(std::move(pd_tmp));
     if (!pd) { *pdwStreamCount = 0; return S_OK; }
     DWORD cnt = 0;
     HRESULT hr;
     { tt::AppCall app; hr = pd.get()->GetStreamDescriptorCount(&cnt); }
-    if (hr >= 0) *pdwStreamCount = cnt;
+    if (hr >= 0 && !tt_poke(pdwStreamCount, cnt)) return E_POINTER;
     return hr;
 }
 HRESULT WINAPI MediaItem::GetStreamSelection(DWORD dwStreamIndex, BOOL *pfEnabled)
 {
     if (!tt_probe_write_obj(pfEnabled)) return E_POINTER;
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
-    ComRef<IMFPresentationDescriptor_> pd;
-    { tt::ScopedLock l(lock_); pd = pd_; }
+    ComRef<IMFPresentationDescriptor_> pd_tmp;
+    { tt::ScopedLock l(lock_); pd_tmp = pd_; }
+    ComBoxPin<IMFPresentationDescriptor_> pd(std::move(pd_tmp));
     if (!pd) return E_INVALIDARG;
     BOOL sel = FALSE;
     IMFStreamDescriptor_ *sd = nullptr;
@@ -3255,15 +3322,16 @@ HRESULT WINAPI MediaItem::GetStreamSelection(DWORD dwStreamIndex, BOOL *pfEnable
     { tt::AppCall app; hr = pd.get()->GetStreamDescriptorByIndex(dwStreamIndex, &sel, &sd); }
     if (hr >= 0) {
         if (sd) tt::com_release_safe(sd);
-        *pfEnabled = sel;
+        if (!tt_poke(pfEnabled, sel)) return E_POINTER;
     }
     return hr;
 }
 HRESULT WINAPI MediaItem::SetStreamSelection(DWORD dwStreamIndex, BOOL fEnabled)
 {
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
-    ComRef<IMFPresentationDescriptor_> pd;
-    { tt::ScopedLock l(lock_); pd = pd_; }
+    ComRef<IMFPresentationDescriptor_> pd_tmp;
+    { tt::ScopedLock l(lock_); pd_tmp = pd_; }
+    ComBoxPin<IMFPresentationDescriptor_> pd(std::move(pd_tmp));
     if (!pd) return E_INVALIDARG;
     tt::AppCall app;
     return fEnabled ? pd.get()->SelectStream(dwStreamIndex) : pd.get()->DeselectStream(dwStreamIndex);
@@ -3273,8 +3341,9 @@ HRESULT WINAPI MediaItem::GetStreamAttribute(DWORD dwStreamIndex, const GUID *gu
     GUID key;
     if (!guidMFAttribute || !pvValue || !tt_probe_read_guid(guidMFAttribute, &key) || !tt_probe_write_obj(pvValue)) return E_POINTER;
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
-    ComRef<IMFPresentationDescriptor_> pd;
-    { tt::ScopedLock l(lock_); pd = pd_; }
+    ComRef<IMFPresentationDescriptor_> pd_tmp;
+    { tt::ScopedLock l(lock_); pd_tmp = pd_; }
+    ComBoxPin<IMFPresentationDescriptor_> pd(std::move(pd_tmp));
     if (!pd) return E_INVALIDARG;
     BOOL sel = FALSE;
     IMFStreamDescriptor_ *sd = nullptr;
@@ -3285,7 +3354,7 @@ HRESULT WINAPI MediaItem::GetStreamAttribute(DWORD dwStreamIndex, const GUID *gu
     tt::CallRefs refs;
     refs.hold(sd, [](void *p) { tt::com_release_safe(static_cast<IMFStreamDescriptor_ *>(p)); });
     if (!tt_probe_com_iface(sd, 4, true)) return E_INVALIDARG;
-    memset(pvValue, 0, sizeof *pvValue);
+    if (!tt_poke_zero(pvValue, sizeof *pvValue)) return E_POINTER;
     { tt::AppCall app; hr = sd->GetItem(key, pvValue); }
     return hr;
 }
@@ -3294,8 +3363,9 @@ HRESULT WINAPI MediaItem::GetPresentationAttribute(const GUID *guidMFAttribute, 
     GUID key;
     if (!guidMFAttribute || !pvValue || !tt_probe_read_guid(guidMFAttribute, &key) || !tt_probe_write_obj(pvValue)) return E_POINTER;
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
-    ComRef<IMFPresentationDescriptor_> pd;
-    { tt::ScopedLock l(lock_); pd = pd_; }
+    ComRef<IMFPresentationDescriptor_> pd_tmp;
+    { tt::ScopedLock l(lock_); pd_tmp = pd_; }
+    ComBoxPin<IMFPresentationDescriptor_> pd(std::move(pd_tmp));
     if (!pd) return E_FAIL;
     memset(pvValue, 0, sizeof *pvValue);
     tt::AppCall app;
@@ -3317,6 +3387,7 @@ HRESULT WINAPI MediaItem::SetStreamSink(DWORD dwStreamIndex, tt::IUnknown *pMedi
 {
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
     if (pMediaSink && !tt_probe_com_iface(pMediaSink, 3, true)) return E_INVALIDARG;
+    SelfPin<MediaItem> self_pin(this);
     ComRef<tt::IUnknown> next, old;
     if (!ComRef<tt::IUnknown>::retain(pMediaSink, next)) return E_OUTOFMEMORY;
     HRESULT hr = S_OK;
