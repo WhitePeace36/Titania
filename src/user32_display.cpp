@@ -5,6 +5,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/muldiv64.h"
+#include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "nls.h"
 #include <limits.h>
@@ -1583,7 +1584,11 @@ static void notify_children_dpi_msg(tt_window *parent, UINT msg)
 void tt_user32::check_window_dpi_changed(tt_window *w, UINT new_dpi_override)
 {
     if (!w || w->destroyed || w->parent || tt_is_child(w) || w->message_only) return;
-    if ((w->dpi_ctx & 0xfu) != 2u || w->in_dpi_change) return;
+    if ((w->dpi_ctx & 0xfu) != 2u) return;
+    if (w->in_dpi_change) {
+        tt_undo_left();
+        if (w->in_dpi_change) return;
+    }
     UINT new_dpi = new_dpi_override ? new_dpi_override : monitor_dpi(window_monitor(w));
     if (!new_dpi) return;
     if (!w->last_dpi) { w->last_dpi = (uint16_t)new_dpi; return; }
@@ -1596,6 +1601,7 @@ void tt_user32::check_window_dpi_changed(tt_window *w, UINT new_dpi_override)
     if (old_h > 0) suggested.bottom = suggested.top + std::max(1, MulDiv_(old_h, (int)new_dpi, (int)old_dpi));
     HWND h = w->hwnd;
     bool pmv2 = ((w->dpi_ctx >> 4) & 0xfu) == 2u;
+    tt::UnwindUndo on_dpi((void *)h, [](void *p) { if (tt_window *x = tt_window_get((HWND)p)) x->in_dpi_change = false; });
     w->in_dpi_change = true;
     if (pmv2) notify_children_dpi_msg(w, 0x02E2 /* WM_DPICHANGED_BEFOREPARENT */);
     if ((w = tt_window_get(h)) && !w->destroyed) {
@@ -1605,8 +1611,9 @@ void tt_user32::check_window_dpi_changed(tt_window *w, UINT new_dpi_override)
     }
     if ((w = tt_window_get(h)) && !w->destroyed) {
         if (pmv2) notify_children_dpi_msg(w, 0x02E3 /* WM_DPICHANGED_AFTERPARENT */);
-        if ((w = tt_window_get(h))) w->in_dpi_change = false;
     }
+    on_dpi.end();
+    if ((w = tt_window_get(h))) w->in_dpi_change = false;
 }
 struct dpi_change_call { HWND hwnd; uint32_t dpi; };
 static void apply_dpi_change_call(void *arg)

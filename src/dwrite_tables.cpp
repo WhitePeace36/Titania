@@ -12,6 +12,7 @@
 #include "dwrite.h"
 #include "util/call_refs.h"
 #include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/read_once.h"
 #include "util/unwind_undo.h"
 #include FT_TRUETYPE_TABLES_H
@@ -411,7 +412,11 @@ HRESULT dwrite_run_advances(const DWRITE_GLYPH_RUN_ *run, int measuring, FLOAT p
     auto *g_indices = (n && run->glyphIndices) ? (UINT16 *)tt_heap_alloc((size_t)n * sizeof(UINT16), false) : nullptr;
     if (n && run->glyphIndices && !g_indices) { u_undo.end(); tt_heap_free(g_units); return E_OUTOFMEMORY; }
     tt::UnwindUndo i_undo(g_indices, [](void *x) { if (x) tt_heap_free(x); });
-    if (g_indices) memcpy(g_indices, run->glyphIndices, (size_t)n * sizeof(UINT16));
+    if (g_indices && !tt_peek_copy(g_indices, run->glyphIndices, (size_t)n * sizeof(UINT16))) {
+        i_undo.end(); tt_heap_free(g_indices);
+        u_undo.end(); tt_heap_free(g_units);
+        return E_INVALIDARG;
+    }
     {
         tt::AppCall app;
         hr = measuring ? face->GetGdiCompatibleGlyphAdvances(run->fontEmSize, ppd, t, measuring == 2, run->isSideways, n, g_indices, g_units)
@@ -436,7 +441,14 @@ struct Layer { UINT16 glyph, color; };   /* color: palette entry, 0xFFFF the tex
 /* The runs go layer by layer, bottom up; each is a stretch of neighbouring glyphs with one color, so it keeps the
  * original advances and offsets whatever the direction. A glyph without layers is its own one layer in the text color. */
 struct ColorRuns final : tt::Com<ColorRuns, IDWriteColorGlyphRunEnumerator1> {
-    tt::ComPtr<IDWriteFontFace> face;
+    IDWriteFontFace *face = nullptr;
+    ~ColorRuns()
+    {
+        if (IDWriteFontFace *f = face) {
+            face = nullptr;
+            if (tt_probe_com_iface(f, 3, true)) { tt::AppCall app; f->Release(); }
+        }
+    }
     std::vector<UINT16> glyphs;
     std::vector<FLOAT> adv, pen;              /* pen: each glyph's origin relative to the run's */
     std::vector<DWRITE_GLYPH_OFFSET_> off;    /* empty: none */
@@ -644,10 +656,10 @@ HRESULT dwrite_translate_color_run1(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *a
     DWRITE_PAINT_FEATURE_LEVEL_ feature_level, int measuring, const DWRITE_MATRIX_ *t, UINT32 palette, IDWriteColorGlyphRunEnumerator1 **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = nullptr;
-    if (!app_run || !tt_mem_readable(app_run, sizeof(*app_run))) return E_INVALIDARG;
+    IDWriteColorGlyphRunEnumerator1 *null_out = nullptr;
+    if (!tt_poke_copy(out, &null_out, sizeof null_out)) return E_INVALIDARG;
     DWRITE_GLYPH_RUN_ own;
-    tt_read_once(own, app_run);
+    if (!app_run || !tt_peek_copy(&own, app_run, sizeof own)) return E_INVALIDARG;
     const DWRITE_GLYPH_RUN_ *run = &own;
     if (!run->fontFace || (run->glyphCount && !run->glyphIndices) || measuring < 0 || measuring > 2) return E_INVALIDARG;
     if (run->glyphCount > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
@@ -666,8 +678,18 @@ HRESULT dwrite_translate_color_run1(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *a
     auto *raw = new (std::nothrow) tt_dwrite_tables::ColorRuns();
     if (!raw) return E_OUTOFMEMORY;
     tt::ComPtr<tt_dwrite_tables::ColorRuns> r(raw);
+    tt::UnwindUndo raw_undo(raw, [](void *p) { static_cast<tt_dwrite_tables::ColorRuns *>(p)->Release(); });
     r->cur.base.glyphRun = *run;
-    r->glyphs.assign(run->glyphIndices, run->glyphIndices + run->glyphCount);
+    r->glyphs.resize(run->glyphCount);
+    if (run->glyphCount && !tt_peek_copy(r->glyphs.data(), run->glyphIndices, (size_t)run->glyphCount * sizeof(UINT16))) return E_INVALIDARG;
+    if (run->glyphOffsets && run->glyphCount) {
+        r->off.resize(run->glyphCount);
+        if (!tt_peek_copy(r->off.data(), run->glyphOffsets, (size_t)run->glyphCount * sizeof(DWRITE_GLYPH_OFFSET_))) return E_INVALIDARG;
+    }
+    if (run->glyphAdvances && run->glyphCount) {
+        r->adv.resize(run->glyphCount);
+        if (!tt_peek_copy(r->adv.data(), run->glyphAdvances, (size_t)run->glyphCount * sizeof(FLOAT))) return E_INVALIDARG;
+    }
     r->measuring_mode = measuring;
     r->image_format = (desired_formats & DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE_) && feature_level != DWRITE_PAINT_FEATURE_LEVEL_NONE_
         ? DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE_ : DWRITE_GLYPH_IMAGE_FORMATS_COLR_;
@@ -694,28 +716,43 @@ HRESULT dwrite_translate_color_run1(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *a
     }
     if (!color) return DWRITE_E_NOCOLOR;   /* the caller draws the run as it is */
     HRESULT hr;
-    if (run->glyphAdvances) r->adv.assign(run->glyphAdvances, run->glyphAdvances + run->glyphCount);
-    else if ((hr = dwrite_run_advances(run, measuring, 1.0f, t, r->adv))) return hr;
     r->palette.resize(entries);
     if ((hr = dwrite_palette_entries(d.get(), palette, 0, entries, r->palette.data()))) return hr;
-    if (run->glyphOffsets) r->off.assign(run->glyphOffsets, run->glyphOffsets + run->glyphCount);
+    d.reset();   /* drop FaceData before guest AppCalls so SEH unwind cannot leak it */
+    if (!run->glyphAdvances) {
+        own.glyphIndices = r->glyphs.data();
+        if ((hr = dwrite_run_advances(run, measuring, 1.0f, t, r->adv))) return hr;
+    }
     FLOAT pen = 0;
     for (FLOAT a : r->adv) { r->pen.push_back(pen); pen += run->bidiLevel & 1 ? -a : a; }
     r->x = x; r->y = y;
     if (!tt_probe_com_iface(run->fontFace, 3, true)) return E_INVALIDARG;
     { tt::AppCall app; run->fontFace->AddRef(); }
-    r->face = tt::ComPtr<IDWriteFontFace>(run->fontFace);
-    r->AddRef(); *out = r.get();
+    IDWriteColorGlyphRunEnumerator1 *out_p = raw;
+    if (!tt_poke_copy(out, &out_p, sizeof out_p)) {
+        if (tt_probe_com_iface(run->fontFace, 3, true)) { tt::AppCall app; run->fontFace->Release(); }
+        return E_INVALIDARG;
+    }
+    raw->face = run->fontFace;
+    raw->AddRef();
+    raw_undo.end();
     return S_OK;
 }
 
 HRESULT dwrite_translate_color_run(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *run, int measuring, const DWRITE_MATRIX_ *t, UINT32 palette, IDWriteColorGlyphRunEnumerator **out)
 {
-    if (!out) return E_INVALIDARG;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    IDWriteColorGlyphRunEnumerator *out_p = nullptr;
+    if (!tt_poke_copy(out, &out_p, sizeof out_p)) return E_INVALIDARG;
     IDWriteColorGlyphRunEnumerator1 *e1 = nullptr;
     HRESULT hr = dwrite_translate_color_run1(x, y, run, DWRITE_GLYPH_IMAGE_FORMATS_COLR_, DWRITE_PAINT_FEATURE_LEVEL_NONE_, measuring, t, palette, &e1);
-    *out = e1;
+    if (e1) {
+        out_p = e1;
+        if (!tt_poke_copy(out, &out_p, sizeof out_p)) {
+            e1->Release();
+            return E_INVALIDARG;
+        }
+    }
     return hr;
 }
 

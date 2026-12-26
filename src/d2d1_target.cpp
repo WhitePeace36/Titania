@@ -1685,30 +1685,34 @@ static Pin<RT> rt_of(tt::IUnknown *o)
 }
 HRESULT WINAPI Bitmap::CopyFromRenderTarget(const D2D1_POINT_2U *dst, tt::IUnknown *rto, const D2D1_RECT_U *src)
 {
-    ComPin self(static_cast<ID2D1Bitmap1 *>(this));
-    if (dst && !tt_mem_readable(dst, sizeof(*dst))) return E_INVALIDARG;
-    if (src && !tt_mem_readable(src, sizeof(*src))) return E_INVALIDARG;
-    D2D1_POINT_2U p = dst ? *dst : D2D1_POINT_2U{ 0, 0 };
-    D2D1_RECT_U sr = src ? *src : D2D1_RECT_U{};
+    D2D1_POINT_2U p = { 0, 0 };
+    D2D1_RECT_U sr = {};
+    if (dst && !tt_peek_copy(&p, dst, sizeof p)) return E_INVALIDARG;
+    if (src && !tt_peek_copy(&sr, src, sizeof sr)) return E_INVALIDARG;
+    ComPin self_pin(static_cast<ID2D1Bitmap1 *>(this));
     auto r = rt_of(rto);
     if (!r) return E_INVALIDARG;
-    ComPin src_pin;   /* declared before FLock so Release runs off-lock */
+    tt::CallRefs refs;
+    refs.hold(r.ref_obj, pin_release_v);
+    RT *rt = r.get();
+    r.detach();
     FLock l(dev->factory);
-    if (r->factory != dev->factory) return D2DERR_WRONG_FACTORY;
-    if (!r->target) return D2DERR_RECREATE_TARGET;   /* also when it records into a command list */
-    if (!r->target->tex) return D2DERR_WRONG_STATE;
-    if (r->dev != dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
-    if (r->target->pf.format != pf.format) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
-    D2D1_RECT_U s = src ? sr : D2D1_RECT_U{ 0, 0, r->width(), r->height() };
+    if (rt->factory != dev->factory) return D2DERR_WRONG_FACTORY;
+    if (!rt->target) return D2DERR_RECREATE_TARGET;   /* also when it records into a command list */
+    if (!rt->target->tex) return D2DERR_WRONG_STATE;
+    if (rt->dev != dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
+    if (rt->target->pf.format != pf.format) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
+    D2D1_RECT_U s = src ? sr : D2D1_RECT_U{ 0, 0, rt->width(), rt->height() };
     if (s.left >= s.right || s.top >= s.bottom) return S_OK;
-    if (s.right > r->width() || s.bottom > r->height() || p.x > w || p.y > h) return E_INVALIDARG;
+    if (s.right > rt->width() || s.bottom > rt->height() || p.x > w || p.y > h) return E_INVALIDARG;
     if (src && (s.right - s.left > w - p.x || s.bottom - s.top > h - p.y)) return E_INVALIDARG;
     UINT32 cw = std::min(s.right - s.left, w - p.x);
     UINT32 ch = std::min(s.bottom - s.top, h - p.y);
     if (!cw || !ch || !tex) return S_OK;
-    Bitmap *src_bmp = r->target;
-    src_pin.pin(static_cast<ID2D1Bitmap1 *>(src_bmp));
-    r->leave();
+    Bitmap *src_bmp = rt->target;
+    src_bmp->AddRef();
+    refs.hold(static_cast<ID2D1Bitmap1 *>(src_bmp));
+    rt->leave();
     return copy_in(p.x, p.y, { s.left, s.top, 0, s.left + cw, s.top + ch, 1 }, src_bmp->tex);
 }
 
@@ -2592,7 +2596,7 @@ template <class I> struct DCFront : RTFront<I> {
             { RTL; dx = r->dpix; dy = r->dpiy; px = r->unit != 0; }
             D2D1_RECT_F res{};
             HRESULT hr = custom_effect_bounds(EffectHost(r->dev, dx, dy, px), img, &res);
-            if (SUCCEEDED(hr)) *out = res;
+            if (SUCCEEDED(hr) && !tt_poke_copy(out, &res, sizeof res)) hr = E_INVALIDARG;
             return hr;
         }
         D2D1_RECT_F res{};
@@ -2618,7 +2622,7 @@ template <class I> struct DCFront : RTFront<I> {
                 }
             } else hr = not_image(img, r->factory);
         }
-        if (SUCCEEDED(hr)) *out = res;
+        if (SUCCEEDED(hr) && !tt_poke_copy(out, &res, sizeof res)) hr = E_INVALIDARG;
         return hr;
     }
     HRESULT WINAPI GetImageWorldBounds(ID2D1Image *img, D2D1_RECT_F *out) override
@@ -2631,8 +2635,8 @@ template <class I> struct DCFront : RTFront<I> {
             if (FAILED(hr)) return hr;
             Mat xf;
             { RTL; xf = r->xf; }
-            *out = bounds_of(xf, l);
-            return S_OK;
+            D2D1_RECT_F wb = bounds_of(xf, l);
+            return tt_poke_copy(out, &wb, sizeof wb) ? S_OK : E_INVALIDARG;
         }
         tt::CallRefs refs;
         CommandList *cl = nullptr;
@@ -2654,13 +2658,13 @@ template <class I> struct DCFront : RTFront<I> {
                 if (ef) for (float *v : { &res.left, &res.top, &res.right, &res.bottom }) *v = std::clamp(*v, -2147483648.f, 2147483648.f);
             }
         }
-        if (SUCCEEDED(hr)) *out = res;
+        if (SUCCEEDED(hr) && !tt_poke_copy(out, &res, sizeof res)) hr = E_INVALIDARG;
         return hr;
     }
     HRESULT WINAPI GetGlyphRunWorldBounds(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, UINT32, D2D1_RECT_F *out) override
     {
-        if (!run || !out || !tt_mem_readable(run, sizeof(*run)) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-        DWRITE_GLYPH_RUN gr = *run;
+        DWRITE_GLYPH_RUN gr;
+        if (!run || !out || !tt_peek_copy(&gr, run, sizeof gr) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
         if (!gr.fontFace || !tt_probe_com_slots(gr.fontFace, { 14 }, true)) return E_INVALIDARG;
         ComPin pin(r->self);
         PathSink *ps = path_sink_create();
@@ -2680,7 +2684,7 @@ template <class I> struct DCFront : RTFront<I> {
             D2D1_RECT_F b;
             poly_bounds(polys, &b);
             if (polys.empty()) b = { origin.x, origin.y, origin.x, origin.y };
-            *out = b;
+            if (!tt_poke_copy(out, &b, sizeof b)) hr = E_INVALIDARG;
         }
         ps_undo.end();
         path_sink_release(ps);

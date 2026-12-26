@@ -2,8 +2,11 @@
 #include "user32_internal.h"
 #include "user_focus.h"
 #include "portal.h"
+#include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/win_id.h"
 #include "user32_rawpads.h"
+#include <limits.h>
 
 /* ------------------------------------------------------------------ DefWindowProc */
 
@@ -483,11 +486,16 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
     case 0x007F /* WM_GETICON */: return w ? tt_wlhints_get_icon(w, wp) : 0;
     case WM_SETTEXT: {
         if (!w) return FALSE;
-        if (lp) {
-            size_t slen = 0;
-            if ((uintptr_t)lp < 0x10000 || !tt_safe_cwcsnlen((const WCHAR *)lp, 65536, &slen)) return FALSE;
-        }
-        set_title(w, (LPCWSTR)lp);
+        if (!lp) { set_title(w, NULL); return TRUE; }
+        size_t slen = 0;
+        if ((uintptr_t)lp < 0x10000 || !tt_peek_len((const WCHAR *)lp, &slen)) return FALSE;
+        if (slen >= SIZE_MAX / sizeof(WCHAR)) return FALSE;
+        WCHAR *buf = (WCHAR *)malloc((slen + 1) * sizeof(WCHAR));
+        if (!buf) return FALSE;
+        if (slen && !tt_peek_copy(buf, (const WCHAR *)lp, slen * sizeof(WCHAR))) { free(buf); return FALSE; }
+        buf[slen] = 0;
+        set_title(w, buf);
+        free(buf);
         return TRUE;
     }
     case WM_SYSCOMMAND:
@@ -700,11 +708,19 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_a_slow(HWND h, UINT 
     if (m == WM_SETTEXT) {
         tt_window *w = tt_window_get(h);
         if (!w) return FALSE;
-        if (lp) {
-            size_t slen = 0;
-            if ((uintptr_t)lp < 0x10000 || !tt_safe_cstrnlen((const char *)lp, 65536, &slen)) return FALSE;
-        }
-        WCHAR *u = tt_acp2w(lp ? (LPCSTR)lp : "", -1); set_title(w, u); free(u);
+        if (!lp) { set_title(w, NULL); return TRUE; }
+        size_t slen = 0;
+        if ((uintptr_t)lp < 0x10000 || !tt_peek_len((const char *)lp, &slen)) return FALSE;
+        if (slen >= (size_t)INT_MAX) return FALSE;
+        char *buf = (char *)malloc(slen + 1);
+        if (!buf) return FALSE;
+        if (slen && !tt_peek_copy(buf, (const char *)lp, slen)) { free(buf); return FALSE; }
+        buf[slen] = 0;
+        WCHAR *u = tt_acp2w(buf, (int)slen);
+        free(buf);
+        if (!u) return FALSE;
+        set_title(w, u);
+        free(u);
         return TRUE;
     }
     if (m == WM_GETTEXTLENGTH) return title_len_a(h);

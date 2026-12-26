@@ -16073,3 +16073,9 @@ src/p3_com_sat.cpp                   ^test_p132_oleinst_1440\b
 src/p2_web_mshtml_classes.cpp        ^test_p132_oleinst_1440\b
 src/p4_tail_w4.cpp                   ^test_p132_oleinst_1440\b
 tests/test_p132_oleinst_1440.c       ^test_p132_oleinst_1440\b
+# test_h17_uid2d_1440: Hunt-17 UI/DWrite/D2D1 (H17B-11, SIB-ALIM-21, H17B-9, H17B-5 d2d1_target, H17B-10)
+src/user32_display.cpp               ^test_h17_uid2d_1440\b
+src/user32_events.cpp                ^test_h17_uid2d_1440\b
+src/dwrite_tables.cpp                ^test_h17_uid2d_1440\b
+src/d2d1_target.cpp                  ^test_h17_uid2d_1440\b
+tests/test_h17_uid2d_1440.c          ^test_h17_uid2d_1440\b
