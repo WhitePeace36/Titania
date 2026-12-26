@@ -4339,6 +4339,7 @@ public:
         *status = 0;
         if (n != 1) return E_INVALIDARG;
         if (!tt_mem_writable(bufs, sizeof(*bufs))) return E_POINTER;
+        IMediaBuffer_ *out_buf = bufs[0].pBuffer;
         bufs[0].dwStatus = 0;
         tt::CallRefs self_refs;
         t_->pin_self(self_refs);
@@ -4369,15 +4370,15 @@ public:
                 tt::ScopedLock l(mp3_lock_);
                 has_data = (mp3_in_buf_ != nullptr || mp3_frame_idx_ < mp3_frames_.size());
             }
-            if (!bufs[0].pBuffer) {
+            if (!out_buf) {
                 bufs[0].dwStatus = has_data ? 0x01000000u /* O_INCOMPLETE */ : 0u;
                 return S_OK;
             }
             if (!has_data) return S_FALSE;
-            if (!tt_probe_com_iface(bufs[0].pBuffer, 6, true)) return E_INVALIDARG;
+            if (!tt_probe_com_iface(out_buf, 6, true)) return E_INVALIDARG;
             BYTE *dst = nullptr; DWORD cur = 0, maxl = 0;
             HRESULT mhr, bhr = E_FAIL;
-            { tt::AppCall app; mhr = bufs[0].pBuffer->GetMaxLength(&maxl); if (mhr >= 0) bhr = bufs[0].pBuffer->GetBufferAndLength(&dst, &cur); }
+            { tt::AppCall app; mhr = out_buf->GetMaxLength(&maxl); if (mhr >= 0) bhr = out_buf->GetBufferAndLength(&dst, &cur); }
             if (mhr < 0 || bhr < 0 || !dst) return E_INVALIDARG;
             UINT32 out_sr = 48000, out_ba = 1;
             {
@@ -4396,7 +4397,9 @@ public:
             }
             if (need_pull) pull_one();
             DWORD avail = maxl > cur ? maxl - cur : 0;
-            std::vector<BYTE> out_bytes;
+            auto *out_bytes = new (std::nothrow) std::vector<BYTE>();
+            if (!out_bytes) return E_OUTOFMEMORY;
+            self_refs.hold(out_bytes, [](void *x) { delete static_cast<std::vector<BYTE> *>(x); });
             for (;;) {
                 bool refill = false;
                 {
@@ -4404,7 +4407,7 @@ public:
                     while (mp3_frame_idx_ < mp3_frames_.size()) {
                         const auto &f = mp3_frames_[mp3_frame_idx_];
                         if (f.size() > avail) break;
-                        out_bytes.insert(out_bytes.end(), f.begin(), f.end());
+                        out_bytes->insert(out_bytes->end(), f.begin(), f.end());
                         avail -= (DWORD)f.size();
                         mp3_frame_idx_++;
                         if (mp3_frame_idx_ >= mp3_frames_.size()) {
@@ -4426,8 +4429,8 @@ public:
                 tt::ScopedLock l(mp3_lock_);
                 more = (mp3_frame_idx_ < mp3_frames_.size());
             }
-            DWORD copied = (DWORD)out_bytes.size();
-            bool writable = (copied == 0) || tt_mem_writable(dst + cur, copied);
+            DWORD copied = (DWORD)out_bytes->size();
+            bool writable = (copied == 0) || ((uintptr_t)dst <= UINTPTR_MAX - (uintptr_t)cur && tt_mem_writable(dst + cur, copied));
             IMediaBuffer_ *drop = nullptr;
             LONGLONG pts = 0;
             LONGLONG dur = (copied > 0) ? (LONGLONG)10000000LL * (LONGLONG)(copied / out_ba) / (LONGLONG)out_sr : 0;
@@ -4448,8 +4451,9 @@ public:
                 DWORD st = more ? (1u /* O_SYNCPOINT */ | 0x01000000u /* O_INCOMPLETE */) : 0u;
                 return tt_poke(&bufs[0].dwStatus, st) ? S_FALSE : E_POINTER;
             }
-            memcpy(dst + cur, out_bytes.data(), copied);
-            { tt::AppCall app; bufs[0].pBuffer->SetLength(cur + copied); }
+            if (!tt_poke_copy(dst + cur, out_bytes->data(), copied)) return E_POINTER;
+            self_refs.undo(out_bytes);
+            { tt::AppCall app; out_buf->SetLength(cur + copied); }
             DWORD st = 1u /* O_SYNCPOINT */ | 2u /* O_TIME */ | 4u /* O_TIMELENGTH */ | (more ? 0x01000000u : 0u);
             if (!tt_poke_copy(&bufs[0].rtTimestamp, &pts, sizeof(pts)) ||
                 !tt_poke_copy(&bufs[0].rtTimelength, &dur, sizeof(dur)) ||
@@ -4457,12 +4461,12 @@ public:
                 return E_POINTER;
             return S_OK;
         }
-        if (!bufs[0].pBuffer) return S_FALSE;
-        if (!tt_probe_com_iface(bufs[0].pBuffer, 6, true)) return E_INVALIDARG;
+        if (!out_buf) return S_FALSE;
+        if (!tt_probe_com_iface(out_buf, 6, true)) return E_INVALIDARG;
         BYTE *dst = nullptr; DWORD cur = 0, maxl = 0;
         {
             tt::AppCall app;
-            if (bufs[0].pBuffer->GetMaxLength(&maxl) < 0 || bufs[0].pBuffer->GetBufferAndLength(&dst, &cur) < 0 || !dst) return E_INVALIDARG;
+            if (out_buf->GetMaxLength(&maxl) < 0 || out_buf->GetBufferAndLength(&dst, &cur) < 0 || !dst) return E_INVALIDARG;
         }
         if (cur >= maxl) return S_FALSE;
         MFT_OUTPUT_DATA_BUFFER_ ob = {};
@@ -4492,11 +4496,10 @@ public:
                 DWORD avail = maxl - cur;
                 DWORD cp = slen < avail ? slen : avail;
                 if (cp) {
-                    if ((uintptr_t)dst > UINTPTR_MAX - (uintptr_t)cur || !tt_mem_writable(dst + cur, cp)) return E_POINTER;
-                    memcpy(dst + cur, sp, cp);
+                    if ((uintptr_t)dst > UINTPTR_MAX - (uintptr_t)cur || !tt_poke_copy(dst + cur, sp, cp)) return E_POINTER;
                 }
                 refs.undo(sb);   /* Unlock before guest SetLength */
-                { tt::AppCall app; bufs[0].pBuffer->SetLength(cur + cp); }
+                { tt::AppCall app; out_buf->SetLength(cur + cp); }
                 if (slen > avail) out_st |= 0x01000000u; /* DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE */
             }
             refs.undo(sb);

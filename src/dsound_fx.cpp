@@ -1362,7 +1362,7 @@ public:
     DmoParts dmo;
     I3DL2Obj()
     {
-        dmo.st.owner = this; dmo.st.core = &core; dmo.st.clsid = GUID_DSFX_STANDARD_I3DL2REVERB; core.dmo = &dmo.st;
+        dmo.st.owner = this; dmo.st.inner = this->inner_unknown(); dmo.st.core = &core; dmo.st.clsid = GUID_DSFX_STANDARD_I3DL2REVERB; core.dmo = &dmo.st;
         dmo.st.params = param_table<DSFXI3DL2Reverb>(GUID_DSFX_STANDARD_I3DL2REVERB, &dmo.st.nparams);
         dmo.st.get = [](tt::IUnknown *o, uint32_t *w) WINAPI {
             auto *self = static_cast<I3DL2Obj *>(static_cast<IDirectSoundFXI3DL2Reverb *>(o));

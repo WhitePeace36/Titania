@@ -1003,16 +1003,25 @@ public:
         if (already) {
             /* already in this graph: Win11 26100 takes it again (S_OK) under the new name, FindFilterByName finds
              * it by that; one entry still (a single RemoveFilter takes it out) */
-            if (rename && filter->JoinFilterGraph(this, chosen) >= 0) {
-                tt::CallLock l(&lock_);
-                if (Entry *cur = find(filter)) wcopy(cur->name, 128, chosen);
+            if (rename && tt_probe_com_slots(filter, { 13 })) {
+                HRESULT jhr;
+                { tt::AppCall app; jhr = filter->JoinFilterGraph(this, chosen); }
+                if (jhr >= 0) {
+                    tt::CallLock l(&lock_);
+                    if (Entry *cur = find(filter)) wcopy(cur->name, 128, chosen);
+                }
             }
         } else {
-            HRESULT hr = filter->JoinFilterGraph(this, chosen);
+            if (!tt_probe_com_slots(filter, { 13 })) return E_POINTER;
+            HRESULT hr;
+            { tt::AppCall app; hr = filter->JoinFilterGraph(this, chosen); }
             if (hr < 0) {
                 ret = hr;
             } else {
-                if (set_clk) filter->SetSyncSource(clk ? static_cast<IReferenceClock_ *>(clk->p) : nullptr);
+                if (set_clk && tt_probe_com_slots(filter, { 8 })) {
+                    tt::AppCall app;
+                    filter->SetSyncSource(clk ? static_cast<IReferenceClock_ *>(clk->p) : nullptr);
+                }
                 tt::CallLock l(&lock_);
                 if (Entry *cur = find(filter)) {
                     wcopy(cur->name, 128, chosen);
@@ -1071,7 +1080,7 @@ public:
          * (bug: it was stopped first, so a paused graph lost a running filter's state) */
         if (HRESULT hr = disconnect_all(filter, true); hr < 0)
             return hr;
-        filter->JoinFilterGraph(nullptr, nullptr);
+        if (tt_probe_com_slots(filter, { 13 })) { tt::AppCall app; filter->JoinFilterGraph(nullptr, nullptr); }
         FilterBox *drop = nullptr;
         ComBoxQ *seek = nullptr;
         {
@@ -1274,10 +1283,11 @@ public:
     /* an unconnected output pin that rendering would follow (a "~" pin name is not rendered: Windows) */
     static bool has_free_out(IBaseFilter_ *f)
     {
+        tt::CallRefs refs;
         std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
+        for (auto *o : outs) refs.hold(o, release_com_safe_undo);
         bool any = false;
         for (auto *o : outs) any = any || (!is_connected(o) && !pin_is_hidden(o));
-        release_all(outs);
         return any;
     }
     /* Connect through `mid`: VFW_S_PARTIAL_RENDER when it has another output left unconnected (Windows) */
@@ -1418,14 +1428,26 @@ public:
                                              TRUE, 1, types, nullptr, nullptr, FALSE, FALSE, 0, nullptr, nullptr, nullptr);
         fm->Release();
         if (hr < 0 || !em) return false;
+        tt::CallRefs mrefs;
+        mrefs.hold(em, release_com_safe_undo);
+        if (!tt_probe_com_slots(em, { 3 })) return false;
         bool rendered = false;
         IMoniker_q *mk = nullptr;
         ULONG got = 0;
-        for (int tried = 0; !rendered && tried < 32 && em->Next(1, &mk, &got) == S_OK && got == 1 && mk; ++tried) {
+        for (int tried = 0; !rendered && tried < 32; ++tried) {
+            HRESULT nhr;
+            { tt::AppCall app; nhr = em->Next(1, &mk, &got); }
+            if (nhr != S_OK || got != 1 || !mk) break;
+            mrefs.hold(mk, release_com_safe_undo);
             IBaseFilter_ *f = nullptr;
-            if (mk->BindToObject(nullptr, nullptr, IID_IBaseFilter, (void **)&f) >= 0 && f) {
+            HRESULT bhr = E_FAIL;
+            if (tt_probe_com_slots(mk, { 8 })) { tt::AppCall app; bhr = mk->BindToObject(nullptr, nullptr, IID_IBaseFilter, (void **)&f); }
+            if (bhr >= 0 && f) {
+                mrefs.hold(f, release_com_safe_undo);
                 GUID clsid = {};
-                bool have_clsid = f->GetClassID(&clsid) >= 0 && !(clsid == GUID_NULL_);
+                HRESULT ghr = E_FAIL;
+                if (tt_probe_com_slots(f, { 3 })) { tt::AppCall app; ghr = f->GetClassID(&clsid); }
+                bool have_clsid = ghr >= 0 && !(clsid == GUID_NULL_);
                 if ((!have_clsid || (!is_stub_mapper_clsid(clsid) && !has_clsid(visited_clsids, clsid))) && AddFilter(f, nullptr) >= 0) {
                     if (connect_to_filter(out, f, nullptr) >= 0) {
                         if (!has_free_out(f)) {
@@ -1449,11 +1471,11 @@ public:
                         RemoveFilter(f);
                     }
                 }
-                f->Release();
+                mrefs.undo(f);
             }
-            mk->Release();
+            mrefs.undo(mk);
+            mk = nullptr;
         }
-        em->Release();
         return rendered;
     }
     bool try_mapper_connect(IPin_ *out, IPin_ *in, const GUID &major, const GUID &sub, HRESULT *res)
@@ -1995,11 +2017,13 @@ public:
         }
         tt::CallRefs refs;
         refs.hold(f, release_com_safe_undo);
+        if (!tt_probe_com_iface(f, 3, true)) return E_POINTER;
         IFileSourceFilter_ *fs = nullptr;
-        hr = f->QueryInterface(IID_IFileSourceFilter, (void **)&fs);
+        { tt::AppCall app; hr = f->QueryInterface(IID_IFileSourceFilter, (void **)&fs); }
         if (hr < 0 || !fs) return hr < 0 ? hr : E_NOINTERFACE;
         refs.hold(fs, release_com_safe_undo);
-        hr = fs->Load(file, have_mt ? &mt : nullptr);
+        if (!tt_probe_com_slots(fs, { 3 })) return E_POINTER;
+        { tt::AppCall app; hr = fs->Load(file, have_mt ? &mt : nullptr); }
         refs.undo(fs);
         if (hr < 0) {
             /* a missing file, folder or drive and a bad name (sweep131 addsource.*); not when the extension alone names a type

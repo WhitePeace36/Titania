@@ -9425,17 +9425,17 @@ public:
             }
             refs.undo(mip);
         }
+        std::shared_ptr<IPin_> next_peer = make_com_shared(recv);
+        if (!next_peer) {
+            { tt::AppCall app; recv->Disconnect(); }
+            return E_OUTOFMEMORY;
+        }
         refs.give(mt_box);
         std::shared_ptr<AM_MEDIA_TYPE> next_mt = tt::try_wrap_shared<AM_MEDIA_TYPE>(mt_box, [](AM_MEDIA_TYPE *x) {
             if (x) { AM_MEDIA_TYPE tmp = *x; delete x; safe_mt_free(&tmp); }
         });
         if (!next_mt) {
-            { tt::AppCall app; recv->Disconnect(); }
-            return E_OUTOFMEMORY;
-        }
-        std::shared_ptr<IPin_> next_peer = make_com_shared(recv);
-        if (!next_peer) {
-            next_mt.reset();
+            next_peer.reset();
             { tt::AppCall app; recv->Disconnect(); }
             return E_OUTOFMEMORY;
         }
@@ -9443,8 +9443,8 @@ public:
         pthread_mutex_lock(lock_);
         if (peer_) {
             pthread_mutex_unlock(lock_);
-            next_peer.reset();
             next_mt.reset();
+            next_peer.reset();
             { tt::AppCall app; recv->Disconnect(); }
             return VFW_E_ALREADY_CONNECTED;
         }
@@ -9513,13 +9513,13 @@ public:
             { tt::AppCall ac; qhr = conn->QueryAccept(mt_box); }
             if (qhr != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
         }
+        std::shared_ptr<IPin_> next_peer = make_com_shared(conn);
+        if (!next_peer) return E_OUTOFMEMORY;
         self_pin.give(mt_box);
         std::shared_ptr<AM_MEDIA_TYPE> next_mt = tt::try_wrap_shared<AM_MEDIA_TYPE>(mt_box, [](AM_MEDIA_TYPE *x) {
             if (x) { AM_MEDIA_TYPE tmp = *x; delete x; safe_mt_free(&tmp); }
         });
         if (!next_mt) return E_OUTOFMEMORY;
-        std::shared_ptr<IPin_> next_peer = make_com_shared(conn);
-        if (!next_peer) return E_OUTOFMEMORY;
         std::shared_ptr<AM_MEDIA_TYPE> old_mt;
         pthread_mutex_lock(lock_);
         if (peer_) {
@@ -20464,10 +20464,10 @@ HRESULT WINAPI WmpOleObjectTearOff::SetClientSite(tt::IUnknown *site)
     old.swap(owner_->client_site_);
     owner_->client_site_ = next;
     pthread_mutex_unlock(&owner_->lock_);
-    old.reset();
     tt::CallRefs refs;
     tt::IUnknown *site_raw = nullptr;
     if (!hold_shared(refs, std::move(next), &site_raw)) return E_OUTOFMEMORY;
+    old.reset();
     if (site_raw) {
         WindowsMediaPlayerImpl::query_site_container(site_raw);
         IOleControlSite_wmp *ocs = nullptr;

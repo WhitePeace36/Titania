@@ -74,6 +74,8 @@ static LONG CALLBACK test_veh(PEXCEPTION_POINTERS ep)
 
 /* ---- Local GUIDs ---- */
 static const GUID T_GUID_DSFX_ECHO = { 0xef3e932c, 0xd40b, 0x4f51, { 0x8c,0xcf,0x3f,0x98,0xf1,0xb2,0x9d,0x5d } };
+static const GUID T_GUID_DSFX_I3DL2 = { 0xef985e71, 0xd5c7, 0x42d4, { 0xba,0x4d,0x2d,0x07,0x3e,0x2e,0x96,0xf4 } };
+static const GUID T_CLSID_CResamplerMediaObject = { 0xf447b69e, 0x1884, 0x4a7e, { 0x80,0x55,0x34,0x6f,0x74,0xd6,0xed,0xb3 } };
 static const GUID T_IID_IMediaObject = { 0xd8ad0f58, 0x5494, 0x4102, { 0x97,0xc5,0xec,0x79,0x8e,0x59,0xbc,0xf4 } };
 static const GUID T_IID_IMediaObjectInPlace = { 0x651b9ad0, 0x0fc7, 0x4aa9, { 0x95,0x38,0xd8,0x99,0x31,0x01,0x07,0x41 } };
 static const GUID T_CLSID_CMSH264DecoderMFT = { 0x62ce7e72, 0x4c71, 0x4d20, { 0xb1,0x5d,0x45,0x28,0x31,0xa8,0x7d,0x9d } };
@@ -318,6 +320,7 @@ typedef struct MockMediaBuf {
     IUnknown *release_target;
     ULONG release_ret;
     int release_done;
+    DWORD protect_mode;
     void *protect_page;
 } MockMediaBuf;
 
@@ -334,7 +337,7 @@ static HRESULT WINAPI mmb_GetMaxLen(T_IMediaBuffer *s, DWORD *m)
     }
     if (b->protect_page) {
         DWORD old = 0;
-        VirtualProtect(b->protect_page, 4096, PAGE_READONLY, &old);
+        VirtualProtect(b->protect_page, 4096, b->protect_mode ? b->protect_mode : PAGE_READONLY, &old);
         b->protect_page = NULL;
     }
     *m = b->max_len;
@@ -402,8 +405,62 @@ static void make_pcm_dmo_mt(T_DMO_MT *mt, WAVEFORMATEX *wfx)
     mt->pbFormat = (BYTE *)wfx;
 }
 
+typedef struct MockAggOuter {
+    IUnknown iface;
+    LONG refs;
+    LONG addref_calls;
+} MockAggOuter;
+static HRESULT WINAPI mao_QI(IUnknown *s, REFIID i, void **o) { (void)s;(void)i;*o=NULL; return E_NOINTERFACE; }
+static ULONG WINAPI mao_AddRef(IUnknown *s)
+{
+    MockAggOuter *m = (MockAggOuter *)s;
+    InterlockedIncrement(&m->addref_calls);
+    return (ULONG)InterlockedIncrement(&m->refs);
+}
+static ULONG WINAPI mao_Release(IUnknown *s) { return (ULONG)InterlockedDecrement(&((MockAggOuter *)s)->refs); }
+static IUnknownVtbl g_mao_vtbl = { mao_QI, mao_AddRef, mao_Release };
+
+static void test_h16c3_i3dl2_agg_selfpin(void)
+{
+    MockAggOuter outer = { { &g_mao_vtbl }, 1, 0 };
+    IUnknown *inner = NULL;
+    HRESULT hr = CoCreateInstance(&T_GUID_DSFX_I3DL2, &outer.iface, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&inner);
+    CHECK(hr == S_OK && inner != NULL, "Aggregated CoCreateInstance DSFX_I3DL2 hr=0x%lx", (unsigned long)hr);
+    if (!inner) return;
+    T_IMediaObject *mo = NULL;
+    hr = IUnknown_QueryInterface(inner, &T_IID_IMediaObject, (void **)&mo);
+    CHECK(hr == S_OK && mo != NULL, "Aggregated I3DL2 QI IMediaObject hr=0x%lx", (unsigned long)hr);
+    if (mo) {
+        WAVEFORMATEX wfx;
+        T_DMO_MT mt;
+        make_pcm_dmo_mt(&mt, &wfx);
+        mo->lpVtbl->SetInputType(mo, 0, &mt, 0);
+        mo->lpVtbl->SetOutputType(mo, 0, &mt, 0);
+        LONG ar_before = outer.addref_calls;
+        MockMediaBuf inb;
+        memset(&inb, 0, sizeof(inb));
+        inb.iface.lpVtbl = &g_mmb_vtbl;
+        inb.refs = 1;
+        inb.len = 64;
+        inb.max_len = 64;
+        inb.release_target = inner;
+        inb.release_ret = 999;
+        hr = mo->lpVtbl->ProcessInput(mo, 0, &inb.iface, 0, 0, 0);
+        CHECK(hr == S_OK, "Aggregated I3DL2 ProcessInput hr=0x%lx", (unsigned long)hr);
+        CHECK(inb.release_done == 1 && inb.release_ret >= 1,
+              "R1 #1 I3DL2Obj inner SelfPin: release_ret=%lu (expected >=1)", (unsigned long)inb.release_ret);
+        CHECK(outer.addref_calls == ar_before,
+              "R1 #1 I3DL2Obj ProcessInput must pin inner_unknown, not outer (addref_calls %ld -> %ld)",
+              (long)ar_before, (long)outer.addref_calls);
+        /* inner already released by callback + ProcessInput unpin */
+    } else {
+        IUnknown_Release(inner);
+    }
+}
+
 static void test_h16c3_h16c9_dsound_fx(void)
 {
+    test_h16c3_i3dl2_agg_selfpin();
     /* H16C-3a: DmoObject::ProcessInput SelfPin */
     T_IMediaObject *mo = NULL;
     HRESULT hr = CoCreateInstance(&T_GUID_DSFX_ECHO, NULL, CLSCTX_INPROC_SERVER, &T_IID_IMediaObject, (void **)&mo);
@@ -634,6 +691,47 @@ static void test_h16c4_h16c9_mftransform(void)
               "H16C-4 DmoTearOff::ProcessInput SelfPin: release_ret=%lu (expected >=1)", (unsigned long)mb.release_ret);
     }
 
+    /* R1 #2: DmoTearOff::ProcessOutput PAGE_NOACCESS on bufs after GetMaxLength must NOT fault on pBuffer->SetLength */
+    dmo = NULL;
+    hr = CoCreateInstance(&T_CLSID_CResamplerMediaObject, NULL, CLSCTX_INPROC_SERVER, &T_IID_IMediaObject, (void **)&dmo);
+    CHECK(hr == S_OK && dmo != NULL, "CoCreateInstance Resampler DMO hr=0x%lx", (unsigned long)hr);
+    if (dmo) {
+        WAVEFORMATEX wfx;
+        T_DMO_MT mt;
+        make_pcm_dmo_mt(&mt, &wfx);
+        CHECK(dmo->lpVtbl->SetInputType(dmo, 0, &mt, 0) == S_OK, "Resampler SetInputType");
+        CHECK(dmo->lpVtbl->SetOutputType(dmo, 0, &mt, 0) == S_OK, "Resampler SetOutputType");
+        MockMediaBuf inb;
+        memset(&inb, 0, sizeof(inb));
+        inb.iface.lpVtbl = &g_mmb_vtbl;
+        inb.refs = 1;
+        inb.len = 256;
+        inb.max_len = 256;
+        CHECK(dmo->lpVtbl->ProcessInput(dmo, 0, &inb.iface, 0, 0, 0) == S_OK, "Resampler ProcessInput");
+
+        T_DMO_OUT_BUF *bufs = (T_DMO_OUT_BUF *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(bufs != NULL, "VirtualAlloc resampler bufs");
+        if (bufs) {
+            MockMediaBuf outb;
+            memset(&outb, 0, sizeof(outb));
+            outb.iface.lpVtbl = &g_mmb_vtbl;
+            outb.refs = 1;
+            outb.len = 0;
+            outb.max_len = 512;
+            outb.protect_page = bufs;
+            outb.protect_mode = PAGE_NOACCESS;
+            bufs[0].pBuffer = &outb.iface;
+            DWORD status = 0, seh = 0;
+            RUN_GUARDED(seh, { hr = dmo->lpVtbl->ProcessOutput(dmo, 0, 1, bufs, &status); });
+            CHECK(seh == 0 && hr == E_POINTER, "R1 #2 DmoTearOff::ProcessOutput PAGE_NOACCESS bufs: seh=0x%lx hr=0x%lx",
+                  (unsigned long)seh, (unsigned long)hr);
+            DWORD old = 0;
+            VirtualProtect(bufs, 4096, PAGE_READWRITE, &old);
+            VirtualFree(bufs, 0, MEM_RELEASE);
+        }
+        dmo->lpVtbl->Release(dmo);
+    }
+
     /* H16C-4d: MftActivate::ActivateObject SelfPin */
     HMODULE hmfplat = GetModuleHandleA("mfplat.dll");
     pfn_MFTRegisterLocal fn_reg = hmfplat ? (pfn_MFTRegisterLocal)GetProcAddress(hmfplat, "MFTRegisterLocal") : NULL;
@@ -764,6 +862,7 @@ typedef struct MockSehSite {
     IUnknown iface;
     LONG refs;
     int throw_on_qi;
+    int throw_on_release;
 } MockSehSite;
 
 static HRESULT WINAPI mss_QI(IUnknown *s, REFIID iid, void **out)
@@ -775,7 +874,16 @@ static HRESULT WINAPI mss_QI(IUnknown *s, REFIID iid, void **out)
     return E_NOINTERFACE;
 }
 static ULONG WINAPI mss_AddRef(IUnknown *s) { return (ULONG)InterlockedIncrement(&((MockSehSite *)s)->refs); }
-static ULONG WINAPI mss_Release(IUnknown *s) { return (ULONG)InterlockedDecrement(&((MockSehSite *)s)->refs); }
+static ULONG WINAPI mss_Release(IUnknown *s)
+{
+    MockSehSite *m = (MockSehSite *)s;
+    ULONG r = (ULONG)InterlockedDecrement(&m->refs);
+    if (m->throw_on_release) {
+        m->throw_on_release = 0;
+        RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    }
+    return r;
+}
 static IUnknownVtbl g_mss_vtbl = { mss_QI, mss_AddRef, mss_Release };
 
 /* Mock IAMMediaStream whose JoinFilter (slot 12) raises TEST_SEH_CODE */
@@ -831,6 +939,23 @@ typedef struct T_IMediaStreamFilterVtbl {
 } T_IMediaStreamFilterVtbl;
 struct T_IMediaStreamFilter { const T_IMediaStreamFilterVtbl *lpVtbl; };
 
+/* Mock IPin whose AddRef raises TEST_SEH_CODE (pins AMStreamPin::ReceiveConnection mt_box SEH order) */
+typedef struct MockSehPin {
+    IPin iface;
+    LONG refs;
+    int throw_on_addref;
+} MockSehPin;
+static HRESULT WINAPI mspin_QI(IPin *s, REFIID i, void **o) { (void)s;(void)i;*o=NULL; return E_NOINTERFACE; }
+static ULONG WINAPI mspin_AddRef(IPin *s)
+{
+    MockSehPin *m = (MockSehPin *)s;
+    if (m->throw_on_addref) RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    return (ULONG)InterlockedIncrement(&m->refs);
+}
+static ULONG WINAPI mspin_Release(IPin *s) { return (ULONG)InterlockedDecrement(&((MockSehPin *)s)->refs); }
+static HRESULT WINAPI mspin_Stub(void) { return S_OK; }
+static void *g_mspin_vtbl[18];
+
 static void test_h16c2_dshow_seh_leaks(void)
 {
     /* WMP SetClientSite & InitNew SEH unwind refcount conservation */
@@ -838,7 +963,7 @@ static void test_h16c2_dshow_seh_leaks(void)
     HRESULT hr = CoCreateInstance(&T_CLSID_WindowsMediaPlayer, NULL, CLSCTX_INPROC_SERVER, &IID_IOleObject, (void **)&ole);
     CHECK(hr == S_OK && ole != NULL, "CoCreateInstance WMP IOleObject hr=0x%lx", (unsigned long)hr);
     if (ole) {
-        MockSehSite site = { { &g_mss_vtbl }, 1, 1 };
+        MockSehSite site = { { &g_mss_vtbl }, 1, 1, 0 };
         DWORD seh = 0;
         RUN_GUARDED(seh, { IOleObject_SetClientSite(ole, (IOleClientSite *)&site.iface); });
         CHECK(seh == TEST_SEH_CODE, "WMP SetClientSite raised seh=0x%lx", (unsigned long)seh);
@@ -846,6 +971,16 @@ static void test_h16c2_dshow_seh_leaks(void)
         site.throw_on_qi = 0;
         IOleObject_SetClientSite(ole, NULL);
         CHECK(site.refs == 1, "H16C-2 WMP SetClientSite SEH leak: site.refs=%ld (expected 1)", (long)site.refs);
+
+        /* R1 #3: Replacing an existing site whose Release() raises SEH must NOT leak new site2's stack `next` */
+        IOleObject_SetClientSite(ole, (IOleClientSite *)&site.iface);
+        CHECK(site.refs == 2, "WMP SetClientSite pre-replace refs=%ld", (long)site.refs);
+        MockSehSite site2 = { { &g_mss_vtbl }, 1, 0, 0 };
+        site.throw_on_release = 1;
+        RUN_GUARDED(seh, { IOleObject_SetClientSite(ole, (IOleClientSite *)&site2.iface); });
+        CHECK(seh == TEST_SEH_CODE, "R1 #3 WMP SetClientSite old->Release SEH=0x%lx", (unsigned long)seh);
+        IOleObject_SetClientSite(ole, NULL);
+        CHECK(site2.refs == 1, "R1 #3 WMP SetClientSite old->Release leaked new site2: refs=%ld (expected 1)", (long)site2.refs);
 
         /* Set site cleanly, then trigger SEH in IPersistStreamInit::InitNew */
         IOleObject_SetClientSite(ole, (IOleClientSite *)&site.iface);
@@ -894,6 +1029,47 @@ static void test_h16c2_dshow_seh_leaks(void)
         CHECK(ams.refs == 1, "H16C-2 AddMediaStream final ams.refs=%ld (expected 1)", (long)ams.refs);
         CHECK(clk.refs == 1, "H16C-2 GetCurrentStreamTime final clk.refs=%ld (expected 1)", (long)clk.refs);
     }
+
+    /* R1 #3b: AMStreamPin::ReceiveConnection where conn->AddRef() raises SEH must NOT leak mt_box / pUnk */
+    for (int i = 0; i < 18; i++) g_mspin_vtbl[i] = (void *)mspin_Stub;
+    g_mspin_vtbl[0] = (void *)mspin_QI;
+    g_mspin_vtbl[1] = (void *)mspin_AddRef;
+    g_mspin_vtbl[2] = (void *)mspin_Release;
+    static const GUID kCLSID_AMDirectDrawStream = { 0x49c47ce4, 0x9ba4, 0x11d0, { 0x82,0x12,0x00,0xc0,0x4f,0xc3,0x2c,0x45 } };
+    IPin *ddpin = NULL;
+    hr = CoCreateInstance(&kCLSID_AMDirectDrawStream, NULL, CLSCTX_INPROC_SERVER, &IID_IPin, (void **)&ddpin);
+    if (hr == S_OK && ddpin) {
+        MockSehSite mt_unk = { { &g_mss_vtbl }, 1, 0, 0 };
+        MockSehPin conn = { { (IPinVtbl *)g_mspin_vtbl }, 1, 1 };
+        struct {
+            RECT rcSource, rcTarget;
+            DWORD dwBitRate, dwBitErrorRate;
+            REFERENCE_TIME AvgTimePerFrame;
+            BITMAPINFOHEADER bmiHeader;
+        } vih;
+        memset(&vih, 0, sizeof(vih));
+        vih.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        vih.bmiHeader.biWidth = 16;
+        vih.bmiHeader.biHeight = -16; /* top-down: skips QueryAccept, goes straight to make_com_shared(conn) */
+        vih.bmiHeader.biPlanes = 1;
+        vih.bmiHeader.biBitCount = 32;
+        vih.bmiHeader.biSizeImage = 16 * 16 * 4;
+        AM_MEDIA_TYPE vmt;
+        memset(&vmt, 0, sizeof(vmt));
+        vmt.majortype = MEDIATYPE_Video;
+        vmt.subtype = MEDIASUBTYPE_RGB32;
+        vmt.bFixedSizeSamples = TRUE;
+        vmt.lSampleSize = 16 * 16 * 4;
+        vmt.formattype = FORMAT_VideoInfo;
+        vmt.pUnk = &mt_unk.iface;
+        vmt.cbFormat = sizeof(vih);
+        vmt.pbFormat = (BYTE *)&vih;
+        DWORD seh = 0;
+        RUN_GUARDED(seh, { IPin_ReceiveConnection(ddpin, &conn.iface, &vmt); });
+        CHECK(seh == TEST_SEH_CODE, "R1 #3b ReceiveConnection AddRef SEH=0x%lx", (unsigned long)seh);
+        CHECK(mt_unk.refs == 1, "R1 #3b ReceiveConnection AddRef SEH leaked mt_box pUnk: refs=%ld (expected 1)", (long)mt_unk.refs);
+        IPin_Release(ddpin);
+    }
 }
 
 /* ============================================================================
@@ -903,6 +1079,7 @@ typedef struct MockBadFilter {
     IBaseFilter iface;
     LONG refs;
     int throw_sync;
+    int throw_join;
 } MockBadFilter;
 
 static HRESULT WINAPI mbf_QI(IBaseFilter *s, REFIID i, void **o)
@@ -932,7 +1109,12 @@ static HRESULT WINAPI mbf_GetSyncSource(IBaseFilter *s, IReferenceClock **c) { (
 static HRESULT WINAPI mbf_EnumPins(IBaseFilter *s, IEnumPins **e) { (void)s; *e = NULL; return E_NOTIMPL; }
 static HRESULT WINAPI mbf_FindPin(IBaseFilter *s, LPCWSTR id, IPin **p) { (void)s;(void)id; *p = NULL; return E_NOTIMPL; }
 static HRESULT WINAPI mbf_QueryFilterInfo(IBaseFilter *s, FILTER_INFO *i) { (void)s; memset(i, 0, sizeof(*i)); return S_OK; }
-static HRESULT WINAPI mbf_JoinFilterGraph(IBaseFilter *s, IFilterGraph *g, LPCWSTR n) { (void)s;(void)g;(void)n; return S_OK; }
+static HRESULT WINAPI mbf_JoinFilterGraph(IBaseFilter *s, IFilterGraph *g, LPCWSTR n)
+{
+    (void)g;(void)n;
+    if (((MockBadFilter *)s)->throw_join) RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    return S_OK;
+}
 static HRESULT WINAPI mbf_QueryVendorInfo(IBaseFilter *s, LPWSTR *v) { (void)s; *v = NULL; return E_NOTIMPL; }
 
 static IBaseFilterVtbl g_mbf_vtbl = {
@@ -954,13 +1136,21 @@ static void test_sib_h16sa_14_quartz(void)
     if (nx) {
         IBaseFilterVtbl nx_vtbl = g_mbf_vtbl;
         nx_vtbl.SetSyncSource = (HRESULT (WINAPI *)(IBaseFilter *, IReferenceClock *))(void *)nx;
-        MockBadFilter bf = { { &nx_vtbl }, 1, 0 };
+        MockBadFilter bf = { { &nx_vtbl }, 1, 0, 0 };
         hr = IGraphBuilder_AddFilter(gb, &bf.iface, L"NxFilter");
         CHECK(hr == S_OK, "AddFilter NxFilter hr=0x%lx", (unsigned long)hr);
         DWORD seh = 0;
         RUN_GUARDED(seh, { hr = IGraphBuilder_SetDefaultSyncSource(gb); });
         CHECK(seh == 0, "SIB-H16SA-14 SetDefaultSyncSource with NX SetSyncSource slot: seh=0x%lx", (unsigned long)seh);
         IGraphBuilder_RemoveFilter(gb, &bf.iface);
+
+        /* R1 #4: AddFilter with NX JoinFilterGraph (slot 13) must fail cleanly without crashing */
+        IBaseFilterVtbl nx_join_vtbl = g_mbf_vtbl;
+        nx_join_vtbl.JoinFilterGraph = (HRESULT (WINAPI *)(IBaseFilter *, IFilterGraph *, LPCWSTR))(void *)nx;
+        MockBadFilter jbf = { { &nx_join_vtbl }, 1, 0, 0 };
+        RUN_GUARDED(seh, { hr = IGraphBuilder_AddFilter(gb, &jbf.iface, L"NxJoin"); });
+        CHECK(seh == 0 && hr == E_POINTER, "R1 #4 AddFilter NX JoinFilterGraph: seh=0x%lx hr=0x%lx",
+              (unsigned long)seh, (unsigned long)hr);
 
         /* Non-executable IPin::QueryDirection slot in Render() must NOT crash */
         IPinVtbl nx_pin_vtbl;
@@ -985,8 +1175,8 @@ static void test_sib_h16sa_14_quartz(void)
         VirtualFree(nx, 0, MEM_RELEASE);
     }
 
-    /* SEH inside guest SetSyncSource under SetDefaultSyncSource must unwind lock_ cleanly */
-    MockBadFilter sf = { { &g_mbf_vtbl }, 1, 0 };
+    /* SEH inside guest SetSyncSource under SetDefaultSyncSource & JoinFilterGraph must unwind cleanly */
+    MockBadFilter sf = { { &g_mbf_vtbl }, 1, 0, 0 };
     if (IGraphBuilder_AddFilter(gb, &sf.iface, L"SehFilter") == S_OK) {
         DWORD seh = 0;
         sf.throw_sync = 1;
@@ -1001,7 +1191,10 @@ static void test_sib_h16sa_14_quartz(void)
             if (clk) IReferenceClock_Release(clk);
             IMediaFilter_Release(mf);
         }
-        sf.throw_sync = 0;
+        sf.throw_join = 1;
+        RUN_GUARDED(seh, { IGraphBuilder_RemoveFilter(gb, &sf.iface); });
+        sf.throw_join = 0;
+        CHECK(seh == TEST_SEH_CODE, "R1 #4 RemoveFilter JoinFilterGraph SEH=0x%lx", (unsigned long)seh);
         IGraphBuilder_RemoveFilter(gb, &sf.iface);
     }
     IGraphBuilder_Release(gb);
