@@ -696,7 +696,9 @@ INT_PTR WINAPI setup_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
     if (id == cmb1 && code == 1) {
         tt_wstr p = selected_printer(d, cmb1);
         tt_devmodew dm;
-        if (!p.empty() && tt_printer_devmode(p.c_str(), &s->c.dm, true, &dm)) { s->c.printer = p; s->c.dm = dm; fill_papers(d, dm); }
+        tt::GuestScratch<tt_devmodew> in_dm;
+        if (in_dm) *in_dm.get() = s->c.dm;
+        if (!p.empty() && in_dm && tt_printer_devmode(p.c_str(), in_dm.get(), true, &dm)) { s->c.printer = p; s->c.dm = dm; fill_papers(d, dm); }
         return TRUE;
     }
     if (id == psh2) { read_papers(d, &s->c.dm); tt_printer_properties_dialog(d, &s->c.dm); fill_papers(d, s->c.dm); return TRUE; }

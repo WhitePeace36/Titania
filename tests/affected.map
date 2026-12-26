@@ -15572,3 +15572,11 @@ src/mf_dxva_ifaces.cpp               ^test_h16op_gpu_1440\b
 src/mf_video_classes.cpp             ^test_h16op_gpu_1440\b
 src/p3_nobuiltin_c.cpp               ^test_h16op_gpu_1440\b
 tests/test_h16op_gpu_1440.c          ^test_h16op_gpu_1440\b
+src/comdlg_print.cpp                 ^test_h16_p6sat_1440\b
+src/user32_rawinput.cpp              ^test_h16_p6sat_1440\b
+src/p3_com_sat.cpp                   ^test_h16_p6sat_1440\b
+src/p4_satellites.cpp                ^test_h16_p6sat_1440\b
+src/p4_tail_w4.cpp                   ^test_h16_p6sat_1440\b
+src/stdctrls.cpp                     ^test_h16_p6sat_1440\b
+src/difxapi.cpp                      ^test_h16_p6sat_1440\b
+tests/test_h16_p6sat_1440.c          ^test_h16_p6sat_1440\b

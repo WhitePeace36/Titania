@@ -22,6 +22,7 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/file_save.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/k32_alloc.h"
@@ -3126,26 +3127,45 @@ static WINAPI int tt_ATMGetBuildStrW(LPWSTR lpBuf, int nBufSize)
 static int atm_enum_fonts_impl(void *lpEnumFunc, LPARAM lParam, bool wide, bool mm_only)
 {
     if (!lpEnumFunc || !tt_code_callable(lpEnumFunc)) return ATM_BADPARM_;
-    std::vector<AtmFontEntry_> snap;
+    tt::CallRefs refs;
+    auto *snap = new (std::nothrow) std::vector<AtmFontEntry_>();
+    if (!snap) return ATM_BADPARM_;
+    refs.hold(snap, [](void *p) { delete static_cast<std::vector<AtmFontEntry_> *>(p); });
     {
         tt::ScopedLock lk(g_atm_mu);
         for (const auto &e : g_atm_fonts) {
-            if (!mm_only || e.is_mm) snap.push_back(e);
+            if (!mm_only || e.is_mm) snap->push_back(e);
         }
     }
     int count = 0;
-    for (const auto &e : snap) {
+    for (const auto &e : *snap) {
         int cont = 0;
         if (wide) {
             typedef int (WINAPI *cb_w_t)(LPCWSTR, int, LPARAM);
-            std::u16string w = tt_utf8_to_u16(e.menu_name.c_str(), e.menu_name.size());
-            tt::AppCall app;
-            cont = ((cb_w_t)lpEnumFunc)((LPCWSTR)w.c_str(), e.style, lParam);
+            WCHAR *gw = nullptr;
+            {
+                std::u16string w = tt_utf8_to_u16(e.menu_name.c_str(), e.menu_name.size());
+                size_t bytes = (w.size() + 1) * sizeof(WCHAR);
+                gw = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+                if (!gw) break;
+                memcpy(gw, w.c_str(), bytes);
+                refs.hold(gw, tt_heap_free);
+            }
+            { tt::AppCall app; cont = ((cb_w_t)lpEnumFunc)(gw, e.style, lParam); }
+            refs.undo(gw);
         } else {
             typedef int (WINAPI *cb_a_t)(LPCSTR, int, LPARAM);
-            std::string a = w4_u8_to_acp(e.menu_name);
-            tt::AppCall app;
-            cont = ((cb_a_t)lpEnumFunc)(a.c_str(), e.style, lParam);
+            char *ga = nullptr;
+            {
+                std::string a = w4_u8_to_acp(e.menu_name);
+                size_t bytes = a.size() + 1;
+                ga = static_cast<char *>(tt_heap_alloc(bytes, false));
+                if (!ga) break;
+                memcpy(ga, a.c_str(), bytes);
+                refs.hold(ga, tt_heap_free);
+            }
+            { tt::AppCall app; cont = ((cb_a_t)lpEnumFunc)(ga, e.style, lParam); }
+            refs.undo(ga);
         }
         count++;
         if (cont == 0) break;
@@ -4249,26 +4269,30 @@ public:
     {
         if (!w4_com_slots_ok(pStm, {3})) return E_INVALIDARG;
         tt::CallRefs refs; AddRef(); refs.hold(this);
-        std::string raw;
-        char c = 0;
-        while (raw.size() < 65536) {
+        auto *raw = new (std::nothrow) std::string();
+        if (!raw) return E_OUTOFMEMORY;
+        refs.hold(raw, [](void *p) { delete static_cast<std::string *>(p); });
+        auto *gc = static_cast<char *>(tt_heap_alloc(1, true));
+        if (!gc) return E_OUTOFMEMORY;
+        refs.hold(gc, tt_heap_free);
+        while (raw->size() < 65536) {
             ULONG got = 0;
             HRESULT rhr = E_FAIL;
-            { tt::AppCall app; rhr = pStm->Read(&c, 1, &got); }
+            { tt::AppCall app; rhr = pStm->Read(gc, 1, &got); }
             if (FAILED(rhr)) return rhr;
             if (got == 0) break;
-            raw.push_back(c);
-            size_t n = raw.size();
-            if ((n >= 4 && raw.compare(n - 4, 4, "\r\n\r\n") == 0) ||
-                (n >= 2 && raw.compare(n - 2, 2, "\n\n") == 0)) break;
+            raw->push_back(*gc);
+            size_t n = raw->size();
+            if ((n >= 4 && raw->compare(n - 4, 4, "\r\n\r\n") == 0) ||
+                (n >= 2 && raw->compare(n - 2, 2, "\n\n") == 0)) break;
         }
         tt::ScopedLock lk(mu_);
         rows_.clear();
         size_t p = 0;
-        while (p < raw.size()) {
-            size_t eol = raw.find('\n', p);
-            if (eol == std::string::npos) eol = raw.size();
-            std::string line = raw.substr(p, eol - p);
+        while (p < raw->size()) {
+            size_t eol = raw->find('\n', p);
+            if (eol == std::string::npos) eol = raw->size();
+            std::string line = raw->substr(p, eol - p);
             if (!line.empty() && line.back() == '\r') line.pop_back();
             p = eol + 1u;
             size_t col = line.find(':');
@@ -4285,15 +4309,24 @@ public:
     {
         if (!w4_com_slots_ok(pStm, {4})) return E_INVALIDARG;
         tt::CallRefs refs; AddRef(); refs.hold(this);
-        std::string out;
+        void *gbuf = nullptr;
+        size_t out_sz = 0;
         {
-            tt::ScopedLock lk(mu_);
-            for (const auto &r : rows_) { out += r.name; out += ": "; out += r.data; out += "\r\n"; }
-            out += "\r\n";
+            std::string out;
+            {
+                tt::ScopedLock lk(mu_);
+                for (const auto &r : rows_) { out += r.name; out += ": "; out += r.data; out += "\r\n"; }
+                out += "\r\n";
+            }
+            out_sz = out.size();
+            gbuf = tt_heap_alloc(out_sz, false);
+            if (!gbuf) return E_OUTOFMEMORY;
+            memcpy(gbuf, out.data(), out_sz);
+            refs.hold(gbuf, tt_heap_free);
         }
         ULONG wr = 0;
         HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = pStm->Write(out.data(), (ULONG)out.size(), &wr); }
+        { tt::AppCall app; hr = pStm->Write(gbuf, (ULONG)out_sz, &wr); }
         if (SUCCEEDED(hr) && fClearDirty) {
             tt::ScopedLock lk(mu_);
             dirty_ = false;
@@ -5137,7 +5170,10 @@ static WINAPI HRESULT tt_MimeOleGetPropA(IMimePropertySet_w4 *pPropSet, LPCSTR p
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = pPropSet->GetProp(pszName, dwFlags, &pv); }
     if (FAILED(hr)) return hr;
-    *ppszData = pv.pszVal;
+    if (!tt_poke_copy(ppszData, &pv.pszVal, sizeof(pv.pszVal))) {
+        if (pv.pszVal) tt_CoTaskMemFree(pv.pszVal);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -5150,7 +5186,10 @@ static WINAPI HRESULT tt_MimeOleGetPropW(IMimePropertySet_w4 *pPropSet, LPCSTR p
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = pPropSet->GetProp(pszName, dwFlags, &pv); }
     if (FAILED(hr)) return hr;
-    *ppszData = pv.pwszVal;
+    if (!tt_poke_copy(ppszData, &pv.pwszVal, sizeof(pv.pwszVal))) {
+        if (pv.pwszVal) tt_CoTaskMemFree(pv.pwszVal);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -5184,7 +5223,10 @@ static WINAPI HRESULT tt_MimeOleGetBodyPropA(IMimeMessageTree_w4 *pTree, HANDLE 
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = pTree->GetBodyProp(hBody, pszName, dwFlags, &pv); }
     if (FAILED(hr)) return hr;
-    *ppszData = pv.pszVal;
+    if (!tt_poke_copy(ppszData, &pv.pszVal, sizeof(pv.pszVal))) {
+        if (pv.pszVal) tt_CoTaskMemFree(pv.pszVal);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -5198,7 +5240,10 @@ static WINAPI HRESULT tt_MimeOleGetBodyPropW(IMimeMessageTree_w4 *pTree, HANDLE 
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = pTree->GetBodyProp(hBody, pszName, dwFlags, &pv); }
     if (FAILED(hr)) return hr;
-    *ppszData = pv.pwszVal;
+    if (!tt_poke_copy(ppszData, &pv.pwszVal, sizeof(pv.pwszVal))) {
+        if (pv.pwszVal) tt_CoTaskMemFree(pv.pwszVal);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -5239,22 +5284,29 @@ static WINAPI HRESULT tt_MimeOleGetRelatedSection(IMimeMessageTree_w4 *pTree, BY
     if (pfMultiple) *pfMultiple = 0;
     if (!w4_com_slots_ok(pTree, {19, 31})) return E_INVALIDARG;
     if (fCreate && !w4_com_slots_ok(pTree, {26})) return E_INVALIDARG;
+    tt::CallRefs refs;
+    auto *gs = static_cast<char *>(tt_heap_alloc(18, false));
+    if (!gs) return E_OUTOFMEMORY;
+    memcpy(gs, "multipart\0related", 18);
+    refs.hold(gs, tt_heap_free);
+    const char *g_mp = gs;
+    const char *g_rel = gs + 10;
     HANDLE root = nullptr;
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = pTree->GetBody(0 /* IBL_ROOT */, nullptr, &root); }
     if (FAILED(hr) || !root) return MIME_E_NOT_FOUND_W4;
     HRESULT is_rel = S_FALSE;
-    { tt::AppCall app; is_rel = pTree->IsContentType(root, "multipart", "related"); }
+    { tt::AppCall app; is_rel = pTree->IsContentType(root, g_mp, g_rel); }
     if (is_rel == S_OK) {
-        *phRelated = root;
+        if (!tt_poke_copy(phRelated, &root, sizeof(root))) return E_POINTER;
         return S_OK;
     }
     if (fCreate) {
         HANDLE mp = nullptr;
         HRESULT mhr = E_FAIL;
-        { tt::AppCall app; mhr = pTree->ToMultipart(root, "related", &mp); }
+        { tt::AppCall app; mhr = pTree->ToMultipart(root, g_rel, &mp); }
         if (SUCCEEDED(mhr) && mp) {
-            *phRelated = mp;
+            if (!tt_poke_copy(phRelated, &mp, sizeof(mp))) return E_POINTER;
             return S_OK;
         }
     }
@@ -5267,19 +5319,37 @@ static WINAPI HRESULT tt_MimeOleStripHeaders(IMimeMessageTree_w4 *pMsg, HANDLE h
     (void)pszHeader; (void)pszContentType;
     if (!tt_probe_out_ptr((void **)ppStream)) return E_POINTER;
     if (!w4_com_slots_ok(pMsg, {16})) return E_INVALIDARG;
+    tt::CallRefs refs;
     IMimeBody_w4 *body = nullptr;
     HRESULT bhr = E_FAIL;
-    if (hBody) { tt::AppCall app; bhr = pMsg->BindToObject(hBody, kIID_IMimeBody_w4, (void **)&body); }
+    if (hBody) {
+        auto *g_iid = static_cast<GUID *>(tt_heap_alloc(sizeof(GUID), false));
+        if (!g_iid) return E_OUTOFMEMORY;
+        *g_iid = kIID_IMimeBody_w4;
+        refs.hold(g_iid, tt_heap_free);
+        { tt::AppCall app; bhr = pMsg->BindToObject(hBody, *g_iid, (void **)&body); }
+        refs.undo(g_iid);
+    }
     if (SUCCEEDED(bhr) && body) {
-        tt::CallRefs refs;
         w4_hold_com(refs, body);
+        auto *gstm = static_cast<IStream_w4 **>(tt_heap_alloc(sizeof(IStream_w4 *), true));
+        if (!gstm) return E_OUTOFMEMORY;
+        refs.hold(gstm, tt_heap_free);
         HRESULT hr = E_FAIL;
         if (w4_com_slots_ok(body, {36})) {
             tt::AppCall app;
-            hr = body->GetData(10 /* IET_CURRENT */, ppStream);
+            hr = body->GetData(10 /* IET_CURRENT */, gstm);
         }
-        if (SUCCEEDED(hr) && *ppStream) return S_OK;
-        *ppStream = nullptr;
+        if (SUCCEEDED(hr) && *gstm) {
+            IStream_w4 *stm = *gstm;
+            if (!tt_poke_copy(ppStream, &stm, sizeof(stm))) {
+                tt::com_release_safe(stm);
+                return E_POINTER;
+            }
+            return S_OK;
+        }
+        IStream_w4 *z = nullptr;
+        if (!tt_poke_copy(ppStream, &z, sizeof(z))) return E_POINTER;
     }
     return tt_MimeOleCreateByteStream((void **)ppStream);
 }
@@ -5303,55 +5373,69 @@ static WINAPI HRESULT tt_MimeOleConvertEnrichedToHTML(UINT cpi, IStream_w4 *pInS
 {
     (void)cpi;
     if (!w4_com_slots_ok(pInStream, {3}) || !w4_com_slots_ok(pOutStream, {4})) return E_INVALIDARG;
-    std::string in;
-    char buf[1024];
-    while (in.size() < (4u << 20)) {
+    tt::CallRefs refs;
+    auto *in = new (std::nothrow) std::string();
+    if (!in) return E_OUTOFMEMORY;
+    refs.hold(in, [](void *p) { delete static_cast<std::string *>(p); });
+    auto *buf = static_cast<char *>(tt_heap_alloc(1024, false));
+    if (!buf) return E_OUTOFMEMORY;
+    refs.hold(buf, tt_heap_free);
+    while (in->size() < (4u << 20)) {
         ULONG got = 0;
         HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = pInStream->Read(buf, sizeof(buf), &got); }
+        { tt::AppCall app; hr = pInStream->Read(buf, 1024, &got); }
         if (FAILED(hr)) return hr;
-        if (got > sizeof(buf)) got = sizeof(buf);
-        if (got > 0) in.append(buf, got);
+        if (got > 1024) got = 1024;
+        if (got > 0) in->append(buf, got);
         if (got == 0) break;
     }
-    std::string out = "<html><body>";
-    for (size_t i = 0; i < in.size(); ) {
-        if (in[i] == '<') {
-            if (i + 1 < in.size() && in[i + 1] == '<') { out += "&lt;"; i += 2; continue; }
-            size_t gt = in.find('>', i + 1);
-            if (gt != std::string::npos && gt - i < 32) {
-                std::string tag = in.substr(i + 1, gt - i - 1);
-                bool closing = (!tag.empty() && tag[0] == '/');
-                std::string name = closing ? tag.substr(1) : tag;
-                const char *html = nullptr;
-                if (tt_ascii_strcasecmp(name.c_str(), "bold") == 0) html = closing ? "</b>" : "<b>";
-                else if (tt_ascii_strcasecmp(name.c_str(), "italic") == 0) html = closing ? "</i>" : "<i>";
-                else if (tt_ascii_strcasecmp(name.c_str(), "underline") == 0) html = closing ? "</u>" : "<u>";
-                else if (tt_ascii_strcasecmp(name.c_str(), "fixed") == 0) html = closing ? "</tt>" : "<tt>";
-                else if (tt_ascii_strcasecmp(name.c_str(), "excerpt") == 0) html = closing ? "</blockquote>" : "<blockquote>";
-                if (html) out += html;
-                i = gt + 1;
-                continue;
-            }
-            out += "&lt;"; i++;
-        } else if (in[i] == '&') { out += "&amp;"; i++; }
-        else if (in[i] == '>') { out += "&gt;"; i++; }
-        else if (in[i] == '\n') { out += "<br>"; i++; }
-        else if (in[i] == '\r') { i++; }
-        else { out.push_back(in[i++]); }
+    refs.undo(buf);
+    void *gout = nullptr;
+    size_t out_sz = 0;
+    {
+        std::string out = "<html><body>";
+        for (size_t i = 0; i < in->size(); ) {
+            if ((*in)[i] == '<') {
+                if (i + 1 < in->size() && (*in)[i + 1] == '<') { out += "&lt;"; i += 2; continue; }
+                size_t gt = in->find('>', i + 1);
+                if (gt != std::string::npos && gt - i < 32) {
+                    std::string tag = in->substr(i + 1, gt - i - 1);
+                    bool closing = (!tag.empty() && tag[0] == '/');
+                    std::string name = closing ? tag.substr(1) : tag;
+                    const char *html = nullptr;
+                    if (tt_ascii_strcasecmp(name.c_str(), "bold") == 0) html = closing ? "</b>" : "<b>";
+                    else if (tt_ascii_strcasecmp(name.c_str(), "italic") == 0) html = closing ? "</i>" : "<i>";
+                    else if (tt_ascii_strcasecmp(name.c_str(), "underline") == 0) html = closing ? "</u>" : "<u>";
+                    else if (tt_ascii_strcasecmp(name.c_str(), "fixed") == 0) html = closing ? "</tt>" : "<tt>";
+                    else if (tt_ascii_strcasecmp(name.c_str(), "excerpt") == 0) html = closing ? "</blockquote>" : "<blockquote>";
+                    if (html) out += html;
+                    i = gt + 1;
+                    continue;
+                }
+                out += "&lt;"; i++;
+            } else if ((*in)[i] == '&') { out += "&amp;"; i++; }
+            else if ((*in)[i] == '>') { out += "&gt;"; i++; }
+            else if ((*in)[i] == '\n') { out += "<br>"; i++; }
+            else if ((*in)[i] == '\r') { i++; }
+            else { out.push_back((*in)[i++]); }
+        }
+        out += "</body></html>";
+        out_sz = out.size();
+        gout = tt_heap_alloc(out_sz, false);
+        if (!gout) return E_OUTOFMEMORY;
+        memcpy(gout, out.data(), out_sz);
+        refs.hold(gout, tt_heap_free);
     }
-    out += "</body></html>";
+    refs.undo(in);
     ULONG wr = 0;
     tt::AppCall app;
-    return pOutStream->Write(out.data(), (ULONG)out.size(), &wr);
+    return pOutStream->Write(gout, (ULONG)out_sz, &wr);
 }
 
 static WINAPI HRESULT tt_MimeOleOpenFileStream(LPCSTR pszFilePath, DWORD dwCreationDistribution,
                                                DWORD dwAccess, IStream_w4 **ppStream)
 {
     if (!tt_probe_out_ptr((void **)ppStream)) return E_POINTER;
-    std::string path;
-    if (!w4_read_astr(pszFilePath, path, 4096) || path.empty()) return E_INVALIDARG;
     typedef HANDLE (WINAPI *cfa_t)(LPCSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
@@ -5360,9 +5444,14 @@ static WINAPI HRESULT tt_MimeOleOpenFileStream(LPCSTR pszFilePath, DWORD dwCreat
     auto ch = w4_api<ch_t>("kernel32", "CloseHandle");
     if (!cfa || !rf || !ch) return E_FAIL;
     tt::CallRefs refs;
-    HANDLE h = cfa(path.c_str(), dwAccess ? dwAccess : 0x80000000u, 1u /* FILE_SHARE_READ */,
-                   nullptr, dwCreationDistribution ? dwCreationDistribution : 3u /* OPEN_EXISTING */,
-                   0x80u, nullptr);
+    HANDLE h = INVALID_HANDLE_VALUE;
+    {
+        std::string path;
+        if (!w4_read_astr(pszFilePath, path, 4096) || path.empty()) return E_INVALIDARG;
+        h = cfa(path.c_str(), dwAccess ? dwAccess : 0x80000000u, 1u /* FILE_SHARE_READ */,
+                nullptr, dwCreationDistribution ? dwCreationDistribution : 3u /* OPEN_EXISTING */,
+                0x80u, nullptr);
+    }
     if (!h || h == INVALID_HANDLE_VALUE)
         return (HRESULT)(0x80070000u | (tt_get_last_error() & 0xFFFFu));
     refs.hold(h, [](void *p) {
@@ -5392,8 +5481,8 @@ static WINAPI HRESULT tt_MimeOleOpenFileStream(LPCSTR pszFilePath, DWORD dwCreat
     if (FAILED(io_hr)) return io_hr;
     { tt::AppCall app; io_hr = stm->Seek(0, 0, nullptr); }
     if (FAILED(io_hr)) return io_hr;
+    if (!tt_poke_copy(ppStream, &stm, sizeof(stm))) return E_POINTER;
     refs.give(stm);
-    *ppStream = stm;
     return S_OK;
 }
 
@@ -6007,7 +6096,14 @@ static WINAPI HRESULT tt_HrAttachDataFromBodyPart(IMimeMessageTree_w4 *pMsg, HAN
     });
     IMimeBody_w4 *body = nullptr;
     HRESULT bhr = E_FAIL;
-    if (hAttach) { tt::AppCall app; bhr = pMsg->BindToObject(hAttach, kIID_IMimeBody_w4, (void **)&body); }
+    if (hAttach) {
+        auto *g_iid = static_cast<GUID *>(tt_heap_alloc(sizeof(GUID), false));
+        if (!g_iid) return E_OUTOFMEMORY;
+        *g_iid = kIID_IMimeBody_w4;
+        refs.hold(g_iid, tt_heap_free);
+        { tt::AppCall app; bhr = pMsg->BindToObject(hAttach, *g_iid, (void **)&body); }
+        refs.undo(g_iid);
+    }
     if (SUCCEEDED(bhr) && body) {
         w4_hold_com(refs, body);
         if (w4_com_slots_ok(body, {30})) {
@@ -6030,8 +6126,13 @@ static WINAPI HRESULT tt_HrAttachDataFromBodyPart(IMimeMessageTree_w4 *pMsg, HAN
     }
     if (ad->name.empty()) ad->name = u"attachment.dat";
     { tt::ScopedLock lk(g_ic_mu); g_attach_data.insert(ad); }
+    void *out_ad = ad;
+    if (!tt_poke_copy(ppAttach, &out_ad, sizeof(out_ad))) {
+        tt::ScopedLock lk(g_ic_mu);
+        g_attach_data.erase(ad);
+        return E_POINTER;
+    }
     refs.give(ad);
-    *ppAttach = ad;
     return S_OK;
 }
 

@@ -8,6 +8,7 @@
 #include "titania.h"
 #include "util/guest_probe.h"
 #include "util/code_ptr.h"
+#include "util/unwind_undo.h"
 #include "msi.h"
 #include <algorithm>
 #include <cstring>
@@ -109,26 +110,42 @@ void emit_log(DWORD event_type, DWORD err_code, const ustr &msg)
     }
     if (!st.fn || st.kind == LogKind::None || !tt_code_callable(st.fn)) return;
     switch (st.kind) {
-    case LogKind::ApiW: {
-        tt::AppCall app;
-        ((difxapi_log_w_t)st.fn)(event_type, err_code, wc(msg), st.ctx);
-        break;
-    }
+    case LogKind::ApiW:
     case LogKind::StdW: {
-        tt::AppCall app;
-        ((difx_log_w_t)st.fn)(event_type, err_code, wc(msg), st.ctx);
+        size_t bytes = (msg.size() + 1) * sizeof(WCHAR);
+        auto *gw = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+        if (!gw) return;
+        memcpy(gw, wc(msg), bytes);
+        {
+            tt::UnwindUndo gw_undo(gw, tt_heap_free);
+            tt::AppCall app;
+            if (st.kind == LogKind::ApiW)
+                ((difxapi_log_w_t)st.fn)(event_type, err_code, gw, st.ctx);
+            else
+                ((difx_log_w_t)st.fn)(event_type, err_code, gw, st.ctx);
+        }
+        tt_heap_free(gw);
         break;
     }
-    case LogKind::ApiA: {
-        std::string a = u16_to_ansi(msg);
-        tt::AppCall app;
-        ((difxapi_log_a_t)st.fn)(event_type, err_code, a.c_str(), st.ctx);
-        break;
-    }
+    case LogKind::ApiA:
     case LogKind::StdA: {
-        std::string a = u16_to_ansi(msg);
-        tt::AppCall app;
-        ((difx_log_a_t)st.fn)(event_type, err_code, a.c_str(), st.ctx);
+        char *ga = nullptr;
+        {
+            std::string a = u16_to_ansi(msg);
+            size_t bytes = a.size() + 1;
+            ga = static_cast<char *>(tt_heap_alloc(bytes, false));
+            if (!ga) return;
+            memcpy(ga, a.c_str(), bytes);
+        }
+        {
+            tt::UnwindUndo ga_undo(ga, tt_heap_free);
+            tt::AppCall app;
+            if (st.kind == LogKind::ApiA)
+                ((difxapi_log_a_t)st.fn)(event_type, err_code, ga, st.ctx);
+            else
+                ((difx_log_a_t)st.fn)(event_type, err_code, ga, st.ctx);
+        }
+        tt_heap_free(ga);
         break;
     }
     default: break;

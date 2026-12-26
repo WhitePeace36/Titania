@@ -17,6 +17,7 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/call_refs.h"
+#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include "util/endian.h"
 #include "util/pe_view.h"
@@ -2099,15 +2100,23 @@ static WINAPI HRESULT tt_RoGetMetaDataFile(HSTRING name, IMetaDataDispenserEx_ *
     if (!nbuf || !nlen) return E_INVALIDARG;
 
     /* Split namespace from type name and check C:\Windows\System32\WinMetadata */
-    std::basic_string<WCHAR> full(nbuf, nlen);
-    size_t dot = full.rfind('.');
-    if (dot == std::basic_string<WCHAR>::npos || dot == 0 || dot + 1 >= full.size())
-        return RO_E_METADATA_INVALID_TYPE_FORMAT_;
-    std::basic_string<WCHAR> ns = full.substr(0, dot);
+    tt::CallRefs refs;
+    WCHAR *g_full = nullptr;
     HSTRING h_ns = nullptr, h_dir = nullptr;
-    HRESULT hr = tt_hstring_create((const char16_t *)ns.c_str(), &h_ns);
-    if (hr < 0) return hr;
-    hr = tt_hstring_create(TT_64 ? u"C:\\Windows\\System32\\WinMetadata" : u"C:\\Windows\\SysNative\\WinMetadata", &h_dir);   /* as RoResolveNamespace */
+    {
+        std::basic_string<WCHAR> full(nbuf, nlen);
+        size_t dot = full.rfind('.');
+        if (dot == std::basic_string<WCHAR>::npos || dot == 0 || dot + 1 >= full.size())
+            return RO_E_METADATA_INVALID_TYPE_FORMAT_;
+        std::basic_string<WCHAR> ns = full.substr(0, dot);
+        HRESULT nhr = tt_hstring_create((const char16_t *)ns.c_str(), &h_ns);
+        if (nhr < 0) return nhr;
+        g_full = static_cast<WCHAR *>(tt_heap_alloc((full.size() + 1) * sizeof(WCHAR), false));
+        if (!g_full) { tt_hstring_delete(h_ns); return E_OUTOFMEMORY; }
+        memcpy(g_full, full.c_str(), (full.size() + 1) * sizeof(WCHAR));
+        refs.hold(g_full, tt_heap_free);
+    }
+    HRESULT hr = tt_hstring_create(TT_64 ? u"C:\\Windows\\System32\\WinMetadata" : u"C:\\Windows\\SysNative\\WinMetadata", &h_dir);   /* as RoResolveNamespace */
     if (hr < 0) { tt_hstring_delete(h_ns); return hr; }
     DWORD fcnt = 0;
     HSTRING *files = nullptr;
@@ -2121,66 +2130,64 @@ static WINAPI HRESULT tt_RoGetMetaDataFile(HSTRING name, IMetaDataDispenserEx_ *
     HSTRING chosen = files[0];
     files[0] = nullptr;
     free_hstring_array(files, fcnt);
-    tt::UnwindUndo chosen_undo(chosen, [](void *p) { if (p) tt_hstring_delete((HSTRING)p); });
+    refs.hold(chosen, [](void *p) { if (p) tt_hstring_delete((HSTRING)p); });
     tt::IUnknown *imp_unk = nullptr;
-    tt::UnwindUndo imp_undo(nullptr, [](void *p) { if (p) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     if (metaDataImport) {
         uint32_t flen = 0;
         const WCHAR *fbuf = tt_hstring_buffer(chosen, &flen);
         IMetaDataDispenserEx_ *disp = metaDataDispenser;
         bool own_disp = false;
-        if (disp && !tt_probe_com_slots(disp, {4})) {
-            chosen_undo.end();
-            tt_hstring_delete(chosen);
+        if (disp && !tt_probe_com_slots(disp, {4}))
             return E_POINTER;
-        }
-        tt::UnwindUndo disp_undo(nullptr, [](void *p) { if (p) tt::com_release_safe(static_cast<IMetaDataDispenserEx_ *>(p)); });
         if (!disp) {
             auto mdd = sat_api<HRESULT (WINAPI *)(const GUID *, const GUID *, void **)>("rometadata", "MetaDataGetDispenser");
             static const GUID kClsid = { 0xE5CB7A31, 0x7512, 0x11D2, { 0x89, 0xCE, 0x00, 0x80, 0xC7, 0x92, 0xE5, 0xD8 } };
             static const GUID kIid   = { 0x31BCFCE2, 0xDAFB, 0x11D2, { 0x9F, 0x81, 0x00, 0xC0, 0x4F, 0x79, 0xA0, 0xA3 } };
             if (mdd && mdd(&kClsid, &kIid, (void **)&disp) == S_OK && disp) {
                 own_disp = true;
-                disp_undo.held(disp);
+                refs.hold(disp, [](void *p) { tt::com_release_safe(static_cast<IMetaDataDispenserEx_ *>(p)); });
             }
         }
         if (disp && fbuf) {
             static const GUID kImpIid = { 0x7DAC8207, 0xD3AE, 0x4C75, { 0x9B, 0x67, 0x92, 0x80, 0x1A, 0x49, 0x7D, 0x44 } };
-            { tt::AppCall app; hr = disp->OpenScope(fbuf, 0, kImpIid, &imp_unk); }
-            disp_undo.end();
-            if (own_disp) tt::com_release_safe(disp);
-            if (hr < 0 || !imp_unk) {
-                chosen_undo.end();
-                tt_hstring_delete(chosen);
+            auto *g_iid = static_cast<GUID *>(tt_heap_alloc(sizeof(GUID), false));
+            if (!g_iid) return E_OUTOFMEMORY;
+            *g_iid = kImpIid;
+            refs.hold(g_iid, tt_heap_free);
+            { tt::AppCall app; hr = disp->OpenScope(fbuf, 0, *g_iid, &imp_unk); }
+            refs.undo(g_iid);
+            if (own_disp) refs.undo(disp);
+            if (hr < 0 || !imp_unk)
                 return RO_E_METADATA_NAME_NOT_FOUND_;
-            }
-            imp_undo.held(imp_unk);
+            refs.hold(imp_unk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         } else {
-            disp_undo.end();
-            if (own_disp && disp) tt::com_release_safe(disp);
-            chosen_undo.end();
-            tt_hstring_delete(chosen);
             return RO_E_METADATA_NAME_NOT_FOUND_;
         }
     }
+    uint32_t out_tok = 0x02000001u;
     if (typeDefToken && metaDataImport && imp_unk) {
         uint32_t tok = 0;
         HRESULT fhr = E_FAIL;
         auto *imp = static_cast<IMetaDataImport_ *>(imp_unk);
         if (tt_probe_com_slots(imp, {9})) {
             tt::AppCall app;
-            fhr = imp->FindTypeDefByName(full.c_str(), 0, &tok);
+            fhr = imp->FindTypeDefByName(g_full, 0, &tok);
         }
         if (fhr == S_OK && tok != 0)
-            *typeDefToken = tok;
-        else
-            *typeDefToken = 0x02000001u; /* mdtTypeDef | 1 fallback for stub scope */
+            out_tok = tok;
     }
-    imp_undo.end();
-    if (metaDataImport) *metaDataImport = static_cast<IMetaDataImport_ *>(imp_unk);
-    chosen_undo.end();
-    if (metaDataFilePath) *metaDataFilePath = chosen;
-    else tt_hstring_delete(chosen);
+    if (typeDefToken && !tt_poke_copy(typeDefToken, &out_tok, sizeof(out_tok))) return E_POINTER;
+    if (metaDataImport) {
+        auto *out_imp = static_cast<IMetaDataImport_ *>(imp_unk);
+        if (!tt_poke_copy(metaDataImport, &out_imp, sizeof(out_imp))) return E_POINTER;
+    }
+    if (metaDataFilePath && !tt_poke_copy(metaDataFilePath, &chosen, sizeof(chosen))) {
+        IMetaDataImport_ *z = nullptr;
+        if (metaDataImport) (void)tt_poke_copy(metaDataImport, &z, sizeof(z));
+        return E_POINTER;
+    }
+    if (metaDataImport && imp_unk) refs.give(imp_unk);
+    if (metaDataFilePath) refs.give(chosen);
     return S_OK;
 }
 
@@ -2276,13 +2283,24 @@ struct RoPropertySetViewImpl final : IMapView_PropertySet_wt_ {
     {
         if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
         *value = nullptr;
-        uint32_t len = 0;
-        const WCHAR *buf = tt_hstring_buffer(key, &len);
-        std::u16string k = buf ? std::u16string((const char16_t *)buf, len) : std::u16string();
-        auto it = entries.find(k);
-        if (it == entries.end()) return E_BOUNDS;
-        if (it->second) tt::com_addref_safe(it->second);
-        *value = it->second;
+        tt::IInspectable *found = nullptr;
+        {
+            uint32_t len = 0;
+            const WCHAR *buf = tt_hstring_buffer(key, &len);
+            std::u16string k = buf ? std::u16string((const char16_t *)buf, len) : std::u16string();
+            auto it = entries.find(k);
+            if (it == entries.end()) return E_BOUNDS;
+            found = it->second;
+        }
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        if (found) {
+            if (!tt::com_addref_safe(found)) return E_FAIL;
+            refs.hold(found, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
+        }
+        if (!tt_poke_copy(value, &found, sizeof(found))) return E_POINTER;
+        if (found) refs.give(found);
         return S_OK;
     }
     HRESULT WINAPI get_Size(UINT32 *size) override
@@ -2309,6 +2327,8 @@ struct RoPropertySetViewImpl final : IMapView_PropertySet_wt_ {
         if (entries.size() < 2) return S_OK;
         size_t mid = entries.size() / 2;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         using EntryMap = std::map<std::u16string, tt::IInspectable *>;
         auto *left = new (std::nothrow) EntryMap();
         if (left) refs.hold(left, [](void *p) { delete static_cast<EntryMap *>(p); });
@@ -2335,8 +2355,17 @@ struct RoPropertySetViewImpl final : IMapView_PropertySet_wt_ {
         }
         for (const auto &kv : v1->entries) if (kv.second) refs.give(kv.second);
         for (const auto &kv : v2->entries) if (kv.second) refs.give(kv.second);
-        *first = v1;
-        *second = v2;
+        refs.hold(v1);
+        refs.hold(v2);
+        IMapView_PropertySet_wt_ *out1 = v1, *out2 = v2;
+        if (!tt_poke_copy(first, &out1, sizeof(out1))) return E_POINTER;
+        if (!tt_poke_copy(second, &out2, sizeof(out2))) {
+            IMapView_PropertySet_wt_ *z = nullptr;
+            (void)tt_poke_copy(first, &z, sizeof(z));
+            return E_POINTER;
+        }
+        refs.give(v2);
+        refs.give(v1);
         return S_OK;
     }
 };
@@ -2367,6 +2396,7 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
         InspRef &operator=(InspRef &&o) noexcept { if (this != &o) { InspBox *old = b_; b_ = o.b_; o.b_ = nullptr; if (old) old->unpin(); } return *this; }
         ~InspRef() { reset(); }
         void reset() { InspBox *old = b_; b_ = nullptr; if (old) old->unpin(); }
+        InspBox *detach() noexcept { InspBox *r = b_; b_ = nullptr; return r; }
         explicit operator bool() const { return b_ != nullptr; }
         InspBox *operator->() const { return b_; }
     };
@@ -2410,19 +2440,26 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
     {
         if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
         *value = nullptr;
-        uint32_t len = 0;
-        const WCHAR *buf = tt_hstring_buffer(key, &len);
-        std::u16string k = buf ? std::u16string((const char16_t *)buf, len) : std::u16string();
-        InspRef box;
+        InspBox *braw = nullptr;
         {
+            uint32_t len = 0;
+            const WCHAR *buf = tt_hstring_buffer(key, &len);
+            std::u16string k = buf ? std::u16string((const char16_t *)buf, len) : std::u16string();
             tt::ScopedLock l(lock);
             auto it = entries.find(k);
             if (it == entries.end()) return E_BOUNDS;
-            box = it->second;
+            InspRef tmp = it->second;
+            braw = tmp.detach();
         }
-        tt::IInspectable *found = box ? box->p : nullptr;
-        if (found) tt::com_addref_safe(found);
-        *value = found;
+        tt::CallRefs refs;
+        if (braw) refs.hold(braw, [](void *p) { static_cast<InspBox *>(p)->unpin(); });
+        tt::IInspectable *found = braw ? braw->p : nullptr;
+        if (found) {
+            if (!tt::com_addref_safe(found)) return E_FAIL;
+            refs.hold(found, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
+        }
+        if (!tt_poke_copy(value, &found, sizeof(found))) return E_POINTER;
+        if (found) refs.give(found);
         return S_OK;
     }
     HRESULT WINAPI get_Size(UINT32 *size) override
@@ -2480,7 +2517,8 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
         RoPropertySetViewImpl *v = new (std::nothrow) RoPropertySetViewImpl(std::move(*snap));
         if (!v) return E_OUTOFMEMORY;
         for (const auto &kv : v->entries) if (kv.second) refs.give(kv.second);
-        *view = v;
+        IMapView_PropertySet_wt_ *out_v = v;
+        if (!tt_poke_copy(view, &out_v, sizeof(out_v))) { v->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Insert(HSTRING key, tt::IInspectable *value, BOOLEAN *replaced) override
@@ -2488,58 +2526,65 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
         if (replaced && !tt_mem_writable(replaced, sizeof(*replaced))) return E_POINTER;
         uint32_t len = 0;
         const WCHAR *buf = tt_hstring_buffer(key, &len);
-        std::u16string k = buf ? std::u16string((const char16_t *)buf, len) : std::u16string();
-        InspRef nbox;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        auto *k = new (std::nothrow) std::u16string(buf ? (const char16_t *)buf : u"", buf ? len : 0);
+        if (!k) return E_OUTOFMEMORY;
+        refs.hold(k, [](void *p) { delete static_cast<std::u16string *>(p); });
+        InspBox *nraw = nullptr;
         if (value) {
-            if (!tt_probe_com_slots(value, {})) return E_INVALIDARG;
-            { tt::AppCall app; value->AddRef(); }
-            InspBox *raw = new (std::nothrow) InspBox(value);
-            if (!raw) { tt::com_release_safe(value); return E_OUTOFMEMORY; }
-            nbox = InspRef(raw);
+            if (!tt_probe_com_slots(value, {}) || !tt::com_addref_safe(value)) return E_INVALIDARG;
+            nraw = new (std::nothrow) InspBox(value);
+            if (!nraw) { tt::com_release_safe(value); return E_OUTOFMEMORY; }
+            refs.hold(nraw, [](void *p) { static_cast<InspBox *>(p)->unpin(); });
         }
-        InspRef old;
+        InspBox *old_raw = nullptr;
         bool was = false;
         {
             tt::ScopedLock l(lock);
-            auto it = entries.find(k);
+            auto it = entries.find(*k);
             if (it != entries.end()) {
                 was = true;
-                old = std::move(it->second);
-                it->second = std::move(nbox);
+                old_raw = it->second.detach();
+                it->second = InspRef(nraw);
             } else {
-                entries.emplace(std::move(k), std::move(nbox));
+                entries.emplace(std::move(*k), InspRef(nraw));
             }
         }
-        old.reset();
-        if (replaced) *replaced = was ? 1 : 0;
+        if (nraw) refs.give(nraw);
+        if (old_raw) old_raw->unpin();
+        if (replaced) {
+            BOOLEAN rep = was ? 1 : 0;
+            if (!tt_poke_copy(replaced, &rep, sizeof(rep))) return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI Remove(HSTRING key) override
     {
-        uint32_t len = 0;
-        const WCHAR *buf = tt_hstring_buffer(key, &len);
-        std::u16string k = buf ? std::u16string((const char16_t *)buf, len) : std::u16string();
-        InspRef old;
+        InspBox *old_raw = nullptr;
         {
+            uint32_t len = 0;
+            const WCHAR *buf = tt_hstring_buffer(key, &len);
+            std::u16string k = buf ? std::u16string((const char16_t *)buf, len) : std::u16string();
             tt::ScopedLock l(lock);
             auto it = entries.find(k);
             if (it == entries.end()) return E_BOUNDS;
-            old = std::move(it->second);
+            old_raw = it->second.detach();
             entries.erase(it);
         }
-        old.reset();
+        if (old_raw) old_raw->unpin();
         return S_OK;
     }
     HRESULT WINAPI Clear() override
     {
-        std::vector<InspRef> to_rel;
-        {
-            tt::ScopedLock l(lock);
-            to_rel.reserve(entries.size());
-            for (auto &kv : entries) if (kv.second) to_rel.push_back(std::move(kv.second));
-            entries.clear();
+        tt::CallRefs refs;
+        tt::ScopedLock l(lock);
+        for (auto &kv : entries) {
+            if (kv.second)
+                refs.hold(kv.second.detach(), [](void *p) { static_cast<InspBox *>(p)->unpin(); });
         }
-        to_rel.clear();
+        entries.clear();
         return S_OK;
     }
 };

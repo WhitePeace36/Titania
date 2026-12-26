@@ -1475,16 +1475,16 @@ int edit_word_move(HWND, edit *e, int c, bool left)
     if (!left && c >= st + len) return ln + 1 < (int)ls.size() ? ls[ln + 1] : (int)e->text.size();
     int r = 0;
     if (e->hloc_unicode || e->wordbreak == (void *)tt_path_word_break) {
-        WCHAR *wbuf = (WCHAR *)malloc(((size_t)len + 1) * sizeof(WCHAR));
+        WCHAR *wbuf = (WCHAR *)tt_heap_alloc(((size_t)len + 1) * sizeof(WCHAR), false);
         if (!wbuf) return left ? word_left(e->text, c) : word_right(e->text, c);
         if (len > 0) memcpy(wbuf, e->text.data() + st, (size_t)len * sizeof(WCHAR));
         wbuf[len] = 0;
         {
-            tt::UnwindUndo wbuf_undo(wbuf, free, true);
+            tt::UnwindUndo wbuf_undo(wbuf, tt_heap_free);
             tt::AppCall app;
             r = ((int (WINAPI *)(WCHAR *, int, int, int))e->wordbreak)(wbuf, c - st, len, left ? 0 : 1);
         }
-        free(wbuf);
+        tt_heap_free(wbuf);
         if (e->dead) return 0;
     } else {
         /* offsets are bytes there: map the caret in and the answer back (DBCS code pages) */
@@ -1494,15 +1494,19 @@ int edit_word_move(HWND, edit *e, int c, bool left)
         int pre_len = (int)strlen(pre);
         free(pre);
         int alen = (int)strlen(a);
+        char *ga = (char *)tt_heap_alloc((size_t)alen + 1, false);
+        if (!ga) { free(a); return left ? word_left(e->text, c) : word_right(e->text, c); }
+        memcpy(ga, a, (size_t)alen + 1);
+        free(a);
         {
-            tt::UnwindUndo a_undo(a, free, true);
+            tt::UnwindUndo ga_undo(ga, tt_heap_free);
             tt::AppCall app;
-            r = ((int (WINAPI *)(char *, int, int, int))e->wordbreak)(a, pre_len, alen, left ? 0 : 1);
+            r = ((int (WINAPI *)(char *, int, int, int))e->wordbreak)(ga, pre_len, alen, left ? 0 : 1);
         }
-        if (e->dead) { free(a); return 0; }
-        WCHAR *u = r > 0 ? tt_acp2w(a, r < alen ? r : alen) : nullptr;
+        if (e->dead) { tt_heap_free(ga); return 0; }
+        WCHAR *u = r > 0 ? tt_acp2w(ga, r < alen ? r : alen) : nullptr;
         if (r > 0) r = u ? (int)tt_wcslen(u) : 0;
-        free(u); free(a);
+        free(u); tt_heap_free(ga);
     }
     /* the procedure may have changed the text (SetWindowText) or destroyed the window: stay inside the current text */
     int sz = e->dead ? 0 : (int)e->text.size(), p = st + (r < 0 ? 0 : r > len ? len : r);

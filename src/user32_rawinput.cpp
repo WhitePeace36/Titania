@@ -1,5 +1,6 @@
 /* user32_rawinput.cpp: raw input, thread exit, test hooks, TrackMouseEvent, SendInput (split from user32.cpp) */
 #include "user32_internal.h"
+#include "util/guest_copy.h"
 #include "util/nosuspend.h"
 #include "util/steam_input_filter.h"
 #include "util/tls_pointer.h"
@@ -843,14 +844,13 @@ void tt_user32::track_pointer_left(void)                    /* the pointer left 
 }
 static WINAPI BOOL tt_TrackMouseEvent(TRACKMOUSEEVENT_ *arg)
 {
-    NTSTATUS pst = 0;
-    if (!arg || !tt_probe_read_range(arg, sizeof(DWORD), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    if (arg->cbSize != sizeof *arg) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_probe_read_range(arg, sizeof *arg, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    TRACKMOUSEEVENT_ req = *arg;   /* program memory only without track_lock: a fault would leave it locked */
+    DWORD cb = 0;
+    if (!arg || !tt_peek_copy(&cb, &arg->cbSize, sizeof(cb))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (cb != sizeof *arg) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    TRACKMOUSEEVENT_ req;
+    if (!tt_peek_copy(&req, arg, sizeof(req))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     const TRACKMOUSEEVENT_ *t = &req;
     if (req.dwFlags & TME_QUERY) {
-        if (!tt_probe_write_range(arg, sizeof *arg, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         DWORD my_tid = (DWORD)tt_ensure_thread()->tid;
         pthread_mutex_lock(&track_lock);
         tt_window *tw = track.flags ? tt_window_get(track.hwnd) : nullptr;
@@ -859,7 +859,7 @@ static WINAPI BOOL tt_TrackMouseEvent(TRACKMOUSEEVENT_ *arg)
         req.hwndTrack = mine ? track.hwnd : NULL;
         req.dwHoverTime = (mine && (track.flags & TME_HOVER)) ? track.hover_ms : 0;
         pthread_mutex_unlock(&track_lock);
-        *arg = req;
+        if (!tt_poke_copy(arg, &req, sizeof(req))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         return TRUE;
     }
     UINT hover_ht = 400;
