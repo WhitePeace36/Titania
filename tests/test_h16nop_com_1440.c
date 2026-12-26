@@ -444,6 +444,16 @@ static HRESULT WINAPI mcb_inv(void *s, void *res)
 }
 static MmcssCbVtbl g_mcb_vtbl = { mcb_qi, mcb_ar, mcb_rel, mcb_gp, mcb_inv };
 
+struct rtwq_av_ctx {
+    HRESULT (WINAPI *alloc_q)(int, DWORD *);
+    HRESULT (WINAPI *lock_sh)(const WCHAR *, LONG, DWORD *, DWORD *);
+    const WCHAR *str;
+    DWORD *taskid;
+    DWORD *queue;
+};
+static void call_rtwq_aq(void *p) { struct rtwq_av_ctx *c = (struct rtwq_av_ctx *)p; c->alloc_q(0, c->queue); }
+static void call_rtwq_lsh(void *p) { struct rtwq_av_ctx *c = (struct rtwq_av_ctx *)p; c->lock_sh(c->str, 0, c->taskid, c->queue); }
+
 static void test_rtworkq(void)
 {
     HMODULE h = LoadLibraryW(L"rtworkq.dll");
@@ -480,12 +490,22 @@ static void test_rtworkq(void)
     HRESULT hr = r_per(g_nx_page, NULL, &key);
     CHECK(hr == E_INVALIDARG, "RtwqAddPeriodicCallback NX cb hr=0x%08lx", (unsigned long)hr);
 
-    /* (b) Unprobed out-params / input strings */
-    CHECK(r_aq(0, (DWORD *)g_ro_page) == E_POINTER, "RtwqAllocateWorkQueue RO out");
-    CHECK(r_dl(1, 1000, (HANDLE *)g_ro_page) == E_POINTER, "RtwqSetDeadline RO out");
-    DWORD qid = 0;
-    CHECK(r_lsh((const WCHAR *)(g_two_pages + 4096), 0, NULL, &qid) == E_POINTER, "RtwqLockSharedWorkQueue bad str");
-    CHECK(r_lsh(L"Audio", 0, (DWORD *)g_ro_page, &qid) == E_POINTER, "RtwqLockSharedWorkQueue RO taskid");
+    /* (b) Unprobed out-params / input strings (Win11 26100 sweep122: AllocateWorkQueue / LockSharedWorkQueue raise C0000005 on non-NULL bad ptrs, E_POINTER on NULL) */
+    {
+        struct rtwq_av_ctx av = { r_aq, r_lsh, NULL, NULL, (DWORD *)g_ro_page };
+        struct seh_node sn = { 0, 0 };
+        CHECK(r_aq(0, NULL) == E_POINTER, "RtwqAllocateWorkQueue NULL out");
+        CHECK(seh_call(call_rtwq_aq, &av, &sn) == 1 && sn.code == STATUS_ACCESS_VIOLATION, "RtwqAllocateWorkQueue RO out -> C0000005");
+        CHECK(r_dl(1, 1000, (HANDLE *)g_ro_page) == E_POINTER, "RtwqSetDeadline RO out");
+        DWORD qid = 0;
+        CHECK(r_lsh(NULL, 0, NULL, &qid) == E_POINTER, "RtwqLockSharedWorkQueue NULL str");
+        av.str = (const WCHAR *)(g_two_pages + 4096); av.taskid = NULL; av.queue = &qid;
+        sn.asked = 0; sn.code = 0;
+        CHECK(seh_call(call_rtwq_lsh, &av, &sn) == 1 && sn.code == STATUS_ACCESS_VIOLATION, "RtwqLockSharedWorkQueue bad str -> C0000005");
+        av.str = L"Audio"; av.taskid = (DWORD *)g_ro_page; av.queue = &qid;
+        sn.asked = 0; sn.code = 0;
+        CHECK(seh_call(call_rtwq_lsh, &av, &sn) == 1 && sn.code == STATUS_ACCESS_VIOLATION, "RtwqLockSharedWorkQueue RO taskid -> C0000005");
+    }
 
     /* (c) AsyncResult TT_LEAF sanity */
     void *ar = NULL;

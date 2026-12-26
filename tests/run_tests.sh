@@ -7446,6 +7446,7 @@ run "test_p132_fcapp_1440 (Push 132 File-Caps & Artificial Limits: SIB-FCAP-1/7,
 run "test_p132_oleinst_1440 (Push 132 OLE/Installers/Metadata/MSHTML: H17G-3/4, H17H-9, SIB-ALIM-14/17, SIB-FCAP-8/11)" "TEST_P132_OLEINST_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p132_oleinst_1440.exe
 run "test_h17_uid2d_1440 (Hunt-17 UI/DWrite/D2D1: H17B-11 DPI unwind, SIB-ALIM-21 WM_SETTEXT >65536, H17B-9 color run, H17B-5 CopyFromRenderTarget pin, H17B-10 GetGlyphRunWorldBounds)" "TEST_H17_UID2D_1440 OK" env -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h17_uid2d_1440.exe
 run "test_alim_mfgdi_1440 (SIB-ALIM-8 MF/DShow/GDI+/WIC/D2D1 caps, SIB-H17IB-1/2 guest-VM staging, H17C-9 SetTopology unwind, SIB-H17AE-14/16 at_end split)" "TEST_ALIM_MFGDI_1440 OK" env -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 prlimit --core=1 ../titania test_alim_mfgdi_1440.exe
+run "test_rtwq_geom_1440 (Golden-red 1B rtworkq Win11 C0000005 fault parity + SIB-ALIM-21-GEOM unbounded SetWindowTextW/A)" "TEST_RTWQ_GEOM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_rtwq_geom_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

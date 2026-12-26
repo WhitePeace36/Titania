@@ -1,5 +1,7 @@
 /* user32_geom.cpp: window text, the geometry APIs (split from user32.cpp) */
 #include "user32_internal.h"
+#include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/rwlock.h"
 #include "util/traced.h"
 #include "util/win_id.h"
@@ -36,9 +38,10 @@ extern "C" char *tt_user32_dup_title_utf8(tt_window *w)
 void tt_user32::set_title(tt_window *w, const WCHAR *t)
 {
     size_t n = t ? tt_wcslen(t) : 0;
-    WCHAR *c = (WCHAR *)malloc((n + 1) * 2);
+    if (n >= SIZE_MAX / sizeof(WCHAR)) return;
+    WCHAR *c = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
     if (!c) return;
-    if (t) memcpy(c, t, n * 2);
+    if (t) memcpy(c, t, n * sizeof(WCHAR));
     c[n] = 0;
     char *u = __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) ? tt_w2u(c, -1) : NULL;
     pthread_mutex_lock(&win_lock);
@@ -65,14 +68,16 @@ static WINAPI BOOL tt_SetWindowTextW(HWND h, LPCWSTR t)
 {
     static const WCHAR empty[1] = { 0 };
     if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }   /* another process's: sent there */
-    if (t && !tt_safe_cwcsnlen(t, 0x100000, NULL)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    size_t slen = 0;
+    if (t && !tt_peek_len(t, &slen)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     if (__builtin_expect(tt_syscall_record, 0)) trace_set_text(h, t);
     return send_message_from(h, WM_SETTEXT, 0, (LPARAM)(t ? t : empty), 2) != 0;
 }
 static WINAPI BOOL tt_SetWindowTextA(HWND h, LPCSTR t)
 {
     if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (t && !tt_safe_cstrnlen(t, 0x100000, NULL)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    size_t slen = 0;
+    if (t && !tt_peek_len(t, &slen)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     return send_message_from(h, WM_SETTEXT, 0, (LPARAM)(t ? t : ""), 1) != 0;
 }
 /* the stored title (DefWindowProc's WM_GETTEXT / WM_GETTEXTLENGTH) */
@@ -80,24 +85,29 @@ int tt_user32::title_text_w(HWND h, LPWSTR buf, int n)
 {
     if (n <= 0 || !buf) return 0;
     WCHAR small[256];
-    std::vector<WCHAR> heap;
+    WCHAR *heap = NULL;
     const WCHAR *src = small;
     int l = 0;
     pthread_mutex_lock(&win_lock);
     tt_window *w = tt_window_get(h);
     if (!w) { pthread_mutex_unlock(&win_lock); return 0; }
     if (w->title) {
-        l = (int)tt_wcslen(w->title);
-        if (l >= n) l = n - 1;
+        size_t wlen = tt_wcslen(w->title);
+        l = wlen >= (size_t)n ? n - 1 : (int)wlen;
         if (l > 0) {
             if (l <= (int)(sizeof(small) / sizeof(small[0]))) memcpy(small, w->title, (size_t)l * sizeof(WCHAR));
-            else { heap.resize((size_t)l); memcpy(heap.data(), w->title, (size_t)l * sizeof(WCHAR)); src = heap.data(); }
+            else {
+                heap = (WCHAR *)malloc((size_t)l * sizeof(WCHAR));
+                if (!heap) { pthread_mutex_unlock(&win_lock); return 0; }
+                memcpy(heap, w->title, (size_t)l * sizeof(WCHAR));
+                src = heap;
+            }
         }
     }
     pthread_mutex_unlock(&win_lock);
-    if (!tt_mem_writable(buf, (size_t)(l + 1) * sizeof(WCHAR))) return 0;
-    if (l) memcpy(buf, src, (size_t)l * sizeof(WCHAR));
-    buf[l] = 0;
+    if (!tt_mem_writable(buf, ((size_t)l + 1) * sizeof(WCHAR))) { free(heap); return 0; }
+    if ((l && !tt_poke_copy(buf, src, (size_t)l * sizeof(WCHAR))) || !tt_poke_zero(buf + l, sizeof(WCHAR))) { free(heap); return 0; }
+    free(heap);
     return l;
 }
 int tt_user32::title_text_a(HWND h, LPSTR buf, int n)
@@ -108,11 +118,10 @@ int tt_user32::title_text_a(HWND h, LPSTR buf, int n)
     char *s = !w ? NULL : (w->title ? tt_w2acp(w->title, -1) : strdup(""));
     pthread_mutex_unlock(&win_lock);
     if (!s) return 0;
-    int l = (int)strlen(s);
-    if (l >= n) l = n - 1;
-    if (!tt_mem_writable(buf, (size_t)(l + 1))) { free(s); return 0; }
-    memcpy(buf, s, (size_t)l);
-    buf[l] = 0;
+    size_t slen = strlen(s);
+    int l = slen >= (size_t)n ? n - 1 : (int)slen;
+    if (!tt_mem_writable(buf, (size_t)l + 1)) { free(s); return 0; }
+    if ((l && !tt_poke_copy(buf, s, (size_t)l)) || !tt_poke_zero(buf + l, 1)) { free(s); return 0; }
     free(s);
     return l;
 }

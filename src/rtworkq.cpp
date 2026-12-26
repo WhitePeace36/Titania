@@ -23,7 +23,9 @@
 #include "util/far_call.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/guest_raise.h"
 #include "util/leaf.h"
+#include "util/peek_len.h"
 #include "util/random.h"
 #include "util/rwlock.h"
 #include "util/sent_messages.h"
@@ -453,6 +455,36 @@ void copy_wstr_trunc(WCHAR *dst, size_t cap, const WCHAR *src)
     dst[i] = 0;
 }
 
+void read_guest_wstr_trunc_raise(WCHAR *dst, size_t cap, const WCHAR *src)
+{
+    if (!cap) return;
+    size_t i = 0;
+    while (i + 1 < cap) {
+        uint16_t ch = 0;
+        while (__builtin_expect(!tt_peek_u16(src + i, &ch), 0)) tt_raise_guest_fault(false);
+        if (!ch) break;
+        dst[i++] = (WCHAR)ch;
+    }
+    dst[i] = 0;
+}
+
+WCHAR *read_guest_wstr_alloc_raise(const WCHAR *src)
+{
+    for (;;) {
+        size_t len = 0;
+        while (__builtin_expect(!tt_peek_len(src, &len), 0)) tt_raise_guest_fault(false);
+        if (len >= SIZE_MAX / sizeof(WCHAR)) return nullptr;
+        WCHAR *buf = (WCHAR *)malloc((len + 1) * sizeof(WCHAR));
+        if (!buf) return nullptr;
+        if (!len || tt_peek_copy(buf, src, len * sizeof(WCHAR))) {
+            buf[len] = 0;
+            return buf;
+        }
+        free(buf);
+        tt_raise_guest_fault(false);
+    }
+}
+
 bool wcs_ieq(const WCHAR *a, const WCHAR *b)
 {
     static const WCHAR empty_w[1] = { 0 };
@@ -549,10 +581,11 @@ struct UserQueue {
     int long_running_refs = 0; /* Win11: RtwqSetLongRunning is reference-counted */
     /* shared work queue identity & MMCSS metadata (protected by queues_lock) */
     bool is_shared = false;
-    std::vector<WCHAR> shared_class;
+    WCHAR *shared_class = nullptr;
     LONG shared_priority = 0;
     MmcssInfo mmcss;
     int mmcss_active = 0;     /* atomic mirror of mmcss.registered for lock-free fast path */
+    ~UserQueue() { free(shared_class); }
 };
 
 pthread_mutex_t queues_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1612,8 +1645,9 @@ HRESULT tt_rtwq_put_work_item_cb(DWORD queue, LONG priority, IMFAsyncCallback_ *
 HRESULT tt_rtwq_allocate_work_queue(int type, DWORD *queue)
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
-    if (!queue || !tt_mem_writable(queue, sizeof(*queue))) return E_POINTER;
+    if (!queue) return E_POINTER;
     if (type < WQ_STANDARD || type > WQ_MULTITHREADED) return E_INVALIDARG;
+    tt_guest_touch(queue, sizeof(*queue));   /* Win11 26100 raises C0000005 before creating a queue */
     UserQueue *q = new (std::nothrow) UserQueue;
     if (!q) return E_OUTOFMEMORY;
     q->type = type;
@@ -1622,21 +1656,24 @@ HRESULT tt_rtwq_allocate_work_queue(int type, DWORD *queue)
         q->refs++;   /* the window thread's reference */
         if (!q->wake || !start_window_thread(q)) { q->refs = 1; unref_queue(q); return E_OUTOFMEMORY; }
     }
-    *queue = publish_queue(q);
+    DWORD id = publish_queue(q);
+    tt_guest_write(queue, &id, sizeof(id));
     return S_OK;
 }
 
 HRESULT tt_rtwq_allocate_serial_work_queue(DWORD target_queue, DWORD *queue)
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
-    if (!queue || !tt_mem_writable(queue, sizeof(*queue))) return E_POINTER;
+    if (!queue) return E_POINTER;
+    tt_guest_touch(queue, sizeof(*queue));   /* Win11 26100 raises C0000005 before locking target */
     HRESULT hr = tt_rtwq_lock_work_queue(target_queue);
     if (hr < 0) return hr;
     UserQueue *q = new (std::nothrow) UserQueue;
     if (!q) { tt_rtwq_unlock_work_queue(target_queue); return E_OUTOFMEMORY; }
     q->type = WQ_SERIAL;
     q->target_id = target_queue;
-    *queue = publish_queue(q);
+    DWORD id = publish_queue(q);
+    tt_guest_write(queue, &id, sizeof(id));
     return S_OK;
 }
 
@@ -1674,20 +1711,25 @@ HRESULT tt_rtwq_unlock_work_queue(DWORD queue)
 HRESULT tt_rtwq_lock_shared_work_queue(const WCHAR *usageclass, LONG priority, DWORD *taskid, DWORD *queue)
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
-    if (!usageclass || !queue || !tt_mem_writable(queue, sizeof(*queue))) return E_POINTER;
-    std::u16string ucls;
-    if (!tt_read_guest_wstr(usageclass, ucls)) return E_POINTER;
-    std::vector<WCHAR> cls(ucls.size() + 1);
-    if (!ucls.empty()) memcpy(cls.data(), ucls.data(), ucls.size() * sizeof(WCHAR));
-    cls[ucls.size()] = 0;
+    if (!usageclass || !queue) return E_POINTER;
+    size_t ulen = 0;
+    while (__builtin_expect(!tt_peek_len(usageclass, &ulen), 0)) tt_raise_guest_fault(false);
+    if (!ulen && taskid) return E_INVALIDARG;
+    DWORD tid = 0;
+    if (taskid) {
+        tt_guest_read(&tid, taskid, sizeof(tid));   /* raises access=read on unmapped taskid */
+        tt_guest_touch(taskid, sizeof(*taskid));    /* raises access=write on RO taskid before locking */
+    }
+    tt_guest_touch(queue, sizeof(*queue));
+    WCHAR *cls = read_guest_wstr_alloc_raise(usageclass);
+    if (!cls) return E_OUTOFMEMORY;
     const bool mmcss = cls[0] != 0;
-    if (!mmcss && taskid) return E_INVALIDARG;
-    if (taskid && !tt_mem_writable(taskid, sizeof(*taskid))) return E_POINTER;
-    DWORD id = 0, tid = taskid ? *taskid : 0;
+    if (!mmcss && taskid) { free(cls); return E_INVALIDARG; }
+    DWORD id = 0;
     {
         tt::ScopedLock l(queues_lock);
         for (UserQueue *q : user_queues) {
-            if (!q->is_shared || q->shared_priority != priority || !wcs_ieq(q->shared_class.data(), cls.data())) continue;
+            if (!q->is_shared || q->shared_priority != priority || !wcs_ieq(q->shared_class, cls)) continue;
             q->locks++;
             id = q->id;
             tid = q->mmcss.task_id;
@@ -1695,14 +1737,15 @@ HRESULT tt_rtwq_lock_shared_work_queue(const WCHAR *usageclass, LONG priority, D
         }
         if (!id) {
             UserQueue *q = new (std::nothrow) UserQueue;
-            if (!q) return E_OUTOFMEMORY;
+            if (!q) { l.unlock(); free(cls); return E_OUTOFMEMORY; }
             q->type = WQ_MULTITHREADED;
             q->is_shared = true;
             q->shared_class = cls;
+            cls = nullptr;
             q->shared_priority = priority;
             if (mmcss) {
                 if (!tid) tid = alloc_mmcss_task_id();
-                copy_wstr_trunc(q->mmcss.cls, MMCSS_CLASS_MAX, cls.data());
+                copy_wstr_trunc(q->mmcss.cls, MMCSS_CLASS_MAX, q->shared_class);
                 q->mmcss.priority = priority;
                 q->mmcss.task_id = tid;
                 q->mmcss.registered = true;
@@ -1712,8 +1755,9 @@ HRESULT tt_rtwq_lock_shared_work_queue(const WCHAR *usageclass, LONG priority, D
             user_queues.push_back(q);
         }
     }
-    if (taskid) *taskid = tid;
-    *queue = id;
+    free(cls);
+    if (taskid) tt_guest_write(taskid, &tid, sizeof(tid));
+    tt_guest_write(queue, &id, sizeof(id));
     return S_OK;
 }
 
@@ -1944,11 +1988,7 @@ HRESULT tt_rtwq_begin_register_work_queue_with_mmcss(DWORD queue, const WCHAR *m
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!mmcss_class) return E_INVALIDARG;
     WCHAR cls[MMCSS_CLASS_MAX];
-    {
-        std::u16string ucls;
-        if (!tt_read_guest_wstr(mmcss_class, ucls)) return E_POINTER;
-        copy_wstr_trunc(cls, MMCSS_CLASS_MAX, (const WCHAR *)ucls.c_str());
-    }
+    read_guest_wstr_trunc_raise(cls, MMCSS_CLASS_MAX, mmcss_class);
     if (!cls[0]) return (HRESULT)0x8007060Eu; /* HRESULT_FROM_WIN32(ERROR_INVALID_TASK_NAME) */
     if (!cb) return E_INVALIDARG;
     if (!valid_queue_id(queue)) return RTWQ_E_INVALID_WORKQUEUE;
@@ -2055,12 +2095,11 @@ HRESULT tt_rtwq_register_platform_with_mmcss(const WCHAR *mmcss_class, DWORD *ta
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!mmcss_class || !taskid) return E_INVALIDARG;
-    if (!tt_mem_writable(taskid, sizeof(*taskid))) return E_POINTER;
-    std::u16string ucls;
-    if (!tt_read_guest_wstr(mmcss_class, ucls)) return E_POINTER;
     WCHAR cls[MMCSS_CLASS_MAX];
-    copy_wstr_trunc(cls, MMCSS_CLASS_MAX, (const WCHAR *)ucls.c_str());
-    DWORD tid = cls[0] ? *taskid : 0;
+    read_guest_wstr_trunc_raise(cls, MMCSS_CLASS_MAX, mmcss_class);
+    DWORD tid = 0;
+    if (cls[0]) tt_guest_read(&tid, taskid, sizeof(tid));
+    tt_guest_touch(taskid, sizeof(*taskid));
     if (cls[0] && !tid) tid = alloc_mmcss_task_id();
     LONG prio = cls[0] ? priority : 0;
     {
@@ -2078,7 +2117,7 @@ HRESULT tt_rtwq_register_platform_with_mmcss(const WCHAR *mmcss_class, DWORD *ta
             __atomic_store_n(&sys_mmcss_active[i], sys_mmcss[i].registered ? 1 : 0, __ATOMIC_RELEASE);
         }
     }
-    *taskid = tid;
+    tt_guest_write(taskid, &tid, sizeof(tid));
     return S_OK;
 }
 

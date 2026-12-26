@@ -16093,3 +16093,6 @@ src/wic_convert.cpp                  ^test_alim_mfgdi_1440\b
 src/wic_codecs.cpp                   ^test_alim_mfgdi_1440\b
 src/d2d1_effect.cpp                  ^test_alim_mfgdi_1440\b
 tests/test_alim_mfgdi_1440.c         ^test_alim_mfgdi_1440\b
+src/rtworkq.cpp             ^(rtworkq|test_rtwq_geom_1440|test_h16nop_com_1440|wave_1440_media_lock_faults)\b
+src/user32_geom.cpp         ^(window|test_rtwq_geom_1440)\b
+tests/test_rtwq_geom_1440.c ^test_rtwq_geom_1440\b
