@@ -20,6 +20,7 @@
  *                              RtlAssert, RtlCopyMemoryNonTemporal, RtlNtStatusToDosErrorNoTeb, RtlIsEcCode, WinSqm*
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/rwlock.h"
 #include "util/pe_view.h"
 #include "util/win_id.h"
@@ -535,7 +536,7 @@ static inline UNICODE_STRING make_ustr(USHORT len, USHORT maxlen, WCHAR *buf)
     return u;
 }
 
-static NTSTATUS open_reg_rel(ULONG rel, const WCHAR *path, HANDLE *out_handle, bool create)
+static NTSTATUS open_reg_rel(ULONG rel, const WCHAR *path, HANDLE *out_handle, bool create, DWORD access)
 {
     std::u16string full;
     NTSTATUS st = build_reg_path(rel, path, full);
@@ -550,22 +551,44 @@ static NTSTATUS open_reg_rel(ULONG rel, const WCHAR *path, HANDLE *out_handle, b
     oa.ObjectName = &us;
     oa.Attributes = 0x40; /* OBJ_CASE_INSENSITIVE */
     if (create)
-        return tt_nt_create_key_internal(out_handle, 0xF003Fu /* KEY_ALL_ACCESS */, &oa, 0, nullptr, 0, nullptr, false, false);
-    return tt_nt_open_key_ex_internal(out_handle, 0xF003Fu /* KEY_ALL_ACCESS */, &oa, 0, false);
+        return tt_nt_create_key_internal(out_handle, access, &oa, 0, nullptr, 0, nullptr, false, false);
+    return tt_nt_open_key_ex_internal(out_handle, access, &oa, 0, false);
 }
 
 /* ================================================================== Misc state */
 
 static __thread HANDLE g_current_tx = nullptr;
 
-struct NTUSER_PFN_STATE_ {
-    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    bool initialized = true;
+struct NTUSER_PFN_TABLES_ {
     uint64_t procsA[24] = {};     /* 0xC0 bytes each (>0x80 && <0x100), consecutive A/W/workers tables */
     uint64_t procsW[24] = {};
     uint64_t workers[24] = {};
 };
+struct NTUSER_PFN_STATE_ {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    bool initialized = true;
+    NTUSER_PFN_TABLES_ *tables = nullptr;
+};
 static NTUSER_PFN_STATE_ g_ntuser_pfn;
+
+static NTUSER_PFN_TABLES_ *ensure_ntuser_pfn_tables(void)
+{
+    NTUSER_PFN_TABLES_ *t = __atomic_load_n(&g_ntuser_pfn.tables, __ATOMIC_ACQUIRE);
+    if (t) return t;
+    NTUSER_PFN_TABLES_ *fresh = (NTUSER_PFN_TABLES_ *)tt_heap_alloc(sizeof(NTUSER_PFN_TABLES_), true);
+    if (!fresh) return nullptr;
+    pthread_mutex_lock(&g_ntuser_pfn.lock);
+    if (!g_ntuser_pfn.tables) {
+        __atomic_store_n(&g_ntuser_pfn.tables, fresh, __ATOMIC_RELEASE);
+        t = fresh;
+        fresh = nullptr;
+    } else {
+        t = g_ntuser_pfn.tables;
+    }
+    pthread_mutex_unlock(&g_ntuser_pfn.lock);
+    if (fresh) tt_heap_free(fresh);
+    return t;
+}
 
 /* WinSqm session tracking */
 struct SQM_STATE_ {
@@ -1028,7 +1051,7 @@ static WINAPI NTSTATUS tt_RtlCheckRegistryKey(ULONG rel, WCHAR *path)
     if (!(rel & 0xFFu) && plen == 0) return ST_OBJECT_PATH_SYNTAX_BAD;
     if ((rel & 0xFFu) <= RTL_REG_USER && plen == 0) return ST_SUCCESS;
     HANDLE hk = nullptr;
-    NTSTATUS st = open_reg_rel(rel, path, &hk, false);
+    NTSTATUS st = open_reg_rel(rel, path, &hk, false, 0x20019u /* KEY_READ */);
     if (st == ST_SUCCESS) {
         LOOKUP_API(cl, "ntdll", NtClose, NTSTATUS (WINAPI *)(HANDLE));
         if (cl && hk) cl(hk);
@@ -1046,7 +1069,7 @@ static WINAPI NTSTATUS tt_RtlCreateRegistryKey(ULONG rel, WCHAR *path)
     if (!base_rel && plen == 0) return ST_OBJECT_PATH_SYNTAX_BAD;
     if (base_rel <= RTL_REG_USER && plen == 0) return ST_SUCCESS;
     HANDLE hk = nullptr;
-    NTSTATUS st = open_reg_rel(base_rel, path, &hk, true);
+    NTSTATUS st = open_reg_rel(base_rel, path, &hk, true, 0xF003Fu /* KEY_ALL_ACCESS */);
     if (st == ST_SUCCESS && hk) {
         LOOKUP_API(cl, "ntdll", NtClose, NTSTATUS (WINAPI *)(HANDLE));
         if (cl) cl(hk);
@@ -1065,7 +1088,7 @@ static WINAPI NTSTATUS tt_RtlDeleteRegistryValue(ULONG rel, const WCHAR *path, c
     vs.Buffer = (WCHAR *)value_name;
     if (rel & RTL_REG_HANDLE) return tt_nt_delete_value_key_internal((HANDLE)path, &vs);
     HANDLE hk = nullptr;
-    NTSTATUS st = open_reg_rel(rel, path, &hk, false);
+    NTSTATUS st = open_reg_rel(rel, path, &hk, false, 0x0002u /* KEY_SET_VALUE */);
     if (st) return st;
     st = tt_nt_delete_value_key_internal(hk, &vs);
     if (cl) cl(hk);
@@ -1084,7 +1107,7 @@ static WINAPI NTSTATUS tt_RtlWriteRegistryValue(ULONG rel, const WCHAR *path, co
     vs.Buffer = (WCHAR *)name;
     if (rel & RTL_REG_HANDLE) return tt_nt_set_value_key_internal((HANDLE)path, &vs, 0, type, data, len, true);
     HANDLE hk = nullptr;
-    NTSTATUS st = open_reg_rel(rel, path, &hk, false);
+    NTSTATUS st = open_reg_rel(rel, path, &hk, false, 0x0002u /* KEY_SET_VALUE */);
     if (st) return st;
     st = tt_nt_set_value_key_internal(hk, &vs, 0, type, data, len, true);
     if (cl) cl(hk);
@@ -1112,11 +1135,52 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
     if (rel & RTL_REG_HANDLE) {
         topkey = (HANDLE)path;
     } else {
-        st = open_reg_rel(rel, path, &topkey, false);
+        DWORD top_acc = 0x20019u /* KEY_READ */;
+        for (size_t i = 0; i < 4096u; i++) {
+            RTL_QUERY_REGISTRY_TABLE_ qt = {};
+            NTSTATUS pst = ST_SUCCESS;
+            if (!tt_probe_read_val(&table[i], &qt, &pst)) break;
+            if (!qt.QueryRoutine && !qt.Name) break;
+            if (qt.Flags & RTL_QREG_DELETE) { top_acc |= 0x0002u /* KEY_SET_VALUE */; break; }
+        }
+        st = open_reg_rel(rel, path, &topkey, false, top_acc);
         if (st) return st;
         owned_top = true;
     }
     HANDLE h = topkey;
+
+    auto expand_reg_str = [&](const BYTE *src_bytes, ULONG src_len, WCHAR **out_guest_buf, ULONG *out_need) -> NTSTATUS {
+        *out_guest_buf = nullptr;
+        *out_need = 0;
+        if (!exp) return ST_NOT_SUPPORTED;
+        if (src_len > 65534u) return ST_BUFFER_OVERFLOW;
+        struct exp_hdr_t { UNICODE_STRING src_us, dst_us; ULONG need; };
+        size_t hdr_sz = (sizeof(exp_hdr_t) + 7u) & ~(size_t)7u;
+        size_t src_cap = src_len ? (size_t)src_len : 2u;
+        BYTE *stage = (BYTE *)tt_heap_alloc(hdr_sz + src_cap, true);
+        if (!stage) return ST_NO_MEMORY;
+        struct GuestFree { void *p; ~GuestFree() { if (p) tt_heap_free(p); } } stage_g{ stage };
+        exp_hdr_t *eh = (exp_hdr_t *)stage;
+        WCHAR *src_w = (WCHAR *)(stage + hdr_sz);
+        if (src_len) memcpy(src_w, src_bytes, src_len);
+        eh->src_us = make_ustr((USHORT)(src_len >= 2 ? src_len - 2 : src_len), (USHORT)src_len, src_w);
+        eh->dst_us = {};
+        eh->need = 0;
+        NTSTATUS est = exp(env, &eh->src_us, &eh->dst_us, &eh->need);
+        if (est != ST_SUCCESS && est != ST_BUFFER_TOO_SMALL) return est;
+        ULONG need = eh->need;
+        if (need > 65534u) return ST_BUFFER_OVERFLOW;
+        size_t out_bytes = need ? (size_t)need : 2u;
+        WCHAR *dst_w = (WCHAR *)tt_heap_alloc(out_bytes + 2u, true);
+        if (!dst_w) return ST_NO_MEMORY;
+        eh->dst_us = make_ustr(0, (USHORT)out_bytes, dst_w);
+        eh->need = 0;
+        est = exp(env, &eh->src_us, &eh->dst_us, &eh->need);
+        if (est != ST_SUCCESS) { tt_heap_free(dst_w); return est; }
+        *out_guest_buf = dst_w;
+        *out_need = eh->need ? eh->need : need;
+        return ST_SUCCESS;
+    };
 
     size_t buf_cap = 256;
     BYTE *buf = (BYTE *)malloc(buf_cap);
@@ -1144,8 +1208,8 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
         ULONG type = 0, dlen = 0;
         const BYTE *data = nullptr;
         BYTE *msz_raw = nullptr;
-        struct MszGuard { BYTE **p; ~MszGuard() { free(*p); } } msz_guard{ &msz_raw };
-        tt::UnwindUndo msz_undo(nullptr, free);
+        struct MszGuard { BYTE **p; ~MszGuard() { if (*p) tt_heap_free(*p); } } msz_guard{ &msz_raw };
+        tt::UnwindUndo msz_undo(nullptr, tt_heap_free);
         if (full_info) {
             /* KEY_VALUE_FULL_INFORMATION: TitleIndex(4), Type(4), DataOffset(4), DataLength(4), NameLength(4), Name[] */
             ULONG doff = 0;
@@ -1155,7 +1219,7 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
             data = full_info + doff;
             if (type == 7 /* REG_MULTI_SZ */) {
                 if (dlen > 0x7FFFFFF0u) return ST_NO_MEMORY;
-                BYTE *raw = (BYTE *)malloc((size_t)dlen + 6u);
+                BYTE *raw = (BYTE *)tt_heap_alloc((size_t)dlen + 6u, true);
                 if (!raw) return ST_NO_MEMORY;
                 if (dlen) memcpy(raw, data, dlen);
                 size_t msz_len = dlen;
@@ -1206,20 +1270,20 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
                 if (!tt_probe_write_range(dst_us, sizeof(UNICODE_STRING), &st)) return st;
                 if (type == 7 && !(q.Flags & RTL_QREG_NOEXPAND)) return ST_INVALID_PARAMETER;
                 if (type == 2 && !(q.Flags & RTL_QREG_NOEXPAND) && exp) {
-                    if (dlen > 65534u) return ST_BUFFER_OVERFLOW;
-                    UNICODE_STRING src_us = make_ustr((USHORT)(dlen >= 2 ? dlen - 2 : dlen), (USHORT)dlen, (WCHAR *)data);
-                    UNICODE_STRING probe = {};
+                    WCHAR *exp_w = nullptr;
                     ULONG need = 0;
-                    exp(env, &src_us, &probe, &need);
-                    if (need > 65534u) return ST_BUFFER_OVERFLOW;
+                    NTSTATUS est = expand_reg_str(data, dlen, &exp_w, &need);
+                    if (est != ST_SUCCESS) return est;
                     if (!dst_us->Buffer) {
-                        dst_us->Buffer = (WCHAR *)tt_heap_alloc(need ? need : 2, true);
-                        if (!dst_us->Buffer) return ST_NO_MEMORY;
+                        dst_us->Buffer = exp_w;
                         dst_us->MaximumLength = (USHORT)need;
-                    } else if (dst_us->MaximumLength < need) {
-                        return ST_BUFFER_TOO_SMALL;
+                        dst_us->Length = (USHORT)(need >= 2 ? need - 2 : need);
+                        return ST_SUCCESS;
                     }
-                    exp(env, &src_us, dst_us, &need);
+                    if (dst_us->MaximumLength < need) { tt_heap_free(exp_w); return ST_BUFFER_TOO_SMALL; }
+                    if (need && !tt_probe_write_range(dst_us->Buffer, need, &st)) { tt_heap_free(exp_w); return st; }
+                    if (need) memcpy(dst_us->Buffer, exp_w, need);
+                    tt_heap_free(exp_w);
                     dst_us->Length = (USHORT)(need >= 2 ? need - 2 : need);
                     return ST_SUCCESS;
                 }
@@ -1260,26 +1324,35 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
             return ST_SUCCESS;
         }
         if (q.QueryRoutine) {
+            if (!tt_code_callable((const void *)q.QueryRoutine)) return ST_ACCESS_VIOLATION;
             if ((q.Flags & RTL_QREG_NOEXPAND) || (type != 2 && type != 7)) {
-                tt::AppCall app;
-                return q.QueryRoutine(q.Name, type, (void *)data, dlen, ctx, q.EntryContext);
+                void *cb_data = (void *)data;
+                BYTE *gcopy = nullptr;
+                struct GCopyGuard { BYTE **p; ~GCopyGuard() { if (*p) tt_heap_free(*p); } } gc_guard{ &gcopy };
+                tt::UnwindUndo gc_undo(nullptr, tt_heap_free);
+                if (full_info && !msz_raw && data) {
+                    gcopy = (BYTE *)tt_heap_alloc(dlen ? (size_t)dlen : 4u, true);
+                    if (!gcopy) return ST_NO_MEMORY;
+                    if (dlen) memcpy(gcopy, data, dlen);
+                    gc_undo.held(gcopy);
+                    cb_data = gcopy;
+                }
+                NTSTATUS r;
+                { tt::AppCall app; r = q.QueryRoutine(q.Name, type, cb_data, dlen, ctx, q.EntryContext); }
+                gc_undo.end();
+                return r;
             }
             if (type == 2 && exp) {
-                if (dlen > 65534u) return ST_BUFFER_OVERFLOW;
-                UNICODE_STRING src_us = make_ustr((USHORT)(dlen >= 2 ? dlen - 2 : dlen), (USHORT)dlen, (WCHAR *)data);
-                UNICODE_STRING probe = {};
+                WCHAR *raw = nullptr;
                 ULONG need = 0;
-                exp(env, &src_us, &probe, &need);
-                if (need > 65532u) return ST_BUFFER_OVERFLOW;
-                size_t wcount = (need + 1u) / 2u + 1u;
-                WCHAR *raw = (WCHAR *)calloc(wcount, sizeof(WCHAR));
-                if (!raw) return ST_NO_MEMORY;
-                tt::Malloc<WCHAR> tmp(raw);
-                tt::UnwindUndo tmp_undo(raw, free);
-                UNICODE_STRING dst_us = make_ustr(0, (USHORT)(wcount * sizeof(WCHAR)), raw);
-                exp(env, &src_us, &dst_us, &need);
-                tt::AppCall app;
-                return q.QueryRoutine(q.Name, 1 /* REG_SZ */, raw, need, ctx, q.EntryContext);
+                NTSTATUS est = expand_reg_str(data, dlen, &raw, &need);
+                if (est != ST_SUCCESS) return est;
+                struct RawGuard { WCHAR *p; ~RawGuard() { if (p) tt_heap_free(p); } } rg{ raw };
+                tt::UnwindUndo tmp_undo(raw, tt_heap_free);
+                NTSTATUS r;
+                { tt::AppCall app; r = q.QueryRoutine(q.Name, 1 /* REG_SZ */, raw, need, ctx, q.EntryContext); }
+                tmp_undo.end();
+                return r;
             }
             /* REG_MULTI_SZ expanded into individual REG_SZ callbacks (require trailing NUL word) */
             ULONG off = 0;
@@ -1328,6 +1401,7 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
         }
         if ((q.Flags & RTL_QREG_NOVALUE) && !q.Name) {
             if (q.QueryRoutine) {
+                if (!tt_code_callable((const void *)q.QueryRoutine)) { ret = ST_ACCESS_VIOLATION; break; }
                 NTSTATUS r;
                 { tt::AppCall app; r = q.QueryRoutine(q.Name, 0, nullptr, 0, ctx, q.EntryContext); }
                 if (r != ST_SUCCESS && r != ST_BUFFER_TOO_SMALL) { ret = r; break; }
@@ -2668,17 +2742,23 @@ static WINAPI NTSTATUS tt_RtlInitializeNtUserPfn(const void *procsA, ULONG sizeA
     const void *procsW, ULONG sizeW, const void *workers, ULONG sizeWkr)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (sizeA != sizeof(g_ntuser_pfn.procsA) || sizeW != sizeof(g_ntuser_pfn.procsW) ||
-        sizeWkr != sizeof(g_ntuser_pfn.workers))
+    if (sizeA != sizeof(NTUSER_PFN_TABLES_::procsA) || sizeW != sizeof(NTUSER_PFN_TABLES_::procsW) ||
+        sizeWkr != sizeof(NTUSER_PFN_TABLES_::workers))
         return ST_INVALID_PARAMETER;
     if (!procsA || !tt_probe_read_range(procsA, sizeA, &st)) return st ? st : ST_ACCESS_VIOLATION;
     if (!procsW || !tt_probe_read_range(procsW, sizeW, &st)) return st ? st : ST_ACCESS_VIOLATION;
     if (!workers || !tt_probe_read_range(workers, sizeWkr, &st)) return st ? st : ST_ACCESS_VIOLATION;
+    NTUSER_PFN_TABLES_ *t = ensure_ntuser_pfn_tables();
+    if (!t) return ST_NO_MEMORY;
+    NTUSER_PFN_TABLES_ snap = {};
+    memcpy(snap.procsA, procsA, sizeA);
+    memcpy(snap.procsW, procsW, sizeW);
+    memcpy(snap.workers, workers, sizeWkr);
     pthread_mutex_lock(&g_ntuser_pfn.lock);
     if (g_ntuser_pfn.initialized) { pthread_mutex_unlock(&g_ntuser_pfn.lock); return ST_INVALID_PARAMETER; }
-    memcpy(g_ntuser_pfn.procsA, procsA, sizeA);
-    memcpy(g_ntuser_pfn.procsW, procsW, sizeW);
-    memcpy(g_ntuser_pfn.workers, workers, sizeWkr);
+    memcpy(t->procsA, snap.procsA, sizeA);
+    memcpy(t->procsW, snap.procsW, sizeW);
+    memcpy(t->workers, snap.workers, sizeWkr);
     g_ntuser_pfn.initialized = true;
     pthread_mutex_unlock(&g_ntuser_pfn.lock);
     return ST_SUCCESS;
@@ -2687,9 +2767,11 @@ static WINAPI NTSTATUS tt_RtlInitializeNtUserPfn(const void *procsA, ULONG sizeA
 static WINAPI NTSTATUS tt_RtlRetrieveNtUserPfn(const void **procsA, const void **procsW, const void **workers)
 {
     NTSTATUS st = ST_SUCCESS;
+    NTUSER_PFN_TABLES_ *t = ensure_ntuser_pfn_tables();
+    if (!t) return ST_NO_MEMORY;
     pthread_mutex_lock(&g_ntuser_pfn.lock);
     if (!g_ntuser_pfn.initialized) { pthread_mutex_unlock(&g_ntuser_pfn.lock); return ST_INVALID_PARAMETER; }
-    const void *a = g_ntuser_pfn.procsA, *w = g_ntuser_pfn.procsW, *wk = g_ntuser_pfn.workers;
+    const void *a = t->procsA, *w = t->procsW, *wk = t->workers;
     pthread_mutex_unlock(&g_ntuser_pfn.lock);
     if (procsA && !tt_probe_write_val(procsA, a, &st)) return st;
     if (procsW && !tt_probe_write_val(procsW, w, &st)) return st;
@@ -2761,7 +2843,7 @@ static WINAPI BOOLEAN tt_RtlGetNtProductType(DWORD *type)
         tt_peek_u32((const void *)(uintptr_t)0x7FFE0264u, &v))
         pt = v;
     NTSTATUS st = ST_SUCCESS;
-    if (type && !tt_probe_write_val(type, pt, &st)) return FALSE;
+    if (!type || !tt_probe_write_val(type, pt, &st)) return FALSE;
     return TRUE;
 }
 

@@ -539,8 +539,10 @@ NTSTATUS create_port_common(HANDLE *out, const OA_ *oa, SIZE_T max_conn, SIZE_T 
     ch->is_conn_port = true;
     ch->is_waitable = is_waitable;
     ch->port_flags = port_flags;
-    ch->max_conn_info = max_conn ? max_conn : 256;
-    ch->max_msg_len = max_msg ? max_msg : 65535;
+    constexpr SIZE_T MAX_PORT_TOTAL = 0xFFFFu;
+    constexpr SIZE_T MAX_CONN_DATA = MAX_PORT_TOTAL - sizeof(PORT_MESSAGE_);
+    ch->max_conn_info = max_conn ? std::min<SIZE_T>(max_conn, MAX_CONN_DATA) : 256;
+    ch->max_msg_len = max_msg ? std::min<SIZE_T>(max_msg, MAX_PORT_TOTAL) : MAX_PORT_TOTAL;
     ch->name = name;
 
     if (has_name) {
@@ -742,7 +744,8 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
     ULONG mid = __atomic_fetch_add(&g_next_msg_id, 1, __ATOMIC_RELAXED);
 
     PortMsg req{};
-    req.hdr.u1.s1.DataLength = (USHORT)std::min<ULONG>(clen, (ULONG)srv->max_conn_info);
+    SIZE_T max_ci = std::min<SIZE_T>(srv->max_conn_info, 0xFFFFu - sizeof(PORT_MESSAGE_));
+    req.hdr.u1.s1.DataLength = (USHORT)std::min<SIZE_T>(clen, max_ci);
     req.hdr.u1.s1.TotalLength = (USHORT)(sizeof(PORT_MESSAGE_) + req.hdr.u1.s1.DataLength);
     req.hdr.u2.s2.Type = LPC_CONNECTION_REQUEST;
     req.hdr.ClientId = current_cid();
@@ -1268,9 +1271,9 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
         has_deadline = nt_timeout_to_mono(tv, deadline);
     }
     if (send_msg && !probe_rd(send_msg, sizeof *send_msg, &st)) return st;
+    SIZE_T rlen = 0;
     if (recv_sz) {
         if (!probe_wr(recv_sz, sizeof *recv_sz, &st)) return st;
-        SIZE_T rlen = 0;
         memcpy(&rlen, recv_sz, sizeof rlen);
         if (recv_msg && rlen && !probe_wr(recv_msg, rlen, &st)) return st;
     } else if (recv_msg && !probe_wr(recv_msg, sizeof *recv_msg, &st)) {
@@ -1346,6 +1349,12 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
         }
     }
     if (!recv_msg) return ST_OK;
+    auto msg_need = [](const PortMsg &msg) -> SIZE_T {
+#if !TT_64
+        if (msg.is_msg64) return sizeof(tt_alpc::PORT_MESSAGE64_) + msg.payload.size();
+#endif
+        return sizeof(PORT_MESSAGE_) + msg.payload.size();
+    };
     if (sync_req && sent_mid) {
         pthread_mutex_lock(&ch->mu);
         for (;;) {
@@ -1353,8 +1362,28 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
             if (it != ch->replies.end()) {
                 PortMsg rep = std::move(it->second);
                 ch->stop_waiting(sent_mid);
+                SIZE_T need = msg_need(rep);
+                if (recv_sz && rlen < need) {
+                    if (!ch->disconnected) {
+                        ch->inbox.push_front(std::move(rep));
+                        pthread_cond_broadcast(&ch->cv);
+                    }
+                    pthread_mutex_unlock(&ch->mu);
+                    if (!probe_wr(recv_sz, sizeof need, &st)) return st;
+                    memcpy(recv_sz, &need, sizeof need);
+                    return ST_BUFFER_TOO_SMALL;
+                }
                 pthread_mutex_unlock(&ch->mu);
-                return copy_port_msg_out(rep, recv_msg, recv_sz);
+                NTSTATUS cst = copy_port_msg_out(rep, recv_msg, recv_sz);
+                if (cst == ST_BUFFER_TOO_SMALL) {
+                    pthread_mutex_lock(&ch->mu);
+                    if (!ch->disconnected) {
+                        ch->inbox.push_front(std::move(rep));
+                        pthread_cond_broadcast(&ch->cv);
+                    }
+                    pthread_mutex_unlock(&ch->mu);
+                }
+                return cst;
             }
             /* the server closed its connection port with the request still queued (port_disconnect_channel) */
             if (ch->aborted_replies.count(sent_mid) || ch->disconnected) {
@@ -1384,10 +1413,26 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
         if (rc == ETIMEDOUT) { pthread_mutex_unlock(&ch->mu); return port_timed_out(tv); }
     }
     if (ch->inbox.empty()) { pthread_mutex_unlock(&ch->mu); return ST_PORT_DISCONNECTED; }
+    SIZE_T need = msg_need(ch->inbox.front());
+    if (recv_sz && rlen < need) {
+        pthread_mutex_unlock(&ch->mu);
+        if (!probe_wr(recv_sz, sizeof need, &st)) return st;
+        memcpy(recv_sz, &need, sizeof need);
+        return ST_BUFFER_TOO_SMALL;
+    }
     PortMsg m = std::move(ch->inbox.front());
     ch->inbox.pop_front();
     pthread_mutex_unlock(&ch->mu);
-    return copy_port_msg_out(m, recv_msg, recv_sz);
+    NTSTATUS cst = copy_port_msg_out(m, recv_msg, recv_sz);
+    if (cst == ST_BUFFER_TOO_SMALL) {
+        pthread_mutex_lock(&ch->mu);
+        if (!ch->disconnected) {
+            ch->inbox.push_front(std::move(m));
+            pthread_cond_broadcast(&ch->cv);
+        }
+        pthread_mutex_unlock(&ch->mu);
+    }
+    return cst;
 }
 
 static WINAPI NTSTATUS tt_NtAlpcImpersonateClientOfPort(HANDLE port_h, PORT_MESSAGE_ *msg, void *reserved)

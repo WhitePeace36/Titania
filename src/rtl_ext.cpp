@@ -9,6 +9,8 @@
  *   bitmaps    runs of set/clear bits: first or longest runs, next forward, last backward
  */
 #include "titania.h"
+#include "util/guest_copy.h"
+#include "util/unwind_undo.h"
 #include "nls.h"
 
 namespace {
@@ -45,26 +47,47 @@ template <class C> NTSTATUS text_to_ulong(const C *s, size_t n, ULONG base, ULON
 {
     size_t i = 0;
     bool counted = n != (size_t)-1;   /* a counted string skips embedded NULs as white space */
-    while (i < n && (counted || s[i]) && (unsigned)s[i] <= ' ') i++;
+    NTSTATUS pst = 0;
+    auto rd = [&](size_t idx, C &ch) -> bool {
+        if (!tt_probe_read_val(s + idx, &ch, &pst)) return false;
+        return true;
+    };
+    C ch = 0;
+    while (i < n) {
+        if (!rd(i, ch)) return pst;
+        if ((!counted && !ch) || (unsigned)ch > ' ') break;
+        i++;
+    }
     bool neg = false;
-    if (i < n && s[i] == '+') i++;
-    else if (i < n && s[i] == '-') { neg = true; i++; }
+    if (i < n) {
+        if (!rd(i, ch)) return pst;
+        if (ch == '+') i++;
+        else if (ch == '-') { neg = true; i++; }
+    }
     if (base == 0) {
         base = 10;
-        if (i + 1 < n && s[i] == '0') {
-            if (s[i + 1] == 'b') { base = 2; i += 2; }
-            else if (s[i + 1] == 'o') { base = 8; i += 2; }
-            else if (s[i + 1] == 'x') { base = 16; i += 2; }
+        if (i + 1 < n) {
+            C c0 = 0, c1 = 0;
+            if (!rd(i, c0)) return pst;
+            if (c0 == '0') {
+                if (!rd(i + 1, c1)) return pst;
+                if (c1 == 'b') { base = 2; i += 2; }
+                else if (c1 == 'o') { base = 8; i += 2; }
+                else if (c1 == 'x') { base = 16; i += 2; }
+            }
         }
     } else if (base != 2 && base != 8 && base != 10 && base != 16) return ST_INVALID_PARAMETER;
     if (!value) return ST_ACCESS_VIOLATION;
     ULONG v = 0;
-    for (; i < n && s[i]; i++) {
-        int d = digit_of(s[i]);
+    for (; i < n; i++) {
+        if (!rd(i, ch)) return pst;
+        if (!ch) break;
+        int d = digit_of(ch);
         if (d < 0 || (ULONG)d >= base) break;
         v = v * base + (ULONG)d;
     }
-    *value = neg ? 0u - v : v;
+    ULONG out = neg ? 0u - v : v;
+    if (!tt_probe_write_val(value, out, &pst)) return pst;
     return ST_SUCCESS;
 }
 /* digits of v in base (upper case) at the end of buf[66]; returns the first */
@@ -212,14 +235,18 @@ static WINAPI NTSTATUS tt_RtlCharToInteger(const char *s, ULONG base, ULONG *val
 static WINAPI NTSTATUS tt_RtlUnicodeStringToInteger(const UNICODE_STRING *s, ULONG base, ULONG *value)
 {
     if (!s) return ST_ACCESS_VIOLATION;
-    if (s->Length == 0 || (s->Length & 1)) {
-        NTSTATUS pst = 0;
+    NTSTATUS pst = 0;
+    UNICODE_STRING u = {};
+    if (!tt_probe_read_val(s, &u, &pst)) return pst;
+    if (u.Length == 0 || (u.Length & 1)) {
         if (value && !tt_probe_write_val(value, (ULONG)0, &pst)) return pst;
         return ST_INVALID_PARAMETER;
     }
-    if (!s->Buffer) return ST_ACCESS_VIOLATION;
-    NTSTATUS st = text_to_ulong(s->Buffer, s->Length / 2, base, value);
-    if (st == ST_INVALID_PARAMETER && value) *value = 0;   /* bad base: Windows zeroes *value (RtlCharToInteger does not) */
+    if (!u.Buffer) return ST_ACCESS_VIOLATION;
+    NTSTATUS st = text_to_ulong(u.Buffer, u.Length / 2, base, value);
+    if (st == ST_INVALID_PARAMETER && value) {   /* bad base: Windows zeroes *value (RtlCharToInteger does not) */
+        if (!tt_probe_write_val(value, (ULONG)0, &pst)) return pst;
+    }
     return st;
 }
 static WINAPI NTSTATUS tt_RtlIntegerToChar(ULONG v, ULONG base, ULONG length, char *out) { return int_to_char(v, base, length, out); }
@@ -254,6 +281,7 @@ static WINAPI NTSTATUS tt_RtlDowncaseUnicodeString(UNICODE_STRING *dst, const UN
         if (len >= 2 && (!sbuf || !dst->Buffer)) return ST_ACCESS_VIOLATION;
         dbuf = dst->Buffer;
     }
+    tt::UnwindUndo undo_dbuf(alloc ? (void *)dbuf : nullptr, tt_heap_free);
     for (USHORT i = 0; i < len / 2; i++) dbuf[i] = wdown(sbuf[i]);
     if (alloc) {
         dbuf[len / 2] = 0;
@@ -261,6 +289,7 @@ static WINAPI NTSTATUS tt_RtlDowncaseUnicodeString(UNICODE_STRING *dst, const UN
         dst->MaximumLength = (USHORT)(len + 2u);
     }
     dst->Length = len;
+    undo_dbuf.end();
     return ST_SUCCESS;
 }
 /* lengths in characters */
@@ -301,19 +330,29 @@ static WINAPI NTSTATUS tt_RtlInitUnicodeStringEx(UNICODE_STRING *s, const WCHAR 
 static WINAPI NTSTATUS tt_RtlDuplicateUnicodeString(ULONG flags, const UNICODE_STRING *src, UNICODE_STRING *dst)
 {
     if (!src || !dst) return ST_INVALID_PARAMETER;
-    UNICODE_STRING s = *src;
-    if (s.Length > s.MaximumLength || (s.MaximumLength && !s.Buffer) ||
-        flags == 2 || flags > 3) return ST_INVALID_PARAMETER;
-    if (!s.Length && flags != 3) { dst->Length = dst->MaximumLength = 0; dst->Buffer = NULL; return ST_SUCCESS; }
+    NTSTATUS pst = 0;
+    UNICODE_STRING s = {};
+    if (!tt_probe_read_val(src, &s, &pst)) return pst;
+    if ((s.Length & 1u) || (s.MaximumLength & 1u) || s.Length > s.MaximumLength ||
+        (s.MaximumLength && !s.Buffer) || flags == 2 || flags > 3) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(dst, sizeof *dst, &pst)) return pst;
+    if (!s.Length && flags != 3) {
+        UNICODE_STRING z = {};
+        if (!tt_poke_copy(dst, &z, sizeof z)) return ST_ACCESS_VIOLATION;
+        return ST_SUCCESS;
+    }
     unsigned max = s.Length + (flags ? 2u : 0u);
     if (max > 0xFFFF) return ST_INVALID_PARAMETER;
-    if (s.Length && !tt_mem_readable(s.Buffer, s.Length)) return ST_ACCESS_VIOLATION;
-    if (!tt_mem_writable(dst, sizeof *dst)) return ST_ACCESS_VIOLATION;
+    if (s.Length && !tt_probe_read_range(s.Buffer, s.Length, &pst)) return pst;
     WCHAR *b = (WCHAR *)tt_heap_alloc(max ? max : 2, false);
     if (!b) return ST_NO_MEMORY;
-    if (s.Length) memcpy(b, s.Buffer, s.Length);
+    if (s.Length && !tt_peek_copy(b, s.Buffer, s.Length)) { tt_heap_free(b); return ST_ACCESS_VIOLATION; }
     if (flags) b[s.Length / 2] = 0;
-    dst->Buffer = b; dst->Length = s.Length; dst->MaximumLength = (USHORT)max;
+    UNICODE_STRING out = {};
+    out.Length = s.Length;
+    out.MaximumLength = (USHORT)max;
+    out.Buffer = b;
+    if (!tt_poke_copy(dst, &out, sizeof out)) { tt_heap_free(b); return ST_ACCESS_VIOLATION; }
     return ST_SUCCESS;
 }
 static WINAPI void tt_RtlEraseUnicodeString(UNICODE_STRING *s)

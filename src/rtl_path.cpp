@@ -345,9 +345,11 @@ DWORD tt_rtl_full_path(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_p
 }
 
 namespace {
+struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
 /* does dir (a DOS path) name an existing directory? */
 bool is_directory(const WCHAR *dir)
 {
+    KeepLastError keep;
     typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
     static const gfa_t gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
     DWORD a = gfa ? gfa(dir) : 0xFFFFFFFF;
@@ -364,10 +366,12 @@ NTSTATUS_ dos_to_nt(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **file_part)
         if (dl * 2 + 2 > 0xFFFF) return ST_OBJECT_NAME_INVALID;
         WCHAR *b = (WCHAR *)tt_heap_alloc((dl + 1) * sizeof(WCHAR), false);
         if (!b) return ST_NO_MEMORY;
+        tt::UnwindUndo undo_b(b, tt_heap_free);
         memcpy(b, dos, (dl + 1) * sizeof(WCHAR));
         b[1] = '?'; b[2] = '?';
         nt->Buffer = b; nt->Length = (USHORT)(dl * 2); nt->MaximumLength = (USHORT)(dl * 2 + 2);
         if (file_part) { WCHAR *s = NULL; for (WCHAR *p = b; *p; p++) if (*p == '\\') s = p; if (s && s[1]) *file_part = s + 1; }
+        undo_b.end();
         return ST_SUCCESS;
     }
     if (ULONG dev = dos_device(dos)) {
@@ -376,8 +380,10 @@ NTSTATUS_ dos_to_nt(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **file_part)
         if (off) {
             WCHAR *dir = (WCHAR *)malloc(off + sizeof(WCHAR));
             if (!dir) return ST_NO_MEMORY;
+            tt::UnwindUndo undo_dir(dir, free);
             memcpy(dir, dos, off); dir[off / 2] = 0;
             bool ok = is_directory(dir);
+            undo_dir.end();
             free(dir);
             if (!ok) return ST_OBJECT_NAME_INVALID;
         }
@@ -385,6 +391,7 @@ NTSTATUS_ dos_to_nt(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **file_part)
     size_t fo;
     WCHAR *full = tt_rtl_full_alloc(dos, &fo, nullptr);
     if (!full) return ST_OBJECT_NAME_INVALID;
+    tt::UnwindUndo undo_full(full, free);
     WCHAR *fp = fo != (size_t)-1 ? full + fo : NULL;
     size_t fl = wlen(full);
     const WCHAR *pre = W_NT, *body = full;
@@ -394,13 +401,16 @@ NTSTATUS_ dos_to_nt(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **file_part)
     default: break;
     }
     size_t pl = wlen(pre), bl = fl - (size_t)(body - full), total = pl + bl;
-    if ((total + 1) * 2 > 0xFFFF) { free(full); return ST_OBJECT_NAME_INVALID; }
+    if ((total + 1) * 2 > 0xFFFF) { undo_full.end(); free(full); return ST_OBJECT_NAME_INVALID; }
     WCHAR *b = (WCHAR *)tt_heap_alloc((total + 1) * sizeof(WCHAR), false);
-    if (!b) { free(full); return ST_NO_MEMORY; }
+    if (!b) { undo_full.end(); free(full); return ST_NO_MEMORY; }
+    tt::UnwindUndo undo_b(b, tt_heap_free);
     memcpy(b, pre, pl * sizeof(WCHAR));
     memcpy(b + pl, body, (bl + 1) * sizeof(WCHAR));
     nt->Buffer = b; nt->Length = (USHORT)(total * 2); nt->MaximumLength = (USHORT)(total * 2 + 2);
     if (file_part && fp) *file_part = b + total - (fl - (size_t)(fp - full));
+    undo_b.end();
+    undo_full.end();
     free(full);
     return ST_SUCCESS;
 }
@@ -481,6 +491,7 @@ WINAPI void tt_RtlReleaseRelativeName(void *rel_ptr)
 }
 WINAPI BOOLEAN tt_RtlDoesFileExists_U(const WCHAR *name)
 {
+    KeepLastError keep;
     typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
     if (!name || !*name) return FALSE;
     static const gfa_t gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
@@ -492,20 +503,24 @@ WINAPI ULONG tt_RtlGetCurrentDirectory_U(ULONG buflen, WCHAR *buf)
 {
     WCHAR *c = cwd_dir();
     if (!c) return 0;
+    tt::UnwindUndo undo_c(c, free);
     size_t n = wlen(c);
     if (n > 3 && c[n - 1] == '\\') c[--n] = 0;
     ULONG r;
     if ((n + 1) * sizeof(WCHAR) > buflen || !buf) r = (ULONG)((n + 1) * sizeof(WCHAR));
     else { memcpy(buf, c, (n + 1) * sizeof(WCHAR)); r = (ULONG)(n * sizeof(WCHAR)); }
+    undo_c.end();
     free(c);
     return r;
 }
 WINAPI NTSTATUS_ tt_RtlSetCurrentDirectory_U(const UNICODE_STRING *dir)
 {
+    KeepLastError keep;
     if (!dir || !dir->Buffer) return ST_INVALID_PARAMETER;
     size_t n = dir->Length / sizeof(WCHAR);
     WCHAR *s = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
     if (!s) return ST_NO_MEMORY;
+    tt::UnwindUndo undo_s(s, free);
     memcpy(s, dir->Buffer, n * sizeof(WCHAR)); s[n] = 0;
     typedef BOOL (WINAPI *scd_t)(const WCHAR *);
     typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
@@ -528,6 +543,7 @@ WINAPI NTSTATUS_ tt_RtlSetCurrentDirectory_U(const UNICODE_STRING *dir)
         if (!scd || !scd(s)) st = ST_OBJECT_PATH_NOT_FOUND;
         else if (need_reopen) ::tt_cwd_publish_reopen();
     }
+    undo_s.end();
     free(s);
     return st;
 }

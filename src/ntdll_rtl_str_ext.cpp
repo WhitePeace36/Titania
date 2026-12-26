@@ -4,6 +4,8 @@
  * ntdll_nls_ext.cpp and RtlEnumerateGenericTableLikeADirectory in rtl_tree.cpp for all 25).
  */
 #include "titania.h"
+#include "util/code_ptr.h"
+#include "util/unwind_undo.h"
 #include "nls.h"
 #include "fingerprint.h"
 #include <errno.h>
@@ -495,17 +497,26 @@ static WINAPI NTSTATUS tt_RtlpApplyLengthFunction(ULONG flags, ULONG struct_size
     if (!str_or_buf || !fn) return ST_INVALID_PARAMETER;
     if (struct_size != sizeof(UNICODE_STRING) && struct_size != sizeof(RTL_UNICODE_STRING_BUFFER_))
         return ST_INVALID_PARAMETER;
+    if (!tt_code_callable((const void *)fn)) return ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(str_or_buf, struct_size, &st)) return st;
     UNICODE_STRING *us = (UNICODE_STRING *)str_or_buf;
-    ULONG new_chars = 0;
-    st = fn(flags, us, &new_chars);
+    tt::GuestScratch<ULONG> new_chars;
+    if (!new_chars.ptr) return ST_NO_MEMORY;
+    *new_chars.ptr = 0;
+    tt::UnwindUndo undo_nc(new_chars.heap ? (void *)new_chars.ptr : nullptr, tt_heap_free);
+    {
+        tt::AppCall app;
+        st = fn(flags, us, new_chars.ptr);
+    }
+    undo_nc.end();
     if (st != ST_SUCCESS) return st;
-    if (new_chars > 0x7FFFu) return ST_NAME_TOO_LONG;
-    USHORT new_bytes = (USHORT)(new_chars * sizeof(WCHAR));
+    ULONG nc = *new_chars.ptr;
+    if (nc > 0x7FFFu) return ST_NAME_TOO_LONG;
+    USHORT new_bytes = (USHORT)(nc * sizeof(WCHAR));
     if (new_bytes > us->MaximumLength) return ST_BUFFER_TOO_SMALL;
     us->Length = new_bytes;
     if (us->Buffer && (SIZE_T)new_bytes + sizeof(WCHAR) <= us->MaximumLength) {
-        if (!tt_probe_write_val(us->Buffer + new_chars, (WCHAR)0, &st)) return st;
+        if (!tt_probe_write_val(us->Buffer + nc, (WCHAR)0, &st)) return st;
     }
     return ST_SUCCESS;
 }
@@ -1153,7 +1164,8 @@ static WINAPI NTSTATUS tt_RtlCreateSystemVolumeInformationFolder(const UNICODE_S
     if (win.empty()) return ST_OBJECT_NAME_INVALID;
     char *root_u = tt_win_to_unix(win.c_str());
     if (!root_u) return ST_OBJECT_PATH_NOT_FOUND;
-    int root_fd = open(root_u, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int root_fd;
+    do { root_fd = open(root_u, O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (root_fd < 0 && errno == EINTR);
     free(root_u);
     if (root_fd < 0) return ST_OBJECT_PATH_NOT_FOUND;
     if (mkdirat(root_fd, "System Volume Information", 0755) == 0) {

@@ -18,6 +18,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_raise.h"
 #include "util/handle_rights.h"
+#include "util/unwind_undo.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
 #include <algorithm>
@@ -55,6 +56,8 @@ extern NTSTATUS tt_nt_query_info_process_internal(HANDLE hp, int cls, void *buf,
 
 namespace {
 
+struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
+
 constexpr NTSTATUS ST_SUCCESS = 0, ST_UNSUCCESSFUL = (NTSTATUS)0xC0000001,
     ST_ACCESS_VIOLATION = (NTSTATUS)0xC0000005, ST_INVALID_HANDLE = (NTSTATUS)0xC0000008,
     ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D, ST_NO_MEMORY = (NTSTATUS)0xC0000017,
@@ -65,18 +68,17 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_UNSUCCESSFUL = (NTSTATUS)0xC0000001,
 
 using RTL_DEBUG_INFO_ = tt_rtl_debug_info;
 
-NTSTATUS validate_process_handle(HANDLE h, bool *is_self)
+NTSTATUS validate_process_handle(HANDLE h, bool *is_self, DWORD want_access = 0)
 {
     *is_self = false;
     if (h == (HANDLE)(LONG_PTR)-1) {
         *is_self = true;
         return ST_SUCCESS;
     }
-    LONG_PTR v = (LONG_PTR)h;
-    if (v == -2 || v == -4 || v == -5 || v == -6) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref r = tt::handle(h, 0);
-    if (!r) return ST_INVALID_HANDLE;
-    if (r->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref r;
+    DWORD rights = 0;
+    if (NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_PROCESS, r, &rights)) return st;
+    if (want_access && !tt_rights_all(rights, want_access)) return ST_ACCESS_DENIED;
     *is_self = tt_process_is_self(r.get());
     return ST_SUCCESS;
 }
@@ -102,7 +104,6 @@ NTSTATUS validate_thread_handle(HANDLE h, tt::Ref *out_ref, bool *is_self_thread
 
 /* ================================================================== Process & Thread */
 
-static __thread bool g_thread_is_critical = false;
 static pthread_mutex_t g_tp_start_lock = PTHREAD_MUTEX_INITIALIZER;
 static void *g_tp_start_func = nullptr;
 static void *g_tp_exit_func = nullptr;
@@ -146,13 +147,13 @@ static WINAPI NTSTATUS tt_RtlSetThreadIsCritical(BOOLEAN new_val, BOOLEAN *old_v
             return ST_UNSUCCESSFUL;
         }
     }
-    if (old_val) *old_val = g_thread_is_critical ? TRUE : FALSE;
-    if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
-
+    if (old_val) {
+        ULONG cur = 0;
+        NTSTATUS qst = tt_nt_query_info_thread_internal((HANDLE)(LONG_PTR)-2, 18 /* ThreadBreakOnTermination */, &cur, sizeof(cur), nullptr);
+        *old_val = (qst == ST_SUCCESS && cur) ? TRUE : FALSE;
+    }
     ULONG v = new_val ? 1u : 0u;
-    NTSTATUS st = tt_nt_set_info_thread_internal((HANDLE)(LONG_PTR)-2, 18 /* ThreadBreakOnTermination */, &v, sizeof(v));
-    if (!st) g_thread_is_critical = (new_val != 0);
-    return st;
+    return tt_nt_set_info_thread_internal((HANDLE)(LONG_PTR)-2, 18 /* ThreadBreakOnTermination */, &v, sizeof(v));
 }
 
 static WINAPI NTSTATUS tt_RtlSetThreadPoolStartFunc(void *start_func, void *exit_func)
@@ -237,12 +238,12 @@ static WINAPI NTSTATUS tt_RtlRemoteCall(HANDLE process, HANDLE thread, void *cal
 {
     NTSTATUS pst = 0;
     bool self_proc = false;
-    if (NTSTATUS st = validate_process_handle(process, &self_proc)) return st;
+    if (NTSTATUS st = validate_process_handle(process, &self_proc, 0x20u /* PROCESS_VM_WRITE */)) return st;
     tt::Ref tref;
     bool self_thr = false;
     if (NTSTATUS st = validate_thread_handle(thread, &tref, &self_thr)) return st;
     if (!self_proc) return ST_ACCESS_DENIED;
-    if (self_thr || !call_site || arg_count > 16) return ST_INVALID_PARAMETER;
+    if (self_thr || !tref || !tref->u.thread.t || !call_site || arg_count > 16) return ST_INVALID_PARAMETER;
     ULONG_PTR local_args[16] = {};
     if (arg_count > 0) {
         if (!args || !tt_probe_read_range(args, (size_t)arg_count * sizeof(ULONG_PTR), &pst))
@@ -1426,8 +1427,11 @@ static WINAPI NTSTATUS tt_RtlCreateUmsCompletionList(void **out)
     if (!out) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
     auto o = std::make_shared<UmsListObj>();
-    PAPI(ce, "kernel32", CreateEventW, WINAPI HANDLE (*CreateEventW_t)(void *, BOOL, BOOL, const WCHAR *));
-    if (ce) o->ev = ce(nullptr, TRUE, FALSE, nullptr);
+    {
+        KeepLastError keep;
+        PAPI(ce, "kernel32", CreateEventW, WINAPI HANDLE (*CreateEventW_t)(void *, BOOL, BOOL, const WCHAR *));
+        if (ce) o->ev = ce(nullptr, TRUE, FALSE, nullptr);
+    }
     uintptr_t id = 0;
     {
         tt::ScopedLock l(g_ums_mu);
@@ -1449,6 +1453,7 @@ static WINAPI NTSTATUS tt_RtlDeleteUmsCompletionList(void *list)
         g_ums_lists.erase(it);
     }
     if (o && o->ev) {
+        KeepLastError keep;
         PAPI(ch, "kernel32", CloseHandle, WINAPI BOOL (*CloseHandle_t)(HANDLE));
         if (ch) ch(o->ev);
     }
@@ -1726,22 +1731,45 @@ static WINAPI NTSTATUS tt_RtlQueryModuleInformation(ULONG *info_len, ULONG size_
     static_assert(sizeof(entry) == (TT_64 ? 272 : 268) && sizeof(module) == (TT_64 ? 0x128 : 0x11C), "RTL_MODULE_EXTENDED_INFO, RTL_PROCESS_MODULE_INFORMATION");
     if (!info_len) return ST_INVALID_PARAMETER;
     if (size_per_mod != sizeof(void *) && size_per_mod != sizeof(entry)) return (NTSTATUS)0xC00000F0;   /* STATUS_INVALID_PARAMETER_2 */
-    API(qsi, "ntdll", NtQuerySystemInformation, NTSTATUS (WINAPI *NtQuerySystemInformation_t)(int, void *, ULONG, ULONG *));
     static void *s_qsi_hk;
-    if (void *hk = tt_ntdll_hooked(&s_qsi_hk, "NtQuerySystemInformation")) qsi = (NtQuerySystemInformation_t)hk;
+    typedef NTSTATUS (WINAPI *NtQuerySystemInformation_t)(int, void *, ULONG, ULONG *);
+    auto qsi_hk = (NtQuerySystemInformation_t)tt_ntdll_hooked(&s_qsi_hk, "NtQuerySystemInformation");
     NTSTATUS st = 0; ULONG have, cap = 0, got = 0, n = 0;
     if (!tt_probe_read_val(info_len, &have, &st) || !tt_probe_write_range(info_len, sizeof *info_len, &st)) return st;
-    st = qsi(11, nullptr, 0, &cap);
+    struct qmi_sc_t { ULONG cap, got; };
+    tt::GuestScratch<qmi_sc_t> gsc;
+    if (qsi_hk) {
+        if (!gsc.ptr) return (NTSTATUS)0xC0000017;
+        gsc->cap = 0; gsc->got = 0;
+        tt::UnwindUndo undo_gsc(gsc.heap ? (void *)gsc.ptr : nullptr, tt_heap_free);
+        { tt::AppCall app; st = qsi_hk(11, nullptr, 0, &gsc->cap); }
+        undo_gsc.end();
+        cap = gsc->cap;
+    } else {
+        st = tt_nt_query_system_info_internal(11, nullptr, 0, &cap);
+    }
     if (st != (NTSTATUS)0xC0000004 && st != ST_SUCCESS) return st;
-    std::unique_ptr<uint8_t, decltype(&free)> all(nullptr, free);
+    uint8_t *raw_buf = nullptr;
+    auto free_raw = [&](uint8_t *p) { if (!p) return; if (qsi_hk) tt_heap_free(p); else free(p); };
+    struct RawGuard { uint8_t **p; bool guest; ~RawGuard() { if (*p) { if (guest) tt_heap_free(*p); else free(*p); } } } rg{ &raw_buf, qsi_hk != nullptr };
     for (int tries = 0; tries < 8; tries++) {
         if (cap < head) return (NTSTATUS)0xC0000004;
         if (cap > MAX_MOD_BUF) return (NTSTATUS)0xC0000017;
-        uint8_t *raw = (uint8_t *)malloc(cap);
-        if (!raw) return (NTSTATUS)0xC0000017;
-        all.reset(raw);
+        free_raw(raw_buf);
+        raw_buf = (uint8_t *)(qsi_hk ? tt_heap_alloc(cap, false) : malloc(cap));
+        if (!raw_buf) return (NTSTATUS)0xC0000017;
         got = 0;
-        st = qsi(11, all.get(), cap, &got);
+        if (qsi_hk) {
+            gsc->got = 0;
+            tt::UnwindUndo undo_gsc(gsc.heap ? (void *)gsc.ptr : nullptr, tt_heap_free);
+            tt::UnwindUndo undo_raw(raw_buf, tt_heap_free);
+            { tt::AppCall app; st = qsi_hk(11, raw_buf, cap, &gsc->got); }
+            undo_raw.end();
+            undo_gsc.end();
+            got = gsc->got;
+        } else {
+            st = tt_nt_query_system_info_internal(11, raw_buf, cap, &got);
+        }
         if (st == ST_SUCCESS) break;
         if (st != (NTSTATUS)0xC0000004) return st;
         cap = (got > cap) ? got : (cap <= MAX_MOD_BUF - 4096u ? cap + 4096u : 0u);
@@ -1750,7 +1778,7 @@ static WINAPI NTSTATUS tt_RtlQueryModuleInformation(ULONG *info_len, ULONG size_
     if (st < 0) return st;
     ULONG avail = (got < cap) ? got : cap;
     if (avail < head) return (NTSTATUS)0xC0000004;
-    memcpy(&n, all.get(), sizeof n);
+    memcpy(&n, raw_buf, sizeof n);
     if (n > (avail - head) / (ULONG)sizeof(module)) return (NTSTATUS)0xC0000004;
     if (n > UINT32_MAX / size_per_mod) return (NTSTATUS)0xC0000095;   /* STATUS_INTEGER_OVERFLOW */
     ULONG req = n * size_per_mod;
@@ -1759,7 +1787,7 @@ static WINAPI NTSTATUS tt_RtlQueryModuleInformation(ULONG *info_len, ULONG size_
     if (have < req) return ST_BUFFER_TOO_SMALL_P;
     if (req && !tt_probe_write_range(buf, req, &st)) return st;
     for (ULONG i = 0; i < n; i++) {
-        module m; memcpy(&m, all.get() + head + (size_t)i * sizeof m, sizeof m);
+        module m; memcpy(&m, raw_buf + head + (size_t)i * sizeof m, sizeof m);
         entry e = { m.base, m.size, m.name, {} }; memcpy(e.path, m.path, sizeof e.path);
         if (!tt_poke_copy((uint8_t *)buf + (size_t)i * size_per_mod, &e, size_per_mod))
             return (NTSTATUS)0xC0000005;
@@ -1779,7 +1807,7 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValueWithFallback(HANDLE primary, HAND
     if (!tt_probe_unicode_string(name, tmp_name, &pst)) return pst;
     UNICODE_STRING local_name{};
     local_name.Length = (USHORT)(tmp_name.size() * 2);
-    local_name.MaximumLength = (USHORT)((tmp_name.size() + 1) * 2);
+    local_name.MaximumLength = (USHORT)(tmp_name.size() >= 0x7FFFu ? 0xFFFEu : (tmp_name.size() + 1) * 2);
     local_name.Buffer = (WCHAR *)tmp_name.c_str();
     size_t alloc_sz = 12u + (size_t)std::min<ULONG>(buf_len, 1u << 20) + 64u;
     std::vector<uint8_t> kvi(alloc_sz);
@@ -1837,12 +1865,36 @@ static WINAPI NTSTATUS tt_RtlCloneUserProcess(ULONG flags, void *proc_sd, void *
 { (void)flags; (void)proc_sd; (void)thr_sd; (void)dbg_port; (void)proc_info; return ST_NOT_SUPPORTED_P; }
 static WINAPI NTSTATUS tt_RtlCreateProcessReflection(HANDLE proc, ULONG flags, void *start, void *ctx, HANDLE ev, void *info)
 { (void)proc; (void)flags; (void)start; (void)ctx; (void)ev; (void)info; return ST_NOT_SUPPORTED_P; }
-static WINAPI NTSTATUS tt_RtlCreateUserProcessEx(const UNICODE_STRING *img, void *params, void *proc_sd,
-                                                 void *thr_sd, void *info)
+static WINAPI NTSTATUS tt_RtlCreateUserProcessEx(const UNICODE_STRING *img, void *params, BOOLEAN inherit_handles,
+                                                 const void *ext_params, void *info)
 {
+    struct RTL_USER_PROCESS_EXTENDED_PARAMETERS_ {
+        USHORT Version;
+        USHORT NodeNumber;
+        void *ProcessSecurityDescriptor;
+        void *ThreadSecurityDescriptor;
+        HANDLE ParentProcess;
+        HANDLE DebugPort;
+        HANDLE TokenHandle;
+        HANDLE JobHandle;
+    };
+    static_assert(sizeof(RTL_USER_PROCESS_EXTENDED_PARAMETERS_) == (TT_64 ? 56 : 28), "RTL_USER_PROCESS_EXTENDED_PARAMETERS");
+    void *proc_sd = nullptr, *thr_sd = nullptr;
+    HANDLE parent = nullptr, dbg_port = nullptr, token = nullptr;
+    if (ext_params) {
+        NTSTATUS pst = 0;
+        RTL_USER_PROCESS_EXTENDED_PARAMETERS_ ext = {};
+        if (!tt_probe_read_val((const RTL_USER_PROCESS_EXTENDED_PARAMETERS_ *)ext_params, &ext, &pst)) return pst;
+        if (ext.Version != 1u) return ST_INVALID_PARAMETER;
+        proc_sd = ext.ProcessSecurityDescriptor;
+        thr_sd = ext.ThreadSecurityDescriptor;
+        parent = ext.ParentProcess;
+        dbg_port = ext.DebugPort;
+        token = ext.TokenHandle;
+    }
     PAPI(fn, "ntdll", RtlCreateUserProcess,
          WINAPI NTSTATUS (*RtlCreateUserProcess_t)(const UNICODE_STRING *, ULONG, void *, void *, void *, HANDLE, BOOLEAN, HANDLE, HANDLE, void *));
-    return fn ? fn(img, 0x40, params, proc_sd, thr_sd, nullptr, FALSE, nullptr, nullptr, info) : ST_NOT_SUPPORTED_P;
+    return fn ? fn(img, 0x40, params, proc_sd, thr_sd, parent, inherit_handles, dbg_port, token, info) : ST_NOT_SUPPORTED_P;
 }
 
 static WINAPI NTSTATUS tt_RtlCreateProcessParametersWithTemplate(void **out, const void *tmpl, ULONG flags)
@@ -1873,15 +1925,17 @@ static WINAPI NTSTATUS tt_RtlSetEnvironmentStrings(WCHAR *new_env, SIZE_T size)
 static WINAPI NTSTATUS tt_RtlSetEnvironmentVar(void **env, const WCHAR *name, SIZE_T name_len,
                                                const WCHAR *val, SIZE_T val_len)
 {
-    if (!name) return ST_INVALID_PARAMETER;
-    UNICODE_STRING n_us{}, v_us{};
-    n_us.Length = n_us.MaximumLength = (USHORT)(name_len * 2);
-    n_us.Buffer = (WCHAR *)name;
-    v_us.Length = v_us.MaximumLength = (USHORT)(val_len * 2);
-    v_us.Buffer = (WCHAR *)val;
+    if (!name || name_len > 0x7FFEu || (val && val_len > 0x7FFEu)) return ST_INVALID_PARAMETER;
+    struct sev_sc_t { UNICODE_STRING n, v; };
+    tt::GuestScratch<sev_sc_t> sc;
+    if (!sc.ptr) return ST_NO_MEMORY;
+    sc->n.Length = sc->n.MaximumLength = (USHORT)(name_len * 2);
+    sc->n.Buffer = (WCHAR *)name;
+    sc->v.Length = sc->v.MaximumLength = (USHORT)(val_len * 2);
+    sc->v.Buffer = (WCHAR *)val;
     PAPI(fn, "ntdll", RtlSetEnvironmentVariable,
          WINAPI NTSTATUS (*RtlSetEnvironmentVariable_t)(void **, const UNICODE_STRING *, const UNICODE_STRING *));
-    return fn ? fn(env, &n_us, val ? &v_us : nullptr) : ST_NOT_SUPPORTED_P;
+    return fn ? fn(env, &sc->n, val ? &sc->v : nullptr) : ST_NOT_SUPPORTED_P;
 }
 
 /* kernelbase's EncodeRemotePointer and DecodeRemotePointer are forwarders to these: an HRESULT (HRESULT_FROM_NT), and nobody

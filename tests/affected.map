@@ -14245,3 +14245,18 @@ src/winhttp.cpp                      ^test_h14f_http_1440\b
 src/wininet.cpp                      ^test_h14f_http_1440\b
 src/http.cpp                         ^test_h14f_http_1440\b
 tests/test_h14f_http_1440.c          ^test_h14f_http_1440\b
+# test_h14h_ntdll_1440: Hunt-14 #4B core ntdll/pipe/rtl findings
+src/pipe.cpp                         ^test_h14h_ntdll_1440\b
+src/ntdll.cpp                        ^test_h14h_ntdll_1440\b
+src/ntdll_obj.cpp                    ^test_h14h_ntdll_1440\b
+src/ntdll_sysinfo.cpp                ^test_h14h_ntdll_1440\b
+src/ntdll_proc_rtl.cpp               ^test_h14h_ntdll_1440\b
+src/ntdll_syscalls_ext.cpp           ^test_h14h_ntdll_1440\b
+src/ntdll_sec_syscalls.cpp           ^test_h14h_ntdll_1440\b
+src/ntdll_rtl_ext.cpp                ^test_h14h_ntdll_1440\b
+src/ntdll_rtl_str_ext.cpp            ^test_h14h_ntdll_1440\b
+src/ntdll_rtl_range.cpp              ^test_h14h_ntdll_1440\b
+src/rtl.cpp                          ^test_h14h_ntdll_1440\b
+src/rtl_ext.cpp                      ^test_h14h_ntdll_1440\b
+src/rtl_path.cpp                     ^test_h14h_ntdll_1440\b
+tests/test_h14h_ntdll_1440.c         ^test_h14h_ntdll_1440\b

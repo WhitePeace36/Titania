@@ -853,15 +853,15 @@ static WINAPI BOOLEAN tt_RtlCreateHashTableEx(HT_TABLE_ **out_ht, ULONG init_siz
     HT_TABLE_ *ht = *out_ht;
     bool owned = false;
     if (!ht) {
-        ht = (HT_TABLE_ *)calloc(1, sizeof(HT_TABLE_));
+        ht = (HT_TABLE_ *)tt_heap_alloc(sizeof(HT_TABLE_), true);
         if (!ht) return FALSE;
         owned = true;
     } else {
         if (!tt_mem_writable(ht, sizeof(HT_TABLE_))) return FALSE;
         memset(ht, 0, sizeof(HT_TABLE_));
     }
-    LIST_ENTRY_ *buckets = (LIST_ENTRY_ *)calloc(sz, sizeof(LIST_ENTRY_));
-    if (!buckets) { if (owned) free(ht); return FALSE; }
+    LIST_ENTRY_ *buckets = (LIST_ENTRY_ *)tt_heap_alloc((size_t)sz * sizeof(LIST_ENTRY_), true);
+    if (!buckets) { if (owned) tt_heap_free(ht); return FALSE; }
     for (ULONG i = 0; i < sz; i++) { buckets[i].Flink = &buckets[i]; buckets[i].Blink = &buckets[i]; }
     {
         tt::ScopedLock l(g_ht_lock);
@@ -895,9 +895,9 @@ static WINAPI void tt_RtlDeleteHashTable(HT_TABLE_ *ht)
     }
     if (own_dir) {
         ht->Directory = nullptr;
-        free(dir);
+        tt_heap_free(dir);
     }
-    if (own_ht) free(ht);
+    if (own_ht) tt_heap_free(ht);
 }
 
 static WINAPI BOOLEAN tt_RtlInsertEntryHashTable(HT_TABLE_ *ht, HT_ENTRY_ *entry, ULONG_PTR sig, HT_CONTEXT_ *ctx)
@@ -966,7 +966,7 @@ static WINAPI BOOLEAN tt_RtlExpandHashTable(HT_TABLE_ *ht)
         if (it == g_ht_dirs.end() || it->second != old_sz) return FALSE;
     }
     ULONG new_sz = old_sz << 1;
-    LIST_ENTRY_ *nb = (LIST_ENTRY_ *)calloc(new_sz, sizeof(LIST_ENTRY_));
+    LIST_ENTRY_ *nb = (LIST_ENTRY_ *)tt_heap_alloc((size_t)new_sz * sizeof(LIST_ENTRY_), true);
     if (!nb) return FALSE;
     for (ULONG i = 0; i < new_sz; i++) { nb[i].Flink = &nb[i]; nb[i].Blink = &nb[i]; }
     ht->Directory = nb;
@@ -989,7 +989,7 @@ static WINAPI BOOLEAN tt_RtlExpandHashTable(HT_TABLE_ *ht)
         own_ob = (g_ht_dirs.erase(ob) != 0);
         g_ht_dirs[nb] = new_sz;
     }
-    if (own_ob) free(ob);
+    if (own_ob) tt_heap_free(ob);
     return TRUE;
 }
 
@@ -1505,7 +1505,7 @@ struct MemLookasideObj {
     std::vector<void *> free_list;
     std::unordered_map<void *, bool> all_blocks; /* ptr -> currently free */
     ~MemLookasideObj() {
-        for (auto &kv : all_blocks) free(kv.first);
+        for (auto &kv : all_blocks) tt_heap_free(kv.first);
         pthread_mutex_destroy(&mu);
     }
 };
@@ -1519,7 +1519,7 @@ struct MemZoneObj {
     struct Seg { uint8_t *base; SIZE_T cap; SIZE_T used; };
     std::vector<Seg> segs;
     ~MemZoneObj() {
-        for (auto &s : segs) free(s.base);
+        for (auto &s : segs) tt_heap_free(s.base);
         pthread_mutex_destroy(&mu);
     }
 };
@@ -1577,7 +1577,7 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryBlockLookaside(void *h, ULONG size, v
         o->free_list.pop_back();
         o->all_blocks[p] = false;
     } else {
-        p = calloc(1, sz);
+        p = tt_heap_alloc(sz, true);
         if (p) o->all_blocks.emplace(p, false);
     }
     pthread_mutex_unlock(&o->mu);
@@ -1674,7 +1674,7 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryZone(void *h, SIZE_T size, void **blo
     pthread_mutex_lock(&o->mu);
     if (o->segs.empty() || o->segs.back().cap - o->segs.back().used < need) {
         SIZE_T cap = std::max(o->seg_size, need);
-        uint8_t *base = (uint8_t *)calloc(1, cap);
+        uint8_t *base = (uint8_t *)tt_heap_alloc(cap, true);
         if (!base) { pthread_mutex_unlock(&o->mu); return ST_INSUFFICIENT_RESOURCES; }
         o->segs.push_back({ base, cap, 0 });
     }
@@ -1862,23 +1862,31 @@ static WINAPI ULONG64 tt_RtlCmDecodeMemIoResource(const CM_PART_RES_ *desc, ULON
 static WINAPI NTSTATUS tt_RtlCmEncodeMemIoResource(CM_PART_RES_ *desc, UCHAR type, ULONG64 len, ULONG64 start)
 {
     if (!desc) return ST_INVALID_PARAMETER;
-    desc->Type = type;
-    desc->Start = start;
+    if (type != 1 /* CmResourceTypePort */ && type != 3 /* CmResourceTypeMemory */ &&
+        type != 7 /* CmResourceTypeMemoryLarge */)
+        return ST_INVALID_PARAMETER;
+    if (!tt_mem_writable(desc, sizeof *desc)) return (NTSTATUS)0xC0000005;
+    USHORT new_flags = desc->Flags;
+    ULONG new_len = 0;
     if (type == 7 /* CmResourceTypeMemoryLarge */) {
-        desc->Flags &= ~(USHORT)0x0E00u;
+        new_flags &= ~(USHORT)0x0E00u;
         if ((len & 0xFFULL) == 0 && (len >> 8) <= 0xFFFFFFFFULL) {
-            desc->Flags |= 0x0200u; desc->Length = (ULONG)(len >> 8);
+            new_flags |= 0x0200u; new_len = (ULONG)(len >> 8);
         } else if ((len & 0xFFFFULL) == 0 && (len >> 16) <= 0xFFFFFFFFULL) {
-            desc->Flags |= 0x0400u; desc->Length = (ULONG)(len >> 16);
+            new_flags |= 0x0400u; new_len = (ULONG)(len >> 16);
         } else if ((len & 0xFFFFFFFFULL) == 0) {
-            desc->Flags |= 0x0800u; desc->Length = (ULONG)(len >> 32);
+            new_flags |= 0x0800u; new_len = (ULONG)(len >> 32);
         } else {
             return ST_UNSUCCESSFUL;
         }
-        return ST_SUCCESS;
+    } else {
+        if (len > 0xFFFFFFFFULL) return ST_UNSUCCESSFUL;
+        new_len = (ULONG)len;
     }
-    if (len > 0xFFFFFFFFULL) return ST_UNSUCCESSFUL;
-    desc->Length = (ULONG)len;
+    desc->Type = type;
+    desc->Flags = new_flags;
+    desc->Start = start;
+    desc->Length = new_len;
     return ST_SUCCESS;
 }
 

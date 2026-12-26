@@ -98,7 +98,7 @@ extern bool tt_fd_path(int fd, std::string *out);   /* share.cpp */
 int tt_wtf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen);   /* process.cpp: round-trip unpaired UTF-16 surrogates in host filenames */
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp */
 extern "C" uint32_t tt_process_cookie(void);   /* kernel32.cpp */
-NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret);   /* ntdll_sysinfo.cpp */
+NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest = true);   /* ntdll_sysinfo.cpp */
 int tt_kernel_info_caller(void);   /* security.cpp */
 bool tt_admin_enabled(void);       /* security.cpp */
 std::string tt_process_user_sid(void);   /* security.cpp */
@@ -111,6 +111,10 @@ extern bool tt_vm_file_is_mapped(dev_t dev, ino_t ino);
 extern ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *is_dir);
 namespace tt_k32 { extern uint64_t vm_free_bytes; }
 namespace {
+
+struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
+pthread_mutex_t g_thread_break_on_term_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<uint64_t> g_thread_break_on_term;
 
 typedef LONG NTSTATUS_;
 constexpr NTSTATUS_ ST_SUCCESS = 0, ST_BUFFER_OVERFLOW = (NTSTATUS_)0x80000005, ST_NO_MORE_FILES = (NTSTATUS_)0x80000006,
@@ -3118,7 +3122,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         if (cls == 62 && len != 44u) { set_rl(44u); return ST_INFO_LENGTH_MISMATCH; }
         if (cls == 77) {   /* WoW64 leaves a short buffer untouched (not probed); ReturnLength is the real size */
             ULONG need = 0;
-            tt_sysinfo_more(77, nullptr, 0, &need);
+            tt_sysinfo_more(77, nullptr, 0, &need, false);
             if (len < need) { set_rl(need); return ST_INFO_LENGTH_MISMATCH; }
         }
         if (cls == 188) {
@@ -3135,7 +3139,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             if (!tt_probe_write_range(buf, len, &pst)) {
                 if (!TT_64 && ret) {
                     /* the real size, as the full query reports it (oracle: ReturnLength > 0) */
-                    if (cls == 11) tt_sysinfo_more(11, nullptr, 0, ret);
+                    if (cls == 11) tt_sysinfo_more(11, nullptr, 0, ret, probe_guest);
                     else if (cls == 8 || cls == 98 || cls == 99 || qk == 7) { ULONG need = 16u; memcpy(ret, &need, sizeof need); }
                 }
                 return (NTSTATUS_)pst;
@@ -3707,7 +3711,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         memcpy(b, out, 8);
         return ST_SUCCESS;
     }
-    default: return tt_sysinfo_more(cls, buf, len, ret);
+    default: return tt_sysinfo_more(cls, buf, len, ret, probe_guest);
     }
 }
 static std::string trace_unicode_str(const void *buf, size_t len)
@@ -5412,7 +5416,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
 #if TT_64
     static const uint8_t qit_tbl[81] = {
         /*   0 */  1,  1,  0,  0,  0,  0,  6,  0,  0,  1,  0, 11,  1,  0,  3,  0,
-        /*  16 */  1,  1,  3,  0,  1,  4,  3,  1,  1,  3,  1,  0,  0,  1,  1,  0,
+        /*  16 */  1,  1,  1,  0,  1,  4,  3,  1,  1,  3,  1,  0,  0,  1,  1,  0,
         /*  32 */ 12,  1,  7,  1,  3,  2,  1,  8,  2,  1,  1,  3,  2,  3,  0,  0,
         /*  48 */  0,  1,  0,  0,  0,  0,  3,  3,  0,  2,  2,  2,  0,  0,  0,  0,
         /*  64 */  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
@@ -5421,7 +5425,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
 #else
     static const uint8_t qit_tbl[81] = {
         /*   0 */  1,  1,  0,  0,  0,  0,  2,  0,  0,  1,  0, 11,  1,  0,  3,  0,
-        /*  16 */  1,  1,  3,  0,  1,  5,  3,  1,  1,  3,  1,  0,  0,  0,  1,  0,
+        /*  16 */  1,  1,  1,  0,  1,  5,  3,  1,  1,  3,  1,  0,  0,  0,  1,  0,
         /*  32 */ 12,  1,  7,  1,  0,  2,  1,  8,  9,  0,  1,  0,  2,  0,  0,  0,
         /*  48 */  0,  0,  0,  0,  0,  0,  3,  3,  0, 10,  0,  2,  0,  0,  0,  0,
         /*  64 */  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
@@ -5511,7 +5515,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         break;   /* ThreadTebInformation */
     case 29: break; /* ThreadWow64Context (x64 checks handle before length) */
     case 38: break; /* variable length */
-    case 16: case 24: case 33: case 35: case 42: fixed_need = 4u; break;
+    case 16: case 18: case 24: case 33: case 35: case 42: fixed_need = 4u; break;
     case 30: case 41: fixed_need = (ULONG)sizeof(ULONG_PTR) + 8u; break;   /* GROUP_AFFINITY */
     case 49:
         if (len < 4u) { set_rl(12u); return ST_INFO_LENGTH_MISMATCH; }
@@ -5585,7 +5589,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         } else if (cls == 29) {   /* ThreadWow64Context requires THREAD_GET_CONTEXT */
             if (!tt_rights_any(a, 0x0008u /* THREAD_GET_CONTEXT */)) return ST_ACCESS_DENIED;
         } else {
-            DWORD want = (cls == 0 || cls == 1 || cls == 20 || cls == 23 || cls == 30 || cls == 33 || cls == 38 || cls == 41)
+            DWORD want = (cls == 0 || cls == 1 || cls == 18 || cls == 20 || cls == 23 || cls == 30 || cls == 33 || cls == 38 || cls == 41)
                          ? 0x0840u /* THREAD_QUERY_(LIMITED_)INFORMATION */
                          : 0x0040u /* THREAD_QUERY_INFORMATION */;
             if (!tt_rights_any(a, want)) return ST_ACCESS_DENIED;   /* (every class above) */
@@ -5602,7 +5606,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
     }
     uint8_t *b = (uint8_t *)buf;
     auto exact = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len == n && b; };
-    if (remote && cls != 0 && cls != 1 && cls != 9 && cls != 16 && cls != 17 && cls != 20 && cls != 24 &&
+    if (remote && cls != 0 && cls != 1 && cls != 9 && cls != 16 && cls != 17 && cls != 18 && cls != 20 && cls != 24 &&
         cls != 30 && cls != 33 && cls != 35 && cls != 38 && cls != 41 && cls != 42 && cls != 49 && !(TT_64 && cls == 29))
         return ST_ACCESS_DENIED;
     switch (cls) {
@@ -5708,6 +5712,16 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         b[0] = __atomic_load_n(&t->dbg_hidden, __ATOMIC_ACQUIRE);
         return ST_SUCCESS;
     }           /* ThreadHideFromDebugger */
+    case 18: {   /* ThreadBreakOnTermination */
+        if (!exact(4)) return ST_INFO_LENGTH_MISMATCH;
+        ULONG v = 0;
+        if (!remote && t) {
+            tt::ScopedLock l(g_thread_break_on_term_lock);
+            v = g_thread_break_on_term.count(t->serial) ? 1u : 0u;
+        }
+        memcpy(b, &v, 4);
+        return ST_SUCCESS;
+    }
     case 20: {
         if (!exact(4)) return ST_INFO_LENGTH_MISMATCH;
         ULONG v = 0;
@@ -6170,6 +6184,13 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
         if (!buf) return ST_ACCESS_VIOLATION;
         extern bool tt_privilege_enabled(DWORD luid);
         if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return (NTSTATUS_)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+        ULONG v = 0;
+        memcpy(&v, buf, 4);
+        if (!remote && t) {
+            tt::ScopedLock l(g_thread_break_on_term_lock);
+            if (v) g_thread_break_on_term.insert(t->serial);
+            else g_thread_break_on_term.erase(t->serial);
+        }
         return ST_SUCCESS;
     }
     case 14: case 22:
@@ -7711,6 +7732,7 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
         return tt_vm_working_set(buf, len, ret);
     }
     case 4: {   /* MemoryWorkingSetExInformation: an array of { VirtualAddress, attributes } */
+        KeepLastError keep;
         SIZE_T n = (len / (2 * sizeof(void *))) * (2 * sizeof(void *));
         FN(qws, "kernel32", K32QueryWorkingSetEx, BOOL (WINAPI *K32QueryWorkingSetEx_t)(HANDLE, void *, DWORD));
         if (!qws((HANDLE)(LONG_PTR)-1, buf, (DWORD)n)) return ST_INVALID_PARAMETER;
@@ -8581,6 +8603,7 @@ static WINAPI NTSTATUS_ tt_NtReplaceKey(OBJECT_ATTRIBUTES_ *newfile, HANDLE k, O
 }
 static NTSTATUS_ save_key_impl(HANDLE k, HANDLE file, ULONG format)
 {
+    KeepLastError keep;
     if (NTSTATUS_ st = key_ref(k)) return st;
     tt::Ref fref;
     if (NTSTATUS_ st = tt_nt_ref(file, TT_OBJ_FILE, fref)) return st;
@@ -8605,6 +8628,7 @@ static WINAPI NTSTATUS_ tt_NtSaveKey(HANDLE k, HANDLE file) { return save_key_im
 static WINAPI NTSTATUS_ tt_NtSaveKeyEx(HANDLE k, HANDLE file, ULONG format) { if (format < 1 || format > 4 || format == 3) return ST_INVALID_PARAMETER; return save_key_impl(k, file, format); }
 static WINAPI NTSTATUS_ tt_NtRestoreKey(HANDLE k, HANDLE file, ULONG flags)
 {
+    KeepLastError keep;
     if (NTSTATUS_ st = key_ref(k)) return st;
     tt::Ref fref;
     if (NTSTATUS_ st = tt_nt_ref(file, TT_OBJ_FILE, fref)) return st;
@@ -9804,6 +9828,7 @@ static WINAPI NTSTATUS_ tt_RtlCreateProcessParametersEx(
             curdir_src.Buffer = s_curdir_peb.data.data();
         }
     } else {
+        KeepLastError keep;
         auto get_cwd = (DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetCurrentDirectoryW");
         DWORD n = get_cwd ? get_cwd(MAX_PATH, curdir_buf) : 0;
         WCHAR *buf = nullptr;
@@ -9837,6 +9862,7 @@ static WINAPI NTSTATUS_ tt_RtlCreateProcessParametersEx(
     const WCHAR *env_src = (const WCHAR *)Environment;
     WCHAR *env_owned = nullptr;
     if (!env_src) {
+        KeepLastError keep;
         auto get_env = (WCHAR *(WINAPI *)(void))tt_builtin_lookup("kernel32", "GetEnvironmentStringsW");
         if (get_env) env_src = env_owned = get_env();
         else if (have_cur_params && cur_params_snap.Environment) env_src = (const WCHAR *)cur_params_snap.Environment;
@@ -9844,6 +9870,7 @@ static WINAPI NTSTATUS_ tt_RtlCreateProcessParametersEx(
     auto cleanup_tmp = [&]() {
         free(curdir_dyn);
         if (env_owned) {
+            KeepLastError keep;
             auto free_env = (BOOL (WINAPI *)(WCHAR *))tt_builtin_lookup("kernel32", "FreeEnvironmentStringsW");
             if (free_env) free_env(env_owned);
         }
@@ -10197,6 +10224,7 @@ static WINAPI RTL_DEBUG_INFO_ *tt_RtlCreateQueryDebugBuffer(ULONG size, BOOLEAN 
         alloc_sz = ((SIZE_T)size + 4095u) & ~(SIZE_T)4095u;
         if (alloc_sz < 65536u) alloc_sz = 65536u;
     }
+    KeepLastError keep;
     FN(valloc, "kernel32", VirtualAlloc, void *(WINAPI *VirtualAlloc_t)(void *, SIZE_T, DWORD, DWORD));
     FN(gph, "kernel32", GetProcessHeap, HANDLE (WINAPI *GetProcessHeap_t)(void));
     if (!valloc) return nullptr;
@@ -10217,6 +10245,7 @@ static WINAPI NTSTATUS_ tt_RtlDestroyQueryDebugBuffer(RTL_DEBUG_INFO_ *buf)
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(buf, sizeof(RTL_DEBUG_INFO_), &pst)) return (NTSTATUS_)pst;
     if (buf->ViewBaseClient != buf) return ST_INVALID_PARAMETER;
+    KeepLastError keep;
     FN(vfree, "kernel32", VirtualFree, BOOL (WINAPI *VirtualFree_t)(void *, SIZE_T, DWORD));
     if (!vfree || !vfree(buf, 0, 0x8000 /* MEM_RELEASE */)) return ST_INVALID_PARAMETER;
     return ST_SUCCESS;

@@ -8,12 +8,14 @@
  */
 #include "titania.h"
 #include "util/crc32.h"
+#include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/handle_rights.h"
 #include "util/filetime.h"
 #include "util/host_clock.h"
 #include "util/pe_view.h"
 #include "util/time64.h"
+#include "util/unwind_undo.h"
 #include "module_lookup.h"
 #include "proc_page.h"
 #include "com.h"
@@ -856,6 +858,7 @@ static WINAPI NTSTATUS tt_RtlUpcaseUnicodeString(UNICODE_STRING *dst, const UNIC
         if (len >= 2 && (!sbuf || !dst->Buffer)) return (NTSTATUS)0xC0000005;
         dbuf = dst->Buffer;
     }
+    tt::UnwindUndo undo_dbuf(alloc ? (void *)dbuf : nullptr, tt_heap_free);
     for (USHORT i = 0; i < len / 2; i++) dbuf[i] = tt_upcase16_hot(sbuf[i]);
     if (alloc) {
         dbuf[len / 2] = 0;
@@ -863,6 +866,7 @@ static WINAPI NTSTATUS tt_RtlUpcaseUnicodeString(UNICODE_STRING *dst, const UNIC
         dst->MaximumLength = (USHORT)(len + 2u);
     }
     dst->Length = len;
+    undo_dbuf.end();
     return ST_SUCCESS;
 }
 /* HASH_STRING_ALGORITHM_X65599 (0 = default, 1); case-insensitive hashes the upper-case form */
@@ -983,10 +987,13 @@ static WINAPI NTSTATUS tt_RtlGUIDFromString(const UNICODE_STRING *s, GUID *g)
 static WINAPI NTSTATUS tt_RtlStringFromGUID(const GUID *g, UNICODE_STRING *s)
 {
     if (!g || !s) return ST_INVALID_PARAMETER;
+    GUID gv = *g;
     WCHAR *b = (WCHAR *)tt_heap_alloc(39 * 2, false);
     if (!b) return ST_NO_MEMORY;
-    tt_guid_format_w(*g, b, 39, true, true);
+    tt::UnwindUndo undo_b(b, tt_heap_free);
+    tt_guid_format_w(gv, b, 39, true, true);
     s->Buffer = b; s->Length = 38 * 2; s->MaximumLength = 39 * 2;
+    undo_b.end();
     return ST_SUCCESS;
 }
 
@@ -1340,7 +1347,11 @@ static bool process_handle(HANDLE h, tt::Ref &o, DWORD *rights, bool *other)
 extern LONG tt_process_info_remote(HANDLE h, bool set, int cls, uint8_t d[24], bool *reached);
 static WINAPI BOOL tt_GetProcessWorkingSetSizeEx(HANDLE h, SIZE_T *mn, SIZE_T *mx, DWORD *flags)
 {
-    if (!mn || !mx || !flags) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!mn || !mx || !flags || !tt_mem_writable(mn, sizeof *mn) || !tt_mem_writable(mx, sizeof *mx) ||
+        !tt_mem_writable(flags, sizeof *flags)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     tt::Ref o; DWORD rights = 0; bool other = false;
     if (!process_handle(h, o, &rights, &other)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
@@ -1351,7 +1362,14 @@ static WINAPI BOOL tt_GetProcessWorkingSetSizeEx(HANDLE h, SIZE_T *mn, SIZE_T *m
     else if (tt_process_info_remote(h, false, 1, d, &reached) || !reached) reached = false;
     if (reached) { memcpy(v, d, 16); memcpy(&f, d + 16, 4); }
     /* a 64-bit process's limits beyond what a 32-bit caller can hold: the most it can */
-    *mn = v[0] > (uint64_t)(SIZE_T)-1 ? (SIZE_T)-1 : (SIZE_T)v[0]; *mx = v[1] > (uint64_t)(SIZE_T)-1 ? (SIZE_T)-1 : (SIZE_T)v[1]; *flags = f;
+    SIZE_T out_mn = v[0] > (uint64_t)(SIZE_T)-1 ? (SIZE_T)-1 : (SIZE_T)v[0];
+    SIZE_T out_mx = v[1] > (uint64_t)(SIZE_T)-1 ? (SIZE_T)-1 : (SIZE_T)v[1];
+    DWORD out_f = f;
+    if (!tt_poke_copy(mn, &out_mn, sizeof out_mn) || !tt_poke_copy(mx, &out_mx, sizeof out_mx) ||
+        !tt_poke_copy(flags, &out_f, sizeof out_f)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_SetProcessWorkingSetSizeEx(HANDLE h, SIZE_T mn, SIZE_T mx, DWORD flags)

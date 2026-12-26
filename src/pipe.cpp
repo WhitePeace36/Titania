@@ -6483,8 +6483,9 @@ static BOOL handle_state(HANDLE h, DWORD *state, DWORD *cur, DWORD *max_coll, DW
     if (max_coll || timeout || (want_user && !(p && p->server))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (state) *state = p ? (p->read_mode | (p->nowait ? 1 : 0)) : anon_nowait(ref.get());
     if (cur) {
-        *cur = 1;
-        if (p && p->n) { guard(p->n); *cur = (DWORD)live_count(p->n); unguard(p->n); }
+        DWORD live = 1;
+        if (p && p->n) { guard(p->n); live = (DWORD)live_count(p->n); unguard(p->n); }
+        *cur = live;
     }
     if (want_user) *user = tt_user_name();   /* the client is this user */
     return TRUE;

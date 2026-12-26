@@ -1062,19 +1062,28 @@ static WINAPI NTSTATUS_S tt_RtlIsUntrustedObject(HANDLE tok, HANDLE obj, BOOLEAN
 
 static WINAPI NTSTATUS_S tt_RtlCheckTokenMembershipEx(HANDLE tok, const void *sid, ULONG flags, BOOLEAN *is_member)
 {
-    (void)flags;
     NTSTATUS pst = 0;
     if (!is_member) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(is_member, sizeof *is_member, &pst)) return (NTSTATUS_S)pst;
     *is_member = FALSE;
+    if (flags & ~3u) return ST_INVALID_PARAMETER;
     std::vector<BYTE> s;
     if (!sid_read_checked(sid, s, &pst)) return (NTSTATUS_S)pst;
+    if (s.size() > 68u) return ST_INVALID_PARAMETER;
     static void *s_fn;
-    auto fn = (BOOL (WINAPI *)(HANDLE, void *, BOOL *))tt_cached_builtin(&s_fn, "advapi32", "CheckTokenMembership");
+    auto fn = (BOOL (WINAPI *)(HANDLE, const void *, DWORD, BOOL *))tt_cached_builtin(&s_fn, "kernelbase", "CheckTokenMembershipEx");
     if (!fn) return ST_OK;
-    BOOL m = FALSE;
-    if (!fn(tok, (void *)sid, &m)) return token_err_to_nt_ext(tok, tt_get_last_error());
-    *is_member = m ? TRUE : FALSE;
+    struct ctme_sc_t { BYTE sid[68]; BOOL m; };
+    tt::GuestScratch<ctme_sc_t> sc;
+    if (!sc.ptr) return (NTSTATUS_S)0xC0000017;
+    memcpy(sc->sid, s.data(), s.size());
+    sc->m = FALSE;
+    DWORD saved_le = tt_get_last_error();
+    BOOL ok = fn(tok, sc->sid, flags, &sc->m);
+    DWORD err = ok ? 0u : tt_get_last_error();
+    tt_set_last_error(saved_le);
+    if (!ok) return token_err_to_nt_ext(tok, err);
+    *is_member = sc->m ? TRUE : FALSE;
     return ST_OK;
 }
 

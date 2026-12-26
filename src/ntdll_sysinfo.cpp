@@ -358,7 +358,7 @@ NTSTATUS system_module_info_ex(void *buf, ULONG len, ULONG *ret)
 }
 
 /* SYSTEM_PROCESS_ID_INFORMATION { HANDLE ProcessId; UNICODE_STRING ImageName; } with the caller's buffer */
-NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret)
+NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret, bool probe_guest)
 {
     struct PII { HANDLE ProcessId; UNICODE_STRING ImageName; };
     ULONG sz = sizeof(PII);
@@ -367,8 +367,9 @@ NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret)
      * 32-bit SYSTEM_PROCESS_ID_INFORMATION to 64-bit before calling the kernel (Win11 26100). */
     if (!buf) return (NTSTATUS)0xC0000005u;
     NTSTATUS pst0 = 0;
-    if (!tt_probe_read_range(buf, sizeof(PII), &pst0)) return pst0;
+    if (probe_guest && !tt_probe_read_range(buf, sizeof(PII), &pst0)) return pst0;
 #else
+    (void)probe_guest;
     if (len != sizeof(PII) || !buf) {
         if (ret) memcpy(ret, &sz, sizeof sz);
         return ST_INFO_LENGTH_MISMATCH;
@@ -417,6 +418,7 @@ NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret)
     memcpy(pi.ImageName.Buffer, img.c_str(), need);
     pi.ImageName.Length = (USHORT)(need - 2);
     pi.ImageName.MaximumLength = need;
+    if (probe_guest && !tt_probe_write_range(buf, sizeof pi, &pst)) return pst;
     memcpy(buf, &pi, sizeof pi);
     return ST_SUCCESS;
 #endif
@@ -679,11 +681,15 @@ static NTSTATUS proc_idle_cycle_time(void *buf, ULONG len, ULONG *ret)
 }
 
 /* the classes ntdll.cpp's NtQuerySystemInformation does not handle itself */
-NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
+NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest = true)
 {
-    NTSTATUS pst = 0;
-    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
-    if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
+    if (probe_guest) {
+        NTSTATUS pst = 0;
+        if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
+        if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
+    } else if (len && !buf) {
+        return (NTSTATUS)0xC0000005u;
+    }
     switch (cls) {
     case 1: return processor_info(buf, len, ret, TT_64 ? 9 : 0);
     case 63: return processor_info(buf, len, ret, 0);
@@ -748,7 +754,14 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
         return ST_SUCCESS;
     }
     case 60: return numa_info(true, buf, len, ret);
-    case 62: { typedef NTSTATUS (WINAPI *q_t)(int, void *, ULONG, ULONG *); return ((q_t)tt_builtin_lookup("ntdll", "NtQuerySystemInformation"))(0, buf, len, ret); }
+    case 62: {
+        if (!probe_guest) {
+            extern NTSTATUS tt_nt_query_system_info_internal(int cls, void *buf, ULONG len, ULONG *ret);
+            return tt_nt_query_system_info_internal(0, buf, len, ret);
+        }
+        typedef NTSTATUS (WINAPI *q_t)(int, void *, ULONG, ULONG *);
+        return ((q_t)tt_builtin_lookup("ntdll", "NtQuerySystemInformation"))(0, buf, len, ret);
+    }
     case 73: {
         API(glpi, "kernel32", GetLogicalProcessorInformation, BOOL (WINAPI *GetLogicalProcessorInformation_t)(void *, DWORD *));
         KeepLastError keep;
@@ -761,7 +774,7 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
     case 76: return firmware_table(buf, len, ret);
     case 77: return system_module_info_ex(buf, len, ret);
     case 83: return proc_idle_cycle_time(buf, len, ret);
-    case 88: return process_id_info(buf, len, ret);
+    case 88: return process_id_info(buf, len, ret, probe_guest);
     case 90: return boot_environment(buf, len, ret);
     case 105: {   /* SystemProcessorBrandString: 48-byte CPUID brand string + NUL (49 bytes), 4-byte aligned buffer */
         if (buf && ((uintptr_t)buf & 3u)) return (NTSTATUS)0x80000002u /* STATUS_DATATYPE_MISALIGNMENT */;
