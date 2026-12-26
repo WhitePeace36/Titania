@@ -547,8 +547,20 @@ HRESULT bitmap_wrap(Device *d, void *tex, D2D1_PIXEL_FORMAT pf, float dx, float 
     *out = b;
     return S_OK;
 }
+namespace {
+struct ComPin {
+    tt::IUnknown *u;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit ComPin(tt::IUnknown *x)
+        : u(x), undo(x, [](void *p) { if (p) ((tt::IUnknown *)p)->Release(); }) { if (u) u->AddRef(); }
+    __attribute__((always_inline)) ~ComPin() { undo.end(); if (u) u->Release(); }
+    ComPin(const ComPin &) = delete;
+    ComPin &operator=(const ComPin &) = delete;
+};
+} // namespace
 HRESULT WINAPI Bitmap::CopyFromMemory(const D2D1_RECT_U *dst, const void *data, UINT32 pitch)
 {
+    ComPin self_pin(static_cast<ID2D1Bitmap1 *>(this));
     if (!data) return E_INVALIDARG;
     if (dst && !tt_mem_readable(dst, sizeof(*dst))) return E_INVALIDARG;
     D2D1_RECT_U r = dst ? *dst : D2D1_RECT_U{ 0, 0, w, h };
@@ -579,6 +591,7 @@ HRESULT Bitmap::copy_in(UINT x, UINT y, const d3d::BOX &box, void *src_tex)
 }
 HRESULT WINAPI Bitmap::CopyFromBitmap(const D2D1_POINT_2U *dst, ID2D1Bitmap *bmp, const D2D1_RECT_U *src)
 {
+    ComPin self_pin(static_cast<ID2D1Bitmap1 *>(this));
     if (dst && !tt_mem_readable(dst, sizeof(*dst))) return E_INVALIDARG;
     if (src && !tt_mem_readable(src, sizeof(*src))) return E_INVALIDARG;
     D2D1_POINT_2U p = dst ? *dst : D2D1_POINT_2U{ 0, 0 };
@@ -600,8 +613,9 @@ HRESULT WINAPI Bitmap::CopyFromBitmap(const D2D1_POINT_2U *dst, ID2D1Bitmap *bmp
 }
 HRESULT WINAPI Bitmap::Map(UINT32 opts, D2D1_MAPPED_RECT *m)
 {
-    if (!m || !tt_mem_writable(m, sizeof(*m))) return E_INVALIDARG;
-    m->pitch = 0; m->bits = nullptr;
+    ComPin self_pin(static_cast<ID2D1Bitmap1 *>(this));
+    D2D1_MAPPED_RECT zero = {};
+    if (!m || !tt_poke_copy(m, &zero, sizeof zero)) return E_INVALIDARG;
     D2D1_MAPPED_RECT out = {};
     {
         FLock l(dev->factory);
@@ -622,11 +636,19 @@ HRESULT WINAPI Bitmap::Map(UINT32 opts, D2D1_MAPPED_RECT *m)
         out.pitch = mp.RowPitch; out.bits = (BYTE *)mp.pData;
         mapped = true;
     }
-    *m = out;
+    if (!tt_poke_copy(m, &out, sizeof out)) {
+        FLock l(dev->factory);
+        if (mapped) {
+            { tt::AppCall ac; OwnCtxLock cl(dev); d3d::unmap(dev->ctx, tex); }
+            mapped = false;
+        }
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 HRESULT WINAPI Bitmap::Unmap()
 {
+    ComPin self_pin(static_cast<ID2D1Bitmap1 *>(this));
     FLock l(dev->factory);
     if (!mapped) return D2DERR_WRONG_STATE;
     { tt::AppCall ac; OwnCtxLock cl(dev); d3d::unmap(dev->ctx, tex); }
@@ -639,8 +661,9 @@ HRESULT create_stops(Factory *f, const D2D1_GRADIENT_STOP *s, UINT32 n, UINT32 g
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (!s || !n || n > 65536 || gamma > 1 || extend > 2) return E_INVALIDARG;
-    if (!tt_mem_readable(s, (size_t)n * sizeof(*s))) return E_INVALIDARG;
+    size_t sbytes = 0;
+    if (!s || !n || gamma > 1 || extend > 2 || !tt::checked_mul((size_t)n, sizeof(*s), &sbytes)) return E_INVALIDARG;
+    if (!tt_mem_readable(s, sbytes)) return E_INVALIDARG;
     auto *g = new (std::nothrow) GradientStops(f);
     if (!g) return E_OUTOFMEMORY;
     g->stops.assign(s, s + n);
@@ -761,7 +784,7 @@ static HRESULT color_context_adopt(Factory *f, UINT32 space, std::unique_ptr<BYT
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (space == D2D1_COLOR_SPACE_CUSTOM) {
-        if (!p || n < 128 || n > (256u << 20)) return E_INVALIDARG;   /* no ICC header / oversized */
+        if (!p || n < 128) return E_INVALIDARG;   /* no ICC header */
         if (memcmp(p.get() + 36, "acsp", 4)) return E_INVALIDARG;
         /* documented: the header's model field tells sRGB and scRGB profiles. 'sRGB' is what the usual sRGB profile
          * has there; what Windows takes for scRGB is not documented, so such a profile stays custom */
@@ -788,7 +811,7 @@ HRESULT color_context_create(Factory *f, UINT32 space, const BYTE *profile, UINT
     std::unique_ptr<BYTE[]> p;
     UINT32 pn = 0;
     if (space == D2D1_COLOR_SPACE_CUSTOM) {
-        if (!profile || n < 128 || n > (256u << 20)) return E_INVALIDARG;   /* no ICC header / oversized */
+        if (!profile || n < 128) return E_INVALIDARG;   /* no ICC header */
         if (!tt_mem_readable(profile, n) || memcmp(profile + 36, "acsp", 4)) return E_INVALIDARG;
         p.reset(new (std::nothrow) BYTE[n]);
         if (!p) return E_OUTOFMEMORY;
@@ -856,11 +879,21 @@ HRESULT color_context_from_file(Factory *f, const WCHAR *name, ID2D1ColorContext
     HRESULT hr = S_OK;
     std::unique_ptr<BYTE[]> p;
     if (!size_of(h, &n)) hr = failure();
-    else if (n < 128 || n > (256 << 20)) hr = E_INVALIDARG;   /* no profile */
+    else if (n < 128 || n > (int64_t)UINT32_MAX || (uint64_t)n > (uint64_t)SIZE_MAX) hr = E_INVALIDARG;   /* no profile / UINT32 API width */
     else {
         p.reset(new (std::nothrow) BYTE[(size_t)n]);
         if (!p) hr = E_OUTOFMEMORY;
-        else if (!read(h, p.get(), (DWORD)n, &got, nullptr)) hr = failure();
+        else {
+            uint64_t off = 0;
+            while (off < (uint64_t)n) {
+                DWORD want = (uint64_t)n - off > (16u << 20) ? (16u << 20) : (DWORD)((uint64_t)n - off);
+                DWORD chunk = 0;
+                if (!read(h, p.get() + off, want, &chunk, nullptr)) { hr = failure(); break; }
+                if (!chunk) break;
+                off += chunk;
+            }
+            got = (DWORD)off;
+        }
     }
     close(h);
     return FAILED(hr) ? hr : color_context_adopt(f, D2D1_COLOR_SPACE_CUSTOM, std::move(p), got, out);
@@ -884,7 +917,7 @@ HRESULT color_context_from_wic(Factory *f, IWICColorContext_ *wic, ID2D1ColorCon
         { tt::AppCall ac; hr = wic->GetProfileBytes(0, nullptr, &wb->n); }
         UINT n = wb->n;
         if (FAILED(hr)) { wb_undo.end(); tt_heap_free(wb); return hr; }
-        if (n < 128 || n > (256u << 20)) { wb_undo.end(); tt_heap_free(wb); return E_INVALIDARG; }
+        if (n < 128) { wb_undo.end(); tt_heap_free(wb); return E_INVALIDARG; }
         BYTE *gbuf = (BYTE *)tt_heap_alloc(n, false);
         if (!gbuf) { wb_undo.end(); tt_heap_free(wb); return E_OUTOFMEMORY; }
         {
@@ -1013,7 +1046,8 @@ struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
     HRESULT WINAPI SetStroke(ID2D1Brush *b, FLOAT w, const FLOAT *d, UINT32 n, FLOAT off) override
     {
         if (!(w >= 0.0f) || !isfinite(w) || !isfinite(off)) return E_INVALIDARG;
-        if (n > 65536u || (n && (!d || !tt_mem_readable(d, (size_t)n * sizeof(FLOAT))))) return E_INVALIDARG;
+        size_t dbytes = 0;
+        if (n && (!d || !tt::checked_mul((size_t)n, sizeof(FLOAT), &dbytes) || !tt_mem_readable(d, dbytes))) return E_INVALIDARG;
         FallibleVec<float> nd;
         if (n) {
             if (!nd.resize(n)) return E_OUTOFMEMORY;
@@ -1127,7 +1161,8 @@ HRESULT gradient_mesh_create(Device *d, const D2D1_GRADIENT_MESH_PATCH *patches,
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (!patches || !n || n > 65536u || !tt_mem_readable(patches, (size_t)n * sizeof(*patches))) return E_INVALIDARG;
+    size_t pbytes = 0;
+    if (!patches || !n || !tt::checked_mul((size_t)n, sizeof(*patches), &pbytes) || !tt_mem_readable(patches, pbytes)) return E_INVALIDARG;
     FallibleVec<D2D1_GRADIENT_MESH_PATCH> vec;
     if (!vec.resize(n)) return E_OUTOFMEMORY;
     memcpy(vec.data(), patches, (size_t)n * sizeof(*patches));
@@ -1338,13 +1373,12 @@ HRESULT WINAPI Factory::CreateGdiMetafile(tt::IUnknown *stream, tt::IUnknown **o
             }
             refs.hold(s, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; ((D2DStream_ *)p)->Release(); } });
             for (;;) {
-                if (raw_heap->size() >= (64u << 20)) { read_hr = E_OUTOFMEMORY; break; }
                 rb->got = 0;
                 read_hr = s->Read(rb->chunk, (ULONG)sizeof(rb->chunk), &rb->got);
                 if (FAILED(read_hr)) break;
                 ULONG got = rb->got;
                 if (got > sizeof(rb->chunk)) { read_hr = E_FAIL; break; }
-                if (got && (raw_heap->size() > (64u << 20) - got || !raw_heap->append(rb->chunk, got))) { read_hr = E_OUTOFMEMORY; break; }
+                if (got && !raw_heap->append(rb->chunk, got)) { read_hr = E_OUTOFMEMORY; break; }
                 if (!got) break;
             }
         }

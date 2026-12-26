@@ -582,13 +582,13 @@ static void test_h9g6(void)
         REL(cc);
     }
 
-    /* 2b. GdiMetafile > 64 MiB stream returns E_OUTOFMEMORY cleanly */
+    /* 2b. GdiMetafile > 64 MiB stream reads cleanly (no artificial 64 MiB cap) and rejects invalid zero EMF header */
     EndlessStream es = { g_estr_vtbl, 1, 0, (65u << 20) };
     ID2D1GdiMetafile *mf = NULL;
     hr = ID2D1Factory1_CreateGdiMetafile(fac, (IStream *)&es, &mf);
-    CHECK(hr == E_OUTOFMEMORY && !mf, "H9G-6 CreateGdiMetafile >64MiB hr=%#lx", (unsigned long)hr);
+    CHECK(hr == E_INVALIDARG && !mf, "H9G-6 CreateGdiMetafile >64MiB invalid EMF hr=%#lx", (unsigned long)hr);
 
-    /* 2c. SpriteBatch huge SetSprites on empty batch + AddSprites > cap */
+    /* 2c. SpriteBatch huge SetSprites on empty batch + AddSprites overflow OOM */
     void *dc3 = NULL;
     IUnknown_QueryInterface((IUnknown *)dc, &IID_ID2D1DeviceContext3_L, &dc3);
     if (dc3) {
@@ -607,11 +607,12 @@ static void test_h9g6(void)
             D2D1_RECT_U sr = { 0, 0, 4, 4 };
             D2D1_COLOR_F col = { 1, 1, 1, 1 };
             D2D1_MATRIX_3X2_F xf = { { { 1, 0, 0, 1, 0, 0 } } };
-            hr = ((pAddSprites)SLOT(sb, 4))(sb, 0x01000000u, &r, NULL, NULL, NULL, 0, 0, 0, 0);
-            CHECK(hr == E_OUTOFMEMORY, "H9G-6 AddSprites >cap hr=%#lx", (unsigned long)hr);
             /* On empty batch, SetSprites(0, 1M) must return E_INVALIDARG without huge alloc */
             hr = ((pSetSprites)SLOT(sb, 5))(sb, 0, 1u << 20, &r, &sr, &col, &xf, 0, 0, 0, 0);
             CHECK(hr == E_INVALIDARG, "H9G-6 SetSprites empty batch huge n hr=%#lx", (unsigned long)hr);
+            /* AddSprites with huge count + non-zero stride exceeding readable memory must fail E_INVALIDARG without alloc */
+            hr = ((pAddSprites)SLOT(sb, 4))(sb, 0xFFFFFFFFu, &r, NULL, NULL, NULL, (UINT32)sizeof r, 0, 0, 0);
+            CHECK(hr == E_INVALIDARG, "H9G-6 AddSprites huge stride probe hr=%#lx", (unsigned long)hr);
             REL(sb);
         }
         REL(dc3);

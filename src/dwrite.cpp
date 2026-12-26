@@ -220,7 +220,8 @@ static HRESULT dwrite_params_modes(IDWriteRenderingParams *params, bool try_v3, 
     if (try_v3) {
         void *p3 = NULL;
         HRESULT qhr;
-        { tt::CallOut app; qhr = params->QueryInterface(IID_IDWriteRenderingParams3, &p3); }
+        GUID iid3 = IID_IDWriteRenderingParams3;
+        { tt::CallOut app; qhr = params->QueryInterface(iid3, &p3); }
         if (!FAILED(qhr) && p3) {
             if (!tt_probe_com_slots(p3, { 9, 10 }, true)) {
                 dwrite_release_safe(static_cast<tt::IUnknown *>(p3));
@@ -240,7 +241,8 @@ static HRESULT dwrite_params_modes(IDWriteRenderingParams *params, bool try_v3, 
     { tt::CallOut app; *mode = params->GetRenderingMode(); }
     void *p2 = NULL;
     HRESULT qhr;
-    { tt::CallOut app; qhr = params->QueryInterface(IID_IDWriteRenderingParams2, &p2); }
+    GUID iid2 = IID_IDWriteRenderingParams2;
+    { tt::CallOut app; qhr = params->QueryInterface(iid2, &p2); }
     if (!FAILED(qhr) && p2) {
         if (!tt_probe_com_slots(p2, { 9 }, true)) {
             dwrite_release_safe(static_cast<tt::IUnknown *>(p2));
@@ -2942,19 +2944,25 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
     }
     HRESULT WINAPI DrawGlyphRun(FLOAT x, FLOAT y, int measuring, const DWRITE_GLYPH_RUN_ *run, IDWriteRenderingParams *params, DWORD color, RECT_ *blackbox) override
     {
-        if (blackbox) *blackbox = { 0, 0, 0, 0 };
+        if (blackbox) {
+            RECT_ zero = { 0, 0, 0, 0 };
+            if (!tt_poke_copy(blackbox, &zero, sizeof zero)) return E_INVALIDARG;
+        }
         /* Windows returns S_OK early on a zero-sized render target before validating params/measuring */
         if (sz.cx == 0 || sz.cy == 0 || !bits) return S_OK;
         if (!run || !params || measuring < 0 || measuring > 2) return E_INVALIDARG;
         if (!tt_probe_com_slots(params, { 7 }, true)) return E_INVALIDARG;
+        SelfPin<BitmapRenderTarget> self_pin(this);
         int mode;
         { tt::CallOut app; mode = params->GetRenderingMode(); }
         if (mode < 1 || mode > 5) mode = 4 /* DWRITE_RENDERING_MODE_NATURAL */;
         IDWriteGlyphRunAnalysis *analysis = nullptr;
         HRESULT hr = build_analysis(run, ppd, &xform, mode, measuring, aa_mode == 1, x, y, &analysis);
         if (FAILED(hr)) return hr;
+        tt::ComPtr<IDWriteGlyphRunAnalysis> analysis_own(analysis);
         auto *a = static_cast<GlyphRunAnalysis *>(analysis);
-        if (blackbox) *blackbox = a->bounds;
+        if (blackbox && !tt_poke_copy(blackbox, &a->bounds, sizeof a->bounds)) return E_INVALIDARG;
+        if (sz.cx <= 0 || sz.cy <= 0 || !bits) return S_OK;
         uint32_t sr = color & 0xFF, sg = (color >> 8) & 0xFF, sb = (color >> 16) & 0xFF;
         for (const GlyphBitmap &g : a->glyphs) {
             int64_t x0 = std::max<int64_t>(0, (int64_t)g.x);
@@ -2977,7 +2985,6 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
                 }
             }
         }
-        analysis->Release();
         return S_OK;
     }
     HDC WINAPI GetMemoryDC() override { return memdc; }
@@ -3032,25 +3039,32 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
     HRESULT WINAPI DrawPaintGlyphRun(FLOAT x, FLOAT y, int measuring, const DWRITE_GLYPH_RUN_ *run,
         DWRITE_GLYPH_IMAGE_FORMATS_ image_format, DWORD text_color, UINT32 palette_index, RECT_ *black_box) override
     {
-        if (black_box) *black_box = { 0, 0, 0, 0 };
+        if (black_box) {
+            RECT_ zero = { 0, 0, 0, 0 };
+            if (!tt_poke_copy(black_box, &zero, sizeof zero)) return E_INVALIDARG;
+        }
         if (sz.cx == 0 || sz.cy == 0 || !bits) return S_OK;
         if (!run || measuring < 0 || measuring > 2) return E_INVALIDARG;
         auto *rp = new (std::nothrow) RenderingParams();
         if (!rp) return E_OUTOFMEMORY;
-        tt::ComPtr<IDWriteRenderingParams> params(rp);
-        if (image_format & (DWRITE_GLYPH_IMAGE_FORMATS_COLR_ | DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE_))
-            return DrawGlyphRunWithColorSupport(x, y, measuring, run, params.get(), text_color, palette_index, black_box);
-        return DrawGlyphRun(x, y, measuring, run, params.get(), text_color, black_box);
+        tt::UnwindUndo rp_undo(rp, [](void *p) { static_cast<RenderingParams *>(p)->Release(); });
+        HRESULT hr = (image_format & (DWRITE_GLYPH_IMAGE_FORMATS_COLR_ | DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE_))
+            ? DrawGlyphRunWithColorSupport(x, y, measuring, run, rp, text_color, palette_index, black_box)
+            : DrawGlyphRun(x, y, measuring, run, rp, text_color, black_box);
+        rp_undo.end();
+        rp->Release();
+        return hr;
     }
     HRESULT WINAPI DrawGlyphRunWithColorSupport(FLOAT x, FLOAT y, int measuring, const DWRITE_GLYPH_RUN_ *run,
         IDWriteRenderingParams *params, DWORD text_color, UINT32 palette_index, RECT_ *black_box) override
     {
         if (black_box) {
-            if (!tt_mem_writable(black_box, sizeof *black_box)) return E_INVALIDARG;
-            *black_box = { 0, 0, 0, 0 };
+            RECT_ zero = { 0, 0, 0, 0 };
+            if (!tt_poke_copy(black_box, &zero, sizeof zero)) return E_INVALIDARG;
         }
         if (sz.cx == 0 || sz.cy == 0 || !bits) return S_OK;
         if (!run || !params || measuring < 0 || measuring > 2) return E_INVALIDARG;
+        SelfPin<BitmapRenderTarget> self_pin(this);
         if (palette_index != 0xFFFFFFFFu) {
             IDWriteColorGlyphRunEnumerator *en = NULL;
             if (dwrite_translate_color_run(x, y, run, measuring, &xform, palette_index, &en) == S_OK && en) {
@@ -3089,7 +3103,7 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
                 en_undo.end();
                 en->Release();
                 if (FAILED(draw_hr)) return draw_hr;
-                if (black_box && have_box) *black_box = total;
+                if (black_box && have_box && !tt_poke_copy(black_box, &total, sizeof total)) return E_INVALIDARG;
                 return S_OK;
             }
         }

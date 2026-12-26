@@ -399,7 +399,8 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
     if (!tt_probe_com_iface(face, 3, true)) return E_INVALIDARG;
     refs.hold(face, com_release_app);
     void *p = nullptr;
-    { tt::AppCall app; hr = face->QueryInterface(IID_IDWriteFontFace5, &p); }
+    GUID iid5 = IID_IDWriteFontFace5;
+    { tt::AppCall app; hr = face->QueryInterface(iid5, &p); }
     if (FAILED(hr)) return hr;
     auto *ff5 = static_cast<IDWriteFontFace5 *>(p);
     if (!tt_poke(fontface, ff5)) {

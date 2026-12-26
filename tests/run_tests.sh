@@ -7448,6 +7448,7 @@ run "test_h17_uid2d_1440 (Hunt-17 UI/DWrite/D2D1: H17B-11 DPI unwind, SIB-ALIM-2
 run "test_alim_mfgdi_1440 (SIB-ALIM-8 MF/DShow/GDI+/WIC/D2D1 caps, SIB-H17IB-1/2 guest-VM staging, H17C-9 SetTopology unwind, SIB-H17AE-14/16 at_end split)" "TEST_ALIM_MFGDI_1440 OK" env -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 prlimit --core=1 ../titania test_alim_mfgdi_1440.exe
 run "test_rtwq_geom_1440 (Golden-red 1B rtworkq Win11 C0000005 fault parity + SIB-ALIM-21-GEOM unbounded SetWindowTextW/A)" "TEST_RTWQ_GEOM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_rtwq_geom_1440.exe
 run "test_alim_crrpc_1440 (SIB-ALIM-12/14 + SIB-H17HR-6: remove artificial crypto/schannel/RPC/NDR/CFB caps and CertDuplicateStore closed-store resurrection)" "TEST_ALIM_CRRPC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_alim_crrpc_1440.exe
+run "test_p133_gdwrite_1440 (Push 133 Golden-Red #2/#4, H17B-5/6, SIB-H17IB-8, SIB-ALIM-8: dwrite_layout, oleaut32_ext, dwrite, d2d1, d3dcompiler)" "TEST_P133_GDWRITE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 MALLOC_PERTURB_=165 prlimit --core=1 ../titania test_p133_gdwrite_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -2774,7 +2774,7 @@ HRESULT WINAPI OleFontPropBagTearOff::Load(tt::IUnknown *pPropBag, tt::IUnknown 
 {
     if (!pPropBag || !tt_probe_com_iface(pPropBag, 4, true)) return E_POINTER;
     SelfPin self_pin(static_cast<IFont_ *>(o));
-    struct VarPair { VARIANT v, t; };
+    struct VarPair { VARIANT v, t; bool v_owned; };
     VarPair *vp = static_cast<VarPair *>(tt_heap_alloc(sizeof(VarPair), true));
     if (!vp) return E_OUTOFMEMORY;
     tt_VariantInit(&vp->v);
@@ -2782,7 +2782,7 @@ HRESULT WINAPI OleFontPropBagTearOff::Load(tt::IUnknown *pPropBag, tt::IUnknown 
     tt::UnwindUndo vp_undo(vp, [](void *p) {
         auto *x = static_cast<VarPair *>(p);
         tt_VariantClear(&x->t);
-        tt_VariantClear(&x->v);
+        if (x->v_owned) tt_VariantClear(&x->v);
         tt_heap_free(x);
     });
     HRESULT ret = S_OK;
@@ -2791,10 +2791,13 @@ HRESULT WINAPI OleFontPropBagTearOff::Load(tt::IUnknown *pPropBag, tt::IUnknown 
         size_t n = 0;
         while (n < 19 && font_props[i].name[n]) { pname[n] = (WCHAR)font_props[i].name[n]; n++; }
         pname[n] = 0;
+        vp->v_owned = false;
+        tt_VariantInit(&vp->v);
         HRESULT hr;
         { tt::AppCall app; hr = ((tt_oleaut_com::IPropertyBag_font *)pPropBag)->Read(pname, &vp->v, pErrorLog); }
-        if (hr == E_INVALIDARG) { tt_VariantClear(&vp->v); continue; }   /* a property the bag does not have keeps its value */
-        if (hr < 0) { tt_VariantClear(&vp->v); ret = hr; break; }
+        if (hr == E_INVALIDARG) { tt_VariantInit(&vp->v); continue; }   /* a property the bag does not have keeps its value */
+        if (hr < 0) { tt_VariantInit(&vp->v); ret = hr; break; }
+        vp->v_owned = true;
         hr = tt_VariantChangeTypeEx(&vp->t, &vp->v, 0x0409, 0, font_props[i].vt);
         if (hr >= 0) switch (i) {
             case 0: hr = o->put_Name(vp->t.bstrVal); break;
@@ -2806,6 +2809,7 @@ HRESULT WINAPI OleFontPropBagTearOff::Load(tt::IUnknown *pPropBag, tt::IUnknown 
             case 6: hr = o->put_Strikethrough(vp->t.boolVal); break;
         }
         tt_VariantClear(&vp->t);
+        vp->v_owned = false;
         tt_VariantClear(&vp->v);
         if (hr < 0) { ret = hr; break; }
     }

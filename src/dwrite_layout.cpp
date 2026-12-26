@@ -440,15 +440,20 @@ HRESULT read_format(IDWriteTextFormat *f, FormatData &d)
         d.reading = f->GetReadingDirection(); d.flow = f->GetFlowDirection(); d.tab = f->GetIncrementalTabStop();
     }
     IDWriteInlineObject *sign = NULL;
-    { tt::CallOut app; f->GetTrimming(&d.trim, &sign); }
+    DWRITE_TRIMMING_ trim = d.trim;
+    { tt::CallOut app; f->GetTrimming(&trim, &sign); }
+    d.trim = trim;
     if (sign && !tt_probe_com_iface(sign, 7, true)) {
         if (tt_probe_com_iface(sign, 3, true)) release(sign);
         return E_INVALIDARG;
     }
     d.sign = AppPtr<IDWriteInlineObject>(sign);
-    { tt::CallOut app; f->GetLineSpacing(&d.spacing_method, &d.spacing, &d.baseline); }
+    int sm = d.spacing_method; FLOAT sp = d.spacing, bl = d.baseline;
+    { tt::CallOut app; f->GetLineSpacing(&sm, &sp, &bl); }
+    d.spacing_method = sm; d.spacing = sp; d.baseline = bl;
     void *p = NULL;
-    { tt::CallOut app; hr = f->QueryInterface(IID_IDWriteTextFormat1, &p); }
+    GUID iid1 = IID_IDWriteTextFormat1;
+    { tt::CallOut app; hr = f->QueryInterface(iid1, &p); }
     if (hr == S_OK && p) {
         if (!tt_probe_com_iface(p, 36, true)) {
             if (tt_probe_com_iface(p, 3, true)) release(static_cast<tt::IUnknown *>(p));
@@ -474,7 +479,8 @@ HRESULT read_format(IDWriteTextFormat *f, FormatData &d)
         }
     }
     p = NULL;
-    { tt::CallOut app; hr = f->QueryInterface(IID_IDWriteTextFormat2, &p); }
+    GUID iid2 = IID_IDWriteTextFormat2;
+    { tt::CallOut app; hr = f->QueryInterface(iid2, &p); }
     if (hr == S_OK && p) {
         if (!tt_probe_com_iface(p, 38, true)) {
             if (tt_probe_com_iface(p, 3, true)) release(static_cast<tt::IUnknown *>(p));
@@ -490,7 +496,8 @@ HRESULT read_format(IDWriteTextFormat *f, FormatData &d)
         if (lshr == S_OK) { d.leading_before = ls.leadingBefore; d.gap_usage = ls.fontLineGapUsage; }
     }
     p = NULL;
-    { tt::CallOut app; hr = f->QueryInterface(IID_IDWriteTextFormat3, &p); }
+    GUID iid3 = IID_IDWriteTextFormat3;
+    { tt::CallOut app; hr = f->QueryInterface(iid3, &p); }
     if (hr == S_OK && p) {
         if (!tt_probe_com_iface(p, 43, true)) {
             if (tt_probe_com_iface(p, 3, true)) release(static_cast<tt::IUnknown *>(p));
@@ -1290,6 +1297,20 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         return !dirty && !relayout ? S_OK : analyze_changed();
     }
     bool conflict() const { return (fd.reading >= 2) == (fd.flow < 2); }   /* lines must cross the flow */
+    static void drain_spans(std::vector<Span> *v)
+    {
+        while (!v->empty()) {
+            RangeObjects ro = std::move(static_cast<RangeObjects &>(v->back().p));
+            v->pop_back();
+        }
+    }
+    static void drain_runs(std::vector<Run> &v)
+    {
+        while (!v.empty()) {
+            AppPtr<IDWriteFontFace> f = std::move(v.back().face);
+            v.pop_back();
+        }
+    }
     /* WINAPI: else the callers save XMM6 to 15, also when nothing has changed */
     __attribute__((noinline)) HRESULT WINAPI analyze_changed()
     {
@@ -1303,12 +1324,20 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         const FLOAT w = maxw, h = maxh;   /* the metrics give the box as it is now, whatever the lines are made for (q1440.effect.GetMetrics.AddRef.SetMaxWidth_60) */
         auto *now = new (std::nothrow) std::vector<Span>();
         if (!now) return E_OUTOFMEMORY;
-        std::unique_ptr<std::vector<Span>> now_own(now);
-        tt::UnwindUndo now_undo(now, [](void *p) { delete static_cast<std::vector<Span> *>(p); });
+        tt::UnwindUndo now_undo(now, [](void *p) {
+            auto *v = static_cast<std::vector<Span> *>(p);
+            drain_spans(v);
+            delete v;
+        });
+        struct NowEnd {
+            std::vector<Span> *v;
+            tt::UnwindUndo &u;
+            ~NowEnd() { drain_spans(v); u.end(); delete v; }
+        } now_end{ now, now_undo };
         dirty = AT_WORK;
         if (all) {
             if (!L.shared()) now->swap(L->spans);
-            now->clear();
+            drain_spans(now);
             copy_ranges(*now);
             if (conflict()) { dirty = 1; return DWRITE_E_FLOWDIRECTIONCONFLICTS; }
         }
@@ -1356,7 +1385,8 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         tt::UnwindUndo wk_undo(wk, [](void *p) { delete static_cast<AnalyzeWork *>(p); });
         L->reading = fd.reading; L->flow = fd.flow;
         wk->own_fallback = fd.fallback;   /* the program's code it calls may take it from the format */
-        L->runs.clear(); L->cl.clear(); L->lines.clear(); L->max_level = 0;
+        drain_runs(L->runs); L->cl.clear(); L->lines.clear(); L->max_level = 0;
+        drain_spans(&L->spans);
         L->spans = std::move(now);
         UINT32 n = len();
         Analysis &a = wk->a; AnalysisSink sink; sink.a = &a;
@@ -2002,7 +2032,8 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         });
         if (vertical) {
             void *p1 = NULL; HRESULT qhr;
-            { tt::CallOut app; qhr = r->QueryInterface(IID_IDWriteTextRenderer1, &p1); }
+            GUID iid1 = IID_IDWriteTextRenderer1;
+            { tt::CallOut app; qhr = r->QueryInterface(iid1, &p1); }
             if (qhr == S_OK && p1) {
                 if (!tt_probe_com_iface(p1, 14, true)) {
                     if (tt_probe_com_iface(p1, 3, true)) release(static_cast<tt::IUnknown *>(p1));

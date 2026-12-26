@@ -215,12 +215,17 @@ static void test_h9g1_compress(compress_t pCompress, decompress_t pDecompress)
     edge_items[0] = good_item;
     CHECK(pCompress(2, edge_items, 0, &comp) == E_INVALIDARG && !comp);
 
-    /* Payload cap overflow (> 512 MiB across two entries) */
+    /* Wire-format 32-bit payload size overflow (> UINT32_MAX) -> E_OUTOFMEMORY; unreadable 300 MiB -> E_INVALIDARG */
+    TEST_D3D_SHADER_DATA overflow_items[2] = {
+        { ps_dxbc, 0x90000000u },
+        { ps_dxbc, 0x90000000u }
+    };
+    CHECK(pCompress(2, overflow_items, 0, &comp) == E_OUTOFMEMORY && !comp);
     TEST_D3D_SHADER_DATA big_items[2] = {
         { ps_dxbc, 300u * 1024u * 1024u },
         { ps_dxbc, 300u * 1024u * 1024u }
     };
-    CHECK(pCompress(2, big_items, 0, &comp) == E_OUTOFMEMORY && !comp);
+    CHECK(pCompress(2, big_items, 0, &comp) == E_INVALIDARG && !comp);
 
     /* Concurrent TOCTOU race: flip BytecodeLength between 64 and 32 KiB */
     enum { BIG_LEN = 32 * 1024, SMALL_LEN = 64 };

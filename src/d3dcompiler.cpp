@@ -1021,8 +1021,6 @@ HRESULT no_compiler(ID3DBlob_ **errors)
 }
 /* Proxy for guest ID3DInclude passed to host libvkd3d-utils: enters tt::AppCall around Open/Close
  * (so guest Win32/NT calls do not clobber x86_64 tt_sys_stack) and snapshots returned include bytes. */
-constexpr size_t MAX_D3DC_BYTES = 128u * 1024u * 1024u;
-constexpr size_t MAX_INCLUDE_BYTES = 64u * 1024u * 1024u;
 
 struct guest_include_state {
     ID3DInclude_ *inner = nullptr;
@@ -1095,8 +1093,7 @@ struct guest_include_proxy final : ID3DInclude_ {
         gname_undo.end();
         if (gname) tt_heap_free(gname);
         if (hr < 0) return hr;
-        if (gbytes > MAX_INCLUDE_BYTES || (gbytes && !gdata)) {
-            if (gdata && tt_probe_com_iface(st->inner, 2, true)) { tt::AppCall app; st->inner->Close(gdata); }
+        if (gbytes && !gdata) {
             return E_FAIL_;
         }
         auto *o = new (std::nothrow) guest_include_state::opened();
@@ -1173,7 +1170,6 @@ bool snapshot_guest_bytes(const void *src, SIZE_T n, DxbcBuf &out, HRESULT *err_
     if (!n) return true;
     if (!src) { *err_hr = E_INVALIDARG_; return false; }
     if (!tt_mem_readable(src, n)) { *err_hr = E_INVALIDARG_; return false; }
-    if (n > MAX_D3DC_BYTES) { *err_hr = E_OUTOFMEMORY_; return false; }
     unsigned char *buf = (unsigned char *)malloc(n);
     if (!buf) { *err_hr = E_OUTOFMEMORY_; return false; }
     if (!tt_peek_copy(buf, src, n)) { free(buf); *err_hr = E_INVALIDARG_; return false; }
@@ -1344,8 +1340,7 @@ HRESULT disassemble_dxbc_impl(const void *data, SIZE_T size, UINT flags, const c
             append_comments(prefix, cmt.c_str());
             size_t total = 0, blob_sz = 0;
             if (tt::checked_add(prefix.size(), slen, &total) &&
-                tt::checked_add(total, (size_t)1, &blob_sz) &&
-                blob_sz <= (size_t)128u * 1024u * 1024u) {
+                tt::checked_add(total, (size_t)1, &blob_sz)) {
                 ID3DBlob_ *wrapped = nullptr;
                 if (new_blob_impl(nullptr, blob_sz, &wrapped) == S_OK) {
                     char *dst = (char *)wrapped->GetBufferPointer();
@@ -1377,8 +1372,6 @@ StdIncludeHolder::~StdIncludeHolder()
     delete static_cast<std_include *>(impl);
 }
 HRESULT new_blob(const void *src, size_t n, ID3DBlob_ **out) { return new_blob_impl(src, n, out); }
-constexpr uint32_t MAX_DXBC_CHUNKS = 65536u;
-constexpr uint32_t MAX_DXBC_BYTES = 128u * 1024u * 1024u;
 
 bool parse_dxbc(const void *src, SIZE_T n, std::vector<dxbc_chunk> &out)
 {
@@ -1386,7 +1379,7 @@ bool parse_dxbc(const void *src, SIZE_T n, std::vector<dxbc_chunk> &out)
     const unsigned char *d = (const unsigned char *)src;
     if (!d || n < 32 || rd32(d) != TAG_DXBC) return false;
     uint32_t total = rd32(d + 24), count = rd32(d + 28);
-    if (total < 32 || total > n || count > MAX_DXBC_CHUNKS || count > (total - 32) / 12) return false;
+    if (total < 32 || total > n || count > (total - 32) / 12) return false;
     uint32_t hdr_end = 32u + 4u * count;
     std::vector<std::pair<uint32_t, uint32_t>> spans;
     size_t pre = count < 256u ? count : 256u;
@@ -1415,10 +1408,9 @@ HRESULT snapshot_dxbc(const void *src, SIZE_T n, DxbcBuf &out, std::vector<dxbc_
     unsigned char hdr[32];
     if (!tt_peek_copy(hdr, src, sizeof(hdr)) || rd32(hdr) != TAG_DXBC) return fail_hr;
     uint32_t hdr_total = rd32(hdr + 24), hdr_count = rd32(hdr + 28);
-    if (hdr_total < 32 || hdr_total > n || hdr_count > MAX_DXBC_CHUNKS || hdr_count > (hdr_total - 32) / 12)
+    if (hdr_total < 32 || hdr_total > n || hdr_count > (hdr_total - 32) / 12)
         return fail_hr;
     if (!tt_mem_readable(src, hdr_total)) return fail_hr;
-    if (hdr_total > MAX_DXBC_BYTES) return E_OUTOFMEMORY_;
 
     unsigned char *buf = (unsigned char *)malloc(hdr_total);
     if (!buf) return E_OUTOFMEMORY_;
@@ -1438,11 +1430,11 @@ HRESULT snapshot_dxbc(const void *src, SIZE_T n, DxbcBuf &out, std::vector<dxbc_
 /* a new container with the chunks (each starting on a 4-byte boundary) and a fresh checksum */
 HRESULT build_dxbc(const std::vector<dxbc_chunk> &chunks, ID3DBlob_ **out)
 {
-    if (chunks.size() > 0x10000000u) return E_INVALIDARG_;
+    if (chunks.size() > (0xffffffffu - 32u) / 12u) return E_INVALIDARG_;
     uint64_t total = 32u + 4u * (uint64_t)chunks.size();
     for (auto &c : chunks) {
         total = ((total + 3u) & ~(uint64_t)3u) + 8u + (uint64_t)c.size;
-        if (total > 0x7fffffffu) return E_INVALIDARG_;
+        if (total > 0xffffffffu) return E_INVALIDARG_;
     }
     ID3DBlob_ *b = nullptr;
     HRESULT hr = new_blob(nullptr, (size_t)total, &b);
@@ -1897,8 +1889,6 @@ static WINAPI HRESULT tt_D3DWriteBlobToFile(ID3DBlob_ *blob, const WCHAR *file, 
 namespace {
 constexpr uint32_t TAG_D3DC = 0x43443344u;   /* "D3DC" */
 constexpr UINT D3D_COMPRESS_KEEP_ALL = 1;
-constexpr UINT MAX_COMPRESS_SHADERS = 65536u;
-constexpr size_t MAX_COMPRESS_PAYLOAD = 512u * 1024u * 1024u;
 struct D3D_SHADER_DATA_ { const void *pBytecode; SIZE_T BytecodeLength; };
 static_assert(sizeof(D3D_SHADER_DATA_) == 2 * sizeof(void *), "D3D_SHADER_DATA layout");
 struct malloc_buf {
@@ -1906,25 +1896,37 @@ struct malloc_buf {
     ~malloc_buf() { free(p); }
     void reset() { free(p); p = nullptr; }
 };
+uLong crc32_chunked(const unsigned char *p, size_t n)
+{
+    uLong c = crc32(0L, Z_NULL, 0);
+    while (n) {
+        uInt step = n > 0x40000000u ? 0x40000000u : (uInt)n;
+        c = crc32(c, p, step);
+        p += step;
+        n -= step;
+    }
+    return c;
+}
 } // namespace
 
 static WINAPI HRESULT tt_D3DCompressShaders(UINT num_shaders, const D3D_SHADER_DATA_ *shader_data, UINT flags, ID3DBlob_ **compressed_data)
 {
     if (!compressed_data || !tt_mem_writable(compressed_data, sizeof(*compressed_data))) return E_INVALIDARG_;
     *compressed_data = nullptr;
-    if (!num_shaders || num_shaders > MAX_COMPRESS_SHADERS || !shader_data || (flags & ~D3D_COMPRESS_KEEP_ALL))
+    if (!num_shaders || !shader_data || (flags & ~D3D_COMPRESS_KEEP_ALL))
         return E_INVALIDARG_;
 
     tt::guest_array<D3D_SHADER_DATA_, 16> entries(num_shaders);
     if (!entries.p) return E_OUTOFMEMORY_;
     if (!entries.read(shader_data, num_shaders)) return E_INVALIDARG_;
 
-    size_t payload_size = (size_t)num_shaders * 4;
+    size_t payload_size = 0;
+    if (!tt::checked_mul((size_t)num_shaders, (size_t)4, &payload_size) || payload_size > UINT32_MAX)
+        return E_OUTOFMEMORY_;
     for (UINT i = 0; i < num_shaders; i++) {
         const D3D_SHADER_DATA_ &item = entries.p[i];
-        if (!item.pBytecode || !item.BytecodeLength || item.BytecodeLength > MAX_COMPRESS_PAYLOAD)
-            return E_INVALIDARG_;
-        if (item.BytecodeLength > MAX_COMPRESS_PAYLOAD - payload_size) return E_OUTOFMEMORY_;
+        if (!item.pBytecode || !item.BytecodeLength) return E_INVALIDARG_;
+        if (item.BytecodeLength > (size_t)UINT32_MAX - payload_size) return E_OUTOFMEMORY_;
         payload_size += item.BytecodeLength;
     }
     for (UINT i = 0; i < num_shaders; i++) {
@@ -1941,9 +1943,10 @@ static WINAPI HRESULT tt_D3DCompressShaders(UINT num_shaders, const D3D_SHADER_D
         pos += item.BytecodeLength;
     }
 
-    uLong crc = crc32(0L, Z_NULL, 0);
-    crc = crc32(crc, payload.p, (uInt)payload_size);
+    uLong crc = crc32_chunked(payload.p, payload_size);
     uLongf comp_len = compressBound((uLong)payload_size);
+    if ((uint64_t)comp_len < (uint64_t)payload_size || (uint64_t)comp_len > (uint64_t)SIZE_MAX - 24u)
+        return E_OUTOFMEMORY_;
     malloc_buf out{ (unsigned char *)malloc(24u + (size_t)comp_len) };
     if (!out.p) return E_OUTOFMEMORY_;
     if (compress2(out.p + 24, &comp_len, payload.p, (uLong)payload_size, Z_BEST_COMPRESSION) != Z_OK)
@@ -1965,7 +1968,7 @@ static WINAPI HRESULT tt_D3DDecompressShaders(const void *src_data, SIZE_T src_d
         if (!tt_mem_writable(total_shaders, sizeof(*total_shaders))) return E_INVALIDARG_;
         if (!tt_poke(total_shaders, (UINT)0)) return E_INVALIDARG_;
     }
-    if (!src_data || src_data_size < 24 || src_data_size > MAX_COMPRESS_PAYLOAD + 1024u * 1024u || flags != 0) return E_INVALIDARG_;
+    if (!src_data || src_data_size < 24 || flags != 0) return E_INVALIDARG_;
     if (num_shaders > 0 && !shaders) return E_INVALIDARG_;
     if (!tt_mem_readable(src_data, src_data_size)) return E_INVALIDARG_;
 
@@ -1973,14 +1976,11 @@ static WINAPI HRESULT tt_D3DDecompressShaders(const void *src_data, SIZE_T src_d
     if (!tt_peek_copy(hdr, src_data, sizeof(hdr))) return E_INVALIDARG_;
     if (rd32(hdr + 0) != TAG_D3DC || rd32(hdr + 4) != 1) return E_FAIL_;
     uint32_t count = rd32(hdr + 8), uncomp_size = rd32(hdr + 12), expected_crc = rd32(hdr + 16);
-    if (!count || count > MAX_COMPRESS_SHADERS || uncomp_size > MAX_COMPRESS_PAYLOAD || (size_t)count > uncomp_size / 4)
+    if (!count || (size_t)count > uncomp_size / 4)
         return E_FAIL_;
 
     size_t comp_size = src_data_size - 24;
     if (comp_size == 0) return E_FAIL_;
-    /* Reject pathological zip-bomb expansion ratios above 16 MiB before allocating */
-    if (uncomp_size > 16u * 1024u * 1024u && (uint64_t)uncomp_size > (uint64_t)comp_size * 128u)
-        return E_FAIL_;
 
     /* Snapshot compressed guest bytes before passing to host libz.so inflate(). */
     malloc_buf comp_buf{ (unsigned char *)malloc(comp_size) };
@@ -1992,14 +1992,20 @@ static WINAPI HRESULT tt_D3DDecompressShaders(const void *src_data, SIZE_T src_d
     if (!payload.p) return E_OUTOFMEMORY_;
 
     z_stream zs{};
-    zs.next_in = (Bytef *)comp_buf.p;
-    zs.avail_in = (uInt)comp_size;
+    size_t in_pos = 0;
     if (inflateInit(&zs) != Z_OK) return E_FAIL_;
     struct inflate_guard { z_stream *z; ~inflate_guard() { inflateEnd(z); } } ig{ &zs };
 
     size_t out_len = 0;
     int zret = Z_OK;
     while (true) {
+        if (zs.avail_in == 0 && in_pos < comp_size) {
+            size_t rem_in = comp_size - in_pos;
+            uInt chunk_in = rem_in > 0x40000000u ? 0x40000000u : (uInt)rem_in;
+            zs.next_in = (Bytef *)(comp_buf.p + in_pos);
+            zs.avail_in = chunk_in;
+            in_pos += chunk_in;
+        }
         if (out_len == cap) {
             if (cap >= uncomp_size) {
                 unsigned char extra = 0;
@@ -2015,22 +2021,25 @@ static WINAPI HRESULT tt_D3DDecompressShaders(const void *src_data, SIZE_T src_d
             payload.p = np;
             cap = new_cap;
         }
+        size_t rem_out = cap - out_len;
+        uInt chunk_out = rem_out > 0x40000000u ? 0x40000000u : (uInt)rem_out;
         zs.next_out = payload.p + out_len;
-        zs.avail_out = (uInt)(cap - out_len);
+        zs.avail_out = chunk_out;
         zret = inflate(&zs, Z_NO_FLUSH);
-        out_len = cap - zs.avail_out;
+        out_len += (size_t)(chunk_out - zs.avail_out);
         if (zret == Z_STREAM_END) break;
         if (zret != Z_OK) return E_FAIL_;
-        if (zs.avail_in == 0 && zs.avail_out > 0) return E_FAIL_;
+        if (zs.avail_in == 0 && in_pos == comp_size && zs.avail_out > 0) return E_FAIL_;
     }
     comp_buf.reset();
-    if (zret != Z_STREAM_END || out_len != uncomp_size || zs.avail_in != 0) return E_FAIL_;
+    if (zret != Z_STREAM_END || out_len != uncomp_size || zs.avail_in != 0 || in_pos != comp_size) return E_FAIL_;
 
-    uLong got_crc = crc32(0L, Z_NULL, 0);
-    got_crc = crc32(got_crc, payload.p, (uInt)uncomp_size);
+    uLong got_crc = crc32_chunked(payload.p, uncomp_size);
     if ((uint32_t)got_crc != expected_crc) return E_FAIL_;
 
-    std::vector<uint32_t> offs(count), lens(count);
+    std::unique_ptr<uint32_t[]> offs(new (std::nothrow) uint32_t[count]);
+    std::unique_ptr<uint32_t[]> lens(new (std::nothrow) uint32_t[count]);
+    if (!offs || !lens) return E_OUTOFMEMORY_;
     uint32_t pos = count * 4u;
     for (uint32_t i = 0; i < count; i++) {
         uint32_t l = rd32(payload.p + (size_t)i * 4);
@@ -2046,13 +2055,15 @@ static WINAPI HRESULT tt_D3DDecompressShaders(const void *src_data, SIZE_T src_d
         return S_OK;
     }
 
-    std::vector<uint32_t> want;
+    size_t want_n = 0;
+    std::unique_ptr<uint32_t[]> want;
     if (indices) {
-        if (num_shaders > MAX_COMPRESS_SHADERS) return E_INVALIDARG_;
         tt::guest_array<uint32_t, 16> idx_buf(num_shaders);
         if (!idx_buf.p) return E_OUTOFMEMORY_;
         if (!idx_buf.read(indices, num_shaders)) return E_INVALIDARG_;
-        want.resize(num_shaders);
+        want_n = num_shaders;
+        want.reset(new (std::nothrow) uint32_t[want_n]);
+        if (!want) return E_OUTOFMEMORY_;
         for (UINT i = 0; i < num_shaders; i++) {
             uint32_t idx = idx_buf.p[i];
             if (idx >= count) return E_INVALIDARG_;
@@ -2061,14 +2072,17 @@ static WINAPI HRESULT tt_D3DDecompressShaders(const void *src_data, SIZE_T src_d
     } else {
         if (start_index >= count) return E_INVALIDARG_;
         UINT n = std::min(num_shaders, count - start_index);
-        want.resize(n);
+        want_n = n;
+        want.reset(new (std::nothrow) uint32_t[want_n]);
+        if (!want) return E_OUTOFMEMORY_;
         for (UINT i = 0; i < n; i++) want[i] = start_index + i;
     }
 
-    size_t out_bytes = want.size() * sizeof(*shaders);
-    if (!tt_mem_writable(shaders, out_bytes)) return E_INVALIDARG_;
-    std::vector<ID3DBlob_ *> out_blobs(want.size(), nullptr);
-    for (size_t i = 0; i < want.size(); i++) {
+    size_t out_bytes = 0;
+    if (!tt::checked_mul(want_n, sizeof(*shaders), &out_bytes) || !tt_mem_writable(shaders, out_bytes)) return E_INVALIDARG_;
+    std::unique_ptr<ID3DBlob_ *[]> out_blobs(new (std::nothrow) ID3DBlob_ *[want_n]());
+    if (!out_blobs) return E_OUTOFMEMORY_;
+    for (size_t i = 0; i < want_n; i++) {
         uint32_t idx = want[i];
         HRESULT hr = new_blob(payload.p + offs[idx], lens[idx], &out_blobs[i]);
         if (hr != S_OK) {
@@ -2076,14 +2090,13 @@ static WINAPI HRESULT tt_D3DDecompressShaders(const void *src_data, SIZE_T src_d
             return hr;
         }
     }
-    if (!tt_poke_copy(shaders, out_blobs.data(), out_bytes)) {
-        for (ID3DBlob_ *b : out_blobs) if (b) b->Release();
+    if (!tt_poke_copy(shaders, out_blobs.get(), out_bytes)) {
+        for (size_t i = 0; i < want_n; i++) if (out_blobs[i]) out_blobs[i]->Release();
         return E_INVALIDARG_;
     }
     if (total_shaders && !tt_poke(total_shaders, count)) {
-        std::vector<ID3DBlob_ *> zeros(want.size(), nullptr);
-        tt_poke_copy(shaders, zeros.data(), out_bytes);
-        for (ID3DBlob_ *b : out_blobs) if (b) b->Release();
+        tt_poke_zero(shaders, out_bytes);
+        for (size_t i = 0; i < want_n; i++) if (out_blobs[i]) out_blobs[i]->Release();
         return E_INVALIDARG_;
     }
     return S_OK;
