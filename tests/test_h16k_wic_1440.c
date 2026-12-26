@@ -440,6 +440,62 @@ static void call_mri_match(void *p) { struct mri_call_arg *a = (struct mri_call_
 struct di_call_arg { IWICBitmapDecoderInfo *di; IStream *stm; BOOL *out; HRESULT hr; };
 static void call_di_match(void *p) { struct di_call_arg *a = (struct di_call_arg *)p; a->hr = IWICBitmapDecoderInfo_MatchesPattern(a->di, a->stm, a->out); }
 
+/* Mock IUnknown for R1 findings 1-3 (EnumItems::Next, QueryWriter::SetMetadataByName, load_stream SEH) */
+typedef struct {
+    IUnknownVtbl *lpVtbl;
+    LONG refs;
+    IUnknown *release_on_addref;
+    void *unmap_on_addref;
+    int addref_armed;
+    int raise_on_release;
+} EvilUnk;
+
+static HRESULT WINAPI eu_qi(IUnknown *s, REFIID riid, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown)) {
+        InterlockedIncrement(&((EvilUnk *)s)->refs);
+        *ppv = s;
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI eu_addref(IUnknown *s)
+{
+    EvilUnk *e = (EvilUnk *)s;
+    ULONG r = (ULONG)InterlockedIncrement(&e->refs);
+    if (e->addref_armed) {
+        e->addref_armed = 0;
+        if (e->release_on_addref) { IUnknown *u = e->release_on_addref; e->release_on_addref = NULL; IUnknown_Release(u); }
+        if (e->unmap_on_addref) { void *p = e->unmap_on_addref; e->unmap_on_addref = NULL; VirtualFree(p, 0, MEM_RELEASE); }
+    }
+    return r;
+}
+static ULONG WINAPI eu_release(IUnknown *s)
+{
+    EvilUnk *e = (EvilUnk *)s;
+    ULONG r = (ULONG)InterlockedDecrement(&e->refs);
+    if (e->raise_on_release) {
+        e->raise_on_release = 0;
+        RaiseException(H16K_SEH_CODE, 0, 0, NULL);
+    }
+    return r;
+}
+static IUnknownVtbl g_eu_vtbl = { eu_qi, eu_addref, eu_release };
+
+struct enum_next_arg { IWICEnumMetadataItem *en; ULONG n; PROPVARIANT *ids; PROPVARIANT *vals; ULONG *fetched; HRESULT hr; };
+static void call_enum_next(void *p) { struct enum_next_arg *a = (struct enum_next_arg *)p; a->hr = IWICEnumMetadataItem_Next(a->en, a->n, NULL, a->ids, a->vals, a->fetched); }
+
+struct gvbi_arg { IWICMetadataReader *mr; UINT idx; PROPVARIANT *sc; PROPVARIANT *id; PROPVARIANT *val; HRESULT hr; };
+static void call_gvbi(void *p) { struct gvbi_arg *a = (struct gvbi_arg *)p; a->hr = IWICMetadataReader_GetValueByIndex(a->mr, a->idx, a->sc, a->id, a->val); }
+
+struct qw_set_arg { IWICMetadataQueryWriter *qw; const WCHAR *name; const PROPVARIANT *pv; HRESULT hr; };
+static void call_qw_set(void *p) { struct qw_set_arg *a = (struct qw_set_arg *)p; a->hr = IWICMetadataQueryWriter_SetMetadataByName(a->qw, a->name, a->pv); }
+
+struct loadex_arg { IWICPersistStream *ps; IStream *s; HRESULT hr; };
+static void call_loadex(void *p) { struct loadex_arg *a = (struct loadex_arg *)p; a->hr = IWICPersistStream_LoadEx(a->ps, a->s, NULL, 0); }
+
 struct mt_wic_ctx {
     IWICMetadataWriter *mw;
     IWICPersistStream *ps;
@@ -659,6 +715,132 @@ static void test_h16k9_wic_meta_codecs(void)
             CHECK(1, "concurrent MetaReader/QueryWriter stress ok");
         }
         if (qw) IWICMetadataQueryWriter_Release(qw);
+    }
+
+    /* 9e (R1 #1/#2/#3): EnumItems::Next SelfPin+fetched rollback, GetValueByIndex partial poke,
+     * standalone QueryWriter::SetMetadataByName post-AppCall name unmap, load_stream old_stream SEH */
+    {
+        /* R1 #1a: EnumItems::Next SelfPin + fetched unmap rollback */
+        IWICMetadataWriter *mw = NULL;
+        hr = CoCreateInstance(&CLSID_WICIfdMetadataWriter, NULL, CLSCTX_INPROC_SERVER, &IID_IWICMetadataWriter, (void **)&mw);
+        CHECK(SUCCEEDED(hr) && mw != NULL, "R1 #1 create IfdMetadataWriter hr=0x%lx", (unsigned long)hr);
+        if (mw) {
+            EvilUnk eu = { &g_eu_vtbl, 1, NULL, NULL, 0, 0 };
+            PROPVARIANT id1, v1, id2, v2;
+            memset(&id1, 0, sizeof(id1)); memset(&v1, 0, sizeof(v1));
+            memset(&id2, 0, sizeof(id2)); memset(&v2, 0, sizeof(v2));
+            id1.vt = VT_UI2; id1.uiVal = 1;
+            v1.vt = VT_UNKNOWN; v1.punkVal = (IUnknown *)&eu;
+            id2.vt = VT_UI2; id2.uiVal = 2;
+            v2.vt = VT_UI4; v2.ulVal = 42;
+            CHECK(SUCCEEDED(IWICMetadataWriter_SetValue(mw, NULL, &id1, &v1)), "R1 #1 SetValue 1");
+            CHECK(SUCCEEDED(IWICMetadataWriter_SetValue(mw, NULL, &id2, &v2)), "R1 #1 SetValue 2");
+            LONG base_refs = eu.refs; /* 2: caller + mw */
+
+            IWICEnumMetadataItem *en = NULL;
+            hr = IWICMetadataWriter_GetEnumerator(mw, &en);
+            CHECK(SUCCEEDED(hr) && en != NULL, "R1 #1 GetEnumerator hr=0x%lx", (unsigned long)hr);
+            if (en) {
+                ULONG *fpage = (ULONG *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                if (fpage) {
+                    PROPVARIANT ids[2], vals[2];
+                    memset(ids, 0, sizeof(ids)); memset(vals, 0, sizeof(vals));
+                    eu.release_on_addref = (IUnknown *)en; /* drops sole caller ref to en */
+                    eu.unmap_on_addref = fpage;
+                    eu.addref_armed = 1;
+                    struct enum_next_arg a = { en, 2, ids, vals, fpage, S_OK };
+                    struct seh_ctx sctx = { 0 };
+                    int caught = seh_call(call_enum_next, &a, &sctx);
+                    CHECK(caught == 0 && a.hr == E_INVALIDARG, "R1 #1 EnumItems::Next SelfPin+fetched caught=%d hr=0x%lx", caught, (unsigned long)a.hr);
+                    CHECK(eu.refs == base_refs, "R1 #1 EnumItems::Next leaked ref on fetched failure: refs=%ld base=%ld", (long)eu.refs, (long)base_refs);
+                }
+            }
+
+            /* R1 #1b: GetValueByIndex partial poke failure zeroes already-poked id slot */
+            PROPVARIANT *vpage = (PROPVARIANT *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (vpage) {
+                PROPVARIANT sc_out, id_out;
+                memset(&sc_out, 0, sizeof(sc_out)); memset(&id_out, 0, sizeof(id_out));
+                eu.release_on_addref = NULL;
+                eu.unmap_on_addref = vpage;
+                eu.addref_armed = 1;
+                struct gvbi_arg ga = { (IWICMetadataReader *)mw, 0, &sc_out, &id_out, vpage, S_OK };
+                struct seh_ctx sctx = { 0 };
+                int caught = seh_call(call_gvbi, &ga, &sctx);
+                CHECK(caught == 0 && ga.hr == E_INVALIDARG && id_out.vt == VT_EMPTY,
+                      "R1 #1b GetValueByIndex partial poke caught=%d hr=0x%lx id_vt=%u", caught, (unsigned long)ga.hr, (unsigned)id_out.vt);
+                CHECK(eu.refs == base_refs, "R1 #1b GetValueByIndex ref leak: refs=%ld base=%ld", (long)eu.refs, (long)base_refs);
+            }
+
+            /* R1 #3: MetaReader::load_stream old_stream SEH unwind leak */
+            IWICPersistStream *ps = NULL;
+            IWICMetadataWriter_QueryInterface(mw, &IID_IWICPersistStream, (void **)&ps);
+            if (ps) {
+                static const BYTE dummy[4] = { 0, 0, 0, 0 };
+                EvilStream es = { &g_es_vtbl, 1, dummy, 4, 0, NULL, NULL, NULL, 0, 0 };
+                hr = IWICPersistStream_LoadEx(ps, (IStream *)&es, NULL, 0);
+                CHECK(SUCCEEDED(hr) && es.refs == 2, "R1 #3 LoadEx cached stream hr=0x%lx refs=%ld", (unsigned long)hr, (long)es.refs);
+                /* Put EvilUnk in items, arm raise_on_release, then LoadEx(NULL) */
+                CHECK(SUCCEEDED(IWICMetadataWriter_SetValue(mw, NULL, &id1, &v1)), "R1 #3 SetValue EvilUnk");
+                eu.raise_on_release = 1;
+                struct loadex_arg la = { ps, NULL, S_OK };
+                struct seh_ctx sctx = { 0 };
+                int caught = seh_call(call_loadex, &la, &sctx);
+                CHECK(caught == 1 && sctx.code == H16K_SEH_CODE, "R1 #3 load_stream SEH caught=%d code=0x%lx", caught, (unsigned long)sctx.code);
+                CHECK(es.refs == 1, "R1 #3 load_stream leaked old_stream on SEH unwind: refs=%ld", (long)es.refs);
+                IWICPersistStream_Release(ps);
+            }
+
+            IWICMetadataWriter_Release(mw);
+        }
+
+        /* R1 #2: Standalone QueryWriter::SetMetadataByName post-AppCall unmapped name */
+        IWICBitmapEncoder *enc = NULL;
+        hr = IWICImagingFactory_CreateEncoder(fac, &GUID_ContainerFormatPng, NULL, &enc);
+        CHECK(SUCCEEDED(hr) && enc != NULL, "R1 #2 CreateEncoder hr=0x%lx", (unsigned long)hr);
+        if (SUCCEEDED(hr) && enc) {
+            IWICStream *wstm = NULL;
+            BYTE mem[256] = { 0 };
+            hr = IWICImagingFactory_CreateStream(fac, &wstm);
+            CHECK(SUCCEEDED(hr) && wstm != NULL, "R1 #2 CreateStream hr=0x%lx", (unsigned long)hr);
+            if (SUCCEEDED(hr) && wstm) {
+                CHECK(SUCCEEDED(IWICStream_InitializeFromMemory(wstm, mem, sizeof(mem))), "R1 #2 InitStream");
+                hr = IWICBitmapEncoder_Initialize(enc, (IStream *)wstm, WICBitmapEncoderNoCache);
+                CHECK(SUCCEEDED(hr), "R1 #2 Encoder Init hr=0x%lx", (unsigned long)hr);
+                if (SUCCEEDED(hr)) {
+                    IWICBitmapFrameEncode *fe = NULL;
+                    hr = IWICBitmapEncoder_CreateNewFrame(enc, &fe, NULL);
+                    CHECK(SUCCEEDED(hr) && fe != NULL, "R1 #2 CreateNewFrame hr=0x%lx", (unsigned long)hr);
+                    if (SUCCEEDED(hr) && fe) {
+                        hr = IWICBitmapFrameEncode_Initialize(fe, NULL);
+                        CHECK(SUCCEEDED(hr), "R1 #2 Frame Init hr=0x%lx", (unsigned long)hr);
+                        IWICMetadataQueryWriter *sqw = NULL;
+                        hr = IWICBitmapFrameEncode_GetMetadataQueryWriter(fe, &sqw);
+                        CHECK(SUCCEEDED(hr) && sqw != NULL, "R1 #2 GetMetadataQueryWriter hr=0x%lx", (unsigned long)hr);
+                        if (SUCCEEDED(hr) && sqw) {
+                            WCHAR *npage = (WCHAR *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                            CHECK(npage != NULL, "R1 #2 VirtualAlloc npage");
+                            if (npage) {
+                                wcscpy(npage, L"/xmp/TestKey");
+                                EvilUnk eu = { &g_eu_vtbl, 1, NULL, npage, 1, 0 };
+                                PROPVARIANT pv;
+                                memset(&pv, 0, sizeof(pv));
+                                pv.vt = VT_UNKNOWN; pv.punkVal = (IUnknown *)&eu;
+                                struct qw_set_arg sa = { sqw, npage, &pv, S_OK };
+                                struct seh_ctx sctx = { 0 };
+                                int caught = seh_call(call_qw_set, &sa, &sctx);
+                                CHECK(caught == 0 && sa.hr == E_INVALIDARG, "R1 #2 SetMetadataByName unmapped name caught=%d hr=0x%lx", caught, (unsigned long)sa.hr);
+                                CHECK(eu.refs == 1, "R1 #2 SetMetadataByName leaked ref: refs=%ld", (long)eu.refs);
+                            }
+                            IWICMetadataQueryWriter_Release(sqw);
+                        }
+                        IWICBitmapFrameEncode_Release(fe);
+                    }
+                }
+                IWICStream_Release(wstm);
+            }
+            IWICBitmapEncoder_Release(enc);
+        }
     }
 
     if (cfac) IWICComponentFactory_Release(cfac);

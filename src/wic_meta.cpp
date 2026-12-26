@@ -514,14 +514,13 @@ public:
             load_pos = 0;
             items_gen++;
         }
+        tt::UnwindUndo old_undo(old_stream, [](void *p) { if (p) ((StreamBox *)p)->release(); });
+        struct StreamDrop { StreamBox *p; tt::UnwindUndo &u; ~StreamDrop() { u.end(); if (p) p->release(); } } drop_old{ old_stream, old_undo };
         release_item_refs(old_items);
         if (!s) {
-            if (old_stream) old_stream->release();
             init_defaults();
             return S_OK;
         }
-        tt::UnwindUndo old_undo(old_stream, [](void *p) { if (p) ((StreamBox *)p)->release(); });
-        struct StreamDrop { StreamBox *p; tt::UnwindUndo &u; ~StreamDrop() { u.end(); if (p) p->release(); } } drop_old{ old_stream, old_undo };
         if (!(opts & 0x00000004u /* WICPersistOptionNoCacheStream */)) {
             { tt::AppCall app; s->AddRef(); }
             StreamBox *nb = new (std::nothrow) StreamBox(s);
@@ -886,10 +885,14 @@ public:
         if (schema) hr = wic_pv_copy(&os, &ref->it.schema);
         if (SUCCEEDED(hr) && id) hr = wic_pv_copy(&oi, &ref->it.id);
         if (SUCCEEDED(hr) && val) hr = wic_pv_copy(&ov, &ref->it.value);
-        if (FAILED(hr) ||
-            (schema && !tt_poke_copy(schema, &os, sizeof(os))) ||
-            (id && !tt_poke_copy(id, &oi, sizeof(oi))) ||
-            (val && !tt_poke_copy(val, &ov, sizeof(ov)))) {
+        bool ok = SUCCEEDED(hr);
+        bool poked_s = false, poked_i = false;
+        if (ok && schema) { ok = tt_poke_copy(schema, &os, sizeof(os)); poked_s = ok; }
+        if (ok && id) { ok = tt_poke_copy(id, &oi, sizeof(oi)); poked_i = ok; }
+        if (ok && val) ok = tt_poke_copy(val, &ov, sizeof(ov));
+        if (!ok) {
+            if (poked_s) (void)tt_poke_zero(schema, sizeof(os));
+            if (poked_i) (void)tt_poke_zero(id, sizeof(oi));
             wic_pv_clear(&os); wic_pv_clear(&oi); wic_pv_clear(&ov);
             ref_undo.end();
             ref->release();
@@ -1256,6 +1259,15 @@ public:
             (val && !tt_probe_write_array(val, n, sizeof(PROPVARIANT))) ||
             (fetched && !tt_mem_writable(fetched, sizeof(*fetched))))
             return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IWICEnumMetadataItem_ *>(this));
+        auto rollback_prev = [&](ULONG count) {
+            for (ULONG j = 0; j < count; j++) {
+                PROPVARIANT tmp = {};
+                if (schema && tt_peek_copy(&tmp, &schema[j], sizeof(tmp))) { wic_pv_clear(&tmp); (void)tt_poke_zero(&schema[j], sizeof(tmp)); }
+                if (tt_peek_copy(&tmp, &id[j], sizeof(tmp))) { wic_pv_clear(&tmp); (void)tt_poke_zero(&id[j], sizeof(tmp)); }
+                if (val && tt_peek_copy(&tmp, &val[j], sizeof(tmp))) { wic_pv_clear(&tmp); (void)tt_poke_zero(&val[j], sizeof(tmp)); }
+            }
+        };
         ULONG k = 0;
         for (; k < n; k++) {
             ItemRef *ref = nullptr;
@@ -1274,22 +1286,24 @@ public:
             if (SUCCEEDED(hr) && val) hr = wic_pv_copy(&ov, &ref->it.value);
             ref_undo.end();
             ref->release();
-            if (FAILED(hr) ||
-                (schema && !tt_poke_copy(&schema[k], &os, sizeof(os))) ||
-                !tt_poke_copy(&id[k], &oi, sizeof(oi)) ||
-                (val && !tt_poke_copy(&val[k], &ov, sizeof(ov)))) {
+            bool ok = SUCCEEDED(hr);
+            bool poked_s = false, poked_i = false;
+            if (ok && schema) { ok = tt_poke_copy(&schema[k], &os, sizeof(os)); poked_s = ok; }
+            if (ok) { ok = tt_poke_copy(&id[k], &oi, sizeof(oi)); poked_i = ok; }
+            if (ok && val) ok = tt_poke_copy(&val[k], &ov, sizeof(ov));
+            if (!ok) {
+                if (poked_s) (void)tt_poke_zero(&schema[k], sizeof(os));
+                if (poked_i) (void)tt_poke_zero(&id[k], sizeof(oi));
                 wic_pv_clear(&os); wic_pv_clear(&oi); wic_pv_clear(&ov);
-                for (ULONG j = 0; j < k; j++) {
-                    PROPVARIANT tmp = {};
-                    if (schema && tt_peek_copy(&tmp, &schema[j], sizeof(tmp))) { wic_pv_clear(&tmp); (void)tt_poke_zero(&schema[j], sizeof(tmp)); }
-                    if (tt_peek_copy(&tmp, &id[j], sizeof(tmp))) { wic_pv_clear(&tmp); (void)tt_poke_zero(&id[j], sizeof(tmp)); }
-                    if (val && tt_peek_copy(&tmp, &val[j], sizeof(tmp))) { wic_pv_clear(&tmp); (void)tt_poke_zero(&val[j], sizeof(tmp)); }
-                }
+                rollback_prev(k);
                 if (fetched) (void)tt_poke(fetched, (ULONG)0);
                 return FAILED(hr) ? hr : E_INVALIDARG;
             }
         }
-        if (fetched && !tt_poke(fetched, k)) return E_INVALIDARG;
+        if (fetched && !tt_poke(fetched, k)) {
+            rollback_prev(k);
+            return E_INVALIDARG;
+        }
         return k == n ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override
@@ -2072,9 +2086,9 @@ public:
             qr->Release();
             return hr;
         }
-        std::u16string key((const char16_t *)name, nlen);
         QwItem *hit = nullptr;
         {
+            std::u16string key((const char16_t *)name, nlen);
             tt::ScopedLock l(mu);
             for (auto *i : items)
                 if (!wcsicmp_((const WCHAR *)i->key.c_str(), (const WCHAR *)key.c_str())) {
@@ -2116,7 +2130,7 @@ public:
         }
         if (nested_reader) {
             QueryReader *qr = QueryReader::make_nested(nested_reader, location);
-            if (!qr) { *e = nullptr; return E_OUTOFMEMORY; }
+            if (!qr) return E_OUTOFMEMORY;
             tt::UnwindUndo qr_undo(qr, [](void *p) { ((QueryReader *)p)->Release(); });
             IEnumString_ *en = nullptr;
             HRESULT hr = qr->GetEnumerator(&en);
@@ -2329,7 +2343,11 @@ public:
         PROPVARIANT c = {};
         HRESULT hr = wic_pv_copy(&c, v);
         if (FAILED(hr)) return hr;
-        std::u16string key((const char16_t *)name, nlen);
+        std::u16string key(nlen, u'\0');
+        if (nlen && !tt_peek_copy(&key[0], name, nlen * sizeof(WCHAR))) {
+            wic_pv_clear(&c);
+            return E_INVALIDARG;
+        }
         QwItem *ni = new (std::nothrow) QwItem(std::move(key), c);
         if (!ni) { wic_pv_clear(&c); return E_OUTOFMEMORY; }
         QwItem *old = nullptr;
