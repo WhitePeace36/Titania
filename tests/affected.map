@@ -15164,3 +15164,11 @@ src/p2_web_script_classes.cpp        ^test_h15_cln_a_1440\b
 src/urlmon.cpp                       ^test_h15_cln_a_1440\b
 src/shlwapi_stream.cpp               ^test_h15_cln_a_1440\b
 tests/test_h15_cln_a_1440.c          ^test_h15_cln_a_1440\b
+src/usp10.cpp                        ^test_h15_cln_b_1440\b
+src/user32_ui_ext.cpp                ^test_h15_cln_b_1440\b
+src/shell_ext.cpp                    ^test_h15_cln_b_1440\b
+src/comctl32.cpp                     ^test_h15_cln_b_1440\b
+src/gdiplus_draw.cpp                 ^test_h15_cln_b_1440\b
+src/wic_codecs.cpp                   ^test_h15_cln_b_1440\b
+src/dsound_fx.cpp                    ^test_h15_cln_b_1440\b
+tests/test_h15_cln_b_1440.c          ^test_h15_cln_b_1440\b

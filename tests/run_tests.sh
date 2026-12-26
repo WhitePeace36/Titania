@@ -7061,6 +7061,7 @@ run "test_h15g_com_1440 (Hunt-15 P4A COM/Marshal/ActCtx/CoreMessaging/PropSys: H
 run "test_h15n_b_1440 (Hunt-15 P6A sat B: H15N-4/14/15/16/17/18/19/20/21/22 updown, progress, scrollbar, mf_ext_asf, treeview, msdmo, usrmarshal, opcservices, ndr_ext)" "TEST_H15N_B_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15n_b_1440.exe
 run "test_h15o_b_1440 (Hunt-15 P6B Satellites B: H15O-4/12/14/15/16/19/20/21/22/23/24/25/26/27/29/30/32/33/34/35)" "TEST_H15O_B_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15o_b_1440.exe
 run "test_h15_cln_a_1440 (Hunt-15 Sibling Cleanup A: SIB-H15P4-6/7/8, SIB-H15P5-5/6/8/9/11/14, SIB-H15P6-10/12)" "TEST_H15_CLN_A_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15_cln_a_1440.exe
+run "test_h15_cln_b_1440 (Hunt-15 Sibling Cleanup B: H15K-23, SIB-H15P4-10/12/18, SIB-H15P5-13, SIB-H15P6-12)" "TEST_H15_CLN_B_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15_cln_b_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

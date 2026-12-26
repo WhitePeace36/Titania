@@ -697,8 +697,8 @@ struct DmoState {
             } else {
                 core->process(x, k);
             }
-            if (bps == 1) for (size_t i = 0; i < n; i++) { float v = x[i] * 128.0f + 128.0f; p[i] = (BYTE)(v < 0 ? 0 : v > 255 ? 255 : lrintf(v)); }
-            else if (bps == 2) for (size_t i = 0; i < n; i++) { float v = x[i] * 32768.0f; int16_t o = (int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : lrintf(v)); memcpy(p + 2 * i, &o, 2); }
+            if (bps == 1) for (size_t i = 0; i < n; i++) { float v = x[i] * 128.0f + 128.0f; p[i] = (BYTE)(v <= 0.0f ? 0 : v >= 255.0f ? 255 : (v == v) ? lrintf(v) : 128); }
+            else if (bps == 2) for (size_t i = 0; i < n; i++) { float v = x[i] * 32768.0f; int16_t o = (int16_t)(v <= -32768.0f ? -32768 : v >= 32767.0f ? 32767 : (v == v) ? lrintf(v) : 0); memcpy(p + 2 * i, &o, 2); }
             else memcpy(p, x, n * 4);
             done += k;
         }

@@ -320,6 +320,10 @@ REAL gp_blend_factor(const GpBrush *b, REAL t)
         if (t <= p[i]) return p[i] > p[i - 1] ? f[i - 1] + (f[i] - f[i - 1]) * (t - p[i - 1]) / (p[i] - p[i - 1]) : f[i];
     return f.back();
 }
+inline int clamp_f2i(REAL v, int lo, int hi)
+{
+    return !(v > (REAL)lo) ? lo : v >= (REAL)hi ? hi : (int)v;
+}
 /* 257 premultiplied colours of a gradient from a (t = 0) to e (t = 1): Blend, InterpolationColors, gamma */
 std::shared_ptr<uint32_t[]> gp_gradient_lut(const GpBrush *b, ARGB a, ARGB e)
 {
@@ -331,7 +335,7 @@ std::shared_ptr<uint32_t[]> gp_gradient_lut(const GpBrush *b, ARGB a, ARGB e)
         for (int sh = 0; sh < 32; sh += 8) {
             UINT u = (p >> sh) & 0xff, v = (q >> sh) & 0xff;
             REAL c = sh < 24 && b->gamma ? powf(lin(u) + (lin(v) - lin(u)) * k, 1 / 2.2f) * 255 : u + ((REAL)v - u) * k;
-            r |= (ARGB)std::clamp((int)(c + 0.5f), 0, 255) << sh;
+            r |= (ARGB)clamp_f2i(c + 0.5f, 0, 255) << sh;
         }
         return r;
     };
@@ -345,7 +349,11 @@ std::shared_ptr<uint32_t[]> gp_gradient_lut(const GpBrush *b, ARGB a, ARGB e)
             while (j < p.size() - 1 && t > p[j]) j++;
             REAL span = p[j] - p[j - 1];
             c = t <= p[0] ? pc[0] : t >= p.back() ? pc.back() : mix(pc[j - 1], pc[j], span > 0 ? (t - p[j - 1]) / span : 1);
-        } else c = mix(a, e, std::clamp(gp_blend_factor(b, t), 0.f, 1.f));
+        } else {
+            REAL bf = gp_blend_factor(b, t);
+            bf = !(bf > 0.f) ? 0.f : bf >= 1.f ? 1.f : bf;
+            c = mix(a, e, bf);
+        }
         lut[i] = premul(c);
     }
     return lut;
@@ -683,7 +691,7 @@ GpStatus fill_polys(GpGraphics *g, const std::vector<Poly> &polys, bool winding,
         }
     }
     if (edges.empty()) return Ok;
-    auto clampi = [](REAL v) { return v < -1e8f ? (INT)-100000000 : v > 1e8f ? (INT)100000000 : (INT)floorf(v); };
+    auto clampi = [](REAL v) { return !(v > -1e8f) ? (INT)-100000000 : v > 1e8f ? (INT)100000000 : (INT)floorf(v); };
     if (!g->bmp && g->hdc && brush && brush->type == BrushTypeSolidColor && (brush->color >> 24) == 0xff) {
         const Gdi &f = gdi();
         if (f.GetObjectType && f.GetObjectType(g->hdc) == 12 /* OBJ_ENHMETADC */ &&
@@ -794,7 +802,7 @@ Poly ellipse_poly(const GpMatrix &m, REAL x, REAL y, REAL w, REAL h)
 {
     GpPointF c = xf(m, x + w / 2, y + h / 2), e = xf(m, x + w, y + h);
     REAL r = fabsf(e.X - c.X) + fabsf(e.Y - c.Y);
-    int n = std::clamp((int)(r * 2), 16, 1024);
+    int n = clamp_f2i(r * 2, 16, 1024);
     Poly p(n);
     for (int i = 0; i < n; i++) {
         double t = 2 * M_PI * i / n;
@@ -889,7 +897,7 @@ void dash_cap(std::vector<Poly> &out, INT cap, GpPointF e, REAL dx, REAL dy, REA
         orient(t);
         out.push_back(std::move(t));
     } else if (cap == DashCapRound) {
-        int n = std::clamp((int)(w * 2), 8, 64);
+        int n = clamp_f2i(w * 2, 8, 64);
         Poly c(n);
         for (int i = 0; i < n; i++) { double t = 2 * M_PI * i / n; c[i] = { e.X + (REAL)(hw * cos(t)), e.Y + (REAL)(hw * sin(t)) }; }
         orient(c);
@@ -899,7 +907,7 @@ void dash_cap(std::vector<Poly> &out, INT cap, GpPointF e, REAL dx, REAL dy, REA
 /* a disc of radius r around c (round joins, caps and anchors) */
 Poly disc(GpPointF c, REAL r)
 {
-    int n = std::clamp((int)(r * 4), 8, 128);
+    int n = clamp_f2i(r * 4, 8, 128);
     Poly p(n);
     for (int i = 0; i < n; i++) { double t = 2 * M_PI * i / n; p[i] = { c.X + (REAL)(r * cos(t)), c.Y + (REAL)(r * sin(t)) }; }
     orient(p);
@@ -922,7 +930,9 @@ void line_join(std::vector<Poly> &out, GpPointF p, GpPointF din, GpPointF dout, 
         double mx = (double)din.X - dout.X, my = (double)din.Y - dout.Y;   /* outwards from the corner */
         double sw = th;
         if (cos(a0 + sw / 2) * mx + sin(a0 + sw / 2) * my < 0) sw = -sw;
-        int full = std::clamp((int)(hw * 4), 8, 128), k = std::max(1, (int)ceil(full * th / (2 * M_PI)));
+        int full = clamp_f2i(hw * 4, 8, 128);
+        double kd = ceil(full * th / (2 * M_PI));
+        int k = !(kd > 1.0) ? 1 : kd >= 128.0 ? 128 : (int)kd;
         Poly q;
         q.reserve(k + 2);
         q.push_back(p);

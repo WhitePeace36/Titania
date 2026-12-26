@@ -365,6 +365,14 @@ HRESULT itemize(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, cons
 {
     if (!s || n <= 0 || n > (1 << 20) || !items || max < 2) return E_INVALIDARG;
     if (!tt_mem_readable(s, (size_t)n * sizeof(WCHAR))) return E_INVALIDARG;
+    if ((ctl && !tt_mem_readable(ctl, sizeof(*ctl))) || (st && !tt_mem_readable(st, sizeof(*st)))) return E_INVALIDARG;
+    if (count && !tt_mem_writable(count, sizeof(*count))) return E_INVALIDARG;
+    if (!tt_mem_writable(items, 2 * sizeof(*items))) return E_INVALIDARG;
+    if (tags && !tt_mem_writable(tags, sizeof(*tags))) return E_INVALIDARG;
+    SCRIPT_CONTROL_ ctl_snap = {};
+    SCRIPT_STATE_ st_snap = {};
+    if (ctl) { tt_read_once(ctl_snap, ctl); ctl = &ctl_snap; }
+    if (st) { tt_read_once(st_snap, st); st = &st_snap; }
     const WCHAR ZWSP = 0x200B, ZWNJ = 0x200C, ZWJ = 0x200D, SPACE = 0x20;
     auto joiner = [&](WCHAR c) { return c == ZWJ || c == ZWNJ || c == ZWSP; };
     std::vector<BYTE> sc((size_t)n);
@@ -529,12 +537,14 @@ HRESULT itemize(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, cons
     }
     int idx = 0, cnt = 0, str = 0, layout_rtl = 0;
     std::vector<int> space_end(have_levels ? (size_t)n : 0, -1);
+    std::vector<SCRIPT_ITEM_> out_items(1);
+    std::vector<ULONG> out_tags(tags ? 1u : 0u);
     /* leading spaces take the script of what follows */
     while ((!have_levels || (cnt + 1 < n && levels[cnt + 1] == levels[0])) && cnt < n && s[cnt] == SPACE) cnt++;
     if (cnt == n) cnt = 0;
     int new_script = sc[cnt];
     auto set_item = [&](int at, int script) {
-        SCRIPT_ITEM_ &it = items[idx];
+        SCRIPT_ITEM_ &it = out_items[(size_t)idx];
         it.iCharPos = at;
         memset(&it.a, 0, sizeof it.a);
         it.a.eScript = (WORD)script;
@@ -546,7 +556,7 @@ HRESULT itemize(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, cons
             it.a.s.fInhibitLigate = st->fInhibitLigate; it.a.s.fDisplayZWG = st->fDisplayZWG; it.a.s.fArabicNumContext = st->fArabicNumContext;
             it.a.s.fGcpClusters = st->fGcpClusters;
         }
-        if (tags) tags[idx] = scripts[script].tag;
+        if (tags) out_tags[(size_t)idx] = scripts[script].tag;
     };
     auto no_levels = [&](SCRIPT_ITEM_ &it) {
         if (!it.a.s.uBidiLevel || (!overrides.empty() && overrides[it.iCharPos])) {
@@ -561,13 +571,13 @@ HRESULT itemize(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, cons
     cnt = 0;
     if (have_levels) {
         layout_rtl = strength[0] == STRENGTH_STRONG ? (layout[0] & 1) : (st->uBidiLevel || (layout[0] & 1));
-        items[0].a.s.fOverrideDirection = overrides[0] != 0;
-        items[0].a.fRTL = levels[0] & 1;
-        items[0].a.fLayoutRTL = sc_numeric(items[0].a.eScript) ? layout_rtl : items[0].a.fRTL;
-        items[0].a.s.uBidiLevel = levels[0];
+        out_items[0].a.s.fOverrideDirection = overrides[0] != 0;
+        out_items[0].a.fRTL = levels[0] & 1;
+        out_items[0].a.fLayoutRTL = sc_numeric(out_items[0].a.eScript) ? layout_rtl : out_items[0].a.fRTL;
+        out_items[0].a.s.uBidiLevel = levels[0];
     } else {
         layout_rtl = base_layout & 1;
-        no_levels(items[0]);
+        no_levels(out_items[0]);
     }
     for (cnt = 1; cnt < n; cnt++) {
         if (s[cnt] != SPACE) new_script = sc[cnt];
@@ -579,7 +589,7 @@ HRESULT itemize(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, cons
             int at = space_end[cnt];
             new_script = at < n && levels[cnt] == levels[at] ? sc[at] : sc[cnt];
         }
-        SCRIPT_ITEM_ &cur = items[idx];
+        SCRIPT_ITEM_ &cur = out_items[(size_t)idx];
         bool split = false;
         if (have_levels && strength[cnt] == STRENGTH_STRONG && str != STRENGTH_STRONG && new_script == cur.a.eScript) str = STRENGTH_STRONG;
         if (have_levels && strength[cnt] == STRENGTH_NEUTRAL && str == STRENGTH_STRONG && s[cnt] != SPACE && new_script == cur.a.eScript) str = STRENGTH_NEUTRAL;
@@ -592,9 +602,11 @@ HRESULT itemize(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, cons
         }
         if (!split) continue;
         if (++idx + 1 > max) return E_OUTOFMEMORY;
+        out_items.resize((size_t)idx + 1);
+        if (tags) out_tags.resize((size_t)idx + 1);
         if (have_levels) str = strength[cnt];
         set_item(cnt, new_script);
-        SCRIPT_ITEM_ &it = items[idx];
+        SCRIPT_ITEM_ &it = out_items[(size_t)idx];
         if (have_levels) {
             it.a.s.fOverrideDirection = overrides[cnt] != 0;
             layout_rtl = layout[cnt] == 0 ? 0 : (layout_rtl || (layout[cnt] & 1) || (!overrides[cnt] && u_charDirection(s[cnt]) == U_ARABIC_NUMBER));
@@ -604,8 +616,13 @@ HRESULT itemize(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, cons
         } else no_levels(it);
     }
     if (++idx + 1 > max) return E_OUTOFMEMORY;
-    items[idx].iCharPos = n;
-    memset(&items[idx].a, 0, sizeof items[idx].a);
+    out_items.resize((size_t)idx + 1);
+    out_items[(size_t)idx].iCharPos = n;
+    memset(&out_items[(size_t)idx].a, 0, sizeof out_items[(size_t)idx].a);
+    if (!tt_mem_writable(items, out_items.size() * sizeof(*items))) return E_INVALIDARG;
+    if (tags && !tt_mem_writable(tags, (size_t)idx * sizeof(*tags))) return E_INVALIDARG;
+    memcpy(items, out_items.data(), out_items.size() * sizeof(*items));
+    if (tags) memcpy(tags, out_tags.data(), (size_t)idx * sizeof(*tags));
     if (count) *count = idx;
     return S_OK;
 }
@@ -2479,10 +2496,18 @@ static WINAPI const SCRIPT_LOGATTR_ *tt_ScriptString_pLogAttr(void *ssa)
     return res;
 }
 
+static bool ssa_is_live(void *ssa)
+{
+    if (!ssa) return false;
+    tt::ScopedLock l(g_usp_ssa_lock);
+    return g_usp_ssa_live.find(ssa) != g_usp_ssa_live.end();
+}
+
 static WINAPI HRESULT tt_ScriptStringCPtoX(void *ssa, int cp, BOOL trailing, int *x)
 {
+    if (!x || !tt_mem_writable(x, sizeof(*x)) || !ssa_is_live(ssa)) return E_INVALIDARG;
     ssa_data *d = (ssa_data *)ssa;
-    if (!d || !x || !(d->flags & SSA_GLYPHS)) return E_INVALIDARG;
+    if (!(d->flags & SSA_GLYPHS)) return E_INVALIDARG;
     int n = (int)d->text.size();
     if (cp < 0 || cp > n) { d->invalid = true; return E_INVALIDARG; }
     int i = item_of(d, cp);
@@ -2503,8 +2528,9 @@ static WINAPI HRESULT tt_ScriptStringCPtoX(void *ssa, int cp, BOOL trailing, int
 }
 static WINAPI HRESULT tt_ScriptStringXtoCP(void *ssa, int x, int *cp, int *trailing)
 {
+    if (!cp || !trailing || !tt_mem_writable(cp, sizeof(*cp)) || !tt_mem_writable(trailing, sizeof(*trailing)) || !ssa_is_live(ssa)) return E_INVALIDARG;
     ssa_data *d = (ssa_data *)ssa;
-    if (!d || !cp || !trailing || !(d->flags & SSA_GLYPHS)) return E_INVALIDARG;
+    if (!(d->flags & SSA_GLYPHS)) return E_INVALIDARG;
     int n = (int)d->text.size();
     if (d->items.empty()) { *cp = x < 0 ? -1 : n; *trailing = x < 0; return S_OK; }
     if (x < 0) {
@@ -2530,8 +2556,10 @@ static WINAPI HRESULT tt_ScriptStringXtoCP(void *ssa, int x, int *cp, int *trail
 }
 static WINAPI HRESULT tt_ScriptStringGetLogicalWidths(void *ssa, int *dx)
 {
+    if (!dx || !ssa_is_live(ssa)) return E_INVALIDARG;
     ssa_data *d = (ssa_data *)ssa;
-    if (!d || !dx || !(d->flags & SSA_GLYPHS)) return E_INVALIDARG;
+    if (!(d->flags & SSA_GLYPHS)) return E_INVALIDARG;
+    if (!d->text.empty() && !tt_mem_writable(dx, d->text.size() * sizeof(int))) return E_INVALIDARG;
     for (ssa_item &it : d->items) {
         if (!it.len) continue;
         HRESULT hr = tt_ScriptGetLogicalWidths(&it.a, it.len, (int)it.glyphs.size(), it.adv.data(), it.logclust.data(), it.va.data(), dx + it.first);
@@ -2542,8 +2570,10 @@ static WINAPI HRESULT tt_ScriptStringGetLogicalWidths(void *ssa, int *dx)
 /* per character: the position of its first glyph in the line's visual glyph order */
 static WINAPI HRESULT tt_ScriptStringGetOrder(void *ssa, UINT *order)
 {
+    if (!order || !ssa_is_live(ssa)) return E_INVALIDARG;
     ssa_data *d = (ssa_data *)ssa;
-    if (!d || !order || !(d->flags & SSA_GLYPHS)) return E_INVALIDARG;
+    if (!(d->flags & SSA_GLYPHS)) return E_INVALIDARG;
+    if (!d->text.empty() && !tt_mem_writable(order, d->text.size() * sizeof(UINT))) return E_INVALIDARG;
     std::vector<int> base(d->items.size());
     int g = 0;
     for (int v : d->visual) { base[v] = g; g += (int)d->items[v].glyphs.size(); }
@@ -2553,16 +2583,22 @@ static WINAPI HRESULT tt_ScriptStringGetOrder(void *ssa, UINT *order)
 }
 static WINAPI HRESULT tt_ScriptStringValidate(void *ssa)
 {
+    if (!ssa_is_live(ssa)) return E_INVALIDARG;
     ssa_data *d = (ssa_data *)ssa;
-    if (!d) return E_INVALIDARG;
     for (const SCRIPT_LOGATTR_ &l : d->logattr) if (l.fInvalid) return S_FALSE;
     return S_OK;
 }
 static WINAPI HRESULT tt_ScriptStringOut(void *ssa, int x, int y, UINT opts, const RECT *rc, int min_sel, int max_sel, BOOL disabled)
 {
+    if (!ssa_is_live(ssa)) return E_INVALIDARG;
     ssa_data *d = (ssa_data *)ssa;
-    if (!d) return E_INVALIDARG;
     if (!(d->flags & SSA_GLYPHS)) { tt_set_last_error(0); return E_INVALIDARG; }
+    RECT rc_snap = {};
+    if (rc) {
+        if (!tt_mem_readable(rc, sizeof(*rc))) return E_INVALIDARG;
+        tt_read_once(rc_snap, rc);
+        rc = &rc_snap;
+    }
     opts &= 4 /* ETO_CLIPPED */ | 2 /* ETO_OPAQUE */;
     HDC hdc = d->hdc;
     for (int v : d->visual) {

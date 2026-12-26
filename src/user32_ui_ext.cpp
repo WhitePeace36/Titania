@@ -8,7 +8,9 @@
  * and undocumented shell/desktop/hook/compat helpers.
  */
 #include "user32_internal.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include <limits.h>
 #include "proclist.h"
@@ -482,15 +484,22 @@ LONG broadcast_sys_msg(DWORD flags, DWORD *lpInfo, UINT msg, WPARAM wp, LPARAM l
             pPm(h, msg, wp, lp);
         } else if (flags & 0x00000008u /* BSF_NOHANG */) {
             if (flags & 0x00000001u /* BSF_QUERY */) {
-                DWORD_PTR r = 0;
-                if (pSmt && pSmt(h, msg, wp, lp, 0x0002u /* SMTO_ABORTIFHUNG */, 500, &r) && r == 0x424D5144 /* BROADCAST_QUERY_DENY */) {
-                    if (pbsm) pbsm->hwnd = h;
-                    return 0;
+                if (pSmt) {
+                    tt::GuestScratch<DWORD_PTR> r_buf;
+                    if (r_buf) {
+                        *r_buf.get() = 0;
+                        tt::UnwindUndo r_undo(r_buf.heap ? (void *)r_buf.get() : nullptr, [](void *p) { tt_heap_free(p); });
+                        LRESULT ok = pSmt(h, msg, wp, lp, 0x0002u /* SMTO_ABORTIFHUNG */, 500, r_buf.get());
+                        r_undo.end();
+                        if (ok && *r_buf.get() == 0x424D5144 /* BROADCAST_QUERY_DENY */) {
+                            if (pbsm) tt_poke(&pbsm->hwnd, h);
+                            return 0;
+                        }
+                    }
                 }
             } else if (pSnm) {
                 if (!pSnm(h, msg, wp, lp) && tt_get_last_error() == 1159 /* ERROR_MESSAGE_SYNC_ONLY */ && pSmt) {
-                    DWORD_PTR r = 0;
-                    pSmt(h, msg, wp, lp, 0x0002u /* SMTO_ABORTIFHUNG */, 500, &r);
+                    pSmt(h, msg, wp, lp, 0x0002u /* SMTO_ABORTIFHUNG */, 500, nullptr);
                 }
             } else {
                 pPm(h, msg, wp, lp);
@@ -498,12 +507,12 @@ LONG broadcast_sys_msg(DWORD flags, DWORD *lpInfo, UINT msg, WPARAM wp, LPARAM l
         } else {
             LRESULT r = pSm(h, msg, wp, lp);
             if ((flags & 0x00000001u /* BSF_QUERY */) && r == 0x424D5144 /* BROADCAST_QUERY_DENY */) {
-                if (pbsm) pbsm->hwnd = h;
+                if (pbsm) tt_poke(&pbsm->hwnd, h);
                 return 0;
             }
         }
     }
-    if (lpInfo) *lpInfo = recips;
+    if (lpInfo) tt_poke(lpInfo, recips);
     return 1;
 }
 } // namespace

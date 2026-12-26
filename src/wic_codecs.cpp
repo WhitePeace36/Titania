@@ -1856,7 +1856,7 @@ HRESULT WINAPI FrameEncode::Initialize(IPropertyBag2_ *opts)
     if (opts) {
         if (!tt_probe_com_iface(opts, 4, true)) return E_INVALIDARG;
         double q = bag_num(opts, "ImageQuality", 0.9);
-        if (q < 0 || q > 1) return E_INVALIDARG;
+        if (!(q >= 0 && q <= 1)) return E_INVALIDARG;
         { tt::AppCall app; opts->AddRef(); }
         if (f->bag) { tt::AppCall app; f->bag->Release(); }
         f->bag = opts;
@@ -2149,7 +2149,8 @@ static HRESULT png_write(tt::TryBuf &out, EncFrame &f)
         while (!trns.empty() && trns.back() == 255) trns.pop_back();
     }
     int interlace = bag_num(f.bag, "InterlaceOption", 0) ? PNG_INTERLACE_ADAM7 : PNG_INTERLACE_NONE;
-    int filter = (int)bag_num(f.bag, "FilterOption", 0);
+    double fd = bag_num(f.bag, "FilterOption", 0);
+    int filter = (isfinite(fd) && fd >= 0.0 && fd <= 255.0) ? (int)fd : 0;
     png_job job = { &out, f.w, f.h, depth, ct, interlace, filter, bgr, swap, rows, plte.data(), (int)plte.size(), trns.data(), (int)trns.size(),
                     texts.data(), (int)texts.size(), (png_uint_32)dpi_scale_u32(f.dx, 1.0 / 0.0254), (png_uint_32)dpi_scale_u32(f.dy, 1.0 / 0.0254),
                     srgb_intent, gamma_fixed };
@@ -2237,10 +2238,11 @@ static HRESULT jpeg_write(tt::TryBuf &out, EncFrame &f)
 {
     if (!tj_load()) return WINCODEC_ERR_COMPONENTNOTFOUND;
     int pf = *f.pf->guid == GUID_WICPixelFormat8bppGray ? TJPF_GRAY : *f.pf->guid == GUID_WICPixelFormat32bppCMYK ? TJPF_CMYK : TJPF_BGR;
-    int q = (int)(bag_num(f.bag, "ImageQuality", 0.9) * 100 + 0.5);
-    q = std::clamp(q, 1, 100);
+    double qd = bag_num(f.bag, "ImageQuality", 0.9) * 100.0 + 0.5;
+    int q = !(qd > 1.0) ? 1 : qd >= 100.0 ? 100 : (int)qd;
     int sub = TJSAMP_420;
-    switch ((int)bag_num(f.bag, "JpegYCrCbSubsampling", 0)) { case 2: sub = TJSAMP_422; break; case 3: sub = TJSAMP_444; break; case 4: sub = TJSAMP_440; break; }
+    double sd = bag_num(f.bag, "JpegYCrCbSubsampling", 0);
+    switch ((isfinite(sd) && sd >= 0.0 && sd <= 255.0) ? (int)sd : 0) { case 2: sub = TJSAMP_422; break; case 3: sub = TJSAMP_444; break; case 4: sub = TJSAMP_440; break; }
     if (pf == TJPF_GRAY) sub = TJSAMP_GRAY;
     void *h = tj.initc();
     if (!h) return E_OUTOFMEMORY;
@@ -2250,7 +2252,9 @@ static HRESULT jpeg_write(tt::TryBuf &out, EncFrame &f)
     if (r) { if (buf) tj.tjfree(buf); return WINCODEC_ERR_STREAMWRITE; }
     /* JFIF density: TurboJPEG writes an aspect ratio, Windows the resolution in dpi */
     if (len > 20 && buf[2] == 0xff && buf[3] == 0xe0 && !memcmp(buf + 6, "JFIF\0", 5)) {
-        uint16_t x = (uint16_t)std::clamp(f.dx + 0.5, 1.0, 65535.0), y = (uint16_t)std::clamp(f.dy + 0.5, 1.0, 65535.0);
+        double dx = f.dx + 0.5, dy = f.dy + 0.5;
+        uint16_t x = !(dx > 1.0) ? 1u : dx >= 65535.0 ? 65535u : (uint16_t)dx;
+        uint16_t y = !(dy > 1.0) ? 1u : dy >= 65535.0 ? 65535u : (uint16_t)dy;
         buf[13] = 1; buf[14] = (BYTE)(x >> 8); buf[15] = (BYTE)x; buf[16] = (BYTE)(y >> 8); buf[17] = (BYTE)y;
     }
     bool ok = out.append(buf, len);
