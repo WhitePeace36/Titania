@@ -161,7 +161,9 @@ GpImage::~GpImage()
 
 GpBitmap::~GpBitmap()
 {
-    free(own); free(lock_tmp); free(pbgra);
+    if (own_buf) own_buf->release();
+    free(lock_tmp);
+    if (pbgra_buf) pbgra_buf->release();
     if (dec) dec->Release();
     if (src_stream) { IStream_ *ss = src_stream; src_stream = nullptr; tt::AppCall app; ss->Release(); }
     if (enc) enc->Release();
@@ -265,20 +267,33 @@ GpStatus gp_bitmap_write(GpBitmap *b, const GpRect &rc, const wic_pf *src, const
     return Ok;
 }
 
-const BYTE *GpBitmap::source_pbgra(INT *out_stride)
+GpPxSnap GpBitmap::source_pbgra()
 {
-    if (fmt == PF_32bppPARGB) { *out_stride = stride; return bits; }
-    if (w > 0x1fffffff) return nullptr;   /* a 32bpp row that does not fit an INT stride */
-    *out_stride = (INT)w * 4;
+    GpPxSnap snap;
     tt::ScopedLock lk(pbgra_mu);
-    if (__atomic_load_n(&pbgra_valid, __ATOMIC_ACQUIRE)) return pbgra;
-    if (!pbgra) {
-        size_t n;
-        if (!wic_alloc_size(w, h, 4, &n) || !(pbgra = (BYTE *)malloc(n))) return nullptr;
+    if (fmt == PF_32bppPARGB) {
+        if (own_buf) own_buf->addref();
+        snap.keep = own_buf; snap.p = bits; snap.stride = stride; snap.w = w; snap.h = h;
+        return snap;
     }
-    if (gp_bitmap_read(this, GpRect{ 0, 0, (INT)w, (INT)h }, wic_pf_find(GUID_WICPixelFormat32bppPBGRA), pbgra, (INT)w * 4) != Ok) return nullptr;
-    __atomic_store_n(&pbgra_valid, true, __ATOMIC_RELEASE);
-    return pbgra;
+    if (w > 0x1fffffff) return snap;   /* a 32bpp row that does not fit an INT stride */
+    if (!__atomic_load_n(&pbgra_valid, __ATOMIC_ACQUIRE) || !pbgra_buf) {
+        size_t n;
+        if (!wic_alloc_size(w, h, 4, &n)) return snap;
+        if (!pbgra_buf || __atomic_load_n(&pbgra_buf->refs, __ATOMIC_ACQUIRE) > 1) {
+            BYTE *raw = (BYTE *)malloc(n ? n : 1);
+            GpPxBuf *nb = GpPxBuf::wrap(raw);
+            if (!nb) return snap;
+            if (pbgra_buf) pbgra_buf->release();
+            pbgra_buf = nb;
+        }
+        if (gp_bitmap_read(this, GpRect{ 0, 0, (INT)w, (INT)h }, wic_pf_find(GUID_WICPixelFormat32bppPBGRA), pbgra_buf->data, (INT)w * 4) != Ok)
+            return snap;
+        __atomic_store_n(&pbgra_valid, true, __ATOMIC_RELEASE);
+    }
+    pbgra_buf->addref();
+    snap.keep = pbgra_buf; snap.p = pbgra_buf->data; snap.stride = (INT)w * 4; snap.w = w; snap.h = h;
+    return snap;
 }
 
 static void gp_default_palette(PixelFormat fmt, std::vector<ARGB> &pal, UINT &palflags)
@@ -317,11 +332,12 @@ GpStatus gp_bitmap_new(UINT w, UINT h, PixelFormat fmt, GpBitmap **out)
     if (!tt_dib_size(w, h, pf->bpp, &stride, &n64, 0x7fffffff)) return InvalidParameter;
     size_t n = (size_t)n64;
     BYTE *p = (BYTE *)calloc(1, n ? n : 1);
-    if (!p) return OutOfMemory;
+    GpPxBuf *ob = GpPxBuf::wrap(p);
+    if (!ob) return OutOfMemory;
     GpBitmap *b = new (std::nothrow) GpBitmap();
-    if (!b) { free(p); return OutOfMemory; }
+    if (!b) { ob->release(); return OutOfMemory; }
     b->raw = ImageFormatMemoryBMP;
-    b->w = w; b->h = h; b->fmt = fmt; b->pf = pf; b->stride = (INT)stride; b->bits = b->own = p;
+    b->w = w; b->h = h; b->fmt = fmt; b->pf = pf; b->stride = (INT)stride; b->own_buf = ob; b->bits = ob->data;
     b->flags = (has_alpha(fmt) || is_indexed(fmt)) ? ImageFlagsHasAlpha : 0;
     if (is_indexed(fmt)) {
         /* Windows: a black and white palette for 1 bpp, GDI+ halftone palette for 4 and 8 bpp */
@@ -459,14 +475,20 @@ static GpStatus decode_animated_gif(IWICBitmapDecoder_ *dec, UINT index, GpBitma
         }
         prev_disp = disp; prev_l = fl; prev_t = ft; prev_w = fw; prev_h = fh;
     }
+    GpPxBuf *new_own = GpPxBuf::wrap(canvas);
+    if (!new_own) return OutOfMemory;
+    GpPxBuf *old_own = nullptr, *old_pbgra = nullptr;
     {
         tt::ScopedLock lk(b->pbgra_mu);
-        free(b->own); free(b->pbgra); b->pbgra = nullptr;
+        old_own = b->own_buf; old_pbgra = b->pbgra_buf;
+        b->pbgra_buf = nullptr;
         __atomic_store_n(&b->pbgra_valid, false, __ATOMIC_RELEASE);
-        b->own = b->bits = canvas;
+        b->own_buf = new_own; b->bits = new_own->data;
         b->w = cw; b->h = ch; b->fmt = PF_32bppARGB; b->pf = bgra; b->stride = (INT)stride;
         b->pal.clear(); b->palflags = 0;
     }
+    if (old_own) old_own->release();
+    if (old_pbgra) old_pbgra->release();
     b->dpix = (REAL)dx; b->dpiy = (REAL)dy;
     b->flags = ImageFlagsHasRealPixelSize | ImageFlagsReadOnly | ImageFlagsHasRealDPI | ImageFlagsColorSpaceRGB | ImageFlagsHasAlpha;
     return Ok;
@@ -524,16 +546,23 @@ GpStatus gp_decode_frame(IWICBitmapDecoder_ *dec, UINT index, GpBitmap *b)
         pal.resize(256);
         for (UINT i = 0; i < 256; i++) pal[i] = 0xff000000u | (i * 0x010101u);
     }
+    GpPxBuf *new_own = GpPxBuf::wrap(buf.p);
+    if (!new_own) { buf.p = nullptr; return OutOfMemory; }
+    buf.p = nullptr;
+    GpPxBuf *old_own = nullptr, *old_pbgra = nullptr;
     {
         tt::ScopedLock lk(b->pbgra_mu);
-        free(b->own); free(b->pbgra); b->pbgra = nullptr;
+        old_own = b->own_buf; old_pbgra = b->pbgra_buf;
+        b->pbgra_buf = nullptr;
         __atomic_store_n(&b->pbgra_valid, false, __ATOMIC_RELEASE);
-        b->own = b->bits = buf.p; buf.p = nullptr;
+        b->own_buf = new_own; b->bits = new_own->data;
         b->w = w; b->h = h; b->fmt = fmt; b->pf = dpf; b->stride = (INT)stride;
         b->pal.assign(pal.begin(), pal.end());
         b->palflags = gray8_idx ? PaletteFlagsGrayScale : 0;
         for (ARGB c : b->pal) if ((c >> 24) != 0xff) b->palflags |= PaletteFlagsHasAlpha;
     }
+    if (old_own) old_own->release();
+    if (old_pbgra) old_pbgra->release();
     b->dpix = (REAL)dx; b->dpiy = (REAL)dy;
     b->flags = ImageFlagsHasRealPixelSize | ImageFlagsReadOnly | ImageFlagsHasRealDPI
              | (b->raw == ImageFormatJPEG ? ImageFlagsColorSpaceYCBCR : gray ? ImageFlagsColorSpaceGRAY : ImageFlagsColorSpaceRGB)
@@ -1065,18 +1094,18 @@ HANDLE dib32(INT w, INT h, void **bits)
     return api<HANDLE (WINAPI *)(HDC, const void *, UINT, void **, HANDLE, DWORD)>("gdi32", "CreateDIBSection")(nullptr, &bi, 0, bits, nullptr, 0);
 }
 /* the bitmap as 32 bpp bottom-up rows: premultiplied, composited over bg RGB (ignoring bg alpha), preserving source alpha */
-bool bitmap_bgra(GpBitmap *b, ARGB bg, BYTE *d)
+void bitmap_bgra(const GpPxSnap &snap, ARGB bg, BYTE *d)
 {
-    INT ss;
-    const BYTE *s = b->source_pbgra(&ss);
-    if (!s) return false;
+    const BYTE *s = snap.p;
+    INT ss = snap.stride;
+    UINT bw = snap.w, bh = snap.h;
     UINT bb = bg & 0xff, bgg = (bg >> 8) & 0xff, br = (bg >> 16) & 0xff;
     bool blend_bg = (bg & 0x00ffffffu) != 0;
-    for (UINT y = 0; y < b->h; y++) {
+    for (UINT y = 0; y < bh; y++) {
         const BYTE *p = s + (intptr_t)y * ss;
-        BYTE *o = d + (size_t)(b->h - 1 - y) * b->w * 4;
-        if (!blend_bg) { memcpy(o, p, (size_t)b->w * 4); continue; }
-        for (UINT x = 0; x < b->w; x++, p += 4, o += 4) {
+        BYTE *o = d + (size_t)(bh - 1 - y) * bw * 4;
+        if (!blend_bg) { memcpy(o, p, (size_t)bw * 4); continue; }
+        for (UINT x = 0; x < bw; x++, p += 4, o += 4) {
             UINT ia = 255 - p[3];
             o[0] = (BYTE)std::min<UINT>(p[0] + (bb * ia + 127) / 255, 255u);
             o[1] = (BYTE)std::min<UINT>(p[1] + (bgg * ia + 127) / 255, 255u);
@@ -1084,7 +1113,6 @@ bool bitmap_bgra(GpBitmap *b, ARGB bg, BYTE *d)
             o[3] = p[3];
         }
     }
-    return true;
 }
 }
 static WINAPI GpStatus tt_GdipCreateHBITMAPFromBitmap(GpBitmap *b, HANDLE *out, ARGB bg)
@@ -1093,10 +1121,12 @@ static WINAPI GpStatus tt_GdipCreateHBITMAPFromBitmap(GpBitmap *b, HANDLE *out, 
     if (!out || !tt_mem_writable(out, sizeof *out)) return InvalidParameter;
     *out = nullptr;
     if (!b || b->fmt == PF_16bppGrayScale || b->fmt == PF_32bppCMYK) return InvalidParameter;
+    GpPxSnap snap = b->source_pbgra();
+    if (!snap.p) return OutOfMemory;
     void *bits = nullptr;
-    HANDLE h = dib32((INT)b->w, (INT)b->h, &bits);
+    HANDLE h = dib32((INT)snap.w, (INT)snap.h, &bits);
     if (!h || !bits) return GenericError;
-    if (!bitmap_bgra(b, bg, (BYTE *)bits)) { api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject")(h); return OutOfMemory; }
+    bitmap_bgra(snap, bg, (BYTE *)bits);
     *out = h;
     return Ok;
 }
@@ -1139,18 +1169,20 @@ static WINAPI GpStatus tt_GdipCreateHICONFromBitmap(GpBitmap *b, HICON *out)
     if (!out || !tt_mem_writable(out, sizeof *out)) return InvalidParameter;
     *out = nullptr;
     if (!b) return InvalidParameter;
+    GpPxSnap snap = b->source_pbgra();
+    if (!snap.p) return OutOfMemory;
     void *bits = nullptr;
-    HANDLE color = dib32((INT)b->w, (INT)b->h, &bits);
+    HANDLE color = dib32((INT)snap.w, (INT)snap.h, &bits);
     if (!color || !bits) return GenericError;
     auto del = api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
-    if (!bitmap_bgra(b, 0, (BYTE *)bits)) { del(color); return OutOfMemory; }
+    bitmap_bgra(snap, 0, (BYTE *)bits);
     /* 1 bpp mask: set where the pixel is fully transparent (dib32 is bottom-up) */
-    UINT ms = ((b->w + 15) / 16) * 2;   /* CreateBitmap rows are WORD-aligned */
-    std::vector<BYTE> mask((size_t)ms * b->h);
-    for (UINT y = 0; y < b->h; y++)
-        for (UINT x = 0; x < b->w; x++)
-            if (!((BYTE *)bits)[((size_t)(b->h - 1 - y) * b->w + x) * 4 + 3]) mask[(size_t)y * ms + x / 8] |= (BYTE)(0x80 >> (x % 8));
-    HANDLE hm = api<HANDLE (WINAPI *)(int, int, UINT, UINT, const void *)>("gdi32", "CreateBitmap")((int)b->w, (int)b->h, 1, 1, mask.data());
+    UINT ms = ((snap.w + 15) / 16) * 2;   /* CreateBitmap rows are WORD-aligned */
+    std::vector<BYTE> mask((size_t)ms * snap.h);
+    for (UINT y = 0; y < snap.h; y++)
+        for (UINT x = 0; x < snap.w; x++)
+            if (!((BYTE *)bits)[((size_t)(snap.h - 1 - y) * snap.w + x) * 4 + 3]) mask[(size_t)y * ms + x / 8] |= (BYTE)(0x80 >> (x % 8));
+    HANDLE hm = api<HANDLE (WINAPI *)(int, int, UINT, UINT, const void *)>("gdi32", "CreateBitmap")((int)snap.w, (int)snap.h, 1, 1, mask.data());
     ICONINFO_ ii = { TRUE, 0, 0, hm, color };
     HICON ic = api<HICON (WINAPI *)(ICONINFO_ *)>("user32", "CreateIconIndirect")(&ii);
     del(color); if (hm) del(hm);

@@ -57,13 +57,54 @@ struct GpImage {
     GpImage(const GpImage &) = delete;
     GpImage &operator=(const GpImage &) = delete;
 };
+/* refcounted pixel buffer so concurrent draws keep the old pixels alive across frame switch / RotateFlip */
+struct GpPxBuf {
+    LONG refs = 1;
+    BYTE *data = nullptr;
+    static GpPxBuf *wrap(BYTE *p)
+    {
+        if (!p) return nullptr;
+        GpPxBuf *b = new (std::nothrow) GpPxBuf{ 1, p };
+        if (!b) { free(p); return nullptr; }
+        return b;
+    }
+    void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void release()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            free(data);
+            delete this;
+        }
+    }
+};
+struct GpPxSnap {
+    GpPxBuf *keep = nullptr;
+    const BYTE *p = nullptr;
+    INT stride = 0;
+    UINT w = 0, h = 0;
+    GpPxSnap() = default;
+    ~GpPxSnap() { if (keep) keep->release(); }
+    GpPxSnap(const GpPxSnap &) = delete;
+    GpPxSnap &operator=(const GpPxSnap &) = delete;
+    GpPxSnap(GpPxSnap &&o) noexcept : keep(o.keep), p(o.p), stride(o.stride), w(o.w), h(o.h) { o.keep = nullptr; o.p = nullptr; }
+    GpPxSnap &operator=(GpPxSnap &&o) noexcept
+    {
+        if (this != &o) {
+            if (keep) keep->release();
+            keep = o.keep; p = o.p; stride = o.stride; w = o.w; h = o.h;
+            o.keep = nullptr; o.p = nullptr;
+        }
+        return *this;
+    }
+};
+
 struct GpBitmap : GpImage {
     UINT w = 0, h = 0;
     PixelFormat fmt = 0;
     const wic_pf *pf = nullptr;
     INT stride = 0;
     BYTE *bits = nullptr;     /* the first row (stride < 0: bottom-up memory of the caller) */
-    BYTE *own = nullptr;      /* what the bitmap allocated (NULL: the caller's Scan0) */
+    GpPxBuf *own_buf = nullptr;  /* what the bitmap allocated (NULL: the caller's Scan0) */
     std::vector<ARGB> pal;
     UINT palflags = 0;
     /* LockBits: 0 unlocked, 1 a LockBits/UnlockBits is setting up or tearing down, 2 locked. Taken with a CAS, so a
@@ -84,14 +125,14 @@ struct GpBitmap : GpImage {
     IStream_ *enc_stream = nullptr;
     GUID enc_container{};
     /* drawing source cache: the pixels as premultiplied BGRA (invalid after a write) */
-    BYTE *pbgra = nullptr;
+    GpPxBuf *pbgra_buf = nullptr;
     bool pbgra_valid = false;
-    pthread_mutex_t pbgra_mu = PTHREAD_MUTEX_INITIALIZER;   /* pbgra's allocation and refill (two drawing threads) */
+    pthread_mutex_t pbgra_mu = PTHREAD_MUTEX_INITIALIZER;   /* pbgra/own replacement and refill */
     int busy = 0;             /* a Graphics on it handed out its HDC (GdipGetDC) */
     struct GpMeta *meta = nullptr;   /* ImageTypeMetafile: the EMF (src/gdiplus_metafile.cpp) */
     ~GpBitmap();
     void dirty() { __atomic_store_n(&pbgra_valid, false, __ATOMIC_RELEASE); }
-    const BYTE *source_pbgra(INT *stride);   /* NULL: out of memory */
+    GpPxSnap source_pbgra();   /* snap.p == NULL: out of memory */
 };
 
 GpStatus gp_status(HRESULT hr);

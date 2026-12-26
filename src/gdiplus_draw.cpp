@@ -432,6 +432,7 @@ struct Paint {
     INT ox = 0, oy = 0;
     /* texture: device -> texture space, the premultiplied texels */
     GpMatrix inv;
+    GpPxSnap tex_snap;
     const BYTE *tex = nullptr;
     INT tstride = 0, tw = 0, th = 0;
     bool clamp = false, flipx = false, flipy = false, bilinear = false;
@@ -463,8 +464,9 @@ struct Paint {
         }
         if (b->type == BrushTypeTextureFill) {
             if (b->tex && invert(mul(b->tex_m, dm), inv)) {
-                tex = b->tex->source_pbgra(&tstride);   /* NULL (out of memory): transparent */
-                tw = (INT)b->tex->w; th = (INT)b->tex->h;
+                tex_snap = b->tex->source_pbgra();   /* NULL (out of memory): transparent */
+                tex = tex_snap.p; tstride = tex_snap.stride;
+                tw = (INT)tex_snap.w; th = (INT)tex_snap.h;
                 clamp = b->wrap == WrapModeClamp;
                 flipx = b->wrap == WrapModeTileFlipX || b->wrap == WrapModeTileFlipXY;
                 flipy = b->wrap == WrapModeTileFlipY || b->wrap == WrapModeTileFlipXY;
@@ -2387,13 +2389,15 @@ GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp[3], REAL sx, R
     INT x0 = clampi(minx), y0 = clampi(miny), x1 = clampi(maxx) + 1, y1 = clampi(maxy) + 1;
     ClipCursor cc;
     if (!clip_rect(g, x0, y0, x1, y1, &cc)) return Ok;
-    INT ss;
-    const BYTE *src = b->source_pbgra(&ss);
-    if (!src) return OutOfMemory;
+    GpPxSnap snap = b->source_pbgra();
+    if (!snap.p) return OutOfMemory;
+    const BYTE *src = snap.p;
+    INT ss = snap.stride;
+    UINT bw = snap.w, bh = snap.h;
     /* the source rect clipped to the image (GDI+ draws nothing outside it) */
-    REAL u0 = std::max(sx, 0.f), v0 = std::max(sy, 0.f), u1 = std::min(sx + sw, (REAL)b->w), v1 = std::min(sy + sh, (REAL)b->h);
-    if (sw < 0) { u0 = std::max(sx + sw, 0.f); u1 = std::min(sx, (REAL)b->w); }
-    if (sh < 0) { v0 = std::max(sy + sh, 0.f); v1 = std::min(sy, (REAL)b->h); }
+    REAL u0 = std::max(sx, 0.f), v0 = std::max(sy, 0.f), u1 = std::min(sx + sw, (REAL)bw), v1 = std::min(sy + sh, (REAL)bh);
+    if (sw < 0) { u0 = std::max(sx + sw, 0.f); u1 = std::min(sx, (REAL)bw); }
+    if (sh < 0) { v0 = std::max(sy + sh, 0.f); v1 = std::min(sy, (REAL)bh); }
     if (!(u0 < u1) || !(v0 < v1)) return Ok;
     Surf s;
     GpStatus st = surf_begin(g, x0, y0, x1, y1, s);
@@ -2402,7 +2406,7 @@ GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp[3], REAL sx, R
     bool nearest = g->st.interp == 5 /* NearestNeighbor */;
     const GpAdjust *adj = attr && attr->get(1 /* ColorAdjustTypeBitmap */).active() ? &attr->get(1) : nullptr;
     bool simple = !adj;
-    INT iw = (INT)b->w, ih = (INT)b->h;
+    INT iw = (INT)bw, ih = (INT)bh;
     /* a 1:1 blit at whole pixels (the common DrawImage): rows straight from the source */
     if (simple && m.m[0] == 1 && m.m[3] == 1 && m.m[1] == 0 && m.m[2] == 0 &&
         fabsf(m.m[4]) <= 1e8f && fabsf(m.m[5]) <= 1e8f && m.m[4] == floorf(m.m[4]) && m.m[5] == floorf(m.m[5]) &&

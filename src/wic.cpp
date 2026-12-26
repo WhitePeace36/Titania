@@ -1889,7 +1889,9 @@ public:
     }
     HRESULT WINAPI Skip(ULONG n) override
     {
-        size_t rem = items.size() - pos;
+        size_t sz = items.size();
+        if (pos > sz) pos = sz;
+        size_t rem = sz - pos;
         bool ok = (size_t)n <= rem;
         pos += ok ? (size_t)n : rem;
         return ok ? S_OK : S_FALSE;

@@ -489,15 +489,24 @@ static WINAPI GpStatus tt_GdipImageRotateFlip(GpImage *img, INT type)
             else put_px(drow, x, bpp, get_px(srow, sx, bpp));
         }
     }
-    free(b->own);
-    b->own = b->bits = dst;
-    b->stride = (INT)dstride;
-    b->w = dw; b->h = dh;
+    GpPxBuf *new_own = GpPxBuf::wrap(dst);
+    if (!new_own) return OutOfMemory;
+    GpPxBuf *old_own = nullptr, *old_pbgra = nullptr;
+    {
+        tt::ScopedLock lk(b->pbgra_mu);
+        old_own = b->own_buf; old_pbgra = b->pbgra_buf;
+        b->pbgra_buf = nullptr;
+        __atomic_store_n(&b->pbgra_valid, false, __ATOMIC_RELEASE);
+        b->own_buf = new_own; b->bits = new_own->data;
+        b->stride = (INT)dstride;
+        b->w = dw; b->h = dh;
+    }
+    if (old_own) old_own->release();
+    if (old_pbgra) old_pbgra->release();
     if (b->dec) { b->dec->Release(); b->dec = nullptr; }
     b->frames = 1; b->active = 0;
     b->raw = ImageFormatMemoryBMP;
     if (r & 1) std::swap(b->dpix, b->dpiy);
-    b->dirty();
     return Ok;
 }
 
@@ -1002,14 +1011,18 @@ static WINAPI GpStatus tt_GdipBitmapConvertFormat(GpBitmap *b, PixelFormat fmt, 
         if (st != Ok) { delete nb; return st; }
     }
     /* the bitmap takes over the converted pixels (a caller's Scan0 is no longer referenced) */
+    GpPxBuf *old_own = nullptr, *old_pbgra = nullptr;
     {
         tt::ScopedLock lk(b->pbgra_mu);
-        free(b->own);
-        b->own = b->bits = nb->own; nb->own = nb->bits = nullptr;
+        old_own = b->own_buf; old_pbgra = b->pbgra_buf;
+        b->pbgra_buf = nullptr;
+        __atomic_store_n(&b->pbgra_valid, false, __ATOMIC_RELEASE);
+        b->own_buf = nb->own_buf; b->bits = nb->bits; nb->own_buf = nullptr; nb->bits = nullptr;
         b->fmt = fmt; b->pf = nb->pf; b->stride = nb->stride; b->pal = nb->pal; b->palflags = nb->palflags;
         b->flags = (b->flags & ~2u) | ((fmt & 0x40000) ? 2u : 0u);
-        b->dirty();
     }
+    if (old_own) old_own->release();
+    if (old_pbgra) old_pbgra->release();
     delete nb;
     return Ok;
 }
@@ -1346,6 +1359,7 @@ static WINAPI GpStatus tt_GdipDrawImageFX(GpGraphics *g, GpImage *img, GpRectF *
     GpBitmap *b = (GpBitmap *)img;
     GpRectF r = src ? *src : GpRectF{ 0, 0, (REAL)b->w, (REAL)b->h };
     if (!isfinite(r.X) || !isfinite(r.Y) || !isfinite(r.Width) || !isfinite(r.Height)) return InvalidParameter;
+    GP_LOCK(g);
     GpBitmap *tmp = nullptr;
     if (e) {
         GpBitmap *in[1] = { b };
@@ -1365,7 +1379,6 @@ static WINAPI GpStatus tt_GdipDrawImageFX(GpGraphics *g, GpImage *img, GpRectF *
         if (st != Ok) return st;
         r.X -= (REAL)outrc[0]; r.Y -= (REAL)outrc[1];
     }
-    GP_LOCK(g);
     GpMatrix saved = g->st.world;
     if (xform) g->st.world = mul(*xform, saved);
     GpStatus st = api<GpStatus (WINAPI *)(GpGraphics *, GpImage *, REAL, REAL, REAL, REAL, REAL, REAL, REAL, REAL, INT, void *, void *, void *)>

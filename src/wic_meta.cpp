@@ -306,7 +306,9 @@ public:
     }
     HRESULT WINAPI Skip(ULONG n) override
     {
-        size_t rem = items->size() - pos;
+        size_t sz = items->size();
+        if (pos > sz) pos = sz;
+        size_t rem = sz - pos;
         bool ok = (size_t)n <= rem;
         pos += ok ? (size_t)n : rem;
         return ok ? S_OK : S_FALSE;
@@ -2726,45 +2728,55 @@ static HRESULT wic_create_metadata_writer_from_reader_depth(IWICMetadataReader_ 
         if (cnt > *budget) { w_undo.end(); w->Release(); return E_OUTOFMEMORY; }
         struct PvTriple { PROPVARIANT sc, id, val; };
         auto clear_one = [](PROPVARIANT &v) { PROPVARIANT tmp = v; memset(&v, 0, sizeof v); wic_pv_clear(&tmp); };
+        PvTriple *pvs = new (std::nothrow) PvTriple{};
+        if (!pvs) { w_undo.end(); w->Release(); return E_OUTOFMEMORY; }
+        tt::UnwindUndo pv_undo(pvs, [](void *x) {
+            auto *t = (PvTriple *)x;
+            wic_pv_clear(&t->sc); wic_pv_clear(&t->id); wic_pv_clear(&t->val);
+            delete t;
+        });
         for (UINT i = 0; i < cnt; i++) {
-            if (*budget == 0) { w_undo.end(); w->Release(); return E_OUTOFMEMORY; }
+            if (*budget == 0) {
+                pv_undo.end(); delete pvs;
+                w_undo.end(); w->Release();
+                return E_OUTOFMEMORY;
+            }
             (*budget)--;
-            PvTriple pvs = {};
+            memset(pvs, 0, sizeof *pvs);
             HRESULT vhr;
-            { tt::AppCall app; vhr = r->GetValueByIndex(i, &pvs.sc, &pvs.id, &pvs.val); }
+            { tt::AppCall app; vhr = r->GetValueByIndex(i, &pvs->sc, &pvs->id, &pvs->val); }
             if (SUCCEEDED(vhr)) {
-                tt::UnwindUndo pv_undo(&pvs, [](void *x) {
-                    auto *t = (PvTriple *)x;
-                    wic_pv_clear(&t->sc); wic_pv_clear(&t->id); wic_pv_clear(&t->val);
-                });
                 if (depth < 16) {
-                    if (IWICMetadataReader_ *sub_r = as_reader(pvs.val)) {
+                    if (IWICMetadataReader_ *sub_r = as_reader(pvs->val)) {
                         tt::UnwindUndo sub_r_undo(sub_r, [](void *x) { tt::com_release_safe((IWICMetadataReader_ *)x); });
                         IWICMetadataWriter_ *sub_w = nullptr;
                         HRESULT shr = wic_create_metadata_writer_from_reader_depth(sub_r, vendor, depth + 1, budget, &sub_w);
-                        sub_r_undo.end();
-                        tt::com_release_safe(sub_r);
                         if (shr == E_OUTOFMEMORY) {
-                            clear_one(pvs.sc); clear_one(pvs.id); clear_one(pvs.val);
-                            pv_undo.end();
-                            w_undo.end();
-                            w->Release();
+                            if (sub_w) sub_w->Release();
+                            sub_r_undo.end();
+                            tt::com_release_safe(sub_r);
+                            clear_one(pvs->sc); clear_one(pvs->id); clear_one(pvs->val);
+                            pv_undo.end(); delete pvs;
+                            w_undo.end(); w->Release();
                             return E_OUTOFMEMORY;
                         }
                         if (SUCCEEDED(shr) && sub_w) {
-                            PROPVARIANT old_val = pvs.val;
-                            memset(&pvs.val, 0, sizeof pvs.val);
-                            pvs.val.vt = VT_UNKNOWN;
-                            pvs.val.punkVal = sub_w;
+                            PROPVARIANT old_val = pvs->val;
+                            memset(&pvs->val, 0, sizeof pvs->val);
+                            pvs->val.vt = VT_UNKNOWN;
+                            pvs->val.punkVal = sub_w;
                             wic_pv_clear(&old_val);
                         }
+                        sub_r_undo.end();
+                        tt::com_release_safe(sub_r);
                     }
                 }
-                w->SetValue(&pvs.sc, &pvs.id, &pvs.val);
-                clear_one(pvs.sc); clear_one(pvs.id); clear_one(pvs.val);
-                pv_undo.end();
+                w->SetValue(&pvs->sc, &pvs->id, &pvs->val);
+                clear_one(pvs->sc); clear_one(pvs->id); clear_one(pvs->val);
             }
         }
+        pv_undo.end();
+        delete pvs;
     }
     w_undo.end();
     *out = w;

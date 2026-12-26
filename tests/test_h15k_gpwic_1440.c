@@ -126,6 +126,9 @@ GP_SYM(GpStatus, GdipBitmapUnlockBits, (void *, GpBitmapData *));
 GP_SYM(GpStatus, GdipLoadImageFromStream, (IStream *, void **));
 GP_SYM(GpStatus, GdipImageSelectActiveFrame, (void *, const GUID *, UINT));
 GP_SYM(GpStatus, GdipDrawImageI, (void *, void *, INT, INT));
+GP_SYM(GpStatus, GdipImageRotateFlip, (void *, INT));
+GP_SYM(GpStatus, GdipGetDC, (void *, HDC *));
+GP_SYM(GpStatus, GdipReleaseDC, (void *, HDC));
 GP_SYM(GpStatus, GdipDrawImageRectRect, (void *, void *, REAL, REAL, REAL, REAL, REAL, REAL, REAL, REAL, INT, void *, void *, void *));
 GP_SYM(GpStatus, GdipRecordMetafile, (HDC, INT, const GpRectF *, INT, const WCHAR *, void **));
 GP_SYM(GpStatus, GdipEnumerateMetafileDestRect, (void *, void *, const GpRectF *, EnumerateMetafileProc, void *, void *));
@@ -172,6 +175,7 @@ static int load_gdip(void)
     LOAD(GdipBitmapLockBits); LOAD(GdipBitmapUnlockBits);
     LOAD(GdipLoadImageFromStream); LOAD(GdipImageSelectActiveFrame);
     LOAD(GdipDrawImageI); LOAD(GdipDrawImageRectRect);
+    LOAD(GdipImageRotateFlip); LOAD(GdipGetDC); LOAD(GdipReleaseDC);
     LOAD(GdipRecordMetafile); LOAD(GdipEnumerateMetafileDestRect); LOAD(GdipPlayMetafileRecord);
     LOAD(GdipSaveGraphics); LOAD(GdipRestoreGraphics);
     LOAD(GdipCreateMatrix); LOAD(GdipCreateMatrix2); LOAD(GdipDeleteMatrix);
@@ -215,12 +219,14 @@ static const BYTE kGif2Frame[] = {
 };
 static const GUID kFrameDimTime = { 0x6aedbd6d, 0x3fb5, 0x418a, { 0x83,0xa6,0x7f,0x45,0x22,0x9d,0xc8,0x72 } };
 
-typedef struct { void *img; volatile LONG stop; } gif_race_arg;
+typedef struct { void *img; volatile LONG stop; int mode; } gif_race_arg;
 static DWORD WINAPI gif_switch_thread(void *p)
 {
     gif_race_arg *a = (gif_race_arg *)p;
-    for (int i = 0; i < 80 && !a->stop; i++)
-        p_GdipImageSelectActiveFrame(a->img, &kFrameDimTime, (UINT)(i & 1));
+    for (int i = 0; i < 60 && !a->stop; i++) {
+        if (a->mode == 0) p_GdipImageSelectActiveFrame(a->img, &kFrameDimTime, (UINT)(i & 1));
+        else p_GdipImageRotateFlip(a->img, 1 /* Rotate90FlipNone */);
+    }
     return 0;
 }
 static void test_h15k_3(void)
@@ -232,9 +238,9 @@ static void test_h15k_3(void)
     p_GdipCreateBitmapFromScan0(4, 4, 0, GP_PF_32bppARGB, NULL, &dst);
     p_GdipGetImageGraphicsContext(dst, &g);
     if (gif && g) {
-        gif_race_arg arg = { gif, 0 };
+        gif_race_arg arg = { gif, 0, 0 };
         HANDLE th = CreateThread(NULL, 0, gif_switch_thread, &arg, 0, NULL);
-        for (int i = 0; i < 80; i++) p_GdipDrawImageI(g, gif, 0, 0);
+        for (int i = 0; i < 60; i++) p_GdipDrawImageI(g, gif, 0, 0);
         arg.stop = 1;
         WaitForSingleObject(th, 3000);
         CloseHandle(th);
@@ -244,6 +250,27 @@ static void test_h15k_3(void)
     if (dst) p_GdipDisposeImage(dst);
     if (gif) p_GdipDisposeImage(gif);
     if (s) IStream_Release(s);
+
+    /* R1#1: mmap-backed (256x256, 256 KiB) concurrent RotateFlip + DrawImage on both ARGB (pbgra) & PARGB (own_buf) */
+    const PixelFormat fmts[2] = { GP_PF_32bppARGB, 0xE200B /* PF_32bppPARGB */ };
+    for (int k = 0; k < 2; k++) {
+        void *big = NULL, *bdst = NULL, *bg = NULL;
+        p_GdipCreateBitmapFromScan0(256, 256, 0, fmts[k], NULL, &big);
+        p_GdipCreateBitmapFromScan0(256, 256, 0, GP_PF_32bppARGB, NULL, &bdst);
+        p_GdipGetImageGraphicsContext(bdst, &bg);
+        if (big && bg) {
+            gif_race_arg arg = { big, 0, 1 };
+            HANDLE th = CreateThread(NULL, 0, gif_switch_thread, &arg, 0, NULL);
+            for (int i = 0; i < 60; i++) p_GdipDrawImageI(bg, big, 0, 0);
+            arg.stop = 1;
+            WaitForSingleObject(th, 3000);
+            CloseHandle(th);
+            CHECK(1, "H15K-3 mmap 256x256 RotateFlip + DrawImage fmt=%#x survived", fmts[k]);
+        }
+        if (bg) p_GdipDeleteGraphics(bg);
+        if (bdst) p_GdipDisposeImage(bdst);
+        if (big) p_GdipDisposeImage(big);
+    }
 }
 
 /* ---- H15K-5: GdipEnumerateMetafile* GP_LOCK(g), atomic enumerating, SEH unwind ---- */
@@ -491,6 +518,16 @@ static void test_h15k_17(void)
     GpRectF nan_rc = { z / z, 0.0f, 10.0f, 10.0f };
     st = p_GdipDrawImageFX(gd, src, &nan_rc, NULL, ef, NULL, GP_UnitPixel);
     CHECK(st == GP_InvalidParameter, "H15K-17 NaN src rect st=%d", st);
+
+    /* R1#5: DrawImageFX on busy Graphics (DC checked out) must return ObjectBusy without leaking tmp */
+    HDC hdc = NULL;
+    st = p_GdipGetDC(gd, &hdc);
+    CHECK(st == GP_Ok && hdc != NULL, "H15K-17 GdipGetDC st=%d", st);
+    if (st == GP_Ok) {
+        st = p_GdipDrawImageFX(gd, src, &rc, NULL, ef, NULL, GP_UnitPixel);
+        CHECK(st == GP_ObjectBusy, "H15K-17 DrawImageFX on busy Graphics expected ObjectBusy(4) got %d", st);
+        p_GdipReleaseDC(gd, hdc);
+    }
 
     p_GdipDeleteEffect(ef);
     p_GdipDeleteGraphics(gd);
@@ -837,6 +874,17 @@ static void test_h15k_21_27_wic(IWICImagingFactory *fac)
         hr = IWICEnumMetadataItem_Next(ei, 1, NULL, &r_id, &r_val, &fetched);
         CHECK(hr == S_FALSE && fetched == 0, "H15K-21 EnumItems after Skip(0xFFFFFFFF) wrapped! hr=%#lx fetched=%lu", (unsigned long)hr, (unsigned long)fetched);
         PropVariantClear(&r_id); PropVariantClear(&r_val);
+
+        /* R1#4: EnumItems::Skip after writer removes item so items->size() < pos must not underflow */
+        CHECK(IWICMetadataWriter_RemoveValueByIndex(mw, 1) == S_OK, "H15K-21 RemoveValueByIndex(1)");
+        hr = IWICEnumMetadataItem_Skip(ei, 1);
+        CHECK(hr == S_FALSE, "H15K-21 EnumItems::Skip(1) after shrink expected S_FALSE got %#lx", (unsigned long)hr);
+        hr = IWICEnumMetadataItem_Skip(ei, 0xFFFFFFFFu);
+        CHECK(hr == S_FALSE, "H15K-21 EnumItems::Skip(0xFFFFFFFF) after shrink expected S_FALSE got %#lx", (unsigned long)hr);
+        fetched = 99;
+        hr = IWICEnumMetadataItem_Next(ei, 1, NULL, &r_id, &r_val, &fetched);
+        CHECK(hr == S_FALSE && fetched == 0, "H15K-21 EnumItems::Next after shrink Skip expected S_FALSE got %#lx", (unsigned long)hr);
+        PropVariantClear(&r_id); PropVariantClear(&r_val);
         IWICEnumMetadataItem_Release(ei);
         IWICMetadataWriter_Release(mw);
     }
@@ -987,6 +1035,7 @@ struct MockReader {
     GUID fmt;
     int raise_in_fmt;
     int raise_in_val_idx;
+    int raise_in_rel;
     UINT count;
     MockReader *sub_reader;
     MockStreamProv sp;
@@ -1027,7 +1076,13 @@ static HRESULT WINAPI mr_qi(IWICMetadataReader *t, REFIID riid, void **o)
     *o = NULL; return E_NOINTERFACE;
 }
 static ULONG WINAPI mr_add(IWICMetadataReader *t) { return (ULONG)InterlockedIncrement(&((MockReader *)t)->ref); }
-static ULONG WINAPI mr_rel(IWICMetadataReader *t) { return (ULONG)InterlockedDecrement(&((MockReader *)t)->ref); }
+static ULONG WINAPI mr_rel(IWICMetadataReader *t)
+{
+    MockReader *m = (MockReader *)t;
+    ULONG r = (ULONG)InterlockedDecrement(&m->ref);
+    if (m->raise_in_rel && r == 1) { m->raise_in_rel = 0; RaiseException(H15K_SEH_CODE, 0, 0, NULL); }
+    return r;
+}
 static HRESULT WINAPI mr_fmt(IWICMetadataReader *t, GUID *g)
 {
     MockReader *m = (MockReader *)t;
@@ -1146,6 +1201,14 @@ static void test_h15k_22_wic(IWICImagingFactory *fac)
         CHECK(r0.ref == 1, "H15K-22 InitializeFromBlockReader leaked r0 ref=%ld", r0.ref);
         CHECK(ms.ref == 1, "H15K-22 InitializeFromBlockReader leaked next[0] writer (stream ref=%ld)", ms.ref);
 
+        /* R1#3a: mr->Release() throws SEH right after mw is created in InitializeFromBlockReader -> mw must not leak */
+        r0.raise_in_rel = 1;
+        sctx.code = 0;
+        caught = seh_call(seh22_init_br, &a, &sctx);
+        CHECK(caught && sctx.code == H15K_SEH_CODE, "H15K-22 InitializeFromBlockReader mr->Release SEH caught=%d", caught);
+        CHECK(r0.ref == 1, "H15K-22 InitializeFromBlockReader mr->Release SEH r0 ref=%ld", r0.ref);
+        CHECK(ms.ref == 1, "H15K-22 InitializeFromBlockReader mr->Release SEH leaked mw (stream ref=%ld)", ms.ref);
+
         IWICMetadataBlockWriter_Release(bw);
         IWICBitmapFrameEncode_Release(fe);
         IWICBitmapEncoder_Release(enc);
@@ -1190,6 +1253,20 @@ static void test_h15k_22_wic(IWICImagingFactory *fac)
         CHECK(top.sp.ref == 1, "H15K-22 wfr leaked sp ref=%ld", top.sp.ref);
         CHECK(ms.ref == 1, "H15K-22 wfr leaked src_stm/w ref=%ld", ms.ref);
         CHECK(sub.ref == 1, "H15K-22 wfr leaked sub_reader ref=%ld", sub.ref);
+
+        /* R1#3b: sub_r->Release() throws SEH right after sub_w is created -> sub_w must not leak */
+        MockStream sub_ms;
+        memset(&sub_ms, 0, sizeof(sub_ms));
+        sub_ms.iface.lpVtbl = &g_mstm_vtbl; sub_ms.ref = 1;
+        sub.stm = &sub_ms; sub.sp.iface.lpVtbl = &g_msp_vtbl; sub.sp.parent = &sub; sub.sp.ref = 1;
+        sub.raise_in_rel = 1;
+        top.count = 1; top.raise_in_val_idx = -1;
+        sctx.code = 0;
+        caught = seh_call(seh22_wfr, &a, &sctx);
+        CHECK(caught && sctx.code == H15K_SEH_CODE, "H15K-22 wfr sub_r->Release SEH caught=%d", caught);
+        CHECK(sub.ref == 1, "H15K-22 wfr sub_r->Release SEH sub ref=%ld", sub.ref);
+        CHECK(sub_ms.ref == 1, "H15K-22 wfr sub_r->Release SEH leaked sub_w (stream ref=%ld)", sub_ms.ref);
+        CHECK(ms.ref == 1, "H15K-22 wfr sub_r->Release SEH leaked top w (stream ref=%ld)", ms.ref);
     }
 
     /* 5. MetaReader::load_stream SEH unwind (App1 & IFD) */

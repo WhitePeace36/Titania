@@ -1963,16 +1963,18 @@ HRESULT WINAPI FrameEncodeBlockWriter::InitializeFromBlockReader(IWICMetadataBlo
             tt::UnwindUndo mr_undo(mr, [](void *p) { tt::com_release_safe((IWICMetadataReader_ *)p); });
             IWICMetadataWriter_ *mw = nullptr;
             HRESULT whr = wic_create_metadata_writer_from_reader_budgeted(mr, nullptr, &budget, &mw);
-            mr_undo.end();
-            tt::com_release_safe(mr);
             if (whr == E_OUTOFMEMORY) {
                 if (mw) mw->Release();
+                mr_undo.end();
+                tt::com_release_safe(mr);
                 release_vec(next);
                 next_undo.end();
                 delete next;
                 return E_OUTOFMEMORY;
             }
             if (SUCCEEDED(whr) && mw) next->push_back(mw);
+            mr_undo.end();
+            tt::com_release_safe(mr);
         }
     }
     std::swap(fe->f->meta_writers, *next);

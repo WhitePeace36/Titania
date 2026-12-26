@@ -716,18 +716,19 @@ bool emit_obj_image(GpMeta *m, GpImage *img, UINT *out_id)
         if (!push_u32(n) || (n && !b.append(mb.p, n))) return false;
     } else {
         GpBitmap *bm = (GpBitmap *)img;
-        uint64_t row64 = (uint64_t)bm->w * 4u;
+        GpPxSnap snap = bm->source_pbgra();
+        const BYTE *px = snap.p;
+        INT st = snap.stride;
+        UINT bw = snap.w, bh = snap.h;
+        uint64_t row64 = (uint64_t)bw * 4u;
         size_t img_bytes = 0;
-        if (!bm->w || !bm->h || row64 > 0x7FFFFFFFu || !wic_alloc_size(bm->w, bm->h, 4, &img_bytes) || img_bytes > (256u << 20) - 28u)
+        if (!px || st == 0 || !bw || !bh || row64 > 0x7FFFFFFFu || !wic_alloc_size(bw, bh, 4, &img_bytes) || img_bytes > (256u << 20) - 28u)
             return false;
-        INT st = 0;
-        const BYTE *px = bm->source_pbgra(&st);
-        if (!px || st == 0) return false;
         size_t row = (size_t)row64;
         uint64_t abs_st = st < 0 ? (uint64_t)(-(int64_t)st) : (uint64_t)st;
         if (abs_st < row) return false;
         uint64_t span = 0;
-        if (!tt::checked_mul((uint64_t)(bm->h - 1u), abs_st, &span) || span > (uint64_t)UINTPTR_MAX) return false;
+        if (!tt::checked_mul((uint64_t)(bh - 1u), abs_st, &span) || span > (uint64_t)UINTPTR_MAX) return false;
         uintptr_t base = (uintptr_t)px;
         if (st < 0) {
             if (span > base || row > UINTPTR_MAX - base) return false;
@@ -735,10 +736,10 @@ bool emit_obj_image(GpMeta *m, GpImage *img, UINT *out_id)
             if (span > UINTPTR_MAX - base || row > UINTPTR_MAX - base - (uintptr_t)span) return false;
         }
         if (!push_u32(1 /* ImageDataTypeBitmap */) ||
-            !push_u32(bm->w) || !push_u32(bm->h) || !push_u32((uint32_t)row) ||
+            !push_u32(bw) || !push_u32(bh) || !push_u32((uint32_t)row) ||
             !push_u32((uint32_t)PF_32bppPARGB) || !push_u32(1 /* Pixel */))
             return false;
-        for (UINT y = 0; y < bm->h; y++) {
+        for (UINT y = 0; y < bh; y++) {
             size_t off = (size_t)y * (size_t)abs_st;
             const BYTE *src_row = st < 0 ? px - off : px + off;
             if (!tt_mem_readable(src_row, row) || !b.append(src_row, row)) return false;
@@ -1761,11 +1762,18 @@ void gp_meta_end_recording(GpBitmap *b)
         BYTE *nb = (BYTE *)calloc(1, bytes);
         if (nb) {
             if (m->mtype <= MetafileTypeEmf) render(m->emf, nw, nh, nb, (INT)(nw * 4));
-            {
-                tt::ScopedLock lk(b->pbgra_mu);
-                free(b->own); free(b->pbgra); b->pbgra = nullptr;
-                __atomic_store_n(&b->pbgra_valid, false, __ATOMIC_RELEASE);
-                b->own = b->bits = nb; b->w = nw; b->h = nh; b->stride = (INT)(nw * 4);
+            GpPxBuf *new_own = GpPxBuf::wrap(nb);
+            if (new_own) {
+                GpPxBuf *old_own = nullptr, *old_pbgra = nullptr;
+                {
+                    tt::ScopedLock lk(b->pbgra_mu);
+                    old_own = b->own_buf; old_pbgra = b->pbgra_buf;
+                    b->pbgra_buf = nullptr;
+                    __atomic_store_n(&b->pbgra_valid, false, __ATOMIC_RELEASE);
+                    b->own_buf = new_own; b->bits = new_own->data; b->w = nw; b->h = nh; b->stride = (INT)(nw * 4);
+                }
+                if (old_own) old_own->release();
+                if (old_pbgra) old_pbgra->release();
             }
         }
     }
