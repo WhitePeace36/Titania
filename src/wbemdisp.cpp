@@ -2689,52 +2689,46 @@ public:
 /* ------------------------------------------------------------------ ISWbemServices */
 
 struct CtxGuard {
+    struct Init { IWbemContext *p; bool foreign; };
     IWbemContext *p = nullptr;
     bool foreign = false;
     tt::UnwindUndo on_unwind_;
-    static void release_ctx_ptr(void *arg)
+    static void release_own_ctx(void *a) { if (a) static_cast<IWbemContext *>(a)->Release(); }
+    static void release_foreign_ctx(void *a)
     {
-        uintptr_t bits = (uintptr_t)arg;
-        bool is_foreign = (bits & 1u) != 0;
-        auto *ctx = (IWbemContext *)(bits & ~(uintptr_t)1u);
-        if (!ctx) return;
-        if (!is_foreign) { ctx->Release(); return; }
-        if (!tt_probe_com_iface(ctx, 3, true)) return;
+        auto *ctx = static_cast<IWbemContext *>(a);
+        if (!ctx || !tt_probe_com_iface(ctx, 3, true)) return;
         DWORD ex = 0;
-        tt_seh_guard([](void *a) { tt::AppCall app; ((IWbemContext *)a)->Release(); },
+        tt_seh_guard([](void *x) { tt::AppCall app; static_cast<IWbemContext *>(x)->Release(); },
                      ctx, nullptr, nullptr, &ex);
     }
-    void init_ctx(IDispatch *nvs)
+    static Init acquire_ctx(IDispatch *nvs)
     {
-        if (!nvs) return;
+        if (!nvs) return { nullptr, false };
         if (auto ours = SWbemNamedValueSet::acquire(nvs)) {
-            p = ours->context();
-            if (p) p->AddRef();
-            return;
+            IWbemContext *c = ours->context();
+            if (c) c->AddRef();
+            return { c, false };
         }
         void *vt = nullptr;
         void *own = SWbemNamedValueSet::own_vtbl();
         if (!tt_probe_com_iface(nvs, 3, true) || !tt_peek_ptr(nvs, &vt) || (own && vt == own))
-            return;   /* (never asked for ISWbemNamedValueSet: see CompareTo_) */
+            return { nullptr, false };   /* (never asked for ISWbemNamedValueSet: see CompareTo_) */
         struct Q { IDispatch *d; IWbemContext *ctx; HRESULT hr; } q{ nvs, nullptr, E_NOINTERFACE };
         DWORD ex = 0;   /* swallowed: no caller's local is left behind by an exception out of the program's QueryInterface */
         if (!tt_seh_guard([](void *arg) { auto *c = (Q *)arg; tt::AppCall app; c->hr = c->d->QueryInterface(IID_IWbemContext, (void **)&c->ctx); },
-                          &q, nullptr, nullptr, &ex)) return;
-        if (SUCCEEDED(q.hr) && q.ctx && tt_probe_com_iface(q.ctx, 3, true)) {
-            p = q.ctx;
-            foreign = true;
-        }
+                          &q, nullptr, nullptr, &ex)) return { nullptr, false };
+        if (SUCCEEDED(q.hr) && q.ctx && tt_probe_com_iface(q.ctx, 3, true))
+            return { q.ctx, true };
+        return { nullptr, false };
     }
-    __attribute__((always_inline)) explicit CtxGuard(IDispatch *nvs)
-        : on_unwind_(nullptr, release_ctx_ptr)
-    {
-        init_ctx(nvs);
-        if (p) on_unwind_.held((void *)((uintptr_t)p | (foreign ? 1u : 0u)));
-    }
+    __attribute__((always_inline)) explicit CtxGuard(Init in)
+        : p(in.p), foreign(in.foreign), on_unwind_(in.p, in.foreign ? release_foreign_ctx : release_own_ctx) {}
+    __attribute__((always_inline)) explicit CtxGuard(IDispatch *nvs) : CtxGuard(acquire_ctx(nvs)) {}
     __attribute__((always_inline)) ~CtxGuard()
     {
         on_unwind_.end();
-        if (p) release_ctx_ptr((void *)((uintptr_t)p | (foreign ? 1u : 0u)));
+        if (p) (foreign ? release_foreign_ctx : release_own_ctx)(p);
     }
     CtxGuard(const CtxGuard &) = delete;
     CtxGuard &operator=(const CtxGuard &) = delete;

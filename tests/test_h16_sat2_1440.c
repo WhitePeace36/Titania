@@ -124,6 +124,7 @@ struct PinMock {
     int throw_on_qi;
     int throw_on_addref;
     int throw_on_slot11;
+    int corrupt_vtbl_on_addref;
 };
 
 static HRESULT WINAPI pm_qi(PinMock *s, REFIID riid, void **ppv)
@@ -162,6 +163,10 @@ static ULONG WINAPI pm_addref(PinMock *s)
     }
     if (s->throw_on_addref)
         RaiseException(H16_SEH_CODE, 0, 0, NULL);
+    if (s->corrupt_vtbl_on_addref) {
+        s->corrupt_vtbl_on_addref = 0;
+        s->lpVtbl = (const PinMockVtbl *)g_noaccess;
+    }
     return (ULONG)r;
 }
 static ULONG WINAPI pm_release(PinMock *s)
@@ -576,6 +581,33 @@ static void test_atl(void)
         }
     }
 
+    /* R1-2: AtlAxWin WM_NCDESTROY & post-AppCall AttachControl corrupted control vtable */
+    {
+        typedef BOOL (WINAPI *axinit_t)(void);
+        axinit_t pAxInit = (axinit_t)(void *)GetProcAddress(m, "AtlAxWinInit");
+        CHECK(pAxInit != NULL && pAxInit() != FALSE, "AtlAxWinInit");
+        HWND hw = CreateWindowExW(0, L"AtlAxWin", L"", WS_POPUP, 0, 0, 8, 8, NULL, NULL, GetModuleHandleW(NULL), NULL);
+        CHECK(hw != NULL, "CreateWindow AtlAxWin");
+        if (hw) {
+            PinMock ctrl;
+            pm_init(&ctrl);
+            CHECK(pAttach((IUnknown *)&ctrl, hw, NULL) == S_OK, "AttachControl AtlAxWin");
+            ctrl.lpVtbl = (const PinMockVtbl *)g_noaccess;
+            CHECK(DestroyWindow(hw) != FALSE, "DestroyWindow with corrupted control vtable");
+
+            HWND hw2 = CreateWindowExW(0, L"AtlAxWin", L"", WS_POPUP, 0, 0, 8, 8, NULL, NULL, GetModuleHandleW(NULL), NULL);
+            CHECK(hw2 != NULL, "CreateWindow AtlAxWin 2");
+            if (hw2) {
+                PinMock ctrl2;
+                pm_init(&ctrl2);
+                ctrl2.corrupt_vtbl_on_addref = 1;
+                HRESULT hr = pAttach((IUnknown *)&ctrl2, hw2, NULL);
+                CHECK(hr == E_OUTOFMEMORY || hr == S_OK, "AttachControl self-corrupting vtable hr=%#lx", (unsigned long)hr);
+                DestroyWindow(hw2);
+            }
+        }
+    }
+
     /* 1c. H16O-4 + SIB-H16IO-16: AtlComPtrAssign & AtlComQIPtrAssign post-AppCall raw I/O + SEH leak */
     {
         IUnknown **pp = (IUnknown **)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -861,6 +893,7 @@ typedef struct MockFAppCtx {
     LONG refs;
     int get_calls;
     int bad_ptr_count;
+    int corrupt_vtbl_on_first_get;
 } MockFAppCtx;
 static HRESULT WINAPI mfac_qi(FAppCtx *s, REFIID r, void **p) { (void)r; *p = s; ((MockFAppCtx *)s)->refs++; return S_OK; }
 static ULONG WINAPI mfac_ar(FAppCtx *s) { return (ULONG)++((MockFAppCtx *)s)->refs; }
@@ -875,6 +908,11 @@ static HRESULT WINAPI mfac_get(FAppCtx *s, LPCWSTR k, void *v, DWORD *pcb, DWORD
     m->get_calls++;
     if (!ptr_is_guest_committed(k) || !ptr_is_guest_committed(pcb)) m->bad_ptr_count++;
     if (v && !ptr_is_guest_committed(v)) m->bad_ptr_count++;
+    if (m->corrupt_vtbl_on_first_get && m->get_calls == 1) {
+        m->lpVtbl = (const FAppCtxVtbl *)g_noaccess;
+        *pcb = 32;
+        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    }
     static const WCHAR base[] = L"C:\\NonExistentH16Base";
     DWORD need = sizeof(base);
     if (!v || *pcb < need) { *pcb = need; return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER); }
@@ -950,13 +988,20 @@ static void test_fusion(void)
 
     /* 3d. H16N-4 + SIB-H16CB2-17: PreBindAssemblyEx guest-heap APPBASE query buffers */
     {
-        MockFAppCtx actx = { &g_mfac_vtbl, 1, 0, 0 };
+        MockFAppCtx actx = { &g_mfac_vtbl, 1, 0, 0, 0 };
         MockFAsmName nm = { &g_mfan_vtbl, 1, NULL, NULL, NULL };
         FAsmName *post = NULL;
         HRESULT hr = pPBAE((FAppCtx *)&actx, (FAsmName *)&nm, NULL, NULL, &post, NULL);
         CHECK(FAILED(hr) && post == NULL, "PreBindAssemblyEx nonexistent assembly");
         CHECK(actx.get_calls == 2 && actx.bad_ptr_count == 0,
               "PreBindAssemblyEx guest ptrs (calls=%d bad=%d)", actx.get_calls, actx.bad_ptr_count);
+
+        /* R1-3: post-AppCall vtable corruption on pAppCtx before second Get() must not fault */
+        MockFAppCtx actx2 = { &g_mfac_vtbl, 1, 0, 0, 1 };
+        post = NULL;
+        hr = pPBAE((FAppCtx *)&actx2, (FAsmName *)&nm, NULL, NULL, &post, NULL);
+        CHECK(FAILED(hr) && post == NULL && actx2.get_calls == 1,
+              "PreBindAssemblyEx post-AppCall corrupted pAppCtx (hr=%#lx calls=%d)", (unsigned long)hr, actx2.get_calls);
     }
 }
 
@@ -1234,6 +1279,7 @@ static const IDispatchVtbl g_td_vtbl = { td_qi, td_ar, td_rel, td_gtic, td_gti, 
 
 struct svc_inv_ctx {
     IDispatch *svc;
+    DISPID id;
     DISPPARAMS *dp;
 };
 static void call_svc_invoke(void *p)
@@ -1241,8 +1287,93 @@ static void call_svc_invoke(void *p)
     struct svc_inv_ctx *c = (struct svc_inv_ctx *)p;
     VARIANT res;
     VariantInit(&res);
-    IDispatch_Invoke(c->svc, 9 /* ExecQuery */, &IID_NULL, 0, DISPATCH_METHOD, c->dp, &res, NULL, NULL);
+    IDispatch_Invoke(c->svc, c->id, &IID_NULL, 0, DISPATCH_METHOD, c->dp, &res, NULL, NULL);
+    VariantClear(&res);
 }
+
+/* Odd-aligned foreign IWbemContext mock (10 vtable slots; slot 9 = GetValue) */
+typedef struct OddCtxVtbl {
+    HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(void *);
+    ULONG   (WINAPI *Release)(void *);
+    HRESULT (WINAPI *Clone)(void *, void **);
+    HRESULT (WINAPI *GetNames)(void *, LONG, SAFEARRAY **);
+    HRESULT (WINAPI *BeginEnumeration)(void *, LONG);
+    HRESULT (WINAPI *Next)(void *, LONG, BSTR *, VARIANT *);
+    HRESULT (WINAPI *EndEnumeration)(void *);
+    HRESULT (WINAPI *SetValue)(void *, LPCWSTR, LONG, VARIANT *);
+    HRESULT (WINAPI *GetValue)(void *, LPCWSTR, LONG, VARIANT *);
+} OddCtxVtbl;
+typedef struct OddCtxState {
+    volatile LONG refs;
+    volatile LONG releases;
+    volatile LONG getval_calls;
+    int throw_on_getval;
+    void *expected_self;
+    int bad_self_seen;
+} OddCtxState;
+static OddCtxState *g_odd_ctx_st = NULL;
+static HRESULT WINAPI oct_qi(void *s, REFIID r, void **p)
+{
+    if (s != g_odd_ctx_st->expected_self) g_odd_ctx_st->bad_self_seen++;
+    if (!p) return E_POINTER;
+    *p = NULL;
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &kIID_IWbemContext)) {
+        InterlockedIncrement(&g_odd_ctx_st->refs);
+        *p = s;
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI oct_ar(void *s)
+{
+    if (s != g_odd_ctx_st->expected_self) g_odd_ctx_st->bad_self_seen++;
+    return (ULONG)InterlockedIncrement(&g_odd_ctx_st->refs);
+}
+static ULONG WINAPI oct_rel(void *s)
+{
+    if (s != g_odd_ctx_st->expected_self) g_odd_ctx_st->bad_self_seen++;
+    InterlockedIncrement(&g_odd_ctx_st->releases);
+    return (ULONG)InterlockedDecrement(&g_odd_ctx_st->refs);
+}
+static HRESULT WINAPI oct_clone(void *s, void **p) { (void)s;(void)p; return E_NOTIMPL; }
+static HRESULT WINAPI oct_gn(void *s, LONG f, SAFEARRAY **n) { (void)s;(void)f;(void)n; return E_NOTIMPL; }
+static HRESULT WINAPI oct_be(void *s, LONG f) { (void)s;(void)f; return E_NOTIMPL; }
+static HRESULT WINAPI oct_nx(void *s, LONG f, BSTR *n, VARIANT *v) { (void)s;(void)f;(void)n;(void)v; return E_NOTIMPL; }
+static HRESULT WINAPI oct_ee(void *s) { (void)s; return E_NOTIMPL; }
+static HRESULT WINAPI oct_sv(void *s, LPCWSTR n, LONG f, VARIANT *v) { (void)s;(void)n;(void)f;(void)v; return E_NOTIMPL; }
+static HRESULT WINAPI oct_gv(void *s, LPCWSTR n, LONG f, VARIANT *v)
+{
+    (void)n; (void)f; (void)v;
+    if (s != g_odd_ctx_st->expected_self) g_odd_ctx_st->bad_self_seen++;
+    InterlockedIncrement(&g_odd_ctx_st->getval_calls);
+    if (g_odd_ctx_st->throw_on_getval)
+        RaiseException(H16_SEH_CODE, 0, 0, NULL);
+    return E_FAIL;
+}
+static const OddCtxVtbl g_oct_vtbl = {
+    oct_qi, oct_ar, oct_rel, oct_clone, oct_gn, oct_be, oct_nx, oct_ee, oct_sv, oct_gv
+};
+
+typedef struct OddNvsDisp {
+    const IDispatchVtbl *lpVtbl;
+    void *odd_ctx;
+} OddNvsDisp;
+static HRESULT WINAPI onv_qi(IDispatch *s, REFIID r, void **p)
+{
+    OddNvsDisp *m = (OddNvsDisp *)s;
+    if (!p) return E_POINTER;
+    *p = NULL;
+    if (IsEqualIID(r, &kIID_IWbemContext)) {
+        InterlockedIncrement(&g_odd_ctx_st->refs);
+        *p = m->odd_ctx;
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI onv_ar(IDispatch *s) { (void)s; return 2; }
+static ULONG WINAPI onv_rel(IDispatch *s) { (void)s; return 1; }
+static const IDispatchVtbl g_onv_vtbl = { onv_qi, onv_ar, onv_rel, td_gtic, td_gti, td_gid, td_inv };
 
 static void test_wbemdisp(void)
 {
@@ -1303,16 +1434,55 @@ static void test_wbemdisp(void)
             args[0].vt = VT_DISPATCH; args[0].pdispVal = (IDispatch *)&td;  /* pos 1 = lang */
             args[1].vt = VT_BSTR;     args[1].bstrVal = SysAllocString(L"SELECT * FROM Win32_OperatingSystem"); /* pos 0 = q */
             DISPPARAMS dp = { args, NULL, 2, 0 };
-            struct svc_inv_ctx ctx = { svc, &dp };
+            struct svc_inv_ctx ctx = { svc, 9 /* ExecQuery */, &dp };
             struct seh_node sn = { 0 };
             int caught = h16_seh_call(call_svc_invoke, &ctx, &sn);
             CHECK(caught == 1 && sn.code == H16_SEH_CODE, "DispBstr SEH unwind caught=%d code=%#lx", caught, (unsigned long)sn.code);
             SysFreeString(args[1].bstrVal);
+
+            /* R1-1: CtxGuard with odd-aligned foreign IWbemContext* (normal + SEH unwind) */
+            unsigned char raw_odd[64] = { 0 };
+            void *odd_ptr = raw_odd + 1;
+            const OddCtxVtbl *vt = &g_oct_vtbl;
+            memcpy(odd_ptr, &vt, sizeof(vt));
+            CHECK(((uintptr_t)odd_ptr & 1u) == 1u, "odd_ptr is odd-aligned");
+            OddCtxState ost = { 1, 0, 0, 0, odd_ptr, 0 };
+            g_odd_ctx_st = &ost;
+            OddNvsDisp nvs_disp = { &g_onv_vtbl, odd_ptr };
+
+            /* ExecMethod(path, method, inParams, flags, nvs): pos 0..4 -> rgvarg[4..0] */
+            VARIANT em_args[5];
+            for (int i = 0; i < 5; i++) VariantInit(&em_args[i]);
+            em_args[4].vt = VT_BSTR;     em_args[4].bstrVal = SysAllocString(L"StdRegProv");
+            em_args[3].vt = VT_BSTR;     em_args[3].bstrVal = SysAllocString(L"GetStringValue");
+            em_args[2].vt = VT_EMPTY;
+            em_args[1].vt = VT_I4;       em_args[1].lVal = 0;
+            em_args[0].vt = VT_DISPATCH; em_args[0].pdispVal = (IDispatch *)&nvs_disp;
+            DISPPARAMS em_dp = { em_args, NULL, 5, 0 };
+            VARIANT em_res;
+            VariantInit(&em_res);
+            hr = IDispatch_Invoke(svc, 17 /* ExecMethod */, &IID_NULL, 0, DISPATCH_METHOD, &em_dp, &em_res, NULL, NULL);
+            VariantClear(&em_res);
+            CHECK(ost.getval_calls == 1 && ost.refs == 1 && ost.releases == 1 && ost.bad_self_seen == 0,
+                  "CtxGuard odd-aligned normal (hr=%#lx gv=%ld refs=%ld rel=%ld bad=%d)",
+                  (unsigned long)hr, (long)ost.getval_calls, (long)ost.refs, (long)ost.releases, ost.bad_self_seen);
+
+            ost.throw_on_getval = 1;
+            struct svc_inv_ctx em_ctx = { svc, 17 /* ExecMethod */, &em_dp };
+            struct seh_node sn2 = { 0 };
+            int caught2 = h16_seh_call(call_svc_invoke, &em_ctx, &sn2);
+            CHECK(caught2 == 1 && sn2.code == H16_SEH_CODE &&
+                  ost.getval_calls == 2 && ost.refs == 1 && ost.releases == 2 && ost.bad_self_seen == 0,
+                  "CtxGuard odd-aligned SEH unwind (caught=%d code=%#lx gv=%ld refs=%ld rel=%ld bad=%d)",
+                  caught2, (unsigned long)sn2.code, (long)ost.getval_calls, (long)ost.refs, (long)ost.releases, ost.bad_self_seen);
+
+            SysFreeString(em_args[4].bstrVal);
+            SysFreeString(em_args[3].bstrVal);
+            g_odd_ctx_st = NULL;
             IDispatch_Release(svc);
         }
         loc->lpVtbl->Release(loc);
     }
-    (void)kIID_IWbemContext;
 }
 
 int main(int argc, char **argv)

@@ -999,8 +999,8 @@ public:
         /* no window: no WM_NCDESTROY would ever break a control <-> client site cycle, so none is made (H2) */
         if (!hWnd) return S_FALSE;
         IOleObject_ *ole = nullptr;
-        HRESULT qhr;
-        { tt::AppCall app; qhr = pUnkControl->QueryInterface(IID_IOleObject_, (void **)&ole); }
+        HRESULT qhr = E_NOINTERFACE;
+        if (tt_probe_com_iface(pUnkControl, 3, true)) { tt::AppCall app; qhr = pUnkControl->QueryInterface(IID_IOleObject_, (void **)&ole); }
         if (qhr == S_OK && ole) {
             tt::UnwindUndo ole_u(ole, [](void *x) { tt::com_release_safe(static_cast<IOleObject_ *>(x)); });
             if (tt_probe_com_iface(ole, 4, true)) { tt::AppCall app; ole->SetClientSite(static_cast<IOleClientSite_ *>(&client_site_)); }
@@ -1207,7 +1207,7 @@ static WINAPI LRESULT atl_ax_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         tt::UnwindUndo host_u(host, release_ax_node);
         tt::UnwindUndo ctrl_u(ctrl, release_ax_node);
-        if (ctrl) {
+        if (ctrl && tt_probe_com_iface(ctrl->ptr, 3, true)) {
             IOleObject_ *ole = nullptr;
             HRESULT qhr;
             { tt::AppCall app; qhr = ctrl->ptr->QueryInterface(IID_IOleObject_, (void **)&ole); }

@@ -1205,8 +1205,9 @@ public:
     ApplicationContextImpl() = default;
     ~ApplicationContextImpl()
     {
-        name_.reset();
+        NameRef drop = std::move(name_);
         pthread_mutex_destroy(&lock_);
+        drop.reset();
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -4135,8 +4136,8 @@ static WINAPI HRESULT tt_PreBindAssemblyEx(IApplicationContext_ *pAppCtx, IAssem
                 if (wbuf) {
                     tt::UnwindUndo w_u(wbuf, [](void *p) { tt_heap_free(p); });
                     q->cb = (DWORD)(nchars * sizeof(WCHAR));
-                    HRESULT hr_rd;
-                    { tt::AppCall app; hr_rd = pAppCtx->Get(q->key, wbuf, &q->cb, 0); }
+                    HRESULT hr_rd = E_FAIL;
+                    if (com_slot_readable(pAppCtx, 6)) { tt::AppCall app; hr_rd = pAppCtx->Get(q->key, wbuf, &q->cb, 0); }
                     DWORD cb_read = q->cb;
                     if (hr_rd == S_OK && cb_read >= sizeof(WCHAR)) {
                         size_t wchars = std::min<size_t>(nchars - 1, cb_read / sizeof(WCHAR));
