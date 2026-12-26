@@ -798,11 +798,14 @@ public:
         *out = nullptr;
         const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
         if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        GUID svc_g, iid_g;
+        memcpy(&svc_g, psvc, sizeof svc_g);
+        memcpy(&iid_g, piid, sizeof iid_g);
         static const GUID GUID_NULL_r = {};
-        if (index == MEDIASOURCE && tt_guid_eq(*psvc, GUID_NULL_r)) {
+        if (index == MEDIASOURCE && tt_guid_eq(svc_g, GUID_NULL_r)) {
             ReaderMediaSource *ms = new (std::nothrow) ReaderMediaSource(this);
             if (!ms) return E_OUTOFMEMORY;
-            HRESULT hr = ms->QueryInterface(*piid, out);
+            HRESULT hr = ms->QueryInterface(iid_g, out);
             ms->Release();
             return hr;
         }
@@ -812,15 +815,24 @@ public:
                 tt::ScopedLock l(lock_);
                 Stream *s = stream(index);
                 if (!s) return MF_E_INVALIDSTREAMNUMBER;
-                if (tt_guid_eq(*psvc, GUID_NULL_r)) {
+                if (tt_guid_eq(svc_g, GUID_NULL_r)) {
                     if (s->dec_mft) ref = s->dec_mft;
                     else if (!s->transforms.empty()) ref = s->transforms[0];
                     if (ref) ref->grab();
                 }
             }
             if (ref) {
-                HRESULT hr = ref->ptr->QueryInterface(*piid, out);
-                ref->drop();
+                SelfPin<SourceReader> self_pin(this);
+                tt::CallRefs refs;
+                refs.hold(ref, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFTransform_> *>(p)->drop(); });
+                if (!tt_probe_com_slots(ref->ptr, { 0 }, false)) return E_INVALIDARG;
+                void *res = nullptr;
+                HRESULT hr;
+                { tt::AppCall app; hr = ref->ptr->QueryInterface(iid_g, &res); }
+                if (hr >= 0 && !tt_poke(out, res)) {
+                    if (res) tt::com_release_safe(static_cast<tt::IUnknown *>(res));
+                    return E_POINTER;
+                }
                 return hr;
             }
         }

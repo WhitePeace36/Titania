@@ -1196,7 +1196,7 @@ class Collection final : public tt::Com<Collection, IMFCollection_> {
         if (!tt_probe_com_iface(e, 3, true)) return E_INVALIDARG;
         auto *box = new (std::nothrow) tt_mfattr::UnkBox(nullptr);
         if (!box) return E_OUTOFMEMORY;
-        tt::UnwindUndo box_undo(box, [](void *p) { delete static_cast<tt_mfattr::UnkBox *>(p); }, false);
+        tt::UnwindUndo box_undo(box, [](void *p) { delete static_cast<tt_mfattr::UnkBox *>(p); }, true);
         { tt::AppCall app; e->AddRef(); }
         box->p = e;
         box_undo.end();

@@ -524,6 +524,134 @@ static void test_h18c5_getservice(void)
     IMFMediaType_Release(mt);
 }
 
+/* R1-F1: SourceReader::GetServiceForStream on guest MFT added via AddTransformForStream */
+static const GUID L_IID_IMFSourceReaderEx = { 0x7b981cf0, 0x560e, 0x4116, { 0x98,0x75,0xb0,0x99,0x89,0x5f,0x23,0xd7 } };
+static const GUID L_IID_IMFTransform = { 0xbf94c121, 0x5b05, 0x4e6f, { 0x80,0x00,0xba,0x59,0x89,0x61,0x41,0x4d } };
+
+typedef struct {
+    void *lpVtbl;
+    LONG refs;
+    int throw_qi;
+    void *ro_page_in_qi;
+    IMFSourceReader *sr_to_release;
+    TrackUnk *ret_obj;
+} MockMftR1;
+
+static HRESULT WINAPI mmft_qi(void *s, REFIID iid, void **out)
+{
+    MockMftR1 *m = (MockMftR1 *)s;
+    if (!out) return E_POINTER;
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &L_IID_IMFTransform)) {
+        InterlockedIncrement(&m->refs);
+        *out = s;
+        return S_OK;
+    }
+    if (IsEqualIID(iid, &L_IID_TEST_SVC)) {
+        if (m->sr_to_release) {
+            IMFSourceReader *sr = m->sr_to_release;
+            m->sr_to_release = NULL;
+            IMFSourceReader_Release(sr);
+        }
+        if (m->ro_page_in_qi) {
+            DWORD old = 0;
+            VirtualProtect(m->ro_page_in_qi, 4096, PAGE_READONLY, &old);
+        }
+        if (m->throw_qi) RaiseException(TEST_EXC_CODE, 0, 0, NULL);
+        if (m->ret_obj) {
+            InterlockedIncrement(&m->ret_obj->refs);
+            *out = &m->ret_obj->iface;
+            return S_OK;
+        }
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI mmft_ar(void *s) { return (ULONG)InterlockedIncrement(&((MockMftR1 *)s)->refs); }
+static ULONG WINAPI mmft_rel(void *s) { return (ULONG)InterlockedDecrement(&((MockMftR1 *)s)->refs); }
+static HRESULT WINAPI mmft_stub(void) { return E_NOTIMPL; }
+static void *g_mmft_vtbl[28] = {
+    (void *)mmft_qi, (void *)mmft_ar, (void *)mmft_rel,
+    (void *)mmft_stub, (void *)mmft_stub, (void *)mmft_stub, (void *)mmft_stub, (void *)mmft_stub,
+    (void *)mmft_stub, (void *)mmft_stub, (void *)mmft_stub, (void *)mmft_stub, (void *)mmft_stub,
+    (void *)mmft_stub, (void *)mmft_stub, (void *)mmft_stub, (void *)mmft_stub, (void *)mmft_stub,
+    (void *)mmft_stub, (void *)mmft_stub, (void *)mmft_stub, (void *)mmft_stub, (void *)mmft_stub,
+    (void *)mmft_stub, (void *)mmft_stub, (void *)mmft_stub, (void *)mmft_stub, (void *)mmft_stub
+};
+
+static void test_h18c5_r1_sr_transform_service(void)
+{
+    const size_t nframes = 8, flen = 417, mlen = nframes * flen;
+    BYTE *mbuf = (BYTE *)calloc(1, mlen);
+    if (!mbuf) return;
+    for (size_t i = 0; i < nframes; i++) {
+        BYTE *f = mbuf + i * flen;
+        f[0] = 0xFF; f[1] = 0xFB; f[2] = 0x90; f[3] = 0x00;
+    }
+    IStream *mem = NULL;
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, mlen);
+    if (hg) {
+        void *p = GlobalLock(hg);
+        if (p) { memcpy(p, mbuf, mlen); GlobalUnlock(hg); }
+        CreateStreamOnHGlobal(hg, TRUE, &mem);
+    }
+    free(mbuf);
+    if (!mem) return;
+
+    IMFByteStream *bs = NULL;
+    HRESULT hr = g_MFCreateMFByteStreamOnStream(mem, &bs);
+    IStream_Release(mem);
+    if (FAILED(hr) || !bs) return;
+
+    IMFSourceReader *sr = NULL;
+    hr = g_MFCreateSourceReaderFromByteStream(bs, NULL, &sr);
+    IMFByteStream_Release(bs);
+    CHECK(SUCCEEDED(hr) && sr, "H18C-5-R1 SourceReader created hr=0x%08lx", (unsigned long)hr);
+    if (!sr) return;
+
+    void *srex = NULL;
+    hr = IMFSourceReader_QueryInterface(sr, &L_IID_IMFSourceReaderEx, &srex);
+    CHECK(SUCCEEDED(hr) && srex, "H18C-5-R1 QI IMFSourceReaderEx hr=0x%08lx", (unsigned long)hr);
+    if (srex) {
+        TrackUnk ret_obj = { { &g_tu_vtbl }, 1 };
+        MockMftR1 mft = { g_mmft_vtbl, 1, 0, NULL, NULL, &ret_obj };
+        typedef HRESULT (WINAPI *add_t)(void *, DWORD, IUnknown *);
+        /* IMFSourceReaderEx::AddTransformForStream is vtable slot 14 */
+        hr = ((add_t)(*(void ***)srex)[14])(srex, MF_SOURCE_READER_FIRST_AUDIO_STREAM, (IUnknown *)&mft);
+        CHECK(hr == S_OK, "H18C-5-R1 AddTransformForStream hr=0x%08lx", (unsigned long)hr);
+        /* Drop extra srex ref so sr has refcount 1 for SelfPin test below */
+        ((IUnknownVtbl *)(*(void ***)srex))->Release((IUnknown *)srex);
+
+        /* (a) SEH unwind inside guest MFT QueryInterface must drop ComRef (no MFT leak on sr release) */
+        mft.throw_qi = 1;
+        void *out = NULL;
+        int caught = CATCH_EXC(IMFSourceReader_GetServiceForStream(sr, MF_SOURCE_READER_FIRST_AUDIO_STREAM, &GUID_NULL, &L_IID_TEST_SVC, &out));
+        mft.throw_qi = 0;
+        CHECK(caught == 1, "H18C-5-R1 MFT QI SEH caught=%d", caught);
+
+        /* (b) Mid-call VirtualProtect(out, PAGE_READONLY) must return E_POINTER and release ret_obj */
+        void **out_pg = (void **)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (out_pg) {
+            mft.ro_page_in_qi = out_pg;
+            hr = IMFSourceReader_GetServiceForStream(sr, MF_SOURCE_READER_FIRST_AUDIO_STREAM, &GUID_NULL, &L_IID_TEST_SVC, out_pg);
+            mft.ro_page_in_qi = NULL;
+            CHECK(hr == E_POINTER && ret_obj.refs == 1,
+                  "H18C-5-R1 MFT QI mid-call RO out hr=0x%08lx ret_refs=%ld", (unsigned long)hr, (long)ret_obj.refs);
+            VirtualFree(out_pg, 0, MEM_RELEASE);
+        }
+
+        /* (c) Re-entrant Release of last sr ref inside MFT QI (SelfPin) + verify mft.refs returns to 1 */
+        mft.sr_to_release = sr;
+        out = NULL;
+        hr = IMFSourceReader_GetServiceForStream(sr, MF_SOURCE_READER_FIRST_AUDIO_STREAM, &GUID_NULL, &L_IID_TEST_SVC, &out);
+        CHECK(hr == S_OK && out == &ret_obj.iface, "H18C-5-R1 MFT QI SelfPin hr=0x%08lx", (unsigned long)hr);
+        if (out) IUnknown_Release((IUnknown *)out);
+        CHECK(mft.refs == 1 && ret_obj.refs == 1,
+              "H18C-5-R1 MFT leaked ref after SEH+SelfPin! mft=%ld ret=%ld", (long)mft.refs, (long)ret_obj.refs);
+    } else {
+        IMFSourceReader_Release(sr);
+    }
+}
+
 /* ================================================================== H18C-6: SourceReader::Flush after CONTROLF_DRAIN */
 static void test_h18c6_flush_after_drain(void)
 {
@@ -700,6 +828,7 @@ int main(int argc, char **argv)
     if (g_MFStartup && g_MFStartup(MF_VERSION, MFSTARTUP_FULL) == S_OK) {
         test_h18c2_mfplat_at_end();
         test_h18c5_getservice();
+        test_h18c5_r1_sr_transform_service();
         test_h18c6_flush_after_drain();
         test_h18c10_collection();
         g_MFShutdown();
