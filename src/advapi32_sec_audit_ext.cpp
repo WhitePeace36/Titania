@@ -38,8 +38,11 @@
 #include "security_internal.h"
 #include "util/actrl.h"
 #include "util/ascii.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/code_ptr.h"
 #include <algorithm>
@@ -116,9 +119,6 @@ constexpr ULONG ACTRL_ACCESS_PROTECTED_     = 0x00000001u;
 constexpr ULONG TRUSTEE_ACCESS_ALLOWED_     = 0x00000001u;
 constexpr ULONG TRUSTEE_ACCESS_EXPLICIT_    = 0x00000001u;
 
-constexpr size_t MAX_STR_CHARS_             = 32768;
-constexpr ULONG  MAX_ACL_ENTRIES_           = 4096;
-
 struct SaveLastError {
     DWORD saved;
     SaveLastError() : saved(tt_get_last_error()) {}
@@ -136,8 +136,30 @@ static Fn lookup_api(const char *dll, const char *name)
 /* BaseSetLastNTError: Windows' table (bug: a short list here sent every other status to ERROR_INVALID_PARAMETER) */
 static DWORD ntstatus_to_win32_sec(NTSTATUS st) { return tt_ntstatus_to_dos_error(st); }
 
-static bool safe_read_astr(const char *s, size_t max_chars, std::string &out) { return tt_read_guest_astr(s, out, max_chars); }
-static bool safe_read_wstr(const WCHAR *s, size_t max_chars, std::u16string &out) { return tt_read_guest_wstr(s, out, max_chars); }
+static bool safe_read_astr(const char *s, size_t, std::string &out)
+{
+    out.clear();
+    if (!s) return false;
+    size_t len = 0;
+    if (!tt_peek_len(s, &len)) return false;
+    if (!len) return true;
+    out.resize(len);
+    if (!tt_peek_copy(&out[0], s, len)) { out.clear(); return false; }
+    return true;
+}
+static bool safe_read_wstr(const WCHAR *s, size_t, std::u16string &out)
+{
+    out.clear();
+    if (!s) return false;
+    size_t len = 0;
+    if (!tt_peek_len(s, &len)) return false;
+    if (!len) return true;
+    size_t bytes = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    out.resize(len);
+    if (!tt_peek_copy(&out[0], s, bytes)) { out.clear(); return false; }
+    return true;
+}
 
 static std::u16string to_lower_u16(const std::u16string &s) { return tt_u16_ascii_lower(s); }
 
@@ -292,8 +314,8 @@ static_assert(sizeof(INHERITED_FROM_S_<char>) == (TT_64 ? 16 : 8), "INHERITED_FR
 
 /* ================================================================== 1. AccessCheckByType*AuditAlarm* */
 
-static bool probe_optional_wstr(const WCHAR *s, size_t max_chars) { return !s || tt_safe_cwcsnlen(s, max_chars, nullptr); }
-static bool probe_optional_astr(const char *s, size_t max_chars) { return !s || tt_safe_cstrnlen(s, max_chars, nullptr); }
+static bool probe_optional_wstr(const WCHAR *s, size_t) { size_t n = 0; return !s || tt_peek_len(s, &n); }
+static bool probe_optional_astr(const char *s, size_t) { size_t n = 0; return !s || tt_peek_len(s, &n); }
 
 static BOOL access_check_by_type_audit_alarm_impl(const SD_ *sd, void *self_sid, DWORD desired,
                                                   DWORD audit_type, DWORD flags,
@@ -394,7 +416,7 @@ static BOOL access_check_by_type_rl_audit_impl(HANDLE tok_h,
         return FALSE;
     }
     *gen_on_close = FALSE;
-    if (!list || !nlist || nlist > 4096 || !granted_list || !status_list || !sd || !mapping) {
+    if (!list || !nlist || !granted_list || !status_list || !sd || !mapping) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -425,7 +447,12 @@ static BOOL access_check_by_type_rl_audit_impl(HANDLE tok_h,
         }
     }
     /* Allocate priv_buf, priv_len, and nt_st on guest heap so tt_probe_write_range succeeds on non-LAA i386. */
-    size_t scratch_sz = 512 + sizeof(ULONG) + (size_t)nlist * sizeof(NTSTATUS_S);
+    size_t st_bytes = 0, scratch_sz = 0;
+    if (!tt::checked_mul((size_t)nlist, sizeof(NTSTATUS_S), &st_bytes) ||
+        !tt::checked_add(512 + sizeof(ULONG), st_bytes, &scratch_sz)) {
+        tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+        return FALSE;
+    }
     GuestScratch scratch(scratch_sz);
     if (!scratch.p) {
         tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
@@ -840,14 +867,28 @@ static WINAPI BOOL tt_GetStringConditionFromBinary(const BYTE *bin_cond, DWORD b
         return FALSE;
     }
     *str_out = nullptr;
-    if (!bin_cond || bin_size < 4 || bin_size > 65536 || !tt_mem_readable(bin_cond, bin_size)) {
-        tt_set_last_error(bin_cond && bin_size >= 4 && bin_size <= 65536 ? ERR_NOACCESS_ : ERR_INVALID_PARAMETER_);
+    if (!bin_cond || bin_size < 4 || !tt_mem_readable(bin_cond, bin_size)) {
+        tt_set_last_error(bin_cond && bin_size >= 4 ? ERR_NOACCESS_ : ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    std::vector<BYTE> copy(bin_size);
-    memcpy(copy.data(), bin_cond, bin_size);
+    tt::TryBuf copy;
+    {
+        BYTE chunk[65536];
+        for (size_t off = 0; off < bin_size; ) {
+            size_t take = bin_size - off < sizeof(chunk) ? bin_size - off : sizeof(chunk);
+            if (!tt_peek_copy(chunk, (const BYTE *)bin_cond + off, take)) {
+                tt_set_last_error(ERR_NOACCESS_);
+                return FALSE;
+            }
+            if (!copy.append(chunk, take)) {
+                tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+                return FALSE;
+            }
+            off += take;
+        }
+    }
     std::string cond_str;
-    if (!cond::decompile(copy.data(), copy.size(), cond_str)) {
+    if (!cond::decompile(reinterpret_cast<const BYTE *>(copy.data()), copy.size(), cond_str)) {
         tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
@@ -928,7 +969,7 @@ static WINAPI BOOL tt_ConvertStringSDToSDRootDomainA(const void *root_sid, const
 {
     if (!probe_optional_sid(root_sid)) return FALSE;
     std::string s;
-    if (!safe_read_astr(str_sd, MAX_STR_CHARS_, s) ||
+    if (!safe_read_astr(str_sd, 0, s) ||
         !sd_out || !tt_mem_writable(sd_out, sizeof(*sd_out)) ||
         (sd_size && !tt_mem_writable(sd_size, sizeof(*sd_size)))) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
@@ -1102,11 +1143,11 @@ static DWORD get_inheritance_source_impl(const C *obj_name, int obj_type, DWORD 
     if (!(sec_info & (DACL_SEC_INFO_ | SACL_SEC_INFO_))) return ERR_INVALID_PARAMETER_;
     std::u16string path_u16;
     if constexpr (std::is_same_v<C, WCHAR>) {
-        if (!safe_read_wstr(obj_name, MAX_STR_CHARS_, path_u16) || path_u16.empty())
+        if (!safe_read_wstr(obj_name, 0, path_u16) || path_u16.empty())
             return ERR_INVALID_PARAMETER_;
     } else {
         std::string a;
-        if (!safe_read_astr(obj_name, MAX_STR_CHARS_, a) || a.empty())
+        if (!safe_read_astr(obj_name, 0, a) || a.empty())
             return ERR_INVALID_PARAMETER_;
         path_u16 = tt_acp_to_u16(a);
     }
@@ -1260,7 +1301,7 @@ static DWORD probe_tree_inputs(const char *obj_name, DWORD sec_info, void *owner
                                ACL_ *dacl, ACL_ *sacl, std::u16string &wname_out, TreeSecSnap &snap)
 {
     std::string a;
-    if (!safe_read_astr(obj_name, MAX_STR_CHARS_, a) || a.empty()) return ERR_INVALID_PARAMETER_;
+    if (!safe_read_astr(obj_name, 0, a) || a.empty()) return ERR_INVALID_PARAMETER_;
     NTSTATUS pst = 0;
     if ((sec_info & OWNER_SEC_INFO_) && owner) {
         if (!sid_copy(snap.owner, owner, &pst)) return ERR_INVALID_SID_;
@@ -1304,7 +1345,7 @@ static WINAPI void tree_ansi_progress_thunk(WCHAR *obj_name, DWORD status, int *
         }
     }
     if (heap_buf) {
-        tt::UnwindUndo buf_undo(heap_buf, tt_heap_free, true);
+        tt::UnwindUndo buf_undo(heap_buf, tt_heap_free);
         { tt::AppCall app; ctx->cb(heap_buf, status, invoke_setting, ctx->args, sec_set); }
         buf_undo.end();
         tt_heap_free(heap_buf);
@@ -1460,15 +1501,14 @@ static DWORD alist_to_acl(const ACTRL_ALIST_S_<C, T> *alist, bool is_sacl,
     if (!tt_mem_readable(alist, sizeof(*alist))) return ERR_INVALID_PARAMETER_;
     ACTRL_ALIST_S_<C, T> hdr = {};
     memcpy(&hdr, alist, sizeof hdr);
-    if (hdr.cEntries > MAX_ACL_ENTRIES_) return ERR_INVALID_PARAMETER_;
+    size_t prop_bytes = 0;
     if (hdr.cEntries > 0 && (!hdr.pPropertyAccessList ||
-                             !tt_mem_readable(hdr.pPropertyAccessList,
-                                              (size_t)hdr.cEntries * sizeof(ACTRL_PROPERTY_ENTRY_S_<C, T>))))
+                             !tt::checked_mul((size_t)hdr.cEntries, sizeof(ACTRL_PROPERTY_ENTRY_S_<C, T>), &prop_bytes) ||
+                             !tt_mem_readable(hdr.pPropertyAccessList, prop_bytes)))
         return ERR_INVALID_PARAMETER_;
 
     std::vector<BYTE> deny_aces, allow_aces;
     WORD deny_cnt = 0, allow_cnt = 0;
-    ULONG total_seen = 0;
     size_t ace_bytes = 0;
 
     for (ULONG p = 0; p < hdr.cEntries; p++) {
@@ -1480,12 +1520,10 @@ static DWORD alist_to_acl(const ACTRL_ALIST_S_<C, T> *alist, bool is_sacl,
             return ERR_INVALID_PARAMETER_;
         ACTRL_ACCESS_ENTRY_LIST_S_<C, T> el = {};
         memcpy(&el, pe.pAccessEntryList, sizeof el);
-        if (el.cEntries > MAX_ACL_ENTRIES_ || el.cEntries > MAX_ACL_ENTRIES_ - total_seen)
-            return ERR_INVALID_PARAMETER_;
-        total_seen += el.cEntries;
+        size_t el_bytes = 0;
         if (el.cEntries > 0 && (!el.pAccessList ||
-                                !tt_mem_readable(el.pAccessList,
-                                                 (size_t)el.cEntries * sizeof(ACTRL_ACCESS_ENTRY_S_<C, T>))))
+                                !tt::checked_mul((size_t)el.cEntries, sizeof(ACTRL_ACCESS_ENTRY_S_<C, T>), &el_bytes) ||
+                                !tt_mem_readable(el.pAccessList, el_bytes)))
             return ERR_INVALID_PARAMETER_;
         for (ULONG e = 0; e < el.cEntries; e++) {
             ACTRL_ACCESS_ENTRY_S_<C, T> en = {};
@@ -1695,7 +1733,7 @@ static WINAPI DWORD tt_ConvertSecurityDescriptorToAccessNamedW(const WCHAR *obj_
 {
     SaveLastError sle;
     (void)obj_type;
-    if (obj_name && !probe_optional_wstr(obj_name, MAX_STR_CHARS_)) return ERR_INVALID_PARAMETER_;
+    if (obj_name && !probe_optional_wstr(obj_name, 0)) return ERR_INVALID_PARAMETER_;
     return convert_sd_to_access_impl<WCHAR, TRUSTEE_W_S_>(sd, acc, aud, owner, group);
 }
 
@@ -1706,7 +1744,7 @@ static WINAPI DWORD tt_ConvertSecurityDescriptorToAccessNamedA(const char *obj_n
 {
     SaveLastError sle;
     (void)obj_type;
-    if (obj_name && !probe_optional_astr(obj_name, MAX_STR_CHARS_)) return ERR_INVALID_PARAMETER_;
+    if (obj_name && !probe_optional_astr(obj_name, 0)) return ERR_INVALID_PARAMETER_;
     return convert_sd_to_access_impl<char, TRUSTEE_A_S_>(sd, acc, aud, owner, group);
 }
 
@@ -1756,10 +1794,10 @@ static DWORD get_access_perms_impl(const C *obj_name, int obj_type, const C *pro
 {
     SaveLastError sle;
     if constexpr (std::is_same_v<C, WCHAR>) {
-        if (!probe_optional_wstr(obj_name, MAX_STR_CHARS_) || !probe_optional_wstr(prop_name, 1024))
+        if (!probe_optional_wstr(obj_name, 0) || !probe_optional_wstr(prop_name, 0))
             return ERR_INVALID_PARAMETER_;
     } else {
-        if (!probe_optional_astr(obj_name, MAX_STR_CHARS_) || !probe_optional_astr(prop_name, 1024))
+        if (!probe_optional_astr(obj_name, 0) || !probe_optional_astr(prop_name, 0))
             return ERR_INVALID_PARAMETER_;
     }
     if (!check_provider_ptr<C>(provider)) return ERR_BAD_PROVIDER_;
@@ -1853,9 +1891,10 @@ static DWORD set_entries_in_alist_impl(ULONG c_entries, const ACTRL_ACCESS_ENTRY
     if (!pp_new_list || !tt_mem_writable(pp_new_list, sizeof(*pp_new_list)))
         return ERR_INVALID_PARAMETER_;
     *pp_new_list = nullptr;
-    if (c_entries > MAX_ACL_ENTRIES_) return ERR_INVALID_PARAMETER_;
+    size_t in_bytes = 0;
     if (c_entries > 0 && (!in_entries ||
-                          !tt_mem_readable(in_entries, (size_t)c_entries * sizeof(*in_entries))))
+                          !tt::checked_mul((size_t)c_entries, sizeof(*in_entries), &in_bytes) ||
+                          !tt_mem_readable(in_entries, in_bytes)))
         return ERR_INVALID_PARAMETER_;
     if (access_mode < 0 || access_mode > 6) return ERR_INVALID_PARAMETER_;
 
@@ -1877,13 +1916,12 @@ static DWORD set_entries_in_alist_impl(ULONG c_entries, const ACTRL_ACCESS_ENTRY
         if (!tt_mem_readable(old_list, sizeof(*old_list))) return ERR_INVALID_PARAMETER_;
         ACTRL_ALIST_S_<C, T> ohdr = {};
         memcpy(&ohdr, old_list, sizeof ohdr);
-        if (ohdr.cEntries > MAX_ACL_ENTRIES_) return ERR_INVALID_PARAMETER_;
+        size_t oprop_bytes = 0;
         if (ohdr.cEntries > 0 &&
             (!ohdr.pPropertyAccessList ||
-             !tt_mem_readable(ohdr.pPropertyAccessList,
-                              (size_t)ohdr.cEntries * sizeof(ACTRL_PROPERTY_ENTRY_S_<C, T>))))
+             !tt::checked_mul((size_t)ohdr.cEntries, sizeof(ACTRL_PROPERTY_ENTRY_S_<C, T>), &oprop_bytes) ||
+             !tt_mem_readable(ohdr.pPropertyAccessList, oprop_bytes)))
             return ERR_INVALID_PARAMETER_;
-        ULONG total_old = 0;
         for (ULONG p = 0; p < ohdr.cEntries; p++) {
             ACTRL_PROPERTY_ENTRY_S_<C, T> pe = {};
             memcpy(&pe, &ohdr.pPropertyAccessList[p], sizeof pe);
@@ -1891,10 +1929,10 @@ static DWORD set_entries_in_alist_impl(ULONG c_entries, const ACTRL_ACCESS_ENTRY
             mp.list_flags = pe.fListFlags;
             if (pe.lpProperty) {
                 if constexpr (std::is_same_v<C, WCHAR>) {
-                    if (!safe_read_wstr(pe.lpProperty, 1024, mp.name)) return ERR_INVALID_PARAMETER_;
+                    if (!safe_read_wstr(pe.lpProperty, 0, mp.name)) return ERR_INVALID_PARAMETER_;
                 } else {
                     std::string pa;
-                    if (!safe_read_astr(pe.lpProperty, 1024, pa)) return ERR_INVALID_PARAMETER_;
+                    if (!safe_read_astr(pe.lpProperty, 0, pa)) return ERR_INVALID_PARAMETER_;
                     mp.name = tt_acp_to_u16(pa);
                 }
                 mp.has_name = !mp.name.empty();
@@ -1904,13 +1942,11 @@ static DWORD set_entries_in_alist_impl(ULONG c_entries, const ACTRL_ACCESS_ENTRY
                     return ERR_INVALID_PARAMETER_;
                 ACTRL_ACCESS_ENTRY_LIST_S_<C, T> el = {};
                 memcpy(&el, pe.pAccessEntryList, sizeof el);
-                if (el.cEntries > MAX_ACL_ENTRIES_ || el.cEntries > MAX_ACL_ENTRIES_ - total_old)
-                    return ERR_INVALID_PARAMETER_;
-                total_old += el.cEntries;
+                size_t el_bytes = 0;
                 if (el.cEntries > 0 &&
                     (!el.pAccessList ||
-                     !tt_mem_readable(el.pAccessList,
-                                      (size_t)el.cEntries * sizeof(ACTRL_ACCESS_ENTRY_S_<C, T>))))
+                     !tt::checked_mul((size_t)el.cEntries, sizeof(ACTRL_ACCESS_ENTRY_S_<C, T>), &el_bytes) ||
+                     !tt_mem_readable(el.pAccessList, el_bytes)))
                     return ERR_INVALID_PARAMETER_;
                 for (ULONG e = 0; e < el.cEntries; e++) {
                     ACTRL_ACCESS_ENTRY_S_<C, T> en = {};
@@ -2178,11 +2214,11 @@ static DWORD set_named_sec_info_ex_impl(const C *obj_name, int obj_type, DWORD s
     SaveLastError sle;
     std::u16string wname;
     if constexpr (std::is_same_v<C, WCHAR>) {
-        if (!safe_read_wstr(obj_name, MAX_STR_CHARS_, wname) || wname.empty())
+        if (!safe_read_wstr(obj_name, 0, wname) || wname.empty())
             return ERR_INVALID_PARAMETER_;
     } else {
         std::string a;
-        if (!safe_read_astr(obj_name, MAX_STR_CHARS_, a) || a.empty())
+        if (!safe_read_astr(obj_name, 0, a) || a.empty())
             return ERR_INVALID_PARAMETER_;
         wname = tt_acp_to_u16(a);
     }
@@ -2294,17 +2330,19 @@ static DWORD trustee_access_to_obj_impl(const C *obj_name, int obj_type, const C
     SaveLastError sle;
     std::u16string wname;
     if constexpr (std::is_same_v<C, WCHAR>) {
-        if (!safe_read_wstr(obj_name, MAX_STR_CHARS_, wname) || wname.empty())
+        if (!safe_read_wstr(obj_name, 0, wname) || wname.empty())
             return ERR_INVALID_PARAMETER_;
     } else {
         std::string a;
-        if (!safe_read_astr(obj_name, MAX_STR_CHARS_, a) || a.empty())
+        if (!safe_read_astr(obj_name, 0, a) || a.empty())
             return ERR_INVALID_PARAMETER_;
         wname = tt_acp_to_u16(a);
     }
     if (!check_provider_ptr<C>(provider)) return ERR_BAD_PROVIDER_;
-    if (c_entries == 0 || c_entries > MAX_ACL_ENTRIES_ || !access_list ||
-        !tt_mem_writable(access_list, (size_t)c_entries * sizeof(*access_list)))
+    size_t al_bytes = 0;
+    if (c_entries == 0 || !access_list ||
+        !tt::checked_mul((size_t)c_entries, sizeof(*access_list), &al_bytes) ||
+        !tt_mem_writable(access_list, al_bytes))
         return ERR_INVALID_PARAMETER_;
 
     for (ULONG i = 0; i < c_entries; i++) {

@@ -14,7 +14,10 @@
 #include "util/flock_ns.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include <algorithm>
 #include <atomic>
 #include <dirent.h>
@@ -267,6 +270,75 @@ struct JET_SETINFO_ {
     ULONG itagSequence;
 };
 
+/* Copy-on-write fallible byte buffer (O(1) non-throwing copies, no std::bad_alloc SIGABRT). */
+struct SharedBytes {
+    std::shared_ptr<tt::TryBuf> buf;
+    const BYTE *data() const { return buf ? reinterpret_cast<const BYTE *>(buf->data()) : nullptr; }
+    size_t size() const { return buf ? buf->size() : 0; }
+    bool empty() const { return !buf || buf->size() == 0; }
+    void clear() { buf.reset(); }
+    bool operator==(const std::vector<BYTE> &rhs) const
+    {
+        return size() == rhs.size() && (empty() || memcmp(data(), rhs.data(), size()) == 0);
+    }
+    bool try_assign(const void *src, size_t n)
+    {
+        if (!n) { buf.reset(); return true; }
+        auto nb = tt::try_make_shared<tt::TryBuf>();
+        if (!nb || !nb->append(src, n)) return false;
+        buf = std::move(nb);
+        return true;
+    }
+    LONG try_peek_assign(const void *guest_src, size_t n)
+    {
+        if (!n) { buf.reset(); return JET_errSuccess; }
+        auto nb = tt::try_make_shared<tt::TryBuf>();
+        if (!nb) return JET_errOutOfMemory;
+        BYTE chunk[65536];
+        for (size_t off = 0; off < n; ) {
+            size_t take = n - off < sizeof(chunk) ? n - off : sizeof(chunk);
+            if (!tt_peek_copy(chunk, (const BYTE *)guest_src + off, take)) return JET_errInvalidParameter;
+            if (!nb->append(chunk, take)) return JET_errOutOfMemory;
+            off += take;
+        }
+        buf = std::move(nb);
+        return JET_errSuccess;
+    }
+    bool try_append(const void *src, size_t n)
+    {
+        if (!n) return true;
+        auto nb = tt::try_make_shared<tt::TryBuf>();
+        if (!nb) return false;
+        if (buf && buf->size() && !nb->append(buf->data(), buf->size())) return false;
+        if (!nb->append(src, n)) return false;
+        buf = std::move(nb);
+        return true;
+    }
+    bool try_overwrite(size_t off, const void *src, size_t n)
+    {
+        size_t old_sz = size();
+        size_t end = 0;
+        if (__builtin_add_overflow(off, n, &end)) return false;
+        auto nb = tt::try_make_shared<tt::TryBuf>();
+        if (!nb) return false;
+        size_t pre = off < old_sz ? off : old_sz;
+        if (pre && !nb->append(data(), pre)) return false;
+        if (off > old_sz) {
+            BYTE zeros[4096] = {};
+            size_t pad = off - old_sz;
+            while (pad > 0) {
+                size_t z = pad < sizeof(zeros) ? pad : sizeof(zeros);
+                if (!nb->append(zeros, z)) return false;
+                pad -= z;
+            }
+        }
+        if (n && !nb->append(src, n)) return false;
+        if (end < old_sz && !nb->append(data() + end, old_sz - end)) return false;
+        buf = std::move(nb);
+        return true;
+    }
+};
+
 struct ColumnDef {
     std::string name;
     ULONG columnid = 0;
@@ -278,14 +350,14 @@ struct ColumnDef {
     ULONG cbMax = 0;
     ULONG grbit = 0;
     bool  has_default = false;
-    std::vector<BYTE> default_val;
+    SharedBytes default_val;
 };
 
 struct RowData {
     ULONG id = 0;
     bool deleted = false;
-    std::map<ULONG, std::vector<BYTE>> values;
-    std::map<ULONG, std::vector<std::vector<BYTE>>> multi_values;
+    std::map<ULONG, SharedBytes> values;
+    std::map<ULONG, std::vector<SharedBytes>> multi_values;
 };
 
 struct IndexCol {
@@ -427,7 +499,7 @@ struct TxUndoEntry {
     size_t idx = 0;
     ULONG ulong_val = 0;
     bool flag = false;
-    std::vector<BYTE> bytes;
+    SharedBytes bytes;
     RowData old_row;
     IndexDef old_index;
     std::unique_ptr<TableData> old_table;
@@ -524,20 +596,31 @@ std::string wstr_to_utf8(const WCHAR *w)
     return std::string(u.c_str());
 }
 
-bool read_jet_wstr(const WCHAR *w, std::string &out, size_t max_chars = 1024)
+bool read_jet_wstr(const WCHAR *w, std::string &out, size_t = 0)
 {
     size_t n = 0;
-    if (!w || !tt_safe_cwcsnlen(w, max_chars, &n) || n >= max_chars) return false;
+    if (!w || !tt_peek_len(w, &n)) return false;
     if (n == 0) { out.clear(); return true; }
+    size_t bytes = 0;
+    if (!tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
     WCHAR stack_buf[256];
-    std::vector<WCHAR> heap_buf;
-    WCHAR *p = stack_buf;
+    tt::TryBuf heap_buf;
+    const WCHAR *p = stack_buf;
     if (n + 1 > 256) {
-        heap_buf.resize(n + 1);
-        p = heap_buf.data();
+        WCHAR z = 0;
+        BYTE chunk[65536];
+        for (size_t off = 0; off < bytes; ) {
+            size_t take = bytes - off < sizeof(chunk) ? bytes - off : sizeof(chunk);
+            if (!tt_peek_copy(chunk, (const BYTE *)w + off, take)) return false;
+            if (!heap_buf.append(chunk, take)) return false;
+            off += take;
+        }
+        if (!heap_buf.append(&z, sizeof(WCHAR))) return false;
+        p = reinterpret_cast<const WCHAR *>(heap_buf.data());
+    } else {
+        if (!tt_peek_copy(stack_buf, w, bytes)) return false;
+        stack_buf[n] = 0;
     }
-    if (!tt_peek_copy(p, w, n * sizeof(WCHAR))) return false;
-    p[n] = 0;
     out = wstr_to_utf8(p);
     return true;
 }
@@ -552,49 +635,74 @@ std::string db_key_for(const std::string &wpath, std::string *unix_path = nullpt
     return to_lower_ascii(u.empty() ? wpath : u);
 }
 
-void write_u32(std::vector<BYTE> &buf, uint32_t v)
+bool write_u32(tt::TryBuf &buf, uint32_t v)
 {
     BYTE b[4]; memcpy(b, &v, 4);
-    buf.insert(buf.end(), b, b + 4);
+    return buf.append(b, 4);
 }
-void write_u16(std::vector<BYTE> &buf, uint16_t v)
+bool write_u16(tt::TryBuf &buf, uint16_t v)
 {
     BYTE b[2]; memcpy(b, &v, 2);
-    buf.insert(buf.end(), b, b + 2);
+    return buf.append(b, 2);
 }
-void write_str(std::vector<BYTE> &buf, const std::string &s)
+bool write_str(tt::TryBuf &buf, const std::string &s)
 {
-    write_u32(buf, (uint32_t)s.size());
-    buf.insert(buf.end(), s.begin(), s.end());
+    if (s.size() > (size_t)UINT32_MAX) return false;
+    return write_u32(buf, (uint32_t)s.size()) && buf.append(s.data(), s.size());
 }
-bool read_u32(const BYTE *p, size_t len, size_t &off, uint32_t &out)
+bool fread_u32(FILE *f, uint32_t &out)
 {
-    if (off + 4 > len) return false;
-    memcpy(&out, p + off, 4);
-    off += 4;
+    BYTE b[4];
+    if (fread(b, 1, 4, f) != 4) return false;
+    memcpy(&out, b, 4);
     return true;
 }
-bool read_u16(const BYTE *p, size_t len, size_t &off, uint16_t &out)
+bool fread_u16(FILE *f, uint16_t &out)
 {
-    if (off + 2 > len) return false;
-    memcpy(&out, p + off, 2);
-    off += 2;
+    BYTE b[2];
+    if (fread(b, 1, 2, f) != 2) return false;
+    memcpy(&out, b, 2);
     return true;
 }
-bool read_str(const BYTE *p, size_t len, size_t &off, std::string &out)
+bool fread_str(FILE *f, uint64_t &rem, std::string &out)
 {
     uint32_t n = 0;
-    if (!read_u32(p, len, off, n) || n > len - off) return false;
-    out.assign((const char *)(p + off), n);
-    off += n;
+    if (rem < 4 || !fread_u32(f, n)) return false;
+    rem -= 4;
+    if (n > rem) return false;
+    rem -= n;
+    tt::TryBuf tb;
+    BYTE chunk[65536];
+    for (size_t left = n; left > 0; ) {
+        size_t take = left < sizeof(chunk) ? left : sizeof(chunk);
+        if (fread(chunk, 1, take, f) != take || !tb.append(chunk, take)) return false;
+        left -= take;
+    }
+    out.assign(tb.data(), tb.size());
     return true;
+}
+LONG fread_shared_bytes(FILE *f, uint64_t &rem, SharedBytes &out)
+{
+    uint32_t n = 0;
+    if (rem < 4 || !fread_u32(f, n)) return JET_errDatabaseCorrupted;
+    rem -= 4;
+    if (n > rem) return JET_errDatabaseCorrupted;
+    rem -= n;
+    if (!n) { out.clear(); return JET_errSuccess; }
+    auto nb = tt::try_make_shared<tt::TryBuf>();
+    if (!nb) return JET_errOutOfMemory;
+    BYTE chunk[65536];
+    for (size_t left = n; left > 0; ) {
+        size_t take = left < sizeof(chunk) ? left : sizeof(chunk);
+        if (fread(chunk, 1, take, f) != take) return JET_errDatabaseCorrupted;
+        if (!nb->append(chunk, take)) return JET_errOutOfMemory;
+        left -= take;
+    }
+    out.buf = std::move(nb);
+    return JET_errSuccess;
 }
 
 static const char ESE_MAGIC[8] = { 'T','T','E','S','E','0','1','\0' };
-
-/* One cap for save and load, so a database that was saved can always be attached again (the whole file is
- * read into memory). */
-static constexpr size_t kMaxDbFileBytes = (size_t)(TT_64 ? 1024 : 256) << 20;
 
 static LONG jet_err_from_errno(int e)
 {
@@ -739,52 +847,54 @@ template <class WriteFn>
     return JET_errSuccess;
 }
 
-[[nodiscard]] static LONG write_file_atomic(const std::string &path, const std::vector<BYTE> &data, bool excl = false, int *held = nullptr)
+[[nodiscard]] static LONG write_file_atomic(const std::string &path, const tt::TryBuf &data, bool excl = false, int *held = nullptr)
 {
     return write_file_atomic_fn(path, [&](int fd) -> int {
         return tt_write_all_fd(fd, data.data(), data.size()) ? 0 : errno;
     }, excl, held);
 }
 
-LONG serialize_database(const DatabaseData &db, std::vector<BYTE> &out)
+LONG serialize_database(const DatabaseData &db, tt::TryBuf &out)
 {
-    out.clear();
-    out.insert(out.end(), ESE_MAGIC, ESE_MAGIC + 8);
-    write_u32(out, (uint32_t)db.tables.size());
+    out = tt::TryBuf{};
+    if (!out.append(ESE_MAGIC, 8) || !write_u32(out, (uint32_t)db.tables.size()))
+        return JET_errOutOfMemory;
     for (const auto &kv : db.tables) {
         const TableData &t = kv.second;
-        write_str(out, t.name);
-        write_u32(out, t.next_colid);
-        write_u32(out, t.next_rowid);
-        write_u32(out, (uint32_t)t.columns.size());
+        if (!write_str(out, t.name) ||
+            !write_u32(out, t.next_colid) ||
+            !write_u32(out, t.next_rowid) ||
+            !write_u32(out, (uint32_t)t.columns.size()))
+            return JET_errOutOfMemory;
         for (const ColumnDef &c : t.columns) {
-            write_str(out, c.name);
-            write_u32(out, c.columnid);
-            write_u32(out, c.coltyp);
-            write_u16(out, c.wCountry);
-            write_u16(out, c.langid);
-            write_u16(out, c.cp);
-            write_u16(out, c.wCollate);
-            write_u32(out, c.cbMax);
-            write_u32(out, c.grbit);
-            out.push_back(c.has_default ? 1 : 0);
-            write_u32(out, (uint32_t)c.default_val.size());
-            out.insert(out.end(), c.default_val.begin(), c.default_val.end());
+            BYTE has_def = c.has_default ? 1 : 0;
+            if (!write_str(out, c.name) ||
+                !write_u32(out, c.columnid) ||
+                !write_u32(out, c.coltyp) ||
+                !write_u16(out, c.wCountry) ||
+                !write_u16(out, c.langid) ||
+                !write_u16(out, c.cp) ||
+                !write_u16(out, c.wCollate) ||
+                !write_u32(out, c.cbMax) ||
+                !write_u32(out, c.grbit) ||
+                !out.append(&has_def, 1) ||
+                !write_u32(out, (uint32_t)c.default_val.size()) ||
+                (c.default_val.size() && !out.append(c.default_val.data(), c.default_val.size())))
+                return JET_errOutOfMemory;
         }
-        write_u32(out, (uint32_t)t.live_row_count());
+        if (!write_u32(out, (uint32_t)t.live_row_count())) return JET_errOutOfMemory;
         for (const RowData &r : t.rows) {
             if (r.deleted) continue;
-            write_u32(out, r.id);
-            write_u32(out, (uint32_t)r.values.size());
+            if (!write_u32(out, r.id) || !write_u32(out, (uint32_t)r.values.size()))
+                return JET_errOutOfMemory;
             for (const auto &cv : r.values) {
-                write_u32(out, cv.first);
-                write_u32(out, (uint32_t)cv.second.size());
-                out.insert(out.end(), cv.second.begin(), cv.second.end());
+                if (!write_u32(out, cv.first) ||
+                    !write_u32(out, (uint32_t)cv.second.size()) ||
+                    (cv.second.size() && !out.append(cv.second.data(), cv.second.size())))
+                    return JET_errOutOfMemory;
             }
-            if (out.size() > kMaxDbFileBytes) return JET_errOutOfDatabaseSpace;
         }
     }
-    if (out.size() > kMaxDbFileBytes) return JET_errOutOfDatabaseSpace;
     return JET_errSuccess;
 }
 
@@ -792,7 +902,7 @@ struct PendingDbSave {
     EseRef<DatabaseData> db;
     EseRef<DbIoState> io;
     std::string path;
-    std::vector<BYTE> data;
+    tt::TryBuf data;
     uint64_t gen = 0;
 };
 
@@ -887,7 +997,7 @@ struct PendingDbSave {
 [[nodiscard]] LONG save_database_to_disk(DatabaseData &db, int *held)
 {
     if (db.unix_path.empty()) return JET_errSuccess;
-    std::vector<BYTE> out;
+    tt::TryBuf out;
     LONG err = serialize_database(db, out);
     if (err < 0) return err;
     err = write_file_atomic(db.unix_path, out, false, held);
@@ -907,82 +1017,65 @@ LONG load_database_from_disk(const std::string &unix_path, DatabaseData &db)
         close(fd);
         return JET_errFileAccessDenied;
     }
-    if (st.st_size < 12 || (uint64_t)st.st_size > kMaxDbFileBytes) {
+    if (st.st_size < 12) {
         close(fd);
         return JET_errDatabaseCorrupted;
     }
     FILE *f = fdopen(fd, "rb");
     if (!f) { close(fd); return JET_errFileAccessDenied; }
-    size_t sz = (size_t)st.st_size;
-    BYTE hdr[8];
-    if (fread(hdr, 1, 8, f) != 8) {
-        fclose(f);
-        return JET_errFileAccessDenied;
-    }
-    if (memcmp(hdr, ESE_MAGIC, 8) != 0) {
-        fclose(f);
-        return JET_errDatabaseCorrupted;
-    }
-    std::vector<BYTE> data(sz);
-    memcpy(data.data(), hdr, 8);
-    if (fread(data.data() + 8, 1, sz - 8, f) != sz - 8) {
-        fclose(f);
-        return JET_errFileAccessDenied;
-    }
-    fclose(f);
+    struct FileCloser { FILE *fp; ~FileCloser() { if (fp) fclose(fp); } } closer{ f };
 
-    size_t off = 8;
+    BYTE hdr[8];
+    if (fread(hdr, 1, 8, f) != 8) return JET_errFileAccessDenied;
+    if (memcmp(hdr, ESE_MAGIC, 8) != 0) return JET_errDatabaseCorrupted;
+
+    uint64_t rem = (uint64_t)st.st_size - 8;
     uint32_t ntables = 0;
-    if (!read_u32(data.data(), data.size(), off, ntables) || ntables > 100000)
-        return JET_errDatabaseCorrupted;
+    if (rem < 4 || !fread_u32(f, ntables)) return JET_errDatabaseCorrupted;
+    rem -= 4;
     db.tables.clear();
     for (uint32_t ti = 0; ti < ntables; ti++) {
         TableData t;
         uint32_t ncols = 0, nrows = 0;
-        if (!read_str(data.data(), data.size(), off, t.name) ||
-            !read_u32(data.data(), data.size(), off, t.next_colid) ||
-            !read_u32(data.data(), data.size(), off, t.next_rowid) ||
-            !read_u32(data.data(), data.size(), off, ncols) || ncols > 65536)
+        if (!fread_str(f, rem, t.name) || rem < 12 ||
+            !fread_u32(f, t.next_colid) || !fread_u32(f, t.next_rowid) || !fread_u32(f, ncols))
             return JET_errDatabaseCorrupted;
+        rem -= 12;
         for (uint32_t ci = 0; ci < ncols; ci++) {
             ColumnDef c;
-            uint32_t def_sz = 0;
-            if (!read_str(data.data(), data.size(), off, c.name) ||
-                !read_u32(data.data(), data.size(), off, c.columnid) ||
-                !read_u32(data.data(), data.size(), off, c.coltyp) ||
-                !read_u16(data.data(), data.size(), off, c.wCountry) ||
-                !read_u16(data.data(), data.size(), off, c.langid) ||
-                !read_u16(data.data(), data.size(), off, c.cp) ||
-                !read_u16(data.data(), data.size(), off, c.wCollate) ||
-                !read_u32(data.data(), data.size(), off, c.cbMax) ||
-                !read_u32(data.data(), data.size(), off, c.grbit) ||
-                off >= data.size())
+            BYTE has_def = 0;
+            if (!fread_str(f, rem, c.name) || rem < 25 ||
+                !fread_u32(f, c.columnid) || !fread_u32(f, c.coltyp) ||
+                !fread_u16(f, c.wCountry) || !fread_u16(f, c.langid) ||
+                !fread_u16(f, c.cp) || !fread_u16(f, c.wCollate) ||
+                !fread_u32(f, c.cbMax) || !fread_u32(f, c.grbit) ||
+                fread(&has_def, 1, 1, f) != 1)
                 return JET_errDatabaseCorrupted;
-            c.has_default = data[off++] != 0;
-            if (!read_u32(data.data(), data.size(), off, def_sz) || def_sz > data.size() - off)
-                return JET_errDatabaseCorrupted;
-            c.default_val.assign(data.data() + off, data.data() + off + def_sz);
-            off += def_sz;
+            rem -= 25;
+            c.has_default = has_def != 0;
+            LONG derr = fread_shared_bytes(f, rem, c.default_val);
+            if (derr < 0) return derr;
             if (c.columnid >= 256) t.next_tagged_colid = std::max(t.next_tagged_colid, c.columnid + 1);
             else if (c.columnid >= 128) t.next_var_colid = std::max(t.next_var_colid, c.columnid + 1);
             else if (c.columnid >= 1) t.next_fixed_colid = std::max(t.next_fixed_colid, c.columnid + 1);
             t.columns.push_back(std::move(c));
         }
-        if (!read_u32(data.data(), data.size(), off, nrows) || nrows > 10000000)
-            return JET_errDatabaseCorrupted;
+        if (rem < 4 || !fread_u32(f, nrows)) return JET_errDatabaseCorrupted;
+        rem -= 4;
         for (uint32_t ri = 0; ri < nrows; ri++) {
             RowData r;
             uint32_t nvals = 0;
-            if (!read_u32(data.data(), data.size(), off, r.id) ||
-                !read_u32(data.data(), data.size(), off, nvals) || nvals > 65536)
+            if (rem < 8 || !fread_u32(f, r.id) || !fread_u32(f, nvals))
                 return JET_errDatabaseCorrupted;
+            rem -= 8;
             for (uint32_t vi = 0; vi < nvals; vi++) {
-                uint32_t cid = 0, vsz = 0;
-                if (!read_u32(data.data(), data.size(), off, cid) ||
-                    !read_u32(data.data(), data.size(), off, vsz) || vsz > data.size() - off)
-                    return JET_errDatabaseCorrupted;
-                r.values[cid].assign(data.data() + off, data.data() + off + vsz);
-                off += vsz;
+                uint32_t cid = 0;
+                if (rem < 4 || !fread_u32(f, cid)) return JET_errDatabaseCorrupted;
+                rem -= 4;
+                SharedBytes sb;
+                LONG verr = fread_shared_bytes(f, rem, sb);
+                if (verr < 0) return verr;
+                r.values[cid] = std::move(sb);
             }
             t.rows.push_back(std::move(r));
         }
@@ -1069,7 +1162,7 @@ const IndexDef *active_index(const TableData &t, const EseCursor *cur)
     return nullptr;
 }
 
-const std::vector<BYTE> *row_col_val(const RowData &row, const ColumnDef *col)
+const SharedBytes *row_col_val(const RowData &row, const ColumnDef *col)
 {
     if (!col) return nullptr;
     auto it = row.values.find(col->columnid);
@@ -1672,7 +1765,7 @@ static WINAPI LONG tt_JetCreateDatabase2W(ULONG_PTR sesid, const WCHAR *szFilena
     bool mine = false;   /* attached to this instance already */
     if (!unix_path.empty()) {
         tt::ScopedLock io_lk(io->io_lock);
-        std::vector<BYTE> out;
+        tt::TryBuf out;
         if (serialize_database(*db, out) < 0)
             return JET_errFileAccessDenied;
         mine = io->held >= 0;
@@ -1982,8 +2075,6 @@ static WINAPI LONG tt_JetAddColumnW(ULONG_PTR sesid, ULONG_PTR tableid, const WC
         return JET_errInvalidParameter;
     if (pcolumnid && !tt_mem_writable(pcolumnid, sizeof(*pcolumnid)))
         return JET_errInvalidParameter;
-    if (cbDefault > (64u << 20))
-        return JET_errInvalidBufferSize;
     if (cbDefault && (!pvDefault || !tt_mem_readable(pvDefault, cbDefault)))
         return JET_errInvalidParameter;
     if (!szColumnName) return JET_errInvalidName;
@@ -1995,13 +2086,12 @@ static WINAPI LONG tt_JetAddColumnW(ULONG_PTR sesid, ULONG_PTR tableid, const WC
     if (!valid_coltyp(cdef.coltyp))
         return JET_errInvalidColumnType;
     std::string cname;
-    if (!read_jet_wstr(szColumnName, cname, 1024)) return JET_errInvalidParameter;
+    if (!read_jet_wstr(szColumnName, cname)) return JET_errInvalidParameter;
     if (cname.empty()) return JET_errInvalidName;
-    std::vector<BYTE> def_bytes;
+    SharedBytes def_bytes;
     if (pvDefault && cbDefault) {
-        def_bytes.resize(cbDefault);
-        if (!tt_peek_copy(def_bytes.data(), pvDefault, cbDefault))
-            return JET_errInvalidParameter;
+        LONG perr = def_bytes.try_peek_assign(pvDefault, cbDefault);
+        if (perr < 0) return perr;
     }
 
     std::vector<PendingDbSave> saves;
@@ -2411,10 +2501,13 @@ static WINAPI LONG tt_JetSetColumn(ULONG_PTR sesid, ULONG_PTR tableid, ULONG col
         ib_lv = psetinfo->ibLongValue;
         itag = psetinfo->itagSequence;
     }
-    constexpr uint64_t MAX_COL_SIZE = 64ull * 1024 * 1024;
-    std::vector<BYTE> in_data;
-    if (cbData && cbData <= MAX_COL_SIZE)
-        in_data.assign((const BYTE *)pvData, (const BYTE *)pvData + cbData);
+    /* Windows ESE Long Value spec limit is 2 GiB - 1 (0x7FFFFFFF). */
+    constexpr uint64_t ESE_LV_MAX_BYTES = 0x7FFFFFFFull;
+    SharedBytes in_data;
+    if (cbData && cbData <= ESE_LV_MAX_BYTES) {
+        LONG perr = in_data.try_peek_assign(pvData, cbData);
+        if (perr < 0) return perr;
+    }
     tt::ScopedLock lk(g_ese_lock);
     EseInstance *inst = nullptr;
     EseSession *ses = find_session(sesid, &inst);
@@ -2430,9 +2523,9 @@ static WINAPI LONG tt_JetSetColumn(ULONG_PTR sesid, ULONG_PTR tableid, ULONG col
     ColumnDef *col = find_col_by_id(*t, columnid);
     if (!col) return JET_errColumnNotFound;
 
-    if (cbData > MAX_COL_SIZE) return JET_errInvalidBufferSize;
+    if (cbData > ESE_LV_MAX_BYTES) return JET_errInvalidBufferSize;
     if (grbit & JET_bitSetOverwriteLV_) {
-        if ((uint64_t)ib_lv + (uint64_t)cbData > MAX_COL_SIZE)
+        if ((uint64_t)ib_lv + (uint64_t)cbData > ESE_LV_MAX_BYTES)
             return JET_errInvalidBufferSize;
     }
     bool is_lv = (col->coltyp == JET_coltypLongBinary_ || col->coltyp == JET_coltypLongText_);
@@ -2458,8 +2551,12 @@ static WINAPI LONG tt_JetSetColumn(ULONG_PTR sesid, ULONG_PTR tableid, ULONG col
             else cur->update_buf.values[columnid] = mv[0];
             return JET_errSuccess;
         }
-        std::vector<BYTE> val;
-        if (eff_cb) val.assign(in_data.begin(), in_data.begin() + eff_cb);
+        SharedBytes val;
+        if (eff_cb == cbData) {
+            val = in_data;
+        } else if (eff_cb) {
+            if (!val.try_assign(in_data.data(), eff_cb)) return JET_errOutOfMemory;
+        }
         if (itag == 0 || itag > mv.size()) mv.push_back(std::move(val));
         else mv[itag - 1] = std::move(val);
         cur->update_buf.values[columnid] = mv[0];
@@ -2474,18 +2571,17 @@ static WINAPI LONG tt_JetSetColumn(ULONG_PTR sesid, ULONG_PTR tableid, ULONG col
         }
         return JET_errSuccess;
     }
-    const BYTE *src = in_data.data();
     auto &dst = cur->update_buf.values[columnid];
     if (grbit & JET_bitSetAppendLV_) {
-        if ((uint64_t)dst.size() + (uint64_t)eff_cb > MAX_COL_SIZE)
+        if ((uint64_t)dst.size() + (uint64_t)eff_cb > ESE_LV_MAX_BYTES)
             return JET_errInvalidBufferSize;
-        dst.insert(dst.end(), src, src + eff_cb);
+        if (!dst.try_append(in_data.data(), eff_cb)) return JET_errOutOfMemory;
     } else if (grbit & JET_bitSetOverwriteLV_) {
-        uint64_t end = (uint64_t)ib_lv + (uint64_t)eff_cb;
-        if (end > dst.size()) dst.resize((size_t)end);
-        memcpy(dst.data() + ib_lv, src, eff_cb);
+        if (!dst.try_overwrite(ib_lv, in_data.data(), eff_cb)) return JET_errOutOfMemory;
+    } else if (eff_cb == cbData) {
+        dst = std::move(in_data);
     } else {
-        dst.assign(src, src + eff_cb);
+        if (!dst.try_assign(in_data.data(), eff_cb)) return JET_errOutOfMemory;
     }
     return warn;
 }
@@ -2799,7 +2895,7 @@ static WINAPI LONG tt_JetRetrieveColumn(ULONG_PTR sesid, ULONG_PTR tableid, ULON
             row = &t->rows[(size_t)cur->row_index];
         }
 
-        const std::vector<BYTE> *val = nullptr;
+        const SharedBytes *val = nullptr;
         if (col->grbit & JET_bitColumnMultiValued_) {
             auto mit = row->multi_values.find(columnid);
             if (mit != row->multi_values.end() && itag >= 1 && itag <= mit->second.size()) {
@@ -2976,17 +3072,17 @@ static WINAPI LONG tt_JetGetTableColumnInfoW(ULONG_PTR sesid, ULONG_PTR tableid,
 
             auto push_u32 = [](RowData &r, ULONG cid, ULONG v) {
                 BYTE b[4]; memcpy(b, &v, 4);
-                r.values[cid].assign(b, b + 4);
+                (void)r.values[cid].try_assign(b, 4);
             };
             auto push_u16 = [](RowData &r, ULONG cid, WORD v) {
                 BYTE b[2]; memcpy(b, &v, 2);
-                r.values[cid].assign(b, b + 2);
+                (void)r.values[cid].try_assign(b, 2);
             };
             auto push_ws = [](RowData &r, ULONG cid, const std::string &s) {
                 WCHAR *w = tt_a2w(s.c_str(), -1, 65001);
                 if (w) {
                     size_t bytes = tt_wcslen(w) * sizeof(WCHAR);
-                    r.values[cid].assign((const BYTE *)w, (const BYTE *)w + bytes);
+                    (void)r.values[cid].try_assign(w, bytes);
                     free(w);
                 }
             };
@@ -3685,11 +3781,13 @@ static WINAPI LONG tt_JetSetColumnDefaultValueW(ULONG_PTR sesid, ULONG dbid, con
     if (!read_jet_wstr(szTableName, tbl_s) || !read_jet_wstr(szColumnName, col_s))
         return JET_errInvalidParameter;
     if (cbData && (!pvData || !tt_mem_readable(pvData, cbData))) return JET_errInvalidParameter;
-    if (cbData > (64u << 20)) return JET_errInvalidBufferSize;
     std::string tk = to_lower_ascii(tbl_s);
     std::string ck = to_lower_ascii(col_s);
-    std::vector<BYTE> def_bytes;
-    if (cbData) def_bytes.assign((const BYTE *)pvData, (const BYTE *)pvData + cbData);
+    SharedBytes def_bytes;
+    if (cbData) {
+        LONG perr = def_bytes.try_peek_assign(pvData, cbData);
+        if (perr < 0) return perr;
+    }
     tt::ScopedLock lk(g_ese_lock);
     EseInstance *inst = nullptr;
     EseSession *s = find_session(sesid, &inst);
@@ -4039,8 +4137,7 @@ static WINAPI LONG tt_JetOpenTempTable3(ULONG_PTR sesid, const JET_COLUMNDEF_ *p
     (void)pidxunicode; (void)grbit;
     if (!ptableid || !tt_mem_writable(ptableid, sizeof(ULONG_PTR))) return JET_errInvalidParameter;
     *ptableid = 0;
-    if (ccolumn > 65536u) return JET_errInvalidParameter;
-    std::vector<JET_COLUMNDEF_> defs;
+    tt::TryBuf defs_tb, cids_tb;
     if (ccolumn) {
         size_t def_bytes = 0, id_bytes = 0;
         if (!prgcolumndef || !prgcolumnid ||
@@ -4048,10 +4145,16 @@ static WINAPI LONG tt_JetOpenTempTable3(ULONG_PTR sesid, const JET_COLUMNDEF_ *p
             !tt::checked_mul((size_t)ccolumn, sizeof(ULONG), &id_bytes) ||
             !tt_mem_readable(prgcolumndef, def_bytes) ||
             !tt_mem_writable(prgcolumnid, id_bytes)) return JET_errInvalidParameter;
-        defs.assign(prgcolumndef, prgcolumndef + ccolumn);
+        BYTE chunk[65536];
+        for (size_t off = 0; off < def_bytes; ) {
+            size_t take = def_bytes - off < sizeof(chunk) ? def_bytes - off : sizeof(chunk);
+            if (!tt_peek_copy(chunk, (const BYTE *)prgcolumndef + off, take)) return JET_errInvalidParameter;
+            if (!defs_tb.append(chunk, take)) return JET_errOutOfMemory;
+            off += take;
+        }
     }
+    const auto *defs = ccolumn ? reinterpret_cast<const JET_COLUMNDEF_ *>(defs_tb.data()) : nullptr;
     ULONG_PTR h = 0;
-    std::vector<ULONG> out_cids(ccolumn);
     {
         tt::ScopedLock lk(g_ese_lock);
         if (!find_session(sesid)) return JET_errInvalidSesid;
@@ -4072,13 +4175,17 @@ static WINAPI LONG tt_JetOpenTempTable3(ULONG_PTR sesid, const JET_COLUMNDEF_ *p
             cd.wCollate = defs[i].wCollate;
             cd.cbMax = defs[i].cbMax;
             cd.grbit = defs[i].grbit;
-            out_cids[i] = cd.columnid;
+            if (!cids_tb.append(&cd.columnid, sizeof(ULONG))) return JET_errOutOfMemory;
             tmp->temp_table.columns.push_back(std::move(cd));
         }
         h = tmp->handle;
         g_cursors[h] = std::move(tmp);
     }
-    if (ccolumn) memcpy(prgcolumnid, out_cids.data(), ccolumn * sizeof(ULONG));
+    if (ccolumn && !tt_poke_copy(prgcolumnid, cids_tb.data(), cids_tb.size())) {
+        tt::ScopedLock lk(g_ese_lock);
+        g_cursors.erase(h);
+        return JET_errInvalidParameter;
+    }
     *ptableid = h;
     return JET_errSuccess;
 }
@@ -4231,7 +4338,7 @@ static WINAPI LONG tt_JetEscrowUpdate(ULONG_PTR sesid, ULONG_PTR tableid, ULONG 
         LONG next = cur_val + delta;
         BYTE b[4]; memcpy(b, &next, 4);
         uint64_t prev_gen = t->gen;
-        row.values[columnid].assign(b, b + 4);
+        if (!row.values[columnid].try_assign(b, 4)) return JET_errOutOfMemory;
         t->gen++;
         index_on_row_replace(*t, prev_gen, row_idx);
         if (db) db->dirty = true;

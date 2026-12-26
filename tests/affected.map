@@ -16210,3 +16210,11 @@ src/wmi.cpp                          ^test_h18_comwrt_1440\b
 src/winrt_classes_ext.cpp            ^test_h18_comwrt_1440\b
 src/webservices_channel.cpp          ^test_h18_comwrt_1440\b
 tests/test_h18_comwrt_1440.c         ^test_h18_comwrt_1440\b
+# test_h18_seccry_1440: Hunt-18 Slice 5 Security/Crypto/ESENT (H18E-1/5/12)
+src/esent.cpp                        ^test_h18_seccry_1440\b
+src/advapi32_lsa_efs_safer.cpp       ^test_h18_seccry_1440\b
+src/crypto_ncrypt.inc                ^test_h18_seccry_1440\b
+src/crypt_message.cpp                ^test_h18_seccry_1440\b
+src/cryptxml.cpp                     ^test_h18_seccry_1440\b
+src/advapi32_sec_audit_ext.cpp       ^test_h18_seccry_1440\b
+tests/test_h18_seccry_1440.c         ^test_h18_seccry_1440\b

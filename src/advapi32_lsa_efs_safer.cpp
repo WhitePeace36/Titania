@@ -43,7 +43,10 @@
 #include "util/file_save.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -119,7 +122,7 @@ constexpr DWORD WRITE_DAC_                   = 0x00040000u;
 constexpr DWORD WRITE_OWNER_                 = 0x00080000u;
 constexpr DWORD ACCESS_SYSTEM_SECURITY_      = 0x01000000u;
 
-constexpr size_t MAX_PATH_CHARS_             = 32768;
+constexpr size_t MAX_PATH_CHARS_             = 0; /* unused; kept 0 while call sites ignore cap */
 
 struct SaveLastError {
     DWORD saved;
@@ -382,8 +385,42 @@ static bool read_lsa_us(const LSA_US_ *us_in, std::u16string &out, bool allow_em
     return read_lsa_us_val(u, out, allow_empty, st_out);
 }
 
-static bool safe_read_wstr(const WCHAR *s, size_t max_chars, std::u16string &out) { return tt_read_guest_wstr(s, out, max_chars); }
-static bool safe_read_astr(const char *s, size_t max_chars, std::string &out) { return tt_read_guest_astr(s, out, max_chars); }
+static bool safe_read_wstr(const WCHAR *s, size_t, std::u16string &out)
+{
+    out.clear();
+    if (!s) return false;
+    size_t len = 0;
+    if (!tt_peek_len(s, &len)) return false;
+    if (!len) return true;
+    size_t bytes = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    out.resize(len);
+    if (!tt_peek_copy(&out[0], s, bytes)) { out.clear(); return false; }
+    return true;
+}
+static bool safe_read_astr(const char *s, size_t, std::string &out)
+{
+    out.clear();
+    if (!s) return false;
+    size_t len = 0;
+    if (!tt_peek_len(s, &len)) return false;
+    if (!len) return true;
+    out.resize(len);
+    if (!tt_peek_copy(&out[0], s, len)) { out.clear(); return false; }
+    return true;
+}
+static int peek_guest_trybuf(const void *src, size_t n, tt::TryBuf &out)
+{
+    out = tt::TryBuf{};
+    BYTE chunk[65536];
+    for (size_t off = 0; off < n; ) {
+        size_t take = n - off < sizeof(chunk) ? n - off : sizeof(chunk);
+        if (!tt_peek_copy(chunk, (const BYTE *)src + off, take)) { out = tt::TryBuf{}; return -1; }
+        if (!out.append(chunk, take)) { out = tt::TryBuf{}; return -2; }
+        off += take;
+    }
+    return 0;
+}
 
 static LSA_US_ *alloc_lsa_us(const std::u16string &s)
 {
@@ -573,7 +610,7 @@ struct stored_ft_record {
     DWORD   dom_sid_len = 0;
     std::u16string dns_name;
     std::u16string netbios_name;
-    std::vector<BYTE> bin_data;
+    std::shared_ptr<tt::TryBuf> bin_data;
 };
 std::map<std::u16string, std::vector<stored_ft_record>> g_forest_trusts;
 
@@ -622,9 +659,15 @@ HANDLE g_safer_custom_root = nullptr;
 
 /* EFS user encryption key cache */
 pthread_mutex_t g_efs3_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<BYTE> g_efs_user_cert_blob;
+tt::TryBuf g_efs_user_cert_blob;
 sid_buf g_efs_user_sid{};
 bool g_efs_has_user_key = false;
+
+static void wipe_trybuf(tt::TryBuf &b)
+{
+    if (b.size()) explicit_bzero(const_cast<char *>(b.data()), b.size());
+    b = tt::TryBuf{};
+}
 
 static std::vector<BYTE> make_default_lsa_sd()
 {
@@ -837,17 +880,23 @@ static WINAPI LONG tt_LsaAddPrivilegesToAccount(HANDLE acct_h, void *privileges)
     if (!tt_probe_read_range(privileges, sizeof(PRIVILEGE_SET_HDR_), &pst)) return (LONG)pst;
     PRIVILEGE_SET_HDR_ hdr{};
     memcpy(&hdr, privileges, sizeof(hdr));
-    if (hdr.PrivilegeCount > 4096) return ST_INVALID_PARAMETER_;
-    size_t entries_bytes = (size_t)hdr.PrivilegeCount * sizeof(LUID_AND_ATTRS_);
+    size_t entries_bytes = 0;
+    if (!tt::checked_mul((size_t)hdr.PrivilegeCount, sizeof(LUID_AND_ATTRS_), &entries_bytes))
+        return ST_INVALID_PARAMETER_;
     if (entries_bytes > 0 && !tt_probe_read_range((const BYTE *)privileges + sizeof(PRIVILEGE_SET_HDR_), entries_bytes, &pst))
         return (LONG)pst;
 
-    std::vector<LUID_AND_ATTRS_> incoming(hdr.PrivilegeCount);
-    if (entries_bytes > 0)
-        memcpy(incoming.data(), (const BYTE *)privileges + sizeof(PRIVILEGE_SET_HDR_), entries_bytes);
+    tt::TryBuf incoming_tb;
+    if (entries_bytes > 0) {
+        int pr = peek_guest_trybuf((const BYTE *)privileges + sizeof(PRIVILEGE_SET_HDR_), entries_bytes, incoming_tb);
+        if (pr == -1) return ST_ACCESS_VIOLATION_;
+        if (pr == -2) return ST_NO_MEMORY_;
+    }
+    const auto *incoming = reinterpret_cast<const LUID_AND_ATTRS_ *>(incoming_tb.data());
 
     tt::ScopedLock lk(g_lsa3_lock);
-    for (const auto &in_p : incoming) {
+    for (ULONG idx = 0; idx < hdr.PrivilegeCount; idx++) {
+        const auto &in_p = incoming[idx];
         bool updated = false;
         for (auto &cur : rec->privileges) {
             if (cur.Luid.lo == in_p.Luid.lo && cur.Luid.hi == in_p.Luid.hi) {
@@ -879,22 +928,27 @@ static WINAPI LONG tt_LsaRemovePrivilegesFromAccount(HANDLE acct_h, BOOLEAN all_
     if (!tt_probe_read_range(privileges, sizeof(PRIVILEGE_SET_HDR_), &pst)) return (LONG)pst;
     PRIVILEGE_SET_HDR_ hdr{};
     memcpy(&hdr, privileges, sizeof(hdr));
-    if (hdr.PrivilegeCount > 4096) return ST_INVALID_PARAMETER_;
-    size_t entries_bytes = (size_t)hdr.PrivilegeCount * sizeof(LUID_AND_ATTRS_);
+    size_t entries_bytes = 0;
+    if (!tt::checked_mul((size_t)hdr.PrivilegeCount, sizeof(LUID_AND_ATTRS_), &entries_bytes))
+        return ST_INVALID_PARAMETER_;
     if (entries_bytes > 0 && !tt_probe_read_range((const BYTE *)privileges + sizeof(PRIVILEGE_SET_HDR_), entries_bytes, &pst))
         return (LONG)pst;
 
-    std::vector<LUID_AND_ATTRS_> drop(hdr.PrivilegeCount);
-    if (entries_bytes > 0)
-        memcpy(drop.data(), (const BYTE *)privileges + sizeof(PRIVILEGE_SET_HDR_), entries_bytes);
+    tt::TryBuf drop_tb;
+    if (entries_bytes > 0) {
+        int pr = peek_guest_trybuf((const BYTE *)privileges + sizeof(PRIVILEGE_SET_HDR_), entries_bytes, drop_tb);
+        if (pr == -1) return ST_ACCESS_VIOLATION_;
+        if (pr == -2) return ST_NO_MEMORY_;
+    }
+    const auto *drop = reinterpret_cast<const LUID_AND_ATTRS_ *>(drop_tb.data());
 
     tt::ScopedLock lk(g_lsa3_lock);
     std::vector<LUID_AND_ATTRS_> kept;
     kept.reserve(rec->privileges.size());
     for (const auto &cur : rec->privileges) {
         bool rm = false;
-        for (const auto &d : drop) {
-            if (cur.Luid.lo == d.Luid.lo && cur.Luid.hi == d.Luid.hi) { rm = true; break; }
+        for (ULONG idx = 0; idx < hdr.PrivilegeCount; idx++) {
+            if (cur.Luid.lo == drop[idx].Luid.lo && cur.Luid.hi == drop[idx].Luid.hi) { rm = true; break; }
         }
         if (!rm) kept.push_back(cur);
     }
@@ -1346,7 +1400,7 @@ static WINAPI LONG tt_LsaQueryForestTrustInformation(HANDLE pol, LSA_US_ *td_nam
             total += align8(r.dom_sid_len) + align8((r.dns_name.size() + 1) * sizeof(WCHAR)) +
                      align8((r.netbios_name.size() + 1) * sizeof(WCHAR));
         } else if (r.type == 3) {
-            total += align8(r.bin_data.size());
+            total += align8(r.bin_data ? r.bin_data->size() : 0);
         }
     }
     BYTE *blk = (BYTE *)tt_heap_alloc(total, true);
@@ -1387,11 +1441,12 @@ static WINAPI LONG tt_LsaQueryForestTrustInformation(HANDLE pol, LSA_US_ *td_nam
             put_u16(recs[i].dns_name, rec->ForestTrustData.DomainInfo.DnsName);
             put_u16(recs[i].netbios_name, rec->ForestTrustData.DomainInfo.NetbiosName);
         } else if (recs[i].type == 3) {
-            rec->ForestTrustData.Data.Length = (ULONG)recs[i].bin_data.size();
-            if (!recs[i].bin_data.empty()) {
-                memcpy(p, recs[i].bin_data.data(), recs[i].bin_data.size());
+            size_t bsz = recs[i].bin_data ? recs[i].bin_data->size() : 0;
+            rec->ForestTrustData.Data.Length = (ULONG)bsz;
+            if (bsz > 0) {
+                memcpy(p, recs[i].bin_data->data(), bsz);
                 rec->ForestTrustData.Data.Buffer = p;
-                p += align8(recs[i].bin_data.size());
+                p += align8(bsz);
             }
         }
     }
@@ -1418,16 +1473,16 @@ static WINAPI LONG tt_LsaSetForestTrustInformation(HANDLE pol, LSA_US_ *td_name,
 
     LSA_FT_INFO_ hdr{};
     memcpy(&hdr, ft_info_in, sizeof(hdr));
-    if (hdr.RecordCount > 4000u) return ST_INVALID_PARAMETER_;
-    if (hdr.RecordCount > 0 && !hdr.Entries) return ST_INVALID_PARAMETER_;
-    if (hdr.RecordCount > 0 && !tt_probe_read_range(hdr.Entries, (size_t)hdr.RecordCount * sizeof(LSA_FT_RECORD_ *), &pst))
-        return (LONG)pst;
+    size_t ent_bytes = 0;
+    if (hdr.RecordCount > 0 && (!hdr.Entries ||
+                                !tt::checked_mul((size_t)hdr.RecordCount, sizeof(LSA_FT_RECORD_ *), &ent_bytes) ||
+                                !tt_probe_read_range(hdr.Entries, ent_bytes, &pst)))
+        return hdr.Entries && !pst ? ST_INVALID_PARAMETER_ : (pst ? (LONG)pst : ST_INVALID_PARAMETER_);
 
     std::u16string canon_key;
     if (!lsa_td_exists_by_name(nm, &canon_key)) return ST_OBJECT_NAME_NOT_FOUND_;
 
     std::vector<stored_ft_record> parsed;
-    parsed.reserve(hdr.RecordCount);
     for (ULONG i = 0; i < hdr.RecordCount; i++) {
         LSA_FT_RECORD_ *rp = nullptr;
         memcpy(&rp, hdr.Entries + i, sizeof(rp));
@@ -1449,13 +1504,16 @@ static WINAPI LONG tt_LsaSetForestTrustInformation(HANDLE pol, LSA_US_ *td_name,
             if (!read_lsa_us_val(r.ForestTrustData.DomainInfo.DnsName, s.dns_name, true, &st)) return st;
             if (!read_lsa_us_val(r.ForestTrustData.DomainInfo.NetbiosName, s.netbios_name, true, &st)) return st;
         } else if (r.ForestTrustType == 3) {
-            if (r.ForestTrustData.Data.Length > 128u * 1024u) return ST_INVALID_PARAMETER_;
             if (r.ForestTrustData.Data.Length > 0) {
                 if (!r.ForestTrustData.Data.Buffer) return ST_INVALID_PARAMETER_;
                 if (!tt_probe_read_range(r.ForestTrustData.Data.Buffer, r.ForestTrustData.Data.Length, &pst))
                     return (LONG)pst;
-                s.bin_data.resize(r.ForestTrustData.Data.Length);
-                memcpy(s.bin_data.data(), r.ForestTrustData.Data.Buffer, r.ForestTrustData.Data.Length);
+                auto tb = tt::try_make_shared<tt::TryBuf>();
+                if (!tb) return ST_NO_MEMORY_;
+                int pr = peek_guest_trybuf(r.ForestTrustData.Data.Buffer, r.ForestTrustData.Data.Length, *tb);
+                if (pr == -1) return ST_ACCESS_VIOLATION_;
+                if (pr == -2) return ST_NO_MEMORY_;
+                s.bin_data = std::move(tb);
             }
         } else {
             return ST_INVALID_PARAMETER_;
@@ -1474,15 +1532,15 @@ static WINAPI LONG tt_LsaSetCAPs(LSA_US_ *cap_dns, ULONG count, ULONG flags)
 {
     SaveLastError save_le;
     if (flags & ~0x1u /* LSASETCAPS_VALID_FLAG_MASK */) return ST_INVALID_PARAMETER_;
-    if (count > 1024u) return ST_INVALID_PARAMETER_;
     if (count > 0 && !cap_dns) return ST_INVALID_PARAMETER_;
 
     NTSTATUS pst = 0;
-    if (count > 0 && !tt_probe_read_range(cap_dns, (size_t)count * sizeof(LSA_US_), &pst))
-        return (LONG)pst;
+    size_t cap_bytes = 0;
+    if (count > 0 && (!tt::checked_mul((size_t)count, sizeof(LSA_US_), &cap_bytes) ||
+                      !tt_probe_read_range(cap_dns, cap_bytes, &pst)))
+        return pst ? (LONG)pst : ST_INVALID_PARAMETER_;
 
     std::vector<cap_entry> next;
-    next.reserve(count);
     for (ULONG i = 0; i < count; i++) {
         std::u16string dn;
         LONG st = 0;
@@ -2443,9 +2501,7 @@ static WINAPI DWORD tt_FlushEfsCache(const WCHAR *server_name)
         if (!safe_read_wstr(server_name, 513, srv)) return ERR_INVALID_PARAMETER_;
     }
     tt::ScopedLock lk(g_efs3_lock);
-    if (!g_efs_user_cert_blob.empty())
-        explicit_bzero(g_efs_user_cert_blob.data(), g_efs_user_cert_blob.size());
-    g_efs_user_cert_blob.clear();
+    wipe_trybuf(g_efs_user_cert_blob);
     g_efs_has_user_key = false;
     return ERR_SUCCESS_;
 }
@@ -2577,9 +2633,7 @@ static WINAPI DWORD tt_SetUserFileEncryptionKey(void *enc_cert)
     SaveLastError save_le;
     if (!enc_cert) {
         tt::ScopedLock lk(g_efs3_lock);
-        if (!g_efs_user_cert_blob.empty())
-            explicit_bzero(g_efs_user_cert_blob.data(), g_efs_user_cert_blob.size());
-        g_efs_user_cert_blob.clear();
+        wipe_trybuf(g_efs_user_cert_blob);
         g_efs_user_sid = user_sid();
         g_efs_has_user_key = true;
         return ERR_SUCCESS_;
@@ -2591,7 +2645,7 @@ static WINAPI DWORD tt_SetUserFileEncryptionKey(void *enc_cert)
     if (!tt_mem_readable(c.pCertBlob, sizeof(EFS_CERT_BLOB_))) return ERR_NOACCESS_;
     EFS_CERT_BLOB_ cb{};
     memcpy(&cb, c.pCertBlob, sizeof(cb));
-    if (cb.cbData == 0 || cb.cbData > 256u * 1024u || !cb.pbData) return ERR_INVALID_PARAMETER_;
+    if (cb.cbData == 0 || !cb.pbData) return ERR_INVALID_PARAMETER_;
     if (!tt_mem_readable(cb.pbData, cb.cbData)) return ERR_NOACCESS_;
 
     sid_buf sb = user_sid();
@@ -2600,9 +2654,12 @@ static WINAPI DWORD tt_SetUserFileEncryptionKey(void *enc_cert)
         if (!sid_copy(sb, c.pUserSid, &pst)) return pst ? ERR_NOACCESS_ : ERR_INVALID_PARAMETER_;
     }
 
-    std::vector<BYTE> blob(cb.cbData);
-    memcpy(blob.data(), cb.pbData, cb.cbData);
+    tt::TryBuf blob;
+    int pr = peek_guest_trybuf(cb.pbData, cb.cbData, blob);
+    if (pr == -1) return ERR_NOACCESS_;
+    if (pr == -2) return ERR_NOT_ENOUGH_MEMORY_;
     tt::ScopedLock lk(g_efs3_lock);
+    wipe_trybuf(g_efs_user_cert_blob);
     g_efs_user_cert_blob = std::move(blob);
     g_efs_user_sid = sb;
     g_efs_has_user_key = true;

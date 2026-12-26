@@ -18,9 +18,12 @@
 #include "titania.h"
 #include "com.h"
 #include "util/base64.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/str_conv.h"
 #include "util/k32_alloc.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include "util/code_ptr.h"
@@ -106,10 +109,6 @@ constexpr DWORD CRYPT_XML_SIGN_ADD_KEYVALUE_         = 0x00000001;
 constexpr DWORD CRYPT_XML_TRANSFORM_ON_STREAM_       = 0x00000001;
 constexpr DWORD CRYPT_XML_TRANSFORM_ON_NODESET_      = 0x00000002;
 constexpr DWORD CERT_NCRYPT_KEY_SPEC_                = 0xFFFFFFFFu;
-
-constexpr ULONG MAX_XML_BYTES_DEFAULT                = 16u * 1024u * 1024u;
-constexpr ULONG MAX_SIGNATURES_DEFAULT               = 64u;
-constexpr ULONG MAX_TRANSFORMS_PER_REF               = 32u;
 
 /* ---- Windows SDK ABI structures ---- */
 
@@ -869,7 +868,7 @@ EVP_PKEY *pkey_from_bcrypt_handle(BCRYPT_KEY_HANDLE_ hKey)
 
     auto try_export = [&](const WCHAR *blob_type, std::vector<BYTE> &buf) -> bool {
         ULONG need = 0;
-        if (bc.export_key(hKey, nullptr, blob_type, nullptr, 0, &need, 0) != 0 || need < 8 || need > 65536)
+        if (bc.export_key(hKey, nullptr, blob_type, nullptr, 0, &need, 0) != 0 || need < 8)
             return false;
         buf.resize(need);
         ULONG got = 0;
@@ -1133,7 +1132,7 @@ struct SigState {
     std::vector<std::string>                        obj_xml_utf8;
 
     std::string       sig_id_utf8;
-    std::vector<BYTE> hmac_secret;
+    tt::TryBuf        hmac_secret;
     ULONG             hmac_output_bits = 0;
     std::string       encoded_xml_utf8;
 
@@ -1143,7 +1142,7 @@ struct SigState {
 
     ~SigState()
     {
-        if (!hmac_secret.empty()) explicit_bzero(hmac_secret.data(), hmac_secret.size());
+        if (hmac_secret.size()) explicit_bzero(const_cast<char *>(hmac_secret.data()), hmac_secret.size());
         if (embedded_pkey) EVP_PKEY_free(embedded_pkey);
         BcryptFns bc = get_bcrypt();
         if (bcrypt_key && bc.destroy_key) bc.destroy_key(bcrypt_key);
@@ -1527,8 +1526,6 @@ HRESULT parse_signature_node(xmlNodePtr sig_node, SigState &ss, Arena &arena)
                 if (tf->type != XML_ELEMENT_NODE) continue;
                 if (!is_elem(tf, NS_XMLDSIG, "Transform"))
                     return HR_CRYPT_XML_E_UNEXPECTED_XML;
-                if (rs->transforms.size() >= MAX_TRANSFORMS_PER_REF)
-                    return HR_CRYPT_XML_E_TOO_MANY_TRANSFORMS;
                 std::string turi = get_prop_str(tf, "Algorithm");
                 if (turi.empty()) return HR_CRYPT_XML_E_UNEXPECTED_XML;
                 rs->transforms.push_back({ turi, parse_inclusive_prefixes(tf) });
@@ -1596,7 +1593,7 @@ void collect_signatures(xmlNodePtr cur, std::vector<xmlNodePtr> &out, ULONG max_
     for (xmlNodePtr n = cur; n; n = n->next) {
         if (n->type == XML_ELEMENT_NODE) {
             if (is_elem(n, NS_XMLDSIG, "Signature")) {
-                if (out.size() >= max_sigs) { overflow = true; return; }
+                if (max_sigs && out.size() >= max_sigs) { overflow = true; return; }
                 out.push_back(n);
                 /* Do not recurse into a Signature looking for nested Signature unless inside Object */
                 for (xmlNodePtr c = n->children; c; c = c->next)
@@ -1671,12 +1668,12 @@ HRESULT apply_reference_transforms(xmlDocPtr doc, xmlNodePtr target, xmlNodePtr 
                 octet_mode = true;
             } else {
                 /* Octet-stream fed into a subsequent C14N transform: safely re-parse without DTDs and re-canonicalize */
-                if (out_octets.empty() || out_octets.size() > MAX_XML_BYTES_DEFAULT) {
+                if (out_octets.empty() || out_octets.size() > (size_t)INT_MAX) {
                     out_err_status = STATUS_ERROR_DIGEST_INVALID;
                     return HR_CRYPT_XML_E_HASH_FAILED;
                 }
                 xmlDocPtr tmp = xmlReadMemory((const char *)out_octets.data(), (int)out_octets.size(), nullptr, nullptr,
-                                              XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+                                              XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING | XML_PARSE_HUGE);
                 if (!tmp || has_dtd_node(tmp)) {
                     if (tmp) xmlFreeDoc(tmp);
                     out_err_status = STATUS_ERROR_DIGEST_INVALID;
@@ -1824,10 +1821,17 @@ bool select_xml_encoding(const CRYPT_XML_BLOB_ &blob, const char *&out_enc)
 
 /* ---- UTF-16 <-> UTF-8, Base64 encode, XML escaping ---- */
 
-bool read_wstr_u8(const WCHAR *ws, std::string &out, size_t max_chars = 8192)
+bool read_wstr_u8(const WCHAR *ws, std::string &out)
 {
-    std::u16string tmp;
-    if (!tt_read_guest_wstr(ws, tmp, max_chars)) { out.clear(); return false; }
+    out.clear();
+    if (!ws) return false;
+    size_t len = 0;
+    if (!tt_peek_len(ws, &len)) return false;
+    if (!len) return true;
+    size_t bytes = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    std::u16string tmp(len, 0);
+    if (!tt_peek_copy(&tmp[0], ws, bytes)) return false;
     out = tt_u16_to_utf8(tmp);
     return true;
 }
@@ -2003,14 +2007,14 @@ bool sign_with_ncrypt_or_capi(ULONG_PTR hKey, DWORD dwKeySpec, const SigAlgSpec 
             void *pad = (alg.family == SigFamily::RSA) ? (void *)&pkcs1 : nullptr;
             DWORD fl  = (alg.family == SigFamily::RSA) ? 2u /* BCRYPT_PAD_PKCS1 */ : 0u;
             DWORD need = 0;
-            if (fn_sign(hKey, pad, digest.data(), (DWORD)digest.size(), nullptr, 0, &need, fl) == 0 && need > 0 && need <= 4096) {
+            if (fn_sign(hKey, pad, digest.data(), (DWORD)digest.size(), nullptr, 0, &need, fl) == 0 && need > 0) {
                 out_sig.resize(need);
                 DWORD got = 0;
                 if (fn_sign(hKey, pad, digest.data(), (DWORD)digest.size(), out_sig.data(), need, &got, fl) == 0) {
                     out_sig.resize(got);
                     if (out_keyvalue_xml && fn_exp && alg.family == SigFamily::RSA) {
                         DWORD ksz = 0;
-                        if (fn_exp(hKey, 0, (const WCHAR *)u"RSAPUBLICBLOB", nullptr, nullptr, 0, &ksz, 0) == 0 && ksz >= 24 && ksz <= 8192) {
+                        if (fn_exp(hKey, 0, (const WCHAR *)u"RSAPUBLICBLOB", nullptr, nullptr, 0, &ksz, 0) == 0 && ksz >= 24) {
                             std::vector<BYTE> kb(ksz);
                             if (fn_exp(hKey, 0, (const WCHAR *)u"RSAPUBLICBLOB", nullptr, kb.data(), ksz, &ksz, 0) == 0 && ksz >= 24) {
                                 ULONG hdr[6];
@@ -2052,7 +2056,7 @@ bool sign_with_ncrypt_or_capi(ULONG_PTR hKey, DWORD dwKeySpec, const SigAlgSpec 
             if (fn_ch(hKey, capi_hash_alg, 0, 0, &hh)) {
                 DWORD slen = 0;
                 bool ok = (msg_len == 0 || fn_hd(hh, msg, (DWORD)msg_len, 0)) &&
-                          fn_sh(hh, dwKeySpec, nullptr, 0, nullptr, &slen) && slen > 0 && slen <= 4096;
+                          fn_sh(hh, dwKeySpec, nullptr, 0, nullptr, &slen) && slen > 0;
                 if (ok) {
                     out_sig.resize(slen);
                     ok = fn_sh(hh, dwKeySpec, nullptr, 0, out_sig.data(), &slen) != FALSE;
@@ -2136,11 +2140,12 @@ static WINAPI HRESULT tt_CryptXmlOpenToDecode(
         return HR_E_INVALIDARG;
     }
 
-    ULONG max_bytes = MAX_XML_BYTES_DEFAULT;
-    ULONG max_sigs  = MAX_SIGNATURES_DEFAULT;
+    ULONG max_bytes = 0;
+    ULONG max_sigs  = 0;
     if (cProperty > 0) {
-        if (cProperty > 64) return HR_E_INVALIDARG;
-        if (!tt_probe_read_range(rgProperty, (size_t)cProperty * sizeof(*rgProperty), &pst))
+        size_t prop_bytes = 0;
+        if (!tt::checked_mul((size_t)cProperty, sizeof(*rgProperty), &prop_bytes) ||
+            !tt_probe_read_range(rgProperty, prop_bytes, &pst))
             return HR_E_INVALIDARG;
         for (ULONG i = 0; i < cProperty; i++) {
             const auto &p = rgProperty[i];
@@ -2148,19 +2153,19 @@ static WINAPI HRESULT tt_CryptXmlOpenToDecode(
                 ULONG v = 0;
                 if (tt_probe_read_range(p.pvValue, sizeof(ULONG), &pst)) {
                     memcpy(&v, p.pvValue, sizeof(ULONG));
-                    if (v > 0 && v < max_bytes) max_bytes = v;
+                    if (v > 0 && (!max_bytes || v < max_bytes)) max_bytes = v;
                 }
             } else if (p.dwPropId == PROP_MAX_SIGNATURES && p.pvValue && p.cbValue == sizeof(ULONG)) {
                 ULONG v = 0;
                 if (tt_probe_read_range(p.pvValue, sizeof(ULONG), &pst)) {
                     memcpy(&v, p.pvValue, sizeof(ULONG));
-                    if (v > 0 && v < max_sigs) max_sigs = v;
+                    if (v > 0 && (!max_sigs || v < max_sigs)) max_sigs = v;
                 }
             }
         }
     }
 
-    if (blob.cbData > max_bytes) {
+    if ((max_bytes && blob.cbData > max_bytes) || blob.cbData > (ULONG)INT_MAX) {
         *phCryptXml = nullptr;
         return HR_CRYPT_XML_E_LARGE;
     }
@@ -2176,7 +2181,7 @@ static WINAPI HRESULT tt_CryptXmlOpenToDecode(
     }
 
     /* Strictly prohibit network access, external entities, DTD loading, and entity expansion! */
-    int parse_opts = XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING;
+    int parse_opts = XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING | XML_PARSE_HUGE;
     xmlDocPtr doc = xmlReadMemory((const char *)blob.pbData, (int)blob.cbData, nullptr, enc, parse_opts);
     if (!doc) {
         *phCryptXml = nullptr;
@@ -2369,7 +2374,7 @@ static WINAPI HRESULT tt_CryptXmlVerifySignature(HCRYPTXML_ hSignature, BCRYPT_K
 
     /* 3. Verify signature (HMAC or Asymmetric) */
     if (sig_alg.family == SigFamily::HMAC) {
-        if (ss.hmac_secret.empty()) {
+        if (!ss.hmac_secret.size()) {
             ss.status.dwErrorStatus = STATUS_ERROR_KEYINFO_NOT_PARSED;
             ss.status.dwInfoStatus  = base_info;
             sync_doc_status();
@@ -2675,7 +2680,6 @@ static WINAPI HRESULT tt_CryptXmlOpenToEncode(const CRYPT_XML_TRANSFORM_CHAIN_CO
         if (!tt_probe_read_range(pEncoded, sizeof(*pEncoded), &pst)) return HR_E_INVALIDARG;
         CRYPT_XML_BLOB_ eb{};
         memcpy(&eb, pEncoded, sizeof(eb));
-        if (eb.cbData > MAX_XML_BYTES_DEFAULT) return HR_CRYPT_XML_E_LARGE;
         if (eb.cbData > 0 && (!eb.pbData || !tt_probe_read_range(eb.pbData, eb.cbData, &pst)))
             return HR_E_INVALIDARG;
     }
@@ -2690,7 +2694,9 @@ static WINAPI HRESULT tt_CryptXmlOpenToEncode(const CRYPT_XML_TRANSFORM_CHAIN_CO
     state->status = { sizeof(CRYPT_XML_STATUS_), STATUS_NO_ERROR, STATUS_OPENED_TO_ENCODE };
 
     if (cProperty > 0) {
-        if (cProperty > 64 || !tt_probe_read_range(rgProperty, (size_t)cProperty * sizeof(*rgProperty), &pst))
+        size_t prop_bytes = 0;
+        if (!tt::checked_mul((size_t)cProperty, sizeof(*rgProperty), &prop_bytes) ||
+            !tt_probe_read_range(rgProperty, prop_bytes, &pst))
             return HR_E_INVALIDARG;
         for (ULONG i = 0; i < cProperty; i++) {
             const auto &p = rgProperty[i];
@@ -2746,7 +2752,9 @@ static WINAPI HRESULT tt_CryptXmlAddObject(HCRYPTXML_ hSignatureOrObject, DWORD 
     if (cProperty > 0 && !rgProperty) return HR_E_INVALIDARG;
     NTSTATUS pst = 0;
     if (cProperty > 0) {
-        if (cProperty > 64 || !tt_probe_read_range(rgProperty, (size_t)cProperty * sizeof(*rgProperty), &pst))
+        size_t prop_bytes = 0;
+        if (!tt::checked_mul((size_t)cProperty, sizeof(*rgProperty), &prop_bytes) ||
+            !tt_probe_read_range(rgProperty, prop_bytes, &pst))
             return HR_E_INVALIDARG;
         for (ULONG i = 0; i < cProperty; i++) {
             if (rgProperty[i].cbValue > 0 && (!rgProperty[i].pvValue || !tt_probe_read_range(rgProperty[i].pvValue, rgProperty[i].cbValue, &pst)))
@@ -2758,7 +2766,7 @@ static WINAPI HRESULT tt_CryptXmlAddObject(HCRYPTXML_ hSignatureOrObject, DWORD 
 
     CRYPT_XML_BLOB_ blob{};
     memcpy(&blob, pEncoded, sizeof(blob));
-    if (!blob.pbData || blob.cbData == 0 || blob.cbData > MAX_XML_BYTES_DEFAULT) return HR_E_INVALIDARG;
+    if (!blob.pbData || blob.cbData == 0 || blob.cbData > (ULONG)INT_MAX) return HR_E_INVALIDARG;
     if (!tt_probe_read_range(blob.pbData, blob.cbData, &pst)) return HR_E_INVALIDARG;
 
     HandleEntry e;
@@ -2767,7 +2775,7 @@ static WINAPI HRESULT tt_CryptXmlAddObject(HCRYPTXML_ hSignatureOrObject, DWORD 
 
     const char *enc = nullptr;
     if (!select_xml_encoding(blob, enc)) return HR_CRYPT_XML_E_ENCODING;
-    int parse_opts = XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING;
+    int parse_opts = XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING | XML_PARSE_HUGE;
     xmlDocPtr odoc = xmlReadMemory((const char *)blob.pbData, (int)blob.cbData, nullptr, enc, parse_opts);
     if (!odoc || has_dtd_node(odoc)) {
         if (odoc) xmlFreeDoc(odoc);
@@ -2824,7 +2832,7 @@ static WINAPI HRESULT tt_CryptXmlCreateReference(HCRYPTXML_ hCryptXml, DWORD dwF
 {
     (void)dwFlags;
     if (!hCryptXml || !pDigestMethod || !phReference) return HR_E_INVALIDARG;
-    if (cTransform > MAX_TRANSFORMS_PER_REF || (cTransform > 0 && !rgTransform)) return HR_E_INVALIDARG;
+    if (cTransform > 0 && !rgTransform) return HR_E_INVALIDARG;
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(pDigestMethod, sizeof(*pDigestMethod), &pst) ||
         !tt_probe_write_range(phReference, sizeof(*phReference), &pst)) {
@@ -2846,7 +2854,7 @@ static WINAPI HRESULT tt_CryptXmlCreateReference(HCRYPTXML_ hCryptXml, DWORD dwF
     std::vector<std::string> tf_uris;
     if (cTransform > 0) {
         size_t tf_bytes = 0;
-        if (!rgTransform || cTransform > 64u || !tt::checked_mul((size_t)cTransform, sizeof(*rgTransform), &tf_bytes) ||
+        if (!rgTransform || !tt::checked_mul((size_t)cTransform, sizeof(*rgTransform), &tf_bytes) ||
             !tt_probe_read_range(rgTransform, tf_bytes, &pst))
             return HR_E_INVALIDARG;
         for (ULONG i = 0; i < cTransform; i++) {
@@ -2958,10 +2966,9 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
         EVP_MD_CTX_free(ctx);
         return HR_E_OUTOFMEMORY;
     }
-    tt::UnwindUndo buf_undo(buf, tt_heap_free, true);
+    tt::UnwindUndo buf_undo(buf, tt_heap_free);
     ULONG *got_p = (ULONG *)(buf + got_off);
 
-    size_t total_read = 0;
     HRESULT read_hr = HR_S_OK;
     for (;;) {
         *got_p = 0;
@@ -2970,10 +2977,6 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
         if (read_hr < 0) break;
         if (got > chunk_sz) { read_hr = HR_E_INVALIDARG; break; }
         if (got > 0) {
-            if (!tt::checked_add(total_read, (size_t)got, &total_read) || total_read > MAX_XML_BYTES_DEFAULT) {
-                read_hr = HR_CRYPT_XML_E_LARGE;
-                break;
-            }
             if (EVP_DigestUpdate(ctx, buf, got) != 1) {
                 ERR_clear_error();
                 read_hr = HR_CRYPT_XML_E_HASH_FAILED;
@@ -3031,7 +3034,7 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
 
 static WINAPI HRESULT tt_CryptXmlSetHMACSecret(HCRYPTXML_ hSignature, const BYTE *pbSecret, ULONG cbSecret)
 {
-    if (!hSignature || !pbSecret || cbSecret == 0 || cbSecret > 65536u) return HR_E_INVALIDARG;
+    if (!hSignature || !pbSecret || cbSecret == 0 || cbSecret > (ULONG)INT_MAX) return HR_E_INVALIDARG;
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(pbSecret, cbSecret, &pst)) return HR_E_INVALIDARG;
 
@@ -3039,19 +3042,37 @@ static WINAPI HRESULT tt_CryptXmlSetHMACSecret(HCRYPTXML_ hSignature, const BYTE
     if (!lookup_handle(hSignature, e) || e.kind != HandleKind::Sig)
         return HR_CRYPT_XML_E_HANDLE;
 
-    std::vector<BYTE> secret(pbSecret, pbSecret + cbSecret);
+    tt::TryBuf secret;
+    {
+        BYTE chunk[65536];
+        for (size_t off = 0; off < cbSecret; ) {
+            size_t take = cbSecret - off < sizeof(chunk) ? cbSecret - off : sizeof(chunk);
+            if (!tt_peek_copy(chunk, pbSecret + off, take)) {
+                explicit_bzero(chunk, sizeof(chunk));
+                if (secret.size()) explicit_bzero(const_cast<char *>(secret.data()), secret.size());
+                return HR_E_INVALIDARG;
+            }
+            if (!secret.append(chunk, take)) {
+                explicit_bzero(chunk, sizeof(chunk));
+                if (secret.size()) explicit_bzero(const_cast<char *>(secret.data()), secret.size());
+                return HR_E_OUTOFMEMORY;
+            }
+            off += take;
+        }
+        explicit_bzero(chunk, sizeof(chunk));
+    }
     bool stored = false;
     {
         tt::ScopedLock dlk(e.doc->mtx);
         if (!e.doc->closed && e.sig_idx < e.doc->sigs.size()) {
             SigState &ss = *e.doc->sigs[e.sig_idx];
-            if (!ss.hmac_secret.empty()) explicit_bzero(ss.hmac_secret.data(), ss.hmac_secret.size());
+            if (ss.hmac_secret.size()) explicit_bzero(const_cast<char *>(ss.hmac_secret.data()), ss.hmac_secret.size());
             ss.hmac_secret = std::move(secret);
             stored = true;
         }
     }
     if (!stored) {
-        explicit_bzero(secret.data(), secret.size());
+        if (secret.size()) explicit_bzero(const_cast<char *>(secret.data()), secret.size());
         return HR_CRYPT_XML_E_HANDLE;
     }
     return HR_S_OK;
@@ -3086,12 +3107,12 @@ static WINAPI HRESULT tt_CryptXmlSign(HCRYPTXML_ hSignature, ULONG_PTR hKey, DWO
         if (!tt_probe_read_range(pvKeyInfoSpec, sizeof(CRYPT_XML_BLOB_), &pst)) return HR_E_INVALIDARG;
         CRYPT_XML_BLOB_ kb{};
         memcpy(&kb, pvKeyInfoSpec, sizeof(kb));
-        if (!kb.pbData || kb.cbData == 0 || kb.cbData > MAX_XML_BYTES_DEFAULT) return HR_E_INVALIDARG;
+        if (!kb.pbData || kb.cbData == 0 || kb.cbData > (ULONG)INT_MAX) return HR_E_INVALIDARG;
         if (!tt_probe_read_range(kb.pbData, kb.cbData, &pst)) return HR_E_INVALIDARG;
         const char *kenc = nullptr;
         if (!select_xml_encoding(kb, kenc)) return HR_CRYPT_XML_E_ENCODING;
         xmlDocPtr kdoc = xmlReadMemory((const char *)kb.pbData, (int)kb.cbData, nullptr, kenc,
-                                       XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+                                       XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING | XML_PARSE_HUGE);
         if (!kdoc || has_dtd_node(kdoc)) {
             if (kdoc) xmlFreeDoc(kdoc);
             return HR_WS_E_INVALID_FORMAT;
@@ -3118,14 +3139,15 @@ static WINAPI HRESULT tt_CryptXmlSign(HCRYPTXML_ hSignature, ULONG_PTR hKey, DWO
             inner += "<KeyName>" + xml_escape_attr(kn) + "</KeyName>";
         }
         if (kp.cCertificate > 0) {
-            if (!kp.rgCertificate || kp.cCertificate > 32 ||
-                !tt_probe_read_range(kp.rgCertificate, (size_t)kp.cCertificate * sizeof(CRYPT_XML_DATA_BLOB_), &pst)) {
+            size_t certs_bytes = 0;
+            if (!kp.rgCertificate || !tt::checked_mul((size_t)kp.cCertificate, sizeof(CRYPT_XML_DATA_BLOB_), &certs_bytes) ||
+                !tt_probe_read_range(kp.rgCertificate, certs_bytes, &pst)) {
                 return HR_E_INVALIDARG;
             }
             inner += "<X509Data>";
             for (ULONG i = 0; i < kp.cCertificate; i++) {
                 const auto &cb = kp.rgCertificate[i];
-                if (!cb.pbData || cb.cbData == 0 || cb.cbData > 65536 ||
+                if (!cb.pbData || cb.cbData == 0 ||
                     !tt_probe_read_range(cb.pbData, cb.cbData, &pst)) {
                     return HR_E_INVALIDARG;
                 }
@@ -3271,7 +3293,7 @@ static WINAPI HRESULT tt_CryptXmlSign(HCRYPTXML_ hSignature, ULONG_PTR hKey, DWO
     std::vector<BYTE> sig_bytes;
     std::string auto_kv_xml;
     if (sig_alg.family == SigFamily::HMAC) {
-        if (ss.hmac_secret.empty()) return HR_NTE_NO_KEY;
+        if (!ss.hmac_secret.size()) return HR_NTE_NO_KEY;
         BYTE mac[EVP_MAX_MD_SIZE];
         unsigned int mlen = 0;
         if (!HMAC(sig_alg.md, ss.hmac_secret.data(), (int)ss.hmac_secret.size(),
@@ -3323,7 +3345,9 @@ static WINAPI HRESULT tt_CryptXmlEncode(HCRYPTXML_ hCryptXml, CRYPT_XML_CHARSET_
     if (cProperty > 0 && !rgProperty) return HR_E_INVALIDARG;
     NTSTATUS pst = 0;
     if (cProperty > 0) {
-        if (cProperty > 64 || !tt_probe_read_range(rgProperty, (size_t)cProperty * sizeof(*rgProperty), &pst))
+        size_t prop_bytes = 0;
+        if (!tt::checked_mul((size_t)cProperty, sizeof(*rgProperty), &prop_bytes) ||
+            !tt_probe_read_range(rgProperty, prop_bytes, &pst))
             return HR_E_INVALIDARG;
         for (ULONG i = 0; i < cProperty; i++) {
             if (rgProperty[i].cbValue > 0 && (!rgProperty[i].pvValue || !tt_probe_read_range(rgProperty[i].pvValue, rgProperty[i].cbValue, &pst)))
@@ -3396,7 +3420,7 @@ static WINAPI HRESULT tt_CryptXmlEncode(HCRYPTXML_ hCryptXml, CRYPT_XML_CHARSET_
     }
 
     /* Invoke guest write callback with NO locks and NO C++ containers live on the stack */
-    tt::UnwindUndo out_undo(out_buf, tt_heap_free, true);
+    tt::UnwindUndo out_undo(out_buf, tt_heap_free);
     HRESULT hr;
     { tt::AppCall app; hr = pfnWrite(pvCallbackState, out_buf, out_len); }
     out_undo.end();
