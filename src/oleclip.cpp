@@ -17,10 +17,12 @@
 #include "user.h"
 #include "com.h"
 #include "istream.h"
+#include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/k32_alloc.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <new>
 #include <vector>
@@ -202,9 +204,13 @@ HANDLE medium_to_clip(UINT cf, STGMEDIUM_ &m)
         /* the program's stream from its start up to its size (Stat), never a Read at its end (the Guild Wars 2 crash
          * class: bug, 4 KiB reads until one returned nothing); without a size, until a Read returns nothing. As Wine,
          * the program's position is put back; a stream that cannot seek is read from where it is to its size */
+        constexpr size_t MAX_CLIP_STREAM = 64u << 20;
         IStream_ *s = (IStream_ *)m.h;
         if (!tt_probe_com_slots(s, { 3 })) break;
-        std::vector<uint8_t> buf; uint8_t tmp[4096]; ULONG got = 0;
+        auto *buf = new (std::nothrow) tt::TryBuf();
+        if (!buf) break;
+        tt::UnwindUndo buf_u(buf, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, false);
+        uint8_t tmp[4096]; ULONG got = 0;
         STATSTG_ st = {};
         uint64_t left = ~0ull;
         if (tt_probe_com_slots(s, { 12 })) {
@@ -219,6 +225,7 @@ HANDLE medium_to_clip(UINT cf, STGMEDIUM_ &m)
             have_old = s->Seek(0, 1 /* STREAM_SEEK_CUR */, &old) >= 0;
             if (s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr) < 0 && left != ~0ull) left = have_old && old < left ? left - old : 0;
         }
+        bool ok = true;
         while (left) {
             ULONG want = left < sizeof tmp ? (ULONG)left : (ULONG)sizeof tmp;
             got = 0;
@@ -226,19 +233,23 @@ HANDLE medium_to_clip(UINT cf, STGMEDIUM_ &m)
             { tt::AppCall app; rhr = s->Read(tmp, want, &got); }
             if (rhr < 0 || !got) break;
             if (got > want) got = want;
-            buf.insert(buf.end(), tmp, tmp + got);
+            if (got > MAX_CLIP_STREAM - buf->size() || !buf->append(tmp, got)) { ok = false; break; }
             if (left != ~0ull) left -= got;
         }
         if (have_old) { tt::AppCall app; s->Seek((int64_t)old, 0 /* STREAM_SEEK_SET */, nullptr); }
-        h = tt_GlobalAlloc(0x0042, buf.size() ? buf.size() : 1);
-        if (h) {
-            void *d = tt_GlobalLock(h);
-            if (!d) { tt_GlobalFree(h); h = nullptr; }
-            else {
-                if (!buf.empty()) memcpy(d, buf.data(), buf.size());
-                tt_GlobalUnlock(h);
+        if (ok) {
+            h = tt_GlobalAlloc(0x0042, buf->size() ? buf->size() : 1);
+            if (h) {
+                void *d = tt_GlobalLock(h);
+                if (!d) { tt_GlobalFree(h); h = nullptr; }
+                else {
+                    if (buf->size()) memcpy(d, buf->data(), buf->size());
+                    tt_GlobalUnlock(h);
+                }
             }
         }
+        buf_u.end();
+        delete buf;
         break;
     }
     case TYMED_ISTORAGE_: {
@@ -246,17 +257,22 @@ HANDLE medium_to_clip(UINT cf, STGMEDIUM_ &m)
         void *lb = nullptr;
         IStorage_ *dst = nullptr;
         if (api<HRESULT (WINAPI *)(HANDLE, BOOL, void **)>("ole32", "CreateILockBytesOnHGlobal")(nullptr, FALSE, &lb) >= 0 && lb) {
-            HRESULT chr = E_FAIL;
-            if (api<HRESULT (WINAPI *)(void *, DWORD, DWORD, IStorage_ **)>("ole32", "StgCreateDocfileOnILockBytes")(lb, 0x1012 /* STGM_CREATE|STGM_READWRITE|STGM_SHARE_EXCLUSIVE */, 0, &dst) >= 0 && dst) {
-                { tt::AppCall app; chr = ((IStorage_ *)m.h)->CopyTo(0, nullptr, nullptr, dst); }
-                if (chr >= 0) dst->Commit(0);
-                dst->Release();
-            }
+            tt::CallRefs refs;
+            refs.hold((tt::IUnknown *)lb);
             HANDLE hg = nullptr;
             api<HRESULT (WINAPI *)(void *, HANDLE *)>("ole32", "GetHGlobalFromILockBytes")(lb, &hg);
-            ((tt::IUnknown *)lb)->Release();
-            if (chr >= 0 && hg) h = hg;
-            else if (hg) tt_GlobalFree(hg);
+            if (hg) refs.hold(hg, [](void *p) { tt_GlobalFree((HANDLE)p); });
+            HRESULT chr = E_FAIL;
+            if (api<HRESULT (WINAPI *)(void *, DWORD, DWORD, IStorage_ **)>("ole32", "StgCreateDocfileOnILockBytes")(lb, 0x1012 /* STGM_CREATE|STGM_READWRITE|STGM_SHARE_EXCLUSIVE */, 0, &dst) >= 0 && dst) {
+                refs.hold(dst);
+                { tt::AppCall app; chr = ((IStorage_ *)m.h)->CopyTo(0, nullptr, nullptr, dst); }
+                if (chr >= 0) dst->Commit(0);
+                refs.undo(dst);
+            }
+            if (chr >= 0 && hg) {
+                refs.give(hg);
+                h = hg;
+            }
         }
         break;
     }
@@ -284,8 +300,14 @@ bool render_one(IDataObject_ *src, const FORMATETC_ &f0)
         void *lb = nullptr;
         IStorage_ *stg = nullptr;
         if (api<HRESULT (WINAPI *)(HANDLE, BOOL, void **)>("ole32", "CreateILockBytesOnHGlobal")(nullptr, FALSE, &lb) >= 0 && lb) {
+            tt::CallRefs refs;
+            refs.hold((tt::IUnknown *)lb);
+            HANDLE hg = nullptr;
+            api<HRESULT (WINAPI *)(void *, HANDLE *)>("ole32", "GetHGlobalFromILockBytes")(lb, &hg);
+            if (hg) refs.hold(hg, [](void *p) { tt_GlobalFree((HANDLE)p); });
             HRESULT ghr = E_FAIL;
             if (api<HRESULT (WINAPI *)(void *, DWORD, DWORD, IStorage_ **)>("ole32", "StgCreateDocfileOnILockBytes")(lb, 0x1012, 0, &stg) >= 0 && stg) {
+                refs.hold(stg);
                 STGMEDIUM_ mh = {};
                 mh.tymed = TYMED_ISTORAGE_;
                 mh.h = (HANDLE)stg;
@@ -293,23 +315,26 @@ bool render_one(IDataObject_ *src, const FORMATETC_ &f0)
                 fh.tymed = TYMED_ISTORAGE_;
                 if (tt_probe_com_slots(src, { 4 })) { tt::AppCall app; ghr = src->GetDataHere(&fh, &mh); }
                 if (ghr >= 0) stg->Commit(0);
-                stg->Release();
+                refs.undo(stg);
             }
-            HANDLE hg = nullptr;
-            api<HRESULT (WINAPI *)(void *, HANDLE *)>("ole32", "GetHGlobalFromILockBytes")(lb, &hg);
-            ((tt::IUnknown *)lb)->Release();
+            refs.undo(lb);
             if (ghr >= 0 && hg) {
+                refs.give(hg);
                 if (SetClipboardData_(f.cfFormat, hg)) return true;
                 tt_GlobalFree(hg);
                 return false;
             }
-            if (hg) tt_GlobalFree(hg);
         }
     }
     /* For TYMED_ISTREAM-only formats, Windows creates an HGLOBAL stream and asks GetDataHere first. */
     if ((f.tymed & TYMED_ISTREAM_) && !(f.tymed & TYMED_HGLOBAL_)) {
         void *stm = nullptr;
         if (api<HRESULT (WINAPI *)(HANDLE, BOOL, void **)>("ole32", "CreateStreamOnHGlobal")(nullptr, FALSE, &stm) >= 0 && stm) {
+            tt::CallRefs refs;
+            refs.hold((IStream_ *)stm);
+            HANDLE hg = nullptr;
+            api<HRESULT (WINAPI *)(void *, HANDLE *)>("ole32", "GetHGlobalFromStream")(stm, &hg);
+            if (hg) refs.hold(hg, [](void *p) { tt_GlobalFree((HANDLE)p); });
             STGMEDIUM_ mh = {};
             mh.tymed = TYMED_ISTREAM_;
             mh.h = (HANDLE)stm;
@@ -317,26 +342,32 @@ bool render_one(IDataObject_ *src, const FORMATETC_ &f0)
             fh.tymed = TYMED_ISTREAM_;
             HRESULT ghr = E_FAIL;
             if (tt_probe_com_slots(src, { 4 })) { tt::AppCall app; ghr = src->GetDataHere(&fh, &mh); }
-            HANDLE hg = nullptr;
-            api<HRESULT (WINAPI *)(void *, HANDLE *)>("ole32", "GetHGlobalFromStream")(stm, &hg);
-            ((IStream_ *)stm)->Release();
+            refs.undo(stm);
             if (ghr >= 0 && hg) {
+                refs.give(hg);
                 if (SetClipboardData_(f.cfFormat, hg)) return true;
                 tt_GlobalFree(hg);
                 return false;
             }
-            if (hg) tt_GlobalFree(hg);
         }
     }
-    STGMEDIUM_ m = {};
-    if (!tt_probe_com_slots(src, { 3 })) return false;
+    STGMEDIUM_ *mp = new (std::nothrow) STGMEDIUM_{};
+    if (!mp) return false;
+    tt::UnwindUndo mp_u(mp, [](void *p) {
+        STGMEDIUM_ *q = static_cast<STGMEDIUM_ *>(p);
+        api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(q);
+        delete q;
+    }, false);
+    if (!tt_probe_com_slots(src, { 3 })) { mp_u.end(); delete mp; return false; }
     HRESULT hr;
-    { tt::AppCall app; hr = src->GetData(&f, &m); }
-    if (hr < 0 && (f.tymed & TYMED_HGLOBAL_)) { f.tymed = TYMED_HGLOBAL_; tt::AppCall app; hr = src->GetData(&f, &m); }
-    if (hr < 0) return false;
-    DWORD tymed = m.tymed;
-    HANDLE h = medium_to_clip(f.cfFormat, m);
-    api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&m);
+    { tt::AppCall app; hr = src->GetData(&f, mp); }
+    if (hr < 0 && (f.tymed & TYMED_HGLOBAL_)) { f.tymed = TYMED_HGLOBAL_; tt::AppCall app; hr = src->GetData(&f, mp); }
+    if (hr < 0) { mp_u.end(); delete mp; return false; }
+    DWORD tymed = mp->tymed;
+    HANDLE h = medium_to_clip(f.cfFormat, *mp);
+    mp_u.end();
+    api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(mp);
+    delete mp;
     if (!h) return false;
     if (SetClipboardData_(f.cfFormat, h)) return true;
     free_clip_handle(tymed, h);
@@ -421,7 +452,7 @@ public:
         if (fetched) *fetched = k;
         return k == n ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI Skip(ULONG n) override { pos_ += n; if (pos_ > f_.size()) { pos_ = f_.size(); return S_FALSE; } return S_OK; }
+    HRESULT WINAPI Skip(ULONG n) override { if (n > f_.size() - pos_) { pos_ = f_.size(); return S_FALSE; } pos_ += n; return S_OK; }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumFORMATETC_ **out) override { if (!out) return E_INVALIDARG; *out = nullptr; FormatList *e = new (std::nothrow) FormatList(f_); if (!e) return E_OUTOFMEMORY; e->pos_ = pos_; *out = e; return S_OK; }
 };
@@ -693,6 +724,14 @@ public:
         U32(GetClipboardOwner, HWND (WINAPI *)(void));
         if (box && w && GetClipboardOwner_() == w) {
             ClipRef ref(box);
+            struct ClipH { DWORD ty; HANDLE h; };
+            ClipH *ch = new (std::nothrow) ClipH{ orig_tymed, h };
+            if (!ch) { free_clip_handle(orig_tymed, h); return E_OUTOFMEMORY; }
+            tt::UnwindUndo h_u(ch, [](void *p) {
+                ClipH *q = static_cast<ClipH *>(p);
+                if (q->h) free_clip_handle(q->ty, q->h);
+                delete q;
+            }, false);
             if (rel || orig_tymed == TYMED_HGLOBAL_ || orig_tymed == TYMED_MFPICT_) {
                 HRESULT shr = E_FAIL;
                 if (tt_probe_com_slots(box->p, { 7 })) { tt::AppCall app; shr = box->p->SetData(f, m, rel); }
@@ -700,9 +739,11 @@ public:
                     api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(m);
             }
             if (OpenClipboard_(w)) {
-                if (SetClipboardData_(f->cfFormat, h)) h = nullptr;
+                if (SetClipboardData_(f->cfFormat, h)) { ch->h = nullptr; h = nullptr; }
                 CloseClipboard_();
             }
+            h_u.end();
+            delete ch;
         } else {
             if (box) box->unpin();
             if (open_clipboard()) {

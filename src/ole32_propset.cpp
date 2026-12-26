@@ -257,10 +257,18 @@ bool elem_probe_readable(USHORT vt, const void *s, int depth = 0)
         size_t n = 0;
         return !x || tt_safe_cstrnlen(x, 0x100000, &n);
     }
-    case VT_LPWSTR: case VT_BSTR: {
+    case VT_LPWSTR: {
         const WCHAR *x = *(WCHAR *const *)s;
         size_t n = 0;
         return !x || tt_safe_cwcsnlen(x, 0x100000, &n);
+    }
+    case VT_BSTR: {
+        const WCHAR *x = *(WCHAR *const *)s;
+        if (!x) return true;
+        if ((uintptr_t)x < 4 || !tt_mem_readable((const BYTE *)x - 4, 4)) return false;
+        UINT blen = bstr_len(x);
+        if (blen > 0x100000u) return false;
+        return !blen || tt_mem_readable(x, (size_t)blen * sizeof(WCHAR));
     }
     case VT_CF_: {
         const CLIPDATA_ *c = (const CLIPDATA_ *)s;
@@ -318,8 +326,12 @@ HRESULT elem_copy(USHORT vt, void *d, const void *s, int depth)
     }
     case VT_BSTR: {
         const WCHAR *x = *(WCHAR *const *)s;
-        *(WCHAR **)d = x ? bstr_alloc(x, (UINT)tt_wcslen(x)) : nullptr;
-        return x && !*(WCHAR **)d ? E_OUTOFMEMORY : S_OK;
+        if (!x) { *(WCHAR **)d = nullptr; return S_OK; }
+        if ((uintptr_t)x < 4 || !tt_mem_readable((const BYTE *)x - 4, 4)) return E_INVALIDARG;
+        UINT n = bstr_len(x);
+        if (n && !tt_mem_readable(x, (size_t)n * sizeof(WCHAR))) return E_INVALIDARG;
+        *(WCHAR **)d = bstr_alloc(x, n);
+        return !*(WCHAR **)d ? E_OUTOFMEMORY : S_OK;
     }
     case VT_CF_: {
         CLIPDATA_ src;
@@ -703,9 +715,9 @@ HRESULT name_fmtid(const ustr &n, GUID *g)
 struct Section { GUID fmtid; std::vector<uint8_t> raw; };
 
 /* parse the stream header and the sections */
-HRESULT parse_stream(const std::vector<uint8_t> &d, std::vector<Section> &secs, GUID *clsid, DWORD *osver)
+HRESULT parse_stream(const uint8_t *d, size_t dlen, std::vector<Section> &secs, GUID *clsid, DWORD *osver)
 {
-    In r(d.data(), d.size());
+    In r(d, dlen);
     if (r.u16() != 0xFFFE) return cfb::STG_E_INVALIDHEADER;
     uint16_t ver = r.u16();
     *osver = r.u32();
@@ -721,11 +733,11 @@ HRESULT parse_stream(const std::vector<uint8_t> &d, std::vector<Section> &secs, 
         list.push_back({ g, off });
     }
     for (auto &l : list) {
-        if (l.second > d.size() || d.size() - l.second < 8) return cfb::STG_E_INVALIDHEADER;
+        if (l.second > dlen || dlen - l.second < 8) return cfb::STG_E_INVALIDHEADER;
         uint32_t size = d[l.second] | d[l.second + 1] << 8 | d[l.second + 2] << 16 | (uint32_t)d[l.second + 3] << 24;
-        if (size < 8 || size > d.size() - l.second) return cfb::STG_E_INVALIDHEADER;
+        if (size < 8 || size > dlen - l.second) return cfb::STG_E_INVALIDHEADER;
         Section s; s.fmtid = l.first;
-        s.raw.assign(d.begin() + l.second, d.begin() + l.second + size);
+        s.raw.assign(d + l.second, d + l.second + size);
         secs.push_back(std::move(s));
     }
     return S_OK;
@@ -869,24 +881,28 @@ public:
     {
         clear(defer);
         if (!stm || !tt_probe_com_slots(stm, {3, 5, 12}, false)) return E_POINTER;
-        std::vector<uint8_t> d;
         STATSTG st = {};
         HRESULT hr;
         { tt::CallOut app; hr = stm->Stat(&st, STATFLAG_NONAME); }
         if (hr < 0) return hr;
         if (st.cbSize > MAX_SET) return cfb::STG_E_INSUFFICIENTMEMORY;
-        d.resize((size_t)st.cbSize);
+        size_t cap = (size_t)st.cbSize;
+        uint8_t *d = cap ? (uint8_t *)malloc(cap) : nullptr;
+        if (cap && !d) return cfb::STG_E_INSUFFICIENTMEMORY;
+        tt::UnwindUndo d_u(d, free, false);
         ULONG got = 0;
         {
             tt::CallOut app;
             hr = stm->Seek(0, 0, nullptr);
-            if (hr >= 0 && d.size()) hr = stm->Read(d.data(), (ULONG)d.size(), &got);
+            if (hr >= 0 && cap) hr = stm->Read(d, (ULONG)cap, &got);
         }
-        if (hr < 0) return hr;
-        if (got > d.size()) got = (ULONG)d.size();
-        d.resize(got);
+        if (hr < 0) { d_u.end(); free(d); return hr; }
+        if (got > cap) got = (ULONG)cap;
         std::vector<Section> secs;
-        if ((hr = parse_stream(d, secs, &clsid, &osver)) < 0) return hr;
+        hr = parse_stream(d, got, secs, &clsid, &osver);
+        d_u.end();
+        free(d);
+        if (hr < 0) return hr;
         size_t mine = secs.size();
         for (size_t i = 0; i < secs.size(); i++) if (secs[i].fmtid == fmtid) { mine = i; break; }
         if (mine == secs.size()) {
@@ -1012,7 +1028,9 @@ public:
         {
             tt::CallOut app;
             STATSTG st = {};
-            std::vector<uint8_t> was;
+            uint8_t *was = nullptr;
+            size_t was_sz = 0;
+            tt::UnwindUndo was_u(nullptr, free, false);
             bool have_stat = stm->Stat(&st, STATFLAG_NONAME) >= 0;
             bool grow = have_stat && st.cbSize < o.b.size();
             bool have_was = false;
@@ -1021,15 +1039,19 @@ public:
                 if (st.cbSize == 0) {
                     have_was = true;
                 } else {
-                    was.resize((size_t)st.cbSize);
-                    ULONG got = 0;
-                    while (got < was.size()) {
-                        ULONG chunk = 0;
-                        HRESULT rhr = stm->Read(was.data() + got, (ULONG)(was.size() - got), &chunk);
-                        if (rhr < 0 || !chunk || chunk > was.size() - got) break;
-                        got += chunk;
+                    was_sz = (size_t)st.cbSize;
+                    was = (uint8_t *)malloc(was_sz);
+                    if (was) {
+                        was_u.held(was);
+                        ULONG got = 0;
+                        while (got < was_sz) {
+                            ULONG chunk = 0;
+                            HRESULT rhr = stm->Read(was + got, (ULONG)(was_sz - got), &chunk);
+                            if (rhr < 0 || !chunk || chunk > was_sz - got) break;
+                            got += chunk;
+                        }
+                        have_was = (got == was_sz);
                     }
-                    have_was = (got == was.size());
                     hr = stm->Seek(0, 0, nullptr);
                 }
             }
@@ -1039,12 +1061,14 @@ public:
             }
             if (hr >= 0) hr = put(o.b.data(), o.b.size());
             if (hr >= 0 && !grow) hr = stm->SetSize(o.b.size());
-            if (hr < 0 && have_was && stm->SetSize(was.size()) >= 0 && stm->Seek(0, 0, nullptr) >= 0)
-                (void)put(was.data(), was.size());
+            if (hr < 0 && have_was && stm->SetSize(was_sz) >= 0 && stm->Seek(0, 0, nullptr) >= 0)
+                (void)put(was, was_sz);
             if (hr >= 0) {
                 HRESULT c = stm->Commit(0);
                 if (c < 0 && c != E_NOTIMPL) hr = c;
             }
+            was_u.end();
+            free(was);
         }
         if (hr >= 0) dirty = false;
         return hr;

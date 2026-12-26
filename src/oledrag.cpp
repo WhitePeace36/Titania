@@ -27,6 +27,7 @@
 #include "util/k32_alloc.h"
 #include "util/owned_calls.h"
 #include "util/read_once.h"
+#include "util/unwind_undo.h"
 #include <new>
 #include <string>
 #include <vector>
@@ -107,12 +108,13 @@ struct DropBox {
 };
 class DropRef {
     DropBox *b_ = nullptr;
+    tt::UnwindUndo undo_;
+    static void undo_unpin(void *p) { if (p) static_cast<DropBox *>(p)->unpin(); }
 public:
-    DropRef() = default;
-    explicit DropRef(DropBox *b) : b_(b) {}
+    __attribute__((always_inline)) explicit DropRef(DropBox *b) : b_(b), undo_(b, undo_unpin, false) {}
     DropRef(const DropRef &) = delete;
     DropRef &operator=(const DropRef &) = delete;
-    ~DropRef() { if (b_) b_->unpin(); }
+    __attribute__((always_inline)) ~DropRef() { undo_.end(); if (b_) b_->unpin(); }
 };
 
 pthread_mutex_t drop_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
@@ -216,7 +218,7 @@ std::vector<UINT> formats_of(IDataObject_ *d)
             tt::AppCall app;
             d->QueryGetData(&q);
         }
-    } else if (en) {
+    } else if (SUCCEEDED(ehr) && en) {
         tt::com_release_safe(en);
     }
     if (out.empty())
@@ -278,7 +280,7 @@ public:
         if (fetched) *fetched = k;
         return k == n ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI Skip(ULONG n) override { pos_ += n; if (pos_ > f_.size()) { pos_ = f_.size(); return S_FALSE; } return S_OK; }
+    HRESULT WINAPI Skip(ULONG n) override { if (n > f_.size() - pos_) { pos_ = f_.size(); return S_FALSE; } pos_ += n; return S_OK; }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumFORMATETC_ **out) override { if (!out) return E_POINTER; *out = nullptr; FormatEnum *e = new (std::nothrow) FormatEnum(f_); if (!e) return E_OUTOFMEMORY; e->pos_ = pos_; *out = e; return S_OK; }
 };
@@ -512,8 +514,10 @@ void on_dnd(void *p)
             }
             IDataObject_ *data = nullptr;
             if (src_data && tt::com_addref_safe(src_data)) { data = src_data; }
-            else data = new OfferData(e->id, e->mimes);
-            IncomingRefs *nr = new IncomingRefs(t, data);
+            else data = new (std::nothrow) OfferData(e->id, e->mimes);
+            if (!data) { feedback(e->id, 0, std::string()); return; }
+            IncomingRefs *nr = new (std::nothrow) IncomingRefs(t, data);
+            if (!nr) { tt::com_release_safe(data); feedback(e->id, 0, std::string()); return; }
             refs.give(t);
             nr->pin();   /* keep alive across DragEnter even if DragEnter re-enters */
             refs.hold(nr, unpin);
@@ -616,6 +620,8 @@ HRESULT local_drag(IDataObject_ *data, IDropSource_ *source, DWORD ok, DWORD *ef
     pm_t pm = api<pm_t>("user32", "PeekMessageW"); dm_t dm = api<dm_t>("user32", "DispatchMessageW"); mw_t mw = api<mw_t>("user32", "MsgWaitForMultipleObjects");
     tt::CallRefs refs;   /* undone at the end, last first, also when the source or a target raises an exception */
     refs.hold(api<gc_t>("user32", "GetCursor")(), set_cursor);
+    POINT *gp = (POINT *)tt_heap_alloc(sizeof(POINT), false);
+    if (gp) refs.hold(gp, tt_heap_free);
     WCHAR cls_static[] = { 'S','T','A','T','I','C',0 };
     WCHAR empty_w[] = { 0 };
     /* hidden capture window so GetCapture() is non-NULL during callbacks without blocking WindowFromPoint */
@@ -631,7 +637,8 @@ HRESULT local_drag(IDataObject_ *data, IDropSource_ *source, DWORD ok, DWORD *ef
         DWORD keys = key_state();
         HRESULT q;
         { tt::AppCall app; q = source->QueryContinueDrag(escape, keys); }
-        POINT p = {}; gcp(&p);
+        POINT p = {};
+        if (gp) { *gp = {}; if (gcp(gp)) p = *gp; }
         POINTL_ pl = { p.x, p.y };
         if (q == DRAGDROP_S_CANCEL || FAILED(q)) {
             if (cur && tt_probe_com_iface(cur, 7, true)) { tt::AppCall app; cur->DragLeave(); }
@@ -735,7 +742,8 @@ void on_src_event(void *p)   /* the dragging thread */
 }
 void src_callback(int ev, const char *mime, int fd, uint32_t action)   /* the event thread */
 {
-    src_event *e = new src_event{ {}, ev, mime ? mime : "", fd, action };
+    src_event *e = new (std::nothrow) src_event{ {}, ev, mime ? mime : "", fd, action };
+    if (!e) { if (fd >= 0) close(fd); return; }
     tt::ScopedLock l(drop_lock);
     if (!src.active || !src_posted.post(src.thread, on_src_event, e)) src_event_over(e);
 }
@@ -790,7 +798,12 @@ HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect)
     return result;
 }
 
-void source_over(void *) { tt::ScopedLock l(drop_lock); src = source_state(); }
+void source_over(void *)
+{
+    tt_thread *t = nullptr;
+    { tt::ScopedLock l(drop_lock); t = src.thread; src = source_state(); }
+    if (t) tt_thread_unref(t);
+}
 
 }   // namespace
 
@@ -798,18 +811,20 @@ void source_over(void *) { tt::ScopedLock l(drop_lock); src = source_state(); }
 void tt_ole_thread_exit(tt_thread *t)
 {
     bool drag = false;
+    tt_thread *unpin_t = nullptr;
     for (;;) {
         dnd_event *e; src_event *s;
         {
             tt::ScopedLock l(drop_lock);
             e = static_cast<dnd_event *>(posted.take_from(t));
             s = e ? nullptr : static_cast<src_event *>(src_posted.take_from(t));
-            if (!e && !s && src.active && src.thread == t) { drag = src.wayland; src = source_state(); }
+            if (!e && !s && src.active && src.thread == t) { drag = src.wayland; unpin_t = src.thread; src = source_state(); }
         }
         if (e) event_over(e);
         else if (s) src_event_over(s);
         else break;
     }
+    if (unpin_t) tt_thread_unref(unpin_t);
     if (drag) tt_wl_drag_end();
 }
 
@@ -825,7 +840,8 @@ void tt_ole_on_dnd(int kind, uint64_t id, HWND target, POINT screen, const std::
 {
     tt_window *w = tt_window_get(target);
     tt_thread *t = w ? w->thread : nullptr;
-    dnd_event *e = new dnd_event{ {}, kind, id, target, screen, mimes, effect_of_action(src_actions) };
+    dnd_event *e = new (std::nothrow) dnd_event{ {}, kind, id, target, screen, mimes, effect_of_action(src_actions) };
+    if (!e) { if (kind == 3) finish(id, 0); return; }
     bool sent;
     {
         tt::ScopedLock l(drop_lock);
@@ -886,7 +902,7 @@ static WINAPI HRESULT tt_DoDragDrop(IDataObject_ *data, IDropSource_ *source, DW
         tt::ScopedLock l(drop_lock);
         if (src.active) return E_UNEXPECTED_;   /* one drag at a time */
         src = source_state();
-        src.active = true; src.data = data; src.tid = current_tid(); src.thread = tt_current(); tt_thread_pin(src.thread);
+        src.active = true; src.data = data; src.tid = current_tid(); src.thread = tt_current(); if (src.thread) tt_thread_ref(src.thread);
     }
     tt::CallRefs refs;   /* the program's objects may raise an exception */
     refs.hold(&src, source_over);
@@ -1024,7 +1040,8 @@ ULONG WINAPI DropTargetHelper::AddRef() { return o->AddRef(); }
 ULONG WINAPI DropTargetHelper::Release() { return o->Release(); }
 HRESULT create_drag_helper(const GUID &iid, void **out)
 {
-    DragHelper *h = new DragHelper();
+    DragHelper *h = new (std::nothrow) DragHelper();
+    if (!h) return E_OUTOFMEMORY;
     HRESULT hr = h->QueryInterface(iid, out);
     h->Release();
     return hr;

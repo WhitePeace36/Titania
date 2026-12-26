@@ -6,6 +6,7 @@
 #include "titania.h"
 #include "com.h"
 #include "istream.h"
+#include "util/call_refs.h"
 #include "util/guest_probe.h"
 #include "util/rwlock.h"
 #include <pthread.h>
@@ -57,8 +58,10 @@ public:
         IStream_ *s = nullptr;
         HRESULT hr = ole32<create_stream_t>("CreateStreamOnHGlobal")(nullptr, TRUE, &s);
         if (hr < 0) return hr;
+        tt::CallRefs refs;
+        refs.hold(s);
         hr = ole32<marshal_t>("CoMarshalInterface")(s, IID_IUnknown, unk, MSHCTX_INPROC, nullptr, MSHLFLAGS_TABLESTRONG);
-        if (hr < 0) { s->Release(); return hr; }
+        if (hr < 0) return hr;
         DWORD c = 0;
         {
             tt::ScopedWrLock l(lock);
@@ -77,10 +80,9 @@ public:
                 } while (cand != start);
             }
         }
-        if (c) { *cookie = c; return S_OK; }
+        if (c) { refs.give(s); *cookie = c; return S_OK; }
         s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
         ole32<release_data_t>("CoReleaseMarshalData")(s);
-        s->Release();
         return E_OUTOFMEMORY;
     }
     HRESULT WINAPI RevokeInterfaceFromGlobal(DWORD cookie) override
@@ -93,10 +95,10 @@ public:
             s = it->second;
             entries->erase(it);
         }
+        tt::CallRefs refs;
+        refs.hold(s);
         s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
-        HRESULT hr = ole32<release_data_t>("CoReleaseMarshalData")(s);
-        s->Release();
-        return hr;
+        return ole32<release_data_t>("CoReleaseMarshalData")(s);
     }
     HRESULT WINAPI GetInterfaceFromGlobal(DWORD cookie, const GUID &iid, void **out) override
     {
@@ -113,10 +115,10 @@ public:
             HRESULT hr = it->second->Clone(&s);
             if (hr < 0) return hr;
         }
+        tt::CallRefs refs;
+        refs.hold(s);
         s->Seek(0, 0, nullptr);
-        HRESULT hr = ole32<unmarshal_t>("CoUnmarshalInterface")(s, g, out);
-        s->Release();
-        return hr;
+        return ole32<unmarshal_t>("CoUnmarshalInterface")(s, g, out);
     }
 };
 Git git;

@@ -430,6 +430,30 @@ struct Lock2 {
 };
 
 ustr wstr(const WCHAR *s) { ustr r; if (s) while (*s) r += (char16_t)*s++; return r; }
+bool read_wstr_safe(const WCHAR *s, ustr &out)
+{
+    out.clear();
+    if (!s) return false;
+    size_t len = 0;
+    if (!tt_safe_cwcsnlen(s, 32768, &len)) return false;
+    out.assign((const char16_t *)s, len);
+    return true;
+}
+bool read_snb_safe(SNB snb, std::vector<ustr> &out)
+{
+    out.clear();
+    if (!snb) return true;
+    for (size_t i = 0; i < 65536; i++) {
+        WCHAR *p = nullptr;
+        if (!tt_mem_readable(snb + i, sizeof(p))) return false;
+        memcpy(&p, snb + i, sizeof(p));
+        if (!p) return true;
+        ustr nm;
+        if (!read_wstr_safe(p, nm)) return false;
+        out.push_back(std::move(nm));
+    }
+    return false;
+}
 WCHAR *co_name(const ustr &s)
 {
     WCHAR *r = (WCHAR *)tt_CoTaskMemAlloc((s.size() + 1) * sizeof(WCHAR));
@@ -705,15 +729,24 @@ public:
     cfb::Tree *vt = nullptr;
     uint32_t vn = 0;
 
-    Storage(Doc *d, const ElemRef &r, DWORD m, bool is_root) : doc(d), e(r), mode(m), root(is_root)
+    Storage(Doc *d, const ElemRef &r, DWORD m, bool is_root, std::unique_ptr<cfb::Overlay> ov) : doc(d), e(r), mode(m), root(is_root)
     {
         __atomic_store_n(&storage_vtbl, *(void **)static_cast<IStorage *>(this), __ATOMIC_RELEASE);
         doc->ref();
         me->up = e.in;
         me->at_tree = e.tree; me->at_node = e.node;
-        if (mode & STGM_TRANSACTED) { me->ov.reset(new cfb::Overlay(e.tree, e.node)); vt = me->ov.get(); vn = 0; }
+        if (ov) { me->ov = std::move(ov); vt = me->ov.get(); vn = 0; }
         else { vt = e.tree; vn = e.node; }
         if (!root) doc->open.push_back(&e);
+    }
+    static Storage *create(Doc *d, const ElemRef &r, DWORD m, bool is_root)
+    {
+        std::unique_ptr<cfb::Overlay> ov;
+        if (m & STGM_TRANSACTED) {
+            ov.reset(new (std::nothrow) cfb::Overlay(r.tree, r.node));
+            if (!ov) return nullptr;
+        }
+        return new (std::nothrow) Storage(d, r, m, is_root, std::move(ov));
     }
     void publish()
     {
@@ -886,9 +919,8 @@ public:
     /* Windows takes an empty element name where it names a storage or is looked up (Win11 26100: CreateStorage(L"")
      * and CreateStream(L"") succeed, RenameElement(x, L"") of a missing x is FILENOTFOUND) */
     static bool elem_name_ok(const ustr &n) { return n.empty() || cfb::name_valid(n); }
-    HRESULT create_elem(const WCHAR *name, DWORD m, uint8_t type, uint32_t *out)
+    HRESULT create_elem(const ustr &nm, DWORD m, uint8_t type, uint32_t *out)
     {
-        ustr nm = wstr(name);
         if (!elem_name_ok(nm)) return cfb::STG_E_INVALIDNAME;
         if (in_a_copy()) return cfb::STG_E_ACCESSDENIED;
         bool ro = !can_write(mode) && !(mode & STGM_TRANSACTED);
@@ -908,98 +940,125 @@ public:
     HRESULT WINAPI CreateStream(const WCHAR *name, DWORD m, DWORD r1, DWORD r2, IStream **out) override
     {
         if (r1 || r2) return cfb::STG_E_INVALIDPARAMETER;
-        if (!out) return cfb::STG_E_INVALIDPOINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
         *out = nullptr;
-        if (!name || !elem_name_ok(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
-        return after_copies([&] { return create_stream(name, m, out); });
+        if (!name) return cfb::STG_E_INVALIDNAME;
+        ustr nm;
+        if (!read_wstr_safe(name, nm)) return cfb::STG_E_INVALIDPOINTER;
+        if (!elem_name_ok(nm)) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
+        return after_copies([&] { return create_stream(nm, m, out); });
     }
-    HRESULT create_stream(const WCHAR *name, DWORD m, IStream **out)
+    HRESULT create_stream(const ustr &nm, DWORD m, IStream **out)
     {
-        Lock l(doc);
-        HRESULT hr = child_mode(m, false, true);
-        if (hr < 0) return hr;
-        if (doc->simple && (m & STGM_CREATE)) return cfb::STG_E_INVALIDFLAG;
-        uint32_t n;
-        if ((hr = create_elem(name, m, cfb::T_STREAM, &n)) < 0) return hr;
-        *out = new (std::nothrow) Stream(doc, child(n), m & ~STGM_CREATE, doc->simple);
-        if (!*out) { vt->destroy(n); return cfb::STG_E_INSUFFICIENTMEMORY; }
+        Stream *st = nullptr;
+        {
+            Lock l(doc);
+            HRESULT hr = child_mode(m, false, true);
+            if (hr < 0) return hr;
+            if (doc->simple && (m & STGM_CREATE)) return cfb::STG_E_INVALIDFLAG;
+            uint32_t n;
+            if ((hr = create_elem(nm, m, cfb::T_STREAM, &n)) < 0) return hr;
+            st = new (std::nothrow) Stream(doc, child(n), m & ~STGM_CREATE, doc->simple);
+            if (!st) { vt->destroy(n); return cfb::STG_E_INSUFFICIENTMEMORY; }
+        }
+        *out = st;
         return S_OK;
     }
     HRESULT WINAPI OpenStream(const WCHAR *name, void *r1, DWORD m, DWORD r2, IStream **out) override
     {
         if (r1 || r2) return cfb::STG_E_INVALIDPARAMETER;
-        if (!out) return cfb::STG_E_INVALIDPOINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
         *out = nullptr;
-        if (!name || !elem_name_ok(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
+        if (!name) return cfb::STG_E_INVALIDNAME;
+        ustr nm;
+        if (!read_wstr_safe(name, nm)) return cfb::STG_E_INVALIDPOINTER;
+        if (!elem_name_ok(nm)) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
         if (m & STGM_CREATE) return cfb::STG_E_INVALIDFLAG;
-        Lock l(doc);
-        HRESULT hr = child_mode(m, false, false);
-        if (hr < 0) return hr;
-        ustr nm = wstr(name);
-        uint32_t n;
-        cfb::Info in;
-        if (vt->find(vn, nm, &n) < 0) return cfb::STG_E_FILENOTFOUND;
-        if (doc->is_open(vt, n)) return cfb::STG_E_ACCESSDENIED;   /* Win11: open beats the wrong type */
-        if (vt->info(n, in) < 0 || in.type != cfb::T_STREAM) return cfb::STG_E_FILENOTFOUND;
-        *out = new (std::nothrow) Stream(doc, child(n), m);
-        return *out ? S_OK : cfb::STG_E_INSUFFICIENTMEMORY;
+        Stream *st = nullptr;
+        {
+            Lock l(doc);
+            HRESULT hr = child_mode(m, false, false);
+            if (hr < 0) return hr;
+            uint32_t n;
+            cfb::Info in;
+            if (vt->find(vn, nm, &n) < 0) return cfb::STG_E_FILENOTFOUND;
+            if (doc->is_open(vt, n)) return cfb::STG_E_ACCESSDENIED;   /* Win11: open beats the wrong type */
+            if (vt->info(n, in) < 0 || in.type != cfb::T_STREAM) return cfb::STG_E_FILENOTFOUND;
+            st = new (std::nothrow) Stream(doc, child(n), m);
+            if (!st) return cfb::STG_E_INSUFFICIENTMEMORY;
+        }
+        *out = st;
+        return S_OK;
     }
     HRESULT WINAPI CreateStorage(const WCHAR *name, DWORD m, DWORD r1, DWORD r2, IStorage **out) override
     {
         if (r1 || r2) return cfb::STG_E_INVALIDPARAMETER;
-        if (!out) return cfb::STG_E_INVALIDPOINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
         *out = nullptr;
-        if (!name || !elem_name_ok(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
-        return after_copies([&] { return create_storage(name, m, out); });
+        if (!name) return cfb::STG_E_INVALIDNAME;
+        ustr nm;
+        if (!read_wstr_safe(name, nm)) return cfb::STG_E_INVALIDPOINTER;
+        if (!elem_name_ok(nm)) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
+        return after_copies([&] { return create_storage(nm, m, out); });
     }
-    HRESULT create_storage(const WCHAR *name, DWORD m, IStorage **out)
+    HRESULT create_storage(const ustr &nm, DWORD m, IStorage **out)
     {
-        Lock l(doc);
-        if (doc->simple) return cfb::STG_E_INVALIDFUNCTION;
-        HRESULT hr = child_mode(m, true, true);
-        if (hr < 0) return hr;
-        uint32_t n;
-        if ((hr = create_elem(name, m, cfb::T_STORAGE, &n)) < 0) return hr;
-        Storage *s = new (std::nothrow) Storage(doc, child(n), m & ~STGM_CREATE, false);
-        if (!s) { vt->destroy(n); return cfb::STG_E_INSUFFICIENTMEMORY; }
-        s->publish();
+        Storage *s = nullptr;
+        {
+            Lock l(doc);
+            if (doc->simple) return cfb::STG_E_INVALIDFUNCTION;
+            HRESULT hr = child_mode(m, true, true);
+            if (hr < 0) return hr;
+            uint32_t n;
+            if ((hr = create_elem(nm, m, cfb::T_STORAGE, &n)) < 0) return hr;
+            s = Storage::create(doc, child(n), m & ~STGM_CREATE, false);
+            if (!s) { vt->destroy(n); return cfb::STG_E_INSUFFICIENTMEMORY; }
+            s->publish();
+        }
         *out = s;
         return S_OK;
     }
     HRESULT WINAPI OpenStorage(const WCHAR *name, IStorage *priority, DWORD m, SNB exclude, DWORD r, IStorage **out) override
     {
         if (r) return cfb::STG_E_INVALIDPARAMETER;
-        if (!out) return cfb::STG_E_INVALIDPOINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
         *out = nullptr;
-        if (!name || !elem_name_ok(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
+        if (!name) return cfb::STG_E_INVALIDNAME;
+        ustr nm;
+        if (!read_wstr_safe(name, nm)) return cfb::STG_E_INVALIDPOINTER;
+        if (!elem_name_ok(nm)) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
         if (priority) return cfb::STG_E_INVALIDFUNCTION;
         if (m & STGM_CREATE) return cfb::STG_E_INVALIDFLAG;
-        Lock l(doc);
-        if (doc->simple) return cfb::STG_E_INVALIDFUNCTION;
-        HRESULT hr = child_mode(m, true);
-        if (hr < 0) return hr;
-        ustr nm = wstr(name);
-        uint32_t n;
-        cfb::Info in;
-        if (vt->find(vn, nm, &n) < 0) return cfb::STG_E_FILENOTFOUND;
-        if (doc->is_open(vt, n)) return cfb::STG_E_ACCESSDENIED;   /* Win11: open beats the wrong type */
-        if (vt->info(n, in) < 0 || in.type != cfb::T_STORAGE) return cfb::STG_E_FILENOTFOUND;
-        /* only a transacted child can open with parts left out: in direct mode that would destroy them (Windows: must be NULL) */
-        if (exclude && !(m & STGM_TRANSACTED)) return cfb::STG_E_INVALIDPARAMETER;
-        Storage *s = new (std::nothrow) Storage(doc, child(n), m, false);
-        if (!s) return cfb::STG_E_INSUFFICIENTMEMORY;
-        if (exclude) s->apply_exclude(exclude);
-        s->publish();
+        std::vector<ustr> excl;
+        if (exclude && (m & STGM_TRANSACTED) && !read_snb_safe(exclude, excl)) return cfb::STG_E_INVALIDPOINTER;
+        Storage *s = nullptr;
+        {
+            Lock l(doc);
+            if (doc->simple) return cfb::STG_E_INVALIDFUNCTION;
+            HRESULT hr = child_mode(m, true);
+            if (hr < 0) return hr;
+            uint32_t n;
+            cfb::Info in;
+            if (vt->find(vn, nm, &n) < 0) return cfb::STG_E_FILENOTFOUND;
+            if (doc->is_open(vt, n)) return cfb::STG_E_ACCESSDENIED;   /* Win11: open beats the wrong type */
+            if (vt->info(n, in) < 0 || in.type != cfb::T_STORAGE) return cfb::STG_E_FILENOTFOUND;
+            /* only a transacted child can open with parts left out: in direct mode that would destroy them (Windows: must be NULL) */
+            if (exclude && !(m & STGM_TRANSACTED)) return cfb::STG_E_INVALIDPARAMETER;
+            s = Storage::create(doc, child(n), m, false);
+            if (!s) return cfb::STG_E_INSUFFICIENTMEMORY;
+            if (!excl.empty()) s->apply_exclude(excl);
+            s->publish();
+        }
         *out = s;
         return S_OK;
     }
     /* snbExclude: the named elements open empty */
-    void apply_exclude(SNB snb)
+    void apply_exclude(const std::vector<ustr> &excl)
     {
-        for (WCHAR **p = snb; *p; p++) {
+        for (const ustr &name : excl) {
             uint32_t n;
             cfb::Info in;
-            if (vt->find(vn, wstr(*p), &n) < 0 || vt->info(n, in) < 0) continue;
+            if (vt->find(vn, name, &n) < 0 || vt->info(n, in) < 0) continue;
             if (in.type == cfb::T_STREAM) vt->set_size(n, 0);
             else { std::vector<uint32_t> k; vt->kids(n, k); for (uint32_t c : k) vt->destroy(c); }
         }
@@ -1103,12 +1162,20 @@ public:
     {
         if (!dst) return cfb::STG_E_INVALIDPOINTER;
         if (niid && !iids) return cfb::STG_E_INVALIDPOINTER;
+        size_t ibytes = 0;
+        if (niid && (!tt::checked_mul((size_t)niid, sizeof(GUID), &ibytes) || !tt_mem_readable(iids, ibytes)))
+            return cfb::STG_E_INVALIDPOINTER;
         bool no_stg = false, no_stm = false;
-        for (DWORD i = 0; i < niid; i++) { if (iids[i] == IID_IStorage) no_stg = true; if (iids[i] == IID_IStream) no_stm = true; }
+        for (DWORD i = 0; i < niid; i++) {
+            GUID g;
+            memcpy(&g, iids + i, sizeof(g));
+            if (g == IID_IStorage) no_stg = true;
+            if (g == IID_IStream) no_stm = true;
+        }
         if (dst == static_cast<IStorage *>(this)) return cfb::STG_E_ACCESSDENIED;
-        tt::ComPtr<Storage> d = as_ours(dst);
         std::vector<ustr> skip;
-        if (exclude) for (WCHAR **p = exclude; *p; p++) skip.push_back(wstr(*p));
+        if (exclude && !read_snb_safe(exclude, skip)) return cfb::STG_E_INVALIDPOINTER;
+        tt::ComPtr<Storage> d = as_ours(dst);
         if (!d) {
             void *dvt = nullptr;
             void *own = __atomic_load_n(&storage_vtbl, __ATOMIC_ACQUIRE);
@@ -1141,7 +1208,8 @@ public:
         if (!name || !newname) return cfb::STG_E_INVALIDNAME;
         if (flags > 1) return cfb::STG_E_INVALIDFLAG;
         if (!dst) return cfb::STG_E_INVALIDPOINTER;
-        ustr nm = wstr(name), nn = wstr(newname);
+        ustr nm, nn;
+        if (!read_wstr_safe(name, nm) || !read_wstr_safe(newname, nn)) return cfb::STG_E_INVALIDPOINTER;
         if (!elem_name_ok(nn)) return cfb::STG_E_INVALIDNAME;   /* L"" is one (Windows 11, sweep166 MoveElementTo_with_it.empty) */
         tt::ComPtr<Storage> d = as_ours(dst);
         if (!d) {
@@ -1212,27 +1280,36 @@ public:
             { tt::AppCall app; hr = dst->CreateStream(as, (over != Over::no ? STGM_CREATE : 0u) | RW_EX, 0, 0, &s); }
             if (hr < 0) return hr;
             if (!s) return cfb::STG_E_INVALIDPOINTER;
+            tt::CallRefs refs;
+            refs.hold(s, [](void *p) { tt::com_release_safe(static_cast<IStream *>(p)); });
             if (!tt_probe_com_iface(s, 5, true)) {
-                tt::com_release_safe(s);
+                refs.undo(s);
                 { tt::AppCall app; dst->DestroyElement(as); }
                 return cfb::STG_E_INVALIDPOINTER;
             }
-            std::vector<uint8_t> buf(65536);
+            uint8_t *buf = (uint8_t *)malloc(65536);
+            if (!buf) {
+                refs.undo(s);
+                { tt::AppCall app; dst->DestroyElement(as); }
+                return cfb::STG_E_INSUFFICIENTMEMORY;
+            }
+            refs.hold(buf, free);
             for (uint64_t off = 0;;) {
                 size_t got = 0;
                 {
                     Lock l(doc);
                     if (!valid() || !sc->ok() || !t->alive(n, n_gen)) { hr = cfb::STG_E_REVERTED; break; }
-                    hr = t->read(n, off, buf.data(), buf.size(), &got);
+                    hr = t->read(n, off, buf, 65536, &got);
                 }
                 if (hr < 0 || !got) break;
                 ULONG w = 0;
-                { tt::AppCall app; hr = s->Write(buf.data(), (ULONG)got, &w); }
+                { tt::AppCall app; hr = s->Write(buf, (ULONG)got, &w); }
                 if (hr < 0) break;
                 if (w < got) { hr = cfb::STG_E_WRITEFAULT; break; }   /* a move destroys the source after S_OK */
                 off += got;
             }
-            tt::com_release_safe(s);
+            refs.undo(buf);
+            refs.undo(s);
             if (hr < 0) { tt::AppCall app; dst->DestroyElement(as); }   /* a cut element does not stay (Win11 26100) */
             return hr < 0 ? hr : S_OK;
         }
@@ -1247,14 +1324,16 @@ public:
         }
         if (hr < 0) return hr;
         if (!sub) return cfb::STG_E_INVALIDPOINTER;
+        tt::CallRefs refs;
+        refs.hold(sub, [](void *p) { tt::com_release_safe(static_cast<IStorage *>(p)); });
         if (!tt_probe_com_iface(sub, 17, true)) {
-            tt::com_release_safe(sub);
+            refs.undo(sub);
             if (made) { tt::AppCall app; dst->DestroyElement(as); }
             return cfb::STG_E_INVALIDPOINTER;
         }
         static const std::vector<ustr> no_skip;
         hr = copy_foreign(sc, t, n, n_gen, sub, no_stg, no_stm, no_skip, depth + 1);
-        tt::com_release_safe(sub);
+        refs.undo(sub);
         if (hr < 0 && made) { tt::AppCall app; dst->DestroyElement(as); }
         return hr;
     }
@@ -1339,36 +1418,44 @@ public:
     }
     HRESULT WINAPI EnumElements(DWORD r1, void *r2, DWORD r3, IEnumSTATSTG **out) override
     {
-        if (!out) return cfb::STG_E_INVALIDPOINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
         *out = nullptr;
         if (r1 || r2 || r3) return cfb::STG_E_INVALIDPARAMETER;
-        Lock l(doc);
-        if (!valid()) return cfb::STG_E_REVERTED;
-        if (!can_read(mode)) return cfb::STG_E_ACCESSDENIED;
-        *out = make_stat_enum(this);
-        return *out ? S_OK : cfb::STG_E_INSUFFICIENTMEMORY;
+        IEnumSTATSTG *en = nullptr;
+        {
+            Lock l(doc);
+            if (!valid()) return cfb::STG_E_REVERTED;
+            if (!can_read(mode)) return cfb::STG_E_ACCESSDENIED;
+            en = make_stat_enum(this);
+            if (!en) return cfb::STG_E_INSUFFICIENTMEMORY;
+        }
+        *out = en;
+        return S_OK;
     }
     HRESULT WINAPI DestroyElement(const WCHAR *name) override
     {
         if (!name) return cfb::STG_E_INVALIDPOINTER;
-        if (!elem_name_ok(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* before the access check (Win11 26100) */
-        return after_copies([&] { return destroy_element(name); });
+        ustr nm;
+        if (!read_wstr_safe(name, nm)) return cfb::STG_E_INVALIDPOINTER;
+        if (!elem_name_ok(nm)) return cfb::STG_E_INVALIDNAME;   /* before the access check (Win11 26100) */
+        return after_copies([&] { return destroy_element(nm); });
     }
-    HRESULT destroy_element(const WCHAR *name)
+    HRESULT destroy_element(const ustr &nm)
     {
         Lock l(doc);
         if (!valid()) return cfb::STG_E_REVERTED;
         if (doc->simple) return cfb::STG_E_INVALIDFUNCTION;
         if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;
         uint32_t n;
-        if (vt->find(vn, wstr(name), &n) < 0) return cfb::STG_E_FILENOTFOUND;
+        if (vt->find(vn, nm, &n) < 0) return cfb::STG_E_FILENOTFOUND;
         return destroy_elem(n);
     }
     HRESULT WINAPI RenameElement(const WCHAR *from, const WCHAR *to) override
     {
         if (!from || !to) return cfb::STG_E_INVALIDNAME;
-        ustr nt = wstr(to);
-        if (!elem_name_ok(wstr(from)) || !elem_name_ok(nt)) return cfb::STG_E_INVALIDNAME;   /* an over-long old name too */
+        ustr nf, nt;
+        if (!read_wstr_safe(from, nf) || !read_wstr_safe(to, nt)) return cfb::STG_E_INVALIDPOINTER;
+        if (!elem_name_ok(nf) || !elem_name_ok(nt)) return cfb::STG_E_INVALIDNAME;   /* an over-long old name too */
         Lock l(doc);
         if (!valid()) return cfb::STG_E_REVERTED;
         if (doc->simple) return cfb::STG_E_INVALIDFUNCTION;
@@ -1376,7 +1463,7 @@ public:
         uint32_t n, x;
         /* Win11 26100 checks the destination first: one that exists is denied, open or not */
         if (vt->find(vn, nt, &x) >= 0) return cfb::STG_E_ACCESSDENIED;
-        if (vt->find(vn, wstr(from), &n) < 0) return cfb::STG_E_FILENOTFOUND;
+        if (vt->find(vn, nf, &n) < 0) return cfb::STG_E_FILENOTFOUND;
         if (doc->is_open(vt, n)) return cfb::STG_E_ACCESSDENIED;
         return vt->rename(n, nt);
     }
@@ -1385,7 +1472,8 @@ public:
         (void)a;
         if (c && !tt_mem_readable(c, sizeof(*c))) return cfb::STG_E_INVALIDPOINTER;
         if (m && !tt_mem_readable(m, sizeof(*m))) return cfb::STG_E_INVALIDPOINTER;
-        ustr nm = name ? wstr(name) : ustr();
+        ustr nm;
+        if (name && !read_wstr_safe(name, nm)) return cfb::STG_E_INVALIDPOINTER;
         uint64_t cv = c ? ft64(*c) : 0, mv = m ? ft64(*m) : 0;
         Lock l(doc);
         if (!valid()) return cfb::STG_E_REVERTED;
@@ -1548,11 +1636,16 @@ public:
     }
     HRESULT WINAPI Clone(IEnumSTATSTG **out) override
     {
-        if (!out) return cfb::STG_E_INVALIDPOINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
         *out = nullptr;
-        Lock l(stg->doc);   /* (last) */
-        *out = new (std::nothrow) StatEnum(*this);
-        return *out ? S_OK : cfb::STG_E_INSUFFICIENTMEMORY;
+        StatEnum *e = nullptr;
+        {
+            Lock l(stg->doc);   /* (last) */
+            e = new (std::nothrow) StatEnum(*this);
+            if (!e) return cfb::STG_E_INSUFFICIENTMEMORY;
+        }
+        *out = e;
+        return S_OK;
     }
 };
 IEnumSTATSTG *make_stat_enum(Storage *s) { return new (std::nothrow) StatEnum(s); }
@@ -1645,7 +1738,7 @@ IStorage *make_root(Doc *doc, DWORD mode)
         test_oom = GetEnvironmentVariableA_("TT_TEST_STG_MAKE_ROOT_OOM", v, sizeof(v)) == 1 && v[0] == '1';
     }
     Storage *s = __builtin_expect(test_oom, 0) ? nullptr
-        : new (std::nothrow) Storage(doc, r, mode & ~(STGM_CREATE | STGM_CONVERT), true);
+        : Storage::create(doc, r, mode & ~(STGM_CREATE | STGM_CONVERT), true);
     doc->unref();   /* the root holds it now */
     if (s) s->publish();
     return s;
@@ -1728,12 +1821,14 @@ HRESULT create_docfile(const WCHAR *name, DWORD mode, int version, IStorage **ou
 
 HRESULT open_doc(Doc *doc, DWORD mode, SNB exclude, IStorage **out)
 {
+    std::vector<ustr> excl;
+    if (exclude && !read_snb_safe(exclude, excl)) { doc->bk.reset(); delete doc; return cfb::STG_E_INVALIDPOINTER; }
     bool write = can_write(mode) && !(mode & STGM_PRIORITY);
     HRESULT hr = doc->file.open(doc->bk.get(), write);
     if (hr < 0) { doc->bk.reset(); delete doc; return hr; }
     IStorage *s = make_root(doc, mode);
     if (!s) return cfb::STG_E_INSUFFICIENTMEMORY;
-    if (exclude) static_cast<Storage *>(s)->apply_exclude(exclude);
+    if (!excl.empty()) static_cast<Storage *>(s)->apply_exclude(excl);
     *out = s;
     return S_OK;
 }

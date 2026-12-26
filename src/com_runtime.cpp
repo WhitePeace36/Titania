@@ -136,11 +136,15 @@ struct ComStubVtbl {
 struct ComStubObj { const ComStubVtbl *lpVtbl; };
 static void com_stub_disconnect_thunk(void *arg)
 {
+    if (!tt_probe_com_slots(arg, { 4 }, true)) return;
     auto *s = static_cast<ComStubObj *>(arg);
-    if (!s || !tt_mem_readable(s, sizeof(*s))) return;
-    const ComStubVtbl *vtbl = s->lpVtbl;
-    if (!vtbl || !tt_mem_readable(vtbl, sizeof(ComStubVtbl)) || !vtbl->disconnect) return;
-    vtbl->disconnect(s);
+    size_t v = 0, f = 0;
+    if (!tt_peek_word((const size_t *)&s->lpVtbl, &v) || !v ||
+        !tt_peek_word((const size_t *)&((const ComStubVtbl *)v)->disconnect, &f) || !f ||
+        !tt_code_callable((const void *)f))
+        return;
+    tt::AppCall app;
+    ((void (WINAPI *)(void *))f)(s);
 }
 }
 extern "C" void tt_com_safe_release(void *unk)
@@ -234,6 +238,7 @@ bool single_use(const reg_class &c) { return (c.flags & (REGCLS_MULTIPLEUSE | RE
 tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt, long *reg_apt_out = nullptr)
 {
     if (__builtin_expect(__atomic_load_n(&classes_live_count, __ATOMIC_ACQUIRE) == 0, 1)) return nullptr;
+    reg_class *pinned_c = nullptr;
     tt::IUnknown *obj = nullptr;
     DWORD cookie = 0;
     long found_apt = apt;
@@ -245,6 +250,7 @@ tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt, long *reg_
             if (single_use(*c)) need_wr = true;
             else {
                 __atomic_add_fetch(&c->in_use, 1, __ATOMIC_ACQ_REL);
+                pinned_c = c;
                 obj = c->obj;
                 cookie = c->cookie;
                 found_apt = c->apt;
@@ -259,6 +265,7 @@ tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt, long *reg_
                 if ((c->ctx & CLSCTX_LOCAL_SERVER) && !local_registered_locked(clsid)) unpublish = true;
             }
             __atomic_add_fetch(&c->in_use, 1, __ATOMIC_ACQ_REL);
+            pinned_c = c;
             obj = c->obj;
             cookie = c->cookie;
             found_apt = c->apt;
@@ -267,9 +274,11 @@ tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt, long *reg_
     if (unpublish) orpc::publish_class(clsid, false);
     if (!obj) return nullptr;
     if (reg_apt_out) *reg_apt_out = found_apt;
-    obj->AddRef();
+    tt::UnwindUndo pin_u(pinned_c, [](void *p) { unpin_class(static_cast<reg_class *>(p)->cookie); }, false);
+    bool added = tt::com_addref_safe(obj);
+    pin_u.end();
     unpin_class(cookie);
-    return obj;
+    return added ? obj : nullptr;
 }
 }
 
@@ -278,6 +287,7 @@ tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt, long *reg_
 tt::IUnknown *tt_com_remote_class(const GUID &clsid, const GUID &iid, long *apt, HRESULT *hr)
 {
     (void)iid;
+    reg_class *pinned_c = nullptr;
     tt::IUnknown *obj = nullptr;
     DWORD cookie = 0;
     bool unpublish = false;
@@ -286,13 +296,16 @@ tt::IUnknown *tt_com_remote_class(const GUID &clsid, const GUID &iid, long *apt,
         if (reg_class *c = pick_locked(clsid, CLSCTX_LOCAL_SERVER, -1)) {
             if (single_use(*c)) c->used = true;
             __atomic_add_fetch(&c->in_use, 1, __ATOMIC_ACQ_REL);
-            obj = c->obj; cookie = c->cookie; *apt = c->apt;
+            pinned_c = c; obj = c->obj; cookie = c->cookie; *apt = c->apt;
             unpublish = !local_registered_locked(clsid);
         }
     }
     if (obj) {
-        obj->AddRef();
+        tt::UnwindUndo pin_u(pinned_c, [](void *p) { unpin_class(static_cast<reg_class *>(p)->cookie); }, false);
+        bool added = tt::com_addref_safe(obj);
+        pin_u.end();
         unpin_class(cookie);
+        if (!added) obj = nullptr;
     }
     if (unpublish) orpc::publish_class(clsid, false);
     if (!obj) *hr = REGDB_E_CLASSNOTREG;
@@ -1450,7 +1463,9 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
     if (apt < 0) return;   /* Windows: no-op on threads where COM is not initialized */
     bool is_sta = apt > 0;
     typedef HRESULT (WINAPI *dcun_t)(void);
-    std::vector<HMODULE> cand, ok_unload, unload;
+    auto *cand = new (std::nothrow) std::vector<HMODULE>();
+    if (!cand) return;
+    std::vector<HMODULE> ok_unload, unload;
     /* Snapshot all non-probing servers and mark them probing so no concurrent call frees them while we call
      * DllCanUnloadNow unlocked (Win11 26100 RUN27 JG 5: DllCanUnloadNow is asked on every call even for
      * non-matching ThreadingModel/apartment combinations). */
@@ -1459,20 +1474,32 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
         if (s.probing) continue;
         s.probing = true;
         s.used = false;
-        cand.push_back(s.mod);
+        cand->push_back(s.mod);
     }
     pthread_mutex_unlock(&servers_lock);
-    if (cand.empty()) return;
+    if (cand->empty()) { delete cand; return; }
+    tt::UnwindUndo probe_u(cand, [](void *p) {
+        auto *v = static_cast<std::vector<HMODULE> *>(p);
+        pthread_mutex_lock(&servers_lock);
+        for (HMODULE m : *v)
+            for (server_dll &s : servers) if (s.mod == m) { s.probing = false; break; }
+        pthread_mutex_unlock(&servers_lock);
+        delete v;
+    }, false);
     auto gpa = api<void *(WINAPI *)(HMODULE, const char *)>("kernel32", "GetProcAddress");
-    for (HMODULE m : cand) {
+    for (HMODULE m : *cand) {
         dcun_t can = (dcun_t)gpa(m, "DllCanUnloadNow");
-        if (can && can() == S_OK) ok_unload.push_back(m);
+        if (can && tt_code_callable((const void *)can)) {
+            HRESULT hr = S_FALSE;
+            { tt::AppCall app; hr = can(); }
+            if (hr == S_OK) ok_unload.push_back(m);
+        }
     }
     uint64_t now_100ns = tt_monotonic_100ns();
     if (!now_100ns) now_100ns = 1;
     uint64_t delay_100ns = (uint64_t)(delay == 0xFFFFFFFFu ? 600000u : delay) * 10000ull;
     pthread_mutex_lock(&servers_lock);
-    for (HMODULE m : cand) {
+    for (HMODULE m : *cand) {
         bool want = false;
         for (HMODULE u : ok_unload) if (u == m) { want = true; break; }
         for (size_t i = 0; i < servers.size(); i++) {
@@ -1497,6 +1524,8 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
         }
     }
     pthread_mutex_unlock(&servers_lock);
+    probe_u.end();
+    delete cand;
     auto fl = api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary");
     for (HMODULE m : unload) fl(m);
 }
@@ -1597,12 +1626,28 @@ void now_filetime(FILETIME *t)
     tt_ft100_store(tt_now_ft100(), t);
 }
 
+void safe_rel_unk(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+
 class MonikerEnum final : public tt::Com<MonikerEnum, IEnumMoniker> {
     std::vector<IMoniker *> items_; size_t pos_ = 0;
+    explicit MonikerEnum(std::vector<IMoniker *> v, size_t pos) : items_(static_cast<std::vector<IMoniker *> &&>(v)), pos_(pos) {}
 public:
-    explicit MonikerEnum(std::vector<IMoniker *> v, size_t pos = 0) : items_(static_cast<std::vector<IMoniker *> &&>(v)), pos_(pos)
+    static MonikerEnum *create(const std::vector<IMoniker *> &src, size_t pos = 0)
     {
-        for (IMoniker *m : items_) if (tt_probe_com_iface(m, 3, true)) { tt::AppCall app; m->AddRef(); }
+        std::vector<IMoniker *> v;
+        v.reserve(src.size());
+        tt::CallRefs refs;
+        for (IMoniker *m : src) {
+            if (tt_probe_com_iface(m, 3, true)) {
+                { tt::AppCall app; m->AddRef(); }
+                refs.hold(m, safe_rel_unk);
+                v.push_back(m);
+            }
+        }
+        MonikerEnum *e = new (std::nothrow) MonikerEnum(std::move(v), pos);
+        if (!e) return nullptr;
+        for (IMoniker *m : e->items_) refs.give(m);
+        return e;
     }
     ~MonikerEnum()
     {
@@ -1615,16 +1660,20 @@ public:
         if (fetched && !tt_mem_writable(fetched, sizeof(*fetched))) return E_POINTER;
         if (!tt_probe_write_array(out, n, sizeof(IMoniker *))) return E_POINTER;
         AddRef();
+        tt::CallRefs refs;
+        refs.hold(static_cast<IEnumMoniker *>(this));
         ULONG k = 0;
         while (k < n && pos_ < items_.size()) {
             IMoniker *m = items_[pos_++];
-            if (tt_probe_com_iface(m, 3, true)) { tt::AppCall app; m->AddRef(); }
+            if (tt_probe_com_iface(m, 3, true)) {
+                { tt::AppCall app; m->AddRef(); }
+                refs.hold(m, safe_rel_unk);
+            }
             out[k++] = m;
         }
+        for (ULONG j = 0; j < k; j++) refs.give(out[j]);
         if (fetched) *fetched = k;
-        HRESULT hr = (k == n) ? S_OK : S_FALSE;
-        Release();
-        return hr;
+        return (k == n) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override { size_t left = items_.size() - pos_; if (n > left) { pos_ = items_.size(); return S_FALSE; } pos_ += n; return S_OK; }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
@@ -1632,7 +1681,7 @@ public:
     {
         if (!out) return E_INVALIDARG;
         if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = new (std::nothrow) MonikerEnum(items_, pos_);
+        *out = MonikerEnum::create(items_, pos_);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
 };
@@ -1649,6 +1698,8 @@ HRESULT rot_prepare_moniker(IMoniker *name, bool for_register, IMoniker **reduce
     IBindCtx *bc = nullptr;
     HRESULT hr = api<cbc_t>("ole32", "CreateBindCtx")(0, &bc);
     if (hr < 0 || !bc) return hr < 0 ? hr : E_OUTOFMEMORY;
+    tt::CallRefs refs;
+    refs.hold(bc);
 
     IMoniker *reduced = nullptr;
     HRESULT rhr = E_FAIL;
@@ -1656,10 +1707,11 @@ HRESULT rot_prepare_moniker(IMoniker *name, bool for_register, IMoniker **reduce
     bool use_reduced = (rhr >= 0 && reduced && tt_probe_com_iface(reduced, 23, true));
     IMoniker *use_mk = use_reduced ? reduced : name;
     if (!use_reduced) {
-        if (reduced && tt_probe_com_iface(reduced, 3, true)) { tt::AppCall app; reduced->Release(); }
+        if (rhr >= 0 && reduced) tt::com_release_safe(reduced);
         reduced = nullptr;
         { tt::AppCall app; name->AddRef(); }
     }
+    refs.hold(use_mk, safe_rel_unk);
 
     if (ft_out) {
         now_filetime(ft_out);
@@ -1675,28 +1727,27 @@ HRESULT rot_prepare_moniker(IMoniker *name, bool for_register, IMoniker **reduce
     HRESULT qhr = E_NOINTERFACE;
     { tt::AppCall app; qhr = use_mk->QueryInterface(IID_IROTData, (void **)&rd); }
     if (qhr >= 0 && rd && tt_probe_com_iface(rd, 4, true)) {
+        refs.hold(rd, safe_rel_unk);
         BYTE buf[2048];
         ULONG cb = 0;
         HRESULT ghr = E_FAIL;
-        { tt::AppCall app; ghr = rd->GetComparisonData(buf, sizeof(buf), &cb); rd->Release(); }
-        bc->Release();
+        { tt::AppCall app; ghr = rd->GetComparisonData(buf, sizeof(buf), &cb); }
+        refs.undo(rd);
+        refs.undo(bc);
         if (ghr == S_OK && cb <= sizeof(buf)) {
             comp_out->assign(buf, buf + cb);
-            if (reduced_out) *reduced_out = use_mk;
-            else if (tt_probe_com_iface(use_mk, 3, true)) { tt::AppCall app; use_mk->Release(); }
+            if (reduced_out) { refs.give(use_mk); *reduced_out = use_mk; }
             return S_OK;
         }
         /* CompositeMoniker containing a PointerMoniker returns E_NOTIMPL from GetComparisonData,
          * yet Windows ROT::Register still succeeds for (I1, I1, P) (moniker.c:3342). */
         if (ghr == E_NOTIMPL) {
-            if (reduced_out) *reduced_out = use_mk;
-            else if (tt_probe_com_iface(use_mk, 3, true)) { tt::AppCall app; use_mk->Release(); }
+            if (reduced_out) { refs.give(use_mk); *reduced_out = use_mk; }
             return S_OK;
         }
-        if (tt_probe_com_iface(use_mk, 3, true)) { tt::AppCall app; use_mk->Release(); }
         return ghr < 0 ? ghr : E_FAIL;
-    } else if (rd && tt_probe_com_iface(rd, 3, true)) {
-        tt::AppCall app; rd->Release();
+    } else if (qhr >= 0 && rd) {
+        tt::com_release_safe(rd);
     }
 
     WCHAR *disp = nullptr;
@@ -1715,37 +1766,24 @@ HRESULT rot_prepare_moniker(IMoniker *name, bool for_register, IMoniker **reduce
                 { tt::AppCall app; ir = use_mk->IsRunning(bc, nullptr, nullptr); }
                 if (ir == S_FALSE) ret = E_INVALIDARG;
             }
-            bc->Release();
-            if (tt_probe_com_iface(use_mk, 3, true)) { tt::AppCall app; use_mk->Release(); }
             return ret;
         }
         /* Minimal custom monikers without GetDisplayName/IROTData still match in-process by IsEqual. */
-        bc->Release();
-        if (reduced_out) *reduced_out = use_mk;
-        else if (tt_probe_com_iface(use_mk, 3, true)) { tt::AppCall app; use_mk->Release(); }
+        if (reduced_out) { refs.give(use_mk); *reduced_out = use_mk; }
         return S_OK;
     }
+    refs.hold(disp, [](void *p) { tt_CoTaskMemFree(p); });
     GUID clsid = {};
     HRESULT chr = E_FAIL;
     { tt::AppCall app; chr = use_mk->GetClassID(&clsid); }
-    bc->Release();
-    if (chr < 0) {
-        tt_CoTaskMemFree(disp);
-        if (tt_probe_com_iface(use_mk, 3, true)) { tt::AppCall app; use_mk->Release(); }
-        return chr;
-    }
+    refs.undo(bc);
+    if (chr < 0) return chr;
     size_t dlen = 0;
-    if (!tt_safe_cwcsnlen(disp, 32768, &dlen)) {
-        tt_CoTaskMemFree(disp);
-        if (tt_probe_com_iface(use_mk, 3, true)) { tt::AppCall app; use_mk->Release(); }
-        return E_POINTER;
-    }
+    if (!tt_safe_cwcsnlen(disp, 32768, &dlen)) return E_POINTER;
     comp_out->resize(sizeof(GUID) + (dlen + 1) * sizeof(WCHAR));
     memcpy(comp_out->data(), &clsid, sizeof(GUID));
     memcpy(comp_out->data() + sizeof(GUID), disp, (dlen + 1) * sizeof(WCHAR));
-    tt_CoTaskMemFree(disp);
-    if (reduced_out) *reduced_out = use_mk;
-    else if (tt_probe_com_iface(use_mk, 3, true)) { tt::AppCall app; use_mk->Release(); }
+    if (reduced_out) { refs.give(use_mk); *reduced_out = use_mk; }
     return S_OK;
 }
 /* Finds a live registered entry matching comp (or name via IsEqual when comp is empty) without
@@ -1753,7 +1791,8 @@ HRESULT rot_prepare_moniker(IMoniker *name, bool for_register, IMoniker **reduce
 DWORD rot_find_cookie(IMoniker *name, const std::vector<BYTE> *comp)
 {
     std::vector<std::pair<DWORD, IMoniker *>> cand;
-    std::vector<DWORD> pinned;
+    auto *pinned = new (std::nothrow) std::vector<DWORD>();
+    if (!pinned) return 0;
     {
         tt::ScopedRdLock l(rot_lock);
         if (comp && !comp->empty()) {
@@ -1761,9 +1800,10 @@ DWORD rot_find_cookie(IMoniker *name, const std::vector<BYTE> *comp)
             if (cit != rot_by_comp.end()) {
                 for (DWORD ck : cit->second) {
                     auto it = rot.find(ck);
-                    if (it != rot.end() && !it->second.revoked && it->second.comp == *comp) return ck;
+                    if (it != rot.end() && !it->second.revoked && it->second.comp == *comp) { delete pinned; return ck; }
                 }
             }
+            delete pinned;
             return 0;
         }
         if (name) {
@@ -1771,7 +1811,7 @@ DWORD rot_find_cookie(IMoniker *name, const std::vector<BYTE> *comp)
             if (mit != rot_by_moniker.end()) {
                 for (DWORD ck : mit->second) {
                     auto it = rot.find(ck);
-                    if (it != rot.end() && !it->second.revoked) return ck;
+                    if (it != rot.end() && !it->second.revoked) { delete pinned; return ck; }
                 }
             }
             for (auto &kv : rot) {
@@ -1779,10 +1819,15 @@ DWORD rot_find_cookie(IMoniker *name, const std::vector<BYTE> *comp)
                 if (e.revoked || !e.name || !e.comp.empty()) continue;
                 __atomic_add_fetch(&e.in_use, 1, __ATOMIC_ACQ_REL);
                 cand.push_back({ e.cookie, e.name });
-                pinned.push_back(e.cookie);
+                pinned->push_back(e.cookie);
             }
         }
     }
+    tt::UnwindUndo pin_u(pinned, [](void *p) {
+        auto *v = static_cast<std::vector<DWORD> *>(p);
+        rot_unpin(*v);
+        delete v;
+    }, false);
     DWORD hit = 0;
     for (auto &[ck, m] : cand) {
         if (tt_probe_com_iface(m, 14, true)) {
@@ -1791,7 +1836,9 @@ DWORD rot_find_cookie(IMoniker *name, const std::vector<BYTE> *comp)
             if (eq == S_OK) { hit = ck; break; }
         }
     }
-    rot_unpin(pinned);
+    pin_u.end();
+    rot_unpin(*pinned);
+    delete pinned;
     return hit;
 }
 /* Pin and AddRef the object of entry `cookie` (or matching name/comp) outside rot_lock. */
@@ -1799,17 +1846,21 @@ bool rot_lookup_obj(IMoniker *name, const std::vector<BYTE> *comp, tt::IUnknown 
 {
     DWORD ck = rot_find_cookie(name, comp);
     if (!ck) return false;
+    rot_entry *pinned_e = nullptr;
     tt::IUnknown *obj = nullptr;
     {
         tt::ScopedRdLock l(rot_lock);
         auto it = rot.find(ck);
         if (it != rot.end() && !it->second.revoked) {
             __atomic_add_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL);
+            pinned_e = &it->second;
             obj = it->second.obj;
         }
     }
     if (!obj) return false;
+    tt::UnwindUndo pin_u(pinned_e, [](void *p) { rot_unpin({ static_cast<rot_entry *>(p)->cookie }); }, false);
     if (tt_probe_com_iface(obj, 3, true)) { tt::AppCall app; obj->AddRef(); }
+    pin_u.end();
     rot_unpin({ ck });
     *out = obj;
     return true;
@@ -1978,11 +2029,11 @@ public:
         std::vector<BYTE> comp;
         HRESULT hr = rot_prepare_moniker(name, true, &reduced, &ft, &comp);
         if (hr < 0) return hr;
+        tt::CallRefs refs;
+        if (reduced) refs.hold(reduced, safe_rel_unk);
         /* Windows looks at the moniker first, then at the caller's right to let any client in. */
-        hr = flags & 2u /* ROTFLAGS_ALLOWANYCLIENT */ ? (HRESULT)0x80004015 /* CO_E_WRONG_SERVER_IDENTITY */
-                                                      : rot_register(flags, obj, reduced, std::move(comp), &ft, cookie);
-        if (reduced && tt_probe_com_iface(reduced, 3, true)) { tt::AppCall app; reduced->Release(); }
-        return hr;
+        return flags & 2u /* ROTFLAGS_ALLOWANYCLIENT */ ? (HRESULT)0x80004015 /* CO_E_WRONG_SERVER_IDENTITY */
+                                                        : rot_register(flags, obj, reduced, std::move(comp), &ft, cookie);
     }
     HRESULT WINAPI Revoke(DWORD cookie) override { return rot_revoke(cookie); }
     HRESULT WINAPI IsRunning(IMoniker *name) override
@@ -1992,9 +2043,10 @@ public:
         std::vector<BYTE> comp;
         HRESULT hr = rot_prepare_moniker(name, false, &reduced, nullptr, &comp);
         if (hr < 0) return S_FALSE;
+        tt::CallRefs refs;
+        if (reduced) refs.hold(reduced, safe_rel_unk);
         bool found = rot_find_cookie(reduced, &comp) != 0;
         if (!found) rot_remote(&comp, true, &found);
-        if (reduced && tt_probe_com_iface(reduced, 3, true)) { tt::AppCall app; reduced->Release(); }
         return found ? S_OK : S_FALSE;
     }
     HRESULT WINAPI GetObject(IMoniker *name, tt::IUnknown **out) override
@@ -2006,9 +2058,9 @@ public:
         std::vector<BYTE> comp;
         HRESULT hr = rot_prepare_moniker(name, false, &reduced, nullptr, &comp);
         if (hr < 0) return hr;
-        hr = rot_get(reduced, &comp, out);
-        if (reduced && tt_probe_com_iface(reduced, 3, true)) { tt::AppCall app; reduced->Release(); }
-        return hr;
+        tt::CallRefs refs;
+        if (reduced) refs.hold(reduced, safe_rel_unk);
+        return rot_get(reduced, &comp, out);
     }
     HRESULT WINAPI NoteChangeTime(DWORD cookie, FILETIME *t) override
     {
@@ -2028,8 +2080,10 @@ public:
         std::vector<BYTE> comp;
         HRESULT hr = rot_prepare_moniker(name, false, &reduced, nullptr, &comp);
         if (hr < 0) return MK_E_UNAVAILABLE;
+        tt::CallRefs refs;
+        if (reduced) refs.hold(reduced, safe_rel_unk);
         DWORD ck = rot_find_cookie(reduced, &comp);
-        if (reduced && tt_probe_com_iface(reduced, 3, true)) { tt::AppCall app; reduced->Release(); }
+        if (reduced) refs.undo(reduced);
         if (!ck) return MK_E_UNAVAILABLE;
         bool ok = false;
         FILETIME ft = {};
@@ -2048,7 +2102,8 @@ public:
         if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         std::vector<IMoniker *> names;
-        std::vector<DWORD> pinned;
+        auto *pinned = new (std::nothrow) std::vector<DWORD>();
+        if (!pinned) return E_OUTOFMEMORY;
         {
             tt::ScopedRdLock l(rot_lock);
             for (auto &kv : rot) {
@@ -2056,12 +2111,19 @@ public:
                 if (!e.revoked && e.name) {
                     __atomic_add_fetch(&e.in_use, 1, __ATOMIC_ACQ_REL);
                     names.push_back(e.name);
-                    pinned.push_back(e.cookie);
+                    pinned->push_back(e.cookie);
                 }
             }
         }
-        *out = new (std::nothrow) MonikerEnum(names);       /* AddRefs each name outside rot_lock while entries are pinned */
-        rot_unpin(pinned);
+        tt::UnwindUndo pin_u(pinned, [](void *p) {
+            auto *v = static_cast<std::vector<DWORD> *>(p);
+            rot_unpin(*v);
+            delete v;
+        }, false);
+        *out = MonikerEnum::create(names);       /* AddRefs each name outside rot_lock while entries are pinned */
+        pin_u.end();
+        rot_unpin(*pinned);
+        delete pinned;
         return *out ? S_OK : E_OUTOFMEMORY;
     }
 };
@@ -2118,11 +2180,13 @@ static WINAPI HRESULT tt_RevokeActiveObject(DWORD reg, void *reserved)
 static WINAPI HRESULT tt_GetActiveObject(const GUID *clsid, void *reserved, tt::IUnknown **out)
 {
     (void)reserved;
-    if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
+    if (!out || !tt_mem_writable(out, sizeof(*out))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     *out = nullptr;
-    if (!clsid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
+    if (!clsid || !tt_mem_readable(clsid, sizeof(*clsid))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED;
-    std::vector<BYTE> c = active_comp(*clsid);
+    GUID g;
+    memcpy(&g, clsid, sizeof(g));
+    std::vector<BYTE> c = active_comp(g);
     return rot_get(nullptr, &c, out);
 }
 
@@ -2265,22 +2329,8 @@ public:
         if (old) tt::com_release_safe(old);
         return S_OK;
     }
-    HRESULT WINAPI GetObjectParam(WCHAR *key, tt::IUnknown **out) override
+    void unpin_param(uint64_t id)
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        if (!key) return E_INVALIDARG;
-        size_t klen = 0;
-        if (!tt_safe_wcsnlen(key, 65536, &klen) || klen >= 65536) return E_INVALIDARG;
-        std::basic_string<WCHAR> kcopy(key, klen);
-        pthread_mutex_lock(&lock_);
-        long i = find_param(kcopy.c_str());
-        if (i < 0) { pthread_mutex_unlock(&lock_); return E_FAIL; }
-        tt::IUnknown *obj = params_[(size_t)i].obj;
-        uint64_t id = params_[(size_t)i].id;
-        params_[(size_t)i].in_use++;
-        pthread_mutex_unlock(&lock_);
-        tt::com_addref_safe(obj);
         WCHAR *drop_key = nullptr;
         tt::IUnknown *drop_obj = nullptr;
         pthread_mutex_lock(&lock_);
@@ -2296,6 +2346,38 @@ public:
         pthread_mutex_unlock(&lock_);
         if (drop_key) tt_heap_free(drop_key);
         if (drop_obj) tt::com_release_safe(drop_obj);
+    }
+    HRESULT WINAPI GetObjectParam(WCHAR *key, tt::IUnknown **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        if (!key) return E_INVALIDARG;
+        size_t klen = 0;
+        if (!tt_safe_wcsnlen(key, 65536, &klen) || klen >= 65536) return E_INVALIDARG;
+        std::basic_string<WCHAR> kcopy(key, klen);
+        struct ParamPin { BindCtx *self; uint64_t id; };
+        ParamPin *pin = new (std::nothrow) ParamPin{ this, 0 };
+        if (!pin) return E_OUTOFMEMORY;
+        pthread_mutex_lock(&lock_);
+        long i = find_param(kcopy.c_str());
+        if (i < 0) { pthread_mutex_unlock(&lock_); delete pin; return E_FAIL; }
+        tt::IUnknown *obj = params_[(size_t)i].obj;
+        uint64_t id = params_[(size_t)i].id;
+        params_[(size_t)i].in_use++;
+        pthread_mutex_unlock(&lock_);
+        pin->id = id;
+        AddRef();
+        tt::CallRefs refs;
+        refs.hold(static_cast<IBindCtx *>(this));
+        refs.hold(pin, [](void *p) {
+            ParamPin *q = static_cast<ParamPin *>(p);
+            BindCtx *self = q->self;
+            uint64_t pid = q->id;
+            delete q;
+            self->unpin_param(pid);
+        });
+        tt::com_addref_safe(obj);
+        refs.undo(pin);
         *out = obj;
         return S_OK;
     }

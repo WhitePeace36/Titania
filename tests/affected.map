@@ -14286,3 +14286,16 @@ src/cabinet.cpp                      ^test_h14l_svcmsi_1440\b
 src/lzx.cpp                          ^test_h14l_svcmsi_1440\b
 src/version.cpp                      ^test_h14l_svcmsi_1440\b
 tests/test_h14l_svcmsi_1440.c        ^test_h14l_svcmsi_1440\b
+# test_h14j_ole32_1440: Hunt-14 P5A COM/OLE32 findings (11 owned files + LT-C1-12-OLEEXT)
+src/com_runtime.cpp                  ^test_h14j_ole32_1440\b
+src/combase_internal_ext.cpp         ^test_h14j_ole32_1440\b
+src/ole32_ole.cpp                    ^test_h14j_ole32_1440\b
+src/ole32_oleobj.cpp                 ^test_h14j_ole32_1440\b
+src/ole32_storage.cpp                ^test_h14j_ole32_1440\b
+src/ole32_propset.cpp                ^test_h14j_ole32_1440\b
+src/ole32_moniker.cpp                ^test_h14j_ole32_1440\b
+src/ole32_git.cpp                    ^test_h14j_ole32_1440\b
+src/ole32_ext.cpp                    ^test_h14j_ole32_1440\b
+src/oleclip.cpp                      ^test_h14j_ole32_1440\b
+src/oledrag.cpp                      ^test_h14j_ole32_1440\b
+tests/test_h14j_ole32_1440.c         ^test_h14j_ole32_1440\b

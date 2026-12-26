@@ -27,6 +27,7 @@
 #include "util/code_ptr.h"
 #include "util/unwind_undo.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/win_id.h"
 extern "C" void tt_com_safe_release(void *);
@@ -111,9 +112,7 @@ inline bool probe_com_obj(const void *p, size_t min_slots = 3)
 
 inline bool probe_fn_ptr(const void *p)
 {
-    if (!p) return false;
-    NTSTATUS st = 0;
-    return tt_probe_read_range(p, 1, &st);
+    return p && tt_code_callable(p);
 }
 
 inline DWORD current_tid(void)
@@ -1368,6 +1367,8 @@ static WINAPI HRESULT tt_InternalMarshalObjRef(OBJREF_ *objref, const GUID *riid
     HRESULT hr;
     { tt::AppCall app; hr = punk->QueryInterface(giid, (void **)&itf); }
     if (hr < 0 || !probe_com_obj(itf, 3)) return hr < 0 ? hr : E_NOINTERFACE;
+    tt::CallRefs itf_refs;
+    itf_refs.hold(itf, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
 
     DWORD pid = current_pid();
     DWORD tid = current_tid();
@@ -1410,11 +1411,11 @@ static WINAPI HRESULT tt_InternalMarshalObjRef(OBJREF_ *objref, const GUID *riid
             e.remote_ref = remote_ref;
             g_objref_table.push_back(e);
             inserted = true;
+            itf_refs.give(itf);
         }
     }
     if (!inserted) {
         if (has_remote) orpc::drop_ref(remote_ref);
-        { tt::AppCall app; itf->Release(); }
         return E_OUTOFMEMORY;
     }
     if (is_weak) {
@@ -1783,7 +1784,8 @@ static WINAPI HRESULT tt_InternalDoATClassCreate(LPFNGETCLASSOBJECT_ pfn, const 
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED_;
 
     /* Pass validated guest pointers directly so guest pfn never sees host stack addresses */
-    HRESULT hr = pfn(rclsid, riid, (void **)ppunk);
+    HRESULT hr = E_FAIL;
+    { tt::AppCall app; hr = pfn(rclsid, riid, (void **)ppunk); }
     if (hr < 0) *ppunk = nullptr;
     return hr;
 }

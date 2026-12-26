@@ -13,6 +13,7 @@
  * Objects come from CoCreateInstance (registered class objects, builtin classes, servers).
  */
 #include "ole32_storage.h"
+#include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include <string.h>
@@ -87,6 +88,7 @@ HRESULT create(const GUID &clsid, const GUID &iid, void **out)
      * because a document names its class */
     return cci(&clsid, nullptr, CLSCTX_INPROC_SERVER_ | CLSCTX_INPROC_HANDLER_, &iid, out);
 }
+void safe_rel(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
 DWORD misc_status(tt::IUnknown *obj, IOleObject **ole)
 {
     *ole = nullptr;
@@ -94,10 +96,12 @@ DWORD misc_status(tt::IUnknown *obj, IOleObject **ole)
     DWORD st = 0;
     HRESULT hr;
     { tt::AppCall app; hr = obj->QueryInterface(IID_IOleObject, (void **)ole); }
-    if (hr >= 0 && *ole) {
-        if (!tt_probe_com_slots(*ole, {22}, false)) { tt::com_release_safe(*ole); *ole = nullptr; return 0; }
-        { tt::AppCall app; (*ole)->GetMiscStatus(1 /* DVASPECT_CONTENT */, &st); }
-    }
+    if (hr < 0 || !*ole) { *ole = nullptr; return 0; }
+    tt::CallRefs refs;
+    refs.hold(*ole, safe_rel);
+    if (!tt_probe_com_slots(*ole, {22}, false)) { *ole = nullptr; return 0; }
+    { tt::AppCall app; (*ole)->GetMiscStatus(1 /* DVASPECT_CONTENT */, &st); }
+    refs.give(*ole);
     return st;
 }
 /* OleCreate's rendering option: the object runs and its picture is cached */
@@ -114,11 +118,12 @@ HRESULT setup_cache(tt::IUnknown *obj, DWORD render, FORMATETC_ *fmt)
     HRESULT qhr;
     { tt::AppCall app; qhr = obj->QueryInterface(IID_IOleCache, (void **)&c); }
     if (qhr < 0 || !c) return S_OK;   /* an object without a cache draws itself */
-    if (!tt_probe_com_slots(c, {3}, false)) { tt::com_release_safe(c); return E_POINTER; }
+    tt::CallRefs refs;
+    refs.hold(c, safe_rel);
+    if (!tt_probe_com_slots(c, {3}, false)) return E_POINTER;
     FORMATETC_ f = { 0, nullptr, 1, -1, 0 };
     DWORD conn = 0;
     { tt::AppCall app; hr = c->Cache(fmt ? fmt : &f, 2 /* ADVF_PRIMEFIRST */, &conn); }
-    tt::com_release_safe(c);
     return hr;
 }
 
@@ -132,14 +137,17 @@ HRESULT make_object(const GUID &clsid, bool load, IStorage *stg, tt::IUnknown *s
     if (hr < 0 && load && !(clsid == GUID{})) hr = api<HRESULT (WINAPI *)(const GUID *, void *, const GUID *, void **)>("ole32", "OleCreateDefaultHandler")(&clsid, nullptr, &IID_IUnknown, (void **)&obj);
     if (hr < 0) return hr;
     if (!obj) return (HRESULT)0x8000FFFF;
-    if (!tt_probe_com_slots(obj, {0, 2}, false)) { tt::com_release_safe(obj); return E_POINTER; }
-    if (site && !tt_probe_com_iface(site, 3, false)) { tt::com_release_safe(obj); return E_POINTER; }
+    tt::CallRefs refs;
+    refs.hold(obj, safe_rel);
+    if (!tt_probe_com_slots(obj, {0, 2}, false)) return E_POINTER;
+    if (site && !tt_probe_com_iface(site, 3, false)) return E_POINTER;
     if (!load) {
-        if (!tt_probe_com_slots(stg, {15}, false)) { tt::com_release_safe(obj); return E_POINTER; }
+        if (!tt_probe_com_slots(stg, {15}, false)) return E_POINTER;
         { tt::AppCall app; stg->SetClass(clsid); }   /* what OleLoad goes by */
     }
     IOleObject *ole = nullptr;
     DWORD misc = site ? misc_status(obj, &ole) : 0;
+    if (ole) refs.hold(ole, safe_rel);
     bool site_first = ole && (misc & OLEMISC_SETCLIENTSITEFIRST);
     if (site_first && tt_probe_com_slots(ole, {3}, false)) { tt::AppCall app; ole->SetClientSite(site); }
     IPersistStorage *ps = nullptr;
@@ -147,17 +155,21 @@ HRESULT make_object(const GUID &clsid, bool load, IStorage *stg, tt::IUnknown *s
     if (hr >= 0) {
         if (!ps) {
             hr = E_NOINTERFACE;
-        } else if (!tt_probe_com_slots(ps, { load ? 6u : 5u }, false)) {
-            hr = E_POINTER;
-            tt::com_release_safe(ps);
         } else {
-            { tt::AppCall app; hr = load ? ps->Load(stg) : ps->InitNew(stg); }
-            tt::com_release_safe(ps);
+            refs.hold(ps, safe_rel);
+            if (!tt_probe_com_slots(ps, { load ? 6u : 5u }, false)) {
+                hr = E_POINTER;
+            } else {
+                tt::AppCall app;
+                hr = load ? ps->Load(stg) : ps->InitNew(stg);
+            }
+            refs.undo(ps);
         }
     }
     if (hr >= 0 && site && ole && !site_first && tt_probe_com_slots(ole, {3}, false)) { tt::AppCall app; ole->SetClientSite(site); }
-    tt::com_release_safe(ole);
-    if (hr < 0) { tt::com_release_safe(obj); return hr; }
+    if (ole) refs.undo(ole);
+    if (hr < 0) return hr;
+    refs.give(obj);
     *obj_out = obj;
     return S_OK;
 }
@@ -191,8 +203,9 @@ static WINAPI HRESULT tt_OleLoad(IStorage *stg, const GUID *iid, tt::IUnknown *s
     if (hr < 0) return hr;
     tt::IUnknown *obj;
     if ((hr = make_object(st.clsid, true, stg, site, &obj)) < 0) return hr;
+    tt::CallRefs refs;
+    refs.hold(obj, safe_rel);
     { tt::AppCall app; hr = obj->QueryInterface(req_iid, out); }
-    tt::com_release_safe(obj);
     return hr;
 }
 
@@ -209,8 +222,9 @@ static WINAPI HRESULT tt_OleCreate(const GUID *clsid, const GUID *iid, DWORD ren
     tt::IUnknown *obj;
     HRESULT hr = make_object(cid, false, stg, site, &obj);
     if (hr < 0) return hr;
+    tt::CallRefs refs;
+    refs.hold(obj, safe_rel);
     if ((hr = setup_cache(obj, render, fmt)) >= 0) { tt::AppCall app; hr = obj->QueryInterface(req_iid, out); }
-    tt::com_release_safe(obj);
     return hr;
 }
 
@@ -239,34 +253,40 @@ static WINAPI HRESULT tt_OleCreateFromFile(const GUID *clsid, const WCHAR *file,
         IStorage *src = nullptr;
         typedef HRESULT (WINAPI *oss_t)(const WCHAR *, void *, DWORD, void *, DWORD, IStorage **);
         if ((hr = api<oss_t>("ole32", "StgOpenStorage")(file, nullptr, 0x10000 | 0x40 /* TRANSACTED | SHARE_DENY_NONE */, nullptr, 0, &src)) < 0) return hr;
-        if (!src || !tt_probe_com_slots(src, {7}, false)) { tt::com_release_safe(src); return E_POINTER; }
+        tt::CallRefs refs;
+        if (src) refs.hold(src, safe_rel);
+        if (!src || !tt_probe_com_slots(src, {7}, false)) return E_POINTER;
         { tt::AppCall app; hr = src->CopyTo(0, nullptr, nullptr, stg); }
-        tt::com_release_safe(src);
+        refs.undo(src);
         if (hr < 0) return hr;
         tt::IUnknown *obj;
         if ((hr = make_object(c, true, stg, site, &obj)) < 0) return hr;
+        refs.hold(obj, safe_rel);
         if ((hr = setup_cache(obj, render, fmt)) >= 0) { tt::AppCall app; hr = obj->QueryInterface(req_iid, out); }
-        tt::com_release_safe(obj);
         return hr;
     }
     tt::IUnknown *obj;
     if ((hr = make_object(c, false, stg, site, &obj)) < 0) return hr;
+    tt::CallRefs refs;
+    refs.hold(obj, safe_rel);
     IPersistFile *pf = nullptr;
     { tt::AppCall app; hr = obj->QueryInterface(IID_IPersistFile, (void **)&pf); }
     if (hr >= 0) {
         if (!pf) {
             hr = E_NOINTERFACE;
-        } else if (!tt_probe_com_slots(pf, {5}, false)) {
-            hr = E_POINTER;
-            tt::com_release_safe(pf);
         } else {
-            { tt::AppCall app; hr = pf->Load(file, 0 /* STGM_READ */); }
-            tt::com_release_safe(pf);
+            refs.hold(pf, safe_rel);
+            if (!tt_probe_com_slots(pf, {5}, false)) {
+                hr = E_POINTER;
+            } else {
+                tt::AppCall app;
+                hr = pf->Load(file, 0 /* STGM_READ */);
+            }
+            refs.undo(pf);
         }
     }
     if (hr >= 0) hr = setup_cache(obj, render, fmt);
     if (hr >= 0) { tt::AppCall app; hr = obj->QueryInterface(req_iid, out); }
-    tt::com_release_safe(obj);
     return hr;
 }
 
