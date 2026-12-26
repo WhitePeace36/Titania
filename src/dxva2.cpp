@@ -399,11 +399,11 @@ public:
             undo.end();
         }
         bool ok = true;
-        if (pDecoderRenderTargets) ok = ok && tt_poke_copy(pDecoderRenderTargets, &arr, sizeof(arr));
         if (pDeviceGuid)           ok = ok && tt_poke_copy(pDeviceGuid, &guid_, sizeof(guid_));
         if (pVideoDesc)            ok = ok && tt_poke_copy(pVideoDesc, &desc_, sizeof(desc_));
         if (pConfig)               ok = ok && tt_poke_copy(pConfig, &cfg_, sizeof(cfg_));
         if (pNumSurfaces)          ok = ok && tt_poke_copy(pNumSurfaces, &n, sizeof(n));
+        if (pDecoderRenderTargets) ok = ok && tt_poke_copy(pDecoderRenderTargets, &arr, sizeof(arr));
         if (!ok) {
             free_arr(arr);
             return E_POINTER;
@@ -711,6 +711,7 @@ public:
         memcpy(&vd, desc, sizeof(vd));
         memcpy(&cfg, config, sizeof(cfg));
         if (!vd.SampleWidth || !vd.SampleHeight || !vd.Format) return E_INVALIDARG;
+        tt::CallRefs self; AddRef(); self.hold(this);
         auto *staged = static_cast<StagedSurfaces *>(calloc(1, sizeof(StagedSurfaces) + (size_t)n * sizeof(void *)));
         if (!staged) return E_OUTOFMEMORY;
         tt::UnwindUndo staged_undo(staged, dxva2_free_staged);
@@ -860,6 +861,7 @@ public:
         memcpy(&vd, desc, sizeof(vd));
         if (!(*pg == DXVA2_VideoProcSoftwareDevice_) || !vd.SampleWidth || !vd.SampleHeight || !vd.Format)
             return E_INVALIDARG;
+        tt::CallRefs self; AddRef(); self.hold(this);
         if (!tt::com_addref_safe(dev_)) return E_INVALIDARG;
         auto *p = new (std::nothrow) tt_dxva2::VideoProcessor(this, dev_, *pg, vd, rt, substreams);
         if (!p) { tt::com_release_safe(dev_); return E_OUTOFMEMORY; }
@@ -987,6 +989,7 @@ public:
     {
         if (!dev || !tt_mem_writable(dev, sizeof(*dev))) return E_POINTER;
         *dev = nullptr;
+        tt::CallRefs self; AddRef(); self.hold(this);
         tt::IUnknown *state = nullptr;
         HRESULT hr = h_.lock(h, block, IID_IDirect3DDevice9_, dev, &state);
         if (state) {
@@ -1000,6 +1003,7 @@ public:
     /* save_state: capture the whole device state; the next LockDevice of this handle restores it */
     HRESULT WINAPI UnlockDevice(HANDLE h, BOOL save_state) override
     {
+        tt::CallRefs self; AddRef(); self.hold(this);
         void *state = nullptr;
         if (save_state) {
             tt::IUnknown *d = nullptr;

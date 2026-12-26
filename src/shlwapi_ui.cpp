@@ -248,21 +248,21 @@ static WINAPI INT_PTR msgcheck_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     constexpr int DWLP_USER_ = 2 * (int)sizeof(LRESULT);
     if (msg == 0x110 /* WM_INITDIALOG */) {
-        MsgCheck *m = (MsgCheck *)lp;
-        if (!m) return FALSE;
 #if TT_64
         MsgCheck *prev = (MsgCheck *)U32(GetWindowLongPtrW, LONG_PTR, HWND, int)(h, DWLP_USER_);
-        if (!prev) {
-            __atomic_add_fetch(&m->refs, 1, __ATOMIC_RELAXED);
-            U32(SetWindowLongPtrW, LONG_PTR, HWND, int, LONG_PTR)(h, DWLP_USER_, (LONG_PTR)m);
-        }
 #else
         MsgCheck *prev = (MsgCheck *)(ULONG_PTR)U32(GetWindowLongW, LONG, HWND, int)(h, DWLP_USER_);
+#endif
+        MsgCheck *m = prev ? prev : (MsgCheck *)lp;
+        if (!m) return FALSE;
         if (!prev) {
             __atomic_add_fetch(&m->refs, 1, __ATOMIC_RELAXED);
+#if TT_64
+            U32(SetWindowLongPtrW, LONG_PTR, HWND, int, LONG_PTR)(h, DWLP_USER_, (LONG_PTR)m);
+#else
             U32(SetWindowLongW, LONG, HWND, int, LONG)(h, DWLP_USER_, (LONG)m);
-        }
 #endif
+        }
         static const WORD icons[] = { 0, 32513 /* IDI_HAND */, 32514 /* IDI_QUESTION */, 32515 /* IDI_EXCLAMATION */, 32516 /* IDI_ASTERISK */ };
         UINT ic = (m->type >> 4) & 0xF;
         if (ic >= 1 && ic <= 4) {
@@ -424,11 +424,12 @@ static constexpr char16_t msgcheckex_prop[] = u"TitaniaMsgCheckEx";
 static WINAPI INT_PTR msgcheckex_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == 0x110 /* WM_INITDIALOG */) {
-        MsgCheckEx *m = (MsgCheckEx *)lp;
+        MsgCheckEx *prev = (MsgCheckEx *)U32(GetPropW, HANDLE, HWND, const WCHAR *)(h, (const WCHAR *)msgcheckex_prop);
+        MsgCheckEx *m = prev ? prev : (MsgCheckEx *)lp;
         if (!m) return FALSE;
-        if (!U32(GetPropW, HANDLE, HWND, const WCHAR *)(h, (const WCHAR *)msgcheckex_prop)) {
-            __atomic_add_fetch(&m->refs, 1, __ATOMIC_RELAXED);
-            U32(SetPropW, BOOL, HWND, const WCHAR *, HANDLE)(h, (const WCHAR *)msgcheckex_prop, (HANDLE)m);
+        if (!prev) {
+            if (U32(SetPropW, BOOL, HWND, const WCHAR *, HANDLE)(h, (const WCHAR *)msgcheckex_prop, (HANDLE)m))
+                __atomic_add_fetch(&m->refs, 1, __ATOMIC_RELAXED);
         }
         void *proc = m->proc;
         LPARAM mlp = m->lp;

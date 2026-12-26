@@ -436,6 +436,14 @@ void ensure_color_dir_exists(std::string &out_dir, bool create = true)
     out_dir = std::move(built);
 }
 
+inline int cms_clamp_round(double v, int lo, int hi)
+{
+    if (std::isnan(v)) return std::clamp(0, lo, hi);
+    if (v <= (double)lo) return lo;
+    if (v >= (double)hi) return hi;
+    return (int)llround(v);
+}
+
 /* Build a valid minimal ICC v2 sRGB profile when no host sRGB file is present */
 std::vector<BYTE> build_srgb_icc_profile(const double *xyz = nullptr, const double gamma_rgb[3] = nullptr, const char *desc = "sRGB IEC61966-2.1")
 {
@@ -446,12 +454,6 @@ std::vector<BYTE> build_srgb_icc_profile(const double *xyz = nullptr, const doub
     };
     const double *m = xyz ? xyz : def_xyz;
 
-    auto clamp_round_i = [](double v, int lo, int hi) -> int {
-        if (std::isnan(v)) return std::clamp(0, lo, hi);
-        if (v <= (double)lo) return lo;
-        if (v >= (double)hi) return hi;
-        return (int)llround(v);
-    };
     auto clamp_round_i32 = [](double v) -> int32_t {
         if (std::isnan(v)) return 0;
         if (v <= -2147483648.0) return INT32_MIN;
@@ -466,11 +468,11 @@ std::vector<BYTE> build_srgb_icc_profile(const double *xyz = nullptr, const doub
         write_be32(b.data() + 16, (uint32_t)clamp_round_i32(Z * 65536.0));
         return b;
     };
-    auto make_trc_tag = [&](double g) {
+    auto make_trc_tag = [](double g) {
         std::vector<BYTE> b(14, 0);
         memcpy(b.data(), "curv", 4);
         write_be32(b.data() + 8, 1);
-        uint16_t u88 = (uint16_t)clamp_round_i(g * 256.0, 1, 65535);
+        uint16_t u88 = (uint16_t)cms_clamp_round(g * 256.0, 1, 65535);
         write_be16(b.data() + 12, u88);
         return b;
     };
@@ -1112,14 +1114,6 @@ void color_to_xyz(const ColorSpaceModel &m, const COLOR_ &c, DWORD type, double 
         rgb_to_xyz(m, c.rgb.red / 65535.0, c.rgb.green / 65535.0, c.rgb.blue / 65535.0, xyz);
         break;
     }
-}
-
-inline int cms_clamp_round(double v, int lo, int hi)
-{
-    if (std::isnan(v)) return std::clamp(0, lo, hi);
-    if (v <= (double)lo) return lo;
-    if (v >= (double)hi) return hi;
-    return (int)llround(v);
 }
 
 void xyz_to_color(const ColorSpaceModel &m, const double xyz[3], DWORD type, COLOR_ &c)

@@ -323,13 +323,18 @@ static LRESULT CALLBACK shl_cbt_proc(int code, WPARAM wp, LPARAM lp)
     return CallNextHookEx(g_cbt_hook, code, wp, lp);
 }
 
-static int g_ex_seen_user = 0, g_ex_seen_ncdestroy = 0;
+static int g_ex_longjmp_once = 0, g_ex_seen_init2 = 0, g_ex_seen_user = 0, g_ex_seen_ncdestroy = 0;
 static INT_PTR CALLBACK shl_ex_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     (void)wp; (void)lp;
     if (msg == WM_INITDIALOG) {
-        g_captured_dlg = h;
-        longjmp(g_shl_jb, 1);
+        if (!g_ex_longjmp_once) {
+            g_ex_longjmp_once = 1;
+            g_captured_dlg = h;
+            longjmp(g_shl_jb, 1);
+        }
+        g_ex_seen_init2++;
+        return TRUE;
     }
     if (msg == WM_USER + 77) { g_ex_seen_user++; SetWindowLongPtrW(h, DWLP_MSGRESULT, 123); return TRUE; }
     if (msg == WM_NCDESTROY) { g_ex_seen_ncdestroy++; return 0; }
@@ -367,6 +372,8 @@ static void test_shlwapi_ui(void)
     CHECK(g_captured_dlg != NULL && IsWindow(g_captured_dlg), "captured SHMessageBoxCheckW dlg");
     if (g_captured_dlg && IsWindow(g_captured_dlg)) {
         clobber_stack(8);
+        /* Review #3: synthetic repeated WM_INITDIALOG with bogus lp must use prev, never deref lp */
+        SendMessageW(g_captured_dlg, WM_INITDIALOG, 0, (LPARAM)0x1234);
         HWND cb = GetDlgItem(g_captured_dlg, 0x3001 /* IDC_DONT_SHOW */);
         if (cb) SendMessageW(cb, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(g_captured_dlg, WM_COMMAND, IDOK, 0);
@@ -408,7 +415,7 @@ static void test_shlwapi_ui(void)
 
             /* SEH unwind out of WM_INITDIALOG -> clobber stack -> WM_USER+77 & DestroyWindow survive */
             g_captured_dlg = NULL;
-            g_ex_seen_user = g_ex_seen_ncdestroy = 0;
+            g_ex_longjmp_once = g_ex_seen_init2 = g_ex_seen_user = g_ex_seen_ncdestroy = 0;
             g_cbt_mode = 0;
             g_cbt_hook = SetWindowsHookExW(WH_CBT, shl_cbt_proc, NULL, GetCurrentThreadId()); /* forces non-auto */
             if (setjmp(g_shl_jb) == 0) {
@@ -418,11 +425,13 @@ static void test_shlwapi_ui(void)
             CHECK(g_captured_dlg != NULL && IsWindow(g_captured_dlg), "captured SHMessageBoxCheckExW dlg");
             if (g_captured_dlg && IsWindow(g_captured_dlg)) {
                 clobber_stack(8);
+                /* Review #3: synthetic repeated WM_INITDIALOG with bogus lp must use prev, never deref lp */
+                SendMessageW(g_captured_dlg, WM_INITDIALOG, 0, (LPARAM)0x1234);
                 LRESULT ur = SendMessageW(g_captured_dlg, WM_USER + 77, 0, 0);
                 DestroyWindow(g_captured_dlg);
-                CHECK(ur == 123 && g_ex_seen_user == 1 && g_ex_seen_ncdestroy == 1,
-                      "SHMessageBoxCheckExW post-SEH survived ur=%ld user=%d ncd=%d",
-                      (long)ur, g_ex_seen_user, g_ex_seen_ncdestroy);
+                CHECK(ur == 123 && g_ex_seen_init2 == 1 && g_ex_seen_user == 1 && g_ex_seen_ncdestroy == 1,
+                      "SHMessageBoxCheckExW post-SEH survived ur=%ld init2=%d user=%d ncd=%d",
+                      (long)ur, g_ex_seen_init2, g_ex_seen_user, g_ex_seen_ncdestroy);
             }
             FreeLibrary(res_mod);
         }
@@ -505,6 +514,7 @@ typedef struct {
     LONG refs;
     void *ro_on_qi;
     void *ro_on_addref;
+    IUnknown *release_on_addref;
 } MockD3D;
 
 static HRESULT WINAPI md3d_qi(MockD3D *m, REFIID riid, void **out)
@@ -523,6 +533,11 @@ static ULONG WINAPI md3d_addref(MockD3D *m)
     if (m->ro_on_addref) {
         DWORD old = 0;
         VirtualProtect(m->ro_on_addref, 4096, PAGE_READONLY, &old);
+    }
+    if (m->release_on_addref) {
+        IUnknown *u = m->release_on_addref;
+        m->release_on_addref = NULL;
+        u->lpVtbl->Release(u);
     }
     return (ULONG)InterlockedIncrement(&m->refs);
 }
@@ -710,8 +725,8 @@ static void test_dxva2(void)
     dev_vtbl[2] = (void *)md3d_release;
     dev_vtbl[34] = g_nx_page; /* SIB-H15P6-21: StretchRect slot 34 is readable NX! */
 
-    MockD3D dev = { dev_vtbl, 1, NULL, NULL };
-    MockD3D surf = { dev_vtbl, 1, NULL, NULL };
+    MockD3D dev = { dev_vtbl, 1, NULL, NULL, NULL };
+    MockD3D surf = { dev_vtbl, 1, NULL, NULL, NULL };
 
     /* 8a: VideoProcessor::VideoProcessBlt with NX StretchRect slot 34 */
     void *vps = NULL;
@@ -782,7 +797,7 @@ static void test_dxva2(void)
         memset(&desc, 0, sizeof(desc));
         memset(&cfg, 0, sizeof(cfg));
         desc.SampleWidth = 64; desc.SampleHeight = 64; desc.Format = 21;
-        MockD3D rt = { dev_vtbl, 1, NULL, NULL };
+        MockD3D rt = { dev_vtbl, 1, NULL, NULL, NULL };
         void *rts[1] = { &rt };
         void *dec = NULL;
         hr = ((pCreateDec)vdsvt[7])(vds, &IID_IDirect3DDevice9_t, &desc, &cfg, rts, 1, &dec);
@@ -790,23 +805,45 @@ static void test_dxva2(void)
         if (dec) {
             struct CpOut { GUID g; DXVA2_VideoDesc_t d; DXVA2_ConfigPictureDecode_t c; void **arr; UINT n; };
             struct CpOut *outp = (struct CpOut *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-            CHECK(outp != NULL, "VirtualAlloc CpOut");
-            if (outp) {
+            void ***rw_arr = (void ***)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            CHECK(outp != NULL && rw_arr != NULL, "VirtualAlloc CpOut/rw_arr");
+            if (outp && rw_arr) {
+                /* Review #1: pDecoderRenderTargets stays RW while pNumSurfaces becomes RO during AddRef() -> must leave *rw_arr == NULL */
+                *rw_arr = (void **)(uintptr_t)0xBEEF;
                 LONG refs_before = rt.refs;
                 rt.ro_on_addref = outp;
                 void **dvt = *(void ***)dec;
-                hr = ((pGetCP)dvt[4])(dec, &outp->g, &outp->d, &outp->c, &outp->arr, &outp->n);
+                hr = ((pGetCP)dvt[4])(dec, &outp->g, &outp->d, &outp->c, rw_arr, &outp->n);
                 rt.ro_on_addref = NULL;
-                CHECK(hr == E_POINTER && rt.refs == refs_before,
-                      "GetCreationParameters RO out hr=0x%08lx refs=%ld (expected %ld)",
-                      (unsigned long)hr, (long)rt.refs, (long)refs_before);
+                CHECK(hr == E_POINTER && *rw_arr == NULL && rt.refs == refs_before,
+                      "GetCreationParameters partial RO out hr=0x%08lx arr=%p refs=%ld (expected %ld)",
+                      (unsigned long)hr, (void *)*rw_arr, (long)rt.refs, (long)refs_before);
                 DWORD old = 0;
                 VirtualProtect(outp, 4096, PAGE_READWRITE, &old);
                 VirtualFree(outp, 0, MEM_RELEASE);
+                VirtualFree(rw_arr, 0, MEM_RELEASE);
             }
             ((IUnknown *)dec)->lpVtbl->Release((IUnknown *)dec);
         }
         ((IUnknown *)vds)->lpVtbl->Release((IUnknown *)vds);
+    }
+
+    /* Review #2: ProcessorService::CreateVideoProcessor SelfPin when dev_->AddRef() releases caller's last ref on vps */
+    void *vps_pin = NULL;
+    hr = fnVS(&dev, &IID_IDirectXVideoProcessorService_t, &vps_pin);
+    CHECK(hr == S_OK && vps_pin != NULL, "CreateVideoService(VPS SelfPin) hr=0x%08lx", (unsigned long)hr);
+    if (vps_pin) {
+        typedef HRESULT (WINAPI *pCreateVP)(void *, const GUID *, const DXVA2_VideoDesc_t *, UINT, UINT, void **);
+        void **vvt = *(void ***)vps_pin;
+        DXVA2_VideoDesc_t desc;
+        memset(&desc, 0, sizeof(desc));
+        desc.SampleWidth = 64; desc.SampleHeight = 64; desc.Format = 21;
+        void *vp = NULL;
+        dev.release_on_addref = (IUnknown *)vps_pin;
+        hr = ((pCreateVP)vvt[11])(vps_pin, &DXVA2_VideoProcSoftwareDevice_t, &desc, 21, 1, &vp);
+        dev.release_on_addref = NULL;
+        CHECK(hr == S_OK && vp != NULL, "ProcessorService::CreateVideoProcessor SelfPin hr=0x%08lx vp=%p", (unsigned long)hr, vp);
+        if (vp) ((IUnknown *)vp)->lpVtbl->Release((IUnknown *)vp);
     }
 
     /* 8d: SIB-H15P5-11 DXVAHD_CreateDevice post-AppCall RO out-ptr + no ref leak */
