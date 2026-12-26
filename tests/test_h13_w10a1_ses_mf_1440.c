@@ -457,9 +457,12 @@ static void test_h13p2_serialize_deadlock(void)
             WrapAttr wb5 = { { &g_wa_vtbl }, 1, inner, -1, 5, 0, 0, 0, 0, ov_str };
             HRESULT hr = S_OK;
             caught = CATCH_EXC(hr = fn_ser(&wb5.iface, 0, stm));
-            CHECK(!caught && hr == E_INVALIDARG && IMalloc_DidAlloc(im, ov_str) == 0,
-                  "H13P-2b-R1 oversized wstr freed caught=%d hr=0x%08lx did=%d", caught, (unsigned long)hr, IMalloc_DidAlloc(im, ov_str));
+            CHECK(!caught && hr == S_OK && IMalloc_DidAlloc(im, ov_str) == 0,
+                  "H13P-2b-R1 >64MiB valid wstr serialized & freed caught=%d hr=0x%08lx did=%d",
+                  caught, (unsigned long)hr, IMalloc_DidAlloc(im, ov_str));
             CHECK(verify_store_not_deadlocked(inner), "H13P-2b-R1 store unlocked after ov_str");
+            ULARGE_INTEGER zero_sz = { { 0 } };
+            IStream_SetSize(stm, zero_sz);
         }
         IMalloc_Release(im);
     }

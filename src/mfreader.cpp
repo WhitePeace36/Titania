@@ -701,9 +701,12 @@ public:
             if (kick) tt_mf_queue_work(async_worker<SourceReader>, this);
             return S_OK;
         }
-        if (!tt_probe_write_obj(sflags) || !tt_probe_out_ptr((void **)sample) ||
-            (actual && !tt_probe_write_obj(actual)) || (ts && !tt_probe_write_obj(ts)))
-            return E_POINTER;
+        if (!sflags || !sample) return E_POINTER;
+        /* Touch non-NULL out-pointers off-lock before SelfPin/read_one so bad pointers raise C0000005 cleanly. */
+        *sflags = 0;
+        if (actual) *actual = 0;
+        if (ts) *ts = 0;
+        *sample = nullptr;
         SelfPin<SourceReader> self_pin(this);
         DWORD a = 0, sf = 0; LONGLONG t = 0; IMFSample_ *sp = nullptr;
         HRESULT hr = read_one(index, flags, &a, &sf, &t, &sp);
@@ -718,7 +721,13 @@ public:
     }
     void flush_locked(DWORD index)
     {
-        auto flush = [&](Stream &s) { clear_packets(s); if (s.dec) av.avcodec_flush_buffers(s.dec); s.flushed = false; };
+        auto flush = [&](Stream &s) {
+            clear_packets(s);
+            if (s.dec) av.avcodec_flush_buffers(s.dec);
+            if (s.out) s.out->reset();
+            s.flushed = false;
+            s.eos = false;
+        };
         if (index == ALL_STREAMS) for (auto &s : streams_) flush(s);
         else if (Stream *s = stream(index)) flush(*s);
     }
@@ -2837,11 +2846,32 @@ public:
         memcpy(&svc_g, psvc, sizeof svc_g);
         memcpy(&iid_g, piid, sizeof iid_g);
         if (index == MEDIASOURCE) {
-            if (svc_g == GUID_NULL_) return source_->QueryInterface(iid_g, out);
+            SelfPin<GenericSourceReader> self_pin(this);
+            if (!tt_probe_com_slots(source_, { 0 }, false)) return E_INVALIDARG;
+            void *res = nullptr;
+            if (svc_g == GUID_NULL_) {
+                HRESULT hr;
+                { tt::AppCall app; hr = source_->QueryInterface(iid_g, &res); }
+                if (hr >= 0 && !tt_poke(out, res)) {
+                    if (res) tt::com_release_safe(static_cast<tt::IUnknown *>(res));
+                    return E_POINTER;
+                }
+                return hr;
+            }
+            GUID gs_iid = IID_IMFGetService;
             IMFGetService_ *gs = nullptr;
-            if (source_->QueryInterface(IID_IMFGetService, (void **)&gs) >= 0 && gs) {
-                HRESULT hr = gs->GetService(svc_g, iid_g, out);
-                gs->Release();
+            HRESULT qhr;
+            { tt::AppCall app; qhr = source_->QueryInterface(gs_iid, (void **)&gs); }
+            if (qhr >= 0 && gs) {
+                tt::CallRefs refs;
+                refs.hold(gs, [](void *p) { tt::com_release_safe(static_cast<IMFGetService_ *>(p)); });
+                if (!tt_probe_com_slots(gs, { 2, 3 }, false)) return E_INVALIDARG;
+                HRESULT hr;
+                { tt::AppCall app; hr = gs->GetService(svc_g, iid_g, &res); }
+                if (hr >= 0 && !tt_poke(out, res)) {
+                    if (res) tt::com_release_safe(static_cast<tt::IUnknown *>(res));
+                    return E_POINTER;
+                }
                 return hr;
             }
             return MF_E_UNSUPPORTED_SERVICE;
@@ -2857,8 +2887,17 @@ public:
             }
         }
         if (ref) {
-            HRESULT hr = ref->ptr->QueryInterface(iid_g, out);
-            ref->drop();
+            SelfPin<GenericSourceReader> self_pin(this);
+            tt::CallRefs refs;
+            refs.hold(ref, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFTransform_> *>(p)->drop(); });
+            if (!tt_probe_com_slots(ref->ptr, { 0 }, false)) return E_INVALIDARG;
+            void *res = nullptr;
+            HRESULT hr;
+            { tt::AppCall app; hr = ref->ptr->QueryInterface(iid_g, &res); }
+            if (hr >= 0 && !tt_poke(out, res)) {
+                if (res) tt::com_release_safe(static_cast<tt::IUnknown *>(res));
+                return E_POINTER;
+            }
             return hr;
         }
         return (svc_g == GUID_NULL_) ? E_NOINTERFACE : MF_E_UNSUPPORTED_SERVICE;

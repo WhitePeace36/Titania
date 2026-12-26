@@ -16452,3 +16452,11 @@ src/dshow_render.cpp                 ^test_p132_mfaud_1440\b
 src/audio.cpp                        ^test_p132_mfaud_1440\b
 src/dsound.cpp                       ^test_p132_mfaud_1440\b
 tests/test_p132_mfaud_1440.c         ^test_p132_mfaud_1440\b
+# test_h18_mfaud_1440: Hunt-18 Slice 3 MF/Audio/DShow (H18C-2/5/6/7/9/10)
+src/mfplat.cpp                       ^test_h18_mfaud_1440\b
+src/mf_ext.cpp                       ^test_h18_mfaud_1440\b
+src/mfreader.cpp                     ^test_h18_mfaud_1440\b
+src/audio.cpp                        ^test_h18_mfaud_1440\b
+src/dshow_render.cpp                 ^test_h18_mfaud_1440\b
+src/dsound.cpp                       ^test_h18_mfaud_1440\b
+tests/test_h18_mfaud_1440.c          ^test_h18_mfaud_1440\b

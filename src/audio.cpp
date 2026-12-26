@@ -1823,9 +1823,11 @@ public:
         if (getbuf_pending_) return AUDCLNT_E_BUFFER_OPERATION_PENDING;
         held_ = 0; consumed_ = 0; last_pos_ = 0; read_pos_ = 0; captured_ = 0; carry_n_ = 0; discont_ = false; pkt_valid_ = false; cap_full_ = false;
         rates_ = 0; phase_ = 0;
+        if (draining_) { draining_ = false; cork(true); }
         if (stream_) {   /* drop what is queued; the next data starts at position 0 */
             stream_->flush();
             pos_base_ = written_;
+            stream_->wake();
         }
         return S_OK;
     }

@@ -24,6 +24,7 @@
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
 #include "util/guid.h"
+#include "util/io_threads.h"
 #include "util/locked_copy.h"
 #include "util/nosuspend.h"
 #include "util/plain_lock.h"
@@ -5290,13 +5291,6 @@ public:
     struct AmDSoundStub final : IAMDirectSound_r_ {
         AudioRenderer *r_; explicit AmDSoundStub(AudioRenderer *r) : r_(r) {}
         DS_DELEGATE_UNKNOWN(r_)
-        static void ds_inflight_unwind(void *p)
-        {
-            if (!p) return;
-            AudioRenderer *ar = static_cast<AudioRenderer *>(p);
-            tt::PlainLock l(ar->dev_lock_);
-            if (--ar->ds_inflight_ == 0) pthread_cond_broadcast(&ar->ds_inflight_cv_);
-        }
         HRESULT WINAPI GetDirectSoundInterface(void **pp) override
         {
             if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
@@ -5306,23 +5300,22 @@ public:
             self_pin.hold(r_);
             IDirectSound_ *ds = nullptr;
             {
-                tt::UnwindUndo ds_undo(nullptr, ds_inflight_unwind, /*at_end=*/true);
+                /* ds_ is always Titania's builtin dsound object (atomic AddRef only); NoSuspend prevents
+                 * SuspendThread/TerminateThread between ds_inflight_++ and -- from deadlocking close(). */
+                tt::NoSuspend ns;
                 {
                     tt::ScopedLock l(r_->dev_lock_);
                     ds = r_->ds_;
-                    if (ds) { r_->ds_inflight_++; ds_undo.held(r_); }
+                    if (ds) r_->ds_inflight_++;
                 }
                 if (!ds) return VFW_E_NOT_CONNECTED;
-                bool ok = tt_probe_com_slots(ds, { 1 }, false);
-                if (ok) { tt::AppCall app; ds->AddRef(); }
+                ds->AddRef();
                 {
                     tt::ScopedLock l(r_->dev_lock_);
-                    ds_undo.end();
                     if (--r_->ds_inflight_ == 0) pthread_cond_broadcast(&r_->ds_inflight_cv_);
                 }
-                if (!ok) return E_FAIL;
             }
-            if (!tt_poke(pp, (void *)ds)) { tt::com_release_safe(ds); return E_POINTER; }
+            if (!tt_poke(pp, (void *)ds)) { ds->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI GetPrimaryBufferInterface(void **pp) override
@@ -5340,23 +5333,22 @@ public:
             self_pin.hold(r_);
             IDirectSoundBuffer_ *buf = nullptr;
             {
-                tt::UnwindUndo ds_undo(nullptr, ds_inflight_unwind, /*at_end=*/true);
+                /* buf_ is always Titania's builtin dsound buffer (atomic AddRef only); NoSuspend prevents
+                 * SuspendThread/TerminateThread between ds_inflight_++ and -- from deadlocking close(). */
+                tt::NoSuspend ns;
                 {
                     tt::ScopedLock l(r_->dev_lock_);
                     buf = r_->buf_;
-                    if (buf) { r_->ds_inflight_++; ds_undo.held(r_); }
+                    if (buf) r_->ds_inflight_++;
                 }
                 if (!buf) return VFW_E_NOT_CONNECTED;
-                bool ok = tt_probe_com_slots(buf, { 1 }, false);
-                if (ok) { tt::AppCall app; buf->AddRef(); }
+                buf->AddRef();
                 {
                     tt::ScopedLock l(r_->dev_lock_);
-                    ds_undo.end();
                     if (--r_->ds_inflight_ == 0) pthread_cond_broadcast(&r_->ds_inflight_cv_);
                 }
-                if (!ok) return E_FAIL;
             }
-            if (!tt_poke(pp, (void *)buf)) { tt::com_release_safe(buf); return E_POINTER; }
+            if (!tt_poke(pp, (void *)buf)) { buf->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI ReleaseDirectSoundInterface(void *p) override
@@ -5656,18 +5648,22 @@ public:
     {
         IDirectSoundBuffer_ *old_buf = nullptr;
         IDirectSound_ *old_ds = nullptr;
+        bool drained = true;
         {
             tt::ScopedLock l(dev_lock_);
             if (buf_) { buf_->Stop(); old_buf = buf_; buf_ = nullptr; }
             old_ds = ds_; ds_ = nullptr;
             if (wo_) { mm_.waveOutReset(wo_); reclaim(true); mm_.waveOutClose(wo_); wo_ = nullptr; }
             if (old_buf || old_ds) {
-                while (ds_inflight_ > 0 && !tt_process_in_exit_process())
-                    pthread_cond_wait(&ds_inflight_cv_, &dev_lock_);
+                while (ds_inflight_ > 0 && !tt_process_only_exiter())
+                    tt_cond_wait_look(&ds_inflight_cv_, &dev_lock_);
+                drained = (ds_inflight_ == 0);
             }
         }
-        if (old_buf) old_buf->Release();
-        if (old_ds) old_ds->Release();
+        if (drained) {
+            if (old_buf) old_buf->Release();
+            if (old_ds) old_ds->Release();
+        }
     }
     HRESULT connected(const AM_MEDIA_TYPE *mt) override
     {

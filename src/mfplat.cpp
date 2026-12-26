@@ -141,8 +141,8 @@ public:
                 BYTE *x = (BYTE *)tt_heap_alloc(la ? la : 1, false);
                 BYTE *y = x ? (BYTE *)tt_heap_alloc(lb ? lb : 1, false) : nullptr;
                 if (!x || !y) { tt_heap_free(x); tt_heap_free(y); return E_OUTOFMEMORY; }
-                tt::UnwindUndo x_undo(x, tt_heap_free, true);
-                tt::UnwindUndo y_undo(y, tt_heap_free, true);
+                tt::UnwindUndo x_undo(x, tt_heap_free, false);
+                tt::UnwindUndo y_undo(y, tt_heap_free, false);
                 GetBlob(MF_MT_USER_DATA, x, la, nullptr);
                 { tt::AppCall app; other->GetBlob(MF_MT_USER_DATA, y, lb, nullptr); }
                 same = !memcmp(x, y, la);
@@ -1152,16 +1152,78 @@ bool tt_mf_thread(void (*fn)(void *), void *ctx)
 
 namespace {
 class Collection final : public tt::Com<Collection, IMFCollection_> {
+    struct Slot { DWORD idx; tt_mfattr::UnkBox *box; };
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<tt_mfattr::UnkBox *> items_;
+    Slot *slots_ = nullptr;   /* sorted by idx; omitted indices are empty gap slots */
+    size_t nslots_ = 0, cap_ = 0;
+    DWORD count_ = 0;
+
+    bool ensure_cap_locked(size_t need)
+    {
+        if (need <= cap_) return true;
+        size_t ncap = cap_ ? cap_ : 8;
+        while (ncap < need) {
+            if (ncap > SIZE_MAX / 2) { ncap = need; break; }
+            ncap *= 2;
+        }
+        size_t bytes = 0;
+        Slot *nb = nullptr;
+        if (tt::checked_mul(ncap, sizeof(Slot), &bytes))
+            nb = (Slot *)realloc(slots_, bytes);
+        if (!nb && ncap > need && tt::checked_mul(need, sizeof(Slot), &bytes)) {
+            nb = (Slot *)realloc(slots_, bytes);
+            if (nb) ncap = need;
+        }
+        if (!nb) return false;
+        slots_ = nb;
+        cap_ = ncap;
+        return true;
+    }
+    size_t lower_bound_locked(DWORD idx) const
+    {
+        size_t lo = 0, hi = nslots_;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (slots_[mid].idx < idx) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
+    static HRESULT box_element(tt::IUnknown *e, tt_mfattr::UnkBox **out)
+    {
+        *out = nullptr;
+        if (!e) return S_OK;
+        if (!tt_probe_com_iface(e, 3, true)) return E_INVALIDARG;
+        auto *box = new (std::nothrow) tt_mfattr::UnkBox(nullptr);
+        if (!box) return E_OUTOFMEMORY;
+        tt::UnwindUndo box_undo(box, [](void *p) { delete static_cast<tt_mfattr::UnkBox *>(p); }, false);
+        { tt::AppCall app; e->AddRef(); }
+        box->p = e;
+        box_undo.end();
+        *out = box;
+        return S_OK;
+    }
+    static void drop_unsent_box(tt_mfattr::UnkBox *box)
+    {
+        if (!box) return;
+        tt::IUnknown *u = box->p;
+        box->p = nullptr;
+        delete box;
+        if (u) tt::com_release_safe(u);
+    }
 public:
-    ~Collection() { for (auto *u : items_) if (u) u->unpin(); pthread_mutex_destroy(&lock_); }
+    ~Collection()
+    {
+        for (size_t k = 0; k < nslots_; k++) if (slots_[k].box) slots_[k].box->unpin();
+        free(slots_);
+        pthread_mutex_destroy(&lock_);
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFCollection }); }
     HRESULT WINAPI GetElementCount(DWORD *n) override
     {
         if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
         DWORD cnt;
-        { tt::ScopedLock l(lock_); cnt = (DWORD)items_.size(); }
+        { tt::ScopedLock l(lock_); cnt = count_; }
         if (!tt_poke(n, cnt)) return E_POINTER;
         return S_OK;
     }
@@ -1172,9 +1234,12 @@ public:
         tt_mfattr::UnkBox *b = nullptr;
         {
             tt::ScopedLock l(lock_);
-            if (i >= items_.size()) return E_INVALIDARG;
-            b = items_[i];
-            if (b) b->pin();
+            if (i >= count_) return E_INVALIDARG;
+            size_t pos = lower_bound_locked(i);
+            if (pos < nslots_ && slots_[pos].idx == i) {
+                b = slots_[pos].box;
+                if (b) b->pin();
+            }
         }
         if (!b || !b->p) { if (b) b->unpin(); return E_UNEXPECTED_; }
         if (!tt::com_addref_safe(b->p)) { b->unpin(); return E_UNEXPECTED_; }
@@ -1185,14 +1250,18 @@ public:
     HRESULT WINAPI AddElement(tt::IUnknown *e) override
     {
         tt_mfattr::UnkBox *box = nullptr;
-        if (e) {
-            if (!tt_probe_com_iface(e, 3, true)) return E_INVALIDARG;
-            { tt::AppCall app; e->AddRef(); }
-            box = tt_mfattr::UnkBox::adopt(e);
-            if (!box) return E_OUTOFMEMORY;
+        HRESULT hr = box_element(e, &box);
+        if (hr < 0) return hr;
+        bool ok = false;
+        {
+            tt::ScopedLock l(lock_);
+            if (count_ < UINT32_MAX && (!box || ensure_cap_locked(nslots_ + 1))) {
+                if (box) slots_[nslots_++] = { count_, box };
+                count_++;
+                ok = true;
+            }
         }
-        tt::ScopedLock l(lock_);
-        items_.push_back(box);
+        if (!ok) { drop_unsent_box(box); return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT WINAPI RemoveElement(DWORD i, tt::IUnknown **out) override
@@ -1202,9 +1271,16 @@ public:
         tt_mfattr::UnkBox *b = nullptr;
         {
             tt::ScopedLock l(lock_);
-            if (i >= items_.size()) return E_INVALIDARG;
-            b = items_[i];
-            items_.erase(items_.begin() + i);
+            if (i >= count_) return E_INVALIDARG;
+            size_t pos = lower_bound_locked(i);
+            if (pos < nslots_ && slots_[pos].idx == i) {
+                b = slots_[pos].box;
+                if (pos + 1 < nslots_)
+                    memmove(slots_ + pos, slots_ + pos + 1, (nslots_ - pos - 1) * sizeof(Slot));
+                nslots_--;
+            }
+            for (size_t k = pos; k < nslots_; k++) slots_[k].idx--;
+            count_--;
         }
         if (b && b->p && tt::com_addref_safe(b->p)) *out = b->p;
         if (b) b->unpin();
@@ -1213,25 +1289,45 @@ public:
     HRESULT WINAPI InsertElementAt(DWORD i, tt::IUnknown *e) override
     {
         tt_mfattr::UnkBox *box = nullptr;
-        if (e) {
-            if (!tt_probe_com_iface(e, 3, true)) return E_INVALIDARG;
-            { tt::AppCall app; e->AddRef(); }
-            box = tt_mfattr::UnkBox::adopt(e);
-            if (!box) return E_OUTOFMEMORY;
+        HRESULT hr = box_element(e, &box);
+        if (hr < 0) return hr;
+        bool ok = false;
+        {
+            tt::ScopedLock l(lock_);
+            if (count_ < UINT32_MAX && i < UINT32_MAX && (!box || ensure_cap_locked(nslots_ + 1))) {
+                if (i >= count_) {
+                    if (box) slots_[nslots_++] = { i, box };
+                    count_ = i + 1;   /* Windows pads the gap with empty slots */
+                } else {
+                    size_t pos = lower_bound_locked(i);
+                    if (box) {
+                        if (pos < nslots_)
+                            memmove(slots_ + pos + 1, slots_ + pos, (nslots_ - pos) * sizeof(Slot));
+                        slots_[pos] = { i, box };
+                        nslots_++;
+                        for (size_t k = pos + 1; k < nslots_; k++) slots_[k].idx++;
+                    } else {
+                        for (size_t k = pos; k < nslots_; k++) slots_[k].idx++;
+                    }
+                    count_++;
+                }
+                ok = true;
+            }
         }
-        tt::ScopedLock l(lock_);
-        if (i > items_.size()) items_.resize(i, nullptr);   /* Windows pads the gap with empty slots */
-        items_.insert(items_.begin() + i, box);
+        if (!ok) { drop_unsent_box(box); return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT WINAPI RemoveAllElements() override
     {
-        std::vector<tt_mfattr::UnkBox *> drop;
+        Slot *drop = nullptr;
+        size_t drop_n = 0;
         {
             tt::ScopedLock l(lock_);
-            drop.swap(items_);
+            drop = slots_; drop_n = nslots_;
+            slots_ = nullptr; nslots_ = cap_ = 0; count_ = 0;
         }
-        for (auto *u : drop) if (u) u->unpin();
+        for (size_t k = 0; k < drop_n; k++) if (drop[k].box) drop[k].box->unpin();
+        free(drop);
         return S_OK;
     }
 };
@@ -1597,7 +1693,7 @@ HRESULT stm_write_all(IStream_ *s, const void *buf, ULONG cb)
     ULONG cap = cb < 65536u ? cb : 65536u;
     BYTE *gbuf = (BYTE *)tt_heap_alloc(cap, false);
     if (!gbuf) return E_OUTOFMEMORY;
-    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, true);
+    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, false);
     HRESULT hr = S_OK;
     while (cb > 0) {
         ULONG chunk = cb < cap ? cb : cap, wr = 0;
@@ -1618,7 +1714,7 @@ HRESULT stm_read_all(IStream_ *s, void *buf, ULONG cb)
     ULONG cap = cb < 65536u ? cb : 65536u;
     BYTE *gbuf = (BYTE *)tt_heap_alloc(cap, false);
     if (!gbuf) return E_OUTOFMEMORY;
-    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, true);
+    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, false);
     HRESULT hr = S_OK;
     while (cb > 0) {
         ULONG chunk = cb < cap ? cb : cap, rd = 0;
@@ -1639,7 +1735,7 @@ HRESULT stm_read_guest_buf(IStream_ *s, uint32_t cb, BYTE **out)
     ULONG chunk_cap = cb < 65536u ? cb : 65536u;
     BYTE *gbuf = (BYTE *)tt_heap_alloc(chunk_cap, false);
     if (!gbuf) return E_OUTOFMEMORY;
-    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, true);
+    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, false);
     size_t cap = chunk_cap, got = 0;
     BYTE *buf = (BYTE *)tt_heap_alloc(cap, false);
     if (!buf) { gbuf_undo.end(); tt_heap_free(gbuf); return E_OUTOFMEMORY; }
@@ -1648,7 +1744,7 @@ HRESULT stm_read_guest_buf(IStream_ *s, uint32_t cb, BYTE **out)
         size_t rem = (size_t)cb - got;
         ULONG want = rem < chunk_cap ? (ULONG)rem : chunk_cap, rd = 0;
         {
-            tt::UnwindUndo buf_undo(buf, tt_heap_free, true);
+            tt::UnwindUndo buf_undo(buf, tt_heap_free, false);
             { tt::AppCall app; hr = s->Read(gbuf, want, &rd); }
             buf_undo.end();
         }
@@ -2027,7 +2123,7 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
 
     tt::GuestScratch<BYTE> empty_b;
     if (!empty_b) return E_OUTOFMEMORY;
-    tt::UnwindUndo eb_undo(empty_b.heap ? empty_b.get() : nullptr, tt_heap_free, true);
+    tt::UnwindUndo eb_undo(empty_b.heap ? empty_b.get() : nullptr, tt_heap_free, false);
     { tt::AppCall app; hr = attr->LockStore(); }
     if (hr < 0) { eb_undo.end(); return hr; }
     refs.hold(attr, [](void *p) { tt::AppCall app; static_cast<IMFAttributes_ *>(p)->UnlockStore(); });

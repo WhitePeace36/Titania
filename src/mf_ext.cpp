@@ -69,7 +69,7 @@ HRESULT stm_write(IStream_ *s, const void *buf, size_t cb)
     ULONG cap = cb < 65536u ? (ULONG)cb : 65536u;
     BYTE *gbuf = (BYTE *)tt_heap_alloc(cap, false);
     if (!gbuf) return E_OUTOFMEMORY;
-    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, true);
+    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, false);
     HRESULT hr = S_OK;
     while (cb) {
         ULONG chunk = cb < cap ? (ULONG)cb : cap, wr = 0;
@@ -90,7 +90,7 @@ HRESULT stm_read(IStream_ *s, void *buf, size_t cb)
     ULONG cap = cb < 65536u ? (ULONG)cb : 65536u;
     BYTE *gbuf = (BYTE *)tt_heap_alloc(cap, false);
     if (!gbuf) return E_OUTOFMEMORY;
-    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, true);
+    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, false);
     HRESULT hr = S_OK;
     while (cb) {
         ULONG chunk = cb < cap ? (ULONG)cb : cap, rd = 0;
@@ -3467,7 +3467,7 @@ class TwoDOnOneDBuffer final : public tt::Com<TwoDOnOneDBuffer, IMFMediaBuffer_>
                 refs.hold(o, [](void *q) { static_cast<TwoDOnOneDBuffer *>(q)->Unlock(); });
                 BYTE *snap = (BYTE *)tt_heap_alloc(o->total_bytes_ ? o->total_bytes_ : 1, false);
                 if (!snap) return E_OUTOFMEMORY;
-                tt::UnwindUndo snap_undo(snap, tt_heap_free, true);
+                tt::UnwindUndo snap_undo(snap, tt_heap_free, false);
                 if (o->total_bytes_) memcpy(snap, base, o->total_bytes_);
                 refs.undo(o);   /* Unlock() before calling dst */
                 { tt::AppCall app; hr = dst->ContiguousCopyFrom(snap, o->total_bytes_); }

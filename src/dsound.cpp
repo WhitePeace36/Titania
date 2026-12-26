@@ -1878,7 +1878,7 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
         ULONG gcap = snap->size() < 65536 ? (ULONG)snap->size() : 65536u;
         BYTE *gbuf = gcap ? (BYTE *)tt_heap_alloc(gcap, false) : nullptr;
         if (gcap && !gbuf) { drop_snap.end(); delete snap; return E_OUTOFMEMORY; }
-        tt::UnwindUndo drop_gbuf(gbuf, tt_heap_free, true);
+        tt::UnwindUndo drop_gbuf(gbuf, tt_heap_free, false);
         size_t off = 0;
         HRESULT out_hr = S_OK;
         while (off < snap->size()) {
