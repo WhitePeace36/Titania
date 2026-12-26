@@ -528,7 +528,7 @@ static bool read_script_file(const ws &path, ws &code)
     HANDLE h = cli::CreateFileW_()(W(path), 0x80000000u, 3, nullptr, 3, 0x80u, nullptr);
     if (h == (HANDLE)(LONG_PTR)-1) return false;
     std::string raw;
-    char buf[8192];
+    char buf[2048];
     for (;;) {
         DWORD nr = 0;
         if (!cli::ReadFile_()(h, buf, sizeof buf, &nr, nullptr) || !nr) break;
@@ -667,10 +667,10 @@ static int wsh_main(bool is_cscript)
 
     if (is_cscript && show_logo) print_cscript_banner();
 
-    WCHAR full_buf[1024] = {};
+    WCHAR path_buf[1024] = {};
     WCHAR *file_part = nullptr;
-    DWORD fl = cli::GetFullPathNameW_()(W(script_arg), 1024, full_buf, &file_part);
-    ws script_full = (fl && fl < 1024) ? ws((const char16_t *)full_buf, fl) : script_arg;
+    DWORD fl = cli::GetFullPathNameW_()(W(script_arg), 1024, path_buf, &file_part);
+    ws script_full = (fl && fl < 1024) ? ws((const char16_t *)path_buf, fl) : script_arg;
     ws script_name = file_part ? ws((const char16_t *)file_part) : script_arg;
 
     ws code;
@@ -697,9 +697,9 @@ static int wsh_main(bool is_cscript)
         return 1;
     }
 
-    WCHAR exe_buf[1024] = {};
-    DWORD el = cli::GetModuleFileNameW_()(nullptr, exe_buf, 1024);
-    ws full_name = (el && el < 1024) ? ws((const char16_t *)exe_buf, el) : ws(is_cscript ? u"C:\\Windows\\System32\\cscript.exe" : u"C:\\Windows\\System32\\wscript.exe");
+    path_buf[0] = 0;
+    DWORD el = cli::GetModuleFileNameW_()(nullptr, path_buf, 1024);
+    ws full_name = (el && el < 1024) ? ws((const char16_t *)path_buf, el) : ws(is_cscript ? u"C:\\Windows\\System32\\cscript.exe" : u"C:\\Windows\\System32\\wscript.exe");
     size_t sl = full_name.find_last_of(u"\\/");
     ws host_path = (sl == ws::npos) ? ws() : full_name.substr(0, sl);
 

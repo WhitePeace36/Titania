@@ -67,7 +67,7 @@ static bool read_all_handle(HANDLE h, std::string &buf)
 {
     buf.clear();
     if (!h || h == BAD_H) return false;
-    char tmp[8192];
+    char tmp[2048];
     for (;;) {
         DWORD nr = 0;
         if (!ReadFile_()(h, tmp, sizeof tmp, &nr, nullptr) || !nr) break;

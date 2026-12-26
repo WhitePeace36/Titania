@@ -449,8 +449,8 @@ struct Ui {
     }
     void poll_child()
     {
+        char b[2048];
         if (fd >= 0) {
-            char b[4096];
             ssize_t n;
             for (;;) {
                 n = read(fd, b, sizeof b);
@@ -472,7 +472,7 @@ struct Ui {
             pid_t r = waitpid(child, &st, WNOHANG);
             if (r == child) {
                 if (fd >= 0) {   /* what it wrote before it ended */
-                    char b[4096]; ssize_t n;
+                    ssize_t n;
                     for (;;) {
                         n = read(fd, b, sizeof b);
                         if (n < 0 && errno == EINTR) continue;
@@ -566,9 +566,11 @@ int redist_ui_main()
     }
     tt_LocalFree(argv);
     const char *pfx = getenv("TITANIA_PREFIX");
-    char buf[PATH_MAX]; const char *self = tt_runtime_exec(buf);
     if (idlist.empty() || !pfx) { fprintf(stderr, "titania: usage: titania --redist-ui [--for NAME] [--failed ID REASON]... IDS PREFIX\n"); return 2; }
-    u.self = self; u.prefix = pfx;
+    char *self_buf = (char *)malloc(PATH_MAX);
+    u.self = self_buf ? tt_runtime_exec(self_buf) : "/proc/self/exe";
+    free(self_buf);
+    u.prefix = pfx;
     for (size_t s = 0; s <= idlist.size();) {
         size_t c = idlist.find(',', s);
         if (c == std::string::npos) c = idlist.size();
@@ -617,7 +619,7 @@ int redist_ui_main()
     bool any_failed = false;
     for (const Item &i : u.model.items) any_failed |= i.state == Item::FAILED;
     if (!any_failed) {
-        if (!u.spawn(u.ids)) { fprintf(stderr, "titania: cannot start %s --install-redist\n", self); return 1; }
+        if (!u.spawn(u.ids)) { fprintf(stderr, "titania: cannot start %s --install-redist\n", u.self.c_str()); return 1; }
     } else {
         u.failed_ids.clear();
         for (const Item &i : u.model.items) if (i.state == Item::FAILED) u.failed_ids.push_back(i.id);

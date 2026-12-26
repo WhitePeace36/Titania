@@ -16303,3 +16303,10 @@ src/dwrite_fallback.cpp              ^test_p135_msigfx_1440\b
 src/user32_display.cpp               ^test_p135_msigfx_1440\b
 src/dcomp_xform.inc                  ^test_p135_msigfx_1440\b
 tests/test_p135_msigfx_1440.c        ^test_p135_msigfx_1440\b
+# test_stk64k_cli_1440: Wave 1440 SIB-STK64K-27 builtin CLI/UI readers < 4 KiB stack frames
+src/taskschd_engine.cpp              ^test_stk64k_cli_1440\b
+src/regedit.cpp                      ^test_stk64k_cli_1440\b
+src/cli_wscript_exe.cpp              ^test_stk64k_cli_1440\b
+src/redist_ui.cpp                    ^test_stk64k_cli_1440\b
+src/cli_text_exe.cpp                 ^test_stk64k_cli_1440\b
+tests/test_stk64k_cli_1440.c         ^test_stk64k_cli_1440\b

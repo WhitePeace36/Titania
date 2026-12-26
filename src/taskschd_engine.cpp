@@ -159,10 +159,10 @@ bool tt_sched_test_hook(const char *file)
 /* is the scheduler's process there, from before it serves until it has ended? Never waits, whatever it does */
 bool tt_sched_process_there(void)
 {
-    char b[4200];
-    snprintf(b, sizeof b, "%s/tasksched/engine.lock", tt_prefix);
+    if (!tt_prefix) return false;
+    std::string b = std::string(tt_prefix) + "/tasksched/engine.lock";
     int fd;
-    do { fd = open(b, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
+    do { fd = open(b.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     int fr;
     do { fr = flock(fd, LOCK_SH | LOCK_NB); } while (fr < 0 && errno == EINTR);
@@ -2247,9 +2247,8 @@ int tt_svchost_light_main(void)
 void tt_sched_process_start(void)
 {
     if (tt_service_name || !tt_prefix) return;
-    char b[4200];
-    snprintf(b, sizeof b, "%s/tasksched/armed", tt_prefix);
-    if (access(b, F_OK)) return;
+    std::string b = std::string(tt_prefix) + "/tasksched/armed";
+    if (access(b.c_str(), F_OK)) return;
     if (tt_sched_process_there()) return;
     tt_service_demand_start("Schedule", { "logon" }, engine_running, false);
 }
@@ -2468,7 +2467,7 @@ int sch_create(std::map<std::string, std::string> &o)
         struct stat st;
         if (fd < 0) return fail("The system cannot find the file specified.", TS_HR_WIN32(2));
         if (fstat(fd, &st) || !S_ISREG(st.st_mode) || (size_t)st.st_size > MAX_TASK_FILE) { close(fd); return fail_hr(SCHED_E_MALFORMEDXML); }   /* H4 */
-        std::vector<uint8_t> b; uint8_t buf[8192]; ssize_t n = 0;
+        std::vector<uint8_t> b; uint8_t buf[2048]; ssize_t n = 0;
         while (b.size() <= MAX_TASK_FILE && (n = tt_read_some_fd(fd, buf, sizeof buf)) > 0) b.insert(b.end(), buf, buf + n);
         close(fd);
         if (n < 0) return fail_hr(SCHED_E_MALFORMEDXML);
