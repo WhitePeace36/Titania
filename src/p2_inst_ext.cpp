@@ -1661,14 +1661,27 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
     {
         (void)flags;
         if (!other || !tt_probe_com_slots(other, {6}, false)) return E_INVALIDARG;
-        WCHAR b1[1024] = {}, b2[1024] = {};
-        DWORD c1 = 1024, c2 = 1024;
-        if (failed_hr(GetDisplayName(b1, &c1, 0))) return S_FALSE;
+        struct IsoScratch { DWORD c2; WCHAR b2[1024]; };
+        auto *sc = (IsoScratch *)tt_heap_alloc(sizeof(IsoScratch), true);
+        if (!sc) return E_OUTOFMEMORY;
+        tt::UnwindUndo sc_undo(sc, [](void *p) { if (p) tt_heap_free(p); });
+        tt::UnwindUndo self_undo(static_cast<IAssemblyName_ *>(this), [](void *p) { static_cast<IAssemblyName_ *>(p)->Release(); });
+        AddRef();
+        sc->c2 = 1024;
         HRESULT hr2;
-        { tt::AppCall app; hr2 = other->GetDisplayName(b2, &c2, 0); }
-        if (failed_hr(hr2)) return S_FALSE;
-        b2[1023] = 0;
-        return ieq_u16(u16str((const char16_t *)b1), u16str((const char16_t *)b2)) ? S_OK : S_FALSE;
+        { tt::AppCall app; hr2 = other->GetDisplayName(sc->b2, &sc->c2, 0); }
+        HRESULT ret = S_FALSE;
+        if (!failed_hr(hr2)) {
+            sc->b2[1023] = 0;
+            u16str d1 = build_display_name();
+            u16str d2((const char16_t *)sc->b2);
+            if (ieq_u16(d1, d2)) ret = S_OK;
+        }
+        self_undo.end();
+        Release();
+        sc_undo.end();
+        tt_heap_free(sc);
+        return ret;
     }
 
     HRESULT WINAPI Clone(IAssemblyName_ **pp_out) override

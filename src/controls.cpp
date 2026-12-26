@@ -581,6 +581,23 @@ static void draw_od_item(listbox *b, HDC dc, const RECT &c, bool disabled, int i
         b->hwnd, dc, r, idx < (int)b->items.size() ? b->items[idx].data : 0 };
     send(b->parent, 0x002B /* WM_DRAWITEM */, b->id, (LPARAM)&di);
 }
+static void lb_release_dc_unwind(void *p)
+{
+    if (!p) return;
+    U32(int (WINAPI *)(HWND, HDC), ReleaseDC);
+    if (ReleaseDC_) ReleaseDC_(nullptr, (HDC)p);
+}
+static void lb_end_paint_unwind(void *p)
+{
+    HDC dc = (HDC)p;
+    if (!dc) return;
+    U32(HWND (WINAPI *)(HDC), WindowFromDC);
+    U32(BOOL (WINAPI *)(HWND, const PAINTSTRUCT_ *), EndPaint);
+    U32(int (WINAPI *)(HWND, HDC), ReleaseDC);
+    HWND w = WindowFromDC_ ? WindowFromDC_(dc) : nullptr;
+    if (w && EndPaint_) { PAINTSTRUCT_ ps = {}; ps.hdc = dc; EndPaint_(w, &ps); }
+    else if (ReleaseDC_) ReleaseDC_(nullptr, dc);
+}
 static void draw_focus_item(listbox *b, int idx, bool foc)
 {
     if (!b->redraw || !owner_draw(b) || !b->parent || idx < 0 || idx >= count(b)) return;
@@ -589,6 +606,7 @@ static void draw_focus_item(listbox *b, int idx, bool foc)
     U32(int (WINAPI *)(HWND, HDC), ReleaseDC);
     if (!IsWindowVisible_ || !IsWindowVisible_(b->hwnd) || !GetDC_ || !ReleaseDC_) return;
     if (HDC dc = GetDC_(b->hwnd)) {
+        tt::UnwindUndo dc_undo(dc, lb_release_dc_unwind);
         RECT c; client_rect(b->hwnd, &c);
         typedef int (WINAPI *icr_t)(HDC, int, int, int, int);
         if (icr_t IntersectClipRect_ = api<icr_t>("gdi32", "IntersectClipRect")) IntersectClipRect_(dc, c.left, c.top, c.right, c.bottom);
@@ -596,6 +614,7 @@ static void draw_focus_item(listbox *b, int idx, bool foc)
         bool disabled = w && !w->enabled;
         bool sel = multi(b) ? sel_get(b, idx) : idx == b->cur;
         draw_od_item(b, dc, c, disabled, idx, 4 /* ODA_FOCUS */, sel, foc, false);
+        dc_undo.end();
         ReleaseDC_(b->hwnd, dc);
     }
 }
@@ -613,6 +632,7 @@ static int set_cur(listbox *b, int i, bool by_user, bool defer_notify = false)
         U32(int (WINAPI *)(HWND, HDC), ReleaseDC);
         if (IsWindowVisible_ && IsWindowVisible_(b->hwnd) && GetDC_ && ReleaseDC_) {
             if (HDC dc = GetDC_(b->hwnd)) {
+                tt::UnwindUndo dc_undo(dc, lb_release_dc_unwind);
                 if (owner_draw(b) && b->parent) {
                     RECT c; client_rect(b->hwnd, &c);
                     typedef int (WINAPI *icr_t)(HDC, int, int, int, int);
@@ -626,6 +646,7 @@ static int set_cur(listbox *b, int i, bool by_user, bool defer_notify = false)
                 } else {
                     send(b->parent ? b->parent : b->hwnd, 0x0134 /* WM_CTLCOLORLISTBOX */, (WPARAM)dc, (LPARAM)b->hwnd);
                 }
+                dc_undo.end();
                 ReleaseDC_(b->hwnd, dc);
                 if (b->dead) return LB_ERR;
             }
@@ -663,14 +684,15 @@ static void paint(listbox *b)
     PAINTSTRUCT_ ps;
     HDC dc = BeginPaint_(b->hwnd, &ps);
     if (!dc) return;
-    if (!b->redraw) { EndPaint_(b->hwnd, &ps); return; }
+    tt::UnwindUndo paint_undo(dc, lb_end_paint_unwind);
+    if (!b->redraw) { paint_undo.end(); EndPaint_(b->hwnd, &ps); return; }
     RECT c; client_rect(b->hwnd, &c);
     typedef int (WINAPI *icr_t)(HDC, int, int, int, int);
     if (icr_t IntersectClipRect_ = api<icr_t>("gdi32", "IntersectClipRect")) IntersectClipRect_(dc, c.left, c.top, c.right, c.bottom);
     HANDLE old_font = b->font && SelectObject_ ? SelectObject_(dc, b->font) : nullptr;
     /* background: the parent (or self if parentless, as on Windows) may supply a brush via WM_CTLCOLORLISTBOX */
     HANDLE bg = (HANDLE)send(b->parent ? b->parent : b->hwnd, 0x0134 /* WM_CTLCOLORLISTBOX */, (WPARAM)dc, (LPARAM)b->hwnd);
-    if (b->dead) { if (old_font && SelectObject_) SelectObject_(dc, old_font); EndPaint_(b->hwnd, &ps); return; }
+    if (b->dead) { if (old_font && SelectObject_) SelectObject_(dc, old_font); paint_undo.end(); EndPaint_(b->hwnd, &ps); return; }
     if (!bg && GetSysColorBrush_) bg = GetSysColorBrush_(5 /* COLOR_WINDOW */);
     if (FillRect_ && bg) FillRect_(dc, &c, bg);
     tt_window *w = tt_window_get(b->hwnd);
@@ -698,6 +720,7 @@ static void paint(listbox *b)
     }
     (void)SetBkColor_;
     if (old_font && SelectObject_) SelectObject_(dc, old_font);
+    paint_undo.end();
     EndPaint_(b->hwnd, &ps);
 }
 static void font_height(listbox *b)

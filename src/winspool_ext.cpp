@@ -2997,9 +2997,11 @@ WINAPI BOOL lmon_read_port(HANDLE hp, BYTE *buf, DWORD cb, DWORD *read_out)
     NTSTATUS st = 0;
     if (read_out && !tt_probe_write_range(read_out, sizeof(DWORD), &st)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     if (cb && (!buf || !tt_probe_write_range(buf, cb, &st))) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
-    tt::ScopedLock g(lmon_mu);
-    if (!lmon_handles.count((local_port_handle *)hp)) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
-    if (read_out) *read_out = 0;
+    {
+        tt::ScopedLock g(lmon_mu);
+        if (!lmon_handles.count((local_port_handle *)hp)) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+    }
+    if (read_out && !tt_poke(read_out, (DWORD)0)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     return TRUE;
 }
 WINAPI BOOL lmon_end_doc_port(HANDLE hp)

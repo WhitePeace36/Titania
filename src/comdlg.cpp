@@ -313,9 +313,13 @@ namespace {
 wstr item_path(IShellItem_ *si)
 {
     if (!si || !tt_probe_com_iface(si, 6, true)) return wstr();
-    WCHAR *p = nullptr;
+    tt::GuestScratch<WCHAR *> p_sc;
+    if (!p_sc) return wstr();
+    tt::UnwindUndo gs_undo(p_sc.heap ? (void *)p_sc.get() : nullptr, [](void *x) { if (x) tt_heap_free(x); });
+    *p_sc.get() = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = si->GetDisplayName(0x80058000 /* SIGDN_FILESYSPATH */, &p); }
+    { tt::AppCall app; hr = si->GetDisplayName(0x80058000 /* SIGDN_FILESYSPATH */, p_sc.get()); }
+    WCHAR *p = *p_sc.get();
     if (hr < 0 || !p) return wstr();
     std::u16string tmp;
     bool ok = tt_read_guest_wstr(p, tmp, 65536, false);
@@ -2715,10 +2719,25 @@ public:
     HRESULT WINAPI SetDefaultFolder(IShellItem_ *si) override
     {
         if (!si) { default_folder_.clear(); return S_OK; }
-        default_folder_ = item_path(si);
+        tt::UnwindUndo self_undo(static_cast<I *>(this), [](void *p) { static_cast<I *>(p)->Release(); });
+        AddRef();
+        wstr path = item_path(si);
+        default_folder_ = std::move(path);
+        self_undo.end();
+        Release();
         return S_OK;
     }
-    HRESULT WINAPI SetFolder(IShellItem_ *si) override { if (!si) { folder_.clear(); return S_OK; } folder_ = item_path(si); return S_OK; }
+    HRESULT WINAPI SetFolder(IShellItem_ *si) override
+    {
+        if (!si) { folder_.clear(); return S_OK; }
+        tt::UnwindUndo self_undo(static_cast<I *>(this), [](void *p) { static_cast<I *>(p)->Release(); });
+        AddRef();
+        wstr path = item_path(si);
+        folder_ = std::move(path);
+        self_undo.end();
+        Release();
+        return S_OK;
+    }
     HRESULT WINAPI GetFolder(IShellItem_ **si) override
     {
         if (!si || !tt_mem_writable(si, sizeof(*si))) return E_INVALIDARG;
@@ -2802,22 +2821,52 @@ public:
     HRESULT WINAPI ClearClientData() override { return has_client_guid_ ? S_OK : E_FAIL; }
     HRESULT WINAPI SetFilter(void *pFilter) override
     {
+        if (pFilter && !tt_probe_com_iface(pFilter, 3, true)) return E_INVALIDARG;
+        tt::UnwindUndo self_undo(static_cast<I *>(this), [](void *p) { static_cast<I *>(p)->Release(); });
+        AddRef();
         IShellItemFilter *nf = nullptr;
+        HRESULT hr = S_OK;
         if (pFilter) {
-            if (!tt_probe_com_iface(pFilter, 3, true)) return E_INVALIDARG;
             auto *unk = static_cast<tt::IUnknown *>(pFilter);
-            HRESULT qhr;
-            { tt::AppCall app; qhr = unk->QueryInterface(IID_IShellItemFilter, (void **)&nf); }
-            if (qhr < 0 || !nf) return E_NOINTERFACE;
-            if (!tt_probe_com_iface(nf, 5, true)) {
-                if (tt_probe_com_iface(nf, 3, true)) { tt::AppCall app; nf->Release(); }
-                return E_NOINTERFACE;
+            HRESULT qhr = E_FAIL;
+            {
+                tt::GuestScratch<IShellItemFilter *> nf_out;
+                if (!nf_out) {
+                    hr = E_OUTOFMEMORY;
+                } else {
+                    tt::UnwindUndo gs_undo(nf_out.heap ? (void *)nf_out.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+                    *nf_out.get() = nullptr;
+                    { tt::AppCall app; qhr = unk->QueryInterface(IID_IShellItemFilter, (void **)nf_out.get()); }
+                    nf = *nf_out.get();
+                }
             }
+            if (hr >= 0) {
+                if (qhr < 0 || !nf) {
+                    hr = E_NOINTERFACE;
+                } else {
+                    tt::UnwindUndo nf_undo(nf, [](void *p) {
+                        if (p && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<IShellItemFilter *>(p)->Release(); }
+                    });
+                    if (!tt_probe_com_iface(nf, 5, true)) {
+                        nf_undo.end();
+                        if (tt_probe_com_iface(nf, 3, true)) { tt::AppCall app; nf->Release(); }
+                        hr = E_NOINTERFACE;
+                    } else {
+                        IShellItemFilter *old = item_filter_;
+                        item_filter_ = nf;
+                        nf_undo.end();
+                        if (old) { tt::AppCall app; old->Release(); }
+                    }
+                }
+            }
+        } else {
+            IShellItemFilter *old = item_filter_;
+            item_filter_ = nullptr;
+            if (old) { tt::AppCall app; old->Release(); }
         }
-        IShellItemFilter *old = item_filter_;
-        item_filter_ = nf;
-        if (old) { tt::AppCall app; old->Release(); }
-        return S_OK;
+        self_undo.end();
+        Release();
+        return hr;
     }
 
     /* IFileDialogCustomize */

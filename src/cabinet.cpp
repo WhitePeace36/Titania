@@ -2836,7 +2836,19 @@ BOOL create_comp_obj(DWORD algorithm, COMPRESS_ALLOCATION_ROUTINES_ *routines, v
     }
     pthread_mutex_unlock(&comp_table_lock);
 
-    *out_handle = (void *)hval;
+    if (!tt_poke(out_handle, (void *)hval)) {
+        std::shared_ptr<CompObj> doomed;
+        pthread_mutex_lock(&comp_table_lock);
+        auto it = comp_table.find(hval);
+        if (it != comp_table.end()) {
+            doomed = std::move(it->second);
+            comp_table.erase(it);
+        }
+        pthread_mutex_unlock(&comp_table_lock);
+        doomed.reset(); /* runs guest Free callback strictly UNLOCKED */
+        tt_set_last_error(COMP_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 

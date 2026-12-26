@@ -7355,6 +7355,7 @@ run "test_h17_medaud_1440 (Hunt-17 Media & Audio P1s: H17C-1/2/3/7/8/9/10, SIB-H
 run "test_h17_netvk_1440 (Hunt-17 P3B Networking & Vulkan Handle-Resurrection: H17F-1..9/11, SIB-H17HR-3/4/8/10)" "TEST_H17_NETVK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h17_netvk_1440.exe
 run "test_h17_aemed_1440 (Hunt-17 H17S-ATEND media/HTTP/web/tt_heap_free + H17G-7/SIB-H16CB2-15/19 guest staging)" "TEST_H17_AEMED_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 prlimit --core=1 ../titania test_h17_aemed_1440.exe
 run "test_h17_ktmwrt_1440 (Hunt-17 SIB-H17HR-2/3 KTM/TXF handle pin, H17E-7 LdrGetFailureData, H17G-5 WinRT ParamIID, H17G-6 NCrypt DPAPI-NG, H17G-9 RPC)" "TEST_H17_KTMWRT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h17_ktmwrt_1440.exe
+run "test_h17_p5ui_1440 (Hunt-17 P5 UI/Controls/WebServices/Cabinet/COM-Sat/SxS: H17H-3/4/6/7/11/13)" "TEST_H17_P5UI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h17_p5ui_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

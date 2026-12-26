@@ -15855,3 +15855,12 @@ src/winrt.cpp                        ^test_h17_ktmwrt_1440\b
 src/crypto_ncrypt.inc                ^test_h17_ktmwrt_1440\b
 src/rpcrt4_ext.cpp                   ^test_h17_ktmwrt_1440\b
 tests/test_h17_ktmwrt_1440.c         ^test_h17_ktmwrt_1440\b
+src/comdlg.cpp                       ^test_h17_p5ui_1440\b
+src/p3_com_sat.cpp                   ^test_h17_p5ui_1440\b
+src/webservices_channel.cpp          ^test_h17_p5ui_1440\b
+src/cabinet.cpp                      ^test_h17_p5ui_1440\b
+src/combobox.cpp                     ^test_h17_p5ui_1440\b
+src/controls.cpp                     ^test_h17_p5ui_1440\b
+src/winspool_ext.cpp                 ^test_h17_p5ui_1440\b
+src/p2_inst_ext.cpp                  ^test_h17_p5ui_1440\b
+tests/test_h17_p5ui_1440.c           ^test_h17_p5ui_1440\b

@@ -219,6 +219,25 @@ void layout(Combo *c)
     } else set_pos(c->list, nullptr, 0, closed_h(c), lw, list_h(c), 0x14);
 }
 
+void combo_release_dc_unwind(void *p)
+{
+    if (!p) return;
+    FN("user32", ReleaseDC, int (WINAPI *)(HWND, HDC));
+    if (ReleaseDC_) ReleaseDC_(nullptr, (HDC)p);
+}
+
+void combo_end_paint_unwind(void *p)
+{
+    HDC dc = (HDC)p;
+    if (!dc) return;
+    FN("user32", WindowFromDC, HWND (WINAPI *)(HDC));
+    FN("user32", EndPaint, BOOL (WINAPI *)(HWND, const PAINTSTRUCT_ *));
+    FN("user32", ReleaseDC, int (WINAPI *)(HWND, HDC));
+    HWND w = WindowFromDC_ ? WindowFromDC_(dc) : nullptr;
+    if (w && EndPaint_) { PAINTSTRUCT_ ps = {}; ps.hdc = dc; EndPaint_(w, &ps); }
+    else if (ReleaseDC_) ReleaseDC_(nullptr, dc);
+}
+
 void paint_field_now(Combo *c, int i)
 {
     if (c->edit || !c->redraw) return;
@@ -229,6 +248,7 @@ void paint_field_now(Combo *c, int i)
     if (!IsWindowVisible_(c->hwnd)) return;
     HDC dc = GetDC_(c->hwnd);
     if (!dc) return;
+    tt::UnwindUndo dc_undo(dc, combo_release_dc_unwind);
     if (c->parent) send(c->parent, 0x0133 /* WM_CTLCOLOREDIT */, (WPARAM)dc, (LPARAM)c->hwnd);
     if (!c->dead && owner_draw(c) && c->parent) {
         bool hot = c->focused && !c->dropped;
@@ -239,6 +259,7 @@ void paint_field_now(Combo *c, int i)
                                c->hwnd, dc, f, i >= 0 ? (ULONG_PTR)send(c->list, LB_GETITEMDATA, (WPARAM)i, 0) : 0 };
         if (!c->dead) send(c->parent, 0x002B /* WM_DRAWITEM */, (WPARAM)ctl_id(c->hwnd), (LPARAM)&di);
     }
+    dc_undo.end();
     ReleaseDC_(c->hwnd, dc);
 }
 /* text of the list's item i, in the combo box's kind of characters */
@@ -528,16 +549,17 @@ void paint(Combo *c)
     PAINTSTRUCT_ ps;
     HDC dc = BeginPaint_(c->hwnd, &ps);
     if (!dc) return;
+    tt::UnwindUndo paint_undo(dc, combo_end_paint_unwind);
     bool enabled = IsWindowEnabled_(c->hwnd);
     RECT all = { 0, 0, width(c), closed_h(c) };
     RECT cli = all;
     if (!drops(c)) { client(c->hwnd, &cli); all = cli; all.bottom = closed_h(c); }
     HANDLE bg = c->parent ? (HANDLE)send(c->parent, has_edit(c) ? 0x0133 /* WM_CTLCOLOREDIT */ : 0x0134 /* WM_CTLCOLORLISTBOX */, (WPARAM)dc, (LPARAM)c->hwnd) : nullptr;
-    if (c->dead) { EndPaint_(c->hwnd, &ps); return; }
+    if (c->dead) { paint_undo.end(); EndPaint_(c->hwnd, &ps); return; }
     FillRect_(dc, &all, bg ? bg : GetSysColorBrush_(5 /* COLOR_WINDOW */));
     if (!drops(c) && c->parent) {
         HANDLE lbg = (HANDLE)send(c->parent, 0x0134 /* WM_CTLCOLORLISTBOX */, (WPARAM)dc, (LPARAM)(c->list ? c->list : c->hwnd));
-        if (c->dead) { EndPaint_(c->hwnd, &ps); return; }
+        if (c->dead) { paint_undo.end(); EndPaint_(c->hwnd, &ps); return; }
         if (cli.bottom > all.bottom) {
             RECT low = { cli.left, all.bottom, cli.right, cli.bottom };
             FillRect_(dc, &low, lbg ? lbg : GetSysColorBrush_(5 /* COLOR_WINDOW */));
@@ -575,6 +597,7 @@ void paint(Combo *c)
             if (hot) DrawFocusRect_(dc, &f);
         }
     }
+    paint_undo.end();
     EndPaint_(c->hwnd, &ps);
 }
 

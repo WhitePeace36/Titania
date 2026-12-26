@@ -9,6 +9,7 @@
 #include "util/base64.h"
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include "util/guid.h"
 #include "util/io_threads.h"
@@ -2632,18 +2633,27 @@ HRESULT WINAPI WsCreateChannel(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING c
 
     if (channelBinding == WS_CUSTOM_CHANNEL_BINDING && ch->customCbs.createChannelCallback) {
         if (!tt_code_callable((const void *)ch->customCbs.createChannelCallback)) { delete ch; return E_INVALIDARG; }
+        tt::GuestScratch<void *> inst_sc;
+        if (!inst_sc) { delete ch; return E_OUTOFMEMORY; }
+        *inst_sc.get() = nullptr;
+        tt::UnwindUndo gs_undo(inst_sc.heap ? (void *)inst_sc.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
         tt::UnwindUndo drop(ch, [](void *p) { delete (WS_CHANNEL *)p; }, true);
         {
             tt::AppCall app;
             hr = ch->customCbs.createChannelCallback(channelType, ch->customParams, ch->customParamsSize,
-                                                     &ch->customInstance, error);
+                                                     inst_sc.get(), error);
         }
         drop.end();
         if (FAILED(hr)) { delete ch; return hr; }
+        ch->customInstance = *inst_sc.get();
     }
 
     ws_obj_register(ch, MAGIC_CHAN);
-    *channel = ch;
+    if (!tt_poke(channel, ch)) {
+        ws_obj_unregister(ch, MAGIC_CHAN);
+        channel_delete(ch);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -2663,18 +2673,27 @@ HRESULT WINAPI WsCreateChannelForListener(WS_LISTENER *listener, const WS_CHANNE
     if (FAILED(hr)) { delete ch; return hr; }
     if (listener->isCustom && listener->customCbs.createChannelForListenerCallback) {
         if (!tt_code_callable((const void *)listener->customCbs.createChannelForListenerCallback)) { delete ch; return E_INVALIDARG; }
+        tt::GuestScratch<void *> inst_sc;
+        if (!inst_sc) { delete ch; return E_OUTOFMEMORY; }
+        *inst_sc.get() = nullptr;
+        tt::UnwindUndo gs_undo(inst_sc.heap ? (void *)inst_sc.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
         tt::UnwindUndo drop(ch, [](void *p) { delete (WS_CHANNEL *)p; }, true);
         {
             tt::AppCall app;
             hr = listener->customCbs.createChannelForListenerCallback(
-                listener->customInstance, ch->customParams, ch->customParamsSize, &ch->customInstance, error);
+                listener->customInstance, ch->customParams, ch->customParamsSize, inst_sc.get(), error);
         }
         drop.end();
         if (FAILED(hr)) { delete ch; return hr; }
+        ch->customInstance = *inst_sc.get();
         ch->isCustom = true;
     }
     ws_obj_register(ch, MAGIC_CHAN);
-    *channel = ch;
+    if (!tt_poke(channel, ch)) {
+        ws_obj_unregister(ch, MAGIC_CHAN);
+        channel_delete(ch);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -4789,17 +4808,26 @@ HRESULT WINAPI WsCreateListener(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING 
     if (FAILED(hr)) { delete l; return hr; }
     if (channelBinding == WS_CUSTOM_CHANNEL_BINDING && l->customCbs.createListenerCallback) {
         if (!tt_code_callable((const void *)l->customCbs.createListenerCallback)) { delete l; return E_INVALIDARG; }
+        tt::GuestScratch<void *> inst_sc;
+        if (!inst_sc) { delete l; return E_OUTOFMEMORY; }
+        *inst_sc.get() = nullptr;
+        tt::UnwindUndo gs_undo(inst_sc.heap ? (void *)inst_sc.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
         tt::UnwindUndo drop(l, [](void *p) { delete (WS_LISTENER *)p; }, true);
         {
             tt::AppCall app;
             hr = l->customCbs.createListenerCallback(channelType, l->customParams, l->customParamsSize,
-                                                     &l->customInstance, error);
+                                                     inst_sc.get(), error);
         }
         drop.end();
         if (FAILED(hr)) { delete l; return hr; }
+        l->customInstance = *inst_sc.get();
     }
     ws_obj_register(l, MAGIC_LIST);
-    *listener = l;
+    if (!tt_poke(listener, l)) {
+        ws_obj_unregister(l, MAGIC_LIST);
+        destroy_listener(l);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -7142,17 +7170,20 @@ HRESULT WINAPI WsAsyncExecute(WS_ASYNC_STATE *asyncState, WS_ASYNC_FUNCTION oper
                               const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
     if (!probe_write_t(asyncState)) return E_INVALIDARG;
     if (asyncContext && !probe_read_t(asyncContext)) return E_INVALIDARG;
+    tt::GuestScratch<WS_ASYNC_OPERATION> next_sc;
+    if (!next_sc) return E_OUTOFMEMORY;
+    tt::UnwindUndo gs_undo(next_sc.heap ? (void *)next_sc.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
     HRESULT hr = S_OK;
     WS_ASYNC_FUNCTION cur = operation;
     WS_CALLBACK_MODEL model = callbackModel;
 
     while (cur) {
         if (!tt_code_callable((const void *)cur)) return E_INVALIDARG;
-        WS_ASYNC_OPERATION next{ nullptr };
-        asyncState->internal0 = (void *)cur;
-        { tt::AppCall app; hr = cur(hr, model, callbackState, &next, asyncContext, error); }
+        next_sc->function = nullptr;
+        if (!tt_poke(&asyncState->internal0, (void *)cur)) return E_INVALIDARG;
+        { tt::AppCall app; hr = cur(hr, model, callbackState, next_sc.get(), asyncContext, error); }
         if (hr == WS_S_ASYNC) return WS_S_ASYNC;
-        cur = next.function;
+        cur = next_sc->function;
         model = WS_SHORT_CALLBACK;
     }
     return hr;
