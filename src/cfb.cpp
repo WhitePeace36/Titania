@@ -16,6 +16,7 @@
 #include <new>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysinfo.h>
 
 namespace {
 template <class U>
@@ -49,6 +50,17 @@ namespace cfb {
 bool can_alloc(uint64_t n)
 {
     if (n > (uint64_t)PTRDIFF_MAX) return false;
+    if (n >= (64ull << 20)) {
+        /* guard against Linux overcommit letting a crafted header pass malloc() then OOM-kill on fill */
+        struct sysinfo si;
+        if (!sysinfo(&si) && si.mem_unit) {
+            uint64_t units = 0, total_mem = 0;
+            if (tt::checked_add((uint64_t)si.totalram, (uint64_t)si.totalswap, &units) &&
+                tt::checked_mul(units, (uint64_t)si.mem_unit, &total_mem) &&
+                total_mem && n > total_mem)
+                return false;
+        }
+    }
     void *p = malloc((size_t)n ? (size_t)n : 1);
     if (!p) return false;
     free(p);
@@ -219,13 +231,15 @@ HRESULT File::open(Backing *b, bool wr)
     if (!nfat || nfat > file_secs) return STG_E_DOCFILECORRUPT;
     uint64_t ndifat = nfat > 109 ? ((uint64_t)(nfat - 109) + (per - 2)) / (per - 1) : 0;
     if (ndifat > file_secs) return STG_E_DOCFILECORRUPT;
-    /* check FAT + metadata memory budget upfront (fallible OOM only; CFB v4 fat entries are 32-bit sector IDs,
-     * and the final FAT sector may round fat_entries up to 2^32 for file_secs near 0xFFFFFFF0) */
+    /* check FAT + metadata memory budget upfront (fallible OOM only; [MS-CFB] 2.2 limits v3 compound files
+     * to 2 GiB (0x400000 512-byte sectors) and v4 sector IDs to 32-bit (< 0xFFFFFFF0, final FAT sector
+     * may round fat_entries up to 2^32)) */
+    uint64_t max_fat_entries = major == 3 ? (0x80000000ull >> shift) : 0x100000000ull;
     uint64_t fat_entries = (uint64_t)nfat * (uint64_t)per;
     uint64_t fat_bytes = (uint64_t)nfat << shift;
     uint64_t fat_meta = (uint64_t)nfat * 8 + ndifat * 32;
     uint64_t fat_total = 0;
-    if (fat_entries > 0x100000000ull || !tt::checked_add(fat_bytes, fat_meta, &fat_total) || !can_alloc(fat_total))
+    if (fat_entries > max_fat_entries || !tt::checked_add(fat_bytes, fat_meta, &fat_total) || !can_alloc(fat_total))
         return STG_E_INSUFFICIENTMEMORY;
     std::vector<uint8_t> sec(ss);
     std::vector<uint32_t>().swap(fat);

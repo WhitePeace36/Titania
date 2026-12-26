@@ -14,6 +14,7 @@
  */
 #include "lnk.h"
 #include "util/filetime.h"
+#include <unordered_map>
 
 namespace {
 
@@ -118,8 +119,9 @@ tt_wstr short_name(const tt_wstr &name)
     return base;
 }
 
-void file_entry(Writer &w, const tt_wstr &name, bool dir, DWORD size, uint64_t wtime)
+bool file_entry(Writer &w, const tt_wstr &name, bool dir, DWORD size, uint64_t wtime)
 {
+    if (name.size() > 0x7FF0) return false;   /* [MS-SHLLINK] 16-bit ItemIDSize wire limit */
     size_t start = w.b.size();
     w.u16(0);                      /* size, patched */
     w.u8(dir ? 0x31 : 0x32);
@@ -147,8 +149,13 @@ void file_entry(Writer &w, const tt_wstr &name, bool dir, DWORD size, uint64_t w
     w.u32(0);
     w.widez(name);
     w.u16((uint16_t)(ext - start));
+    if (ext - start > 0xFFFF || w.b.size() - ext > 0xFFFF || w.b.size() - start > 0xFFFF) {
+        w.b.resize(start);
+        return false;
+    }
     w.put16(ext, (uint16_t)(w.b.size() - ext));
     w.put16(start, (uint16_t)(w.b.size() - start));
+    return true;
 }
 
 bool is_drive_path(const tt_wstr &p)
@@ -195,7 +202,7 @@ tt_wstr tt_lnk_item_name(const uint8_t *item, size_t cb)
 std::vector<uint8_t> tt_lnk_file_item(const tt_wstr &name, bool is_dir, DWORD size, uint64_t wtime)
 {
     Writer w;
-    file_entry(w, name, is_dir, size, wtime);
+    if (!file_entry(w, name, is_dir, size, wtime)) return {};
     return w.b;
 }
 
@@ -233,7 +240,7 @@ tt_wstr tt_lnk_idlist_path(const uint8_t *ids, size_t n)
 std::vector<uint8_t> tt_lnk_path_idlist(const tt_wstr &path, bool is_dir, DWORD size, uint64_t wtime)
 {
     Writer w;
-    if (!is_drive_path(path) || path.size() > 0x2000) return w.b;   /* an entry's size has 16 bits */
+    if (!is_drive_path(path)) return w.b;
     w.u16(0x14); w.u8(0x1F); w.u8(0x50); w.bytes(CLSID_MYCOMPUTER, 16);
     w.u16(0x19); w.u8(0x2F); w.u8((uint8_t)(path[0] & ~0x20)); w.u8(':'); w.u8('\\'); w.zeros(0x19 - 6);
     size_t s = 3;
@@ -242,7 +249,9 @@ std::vector<uint8_t> tt_lnk_path_idlist(const tt_wstr &path, bool is_dir, DWORD 
         if (e == tt_wstr::npos) e = path.size();
         if (e > s) {
             bool last = e >= path.size() || path.find_first_not_of(u'\\', e) == tt_wstr::npos;
-            file_entry(w, path.substr(s, e - s), last ? is_dir : true, last ? size : 0, last ? wtime : 0);
+            if (!file_entry(w, path.substr(s, e - s), last ? is_dir : true, last ? size : 0, last ? wtime : 0) ||
+                w.b.size() + 2 > 0xFFFF)   /* [MS-SHLLINK] 16-bit IDListSize wire limit */
+                return {};
         }
         s = e + 1;
     }
@@ -291,7 +300,7 @@ void tt_lnk_new_target(tt_lnk &l)
 bool tt_lnk_set_block(tt_lnk &l, const uint8_t *block, size_t n)
 {
     Reader r{ block, n };
-    if (n < 8 || r.u32(0) != n) return false;
+    if (n < 8 || n > (size_t)PTRDIFF_MAX || r.u32(0) != n) return false;
     uint32_t sig = r.u32(4);
     if (tt_wstr *v = env_field(l, sig)) {
         if (n < ENV_BLOCK_SIZE) return false;
@@ -336,6 +345,7 @@ bool tt_lnk_parse(const uint8_t *d, size_t n, tt_lnk &l)
     size_t o = 0x4C;
     tt_wstr idpath, lipath;
     if (flags & LNK_HAS_IDLIST) {
+        if (!r.has(o, 2)) return false;
         uint16_t sz = r.u16(o);
         if (!r.has(o + 2, sz)) return false;
         idpath = tt_lnk_idlist_path(d + o + 2, sz);
@@ -353,17 +363,26 @@ bool tt_lnk_parse(const uint8_t *d, size_t n, tt_lnk &l)
     bool uni = flags & LNK_UNICODE;
     for (int i = 0; i < 5; i++) {
         if (!(flags & sflags[i])) continue;
+        if (!r.has(o, 2)) return false;
         uint16_t cnt = r.u16(o);
         size_t len = uni ? (size_t)cnt * 2 : cnt;
         if (!r.has(o + 2, len)) return false;
         for (size_t k = 0; k < cnt; k++) *strs[i] += uni ? r.u16(o + 2 + 2 * k) : from_1252(d[o + 2 + k]);
         o += 2 + len;
     }
-    /* extra data blocks, up to the terminal block (size < 4); Windows knows 11 kinds, a file may claim any number */
-    for (int count = 0; count < 64 && r.has(o, 4); count++) {
+    /* extra data blocks, up to the terminal block (size < 4); bounded by file size since bs >= 8 */
+    std::unordered_map<uint32_t, size_t> block_pos;
+    while (r.has(o, 4)) {
         uint32_t bs = r.u32(o);
         if (bs < 8 || !r.has(o, bs)) break;
-        tt_lnk_set_block(l, d + o, bs);
+        uint32_t sig = r.u32(o + 4);
+        if (env_field(l, sig)) {
+            tt_lnk_set_block(l, d + o, bs);
+        } else {
+            auto [it, ins] = block_pos.emplace(sig, l.blocks.size());
+            if (ins) l.blocks.emplace_back(d + o, d + o + bs);
+            else l.blocks[it->second].assign(d + o, d + o + bs);
+        }
         o += bs;
     }
     if (!(flags & LNK_HAS_EXP_STRING)) l.env_target.clear();
@@ -380,7 +399,7 @@ std::vector<uint8_t> tt_lnk_build(const tt_lnk &l)
     std::vector<uint8_t> ids = drive ? tt_lnk_path_idlist(l.path, l.attrs & 0x10, l.size, l.wtime) : l.idlist;
     DWORD flags = LNK_UNICODE | tt_lnk_flags(l);
     if (drive && !(flags & LNK_FORCE_NO_LINKINFO)) flags |= LNK_HAS_LINKINFO;
-    if (ids.size() > 0xFFFF) flags &= ~LNK_HAS_IDLIST;   /* its size has 16 bits */
+    if (ids.empty() || ids.size() > 0xFFFF) flags &= ~LNK_HAS_IDLIST;   /* empty or exceeds 16-bit IDListSize */
     w.u32(0x4C);
     w.bytes(CLSID_SHELLLINK, 16);
     w.u32(flags);

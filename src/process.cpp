@@ -246,7 +246,15 @@ size_t tt_wcslen(const WCHAR *w) { return w ? tt_u16_len(w) : 0; }
 
 static __attribute__((noinline)) int u8_to_u16(const char *s, int slen, WCHAR *out, int outlen, bool wtf8)
 {
-    return tt_u8_to_u16(s, slen < 0 ? strlen(s) + 1 : (size_t)slen, out, outlen, wtf8);
+    size_t n;
+    if (slen < 0) {
+        size_t l = strlen(s);
+        if (l >= (size_t)INT_MAX) return -1;
+        n = l + 1;
+    } else {
+        n = (size_t)slen;
+    }
+    return tt_u8_to_u16(s, n, out, outlen, wtf8);
 }
 
 int tt_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen)
@@ -261,23 +269,37 @@ int tt_wtf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen)
 
 int tt_utf16_to_utf8(const WCHAR *w, int wlen, char *out, int outlen)
 {
-    return tt_u16_to_wtf8(w, wlen < 0 ? tt_wcslen(w) + 1 : (size_t)wlen, out, outlen);
+    size_t n;
+    if (wlen < 0) {
+        size_t l = tt_wcslen(w);
+        if (l >= (size_t)(INT_MAX / 3)) return -1;
+        n = l + 1;
+    } else {
+        n = (size_t)wlen;
+        if (n > (size_t)(INT_MAX / 3)) return -1;
+    }
+    return tt_u16_to_wtf8(w, n, out, outlen);
 }
 
 char *tt_w2u(const WCHAR *w, int len)
 {
     if (!w) return NULL;
-    int wl = len < 0 ? (int)tt_wcslen(w) : len;
+    size_t raw_wl = len < 0 ? tt_wcslen(w) : (size_t)len;
+    if (raw_wl > (size_t)(INT_MAX / 3)) return NULL;
+    int wl = (int)raw_wl;
     int n = tt_utf16_to_utf8(w, wl, NULL, 0);
-    char *s = ((char*)malloc(n + 1));
-    if (__builtin_expect(tt_utf16_to_utf8(w, wl, s, n) != n, 0)) {   /* another thread changes the program's string since the count: from a copy */
-        free(s);
-        WCHAR *c = (WCHAR *)malloc((size_t)wl * 2 + 2);
+    if (n < 0) return NULL;
+    char *s = (char *)malloc((size_t)n + 1);
+    if (!s) return NULL;
+    if (n && __builtin_expect(tt_utf16_to_utf8(w, wl, s, n) != n, 0)) {   /* another thread changes the program's string since the count: from a copy */
+        free(s); s = NULL;
+        WCHAR *c = (WCHAR *)malloc(((size_t)wl + 1) * sizeof(WCHAR));
+        if (!c) return NULL;
         for (int i = 0; i < wl; i++) c[i] = ((const volatile WCHAR *)w)[i];   /* (memcpy can go by bytes: a half of each of two characters, a 0 even) */
         n = tt_utf16_to_utf8(c, wl, NULL, 0);
-        s = (char *)calloc(n + 1, 1);
-        tt_utf16_to_utf8(c, wl, s, n);
+        if (n >= 0 && (s = (char *)calloc((size_t)n + 1, 1)) && n) tt_utf16_to_utf8(c, wl, s, n);
         free(c);
+        if (!s) return NULL;
     }
     s[n] = 0;
     return s;
@@ -288,17 +310,24 @@ char *tt_w2u(const WCHAR *w, int len)
 WCHAR *tt_u2w(const char *s, int len)
 {
     if (!s) return NULL;
-    int sl = len < 0 ? (int)strlen(s) : len;
+    size_t raw_sl = len < 0 ? strlen(s) : (size_t)len;
+    if (raw_sl > (size_t)(INT_MAX - 1)) return NULL;
+    int sl = (int)raw_sl;
     int n = tt_wtf8_to_utf16(s, sl, NULL, 0);
-    WCHAR *w = ((WCHAR*)malloc((n + 1) * 2));
-    if (__builtin_expect(tt_wtf8_to_utf16(s, sl, w, n) != n, 0)) {   /* as in tt_w2u */
-        free(w);
+    if (n < 0 || (size_t)n > (SIZE_MAX / sizeof(WCHAR)) - 1) return NULL;
+    WCHAR *w = (WCHAR *)malloc(((size_t)n + 1) * sizeof(WCHAR));
+    if (!w) return NULL;
+    if (n && __builtin_expect(tt_wtf8_to_utf16(s, sl, w, n) != n, 0)) {   /* as in tt_w2u */
+        free(w); w = NULL;
         char *c = (char *)malloc((size_t)sl + 1);
+        if (!c) return NULL;
         memcpy(c, s, (size_t)sl);
         n = tt_wtf8_to_utf16(c, sl, NULL, 0);
-        w = (WCHAR *)calloc(n + 1, 2);
-        tt_wtf8_to_utf16(c, sl, w, n);
+        if (n >= 0 && (size_t)n <= (SIZE_MAX / sizeof(WCHAR)) - 1 &&
+            (w = (WCHAR *)calloc((size_t)n + 1, sizeof(WCHAR))) && n)
+            tt_wtf8_to_utf16(c, sl, w, n);
         free(c);
+        if (!w) return NULL;
     }
     w[n] = 0;
     return w;
@@ -577,7 +606,7 @@ bool tt_registry_environment(bool path_only)
             i.data.resize(i.data.size() / 2 * 2);
             i.data.resize(i.data.size() + 2);   /* a terminator, also after an odd number of bytes */
             char *n8 = tt_w2u((const WCHAR *)i.name.c_str(), -1), *v8 = tt_w2u((const WCHAR *)i.data.data(), -1);
-            if (!strchr(n8, '=')) {
+            if (n8 && v8 && !strchr(n8, '=')) {
                 if (i.type == 1) {
                     if (var *v = find(n8)) v->value = v8; else vars.push_back({ n8, v8 });
                 } else expand_later.push_back({ n8, v8 });
@@ -2342,6 +2371,24 @@ static WINAPI LONG tt_TitaniaStackCallTest(DWORD which)
                 return (void *)(uintptr_t)((unsigned)cw << 16 | (mxcsr & 0xffffu));
             }, which == 5 ? &th : nullptr) == 0) pthread_join(th, &words);
         return (LONG)(uintptr_t)words;
+    }
+    if (which == 6) {   /* tests/test_p135_cfblnk_1440.c: tt_w2u/tt_u2w overflow & edge guards */
+        const WCHAR w1[2] = { 'A', 0 };
+        const WCHAR sur[4] = { 0xD800, 'X', 0xDC00, 0 };
+        if (tt_w2u(w1, INT_MAX / 3 + 1) != NULL) return 1;
+        if (tt_u2w("A", INT_MAX) != NULL) return 2;
+        if (tt_utf16_to_utf8(w1, INT_MAX / 3 + 1, NULL, 0) != -1) return 3;
+        if (tt_w2u(NULL, -1) != NULL || tt_u2w(NULL, -1) != NULL) return 4;
+        char *e8 = tt_w2u(w1, 0);
+        WCHAR *e16 = tt_u2w("A", 0);
+        bool ok_empty = e8 && e8[0] == 0 && e16 && e16[0] == 0;
+        free(e8); free(e16);
+        if (!ok_empty) return 5;
+        char *su = tt_w2u(sur, -1);
+        WCHAR *sw = su ? tt_u2w(su, -1) : NULL;
+        bool ok_sur = sw && sw[0] == 0xD800 && sw[1] == 'X' && sw[2] == 0xDC00 && sw[3] == 0;
+        free(su); free(sw);
+        return ok_sur ? 0 : 6;
     }
     return which == 2 ? get_nprocs() : (LONG)sysconf(_SC_NPROCESSORS_ONLN);
 }

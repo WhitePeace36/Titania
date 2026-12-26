@@ -16288,3 +16288,8 @@ src/msisip.cpp                       ^test_h18_msiadv_1440\b
 src/advapi32_etw_elf_reg.cpp         ^test_h18_msiadv_1440\b
 src/advapi32_ext.cpp                 ^test_h18_msiadv_1440\b
 tests/test_h18_msiadv_1440.c         ^test_h18_msiadv_1440\b
+# test_p135_cfblnk_1440: Push 135 CFB v3 nfat limit, tt_w2u/tt_u2w overflow+OOM, lnk >64 blocks & IDList
+src/cfb.cpp                          ^test_p135_cfblnk_1440\b
+src/process.cpp                      ^test_p135_cfblnk_1440\b
+src/lnk.cpp                          ^test_p135_cfblnk_1440\b
+tests/test_p135_cfblnk_1440.c        ^test_p135_cfblnk_1440\b
