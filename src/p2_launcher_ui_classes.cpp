@@ -5470,26 +5470,37 @@ public:
             pos_ += take;
             pthread_mutex_unlock(&mu_);
             tt::CallRefs refs;
-            std::vector<IShellItem_ *> out;
-            out.reserve(take);
+            auto *out = new (std::nothrow) std::vector<IShellItem_ *>();
+            if (!out) {
+                pthread_mutex_lock(&mu_);
+                if (pos_ == start + take) pos_ = start;
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
+            tt::UnwindUndo out_undo(out, [](void *p) { delete static_cast<std::vector<IShellItem_ *> *>(p); });
+            out->reserve(take);
             for (size_t i = 0; i < take; i++) {
                 IShellItem_ *it = items_[start + i];
                 if (it && guest_com_ok(it, 3)) {
                     guest_addref(it);
                     refs.hold(it, guest_release_cb);
-                    out.push_back(it);
+                    out->push_back(it);
                 }
             }
-            ULONG n = (ULONG)out.size();
-            if (n > 0) {
-                size_t done = 0;
-                if (!tt_poke_copy(rgelt, out.data(), (size_t)n * sizeof(IShellItem_ *), &done)) {
-                    if (done) tt_poke_zero(rgelt, done);
-                    return E_POINTER;
-                }
+            ULONG n = (ULONG)out->size();
+            bool ok = true;
+            size_t done = 0;
+            if (n > 0) ok = tt_poke_copy(rgelt, out->data(), (size_t)n * sizeof(IShellItem_ *), &done);
+            if (ok && pceltFetched && !tt_poke(pceltFetched, n)) ok = false;
+            if (!ok) {
+                if (done) tt_poke_zero(rgelt, done);
+                out_undo.end();
+                delete out;
+                return E_POINTER;
             }
-            for (IShellItem_ *it : out) refs.give(it);
-            if (pceltFetched) tt_poke(pceltFetched, n);
+            for (IShellItem_ *it : *out) refs.give(it);
+            out_undo.end();
+            delete out;
             return n == celt ? S_OK : S_FALSE;
         }
         virtual HRESULT WINAPI Skip(ULONG celt)

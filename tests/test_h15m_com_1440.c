@@ -23,6 +23,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include <oleauto.h>
+#include <ocidl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -156,10 +157,14 @@ typedef struct ReentrantUnk {
     int release_calls;
 } ReentrantUnk;
 
+static const IID DIID_ConnectionEvents_t =
+    { 0x00000400, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4 } };
+
 static HRESULT WINAPI re_qi(IUnknown *self, REFIID riid, void **ppv)
 {
     if (!ppv) return E_POINTER;
-    if (IsEqualIID(riid, &IID_IUnknown)) {
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IDispatch) ||
+        IsEqualIID(riid, &DIID_ConnectionEvents_t)) {
         self->lpVtbl->AddRef(self);
         *ppv = self;
         return S_OK;
@@ -927,6 +932,64 @@ static void test_p4_com_fixes(void *noacc)
             VirtualFree(page, 0, MEM_RELEASE);
         }
         inst->lpVtbl->Release(inst);
+    }
+
+    /* H15M-23 (p4): SingleEnumConnections::Next post-AppCall PAGE_NOACCESS fetched rolls back refcount & zeros rg */
+    {
+        static const CLSID CLSID_ADOConnection_t =
+            { 0x00000514, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4 } };
+        IConnectionPointContainer *cpc = NULL;
+        hr = CoCreateInstance(&CLSID_ADOConnection_t, NULL, CLSCTX_INPROC_SERVER,
+                              &IID_IConnectionPointContainer, (void **)&cpc);
+        CHECK(SUCCEEDED(hr) && cpc != NULL, "H15M-23(enum): CoCreateInstance ADOConnection CPC hr=0x%08lx", (unsigned long)hr);
+        if (cpc) {
+            IEnumConnectionPoints *ecp = NULL;
+            hr = cpc->lpVtbl->EnumConnectionPoints(cpc, &ecp);
+            CHECK(SUCCEEDED(hr) && ecp != NULL, "H15M-23(enum): EnumConnectionPoints hr=0x%08lx", (unsigned long)hr);
+            if (ecp) {
+                IConnectionPoint *cp = NULL;
+                ULONG got_cp = 0;
+                hr = ecp->lpVtbl->Next(ecp, 1, &cp, &got_cp);
+                CHECK(SUCCEEDED(hr) && cp != NULL, "H15M-23(enum): EnumCP::Next hr=0x%08lx", (unsigned long)hr);
+                if (cp) {
+                    ReentrantUnk sink = { &g_reentrant_vtbl, 1, NULL, NULL, 0, 0 };
+                    DWORD cookie = 0;
+                    hr = cp->lpVtbl->Advise(cp, (IUnknown *)&sink, &cookie);
+                    CHECK(SUCCEEDED(hr) && cookie != 0, "H15M-23(enum): Advise hr=0x%08lx", (unsigned long)hr);
+                    if (SUCCEEDED(hr)) {
+                        IEnumConnections *ec = NULL;
+                        hr = cp->lpVtbl->EnumConnections(cp, &ec);
+                        CHECK(SUCCEEDED(hr) && ec != NULL, "H15M-23(enum): EnumConnections hr=0x%08lx", (unsigned long)hr);
+                        if (ec) {
+                            void *fpage = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                            CHECK(fpage != NULL, "H15M-23(enum): VirtualAlloc fetched page");
+                            if (fpage) {
+                                CONNECTDATA cd;
+                                memset(&cd, 0xCC, sizeof(cd));
+                                LONG refs_before = sink.refs;
+                                /* Arm sink.AddRef to protect fpage -> PAGE_NOACCESS before Next pokes *fetched */
+                                sink.protect_page = fpage;
+                                hr = ec->lpVtbl->Next(ec, 1, &cd, (ULONG *)fpage);
+                                CHECK(hr == E_POINTER,
+                                      "H15M-23(enum): Next post-AppCall noacc fetched hr=0x%08lx (expected E_POINTER)",
+                                      (unsigned long)hr);
+                                CHECK(sink.refs == refs_before,
+                                      "H15M-23(enum): Next leaked sink refcount (before=%ld after=%ld)",
+                                      (long)refs_before, (long)sink.refs);
+                                CHECK(cd.pUnk == NULL,
+                                      "H15M-23(enum): Next left dangling pUnk=%p in rg", (void *)cd.pUnk);
+                                VirtualFree(fpage, 0, MEM_RELEASE);
+                            }
+                            ec->lpVtbl->Release(ec);
+                        }
+                        cp->lpVtbl->Unadvise(cp, cookie);
+                    }
+                    cp->lpVtbl->Release(cp);
+                }
+                ecp->lpVtbl->Release(ecp);
+            }
+            cpc->lpVtbl->Release(cpc);
+        }
     }
 
     /* H15M-21 (p4): Dx8BufferObj::GetBufferPointer() & SpStream::CopyTo (< 0x80000000 on i386) */

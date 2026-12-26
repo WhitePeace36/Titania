@@ -392,6 +392,8 @@ template <typename T>
 struct ComBoxPin {
     tt::ComBoxNode<T> *h_ = nullptr;
     tt::UnwindUndo undo_;
+    __attribute__((always_inline)) ComBoxPin()
+        : undo_(nullptr, [](void *p) { if (p) static_cast<tt::ComBoxNode<T> *>(p)->release(); }) {}
     __attribute__((always_inline)) explicit ComBoxPin(ComBox<T> &&box)
         : h_(box.detach()),
           undo_(static_cast<void *>(h_), [](void *p) { if (p) static_cast<tt::ComBoxNode<T> *>(p)->release(); }) {}
@@ -405,6 +407,20 @@ struct ComBoxPin {
     {
         undo_.end();
         if (h_) h_->release();
+    }
+    void set(ComBox<T> &&box)
+    {
+        tt::ComBoxNode<T> *old = h_;
+        h_ = box.detach();
+        undo_.held(h_);
+        if (old) old->release();
+    }
+    ComBox<T> take() noexcept
+    {
+        tt::ComBoxNode<T> *r = h_;
+        h_ = nullptr;
+        undo_.held(nullptr);
+        return ComBox<T>(r);
     }
     explicit operator bool() const noexcept { return h_ != nullptr && h_->ptr != nullptr; }
     T *ptr() const noexcept { return h_ ? h_->ptr : nullptr; }
@@ -955,18 +971,16 @@ public:
             done++;
         }
         bool ok = true;
-        if (done > 0) {
-            ok = tt_poke_copy(rgVar, ctx->tmp.data(), (size_t)done * sizeof(VARIANT));
-            if (ok) {
-                for (ULONG i = 0; i < done; i++) tt_VariantInit(&ctx->tmp[i]);
-            } else {
-                (void)tt_poke_zero(rgVar, (size_t)done * sizeof(VARIANT));
-            }
+        if (done > 0) ok = tt_poke_copy(rgVar, ctx->tmp.data(), (size_t)done * sizeof(VARIANT));
+        if (ok && pCeltFetched && !tt_poke(pCeltFetched, done)) ok = false;
+        if (ok) {
+            for (ULONG i = 0; i < done; i++) tt_VariantInit(&ctx->tmp[i]);
+        } else if (done > 0) {
+            (void)tt_poke_zero(rgVar, (size_t)done * sizeof(VARIANT));
         }
         ctx_undo.end();
         delete ctx;
         if (!ok) return E_POINTER;
-        if (pCeltFetched && !tt_poke(pCeltFetched, done)) return E_POINTER;
         return done == celt ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
@@ -4200,18 +4214,16 @@ public:
         }
         ULONG n = (ULONG)ctx->out.size();
         bool ok = true;
-        if (n > 0) {
-            ok = tt_poke_copy(rg, ctx->out.data(), (size_t)n * sizeof(CONNECTDATA_));
-            if (ok) {
-                for (auto &d : ctx->out) d.pUnk = nullptr;
-            } else {
-                (void)tt_poke_zero(rg, (size_t)n * sizeof(CONNECTDATA_));
-            }
+        if (n > 0) ok = tt_poke_copy(rg, ctx->out.data(), (size_t)n * sizeof(CONNECTDATA_));
+        if (ok && fetched && !tt_poke(fetched, n)) ok = false;
+        if (ok) {
+            for (auto &d : ctx->out) d.pUnk = nullptr;
+        } else if (n > 0) {
+            (void)tt_poke_zero(rg, (size_t)n * sizeof(CONNECTDATA_));
         }
         ctx_undo.end();
         delete ctx;
         if (!ok) return E_POINTER;
-        if (fetched && !tt_poke(fetched, n)) return E_POINTER;
         return n == c ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG c) override
@@ -6262,7 +6274,7 @@ class ADORecordsetObj final : public _Recordset_ {
     HRESULT attach_rowset(IUnknown *raw, bool from_put_rowset)
     {
         SelfPin pin(this);
-        ComBox<IUnknown> new_raw, new_wrap;
+        ComBoxPin<IUnknown> new_raw, new_wrap;
         ULONG_PTR new_bm_acc = 0;
         DWORD sup_mask = 0;
         bool is_exact = false;
@@ -6271,11 +6283,11 @@ class ADORecordsetObj final : public _Recordset_ {
         if (raw) {
             if (!tt_probe_com_slots(raw, {})) return E_INVALIDARG;
             { tt::AppCall app; raw->AddRef(); }
-            new_raw = adopt_com(raw);
+            new_raw.set(adopt_com(raw));
             if (!new_raw) return E_OUTOFMEMORY;
             auto *wrap = new (std::nothrow) ADORowsetWrapperObj(raw);
             if (!wrap) return E_OUTOFMEMORY;
-            new_wrap = adopt_com(static_cast<IUnknown *>(wrap));
+            new_wrap.set(adopt_com(static_cast<IUnknown *>(wrap)));
             if (!new_wrap) return E_OUTOFMEMORY;
 
             if (IUnknown *es = qi_guest<IUnknown>(raw, IID_IRowsetExactScroll_)) {
@@ -6384,8 +6396,8 @@ class ADORecordsetObj final : public _Recordset_ {
         old_r.swap(read_accs_);
         old_w.swap(write_accs_);
         old_seek = seek_acc_; seek_acc_ = 0;
-        raw_rowset_ = std::move(new_raw);
-        wrapped_rowset_ = std::move(new_wrap);
+        raw_rowset_ = new_raw.take();
+        wrapped_rowset_ = new_wrap.take();
         bm_acc_ = new_bm_acc;
         exact_scroll_ = is_exact;
         has_native_find_ = has_nfind;
@@ -7384,48 +7396,61 @@ public:
         VARIANT cp;
         HRESULT hr = safe_copy_variant_ind(&c, &cp);
         if (hr < 0) return hr;
-        tt::UnwindUndo cp_undo(&cp, [](void *p) { tt_VariantClear(static_cast<VARIANT *>(p)); });
+        auto *cp_box = new (std::nothrow) VarBox(adopt_var(cp));
+        if (!cp_box || !*cp_box) {
+            delete cp_box;
+            return E_OUTOFMEMORY;
+        }
+        tt::UnwindUndo cp_undo(cp_box, [](void *p) { delete static_cast<VarBox *>(p); });
+        VARIANT &cp_v = (*cp_box)->v;
 
         pthread_mutex_lock(&mu_);
         LONG st = state_;
         bool has_raw = (raw_rowset_ && raw_rowset_->ptr != nullptr);
-        ComBox<IUnknown> raw = raw_rowset_;
-        ComBox<ADOFieldsObj> flds = fields_;
+        ComBox<IUnknown> raw_b = raw_rowset_;
+        ComBox<ADOFieldsObj> flds_b = fields_;
         bool exact = exact_scroll_;
         ULONG_PTR bm_acc = bm_acc_;
         ULONG_PTR old_hrow = cur_hrow_;
         bool had_hr = has_cur_row_;
         ULONG_PTR old_ch = filter_chapter_;
         pthread_mutex_unlock(&mu_);
+        ComBoxPin<IUnknown> raw(std::move(raw_b));
+        ComBoxPin<ADOFieldsObj> flds(std::move(flds_b));
 
-        if (cp.vt == VT_BSTR && cp.bstrVal && cp.bstrVal[0]) {
+        if (cp_v.vt == VT_BSTR && cp_v.bstrVal && cp_v.bstrVal[0]) {
             std::u16string crit, col, val;
             DWORD op = 0;
-            if (!safe_read_wstr(cp.bstrVal, &crit, true) || !ado_parse_criteria(crit, &col, &op, &val)) {
-                tt_VariantClear(&cp);
+            if (!safe_read_wstr(cp_v.bstrVal, &crit, true) || !ado_parse_criteria(crit, &col, &op, &val)) {
+                cp_undo.end();
+                delete cp_box;
                 return AD_ERR_INVALIDARG_;
             }
             if (st != 0) {
                 ULONG_PTR ord = 0;
-                if (!flds || !flds->ptr || !flds->ptr->find_field(col, &ord, nullptr)) {
-                    tt_VariantClear(&cp);
+                bool found = (flds && flds.ptr()->find_field(col, &ord, nullptr));
+                crit.clear(); crit.shrink_to_fit();
+                col.clear(); col.shrink_to_fit();
+                if (!found) {
+                    cp_undo.end();
+                    delete cp_box;
                     return AD_ERR_ITEMNOTFOUND_;
                 }
                 if (has_raw) {
                     tt::CallRefs refs;
-                    if (IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, exact ? std::initializer_list<size_t>{3, 6} : std::initializer_list<size_t>{3, 5, 6, 7})) {
+                    if (IRowset_ *rs = qi_guest<IRowset_>(raw.ptr(), IID_IRowset_, exact ? std::initializer_list<size_t>{3, 6} : std::initializer_list<size_t>{3, 5, 6, 7})) {
                         hold_com_safe(refs, rs);
                         if (had_hr && old_hrow) {
                             release_old_row_with_addref(rs, old_hrow);
                         }
-                        ULONG_PTR wacc = get_or_create_write_acc(raw->ptr, ord);
-                        if (IAccessor_ *ia = wacc ? qi_guest<IAccessor_>(raw->ptr, IID_IAccessor_, {3, 6}) : nullptr) {
+                        ULONG_PTR wacc = get_or_create_write_acc(raw.ptr(), ord);
+                        if (IAccessor_ *ia = wacc ? qi_guest<IAccessor_>(raw.ptr(), IID_IAccessor_, {3, 6}) : nullptr) {
                             hold_com_safe(refs, ia);
                             DWORD rc = 0;
                             { tt::AppCall app; ia->AddRefAccessor(wacc, &rc); }
                             AccRefHold *ah = hold_acc_refs(refs, ia, wacc, 1);
                             ULONG_PTR new_ch = 0;
-                            if (IRowsetView_ *rv = qi_guest<IRowsetView_>(raw->ptr, IID_IRowsetView_, {3})) {
+                            if (IRowsetView_ *rv = qi_guest<IRowsetView_>(raw.ptr(), IID_IRowsetView_, {3})) {
                                 hold_com_safe(refs, rv);
                                 IViewChapter_ *vc = nullptr;
                                 HRESULT cvhr;
@@ -7435,6 +7460,7 @@ public:
                                     if (IViewFilter_ *vf = qi_guest<IViewFilter_>(vc, IID_IViewFilter_, {5})) {
                                         hold_com_safe(refs, vf);
                                         BSTR fb = alloc_bstr(val);
+                                        val.clear(); val.shrink_to_fit();
                                         if (fb) refs.hold(fb, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
                                         VARIANT fv; tt_VariantInit(&fv);
                                         fv.vt = VT_BSTR; fv.bstrVal = fb;
@@ -7456,7 +7482,7 @@ public:
                             ULONG_PTR *ph = &hslot;
                             HRESULT fhr = E_FAIL;
                             if (exact) {
-                                if (IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw->ptr, IID_IRowsetLocate_, {9})) {
+                                if (IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw.ptr(), IID_IRowsetLocate_, {9})) {
                                     hold_com_safe(refs, loc);
                                     BYTE first_bm = 1;
                                     { tt::AppCall app; fhr = loc->GetRowsAt(0, new_ch, 1, &first_bm, 0, 1, &got, &ph); }
@@ -7467,12 +7493,12 @@ public:
                             }
                             ULONG_PTR got_hr = 0;
                             bool ok_hr = (fhr >= 0 && got > 0 && read_hrow_out(ph, &got_hr));
-                            RawHrowHold *hh = ok_hr ? hold_raw_hrow(refs, raw->ptr, got_hr) : nullptr;
+                            RawHrowHold *hh = ok_hr ? hold_raw_hrow(refs, raw.ptr(), got_hr) : nullptr;
                             int32_t new_bm = 1;
                             if (ok_hr && exact && bm_acc)
-                                read_row_bm(raw->ptr, got_hr, bm_acc, &new_bm);
+                                read_row_bm(raw.ptr(), got_hr, bm_acc, &new_bm);
                             if (old_ch && old_ch != new_ch) {
-                                if (IChapteredRowset_ *cr = qi_guest<IChapteredRowset_>(raw->ptr, IID_IChapteredRowset_, {4})) {
+                                if (IChapteredRowset_ *cr = qi_guest<IChapteredRowset_>(raw.ptr(), IID_IChapteredRowset_, {4})) {
                                     hold_com_safe(refs, cr);
                                     { tt::AppCall app; cr->ReleaseChapter(old_ch, nullptr); }
                                     refs.undo(cr);
@@ -7492,10 +7518,10 @@ public:
                     }
                 }
             }
-        } else if (has_raw && st != 0 && ((cp.vt == VT_BSTR && (!cp.bstrVal || !cp.bstrVal[0])) || (cp.vt == VT_I4 && cp.lVal == 0))) {
+        } else if (has_raw && st != 0 && ((cp_v.vt == VT_BSTR && (!cp_v.bstrVal || !cp_v.bstrVal[0])) || (cp_v.vt == VT_I4 && cp_v.lVal == 0))) {
             /* Clear filter chapter */
             tt::CallRefs refs;
-            if (IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, exact ? std::initializer_list<size_t>{3, 6} : std::initializer_list<size_t>{3, 5, 6, 7})) {
+            if (IRowset_ *rs = qi_guest<IRowset_>(raw.ptr(), IID_IRowset_, exact ? std::initializer_list<size_t>{3, 6} : std::initializer_list<size_t>{3, 5, 6, 7})) {
                 hold_com_safe(refs, rs);
                 if (had_hr && old_hrow) {
                     release_old_row_with_addref(rs, old_hrow);
@@ -7504,7 +7530,7 @@ public:
                 ULONG_PTR *ph = &hslot;
                 HRESULT fhr = E_FAIL;
                 if (exact) {
-                    if (IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw->ptr, IID_IRowsetLocate_, {9})) {
+                    if (IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw.ptr(), IID_IRowsetLocate_, {9})) {
                         hold_com_safe(refs, loc);
                         BYTE first_bm = 1;
                         { tt::AppCall app; fhr = loc->GetRowsAt(0, 0, 1, &first_bm, 0, 1, &got, &ph); }
@@ -7515,13 +7541,13 @@ public:
                 }
                 ULONG_PTR got_hr = 0;
                 bool ok_hr = (fhr >= 0 && got > 0 && read_hrow_out(ph, &got_hr));
-                RawHrowHold *hh = ok_hr ? hold_raw_hrow(refs, raw->ptr, got_hr) : nullptr;
+                RawHrowHold *hh = ok_hr ? hold_raw_hrow(refs, raw.ptr(), got_hr) : nullptr;
                 int32_t new_bm = 1;
                 if (ok_hr && exact && bm_acc)
-                    read_row_bm(raw->ptr, got_hr, bm_acc, &new_bm);
+                    read_row_bm(raw.ptr(), got_hr, bm_acc, &new_bm);
                 refs.undo(rs);
                 if (old_ch) {
-                    if (IChapteredRowset_ *cr = qi_guest<IChapteredRowset_>(raw->ptr, IID_IChapteredRowset_, {4})) {
+                    if (IChapteredRowset_ *cr = qi_guest<IChapteredRowset_>(raw.ptr(), IID_IChapteredRowset_, {4})) {
                         hold_com_safe(refs, cr);
                         { tt::AppCall app; cr->ReleaseChapter(old_ch, nullptr); }
                         refs.undo(cr);
@@ -7539,9 +7565,9 @@ public:
             }
         }
 
+        VarBox nb = std::move(*cp_box), old;
         cp_undo.end();
-        VarBox nb = adopt_var(cp), old;
-        if (!nb) return E_OUTOFMEMORY;
+        delete cp_box;
         pthread_mutex_lock(&mu_); old = std::move(filter_); filter_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -9217,14 +9243,21 @@ public:
         HRESULT hr = S_OK;
         if (src_type == 1) {
             if (!tt_probe_com_slots(dest, {24}, false)) return E_INVALIDARG;
-            VARIANT v; tt_VariantInit(&v);
-            hr = make_byte_safearray(chunk.data(), chunk.size(), &v);
+            VARIANT *hv = new (std::nothrow) VARIANT;
+            if (!hv) return E_OUTOFMEMORY;
+            tt_VariantInit(hv);
+            hr = make_byte_safearray(chunk.data(), chunk.size(), hv);
             chunk.clear(); chunk.shrink_to_fit();
-            if (hr < 0) return hr;
-            tt::UnwindUndo v_undo(&v, [](void *p) { tt_VariantClear(static_cast<VARIANT *>(p)); });
-            { tt::AppCall app; hr = dest->Write(v); }
+            if (hr < 0) { delete hv; return hr; }
+            tt::UnwindUndo v_undo(hv, [](void *p) {
+                VARIANT *vp = static_cast<VARIANT *>(p);
+                tt_VariantClear(vp);
+                delete vp;
+            });
+            { tt::AppCall app; hr = dest->Write(*hv); }
+            tt_VariantClear(hv);
             v_undo.end();
-            tt_VariantClear(&v);
+            delete hv;
         } else {
             if (!tt_probe_com_slots(dest, {31}, false)) return E_INVALIDARG;
             BSTR b = alloc_bstr(txt);
@@ -9709,60 +9742,77 @@ static HRESULT datainit_get_data_source(IUnknown *pUnkOuter, const WCHAR *initSt
         }
         if (!merged) parsed.push_back({ 0x00A0, VT_BSTR, extra_prov, 0 });
     }
+    s.clear(); s.shrink_to_fit();
+    extra_prov.clear(); extra_prov.shrink_to_fit();
+    auto *parsed_h = new (std::nothrow) std::vector<ParsedProp>(std::move(parsed));
+    if (!parsed_h) return E_OUTOFMEMORY;
+    parsed.clear(); parsed.shrink_to_fit();
+    tt::UnwindUndo parsed_undo(parsed_h, [](void *p) { delete static_cast<std::vector<ParsedProp> *>(p); });
 
     IUnknown *ds = *ppDataSource;
     bool created = false;
     tt::CallRefs refs;
     if (ds) {
-        if (!tt_probe_com_slots(ds, {})) return E_INVALIDARG;
+        if (!tt_probe_com_slots(ds, {})) { parsed_undo.end(); delete parsed_h; return E_INVALIDARG; }
     } else {
         HRESULT hr = tt_com_create(CLSID_MSDASQL_, riid, reinterpret_cast<void **>(&ds));
-        if (hr < 0) return hr;
+        if (hr < 0) { parsed_undo.end(); delete parsed_h; return hr; }
         created = true;
         hold_com_safe(refs, ds);
     }
 
-    if (!parsed.empty()) {
+    if (!parsed_h->empty()) {
         if (IDBProperties_ *props = qi_guest<IDBProperties_>(ds, IID_IDBProperties_, {5})) {
             hold_com_safe(refs, props);
-            size_t nprops = parsed.size();
+            size_t nprops = parsed_h->size();
             size_t pbytes = 0;
-            if (!tt::checked_mul(nprops, sizeof(DBPROP_), &pbytes)) return E_OUTOFMEMORY;
-            GuestBuf props_g;
-            DBPROP_ *dbprops = static_cast<DBPROP_ *>(props_g.alloc(pbytes, true));
-            if (!dbprops) return E_OUTOFMEMORY;
-            struct PropArrCleanup { DBPROP_ *arr; size_t n; } pclean{ dbprops, nprops };
-            tt::UnwindUndo pvals_undo(&pclean, [](void *p) {
-                auto *c = static_cast<PropArrCleanup *>(p);
-                for (size_t i = 0; i < c->n; i++) tt_VariantClear(&c->arr[i].vValue);
-            });
+            if (!tt::checked_mul(nprops, sizeof(DBPROP_), &pbytes)) { parsed_undo.end(); delete parsed_h; return E_OUTOFMEMORY; }
+            struct PropArrCleanup {
+                DBPROP_ *arr = nullptr;
+                size_t n = 0;
+                ~PropArrCleanup()
+                {
+                    if (arr) {
+                        for (size_t i = 0; i < n; i++) tt_VariantClear(&arr[i].vValue);
+                        tt_heap_free(arr);
+                    }
+                }
+            };
+            auto *pclean = new (std::nothrow) PropArrCleanup();
+            if (!pclean) { parsed_undo.end(); delete parsed_h; return E_OUTOFMEMORY; }
+            pclean->arr = static_cast<DBPROP_ *>(tt_heap_alloc(pbytes, true));
+            if (!pclean->arr) { delete pclean; parsed_undo.end(); delete parsed_h; return E_OUTOFMEMORY; }
+            pclean->n = nprops;
+            tt::UnwindUndo pvals_undo(pclean, [](void *p) { delete static_cast<PropArrCleanup *>(p); });
+            DBPROP_ *dbprops = pclean->arr;
             bool bad_val = false;
             for (size_t i = 0; i < nprops; i++) {
-                dbprops[i].dwPropertyID = parsed[i].id;
+                const auto &pp = (*parsed_h)[i];
+                dbprops[i].dwPropertyID = pp.id;
                 dbprops[i].dwOptions = 0; /* DBPROPOPTIONS_REQUIRED */
                 dbprops[i].dwStatus = 0;
                 tt_VariantInit(&dbprops[i].vValue);
-                if (parsed[i].vt == VT_BSTR) {
+                if (pp.vt == VT_BSTR) {
                     dbprops[i].vValue.vt = VT_BSTR;
-                    dbprops[i].vValue.bstrVal = alloc_bstr(parsed[i].val);
-                } else if (parsed[i].vt == VT_BOOL) {
+                    dbprops[i].vValue.bstrVal = alloc_bstr(pp.val);
+                } else if (pp.vt == VT_BOOL) {
                     dbprops[i].vValue.vt = VT_BOOL;
-                    if (oledb_ieq(parsed[i].val, u"True") || parsed[i].val == u"1")
+                    if (oledb_ieq(pp.val, u"True") || pp.val == u"1")
                         dbprops[i].vValue.boolVal = VARIANT_TRUE;
-                    else if (oledb_ieq(parsed[i].val, u"False") || parsed[i].val == u"0")
+                    else if (oledb_ieq(pp.val, u"False") || pp.val == u"0")
                         dbprops[i].vValue.boolVal = VARIANT_FALSE;
                     else
                         bad_val = true;
-                } else if (parsed[i].id == 0x003F) {
+                } else if (pp.id == 0x003F) {
                     dbprops[i].vValue.vt = VT_I4;
-                    dbprops[i].vValue.lVal = parsed[i].mode_val;
+                    dbprops[i].vValue.lVal = pp.mode_val;
                 } else {
                     int64_t num = 0;
-                    if (!oledb_parse_i64(parsed[i].val, &num)) { bad_val = true; }
-                    else if (parsed[i].vt == VT_I2) {
+                    if (!oledb_parse_i64(pp.val, &num)) { bad_val = true; }
+                    else if (pp.vt == VT_I2) {
                         if (num < INT16_MIN || num > INT16_MAX) bad_val = true;
                         else { dbprops[i].vValue.vt = VT_I2; dbprops[i].vValue.iVal = (SHORT)num; }
-                    } else if (parsed[i].vt == VT_I8) {
+                    } else if (pp.vt == VT_I8) {
                         dbprops[i].vValue.vt = VT_I8; dbprops[i].vValue.llVal = num;
                     } else {
                         if (num < INT32_MIN || num > INT32_MAX) bad_val = true;
@@ -9770,6 +9820,7 @@ static HRESULT datainit_get_data_source(IUnknown *pUnkOuter, const WCHAR *initSt
                     }
                 }
             }
+            parsed_h->clear(); parsed_h->shrink_to_fit();
             HRESULT hr = S_OK;
             if (!bad_val) {
                 DBPROPSET_ set;
@@ -9781,11 +9832,13 @@ static HRESULT datainit_get_data_source(IUnknown *pUnkOuter, const WCHAR *initSt
                 hr = E_INVALIDARG;
             }
             pvals_undo.end();
-            for (size_t i = 0; i < nprops; i++) tt_VariantClear(&dbprops[i].vValue);
+            delete pclean;
             refs.undo(props);
-            if (hr < 0) return hr;
+            if (hr < 0) { parsed_undo.end(); delete parsed_h; return hr; }
         }
     }
+    parsed_undo.end();
+    delete parsed_h;
 
     if (created) {
         if (!tt_poke(ppDataSource, ds)) return E_POINTER;
@@ -9900,12 +9953,41 @@ static HRESULT datainit_create_db_instance_ex(const GUID &clsidProvider, IUnknow
         return E_INVALIDARG;
     auto *mq = static_cast<MULTI_QI_ *>(rgmq);
     if (cmq > 4096u) return E_INVALIDARG;
-    std::vector<std::pair<bool, GUID>> iids(cmq, { false, GUID{} });
+    struct MqCtx {
+        struct IidSlot { bool ok; GUID g; };
+        IidSlot *iids = nullptr;
+        MULTI_QI_ *out = nullptr;
+        DWORD n = 0;
+        ~MqCtx()
+        {
+            if (out) {
+                for (DWORD i = 0; i < n; i++) {
+                    if (out[i].pItf) tt::com_release_safe(out[i].pItf);
+                }
+                free(out);
+            }
+            free(iids);
+        }
+    };
+    auto *ctx = new (std::nothrow) MqCtx();
+    if (!ctx) return E_OUTOFMEMORY;
+    ctx->iids = static_cast<MqCtx::IidSlot *>(calloc(cmq, sizeof(MqCtx::IidSlot)));
+    ctx->out = static_cast<MULTI_QI_ *>(calloc(cmq, sizeof(MULTI_QI_)));
+    if (!ctx->iids || !ctx->out) {
+        delete ctx;
+        return E_OUTOFMEMORY;
+    }
+    ctx->n = cmq;
+    tt::UnwindUndo ctx_undo(ctx, [](void *p) { delete static_cast<MqCtx *>(p); });
     for (DWORD i = 0; i < cmq; i++) {
         const GUID *piid = mq[i].pIID;
+        ctx->iids[i].ok = false;
+        ctx->out[i].pIID = piid;
+        ctx->out[i].pItf = nullptr;
+        ctx->out[i].hr = E_NOINTERFACE;
         if (piid && tt_mem_readable(piid, sizeof(GUID))) {
-            iids[i].first = true;
-            memcpy(&iids[i].second, piid, sizeof(GUID));
+            ctx->iids[i].ok = true;
+            memcpy(&ctx->iids[i].g, piid, sizeof(GUID));
         }
         mq[i].pItf = nullptr;
         mq[i].hr = E_NOINTERFACE;
@@ -9914,28 +9996,36 @@ static HRESULT datainit_create_db_instance_ex(const GUID &clsidProvider, IUnknow
     HRESULT hr = tt_com_create(clsidProvider, IID_IUnknown, reinterpret_cast<void **>(&unk));
     if (hr < 0 || !unk) {
         HRESULT fail_hr = hr < 0 ? hr : E_FAIL;
-        for (DWORD i = 0; i < cmq; i++) mq[i].hr = fail_hr;
+        for (DWORD i = 0; i < cmq; i++) (void)tt_poke(&mq[i].hr, fail_hr);
+        ctx_undo.end();
+        delete ctx;
         return fail_hr;
     }
     tt::CallRefs refs;
     hold_com_safe(refs, unk);
     DWORD ok_cnt = 0;
     for (DWORD i = 0; i < cmq; i++) {
-        if (!iids[i].first) {
-            if (!tt_poke(&mq[i].hr, (HRESULT)E_INVALIDARG)) return E_POINTER;
+        if (!ctx->iids[i].ok) {
+            ctx->out[i].hr = E_INVALIDARG;
             continue;
         }
         IUnknown *itf = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = unk->QueryInterface(iids[i].second, reinterpret_cast<void **>(&itf)); }
-        IUnknown *out_itf = (qhr >= 0) ? itf : nullptr;
-        if (!tt_poke(&mq[i].pItf, out_itf) || !tt_poke(&mq[i].hr, qhr)) {
-            if (out_itf) tt::com_release_safe(out_itf);
-            return E_POINTER;
-        }
+        { tt::AppCall app; qhr = unk->QueryInterface(ctx->iids[i].g, reinterpret_cast<void **>(&itf)); }
+        ctx->out[i].pItf = (qhr >= 0) ? itf : nullptr;
+        ctx->out[i].hr = qhr;
         if (qhr >= 0) ok_cnt++;
     }
     refs.undo(unk);
+    bool ok = tt_poke_copy(mq, ctx->out, bytes);
+    if (ok) {
+        for (DWORD i = 0; i < cmq; i++) ctx->out[i].pItf = nullptr;
+    } else {
+        for (DWORD i = 0; i < cmq; i++) (void)tt_poke(&mq[i].pItf, (IUnknown *)nullptr);
+    }
+    ctx_undo.end();
+    delete ctx;
+    if (!ok) return E_POINTER;
     if (ok_cnt == cmq) return S_OK;
     return ok_cnt > 0 ? (HRESULT)0x00080012u /* CO_S_NOTALLINTERFACES */ : E_NOINTERFACE;
 }
@@ -15424,18 +15514,16 @@ public:
         }
         ULONG done = (ULONG)ctx->out_items.size();
         bool ok = true;
-        if (done > 0) {
-            ok = tt_poke_copy(rgVar, ctx->tmp.data(), (size_t)done * sizeof(VARIANT));
-            if (ok) {
-                for (ULONG i = 0; i < done; i++) tt_VariantInit(&ctx->tmp[i]);
-            } else {
-                (void)tt_poke_zero(rgVar, (size_t)done * sizeof(VARIANT));
-            }
+        if (done > 0) ok = tt_poke_copy(rgVar, ctx->tmp.data(), (size_t)done * sizeof(VARIANT));
+        if (ok && pceltFetched && !tt_poke(pceltFetched, done)) ok = false;
+        if (ok) {
+            for (ULONG i = 0; i < done; i++) tt_VariantInit(&ctx->tmp[i]);
+        } else if (done > 0) {
+            (void)tt_poke_zero(rgVar, (size_t)done * sizeof(VARIANT));
         }
         ctx_undo.end();
         delete ctx;
         if (!ok) return E_POINTER;
-        if (pceltFetched && !tt_poke(pceltFetched, done)) return E_POINTER;
         return (done == celt) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
@@ -15639,18 +15727,16 @@ public:
         }
         ULONG done = (ULONG)ctx->ptrs.size();
         bool ok = true;
-        if (done > 0) {
-            ok = tt_poke_copy(pelt, ctx->ptrs.data(), (size_t)done * sizeof(ISpObjectToken_ *));
-            if (ok) {
-                for (auto &p : ctx->ptrs) p = nullptr;
-            } else {
-                (void)tt_poke_zero(pelt, (size_t)done * sizeof(ISpObjectToken_ *));
-            }
+        if (done > 0) ok = tt_poke_copy(pelt, ctx->ptrs.data(), (size_t)done * sizeof(ISpObjectToken_ *));
+        if (ok && pceltFetched && !tt_poke(pceltFetched, done)) ok = false;
+        if (ok) {
+            for (auto &p : ctx->ptrs) p = nullptr;
+        } else if (done > 0) {
+            (void)tt_poke_zero(pelt, (size_t)done * sizeof(ISpObjectToken_ *));
         }
         ctx_undo.end();
         delete ctx;
         if (!ok) return E_POINTER;
-        if (pceltFetched && !tt_poke(pceltFetched, done)) return E_POINTER;
         return (done == celt) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
@@ -15826,33 +15912,35 @@ public:
     HRESULT WINAPI Sort(const WCHAR *firstId) override
     {
         SelfPin pin(this);
-        std::u16string first;
-        if (!safe_read_wstr(firstId, &first, true)) return E_INVALIDARG;
         struct Ranked {
             ComBox<ISpObjectToken_> tok;
             bool is_first = false;
             std::vector<uint8_t> score;
         };
         struct SortCtx {
+            std::u16string first;
+            std::u16string opt;
+            std::vector<std::u16string> clauses;
             std::vector<ComBox<ISpObjectToken_>> snap;
             std::vector<Ranked> ranked;
         };
         auto *ctx = new (std::nothrow) SortCtx();
         if (!ctx) return E_OUTOFMEMORY;
         tt::UnwindUndo ctx_undo(ctx, [](void *p) { delete static_cast<SortCtx *>(p); });
-        std::u16string opt;
+        if (!safe_read_wstr(firstId, &ctx->first, true)) { ctx_undo.end(); delete ctx; return E_INVALIDARG; }
         pthread_mutex_lock(&mu_);
         if (!initialized_) { pthread_mutex_unlock(&mu_); ctx_undo.end(); delete ctx; return SPERR_UNINITIALIZED_; }
         ctx->snap = tokens_;
-        opt = opt_attribs_;
+        ctx->opt = opt_attribs_;
         pthread_mutex_unlock(&mu_);
-        auto clauses = sp_split_semi(opt);
+        ctx->clauses = sp_split_semi(ctx->opt);
         ctx->ranked.reserve(ctx->snap.size());
         for (auto &b : ctx->snap) {
-            Ranked r;
+            ctx->ranked.emplace_back();
+            Ranked &r = ctx->ranked.back();
             r.tok = b;
             if (b && b->ptr) {
-                if (!first.empty() && tt_probe_com_slots(b->ptr, {16})) {
+                if (!ctx->first.empty() && tt_probe_com_slots(b->ptr, {16})) {
                     WCHAR *idw = nullptr;
                     HRESULT ihr;
                     { tt::AppCall app; ihr = b->ptr->GetId(&idw); }
@@ -15860,12 +15948,11 @@ public:
                         std::u16string ids;
                         safe_read_wstr(idw, &ids, true);
                         tt_CoTaskMemFree(idw);
-                        r.is_first = ascii_ieq(ids, first);
+                        r.is_first = ascii_ieq(ids, ctx->first);
                     }
                 }
-                if (!clauses.empty()) r.score = sp_token_opt_score(b->ptr, clauses);
+                if (!ctx->clauses.empty()) r.score = sp_token_opt_score(b->ptr, ctx->clauses);
             }
-            ctx->ranked.push_back(std::move(r));
         }
         std::stable_sort(ctx->ranked.begin(), ctx->ranked.end(), [](const Ranked &a, const Ranked &b) {
             if (a.is_first != b.is_first) return a.is_first > b.is_first;

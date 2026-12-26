@@ -1099,28 +1099,28 @@ public:
             tt_VariantInit(&v);
             HRESULT hr = tt_VariantCopy(&v, &items_[start + i]);
             if (hr < 0) {
-                tmp_undo.end();
                 for (VARIANT &tv : *tmp) tt_VariantClear(&tv);
+                tmp_undo.end();
                 delete tmp;
                 { tt::ScopedLock lk(mu_); if (pos_ == start + take) pos_ = start; }
                 return hr;
             }
             tmp->push_back(v);
         }
-        if (take > 0) {
-            size_t done = 0;
-            if (!tt_poke_copy(rgVar, tmp->data(), take * sizeof(VARIANT), &done)) {
-                if (done) tt_poke_zero(rgVar, done);
-                tmp_undo.end();
-                for (VARIANT &tv : *tmp) tt_VariantClear(&tv);
-                delete tmp;
-                return E_POINTER;
-            }
+        bool ok = true;
+        size_t done = 0;
+        if (take > 0) ok = tt_poke_copy(rgVar, tmp->data(), take * sizeof(VARIANT), &done);
+        ULONG fetched = (ULONG)take;
+        if (ok && pCeltFetched && !tt_poke(pCeltFetched, fetched)) ok = false;
+        if (!ok) {
+            if (done) tt_poke_zero(rgVar, done);
+            for (VARIANT &tv : *tmp) tt_VariantClear(&tv);
+            tmp_undo.end();
+            delete tmp;
+            return E_POINTER;
         }
         tmp_undo.end();
         delete tmp;
-        ULONG fetched = (ULONG)take;
-        if (pCeltFetched) tt_poke(pCeltFetched, fetched);
         return fetched == celt ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
