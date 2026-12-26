@@ -1055,8 +1055,10 @@ static HRESULT dp8_enum_sp_common(const GUID *pguidSP, DPN_SERVICE_PROVIDER_INFO
 {
     if (!pcb || !pcRet || !tt_mem_writable(pcb, sizeof(DWORD)) || !tt_mem_writable(pcRet, sizeof(DWORD)))
         return E_POINTER;
-    if (pguidSP && tt_mem_readable(pguidSP, sizeof(GUID)) && !tt_guid_eq(*pguidSP, CLSID_DP8SP_TCPIP_)) {
-        return DPNERR_DOESNOTEXIST_;
+    if (pguidSP) {
+        GUID spg = {};
+        if (!tt_peek_copy(&spg, pguidSP, sizeof(spg))) return E_POINTER;
+        if (!tt_guid_eq(spg, CLSID_DP8SP_TCPIP_)) return DPNERR_DOESNOTEXIST_;
     }
     static const char16_t k_name[] = u"DirectPlay8 TCP/IP Service Provider";
     DWORD name_bytes = (DWORD)sizeof(k_name);
@@ -1112,8 +1114,10 @@ static HRESULT WINAPI dp8net_EnumSP(DP8NetObj *self, const GUID *sp, const GUID 
                                     DPN_SERVICE_PROVIDER_INFO_ *buf, DWORD *pcb, DWORD *pcRet, DWORD flags)
 {
     (void)app; (void)flags;
-    tt::ScopedLock l(self->mtx);
-    if (!self->initialized) return DPNERR_UNINITIALIZED_;
+    {
+        tt::ScopedLock l(self->mtx);
+        if (!self->initialized) return DPNERR_UNINITIALIZED_;
+    }
     return dp8_enum_sp_common(sp, buf, pcb, pcRet);
 }
 static HRESULT WINAPI dp8net_Close(DP8NetObj *self, DWORD)
@@ -4250,9 +4254,9 @@ static HRESULT WINAPI dp4a_SetGroupName(void *p, DWORD id, void *n, DWORD f) { r
 static HRESULT WINAPI dp4a_SetPlayerData(void *p, DWORD id, void *b, DWORD s, DWORD f) { return dp4_SetPlayerData(dp4_from_a(p), id, b, s, f); }
 static HRESULT WINAPI dp4a_SetPlayerName(void *p, DWORD id, void *n, DWORD f) { return dp4_SetPlayerName(dp4_from_a(p), id, n, f); }
 static HRESULT WINAPI dp4a_SetSessionDesc(void *p, const void *d, DWORD f) { return dp4_SetSessionDesc(dp4_from_a(p), d, f); }
-static HRESULT WINAPI dp4a_CreateGroupInGroup(void *p, DWORD par, DWORD *id, void *n, void *d, DWORD s, DWORD f) { return dp4_CreateGroupInGroup(dp4_from_a(p), par, id, n, d, s, f); }
+static HRESULT WINAPI dp4a_CreateGroupInGroup(void *p, DWORD par, DWORD *id, void *n, void *d, DWORD s, DWORD f) { (void)par; return dp4a_CreateGroup(p, id, n, d, s, f); }
 static HRESULT WINAPI dp4a_InitConnection(void *p, void *c, DWORD f) { return dp4_InitConnection(dp4_from_a(p), c, f); }
-static HRESULT WINAPI dp4a_SecureOpen(void *p, const void *d, DWORD f, const void *s, const void *cr) { return dp4_SecureOpen(dp4_from_a(p), d, f, s, cr); }
+static HRESULT WINAPI dp4a_SecureOpen(void *p, const void *d, DWORD f, const void *s, const void *cr) { (void)s; (void)cr; return dp4a_Open(p, d, f); }
 static HRESULT WINAPI dp4a_SendEx(void *p, DWORD fr, DWORD to, DWORD f, void *b, DWORD s, DWORD pr, DWORD tm, void *ctx, DWORD *id) { return dp4_SendEx(dp4_from_a(p), fr, to, f, b, s, pr, tm, ctx, id); }
 static HRESULT WINAPI dp4a_GetMsgQueue(void *p, DWORD fr, DWORD to, DWORD f, DWORD *m, DWORD *b) { return dp4_GetMsgQueue(dp4_from_a(p), fr, to, f, m, b); }
 
@@ -4402,21 +4406,31 @@ static HRESULT WINAPI dpl_CreateAddress(DPLobbyObj *, const GUID *sp, const GUID
 }
 static HRESULT WINAPI dpl_EnumAddress(DPLobbyObj *, void *cb, const void *addr, DWORD sz, void *ctx)
 {
-    if (!cb || !tt_code_callable(cb) || !addr || (sz > 0 && !tt_mem_readable(addr, sz))) return E_INVALIDARG;
+    if (!cb || !tt_code_callable(cb) || !addr || sz > 0x1000000u) return E_INVALIDARG;
+    if (sz == 0) return DP_OK_;
+    BYTE *snap = (BYTE *)tt_heap_alloc(sz, false);
+    if (!snap) return E_OUTOFMEMORY;
+    tt::UnwindUndo snap_undo(snap, [](void *p) { tt_heap_free(p); }, true);
+    if (!tt_peek_copy(snap, addr, sz)) {
+        snap_undo.end();
+        tt_heap_free(snap);
+        return E_INVALIDARG;
+    }
     typedef BOOL (WINAPI *EnumAddrCb)(const GUID *, DWORD, const void *, void *);
-    const BYTE *p = (const BYTE *)addr;
     size_t off = 0;
     while ((size_t)sz - off >= 20u) {
-        GUID g = {}; DWORD dsz = 0;
-        memcpy(&g, p + off, 16);
-        memcpy(&dsz, p + off + 16, 4);
+        const GUID *g = (const GUID *)(snap + off);
+        DWORD dsz = 0;
+        memcpy(&dsz, snap + off + 16, 4);
         off += 20;
         if (dsz > (size_t)sz - off) break;
         BOOL cont;
-        { tt::AppCall app; cont = ((EnumAddrCb)cb)(&g, dsz, p + off, ctx); }
+        { tt::AppCall app; cont = ((EnumAddrCb)cb)(g, dsz, snap + off, ctx); }
         if (!cont) break;
         off += dsz;
     }
+    snap_undo.end();
+    tt_heap_free(snap);
     return DP_OK_;
 }
 static HRESULT WINAPI dpl_EnumAddrTypes(DPLobbyObj *, void *cb_ptr, const GUID *sp, void *ctx, DWORD flags)

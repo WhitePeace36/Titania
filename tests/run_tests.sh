@@ -7027,6 +7027,7 @@ run "test_h15n_a_1440 (Hunt-15 P6A Satellites A: H15N-1/2/3/5/6/7/8/9/10/11/12/2
 run "test_h15l_dom_1440 (Hunt-15 P5B MSHTML DOM/ActiveX/Script/XHR: H15L-3/4/21/22/23/24/25/32)" "TEST_H15L_DOM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15l_dom_1440.exe
 run "test_h15m_net_1440 (Hunt-15 P5C Net/ESENT/MAPI/FWP/Inst: H15M-3/4/5/6/9/10/11/12/21/26/27/28/32/33/34)" "TEST_H15M_NET_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15m_net_1440.exe
 run "test_h15l_scr_1440 (Hunt-15 P5B web/script classes: H15L-1/10/12/13/14/17/18/19/20/32)" "TEST_H15L_SCR_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15l_scr_1440.exe
+run "test_h15m_med_1440 (Hunt-15 P5C Legacy Media & DPlay: H15M-1/2/7/8/13/14/15/21/22/24/25/29/32/33 + SIB-H15P4-1)" "TEST_H15M_MED_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15m_med_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

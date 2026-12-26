@@ -53,8 +53,8 @@ DWORD format_size(WORD tag, WORD ncoef)
 bool parse(const void *p, Format *f)
 {
     if (!p) return false;
-    WFX w;
-    memcpy(&w, p, sizeof w - 2);   /* PCMWAVEFORMAT has no cbSize */
+    WFX w = {};
+    if (!tt_peek_copy(&w, p, sizeof w - 2)) return false;   /* PCMWAVEFORMAT has no cbSize */
     *f = Format();
     f->tag = w.tag; f->channels = w.ch; f->rate = w.rate; f->avg = w.avg; f->align = w.align; f->bits = w.bits;
     if (!w.ch || !w.rate) return false;
@@ -66,18 +66,17 @@ bool parse(const void *p, Format *f)
     case TAG_ALAW: case TAG_MULAW:
         return w.bits == 8 && w.ch <= 2 && w.align == w.ch;
     case TAG_IMA: {
-        memcpy(&w, p, sizeof w);
+        if (!tt_peek_copy(&w, p, sizeof w)) return false;
         if (w.bits != 4 || w.ch > 2 || w.cb < 2 || w.align <= 4 * w.ch || (w.align - 4 * w.ch) % (4 * w.ch)) return false;
-        memcpy(&f->spb, (const BYTE *)p + 18, 2);
+        if (!tt_peek_copy(&f->spb, (const BYTE *)p + 18, 2)) return false;
         return f->spb == (w.align - 4 * w.ch) * 8 / (4 * w.ch) + 1;
     }
     case TAG_MSADPCM: {
-        memcpy(&w, p, sizeof w);
+        if (!tt_peek_copy(&w, p, sizeof w)) return false;
         if (w.bits != 4 || w.ch > 2 || w.cb < 4 || w.align <= 7 * w.ch) return false;
-        memcpy(&f->spb, (const BYTE *)p + 18, 2);
-        memcpy(&f->ncoef, (const BYTE *)p + 20, 2);
+        if (!tt_peek_copy(&f->spb, (const BYTE *)p + 18, 2) || !tt_peek_copy(&f->ncoef, (const BYTE *)p + 20, 2)) return false;
         if (!f->ncoef || f->ncoef > 32 || w.cb < 4 + 4 * f->ncoef) return false;
-        memcpy(f->coef, (const BYTE *)p + 22, 4u * f->ncoef);
+        if (!tt_peek_copy(f->coef, (const BYTE *)p + 22, 4u * f->ncoef)) return false;
         return f->spb == (w.align - 7 * w.ch) * 2 / w.ch + 2;
     }
     }
@@ -508,7 +507,14 @@ MMRESULT stream_size(const Stream *st, DWORD in, DWORD *out, bool from_source)
         const Format &a = from_source ? s : d, &b = from_source ? d : s;
         uint64_t frames = in / a.align;
         if (!frames) return ACMERR_NOTPOSSIBLE;
-        r = (frames * b.rate + a.rate - 1) / a.rate * b.align;
+        uint64_t q = frames / a.rate, rem = frames % a.rate;
+        uint64_t p1 = 0, p2 = 0, out_frames = 0;
+        if (!tt::checked_mul(q, (uint64_t)b.rate, &p1) ||
+            !tt::checked_mul(rem, (uint64_t)b.rate, &p2) ||
+            !tt::checked_add(p2, (uint64_t)(a.rate - 1), &p2) ||
+            !tt::checked_add(p1, p2 / a.rate, &out_frames) ||
+            !tt::checked_mul(out_frames, (uint64_t)b.align, &r))
+            return ACMERR_NOTPOSSIBLE;
         break;
     }
     case K_DECODE: case K_ENCODE: case K_XCODE: {
@@ -517,8 +523,8 @@ MMRESULT stream_size(const Stream *st, DWORD in, DWORD *out, bool from_source)
         if (in < a.align) return ACMERR_NOTPOSSIBLE;
         /* 64-bit before the rounding add (bug: 0xFFFFFFFF wrapped to a size of 0) */
         uint64_t frames = a_block ? ((uint64_t)in + a.align - 1) / a.align * a.spb : in / a.align;
-        if (b_block) { frames /= b.spb; if (!frames) return ACMERR_NOTPOSSIBLE; r = frames * b.align; }
-        else r = frames * b.align;
+        if (b_block) { frames /= b.spb; if (!frames) return ACMERR_NOTPOSSIBLE; }
+        if (!tt::checked_mul(frames, (uint64_t)b.align, &r)) return ACMERR_NOTPOSSIBLE;
         break;
     }
     case K_MP3: {
@@ -556,7 +562,7 @@ MMRESULT convert(Stream *st, ACMSTREAMHEADER_ *h, DWORD flags)
         for (;;) {
             uint64_t i = source_frame(st->out_pos, s.rate, d.rate);
             if (i >= base + frames) break;   /* all source frames used */
-            if (made + d.align > dst_len) { frames = i - base; break; }   /* full: the frames still needed stay unused */
+            if (dst_len - made < d.align) { frames = i - base; break; }   /* full: the frames still needed stay unused */
             convert_frame(s, d, h->pbSrc + (i - base) * s.align, h->pbDst + made);
             made += d.align;
             st->out_pos++;
@@ -580,7 +586,7 @@ MMRESULT convert(Stream *st, ACMSTREAMHEADER_ *h, DWORD flags)
             if (!fr) break;
             /* a block whose output was started is used up, even when the rest does not fit (Windows) */
             used += block ? n : fr * s.align;
-            for (DWORD i = 0; i < fr * s.channels && made + d.bits / 8 <= dst_len; i++, made += d.bits / 8) write_sample(h->pbDst + made, d.bits, st->tmp[i]);
+            for (DWORD i = 0; i < fr * s.channels && dst_len - made >= (DWORD)(d.bits / 8); i++, made += d.bits / 8) write_sample(h->pbDst + made, d.bits, st->tmp[i]);
             made -= made % d.align;
         }
         break;
@@ -951,23 +957,29 @@ static WINAPI MMRESULT tt_acmStreamPrepareHeader(HANDLE has, ACMSTREAMHEADER_ *h
     StreamUse use(has);
     Stream *st = use.get();
     if (!st) return MMSYSERR_INVALHANDLE;
-    if (!h || h->cbStruct < sizeof *h) return MMSYSERR_INVALPARAM;
+    if (!h || !tt_mem_writable(h, sizeof *h)) return MMSYSERR_INVALPARAM;
+    ACMSTREAMHEADER_ hdr = {};
+    if (!tt_peek_copy(&hdr, h, sizeof hdr) || hdr.cbStruct < sizeof hdr) return MMSYSERR_INVALPARAM;
     if (flags) return MMSYSERR_INVALFLAG;
-    if (h->fdwStatus & STATUS_PREPARED) return MMSYSERR_NOERROR;
-    if (!h->pbSrc || !h->pbDst || !h->cbSrcLength) return MMSYSERR_INVALPARAM;
+    if (hdr.fdwStatus & STATUS_PREPARED) return MMSYSERR_NOERROR;
+    if (!hdr.pbSrc || !hdr.pbDst || !hdr.cbSrcLength) return MMSYSERR_INVALPARAM;
     DWORD need;
-    if (MMRESULT r = stream_size(st, h->cbSrcLength, &need, true)) return r;
+    if (MMRESULT r = stream_size(st, hdr.cbSrcLength, &need, true)) return r;
     if (sizeof(void *) == 8) {   /* 64-bit Windows checks the destination is writable (Wine's test: a length of -4 fails there) */
+        uintptr_t cur = (uintptr_t)hdr.pbDst, end = 0;
+        if (!tt::checked_add(cur, (uintptr_t)hdr.cbDstLength, &end)) return MMSYSERR_INVALPARAM;
         MBI_ mbi;
         auto vq = api_fn<SIZE_T (WINAPI *)(const void *, MBI_ *, SIZE_T)>("kernel32", "VirtualQuery");
-        for (BYTE *p = h->pbDst, *end = h->pbDst + h->cbDstLength; p < end; ) {
-            if (!vq(p, &mbi, sizeof mbi) || mbi.State != 0x1000 /* MEM_COMMIT */ || !(mbi.Protect & 0xCC /* RW, WC, ERW, EWC */)) return MMSYSERR_INVALPARAM;
-            p = (BYTE *)mbi.BaseAddress + mbi.RegionSize;
+        while (cur < end) {
+            if (!vq((const void *)cur, &mbi, sizeof mbi) || mbi.State != 0x1000 /* MEM_COMMIT */ || !(mbi.Protect & 0xCC /* RW, WC, ERW, EWC */)) return MMSYSERR_INVALPARAM;
+            uintptr_t next = 0;
+            if (!mbi.RegionSize || !tt::checked_add((uintptr_t)mbi.BaseAddress, (uintptr_t)mbi.RegionSize, &next) || next <= cur) break;
+            cur = next;
         }
     }
-    h->fdwStatus = (h->fdwStatus & STATUS_DONE) | STATUS_PREPARED;
-    h->dwReservedDriver[0] = h->cbSrcLength;   /* what was prepared */
-    h->dwReservedDriver[1] = h->cbDstLength;
+    DWORD new_status = (hdr.fdwStatus & STATUS_DONE) | STATUS_PREPARED;
+    DWORD res[2] = { hdr.cbSrcLength, hdr.cbDstLength };
+    if (!tt_poke(&h->fdwStatus, new_status) || !tt_poke_copy(h->dwReservedDriver, res, sizeof res)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_acmStreamUnprepareHeader(HANDLE has, ACMSTREAMHEADER_ *h, DWORD flags)
@@ -975,11 +987,14 @@ static WINAPI MMRESULT tt_acmStreamUnprepareHeader(HANDLE has, ACMSTREAMHEADER_ 
     StreamUse use(has);
     Stream *st = use.get();
     if (!st) return MMSYSERR_INVALHANDLE;
-    if (!h || h->cbStruct < sizeof *h) return MMSYSERR_INVALPARAM;
+    if (!h || !tt_mem_writable(h, sizeof *h)) return MMSYSERR_INVALPARAM;
+    ACMSTREAMHEADER_ hdr = {};
+    if (!tt_peek_copy(&hdr, h, sizeof hdr) || hdr.cbStruct < sizeof hdr) return MMSYSERR_INVALPARAM;
     if (flags) return MMSYSERR_INVALFLAG;
-    if (!(h->fdwStatus & STATUS_PREPARED)) return ACMERR_UNPREPARED;
-    if (h->fdwStatus & STATUS_INQUEUE) return ACMERR_BUSY;
-    h->fdwStatus &= ~STATUS_PREPARED;
+    if (!(hdr.fdwStatus & STATUS_PREPARED)) return ACMERR_UNPREPARED;
+    if (hdr.fdwStatus & STATUS_INQUEUE) return ACMERR_BUSY;
+    DWORD new_status = hdr.fdwStatus & ~STATUS_PREPARED;
+    if (!tt_poke(&h->fdwStatus, new_status)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_acmStreamConvert(HANDLE has, ACMSTREAMHEADER_ *h, DWORD flags)
@@ -1303,7 +1318,7 @@ template <class C> MMRESULT driver_details(HANDLE hadid, DRIVERDETAILS_<C> *dd, 
             tmp.cbStruct = fd->wide ? sizeof tmp : sizeof(DRIVERDETAILS_<char>);
             if (MMRESULT r = (MMRESULT)call_drv(fd->proc, fd->drv_id, hadid, 0x600A /* ACMDM_DRIVER_DETAILS */, (LPARAM)&tmp, 0, 1)) return r;
             if (fd->wide) convert_dd(o, tmp); else convert_dd(o, *(const DRIVERDETAILS_<char> *)&tmp);
-            memcpy(dd, &o, o.cbStruct);
+            if (!tt_poke_copy(dd, &o, o.cbStruct)) return MMSYSERR_INVALPARAM;
             return MMSYSERR_NOERROR;
         }
     }
@@ -1340,21 +1355,25 @@ template <class T> MMRESULT tag_enum(HANDLE had, T *paftd, TAGCB cb, DWORD_PTR i
     if (!wide && flags) return MMSYSERR_INVALFLAG;
     if (had && !drv_open(had)) return MMSYSERR_INVALHANDLE;
     if (!tt_code_callable((const void *)cb)) return MMSYSERR_INVALPARAM;
-    bool pcm_done = false;
+    T snap = {};
+    if (!tt_peek_copy(&snap, paftd, sizeof snap)) return MMSYSERR_INVALPARAM;
+    bool pcm_done = false, poke_err = false;
     each_driver(had, [&](Drv *d) {
         for (unsigned i = 0; i < d->ntags; i++) {
             if (d->tags[i] == TAG_PCM && !had) { if (pcm_done) continue; pcm_done = true; }   /* PCM once over all drivers */
             const TagInfo *t = tag_info(d->tags[i]);
-            paftd->dwFormatTagIndex = i; paftd->dwFormatTag = t->tag; paftd->cbFormatSize = format_size(t->tag);
-            paftd->fdwSupport = d->support; paftd->cStandardFormats = std_count(t->tag);
-            if (wide) put((WCHAR *)paftd->szFormatTag, t->name, 48); else put((char *)paftd->szFormatTag, t->name, 48);
+            T item = snap;
+            item.dwFormatTagIndex = i; item.dwFormatTag = t->tag; item.cbFormatSize = format_size(t->tag);
+            item.fdwSupport = d->support; item.cStandardFormats = std_count(t->tag);
+            if (wide) put((WCHAR *)item.szFormatTag, t->name, 48); else put((char *)item.szFormatTag, t->name, 48);
+            if (!tt_poke_copy(paftd, &item, sizeof item)) { poke_err = true; return false; }
             BOOL cont = FALSE;
             { tt::AppCall app; cont = cb((HANDLE)d, paftd, inst, d->support); }
             if (!cont) return false;
         }
         return true;
     });
-    return MMSYSERR_NOERROR;
+    return poke_err ? MMSYSERR_INVALPARAM : MMSYSERR_NOERROR;
 }
 constexpr DWORD FE_TAG = 0x10000, FE_CH = 0x20000, FE_RATE = 0x40000, FE_BITS = 0x80000, FE_CONVERT = 0x100000, FE_SUGGEST = 0x200000,
     FE_HARDWARE = 0x400000, FE_INPUT = 0x800000, FE_OUTPUT = 0x1000000;
@@ -1382,7 +1401,9 @@ template <class T> MMRESULT format_enum(HANDLE had, T *pafd, TAGCB cb, DWORD_PTR
     bool ref_ok = parse(ref, &rf);
     if ((flags & (FE_CONVERT | FE_SUGGEST)) && !ref_ok && !(rw.tag == TAG_PCM && rw.ch && rw.ch <= 2 && (rw.bits == 8 || rw.bits == 16))) return MMSYSERR_INVALPARAM;
     if (!ref_ok && rw.tag == TAG_PCM) { rf.tag = TAG_PCM; rf.channels = rw.ch; rf.rate = rw.rate; rf.bits = rw.bits; rf.align = rw.align; }
-    bool pcm_done = false;
+    T snap = {};
+    if (!tt_peek_copy(&snap, pafd, sizeof snap)) return MMSYSERR_INVALPARAM;
+    bool pcm_done = false, poke_err = false;
     each_driver(had, [&](Drv *d) {
         for (unsigned i = 0; i < d->ntags; i++) {
             WORD tag = d->tags[i];
@@ -1402,11 +1423,12 @@ template <class T> MMRESULT format_enum(HANDLE had, T *pafd, TAGCB cb, DWORD_PTR
                     if (!pick(rf, ff, &k) || drv_for(k, rf.tag, ff.tag) != d) continue;
                     if ((flags & FE_SUGGEST) && (ff.rate != rf.rate || ff.channels != rf.channels)) continue;
                 }
-                memcpy(pwfx, f, format_size(tag));
-                pafd->dwFormatIndex = n; pafd->dwFormatTag = tag; pafd->fdwSupport = d->support;
+                T item = snap;
+                item.dwFormatIndex = n; item.dwFormatTag = tag; item.fdwSupport = d->support;
                 char text[128];
                 describe(ff, text, sizeof text);
-                if (wide) put((WCHAR *)pafd->szFormat, text, 128); else put((char *)pafd->szFormat, text, 128);
+                if (wide) put((WCHAR *)item.szFormat, text, 128); else put((char *)item.szFormat, text, 128);
+                if (!tt_poke_copy(pwfx, f, format_size(tag)) || !tt_poke_copy(pafd, &item, sizeof item)) { poke_err = true; return false; }
                 BOOL cont = FALSE;
                 { tt::AppCall app; cont = cb((HANDLE)d, pafd, inst, d->support); }
                 if (!cont) return false;
@@ -1414,7 +1436,7 @@ template <class T> MMRESULT format_enum(HANDLE had, T *pafd, TAGCB cb, DWORD_PTR
         }
         return true;
     });
-    return MMSYSERR_NOERROR;
+    return poke_err ? MMSYSERR_INVALPARAM : MMSYSERR_NOERROR;
 }
 template <class T> MMRESULT filter_enum_check(HANDLE had, T *p, void *cb, DWORD flags, DWORD allowed, bool wide)
 {
@@ -1422,7 +1444,7 @@ template <class T> MMRESULT filter_enum_check(HANDLE had, T *p, void *cb, DWORD 
     if (!probe_acm_struct(p)) return MMSYSERR_INVALPARAM;
     if (!wide && (flags & ~allowed)) return MMSYSERR_INVALFLAG;
     if (had && !drv_open(had)) return MMSYSERR_INVALHANDLE;
-    if (!cb) return MMSYSERR_INVALPARAM;
+    if (!tt_code_callable(cb)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;   /* the built-in drivers have no filters: nothing to enumerate */
 }
 }   // namespace
@@ -1506,11 +1528,20 @@ static WINAPI MMRESULT tt_acmDriverClose(HANDLE had, DWORD flags)
 {
     OpenDrv *o = (OpenDrv *)had;
     HANDLE hadid = nullptr;
+    tt_undo_left();
+    tt::UnwindUndo close_undo(nullptr, [](void *p) {
+        if (!p) return;
+        OpenDrv *od = (OpenDrv *)p;
+        tt::PlainLock l(lock);
+        const bool mine = open_drvs.erase(od);
+        if (mine) od->fd->opens--;
+        if (!--od->closing) delete od;
+    }, true);
     {
         tt::ScopedLock l(lock);
         if (!open_drvs.count(o)) return MMSYSERR_INVALHANDLE;
         if (flags) return MMSYSERR_INVALFLAG;
-        if (o->fd) { hadid = (HANDLE)o->fd; o->closing++; }
+        if (o->fd) { hadid = (HANDLE)o->fd; o->closing++; close_undo.held(o); }
     }
     if (hadid) {   /* the driver counts as open until DRV_CLOSE returned (recorded: acmDriverRemove in it is MMSYSERR_ALLOCATED) */
         FuncDrvUse u(hadid);
@@ -1519,6 +1550,7 @@ static WINAPI MMRESULT tt_acmDriverClose(HANDLE had, DWORD flags)
         const bool mine = open_drvs.erase(o);   /* no: a close inside the procedure or on another thread was first */
         if (mine) o->fd->opens--;
         if (!--o->closing) delete o;
+        close_undo.end();
         return mine ? MMSYSERR_NOERROR : MMSYSERR_INVALHANDLE;
     }
     tt::ScopedLock l(lock);
@@ -1586,16 +1618,18 @@ static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, D
         auto proc = (ACMDRVPROC)(uintptr_t)lp;
         FuncDrv *fd = new (std::nothrow) FuncDrv;
         if (!fd) return MMSYSERR_NOMEM;
+        tt::UnwindUndo fd_undo(fd, [](void *p) { delete (FuncDrv *)p; }, true);
         fd->proc = proc;
         fd->hinst = inst;
         fd->wide = wide;
-        if (!call_drv(proc, 0, (HANDLE)fd, 0x0001 /* DRV_LOAD */, 0, 0)) { delete fd; return 1 /* MMSYSERR_ERROR */; }
+        if (!call_drv(proc, 0, (HANDLE)fd, 0x0001 /* DRV_LOAD */, 0, 0)) { fd_undo.end(); delete fd; return 1 /* MMSYSERR_ERROR */; }
         call_drv(proc, 0, (HANDLE)fd, 0x0002 /* DRV_ENABLE */, 0, 0);
         ACMDRVOPENDESC_ od = open_desc();
         DWORD_PTR did = (DWORD_PTR)call_drv(proc, 0, (HANDLE)fd, 0x0003 /* DRV_OPEN */, 0, (LPARAM)&od);
         if (!did) {
             call_drv(proc, 0, (HANDLE)fd, 0x0005 /* DRV_DISABLE */, 0, 0);
             call_drv(proc, 0, (HANDLE)fd, 0x0006 /* DRV_FREE */, 0, 0);
+            fd_undo.end();
             delete fd;
             return od.dwError ? (MMRESULT)od.dwError : 1 /* MMSYSERR_ERROR */;
         }
@@ -1605,11 +1639,20 @@ static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, D
             call_drv(proc, did, (HANDLE)fd, 0x0004 /* DRV_CLOSE */, 0, 0);
             call_drv(proc, 0, (HANDLE)fd, 0x0005 /* DRV_DISABLE */, 0, 0);
             call_drv(proc, 0, (HANDLE)fd, 0x0006 /* DRV_FREE */, 0, 0);
+            fd_undo.end();
             delete fd;
             return dr;
         }
-        { tt::ScopedLock l(lock); static unsigned added; fd->nr = ++added; func_drvs.insert(fd); }
-        *phadid = (HANDLE)fd;
+        HANDLE h_out = (HANDLE)fd;
+        if (!tt_poke_copy(phadid, &h_out, sizeof h_out)) {
+            call_drv(proc, did, (HANDLE)fd, 0x0004 /* DRV_CLOSE */, 0, 0);
+            call_drv(proc, 0, (HANDLE)fd, 0x0005 /* DRV_DISABLE */, 0, 0);
+            call_drv(proc, 0, (HANDLE)fd, 0x0006 /* DRV_FREE */, 0, 0);
+            fd_undo.end();
+            delete fd;
+            return MMSYSERR_INVALPARAM;
+        }
+        { tt::ScopedLock l(lock); static unsigned added; fd->nr = ++added; func_drvs.insert(fd); fd_undo.end(); }
         tt_set_last_error(0);   /* (recorded, as above) */
         return MMSYSERR_NOERROR;
     }
@@ -1718,7 +1761,7 @@ static WINAPI MMRESULT tt_acmFormatEnumA(HANDLE had, ACMFORMATDETAILSA_ *p, TAGC
 /* ACMFILTERTAGDETAILS/ACMFILTERDETAILS A and W share their leading part; the strings follow it */
 static WINAPI MMRESULT tt_acmFilterTagEnumW(HANDLE had, ACMFILTERTAGDETAILS_ *p, void *cb, DWORD_PTR inst, DWORD flags) { return filter_enum_check(had, p, cb, flags, 0, true); }
 static WINAPI MMRESULT tt_acmFilterTagEnumA(HANDLE had, ACMFILTERTAGDETAILS_ *p, void *cb, DWORD_PTR inst, DWORD flags) { return filter_enum_check(had, p, cb, flags, 0, false); }
-static WINAPI MMRESULT tt_acmFilterEnumW(HANDLE had, ACMFILTERDETAILS_ *p, void *cb, DWORD_PTR inst, DWORD flags) { return filter_enum_check(had, p, cb, flags, 0x10000 /* ACM_FILTERENUMF_DWFILTERTAG */, false); }
+static WINAPI MMRESULT tt_acmFilterEnumW(HANDLE had, ACMFILTERDETAILS_ *p, void *cb, DWORD_PTR inst, DWORD flags) { return filter_enum_check(had, p, cb, flags, 0x10000 /* ACM_FILTERENUMF_DWFILTERTAG */, true); }
 static WINAPI MMRESULT tt_acmFilterEnumA(HANDLE had, ACMFILTERDETAILS_ *p, void *cb, DWORD_PTR inst, DWORD flags) { return filter_enum_check(had, p, cb, flags, 0x10000, false); }
 static MMRESULT filter_details(HANDLE had, DWORD cbStruct, DWORD flags, DWORD allowed, bool wide)
 {
