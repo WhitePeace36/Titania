@@ -16363,3 +16363,12 @@ src/cryptxml.cpp                     ^test_p137_stk64k_1440\b
 src/esent.cpp                        ^test_p137_stk64k_1440\b
 src/mshtml_xhr.cpp                   ^test_p137_stk64k_1440\b
 tests/test_p137_stk64k_1440.c        ^test_p137_stk64k_1440\b
+# Push-136 SIB-STK64K-23 & core limits/OOM cleanup (w1440-p136-k32-file)
+src/file.cpp                     ^test_p136_k32file_1440\b
+src/sync.cpp                     ^test_p136_k32file_1440\b
+src/threadpool.cpp               ^test_p136_k32file_1440\b
+src/services.cpp                 ^test_p136_k32file_1440\b
+src/dstorage.cpp                 ^test_p136_k32file_1440\b
+src/kernel32_heap.cpp            ^test_p136_k32file_1440\b
+src/kernelbase_internal_ext.cpp  ^test_p136_k32file_1440\b
+tests/test_p136_k32file_1440.c   ^test_p136_k32file_1440\b

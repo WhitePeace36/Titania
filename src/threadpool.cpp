@@ -1661,9 +1661,10 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
                 tt_nosuspend_leave();
                 if (!wake) {
                     pthread_cond_broadcast(&wq_spawn_cv);
-                    w->arming.leave(tt_current()->tid);
                     was = was || (w->wt != nullptr);
-                    waiter_remove_locked(w);
+                    waiter_fence_locked(waiter_remove_locked(w));
+                    w->arming.leave(tt_current()->tid);
+                    if (w->dead) pthread_cond_broadcast(&wq_spawn_cv);
                     pthread_mutex_unlock(&wq_lock);
                     delete nt; if (h) ch(h);
                     return was;
@@ -1674,15 +1675,16 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
                 t = nt;
                 break;
             }
-            w->arming.leave(tt_current()->tid);
-            if (w->dead) pthread_cond_broadcast(&wq_spawn_cv);
             if (w->dead || !t) {
                 was = was || (w->wt != nullptr);
-                waiter_remove_locked(w);
+                waiter_fence_locked(waiter_remove_locked(w));
+                w->arming.leave(tt_current()->tid);
+                if (w->dead) pthread_cond_broadcast(&wq_spawn_cv);
                 pthread_mutex_unlock(&wq_lock);
                 if (h) ch(h);
                 return was;
             }
+            w->arming.leave(tt_current()->tid);
             was = was || (w->wt != nullptr);
             if (w->wt) fence = waiter_remove_locked(w);
         }

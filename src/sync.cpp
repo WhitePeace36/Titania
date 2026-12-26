@@ -672,8 +672,8 @@ extern bool tt_fd_path(int fd, std::string *out);
 extern "C" bool tt_any_open_file_under(const char *dir_unix)
 {
     if (!dir_unix || !*dir_unix) return false;
-    char rd[PATH_MAX];
-    const char *base = realpath(dir_unix, rd) ? rd : dir_unix;
+    tt::Malloc<char> rd(realpath(dir_unix, nullptr));
+    const char *base = rd ? rd.get() : dir_unix;
     size_t dlen = strlen(base);
     while (dlen > 1 && base[dlen - 1] == '/') dlen--;
     std::vector<tt_object *> snap;

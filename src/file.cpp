@@ -340,6 +340,29 @@ void tt_file_object_destroy(tt_object *o)
     }
 }
 
+static bool readlink_str(const char *path, std::string &out)
+{
+    out.clear();
+    if (!path || !*path) return false;
+    for (size_t cap = 512;;) {
+        tt::Malloc<char> buf((char *)malloc(cap));
+        if (!buf) return false;
+        ssize_t n = readlink(path, buf.get(), cap);
+        if (n < 0) return false;
+        if ((size_t)n < cap) { out.assign(buf.get(), (size_t)n); return true; }
+        if (cap > SIZE_MAX / 2) return false;
+        cap *= 2;
+    }
+}
+
+static __attribute__((noinline)) bool has_dos_drive(char drive_lower)
+{
+    tt::Malloc<char> buf((char *)malloc(65536));
+    if (buf) return tt_dos_device_lookup_drive(drive_lower, buf.get(), 65536);
+    char small[512];
+    return tt_dos_device_lookup_drive(drive_lower, small, sizeof small);
+}
+
 /* Cached realpath(tt_prefix) so canonical_prefix_path avoids repeated realpath() walks. */
 static pthread_mutex_t prefix_real_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::string prefix_real_src, prefix_real_val, prefix_trimmed;
@@ -348,12 +371,12 @@ static bool get_prefix_real(std::string &pp_out, std::string &trim_out)
     if (!tt_prefix || !*tt_prefix) return false;
     tt::ScopedLock l(prefix_real_lock);
     if (prefix_real_src != tt_prefix) {
-        char pp[PATH_MAX];
-        if (!realpath(tt_prefix, pp)) return false;
-        size_t pplen = strlen(pp);
-        while (pplen > 1 && pp[pplen - 1] == '/') pplen--;
+        tt::Malloc<char> pp(realpath(tt_prefix, nullptr));
+        if (!pp) return false;
+        size_t pplen = strlen(pp.get());
+        while (pplen > 1 && pp.get()[pplen - 1] == '/') pplen--;
         prefix_real_src = tt_prefix;
-        prefix_real_val.assign(pp, pplen);
+        prefix_real_val.assign(pp.get(), pplen);
         prefix_trimmed = tt_prefix;
         while (prefix_trimmed.size() > 1 && prefix_trimmed.back() == '/') prefix_trimmed.pop_back();
     }
@@ -367,33 +390,32 @@ static bool get_prefix_real(std::string &pp_out, std::string &trim_out)
 bool tt_really_in_prefix(const char *dir)
 {
     std::string pp, trim;
-    char rp[PATH_MAX], drive[PATH_MAX];
-    auto below = [&](const char *top) { const size_t n = strlen(top); return !strncmp(rp, top, n) && (!rp[n] || rp[n] == '/'); };
-    if (!realpath(dir, rp) || !get_prefix_real(pp, trim)) return false;
-    return below(pp.c_str()) || (realpath((pp + "/drive_c").c_str(), drive) && below(drive));
+    tt::Malloc<char> rp(realpath(dir, nullptr));
+    if (!rp || !get_prefix_real(pp, trim)) return false;
+    auto below = [&](const char *top) { const size_t n = strlen(top); return !strncmp(rp.get(), top, n) && (!rp.get()[n] || rp.get()[n] == '/'); };
+    if (below(pp.c_str())) return true;
+    tt::Malloc<char> drive(realpath((pp + "/drive_c").c_str(), nullptr));
+    return drive && below(drive.get());
 }
 
 static std::string canonical_prefix_path_fd(int fd)
 {
     if (fd < 0 || !tt_prefix || !*tt_prefix) return {};
-    char lnk[48], rp[PATH_MAX];
+    char lnk[48];
     snprintf(lnk, sizeof lnk, "/proc/self/fd/%d", fd);
-    ssize_t n = readlink(lnk, rp, sizeof rp - 1);
-    if (n <= 0 || rp[0] != '/') return {};
-    rp[n] = '\0';
+    std::string rp;
+    if (!readlink_str(lnk, rp) || rp.empty() || rp[0] != '/') return {};
     static constexpr char del[] = " (deleted)";
     constexpr size_t dlen = sizeof del - 1;
     struct stat st;
-    if ((size_t)n > dlen && !memcmp(rp + n - dlen, del, dlen) && !fstat(fd, &st) && st.st_nlink == 0) {
-        n -= (ssize_t)dlen;
-        rp[n] = '\0';
-    }
+    if (rp.size() > dlen && !memcmp(rp.data() + rp.size() - dlen, del, dlen) && !fstat(fd, &st) && st.st_nlink == 0)
+        rp.resize(rp.size() - dlen);
     std::string pp, trim;
     if (!get_prefix_real(pp, trim)) return {};
     size_t pplen = pp.size();
-    if ((size_t)n < pplen || memcmp(rp, pp.data(), pplen) != 0 || (rp[pplen] != '/' && rp[pplen] != '\0')) return {};
+    if (rp.size() < pplen || memcmp(rp.data(), pp.data(), pplen) != 0 || (rp.size() > pplen && rp[pplen] != '/')) return {};
     std::string out(trim);
-    out.append(rp + pplen, (size_t)n - pplen);
+    out.append(rp.data() + pplen, rp.size() - pplen);
     return out;
 }
 
@@ -910,8 +932,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     }
     const char *dp = (!strncmp(wpath, "\\\\?\\", 4) || !strncmp(wpath, "\\\\.\\", 4)) ? wpath + 4 : wpath;
     if (((dp[0] | 0x20) >= 'a' && (dp[0] | 0x20) <= 'z') && dp[1] == ':' && !drive_present((dp[0] | 0x20) - 'a')) {
-        char dos_tgt[PATH_MAX];
-        if (!tt_dos_device_lookup_drive((char)(dp[0] | 0x20), dos_tgt, sizeof dos_tgt)) {
+        if (!has_dos_drive((char)(dp[0] | 0x20))) {
             tt_set_last_error(ERROR_PATH_NOT_FOUND);
             return INVALID_HANDLE_VALUE;
         }
@@ -1088,11 +1109,9 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
                 }
                 if (disp == CREATE_ALWAYS) { free(up); set_file_win_err(123 /* ERROR_INVALID_NAME (sweep183 open.dangling.*) */); return INVALID_HANDLE_VALUE; }
                 /* Opening a dangling directory symlink with FILE_OPEN_IF | FILE_DIRECTORY_FILE creates the target directory. */
-                char rt[PATH_MAX];
-                ssize_t rn = readlink(up, rt, sizeof rt - 1);
-                if (rn > 0) {
-                    rt[rn] = 0;
-                    std::string tgt = rt[0] == '/' ? std::string(rt) : std::string(up).substr(0, std::string(up).rfind('/') + 1) + rt;
+                std::string rt;
+                if (readlink_str(up, rt) && !rt.empty()) {
+                    std::string tgt = rt[0] == '/' ? rt : std::string(up).substr(0, std::string(up).rfind('/') + 1) + rt;
                     if (!mkdir(tgt.c_str(), 0755) && !stat(tgt.c_str(), &st)) {
                         extern void tt_reparse_raw_del(dev_t dev, ino_t ino);
                         extern void tt_ci_cache_invalidate_dir(const char *unix_path);
@@ -3169,10 +3188,10 @@ static bool full_path_name_w(const WCHAR *p, std::u16string &out)
     typedef DWORD (WINAPI *gfp_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
     static gfp_t gfp = (gfp_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
     if (!gfp || !p) return false;
-    WCHAR stk[MAX_PATH * 4];
-    DWORD n = gfp(p, MAX_PATH * 4, stk, NULL);
+    WCHAR stk[MAX_PATH];
+    DWORD n = gfp(p, MAX_PATH, stk, NULL);
     if (!n) return false;
-    if (n < MAX_PATH * 4) { out.assign((const char16_t *)stk, n); return true; }
+    if (n < MAX_PATH) { out.assign((const char16_t *)stk, n); return true; }
     for (int tries = 0; tries < 4; tries++) {
         out.resize(n);
         DWORD n2 = gfp(p, n, (WCHAR *)out.data(), NULL);
@@ -3200,11 +3219,9 @@ std::string tt_resolve_mount_path(const WCHAR *mount)
                 continue;
             }
             char *u = tt_win_to_unix(p.substr(0, i).c_str());
-            char t[PATH_MAX];
-            ssize_t n = u ? readlink(u, t, sizeof t - 1) : -1;
-            if (n > 0) {   /* a symbolic link: its target */
-                t[n] = 0;
-                std::string abs = t[0] == '/' ? std::string(t) : std::string(u).substr(0, std::string(u).rfind('/') + 1) + t;
+            std::string t;
+            if (u && readlink_str(u, t) && !t.empty()) {   /* a symbolic link: its target */
+                std::string abs = t[0] == '/' ? t : std::string(u).substr(0, std::string(u).rfind('/') + 1) + t;
                 char *w = tt_unix_to_win(abs.c_str());
                 if (w) {
                     p = w;
@@ -3243,8 +3260,7 @@ static WINAPI BOOL tt_GetVolumeNameForVolumeMountPointW(const WCHAR *mount, WCHA
             return FALSE;
         }
         if (!drive_present(d - 'A')) {
-            char dos_tgt[PATH_MAX];
-            if (tt_dos_device_lookup_drive((char)(d + 32), dos_tgt, sizeof dos_tgt)) {
+            if (has_dos_drive((char)(d + 32))) {
                 tt_set_last_error(ERROR_INVALID_PARAMETER);
                 return FALSE;
             }
@@ -3661,6 +3677,21 @@ __attribute__((no_stack_protector)) DWORD tt_file::attrs_from_stat(const struct 
     if (no_xattr) dev_fs_note_no_xattr(st);
     return r;
 }
+static __attribute__((noinline)) uint8_t probe_net_dir_dosattrs(const char *path, size_t dlen)
+{
+    char sbuf[512];
+    if (dlen < sizeof sbuf) {
+        memcpy(sbuf, path, dlen);
+        sbuf[dlen] = 0;
+        return getxattr(sbuf, TT_DIR_DOSATTRS_XATTR, nullptr, 0) >= 0 ? 0 : 1;
+    }
+    tt::Malloc<char> dir((char *)malloc(dlen + 1));
+    if (!dir) return 0;   /* fail-open on OOM so xattr check still runs */
+    memcpy(dir.get(), path, dlen);
+    dir.get()[dlen] = 0;
+    return getxattr(dir.get(), TT_DIR_DOSATTRS_XATTR, nullptr, 0) >= 0 ? 0 : 1;
+}
+
 extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path, tt_btime *birth)
 {
     bool skip = false, tls_valid = false;
@@ -3689,22 +3720,17 @@ extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path
                 const char *sl = strrchr(path, '/');
                 if (sl) {
                     const size_t dlen = sl == path ? 1u : (size_t)(sl - path);
-                    if (dlen < PATH_MAX) {
-                        const uint64_t dh = tt_fnv1a_64(path, dlen) ^ ((uint64_t)st->st_dev * 0x9e3779b97f4a7c15ULL);
-                        const uint64_t gen = __atomic_load_n(&g_dosattrs_mark_gen, __ATOMIC_ACQUIRE);
-                        const int64_t now = (int64_t)tt_host_monotonic_100ns();
-                        if (tls.hash == dh && tls.len == dlen && tls.gen == gen && now <= tls.until) {
-                            skip = tls.skip != 0;
-                        } else {
-                            char dir[PATH_MAX];
-                            memcpy(dir, path, dlen);
-                            dir[dlen] = 0;
-                            uint8_t s = getxattr(dir, TT_DIR_DOSATTRS_XATTR, nullptr, 0) >= 0 ? 0 : 1;
-                            tls = { dh, dlen, gen, now + 500000 /* 50 ms */, s };
-                            skip = s != 0;
-                        }
-                        tls_valid = true;
+                    const uint64_t dh = tt_fnv1a_64(path, dlen) ^ ((uint64_t)st->st_dev * 0x9e3779b97f4a7c15ULL);
+                    const uint64_t gen = __atomic_load_n(&g_dosattrs_mark_gen, __ATOMIC_ACQUIRE);
+                    const int64_t now = (int64_t)tt_host_monotonic_100ns();
+                    if (tls.hash == dh && tls.len == dlen && tls.gen == gen && now <= tls.until) {
+                        skip = tls.skip != 0;
+                    } else {
+                        uint8_t s = probe_net_dir_dosattrs(path, dlen);
+                        tls = { dh, dlen, gen, now + 500000 /* 50 ms */, s };
+                        skip = s != 0;
                     }
+                    tls_valid = true;
                 }
             }
         }

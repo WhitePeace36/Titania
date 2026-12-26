@@ -53,8 +53,10 @@
 #include "titania.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include "nt_internal.h"
 
 #include <algorithm>
@@ -233,9 +235,9 @@ static WINAPI DWORD tt_DsBindWithSpnExW(LPCWSTR domain_controller, LPCWSTR dns_d
     *ph_ds = nullptr;
 
     std::u16string tmp;
-    if (domain_controller && !tt_probe_copy_wstr(domain_controller, tmp, 1024)) return ERR_NOACCESS_;
-    if (dns_domain && !tt_probe_copy_wstr(dns_domain, tmp, 1024)) return ERR_NOACCESS_;
-    if (spn && !tt_probe_copy_wstr(spn, tmp, 1024)) return ERR_NOACCESS_;
+    if (domain_controller && !tt_probe_copy_wstr(domain_controller, tmp, 32768)) return ERR_NOACCESS_;
+    if (dns_domain && !tt_probe_copy_wstr(dns_domain, tmp, 32768)) return ERR_NOACCESS_;
+    if (spn && !tt_probe_copy_wstr(spn, tmp, 32768)) return ERR_NOACCESS_;
 
     /* Standalone workstation: no Active Directory Domain Controller */
     return ERR_NO_SUCH_DOMAIN_;
@@ -265,8 +267,8 @@ static WINAPI DWORD tt_DsReadNgcKeyW(LPCWSTR domain_controller, LPCWSTR account,
         *pcb_key = 0u;
     }
     std::u16string tmp;
-    if (domain_controller && !tt_probe_copy_wstr(domain_controller, tmp, 1024)) return ERR_NOACCESS_;
-    if (!tt_probe_copy_wstr(account, tmp, 1024)) return ERR_NOACCESS_;
+    if (domain_controller && !tt_probe_copy_wstr(domain_controller, tmp, 32768)) return ERR_NOACCESS_;
+    if (!tt_probe_copy_wstr(account, tmp, 32768)) return ERR_NOACCESS_;
     if (tmp.empty()) return ERR_INVALID_PARAMETER_;
     return ERR_NO_SUCH_DOMAIN_;
 }
@@ -277,8 +279,8 @@ static WINAPI DWORD tt_DsWriteNgcKeyW(LPCWSTR domain_controller, LPCWSTR account
     SaveLastError save_le;
     if (!account) return ERR_INVALID_PARAMETER_;
     std::u16string tmp;
-    if (domain_controller && !tt_probe_copy_wstr(domain_controller, tmp, 1024)) return ERR_NOACCESS_;
-    if (!tt_probe_copy_wstr(account, tmp, 1024)) return ERR_NOACCESS_;
+    if (domain_controller && !tt_probe_copy_wstr(domain_controller, tmp, 32768)) return ERR_NOACCESS_;
+    if (!tt_probe_copy_wstr(account, tmp, 32768)) return ERR_NOACCESS_;
     if (tmp.empty()) return ERR_INVALID_PARAMETER_;
     if (cb_key > 0u) {
         if (!pb_key) return ERR_INVALID_PARAMETER_;
@@ -1673,8 +1675,10 @@ static std::u16string query_current_exe_dir()
         &s_gmfn, "kernel32", "GetModuleFileNameW");
     if (!fn) return u"C:\\Windows\\System32";
     std::u16string full;
-    for (DWORD cap = 1024u; cap <= 32768u; cap *= 2u) {
-        WCHAR *scratch = (WCHAR *)tt_heap_alloc(cap * sizeof(WCHAR), true);
+    for (DWORD cap = 1024u;;) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)cap, sizeof(WCHAR), &bytes)) break;
+        WCHAR *scratch = (WCHAR *)tt_heap_alloc(bytes, true);
         if (!scratch) return u"C:\\Windows\\System32";
         DWORD n = 0u;
         {
@@ -1687,7 +1691,8 @@ static std::u16string query_current_exe_dir()
             break;
         }
         tt_heap_free(scratch);
-        if (n == 0u || cap == 32768u) break;
+        if (n == 0u || cap > UINT32_MAX / 2u) break;
+        cap *= 2u;
     }
     if (full.empty()) return u"C:\\Windows\\System32";
     size_t slash = full.find_last_of(u"\\/");
@@ -2070,7 +2075,7 @@ static WINAPI BOOL tt_GetNamedPipeAttribute(HANDLE pipe, DWORD attr_type, LPSTR 
         return FALSE;
     }
     std::string name;
-    if (!tt_probe_copy_astr(attr_name, name, 1024)) {
+    if (!tt_probe_copy_astr(attr_name, name, 32768)) {
         tt_set_last_error(ERR_NOACCESS_);
         return FALSE;
     }
@@ -2389,31 +2394,38 @@ static CDECL int tt_hwprintf(HANDLE h_file, const WCHAR *fmt, ...)
     SaveLastError save_le;
     if (!fmt || !h_file || h_file == INVALID_HANDLE_VALUE || is_pseudo_handle(h_file)) return -1;
     size_t flen = 0u;
-    if (!tt_safe_cwcsnlen(fmt, 32768u, &flen)) return -1;
+    if (!tt_peek_len(fmt, &flen)) return -1;
 
+    static void *s_vscw = nullptr;
     static void *s_vsnw = nullptr;
+    auto pVscw = cached_fn<int (CDECL *)(const WCHAR *, void *)>(
+        &s_vscw, "msvcrt", "_vscwprintf");
     auto pVsnw = cached_fn<int (CDECL *)(WCHAR *, size_t, const WCHAR *, void *)>(
         &s_vsnw, "msvcrt", "_vsnwprintf");
-    if (!pVsnw) return -1;
-
-    constexpr size_t cap = 4096u;
-    WCHAR *wbuf = (WCHAR *)tt_heap_alloc(cap * sizeof(WCHAR), true);
-    if (!wbuf) return -1;
+    if (!pVscw || !pVsnw) return -1;
 
     tt_va_list ap;
     tt_va_start(ap, fmt);
-    int n = pVsnw(wbuf, cap - 1u, fmt, (void *)ap);
+    int need = pVscw(fmt, (void *)ap);
     tt_va_end(ap);
-    wbuf[cap - 1u] = 0;
-    if (n < 0) {
-        size_t actual = 0u;
-        while (actual < cap - 1u && wbuf[actual]) actual++;
-        if (actual == 0u) {
-            tt_heap_free(wbuf);
-            return -1;
-        }
-        n = (int)actual;
+    if (need < 0) return -1;
+
+    size_t cap = (size_t)need + 1u;
+    size_t wbytes = 0;
+    if (!tt::checked_mul(cap, sizeof(WCHAR), &wbytes)) return -1;
+    WCHAR *wbuf = (WCHAR *)tt_heap_alloc(wbytes, true);
+    if (!wbuf) return -1;
+    tt::UnwindUndo wbuf_undo(wbuf, tt_heap_free);
+
+    tt_va_start(ap, fmt);
+    int n = pVsnw(wbuf, cap, fmt, (void *)ap);
+    tt_va_end(ap);
+    if (n < 0 || n > need) {
+        wbuf_undo.end();
+        tt_heap_free(wbuf);
+        return -1;
     }
+    wbuf[n] = 0;
 
     /* Check if handle is a console or a regular file/pipe */
     static void *s_gcm = nullptr;
@@ -2427,30 +2439,73 @@ static CDECL int tt_hwprintf(HANDLE h_file, const WCHAR *fmt, ...)
 
     DWORD *scratch_dw = (DWORD *)tt_heap_alloc(sizeof(DWORD) * 2u, true);
     if (!scratch_dw) {
+        wbuf_undo.end();
         tt_heap_free(wbuf);
         return -1;
     }
+    tt::UnwindUndo dw_undo(scratch_dw, tt_heap_free);
 
     int ret = -1;
+    constexpr size_t MAX_CHUNK = 16384u;
     if (pGCM && pWCW && pGCM(h_file, &scratch_dw[0])) {
-        if (pWCW(h_file, wbuf, (DWORD)n, &scratch_dw[1], nullptr)) ret = n;
+        if (n == 0) {
+            if (pWCW(h_file, wbuf, 0u, &scratch_dw[1], nullptr)) ret = 0;
+        } else {
+            size_t off = 0;
+            bool ok = true;
+            while (off < (size_t)n) {
+                DWORD chunk = ((size_t)n - off > MAX_CHUNK) ? (DWORD)MAX_CHUNK : (DWORD)((size_t)n - off);
+                if (!pWCW(h_file, wbuf + off, chunk, &scratch_dw[1], nullptr) || scratch_dw[1] == 0) {
+                    ok = false;
+                    break;
+                }
+                off += scratch_dw[1];
+            }
+            if (ok) ret = n;
+        }
     } else if (pWF) {
-        std::u16string u16((const char16_t *)wbuf, (size_t)n);
-        std::string utf8 = tt_u16_to_utf8(u16);
-        if (utf8.empty()) {
+        if (n == 0) {
             /* Validate handle with 0-byte write */
             if (pWF(h_file, wbuf, 0u, &scratch_dw[1], nullptr)) ret = 0;
         } else {
-            char *ubuf = (char *)tt_heap_alloc(utf8.size(), false);
+            size_t ubuf_cap = std::min<size_t>((size_t)n, MAX_CHUNK) * 3u;
+            char *ubuf = (char *)tt_heap_alloc(ubuf_cap, false);
             if (ubuf) {
-                memcpy(ubuf, utf8.data(), utf8.size());
-                if (pWF(h_file, ubuf, (DWORD)utf8.size(), &scratch_dw[1], nullptr)) ret = n;
+                tt::UnwindUndo ubuf_undo(ubuf, tt_heap_free);
+                size_t woff = 0;
+                bool ok = true;
+                while (woff < (size_t)n && ok) {
+                    size_t rem = (size_t)n - woff;
+                    size_t chunk = rem > MAX_CHUNK ? MAX_CHUNK : rem;
+                    if (chunk < rem && chunk > 1u) {
+                        uint16_t last = (uint16_t)wbuf[woff + chunk - 1u];
+                        uint16_t next = (uint16_t)wbuf[woff + chunk];
+                        if (last >= 0xD800u && last <= 0xDBFFu && next >= 0xDC00u && next <= 0xDFFFu)
+                            chunk--;
+                    }
+                    int u8len = tt_utf16_to_utf8(wbuf + woff, (int)chunk, ubuf, (int)ubuf_cap);
+                    if (u8len < 0) { ok = false; break; }
+                    size_t boff = 0;
+                    while (boff < (size_t)u8len) {
+                        DWORD to_write = (DWORD)((size_t)u8len - boff);
+                        if (!pWF(h_file, ubuf + boff, to_write, &scratch_dw[1], nullptr) || scratch_dw[1] == 0) {
+                            ok = false;
+                            break;
+                        }
+                        boff += scratch_dw[1];
+                    }
+                    woff += chunk;
+                }
+                if (ok) ret = n;
+                ubuf_undo.end();
                 tt_heap_free(ubuf);
             }
         }
     }
 
+    dw_undo.end();
     tt_heap_free(scratch_dw);
+    wbuf_undo.end();
     tt_heap_free(wbuf);
     return ret;
 }

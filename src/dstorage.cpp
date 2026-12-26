@@ -874,11 +874,9 @@ public:
 
 /* ---- IDStorageStatusArray ---- */
 
-constexpr UINT32 DS_MAX_STATUS_CAP = 1u << 20;
-
 class DsStatusArray final : public tt::LiveCom<DsStatusArray, IDStorageStatusArray> {
     struct Slot {
-        uint8_t complete;
+        uint8_t pending; /* 0 = complete, 1 = pending (calloc zero-inits all slots to complete + S_OK) */
         HRESULT hr;
     };
     Slot *slots_ = nullptr;
@@ -889,12 +887,11 @@ class DsStatusArray final : public tt::LiveCom<DsStatusArray, IDStorageStatusArr
 public:
     static DsStatusArray *create(UINT32 cap)
     {
-        if (cap == 0 || cap > DS_MAX_STATUS_CAP) return nullptr;
+        if (cap == 0) return nullptr;
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)cap, sizeof(Slot), &bytes)) return nullptr;
-        Slot *p = static_cast<Slot *>(malloc(bytes));
+        Slot *p = static_cast<Slot *>(calloc(cap, sizeof(Slot)));
         if (!p) return nullptr;
-        for (UINT32 i = 0; i < cap; i++) p[i] = { 1u, S_OK };
         DsStatusArray *sa = new (std::nothrow) DsStatusArray(p, cap);
         if (!sa) { free(p); return nullptr; }
         return sa;
@@ -919,13 +916,13 @@ public:
     bool WINAPI IsComplete(UINT32 index) override
     {
         if (index >= cap_) return false;
-        return __atomic_load_n(&slots_[index].complete, __ATOMIC_ACQUIRE) != 0;
+        return __atomic_load_n(&slots_[index].pending, __ATOMIC_ACQUIRE) == 0;
     }
 
     HRESULT WINAPI GetHResult(UINT32 index) override
     {
         if (index >= cap_) return E_DS_INDEX_BOUND;
-        if (!__atomic_load_n(&slots_[index].complete, __ATOMIC_ACQUIRE)) return E_DS_PENDING;
+        if (__atomic_load_n(&slots_[index].pending, __ATOMIC_ACQUIRE) != 0) return E_DS_PENDING;
         return __atomic_load_n(&slots_[index].hr, __ATOMIC_ACQUIRE);
     }
 
@@ -935,14 +932,14 @@ public:
     {
         if (index >= cap_) return;
         __atomic_store_n(&slots_[index].hr, S_OK, __ATOMIC_RELAXED);
-        __atomic_store_n(&slots_[index].complete, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&slots_[index].pending, 1u, __ATOMIC_RELEASE);
     }
 
     void complete(UINT32 index, HRESULT hr)
     {
         if (index >= cap_) return;
         __atomic_store_n(&slots_[index].hr, hr, __ATOMIC_RELAXED);
-        __atomic_store_n(&slots_[index].complete, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&slots_[index].pending, 0u, __ATOMIC_RELEASE);
     }
 };
 
@@ -1141,7 +1138,7 @@ public:
         if (numResults == 0) return S_OK;
         if (!tt_probe_read_array(results, numResults, sizeof(*results))) return E_POINTER;
 
-        DSTORAGE_CUSTOM_DECOMPRESSION_RESULT chunk[256];
+        DSTORAGE_CUSTOM_DECOMPRESSION_RESULT chunk[64];
         for (UINT32 off = 0; off < numResults; ) {
             UINT32 take = std::min<UINT32>(numResults - off, (UINT32)(sizeof(chunk) / sizeof(chunk[0])));
             if (!tt_peek_copy(chunk, results + off, (size_t)take * sizeof(*results))) return E_POINTER;
@@ -1562,14 +1559,18 @@ public:
         uint64_t total_subs = (uint64_t)mips * arr;
         if (first_sub >= total_subs) return E_INVALIDARG;
         uint64_t count64 = total_subs - first_sub;
-        if (count64 == 0 || count64 > 65536u) return E_INVALIDARG;
+        if (count64 == 0 || count64 > UINT32_MAX) return E_INVALIDARG;
         uint32_t count = (uint32_t)count64;
 
         if (!dev_ || !tt_probe_com_iface(dev_, 39, true)) return E_FAIL;
-        size_t fps_sz = (size_t)count * sizeof(DS_D3D12_PLACED_FOOTPRINT);
-        size_t rbytes_sz = (size_t)count * sizeof(uint64_t);
-        size_t rows_sz = (size_t)count * sizeof(UINT32);
-        void *gbuf = tt_heap_alloc(fps_sz + rbytes_sz + rows_sz, true);
+        size_t fps_sz = 0, rbytes_sz = 0, rows_sz = 0, gbuf_sz = 0;
+        if (!tt::checked_mul((size_t)count, sizeof(DS_D3D12_PLACED_FOOTPRINT), &fps_sz) ||
+            !tt::checked_mul((size_t)count, sizeof(uint64_t), &rbytes_sz) ||
+            !tt::checked_mul((size_t)count, sizeof(UINT32), &rows_sz) ||
+            !tt::checked_add(fps_sz, rbytes_sz, &gbuf_sz) ||
+            !tt::checked_add(gbuf_sz, rows_sz, &gbuf_sz))
+            return E_OUTOFMEMORY;
+        void *gbuf = tt_heap_alloc(gbuf_sz, true);
         if (!gbuf) return E_OUTOFMEMORY;
         tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free);
         auto *fps = static_cast<DS_D3D12_PLACED_FOOTPRINT *>(gbuf);

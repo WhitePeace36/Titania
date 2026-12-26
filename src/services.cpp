@@ -29,6 +29,7 @@
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
 #include "util/code_ptr.h"
+#include "util/try_alloc.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <dirent.h>
 #include <fcntl.h>
@@ -542,10 +543,14 @@ std::string args_path(const std::string &n) { return valid_svc_filename(n) ? dir
 /* a standard service's stored descriptor (SetServiceObjectSecurity; it has no .conf), as the SCM's scm.sd */
 std::string sd_path(const std::string &n) { return valid_svc_filename(n) ? dir() + "/" + lower(n) + ".sd" : std::string(); }
 /* 0, or the Windows error (a full disk: ERROR_DISK_FULL), the old file untouched */
-DWORD write_atomic(const std::string &path, const std::string &data)
+DWORD write_atomic(const std::string &path, const void *data, size_t len)
 {
     if (path.empty()) return ERROR_INVALID_NAME_;
-    return in_dir([&] { return tt_write_file_atomic(path.c_str(), data.data(), data.size(), 0644, false) ? 0 : -1; }) ? tt_errno_to_win(errno) : 0;
+    return in_dir([&] { return tt_write_file_atomic(path.c_str(), data, len, 0644, false) ? 0 : -1; }) ? tt_errno_to_win(errno) : 0;
+}
+DWORD write_atomic(const std::string &path, const std::string &data)
+{
+    return write_atomic(path, data.data(), data.size());
 }
 /* test hooks from the Windows environment: TITANIA_TEST_SCM_TAG, the tag ControlService sends (tests/services.c peer), and
  * TITANIA_TEST_SCM_TIMEOUT, the ms for 30 s in answer_ms */
@@ -750,7 +755,7 @@ struct dir_watch {
         if (fd < 0) ms = ms < 0 || ms > 50 ? 50 : ms;   /* no inotify instance left (128 per user by default): look 20 times a second */
         else more.push_back({ fd, POLLIN, 0 });
         int r = tt_poll_eintr(more.data(), (nfds_t)more.size(), ms);
-        alignas(inotify_event) char ev[4096];
+        alignas(inotify_event) char ev[1024];
         while (fd >= 0 && tt_read_some_fd(fd, ev, sizeof ev) > 0) {}
         return r != 0 || fd < 0;
     }
@@ -1001,9 +1006,12 @@ bool registry_overlay(const std::string &name, config &c, DWORD *reg_start, bool
         DWORD ty = 0, cb = 0;
         LONG r = rqv(k, vn, nullptr, &ty, nullptr, &cb);
         if (r == ERROR_FILE_NOT_FOUND) { if (clear_if_absent) dst.clear(); return; }
-        if (r || (ty != 1 && ty != 2) || cb > (1u << 20)) return;
-        std::vector<WCHAR> w(cb / 2 + 2, 0);
-        if (!rqv(k, vn, nullptr, &ty, (BYTE *)w.data(), &cb)) dst = w8(w.data());
+        if (r || (ty != 1 && ty != 2)) return;
+        size_t wlen = (size_t)cb / 2 + 2;
+        if (wlen > SIZE_MAX / sizeof(WCHAR)) return;
+        tt::Malloc<WCHAR> w((WCHAR *)calloc(wlen, sizeof(WCHAR)));
+        if (!w) return;
+        if (!rqv(k, vn, nullptr, &ty, (BYTE *)w.get(), &cb)) dst = w8(w.get());
     };
     auto read_dw = [&](const WCHAR *vn, DWORD &dst) {
         DWORD ty = 0, v = 0, cb = 4;
@@ -1274,7 +1282,7 @@ std::vector<BYTE> sddl_bytes(const char *sddl)
 std::string read_text(const std::string &path)
 {
     std::string h;
-    if (FILE *f = fopen(path.c_str(), "re")) { char b[4096]; size_t n; while ((n = fread(b, 1, sizeof b, f)) > 0) h.append(b, n); fclose(f); }
+    if (FILE *f = fopen(path.c_str(), "re")) { char b[1024]; size_t n; while ((n = fread(b, 1, sizeof b, f)) > 0) h.append(b, n); fclose(f); }
     while (!h.empty() && (h.back() == '\n' || h.back() == ' ')) h.pop_back();
     return h;
 }
@@ -2108,9 +2116,10 @@ static int spawn_host_exec(const char *host_cmd, const std::vector<std::string> 
         } else {
             extern std::string tt_runtime_dir();
             std::string own = tt_runtime_dir() + "/titania";
-            char rp[PATH_MAX];
-            if (own.size() > 8 && !access(own.c_str(), X_OK) && realpath(own.c_str(), rp))
-                ev.push_back(std::string("TITANIA32=") + rp);
+            if (own.size() > 8 && !access(own.c_str(), X_OK)) {
+                tt::Malloc<char> rp(realpath(own.c_str(), nullptr));
+                if (rp) ev.push_back(std::string("TITANIA32=") + rp.get());
+            }
         }
     }
     ev.push_back(std::string("TITANIA_PREFIX=") + tt_prefix);
@@ -2157,7 +2166,7 @@ static void reap_later(pid_t pid)
     if (pthread_create(&th, &pa, reaper, (void *)(intptr_t)pid)) TT_TRACE("service host %d: no reaper thread\n", (int)pid);
     pthread_attr_destroy(&pa);
 }
-bool tt_service_demand_start(const char *name, const std::vector<std::string> &args, bool (*running)(void), bool wait)
+static bool demand_start_raw(const char *name, const char *args_data, size_t args_len, bool (*running)(void), bool wait)
 {
     int b = find_builtin(name);
     if (b < 0 || !builtins[b].host) return false;
@@ -2167,12 +2176,10 @@ bool tt_service_demand_start(const char *name, const std::vector<std::string> &a
      * nobody waits longer than for its start below; bug: for good) */
     if ((wait ? lfk.lock_for(LOCK_EX, (unsigned)answer_ms()) : lfk.lock(LOCK_EX | LOCK_NB)) != 0) return !wait || running();
     if (running()) return true;
-    std::string a;
-    for (const std::string &x : args) a += escape(x) + '\n';
     status st; st.type = builtins[b].type; st.state = SVC_START_PENDING; st.wait = 30000; st.pid = (DWORD)getpid(); st.connected = STARTING;
     /* before the process runs: from then on the file is the service's (bug: written afterwards, over its "running") */
-    if (a.empty()) unlink(args_path(name).c_str());
-    else if (write_atomic(args_path(name), a)) return false;
+    if (!args_len) unlink(args_path(name).c_str());
+    else if (write_atomic(args_path(name), args_data, args_len)) return false;
     (void)write_status(builtins[b].name, st);   /* (a full disk: it starts all the same) */
     dir_watch w;
     pid_t pid;
@@ -2209,6 +2216,12 @@ bool tt_service_demand_start(const char *name, const std::vector<std::string> &a
     lfk.close();
     if (pid) reap_later(pid);
     return ok;
+}
+bool tt_service_demand_start(const char *name, const std::vector<std::string> &args, bool (*running)(void), bool wait)
+{
+    std::string a;
+    for (const std::string &x : args) a += escape(x) + '\n';
+    return demand_start_raw(name, a.data(), a.size(), running, wait);
 }
 /* The standard services that always run live in real svchost.exe processes, one per svchost group, its command line the
  * group's ImagePath (Windows' grouped hosts): the PID a service's status reports is a process whose
@@ -2694,7 +2707,7 @@ bool tt_services_session_alive(void)
  * process that ended before it called StartServiceCtrlDispatcher is a failed start, not a failure.
  * SC_ACTION_REBOOT never touches the computer: refused and logged, as InitiateSystemShutdown is (security_access.cpp).
  * shortcut: the counts live as long as services.exe (a session, not a boot), keep them in a file if a program needs it. */
-static BOOL start_service(HANDLE h, const std::vector<std::string> &args);
+static BOOL start_service(HANDLE h, const char *args_data = nullptr, size_t args_len = 0);
 static WINAPI BOOL tt_ControlService(HANDLE h, DWORD code, DWORD *st);
 static bool runs_svchost(const std::string &cmd);
 struct parsed_trigger { DWORD type, action; bool has_subtype; guid_ subtype; };
@@ -2815,7 +2828,7 @@ struct failure_watch {
         } else {   /* a restart or trigger start; not when somebody started it meanwhile, disabled or deleted it */
             tt_scm_system = true;
             HANDLE scm = open_scm(1 /* SC_MANAGER_CONNECT */), h = scm ? open_service(scm, j->name, 0x14 /* SERVICE_START | SERVICE_QUERY_STATUS */) : nullptr;
-            BOOL ok = h && start_service(h, {});
+            BOOL ok = h && start_service(h);
             TT_TRACE("service %s: started by services.exe: %s (error %u)\n", j->name.c_str(), ok ? "yes" : "no", ok ? 0 : tt_get_last_error());
             if (h) tt_CloseServiceHandle(h);
             if (scm) tt_CloseServiceHandle(scm);
@@ -2868,7 +2881,7 @@ struct failure_watch {
         }
         bool rtnl_changed = false;
         if (rtnl_fd >= 0) {
-            char nb[4096];
+            char nb[512];
             for (;;) {
                 ssize_t r = recv(rtnl_fd, nb, sizeof nb, MSG_DONTWAIT);
                 if (r > 0) { rtnl_changed = true; continue; }
@@ -3148,7 +3161,7 @@ static DWORD start_dependencies(const std::string &name, const std::string &deps
         if (find_builtin(d) < 0 && (!load_config(d, x) || is_driver_type(x.type) || runs_svchost(x.binary))) return true;
         dir_watch w;
         HANDLE h = open_service(scm, d, 0x14 /* SERVICE_START | SERVICE_QUERY_STATUS */);
-        bool ok = h && (start_service(h, {}) || tt_get_last_error() == ERROR_SERVICE_ALREADY_RUNNING);
+        bool ok = h && (start_service(h) || tt_get_last_error() == ERROR_SERVICE_ALREADY_RUNNING);
         if (h) tt_CloseServiceHandle(h);
         if (!ok || find_builtin(d) >= 0) return ok;
         status s;   /* as long as it reports progress: 30 s for a step */
@@ -3175,7 +3188,7 @@ static DWORD start_dependencies(const std::string &name, const std::string &deps
     return err;
 }
 static bool host_running(int b) { return !strcasecmp(builtins[b].name, "Schedule") && sched_running(); }
-static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
+static BOOL start_service(HANDLE h, const char *args_data, size_t args_len)
 {
     svc_handle s; view v;
     if (!service_of(h, s) || !view_of(s, v)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -3183,7 +3196,7 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
     if (v.deleted) { tt_set_last_error(ERROR_SERVICE_DISABLED); return FALSE; }   /* (not 1072, and in every state: Windows 26100, run 24, q1440.del.*) */
     if (s.builtin >= 0 && builtins[s.builtin].host) {   /* it really starts (Low: StartService("Schedule") only marked it) */
         if (host_running(s.builtin)) { tt_set_last_error(ERROR_SERVICE_ALREADY_RUNNING); return FALSE; }
-        if (tt_service_demand_start(builtins[s.builtin].name, args, sched_running, true)) return TRUE;
+        if (demand_start_raw(builtins[s.builtin].name, args_data, args_len, sched_running, true)) return TRUE;
         tt_set_last_error(ERROR_SERVICE_NEVER_STARTED);
         return FALSE;
     }
@@ -3233,11 +3246,9 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
         }
         v.binary = c.binary; v.type = c.type; st.type = c.type;   /* (changed while this waited for the lock or for what it depends on) */
         remove_socket(v.name, raw_status(v.name));   /* a crashed instance's */
-        std::string a;
-        for (const std::string &x : args) a += escape(x) + '\n';
         DWORD err = 0;
-        if (a.empty()) unlink(args_path(v.name).c_str());
-        else err = write_atomic(args_path(v.name), a);
+        if (!args_len) unlink(args_path(v.name).c_str());
+        else err = write_atomic(args_path(v.name), args_data, args_len);
         /* SCM-6 (Win11 RUN24 HC 1): SERVICE_WIN32_SHARE_PROCESS joins an already-running dispatcher with identical ImagePath */
         if (!err && (v.type & 0x20u) && !(v.type & 0x10u) && !v.binary.empty()) {
             std::string want_cmd = system_expand(v.binary);
@@ -3370,39 +3381,41 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
 }
 static WINAPI BOOL tt_StartServiceW(HANDLE h, DWORD argc, const WCHAR **argv)
 {
-    constexpr DWORD MAX_SVC_ARGC = 4096;
-    if (argc > MAX_SVC_ARGC) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::vector<std::string> a;
+    tt::TryBuf packed;
     if (argc && argv) {
-        if (!tt_mem_readable(argv, (size_t)argc * sizeof(argv[0]))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
-        a.reserve(argc);
+        if (!tt_probe_read_array(argv, argc, sizeof(argv[0]))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
         for (DWORD i = 0; i < argc; i++) {
             const WCHAR *p = nullptr;
             tt_read_once(p, &argv[i]);
-            std::string s;
-            if (!probe_w8(p, s, true)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
-            a.push_back(std::move(s));
+            if (p) {
+                std::string s;
+                if (!probe_w8(p, s, false)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+                std::string esc = escape(s);
+                if (!packed.append(esc.data(), esc.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            }
+            if (!packed.append("\n", 1)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         }
     }
-    return start_service(h, a);
+    return start_service(h, packed.data(), packed.size());
 }
 static WINAPI BOOL tt_StartServiceA(HANDLE h, DWORD argc, const char **argv)
 {
-    constexpr DWORD MAX_SVC_ARGC = 4096;
-    if (argc > MAX_SVC_ARGC) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::vector<std::string> a;
+    tt::TryBuf packed;
     if (argc && argv) {
-        if (!tt_mem_readable(argv, (size_t)argc * sizeof(argv[0]))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
-        a.reserve(argc);
+        if (!tt_probe_read_array(argv, argc, sizeof(argv[0]))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
         for (DWORD i = 0; i < argc; i++) {
             const char *p = nullptr;
             tt_read_once(p, &argv[i]);
-            std::string s;
-            if (!probe_a8(p, s, true)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
-            a.push_back(std::move(s));
+            if (p) {
+                std::string s;
+                if (!probe_a8(p, s, false)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+                std::string esc = escape(s);
+                if (!packed.append(esc.data(), esc.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            }
+            if (!packed.append("\n", 1)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         }
     }
-    return start_service(h, a);
+    return start_service(h, packed.data(), packed.size());
 }
 /* the right a control needs (SERVICE_STOP, _PAUSE_CONTINUE, _INTERROGATE, _USER_DEFINED_CONTROL); 0: a control
  * no caller may send (SHUTDOWN, PRESHUTDOWN and the others only the SCM sends; 11..127, above 255):
@@ -3548,7 +3561,7 @@ static bool autostart(const std::string &name, std::map<std::string, int> &mark,
         if (runs_svchost(c.binary)) ok = false;
         else {
             HANDLE h = open_service(scm, c.name, 0x14 /* SERVICE_START | SERVICE_QUERY_STATUS */);
-            ok = h && start_service(h, {});
+            ok = h && start_service(h);
             if (h) tt_CloseServiceHandle(h);
             /* dependents start once it runs (start_service returns when its dispatcher has connected) */
             dir_watch w;
@@ -3801,7 +3814,7 @@ static WINAPI BOOL tt_EnumServicesStatusExW(HANDLE scm, int level, DWORD type, D
 {
     if (level != 0 /* SC_ENUM_PROCESS_INFO */) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
     size_t glen = 0;
-    if (group && !tt_safe_cwcsnlen(group, 4096, &glen)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+    if (group && !tt_safe_cwcsnlen(group, 32768, &glen)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
     std::string g = w8(group);
     return enum_services<WCHAR>(scm, true, level, type, state, buf, size, need, count, resume, group ? &g : nullptr);
 }
@@ -3809,7 +3822,7 @@ static WINAPI BOOL tt_EnumServicesStatusExA(HANDLE scm, int level, DWORD type, D
 {
     if (level != 0 /* SC_ENUM_PROCESS_INFO */) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
     size_t glen = 0;
-    if (group && !tt_safe_cstrnlen(group, 4096, &glen)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+    if (group && !tt_safe_cstrnlen(group, 32768, &glen)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
     std::string g = group_a(group);
     return enum_services<char>(scm, true, level, type, state, buf, size, need, count, resume, group ? &g : nullptr);
 }
@@ -3926,7 +3939,8 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
     const char *me_c = tt_service_name ? tt_service_name : "";
     if (!*me_c || !table) { tt_set_last_error(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT); return FALSE; }   /* not started by the SCM */
     std::vector<std::pair<std::string, void *>> entries;
-    for (size_t idx = 0; idx < 1024; idx++) {
+    for (size_t idx = 0;; idx++) {
+        if (idx > (SIZE_MAX - (uintptr_t)table) / sizeof(*table)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
         const table_entry<C> *e = table + idx;
         if (!tt_mem_readable(e, sizeof(*e))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
         table_entry<C> snap;
@@ -4118,25 +4132,25 @@ static void *register_handler(const std::string &name, handler_ex hex, handler_p
 static WINAPI void *tt_RegisterServiceCtrlHandlerExW(const WCHAR *n, handler_ex h, void *ctx)
 {
     size_t nl = 0;
-    if (n && !tt_safe_cwcsnlen(n, 4096, &nl)) { tt_set_last_error(0xC0000005u); return nullptr; }
+    if (n && !tt_safe_cwcsnlen(n, 32768, &nl)) { tt_set_last_error(0xC0000005u); return nullptr; }
     return register_handler(w8(n), h, nullptr, ctx);
 }
 static WINAPI void *tt_RegisterServiceCtrlHandlerExA(const char *n, handler_ex h, void *ctx)
 {
     size_t nl = 0;
-    if (n && !tt_safe_cstrnlen(n, 4096, &nl)) { tt_set_last_error(0xC0000005u); return nullptr; }
+    if (n && !tt_safe_cstrnlen(n, 32768, &nl)) { tt_set_last_error(0xC0000005u); return nullptr; }
     return register_handler(a8(n), h, nullptr, ctx);
 }
 static WINAPI void *tt_RegisterServiceCtrlHandlerW(const WCHAR *n, handler_plain h)
 {
     size_t nl = 0;
-    if (n && !tt_safe_cwcsnlen(n, 4096, &nl)) { tt_set_last_error(0xC0000005u); return nullptr; }
+    if (n && !tt_safe_cwcsnlen(n, 32768, &nl)) { tt_set_last_error(0xC0000005u); return nullptr; }
     return register_handler(w8(n), nullptr, h, nullptr);
 }
 static WINAPI void *tt_RegisterServiceCtrlHandlerA(const char *n, handler_plain h)
 {
     size_t nl = 0;
-    if (n && !tt_safe_cstrnlen(n, 4096, &nl)) { tt_set_last_error(0xC0000005u); return nullptr; }
+    if (n && !tt_safe_cstrnlen(n, 32768, &nl)) { tt_set_last_error(0xC0000005u); return nullptr; }
     return register_handler(a8(n), nullptr, h, nullptr);
 }
 static running *find_active_running(void *h)

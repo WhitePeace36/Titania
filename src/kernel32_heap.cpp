@@ -5,6 +5,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_raise.h"
 #include "util/k32_alloc.h"
+#include "util/plain_lock.h"
 #include "util/proc_numbers.h"
 #include "util/unwind_undo.h"
 #include "util/wow64_mirror.h"
@@ -770,13 +771,14 @@ static __attribute__((noinline, cold)) void xh_commit_undo(void *p)
     if (!pin) return;
     xheap *h = NULL;
     bool destroyed = false;
-    pthread_mutex_lock(&xh_pin_lock);
-    for (xh_commit_pin **pp = &xh_pins_head; *pp; pp = &(*pp)->next) {
-        if (*pp == pin) { *pp = pin->next; break; }
+    {
+        tt::PlainLock plk(xh_pin_lock);
+        for (xh_commit_pin **pp = &xh_pins_head; *pp; pp = &(*pp)->next) {
+            if (*pp == pin) { *pp = pin->next; break; }
+        }
+        h = pin->h;
+        destroyed = pin->destroyed;
     }
-    h = pin->h;
-    destroyed = pin->destroyed;
-    pthread_mutex_unlock(&xh_pin_lock);
     free(pin);
     if (!destroyed && h) xh_offlock_leave(h);
 }
@@ -1022,27 +1024,30 @@ static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held)
             bool destroyed = false;
             {
                 tt::UnwindUndo undo(nullptr, xh_commit_undo, true);
-                pthread_mutex_lock(&xh_pin_lock);
-                pin->h = h;
-                pin->tid = pthread_self();
-                pin->next = xh_pins_head;
-                xh_pins_head = pin;
-                undo.held(pin);
-                pthread_mutex_unlock(&xh_pin_lock);
+                {
+                    tt::PlainLock plk(xh_pin_lock);
+                    pin->h = h;
+                    pin->tid = pthread_self();
+                    pin->next = xh_pins_head;
+                    xh_pins_head = pin;
+                    undo.held(pin);
+                }
                 tt_nosuspend_leave();
                 if (tt_code_callable((const void *)fn)) {
                     tt::AppCall app;
                     cst = fn((void *)h, &addr, &csz);
                 }
                 undo.back();
-                pthread_mutex_lock(&xh_pin_lock);
-                undo.end();
-                for (xh_commit_pin **pp = &xh_pins_head; *pp; pp = &(*pp)->next) {
-                    if (*pp == pin) { *pp = pin->next; break; }
+                tt_nosuspend_enter();
+                {
+                    tt::PlainLock plk(xh_pin_lock);
+                    undo.end();
+                    for (xh_commit_pin **pp = &xh_pins_head; *pp; pp = &(*pp)->next) {
+                        if (*pp == pin) { *pp = pin->next; break; }
+                    }
+                    destroyed = pin->destroyed;
                 }
-                destroyed = pin->destroyed;
-                if (!destroyed) tt_nosuspend_enter();
-                pthread_mutex_unlock(&xh_pin_lock);
+                if (destroyed) tt_nosuspend_leave();
             }
             free(pin);
             if (destroyed) {
@@ -4499,18 +4504,28 @@ static WINAPI DWORD tt_GetProcessHeaps(DWORD n, HANDLE *hs)
 {
     HANDLE ph = (HANDLE)process_heap();
     HANDLE stack_buf[64];
-    std::vector<HANDLE> dyn_buf;
+    HANDLE *dyn_raw = nullptr;
     HANDLE *buf = stack_buf;
     DWORD total = 0, copied = 0;
     pthread_mutex_lock(&heaps_lock);
     total = 1;
     for (xheap *x = heaps_first; x; x = x->next_heap) total++;
     if (hs && total <= n) {
-        if (total > 64) { dyn_buf.resize(total); buf = dyn_buf.data(); }
+        if (total > 64) {
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)total, sizeof(HANDLE), &bytes) ||
+                !(dyn_raw = (HANDLE *)malloc(bytes))) {
+                pthread_mutex_unlock(&heaps_lock);
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return 0;
+            }
+            buf = dyn_raw;
+        }
         buf[copied++] = ph;
         for (xheap *x = heaps_first; x; x = x->next_heap) buf[copied++] = (HANDLE)x;
     }
     pthread_mutex_unlock(&heaps_lock);
+    tt::Malloc<HANDLE> dyn_guard(dyn_raw);
     if (copied) {
         NTSTATUS pst = 0;
         size_t bytes = (size_t)copied * sizeof(HANDLE);
