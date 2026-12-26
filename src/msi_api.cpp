@@ -595,10 +595,6 @@ std::shared_ptr<Blob> make_fd_blob(int fd, uint64_t fsz)
 {
     Blob *raw = new (std::nothrow) Blob();
     if (!raw) return nullptr;
-    {
-        tt::ScopedLock l(g_fd_blobs_lock);
-        g_fd_blobs[raw] = FdBlobInfo{ fd, fsz };
-    }
     auto sp = tt::try_wrap_shared<Blob>(raw, [](Blob *p) {
         int close_fd = -1;
         {
@@ -612,11 +608,10 @@ std::shared_ptr<Blob> make_fd_blob(int fd, uint64_t fsz)
         if (close_fd >= 0) close(close_fd);
         delete p;
     });
-    if (!sp) {
+    if (!sp) return nullptr;
+    {
         tt::ScopedLock l(g_fd_blobs_lock);
-        g_fd_blobs.erase(raw);
-        delete raw;
-        return nullptr;
+        g_fd_blobs[raw] = FdBlobInfo{ fd, fsz };
     }
     return sp;
 }
