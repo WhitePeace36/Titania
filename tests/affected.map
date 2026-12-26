@@ -16129,3 +16129,13 @@ src/avifil32.cpp                     ^test_p133_clipsvc_1440\b
 src/dmusic.cpp                       ^test_p133_clipsvc_1440\b
 src/msi_package.cpp                  ^test_p133_clipsvc_1440\b
 tests/test_p133_clipsvc_1440.c       ^test_p133_clipsvc_1440\b
+# test_alim_olexml_1440: Wave 1440 Artificial Limits removal (SIB-ALIM-14/16/17/19)
+src/ole32_ole1.cpp                   ^test_alim_olexml_1440\b
+src/ole32_propset.cpp                ^test_alim_olexml_1440\b
+src/combase_ext.cpp                  ^test_alim_olexml_1440\b
+src/xmllite.cpp                      ^test_alim_olexml_1440\b
+src/odbc32.cpp                       ^test_alim_olexml_1440\b
+src/winmm_wave.cpp                   ^test_alim_olexml_1440\b
+src/combase_internal_ext.cpp         ^test_alim_olexml_1440\b
+src/ws2_32_ws1.cpp                   ^test_alim_olexml_1440\b
+tests/test_alim_olexml_1440.c        ^test_alim_olexml_1440\b

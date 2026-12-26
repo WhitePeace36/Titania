@@ -18,6 +18,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
+#include "util/peek_len.h"
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -76,7 +77,6 @@ enum : DWORD { PID_DICTIONARY = 0, PID_CODEPAGE = 1, PID_FIRST_USABLE = 2, PID_L
 enum : ULONG { PRSPEC_LPWSTR = 0, PRSPEC_PROPID = 1 };
 enum : USHORT { VT_FILETIME_ = 64, VT_CF_ = 71, VT_STREAM_ = 66, VT_STORAGE_ = 67, VT_VERSIONED_STREAM_ = 73 };
 constexpr UINT CP_UNICODE = 1200;
-constexpr size_t MAX_SET = 64u << 20;   /* a property set stream larger than this is refused (no huge allocations) */
 
 } // namespace
 
@@ -288,20 +288,21 @@ bool elem_probe_readable(USHORT vt, const void *s, int depth = 0)
     case VT_LPSTR: {
         const char *x = *(char *const *)s;
         size_t n = 0;
-        return !x || tt_safe_cstrnlen(x, 0x100000, &n);
+        return !x || tt_peek_len(x, &n);
     }
     case VT_LPWSTR: {
         const WCHAR *x = *(WCHAR *const *)s;
         size_t n = 0;
-        return !x || tt_safe_cwcsnlen(x, 0x100000, &n);
+        return !x || tt_peek_len(x, &n);
     }
     case VT_BSTR: {
         const WCHAR *x = *(WCHAR *const *)s;
         if (!x) return true;
         if ((uintptr_t)x < 4 || !tt_mem_readable((const BYTE *)x - 4, 4)) return false;
         UINT blen = bstr_len(x);
-        if (blen > 0x100000u) return false;
-        return !blen || tt_mem_readable(x, (size_t)blen * sizeof(WCHAR));
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)blen, sizeof(WCHAR), &bytes)) return false;
+        return !blen || tt_mem_readable(x, bytes);
     }
     case VT_CF_: {
         const CLIPDATA_ *c = (const CLIPDATA_ *)s;
@@ -934,19 +935,26 @@ public:
         HRESULT hr;
         { tt::CallOut app; hr = stm->Stat(&st, STATFLAG_NONAME); }
         if (hr < 0) return hr;
-        if (st.cbSize > MAX_SET) return cfb::STG_E_INSUFFICIENTMEMORY;
+        if (st.cbSize > (uint64_t)SIZE_MAX) return cfb::STG_E_INSUFFICIENTMEMORY;
         size_t cap = (size_t)st.cbSize;
         uint8_t *d = cap ? (uint8_t *)tt_heap_alloc(cap, false) : nullptr;
         if (cap && !d) return cfb::STG_E_INSUFFICIENTMEMORY;
         tt::UnwindUndo d_u(d, tt_heap_free, false);
-        ULONG got = 0;
+        size_t got = 0;
         {
             tt::CallOut app;
             hr = stm->Seek(0, 0, nullptr);
-            if (hr >= 0 && cap) hr = stm->Read(d, (ULONG)cap, &got);
+            while (hr >= 0 && got < cap) {
+                size_t rem = cap - got;
+                ULONG want = rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : (ULONG)rem;
+                ULONG chunk = 0;
+                hr = stm->Read(d + got, want, &chunk);
+                if (hr < 0 || !chunk) break;
+                if (chunk > want) chunk = want;
+                got += chunk;
+            }
         }
         if (hr < 0) { d_u.end(); tt_heap_free(d); return hr; }
-        if (got > cap) got = (ULONG)cap;
         std::vector<Section> secs;
         hr = parse_stream(d, got, secs, &clsid, &osver);
         d_u.end();
@@ -1091,7 +1099,7 @@ public:
             bool grow = have_stat && st.cbSize < out_sz;
             bool have_was = false;
             hr = stm->Seek(0, 0, nullptr);
-            if (hr >= 0 && have_stat && st.cbSize <= MAX_SET) {
+            if (hr >= 0 && have_stat && st.cbSize <= (uint64_t)SIZE_MAX) {
                 if (st.cbSize == 0) {
                     have_was = true;
                 } else {
@@ -1099,11 +1107,13 @@ public:
                     was = (uint8_t *)tt_heap_alloc(was_sz, false);
                     if (was) {
                         was_u.held(was);
-                        ULONG got = 0;
+                        size_t got = 0;
                         while (got < was_sz) {
+                            size_t rem = was_sz - got;
+                            ULONG want = rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : (ULONG)rem;
                             ULONG chunk = 0;
-                            HRESULT rhr = stm->Read(was + got, (ULONG)(was_sz - got), &chunk);
-                            if (rhr < 0 || !chunk || chunk > was_sz - got) break;
+                            HRESULT rhr = stm->Read(was + got, want, &chunk);
+                            if (rhr < 0 || !chunk || chunk > want) break;
                             got += chunk;
                         }
                         have_was = (got == was_sz);
@@ -1133,9 +1143,17 @@ public:
     }
     HRESULT put(const uint8_t *p, size_t n)
     {
-        ULONG w = 0;
-        HRESULT hr = n ? stm->Write(p, (ULONG)n, &w) : S_OK;
-        return hr >= 0 && w < n ? cfb::STG_E_MEDIUMFULL : hr;
+        size_t off = 0;
+        while (off < n) {
+            size_t rem = n - off;
+            ULONG want = rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : (ULONG)rem;
+            ULONG w = 0;
+            HRESULT hr = stm->Write(p + off, want, &w);
+            if (hr < 0) return hr;
+            if (w < want) return cfb::STG_E_MEDIUMFULL;
+            off += w;
+        }
+        return S_OK;
     }
     HRESULT changed()
     {
@@ -1150,7 +1168,6 @@ public:
     };
     static HRESULT stage_specs(ULONG n, const PROPSPEC_ *spec, std::vector<StagedSpec> &out)
     {
-        if (n > 0x100000u) return E_OUTOFMEMORY;
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)n, sizeof(PROPSPEC_), &bytes) || !tt_mem_readable(spec, bytes))
             return E_POINTER;
@@ -1163,10 +1180,10 @@ public:
                 out[i].propid = ps.propid;
             } else if (ps.ulKind == PRSPEC_LPWSTR && ps.lpwstr) {
                 size_t wlen = 0;
-                if (!tt_safe_cwcsnlen(ps.lpwstr, 0x10000, &wlen)) return E_POINTER;
+                if (!tt_peek_len(ps.lpwstr, &wlen)) return E_POINTER;
                 out[i].has_name = true;
                 out[i].name.resize(wlen);
-                for (size_t k = 0; k < wlen; k++) out[i].name[k] = (char16_t)ps.lpwstr[k];
+                if (wlen && !tt_peek_copy(&out[i].name[0], ps.lpwstr, wlen * sizeof(WCHAR))) return E_POINTER;
             }
         }
         return S_OK;
@@ -1184,7 +1201,6 @@ public:
     {
         if (!n) return S_FALSE;
         if (!spec || !out) return E_INVALIDARG;
-        if (n > 0x100000u) return E_OUTOFMEMORY;
         size_t ob = 0;
         if (!tt::checked_mul((size_t)n, sizeof(PV), &ob) || !tt_mem_writable(out, ob)) return E_POINTER;
         std::vector<StagedSpec> specs;
@@ -1261,7 +1277,6 @@ public:
     {
         if (!n) return S_OK;
         if (!spec || !in) return E_INVALIDARG;
-        if (n > 0x100000u) return E_OUTOFMEMORY;
         size_t ib = 0;
         if (!tt::checked_mul((size_t)n, sizeof(PV), &ib) || !tt_mem_readable(in, ib)) return E_POINTER;
         AddRef();
@@ -1387,7 +1402,6 @@ public:
     {
         if (!n) return S_FALSE;
         if (!ids || !out) return E_INVALIDARG;
-        if (n > 0x100000u) return E_OUTOFMEMORY;
         size_t idb = 0, ob = 0;
         if (!tt::checked_mul((size_t)n, sizeof(ULONG), &idb) || !tt_mem_readable(ids, idb) ||
             !tt::checked_mul((size_t)n, sizeof(WCHAR *), &ob) || !tt_mem_writable(out, ob))
@@ -1413,7 +1427,6 @@ public:
     {
         if (!n) return S_OK;
         if (!ids || !nm) return E_INVALIDARG;
-        if (n > 0x100000u) return E_OUTOFMEMORY;
         size_t idb = 0, nmb = 0;
         if (!tt::checked_mul((size_t)n, sizeof(ULONG), &idb) || !tt_mem_readable(ids, idb) ||
             !tt::checked_mul((size_t)n, sizeof(WCHAR *), &nmb) || !tt_mem_readable(nm, nmb))
@@ -1425,10 +1438,10 @@ public:
             if (klist[i] == PID_DICTIONARY) continue;
             if (nm[i]) {
                 size_t wlen = 0;
-                if (!tt_safe_cwcsnlen(nm[i], 0x10000, &wlen)) return E_POINTER;
+                if (!tt_peek_len(nm[i], &wlen)) return E_POINTER;
                 has_nm[i] = true;
                 nlist[i].resize(wlen);
-                for (size_t k = 0; k < wlen; k++) nlist[i][k] = (char16_t)nm[i][k];
+                if (wlen && !tt_peek_copy(&nlist[i][0], nm[i], wlen * sizeof(WCHAR))) return E_POINTER;
             }
         }
         tt::CallLock l(&lock);
@@ -1447,7 +1460,6 @@ public:
     {
         if (!n) return S_OK;
         if (!ids) return E_INVALIDARG;
-        if (n > 0x100000u) return E_OUTOFMEMORY;
         size_t idb = 0;
         if (!tt::checked_mul((size_t)n, sizeof(ULONG), &idb) || !tt_mem_readable(ids, idb)) return E_POINTER;
         std::vector<ULONG> klist(ids, ids + n);

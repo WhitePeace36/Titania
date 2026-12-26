@@ -16,6 +16,7 @@
 #include "util/com_alloc.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include "util/win_id.h"
 #include "winrt.h"
 #include "com.h"
@@ -110,12 +111,17 @@ struct InterfaceList_ {
 
 struct IrotEntry {
     DWORD cookie;
-    std::vector<BYTE> key;
-    std::vector<BYTE> object;
-    std::vector<BYTE> moniker;
+    tt::TryBuf key;
+    tt::TryBuf object;
+    tt::TryBuf moniker;
     FILETIME_ time;
     DWORD flags;
 };
+
+static bool trybuf_eq(const tt::TryBuf &a, const void *b, size_t n)
+{
+    return a.size() == n && (!n || memcmp(a.data(), b, n) == 0);
+}
 
 pthread_mutex_t g_irot_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<IrotEntry> g_irot_entries;
@@ -123,13 +129,14 @@ DWORD g_irot_next_cookie = 1;
 
 uint32_t g_ro_error_flags = 0x4u; /* RO_ERROR_REPORTING_USESETERRORINFO */
 
-InterfaceData_ *alloc_iface_data(const std::vector<BYTE> &v)
+InterfaceData_ *alloc_iface_data(const tt::TryBuf &v)
 {
-    size_t sz = sizeof(ULONG) + (v.empty() ? 1 : v.size());
+    size_t sz = 0;
+    if (!tt::checked_add<size_t>(sizeof(ULONG), v.size() ? v.size() : 1u, &sz)) return nullptr;
     InterfaceData_ *d = (InterfaceData_ *)tt_CoTaskMemAlloc(sz);
     if (!d) return nullptr;
     d->ulCntData = (ULONG)v.size();
-    if (!v.empty()) memcpy(d->abData, v.data(), v.size());
+    if (v.size()) memcpy(d->abData, v.data(), v.size());
     return d;
 }
 
@@ -347,7 +354,7 @@ static void hstring_unmarshal_w(Wire &w, bool inproc, HSTRING *ph, bool wide)
         out = (HSTRING)(uintptr_t)raw;   /* the reference the marshaller took */
     } else {
         if (!w.get(bytes)) return;
-        if (bytes > (32u << 20) || (bytes & 1) || !w.need(bytes)) { w.fail(ndr::RPC_X_BAD_STUB_DATA); return; }
+        if ((bytes & 1) || !w.need(bytes)) { w.fail(ndr::RPC_X_BAD_STUB_DATA); return; }
         if (bytes && api<HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING *)>("combase", "WindowsCreateString")((const WCHAR *)w.p, bytes / 2, &out) < 0) {
             w.fail(ndr::RPC_S_OUT_OF_MEMORY);
             return;
@@ -620,16 +627,15 @@ static WINAPI HRESULT tt_InternalIrotRegister(const MonikerComparisonData_ *mk_d
     if (ft && !tt_mem_readable(ft, sizeof(*ft))) return E_INVALIDARG;
     if (ctxt_handle && !tt_mem_writable(ctxt_handle, sizeof(*ctxt_handle))) return E_INVALIDARG;
     ULONG klen = mk_data->ulCntData, olen = obj->ulCntData, mlen = mk->ulCntData;
-    if (klen > (4u << 20) || olen > (4u << 20) || mlen > (4u << 20))
-        return E_INVALIDARG;
     if ((klen && !tt_mem_readable(mk_data->abData, klen)) ||
         (olen && !tt_mem_readable(obj->abData, olen)) ||
         (mlen && !tt_mem_readable(mk->abData, mlen)))
         return E_INVALIDARG;
     IrotEntry e{};
-    e.key.assign(mk_data->abData, mk_data->abData + klen);
-    e.object.assign(obj->abData, obj->abData + olen);
-    e.moniker.assign(mk->abData, mk->abData + mlen);
+    if (!e.key.append(mk_data->abData, klen) ||
+        !e.object.append(obj->abData, olen) ||
+        !e.moniker.append(mk->abData, mlen))
+        return E_OUTOFMEMORY;
     if (ft) e.time = *ft;
     else api<void (WINAPI *)(FILETIME_ *)>("kernel32", "GetSystemTimeAsFileTime")(&e.time);
     e.flags = flags;
@@ -637,7 +643,7 @@ static WINAPI HRESULT tt_InternalIrotRegister(const MonikerComparisonData_ *mk_d
     DWORD ck = 0;
     {
         tt::ScopedLock l(g_irot_lock);
-        for (const auto &ex : g_irot_entries) if (ex.key == e.key) { dup = true; break; }
+        for (const auto &ex : g_irot_entries) if (trybuf_eq(ex.key, e.key.data(), e.key.size())) { dup = true; break; }
         ck = g_irot_next_cookie++;
         if (!ck) ck = g_irot_next_cookie++;
         e.cookie = ck;
@@ -703,12 +709,12 @@ static WINAPI HRESULT tt_InternalIrotIsRunning(const MonikerComparisonData_ *mk_
     if (tt_com_apartment() < 0) return E_NOTIMPL;
     if (!mk_data || !tt_mem_readable(mk_data, sizeof(ULONG))) return E_INVALIDARG;
     ULONG klen = mk_data->ulCntData;
-    if (klen > (4u << 20)) return E_INVALIDARG;
     if (klen && !tt_mem_readable(mk_data->abData, klen)) return E_INVALIDARG;
-    std::vector<BYTE> key(mk_data->abData, mk_data->abData + klen);
+    tt::TryBuf key;
+    if (!key.append(mk_data->abData, klen)) return E_OUTOFMEMORY;
     tt::ScopedLock l(g_irot_lock);
     for (const auto &e : g_irot_entries) {
-        if (e.key == key)
+        if (trybuf_eq(e.key, key.data(), key.size()))
             return S_OK;
     }
     return S_FALSE;
@@ -727,23 +733,24 @@ static WINAPI HRESULT tt_InternalIrotGetObject(const MonikerComparisonData_ *mk_
     }
     if (!tt_mem_readable(mk_data, sizeof(ULONG))) return E_INVALIDARG;
     ULONG klen = mk_data->ulCntData;
-    if (klen > (4u << 20)) return E_INVALIDARG;
     if (klen && !tt_mem_readable(mk_data->abData, klen)) return E_INVALIDARG;
-    std::vector<BYTE> key(mk_data->abData, mk_data->abData + klen);
-    std::vector<BYTE> data;
+    tt::TryBuf key;
+    if (!key.append(mk_data->abData, klen)) return E_OUTOFMEMORY;
+    tt::TryBuf data;
     DWORD ck = 0;
-    bool ok = false;
+    bool ok = false, oom = false;
     {
         tt::ScopedLock l(g_irot_lock);
         for (const auto &e : g_irot_entries) {
-            if (e.key == key) {
-                data = e.object;
+            if (trybuf_eq(e.key, key.data(), key.size())) {
+                if (!data.append(e.object.data(), e.object.size())) oom = true;
                 ck = e.cookie;
                 ok = true;
                 break;
             }
         }
     }
+    if (oom) return E_OUTOFMEMORY;
     if (!ok) return MK_E_UNAVAILABLE_;
     *obj = alloc_iface_data(data);
     if (!*obj) return E_OUTOFMEMORY;
@@ -768,15 +775,15 @@ static WINAPI HRESULT tt_InternalIrotGetTimeOfLastChange(const MonikerComparison
     if (tt_com_apartment() < 0) return E_NOTIMPL;
     if (!mk_data || !ft || !tt_mem_readable(mk_data, sizeof(ULONG)) || !tt_mem_writable(ft, sizeof(*ft))) return E_INVALIDARG;
     ULONG klen = mk_data->ulCntData;
-    if (klen > (4u << 20)) return E_INVALIDARG;
     if (klen && !tt_mem_readable(mk_data->abData, klen)) return E_INVALIDARG;
-    std::vector<BYTE> key(mk_data->abData, mk_data->abData + klen);
+    tt::TryBuf key;
+    if (!key.append(mk_data->abData, klen)) return E_OUTOFMEMORY;
     FILETIME_ found_time{};
     bool found = false;
     {
         tt::ScopedLock l(g_irot_lock);
         for (const auto &e : g_irot_entries) {
-            if (e.key == key) {
+            if (trybuf_eq(e.key, key.data(), key.size())) {
                 found_time = e.time;
                 found = true;
                 break;
@@ -793,11 +800,17 @@ static WINAPI HRESULT tt_InternalIrotEnumRunning(InterfaceList_ **list_out)
     if (tt_com_apartment() < 0) return E_NOTIMPL;
     if (!list_out || !tt_mem_writable(list_out, sizeof(*list_out))) return E_POINTER;
     *list_out = nullptr;
-    std::vector<std::vector<BYTE>> mks;
+    std::vector<tt::TryBuf> mks;
+    bool oom = false;
     {
         tt::ScopedLock l(g_irot_lock);
-        for (const auto &e : g_irot_entries) mks.push_back(e.moniker);
+        for (const auto &e : g_irot_entries) {
+            tt::TryBuf copy;
+            if (!copy.append(e.moniker.data(), e.moniker.size())) { oom = true; break; }
+            mks.push_back(std::move(copy));
+        }
     }
+    if (oom) return E_OUTOFMEMORY;
     size_t slots = mks.empty() ? 1 : mks.size();
     if (slots > (SIZE_MAX - offsetof(InterfaceList_, interfaces)) / sizeof(InterfaceData_ *))
         return E_OUTOFMEMORY;

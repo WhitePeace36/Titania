@@ -1771,7 +1771,7 @@ struct player {
     std::vector<BYTE> fmt_buf; /* aligned copy of WAVEFORMATEX [+ cbSize extra bytes] */
     const WAVEFORMATEX_ *fmt = nullptr;
     const BYTE *pcm = nullptr;
-    DWORD pcm_len = 0;
+    size_t pcm_len = 0;
     bool loop = false;
     HANDLE stop = nullptr;
     pid_t tid = 0;             /* ps_lock: the thread that plays it (that of the caller until that one runs) */
@@ -1889,7 +1889,6 @@ bool decode_compressed_wave(player *p)
                     return true;
                 };
                 if ((pkt = av.av_packet_alloc()) && (fr = av.av_frame_alloc())) {
-                    constexpr size_t MAX_PCM = 128u << 20;
                     auto drain = [&]() {
                         while (!oom && av.avcodec_receive_frame(cc, fr) >= 0) {
                             if (fr->nb_samples <= 0) { av.av_frame_unref(fr); continue; }
@@ -1909,8 +1908,13 @@ bool decode_compressed_wave(player *p)
                             }
                             int max_s = av.swr_get_out_samples(swr, fr->nb_samples);
                             size_t stride = (size_t)(ch * 2);
-                            if (max_s > 0 && (size_t)max_s <= (MAX_PCM - decoded.size()) / stride) {
-                                size_t add = (size_t)max_s * stride;
+                            if (max_s > 0) {
+                                size_t add = 0;
+                                if (!tt::checked_mul((size_t)max_s, stride, &add)) {
+                                    oom = true;
+                                    av.av_frame_unref(fr);
+                                    break;
+                                }
                                 if (add > scratch_cap) {
                                     uint8_t *q = (uint8_t *)realloc(scratch, add);
                                     if (!q) { oom = true; av.av_frame_unref(fr); break; }
@@ -1955,7 +1959,7 @@ bool decode_compressed_wave(player *p)
     memcpy(p->fmt_buf.data(), &pcm, sizeof pcm);
     p->fmt = reinterpret_cast<const WAVEFORMATEX_ *>(p->fmt_buf.data());
     p->pcm = reinterpret_cast<const BYTE *>(p->data.data());
-    p->pcm_len = (DWORD)p->data.size();
+    p->pcm_len = p->data.size();
     return true;
 }
 #endif
@@ -1977,19 +1981,25 @@ bool read_file(const WCHAR *name, tt::TryBuf &out)
     }
     int64_t fsz = 0;
     bool ok = api<BOOL (WINAPI *)(HANDLE, int64_t *)>("kernel32", "GetFileSizeEx")(h, &fsz) &&
-              fsz >= 0 && fsz <= (int64_t)(256u << 20);
-    if (ok) {
+              fsz >= 0 && (uint64_t)fsz <= (uint64_t)SIZE_MAX;
+    if (ok && fsz > 0) {
         auto rf = api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
-        BYTE chunk[2048];
-        uint64_t rem = (uint64_t)fsz;
-        while (rem > 0) {
-            DWORD want = rem > sizeof(chunk) ? (DWORD)sizeof(chunk) : (DWORD)rem;
-            DWORD got = 0;
-            if (!rf(h, chunk, want, &got, nullptr) || got == 0 || !out.append(chunk, got)) {
-                ok = false;
-                break;
+        constexpr DWORD kChunk = 65536;
+        BYTE *chunk = (BYTE *)malloc(kChunk);
+        if (!chunk) {
+            ok = false;
+        } else {
+            uint64_t rem = (uint64_t)fsz;
+            while (rem > 0) {
+                DWORD want = rem > kChunk ? kChunk : (DWORD)rem;
+                DWORD got = 0;
+                if (!rf(h, chunk, want, &got, nullptr) || got == 0 || !out.append(chunk, got)) {
+                    ok = false;
+                    break;
+                }
+                rem -= got;
             }
-            rem -= got;
+            free(chunk);
         }
     }
     api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
@@ -2071,15 +2081,35 @@ BOOL play(player *p)
     HANDLE done = create_event(nullptr, FALSE, FALSE, nullptr), wo = nullptr;
     BOOL ok = tt_waveOutOpen(&wo, WAVE_MAPPER, p->fmt, (DWORD_PTR)done, 0, CALLBACK_EVENT) == MMSYSERR_NOERROR;
     if (ok) {
-        WAVEHDR_ h = {};
-        h.lpData = (char *)p->pcm; h.dwBufferLength = p->pcm_len - p->pcm_len % p->fmt->nBlockAlign;
-        if (p->loop) { h.dwFlags = WHDR_BEGINLOOP | WHDR_ENDLOOP; h.dwLoops = 0xFFFFFFFF; }
-        tt_waveOutPrepareHeader(wo, &h, sizeof h);
-        tt_waveOutWrite(wo, &h, sizeof h);
+        size_t total = p->pcm_len - p->pcm_len % p->fmt->nBlockAlign;
         HANDLE hs[2] = { done, p->stop };
-        while (!(__atomic_load_n(&h.dwFlags, __ATOMIC_ACQUIRE) & WHDR_DONE))
-            if (wait_multi(2, hs, FALSE, 0xFFFFFFFF) == 1) { tt_waveOutReset(wo); break; }
-        tt_waveOutUnprepareHeader(wo, &h, sizeof h);
+        if (total <= 0x7FFFFFFFu) {
+            WAVEHDR_ h = {};
+            h.lpData = (char *)p->pcm; h.dwBufferLength = (DWORD)total;
+            if (p->loop) { h.dwFlags = WHDR_BEGINLOOP | WHDR_ENDLOOP; h.dwLoops = 0xFFFFFFFF; }
+            tt_waveOutPrepareHeader(wo, &h, sizeof h);
+            tt_waveOutWrite(wo, &h, sizeof h);
+            while (!(__atomic_load_n(&h.dwFlags, __ATOMIC_ACQUIRE) & WHDR_DONE))
+                if (wait_multi(2, hs, FALSE, 0xFFFFFFFF) == 1) { tt_waveOutReset(wo); break; }
+            tt_waveOutUnprepareHeader(wo, &h, sizeof h);
+        } else {
+            size_t max_chunk = 0x40000000u - (0x40000000u % p->fmt->nBlockAlign);
+            bool stopped = false;
+            do {
+                for (size_t off = 0; off < total && !stopped; ) {
+                    size_t n = total - off;
+                    if (n > max_chunk) n = max_chunk;
+                    WAVEHDR_ h = {};
+                    h.lpData = (char *)(p->pcm + off); h.dwBufferLength = (DWORD)n;
+                    tt_waveOutPrepareHeader(wo, &h, sizeof h);
+                    tt_waveOutWrite(wo, &h, sizeof h);
+                    while (!(__atomic_load_n(&h.dwFlags, __ATOMIC_ACQUIRE) & WHDR_DONE))
+                        if (wait_multi(2, hs, FALSE, 0xFFFFFFFF) == 1) { tt_waveOutReset(wo); stopped = true; break; }
+                    tt_waveOutUnprepareHeader(wo, &h, sizeof h);
+                    off += n;
+                }
+            } while (p->loop && !stopped);
+        }
         tt_waveOutClose(wo);
     }
     close_h(done);

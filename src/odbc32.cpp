@@ -18,6 +18,9 @@
 #include "util/file_save.h"
 #include "util/str_conv.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "util/code_ptr.h"
 #include "util/unwind_undo.h"
 #include "util/call_refs.h"
@@ -260,10 +263,23 @@ static bool read_guest_wstr(const WCHAR *s, int len_chars, std::u16string &out)
 {
     out.clear();
     if (!s) return true;
-    if (len_chars == SQL_NTS_ || len_chars < 0)
-        return tt_read_guest_wstr(s, out, 65536, true);
+    if (len_chars == SQL_NTS_ || len_chars < 0) {
+        size_t len = 0;
+        if (!tt_peek_len(s, &len)) return false;
+        size_t bytes = 0;
+        if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+        if (len) {
+            out.resize(len);
+            if (!tt_peek_copy(&out[0], s, bytes)) { out.clear(); return false; }
+        }
+        return true;
+    }
     if (len_chars == 0) return true;
-    if (!tt_read_guest_wstr_n(s, static_cast<size_t>(len_chars), out, 65536)) return false;
+    size_t n = static_cast<size_t>(len_chars);
+    size_t bytes = 0;
+    if (!tt::checked_mul(n, sizeof(WCHAR), &bytes) || !tt_mem_readable(s, bytes)) return false;
+    out.resize(n);
+    if (!tt_peek_copy(&out[0], s, bytes)) { out.clear(); return false; }
     /* Trim at embedded NUL if any */
     size_t nul = out.find(u'\0');
     if (nul != std::u16string::npos) out.resize(nul);
@@ -274,11 +290,20 @@ static bool read_guest_astr(const char *s, int len_bytes, std::string &out)
 {
     out.clear();
     if (!s) return true;
-    if (len_bytes == SQL_NTS_ || len_bytes < 0)
-        return tt_read_guest_astr(s, out, 65536, true);
+    if (len_bytes == SQL_NTS_ || len_bytes < 0) {
+        size_t len = 0;
+        if (!tt_peek_len(s, &len)) return false;
+        if (len) {
+            out.resize(len);
+            if (!tt_peek_copy(&out[0], s, len)) { out.clear(); return false; }
+        }
+        return true;
+    }
     if (len_bytes == 0) return true;
-    if (static_cast<size_t>(len_bytes) > 65536u || !tt_mem_readable(s, static_cast<size_t>(len_bytes))) return false;
-    out.assign(s, static_cast<size_t>(len_bytes));
+    size_t n = static_cast<size_t>(len_bytes);
+    if (!tt_mem_readable(s, n)) return false;
+    out.resize(n);
+    if (!tt_peek_copy(&out[0], s, n)) { out.clear(); return false; }
     size_t nul = out.find('\0');
     if (nul != std::string::npos) out.resize(nul);
     return true;
@@ -289,14 +314,17 @@ static bool read_guest_multi_wstr(const WCHAR *s, std::vector<std::u16string> &o
     out.clear();
     if (!s) return true;
     const WCHAR *p = s;
-    for (size_t guard = 0; guard < 1024; ++guard) {
+    for (;;) {
         size_t n = 0;
-        if (!tt_safe_cwcsnlen(p, 8192, &n)) return false;
+        if (!tt_peek_len(p, &n)) return false;
         if (n == 0) return true;
-        out.emplace_back(reinterpret_cast<const char16_t *>(p), n);
+        size_t bytes = 0;
+        if (!tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
+        std::u16string item(n, u'\0');
+        if (!tt_peek_copy(&item[0], p, bytes)) return false;
+        out.push_back(std::move(item));
         p += n + 1;
     }
-    return false;
 }
 
 static bool read_guest_multi_astr(const char *s, std::vector<std::u16string> &out)
@@ -304,15 +332,16 @@ static bool read_guest_multi_astr(const char *s, std::vector<std::u16string> &ou
     out.clear();
     if (!s) return true;
     const char *p = s;
-    for (size_t guard = 0; guard < 1024; ++guard) {
+    for (;;) {
         size_t n = 0;
-        if (!tt_safe_cstrnlen(p, 8192, &n)) return false;
+        if (!tt_peek_len(p, &n)) return false;
         if (n == 0) return true;
-        tt::A16 w(p, static_cast<int>(n));
+        std::string item(n, '\0');
+        if (!tt_peek_copy(&item[0], p, n)) return false;
+        tt::A16 w(item.c_str(), static_cast<int>(n));
         if (w.c_str()) out.emplace_back(reinterpret_cast<const char16_t *>(w.c_str()));
         p += n + 1;
     }
-    return false;
 }
 
 static std::u16string a_to_u16(const std::string &s) { return tt_acp_to_u16(s); }
@@ -510,7 +539,7 @@ static void reg_enum_sz_values_w(HKEY k, std::vector<std::pair<std::u16string, s
 {
     auto fn = TT_BUILTIN_FN("advapi32", RegEnumValueW, LONG, HKEY, DWORD, LPWSTR, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
     if (!fn) return;
-    for (DWORD idx = 0; idx < 4096; ++idx) {
+    for (DWORD idx = 0; ; ++idx) {
         WCHAR name[512];
         DWORD name_len = 512;
         DWORD type = 0;
@@ -518,7 +547,7 @@ static void reg_enum_sz_values_w(HKEY k, std::vector<std::pair<std::u16string, s
         DWORD val_cb = sizeof(val) - sizeof(WCHAR);
         LONG rc = fn(k, idx, name, &name_len, nullptr, &type, reinterpret_cast<BYTE *>(val), &val_cb);
         if (rc == ERROR_NO_MORE_ITEMS) break;
-        if (rc != ERROR_SUCCESS) continue;
+        if (rc != ERROR_SUCCESS) { if (rc != ERROR_MORE_DATA) break; continue; }
         name[std::min<DWORD>(name_len, 511)] = 0;
         std::u16string vstr;
         if (type == REG_SZ_ || type == 2) {
@@ -534,12 +563,12 @@ static void reg_enum_subkeys_w(HKEY k, std::vector<std::u16string> &out)
 {
     auto fn = TT_BUILTIN_FN("advapi32", RegEnumKeyExW, LONG, HKEY, DWORD, LPWSTR, DWORD *, DWORD *, LPWSTR, DWORD *, void *);
     if (!fn) return;
-    for (DWORD idx = 0; idx < 4096; ++idx) {
+    for (DWORD idx = 0; ; ++idx) {
         WCHAR name[512];
         DWORD name_len = 512;
         LONG rc = fn(k, idx, name, &name_len, nullptr, nullptr, nullptr, nullptr);
         if (rc == ERROR_NO_MORE_ITEMS) break;
-        if (rc != ERROR_SUCCESS) continue;
+        if (rc != ERROR_SUCCESS) { if (rc != ERROR_MORE_DATA) break; continue; }
         name[std::min<DWORD>(name_len, 511)] = 0;
         out.emplace_back(reinterpret_cast<const char16_t *>(name));
     }
@@ -1626,7 +1655,7 @@ static WINAPI SQLRETURN tt_SQLSetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEG
         pa.attr = Attribute;
         pa.raw = reinterpret_cast<uintptr_t>(Value);
         pa.str_len = StringLength;
-        if (Value && StringLength > 0 && StringLength <= 65536 && tt_probe_read(Value, static_cast<size_t>(StringLength))) {
+        if (Value && StringLength > 0 && tt_probe_read(Value, static_cast<size_t>(StringLength))) {
             pa.is_buf = true;
             pa.buf.resize(static_cast<size_t>(StringLength));
             memcpy(pa.buf.data(), Value, static_cast<size_t>(StringLength));
@@ -1650,7 +1679,7 @@ static WINAPI SQLRETURN tt_SQLSetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEG
             if (!known) {
                 if (Attribute >= 1000) {
                     dbc->int_attrs[Attribute] = reinterpret_cast<uintptr_t>(Value);
-                    if (dbc->pending_attrs.size() < 64) dbc->pending_attrs.push_back(std::move(pa));
+                    dbc->pending_attrs.push_back(std::move(pa));
                     return SQL_SUCCESS_;
                 }
                 return push_diag(dbc, SQL_ERROR_, "HY092", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute/option identifier");
@@ -1777,7 +1806,7 @@ static WINAPI SQLRETURN tt_SQLGetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEG
             if (BufferLength < 0)
                 return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
             size_t acap = (Value && BufferLength >= static_cast<SQLINTEGER>(sizeof(WCHAR)))
-                ? std::min<size_t>(static_cast<size_t>(BufferLength) / sizeof(WCHAR), 32768u) : 0u;
+                ? static_cast<size_t>(BufferLength) / sizeof(WCHAR) : 0u;
             char *abuf = acap ? static_cast<char *>(calloc(acap, 1)) : nullptr;
             if (acap && !abuf) return SQL_ERROR_;
             SQLINTEGER alen = 0;
@@ -5203,9 +5232,12 @@ static BOOL sql_config_data_source_impl(
                             dst = *gs->get();
                             if (gs->heap) { u->guest_buf = gs->ptr; gs->heap = false; }
                         }
-                    } else if (total_chars <= (1u << 20)) {
-                        dst = static_cast<WCHAR *>(tt_heap_alloc(total_chars * sizeof(WCHAR), false));
-                        u->guest_buf = dst;
+                    } else {
+                        size_t bytes = 0;
+                        if (tt::checked_mul(total_chars, sizeof(WCHAR), &bytes)) {
+                            dst = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+                            u->guest_buf = dst;
+                        }
                     }
                     if (!dst) {
                         stage_ok = false;
@@ -5233,7 +5265,7 @@ static BOOL sql_config_data_source_impl(
                             dst = reinterpret_cast<char *>(*gs->get());
                             if (gs->heap) { u->guest_buf = gs->ptr; gs->heap = false; }
                         }
-                    } else if (total_bytes <= (1u << 20)) {
+                    } else {
                         dst = static_cast<char *>(tt_heap_alloc(total_bytes, false));
                         u->guest_buf = dst;
                     }
@@ -5528,18 +5560,31 @@ static WINAPI BOOL tt_SQLRemoveDefaultDataSource(void)
     return tt_SQLRemoveDSNFromIniW(reinterpret_cast<LPCWSTR>(u"Default"));
 }
 
-static constexpr size_t MAX_FILE_DSN_BYTES = 1u << 20; /* 1 MiB cap for File DSN INI files */
+static bool read_file_dsn_raw(const char *path, tt::TryBuf &out)
+{
+    int fd = tt_open_regular_ro(path);
+    if (fd < 0) return false;
+    constexpr size_t kChunk = 65536;
+    char *buf = static_cast<char *>(malloc(kChunk));
+    if (!buf) { ::close(fd); errno = ENOMEM; return false; }
+    for (;;) {
+        ssize_t r = tt_read_some_fd(fd, buf, kChunk);
+        if (r < 0) { int e = errno; free(buf); ::close(fd); errno = e; return false; }
+        if (r == 0) { free(buf); ::close(fd); return true; }
+        if (!out.append(buf, (size_t)r)) { free(buf); ::close(fd); errno = ENOMEM; return false; }
+    }
+}
 
-static void split_dsn_lines(const std::string &raw, std::vector<std::string> &lines)
+static void split_dsn_lines(const char *data, size_t len, std::vector<std::string> &lines)
 {
     size_t pos = 0;
-    while (pos < raw.size()) {
-        size_t nl = raw.find('\n', pos);
-        size_t end = (nl == std::string::npos) ? raw.size() : nl;
-        size_t trim_end = (end > pos && raw[end - 1] == '\r') ? end - 1 : end;
-        lines.emplace_back(raw.data() + pos, trim_end - pos);
-        if (nl == std::string::npos) break;
-        pos = nl + 1;
+    while (pos < len) {
+        const char *nl_p = (const char *)memchr(data + pos, '\n', len - pos);
+        size_t end = nl_p ? (size_t)(nl_p - data) : len;
+        size_t trim_end = (end > pos && data[end - 1] == '\r') ? end - 1 : end;
+        lines.emplace_back(data + pos, trim_end - pos);
+        if (!nl_p) break;
+        pos = end + 1;
     }
 }
 
@@ -5563,18 +5608,18 @@ static WINAPI BOOL tt_SQLWriteFileDSNW(LPCWSTR lpszFileName, LPCWSTR lpszAppName
     tt::Malloc<char> unix_path(tt_win_to_unix(win_path.c_str()));
     if (!unix_path.get()) { inst_push_error(ODBC_ERROR_INVALID_PATH_, u"Invalid path"); return FALSE; }
 
-    /* Read existing lines via O_NONBLOCK + S_ISREG bounded helper (no FIFO hang / OOM). */
+    /* Read existing lines via O_NONBLOCK + S_ISREG fallible helper. */
     std::vector<std::string> lines;
     {
-        std::string raw;
-        if (!tt_read_regular_file(unix_path.get(), raw, MAX_FILE_DSN_BYTES)) {
+        tt::TryBuf raw;
+        if (!read_file_dsn_raw(unix_path.get(), raw)) {
             if (errno != ENOENT) {
                 tt_set_last_error(errno == EACCES ? ERROR_ACCESS_DENIED : tt_errno_to_win(errno));
                 inst_push_error(ODBC_ERROR_REQUEST_FAILED_, u"Failed to read file DSN");
                 return FALSE;
             }
         } else {
-            split_dsn_lines(raw, lines);
+            split_dsn_lines(raw.data(), raw.size(), lines);
         }
     }
 
@@ -5661,8 +5706,8 @@ static bool read_file_dsn_u16(const std::u16string &fname, const std::u16string 
         return false;
     }
 
-    std::string raw;
-    if (!tt_read_regular_file(unix_path.get(), raw, MAX_FILE_DSN_BYTES)) {
+    tt::TryBuf raw;
+    if (!read_file_dsn_raw(unix_path.get(), raw)) {
         tt_set_last_error((errno == ENOENT || errno == ENOTDIR) ? 3u /* ERROR_PATH_NOT_FOUND */ : tt_errno_to_win(errno));
         inst_push_error(ODBC_ERROR_INVALID_PATH_, u"File DSN not found");
         return false;
@@ -5672,7 +5717,7 @@ static bool read_file_dsn_u16(const std::u16string &fname, const std::u16string 
     std::string key_u8 = tt_u16_to_utf8(key);
     bool in_sec = false;
     std::vector<std::string> lines;
-    split_dsn_lines(raw, lines);
+    split_dsn_lines(raw.data(), raw.size(), lines);
     for (const auto &ln : lines) {
         std::string t = trim_ws(ln);
         if (t.size() >= 2 && t.front() == '[' && t.back() == ']') {
@@ -5865,7 +5910,7 @@ static void post_component_error_common(void *err)
         return;
     }
     auto &vec = g_odbc_comp_errors[err];
-    if (vec.size() < 64) vec.push_back("HY000");
+    vec.push_back("HY000");
 }
 
 static WINAPI void tt_PostComponentError(void *err) { post_component_error_common(err); }

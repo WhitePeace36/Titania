@@ -406,7 +406,6 @@ static WINAPI HRESULT tt_OleCreateLinkToFileEx(const WCHAR *file, const GUID *ii
 /* ================================================================== OleConvertOLESTREAMToIStorageEx */
 
 constexpr DWORD TYMED_HGLOBAL_ = 1, TYMED_ISTREAM_ = 4, TYMED_NULL_ = 0;
-constexpr DWORD PRES_MAX = 64u << 20;   /* the cap the base conversion puts on a native-data block */
 
 using os_get_fn = DWORD (WINAPI *)(OLESTREAM_ *, void *, DWORD);
 static os_get_fn os_peek_get(const OLESTREAM_ *os)
@@ -444,16 +443,22 @@ static HRESULT os_to_medium(OLESTREAM_ *os, DWORD size, const STGMEDIUM_ &in_med
     *out_hglob = nullptr;
     if (in_med.tymed == TYMED_ISTREAM_) {
         if (!tt_probe_com_slots(in_med.u.pstm, {4}, false)) return E_POINTER;
-        BYTE buf[4096];
+        if (!size) return S_OK;
+        constexpr DWORD kChunk = 65536;
+        BYTE *buf = static_cast<BYTE *>(tt_heap_alloc(kChunk, false));
+        if (!buf) return E_OUTOFMEMORY;
+        tt::UnwindUndo buf_u(buf, tt_heap_free);
         for (DWORD left = size; left;) {
-            DWORD n = left < sizeof buf ? left : (DWORD)sizeof buf;
+            DWORD n = left < kChunk ? left : kChunk;
             ULONG put = 0;
-            if (!os_get(os, buf, n)) return CONVERT10_E_OLESTREAM_GET_;
+            if (!os_get(os, buf, n)) { buf_u.end(); tt_heap_free(buf); return CONVERT10_E_OLESTREAM_GET_; }
             HRESULT hr;
             { tt::AppCall app; hr = in_med.u.pstm->Write(buf, n, &put); }
-            if (hr < 0 || put != n) return hr < 0 ? hr : STG_E_WRITEFAULT_;
+            if (hr < 0 || put != n) { buf_u.end(); tt_heap_free(buf); return hr < 0 ? hr : STG_E_WRITEFAULT_; }
             left -= n;
         }
+        buf_u.end();
+        tt_heap_free(buf);
         return S_OK;
     }
     void *h = tt_global_alloc(0x0002 /* GMEM_MOVEABLE */, size);
@@ -519,7 +524,7 @@ static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorageEx(OLESTREAM_ *os, IStorag
         if (!fmt || fmt > 0xFFFF) return CONVERT10_E_OLESTREAM_FMT_;
     }
     if (!os_u32(os, &n)) return CONVERT10_E_OLESTREAM_GET_;
-    if (n > PRES_MAX) return E_OUTOFMEMORY;
+    if (n >= 0x7FFFFFFFu) return E_OUTOFMEMORY; /* Win11 26100 ole32 presentation size limit (ole_wave1_573:678) */
     void *hglob = nullptr;
     if ((hr = os_to_medium(os, n, in_med, med, &hglob)) < 0) return hr;
     WORD out_cf = (WORD)fmt;

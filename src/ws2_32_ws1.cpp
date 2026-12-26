@@ -3,6 +3,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guid.h"
+#include "util/peek_len.h"
 #include "util/read_once.h"
 #include "util/svc_main.h"
 #include "util/unwind_undo.h"
@@ -579,7 +580,6 @@ struct WS_SERVICE_INFO_ {
 struct WS_NS_SERVICE_INFO_ { DWORD dwNameSpace; WS_SERVICE_INFO_ ServiceInfo; };
 static_assert(offsetof(WS_SERVICE_ADDRESSES_, Addresses) == (sizeof(void *) == 8 ? 8 : 4), "SERVICE_ADDRESSES alignment");
 static_assert(sizeof(WS_SERVICE_INFO_) == (sizeof(void *) == 8 ? 80 : 44), "SERVICE_INFO layout");
-static constexpr size_t MAX_RNR_SERVICES = 1024;
 
 struct RnrSvcAddr {
     DWORD type = 0, flags = 0;
@@ -603,17 +603,21 @@ static bool read_rnr_str(const void *ptr, bool wide, std::string &out)
     if (!ptr) return true;
     if (wide) {
         size_t n = 0;
-        if (!tt_safe_wcsnlen((const WCHAR *)ptr, 2048, &n) || n == 2048) return false;
+        if (!tt_peek_len((const WCHAR *)ptr, &n)) return false;
         if (n) {
-            std::u16string w((const char16_t *)ptr, n);
+            size_t bytes = 0;
+            if (!tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
+            std::u16string w(n, u'\0');
+            if (!tt_peek_copy(&w[0], ptr, bytes)) return false;
             tt::U8 u((const WCHAR *)w.c_str());
             out = u.c_str();
         }
     } else {
         size_t n = 0;
-        if (!tt_safe_strnlen((const char *)ptr, 1, 2048, &n) || n == 2048) return false;
+        if (!tt_peek_len((const char *)ptr, &n)) return false;
         if (n) {
-            std::string acp((const char *)ptr, n);
+            std::string acp(n, '\0');
+            if (!tt_peek_copy(&acp[0], ptr, n)) return false;
             WCHAR *w = tt_acp2w(acp.c_str(), -1);
             if (!w) return false;
             tt::U8 u(w);
@@ -658,7 +662,6 @@ static int set_service_impl(DWORD ns, DWORD op, DWORD flags, const void *info_p,
     if (si->lpServiceAddress) {
         if (!user_readable(si->lpServiceAddress, sizeof(DWORD))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         DWORD cnt = si->lpServiceAddress->dwAddressCount;
-        if (cnt > 256) { set_wsa(ERROR_INVALID_PARAMETER_); return SOCKET_ERROR; }
         if (cnt > 0) {
             size_t arr_bytes = 0, need = 0;
             if (!tt::checked_mul<size_t>(cnt, sizeof(WS_SERVICE_ADDRESS_), &arr_bytes) ||
@@ -669,7 +672,6 @@ static int set_service_impl(DWORD ns, DWORD op, DWORD flags, const void *info_p,
             }
             for (DWORD i = 0; i < cnt; i++) {
                 const auto &sa = si->lpServiceAddress->Addresses[i];
-                if (sa.dwAddressLength > 4096 || sa.dwPrincipalLength > 4096) { set_wsa(ERROR_INVALID_PARAMETER_); return SOCKET_ERROR; }
                 RnrSvcAddr a;
                 a.type = sa.dwAddressType;
                 a.flags = sa.dwAddressFlags;
@@ -686,7 +688,6 @@ static int set_service_impl(DWORD ns, DWORD op, DWORD flags, const void *info_p,
         }
     }
     if (si->ServiceSpecificInfo.cbSize) {
-        if (si->ServiceSpecificInfo.cbSize > 65536) { set_wsa(ERROR_INVALID_PARAMETER_); return SOCKET_ERROR; }
         if (!si->ServiceSpecificInfo.pBlobData || !user_readable(si->ServiceSpecificInfo.pBlobData, si->ServiceSpecificInfo.cbSize)) {
             set_wsa(WSAEFAULT);
             return SOCKET_ERROR;
@@ -705,7 +706,6 @@ static int set_service_impl(DWORD ns, DWORD op, DWORD flags, const void *info_p,
         for (auto &e : g_rnr_svcs) {
             if (match_exact(e)) { e = std::move(rec); return 0; }
         }
-        if (g_rnr_svcs.size() >= MAX_RNR_SERVICES) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
         g_rnr_svcs.push_back(std::move(rec));
         return 0;
     }

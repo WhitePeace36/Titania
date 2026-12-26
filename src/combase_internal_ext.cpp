@@ -814,7 +814,6 @@ struct DdeCacheEntry {
     bool       removed;
 };
 static std::vector<DdeCacheEntry> g_dde_cache;
-constexpr size_t MAX_DDE_ENTRIES = 1024;
 
 static void prune_dead_dde_locked(void)
 {
@@ -849,7 +848,6 @@ struct ObjRefEntry {
 static std::vector<ObjRefEntry> g_objref_table;
 static uint64_t g_next_oid = 1;
 static uintptr_t g_next_objref_pin = 1;
-constexpr size_t MAX_OBJREF_ENTRIES = 4096;
 
 /* Count-only unpin safe inside at_end=true unwind (zero guest COM or orpc calls). */
 static void unpin_objref_count_only(void *p)
@@ -936,7 +934,6 @@ struct WinPropEntry {
 };
 static std::vector<WinPropEntry> g_winprop_table;
 static uint64_t g_next_winprop_cookie = 1;
-constexpr size_t MAX_WINPROP_ENTRIES = 1024;
 
 static void prune_dead_winprops_locked(void)
 {
@@ -951,7 +948,6 @@ static void prune_dead_winprops_locked(void)
 /* Surrogate state */
 static volatile LONG g_is_surrogate_proc = 0;
 static std::vector<tt::IUnknown *> g_surrogate_objs;
-constexpr size_t MAX_SURROGATE_OBJS = 1024;
 
 /* Disconnect callbacks (opaque integer cookie -> zero host heap address leaks) */
 struct DisconnectCookie {
@@ -964,7 +960,6 @@ struct DisconnectCookie {
 };
 static std::vector<DisconnectCookie> g_disconnect_cookies;
 static uint64_t g_next_disconnect_cookie = 0x44430001u;
-constexpr size_t MAX_DISCONNECT_COOKIES = 1024;
 
 /* HkOleRegisterObject registry */
 struct HookRegEntry {
@@ -975,7 +970,6 @@ struct HookRegEntry {
     DWORD tid;
 };
 static std::vector<HookRegEntry> g_hook_regs;
-constexpr size_t MAX_HOOK_REGS = 512;
 
 /* WOW thunk pointer & DragDrop counters */
 static void *g_ole_thunk_wow_ptr = nullptr;
@@ -1183,7 +1177,6 @@ static WINAPI BOOL tt_InternalCCSetDdeServerWindow(DWORD dwKey, HWND hwndDdeServ
         }
     }
     if (!win) return FALSE;
-    if (g_dde_cache.size() >= MAX_DDE_ENTRIES) return FALSE;
 
     DdeCacheEntry ne{};
     ne.key     = dwKey;
@@ -1414,34 +1407,26 @@ static WINAPI HRESULT tt_InternalMarshalObjRef(OBJREF_ *objref, const GUID *riid
         }
     }
 
-    bool inserted = false;
     {
         tt::ScopedLock l(g_state_lock);
-        if (g_objref_table.size() < MAX_OBJREF_ENTRIES) {
-            ObjRefEntry e{};
-            e.oxid       = oxid;
-            e.oid        = oid;
-            e.ipid       = ipid;
-            e.iid        = giid;
-            e.itf        = itf;
-            e.mshlflags  = mshlflags;
-            e.dest_ctx   = dwDestCtx;
-            e.pid        = pid;
-            e.tid        = tid;
-            e.pin_id     = g_next_objref_pin++;
-            if (!e.pin_id) e.pin_id = g_next_objref_pin++;
-            e.in_use     = 0;
-            e.removed    = false;
-            e.has_remote = has_remote;
-            e.remote_ref = remote_ref;
-            g_objref_table.push_back(e);
-            inserted = true;
-            itf_refs.give(itf);
-        }
-    }
-    if (!inserted) {
-        if (has_remote) orpc::drop_ref(remote_ref);
-        return E_OUTOFMEMORY;
+        ObjRefEntry e{};
+        e.oxid       = oxid;
+        e.oid        = oid;
+        e.ipid       = ipid;
+        e.iid        = giid;
+        e.itf        = itf;
+        e.mshlflags  = mshlflags;
+        e.dest_ctx   = dwDestCtx;
+        e.pid        = pid;
+        e.tid        = tid;
+        e.pin_id     = g_next_objref_pin++;
+        if (!e.pin_id) e.pin_id = g_next_objref_pin++;
+        e.in_use     = 0;
+        e.removed    = false;
+        e.has_remote = has_remote;
+        e.remote_ref = remote_ref;
+        g_objref_table.push_back(e);
+        itf_refs.give(itf);
     }
     if (is_weak) {
         /* Weak table marshal holds no strong reference */
@@ -1931,8 +1916,6 @@ static WINAPI HRESULT tt_HkOleRegisterObject(const GUID *rclsid, const GUID *rii
 
     HookRegEntry entry{ gclsid, giid, pvObject, fNewInstance ? TRUE : FALSE, current_tid() };
     tt::ScopedLock l(g_state_lock);
-    if (g_hook_regs.size() >= MAX_HOOK_REGS)
-        g_hook_regs.erase(g_hook_regs.begin());
     g_hook_regs.push_back(entry);
     return S_OK;
 }
@@ -1957,25 +1940,17 @@ static WINAPI HRESULT tt_InternalCoRegisterSurrogatedObject(tt::IUnknown *pObjec
     }
 
     bool dup = false;
-    bool full = false;
     {
         tt::ScopedLock l(g_state_lock);
         for (tt::IUnknown *existing : g_surrogate_objs) {
             if (existing == id) { dup = true; break; }
         }
-        if (!dup) {
-            if (g_surrogate_objs.size() >= MAX_SURROGATE_OBJS) full = true;
-            else g_surrogate_objs.push_back(id);
-        }
+        if (!dup) g_surrogate_objs.push_back(id);
     }
     if (dup) {
         { tt::AppCall app; id->Release(); }
         __atomic_store_n(&g_is_surrogate_proc, 1, __ATOMIC_RELEASE);
         return S_OK;
-    }
-    if (full) {
-        { tt::AppCall app; id->Release(); }
-        return E_OUTOFMEMORY;
     }
     __atomic_store_n(&g_is_surrogate_proc, 1, __ATOMIC_RELEASE);
     return S_OK;
@@ -1998,17 +1973,9 @@ static WINAPI HRESULT tt_InternalCoRegisterDisconnectCallback(const GUID *riid, 
     if (!cid) cid = (uintptr_t)__atomic_fetch_add(&g_next_disconnect_cookie, 1, __ATOMIC_RELAXED);
 
     { tt::AppCall app; pUnk->AddRef(); }
-    bool added = false;
     {
         tt::ScopedLock l(g_state_lock);
-        if (g_disconnect_cookies.size() < MAX_DISCONNECT_COOKIES) {
-            g_disconnect_cookies.push_back(DisconnectCookie{ cid, giid, dwFlags, pUnk, pfnCallback, pvContext });
-            added = true;
-        }
-    }
-    if (!added) {
-        tt_com_safe_release(pUnk);
-        return E_OUTOFMEMORY;
+        g_disconnect_cookies.push_back(DisconnectCookie{ cid, giid, dwFlags, pUnk, pfnCallback, pvContext });
     }
     if (!tt_poke(ppvCookie, (void *)cid)) {
         tt::IUnknown *drop = nullptr;
@@ -2074,7 +2041,6 @@ static WINAPI HRESULT tt_InternalRegisterWindowPropInterface(HWND hWnd, const ST
     {
         tt::ScopedLock l(g_state_lock);
         prune_dead_winprops_locked();
-        if (g_winprop_table.size() >= MAX_WINPROP_ENTRIES) return E_OUTOFMEMORY;
         g_winprop_table.push_back({ win, cookie, std_copy, ox_copy });
     }
     *pdwCookie = cookie;
