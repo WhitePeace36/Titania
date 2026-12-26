@@ -631,7 +631,7 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
             ULONGLONG avail = pos_ < data_.size() ? (data_.size() - pos_) : 0;
             n = (size_t)std::min<ULONGLONG>(cb, std::min<ULONGLONG>(avail, 0xFFFFFFFFu));
             if (n) {
-                chunk = (BYTE *)malloc(n);
+                chunk = (BYTE *)tt_heap_alloc(n, false);
                 if (!chunk) return E_OUTOFMEMORY;
                 memcpy(chunk, data_.data() + (size_t)pos_, n);
                 pos_ += n;
@@ -640,10 +640,10 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
         ULONG wr = 0;
         HRESULT hr = S_OK;
         if (chunk) {
-            tt::UnwindUndo undo_chunk(chunk, free);
+            tt::UnwindUndo undo_chunk(chunk, tt_heap_free);
             { tt::AppCall app; hr = pstm->Write(chunk, (ULONG)n, &wr); }
             undo_chunk.end();
-            free(chunk);
+            tt_heap_free(chunk);
         }
         ULONGLONG nr = (ULONGLONG)n, nw = (ULONGLONG)wr;
         if (pcbRead && !tt_poke_copy(pcbRead, &nr, sizeof(nr))) return STG_E_INVALIDPOINTER_;
@@ -1146,11 +1146,13 @@ static WINAPI HRESULT tt_CreateStreamSenderOnIStream(tt::IUnknown *pStream, void
     *ppSender = nullptr;
     if (!pStream || !tt_probe_com_slots(pStream, {}, true)) return E_INVALIDARG;
     ISequentialStream_ *seq = nullptr;
+    GUID seq_iid = IID_ISequentialStream_;
     HRESULT hr;
-    { tt::AppCall app; hr = pStream->QueryInterface(IID_ISequentialStream_, (void **)&seq); }
+    { tt::AppCall app; hr = pStream->QueryInterface(seq_iid, (void **)&seq); }
     if (hr < 0 || !seq) {
         seq = nullptr;
-        { tt::AppCall app; hr = pStream->QueryInterface(IID_IStream_, (void **)&seq); }
+        GUID stm_iid = IID_IStream_;
+        { tt::AppCall app; hr = pStream->QueryInterface(stm_iid, (void **)&seq); }
         if (hr < 0 || !seq) return hr < 0 ? hr : E_NOINTERFACE;
     }
     if (!tt_probe_com_slots(seq, {4}, true)) {

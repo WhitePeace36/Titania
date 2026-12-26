@@ -389,28 +389,58 @@ private:
         return cb_obj_->CallBack(psf_, hwnd_, data_, msg, w, l);
     }
 
-    std::vector<const void *> pointers() const
+    const void **stage_pidls(UINT *out_n) const
     {
-        std::vector<const void *> p;
-        for (const Pidl &i : items_) p.push_back(i.data());
-        return p;
+        *out_n = (UINT)items_.size();
+        if (items_.empty()) return nullptr;
+        size_t hdr = 0;
+        if (!tt::checked_mul(items_.size(), sizeof(const void *), &hdr) || !tt::checked_add(hdr, (size_t)7u, &hdr)) return nullptr;
+        hdr &= ~(size_t)7u;
+        size_t total = hdr;
+        for (const Pidl &i : items_) {
+            size_t sz = 0;
+            if (!tt::checked_add(i.size(), (size_t)7u, &sz)) return nullptr;
+            sz &= ~(size_t)7u;
+            if (!sz) sz = 8u;
+            if (!tt::checked_add(total, sz, &total)) return nullptr;
+        }
+        BYTE *blk = (BYTE *)tt_heap_alloc(total, false);
+        if (!blk) return nullptr;
+        auto **ptrs = (const void **)blk;
+        size_t off = hdr;
+        for (size_t k = 0; k < items_.size(); k++) {
+            const Pidl &i = items_[k];
+            ptrs[k] = blk + off;
+            if (!i.empty()) memcpy(blk + off, i.data(), i.size());
+            size_t sz = (i.size() + 7u) & ~(size_t)7u;
+            off += sz ? sz : 8u;
+        }
+        return ptrs;
     }
     /* what can be done with all the items, or with the folder */
     DWORD attributes() const
     {
         if (!psf_ || !tt_probe_com_slots(psf_, { 9 }, false)) return 0;
         ULONG a = CAN_COPY | CAN_MOVE | CAN_DELETE | HAS_PROPERTIES;
-        auto p = pointers();
+        UINT cnt = 0;
+        const void **p = stage_pidls(&cnt);
+        if (cnt && !p) return 0;
         HRESULT hr;
-        { tt::AppCall app; hr = psf_->GetAttributesOf((UINT)p.size(), p.data(), &a); }
+        {
+            tt::UnwindUndo undo_p((void *)p, tt_heap_free);
+            { tt::AppCall app; hr = psf_->GetAttributesOf(cnt, p, &a); }
+            undo_p.end();
+        }
+        if (p) tt_heap_free((void *)p);
         return hr >= 0 ? a : 0;
     }
     const Pidl &folder()
     {
         if (folder_.empty() && psf_ && tt_probe_com_slots(psf_, { 0 }, false)) {
             IPersistFolder2_s32 *pf = nullptr;
+            GUID pf_iid = IID_IPersistFolder2_s32;
             HRESULT qhr;
-            { tt::AppCall app; qhr = psf_->QueryInterface(IID_IPersistFolder2_s32, (void **)&pf); }
+            { tt::AppCall app; qhr = psf_->QueryInterface(pf_iid, (void **)&pf); }
             if (qhr >= 0 && pf) {
                 if (tt_probe_com_slots(pf, { 5 }, false)) {
                     void *p = nullptr;
@@ -472,10 +502,18 @@ private:
     IDataObject_s32 *data_object(HWND hwnd) const
     {
         if (!psf_ || !tt_probe_com_slots(psf_, { 10 }, false)) return nullptr;
-        auto p = pointers();
+        UINT cnt = 0;
+        const void **p = stage_pidls(&cnt);
+        if (cnt && !p) return nullptr;
+        GUID do_iid = IID_IDataObject_s32;
         IDataObject_s32 *d = nullptr;
         HRESULT hr;
-        { tt::AppCall app; hr = psf_->GetUIObjectOf(hwnd, (UINT)p.size(), p.data(), IID_IDataObject_s32, nullptr, (void **)&d); }
+        {
+            tt::UnwindUndo undo_p((void *)p, tt_heap_free);
+            { tt::AppCall app; hr = psf_->GetUIObjectOf(hwnd, cnt, p, do_iid, nullptr, (void **)&d); }
+            undo_p.end();
+        }
+        if (p) tt_heap_free((void *)p);
         return hr >= 0 ? d : nullptr;
     }
 

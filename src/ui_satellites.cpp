@@ -508,20 +508,20 @@ WINAPI INT_PTR cpsui_page_dlgproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (!tt_code_callable(tr.orig_dlgproc)) return FALSE;
         if (SetPropW_) SetPropW_(hwnd, CPSUI_ORIG_DLGPROC_PROP, (HANDLE)tr.orig_dlgproc);
         size_t view_sz = (size_t)tr.orig_sz + sizeof(PSPINFO_);
-        BYTE *view = (BYTE *)malloc(view_sz);
+        BYTE *view = (BYTE *)tt_heap_alloc(view_sz, false);
         if (!view) return FALSE;
         memcpy(view, (const void *)lp, view_sz);
         auto *psp = (PROPSHEETPAGE_cpsui *)view;
         psp->dwSize = tr.orig_sz;
         psp->pfnDlgProc = tr.orig_dlgproc;
-        tt::UnwindUndo undo(view, free);
+        tt::UnwindUndo undo(view, tt_heap_free);
         INT_PTR ret;
         {
             tt::AppCall app;
             ret = ((cpsui_dlgproc_t)tr.orig_dlgproc)(hwnd, msg, wp, (LPARAM)view);
         }
         undo.end();
-        free(view);
+        tt_heap_free(view);
         return ret;
     }
     void *orig = GetPropW_ ? (void *)GetPropW_(hwnd, CPSUI_ORIG_DLGPROC_PROP) : nullptr;
@@ -541,8 +541,8 @@ struct cpsui_node {
     uint32_t magic = CPSUI_NODE_MAGIC_;
     cpsui_ctx *ctx = nullptr;
     pfn_propsheetui_t cb = nullptr;
-    PROPSHEETUI_INFO_ info = {};
-    ~cpsui_node() { tt::kill_magic(magic); }
+    PROPSHEETUI_INFO_ *info = nullptr;
+    ~cpsui_node() { if (info) tt_heap_free(info); tt::kill_magic(magic); }
 };
 
 struct cpsui_ctx {
@@ -642,16 +642,18 @@ WINAPI LONG_PTR cpsui_com_proc(HANDLE hComPropSheet, UINT func, LPARAM lp1, LPAR
         if (!ag) return 0;
         auto *child = new (std::nothrow) cpsui_node();
         if (!child) { delete ag; return 0; }
+        child->info = (PROPSHEETUI_INFO_ *)tt_heap_alloc(sizeof(PROPSHEETUI_INFO_), true);
+        if (!child->info) { delete child; delete ag; return 0; }
         ag->child = child;
         child->ctx = ctx;
         child->cb = (pfn_propsheetui_t)lp1;
-        child->info.cbSize = sizeof(PROPSHEETUI_INFO_);
-        child->info.Version = PROPSHEETUI_INFO_VERSION_;
-        child->info.Flags = (func == CPSFUNC_ADD_PFNPROPSHEETUIW_) ? PSUIINFO_UNICODE_ : 0;
-        child->info.Reason = PROPSHEETUI_REASON_INIT_;
-        child->info.hComPropSheet = (HANDLE)child;
-        child->info.pfnComPropSheet = (void *)cpsui_com_proc;
-        child->info.lParamInit = lp2;
+        child->info->cbSize = sizeof(PROPSHEETUI_INFO_);
+        child->info->Version = PROPSHEETUI_INFO_VERSION_;
+        child->info->Flags = (func == CPSFUNC_ADD_PFNPROPSHEETUIW_) ? PSUIINFO_UNICODE_ : 0;
+        child->info->Reason = PROPSHEETUI_REASON_INIT_;
+        child->info->hComPropSheet = (HANDLE)child;
+        child->info->pfnComPropSheet = (void *)cpsui_com_proc;
+        child->info->lParamInit = lp2;
         tt::UnwindUndo undo(ag, [](void *p) {
             auto *g = static_cast<AddGuard *>(p);
             if (g->depth_inc && g->ctx->init_depth > 0) g->ctx->init_depth--;
@@ -664,22 +666,22 @@ WINAPI LONG_PTR cpsui_com_proc(HANDLE hComPropSheet, UINT func, LPARAM lp1, LPAR
         ctx->init_depth++;
         ag->depth_inc = true;
         LONG r;
-        { tt::AppCall app; r = child->cb(&child->info, lp2); }
+        { tt::AppCall app; r = child->cb(child->info, lp2); }
         ctx->init_depth--;
         ag->depth_inc = false;
         if (r <= 0) {
             while (ctx->children.size() > ag->children_before) {
                 ag->cur_destroy = std::move(ctx->children.back());
                 ctx->children.pop_back();
-                if (ag->cur_destroy && ag->cur_destroy->cb) {
-                    ag->cur_destroy->info.Reason = PROPSHEETUI_REASON_DESTROY_;
+                if (ag->cur_destroy && ag->cur_destroy->cb && ag->cur_destroy->info) {
+                    ag->cur_destroy->info->Reason = PROPSHEETUI_REASON_DESTROY_;
                     tt::AppCall app;
-                    ag->cur_destroy->cb(&ag->cur_destroy->info, FALSE);
+                    ag->cur_destroy->cb(ag->cur_destroy->info, FALSE);
                 }
                 ag->cur_destroy.reset();
             }
-            child->info.Reason = PROPSHEETUI_REASON_DESTROY_;
-            { tt::AppCall app; child->cb(&child->info, FALSE); }
+            child->info->Reason = PROPSHEETUI_REASON_DESTROY_;
+            { tt::AppCall app; child->cb(child->info, FALSE); }
             cpsui_destroy_pages_from(ctx, ag->pages_before);
             if (ctx->page_ids.size() > ag->ids_before) ctx->page_ids.resize(ag->ids_before);
             undo.end();
@@ -715,10 +717,10 @@ WINAPI LONG_PTR cpsui_com_proc(HANDLE hComPropSheet, UINT func, LPARAM lp1, LPAR
         sri.cbSize = sizeof(sri);
         sri.hSetResult = (HANDLE)lp1;
         sri.Result = lp2;
-        if (ctx->root && ctx->root->cb) {
-            ctx->root->info.Reason = PROPSHEETUI_REASON_SET_RESULT_;
+        if (ctx->root && ctx->root->cb && ctx->root->info) {
+            ctx->root->info->Reason = PROPSHEETUI_REASON_SET_RESULT_;
             tt::AppCall app;
-            ctx->root->cb(&ctx->root->info, (LPARAM)&sri);
+            ctx->root->cb(ctx->root->info, (LPARAM)&sri);
         }
         return 1;
     }
@@ -763,6 +765,12 @@ LONG common_propsheet_ui_impl(HWND hwnd, void *cb_ptr, LPARAM lparam, DWORD *pRe
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return ERR_CPSUI_GETLASTERROR_;
     }
+    rs->root.info = (PROPSHEETUI_INFO_ *)tt_heap_alloc(sizeof(PROPSHEETUI_INFO_), true);
+    if (!rs->root.info) {
+        delete rs;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return ERR_CPSUI_GETLASTERROR_;
+    }
     cpsui_ctx &ctx = rs->ctx;
     cpsui_node &root = rs->root;
     root.ctx = &ctx;
@@ -784,35 +792,35 @@ LONG common_propsheet_ui_impl(HWND hwnd, void *cb_ptr, LPARAM lparam, DWORD *pRe
         while (!ctx.children.empty()) {
             rs->cur_destroy = std::move(ctx.children.back());
             ctx.children.pop_back();
-            if (rs->cur_destroy && rs->cur_destroy->cb) {
-                rs->cur_destroy->info.Reason = PROPSHEETUI_REASON_DESTROY_;
+            if (rs->cur_destroy && rs->cur_destroy->cb && rs->cur_destroy->info) {
+                rs->cur_destroy->info->Reason = PROPSHEETUI_REASON_DESTROY_;
                 tt::AppCall app;
-                rs->cur_destroy->cb(&rs->cur_destroy->info, ok_flag);
+                rs->cur_destroy->cb(rs->cur_destroy->info, ok_flag);
             }
             rs->cur_destroy.reset();
         }
-        root.info.Reason = PROPSHEETUI_REASON_DESTROY_;
-        { tt::AppCall app; root.cb(&root.info, ok_flag); }
+        root.info->Reason = PROPSHEETUI_REASON_DESTROY_;
+        { tt::AppCall app; root.cb(root.info, ok_flag); }
     };
 
     /* PROPSHEETUI_REASON_BEFORE_INIT: Windows passes zeroed Version/Flags/hComPropSheet/pfnComPropSheet */
-    root.info = {};
-    root.info.cbSize = sizeof(PROPSHEETUI_INFO_);
-    root.info.Reason = PROPSHEETUI_REASON_BEFORE_INIT_;
-    root.info.lParamInit = lparam;
+    *root.info = {};
+    root.info->cbSize = sizeof(PROPSHEETUI_INFO_);
+    root.info->Reason = PROPSHEETUI_REASON_BEFORE_INIT_;
+    root.info->lParamInit = lparam;
     LONG r;
-    { tt::AppCall app; r = root.cb(&root.info, lparam); }
+    { tt::AppCall app; r = root.cb(root.info, lparam); }
     if (r <= 0) {
         cpsui_write_result(pResult, 0);
         return finish(r < 0 ? r : CPSUI_CANCEL_);
     }
 
-    root.info.Version = PROPSHEETUI_INFO_VERSION_;
-    root.info.Flags = wide ? PSUIINFO_UNICODE_ : 0;
-    root.info.hComPropSheet = (HANDLE)&root;
-    root.info.pfnComPropSheet = (void *)cpsui_com_proc;
-    root.info.Reason = PROPSHEETUI_REASON_INIT_;
-    { tt::AppCall app; r = root.cb(&root.info, lparam); }
+    root.info->Version = PROPSHEETUI_INFO_VERSION_;
+    root.info->Flags = wide ? PSUIINFO_UNICODE_ : 0;
+    root.info->hComPropSheet = (HANDLE)&root;
+    root.info->pfnComPropSheet = (void *)cpsui_com_proc;
+    root.info->Reason = PROPSHEETUI_REASON_INIT_;
+    { tt::AppCall app; r = root.cb(root.info, lparam); }
     if (r <= 0) {
         destroy_all(FALSE);
         cpsui_destroy_pages_from(&ctx, 0);
@@ -823,8 +831,8 @@ LONG common_propsheet_ui_impl(HWND hwnd, void *cb_ptr, LPARAM lparam, DWORD *pRe
     PROPSHEETUI_INFO_HEADER_ hdr = {};
     hdr.cbSize = sizeof(hdr);
     hdr.hWndParent = hwnd;
-    root.info.Reason = PROPSHEETUI_REASON_GET_INFO_HEADER_;
-    { tt::AppCall app; r = root.cb(&root.info, (LPARAM)&hdr); }
+    root.info->Reason = PROPSHEETUI_REASON_GET_INFO_HEADER_;
+    { tt::AppCall app; r = root.cb(root.info, (LPARAM)&hdr); }
     if (r <= 0) {
         destroy_all(FALSE);
         cpsui_destroy_pages_from(&ctx, 0);
@@ -858,7 +866,7 @@ LONG common_propsheet_ui_impl(HWND hwnd, void *cb_ptr, LPARAM lparam, DWORD *pRe
     if (!rs->sheet_invoked) cpsui_destroy_pages_from(&ctx, 0);
 
     destroy_all(ps_ret >= 0 ? TRUE : FALSE);
-    DWORD final_res = ctx.result_set ? ctx.result : (DWORD)root.info.Result;
+    DWORD final_res = ctx.result_set ? ctx.result : (DWORD)root.info->Result;
     cpsui_write_result(pResult, final_res);
     return finish(ps_ret < 0 ? ERR_CPSUI_GETLASTERROR_ : (LONG)ps_ret);
 }

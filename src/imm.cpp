@@ -2119,6 +2119,38 @@ void sync_ime_ui_window(DWORD tid, void *hkl)
 }
 }   // namespace
 
+static void *stage_guest_pair(bool has_a, const void *a, size_t a_bytes, size_t a_nul,
+                              bool has_b, const void *b, size_t b_bytes, size_t b_nul,
+                              const void **out_a, const void **out_b)
+{
+    *out_a = nullptr;
+    *out_b = nullptr;
+    if (!has_a && !has_b) return nullptr;
+    size_t sz_a = 0, sz_b = 0, total = 0;
+    if (has_a) {
+        if (!tt::checked_add(a_bytes, a_nul, &sz_a) || !tt::checked_add(sz_a, (size_t)7u, &sz_a)) return nullptr;
+        sz_a &= ~(size_t)7u;
+        if (!sz_a) sz_a = 8u;
+    }
+    if (has_b) {
+        if (!tt::checked_add(b_bytes, b_nul, &sz_b) || !tt::checked_add(sz_b, (size_t)7u, &sz_b)) return nullptr;
+        sz_b &= ~(size_t)7u;
+        if (!sz_b) sz_b = 8u;
+    }
+    if (!tt::checked_add(sz_a, sz_b, &total)) return nullptr;
+    BYTE *blk = (BYTE *)tt_heap_alloc(total, true);
+    if (!blk) return nullptr;
+    if (has_a) {
+        if (a_bytes) memcpy(blk, a, a_bytes);
+        *out_a = blk;
+    }
+    if (has_b) {
+        if (b_bytes) memcpy(blk + sz_a, b, b_bytes);
+        *out_b = blk + sz_a;
+    }
+    return blk;
+}
+
 static BOOL call_ime_set_comp(void *himc, DWORD index, const void *comp, DWORD clen, const void *read, DWORD rlen, bool ansi)
 {
     void *hkl = tt_user_thread_hkl();
@@ -2130,6 +2162,9 @@ static BOOL call_ime_set_comp(void *himc, DWORD index, const void *comp, DWORD c
     bool caller_u = !ansi;
     if (caller_u == ime_u) { tt::AppCall ac; return fn(himc, index, comp, clen, read, rlen); }
     if (index == SCS_SETSTR) {
+        const void *gc = nullptr, *gr = nullptr;
+        DWORD gclen = 0, grlen = 0;
+        void *blk = nullptr;
         if (caller_u && !ime_u) {
             std::string ca, ra;
             if (comp && clen) {
@@ -2140,8 +2175,9 @@ static BOOL call_ime_set_comp(void *himc, DWORD index, const void *comp, DWORD c
                 if (!tt_mem_readable(read, rlen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
                 ra = to_acp(std::u16string((const char16_t *)read, rlen / 2));
             }
-            tt::AppCall ac;
-            return fn(himc, index, comp ? ca.data() : nullptr, (DWORD)ca.size(), read ? ra.data() : nullptr, (DWORD)ra.size());
+            gclen = (DWORD)ca.size();
+            grlen = (DWORD)ra.size();
+            blk = stage_guest_pair(comp != nullptr, ca.data(), ca.size(), 1, read != nullptr, ra.data(), ra.size(), 1, &gc, &gr);
         } else {
             std::u16string cw, rw;
             if (comp && clen) {
@@ -2152,9 +2188,17 @@ static BOOL call_ime_set_comp(void *himc, DWORD index, const void *comp, DWORD c
                 if (!tt_mem_readable(read, rlen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
                 rw = from_acp((const char *)read, (int)rlen);
             }
-            tt::AppCall ac;
-            return fn(himc, index, comp ? cw.data() : nullptr, (DWORD)(cw.size() * 2), read ? rw.data() : nullptr, (DWORD)(rw.size() * 2));
+            gclen = (DWORD)(cw.size() * 2);
+            grlen = (DWORD)(rw.size() * 2);
+            blk = stage_guest_pair(comp != nullptr, cw.data(), cw.size() * 2, 2, read != nullptr, rw.data(), rw.size() * 2, 2, &gc, &gr);
         }
+        if ((comp || read) && !blk) return FALSE;
+        tt::UnwindUndo u_blk(blk, tt_heap_free);
+        BOOL ret;
+        { tt::AppCall ac; ret = fn(himc, index, gc, gclen, gr, grlen); }
+        u_blk.end();
+        if (blk) tt_heap_free(blk);
+        return ret;
     }
     tt::AppCall ac;
     return fn(himc, index, comp, clen, read, rlen);
@@ -2420,6 +2464,8 @@ static BOOL call_ime_reg_word(void *hkl, const void *reading, DWORD style, const
     if (!fn) return FALSE;
     bool ime_u = (g.info.fdwProperty & IME_PROP_UNICODE_) != 0;
     if (wide == ime_u) { tt::AppCall ac; return fn(reading, style, word); }
+    const void *gr = nullptr, *gw = nullptr;
+    void *blk = nullptr;
     if (wide && !ime_u) {
         std::string r_a, w_a;
         if (reading) {
@@ -2432,22 +2478,28 @@ static BOOL call_ime_reg_word(void *hkl, const void *reading, DWORD style, const
             if (!tt_safe_wcsnlen((const WCHAR *)word, 65536, &n)) return FALSE;
             w_a = to_acp(std::u16string((const char16_t *)word, n));
         }
-        tt::AppCall ac;
-        return fn(reading ? r_a.c_str() : nullptr, style, word ? w_a.c_str() : nullptr);
+        blk = stage_guest_pair(reading != nullptr, r_a.data(), r_a.size(), 1, word != nullptr, w_a.data(), w_a.size(), 1, &gr, &gw);
+    } else {
+        std::u16string r_w, w_w;
+        if (reading) {
+            size_t n = 0;
+            if (!tt_safe_cstrnlen((const char *)reading, 65536, &n)) return FALSE;
+            r_w = from_acp((const char *)reading, (int)n);
+        }
+        if (word) {
+            size_t n = 0;
+            if (!tt_safe_cstrnlen((const char *)word, 65536, &n)) return FALSE;
+            w_w = from_acp((const char *)word, (int)n);
+        }
+        blk = stage_guest_pair(reading != nullptr, r_w.data(), r_w.size() * 2, 2, word != nullptr, w_w.data(), w_w.size() * 2, 2, &gr, &gw);
     }
-    std::u16string r_w, w_w;
-    if (reading) {
-        size_t n = 0;
-        if (!tt_safe_cstrnlen((const char *)reading, 65536, &n)) return FALSE;
-        r_w = from_acp((const char *)reading, (int)n);
-    }
-    if (word) {
-        size_t n = 0;
-        if (!tt_safe_cstrnlen((const char *)word, 65536, &n)) return FALSE;
-        w_w = from_acp((const char *)word, (int)n);
-    }
-    tt::AppCall ac;
-    return fn(reading ? r_w.c_str() : nullptr, style, word ? w_w.c_str() : nullptr);
+    if ((reading || word) && !blk) return FALSE;
+    tt::UnwindUndo u_blk(blk, tt_heap_free);
+    BOOL ret;
+    { tt::AppCall ac; ret = fn(gr, style, gw); }
+    u_blk.end();
+    if (blk) tt_heap_free(blk);
+    return ret;
 }
 
 static WINAPI BOOL tt_ImmRegisterWordW(void *hkl, LPCWSTR lpszReading, DWORD dwStyle, LPCWSTR lpszRegister)
@@ -2523,21 +2575,41 @@ struct enum_regword_thunk_a2w { REGWORDENUMW_ cb; void *user; };
 static int WINAPI enum_regword_a2w_cb(LPCSTR reading, DWORD style, LPCSTR word, void *data)
 {
     auto *ctx = (enum_regword_thunk_a2w *)data;
-    std::u16string r, w;
-    if (reading) { size_t n = 0; if (tt_safe_cstrnlen(reading, 65536, &n)) r = from_acp(reading, (int)n); }
-    if (word)    { size_t n = 0; if (tt_safe_cstrnlen(word, 65536, &n))    w = from_acp(word, (int)n); }
-    tt::AppCall ac;
-    return ctx->cb(reading ? (LPCWSTR)r.c_str() : nullptr, style, word ? (LPCWSTR)w.c_str() : nullptr, ctx->user);
+    const void *gr = nullptr, *gw = nullptr;
+    void *blk = nullptr;
+    {
+        std::u16string r, w;
+        if (reading) { size_t n = 0; if (tt_safe_cstrnlen(reading, 65536, &n)) r = from_acp(reading, (int)n); }
+        if (word)    { size_t n = 0; if (tt_safe_cstrnlen(word, 65536, &n))    w = from_acp(word, (int)n); }
+        blk = stage_guest_pair(reading != nullptr, r.data(), r.size() * 2, 2, word != nullptr, w.data(), w.size() * 2, 2, &gr, &gw);
+    }
+    if ((reading || word) && !blk) return 0;
+    tt::UnwindUndo u_blk(blk, tt_heap_free);
+    int ret;
+    { tt::AppCall ac; ret = ctx->cb((LPCWSTR)gr, style, (LPCWSTR)gw, ctx->user); }
+    u_blk.end();
+    if (blk) tt_heap_free(blk);
+    return ret;
 }
 struct enum_regword_thunk_w2a { REGWORDENUMA_ cb; void *user; };
 static int WINAPI enum_regword_w2a_cb(LPCWSTR reading, DWORD style, LPCWSTR word, void *data)
 {
     auto *ctx = (enum_regword_thunk_w2a *)data;
-    std::string r, w;
-    if (reading) { size_t n = 0; if (tt_safe_wcsnlen(reading, 65536, &n)) r = to_acp(std::u16string((const char16_t *)reading, n)); }
-    if (word)    { size_t n = 0; if (tt_safe_wcsnlen(word, 65536, &n))    w = to_acp(std::u16string((const char16_t *)word, n)); }
-    tt::AppCall ac;
-    return ctx->cb(reading ? r.c_str() : nullptr, style, word ? w.c_str() : nullptr, ctx->user);
+    const void *gr = nullptr, *gw = nullptr;
+    void *blk = nullptr;
+    {
+        std::string r, w;
+        if (reading) { size_t n = 0; if (tt_safe_wcsnlen(reading, 65536, &n)) r = to_acp(std::u16string((const char16_t *)reading, n)); }
+        if (word)    { size_t n = 0; if (tt_safe_wcsnlen(word, 65536, &n))    w = to_acp(std::u16string((const char16_t *)word, n)); }
+        blk = stage_guest_pair(reading != nullptr, r.data(), r.size(), 1, word != nullptr, w.data(), w.size(), 1, &gr, &gw);
+    }
+    if ((reading || word) && !blk) return 0;
+    tt::UnwindUndo u_blk(blk, tt_heap_free);
+    int ret;
+    { tt::AppCall ac; ret = ctx->cb((LPCSTR)gr, style, (LPCSTR)gw, ctx->user); }
+    u_blk.end();
+    if (blk) tt_heap_free(blk);
+    return ret;
 }
 
 static UINT call_ime_enum_reg_word(void *hkl, void *proc, const void *reading, DWORD style, const void *word, void *data, bool wide, bool *handled)
@@ -2550,20 +2622,38 @@ static UINT call_ime_enum_reg_word(void *hkl, void *proc, const void *reading, D
     if (!fn) return 0;
     bool ime_u = (g.info.fdwProperty & IME_PROP_UNICODE_) != 0;
     if (wide == ime_u) { tt::AppCall ac; return fn(proc, reading, style, word, data); }
+    const void *gr = nullptr, *gw = nullptr;
+    void *blk = nullptr;
     if (wide && !ime_u) {
-        std::string r_a, w_a;
-        if (reading) { size_t n = 0; if (!tt_safe_wcsnlen((const WCHAR *)reading, 65536, &n)) return 0; r_a = to_acp(std::u16string((const char16_t *)reading, n)); }
-        if (word)    { size_t n = 0; if (!tt_safe_wcsnlen((const WCHAR *)word, 65536, &n)) return 0;    w_a = to_acp(std::u16string((const char16_t *)word, n)); }
+        {
+            std::string r_a, w_a;
+            if (reading) { size_t n = 0; if (!tt_safe_wcsnlen((const WCHAR *)reading, 65536, &n)) return 0; r_a = to_acp(std::u16string((const char16_t *)reading, n)); }
+            if (word)    { size_t n = 0; if (!tt_safe_wcsnlen((const WCHAR *)word, 65536, &n)) return 0;    w_a = to_acp(std::u16string((const char16_t *)word, n)); }
+            blk = stage_guest_pair(reading != nullptr, r_a.data(), r_a.size(), 1, word != nullptr, w_a.data(), w_a.size(), 1, &gr, &gw);
+        }
+        if ((reading || word) && !blk) return 0;
         enum_regword_thunk_a2w thunk{ (REGWORDENUMW_)proc, data };
-        tt::AppCall ac;
-        return fn((void *)enum_regword_a2w_cb, reading ? r_a.c_str() : nullptr, style, word ? w_a.c_str() : nullptr, &thunk);
+        tt::UnwindUndo u_blk(blk, tt_heap_free);
+        UINT ret;
+        { tt::AppCall ac; ret = fn((void *)enum_regword_a2w_cb, gr, style, gw, &thunk); }
+        u_blk.end();
+        if (blk) tt_heap_free(blk);
+        return ret;
     }
-    std::u16string r_w, w_w;
-    if (reading) { size_t n = 0; if (!tt_safe_cstrnlen((const char *)reading, 65536, &n)) return 0; r_w = from_acp((const char *)reading, (int)n); }
-    if (word)    { size_t n = 0; if (!tt_safe_cstrnlen((const char *)word, 65536, &n)) return 0;    w_w = from_acp((const char *)word, (int)n); }
+    {
+        std::u16string r_w, w_w;
+        if (reading) { size_t n = 0; if (!tt_safe_cstrnlen((const char *)reading, 65536, &n)) return 0; r_w = from_acp((const char *)reading, (int)n); }
+        if (word)    { size_t n = 0; if (!tt_safe_cstrnlen((const char *)word, 65536, &n)) return 0;    w_w = from_acp((const char *)word, (int)n); }
+        blk = stage_guest_pair(reading != nullptr, r_w.data(), r_w.size() * 2, 2, word != nullptr, w_w.data(), w_w.size() * 2, 2, &gr, &gw);
+    }
+    if ((reading || word) && !blk) return 0;
     enum_regword_thunk_w2a thunk{ (REGWORDENUMA_)proc, data };
-    tt::AppCall ac;
-    return fn((void *)enum_regword_w2a_cb, reading ? r_w.c_str() : nullptr, style, word ? w_w.c_str() : nullptr, &thunk);
+    tt::UnwindUndo u_blk(blk, tt_heap_free);
+    UINT ret;
+    { tt::AppCall ac; ret = fn((void *)enum_regword_w2a_cb, gr, style, gw, &thunk); }
+    u_blk.end();
+    if (blk) tt_heap_free(blk);
+    return ret;
 }
 
 static WINAPI UINT tt_ImmEnumRegisterWordW(void *hkl, REGWORDENUMW_ lpfnEnumProc, LPCWSTR lpszReading, DWORD dwStyle, LPCWSTR lpszRegister, void *lpData)
@@ -2577,24 +2667,60 @@ static WINAPI UINT tt_ImmEnumRegisterWordW(void *hkl, REGWORDENUMW_ lpfnEnumProc
     if (lpszReading && !tt_safe_wcsnlen(lpszReading, 65536, &rlen)) return 0;
     if (lpszRegister && !tt_safe_wcsnlen(lpszRegister, 65536, &wlen)) return 0;
     DWORD kl = (DWORD)(uintptr_t)hkl;
-    std::u16string rd = lpszReading ? std::u16string((const char16_t *)lpszReading, rlen) : u"";
-    std::u16string wd = lpszRegister ? std::u16string((const char16_t *)lpszRegister, wlen) : u"";
-    std::vector<reg_word> matches;
+    struct FlatW { const WCHAR *r; const WCHAR *w; DWORD style; };
+    BYTE *flat = nullptr;
+    size_t count = 0;
     {
-        tt::ScopedLock l(imm_lock);
-        for (const auto &rw : registered_words) {
-            if (rw.hkl != kl) continue;
-            if (dwStyle && rw.style != dwStyle) continue;
-            if (lpszReading && rw.reading != rd) continue;
-            if (lpszRegister && rw.word != wd) continue;
-            matches.push_back(rw);
+        std::u16string rd = lpszReading ? std::u16string((const char16_t *)lpszReading, rlen) : u"";
+        std::u16string wd = lpszRegister ? std::u16string((const char16_t *)lpszRegister, wlen) : u"";
+        std::vector<reg_word> matches;
+        {
+            tt::ScopedLock l(imm_lock);
+            for (const auto &rw : registered_words) {
+                if (rw.hkl != kl) continue;
+                if (dwStyle && rw.style != dwStyle) continue;
+                if (lpszReading && rw.reading != rd) continue;
+                if (lpszRegister && rw.word != wd) continue;
+                matches.push_back(rw);
+            }
+        }
+        count = matches.size();
+        if (!count) return 0;
+        size_t hdr = 0;
+        if (!tt::checked_mul(count, sizeof(FlatW), &hdr) || !tt::checked_add(hdr, (size_t)7u, &hdr)) return 0;
+        hdr &= ~(size_t)7u;
+        size_t total = hdr;
+        for (const auto &rw : matches) {
+            size_t rb = (rw.reading.size() + 1) * sizeof(WCHAR);
+            size_t wb = (rw.word.size() + 1) * sizeof(WCHAR);
+            if (!tt::checked_add(total, rb, &total) || !tt::checked_add(total, wb, &total)) return 0;
+        }
+        flat = (BYTE *)tt_heap_alloc(total, true);
+        if (!flat) return 0;
+        auto *ents = (FlatW *)flat;
+        size_t off = hdr;
+        for (size_t i = 0; i < count; i++) {
+            const auto &rw = matches[i];
+            size_t rb = (rw.reading.size() + 1) * sizeof(WCHAR);
+            size_t wb = (rw.word.size() + 1) * sizeof(WCHAR);
+            ents[i].r = (const WCHAR *)(flat + off);
+            if (!rw.reading.empty()) memcpy(flat + off, rw.reading.data(), rw.reading.size() * sizeof(WCHAR));
+            off += rb;
+            ents[i].w = (const WCHAR *)(flat + off);
+            if (!rw.word.empty()) memcpy(flat + off, rw.word.data(), rw.word.size() * sizeof(WCHAR));
+            off += wb;
+            ents[i].style = rw.style;
         }
     }
+    tt::UnwindUndo u_flat(flat, tt_heap_free);
+    const auto *ents = (const FlatW *)flat;
     UINT ret = 0;
-    for (const auto &rw : matches) {
-        { tt::AppCall ac; ret = (UINT)lpfnEnumProc((LPCWSTR)rw.reading.c_str(), rw.style, (LPCWSTR)rw.word.c_str(), lpData); }
+    for (size_t i = 0; i < count; i++) {
+        { tt::AppCall ac; ret = (UINT)lpfnEnumProc(ents[i].r, ents[i].style, ents[i].w, lpData); }
         if (!ret) break;
     }
+    u_flat.end();
+    tt_heap_free(flat);
     return ret;
 }
 
@@ -2609,25 +2735,60 @@ static WINAPI UINT tt_ImmEnumRegisterWordA(void *hkl, REGWORDENUMA_ lpfnEnumProc
     if (lpszReading && !tt_safe_cstrnlen(lpszReading, 65536, &rlen)) return 0;
     if (lpszRegister && !tt_safe_cstrnlen(lpszRegister, 65536, &wlen)) return 0;
     DWORD kl = (DWORD)(uintptr_t)hkl;
-    std::u16string rd = lpszReading ? from_acp(lpszReading, (int)rlen) : u"";
-    std::u16string wd = lpszRegister ? from_acp(lpszRegister, (int)wlen) : u"";
-    std::vector<reg_word> matches;
+    struct FlatA { const char *r; const char *w; DWORD style; };
+    BYTE *flat = nullptr;
+    size_t count = 0;
     {
-        tt::ScopedLock l(imm_lock);
-        for (const auto &rw : registered_words) {
-            if (rw.hkl != kl) continue;
-            if (dwStyle && rw.style != dwStyle) continue;
-            if (lpszReading && rw.reading != rd) continue;
-            if (lpszRegister && rw.word != wd) continue;
-            matches.push_back(rw);
+        std::u16string rd = lpszReading ? from_acp(lpszReading, (int)rlen) : u"";
+        std::u16string wd = lpszRegister ? from_acp(lpszRegister, (int)wlen) : u"";
+        std::vector<reg_word> raw;
+        {
+            tt::ScopedLock l(imm_lock);
+            for (const auto &rw : registered_words) {
+                if (rw.hkl != kl) continue;
+                if (dwStyle && rw.style != dwStyle) continue;
+                if (lpszReading && rw.reading != rd) continue;
+                if (lpszRegister && rw.word != wd) continue;
+                raw.push_back(rw);
+            }
+        }
+        count = raw.size();
+        if (!count) return 0;
+        struct MatchA { std::string r, w; DWORD style; };
+        std::vector<MatchA> matches;
+        matches.reserve(count);
+        for (const auto &rw : raw) matches.push_back({ to_acp(rw.reading), to_acp(rw.word), rw.style });
+        size_t hdr = 0;
+        if (!tt::checked_mul(count, sizeof(FlatA), &hdr) || !tt::checked_add(hdr, (size_t)7u, &hdr)) return 0;
+        hdr &= ~(size_t)7u;
+        size_t total = hdr;
+        for (const auto &m : matches) {
+            if (!tt::checked_add(total, m.r.size() + 1, &total) || !tt::checked_add(total, m.w.size() + 1, &total)) return 0;
+        }
+        flat = (BYTE *)tt_heap_alloc(total, true);
+        if (!flat) return 0;
+        auto *ents = (FlatA *)flat;
+        size_t off = hdr;
+        for (size_t i = 0; i < count; i++) {
+            const auto &m = matches[i];
+            ents[i].r = (const char *)(flat + off);
+            if (!m.r.empty()) memcpy(flat + off, m.r.data(), m.r.size());
+            off += m.r.size() + 1;
+            ents[i].w = (const char *)(flat + off);
+            if (!m.w.empty()) memcpy(flat + off, m.w.data(), m.w.size());
+            off += m.w.size() + 1;
+            ents[i].style = m.style;
         }
     }
+    tt::UnwindUndo u_flat(flat, tt_heap_free);
+    const auto *ents = (const FlatA *)flat;
     UINT ret = 0;
-    for (const auto &rw : matches) {
-        std::string ard = to_acp(rw.reading), awd = to_acp(rw.word);
-        { tt::AppCall ac; ret = (UINT)lpfnEnumProc(ard.c_str(), rw.style, awd.c_str(), lpData); }
+    for (size_t i = 0; i < count; i++) {
+        { tt::AppCall ac; ret = (UINT)lpfnEnumProc(ents[i].r, ents[i].style, ents[i].w, lpData); }
         if (!ret) break;
     }
+    u_flat.end();
+    tt_heap_free(flat);
     return ret;
 }
 
@@ -2642,9 +2803,11 @@ static WINAPI UINT tt_ImmGetRegisterWordStyleW(void *hkl, UINT nItem, STYLEBUFW_
         bool ime_u = (g.info.fdwProperty & IME_PROP_UNICODE_) != 0;
         if (!lpStyleBuf || nItem == 0 || ime_u) { tt::AppCall ac; return fn(nItem, lpStyleBuf); }
         if (nItem > 65536) return 0;
-        std::vector<STYLEBUFA_> tmp(nItem);
+        auto *tmp = (STYLEBUFA_ *)tt_heap_alloc((size_t)nItem * sizeof(STYLEBUFA_), true);
+        if (!tmp) return 0;
+        tt::UnwindUndo u_tmp(tmp, tt_heap_free);
         UINT r;
-        { tt::AppCall ac; r = fn(nItem, tmp.data()); }
+        { tt::AppCall ac; r = fn(nItem, tmp); }
         if (r > 0 && r <= nItem && tt_mem_writable(lpStyleBuf, (size_t)r * sizeof(STYLEBUFW_))) {
             for (UINT i = 0; i < r; i++) {
                 lpStyleBuf[i].dwStyle = tmp[i].dwStyle;
@@ -2655,6 +2818,8 @@ static WINAPI UINT tt_ImmGetRegisterWordStyleW(void *hkl, UINT nItem, STYLEBUFW_
                 if (cp) memcpy(lpStyleBuf[i].szDescription, w.data(), cp * sizeof(WCHAR));
             }
         }
+        u_tmp.end();
+        tt_heap_free(tmp);
         return r;
     }
     if (!real_ime(hkl)) return 0;
@@ -2674,9 +2839,11 @@ static WINAPI UINT tt_ImmGetRegisterWordStyleA(void *hkl, UINT nItem, STYLEBUFA_
         bool ime_u = (g.info.fdwProperty & IME_PROP_UNICODE_) != 0;
         if (!lpStyleBuf || nItem == 0 || !ime_u) { tt::AppCall ac; return fn(nItem, lpStyleBuf); }
         if (nItem > 65536) return 0;
-        std::vector<STYLEBUFW_> tmp(nItem);
+        auto *tmp = (STYLEBUFW_ *)tt_heap_alloc((size_t)nItem * sizeof(STYLEBUFW_), true);
+        if (!tmp) return 0;
+        tt::UnwindUndo u_tmp(tmp, tt_heap_free);
         UINT r;
-        { tt::AppCall ac; r = fn(nItem, tmp.data()); }
+        { tt::AppCall ac; r = fn(nItem, tmp); }
         if (r > 0 && r <= nItem && tt_mem_writable(lpStyleBuf, (size_t)r * sizeof(STYLEBUFA_))) {
             for (UINT i = 0; i < r; i++) {
                 lpStyleBuf[i].dwStyle = tmp[i].dwStyle;
@@ -2688,6 +2855,8 @@ static WINAPI UINT tt_ImmGetRegisterWordStyleA(void *hkl, UINT nItem, STYLEBUFA_
                 if (cp) memcpy(lpStyleBuf[i].szDescription, a.data(), cp);
             }
         }
+        u_tmp.end();
+        tt_heap_free(tmp);
         return r;
     }
     if (!real_ime(hkl)) return 0;

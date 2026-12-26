@@ -122,11 +122,11 @@ struct FileStream final : IStream_ {
         if (!dst || !tt_probe_com_iface(dst, 5, true)) return STG_E_INVALIDPOINTER_;
         uint64_t in = 0, out = 0;
         constexpr size_t CHUNK = 65536;
-        BYTE *buf = (BYTE *)malloc(CHUNK);   /* (seen by a stream copied onto itself: it reads what it has written, Win11 26100) */
+        BYTE *buf = (BYTE *)tt_heap_alloc(CHUNK, false);   /* (seen by a stream copied onto itself: it reads what it has written, Win11 26100) */
         if (!buf) return E_OUTOFMEMORY;
         HRESULT hr = S_OK;
         tt::CallRefs refs;
-        refs.hold(buf, free);
+        refs.hold(buf, tt_heap_free);
         AddRef(); refs.hold(this);   /* the target can drop the last reference */
         while (in < n) {
             ULONG want = (ULONG)(n - in < CHUNK ? n - in : CHUNK), got = 0, put_ = 0;
@@ -538,9 +538,9 @@ static WINAPI HRESULT tt_SHReadDataBlockList(IStream_ *s, DBH **list)
         }
         if (size < sizeof(DBH)) continue;
         if (!scratch) {
-            scratch = (BYTE *)malloc(sizeof(DBH) + 0x10000u);
+            scratch = (BYTE *)tt_heap_alloc(sizeof(DBH) + 0x10000u, false);
             if (!scratch) { hr = E_OUTOFMEMORY; break; }
-            refs.hold(scratch, free);
+            refs.hold(scratch, tt_heap_free);
         }
         BYTE *item = scratch + sizeof(DBH);
         memcpy(item, &size, sizeof size);

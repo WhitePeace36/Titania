@@ -142,35 +142,34 @@ bool read_stream_all(IStream_pt *stm, std::string &out)
     return ok;
 }
 
-bool write_stream_all(IStream_pt *stm, const std::string &data)
+bool write_stream_consume(IStream_pt *stm, std::string &&data)
 {
     void *fn = probe_istream_slot(stm, 4);
     if (!fn) return false;
+    size_t len = data.size();
+    if (len == 0) return true;
+    uint8_t *gbuf = (uint8_t *)tt_heap_alloc(len, false);
+    if (!gbuf) return false;
+    memcpy(gbuf, data.data(), len);
+    std::string().swap(data);
+    tt::UnwindUndo undo(gbuf, tt_heap_free);
     auto write_fn = (HRESULT (WINAPI *)(IStream_pt *, const void *, ULONG, ULONG *))fn;
     size_t off = 0;
-    while (off < data.size()) {
-        size_t rem = data.size() - off;
+    bool ok = true;
+    while (off < len) {
+        size_t rem = len - off;
+        ULONG chunk = (ULONG)(rem > 0xFFFFFFFFu ? 0xFFFFFFFFu : rem);
         ULONG written = 0;
         HRESULT hr;
         {
             tt::AppCall app;
-            hr = write_fn(stm, data.data() + off, (ULONG)rem, &written);
+            hr = write_fn(stm, gbuf + off, chunk, &written);
         }
-        if (hr < 0 || written == 0 || written > rem) return false;
+        if (hr < 0 || written == 0 || written > chunk) { ok = false; break; }
         off += written;
     }
-    return true;
-}
-
-bool write_stream_consume(IStream_pt *stm, std::string &&data)
-{
-    auto *heap_xml = new (std::nothrow) std::string(std::move(data));
-    std::string().swap(data);
-    if (!heap_xml) return false;
-    tt::UnwindUndo undo(heap_xml, [](void *p) { delete static_cast<std::string *>(p); });
-    bool ok = write_stream_all(stm, *heap_xml);
     undo.end();
-    delete heap_xml;
+    tt_heap_free(gbuf);
     return ok;
 }
 

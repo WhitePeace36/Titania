@@ -904,11 +904,11 @@ struct Stream final : IStream_ {
         }
         uint64_t total = 0, written = 0;
         constexpr size_t CHUNK = 65536;
-        BYTE *buf = (BYTE *)malloc(CHUNK);
+        BYTE *buf = (BYTE *)tt_heap_alloc(CHUNK, false);
         if (!buf) return E_OUTOFMEMORY;
         HRESULT hr = S_OK;
         tt::CallRefs refs;
-        refs.hold(buf, free);
+        refs.hold(buf, tt_heap_free);
         AddRef(); refs.hold(this);   /* the target can drop the last reference */
         while (total < n) {
             ULONG want = (ULONG)(n - total < CHUNK ? n - total : CHUNK), got = 0, put_ = 0;

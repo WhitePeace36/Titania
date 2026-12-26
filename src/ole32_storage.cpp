@@ -670,9 +670,9 @@ public:
         } else if (to_raw && to_raw->doc == doc && to_raw->e.tree == e.tree && to_raw->e.node == e.node) {
             hr = tt_copy_in_stream<IStream>(this, to_raw, n, &total_r, &total_w);
         } else {
-            uint8_t *buf = n ? (uint8_t *)malloc(65536) : nullptr;
+            uint8_t *buf = n ? (uint8_t *)tt_heap_alloc(65536, false) : nullptr;
             if (n && !buf) return E_OUTOFMEMORY;
-            tt::UnwindUndo buf_u(buf, free);
+            tt::UnwindUndo buf_u(buf, tt_heap_free);
             while (n) {
                 ULONG got = 0, put = 0;
                 if ((hr = Read(buf, (ULONG)std::min<uint64_t>(n, 65536u), &got)) < 0 || !got) break;
@@ -683,7 +683,7 @@ public:
                 n -= got;
             }
             buf_u.end();
-            free(buf);
+            if (buf) tt_heap_free(buf);
         }
         if (rd && !tt_poke_copy(rd, &total_r, sizeof total_r)) return cfb::STG_E_INVALIDPOINTER;
         if (wr && !tt_poke_copy(wr, &total_w, sizeof total_w)) return cfb::STG_E_INVALIDPOINTER;
@@ -1339,25 +1339,32 @@ public:
     {
         HRESULT hr;
         constexpr DWORD RW_EX = STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
+        size_t alen = 0;
+        while (as[alen]) alen++;
+        WCHAR *gas = (WCHAR *)tt_heap_alloc((alen + 1) * sizeof(WCHAR), false);
+        if (!gas) return cfb::STG_E_INSUFFICIENTMEMORY;
+        memcpy(gas, as, (alen + 1) * sizeof(WCHAR));
+        tt::CallRefs name_refs;
+        name_refs.hold(gas, tt_heap_free);
         if (in.type == cfb::T_STREAM) {
             IStream *s = nullptr;
-            { tt::AppCall app; hr = dst->CreateStream(as, (over != Over::no ? STGM_CREATE : 0u) | RW_EX, 0, 0, &s); }
+            { tt::AppCall app; hr = dst->CreateStream(gas, (over != Over::no ? STGM_CREATE : 0u) | RW_EX, 0, 0, &s); }
             if (hr < 0) return hr;
             if (!s) return cfb::STG_E_INVALIDPOINTER;
             tt::CallRefs refs;
             refs.hold(s, [](void *p) { tt::com_release_safe(static_cast<IStream *>(p)); });
             if (!tt_probe_com_iface(s, 5, true)) {
                 refs.undo(s);
-                { tt::AppCall app; dst->DestroyElement(as); }
+                { tt::AppCall app; dst->DestroyElement(gas); }
                 return cfb::STG_E_INVALIDPOINTER;
             }
-            uint8_t *buf = (uint8_t *)malloc(65536);
+            uint8_t *buf = (uint8_t *)tt_heap_alloc(65536, false);
             if (!buf) {
                 refs.undo(s);
-                { tt::AppCall app; dst->DestroyElement(as); }
+                { tt::AppCall app; dst->DestroyElement(gas); }
                 return cfb::STG_E_INSUFFICIENTMEMORY;
             }
-            refs.hold(buf, free);
+            refs.hold(buf, tt_heap_free);
             for (uint64_t off = 0;;) {
                 size_t got = 0;
                 {
@@ -1374,17 +1381,17 @@ public:
             }
             refs.undo(buf);
             refs.undo(s);
-            if (hr < 0) { tt::AppCall app; dst->DestroyElement(as); }   /* a cut element does not stay (Win11 26100) */
+            if (hr < 0) { tt::AppCall app; dst->DestroyElement(gas); }   /* a cut element does not stay (Win11 26100) */
             return hr < 0 ? hr : S_OK;
         }
         IStorage *sub = nullptr;
         bool made = true;
-        { tt::AppCall app; hr = dst->CreateStorage(as, (over == Over::replace ? STGM_CREATE : 0u) | RW_EX, 0, 0, &sub); }
+        { tt::AppCall app; hr = dst->CreateStorage(gas, (over == Over::replace ? STGM_CREATE : 0u) | RW_EX, 0, 0, &sub); }
         if (over == Over::merge && hr == cfb::STG_E_FILEALREADYEXISTS) {
             /* documented: a storage that is there is not removed, it keeps what the source does not have */
-            { tt::AppCall app; hr = dst->OpenStorage(as, nullptr, RW_EX, nullptr, 0, &sub); }
+            { tt::AppCall app; hr = dst->OpenStorage(gas, nullptr, RW_EX, nullptr, 0, &sub); }
             made = hr == cfb::STG_E_FILENOTFOUND;   /* a stream */
-            if (made) { tt::AppCall app; hr = dst->CreateStorage(as, STGM_CREATE | RW_EX, 0, 0, &sub); }
+            if (made) { tt::AppCall app; hr = dst->CreateStorage(gas, STGM_CREATE | RW_EX, 0, 0, &sub); }
         }
         if (hr < 0) return hr;
         if (!sub) return cfb::STG_E_INVALIDPOINTER;
@@ -1392,13 +1399,13 @@ public:
         refs.hold(sub, [](void *p) { tt::com_release_safe(static_cast<IStorage *>(p)); });
         if (!tt_probe_com_iface(sub, 17, true)) {
             refs.undo(sub);
-            if (made) { tt::AppCall app; dst->DestroyElement(as); }
+            if (made) { tt::AppCall app; dst->DestroyElement(gas); }
             return cfb::STG_E_INVALIDPOINTER;
         }
         static const std::vector<ustr> no_skip;
         hr = copy_foreign(sc, t, n, n_gen, sub, no_stg, no_stm, no_skip, depth + 1);
         refs.undo(sub);
-        if (hr < 0 && made) { tt::AppCall app; dst->DestroyElement(as); }
+        if (hr < 0 && made) { tt::AppCall app; dst->DestroyElement(gas); }
         return hr;
     }
     HRESULT WINAPI Commit(DWORD flags) override

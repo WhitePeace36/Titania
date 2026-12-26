@@ -382,16 +382,16 @@ static WINAPI int tt_EnumICMProfilesW(HDC hdc, ICMENUMPROCW_ proc, LPARAM param)
             if (it != dc_icm_profile.end()) prof = it->second;
         }
         if (prof.empty()) return -1;
-        buf = (WCHAR *)malloc((prof.size() + 1) * sizeof(WCHAR));
+        buf = (WCHAR *)tt_heap_alloc((prof.size() + 1) * sizeof(WCHAR), false);
         if (!buf) return -1;
         memcpy(buf, prof.data(), prof.size() * sizeof(WCHAR));
         buf[prof.size()] = 0;
     }
-    tt::UnwindUndo u_buf(buf, free);
+    tt::UnwindUndo u_buf(buf, tt_heap_free);
     int r;
     { tt::AppCall app; r = proc(buf, param); }
     u_buf.end();
-    free(buf);
+    tt_heap_free(buf);
     return r;
 }
 
@@ -408,16 +408,16 @@ static WINAPI int tt_EnumICMProfilesA(HDC hdc, ICMENUMPROCA_ proc, LPARAM param)
         }
         if (prof.empty()) return -1;
         std::string a = u16_to_acp(prof);
-        buf = (char *)malloc(a.size() + 1);
+        buf = (char *)tt_heap_alloc(a.size() + 1, false);
         if (!buf) return -1;
         memcpy(buf, a.data(), a.size());
         buf[a.size()] = 0;
     }
-    tt::UnwindUndo u_buf(buf, free);
+    tt::UnwindUndo u_buf(buf, tt_heap_free);
     int r;
     { tt::AppCall app; r = proc(buf, param); }
     u_buf.end();
-    free(buf);
+    tt_heap_free(buf);
     return r;
 }
 

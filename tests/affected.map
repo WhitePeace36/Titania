@@ -15673,3 +15673,14 @@ src/quartz.cpp                       ^test_h16_orpc_1440\b
 src/p3_zero_empty.cpp                ^test_h16_orpc_1440\b
 src/p3_nobuiltin_a.cpp               ^test_h16_orpc_1440\b
 src/p2_security_ext.cpp              ^test_h16_orpc_1440\b
+# test_h16_rodui_1440: Hunt-16 H16S-HOST-RODATA-TO-GUEST (9 files)
+tests/test_h16_rodui_1440.c          ^test_h16_rodui_1440\b
+src/ole32_storage.cpp                ^test_h16_rodui_1440\b
+src/shlwapi.cpp                      ^test_h16_rodui_1440\b
+src/shlwapi_stream.cpp               ^test_h16_rodui_1440\b
+src/shell32_menu.cpp                 ^test_h16_rodui_1440\b
+src/gdi_ext.cpp                      ^test_h16_rodui_1440\b
+src/imm.cpp                          ^test_h16_rodui_1440\b
+src/prntvpt.cpp                      ^test_h16_rodui_1440\b
+src/xps.cpp                          ^test_h16_rodui_1440\b
+src/ui_satellites.cpp                ^test_h16_rodui_1440\b
