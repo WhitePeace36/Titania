@@ -4157,55 +4157,58 @@ static WINAPI LRESULT tt_ShellHookProc(int code, WPARAM wParam, LPARAM lParam)
 
 /* ------------------------------------------------------------------ RunDLL Entrypoints */
 
-static WINAPI void tt_Control_RunDLLW(HWND hWnd, HINSTANCE hInst, const WCHAR *pszCmdLine, int nCmdShow)
+static bool control_run_dll_parse(const wstr &cmd, WCHAR **out_cpl, WCHAR **out_rest)
 {
-    (void)hInst; (void)nCmdShow;
-    if (!pszCmdLine) return;
+    if (cmd.empty()) return false;
+    /* Parse "<cpl_file>[,<applet>[,<params>]]" */
+    size_t pos = 0;
+    while (pos < cmd.size() && cmd[pos] == u' ') pos++;
+    wstr cpl, rest;
+    if (pos < cmd.size() && cmd[pos] == u'"') {
+        size_t cl = cmd.find(u'"', pos + 1);
+        if (cl == wstr::npos) return false;
+        cpl = cmd.substr(pos + 1, cl - pos - 1);
+        size_t comma = cmd.find(u',', cl + 1);
+        if (comma != wstr::npos) rest = cmd.substr(comma + 1);
+    } else {
+        size_t comma = cmd.find(u',', pos);
+        if (comma == wstr::npos) {
+            cpl = cmd.substr(pos);
+        } else {
+            cpl = cmd.substr(pos, comma - pos);
+            rest = cmd.substr(comma + 1);
+        }
+    }
+    if (cpl.empty()) return false;
+    size_t cbytes = 0;
+    if (!tt::checked_mul(cpl.size() + 1, sizeof(WCHAR), &cbytes)) return false;
+    WCHAR *cpl_buf = (WCHAR *)tt_heap_alloc(cbytes, false);
+    if (!cpl_buf) return false;
+    memcpy(cpl_buf, cpl.c_str(), cbytes);
+    WCHAR *rest_buf = nullptr;
+    if (!rest.empty()) {
+        size_t rbytes = 0;
+        if (!tt::checked_mul(rest.size() + 1, sizeof(WCHAR), &rbytes)) { tt_heap_free(cpl_buf); return false; }
+        rest_buf = (WCHAR *)tt_heap_alloc(rbytes, false);
+        if (!rest_buf) { tt_heap_free(cpl_buf); return false; }
+        memcpy(rest_buf, rest.c_str(), rbytes);
+    }
+    *out_cpl = cpl_buf;
+    *out_rest = rest_buf;
+    return true;
+}
 
+static void control_run_dll_exec(HWND hWnd, WCHAR *cpl_buf, WCHAR *rest_buf)
+{
     auto ll  = TT_BUILTIN_FN("kernel32", LoadLibraryW, HMODULE, const WCHAR *);
     auto gpa = TT_BUILTIN_FN("kernel32", GetProcAddress, void *, HMODULE, const char *);
     auto fl  = TT_BUILTIN_FN("kernel32", FreeLibrary, BOOL, HMODULE);
-    if (!ll || !gpa || !fl) return;
-
-    HMODULE mod = nullptr;
-    WCHAR *cpl_buf = nullptr;
-    WCHAR *rest_buf = nullptr;
-    {
-        wstr cmd;
-        if (!safe_read_w(pszCmdLine, cmd) || cmd.empty()) return;
-        /* Parse "<cpl_file>[,<applet>[,<params>]]" */
-        size_t pos = 0;
-        while (pos < cmd.size() && cmd[pos] == u' ') pos++;
-        wstr cpl, rest;
-        if (pos < cmd.size() && cmd[pos] == u'"') {
-            size_t cl = cmd.find(u'"', pos + 1);
-            if (cl == wstr::npos) return;
-            cpl = cmd.substr(pos + 1, cl - pos - 1);
-            size_t comma = cmd.find(u',', cl + 1);
-            if (comma != wstr::npos) rest = cmd.substr(comma + 1);
-        } else {
-            size_t comma = cmd.find(u',', pos);
-            if (comma == wstr::npos) {
-                cpl = cmd.substr(pos);
-            } else {
-                cpl = cmd.substr(pos, comma - pos);
-                rest = cmd.substr(comma + 1);
-            }
-        }
-        if (cpl.empty()) return;
-        size_t cbytes = 0;
-        if (!tt::checked_mul(cpl.size() + 1, sizeof(WCHAR), &cbytes)) return;
-        cpl_buf = (WCHAR *)tt_heap_alloc(cbytes, false);
-        if (!cpl_buf) return;
-        memcpy(cpl_buf, cpl.c_str(), cbytes);
-        if (!rest.empty()) {
-            size_t rbytes = 0;
-            if (!tt::checked_mul(rest.size() + 1, sizeof(WCHAR), &rbytes)) { tt_heap_free(cpl_buf); return; }
-            rest_buf = (WCHAR *)tt_heap_alloc(rbytes, false);
-            if (!rest_buf) { tt_heap_free(cpl_buf); return; }
-            memcpy(rest_buf, rest.c_str(), rbytes);
-        }
+    if (!ll || !gpa || !fl) {
+        tt_heap_free(cpl_buf);
+        if (rest_buf) tt_heap_free(rest_buf);
+        return;
     }
+    HMODULE mod = nullptr;
     {
         tt::UnwindUndo undo_rest_ll(rest_buf, [](void *p) { if (p) tt_heap_free(p); });
         tt::UnwindUndo undo_cpl(cpl_buf, [](void *p) { if (p) tt_heap_free(p); });
@@ -4241,13 +4244,30 @@ static WINAPI void tt_Control_RunDLLW(HWND hWnd, HINSTANCE hInst, const WCHAR *p
     fl(mod);
 }
 
+static WINAPI void tt_Control_RunDLLW(HWND hWnd, HINSTANCE hInst, const WCHAR *pszCmdLine, int nCmdShow)
+{
+    (void)hInst; (void)nCmdShow;
+    if (!pszCmdLine) return;
+    WCHAR *cpl_buf = nullptr, *rest_buf = nullptr;
+    {
+        wstr cmd;
+        if (!safe_read_w(pszCmdLine, cmd) || !control_run_dll_parse(cmd, &cpl_buf, &rest_buf)) return;
+    }
+    control_run_dll_exec(hWnd, cpl_buf, rest_buf);
+}
+
 static WINAPI void tt_Control_RunDLLA(HWND hWnd, HINSTANCE hInst, const char *pszCmdLine, int nCmdShow)
 {
+    (void)hInst; (void)nCmdShow;
     if (!pszCmdLine) return;
-    std::string s;
-    if (!safe_read_a(pszCmdLine, s)) return;
-    wstr w = acp_to_w(s.c_str());
-    tt_Control_RunDLLW(hWnd, hInst, w.c_str(), nCmdShow);
+    WCHAR *cpl_buf = nullptr, *rest_buf = nullptr;
+    {
+        std::string s;
+        if (!safe_read_a(pszCmdLine, s)) return;
+        wstr w = acp_to_w(s.c_str());
+        if (!control_run_dll_parse(w, &cpl_buf, &rest_buf)) return;
+    }
+    control_run_dll_exec(hWnd, cpl_buf, rest_buf);
 }
 
 static WINAPI void tt_Control_RunDLL(HWND hWnd, HINSTANCE hInst, const char *pszCmdLine, int nCmdShow)

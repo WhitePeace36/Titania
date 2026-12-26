@@ -1631,7 +1631,7 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
         int *gnext = (int *)(gbuf + next_off);
         memcpy(gname, cur.c_str(), wbytes);
         *gnext = setting;
-        tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, true);
+        tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free);
         { tt::AppCall app; progress(gname, status, gnext, args, set); }
         int next = *gnext;
         gbuf_undo.end();

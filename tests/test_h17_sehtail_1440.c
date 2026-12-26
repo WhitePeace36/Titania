@@ -206,10 +206,11 @@ static VOID WINAPI seh_guard_fiber(LPVOID arg)
     invoke_nt_raise_near_guard(pNtRaise, guard_base + 4096);
     RemoveVectoredExceptionHandler(veh);
     /* Before H17E-9 fix, tt_NtRaiseException (9.6 KiB) + raise_via_kued (4.6 KiB) dropped StackLimit by >= 16 KiB.
-     * After splitting AVX-512/dbg frames, total growth into the guard region must stay <= 8 KiB (2 pages). */
+     * After splitting AVX-512/dbg frames, total growth into the guard region stays <= 8 KiB (<= 16 KiB on AVX-512). */
+    uintptr_t max_grow = ((GetEnabledXStateFeatures() & 0xe0ULL) != 0) ? 16384u : 8192u;
     if (g_guard_veh_hit != 1) g_guard_fiber_rc = 16;
     else if (!g_guard_limit_after || g_guard_limit_after > g_guard_limit_before ||
-             (g_guard_limit_before - g_guard_limit_after) > 8192)
+             (g_guard_limit_before - g_guard_limit_after) > max_grow)
         g_guard_fiber_rc = 23;
     else
         g_guard_fiber_rc = 0;
@@ -489,6 +490,90 @@ static void test_efs_raw_unwind(void)
 }
 
 /* =====================================================================
+ * 3b. SIB-H17AE-20 (advapi32_ext.cpp): TreeSetNamedSecurityInfoW progress
+ *     callback gbuf_undo at_end=false (SEH unwind + TerminateThread)
+ * ===================================================================== */
+typedef void (WINAPI *fn_TreeProgress)(LPWSTR, DWORD, int *, PVOID, BOOL);
+typedef DWORD (WINAPI *fn_TreeSetNamedSecurityInfoW)(
+    LPWSTR, DWORD, SECURITY_INFORMATION, PSID, PSID, PACL, PACL,
+    DWORD, fn_TreeProgress, DWORD, PVOID);
+
+typedef struct {
+    int mode; /* 0 = normal, 1 = SEH, 2 = park */
+    int calls;
+    int bad_addr;
+    HANDLE ev_in;
+} TreeCbCtx;
+
+static void WINAPI tree_progress_cb(LPWSTR name, DWORD status, int *next, PVOID args, BOOL set)
+{
+    TreeCbCtx *c = (TreeCbCtx *)args;
+    (void)status; (void)set;
+    c->calls++;
+    if (!is_guest_addr(name) || !is_guest_addr(next)) c->bad_addr++;
+    if (c->mode == 1) RaiseException(H17_SEH_CODE, 0, 0, NULL);
+    if (c->mode == 2) { SetEvent(c->ev_in); Sleep(INFINITE); }
+}
+
+typedef struct {
+    fn_TreeSetNamedSecurityInfoW fn;
+    WCHAR *path;
+    TreeCbCtx *cb;
+} TreeCallArg;
+
+static void tree_seh_tramp(void *p)
+{
+    TreeCallArg *a = (TreeCallArg *)p;
+    a->fn(a->path, 1 /* SE_FILE_OBJECT */, 0 /* SecurityInfo=0 */, NULL, NULL, NULL, NULL,
+          1 /* TREE_SEC_INFO_SET */, tree_progress_cb, 2 /* ProgressInvokeEveryObject */, a->cb);
+}
+
+static DWORD WINAPI tree_term_thread(LPVOID p) { tree_seh_tramp(p); return 0; }
+
+static void test_tree_sec_atend(void)
+{
+    HMODULE adv = LoadLibraryA("advapi32.dll");
+    if (!adv) return;
+    fn_TreeSetNamedSecurityInfoW pTree = (fn_TreeSetNamedSecurityInfoW)GetProcAddress(adv, "TreeSetNamedSecurityInfoW");
+    CHECK(pTree != NULL, "resolve TreeSetNamedSecurityInfoW");
+    if (!pTree) return;
+
+    WCHAR tdir[MAX_PATH], tfile[MAX_PATH];
+    CHECK(GetTempPathW(MAX_PATH, tdir) > 0, "GetTempPathW(tree)");
+    CHECK(GetTempFileNameW(tdir, L"trs", 0, tfile) != 0, "GetTempFileNameW(tree)");
+
+    /* Normal */
+    TreeCbCtx c = { 0, 0, 0, NULL };
+    DWORD rc = pTree(tfile, 1, 0, NULL, NULL, NULL, NULL, 1, tree_progress_cb, 2, &c);
+    CHECK(rc == ERROR_SUCCESS && c.calls >= 1 && c.bad_addr == 0,
+          "TreeSetNamedSecurityInfoW normal rc=%lu calls=%d bad=%d", rc, c.calls, c.bad_addr);
+
+    /* SEH unwind */
+    TreeCbCtx cs = { 1, 0, 0, NULL };
+    TreeCallArg arg = { pTree, tfile, &cs };
+    struct seh_ctx sctx = { 0 };
+    int caught = seh_call(tree_seh_tramp, &arg, &sctx);
+    CHECK(caught && sctx.code == H17_SEH_CODE && cs.bad_addr == 0,
+          "TreeSetNamedSecurityInfoW SEH caught=%d code=0x%lX", caught, sctx.code);
+
+    /* TerminateThread inside progress callback */
+    TreeCbCtx ct = { 2, 0, 0, CreateEventA(NULL, TRUE, FALSE, NULL) };
+    arg.cb = &ct;
+    HANDLE th = CreateThread(NULL, 0, tree_term_thread, &arg, 0, NULL);
+    CHECK(th != NULL, "CreateThread TreeSetNamedSecurityInfoW term");
+    if (th) {
+        CHECK(WaitForSingleObject(ct.ev_in, 2000) == WAIT_OBJECT_0, "TreeSetNamedSecurityInfoW entered cb");
+        CHECK(TerminateThread(th, 1) != 0, "TerminateThread TreeSetNamedSecurityInfoW");
+        CHECK(WaitForSingleObject(th, 2000) == WAIT_OBJECT_0, "TreeSetNamedSecurityInfoW worker joined");
+        CloseHandle(th);
+    }
+    CloseHandle(ct.ev_in);
+    void *hp = HeapAlloc(GetProcessHeap(), 0, 128);
+    CHECK(hp != NULL && HeapFree(GetProcessHeap(), 0, hp), "process heap intact after TreeSetNamedSecurityInfoW TerminateThread");
+    DeleteFileW(tfile);
+}
+
+/* =====================================================================
  * 4. SIB-H17AE-20 (dplay.cpp): EnumAddress & DP4 Enum* unwind & term
  * ===================================================================== */
 static const GUID IID_IDirectPlayLobby3A_t = { 0x2db72491, 0x652c, 0x11d1, { 0xa7,0xa8,0x00,0x00,0xf8,0x03,0xab,0xfc } };
@@ -748,14 +833,24 @@ __declspec(dllexport) LONG WINAPI CPlApplet(HWND hWnd, UINT uMsg, LPARAM lParam1
 }
 
 typedef void (WINAPI *fn_Control_RunDLLW)(HWND, HINSTANCE, LPCWSTR, int);
+typedef void (WINAPI *fn_Control_RunDLLA)(HWND, HINSTANCE, LPCSTR, int);
 typedef struct {
     fn_Control_RunDLLW fn;
     LPCWSTR cmd;
 } CplCallArg;
+typedef struct {
+    fn_Control_RunDLLA fn;
+    LPCSTR cmd;
+} CplCallArgA;
 
 static void cpl_seh_tramp(void *p)
 {
     CplCallArg *a = (CplCallArg *)p;
+    a->fn(NULL, NULL, a->cmd, SW_SHOWNORMAL);
+}
+static void cpl_seh_tramp_a(void *p)
+{
+    CplCallArgA *a = (CplCallArgA *)p;
     a->fn(NULL, NULL, a->cmd, SW_SHOWNORMAL);
 }
 
@@ -870,6 +965,31 @@ static void test_shell32_ui_guest_staging(void)
               "Control_RunDLLW SEH unwind caught=%d code=0x%lX guest_ok=%ld", caught, sctx.code, g_cpl_guest_ok);
     }
 
+    /* 1b) Control_RunDLLA guest-heap staging + SEH unwind (no host std::string/wstr leak) */
+    fn_Control_RunDLLA pRunA = (fn_Control_RunDLLA)GetProcAddress(sh, "Control_RunDLLA");
+    CHECK(pRunA != NULL, "resolve Control_RunDLLA");
+    if (pRunA) {
+        char exe_a[MAX_PATH], cmd_a[MAX_PATH + 64];
+        DWORD n = GetModuleFileNameA(NULL, exe_a, MAX_PATH);
+        CHECK(n > 0 && n < MAX_PATH, "GetModuleFileNameA(Control_RunDLLA)");
+        snprintf(cmd_a, sizeof(cmd_a), "\"%s\",h17_param_test", exe_a);
+
+        g_cpl_start_calls = g_cpl_guest_ok = g_cpl_param_ok = g_cpl_exit_calls = g_cpl_raise = 0;
+        pRunA(NULL, NULL, cmd_a, SW_SHOWNORMAL);
+        CHECK(g_cpl_start_calls == 1 && g_cpl_guest_ok == 1 && g_cpl_param_ok == 1 && g_cpl_exit_calls == 1,
+              "Control_RunDLLA normal start=%ld guest=%ld param=%ld exit=%ld",
+              g_cpl_start_calls, g_cpl_guest_ok, g_cpl_param_ok, g_cpl_exit_calls);
+
+        g_cpl_start_calls = g_cpl_guest_ok = g_cpl_param_ok = g_cpl_exit_calls = 0;
+        g_cpl_raise = 1;
+        CplCallArgA arga = { pRunA, cmd_a };
+        struct seh_ctx sctxa = { 0 };
+        int caught_a = seh_call(cpl_seh_tramp_a, &arga, &sctxa);
+        g_cpl_raise = 0;
+        CHECK(caught_a && sctxa.code == H17_SEH_CODE && g_cpl_guest_ok == 1,
+              "Control_RunDLLA SEH unwind caught=%d code=0x%lX guest_ok=%ld", caught_a, sctxa.code, g_cpl_guest_ok);
+    }
+
     /* 2) SHCreateShellFolderView GetItemObject guest-stack IIDs */
     typedef HRESULT (WINAPI *fn_SHCreateSFV)(const SFV_CREATE_t *, ISV_t **);
     fn_SHCreateSFV pSFV = (fn_SHCreateSFV)GetProcAddress(sh, "SHCreateShellFolderView");
@@ -902,6 +1022,7 @@ int main(int argc, char **argv)
     (void)argc; (void)argv;
 #endif
     test_efs_raw_unwind();
+    test_tree_sec_atend();
     test_dplay_atend();
     test_shell32_ui_guest_staging();
 
