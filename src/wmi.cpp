@@ -6255,35 +6255,41 @@ public:
             return WBEM_E_INVALID_PARAMETER;
         if (!count) return S_OK;
         SelfPin<HiPerfEnum> self_pin(this);
-        tt::TryBuf local_buf;
-        if (!local_buf.append(ids, (size_t)count * sizeof(LONG)))
-            return E_OUTOFMEMORY;
-        const LONG *local_ids = reinterpret_cast<const LONG *>(local_buf.data());
         auto *doomed = new (std::nothrow) BoxList();
         if (!doomed) return E_OUTOFMEMORY;
         tt::UnwindUndo doomed_undo(doomed, BoxList::cleanup);
         HRESULT hr = S_OK;
-        pthread_mutex_lock(&lock_);
-        size_t max_rm = std::min<size_t>((size_t)count, items_n_);
-        if (max_rm) {
-            size_t bytes = 0;
-            if (!tt::checked_mul(max_rm, sizeof(WmiBox<IWbemObjectAccess> *), &bytes) ||
-                !(doomed->arr = static_cast<WmiBox<IWbemObjectAccess> **>(malloc(bytes)))) {
-                hr = E_OUTOFMEMORY;
-            } else {
-                for (ULONG i = 0; i < count; i++) {
-                    for (size_t j = 0; j < items_n_; j++) {
-                        if (items_[j].id == local_ids[i]) {
-                            doomed->arr[doomed->n++] = items_[j].obj;
-                            if (j + 1 < items_n_) memmove(&items_[j], &items_[j + 1], (items_n_ - j - 1) * sizeof(item));
-                            items_n_--;
-                            break;
+        {
+            tt::TryBuf local_buf;
+            if (!local_buf.append(ids, (size_t)count * sizeof(LONG))) {
+                doomed_undo.back();
+                doomed_undo.end();
+                delete doomed;
+                return E_OUTOFMEMORY;
+            }
+            const LONG *local_ids = reinterpret_cast<const LONG *>(local_buf.data());
+            pthread_mutex_lock(&lock_);
+            size_t max_rm = std::min<size_t>((size_t)count, items_n_);
+            if (max_rm) {
+                size_t bytes = 0;
+                if (!tt::checked_mul(max_rm, sizeof(WmiBox<IWbemObjectAccess> *), &bytes) ||
+                    !(doomed->arr = static_cast<WmiBox<IWbemObjectAccess> **>(malloc(bytes)))) {
+                    hr = E_OUTOFMEMORY;
+                } else {
+                    for (ULONG i = 0; i < count; i++) {
+                        for (size_t j = 0; j < items_n_; j++) {
+                            if (items_[j].id == local_ids[i]) {
+                                doomed->arr[doomed->n++] = items_[j].obj;
+                                if (j + 1 < items_n_) memmove(&items_[j], &items_[j + 1], (items_n_ - j - 1) * sizeof(item));
+                                items_n_--;
+                                break;
+                            }
                         }
                     }
                 }
             }
+            pthread_mutex_unlock(&lock_);
         }
-        pthread_mutex_unlock(&lock_);
         doomed->drain();
         doomed_undo.back();
         doomed_undo.end();
