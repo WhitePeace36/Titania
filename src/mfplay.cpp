@@ -296,6 +296,7 @@ template <class T> class ComRef {
     ComBox<T> *b_ = nullptr;
 public:
     ComBox<T> *raw_box() const { return b_; }
+    ComBox<T> *take_box() { ComBox<T> *t = b_; b_ = nullptr; return t; }
     ComRef() = default;
     ComRef(const ComRef &o) : b_(o.b_) { if (b_) b_->grab(); }
     ComRef(ComRef &&o) noexcept : b_(o.b_) { o.b_ = nullptr; }
@@ -1789,12 +1790,14 @@ public:
 
     void do_clear_item()
     {
+        tt::CallRefs refs;
         MediaItem *old_item = nullptr;
         {
             tt::ScopedLock l(lock_);
             old_item = current_item_;
             if (old_item) old_item->grab_ref();
         }
+        if (old_item) refs.hold(old_item);
         teardown_session(false);
         MediaItem *drop = nullptr;
         {
@@ -1804,17 +1807,17 @@ public:
             pos_ = 0;
             if (!shutdown_) state_ = MFP_MEDIAPLAYER_STATE_EMPTY_;
         }
-        if (drop) drop->Release();
+        if (drop) { refs.hold(drop); refs.undo(drop); }
         MFP_MEDIAITEM_CLEARED_EVENT_ ev = {};
         ev.header.eEventType = MFP_EVENT_TYPE_MEDIAITEM_CLEARED_;
         ev.header.hrEvent = S_OK;
         ev.pMediaItem = old_item;
         fire_event(ev, old_item);
-        if (old_item) old_item->Release();
     }
 
     void do_play()
     {
+        tt::CallRefs refs;
         ComRef<IMFMediaSession_> s;
         MediaItem *item = nullptr;
         PROPVARIANT pv = {};
@@ -1832,21 +1835,24 @@ public:
             session_started_ = true;
             session_paused_ = false;
         }
+        refs.hold(item);
+        auto *sbox = s.take_box();
+        if (sbox) refs.hold(sbox, [](void *p) { static_cast<ComBox<IMFMediaSession_> *>(p)->drop(); });
         HRESULT hr = S_OK;
-        if (s) {
-            hr = s.get()->Start(&GUID_NULL_, &pv);
-            s.reset();
+        if (sbox) {
+            hr = sbox->ptr->Start(&GUID_NULL_, &pv);
+            refs.undo(sbox);
         }
         MFP_PLAY_EVENT_ ev = {};
         ev.header.eEventType = MFP_EVENT_TYPE_PLAY_;
         ev.header.hrEvent = hr;
         ev.pMediaItem = item;
         fire_event(ev, item);
-        item->Release();
     }
 
     void do_pause()
     {
+        tt::CallRefs refs;
         ComRef<IMFMediaSession_> s;
         ComRef<IMFPresentationClock_> clk;
         MediaItem *item = nullptr;
@@ -1860,29 +1866,34 @@ public:
             state_ = MFP_MEDIAPLAYER_STATE_PAUSED_;
             session_paused_ = true;
         }
+        refs.hold(item);
+        auto *sbox = s.take_box();
+        if (sbox) refs.hold(sbox, [](void *p) { static_cast<ComBox<IMFMediaSession_> *>(p)->drop(); });
+        auto *cbox = clk.take_box();
+        if (cbox) refs.hold(cbox, [](void *p) { static_cast<ComBox<IMFPresentationClock_> *>(p)->drop(); });
         LONGLONG cur = 0;
-        if (clk) {
-            if (clk.get()->GetTime(&cur) >= 0) {
+        if (cbox) {
+            if (cbox->ptr->GetTime(&cur) >= 0) {
                 tt::ScopedLock l(lock_);
                 pos_ = cur;
             }
-            clk.reset();
+            refs.undo(cbox);
         }
         HRESULT hr = S_OK;
-        if (s) {
-            hr = s.get()->Pause();
-            s.reset();
+        if (sbox) {
+            hr = sbox->ptr->Pause();
+            refs.undo(sbox);
         }
         MFP_PAUSE_EVENT_ ev = {};
         ev.header.eEventType = MFP_EVENT_TYPE_PAUSE_;
         ev.header.hrEvent = hr;
         ev.pMediaItem = item;
         fire_event(ev, item);
-        item->Release();
     }
 
     void do_stop()
     {
+        tt::CallRefs refs;
         ComRef<IMFMediaSession_> s;
         MediaItem *item = nullptr;
         LONGLONG start_pos = 0;
@@ -1893,6 +1904,9 @@ public:
             item->grab_ref();
             s = session_;
         }
+        refs.hold(item);
+        auto *sbox = s.take_box();
+        if (sbox) refs.hold(sbox, [](void *p) { static_cast<ComBox<IMFMediaSession_> *>(p)->drop(); });
         {
             tt::ScopedLock l(item->lock_);
             if (item->has_start_) start_pos = item->start_pos_;
@@ -1907,20 +1921,20 @@ public:
             }
         }
         HRESULT hr = S_OK;
-        if (s) {
-            hr = s.get()->Stop();
-            s.reset();
+        if (sbox) {
+            hr = sbox->ptr->Stop();
+            refs.undo(sbox);
         }
         MFP_STOP_EVENT_ ev = {};
         ev.header.eEventType = MFP_EVENT_TYPE_STOP_;
         ev.header.hrEvent = hr;
         ev.pMediaItem = item;
         fire_event(ev, item);
-        item->Release();
     }
 
     void do_seek(LONGLONG target)
     {
+        tt::CallRefs refs;
         ComRef<IMFMediaSession_> s;
         MediaItem *item = nullptr;
         bool playing = false;
@@ -1934,24 +1948,27 @@ public:
             s = session_;
             if (!playing) session_paused_ = false;   /* next Play() starts at new pos_ */
         }
+        refs.hold(item);
+        auto *sbox = s.take_box();
+        if (sbox) refs.hold(sbox, [](void *p) { static_cast<ComBox<IMFMediaSession_> *>(p)->drop(); });
         HRESULT hr = S_OK;
-        if (s && playing) {
+        if (sbox && playing) {
             PROPVARIANT pv = {};
             pv.vt = VT_I8;
             pv.hVal = target;
-            hr = s.get()->Start(&GUID_NULL_, &pv);
+            hr = sbox->ptr->Start(&GUID_NULL_, &pv);
         }
-        s.reset();
+        if (sbox) refs.undo(sbox);
         MFP_POSITION_SET_EVENT_ ev = {};
         ev.header.eEventType = MFP_EVENT_TYPE_POSITION_SET_;
         ev.header.hrEvent = hr;
         ev.pMediaItem = item;
         fire_event(ev, item);
-        item->Release();
     }
 
     void do_rate(float r)
     {
+        tt::CallRefs refs;
         MediaItem *item = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -1962,6 +1979,7 @@ public:
                 item->grab_ref();
             }
         }
+        if (item) refs.hold(item);
         if (item) apply_rate_control();
         MFP_RATE_SET_EVENT_ ev = {};
         ev.header.eEventType = MFP_EVENT_TYPE_RATE_SET_;
@@ -1969,11 +1987,11 @@ public:
         ev.pMediaItem = item;
         ev.flRate = r;
         fire_event(ev, item);
-        if (item) item->Release();
     }
 
     void do_frame_step()
     {
+        tt::CallRefs refs;
         MediaItem *item = nullptr;
         ComRef<IMFMediaSession_> s;
         bool was_playing = false;
@@ -1987,14 +2005,16 @@ public:
             session_paused_ = true;
             s = session_;
         }
-        if (s && was_playing) s.get()->Pause();
-        s.reset();
+        refs.hold(item);
+        auto *sbox = s.take_box();
+        if (sbox) refs.hold(sbox, [](void *p) { static_cast<ComBox<IMFMediaSession_> *>(p)->drop(); });
+        if (sbox && was_playing) sbox->ptr->Pause();
+        if (sbox) refs.undo(sbox);
         MFP_FRAME_STEP_EVENT_ ev = {};
         ev.header.eEventType = MFP_EVENT_TYPE_FRAME_STEP_;
         ev.header.hrEvent = S_OK;
         ev.pMediaItem = item;
         fire_event(ev, item);
-        item->Release();
     }
 
     void do_session_event(IMFMediaEvent_ *ev)
@@ -2062,6 +2082,7 @@ public:
             break;
         }
         case MESessionEnded: {
+            tt::CallRefs refs;
             MediaItem *item = nullptr;
             {
                 tt::ScopedLock l(lock_);
@@ -2073,12 +2094,12 @@ public:
                 item = current_item_;
                 if (item) item->grab_ref();
             }
+            if (item) refs.hold(item);
             MFP_PLAYBACK_ENDED_EVENT_ end_ev = {};
             end_ev.header.eEventType = MFP_EVENT_TYPE_PLAYBACK_ENDED_;
             end_ev.header.hrEvent = S_OK;
             end_ev.pMediaItem = item;
             fire_event(end_ev, item);
-            if (item) item->Release();
             break;
         }
         default:
@@ -2094,6 +2115,7 @@ public:
             MediaItem *item = nullptr;
             HRESULT hr = create_item_sync(c.kind == C_CREATE_URL ? (const WCHAR *)c.url.c_str() : nullptr,
                                           c.kind == C_CREATE_OBJ ? c.obj : nullptr, c.user_data, &item);
+            if (item) crefs.hold(item);
             if (c.obj) { crefs.undo(c.obj); c.obj = nullptr; }
             MFP_MEDIAITEM_CREATED_EVENT_ ev = {};
             ev.header.eEventType = MFP_EVENT_TYPE_MEDIAITEM_CREATED_;
@@ -2101,7 +2123,7 @@ public:
             ev.pMediaItem = item;
             ev.dwUserData = c.user_data;
             fire_event(ev, item);
-            if (item) item->Release();
+            if (item) crefs.undo(item);
             break;
         }
         case C_SET_ITEM:

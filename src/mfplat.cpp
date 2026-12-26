@@ -1553,22 +1553,30 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaBuffer }); }
     HRESULT WINAPI Lock(BYTE **data, DWORD *max, DWORD *cur) override
     {
-        if (!data) return E_POINTER;
+        if (!data || !tt_mem_writable(data, sizeof(*data))) return E_POINTER;
+        if (max && !tt_mem_writable(max, sizeof(*max))) return E_POINTER;
+        if (cur && !tt_mem_writable(cur, sizeof(*cur))) return E_POINTER;
         BYTE *base = nullptr;
         DWORD imax = 0, icur = 0;
         HRESULT hr;
         { tt::AppCall app; hr = inner_->Lock(&base, &imax, &icur); }
         if (hr < 0) return hr;
-        if ((!base && (offset_ || max_)) || offset_ > imax || max_ > imax - offset_) { { tt::AppCall app; inner_->Unlock(); } return E_INVALIDARG; }
+        tt::UnwindUndo lk_undo(inner_, [](void *p) { tt::AppCall app; static_cast<IMFMediaBuffer_ *>(p)->Unlock(); });
+        if ((!base && (offset_ || max_)) || offset_ > imax || max_ > imax - offset_) {
+            lk_undo.end();
+            { tt::AppCall app; inner_->Unlock(); }
+            return E_INVALIDARG;
+        }
         *data = base + offset_;
         if (max) *max = max_;
         if (cur) *cur = cur_;
+        lk_undo.end();
         return S_OK;
     }
     HRESULT WINAPI Unlock() override { tt::AppCall app; return inner_->Unlock(); }
-    HRESULT WINAPI GetCurrentLength(DWORD *len) override { if (!len) return E_POINTER; *len = cur_; return S_OK; }
+    HRESULT WINAPI GetCurrentLength(DWORD *len) override { if (!len || !tt_mem_writable(len, sizeof(*len))) return E_POINTER; *len = cur_; return S_OK; }
     HRESULT WINAPI SetCurrentLength(DWORD len) override { if (len > max_) return E_INVALIDARG; cur_ = len; return S_OK; }
-    HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len) return E_POINTER; *len = max_; return S_OK; }
+    HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len || !tt_mem_writable(len, sizeof(*len))) return E_POINTER; *len = max_; return S_OK; }
 };
 
 constexpr uint32_t MF_ATTR_STREAM_MAGIC = 0x41464D54u;   /* "TMFA" */

@@ -900,20 +900,23 @@ public:
     }
     HRESULT WINAPI Shutdown() override
     {
+        tt::CallRefs refs;
         ComRef<IMFPresentationClock_> clock;
         ComRef<IMFTimer_> t;
         ComRef<tt::IUnknown> k;
         ComRef<IMFMediaType_> old_cur;
-        std::deque<Item> dropped;
+        std::deque<Item> *dropped = new (std::nothrow) std::deque<Item>();
+        std::deque<Item> dropped_local;
         bool drop_stream_app = false;
         {
             tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
+            if (shutdown_) { delete dropped; return MF_E_SHUTDOWN; }
             shutdown_ = true;
             drop_stream_app = stream_holds_app_;
             stream_holds_app_ = false;
             old_cur.swap(current_);
-            dropped = std::move(items_);
+            if (dropped) *dropped = std::move(items_);
+            else dropped_local = std::move(items_);
             clock.swap(clock_);
             t.swap(timer_);
             k.swap(timer_key_);
@@ -930,16 +933,46 @@ public:
                     pthread_cond_wait(&cond_, &lock_);   /* Win11 sweep170: sent=0; do not hang in DLL_PROCESS_DETACH */
             }
         }
-        if (t && k) { tt::AppCall app; t.get()->CancelTimer(k.get()); }
-        k.reset();
-        t.reset();
-        drop_items(dropped, E_ABORT_);
-        stream_.queue()->Shutdown();
-        events_.queue()->Shutdown();
-        if (clock) { { tt::AppCall app; clock.get()->RemoveClockStateSink(&clock_sink_); } clock.reset(); }
-        r_->shutdown();
-        old_cur.reset();
-        if (drop_stream_app) Release();
+        /* LIFO teardown: even if CancelTimer / drop_items / RemoveClockStateSink unwinds via SEH,
+         * every COM ref, queue Shutdown, renderer shutdown, and drop_stream_app still runs. */
+        if (drop_stream_app) refs.hold(this);
+        if (auto *cb = old_cur.take_box()) refs.hold(cb, [](void *p) { static_cast<ComBox<IMFMediaType_> *>(p)->drop(); });
+        refs.hold(this, [](void *p) {
+            auto *s = static_cast<Sink *>(p);
+            s->stream_.queue()->Shutdown();
+            s->events_.queue()->Shutdown();
+            s->r_->shutdown();
+        });
+        auto *clk_box = clock.take_box();
+        if (clk_box) refs.hold(clk_box, [](void *p) { static_cast<ComBox<IMFPresentationClock_> *>(p)->drop(); });
+        if (dropped) {
+            struct DropCtx { Sink *s; std::deque<Item> *q; };
+            auto *dc = new (std::nothrow) DropCtx{ this, dropped };
+            if (dc) {
+                refs.hold(dc, [](void *p) {
+                    auto *d = static_cast<DropCtx *>(p);
+                    d->s->drop_items(*d->q, E_ABORT_);
+                    delete d->q;
+                    delete d;
+                });
+            } else {
+                dropped_local = std::move(*dropped);
+                delete dropped;
+                dropped = nullptr;
+            }
+        }
+        auto *t_box = t.take_box();
+        if (t_box) refs.hold(t_box, [](void *p) { static_cast<ComBox<IMFTimer_> *>(p)->drop(); });
+        auto *k_box = k.take_box();
+        if (k_box) refs.hold(k_box, [](void *p) { static_cast<ComBox<tt::IUnknown> *>(p)->drop(); });
+        if (t_box && k_box) { tt::AppCall app; t_box->ptr->CancelTimer(k_box->ptr); }
+        if (k_box) refs.undo(k_box);
+        if (t_box) refs.undo(t_box);
+        if (!dropped_local.empty()) drop_items(dropped_local, E_ABORT_);
+        if (clk_box) {
+            { tt::AppCall app; clk_box->ptr->RemoveClockStateSink(&clock_sink_); }
+            refs.undo(clk_box);
+        }
         return S_OK;
     }
 };
@@ -1613,6 +1646,8 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
             tt::com_release_safe(st);
         }
     }
+    tt::CallRefs refs;
+    if (st_obj) refs.hold(st_obj);
     ComRef<tt::IUnknown> old_key;
     IMFSample_ *smp = nullptr;
     bool stale = false;
@@ -1639,12 +1674,15 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
             }
         }
     }
-    if (st_obj) st_obj->Release();
+    if (smp) refs.hold(smp, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
+    auto *old_kbox = old_key.take_box();
+    if (old_kbox) refs.hold(old_kbox, [](void *p) { static_cast<ComBox<tt::IUnknown> *>(p)->drop(); });
+    if (st_obj) refs.undo(st_obj);
     if (stale) return S_OK;
-    old_key.reset();
+    if (old_kbox) refs.undo(old_kbox);
     if (smp) {
         { tt_unwind_entry u(sink, Sink::render_unwound); sink->r_->render(smp); }
-        tt::com_release_safe(smp);
+        refs.undo(smp);
         {
             tt::UnwindLock l(sink->lock_);
             sink->render_over_locked();
@@ -3304,6 +3342,7 @@ public:
     pthread_t io_tid_{};
     /* what the I/O works on: members, so that they are dropped when the byte stream raises (io_unwound) */
     ComRef<IMFByteStream_> io_bs_;
+    std::vector<ArchiveStreamSink *> io_streams_;
     std::vector<ComRef<IMFMediaType_>> io_types_;
     tt::TryBuf io_data_;
     bool close_pending_ = false;
@@ -3319,6 +3358,9 @@ public:
 #ifdef TT_HAVE_FFMPEG
     AVFormatContext *fmt_ = nullptr;
     AVIOContext *io_ = nullptr;
+    AVFormatContext *io_init_fmt_ = nullptr;
+    AVIOContext *io_init_io_ = nullptr;
+    AVPacket *io_pkt_ = nullptr;
     bool header_written_ = false;
     bool trailer_written_ = false;
 #endif
@@ -3524,8 +3566,19 @@ public:
             if (!s->io_busy_ || !pthread_equal(s->io_tid_, pthread_self())) return;   /* already released */
             if (tt_unwind_ending) {   /* this thread runs none of the program's code any more: what the I/O held stays, with its references */
                 new (&s->io_bs_) ComRef<IMFByteStream_>;
+                new (&s->io_streams_) std::vector<ArchiveStreamSink *>;
                 new (&s->io_types_) std::vector<ComRef<IMFMediaType_>>;
                 new (&s->io_data_) tt::TryBuf;
+#ifdef TT_HAVE_FFMPEG
+                if (s->io_pkt_) av.av_packet_free(&s->io_pkt_);
+                if (s->io_init_fmt_ || s->io_init_io_) {
+                    for (auto *x : s->streams_) x->av_st_ = nullptr;
+                    for (auto *x : s->removed_streams_) x->av_st_ = nullptr;
+                    archive_free_ffmpeg(s->io_init_fmt_, s->io_init_io_);
+                    s->io_init_fmt_ = nullptr;
+                    s->io_init_io_ = nullptr;
+                }
+#endif
                 s->io_busy_ = false;
                 pthread_cond_broadcast(&s->io_cond_);
                 return;
@@ -3536,18 +3589,31 @@ public:
     void release_io_and_cleanup()
     {
         ComRef<IMFByteStream_> deferred_bs, bs;
+        std::vector<ArchiveStreamSink *> streams;
         std::vector<ComRef<IMFMediaType_>> types;
         tt::TryBuf data;
 #ifdef TT_HAVE_FFMPEG
-        AVFormatContext *fmt = nullptr;
-        AVIOContext *io = nullptr;
+        AVFormatContext *fmt = nullptr, *init_fmt = nullptr;
+        AVIOContext *io = nullptr, *init_io = nullptr;
+        AVPacket *pkt = nullptr;
 #endif
         {
             tt::ScopedLock l(lock_);
             io_busy_ = false;
             bs.swap(io_bs_);
+            streams.swap(io_streams_);
             types.swap(io_types_);
             data.swap(io_data_);
+#ifdef TT_HAVE_FFMPEG
+            pkt = io_pkt_; io_pkt_ = nullptr;
+            if (io_init_fmt_ || io_init_io_) {
+                init_fmt = io_init_fmt_; io_init_fmt_ = nullptr;
+                init_io = io_init_io_; io_init_io_ = nullptr;
+                for (auto *x : streams_) x->av_st_ = nullptr;
+                for (auto *x : removed_streams_) x->av_st_ = nullptr;
+                for (auto *x : streams) x->av_st_ = nullptr;
+            }
+#endif
             if (close_pending_) {
                 close_pending_ = false;
                 detach_muxer_locked(
@@ -3560,10 +3626,13 @@ public:
             pthread_cond_broadcast(&io_cond_);
         }
 #ifdef TT_HAVE_FFMPEG
+        if (pkt) av.av_packet_free(&pkt);
+        archive_free_ffmpeg(init_fmt, init_io);
         archive_free_ffmpeg(fmt, io);
 #endif
         deferred_bs.reset();
         bs.reset();
+        streams.clear();
         types.clear();
         Release();   /* matches AddRef taken when io_busy_ was acquired */
     }
@@ -3586,13 +3655,14 @@ public:
         const GUID &key = s->video_ && (cp->codec_id == AV_CODEC_ID_H264 || cp->codec_id == AV_CODEC_ID_HEVC)
                         ? MF_MT_MPEG_SEQUENCE_HEADER : MF_MT_USER_DATA;
         if (mt->GetBlobSize(key, &size) >= 0 && size && size <= 16u * 1024u * 1024u) {
-            std::vector<BYTE> blob(size);
-            if (mt->GetBlob(key, blob.data(), size, &size) >= 0 && size) {
+            std::unique_ptr<BYTE[]> blob(new (std::nothrow) BYTE[size]);
+            if (!blob) return E_OUTOFMEMORY;
+            if (mt->GetBlob(key, blob.get(), size, &size) >= 0 && size) {
                 UINT skip = (cp->codec_id == AV_CODEC_ID_AAC && size >= 12) ? 12 : 0;
                 if (size > skip) {
                     cp->extradata = (uint8_t *)av.av_mallocz((size_t)(size - skip) + AV_INPUT_BUFFER_PADDING_SIZE);
                     if (!cp->extradata) return E_OUTOFMEMORY;
-                    memcpy(cp->extradata, blob.data() + skip, size - skip);
+                    memcpy(cp->extradata, blob.get() + skip, size - skip);
                     cp->extradata_size = (int)(size - skip);
                 }
             }
@@ -3640,8 +3710,9 @@ public:
         return S_OK;
     }
 
-    /* Called with io_busy_ == true and lock_ NOT held; bs is pinned. */
-    HRESULT ensure_muxer_unlocked(IMFByteStream_ *bs, const std::vector<ComRef<IMFMediaType_>> &types)
+    /* Called with io_busy_ == true and lock_ NOT held; bs and streams are snapshotted. */
+    HRESULT ensure_muxer_unlocked(IMFByteStream_ *bs, const std::vector<ArchiveStreamSink *> &streams,
+                                  const std::vector<ComRef<IMFMediaType_>> &types)
     {
         if (header_written_) return S_OK;
         if (!bs) return MF_E_SHUTDOWN;
@@ -3657,6 +3728,8 @@ public:
         if (!buf) { av.avformat_free_context(fmt); return E_OUTOFMEMORY; }
         io = av.avio_alloc_context(buf, 65536, 1, bs, nullptr, (decltype(AVIOContext::write_packet))archive_io_write, archive_io_seek);
         if (!io) { av.av_free(buf); av.avformat_free_context(fmt); return E_OUTOFMEMORY; }
+        io_init_fmt_ = fmt;
+        io_init_io_ = io;
         DWORD bscaps = 0;
         HRESULT bchr;
         { tt::AppCall app; bchr = bs->GetCapabilities(&bscaps); }
@@ -3667,27 +3740,32 @@ public:
         if (kind_ == ARCHIVE_FMPEG4)
             av.av_opt_set(fmt->priv_data, "movflags", "frag_keyframe+empty_moov+default_base_moof", 0);
 
-        for (size_t i = 0; i < streams_.size(); i++) {
-            ArchiveStreamSink *s = streams_[i];
+        for (size_t i = 0; i < streams.size(); i++) {
+            ArchiveStreamSink *s = streams[i];
             AVStream *st = av.avformat_new_stream(fmt, nullptr);
             if (!st) {
-                for (auto *x : streams_) x->av_st_ = nullptr;
+                for (auto *x : streams) x->av_st_ = nullptr;
+                io_init_fmt_ = nullptr; io_init_io_ = nullptr;
                 archive_free_ffmpeg(fmt, io);
                 return E_OUTOFMEMORY;
             }
             s->av_st_ = st;
             HRESULT hr = configure_av_stream(s, i < types.size() ? types[i].get() : nullptr, st);
             if (hr < 0) {
-                for (auto *x : streams_) x->av_st_ = nullptr;
+                for (auto *x : streams) x->av_st_ = nullptr;
+                io_init_fmt_ = nullptr; io_init_io_ = nullptr;
                 archive_free_ffmpeg(fmt, io);
                 return hr;
             }
         }
         if (av.avformat_write_header(fmt, nullptr) < 0) {
-            for (auto *x : streams_) x->av_st_ = nullptr;
+            for (auto *x : streams) x->av_st_ = nullptr;
+            io_init_fmt_ = nullptr; io_init_io_ = nullptr;
             archive_free_ffmpeg(fmt, io);
             return MF_E_INVALIDMEDIATYPE;
         }
+        io_init_fmt_ = nullptr;
+        io_init_io_ = nullptr;
         fmt_ = fmt;
         io_ = io;
         header_written_ = true;
@@ -3713,6 +3791,7 @@ public:
             io_bs_ = bs_;
             io_data_.swap(data.bytes);
             AddRef();
+            io_streams_ = streams_;
             io_types_.reserve(streams_.size());
             for (auto *st : streams_) io_types_.push_back(st->current_);
         }
@@ -3737,13 +3816,14 @@ public:
             }
         } else {
 #ifdef TT_HAVE_FFMPEG
-            HRESULT mhr = ensure_muxer_unlocked(io_bs_.get(), io_types_);
+            HRESULT mhr = ensure_muxer_unlocked(io_bs_.get(), io_streams_, io_types_);
             if (mhr >= 0 && fmt_ && s->av_st_) {
                 AVPacket *pkt = av.av_packet_alloc();
                 if (!pkt || av.av_new_packet(pkt, (int)len) < 0) {
                     if (pkt) av.av_packet_free(&pkt);
                     hr = E_OUTOFMEMORY;
                 } else {
+                    io_pkt_ = pkt;
                     if (len && p) memcpy(pkt->data, p, len);
                     if (!s->video_ || data.clean) pkt->flags |= AV_PKT_FLAG_KEY;
                     AVRational tb = s->av_st_->time_base;
@@ -3761,6 +3841,7 @@ public:
                     pkt->duration = (dur == AV_NOPTS_VALUE || dur < 0) ? 0 : dur;
                     pkt->stream_index = s->av_st_->index;
                     if (av.av_interleaved_write_frame(fmt_, pkt) < 0) hr = E_FAIL;
+                    io_pkt_ = nullptr;
                     av.av_packet_free(&pkt);
                 }
             } else if (mhr == MF_E_TOPO_CODEC_NOT_FOUND && archive_is_elementary(kind_)) {
@@ -3835,6 +3916,11 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
+            if (io_busy_ || finalized_ || mux_active_
+#ifdef TT_HAVE_FFMPEG
+                || header_written_ || fmt_
+#endif
+            ) return MF_E_INVALIDREQUEST;
             for (auto *cur : streams_) if (cur->id_ == id) return (HRESULT)0xC00D4A3Cu /* MF_E_STREAMSINK_EXISTS */;
             size_t idx = streams_.size();
             s = new (std::nothrow) ArchiveStreamSink(this, idx, id, major, std::move(cloned));
@@ -3855,6 +3941,11 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
+            if (io_busy_ || finalized_ || mux_active_
+#ifdef TT_HAVE_FFMPEG
+                || header_written_ || fmt_
+#endif
+            ) return MF_E_INVALIDREQUEST;
             size_t pos = streams_.size();
             for (size_t i = 0; i < streams_.size(); i++) {
                 if (streams_[i]->id_ == id) { pos = i; break; }

@@ -12,6 +12,7 @@
 #pragma once
 #include "mf.h"
 #include "oleauto.h"
+#include <new>
 #include <stdint.h>
 
 namespace tt_mf_ifaces {
@@ -565,7 +566,13 @@ struct ComRef {
     {
         if (ptr && addref) ptr->AddRef();
     }
-    static ComRef *adopt(T *p) { return p ? new ComRef(p, false) : nullptr; }
+    static ComRef *adopt(T *p)
+    {
+        if (!p) return nullptr;
+        ComRef *r = new (std::nothrow) ComRef(p, false);
+        if (!r) { tt::AppCall app; p->Release(); }
+        return r;
+    }
     void grab() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void drop()
     {

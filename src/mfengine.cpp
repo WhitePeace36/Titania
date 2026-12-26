@@ -341,8 +341,21 @@ public:
     NotifyRef *worker_notify_ = nullptr;   /* protected by lock_: NotifyRef pinned by worker's notify() */
     unsigned worker_notify_n_ = 0;         /* protected by lock_: worker notify() nesting depth */
     /* Windows 11 holds two references of the program's callback, and both are gone when Shutdown returns (recorded) */
-    static NotifyRef *hold_notify(IMFMediaEngineNotify_ *cb) { if (cb) cb->AddRef(); return NotifyRef::adopt(cb); }
-    static void drop_notify(NotifyRef *n) { if (n) { n->ptr->Release(); n->drop(); } }   /* without lock_ */
+    static NotifyRef *hold_notify(IMFMediaEngineNotify_ *cb)
+    {
+        if (!cb) return nullptr;
+        NotifyRef *r = NotifyRef::adopt(cb);
+        if (r) cb->AddRef();
+        return r;
+    }
+    static void drop_notify(NotifyRef *n)
+    {
+        if (!n) return;
+        tt::UnwindUndo u(n, [](void *p) { static_cast<NotifyRef *>(p)->drop(); });
+        { tt::AppCall app; n->ptr->Release(); }
+        u.end();
+        n->drop();
+    }   /* without lock_ */
     IMFDXGIDeviceManager_ *dxgi_ = nullptr;
     tt_mf_ifaces::ComRef<tt_mf_ifaces::IMFMediaEngineExtension_> *ext_ = nullptr;
     GUID session_id_ = {};
@@ -422,8 +435,41 @@ public:
      * surface: the write takes the D3D11 context lock (or the WIC bitmap's lock), and another application
      * thread may hold that lock (ID3D10Multithread::Enter) while it waits for xfer_lock_ in its own transfer. */
     pthread_mutex_t xfer_lock_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<uint8_t> img_, img2_;
-    void give_back(std::vector<uint8_t> &slot, std::vector<uint8_t> &buf)   /* keeps the bigger allocation */
+    struct XferBuf {
+        uint8_t *p_ = nullptr;
+        size_t n_ = 0, cap_ = 0;
+        ~XferBuf() { free(p_); }
+        uint8_t *data() const { return p_; }
+        size_t size() const { return n_; }
+        size_t capacity() const { return cap_; }
+        bool reserve(size_t need)
+        {
+            if (need <= cap_) return true;
+            uint8_t *q = (uint8_t *)realloc(p_, need);
+            if (!q) return false;
+            p_ = q; cap_ = need;
+            return true;
+        }
+        bool resize(size_t need)
+        {
+            if (need && !reserve(need)) return false;
+            n_ = need;
+            return true;
+        }
+        void swap(XferBuf &o) noexcept
+        {
+            std::swap(p_, o.p_); std::swap(n_, o.n_); std::swap(cap_, o.cap_);
+        }
+        uint8_t *detach(size_t *out_n, size_t *out_cap) noexcept
+        {
+            uint8_t *r = p_; *out_n = n_; *out_cap = cap_;
+            p_ = nullptr; n_ = 0; cap_ = 0;
+            return r;
+        }
+        void attach(uint8_t *p, size_t n, size_t cap) noexcept { free(p_); p_ = p; n_ = n; cap_ = cap; }
+    };
+    XferBuf img_, img2_;
+    void give_back(XferBuf &slot, XferBuf &buf)   /* keeps the bigger allocation */
     {
         tt::ScopedLock x(xfer_lock_);
         if (slot.capacity() < buf.capacity()) slot.swap(buf);
@@ -1704,9 +1750,10 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
-            if (isnan(t)) return E_INVALIDARG;
+            if (!std::isfinite(t)) return E_INVALIDARG;
             clamped = t < 0 ? 0 : t;
             if (!isnan(duration_) && clamped > duration_) clamped = duration_;
+            if (clamped >= 922337203685.0) return E_INVALIDARG;
             if (loaded_ && !seekable_) {   /* an unseekable source: nothing moves, the time is reported again */
                 l.unlock();
                 notify(EV_TIMEUPDATE);
@@ -1859,8 +1906,18 @@ public:
         if (cy) *cy = ry;
         return S_OK;
     }
+    static void shutdown_self_undo(void *p)
+    {
+        if (!p) return;
+        auto *e = static_cast<Engine *>(p);
+        if (!__atomic_sub_fetch(&e->app_refs_, SELF_REFS, __ATOMIC_ACQ_REL)) {
+            if (!tt_unwind_ending) e->gone();
+        }
+    }
     HRESULT WINAPI Shutdown() override
     {
+        tt::UnwindUndo self_undo(nullptr, shutdown_self_undo, /*at_end=*/true);
+        tt::CallRefs refs;
         NotifyRef *n;
         {
             tt::ScopedLock l(lock_);
@@ -1871,7 +1928,9 @@ public:
             gen_++;
             cmds_.push_back({ C_SHUTDOWN, gen_, 0, nullptr });
             pthread_cond_broadcast(&cond_);
+            self_undo.held(this);
         }
+        if (n) refs.hold(n, [](void *p) { drop_notify(static_cast<NotifyRef *>(p)); });
         if (wait_worker()) {   /* in a callback: the worker shuts down after it */
             if (!tt_process_only_exiter()) {
                 teardown();
@@ -1879,7 +1938,8 @@ public:
             }
             drain_worker_notify();
         }
-        drop_notify(n);   /* the program may free or unload its callback once Shutdown has returned */
+        if (n) refs.undo(n);   /* the program may free or unload its callback once Shutdown has returned */
+        self_undo.end();
         if (!__atomic_sub_fetch(&app_refs_, SELF_REFS, __ATOMIC_ACQ_REL)) gone();   /* bug: freed here when a callback released it meanwhile */
         return S_OK;
     }
@@ -1999,8 +2059,8 @@ public:
             !tt::checked_mul(px_n, (size_t)4, &img_bytes) ||
             img_bytes > kMaxFrameBytes)
             return E_INVALIDARG;
-        img_.reserve(img_bytes + TT_OVERREAD);   /* to_texture scales from it */
-        img_.resize(img_bytes);
+        if (!img_.reserve(img_bytes + TT_OVERREAD) || !img_.resize(img_bytes))   /* to_texture scales from it */
+            return E_OUTOFMEMORY;
         uint32_t *px = (uint32_t *)img_.data();
         long long vx0 = 0, vy0 = 0, vx1 = 0, vy1 = 0;
         bool has_pic = bw >= 1 && bh >= 1;
@@ -2193,7 +2253,7 @@ public:
                 }
 #ifdef TT_HAVE_FFMPEG
                 if (nv12_scale && tt_av_load()) {
-                    std::vector<uint8_t> pic;
+                    XferBuf pic;
                     HRESULT hr = S_OK;
                     {
                         tt::ScopedLock x(xfer_lock_);
@@ -2207,8 +2267,9 @@ public:
                             hr = E_INVALIDARG;
                         } else if (SwsContext *c = sws(sws_nv12_, sw, sh, AV_PIX_FMT_NV12, (int)d.Width, (int)d.Height, AV_PIX_FMT_NV12); !c) {
                             hr = E_FAIL;
+                        } else if (!img2_.resize(nv12_bytes)) {
+                            hr = E_OUTOFMEMORY;
                         } else {
-                            img2_.resize(nv12_bytes);
                             const uint8_t *in[4] = {
                                 f->px + (size_t)sy * f->w + (size_t)sx,
                                 f->px + (size_t)f->w * f->h + (size_t)(sy / 2) * f->w + (size_t)sx,
@@ -2239,7 +2300,12 @@ public:
                     }
                     { tt::ScopedLock fl(frame_lock_); put_frame_locked(f); }
                     if (hr < 0) return hr;
-                    hr = tt_mf_d3d11_write(tex, 0, pic.data(), d.Width);
+                    size_t pn = 0, pcap = 0;
+                    uint8_t *praw = pic.detach(&pn, &pcap);
+                    tt::UnwindUndo pic_undo(praw, free, /*at_end=*/true);
+                    hr = tt_mf_d3d11_write(tex, 0, praw, d.Width);
+                    pic_undo.end();
+                    pic.attach(praw, pn, pcap);
                     give_back(img2_, pic);
                     return hr;
                 }
@@ -2248,7 +2314,7 @@ public:
                 put_frame_locked(f);
             }
         }
-        std::vector<uint8_t> pic;
+        XferBuf pic;
         UINT pitch = d.Width * 4;
         {
             tt::ScopedLock x(xfer_lock_);
@@ -2265,7 +2331,7 @@ public:
                     !tt::checked_add(px_n, px_n / 2, &nv12_bytes) ||
                     nv12_bytes > kMaxFrameBytes)
                     return E_INVALIDARG;
-                img2_.resize(nv12_bytes);
+                if (!img2_.resize(nv12_bytes)) return E_OUTOFMEMORY;
                 SwsContext *c = sws(sws_nv12_, (int)d.Width, (int)d.Height, AV_PIX_FMT_BGRA, (int)d.Width, (int)d.Height, AV_PIX_FMT_NV12);
                 if (!c) return E_FAIL;
                 const uint8_t *in[4] = { img_.data(), nullptr, nullptr, nullptr };
@@ -2280,7 +2346,12 @@ public:
 #endif
             }
         }
-        HRESULT hr = tt_mf_d3d11_write(tex, 0, pic.data(), pitch);
+        size_t pn = 0, pcap = 0;
+        uint8_t *praw = pic.detach(&pn, &pcap);
+        tt::UnwindUndo pic_undo(praw, free, /*at_end=*/true);
+        HRESULT hr = tt_mf_d3d11_write(tex, 0, praw, pitch);
+        pic_undo.end();
+        pic.attach(praw, pn, pcap);
         give_back(nv12 ? img2_ : img_, pic);
         return hr;
     }
@@ -2296,26 +2367,42 @@ public:
         if (fmt == GUID_WICPixelFormat32bppBGR || fmt == GUID_WICPixelFormat32bppBGRA || fmt == GUID_WICPixelFormat32bppPBGRA) rgba = false;
         else if (fmt == GUID_WICPixelFormat32bppRGBA) rgba = true;
         else return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
-        std::vector<uint8_t> pic;
+        XferBuf pic;
         {
             tt::ScopedLock x(xfer_lock_);
             hr = compose(w, h, rgba, src, dst, border);
             if (hr < 0) return hr;
             pic.swap(img_);
         }
+        size_t pn = 0, pcap = 0;
+        uint8_t *praw = pic.detach(&pn, &pcap);
+        tt::UnwindUndo pic_undo(praw, free, /*at_end=*/true);
         WICRect rc = { 0, 0, (INT)w, (INT)h };
         IWICBitmapLock_ *lk = nullptr;
         { tt::AppCall app; hr = bmp->Lock(&rc, WICBitmapLockWrite, &lk); }
-        if (hr < 0 || !lk) { give_back(img_, pic); return hr < 0 ? hr : E_FAIL; }
+        if (hr < 0 || !lk) {
+            pic_undo.end();
+            pic.attach(praw, pn, pcap);
+            give_back(img_, pic);
+            return hr < 0 ? hr : E_FAIL;
+        }
         tt::CallRefs refs;
         refs.hold(lk, [](void *p) { tt::com_release_safe(static_cast<IWICBitmapLock_ *>(p)); });
-        if (!tt_probe_com_iface(lk, 6, true)) { give_back(img_, pic); return E_INVALIDARG; }
+        if (!tt_probe_com_iface(lk, 6, true)) {
+            refs.undo(lk);
+            pic_undo.end();
+            pic.attach(praw, pn, pcap);
+            give_back(img_, pic);
+            return E_INVALIDARG;
+        }
         UINT stride = 0, size = 0; BYTE *p = nullptr;
         { tt::AppCall app; hr = lk->GetStride(&stride); }
         if (hr >= 0) { tt::AppCall app; hr = lk->GetDataPointer(&size, &p); }
         if (hr >= 0 && (!p || stride < w * 4 || (h > 0 && ((size_t)size < (size_t)stride * (h - 1) + w * 4 || !tt_mem_writable(p, (size_t)stride * (h - 1) + w * 4))))) hr = E_FAIL;
-        if (hr >= 0) for (UINT y = 0; y < h; y++) memcpy(p + (size_t)y * stride, pic.data() + (size_t)y * w * 4, (size_t)w * 4);
+        if (hr >= 0) for (UINT y = 0; y < h; y++) memcpy(p + (size_t)y * stride, praw + (size_t)y * w * 4, (size_t)w * 4);
         refs.undo(lk);
+        pic_undo.end();
+        pic.attach(praw, pn, pcap);
         give_back(img_, pic);
         return hr;
     }

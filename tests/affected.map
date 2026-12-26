@@ -14803,3 +14803,14 @@ src/wmvcore.cpp                      ^test_h15c_ds_1440\b
 src/quartz.cpp                       ^test_h15c_ds_1440\b
 src/qedit.cpp                        ^test_h15c_ds_1440\b
 tests/test_h15c_ds_1440.c            ^test_h15c_ds_1440\b
+src/mfsinks.cpp                      ^test_h15c_mf_1440\b
+src/mfav.cpp                         ^test_h15c_mf_1440\b
+src/mftransform.cpp                  ^test_h15c_mf_1440\b
+src/mfreader.cpp                     ^test_h15c_mf_1440\b
+src/mfwriter.cpp                     ^test_h15c_mf_1440\b
+src/mf_dxva_ifaces.h                 ^test_h15c_mf_1440\b
+src/mfsource.cpp                     ^test_h15c_mf_1440\b
+src/mfengine.cpp                     ^test_h15c_mf_1440\b
+src/mfplay.cpp                       ^test_h15c_mf_1440\b
+src/mfplat.cpp                       ^test_h15c_mf_1440\b
+tests/test_h15c_mf_1440.c            ^test_h15c_mf_1440\b

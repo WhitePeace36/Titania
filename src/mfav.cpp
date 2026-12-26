@@ -6,6 +6,9 @@
 #include "util/com_slots.h"
 #include "util/unwind_undo.h"
 #ifdef TT_HAVE_FFMPEG
+extern "C" {
+#include <libavutil/pixdesc.h>
+}
 #include <dlfcn.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -121,6 +124,11 @@ int tt_av_report(void)
 }
 
 TtAv av;
+static const AVPixFmtDescriptor *(*av_pix_fmt_desc_get_fn)(AVPixelFormat);
+static int (*av_opt_get_int_fn)(void *, const char *, int, int64_t *);
+static int (*av_opt_get_sample_fmt_fn)(void *, const char *, int, AVSampleFormat *);
+static int (*av_opt_get_chlayout_fn)(void *, const char *, int, AVChannelLayout *);
+static int (*av_channel_layout_compare_fn)(const AVChannelLayout *, const AVChannelLayout *);
 static pthread_once_t av_once = PTHREAD_ONCE_INIT;
 static void av_load()
 {
@@ -135,6 +143,11 @@ static void av_load()
 #define LOAD_HW(lib, fn) av.fn = (decltype(av.fn))dlsym(lib, #fn); if (!av.fn) { hw_all = false; }
     TT_AV_HW_FUNCS(LOAD_HW)
 #undef LOAD_HW
+    av_pix_fmt_desc_get_fn = (decltype(av_pix_fmt_desc_get_fn))dlsym(avu, "av_pix_fmt_desc_get");
+    av_opt_get_int_fn = (decltype(av_opt_get_int_fn))dlsym(avu, "av_opt_get_int");
+    av_opt_get_sample_fmt_fn = (decltype(av_opt_get_sample_fmt_fn))dlsym(avu, "av_opt_get_sample_fmt");
+    av_opt_get_chlayout_fn = (decltype(av_opt_get_chlayout_fn))dlsym(avu, "av_opt_get_chlayout");
+    av_channel_layout_compare_fn = (decltype(av_channel_layout_compare_fn))dlsym(avu, "av_channel_layout_compare");
     if (all && !tt_debug) av.av_log_set_level(AV_LOG_ERROR);   /* FFmpeg warnings are not the app's output */
     av.ok = all;
     av.hw_ok = all && hw_all;
@@ -928,6 +941,50 @@ BYTE *tt_av_guard_2d(AVPixelFormat pix, int w, int h, BYTE *scan0, LONG pitch, s
     if (!tt_mem_readable(scan0 - top, (size_t)n)) return nullptr;
     return (BYTE *)tt_overread_guard(scan0 - top, (size_t)n, keep) + top;
 }
+template <typename P>
+static void shift_video_planes(AVPixelFormat fmt, P *planes[4], const int lines[4], int x, int y, int frame_w)
+{
+    if (!x && !y) return;
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get_fn ? av_pix_fmt_desc_get_fn(fmt) : nullptr;
+    if (desc && !(desc->flags & AV_PIX_FMT_FLAG_BITSTREAM)) {
+        if (!planes[1]) {
+            int step = desc->comp[0].step;
+            if (step <= 0 && frame_w > 0) step = (lines[0] >= 0 ? lines[0] : -lines[0]) / frame_w;
+            int ax = desc->log2_chroma_w ? (x & ~((1 << desc->log2_chroma_w) - 1)) : x;
+            planes[0] += (ptrdiff_t)y * lines[0] + (ptrdiff_t)ax * step;
+            return;
+        }
+        bool shifted[4] = {};
+        for (int c = 0; c < desc->nb_components; c++) {
+            int p = desc->comp[c].plane;
+            if (p < 0 || p >= 4 || shifted[p] || !planes[p]) continue;
+            shifted[p] = true;
+            bool is_chroma = !(desc->flags & AV_PIX_FMT_FLAG_RGB) && (c == 1 || c == 2);
+            int px = is_chroma ? (x >> desc->log2_chroma_w) : x;
+            int py = is_chroma ? (y >> desc->log2_chroma_h) : y;
+            planes[p] += (ptrdiff_t)py * lines[p] + (ptrdiff_t)px * desc->comp[c].step;
+        }
+        return;
+    }
+    if (!planes[1] && frame_w > 0) {
+        int bpp = (lines[0] >= 0 ? lines[0] : -lines[0]) / frame_w;
+        planes[0] += (ptrdiff_t)y * lines[0] + (ptrdiff_t)x * bpp;
+    }
+}
+static bool av_swr_input_matches(SwrContext *swr, const AVFrame *f)
+{
+    if (!swr || !av_opt_get_int_fn || !av_opt_get_sample_fmt_fn || !av_opt_get_chlayout_fn || !av_channel_layout_compare_fn)
+        return false;
+    int64_t rate = 0;
+    AVSampleFormat fmt = AV_SAMPLE_FMT_NONE;
+    AVChannelLayout ch = {};
+    if (av_opt_get_int_fn(swr, "in_sample_rate", 0, &rate) < 0 || rate != f->sample_rate) return false;
+    if (av_opt_get_sample_fmt_fn(swr, "in_sample_fmt", 0, &fmt) < 0 || fmt != (AVSampleFormat)f->format) return false;
+    if (av_opt_get_chlayout_fn(swr, "in_chlayout", 0, &ch) < 0) return false;
+    bool same = av_channel_layout_compare_fn(&ch, &f->ch_layout) == 0;
+    av.av_channel_layout_uninit(&ch);
+    return same;
+}
 HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMFSample_ **out, bool flip)
 {
     *out = nullptr;
@@ -935,6 +992,8 @@ HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMF
     if (o.video) {
         if (f->width <= 0 || f->height <= 0 || o.w <= 0 || o.h <= 0 || o.pix == AV_PIX_FMT_NONE) return E_FAIL;
         auto is_422 = [](int pf) {
+            if (const AVPixFmtDescriptor *d = av_pix_fmt_desc_get_fn ? av_pix_fmt_desc_get_fn((AVPixelFormat)pf) : nullptr)
+                return d->log2_chroma_w == 1 && d->log2_chroma_h == 0;
             return pf == AV_PIX_FMT_YUYV422 || pf == AV_PIX_FMT_UYVY422 || pf == AV_PIX_FMT_YVYU422 || pf == AV_PIX_FMT_NV16
 #if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(59, 0, 100)
                 || pf == AV_PIX_FMT_Y216LE
@@ -989,54 +1048,10 @@ HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMF
             planes[0] += (ptrdiff_t)lines[0] * (o.h - 1);
             lines[0] = -lines[0];
         }
-        if (dx || dy) {
-            if (!planes[1]) {
-                int bpp = lines[0] >= 0 ? lines[0] / o.w : (-lines[0]) / o.w;
-                planes[0] += (ptrdiff_t)dy * lines[0] + (ptrdiff_t)dx * bpp;
-            } else {
-                planes[0] += (ptrdiff_t)dy * lines[0] + dx;
-                if (o.pix == AV_PIX_FMT_NV12) planes[1] += (ptrdiff_t)(dy / 2) * lines[1] + (dx & ~1);
-                else if (o.pix == AV_PIX_FMT_NV16) planes[1] += (ptrdiff_t)dy * lines[1] + (dx & ~1);
-                else if (o.pix == AV_PIX_FMT_YUV420P) {
-                    planes[1] += (ptrdiff_t)(dy / 2) * lines[1] + dx / 2;
-                    planes[2] += (ptrdiff_t)(dy / 2) * lines[2] + dx / 2;
-                } else if (o.pix == AV_PIX_FMT_YUV410P) {
-                    planes[1] += (ptrdiff_t)(dy / 4) * lines[1] + dx / 4;
-                    planes[2] += (ptrdiff_t)(dy / 4) * lines[2] + dx / 4;
-                } else if (o.pix == AV_PIX_FMT_YUV411P) {
-                    planes[1] += (ptrdiff_t)dy * lines[1] + dx / 4;
-                    planes[2] += (ptrdiff_t)dy * lines[2] + dx / 4;
-                } else if (o.pix == AV_PIX_FMT_YUV444P) {
-                    planes[1] += (ptrdiff_t)dy * lines[1] + dx;
-                    planes[2] += (ptrdiff_t)dy * lines[2] + dx;
-                }
-            }
-        }
+        shift_video_planes(o.pix, planes, lines, dx, dy, o.w);
         const uint8_t *src_planes[4] = { f->data[0], f->data[1], f->data[2], f->data[3] };
         int src_lines[4] = { f->linesize[0], f->linesize[1], f->linesize[2], f->linesize[3] };
-        if (sx || sy) {
-            if (!src_planes[1]) {
-                int bpp = src_lines[0] >= 0 ? src_lines[0] / f->width : (-src_lines[0]) / f->width;
-                src_planes[0] += (ptrdiff_t)sy * src_lines[0] + (ptrdiff_t)sx * bpp;
-            } else {
-                src_planes[0] += (ptrdiff_t)sy * src_lines[0] + sx;
-                if (f->format == AV_PIX_FMT_NV12) src_planes[1] += (ptrdiff_t)(sy / 2) * src_lines[1] + (sx & ~1);
-                else if (f->format == AV_PIX_FMT_NV16) src_planes[1] += (ptrdiff_t)sy * src_lines[1] + (sx & ~1);
-                else if (f->format == AV_PIX_FMT_YUV420P) {
-                    src_planes[1] += (ptrdiff_t)(sy / 2) * src_lines[1] + sx / 2;
-                    src_planes[2] += (ptrdiff_t)(sy / 2) * src_lines[2] + sx / 2;
-                } else if (f->format == AV_PIX_FMT_YUV410P) {
-                    src_planes[1] += (ptrdiff_t)(sy / 4) * src_lines[1] + sx / 4;
-                    src_planes[2] += (ptrdiff_t)(sy / 4) * src_lines[2] + sx / 4;
-                } else if (f->format == AV_PIX_FMT_YUV411P) {
-                    src_planes[1] += (ptrdiff_t)sy * src_lines[1] + sx / 4;
-                    src_planes[2] += (ptrdiff_t)sy * src_lines[2] + sx / 4;
-                } else if (f->format == AV_PIX_FMT_YUV444P) {
-                    src_planes[1] += (ptrdiff_t)sy * src_lines[1] + sx;
-                    src_planes[2] += (ptrdiff_t)sy * src_lines[2] + sx;
-                }
-            }
-        }
+        shift_video_planes((AVPixelFormat)f->format, src_planes, src_lines, sx, sy, f->width);
         tt_av_scale(o.sws, src_planes, src_lines, sh, o.pix, dw, dh, planes, lines);
         b->Unlock();
         b->SetCurrentLength((DWORD)size);
@@ -1052,6 +1067,8 @@ HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMF
         *out = smp;
         return S_OK;
     }
+    if (f->sample_rate <= 0 || f->ch_layout.nb_channels <= 0 || f->format < 0) return E_FAIL;
+    if (o.swr && !av_swr_input_matches(o.swr, f)) av.swr_free(&o.swr);
     if (!o.swr) {
         AVChannelLayout out_layout;
         av.av_channel_layout_default(&out_layout, o.channels);
@@ -1064,14 +1081,18 @@ HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMF
     if (bps <= 0 || o.rate <= 0 || out_n < 0 || out_n > INT_MAX - 32) return E_FAIL;
     int max = out_n + 32;
     if ((size_t)max > SIZE_MAX / (size_t)bps) return E_FAIL;
-    o.audio_tmp.resize((size_t)max * (size_t)bps);
-    uint8_t *outp = o.audio_tmp.data();
+    size_t need = (size_t)max * (size_t)bps;
+    if (need > 256u * 1024u * 1024u) return E_OUTOFMEMORY;
+    uint8_t *tmp = (uint8_t *)malloc(need);
+    if (!tmp) return E_OUTOFMEMORY;
+    uint8_t *outp = tmp;
     int got = av.swr_convert(o.swr, &outp, max, (const uint8_t **)f->extended_data, f->nb_samples);
-    if (got < 0) return E_FAIL;
+    if (got < 0) { free(tmp); return E_FAIL; }
     LONGLONG ts = pts != AV_NOPTS_VALUE ? tt_av_to_100ns(pts, tb) : o.next_ts >= 0 ? o.next_ts : 0;
     LONGLONG dur = (LONGLONG)((double)got * 1e7 / o.rate);
     o.next_ts = ts + dur;
-    HRESULT hr = tt_av_sample(o.audio_tmp.data(), (size_t)got * (size_t)bps, ts, dur, out);
+    HRESULT hr = tt_av_sample(tmp, (size_t)got * (size_t)bps, ts, dur, out);
+    free(tmp);
     if (hr >= 0) (*out)->SetUINT32(MFSampleExtension_CleanPoint, 1);
     return hr;
 }

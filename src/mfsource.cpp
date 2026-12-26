@@ -226,8 +226,8 @@ class StreamDescriptor final : public Attributes<StreamDescriptor, IMFStreamDesc
     DWORD id_;
     TypeHandler *handler_;
 public:
-    StreamDescriptor(DWORD id, DWORD n, IMFMediaType_ **types) : id_(id), handler_(new TypeHandler(n, types)) {}
-    ~StreamDescriptor() { handler_->Release(); }
+    StreamDescriptor(DWORD id, TypeHandler *handler) : id_(id), handler_(handler) {}
+    ~StreamDescriptor() { if (handler_) handler_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFStreamDescriptor }); }
     HRESULT WINAPI GetStreamIdentifier(DWORD *id) override { if (!id) return E_POINTER; *id = id_; return S_OK; }
     HRESULT WINAPI GetMediaTypeHandler(IMFMediaTypeHandler_ **out) override { if (!out) return E_POINTER; *out = handler_; handler_->AddRef(); return S_OK; }
@@ -299,7 +299,11 @@ HRESULT tt_mf_create_stream_descriptor(DWORD id, DWORD n, IMFMediaType_ **types,
     if (!tt::checked_mul((size_t)n, sizeof(void *), &arr_bytes) || !tt_mem_readable(types, arr_bytes))
         return E_INVALIDARG;
     for (DWORD i = 0; i < n; i++) if (!tt_probe_com_iface(types[i], 11, true)) return E_INVALIDARG;
-    *out = new StreamDescriptor(id, n, types);
+    TypeHandler *h = new (std::nothrow) TypeHandler(n, types);
+    if (!h) return E_OUTOFMEMORY;
+    StreamDescriptor *sd = new (std::nothrow) StreamDescriptor(id, h);
+    if (!sd) { h->Release(); return E_OUTOFMEMORY; }
+    *out = sd;
     return S_OK;
 }
 HRESULT tt_mf_create_presentation_descriptor(DWORD n, IMFStreamDescriptor_ **sds, IMFPresentationDescriptor_ **out)
@@ -311,7 +315,9 @@ HRESULT tt_mf_create_presentation_descriptor(DWORD n, IMFStreamDescriptor_ **sds
     if (!tt::checked_mul((size_t)n, sizeof(void *), &arr_bytes) || !tt_mem_readable(sds, arr_bytes))
         return E_INVALIDARG;
     for (DWORD i = 0; i < n; i++) if (!tt_probe_com_iface(sds[i], 3, true)) return E_INVALIDARG;
-    *out = new PresentationDescriptor(n, sds);
+    PresentationDescriptor *pd = new (std::nothrow) PresentationDescriptor(n, sds);
+    if (!pd) return E_OUTOFMEMORY;
+    *out = pd;
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateStreamDescriptor(DWORD id, DWORD n, IMFMediaType_ **types, IMFStreamDescriptor_ **out)
@@ -618,7 +624,12 @@ static HRESULT open_file(const WCHAR *path, DWORD access, DWORD mode, DWORD flag
         h = open_with(7);
     if (h == INVALID_HANDLE_VALUE) return (HRESULT)(0x80070000u | (tt_get_last_error() & 0xFFFF));
     tt_set_last_error(kept);
-    FileStream *f = new FileStream(h, access & 3);
+    FileStream *f = new (std::nothrow) FileStream(h, access & 3);
+    if (!f) {
+        static void *s_close;
+        ((BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s_close, "kernel32", "CloseHandle"))(h);
+        return E_OUTOFMEMORY;
+    }
     struct stat st;
     if (fstat(f->fd(), &st)) { f->Release(); return E_FAIL; }
     if (mode == 3) f->SetCurrentPosition((QWORD)st.st_size);
@@ -2282,9 +2293,26 @@ public:
         src->worker_ = false;
         tt_mutex_unlock_plain(&src->lock_);
     }
+    static void worker_unref_unwind(void *p)
+    {
+        if (!p) return;
+        MediaSource *src = (MediaSource *)p;
+        if (!tt_unwind_ending) {
+            src->drain_pending_close();
+            src->unref();
+        } else {
+            /* at_end: cannot run guest COM Release; drop worker's int_refs_ while caller still holds >= 1 */
+            LONG cur = __atomic_load_n(&src->int_refs_, __ATOMIC_ACQUIRE);
+            while (cur > 1) {
+                if (__atomic_compare_exchange_n(&src->int_refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                    break;
+            }
+        }
+    }
     static void worker(void *p)
     {
         MediaSource *src = (MediaSource *)p;
+        tt::UnwindUndo ref_undo((void *)src, worker_unref_unwind, /*at_end=*/true);
         tt::UnwindUndo w_undo((void *)src, worker_leave, /*at_end=*/true);
         for (;;) {
             std::vector<tt::IUnknown *> drop;
@@ -2297,10 +2325,14 @@ public:
                 if (!s) { src->worker_ = false; w_undo.end(); done = true; }
                 else src->deliver(s, drop);
             }
-            for (auto *u : drop) u->Release();
+            if (!drop.empty()) {
+                tt::CallRefs drefs;
+                for (auto *u : drop) drefs.hold(u, [](void *o) { tt::com_release_safe(static_cast<tt::IUnknown *>(o)); });
+            }
             src->drain_pending_close();
             if (done) break;
         }
+        ref_undo.end();
         src->unref();
     }
 };
@@ -2736,7 +2768,8 @@ HRESULT try_local_bytestream_handlers(IMFByteStream_ *bs, const WCHAR *url, DWOR
             { tt::AppCall app; act_hr = act.get()->ActivateObject(IID_IMFByteStreamHandler, (void **)&h); }
             if (act_hr >= 0 && tt_probe_com_iface(h, 7, true)) {
                 tried = true;
-                SyncResolveCallback *cb = new SyncResolveCallback;
+                SyncResolveCallback *cb = new (std::nothrow) SyncResolveCallback;
+                if (!cb) { { tt::AppCall app; h->Release(); } return E_OUTOFMEMORY; }
                 tt::IUnknown *cancel = nullptr;
                 HRESULT bhr;
                 { tt::AppCall app; bhr = h->BeginCreateObject(bs, url, flags, props, &cancel, cb, nullptr); }
@@ -2791,7 +2824,8 @@ HRESULT try_local_scheme_handlers(const WCHAR *url, DWORD flags, tt::IUnknown *p
             HRESULT act_hr;
             { tt::AppCall app; act_hr = act.get()->ActivateObject(IID_IMFSchemeHandler, (void **)&sh); }
             if (act_hr >= 0 && tt_probe_com_iface(sh, 6, true)) {
-                SyncResolveCallback *cb = new SyncResolveCallback;
+                SyncResolveCallback *cb = new (std::nothrow) SyncResolveCallback;
+                if (!cb) { { tt::AppCall app; sh->Release(); } return E_OUTOFMEMORY; }
                 tt::IUnknown *cancel = nullptr;
                 HRESULT bhr;
                 { tt::AppCall app; bhr = sh->BeginCreateObject(url, flags, props, &cancel, cb, nullptr); }
@@ -3427,7 +3461,8 @@ static WINAPI HRESULT tt_MFCreateSourceResolver(IMFSourceResolver_ **out)
 }
 static HRESULT create_resolver(const GUID &iid, void **out)
 {
-    SourceResolver *r = new SourceResolver;
+    SourceResolver *r = new (std::nothrow) SourceResolver;
+    if (!r) { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return E_OUTOFMEMORY; }
     HRESULT hr = r->QueryInterface(iid, out);
     r->Release();
     return hr;

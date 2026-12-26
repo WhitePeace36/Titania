@@ -977,13 +977,16 @@ public:
         if (cp->codec_id == AV_CODEC_ID_NONE) return MF_E_INVALIDMEDIATYPE;
         UINT32 size = 0;
         const GUID &key = s->video && (cp->codec_id == AV_CODEC_ID_H264 || cp->codec_id == AV_CODEC_ID_HEVC) ? MF_MT_MPEG_SEQUENCE_HEADER : MF_MT_USER_DATA;
-        if (s->target->GetBlobSize(key, &size) >= 0 && size) {
-            std::vector<BYTE> blob(size);
-            s->target->GetBlob(key, blob.data(), size, &size);
-            UINT skip = cp->codec_id == AV_CODEC_ID_AAC && size > 12 ? 12 : 0;   /* HEAACWAVEINFO's fields, then AudioSpecificConfig */
-            cp->extradata = (uint8_t *)av.av_mallocz(size - skip + AV_INPUT_BUFFER_PADDING_SIZE);
-            memcpy(cp->extradata, blob.data() + skip, size - skip);
-            cp->extradata_size = (int)(size - skip);
+        if (s->target->GetBlobSize(key, &size) >= 0 && size && size <= 16u * 1024u * 1024u) {
+            std::unique_ptr<BYTE[]> blob(new (std::nothrow) BYTE[size]);
+            if (!blob) return E_OUTOFMEMORY;
+            if (s->target->GetBlob(key, blob.get(), size, &size) >= 0 && size) {
+                UINT skip = cp->codec_id == AV_CODEC_ID_AAC && size > 12 ? 12 : 0;   /* HEAACWAVEINFO's fields, then AudioSpecificConfig */
+                cp->extradata = (uint8_t *)av.av_mallocz((size_t)(size - skip) + AV_INPUT_BUFFER_PADDING_SIZE);
+                if (!cp->extradata) return E_OUTOFMEMORY;
+                memcpy(cp->extradata, blob.get() + skip, size - skip);
+                cp->extradata_size = (int)(size - skip);
+            }
         }
         if (s->video) {
             ULONGLONG fs = 0;
@@ -1151,14 +1154,19 @@ public:
             { tt::ScopedLock l(lock_); s->out.push_back(smp); }
             return deliver(s, false);
         }
+        tt::CallRefs refs;
         IMFMediaBuffer_ *b = nullptr;
         HRESULT hr = smp->ConvertToContiguousBuffer(&b);
-        if (hr < 0) return hr;
-        BYTE *p; DWORD len = 0;
-        if ((hr = b->Lock(&p, nullptr, &len)) < 0) { b->Release(); return hr; }
+        if (hr < 0 || !b) return hr < 0 ? hr : E_FAIL;
+        refs.hold(b);
+        BYTE *p = nullptr; DWORD len = 0;
+        if ((hr = b->Lock(&p, nullptr, &len)) < 0) return hr;
+        refs.locked(b);
+        if (len && (!p || !tt_mem_readable(p, len))) return E_POINTER;
         AVPacket *pkt = av.av_packet_alloc();
+        tt::UnwindUndo pkt_undo(pkt, [](void *x) { AVPacket *q = (AVPacket *)x; av.av_packet_free(&q); }, /*at_end=*/true);
         if (pkt && av.av_new_packet(pkt, (int)len) >= 0) {
-            memcpy(pkt->data, p, len);
+            if (len) memcpy(pkt->data, p, len);
             UINT clean = 0;
             if (!s->video || (smp->GetUINT32(MFSampleExtension_CleanPoint, &clean) >= 0 && clean)) pkt->flags |= AV_PKT_FLAG_KEY;
             /* B-frames: the encoder's decode time (hardware MFTs set it), increasing; never after the PTS */
@@ -1172,9 +1180,10 @@ public:
             pkt->stream_index = s->st->index;
             if (av.av_interleaved_write_frame(fmt_, pkt) < 0) hr = E_FAIL;
         } else hr = E_OUTOFMEMORY;
+        pkt_undo.end();
         if (pkt) av.av_packet_free(&pkt);
-        b->Unlock();
-        b->Release();
+        refs.undo(b);   /* Unlock */
+        refs.undo(b);   /* Release */
         if (hr >= 0) processed(s, t, len);
         return hr;
     }
@@ -1187,42 +1196,45 @@ public:
     }
     HRESULT video_sample(Stream *s, IMFMediaBuffer_ *b, LONGLONG t, LONGLONG d)
     {
+        tt::CallRefs refs;
         IMF2DBuffer_ *b2 = nullptr;
         BYTE *scan0 = nullptr; LONG pitch = 0;
         HRESULT qhr = b->QueryInterface(IID_IMF2DBuffer, (void **)&b2);
         if (qhr < 0) b2 = nullptr;
+        if (b2) refs.hold(b2);
         bool locked2d = b2 && b2->Lock2D(&scan0, &pitch) >= 0;
         HRESULT hr;
         if (locked2d) {   /* a buffer of another frame size (an allocator for another type) */
+            refs.locked2d(b2);
             int lines[4];
             DWORD clen = 0;
             av.av_image_fill_linesizes(lines, s->in_pix, s->in_w);
             uint64_t want = (uint64_t)lines[0] * s->in_h;
             if (s->in_pix == AV_PIX_FMT_NV12 || s->in_pix == AV_PIX_FMT_YUV420P) want = want * 3 / 2;
-            if (b2->GetContiguousLength(&clen) < 0 || clen < want || (pitch < 0 ? -pitch : pitch) < lines[0]) {
-                b2->Unlock2D(); b2->Release();
+            if (b2->GetContiguousLength(&clen) < 0 || clen < want || (pitch < 0 ? -pitch : pitch) < lines[0])
                 return E_INVALIDARG;
-            }
         }
         if (!locked2d) {
             BYTE *p; DWORD len = 0;
-            if ((hr = b->Lock(&p, nullptr, &len)) < 0) { if (b2) b2->Release(); return hr; }
+            if ((hr = b->Lock(&p, nullptr, &len)) < 0) return hr;
+            refs.locked(b);
             int lines[4];
             av.av_image_fill_linesizes(lines, s->in_pix, s->in_w);
             LONG stride = s->in_stride ? (s->in_stride < 0 ? -s->in_stride : s->in_stride) : lines[0];
             int need = av.av_image_get_buffer_size(s->in_pix, s->in_w, s->in_h, 1);
             /* what fill_planes reads at this stride: the chroma planes of 4:2:0 too */
             uint64_t rows = (uint64_t)s->in_h + (s->in_pix == AV_PIX_FMT_NV12 || s->in_pix == AV_PIX_FMT_YUV420P ? (s->in_h + 1) / 2 : 0);
-            if (stride < lines[0] || (DWORD)need > len || (uint64_t)stride * rows > len) { b->Unlock(); if (b2) b2->Release(); return E_INVALIDARG; }
+            if (stride < lines[0] || (DWORD)need > len || (uint64_t)stride * rows > len) return E_INVALIDARG;
             scan0 = p; pitch = stride;
             if (s->in_stride < 0 && s->in_pix != AV_PIX_FMT_NV12 && s->in_pix != AV_PIX_FMT_YUV420P) { scan0 = p + (size_t)stride * (s->in_h - 1); pitch = -stride; }
         }
         scan0 = tt_av_guard_2d(s->in_pix, s->in_w, s->in_h, scan0, pitch, s->src_copy);
-        if (!scan0) { if (locked2d) b2->Unlock2D(); else b->Unlock(); if (b2) b2->Release(); return E_INVALIDARG; }
+        if (!scan0) return E_INVALIDARG;
         uint8_t *data[4]; int lines[4];
         fill_planes(s->in_pix, s->in_swap, scan0, pitch, s->in_h, data, lines);
         AVFrame *f = av.av_frame_alloc();
-        if (!f) { if (locked2d) b2->Unlock2D(); else b->Unlock(); if (b2) b2->Release(); return E_OUTOFMEMORY; }
+        if (!f) return E_OUTOFMEMORY;
+        tt::UnwindUndo f_undo(f, [](void *x) { AVFrame *q = (AVFrame *)x; av.av_frame_free(&q); }, /*at_end=*/true);
         if (s->mode == Stream::CONVERT) {
             for (int i = 0; i < 4; i++) { f->data[i] = data[i]; f->linesize[i] = lines[i]; }
             f->width = s->in_w; f->height = s->in_h; f->format = s->in_pix; f->pts = t; f->duration = d;
@@ -1254,21 +1266,24 @@ public:
             if (d > 0) f->duration = av.av_rescale_q(d, TB_100NS, c->time_base);
             if (hr >= 0 && av.avcodec_send_frame(c, f) < 0) hr = E_FAIL;
         }
+        f_undo.end();
         av.av_frame_free(&f);
-        if (locked2d) b2->Unlock2D(); else b->Unlock();
-        if (b2) b2->Release();
+        if (locked2d) refs.undo(b2); else refs.undo(b);
+        if (b2) refs.undo(b2);
         if (hr < 0) return hr;
         return s->mode == Stream::CONVERT ? deliver(s, false) : drain(s, false);
     }
     HRESULT audio_sample(Stream *s, IMFMediaBuffer_ *b, LONGLONG t, LONGLONG d)
     {
+        tt::CallRefs refs;
         BYTE *p; DWORD len = 0;
         HRESULT hr = b->Lock(&p, nullptr, &len);
         if (hr < 0) return hr;
+        refs.locked(b);
         int n = (int)(len / (DWORD)s->in_block);
         if (s->mode == Stream::CONVERT) {
             AVFrame *f = av.av_frame_alloc();
-            if (!f) { b->Unlock(); return E_OUTOFMEMORY; }
+            if (!f) return E_OUTOFMEMORY;
             f->data[0] = p; f->extended_data = f->data; f->linesize[0] = (int)len;
             f->nb_samples = n; f->format = s->in_sfmt; f->sample_rate = s->in_rate; f->pts = t;
             av.av_channel_layout_default(&f->ch_layout, s->in_ch);
@@ -1277,7 +1292,7 @@ public:
             av.av_channel_layout_uninit(&f->ch_layout);
             f->extended_data = nullptr;
             av.av_frame_free(&f);
-            b->Unlock();
+            refs.undo(b);
             if (hr < 0) return hr;
             if (out) { tt::ScopedLock l(lock_); s->out.push_back(out); }
             return deliver(s, false);
@@ -1300,7 +1315,7 @@ public:
         }
         s->resync = false;
         if (hr >= 0 && n) hr = resample(s, (const uint8_t **)&p, n);
-        b->Unlock();
+        refs.undo(b);
         if (hr < 0) return hr;
         return pump_audio(s, false);
     }
@@ -1397,6 +1412,7 @@ public:
         if (end && av.avcodec_send_frame(c, nullptr) < 0) return E_FAIL;
         AVPacket *pkt = av.av_packet_alloc();
         if (!pkt) return E_OUTOFMEMORY;
+        tt::UnwindUndo pkt_undo(pkt, [](void *x) { AVPacket *q = (AVPacket *)x; av.av_packet_free(&q); }, /*at_end=*/true);
         HRESULT hr = S_OK;
         for (;;) {
             int r = av.avcodec_receive_packet(c, pkt);
@@ -1421,6 +1437,7 @@ public:
                 processed(s, t, bytes);
             }
         }
+        pkt_undo.end();
         av.av_packet_free(&pkt);
         if (hr >= 0 && s->sink) hr = deliver(s, end);
         return hr;
@@ -1440,11 +1457,12 @@ public:
                 DWORD n = 0;
                 HRESULT hr;
                 {
+                    tt::CallRefs refs;
+                    refs.hold(smp);
                     tt::AppCall app;
                     smp->GetSampleTime(&t);
                     smp->GetTotalLength(&n);
                     hr = s->sink->ProcessSample(smp);
-                    smp->Release();
                 }
                 if (hr < 0) return hr;
                 processed(s, t, n);
@@ -1570,19 +1588,19 @@ public:
         if (!video && !tt_guid_eq(major, MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
         UINT32 bps;
         { tt::AppCall app; bps = get_u32(type, MF_MT_AUDIO_BITS_PER_SAMPLE, 0); }
+        tt::CallRefs refs;
         IMFMediaType_ *target = nullptr;
         HRESULT thr = tt_mf_create_media_type(&target);
         if (thr < 0 || !target) return thr < 0 ? thr : E_OUTOFMEMORY;
+        refs.hold(target);
         { tt::AppCall app; type->CopyAllItems(target); }
         DWORD stream_id = 0;
         {
             tt::ScopedLock l(lock_);
-            if (state_ != INITIAL) { l.unlock(); target->Release(); return MF_E_INVALIDREQUEST; }
+            if (state_ != INITIAL) return MF_E_INVALIDREQUEST;
             if (sink_) {
                 stream_id = next_stream_id_++;
             } else if (tt_av_codec_of(major, sub) == AV_CODEC_ID_NONE && pcm_codec(sub, bps) == AV_CODEC_ID_NONE) {
-                l.unlock();
-                target->Release();
                 return MF_E_INVALIDMEDIATYPE;   /* nothing a container can hold */
             }
         }
@@ -1590,15 +1608,12 @@ public:
         if (sink_) {   /* sink_ is immutable for Writer's lifetime */
             HRESULT hr;
             { tt::AppCall app; hr = sink_->AddStreamSink(stream_id, target, &ss); }
-            if (hr < 0) { target->Release(); return hr; }
-            if (!ss || !tt_probe_com_iface(ss, 13, true)) { tt::com_release_safe(ss); target->Release(); return E_INVALIDARG; }
+            if (hr < 0) return hr;
+            if (ss) refs.hold(ss, [](void *p) { tt::com_release_safe(static_cast<IMFStreamSink_ *>(p)); });
+            if (!ss || !tt_probe_com_iface(ss, 13, true)) return E_INVALIDARG;
         }
         Stream *s = new (std::nothrow) Stream;
-        if (!s) {
-            if (ss) ss->Release();
-            target->Release();
-            return E_OUTOFMEMORY;
-        }
+        if (!s) return E_OUTOFMEMORY;
         s->video = video;
         s->sink = ss;
         s->target = target;
@@ -1607,13 +1622,13 @@ public:
             tt::ScopedLock l(lock_);
             if (state_ != INITIAL) {
                 l.unlock();
-                if (s->sink) s->sink->Release();
-                if (s->target) s->target->Release();
                 delete s;
                 return MF_E_INVALIDREQUEST;
             }
             idx = (DWORD)streams_.size();
             streams_.push_back(s);
+            refs.give(target);
+            if (ss) refs.give(ss);
         }
         *index = idx;
         return S_OK;
@@ -1622,9 +1637,11 @@ public:
     {
         if (!type || !tt_probe_com_iface(type, 33, true)) return E_INVALIDARG;
         if (params && !tt_probe_com_iface(params, 33, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
         IMFAttributes_ *cloned_params = nullptr;
         if (params) {
             if (tt_mf_create_attributes(&cloned_params) < 0 || !cloned_params) return E_OUTOFMEMORY;
+            refs.hold(cloned_params);
             tt::AppCall app;
             params->CopyAllItems(cloned_params);
         }
@@ -1635,11 +1652,11 @@ public:
         Stream::Mode new_mode = Stream::NONE;
         bool is_video = false, need_vp = false;
         IMFMediaType_ *new_in = nullptr, *snap_in = nullptr, *snap_target = nullptr;
-        if (tt_mf_create_media_type(&new_in) < 0 || !new_in) {
-            if (cloned_params) cloned_params->Release();
-            return E_OUTOFMEMORY;
-        }
+        if (tt_mf_create_media_type(&new_in) < 0 || !new_in) return E_OUTOFMEMORY;
+        refs.hold(new_in);
         { tt::AppCall app; type->CopyAllItems(new_in); }
+        if (cloned_params) refs.give(cloned_params);
+        refs.give(new_in);
         tt_mf_create_media_type(&snap_in);
         if (snap_in) new_in->CopyAllItems(snap_in);
         tt_mf_create_media_type(&snap_target);
@@ -1769,20 +1786,23 @@ public:
             { tt::AppCall app; hr = sink_->SetPresentationClock(clock_); }
             if (hr < 0) return hr;
             for (DWORD i = 0; i < streams_.size(); i++) {
+                tt::CallRefs srefs;
                 Stream *s = streams_[i];
                 IMFMediaTypeHandler_ *h = nullptr;
                 HRESULT hhr = E_FAIL;
                 if (s->target) { tt::AppCall app; hhr = s->sink->GetMediaTypeHandler(&h); }
                 if (s->target && hhr >= 0 && h) {
+                    srefs.hold(h, [](void *p) { tt::com_release_safe(static_cast<IMFMediaTypeHandler_ *>(p)); });
                     if (tt_probe_com_iface(h, 8, true)) { tt::AppCall app; h->SetCurrentMediaType(s->target); }
-                    tt::com_release_safe(h);
+                    srefs.undo(h);
                 }
                 s->events = new (std::nothrow) SinkEvents(this, s->sink, i);
                 if (!s->events) return E_OUTOFMEMORY;
                 s->events->AddRef();   /* one for the pending request, one for the writer */
+                srefs.hold(s->events);
                 HRESULT bhr;
                 { tt::AppCall app; bhr = s->sink->BeginGetEvent(s->events, nullptr); }
-                if (bhr < 0) s->events->Release();
+                if (bhr >= 0) srefs.give(s->events);
             }
             if ((hr = clock_->Start(0)) < 0) return hr;
         }
@@ -1791,7 +1811,9 @@ public:
     HRESULT WINAPI WriteSample(DWORD index, IMFSample_ *sample) override
     {
         if (!sample || !tt_probe_com_iface(sample, 46, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
         { tt::AppCall app; sample->AddRef(); }
+        refs.hold(sample, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
         LONGLONG t = 0;
         DWORD len = 0, n = 0;
         HRESULT hr_meta;
@@ -1805,7 +1827,6 @@ public:
             }
         }
         HRESULT hr = S_OK;
-        bool queued = false;
         {
             tt::ScopedLock l(lock_);
             Stream *s;
@@ -1824,11 +1845,10 @@ public:
                     s->queued++;
                     s->stats.dwByteCountQueued += len;
                     enqueue(Op{ OP_SAMPLE, index, sample, t, nullptr, len });
-                    queued = true;
+                    refs.give(sample);
                 }
             }
         }
-        if (!queued) tt::com_release_safe(sample);
         return hr;
     }
     HRESULT WINAPI SendStreamTick(DWORD index, LONGLONG time) override
@@ -1883,7 +1903,10 @@ public:
             }
             enqueue(Op{ OP_FLUSH, index, nullptr, 0, nullptr });   /* after the sample the worker may be on */
         }
-        for (auto *sp : drop) sp->Release();
+        if (!drop.empty()) {
+            tt::CallRefs refs;
+            for (auto *sp : drop) refs.hold(sp, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
+        }
         return S_OK;
     }
     HRESULT WINAPI DoFinalize() override
@@ -1930,8 +1953,10 @@ public:
                 }
             }
             if (box) {
-                HRESULT hr = box->p ? box->p->QueryInterface(iid, out) : MF_E_UNSUPPORTED_SERVICE;
-                box->drop();
+                tt::CallRefs refs;
+                refs.hold(box, [](void *p) { static_cast<MftBox *>(p)->drop(); });
+                HRESULT hr = MF_E_UNSUPPORTED_SERVICE;
+                if (box->p) { tt::AppCall app; hr = box->p->QueryInterface(iid, out); }
                 return hr;
             }
             return MF_E_UNSUPPORTED_SERVICE;
@@ -1939,13 +1964,16 @@ public:
         if (use_file_sink) return file_sink_.QueryInterface(iid, out);
         HRESULT hr = MF_E_UNSUPPORTED_SERVICE;
         if (tt_guid_eq(svc, GUID_NULL_)) {
+            tt::AppCall app;
             hr = sk->QueryInterface(iid, out);
         } else {
             IMFGetService_ *gs = nullptr;
-            hr = sk->QueryInterface(IID_IMFGetService, (void **)&gs);
+            { tt::AppCall app; hr = sk->QueryInterface(IID_IMFGetService, (void **)&gs); }
             if (hr >= 0 && gs) {
+                tt::CallRefs refs;
+                refs.hold(gs, [](void *p) { tt::com_release_safe(static_cast<IMFGetService_ *>(p)); });
+                tt::AppCall app;
                 hr = gs->GetService(svc, iid, out);
-                gs->Release();
             }
         }
         return hr;
@@ -1997,10 +2025,11 @@ public:
             if (box) box->grab();
         }
         if (!box || !box->p) { if (box) box->drop(); return MF_E_INVALIDINDEX; }
-        box->p->AddRef();
+        tt::CallRefs refs;
+        refs.hold(box, [](void *p) { static_cast<MftBox *>(p)->drop(); });
+        { tt::AppCall app; box->p->AddRef(); }
         if (category) *category = cat;
         *out = box->p;
-        box->drop();
         return S_OK;
     }
 
@@ -2009,16 +2038,21 @@ public:
     {
         if (!type || !tt_probe_com_iface(type, 33, true)) return E_INVALIDARG;
         if (params && !tt_probe_com_iface(params, 33, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
         IMFMediaType_ *cloned = nullptr;
         HRESULT hr = tt_mf_create_media_type(&cloned);
         if (hr < 0 || !cloned) return hr < 0 ? hr : E_OUTOFMEMORY;
+        refs.hold(cloned);
         { tt::AppCall app; type->CopyAllItems(cloned); }
         IMFAttributes_ *cloned_params = nullptr;
         if (params) {
-            if (tt_mf_create_attributes(&cloned_params) < 0 || !cloned_params) { cloned->Release(); return E_OUTOFMEMORY; }
+            if (tt_mf_create_attributes(&cloned_params) < 0 || !cloned_params) return E_OUTOFMEMORY;
+            refs.hold(cloned_params);
             tt::AppCall app;
             params->CopyAllItems(cloned_params);
         }
+        refs.give(cloned);
+        if (cloned_params) refs.give(cloned_params);
         IMFMediaType_ *drop_type = cloned;
         IMFAttributes_ *drop_params = cloned_params;
         {
@@ -2063,9 +2097,12 @@ public:
     HRESULT place_params(DWORD index, IMFAttributes_ *params)
     {
         if (!params || !tt_probe_com_iface(params, 33, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
         IMFAttributes_ *cloned_params = nullptr;
         if (tt_mf_create_attributes(&cloned_params) < 0 || !cloned_params) return E_OUTOFMEMORY;
+        refs.hold(cloned_params);
         { tt::AppCall app; params->CopyAllItems(cloned_params); }
+        refs.give(cloned_params);
         IMFAttributes_ *drop_params = cloned_params;
         HRESULT hr = S_OK;
         {

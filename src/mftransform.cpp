@@ -20,6 +20,7 @@
 #include "com_server.h"
 #include "util/mpeg_audio.h"
 #include "util/call_refs.h"
+#include "util/unwind_undo.h"
 #include "util/com_alloc.h"
 #include "util/guid.h"
 #include "util/com_box.h"
@@ -216,8 +217,38 @@ static size_t custom_yuv_size(CustomYuvKind k, UINT32 w, UINT32 h)
     }
     return sz <= 0x3FFFFFFFull ? (size_t)sz : 0;
 }
+struct FallibleBytes {
+    uint8_t *p_ = nullptr;
+    size_t n_ = 0, cap_ = 0;
+    ~FallibleBytes() { free(p_); }
+    uint8_t *data() const { return p_; }
+    size_t size() const { return n_; }
+    bool reserve(size_t need)
+    {
+        if (need <= cap_) return true;
+        uint8_t *q = (uint8_t *)realloc(p_, need);
+        if (!q) return false;
+        p_ = q; cap_ = need;
+        return true;
+    }
+    bool resize(size_t need)
+    {
+        if (need > cap_) {
+            size_t c = need;
+            if (cap_ && need < cap_ + cap_ / 2) c = cap_ + cap_ / 2;
+            uint8_t *q = (uint8_t *)realloc(p_, c);
+            if (!q && c > need) q = (uint8_t *)realloc(p_, c = need);
+            if (!q) return false;
+            p_ = q; cap_ = c;
+        }
+        n_ = need;
+        return true;
+    }
+    void clear() { n_ = 0; }
+    void free_now() { free(p_); p_ = nullptr; n_ = 0; cap_ = 0; }
+};
 static bool custom_yuv_unpack(CustomYuvKind k, const BYTE *src, size_t src_len, int w, int h,
-                              std::vector<uint8_t> *dst, AVFrame *f)
+                              FallibleBytes *dst, AVFrame *f)
 {
     if (w <= 0 || h <= 0 || !src) return false;
     size_t need = custom_yuv_size(k, (UINT32)w, (UINT32)h);
@@ -225,8 +256,8 @@ static bool custom_yuv_unpack(CustomYuvKind k, const BYTE *src, size_t src_len, 
     AVPixelFormat inter = custom_yuv_inter(k);
     int isz = av.av_image_get_buffer_size(inter, w, h, 1);
     if (isz <= 0) return false;
-    dst->reserve((size_t)isz + TT_OVERREAD);
-    dst->assign((size_t)isz, 0);
+    if (!dst->reserve((size_t)isz + TT_OVERREAD) || !dst->resize((size_t)isz)) return false;
+    memset(dst->data(), 0, (size_t)isz);
     av.av_image_fill_arrays(f->data, f->linesize, dst->data(), inter, w, h, 1);
     f->format = inter; f->width = w; f->height = h;
     if (k == CY_NV11) {
@@ -299,7 +330,9 @@ static HRESULT custom_yuv_pack_sample(CustomYuvKind k, int w, int h, IMFSample_ 
     AVPixelFormat inter = custom_yuv_inter(k);
     uint8_t *pl[4] = {}; int ln[4] = {};
     av.av_image_fill_arrays(pl, ln, src, inter, w, h, 1);
-    std::vector<uint8_t> packed(out_sz, 0);
+    FallibleBytes packed;
+    if (!packed.resize(out_sz)) { b->Unlock(); b->Release(); inter_s->Release(); return E_OUTOFMEMORY; }
+    memset(packed.data(), 0, out_sz);
     if (k == CY_NV11) {
         size_t cw = (size_t)((w + 3) / 4);
         for (int y = 0; y < h; ++y) {
@@ -509,7 +542,8 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     UINT32 in_sample_size_ = 0, out_sample_size_ = 0;
     TtAvOut conv_;
     CustomYuvKind custom_out_ = CY_NONE;
-    std::vector<uint8_t> custom_in_buf_, src_copy_;
+    FallibleBytes custom_in_buf_;
+    std::vector<uint8_t> src_copy_;
     AVCodecContext *dec_ = nullptr;
     AVFrame *frame_ = nullptr;                       /* persistent reusable frame */
     AVFrame *hw_tmp_ = nullptr;                      /* staging frame for VA-API / Vulkan Video download */
@@ -523,9 +557,11 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     std::vector<uint8_t> wma_first_pkt_;             /* first complete WMAv2 packet for trailing-frame peek */
     uint32_t wma_pkts_fed_ = 0;
     size_t wma_skip_frames_ = 0;                     /* already-emitted WMAv2 trailing sample-frames to skip on next packet/drain */
-    std::vector<uint8_t> fifo_;                      /* audio converted but not yet output */
+    FallibleBytes fifo_;                             /* audio converted but not yet output */
     size_t fifo_head_ = 0;                           /* head offset into fifo_ (compacted at >= size / 2) */
     LONGLONG fifo_ts_ = 0;
+    int swr_in_rate_ = 0, swr_in_ch_ = 0, swr_in_fmt_ = -1;
+    uint64_t swr_in_mask_ = 0;
     bool draining_ = false, discontinuity_ = false;
     bool swr_flushed_ = false;
     bool h264_decoded_ = false, h264_has_output_frame_ = false, h264_out_change_pending_ = false;
@@ -627,34 +663,39 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         if (!mgr || !cpu_sample || w <= 0 || h <= 0) return nullptr;
         UINT fmt = dxgi_format_for_subtype(out_sub);
         if (!fmt) return nullptr;
-        HANDLE hdev = nullptr;
+        tt::CallRefs refs;
+        struct HdevGuard { IMFDXGIDeviceManager_ *mgr; HANDLE h; };
+        HdevGuard *hg = new (std::nothrow) HdevGuard{ mgr, nullptr };
+        if (!hg) return nullptr;
+        refs.hold(hg, [](void *x) {
+            auto *g = static_cast<HdevGuard *>(x);
+            if (g->h) { tt::AppCall app; g->mgr->CloseDeviceHandle(g->h); }
+            delete g;
+        });
         HRESULT hr;
-        { tt::AppCall app; hr = mgr->OpenDeviceHandle(&hdev); }
-        if (hr < 0 || !hdev) return nullptr;
+        { tt::AppCall app; hr = mgr->OpenDeviceHandle(&hg->h); }
+        if (hr < 0 || !hg->h) return nullptr;
         void *d3d_dev = nullptr;
-        { tt::AppCall app; hr = mgr->GetVideoService(hdev, IID_ID3D11Device, &d3d_dev); }
-        { tt::AppCall app; mgr->CloseDeviceHandle(hdev); }
+        { tt::AppCall app; hr = mgr->GetVideoService(hg->h, IID_ID3D11Device, &d3d_dev); }
+        refs.undo(hg);
         if (hr < 0 || !d3d_dev) return nullptr;
+        refs.hold(d3d_dev, [](void *p) { tt::com_release_safe(tt_d3d::unk(p)); });
         IMFMediaBuffer_ *src_buf = nullptr;
-        if (cpu_sample->ConvertToContiguousBuffer(&src_buf) < 0 || !src_buf) {
-            { tt::AppCall app; tt_d3d::unk(d3d_dev)->Release(); }
-            return nullptr;
-        }
+        if (cpu_sample->ConvertToContiguousBuffer(&src_buf) < 0 || !src_buf) return nullptr;
+        refs.hold(src_buf);
         BYTE *sp = nullptr; DWORD slen = 0;
-        if (src_buf->Lock(&sp, nullptr, &slen) < 0 || !sp) {
-            src_buf->Release();
-            { tt::AppCall app; tt_d3d::unk(d3d_dev)->Release(); }
-            return nullptr;
-        }
+        if (src_buf->Lock(&sp, nullptr, &slen) < 0 || !sp) return nullptr;
+        refs.locked(src_buf);
         UINT row_bytes = 0, rows = 0;
         IMFMediaBuffer_ *dxgi_buf = nullptr;
         if (tt_mf_dxgi_layout(fmt, (UINT)w, (UINT)h, &row_bytes, &rows) && (uint64_t)row_bytes * rows <= slen) {
             TtTexturePool *pool = nullptr;
+            tt::UnwindUndo pool_undo(nullptr, [](void *p) { if (p) tt_mf_texture_pool_unpin(static_cast<TtTexturePool *>(p)); });
             {
                 tt::ScopedLock l(lock_);
                 if (!tex_pool_) tex_pool_ = tt_mf_texture_pool_create();
                 pool = tex_pool_;
-                if (pool) tt_mf_texture_pool_pin(pool);
+                if (pool) { tt_mf_texture_pool_pin(pool); pool_undo.held(pool); }
             }
             if (pool) {
                 const UINT binds[3] = {
@@ -667,18 +708,20 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                     { tt::AppCall app; hr = tt_mf_texture_pool_buffer(pool, d3d_dev, (UINT)w, (UINT)h, fmt, b, sp, row_bytes, &dxgi_buf); }
                     if (hr >= 0) break;
                 }
+                pool_undo.end();
                 tt_mf_texture_pool_unpin(pool);
             }
         }
-        src_buf->Unlock();
-        src_buf->Release();
-        { tt::AppCall app; tt_d3d::unk(d3d_dev)->Release(); }
+        if (dxgi_buf) refs.hold(dxgi_buf);
+        refs.undo(src_buf);   /* Unlock */
+        refs.undo(src_buf);   /* Release */
+        refs.undo(d3d_dev);
         if (!dxgi_buf) return nullptr;
         IMFSample_ *out_s = nullptr;
         hr = tracked ? tt_mf_create_tracked_sample(&out_s) : tt_mf_create_sample(&out_s);
-        if (hr < 0 || !out_s) { dxgi_buf->Release(); return nullptr; }
+        if (hr < 0 || !out_s) return nullptr;
         out_s->AddBuffer(dxgi_buf);
-        dxgi_buf->Release();
+        refs.undo(dxgi_buf);
         cpu_sample->CopyAllItems(out_s);
         LONGLONG ts = 0, dur = 0;
         if (cpu_sample->GetSampleTime(&ts) >= 0) out_s->SetSampleTime(ts);
@@ -715,6 +758,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         fifo_head_ = 0;
         if (dec_) av.avcodec_flush_buffers(dec_);
         conv_.reset();
+        swr_in_rate_ = 0; swr_in_ch_ = 0; swr_in_fmt_ = -1; swr_in_mask_ = 0;
         draining_ = false;
         swr_flushed_ = false;
         resampler_in_frames_ = 0;
@@ -934,6 +978,12 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     /* convert an audio AVFrame directly into fifo_ without allocating a temporary IMFSample */
     HRESULT convert_audio_to_fifo(AVFrame *f)
     {
+        if (f->sample_rate <= 0 || f->ch_layout.nb_channels <= 0 || f->format < 0) return E_FAIL;
+        uint64_t mask = (f->ch_layout.order == AV_CHANNEL_ORDER_NATIVE) ? f->ch_layout.u.mask : 0;
+        if (conv_.swr && (swr_in_rate_ != f->sample_rate || swr_in_ch_ != f->ch_layout.nb_channels ||
+                          swr_in_fmt_ != f->format || swr_in_mask_ != mask)) {
+            av.swr_free(&conv_.swr);
+        }
         if (!conv_.swr) {
             AVChannelLayout out_layout;
             av.av_channel_layout_default(&out_layout, conv_.channels);
@@ -944,6 +994,10 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             if (r >= 0 && conv_.swr && is_resampler() && av.av_opt_set)
                 av.av_opt_set(conv_.swr, "filter_size", "64", 0);
             if (r < 0 || av.swr_init(conv_.swr) < 0) { if (conv_.swr) av.swr_free(&conv_.swr); return E_FAIL; }
+            swr_in_rate_ = f->sample_rate;
+            swr_in_ch_ = f->ch_layout.nb_channels;
+            swr_in_fmt_ = f->format;
+            swr_in_mask_ = mask;
         }
         int bps = av.av_get_bytes_per_sample(conv_.sfmt) * conv_.channels;
         int out_n = av.swr_get_out_samples(conv_.swr, f->nb_samples);
@@ -961,8 +1015,8 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         }
         size_t base = fifo_.size();
         size_t need = (size_t)max * (size_t)bps;
-        if (base > SIZE_MAX - need) return E_FAIL;
-        fifo_.resize(base + need);
+        if (base > SIZE_MAX - need || base + need > 256u * 1024u * 1024u) return E_OUTOFMEMORY;
+        if (!fifo_.resize(base + need)) return E_OUTOFMEMORY;
         uint8_t *outp = fifo_.data() + base;
         int got = av.swr_convert(conv_.swr, &outp, max, (const uint8_t **)f->extended_data, f->nb_samples);
         if (got < 0) { fifo_.resize(base); return E_FAIL; }
@@ -998,11 +1052,11 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         }
         size_t base = fifo_.size();
         size_t need = (size_t)max * (size_t)bps;
-        if (base > SIZE_MAX - need) return E_FAIL;
-        fifo_.resize(base + need);
+        if (base > SIZE_MAX - need || base + need > 256u * 1024u * 1024u) return E_OUTOFMEMORY;
+        if (!fifo_.resize(base + need)) return E_OUTOFMEMORY;
         uint8_t *outp = fifo_.data() + base;
         int got = av.swr_convert(conv_.swr, &outp, max, nullptr, 0);
-        if (is_resampler()) av.swr_free(&conv_.swr);
+        if (is_resampler()) { av.swr_free(&conv_.swr); swr_in_rate_ = 0; swr_in_ch_ = 0; swr_in_fmt_ = -1; swr_in_mask_ = 0; }
         if (got <= 0) {
             if (is_resampler()) { resampler_in_frames_ = 0; resampler_out_frames_ = 0; }
             fifo_.resize(base);
@@ -1992,7 +2046,8 @@ public:
             static constexpr GUID MF_MT_AUDIO_PREFER_WAVEFORMATEX_ = { 0xa901aaba, 0xe037, 0x458a, { 0xbd, 0xf6, 0x54, 0x5b, 0xe2, 0x07, 0x40, 0x42 } };
             static const GUID *const subs[5] = { &MFAudioFormat_AAC, &MFAudioFormat_RAW_AAC1_, &MFAudioFormat_AAC, &MFAudioFormat_AAC, &MFAudioFormat_ADTS_ };
             static const UINT32 payloads[5] = { 0, ~0u, 1, 3, ~0u };
-            tt_mf_create_media_type(type);
+            HRESULT hr = tt_mf_create_media_type(type);
+            if (hr < 0 || !*type) return hr < 0 ? hr : E_OUTOFMEMORY;
             (*type)->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
             (*type)->SetGUID(MF_MT_SUBTYPE, *subs[i]);
             (*type)->SetUINT32(MF_MT_AUDIO_PREFER_WAVEFORMATEX_, 1);
@@ -2011,7 +2066,8 @@ public:
             DWORD n = 0;
             while (cc_avail_in[n]) n++;
             if (i >= n) return MF_E_NO_MORE_TYPES;
-            tt_mf_create_media_type(type);
+            HRESULT hr = tt_mf_create_media_type(type);
+            if (hr < 0 || !*type) return hr < 0 ? hr : E_OUTOFMEMORY;
             (*type)->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
             (*type)->SetGUID(MF_MT_SUBTYPE, *cc_avail_in[i]);
             (*type)->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 1);
@@ -2022,7 +2078,8 @@ public:
             DWORD n = 0;
             while (resizer_avail_types[n]) n++;
             if (i >= n) return MF_E_NO_MORE_TYPES;
-            tt_mf_create_media_type(type);
+            HRESULT hr = tt_mf_create_media_type(type);
+            if (hr < 0 || !*type) return hr < 0 ? hr : E_OUTOFMEMORY;
             (*type)->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
             (*type)->SetGUID(MF_MT_SUBTYPE, *resizer_avail_types[i]);
             (*type)->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 1);
@@ -2033,14 +2090,16 @@ public:
             DWORD n = 0;
             while (wmv_avail_in[n]) n++;
             if (i >= n) return MF_E_NO_MORE_TYPES;
-            tt_mf_create_media_type(type);
+            HRESULT hr = tt_mf_create_media_type(type);
+            if (hr < 0 || !*type) return hr < 0 ? hr : E_OUTOFMEMORY;
             (*type)->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
             (*type)->SetGUID(MF_MT_SUBTYPE, *wmv_avail_in[i]);
             return S_OK;
         }
         if (is_resampler()) {
             if (i >= 2) return MF_E_NO_MORE_TYPES;
-            tt_mf_create_media_type(type);
+            HRESULT hr = tt_mf_create_media_type(type);
+            if (hr < 0 || !*type) return hr < 0 ? hr : E_OUTOFMEMORY;
             (*type)->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
             (*type)->SetGUID(MF_MT_SUBTYPE, i == 0 ? MFAudioFormat_Float : MFAudioFormat_PCM);
             (*type)->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
@@ -2049,7 +2108,8 @@ public:
         DWORD n = 0;
         while (info_->in[n]) n++;
         if (i >= n) return MF_E_NO_MORE_TYPES;
-        tt_mf_create_media_type(type);
+        HRESULT hr = tt_mf_create_media_type(type);
+        if (hr < 0 || !*type) return hr < 0 ? hr : E_OUTOFMEMORY;
         (*type)->SetGUID(MF_MT_MAJOR_TYPE, info_->video ? MFMediaType_Video : MFMediaType_Audio);
         (*type)->SetGUID(MF_MT_SUBTYPE, *info_->in[i]);
         if (is_mp3dec() || is_wmadec()) (*type)->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
@@ -2509,60 +2569,67 @@ public:
                                 if (is_resizer()) t->DeleteItem(MF_MT_MINIMUM_DISPLAY_APERTURE);
                             }
                         } else {
-                            tt_mf_create_media_type(&t);
-                            type->CopyAllItems(t);
-                            if (is_h264dec()) {
-                                UINT32 tmp = 0;
-                                if (t->GetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, &tmp) < 0) t->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 0);
-                                if (t->GetUINT32(MF_MT_DEFAULT_STRIDE, &tmp) < 0) t->SetUINT32(MF_MT_DEFAULT_STRIDE, 0);
-                                if (t->GetUINT32(MF_MT_FIXED_SIZE_SAMPLES, &tmp) < 0) t->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 0);
-                                if (t->GetUINT32(MF_MT_AVG_BIT_ERROR_RATE, &tmp) < 0) t->SetUINT32(MF_MT_AVG_BIT_ERROR_RATE, 0);
-                                if (t->GetUINT32(MF_MT_COMPRESSED, &tmp) < 0) t->SetUINT32(MF_MT_COMPRESSED, 1);
-                            } else if (is_wmvdec()) {
-                                ULONGLONG par = 0;
-                                if (t->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &par) < 0)
-                                    t->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, ((ULONGLONG)1 << 32) | 1);
+                            if (tt_mf_create_media_type(&t) >= 0 && t) {
+                                type->CopyAllItems(t);
+                                if (is_h264dec()) {
+                                    UINT32 tmp = 0;
+                                    if (t->GetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, &tmp) < 0) t->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 0);
+                                    if (t->GetUINT32(MF_MT_DEFAULT_STRIDE, &tmp) < 0) t->SetUINT32(MF_MT_DEFAULT_STRIDE, 0);
+                                    if (t->GetUINT32(MF_MT_FIXED_SIZE_SAMPLES, &tmp) < 0) t->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 0);
+                                    if (t->GetUINT32(MF_MT_AVG_BIT_ERROR_RATE, &tmp) < 0) t->SetUINT32(MF_MT_AVG_BIT_ERROR_RATE, 0);
+                                    if (t->GetUINT32(MF_MT_COMPRESSED, &tmp) < 0) t->SetUINT32(MF_MT_COMPRESSED, 1);
+                                } else if (is_wmvdec()) {
+                                    ULONGLONG par = 0;
+                                    if (t->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &par) < 0)
+                                        t->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, ((ULONGLONG)1 << 32) | 1);
+                                }
                             }
                         }
-                        if (is_resampler()) {
-                            t->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
-                            UINT32 ch = 0, mask = 0;
-                            if (t->GetUINT32(MF_MT_AUDIO_CHANNEL_MASK, &mask) < 0 && t->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch) >= 0 && ch) {
-                                mask = ch == 1 ? 0x4u : ch == 2 ? 0x3u : ch == 6 ? 0x3Fu : ch == 8 ? 0x63Fu : (ch >= 32 ? 0xFFFFFFFFu : (1u << ch) - 1u);
-                                t->SetUINT32(MF_MT_AUDIO_CHANNEL_MASK, mask);
+                        IMFMediaType_ *geom = nullptr;
+                        if (!t || tt_mf_create_media_type(&geom) < 0 || !geom) {
+                            if (t) refs.hold(t);
+                            res = E_OUTOFMEMORY;
+                        } else {
+                            type->CopyAllItems(geom);
+                            if (is_resampler()) {
+                                t->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+                                UINT32 ch = 0, mask = 0;
+                                if (t->GetUINT32(MF_MT_AUDIO_CHANNEL_MASK, &mask) < 0 && t->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch) >= 0 && ch) {
+                                    mask = ch == 1 ? 0x4u : ch == 2 ? 0x3u : ch == 6 ? 0x3Fu : ch == 8 ? 0x63Fu : (ch >= 32 ? 0xFFFFFFFFu : (1u << ch) - 1u);
+                                    t->SetUINT32(MF_MT_AUDIO_CHANNEL_MASK, mask);
+                                }
+                                static constexpr GUID MF_MT_AUDIO_PREFER_WAVEFORMATEX_ = { 0xa901aaba, 0xe037, 0x458a, { 0xbd, 0xf6, 0x54, 0x5b, 0xe2, 0x07, 0x40, 0x42 } };
+                                t->DeleteItem(MF_MT_AUDIO_PREFER_WAVEFORMATEX_);
+                            } else if (is_mp3dec() || is_wmadec()) {
+                                static constexpr GUID MF_MT_AUDIO_PREFER_WAVEFORMATEX_ = { 0xa901aaba, 0xe037, 0x458a, { 0xbd, 0xf6, 0x54, 0x5b, 0xe2, 0x07, 0x40, 0x42 } };
+                                t->SetUINT32(MF_MT_AUDIO_PREFER_WAVEFORMATEX_, 1);
                             }
-                            static constexpr GUID MF_MT_AUDIO_PREFER_WAVEFORMATEX_ = { 0xa901aaba, 0xe037, 0x458a, { 0xbd, 0xf6, 0x54, 0x5b, 0xe2, 0x07, 0x40, 0x42 } };
-                            t->DeleteItem(MF_MT_AUDIO_PREFER_WAVEFORMATEX_);
-                        } else if (is_mp3dec() || is_wmadec()) {
-                            static constexpr GUID MF_MT_AUDIO_PREFER_WAVEFORMATEX_ = { 0xa901aaba, 0xe037, 0x458a, { 0xbd, 0xf6, 0x54, 0x5b, 0xe2, 0x07, 0x40, 0x42 } };
-                            t->SetUINT32(MF_MT_AUDIO_PREFER_WAVEFORMATEX_, 1);
-                        }
-                        bool keep_out = is_resampler() || is_videoproc();
-                        if (is_wmadec() && in_ && out_) {
-                            GUID old_sub = {}; UINT32 old_ch = 0, old_sr = 0, new_ch = 0, new_sr = 0;
-                            in_->GetGUID(MF_MT_SUBTYPE, &old_sub);
-                            in_->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &old_ch);
-                            in_->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &old_sr);
-                            t->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &new_ch);
-                            t->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &new_sr);
-                            if (tt_guid_eq(old_sub, sub) && old_ch == new_ch && old_sr == new_sr) keep_out = true;
-                        }
-                        if (in_) refs.hold(in_);
-                        in_ = t;
-                        in_sample_size_ = new_in_sz;
-                        has_dmo_in_mt_ = false;
-                        dmo_in_fmt_.clear();
-                        if (geometry_) refs.hold(geometry_);
-                        tt_mf_create_media_type(&geometry_);
-                        type->CopyAllItems(geometry_);
-                        if (out_ && !keep_out) {
-                            refs.hold(out_); out_ = nullptr; out_sample_size_ = 0; custom_out_ = CY_NONE;
-                            if (out_ref_) { refs.hold(out_ref_); out_ref_ = nullptr; }
-                            has_dmo_out_mt_ = false;
-                            dmo_out_fmt_.clear();
-                        }
-                        else if (out_ && is_videoproc()) {
-                            read_aperture(type, &conv_.src_x, &conv_.src_y, &conv_.src_w, &conv_.src_h);
+                            bool keep_out = is_resampler() || is_videoproc();
+                            if (is_wmadec() && in_ && out_) {
+                                GUID old_sub = {}; UINT32 old_ch = 0, old_sr = 0, new_ch = 0, new_sr = 0;
+                                in_->GetGUID(MF_MT_SUBTYPE, &old_sub);
+                                in_->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &old_ch);
+                                in_->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &old_sr);
+                                t->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &new_ch);
+                                t->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &new_sr);
+                                if (tt_guid_eq(old_sub, sub) && old_ch == new_ch && old_sr == new_sr) keep_out = true;
+                            }
+                            if (in_) refs.hold(in_);
+                            in_ = t;
+                            in_sample_size_ = new_in_sz;
+                            has_dmo_in_mt_ = false;
+                            dmo_in_fmt_.clear();
+                            if (geometry_) refs.hold(geometry_);
+                            geometry_ = geom;
+                            if (out_ && !keep_out) {
+                                refs.hold(out_); out_ = nullptr; out_sample_size_ = 0; custom_out_ = CY_NONE;
+                                if (out_ref_) { refs.hold(out_ref_); out_ref_ = nullptr; }
+                                has_dmo_out_mt_ = false;
+                                dmo_out_fmt_.clear();
+                            }
+                            else if (out_ && is_videoproc()) {
+                                read_aperture(type, &conv_.src_x, &conv_.src_y, &conv_.src_w, &conv_.src_h);
+                            }
                         }
                     }
                 }
@@ -2712,42 +2779,48 @@ public:
                             stored = copy;
                         }
                     } else {
-                        if (!stored) { tt_mf_create_media_type(&stored); type->CopyAllItems(stored); }   /* completed when the size is known */
-                        if (is_colorconv() || is_resizer()) {
-                            UINT32 im = 0;
-                            if (type->GetUINT32(MF_MT_INTERLACE_MODE, &im) < 0)
-                                stored->DeleteItem(MF_MT_INTERLACE_MODE);
-                            else
-                                stored->SetUINT32(MF_MT_INTERLACE_MODE, im);
+                        if (!stored) {
+                            res = tt_mf_create_media_type(&stored);
+                            if (res < 0 || !stored) res = res < 0 ? res : E_OUTOFMEMORY;
+                            else type->CopyAllItems(stored);   /* completed when the size is known */
                         }
-                        if (is_wmvdec()) {
-                            stored->DeleteItem(MF_MT_INTERLACE_MODE);
-                            stored->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 1);
-                            stored->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
-                            stored->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, ((ULONGLONG)1 << 32) | 1);
-                            static constexpr GUID MF_MT_VIDEO_NOMINAL_RANGE_ = { 0xc21b8ee5, 0xb956, 0x4071, { 0x8d, 0xaf, 0x32, 0x5e, 0xdf, 0x5c, 0xab, 0x11 } };
-                            stored->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE_, 2);
-                            if (new_out_sz) stored->SetUINT32(MF_MT_SAMPLE_SIZE, new_out_sz);
-                            UINT32 req_stride = 0;
-                            bool has_req_stride = type->GetUINT32(MF_MT_DEFAULT_STRIDE, &req_stride) >= 0 && req_stride != 0;
-                            if (!is_rgb_subtype(sub)) {
-                                /* YUV always reports positive default stride */
-                                UINT32 cur_s = 0;
-                                if (stored->GetUINT32(MF_MT_DEFAULT_STRIDE, &cur_s) >= 0 && (int32_t)cur_s < 0)
-                                    stored->SetUINT32(MF_MT_DEFAULT_STRIDE, (UINT32)(-(int32_t)cur_s));
-                                if (has_req_stride && (int32_t)req_stride < 0 && !wmv_flip_decided_)
-                                    wmv_flip_ = true;
-                            } else {
-                                if (!wmv_flip_decided_ && has_req_stride)
-                                    wmv_flip_ = (int32_t)req_stride < 0;
+                        if (res >= 0 && stored) {
+                            if (is_colorconv() || is_resizer()) {
+                                UINT32 im = 0;
+                                if (type->GetUINT32(MF_MT_INTERLACE_MODE, &im) < 0)
+                                    stored->DeleteItem(MF_MT_INTERLACE_MODE);
+                                else
+                                    stored->SetUINT32(MF_MT_INTERLACE_MODE, im);
                             }
-                        }
-                        if (is_resampler() || is_mp3dec() || is_wmadec()) {
-                            static const GUID MF_MT_AUDIO_PREFER_WAVEFORMATEX_ = { 0xa901aaba, 0xe037, 0x458a, { 0xbd, 0xf6, 0x54, 0x5b, 0xe2, 0x07, 0x40, 0x42 } };
-                            stored->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
-                            stored->SetUINT32(MF_MT_AUDIO_PREFER_WAVEFORMATEX_, 1);
-                            stored->DeleteItem(MF_MT_FIXED_SIZE_SAMPLES);
-                            stored->DeleteItem(MF_MT_SAMPLE_SIZE);
+                            if (is_wmvdec()) {
+                                stored->DeleteItem(MF_MT_INTERLACE_MODE);
+                                stored->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 1);
+                                stored->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+                                stored->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, ((ULONGLONG)1 << 32) | 1);
+                                static constexpr GUID MF_MT_VIDEO_NOMINAL_RANGE_ = { 0xc21b8ee5, 0xb956, 0x4071, { 0x8d, 0xaf, 0x32, 0x5e, 0xdf, 0x5c, 0xab, 0x11 } };
+                                stored->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE_, 2);
+                                if (new_out_sz) stored->SetUINT32(MF_MT_SAMPLE_SIZE, new_out_sz);
+                                UINT32 req_stride = 0;
+                                bool has_req_stride = type->GetUINT32(MF_MT_DEFAULT_STRIDE, &req_stride) >= 0 && req_stride != 0;
+                                if (!is_rgb_subtype(sub)) {
+                                    /* YUV always reports positive default stride */
+                                    UINT32 cur_s = 0;
+                                    if (stored->GetUINT32(MF_MT_DEFAULT_STRIDE, &cur_s) >= 0 && (int32_t)cur_s < 0)
+                                        stored->SetUINT32(MF_MT_DEFAULT_STRIDE, (UINT32)(-(int32_t)cur_s));
+                                    if (has_req_stride && (int32_t)req_stride < 0 && !wmv_flip_decided_)
+                                        wmv_flip_ = true;
+                                } else {
+                                    if (!wmv_flip_decided_ && has_req_stride)
+                                        wmv_flip_ = (int32_t)req_stride < 0;
+                                }
+                            }
+                            if (is_resampler() || is_mp3dec() || is_wmadec()) {
+                                static const GUID MF_MT_AUDIO_PREFER_WAVEFORMATEX_ = { 0xa901aaba, 0xe037, 0x458a, { 0xbd, 0xf6, 0x54, 0x5b, 0xe2, 0x07, 0x40, 0x42 } };
+                                stored->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+                                stored->SetUINT32(MF_MT_AUDIO_PREFER_WAVEFORMATEX_, 1);
+                                stored->DeleteItem(MF_MT_FIXED_SIZE_SAMPLES);
+                                stored->DeleteItem(MF_MT_SAMPLE_SIZE);
+                            }
                         }
                     }
                     if (res >= 0) {
@@ -3128,6 +3201,7 @@ public:
                         BYTE *sp = nullptr; DWORD slen = 0;
                         if (src->Lock(&sp, nullptr, &slen) < 0) { res = E_FAIL; }
                         else {
+                            refs.locked(src);
                             uint8_t *splanes[4] = {}; int slines[4] = {};
                             if (tt_av_load()) {
                                 av.av_image_fill_arrays(splanes, slines, sp, conv_pix, conv_w, conv_h, 1);
@@ -3159,11 +3233,15 @@ public:
                             DWORD dst_cap = dst_2d_cap;
                             if (!dst_2d_has_bounds && !dst_cap && (dst_buf->GetMaxLength(&dst_cap) < 0 || !dst_cap)) dst_2d->GetContiguousLength(&dst_cap);
                             bool copy_ok = true;
+                            HRESULT copy_err = MF_E_BUFFERTOOSMALL;
+                            const BYTE *dst_lo = nullptr; uint64_t dst_span = 0;
                             if (!splanes[1]) {
                                 int row_bytes = slines[0];
                                 if (conv_h <= 0 || row_bytes <= 0 ||
-                                    !buf_2d_bounds_ok(dst_scan0, dst_pitch, conv_h, (uint64_t)row_bytes, 0, dst_2d_has_bounds, dst_2d_start, dst_cap, nullptr, nullptr)) {
+                                    !buf_2d_bounds_ok(dst_scan0, dst_pitch, conv_h, (uint64_t)row_bytes, 0, dst_2d_has_bounds, dst_2d_start, dst_cap, &dst_lo, &dst_span)) {
                                     copy_ok = false;
+                                } else if (!tt_mem_writable((void *)dst_lo, (size_t)dst_span)) {
+                                    copy_ok = false; copy_err = E_POINTER;
                                 } else {
                                     int64_t abs_pitch = dst_pitch >= 0 ? (int64_t)dst_pitch : -(int64_t)dst_pitch;
                                     int bpp = conv_w > 0 ? row_bytes / conv_w : 0;
@@ -3189,8 +3267,10 @@ public:
                                     ? (uint64_t)dst_pitch * (uint64_t)(conv_h + ch)
                                     : (uint64_t)dst_pitch * (uint64_t)conv_h + (uint64_t)(dst_pitch / 2) * (uint64_t)ch * 2ull) : 0;
                                 if (conv_w <= 0 || conv_h <= 0 || dst_pitch <= 0 ||
-                                    !buf_2d_bounds_ok(dst_scan0, dst_pitch, conv_h, (uint64_t)cw * 2ull, needed, dst_2d_has_bounds, dst_2d_start, dst_cap, nullptr, nullptr)) {
+                                    !buf_2d_bounds_ok(dst_scan0, dst_pitch, conv_h, (uint64_t)cw * 2ull, needed, dst_2d_has_bounds, dst_2d_start, dst_cap, &dst_lo, &dst_span)) {
                                     copy_ok = false;
+                                } else if (!tt_mem_writable((void *)dst_lo, (size_t)dst_span)) {
+                                    copy_ok = false; copy_err = E_POINTER;
                                 } else {
                                     for (int y = 0; y < conv_h; y++)
                                         memcpy(dst_scan0 + (ptrdiff_t)y * dst_pitch, splanes[0] + (ptrdiff_t)y * slines[0], (size_t)conv_w);
@@ -3208,10 +3288,10 @@ public:
                                     }
                                 }
                             }
-                            src->Unlock();
+                            refs.undo(src);
                             refs.undo(dst_2d);
                             if (!copy_ok) {
-                                res = MF_E_BUFFERTOOSMALL;
+                                res = copy_err;
                             } else {
                                 DWORD clen = 0;
                                 if (is_h264dec()) {
@@ -3240,20 +3320,26 @@ public:
                         refs.hold(db);
                         BYTE *sp = nullptr, *dp = nullptr; DWORD slen = 0, dmax = 0;
                         if (src->Lock(&sp, nullptr, &slen) < 0) { res = E_FAIL; }
-                        else if (db->Lock(&dp, &dmax, nullptr) < 0) { src->Unlock(); res = E_FAIL; }
                         else {
-                            refs.locked(db);
-                            res = dmax < slen ? MF_E_BUFFERTOOSMALL : S_OK;
-                            if (res >= 0 && slen) memcpy(dp, sp, slen);
-                            refs.undo(db); src->Unlock();
-                            if (res >= 0) {
-                                db->SetCurrentLength(slen);
-                                LONGLONG t = 0, d = 0;
-                                s->GetSampleTime(&t); dst->SetSampleTime(t);
-                                if (s->GetSampleDuration(&d) >= 0) dst->SetSampleDuration(d);
-                                dst->SetUINT32(MFSampleExtension_CleanPoint, (is_colorconv() || is_resizer()) ? 0u : 1u);
-                                UINT32 disc = 0;
-                                if (s->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc) dst->SetUINT32(MFSampleExtension_Discontinuity, 1);
+                            refs.locked(src);
+                            if (db->Lock(&dp, &dmax, nullptr) < 0) { refs.undo(src); res = E_FAIL; }
+                            else {
+                                refs.locked(db);
+                                res = dmax < slen ? MF_E_BUFFERTOOSMALL : S_OK;
+                                if (res >= 0 && slen) {
+                                    if (!dp || !tt_mem_writable(dp, slen)) res = E_POINTER;
+                                    else memcpy(dp, sp, slen);
+                                }
+                                refs.undo(db); refs.undo(src);
+                                if (res >= 0) {
+                                    db->SetCurrentLength(slen);
+                                    LONGLONG t = 0, d = 0;
+                                    s->GetSampleTime(&t); dst->SetSampleTime(t);
+                                    if (s->GetSampleDuration(&d) >= 0) dst->SetSampleDuration(d);
+                                    dst->SetUINT32(MFSampleExtension_CleanPoint, (is_colorconv() || is_resizer()) ? 0u : 1u);
+                                    UINT32 disc = 0;
+                                    if (s->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc) dst->SetUINT32(MFSampleExtension_Discontinuity, 1);
+                                }
                             }
                         }
                     }
@@ -3318,50 +3404,66 @@ public:
                     res = mk < 0 ? mk : E_FAIL;
                 } else {
                     refs.locked(db);
-                    std::vector<BYTE> out_bytes;
+                    FallibleBytes out_bytes;
                     DWORD take = 0;
                     LONGLONG sample_ts = 0, dur = 0;
-                    bool had_discont = false, incomplete = false, empty_fifo = false;
+                    bool had_discont = false, incomplete = false, empty_fifo = false, oom = false;
                     {
                         tt::ScopedLock l(lock_);
                         size_t cur_avail = is_mp3dec() ? std::min<size_t>(fifo_size(), min_bytes) : fifo_size();
                         empty_fifo = (cur_avail == 0);
                         take = (DWORD)std::min<size_t>(cur_avail, dmax / align * align);
                         if (take) {
-                            out_bytes.assign(fifo_.data() + fifo_head_, fifo_.data() + fifo_head_ + take);
-                            sample_ts = fifo_ts_;
-                            dur = ((LONGLONG)(take / align) * 10000000 + (LONGLONG)(rate / 2)) / (LONGLONG)rate;
-                            had_discont = discontinuity_;
-                            discontinuity_ = false;
-                            fifo_head_ += take;
-                            if (fifo_head_ == fifo_.size()) {
-                                fifo_.clear();
-                                fifo_head_ = 0;
-                            } else if (fifo_head_ >= fifo_.size() / 2) {
-                                size_t rem = fifo_.size() - fifo_head_;
-                                if (rem) memmove(fifo_.data(), fifo_.data() + fifo_head_, rem);
-                                fifo_.resize(rem);
-                                fifo_head_ = 0;
+                            if (!out_bytes.resize(take)) {
+                                oom = true;
+                                take = 0;
+                            } else {
+                                memcpy(out_bytes.data(), fifo_.data() + fifo_head_, take);
+                                sample_ts = fifo_ts_;
+                                dur = ((LONGLONG)(take / align) * 10000000 + (LONGLONG)(rate / 2)) / (LONGLONG)rate;
+                                had_discont = discontinuity_;
+                                discontinuity_ = false;
+                                fifo_head_ += take;
+                                if (fifo_head_ == fifo_.size()) {
+                                    fifo_.clear();
+                                    fifo_head_ = 0;
+                                } else if (fifo_head_ >= fifo_.size() / 2) {
+                                    size_t rem = fifo_.size() - fifo_head_;
+                                    if (rem) memmove(fifo_.data(), fifo_.data() + fifo_head_, rem);
+                                    fifo_.resize(rem);
+                                    fifo_head_ = 0;
+                                }
+                                fifo_ts_ += dur;
+                                if (fifo_size() == 0) conv_.next_ts = fifo_ts_;
+                                bool flushed_tail = is_resampler() && resampler_flushed_sample_;
+                                if (flushed_tail && fifo_size() == 0) resampler_flushed_sample_ = false;
+                                incomplete = fifo_size() || ((is_mp3dec() || is_wmadec()) && (raw_ || output_ready())) || flushed_tail;
                             }
-                            fifo_ts_ += dur;
-                            if (fifo_size() == 0) conv_.next_ts = fifo_ts_;
-                            bool flushed_tail = is_resampler() && resampler_flushed_sample_;
-                            if (flushed_tail && fifo_size() == 0) resampler_flushed_sample_ = false;
-                            incomplete = fifo_size() || ((is_mp3dec() || is_wmadec()) && (raw_ || output_ready())) || flushed_tail;
                         }
                     }
-                    if (take) memcpy(dp, out_bytes.data(), take);
+                    bool bad_ptr = false;
+                    if (take) {
+                        if (!dp || !tt_mem_writable(dp, take)) bad_ptr = true;
+                        else memcpy(dp, out_bytes.data(), take);
+                    }
+                    out_bytes.free_now();   /* freed before guest Unlock/SetCurrentLength (SEH-safe) */
                     refs.undo(db);
-                    db->SetCurrentLength(take);
-                    if (!take) {
-                        res = empty_fifo ? MF_E_TRANSFORM_NEED_MORE_INPUT : MF_E_BUFFERTOOSMALL;
+                    if (oom) {
+                        res = E_OUTOFMEMORY;
+                    } else if (bad_ptr) {
+                        res = E_POINTER;
                     } else {
-                        dst->SetSampleTime(sample_ts);
-                        dst->SetSampleDuration(dur);
-                        dst->SetUINT32(MFSampleExtension_CleanPoint, 1);
-                        if (had_discont) dst->SetUINT32(MFSampleExtension_Discontinuity, 1);
-                        if (incomplete) bufs[0].dwStatus = MFT_OUTPUT_DATA_BUFFER_INCOMPLETE;
-                        if (own) { bufs[0].pSample = dst; refs.give(dst); }
+                        db->SetCurrentLength(take);
+                        if (!take) {
+                            res = empty_fifo ? MF_E_TRANSFORM_NEED_MORE_INPUT : MF_E_BUFFERTOOSMALL;
+                        } else {
+                            dst->SetSampleTime(sample_ts);
+                            dst->SetSampleDuration(dur);
+                            dst->SetUINT32(MFSampleExtension_CleanPoint, 1);
+                            if (had_discont) dst->SetUINT32(MFSampleExtension_Discontinuity, 1);
+                            if (incomplete) bufs[0].dwStatus = MFT_OUTPUT_DATA_BUFFER_INCOMPLETE;
+                            if (own) { bufs[0].pSample = dst; refs.give(dst); }
+                        }
                     }
                 }
             }
@@ -4342,18 +4444,25 @@ public:
         if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) { if (ob.pSample) ob.pSample->Release(); return S_FALSE; }
         if (hr == MF_E_TRANSFORM_TYPE_NOT_SET) { if (ob.pSample) ob.pSample->Release(); return (HRESULT)0x80040203; }
         if (hr < 0 || !ob.pSample) { if (ob.pSample) ob.pSample->Release(); return hr < 0 ? hr : S_FALSE; }
+        tt::CallRefs refs;
+        if (ob.pSample) refs.hold(ob.pSample);
         IMFMediaBuffer_ *sb = nullptr;
         if (ob.pSample->ConvertToContiguousBuffer(&sb) >= 0 && sb) {
+            refs.hold(sb);
             BYTE *sp = nullptr; DWORD slen = 0;
             if (sb->Lock(&sp, nullptr, &slen) >= 0) {
+                refs.locked(sb);
                 DWORD avail = maxl - cur;
                 DWORD cp = slen < avail ? slen : avail;
-                if (cp) memcpy(dst + cur, sp, cp);
+                if (cp) {
+                    if (!tt_mem_writable(dst + cur, cp)) return E_POINTER;
+                    memcpy(dst + cur, sp, cp);
+                }
+                refs.undo(sb);   /* Unlock before guest SetLength */
                 { tt::AppCall app; bufs[0].pBuffer->SetLength(cur + cp); }
                 if (slen > avail) bufs[0].dwStatus |= 0x01000000u; /* DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE */
-                sb->Unlock();
             }
-            sb->Release();
+            refs.undo(sb);
         }
         LONGLONG ts = 0, dur = 0;
         if (ob.pSample->GetSampleTime(&ts) >= 0) { bufs[0].rtTimestamp = ts; bufs[0].dwStatus |= 2; }
@@ -4361,7 +4470,6 @@ public:
         UINT32 cp = 0;
         if (t_->is_wmvdec() && ob.pSample->GetUINT32(MFSampleExtension_CleanPoint, &cp) >= 0 && cp) bufs[0].dwStatus |= 1;
         if (ob.dwStatus & MFT_OUTPUT_DATA_BUFFER_INCOMPLETE) bufs[0].dwStatus |= 0x01000000u;
-        ob.pSample->Release();
         return S_OK;
     }
     HRESULT WINAPI Lock(LONG lock) override

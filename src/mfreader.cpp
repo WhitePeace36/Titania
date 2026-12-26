@@ -274,46 +274,65 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
         UINT fmt = o.pix == AV_PIX_FMT_NV12 ? (UINT)DXGI_NV12_ : o.pix == AV_PIX_FMT_BGR0 ? (UINT)DXGI_B8G8R8X8_UNORM_
                  : o.pix == AV_PIX_FMT_BGRA ? (UINT)DXGI_B8G8R8A8_UNORM_ : 0;
         if (!fmt || (fmt == DXGI_NV12_ && ((o.w | o.h) & 1))) return;
+        tt::CallRefs refs;
         IMFMediaBuffer_ *mem = nullptr, *tex = nullptr;
         BYTE *p = nullptr; DWORD len = 0;
         if (smp->GetBufferByIndex(0, &mem) < 0 || !mem) return;
-        if (mem->Lock(&p, nullptr, &len) < 0) { mem->Release(); return; }
-        void *dev = nullptr;
-        HANDLE h = nullptr;
+        refs.hold(mem);
+        if (mem->Lock(&p, nullptr, &len) < 0) return;
+        refs.locked(mem);
+        struct DxgiLockState {
+            IMFDXGIDeviceManager_ *mgr;
+            HANDLE h;
+            void *dev;
+            bool locked;
+        };
+        DxgiLockState *ds = new (std::nothrow) DxgiLockState{ dxgi_, nullptr, nullptr, false };
+        if (!ds) return;
+        refs.hold(ds, [](void *x) {
+            auto *d = static_cast<DxgiLockState *>(x);
+            if (d->h) {
+                if (d->locked) { tt::AppCall app; d->mgr->UnlockDevice(d->h, FALSE); }
+                { tt::AppCall app; d->mgr->CloseDeviceHandle(d->h); }
+            }
+            if (d->dev) tt::com_release_safe(tt_d3d::unk(d->dev));
+            delete d;
+        });
         HRESULT hr = S_OK;
-        if (dxgi_->OpenDeviceHandle(&h) < 0 || !h) goto unlock_mem;
-        hr = dxgi_->LockDevice(h, IID_ID3D11Device, &dev, TRUE);
+        { tt::AppCall app; hr = dxgi_->OpenDeviceHandle(&ds->h); }
+        if (hr < 0 || !ds->h) return;
+        { tt::AppCall app; hr = dxgi_->LockDevice(ds->h, IID_ID3D11Device, &ds->dev, TRUE); }
         if (hr == MF_E_DXGI_NEW_VIDEO_DEVICE) {   /* the application reset the device: a handle on the new one */
-            dxgi_->CloseDeviceHandle(h);
-            h = nullptr;
-            if (dxgi_->OpenDeviceHandle(&h) < 0 || !h) goto unlock_mem;
-            hr = dxgi_->LockDevice(h, IID_ID3D11Device, &dev, TRUE);
+            HANDLE old_h = ds->h;
+            ds->h = nullptr;
+            { tt::AppCall app; dxgi_->CloseDeviceHandle(old_h); }
+            { tt::AppCall app; hr = dxgi_->OpenDeviceHandle(&ds->h); }
+            if (hr < 0 || !ds->h) return;
+            { tt::AppCall app; hr = dxgi_->LockDevice(ds->h, IID_ID3D11Device, &ds->dev, TRUE); }
         }
         if (hr >= 0) {
+            ds->locked = true;
             /* the reader writes through the application's immediate context from its own thread, while the
              * application renders with it. Microsoft's docs tell applications to turn on the device's multithread
              * protection for this; games forget it, and DXVK's context is unprotected by default. A Titania
              * safeguard: on every lock, because the application may turn it off again or reset the device. */
-            tt_d3d::protect(dev);
+            tt_d3d::protect(ds->dev);
             UINT pitch = fmt == DXGI_NV12_ ? (UINT)o.w : (UINT)o.w * 4;
             UINT bind = o.bind ? o.bind : D3D11_BIND_SHADER_RESOURCE_ | (fmt == DXGI_NV12_ ? 0u : (UINT)D3D11_BIND_RENDER_TARGET_);
             {
                 UnwindLock tl(tex_lock_);
                 tt::AppCall app;   /* the program's device */
                 if (!pool_) pool_ = tt_mf_texture_pool_create();
-                tt_mf_texture_pool_buffer(pool_, dev, (UINT)o.w, (UINT)o.h, fmt, bind, p, pitch, &tex);
+                tt_mf_texture_pool_buffer(pool_, ds->dev, (UINT)o.w, (UINT)o.h, fmt, bind, p, pitch, &tex);
             }
-            dxgi_->UnlockDevice(h, FALSE);
         }
-        dxgi_->CloseDeviceHandle(h);
-    unlock_mem:
-        mem->Unlock();
-        mem->Release();
-        if (dev) tt_d3d::unk(dev)->Release();
+        if (tex) refs.hold(tex);
+        refs.undo(ds);
+        refs.undo(mem);   /* Unlock */
+        refs.undo(mem);   /* Release */
         if (!tex) return;
         smp->RemoveAllBuffers();
         smp->AddBuffer(tex);
-        tex->Release();
     }
 
     HRESULT read_locked(DWORD index, DWORD flags, DWORD *actual, DWORD *sflags, LONGLONG *ts, IMFSample_ **sample, TexSpec *tex)
@@ -866,6 +885,7 @@ public:
         if (!tt_probe_com_iface(mft, 26, true)) return E_INVALIDARG;
         auto *ref = tt_mf_ifaces::ComRef<IMFTransform_>::adopt(mft);
         mft_refs.give(mft);
+        if (!ref) return E_OUTOFMEMORY;
         tt_mf_ifaces::IMFSourceReaderCallback2_ *cb2 = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -2073,6 +2093,12 @@ public:
         }
         auto *ref = mft ? tt_mf_ifaces::ComRef<IMFTransform_>::adopt(mft) : nullptr;
         auto *vp_ref = vp_mft ? tt_mf_ifaces::ComRef<IMFTransform_>::adopt(vp_mft) : nullptr;
+        if ((mft && !ref) || (vp_mft && !vp_ref)) {
+            next->unpin();
+            if (ref) ref->drop();
+            if (vp_ref) vp_ref->drop();
+            return E_OUTOFMEMORY;
+        }
         MtBox *old = nullptr;
         tt_mf_ifaces::ComRef<IMFTransform_> *old_mft = nullptr;
         tt_mf_ifaces::ComRef<IMFTransform_> *old_vp = nullptr;
