@@ -705,13 +705,16 @@ static void test_directml_nonfifo(void)
     hr = ((pCreateInit)vslot(dev, 10))(dev, 0, NULL, &G_IID_IDMLOpInit, &init);
     CHECK(hr == S_OK && init != NULL, "CreateOperatorInitializer(0) failed hr=0x%08lx", (unsigned long)hr);
     if (init) {
-        /* Pass count > cap (65537) backed by readable memory -> must return E_OUTOFMEMORY, not reserve unboundedly */
+        /* Uncapped Reset (past old 65536 cap): 70000 NULL entries fail cleanly with E_INVALIDARG (no OOM abort);
+         * huge unreadable count fails cleanly with E_INVALIDARG without reserving unboundedly. */
         uint32_t big_n = 70000u;
         void *arr = VirtualAlloc(NULL, (size_t)big_n * sizeof(void *), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         CHECK(arr != NULL, "VirtualAlloc dml ops failed");
         if (arr) {
             hr = ((pReset)vslot(init, 9))(init, big_n, (void *const *)arr);
-            CHECK(hr == E_OUTOFMEMORY, "IDMLOperatorInitializer::Reset(70000) expected E_OUTOFMEMORY, got 0x%08lx", (unsigned long)hr);
+            CHECK(hr == E_INVALIDARG, "IDMLOperatorInitializer::Reset(70000, nulls) expected E_INVALIDARG, got 0x%08lx", (unsigned long)hr);
+            hr = ((pReset)vslot(init, 9))(init, 0xFFFFFFFFu, (void *const *)arr);
+            CHECK(hr == E_INVALIDARG, "IDMLOperatorInitializer::Reset(UINT_MAX) expected E_INVALIDARG, got 0x%08lx", (unsigned long)hr);
             VirtualFree(arr, 0, MEM_RELEASE);
         }
         com_release(init);

@@ -12,7 +12,9 @@
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/read_once.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include <sys/stat.h>
@@ -95,22 +97,37 @@ struct FontProp {
     ws propertyValue, localeName;
 };
 
+bool read_guest_wstr_unbounded(const WCHAR *p, ws &out, bool allow_null = false)
+{
+    out.clear();
+    if (!p) return allow_null;
+    size_t len = 0;
+    if (!tt_peek_len(p, &len)) return false;
+    if (!len) return true;
+    size_t bytes = 0;
+    if (!tt::checked_mul(len, sizeof(char16_t), &bytes)) return false;
+    std::unique_ptr<char16_t[]> tmp(new (std::nothrow) char16_t[len]);
+    if (!tmp) return false;
+    if (!tt_peek_copy(tmp.get(), p, bytes)) return false;
+    out.assign(tmp.get(), len);
+    return true;
+}
+
 /* the program's properties, each read once (its threads, and its objects that the callers ask, may change them): false for
  * one that is not valid */
 bool read_props(const DWRITE_FONT_PROPERTY_ *props, UINT32 count, std::vector<FontProp> &own)
 {
     if (!count) return true;
     size_t cb = 0;
-    if (!props || count > 4096 || !tt::checked_mul((size_t)count, sizeof(DWRITE_FONT_PROPERTY_), &cb) || !tt_mem_readable(props, cb))
+    if (!props || !tt::checked_mul((size_t)count, sizeof(DWRITE_FONT_PROPERTY_), &cb) || !tt_mem_readable(props, cb))
         return false;
-    own.reserve(count);
     for (UINT32 i = 0; i < count; i++) {
         DWRITE_FONT_PROPERTY_ p;
         tt_read_once(p, props + i);
         if (!valid_prop_id(p.propertyId) || !p.propertyValue) return false;
         ws val, loc;
-        if (!tt_read_guest_wstr(p.propertyValue, val, 4096)) return false;
-        if (p.localeName && !tt_read_guest_wstr(p.localeName, loc, 4096)) return false;
+        if (!read_guest_wstr_unbounded(p.propertyValue, val, false)) return false;
+        if (p.localeName && !read_guest_wstr_unbounded(p.localeName, loc, false)) return false;
         own.push_back({ p.propertyId, std::move(val), std::move(loc) });
     }
     return true;
@@ -501,7 +518,7 @@ BOOL WINAPI FontFaceReference::Equals(IDWriteFontFaceReference *other)
     tt::CallRefs refs;
     void *p1 = NULL;
     HRESULT qhr;
-    { tt::AppCall app; qhr = other->QueryInterface(IID_IDWriteFontFaceReference1, &p1); }
+    { GUID iid_ref1 = IID_IDWriteFontFaceReference1; tt::AppCall app; qhr = other->QueryInterface(iid_ref1, &p1); }
     if (qhr == S_OK && p1) {
         auto *r1 = static_cast<IDWriteFontFaceReference1 *>(p1);
         if (!tt_probe_com_slots(r1, { 18, 19 })) {
@@ -903,12 +920,15 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (index) *index = 0xFFFFFFFF;
         if (exists) *exists = FALSE;
         if (!reference || !index || !exists) return E_INVALIDARG;
+        SelfPin<FontSet> self_pin(this);
         tt::CallRefs refs;
-        std::string opath;
+        auto *opath = new (std::nothrow) std::string();
+        if (!opath) return E_OUTOFMEMORY;
+        refs.hold(opath, [](void *p) { delete static_cast<std::string *>(p); });
         IDWriteFontFile *ofile = nullptr;
         UINT32 oidx = 0; int osims = 0;
         if (auto r = as_font_face_ref(reference)) {
-            opath = r->unix_path;
+            *opath = r->unix_path;
             ofile = r->ensure_file_held(refs);
             oidx = r->index;
             osims = r->sims;
@@ -920,14 +940,14 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
             if (!FAILED(hr) && f) {
                 if (tt_probe_com_iface(f, 3, true)) {
                     refs.hold(f, com_release_app);
-                    opath = dwrite_font_file_unix_path(f);
+                    *opath = dwrite_font_file_unix_path(f);
                     ofile = f;
                 }
             }
             { tt::AppCall app; oidx = reference->GetFontFaceIndex(); osims = reference->GetSimulations(); }
         }
         for (size_t i = 0; i < entries.size(); i++) {
-            if (entries[i]->matches_identity(opath, ofile, oidx, osims)) {
+            if (entries[i]->matches_identity(*opath, ofile, oidx, osims)) {
                 UINT32 idx_val = (UINT32)i;
                 BOOL ex_val = TRUE;
                 if (!tt_poke(index, idx_val)) return E_INVALIDARG;
@@ -944,12 +964,20 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (index) *index = 0xFFFFFFFF;
         if (exists) *exists = FALSE;
         if (!fontface || !index || !exists) return E_INVALIDARG;
-        std::string opath;
-        tt::ComPtr<IDWriteFontFile> ofile;
+        SelfPin<FontSet> self_pin(this);
+        tt::CallRefs refs;
+        struct FaceIdState { std::string opath; tt::ComPtr<IDWriteFontFile> ofile; };
+        auto *st = new (std::nothrow) FaceIdState();
+        if (!st) return E_OUTOFMEMORY;
+        refs.hold(st, [](void *p) {
+            auto *s = static_cast<FaceIdState *>(p);
+            tt::AppCall app;
+            delete s;
+        });
         UINT32 oidx = 0; int osims = 0;
-        if (!dwrite_face_identity(fontface, &opath, &ofile, &oidx, &osims)) return S_OK;
+        if (!dwrite_face_identity(fontface, &st->opath, &st->ofile, &oidx, &osims)) return S_OK;
         for (size_t i = 0; i < entries.size(); i++) {
-            if (entries[i]->matches_identity(opath, ofile.get(), oidx, osims)) {
+            if (entries[i]->matches_identity(st->opath, st->ofile.get(), oidx, osims)) {
                 UINT32 idx_val = (UINT32)i;
                 BOOL ex_val = TRUE;
                 if (!tt_poke(index, idx_val)) return E_INVALIDARG;
@@ -962,7 +990,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     /* Slot 7: GetPropertyValues(id, &string_list) */
     HRESULT WINAPI GetPropertyValues(int id, IDWriteStringList **values) override
     {
-        if (!values) return E_INVALIDARG;
+        if (!values || !tt_mem_writable(values, sizeof(*values))) return E_INVALIDARG;
         *values = NULL;
         if (!valid_prop_id(id)) return E_INVALIDARG;
         auto *sl = new (std::nothrow) StringList();
@@ -984,7 +1012,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         *values = NULL;
         if (!valid_prop_id(id)) return E_INVALIDARG;
         ws loc_buf;
-        if (!tt_read_guest_wstr(preferred_locales, loc_buf, 4096, true)) return E_INVALIDARG;
+        if (!read_guest_wstr_unbounded(preferred_locales, loc_buf, true)) return E_INVALIDARG;
         auto prefs = split_locales(loc_buf.empty() ? nullptr : (const WCHAR *)loc_buf.c_str());
         auto *sl = new (std::nothrow) StringList();
         if (!sl) return E_OUTOFMEMORY;
@@ -1001,7 +1029,8 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     /* Slot 9: GetPropertyValues(index, id, &exists, &localized_strings) */
     HRESULT WINAPI GetPropertyValues(UINT32 index, int id, BOOL *exists, IDWriteLocalizedStrings **values) override
     {
-        if (!exists || !values) return E_INVALIDARG;
+        if (!exists || !values || !tt_mem_writable(exists, sizeof(*exists)) || !tt_mem_writable(values, sizeof(*values)))
+            return E_INVALIDARG;
         *exists = FALSE;
         *values = NULL;
         if (index >= entries.size() || !valid_prop_id(id)) return E_INVALIDARG;
@@ -1107,6 +1136,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     {
         if (!fontset || !tt_mem_writable(fontset, sizeof(*fontset))) return E_INVALIDARG;
         *fontset = NULL;
+        SelfPin<FontSet> self_pin(this);
         struct PathKey {
             const std::string *path;
             UINT32 index;
@@ -1118,8 +1148,6 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
                 return std::hash<std::string>{}(*k.path) ^ ((size_t)k.index * 0x9e3779b9u);
             }
         };
-        std::unordered_set<PathKey, PathKeyHash> seen_paths;
-        seen_paths.reserve(entries.size());
         struct MemKey {
             void *loader;
             UINT32 index;
@@ -1132,14 +1160,21 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
                 return std::hash<void *>{}(k.loader) ^ ((size_t)k.index * 0x9e3779b9u) ^ (std::hash<std::string>{}(k.key) << 1);
             }
         };
-        std::unordered_set<MemKey, MemKeyHash> mem_seen_set;
-        std::vector<const FontSetEntry *> mem_seen_fallback;
-        std::vector<std::shared_ptr<FontSetEntry>> picked;
+        struct FirstResState {
+            std::unordered_set<PathKey, PathKeyHash> seen_paths;
+            std::unordered_set<MemKey, MemKeyHash> mem_seen_set;
+            std::vector<const FontSetEntry *> mem_seen_fallback;
+            std::vector<std::shared_ptr<FontSetEntry>> picked;
+        };
         tt::CallRefs refs;
+        auto *st = new (std::nothrow) FirstResState();
+        if (!st) return E_OUTOFMEMORY;
+        refs.hold(st, [](void *p) { delete static_cast<FirstResState *>(p); });
+        st->seen_paths.reserve(entries.size());
         for (const auto &e : entries) {
             if (!e->unix_path.empty()) {
-                if (!seen_paths.insert(PathKey{ &e->unix_path, e->index }).second) continue;
-                picked.push_back(e);
+                if (!st->seen_paths.insert(PathKey{ &e->unix_path, e->index }).second) continue;
+                st->picked.push_back(e);
             } else {
                 bool handled = false;
                 if (e->file && tt_probe_com_slots(e->file.get(), { 3, 4 })) {
@@ -1153,32 +1188,35 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
                         HRESULT hr2;
                         { tt::AppCall app; hr2 = e->file->GetReferenceKey(&rk, &rs); }
                         if (ldr_ok) refs.undo(ldr);
-                        bool ok_rk = !FAILED(hr2) && (rs == 0 || (rk != NULL && rs <= 65536 && tt_mem_readable(rk, rs)));
+                        bool ok_rk = !FAILED(hr2) && (rs == 0 || (rk != NULL && tt_mem_readable(rk, rs)));
                         if (ok_rk) {
-                            handled = true;
-                            MemKey mk{ (void *)ldr, e->index, rs ? std::string((const char *)rk, rs) : std::string() };
-                            if (mem_seen_set.insert(std::move(mk)).second) picked.push_back(e);
+                            std::unique_ptr<char[]> rk_copy(rs ? new (std::nothrow) char[rs] : nullptr);
+                            if (rs == 0 || (rk_copy && tt_peek_copy(rk_copy.get(), rk, rs))) {
+                                handled = true;
+                                MemKey mk{ (void *)ldr, e->index, rs ? std::string(rk_copy.get(), rs) : std::string() };
+                                if (st->mem_seen_set.insert(std::move(mk)).second) st->picked.push_back(e);
+                            }
                         }
                     }
                 }
                 if (!handled) {
                     bool dup = false;
-                    for (const FontSetEntry *k : mem_seen_fallback) {
+                    for (const FontSetEntry *k : st->mem_seen_fallback) {
                         if (k->index == e->index && k->file && e->file && dwrite_font_files_equal(k->file.get(), e->file.get())) {
                             dup = true;
                             break;
                         }
                     }
                     if (!dup) {
-                        if (e->file) mem_seen_fallback.push_back(e.get());
-                        picked.push_back(e);
+                        if (e->file) st->mem_seen_fallback.push_back(e.get());
+                        st->picked.push_back(e);
                     }
                 }
             }
         }
         auto *fs = new (std::nothrow) FontSet();
         if (!fs) return E_OUTOFMEMORY;
-        fs->entries = std::move(picked);
+        fs->entries = std::move(st->picked);
         fs->publish();
         if (!tt_poke(fontset, static_cast<IDWriteFontSet1 *>(fs))) {
             fs->Release();
@@ -1189,23 +1227,33 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     /* Slot 2 of IDWriteFontSet1: GetFilteredFonts(indices, num_indices, fontset) */
     HRESULT WINAPI GetFilteredFonts(const UINT32 *indices, UINT32 num_indices, IDWriteFontSet1 **fontset) override
     {
-        if (!fontset) return E_INVALIDARG;
+        if (!fontset || !tt_mem_writable(fontset, sizeof(*fontset))) return E_INVALIDARG;
         *fontset = NULL;
-        if (num_indices > 65536) return E_OUTOFMEMORY;
         size_t cb = 0;
         if (num_indices && (!indices || !tt::checked_mul((size_t)num_indices, sizeof(UINT32), &cb) || !tt_mem_readable(indices, cb)))
             return E_INVALIDARG;
-        std::vector<std::shared_ptr<FontSetEntry>> picked;
-        picked.reserve(num_indices);
-        for (UINT32 i = 0; i < num_indices; i++) {
-            UINT32 k;
-            tt_read_once(k, indices + i);
-            if (k >= entries.size()) return E_INVALIDARG;
-            picked.push_back(entries[k]);
+        std::unique_ptr<UINT32[]> snap(num_indices ? new (std::nothrow) UINT32[num_indices] : nullptr);
+        if (num_indices) {
+            if (!snap) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(snap.get(), indices, cb)) return E_INVALIDARG;
+            for (UINT32 i = 0; i < num_indices; i++)
+                if (snap[i] >= entries.size()) return E_INVALIDARG;
         }
         auto *fs = new (std::nothrow) FontSet();
         if (!fs) return E_OUTOFMEMORY;
-        fs->entries = std::move(picked);
+        if (num_indices) {
+            size_t vec_cb = 0;
+            if (!tt::checked_mul((size_t)num_indices, sizeof(std::shared_ptr<FontSetEntry>), &vec_cb)) {
+                fs->Release();
+                return E_OUTOFMEMORY;
+            }
+            void *probe = malloc(vec_cb);
+            if (!probe) { fs->Release(); return E_OUTOFMEMORY; }
+            free(probe);
+            fs->entries.reserve(num_indices);
+            for (UINT32 i = 0; i < num_indices; i++)
+                fs->entries.push_back(entries[snap[i]]);
+        }
         fs->publish();
         if (!tt_poke(fontset, static_cast<IDWriteFontSet1 *>(fs))) {
             fs->Release();

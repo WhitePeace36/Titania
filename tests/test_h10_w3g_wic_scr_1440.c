@@ -405,12 +405,23 @@ static void test_h10g15_wic_meta(void)
         CHECKHR(IWICComponentFactory_CreateMetadataWriterFromReader(cf, (IWICMetadataReader *)g_noaccess, NULL, &mw), E_INVALIDARG);
         CHECKHR(IWICComponentFactory_CreateMetadataWriterFromReader(cf, (IWICMetadataReader *)&null_vtbl, NULL, &mw), E_INVALIDARG);
 
-        /* Huge GetCount == 0xFFFFFFFFu must reject quickly without iterating 4B times */
+        /* Huge GetCount == 0xFFFFFFFFu must reject quickly via overflow/OOM check without iterating 4B times */
         MockMetaWriter huge_r = { { &g_mmw_vtbl }, 1, GUID_MetadataFormatIfd, 0xFFFFFFFFu, 0, 0, 0, 0 };
         CHECKHR(IWICComponentFactory_CreateMetadataWriterFromReader(cf, (IWICMetadataReader *)&huge_r.iface, NULL, &mw), E_OUTOFMEMORY);
         CHECK(mw == NULL && huge_r.val_calls == 0);
 
-        /* Recursive reader returning 256 self-children per level: must hit total item budget and fail cleanly */
+        /* Uncapped valid reader past old 65536 cap (70000 items): must process all 70000 items cleanly */
+        MockMetaWriter big_ok = { { &g_mmw_vtbl }, 1, GUID_MetadataFormatIfd, 70000u, 0, 0, 0, 0 };
+        CHECKHR(IWICComponentFactory_CreateMetadataWriterFromReader(cf, (IWICMetadataReader *)&big_ok.iface, NULL, &mw), S_OK);
+        if (mw) {
+            UINT got_big = 0;
+            CHECKHR(IWICMetadataWriter_GetCount(mw, &got_big), S_OK);
+            CHECK(got_big == 65536u && big_ok.val_calls == 70000u);
+            IWICMetadataWriter_Release(mw);
+            mw = NULL;
+        }
+
+        /* Self-recursive reader returning itself as child: ancestor cycle check rejects cleanly without leaking */
         MockMetaWriter rec_r = { { &g_mmw_vtbl }, 1, GUID_MetadataFormatIfd, 256u, 1, 0, 0, 0 };
         CHECKHR(IWICComponentFactory_CreateMetadataWriterFromReader(cf, (IWICMetadataReader *)&rec_r.iface, NULL, &mw), E_OUTOFMEMORY);
         CHECK(mw == NULL && rec_r.val_calls <= 65536u && rec_r.refs == 1);

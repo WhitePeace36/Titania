@@ -5114,32 +5114,62 @@ struct com_IStreamVtbl {
 };
 struct com_IStream { const com_IStreamVtbl *lpVtbl; };
 
-HRESULT stm_write_all_hr(com_IStream *s, const void *buf, ULONG cb)
+HRESULT stm_write_all_hr(com_IStream *s, const void *buf, size_t cb)
 {
+    if (cb == 0) return S_OK;
+    constexpr size_t kChunk = 65536u;
+    size_t cap = std::min(cb, kChunk);
+    uint8_t *stage = (uint8_t *)tt_heap_alloc(cap, false);
+    if (!stage) return E_OUTOFMEMORY;
+    tt::UnwindUndo stage_undo(stage, tt_heap_free);
     const uint8_t *p = (const uint8_t *)buf;
+    HRESULT hr = S_OK;
     while (cb > 0) {
-        ULONG wr = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = s->lpVtbl->Write(s, p, cb, &wr); }
-        if (hr < 0) return hr;
-        if (wr == 0 || wr > cb) return E_FAIL;
-        p += wr; cb -= wr;
+        ULONG n = (ULONG)std::min(cb, cap);
+        memcpy(stage, p, n);
+        ULONG off = 0;
+        while (off < n) {
+            ULONG wr = 0;
+            { tt::AppCall app; hr = s->lpVtbl->Write(s, stage + off, n - off, &wr); }
+            if (hr < 0) goto out;
+            if (wr == 0 || wr > n - off) { hr = E_FAIL; goto out; }
+            off += wr;
+        }
+        p += n; cb -= n;
     }
-    return S_OK;
+out:
+    stage_undo.end();
+    tt_heap_free(stage);
+    return hr;
 }
 
-HRESULT stm_read_all_hr(com_IStream *s, void *buf, ULONG cb)
+HRESULT stm_read_all_hr(com_IStream *s, void *buf, size_t cb)
 {
+    if (cb == 0) return S_OK;
+    constexpr size_t kChunk = 65536u;
+    size_t cap = std::min(cb, kChunk);
+    uint8_t *stage = (uint8_t *)tt_heap_alloc(cap, false);
+    if (!stage) return E_OUTOFMEMORY;
+    tt::UnwindUndo stage_undo(stage, tt_heap_free);
     uint8_t *p = (uint8_t *)buf;
+    HRESULT hr = S_OK;
     while (cb > 0) {
-        ULONG rd = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = s->lpVtbl->Read(s, p, cb, &rd); }
-        if (hr < 0) return hr;
-        if (rd == 0 || rd > cb) return E_FAIL;
-        p += rd; cb -= rd;
+        ULONG n = (ULONG)std::min(cb, cap);
+        ULONG off = 0;
+        while (off < n) {
+            ULONG rd = 0;
+            { tt::AppCall app; hr = s->lpVtbl->Read(s, stage + off, n - off, &rd); }
+            if (hr < 0) goto out;
+            if (rd == 0 || rd > n - off) { hr = E_FAIL; goto out; }
+            off += rd;
+        }
+        memcpy(p, stage, n);
+        p += n; cb -= n;
     }
-    return S_OK;
+out:
+    stage_undo.end();
+    tt_heap_free(stage);
+    return hr;
 }
 
 constexpr DWORD ILP_NORMAL_ = 0;
@@ -5788,33 +5818,35 @@ HRESULT il_write_color_dib(com_IStream *stm, int w, int h, const uint8_t *bgra_t
     uint64_t row_bits = 0, img_bytes64 = 0, total_size = 0;
     if (!tt::checked_mul((uint64_t)w, (uint64_t)bpp, &row_bits)) return E_FAIL;
     uint64_t stride64 = ((row_bits + 31ull) / 32ull) * 4ull;
-    if (!tt::checked_mul(stride64, (uint64_t)h, &img_bytes64) || img_bytes64 > 64ull * 1024ull * 1024ull)
+    if (!tt::checked_mul(stride64, (uint64_t)h, &img_bytes64) || stride64 > SIZE_MAX)
         return E_FAIL;
     const uint64_t hdr_bytes = sizeof(il_bmfh) + sizeof(il_bmih) + (uint64_t)pal_count * 4ull;
     if (!tt::checked_add(hdr_bytes, img_bytes64, &total_size) || total_size > 0xFFFFFFFFull)
         return E_FAIL;
 
-    il_bmfh bmfh = { 0x4D42u /* "BM" */, (uint32_t)hdr_bytes, 0, 0, (uint32_t)hdr_bytes };
+    il_bmfh bmfh = { 0x4D42u /* "BM" */, (uint32_t)total_size, 0, 0, (uint32_t)hdr_bytes };
     il_bmih bmih = { sizeof(il_bmih), w, h, 1u, bpp, 0u /* BI_RGB */, (uint32_t)img_bytes64, 0, 0, 0, 0 };
     HRESULT hr = stm_write_all_hr(stm, &bmfh, sizeof(bmfh));
     if (hr < 0) return hr;
     hr = stm_write_all_hr(stm, &bmih, sizeof(bmih));
     if (hr < 0) return hr;
     if (pal_count > 0) {
-        hr = stm_write_all_hr(stm, palette, pal_count * 4u);
+        hr = stm_write_all_hr(stm, palette, (size_t)pal_count * 4u);
         if (hr < 0) return hr;
     }
 
     size_t src_stride = (size_t)w * 4u;
     if (bpp == 32u) {
         for (int y = h - 1; y >= 0; y--) {
-            hr = stm_write_all_hr(stm, bgra_topdown + (size_t)y * src_stride, (ULONG)src_stride);
+            hr = stm_write_all_hr(stm, bgra_topdown + (size_t)y * src_stride, src_stride);
             if (hr < 0) return hr;
         }
     } else {
-        std::vector<uint8_t> row((size_t)stride64, 0);
+        uint8_t *row = (uint8_t *)tt_heap_alloc((size_t)stride64, true);
+        if (!row) return E_OUTOFMEMORY;
+        tt::UnwindUndo row_undo(row, tt_heap_free);
         for (int y = h - 1; y >= 0; y--) {
-            memset(row.data(), 0, (size_t)stride64);
+            memset(row, 0, (size_t)stride64);
             const uint8_t *s = bgra_topdown + (size_t)y * src_stride;
             if (bpp == 24u) {
                 for (int x = 0; x < w; x++) {
@@ -5827,7 +5859,7 @@ HRESULT il_write_color_dib(com_IStream *stm, int w, int h, const uint8_t *bgra_t
                     uint16_t v = (uint16_t)(((s[(size_t)x * 4u + 2u] >> 3) << 10) |
                                             ((s[(size_t)x * 4u + 1u] >> 3) << 5) |
                                             (s[(size_t)x * 4u + 0u] >> 3));
-                    memcpy(row.data() + (size_t)x * 2u, &v, 2);
+                    memcpy(row + (size_t)x * 2u, &v, 2);
                 }
             } else {
                 for (int x = 0; x < w; x++) {
@@ -5843,9 +5875,12 @@ HRESULT il_write_color_dib(com_IStream *stm, int w, int h, const uint8_t *bgra_t
                     else row[(size_t)(x >> 1)] = (uint8_t)((best_idx & 0x0Fu) << 4);
                 }
             }
-            hr = stm_write_all_hr(stm, row.data(), (ULONG)stride64);
-            if (hr < 0) return hr;
+            hr = stm_write_all_hr(stm, row, (size_t)stride64);
+            if (hr < 0) break;
         }
+        row_undo.end();
+        tt_heap_free(row);
+        if (hr < 0) return hr;
     }
     return S_OK;
 }
@@ -5854,13 +5889,13 @@ HRESULT il_write_mask_dib(com_IStream *stm, int w, int h, const uint8_t *mask_bg
 {
     uint64_t stride64 = (((uint64_t)w + 31ull) / 32ull) * 4ull;
     uint64_t img_bytes64 = 0, total_size = 0;
-    if (!tt::checked_mul(stride64, (uint64_t)h, &img_bytes64) || img_bytes64 > 16ull * 1024ull * 1024ull)
+    if (!tt::checked_mul(stride64, (uint64_t)h, &img_bytes64) || stride64 > SIZE_MAX)
         return E_FAIL;
     const uint64_t hdr_bytes = sizeof(il_bmfh) + sizeof(il_bmih) + 2u * sizeof(uint32_t);
     if (!tt::checked_add(hdr_bytes, img_bytes64, &total_size) || total_size > 0xFFFFFFFFull)
         return E_FAIL;
 
-    il_bmfh bmfh = { 0x4D42u /* "BM" */, (uint32_t)hdr_bytes, 0, 0, (uint32_t)hdr_bytes };
+    il_bmfh bmfh = { 0x4D42u /* "BM" */, (uint32_t)total_size, 0, 0, (uint32_t)hdr_bytes };
     il_bmih bmih = { sizeof(il_bmih), w, h, 1u, 1u, 0u /* BI_RGB */, (uint32_t)img_bytes64, 0, 0, 2u, 0 };
     uint32_t pal[2] = { 0x00000000u, 0x00FFFFFFu };
     HRESULT hr = stm_write_all_hr(stm, &bmfh, sizeof(bmfh));
@@ -5870,10 +5905,12 @@ HRESULT il_write_mask_dib(com_IStream *stm, int w, int h, const uint8_t *mask_bg
     hr = stm_write_all_hr(stm, pal, sizeof(pal));
     if (hr < 0) return hr;
 
-    std::vector<uint8_t> row((size_t)stride64, 0);
+    uint8_t *row = (uint8_t *)tt_heap_alloc((size_t)stride64, true);
+    if (!row) return E_OUTOFMEMORY;
+    tt::UnwindUndo row_undo(row, tt_heap_free);
     size_t src_stride = (size_t)w * 4u;
     for (int y = h - 1; y >= 0; y--) {
-        memset(row.data(), 0, (size_t)stride64);
+        memset(row, 0, (size_t)stride64);
         const uint8_t *s = mask_bgra_topdown + (size_t)y * src_stride;
         for (int x = 0; x < w; x++) {
             uint32_t px = 0;
@@ -5881,10 +5918,12 @@ HRESULT il_write_mask_dib(com_IStream *stm, int w, int h, const uint8_t *mask_bg
             if ((px & 0x00FFFFFFu) != 0)
                 row[(size_t)(x >> 3)] |= (uint8_t)(0x80u >> (x & 7));
         }
-        hr = stm_write_all_hr(stm, row.data(), (ULONG)stride64);
-        if (hr < 0) return hr;
+        hr = stm_write_all_hr(stm, row, (size_t)stride64);
+        if (hr < 0) break;
     }
-    return S_OK;
+    row_undo.end();
+    tt_heap_free(row);
+    return hr;
 }
 
 HRESULT il_read_dib(com_IStream *stm, HANDLE *out_dib, int *out_w, int *out_h, bool require_1bpp = false)
@@ -5906,7 +5945,7 @@ HRESULT il_read_dib(com_IStream *stm, HANDLE *out_dib, int *out_w, int *out_h, b
         return E_FAIL;
     }
     int64_t h64 = bmih.biHeight < 0 ? -(int64_t)bmih.biHeight : (int64_t)bmih.biHeight;
-    if (bmih.biWidth <= 0 || bmih.biWidth > 32768 || h64 <= 0 || h64 > 32768)
+    if (bmih.biWidth <= 0 || h64 <= 0 || h64 > INT_MAX)
         return E_FAIL;
 
     uint32_t pal_count = 0;
@@ -5920,19 +5959,19 @@ HRESULT il_read_dib(com_IStream *stm, HANDLE *out_dib, int *out_w, int *out_h, b
     }
     uint64_t pal_bytes = (uint64_t)pal_count * 4ull;
     uint64_t min_off = sizeof(il_bmfh) + sizeof(il_bmih) + pal_bytes;
-    if (bmfh.bfOffBits < min_off || bmfh.bfOffBits > min_off + 4096ull)
+    if (bmfh.bfOffBits < min_off)
         return E_FAIL;
 
     struct { il_bmih hdr; uint32_t colors[256]; } bmi = {};
     bmi.hdr = bmih;
     if (pal_count > 0) {
-        hr = stm_read_all_hr(stm, bmi.colors, (ULONG)pal_bytes);
+        hr = stm_read_all_hr(stm, bmi.colors, (size_t)pal_bytes);
         if (hr < 0) return hr;
     }
     uint64_t pad = bmfh.bfOffBits - min_off;
     while (pad > 0) {
-        uint8_t skip[256];
-        ULONG chunk = pad > sizeof(skip) ? (ULONG)sizeof(skip) : (ULONG)pad;
+        uint8_t skip[4096];
+        size_t chunk = pad > sizeof(skip) ? sizeof(skip) : (size_t)pad;
         hr = stm_read_all_hr(stm, skip, chunk);
         if (hr < 0) return hr;
         pad -= chunk;
@@ -5941,14 +5980,14 @@ HRESULT il_read_dib(com_IStream *stm, HANDLE *out_dib, int *out_w, int *out_h, b
     uint64_t row_bits = 0, img_bytes64 = 0;
     if (!tt::checked_mul((uint64_t)bmih.biWidth, (uint64_t)bmih.biBitCount, &row_bits)) return E_FAIL;
     uint64_t stride64 = ((row_bits + 31ull) / 32ull) * 4ull;
-    if (!tt::checked_mul(stride64, (uint64_t)h64, &img_bytes64) || img_bytes64 == 0 || img_bytes64 > 64ull * 1024ull * 1024ull)
+    if (!tt::checked_mul(stride64, (uint64_t)h64, &img_bytes64) || img_bytes64 == 0 || img_bytes64 > SIZE_MAX)
         return E_FAIL;
 
     std::unique_ptr<uint8_t[]> raw(new (std::nothrow) uint8_t[(size_t)img_bytes64]);
     if (!raw) return E_OUTOFMEMORY;
     {
         tt::UnwindUndo raw_undo(raw.get(), [](void *p) { delete[] (uint8_t *)p; });
-        hr = stm_read_all_hr(stm, raw.get(), (ULONG)img_bytes64);
+        hr = stm_read_all_hr(stm, raw.get(), (size_t)img_bytes64);
     }
     if (hr < 0) return hr;
 
@@ -5992,17 +6031,17 @@ HRESULT il_write_stream_body(void *h, DWORD dwFlags, com_IStream *stm)
     if (!p) return E_INVALIDARG;
 
     size_t count = p->images.size();
-    if (count > 0xFFFF || p->cx <= 0 || p->cy <= 0 || p->cx > 4096 || p->cy > 4096) return E_FAIL;
+    if (count > 0xFFFF || p->cx <= 0 || p->cy <= 0 || p->cx > 0xFFFF || p->cy > 0xFFFF) return E_FAIL;
     int max_img = std::max(p->max_images, (int)count);
     if (max_img < 1) max_img = 1;
     if (max_img > 0xFFFF) max_img = 0xFFFF;
     const int cols = 4;
     const int rows = (max_img + cols - 1) / cols;
     uint64_t total_w64 = 0, total_h64 = 0, pix_count64 = 0, pix_bytes64 = 0;
-    if (!tt::checked_mul((uint64_t)cols, (uint64_t)p->cx, &total_w64) || total_w64 > 32768ull) return E_FAIL;
-    if (!tt::checked_mul((uint64_t)rows, (uint64_t)p->cy, &total_h64) || total_h64 > 32768ull) return E_FAIL;
+    if (!tt::checked_mul((uint64_t)cols, (uint64_t)p->cx, &total_w64) || total_w64 > (uint64_t)INT_MAX) return E_FAIL;
+    if (!tt::checked_mul((uint64_t)rows, (uint64_t)p->cy, &total_h64) || total_h64 > (uint64_t)INT_MAX) return E_FAIL;
     if (!tt::checked_mul(total_w64, total_h64, &pix_count64) ||
-        !tt::checked_mul(pix_count64, 4ull, &pix_bytes64) || pix_bytes64 > 64ull * 1024ull * 1024ull)
+        !tt::checked_mul(pix_count64, 4ull, &pix_bytes64) || pix_bytes64 > SIZE_MAX)
         return E_FAIL;
 
     typedef HDC (WINAPI *ccdc_t)(HDC);
@@ -6147,7 +6186,7 @@ HRESULT il_read_stream(DWORD dwFlags, void *pstm_ptr, void **out_himl)
     if (hr < 0) return hr;
     if (hdr.magic != IL_STREAM_MAGIC) return E_FAIL;
     if (hdr.version != IL_STREAM_VER_V5 && hdr.version != IL_STREAM_VER_V6) return E_FAIL;
-    if (hdr.cx == 0 || hdr.cy == 0 || hdr.cx > 4096 || hdr.cy > 4096) return E_FAIL;
+    if (hdr.cx == 0 || hdr.cy == 0) return E_FAIL;
 
     typedef BOOL (WINAPI *do_t)(HANDLE);
     auto pDo = g32<do_t>("DeleteObject");
@@ -6722,7 +6761,6 @@ struct mru_slot {
     bool used = false;
     std::vector<BYTE> data;   /* NUL-terminated UTF-16 for string, raw bytes for binary */
 };
-constexpr UINT MRU_MAX_DATA_ = 1024u * 1024u;
 struct mru_list {
     uint32_t magic = 0x55524D43u; /* "CMRU" */
     uint64_t gen = 0;         /* bumped on every mutation to detect TOCTOU across lock drops */
@@ -6781,13 +6819,13 @@ void mru_load_from_reg(mru_list *m)
         if (slot < 0 || slot >= (int)m->max_items || m->slots[slot].used) continue;
         WCHAR name[2] = { (WCHAR)obuf[i], 0 };
         DWORD vtype = 0, vsz = 0;
-        if (pQry(m->reg_key, name, nullptr, &vtype, nullptr, &vsz) != 0 || vsz > MRU_MAX_DATA_) continue;
-        std::vector<BYTE> buf(vsz);
-        if (vsz > 0) {
-            DWORD got_sz = vsz;
-            if (pQry(m->reg_key, name, nullptr, &vtype, buf.data(), &got_sz) != 0) continue;
-            if (got_sz < buf.size()) buf.resize(got_sz);
-        }
+        if (pQry(m->reg_key, name, nullptr, &vtype, nullptr, &vsz) != 0) continue;
+        std::unique_ptr<BYTE[]> tmp(vsz ? new (std::nothrow) BYTE[vsz] : nullptr);
+        if (vsz > 0 && !tmp) continue;
+        DWORD got_sz = vsz;
+        if (vsz > 0 && pQry(m->reg_key, name, nullptr, &vtype, tmp.get(), &got_sz) != 0) continue;
+        std::vector<BYTE> buf;
+        if (got_sz > 0) buf.assign(tmp.get(), tmp.get() + got_sz);
         if (!(m->flags & MRU_BINARY_)) {
             /* Pad odd byte lengths before ensuring a 2-byte WCHAR NUL terminator so WCHAR reads never over-read. */
             if (buf.size() & 1u) buf.push_back(0);
@@ -7151,7 +7189,7 @@ static WINAPI int tt_FindMRUStringA(HANDLE hMRU, LPCSTR szString, int *lpRegNum)
 
 static WINAPI int tt_AddMRUData(HANDLE hMRU, const void *lpData, UINT cbData)
 {
-    if (!hMRU || !lpData || cbData > MRU_MAX_DATA_) return -1;
+    if (!hMRU || !lpData) return -1;
     if (cbData > 0 && !tt_mem_readable(lpData, cbData)) return -1;
     std::unique_ptr<BYTE, decltype(&free)> in_buf(cbData ? (BYTE *)malloc(cbData) : nullptr, free);
     if (cbData && !in_buf) return -1;
@@ -7229,7 +7267,7 @@ static WINAPI int tt_AddMRUData(HANDLE hMRU, const void *lpData, UINT cbData)
 
 static WINAPI int tt_FindMRUData(HANDLE hMRU, const void *lpData, UINT cbData, int *lpRegNum)
 {
-    if (!hMRU || !lpData || cbData > MRU_MAX_DATA_) return -1;
+    if (!hMRU || !lpData) return -1;
     if (cbData > 0 && !tt_mem_readable(lpData, cbData)) return -1;
     std::unique_ptr<BYTE, decltype(&free)> in_buf(cbData ? (BYTE *)malloc(cbData) : nullptr, free);
     if (cbData && !in_buf) return -1;

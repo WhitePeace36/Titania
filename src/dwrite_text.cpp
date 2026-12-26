@@ -309,8 +309,6 @@ struct Shaped {
     std::vector<uint8_t> mark, unsafe; /* GDEF mark class; HarfBuzz unsafe-to-break */
     bool positioned = false;           /* adv/dx/dy hold GPOS results (sideways: adv is GPOS' change of the vertical advance) */
 };
-constexpr UINT32 DWRITE_MAX_FEATURE_RANGES = 65536;
-constexpr UINT32 DWRITE_MAX_FEATURES_TOTAL = 65536;
 struct ShapeFeat { UINT32 tag, param, start, end; };
 struct ShapeArgs {
     const char16_t *text; UINT32 len; bool rtl; int script; std::string lang;
@@ -448,7 +446,7 @@ HRESULT simple_shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out)
         if (hr) { g_undo.end(); tt_heap_free(g_glyphs); return hr; }
         if (a.sideways) {   /* the font's vertical forms (vert/vrt2), when it is an IDWriteFontFace1 */
             void *p = NULL; HRESULT qhr;
-            { tt::CallOut app; qhr = face->QueryInterface(IID_IDWriteFontFace1, &p); }
+            { GUID iid_f1 = IID_IDWriteFontFace1; tt::CallOut app; qhr = face->QueryInterface(iid_f1, &p); }
             if (qhr == S_OK && p) {
                 tt::UnwindUndo p_undo(p, [](void *q) {
                     if (tt_probe_com_iface(q, 3, true)) { tt::CallOut app; static_cast<tt::IUnknown *>(q)->Release(); }
@@ -617,12 +615,11 @@ HRESULT snapshot_features(const DWRITE_TYPOGRAPHIC_FEATURES_ *const *features, c
     auto mix = [&](uint64_t v) { h ^= v; h *= TT_FNV1A_64_PRIME; };
     if (!ranges) { *feat_hash = h; return S_OK; }
     if (!features || !lens) return E_INVALIDARG;
-    if (ranges > DWRITE_MAX_FEATURE_RANGES) return E_OUTOFMEMORY;
     size_t fcb = 0, lcb = 0;
     if (!tt::checked_mul((size_t)ranges, sizeof *features, &fcb) || !tt_mem_readable(features, fcb) ||
         !tt::checked_mul((size_t)ranges, sizeof *lens, &lcb) || !tt_mem_readable(lens, lcb))
         return E_INVALIDARG;
-    UINT32 start = 0, total = 0;
+    UINT32 start = 0;
     for (UINT32 r = 0; r < ranges; r++) {
         UINT32 rlen = 0;
         tt_read_once(rlen, lens + r);
@@ -635,7 +632,6 @@ HRESULT snapshot_features(const DWRITE_TYPOGRAPHIC_FEATURES_ *const *features, c
             DWRITE_TYPOGRAPHIC_FEATURES_ tf;
             tt_read_once(tf, fp);
             if (tf.featureCount) {
-                if (tf.featureCount > DWRITE_MAX_FEATURES_TOTAL - total) return E_OUTOFMEMORY;
                 size_t arr_cb = 0;
                 if (!tf.features || !tt::checked_mul((size_t)tf.featureCount, sizeof(DWRITE_FONT_FEATURE_), &arr_cb) ||
                     !tt_mem_readable(tf.features, arr_cb))
@@ -647,7 +643,6 @@ HRESULT snapshot_features(const DWRITE_TYPOGRAPHIC_FEATURES_ *const *features, c
                     ShapeFeat sf = { ff.nameTag, ff.parameter, start, end };
                     if (!out_feats.append(&sf, sizeof sf)) return E_OUTOFMEMORY;
                 }
-                total += tf.featureCount;
             }
         }
         start = end;
@@ -697,77 +692,101 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
     {
         if (!src || !sink || !tt_probe_com_iface(src, 8, true) || !tt_probe_com_iface(sink, 7, true)) return E_INVALIDARG;
         if (!len) return S_OK;
-        tt::TryBuf tb;
-        HRESULT hr = dwrite_fetch_text(src, pos, len, tb);
-        if (FAILED(hr)) return hr;
-        const char16_t *t = (const char16_t *)tb.data();
-        UINT32 n = (UINT32)(tb.size() / sizeof(char16_t));
-        for (const ScriptRun &r : script_runs(t, n)) {
+        auto *tb = new (std::nothrow) tt::TryBuf();
+        if (!tb) return E_OUTOFMEMORY;
+        tt::UnwindUndo tb_undo(tb, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+        HRESULT hr = dwrite_fetch_text(src, pos, len, *tb);
+        if (FAILED(hr)) { tb_undo.end(); delete tb; return hr; }
+        auto *runs = new (std::nothrow) std::vector<ScriptRun>(
+            script_runs((const char16_t *)tb->data(), (UINT32)(tb->size() / sizeof(char16_t))));
+        tb_undo.end();
+        delete tb;
+        if (!runs) return E_OUTOFMEMORY;
+        tt::UnwindUndo runs_undo(runs, [](void *p) { delete static_cast<std::vector<ScriptRun> *>(p); });
+        for (const ScriptRun &r : *runs) {
             DWRITE_SCRIPT_ANALYSIS_ sa = { (UINT16)r.script, r.novisual ? 1 : 0 };
             { tt::CallOut app; hr = sink->SetScriptAnalysis(pos + r.start, r.len, &sa); }
-            if (FAILED(hr)) return hr;
+            if (FAILED(hr)) break;
         }
-        return S_OK;
+        runs_undo.end();
+        delete runs;
+        return hr;
     }
 
     HRESULT WINAPI AnalyzeBidi(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink *sink) override
     {
         if (!src || !sink || !tt_probe_com_iface(src, 8, true) || !tt_probe_com_iface(sink, 7, true)) return E_INVALIDARG;
         if (!len) return S_OK;
-        tt::TryBuf tb;
-        HRESULT hr = dwrite_fetch_text(src, pos, len, tb);
-        if (FAILED(hr)) return hr;
-        const char16_t *t = (const char16_t *)tb.data();
-        UINT32 n = (UINT32)(tb.size() / sizeof(char16_t));
-        if (!n) return S_OK;
+        auto *tb = new (std::nothrow) tt::TryBuf();
+        if (!tb) return E_OUTOFMEMORY;
+        tt::UnwindUndo tb_undo(tb, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+        HRESULT hr = dwrite_fetch_text(src, pos, len, *tb);
+        if (FAILED(hr)) { tb_undo.end(); delete tb; return hr; }
+        const char16_t *t = (const char16_t *)tb->data();
+        UINT32 n = (UINT32)(tb->size() / sizeof(char16_t));
+        if (!n) { tb_undo.end(); delete tb; return S_OK; }
+        if (n > (UINT32)INT32_MAX) { tb_undo.end(); delete tb; return E_OUTOFMEMORY; }
         /* RIGHT_TO_LEFT and BOTTOM_TO_TOP (1, 3) give an RTL paragraph (Win11 26100: explicit 1, Latin resolved 2) */
         UBiDiLevel para;
         { tt::CallOut app; para = src->GetParagraphReadingDirection() & 1; }
-        tt::guest_array<UINT8, 256> expl(n), res(n);
-        tt::guest_array<char16_t, 256> bt(n);
-        if (!expl.p || !res.p || !bt.p) return E_OUTOFMEMORY;
-        memset(res.p, para, n);
-        explicit_levels(t, n, para, expl.p);
+        size_t lv_bytes = 0, bt_bytes = 0;
+        if (!tt::checked_mul((size_t)n, 2u, &lv_bytes) || !tt::checked_mul((size_t)n, sizeof(char16_t), &bt_bytes)) {
+            tb_undo.end(); delete tb; return E_OUTOFMEMORY;
+        }
+        UINT8 *lv_buf = (UINT8 *)malloc(lv_bytes);
+        char16_t *bt = lv_buf ? (char16_t *)malloc(bt_bytes) : nullptr;
+        if (!lv_buf || !bt) { free(bt); free(lv_buf); tb_undo.end(); delete tb; return E_OUTOFMEMORY; }
+        UINT8 *expl = lv_buf;
+        UINT8 *res = lv_buf + n;
+        memset(res, para, n);
+        explicit_levels(t, n, para, expl);
         UErrorCode err = U_ZERO_ERROR;
         /* DirectWrite AnalyzeBidi uses UBA 5.2 (no UBA 6.3 isolates); neutralize LRI/RLI/FSI/PDI for ICU. */
-        memcpy(bt.p, t, (size_t)n * sizeof(char16_t));
-        for (UINT32 i = 0; i < n; i++) if (bt.p[i] >= 0x2066 && bt.p[i] <= 0x2069) bt.p[i] = 0x200B;
+        memcpy(bt, t, bt_bytes);
+        for (UINT32 i = 0; i < n; i++) if (bt[i] >= 0x2066 && bt[i] <= 0x2069) bt[i] = 0x200B;
         UBiDi *bidi = ubidi_openSized((int32_t)n, 0, &err);
-        if (U_SUCCESS(err)) ubidi_setPara(bidi, (const UChar *)bt.p, (int32_t)n, para, NULL, &err);
+        if (U_SUCCESS(err)) ubidi_setPara(bidi, (const UChar *)bt, (int32_t)n, para, NULL, &err);
         const UBiDiLevel *lv = U_SUCCESS(err) ? ubidi_getLevels(bidi, &err) : NULL;
-        if (U_SUCCESS(err) && lv) memcpy(res.p, lv, n);
+        if (U_SUCCESS(err) && lv) memcpy(res, lv, n);
         if (bidi) ubidi_close(bidi);
-        if (U_FAILURE(err)) return E_FAIL;
+        free(bt);
+        if (U_FAILURE(err)) { free(lv_buf); tb_undo.end(); delete tb; return E_FAIL; }
         /* DirectWrite resolves leading boundary-neutral chars (ZWNJ, LRE/PDF) to paragraph level rather than following run. */
         for (UINT32 i = 0; i < n; i++) {
             UCharDirection d = u_charDirection((UChar32)t[i]);
             if (d == U_BOUNDARY_NEUTRAL || d == U_LEFT_TO_RIGHT_EMBEDDING || d == U_RIGHT_TO_LEFT_EMBEDDING ||
                 d == U_LEFT_TO_RIGHT_OVERRIDE || d == U_RIGHT_TO_LEFT_OVERRIDE || d == U_POP_DIRECTIONAL_FORMAT) {
-                res.p[i] = para;
+                res[i] = para;
             } else break;
         }
         /* ICU's all-LTR fast path leaves res==0 inside even explicit embeddings (e.g. LRE "ab" PDF). */
         for (UINT32 i = 0; i < n; i++) {
-            if (expl.p[i] > para && res.p[i] < expl.p[i]) {
+            if (expl[i] > para && res[i] < expl[i]) {
                 UCharDirection d = u_charDirection((UChar32)t[i]);
                 if (d != U_LEFT_TO_RIGHT_EMBEDDING && d != U_RIGHT_TO_LEFT_EMBEDDING &&
                     d != U_LEFT_TO_RIGHT_OVERRIDE && d != U_RIGHT_TO_LEFT_OVERRIDE) {
                     if (d == U_POP_DIRECTIONAL_FORMAT) {
-                        if (i > 0 && res.p[i - 1] >= expl.p[i]) res.p[i] = expl.p[i];
-                    } else if (!(expl.p[i] & 1)) {
-                        res.p[i] = expl.p[i];
+                        if (i > 0 && res[i - 1] >= expl[i]) res[i] = expl[i];
+                    } else if (!(expl[i] & 1)) {
+                        res[i] = expl[i];
                     }
                 }
             }
         }
+        tb_undo.end();
+        delete tb;
+        tt::UnwindUndo lv_undo(lv_buf, free);
+        hr = S_OK;
         for (UINT32 i = 0; i < n;) {
             UINT32 j = i + 1;
-            while (j < n && expl.p[j] == expl.p[i] && res.p[j] == res.p[i]) j++;
-            { tt::CallOut app; hr = sink->SetBidiLevel(pos + i, j - i, expl.p[i], res.p[i]); }
-            if (FAILED(hr)) return hr;
+            while (j < n && expl[j] == expl[i] && res[j] == res[i]) j++;
+            { tt::CallOut app; hr = sink->SetBidiLevel(pos + i, j - i, expl[i], res[i]); }
+            if (FAILED(hr)) break;
             i = j;
         }
-        return S_OK;
+        lv_undo.end();
+        free(lv_buf);
+        return hr;
     }
 
     HRESULT WINAPI AnalyzeNumberSubstitution(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink *sink) override
@@ -775,18 +794,24 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         if (!src || !sink || !tt_probe_com_iface(src, 8, true) || !tt_probe_com_iface(sink, 7, true)) return E_INVALIDARG;
         if (!len) return S_OK;
         /* Windows reports only the ASCII digit runs whose digits the substitution replaces (as GetGlyphs would) */
-        tt::TryBuf tb;
-        HRESULT hr = dwrite_fetch_text(src, pos, len, tb);
-        if (FAILED(hr)) return hr;
-        const char16_t *t = (const char16_t *)tb.data();
-        UINT32 tn = (UINT32)(tb.size() / sizeof(char16_t));
-        for (const ScriptRun &r : script_runs(t, tn)) {
+        auto *tb = new (std::nothrow) tt::TryBuf();
+        if (!tb) return E_OUTOFMEMORY;
+        tt::UnwindUndo tb_undo(tb, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+        HRESULT hr = dwrite_fetch_text(src, pos, len, *tb);
+        if (FAILED(hr)) { tb_undo.end(); delete tb; return hr; }
+        const char16_t *t = (const char16_t *)tb->data();
+        UINT32 tn = (UINT32)(tb->size() / sizeof(char16_t));
+        auto *runs = new (std::nothrow) std::vector<ScriptRun>(script_runs(t, tn));
+        if (!runs) { tb_undo.end(); delete tb; return E_OUTOFMEMORY; }
+        tt::UnwindUndo runs_undo(runs, [](void *p) { delete static_cast<std::vector<ScriptRun> *>(p); });
+        hr = S_OK;
+        for (const ScriptRun &r : *runs) {
             for (UINT32 i = r.start, end = r.start + r.len; i < end;) {
                 if (t[i] < u'0' || t[i] > u'9') { i++; continue; }
                 UINT32 n = 0; IDWriteNumberSubstitution *s = NULL;
                 { tt::CallOut app; hr = src->GetNumberSubstitution(pos + i, &n, &s); }
-                if (FAILED(hr)) return hr;
-                if (s && !tt_probe_com_iface(s, 3, true)) return E_INVALIDARG;
+                if (FAILED(hr)) goto done;
+                if (s && !tt_probe_com_iface(s, 3, true)) { hr = E_INVALIDARG; goto done; }
                 UINT32 j = i + 1;
                 while (j < end && j - i < n && t[j] >= u'0' && t[j] <= u'9') j++;
                 if (s) {
@@ -795,27 +820,37 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
                     s_undo.end();
                     { tt::CallOut app; s->Release(); }
                 }
-                if (FAILED(hr)) return hr;
+                if (FAILED(hr)) goto done;
                 i = j;
             }
         }
-        return S_OK;
+    done:
+        runs_undo.end();
+        delete runs;
+        tb_undo.end();
+        delete tb;
+        return hr;
     }
 
     HRESULT WINAPI AnalyzeLineBreakpoints(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink *sink) override
     {
         if (!src || !sink || !tt_probe_com_iface(src, 8, true) || !tt_probe_com_iface(sink, 7, true)) return E_INVALIDARG;
         if (!len) return S_OK;
-        tt::TryBuf tb;
-        HRESULT hr = dwrite_fetch_text(src, pos, len, tb);
-        if (FAILED(hr)) return hr;
-        const char16_t *t = (const char16_t *)tb.data();
-        UINT32 n = (UINT32)(tb.size() / sizeof(char16_t));
-        if (!n) return S_OK;
+        auto *tb = new (std::nothrow) tt::TryBuf();
+        if (!tb) return E_OUTOFMEMORY;
+        tt::UnwindUndo tb_undo(tb, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+        HRESULT hr = dwrite_fetch_text(src, pos, len, *tb);
+        if (FAILED(hr)) { tb_undo.end(); delete tb; return hr; }
+        const char16_t *t = (const char16_t *)tb->data();
+        UINT32 n = (UINT32)(tb->size() / sizeof(char16_t));
+        if (!n) { tb_undo.end(); delete tb; return S_OK; }
+        if (n > (UINT32)INT32_MAX) { tb_undo.end(); delete tb; return E_OUTOFMEMORY; }
         size_t bp_bytes = 0;
-        if (!tt::checked_mul((size_t)n, sizeof(DWRITE_LINE_BREAKPOINT_), &bp_bytes)) return E_OUTOFMEMORY;
+        if (!tt::checked_mul((size_t)n, sizeof(DWRITE_LINE_BREAKPOINT_), &bp_bytes)) {
+            tb_undo.end(); delete tb; return E_OUTOFMEMORY;
+        }
         auto *bp = (DWRITE_LINE_BREAKPOINT_ *)tt_heap_alloc(bp_bytes, true);
-        if (!bp) return E_OUTOFMEMORY;
+        if (!bp) { tb_undo.end(); delete tb; return E_OUTOFMEMORY; }
         tt::UnwindUndo bp_undo(bp, tt_heap_free);
         for (UINT32 i = 0; i < n; i++) {
             UChar32 c = t[i];
@@ -827,16 +862,23 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
             bp[i].isWhitespace = u_hasBinaryProperty(c, UCHAR_WHITE_SPACE);   /* no-break spaces too (Win11) */
             bp[i].isSoftHyphen = c == 0xAD;
         }
-        std::string loc = icu_locale(locale_at(src, pos));
-        UErrorCode err = U_ZERO_ERROR;
-        UBreakIterator *bi = ubrk_open(UBRK_LINE, loc.c_str(), (const UChar *)t, (int32_t)n, &err);
-        if (U_FAILURE(err)) { bp_undo.end(); tt_heap_free(bp); return E_FAIL; }
-        for (int32_t b = ubrk_next(bi); b != UBRK_DONE; b = ubrk_next(bi)) {
-            int cond = ubrk_getRuleStatus(bi) >= UBRK_LINE_HARD ? DWRITE_BREAK_MUST : DWRITE_BREAK_CAN;
-            bp[b - 1].breakConditionAfter = cond;
-            if ((UINT32)b < n) bp[b].breakConditionBefore = cond;
+        {
+            std::string loc = icu_locale(locale_at(src, pos));
+            UErrorCode err = U_ZERO_ERROR;
+            UBreakIterator *bi = ubrk_open(UBRK_LINE, loc.c_str(), (const UChar *)t, (int32_t)n, &err);
+            if (U_FAILURE(err)) {
+                loc.clear(); loc.shrink_to_fit();
+                bp_undo.end(); tt_heap_free(bp);
+                tb_undo.end(); delete tb;
+                return E_FAIL;
+            }
+            for (int32_t b = ubrk_next(bi); b != UBRK_DONE; b = ubrk_next(bi)) {
+                int cond = ubrk_getRuleStatus(bi) >= UBRK_LINE_HARD ? DWRITE_BREAK_MUST : DWRITE_BREAK_CAN;
+                bp[b - 1].breakConditionAfter = cond;
+                if ((UINT32)b < n) bp[b].breakConditionBefore = cond;
+            }
+            ubrk_close(bi);
         }
-        ubrk_close(bi);
         /* Win11 DirectWrite uses pre-Unicode-13 LB30: (AL | HL | NU) x OP including East Asian OP (e.g. U+300C). */
         for (UINT32 i = 0; i + 1 < n; i++) {
             if (bp[i].breakConditionAfter != DWRITE_BREAK_CAN) continue;
@@ -847,6 +889,8 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
                 bp[i + 1].breakConditionBefore = DWRITE_BREAK_MAY_NOT;
             }
         }
+        tb_undo.end();
+        delete tb;
         /* Windows: an edge of the range with more text beyond it has no condition of its own */
         if (pos) bp[0].breakConditionBefore = DWRITE_BREAK_NEUTRAL;
         const WCHAR *more = NULL; UINT32 more_n = 0;

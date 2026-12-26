@@ -15,11 +15,14 @@
 #include "titania.h"
 #include "com.h"
 #include "d3dcompiler_int.h"
+#include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
+#include "util/unwind_undo.h"
 #include <new>
 #include <vector>
 #include <string>
@@ -110,7 +113,8 @@ static HRESULT create(IDXGIObject *adapter, UINT type, UINT flags, UINT level, U
     IDXGIFactory *factory = nullptr;
     HRESULT hr;
     if (adapter) {
-        { tt::AppCall app; hr = adapter->GetParent(IID_IDXGIFactory_, (void **)&factory); }
+        GUID iid_fac = IID_IDXGIFactory_;
+        { tt::AppCall app; hr = adapter->GetParent(iid_fac, (void **)&factory); }
         if (SUCCEEDED(hr)) tt::com_addref_safe(adapter);   /* the failure exit below releases only the factory */
     } else {
         auto cf = (create_factory_t)native("dxgi.dll", "CreateDXGIFactory");
@@ -129,7 +133,7 @@ static HRESULT create(IDXGIObject *adapter, UINT type, UINT flags, UINT level, U
     if (SUCCEEDED(hr) && v1) {
         tt::IUnknown *d1 = nullptr;
         if (!tt_probe_com_slots(dev, { 0 }, false)) hr = E_NOINTERFACE;
-        else { tt::AppCall app; hr = dev->QueryInterface(IID_ID3D10Device1_, (void **)&d1); }
+        else { GUID iid_dev1 = IID_ID3D10Device1_; tt::AppCall app; hr = dev->QueryInterface(iid_dev1, (void **)&d1); }
         tt::com_release_safe(dev);
         dev = d1;
     }
@@ -216,8 +220,9 @@ static const char *profile(const char *kind, void *dev)
     tt::IUnknown *d1 = nullptr;
     bool v41 = false;
     if (d3d10_vtable_ok(dev, 3)) {
+        GUID iid_dev1 = IID_ID3D10Device1_;
         tt::AppCall app;
-        v41 = SUCCEEDED(((tt::IUnknown *)dev)->QueryInterface(IID_ID3D10Device1_, (void **)&d1));
+        v41 = SUCCEEDED(((tt::IUnknown *)dev)->QueryInterface(iid_dev1, (void **)&d1));
     }
     if (d1) tt::com_release_safe(d1);
     static const char *names[2][3] = { { "vs_4_0", "ps_4_0", "gs_4_0" }, { "vs_4_1", "ps_4_1", "gs_4_1" } };
@@ -2043,8 +2048,7 @@ static bool eval_fxlc(const EffectImpl *fx, const FxBuf &blob, uint32_t out_regs
     if (cli4 && cli4_sz >= 4) {
         UINT lcnt = 0;
         memcpy(&lcnt, cli4, 4);
-        if (lcnt > 16384u) lcnt = 16384u;
-        if ((size_t)lcnt * 4u <= cli4_sz - 4u) {
+        if ((uint64_t)lcnt * 4u <= cli4_sz - 4u) {
             l_regs.resize(lcnt);
             if (lcnt) memcpy(l_regs.data(), cli4 + 4, (size_t)lcnt * 4u);
         }
@@ -2053,7 +2057,6 @@ static bool eval_fxlc(const EffectImpl *fx, const FxBuf &blob, uint32_t out_regs
         UINT nconst = 0, coff = 0;
         memcpy(&nconst, ctab + 12, 4);
         memcpy(&coff, ctab + 16, 4);
-        if (nconst > 512u) nconst = 512u;
         for (UINT i = 0; i < nconst && coff <= ctab_sz; i++) {
             uint64_t eoff = (uint64_t)coff + (uint64_t)i * 20u;
             if (eoff > ctab_sz || ctab_sz - eoff < 20u) break;
@@ -2067,7 +2070,6 @@ static bool eval_fxlc(const EffectImpl *fx, const FxBuf &blob, uint32_t out_regs
             while (nl < ctab_sz - noff && ctab[noff + nl]) nl++;
             std::string cname((const char *)(ctab + noff), nl);
             size_t need = ((size_t)ridx + rcnt) * 4u;
-            if (need > 65536u) continue;
             if (need > c_regs.size()) c_regs.resize(need, 0);
             for (auto *g : fx->globals) {
                 if (g->name != cname) continue;
@@ -2104,7 +2106,7 @@ static bool eval_fxlc(const EffectImpl *fx, const FxBuf &blob, uint32_t out_regs
 
     UINT nins = 0;
     memcpy(&nins, fxlc, 4);
-    if (nins > 4096u) return false;
+    if (nins > (fxlc_sz - 4u) / 8u) return false;
     size_t pos = 4;
     auto pull32 = [&](UINT &v) -> bool {
         if (pos > fxlc_sz || fxlc_sz - pos < 4) return false;
@@ -2412,49 +2414,60 @@ HRESULT WINAPI BlendView::GetBackingStore(UINT idx, void *out)
     memcpy(out, &dst, sizeof(dst));
     return S_OK;
 }
+static void d3d10_release_guest_unk(void *p) { tt::com_release_safe((tt::IUnknown *)p); }
+
 HRESULT WINAPI BlendView::GetBlendState(UINT idx, void **out)
 {
     if (!ok || !v->valid || !v->owner) return E_FAIL;
     if (!out || !user_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
+    EffectImpl *owner = v->owner;
     uint64_t pos64 = (uint64_t)v->state_base + idx;
-    if (pos64 >= v->owner->blend_descs.size()) return E_INVALIDARG;
+    if (pos64 >= owner->blend_descs.size()) return E_INVALIDARG;
     size_t pos = (size_t)pos64;
-    if (v->owner->d3d_blend_states.size() <= pos) v->owner->d3d_blend_states.resize(v->owner->blend_descs.size(), nullptr);
-    D3D10_BLEND_DESC1_ cur = v->owner->blend_descs[pos];
-    bool has_dyn = pos < v->owner->blend_dyn.size() && !v->owner->blend_dyn[pos].empty();
+    if (owner->d3d_blend_states.size() <= pos) owner->d3d_blend_states.resize(owner->blend_descs.size(), nullptr);
+    tt::CallRefs refs;
+    owner->AddRef();
+    refs.hold(static_cast<ID3D10Effect_ *>(owner));
+    D3D10_BLEND_DESC1_ cur = owner->blend_descs[pos];
+    bool has_dyn = pos < owner->blend_dyn.size() && !owner->blend_dyn[pos].empty();
     if (has_dyn) {
-        apply_blend_dyn(v->owner, pos, cur);
-        if (v->owner->d3d_blend_states[pos] && memcmp(&cur, &v->owner->blend_descs[pos], sizeof(cur)) != 0) {
-            void *old = v->owner->d3d_blend_states[pos];
-            v->owner->d3d_blend_states[pos] = nullptr;
+        apply_blend_dyn(owner, pos, cur);
+        bool changed = memcmp(&cur, &owner->blend_descs[pos], sizeof(cur)) != 0;
+        owner->blend_descs[pos] = cur;
+        if (changed && owner->d3d_blend_states[pos]) {
+            void *old = owner->d3d_blend_states[pos];
+            owner->d3d_blend_states[pos] = nullptr;
             tt::com_release_safe((tt::IUnknown *)old);
         }
-        v->owner->blend_descs[pos] = cur;
     }
-    if (!v->owner->d3d_blend_states[pos]) {
-        if (!v->owner->dev) return E_FAIL;
+    if (!owner->d3d_blend_states[pos]) {
+        if (!owner->dev) return E_FAIL;
         void *bs = nullptr;
         tt::IUnknown *dev1 = nullptr;
         HRESULT hr = E_FAIL;
         HRESULT qhr = E_NOINTERFACE;
-        if (v->owner->is_fx41 && tt_probe_com_slots(v->owner->dev, { 0 }, false)) {
+        if (owner->is_fx41 && tt_probe_com_slots(owner->dev, { 0 }, false)) {
+            GUID iid_dev1 = IID_ID3D10Device1_;
             tt::AppCall app;
-            qhr = v->owner->dev->QueryInterface(IID_ID3D10Device1_, (void **)&dev1);
+            qhr = owner->dev->QueryInterface(iid_dev1, (void **)&dev1);
         }
         if (SUCCEEDED(qhr) && dev1) {
+            refs.hold(dev1, d3d10_release_guest_unk);
             hr = dev_call_r<HRESULT>(dev1, 99 /* CreateBlendState1 */, (const void *)&cur, &bs);
-            tt::com_release_safe(dev1);
+            refs.undo(dev1);
         } else {
             D3D10_BLEND_DESC_ d0{};
             GetBackingStore(idx, &d0);
-            hr = dev_call_r<HRESULT>(v->owner->dev, 83 /* CreateBlendState */, (const void *)&d0, &bs);
+            hr = dev_call_r<HRESULT>(owner->dev, 83 /* CreateBlendState */, (const void *)&d0, &bs);
         }
         if (FAILED(hr) || !bs) return FAILED(hr) ? hr : E_FAIL;
-        v->owner->d3d_blend_states[pos] = bs;
+        void *prev = owner->d3d_blend_states[pos];
+        owner->d3d_blend_states[pos] = bs;
+        if (prev) tt::com_release_safe((tt::IUnknown *)prev);
     }
-    void *p = v->owner->d3d_blend_states[pos];
-    if (!tt::com_addref_safe((tt::IUnknown *)p)) return E_FAIL;
+    void *p = owner->d3d_blend_states[pos];
+    if (!p || !tt::com_addref_safe((tt::IUnknown *)p)) return E_FAIL;
     if (!user_writable(out, sizeof(*out)) || !tt_poke_copy(out, &p, sizeof(p))) {
         tt::com_release_safe((tt::IUnknown *)p);
         return E_INVALIDARG;
@@ -2469,29 +2482,37 @@ static HRESULT get_simple_state(EffectVarImpl *v, UINT idx, std::vector<Desc> &d
     if (!v || !v->valid || !v->owner) return E_FAIL;
     if (!out || !user_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
+    EffectImpl *owner = v->owner;
     uint64_t pos64 = (uint64_t)v->state_base + idx;
     if (pos64 >= descs.size()) return E_INVALIDARG;
     size_t pos = (size_t)pos64;
     if (cache.size() <= pos) cache.resize(descs.size(), nullptr);
+    tt::CallRefs refs;
+    owner->AddRef();
+    refs.hold(static_cast<ID3D10Effect_ *>(owner));
     if (pos < dyns.size() && !dyns[pos].empty()) {
         Desc cur = descs[pos];
-        apply_fn(v->owner, pos, cur);
-        if (cache[pos] && memcmp(&cur, &descs[pos], sizeof(cur)) != 0) {
+        apply_fn(owner, pos, cur);
+        bool changed = memcmp(&cur, &descs[pos], sizeof(cur)) != 0;
+        descs[pos] = cur;
+        if (changed && cache[pos]) {
             void *old = cache[pos];
             cache[pos] = nullptr;
             tt::com_release_safe((tt::IUnknown *)old);
         }
-        descs[pos] = cur;
     }
     if (!cache[pos]) {
-        if (!v->owner->dev) return E_FAIL;
+        if (!owner->dev) return E_FAIL;
+        Desc local_desc = descs[pos];
         void *obj = nullptr;
-        HRESULT hr = dev_call_r<HRESULT>(v->owner->dev, slot, (const void *)&descs[pos], &obj);
+        HRESULT hr = dev_call_r<HRESULT>(owner->dev, slot, (const void *)&local_desc, &obj);
         if (FAILED(hr) || !obj) return FAILED(hr) ? hr : E_FAIL;
+        void *prev = cache[pos];
         cache[pos] = obj;
+        if (prev) tt::com_release_safe((tt::IUnknown *)prev);
     }
     void *p = cache[pos];
-    if (!tt::com_addref_safe((tt::IUnknown *)p)) return E_FAIL;
+    if (!p || !tt::com_addref_safe((tt::IUnknown *)p)) return E_FAIL;
     if (!user_writable(out, sizeof(*out)) || !tt_poke_copy(out, &p, sizeof(p))) {
         tt::com_release_safe((tt::IUnknown *)p);
         return E_INVALIDARG;
@@ -2762,7 +2783,7 @@ static UINT map_fx10_obj_type(UINT ot)
 
 static EffectTypeImpl *parse_type(const FxReader &r, EffectImpl *fx, UINT off, int depth = 0)
 {
-    if (depth > 16 || fx->all_types.size() >= 16384u || off > r.unstruct_len || r.unstruct_len - off < 28) return nullptr;
+    if (depth > 16 || off > r.unstruct_len || r.unstruct_len - off < 28) return nullptr;
     UINT name_off = 0, base_ty = 0, elems = 0, total_sz = 0, stride = 0, packed_sz = 0;
     if (!r.rd32_u((uint64_t)off + 0u, name_off) || !r.rd32_u((uint64_t)off + 4u, base_ty) || !r.rd32_u((uint64_t)off + 8u, elems) ||
         !r.rd32_u((uint64_t)off + 12u, total_sz) || !r.rd32_u((uint64_t)off + 16u, stride) || !r.rd32_u((uint64_t)off + 20u, packed_sz))
@@ -2793,7 +2814,7 @@ static EffectTypeImpl *parse_type(const FxReader &r, EffectImpl *fx, UINT off, i
         ty->ty = map_fx10_obj_type(ot);
     } else if (base_ty == 3) { /* struct */
         UINT nmem = 0;
-        if (!r.rd32_u((uint64_t)off + 24u, nmem) || nmem > 4096u || r.unstruct_len - off < 28u + (size_t)nmem * 16u) return nullptr;
+        if (!r.rd32_u((uint64_t)off + 24u, nmem) || (uint64_t)nmem > (r.unstruct_len - off - 28u) / 16u) return nullptr;
         ty->cls = 5; /* D3D10_SVC_STRUCT */
         ty->ty = 0;
         uint64_t moff = (uint64_t)off + 28u;
@@ -2815,7 +2836,6 @@ static EffectTypeImpl *parse_type(const FxReader &r, EffectImpl *fx, UINT off, i
 
 static bool parse_annotations(FxReader &r, EffectImpl *fx, UINT count, std::vector<EffectVarImpl *> &out)
 {
-    if (count > 4096u) return false;
     for (UINT i = 0; i < count; i++) {
         UINT no = 0, to = 0;
         if (!r.rd32(no) || !r.rd32(to)) return false;
@@ -2828,7 +2848,6 @@ static bool parse_annotations(FxReader &r, EffectImpl *fx, UINT count, std::vect
         av->name = r.str_u(no);
         if (ty->cls == 4 && ty->ty == 4) { /* string */
             UINT cnt = std::max<UINT>(1u, ty->elements);
-            if (cnt > 4096u) return false;
             for (UINT k = 0; k < cnt; k++) {
                 UINT so = 0;
                 if (!r.rd32(so)) return false;
@@ -2837,7 +2856,7 @@ static bool parse_annotations(FxReader &r, EffectImpl *fx, UINT count, std::vect
         } else {
             UINT vo = 0;
             if (!r.rd32(vo)) return false;
-            if (ty->unpacked_size && ty->unpacked_size <= 0x100000u && vo <= r.unstruct_len && ty->unpacked_size <= r.unstruct_len - vo) {
+            if (ty->unpacked_size && vo <= r.unstruct_len && ty->unpacked_size <= r.unstruct_len - vo) {
                 if (!av->data.assign(r.unstruct + vo, ty->unpacked_size)) return false;
             }
         }
@@ -2899,9 +2918,8 @@ static void unpack_default_value(const EffectTypeImpl *ty, const BYTE *&src, con
 
 static void populate_var_children(EffectImpl *fx, EffectVarImpl *v, int depth = 0)
 {
-    if (depth > 8 || !v || !v->type || fx->all_vars.size() >= 65536u) return;
+    if (depth > 8 || !v || !v->type) return;
     if (v->type->elements > 0 && v->type->elements <= 256u) {
-        if (fx->all_types.size() >= 16384u) return;
         auto *elem_ty = new (std::nothrow) EffectTypeImpl(*v->type);
         if (elem_ty) {
             fx->all_types.push_back(elem_ty);
@@ -2914,7 +2932,7 @@ static void populate_var_children(EffectImpl *fx, EffectVarImpl *v, int depth = 
             } else {
                 elem_ty->unpacked_size = elem_ty->packed_size;
             }
-            for (UINT i = 0; i < v->type->elements && fx->all_vars.size() < 65536u; i++) {
+            for (UINT i = 0; i < v->type->elements; i++) {
                 auto *ev = new (std::nothrow) EffectVarImpl();
                 if (!ev) break;
                 fx->all_vars.push_back(ev);
@@ -2932,7 +2950,6 @@ static void populate_var_children(EffectImpl *fx, EffectVarImpl *v, int depth = 
         }
     } else if (v->type->cls == 5) { /* struct */
         for (const auto &tm : v->type->members) {
-            if (fx->all_vars.size() >= 65536u) break;
             auto *mv = new (std::nothrow) EffectVarImpl();
             if (!mv) break;
             fx->all_vars.push_back(mv);
@@ -2975,16 +2992,18 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
     UINT hdr_size = (is_fx41 || hdr[0] == 0xfeff1001u) ? 76u : 0u;
     if (!hdr_size || fx_size < hdr_size) return E_FAIL;
     UINT buf_count = hdr[1], obj_count = hdr[3], tech_count = hdr[7], unstruct_sz = hdr[8];
-    if (unstruct_sz > fx_size - hdr_size || buf_count > 4096u || obj_count > 4096u || tech_count > 4096u) return E_FAIL;
+    if (unstruct_sz > fx_size - hdr_size) return E_FAIL;
 
     UINT dev_fl = 0xa000u; /* D3D10_FEATURE_LEVEL_10_0 */
     if (dev) {
         if (!tt_probe_com_slots(dev, {}, true)) return E_INVALIDARG;
         tt::IUnknown *dev1 = nullptr;
         HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall app; qhr = ((tt::IUnknown *)dev)->QueryInterface(IID_ID3D10Device1_, (void **)&dev1); }
+        { GUID iid_dev1 = IID_ID3D10Device1_; tt::AppCall app; qhr = ((tt::IUnknown *)dev)->QueryInterface(iid_dev1, (void **)&dev1); }
         if (SUCCEEDED(qhr) && dev1) {
+            tt::UnwindUndo dev1_undo(dev1, d3d10_release_guest_unk);
             dev_fl = dev_call_r<UINT>(dev1, 100 /* GetFeatureLevel */);
+            dev1_undo.end();
             tt::com_release_safe(dev1);
         }
     }
@@ -3029,7 +3048,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
         if (!r.rd32(name_off) || !r.rd32(cb_sz) || !r.rd32(cb_flags) || !r.rd32(var_cnt) || !r.rd32(bind_pt) || !r.rd32(ann_cnt)) {
             fx->Release(); return E_FAIL;
         }
-        if (var_cnt > 4096u || cb_sz > UINT32_MAX - 15u) { fx->Release(); return E_FAIL; }
+        if (cb_sz > UINT32_MAX - 15u) { fx->Release(); return E_FAIL; }
         UINT alloc_sz = std::max<UINT>(16u, (cb_sz + 15u) & ~15u);
         auto *cb = new (std::nothrow) EffectVarImpl();
         auto *cb_ty = new (std::nothrow) EffectTypeImpl();
@@ -3096,14 +3115,12 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
         ov->bind_point = (obp != 0xffffffffu) ? obp : 0u;
         ov->flags = (obp != 0xffffffffu ? 4u : 0u);
         UINT cnt = std::max<UINT>(1u, oty->elements);
-        if (cnt > 4096u) break;
         bool skip_global = false;
         if (oty->ty == 4) { /* string */
             for (UINT k = 0; k < cnt; k++) { UINT so = 0; if (!r.rd32(so)) break; ov->strings.push_back(r.str_u(so)); }
         } else if (oty->ty == 15 || oty->ty == 16 || oty->ty == 21) { /* shader */
             ov->shader_base = (UINT)fx->shaders.size();
             for (UINT k = 0; k < cnt; k++) {
-                if (fx->shaders.size() >= 16384u) { fx->Release(); return E_OUTOFMEMORY; }
                 UINT bo = 0; if (!r.rd32(bo)) break;
                 FxShaderEntry se;
                 se.ty_code = oty->ty;
@@ -3126,7 +3143,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
             for (UINT k = 0; k < cnt; k++) {
                 D3D10_BLEND_DESC1_ bd = default_blend_desc1(is_fx41, indep_ok);
                 std::vector<FxDynAssign> dyns;
-                UINT nac = 0; if (!r.rd32(nac) || nac > 4096u) break;
+                UINT nac = 0; if (!r.rd32(nac)) break;
                 for (UINT a = 0; a < nac; a++) {
                     UINT prop = 0, aidx = 0, aty = 0, rhs = 0;
                     if (!r.rd32(prop) || !r.rd32(aidx) || !r.rd32(aty) || !r.rd32(rhs)) break;
@@ -3185,7 +3202,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
             for (UINT k = 0; k < cnt; k++) {
                 D3D10_DEPTH_STENCIL_DESC_ ds = default_ds_desc();
                 std::vector<FxDynAssign> dyns;
-                UINT nac = 0; if (!r.rd32(nac) || nac > 4096u) break;
+                UINT nac = 0; if (!r.rd32(nac)) break;
                 for (UINT a = 0; a < nac; a++) {
                     UINT prop = 0, aidx = 0, aty = 0, rhs = 0;
                     if (!r.rd32(prop) || !r.rd32(aidx) || !r.rd32(aty) || !r.rd32(rhs)) break;
@@ -3220,7 +3237,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
             for (UINT k = 0; k < cnt; k++) {
                 D3D10_RASTERIZER_DESC_ rs = default_rs_desc();
                 std::vector<FxDynAssign> dyns;
-                UINT nac = 0; if (!r.rd32(nac) || nac > 4096u) break;
+                UINT nac = 0; if (!r.rd32(nac)) break;
                 for (UINT a = 0; a < nac; a++) {
                     UINT prop = 0, aidx = 0, aty = 0, rhs = 0;
                     if (!r.rd32(prop) || !r.rd32(aidx) || !r.rd32(aty) || !r.rd32(rhs)) break;
@@ -3251,7 +3268,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
             for (UINT k = 0; k < cnt; k++) {
                 D3D10_SAMPLER_DESC_ ss = default_sampler_desc();
                 std::vector<FxDynAssign> dyns;
-                UINT nac = 0; if (!r.rd32(nac) || nac > 4096u) break;
+                UINT nac = 0; if (!r.rd32(nac)) break;
                 for (UINT a = 0; a < nac; a++) {
                     UINT prop = 0, aidx = 0, aty = 0, rhs = 0;
                     if (!r.rd32(prop) || !r.rd32(aidx) || !r.rd32(aty) || !r.rd32(rhs)) break;
@@ -3303,7 +3320,6 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
     /* 3. Techniques & passes */
     auto get_null_anon_shader = [&](int st, UINT ty_code) -> EffectVarImpl * {
         if (fx->null_anon_shader[st]) return fx->null_anon_shader[st];
-        if (fx->all_vars.size() >= 65536u || fx->all_types.size() >= 16384u) return nullptr;
         auto *av = new (std::nothrow) EffectVarImpl();
         auto *aty = new (std::nothrow) EffectTypeImpl();
         if (!av || !aty) { delete av; delete aty; return nullptr; }
@@ -3318,7 +3334,6 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
         return av;
     };
     auto make_anon_shader = [&](UINT ty_code, FxBuf blob, std::string so_decl) -> EffectVarImpl * {
-        if (fx->shaders.size() >= 16384u || fx->all_vars.size() >= 65536u || fx->all_types.size() >= 16384u) return nullptr;
         auto *av = new (std::nothrow) EffectVarImpl();
         auto *aty = new (std::nothrow) EffectTypeImpl();
         if (!av || !aty) { delete av; delete aty; return nullptr; }
@@ -3340,16 +3355,15 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
     };
     for (UINT t = 0; t < tech_count; t++) {
         UINT tno = 0, npass = 0, tac = 0;
-        if (!r.rd32(tno) || !r.rd32(npass) || !r.rd32(tac) || npass > 4096u) break;
+        if (!r.rd32(tno) || !r.rd32(npass) || !r.rd32(tac)) break;
         auto *tech = new (std::nothrow) EffectTechniqueImpl();
         if (!tech) { fx->Release(); return E_OUTOFMEMORY; }
         fx->all_techs.push_back(tech);
         tech->valid = true; tech->name = r.str_u(tno);
         if (!parse_annotations(r, fx, tac, tech->annotations)) break;
         for (UINT p = 0; p < npass; p++) {
-            if (fx->all_passes.size() >= 16384u) { fx->Release(); return E_OUTOFMEMORY; }
             UINT pno = 0, nassign = 0, pac = 0;
-            if (!r.rd32(pno) || !r.rd32(nassign) || !r.rd32(pac) || nassign > 4096u) break;
+            if (!r.rd32(pno) || !r.rd32(nassign) || !r.rd32(pac)) break;
             auto *pass = new (std::nothrow) EffectPassImpl();
             if (!pass) { fx->Release(); return E_OUTOFMEMORY; }
             fx->all_passes.push_back(pass);
@@ -3528,20 +3542,20 @@ static bool d3d10_compile_inputs_ok(const void *src, SIZE_T n, const char *file,
     /* a NULL source is D3DCompile's to answer (E_FAIL for size 0, D3DERR_INVALIDCALL otherwise: 26100 golden
      * p4.gfx.d3dcompiler.Compile.null_src) */
     if (src && (!n || !user_readable(src, n))) return false;
-    if (file && !tt_safe_cstrnlen(file, 32768, nullptr)) return false;
-    if (entry && !tt_safe_cstrnlen(entry, 4096, nullptr)) return false;
-    if (prof && !tt_safe_cstrnlen(prof, 256, nullptr)) return false;
+    size_t slen = 0;
+    if (file && !tt_peek_len(file, &slen)) return false;
+    if (entry && !tt_peek_len(entry, &slen)) return false;
+    if (prof && !tt_peek_len(prof, &slen)) return false;
     if (defs) {
         struct Macro_ { const char *name; const char *def; };
         const auto *m = (const Macro_ *)defs;
-        bool term = false;
-        for (size_t i = 0; i < 4096; i++) {
-            if (!user_readable(&m[i], sizeof(Macro_))) return false;
-            if (!m[i].name) { term = true; break; }
-            if (!tt_safe_cstrnlen(m[i].name, 4096, nullptr)) return false;
-            if (m[i].def && !tt_safe_cstrnlen(m[i].def, 65536, nullptr)) return false;
+        for (size_t i = 0;; i++) {
+            Macro_ cur{};
+            if (!tt_peek_copy(&cur, &m[i], sizeof(Macro_))) return false;
+            if (!cur.name) break;
+            if (!tt_peek_len(cur.name, &slen)) return false;
+            if (cur.def && !tt_peek_len(cur.def, &slen)) return false;
         }
-        if (!term) return false;
     }
     if (inc && inc != (void *)(uintptr_t)1 && !d3d10_vtable_ok(inc, 2)) return false;
     return true;

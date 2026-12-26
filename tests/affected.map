@@ -16237,3 +16237,13 @@ src/comdlg.cpp                       ^test_h18_oomgdi_1440\b
 src/shlwapi_com.cpp                  ^test_h18_oomgdi_1440\b
 src/shell32_ui.cpp                   ^test_h18_oomgdi_1440\b
 tests/test_h18_oomgdi_1440.c         ^test_h18_oomgdi_1440\b
+src/d3d10.cpp                        ^test_h18_gfxctl_1440\b
+src/dwrite_fontset.cpp               ^test_h18_gfxctl_1440\b
+src/dwrite_text.cpp                  ^test_h18_gfxctl_1440\b
+src/wic.cpp                          ^test_h18_gfxctl_1440\b
+src/wic_meta.cpp                     ^test_h18_gfxctl_1440\b
+src/comctl32.cpp                     ^test_h18_gfxctl_1440\b
+src/d2d1_list.cpp                    ^test_h18_gfxctl_1440\b
+src/d2d1_svg.cpp                     ^test_h18_gfxctl_1440\b
+src/directml.cpp                     ^test_h18_gfxctl_1440\b
+tests/test_h18_gfxctl_1440.c         ^test_h18_gfxctl_1440\b

@@ -9,6 +9,7 @@
 #include "util/call_refs.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/unwind_undo.h"
 #include <float.h>
 
@@ -136,17 +137,20 @@ HRESULT CommandList::glyphs(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, c
     /* the runs and their arrays in one block, the arrays by falling alignment */
     struct Block { DWRITE_GLYPH_RUN run; DWRITE_GLYPH_RUN_DESCRIPTION desc; };
     size_t n = run->glyphCount, chars = desc && desc->string ? desc->stringLength : 0, map = desc && desc->clusterMap ? desc->stringLength : 0, loc = 0;
-    if (n > (1u << 24) || chars > (1u << 24) || map > (1u << 24)) return E_OUTOFMEMORY;
     if (desc && desc->localeName) {
         size_t slen = 0;
-        if (!tt_safe_cwcsnlen(desc->localeName, 256, &slen)) return E_INVALIDARG;
+        if (!tt_peek_len(desc->localeName, &slen)) return E_INVALIDARG;
         loc = slen + 1;
     }
-    uint64_t size64 = (uint64_t)sizeof(Block)
-        + (uint64_t)n * (sizeof(DWRITE_GLYPH_OFFSET) + sizeof(FLOAT) + sizeof(UINT16))
-        + ((uint64_t)chars + map + loc) * sizeof(WCHAR);
-    if (size64 > SIZE_MAX) return E_OUTOFMEMORY;
-    uint8_t *raw = (uint8_t *)malloc((size_t)size64);
+    size_t per_glyph = sizeof(DWRITE_GLYPH_OFFSET) + sizeof(FLOAT) + sizeof(UINT16);
+    size_t glyph_bytes = 0, text_units = 0, text_bytes = 0, size_total = 0;
+    if (!tt::checked_mul(n, per_glyph, &glyph_bytes) ||
+        !tt::checked_add(chars, map, &text_units) || !tt::checked_add(text_units, loc, &text_units) ||
+        !tt::checked_mul(text_units, sizeof(WCHAR), &text_bytes) ||
+        !tt::checked_add(sizeof(Block), glyph_bytes, &size_total) ||
+        !tt::checked_add(size_total, text_bytes, &size_total))
+        return E_OUTOFMEMORY;
+    uint8_t *raw = (uint8_t *)malloc(size_total);
     if (!raw) return E_OUTOFMEMORY;
     uint8_t *p = raw;
     Block *k = (Block *)p;
@@ -397,7 +401,7 @@ static HRESULT sink_blend(ID2D1CommandSink *sink, UINT32 b, tt::CallRefs *refs)
     HRESULT hr;
     void *s = nullptr;
     auto qi_call = [&](const GUID &iid) {
-        if (refs) { tt::AppCall ac; return sink->QueryInterface(iid, &s); }
+        if (refs) { GUID local_iid = iid; tt::AppCall ac; return sink->QueryInterface(local_iid, &s); }
         return sink->QueryInterface(iid, &s);
     };
     if (b == D2D1_PRIMITIVE_BLEND_MAX) {
@@ -439,7 +443,7 @@ template <class S, size_t Slots, class F> static HRESULT sink_later(ID2D1Command
 {
     void *s = nullptr;
     HRESULT qhr;
-    if (refs) { tt::AppCall ac; qhr = k->QueryInterface(iid, &s); }
+    if (refs) { GUID local_iid = iid; tt::AppCall ac; qhr = k->QueryInterface(local_iid, &s); }
     else qhr = k->QueryInterface(iid, &s);
     if (FAILED(qhr) || !s) return S_OK;
     HRESULT hr;
@@ -457,9 +461,62 @@ template <class S, size_t Slots, class F> static HRESULT sink_later(ID2D1Command
     }
     return hr;
 }
+static HRESULT sink_glyphs_guest(ID2D1CommandSink *k, const ListOp &o)
+{
+    const auto *src_run = (const DWRITE_GLYPH_RUN *)o.o[0];
+    const auto *src_desc = (const DWRITE_GLYPH_RUN_DESCRIPTION *)o.o[1];
+    struct Block { DWRITE_GLYPH_RUN run; DWRITE_GLYPH_RUN_DESCRIPTION desc; };
+    size_t n = src_run->glyphCount;
+    size_t chars = (src_desc && src_desc->string) ? src_desc->stringLength : 0;
+    size_t map = (src_desc && src_desc->clusterMap) ? src_desc->stringLength : 0;
+    size_t loc = 0;
+    if (src_desc && src_desc->localeName) {
+        const WCHAR *s = src_desc->localeName;
+        while (s[loc]) loc++;
+        loc++;
+    }
+    size_t per_glyph = sizeof(DWRITE_GLYPH_OFFSET) + sizeof(FLOAT) + sizeof(UINT16);
+    size_t glyph_bytes = 0, text_units = 0, text_bytes = 0, total = 0;
+    if (!tt::checked_mul(n, per_glyph, &glyph_bytes) ||
+        !tt::checked_add(chars, map, &text_units) || !tt::checked_add(text_units, loc, &text_units) ||
+        !tt::checked_mul(text_units, sizeof(WCHAR), &text_bytes) ||
+        !tt::checked_add(sizeof(Block), glyph_bytes, &total) ||
+        !tt::checked_add(total, text_bytes, &total))
+        return E_OUTOFMEMORY;
+    uint8_t *raw = (uint8_t *)tt_heap_alloc(total, false);
+    if (!raw) return E_OUTOFMEMORY;
+    tt::UnwindUndo raw_undo(raw, tt_heap_free);
+    uint8_t *p = raw;
+    Block *bk = (Block *)p;
+    p += sizeof *bk;
+    auto stage = [&p](auto *&field, size_t count) {
+        if (!field) return;
+        size_t bytes = count * sizeof *field;
+        if (bytes) memcpy(p, field, bytes);
+        field = (decltype(+field))p;
+        p += bytes;
+    };
+    bk->run = *src_run;
+    stage(bk->run.glyphOffsets, n);
+    stage(bk->run.glyphAdvances, n);
+    stage(bk->run.glyphIndices, n);
+    if (src_desc) {
+        bk->desc = *src_desc;
+        stage(bk->desc.clusterMap, map);
+        stage(bk->desc.string, chars);
+        stage(bk->desc.localeName, loc);
+    }
+    HRESULT hr;
+    { tt::AppCall ac; hr = k->DrawGlyphRun(o.p[0], &bk->run, src_desc ? &bk->desc : nullptr, (ID2D1Brush *)o.o[2], o.u); }
+    raw_undo.end();
+    tt_heap_free(raw);
+    return hr;
+}
 static HRESULT sink_op(ID2D1CommandSink *k, const ListOp &o, tt::CallRefs *refs)
 {
-    const D2D1_RECT_F *r0 = o.has0 ? &o.r[0] : nullptr, *r1 = o.has1 ? &o.r[1] : nullptr;
+    D2D1_RECT_F sr0, sr1;
+    const D2D1_RECT_F *r0 = o.has0 ? (refs ? &(sr0 = o.r[0]) : &o.r[0]) : nullptr;
+    const D2D1_RECT_F *r1 = o.has1 ? (refs ? &(sr1 = o.r[1]) : &o.r[1]) : nullptr;
     auto *b1 = (ID2D1Brush *)o.o[1];
     auto *s2 = (ID2D1StrokeStyle *)o.o[2];
     switch (o.op) {
@@ -478,7 +535,23 @@ static HRESULT sink_op(ID2D1CommandSink *k, const ListOp &o, tt::CallRefs *refs)
         return sink_later<ID2D1CommandSink2, 32>(k, IID_ID2D1CommandSink2, refs, [&](ID2D1CommandSink2 *s) {
             return s->DrawGdiMetafile1((tt::IUnknown *)o.o[0], r0, r1);
         });
+    case ListOp::GLYPHS:
+        if (refs) return sink_glyphs_guest(k, o);
+        break;
     default: break;
+    }
+    D2D1_MATRIX_3X2_F sm;
+    D2D1_COLOR_F sc;
+    D2D1_POINT_2F sp0;
+    D2D1_MATRIX_4X4_F spersp;
+    D2D1_LAYER_PARAMETERS slp;
+    if (refs) {
+        if (o.op == ListOp::TRANSFORM) sm = o.m;
+        else if (o.op == ListOp::CLEAR) sc = o.c;
+        else if (o.op == ListOp::RECTANGLE || o.op == ListOp::FILL_RECTANGLE || o.op == ListOp::PUSH_CLIP) sr0 = o.r[0];
+        else if (o.op == ListOp::IMAGE || o.op == ListOp::GDI_METAFILE) sp0 = o.p[0];
+        else if (o.op == ListOp::BITMAP && o.o[1]) spersp = *(const D2D1_MATRIX_4X4_F *)o.o[1];
+        else if (o.op == ListOp::PUSH_LAYER) slp = *(const D2D1_LAYER_PARAMETERS *)o.o[0];
     }
     auto run_direct = [&]() -> HRESULT {
         switch (o.op) {
@@ -486,25 +559,25 @@ static HRESULT sink_op(ID2D1CommandSink *k, const ListOp &o, tt::CallRefs *refs)
         case ListOp::TEXT_AA: return k->SetTextAntialiasMode(o.u);
         case ListOp::TAGS: return k->SetTags(o.t[0], o.t[1]);
         case ListOp::PARAMS: return k->SetTextRenderingParams((IDWriteRenderingParams *)o.o[0]);
-        case ListOp::TRANSFORM: return k->SetTransform(&o.m);
+        case ListOp::TRANSFORM: return k->SetTransform(refs ? &sm : &o.m);
         case ListOp::UNIT: return k->SetUnitMode(o.u);
-        case ListOp::CLEAR: return k->Clear(&o.c);
+        case ListOp::CLEAR: return k->Clear(refs ? &sc : &o.c);
         case ListOp::GLYPHS: return k->DrawGlyphRun(o.p[0], (DWRITE_GLYPH_RUN *)o.o[0], (DWRITE_GLYPH_RUN_DESCRIPTION *)o.o[1], (ID2D1Brush *)o.o[2], o.u);
         case ListOp::LINE: return k->DrawLine(o.p[0], o.p[1], b1, o.f, s2);
         case ListOp::GEOMETRY: return k->DrawGeometry((ID2D1Geometry *)o.o[0], b1, o.f, s2);
-        case ListOp::RECTANGLE: return k->DrawRectangle(&o.r[0], b1, o.f, s2);
-        case ListOp::BITMAP: return k->DrawBitmap((ID2D1Bitmap *)o.o[0], r0, o.f, o.u, r1, (D2D1_MATRIX_4X4_F *)o.o[1]);
-        case ListOp::IMAGE: return k->DrawImage((ID2D1Image *)o.o[0], o.has0 ? &o.p[0] : nullptr, r1, o.u, o.u2);
+        case ListOp::RECTANGLE: return k->DrawRectangle(refs ? &sr0 : &o.r[0], b1, o.f, s2);
+        case ListOp::BITMAP: return k->DrawBitmap((ID2D1Bitmap *)o.o[0], r0, o.f, o.u, r1, o.o[1] ? (refs ? &spersp : (D2D1_MATRIX_4X4_F *)o.o[1]) : nullptr);
+        case ListOp::IMAGE: return k->DrawImage((ID2D1Image *)o.o[0], o.has0 ? (refs ? &sp0 : &o.p[0]) : nullptr, r1, o.u, o.u2);
         case ListOp::OPACITY_MASK: return k->FillOpacityMask((ID2D1Bitmap *)o.o[0], b1, r0, r1);
         case ListOp::MESH: return k->FillMesh((tt::IUnknown *)o.o[0], b1);
         case ListOp::FILL_GEOMETRY: return k->FillGeometry((ID2D1Geometry *)o.o[0], b1, (ID2D1Brush *)o.o[2]);
-        case ListOp::FILL_RECTANGLE: return k->FillRectangle(&o.r[0], b1);
-        case ListOp::PUSH_CLIP: return k->PushAxisAlignedClip(&o.r[0], o.u);
-        case ListOp::PUSH_LAYER: return k->PushLayer((D2D1_LAYER_PARAMETERS *)o.o[0], (ID2D1Layer *)o.o[1]);
+        case ListOp::FILL_RECTANGLE: return k->FillRectangle(refs ? &sr0 : &o.r[0], b1);
+        case ListOp::PUSH_CLIP: return k->PushAxisAlignedClip(refs ? &sr0 : &o.r[0], o.u);
+        case ListOp::PUSH_LAYER: return k->PushLayer(refs ? &slp : (D2D1_LAYER_PARAMETERS *)o.o[0], (ID2D1Layer *)o.o[1]);
         case ListOp::POP_CLIP: return k->PopAxisAlignedClip();
         case ListOp::POP_LAYER: return k->PopLayer();
         case ListOp::GDI_METAFILE:
-            return k->DrawGdiMetafile((tt::IUnknown *)o.o[0], o.has0 ? &o.p[0] : nullptr);
+            return k->DrawGdiMetafile((tt::IUnknown *)o.o[0], o.has0 ? (refs ? &sp0 : &o.p[0]) : nullptr);
         default: return D2DERR_INTERNAL_ERROR;
         }
     };

@@ -21,6 +21,8 @@
 #include <atomic>
 #include <climits>
 #include <new>
+#include <unistd.h>
+#include <unordered_map>
 #include <unordered_set>
 #include <wctype.h>
 
@@ -240,8 +242,6 @@ static std::u16string short_name(const GUID &g)
 
 /* ===================================================================== readers */
 static const GUID *find_reader_clsid(const GUID &fmt);
-
-static constexpr UINT kWicMaxMetaItems = 65536u;
 
 static IWICMetadataReader_ *as_reader(const PROPVARIANT &v)
 {
@@ -534,13 +534,12 @@ public:
         uint64_t start_pos = 0;
         { tt::AppCall app; (void)s->Seek(0, 1, &start_pos); }
         { tt::ScopedLock l(mu); load_pos = start_pos; }
-        /* Read from current stream position up to 16 MiB cap (untrusted input); keep buf_heap guarded across later AppCalls */
+        /* Read from current stream position into fallible buffer; keep buf_heap guarded across later AppCalls */
         auto *buf_heap = new (std::nothrow) tt::TryBuf();
         if (!buf_heap) return E_OUTOFMEMORY;
         tt::UnwindUndo buf_undo(buf_heap, [](void *p) { delete (tt::TryBuf *)p; });
         struct BufGuard { tt::TryBuf *p; tt::UnwindUndo &u; ~BufGuard() { u.end(); delete p; } } buf_guard{ buf_heap, buf_undo };
         BYTE tmp[4096];
-        constexpr size_t kMaxMetaBytes = 16u << 20;
         for (;;) {
             ULONG got = 0;
             HRESULT hr;
@@ -548,9 +547,8 @@ public:
             if (FAILED(hr)) return hr;
             if (!got) break;
             if (got > sizeof tmp) got = sizeof tmp;
-            size_t take = std::min<size_t>(got, kMaxMetaBytes - buf_heap->size());
-            if (!buf_heap->append(tmp, take)) return E_OUTOFMEMORY;
-            if (buf_heap->size() >= kMaxMetaBytes || hr == S_FALSE) break;
+            if (!buf_heap->append(tmp, got)) return E_OUTOFMEMORY;
+            if (hr == S_FALSE) break;
         }
         auto *fresh_heap = new (std::nothrow) std::vector<ItemRef *>();
         if (!fresh_heap) return E_OUTOFMEMORY;
@@ -726,7 +724,7 @@ public:
                 /* cur_off is now after our read; compute original offset = cur_off - n */
                 uint64_t orig_off = cur_off >= n ? cur_off - n : 0;
                 HRESULT zhr = E_FAIL;
-                if (orig_off > 0 && orig_off <= kMaxMetaBytes) {
+                if (orig_off > 0 && orig_off <= (uint64_t)INT64_MAX && orig_off <= SIZE_MAX) {
                     tt::AppCall app;
                     zhr = s->Seek(0, 0, &np);
                 }
@@ -737,9 +735,8 @@ public:
                         { tt::AppCall app; rhr = s->Read(tmp, sizeof tmp, &got); }
                         if (FAILED(rhr) || !got) break;
                         if (got > sizeof tmp) got = sizeof tmp;
-                        size_t take = std::min<size_t>(got, kMaxMetaBytes - full_heap->size());
-                        if (!full_heap->append(tmp, take)) return E_OUTOFMEMORY;
-                        if (full_heap->size() >= kMaxMetaBytes || rhr == S_FALSE) break;
+                        if (!full_heap->append(tmp, got)) return E_OUTOFMEMORY;
+                        if (rhr == S_FALSE) break;
                     }
                     { tt::AppCall app; (void)s->Seek((int64_t)cur_off, 0, &np); }
                 }
@@ -971,7 +968,6 @@ public:
                     ref_undo.end(); ref->release();
                     k++; continue;
                 }
-                if (tried->size() >= kWicMaxMetaItems) { ref_undo.end(); ref->release(); break; }
                 tried->push_back(unk);
                 if (IWICMetadataReader_ *sub = as_reader(ref->it.value)) {
                     tt::UnwindUndo sub_undo(sub, [](void *p) { tt::com_release_safe((IWICMetadataReader_ *)p); });
@@ -1200,7 +1196,6 @@ public:
                     ref_undo.end(); ref->release();
                     k++; continue;
                 }
-                if (tried->size() >= kWicMaxMetaItems) { ref_undo.end(); ref->release(); break; }
                 tried->push_back(unk);
                 bool match = false;
                 if (IWICMetadataReader_ *sub = as_reader(ref->it.value)) {
@@ -1596,6 +1591,19 @@ static std::unordered_set<const void *> live_wic_qrs;
 static pthread_mutex_t wic_qw_live_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<const void *> live_wic_qws;
 
+static bool wic_meta_count_fits_ram(UINT cnt, size_t elem_sz)
+{
+    size_t est = 0;
+    if (cnt == 0) return true;
+    if (!tt::checked_mul((size_t)cnt, elem_sz, &est)) return false;
+    if (cnt > 1024u) {
+        long pages = sysconf(_SC_PHYS_PAGES), psize = sysconf(_SC_PAGE_SIZE);
+        uint64_t phys = (pages > 0 && psize > 0) ? (uint64_t)pages * (uint64_t)psize : 0;
+        if (phys && (uint64_t)est > phys) return false;
+    }
+    return true;
+}
+
 class QueryReader final : public tt::Com<QueryReader, IWICMetadataQueryReader_> {
     LONG own_refs_ = 1;
 public:
@@ -1672,7 +1680,7 @@ public:
             UINT cnt = 0;
             HRESULT chr;
             { tt::AppCall app; chr = block_reader->GetCount(&cnt); }
-            if (SUCCEEDED(chr) && cnt <= kWicMaxMetaItems) {
+            if (SUCCEEDED(chr) && wic_meta_count_fits_ram(cnt, sizeof(ItemRef))) {
                 for (UINT i = 0; i < cnt; i++) {
                     IWICMetadataReader_ *r = nullptr;
                     HRESULT rhr;
@@ -1921,8 +1929,7 @@ public:
             UINT n = 0;
             HRESULT chr;
             { tt::AppCall app; chr = r->GetCount(&n); }
-            if (SUCCEEDED(chr)) {
-                if (n > kWicMaxMetaItems) { en_undo.end(); en->Release(); (void)tt_poke(e, (IEnumString_ *)nullptr); return E_OUTOFMEMORY; }
+            if (SUCCEEDED(chr) && wic_meta_count_fits_ram(n, sizeof(ItemRef))) {
                 for (UINT i = 0; i < n; i++) {
                     PROPVARIANT id, v; memset(&id, 0, sizeof id); memset(&v, 0, sizeof v);
                     HRESULT vhr;
@@ -2161,7 +2168,7 @@ public:
         UINT cnt = 0;
         HRESULT chr;
         { tt::AppCall app; chr = block_writer->GetCount(&cnt); }
-        if (FAILED(chr) || cnt > kWicMaxMetaItems) return nullptr;
+        if (FAILED(chr) || !wic_meta_count_fits_ram(cnt, sizeof(ItemRef))) return nullptr;
         int k = 0;
         for (UINT i = 0; i < cnt; i++) {
             IWICMetadataWriter_ *w = nullptr;
@@ -2183,7 +2190,7 @@ public:
         UINT cnt = 0;
         HRESULT chr;
         { tt::AppCall app; chr = parent->GetCount(&cnt); }
-        if (FAILED(chr) || cnt > kWicMaxMetaItems) return nullptr;
+        if (FAILED(chr) || !wic_meta_count_fits_ram(cnt, sizeof(ItemRef))) return nullptr;
         int k = 0;
         for (UINT i = 0; i < cnt; i++) {
             PROPVARIANT iv = {};
@@ -2322,7 +2329,7 @@ public:
         if (nested_reader) {
             IWICMetadataWriter_ *cur = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = nested_reader->QueryInterface(IID_IWICMetadataWriter, (void **)&cur); }
+            { GUID iid_mw = IID_IWICMetadataWriter; tt::AppCall app; qhr = nested_reader->QueryInterface(iid_mw, (void **)&cur); }
             if (qhr != S_OK || !cur)
                 return WINCODEC_ERR_UNSUPPORTEDOPERATION;
             if (!tt_probe_com_slots(cur, { 3, 5, 6, 7, 9, 11 })) { tt::com_release_safe(cur); return E_INVALIDARG; }
@@ -2398,7 +2405,7 @@ public:
             if (*p != '/') return WINCODEC_ERR_PROPERTYNOTSUPPORTED;
             IWICMetadataWriter_ *cur = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = nested_reader->QueryInterface(IID_IWICMetadataWriter, (void **)&cur); }
+            { GUID iid_mw = IID_IWICMetadataWriter; tt::AppCall app; qhr = nested_reader->QueryInterface(iid_mw, (void **)&cur); }
             if (qhr != S_OK || !cur)
                 return WINCODEC_ERR_UNSUPPORTEDOPERATION;
             if (!tt_probe_com_slots(cur, { 3, 5, 6, 7, 9, 11 })) { tt::com_release_safe(cur); return E_INVALIDARG; }
@@ -2485,18 +2492,13 @@ bool wic_query_writer_items(IWICMetadataQueryWriter_ *w, std::vector<std::pair<s
 static uint16_t g16(const BYTE *p, bool le) { return le ? (uint16_t)(p[0] | p[1] << 8) : (uint16_t)(p[0] << 8 | p[1]); }
 static uint32_t g32(const BYTE *p, bool le) { return le ? (uint32_t)(p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24) : ((uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]); }
 
-struct ifd_budget {
-    size_t bytes_left;
-    size_t items_left;
-};
-
-static IWICMetadataReader_ *parse_ifd(const BYTE *t, size_t n, size_t off, bool le, const GUID &fmt, int depth, ifd_budget &budget, IStream_ *src_stream = nullptr, DWORD opts = 0)
+static IWICMetadataReader_ *parse_ifd(const BYTE *t, size_t n, size_t off, bool le, const GUID &fmt, int depth, IStream_ *src_stream = nullptr, DWORD opts = 0)
 {
     std::vector<wic_item> items;
     if (depth < 4 && off <= n && n - off >= 2) {
         unsigned count = g16(t + off, le);
         size_t max_cnt = std::min<size_t>(count, (n - off - 2) / 12);
-        for (size_t i = 0; i < max_cnt && budget.items_left > 0; i++) {
+        for (size_t i = 0; i < max_cnt; i++) {
             const BYTE *e = t + off + 2 + 12 * i;
             uint16_t tag = g16(e, le), type = g16(e + 2, le);
             uint32_t cnt = g32(e + 4, le);
@@ -2513,9 +2515,8 @@ static IWICMetadataReader_ *parse_ifd(const BYTE *t, size_t n, size_t off, bool 
             it.id = wic_pv_ui(VT_UI2, tag);
             if ((tag == 34665 || tag == 34853 || tag == 40965) && (type == 4 || type == 13)) {
                 const GUID &sub = tag == 34665 ? GUID_MetadataFormatExif : tag == 34853 ? GUID_MetadataFormatGps : GUID_MetadataFormatInterop;
-                budget.items_left--;
                 uint32_t sub_off = g32(d, le);
-                IWICMetadataReader_ *sub_r = parse_ifd(t, n, sub_off, le, sub, depth + 1, budget, src_stream, opts);
+                IWICMetadataReader_ *sub_r = parse_ifd(t, n, sub_off, le, sub, depth + 1, src_stream, opts);
                 if (!sub_r) continue;
                 if (src_stream && !(opts & 0x00000004u)) {
                     IWICStream_ *sub_stm = nullptr;
@@ -2538,12 +2539,8 @@ static IWICMetadataReader_ *parse_ifd(const BYTE *t, size_t n, size_t off, bool 
             case 2: {
                 size_t l = cnt;
                 while (l && !d[l - 1]) l--;
-                size_t cost = l + 1;
-                if (cost > budget.bytes_left) continue;
                 it.value = wic_pv_str((const char *)d, l);
                 if (it.value.vt == VT_EMPTY) break;
-                budget.bytes_left -= cost;
-                budget.items_left--;
                 items.push_back(it);
                 continue;
             }
@@ -2552,11 +2549,8 @@ static IWICMetadataReader_ *parse_ifd(const BYTE *t, size_t n, size_t off, bool 
             case 5: vt = VT_UI8; break;
             case 6: vt = VT_I1; break;
             case 7: {
-                if (cnt > budget.bytes_left) continue;
                 it.value = wic_pv_blob(VT_BLOB, d, cnt);
                 if (it.value.vt == VT_EMPTY) break;
-                budget.bytes_left -= cnt;
-                budget.items_left--;
                 items.push_back(it);
                 continue;
             }
@@ -2582,16 +2576,13 @@ static IWICMetadataReader_ *parse_ifd(const BYTE *t, size_t n, size_t off, bool 
                 it.value = wic_pv_ui(vt, elem(0));
             } else {
                 size_t es = sizes[type];
-                if (bytes > budget.bytes_left) continue;
                 BYTE *raw = (BYTE *)co_alloc((size_t)bytes);
                 if (!raw) break;
                 for (uint32_t k = 0; k < cnt; k++) { uint64_t v = elem(k); memcpy(raw + (size_t)k * es, &v, es); }
                 it.value.vt = (USHORT)(VT_VECTOR | vt);
                 it.value.blob.cbSize = cnt;
                 it.value.blob.pBlobData = raw;
-                budget.bytes_left -= (size_t)bytes;
             }
-            budget.items_left--;
             items.push_back(it);
         }
     }
@@ -2600,10 +2591,7 @@ static IWICMetadataReader_ *parse_ifd(const BYTE *t, size_t n, size_t off, bool 
 
 static IWICMetadataReader_ *wic_parse_ifd_ex(const BYTE *tiff, size_t n, size_t off, bool le, const GUID &fmt, IStream_ *src_stream, DWORD opts)
 {
-    constexpr size_t MAX_META_BYTES = 32u << 20;
-    size_t byte_cap = n < (MAX_META_BYTES - 65536) / 4 ? n * 4 + 65536 : MAX_META_BYTES;
-    ifd_budget budget{ byte_cap, 8192 };
-    return parse_ifd(tiff, n, off, le, fmt, 0, budget, src_stream, opts);
+    return parse_ifd(tiff, n, off, le, fmt, 0, src_stream, opts);
 }
 
 IWICMetadataReader_ *wic_parse_ifd(const BYTE *tiff, size_t n, size_t off, bool le, const GUID &fmt)
@@ -2963,11 +2951,13 @@ void wic_enum_metadata_handlers(DWORD types, std::vector<tt::IUnknown *> &items)
 
 HRESULT wic_create_metadata_reader(const GUID *fmt, const GUID *vendor, DWORD opts, IStream_ *s, IWICMetadataReader_ **out)
 {
-    if (!fmt || !out) return E_INVALIDARG;
+    if (!fmt || !out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
+    GUID fg{};
+    if (!tt_peek_copy(&fg, fmt, sizeof(fg))) return E_INVALIDARG;
     const MetaHandlerDef *found = nullptr;
     for (const auto &h : meta_handlers)
-        if (!h.writer && *h.fmt == *fmt) { found = &h; break; }
+        if (!h.writer && *h.fmt == fg) { found = &h; break; }
     if (!found) {
         if (opts & WICMetadataCreationFailUnknown) return WINCODEC_ERR_COMPONENTNOTFOUND;
         found = &meta_handlers[0];   /* CLSID_WICUnknownMetadataReader */
@@ -2975,10 +2965,12 @@ HRESULT wic_create_metadata_reader(const GUID *fmt, const GUID *vendor, DWORD op
     MetaReader *r = make_handler(found);
     if (!r) return E_OUTOFMEMORY;
     if (s) {
+        tt::UnwindUndo r_undo(r, [](void *p) { ((MetaReader *)p)->Release(); });
         HRESULT hr = r->load_stream(s, vendor, opts & 0xffffu);
+        r_undo.end();
         if (FAILED(hr)) { r->Release(); return hr; }
     }
-    *out = r;
+    if (!tt_poke(out, static_cast<IWICMetadataReader_ *>(r))) { r->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -3019,9 +3011,11 @@ HRESULT wic_create_metadata_reader_from_container(const GUID *container, const G
     }
     MetaReader *r = make_handler(found);
     if (!r) return E_OUTOFMEMORY;
+    tt::UnwindUndo r_undo(r, [](void *p) { ((MetaReader *)p)->Release(); });
     HRESULT hr = r->load_stream(s, vendor, opts & 0xffffu);
+    r_undo.end();
     if (FAILED(hr)) { r->Release(); return hr; }
-    *out = r;
+    if (!tt_poke(out, static_cast<IWICMetadataReader_ *>(r))) { r->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -3044,11 +3038,15 @@ HRESULT wic_create_metadata_writer(const GUID *fmt, const GUID *vendor, DWORD op
     return S_OK;
 }
 
-static HRESULT wic_create_metadata_writer_from_reader_depth(IWICMetadataReader_ *r, const GUID *vendor, int depth, size_t *budget, IWICMetadataWriter_ **out)
+static HRESULT wic_create_metadata_writer_from_reader_depth(IWICMetadataReader_ *r, const GUID *vendor, int depth, size_t *budget, IWICMetadataReader_ **ancestors, IWICMetadataWriter_ **out)
 {
     if (!tt_probe_com_slots(r, { 3, 5, 6 }) || !out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     if (vendor && !tt_mem_readable(vendor, sizeof(*vendor))) return E_INVALIDARG;
     *out = nullptr;
+    for (int a = 0; a < depth; a++) {
+        if (ancestors[a] == r) return E_OUTOFMEMORY;
+    }
+    ancestors[depth] = r;
     GUID fmt = {};
     HRESULT hr;
     { tt::AppCall app; hr = r->GetMetadataFormat(&fmt); }
@@ -3103,7 +3101,15 @@ static HRESULT wic_create_metadata_writer_from_reader_depth(IWICMetadataReader_ 
     HRESULT chr;
     { tt::AppCall app; chr = r->GetCount(&cnt); }
     if (SUCCEEDED(chr)) {
-        if (cnt > *budget) { w_undo.end(); w->Release(); return E_OUTOFMEMORY; }
+        if (budget && cnt > *budget) { w_undo.end(); w->Release(); return E_OUTOFMEMORY; }
+        if (!wic_meta_count_fits_ram(cnt, sizeof(ItemRef))) {
+            w_undo.end(); w->Release(); return E_OUTOFMEMORY;
+        }
+        if (cnt > 1024u) {
+            void *probe = malloc((size_t)cnt * sizeof(ItemRef));
+            if (!probe) { w_undo.end(); w->Release(); return E_OUTOFMEMORY; }
+            free(probe);
+        }
         struct PvTriple { PROPVARIANT sc, id, val; };
         auto clear_one = [](PROPVARIANT &v) { PROPVARIANT tmp = v; memset(&v, 0, sizeof v); wic_pv_clear(&tmp); };
         PvTriple *pvs = static_cast<PvTriple *>(tt_heap_alloc(sizeof(PvTriple), true));
@@ -3114,27 +3120,35 @@ static HRESULT wic_create_metadata_writer_from_reader_depth(IWICMetadataReader_ 
             tt_heap_free(t);
             wic_pv_clear(&tmp.sc); wic_pv_clear(&tmp.id); wic_pv_clear(&tmp.val);
         });
+        bool fast_ifd_ui = (mr->fmt == GUID_MetadataFormatIfd || mr->fmt == GUID_MetadataFormatExif ||
+                            mr->fmt == GUID_MetadataFormatGps || mr->fmt == GUID_MetadataFormatInterop);
+        auto *idx_map = fast_ifd_ui ? new (std::nothrow) std::unordered_map<uint64_t, size_t>() : nullptr;
+        tt::UnwindUndo map_undo(idx_map, [](void *x) { delete static_cast<std::unordered_map<uint64_t, size_t> *>(x); });
         for (UINT i = 0; i < cnt; i++) {
-            if (*budget == 0) {
-                pv_undo.end(); tt_heap_free(pvs);
-                w_undo.end(); w->Release();
-                return E_OUTOFMEMORY;
+            if (budget) {
+                if (*budget == 0) {
+                    map_undo.end(); delete idx_map;
+                    pv_undo.end(); tt_heap_free(pvs);
+                    w_undo.end(); w->Release();
+                    return E_OUTOFMEMORY;
+                }
+                (*budget)--;
             }
-            (*budget)--;
             memset(pvs, 0, sizeof *pvs);
             HRESULT vhr;
             { tt::AppCall app; vhr = r->GetValueByIndex(i, &pvs->sc, &pvs->id, &pvs->val); }
             if (SUCCEEDED(vhr)) {
-                if (depth < 16) {
+                if (depth + 1 < 16) {
                     if (IWICMetadataReader_ *sub_r = as_reader(pvs->val)) {
                         tt::UnwindUndo sub_r_undo(sub_r, [](void *x) { tt::com_release_safe((IWICMetadataReader_ *)x); });
                         IWICMetadataWriter_ *sub_w = nullptr;
-                        HRESULT shr = wic_create_metadata_writer_from_reader_depth(sub_r, vendor, depth + 1, budget, &sub_w);
+                        HRESULT shr = wic_create_metadata_writer_from_reader_depth(sub_r, vendor, depth + 1, budget, ancestors, &sub_w);
                         if (shr == E_OUTOFMEMORY) {
                             if (sub_w) sub_w->Release();
                             sub_r_undo.end();
                             tt::com_release_safe(sub_r);
                             clear_one(pvs->sc); clear_one(pvs->id); clear_one(pvs->val);
+                            map_undo.end(); delete idx_map;
                             pv_undo.end(); tt_heap_free(pvs);
                             w_undo.end(); w->Release();
                             return E_OUTOFMEMORY;
@@ -3150,10 +3164,38 @@ static HRESULT wic_create_metadata_writer_from_reader_depth(IWICMetadataReader_ 
                         tt::com_release_safe(sub_r);
                     }
                 }
-                w->SetValue(&pvs->sc, &pvs->id, &pvs->val);
+                if (idx_map && (pvs->id.vt == VT_UI2 || pvs->id.vt == VT_UI4)) {
+                    uint64_t k = ((uint64_t)pvs->id.vt << 32) | (pvs->id.vt == VT_UI2 ? (pvs->id.uhVal & 0xffffu) : (pvs->id.uhVal & 0xffffffffu));
+                    PROPVARIANT cs = {}, ci = {}, cv = {};
+                    HRESULT chr2 = wic_pv_copy(&ci, &pvs->id);
+                    if (SUCCEEDED(chr2)) chr2 = wic_pv_copy(&cv, &pvs->val);
+                    if (SUCCEEDED(chr2)) {
+                        ItemRef *nr = new (std::nothrow) ItemRef({ cs, ci, cv });
+                        if (nr) {
+                            auto it = idx_map->find(k);
+                            if (it != idx_map->end()) {
+                                ItemRef *old = mr->items[it->second];
+                                mr->items[it->second] = nr;
+                                if (old) old->release();
+                            } else {
+                                (*idx_map)[k] = mr->items.size();
+                                mr->items.push_back(nr);
+                            }
+                            mr->items_gen++;
+                        } else {
+                            wic_pv_clear(&ci); wic_pv_clear(&cv);
+                        }
+                    } else {
+                        wic_pv_clear(&ci); wic_pv_clear(&cv);
+                    }
+                } else {
+                    w->SetValue(&pvs->sc, &pvs->id, &pvs->val);
+                }
                 clear_one(pvs->sc); clear_one(pvs->id); clear_one(pvs->val);
             }
         }
+        map_undo.end();
+        delete idx_map;
         pv_undo.end();
         tt_heap_free(pvs);
     }
@@ -3164,14 +3206,14 @@ static HRESULT wic_create_metadata_writer_from_reader_depth(IWICMetadataReader_ 
 
 HRESULT wic_create_metadata_writer_from_reader_budgeted(IWICMetadataReader_ *r, const GUID *vendor, size_t *budget, IWICMetadataWriter_ **out)
 {
-    size_t local = kWicMaxMetaItems;
-    return wic_create_metadata_writer_from_reader_depth(r, vendor, 0, budget ? budget : &local, out);
+    IWICMetadataReader_ *ancestors[16] = {};
+    return wic_create_metadata_writer_from_reader_depth(r, vendor, 0, budget, ancestors, out);
 }
 
 HRESULT wic_create_metadata_writer_from_reader(IWICMetadataReader_ *r, const GUID *vendor, IWICMetadataWriter_ **out)
 {
-    size_t budget = kWicMaxMetaItems;
-    return wic_create_metadata_writer_from_reader_depth(r, vendor, 0, &budget, out);
+    IWICMetadataReader_ *ancestors[16] = {};
+    return wic_create_metadata_writer_from_reader_depth(r, vendor, 0, nullptr, ancestors, out);
 }
 
 HRESULT wic_create_query_writer_for_format(const GUID *fmt, const GUID *vendor, IWICMetadataQueryWriter_ **out)

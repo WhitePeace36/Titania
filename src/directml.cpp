@@ -974,12 +974,14 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
         memcpy(&c, d, sizeof(c));
         TensorInfo in, out;
         if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
-        if (c.ChannelCount > 65536u) return false;
         if (c.ChannelCount > 0 && c.Bias) {
             if (in.sizes.size() >= 2 && c.ChannelCount > in.sizes[1]) return false;
-            if (!tt_probe_read_array(c.Bias, c.ChannelCount, sizeof(float))) return false;
-            spec->channel_bias.resize(c.ChannelCount);
-            memcpy(spec->channel_bias.data(), c.Bias, c.ChannelCount * sizeof(float));
+            size_t cb = 0;
+            if (!tt::checked_mul((size_t)c.ChannelCount, sizeof(float), &cb) || !tt_probe_read_array(c.Bias, c.ChannelCount, sizeof(float)))
+                return false;
+            std::unique_ptr<float[]> tmp(new (std::nothrow) float[c.ChannelCount]);
+            if (!tmp || !tt_peek_copy(tmp.get(), c.Bias, cb)) return false;
+            spec->channel_bias.assign(tmp.get(), tmp.get() + c.ChannelCount);
         }
         spec->scale = c.Scale;
         spec->inputs.push_back(std::move(in));
@@ -1512,19 +1514,28 @@ public:
         return ret;
     }
 
-    static constexpr UINT32 kMaxOperatorCount = 65536u;
-
     HRESULT WINAPI Reset(UINT32 operatorCount, IDMLCompiledOperator *const *operators) override
     {
         if (operatorCount > 0 && (!operators || !tt_probe_read_array(operators, operatorCount, sizeof(void *))))
             return E_INVALIDARG;
-        if (operatorCount > kMaxOperatorCount) return E_OUTOFMEMORY;
+        size_t ptr_cb = 0;
+        if (operatorCount > 0 && !tt::checked_mul((size_t)operatorCount, sizeof(void *), &ptr_cb))
+            return E_OUTOFMEMORY;
+        std::unique_ptr<IDMLCompiledOperator *[]> snap(operatorCount ? new (std::nothrow) IDMLCompiledOperator *[operatorCount] : nullptr);
+        if (operatorCount > 0 && !snap) return E_OUTOFMEMORY;
+        if (operatorCount > 0 && !tt_peek_copy(snap.get(), operators, ptr_cb)) return E_INVALIDARG;
         std::vector<tt::ComPtr<DmlCompiledOperator>> next;
-        next.reserve(std::min<UINT32>(operatorCount, 256u));
+        if (operatorCount > 0) {
+            size_t vec_cb = 0;
+            if (!tt::checked_mul((size_t)operatorCount, sizeof(tt::ComPtr<DmlCompiledOperator>), &vec_cb))
+                return E_OUTOFMEMORY;
+            void *probe = malloc(vec_cb);
+            if (!probe) return E_OUTOFMEMORY;
+            free(probe);
+            next.reserve(operatorCount);
+        }
         for (UINT32 i = 0; i < operatorCount; ++i) {
-            IDMLCompiledOperator *raw = nullptr;
-            memcpy(&raw, operators + i, sizeof(raw));
-            auto co = DmlCompiledOperator::acquire(raw);
+            auto co = DmlCompiledOperator::acquire(snap[i]);
             if (!co || co->device() != dev_) return E_INVALIDARG;
             next.push_back(std::move(co));
         }
@@ -1555,8 +1566,6 @@ class DmlBindingTable final : public tt::LiveCom<DmlBindingTable, IDMLBindingTab
     BoundSlot                temp_;
     BoundSlot                persistent_;
 
-    static constexpr UINT32 kMaxBindingCount = 65536u;
-
     struct BindDropState {
         tt::ComBox<tt::IUnknown> disp;
         std::vector<BoundSlot>   ins, outs;
@@ -1580,28 +1589,41 @@ class DmlBindingTable final : public tt::LiveCom<DmlBindingTable, IDMLBindingTab
     {
         auto *st = new (std::nothrow) BindDropState();
         if (!st) return nullptr;
-        if (count == 0 || count > kMaxBindingCount || !descs || !tt_probe_read_array(descs, count, sizeof(DML_BINDING_DESC)))
-            return st;
+        if (count == 0) return st;
+        if (!descs || !tt_probe_read_array(descs, count, sizeof(DML_BINDING_DESC))) {
+            delete st;
+            return nullptr;
+        }
         struct RawBind { tt::IUnknown *buf; UINT64 off, sz; };
-        auto *raw = new (std::nothrow) std::vector<RawBind>();
-        if (!raw) return st;
-        raw->reserve(std::min<UINT32>(count, 256u));
+        size_t raw_cb = 0, ins_cb = 0;
+        if (!tt::checked_mul((size_t)count, sizeof(RawBind), &raw_cb) ||
+            !tt::checked_mul((size_t)count, sizeof(BoundSlot), &ins_cb)) {
+            delete st;
+            return nullptr;
+        }
+        RawBind *raw = new (std::nothrow) RawBind[count];
+        if (!raw) { delete st; return nullptr; }
+        /* Pre-verify fallible capacity for st->ins before std::vector::reserve (under -fno-exceptions). */
+        void *probe = malloc(ins_cb);
+        if (!probe) { delete[] raw; delete st; return nullptr; }
+        free(probe);
         for (UINT32 i = 0; i < count; ++i) {
             DML_BINDING_DESC d = {};
-            memcpy(&d, descs + i, sizeof(d));
+            if (!tt_peek_copy(&d, descs + i, sizeof(d))) { delete[] raw; delete st; return nullptr; }
             RawBind rb = { nullptr, 0, 0 };
-            if (d.Type == DML_BINDING_TYPE_BUFFER && d.Desc &&
-                tt_probe_read_obj(static_cast<const DML_BUFFER_BINDING *>(d.Desc))) {
+            if (d.Type == DML_BINDING_TYPE_BUFFER && d.Desc) {
                 DML_BUFFER_BINDING bb = {};
-                memcpy(&bb, d.Desc, sizeof(bb));
-                if (bb.Buffer) { rb.buf = bb.Buffer; rb.off = bb.Offset; rb.sz = bb.SizeInBytes; }
+                if (tt_peek_copy(&bb, d.Desc, sizeof(bb)) && bb.Buffer) {
+                    rb.buf = bb.Buffer; rb.off = bb.Offset; rb.sz = bb.SizeInBytes;
+                }
             }
-            raw->push_back(rb);
+            raw[i] = rb;
         }
-        st->ins.reserve(raw->size());
+        st->ins.reserve(count);
         tt::UnwindUndo st_undo(st, drop_bind_state);
-        tt::UnwindUndo raw_undo(raw, [](void *p) { delete static_cast<std::vector<RawBind> *>(p); });
-        for (const RawBind &rb : *raw) {
+        tt::UnwindUndo raw_undo(raw, [](void *p) { delete[] static_cast<RawBind *>(p); });
+        for (UINT32 i = 0; i < count; ++i) {
+            const RawBind &rb = raw[i];
             BoundSlot slot = {};
             if (rb.buf) {
                 slot.res = tt::ComBox<tt::IUnknown>::retain(rb.buf);
@@ -1611,7 +1633,7 @@ class DmlBindingTable final : public tt::LiveCom<DmlBindingTable, IDMLBindingTab
             st->ins.push_back(std::move(slot));
         }
         raw_undo.end();
-        delete raw;
+        delete[] raw;
         st_undo.end();
         return st;
     }
@@ -2127,7 +2149,7 @@ static HRESULT create_dml_device_impl(tt::IUnknown *d3d12Device, UINT32 flags, U
 
     tt::IUnknown *d3d12 = nullptr;
     HRESULT hr = E_NOINTERFACE;
-    { tt::AppCall app; hr = d3d12Device->QueryInterface(IID_ID3D12Device, (void **)&d3d12); }
+    { GUID d3d12_iid = IID_ID3D12Device; tt::AppCall app; hr = d3d12Device->QueryInterface(d3d12_iid, (void **)&d3d12); }
     if (hr < 0 || !d3d12) return E_INVALIDARG;
 
     auto box = tt::ComBox<tt::IUnknown>::adopt(d3d12);
@@ -2172,7 +2194,7 @@ static WINAPI HRESULT tt_DMLCreateDeviceFromD3D12CommandQueue(tt::IUnknown *d3d1
     auto get_dev = (HRESULT (WINAPI *)(tt::IUnknown *, const GUID &, void **))tt_dml::com_vslot(d3d12CommandQueue, 7);
     tt::IUnknown *d3d12 = nullptr;
     HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = get_dev(d3d12CommandQueue, tt_dml::IID_ID3D12Device, (void **)&d3d12); }
+    { GUID d3d12_iid = tt_dml::IID_ID3D12Device; tt::AppCall app; hr = get_dev(d3d12CommandQueue, d3d12_iid, (void **)&d3d12); }
     if (hr < 0 || !d3d12) return E_INVALIDARG;
 
     tt::UnwindUndo dev_undo(d3d12, tt_dml::dml_release_unk);

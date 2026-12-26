@@ -317,7 +317,12 @@ public:
     HRESULT WINAPI SetSize(uint64_t n) override
     {
         if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
-        if (kind == INNER) { if (!tt_probe_com_iface(inner, 7, true)) return E_NOTIMPL; tt::AppCall app; return inner->SetSize(n); }
+        if (kind == INNER) {
+            if (!tt_probe_com_iface(inner, 7, true)) return E_NOTIMPL;
+            SelfPin self_pin(static_cast<IWICStream_ *>(this));
+            tt::AppCall app;
+            return inner->SetSize(n);
+        }
         return E_NOTIMPL;
     }
     HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t n, uint64_t *rd, uint64_t *wr) override
@@ -327,32 +332,57 @@ public:
     HRESULT WINAPI Commit(DWORD f) override
     {
         if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
-        if (kind == INNER) { if (!tt_probe_com_iface(inner, 9, true)) return E_NOTIMPL; tt::AppCall app; return inner->Commit(f); }
+        if (kind == INNER) {
+            if (!tt_probe_com_iface(inner, 9, true)) return E_NOTIMPL;
+            SelfPin self_pin(static_cast<IWICStream_ *>(this));
+            tt::AppCall app;
+            return inner->Commit(f);
+        }
         return S_OK;
     }
     HRESULT WINAPI Revert() override
     {
         if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
-        if (kind == INNER) { if (!tt_probe_com_iface(inner, 10, true)) return E_NOTIMPL; tt::AppCall app; return inner->Revert(); }
+        if (kind == INNER) {
+            if (!tt_probe_com_iface(inner, 10, true)) return E_NOTIMPL;
+            SelfPin self_pin(static_cast<IWICStream_ *>(this));
+            tt::AppCall app;
+            return inner->Revert();
+        }
         return E_NOTIMPL;
     }
     HRESULT WINAPI LockRegion(uint64_t a, uint64_t b, DWORD t) override
     {
         if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
-        if (kind == INNER) { if (!tt_probe_com_iface(inner, 11, true)) return E_NOTIMPL; tt::AppCall app; return inner->LockRegion(a, b, t); }
+        if (kind == INNER) {
+            if (!tt_probe_com_iface(inner, 11, true)) return E_NOTIMPL;
+            SelfPin self_pin(static_cast<IWICStream_ *>(this));
+            tt::AppCall app;
+            return inner->LockRegion(a, b, t);
+        }
         return E_NOTIMPL;
     }
     HRESULT WINAPI UnlockRegion(uint64_t a, uint64_t b, DWORD t) override
     {
         if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
-        if (kind == INNER) { if (!tt_probe_com_iface(inner, 12, true)) return E_NOTIMPL; tt::AppCall app; return inner->UnlockRegion(a, b, t); }
+        if (kind == INNER) {
+            if (!tt_probe_com_iface(inner, 12, true)) return E_NOTIMPL;
+            SelfPin self_pin(static_cast<IWICStream_ *>(this));
+            tt::AppCall app;
+            return inner->UnlockRegion(a, b, t);
+        }
         return E_NOTIMPL;
     }
     HRESULT WINAPI Stat(STATSTG_ *st, DWORD flag) override
     {
         if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
-        if (kind == INNER) { if (!tt_probe_com_iface(inner, 13, true)) return E_NOTIMPL; tt::AppCall app; return inner->Stat(st, flag); }
-        if (!st) return E_INVALIDARG;
+        if (kind == INNER) {
+            if (!tt_probe_com_iface(inner, 13, true)) return E_NOTIMPL;
+            SelfPin self_pin(static_cast<IWICStream_ *>(this));
+            tt::AppCall app;
+            return inner->Stat(st, flag);
+        }
+        if (!st || !tt_mem_writable(st, sizeof *st)) return E_INVALIDARG;
         memset(st, 0, sizeof *st);
         st->type = 2;   /* STGTY_STREAM */
         st->cbSize = kind == REGION ? max : (kind == FILEFD ? fsize : (uint64_t)size);
@@ -1382,8 +1412,7 @@ static float cubic(float x)
 }
 static bool make_taps(UINT sn, UINT dn, DWORD mode, Taps &t)
 {
-    constexpr uint64_t MAX_TAPS = 16u * 1024u * 1024u;   /* 64 MiB of float weights */
-    if (!sn || !dn || sn > (UINT)INT_MAX || dn > MAX_TAPS) return false;
+    if (!sn || !dn || sn > (UINT)INT_MAX) return false;
     size_t sb = 0, cb = 0, ob = 0;
     if (!wic_alloc_size(dn, sizeof(int), 1, &sb) || !wic_alloc_size(dn, sizeof(int), 1, &cb) ||
         !wic_alloc_size(dn, sizeof(size_t), 1, &ob) ||
@@ -1411,7 +1440,7 @@ static bool make_taps(UINT sn, UINT dn, DWORD mode, Taps &t)
         int s0 = (int)std::clamp<int64_t>(lo, 0, (int64_t)sn - 1);
         int s1 = (int)std::clamp<int64_t>(hi, 0, (int64_t)sn - 1);
         int cnt = s1 - s0 + 1;
-        if (cnt <= 0 || __builtin_add_overflow(total, (uint64_t)cnt, &total) || total > MAX_TAPS) return false;
+        if (cnt <= 0 || __builtin_add_overflow(total, (uint64_t)cnt, &total)) return false;
         t.start[i] = s0;
         t.count[i] = cnt;
         t.off[i] = (size_t)(total - (uint64_t)cnt);
@@ -1475,7 +1504,7 @@ public:
             SelfPin self_pin(static_cast<IWICBitmapScaler_ *>(outer));
             IWICBitmapSource_ *ws = nullptr;
             HRESULT hr;
-            { tt::AppCall app; hr = s->QueryInterface(IID_IWICBitmapSource, (void **)&ws); }
+            { GUID iid_src = IID_IWICBitmapSource; tt::AppCall app; hr = s->QueryInterface(iid_src, (void **)&ws); }
             if (FAILED(hr) || !ws) return FAILED(hr) ? hr : E_NOINTERFACE;
             tt::UnwindUndo ws_undo(ws, [](void *p) { tt::com_release_safe((IWICBitmapSource_ *)p); });
             if (!tt_probe_com_iface(ws, 8, true)) { ws_undo.end(); tt::com_release_safe(ws); return E_INVALIDARG; }
@@ -2301,7 +2330,7 @@ public:
         if (opt == 0 /* WICBitmapNoCache */) {
             IWICBitmap_ *bm = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = s->QueryInterface(IID_IWICBitmap, (void **)&bm); }
+            { GUID iid_bmp = IID_IWICBitmap; tt::AppCall app; qhr = s->QueryInterface(iid_bmp, (void **)&bm); }
             if (SUCCEEDED(qhr) && bm) {
                 *b = bm;
                 return S_OK;
@@ -2614,22 +2643,31 @@ static WINAPI HRESULT tt_WICConvertBitmapSource(const GUID *dst, IWICBitmapSourc
         if (!dst && !src && !out) tt_set_last_error(0);
         return E_INVALIDARG;
     }
+    if (!tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
+    GUID dst_g{};
+    if (!tt_peek_copy(&dst_g, dst, sizeof(dst_g))) return E_INVALIDARG;
     if (!tt_probe_com_iface(src, 8, true)) return E_INVALIDARG;
     GUID g; HRESULT hr;
     { tt::AppCall app; hr = src->GetPixelFormat(&g); }
     if (FAILED(hr)) return hr;
-    if (g == *dst) { { tt::AppCall app; src->AddRef(); } *out = src; return S_OK; }
+    if (g == dst_g) {
+        { tt::AppCall app; src->AddRef(); }
+        if (!tt_poke(out, src)) { tt::com_release_safe(src); return E_INVALIDARG; }
+        return S_OK;
+    }
     IWICFormatConverter_ *c = nullptr;
     if (FAILED(hr = wic_create_converter(&c)) || !c) return FAILED(hr) ? hr : E_OUTOFMEMORY;
-    hr = c->Initialize(src, dst, 0, nullptr, 0, WICBitmapPaletteTypeMedianCut);
+    tt::UnwindUndo c_undo(c, [](void *p) { ((IWICFormatConverter_ *)p)->Release(); });
+    hr = c->Initialize(src, &dst_g, 0, nullptr, 0, WICBitmapPaletteTypeMedianCut);
+    c_undo.end();
     if (FAILED(hr)) {
         c->Release();
-        if (hr == WINCODEC_ERR_UNSUPPORTEDOPERATION || (hr == WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT && !wic_pf_find(*dst)))
+        if (hr == WINCODEC_ERR_UNSUPPORTEDOPERATION || (hr == WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT && !wic_pf_find(dst_g)))
             return WINCODEC_ERR_COMPONENTNOTFOUND;
         return hr;
     }
-    *out = c;
+    if (!tt_poke(out, static_cast<IWICBitmapSource_ *>(c))) { c->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -2637,11 +2675,13 @@ typedef void *(WINAPI *mapview_fn)(HANDLE, DWORD, DWORD, DWORD, size_t);
 static WINAPI HRESULT tt_WICCreateBitmapFromSectionEx(UINT w, UINT h, const GUID *fmt, HANDLE section, UINT stride, UINT offset,
                                                       DWORD access, IWICBitmap_ **out)
 {
-    if (!fmt || !out) return E_INVALIDARG;
+    if (!fmt || !out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
     tt_set_last_error(0);
+    GUID fmt_g{};
+    if (!tt_peek_copy(&fmt_g, fmt, sizeof(fmt_g))) return E_INVALIDARG;
     if (!section) return E_INVALIDARG;
-    const wic_pf *pf = wic_pf_find(*fmt);
+    const wic_pf *pf = wic_pf_find(fmt_g);
     if (!pf || !pf->bpp) return WINCODEC_ERR_COMPONENTNOTFOUND;
     uint64_t rb = ((uint64_t)pf->bpp * w + 7) / 8;
     if (!w || !h) return E_INVALIDARG;

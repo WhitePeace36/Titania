@@ -399,10 +399,10 @@ static void test_h10_wic(void)
         IStream_Release(st);
     }
 
-    /* ---- H10G-4: Scaler tap offset overflow & fallible allocation ---- */
+    /* ---- H10G-4: Scaler tap offset overflow & fallible allocation (no artificial MAX_TAPS cap) ---- */
     {
-        /* Huge downscale: 10,000,000 x 1 -> 1000 x 1 HighQualityCubic (~40M taps > 16M cap) -> E_OUTOFMEMORY */
-        FakeSource fs = { &fake_src_vtbl, 1, 10000000u, 1u, GUID_WICPixelFormat8bppGray, 0x80 };
+        /* Genuine 32-bit INT_MAX / size_t overflow on source/dest dimensions -> E_OUTOFMEMORY cleanly */
+        FakeSource fs = { &fake_src_vtbl, 1, 0x80000001u, 1u, GUID_WICPixelFormat8bppGray, 0x80 };
         IWICBitmapScaler *sc = NULL;
         CHECKHR(IWICImagingFactory_CreateBitmapScaler(fac, &sc), S_OK);
         CHECKHR(IWICBitmapScaler_Initialize(sc, (IWICBitmapSource *)&fs, 1000u, 1u, MY_WIC_INTERP_HQCUBIC), S_OK);
@@ -410,19 +410,16 @@ static void test_h10_wic(void)
         CHECKHR(IWICBitmapScaler_CopyPixels(sc, NULL, 1000, 1000, dst), E_OUTOFMEMORY);
         IWICBitmapScaler_Release(sc);
 
-        /* Huge upscales past MAX_TAPS (16,777,217 and 500,000,000): must fail promptly with E_OUTOFMEMORY without allocating GiBs */
+        /* Genuine size_t overflow / huge upscale (UINT_MAX): must fail promptly with E_OUTOFMEMORY without aborting */
         FakeSource fs2 = { &fake_src_vtbl, 1, 1u, 1u, GUID_WICPixelFormat8bppGray, 0x80 };
         WICRect r1 = { 0, 0, 1, 1 };
-        const UINT big_dn[2] = { 16777217u, 500000000u };
-        for (int bi = 0; bi < 2; bi++) {
-            sc = NULL;
-            CHECKHR(IWICImagingFactory_CreateBitmapScaler(fac, &sc), S_OK);
-            CHECKHR(IWICBitmapScaler_Initialize(sc, (IWICBitmapSource *)&fs2, big_dn[bi], 1u, MY_WIC_INTERP_HQCUBIC), S_OK);
-            ULONGLONG t0 = GetTickCount64();
-            CHECKHR(IWICBitmapScaler_CopyPixels(sc, &r1, 4, 4, dst), E_OUTOFMEMORY);
-            CHECK(GetTickCount64() - t0 < 1000);
-            IWICBitmapScaler_Release(sc);
-        }
+        sc = NULL;
+        CHECKHR(IWICImagingFactory_CreateBitmapScaler(fac, &sc), S_OK);
+        CHECKHR(IWICBitmapScaler_Initialize(sc, (IWICBitmapSource *)&fs2, 0xFFFFFFFFu, 1u, MY_WIC_INTERP_HQCUBIC), S_OK);
+        ULONGLONG t0 = GetTickCount64();
+        CHECKHR(IWICBitmapScaler_CopyPixels(sc, &r1, 4, 4, dst), E_OUTOFMEMORY);
+        CHECK(GetTickCount64() - t0 < 1000);
+        IWICBitmapScaler_Release(sc);
 
         /* Valid downscale & upscale across modes */
         BYTE src8[8 * 8];
