@@ -104,18 +104,40 @@ HANDLE ctl_brush(HWND h, HDC dc, UINT msg, int color)
     return b ? b : sysbrush(color);
 }
 
+void painter_release_dc_unwind(void *p)
+{
+    if (!p) return;
+    FN("user32", int (WINAPI *)(HWND, HDC), ReleaseDC);
+    if (ReleaseDC_) ReleaseDC_(nullptr, (HDC)p);
+}
+void painter_end_paint_unwind(void *p)
+{
+    HDC dc = (HDC)p;
+    if (!dc) return;
+    FN("user32", HWND (WINAPI *)(HDC), WindowFromDC);
+    FN("user32", BOOL (WINAPI *)(HWND, const PAINTSTRUCT_ *), EndPaint);
+    FN("user32", int (WINAPI *)(HWND, HDC), ReleaseDC);
+    HWND w = WindowFromDC_ ? WindowFromDC_(dc) : nullptr;
+    if (w && EndPaint_) { PAINTSTRUCT_ ps = {}; ps.hdc = dc; EndPaint_(w, &ps); }
+    else if (ReleaseDC_) ReleaseDC_(nullptr, dc);
+}
+
 /* WM_PAINT's BeginPaint/EndPaint, the caller's DC (WM_PAINT/WM_PRINTCLIENT with one), or (now) a window DC for
- * drawing outside WM_PAINT */
+ * drawing outside WM_PAINT; unwind-safe across parent WM_CTLCOLOR* / WM_DRAWITEM / NM_CUSTOMDRAW callbacks. */
 struct painter {
     HWND h; PAINTSTRUCT_ ps; HDC dc; HDC given; bool now;
-    explicit painter(HWND w, bool now_ = false, HDC given_ = nullptr) : h(w), dc(given_), given(given_), now(now_)
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit painter(HWND w, bool now_ = false, HDC given_ = nullptr)
+        : h(w), dc(given_), given(given_), now(now_), undo(nullptr, now_ ? painter_release_dc_unwind : painter_end_paint_unwind)
     {
         if (given) return;
         if (now) { FN("user32", HDC (WINAPI *)(HWND), GetDC); dc = GetDC_(h); }
         else { FN("user32", HDC (WINAPI *)(HWND, PAINTSTRUCT_ *), BeginPaint); dc = BeginPaint_(h, &ps); }
+        if (dc) undo.held(dc);
     }
-    ~painter()
+    __attribute__((always_inline)) ~painter()
     {
+        undo.end();
         if (given) return;
         if (now) { FN("user32", int (WINAPI *)(HWND, HDC), ReleaseDC); if (dc) ReleaseDC_(h, dc); }
         else { FN("user32", BOOL (WINAPI *)(HWND, const PAINTSTRUCT_ *), EndPaint); EndPaint_(h, &ps); }
@@ -251,6 +273,20 @@ void button_paint(HWND h, button *b, bool now = false, HDC given = nullptr, UINT
     int t = btype(h);
     bool dis = !enabled(h);
     HANDLE old = g.select(b->font ? b->font : default_font());
+    /* CS_PARENTDC shares the parent's visrgn: clip strictly to client rect after selecting the font so
+     * caller DCs (WM_PAINT/WM_PRINTCLIENT) keep the button font while having their clip restored. */
+    FN("gdi32", int (WINAPI *)(HDC), SaveDC);
+    FN("gdi32", int (WINAPI *)(HDC, int, int, int, int), IntersectClipRect);
+    int saved = SaveDC_ ? SaveDC_(p.dc) : 0;
+    if (IntersectClipRect_) IntersectClipRect_(p.dc, r.left, r.top, r.right, r.bottom);
+    struct dc_guard {
+        HDC dc; int saved; bool restore_font; HANDLE old;
+        ~dc_guard() {
+            FN("gdi32", BOOL (WINAPI *)(HDC, int), RestoreDC);
+            if (saved && RestoreDC_) RestoreDC_(dc, saved);
+            if (restore_font && old) { FN("gdi32", HANDLE (WINAPI *)(HDC, HANDLE), SelectObject); if (SelectObject_) SelectObject_(dc, old); }
+        }
+    } dcg{ p.dc, saved, !given, old };
     std::u16string text = title(h);
     UINT halign = (st & BS_CENTER) == BS_LEFT ? 0 : (st & BS_CENTER) == BS_RIGHT ? DT_RIGHT : DT_CENTER;
     UINT valign = (st & BS_VCENTER) == BS_TOP ? 0 : (st & BS_VCENTER) == BS_BOTTOM ? DT_BOTTOM : DT_VCENTER;
@@ -261,7 +297,7 @@ void button_paint(HWND h, button *b, bool now = false, HDC given = nullptr, UINT
     LRESULT cd_erase = 0, cd_paint = 0;
     if (use_cd) {
         cd_erase = button_customdraw(h, b, p.dc, r, 3 /* CDDS_PREERASE */, dis);
-        if (b->dead || (cd_erase & 4 /* CDRF_SKIPDEFAULT */)) { if (!given) g.select(old); return; }
+        if (b->dead || (cd_erase & 4 /* CDRF_SKIPDEFAULT */)) return;
     }
     auto themed_parent_bg = [&]() -> bool {
         if (!b->v6) return false;
@@ -276,20 +312,20 @@ void button_paint(HWND h, button *b, bool now = false, HDC given = nullptr, UINT
     };
     if (t == BS_OWNERDRAW) {
         ctl_brush(h, p.dc, WM_CTLCOLORBTN_, COLOR_BTNFACE);
-        if (b->dead) { if (!given) g.select(old); return; }
+        if (b->dead) return;
         DRAWITEMSTRUCT_ di = { 4 /* ODT_BUTTON */, id_of(h), 0, od_action,
                                (UINT)(((b->state & BST_PUSHED) ? 1 : 0) | ((b->state & BST_FOCUS) ? 0x10 : 0) | (dis ? 4 : 0)), h, p.dc, r, 0 };
         if (HWND par = parent_of(h)) send(par, WM_DRAWITEM_, id_of(h), (LPARAM)&di);
     } else if (t == BS_USERBUTTON && !b->v6) {
         HANDLE br = ctl_brush(h, p.dc, WM_CTLCOLORBTN_, COLOR_BTNFACE);
-        if (b->dead) { if (!given) g.select(old); return; }
+        if (b->dead) return;
         g.fill(r, br);
         notify(h, od_action == 2 /* ODA_SELECT */ ? ((b->state & BST_PUSHED) ? 2 /* BN_HILITE */ : 3 /* BN_UNHILITE */) : 1 /* BN_PAINT */);
     } else if (t == BS_GROUPBOX) {
         HANDLE br = ctl_brush(h, p.dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE);
-        if (b->dead) { if (!given) g.select(old); return; }
+        if (b->dead) return;
         bool drew_bg = themed_parent_bg();
-        if (b->dead) { if (!given) g.select(old); return; }
+        if (b->dead) return;
         if (!drew_bg) g.fill(r, br);
         int lh = g.line_height();
         RECT f = r; f.top += lh / 2;
@@ -305,17 +341,17 @@ void button_paint(HWND h, button *b, bool now = false, HDC given = nullptr, UINT
         }
     } else if (is_check(t) || is_radio(t) || t == BS_PUSHBOX) {
         themed_parent_bg();
-        if (b->dead) { if (!given) g.select(old); return; }
+        if (b->dead) return;
         HANDLE br = ctl_brush(h, p.dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE);
-        if (b->dead) { if (!given) g.select(old); return; }
+        if (b->dead) return;
         g.fill(r, br);
         if (use_cd && (cd_erase & 0x40 /* CDRF_NOTIFYPOSTERASE */)) {
             button_customdraw(h, b, p.dc, r, 4 /* CDDS_POSTERASE */, dis);
-            if (b->dead) { if (!given) g.select(old); return; }
+            if (b->dead) return;
         }
         if (use_cd) {
             cd_paint = button_customdraw(h, b, p.dc, r, 1 /* CDDS_PREPAINT */, dis);
-            if (b->dead) { if (!given) g.select(old); return; }
+            if (b->dead) return;
         }
         if (!(cd_paint & 4 /* CDRF_SKIPDEFAULT */)) {
             int box = 13;
@@ -337,17 +373,17 @@ void button_paint(HWND h, button *b, bool now = false, HDC given = nullptr, UINT
         if (use_cd && (cd_paint & 0x10 /* CDRF_NOTIFYPOSTPAINT */)) button_customdraw(h, b, p.dc, r, 2 /* CDDS_POSTPAINT */, dis);
     } else {                                                                /* push buttons */
         themed_parent_bg();
-        if (b->dead) { if (!given) g.select(old); return; }
+        if (b->dead) return;
         HANDLE br = ctl_brush(h, p.dc, WM_CTLCOLORBTN_, COLOR_BTNFACE);
-        if (b->dead) { if (!given) g.select(old); return; }
+        if (b->dead) return;
         g.fill(r, br);
         if (use_cd && (cd_erase & 0x40 /* CDRF_NOTIFYPOSTERASE */)) {
             button_customdraw(h, b, p.dc, r, 4 /* CDDS_POSTERASE */, dis);
-            if (b->dead) { g.select(old); return; }
+            if (b->dead) return;
         }
         if (use_cd) {
             cd_paint = button_customdraw(h, b, p.dc, r, 1 /* CDDS_PREPAINT */, dis);
-            if (b->dead) { g.select(old); return; }
+            if (b->dead) return;
         }
         if (!(cd_paint & 4 /* CDRF_SKIPDEFAULT */)) {
             RECT e = r;
@@ -362,7 +398,6 @@ void button_paint(HWND h, button *b, bool now = false, HDC given = nullptr, UINT
         }
         if (use_cd && (cd_paint & 0x10 /* CDRF_NOTIFYPOSTPAINT */)) button_customdraw(h, b, p.dc, r, 2 /* CDDS_POSTPAINT */, dis);
     }
-    if (!given) g.select(old);   /* a caller's DC keeps the button's font, as on Windows (Wine comctl32 button test) */
 }
 /* a state change shows: comctl32 v6's button invalidates (no erase), user32's draws a visible one now (Windows) */
 void button_redraw(HWND h, button *b, UINT od_action = 1 /* ODA_DRAWENTIRE */)
@@ -1139,7 +1174,7 @@ LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 /* ================================================================== EDIT */
 
 constexpr DWORD ES_CENTER = 1, ES_RIGHT = 2, ES_MULTILINE = 4, ES_UPPERCASE = 8, ES_LOWERCASE = 0x10, ES_PASSWORD = 0x20,
-    ES_NOHIDESEL = 0x100, ES_READONLY = 0x800, ES_WANTRETURN = 0x1000, ES_NUMBER = 0x2000;
+    ES_AUTOHSCROLL = 0x80, ES_NOHIDESEL = 0x100, ES_READONLY = 0x800, ES_WANTRETURN = 0x1000, ES_NUMBER = 0x2000;
 enum { EN_SETFOCUS = 0x100, EN_KILLFOCUS = 0x200, EN_CHANGE = 0x300, EN_UPDATE = 0x400, EN_MAXTEXT = 0x501 };
 
 struct edit : ctl_base {
@@ -1160,7 +1195,8 @@ struct edit : ctl_base {
     bool has_fmt_rect = false;
     void *wordbreak = nullptr;          /* EM_SETWORDBREAKPROC: the program's EDITWORDBREAKPROC (A or W as the window) */
     std::vector<int> lines;
-    bool lines_dirty = true;
+    bool lines_dirty = true, last_wrap_on = false;
+    int last_wrap_w = -1;
 };
 
 
@@ -1241,18 +1277,122 @@ void edit_sync_from_hloc(HWND h, edit *e)
 }
 
 bool multiline(HWND h) { return style_of(h) & ES_MULTILINE; }
+bool edit_wraps(HWND h)
+{
+    DWORD st = style_of(h);
+    return (st & ES_MULTILINE) && !(st & (ES_AUTOHSCROLL | 0x00100000u /* WS_HSCROLL */));
+}
+int wrap_width(HWND h, const edit *e)
+{
+    if (e->has_fmt_rect) return e->fmt_rect.right - e->fmt_rect.left - e->lmargin - e->rmargin;
+    RECT c; client(h, &c);
+    return (c.right - c.left) - e->lmargin - e->rmargin - 2;
+}
 int sel_lo(const edit *e) { return e->anchor < e->caret ? e->anchor : e->caret; }
 int sel_hi(const edit *e) { return e->anchor < e->caret ? e->caret : e->anchor; }
 HANDLE edit_sys_font() { FN("gdi32", HANDLE (WINAPI *)(int), GetStockObject); return GetStockObject_(13 /* SYSTEM_FONT */); }
-/* line starts of a multi-line text: only "\r\n" separates lines, a lone '\n' or '\r' is text (Win11 26100) */
-const std::vector<int> &ensure_lines(edit *e)
+struct measure {
+    HDC dc; gdi g; HANDLE old; HWND hwnd;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) measure(HWND h, edit *e)
+        : dc(nullptr), g(nullptr), old(nullptr), hwnd(h), undo(nullptr, painter_release_dc_unwind)
+    {
+        FN("user32", HDC (WINAPI *)(HWND), GetDC);
+        dc = GetDC_(h);
+        if (dc) undo.held(dc);
+        g.dc = dc;
+        old = g.select(e->font ? e->font : edit_sys_font());
+    }
+    __attribute__((always_inline)) ~measure()
+    {
+        undo.end();
+        FN("user32", int (WINAPI *)(HWND, HDC), ReleaseDC);
+        g.select(old);
+        if (dc) ReleaseDC_(hwnd, dc);
+    }
+};
+/* Wrap text[from..end) into e->lines (caller already pushed `from` as the starting line). */
+void wrap_range(HWND h, edit *e, size_t from, size_t end, int ww, gdi *gd)
 {
-    if (e->lines_dirty) {
+    const auto &t = e->text;
+    auto run = [&](gdi &g) {
+        FN("gdi32", BOOL (WINAPI *)(HDC, TEXTMETRICW_ *), GetTextMetricsW);
+        TEXTMETRICW_ tm = {};
+        if (GetTextMetricsW_ && g.dc) GetTextMetricsW_(g.dc, &tm);
+        int max_cw = tm.tmMaxCharWidth > 0 ? tm.tmMaxCharWidth : 0;
+        int ave_cw = tm.tmAveCharWidth > 0 ? tm.tmAveCharWidth : 8;
+        auto push_wrapped = [&](size_t p0, size_t p1) {
+            if (p0 >= p1) return;
+            /* Fast path: when even worst-case widest glyphs fit inside ww, skip GDI measurement completely. */
+            if (max_cw > 0 && (int64_t)(p1 - p0) * max_cw <= ww) return;
+            size_t cur = p0;
+            while (cur < p1) {
+                size_t rem = p1 - cur;
+                if (max_cw > 0 && (int64_t)rem * max_cw <= ww) break;
+                size_t lo = 0, hi = std::min(rem, std::max<size_t>(1, (size_t)ww / (size_t)ave_cw));
+                if (g.width(t.c_str() + cur, (int)hi) <= ww) {
+                    lo = hi;
+                    while (hi < rem && g.width(t.c_str() + cur, (int)hi) <= ww) {
+                        lo = hi;
+                        hi = std::min(rem, hi * 2);
+                    }
+                    if (hi == rem && g.width(t.c_str() + cur, (int)rem) <= ww) break;
+                }
+                while (lo + 1 < hi) {
+                    size_t mid = lo + (hi - lo) / 2;
+                    if (g.width(t.c_str() + cur, (int)mid) <= ww) lo = mid;
+                    else hi = mid;
+                }
+                size_t fit = lo;
+                if (fit == 0) fit = (rem >= 2 && (t[cur] & 0xFC00) == 0xD800 && (t[cur + 1] & 0xFC00) == 0xDC00) ? 2 : 1;
+                else if (fit > 1 && fit < rem && (t[cur + fit - 1] & 0xFC00) == 0xD800 && (t[cur + fit] & 0xFC00) == 0xDC00) fit--;
+                size_t brk = fit;
+                if (fit < rem && (t[cur + fit] == u' ' || t[cur + fit] == u'\t')) {
+                    size_t sp = fit;
+                    while (sp < rem && (t[cur + sp] == u' ' || t[cur + sp] == u'\t')) sp++;
+                    brk = sp;
+                } else {
+                    size_t k = fit;
+                    while (k > 0 && t[cur + k - 1] != u' ' && t[cur + k - 1] != u'\t') k--;
+                    if (k > 0) brk = k;
+                }
+                if (cur + brk >= p1) break;
+                cur += brk;
+                e->lines.push_back((int)cur);
+            }
+        };
+        size_t p0 = from;
+        for (size_t i = from; i < end; i++) {
+            if (i + 1 < end && t[i] == u'\r' && t[i + 1] == u'\n') {
+                push_wrapped(p0, i);
+                p0 = i + 2;
+                e->lines.push_back((int)p0);
+                i++;
+            }
+        }
+        push_wrapped(p0, end);
+    };
+    if (gd) run(*gd);
+    else { measure m(h, e); run(m.g); }
+}
+/* line starts of a multi-line text: hard breaks on "\r\n" (lone '\n'/'\r' is text, Win11 26100),
+ * plus soft word-wrap when !ES_AUTOHSCROLL && !WS_HSCROLL and formatting width > 0. */
+const std::vector<int> &ensure_lines(HWND h, edit *e, gdi *gd = nullptr)
+{
+    bool wrap = edit_wraps(h);
+    int ww = wrap ? wrap_width(h, e) : 0;
+    if (e->lines_dirty || wrap != e->last_wrap_on || (wrap && ww != e->last_wrap_w)) {
         e->lines.clear();
         e->lines.push_back(0);
         const auto &t = e->text;
-        for (size_t i = 0; i + 1 < t.size(); i++)
-            if (t[i] == u'\r' && t[i + 1] == u'\n') { e->lines.push_back((int)i + 2); i++; }
+        if (wrap && ww > 0 && !t.empty()) {
+            wrap_range(h, e, 0, t.size(), ww, gd);
+        } else {
+            for (size_t i = 0; i + 1 < t.size(); i++)
+                if (t[i] == u'\r' && t[i + 1] == u'\n') { e->lines.push_back((int)i + 2); i++; }
+        }
+        e->last_wrap_on = wrap;
+        e->last_wrap_w = ww;
         e->lines_dirty = false;
     }
     return e->lines;
@@ -1262,24 +1402,19 @@ int line_of(const std::vector<int> &ls, int pos)
     auto it = std::upper_bound(ls.begin(), ls.end(), pos);
     return it == ls.begin() ? 0 : (int)(it - ls.begin()) - 1;
 }
-/* where line l's text ends: before its "\r\n" */
-int line_end(const std::u16string &t, const std::vector<int> &ls, int l) { return l + 1 < (int)ls.size() ? ls[l + 1] - 2 : (int)t.size(); }
+/* where line l's text ends: before its hard "\r\n" or at the next soft-wrapped line start */
+int line_end(const std::u16string &t, const std::vector<int> &ls, int l)
+{
+    if (l + 1 >= (int)ls.size()) return (int)t.size();
+    int next = ls[l + 1];
+    return (next - ls[l] >= 2 && t[next - 2] == u'\r' && t[next - 1] == u'\n') ? next - 2 : next;
+}
 std::u16string shown(const edit *e, HWND h, int from, int to)
 {
     std::u16string s = e->text.substr(from, to - from);
     if ((style_of(h) & ES_PASSWORD) && !multiline(h)) s.assign(s.size(), e->password ? (char16_t)e->password : u'*');
     return s;
 }
-struct measure {
-    HDC dc; gdi g; HANDLE old;
-    measure(HWND h, edit *e) : dc(nullptr), g(nullptr), old(nullptr)
-    {
-        FN("user32", HDC (WINAPI *)(HWND), GetDC);
-        dc = GetDC_(h); g.dc = dc; old = g.select(e->font ? e->font : edit_sys_font()); hwnd = h;
-    }
-    ~measure() { FN("user32", int (WINAPI *)(HWND, HDC), ReleaseDC); g.select(old); ReleaseDC_(hwnd, dc); }
-    HWND hwnd;
-};
 int x_of(gdi &g, const edit *e, HWND h, int line_start, int pos) { std::u16string s = shown(e, h, line_start, pos); return g.width(s.c_str(), (int)s.size()); }
 int char_at(gdi &g, const edit *e, HWND h, int ls, int le, int x)
 {
@@ -1319,11 +1454,12 @@ int visible_lines(HWND h, edit *e)
 void vscroll_update(HWND h, edit *e)
 {
     if (!multiline(h)) return;
-    int lines = (int)ensure_lines(e).size(), vis = visible_lines(h, e), hi = lines - vis > 0 ? lines - vis : 0;
+    if (!(style_of(h) & 0x00200000 /* WS_VSCROLL */) && e->top_line == 0) return;
+    int lines = (int)ensure_lines(h, e).size(), vis = visible_lines(h, e), hi = lines - vis > 0 ? lines - vis : 0;
     if (e->top_line > hi) e->top_line = hi;
     if (e->top_line < 0) e->top_line = 0;
     if (style_of(h) & 0x00200000 /* WS_VSCROLL */) {
-        struct { UINT cbSize, fMask; int nMin, nMax; UINT nPage; int nPos, nTrackPos; } si = { 28, 0x7 /* SIF_RANGE | SIF_PAGE | SIF_POS */, 0, lines - 1, (UINT)vis, e->top_line, 0 };
+        struct { UINT cbSize, fMask; int nMin, nMax; UINT nPage; int nPos, nTrackPos; } si = { 28, 0xF /* SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL */, 0, lines - 1, (UINT)vis, e->top_line, 0 };
         FN("user32", int (WINAPI *)(HWND, int, const void *, BOOL), SetScrollInfo);
         SetScrollInfo_(h, 1 /* SB_VERT */, &si, TRUE);
     }
@@ -1342,7 +1478,7 @@ int scroll_lines(HWND h, edit *e, int delta)
 void scroll_to_caret(HWND h, edit *e)
 {
     if (multiline(h)) {
-        int l = line_of(ensure_lines(e), e->caret), vis = visible_lines(h, e);
+        int l = line_of(ensure_lines(h, e), e->caret), vis = visible_lines(h, e);
         if (l < e->top_line) e->top_line = l;
         else if (l >= e->top_line + vis) e->top_line = l - vis + 1;
         vscroll_update(h, e);
@@ -1362,7 +1498,7 @@ void caret_update(HWND h, edit *e)
     measure m(h, e);
     int lh = m.g.line_height(), x, y = 0;
     if (multiline(h)) {
-        const auto &ls = ensure_lines(e);
+        const auto &ls = ensure_lines(h, e);
         int l = line_of(ls, e->caret);
         x = 1 + e->lmargin + x_of(m.g, e, h, ls[l], e->caret);
         y = (l - e->top_line) * lh;
@@ -1395,7 +1531,7 @@ bool replace_sel(HWND h, edit *e, std::u16string ins, bool undoable, bool notify
         RECT cr; client(h, &cr);
         if (cr.bottom > cr.top) {
             int vis = visible_lines(h, e);
-            int cur_lines = (int)ensure_lines(e).size();
+            int cur_lines = (int)ensure_lines(h, e).size();
             /* Local \r\n delta across the affected splice [left, right) — no pairs cross left or right. */
             size_t left = (lo > 0 && e->text[(size_t)lo - 1] == u'\r') ? (size_t)lo - 1 : (size_t)lo;
             size_t right = ((size_t)hi < e->text.size() && e->text[(size_t)hi] == u'\n') ? (size_t)hi + 1 : (size_t)hi;
@@ -1432,9 +1568,22 @@ bool replace_sel(HWND h, edit *e, std::u16string ins, bool undoable, bool notify
     bool pure_append = (lo == hi && (size_t)lo == old_sz && !e->lines_dirty);
     e->text.replace(lo, hi - lo, ins);
     if (pure_append) {
-        size_t start = old_sz > 0 && e->text[old_sz - 1] == u'\r' ? old_sz - 1 : old_sz;
-        for (size_t i = start; i + 1 < e->text.size(); i++)
-            if (e->text[i] == u'\r' && e->text[i + 1] == u'\n') { e->lines.push_back((int)i + 2); i++; }
+        bool wrap = edit_wraps(h);
+        int ww = wrap ? wrap_width(h, e) : 0;
+        if (wrap != e->last_wrap_on || (wrap && ww != e->last_wrap_w)) {
+            e->lines_dirty = true;
+        } else if (wrap && ww > 0) {
+            while (e->lines.size() > 1) {
+                int bk = e->lines.back();
+                if (bk >= 2 && e->text[(size_t)bk - 2] == u'\r' && e->text[(size_t)bk - 1] == u'\n') break;
+                e->lines.pop_back();
+            }
+            wrap_range(h, e, (size_t)e->lines.back(), e->text.size(), ww, nullptr);
+        } else {
+            size_t start = old_sz > 0 && e->text[old_sz - 1] == u'\r' ? old_sz - 1 : old_sz;
+            for (size_t i = start; i + 1 < e->text.size(); i++)
+                if (e->text[i] == u'\r' && e->text[i + 1] == u'\n') { e->lines.push_back((int)i + 2); i++; }
+        }
     } else {
         e->lines_dirty = true;
     }
@@ -1468,10 +1617,10 @@ int word_right(const std::u16string &t, int p) { int n = (int)t.size(); while (p
  * line, passing that line and the caret's offset in it, in the edit's own text form (EM_GETHANDLE's): an ANSI user32
  * edit's procedure gets the line in the ANSI code page. comctl32's SetPathWordBreakProc procedure reads WCHARs, so it
  * always gets them. At the line's start (end) the caret moves to the previous line's end (the next line's start). */
-int edit_word_move(HWND, edit *e, int c, bool left)
+int edit_word_move(HWND h, edit *e, int c, bool left)
 {
     if (!e->wordbreak || !tt_code_callable(e->wordbreak)) return left ? word_left(e->text, c) : word_right(e->text, c);
-    const auto &ls = ensure_lines(e);
+    const auto &ls = ensure_lines(h, e);
     int ln = line_of(ls, c), st = ls[ln], len = line_end(e->text, ls, ln) - st;
     if (left && c <= st) return ln > 0 ? line_end(e->text, ls, ln - 1) : 0;
     if (!left && c >= st + len) return ln + 1 < (int)ls.size() ? ls[ln + 1] : (int)e->text.size();
@@ -1564,6 +1713,15 @@ void edit_paint(HWND h, edit *e)
     if (!p.dc) return;
     gdi g(p.dc);
     RECT c; client(h, &c);
+    /* CS_PARENTDC shares the parent's visrgn: clip strictly to client rect so partial bottom/right lines never bleed onto the parent. */
+    FN("gdi32", int (WINAPI *)(HDC), SaveDC);
+    FN("gdi32", int (WINAPI *)(HDC, int, int, int, int), IntersectClipRect);
+    int saved = SaveDC_ ? SaveDC_(p.dc) : 0;
+    if (IntersectClipRect_) IntersectClipRect_(p.dc, c.left, c.top, c.right, c.bottom);
+    struct clip_guard {
+        HDC dc; int saved;
+        ~clip_guard() { FN("gdi32", BOOL (WINAPI *)(HDC, int), RestoreDC); if (saved && RestoreDC_) RestoreDC_(dc, saved); }
+    } cg{ p.dc, saved };
     DWORD st = style_of(h);
     bool dis = !enabled(h), ro = st & ES_READONLY;
     HANDLE bg = ctl_brush(h, p.dc, dis || ro ? WM_CTLCOLORSTATIC_ : WM_CTLCOLOREDIT_, dis || ro ? COLOR_BTNFACE : COLOR_WINDOW);
@@ -1590,9 +1748,11 @@ void edit_paint(HWND h, edit *e)
         run(x, y, b, le, false);
     };
     if (multiline(h)) {
-        const auto &ls = ensure_lines(e);
-        for (int l = e->top_line, y = 0; l < (int)ls.size() && y < c.bottom; l++, y += lh)
-            draw_line(c.left + 1 + e->lmargin, y, ls[l], line_end(e->text, ls, l));
+        const auto &ls = ensure_lines(h, e, &g);
+        int x0 = (e->has_fmt_rect ? e->fmt_rect.left : c.left + 1) + e->lmargin;
+        int y0 = e->has_fmt_rect ? e->fmt_rect.top : c.top;
+        for (int l = e->top_line, y = y0; l < (int)ls.size() && y < c.bottom; l++, y += lh)
+            draw_line(x0, y, ls[l], line_end(e->text, ls, l));
     } else draw_line(text_origin(h, e, g), (c.bottom - c.top - lh) / 2 > 0 ? (c.bottom - c.top - lh) / 2 : 0, 0, (int)e->text.size());
     if (e->focused && sel_lo(e) == sel_hi(e)) {                      /* the caret, drawn by the control */
         FN("user32", BOOL (WINAPI *)(POINT *), GetCaretPos);
@@ -1631,7 +1791,7 @@ void edit_key(HWND h, edit *e, WPARAM vk)
 {
     bool shift = key_down(0x10), ctrl = key_down(0x11), ml = multiline(h);
     int n = (int)e->text.size(), c = e->caret;
-    const auto &ls = ensure_lines(e);
+    const auto &ls = ensure_lines(h, e);
     switch (vk) {
     case 0x25: c = ctrl ? edit_word_move(h, e, c, true) : (!shift && sel_lo(e) != sel_hi(e)) ? sel_lo(e) : c > 0 ? c - 1 : 0;   /* VK_LEFT */
         if (e->dead) return;
@@ -1647,6 +1807,18 @@ void edit_key(HWND h, edit *e, WPARAM vk)
         if (!ml) { c = vk == 0x26 ? (c > 0 ? c - 1 : 0) : (c < n ? c + 1 : n); break; }
         int l = line_of(ls, c), nl = vk == 0x26 ? l - 1 : l + 1;
         if (nl < 0 || nl >= (int)ls.size()) break;
+        measure m(h, e);
+        int x = x_of(m.g, e, h, ls[l], c);
+        c = char_at(m.g, e, h, ls[nl], line_end(e->text, ls, nl), x);
+        break;
+    }
+    case 0x21: case 0x22: {                                                                                             /* VK_PRIOR/NEXT */
+        if (!ml) return;
+        int vis = visible_lines(h, e), d = vk == 0x21 ? -vis : vis;
+        int l = line_of(ls, c), nl = l + d;
+        if (nl < 0) nl = 0;
+        if (nl >= (int)ls.size()) nl = (int)ls.size() - 1;
+        e->top_line += d;
         measure m(h, e);
         int x = x_of(m.g, e, h, ls[l], c);
         c = char_at(m.g, e, h, ls[nl], line_end(e->text, ls, nl), x);
@@ -1801,6 +1973,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_SETFONT_:
         e->font = (HANDLE)wp;
         if (e->font) edit_update_font_margins(h, e, 3);
+        e->lines_dirty = true;
         scroll_to_caret(h, e);
         caret_update(h, e);
         if (lp) invalidate(h);
@@ -1950,7 +2123,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         measure mm(h, e);
         int x = (short)LOWORD_(lp), y = (short)HIWORD_(lp), pos;
         if (multiline(h)) {
-            const auto &ls = ensure_lines(e);
+            const auto &ls = ensure_lines(h, e);
             int l = e->top_line + (y < 0 ? 0 : y / mm.g.line_height());
             if (l >= (int)ls.size()) l = (int)ls.size() - 1;
             pos = char_at(mm.g, e, h, ls[l], line_end(e->text, ls, l), x - 1 - e->lmargin);
@@ -2013,7 +2186,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0115: {                                                                           /* WM_VSCROLL */
         if (!multiline(h)) return 0;
-        int vis = visible_lines(h, e), lines = (int)ensure_lines(e).size();
+        int vis = visible_lines(h, e), lines = (int)ensure_lines(h, e).size();
         switch (LOWORD_(wp)) {
         case 0: scroll_lines(h, e, -1); break;                       /* SB_LINEUP */
         case 1: scroll_lines(h, e, 1); break;                        /* SB_LINEDOWN */
@@ -2031,19 +2204,19 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!multiline(h)) return def(h, m, wp, lp);
         scroll_lines(h, e, -(short)HIWORD_(wp) / 120 * 3);
         return 0;
-    case 0x0005: vscroll_update(h, e); return 1;                                             /* WM_SIZE */
+    case 0x0005: e->lines_dirty = true; vscroll_update(h, e); caret_update(h, e); return 1;  /* WM_SIZE */
     case 0x00B8: return e->modified;                                                         /* EM_GETMODIFY */
     case 0x00B9: e->modified = wp != 0; return 0;                                            /* EM_SETMODIFY */
-    case 0x00BA: return multiline(h) ? (LRESULT)ensure_lines(e).size() : 1;             /* EM_GETLINECOUNT */
+    case 0x00BA: return multiline(h) ? (LRESULT)ensure_lines(h, e).size() : 1;               /* EM_GETLINECOUNT */
     case 0x00BB: {                                                                           /* EM_LINEINDEX */
         if (!multiline(h)) return 0;   /* any line of a single-line edit starts at 0 (Win11 26100) */
-        const auto &ls = ensure_lines(e);
+        const auto &ls = ensure_lines(h, e);
         int l = (int)wp == -1 ? line_of(ls, e->caret) : (int)wp;
         return l >= 0 && l < (int)ls.size() ? ls[l] : -1;
     }
     case 0x00C1: {                                                                           /* EM_LINELENGTH */
         if (!multiline(h)) return (LRESULT)e->text.size();
-        const auto &ls = ensure_lines(e);
+        const auto &ls = ensure_lines(h, e);
         if ((int)wp == -1) {                                                                 /* unselected chars on the selected lines */
             int la = line_of(ls, sel_lo(e)), lb = line_of(ls, sel_hi(e));
             return (sel_lo(e) - ls[la]) + (line_end(e->text, ls, lb) - sel_hi(e));
@@ -2080,7 +2253,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!lp) return 0;
         int ls0 = 0, le = (int)e->text.size();
         if (multiline(h)) {
-            const auto &ls = ensure_lines(e);
+            const auto &ls = ensure_lines(h, e);
             if ((int)wp < 0 || (int)wp >= (int)ls.size()) return 0;
             ls0 = ls[wp]; le = line_end(e->text, ls, (int)wp);
         }
@@ -2181,6 +2354,9 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             client(h, &e->fmt_rect);
             e->has_fmt_rect = false;
         }
+        e->lines_dirty = true;
+        vscroll_update(h, e);
+        caret_update(h, e);
         if (m == 0x00B3) invalidate(h);
         return 0;
     }
@@ -2195,6 +2371,9 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             else e->rmargin = HIWORD_(lp);
         }
         if (font_bits) edit_update_font_margins(h, e, font_bits);
+        e->lines_dirty = true;
+        vscroll_update(h, e);
+        caret_update(h, e);
         invalidate(h);
         return 0;
     }
@@ -2232,7 +2411,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         measure mm(h, e);
         int y0 = e->has_fmt_rect ? e->fmt_rect.top : ((style_of(h) & 0x00800000u /* WS_BORDER */) ? 1 : 0);
         if (!multiline(h)) return MAKELONG_(text_origin(h, e, mm.g) + x_of(mm.g, e, h, 0, pos), y0);
-        const auto &ls = ensure_lines(e);
+        const auto &ls = ensure_lines(h, e);
         int l = line_of(ls, pos);
         int x0 = e->has_fmt_rect ? e->fmt_rect.left : 1;
         return MAKELONG_(x0 + e->lmargin + x_of(mm.g, e, h, ls[l], pos), y0 + (l - e->top_line) * mm.g.line_height());
@@ -2241,13 +2420,13 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         measure mm(h, e);
         int x = (short)LOWORD_(lp), y = (short)HIWORD_(lp);
         if (!multiline(h)) return MAKELONG_(char_at(mm.g, e, h, 0, (int)e->text.size(), x - text_origin(h, e, mm.g)), 0);
-        const auto &ls = ensure_lines(e);
+        const auto &ls = ensure_lines(h, e);
         int l = e->top_line + (y < 0 ? 0 : y / mm.g.line_height());
         if (l >= (int)ls.size()) l = (int)ls.size() - 1;
         return MAKELONG_(char_at(mm.g, e, h, ls[l], line_end(e->text, ls, l), x - 1 - e->lmargin), l);
     }
     case 0x00C3: return 0;                                                                   /* EM_LINESCROLL */
-    case 0x00C9: return multiline(h) ? line_of(ensure_lines(e), (int)wp == -1 ? e->caret : (int)wp) : 0;   /* EM_LINEFROMCHAR */
+    case 0x00C9: return multiline(h) ? line_of(ensure_lines(h, e), (int)wp == -1 ? e->caret : (int)wp) : 0;   /* EM_LINEFROMCHAR */
     }
     return def(h, m, wp, lp);
 }

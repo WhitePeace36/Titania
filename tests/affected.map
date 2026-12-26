@@ -16143,3 +16143,6 @@ tests/test_alim_olexml_1440.c        ^test_alim_olexml_1440\b
 src/setupapi_inf.cpp        ^test_dxsetup_inst_1440\b
 src/advpack.cpp             ^test_dxsetup_inst_1440\b
 tests/test_dxsetup_inst_1440.c ^test_dxsetup_inst_1440\b
+src/propsheet.cpp           ^(comctl32|test_dxsetup_dlg_1440)\b
+src/stdctrls.cpp            ^(dialog|comctl32|combobox|test_dxsetup_dlg_1440)\b
+tests/test_dxsetup_dlg_1440.c ^test_dxsetup_dlg_1440\b

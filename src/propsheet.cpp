@@ -233,6 +233,90 @@ std::u16string template_caption(const BYTE *t, size_t limit = MAX_TEMPLATE_BYTES
     }
     return out;
 }
+struct page_font {
+    bool has_font = false;
+    WORD point = 0, weight = 0;
+    BYTE italic = 0, charset = 0;
+    std::u16string face;
+};
+bool template_font(const BYTE *t, size_t limit, page_font *out)
+{
+    *out = {};
+    if (!t || limit < 18 || !tt_mem_readable(t, 4)) return false;
+    WORD w0 = 0, w1 = 0;
+    memcpy(&w0, t, 2); memcpy(&w1, t + 2, 2);
+    bool ex = (w0 == 1 && w1 == 0xFFFF);
+    size_t off = ex ? 26u : 18u;
+    if (limit < off || !tt_mem_readable(t, off)) return false;
+    DWORD style = 0;
+    memcpy(&style, t + (ex ? 12 : 0), sizeof style);
+    if (!(style & 0x40 /* DS_SETFONT */)) return false;
+    if (!skip_sz(t, off, limit, &off) || !skip_sz(t, off, limit, &off) || !skip_sz(t, off, limit, &off)) return false;
+    if (off > limit || limit - off < 2 || !tt_mem_readable(t + off, 2)) return false;
+    memcpy(&out->point, t + off, 2); off += 2;
+    if (ex) {
+        if (off > limit || limit - off < 4 || !tt_mem_readable(t + off, 4)) return false;
+        memcpy(&out->weight, t + off, 2);
+        WORD ic = 0; memcpy(&ic, t + off + 2, 2);
+        out->italic = (BYTE)(ic & 0xFF); out->charset = (BYTE)(ic >> 8);
+        off += 4;
+    }
+    while (off <= limit && limit - off >= 2 && tt_mem_readable(t + off, 2)) {
+        WORD ch = 0; memcpy(&ch, t + off, 2);
+        if (!ch) break;
+        out->face.push_back((char16_t)ch);
+        off += 2;
+    }
+    out->has_font = !out->face.empty();
+    return out->has_font;
+}
+void template_base_units(const BYTE *t, size_t limit, int *xbase, int *ybase)
+{
+    UI("user32", GetDialogBaseUnits, LONG (WINAPI *)(void));
+    LONG u = GetDialogBaseUnits_ ? GetDialogBaseUnits_() : 0x00100008;
+    *xbase = UI_LOWORD(u); *ybase = UI_HIWORD(u);
+    page_font pf;
+    if (!template_font(t, limit, &pf)) return;
+    HANDLE font = nullptr;
+    bool own = false;
+    if (pf.point == 0x7FFF) {
+        font = default_font();
+    } else {
+        UI("gdi32", CreateFontIndirectW, HANDLE (WINAPI *)(const void *));
+        struct { LONG h, w, esc, orient, weight; BYTE italic, underline, strike, charset, outprec, clipprec, quality, pitch; WCHAR face[32]; } lf = {};
+        lf.h = -(LONG)((pf.point * 96 + 36) / 72);
+        lf.weight = pf.weight ? pf.weight : 400;
+        lf.italic = pf.italic;
+        lf.charset = pf.charset ? pf.charset : 1;
+        size_t n = std::min<size_t>(pf.face.size(), 31);
+        for (size_t i = 0; i < n; i++) lf.face[i] = (WCHAR)pf.face[i];
+        font = CreateFontIndirectW_ ? CreateFontIndirectW_(&lf) : nullptr;
+        if (font) own = true;
+        else font = default_font();
+    }
+    if (!font) return;
+    window_dc d(nullptr, false);
+    if (d.dc) {
+        gdi g(d.dc);
+        HANDLE old = g.select(font);
+        static const char16_t alpha[] = u"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        SIZE sz = g.extent(alpha, 52);
+        if (sz.cx > 0) *xbase = (sz.cx / 26 + 1) / 2;
+        *ybase = g.line_height();
+        g.select(old);
+    }
+    if (own) { UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE)); DeleteObject_(font); }
+}
+HANDLE load_sheet_bmp(HINSTANCE inst, const void *res, bool ansi)
+{
+    if (!res) return nullptr;
+    if (ansi && (ULONG_PTR)res >= 0x10000) {
+        UI("user32", LoadBitmapA, HANDLE (WINAPI *)(HINSTANCE, const char *));
+        return LoadBitmapA_ ? LoadBitmapA_(inst, (const char *)res) : nullptr;
+    }
+    UI("user32", LoadBitmapW, HANDLE (WINAPI *)(HINSTANCE, const WCHAR *));
+    return LoadBitmapW_ ? LoadBitmapW_(inst, (const WCHAR *)res) : nullptr;
+}
 /* the page's template */
 const BYTE *page_template(page *pg, size_t *limit_out = nullptr)
 {
@@ -339,7 +423,7 @@ struct sheet {
     std::u16string caption, finish_text;
     RECT page_rect = {};   /* where pages go, sheet client coordinates */
     int header_h = 0;
-    HANDLE header_font = nullptr, watermark = nullptr, header_bmp = nullptr;
+    HANDLE header_font = nullptr, watermark = nullptr, header_bmp = nullptr, icon = nullptr;
     std::vector<HWND> changed_pages;
     std::vector<page *> creating;   /* pages inside create_page_window: their own WM_INITDIALOG may ask for them again */
 };
@@ -371,11 +455,20 @@ void cleanup_dead_sheet(sheet *s)
     std::vector<sheet_page> pages;
     pages.swap(s->pages);
     HANDLE bmp = (s->header_bmp && !(s->flags & PSH_USEHBMHEADER)) ? s->header_bmp : nullptr;
+    HANDLE wm = (s->watermark && !(s->flags & PSH_USEHBMWATERMARK)) ? s->watermark : nullptr;
+    HANDLE ic = (s->icon && !(s->flags & PSH_USEHICON)) ? s->icon : nullptr;
     s->header_bmp = nullptr;
+    s->watermark = nullptr;
+    s->icon = nullptr;
     delete s;
-    if (bmp) {
+    if (bmp || wm) {
         UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
-        DeleteObject_(bmp);
+        if (bmp) DeleteObject_(bmp);
+        if (wm) DeleteObject_(wm);
+    }
+    if (ic) {
+        UI("user32", DestroyIcon, BOOL (WINAPI *)(HANDLE));
+        if (DestroyIcon_) DestroyIcon_(ic);
     }
     for (sheet_page &sp : pages) if (sp.own) destroy_page(sp.pg.get());
 }
@@ -416,22 +509,99 @@ LRESULT page_notify(sheet *s, HWND page_hwnd, int code, LPARAM lp)
 }
 void map_dlg(HWND dlg, RECT *r) { UI("user32", MapDialogRect, BOOL (WINAPI *)(HWND, RECT *)); MapDialogRect_(dlg, r); }
 
-int page_index(sheet *s, page *pg);
-/* the largest page in pixels (through the sheet's dialog units) */
-SIZE max_page_size(sheet *s)
+/* Wizard97 exterior-page subclass: paint watermark + white background so DefDlgProc's COLOR_BTNFACE doesn't cover it */
+LRESULT WINAPI ext_page_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    int cx = 0, cy = 0;
+    UI("user32", GetPropW, HANDLE (WINAPI *)(HWND, const WCHAR *));
+    UI("user32", RemovePropW, HANDLE (WINAPI *)(HWND, const WCHAR *));
+    UI("user32", CallWindowProcW, LRESULT (WINAPI *)(wndproc_t, HWND, UINT, WPARAM, LPARAM));
+    UI("user32", CallWindowProcA, LRESULT (WINAPI *)(wndproc_t, HWND, UINT, WPARAM, LPARAM));
+    wndproc_t orig = (wndproc_t)GetPropW_(h, (const WCHAR *)u"PropSheetExtOrigProc");
+    bool ansi = GetPropW_(h, (const WCHAR *)u"PropSheetExtAnsi") != nullptr;
+    auto call_orig = [&]() -> LRESULT {
+        if (!orig) return defproc(h, m, wp, lp);
+        return ansi ? CallWindowProcA_(orig, h, m, wp, lp) : CallWindowProcW_(orig, h, m, wp, lp);
+    };
+    if (m == 0x0082 /* WM_NCDESTROY */) {
+        RemovePropW_(h, (const WCHAR *)u"PropSheetExtOrigProc");
+        RemovePropW_(h, (const WCHAR *)u"PropSheetExtAnsi");
+        return call_orig();
+    }
+    HWND par = parent_of(h);
+    sheet *s = par ? sheet_of(par) : nullptr;
+    if (s && s->wizard97 && (s->flags & PSH_WATERMARK) && s->watermark) {
+        if (m == 0x0014 /* WM_ERASEBKGND */ && wp) {
+            HDC dc = (HDC)wp;
+            RECT c; client_rect(h, &c);
+            gdi g(dc);
+            g.fill(c, sysbrush(COLOR_WINDOW));
+            struct BITMAP_ { LONG type, width, height, widthBytes; WORD planes, bpp; void *bits; } b = {};
+            UI("gdi32", GetObjectW, int (WINAPI *)(HANDLE, int, void *));
+            UI("gdi32", CreateCompatibleDC, HDC (WINAPI *)(HDC));
+            UI("gdi32", DeleteDC, BOOL (WINAPI *)(HDC));
+            if (GetObjectW_(s->watermark, sizeof b, &b) && b.width > 0 && b.height > 0) {
+                if (HDC mem = CreateCompatibleDC_(dc)) {
+                    gdi gm(mem);
+                    HANDLE o = gm.select(s->watermark);
+                    int cw = c.right - c.left, ch = c.bottom - c.top;
+                    if (s->flags & PSH_STRETCHWATERMARK) {
+                        UI("gdi32", StretchBlt, BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, int, int, DWORD));
+                        if (StretchBlt_) StretchBlt_(dc, 0, 0, cw, ch, mem, 0, 0, b.width, b.height, 0x00CC0020);
+                    } else {
+                        g.blit(0, 0, std::min<int>(b.width, cw), std::min<int>(b.height, ch), mem, 0, 0);
+                    }
+                    gm.select(o);
+                    DeleteDC_(mem);
+                }
+            }
+            return 1;
+        }
+        if (m == 0x0138 /* WM_CTLCOLORSTATIC */ || m == 0x0135 /* WM_CTLCOLORBTN */) {
+            LRESULT r = call_orig();
+            if (r == (LRESULT)sysbrush(COLOR_BTNFACE)) {
+                if (HDC dc = (HDC)wp) {
+                    UI("gdi32", SetBkColor, DWORD (WINAPI *)(HDC, DWORD));
+                    if (SetBkColor_) SetBkColor_(dc, syscolor(COLOR_WINDOW));
+                }
+                return (LRESULT)sysbrush(COLOR_WINDOW);
+            }
+            return r;
+        }
+    }
+    return call_orig();
+}
+
+int page_index(sheet *s, page *pg);
+struct sheet_sizes { int max_w = 0, max_ext_h = 0, max_int_h = 0; bool has_ext = false, has_int = false; };
+/* the largest page dimensions in pixels, mapping each page with its own DS_SETFONT base units */
+sheet_sizes max_page_sizes(sheet *s)
+{
+    sheet_sizes sz;
     for (sheet_page &sp : s->pages) {
         size_t lim = MAX_TEMPLATE_BYTES_;
         const BYTE *t = page_template(sp.pg.get(), &lim);
         if (!t) continue;
-        int w, h; template_dims(t, &w, &h, lim);
-        cx = std::max(cx, w); cy = std::max(cy, h);
+        int w, h, xb, yb;
+        template_dims(t, &w, &h, lim);
+        template_base_units(t, lim, &xb, &yb);
+        int pw = muldiv(w, xb, 4), ph = muldiv(h, yb, 8);
+        sz.max_w = std::max(sz.max_w, pw);
+        if (s->wizard97 && (sp.pg->p()->dwFlags & PSP_HIDEHEADER)) {
+            sz.max_ext_h = std::max(sz.max_ext_h, ph);
+            sz.has_ext = true;
+        } else {
+            sz.max_int_h = std::max(sz.max_int_h, ph);
+            sz.has_int = true;
+        }
     }
-    if (!cx) { cx = s->wizard ? 317 : 212; cy = s->wizard ? 143 : 188; }   /* the system's default sizes */
-    RECT r = { 0, 0, cx, cy };
-    map_dlg(s->hwnd, &r);
-    return { r.right, r.bottom };
+    if (!sz.max_w) {
+        RECT r = { 0, 0, s->wizard ? 317 : 212, s->wizard ? 143 : 188 };   /* the system's default sizes */
+        map_dlg(s->hwnd, &r);
+        sz.max_w = r.right;
+        sz.max_int_h = r.bottom;
+        sz.has_int = true;
+    }
+    return sz;
 }
 
 /* slot i if it still holds pg without a window, else the first such slot: the same HPROPSHEETPAGE may sit in the
@@ -488,6 +658,17 @@ HWND create_page_window(sheet *s, int i)
         return nullptr;
     }
     s->pages[(size_t)k].hwnd = h;
+    if (s->wizard97 && (pg->p()->dwFlags & PSP_HIDEHEADER) && (s->flags & PSH_WATERMARK) && s->watermark) {
+        UI("user32", SetPropW, BOOL (WINAPI *)(HWND, const WCHAR *, HANDLE));
+        UI("user32", SetWindowLongPtrW, LONG_PTR (WINAPI *)(HWND, int, LONG_PTR));
+        UI("user32", SetWindowLongPtrA, LONG_PTR (WINAPI *)(HWND, int, LONG_PTR));
+        LONG_PTR orig = pg->ansi ? SetWindowLongPtrA_(h, -4 /* GWLP_WNDPROC */, (LONG_PTR)ext_page_proc)
+                                 : SetWindowLongPtrW_(h, -4 /* GWLP_WNDPROC */, (LONG_PTR)ext_page_proc);
+        if (orig && tt_builtin_thunk_target((const void *)orig) != (const void *)ext_page_proc) {
+            SetPropW_(h, (const WCHAR *)u"PropSheetExtOrigProc", (HANDLE)orig);
+            if (pg->ansi) SetPropW_(h, (const WCHAR *)u"PropSheetExtAnsi", (HANDLE)1);
+        }
+    }
     if (comctl_v6_active() && !s->wizard) {
         UI("uxtheme", EnableThemeDialogTexture, LONG (WINAPI *)(HWND, DWORD));
         if (EnableThemeDialogTexture_) EnableThemeDialogTexture_(h, 6 /* ETDT_ENABLETAB */);
@@ -718,7 +899,8 @@ void remove_page(sheet *s, int i)
 void layout(sheet *s)
 {
     UI("user32", AdjustWindowRectEx, BOOL (WINAPI *)(RECT *, DWORD, BOOL, DWORD));
-    SIZE ps = max_page_size(s);
+    sheet_sizes sz = max_page_sizes(s);
+    SIZE ps = { sz.max_w, sz.max_int_h };
     RECT m = { 0, 0, 4, 4 }; map_dlg(s->hwnd, &m);   /* margins: 4 dialog units */
     RECT bs = { 0, 0, 50, 14 }; map_dlg(s->hwnd, &bs);
     int mx = m.right, my = m.bottom, bw = bs.right, bh = bs.bottom, cw, ch;
@@ -751,8 +933,12 @@ void layout(sheet *s)
     } else {
         s->header_h = 0;
         if (s->wizard97 && (s->flags & PSH_HEADER)) { RECT hr = { 0, 0, 0, 36 }; map_dlg(s->hwnd, &hr); s->header_h = hr.bottom; }
-        s->page_rect = { 0, s->header_h, ps.cx, s->header_h + ps.cy };
-        if (!s->wizard97) { s->page_rect.left = mx * 2; s->page_rect.top = my * 2; s->page_rect.right += mx * 2; s->page_rect.bottom += my * 2; }
+        if (s->wizard97) {
+            int total_h = std::max(sz.max_ext_h, sz.has_int ? s->header_h + sz.max_int_h : 0);
+            s->page_rect = { 0, s->header_h, sz.max_w, total_h };
+        } else {
+            s->page_rect = { mx * 2, my * 2, mx * 2 + ps.cx, my * 2 + ps.cy };
+        }
         cw = s->page_rect.right + (s->wizard97 ? 0 : mx * 2);
         int ly = s->page_rect.bottom + my;
         set_window_pos(item(s->hwnd, IDC_SUNKEN_LINE), nullptr, 0, ly, cw, 2, 0x0014);
@@ -777,6 +963,12 @@ void layout(sheet *s)
         x = pr.left + ((pr.right - pr.left) - (wr.right - wr.left)) / 2; y = pr.top + ((pr.bottom - pr.top) - (wr.bottom - wr.top)) / 2;
     }
     set_window_pos(s->hwnd, nullptr, x, y, wr.right - wr.left, wr.bottom - wr.top, 0x0014);
+    for (sheet_page &sp : s->pages) {
+        if (!sp.hwnd) continue;
+        RECT pr = s->page_rect;
+        if (s->wizard97 && (sp.pg->p()->dwFlags & PSP_HIDEHEADER)) pr.top = 0;
+        set_window_pos(sp.hwnd, nullptr, pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top, 0x0014);
+    }
 }
 
 void paint_header(sheet *s, HDC dc)
@@ -830,6 +1022,10 @@ INT_PTR sheet_msg(sheet *s, HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
         for (size_t i = 0; i < s->pages.size(); i++) add_tab(s, (int)i);
         set_text(h, s->caption);
+        if (s->icon) {
+            send(h, 0x0080 /* WM_SETICON */, 1 /* ICON_BIG */, (LPARAM)s->icon);
+            send(h, 0x0080 /* WM_SETICON */, 0 /* ICON_SMALL */, (LPARAM)s->icon);
+        }
         if (!s->dead && (s->h.dwFlags & PSH_USECALLBACK) && s->h.pfnCallback) call_sheet_cb(s->h.pfnCallback, h, PSCB_INITIALIZED, 0);
         if (s->dead) return FALSE;
         layout(s);
@@ -904,6 +1100,13 @@ INT_PTR sheet_msg(sheet *s, HWND h, UINT m, WPARAM wp, LPARAM lp)
         s->header_font = nullptr;
         if (s->header_bmp && !(s->flags & PSH_USEHBMHEADER)) DeleteObject_(s->header_bmp);   /* ours: loaded from the resource */
         s->header_bmp = nullptr;
+        if (s->watermark && !(s->flags & PSH_USEHBMWATERMARK)) DeleteObject_(s->watermark);
+        s->watermark = nullptr;
+        if (s->icon && !(s->flags & PSH_USEHICON)) {
+            UI("user32", DestroyIcon, BOOL (WINAPI *)(HANDLE));
+            if (DestroyIcon_) DestroyIcon_(s->icon);
+        }
+        s->icon = nullptr;
         std::vector<sheet_page> pages;
         pages.swap(s->pages);   /* empty before PSPCB_RELEASE callbacks run */
         s->active = -1;
@@ -1081,7 +1284,7 @@ INT_PTR WINAPI sheet_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     return r;
 }
 /* this dialog's procedure as a program reads it (DWLP_DLGPROC): a thunk in the owning DLL's image */
-TT_IMAGE_PROCS("comctl32", dlgproc_sheet, (void *)sheet_proc)
+TT_IMAGE_PROCS("comctl32", dlgproc_sheet, (void *)sheet_proc, (void *)ext_page_proc)
 
 /* the sheet's dialog template: buttons (and a tab control) placed by layout() */
 struct tmpl {
@@ -1126,7 +1329,22 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     s->modeless = s->flags & PSH_MODELESS;
     if (s->wizard97 && (s->flags & PSH_HEADER) && hsz >= offsetof(PROPSHEETHEADER_, hbmHeader) + sizeof(snap.hbmHeader)) {
         if (s->flags & PSH_USEHBMHEADER) s->header_bmp = snap.hbmHeader;
-        else if (snap.hbmHeader) { UI("user32", LoadBitmapW, HANDLE (WINAPI *)(HINSTANCE, const WCHAR *)); s->header_bmp = LoadBitmapW_(snap.hInstance, (const WCHAR *)snap.hbmHeader); }
+        else s->header_bmp = load_sheet_bmp(snap.hInstance, snap.hbmHeader, ansi);
+    }
+    if (s->wizard97 && (s->flags & PSH_WATERMARK) && hsz >= offsetof(PROPSHEETHEADER_, hbmWatermark) + sizeof(snap.hbmWatermark)) {
+        if (s->flags & PSH_USEHBMWATERMARK) s->watermark = snap.hbmWatermark;
+        else s->watermark = load_sheet_bmp(snap.hInstance, snap.hbmWatermark, ansi);
+    }
+    if (s->flags & PSH_USEHICON) {
+        s->icon = snap.hIcon;
+    } else if ((s->flags & PSH_USEICONID) && snap.hIcon) {
+        if (ansi && (ULONG_PTR)snap.hIcon >= 0x10000) {
+            UI("user32", LoadImageA, HANDLE (WINAPI *)(HINSTANCE, const char *, UINT, int, int, UINT));
+            if (LoadImageA_) s->icon = LoadImageA_(snap.hInstance, (const char *)snap.hIcon, 1 /* IMAGE_ICON */, 0, 0, 0x40 /* LR_DEFAULTSIZE */);
+        } else {
+            UI("user32", LoadImageW, HANDLE (WINAPI *)(HINSTANCE, const WCHAR *, UINT, int, int, UINT));
+            if (LoadImageW_) s->icon = LoadImageW_(snap.hInstance, (const WCHAR *)snap.hIcon, 1 /* IMAGE_ICON */, 0, 0, 0x40 /* LR_DEFAULTSIZE */);
+        }
     }
     /* pages */
     if (s->flags & PSH_PROPSHEETPAGE) {
@@ -1156,15 +1374,27 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     if (s->start < 0 || s->start >= (int)s->pages.size()) s->start = 0;
     s->caption = res_string(snap.hInstance, snap.pszCaption, ansi);
     if ((s->flags & PSH_PROPTITLE) && !s->wizard) s->caption = u"Properties for " + s->caption;
-    /* the template */
+    /* the template: inherit the first page's DS_SETFONT (or omit DS_SETFONT if no page sets one) */
+    page_font sf;
+    bool sheet_has_font = false;
+    if (s->pages.empty()) {
+        sheet_has_font = true; sf.point = 8; sf.face = u"MS Shell Dlg";
+    } else {
+        for (sheet_page &sp : s->pages) {
+            size_t lim = MAX_TEMPLATE_BYTES_;
+            const BYTE *tp = page_template(sp.pg.get(), &lim);
+            if (tp && template_font(tp, lim, &sf)) { sheet_has_font = true; break; }
+        }
+    }
     tmpl t;
-    DWORD style = 0x80000000 /* WS_POPUP */ | 0x00C00000 /* WS_CAPTION */ | 0x00080000 /* WS_SYSMENU */ | 0x80 /* DS_MODALFRAME */ | 0x40 /* DS_SETFONT */
+    DWORD style = 0x80000000 /* WS_POPUP */ | 0x00C00000 /* WS_CAPTION */ | 0x00080000 /* WS_SYSMENU */ | 0x80 /* DS_MODALFRAME */
+                | (sheet_has_font ? 0x40u /* DS_SETFONT */ : 0u)
                 | 0x4 /* DS_3DLOOK */ | ((s->flags & PSH_NOCONTEXTHELP) || s->wizard ? 0 : 0x2000 /* DS_CONTEXTHELP */);
     t.dword(style); t.dword(0x10000 /* WS_EX_CONTROLPARENT */);
     WORD ncontrols = s->wizard ? 6 : 5;
     t.w.push_back(ncontrols); t.w.push_back(0); t.w.push_back(0); t.w.push_back(200); t.w.push_back(150);
     t.w.push_back(0); t.w.push_back(0xFFFF); t.w.push_back(0x8002); t.w.push_back(0);   /* no menu, WC_DIALOG atom (#32770), empty title */
-    t.w.push_back(8); t.str(u"MS Shell Dlg");
+    if (sheet_has_font) { t.w.push_back(sf.point); t.str(sf.face.c_str()); }
     if (s->wizard) {
         t.control(0x10 /* SS_ETCHEDHORZ */, IDC_SUNKEN_LINE, nullptr, 0x0082, u"");
         t.control(0x00010000 | 0x00020000 /* WS_TABSTOP | WS_GROUP */, IDC_BACK_BUTTON, nullptr, 0x0080, u"< &Back");
