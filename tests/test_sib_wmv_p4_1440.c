@@ -570,20 +570,26 @@ static void test_p4_tail_w1(void *nx_ptr)
     if (!hrt) return;
 
     typedef HANDLE (WINAPI *rl_rega_t)(LPCSTR);
+    typedef HANDLE (WINAPI *rl_regw_t)(LPCWSTR);
     typedef void   (WINAPI *rl_dereg_t)(HANDLE);
     typedef DWORD  (WINAPI *qwi_t)(void *, PVOID, BOOL);
     typedef DWORD  (WINAPI *sioc_t)(HANDLE, void *);
 
-    rl_rega_t  pRegA  = (rl_rega_t)(void *)GetProcAddress(hrt, "RouterLogRegisterA");
-    rl_dereg_t pDereg = (rl_dereg_t)(void *)GetProcAddress(hrt, "RouterLogDeregisterA");
-    qwi_t      pQwi   = (qwi_t)(void *)GetProcAddress(hrt, "QueueWorkItem");
-    sioc_t     pSioc  = (sioc_t)(void *)GetProcAddress(hrt, "SetIoCompletionProc");
-    CHECK(pRegA && pDereg && pQwi && pSioc, "rtutils exports");
-    if (!pRegA || !pDereg || !pQwi || !pSioc) return;
+    rl_rega_t  pRegA   = (rl_rega_t)(void *)GetProcAddress(hrt, "RouterLogRegisterA");
+    rl_regw_t  pRegW   = (rl_regw_t)(void *)GetProcAddress(hrt, "RouterLogRegisterW");
+    rl_dereg_t pDereg  = (rl_dereg_t)(void *)GetProcAddress(hrt, "RouterLogDeregisterA");
+    rl_dereg_t pDeregW = (rl_dereg_t)(void *)GetProcAddress(hrt, "RouterLogDeregisterW");
+    qwi_t      pQwi    = (qwi_t)(void *)GetProcAddress(hrt, "QueueWorkItem");
+    sioc_t     pSioc   = (sioc_t)(void *)GetProcAddress(hrt, "SetIoCompletionProc");
+    CHECK(pRegA && pRegW && pDereg && pDeregW && pQwi && pSioc, "rtutils exports");
+    if (!pRegA || !pRegW || !pDereg || !pDeregW || !pQwi || !pSioc) return;
 
     HANDLE hlog = pRegA("caf\xE9_src");
     CHECK(hlog != NULL, "SIB-ACP-8 RouterLogRegisterA non-ASCII ACP");
     if (hlog) pDereg(hlog);
+    HANDLE hlogW = pRegW(L"caf\x00E9_src");
+    CHECK(hlogW != NULL, "SIB-ACP-8 RouterLogRegisterW non-ASCII UTF-16");
+    if (hlogW) pDeregW(hlogW);
 
     /* LT-C2-06: NX callback rejection */
     CHECK(pQwi(nx_ptr, NULL, FALSE) == ERROR_INVALID_PARAMETER, "LT-C2-06 QueueWorkItem rejects NX callback");
@@ -788,9 +794,21 @@ static void test_cfb_oom(void)
             IStorage_Release(s1);
         }
         IStorage *s2 = NULL;
-        hr = StgOpenStorageOnILockBytes(mem_lb, NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &s2);
-        CHECK(SUCCEEDED(hr) && s2, "StgOpenStorageOnILockBytes round-trip hr=0x%08lx", (unsigned long)hr);
-        if (s2) IStorage_Release(s2);
+        hr = StgOpenStorageOnILockBytes(mem_lb, NULL, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, NULL, 0, &s2);
+        CHECK(SUCCEEDED(hr) && s2, "StgOpenStorageOnILockBytes RW check_writable mini-stream hr=0x%08lx", (unsigned long)hr);
+        if (s2) {
+            IStream *stm = NULL;
+            hr = IStorage_OpenStream(s2, L"Data", NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &stm);
+            CHECK(SUCCEEDED(hr) && stm, "OpenStream mini-stream after RW reopen");
+            if (stm) {
+                char buf[16] = {0};
+                ULONG br = 0;
+                IStream_Read(stm, buf, sizeof(buf), &br);
+                CHECK(br == 7 && strcmp(buf, "cfb-ok") == 0, "mini-stream payload round-trip got '%s'", buf);
+                IStream_Release(stm);
+            }
+            IStorage_Release(s2);
+        }
         ILockBytes_Release(mem_lb);
     }
 }

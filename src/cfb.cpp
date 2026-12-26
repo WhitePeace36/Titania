@@ -333,13 +333,16 @@ HRESULT File::check_writable()
     for (uint32_t s : difat_secs) if (s >= n || fat[s] != DIFSECT || !claim(s)) return STG_E_DOCFILECORRUPT;
     for (uint32_t s : dir_secs) if (!claim(s)) return STG_E_DOCFILECORRUPT;
     for (uint32_t s : minifat_secs) if (!claim(s)) return STG_E_DOCFILECORRUPT;
-    std::vector<uint8_t> mini_owner(minifat.size());
+    size_t mn = minifat.size();
+    uint8_t *mini_raw = (uint8_t *)calloc(mn ? mn : 1, 1);
+    if (!mini_raw) return STG_E_INSUFFICIENTMEMORY;
+    FreeGuard mini_guard{ mini_raw };
     for (uint32_t i = 0; i < dir.size(); i++) {
         if (dir[i].type != T_STREAM && dir[i].type != T_ROOT) continue;
         const std::vector<uint32_t> *c;
         if (get_chain(i, c) < 0) return STG_E_DOCFILECORRUPT;
         if (is_mini(i, dir[i].size)) {
-            for (uint32_t m : *c) { if (m >= mini_owner.size() || mini_owner[m] || minifat[m] == FREESECT) return STG_E_DOCFILECORRUPT; mini_owner[m] = 1; }
+            for (uint32_t m : *c) { if (m >= mn || mini_raw[m] || minifat[m] == FREESECT) return STG_E_DOCFILECORRUPT; mini_raw[m] = 1; }
         } else for (uint32_t x : *c) if (!claim(x)) return STG_E_DOCFILECORRUPT;
     }
     return S_OK;

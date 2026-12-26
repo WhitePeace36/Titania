@@ -651,10 +651,9 @@ static WINAPI HANDLE tt_RouterLogRegisterW(LPCWSTR lpszSource)
         return nullptr;
     }
     std::string src = tt_u16_to_utf8(w);
-    std::string u8 = tt_u16_to_utf8(tt_acp_to_u16(src));
     tt::ScopedLock lk(g_rt_mu);
     uintptr_t h = g_next_rlog_id++;
-    g_rlog_clients[h] = { std::move(u8), 0 };
+    g_rlog_clients[h] = { std::move(src), 0 };
     return (HANDLE)h;
 }
 
