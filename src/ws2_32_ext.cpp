@@ -1512,11 +1512,13 @@ static WINAPI DWORD tt_ProcessSocketNotifications(HANDLE iocp, uint32_t reg_cnt,
     if (got_cnt && !user_writable(got_cnt, sizeof *got_cnt)) return ERROR_INVALID_PARAMETER;
     tt::Ref port = iocp ? tt::handle(iocp, TT_OBJ_IOCP) : tt::Ref();
     if (!port) return ERROR_INVALID_HANDLE;
-    tt::guest_array<SockNotifyReg_, 32> snap(reg_cnt);
     if (reg_cnt > 0) {
         size_t bytes = 0;
         if (!regs || __builtin_mul_overflow((size_t)reg_cnt, sizeof(SockNotifyReg_), &bytes) || !user_writable(regs, bytes))
             return ERROR_INVALID_PARAMETER;
+    }
+    tt::guest_array<SockNotifyReg_, 32> snap(reg_cnt);
+    if (reg_cnt > 0) {
         if (!snap.p) return ERROR_NOT_ENOUGH_MEMORY;
         if (!snap.read(regs, reg_cnt)) return ERROR_INVALID_PARAMETER;
         for (uint32_t i = 0; i < reg_cnt; i++) {

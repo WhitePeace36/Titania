@@ -17,6 +17,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -66,7 +67,16 @@ static DWORD WINAPI http_server_thread(LPVOID arg)
             const char *resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
             if (strstr(req, "GET /redir ")) {
                 resp = "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            } else if (strstr(req, "GET /final ")) {
+            } else if (strstr(req, "GET /redir-long ")) {
+                static char long_resp[512];
+                char path[320];
+                memcpy(path, "/final-", 7);
+                memset(path + 7, 'a', 290);
+                path[297] = '\0';
+                snprintf(long_resp, sizeof(long_resp),
+                         "HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", path);
+                resp = long_resp;
+            } else if (strstr(req, "GET /final")) {
                 resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nFINAL";
             } else if (strstr(req, "GET /auth-multi ")) {
                 resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Negotiate, NTLM\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -203,6 +213,14 @@ static void test_ws2_ext(void)
         CHECK(iocp != NULL, "CreateIoCompletionPort");
         SOCKET s1 = INVALID_SOCKET, s2 = INVALID_SOCKET;
         CHECK(make_tcp_pair(&s1, &s2), "make_tcp_pair");
+
+        /* H17F-2 R1: huge reg_cnt with NULL/overflow must fail immediately with ERROR_INVALID_PARAMETER (no multi-GB alloc) */
+        if (iocp) {
+            DWORD rc_null = pPSN(iocp, 0x20000000u, NULL, 0, 0, NULL, NULL);
+            CHECK(rc_null == ERROR_INVALID_PARAMETER, "H17F-2 huge reg_cnt NULL rc=%lu want 87", (unsigned long)rc_null);
+            DWORD rc_ovf = pPSN(iocp, 0xFFFFFFFFu, (SOCK_NOTIFY_REG_ *)(uintptr_t)0x10000, 0, 0, NULL, NULL);
+            CHECK(rc_ovf == ERROR_INVALID_PARAMETER, "H17F-2 overflow reg_cnt rc=%lu want 87", (unsigned long)rc_ovf);
+        }
 
         /* H17F-2: PAGE_READONLY regs[] must fail with ERROR_INVALID_PARAMETER without crashing */
         void *pg = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -364,8 +382,10 @@ typedef inet_cb_t (WINAPI *pfn_InternetSetStatusCallbackA)(HANDLE, inet_cb_t);
 typedef BOOL (WINAPI *pfn_InternetCloseHandle)(HANDLE);
 
 typedef struct {
-    int resolving_ok, resolved_ok, connecting_ok, connected_ok, redirect_ok;
+    int resolving_ok, resolved_ok, connecting_ok, connected_ok, redirect_ok, long_redirect_ok;
     int bad_str, bad_len, bad_addr;
+    int unwind_on_resolve;
+    jmp_buf *jb;
 } wi_wide_state_;
 
 static void CALLBACK wi_wide_cb(HANDLE h, DWORD_PTR ctx, DWORD status, LPVOID info, DWORD len)
@@ -380,6 +400,7 @@ static void CALLBACK wi_wide_cb(HANDLE h, DWORD_PTR ctx, DWORD status, LPVOID in
         if (len != (DWORD)(wlen + 1)) st->bad_len++;
         if (status == 10) {
             if (wcscmp(ws, L"127.0.0.1") == 0) st->resolving_ok++; else st->bad_str++;
+            if (st->unwind_on_resolve && st->jb) longjmp(*st->jb, 1);
         } else if (status == 11) {
             if (wcscmp(ws, L"127.0.0.1") == 0) st->resolved_ok++; else st->bad_str++;
         } else if (status == 20) {
@@ -387,7 +408,9 @@ static void CALLBACK wi_wide_cb(HANDLE h, DWORD_PTR ctx, DWORD status, LPVOID in
         } else if (status == 21) {
             if (wcscmp(ws, L"127.0.0.1") == 0) st->connected_ok++; else st->bad_str++;
         } else if (status == 110) {
-            if (wcsstr(ws, L"/final") != NULL) st->redirect_ok++; else st->bad_str++;
+            if (wcsstr(ws, L"/final-") != NULL && wlen > 280) st->long_redirect_ok++;
+            else if (wcsstr(ws, L"/final") != NULL) st->redirect_ok++;
+            else st->bad_str++;
         }
         /* Mutating callback buffer must not corrupt internal host/URL strings */
         *(WCHAR *)info = 0;
@@ -449,6 +472,36 @@ static void test_wininet_cb(void)
         CHECK(st.bad_str == 0 && st.bad_len == 0 && st.bad_addr == 0,
               "H17F-3 wide cb errors str=%d len=%d addr=%d", st.bad_str, st.bad_len, st.bad_addr);
         if (req) pClose(req);
+
+        /* H17F-3 R1: >256-char UTF-16 redirect URL */
+        wi_wide_state_ stL;
+        memset(&stL, 0, sizeof(stL));
+        HANDLE reqL = pReqW(con, L"GET", L"/redir-long", NULL, NULL, NULL, 0, (DWORD_PTR)&stL);
+        CHECK(reqL && pSendW(reqL, NULL, 0, NULL, 0), "H17F-3 long redir send");
+        CHECK(stL.long_redirect_ok == 1 && stL.bad_str == 0 && stL.bad_len == 0 && stL.bad_addr == 0,
+              "H17F-3 long redir ok=%d str=%d len=%d addr=%d",
+              stL.long_redirect_ok, stL.bad_str, stL.bad_len, stL.bad_addr);
+        if (reqL) pClose(reqL);
+
+        /* H17F-3 R1: longjmp/unwind out of wide status callback must cleanly release staged buffer */
+        pSetOptA(NULL, 39, NULL, 0);
+        jmp_buf jb;
+        wi_wide_state_ stU;
+        memset(&stU, 0, sizeof(stU));
+        stU.unwind_on_resolve = 1;
+        stU.jb = &jb;
+        HANDLE reqU = pReqW(con, L"GET", L"/final", NULL, NULL, NULL, 0, (DWORD_PTR)&stU);
+        int jumped = 0;
+        if (reqU) {
+            if (setjmp(jb) == 0) {
+                pSendW(reqU, NULL, 0, NULL, 0);
+            } else {
+                jumped = 1;
+            }
+            pClose(reqU);
+        }
+        CHECK(jumped == 1 && stU.resolving_ok == 1, "H17F-3 wide cb unwind jumped=%d res=%d", jumped, stU.resolving_ok);
+
         if (con) pClose(con);
         pClose(ses);
     }

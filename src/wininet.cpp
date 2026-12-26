@@ -435,32 +435,30 @@ void notify_str(inet *h, DWORD status, const std::string &s)
     DWORD_PTR ctx = h->ctx;
     pthread_mutex_unlock(&h->mu);
     if (!cb || !ctx || !tt_code_callable((const void *)cb)) return;
+    void *buf = nullptr;
+    DWORD len = 0;
     if (wide) {
         int need = tt_utf8_to_utf16(s.c_str(), -1, nullptr, 0);
         if (need <= 0) need = 1;
-        tt::GuestScratch<WCHAR[256]> stk;
-        WCHAR *buf = (need <= 256 && stk) ? *stk.get() : (WCHAR *)tt_heap_alloc((size_t)need * sizeof(WCHAR), false);
-        if (!buf) return;
-        bool heap_buf = (!stk || buf != *stk.get());
-        if (tt_utf8_to_utf16(s.c_str(), -1, buf, need) <= 0) { buf[0] = 0; need = 1; }
-        tt::UnwindUndo free_buf(heap_buf ? (void *)buf : nullptr, [](void *p) { if (p) tt_heap_free(p); });
-        { tt::AppCall app; cb(h->self, ctx, status, buf, (DWORD)need); }
-        free_buf.end();
-        if (heap_buf) tt_heap_free(buf);
+        WCHAR *wb = (WCHAR *)tt_heap_alloc((size_t)need * sizeof(WCHAR), false);
+        if (!wb) return;
+        if (tt_utf8_to_utf16(s.c_str(), -1, wb, need) <= 0) { wb[0] = 0; need = 1; }
+        buf = wb;
+        len = (DWORD)need;
     } else {
         tt::UA a(s.c_str());
         const char *as = a.c_str();
         size_t need = strlen(as) + 1;
-        tt::GuestScratch<char[256]> stk;
-        char *buf = (need <= 256 && stk) ? *stk.get() : (char *)tt_heap_alloc(need, false);
-        if (!buf) return;
-        bool heap_buf = (!stk || buf != *stk.get());
-        memcpy(buf, as, need);
-        tt::UnwindUndo free_buf(heap_buf ? (void *)buf : nullptr, [](void *p) { if (p) tt_heap_free(p); });
-        { tt::AppCall app; cb(h->self, ctx, status, buf, (DWORD)need); }
-        free_buf.end();
-        if (heap_buf) tt_heap_free(buf);
+        char *ab = (char *)tt_heap_alloc(need, false);
+        if (!ab) return;
+        memcpy(ab, as, need);
+        buf = ab;
+        len = (DWORD)need;
     }
+    tt::UnwindUndo free_buf(buf, [](void *p) { if (p) tt_heap_free(p); });
+    { tt::AppCall app; cb(h->self, ctx, status, buf, len); }
+    free_buf.end();
+    tt_heap_free(buf);
 }
 void complete(inet *h, DWORD_PTR result, DWORD error)
 {

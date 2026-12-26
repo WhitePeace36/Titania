@@ -1225,9 +1225,7 @@ std::vector<nsi_waiter> nsi_waiters;
 uint32_t ip_waiters_active;   /* atomic: pending or completing NotifyAddr/Route/NSI requests (fast path for tt_iphlp_thread_gone) */
 tt_completing nsi_completing;   /* popped NSI waiters (note_lock) */
 tt_completing ip_completing;    /* popped NotifyAddr/RouteChange waiters (note_lock) */
-uint64_t nsi_gen = 0;
 std::vector<mib_sub *> subs;
-uint64_t note_gen;
 uint32_t note_gen_word = 0;   /* atomic futex word for off-lock sync NotifyAddrChange/NotifyRouteChange/NSI waits */
 int monitor_state = 0;   /* 0 = stopped, 1 = starting, 2 = running */
 std::vector<std::pair<void (*)(void *), void *>> addr_hooks;   /* ws2_32's SIO_ADDRESS_LIST_CHANGE: called once at the next change */
@@ -1441,8 +1439,6 @@ WINAPI DWORD monitor(void *arg)
             }
             if (!ip_done.empty()) ip_completing.begin();
             if (!nsi_done.empty()) nsi_completing.begin();
-            note_gen++;
-            nsi_gen++;
             __atomic_add_fetch(&note_gen_word, 1u, __ATOMIC_RELEASE);
             pthread_cond_broadcast(&note_cond);
             syscall(SYS_futex, &note_gen_word, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
