@@ -6350,8 +6350,8 @@ static HRESULT CDECL tt_AVISaveW(const WCHAR *szFile, GUID *pclsidHandler, AVISA
     size_t flen = 0;
     if (!szFile || !tt_safe_cwcsnlen(szFile, 32768, &flen) || flen == 0 || nStreams <= 0 || (size_t)nStreams > MAX_STREAMS)
         return AVIERR_BADPARAM_;
-    std::vector<IAVIStream_ *> streams((size_t)nStreams);
-    std::vector<AVICOMPRESSOPTIONS_ *> opts((size_t)nStreams);
+    IAVIStream_ *streams[MAX_STREAMS] = {};
+    AVICOMPRESSOPTIONS_ *opts[MAX_STREAMS] = {};
     streams[0] = pavi;
     opts[0] = lpOptions;
     tt_va_list ap;
@@ -6361,7 +6361,7 @@ static HRESULT CDECL tt_AVISaveW(const WCHAR *szFile, GUID *pclsidHandler, AVISA
         opts[(size_t)i]    = __builtin_va_arg(ap, AVICOMPRESSOPTIONS_ *);
     }
     tt_va_end(ap);
-    return tt_AVISaveVW(szFile, pclsidHandler, lpfnCallback, nStreams, streams.data(), opts.data());
+    return tt_AVISaveVW(szFile, pclsidHandler, lpfnCallback, nStreams, streams, opts);
 }
 
 static HRESULT CDECL tt_AVISaveA(const char *szFile, GUID *pclsidHandler, AVISAVECALLBACK_ lpfnCallback,
@@ -6370,8 +6370,8 @@ static HRESULT CDECL tt_AVISaveA(const char *szFile, GUID *pclsidHandler, AVISAV
     size_t flen = 0;
     if (!szFile || !tt_safe_cstrnlen(szFile, 32768, &flen) || flen == 0 || nStreams <= 0 || (size_t)nStreams > MAX_STREAMS)
         return AVIERR_BADPARAM_;
-    std::vector<IAVIStream_ *> streams((size_t)nStreams);
-    std::vector<AVICOMPRESSOPTIONS_ *> opts((size_t)nStreams);
+    IAVIStream_ *streams[MAX_STREAMS] = {};
+    AVICOMPRESSOPTIONS_ *opts[MAX_STREAMS] = {};
     streams[0] = pavi;
     opts[0] = lpOptions;
     tt_va_list ap;
@@ -6381,7 +6381,7 @@ static HRESULT CDECL tt_AVISaveA(const char *szFile, GUID *pclsidHandler, AVISAV
         opts[(size_t)i]    = __builtin_va_arg(ap, AVICOMPRESSOPTIONS_ *);
     }
     tt_va_end(ap);
-    return tt_AVISaveVA(szFile, pclsidHandler, lpfnCallback, nStreams, streams.data(), opts.data());
+    return tt_AVISaveVA(szFile, pclsidHandler, lpfnCallback, nStreams, streams, opts);
 }
 
 /* ================================================================== IGetFrame API exports */

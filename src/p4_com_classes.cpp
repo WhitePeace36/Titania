@@ -548,12 +548,26 @@ static ComBox<T> adopt_com(T *p)
 }
 
 template <typename T>
+static HRESULT qi_guest_hr(IUnknown *u, const GUID &iid, T **out)
+{
+    *out = nullptr;
+    struct QiStage { GUID iid; void *out; };
+    GuestBuf g;
+    auto *st = static_cast<QiStage *>(g.alloc(sizeof(QiStage), true));
+    if (!st) return E_OUTOFMEMORY;
+    st->iid = iid;
+    HRESULT hr;
+    { tt::AppCall app; hr = u->QueryInterface(st->iid, &st->out); }
+    *out = static_cast<T *>(st->out);
+    return hr;
+}
+
+template <typename T>
 static T *qi_guest(IUnknown *u, const GUID &iid, std::initializer_list<size_t> slots = {})
 {
     if (!tt_probe_com_slots(u, {})) return nullptr;
     T *out = nullptr;
-    HRESULT hr;
-    { tt::AppCall app; hr = u->QueryInterface(iid, reinterpret_cast<void **>(&out)); }
+    HRESULT hr = qi_guest_hr(u, iid, &out);
     if (hr < 0 || !out) return nullptr;
     if (!tt_probe_com_slots(out, slots)) { tt::com_release_safe(out); return nullptr; }
     return out;
@@ -4381,14 +4395,10 @@ class SingleCPCTearOff final : public IConnectionPointContainer_ {
             IUnknown *sink = nullptr;
             HRESULT hr = E_NOINTERFACE;
             /* Win11 ADO ConnectionEvents CP prefers IID_ConnectionEventsVt first to match native sink QI order */
-            if (cpc_->has_alt_) {
-                tt::AppCall app;
-                hr = pUnkSink->QueryInterface(cpc_->alt_iid_, (void **)&sink);
-            }
-            if (hr < 0 || !sink) {
-                tt::AppCall app;
-                hr = pUnkSink->QueryInterface(cpc_->iid_, (void **)&sink);
-            }
+            if (cpc_->has_alt_)
+                hr = qi_guest_hr(pUnkSink, cpc_->alt_iid_, &sink);
+            if (hr < 0 || !sink)
+                hr = qi_guest_hr(pUnkSink, cpc_->iid_, &sink);
             if (hr < 0 || !sink || !tt_probe_com_slots(sink, {})) {
                 if (hr >= 0 && sink) tt::com_release_safe(sink);
                 (void)tt_poke(pdwCookie, (DWORD)0);
@@ -5241,9 +5251,8 @@ public:
     {
         if (!obj || !tt_probe_com_slots(obj, {})) return E_INVALIDARG;
         _Parameter_ *p = nullptr;
-        HRESULT hr;
         SelfPin pin(this);
-        { tt::AppCall app; hr = obj->QueryInterface(IID__Parameter_, (void **)&p); }
+        HRESULT hr = qi_guest_hr(obj, IID__Parameter_, &p);
         if (hr < 0 || !p) return hr < 0 ? hr : E_INVALIDARG;
         if (!tt_probe_com_slots(p, {})) { tt::com_release_safe(p); return E_INVALIDARG; }
         ComBox<_Parameter_> box = adopt_com(p);
@@ -5447,79 +5456,92 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
             hold_com_safe(refs, loc);
             ULONG_PTR bm_acc = (cbBm > 0) ? w_->ensure_bm_acc() : 0;
 
+            struct FindGuestBuf {
+                VarRowBuf_ vbuf;
+                BmRowBuf_ bbuf;
+                ULONG_PTR got;
+                ULONG_PTR hrow_slot;
+                ULONG_PTR *p_hrow;
+                ULONG_PTR hr_val;
+                int32_t cur_bm;
+            };
+            auto *gb = (FindGuestBuf *)tt_heap_alloc(sizeof(FindGuestBuf), true);
+            if (!gb) return E_OUTOFMEMORY;
+            tt_VariantInit(&gb->vbuf.val);
             struct FindLoopGuard {
                 IRowset_ *rs;
                 ULONG_PTR hrow;
-                VarRowBuf_ vbuf;
+                FindGuestBuf *gb;
             };
-            auto *fg = new (std::nothrow) FindLoopGuard{ rs, 0, {} };
-            if (!fg) return E_OUTOFMEMORY;
-            tt_VariantInit(&fg->vbuf.val);
+            auto *fg = new (std::nothrow) FindLoopGuard{ rs, 0, gb };
+            if (!fg) { tt_heap_free(gb); return E_OUTOFMEMORY; }
             refs.hold(fg, [](void *p) {
                 auto *g = static_cast<FindLoopGuard *>(p);
-                tt_VariantClear(&g->vbuf.val);
+                tt_VariantClear(&g->gb->vbuf.val);
                 if (g->hrow) {
-                    ULONG_PTR hr_val = g->hrow;
+                    g->gb->hr_val = g->hrow;
                     tt::AppCall app;
-                    g->rs->ReleaseRows(1, &hr_val, nullptr, nullptr, nullptr);
+                    g->rs->ReleaseRows(1, &g->gb->hr_val, nullptr, nullptr, nullptr);
                 }
+                tt_heap_free(g->gb);
                 delete g;
             });
 
-            int32_t cur_bm = 0;
             bool first_iter = true;
             intptr_t step = (cRows < 0) ? -1 : 1;
             HRESULT ret_hr = DB_S_ENDOFROWSET_;
             ULONG_PTR zero_obt = 0;
             if (!tt_poke(obt, zero_obt)) return E_INVALIDARG;
             for (int iter = 0; iter < 1024; iter++) {
-                ULONG_PTR got = 0;
-                ULONG_PTR hrow_slot = 0;
-                ULONG_PTR *p_hrow = &hrow_slot;
+                gb->got = 0;
+                gb->hrow_slot = 0;
+                gb->p_hrow = &gb->hrow_slot;
                 HRESULT fhr = E_FAIL;
                 if (cbBm > 0 && loc) {
                     if (first_iter) {
-                        { tt::AppCall app; fhr = loc->GetRowsAt(0, ch, cbBm, bm, off, step, &got, &p_hrow); }
+                        { tt::AppCall app; fhr = loc->GetRowsAt(0, ch, cbBm, bm, off, step, &gb->got, &gb->p_hrow); }
                         first_iter = false;
                     } else {
-                        { tt::AppCall app; fhr = loc->GetRowsAt(0, ch, sizeof(cur_bm), (const BYTE *)&cur_bm, step, step, &got, &p_hrow); }
+                        { tt::AppCall app; fhr = loc->GetRowsAt(0, ch, sizeof(gb->cur_bm), (const BYTE *)&gb->cur_bm, step, step, &gb->got, &gb->p_hrow); }
                     }
                 } else {
-                    { tt::AppCall app; fhr = rs->GetNextRows(ch, first_iter ? off : 0, step, &got, &p_hrow); }
+                    { tt::AppCall app; fhr = rs->GetNextRows(ch, first_iter ? off : 0, step, &gb->got, &gb->p_hrow); }
                     first_iter = false;
                 }
-                if (fhr < 0 || got == 0) {
+                if (fhr < 0 || gb->got == 0) {
                     ret_hr = (fhr < 0) ? fhr : DB_S_ENDOFROWSET_;
                     break;
                 }
                 ULONG_PTR cur_hr = 0;
-                if (!read_hrow_out(p_hrow, &cur_hr)) {
+                if (!read_hrow_out(gb->p_hrow, &cur_hr)) {
                     ret_hr = E_FAIL;
                     break;
                 }
                 fg->hrow = cur_hr;
-                fg->vbuf = {};
-                tt_VariantInit(&fg->vbuf.val);
+                gb->vbuf = {};
+                tt_VariantInit(&gb->vbuf.val);
                 HRESULT ghr;
-                { tt::AppCall app; ghr = rs->GetData(cur_hr, hacc, &fg->vbuf); }
+                { tt::AppCall app; ghr = rs->GetData(cur_hr, hacc, &gb->vbuf); }
                 if (cbBm > 0 && bm_acc) {
-                    BmRowBuf_ bbuf{};
-                    { tt::AppCall app; rs->GetData(cur_hr, bm_acc, &bbuf); }
-                    cur_bm = bbuf.val;
+                    gb->bbuf = {};
+                    { tt::AppCall app; rs->GetData(cur_hr, bm_acc, &gb->bbuf); }
+                    gb->cur_bm = gb->bbuf.val;
                 }
                 if (ghr < 0) {
-                    tt_VariantClear(&fg->vbuf.val);
+                    tt_VariantClear(&gb->vbuf.val);
                     fg->hrow = 0;
-                    { tt::AppCall app; rs->ReleaseRows(1, &cur_hr, nullptr, nullptr, nullptr); }
+                    gb->hr_val = cur_hr;
+                    { tt::AppCall app; rs->ReleaseRows(1, &gb->hr_val, nullptr, nullptr, nullptr); }
                     ret_hr = ghr;
                     break;
                 }
                 HRESULT cmp_hr = S_OK;
-                bool matched = ado_compare_variant(fg->vbuf.val, find_v, op, &cmp_hr);
-                tt_VariantClear(&fg->vbuf.val);
+                bool matched = ado_compare_variant(gb->vbuf.val, find_v, op, &cmp_hr);
+                tt_VariantClear(&gb->vbuf.val);
                 if (cmp_hr < 0) {
                     fg->hrow = 0;
-                    { tt::AppCall app; rs->ReleaseRows(1, &cur_hr, nullptr, nullptr, nullptr); }
+                    gb->hr_val = cur_hr;
+                    { tt::AppCall app; rs->ReleaseRows(1, &gb->hr_val, nullptr, nullptr, nullptr); }
                     ret_hr = cmp_hr;
                     break;
                 }
@@ -5528,19 +5550,23 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
                     if (!tt_peek_copy(&dst_hr, hrows, sizeof(dst_hr)) ||
                         (dst_hr && !tt_mem_writable(dst_hr, sizeof(ULONG_PTR)))) {
                         fg->hrow = 0;
-                        { tt::AppCall app; rs->ReleaseRows(1, &cur_hr, nullptr, nullptr, nullptr); }
+                        gb->hr_val = cur_hr;
+                        { tt::AppCall app; rs->ReleaseRows(1, &gb->hr_val, nullptr, nullptr, nullptr); }
                         ret_hr = E_INVALIDARG;
                         break;
                     }
-                    { tt::AppCall app; rs->AddRefRows(1, &cur_hr, nullptr, nullptr); }
-                    { tt::AppCall app; rs->ReleaseRows(1, &cur_hr, nullptr, nullptr, nullptr); }
+                    gb->hr_val = cur_hr;
+                    { tt::AppCall app; rs->AddRefRows(1, &gb->hr_val, nullptr, nullptr); }
+                    gb->hr_val = cur_hr;
+                    { tt::AppCall app; rs->ReleaseRows(1, &gb->hr_val, nullptr, nullptr, nullptr); }
                     ULONG_PTR *alloc_hr = nullptr;
                     ULONG_PTR *target_hr = dst_hr;
                     if (!target_hr) {
                         alloc_hr = (ULONG_PTR *)tt_CoTaskMemAlloc(sizeof(ULONG_PTR));
                         if (!alloc_hr) {
                             fg->hrow = 0;
-                            { tt::AppCall app; rs->ReleaseRows(1, &cur_hr, nullptr, nullptr, nullptr); }
+                            gb->hr_val = cur_hr;
+                            { tt::AppCall app; rs->ReleaseRows(1, &gb->hr_val, nullptr, nullptr, nullptr); }
                             ret_hr = E_OUTOFMEMORY;
                             break;
                         }
@@ -5557,7 +5583,8 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
                             tt_CoTaskMemFree(alloc_hr);
                         }
                         fg->hrow = 0;
-                        { tt::AppCall app; rs->ReleaseRows(1, &cur_hr, nullptr, nullptr, nullptr); }
+                        gb->hr_val = cur_hr;
+                        { tt::AppCall app; rs->ReleaseRows(1, &gb->hr_val, nullptr, nullptr, nullptr); }
                         ret_hr = E_INVALIDARG;
                         break;
                     }
@@ -5566,7 +5593,8 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
                     break;
                 }
                 fg->hrow = 0;
-                { tt::AppCall app; rs->ReleaseRows(1, &cur_hr, nullptr, nullptr, nullptr); }
+                gb->hr_val = cur_hr;
+                { tt::AppCall app; rs->ReleaseRows(1, &gb->hr_val, nullptr, nullptr, nullptr); }
             }
             return ret_hr;
         }
@@ -6122,27 +6150,32 @@ class ADORecordsetObj final : public _Recordset_ {
         return a;
     }
 
-    void cleanup_rowset_out_of_lock(ComBox<IUnknown> &raw, ULONG_PTR hrow, bool had_hrow,
+    void cleanup_rowset_out_of_lock(IUnknown *raw, ULONG_PTR hrow, bool had_hrow,
                                     ULONG_PTR ch, ULONG_PTR bm_acc,
                                     std::unordered_map<ULONG_PTR, ULONG_PTR> &raccs,
                                     std::unordered_map<ULONG_PTR, ULONG_PTR> &waccs,
                                     ULONG_PTR seek_acc)
     {
-        if (!raw || !raw->ptr) return;
+        if (!raw) return;
         tt::CallRefs refs;
         if (had_hrow && hrow) {
-            if (IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, {6})) {
+            if (IRowset_ *rs = qi_guest<IRowset_>(raw, IID_IRowset_, {6})) {
                 hold_com_safe(refs, rs);
-                { tt::AppCall app; rs->ReleaseRows(1, &hrow, nullptr, nullptr, nullptr); }
+                GuestBuf hg;
+                if (auto *ph = static_cast<ULONG_PTR *>(hg.alloc(sizeof(ULONG_PTR), false))) {
+                    *ph = hrow;
+                    tt::AppCall app;
+                    rs->ReleaseRows(1, ph, nullptr, nullptr, nullptr);
+                }
                 refs.undo(rs);
             }
         }
-        if (bm_acc) release_one_accessor(raw->ptr, bm_acc);
-        for (auto &kv : raccs) release_one_accessor(raw->ptr, kv.second);
-        for (auto &kv : waccs) release_one_accessor(raw->ptr, kv.second);
-        if (seek_acc) release_one_accessor(raw->ptr, seek_acc);
+        if (bm_acc) release_one_accessor(raw, bm_acc);
+        for (auto &kv : raccs) release_one_accessor(raw, kv.second);
+        for (auto &kv : waccs) release_one_accessor(raw, kv.second);
+        if (seek_acc) release_one_accessor(raw, seek_acc);
         if (ch) {
-            if (IChapteredRowset_ *cr = qi_guest<IChapteredRowset_>(raw->ptr, IID_IChapteredRowset_, {4})) {
+            if (IChapteredRowset_ *cr = qi_guest<IChapteredRowset_>(raw, IID_IChapteredRowset_, {4})) {
                 hold_com_safe(refs, cr);
                 { tt::AppCall app; cr->ReleaseChapter(ch, nullptr); }
                 refs.undo(cr);
@@ -6501,8 +6534,7 @@ class ADORecordsetObj final : public _Recordset_ {
         pthread_mutex_unlock(&mu_);
         ComBoxPin<IUnknown> old_wrap_pin(std::move(old_wrap));
         ComBoxPin<IUnknown> old_raw_pin(std::move(old_raw));
-        ComBox<IUnknown> tmp_raw = old_raw_pin.take();
-        cleanup_rowset_out_of_lock(tmp_raw, old_hrow, old_had_hrow, old_ch, old_bm, old_r, old_w, old_seek);
+        cleanup_rowset_out_of_lock(old_raw_pin.ptr(), old_hrow, old_had_hrow, old_ch, old_bm, old_r, old_w, old_seek);
         return S_OK;
     }
     P4PersistStreamTearOff<ADORecordsetObj, &CLSID_ADORecordset_> persist_stm_{ this };
@@ -6526,7 +6558,7 @@ public:
     ~ADORecordsetObj()
     {
         if (fields_ && fields_->ptr) fields_->ptr->detach_owner();
-        cleanup_rowset_out_of_lock(raw_rowset_, cur_hrow_, has_cur_row_, filter_chapter_, bm_acc_,
+        cleanup_rowset_out_of_lock(raw_rowset_ ? raw_rowset_->ptr : nullptr, cur_hrow_, has_cur_row_, filter_chapter_, bm_acc_,
                                    read_accs_, write_accs_, seek_acc_);
         bm_acc_ = 0;
         seek_acc_ = 0;
@@ -7061,8 +7093,7 @@ public:
         ComBoxPin<IUnknown> old_wrap_pin(std::move(old_wrap));
         ComBoxPin<IUnknown> old_raw_pin(std::move(old_raw));
         if (flds_pin) flds_pin.ptr()->clear();
-        ComBox<IUnknown> tmp_raw = old_raw_pin.take();
-        cleanup_rowset_out_of_lock(tmp_raw, old_hrow, old_had_hrow, old_ch, old_bm, old_r, old_w, old_seek);
+        cleanup_rowset_out_of_lock(old_raw_pin.ptr(), old_hrow, old_had_hrow, old_ch, old_bm, old_r, old_w, old_seek);
         return S_OK;
     }
     HRESULT WINAPI Delete(LONG) override { return S_OK; }
@@ -7345,11 +7376,21 @@ public:
                         tt::com_release_safe(cmd_cre);
                     if (IOpenRowset_ *orst = qi_guest<IOpenRowset_>(sess, IID_IOpenRowset_, {3})) {
                         hold_com_safe(refs, orst);
-                        DBID_ table_id{};
-                        table_id.eKind = 2 /* DBKIND_NAME */;
-                        table_id.uName.pwszName = tbl_w;
+                        struct OpenStage {
+                            GUID iid;
+                            DBID_ table_id;
+                            DBPROP_ rp[17];
+                            DBPROP_ pp[3];
+                            DBPROPSET_ psets[2];
+                            IUnknown *raw_rs;
+                        };
+                        GuestBuf og;
+                        auto *os = static_cast<OpenStage *>(og.alloc(sizeof(OpenStage), true));
+                        if (!os) return E_OUTOFMEMORY;
+                        os->iid = IID_IUnknown;
+                        os->table_id.eKind = 2 /* DBKIND_NAME */;
+                        os->table_id.uName.pwszName = tbl_w;
 
-                        DBPROP_ rp[17] = {};
                         auto set_bool_prop = [](DBPROP_ &p, DWORD id, DWORD opt) {
                             p.dwPropertyID = id;
                             p.dwOptions = opt;
@@ -7357,48 +7398,46 @@ public:
                             p.vValue.vt = VT_BOOL;
                             p.vValue.boolVal = VARIANT_TRUE;
                         };
-                        set_bool_prop(rp[0],  0x007e /* DBPROP_IRowset */,              0);
-                        set_bool_prop(rp[1],  0x007b /* DBPROP_IColumnsRowset */,       1);
-                        set_bool_prop(rp[2],  0x009f /* DBPROP_IRowsetIndex */,         1);
-                        set_bool_prop(rp[3],  0x0117 /* DBPROP_IRowsetCurrentIndex */,  1);
-                        set_bool_prop(rp[4],  0x0058 /* DBPROP_OTHERUPDATEDELETE */,    0);
-                        set_bool_prop(rp[5],  0x0059 /* DBPROP_OWNINSERT */,            0);
-                        set_bool_prop(rp[6],  0x005a /* DBPROP_OWNUPDATEDELETE */,      0);
-                        set_bool_prop(rp[7],  0x0013 /* DBPROP_CANHOLDROWS */,          0);
-                        set_bool_prop(rp[8],  0x0015 /* DBPROP_CANSCROLLBACKWARDS */,   0);
-                        set_bool_prop(rp[9],  0x0082 /* DBPROP_IRowsetLocate */,        0);
-                        set_bool_prop(rp[10], 0x007f /* DBPROP_IRowsetChange */,        0);
-                        set_bool_prop(rp[11], 0x0086 /* DBPROP_IRowsetUpdate */,        0);
-                        rp[12].dwPropertyID = 0x0075 /* DBPROP_UPDATABILITY */;
-                        rp[12].dwOptions = 0;
-                        tt_VariantInit(&rp[12].vValue);
-                        rp[12].vValue.vt = VT_I4;
-                        rp[12].vValue.lVal = 7 /* CHANGE | DELETE | INSERT */;
-                        set_bool_prop(rp[13], 0x0084 /* DBPROP_IRowsetResynch */,       0);
-                        set_bool_prop(rp[14], 0x0066 /* DBPROP_REMOVEDELETED */,        0);
-                        set_bool_prop(rp[15], 0x0012 /* DBPROP_CANFETCHBACKWARDS */,    0);
-                        set_bool_prop(rp[16], 0x0089 /* DBPROP_ISequentialStream */,    0);
+                        set_bool_prop(os->rp[0],  0x007e /* DBPROP_IRowset */,              0);
+                        set_bool_prop(os->rp[1],  0x007b /* DBPROP_IColumnsRowset */,       1);
+                        set_bool_prop(os->rp[2],  0x009f /* DBPROP_IRowsetIndex */,         1);
+                        set_bool_prop(os->rp[3],  0x0117 /* DBPROP_IRowsetCurrentIndex */,  1);
+                        set_bool_prop(os->rp[4],  0x0058 /* DBPROP_OTHERUPDATEDELETE */,    0);
+                        set_bool_prop(os->rp[5],  0x0059 /* DBPROP_OWNINSERT */,            0);
+                        set_bool_prop(os->rp[6],  0x005a /* DBPROP_OWNUPDATEDELETE */,      0);
+                        set_bool_prop(os->rp[7],  0x0013 /* DBPROP_CANHOLDROWS */,          0);
+                        set_bool_prop(os->rp[8],  0x0015 /* DBPROP_CANSCROLLBACKWARDS */,   0);
+                        set_bool_prop(os->rp[9],  0x0082 /* DBPROP_IRowsetLocate */,        0);
+                        set_bool_prop(os->rp[10], 0x007f /* DBPROP_IRowsetChange */,        0);
+                        set_bool_prop(os->rp[11], 0x0086 /* DBPROP_IRowsetUpdate */,        0);
+                        os->rp[12].dwPropertyID = 0x0075 /* DBPROP_UPDATABILITY */;
+                        os->rp[12].dwOptions = 0;
+                        tt_VariantInit(&os->rp[12].vValue);
+                        os->rp[12].vValue.vt = VT_I4;
+                        os->rp[12].vValue.lVal = 7 /* CHANGE | DELETE | INSERT */;
+                        set_bool_prop(os->rp[13], 0x0084 /* DBPROP_IRowsetResynch */,       0);
+                        set_bool_prop(os->rp[14], 0x0066 /* DBPROP_REMOVEDELETED */,        0);
+                        set_bool_prop(os->rp[15], 0x0012 /* DBPROP_CANFETCHBACKWARDS */,    0);
+                        set_bool_prop(os->rp[16], 0x0089 /* DBPROP_ISequentialStream */,    0);
 
-                        DBPROP_ pp[3] = {};
-                        set_bool_prop(pp[0], 4 /* KAGPROP_POSITIONONNEWROW */, 0);
-                        pp[1].dwPropertyID = 7 /* KAGPROP_CONCURRENCY */;
-                        pp[1].dwOptions = 0;
-                        tt_VariantInit(&pp[1].vValue);
-                        pp[1].vValue.vt = VT_I4;
-                        pp[1].vValue.lVal = 0x0B /* ROWVER | VALUES | READ_ONLY */;
-                        set_bool_prop(pp[2], 13 /* KAGPROP_FORCENOREEXECUTE */, 0);
+                        set_bool_prop(os->pp[0], 4 /* KAGPROP_POSITIONONNEWROW */, 0);
+                        os->pp[1].dwPropertyID = 7 /* KAGPROP_CONCURRENCY */;
+                        os->pp[1].dwOptions = 0;
+                        tt_VariantInit(&os->pp[1].vValue);
+                        os->pp[1].vValue.vt = VT_I4;
+                        os->pp[1].vValue.lVal = 0x0B /* ROWVER | VALUES | READ_ONLY */;
+                        set_bool_prop(os->pp[2], 13 /* KAGPROP_FORCENOREEXECUTE */, 0);
 
-                        DBPROPSET_ psets[2] = {};
-                        psets[0].rgProperties = rp;
-                        psets[0].cProperties = 17;
-                        psets[0].guidPropertySet = DBPROPSET_ROWSET_;
-                        psets[1].rgProperties = pp;
-                        psets[1].cProperties = 3;
-                        psets[1].guidPropertySet = DBPROPSET_PROVIDERROWSET_;
+                        os->psets[0].rgProperties = os->rp;
+                        os->psets[0].cProperties = 17;
+                        os->psets[0].guidPropertySet = DBPROPSET_ROWSET_;
+                        os->psets[1].rgProperties = os->pp;
+                        os->psets[1].cProperties = 3;
+                        os->psets[1].guidPropertySet = DBPROPSET_PROVIDERROWSET_;
 
-                        IUnknown *raw_rs = nullptr;
                         HRESULT ohr;
-                        { tt::AppCall app; ohr = orst->OpenRowset(nullptr, &table_id, nullptr, IID_IUnknown, 2, psets, &raw_rs); }
+                        { tt::AppCall app; ohr = orst->OpenRowset(nullptr, &os->table_id, nullptr, os->iid, 2, os->psets, &os->raw_rs); }
+                        IUnknown *raw_rs = os->raw_rs;
                         refs.undo(orst);
                         if (ohr >= 0 && raw_rs) {
                             hold_com_safe(refs, raw_rs);
@@ -7585,26 +7624,40 @@ public:
                             ULONG_PTR new_ch = 0;
                             if (IRowsetView_ *rv = qi_guest<IRowsetView_>(raw.ptr(), IID_IRowsetView_, {3})) {
                                 hold_com_safe(refs, rv);
-                                IViewChapter_ *vc = nullptr;
-                                HRESULT cvhr;
-                                { tt::AppCall app; cvhr = rv->CreateView(nullptr, IID_IViewChapter_, (IUnknown **)&vc); }
-                                if (cvhr == S_OK && vc && tt_probe_com_slots(vc, {4})) {
-                                    hold_com_safe(refs, vc);
-                                    if (IViewFilter_ *vf = qi_guest<IViewFilter_>(vc, IID_IViewFilter_, {5})) {
-                                        hold_com_safe(refs, vf);
-                                        BSTR fb = alloc_bstr(val);
-                                        val.clear(); val.shrink_to_fit();
-                                        if (fb) refs.hold(fb, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
-                                        VARIANT fv; tt_VariantInit(&fv);
-                                        fv.vt = VT_BSTR; fv.bstrVal = fb;
-                                        { tt::AppCall app; vf->SetFilter(wacc, 1, &op, &fv); }
-                                        if (fb) refs.undo(fb);
-                                        refs.undo(vf);
+                                struct ViewStage {
+                                    GUID iid;
+                                    IUnknown *vc;
+                                    DWORD op;
+                                    VARIANT fv;
+                                    ULONG_PTR new_ch;
+                                };
+                                GuestBuf vg;
+                                auto *vs = static_cast<ViewStage *>(vg.alloc(sizeof(ViewStage), true));
+                                if (vs) {
+                                    vs->iid = IID_IViewChapter_;
+                                    HRESULT cvhr;
+                                    { tt::AppCall app; cvhr = rv->CreateView(nullptr, vs->iid, &vs->vc); }
+                                    IViewChapter_ *vc = static_cast<IViewChapter_ *>(vs->vc);
+                                    if (cvhr == S_OK && vc && tt_probe_com_slots(vc, {4})) {
+                                        hold_com_safe(refs, vc);
+                                        if (IViewFilter_ *vf = qi_guest<IViewFilter_>(vc, IID_IViewFilter_, {5})) {
+                                            hold_com_safe(refs, vf);
+                                            BSTR fb = alloc_bstr(val);
+                                            val.clear(); val.shrink_to_fit();
+                                            if (fb) refs.hold(fb, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
+                                            vs->op = op;
+                                            tt_VariantInit(&vs->fv);
+                                            vs->fv.vt = VT_BSTR; vs->fv.bstrVal = fb;
+                                            { tt::AppCall app; vf->SetFilter(wacc, 1, &vs->op, &vs->fv); }
+                                            if (fb) refs.undo(fb);
+                                            refs.undo(vf);
+                                        }
+                                        { tt::AppCall app; vc->OpenViewChapter(0, &vs->new_ch); }
+                                        new_ch = vs->new_ch;
+                                        refs.undo(vc);
+                                    } else if (cvhr == S_OK && vc) {
+                                        tt::com_release_safe(vc);
                                     }
-                                    { tt::AppCall app; vc->OpenViewChapter(0, &new_ch); }
-                                    refs.undo(vc);
-                                } else if (cvhr == S_OK && vc) {
-                                    tt::com_release_safe(vc);
                                 }
                                 refs.undo(rv);
                             }
@@ -8320,9 +8373,17 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
             pthread_mutex_unlock(&owner_->mu_);
             if (snap) {
                 tt::UnwindUndo su(snap, [](void *p) { static_cast<UnkBox *>(p)->unpin(); });
-                if (snap->p) { { tt::AppCall app; snap->p->AddRef(); } *ppDSO = snap->p; }
+                bool poke_ok = true;
+                if (snap->p) {
+                    { tt::AppCall app; snap->p->AddRef(); }
+                    if (!tt_poke(ppDSO, snap->p)) {
+                        tt::com_release_safe(snap->p);
+                        poke_ok = false;
+                    }
+                }
                 su.end();
                 snap->unpin();
+                if (!poke_ok) return E_POINTER;
             }
             return S_OK;
         }
@@ -8337,9 +8398,17 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
             pthread_mutex_unlock(&owner_->mu_);
             if (snap) {
                 tt::UnwindUndo su(snap, [](void *p) { static_cast<UnkBox *>(p)->unpin(); });
-                if (snap->p) { { tt::AppCall app; snap->p->AddRef(); } *ppSession = snap->p; }
+                bool poke_ok = true;
+                if (snap->p) {
+                    { tt::AppCall app; snap->p->AddRef(); }
+                    if (!tt_poke(ppSession, snap->p)) {
+                        tt::com_release_safe(snap->p);
+                        poke_ok = false;
+                    }
+                }
                 su.end();
                 snap->unpin();
+                if (!poke_ok) return E_POINTER;
             }
             return S_OK;
         }
@@ -8365,14 +8434,11 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
             }
             if (pSession) {
                 IUnknown *tmp = nullptr;
-                HRESULT qhr;
-                { tt::AppCall app; qhr = pSession->QueryInterface(IID_ISessionProperties_, (void **)&tmp); }
+                HRESULT qhr = qi_guest_hr(pSession, IID_ISessionProperties_, &tmp);
                 if (qhr == S_OK && tmp) tt::com_release_safe(tmp);
-                tmp = nullptr;
-                { tt::AppCall app; qhr = pSession->QueryInterface(IID_IBindResource_, (void **)&tmp); }
+                qhr = qi_guest_hr(pSession, IID_IBindResource_, &tmp);
                 if (qhr == S_OK && tmp) tt::com_release_safe(tmp);
-                tmp = nullptr;
-                { tt::AppCall app; qhr = pSession->QueryInterface(IID_ICreateRow_, (void **)&tmp); }
+                qhr = qi_guest_hr(pSession, IID_ICreateRow_, &tmp);
                 if (qhr == S_OK && tmp) tt::com_release_safe(tmp);
             }
             if (pDSO) {
@@ -8383,44 +8449,52 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
                 IDBProperties_ *dbp = qi_guest<IDBProperties_>(pDSO, IID_IDBProperties_, {3, 5});
                 if (dbp) {
                     tt::UnwindUndo dbp_undo(dbp, [](void *p) { tt::com_release_safe(static_cast<IDBProperties_ *>(p)); });
-                    DWORD pid = 2 /* DBPROP_MSDS_DBINIT_DATAPROVIDER */;
-                    DBPROPIDSET_ idset{};
-                    idset.rgPropertyIDs = &pid;
-                    idset.cPropertyIDs = 1;
-                    idset.guidPropertySet = DBPROPSET_MSDSDBINIT_;
-                    ULONG nsets = 0;
-                    DBPROPSET_ *sets = nullptr;
-                    HRESULT ghr;
-                    { tt::AppCall app; ghr = dbp->GetProperties(1, &idset, &nsets, (void **)&sets); }
-                    if (ghr >= 0 && sets && nsets <= 1024 && tt_mem_readable(sets, nsets * sizeof(DBPROPSET_))) {
-                        for (ULONG i = 0; i < nsets; i++) {
-                            DBPROPSET_ ps{};
-                            memcpy(&ps, &sets[i], sizeof(ps));
-                            if (ps.rgProperties && ps.cProperties <= 4096 &&
-                                (ps.cProperties == 0 || tt_mem_writable(ps.rgProperties, ps.cProperties * sizeof(DBPROP_)))) {
-                                for (ULONG j = 0; j < ps.cProperties; j++)
-                                    tt_VariantClear(&ps.rgProperties[j].vValue);
-                                tt_CoTaskMemFree(ps.rgProperties);
+                    struct WrapPropStage {
+                        DWORD pid;
+                        DBPROPIDSET_ idset;
+                        ULONG nsets;
+                        void *sets;
+                        DBPROP_ props[2];
+                        DBPROPSET_ pset;
+                    };
+                    GuestBuf pg;
+                    if (auto *psg = static_cast<WrapPropStage *>(pg.alloc(sizeof(WrapPropStage), true))) {
+                        psg->pid = 2 /* DBPROP_MSDS_DBINIT_DATAPROVIDER */;
+                        psg->idset.rgPropertyIDs = &psg->pid;
+                        psg->idset.cPropertyIDs = 1;
+                        psg->idset.guidPropertySet = DBPROPSET_MSDSDBINIT_;
+                        HRESULT ghr;
+                        { tt::AppCall app; ghr = dbp->GetProperties(1, &psg->idset, &psg->nsets, &psg->sets); }
+                        ULONG nsets = psg->nsets;
+                        DBPROPSET_ *sets = static_cast<DBPROPSET_ *>(psg->sets);
+                        if (ghr >= 0 && sets && nsets <= 1024 && tt_mem_readable(sets, nsets * sizeof(DBPROPSET_))) {
+                            for (ULONG i = 0; i < nsets; i++) {
+                                DBPROPSET_ ps{};
+                                memcpy(&ps, &sets[i], sizeof(ps));
+                                if (ps.rgProperties && ps.cProperties <= 4096 &&
+                                    (ps.cProperties == 0 || tt_mem_writable(ps.rgProperties, ps.cProperties * sizeof(DBPROP_)))) {
+                                    for (ULONG j = 0; j < ps.cProperties; j++)
+                                        tt_VariantClear(&ps.rgProperties[j].vValue);
+                                    tt_CoTaskMemFree(ps.rgProperties);
+                                }
                             }
+                            tt_CoTaskMemFree(sets);
                         }
-                        tt_CoTaskMemFree(sets);
+                        psg->props[0].dwPropertyID = 0x42 /* DBPROP_INIT_TIMEOUT */;
+                        psg->props[0].dwOptions = 1 /* DBPROPOPTIONS_OPTIONAL */;
+                        tt_VariantInit(&psg->props[0].vValue);
+                        psg->props[0].vValue.vt = VT_I4;
+                        psg->props[0].vValue.lVal = timeout;
+                        psg->props[1].dwPropertyID = 0xf8 /* DBPROP_INIT_OLEDBSERVICES */;
+                        psg->props[1].dwOptions = 0 /* DBPROPOPTIONS_REQUIRED */;
+                        tt_VariantInit(&psg->props[1].vValue);
+                        psg->props[1].vValue.vt = VT_I4;
+                        psg->props[1].vValue.lVal = (LONG)(0xFFFFFFFFu & ~0x4u); /* DBPROPVAL_OS_ENABLEALL & ~DBPROPVAL_OS_CLIENTCURSOR */
+                        psg->pset.rgProperties = psg->props;
+                        psg->pset.cProperties = 2;
+                        psg->pset.guidPropertySet = DBPROPSET_DBINIT_;
+                        { tt::AppCall app; dbp->SetProperties(1, &psg->pset); }
                     }
-                    DBPROP_ props[2] = {};
-                    props[0].dwPropertyID = 0x42 /* DBPROP_INIT_TIMEOUT */;
-                    props[0].dwOptions = 1 /* DBPROPOPTIONS_OPTIONAL */;
-                    tt_VariantInit(&props[0].vValue);
-                    props[0].vValue.vt = VT_I4;
-                    props[0].vValue.lVal = timeout;
-                    props[1].dwPropertyID = 0xf8 /* DBPROP_INIT_OLEDBSERVICES */;
-                    props[1].dwOptions = 0 /* DBPROPOPTIONS_REQUIRED */;
-                    tt_VariantInit(&props[1].vValue);
-                    props[1].vValue.vt = VT_I4;
-                    props[1].vValue.lVal = (LONG)(0xFFFFFFFFu & ~0x4u); /* DBPROPVAL_OS_ENABLEALL & ~DBPROPVAL_OS_CLIENTCURSOR */
-                    DBPROPSET_ pset{};
-                    pset.rgProperties = props;
-                    pset.cProperties = 2;
-                    pset.guidPropertySet = DBPROPSET_DBINIT_;
-                    { tt::AppCall app; dbp->SetProperties(1, &pset); }
                     dbp_undo.end();
                     tt::com_release_safe(dbp);
                 }
@@ -8791,7 +8865,7 @@ public:
             _Connection_ *c = nullptr;
             {
                 tt::UnwindUndo u_undo(u, [](void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); });
-                { tt::AppCall app; hr = u->QueryInterface(IID__Connection_, (void **)&c); }
+                hr = qi_guest_hr(u, IID__Connection_, &c);
                 u_undo.end();
                 tt_VariantClear(&owned);
             }
@@ -10023,14 +10097,23 @@ static HRESULT datainit_get_init_string(IUnknown *pDataSource, BYTE fIncludePass
 {
     if (!pDataSource || !tt_probe_com_slots(pDataSource, {})) return E_INVALIDARG;
     if (!ppwszInitString || !tt_mem_writable(ppwszInitString, sizeof(WCHAR *))) return E_INVALIDARG;
-    std::u16string out = u"Provider=MSDASQL.1";
+    auto *out_p = new (std::nothrow) std::u16string(u"Provider=MSDASQL.1");
+    if (!out_p) return E_OUTOFMEMORY;
+    tt::UnwindUndo out_undo(out_p, [](void *p) { delete static_cast<std::u16string *>(p); });
+    std::u16string &out = *out_p;
 
     if (IDBProperties_ *props = qi_guest<IDBProperties_>(pDataSource, IID_IDBProperties_, {3})) {
         tt::UnwindUndo props_undo(props, [](void *p) { tt::com_release_safe(static_cast<IDBProperties_ *>(p)); });
-        ULONG cSets = 0;
-        void *rawSets = nullptr;
-        HRESULT ghr;
-        { tt::AppCall app; ghr = props->GetProperties(0, nullptr, &cSets, &rawSets); }
+        struct GetPropOut { ULONG cSets; void *rawSets; };
+        GuestBuf gp;
+        auto *po = static_cast<GetPropOut *>(gp.alloc(sizeof(GetPropOut), true));
+        HRESULT ghr = E_OUTOFMEMORY;
+        if (po) {
+            tt::AppCall app;
+            ghr = props->GetProperties(0, nullptr, &po->cSets, &po->rawSets);
+        }
+        ULONG cSets = po ? po->cSets : 0;
+        void *rawSets = po ? po->rawSets : nullptr;
         if (ghr >= 0 && rawSets &&
             cSets > 0 && cSets <= 1024 && tt_mem_readable(rawSets, cSets * sizeof(DBPROPSET_))) {
             DBPROPSET_ *sets = (DBPROPSET_ *)rawSets;
@@ -10094,6 +10177,8 @@ static HRESULT datainit_get_init_string(IUnknown *pDataSource, BYTE fIncludePass
     }
 
     WCHAR *res = alloc_cotask_wstr(out);
+    out_undo.end();
+    delete out_p;
     if (!res) return E_OUTOFMEMORY;
     if (!tt_poke(ppwszInitString, res)) { tt_CoTaskMemFree(res); return E_POINTER; }
     return S_OK;
@@ -10182,8 +10267,7 @@ static HRESULT datainit_create_db_instance_ex(const GUID &clsidProvider, IUnknow
             continue;
         }
         IUnknown *itf = nullptr;
-        HRESULT qhr;
-        { tt::AppCall app; qhr = unk->QueryInterface(ctx->iids[i].g, reinterpret_cast<void **>(&itf)); }
+        HRESULT qhr = qi_guest_hr(unk, ctx->iids[i].g, &itf);
         ctx->out[i].pItf = (qhr >= 0) ? itf : nullptr;
         ctx->out[i].hr = qhr;
         if (qhr >= 0) ok_cnt++;
@@ -15804,8 +15888,7 @@ public:
             ISpObjectToken_ *tok = ctx->out_items[i] ? ctx->out_items[i]->ptr : nullptr;
             if (tok && tt_probe_com_slots(tok, {})) {
                 IDispatch *d = nullptr;
-                HRESULT qhr;
-                { tt::AppCall app; qhr = tok->QueryInterface(IID_IDispatch_, (void **)&d); }
+                HRESULT qhr = qi_guest_hr(tok, IID_IDispatch_, &d);
                 if (qhr >= 0 && d) {
                     ctx->tmp[i].vt = VT_DISPATCH;
                     ctx->tmp[i].pdispVal = d;
@@ -15944,7 +16027,7 @@ class SpObjectTokenEnumObj final : public tt::Com<SpObjectTokenEnumObj, ISpObjec
             tt::CallRefs refs;
             hold_com_safe(refs, sp);
             ISpeechObjectToken_ *st = nullptr;
-            { tt::AppCall app; hr = sp->QueryInterface(IID_ISpeechObjectToken_, (void **)&st); }
+            hr = qi_guest_hr(sp, IID_ISpeechObjectToken_, &st);
             refs.undo(sp);
             if (hr >= 0) {
                 if (!tt_poke(token, st)) {
@@ -16126,20 +16209,33 @@ public:
         if (!tt::checked_mul((size_t)cTokens, sizeof(ISpObjectToken_ *), &bytes)) return E_INVALIDARG;
         if (!pToken || !tt_mem_readable(pToken, bytes)) return E_INVALIDARG;
         if (cTokens > kMaxTokens) return E_OUTOFMEMORY;
-        std::u16string req;
-        pthread_mutex_lock(&mu_);
-        if (!initialized_) { pthread_mutex_unlock(&mu_); return SPERR_UNINITIALIZED_; }
-        if (tokens_.size() >= kMaxTokens || cTokens > kMaxTokens - tokens_.size()) {
-            pthread_mutex_unlock(&mu_);
-            return E_OUTOFMEMORY;
-        }
-        req = req_attribs_;
-        pthread_mutex_unlock(&mu_);
         GuestBuf req_g;
-        WCHAR *req_w = nullptr;
-        if (!req.empty()) {
-            req_w = req_g.alloc_wstr(req);
-            if (!req_w) return E_OUTOFMEMORY;
+        struct ReqStage { BOOL match; WCHAR str[1]; };
+        ReqStage *req_st = nullptr;
+        bool has_req = false;
+        {
+            std::u16string req;
+            pthread_mutex_lock(&mu_);
+            if (!initialized_) { pthread_mutex_unlock(&mu_); return SPERR_UNINITIALIZED_; }
+            if (tokens_.size() >= kMaxTokens || cTokens > kMaxTokens - tokens_.size()) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
+            req = req_attribs_;
+            pthread_mutex_unlock(&mu_);
+            if (!req.empty()) {
+                has_req = true;
+                size_t chars = 0, str_bytes = 0, alloc_bytes = 0;
+                if (!tt::checked_add(req.size(), (size_t)1, &chars) ||
+                    !tt::checked_mul(chars, sizeof(WCHAR), &str_bytes) ||
+                    !tt::checked_add(offsetof(ReqStage, str), str_bytes, &alloc_bytes))
+                    return E_OUTOFMEMORY;
+                req_st = static_cast<ReqStage *>(req_g.alloc(alloc_bytes, false));
+                if (!req_st) return E_OUTOFMEMORY;
+                req_st->match = FALSE;
+                memcpy(req_st->str, req.data(), req.size() * sizeof(WCHAR));
+                req_st->str[req.size()] = 0;
+            }
         }
         struct AddCtx {
             std::vector<ComBox<ISpObjectToken_>> add;
@@ -16153,16 +16249,16 @@ public:
         ctx->add.reserve(std::min<size_t>(cTokens, 256u));
         for (ULONG i = 0; i < cTokens; i++) {
             ISpObjectToken_ *tok = ctx->raw_ptrs[i];
-            if (!tok || !(req.empty() ? tt_probe_com_slots(tok, {}) : tt_probe_com_slots(tok, {24}))) {
+            if (!tok || !(has_req ? tt_probe_com_slots(tok, {24}) : tt_probe_com_slots(tok, {}))) {
                 ctx_undo.end();
                 delete ctx;
                 return E_INVALIDARG;
             }
-            if (!req.empty()) {
-                BOOL match = FALSE;
+            if (has_req) {
+                req_st->match = FALSE;
                 HRESULT mhr;
-                { tt::AppCall app; mhr = tok->MatchesAttributes(req_w, &match); }
-                if (mhr < 0 || !match) continue;
+                { tt::AppCall app; mhr = tok->MatchesAttributes(req_st->str, &req_st->match); }
+                if (mhr < 0 || !req_st->match) continue;
             }
             { tt::AppCall app; tok->AddRef(); }
             ComBox<ISpObjectToken_> box = adopt_com(tok);
@@ -19006,12 +19102,17 @@ class SpVoiceObj final : public ISpVoice_ {
         ComBoxPin<ISpTTSEngine_> eng_pin(job->eng);
         if (!eng_pin && job->tok && job->tok->ptr) {
             ComBoxPin tok_pin(job->tok);
-            ISpTTSEngine_ *raw = nullptr;
-            HRESULT chr;
-            { tt::AppCall app; chr = tok_pin.ptr()->CreateInstance(nullptr, 0x17u, IID_ISpTTSEngine_, (void **)&raw); }
-            if (chr >= 0 && raw && tt_probe_com_iface(raw, 5, true))
-                eng_pin.set(adopt_com(raw));
-            else if (raw && tt_probe_com_iface(raw, 3, true)) { tt::AppCall app; raw->Release(); }
+            struct CiStage { GUID iid; void *raw; };
+            GuestBuf cig;
+            if (auto *cs = static_cast<CiStage *>(cig.alloc(sizeof(CiStage), true))) {
+                cs->iid = IID_ISpTTSEngine_;
+                HRESULT chr;
+                { tt::AppCall app; chr = tok_pin.ptr()->CreateInstance(nullptr, 0x17u, cs->iid, &cs->raw); }
+                ISpTTSEngine_ *raw = static_cast<ISpTTSEngine_ *>(cs->raw);
+                if (chr >= 0 && raw && tt_probe_com_iface(raw, 5, true))
+                    eng_pin.set(adopt_com(raw));
+                else if (raw && tt_probe_com_iface(raw, 3, true)) { tt::AppCall app; raw->Release(); }
+            }
         }
         if (eng_pin) {
             ISpTTSEngine_ *eng = eng_pin.ptr();
@@ -19023,29 +19124,37 @@ class SpVoiceObj final : public ISpVoice_ {
                 bool have_out_wfx = false;
                 if (job->stm && job->stm->ptr) {
                     ComBoxPin stm_pin(job->stm);
-                    GUID ofmt{};
-                    WAVEFORMATEX_ *ow = nullptr;
-                    HRESULT ghr;
-                    { tt::AppCall app; ghr = stm_pin.ptr()->GetFormat(&ofmt, &ow); }
-                    if (ghr >= 0 && ow) {
-                        if (tt_mem_readable(ow, sizeof(WAVEFORMATEX_))) {
-                            out_wfx = *ow;
-                            have_out_wfx = true;
+                    struct FmtStage { GUID ofmt; WAVEFORMATEX_ *ow; };
+                    GuestBuf fg;
+                    if (auto *fs = static_cast<FmtStage *>(fg.alloc(sizeof(FmtStage), true))) {
+                        HRESULT ghr;
+                        { tt::AppCall app; ghr = stm_pin.ptr()->GetFormat(&fs->ofmt, &fs->ow); }
+                        WAVEFORMATEX_ *ow = fs->ow;
+                        if (ghr >= 0 && ow) {
+                            if (tt_mem_readable(ow, sizeof(WAVEFORMATEX_))) {
+                                out_wfx = *ow;
+                                have_out_wfx = true;
+                            }
+                            tt_CoTaskMemFree(ow);
                         }
-                        tt_CoTaskMemFree(ow);
                     }
                 }
-                GUID eng_fmt = fmt;
-                WAVEFORMATEX_ *ew = nullptr;
-                const WAVEFORMATEX_ *target_wfx = have_out_wfx ? &out_wfx : &wfx;
-                HRESULT ohr;
-                { tt::AppCall app; ohr = eng->GetOutputFormat(&fmt, target_wfx, &eng_fmt, &ew); }
-                if (ohr >= 0 && ew) {
-                    if (tt_mem_readable(ew, sizeof(WAVEFORMATEX_))) {
-                        wfx = *ew;
-                        fmt = eng_fmt;
+                struct OutFmtStage { GUID fmt; WAVEFORMATEX_ target; GUID eng_fmt; WAVEFORMATEX_ *ew; };
+                GuestBuf ofg;
+                if (auto *ofs = static_cast<OutFmtStage *>(ofg.alloc(sizeof(OutFmtStage), true))) {
+                    ofs->fmt = fmt;
+                    ofs->target = have_out_wfx ? out_wfx : wfx;
+                    ofs->eng_fmt = fmt;
+                    HRESULT ohr;
+                    { tt::AppCall app; ohr = eng->GetOutputFormat(&ofs->fmt, &ofs->target, &ofs->eng_fmt, &ofs->ew); }
+                    WAVEFORMATEX_ *ew = ofs->ew;
+                    if (ohr >= 0 && ew) {
+                        if (tt_mem_readable(ew, sizeof(WAVEFORMATEX_))) {
+                            wfx = *ew;
+                            fmt = ofs->eng_fmt;
+                        }
+                        tt_CoTaskMemFree(ew);
                     }
-                    tt_CoTaskMemFree(ew);
                 }
                 bool resample = have_out_wfx &&
                                 wfx.wFormatTag == 1 && out_wfx.wFormatTag == 1 &&
@@ -19106,7 +19215,7 @@ class SpVoiceObj final : public ISpVoice_ {
             pthread_mutex_lock(&self->mu_);
             self->speaking_tid_ = cur_tid();
             while (self->spawning_ && !tt_process_only_exiter())
-                pthread_cond_wait(&self->cv_, &self->mu_);
+                tt_cond_wait_look(&self->cv_, &self->mu_);
             pthread_mutex_unlock(&self->mu_);
         }
         tt::UnwindUndo job_undo(job, [](void *p) { delete static_cast<SpeakJob *>(p); });
@@ -19224,7 +19333,7 @@ class SpVoiceObj final : public ISpVoice_ {
                 tt::CallRefs refs;
                 hold_com_safe(refs, v);
                 IDispatch *d = nullptr;
-                { tt::AppCall app; hr = v->QueryInterface(IID_IDispatch_, (void **)&d); }
+                hr = qi_guest_hr(v, IID_IDispatch_, &d);
                 refs.undo(v);
                 if (hr < 0) return hr;
                 if (res) {
@@ -19314,8 +19423,7 @@ class SpVoiceObj final : public ISpVoice_ {
                     tt::CallRefs refs;
                     hold_com_safe(refs, toks);
                     IDispatch *d = nullptr;
-                    HRESULT qhr;
-                    { tt::AppCall app; qhr = toks->QueryInterface(IID_IDispatch_, (void **)&d); }
+                    HRESULT qhr = qi_guest_hr(toks, IID_IDispatch_, &d);
                     refs.undo(toks);
                     if (qhr >= 0 && d) {
                         if (res) {
@@ -19357,7 +19465,7 @@ class SpVoiceObj final : public ISpVoice_ {
             tt::CallRefs refs;
             hold_com_safe(refs, tok);
             ISpeechObjectToken_ *st = nullptr;
-            { tt::AppCall app; hr = tok->QueryInterface(IID_ISpeechObjectToken_, (void **)&st); }
+            hr = qi_guest_hr(tok, IID_ISpeechObjectToken_, &st);
             refs.undo(tok);
             if (hr < 0) return hr;
             if (!tt_poke(v, static_cast<IUnknown *>(st))) {
@@ -19372,8 +19480,7 @@ class SpVoiceObj final : public ISpVoice_ {
             if (!v) return p_->SetVoice(nullptr);
             if (!tt_probe_com_iface(v, 3, true)) return E_INVALIDARG;
             ISpObjectToken_ *tok = nullptr;
-            HRESULT hr;
-            { tt::AppCall app; hr = v->QueryInterface(IID_ISpObjectToken_, (void **)&tok); }
+            HRESULT hr = qi_guest_hr(v, IID_ISpObjectToken_, &tok);
             if (hr < 0 || !tok || !tt_probe_com_iface(tok, 3, true)) return E_INVALIDARG;
             tt::CallRefs refs;
             hold_com_safe(refs, tok);
@@ -19393,7 +19500,7 @@ class SpVoiceObj final : public ISpVoice_ {
             tt::CallRefs refs;
             hold_com_safe(refs, tok);
             ISpeechObjectToken_ *st = nullptr;
-            { tt::AppCall app; hr = tok->QueryInterface(IID_ISpeechObjectToken_, (void **)&st); }
+            hr = qi_guest_hr(tok, IID_ISpeechObjectToken_, &st);
             refs.undo(tok);
             if (hr < 0) return hr;
             if (!tt_poke(o, static_cast<IUnknown *>(st))) {
@@ -19415,7 +19522,7 @@ class SpVoiceObj final : public ISpVoice_ {
             tt::CallRefs refs;
             hold_com_safe(refs, s);
             ISpeechBaseStream_ *bs = nullptr;
-            { tt::AppCall app; hr = s->QueryInterface(IID_ISpeechBaseStream_, (void **)&bs); }
+            hr = qi_guest_hr(s, IID_ISpeechBaseStream_, &bs);
             refs.undo(s);
             if (hr < 0) return hr;
             if (!tt_poke(o, bs)) {
@@ -19686,21 +19793,20 @@ public:
             ISpObjectToken_ *t = nullptr;
             ISpAudio_ *aud = nullptr;
             ISpStreamFormat_ *s = nullptr;
-            HRESULT qhr;
-            { tt::AppCall app; qhr = unk->QueryInterface(IID_ISpAudio_, (void **)&aud); }
+            HRESULT qhr = qi_guest_hr(unk, IID_ISpAudio_, &aud);
             if (qhr >= 0 && aud) {
                 if (!tt_probe_com_slots(aud, {4, 14})) { tt::com_release_safe(aud); return E_INVALIDARG; }
                 nstm = adopt_com(static_cast<ISpStreamFormat_ *>(aud));
                 if (!nstm) return E_OUTOFMEMORY;
                 if (allow_fmt_changes) ok_hr = S_FALSE;
             } else {
-                { tt::AppCall app; qhr = unk->QueryInterface(IID_ISpObjectToken_, (void **)&t); }
+                qhr = qi_guest_hr(unk, IID_ISpObjectToken_, &t);
                 if (qhr >= 0 && t) {
                     if (!tt_probe_com_slots(t, {})) { tt::com_release_safe(t); return E_INVALIDARG; }
                     ntok = adopt_com(t);
                     if (!ntok) return E_OUTOFMEMORY;
                 } else {
-                    { tt::AppCall app; qhr = unk->QueryInterface(IID_ISpStreamFormat_, (void **)&s); }
+                    qhr = qi_guest_hr(unk, IID_ISpStreamFormat_, &s);
                     if (qhr >= 0 && s) {
                         if (!tt_probe_com_slots(s, {4, 14})) { tt::com_release_safe(s); return E_INVALIDARG; }
                         nstm = adopt_com(s);
@@ -19829,12 +19935,17 @@ public:
         GetVoice(&tok);
         job->tok = adopt_com(tok);
         if (job->tok && job->tok->ptr) {
-            ISpTTSEngine_ *eng = nullptr;
-            HRESULT chr;
-            { tt::AppCall app; chr = job->tok->ptr->CreateInstance(nullptr, 0x17u, IID_ISpTTSEngine_, (void **)&eng); }
-            if (chr >= 0 && eng) {
-                if (tt_probe_com_iface(eng, 5, true)) job->eng = adopt_com(eng);
-                else if (tt_probe_com_iface(eng, 3, true)) { tt::AppCall app; eng->Release(); }
+            struct CiStage { GUID iid; void *eng; };
+            GuestBuf cig;
+            if (auto *cs = static_cast<CiStage *>(cig.alloc(sizeof(CiStage), true))) {
+                cs->iid = IID_ISpTTSEngine_;
+                HRESULT chr;
+                { tt::AppCall app; chr = job->tok->ptr->CreateInstance(nullptr, 0x17u, cs->iid, &cs->eng); }
+                ISpTTSEngine_ *eng = static_cast<ISpTTSEngine_ *>(cs->eng);
+                if (chr >= 0 && eng) {
+                    if (tt_probe_com_iface(eng, 5, true)) job->eng = adopt_com(eng);
+                    else if (tt_probe_com_iface(eng, 3, true)) { tt::AppCall app; eng->Release(); }
+                }
             }
         }
         job->cancel = make_shared_nothrow<SpCancelFlag>();
@@ -19989,7 +20100,7 @@ public:
             return S_FALSE;
         }
         if (msTimeout == 0xFFFFFFFFu) {
-            while (speaking_ && !tt_process_only_exiter()) pthread_cond_wait(&cv_, &mu_);
+            while (speaking_ && !tt_process_only_exiter()) tt_cond_wait_look(&cv_, &mu_);
         } else if (speaking_) {
             struct timespec ts{};
             clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -20418,14 +20529,13 @@ public:
         ComBox<ISpStreamFormat_> nstm, ostm;
         if (unk) {
             ISpObjectToken_ *t = nullptr; ISpStreamFormat_ *s = nullptr;
-            HRESULT qhr;
-            { tt::AppCall app; qhr = unk->QueryInterface(IID_ISpObjectToken_, (void **)&t); }
+            HRESULT qhr = qi_guest_hr(unk, IID_ISpObjectToken_, &t);
             if (qhr >= 0 && t) {
                 if (!tt_probe_com_iface(t, 3, true)) return E_INVALIDARG;
                 ntok = adopt_com(t);
                 if (!ntok) return E_OUTOFMEMORY;
             } else {
-                { tt::AppCall app; qhr = unk->QueryInterface(IID_ISpStreamFormat_, (void **)&s); }
+                qhr = qi_guest_hr(unk, IID_ISpStreamFormat_, &s);
                 if (qhr >= 0 && s) {
                     if (!tt_probe_com_iface(s, 3, true)) return E_INVALIDARG;
                     nstm = adopt_com(s);

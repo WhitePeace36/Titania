@@ -1726,13 +1726,25 @@ static WINAPI HRESULT tt_D3DCompileFromFile(const WCHAR *file, const SHADER_MACR
         *err = nullptr;
     }
     if (!file || !target || !shader) return E_INVALIDARG_;
-    std::u16string wfile;
-    if (!tt_read_guest_wstr(file, wfile, 32768)) return E_INVALIDARG_;
-    std::vector<char> src;
+    struct CompileFileCtx {
+        std::u16string wfile;
+        std::vector<char> src;
+        std::string name;
+    };
+    auto *ctx = new (std::nothrow) CompileFileCtx();
+    if (!ctx) return E_OUTOFMEMORY;
+    tt::UnwindUndo ctx_undo(ctx, [](void *p) { delete static_cast<CompileFileCtx *>(p); });
+    if (!tt_read_guest_wstr(file, ctx->wfile, 32768)) { ctx_undo.end(); delete ctx; return E_INVALIDARG_; }
     DWORD e = 0;
-    if (!read_file(wfile, src, &e)) return hr_from_win32(e);
-    tt::U8 name((const WCHAR *)wfile.c_str());
-    return compile2_impl<47>(src.data(), src.size(), name.c_str(), (const WCHAR *)wfile.c_str(), defs, inc, entry, target, flags, eff, 0, nullptr, 0, shader, err);
+    if (!read_file(ctx->wfile, ctx->src, &e)) { ctx_undo.end(); delete ctx; return hr_from_win32(e); }
+    {
+        tt::U8 u8((const WCHAR *)ctx->wfile.c_str());
+        ctx->name.assign(u8.c_str());
+    }
+    HRESULT hr = compile2_impl<47>(ctx->src.data(), ctx->src.size(), ctx->name.c_str(), (const WCHAR *)ctx->wfile.c_str(), defs, inc, entry, target, flags, eff, 0, nullptr, 0, shader, err);
+    ctx_undo.end();
+    delete ctx;
+    return hr;
 }
 
 /* ---- version-independent ---- */

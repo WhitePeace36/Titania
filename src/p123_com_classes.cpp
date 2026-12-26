@@ -420,6 +420,23 @@ struct UnwindBox {
     UnwindBox &operator=(const UnwindBox &) = delete;
 };
 
+template <typename T>
+static HRESULT p123_qi_guest(IUnknown *u, const GUID &iid, T **out)
+{
+    *out = nullptr;
+    struct QiStage { GUID iid; void *out; };
+    auto *st = (QiStage *)tt_heap_alloc(sizeof(QiStage), true);
+    if (!st) return E_OUTOFMEMORY;
+    tt::UnwindUndo st_undo(st, tt_heap_free);
+    st->iid = iid;
+    HRESULT hr;
+    { tt::AppCall app; hr = u->QueryInterface(st->iid, &st->out); }
+    *out = static_cast<T *>(st->out);
+    st_undo.end();
+    tt_heap_free(st);
+    return hr;
+}
+
 template <class T>
 struct GuestRefPin {
     GuestRef<T> *ref_;
@@ -1941,10 +1958,11 @@ public:
                     }
                 } else if (bval.vt == VT_UNKNOWN) {
                     if (!bval.punkVal) return E_INVALIDARG;
-                    std::string s;
-                    HRESULT hrs = read_stream_capped(bval.punkVal, &s, kMaxHttpBody);
+                    UnwindBox<std::string> sb(new (std::nothrow) std::string());
+                    if (!sb) return E_OUTOFMEMORY;
+                    HRESULT hrs = read_stream_capped(bval.punkVal, &*sb, kMaxHttpBody);
                     if (hrs < 0) return hrs;
-                    req_body.assign(s.begin(), s.end());
+                    req_body.assign(sb->begin(), sb->end());
                 } else {
                     std::u16string u16;
                     HRESULT hrb = variant_to_bstr(bval, &u16);
@@ -3170,8 +3188,7 @@ class XmlElemObj final : public IXMLElement_ {
             if (!tt_probe_com_iface(c, 3, true)) return E_INVALIDARG;
             SelfPin pin(o_);
             IXMLElement_ *c1 = nullptr;
-            HRESULT qhr = E_NOINTERFACE;
-            { tt::AppCall app; qhr = c->QueryInterface(IID_IXMLElement_, reinterpret_cast<void **>(&c1)); }
+            HRESULT qhr = p123_qi_guest(c, IID_IXMLElement_, &c1);
             if (qhr < 0 || !c1 || !tt_probe_com_iface(c1, 3, true)) return E_INVALIDARG;
             HRESULT hr = o_->addChild(c1, idx, res);
             tt::com_release_safe(c1);
@@ -3182,8 +3199,7 @@ class XmlElemObj final : public IXMLElement_ {
             if (!tt_probe_com_iface(c, 3, true)) return E_INVALIDARG;
             SelfPin pin(o_);
             IXMLElement_ *c1 = nullptr;
-            HRESULT qhr = E_NOINTERFACE;
-            { tt::AppCall app; qhr = c->QueryInterface(IID_IXMLElement_, reinterpret_cast<void **>(&c1)); }
+            HRESULT qhr = p123_qi_guest(c, IID_IXMLElement_, &c1);
             if (qhr < 0 || !c1 || !tt_probe_com_iface(c1, 3, true)) return E_INVALIDARG;
             HRESULT hr = o_->removeChild(c1);
             tt::com_release_safe(c1);
@@ -3797,8 +3813,7 @@ class XmlDocumentObj final : public IXMLDocument_ {
             if (pibc && !tt_probe_com_iface(pibc, 3, true)) return E_INVALIDARG;
             SelfPin pin(o_);
             IMonikerBind_p123_ *mk = nullptr;
-            HRESULT hr = E_NOINTERFACE;
-            { tt::AppCall app; hr = pimkName->QueryInterface(IID_IMoniker_, reinterpret_cast<void **>(&mk)); }
+            HRESULT hr = p123_qi_guest(pimkName, IID_IMoniker_, &mk);
             if (hr < 0 || !mk) return hr < 0 ? hr : E_NOINTERFACE;
             if (!tt_probe_com_iface(mk, 10, true)) {
                 if (tt_probe_com_iface(mk, 3, true)) { tt::AppCall app; mk->Release(); }
@@ -3807,7 +3822,15 @@ class XmlDocumentObj final : public IXMLDocument_ {
             IUnknown *stm = nullptr;
             {
                 tt::UnwindUndo mk_undo(mk, [](void *p) { tt::com_release_safe(static_cast<IMonikerBind_p123_ *>(p)); });
-                { tt::AppCall app; hr = mk->BindToStorage(pibc, nullptr, IID_IStream_, reinterpret_cast<void **>(&stm)); }
+                struct BindStage { GUID iid; void *out; };
+                auto *bs = (BindStage *)tt_heap_alloc(sizeof(BindStage), true);
+                if (!bs) { mk_undo.end(); tt::com_release_safe(mk); return E_OUTOFMEMORY; }
+                tt::UnwindUndo bs_undo(bs, tt_heap_free);
+                bs->iid = IID_IStream_;
+                { tt::AppCall app; hr = mk->BindToStorage(pibc, nullptr, bs->iid, &bs->out); }
+                stm = static_cast<IUnknown *>(bs->out);
+                bs_undo.end();
+                tt_heap_free(bs);
                 mk_undo.end();
                 tt::com_release_safe(mk);
             }
@@ -3829,12 +3852,12 @@ class XmlDocumentObj final : public IXMLDocument_ {
             HRESULT hr = E_NOINTERFACE;
             if (pimkName) {
                 if (!tt_probe_com_iface(pimkName, 3, true)) return E_INVALIDARG;
-                { tt::AppCall app; hr = pimkName->QueryInterface(IID_IMoniker_, reinterpret_cast<void **>(&mk)); }
+                hr = p123_qi_guest(pimkName, IID_IMoniker_, &mk);
             } else {
                 GuestRef<IUnknown> *held = o_->grab_cur_moniker();
                 if (!held) return E_UNEXPECTED_;
                 GuestRefPin held_pin(held);
-                { tt::AppCall app; hr = held->ptr_->QueryInterface(IID_IMoniker_, reinterpret_cast<void **>(&mk)); }
+                hr = p123_qi_guest(held->ptr_, IID_IMoniker_, &mk);
             }
             if (hr < 0 || !mk) return hr < 0 ? hr : E_NOINTERFACE;
             if (!tt_probe_com_iface(mk, 10, true)) {
@@ -3844,7 +3867,15 @@ class XmlDocumentObj final : public IXMLDocument_ {
             IUnknown *stm = nullptr;
             {
                 tt::UnwindUndo mk_undo(mk, [](void *p) { tt::com_release_safe(static_cast<IMonikerBind_p123_ *>(p)); });
-                { tt::AppCall app; hr = mk->BindToStorage(pbc, nullptr, IID_IStream_, reinterpret_cast<void **>(&stm)); }
+                struct BindStage { GUID iid; void *out; };
+                auto *bs = (BindStage *)tt_heap_alloc(sizeof(BindStage), true);
+                if (!bs) { mk_undo.end(); tt::com_release_safe(mk); return E_OUTOFMEMORY; }
+                tt::UnwindUndo bs_undo(bs, tt_heap_free);
+                bs->iid = IID_IStream_;
+                { tt::AppCall app; hr = mk->BindToStorage(pbc, nullptr, bs->iid, &bs->out); }
+                stm = static_cast<IUnknown *>(bs->out);
+                bs_undo.end();
+                tt_heap_free(bs);
                 mk_undo.end();
                 tt::com_release_safe(mk);
             }
@@ -4108,10 +4139,11 @@ public:
     {
         if (!tt_probe_com_iface(pStm, 3, true)) return E_INVALIDARG;
         SelfPin pin(this);
-        std::string xml;
-        HRESULT hr = read_stream_capped(pStm, &xml, kMaxXmlBytes);
+        UnwindBox<std::string> xml(new (std::nothrow) std::string());
+        if (!xml) return E_OUTOFMEMORY;
+        HRESULT hr = read_stream_capped(pStm, &*xml, kMaxXmlBytes);
         if (hr < 0) return hr;
-        return parse_xml_bytes(xml);
+        return parse_xml_bytes(*xml);
     }
 
     HRESULT save_to_stream(IUnknown *pStm)
@@ -4119,16 +4151,13 @@ public:
         if (!pStm || !tt_probe_com_iface(pStm, 3, true)) return E_INVALIDARG;
         SelfPin pin(this);
         ISequentialStream_ *ss = nullptr;
-        HRESULT hr = E_NOINTERFACE;
-        {
-            tt::AppCall app;
-            hr = pStm->QueryInterface(IID_ISequentialStream_, (void **)&ss);
-            if (hr < 0 || !ss) hr = pStm->QueryInterface(IID_IStream_, (void **)&ss);
-        }
+        HRESULT hr = p123_qi_guest(pStm, IID_ISequentialStream_, &ss);
+        if (hr < 0 || !ss) hr = p123_qi_guest(pStm, IID_IStream_, &ss);
         if (hr < 0 || !ss) return hr < 0 ? hr : E_NOINTERFACE;
         if (!tt_probe_com_iface(ss, 5, true)) { tt::com_release_safe(ss); return E_INVALIDARG; }
         tt::UnwindUndo ss_undo(static_cast<void *>(ss), [](void *p) { tt::com_release_safe(static_cast<ISequentialStream_ *>(p)); });
-        void *gbuf = nullptr;
+        struct SaveStage { ULONG written; uint8_t data[1]; };
+        SaveStage *gbuf = nullptr;
         size_t gsz = 0;
         {
             std::shared_ptr<XmlNode> r;
@@ -4136,13 +4165,17 @@ public:
             std::string out = "<?xml version=\"1.0\"?>\r\n";
             if (r) serialize_xml_node(r, &out);
             gsz = out.size();
-            gbuf = tt_heap_alloc(gsz ? gsz : 1, false);
+            size_t alloc_sz = 0;
+            if (!tt::checked_add(offsetof(SaveStage, data), gsz ? gsz : 1, &alloc_sz)) {
+                ss_undo.end(); tt::com_release_safe(ss); return E_OUTOFMEMORY;
+            }
+            gbuf = (SaveStage *)tt_heap_alloc(alloc_sz, false);
             if (!gbuf) { ss_undo.end(); tt::com_release_safe(ss); return E_OUTOFMEMORY; }
-            if (gsz) memcpy(gbuf, out.data(), gsz);
+            gbuf->written = 0;
+            if (gsz) memcpy(gbuf->data, out.data(), gsz);
         }
         tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free);
-        ULONG written = 0;
-        { tt::AppCall app; hr = ss->Write(gbuf, (ULONG)gsz, &written); }
+        { tt::AppCall app; hr = ss->Write(gbuf->data, (ULONG)gsz, &gbuf->written); }
         gbuf_undo.end();
         tt_heap_free(gbuf);
         ss_undo.end();
@@ -7584,8 +7617,7 @@ public:
         HRESULT hr = E_NOINTERFACE;
         {
             GuestRefPin b_pin(b);
-            tt::AppCall app;
-            hr = b->ptr_->QueryInterface(IID_IOleClientSite_, reinterpret_cast<void **>(&cs));
+            hr = p123_qi_guest(b->ptr_, IID_IOleClientSite_, &cs);
         }
         if (hr < 0 || !cs) return OLE_E_CANT_GETMONIKER_;
         if (!tt_probe_com_slots(cs, {4})) {
@@ -9327,8 +9359,7 @@ public:
         HRESULT hr = E_NOINTERFACE;
         {
             GuestRefPin b_pin(b);
-            tt::AppCall app;
-            hr = b->ptr_->QueryInterface(IID_IOleClientSite_, reinterpret_cast<void **>(&cs));
+            hr = p123_qi_guest(b->ptr_, IID_IOleClientSite_, &cs);
         }
         if (hr < 0 || !cs) return OLE_E_CANT_GETMONIKER_;
         if (!tt_probe_com_slots(cs, {4})) {

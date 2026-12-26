@@ -4332,6 +4332,23 @@ ULONG re_outer_release(re_IUnknown *u)
 
 void re_ole_unwind_release(void *p);
 
+template <typename T>
+static HRESULT re_qi_guest(tt::IUnknown *u, const GUID &iid, T **out)
+{
+    *out = nullptr;
+    struct QiStage { GUID iid; void *out; };
+    auto *st = (QiStage *)tt_heap_alloc(sizeof(QiStage), true);
+    if (!st) return E_OUTOFMEMORY;
+    tt::UnwindUndo st_undo(st, tt_heap_free);
+    st->iid = iid;
+    HRESULT hr;
+    { tt::AppCall app; hr = u->QueryInterface(st->iid, &st->out); }
+    *out = static_cast<T *>(st->out);
+    st_undo.end();
+    tt_heap_free(st);
+    return hr;
+}
+
 struct ReOuterPin {
     re_IUnknown *u;
     tt::UnwindUndo guard;
@@ -6434,20 +6451,24 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         if (!tt_peek_ptr(f, &vt0) || !vt0 || !tt_probe_com_iface(f, 3, true)) return E_INVALIDARG;
         SelfPin self_pin(this);
         tt_tom::ITextFont_ *tf = nullptr;
-        HRESULT qhr;
-        { tt::AppCall app; qhr = f->QueryInterface(tt_tom::IID_ITextFont, (void **)&tf); }
+        HRESULT qhr = re_qi_guest(f, tt_tom::IID_ITextFont, &tf);
         if (qhr < 0 || !tf) return E_INVALIDARG;
         void *vt = nullptr;
         if (!tt_peek_ptr(tf, &vt) || !vt || !tt_probe_com_iface(tf, 3, true)) return E_INVALIDARG;
         tt::UnwindUndo tf_undo(tf, re_ole_unwind_release);
         if (!tt_probe_com_iface(tf, 62, true)) { tf_undo.end(); { tt::AppCall app; tf->Release(); } return E_INVALIDARG; }
         if (!ed) { tf_undo.end(); { tt::AppCall app; tf->Release(); } return E_CO_RELEASED; }
+        struct FontStage { LONG lv; float fv; WCHAR *nm; };
+        auto *fs = (FontStage *)tt_heap_alloc(sizeof(FontStage), true);
+        if (!fs) { tf_undo.end(); { tt::AppCall app; tf->Release(); } return E_OUTOFMEMORY; }
+        tt::UnwindUndo fs_undo(fs, tt_heap_free);
         CF src = ed->def_cf;
         uint32_t mask = 0;
-        LONG lv = 0; float fv = 0.0f;
         auto read_eff = [&](HRESULT (WINAPI tt_tom::ITextFont_::*fn)(LONG *), uint32_t tf_bit, DWORD eff) {
             HRESULT hr;
-            { tt::AppCall app; hr = (tf->*fn)(&lv); }
+            fs->lv = 0;
+            { tt::AppCall app; hr = (tf->*fn)(&fs->lv); }
+            LONG lv = fs->lv;
             if (hr == S_OK && lv != -9999999) {
                 mask |= tf_bit;
                 if (lv) src.effects |= eff; else src.effects &= ~eff;
@@ -6469,30 +6490,49 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         read_eff(&tt_tom::ITextFont_::GetUnderline, TF_UNDERLINE, CFE_UNDERLINE);
         {
             HRESULT hr;
-            { tt::AppCall app; hr = tf->GetForeColor(&lv); }
+            fs->lv = 0;
+            { tt::AppCall app; hr = tf->GetForeColor(&fs->lv); }
+            LONG lv = fs->lv;
             if (hr == S_OK && lv != -9999999) {
                 mask |= TF_FORECOLOR;
                 if (lv == -9999997) src.effects |= CFE_AUTOCOLOR; else { src.effects &= ~CFE_AUTOCOLOR; src.color = (COLORREF)lv; }
             }
-            { tt::AppCall app; hr = tf->GetBackColor(&lv); }
+            fs->lv = 0;
+            { tt::AppCall app; hr = tf->GetBackColor(&fs->lv); }
+            lv = fs->lv;
             if (hr == S_OK && lv != -9999999) {
                 mask |= TF_BACKCOLOR;
                 if (lv == -9999997) src.effects |= CFE_AUTOBACKCOLOR; else { src.effects &= ~CFE_AUTOBACKCOLOR; src.back = (COLORREF)lv; }
             }
-            { tt::AppCall app; hr = tf->GetSize(&fv); }
+            fs->fv = 0.0f;
+            { tt::AppCall app; hr = tf->GetSize(&fs->fv); }
+            float fv = fs->fv;
             if (hr == S_OK && fv != -9999999.0f && tom_valid_f(fv) && fv > 0.0f) { mask |= TF_SIZE; src.height = (int)(fv * 20.0f + 0.5f); }
-            { tt::AppCall app; hr = tf->GetPosition(&fv); }
+            fs->fv = 0.0f;
+            { tt::AppCall app; hr = tf->GetPosition(&fs->fv); }
+            fv = fs->fv;
             if (hr == S_OK && fv != -9999999.0f && tom_valid_f(fv)) { mask |= TF_POSITION; src.offset = (int32_t)(fv >= 0.0f ? (fv * 20.0f + 0.5f) : (fv * 20.0f - 0.5f)); }
-            { tt::AppCall app; hr = tf->GetKerning(&fv); }
+            fs->fv = 0.0f;
+            { tt::AppCall app; hr = tf->GetKerning(&fs->fv); }
+            fv = fs->fv;
             if (hr == S_OK && fv != -9999999.0f && tom_valid_f(fv) && fv >= 0.0f) { mask |= TF_KERNING; src.kerning = (uint16_t)std::clamp(fv * 20.0f + 0.5f, 0.0f, 65535.0f); }
-            { tt::AppCall app; hr = tf->GetSpacing(&fv); }
+            fs->fv = 0.0f;
+            { tt::AppCall app; hr = tf->GetSpacing(&fs->fv); }
+            fv = fs->fv;
             if (hr == S_OK && fv != -9999999.0f && tom_valid_f(fv)) { mask |= TF_SPACING; src.spacing = (int16_t)std::clamp(fv >= 0.0f ? (fv * 20.0f + 0.5f) : (fv * 20.0f - 0.5f), -32768.0f, 32767.0f); }
-            { tt::AppCall app; hr = tf->GetLanguageID(&lv); }
+            fs->lv = 0;
+            { tt::AppCall app; hr = tf->GetLanguageID(&fs->lv); }
+            lv = fs->lv;
             if (hr == S_OK && lv != -9999999) { mask |= TF_LANG; src.lcid = (uint32_t)lv; }
-            { tt::AppCall app; hr = tf->GetWeight(&lv); }
+            fs->lv = 0;
+            { tt::AppCall app; hr = tf->GetWeight(&fs->lv); }
+            lv = fs->lv;
             if (hr == S_OK && lv != -9999999 && lv >= 0 && lv <= 1000) { mask |= TF_WEIGHT; src.weight = (uint16_t)lv; }
-            WCHAR *nm = nullptr;
-            { tt::AppCall app; hr = tf->GetName(&nm); }
+            fs->nm = nullptr;
+            { tt::AppCall app; hr = tf->GetName(&fs->nm); }
+            WCHAR *nm = fs->nm;
+            fs_undo.end();
+            tt_heap_free(fs);
             if (hr == S_OK && nm) {
                 std::u16string nm_s;
                 if (tt_read_guest_wstr(nm, nm_s, 256) && !nm_s.empty()) { mask |= TF_NAME; src.face = intern(nm_s); }
@@ -6682,19 +6722,24 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         SelfPin self_pin(this);
         if (is_sel) {
             void *sp = nullptr;
-            HRESULT qhr;
-            { tt::AppCall app; qhr = r->QueryInterface(tt_tom::IID_ITextSelection, &sp); }
+            HRESULT qhr = re_qi_guest(r, tt_tom::IID_ITextSelection, &sp);
             if (qhr < 0 || !sp) return S_FALSE;
             if (tt_probe_com_iface(sp, 3, true)) { tt::AppCall app; ((tt::IUnknown *)sp)->Release(); }
             if (!ed) return E_CO_RELEASED;
         }
-        LONG a = 0, b = 0, lo, hi;
+        auto *ab = (LONG *)tt_heap_alloc(sizeof(LONG) * 2, true);
+        if (!ab) return E_OUTOFMEMORY;
+        tt::UnwindUndo ab_undo(ab, tt_heap_free);
         HRESULT hr1, hr2 = S_OK;
-        { tt::AppCall app; hr1 = r->GetStart(&a); }
-        if (hr1 < 0) return S_FALSE;
-        { tt::AppCall app; hr2 = r->GetEnd(&b); }
+        { tt::AppCall app; hr1 = r->GetStart(&ab[0]); }
+        if (hr1 < 0) { ab_undo.end(); tt_heap_free(ab); return S_FALSE; }
+        { tt::AppCall app; hr2 = r->GetEnd(&ab[1]); }
+        LONG a = ab[0], b = ab[1];
+        ab_undo.end();
+        tt_heap_free(ab);
         if (hr2 < 0) return S_FALSE;
         if (!ed) return E_CO_RELEASED;
+        LONG lo, hi;
         get_bounds(lo, hi);
         bool in = (lo >= a && hi <= b && (lo < b || (lo == hi && lo == b)));
         if (pb) {
@@ -6725,19 +6770,24 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         SelfPin self_pin(this);
         if (is_sel) {
             void *sp = nullptr;
-            HRESULT qhr;
-            { tt::AppCall app; qhr = r->QueryInterface(tt_tom::IID_ITextSelection, &sp); }
+            HRESULT qhr = re_qi_guest(r, tt_tom::IID_ITextSelection, &sp);
             if (qhr < 0 || !sp) return S_FALSE;
             if (tt_probe_com_iface(sp, 3, true)) { tt::AppCall app; ((tt::IUnknown *)sp)->Release(); }
             if (!ed) return E_CO_RELEASED;
         }
-        LONG a = 0, b = 0, lo, hi;
+        auto *ab = (LONG *)tt_heap_alloc(sizeof(LONG) * 2, true);
+        if (!ab) return E_OUTOFMEMORY;
+        tt::UnwindUndo ab_undo(ab, tt_heap_free);
         HRESULT hr1, hr2 = S_OK;
-        { tt::AppCall app; hr1 = r->GetStart(&a); }
-        if (hr1 < 0) return S_FALSE;
-        { tt::AppCall app; hr2 = r->GetEnd(&b); }
+        { tt::AppCall app; hr1 = r->GetStart(&ab[0]); }
+        if (hr1 < 0) { ab_undo.end(); tt_heap_free(ab); return S_FALSE; }
+        { tt::AppCall app; hr2 = r->GetEnd(&ab[1]); }
+        LONG a = ab[0], b = ab[1];
+        ab_undo.end();
+        tt_heap_free(ab);
         if (hr2 < 0) return S_FALSE;
         if (!ed) return E_CO_RELEASED;
+        LONG lo, hi;
         get_bounds(lo, hi);
         bool eq = (lo == a && hi == b);
         if (pb) {
@@ -7162,7 +7212,7 @@ void re_ole_draw(re *e, HDC dc, int char_idx, int x, int y)
         tt::UnwindUndo obj_undo(nullptr, re_ole_unwind_release);
         { tt::AppCall app; it.poleobj->AddRef(); }
         obj_undo.held(it.poleobj);
-        { tt::AppCall app; qhr = it.poleobj->QueryInterface(tt_tom::IID_IViewObject_, (void **)&vo); }
+        qhr = re_qi_guest(it.poleobj, tt_tom::IID_IViewObject_, &vo);
         if (qhr >= 0 && vo) vo_hold.held(vo);
         obj_undo.end();
     }
@@ -7180,7 +7230,10 @@ void re_ole_draw(re *e, HDC dc, int char_idx, int x, int y)
     int dpiy = GetDeviceCaps_ ? GetDeviceCaps_(dc, 90 /* LOGPIXELSY */) : 96;
     int w = (int)(((int64_t)it.cx * dpix + (it.cx >= 0 ? 1270 : -1270)) / 2540);
     int h = (int)(((int64_t)it.cy * dpiy + (it.cy >= 0 ? 1270 : -1270)) / 2540);
-    RECT bounds = { x, y, x + w, y + h };
+    auto *gbounds = (RECT *)tt_heap_alloc(sizeof(RECT), false);
+    if (!gbounds) { vo_hold.end(); re_ole_unwind_release(vo); return; }
+    tt::UnwindUndo gb_undo(gbounds, tt_heap_free);
+    *gbounds = { x, y, x + w, y + h };
     int saved_dc = SaveDC_ ? SaveDC_(dc) : 0;
     struct OleDcRestore {
         HDC dc; int saved;
@@ -7194,8 +7247,10 @@ void re_ole_draw(re *e, HDC dc, int char_idx, int x, int y)
     };
     auto *odr = saved_dc ? new (std::nothrow) OleDcRestore{ dc, saved_dc } : nullptr;
     tt::UnwindUndo dc_undo(odr, OleDcRestore::cleanup);
-    { tt::AppCall app; vo->Draw(it.dvaspect ? it.dvaspect : 1u, -1, nullptr, nullptr, nullptr, dc, &bounds, nullptr, nullptr, 0); }
+    { tt::AppCall app; vo->Draw(it.dvaspect ? it.dvaspect : 1u, -1, nullptr, nullptr, nullptr, dc, gbounds, nullptr, nullptr, 0); }
     dc_undo.end();
+    gb_undo.end();
+    tt_heap_free(gbounds);
     vo_hold.end();
     if (odr) OleDcRestore::cleanup(odr);
     else if (saved_dc && RestoreDC_) RestoreDC_(dc, saved_dc);
@@ -7812,18 +7867,22 @@ HRESULT WINAPI ole_InsertObject(re_IRichEditOle *iface, void *p)
         }
         if (item.cx == 0 && item.cy == 0 && item.poleobj && tt_probe_com_iface(item.poleobj, 3, true)) {
             tt_tom::IOleObject_ *oo = nullptr;
-            HRESULT qhr;
-            { tt::AppCall app; qhr = item.poleobj->QueryInterface(tt_tom::IID_IOleObject_, (void **)&oo); }
+            HRESULT qhr = re_qi_guest(item.poleobj, tt_tom::IID_IOleObject_, &oo);
             if (qhr >= 0 && oo) {
                 {
                     tt::UnwindUndo oo_undo(oo, re_ole_unwind_release);
                     if (tt_probe_com_slots(oo, { 18 }, false)) {
-                        SIZE sz = { 0, 0 };
-                        HRESULT ghr;
-                        { tt::AppCall app; ghr = oo->GetExtent(item.dvaspect ? item.dvaspect : 1u, &sz); }
-                        if (ghr >= 0) {
-                            item.cx = sz.cx;
-                            item.cy = sz.cy;
+                        auto *gsz = (SIZE *)tt_heap_alloc(sizeof(SIZE), true);
+                        if (gsz) {
+                            tt::UnwindUndo sz_undo(gsz, tt_heap_free);
+                            HRESULT ghr;
+                            { tt::AppCall app; ghr = oo->GetExtent(item.dvaspect ? item.dvaspect : 1u, gsz); }
+                            if (ghr >= 0) {
+                                item.cx = gsz->cx;
+                                item.cy = gsz->cy;
+                            }
+                            sz_undo.end();
+                            tt_heap_free(gsz);
                         }
                     }
                     oo_undo.end();

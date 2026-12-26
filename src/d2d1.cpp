@@ -1325,14 +1325,13 @@ HRESULT WINAPI Factory::CreateGdiMetafile(tt::IUnknown *stream, tt::IUnknown **o
         refs.hold(rb, [](void *p) { tt_heap_free(p); });
         rb->iid_seq = IID_ISequentialStream_;
         rb->iid_stm = IID_IStream_;
+        D2DStream_ *s = nullptr;
         {
             tt::AppCall ac;
-            D2DStream_ *s = nullptr;
-            if (FAILED(stream->QueryInterface(rb->iid_seq, (void **)&rb->s)) || !rb->s) {
+            if (FAILED(stream->QueryInterface(rb->iid_seq, (void **)&rb->s)) || !(s = rb->s)) {
                 rb->s = nullptr;
-                if (FAILED(stream->QueryInterface(rb->iid_stm, (void **)&rb->s)) || !rb->s) return E_INVALIDARG;
+                if (FAILED(stream->QueryInterface(rb->iid_stm, (void **)&rb->s)) || !(s = rb->s)) return E_INVALIDARG;
             }
-            s = rb->s;
             if (!tt_probe_com_iface(s, 5, true)) {
                 if (tt_probe_com_iface(s, 3, true)) s->Release();
                 return E_INVALIDARG;
@@ -1343,11 +1342,13 @@ HRESULT WINAPI Factory::CreateGdiMetafile(tt::IUnknown *stream, tt::IUnknown **o
                 rb->got = 0;
                 read_hr = s->Read(rb->chunk, (ULONG)sizeof(rb->chunk), &rb->got);
                 if (FAILED(read_hr)) break;
-                if (rb->got > sizeof(rb->chunk)) { read_hr = E_FAIL; break; }
-                if (rb->got && (raw_heap->size() > (64u << 20) - rb->got || !raw_heap->append(rb->chunk, rb->got))) { read_hr = E_OUTOFMEMORY; break; }
-                if (!rb->got) break;
+                ULONG got = rb->got;
+                if (got > sizeof(rb->chunk)) { read_hr = E_FAIL; break; }
+                if (got && (raw_heap->size() > (64u << 20) - got || !raw_heap->append(rb->chunk, got))) { read_hr = E_OUTOFMEMORY; break; }
+                if (!got) break;
             }
         }
+        refs.undo(s);
         raw = std::move(*raw_heap);
     }
     if (FAILED(read_hr)) return read_hr;

@@ -789,6 +789,8 @@ static AdoRowsetSub g_ado_rs_sub;
 
 static HRESULT WINAPI ado_unk_qi(AdoMockRowset *o, const GUID *riid, void **ppv)
 {
+    check_guest_ptr(riid, sizeof(GUID), 0, "p4.ADO.QI.riid");
+    check_guest_ptr(ppv, sizeof(void *), 1, "p4.ADO.QI.ppv");
     if (IsEqualGUID(riid, &IID_IUnknown)) { InterlockedIncrement(&o->refs); *ppv = o; return S_OK; }
     if (IsEqualGUID(riid, &IID_IRowsetInfo_T)) { InterlockedIncrement(&o->refs); *ppv = &g_ado_ri_sub; return S_OK; }
     if (IsEqualGUID(riid, &IID_IRowset_T)) { InterlockedIncrement(&o->refs); *ppv = &g_ado_rs_sub; return S_OK; }
