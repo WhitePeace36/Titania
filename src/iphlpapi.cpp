@@ -3201,11 +3201,21 @@ echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage
         int pr = ppoll(&p, 1, &ts, nullptr);
         if (pr < 0) { if (errno == EINTR) continue; break; }
         if (pr == 0) continue;
+        static const bool icmp_test_hooks = []() { const char *h = getenv("TITANIA_TEST_HOOKS"); return h && h[0] == '1'; }();
+        if (__builtin_expect(icmp_test_hooks, 0)) {
+            char hv[8];
+            typedef DWORD (WINAPI *gev_t)(const char *, char *, DWORD);
+            static gev_t gev = (gev_t)tt_builtin_lookup("kernel32", "GetEnvironmentVariableA");
+            if (gev && gev("TITANIA_TEST_ICMP_FORCE_POLLERR", hv, sizeof hv) == 1 && hv[0] == '1')
+                p.revents = POLLERR;
+        }
         alignas(16) char ctl[512]; sockaddr_storage from;
         iovec v = { buf.data(), buf.size() };
         msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1; m.msg_name = &from; m.msg_namelen = sizeof from; m.msg_control = ctl; m.msg_controllen = sizeof ctl;
         if (p.revents & POLLERR) {   /* an ICMP error for our request (unreachable, TTL exceeded) */
-            if (recvmsg(s, &m, MSG_ERRQUEUE | MSG_DONTWAIT) >= 0)
+            ssize_t er;
+            do { er = recvmsg(s, &m, MSG_ERRQUEUE | MSG_DONTWAIT); } while (er < 0 && errno == EINTR);
+            if (er >= 0)
                 for (cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
                     if (!((c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_RECVERR) || (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_RECVERR))) continue;
                     if (c->cmsg_len < CMSG_LEN(sizeof(sock_extended_err))) continue;
@@ -3224,9 +3234,25 @@ echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage
                     r.rtt = (ULONG)((now_ns() - t0_ns) / 1000000LL);
                     close(s); return r;
                 }
-            continue;
+            int so_err = 0; socklen_t sl = sizeof so_err;
+            if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &sl) == 0 && so_err != 0) {
+                r.status = so_err == ENETUNREACH ? IP_DEST_NET_UNREACHABLE_ :
+                           so_err == EHOSTUNREACH ? IP_DEST_HOST_UNREACHABLE_ :
+                           so_err == EMSGSIZE ? IP_PACKET_TOO_BIG_ : IP_GENERAL_FAILURE_;
+                r.rtt = (ULONG)((now_ns() - t0_ns) / 1000000LL);
+                break;
+            }
+            if (er < 0 && !(p.revents & POLLIN)) {
+                r.status = IP_GENERAL_FAILURE_;
+                r.rtt = (ULONG)((now_ns() - t0_ns) / 1000000LL);
+                break;
+            }
+            if (!(p.revents & POLLIN)) continue;
+            m.msg_namelen = sizeof from; m.msg_controllen = sizeof ctl; m.msg_flags = 0;
         }
-        ssize_t n = recvmsg(s, &m, MSG_DONTWAIT);
+        if (!(p.revents & POLLIN)) break;
+        ssize_t n;
+        do { n = recvmsg(s, &m, MSG_DONTWAIT); } while (n < 0 && errno == EINTR);
         if (n < 0) continue;
         uint8_t *icmp = buf.data(); ssize_t ilen = n;
         if (raw && fam == AF_INET) { int hl = (buf[0] & 15) * 4; icmp = buf.data() + hl; ilen = n - hl; if (n >= 9) r.ttl = buf[8]; }

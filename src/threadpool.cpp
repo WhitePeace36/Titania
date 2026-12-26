@@ -1421,7 +1421,10 @@ void waiter_fence_locked(waiter *t)
 {
     if (!t) return;
     t->fences++;   /* (it does not end meanwhile) */
-    for (uint64_t r = t->round; t->waiting && t->round == r; ) pthread_cond_wait(&wq_fence_cv, &wq_lock);
+    for (uint64_t r = t->round; t->waiting && t->round == r; ) {
+        if (tt_process_only_exiter() || (t->thread && __atomic_load_n(&t->thread->finished, __ATOMIC_ACQUIRE))) break;
+        tt_cond_wait_look(&wq_fence_cv, &wq_lock);
+    }
     t->fences--;
 }
 struct fired { wait_state *w; DWORD result; };
@@ -1629,15 +1632,19 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
     if (t) {
         fence = waiter_remove_locked(w);   /* reuse w's existing waiter directly (now has n < WAITER_MAX) */
     } else {
-        for (waiter *x : *waiters) if (x->n < WAITER_MAX) { t = x; break; }
+        auto usable = [](waiter *x) {
+            return x->n < WAITER_MAX && !(x->thread && __atomic_load_n(&x->thread->finished, __ATOMIC_ACQUIRE));
+        };
+        for (waiter *x : *waiters) if (usable(x)) { t = x; break; }
         if (!t) {
             w->arming.enter();
             for (;;) {
-                for (waiter *x : *waiters) if (x->n < WAITER_MAX) { t = x; break; }
+                for (waiter *x : *waiters) if (usable(x)) { t = x; break; }
                 if (t) break;
                 if (waiter_spawning) {
-                    pthread_cond_wait(&wq_spawn_cv, &wq_lock);
-                    if (w->dead) break;
+                    if (tt_process_only_exiter()) break;
+                    tt_cond_wait_look(&wq_spawn_cv, &wq_lock);
+                    if (w->dead || tt_process_only_exiter()) break;
                     continue;
                 }
                 /* not stopped while others wait for it (bug: a thread terminated here made every later wait hang) */
@@ -1667,7 +1674,7 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
             }
             w->arming.leave(tt_current()->tid);
             if (w->dead) pthread_cond_broadcast(&wq_spawn_cv);
-            if (w->dead) {
+            if (w->dead || !t) {
                 was = w->wt != nullptr;
                 waiter_remove_locked(w);
                 pthread_mutex_unlock(&wq_lock);

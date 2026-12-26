@@ -728,14 +728,16 @@ public:
         IUnknown *target = nullptr;
         if (item) {
             if (!tt_probe_com_iface(item, 3, true)) return E_INVALIDARG;
+            GUID iid_unk = IID_IUnknown;   /* stack copy: guest-reachable on non-LAA i386 */
             tt::AppCall app;
-            if (item->QueryInterface(IID_IUnknown, (void **)&target) < 0) target = nullptr;
+            if (item->QueryInterface(iid_unk, (void **)&target) < 0) target = nullptr;
         }
         if (target) self_refs.hold(target, [](void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); });
         for (UINT32 k = 0; k < items.size(); k++) {
             IUnknown *cur = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = items[k]->QueryInterface(IID_IUnknown, (void **)&cur); }
+            GUID iid_cur = IID_IUnknown;
+            { tt::AppCall app; qhr = items[k]->QueryInterface(iid_cur, (void **)&cur); }
             if (qhr == S_OK && cur) {
                 bool eq = (cur == target);
                 tt::com_release_safe(cur);

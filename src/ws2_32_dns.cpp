@@ -83,26 +83,31 @@ int tt_ws2::eai_to_wsa(int e)
 }
 
 /* each result node is one malloc block: node + sockaddr + canonical name */
+static bool default_route_if(bool v6, char name[IF_NAMESIZE]);
 static bool global_ipv6(const sockaddr *sa)
 {
     if (!sa || sa->sa_family != AF_INET6) return false;
     const in6_addr *a = &((const sockaddr_in6 *)sa)->sin6_addr;
-    return !IN6_IS_ADDR_LINKLOCAL(a) && !IN6_IS_ADDR_LOOPBACK(a) && !IN6_IS_ADDR_UNSPECIFIED(a) && !IN6_IS_ADDR_V4MAPPED(a);   /* (a mapped IPv4 address is reached over IPv4) */
+    return !IN6_IS_ADDR_LINKLOCAL(a) && !IN6_IS_ADDR_LOOPBACK(a) && !IN6_IS_ADDR_UNSPECIFIED(a) &&
+           !IN6_IS_ADDR_V4MAPPED(a) && (a->s6_addr[0] & 0xFE) != 0xFC;   /* exclude ULA fc00::/7 */
 }
 /* A name looked up without a family or for IPv6: Windows returns no IPv6 addresses while the machine has only
- * loopback and link-local ones, and WSANO_DATA when nothing else is left (observed: Wine's protocol.c
- * test_getaddrinfo; a client would try an address it cannot reach first). True when the list has such addresses
- * and no adapter has a global IPv6 address. Asked per lookup that has them (one netlink dump next to a DNS query):
- * addresses come and go. */
+ * loopback, link-local, ULA, or disconnected interfaces, or no IPv6 default route, and WSANO_DATA when nothing
+ * else is left (observed: Wine's protocol.c test_getaddrinfo; a client would try an address it cannot reach first). */
 static bool ipv6_out_of_reach(const addrinfo *res)
 {
     bool v6 = false;
     for (const addrinfo *a = res; a && !v6; a = a->ai_next) v6 = global_ipv6(a->ai_addr);
     if (!v6) return false;
+    char dflt[IF_NAMESIZE];
+    if (default_route_if(true, dflt) && !dflt[0]) return true;
     struct ifaddrs *ifs = nullptr;
     if (getifaddrs(&ifs)) return false;
     bool have = false;
-    for (struct ifaddrs *i = ifs; i && !have; i = i->ifa_next) have = global_ipv6(i->ifa_addr);
+    for (struct ifaddrs *i = ifs; i && !have; i = i->ifa_next) {
+        if (!i->ifa_addr || (i->ifa_flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING) || (i->ifa_flags & IFF_LOOPBACK)) continue;
+        have = global_ipv6(i->ifa_addr);
+    }
     freeifaddrs(ifs);
     return !have;
 }
@@ -162,11 +167,11 @@ static int convert_ai(const addrinfo *res, bool drop_ipv6, ws_addrinfo **out)
  * a machine without any (bug: "localhost", so a LAN game host advertised 127.0.0.1 to its peers). */
 /* the interface of the default route with the lowest metric ("" if none): /proc/net/route (IPv4) or
  * /proc/net/ipv6_route (IPv6; lo's unreachable default skipped) */
-static void default_route_if(bool v6, char name[IF_NAMESIZE])
+static bool default_route_if(bool v6, char name[IF_NAMESIZE])
 {
     name[0] = 0;
     FILE *f = fopen(v6 ? "/proc/net/ipv6_route" : "/proc/net/route", "re");
-    if (!f) return;
+    if (!f) return false;
     char line[512];
     unsigned long best = ~0ul;
     while (fgets(line, sizeof line, f)) {
@@ -182,9 +187,10 @@ static void default_route_if(bool v6, char name[IF_NAMESIZE])
             if (sscanf(line, "%16s %lx %lx %lx %u %u %lu %lx", dev, &dst, &gw, &flags, &ref, &use, &metric, &mask) != 8) continue;   /* the header line fails */
             dflt = !dst && !mask;
         }
-        if (dflt && (flags & 1 /* RTF_UP */) && metric < best) { best = metric; memcpy(name, dev, IF_NAMESIZE); name[IF_NAMESIZE - 1] = 0; }
+        if (dflt && (flags & 1 /* RTF_UP */) && !(flags & 0x200 /* RTF_REJECT */) && metric < best) { best = metric; memcpy(name, dev, IF_NAMESIZE); name[IF_NAMESIZE - 1] = 0; }
     }
     fclose(f);
+    return true;
 }
 static int own_addresses(const char *service, const addrinfo *hints, addrinfo **res)
 {

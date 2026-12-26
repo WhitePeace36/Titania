@@ -16174,3 +16174,10 @@ src/xaudio2_voice.cpp         ^test_h18_inpxa_1440\b
 src/winmm_midi.cpp            ^test_h18_inpxa_1440\b
 src/user32_input.cpp          ^test_h18_inpxa_1440\b
 tests/test_h18_inpxa_1440.c   ^test_h18_inpxa_1440\b
+# Hunt-18 P1 Threadpool/WinRT-Net/DNS/IPv6/ICMP (w1440-h18-net-tp: H18D-3/4/5/6/8/10)
+src/threadpool.cpp            ^test_h18_nettp_1440\b
+src/winrt_net.cpp             ^test_h18_nettp_1440\b
+src/dnsapi.cpp                ^test_h18_nettp_1440\b
+src/ws2_32_dns.cpp            ^test_h18_nettp_1440\b
+src/iphlpapi.cpp              ^test_h18_nettp_1440\b
+tests/test_h18_nettp_1440.c   ^test_h18_nettp_1440\b
