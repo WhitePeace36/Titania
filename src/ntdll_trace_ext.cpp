@@ -562,19 +562,23 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseDestroy(RTL_TRACE_DATABASE_ *db)
     }
     pthread_mutex_lock(&db->Lock);
     __atomic_store_n(&db->Magic, 0u, __ATOMIC_RELEASE);
-    for (ULONG i = 0; i < db->NoOfBuckets; i++) {
-        RTL_TRACE_BLOCK_ *b = db->Buckets[i];
-        while (b) {
-            RTL_TRACE_BLOCK_ *nxt = b->Next;
-            b->Magic = 0;
-            free(b);
-            b = nxt;
-        }
-        db->Buckets[i] = nullptr;
-    }
-    free(db->Buckets);
+    RTL_TRACE_BLOCK_ **buckets = db->Buckets;
+    ULONG nb = db->NoOfBuckets;
     db->Buckets = nullptr;
+    db->NoOfBuckets = 0;
     pthread_mutex_unlock(&db->Lock);
+    if (buckets) {
+        for (ULONG i = 0; i < nb; i++) {
+            RTL_TRACE_BLOCK_ *b = buckets[i];
+            while (b) {
+                RTL_TRACE_BLOCK_ *nxt = b->Next;
+                b->Magic = 0;
+                tt_heap_free(b);
+                b = nxt;
+            }
+        }
+        free(buckets);
+    }
     release_trace_db(db);
     return TRUE;
 }
@@ -630,7 +634,8 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseAdd(RTL_TRACE_DATABASE_ *db, ULONG coun
         return FALSE;
     }
 
-    RTL_TRACE_BLOCK_ *blk = (RTL_TRACE_BLOCK_ *)calloc(1, alloc_sz);
+    /* Guest heap keeps blk and blk->Trace <= tt_probe_user_max() on non-LAA i386 */
+    RTL_TRACE_BLOCK_ *blk = (RTL_TRACE_BLOCK_ *)tt_heap_alloc(alloc_sz, true);
     if (!blk) {
         pthread_mutex_unlock(&db->Lock);
         return FALSE;

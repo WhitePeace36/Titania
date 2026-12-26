@@ -5292,8 +5292,27 @@ static thread_local int t_json_depth = 0;
 
 struct JsonDepthGuard {
     bool ok;
-    JsonDepthGuard() : ok(t_json_depth < kMaxJsonDepth) { if (ok) t_json_depth++; }
-    ~JsonDepthGuard() { if (ok) t_json_depth--; }
+    tt::UnwindUndo undo_;
+    static void dec(void *p) { if (p) (*static_cast<int *>(p))--; }
+    /* always_inline so UnwindUndo binds to caller's frame (at_end=false: thread_local dies with thread) */
+    __attribute__((always_inline)) JsonDepthGuard()
+        : ok(false), undo_(nullptr, dec, false)
+    {
+        ok = t_json_depth < kMaxJsonDepth;
+        if (ok) {
+            t_json_depth++;
+            undo_.held(&t_json_depth);
+        }
+    }
+    __attribute__((always_inline)) ~JsonDepthGuard()
+    {
+        if (ok) {
+            undo_.end();
+            t_json_depth--;
+        }
+    }
+    JsonDepthGuard(const JsonDepthGuard &) = delete;
+    JsonDepthGuard &operator=(const JsonDepthGuard &) = delete;
 };
 
 class JsonObjectImpl final : public IJsonObject_ {
@@ -5618,7 +5637,8 @@ public:
             std::u16string ev = u"null";
             if (items_[i]) {
                 HSTRING sv = nullptr;
-                HRESULT hr = items_[i]->Stringify(&sv);
+                HRESULT hr;
+                { tt::AppCall app; hr = items_[i]->Stringify(&sv); }
                 if (hr < 0) return hr;
                 if (!read_hstring_u16(sv, ev)) { tt_hstring_delete(sv); return E_FAIL; }
                 tt_hstring_delete(sv);

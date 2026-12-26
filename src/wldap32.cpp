@@ -2013,11 +2013,12 @@ static bool extract_controls(Control **ctrls, std::vector<ParsedControl> &out)
     if (!ctrls) return true;
     for (size_t i = 0; i < MAX_PTR_ARRAY; i++) {
         Control *p = nullptr, c;
-        if (!tt_probe_read_val(&ctrls[i], &p)) return false;
+        /* Non-clamped fault-safe copy: host-calloc LDAPControl* / LDAPControl** may exceed 2 GiB on non-LAA i386 */
+        if (!tt_peek_copy(&p, &ctrls[i], sizeof(p))) return false;
         if (!p) return true;
         BERVAL_ v;
         bool ok = true;
-        if (!tt_probe_read_val(p, &c) || !berval_read(&c.ldctl_value, v)) return false;
+        if (!tt_peek_copy(&c, p, sizeof(c)) || !berval_read(&c.ldctl_value, v)) return false;
         ParsedControl pc;
         pc.oid = ctrl_oid(c.ldctl_oid, &ok);
         if (!ok) return false;

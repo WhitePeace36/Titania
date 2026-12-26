@@ -2555,11 +2555,17 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
             } else if (o->u.file.link == TT_FILE_LINK) {   /* a directory link opened as itself: an empty directory, never the target's entries */
                 if (!(tt_file_link_stat(o.get(), nullptr) & 0x10)) { cp->started = false; res_st = ST_INVALID_PARAMETER; return; }   /* (as a file below: q1440.query.link_to_a_file.*) */
                 for (const char *n : { ".", ".." }) if (wild_match(cp->mask, n)) cp->names.push_back(n);
-            } else if (std::string lit; !cp->mask.empty() && cp->mask.find_first_of(u"*?<>\"~\\/") == std::u16string::npos &&
-                       cp->mask != u"." && cp->mask != u".." && !(lit = utf8(cp->mask)).empty() &&
+            } else if (std::string lit; !cp->mask.empty() &&
+                       cp->mask != u"." && cp->mask != u".." &&
+                       std::none_of(cp->mask.begin(), cp->mask.end(), [](char16_t c) {
+                           return c < 0x20 || c == u'*' || c == u'?' || c == u'<' || c == u'>' ||
+                                  c == u'"' || c == u'~' || c == u'\\' || c == u'/' || c == u':' || c == u'|';
+                       }) &&
+                       !(lit = utf8(cp->mask)).empty() &&
                        [&] {
                            extern bool tt_dir_case_exact(int dfd);   /* file_path.cpp: not a case-folding directory */
                            extern int tt_dir_spelling(const char *dir_path, int fd, const std::string &comp, char out[NAME_MAX + 1]);   /* process_env.cpp */
+                           extern bool tt_dir_hides(const char *dir, const struct dirent *e);   /* file_path.cpp: streams, .nfs/.fuse_hidden, case aliases */
                            int dfd = open(dirp, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK);
                            bool exact = tt_dir_case_exact(dfd);
                            struct stat ls;
@@ -2572,6 +2578,12 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                                else if (!spelled) { lit.clear(); ok = true; }
                            }
                            if (dfd >= 0) close(dfd);
+                           if (ok && !lit.empty() && lit.size() < sizeof(dirent::d_name)) {
+                               struct dirent de = {};
+                               de.d_type = S_ISREG(ls.st_mode) ? DT_REG : S_ISDIR(ls.st_mode) ? DT_DIR : DT_UNKNOWN;
+                               memcpy(de.d_name, lit.data(), lit.size() + 1);
+                               if (tt_dir_hides(dirp, &de)) lit.clear();
+                           }
                            return ok; }()) {
                 /* a literal name (not a link: a case alias is left out of listings): the entry itself, one stat instead of reading the whole
                  * directory; what neither the file system nor the list tells takes the scan */

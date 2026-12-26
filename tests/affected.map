@@ -14789,3 +14789,10 @@ src/odbc32.cpp                       ^test_sib_h15_s8b_1440\b
 src/setupapi_inf.cpp                 ^test_sib_h15_s8b_1440\b
 src/msi_package.cpp                  ^test_sib_h15_s8b_1440\b
 tests/test_sib_h15_s8b_1440.c        ^test_sib_h15_s8b_1440\b
+src/ntdll.cpp                        ^test_sib_h15_a_1440\b
+src/wldap32.cpp                      ^test_sib_h15_a_1440\b
+src/ntdll_trace_ext.cpp              ^test_sib_h15_a_1440\b
+src/winrt_classes_ext.cpp            ^test_sib_h15_a_1440\b
+src/winmm_wave.cpp                   ^test_sib_h15_a_1440\b
+src/eat_grouped_sat.cpp              ^test_sib_h15_a_1440\b
+tests/test_sib_h15_a_1440.c          ^test_sib_h15_a_1440\b

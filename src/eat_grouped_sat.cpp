@@ -1605,8 +1605,7 @@ static bool validate_ex2_slice_checked(const sspi_auth_id_ex2 &h, ULONG off, USH
 
 static bool validate_ex2_header(const void *auth_data, sspi_auth_id_ex2 &h)
 {
-    if (!auth_data || !tt_mem_readable(auth_data, sizeof(sspi_auth_id_ex2))) return false;
-    memcpy(&h, auth_data, sizeof(h));
+    if (!auth_data || !tt_peek_copy(&h, auth_data, sizeof(h))) return false;
     if (h.Version != SSPI_VER_2_ || h.cbHeaderLength < sizeof(sspi_auth_id_ex2) ||
         h.cbStructureLength < h.cbHeaderLength || h.cbStructureLength > 1024u * 1024u)
         return false;
@@ -1646,18 +1645,20 @@ static WINAPI LONG tt_SspiCopyAuthIdentity(void *auth_data, void **auth_copy)
     *auth_copy = nullptr;
     if (!auth_data) return SEC_INVALID_PARAM_;
     /* Preserve EX2 structures verbatim (including SSPI_FL_ENC_ encrypted state) */
-    if (tt_mem_readable(auth_data, sizeof(ULONG))) {
-        ULONG ver = 0;
-        memcpy(&ver, auth_data, sizeof(ver));
-        if (ver == SSPI_VER_2_) {
-            sspi_auth_id_ex2 h = {};
-            if (!validate_ex2_header(auth_data, h)) return SEC_INVALID_PARAM_;
-            uint8_t *copy = (uint8_t *)tt_local_alloc(h.cbStructureLength, false);
-            if (!copy) return SEC_INSUFFICIENT_MEM_;
-            memcpy(copy, auth_data, h.cbStructureLength);
-            *auth_copy = copy;
-            return SEC_OK_;
+    ULONG ver = 0;
+    if (tt_peek_copy(&ver, auth_data, sizeof(ver)) && ver == SSPI_VER_2_) {
+        sspi_auth_id_ex2 h = {};
+        if (!validate_ex2_header(auth_data, h)) return SEC_INVALID_PARAM_;
+        uint8_t *copy = (uint8_t *)tt_local_alloc(h.cbStructureLength, false);
+        if (!copy) return SEC_INSUFFICIENT_MEM_;
+        if (!tt_peek_copy(copy, auth_data, h.cbStructureLength)) {
+            tt_LocalFree(copy);
+            return SEC_INVALID_PARAM_;
         }
+        /* Stamp validated header back to prevent TOCTOU header mutation between validate and copy */
+        memcpy(copy, &h, sizeof(h));
+        *auth_copy = copy;
+        return SEC_OK_;
     }
     auto marshal = SAT_API("secur32", SspiMarshalAuthIdentity, LONG, void *, ULONG *, char **);
     auto unmarshal = SAT_API("secur32", SspiUnmarshalAuthIdentity, LONG, ULONG, char *, void **);

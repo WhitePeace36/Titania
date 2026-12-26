@@ -1801,15 +1801,44 @@ bool decode_compressed_wave(player *p)
                 av.avcodec_open2(cc, codec, nullptr) >= 0 && cc->sample_rate >= 1000 && cc->sample_rate <= 384000) {
                 ch = cc->ch_layout.nb_channels >= 2 ? 2 : 1;
                 rate = cc->sample_rate;
-                AVChannelLayout out_ch = {};
-                av.av_channel_layout_default(&out_ch, ch);
-                bool swr_ok = av.swr_alloc_set_opts2(&swr, &out_ch, AV_SAMPLE_FMT_S16, rate, &cc->ch_layout, cc->sample_fmt, rate, 0, nullptr) >= 0 &&
-                              av.swr_init(swr) >= 0;
-                av.av_channel_layout_uninit(&out_ch);
-                if (swr_ok && (pkt = av.av_packet_alloc()) && (fr = av.av_frame_alloc())) {
+                int swr_in_rate = 0, swr_in_fmt = -1, swr_in_ch = 0, swr_in_order = 0;
+                uint64_t swr_in_mask = 0;
+                auto make_swr = [&](const AVChannelLayout *in_lay, AVSampleFormat in_fmt, int in_rate) -> bool {
+                    if (swr) av.swr_free(&swr);
+                    swr_in_rate = 0; swr_in_fmt = -1; swr_in_ch = 0; swr_in_order = 0; swr_in_mask = 0;
+                    if (!in_lay || in_lay->nb_channels <= 0 || in_fmt < 0 || in_rate <= 0) return false;
+                    AVChannelLayout out_ch = {};
+                    av.av_channel_layout_default(&out_ch, ch);
+                    bool s_ok = av.swr_alloc_set_opts2(&swr, &out_ch, AV_SAMPLE_FMT_S16, rate, in_lay, in_fmt, in_rate, 0, nullptr) >= 0 &&
+                                av.swr_init(swr) >= 0;
+                    av.av_channel_layout_uninit(&out_ch);
+                    if (!s_ok) { if (swr) av.swr_free(&swr); return false; }
+                    swr_in_rate = in_rate;
+                    swr_in_fmt = (int)in_fmt;
+                    swr_in_ch = in_lay->nb_channels;
+                    swr_in_order = (int)in_lay->order;
+                    swr_in_mask = in_lay->order == AV_CHANNEL_ORDER_NATIVE ? in_lay->u.mask : 0;
+                    return true;
+                };
+                if ((pkt = av.av_packet_alloc()) && (fr = av.av_frame_alloc())) {
                     constexpr size_t MAX_PCM = 128u << 20;
                     auto drain = [&]() {
                         while (!oom && av.avcodec_receive_frame(cc, fr) >= 0) {
+                            if (fr->nb_samples <= 0) { av.av_frame_unref(fr); continue; }
+                            int in_rate = fr->sample_rate > 0 ? fr->sample_rate : rate;
+                            const AVChannelLayout *in_lay = fr->ch_layout.nb_channels > 0 ? &fr->ch_layout : &cc->ch_layout;
+                            int in_ch = in_lay->nb_channels;
+                            int in_order = (int)in_lay->order;
+                            uint64_t in_mask = in_lay->order == AV_CHANNEL_ORDER_NATIVE ? in_lay->u.mask : 0;
+                            if (!swr || in_order == AV_CHANNEL_ORDER_CUSTOM || swr_in_rate != in_rate ||
+                                swr_in_fmt != fr->format || swr_in_ch != in_ch ||
+                                swr_in_order != in_order || swr_in_mask != in_mask) {
+                                if (!make_swr(in_lay, (AVSampleFormat)fr->format, in_rate)) {
+                                    oom = true;
+                                    av.av_frame_unref(fr);
+                                    break;
+                                }
+                            }
                             int max_s = av.swr_get_out_samples(swr, fr->nb_samples);
                             size_t stride = (size_t)(ch * 2);
                             if (max_s > 0 && (size_t)max_s <= (MAX_PCM - decoded.size()) / stride) {
