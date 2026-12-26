@@ -356,6 +356,138 @@ int main(void)
         }
     }
 
+    /* ------------------------------------------------------------------
+     * 5. Host dlopen()'d COM object (d3dcompiler_47 -> libvkd3d-utils ID3DBlob):
+     *    - Executable vtable slots in host .so MUST be accepted by tt_probe_com_slots
+     *      (D3DWriteBlobToFile) and tt::com_addref_safe/com_release_safe (PropVariantCopy/Clear).
+     *    - Non-executable host .so data (blob->lpVtbl in .rodata/.data.rel.ro) and host heap
+     *      (blob itself) MUST still be rejected by all four helpers.
+     * ------------------------------------------------------------------ */
+    {
+        typedef HRESULT (WINAPI *d3d_compile_t)(const void *, SIZE_T, const char *, const void *,
+                                                void *, const char *, const char *, UINT, UINT,
+                                                void **, void **);
+        typedef HRESULT (WINAPI *d3d_write_blob_t)(void *, const WCHAR *, BOOL);
+        HMODULE d3dc = LoadLibraryA("d3dcompiler_47.dll");
+        CHECK(d3dc != NULL, "LoadLibraryA(d3dcompiler_47.dll)");
+        if (d3dc) {
+            d3d_compile_t pD3DCompile = (d3d_compile_t)GetProcAddress(d3dc, "D3DCompile");
+            d3d_write_blob_t pD3DWriteBlobToFile = (d3d_write_blob_t)GetProcAddress(d3dc, "D3DWriteBlobToFile");
+            CHECK(pD3DCompile && pD3DWriteBlobToFile, "d3dcompiler_47 exports resolved");
+            if (pD3DCompile && pD3DWriteBlobToFile) {
+                static const char kVs[] =
+                    "float4 main(float3 p : POSITION) : SV_Position { return float4(p, 1.0); }\n";
+                void *blob = NULL, *err = NULL;
+                hr = pD3DCompile(kVs, sizeof(kVs) - 1, "vs.hlsl", NULL, NULL, "main", "vs_4_0", 0, 0, &blob, &err);
+                if (err) IUnknown_Release((IUnknown *)err);
+                CHECK(hr == S_OK && blob != NULL, "D3DCompile hr=0x%08lx blob=%p", (unsigned long)hr, blob);
+                if (blob) {
+                    /* 5a. D3DWriteBlobToFile exercises tt_probe_com_slots on host .so ID3DBlob. */
+                    WCHAR tmp_dir[MAX_PATH] = {0}, tmp_path[MAX_PATH] = {0};
+                    DWORD tlen = GetTempPathW(MAX_PATH, tmp_dir);
+                    CHECK(tlen > 0 && tlen < MAX_PATH - 32, "GetTempPathW len=%lu", (unsigned long)tlen);
+                    if (tlen > 0 && tlen < MAX_PATH - 32) {
+                        wsprintfW(tmp_path, L"%ls\\sib_com1_dlopen_%lu.cso", tmp_dir, (unsigned long)GetCurrentProcessId());
+                        DeleteFileW(tmp_path);
+                        hr = pD3DWriteBlobToFile(blob, tmp_path, FALSE);
+                        CHECK(hr == S_OK, "D3DWriteBlobToFile(vkd3d blob, FALSE) hr=0x%08lx", (unsigned long)hr);
+                        hr = pD3DWriteBlobToFile(blob, tmp_path, TRUE);
+                        CHECK(hr == S_OK, "D3DWriteBlobToFile(vkd3d blob, TRUE) hr=0x%08lx", (unsigned long)hr);
+                        DeleteFileW(tmp_path);
+                    }
+
+                    /* 5b. PropVariantCopy + PropVariantClear exercise com_addref_safe + com_release_safe on host .so ID3DBlob. */
+                    {
+                        PROPVARIANT src, dst;
+                        memset(&src, 0, sizeof(src));
+                        memset(&dst, 0, sizeof(dst));
+                        src.vt = VT_UNKNOWN;
+                        src.punkVal = (IUnknown *)blob;
+                        hr = pPropVariantCopy(&dst, &src);
+                        CHECK(hr == S_OK && dst.vt == VT_UNKNOWN && dst.punkVal == (IUnknown *)blob,
+                              "PropVariantCopy(vkd3d blob) hr=0x%08lx", (unsigned long)hr);
+                        if (SUCCEEDED(hr)) {
+                            ULONG r_copy = IUnknown_AddRef((IUnknown *)blob);
+                            IUnknown_Release((IUnknown *)blob);
+                            CHECK(r_copy == 3, "PropVariantCopy incremented vkd3d blob refcount (got %lu)",
+                                  (unsigned long)r_copy);
+                            hr = pPropVariantClear(&dst);
+                            CHECK(hr == S_OK && dst.vt == VT_EMPTY,
+                                  "PropVariantClear(vkd3d blob) hr=0x%08lx", (unsigned long)hr);
+                            ULONG r_clear = IUnknown_AddRef((IUnknown *)blob);
+                            IUnknown_Release((IUnknown *)blob);
+                            CHECK(r_clear == 2, "PropVariantClear decremented vkd3d blob refcount (got %lu)",
+                                  (unsigned long)r_clear);
+                        }
+                    }
+
+                    /* 5c. Non-executable host .so vtable address (in .rodata/.data.rel.ro) and host heap (blob)
+                     *     MUST be rejected as callable code pointers by all four helpers. */
+                    void *host_dso_data = *(void **)blob; /* pointer to libvkd3d-utils ID3DBlob vtable in data segment */
+                    void *host_bad[2] = { host_dso_data, blob };
+                    const char *host_bad_names[2] = { "host_dso_data(vtbl)", "host_heap(blob)" };
+                    void *mk2 = NULL;
+                    hr = pCreateClassMoniker(&kTestClsid, &mk2);
+                    CHECK(SUCCEEDED(hr) && mk2 != NULL, "CreateClassMoniker(host_bad) hr=0x%08lx", (unsigned long)hr);
+                    for (int i = 0; i < 2; i++) {
+                        /* com_addref_safe */
+                        {
+                            void *vtbl[3] = { (void *)mock_qi_noiface, host_bad[i], (void *)mock_noop_ref };
+                            MockUnk obj = { vtbl, 0 };
+                            PROPVARIANT src, dst;
+                            memset(&src, 0, sizeof(src));
+                            memset(&dst, 0, sizeof(dst));
+                            src.vt = VT_UNKNOWN;
+                            src.punkVal = (IUnknown *)&obj;
+                            hr = pPropVariantCopy(&dst, &src);
+                            CHECK(hr == E_POINTER && dst.vt == VT_EMPTY,
+                                  "com_addref_safe rejects %s (hr=0x%08lx)", host_bad_names[i], (unsigned long)hr);
+                        }
+                        /* com_release_safe */
+                        {
+                            void *vtbl[3] = { (void *)mock_qi_noiface, (void *)mock_noop_ref, host_bad[i] };
+                            MockUnk obj = { vtbl, 0 };
+                            PROPVARIANT pv;
+                            memset(&pv, 0, sizeof(pv));
+                            pv.vt = VT_UNKNOWN;
+                            pv.punkVal = (IUnknown *)&obj;
+                            hr = pPropVariantClear(&pv);
+                            CHECK(hr == S_OK && pv.vt == VT_EMPTY,
+                                  "com_release_safe rejects %s without faulting (hr=0x%08lx)",
+                                  host_bad_names[i], (unsigned long)hr);
+                        }
+                        /* tt_probe_com_iface */
+                        if (mk2) {
+                            moniker_load_t fn_load = (moniker_load_t)SLOT(mk2, 5);
+                            void *vtbl[5] = {
+                                (void *)mock_qi_noiface, (void *)mock_noop_ref, (void *)mock_noop_ref,
+                                host_bad[i], (void *)mock_stm_write
+                            };
+                            MockStream stm = { vtbl, 0 };
+                            hr = fn_load(mk2, &stm);
+                            CHECK(hr == E_INVALIDARG && stm.read_calls == 0,
+                                  "tt_probe_com_iface rejects %s (hr=0x%08lx)", host_bad_names[i], (unsigned long)hr);
+                        }
+                        /* tt_probe_com_slots */
+                        {
+                            void *vtbl[4] = { NULL, NULL, NULL, host_bad[i] };
+                            MockStorage stg = { vtbl, 0 };
+                            void *out = (void *)(uintptr_t)0x1234;
+                            hr = pOpenOrCreateStream(&stg, L"test", &out);
+                            CHECK(hr == E_POINTER && out == NULL && stg.create_calls == 0,
+                                  "tt_probe_com_slots rejects %s (hr=0x%08lx)", host_bad_names[i], (unsigned long)hr);
+                        }
+                    }
+                    if (mk2) IUnknown_Release((IUnknown *)mk2);
+
+                    ULONG r_final = IUnknown_Release((IUnknown *)blob);
+                    CHECK(r_final == 0, "final vkd3d blob Release returned %lu", (unsigned long)r_final);
+                }
+            }
+            FreeLibrary(d3dc);
+        }
+    }
+
     /* Verify PAGE_GUARD was never consumed by any probe above. */
     {
         MEMORY_BASIC_INFORMATION mbi;

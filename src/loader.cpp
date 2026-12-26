@@ -24,8 +24,12 @@
 #include "util/str_is.h"
 #include "util/x64_thunk.h"
 #include "util/win_id.h"
+#include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include <sys/uio.h>
 #include <dlfcn.h>
+#include <elf.h>
+#include <link.h>
 #include <errno.h>
 
 namespace tt_process { int tt_log_fd_cached(void); }
@@ -1029,6 +1033,56 @@ static bool is_code(const void *fn) { return (const char *)fn >= __executable_st
 bool tt_code_is_titania(const void *p)
 {
     return (const char *)p >= __executable_start && (const char *)p < etext;
+}
+/* Lock-free, syscall-free check that p falls inside an executable (PF_X) PT_LOAD segment of a
+ * loaded host ELF DSO (e.g. dlopen'd libvkd3d-utils.so.1); rejects .rodata/.data/.bss/gaps. */
+static bool code_is_host_exec(const void *p)
+{
+    uintptr_t a = (uintptr_t)p;
+    if (a < 0x10000u) return false;
+    struct dl_find_object o;
+    if (_dl_find_object((void *)a, &o) != 0) return false;
+    uintptr_t map_lo = (uintptr_t)o.dlfo_map_start;
+    uintptr_t map_hi = (uintptr_t)o.dlfo_map_end;
+    if (!map_lo || map_hi <= map_lo || a < map_lo || a >= map_hi) return false;
+    size_t map_len = map_hi - map_lo;
+    ElfW(Ehdr) eh;
+    if (map_len < sizeof(eh) || !tt_peek_copy(&eh, (const void *)map_lo, sizeof(eh))) return false;
+    if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0) return false;
+    if (eh.e_ident[EI_CLASS] != (TT_64 ? ELFCLASS64 : ELFCLASS32)) return false;
+    if (eh.e_phentsize != sizeof(ElfW(Phdr)) || !eh.e_phnum || eh.e_phnum > 256) return false;
+    if ((uint64_t)eh.e_phoff > (uint64_t)map_len) return false;
+    size_t ph_off = (size_t)eh.e_phoff;
+    size_t ph_bytes = (size_t)eh.e_phnum * sizeof(ElfW(Phdr));
+    if (ph_bytes > map_len - ph_off) return false;
+    const uint8_t *ph_base = (const uint8_t *)map_lo + ph_off;
+    uintptr_t min_vaddr = ~(uintptr_t)0;
+    for (unsigned i = 0; i < eh.e_phnum; i++) {
+        ElfW(Phdr) ph;
+        if (!tt_peek_copy(&ph, ph_base + (size_t)i * sizeof(ph), sizeof(ph))) return false;
+        if (ph.p_type == PT_LOAD && ph.p_memsz) {
+            uintptr_t vlo = (uintptr_t)ph.p_vaddr & ~(uintptr_t)0xFFF;
+            if (vlo < min_vaddr) min_vaddr = vlo;
+        }
+    }
+    if (min_vaddr == ~(uintptr_t)0) return false;
+    for (unsigned i = 0; i < eh.e_phnum; i++) {
+        ElfW(Phdr) ph;
+        if (!tt_peek_copy(&ph, ph_base + (size_t)i * sizeof(ph), sizeof(ph))) return false;
+        if (ph.p_type != PT_LOAD || !(ph.p_flags & PF_X) || !ph.p_memsz) continue;
+        if ((uintptr_t)ph.p_vaddr < min_vaddr) continue;
+        uintptr_t off = (uintptr_t)ph.p_vaddr - min_vaddr;
+        if (off >= map_len) continue;
+        uintptr_t slo = map_lo + off;
+        uintptr_t avail = map_hi - slo;
+        uintptr_t sz = (uintptr_t)ph.p_memsz < avail ? (uintptr_t)ph.p_memsz : avail;
+        if (a >= slo && a - slo < sz) return true;
+    }
+    return false;
+}
+bool tt_code_callable(const void *p)
+{
+    return p && (tt_code_is_titania(p) || tt_code_executable(p) || code_is_host_exec(p));
 }
 static bool addr_in_titania(const void *p)
 {

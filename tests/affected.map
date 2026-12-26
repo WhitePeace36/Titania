@@ -13934,6 +13934,7 @@ src/eventlog.cpp                     ^test_sib_post106_1440\b
 src/ntdll_sysinfo.cpp                ^test_sib_post106_1440\b
 tests/test_sib_post106_1440.c        ^test_sib_post106_1440\b
 # test_sib_com_nx_1440: SIB-COM-1 enforce tt_code_callable in shared COM safety helpers
+src/util/code_ptr.h                  ^(test_sib_com_nx_1440|d3dcompiler)\b
 src/util/com_box.h                   ^test_sib_com_nx_1440\b
 src/util/guest_probe.h               ^test_sib_com_nx_1440\b
 src/util/com_slots.h                 ^test_sib_com_nx_1440\b

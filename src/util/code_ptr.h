@@ -19,8 +19,5 @@ static inline bool tt_code_executable(const void *p)
            mbi.State == 0x1000u /* MEM_COMMIT */ && (mbi.Protect & 0xF0u /* PAGE_EXECUTE* */) && !(mbi.Protect & 0x100u /* PAGE_GUARD */);
 }
 
-/* Guest-or-builtin callback address check (handles i386 non-LAA Titania builtins above 2 GiB as well as guest code). */
-static inline bool tt_code_callable(const void *p)
-{
-    return p && (tt_code_is_titania(p) || tt_code_executable(p));
-}
+/* Guest, Titania builtin, or loaded host DSO (e.g. dlopen'd libvkd3d-utils) executable code check. */
+bool tt_code_callable(const void *p);   /* loader.cpp */
