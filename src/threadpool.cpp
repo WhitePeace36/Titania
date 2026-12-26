@@ -1631,7 +1631,9 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
     waiter *t = w->wt, *fence = nullptr;
     if (t) {
         fence = waiter_remove_locked(w);   /* reuse w's existing waiter directly (now has n < WAITER_MAX) */
-    } else {
+        if (t->thread && __atomic_load_n(&t->thread->finished, __ATOMIC_ACQUIRE)) t = nullptr;
+    }
+    if (!t) {
         auto usable = [](waiter *x) {
             return x->n < WAITER_MAX && !(x->thread && __atomic_load_n(&x->thread->finished, __ATOMIC_ACQUIRE));
         };
@@ -1660,7 +1662,7 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
                 if (!wake) {
                     pthread_cond_broadcast(&wq_spawn_cv);
                     w->arming.leave(tt_current()->tid);
-                    was = w->wt != nullptr;
+                    was = was || (w->wt != nullptr);
                     waiter_remove_locked(w);
                     pthread_mutex_unlock(&wq_lock);
                     delete nt; if (h) ch(h);
@@ -1675,14 +1677,14 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
             w->arming.leave(tt_current()->tid);
             if (w->dead) pthread_cond_broadcast(&wq_spawn_cv);
             if (w->dead || !t) {
-                was = w->wt != nullptr;
+                was = was || (w->wt != nullptr);
                 waiter_remove_locked(w);
                 pthread_mutex_unlock(&wq_lock);
                 if (h) ch(h);
                 return was;
             }
-            was = w->wt != nullptr;
-            fence = waiter_remove_locked(w);
+            was = was || (w->wt != nullptr);
+            if (w->wt) fence = waiter_remove_locked(w);
         }
     }
     w->handle = h; w->deadline = deadline; w->due_ft = due_ft; w->kind = kind; w->id = ++wait_seq; w->wt = t;

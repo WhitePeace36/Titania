@@ -3203,11 +3203,11 @@ echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage
         if (pr == 0) continue;
         static const bool icmp_test_hooks = []() { const char *h = getenv("TITANIA_TEST_HOOKS"); return h && h[0] == '1'; }();
         if (__builtin_expect(icmp_test_hooks, 0)) {
-            char hv[8];
-            typedef DWORD (WINAPI *gev_t)(const char *, char *, DWORD);
-            static gev_t gev = (gev_t)tt_builtin_lookup("kernel32", "GetEnvironmentVariableA");
-            if (gev && gev("TITANIA_TEST_ICMP_FORCE_POLLERR", hv, sizeof hv) == 1 && hv[0] == '1')
-                p.revents = POLLERR;
+            char *hv = tt_env_get("TITANIA_TEST_ICMP_FORCE_POLLERR");
+            if (hv) {
+                if (hv[0] == '1' && hv[1] == '\0') p.revents = POLLERR;
+                free(hv);
+            }
         }
         alignas(16) char ctl[512]; sockaddr_storage from;
         iovec v = { buf.data(), buf.size() };

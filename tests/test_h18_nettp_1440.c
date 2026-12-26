@@ -76,7 +76,8 @@ static VOID CALLBACK capture_waiter_cb(PVOID ctx, BOOLEAN timed_out)
 
 static VOID CALLBACK dummy_tp_wait_cb(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WAIT w, TP_WAIT_RESULT res)
 {
-    (void)inst; (void)ctx; (void)w; (void)res;
+    (void)inst; (void)w; (void)res;
+    if (ctx) SetEvent((HANDLE)ctx);
 }
 
 static VOID CALLBACK waiter_block_apc(ULONG_PTR param)
@@ -175,15 +176,68 @@ static int run_child_mode(const char *mode, DWORD timeout_ms, DWORD *out_code)
     return wr == WAIT_OBJECT_0;
 }
 
+static int child_tp_rearm_dead(void)
+{
+    typedef BOOL (WINAPI *pfn_SetTpWaitEx)(PTP_WAIT, HANDLE, PFILETIME, PVOID);
+    pfn_SetTpWaitEx pSetEx = (pfn_SetTpWaitEx)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetThreadpoolWaitEx");
+    if (!pSetEx) return 30;
+    g_tp_waiter_tid_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE ev1 = CreateEventA(NULL, FALSE, FALSE, NULL);
+    HANDLE ev2 = CreateEventA(NULL, FALSE, FALSE, NULL);
+    HANDLE ev3 = CreateEventA(NULL, FALSE, FALSE, NULL);
+    HANDLE fired = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!g_tp_waiter_tid_ev || !ev1 || !ev2 || !ev3 || !fired) return 31;
+
+    HANDLE rw = NULL;
+    if (!RegisterWaitForSingleObject(&rw, ev1, capture_waiter_cb, NULL, INFINITE,
+                                     WT_EXECUTEINWAITTHREAD | WT_EXECUTEONLYONCE))
+        return 32;
+    SetEvent(ev1);
+    if (WaitForSingleObject(g_tp_waiter_tid_ev, 3000) != WAIT_OBJECT_0) return 33;
+    UnregisterWaitEx(rw, INVALID_HANDLE_VALUE);
+
+    DWORD wtid = (DWORD)InterlockedCompareExchange((volatile LONG *)&g_tp_waiter_tid, 0, 0);
+    HANDLE hWaiter = wtid ? OpenThread(THREAD_TERMINATE | SYNCHRONIZE, FALSE, wtid) : NULL;
+    if (!hWaiter) return 34;
+
+    PTP_WAIT w2 = CreateThreadpoolWait(dummy_tp_wait_cb, fired, NULL);
+    if (!w2) return 35;
+    SetThreadpoolWait(w2, ev2, NULL);
+    Sleep(30);
+
+    typedef LONG (WINAPI *pfn_NtTerminateThread)(HANDLE, LONG);
+    pfn_NtTerminateThread pNtTerm = (pfn_NtTerminateThread)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtTerminateThread");
+    if (!pNtTerm) return 36;
+    pNtTerm(hWaiter, 0);
+    WaitForSingleObject(hWaiter, 2000);
+
+    /* R1 #2: Re-arming the already-armed PTP_WAIT must move it off the terminated waiter and return TRUE */
+    BOOL was = pSetEx(w2, ev3, NULL, NULL);
+    if (!was) return 37;
+    SetEvent(ev3);
+    if (WaitForSingleObject(fired, 2000) != WAIT_OBJECT_0) return 38;
+    CloseThreadpoolWait(w2);
+    CloseHandle(hWaiter);
+    CloseHandle(ev1);
+    CloseHandle(ev2);
+    CloseHandle(ev3);
+    CloseHandle(fired);
+    return 44;
+}
+
 static void test_h18d3_threadpool(void)
 {
     DWORD code = 0;
     int ok = run_child_mode("tp_fence", 2500, &code);
-    CHECK(ok && code == 42, "H18D-3 waiter_fence_locked on waiter ExitThread: ok=%d code=%lu (expected 1, 42)", ok, (unsigned long)code);
+    CHECK(ok && code == 42, "H18D-3 waiter_fence_locked on waiter Terminate: ok=%d code=%lu (expected 1, 42)", ok, (unsigned long)code);
 
     code = 0;
     ok = run_child_mode("tp_detach", 2500, &code);
     CHECK(ok && code == 43, "H18D-3 threadpool wait teardown in DLL_PROCESS_DETACH: ok=%d code=%lu (expected 1, 43)", ok, (unsigned long)code);
+
+    code = 0;
+    ok = run_child_mode("tp_rearm_dead", 2500, &code);
+    CHECK(ok && code == 44, "H18D-3 R1#2 re-arm PTP_WAIT after waiter terminated: ok=%d code=%lu (expected 1, 44)", ok, (unsigned long)code);
 }
 
 /* ================================================================== H18D-4: winrt_net ObjView::IndexOf IID stack copy */
@@ -1037,6 +1091,35 @@ static void test_h18d8_icmp_pollerr(void)
         CHECK(n == 0 && dt < 500,
               "H18D-8 POLLERR without RECVERR must exit promptly without spinning: n=%lu dt=%llu ms gle=%lu",
               (unsigned long)n, (unsigned long long)dt, (unsigned long)GetLastError());
+
+        /* R1 #1: async IcmpSendEcho2 runs do_echo() on a TEB-less pthread; must not SIGSEGV under TITANIA_TEST_HOOKS=1
+         * both with TITANIA_TEST_ICMP_FORCE_POLLERR unset and set */
+        HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        CHECK(ev != NULL, "H18D-8 async event");
+        if (ev) {
+            memset(reply, 0, sizeof reply);
+            SetEnvironmentVariableA("TITANIA_TEST_ICMP_FORCE_POLLERR", NULL);
+            DWORD r2 = IcmpSendEcho2(h, ev, NULL, NULL, htonl(INADDR_LOOPBACK), req, sizeof req, NULL, reply, sizeof reply, 1000);
+            DWORD gle2 = GetLastError();
+            CHECK(r2 == 0 && gle2 == ERROR_IO_PENDING, "H18D-8 R1#1 async unset IcmpSendEcho2 r2=%lu gle=%lu", (unsigned long)r2, (unsigned long)gle2);
+            CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0, "H18D-8 R1#1 async unset wait");
+            CHECK(IcmpParseReplies(reply, sizeof reply) == 1 && ((ICMP_ECHO_REPLY *)reply)->Status == IP_SUCCESS,
+                  "H18D-8 R1#1 async unset reply st=%lu", (unsigned long)((ICMP_ECHO_REPLY *)reply)->Status);
+
+            ResetEvent(ev);
+            memset(reply, 0, sizeof reply);
+            SetEnvironmentVariableA("TITANIA_TEST_ICMP_FORCE_POLLERR", "1");
+            t0 = GetTickCount64();
+            r2 = IcmpSendEcho2(h, ev, NULL, NULL, htonl(INADDR_LOOPBACK), req, sizeof req, NULL, reply, sizeof reply, 1500);
+            gle2 = GetLastError();
+            CHECK(r2 == 0 && gle2 == ERROR_IO_PENDING, "H18D-8 R1#1 async set IcmpSendEcho2 r2=%lu gle=%lu", (unsigned long)r2, (unsigned long)gle2);
+            CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0, "H18D-8 R1#1 async set wait");
+            dt = GetTickCount64() - t0;
+            SetEnvironmentVariableA("TITANIA_TEST_ICMP_FORCE_POLLERR", NULL);
+            CHECK(dt < 500 && IcmpParseReplies(reply, sizeof reply) == 0,
+                  "H18D-8 R1#1 async POLLERR prompt exit dt=%llu ms", (unsigned long long)dt);
+            CloseHandle(ev);
+        }
     }
     IcmpCloseHandle(h);
 }
@@ -1094,6 +1177,7 @@ int main(int argc, char **argv)
     if (argc >= 2) {
         if (strcmp(argv[1], "tp_fence") == 0) return child_tp_fence();
         if (strcmp(argv[1], "tp_detach") == 0) return child_tp_detach();
+        if (strcmp(argv[1], "tp_rearm_dead") == 0) return child_tp_rearm_dead();
         if (strcmp(argv[1], "ipv6_reach") == 0 && argc >= 3) {
             int r = run_ipv6_reach_mode(argv[2]);
             WSACleanup();
