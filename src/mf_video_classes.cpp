@@ -23,6 +23,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/file_save.h"
+#include "util/try_alloc.h"
 #include "mf_ext.h"
 #include "com_server.h"
 #include <ctype.h>
@@ -31,6 +32,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <deque>
 #include <new>
 #include <string>
 #include <vector>
@@ -706,8 +708,9 @@ class H264EncoderMFT final : public tt::Com<H264EncoderMFT, IMFTransform_> {
     int enc_w_ = 0, enc_h_ = 0, enc_in_fmt_ = -1;
     bool enc_vaapi_ = false;
     int64_t enc_pts_ = 0;
-    std::vector<std::vector<BYTE>> encoded_q_;
-    std::vector<std::pair<int64_t, int64_t>> encoded_ts_;
+    static constexpr size_t MAX_ENCODED_Q = 256;
+    std::deque<tt::TryBuf> encoded_q_;
+    std::deque<std::pair<int64_t, int64_t>> encoded_ts_;
 
     void close_encoder_locked()
     {
@@ -857,9 +860,12 @@ class H264EncoderMFT final : public tt::Com<H264EncoderMFT, IMFTransform_> {
         }
         if (av.avcodec_send_frame(enc_, send_f) < 0) return false;
         while (av.avcodec_receive_packet(enc_, enc_pkt_) == 0) {
-            if (enc_pkt_->data && enc_pkt_->size > 0) {
-                encoded_q_.emplace_back(enc_pkt_->data, enc_pkt_->data + enc_pkt_->size);
-                encoded_ts_.emplace_back(ts, dur);
+            if (enc_pkt_->data && enc_pkt_->size > 0 && encoded_q_.size() < MAX_ENCODED_Q) {
+                tt::TryBuf pkt;
+                if (pkt.append(enc_pkt_->data, (size_t)enc_pkt_->size)) {
+                    encoded_q_.push_back(std::move(pkt));
+                    encoded_ts_.emplace_back(ts, dur);
+                }
             }
             av.av_packet_unref(enc_pkt_);
         }
@@ -1215,9 +1221,12 @@ public:
             if (enc_ && enc_pkt_) {
                 av.avcodec_send_frame(enc_, nullptr);
                 while (av.avcodec_receive_packet(enc_, enc_pkt_) == 0) {
-                    if (enc_pkt_->data && enc_pkt_->size > 0) {
-                        encoded_q_.emplace_back(enc_pkt_->data, enc_pkt_->data + enc_pkt_->size);
-                        encoded_ts_.emplace_back(0, 0);
+                    if (enc_pkt_->data && enc_pkt_->size > 0 && encoded_q_.size() < MAX_ENCODED_Q) {
+                        tt::TryBuf pkt;
+                        if (pkt.append(enc_pkt_->data, (size_t)enc_pkt_->size)) {
+                            encoded_q_.push_back(std::move(pkt));
+                            encoded_ts_.emplace_back(0, 0);
+                        }
                     }
                     av.av_packet_unref(enc_pkt_);
                 }
@@ -1284,7 +1293,7 @@ public:
 
         IMFSample_ *in_sample = nullptr;
         MtBox *in_box = nullptr, *out_box = nullptr;
-        std::vector<BYTE> payload;
+        tt::TryBuf payload;
         LONGLONG out_ts = 0, out_dur = 0;
         bool has_ts = false, has_dur = false;
         HRESULT lock_hr = S_OK;
@@ -1299,8 +1308,8 @@ public:
                     out_ts = encoded_ts_.front().first;
                     out_dur = encoded_ts_.front().second;
                     has_ts = true; has_dur = true;
-                    encoded_q_.erase(encoded_q_.begin());
-                    encoded_ts_.erase(encoded_ts_.begin());
+                    encoded_q_.pop_front();
+                    encoded_ts_.pop_front();
                 } else
 #endif
                 {
@@ -1317,7 +1326,7 @@ public:
             tt::com_release_safe(caller_buf);
             return lock_hr;
         }
-        if (!in_sample && payload.empty()) {
+        if (!in_sample && payload.size() == 0) {
             tt::com_release_safe(caller_buf);
             return MF_E_TRANSFORM_NEED_MORE_INPUT;
         }
@@ -1345,26 +1354,30 @@ public:
             HRESULT chr = E_FAIL;
             if (w > 0 && h > 0) { tt::AppCall app; chr = in_sample->ConvertToContiguousBuffer(&ib); }
             if (chr >= 0 && ib) {
-                std::vector<BYTE> in_copy;
+                tt::TryBuf in_copy;
+                DWORD in_slen = 0;
                 if (probe_obj(ib, 5)) {
                     BYTE *sp = nullptr; DWORD slen = 0;
                     HRESULT lhr;
                     { tt::AppCall app; lhr = ib->Lock(&sp, nullptr, &slen); }
                     if (lhr >= 0 && sp) {
                         if (slen > 0 && slen <= 64u * 1024u * 1024u && tt_mem_readable(sp, slen)) {
-                            in_copy.reserve((size_t)slen + TT_OVERREAD);   /* sws_scale reads behind the frame */
-                            in_copy.assign(sp, sp + slen);
+                            static const BYTE zpad[TT_OVERREAD] = {};
+                            if (in_copy.append(sp, slen) && in_copy.append(zpad, sizeof(zpad)))
+                                in_slen = slen;
+                            else
+                                in_copy = tt::TryBuf();
                         }
                         { tt::AppCall app; ib->Unlock(); }
                     }
                 }
                 tt::com_release_safe(ib);
-                if (!in_copy.empty()) {
+                if (in_slen > 0) {
                     tt::ScopedLock l(lock_);
-                    if (encode_sample_locked(in_copy.data(), (DWORD)in_copy.size(), in_sub, w, h, fps_n, fps_d, (int)br, out_ts, out_dur) && !encoded_q_.empty()) {
+                    if (encode_sample_locked((const BYTE *)in_copy.data(), in_slen, in_sub, w, h, fps_n, fps_d, (int)br, out_ts, out_dur) && !encoded_q_.empty()) {
                         payload = std::move(encoded_q_.front());
-                        encoded_q_.erase(encoded_q_.begin());
-                        encoded_ts_.erase(encoded_ts_.begin());
+                        encoded_q_.pop_front();
+                        encoded_ts_.pop_front();
                     }
                 }
             }
@@ -1374,7 +1387,12 @@ public:
             tt::com_release_safe(in_sample);
             in_sample = nullptr;
         }
-        if (payload.empty()) payload.assign(aud_nal, aud_nal + sizeof(aud_nal));
+        if (payload.size() == 0) {
+            if (!payload.append(aud_nal, sizeof(aud_nal))) {
+                tt::com_release_safe(caller_buf);
+                return E_OUTOFMEMORY;
+            }
+        }
         if (caller_buf) {
             DWORD max_len = 0;
             HRESULT bhr;
@@ -1383,8 +1401,8 @@ public:
 #ifdef TT_HAVE_FFMPEG
                 if (bhr >= 0 && max_len < payload.size()) {
                     tt::ScopedLock l(lock_);
-                    encoded_q_.insert(encoded_q_.begin(), std::move(payload));
-                    encoded_ts_.insert(encoded_ts_.begin(), { (int64_t)out_ts, (int64_t)out_dur });
+                    encoded_q_.push_front(std::move(payload));
+                    encoded_ts_.push_front({ (int64_t)out_ts, (int64_t)out_dur });
                 }
 #endif
                 tt::com_release_safe(caller_buf);

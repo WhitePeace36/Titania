@@ -14155,3 +14155,10 @@ src/dwrite_analysis.cpp              ^test_h14k_uspgdip_1440\b
 src/dwrite_fallback.cpp              ^test_h14k_uspgdip_1440\b
 src/dwrite_text.cpp                  ^test_h14k_uspgdip_1440\b
 tests/test_h14k_uspgdip_1440.c       ^test_h14k_uspgdip_1440\b
+# test_h14g_mfext_1440: Hunt-14 P4A MF format/dxva/video/ext/asf fixes (H14G-2/3/13/15/16/17/35/36/37/38/39/50)
+src/mfformat.cpp                     ^test_h14g_mfext_1440\b
+src/mf_dxva_ifaces.cpp               ^test_h14g_mfext_1440\b
+src/mf_video_classes.cpp             ^test_h14g_mfext_1440\b
+src/mf_ext.cpp                       ^test_h14g_mfext_1440\b
+src/mf_ext_asf.cpp                   ^test_h14g_mfext_1440\b
+tests/test_h14g_mfext_1440.c         ^test_h14g_mfext_1440\b

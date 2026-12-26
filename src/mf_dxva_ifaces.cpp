@@ -31,6 +31,9 @@
 #include "util/com_box.h"
 #include "util/guest_array.h"
 #include "util/guest_probe.h"
+#include "util/oleaut_decl.h"
+#include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include "mf_attr.h"
 #include <memory>
 #include <ctype.h>
@@ -139,53 +142,113 @@ static bool mime_is_supported(const std::u16string &mime)
 static HRESULT pv_copy(PROPVARIANT *dst, const PROPVARIANT *src) { return tt_PropVariantCopy(dst, src); }
 static void pv_clear(PROPVARIANT *p) { tt_PropVariantClear(p); }
 
-/* Validate guest PROPVARIANT payload before copying; reject COM-interface VTs (VT_UNKNOWN/VT_DISPATCH/
- * VT_STREAM/VT_STORAGE/etc.) so metadata PropVariantCopy/Clear never invoke guest COM under any lock. */
-static HRESULT probe_propvariant(const PROPVARIANT *v)
+/* Snapshot and deep-copy guest PROPVARIANT without re-reading live guest memory (no TOCTOU).
+ * Rejects COM-interface VTs (VT_UNKNOWN/VT_DISPATCH/VT_STREAM/VT_STORAGE/etc.) so metadata
+ * copy/clear never invoke guest COM under any lock. */
+static HRESULT copy_safe_propvariant(const PROPVARIANT *v, PROPVARIANT *dst)
 {
-    if (!v || !tt_mem_readable(v, sizeof(*v))) return E_POINTER;
-    WORD vt = v->vt;
+    memset(dst, 0, sizeof(*dst));
+    if (!v) return E_POINTER;
+    PROPVARIANT snap{};
+    if (!tt_peek_copy(&snap, v, sizeof(snap))) return E_POINTER;
+    WORD vt = snap.vt;
     if (vt == 0 /* VT_EMPTY */ || vt == 1 /* VT_NULL */ ||
         vt == 2 /* VT_I2 */ || vt == 3 /* VT_I4 */ || vt == 4 /* VT_R4 */ ||
         vt == 5 /* VT_R8 */ || vt == 6 /* VT_CY */ || vt == 7 /* VT_DATE */ ||
         vt == 10 /* VT_ERROR */ || vt == 11 /* VT_BOOL */ ||
         vt == 16 /* VT_I1 */ || vt == 17 /* VT_UI1 */ || vt == 18 /* VT_UI2 */ ||
         vt == 19 /* VT_UI4 */ || vt == 20 /* VT_I8 */ || vt == 21 /* VT_UI8 */ ||
-        vt == 22 /* VT_INT */ || vt == 23 /* VT_UINT */ || vt == 64 /* VT_FILETIME */)
+        vt == 22 /* VT_INT */ || vt == 23 /* VT_UINT */ || vt == 64 /* VT_FILETIME */) {
+        *dst = snap;
         return S_OK;
-    if (vt == 8 /* VT_BSTR */ || vt == 31 /* VT_LPWSTR */) {
-        if (!v->pwszVal) return S_OK;
-        size_t len = 0;
-        return tt_safe_cwcsnlen(v->pwszVal, MAX_WSTR_LEN, &len) ? S_OK : E_POINTER;
+    }
+    if (vt == 31 /* VT_LPWSTR */) {
+        dst->vt = vt;
+        if (!snap.pwszVal) return S_OK;
+        std::u16string s;
+        if (!read_wstr_opt(snap.pwszVal, s)) return E_POINTER;
+        return co_dup_u16(s, &dst->pwszVal);
+    }
+    if (vt == 8 /* VT_BSTR */) {
+        dst->vt = vt;
+        if (!snap.pwszVal) return S_OK;
+        const uint8_t *bp = (const uint8_t *)snap.pwszVal;
+        uint32_t blen = 0;
+        if ((uintptr_t)bp < 4 || !tt_peek_copy(&blen, bp - 4, sizeof(blen))) return E_POINTER;
+        if (blen > MAX_WSTR_LEN * sizeof(WCHAR)) return E_INVALIDARG;
+        tt::TryBuf buf;
+        if (blen) {
+            if (!tt_mem_readable(bp, blen)) return E_POINTER;
+            if (!buf.append(bp, blen)) return E_OUTOFMEMORY;
+        }
+        WCHAR *bs = tt_SysAllocStringByteLen(blen ? buf.data() : "", blen);
+        if (!bs) return E_OUTOFMEMORY;
+        dst->pwszVal = bs;
+        return S_OK;
     }
     if (vt == 30 /* VT_LPSTR */) {
-        const char *s = (const char *)v->pwszVal;
+        dst->vt = vt;
+        const char *s = (const char *)snap.pwszVal;
         if (!s) return S_OK;
         size_t len = 0;
-        return tt_safe_cstrnlen(s, MAX_WSTR_LEN, &len) ? S_OK : E_POINTER;
+        if (!tt_safe_cstrnlen(s, MAX_WSTR_LEN, &len)) return E_POINTER;
+        char *copy = (char *)tt_CoTaskMemAlloc(len + 1);
+        if (!copy) return E_OUTOFMEMORY;
+        if (len && !tt_peek_copy(copy, s, len)) { tt_CoTaskMemFree(copy); return E_POINTER; }
+        copy[len] = '\0';
+        dst->pwszVal = (WCHAR *)copy;
+        return S_OK;
     }
     if (vt == 72 /* VT_CLSID */) {
-        if (!v->puuid || !tt_mem_readable(v->puuid, sizeof(GUID))) return E_POINTER;
+        GUID g{};
+        if (!snap.puuid || !tt_peek_copy(&g, snap.puuid, sizeof(g))) return E_POINTER;
+        GUID *p = (GUID *)tt_CoTaskMemAlloc(sizeof(GUID));
+        if (!p) return E_OUTOFMEMORY;
+        *p = g;
+        dst->vt = vt;
+        dst->puuid = p;
         return S_OK;
     }
     if (vt == 65 /* VT_BLOB */ || vt == (0x1000 | 17) /* VT_VECTOR|VT_UI1 */) {
-        if (v->blob.cbSize > MAX_CUE_BINARY_BYTES) return E_INVALIDARG;
-        if (v->blob.cbSize && (!v->blob.pBlobData || !tt_mem_readable(v->blob.pBlobData, v->blob.cbSize)))
-            return E_POINTER;
+        if (snap.blob.cbSize > MAX_CUE_BINARY_BYTES) return E_INVALIDARG;
+        dst->vt = vt;
+        if (!snap.blob.cbSize) return S_OK;
+        if (!snap.blob.pBlobData || !tt_mem_readable(snap.blob.pBlobData, snap.blob.cbSize)) return E_POINTER;
+        BYTE *p = (BYTE *)tt_CoTaskMemAlloc(snap.blob.cbSize);
+        if (!p) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(p, snap.blob.pBlobData, snap.blob.cbSize)) { tt_CoTaskMemFree(p); return E_POINTER; }
+        dst->blob.cbSize = snap.blob.cbSize;
+        dst->blob.pBlobData = p;
         return S_OK;
     }
     if (vt == (0x1000 | 31) /* VT_VECTOR|VT_LPWSTR */) {
-        if (v->blob.cbSize > 1024) return E_INVALIDARG;
-        if (!v->blob.cbSize) return S_OK;
-        size_t bytes = (size_t)v->blob.cbSize * sizeof(WCHAR *);
-        if (!v->blob.pBlobData || !tt_mem_readable(v->blob.pBlobData, bytes)) return E_POINTER;
-        const WCHAR *const *arr = (const WCHAR *const *)v->blob.pBlobData;
-        for (ULONG i = 0; i < v->blob.cbSize; i++) {
-            if (arr[i]) {
-                size_t len = 0;
-                if (!tt_safe_cwcsnlen(arr[i], MAX_WSTR_LEN, &len)) return E_POINTER;
+        if (snap.blob.cbSize > 1024) return E_INVALIDARG;
+        dst->vt = vt;
+        if (!snap.blob.cbSize) return S_OK;
+        size_t ptr_bytes = (size_t)snap.blob.cbSize * sizeof(WCHAR *);
+        if (!snap.blob.pBlobData || !tt_mem_readable(snap.blob.pBlobData, ptr_bytes)) return E_POINTER;
+        std::vector<const WCHAR *> ptrs(snap.blob.cbSize);
+        if (!tt_peek_copy(ptrs.data(), snap.blob.pBlobData, ptr_bytes)) return E_POINTER;
+        WCHAR **arr = (WCHAR **)tt_CoTaskMemAlloc(ptr_bytes);
+        if (!arr) return E_OUTOFMEMORY;
+        memset(arr, 0, ptr_bytes);
+        for (ULONG i = 0; i < snap.blob.cbSize; i++) {
+            if (!ptrs[i]) continue;
+            std::u16string s;
+            if (!read_wstr_opt(ptrs[i], s)) {
+                for (ULONG j = 0; j < i; j++) if (arr[j]) tt_CoTaskMemFree(arr[j]);
+                tt_CoTaskMemFree(arr);
+                return E_POINTER;
+            }
+            HRESULT hr = co_dup_u16(s, &arr[i]);
+            if (hr < 0) {
+                for (ULONG j = 0; j < i; j++) if (arr[j]) tt_CoTaskMemFree(arr[j]);
+                tt_CoTaskMemFree(arr);
+                return hr;
             }
         }
+        dst->blob.cbSize = snap.blob.cbSize;
+        dst->blob.pBlobData = (BYTE *)arr;
         return S_OK;
     }
     return E_INVALIDARG;
@@ -934,9 +997,10 @@ public:
 /* ================================================================== 2. Timed Text (10 interfaces) */
 
 class TimedTextBinary final : public tt::Com<TimedTextBinary, IMFTimedTextBinary_> {
-    std::vector<BYTE> data_;
+    tt::TryBuf data_;
 public:
-    TimedTextBinary(const BYTE *p, DWORD n) { if (p && n) data_.assign(p, p + n); }
+    TimedTextBinary() = default;
+    bool init(const BYTE *p, DWORD n) { return !p || !n || data_.append(p, n); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
@@ -949,7 +1013,7 @@ public:
             !tt_mem_writable(data, sizeof(*data)) ||
             !tt_mem_writable(length, sizeof(*length)))
             return E_POINTER;
-        *data = data_.empty() ? nullptr : data_.data();
+        *data = data_.size() ? (const BYTE *)data_.data() : nullptr;
         *length = (DWORD)data_.size();
         return S_OK;
     }
@@ -1170,28 +1234,39 @@ class TimedTextCue final : public tt::Com<TimedTextCue, IMFTimedTextCue_> {
     std::vector<IMFTimedTextFormattedText_ *> lines_;
 public:
     void grab_ref() { tt::Com<TimedTextCue, IMFTimedTextCue_>::AddRef(); }
-    TimedTextCue(DWORD id, DWORD track_id, DWORD kind, double start, double dur,
-                 const std::u16string &text, const BYTE *data, DWORD data_size)
+    TimedTextCue(DWORD id, DWORD track_id, DWORD kind, double start, double dur)
         : id_(id), kind_(kind), start_(start), duration_(dur), track_id_(track_id)
     {
         char buf[32];
         snprintf(buf, sizeof(buf), "cue-%u", id);
         for (const char *p = buf; *p; p++) orig_id_.push_back((char16_t)(unsigned char)*p);
-        region_ = new TimedTextRegion;
-        style_ = new TimedTextStyle;
+    }
+    bool init(const std::u16string &text, const BYTE *data, DWORD data_size)
+    {
+        region_ = new (std::nothrow) TimedTextRegion;
+        style_ = new (std::nothrow) TimedTextStyle;
+        if (!region_ || !style_) return false;
         if (data && data_size) {
-            binary_ = new TimedTextBinary(data, data_size);
+            TimedTextBinary *bin = new (std::nothrow) TimedTextBinary;
+            if (!bin || !bin->init(data, data_size)) {
+                if (bin) bin->Release();
+                return false;
+            }
+            binary_ = bin;
         } else if (!text.empty()) {
             size_t pos = 0;
             while (pos <= text.size()) {
                 size_t nl = text.find(u'\n', pos);
                 std::u16string line = (nl == std::u16string::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
                 if (!line.empty() && line.back() == u'\r') line.pop_back();
-                lines_.push_back(new TimedTextFormattedText(std::move(line), style_));
+                auto *ft = new (std::nothrow) TimedTextFormattedText(std::move(line), style_);
+                if (!ft) return false;
+                lines_.push_back(ft);
                 if (nl == std::u16string::npos) break;
                 pos = nl + 1;
             }
         }
+        return true;
     }
     ~TimedTextCue()
     {
@@ -1330,8 +1405,8 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (cues_.size() >= MAX_CUES_PER_TRACK) return E_OUTOFMEMORY;
-            TimedTextCue *c = new (std::nothrow) TimedTextCue(next_cue_id_++, track_id_, track_kind_, start, duration, txt, nullptr, 0);
-            if (!c) return E_OUTOFMEMORY;
+            TimedTextCue *c = new (std::nothrow) TimedTextCue(next_cue_id_++, track_id_, track_kind_, start, duration);
+            if (!c || !c->init(txt, nullptr, 0)) { l.unlock(); if (c) c->Release(); return E_OUTOFMEMORY; }
             cues_.push_back(c);
             if (cue) { c->grab_ref(); ret = c; }
         }
@@ -1353,8 +1428,8 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (cues_.size() >= MAX_CUES_PER_TRACK) return E_OUTOFMEMORY;
-            TimedTextCue *c = new (std::nothrow) TimedTextCue(next_cue_id_++, track_id_, 3 /* METADATA */, start, duration, u"", bin.p, data_size);
-            if (!c) return E_OUTOFMEMORY;
+            TimedTextCue *c = new (std::nothrow) TimedTextCue(next_cue_id_++, track_id_, 3 /* METADATA */, start, duration);
+            if (!c || !c->init(u"", bin.p, data_size)) { l.unlock(); if (c) c->Release(); return E_OUTOFMEMORY; }
             cues_.push_back(c);
             if (cue) { c->grab_ref(); ret = c; }
         }
@@ -1698,7 +1773,7 @@ public:
 };
 
 struct TimedTextState { TimedText tt; explicit TimedTextState(tt::IUnknown *owner) : tt(owner) {} };
-TimedTextState *new_timed_text_state(tt::IUnknown *owner) { return new TimedTextState(owner); }
+TimedTextState *new_timed_text_state(tt::IUnknown *owner) { return new (std::nothrow) TimedTextState(owner); }
 void delete_timed_text_state(TimedTextState *st) { delete st; }
 HRESULT qi_timed_text(TimedTextState *st, const GUID &iid, void **out)
 {
@@ -1776,15 +1851,27 @@ public:
         win_end_ = time;
         return S_OK;
     }
+    static void unwind_updating(void *p)
+    {
+        if (!p) return;
+        auto *self = (SourceBuffer *)p;
+        tt_mutex_lock_plain(&self->lock_);
+        self->updating_ = false;
+        tt_mutex_unlock_plain(&self->lock_);
+    }
     HRESULT WINAPI Append(const BYTE *data, DWORD len) override
     {
         if (len && (!data || !tt_mem_readable(data, len))) return E_POINTER;
         if (len > MAX_MSE_BUFFER_BYTES) return E_OUTOFMEMORY;
+        AddRef();
+        tt::UnwindUndo self_undo(this, [](void *p) { if (p && !tt_unwind_ending) ((SourceBuffer *)p)->Release(); });
+        tt::UnwindUndo upd_undo((void *)nullptr, unwind_updating, /*at_end=*/true);
         {
             tt::ScopedLock l(lock_);
-            if (updating_) return E_INVALID_OPERATION_;
-            if (total_bytes_ + len > MAX_MSE_BUFFER_BYTES) return E_OUTOFMEMORY;
+            if (updating_) { l.unlock(); self_undo.end(); Release(); return E_INVALID_OPERATION_; }
+            if (total_bytes_ + len > MAX_MSE_BUFFER_BYTES) { l.unlock(); self_undo.end(); Release(); return E_OUTOFMEMORY; }
             updating_ = true;
+            upd_undo.held(this);
         }
         auto n = snap_notify();
         if (n && tt_probe_com_iface(n.get(), 8, true)) { tt::AppCall app; n->OnUpdateStart(); }
@@ -1810,12 +1897,15 @@ public:
                 }
             }
             updating_ = false;
+            upd_undo.end();
         }
         if (n && tt_probe_com_iface(n.get(), 8, true)) {
             tt::AppCall app;
             n->OnUpdate();
             n->OnUpdateEnd();
         }
+        self_undo.end();
+        Release();
         return S_OK;
     }
     HRESULT WINAPI AppendByteStream(IMFByteStream_ *stream, ULONGLONG *max_len) override
@@ -1824,7 +1914,7 @@ public:
         if (max_len && !tt_mem_readable(max_len, sizeof(*max_len))) return E_POINTER;
         ULONGLONG cap = max_len ? *max_len : (ULONGLONG)MAX_MSE_BUFFER_BYTES;
         if (cap > MAX_MSE_BUFFER_BYTES) cap = MAX_MSE_BUFFER_BYTES;
-        std::vector<BYTE> tmp;
+        tt::TryBuf tmp;
         BYTE chunk[4096];
         while (tmp.size() < cap) {
             ULONG want = (ULONG)((cap - tmp.size() < sizeof(chunk)) ? (cap - tmp.size()) : sizeof(chunk));
@@ -1833,9 +1923,9 @@ public:
             { tt::AppCall app; hr = stream->Read(chunk, want, &got); }
             if (hr < 0 || got == 0) break;
             if (got > want) return E_FAIL;
-            tmp.insert(tmp.end(), chunk, chunk + got);
+            if (!tmp.append(chunk, got)) return E_OUTOFMEMORY;
         }
-        return Append(tmp.empty() ? nullptr : tmp.data(), (DWORD)tmp.size());
+        return Append(tmp.size() ? (const BYTE *)tmp.data() : nullptr, (DWORD)tmp.size());
     }
     HRESULT WINAPI Abort() override
     {
@@ -1851,10 +1941,14 @@ public:
     HRESULT WINAPI Remove(double start, double end) override
     {
         if (isnan(start) || isnan(end) || start < 0.0 || end <= start) return E_INVALIDARG;
+        AddRef();
+        tt::UnwindUndo self_undo(this, [](void *p) { if (p && !tt_unwind_ending) ((SourceBuffer *)p)->Release(); });
+        tt::UnwindUndo upd_undo((void *)nullptr, unwind_updating, /*at_end=*/true);
         {
             tt::ScopedLock l(lock_);
-            if (updating_) return E_INVALID_OPERATION_;
+            if (updating_) { l.unlock(); self_undo.end(); Release(); return E_INVALID_OPERATION_; }
             updating_ = true;
+            upd_undo.held(this);
         }
         auto n = snap_notify();
         if (n && tt_probe_com_iface(n.get(), 8, true)) { tt::AppCall app; n->OnUpdateStart(); }
@@ -1871,12 +1965,15 @@ public:
             }
             ranges_.swap(kept);
             updating_ = false;
+            upd_undo.end();
         }
         if (n && tt_probe_com_iface(n.get(), 8, true)) {
             tt::AppCall app;
             n->OnUpdate();
             n->OnUpdateEnd();
         }
+        self_undo.end();
+        Release();
         return S_OK;
     }
 };
@@ -2346,7 +2443,7 @@ struct EngineExtState {
     MediaEngineAudioEndpointId endpoint;
     explicit EngineExtState(tt::IUnknown *owner) : ext(owner), src_elems(owner), endpoint(owner) {}
 };
-EngineExtState *new_engine_ext_state(tt::IUnknown *owner) { return new EngineExtState(owner); }
+EngineExtState *new_engine_ext_state(tt::IUnknown *owner) { return new (std::nothrow) EngineExtState(owner); }
 void delete_engine_ext_state(EngineExtState *st) { delete st; }
 HRESULT qi_engine_ext(EngineExtState *st, const GUID &iid, void **out)
 {
@@ -2514,7 +2611,7 @@ struct ByteStreamExtState {
         : buffering(owner), time_seek(owner), cache_ctrl(owner), sample_out(owner, bs) {}
 };
 ByteStreamExtState *new_bytestream_ext_state(tt::IUnknown *owner, IMFByteStream_ *bs)
-{ return new ByteStreamExtState(owner, bs); }
+{ return new (std::nothrow) ByteStreamExtState(owner, bs); }
 void delete_bytestream_ext_state(ByteStreamExtState *st) { delete st; }
 HRESULT qi_bytestream_ext(ByteStreamExtState *st, const GUID &iid, void **out)
 {
@@ -2651,13 +2748,11 @@ public:
     HRESULT WINAPI SetProperty(const WCHAR *name, const PROPVARIANT *values) override
     {
         if (!name || !values) return E_POINTER;
-        HRESULT phr = probe_propvariant(values);
-        if (phr < 0) return phr;
         std::u16string k;
         if (!read_wstr_opt(name, k)) return E_POINTER;
         if (k.empty()) return E_INVALIDARG;
         auto holder = std::make_shared<PvHolder>();
-        HRESULT hr = pv_copy(&holder->val, values);
+        HRESULT hr = copy_safe_propvariant(values, &holder->val);
         if (hr < 0) return hr;
         std::shared_ptr<PvHolder> old;
         {
@@ -3065,7 +3160,7 @@ struct TopoExtState {
     TopoNodeAttrEditor editor;
     TopoExtState(tt::IUnknown *owner, IMFTopology_ *topo) : editor(topo, owner) {}
 };
-TopoExtState *new_topo_ext_state(tt::IUnknown *owner, IMFTopology_ *topo) { return new TopoExtState(owner, topo); }
+TopoExtState *new_topo_ext_state(tt::IUnknown *owner, IMFTopology_ *topo) { return new (std::nothrow) TopoExtState(owner, topo); }
 void delete_topo_ext_state(TopoExtState *st) { delete st; }
 HRESULT qi_topo_ext(TopoExtState *st, const GUID &iid, void **out)
 {
@@ -3080,7 +3175,7 @@ struct SourceExtState {
     SourceExtState(tt::IUnknown *owner, IMFMediaSource_ *src)
         : topo_provider(src, owner), meta_provider(owner) {}
 };
-SourceExtState *new_source_ext_state(tt::IUnknown *owner, IMFMediaSource_ *src) { return new SourceExtState(owner, src); }
+SourceExtState *new_source_ext_state(tt::IUnknown *owner, IMFMediaSource_ *src) { return new (std::nothrow) SourceExtState(owner, src); }
 void delete_source_ext_state(SourceExtState *st) { delete st; }
 HRESULT qi_source_ext(SourceExtState *st, const GUID &iid, void **out)
 {
@@ -3099,7 +3194,7 @@ struct SinkExtState {
     explicit SinkExtState(tt::IUnknown *owner)
         : streaming(owner), rt(owner), quality(owner), audio_policy(owner), clock(owner) {}
 };
-SinkExtState *new_sink_ext_state(tt::IUnknown *owner) { return new SinkExtState(owner); }
+SinkExtState *new_sink_ext_state(tt::IUnknown *owner) { return new (std::nothrow) SinkExtState(owner); }
 void delete_sink_ext_state(SinkExtState *st) { delete st; }
 HRESULT qi_sink_ext(SinkExtState *st, const GUID &iid, void **out)
 {
@@ -3120,7 +3215,7 @@ struct VideoProcExtState {
     ClockConsumer clock;
     explicit VideoProcExtState(tt::IUnknown *owner) : vp(owner), quality(owner), rt(owner), clock(owner) {}
 };
-VideoProcExtState *new_videoproc_ext_state(tt::IUnknown *owner) { return new VideoProcExtState(owner); }
+VideoProcExtState *new_videoproc_ext_state(tt::IUnknown *owner) { return new (std::nothrow) VideoProcExtState(owner); }
 void delete_videoproc_ext_state(VideoProcExtState *st) { delete st; }
 HRESULT qi_videoproc_ext(VideoProcExtState *st, const GUID &iid, void **out)
 {
@@ -3147,24 +3242,34 @@ struct SessionExtState {
     VideoProcessorControl *vp;
     RealTimeClient *rt;
     explicit SessionExtState(IMFTopology_ *topo)
-        : wqs(new WorkQueueServices), editor(new TopoNodeAttrEditor(topo)),
-          meta(new MetadataProvider), audio_policy(new AudioPolicy),
-          quality(new QualityAdvise), local_mft(new LocalMftRegistration),
-          clock(new ClockConsumer), vp(new VideoProcessorControl), rt(new RealTimeClient) {}
+        : wqs(new (std::nothrow) WorkQueueServices), editor(new (std::nothrow) TopoNodeAttrEditor(topo)),
+          meta(new (std::nothrow) MetadataProvider), audio_policy(new (std::nothrow) AudioPolicy),
+          quality(new (std::nothrow) QualityAdvise), local_mft(new (std::nothrow) LocalMftRegistration),
+          clock(new (std::nothrow) ClockConsumer), vp(new (std::nothrow) VideoProcessorControl),
+          rt(new (std::nothrow) RealTimeClient) {}
+    bool ok() const
+    {
+        return wqs && editor && meta && audio_policy && quality && local_mft && clock && vp && rt;
+    }
     ~SessionExtState()
     {
-        wqs->Release();
-        editor->Release();
-        meta->Release();
-        audio_policy->Release();
-        quality->Release();
-        local_mft->Release();
-        clock->Release();
-        vp->Release();
-        rt->Release();
+        if (wqs) wqs->Release();
+        if (editor) editor->Release();
+        if (meta) meta->Release();
+        if (audio_policy) audio_policy->Release();
+        if (quality) quality->Release();
+        if (local_mft) local_mft->Release();
+        if (clock) clock->Release();
+        if (vp) vp->Release();
+        if (rt) rt->Release();
     }
 };
-SessionExtState *new_session_ext_state(IMFTopology_ *topo) { return new SessionExtState(topo); }
+SessionExtState *new_session_ext_state(IMFTopology_ *topo)
+{
+    SessionExtState *st = new (std::nothrow) SessionExtState(topo);
+    if (st && !st->ok()) { delete st; return nullptr; }
+    return st;
+}
 void delete_session_ext_state(SessionExtState *st) { delete st; }
 void session_ext_set_topology(SessionExtState *st, IMFTopology_ *topo)
 {
@@ -3290,7 +3395,9 @@ HRESULT create_media_source_extension(DWORD, IMFAttributes_ *attrs, const GUID &
         if (!tt_probe_com_iface(attrs, 18, true)) return E_INVALIDARG;
         HRESULT ghr;
         { tt::AppCall app; ghr = attrs->GetUnknown(MF_MEDIA_ENGINE_CALLBACK_, IID_IMFMediaSourceExtensionNotify, (void **)&notify); }
-        if (ghr >= 0 && notify) {
+        if (ghr < 0) {
+            notify = nullptr;
+        } else if (notify) {
             if (!tt_probe_com_iface(notify, 6, true)) {
                 tt::com_release_safe(notify);
                 return E_INVALIDARG;
