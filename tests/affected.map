@@ -16139,3 +16139,7 @@ src/winmm_wave.cpp                   ^test_alim_olexml_1440\b
 src/combase_internal_ext.cpp         ^test_alim_olexml_1440\b
 src/ws2_32_ws1.cpp                   ^test_alim_olexml_1440\b
 tests/test_alim_olexml_1440.c        ^test_alim_olexml_1440\b
+# DXS-1/2/3 + H18E-1 (w1440-fix-dxsetup-install)
+src/setupapi_inf.cpp        ^test_dxsetup_inst_1440\b
+src/advpack.cpp             ^test_dxsetup_inst_1440\b
+tests/test_dxsetup_inst_1440.c ^test_dxsetup_inst_1440\b

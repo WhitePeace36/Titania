@@ -55,6 +55,8 @@
 #include <new>
 #include <errno.h>
 
+extern void tt_ci_cache_invalidate_dir(const char *unix_path);   /* process_env.cpp */
+
 using msi::api;
 using msi::ansi_to_u16;
 using msi::u16_to_ansi;
@@ -1946,7 +1948,7 @@ bool make_dirs(const ustr &win)
  * path bug must not become a host write or delete. The check resolves symbolic links (a link inside
  * drive_c pointing out is outside); a program that swaps directories between the check and the
  * operation is in the prefix's own trust domain. */
-bool in_drive_c(const ustr &win)
+bool in_drive_c(const ustr &win, bool allow_leaf_symlink = false)
 {
     char *u = tt_win_to_unix(u8(win).c_str());
     if (!u) return false;
@@ -1954,36 +1956,87 @@ bool in_drive_c(const ustr &win)
     free(u);
     if (p.empty()) return false;
     if (p[0] != '/') {
-        char cwd[4096];
-        if (!getcwd(cwd, sizeof cwd)) return false;
+        char *cwd = getcwd(nullptr, 0);
+        if (!cwd) return false;
         p = std::string(cwd) + "/" + p;
+        free(cwd);
     }
-    struct stat st;
-    std::string rest;
-    char *r;
-    while (!(r = realpath(p.c_str(), nullptr))) {
-        int err = errno;
-        if ((!lstat(p.c_str(), &st) && S_ISLNK(st.st_mode)) || (err != ENOENT && err != ENOTDIR))
-            return false;   /* a dangling link: its target is unknown */
-        size_t sl = p.find_last_of('/');
-        if (sl == std::string::npos || sl == 0) return false;
-        std::string comp = p.substr(sl + 1);
-        if (comp == "..") return false;
-        if (!comp.empty() && comp != ".") rest = "/" + comp + rest;
-        p.resize(sl);
-    }
-    std::string full = std::string(r) + rest;
-    free(r);
+    bool trailing_slash = p.size() > 1 && p.back() == '/';
+    while (p.size() > 1 && p.back() == '/') p.pop_back();
+    if (trailing_slash) allow_leaf_symlink = false;
+
     char *dc = realpath((std::string(tt_prefix) + "/drive_c").c_str(), nullptr);
     if (!dc) return false;
     size_t l = strlen(dc);
-    bool ok = full.size() > l + 1 && !full.compare(0, l, dc) && full[l] == '/';
+    auto under_dc = [&](const std::string &path, bool allow_exact) -> bool {
+        if (allow_exact && path.size() == l && !path.compare(0, l, dc)) return true;
+        return path.size() > l + 1 && !path.compare(0, l, dc) && path[l] == '/';
+    };
+    auto resolve_path = [](std::string cur, std::string &out) -> bool {
+        struct stat st;
+        std::string rest;
+        char *r;
+        while (!(r = realpath(cur.c_str(), nullptr))) {
+            int err = errno;
+            if ((!lstat(cur.c_str(), &st) && S_ISLNK(st.st_mode)) || (err != ENOENT && err != ENOTDIR))
+                return false;   /* a dangling link: its target is unknown */
+            size_t sl = cur.find_last_of('/');
+            if (sl == std::string::npos || sl == 0) return false;
+            std::string comp = cur.substr(sl + 1);
+            if (comp == "..") return false;
+            if (!comp.empty() && comp != ".") rest = "/" + comp + rest;
+            cur.resize(sl);
+        }
+        out = std::string(r) + rest;
+        free(r);
+        return true;
+    };
+
+    bool ok = false;
+    if (!allow_leaf_symlink) {
+        std::string full;
+        ok = resolve_path(p, full) && under_dc(full, false);
+    } else {
+        /* Validate the parent directory resolves strictly inside drive_c (never traversing escaping
+         * or dangling directory symlinks); a leaf symlink is allowed because callers unlink it first. */
+        size_t sl = p.find_last_of('/');
+        if (sl != std::string::npos && sl > 0) {
+            std::string leaf = p.substr(sl + 1);
+            if (!leaf.empty() && leaf != "." && leaf != "..") {
+                std::string rparent;
+                ok = resolve_path(p.substr(0, sl), rparent) && under_dc(rparent, true);
+            }
+        }
+    }
     free(dc);
     return ok;
 }
+/* Prepare an overwrite target strictly inside drive_c: unlink any leaf symlink (e.g. Proton/Wine
+ * builtin symlinks) so writes never follow outside drive_c, and clear FILE_ATTRIBUTE_READONLY on
+ * existing regular files so CREATE_ALWAYS / tt_copy_file_over succeeds. */
+void prepare_overwrite(const ustr &dst, bool clear_readonly = true)
+{
+    if (!in_drive_c(dst, true)) return;
+    char *u = tt_win_to_unix(u8(dst).c_str());
+    if (!u) return;
+    struct stat st;
+    if (!lstat(u, &st)) {
+        if (S_ISLNK(st.st_mode)) {
+            if (unlink(u) == 0) tt_ci_cache_invalidate_dir(u);
+        } else if (clear_readonly && S_ISREG(st.st_mode)) {
+            if (!(st.st_mode & 0200)) chmod(u, (st.st_mode | 0200) & 07777);
+            DWORD a = k32<DWORD (WINAPI *)(const WCHAR *)>("GetFileAttributesW")(wc(dst));
+            if (a != 0xFFFFFFFFu && (a & 1 /* FILE_ATTRIBUTE_READONLY */)) {
+                DWORD na = a & ~1u;
+                k32<BOOL (WINAPI *)(const WCHAR *, DWORD)>("SetFileAttributesW")(wc(dst), na ? na : 0x80u);
+            }
+        }
+    }
+    free(u);
+}
 BOOL guarded_delete(const ustr &win)
 {
-    if (!in_drive_c(win)) { set_error(ERR_ACCESS_DENIED); return FALSE; }
+    if (!in_drive_c(win, true)) { set_error(ERR_ACCESS_DENIED); return FALSE; }
     return k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(win));
 }
 
@@ -1998,6 +2051,7 @@ BOOL do_copy(const ustr &src, const ustr &dst, DWORD style)
         uint64_t vs = file_version(src), vd = file_version(dst);
         if (vd && (vd > vs || ((style & SP_COPY_NEWER_ONLY) && vd == vs))) { set_error(0); return TRUE; }
     }
+    prepare_overwrite(dst);
     BOOL ok = tt_copy_file_over(wc(src), wc(dst), FALSE);
     if (!ok) return FALSE;
     if (style & SP_COPY_DELETESOURCE) guarded_delete(src);   /* only SetupQueueCopy's own flag; INF copies never have it */
@@ -2086,44 +2140,57 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
     }
     if (!call_file_cb(cb, ctx, SPFILENOTIFY_STARTQUEUE, (UINT_PTR)owner, 0)) return FALSE;
     BOOL result = FALSE;
+    DWORD fail_err = 0;
     ustr s, t;
     FILEPATHS_W paths;
     auto fill = [&](const ustr &src, const ustr &dst) { s = src; t = dst; paths = { wc(t), src.empty() ? nullptr : wc(s), 0, 0 }; };
     UINT r;
     if (!del_ops.empty()) {
+        set_error(0);
         if (!call_file_cb(cb, ctx, SPFILENOTIFY_STARTSUBQUEUE, FILEOP_DELETE, del_ops.size())) goto done;
         for (const Op &op : del_ops) {
             fill(ustr(), op_target(op));
+            set_error(0);
             r = call_file_cb(cb, ctx, SPFILENOTIFY_STARTDELETE, (UINT_PTR)&paths, FILEOP_DELETE);
             if (r == FILEOP_ABORT) goto done;
             while (r == FILEOP_DOIT) {
                 if (guarded_delete(t)) break;
-                paths.Win32Error = last_error();
+                DWORD e = last_error();
+                paths.Win32Error = e;
+                set_error(e);
                 r = call_file_cb(cb, ctx, SPFILENOTIFY_DELETEERROR, (UINT_PTR)&paths, 0);
-                if (r == FILEOP_ABORT) goto done;
+                if (r == FILEOP_ABORT) { fail_err = e; goto done; }
             }
             call_file_cb(cb, ctx, SPFILENOTIFY_ENDDELETE, (UINT_PTR)&paths, 0);
         }
         call_file_cb(cb, ctx, SPFILENOTIFY_ENDSUBQUEUE, FILEOP_DELETE, 0);
     }
     if (!ren_ops.empty()) {
+        set_error(0);
         if (!call_file_cb(cb, ctx, SPFILENOTIFY_STARTSUBQUEUE, FILEOP_RENAME, ren_ops.size())) goto done;
         for (const Op &op : ren_ops) {
             fill(join(op.src_path, op.src_file), op_target(op));
+            set_error(0);
             r = call_file_cb(cb, ctx, SPFILENOTIFY_STARTRENAME, (UINT_PTR)&paths, FILEOP_RENAME);
             if (r == FILEOP_ABORT) goto done;
             while (r == FILEOP_DOIT) {
-                if (!in_drive_c(s) || !in_drive_c(t)) set_error(ERR_ACCESS_DENIED);
-                else if (k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *)>("MoveFileW")(wc(s), wc(t))) break;
-                paths.Win32Error = last_error();
+                if (!in_drive_c(s, true) || !in_drive_c(t, true)) set_error(ERR_ACCESS_DENIED);
+                else {
+                    if (!ieq(full_path(s), full_path(t))) prepare_overwrite(t, false);
+                    if (k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *)>("MoveFileW")(wc(s), wc(t))) break;
+                }
+                DWORD e = last_error();
+                paths.Win32Error = e;
+                set_error(e);
                 r = call_file_cb(cb, ctx, SPFILENOTIFY_RENAMEERROR, (UINT_PTR)&paths, 0);
-                if (r == FILEOP_ABORT) goto done;
+                if (r == FILEOP_ABORT) { fail_err = e; goto done; }
             }
             call_file_cb(cb, ctx, SPFILENOTIFY_ENDRENAME, (UINT_PTR)&paths, 0);
         }
         call_file_cb(cb, ctx, SPFILENOTIFY_ENDSUBQUEUE, FILEOP_RENAME, 0);
     }
     if (!copy_ops.empty()) {
+        set_error(0);
         if (!call_file_cb(cb, ctx, SPFILENOTIFY_STARTSUBQUEUE, FILEOP_COPY, copy_ops.size())) goto done;
         for (Op &op : copy_ops) {
             /* the first file of a medium: the callback is asked for it (NEEDMEDIA), and may name another root */
@@ -2139,6 +2206,7 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
                         wc(op.src_file),
                         op.style & 0xC400
                     };
+                    set_error(0);
                     r = call_file_cb(cb, ctx, SPFILENOTIFY_NEEDMEDIA, (UINT_PTR)&sm, (UINT_PTR)newpath);
                     if (r == FILEOP_ABORT) goto done;
                     if (r == FILEOP_SKIP) break;
@@ -2169,12 +2237,13 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
                 op.media->resolved = true;
             }
             fill(op_source(op), op_target(op));
+            set_error(0);
             r = call_file_cb(cb, ctx, SPFILENOTIFY_STARTCOPY, (UINT_PTR)&paths, FILEOP_COPY);
             if (r == FILEOP_ABORT) goto done;
             if (r == FILEOP_SKIP) continue;
             while (r == FILEOP_DOIT || r == FILEOP_NEWPATH) {
                 DWORD e;
-                if (!in_drive_c(t)) e = ERR_ACCESS_DENIED;
+                if (!in_drive_c(t, true)) e = ERR_ACCESS_DENIED;
                 else {
                     make_dirs(op.dst_path);
                     if (do_copy(s, t, op.style)) break;
@@ -2182,9 +2251,10 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
                 }
                 if ((e == ERR_FILE_NOT_FOUND || e == ERR_PATH_NOT_FOUND) && from_cabinet(op.media.get(), op.src_path, op.src_file, t)) { op.media->cabinet = true; break; }
                 paths.Win32Error = e;
+                set_error(e);
                 WCHAR newpath[MAX_PATH_] = { 0 };
                 r = call_file_cb(cb, ctx, SPFILENOTIFY_COPYERROR, (UINT_PTR)&paths, (UINT_PTR)newpath);
-                if (r == FILEOP_ABORT) goto done;
+                if (r == FILEOP_ABORT) { fail_err = e; goto done; }
                 if (r == FILEOP_NEWPATH) { op.media->root = wz(newpath); op.src_path.clear(); fill(op_source(op), op_target(op)); }
             }
             call_file_cb(cb, ctx, SPFILENOTIFY_ENDCOPY, (UINT_PTR)&paths, 0);
@@ -2194,7 +2264,7 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
     result = TRUE;
 done:
     {
-        DWORD e = result ? 0 : last_error();
+        DWORD e = result ? 0 : (fail_err ? fail_err : last_error());
         call_file_cb(cb, ctx, SPFILENOTIFY_ENDQUEUE, (UINT_PTR)result, 0);
         if (!result) set_error(e ? e : ERR_CANCELLED);
     }
@@ -2254,7 +2324,7 @@ WINAPI UINT wtoa_cb(void *arg, UINT n, UINT_PTR p1, UINT_PTR p2)
         auto *pa = (FILEPATHS_A *)gb;
         *pa = { ptrs[0], ptrs[1], pw->Win32Error, pw->Flags };
         char *np = extra ? (char *)(gb + ((sizeof(FILEPATHS_A) + 15u) & ~(size_t)15u)) : nullptr;
-        tt::UnwindUndo gb_undo(gb, tt_heap_free, true);
+        tt::UnwindUndo gb_undo(gb, tt_heap_free);
         UINT r = call_file_cb(w->cb, w->ctx, n, (UINT_PTR)pa, np ? (UINT_PTR)np : p2);
         if (np) copy_np_back(np, p2);
         gb_undo.end();
@@ -2266,7 +2336,7 @@ WINAPI UINT wtoa_cb(void *arg, UINT n, UINT_PTR p1, UINT_PTR p2)
         char *ptrs[5] = {};
         BYTE *gb = pack(0, 0, { (const WCHAR *)p1 }, ptrs);
         if (!gb) return FILEOP_ABORT;
-        tt::UnwindUndo gb_undo(gb, tt_heap_free, true);
+        tt::UnwindUndo gb_undo(gb, tt_heap_free);
         UINT r = call_file_cb(w->cb, w->ctx, n, (UINT_PTR)ptrs[0], p2);
         gb_undo.end();
         tt_heap_free(gb);
@@ -2280,7 +2350,7 @@ WINAPI UINT wtoa_cb(void *arg, UINT n, UINT_PTR p1, UINT_PTR p2)
         if (!gb) return FILEOP_ABORT;
         auto *sa = (FILEPATHS_SIGNERINFO_A_ *)gb;
         *sa = { ptrs[0], ptrs[1], sw->Win32Error, sw->Flags, ptrs[2], ptrs[3], ptrs[4] };
-        tt::UnwindUndo gb_undo(gb, tt_heap_free, true);
+        tt::UnwindUndo gb_undo(gb, tt_heap_free);
         UINT r = call_file_cb(w->cb, w->ctx, n, (UINT_PTR)sa, p2);
         gb_undo.end();
         tt_heap_free(gb);
@@ -2295,7 +2365,7 @@ WINAPI UINT wtoa_cb(void *arg, UINT n, UINT_PTR p1, UINT_PTR p2)
         auto *ma = (SOURCE_MEDIA_A *)gb;
         *ma = { nullptr, ptrs[0], ptrs[1], ptrs[2], ptrs[3], mw->Flags };
         char *np = (char *)(gb + ((sizeof(SOURCE_MEDIA_A) + 15u) & ~(size_t)15u));
-        tt::UnwindUndo gb_undo(gb, tt_heap_free, true);
+        tt::UnwindUndo gb_undo(gb, tt_heap_free);
         UINT r = call_file_cb(w->cb, w->ctx, n, (UINT_PTR)ma, (UINT_PTR)np);
         copy_np_back(np, p2);
         gb_undo.end();
@@ -2312,7 +2382,7 @@ WINAPI UINT wtoa_cb(void *arg, UINT n, UINT_PTR p1, UINT_PTR p2)
         auto *ca = (CABINET_INFO_A *)gb;
         *ca = { ptrs[0], ptrs[1], ptrs[2], cw->SetId, cw->CabinetNumber };
         char *np = extra ? (char *)(gb + ((sizeof(CABINET_INFO_A) + 15u) & ~(size_t)15u)) : nullptr;
-        tt::UnwindUndo gb_undo(gb, tt_heap_free, true);
+        tt::UnwindUndo gb_undo(gb, tt_heap_free);
         UINT r = call_file_cb(w->cb, w->ctx, n, (UINT_PTR)ca, np ? (UINT_PTR)np : p2);
         if (np) copy_np_back(np, p2);
         gb_undo.end();
@@ -2328,7 +2398,7 @@ WINAPI UINT wtoa_cb(void *arg, UINT n, UINT_PTR p1, UINT_PTR p2)
         auto *fa = (FILE_IN_CABINET_INFO_A *)gb;
         fa->NameInCabinet = ptrs[0]; fa->FileSize = fw->FileSize; fa->Win32Error = fw->Win32Error;
         fa->DosDate = fw->DosDate; fa->DosTime = fw->DosTime; fa->DosAttribs = fw->DosAttribs;
-        tt::UnwindUndo gb_undo(gb, tt_heap_free, true);
+        tt::UnwindUndo gb_undo(gb, tt_heap_free);
         UINT r = call_file_cb(w->cb, w->ctx, n, (UINT_PTR)fa, ptrs[1] ? (UINT_PTR)ptrs[1] : 0);
         fw->Win32Error = fa->Win32Error;
         copy_np_back(fa->FullTargetName, (UINT_PTR)fw->FullTargetName);
@@ -2343,7 +2413,7 @@ WINAPI UINT wtoa_cb(void *arg, UINT n, UINT_PTR p1, UINT_PTR p2)
         if (!gb) return FILEOP_ABORT;
         auto *sa = (SP_REGISTER_CONTROL_STATUSA *)gb;
         *sa = { sizeof *sa, ptrs[0], sw->Win32Error, sw->FailureCode };
-        tt::UnwindUndo gb_undo(gb, tt_heap_free, true);
+        tt::UnwindUndo gb_undo(gb, tt_heap_free);
         UINT r = call_file_cb(w->cb, w->ctx, n, (UINT_PTR)sa, p2);
         gb_undo.end();
         tt_heap_free(gb);
@@ -2712,7 +2782,7 @@ BOOL register_section(Inf *h, const ustr &section, bool unreg, file_cb cb, void 
         WCHAR *gfile = (WCHAR *)(reg_buf + reg_off);
         memcpy(gfile, wc(file), fbytes);
         *st = { sizeof *st, gfile, 0, 0 };
-        tt::UnwindUndo reg_undo(reg_buf, tt_heap_free, true);
+        tt::UnwindUndo reg_undo(reg_buf, tt_heap_free);
         if (cb && call_file_cb(cb, ctx, SPFILENOTIFY_STARTREGISTRATION, (UINT_PTR)st, unreg) == FILEOP_SKIP) {
             reg_undo.end(); tt_heap_free(reg_buf); continue;
         }
@@ -2740,7 +2810,7 @@ BOOL register_section(Inf *h, const ustr &section, bool unreg, file_cb cb, void 
                     if (!gargs) { st->FailureCode = 4 /* SPREG_DLLINSTALL */; st->Win32Error = (DWORD)0x8007000Eu; }
                     else {
                         memcpy(gargs, wc(args), abytes);
-                        tt::UnwindUndo args_undo(gargs, tt_heap_free, true);
+                        tt::UnwindUndo args_undo(gargs, tt_heap_free);
                         LONG hr;
                         { tt::AppCall app; hr = fn(!unreg, gargs); }
                         args_undo.end();
@@ -2761,6 +2831,7 @@ BOOL register_section(Inf *h, const ustr &section, bool unreg, file_cb cb, void 
 }
 } // namespace
 void tt_shortcuts_changed(const WCHAR *path);   /* shortcuts.cpp */
+bool tt_in_drive_c_w(const WCHAR *win, bool allow_leaf_symlink) { return win && in_drive_c(wz(win), allow_leaf_symlink); }
 namespace {
 WINAPI BOOL tt_SetupCopyOEMInfW(const WCHAR *src, const WCHAR *loc, DWORD media_type, DWORD style, WCHAR *dest, DWORD size, DWORD *req, WCHAR **comp);
 
@@ -3072,6 +3143,7 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
         write_err = false;
         /* HIDDEN | SYSTEM: CREATE_ALWAYS refuses a file that has one the call does not name (bug: a hidden member could be extracted only once).
          * finish sets the member's own */
+        prepare_overwrite(target);
         out = k32<cf_t>("CreateFileW")(wc(target), 0x40000000 /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 6, nullptr);
         if (out != (HANDLE)-1) out_undo.held(out);
         if (out == (HANDLE)-1) {
@@ -3210,12 +3282,15 @@ DWORD decompress_or_copy(const ustr &src, const ustr &dst, const UINT *type)
     }
     switch (t) {
     case 0:
+        if (!exists(src)) return ERR_FILE_NOT_FOUND;
+        prepare_overwrite(dst);
         return tt_copy_file_over(wc(src), wc(dst), FALSE) ? 0 : last_error();
     case 1: {
         struct { BYTE b[136]; } so = {}, dof = {};
         typedef int (WINAPI *of_t)(const WCHAR *, void *, WORD);
         int in = k32<of_t>("LZOpenFileW")(wc(src), &so, 0 /* OF_READ */);
         if (in < 0) return ERR_FILE_NOT_FOUND;
+        prepare_overwrite(dst);
         int out = k32<of_t>("LZOpenFileW")(wc(dst), &dof, 0x1000 /* OF_CREATE */);
         if (out < 0) { k32<void (WINAPI *)(int)>("LZClose")(in); return ERR_FILE_NOT_FOUND; }
         LONG r = k32<LONG (WINAPI *)(int, int)>("LZCopy")(in, out);
@@ -3382,7 +3457,7 @@ static bool find_inf_catalog_name(void *h, ustr &out)
         ustr cr = system_dir() + u"\\catroot\\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}";
         ustr dn = base_of(dest);
         cat = cr + u"\\" + dn.substr(0, dn.size() - 4) + u".cat";
-        if (!make_dirs(cr) || !tt_copy_file_over(wc(cat_src_path), wc(cat), FALSE))
+        if (!make_dirs(cr) || (prepare_overwrite(cat), !tt_copy_file_over(wc(cat_src_path), wc(cat), FALSE)))
             e = last_error() ? last_error() : ERR_ACCESS_DENIED;
     }
     if (!e && stage_driver_store) {
@@ -5607,7 +5682,7 @@ BOOL install_file_ex_impl(void *hinf, INFCONTEXT *ctx, const ustr *src_file_in, 
     }
     BOOL ok = FALSE;
     DWORD err = 0;
-    if (!in_drive_c(dst_path)) {
+    if (!in_drive_c(dst_path, true)) {
         err = ERR_ACCESS_DENIED;
     } else if (!exists(dst_path) && (copy_style & SP_COPY_REPLACEONLY)) {
         /* Windows returns FALSE with ERROR_SUCCESS when SP_COPY_REPLACEONLY skips a missing destination */
@@ -7069,6 +7144,7 @@ DWORD install_catalog_impl(const ustr &cat_in, const ustr *base_in, ustr &full_o
     ustr cr = system_dir() + u"\\catroot\\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}";
     if (!make_dirs(cr)) return last_error() ? last_error() : ERR_PATH_NOT_FOUND;
     ustr dst = cr + u"\\" + name;
+    prepare_overwrite(dst);
     if (!tt_copy_file_over(wc(src), wc(dst), FALSE))
         return last_error();
     full_out = dst;
@@ -7540,7 +7616,7 @@ WINAPI LONG tt_DriverStoreFindDriverPackageA(const char *inf_path, void *unk1, v
         ustr d_full = rel.empty() ? join(pdir, sf) : join(join(pdir, rel), sf);
         if (exists(d_full)) continue;   /* the catalog is copied already, and may be read-only */
         if (exists(s_full)) {
-            if (!make_dirs(dir_of(d_full)) || !tt_copy_file_over(wc(s_full), wc(d_full), FALSE))
+            if (!make_dirs(dir_of(d_full)) || (prepare_overwrite(d_full), !tt_copy_file_over(wc(s_full), wc(d_full), FALSE)))
                 return last_error() ? last_error() : ERR_ACCESS_DENIED;
         } else if (disk_tag.size() > 4 && ieq(disk_tag.substr(disk_tag.size() - 4), u".cab") && safe_rel(disk_tag)) {
             ustr cab_p = rel.empty() ? join(src_dir, disk_tag) : join(join(src_dir, rel), disk_tag);
@@ -7569,6 +7645,7 @@ static LONG driver_store_add_locked(const ustr &path, WORD arch, bool publish_oe
             tt_SetupCloseInfFile(h);
             return HR_FROM_W32(e ? e : ERR_PATH_NOT_FOUND);
         }
+        prepare_overwrite(dst);
         if (!tt_copy_file_over(wc(src), wc(dst), FALSE)) {
             DWORD e = last_error();
             tt_SetupCloseInfFile(h);
@@ -7587,7 +7664,8 @@ static LONG driver_store_add_locked(const ustr &path, WORD arch, bool publish_oe
                 e = 123 /* ERROR_INVALID_NAME */;
             } else if (!cat_base.empty() && cat_base != u"." && cat_base != u".." && cat_base.find(u':') == ustr::npos) {
                 ustr cat_src = join(dir_of(src), cat_val);
-                if (exists(cat_src) && !tt_copy_file_over(wc(cat_src), wc(pdir + u"\\" + cat_base), FALSE))
+                ustr cat_dst = pdir + u"\\" + cat_base;
+                if (exists(cat_src) && (prepare_overwrite(cat_dst), !tt_copy_file_over(wc(cat_src), wc(cat_dst), FALSE)))
                     e = last_error() ? last_error() : ERR_ACCESS_DENIED;
             }
         }
@@ -7766,7 +7844,7 @@ WINAPI LONG tt_DriverStoreEnumDriverPackageW(BOOL (WINAPI *callback)(const WCHAR
         WCHAR *gp = (WCHAR *)tt_heap_alloc(nb, false);
         if (!gp) { infs_undo.end(); delete infs; return (LONG)0x8007000Eu; }
         memcpy(gp, wc(p), nb);
-        tt::UnwindUndo gp_undo(gp, tt_heap_free, true);
+        tt::UnwindUndo gp_undo(gp, tt_heap_free);
         BOOL cont = FALSE;
         { tt::AppCall app; cont = callback(gp, ctx); }
         gp_undo.end();
@@ -7792,7 +7870,7 @@ WINAPI LONG tt_DriverStoreEnumDriverPackageA(BOOL (WINAPI *callback)(const char 
             if (ga) memcpy(ga, a.c_str(), a.size() + 1);
         }
         if (!ga) { infs_undo.end(); delete infs; return (LONG)0x8007000Eu; }
-        tt::UnwindUndo ga_undo(ga, tt_heap_free, true);
+        tt::UnwindUndo ga_undo(ga, tt_heap_free);
         BOOL cont = FALSE;
         { tt::AppCall app; cont = callback(ga, ctx); }
         ga_undo.end();
@@ -8187,7 +8265,7 @@ WINAPI BOOL tt_StringTableEnum(void *h, void *extra_buf, DWORD extra_buf_size,
         WCHAR *gs = (WCHAR *)tt_heap_alloc(nb, false);
         if (!gs) { snap_undo.end(); delete snap; set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         memcpy(gs, wc(e.str), nb);
-        tt::UnwindUndo gs_undo(gs, tt_heap_free, true);
+        tt::UnwindUndo gs_undo(gs, tt_heap_free);
         BOOL cont = FALSE;
         { tt::AppCall app; cont = cb(h, e.id, gs, ex_ptr, copy_sz, lparam); }
         gs_undo.end();
@@ -8263,7 +8341,7 @@ WINAPI DWORD tt_pSetupMakeSurePathExists(const WCHAR *full_spec)
     ustr p;
     if (!full_spec || !probe_wstr_in(full_spec, p) || p.empty()) return ERR_INVALID_PARAMETER;
     p = full_path(p);
-    if (!in_drive_c(p)) return ERR_ACCESS_DENIED;
+    if (!in_drive_c(p, true)) return ERR_ACCESS_DENIED;
     ustr d = dir_of(p);
     if (d.empty() || (d.size() == 2 && d[1] == u':')) return 0;
     if (!make_dirs(d)) return last_error() ? last_error() : ERR_PATH_NOT_FOUND;

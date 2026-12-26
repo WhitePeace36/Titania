@@ -31,8 +31,12 @@
 #include <set>
 #include <sys/stat.h>
 #include <string>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
+
+extern void tt_ci_cache_invalidate_dir(const char *unix_path);   /* process_env.cpp */
+bool tt_in_drive_c_w(const WCHAR *win, bool allow_leaf_symlink);   /* setupapi_inf.cpp */
 
 bool tt_builtin_stub_file(const char *unix_path);   /* src/builtin_programs.cpp */
 
@@ -1238,6 +1242,26 @@ WINAPI LONG tt_FileSaveMarkNotExistA(char *file_list, char *dir, char *base_name
     return tt_AddDelBackupEntryA(file_list, dir, base_name, AADBE_DEL_ENTRY);
 }
 
+/* Before overwriting f: if f is a leaf symlink strictly inside drive_c, unlink it so the copy
+ * creates a regular file inside drive_c without touching the external target; if f is a regular
+ * file, clear FILE_ATTRIBUTE_READONLY (never call SetFileAttributesW on a symlink). */
+void prepare_overwrite_adv(const ustr &win, bool unlink_symlink)
+{
+    char *u = tt_win_to_unix(u8(win).c_str());
+    if (!u) return;
+    struct stat st;
+    if (!lstat(u, &st)) {
+        if (S_ISLNK(st.st_mode)) {
+            if (unlink_symlink && tt_in_drive_c_w(wc(win), true) && unlink(u) == 0)
+                tt_ci_cache_invalidate_dir(u);
+        } else if (S_ISREG(st.st_mode)) {
+            if (!(st.st_mode & 0200) && tt_in_drive_c_w(wc(win), true)) chmod(u, (st.st_mode | 0200) & 07777);
+            k32<BOOL (WINAPI *)(const WCHAR *, DWORD)>("SetFileAttributesW")(wc(win), 0x80);
+        }
+    }
+    free(u);
+}
+
 LONG file_save_restore_impl(const std::vector<ustr> *files, const ustr *dir, const ustr &base, DWORD flags)
 {
     if (!is_safe_base_name(base)) return HR_E_INVALIDARG;
@@ -1297,11 +1321,11 @@ LONG file_save_restore_impl(const std::vector<ustr> *files, const ustr *dir, con
         bool entry_done = true;
         if (v == u"-1,0,0,0,0,0,-1") {
             if (!(flags & IE4_NODELETENEW) && path_exists(f)) {
-                set_attr(wc(f), 0x80);
+                prepare_overwrite_adv(f, false);
                 if (!del_file(wc(f))) { hr = HR_E_FAIL; entry_done = false; }
             }
         } else if (path_exists(v)) {
-            set_attr(wc(f), 0x80);
+            prepare_overwrite_adv(f, true);
             if (copy_file(wc(v), wc(f), FALSE)) {
                 del_file(wc(v));
             } else {
@@ -1484,7 +1508,7 @@ LONG do_ocx_reg(HANDLE hmod, bool do_reg, const ustr &flags, const ustr &param)
             if (!gparam) hr = (LONG)0x8007000Eu /* E_OUTOFMEMORY */;
             else {
                 memcpy(gparam, wc(param), nbytes);
-                tt::UnwindUndo p_undo(gparam, tt_heap_free, true);
+                tt::UnwindUndo p_undo(gparam, tt_heap_free);
                 { tt::AppCall app; hr = fn(do_reg ? TRUE : FALSE, gparam); }
                 p_undo.end();
                 tt_heap_free(gparam);
