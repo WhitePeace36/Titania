@@ -588,7 +588,7 @@ static LONG lsa_check_account(HANDLE h, DWORD need, lsa_acct_ref &rec_out, DWORD
 /* Domain policy state */
 struct lsa_domain_policy_state {
     bool has_efs = false;
-    std::vector<BYTE> efs_blob;
+    std::shared_ptr<tt::TryBuf> efs_blob;
     POLICY_DOMAIN_KERB_INFO_ kerb = {
         0x00000080u,                    /* POLICY_KERBEROS_VALIDATE_CLIENT */
         -600LL * 60LL * 10000000LL,     /* 600 min */
@@ -1293,20 +1293,22 @@ static WINAPI LONG tt_LsaQueryDomainInformationPolicy(HANDLE pol, int info_class
     if (st) return st;
 
     if (info_class == 2 /* PolicyDomainEfsInformation */) {
-        std::vector<BYTE> efs_blob;
+        std::shared_ptr<tt::TryBuf> efs_blob;
         {
             tt::ScopedLock lk(g_lsa3_lock);
             if (!g_domain_policy.has_efs) return ST_OBJECT_NAME_NOT_FOUND_;
             efs_blob = g_domain_policy.efs_blob;
         }
-        size_t total = align8(sizeof(POLICY_DOMAIN_EFS_INFO_)) + efs_blob.size();
+        size_t blen = efs_blob ? efs_blob->size() : 0;
+        size_t total = 0;
+        if (!tt::checked_add(align8(sizeof(POLICY_DOMAIN_EFS_INFO_)), blen, &total)) return ST_NO_MEMORY_;
         BYTE *blk = (BYTE *)tt_heap_alloc(total, true);
         if (!blk) return ST_NO_MEMORY_;
         auto *info = (POLICY_DOMAIN_EFS_INFO_ *)blk;
-        info->InfoLength = (ULONG)efs_blob.size();
-        if (info->InfoLength > 0) {
+        info->InfoLength = (ULONG)blen;
+        if (blen > 0) {
             BYTE *dst = blk + align8(sizeof(POLICY_DOMAIN_EFS_INFO_));
-            memcpy(dst, efs_blob.data(), info->InfoLength);
+            memcpy(dst, efs_blob->data(), blen);
             info->EfsBlob = dst;
         } else {
             info->EfsBlob = nullptr;
@@ -1340,17 +1342,22 @@ static WINAPI LONG tt_LsaSetDomainInformationPolicy(HANDLE pol, int info_class, 
         if (!buf) {
             tt::ScopedLock lk(g_lsa3_lock);
             g_domain_policy.has_efs = false;
-            g_domain_policy.efs_blob.clear();
+            g_domain_policy.efs_blob.reset();
             return ST_SUCCESS_;
         }
         if (!tt_probe_read_range(buf, sizeof(POLICY_DOMAIN_EFS_INFO_), &pst)) return (LONG)pst;
         POLICY_DOMAIN_EFS_INFO_ efs{};
         memcpy(&efs, buf, sizeof(efs));
-        if (efs.InfoLength > 256u * 1024u) return ST_INVALID_PARAMETER_;
         if (efs.InfoLength > 0 && (!efs.EfsBlob || !tt_probe_read_range(efs.EfsBlob, efs.InfoLength, &pst)))
             return efs.EfsBlob ? (LONG)pst : ST_INVALID_PARAMETER_;
-        std::vector<BYTE> blob(efs.InfoLength);
-        if (efs.InfoLength > 0) memcpy(blob.data(), efs.EfsBlob, efs.InfoLength);
+        std::shared_ptr<tt::TryBuf> blob;
+        if (efs.InfoLength > 0) {
+            blob = tt::try_make_shared<tt::TryBuf>();
+            if (!blob) return ST_NO_MEMORY_;
+            int pr = peek_guest_trybuf(efs.EfsBlob, efs.InfoLength, *blob);
+            if (pr == -1) return ST_ACCESS_VIOLATION_;
+            if (pr == -2) return ST_NO_MEMORY_;
+        }
         tt::ScopedLock lk(g_lsa3_lock);
         g_domain_policy.has_efs = true;
         g_domain_policy.efs_blob = std::move(blob);
@@ -1391,16 +1398,29 @@ static WINAPI LONG tt_LsaQueryForestTrustInformation(HANDLE pol, LSA_US_ *td_nam
         recs = it->second;
     }
 
-    size_t total = align8(sizeof(LSA_FT_INFO_)) + align8(recs.size() * sizeof(LSA_FT_RECORD_ *)) +
-                   recs.size() * align8(sizeof(LSA_FT_RECORD_));
+    size_t ptrs_raw = 0, ptrs_sz = 0, recs_sz = 0, total = align8(sizeof(LSA_FT_INFO_));
+    if (!tt::checked_mul(recs.size(), sizeof(LSA_FT_RECORD_ *), &ptrs_raw) || !align8_checked(ptrs_raw, &ptrs_sz) ||
+        !tt::checked_mul(recs.size(), align8(sizeof(LSA_FT_RECORD_)), &recs_sz) ||
+        !tt::checked_add(total, ptrs_sz, &total) || !tt::checked_add(total, recs_sz, &total))
+        return ST_NO_MEMORY_;
+    auto add_u16_sz = [&](size_t chars) -> bool {
+        size_t c1 = 0, nb = 0, na = 0;
+        return tt::checked_add(chars, (size_t)1u, &c1) && tt::checked_mul(c1, sizeof(WCHAR), &nb) &&
+               align8_checked(nb, &na) && tt::checked_add(total, na, &total);
+    };
     for (const auto &r : recs) {
         if (r.type == 0 || r.type == 1) {
-            total += align8((r.tln.size() + 1) * sizeof(WCHAR));
+            if (!add_u16_sz(r.tln.size())) return ST_NO_MEMORY_;
         } else if (r.type == 2) {
-            total += align8(r.dom_sid_len) + align8((r.dns_name.size() + 1) * sizeof(WCHAR)) +
-                     align8((r.netbios_name.size() + 1) * sizeof(WCHAR));
+            size_t sid_sz = 0;
+            if (!align8_checked(r.dom_sid_len, &sid_sz) || !tt::checked_add(total, sid_sz, &total) ||
+                !add_u16_sz(r.dns_name.size()) || !add_u16_sz(r.netbios_name.size()))
+                return ST_NO_MEMORY_;
         } else if (r.type == 3) {
-            total += align8(r.bin_data ? r.bin_data->size() : 0);
+            size_t bsz = 0;
+            if (!align8_checked(r.bin_data ? r.bin_data->size() : 0, &bsz) ||
+                !tt::checked_add(total, bsz, &total))
+                return ST_NO_MEMORY_;
         }
     }
     BYTE *blk = (BYTE *)tt_heap_alloc(total, true);
@@ -1615,32 +1635,35 @@ static WINAPI LONG tt_LsaQueryCAPs(void **cap_ids, ULONG cap_id_count, void **ca
     *caps_out = nullptr;
     *cap_count_out = 0;
 
-    if (cap_id_count > 1024u) return ST_INVALID_PARAMETER_;
     if (cap_id_count > 0 && !cap_ids) return ST_INVALID_PARAMETER_;
-    std::vector<sid_buf> filter_sids;
+    tt::TryBuf filter_tb;
     if (cap_id_count > 0) {
-        if (!tt_probe_read_range(cap_ids, (size_t)cap_id_count * sizeof(void *), &pst))
+        size_t cbytes = 0;
+        if (!tt::checked_mul((size_t)cap_id_count, sizeof(void *), &cbytes))
+            return ST_INVALID_PARAMETER_;
+        if (!tt_probe_read_range(cap_ids, cbytes, &pst))
             return (LONG)pst;
-        filter_sids.reserve(cap_id_count);
         for (ULONG i = 0; i < cap_id_count; i++) {
             void *sp = nullptr;
-            memcpy(&sp, cap_ids + i, sizeof(sp));
+            if (!tt_peek_copy(&sp, cap_ids + i, sizeof(sp))) return ST_ACCESS_VIOLATION_;
             if (!sp) return ST_INVALID_PARAMETER_;
             sid_buf sb{};
             if (!sid_copy(sb, sp, &pst)) return pst ? (LONG)pst : ST_INVALID_PARAMETER_;
-            filter_sids.push_back(sb);
+            if (!filter_tb.append(&sb, sizeof(sb))) return ST_NO_MEMORY_;
         }
     }
+    const auto *filter_p = reinterpret_cast<const sid_buf *>(filter_tb.data());
+    size_t filter_n = filter_tb.size() / sizeof(sid_buf);
 
     std::vector<cap_entry> matched;
     {
         tt::ScopedLock lk(g_lsa3_lock);
         for (const auto &c : g_applied_caps) {
-            if (filter_sids.empty()) {
+            if (!filter_n) {
                 matched.push_back(c);
             } else {
-                for (const auto &fs : filter_sids) {
-                    if (sid_eq(c.cap_id.b, fs.b)) { matched.push_back(c); break; }
+                for (size_t fi = 0; fi < filter_n; fi++) {
+                    if (sid_eq(c.cap_id.b, filter_p[fi].b)) { matched.push_back(c); break; }
                 }
             }
         }
@@ -1804,17 +1827,17 @@ static WINAPI LONG tt_LsaManageSidNameMapping(ULONG op_type, void *op_input, voi
         if (!tt_probe_read_range(op_input, sizeof(LSA_SID_NAME_MAP_ADDMULTI_IN_), &pst)) return (LONG)pst;
         LSA_SID_NAME_MAP_ADDMULTI_IN_ in{};
         memcpy(&in, op_input, sizeof(in));
-        if (in.NumberOfMappings > 1024u) return ST_INVALID_PARAMETER_;
         if (in.NumberOfMappings > 0 && !in.Mappings) return ST_INVALID_PARAMETER_;
+        size_t map_bytes = 0;
         if (in.NumberOfMappings > 0 &&
-            !tt_probe_read_range(in.Mappings, (size_t)in.NumberOfMappings * sizeof(LSA_SID_NAME_MAP_ADD_IN_), &pst))
-            return (LONG)pst;
+            (!tt::checked_mul((size_t)in.NumberOfMappings, sizeof(LSA_SID_NAME_MAP_ADD_IN_), &map_bytes) ||
+             !tt_probe_read_range(in.Mappings, map_bytes, &pst)))
+            return pst ? (LONG)pst : ST_INVALID_PARAMETER_;
 
         std::vector<sid_name_mapping> batch;
-        batch.reserve(in.NumberOfMappings);
         for (ULONG i = 0; i < in.NumberOfMappings; i++) {
             LSA_SID_NAME_MAP_ADD_IN_ item{};
-            memcpy(&item, in.Mappings + i, sizeof(item));
+            if (!tt_peek_copy(&item, in.Mappings + i, sizeof(item))) return ST_ACCESS_VIOLATION_;
             std::u16string dom, acct;
             LONG st = 0;
             if (!read_lsa_us_val(item.DomainName, dom, false, &st)) return st;
@@ -2828,18 +2851,14 @@ static WINAPI LONG tt_LsaConfigureAutoLogonCredentials(const WCHAR *user, const 
     SaveLastError save_le;
     std::u16string u, d;
     if (user) {
-        size_t n = 0;
-        if (!tt_safe_wcsnlen(user, 512, &n)) return ST_ACCESS_VIOLATION_;
-        u.assign((const char16_t *)user, n);
+        if (!safe_read_wstr(user, 0, u)) return ST_ACCESS_VIOLATION_;
     }
     if (domain) {
-        size_t n = 0;
-        if (!tt_safe_wcsnlen(domain, 512, &n)) return ST_ACCESS_VIOLATION_;
-        d.assign((const char16_t *)domain, n);
+        if (!safe_read_wstr(domain, 0, d)) return ST_ACCESS_VIOLATION_;
     }
     if (password) {
         size_t n = 0;
-        if (!tt_safe_wcsnlen(password, 512, &n)) return ST_ACCESS_VIOLATION_;
+        if (!tt_peek_len(password, &n)) return ST_ACCESS_VIOLATION_;
     }
     tt::ScopedLock lk(g_lsa3_lock);
     g_lsa_autologon_user = std::move(u);

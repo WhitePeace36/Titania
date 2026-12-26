@@ -61,7 +61,7 @@ struct nc_key : nc_obj {
     DWORD export_policy = 0, usage = NC_USAGE_ALL, keyspec = 0;
     cng_akey *k = nullptr;          /* published bcrypt key object; unfinalized until NCryptFinalizeKey */
     bool has_hwnd = false; ULONG_PTR hwnd = 0;
-    std::vector<WCHAR> use_context; bool has_use_context = false;
+    std::shared_ptr<tt::TryBuf> use_context; bool has_use_context = false;
     bool has_ui = false; DWORD ui_version = 0, ui_flags = 0; std::vector<WCHAR> ui_title, ui_friendly, ui_desc;
     std::shared_ptr<tt::TryBuf> cert; /* NCRYPT_CERTIFICATE_PROPERTY */
     nc_key() { magic = NC_KEY_MAGIC; }
@@ -283,7 +283,7 @@ struct nc_file {
 const char NC_FILE_MAGIC[4] = { 'T', 'N', 'K', '2' };
 /* writes f to path atomically: a temp file of a unique name, fsync, rename (bug: a fixed "<path>.tmp"
  * opened with O_TRUNC let two writers interleave into one file, and nothing was synced) */
-bool write_atomic(const std::string &path, const std::vector<BYTE> &f)
+bool write_atomic(const std::string &path, const void *data, size_t len)
 {
     unsigned char rnd[8];
     if (!tt_getrandom_full(rnd, sizeof rnd)) return false;
@@ -294,8 +294,8 @@ bool write_atomic(const std::string &path, const std::vector<BYTE> &f)
     do { fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     bool ok = true;
-    for (size_t o = 0; ok && o < f.size();) {
-        ssize_t w = write(fd, f.data() + o, f.size() - o);
+    for (size_t o = 0; ok && o < len;) {
+        ssize_t w = write(fd, (const BYTE *)data + o, len - o);
         if (w > 0) o += (size_t)w;
         else if (w < 0 && errno == EINTR) continue;
         else ok = false;
@@ -315,9 +315,14 @@ bool write_atomic(const std::string &path, const std::vector<BYTE> &f)
 }
 bool nc_write(const std::string &path, nc_key *k)
 {
-    std::vector<BYTE> f(NC_FILE_MAGIC, NC_FILE_MAGIC + 4), plain, key;
-    auto put32 = [&](DWORD v) { f.insert(f.end(), (BYTE *)&v, (BYTE *)&v + 4); };
-    auto putb = [&](const void *d, size_t n) { put32((DWORD)n); f.insert(f.end(), (const BYTE *)d, (const BYTE *)d + n); };
+    tt::TryBuf f;
+    std::vector<BYTE> plain, key;
+    auto put32 = [&](DWORD v) -> bool { return f.append(&v, 4); };
+    auto putb = [&](const void *d, size_t n) -> bool {
+        if (n > (size_t)UINT32_MAX) return false;
+        return put32((DWORD)n) && (!n || f.append(d, n));
+    };
+    if (!f.append(NC_FILE_MAGIC, 4)) return false;
     bool priv = k->k->priv;
     if (priv) {
         PKCS8_PRIV_KEY_INFO *p8 = EVP_PKEY2PKCS8(k->k->pk);
@@ -327,14 +332,17 @@ bool nc_write(const std::string &path, nc_key *k)
         plain.assign(der, der + l);
         OPENSSL_cleanse(der, (size_t)l); OPENSSL_free(der);
     } else if (!cr::spki_of_pkey(k->k->pk, plain)) return false;
-    put32(k->export_policy); put32(k->usage); put32(k->keyspec); put32(priv ? 1 : 0);
-    putb(k->alg.data(), k->alg.size()); putb(k->name.data(), k->name.size());
-    putb(k->cert ? k->cert->data() : nullptr, k->cert ? k->cert->size() : 0);
-    bool ok = cr::dpapi_seal(plain.data(), plain.size(), key, f.data(), f.size());
+    if (!put32(k->export_policy) || !put32(k->usage) || !put32(k->keyspec) || !put32(priv ? 1 : 0) ||
+        !putb(k->alg.data(), k->alg.size()) || !putb(k->name.data(), k->name.size()) ||
+        !putb(k->cert ? k->cert->data() : nullptr, k->cert ? k->cert->size() : 0) ||
+        f.size() > (size_t)INT_MAX) {
+        OPENSSL_cleanse(plain.data(), plain.size());
+        return false;
+    }
+    bool ok = cr::dpapi_seal(plain.data(), plain.size(), key, reinterpret_cast<const BYTE *>(f.data()), f.size());
     OPENSSL_cleanse(plain.data(), plain.size());
-    if (!ok) return false;
-    putb(key.data(), key.size());
-    return write_atomic(path, f);
+    if (!ok || !putb(key.data(), key.size())) return false;
+    return write_atomic(path, f.data(), f.size());
 }
 bool read_file(const std::string &path, tt::TryBuf &f)
 {
@@ -708,7 +716,7 @@ LONG key_property(nc_key *k, const WCHAR *prop, BYTE *out, DWORD cb, DWORD *res)
         return stage_bytes(w.data(), w.size() * 2);
     };
     LONG status = NTE_NOT_SUPPORTED__;
-    std::shared_ptr<tt::TryBuf> staged_cert;
+    std::shared_ptr<tt::TryBuf> staged_blob;
     {
         cng_akey *a = k->k;
         tt::ScopedLock lk(k->lock);    /* the properties SetProperty changes */
@@ -759,14 +767,17 @@ LONG key_property(nc_key *k, const WCHAR *prop, BYTE *out, DWORD cb, DWORD *res)
                 status = nt2nte(st);
             }
         } else if (pn(prop, "HWND Handle")) { if (!k->has_hwnd) status = NTE_NOT_FOUND__; else status = stage_bytes(&k->hwnd, sizeof k->hwnd); }
-        else if (pn(prop, "Use Context")) { if (!k->has_use_context) status = NTE_NOT_FOUND__; else status = stage_bytes(k->use_context.data(), wbytes(k->use_context)); }
+        else if (pn(prop, "Use Context")) {
+            if (!k->has_use_context || !k->use_context) status = NTE_NOT_FOUND__;
+            else { staged_blob = k->use_context; status = 0; }
+        }
         else if (pn(prop, "SmartCardKeyCertificate")) {
             if (!k->cert || !k->cert->size()) status = NTE_NOT_FOUND__;
-            else { staged_cert = k->cert; status = 0; }
+            else { staged_blob = k->cert; status = 0; }
         }
     }
     if (status) return status;
-    if (staged_cert) return put_prop(staged_cert->data(), (DWORD)staged_cert->size(), out, cb, res);
+    if (staged_blob) return put_prop(staged_blob->data(), (DWORD)staged_blob->size(), out, cb, res);
     return put_prop(staged.data(), (DWORD)staged.size(), out, cb, res);
 }
 } // namespace
@@ -910,7 +921,14 @@ static WINAPI LONG tt_NCryptSetProperty(ULONG_PTR h, const WCHAR *prop, BYTE *in
     }
     if (pn(pname, "Use Context")) {
         if (!in_ptr || cb < 2) return NTE_INVALID_PARAMETER__;
-        k->use_context = wvalue(in_ptr, cb); k->has_use_context = true;
+        size_t wlen = cb / 2;
+        const WCHAR *wp = reinterpret_cast<const WCHAR *>(in_ptr);
+        while (wlen > 0 && wp[wlen - 1] == 0) wlen--;
+        auto uc = tt::try_make_shared<tt::TryBuf>();
+        WCHAR nul = 0;
+        if (!uc || (wlen && !uc->append(wp, wlen * sizeof(WCHAR))) || !uc->append(&nul, sizeof(WCHAR)))
+            return NTE_NO_MEMORY__;
+        k->use_context = std::move(uc); k->has_use_context = true;
         return 0;
     }
     if (pn(pname, "UI Policy")) {
@@ -944,10 +962,12 @@ bool nc_params_readable(const nc_buffer_desc *d)
     if (!tt_mem_readable(d, sizeof *d)) return false;
     if (!d->cBuffers) return true;
     if (!d->pBuffers) return false;
-    size_t n = d->cBuffers < 64u ? (size_t)d->cBuffers : 64u;
-    if (!tt_mem_readable(d->pBuffers, n * sizeof(nc_buffer))) return false;
-    for (size_t i = 0; i < n; i++) {
-        const nc_buffer &b = d->pBuffers[i];
+    size_t pbytes = 0;
+    if (!tt::checked_mul((size_t)d->cBuffers, sizeof(nc_buffer), &pbytes) ||
+        !tt_mem_readable(d->pBuffers, pbytes)) return false;
+    for (DWORD i = 0; i < d->cBuffers; i++) {
+        nc_buffer b{};
+        if (!tt_peek_copy(&b, d->pBuffers + i, sizeof(b))) return false;
         if (b.cbBuffer && (!b.pvBuffer || !tt_mem_readable(b.pvBuffer, b.cbBuffer))) return false;
     }
     return true;
@@ -955,7 +975,7 @@ bool nc_params_readable(const nc_buffer_desc *d)
 const nc_buffer *param_find(const nc_buffer_desc *d, DWORD type)
 {
     if (!d || !d->pBuffers) return nullptr;
-    for (DWORD i = 0; i < d->cBuffers && i < 64; i++) if (d->pBuffers[i].BufferType == type) return &d->pBuffers[i];
+    for (DWORD i = 0; i < d->cBuffers; i++) if (d->pBuffers[i].BufferType == type) return &d->pBuffers[i];
     return nullptr;
 }
 std::string param_wstr(const nc_buffer *b)
@@ -2757,17 +2777,16 @@ bool dng_parse_header(const BYTE *blob, size_t nblob, std::string &rule_out, siz
 /* Wire format: "TDNG1\0\0\0" (8) + u32(rule_len) (4) + rule_utf8 (rule_len) + cr::dpapi_seal(plain, aad=header) */
 bool dng_seal(const std::string &rule, const BYTE *plain, size_t nplain, std::vector<BYTE> &out)
 {
-    if (rule.size() > (size_t)UINT32_MAX) return false;
-    std::vector<BYTE> hdr(12 + rule.size());
-    memcpy(hdr.data(), "TDNG1\0\0\0", 8);
+    if (rule.size() > (size_t)INT_MAX - 12u || nplain > (size_t)INT_MAX - 28u) return false;
+    tt::TryBuf hdr;
     uint32_t rlen = (uint32_t)rule.size();
-    memcpy(hdr.data() + 8, &rlen, 4);
-    if (rlen) memcpy(hdr.data() + 12, rule.data(), rlen);
+    if (!hdr.append("TDNG1\0\0\0", 8) || !hdr.append(&rlen, 4) ||
+        (rlen && !hdr.append(rule.data(), rlen))) return false;
     std::vector<BYTE> sealed;
-    if (!cr::dpapi_seal(plain, nplain, sealed, hdr.data(), hdr.size())) return false;
+    if (!cr::dpapi_seal(plain, nplain, sealed, reinterpret_cast<const BYTE *>(hdr.data()), hdr.size())) return false;
     out.clear();
     out.reserve(hdr.size() + sealed.size());
-    out.insert(out.end(), hdr.begin(), hdr.end());
+    out.insert(out.end(), reinterpret_cast<const BYTE *>(hdr.data()), reinterpret_cast<const BYTE *>(hdr.data()) + hdr.size());
     out.insert(out.end(), sealed.begin(), sealed.end());
     return true;
 }
@@ -2776,6 +2795,7 @@ bool dng_unseal(const BYTE *blob, size_t nblob, std::string &rule_out, std::vect
 {
     size_t hdr_len = 0;
     if (!dng_parse_header(blob, nblob, rule_out, &hdr_len)) return false;
+    if (nblob - hdr_len > (size_t)INT_MAX || hdr_len > (size_t)INT_MAX) return false;
     return cr::dpapi_open(blob + hdr_len, nblob - hdr_len, plain_out, blob, hdr_len);
 }
 }
@@ -3120,6 +3140,28 @@ static WINAPI LONG tt_NCryptStreamUpdate(void *h_stream, const BYTE *data, SIZE_
     if (cb_data > 0 && (!data || !tt_mem_readable(data, cb_data))) return NTE_INVALID_PARAMETER__;
     nc_stream *s = dng_get<nc_stream>(h_stream, NC_STREAM_MAGIC);
     if (!s) return NTE_INVALID_HANDLE__;
+    /* Stage guest data off-lock into a temporary TryBuf so mid-copy fault/OOM leaves s->accum intact. */
+    tt::TryBuf staged_in;
+    if (cb_data > 0) {
+        BYTE chunk[65536];
+        for (size_t off = 0; off < cb_data; ) {
+            size_t take = cb_data - off < sizeof(chunk) ? cb_data - off : sizeof(chunk);
+            if (!tt_peek_copy(chunk, data + off, take)) {
+                OPENSSL_cleanse(chunk, sizeof(chunk));
+                if (staged_in.size()) OPENSSL_cleanse(const_cast<char *>(staged_in.data()), staged_in.size());
+                dng_put(s);
+                return NTE_INVALID_PARAMETER__;
+            }
+            if (!staged_in.append(chunk, take)) {
+                OPENSSL_cleanse(chunk, sizeof(chunk));
+                if (staged_in.size()) OPENSSL_cleanse(const_cast<char *>(staged_in.data()), staged_in.size());
+                dng_put(s);
+                return NTE_NO_MEMORY__;
+            }
+            off += take;
+        }
+        OPENSSL_cleanse(chunk, sizeof(chunk));
+    }
     LONG rc = 0;
     std::vector<BYTE> *out_buf = nullptr;
     PFN_NCRYPT_STREAM_OUT_ cb = nullptr;
@@ -3130,15 +3172,12 @@ static WINAPI LONG tt_NCryptStreamUpdate(void *h_stream, const BYTE *data, SIZE_
         if (s->finalized) {
             rc = NTE_BAD_KEY_STATE___;
         } else {
-            if (cb_data > 0) {
-                BYTE chunk[65536];
-                for (size_t off = 0; off < cb_data; ) {
-                    size_t take = cb_data - off < sizeof(chunk) ? cb_data - off : sizeof(chunk);
-                    if (!tt_peek_copy(chunk, data + off, take)) { rc = NTE_INVALID_PARAMETER__; break; }
-                    if (!s->accum.append(chunk, take)) { rc = NTE_NO_MEMORY__; break; }
-                    off += take;
+            if (staged_in.size() > 0) {
+                if (!s->accum.size()) {
+                    s->accum = std::move(staged_in);
+                } else if (!s->accum.append(staged_in.data(), staged_in.size())) {
+                    rc = NTE_NO_MEMORY__;
                 }
-                OPENSSL_cleanse(chunk, sizeof(chunk));
             }
             if (rc == 0 && is_final) {
                 out_buf = new (std::nothrow) std::vector<BYTE>();
@@ -3167,6 +3206,7 @@ static WINAPI LONG tt_NCryptStreamUpdate(void *h_stream, const BYTE *data, SIZE_
             }
         }
     }
+    if (staged_in.size()) OPENSSL_cleanse(const_cast<char *>(staged_in.data()), staged_in.size());
     dng_put(s);
     if (invoke && cb) {
         if (!tt_code_callable((const void *)cb)) {

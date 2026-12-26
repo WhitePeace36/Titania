@@ -1131,8 +1131,25 @@ struct SigState {
     std::vector<CRYPT_XML_OBJECT_ *>                pub_obj_ptrs;
     std::vector<std::string>                        obj_xml_utf8;
 
+    /* Fixed-size single-allocation secret buffer (never realloc-relocates unwiped key bytes). */
+    struct SecretBuf {
+        BYTE *p = nullptr;
+        size_t n = 0;
+        SecretBuf() = default;
+        SecretBuf(SecretBuf &&o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
+        SecretBuf &operator=(SecretBuf &&o) noexcept {
+            if (this != &o) { reset(); p = o.p; n = o.n; o.p = nullptr; o.n = 0; }
+            return *this;
+        }
+        ~SecretBuf() { reset(); }
+        void reset() { if (p) { if (n) explicit_bzero(p, n); free(p); p = nullptr; n = 0; } }
+        bool alloc(size_t sz) { reset(); if (!sz) return true; p = (BYTE *)malloc(sz); if (!p) return false; n = sz; return true; }
+        const BYTE *data() const { return p; }
+        size_t size() const { return n; }
+    };
+
     std::string       sig_id_utf8;
-    tt::TryBuf        hmac_secret;
+    SecretBuf         hmac_secret;
     ULONG             hmac_output_bits = 0;
     std::string       encoded_xml_utf8;
 
@@ -1142,7 +1159,7 @@ struct SigState {
 
     ~SigState()
     {
-        if (hmac_secret.size()) explicit_bzero(const_cast<char *>(hmac_secret.data()), hmac_secret.size());
+        hmac_secret.reset();
         if (embedded_pkey) EVP_PKEY_free(embedded_pkey);
         BcryptFns bc = get_bcrypt();
         if (bcrypt_key && bc.destroy_key) bc.destroy_key(bcrypt_key);
@@ -2148,17 +2165,16 @@ static WINAPI HRESULT tt_CryptXmlOpenToDecode(
             !tt_probe_read_range(rgProperty, prop_bytes, &pst))
             return HR_E_INVALIDARG;
         for (ULONG i = 0; i < cProperty; i++) {
-            const auto &p = rgProperty[i];
+            CRYPT_XML_PROPERTY_ p{};
+            if (!tt_peek_copy(&p, rgProperty + i, sizeof(p))) return HR_E_INVALIDARG;
             if (p.dwPropId == PROP_MAX_HEAP_SIZE && p.pvValue && p.cbValue == sizeof(ULONG)) {
                 ULONG v = 0;
-                if (tt_probe_read_range(p.pvValue, sizeof(ULONG), &pst)) {
-                    memcpy(&v, p.pvValue, sizeof(ULONG));
+                if (tt_probe_read_range(p.pvValue, sizeof(ULONG), &pst) && tt_peek_copy(&v, p.pvValue, sizeof(ULONG))) {
                     if (v > 0 && (!max_bytes || v < max_bytes)) max_bytes = v;
                 }
             } else if (p.dwPropId == PROP_MAX_SIGNATURES && p.pvValue && p.cbValue == sizeof(ULONG)) {
                 ULONG v = 0;
-                if (tt_probe_read_range(p.pvValue, sizeof(ULONG), &pst)) {
-                    memcpy(&v, p.pvValue, sizeof(ULONG));
+                if (tt_probe_read_range(p.pvValue, sizeof(ULONG), &pst) && tt_peek_copy(&v, p.pvValue, sizeof(ULONG))) {
                     if (v > 0 && (!max_sigs || v < max_sigs)) max_sigs = v;
                 }
             }
@@ -2699,16 +2715,17 @@ static WINAPI HRESULT tt_CryptXmlOpenToEncode(const CRYPT_XML_TRANSFORM_CHAIN_CO
             !tt_probe_read_range(rgProperty, prop_bytes, &pst))
             return HR_E_INVALIDARG;
         for (ULONG i = 0; i < cProperty; i++) {
-            const auto &p = rgProperty[i];
+            CRYPT_XML_PROPERTY_ p{};
+            if (!tt_peek_copy(&p, rgProperty + i, sizeof(p))) return HR_E_INVALIDARG;
             if (p.cbValue > 0 && (!p.pvValue || !tt_probe_read_range(p.pvValue, p.cbValue, &pst)))
                 return HR_E_INVALIDARG;
             if (p.dwPropId == PROP_DOC_DECLARATION && p.pvValue && p.cbValue == sizeof(BOOL)) {
                 BOOL v = FALSE;
-                memcpy(&v, p.pvValue, sizeof(BOOL));
+                if (!tt_peek_copy(&v, p.pvValue, sizeof(BOOL))) return HR_E_INVALIDARG;
                 state->emit_doc_decl = (v != FALSE);
             } else if (p.dwPropId == PROP_XML_OUTPUT_CHARSET && p.pvValue && p.cbValue == sizeof(DWORD)) {
                 DWORD cs = 0;
-                memcpy(&cs, p.pvValue, sizeof(DWORD));
+                if (!tt_peek_copy(&cs, p.pvValue, sizeof(DWORD))) return HR_E_INVALIDARG;
                 if (cs > CHARSET_UTF16BE) return HR_CRYPT_XML_E_ENCODING;
                 state->output_charset = (CRYPT_XML_CHARSET_)cs;
             }
@@ -2757,7 +2774,9 @@ static WINAPI HRESULT tt_CryptXmlAddObject(HCRYPTXML_ hSignatureOrObject, DWORD 
             !tt_probe_read_range(rgProperty, prop_bytes, &pst))
             return HR_E_INVALIDARG;
         for (ULONG i = 0; i < cProperty; i++) {
-            if (rgProperty[i].cbValue > 0 && (!rgProperty[i].pvValue || !tt_probe_read_range(rgProperty[i].pvValue, rgProperty[i].cbValue, &pst)))
+            CRYPT_XML_PROPERTY_ p{};
+            if (!tt_peek_copy(&p, rgProperty + i, sizeof(p))) return HR_E_INVALIDARG;
+            if (p.cbValue > 0 && (!p.pvValue || !tt_probe_read_range(p.pvValue, p.cbValue, &pst)))
                 return HR_E_INVALIDARG;
         }
     }
@@ -3042,37 +3061,27 @@ static WINAPI HRESULT tt_CryptXmlSetHMACSecret(HCRYPTXML_ hSignature, const BYTE
     if (!lookup_handle(hSignature, e) || e.kind != HandleKind::Sig)
         return HR_CRYPT_XML_E_HANDLE;
 
-    tt::TryBuf secret;
-    {
-        BYTE chunk[65536];
-        for (size_t off = 0; off < cbSecret; ) {
-            size_t take = cbSecret - off < sizeof(chunk) ? cbSecret - off : sizeof(chunk);
-            if (!tt_peek_copy(chunk, pbSecret + off, take)) {
-                explicit_bzero(chunk, sizeof(chunk));
-                if (secret.size()) explicit_bzero(const_cast<char *>(secret.data()), secret.size());
-                return HR_E_INVALIDARG;
-            }
-            if (!secret.append(chunk, take)) {
-                explicit_bzero(chunk, sizeof(chunk));
-                if (secret.size()) explicit_bzero(const_cast<char *>(secret.data()), secret.size());
-                return HR_E_OUTOFMEMORY;
-            }
-            off += take;
+    SigState::SecretBuf secret;
+    if (!secret.alloc(cbSecret)) return HR_E_OUTOFMEMORY;
+    for (size_t off = 0; off < cbSecret; ) {
+        size_t take = cbSecret - off < 65536u ? cbSecret - off : 65536u;
+        if (!tt_peek_copy(secret.p + off, pbSecret + off, take)) {
+            secret.reset();
+            return HR_E_INVALIDARG;
         }
-        explicit_bzero(chunk, sizeof(chunk));
+        off += take;
     }
     bool stored = false;
     {
         tt::ScopedLock dlk(e.doc->mtx);
         if (!e.doc->closed && e.sig_idx < e.doc->sigs.size()) {
             SigState &ss = *e.doc->sigs[e.sig_idx];
-            if (ss.hmac_secret.size()) explicit_bzero(const_cast<char *>(ss.hmac_secret.data()), ss.hmac_secret.size());
             ss.hmac_secret = std::move(secret);
             stored = true;
         }
     }
     if (!stored) {
-        if (secret.size()) explicit_bzero(const_cast<char *>(secret.data()), secret.size());
+        secret.reset();
         return HR_CRYPT_XML_E_HANDLE;
     }
     return HR_S_OK;
@@ -3144,16 +3153,29 @@ static WINAPI HRESULT tt_CryptXmlSign(HCRYPTXML_ hSignature, ULONG_PTR hKey, DWO
                 !tt_probe_read_range(kp.rgCertificate, certs_bytes, &pst)) {
                 return HR_E_INVALIDARG;
             }
-            inner += "<X509Data>";
+            tt::TryBuf x509_tb;
+            if (!x509_tb.append("<X509Data>", 10)) return HR_E_OUTOFMEMORY;
             for (ULONG i = 0; i < kp.cCertificate; i++) {
-                const auto &cb = kp.rgCertificate[i];
-                if (!cb.pbData || cb.cbData == 0 ||
+                CRYPT_XML_DATA_BLOB_ cb{};
+                if (!tt_peek_copy(&cb, kp.rgCertificate + i, sizeof(cb)) ||
+                    !cb.pbData || cb.cbData == 0 ||
                     !tt_probe_read_range(cb.pbData, cb.cbData, &pst)) {
                     return HR_E_INVALIDARG;
                 }
-                inner += "<X509Certificate>" + encode_base64(cb.pbData, cb.cbData) + "</X509Certificate>";
+                if (!x509_tb.append("<X509Certificate>", 17)) return HR_E_OUTOFMEMORY;
+                /* Stream base64 in multiples of 3 bytes (49152 B -> 65536 B b64) so large certs never throw. */
+                BYTE raw_chunk[49152];
+                for (size_t off = 0; off < cb.cbData; ) {
+                    size_t take = cb.cbData - off < sizeof(raw_chunk) ? cb.cbData - off : sizeof(raw_chunk);
+                    if (!tt_peek_copy(raw_chunk, cb.pbData + off, take)) return HR_E_INVALIDARG;
+                    std::string b64 = encode_base64(raw_chunk, take);
+                    if (!x509_tb.append(b64.data(), b64.size())) return HR_E_OUTOFMEMORY;
+                    off += take;
+                }
+                if (!x509_tb.append("</X509Certificate>", 18)) return HR_E_OUTOFMEMORY;
             }
-            inner += "</X509Data>";
+            if (!x509_tb.append("</X509Data>", 11)) return HR_E_OUTOFMEMORY;
+            inner.append(x509_tb.data(), x509_tb.size());
         }
         if (!inner.empty()) keyinfo_xml = "<KeyInfo>" + inner + "</KeyInfo>";
     }
@@ -3350,7 +3372,9 @@ static WINAPI HRESULT tt_CryptXmlEncode(HCRYPTXML_ hCryptXml, CRYPT_XML_CHARSET_
             !tt_probe_read_range(rgProperty, prop_bytes, &pst))
             return HR_E_INVALIDARG;
         for (ULONG i = 0; i < cProperty; i++) {
-            if (rgProperty[i].cbValue > 0 && (!rgProperty[i].pvValue || !tt_probe_read_range(rgProperty[i].pvValue, rgProperty[i].cbValue, &pst)))
+            CRYPT_XML_PROPERTY_ p{};
+            if (!tt_peek_copy(&p, rgProperty + i, sizeof(p))) return HR_E_INVALIDARG;
+            if (p.cbValue > 0 && (!p.pvValue || !tt_probe_read_range(p.pvValue, p.cbValue, &pst)))
                 return HR_E_INVALIDARG;
         }
     }

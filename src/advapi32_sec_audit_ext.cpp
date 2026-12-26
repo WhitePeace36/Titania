@@ -622,9 +622,11 @@ static WINAPI BOOLEAN tt_AuditComputeEffectivePolicyByToken(HANDLE hToken,
                                                             ULONG count,
                                                             AUDIT_POLICY_INFO_S_ **pp_policy)
 {
-    if (!sub_guids || count == 0 || count > 1024 || !pp_policy ||
+    size_t gbytes = 0;
+    if (!sub_guids || count == 0 || !pp_policy ||
         !tt_mem_writable(pp_policy, sizeof(*pp_policy)) ||
-        !tt_mem_readable(sub_guids, (size_t)count * sizeof(GUID_S_))) {
+        !tt::checked_mul((size_t)count, sizeof(GUID_S_), &gbytes) ||
+        !tt_mem_readable(sub_guids, gbytes)) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -1983,11 +1985,10 @@ static DWORD set_entries_in_alist_impl(ULONG c_entries, const ACTRL_ACCESS_ENTRY
 
     /* Resolve all incoming entries first so SET_ACCESS only replaces old_list entries
      * and never wipes earlier entries from the same in_entries batch. */
-    std::vector<MergedEntry> batch;
-    batch.reserve(c_entries);
+    tt::TryBuf batch_tb;
     for (ULONG i = 0; i < c_entries; i++) {
         ACTRL_ACCESS_ENTRY_S_<C, T> en = {};
-        memcpy(&en, &in_entries[i], sizeof en);
+        if (!tt_peek_copy(&en, &in_entries[i], sizeof en)) return ERR_INVALID_PARAMETER_;
         MergedEntry me = {};
         if (!resolve_trustee_sid<C, T>(&en.Trustee, me.sid)) return ERR_INVALID_PARAMETER_;
         me.Access = en.Access;
@@ -2003,22 +2004,24 @@ static DWORD set_entries_in_alist_impl(ULONG c_entries, const ACTRL_ACCESS_ENTRY
             else if (access_mode == 6 /* SET_AUDIT_FAILURE */) me.fAccessFlags = ACTRL_AUDIT_FAILURE_;
             else me.fAccessFlags = en.fAccessFlags ? en.fAccessFlags : ACTRL_AUDIT_SUCCESS_;
         }
-        batch.push_back(me);
+        if (!batch_tb.append(&me, sizeof(me))) return ERR_NOT_ENOUGH_MEMORY_;
     }
+    const auto *batch_p = reinterpret_cast<const MergedEntry *>(batch_tb.data());
+    size_t batch_n = batch_tb.size() / sizeof(MergedEntry);
 
     MergedProp &tp = props[target_idx];
     if (access_mode == 4 /* REVOKE_ACCESS */ || access_mode == 2 /* SET_ACCESS */) {
         tp.entries.erase(
             std::remove_if(tp.entries.begin(), tp.entries.end(),
                            [&](const MergedEntry &x) {
-                               for (const auto &b : batch)
-                                   if (sid_eq(x.sid.b, b.sid.b)) return true;
+                               for (size_t bi = 0; bi < batch_n; bi++)
+                                   if (sid_eq(x.sid.b, batch_p[bi].sid.b)) return true;
                                return false;
                            }),
             tp.entries.end());
     }
     if (access_mode != 4 /* REVOKE_ACCESS */) {
-        for (const auto &me : batch) tp.entries.push_back(me);
+        for (size_t bi = 0; bi < batch_n; bi++) tp.entries.push_back(batch_p[bi]);
     }
 
     using ALIST  = ACTRL_ALIST_S_<C, T>;
@@ -2027,20 +2030,37 @@ static DWORD set_entries_in_alist_impl(ULONG c_entries, const ACTRL_ACCESS_ENTRY
     using ENTRY  = ACTRL_ACCESS_ENTRY_S_<C, T>;
 
     auto align8 = [](size_t v) -> size_t { return (v + 7u) & ~7u; };
-    size_t total = align8(sizeof(ALIST)) + align8(props.size() * sizeof(PENTRY)) +
-                   align8(props.size() * sizeof(ELIST));
+    auto align8_checked = [](size_t v, size_t *out) -> bool {
+        if (v > SIZE_MAX - 7u) return false;
+        *out = (v + 7u) & ~7u;
+        return true;
+    };
+    size_t p_raw = 0, p_sz = 0, el_raw = 0, el_sz = 0, total = align8(sizeof(ALIST));
+    if (!tt::checked_mul(props.size(), sizeof(PENTRY), &p_raw) || !align8_checked(p_raw, &p_sz) ||
+        !tt::checked_mul(props.size(), sizeof(ELIST), &el_raw) || !align8_checked(el_raw, &el_sz) ||
+        !tt::checked_add(total, p_sz, &total) || !tt::checked_add(total, el_sz, &total))
+        return ERR_NOT_ENOUGH_MEMORY_;
     size_t total_entries = 0;
     size_t extra_bytes = 0;
     for (const auto &mp : props) {
-        total_entries += mp.entries.size();
+        if (!tt::checked_add(total_entries, mp.entries.size(), &total_entries)) return ERR_NOT_ENOUGH_MEMORY_;
         if (mp.has_name) {
             size_t chars = std::is_same_v<C, WCHAR> ? mp.name.size() : tt_u16_to_acp(mp.name).size();
-            extra_bytes += align8((chars + 1) * sizeof(C));
+            size_t c1 = 0, nb = 0, na = 0;
+            if (!tt::checked_add(chars, (size_t)1u, &c1) || !tt::checked_mul(c1, sizeof(C), &nb) ||
+                !align8_checked(nb, &na) || !tt::checked_add(extra_bytes, na, &extra_bytes))
+                return ERR_NOT_ENOUGH_MEMORY_;
         }
-        for (const auto &me : mp.entries)
-            extra_bytes += align8(sid_len(me.sid.b));
+        for (const auto &me : mp.entries) {
+            size_t sa = 0;
+            if (!align8_checked(sid_len(me.sid.b), &sa) || !tt::checked_add(extra_bytes, sa, &extra_bytes))
+                return ERR_NOT_ENOUGH_MEMORY_;
+        }
     }
-    total += align8(total_entries * sizeof(ENTRY)) + extra_bytes;
+    size_t en_raw = 0, en_sz = 0;
+    if (!tt::checked_mul(total_entries, sizeof(ENTRY), &en_raw) || !align8_checked(en_raw, &en_sz) ||
+        !tt::checked_add(total, en_sz, &total) || !tt::checked_add(total, extra_bytes, &total))
+        return ERR_NOT_ENOUGH_MEMORY_;
 
     BYTE *blk = (BYTE *)tt_local_alloc(total, true);
     if (!blk) return ERR_NOT_ENOUGH_MEMORY_;

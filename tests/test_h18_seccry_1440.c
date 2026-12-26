@@ -563,6 +563,40 @@ static void test_advapi32_sec_audit(void)
             FreeSid(wsid);
         }
     }
+
+    /* R1 #7: AuditComputeEffectivePolicyByToken accepts count > 1024 (no cap before TokRef;
+     * downstream sechost!AuditComputeEffectivePolicyBySid in eat_grouped_sat.cpp still caps >1024, logged in bugs.tsv) */
+    {
+        typedef BOOLEAN (WINAPI *pfn_AuditEff)(HANDLE, const GUID *, ULONG, void **);
+        typedef void (WINAPI *pfn_AuditFree)(void *);
+        pfn_AuditEff pAudEff = (pfn_AuditEff)GetProcAddress(adv, "AuditComputeEffectivePolicyByToken");
+        pfn_AuditFree pAudFree = (pfn_AuditFree)GetProcAddress(adv, "AuditFree");
+        if (pAudEff && pAudFree) {
+            ULONG n = 1025;
+            GUID *gs = (GUID *)calloc(n, sizeof(GUID));
+            if (gs) {
+                static const GUID g0 = { 0x0CCE9212u, 0x69AEu, 0x11D9u, { 0xBE, 0xD3, 0x50, 0x50, 0x54, 0x50, 0x30, 0x30 } };
+                for (ULONG i = 0; i < n; i++) gs[i] = g0;
+                void *pol = NULL;
+                /* With count=1025 and an invalid token handle, advancing past the count validation returns ERROR_INVALID_HANDLE (6), not ERROR_INVALID_PARAMETER (87). */
+                SetLastError(0);
+                BOOLEAN ok = pAudEff((HANDLE)(ULONG_PTR)0x123456, gs, n, &pol);
+                DWORD gle = GetLastError();
+                CHECK(!ok && gle == ERROR_INVALID_HANDLE,
+                      "R1 #7: AuditComputeEffectivePolicyByToken(bad_tok, 1025) passed count check -> gle=%lu (expected 6)",
+                      (unsigned long)gle);
+                HANDLE tok = NULL;
+                if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+                    ok = pAudEff(tok, gs, 1024, &pol);
+                    CHECK(ok && pol != NULL, "R1 #7: AuditComputeEffectivePolicyByToken(valid_tok, 1024) ok=%d err=%lu",
+                          (int)ok, (unsigned long)GetLastError());
+                    if (pol) pAudFree(pol);
+                    CloseHandle(tok);
+                }
+                free(gs);
+            }
+        }
+    }
 }
 
 /* =====================================================================
@@ -692,6 +726,59 @@ static void test_advapi32_lsa_efs(void)
                 }
                 FreeSid(td_sid);
             }
+
+            /* R1 #7: LsaSetDomainInformationPolicy / LsaQueryDomainInformationPolicy > 256 KiB (300 KiB) */
+            {
+                typedef struct { ULONG InfoLength; BYTE *EfsBlob; } DOM_EFS_T;
+                typedef LONG (WINAPI *pfn_LsaSetDom)(HANDLE, int, void *);
+                typedef LONG (WINAPI *pfn_LsaQryDom)(HANDLE, int, void **);
+                pfn_LsaSetDom pSetDom = (pfn_LsaSetDom)GetProcAddress(adv, "LsaSetDomainInformationPolicy");
+                pfn_LsaQryDom pQryDom = (pfn_LsaQryDom)GetProcAddress(adv, "LsaQueryDomainInformationPolicy");
+                if (pSetDom && pQryDom) {
+                    ULONG elen = 300u * 1024u;
+                    BYTE *ebuf = (BYTE *)malloc(elen);
+                    if (ebuf) {
+                        for (ULONG i = 0; i < elen; i++) ebuf[i] = (BYTE)((i * 7) & 0xFF);
+                        DOM_EFS_T di = { elen, ebuf };
+                        LONG dst = pSetDom(pol, 2 /* PolicyDomainEfsInformation */, &di);
+                        CHECK(dst == 0, "R1 #7: LsaSetDomainInformationPolicy(300 KiB) st=0x%lx", (unsigned long)dst);
+                        if (dst == 0) {
+                            DOM_EFS_T *qdi = NULL;
+                            dst = pQryDom(pol, 2, (void **)&qdi);
+                            CHECK(dst == 0 && qdi && qdi->InfoLength == elen &&
+                                  memcmp(qdi->EfsBlob, ebuf, elen) == 0,
+                                  "R1 #7: LsaQueryDomainInformationPolicy(300 KiB) roundtrip");
+                            if (qdi) pFree(qdi);
+                        }
+                        pSetDom(pol, 2, NULL);
+                        free(ebuf);
+                    }
+                }
+            }
+
+            /* R1 #7: LsaQueryCAPs with cap_id_count=1025 (> 1024) */
+            {
+                typedef LONG (WINAPI *pfn_LsaQryCAPs)(void **, ULONG, void **, ULONG *);
+                pfn_LsaQryCAPs pQryCAPs = (pfn_LsaQryCAPs)GetProcAddress(adv, "LsaQueryCAPs");
+                if (pQryCAPs) {
+                    SID_IDENTIFIER_AUTHORITY world_auth = SECURITY_WORLD_SID_AUTHORITY;
+                    PSID wsid = NULL;
+                    if (AllocateAndInitializeSid(&world_auth, 1, 0, 0, 0, 0, 0, 0, 0, 0, &wsid)) {
+                        ULONG cnt = 1025;
+                        void **ids = (void **)calloc(cnt, sizeof(void *));
+                        if (ids) {
+                            for (ULONG i = 0; i < cnt; i++) ids[i] = wsid;
+                            void *caps = NULL;
+                            ULONG out_cnt = 99;
+                            LONG cst = pQryCAPs(ids, cnt, &caps, &out_cnt);
+                            CHECK(cst == 0 && out_cnt == 0, "R1 #7: LsaQueryCAPs(1025) st=0x%lx", (unsigned long)cst);
+                            if (caps) pFree(caps);
+                            free(ids);
+                        }
+                        FreeSid(wsid);
+                    }
+                }
+            }
             pClose(pol);
         }
     }
@@ -704,12 +791,26 @@ typedef NTSTATUS (WINAPI *pfn_BCryptSetCtxFnProp)(ULONG, LPCWSTR, ULONG, LPCWSTR
 typedef NTSTATUS (WINAPI *pfn_BCryptQueryCtxFnProp)(ULONG, LPCWSTR, ULONG, LPCWSTR, LPCWSTR, ULONG *, PUCHAR *);
 typedef void (WINAPI *pfn_BCryptFreeBuffer)(PVOID);
 typedef SECURITY_STATUS (WINAPI *pfn_NCryptStreamOpenToProtect)(void *, DWORD, HWND, void *, void **);
+typedef SECURITY_STATUS (WINAPI *pfn_NCryptStreamOpenToUnprotect)(void *, DWORD, HWND, void **);
 typedef SECURITY_STATUS (WINAPI *pfn_NCryptStreamUpdate)(void *, const BYTE *, SIZE_T, BOOL);
 typedef SECURITY_STATUS (WINAPI *pfn_NCryptStreamClose)(void *);
 typedef SECURITY_STATUS (WINAPI *pfn_NCryptCreateProtDesc)(LPCWSTR, DWORD, void **);
 typedef SECURITY_STATUS (WINAPI *pfn_NCryptCloseProtDesc)(void *);
 typedef SECURITY_STATUS (WINAPI *pfn_StreamOutCb)(void *, const BYTE *, SIZE_T, BOOL);
 typedef struct { pfn_StreamOutCb pfnStreamOutput; void *pvCallbackCtxt; } NC_STREAM_INFO_T;
+
+typedef struct { BYTE out[4096]; SIZE_T len; } CapStreamBuf;
+
+static SECURITY_STATUS WINAPI cap_stream_cb(void *ctx, const BYTE *pb, SIZE_T cb, BOOL fin)
+{
+    CapStreamBuf *c = (CapStreamBuf *)ctx;
+    (void)fin;
+    if (c && pb && cb && c->len + cb <= sizeof(c->out)) {
+        memcpy(c->out + c->len, pb, cb);
+        c->len += cb;
+    }
+    return 0;
+}
 
 static SECURITY_STATUS WINAPI dummy_stream_cb(void *ctx, const BYTE *pb, SIZE_T cb, BOOL fin)
 {
@@ -780,7 +881,34 @@ static void test_crypto_ncrypt(void)
                     uctx[ctx_chars] = 0;
                     st = NCryptSetProperty(key, L"Use Context", (PBYTE)uctx, (ctx_chars + 1) * sizeof(WCHAR), 0);
                     CHECK(st == 0, "H18E-12: NCryptSetProperty(Use Context 72 KiB) st=0x%lx", (unsigned long)st);
+                    if (st == 0) {
+                        DWORD need = 0;
+                        st = NCryptGetProperty(key, L"Use Context", NULL, 0, &need, 0);
+                        CHECK(st == 0 && need == (ctx_chars + 1) * sizeof(WCHAR),
+                              "R1 #3: NCryptGetProperty(Use Context 72 KiB) need=%lu", (unsigned long)need);
+                    }
                     free(uctx);
+                }
+                /* R1 #7: nc_params_readable/param_find with >64 (70) NCryptBuffer entries */
+                {
+                    NCRYPT_KEY_HANDLE ek = 0;
+                    if (NCryptCreatePersistedKey(prov, &ek, BCRYPT_ECDSA_P256_ALGORITHM, NULL, 0, 0) == 0) {
+                        DWORD ep = NCRYPT_ALLOW_EXPORT_FLAG | NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG;
+                        NCryptSetProperty(ek, NCRYPT_EXPORT_POLICY_PROPERTY, (PBYTE)&ep, sizeof(ep), 0);
+                        if (NCryptFinalizeKey(ek, 0) == 0) {
+                            NCryptBuffer bufs[70];
+                            memset(bufs, 0, sizeof(bufs));
+                            static WCHAR pw[] = L"h18pw";
+                            bufs[69].BufferType = NCRYPTBUFFER_PKCS_SECRET;
+                            bufs[69].cbBuffer = sizeof(pw);
+                            bufs[69].pvBuffer = pw;
+                            NCryptBufferDesc desc = { NCRYPTBUFFER_VERSION, 70, bufs };
+                            DWORD need = 0;
+                            st = NCryptExportKey(ek, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc, NULL, 0, &need, 0);
+                            CHECK(st == 0 && need > 0, "R1 #7: NCryptExportKey(70 NCryptBuffers, secret at [69]) st=0x%lx", (unsigned long)st);
+                        }
+                        NCryptFreeObject(ek);
+                    }
                 }
                 NCryptFreeObject(key);
             }
@@ -816,6 +944,42 @@ static void test_crypto_ncrypt(void)
                         VirtualFree(buf, 0, MEM_RELEASE);
                     }
                     pClsS(hstream);
+                }
+                /* R1 #4: NCryptStreamUpdate mid-call fault rollback preserves prior s->accum */
+                {
+                    pfn_NCryptStreamOpenToUnprotect pOpenU = (pfn_NCryptStreamOpenToUnprotect)GetProcAddress(nc, "NCryptStreamOpenToUnprotect");
+                    CapStreamBuf sealed_cap, plain_cap;
+                    memset(&sealed_cap, 0, sizeof(sealed_cap));
+                    memset(&plain_cap, 0, sizeof(plain_cap));
+                    void *hs2 = NULL;
+                    NC_STREAM_INFO_T si2 = { cap_stream_cb, &sealed_cap };
+                    if (pOpenS(hdesc, 0, NULL, &si2, &hs2) == 0 && hs2) {
+                        static const BYTE good[] = "H18-VALID-PREFIX";
+                        CHECK(pUpdS(hs2, good, sizeof(good) - 1, FALSE) == 0, "R1 #4 stream good prefix");
+                        /* 64 KiB readable followed by 4 KiB PAGE_NOACCESS -> fails cleanly without corrupting s->accum */
+                        BYTE *twopg = (BYTE *)VirtualAlloc(NULL, 128u * 1024u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                        if (twopg) {
+                            DWORD oldp = 0;
+                            VirtualProtect(twopg + 64u * 1024u, 4096, PAGE_NOACCESS, &oldp);
+                            SECURITY_STATUS fst = pUpdS(hs2, twopg, 68u * 1024u, FALSE);
+                            CHECK(fst != 0, "R1 #4 stream mid-fault rejected st=0x%lx", (unsigned long)fst);
+                            SECURITY_STATUS fin_st = pUpdS(hs2, NULL, 0, TRUE);
+                            CHECK(fin_st == 0 && sealed_cap.len > 0, "R1 #4 stream finalize after fault rollback st=0x%lx", (unsigned long)fin_st);
+                            if (fin_st == 0 && pOpenU && sealed_cap.len > 0) {
+                                void *hu = NULL;
+                                NC_STREAM_INFO_T siu = { cap_stream_cb, &plain_cap };
+                                if (pOpenU(&siu, 0, NULL, &hu) == 0 && hu) {
+                                    SECURITY_STATUS ust = pUpdS(hu, sealed_cap.out, sealed_cap.len, TRUE);
+                                    CHECK(ust == 0 && plain_cap.len == sizeof(good) - 1 &&
+                                          memcmp(plain_cap.out, good, sizeof(good) - 1) == 0,
+                                          "R1 #4 unsealed matches exact intact prefix len=%zu", plain_cap.len);
+                                    pClsS(hu);
+                                }
+                            }
+                            VirtualFree(twopg, 0, MEM_RELEASE);
+                        }
+                        pClsS(hs2);
+                    }
                 }
                 pClsDesc(hdesc);
             }
@@ -958,6 +1122,33 @@ static void test_esent(void)
     pCloseDb(ses, dbid, 0);
     pEndSes(ses, 0);
     pTerm(inst);
+
+    /* R1 #6: esent fread_str handles empty (0-length) string cleanly without UB */
+    {
+        typedef LONG (WINAPI *pfn_JetAttachW)(ULONG_PTR, const WCHAR *, ULONG);
+        pfn_JetAttachW pAttach = (pfn_JetAttachW)GetProcAddress(es, "JetAttachDatabaseW");
+        if (pAttach) {
+            HANDLE hf = CreateFileW(dbpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hf != INVALID_HANDLE_VALUE) {
+                /* TTESE01\0 + 1 table with 0-length name, 0 cols, 0 rows */
+                BYTE raw[8 + 4 + 4 + 4 + 4 + 4 + 4];
+                memset(raw, 0, sizeof(raw));
+                memcpy(raw, "TTESE01\0", 8);
+                raw[8] = 1; /* ntables = 1, t.name len = 0 */
+                DWORD nw = 0;
+                WriteFile(hf, raw, sizeof(raw), &nw, NULL);
+                CloseHandle(hf);
+                ULONG_PTR inst2 = 0, ses2 = 0;
+                if (pCreateInst(&inst2, L"H18EseEmpty1440") == 0 && pInit(&inst2) == 0 &&
+                    pBeginSes(inst2, &ses2, NULL, NULL) == 0) {
+                    LONG aerr = pAttach(ses2, dbpath, 0);
+                    CHECK(aerr == 0, "R1 #6: JetAttachDatabaseW with 0-len fread_str err=%ld", (long)aerr);
+                    pEndSes(ses2, 0);
+                    pTerm(inst2);
+                }
+            }
+        }
+    }
     DeleteFileW(dbpath);
 }
 
