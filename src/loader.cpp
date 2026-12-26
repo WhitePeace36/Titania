@@ -1716,7 +1716,7 @@ static inline lazy_dir &lazy_dir_at(int i)
 {
     uint32_t u = (uint32_t)i + (1u << LAZY_DIR_SHIFT);
     int b = 31 - __builtin_clz(u) - LAZY_DIR_SHIFT;
-    return lazy_dir_buckets[b][u - (1u << (b + LAZY_DIR_SHIFT))];
+    return __atomic_load_n(&lazy_dir_buckets[b], __ATOMIC_ACQUIRE)[u - (1u << (b + LAZY_DIR_SHIFT))];
 }
 static lazy_dir *lazy_dir_reserve(int i)
 {
@@ -4147,7 +4147,7 @@ static uint32_t *eat_slot(uint8_t *dir, uint32_t dir_rva, const char *name)
  * test_wndproc_forwards; GetProcAddress of both names is equal on 26100 x86, own-tests export_parity:174) */
 static void user32_unforward(lazy_dir &d, uint8_t *dir, bool relay)
 {
-    for (int i = 0; i < lazy_dir_count; i++) {
+    for (int i = 0, ldc = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE); i < ldc; i++) {
         lazy_dir &nt = lazy_dir_at(i);
         if (strcmp(nt.lname, "ntdll")) continue;
         lazy_dir_ensure(nt, relay);
@@ -4293,7 +4293,7 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len)
         uintptr_t base = (uintptr_t)lazy_dir_at(i).base, last = (base + lazy_dir_at(i).layout.size - 1) >> 16;
         for (uintptr_t g = base >> 16; g <= last; g++) {
             uint32_t was = 0;
-            if (!__atomic_compare_exchange_n(&image_at[g & 0xFFFF], &was, (uint32_t)(i + 1), false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && was != (uint32_t)(i + 1)) {
+            if (!__atomic_compare_exchange_n(&image_at[g & 0xFFFF], &was, (uint32_t)(i + 1), false, __ATOMIC_RELEASE, __ATOMIC_RELAXED) && was != (uint32_t)(i + 1)) {
                 image_gate_wait();
                 __atomic_store_n(&ambiguous, true, __ATOMIC_RELAXED);
             }
@@ -4320,7 +4320,7 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len)
         return hit;
     }
     for (; g <= last; g++)
-        if (uint32_t i = __atomic_load_n(&image_at[g & 0xFFFF], __ATOMIC_RELAXED)) hit |= build(lazy_dir_at((int)(i - 1)));
+        if (uint32_t i = __atomic_load_n(&image_at[g & 0xFFFF], __ATOMIC_ACQUIRE)) hit |= build(lazy_dir_at((int)(i - 1)));
     return hit;
 }
 

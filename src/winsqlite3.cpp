@@ -755,7 +755,6 @@ struct SqliteTrampPool {
         if (used >= 128) {
             uint8_t *base = (uint8_t *)mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (base == MAP_FAILED) return nullptr;
-            tt_vm_hide_range(base, 8192);
             memset(base, 0xCC, 4096);
             for (size_t i = 0; i < 128; ++i) {
                 uint8_t *s = base + i * 32u;
@@ -789,6 +788,7 @@ struct SqliteTrampPool {
 #endif
             }
             if (mprotect(base, 4096, PROT_READ | PROT_EXEC) != 0) { munmap(base, 8192); return nullptr; }
+            tt_vm_hide_range(base, 8192);
             code = base;
             data = reinterpret_cast<SqliteTrampSlot *>(base + 4096);
             used = 0;
@@ -1817,18 +1817,28 @@ struct WinVaReader {
     }
 };
 
-static void append_quoted_sql(std::string &out, const char *s, size_t len, char quote_ch, bool wrap)
+static bool append_quoted_sql(tt::TryBuf &out, const char *s, size_t len, char quote_ch, bool wrap)
 {
     if (!s) {
-        out += wrap ? "NULL" : "(NULL)";
-        return;
+        const char *lit = wrap ? "NULL" : "(NULL)";
+        return out.append(lit, strlen(lit));
     }
-    if (wrap) out.push_back(quote_ch);
-    for (size_t i = 0; i < len; ++i) {
-        if (s[i] == quote_ch) out.push_back(quote_ch);
-        out.push_back(s[i]);
+    if (wrap && !out.append(&quote_ch, 1)) return false;
+    size_t i = 0;
+    while (i < len) {
+        size_t j = i;
+        while (j < len && s[j] != quote_ch) ++j;
+        if (j > i && !out.append(s + i, j - i)) return false;
+        if (j < len) {
+            const char qq[2] = { quote_ch, quote_ch };
+            if (!out.append(qq, 2)) return false;
+            i = j + 1;
+        } else {
+            break;
+        }
     }
-    if (wrap) out.push_back(quote_ch);
+    if (wrap && !out.append(&quote_ch, 1)) return false;
+    return true;
 }
 
 static inline bool probe_fmt_str(const char *s, int64_t prec, size_t &out_len)
@@ -2032,8 +2042,8 @@ static bool format_sqlite_va(const char *fmt, void *va_ptr, tt::TryBuf &out)
             if (s && !probe_fmt_str(s, prec, slen)) s = nullptr;
             char qch = (spec == 'w') ? '"' : '\'';
             bool wrap = (spec == 'Q');
-            std::string piece;
-            append_quoted_sql(piece, s, slen, qch, wrap);
+            tt::TryBuf piece;
+            if (!append_quoted_sql(piece, s, slen, qch, wrap)) { oom = true; break; }
             size_t pad = (has_width && static_cast<size_t>(width) > piece.size()) ? (static_cast<size_t>(width) - piece.size()) : 0u;
             if (!flag_minus && pad > 0) append_chars(pad, ' ');
             append_data(piece.data(), piece.size());

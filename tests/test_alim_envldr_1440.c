@@ -14,6 +14,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <windows.h>
+#include <winioctl.h>
 #include <objbase.h>
 #include <setjmp.h>
 #include <stdint.h>
@@ -727,9 +728,60 @@ static void test_alim15_reparse_65m(const WCHAR *tmp_w)
         BOOL r_ok = ReadFile(hl, got, 7, &rd, NULL);
         CHECK(r_ok && rd == 7 && memcmp(got, msg, 7) == 0,
               "SIB-ALIM-15: ReadFile at 65 MiB (r_ok=%d rd=%lu got=%.7s)", r_ok, (unsigned long)rd, got);
+
+        /* Review F1: shrink past written data then re-grow must expose zeros (no stale fsz shadow) */
+        LARGE_INTEGER sh_off;
+        sh_off.QuadPart = 4096;
+        CHECK(SetFilePointerEx(hl, sh_off, NULL, FILE_BEGIN) && SetEndOfFile(hl), "SIB-ALIM-15(F1): shrink to 4K");
+        CHECK(GetFileSizeEx(hl, &fsz) && fsz.QuadPart == 4096, "SIB-ALIM-15(F1): size after shrink=%lld", (long long)fsz.QuadPart);
+        LARGE_INTEGER regrow;
+        regrow.QuadPart = 65LL * 1024LL * 1024LL + 7LL;
+        CHECK(SetFilePointerEx(hl, regrow, NULL, FILE_BEGIN) && SetEndOfFile(hl), "SIB-ALIM-15(F1): regrow to 65M+7");
+        memset(got, 0xCC, sizeof got);
+        SetFilePointerEx(hl, off, NULL, FILE_BEGIN);
+        CHECK(ReadFile(hl, got, 7, &rd, NULL) && rd == 7 && memcmp(got, "\0\0\0\0\0\0\0", 7) == 0,
+              "SIB-ALIM-15(F1): regrown bytes must be zero-filled");
+
+        /* Review F2: FSCTL_DELETE_REPARSE_POINT on 1 GiB sparse symlink completes fast via SEEK_DATA/SEEK_HOLE */
+        LARGE_INTEGER off1g;
+        off1g.QuadPart = 1024LL * 1024LL * 1024LL;
+        const char tag1g[8] = "SPARSE1G";
+        CHECK(SetFilePointerEx(hl, off1g, NULL, FILE_BEGIN) && WriteFile(hl, tag1g, 8, &wr, NULL) && wr == 8,
+              "SIB-ALIM-15(F2): sparse write at 1 GiB");
+        struct { DWORD tag; WORD len; WORD res; } del_rp = { IO_REPARSE_TAG_SYMLINK, 0, 0 };
+        DWORD br = 0;
+        DWORD t0 = GetTickCount();
+        BOOL del_ok = DeviceIoControl(hl, FSCTL_DELETE_REPARSE_POINT, &del_rp, sizeof del_rp, NULL, 0, &br, NULL);
+        DWORD dt = GetTickCount() - t0;
+        CHECK(del_ok && dt < 2000, "SIB-ALIM-15(F2): delete_reparse on 1 GiB sparse (ok=%d ms=%lu)", del_ok, (unsigned long)dt);
+        if (del_ok) {
+            CHECK(GetFileSizeEx(hl, &fsz) && fsz.QuadPart == off1g.QuadPart + 8LL,
+                  "SIB-ALIM-15(F2): restored 1 GiB size=%lld", (long long)fsz.QuadPart);
+            char got1g[8] = {0};
+            SetFilePointerEx(hl, off1g, NULL, FILE_BEGIN);
+            CHECK(ReadFile(hl, got1g, 8, &rd, NULL) && rd == 8 && memcmp(got1g, tag1g, 8) == 0,
+                  "SIB-ALIM-15(F2): restored 1 GiB tail data intact");
+        }
         CloseHandle(hl);
     }
     DeleteFileW(link);
+
+    /* Review F7: failed inline WriteFile (unreadable buffer) must not spuriously extend file size */
+    if (p_csl(link, target, 0)) {
+        HANDLE h2 = CreateFileW(link, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (h2 != INVALID_HANDLE_VALUE) {
+            void *na = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+            DWORD wr2 = 0;
+            LARGE_INTEGER fsz2; fsz2.QuadPart = -1;
+            BOOL w_bad = na ? WriteFile(h2, na, 128, &wr2, NULL) : TRUE;
+            CHECK(!w_bad && GetFileSizeEx(h2, &fsz2) && fsz2.QuadPart == 0,
+                  "SIB-ALIM-15(F7): failed inline write must leave size=0 (w_bad=%d sz=%lld)", w_bad, (long long)fsz2.QuadPart);
+            if (na) VirtualFree(na, 0, MEM_RELEASE);
+            CloseHandle(h2);
+        }
+        DeleteFileW(link);
+    }
     DeleteFileW(target);
 }
 
@@ -751,7 +803,8 @@ static void test_alim13_printf(void)
 }
 
 /* Generate 40 distinct auto_extension callbacks and 260 distinct destructor callbacks */
-#define DEF_AE_1(n) static int WINAPI ae_cb_##n(void *db, char **err, const void *api) { (void)db; (void)err; (void)api; return 0; }
+static volatile int g_ae_calls;
+#define DEF_AE_1(n) static int WINAPI ae_cb_##n(void *db, char **err, const void *api) { (void)db; (void)err; (void)api; g_ae_calls++; return 0; }
 #define DEF_AE_8(b) DEF_AE_1(b##0) DEF_AE_1(b##1) DEF_AE_1(b##2) DEF_AE_1(b##3) DEF_AE_1(b##4) DEF_AE_1(b##5) DEF_AE_1(b##6) DEF_AE_1(b##7)
 DEF_AE_8(0) DEF_AE_8(1) DEF_AE_8(2) DEF_AE_8(3) DEF_AE_8(4)
 
@@ -827,16 +880,28 @@ static void test_alim13_winsqlite3(void)
         CHECK(res != NULL && strlen(res) == 6u * flen,
               "SIB-ALIM-13(winsqlite3): mprintf 9M len=%lu", res ? (unsigned long)strlen(res) : 0ul);
         if (res) p_free(res);
+        /* Review F4: %Q formatting > 1 MiB via TryBuf (with embedded quotes doubled) */
+        s[0] = '\''; s[flen - 1] = '\'';
+        char *qres = p_mp("%Q", s);
+        CHECK(qres != NULL && strlen(qres) == flen + 4u && qres[0] == '\'' && qres[1] == '\'' && qres[2] == '\'',
+              "SIB-ALIM-13(F4): mprintf %%Q >1M len=%lu", qres ? (unsigned long)strlen(qres) : 0ul);
+        if (qres) p_free(qres);
         free(s);
     }
 
-    /* 7c: > 32 auto_extensions */
+    /* 7c: > 32 auto_extensions AND invoke all 40 3-arg W^X trampolines via sqlite3_open (Review F6) */
+    g_ae_calls = 0;
     int ae_ok = 1;
     for (int i = 0; i < 40; i++) {
         if (p_ae(g_ae_cbs[i]) != 0) { ae_ok = 0; break; }
     }
+    void *ae_db = NULL;
+    int ae_open = p_open(":memory:", &ae_db);
+    if (ae_db) p_close(ae_db);
     p_rae();
-    CHECK(ae_ok, "SIB-ALIM-13(winsqlite3): 40 distinct sqlite3_auto_extension callbacks");
+    CHECK(ae_ok && ae_open == 0 && g_ae_calls == 40,
+          "SIB-ALIM-13(winsqlite3/F6): 40 distinct auto_extensions invoked (ok=%d open=%d calls=%d)",
+          ae_ok, ae_open, g_ae_calls);
 
     /* 7d: > 256 distinct bind destructors */
     void *db = NULL, *stmt = NULL;
