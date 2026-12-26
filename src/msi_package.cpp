@@ -21,6 +21,7 @@
 #include "util/code_ptr.h"
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
+#include "util/try_shared.h"
 #include "cab.h"
 #include "com_server.h"
 #include "oaidl.h"
@@ -114,13 +115,13 @@ static bool under_drive_c(const ustr &win)
     if (root.empty()) return false;
     if (nu != root && !(nu.size() > root.size() && nu.compare(0, root.size(), root) == 0 && nu[root.size()] == '/'))
         return false;
-    char rroot[4096];
-    std::string croot = realpath(root.c_str(), rroot) ? std::string(rroot) : root;
+    auto rp = tt::try_make_unique<char[]>(4096);
+    if (!rp) return false;
+    std::string croot = realpath(root.c_str(), rp.get()) ? std::string(rp.get()) : root;
     std::string probe = nu;
     for (;;) {
-        char rp[4096];
-        if (realpath(probe.c_str(), rp)) {
-            std::string cr(rp);
+        if (realpath(probe.c_str(), rp.get())) {
+            std::string cr(rp.get());
             return cr == croot || (cr.size() > croot.size() && cr.compare(0, croot.size(), croot) == 0 && cr[croot.size()] == '/');
         }
         /* refuse dangling symlinks, symlink loops, or inaccessible path components */
@@ -244,9 +245,10 @@ static ustr folder(int csidl)
 }
 static ustr env(const ustr &n)
 {
-    WCHAR b[4096];
-    DWORD r = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("GetEnvironmentVariableW")(wc(n), b, 4096);
-    return r && r < 4096 ? wz(b) : ustr();
+    auto b = tt::try_make_unique<WCHAR[]>(4096);
+    if (!b) return ustr();
+    DWORD r = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("GetEnvironmentVariableW")(wc(n), b.get(), 4096);
+    return r && r < 4096 ? wz(b.get()) : ustr();
 }
 /* "1.2.3.4" -> 64-bit version; false when it is not a version */
 static bool parse_version(const ustr &s, uint64_t &v)
@@ -3098,7 +3100,7 @@ static UINT act_ini(Package *p, bool remove)
         if (st.st_size == 0) { close(fd); unlink(up.c_str()); return; }
         if (st.st_size > 4096) { close(fd); return; }
         std::string data;
-        char buf[4096];
+        char buf[1024];
         for (;;) {
             ssize_t r;
             do { r = read(fd, buf, sizeof buf); } while (r < 0 && errno == EINTR);
@@ -3117,10 +3119,10 @@ static UINT act_ini(Package *p, bool remove)
         if (rb_refused()) return p->log("cannot save %s, it is left as it is", u8(file).c_str());
         auto wpps = api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *)>("kernel32", "WritePrivateProfileStringW");
         if (act == 4 /* msidbIniFileActionRemoveTag */) {
-            WCHAR buf[4096] = {};
-            DWORD n = api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *)>("kernel32", "GetPrivateProfileStringW")(wc(sec), wc(key), (const WCHAR *)u"", buf, 4096, wc(file));
+            auto buf = tt::try_make_unique<WCHAR[]>(4096);
+            DWORD n = buf ? api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *)>("kernel32", "GetPrivateProfileStringW")(wc(sec), wc(key), (const WCHAR *)u"", buf.get(), 4096, wc(file)) : 0;
             if (n) {
-                ustr cur = wz(buf), out;
+                ustr cur = wz(buf.get()), out;
                 for (size_t a = 0; a <= cur.size(); ) {
                     size_t b = cur.find(u',', a);
                     if (b == ustr::npos) b = cur.size();
@@ -3169,10 +3171,11 @@ static UINT act_ini(Package *p, bool remove)
                         if (api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *)>("kernel32", "GetPrivateProfileStringW")(wc(sec), wc(key), (const WCHAR *)u"", buf, 4, wc(file)) > 0)
                             return (UINT)ERROR_SUCCESS;
                     } else if (act == 3 /* add tag */) {
-                        WCHAR buf[4096] = {};
-                        DWORD n = api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *)>("kernel32", "GetPrivateProfileStringW")(wc(sec), wc(key), (const WCHAR *)u"", buf, 4096, wc(file));
+                        auto buf = tt::try_make_unique<WCHAR[]>(4096);
+                        if (!buf) return (UINT)14 /* ERROR_OUTOFMEMORY */;
+                        DWORD n = api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *)>("kernel32", "GetPrivateProfileStringW")(wc(sec), wc(key), (const WCHAR *)u"", buf.get(), 4096, wc(file));
                         if (n) {
-                            ustr nv = wz(buf) + u"," + val;
+                            ustr nv = wz(buf.get()) + u"," + val;
                             wpps(wc(sec), wc(key), wc(nv), wc(file));
                             return (UINT)ERROR_SUCCESS;
                         }
@@ -3358,9 +3361,11 @@ static ustr reg_raw_value(HKEY_ root, const ustr &key, const ustr &name, bool &f
     if (type == 2) {
         ustr s((const char16_t *)d.data(), size / 2);
         while (!s.empty() && !s.back()) s.pop_back();
-        WCHAR exp[4096] = {};
-        DWORD n = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("ExpandEnvironmentStringsW")(wc(s), exp, 4096);
-        return (n && n <= 4096) ? wz(exp) : s;
+        if (auto exp = tt::try_make_unique<WCHAR[]>(4096)) {
+            DWORD n = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("ExpandEnvironmentStringsW")(wc(s), exp.get(), 4096);
+            return (n && n <= 4096) ? wz(exp.get()) : s;
+        }
+        return s;
     }
     if (type == 4) { int v; memcpy(&v, d.data(), 4); return u"#" + itos(v); }
     if (type == 7) {
@@ -3528,10 +3533,11 @@ static ustr app_search_one(Package *p, const ustr &sig, int depth = 0)
     }
     if (has_table(p, "IniLocator") && !p->db->run(u"SELECT `FileName`, `Section`, `Key`, `Field`, `Type` FROM `IniLocator` WHERE `Signature_` = ?", prm.get(), &rows) && !rows.empty()) {
         Record &r = *rows[0].get();
-        WCHAR b[2048] = {};
+        auto b = tt::try_make_unique<WCHAR[]>(2048);
+        if (!b) return ustr();
         api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *)>("kernel32", "GetPrivateProfileStringW")(
-            wc(r.str(2)), wc(r.str(3)), (const WCHAR *)u"", b, 2048, wc(long_name(r.str(1))));
-        ustr v = wz(b);
+            wc(r.str(2)), wc(r.str(3)), (const WCHAR *)u"", b.get(), 2048, wc(long_name(r.str(1))));
+        ustr v = wz(b.get());
         if (v.empty()) return ustr();
         int field = r.integer(4);
         if (field != NULLINT && field > 0) {

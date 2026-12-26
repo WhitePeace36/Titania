@@ -5816,8 +5816,10 @@ static WINAPI NTSTATUS tt_D3DKMTShareObjects(UINT count, const UINT *objects, vo
         struct KMT_SA_ { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; };
         static_assert(sizeof(KMT_SA_) == (TT_64 ? 24 : 12));
         KMT_SA_ sa_ = { (DWORD)sizeof(KMT_SA_), oa.SecurityDescriptor, (oa.Attributes & 2) ? TRUE : FALSE };
-        if (DWORD se = tt_sa_check(&sa_)) return tt_sa_status(se, KMT_STATUS_INVALID_PARAMETER);
-        tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, KMT_NT_KIND, &sa_, &init_sd);
+        tt_sa_copy own;
+        const void *sa_p = &sa_;
+        if (DWORD se = own.check(sa_p)) return tt_sa_status(se, KMT_STATUS_INVALID_PARAMETER);
+        tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, KMT_NT_KIND, sa_p, &init_sd);
     }
 
     kmt_nt_bundle *bundle = new (std::nothrow) kmt_nt_bundle{ std::move(res), std::move(km), std::move(sync), nullptr };

@@ -15459,3 +15459,9 @@ src/msi_product.cpp                  ^test_h16i_shl_1440\b
 src/shelllink.cpp                    ^test_h16i_shl_1440\b
 src/shell_fileop.cpp                 ^test_h16i_shl_1440\b
 tests/test_h16i_shl_1440.c           ^test_h16i_shl_1440\b
+# test_h16_urlmon_sh_1440: Hunt-16 urlmon/msi_package/shdocvw/d3dkmt (H16I-5, SIB-H16SP-1, H16I-9/SIB-H16F-46/76/83, SIB-H16SA-2)
+src/urlmon.cpp                       ^test_h16_urlmon_sh_1440\b
+src/msi_package.cpp                  ^test_h16_urlmon_sh_1440\b
+src/shdocvw.cpp                      ^test_h16_urlmon_sh_1440\b
+src/d3dkmt.cpp                       ^test_h16_urlmon_sh_1440\b
+tests/test_h16_urlmon_sh_1440.c      ^test_h16_urlmon_sh_1440\b

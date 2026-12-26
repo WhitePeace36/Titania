@@ -7213,6 +7213,7 @@ run "test_nw_vm_1440 (New World P0 VM: noop MEM_DECOMMIT skip, PAGE_NOACCESS/ws_
 run "test_h16_frames_1440 (Hunt-16 Stack-Guard / Large Frames SIB-H16F-5/6/7/44/66/72: tight-stack fibers calling OpenColorProfileW, DStorage GDeflate compress/decompress, and fd_io large file reads)" "TEST_H16_FRAMES_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16_frames_1440.exe
 run "test_h16_abi_str_1440 (Hunt-16 Sibling ABI/Stream/SharedPtr: SIB-H16STR-1 msctf got>hdr.cb, SIB-H16-ABI-2 DC_SIGNAL, SIB-H16SP-15 proclist)" "test_h16_abi_str_1440: OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16_abi_str_1440.exe
 run "test_h16i_shl_1440 (Hunt-16 P4C Shell/Explorer/ShCore/MSI: H16I-1/2/3/6/7/8/9/10/13, SIB-H16STR-2/3)" "TEST_H16I_SHL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16i_shl_1440.exe
+run "test_h16_urlmon_sh_1440 (Hunt-16 urlmon/msi/shdocvw/d3dkmt: H16I-5 UriObj tear-off SelfPin, SIB-H16SP-1 SEH stack-pin leaks, H16I-9 <4KiB stack guards, SIB-H16SA-2 D3DKMTShareObjects SD TOCTOU)" "TEST_H16_URLMON_SH_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16_urlmon_sh_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

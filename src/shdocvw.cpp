@@ -29,6 +29,7 @@
 #include "util/locked_copy.h"
 #include "util/oleaut_decl.h"
 #include "util/file_save.h"
+#include "util/try_shared.h"
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -483,11 +484,12 @@ static std::u16string canonicalize_shortcut_url(std::u16string nu, DWORD dwInFla
         static void *uas_s;
         auto uas = shdoc_fn<uas_fn>(&uas_s, "shlwapi", "UrlApplySchemeW");
         if (uas) {
-            WCHAR buf[4096] {};
-            DWORD cch = 4096;
-            /* URL_APPLY_DEFAULT (1) | URL_APPLY_GUESSSCHEME (2) */
-            if (uas((LPCWSTR)nu.c_str(), buf, &cch, 3) == S_OK && cch > 0 && cch < 4096)
-                nu.assign((const char16_t *)buf, cch);
+            if (auto buf = tt::try_make_unique<WCHAR[]>(4096)) {
+                DWORD cch = 4096;
+                /* URL_APPLY_DEFAULT (1) | URL_APPLY_GUESSSCHEME (2) */
+                if (uas((LPCWSTR)nu.c_str(), buf.get(), &cch, 3) == S_OK && cch > 0 && cch < 4096)
+                    nu.assign((const char16_t *)buf.get(), cch);
+            }
         } else if (!url_scheme_len(nu)) {
             std::string lo = to_lower_ascii(tt_u16_to_utf8(nu));
             if (lo.rfind("ftp.", 0) == 0) nu = u"ftp://" + nu;
@@ -1456,9 +1458,10 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
                 if (sl != std::u16string::npos) {
                     std::u16string cand = cur.substr(0, sl + 1) + rel;
                     if (auto gfp = shdoc_fn<gfp_fn>(&gfp_s, "kernel32", "GetFullPathNameW")) {
-                        WCHAR full[4096];
-                        DWORD n = gfp((LPCWSTR)cand.c_str(), 4096, full, nullptr);
-                        if (n > 0 && n < 4096) cand.assign((const char16_t *)full, n);
+                        if (auto full = tt::try_make_unique<WCHAR[]>(4096)) {
+                            DWORD n = gfp((LPCWSTR)cand.c_str(), 4096, full.get(), nullptr);
+                            if (n > 0 && n < 4096) cand.assign((const char16_t *)full.get(), n);
+                        }
                     }
                     if (gfa((LPCWSTR)cand.c_str()) != 0xFFFFFFFFu) {
                         std::u16string updated = cand;
