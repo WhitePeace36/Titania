@@ -2647,11 +2647,11 @@ static WINAPI LPSTR tt_NetpAllocStrFromWStr(LPCWSTR in_wstr)
     if (!in_wstr) return nullptr;
     std::u16string w;
     if (!read_guest_wstr(in_wstr, w, 32768)) return nullptr;
-    std::string u8 = u16_to_u8(w);
+    std::string acp = tt_u16_to_acp(w);
     LPVOID p = nullptr;
-    if (buf_alloc((DWORD)(u8.size() + 1), &p) != NERR_Success_) return nullptr;
-    memcpy(p, u8.data(), u8.size());
-    static_cast<char *>(p)[u8.size()] = 0;
+    if (buf_alloc((DWORD)(acp.size() + 1), &p) != NERR_Success_) return nullptr;
+    memcpy(p, acp.data(), acp.size());
+    static_cast<char *>(p)[acp.size()] = 0;
     return static_cast<LPSTR>(p);
 }
 
@@ -2660,7 +2660,7 @@ static WINAPI LPWSTR tt_NetpAllocWStrFromStr(LPCSTR in_str)
     if (!in_str) return nullptr;
     std::string s;
     if (!read_guest_astr(in_str, s, 32768)) return nullptr;
-    std::u16string w = u8_to_u16(s);
+    std::u16string w = tt_acp_to_u16(s);
     size_t chars = 0, bytes = 0;
     if (!tt::checked_add(w.size(), (size_t)1, &chars) ||
         !tt::checked_mul(chars, sizeof(WCHAR), &bytes))
@@ -2828,10 +2828,10 @@ static WINAPI DWORD tt_NetpStringToNetBiosName(LPSTR nb_name, LPCWSTR src_str, D
     if (!tt_mem_writable(nb_name, 16)) return ERROR_NOACCESS;
     std::u16string w;
     if (!read_guest_wstr(src_str, w, 256)) return ERROR_NOACCESS;
-    std::string u8 = u16_to_u8(upper_u16(w));
+    std::string acp = tt_u16_to_acp(upper_u16(w));
     memset(nb_name, pad ? (int)(pad & 0xFF) : ' ', 15);
-    size_t n = std::min<size_t>(u8.size(), 15);
-    if (n > 0) memcpy(nb_name, u8.data(), n);
+    size_t n = std::min<size_t>(acp.size(), 15);
+    if (n > 0) memcpy(nb_name, acp.data(), n);
     nb_name[15] = (char)(type & 0xFF);
     return NERR_Success_;
 }
@@ -3971,102 +3971,7 @@ static WINAPI DWORD tt_NetDfsSetFtContainerSecurity(LPWSTR dom, DWORD si, void *
 static WINAPI DWORD tt_NetDfsSetSecurity(LPWSTR ep, DWORD si, void *sd) { (void)ep; (void)si; (void)sd; return ERROR_NOT_SUPPORTED; }
 static WINAPI DWORD tt_NetDfsSetStdContainerSecurity(LPWSTR m, DWORD si, void *sd) { (void)m; (void)si; (void)sd; return ERROR_NOT_SUPPORTED; }
 
-/* Server aliases, NetShareDelEx, DomainNameChangeNotification, Netp*Ftinfo* (12 exports) */
-static pthread_mutex_t g_srv_alias_lock = PTHREAD_MUTEX_INITIALIZER;
-struct SrvAliasRec { std::u16string name; std::u16string target; bool def_target = false; };
-static std::vector<SrvAliasRec> g_srv_aliases;
-
-struct SrvAlias0_ { LPWSTR alias; LPWSTR target; BYTE def; ULONG reserved; };
-static WINAPI DWORD tt_NetServerAliasAdd(LPCWSTR srv, DWORD level, BYTE *buf)
-{
-    DWORD err = 0;
-    if (!is_local_server(srv, &err)) return err;
-    if (level != 0 || !buf || !tt_mem_readable(buf, sizeof(SrvAlias0_))) return ERROR_INVALID_PARAMETER;
-    SrvAlias0_ a{};
-    memcpy(&a, buf, sizeof a);
-    std::u16string na, nt;
-    if (!a.alias || !read_guest_wstr(a.alias, na, 256) || na.empty()) return ERROR_INVALID_PARAMETER;
-    if (a.target && !read_guest_wstr(a.target, nt, 256)) return ERROR_NOACCESS;
-    tt::ScopedLock lk(g_srv_alias_lock);
-    g_srv_aliases.push_back({ na, nt, a.def != 0 });
-    return NERR_Success_;
-}
-static WINAPI DWORD tt_NetServerAliasDel(LPCWSTR srv, DWORD level, BYTE *buf)
-{
-    DWORD err = 0;
-    if (!is_local_server(srv, &err)) return err;
-    if (level != 0 || !buf || !tt_mem_readable(buf, sizeof(void *))) return ERROR_INVALID_PARAMETER;
-    LPWSTR alias = nullptr;
-    memcpy(&alias, buf, sizeof alias);
-    std::u16string na;
-    if (!alias || !read_guest_wstr(alias, na, 256) || na.empty()) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk(g_srv_alias_lock);
-    for (auto it = g_srv_aliases.begin(); it != g_srv_aliases.end(); ++it) {
-        if (it->name == na) { g_srv_aliases.erase(it); return NERR_Success_; }
-    }
-    return 1168u /* ERROR_NOT_FOUND */;
-}
-static WINAPI DWORD tt_NetServerAliasEnum(LPCWSTR srv, DWORD level, BYTE **bufptr, DWORD prefmaxlen,
-                                          DWORD *read_out, DWORD *total_out, DWORD *resume)
-{
-    (void)prefmaxlen; (void)resume;
-    if (!bufptr || !read_out || !total_out || !tt_mem_writable(bufptr, sizeof(BYTE *)) ||
-        !tt_mem_writable(read_out, sizeof(DWORD)) || !tt_mem_writable(total_out, sizeof(DWORD)))
-        return ERROR_INVALID_PARAMETER;
-    *bufptr = nullptr; *read_out = 0; *total_out = 0;
-    DWORD err = 0;
-    if (!is_local_server(srv, &err)) return err;
-    if (level != 0) return 124u /* ERROR_INVALID_LEVEL */;
-    std::vector<SrvAliasRec> snap;
-    {
-        tt::ScopedLock lk(g_srv_alias_lock);
-        snap = g_srv_aliases;
-    }
-    if (snap.empty()) return NERR_Success_;
-    size_t hdr_bytes = 0, str_bytes = 0, total_bytes = 0;
-    if (!tt::checked_mul(snap.size(), sizeof(SrvAlias0_), &hdr_bytes)) return ERROR_NOT_ENOUGH_MEMORY;
-    for (const auto &rec : snap) {
-        size_t nb = (rec.name.size() + 1u) * sizeof(WCHAR);
-        size_t tb = rec.target.empty() ? 0 : (rec.target.size() + 1u) * sizeof(WCHAR);
-        if (!tt::checked_add(str_bytes, nb, &str_bytes) || !tt::checked_add(str_bytes, tb, &str_bytes))
-            return ERROR_NOT_ENOUGH_MEMORY;
-    }
-    if (!tt::checked_add(hdr_bytes, str_bytes, &total_bytes) || total_bytes > 0xFFFFFFFFu)
-        return ERROR_NOT_ENOUGH_MEMORY;
-    LPVOID p = nullptr;
-    DWORD r = buf_alloc((DWORD)total_bytes, &p);
-    if (r != NERR_Success_) return r;
-    auto *arr = static_cast<SrvAlias0_ *>(p);
-    BYTE *sp = static_cast<BYTE *>(p) + hdr_bytes;
-    for (size_t i = 0; i < snap.size(); ++i) {
-        arr[i] = {};
-        arr[i].alias = reinterpret_cast<LPWSTR>(sp);
-        size_t nb = (snap[i].name.size() + 1u) * sizeof(WCHAR);
-        memcpy(sp, snap[i].name.c_str(), nb);
-        sp += nb;
-        if (!snap[i].target.empty()) {
-            arr[i].target = reinterpret_cast<LPWSTR>(sp);
-            size_t tb = (snap[i].target.size() + 1u) * sizeof(WCHAR);
-            memcpy(sp, snap[i].target.c_str(), tb);
-            sp += tb;
-        }
-        arr[i].def = snap[i].def_target ? 1u : 0u;
-    }
-    *bufptr = static_cast<BYTE *>(p);
-    *read_out = (DWORD)snap.size();
-    *total_out = (DWORD)snap.size();
-    return NERR_Success_;
-}
-static WINAPI DWORD tt_NetShareDelEx(LPWSTR srv, DWORD level, BYTE *buf)
-{
-    if (level != 0 && level != 2 && level != 502 && level != 503) return 124u /* ERROR_INVALID_LEVEL */;
-    if (!buf) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_readable(buf, sizeof(LPWSTR))) return ERROR_NOACCESS;
-    LPWSTR share_name = nullptr;
-    memcpy(&share_name, buf, sizeof share_name);
-    auto fn = (DWORD (WINAPI *)(LPWSTR, LPWSTR, DWORD))tt_builtin_lookup("netapi32", "NetShareDel");
-    return fn ? fn(srv, share_name, 0) : ERROR_NOT_SUPPORTED;
-}
+/* DomainNameChangeNotification, Netp*Ftinfo* (8 exports; NetServerAlias* and NetShareDelEx live in netapi32.cpp) */
 
 static WINAPI DWORD tt_NetRegisterDomainNameChangeNotification(HANDLE *ev_out)
 {
@@ -4440,7 +4345,6 @@ TT_EXPORTS("netapi32", netapi32_ext_api,
     TT_X(NetDfsManagerInitialize), TT_X(NetDfsManagerSendSiteInfo),
     TT_X(NetDfsRemoveFtRoot), TT_X(NetDfsRemoveFtRootForced), TT_X(NetDfsRemoveRootTarget), TT_X(NetDfsRemoveStdRoot),
     TT_X(NetDfsSetClientInfo), TT_X(NetDfsSetFtContainerSecurity), TT_X(NetDfsSetSecurity), TT_X(NetDfsSetStdContainerSecurity),
-    TT_X(NetServerAliasAdd), TT_X(NetServerAliasDel), TT_X(NetServerAliasEnum), TT_X(NetShareDelEx),
     TT_X(NetRegisterDomainNameChangeNotification), TT_X(NetUnregisterDomainNameChangeNotification),
     TT_X(NetpAddTlnFtinfoEntry), TT_X(NetpAllocFtinfoEntry), TT_X(NetpCleanFtinfoContext),
     TT_X(NetpCopyFtinfoContext), TT_X(NetpInitFtinfoContext), TT_X(NetpMergeFtinfo)

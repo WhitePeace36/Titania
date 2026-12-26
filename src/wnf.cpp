@@ -20,6 +20,7 @@
 #include "nt_io.h"
 #include "xwindow.h"
 #include "util/unwind_undo.h"
+#include "util/code_ptr.h"
 #include "util/win_id.h"
 #include <linux/futex.h>
 #include <sys/mman.h>
@@ -245,7 +246,10 @@ DWORD WINAPI watcher(void *)
             s->seen = stamp;
             running = s;
             pthread_mutex_unlock(&sub_lock);
-            s->cb(s->state, stamp, NULL, s->ctx, &pid, sizeof pid);
+            if (tt_code_callable((const void *)s->cb)) {
+                tt::AppCall app;
+                s->cb(s->state, stamp, NULL, s->ctx, &pid, sizeof pid);
+            }
             pthread_mutex_lock(&sub_lock);
             running = nullptr;
             pthread_cond_broadcast(&sub_cond);
@@ -391,7 +395,7 @@ static WINAPI NTSTATUS_ tt_RtlSubscribeWnfStateChangeNotification(void **out, ui
                                                                   const void *type, ULONG group, ULONG flags)
 {
     (void)type; (void)group; (void)flags;
-    if (!out || !callback) return ST_INVALID_PARAMETER;
+    if (!out || !callback || !tt_code_callable(callback)) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return (NTSTATUS_)pst;
     sub *s = new (std::nothrow) sub{ state, (wnf_callback)callback, context, stamp, false };
@@ -434,7 +438,7 @@ static WINAPI NTSTATUS_ tt_RtlUnsubscribeWnfNotificationWaitForCompletion(void *
     pthread_mutex_lock(&sub_lock);
     bool found = false;
     if (subs) {
-        for (sub *cur : *subs) if (cur == s) { found = true; break; }
+        for (sub *cur : *subs) if (cur == s && !cur->dead) { found = true; break; }
     }
     if (!found) {
         pthread_mutex_unlock(&sub_lock);

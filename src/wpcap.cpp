@@ -1111,7 +1111,8 @@ static CDECL PcapHandle *tt_pcap_open_offline_with_tstamp_precision(const char *
     std::string fcopy(fname, flen);
     char *upath = tt_win_to_unix(fcopy.c_str());
     if (!upath) { set_err(errbuf, "invalid path"); return nullptr; }
-    int fd = ::open(upath, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int fd;
+    do { fd = ::open(upath, O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     int e = fd < 0 ? errno : 0;
     free(upath);
     if (fd < 0) { set_err(errbuf, strerror(e)); return nullptr; }
@@ -1856,7 +1857,7 @@ static CDECL PcapDumper *tt_pcap_dump_open(PcapHandle *p, const char *fname)
 static CDECL void tt_pcap_dump(uint8_t *user, const win_pcap_pkthdr *h, const uint8_t *sp)
 {
     PcapDumper *d = (PcapDumper *)user;
-    if (!d || !d->fp || !h || !tt_mem_readable(h, sizeof(win_pcap_pkthdr))) return;
+    if (!is_live_dumper(d) || !d->fp || !h || !tt_mem_readable(h, sizeof(win_pcap_pkthdr))) return;
     win_pcap_pkthdr hdr{};
     memcpy(&hdr, h, sizeof(hdr));
     if (hdr.caplen > 16u * 1024u * 1024u) return;

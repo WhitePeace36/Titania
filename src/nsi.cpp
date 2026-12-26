@@ -9,6 +9,7 @@
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/read_once.h"
 #include "util/win_id.h"
 #include <arpa/inet.h>
@@ -2086,7 +2087,12 @@ static WINAPI DWORD tt_NsiRegisterChangeNotification(
 
 static WINAPI DWORD tt_NsiDeregisterChangeNotificationEx(NSI_DEREG_NOTIF_EX *params)
 {
-    if (!params || !tt_mem_readable(params, sizeof *params) || !params->handle)
+    if (!params || !tt_mem_readable(params, sizeof *params))
+        return NSI_ERR_INVALID_PARAM;
+    NSI_DEREG_NOTIF_EX own;
+    tt_read_once(own, params);
+    params = &own;
+    if (!params->handle)
         return NSI_ERR_INVALID_PARAM;
     uint32_t mod = 0;
     if (params->module) {
@@ -2121,6 +2127,9 @@ static WINAPI DWORD tt_NsiDeregisterChangeNotification(
 static WINAPI DWORD tt_NsiSetParameterEx(NSI_SET_PARAM_EX *params)
 {
     if (!params || !tt_mem_readable(params, sizeof *params)) return NSI_ERR_INVALID_PARAM;
+    NSI_SET_PARAM_EX own;
+    tt_read_once(own, params);
+    params = &own;
     if (!params->module || !tt_mem_readable(params->module, sizeof *params->module))
         return NSI_ERR_INVALID_PARAM;
     uint32_t mod = identify_module(params->module);
@@ -2154,6 +2163,9 @@ static WINAPI DWORD tt_NsiSetParameter(
 static WINAPI DWORD tt_NsiSetAllParametersEx(NSI_SET_ALL_EX *params)
 {
     if (!params || !tt_mem_readable(params, sizeof *params)) return NSI_ERR_INVALID_PARAM;
+    NSI_SET_ALL_EX own;
+    tt_read_once(own, params);
+    params = &own;
     if (!params->module || !tt_mem_readable(params->module, sizeof *params->module))
         return NSI_ERR_INVALID_PARAM;
     uint32_t mod = identify_module(params->module);
@@ -2185,27 +2197,31 @@ static WINAPI DWORD tt_NsiSetAllParameters(
 static WINAPI DWORD tt_NsiObjectSecurity(NSI_OBJECT_SECURITY_PARAMS *params)
 {
     if (!params || !tt_mem_writable(params, sizeof *params)) return NSI_ERR_INVALID_PARAM;
-    if (!params->module || !tt_mem_readable(params->module, sizeof *params->module))
+    NSI_OBJECT_SECURITY_PARAMS *user_params = params;
+    NSI_OBJECT_SECURITY_PARAMS own;
+    tt_read_once(own, user_params);
+    if (!own.module || !tt_mem_readable(own.module, sizeof *own.module))
         return NSI_ERR_INVALID_PARAM;
-    uint32_t mod = identify_module(params->module);
+    uint32_t mod = identify_module(own.module);
     table_spec sp;
-    if (!mod || params->table > 0xFFFFFFFFu || !lookup_spec(mod, (UINT)params->table, &sp))
+    if (!mod || own.table > 0xFFFFFFFFu || !lookup_spec(mod, (UINT)own.table, &sp))
         return NSI_ERR_INVALID_PARAM;
 
     std::vector<BYTE> sd;
     {
         tt::ScopedLock l(g_nsi_store_lock);
-        auto it = g_obj_security.find({ mod, (UINT)params->table });
+        auto it = g_obj_security.find({ mod, (UINT)own.table });
         sd = (it != g_obj_security.end()) ? it->second : default_security_descriptor();
     }
 
-    if (!params->sec_desc || params->sec_desc_len < sd.size()) {
-        params->sec_desc_len = (DWORD)sd.size();
+    DWORD sd_len = (DWORD)sd.size();
+    if (!own.sec_desc || own.sec_desc_len < sd.size()) {
+        if (!tt_poke(&user_params->sec_desc_len, sd_len)) return NSI_ERR_INVALID_PARAM;
         return NSI_ERR_INSUFFICIENT_BUF;
     }
-    if (!tt_mem_writable(params->sec_desc, sd.size())) return NSI_ERR_INVALID_PARAM;
-    memcpy(params->sec_desc, sd.data(), sd.size());
-    params->sec_desc_len = (DWORD)sd.size();
+    if (!tt_mem_writable(own.sec_desc, sd.size())) return NSI_ERR_INVALID_PARAM;
+    if (!tt_poke_copy(own.sec_desc, sd.data(), sd.size()) || !tt_poke(&user_params->sec_desc_len, sd_len))
+        return NSI_ERR_INVALID_PARAM;
     return NSI_ERR_SUCCESS;
 }
 

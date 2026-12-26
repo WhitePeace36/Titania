@@ -14213,3 +14213,18 @@ src/shlwapi_path.cpp                 ^test_h14k_shell_1440\b
 src/shlwapi_str.cpp                  ^test_h14k_shell_1440\b
 src/shlwapi_stream.cpp               ^test_h14k_shell_1440\b
 tests/test_h14k_shell_1440.c         ^test_h14k_shell_1440\b
+# test_h14l_nethw_1440: Hunt-14 P5C Net/HW/Sys (H14L-1/15/17/19/20/21/25/30/32/43/47/48/51/53/54/56/61/62)
+src/iphlpapi.cpp                     ^test_h14l_nethw_1440\b
+src/netapi32.cpp                     ^test_h14l_nethw_1440\b
+src/netapi32_ext.cpp                 ^test_h14l_nethw_1440\b
+src/netprofm.cpp                     ^test_h14l_nethw_1440\b
+src/nsi.cpp                          ^test_h14l_nethw_1440\b
+src/wlanapi.cpp                      ^test_h14l_nethw_1440\b
+src/winusb.cpp                       ^test_h14l_nethw_1440\b
+src/xusb.cpp                         ^test_h14l_nethw_1440\b
+src/wpcap.cpp                        ^test_h14l_nethw_1440\b
+src/rasapi32.cpp                     ^test_h14l_nethw_1440\b
+src/cfgmgr32_ext.cpp                 ^test_h14l_nethw_1440\b
+src/dirwatch.cpp                     ^test_h14l_nethw_1440\b
+src/wnf.cpp                          ^test_h14l_nethw_1440\b
+tests/test_h14l_nethw_1440.c         ^test_h14l_nethw_1440\b

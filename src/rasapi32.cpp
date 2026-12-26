@@ -39,6 +39,7 @@
 #include <string.h>
 #include <strings.h>
 #include "util/fnv1a.h"
+#include "util/guest_copy.h"
 #include "util/random.h"
 #include "rpc_server_flag.h"
 #include <sys/stat.h>
@@ -1113,16 +1114,22 @@ static WINAPI DWORD tt_RasConnectionNotificationA(HANDLE conn, HANDLE event, DWO
 template <typename C> static DWORD dial(void *ext, const C *book, rasdialparams<C> *p, HANDLE *out)
 {
     (void)ext;
-    if (!out || !p) return ERROR_INVALID_PARAMETER;
-    if (!dialparams_size<C>(p->dwSize)) return ERROR_INVALID_SIZE;
+    if (!out || !p || !tt_mem_writable(out, sizeof *out) || !tt_mem_readable(p, sizeof(DWORD)))
+        return ERROR_INVALID_PARAMETER;
+    DWORD sz = 0;
+    if (!tt_peek_copy(&sz, &p->dwSize, sizeof sz)) return ERROR_INVALID_PARAMETER;
+    if (!dialparams_size<C>(sz)) return ERROR_INVALID_SIZE;
+    if (!tt_mem_readable(p, sz)) return ERROR_INVALID_PARAMETER;
+    C entry_buf[MAX_ENTRY + 1] = {};
+    if (!tt_peek_copy(entry_buf, p->szEntryName, sizeof entry_buf)) return ERROR_INVALID_PARAMETER;
     *out = nullptr;   /* nothing to hang up: the connection never started */
     wstr wb(book);
     if (wb.invalid) return ERROR_INVALID_PARAMETER;
     if (DWORD r = book_check(wb)) return r;
     /* a named entry is looked up in the phonebook; then (and for "", which dials szPhoneNumber) a device of its type is
      * opened, and there is none */
-    if (p->szEntryName[0]) {
-        std::vector<WCHAR> name = c_of<WCHAR>(u8_of(p->szEntryName, MAX_ENTRY + 1));
+    if (entry_buf[0]) {
+        std::vector<WCHAR> name = c_of<WCHAR>(u8_of(entry_buf, MAX_ENTRY + 1));
         name.push_back(0);
         found f;
         if (DWORD r = find_entry(wb, name.data(), &f)) return r;
@@ -1480,13 +1487,15 @@ static WINAPI DWORD tt_RasRenameEntryA(const char *book, const char *from, const
 /* a well-formed name no entry of the phonebook (NULL: of either system phonebook) has */
 static WINAPI DWORD tt_RasValidateEntryNameW(const WCHAR *book, const WCHAR *entry)
 {
-    if (book && !*book) { tt_set_last_error(ERROR_INVALID_NAME); return ERROR_CANNOT_OPEN_PHONEBOOK; }
+    wstr wb(book), we(entry);
+    if (wb.invalid) return ERROR_INVALID_PARAMETER;
+    if (book && !*wb) { tt_set_last_error(ERROR_INVALID_NAME); return ERROR_CANNOT_OPEN_PHONEBOOK; }
     std::vector<pbk::file> books;
-    if (DWORD r = open_books(book, &books)) return r;
+    if (DWORD r = open_books(wb, &books)) return r;
     if (!entry) return ERROR_INVALID_PARAMETER;
-    if (!name_valid(entry)) return ERROR_INVALID_NAME;
+    if (we.invalid || !name_valid(we)) return ERROR_INVALID_NAME;
     for (const pbk::file &f : books)
-        if (f.find(entry) >= 0) return ERROR_ALREADY_EXISTS;
+        if (f.find(we) >= 0) return ERROR_ALREADY_EXISTS;
     return 0;
 }
 static WINAPI DWORD tt_RasValidateEntryNameA(const char *book, const char *entry)
@@ -1679,7 +1688,7 @@ void location_name(DWORD loc, WCHAR *out)   /* the dialing location's id in deci
 
 static WINAPI DWORD tt_RasGetAutodialEnableW(DWORD loc, BOOL *enabled)
 {
-    if (!enabled) return ERROR_INVALID_PARAMETER;
+    if (!enabled || !tt_mem_writable(enabled, sizeof *enabled)) return ERROR_INVALID_PARAMETER;
     WCHAR n[11]; DWORD v = 0;
     location_name(loc, n);
     *enabled = reg_get(ad_locations, n, &v) && v;
@@ -1725,8 +1734,16 @@ static WINAPI DWORD tt_RasSetAutodialParamW(DWORD key, void *value, DWORD cb)
 static WINAPI DWORD tt_RasSetAutodialParamA(DWORD key, void *value, DWORD cb) { return tt_RasSetAutodialParamW(key, value, cb); }
 template <typename C> static DWORD get_ad_address(const C *addr, DWORD *reserved, rasautodialentry<C> *e, DWORD *cb, DWORD *n)
 {
-    if (!addr || reserved || !cb || !n) return ERROR_INVALID_PARAMETER;
-    if (e && e->dwSize != sizeof *e) return ERROR_INVALID_SIZE;
+    if (!addr || reserved || !cb || !n ||
+        !tt_mem_writable(cb, sizeof *cb) || !tt_mem_writable(n, sizeof *n))
+        return ERROR_INVALID_PARAMETER;
+    wstr wa(addr);
+    if (wa.invalid) return ERROR_INVALID_PARAMETER;
+    if (e) {
+        DWORD sz = 0;
+        if (!tt_peek_copy(&sz, &e->dwSize, sizeof sz)) return ERROR_INVALID_PARAMETER;
+        if (sz != sizeof *e) return ERROR_INVALID_SIZE;
+    }
     return ERROR_FILE_NOT_FOUND;
 }
 static WINAPI DWORD tt_RasGetAutodialAddressW(const WCHAR *a, DWORD *res, rasautodialentry<WCHAR> *e, DWORD *cb, DWORD *n) { return get_ad_address(a, res, e, cb, n); }
@@ -1735,10 +1752,17 @@ static WINAPI DWORD tt_RasGetAutodialAddressA(const char *a, DWORD *res, rasauto
 template <typename C> static DWORD set_ad_address(const C *addr, DWORD reserved, rasautodialentry<C> *e, DWORD cb, DWORD n)
 {
     if (!addr || reserved) return ERROR_INVALID_PARAMETER;
+    wstr wa(addr);
+    if (wa.invalid) return ERROR_INVALID_PARAMETER;
     if (!e || !n) return 0;
-    if (cb < (DWORD64)n * sizeof *e) return ERROR_INVALID_PARAMETER;
-    for (DWORD i = 0; i < n; i++)
-        if (e[i].dwSize != sizeof *e) return ERROR_INVALID_SIZE;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof *e, &bytes) || cb < bytes || !tt_mem_readable(e, bytes))
+        return ERROR_INVALID_PARAMETER;
+    for (DWORD i = 0; i < n; i++) {
+        DWORD sz = 0;
+        if (!tt_peek_copy(&sz, &e[i].dwSize, sizeof sz)) return ERROR_INVALID_PARAMETER;
+        if (sz != sizeof *e) return ERROR_INVALID_SIZE;
+    }
     return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
 }
 static WINAPI DWORD tt_RasSetAutodialAddressW(const WCHAR *a, DWORD res, rasautodialentry<WCHAR> *e, DWORD cb, DWORD n) { return set_ad_address(a, res, e, cb, n); }
@@ -1746,7 +1770,8 @@ static WINAPI DWORD tt_RasSetAutodialAddressA(const char *a, DWORD res, rasautod
 static WINAPI DWORD tt_RasEnumAutodialAddressesW(WCHAR **list, DWORD *cb, DWORD *n)
 {
     (void)list;
-    if (!cb || !n) return ERROR_INVALID_PARAMETER;
+    if (!cb || !n || !tt_mem_writable(cb, sizeof *cb) || !tt_mem_writable(n, sizeof *n))
+        return ERROR_INVALID_PARAMETER;
     *cb = 0; *n = 0;
     return 0;
 }

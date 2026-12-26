@@ -354,9 +354,12 @@ BOOL submit_async(void *iface, UCHAR pipe_id, bool is_in, bool is_ctrl, const WI
             auto dit = g_winusb_devs.find(pin);
             if (dit != g_winusb_devs.end()) {
                 if (!dit->second.async) {
-                    dit->second.async = std::make_shared<WinUsbAsync>();
-                    dit->second.async->dev_obj = pin;
-                    dit->second.async->fd = fd;
+                    auto *na = new (std::nothrow) WinUsbAsync();
+                    if (na) {
+                        na->dev_obj = pin;
+                        na->fd = fd;
+                        dit->second.async.reset(na);
+                    }
                 }
                 async = dit->second.async;
             }
@@ -518,7 +521,8 @@ void read_sysfs_descriptors(const std::string &syspath, std::vector<uint8_t> &ou
 {
     out.clear();
     if (syspath.empty()) return;
-    int fd = open((syspath + "/descriptors").c_str(), O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open((syspath + "/descriptors").c_str(), O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return;
     constexpr size_t MAX_DESC = 65536;
     uint8_t buf[4096];
@@ -591,8 +595,9 @@ HANDLE tt_winusb_open(const char *path, DWORD access, DWORD flags)
         char node[512];
         snprintf(node, sizeof node, "%s/dev/bus/usb/%03d/%03d", root.c_str(), bus, devnum);
         int mode = (rd && wr) ? O_RDWR : wr ? O_WRONLY : O_RDONLY;
-        fd = open(node, mode | O_CLOEXEC);
-        if (fd < 0 && wr && !rd) fd = open(node, O_RDWR | O_CLOEXEC);
+        do { fd = open(node, mode | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+        if (fd < 0 && wr && !rd)
+            do { fd = open(node, O_RDWR | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
         if (fd < 0) {
             int e = errno;
             tt_set_last_error((e == EACCES || e == EPERM) ? ERROR_ACCESS_DENIED :
@@ -699,7 +704,11 @@ static WINAPI BOOL tt_WinUsb_Initialize(HANDLE dev, void **iface)
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return FALSE;
     }
-    auto ui = std::make_unique<WinUsbInterface>();
+    std::unique_ptr<WinUsbInterface> ui(new (std::nothrow) WinUsbInterface());
+    if (!ui) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     static uint64_t next_iface_id = 0;
     ui->id = __atomic_add_fetch(&next_iface_id, 1u, __ATOMIC_RELAXED);
     ui->dev_handle = dev;

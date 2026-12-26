@@ -1723,23 +1723,26 @@ static WINAPI DWORD tt_NetWkstaTransportAdd(LPCWSTR servername, DWORD level, LPB
         if (parm_err) *parm_err = 3;
         return ERROR_INVALID_PARAMETER;
     }
+    const DWORD qos = ti->wkti0_quality_of_service;
+    const DWORD vcs = ti->wkti0_number_of_vcs;
+    const DWORD wan_ish = ti->wkti0_wan_ish;
     auto &st = net_state();
     tt::ScopedLock lk(st.mu);
     for (auto &t : st.custom_wksta_transports) {
         if (ieq_u16(t.name, tname)) {
             t.address = std::move(taddr);
-            t.qos = ti->wkti0_quality_of_service;
-            t.vcs = ti->wkti0_number_of_vcs;
-            t.wan_ish = ti->wkti0_wan_ish;
+            t.qos = qos;
+            t.vcs = vcs;
+            t.wan_ish = wan_ish;
             return NERR_Success_;
         }
     }
     NetState::WkstaTransportRec rec;
     rec.name = std::move(tname);
     rec.address = std::move(taddr);
-    rec.qos = ti->wkti0_quality_of_service;
-    rec.vcs = ti->wkti0_number_of_vcs;
-    rec.wan_ish = ti->wkti0_wan_ish;
+    rec.qos = qos;
+    rec.vcs = vcs;
+    rec.wan_ish = wan_ish;
     st.custom_wksta_transports.push_back(std::move(rec));
     return NERR_Success_;
 }
@@ -1814,8 +1817,13 @@ static WINAPI DWORD tt_NetServerGetInfo(LPCWSTR servername, DWORD level, LPBYTE 
         return NERR_Success_;
     }
 
-    std::u16string comp = local_computer_u16();
-    std::u16string empty;
+    std::u16string comp, comment;
+    {
+        auto &st = net_state();
+        tt::ScopedLock lk(st.mu);
+        comp = st.primary_computer_name.empty() ? local_computer_u16() : st.primary_computer_name;
+        comment = st.server_comment;
+    }
     std::u16string upath = u"C:\\Users";
     FlatBuf fb;
     struct SERVER_INFO_103_ : SERVER_INFO_102_ { DWORD sv103_capabilities; };   /* 103: 102 + capabilities (0) */
@@ -1825,7 +1833,7 @@ static WINAPI DWORD tt_NetServerGetInfo(LPCWSTR servername, DWORD level, LPBYTE 
                                 : sizeof(SERVER_INFO_103_);
     fb.reserve_bytes(hdr, 8);
     fb.reserve_str(comp);
-    if (level >= 101) fb.reserve_str(empty);
+    if (level >= 101) fb.reserve_str(comment);
     if (level >= 102) fb.reserve_str(upath);
     if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
 
@@ -1842,7 +1850,7 @@ static WINAPI DWORD tt_NetServerGetInfo(LPCWSTR servername, DWORD level, LPBYTE 
         s->sv101_version_major = TT_WIN_MAJOR;
         s->sv101_version_minor = TT_WIN_MINOR;
         s->sv101_type          = SV_TYPE_LOCAL_BITS_;
-        s->sv101_comment       = fb.put_str(empty);
+        s->sv101_comment       = fb.put_str(comment);
     } else {
         auto *s = (SERVER_INFO_102_ *)p;
         s->sv102_platform_id   = PLATFORM_ID_NT_;
@@ -1850,7 +1858,7 @@ static WINAPI DWORD tt_NetServerGetInfo(LPCWSTR servername, DWORD level, LPBYTE 
         s->sv102_version_major = TT_WIN_MAJOR;
         s->sv102_version_minor = TT_WIN_MINOR;
         s->sv102_type          = SV_TYPE_LOCAL_BITS_;
-        s->sv102_comment       = fb.put_str(empty);
+        s->sv102_comment       = fb.put_str(comment);
         s->sv102_users         = 0xFFFFFFFFu;
         s->sv102_disc          = 15;
         s->sv102_hidden        = FALSE;
@@ -1957,21 +1965,27 @@ static DWORD server_enum_impl(LPCWSTR servername, DWORD level, LPBYTE *bufptr, D
         return NERR_Success_;
     }
 
-    bool match_dom = dom_s.empty() || ieq_u16(dom_s, u"WORKGROUP");
+    std::u16string join_name, comp, comment;
+    {
+        auto &st = net_state();
+        tt::ScopedLock lk(st.mu);
+        join_name = st.join_name;
+        comp = st.primary_computer_name.empty() ? local_computer_u16() : st.primary_computer_name;
+        comment = st.server_comment;
+    }
+    bool match_dom = dom_s.empty() || ieq_u16(dom_s, join_name);
     bool match_type = (servertype == 0xFFFFFFFFu) || ((servertype & SV_TYPE_LOCAL_BITS_) != 0);
-    std::u16string comp = local_computer_u16();
     bool match_first = first_s.empty() || !iless_u16(comp, first_s);
     if (!match_dom || !match_type || !match_first) {
         if (resumehandle) *resumehandle = 0;
         return NERR_Success_;
     }
 
-    std::u16string empty;
     FlatBuf fb;
     size_t hdr = (level == 100) ? sizeof(SERVER_INFO_100_) : sizeof(SERVER_INFO_101_);
     fb.reserve_bytes(hdr, 8);
     fb.reserve_str(comp);
-    if (level == 101) fb.reserve_str(empty);
+    if (level == 101) fb.reserve_str(comment);
     if (prefmaxlen != MAX_PREFERRED_LEN_ && fb.total > prefmaxlen) {
         *totalentries = 1;
         return NERR_BufTooSmall_;
@@ -1989,7 +2003,7 @@ static DWORD server_enum_impl(LPCWSTR servername, DWORD level, LPBYTE *bufptr, D
         s->sv101_version_major = TT_WIN_MAJOR;
         s->sv101_version_minor = TT_WIN_MINOR;
         s->sv101_type          = SV_TYPE_LOCAL_BITS_;
-        s->sv101_comment       = fb.put_str(empty);
+        s->sv101_comment       = fb.put_str(comment);
     }
     *bufptr = fb.base;
     *entriesread = 1;
@@ -3859,6 +3873,9 @@ static WINAPI DWORD tt_NetGroupAdd(LPCWSTR servername, DWORD level, LPBYTE buf, 
         const auto *g1 = (const GROUP_INFO_1_ *)buf;
         if (!read_guest_wstr(g1->grpi1_comment, cmt, 1024)) return ERROR_NOACCESS;
     }
+    DWORD attrs = 0;
+    if (level == 2) attrs = ((const GROUP_INFO_2_ *)buf)->grpi2_attributes;
+    else if (level == 3) attrs = ((const GROUP_INFO_3_ *)buf)->grpi3_attributes;
     auto &st = net_state();
     tt::ScopedLock lk(st.mu);
     st.ensure_init_locked();
@@ -3868,9 +3885,7 @@ static WINAPI DWORD tt_NetGroupAdd(LPCWSTR servername, DWORD level, LPBYTE buf, 
     rec.comment = std::move(cmt);
     rec.rid = st.next_rid++;
     rec.sid = NetState::domain_rid_sid(rec.rid);
-    if (level == 2) rec.attributes = ((const GROUP_INFO_2_ *)buf)->grpi2_attributes;
-    else if (level == 3) rec.attributes = ((const GROUP_INFO_3_ *)buf)->grpi3_attributes;
-    if (!rec.attributes) rec.attributes = 7;
+    rec.attributes = attrs ? attrs : 7;
     st.groups.push_back(std::move(rec));
     return NERR_Success_;
 }
@@ -6322,7 +6337,11 @@ TT_EXPORTS("netapi32", netapi32_api,
     TT_X(I_BrowserQueryEmulatedDomains),
     TT_X(I_BrowserSetNetlogonState),
     TT_X(NetpGetComputerName),
-    TT_X(NetpNetBiosStatusToApiStatus)
+    TT_X(NetpNetBiosStatusToApiStatus),
+    TT_X(NetServerAliasAdd),
+    TT_X(NetServerAliasDel),
+    TT_X(NetServerAliasEnum),
+    TT_X(NetShareDelEx)
 )
 
 /* Forwarder parity tables for netutils.dll and wkscli.dll (same pointers, zero duplicates) */

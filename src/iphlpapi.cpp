@@ -12,6 +12,7 @@
  */
 #include "titania.h"
 #include "util/unwind_undo.h"
+#include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/read_once.h"
 #include "nt_io.h"
@@ -1238,9 +1239,12 @@ void sub_call(mib_sub *s, void *row, int type)
         s->running++;
         running_unwind.held(s);
     }
-    if (s->kind == 3) ((teredo_cb)s->cb)(s->ctx, 0 /* MIB_INVALID_TEREDO_PORT_NUMBER */, type);
-    else if (s->kind == 4) ((hint_cb)s->cb)(s->ctx, ConnectivityHint_{ s->level, 1 /* NetworkConnectivityCostHintUnrestricted */, 0, 0, 0, 0 });
-    else ((mib_cb)s->cb)(s->ctx, row, type);
+    if (tt_code_callable(s->cb)) {
+        tt::AppCall app;
+        if (s->kind == 3) ((teredo_cb)s->cb)(s->ctx, 0 /* MIB_INVALID_TEREDO_PORT_NUMBER */, type);
+        else if (s->kind == 4) ((hint_cb)s->cb)(s->ctx, ConnectivityHint_{ s->level, 1 /* NetworkConnectivityCostHintUnrestricted */, 0, 0, 0, 0 });
+        else ((mib_cb)s->cb)(s->ctx, row, type);
+    }
     tt::ScopedLock l(note_lock);
     done(s);
     running_unwind.end();
@@ -1488,7 +1492,13 @@ void start_monitor()
     /* On the caller's thread: a change after the caller returns is in the socket's queue, whenever the thread gets to run
      * (bug: the thread did this, so a change before it was never reported). Nothing waits for the thread: the caller may
      * hold the loader lock, which a new thread needs. */
-    monitor_start *ms = new monitor_start{ socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE), {}, {}, {} };
+    monitor_start *ms = new (std::nothrow) monitor_start{ socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE), {}, {}, {} };
+    if (!ms) {
+        tt::ScopedLock l(note_lock);
+        monitor_state = 0;
+        pthread_cond_broadcast(&note_cond);
+        return;
+    }
     sockaddr_nl sa = {}; sa.nl_family = AF_NETLINK;
     sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
     bool bound = ms->fd >= 0 && !bind(ms->fd, (sockaddr *)&sa, sizeof sa);
@@ -1533,10 +1543,14 @@ DWORD notify(std::vector<ip_waiter> &w, HANDLE *h, OV_ *ov)
         while (note_gen == g) pthread_cond_wait(&note_cond, &note_lock);
         return NO_ERROR_;
     }
-    if (h && !(*h = notify_handle())) return ERR_NOT_ENOUGH_MEMORY;
+    if (!tt_mem_writable(ov, sizeof *ov) || (h && !tt_mem_writable(h, sizeof *h))) return ERR_INVALID_PARAMETER;
+    if (h) {
+        HANDLE nh = notify_handle();
+        if (!nh) return ERR_NOT_ENOUGH_MEMORY;
+        if (!tt_poke(h, nh)) return ERR_INVALID_PARAMETER;
+    }
     tt_overlapped_start(ov);   /* the event is cleared as the request starts (bug: a set one stayed set) */
-    ov->InternalHigh = 0;
-    __atomic_store_n(&ov->Internal, (ULONG_PTR)0x103, __ATOMIC_RELEASE);
+    tt_ov_store(ov, 0x103, 0);
     {
         tt::ScopedLock l(note_lock);
         __atomic_add_fetch(&ip_waiters_active, 1u, __ATOMIC_SEQ_CST);
@@ -1659,7 +1673,7 @@ void tt_iphlp_thread_gone(uint64_t serial)
 }
 static DWORD subscribe(int kind, ULONG family, void *cb, void *ctx, BOOLEAN initial, HANDLE *out)
 {
-    if (!cb || !out || !tt_mem_writable(out, sizeof *out)) return ERR_INVALID_PARAMETER;
+    if (!cb || !tt_code_callable(cb) || !out || !tt_mem_writable(out, sizeof *out)) return ERR_INVALID_PARAMETER;
     if (family != AF_UNSPEC && family != AF_INET && family != WS_AF_INET6) return ERR_INVALID_PARAMETER;   /* bug: any was taken */
     mib_sub *s = new (std::nothrow) mib_sub{ kind, cb, ctx, family, initial != 0 };
     if (!s) return ERR_NOT_ENOUGH_MEMORY;
@@ -2924,29 +2938,43 @@ typedef struct { sockaddr_in6 *src, *dst; } IN6_PAIR;
 static WINAPI DWORD tt_CreateSortedAddressPairs(const void *srcs, ULONG nsrc, const sockaddr_in6 *dsts, ULONG ndst, ULONG opts, IN6_PAIR **pairs, ULONG *count)
 {
     if (!dsts || !ndst || !pairs || !count || srcs || nsrc || opts) return ERR_INVALID_PARAMETER;
-    for (ULONG k = 0; k < ndst; k++) if (dsts[k].sin6_family != WS_AF_INET6) return ERR_INVALID_PARAMETER;
-    size_t need = ndst * (sizeof(IN6_PAIR) + 2 * sizeof(sockaddr_in6));
+    if (!tt_mem_writable(pairs, sizeof *pairs) || !tt_mem_writable(count, sizeof *count)) return ERR_INVALID_PARAMETER;
+    size_t in_bytes = 0, need = 0, ord_bytes = 0;
+    if (!tt::checked_mul((size_t)ndst, sizeof(sockaddr_in6), &in_bytes) || !tt_mem_readable(dsts, in_bytes))
+        return ERR_INVALID_PARAMETER;
+    if (!tt::checked_mul((size_t)ndst, sizeof(IN6_PAIR) + 2 * sizeof(sockaddr_in6), &need) ||
+        !tt::checked_mul((size_t)ndst, sizeof(std::pair<int, ULONG>), &ord_bytes))
+        return ERR_NOT_ENOUGH_MEMORY;
     char *mem = (char *)calloc(1, need);
     if (!mem) return ERR_NOT_ENOUGH_MEMORY;
+    auto *order = (std::pair<int, ULONG> *)malloc(ord_bytes);
+    if (!order) { free(mem); return ERR_NOT_ENOUGH_MEMORY; }
     IN6_PAIR *p = (IN6_PAIR *)mem;
     sockaddr_in6 *addrs = (sockaddr_in6 *)(p + ndst);
-    std::vector<std::pair<int, ULONG>> order;
     for (ULONG k = 0; k < ndst; k++) {
-        sockaddr_in6 d = dsts[k]; d.sin6_family = AF_INET6; if (!d.sin6_port) d.sin6_port = htons(9);
+        sockaddr_in6 *t = &addrs[2 * k + 1];
+        if (!tt_peek_copy(t, &dsts[k], sizeof *t) || t->sin6_family != WS_AF_INET6) {
+            free(order);
+            free(mem);
+            return ERR_INVALID_PARAMETER;
+        }
+    }
+    for (ULONG k = 0; k < ndst; k++) {
+        sockaddr_in6 *s = &addrs[2 * k], *t = &addrs[2 * k + 1];
+        sockaddr_in6 d = *t; d.sin6_family = AF_INET6; if (!d.sin6_port) d.sin6_port = htons(9);
         sockaddr_in6 loc = {}; socklen_t ll = sizeof loc;
         int u = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
         bool ok = u >= 0 && !connect(u, (sockaddr *)&d, sizeof d) && !getsockname(u, (sockaddr *)&loc, &ll);
         if (u >= 0) close(u);
-        sockaddr_in6 *s = &addrs[2 * k], *t = &addrs[2 * k + 1];
-        *t = dsts[k];
         if (ok) { *s = loc; s->sin6_family = WS_AF_INET6; s->sin6_port = 0; }
         else s->sin6_family = WS_AF_INET6;
-        order.push_back({ ok ? 0 : 1, k });
+        order[k] = { ok ? 0 : 1, k };
     }
-    std::stable_sort(order.begin(), order.end(), [](const std::pair<int, ULONG> &a, const std::pair<int, ULONG> &b) { return a.first < b.first; });
+    std::stable_sort(order, order + ndst, [](const std::pair<int, ULONG> &a, const std::pair<int, ULONG> &b) { return a.first < b.first; });
     for (ULONG k = 0; k < ndst; k++) { p[k].src = &addrs[2 * order[k].second]; p[k].dst = &addrs[2 * order[k].second + 1]; }
+    free(order);
     mib_track(mem);
-    *pairs = p; *count = ndst;
+    if (!tt_poke(pairs, p) || !tt_poke(count, ndst)) { tt_FreeMibTable(mem); return ERR_INVALID_PARAMETER; }
     return NO_ERROR_;
 }
 
@@ -3497,27 +3525,34 @@ static WINAPI BOOL tt_GetRTTAndHopCount(DWORD dst, ULONG *hops, ULONG max_hops, 
  * SetPerTcpConnectionEStats */
 static bool tcp_conn_exists(const BYTE *row, bool v6)
 {
-    if (!row) return false;
+    const size_t row_sz = v6 ? 52u : 20u;
+    BYTE snap[52];
+    if (!row || !tt_peek_copy(snap, row, row_sz)) return false;
     std::vector<conn> all = connections(true, v6, false);
     for (const conn &c : all) {
         uint32_t lp, rp;
-        if (v6) { memcpy(&lp, row + 24, 4); memcpy(&rp, row + 48, 4); }   /* MIB_TCP6ROW: state, local addr, scope, port, remote addr, scope, port */
-        else { memcpy(&lp, row + 8, 4); memcpy(&rp, row + 16, 4); }
-        bool same = v6 ? !memcmp(c.laddr, row + 4, 16) && c.lport == lp && !memcmp(c.raddr, row + 28, 16) && c.rport == rp
-                       : !memcmp(c.laddr, row + 4, 4) && c.lport == lp && !memcmp(c.raddr, row + 12, 4) && c.rport == rp;
+        if (v6) { memcpy(&lp, snap + 24, 4); memcpy(&rp, snap + 48, 4); }   /* MIB_TCP6ROW: state, local addr, scope, port, remote addr, scope, port */
+        else { memcpy(&lp, snap + 8, 4); memcpy(&rp, snap + 16, 4); }
+        bool same = v6 ? !memcmp(c.laddr, snap + 4, 16) && c.lport == lp && !memcmp(c.raddr, snap + 28, 16) && c.rport == rp
+                       : !memcmp(c.laddr, snap + 4, 4) && c.lport == lp && !memcmp(c.raddr, snap + 12, 4) && c.rport == rp;
         if (same) return true;
     }
     return false;
 }
 static DWORD estats_get(const BYTE *row, bool v6, int type, BYTE *rw, ULONG rwv, ULONG rws, BYTE *ros, ULONG rosv, ULONG ross, BYTE *rod, ULONG rodv, ULONG rods)
 {
-    if (!row || type < 0 || type > 8) return ERR_INVALID_PARAMETER;
+    const size_t row_sz = v6 ? 52u : 20u;
+    if (!row || !tt_mem_readable(row, row_sz) || type < 0 || type > 8) return ERR_INVALID_PARAMETER;
     tt_set_last_error(0);
     if ((rw && rwv) || (ros && rosv) || (rod && rodv)) return ERR_INVALID_PARAMETER;   /* the version must be 0 */
+    if ((rw && rws && !tt_mem_writable(rw, rws)) ||
+        (ros && ross && !tt_mem_writable(ros, ross)) ||
+        (rod && rods && !tt_mem_writable(rod, rods)))
+        return ERR_INVALID_PARAMETER;
     if (!tcp_conn_exists(row, v6)) return ERR_NOT_FOUND;
-    if (rw) memset(rw, 0, rws);
-    if (ros) memset(ros, 0, ross);
-    if (rod) memset(rod, 0, rods);
+    if (rw && rws) tt_poke_zero(rw, rws);
+    if (ros && ross) tt_poke_zero(ros, ross);
+    if (rod && rods) tt_poke_zero(rod, rods);
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_GetPerTcpConnectionEStats(const BYTE *row, int type, BYTE *rw, ULONG rwv, ULONG rws, BYTE *ros, ULONG rosv, ULONG ross, BYTE *rod, ULONG rodv, ULONG rods)
@@ -5346,7 +5381,7 @@ static bool iph26_cancel_notify(HANDLE h)
 static WINAPI DWORD tt_NotifyCompartmentChange(void (WINAPI *cb)(void *, void *, DWORD), void *ctx, BOOL init, HANDLE *nh)
 {
     (void)ctx; (void)init;
-    if (!cb || !nh || !tt_mem_writable(nh, sizeof *nh)) return ERR_INVALID_PARAMETER;
+    if (!cb || !tt_code_callable((const void *)cb) || !nh || !tt_mem_writable(nh, sizeof *nh)) return ERR_INVALID_PARAMETER;
     *nh = nullptr;
     tt::ScopedLock l(g_iphlp_extra_lock);
     if (!g_comp_notify_handles) g_comp_notify_handles = new (std::nothrow) std::set<uintptr_t>;
@@ -5379,7 +5414,7 @@ static WINAPI DWORD tt_CaptureInterfaceHardwareCrossTimestamp(const uint64_t *lu
 static WINAPI DWORD tt_RegisterInterfaceTimestampConfigChange(void (WINAPI *cb)(void *), void *ctx, HANDLE *nh)
 {
     (void)ctx;
-    if (!cb || !nh || !tt_mem_writable(nh, sizeof *nh)) return ERR_INVALID_PARAMETER;
+    if (!cb || !tt_code_callable((const void *)cb) || !nh || !tt_mem_writable(nh, sizeof *nh)) return ERR_INVALID_PARAMETER;
     *nh = nullptr;
     tt::ScopedLock l(g_iphlp_extra_lock);
     if (!g_ts_notify_handles) g_ts_notify_handles = new (std::nothrow) std::set<uintptr_t>;
@@ -5559,8 +5594,9 @@ static WINAPI DWORD tt_GetFlVirtualInterfaceTable(USHORT family, void **tbl)
 {
     if (!family_arg(family) || !tbl || !tt_mem_writable(tbl, sizeof *tbl)) return ERR_INVALID_PARAMETER;
     *tbl = nullptr;
-    DWORD *out = (DWORD *)tt_heap_alloc(16, true);
+    DWORD *out = (DWORD *)calloc(1, 16);
     if (!out) return ERROR_NOT_ENOUGH_MEMORY;
+    mib_track(out);
     *tbl = out;
     return NO_ERROR_;
 }

@@ -119,7 +119,7 @@ inline void put16(uint8_t *p, WORD v) { memcpy(p, &v, 2); }
 inline void put32(uint8_t *p, DWORD v) { memcpy(p, &v, 4); }
 
 struct nt_apc { void (WINAPI *fn)(void *, void *, ULONG); void *ctx, *io; };
-WINAPI void nt_apc_tramp(ULONG_PTR a) { nt_apc *p = (nt_apc *)a; p->fn(p->ctx, p->io, 0); free(p); }
+WINAPI void nt_apc_tramp(ULONG_PTR a) { nt_apc p = *(nt_apc *)a; free((void *)a); p.fn(p.ctx, p.io, 0); }
 /* a pending request ends (any thread, no TEB access); sync_success: it succeeded at once (no packet for a handle with
  * FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) */
 void xusb_clear_busy(tt_object *o, bool busy)
@@ -497,7 +497,8 @@ HANDLE tt_xusb_open(const char *path, DWORD access, DWORD flags)
     }
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-    tt_xusbh *h = new tt_xusbh();
+    tt_xusbh *h = new (std::nothrow) tt_xusbh();
+    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     h->joy = joy;
     h->rd = access & (GENERIC_READ | GENERIC_ALL | 1);
     h->wr = access & (GENERIC_WRITE | GENERIC_ALL | 2);

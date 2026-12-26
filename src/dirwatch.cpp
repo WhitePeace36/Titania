@@ -604,14 +604,14 @@ static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bo
 }
 
 struct apc_args { dw_cb cb; DWORD err, bytes; OVERLAPPED_ *ov; };
-static WINAPI void apc_tramp(ULONG_PTR p) { apc_args *a = (apc_args *)p; a->cb(a->err, a->bytes, a->ov); free(a); }
+static WINAPI void apc_tramp(ULONG_PTR p) { apc_args a = *(apc_args *)p; free((void *)p); a.cb(a.err, a.bytes, a.ov); }
 
 struct nt_io_apc_args { void (WINAPI *apc)(void *, void *, ULONG); void *ctx; void *iosb; };
 static WINAPI void nt_io_apc_tramp(ULONG_PTR p)
 {
-    nt_io_apc_args *a = (nt_io_apc_args *)p;
-    a->apc(a->ctx, a->iosb, 0);
-    free(a);
+    nt_io_apc_args a = *(nt_io_apc_args *)p;
+    free((void *)p);
+    a.apc(a.ctx, a.iosb, 0);
 }
 
 /* detach one request under dw_lock; guest buffer copies & completions run outside dw_lock via complete_unlocked */
@@ -1242,10 +1242,18 @@ static bool start()
     tt::ScopedLock l(start_lock);
     if (started) return true;
     if (ep < 0) {
-        ep = epoll_create1(EPOLL_CLOEXEC);
-        wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        int new_ep = epoll_create1(EPOLL_CLOEXEC);
+        if (new_ep < 0) return false;
+        int new_wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (new_wake < 0) { close(new_ep); return false; }
         epoll_event e = {}; e.events = EPOLLIN;
-        epoll_ctl(ep, EPOLL_CTL_ADD, wake_fd, &e);
+        if (epoll_ctl(new_ep, EPOLL_CTL_ADD, new_wake, &e) != 0) {
+            close(new_wake);
+            close(new_ep);
+            return false;
+        }
+        ep = new_ep;
+        wake_fd = new_wake;
     }
     pthread_t t; pthread_attr_t a; pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
@@ -1737,7 +1745,11 @@ static WINAPI HANDLE tt_FindFirstChangeNotificationW(const WCHAR *path, BOOL sub
     HANDLE bad = (HANDLE)(LONG_PTR)-1;
     if (!path) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return bad; }
     if (!filter) { tt_set_last_error(ERROR_INVALID_PARAMETER); return bad; }
-    tt::U8 p(path);
+    size_t plen = 0;
+    if (!tt_safe_cwcsnlen(path, 32768, &plen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return bad; }
+    std::u16string wcopy(plen, 0);
+    if (plen && !tt_peek_copy(wcopy.data(), path, plen * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return bad; }
+    tt::U8 p((const WCHAR *)wcopy.c_str());
     char *up = tt_win_to_unix(p.c_str());
     struct stat st;
     if (!up || stat(up, &st)) {
@@ -1778,7 +1790,11 @@ static WINAPI HANDLE tt_FindFirstChangeNotificationW(const WCHAR *path, BOOL sub
 static WINAPI HANDLE tt_FindFirstChangeNotificationA(const char *path, BOOL subtree, DWORD filter)
 {
     if (!path) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return (HANDLE)(LONG_PTR)-1; }
-    tt::A16 w(path);
+    size_t plen = 0;
+    if (!tt_safe_cstrnlen(path, 32768, &plen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (HANDLE)(LONG_PTR)-1; }
+    std::string acopy(plen, '\0');
+    if (plen && !tt_peek_copy(acopy.data(), path, plen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (HANDLE)(LONG_PTR)-1; }
+    tt::A16 w(acopy.c_str());
     return tt_FindFirstChangeNotificationW(w.c_str(), subtree, filter);
 }
 static WINAPI BOOL tt_FindNextChangeNotification(HANDLE h)

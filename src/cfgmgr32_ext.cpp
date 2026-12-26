@@ -27,6 +27,7 @@
 #include "titania.h"
 #include "util/nosuspend.h"
 #include "util/unwind_undo.h"
+#include "util/code_ptr.h"
 #include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -3626,7 +3627,7 @@ static void WINAPI dq_worker_cb(void *tp_instance, void *data)
         act.Data.DeviceObject.pszObjectId = (const WCHAR *)obj.id.c_str();
         act.Data.DeviceObject.cPropertyCount = plen;
         act.Data.DeviceObject.pProperties = props;
-        {
+        if (tt_code_callable((const void *)ctx->callback)) {
             tt::AppCall ac;
             ctx->callback((HANDLE)ctx, ctx->user_data, &act);
         }
@@ -3647,7 +3648,7 @@ static void WINAPI dq_worker_cb(void *tp_instance, void *data)
         closed = (ctx->state == DQ_STATE_CLOSED);
         if (!closed) ctx->state = DQ_STATE_ENUM_COMPLETE;
     }
-    if (!closed) {
+    if (!closed && tt_code_callable((const void *)ctx->callback)) {
         DEV_QUERY_RESULT_ACTION_DATA_ act{};
         act.Action = DQ_ACTION_STATE_CHANGE;
         act.Data.State = DQ_STATE_ENUM_COMPLETE;
@@ -3678,11 +3679,13 @@ static void WINAPI dq_worker_cb(void *tp_instance, void *data)
                 return;
             }
         }
-        DEV_QUERY_RESULT_ACTION_DATA_ act{};
-        act.Action = DQ_ACTION_STATE_CHANGE;
-        act.Data.State = DQ_STATE_CLOSED;
-        tt::AppCall ac;
-        ctx->callback((HANDLE)ctx, ctx->user_data, &act);
+        if (tt_code_callable((const void *)ctx->callback)) {
+            DEV_QUERY_RESULT_ACTION_DATA_ act{};
+            act.Action = DQ_ACTION_STATE_CHANGE;
+            act.Data.State = DQ_STATE_CLOSED;
+            tt::AppCall ac;
+            ctx->callback((HANDLE)ctx, ctx->user_data, &act);
+        }
     }
 }
 
@@ -3694,7 +3697,7 @@ static void WINAPI dq_close_notify_cb(void *tp_instance, void *data)
     DEV_QUERY_RESULT_ACTION_DATA_ act{};
     act.Action = DQ_ACTION_STATE_CHANGE;
     act.Data.State = DQ_STATE_CLOSED;
-    {
+    if (tt_code_callable((const void *)ctx->callback)) {
         tt::AppCall ac;
         ctx->callback((HANDLE)ctx, ctx->user_data, &act);
     }
@@ -3711,7 +3714,7 @@ static HRESULT create_object_query_impl(DWORD type, const std::vector<std::u16st
 {
     if (!devquery || !tt_mem_writable(devquery, sizeof(*devquery))) return E_INVALIDARG;
     *devquery = nullptr;
-    if (!callback || (flags & ~DQ_FLAG_VALID_QUERY) || (!!props_len != !!props) ||
+    if (!callback || !tt_code_callable((const void *)callback) || (flags & ~DQ_FLAG_VALID_QUERY) || (!!props_len != !!props) ||
         (!!filters_len != !!filters) || (!!params_len != !!params) ||
         (props_len && (flags & DQ_FLAG_ALL_PROPERTIES)))
         return E_INVALIDARG;
@@ -3883,6 +3886,7 @@ static WINAPI HRESULT tt_SwDeviceCreate(const WCHAR *enumerator, const WCHAR *pa
     if (!enumerator || !probe_read_wstr(enumerator, 256, en) || en.empty()) return E_INVALIDARG;
     if (!parent_id || !probe_read_wstr(parent_id, 512, par) || par.empty()) return E_INVALIDARG;
     if (!create_info || !tt_mem_readable(create_info, sizeof(ULONG))) return E_INVALIDARG;
+    if (callback && !tt_code_callable(callback)) return E_INVALIDARG;
     std::vector<StoredDevProp> staged;
     if (!stage_dev_props_from_guest(prop_count, props, staged)) return E_INVALIDARG;
 
@@ -3907,8 +3911,9 @@ static WINAPI HRESULT tt_SwDeviceCreate(const WCHAR *enumerator, const WCHAR *pa
         }
     }
     *out_handle = h;
-    if (callback) {
+    if (callback && tt_code_callable(callback)) {
         typedef void (WINAPI *sw_cb_t)(HANDLE, HRESULT, void *, const WCHAR *);
+        tt::AppCall ac;
         ((sw_cb_t)callback)(h, S_OK, context, (const WCHAR *)e.instance_id.c_str());
     }
     return S_OK;

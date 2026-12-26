@@ -471,6 +471,62 @@ public:
     HRESULT WINAPI SetDestinationAddresses(UINT n, void *list, VARIANT_BOOL) override { if (n && !list) return E_POINTER; return S_OK; }
 };
 
+/* Safe IEnumConnections over pinned SinkBox entries: no guest COM calls in ctor,
+ * and every guest AddRef/Release is probed and wrapped in tt::AppCall. */
+struct ConnSnapEnum final : tt::Com<ConnSnapEnum, IEnumBase<CONNECTDATA_>> {
+    struct Entry { SinkBox *box; DWORD cookie; };
+    std::vector<Entry> items;
+    ULONG at = 0;
+    ConnSnapEnum() = default;
+    ~ConnSnapEnum()
+    {
+        for (const Entry &e : items) e.box->unpin();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &i, void **out) override { return this->qi(i, out, { &IID_IEnumConnections_nlm }); }
+    HRESULT WINAPI Next(ULONG n, CONNECTDATA_ *out, ULONG *got) override
+    {
+        if (!out) return E_POINTER;
+        if (n != 1 && !got) return E_INVALIDARG;
+        const ULONG left = (ULONG)items.size() - at, todo = n < left ? n : left;
+        if (!tt_probe_write_array(out, todo, sizeof(CONNECTDATA_)) || (got && !tt_mem_writable(got, sizeof *got)))
+            return E_POINTER;
+        struct Rollback { const std::vector<Entry> *items; ULONG base; ULONG count; } rb{ &items, at, 0 };
+        tt::UnwindUndo undo(&rb, [](void *p) {
+            auto *r = static_cast<Rollback *>(p);
+            for (ULONG j = 0; j < r->count; j++) tt::com_release_safe((*r->items)[r->base + j].box->p);
+        }, false);
+        for (ULONG k = 0; k < todo; k++) {
+            const Entry &e = items[at + k];
+            if (!tt::com_addref_safe(e.box->p)) {
+                undo.end();
+                for (ULONG j = 0; j < rb.count; j++) tt::com_release_safe(items[at + j].box->p);
+                if (got) { ULONG zero = 0; memcpy(got, &zero, sizeof zero); }
+                return (HRESULT)0x8000FFFF /* E_UNEXPECTED */;
+            }
+            CONNECTDATA_ cd{ e.box->p, e.cookie };
+            memcpy((void *)(out + k), &cd, sizeof(cd));
+            rb.count++;
+        }
+        undo.end();
+        at += rb.count;
+        if (got) memcpy(got, &rb.count, sizeof rb.count);
+        return rb.count == n ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG n) override { ULONG left = (ULONG)items.size() - at; at += n < left ? n : left; return n <= left ? S_OK : S_FALSE; }
+    HRESULT WINAPI Reset() override { at = 0; return S_OK; }
+    HRESULT WINAPI Clone(IEnumBase<CONNECTDATA_> **out) override
+    {
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        auto *c = new (std::nothrow) ConnSnapEnum();
+        if (!c) return E_OUTOFMEMORY;
+        c->items.reserve(items.size());
+        for (const Entry &e : items) { e.box->pin(); c->items.push_back(e); }
+        c->at = at;
+        *out = c;
+        return S_OK;
+    }
+};
+
 class Container;
 class Point final : public IConnectionPoint {
     tt::IUnknown *outer_; int kind_;
@@ -550,19 +606,15 @@ public:
     }
     HRESULT WINAPI EnumConnections(tt::IUnknown **out) override
     {
-        if (!out) return E_POINTER;
-        std::vector<SinkBox *> boxes;
-        std::vector<DWORD> cookies;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        auto *en = new (std::nothrow) ConnSnapEnum();
+        if (!en) return E_OUTOFMEMORY;
         {
             tt::ScopedLock l(ev_lock);
-            for (const sink &k : sinks) if (k.kind == kind_) { k.box->pin(); boxes.push_back(k.box); cookies.push_back(k.cookie); }
+            for (const sink &k : sinks) if (k.kind == kind_) { k.box->pin(); en->items.push_back({ k.box, k.cookie }); }
         }
-        std::vector<CONNECTDATA_> v;
-        v.reserve(boxes.size());
-        for (size_t i = 0; i < boxes.size(); i++) v.push_back({ boxes[i]->p, cookies[i] });
-        *out = new (std::nothrow) SnapEnum<CONNECTDATA_>(v, &IID_IEnumConnections_nlm);
-        for (SinkBox *b : boxes) b->unpin();
-        return *out ? S_OK : E_OUTOFMEMORY;
+        *out = en;
+        return S_OK;
     }
 };
 class Container final : public IConnectionPointContainer {
