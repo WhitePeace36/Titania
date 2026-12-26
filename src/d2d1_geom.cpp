@@ -1420,7 +1420,7 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
             if (!closed && error == S_OK) error = E_OUTOFMEMORY;
             return;
         }
-        for (UINT32 off = 0; off < n; off += chunk_cap) {
+        for (UINT32 off = 0; off < n; ) {
             UINT32 k = (n - off < chunk_cap) ? (n - off) : chunk_cap;
             if (!tmp.read(pts + off, k)) {
                 FLock l(factory);
@@ -1430,6 +1430,7 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
             FLock l(factory);
             if (!check_open()) return;
             for (UINT32 i = 0; i < k; i++) { fig().pts.push_back({ tmp.p[i].x, tmp.p[i].y }); fig().segs.push_back(SEG_LINE | flag()); segments++; }
+            off += k;
         }
     }
     void WINAPI AddBeziers(const D2D1_BEZIER_SEGMENT *b, UINT32 n) override
@@ -1453,7 +1454,7 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
             if (!closed && error == S_OK) error = E_OUTOFMEMORY;
             return;
         }
-        for (UINT32 off = 0; off < n; off += chunk_cap) {
+        for (UINT32 off = 0; off < n; ) {
             UINT32 k = (n - off < chunk_cap) ? (n - off) : chunk_cap;
             if (!tmp.read(b + off, k)) {
                 FLock l(factory);
@@ -1463,6 +1464,7 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
             FLock l(factory);
             if (!check_open()) return;
             for (UINT32 i = 0; i < k; i++) add_bezier_locked(tmp.p[i]);
+            off += k;
         }
     }
     void WINAPI EndFigure(UINT32 end) override
@@ -1497,7 +1499,7 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
             if (!closed && error == S_OK) error = E_OUTOFMEMORY;
             return;
         }
-        for (UINT32 off = 0; off < n; off += chunk_cap) {
+        for (UINT32 off = 0; off < n; ) {
             UINT32 k = (n - off < chunk_cap) ? (n - off) : chunk_cap;
             if (!tmp.read(q + off, k)) {
                 FLock l(factory);
@@ -1512,6 +1514,7 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
                 D2D1_BEZIER_SEGMENT b = { { c1.x, c1.y }, { c2.x, c2.y }, { p2.x, p2.y } };
                 add_bezier_locked(b);
             }
+            off += k;
         }
     }
     void WINAPI AddQuadraticBezier(const D2D1_QUADRATIC_BEZIER_SEGMENT *q) override { AddQuadraticBeziers(q, 1); }
