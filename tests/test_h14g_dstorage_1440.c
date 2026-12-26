@@ -362,7 +362,7 @@ typedef struct {
 static DWORD WINAPI unhang_thread(void *arg)
 {
     UnhangArgs *a = (UnhangArgs *)arg;
-    if (WaitForSingleObject(a->stop_ev, 450) == WAIT_TIMEOUT) {
+    if (WaitForSingleObject(a->stop_ev, 1000) == WAIT_TIMEOUT) {
         a->fence->hang_gpu = 0;
         a->fence->completed_val = 999;
         if (a->fence->last_ev) SetEvent(a->fence->last_ev);
@@ -639,7 +639,7 @@ static void test_dstorage(void)
         IDStorageQueue2_ *q = NULL;
         IDStorageStatusArray_ *sa = NULL;
         fac->lpVtbl->CreateQueue(fac, &qd, &IID_IDStorageQueue2_, (void **)&q);
-        fac->lpVtbl->CreateStatusArray(fac, 3, "tmo", &IID_IDStorageStatusArray_, (void **)&sa);
+        fac->lpVtbl->CreateStatusArray(fac, 5, "tmo", &IID_IDStorageStatusArray_, (void **)&sa);
         if (q && sa) {
             HANDLE stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
             UnhangArgs ua = { &fe, stop_ev };
@@ -677,7 +677,33 @@ static void test_dstorage(void)
                   "H14G-6b reused staging/ca while GPU in flight (maps %d->%d, resets %ld->%ld)",
                   maps_before, stg.map_calls, (long)resets_before, (long)ca.reset_calls);
 
-            /* Now complete GPU fence -> upload #3 succeeds */
+            /* Stale auto-reset signal regression (R1 review): finish only upload #1 (val=1) and leave ev_ signaled
+             * while keeping hang_gpu=1; upload #3 submits val=2 and MUST NOT treat the stale signal as S_OK! */
+            fe.completed_val = 1;
+            if (fe.last_ev) SetEvent(fe.last_ev);
+            q->lpVtbl->EnqueueRequest(q, &req);
+            q->lpVtbl->EnqueueStatus(q, sa, 2);
+            q->lpVtbl->Submit(q);
+            wait_status(sa, 2);
+            HRESULT hr2 = sa->lpVtbl->GetHResult(sa, 2);
+            CHECK(hr2 == HRESULT_FROM_WIN32(ERROR_TIMEOUT),
+                  "H14G-6b stale signal upload 3 hr=0x%08lx (want ERROR_TIMEOUT)", (unsigned long)hr2);
+
+            maps_before = stg.map_calls;
+            resets_before = ca.reset_calls;
+            /* Upload #4 while fence is still 1 < 2: must STILL refuse to reuse staging_/ca_ */
+            q->lpVtbl->EnqueueRequest(q, &req);
+            q->lpVtbl->EnqueueStatus(q, sa, 3);
+            q->lpVtbl->Submit(q);
+            wait_status(sa, 3);
+            HRESULT hr3 = sa->lpVtbl->GetHResult(sa, 3);
+            CHECK(hr3 == HRESULT_FROM_WIN32(ERROR_TIMEOUT),
+                  "H14G-6b post-stale upload 4 hr=0x%08lx (want ERROR_TIMEOUT)", (unsigned long)hr3);
+            CHECK(stg.map_calls == maps_before && ca.reset_calls == resets_before,
+                  "H14G-6b stale signal allowed staging/ca reuse (maps %d->%d, resets %ld->%ld)",
+                  maps_before, stg.map_calls, (long)resets_before, (long)ca.reset_calls);
+
+            /* Now complete GPU fence -> upload #5 succeeds */
             fe.hang_gpu = 0;
             fe.completed_val = 999;
             if (fe.last_ev) SetEvent(fe.last_ev);
@@ -686,11 +712,11 @@ static void test_dstorage(void)
             CloseHandle(stop_ev);
 
             q->lpVtbl->EnqueueRequest(q, &req);
-            q->lpVtbl->EnqueueStatus(q, sa, 2);
+            q->lpVtbl->EnqueueStatus(q, sa, 4);
             q->lpVtbl->Submit(q);
-            wait_status(sa, 2);
-            CHECK(sa->lpVtbl->GetHResult(sa, 2) == S_OK, "H14G-6b upload 3 after GPU recovery hr=0x%08lx",
-                  (unsigned long)sa->lpVtbl->GetHResult(sa, 2));
+            wait_status(sa, 4);
+            CHECK(sa->lpVtbl->GetHResult(sa, 4) == S_OK, "H14G-6b upload 5 after GPU recovery hr=0x%08lx",
+                  (unsigned long)sa->lpVtbl->GetHResult(sa, 4));
         }
         if (sa) sa->lpVtbl->Release(sa);
         if (q) { q->lpVtbl->Close(q); q->lpVtbl->Release(q); }

@@ -1363,11 +1363,21 @@ class DsD3D12Uploader {
         HRESULT hr;
         { tt::AppCall app; hr = f_ev(fence_, fence_val_, ev_); }
         if (hr < 0) return hr;
-        DWORD wr = k32().WaitForSingleObject(ev_, gpu_wait_ms());
-        if (wr != 0u /* WAIT_OBJECT_0 */)
-            return hr_from_win32(wr == 0x00000102u ? 1460u /* ERROR_TIMEOUT */ : 6u /* ERROR_INVALID_HANDLE */);
-        completed_val_ = fence_val_;
-        return S_OK;
+        struct timespec ts = {};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        const uint64_t deadline = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec +
+                                  (uint64_t)gpu_wait_ms() * 1000000ull;
+        for (;;) {
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+            if (now >= deadline) return hr_from_win32(1460u /* ERROR_TIMEOUT */);
+            uint64_t rem_ms = (deadline - now + 999999ull) / 1000000ull;
+            DWORD wr = k32().WaitForSingleObject(ev_, rem_ms > 0x7FFFFFFFull ? 0x7FFFFFFFu : (DWORD)rem_ms);
+            if (wr != 0u /* WAIT_OBJECT_0 */)
+                return hr_from_win32(wr == 0x00000102u ? 1460u /* ERROR_TIMEOUT */ : 6u /* ERROR_INVALID_HANDLE */);
+            { tt::AppCall app; cur = f_done(fence_); }
+            if (cur >= fence_val_) { completed_val_ = cur; return S_OK; }
+        }
     }
 
     HRESULT submit_and_wait()
