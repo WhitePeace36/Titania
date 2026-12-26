@@ -469,16 +469,16 @@ bool read_bstr_u8(BSTR b, std::string *out, bool wipe = false)
 {
     out->clear();
     if (!b) return true;
-    size_t len = 0;
-    if (!tt_peek_len(b, &len)) return false;
-    std::u16string w(len, 0);
-    if (len && !tt_peek_copy(&w[0], b, len * sizeof(WCHAR))) {
-        if (wipe) tt_wipe(w);
-        return false;
-    }
-    *out = tt_u16_to_utf8(w);
-    if (wipe) tt_wipe(w);
-    return true;
+    size_t len = 0, bytes = 0;
+    if (!tt_peek_len(b, &len) || __builtin_mul_overflow(len, sizeof(WCHAR), &bytes)) return false;
+    if (!len) return true;
+    WCHAR *tmp = (WCHAR *)malloc(bytes);
+    if (!tmp) return false;
+    bool ok = tt_peek_copy(tmp, b, bytes);
+    if (ok) *out = tt_u16_to_utf8(tmp, len);
+    if (wipe) explicit_bzero(tmp, bytes);
+    free(tmp);
+    return ok;
 }
 /* a VARIANT that names a string (VT_BSTR, by reference too); empty for VT_EMPTY / VT_NULL */
 bool var_str(const VARIANT &v, std::string *s)
@@ -1439,9 +1439,10 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
         default: return E_INVALIDARG;
         }
         IDispatch *item = nullptr;
+        Node *n = nullptr;
         {
             tt::ScopedLock l(tree_lock);
-            Node *n = node_new(name);
+            n = node_new(name);
             if (!n) return E_OUTOFMEMORY;
             if (sched) {
                 Node *s = find(n, sched, true);
@@ -1453,9 +1454,9 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
             if (!trigs) { node_unref(n); return E_OUTOFMEMORY; }
             insert(trigs, n);
             item = wrap_trigger(n);
+            if (!item) { detach(n); return E_OUTOFMEMORY; }
         }
-        if (!item) return E_OUTOFMEMORY;
-        if (!tt_poke(out, item)) { item->Release(); return E_POINTER; }
+        if (!tt_poke(out, item)) { { tt::ScopedLock l(tree_lock); detach(n); } item->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Remove(VARIANT index) override
@@ -1566,6 +1567,7 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
         const char *name = type == ACTION_EXEC ? "Exec" : type == ACTION_COM ? "ComHandler" : type == ACTION_EMAIL ? "SendEmail" : type == ACTION_MESSAGE ? "ShowMessage" : nullptr;
         if (!name) return E_INVALIDARG;
         IDispatch *item = nullptr;
+        Node *n = nullptr;
         bool too_many = false;
         {
             tt::ScopedLock l(tree_lock);
@@ -1574,15 +1576,15 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
             if (list->kids.size() >= 32) {
                 too_many = true;
             } else {
-                Node *n = node_new(name);
+                n = node_new(name);
                 if (!n) return E_OUTOFMEMORY;
                 list->kids.push_back(n); n->parent = list;
                 item = wrap_action(n);
+                if (!item) { detach(n); return E_OUTOFMEMORY; }
             }
         }
         if (too_many) return (HRESULT)0x8004131D;   /* SCHED_E_TOO_MANY_NODES */
-        if (!item) return E_OUTOFMEMORY;
-        if (!tt_poke(out, item)) { item->Release(); return E_POINTER; }
+        if (!tt_poke(out, item)) { { tt::ScopedLock l(tree_lock); detach(n); } item->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Remove(VARIANT index) override

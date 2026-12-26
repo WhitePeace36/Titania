@@ -371,7 +371,7 @@ static void test_uia_patterns(void)
                     void *arr = (void *)(ULONG_PTR)0xdead;
                     int cnt = -1;
                     hr = ((ext_arr_fn)svt[10])(sty, &arr, &cnt);
-                    CHK(FAILED(hr) || (arr == NULL && cnt == 0), "StylesPattern bad BSTR safe hr=0x%08lx", (unsigned long)hr);
+                    CHK(hr == E_FAIL && arr == NULL && cnt == 0, "StylesPattern bad BSTR safe -> E_FAIL (hr=0x%08lx)", (unsigned long)hr);
                     IUnknown_Release(sty);
                 }
                 /* GridPattern::GetItem post-AppCall read-only *out */
@@ -558,6 +558,7 @@ static void *g_script_res_page = NULL;
 typedef struct { void **vtbl; LONG refs; } ProbeDisp;
 static HRESULT WINAPI pd_qi(void *self, REFIID riid, void **out)
 {
+    if (!is_guest_vm(riid)) g_disp_bad_ptrs++;
     if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IDispatch)) {
         ((ProbeDisp *)self)->refs++; *out = self; return S_OK;
     }
@@ -752,6 +753,23 @@ static void test_script_and_wordbreaker(void)
                         SysFreeString(args[1].bstrVal);
                         CHK(hr == E_POINTER, "ScriptModuleObj::Invoke post-Run RO *res -> E_POINTER (got 0x%08lx)", (unsigned long)hr);
                         CHK(g_disp_bad_ptrs == 0, "ScriptControl Run guest args in guest VM (bad=%d)", g_disp_bad_ptrs);
+                        {
+                            DWORD old = 0;
+                            VirtualProtect(ro_res, 4096, PAGE_READWRITE, &old);
+                            VariantInit(ro_res);
+                            VARIANT earg;
+                            VariantInit(&earg);
+                            earg.vt = VT_BSTR;
+                            earg.bstrVal = SysAllocString(L"host.bar(9)");
+                            DISPPARAMS edp = { &earg, NULL, 1, 0 };
+                            g_disp_bad_ptrs = 0;
+                            g_script_res_page = ro_res;
+                            hr = IDispatch_Invoke(gmod, 0x7d1, &IID_NULL, 0x0400, DISPATCH_METHOD, &edp, ro_res, NULL, NULL);
+                            g_script_res_page = NULL;
+                            SysFreeString(earg.bstrVal);
+                            CHK(hr == E_POINTER, "ScriptModuleObj::Invoke post-Eval(0x7d1) RO *res -> E_POINTER (got 0x%08lx)", (unsigned long)hr);
+                            CHK(g_disp_bad_ptrs == 0, "ScriptControl Eval guest args/QI in guest VM (bad=%d)", g_disp_bad_ptrs);
+                        }
                         VirtualFree(ro_res, 0, MEM_RELEASE);
                     }
                     IDispatch_Release(gmod);

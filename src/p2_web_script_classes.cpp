@@ -352,8 +352,15 @@ static inline HRESULT guest_qi(T *p, const GUID &iid, void **out)
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!p || !probe_com_ptr(p)) return E_INVALIDARG;
-    tt::AppCall app;
-    return p->QueryInterface(iid, out);
+    tt::GuestScratch<GUID> giid;
+    if (!giid) return E_OUTOFMEMORY;
+    tt::UnwindUndo giid_u(giid.heap ? (void *)giid.get() : nullptr,
+                          [](void *q) { if (q) tt_heap_free(q); });
+    *giid.get() = iid;
+    HRESULT hr;
+    { tt::AppCall app; hr = p->QueryInterface(*giid.get(), out); }
+    giid_u.end();
+    return hr;
 }
 
 static void release_com_safe(void *p) { guest_release(static_cast<IUnknown *>(p)); }
@@ -30116,12 +30123,15 @@ public:
         }
         case 0x7d1: {
             BSTR b = nullptr; hr = disp_arg_bstr(p, 0, &b); if (hr < 0) return hr;
-            tt::UnwindUndo b_u(b, [](void *x) { tt_SysFreeString(static_cast<BSTR>(x)); });
-            VARIANT out; tt_VariantInit(&out);
-            hr = Eval(b, &out);
-            b_u.end();
-            tt_SysFreeString(b);
-            if (hr >= 0 && res) *res = out; else tt_VariantClear(&out);
+            tt::CallRefs refs;
+            refs.hold(b, free_bstr_safe);
+            VARIANT *out = alloc_guest_var_box(refs);
+            if (!out) return E_OUTOFMEMORY;
+            hr = Eval(b, out);
+            if (hr >= 0 && res) {
+                if (!tt_poke_copy(res, out, sizeof(*out))) return E_POINTER;
+                tt_VariantInit(out);
+            }
             return hr;
         }
         case 0x7d2: {

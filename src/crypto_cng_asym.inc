@@ -314,9 +314,44 @@ struct bc_buffer_desc { ULONG ulVersion, cBuffers; bc_buffer *pBuffers; };
 enum { KDF_HASH_ALGORITHM = 0, KDF_SECRET_PREPEND, KDF_SECRET_APPEND, KDF_HMAC_KEY, KDF_TLS_PRF_LABEL, KDF_TLS_PRF_SEED, KDF_SECRET_HANDLE,
        KDF_TLS_PRF_PROTOCOL, KDF_ALGORITHMID, KDF_PARTYUINFO, KDF_PARTYVINFO, KDF_SUPPPUBINFO, KDF_SUPPPRIVINFO, KDF_LABEL, KDF_CONTEXT,
        KDF_SALT, KDF_ITERATION_COUNT, KDF_GENERIC_PARAMETER, KDF_KEYBITLENGTH, KDF_HKDF_SALT, KDF_HKDF_INFO };
+struct kdf_bytes {
+    unsigned char *p = nullptr;
+    size_t n = 0;
+    kdf_bytes() = default;
+    kdf_bytes(const kdf_bytes &) = delete;
+    kdf_bytes &operator=(const kdf_bytes &) = delete;
+    ~kdf_bytes() { if (p) { OPENSSL_cleanse(p, n); free(p); } }
+    const unsigned char *data() const { return p; }
+    size_t size() const { return n; }
+    bool empty() const { return n == 0; }
+    int append_guest(const void *src, size_t cb)
+    {
+        if (!cb) return 1;
+        size_t need = 0;
+        if (__builtin_add_overflow(n, cb, &need)) return -1;
+        auto *q = (unsigned char *)realloc(p, need);
+        if (!q) return -2;
+        p = q;
+        if (!tt_peek_copy(p + n, src, cb)) return -1;
+        n = need;
+        return 1;
+    }
+    bool append_mem(const unsigned char *src, size_t cb)
+    {
+        if (!cb) return true;
+        size_t need = 0;
+        if (__builtin_add_overflow(n, cb, &need)) return false;
+        auto *q = (unsigned char *)realloc(p, need);
+        if (!q) return false;
+        p = q;
+        memcpy(p + n, src, cb);
+        n = need;
+        return true;
+    }
+};
 struct kdf_params {
     int hash = H_NONE; bool hash_set = false, hmac_key_set = false, iter_set = false, salt_set = false; ULONG proto = 0x0301; ULONGLONG iter = 0;
-    std::vector<unsigned char> prepend, append, hmac_key, label, seed, other, context, salt, info;
+    kdf_bytes prepend, append, hmac_key, label, seed, other, context, salt, info;
     bool seen[21] = {};
 };
 NTSTATUS_ kdf_parse(const bc_buffer_desc *d, kdf_params *k)
@@ -325,28 +360,27 @@ NTSTATUS_ kdf_parse(const bc_buffer_desc *d, kdf_params *k)
     bc_buffer_desc desc{};
     if (!tt_peek_copy(&desc, d, sizeof desc)) return ST_INVALID_PARAMETER;
     if (desc.cBuffers && !desc.pBuffers) return ST_INVALID_PARAMETER;   /* ulVersion is not checked (Windows) */
-    std::vector<bc_buffer> bufs;
+    bc_buffer *bufs = nullptr;
+    struct FreeBufs { bc_buffer *&p; ~FreeBufs() { free(p); } } fb{ bufs };
     if (desc.cBuffers) {
         size_t arr_bytes = 0;
         if (__builtin_mul_overflow((size_t)desc.cBuffers, sizeof(bc_buffer), &arr_bytes) ||
-            arr_bytes > (16u << 20) ||
             !tt_mem_readable(desc.pBuffers, arr_bytes))
             return ST_INVALID_PARAMETER;
-        bufs.resize(desc.cBuffers);
-        if (!tt_peek_copy(bufs.data(), desc.pBuffers, arr_bytes))
+        bufs = (bc_buffer *)malloc(arr_bytes);
+        if (!bufs) return ST_NO_MEMORY;
+        if (!tt_peek_copy(bufs, desc.pBuffers, arr_bytes))
             return ST_INVALID_PARAMETER;
     }
-    std::vector<unsigned char> ids[5];   /* SP 800-56A OtherInfo: AlgorithmID, PartyUInfo, PartyVInfo, SuppPubInfo, SuppPrivInfo */
-    for (const bc_buffer &b : bufs) {
+    kdf_bytes ids[5];   /* SP 800-56A OtherInfo: AlgorithmID, PartyUInfo, PartyVInfo, SuppPubInfo, SuppPrivInfo */
+    for (ULONG i = 0; i < desc.cBuffers; i++) {
+        const bc_buffer &b = bufs[i];
         const unsigned char *p = (const unsigned char *)b.pvBuffer;
         const ULONG cb = b.cbBuffer;
-        if (cb && (!p || cb > (64u << 20) || !tt_mem_readable(p, cb))) return ST_INVALID_PARAMETER;
-        auto add = [&](std::vector<unsigned char> &v) -> bool {
-            if (!cb) return true;
-            size_t old = v.size();
-            v.resize(old + cb);
-            if (!tt_peek_copy(v.data() + old, p, cb)) { v.resize(old); return false; }
-            return true;
+        if (cb && (!p || !tt_mem_readable(p, cb))) return ST_INVALID_PARAMETER;
+        auto add = [&](kdf_bytes &v) -> NTSTATUS_ {
+            int rc = v.append_guest(p, cb);
+            return rc > 0 ? ST_OK : (rc == -2 ? ST_NO_MEMORY : ST_INVALID_PARAMETER);
         };
         if (b.BufferType < 21) k->seen[b.BufferType] = true;
         switch (b.BufferType) {
@@ -370,24 +404,24 @@ NTSTATUS_ kdf_parse(const bc_buffer_desc *d, kdf_params *k)
             if (!k->hash) return ST_NOT_SUPPORTED;
             break;
         }
-        case KDF_SECRET_PREPEND: if (!add(k->prepend)) return ST_INVALID_PARAMETER; break;
-        case KDF_SECRET_APPEND: if (!add(k->append)) return ST_INVALID_PARAMETER; break;
-        case KDF_HMAC_KEY: if (!add(k->hmac_key)) return ST_INVALID_PARAMETER; k->hmac_key_set = true; break;
-        case KDF_TLS_PRF_LABEL: if (!add(k->label)) return ST_INVALID_PARAMETER; break;
-        case KDF_LABEL: if (!add(k->label)) return ST_INVALID_PARAMETER; break;
-        case KDF_TLS_PRF_SEED: if (!add(k->seed)) return ST_INVALID_PARAMETER; break;
-        case KDF_CONTEXT: if (!add(k->context)) return ST_INVALID_PARAMETER; break;
-        case KDF_SALT: case KDF_HKDF_SALT: if (!add(k->salt)) return ST_INVALID_PARAMETER; k->salt_set = true; break;
-        case KDF_HKDF_INFO: if (!add(k->info)) return ST_INVALID_PARAMETER; break;
+        case KDF_SECRET_PREPEND: if (NTSTATUS_ st = add(k->prepend)) return st; break;
+        case KDF_SECRET_APPEND: if (NTSTATUS_ st = add(k->append)) return st; break;
+        case KDF_HMAC_KEY: if (NTSTATUS_ st = add(k->hmac_key)) return st; k->hmac_key_set = true; break;
+        case KDF_TLS_PRF_LABEL: if (NTSTATUS_ st = add(k->label)) return st; break;
+        case KDF_LABEL: if (NTSTATUS_ st = add(k->label)) return st; break;
+        case KDF_TLS_PRF_SEED: if (NTSTATUS_ st = add(k->seed)) return st; break;
+        case KDF_CONTEXT: if (NTSTATUS_ st = add(k->context)) return st; break;
+        case KDF_SALT: case KDF_HKDF_SALT: if (NTSTATUS_ st = add(k->salt)) return st; k->salt_set = true; break;
+        case KDF_HKDF_INFO: if (NTSTATUS_ st = add(k->info)) return st; break;
         case KDF_ITERATION_COUNT: if (cb != 8 || !tt_peek_copy(&k->iter, p, 8)) return ST_INVALID_PARAMETER; k->iter_set = true; break;
         case KDF_TLS_PRF_PROTOCOL: if (cb != 4 || !tt_peek_copy(&k->proto, p, 4)) return ST_INVALID_PARAMETER; break;
         case KDF_ALGORITHMID: case KDF_PARTYUINFO: case KDF_PARTYVINFO: case KDF_SUPPPUBINFO: case KDF_SUPPPRIVINFO:
-            if (!add(ids[b.BufferType - KDF_ALGORITHMID])) return ST_INVALID_PARAMETER;
+            if (NTSTATUS_ st = add(ids[b.BufferType - KDF_ALGORITHMID])) return st;
             break;
         default: break;   /* other KDFs' parameters */
         }
     }
-    for (auto &v : ids) k->other.insert(k->other.end(), v.begin(), v.end());
+    for (auto &v : ids) if (!k->other.append_mem(v.data(), v.size())) return ST_NO_MEMORY;
     return ST_OK;
 }
 bool kdf_run(const char *name, const OSSL_PARAM *prm, unsigned char *out, size_t n)
@@ -422,7 +456,7 @@ bool pbkdf2(int h, const BYTE *pw, size_t cpw, const BYTE *salt, size_t csalt, U
     return true;
 }
 /* SP 800-108 counter mode with HMAC: K(i) = HMAC(Ki, [i]32 || Label || 0x00 || Context || [L]32) */
-bool sp800108(int h, const BYTE *key, size_t ck, const std::vector<unsigned char> &label, const std::vector<unsigned char> &ctx, BYTE *out, size_t n)
+bool sp800108(int h, const BYTE *key, size_t ck, const kdf_bytes &label, const kdf_bytes &ctx, BYTE *out, size_t n)
 {
     unsigned hl = hash_size(h);
     uint32_t L = (uint32_t)(n * 8);
@@ -437,7 +471,7 @@ bool sp800108(int h, const BYTE *key, size_t ck, const std::vector<unsigned char
     return true;
 }
 /* SP 800-56A concatenation KDF: H([i]32 || Z || OtherInfo) */
-bool sp80056a(int h, const BYTE *z, size_t cz, const std::vector<unsigned char> &other, BYTE *out, size_t n)
+bool sp80056a(int h, const BYTE *z, size_t cz, const kdf_bytes &other, BYTE *out, size_t n)
 {
     unsigned hl = hash_size(h);
     unsigned char k[64];
@@ -451,14 +485,16 @@ bool sp80056a(int h, const BYTE *z, size_t cz, const std::vector<unsigned char> 
     return true;
 }
 /* HKDF (RFC 5869) */
-bool hkdf_extract(int h, const std::vector<unsigned char> &salt, const BYTE *ikm, size_t n, std::vector<unsigned char> &prk)
+template <class B>
+bool hkdf_extract(int h, const B &salt, const BYTE *ikm, size_t n, std::vector<unsigned char> &prk)
 {
     prk.resize(hash_size(h));
-    std::vector<unsigned char> s = salt;
-    if (s.empty()) s.assign(hash_size(h), 0);
-    return hmac_once(h, s.data(), s.size(), { { ikm, n } }, prk.data());
+    unsigned char zeros[64] = {};
+    const unsigned char *sp = salt.empty() ? zeros : salt.data();
+    size_t sn = salt.empty() ? hash_size(h) : salt.size();
+    return hmac_once(h, sp, sn, { { ikm, n } }, prk.data());
 }
-bool hkdf_expand(int h, const std::vector<unsigned char> &prk, const std::vector<unsigned char> &info, BYTE *out, size_t n)
+bool hkdf_expand(int h, const std::vector<unsigned char> &prk, const kdf_bytes &info, BYTE *out, size_t n)
 {
     unsigned hl = hash_size(h);
     if (n > 255 * (size_t)hl) return false;
@@ -473,12 +509,13 @@ bool hkdf_expand(int h, const std::vector<unsigned char> &prk, const std::vector
     return true;
 }
 /* the TLS PRF: TLS 1.0/1.1 (MD5 + SHA-1) or TLS 1.2 with a hash */
-bool tls_prf(const char *dig, const BYTE *secret, size_t cs, const std::vector<unsigned char> &label, const std::vector<unsigned char> &seed, BYTE *out, size_t n)
+bool tls_prf(const char *dig, const BYTE *secret, size_t cs, const kdf_bytes &label, const kdf_bytes &seed, BYTE *out, size_t n)
 {
-    std::vector<unsigned char> s(label); s.insert(s.end(), seed.begin(), seed.end());
+    kdf_bytes s;
+    if (!s.append_mem(label.data(), label.size()) || !s.append_mem(seed.data(), seed.size())) return false;
     OSSL_PARAM p[4] = { OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, (char *)dig, 0),
                         OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SECRET, (void *)secret, cs),
-                        OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SEED, s.data(), s.size()), OSSL_PARAM_construct_end() };
+                        OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SEED, (void *)s.data(), s.size()), OSSL_PARAM_construct_end() };
     return kdf_run("TLS1-PRF", p, out, n);
 }
 /* CryptDeriveKey's expansion (CAPI_KDF): a hash value longer keys stretch with the ipad/opad hashes */

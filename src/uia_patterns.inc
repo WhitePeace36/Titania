@@ -7,6 +7,7 @@
  */
 
 #include "util/call_refs.h"
+#include "util/peek_len.h"
 
 namespace tt_uia {
 
@@ -19,7 +20,6 @@ static HRESULT uia_prov_sa_to_elem_array(SAFEARRAY *sa, bool is_v8, IUIAutomatio
 
 static void uia_release_com(void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); }
 static void uia_destroy_sa(void *p) { if (p) sa_destroy(static_cast<SAFEARRAY *>(p)); }
-static void uia_free_bstr(void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); }
 static void uia_free_var_box(void *p)
 {
     auto *v = static_cast<VARIANT *>(p);
@@ -1314,24 +1314,38 @@ public:
         HRESULT hr = uia_prov_call(this, prov_, 9, [&](auto *p) { return p->get_ExtendedProperties(&raw); });
         if (hr < 0) return hr;
         if (!raw) return S_OK;
-        std::u16string text;
-        bool ok_str = tt_read_guest_wstr(raw, text, 65536);
-        tt_SysFreeString(raw);
-        if (!ok_str) return E_FAIL;
-        if (text.empty()) return S_OK;
+        size_t len = 0, bytes = 0;
+        bool ok_str = tt_peek_len(raw, &len) && !__builtin_mul_overflow(len, sizeof(WCHAR), &bytes);
+        WCHAR *tmp = nullptr;
+        if (ok_str && len) {
+            tmp = (WCHAR *)malloc(bytes);
+            if (!tmp) {
+                if ((uintptr_t)raw >= 4 && tt_mem_readable((const uint8_t *)raw - 4, 4)) tt_SysFreeString(raw);
+                return E_OUTOFMEMORY;
+            }
+            if (!tt_peek_copy(tmp, raw, bytes)) ok_str = false;
+        }
+        if (ok_str && (uintptr_t)raw >= 4 && tt_mem_readable((const uint8_t *)raw - 4, 4))
+            tt_SysFreeString(raw);
+        if (!ok_str) { free(tmp); return E_FAIL; }
+        if (!len) { free(tmp); return S_OK; }
         std::vector<std::pair<std::u16string, std::u16string>> pairs;
-        const char16_t *p = text.c_str();
-        while (*p && pairs.size() < 4096) {
+        const char16_t *p = reinterpret_cast<const char16_t *>(tmp);
+        const char16_t *end = p + len;
+        while (p < end) {
             const char16_t *semi = p;
-            while (*semi && *semi != u';') ++semi;
+            while (semi < end && *semi != u';') ++semi;
             const char16_t *eq = p;
             while (eq < semi && *eq != u'=') ++eq;
             if (eq < semi && eq > p)
                 pairs.emplace_back(std::u16string(p, eq), std::u16string(eq + 1, semi));
-            p = *semi ? (semi + 1) : semi;
+            p = (semi < end) ? (semi + 1) : end;
         }
+        free(tmp);
         if (pairs.empty()) return S_OK;
-        size_t nb = pairs.size() * sizeof(ExtendedProperty_);
+        size_t nb = 0;
+        if (pairs.size() > (size_t)INT_MAX || __builtin_mul_overflow(pairs.size(), sizeof(ExtendedProperty_), &nb))
+            return E_OUTOFMEMORY;
         auto *buf = (ExtendedProperty_ *)tt_CoTaskMemAlloc(nb);
         if (!buf) return E_OUTOFMEMORY;
         memset(buf, 0, nb);
@@ -1647,17 +1661,18 @@ class ComProxyFactoryEntry final : public tt::Com<ComProxyFactoryEntry, IUIAutom
     {
         return ((uint64_t)(uint32_t)eventId << 32) | (uint32_t)propId;
     }
-    static bool read_bounded_wstr(const WCHAR *s, std::u16string &val)
+    static bool read_guest_wstr_copy(const WCHAR *s, std::u16string &val)
     {
         if (!s) return true;
-        if (!tt_mem_readable(s, sizeof(WCHAR))) return false;
-        WCHAR ch = 0;
-        for (size_t i = 0; i < 4096; ++i) {
-            if (!tt_peek_copy(&ch, s + i, sizeof(ch))) break;
-            if (!ch) break;
-            val.push_back((char16_t)ch);
-        }
-        return true;
+        size_t len = 0, bytes = 0;
+        if (!tt_peek_len(s, &len) || __builtin_mul_overflow(len, sizeof(WCHAR), &bytes)) return false;
+        if (!len) return true;
+        WCHAR *tmp = (WCHAR *)malloc(bytes);
+        if (!tmp) return false;
+        bool ok = tt_peek_copy(tmp, s, bytes);
+        if (ok) val.assign(reinterpret_cast<const char16_t *>(tmp), len);
+        free(tmp);
+        return ok;
     }
 public:
     explicit ComProxyFactoryEntry(IUIAutomationProxyFactory_ *f) : factory_(nullptr)
@@ -1735,14 +1750,14 @@ public:
     HRESULT WINAPI put_ClassName(const WCHAR *s) override
     {
         std::u16string val;
-        if (!read_bounded_wstr(s, val)) return E_INVALIDARG;
+        if (!read_guest_wstr_copy(s, val)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); class_name_ = std::move(val); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI put_ImageName(const WCHAR *s) override
     {
         std::u16string val;
-        if (!read_bounded_wstr(s, val)) return E_INVALIDARG;
+        if (!read_guest_wstr_copy(s, val)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); image_name_ = std::move(val); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
