@@ -1296,6 +1296,22 @@ public:
             if (node) safe_guest_release(node);
         }
     };
+    struct NodePin {
+        NodeRef *p;
+        tt::UnwindUndo undo;
+        __attribute__((always_inline)) explicit NodePin(NodeRef *x)
+            : p(x), undo(x, [](void *q) { if (q) ((NodeRef *)q)->release(); }) {}
+        void reset()
+        {
+            undo.end();
+            auto *q = p;
+            p = nullptr;
+            if (q) q->release();
+        }
+        __attribute__((always_inline)) ~NodePin() { reset(); }
+        NodePin(const NodePin &) = delete;
+        NodePin &operator=(const NodePin &) = delete;
+    };
     static void drop_nodes(std::vector<NodeRef *> &v, NodeRef *out)
     {
         if (out) out->release();
@@ -1540,9 +1556,9 @@ public:
                 }
             }
         }
-        { tt::AppCall ac; tn->Release(); }
-        if (dead_out) dead_out->release();
-        if (dead_node) dead_node->release();
+        NodePin dead_node_pin(dead_node);
+        NodePin dead_out_pin(dead_out);
+        safe_guest_release(tn);
         return found ? S_OK : (HRESULT)0x80070490u;
     }
     HRESULT WINAPI SetOutputNode(tt::IUnknown *u) override
@@ -1567,8 +1583,8 @@ public:
                 }
             }
         }
-        { tt::AppCall ac; tn->Release(); }
-        if (old_out) old_out->release();
+        NodePin old_out_pin(old_out);
+        safe_guest_release(tn);
         return found ? S_OK : (HRESULT)0x80070490u;
     }
     HRESULT WINAPI ConnectNode(tt::IUnknown *from, tt::IUnknown *to, UINT32 idx) override
@@ -1615,22 +1631,7 @@ public:
     }
 };
 
-struct NodePin {
-    TransformGraphImpl::NodeRef *p;
-    tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit NodePin(TransformGraphImpl::NodeRef *x)
-        : p(x), undo(x, [](void *q) { if (q) ((TransformGraphImpl::NodeRef *)q)->release(); }) {}
-    void reset()
-    {
-        undo.end();
-        auto *q = p;
-        p = nullptr;
-        if (q) q->release();
-    }
-    __attribute__((always_inline)) ~NodePin() { reset(); }
-    NodePin(const NodePin &) = delete;
-    NodePin &operator=(const NodePin &) = delete;
-};
+using NodePin = TransformGraphImpl::NodePin;
 
 class VertexBufferImpl final : public tt::Com<VertexBufferImpl, ID2D1VertexBuffer_> {
 public:
@@ -2605,10 +2606,10 @@ HRESULT custom_effect_bounds(const EffectHost &h, tt::IUnknown *o, D2D1_RECT_F *
         tt::AppCall ac;
         qi_hr = nr_pin.p->node->QueryInterface(IID_ID2D1Transform, (void **)&tr);
     }
-    nr_pin.reset();
     if (SUCCEEDED(qi_hr) && tr) {
         if (!probe_qi_iface(tr, 7)) return E_INVALIDARG;
         GuestPin tr_pin(tr);
+        nr_pin.reset();
         UINT32 n = 0;
         { tt::AppCall ac; n = tr->GetInputCount(); }
         if (n > 65536u) return E_INVALIDARG;
@@ -2834,10 +2835,10 @@ HRESULT custom_effect_invalidate(const EffectHost &h, tt::IUnknown *o, UINT32 in
         tt::AppCall ac;
         qi_hr = nr_pin.p->node->QueryInterface(IID_ID2D1Transform, (void **)&tr);
     }
-    nr_pin.reset();
     if (SUCCEEDED(qi_hr) && tr) {
         if (!probe_qi_iface(tr, 7)) return E_INVALIDARG;
         GuestPin tr_pin(tr);
+        nr_pin.reset();
         D2D1_RECT_L_ out_r{};
         HRESULT hr;
         {
@@ -2893,10 +2894,10 @@ HRESULT custom_effect_required(const EffectHost &h, tt::IUnknown *o, const D2D1_
         tt::AppCall ac;
         qi_hr = nr_pin.p->node->QueryInterface(IID_ID2D1Transform, (void **)&tr);
     }
-    nr_pin.reset();
     if (SUCCEEDED(qi_hr) && tr) {
         if (!probe_qi_iface(tr, 7)) return E_INVALIDARG;
         GuestPin tr_pin(tr);
+        nr_pin.reset();
         UINT32 cnt = 0;
         { tt::AppCall ac; cnt = tr->GetInputCount(); }
         if (cnt > 65536u) return E_INVALIDARG;

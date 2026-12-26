@@ -529,11 +529,13 @@ static ULONG WINAPI mq_addref(MockQiObj *s) { return (ULONG)InterlockedIncrement
 static ULONG WINAPI mq_release(MockQiObj *s) { return (ULONG)InterlockedDecrement(&s->refs); }
 static void *g_mq_vtbl[4] = { (void *)mq_qi, (void *)mq_addref, (void *)mq_release, NULL };
 
-/* Mock ID3D11Texture2D for H16B-3e SEH unwind ref tracking */
+/* Mock ID3D11Texture2D for H16B-3e & R1 SEH unwind / AppCall / NULL device tests */
 typedef struct {
     void **vtbl;
     LONG refs;
     void *d3d_dev;
+    int call_win32_in_getdev;
+    int raise_in_getdesc;
 } MockTex2D;
 
 static HRESULT WINAPI mt2_qi(MockTex2D *t, REFIID r, void **o) { (void)t; (void)r; *o = NULL; return E_NOINTERFACE; }
@@ -541,13 +543,17 @@ static ULONG WINAPI mt2_addref(MockTex2D *t) { return (ULONG)InterlockedIncremen
 static ULONG WINAPI mt2_release(MockTex2D *t) { return (ULONG)InterlockedDecrement(&t->refs); }
 static void WINAPI mt2_getdev(MockTex2D *t, void **out)
 {
+    if (t->call_win32_in_getdev) {
+        HANDLE ev = CreateEventA(NULL, TRUE, TRUE, NULL);
+        if (ev) { WaitForSingleObject(ev, 0); CloseHandle(ev); }
+    }
     *out = t->d3d_dev;
     if (t->d3d_dev) IUnknown_AddRef((IUnknown *)t->d3d_dev);
 }
 static void WINAPI mt2_noop(void) {}
 static void WINAPI mt2_getdesc(MockTex2D *t, D3D11_TEXTURE2D_DESC *d)
 {
-    (void)t;
+    if (t->raise_in_getdesc) RaiseException(0xE0001611u, 0, 0, NULL);
     memset(d, 0, sizeof *d);
     d->Width = 4; d->Height = 4; d->MipLevels = 1; d->ArraySize = 1;
     d->Format = DXGI_FORMAT_R8_UNORM;
@@ -555,6 +561,7 @@ static void WINAPI mt2_getdesc(MockTex2D *t, D3D11_TEXTURE2D_DESC *d)
     d->BindFlags = D3D11_BIND_SHADER_RESOURCE;
 }
 static void *g_mt2_vtbl[12];
+static void *g_mt2_short_vtbl[12]; /* slots 0..2 valid, slots 3..11 NULL -> fails tt_probe_com_iface(11) */
 
 /* Mock IWICBitmapSource for H16B-3d and H16B-3f */
 typedef struct {
@@ -646,6 +653,10 @@ static void run_h16b3(void *arg)
         typedef HRESULT (WINAPI *fn_t)(void *, void *, const void *, void **);
         struct { UINT32 ori; float sx, sy; UINT32 interp, opt; } props = { 1, 1.f, 1.f, 0, 0 };
         a->hr = ((fn_t)SLOT(a->obj, S_CREATE_XFORM_IMG))(a->obj, a->a1, &props, (void **)a->out_page);
+    } else if (a->op == 6) {
+        ID2D1Factory *fac = (ID2D1Factory *)a->obj;
+        D2D1_RENDER_TARGET_PROPERTIES rp = { D2D1_RENDER_TARGET_TYPE_DEFAULT, { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED }, 96.f, 96.f, D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE, D2D1_FEATURE_LEVEL_DEFAULT };
+        a->hr = ID2D1Factory_CreateDxgiSurfaceRenderTarget(fac, (IDXGISurface *)a->a1, &rp, (ID2D1RenderTarget **)a->out_page);
     }
 }
 
@@ -670,6 +681,8 @@ typedef struct {
     int trig;
     void *page_to_ro;
     void *saved_graph;
+    void *clear_graph_on_qi;
+    int raise_on_rel;
 } H5Node;
 
 static H5Node *g_h5_impl = NULL;
@@ -687,6 +700,12 @@ static HRESULT WINAPI h5_qi(H5Node *s, REFIID r, void **out)
         IsEqualGUID(r, &IID_ID2D1Transform_L) ||
         (!s->is_source_node && IsEqualGUID(r, &IID_ID2D1DrawTransform_L)) ||
         (s->is_source_node && IsEqualGUID(r, &IID_ID2D1SourceTransform_L))) {
+        if (s->clear_graph_on_qi && IsEqualGUID(r, &IID_ID2D1Transform_L)) {
+            void *g = s->clear_graph_on_qi;
+            s->clear_graph_on_qi = NULL;
+            ((void (WINAPI *)(void *))SLOT(g, 10))(g); /* Clear: nr_pin now holds last NodeRef ref */
+            s->raise_on_rel = 1;
+        }
         InterlockedIncrement(&s->refs);
         *out = s;
         return S_OK;
@@ -695,7 +714,15 @@ static HRESULT WINAPI h5_qi(H5Node *s, REFIID r, void **out)
     return E_NOINTERFACE;
 }
 static ULONG WINAPI h5_addref(H5Node *s) { return (ULONG)InterlockedIncrement(&s->refs); }
-static ULONG WINAPI h5_release(H5Node *s) { return (ULONG)InterlockedDecrement(&s->refs); }
+static ULONG WINAPI h5_release(H5Node *s)
+{
+    ULONG r = (ULONG)InterlockedDecrement(&s->refs);
+    if (s->raise_on_rel) {
+        s->raise_on_rel = 0;
+        RaiseException(0xE0001612u, 0, 0, NULL);
+    }
+    return r;
+}
 
 /* EffectImpl vtable (slots 3..5) */
 static HRESULT WINAPI h5_init(H5Node *s, void *ectx, void *graph)
@@ -815,6 +842,10 @@ static void run_h16b5(void *arg)
     } else if (a->op == 8) {
         D2D1_POINT_2F pt = { 0, 0 };
         a->dc->lpVtbl->DrawImage(a->dc, (ID2D1Image *)a->fx, &pt, NULL, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+    } else if (a->op == 9) {
+        a->hr = ((HRESULT (WINAPI *)(void *, void *))SLOT(a->graph, 6))(a->graph, a->n1); /* RemoveNode */
+    } else if (a->op == 10) {
+        a->hr = ((HRESULT (WINAPI *)(void *, void *))SLOT(a->graph, 7))(a->graph, a->n1); /* SetOutputNode */
     }
 }
 
@@ -980,7 +1011,7 @@ static void test_h16b_3_4_5_12_d2d1(void *out_page)
         g_mt2_vtbl[2] = (void *)mt2_release;
         g_mt2_vtbl[3] = (void *)mt2_getdev;
         g_mt2_vtbl[10] = (void *)mt2_getdesc;
-        MockTex2D mt2 = { g_mt2_vtbl, 1, d3d };
+        MockTex2D mt2 = { g_mt2_vtbl, 1, d3d, 0, 0 };
         MockQiObj mq0 = { g_mq_vtbl, 1, (IUnknown *)&mt2, &IID_ID3D11Texture2D_L, NULL, 0, NULL, 0, 0 };
         MockQiObj mq1 = { g_mq_vtbl, 1, NULL, &IID_ID3D11Texture2D_L, NULL, 0, NULL, 0, 1 };
         IUnknown *dc2_live = NULL;
@@ -994,6 +1025,46 @@ static void test_h16b_3_4_5_12_d2d1(void *out_page)
                   caught, (unsigned long)sn.code, (long)mt2.refs);
             REL(dc2_live);
         }
+
+        /* R1: short-vtable tex, NULL dd in CreateDxgiSurfaceRenderTarget, and AppCall+SEH unwind in tex_desc/device_of */
+        memset(g_mt2_short_vtbl, 0, sizeof g_mt2_short_vtbl);
+        g_mt2_short_vtbl[0] = (void *)mt2_qi;
+        g_mt2_short_vtbl[1] = (void *)mt2_addref;
+        g_mt2_short_vtbl[2] = (void *)mt2_release;
+        MockTex2D short_tex = { g_mt2_short_vtbl, 1, NULL, 0, 0 };
+        MockQiObj mq_short = { g_mq_vtbl, 1, (IUnknown *)&short_tex, &IID_ID3D11Texture2D_L, NULL, 0, NULL, 0, 0 };
+        ID2D1Bitmap *sh_bm = NULL;
+        static const GUID IID_IDXGISurface_L = { 0xcafcb56c, 0x6ac3, 0x4889, { 0xbf, 0x47, 0x9e, 0x23, 0xbb, 0xd2, 0x60, 0xec } };
+        hr = ID2D1RenderTarget_CreateSharedBitmap((ID2D1RenderTarget *)dc, &IID_IDXGISurface_L, &mq_short, NULL, &sh_bm);
+        CHECK(hr == E_INVALIDARG && short_tex.refs == 1, "R1a CreateSharedBitmap short tex vtable: hr=%#lx refs=%ld", (unsigned long)hr, (long)short_tex.refs);
+        ID2D1Bitmap1 *bm1 = NULL;
+        hr = dc->lpVtbl->CreateBitmapFromDxgiSurface(dc, (IDXGISurface *)&mq_short, NULL, &bm1);
+        CHECK(hr == E_INVALIDARG && short_tex.refs == 1, "R1a CreateBitmapFromDxgiSurface short tex vtable: hr=%#lx refs=%ld", (unsigned long)hr, (long)short_tex.refs);
+        D2D1_RENDER_TARGET_PROPERTIES rp_r1 = { D2D1_RENDER_TARGET_TYPE_DEFAULT, { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED }, 96.f, 96.f, 0, D2D1_FEATURE_LEVEL_DEFAULT };
+        ID2D1RenderTarget *dx_rt = NULL;
+        hr = ID2D1Factory_CreateDxgiSurfaceRenderTarget((ID2D1Factory *)fac, (IDXGISurface *)&mq_short, &rp_r1, &dx_rt);
+        CHECK(hr == E_INVALIDARG && short_tex.refs == 1, "R1a CreateDxgiSurfaceRenderTarget short tex vtable: hr=%#lx refs=%ld", (unsigned long)hr, (long)short_tex.refs);
+
+        /* R1b: NULL device from GetDevice in CreateDxgiSurfaceRenderTarget must return E_INVALIDARG (no NULL deref) + AppCall Win32 in GetDevice */
+        MockTex2D null_dev_tex = { g_mt2_vtbl, 1, NULL, 1, 0 };
+        MockQiObj mq_nulldev = { g_mq_vtbl, 1, (IUnknown *)&null_dev_tex, &IID_ID3D11Texture2D_L, NULL, 0, NULL, 0, 0 };
+        hr = ID2D1Factory_CreateDxgiSurfaceRenderTarget((ID2D1Factory *)fac, (IDXGISurface *)&mq_nulldev, &rp_r1, &dx_rt);
+        CHECK(hr == E_INVALIDARG && null_dev_tex.refs == 1, "R1b CreateDxgiSurfaceRenderTarget NULL dd: hr=%#lx refs=%ld", (unsigned long)hr, (long)null_dev_tex.refs);
+
+        /* R1c: SEH unwind in GetDesc (GDI_COMPATIBLE) releases tex without leak */
+        MockTex2D raise_desc_tex = { g_mt2_vtbl, 1, d3d, 1, 1 };
+        MockQiObj mq_rdesc = { g_mq_vtbl, 1, (IUnknown *)&raise_desc_tex, &IID_ID3D11Texture2D_L, NULL, 0, NULL, 0, 0 };
+        set_page_rw(out_page);
+        H16B3Args a_r1c = { 6, fac, &mq_rdesc, NULL, out_page, S_OK };
+        struct seh_node sn_r1c = { 0, 0 };
+        int caught_r1c = seh_call(run_h16b3, &a_r1c, &sn_r1c);
+        CHECK(caught_r1c && sn_r1c.code == 0xE0001611u && raise_desc_tex.refs == 1,
+              "R1c CreateDxgiSurfaceRenderTarget GDI GetDesc unwind: caught=%d code=%#lx refs=%ld",
+              caught_r1c, (unsigned long)sn_r1c.code, (long)raise_desc_tex.refs);
+        hr = ID2D1RenderTarget_CreateSharedBitmap((ID2D1RenderTarget *)dc, &IID_IDXGISurface_L, &mq_nulldev, NULL, &sh_bm);
+        CHECK(FAILED(hr) && null_dev_tex.refs == 1, "R1c CreateSharedBitmap AppCall device_of: hr=%#lx refs=%ld", (unsigned long)hr, (long)null_dev_tex.refs);
+        hr = dc->lpVtbl->CreateBitmapFromDxgiSurface(dc, (IDXGISurface *)&mq_nulldev, NULL, &bm1);
+        CHECK(FAILED(hr) && null_dev_tex.refs == 1, "R1c CreateBitmapFromDxgiSurface AppCall device_of: hr=%#lx refs=%ld", (unsigned long)hr, (long)null_dev_tex.refs);
     }
 
     /* ---- H16B-3f: DCFront::CreateTransformedImageSource ComPin + tt_poke ---- */
@@ -1083,9 +1154,9 @@ static void test_h16b_3_4_5_12_d2d1(void *out_page)
             CHECK(SUCCEEDED(hr) && fx && g_h5_impl && g_h5_impl->saved_graph, "H16B-5 live effect hr=%#lx", (unsigned long)hr);
             if (fx && g_h5_impl && g_h5_impl->saved_graph) {
                 void *graph = g_h5_impl->saved_graph;
-                H5Node n1 = { g_h5_node_vtbl, 1, 0, H5_NONE, NULL, NULL };
-                H5Node n2 = { g_h5_node_vtbl, 1, 0, H5_NONE, NULL, NULL };
-                H5Node ns = { g_h5_node_vtbl, 1, 1, H5_NONE, NULL, NULL };
+                H5Node n1 = { g_h5_node_vtbl, 1, 0, H5_NONE, NULL, NULL, NULL, 0 };
+                H5Node n2 = { g_h5_node_vtbl, 1, 0, H5_NONE, NULL, NULL, NULL, 0 };
+                H5Node ns = { g_h5_node_vtbl, 1, 1, H5_NONE, NULL, NULL, NULL, 0 };
                 g_h5_node1 = &n1; g_h5_node2 = &n2;
 
                 /* 5d: SetSingleTransformNode unwinds in GetInputCount & SetDrawInfo */
@@ -1168,6 +1239,44 @@ static void test_h16b_3_4_5_12_d2d1(void *out_page)
                     caught = seh_call(run_h16b5, &a, &sn);
                     CHECK(caught && ns.refs == ns_base, "H16B-5k(ii) draw SourceTransform::Draw unwind: caught=%d refs=%ld(want %ld)", caught, (long)ns.refs, (long)ns_base);
                     (void)ID2D1RenderTarget_EndDraw((ID2D1RenderTarget *)dc, NULL, NULL);
+
+                    /* R2: SEH unwind during nr_pin.reset() (graph cleared inside QI) must NOT leak tr */
+                    for (int op = 5; op <= 7; op++) {
+                        ns.trig = H5_NONE;
+                        ns.raise_on_rel = 0;
+                        ns.clear_graph_on_qi = NULL;
+                        CHECK(((HRESULT (WINAPI *)(void *, void *))SLOT(graph, 4))(graph, &ns) == S_OK, "R2 set single ns op=%d", op);
+                        ns.clear_graph_on_qi = graph;
+                        a = (H16B5Args){ op, dc, graph, fx, NULL, NULL, out_page, S_OK };
+                        memset(&sn, 0, sizeof sn);
+                        caught = seh_call(run_h16b5, &a, &sn);
+                        CHECK(caught && sn.code == 0xE0001612u && ns.refs == 1,
+                              "R2 nr_pin.reset() unwind tr leak op=%d: caught=%d code=%#lx ns.refs=%ld (want 1)",
+                              op, caught, (unsigned long)sn.code, (long)ns.refs);
+                    }
+                    /* R3: SEH unwind during tn->Release() in RemoveNode & SetOutputNode must NOT leak NodeRef */
+                    ((void (WINAPI *)(void *))SLOT(graph, 10))(graph); /* Clear */
+                    n1.trig = H5_NONE; n2.trig = H5_NONE;
+                    CHECK(((HRESULT (WINAPI *)(void *, void *))SLOT(graph, 5))(graph, &n1) == S_OK, "R3 add n1");
+                    CHECK(((HRESULT (WINAPI *)(void *, void *))SLOT(graph, 7))(graph, &n1) == S_OK, "R3 set output n1");
+                    n1.raise_on_rel = 1;
+                    a = (H16B5Args){ 9, dc, graph, fx, &n1, NULL, out_page, S_OK };
+                    memset(&sn, 0, sizeof sn);
+                    caught = seh_call(run_h16b5, &a, &sn);
+                    CHECK(caught && sn.code == 0xE0001612u && n1.refs == 1,
+                          "R3 RemoveNode unwind dead_node/dead_out leak: caught=%d code=%#lx n1.refs=%ld (want 1)",
+                          caught, (unsigned long)sn.code, (long)n1.refs);
+
+                    CHECK(((HRESULT (WINAPI *)(void *, void *))SLOT(graph, 5))(graph, &n1) == S_OK, "R3b add n1");
+                    CHECK(((HRESULT (WINAPI *)(void *, void *))SLOT(graph, 5))(graph, &n2) == S_OK, "R3b add n2");
+                    CHECK(((HRESULT (WINAPI *)(void *, void *))SLOT(graph, 7))(graph, &n1) == S_OK, "R3b set output n1");
+                    n2.raise_on_rel = 1;
+                    a = (H16B5Args){ 10, dc, graph, fx, &n2, NULL, out_page, S_OK };
+                    memset(&sn, 0, sizeof sn);
+                    caught = seh_call(run_h16b5, &a, &sn);
+                    CHECK(caught && sn.code == 0xE0001612u && n1.refs == 2,
+                          "R3b SetOutputNode unwind old_out leak: caught=%d code=%#lx n1.refs=%ld (want 2)",
+                          caught, (unsigned long)sn.code, (long)n1.refs);
 
                     /* ---- H16B-12 (D2D1): fast rounded-rect huge center & infinite hw ---- */
                     ID2D1SolidColorBrush *br = NULL;

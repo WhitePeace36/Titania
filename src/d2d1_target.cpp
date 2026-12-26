@@ -1783,15 +1783,19 @@ template <class I> struct RTFront : I {
             { tt::AppCall ac; qhr = d3d::qi(data, IID_ID3D11Texture2D_, &tex); }
             if (FAILED(qhr) || !tex) return E_INVALIDARG;
             tt::UnwindUndo tex_undo(tex, safe_guest_rel);
-            void *d = d3d::device_of(tex);
+            if (!tt_probe_com_iface(tex, 11, true)) { tex_undo.end(); safe_guest_rel(tex); return E_INVALIDARG; }
+            void *d = nullptr;
+            { tt::AppCall ac; d = d3d::device_of(tex); }
             tt::UnwindUndo d_undo(d, safe_guest_rel);
             Bitmap *bm = nullptr;
             HRESULT hr;
             { RTL; hr = d == r->dev->dev ? bitmap_wrap(r->dev, tex, pf, dx, dy, &bm) : D2DERR_UNSUPPORTED_OPERATION; }
+            tt::UnwindUndo bm_undo(bm, [](void *p) { if (p) ((Bitmap *)p)->Release(); });
             d_undo.end();
-            d3d::release(d);
+            safe_guest_rel(d);
             tex_undo.end();
-            d3d::release(tex);
+            safe_guest_rel(tex);
+            bm_undo.end();
             if (FAILED(hr)) return hr;
             if (!tt_poke(out, static_cast<ID2D1Bitmap *>(bm))) {
                 bm->Release();
@@ -2406,7 +2410,9 @@ template <class I> struct DCFront : RTFront<I> {
         { tt::AppCall ac; qhr = d3d::qi(surface, IID_ID3D11Texture2D_, &tex); }
         if (FAILED(qhr) || !tex) return E_INVALIDARG;
         tt::UnwindUndo tex_undo(tex, safe_guest_rel);
-        void *d = d3d::device_of(tex);
+        if (!tt_probe_com_iface(tex, 11, true)) { tex_undo.end(); safe_guest_rel(tex); return E_INVALIDARG; }
+        void *d = nullptr;
+        { tt::AppCall ac; d = d3d::device_of(tex); }
         tt::UnwindUndo d_undo(d, safe_guest_rel);
         float dx = pp ? pp->dpiX : 96.0f, dy = pp ? pp->dpiY : 96.0f;
         ID2D1Bitmap1 *bm_out = nullptr;
@@ -2416,16 +2422,18 @@ template <class I> struct DCFront : RTFront<I> {
             RTL;
             hr = bitmap_wrap(r->dev, tex, pp ? pp->pixelFormat : D2D1_PIXEL_FORMAT{ 0, 0 }, dx, dy, (Bitmap **)&bm_out);
         }
+        tt::UnwindUndo bm_undo(bm_out, [](void *p) { if (p) ((Bitmap *)p)->Release(); });
         if (SUCCEEDED(hr) && pp) {
             UINT32 req = pp->bitmapOptions;
-            d3d::TEX2D_DESC td;
-            d3d::tex_desc(tex, &td);
+            d3d::TEX2D_DESC td = {};
+            { tt::AppCall ac; d3d::tex_desc(tex, &td); }
             bool bad = (req & ~0xFu) != 0
                 || ((req & D2D1_BITMAP_OPTIONS_TARGET) && !(td.BindFlags & d3d::BIND_RENDER_TARGET))
                 || (!(req & D2D1_BITMAP_OPTIONS_CANNOT_DRAW) && !(td.BindFlags & d3d::BIND_SHADER_RESOURCE))
                 || ((req & D2D1_BITMAP_OPTIONS_CPU_READ) && (!(req & D2D1_BITMAP_OPTIONS_CANNOT_DRAW) || (req & D2D1_BITMAP_OPTIONS_TARGET) || td.Usage != d3d::USAGE_STAGING || !(td.CPUAccessFlags & d3d::CPU_READ)))
                 || ((req & D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE) && (!(req & D2D1_BITMAP_OPTIONS_TARGET) || !(td.MiscFlags & 0x200)));
             if (bad) {
+                bm_undo.end();
                 ((Bitmap *)bm_out)->Release(); bm_out = nullptr; hr = E_INVALIDARG;
             } else {
                 auto *bm = (Bitmap *)bm_out;
@@ -2435,9 +2443,10 @@ template <class I> struct DCFront : RTFront<I> {
             }
         }
         d_undo.end();
-        d3d::release(d);
+        safe_guest_rel(d);
         tex_undo.end();
-        d3d::release(tex);
+        safe_guest_rel(tex);
+        bm_undo.end();
         hr = bitmap_color(hr, pp, &bm_out);
         if (FAILED(hr)) return hr;
         if (!tt_poke(out, bm_out)) {
@@ -3922,13 +3931,23 @@ HRESULT WINAPI Factory::CreateDxgiSurfaceRenderTarget(tt::IUnknown *surface, con
     { tt::AppCall ac; qhr = d3d::qi(surface, IID_ID3D11Texture2D_, &tex); }
     if (FAILED(qhr) || !tex) return E_INVALIDARG;
     tt::UnwindUndo tex_undo(tex, safe_guest_rel);
+    if (!tt_probe_com_iface(tex, 11, true)) { tex_undo.end(); safe_guest_rel(tex); return E_INVALIDARG; }
     bool need_gdi = (rp.usage & D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE) != 0;
     if (need_gdi) {
         d3d::TEX2D_DESC td = {};
-        d3d::tex_desc(tex, &td);
-        if (!(td.MiscFlags & 0x200)) { tex_undo.end(); d3d::release(tex); return E_INVALIDARG; }
+        { tt::AppCall ac; d3d::tex_desc(tex, &td); }
+        if (!(td.MiscFlags & 0x200)) { tex_undo.end(); safe_guest_rel(tex); return E_INVALIDARG; }
     }
-    void *dd = d3d::device_of(tex);
+    void *dd = nullptr;
+    { tt::AppCall ac; dd = d3d::device_of(tex); }
+    if (!dd || !safe_com_vtable(dd)) {
+        tt::UnwindUndo dd_bad_undo(dd, safe_guest_rel);
+        dd_bad_undo.end();
+        safe_guest_rel(dd);
+        tex_undo.end();
+        safe_guest_rel(tex);
+        return E_INVALIDARG;
+    }
     tt::UnwindUndo dd_undo(dd, safe_guest_rel);
     HRESULT hr = S_OK;
     Device *dev = nullptr;
@@ -3954,10 +3973,14 @@ HRESULT WINAPI Factory::CreateDxgiSurfaceRenderTarget(tt::IUnknown *surface, con
             }
         }
     }
+    tt::IUnknown *created = o ? static_cast<tt::IUnknown *>(static_cast<ID2D1RenderTarget *>(o))
+                              : static_cast<tt::IUnknown *>(static_cast<ID2D1Device1 *>(dev));
+    tt::UnwindUndo res_undo(created, [](void *p) { if (p) ((tt::IUnknown *)p)->Release(); });
     dd_undo.end();
-    d3d::release(dd);
+    safe_guest_rel(dd);
     tex_undo.end();
-    d3d::release(tex);
+    safe_guest_rel(tex);
+    res_undo.end();
     if (FAILED(hr)) { if (dev) dev->Release(); return hr; }
     o->publish();
     if (!tt_poke(out, static_cast<ID2D1RenderTarget *>(o))) {
