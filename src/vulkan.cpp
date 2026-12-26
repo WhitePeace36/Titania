@@ -17,6 +17,8 @@
 #include "util/drm_ioctl.h"
 #include "util/handle_rights.h"
 #include "util/guest_copy.h"
+#include "util/guest_raise.h"
+#include "util/unwind_undo.h"
 #include "util/code_ptr.h"
 #include "util/io_threads.h"
 #include "util/poll_eintr.h"
@@ -3596,19 +3598,39 @@ static VKT_WINAPI void tt_vk_special_vkDestroyFence(VkDevice dev, VkFence fence,
     if (kmt_h) tt_kmt_release_vk_fence_kmt(kmt_h);
 }
 
+static bool ext_handle_fault_filter(const EXCEPTION_RECORD *rec, void *)
+{
+    return rec && (rec->ExceptionCode == 0xC0000005u || rec->ExceptionCode == 0xC0000006u ||
+                   rec->ExceptionCode == 0x80000001u /* STATUS_GUARD_PAGE_VIOLATION */);
+}
+
+[[gnu::noinline, gnu::cold]] static VkResult ext_write_handle_out_slow(HANDLE *pHandle, HANDLE h, bool close_on_fail)
+{
+    /* Off-lock guest write via tt_guest_write inside tt_seh_guard: lets a guest VEH unprotect PAGE_READONLY
+     * and continue execution (test_picture_1440 handle), while catching unhandled AVs without leaking h (H14A-10). */
+    struct ctx { HANDLE *dst; HANDLE h; } c = { pHandle, h };
+    tt::UnwindUndo on_unwind(close_on_fail ? (void *)h : nullptr, [](void *p) { if (p) tt_handle_close((HANDLE)p); });
+    DWORD code = 0;
+    bool ok = tt_seh_guard([](void *p) {
+        ctx *x = (ctx *)p;
+        tt_guest_write(x->dst, &x->h, sizeof x->h);
+    }, &c, ext_handle_fault_filter, nullptr, &code);
+    on_unwind.end();
+    if (ok) return VK_SUCCESS;
+    if (close_on_fail && h) tt_handle_close(h);
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
 static inline VkResult ext_write_handle_out(HANDLE *pHandle, HANDLE h, bool close_on_fail)
 {
-    if (!tt_poke_copy(pHandle, &h, sizeof h)) {
-        if (close_on_fail && h) tt_handle_close(h);
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
-    }
-    return VK_SUCCESS;
+    if (__builtin_expect(tt_poke_copy(pHandle, &h, sizeof h), 1))
+        return VK_SUCCESS;
+    return ext_write_handle_out_slow(pHandle, h, close_on_fail);
 }
 
 static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_dev &d, VkDeviceMemory memory,
                                                  uint32_t ht, bool is_nv, bool is_nt, HANDLE *pHandle)
 {
-    if (!vk_can_write(pHandle, sizeof *pHandle)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     std::u16string name;
     DWORD access = 0;
     bool inherit = false;
@@ -3834,7 +3856,6 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
     VkSemaphoreGetWin32HandleInfoKHR_ info_snap;
     if (!dev || !info || !pHandle || !tt_peek_copy(&info_snap, info, sizeof info_snap) || !info_snap.semaphore)
         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-    if (!vk_can_write(pHandle, sizeof *pHandle)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     VkSemaphore sem = info_snap.semaphore;
     uint32_t ht = (uint32_t)info_snap.handleType;
     bool is_nt = ext_single_bit_in(ht, WIN32_SEM_NT_BITS);
@@ -3989,7 +4010,6 @@ static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFen
     VkFenceGetWin32HandleInfoKHR_ info_snap;
     if (!dev || !info || !pHandle || !tt_peek_copy(&info_snap, info, sizeof info_snap) || !info_snap.fence)
         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-    if (!vk_can_write(pHandle, sizeof *pHandle)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     VkFence fen = info_snap.fence;
     uint32_t ht = (uint32_t)info_snap.handleType;
     bool is_nt = ext_single_bit_in(ht, WIN32_FENCE_NT_BITS);

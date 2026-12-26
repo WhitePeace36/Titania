@@ -1,6 +1,14 @@
 /* wayland_input.cpp: the pointer, SetCursorPos (pointer warp), the keyboard, the input method (text-input-v3) (split from wayland.cpp) */
 #include "wayland_internal.h"
 #include "user_focus.h"
+#include <cmath>
+
+static inline int clamp_i32_d(double v, int lo, int hi)
+{
+    if (std::isnan(v) || v <= (double)lo) return lo;
+    if (v >= (double)hi) return hi;
+    return (int)v;
+}
 
 /* ------------------------------------------------------------------ pointer */
 
@@ -138,23 +146,23 @@ static void apply_cursor(void)
         if (!ccur.surface) return;
         if (!ccur.viewport && wl.viewporter)
             ccur.viewport = wp_viewporter_get_viewport(wl.viewporter, ccur.surface);
-        double scale = wl.pointer_focus->scale > 0.0 ? wl.pointer_focus->scale : 1.0;
+        double scale = std::isfinite(wl.pointer_focus->scale) && wl.pointer_focus->scale > 0.0 ? wl.pointer_focus->scale : 1.0;
         int hx = ccur.hx, hy = ccur.hy;
         if (hx < 0 || hx >= ccur.w || hy < 0 || hy >= ccur.h) { hx = ccur.w / 2; hy = ccur.h / 2; }
         uint32_t sver = wl_surface_get_version(ccur.surface);
-        int bscale = sver >= 3 ? std::max(1, (int)lround(scale)) : 1;
+        int bscale = sver >= 3 ? clamp_i32_d(round(scale), 1, INT32_MAX) : 1;
         if (ccur.w % bscale != 0 || ccur.h % bscale != 0) bscale = 1;
         int dw, dh, shx, shy;
         if (ccur.viewport) {
-            dw = std::max(1, (int)lround(ccur.w / scale));
-            dh = std::max(1, (int)lround(ccur.h / scale));
-            shx = std::clamp((int)lround(hx / scale), 0, dw - 1);
-            shy = std::clamp((int)lround(hy / scale), 0, dh - 1);
+            dw = clamp_i32_d(round(ccur.w / scale), 1, INT32_MAX);
+            dh = clamp_i32_d(round(ccur.h / scale), 1, INT32_MAX);
+            shx = clamp_i32_d(round(hx / scale), 0, dw - 1);
+            shy = clamp_i32_d(round(hy / scale), 0, dh - 1);
         } else {
             dw = std::max(1, ccur.w / bscale);
             dh = std::max(1, ccur.h / bscale);
-            shx = std::clamp((int)lround((double)hx / bscale), 0, dw - 1);
-            shy = std::clamp((int)lround((double)hy / bscale), 0, dh - 1);
+            shx = clamp_i32_d(round((double)hx / bscale), 0, dw - 1);
+            shy = clamp_i32_d(round((double)hy / bscale), 0, dh - 1);
         }
         wl_pointer_set_cursor(wl.pointer, wl.pointer_serial, ccur.surface, shx, shy);
         clear_cursor_shape();
@@ -579,10 +587,10 @@ static bool confine_region(struct tt_wl_window *ww, bool vk, int r[4], bool *emp
     if (w <= 0 || h <= 0) { *empty = true; return false; }
     /* rounded outward (as winewayland): up to one logical unit more than asked, never a pixel of it cut off;
      * clamp in double before narrowing to int so extreme clips (e.g. INT_MAX on an upscaled surface) never overflow */
-    r[0] = (int)std::clamp(floor(x0), 0.0, (double)w);
-    r[1] = (int)std::clamp(floor(y0), 0.0, (double)h);
-    r[2] = (int)std::clamp(ceil(x1), 0.0, (double)w);
-    r[3] = (int)std::clamp(ceil(y1), 0.0, (double)h);
+    r[0] = clamp_i32_d(floor(x0), 0, w);
+    r[1] = clamp_i32_d(floor(y0), 0, h);
+    r[2] = clamp_i32_d(ceil(x1), 0, w);
+    r[3] = clamp_i32_d(ceil(y1), 0, h);
     if (r[2] <= r[0] || r[3] <= r[1]) { *empty = true; return false; }
     return r[0] > 0 || r[1] > 0 || r[2] < w || r[3] < h;
 }

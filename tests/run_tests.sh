@@ -7051,6 +7051,7 @@ while time.time() < end and not os.path.exists(f\"{d}/done\"):
  r, _, _ = select.select([s], [], [], 0.01)
  if r: c, _ = s.accept(); c.sendall(hdr); conns.append(c)
 " "$D" "'$PAD32'" >/dev/null 2>&1 & FP=$!; i=0; until [ -f "$D/ready" ] || [ $i -ge 200 ]; do sleep 0.02; i=$((i+1)); done; env -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D/in" prlimit --core=1 ../titania test_sib_h15_p5a_1440.exe; R=$?; touch "$D/done" 2>/dev/null; kill $FP 2>/dev/null; wait $FP 2>/dev/null; exit $R'
+run "test_t3_gpu_1440 (Tier 3 GPU/WSI regression: vkGet{Memory,Semaphore,Fence}Win32HandleKHR PAGE_READONLY VEH continue + longjmp no-leak, Wayland extreme coord clamp)" "TEST_T3_GPU_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_t3_gpu_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

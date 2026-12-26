@@ -15066,3 +15066,9 @@ src/d2d1_clip.cpp                    ^test_sib_h15_p5a_1440\b
 src/d2d1_mesh.cpp                    ^test_sib_h15_p5a_1440\b
 src/d2d1_ink.cpp                     ^test_sib_h15_p5a_1440\b
 tests/test_sib_h15_p5a_1440.c        ^test_sib_h15_p5a_1440\b
+# test_t3_gpu_1440: Tier 3 GPU/Vulkan/Wayland/Display fixes + SIB-H15P5-13
+src/vulkan.cpp                       ^(test_t3_gpu_1440|test_picture_1440|test_h14a_vkwl_1440|test_h10_w3e_gdi_vk_1440)\b
+src/wayland_surface.cpp              ^(test_t3_gpu_1440|test_ww_layered_noredir_1440|test_h14a_vkwl_1440)\b
+src/wayland_input.cpp                ^test_t3_gpu_1440\b
+src/display.cpp                      ^(test_gfx_d3d_gdi_1440|wave_1075_aion2_services_wmi|test_start_files_1440)\b
+tests/test_t3_gpu_1440.c             ^test_t3_gpu_1440\b

@@ -498,6 +498,9 @@ static void test_h19(void)
     DLOAD(vkDestroyDevice); DLOAD(vkCreateCommandPool); DLOAD(vkDestroyCommandPool);
     DLOAD(vkAllocateCommandBuffers); DLOAD(vkBeginCommandBuffer); DLOAD(vkEndCommandBuffer);
     DLOAD(vkCreateImage); DLOAD(vkDestroyImage); DLOAD(vkCreateBuffer); DLOAD(vkDestroyBuffer);
+    DLOAD(vkGetImageMemoryRequirements); DLOAD(vkGetBufferMemoryRequirements);
+    DLOAD(vkAllocateMemory); DLOAD(vkFreeMemory);
+    DLOAD(vkBindImageMemory); DLOAD(vkBindBufferMemory);
     DLOAD(vkCmdCopyImageToBuffer); DLOAD(vkCmdCopyImageToBuffer2);
 #undef DLOAD
 
@@ -522,6 +525,20 @@ static void test_h19(void)
     };
     VkBuffer buf = VK_NULL_HANDLE;
     CHECK(vkCreateBuffer(dev, &bci, NULL, &buf) == VK_SUCCESS, "vkCreateBuffer");
+
+    VkMemoryRequirements img_req = { 0 }, buf_req = { 0 };
+    vkGetImageMemoryRequirements(dev, img, &img_req);
+    vkGetBufferMemoryRequirements(dev, buf, &buf_req);
+    uint32_t img_mt = 0, buf_mt = 0;
+    while (img_mt < 32 && !(img_req.memoryTypeBits & (1u << img_mt))) img_mt++;
+    while (buf_mt < 32 && !(buf_req.memoryTypeBits & (1u << buf_mt))) buf_mt++;
+    VkMemoryAllocateInfo img_ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, img_req.size ? img_req.size : 4096, img_mt };
+    VkMemoryAllocateInfo buf_ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, buf_req.size ? buf_req.size : 4096, buf_mt };
+    VkDeviceMemory img_mem = VK_NULL_HANDLE, buf_mem = VK_NULL_HANDLE;
+    CHECK(vkAllocateMemory(dev, &img_ai, NULL, &img_mem) == VK_SUCCESS && img_mem, "vkAllocateMemory img");
+    CHECK(vkAllocateMemory(dev, &buf_ai, NULL, &buf_mem) == VK_SUCCESS && buf_mem, "vkAllocateMemory buf");
+    CHECK(vkBindImageMemory(dev, img, img_mem, 0) == VK_SUCCESS, "vkBindImageMemory");
+    CHECK(vkBindBufferMemory(dev, buf, buf_mem, 0) == VK_SUCCESS, "vkBindBufferMemory");
 
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, 0, NULL };
     CHECK(vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS, "vkBeginCommandBuffer");
@@ -578,6 +595,8 @@ static void test_h19(void)
     CHECK(vkEndCommandBuffer(cb) == VK_SUCCESS, "vkEndCommandBuffer");
     vkDestroyBuffer(dev, buf, NULL);
     vkDestroyImage(dev, img, NULL);
+    if (buf_mem) vkFreeMemory(dev, buf_mem, NULL);
+    if (img_mem) vkFreeMemory(dev, img_mem, NULL);
     vkDestroyCommandPool(dev, pool, NULL);
     vkDestroyDevice(dev, NULL);
     vkDestroyInstance(inst, NULL);

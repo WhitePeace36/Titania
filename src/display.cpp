@@ -571,23 +571,54 @@ void tt_display_monitor_hdr(int i, tt_display_hdr_info *out)
 /* ---- the adapters ---- */
 
 struct pci_name_cache_entry { uint32_t key; char dev[128], ven[128]; };
+struct pci_name_disk_hdr { char boot[36]; uint32_t count; };
+static_assert(sizeof(pci_name_cache_entry) == 260, "fixed-width pci_names entry");
+static_assert(sizeof(pci_name_disk_hdr) == 40, "fixed-width pci_names header");
+extern const char *tt_rt_dir(void);   /* hbroker.cpp */
 static pthread_mutex_t names_lock = PTHREAD_MUTEX_INITIALIZER;
 static pci_name_cache_entry names_cache[8];
 static int names_count;
-/* vendor and device names from pci.ids (cached up to 8 PCI devices for multi-GPU) */
+static bool names_loaded;
+/* vendor and device names from pci.ids (cached up to 8 PCI devices per boot to avoid 1.8 MB scans on warm start) */
 static void pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *dname, size_t dn)
 {
     if (!ven) {
-        if (vn) vname[0] = 0;
-        if (dn) dname[0] = 0;
+        if (vname && vn) vname[0] = 0;
+        if (dname && dn) dname[0] = 0;
         return;
     }
     tt::ScopedLock l(names_lock);
+    char bid[37] = {};
+    bool have_bid = tt_boot_id(bid);
+    const char *rt = tt_rt_dir();
+    const std::string rt_path = (rt && *rt) ? (std::string(rt) + "/pci-names") : std::string();
+    if (!names_loaded) {
+        names_loaded = true;
+        if (have_bid) {
+            std::vector<uint8_t> raw;
+            bool ok = !rt_path.empty() ? tt_cache_read_file(rt_path.c_str(), 1, raw, 64u << 10) : tt_cache_read("pci-names", 1, raw);
+            if (ok && raw.size() >= sizeof(tt_cache_head) + sizeof(pci_name_disk_hdr)) {
+                const uint8_t *body = raw.data() + sizeof(tt_cache_head);
+                size_t blen = raw.size() - sizeof(tt_cache_head);
+                pci_name_disk_hdr hdr;
+                memcpy(&hdr, body, sizeof hdr);
+                if (!memcmp(hdr.boot, bid, 36) && hdr.count <= 8 &&
+                    blen == sizeof hdr + (size_t)hdr.count * sizeof(pci_name_cache_entry)) {
+                    if (hdr.count) memcpy(names_cache, body + sizeof hdr, (size_t)hdr.count * sizeof(pci_name_cache_entry));
+                    for (uint32_t i = 0; i < hdr.count; i++) {
+                        names_cache[i].dev[sizeof names_cache[i].dev - 1] = 0;
+                        names_cache[i].ven[sizeof names_cache[i].ven - 1] = 0;
+                    }
+                    names_count = (int)hdr.count;
+                }
+            }
+        }
+    }
     uint32_t key = (uint32_t)ven << 16 | dev;
     for (int i = 0; i < names_count; i++) {
         if (names_cache[i].key == key) {
-            snprintf(vname, vn, "%s", names_cache[i].ven);
-            snprintf(dname, dn, "%s", names_cache[i].dev);
+            if (vname && vn) snprintf(vname, vn, "%s", names_cache[i].ven);
+            if (dname && dn) snprintf(dname, dn, "%s", names_cache[i].dev);
             return;
         }
     }
@@ -625,8 +656,17 @@ static void pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *
     }
     int slot = names_count < 8 ? names_count++ : 7;
     names_cache[slot] = entry;
-    snprintf(vname, vn, "%s", entry.ven);
-    snprintf(dname, dn, "%s", entry.dev);
+    if (have_bid && names_count > 0) {
+        pci_name_disk_hdr hdr = {};
+        memcpy(hdr.boot, bid, 36);
+        hdr.count = (uint32_t)names_count;
+        std::string buf((const char *)&hdr, sizeof hdr);
+        buf.append((const char *)names_cache, (size_t)names_count * sizeof(pci_name_cache_entry));
+        if (!rt_path.empty()) tt_cache_write_file(rt_path.c_str(), 1, buf, 0600);
+        else tt_cache_write("pci-names", 1, buf);
+    }
+    if (vname && vn) snprintf(vname, vn, "%s", entry.ven);
+    if (dname && dn) snprintf(dname, dn, "%s", entry.dev);
 }
 
 uint64_t tt_display_adapter_vram_used(const tt_display_adapter &a)
@@ -691,10 +731,8 @@ uint64_t tt_display_adapter_vram_used(const tt_display_adapter &a)
  * --dev /dev) is invisible to Vulkan, so it is no adapter here either: DXGI, D3DKMT and DXCore must
  * name the adapter whose LUID the Vulkan devices carry (vulkan.cpp fix_device_luid), else vkd3d-proton
  * finds no device for the DXCore adapter. NVIDIA's driver also works through /dev/nvidia*. */
-bool tt_drm_card_reachable(const std::string &card, const std::string &dev_dir, long ven)
+static bool drm_card_has_render(const std::string &dev_dir, long ven)
 {
-    if (drm_root_override()) return true;   /* synthetic sysfs: no device nodes */
-    if (!access(("/dev/dri/" + card).c_str(), R_OK | W_OK)) return true;
     if (ven == 0x10de && !access("/dev/nvidiactl", R_OK | W_OK)) return true;
     bool r = false;
     if (DIR *d = opendir((dev_dir + "/drm").c_str())) {
@@ -703,6 +741,13 @@ bool tt_drm_card_reachable(const std::string &card, const std::string &dev_dir, 
         closedir(d);
     }
     return r;
+}
+
+bool tt_drm_card_reachable(const std::string &card, const std::string &dev_dir, long ven)
+{
+    if (drm_root_override()) return true;   /* synthetic sysfs: no device nodes */
+    if (!access(("/dev/dri/" + card).c_str(), R_OK | W_OK)) return true;
+    return drm_card_has_render(dev_dir, ven);
 }
 
 static bool parse_hex_u32(const char *&p, const char *end, unsigned max_digits, uint32_t max_val, uint32_t *out)
@@ -1209,6 +1254,7 @@ static void scan_adapters(std::vector<tt_display_adapter> &out)
             if (std::find(cards.begin(), cards.end(), c) == cards.end()) cards.push_back(c);
     }
     std::vector<std::string> seen_real;
+    std::vector<bool> has_render;
     for (const auto &c : cards) {
         std::string dev = std::string(drm_root()) + "/" + c + "/device";
         long ven = read_hex(dev + "/vendor", -1);
@@ -1259,8 +1305,20 @@ static void scan_adapters(std::vector<tt_display_adapter> &out)
         tt_display_gpu_name(true, have_bdf, a.pci_domain, a.pci_bus, a.pci_dev, a.pci_func,
                             a.ven, a.dev, a.vendor, sizeof a.vendor, a.name, sizeof a.name);
         out.push_back(a);
+        has_render.push_back(drm_root_override() ? true : drm_card_has_render(dev, ven));
     }
     if (out.size() > 1) {
+        if (!drm_root_override()) {
+            /* Rank render-capable GPUs ahead of KMS-only framebuffers (e.g. QEMU stdvga alongside a real GPU)
+             * so EnumDisplayDevices, D3DKMT, WMI, and DXGI pick the same primary adapter. */
+            std::vector<size_t> ord(out.size());
+            for (size_t i = 0; i < ord.size(); i++) ord[i] = i;
+            std::stable_sort(ord.begin(), ord.end(), [&](size_t i, size_t j) { return has_render[i] && !has_render[j]; });
+            std::vector<tt_display_adapter> sorted;
+            sorted.reserve(out.size());
+            for (size_t i : ord) sorted.push_back(out[i]);
+            out.swap(sorted);
+        }
         tt_gpu_pref pref = tt_gpu_preference_get();
         if (pref.mode != TT_GPU_PREF_NONE) {
             std::stable_sort(out.begin(), out.end(), [&pref](const tt_display_adapter &a, const tt_display_adapter &b) {

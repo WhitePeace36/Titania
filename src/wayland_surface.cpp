@@ -2,7 +2,15 @@
 #include "wayland_internal.h"
 #include "user_focus.h"
 #include "gamma.h"
+#include <cmath>
 #include <new>
+
+static inline int clamp_i32_d(double v, int lo, int hi)
+{
+    if (std::isnan(v) || v <= (double)lo) return lo;
+    if (v >= (double)hi) return hi;
+    return (int)v;
+}
 
 /* ------------------------------------------------------------------ shm background buffer */
 
@@ -46,9 +54,12 @@ static void declare_opaque(struct tt_wl_window *ww, bool alpha)
     int want = alpha ? 0 : 1;
     if (ww->opaque_state == want || !ww->surface) return;
     if (alpha) {
+        int prev = ww->opaque_state;
         ww->opaque_state = want;
-        ww->opaque_decls++;
-        wl_surface_set_opaque_region(ww->surface, NULL);
+        if (prev > 0) {
+            ww->opaque_decls++;
+            wl_surface_set_opaque_region(ww->surface, NULL);
+        }
         return;
     }
     struct wl_region *r = wl.compositor ? wl_compositor_create_region(wl.compositor) : NULL;
@@ -718,10 +729,10 @@ static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const 
                 int sw = (ww->viewport && ww->surf_w > 0) ? ww->surf_w : g->w;
                 int sh = (ww->viewport && ww->surf_h > 0) ? ww->surf_h : g->h;
                 double sx = (double)sw / g->w, sy = (double)sh / g->h;
-                int32_t sx1 = std::max<int32_t>(0, std::min<int32_t>(sw, (int32_t)floor(c.left * sx)));
-                int32_t sy1 = std::max<int32_t>(0, std::min<int32_t>(sh, (int32_t)floor(c.top * sy)));
-                int32_t sx2 = std::max<int32_t>(sx1, std::min<int32_t>(sw, (int32_t)ceil(c.right * sx)));
-                int32_t sy2 = std::max<int32_t>(sy1, std::min<int32_t>(sh, (int32_t)ceil(c.bottom * sy)));
+                int32_t sx1 = clamp_i32_d(floor(c.left * sx), 0, sw);
+                int32_t sy1 = clamp_i32_d(floor(c.top * sy), 0, sh);
+                int32_t sx2 = clamp_i32_d(ceil(c.right * sx), sx1, sw);
+                int32_t sy2 = clamp_i32_d(ceil(c.bottom * sy), sy1, sh);
                 if (sx2 > sx1 && sy2 > sy1) wl_surface_damage(ww->surface, sx1, sy1, sx2 - sx1, sy2 - sy1);
             }
         }
@@ -1162,9 +1173,9 @@ void tt_wl::send_input_region(struct tt_wl_window *ww)
         /* surface coordinates: the buffer may be scaled to the surface (viewport) */
         double sx = ww->app_w > 0 && ww->surf_w > 0 ? (double)ww->surf_w / ww->app_w : 1.0, sy = ww->app_h > 0 && ww->surf_h > 0 ? (double)ww->surf_h / ww->app_h : 1.0;
         for (int i = 0; i < n; i++) {
-            double lo = (double)(INT32_MIN / 2), hi = (double)(INT32_MAX / 2);
-            int x1 = (int)std::clamp(floor(b[i].x1 * sx), lo, hi), y1 = (int)std::clamp(floor(b[i].y1 * sy), lo, hi);
-            int x2 = (int)std::clamp(ceil(b[i].x2 * sx), lo, hi), y2 = (int)std::clamp(ceil(b[i].y2 * sy), lo, hi);
+            int lo = INT32_MIN / 2, hi = INT32_MAX / 2;
+            int x1 = clamp_i32_d(floor(b[i].x1 * sx), lo, hi), y1 = clamp_i32_d(floor(b[i].y1 * sy), lo, hi);
+            int x2 = clamp_i32_d(ceil(b[i].x2 * sx), lo, hi), y2 = clamp_i32_d(ceil(b[i].y2 * sy), lo, hi);
             if (x2 > x1 && y2 > y1) wl_region_add(r, x1, y1, x2 - x1, y2 - y1);
         }
         wl_surface_set_input_region(ww->surface, r);
