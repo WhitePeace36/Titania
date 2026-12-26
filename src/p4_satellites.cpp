@@ -2531,6 +2531,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         refs.hold(this);
         struct MimeSaveCtx {
             std::string path;
+            std::u16string wpath;
             std::string local_unix;
             std::string beside;
             int lfd = -1;
@@ -2544,11 +2545,10 @@ struct MimeBodyImpl final : IMimeBody_sat {
                     static void *s_close;
                     auto pClose = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s_close, "kernel32", "CloseHandle");
                     if (pClose) pClose(hf);
-                    if (!committed && !existed && !path.empty()) {
+                    if (!committed && !existed && !wpath.empty()) {
                         static void *s_del;
                         auto pDel = (BOOL (WINAPI *)(const WCHAR *))tt_cached_builtin(&s_del, "kernel32", "DeleteFileW");
-                        tt::U16 wp(path.c_str());
-                        if (pDel && wp.c_str()) pDel(wp.c_str());
+                        if (pDel) pDel(reinterpret_cast<const WCHAR *>(wpath.c_str()));
                     }
                 }
             }
@@ -2574,11 +2574,15 @@ struct MimeBodyImpl final : IMimeBody_sat {
         if (!buf) return E_OUTOFMEMORY;
         refs.hold(buf, tt_heap_free);
 
+        {
+            tt::U16 wp(ctx->path.c_str());
+            if (!wp.c_str()) return E_OUTOFMEMORY;
+            ctx->wpath.assign(reinterpret_cast<const char16_t *>(wp.c_str()));
+        }
+        const WCHAR *wp_cstr = reinterpret_cast<const WCHAR *>(ctx->wpath.c_str());
         static void *s_gfa;
         auto pGfa = (DWORD (WINAPI *)(const WCHAR *))tt_cached_builtin(&s_gfa, "kernel32", "GetFileAttributesW");
-        tt::U16 wp(ctx->path.c_str());
-        if (!wp.c_str()) return E_OUTOFMEMORY;
-        DWORD existing_attrs = pGfa ? pGfa(wp.c_str()) : 0xFFFFFFFFu;
+        DWORD existing_attrs = pGfa ? pGfa(wp_cstr) : 0xFFFFFFFFu;
         bool may_beside = (existing_attrs != 0xFFFFFFFFu) &&
                           !(existing_attrs & (0x1u /* READONLY */ | 0x2u /* HIDDEN */ | 0x4u /* SYSTEM */ | 0x10u /* DIRECTORY */));
         if (may_beside) {
@@ -2595,7 +2599,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
             auto pOpen = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))
                 tt_cached_builtin(&s_open, "kernel32", "CreateFileW");
             if (!pOpen) return E_OUTOFMEMORY;
-            ctx->hf = pOpen(wp.c_str(), 0x40000000u /* GENERIC_WRITE */, 7, nullptr,
+            ctx->hf = pOpen(wp_cstr, 0x40000000u /* GENERIC_WRITE */, 7, nullptr,
                             4 /* OPEN_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
             if (ctx->hf == INVALID_HANDLE_VALUE) {
                 DWORD e = tt_get_last_error();
@@ -3533,6 +3537,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
                 ULONG wr = 0;
                 { tt::AppCall app; hr = pStm->Write(gbuf, step, &wr); }
                 if (FAILED(hr)) break;
+                if (wr > step) wr = step;
                 if (wr == 0) { hr = E_FAIL; break; }
                 off += wr;
             }
