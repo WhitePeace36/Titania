@@ -876,7 +876,6 @@ struct WnfStateEntry {
     ULONG change_stamp = 0;
     std::vector<uint8_t> data;
 };
-constexpr size_t MAX_WNF_ENTRIES = 4096;
 pthread_mutex_t g_wnf_mu = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<uint64_t, WnfStateEntry> g_wnf_store;
 ULONG g_wnf_serial_group = 1;
@@ -1440,7 +1439,6 @@ static WINAPI NTSTATUS tt_RtlPublishWnfStateData(ULONG64 state_name, const void 
     tt::ScopedLock l(g_wnf_mu);
     auto it = g_wnf_store.find(state_name);
     if (it == g_wnf_store.end()) {
-        if (g_wnf_store.size() >= MAX_WNF_ENTRIES) return (NTSTATUS)0xC000009Au; /* STATUS_INSUFFICIENT_RESOURCES */
         it = g_wnf_store.emplace(state_name, WnfStateEntry{}).first;
     }
     it->second.change_stamp++;
@@ -1462,7 +1460,6 @@ static WINAPI NTSTATUS tt_RtlTestAndPublishWnfStateData(ULONG64 state_name, cons
     ULONG cur_stamp = (it != g_wnf_store.end()) ? it->second.change_stamp : 0u;
     if (cur_stamp != match_stamp) return ST_UNSUCCESSFUL;
     if (it == g_wnf_store.end()) {
-        if (g_wnf_store.size() >= MAX_WNF_ENTRIES) return (NTSTATUS)0xC000009Au; /* STATUS_INSUFFICIENT_RESOURCES */
         it = g_wnf_store.emplace(state_name, WnfStateEntry{}).first;
     }
     it->second.change_stamp++;
@@ -1941,7 +1938,6 @@ static WINAPI NTSTATUS tt_RtlQueryModuleInformation(ULONG *info_len, ULONG size_
     struct entry { void *base; ULONG size; USHORT name; char path[256]; };
     struct module { void *section, *mapped, *base; ULONG size, flags; USHORT load, init, count, name; char path[256]; };
     constexpr ULONG head = sizeof(void *);
-    constexpr ULONG MAX_MOD_BUF = 64u << 20;
     static_assert(sizeof(entry) == (TT_64 ? 272 : 268) && sizeof(module) == (TT_64 ? 0x128 : 0x11C), "RTL_MODULE_EXTENDED_INFO, RTL_PROCESS_MODULE_INFORMATION");
     if (!info_len) return ST_INVALID_PARAMETER;
     if (size_per_mod != sizeof(void *) && size_per_mod != sizeof(entry)) return (NTSTATUS)0xC00000F0;   /* STATUS_INVALID_PARAMETER_2 */
@@ -1968,7 +1964,6 @@ static WINAPI NTSTATUS tt_RtlQueryModuleInformation(ULONG *info_len, ULONG size_
     struct RawGuard { uint8_t **p; bool guest; ~RawGuard() { if (*p) { if (guest) tt_heap_free(*p); else free(*p); } } } rg{ &raw_buf, qsi_hk != nullptr };
     for (int tries = 0; tries < 8; tries++) {
         if (cap < head) return (NTSTATUS)0xC0000004;
-        if (cap > MAX_MOD_BUF) return (NTSTATUS)0xC0000017;
         free_raw(raw_buf);
         raw_buf = (uint8_t *)(qsi_hk ? tt_heap_alloc(cap, false) : malloc(cap));
         if (!raw_buf) return (NTSTATUS)0xC0000017;
@@ -1986,7 +1981,7 @@ static WINAPI NTSTATUS tt_RtlQueryModuleInformation(ULONG *info_len, ULONG size_
         }
         if (st == ST_SUCCESS) break;
         if (st != (NTSTATUS)0xC0000004) return st;
-        cap = (got > cap) ? got : (cap <= MAX_MOD_BUF - 4096u ? cap + 4096u : 0u);
+        cap = (got > cap) ? got : (cap <= UINT32_MAX - 4096u ? cap + 4096u : 0u);
         if (!cap) return (NTSTATUS)0xC0000017;
     }
     if (st < 0) return st;
@@ -2023,23 +2018,38 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValueWithFallback(HANDLE primary, HAND
     local_name.Length = (USHORT)(tmp_name.size() * 2);
     local_name.MaximumLength = (USHORT)(tmp_name.size() >= 0x7FFFu ? 0xFFFEu : (tmp_name.size() + 1) * 2);
     local_name.Buffer = (WCHAR *)tmp_name.c_str();
-    size_t alloc_sz = 12u + (size_t)std::min<ULONG>(buf_len, 1u << 20) + 64u;
-    std::vector<uint8_t> kvi(alloc_sz);
+    size_t alloc_sz = 12u + (size_t)std::min<ULONG>(buf_len, 4096u) + 64u;
+    uint8_t *kvi = (uint8_t *)malloc(alloc_sz);
+    if (!kvi) return (NTSTATUS)0xC0000017;
+    struct KviGuard { uint8_t *p; ~KviGuard() { free(p); } } kvi_g{ kvi };
     ULONG need = 0;
-    NTSTATUS st = primary ? tt_nt_query_value_key_internal(primary, &local_name, 2, kvi.data(), (ULONG)kvi.size(), &need) : ST_NOT_FOUND_P;
-    if (st && fallback) st = tt_nt_query_value_key_internal(fallback, &local_name, 2, kvi.data(), (ULONG)kvi.size(), &need);
+    HANDLE matched = primary;
+    NTSTATUS st = primary ? tt_nt_query_value_key_internal(primary, &local_name, 2, kvi, (ULONG)alloc_sz, &need) : ST_NOT_FOUND_P;
+    if (st && st != (NTSTATUS)0x80000005 && st != ST_BUFFER_TOO_SMALL_P && fallback) {
+        matched = fallback;
+        st = tt_nt_query_value_key_internal(fallback, &local_name, 2, kvi, (ULONG)alloc_sz, &need);
+    }
+    if ((st == (NTSTATUS)0x80000005 || st == ST_BUFFER_TOO_SMALL_P) &&
+        matched && buf && need >= 12u && need - 12u <= buf_len && need > alloc_sz) {
+        uint8_t *kvi2 = (uint8_t *)malloc(need);
+        if (!kvi2) return (NTSTATUS)0xC0000017;
+        free(kvi_g.p);
+        kvi = kvi_g.p = kvi2;
+        alloc_sz = need;
+        st = tt_nt_query_value_key_internal(matched, &local_name, 2, kvi, (ULONG)alloc_sz, &need);
+    }
     if (st == (NTSTATUS)0x80000005 || st == ST_BUFFER_TOO_SMALL_P) {
         if (ret_len && need >= 12u) *ret_len = need - 12u;
         return st;
     }
     if (st) return st;
     ULONG vt = 0, dl = 0;
-    memcpy(&vt, kvi.data() + 4, 4);
-    memcpy(&dl, kvi.data() + 8, 4);
+    memcpy(&vt, kvi + 4, 4);
+    memcpy(&dl, kvi + 8, 4);
     if (type) *type = vt;
     if (ret_len) *ret_len = dl;
     if (!buf || buf_len < dl) return ST_BUFFER_TOO_SMALL_P;
-    if (dl && 12u + dl <= kvi.size()) memcpy(buf, kvi.data() + 12, dl);
+    if (dl && 12u + (size_t)dl <= alloc_sz) memcpy(buf, kvi + 12, dl);
     return ST_SUCCESS;
 }
 

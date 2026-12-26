@@ -26,8 +26,11 @@
 #include "codepage.h"
 #include "timezones.h"
 #include "util/file_save.h"
+#include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/rwlock.h"
 #include "util/str_conv.h"
+#include <limits.h>
 #include <new>
 
 namespace {
@@ -138,17 +141,15 @@ static bool ieq(const ws &a, const ws &b)
     for (size_t i = 0; i < a.size(); i++) if (tt_upcase16(a[i]) != tt_upcase16(b[i])) return false;
     return true;
 }
-/* a longer text, or one without an end, is refused (ERROR_NOACCESS): never written cut */
-static constexpr size_t INI_TEXT_MAX = 1u << 24;
-static constexpr uint64_t INI_FILE_MAX = 64u << 20;
 static ws from_w(const WCHAR *s) { return s ? ws((const char16_t *)s) : ws(); }
 static bool safe_from_w(const WCHAR *s, ws &out)
 {
     out.clear();
     if (!s) return true;
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(s, INI_TEXT_MAX, &len)) return false;
-    out.assign((const char16_t *)s, len);
+    size_t len = 0, bytes = 0;
+    if (!tt_peek_len(s, &len) || !tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    out.resize(len);
+    if (len && !tt_peek_copy(&out[0], s, bytes)) { out.clear(); return false; }
     return true;
 }
 static bool safe_from_a(const char *s, ws &out)
@@ -156,8 +157,9 @@ static bool safe_from_a(const char *s, ws &out)
     out.clear();
     if (!s) return true;
     size_t len = 0;
-    if (!tt_safe_cstrnlen(s, INI_TEXT_MAX, &len)) return false;
-    std::string tmp(s, len);
+    if (!tt_peek_len(s, &len)) return false;
+    std::string tmp(len, '\0');
+    if (len && !tt_peek_copy(&tmp[0], s, len)) return false;
     WCHAR *w = tt_acp2w(tmp.c_str(), -1);
     if (!w) return false;
     out.assign((const char16_t *)w);
@@ -169,26 +171,28 @@ static bool safe_list_w(const WCHAR *list, std::vector<WCHAR> &out)
     out.clear();
     if (!list) return true;
     const WCHAR *p = list;
-    while (out.size() < INI_TEXT_MAX) {
-        size_t n = 0;
-        if (!tt_safe_cwcsnlen(p, INI_TEXT_MAX, &n)) return false;
-        out.insert(out.end(), p, p + n);
-        out.push_back(0);
+    for (;;) {
+        size_t n = 0, bytes = 0;
+        if (!tt_peek_len(p, &n) || !tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
+        size_t base = out.size();
+        out.resize(base + n + 1);
+        if (n && !tt_peek_copy(out.data() + base, p, bytes)) { out.clear(); return false; }
+        out[base + n] = 0;
         if (n == 0) return true;
         p += n + 1;
     }
-    return false;
 }
 static bool safe_list_a(const char *list, ws &out)
 {
     out.clear();
     if (!list) return true;
     const char *p = list;
-    while (out.size() < INI_TEXT_MAX) {
+    for (;;) {
         size_t n = 0;
-        if (!tt_safe_cstrnlen(p, INI_TEXT_MAX, &n)) return false;
+        if (!tt_peek_len(p, &n)) return false;
         if (n == 0) { out += u'\0'; return true; }
-        std::string seg(p, n);
+        std::string seg(n, '\0');
+        if (!tt_peek_copy(&seg[0], p, n)) return false;
         WCHAR *w = tt_acp2w(seg.c_str(), -1);
         if (!w) return false;
         out.append((const char16_t *)w);
@@ -196,7 +200,6 @@ static bool safe_list_a(const char *list, ws &out)
         out += u'\0';
         p += n + 1;
     }
-    return false;
 }
 
 /* The file as Windows opens it: writes with GENERIC_READ | GENERIC_WRITE sharing read and write
@@ -501,7 +504,7 @@ static std::shared_ptr<const ini_file> load_read(const ws &file)
     if (full.size() == 11 && ieq(full, u"C:\\windows\\")) return empty_ini_snap();
     std::string key = cache_key(full);
     struct stat st;
-    if (key.empty() || stat(key.c_str(), &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > INI_FILE_MAX) return empty_ini_snap();
+    if (key.empty() || stat(key.c_str(), &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > SIZE_MAX) return empty_ini_snap();
     if (tt_share_check(st.st_dev, st.st_ino, 1 /* FILE_READ_DATA */, 7 /* FILE_SHARE_READ | WRITE | DELETE */)) return empty_ini_snap();
     std::shared_ptr<IniEntry> entry;
     std::shared_ptr<const ini_file> snap;
@@ -535,16 +538,24 @@ static std::shared_ptr<const ini_file> load_read(const ws &file)
     /* not while a writer is at it (half a file); but some other program's lock does not stop a read */
     bool locked;
     (void)tt_save_flock(fileno(fp), LOCK_SH, 200, &locked);
-    if (fstat(fileno(fp), &st2) || st2.st_size < 0 || (uint64_t)st2.st_size > INI_FILE_MAX) {
+    if (fstat(fileno(fp), &st2) || st2.st_size < 0 || (uint64_t)st2.st_size > SIZE_MAX) {
         if (locked) tt_flock_unlock_ns(fileno(fp));
         fclose(fp);
         return empty_ini_snap();
     }
-    std::string data((size_t)st2.st_size, '\0');
-    size_t got = data.empty() ? 0 : fread(&data[0], 1, data.size(), fp);
+    size_t want = (size_t)st2.st_size;
+    char *raw = want ? (char *)malloc(want) : nullptr;
+    if (want && !raw) {
+        if (locked) tt_flock_unlock_ns(fileno(fp));
+        fclose(fp);
+        return empty_ini_snap();
+    }
+    size_t got = want ? fread(raw, 1, want, fp) : 0;
     if (locked) tt_flock_unlock_ns(fileno(fp));
     fclose(fp);
-    data.resize(got);
+    std::string data;
+    if (got) data.assign(raw, got);
+    free(raw);
     auto nf = try_shared<ini_file>();
     if (!nf) return empty_ini_snap();
     parse_file_data(*nf, data, st2);
@@ -563,22 +574,27 @@ static bool lock_and_read(ini_handle &fh, std::string &old)
     struct stat st;
     if (DWORD e = fh.lk.lock(fh.h)) { tt_set_last_error(e); return false; }
     if (fstat(fh.lk.fd(), &st)) { tt_set_last_error(tt_errno_to_win(errno)); return false; }
-    if (st.st_size < 0 || (uint64_t)st.st_size > INI_FILE_MAX) {
+    if (st.st_size < 0 || (uint64_t)st.st_size > SIZE_MAX) {
         tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
         return false;
     }
     size_t want = (size_t)st.st_size;
-    old.assign(want, '\0');
+    char *raw = want ? (char *)malloc(want) : nullptr;
+    if (want && !raw) {
+        tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        return false;
+    }
     size_t got = 0;
     auto rf = k32<rf_t>("ReadFile");
     while (got < want) {
         DWORD chunk = (DWORD)std::min<size_t>(want - got, 1u << 20);
         DWORD n = 0;
-        if (!rf(fh.h, &old[got], chunk, &n, nullptr)) return false;
+        if (!rf(fh.h, raw + got, chunk, &n, nullptr)) { free(raw); return false; }
         if (n == 0) break;
         got += n;
     }
-    old.resize(got);
+    old.assign(raw, got);
+    free(raw);
     return true;
 }
 /* edit(text, utf8) on the text of a file that holds old, new content in out; false: nothing to write */
@@ -712,13 +728,18 @@ bool reg_get_sz(HKEY k, const ws *name, ws &val)
     if (!fn) return false;
     DWORD type = 0, cb = 0;
     LPCWSTR wn = name ? (LPCWSTR)name->c_str() : nullptr;
-    if (fn(k, wn, nullptr, &type, nullptr, &cb) != 0 || type != REG_SZ_ || cb > INI_TEXT_MAX * 2) return false;
-    std::vector<WCHAR> buf(cb / 2 + 2, 0);
-    DWORD cb2 = (DWORD)(buf.size() * 2);
-    if (fn(k, wn, nullptr, &type, (BYTE *)buf.data(), &cb2) != 0 || type != REG_SZ_) return false;
+    if (fn(k, wn, nullptr, &type, nullptr, &cb) != 0 || type != REG_SZ_) return false;
+    size_t wcap = (size_t)cb / 2u + 2u;
+    size_t wbytes = 0;
+    if (!tt::checked_mul(wcap, sizeof(WCHAR), &wbytes) || wbytes > UINT32_MAX) return false;
+    WCHAR *buf = (WCHAR *)calloc(1, wbytes);
+    if (!buf) return false;
+    DWORD cb2 = (DWORD)wbytes;
+    if (fn(k, wn, nullptr, &type, (BYTE *)buf, &cb2) != 0 || type != REG_SZ_) { free(buf); return false; }
     size_t n = cb2 / 2;
     while (n > 0 && buf[n - 1] == 0) n--;
-    val.assign((const char16_t *)buf.data(), n);
+    val.assign((const char16_t *)buf, n);
+    free(buf);
     return true;
 }
 bool reg_set_sz(HKEY k, const ws &name, const ws &val)
@@ -1193,11 +1214,10 @@ static WINAPI BOOL tt_GetPrivateProfileStructW(LPCWSTR sec, LPCWSTR key, void *d
     if (!safe_from_w(sec, s) || !safe_from_w(key, k) || !safe_from_w(file, f)) {
         tt_set_last_error(ERROR_NOACCESS); return FALSE;
     }
-    constexpr UINT MAX_STRUCT_BYTES = 1u << 20;
-    if (size > MAX_STRUCT_BYTES) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+    if ((uint64_t)size > (UINT32_MAX - 4ull) / 2ull) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
     if (size && !tt_mem_writable(data, size)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     uint64_t need_chars = (uint64_t)size * 2ull + 2ull;
-    DWORD cap = (DWORD)((uint64_t)size * 4ull + 8ull);
+    DWORD cap = (DWORD)(need_chars + 2ull);
     tt_set_last_error(0);
     DWORD n = get_string(&s, &k, nullptr, &out, cap, file ? f : ws(u"win.ini"));
     if (tt_get_last_error() == ERROR_FILE_NOT_FOUND || (uint64_t)n != need_chars || out.size() < need_chars) {
@@ -1205,15 +1225,17 @@ static WINAPI BOOL tt_GetPrivateProfileStructW(LPCWSTR sec, LPCWSTR key, void *d
     }
     auto hex = [](char16_t c) -> int { return c >= u'0' && c <= u'9' ? c - u'0' : (c | 0x20) >= u'a' && (c | 0x20) <= u'f' ? (c | 0x20) - u'a' + 10 : -1; };
     BYTE sum = 0, *d = (BYTE *)data;
-    std::vector<BYTE> tmp(size);
+    BYTE *tmp = size ? (BYTE *)malloc(size) : nullptr;
+    if (size && !tmp) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
     for (UINT i = 0; i <= size; i++) {
         int hi = hex(out[2 * i]), lo = hex(out[2 * i + 1]);
-        if (hi < 0 || lo < 0) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
+        if (hi < 0 || lo < 0) { free(tmp); tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
         BYTE v = (BYTE)(hi * 16 + lo);
         if (i < size) { tmp[i] = v; sum = (BYTE)(sum + v); }
-        else if (v != sum) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
+        else if (v != sum) { free(tmp); tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     }
-    if (size) memcpy(d, tmp.data(), size);
+    if (size) memcpy(d, tmp, size);
+    free(tmp);
     return TRUE;
 }
 static WINAPI BOOL tt_WritePrivateProfileStructW(LPCWSTR sec, LPCWSTR key, const void *data, UINT size, LPCWSTR file)
@@ -1224,14 +1246,24 @@ static WINAPI BOOL tt_WritePrivateProfileStructW(LPCWSTR sec, LPCWSTR key, const
         tt_set_last_error(ERROR_NOACCESS); return FALSE;
     }
     if (!data) return write_string(&s, &k, nullptr, file ? f : ws(u"win.ini"));
-    constexpr UINT MAX_STRUCT_BYTES = 1u << 20;
-    if (size > MAX_STRUCT_BYTES) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+    if ((uint64_t)size > (UINT32_MAX - 4ull) / 2ull) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
     if (size && !tt_mem_readable(data, size)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     static const char16_t hx[] = u"0123456789ABCDEF";
-    ws v; BYTE sum = 0;
-    v.reserve((size_t)size * 2 + 2);
-    for (UINT i = 0; i < size; i++) { BYTE b = ((const BYTE *)data)[i]; v += hx[b >> 4]; v += hx[b & 15]; sum = (BYTE)(sum + b); }
-    v += hx[sum >> 4]; v += hx[sum & 15];
+    size_t nch = (size_t)size * 2u + 2u, hbytes = 0;
+    if (!tt::checked_mul(nch, sizeof(char16_t), &hbytes)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
+    char16_t *hbuf = (char16_t *)malloc(hbytes);
+    if (!hbuf) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
+    BYTE sum = 0;
+    for (UINT i = 0; i < size; i++) {
+        BYTE b = ((const BYTE *)data)[i];
+        hbuf[2u * i] = hx[b >> 4];
+        hbuf[2u * i + 1u] = hx[b & 15];
+        sum = (BYTE)(sum + b);
+    }
+    hbuf[2u * size] = hx[sum >> 4];
+    hbuf[2u * size + 1u] = hx[sum & 15];
+    ws v(hbuf, nch);
+    free(hbuf);
     return write_string(&s, &k, &v, file ? f : ws(u"win.ini"));
 }
 static WINAPI DWORD tt_GetProfileStringW(LPCWSTR sec, LPCWSTR key, LPCWSTR def, LPWSTR buf, DWORD size) { return tt_GetPrivateProfileStringW(sec, key, def, buf, size, (LPCWSTR)u"win.ini"); }

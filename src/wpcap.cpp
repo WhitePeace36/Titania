@@ -720,9 +720,13 @@ static int read_offline_packet(PcapHandle *p, win_pcap_pkthdr **hdr_out, const u
         uint32_t ts_sub  = maybe_swap32(rec[1], p->swapped);
         uint32_t caplen  = maybe_swap32(rec[2], p->swapped);
         uint32_t origlen = maybe_swap32(rec[3], p->swapped);
-        if (caplen > 16u * 1024u * 1024u) {
-            snprintf(p->errbuf, sizeof(p->errbuf), "corrupt caplen");
-            return PCAP_ERROR;
+        struct stat st{};
+        if (fstat(fileno(p->fp), &st) == 0 && S_ISREG(st.st_mode)) {
+            off_t cur = ftello(p->fp);
+            if (cur >= 0 && st.st_size >= cur && (uint64_t)caplen > (uint64_t)(st.st_size - cur)) {
+                snprintf(p->errbuf, sizeof(p->errbuf), "truncated packet payload");
+                return PCAP_ERROR;
+            }
         }
         uint8_t *pbuf = p->ensure_guest_pkt(caplen);
         win_pcap_pkthdr *ghdr = p->ensure_guest_hdr();
@@ -1978,7 +1982,6 @@ static CDECL void tt_pcap_dump(uint8_t *user, const win_pcap_pkthdr *h, const ui
     if (!is_live_dumper(d) || !d->fp || !h || !tt_mem_readable(h, sizeof(win_pcap_pkthdr))) return;
     win_pcap_pkthdr hdr{};
     memcpy(&hdr, h, sizeof(hdr));
-    if (hdr.caplen > 16u * 1024u * 1024u) return;
     if (hdr.caplen && (!sp || !tt_mem_readable(sp, hdr.caplen))) return;
     uint32_t rec[4] = { (uint32_t)hdr.ts.tv_sec, (uint32_t)hdr.ts.tv_usec, hdr.caplen, hdr.len };
     fwrite(rec, 4, 4, d->fp);
@@ -2816,7 +2819,7 @@ static CDECL void tt_pcap_remoteact_cleanup(void)
 
 static CDECL win_pcap_send_queue *tt_pcap_sendqueue_alloc(uint32_t memsize)
 {
-    if (memsize == 0 || memsize > 64u * 1024u * 1024u) return nullptr;
+    if (memsize == 0) return nullptr;
     auto *q = (win_pcap_send_queue *)tt_heap_alloc(sizeof(win_pcap_send_queue), true);
     if (!q) return nullptr;
     char *buf = (char *)tt_heap_alloc(memsize, false);
@@ -2848,30 +2851,47 @@ static CDECL int tt_pcap_sendqueue_queue(win_pcap_send_queue *queue, const win_p
     if (!queue || !pkt_header || !tt_mem_readable(pkt_header, sizeof(win_pcap_pkthdr))) return PCAP_ERROR;
     win_pcap_pkthdr hdr{};
     memcpy(&hdr, pkt_header, sizeof(hdr));
-    if (hdr.caplen > 64u * 1024u * 1024u) return PCAP_ERROR;
-    std::vector<uint8_t> payload;
+    uint32_t max_cap = 0;
+    {
+        tt::ScopedLock l(g_pcap_lock);
+        auto it = g_pcap_sendqueues.find(queue);
+        if (it == g_pcap_sendqueues.end()) return PCAP_ERROR;
+        max_cap = std::min(queue->maxlen, it->second.alloc_cap);
+    }
+    if (hdr.caplen > max_cap) return PCAP_ERROR;
+    uint8_t *payload = nullptr;
     if (hdr.caplen > 0) {
         if (!pkt_data || !tt_mem_readable(pkt_data, hdr.caplen)) return PCAP_ERROR;
-        payload.resize(hdr.caplen);
-        memcpy(payload.data(), pkt_data, hdr.caplen);
+        payload = (uint8_t *)malloc(hdr.caplen);
+        if (!payload) return PCAP_ERROR;
+        if (!tt_peek_copy(payload, pkt_data, hdr.caplen)) { free(payload); return PCAP_ERROR; }
     }
-    tt::ScopedLock l(g_pcap_lock);
-    auto it = g_pcap_sendqueues.find(queue);
-    if (it == g_pcap_sendqueues.end()) return PCAP_ERROR;
-    const SendQueueMeta &meta = it->second;
-    uint32_t cap = std::min(queue->maxlen, meta.alloc_cap);
-    uint32_t cur_len = queue->len;
-    if (cur_len > cap || hdr.caplen > cap) return PCAP_ERROR;
-    uint64_t need = (uint64_t)cur_len + sizeof(win_pcap_pkthdr) + hdr.caplen;
-    if (need > cap) return PCAP_ERROR;
-    memcpy(meta.buf + cur_len, &hdr, sizeof(win_pcap_pkthdr));
-    cur_len += (uint32_t)sizeof(win_pcap_pkthdr);
-    if (hdr.caplen > 0) {
-        memcpy(meta.buf + cur_len, payload.data(), hdr.caplen);
-        cur_len += hdr.caplen;
+    int rc = 0;
+    {
+        tt::ScopedLock l(g_pcap_lock);
+        auto it = g_pcap_sendqueues.find(queue);
+        if (it == g_pcap_sendqueues.end()) {
+            rc = PCAP_ERROR;
+        } else {
+            const SendQueueMeta &meta = it->second;
+            uint32_t cap = std::min(queue->maxlen, meta.alloc_cap);
+            uint32_t cur_len = queue->len;
+            uint64_t need = (uint64_t)cur_len + sizeof(win_pcap_pkthdr) + hdr.caplen;
+            if (cur_len > cap || hdr.caplen > cap || need > cap) {
+                rc = PCAP_ERROR;
+            } else {
+                memcpy(meta.buf + cur_len, &hdr, sizeof(win_pcap_pkthdr));
+                cur_len += (uint32_t)sizeof(win_pcap_pkthdr);
+                if (hdr.caplen > 0) {
+                    memcpy(meta.buf + cur_len, payload, hdr.caplen);
+                    cur_len += hdr.caplen;
+                }
+                queue->len = cur_len;
+            }
+        }
     }
-    queue->len = cur_len;
-    return 0;
+    free(payload);
+    return rc;
 }
 
 static CDECL uint32_t tt_pcap_sendqueue_transmit(PcapHandle *p, win_pcap_send_queue *queue, int sync)

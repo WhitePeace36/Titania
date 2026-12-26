@@ -12,10 +12,12 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guid.h"
+#include "util/peek_len.h"
 #include "util/str_conv.h"
 #include "util/unwind_undo.h"
 #include <arpa/inet.h>
 #include <atomic>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -612,19 +614,22 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
     tt_read_once(req, request);
     tt_read_once(rep, reply);
 
-    if (optional_security_count > 256 ||
-        (optional_security_count && (!optional_security || !tt_mem_readable(optional_security, optional_security_count * sizeof(void *))))) {
+    size_t opt_bytes = 0, rep_bytes = 0;
+    if (optional_security_count &&
+        (!optional_security || !tt::checked_mul((size_t)optional_security_count, sizeof(void *), &opt_bytes) ||
+         !tt_mem_readable(optional_security, opt_bytes))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (rep.ResultListLength == 0 || rep.ResultListLength > 256 ||
+    if (rep.ResultListLength == 0 ||
+        !tt::checked_mul((size_t)rep.ResultListLength, sizeof(DWORD), &rep_bytes) ||
         !rep.GrantedAccessMask || !rep.Error ||
-        !tt_mem_writable(rep.GrantedAccessMask, rep.ResultListLength * sizeof(DWORD)) ||
-        !tt_mem_writable(rep.Error, rep.ResultListLength * sizeof(DWORD))) {
+        !tt_mem_writable(rep.GrantedAccessMask, rep_bytes) ||
+        !tt_mem_writable(rep.Error, rep_bytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (rep.SaclEvaluationResults && !tt_mem_writable(rep.SaclEvaluationResults, rep.ResultListLength * sizeof(DWORD))) {
+    if (rep.SaclEvaluationResults && !tt_mem_writable(rep.SaclEvaluationResults, rep_bytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -763,10 +768,6 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
         {
             auto &st = authz_state();
             tt::ScopedLock lk(st.mu);
-            if (st.results.size() >= 4096) {
-                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-                return FALSE;
-            }
             hr = (HANDLE)(st.next_id++);
             st.results[hr] = granted;
         }
@@ -802,12 +803,14 @@ static WINAPI BOOL tt_AuthzAddSidsToContext(HANDLE client_context, SID_AND_ATTRI
     }
     *new_context = nullptr;
     if (!client_context) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (sid_count > 256 || restricted_count > 256) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (sid_count && (!sids || !tt_mem_readable(sids, sid_count * sizeof(SID_AND_ATTRIBUTES_A_)))) {
+    size_t sid_bytes = 0, rest_bytes = 0;
+    if (sid_count && (!sids || !tt::checked_mul((size_t)sid_count, sizeof(SID_AND_ATTRIBUTES_A_), &sid_bytes) ||
+                      !tt_mem_readable(sids, sid_bytes))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (restricted_count && (!restricted_sids || !tt_mem_readable(restricted_sids, restricted_count * sizeof(SID_AND_ATTRIBUTES_A_)))) {
+    if (restricted_count && (!restricted_sids || !tt::checked_mul((size_t)restricted_count, sizeof(SID_AND_ATTRIBUTES_A_), &rest_bytes) ||
+                             !tt_mem_readable(restricted_sids, rest_bytes))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -835,7 +838,6 @@ static WINAPI BOOL tt_AuthzAddSidsToContext(HANDLE client_context, SID_AND_ATTRI
         tt::ScopedLock lk(st.mu);
         auto it = st.ctxs.find(client_context);
         if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (st.ctxs.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         AuthzClientCtx nc = it->second;
         nc.dyn_groups_ptr = nullptr;
         nc.dyn_restricted_ptr = nullptr;
@@ -861,14 +863,16 @@ static WINAPI BOOL tt_AuthzCachedAccessCheck(DWORD flags, HANDLE results_handle,
     AUTHZ_ACCESS_REPLY_ rep{};
     memcpy(&req, request, sizeof(req));
     memcpy(&rep, reply, sizeof(rep));
-    if (rep.ResultListLength == 0 || rep.ResultListLength > 256 ||
+    size_t rep_bytes = 0;
+    if (rep.ResultListLength == 0 ||
+        !tt::checked_mul((size_t)rep.ResultListLength, sizeof(DWORD), &rep_bytes) ||
         !rep.GrantedAccessMask || !rep.Error ||
-        !tt_mem_writable(rep.GrantedAccessMask, rep.ResultListLength * sizeof(DWORD)) ||
-        !tt_mem_writable(rep.Error, rep.ResultListLength * sizeof(DWORD))) {
+        !tt_mem_writable(rep.GrantedAccessMask, rep_bytes) ||
+        !tt_mem_writable(rep.Error, rep_bytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (rep.SaclEvaluationResults && !tt_mem_writable(rep.SaclEvaluationResults, rep.ResultListLength * sizeof(DWORD))) {
+    if (rep.SaclEvaluationResults && !tt_mem_writable(rep.SaclEvaluationResults, rep_bytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -920,7 +924,6 @@ static WINAPI BOOL tt_AuthzInitializeContextFromAuthzContext(DWORD flags, HANDLE
         tt::ScopedLock lk(st.mu);
         auto it = st.ctxs.find(client_context);
         if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (st.ctxs.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         AuthzClientCtx nc = it->second;
         nc.dyn_groups_ptr = nullptr;
         nc.dyn_restricted_ptr = nullptr;
@@ -1093,7 +1096,6 @@ static CDECL BOOL tt_AuthzInitializeObjectAccessAuditEvent(DWORD flags, HANDLE a
     {
         auto &st = authz_state();
         tt::ScopedLock lk(st.mu);
-        if (st.audit_events.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         h = (HANDLE)(st.next_id++);
         st.audit_events.insert(h);
     }
@@ -1194,7 +1196,6 @@ static WINAPI BOOL tt_AuthzRegisterSecurityEventSource(DWORD flags, const WCHAR 
     {
         auto &st = authz_state();
         tt::ScopedLock lk(st.mu);
-        if (st.event_providers.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         h = (HANDLE)(st.next_id++);
         st.event_providers.insert(h);
     }
@@ -1264,7 +1265,6 @@ static WINAPI BOOL tt_AuthziAllocateAuditParams(void **ppParams, USHORT num_para
         return FALSE;
     }
     *ppParams = nullptr;
-    if (num_params > 256) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     size_t sz = 32u + (size_t)num_params * 32u;
     void *mem = calloc(1, sz);
     if (!mem) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -1326,7 +1326,6 @@ static WINAPI BOOL tt_AuthziInitializeAuditEventType(DWORD flags, USHORT categor
     {
         auto &st = authz_state();
         tt::ScopedLock lk(st.mu);
-        if (st.audit_event_types.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         h = (HANDLE)(st.next_id++);
         st.audit_event_types.insert(h);
     }
@@ -1371,7 +1370,6 @@ static WINAPI BOOL tt_AuthziInitializeAuditQueue(HANDLE rm, DWORD flags, DWORD h
     {
         auto &st = authz_state();
         tt::ScopedLock lk(st.mu);
-        if (st.audit_queues.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         h = (HANDLE)(st.next_id++);
         st.audit_queues.insert(h);
     }
@@ -1828,9 +1826,8 @@ static WINAPI DWORD tt_DsGetSpnA(DWORD svc_type, const char *svc_class, const ch
 
     std::vector<std::string> spns;
     if (n_inst > 0) {
-        if (n_inst > 256) return ERROR_INVALID_PARAMETER;
-        if (inst_names && !tt_mem_readable(inst_names, n_inst * sizeof(char *))) return ERROR_INVALID_PARAMETER;
-        if (inst_ports && !tt_mem_readable(inst_ports, n_inst * sizeof(USHORT))) return ERROR_INVALID_PARAMETER;
+        if (inst_names && !tt_mem_readable(inst_names, (size_t)n_inst * sizeof(char *))) return ERROR_INVALID_PARAMETER;
+        if (inst_ports && !tt_mem_readable(inst_ports, (size_t)n_inst * sizeof(USHORT))) return ERROR_INVALID_PARAMETER;
         for (USHORT i = 0; i < n_inst; i++) {
             std::string inst;
             if (inst_names && (!inst_names[i] || !read_astr_std(inst_names[i], inst, 512))) {
@@ -2215,9 +2212,8 @@ static WINAPI DWORD tt_DsGetSpnW(DWORD svc_type, const WCHAR *svc_class, const W
     };
 
     if (n_inst > 0) {
-        if (n_inst > 256) return ERROR_INVALID_PARAMETER;
-        if (inst_names && !tt_mem_readable(inst_names, n_inst * sizeof(WCHAR *))) return ERROR_INVALID_PARAMETER;
-        if (inst_ports && !tt_mem_readable(inst_ports, n_inst * sizeof(USHORT))) return ERROR_INVALID_PARAMETER;
+        if (inst_names && !tt_mem_readable(inst_names, (size_t)n_inst * sizeof(WCHAR *))) return ERROR_INVALID_PARAMETER;
+        if (inst_ports && !tt_mem_readable(inst_ports, (size_t)n_inst * sizeof(USHORT))) return ERROR_INVALID_PARAMETER;
         for (USHORT i = 0; i < n_inst; i++) {
             std::u16string inst;
             if (inst_names && inst_names[i] && !read_wstr_u16(inst_names[i], inst, 512))
@@ -2342,7 +2338,7 @@ static WINAPI DWORD tt_DsCrackSpn2W(const WCHAR *pszSpn, DWORD cSpn,
                                     DWORD *pcInstanceName, WCHAR *InstanceName,
                                     USHORT *pInstancePort)
 {
-    if (!pszSpn || cSpn == 0 || cSpn > 4096) return ERROR_INVALID_PARAMETER;
+    if (!pszSpn || cSpn == 0) return ERROR_INVALID_PARAMETER;
     size_t rbytes = 0;
     if (!tt::checked_mul((size_t)cSpn, sizeof(WCHAR), &rbytes) || !tt_mem_readable(pszSpn, rbytes))
         return ERROR_INVALID_PARAMETER;
@@ -2372,7 +2368,7 @@ static WINAPI DWORD tt_DsCrackSpnW(const WCHAR *pszSpn,
 {
     if (!pszSpn) return ERROR_INVALID_PARAMETER;
     size_t n = 0;
-    if (!tt_safe_wcsnlen(pszSpn, 4096, &n) || n == 0 || n >= 4096) return ERROR_INVALID_PARAMETER;
+    if (!tt_peek_len(pszSpn, &n) || n == 0 || n > UINT32_MAX) return ERROR_INVALID_PARAMETER;
     return tt_DsCrackSpn2W(pszSpn, (DWORD)n, pcServiceClass, ServiceClass,
                            pcServiceName, ServiceName, pcInstanceName, InstanceName, pInstancePort);
 }
@@ -2383,7 +2379,7 @@ static WINAPI DWORD tt_DsCrackSpn2A(const char *pszSpn, DWORD cSpn,
                                     DWORD *pcInstanceName, char *InstanceName,
                                     USHORT *pInstancePort)
 {
-    if (!pszSpn || cSpn == 0 || cSpn > 4096 || !tt_mem_readable(pszSpn, cSpn))
+    if (!pszSpn || cSpn == 0 || !tt_mem_readable(pszSpn, cSpn))
         return ERROR_INVALID_PARAMETER;
     if (pInstancePort && !tt_mem_writable(pInstancePort, sizeof(*pInstancePort)))
         return ERROR_INVALID_PARAMETER;
@@ -2411,7 +2407,7 @@ static WINAPI DWORD tt_DsCrackSpnA(const char *pszSpn,
 {
     if (!pszSpn) return ERROR_INVALID_PARAMETER;
     size_t n = 0;
-    if (!tt_safe_strnlen(pszSpn, 1, 4096, &n) || n == 0 || n >= 4096) return ERROR_INVALID_PARAMETER;
+    if (!tt_peek_len(pszSpn, &n) || n == 0 || n > UINT32_MAX) return ERROR_INVALID_PARAMETER;
     return tt_DsCrackSpn2A(pszSpn, (DWORD)n, pcServiceClass, ServiceClass,
                            pcServiceName, ServiceName, pcInstanceName, InstanceName, pInstancePort);
 }
@@ -2423,7 +2419,7 @@ static WINAPI DWORD tt_DsCrackSpn3W(const WCHAR *pszHostSpn, DWORD cHostSpn,
                                     DWORD *pcDomainName, WCHAR *DomainName,
                                     DWORD *pcRealmName, WCHAR *RealmName)
 {
-    if (!pszHostSpn || cHostSpn == 0 || cHostSpn > 4096) return ERROR_INVALID_PARAMETER;
+    if (!pszHostSpn || cHostSpn == 0) return ERROR_INVALID_PARAMETER;
     size_t rbytes = 0;
     if (!tt::checked_mul((size_t)cHostSpn, sizeof(WCHAR), &rbytes) || !tt_mem_readable(pszHostSpn, rbytes))
         return ERROR_INVALID_PARAMETER;
@@ -2553,8 +2549,6 @@ static bool rdn_needs_escape(char16_t ch)
            ch == u'<' || ch == u'>' || ch == u';' || ch == u'=' || ch == u'\n' || ch == u'\r';
 }
 
-static constexpr DWORD kMaxRdnChars_ = 65536u;
-
 struct RdnFreeBuf {
     void *p = nullptr;
     ~RdnFreeBuf() { free(p); }
@@ -2572,7 +2566,6 @@ static WINAPI DWORD tt_DsQuoteRdnValueW(DWORD cUnquoted, const WCHAR *psUnquoted
                                         DWORD *pcQuoted, WCHAR *psQuoted)
 {
     if (!pcQuoted || !tt_mem_writable(pcQuoted, sizeof(*pcQuoted))) return ERROR_INVALID_PARAMETER;
-    if (cUnquoted > kMaxRdnChars_) return ERROR_INVALID_PARAMETER;
     size_t rbytes = 0;
     if (cUnquoted > 0) {
         if (!psUnquoted || !tt::checked_mul((size_t)cUnquoted, sizeof(WCHAR), &rbytes) ||
@@ -2638,7 +2631,7 @@ static DWORD ds_rdn_convert_a(DWORD cIn, const char *psIn, DWORD *pcOut, char *p
                               DWORD (WINAPI *wfn)(DWORD, const WCHAR *, DWORD *, WCHAR *))
 {
     if (!pcOut || !tt_mem_writable(pcOut, sizeof(*pcOut))) return ERROR_INVALID_PARAMETER;
-    if (cIn > kMaxRdnChars_) return ERROR_INVALID_PARAMETER;
+    if (cIn > (DWORD)INT_MAX) return ERROR_INVALID_PARAMETER;
     if (cIn > 0 && (!psIn || !tt_mem_readable(psIn, cIn))) return ERROR_INVALID_PARAMETER;
     if (cIn == 0) {
         *pcOut = 0;
@@ -2708,7 +2701,6 @@ static WINAPI DWORD tt_DsUnquoteRdnValueW(DWORD cQuoted, const WCHAR *psQuoted,
                                           DWORD *pcUnquoted, WCHAR *psUnquoted)
 {
     if (!pcUnquoted || !tt_mem_writable(pcUnquoted, sizeof(*pcUnquoted))) return ERROR_INVALID_PARAMETER;
-    if (cQuoted > kMaxRdnChars_) return ERROR_INVALID_PARAMETER;
     size_t rbytes = 0;
     if (cQuoted > 0) {
         if (!psQuoted || !tt::checked_mul((size_t)cQuoted, sizeof(WCHAR), &rbytes) ||
@@ -2862,7 +2854,7 @@ static bool crack_mangled_rdn_u16(const std::u16string &rdn, GUID_DS_ *pGuid, DW
 static WINAPI BOOL tt_DsCrackUnquotedMangledRdnW(const WCHAR *pszRDN, DWORD cchRDN,
                                                  GUID_DS_ *pGuid, DWORD *peDsMangleFor)
 {
-    if (!pszRDN || cchRDN == 0 || cchRDN > 4096) return FALSE;
+    if (!pszRDN || cchRDN == 0) return FALSE;
     size_t rbytes = 0;
     if (!tt::checked_mul((size_t)cchRDN, sizeof(WCHAR), &rbytes) || !tt_mem_readable(pszRDN, rbytes))
         return FALSE;
@@ -2875,7 +2867,7 @@ static WINAPI BOOL tt_DsCrackUnquotedMangledRdnW(const WCHAR *pszRDN, DWORD cchR
 static WINAPI BOOL tt_DsCrackUnquotedMangledRdnA(const char *pszRDN, DWORD cchRDN,
                                                  GUID_DS_ *pGuid, DWORD *peDsMangleFor)
 {
-    if (!pszRDN || cchRDN == 0 || cchRDN > 4096 || !tt_mem_readable(pszRDN, cchRDN)) return FALSE;
+    if (!pszRDN || cchRDN == 0 || !tt_mem_readable(pszRDN, cchRDN)) return FALSE;
     if (pGuid && !tt_mem_writable(pGuid, sizeof(*pGuid))) return FALSE;
     if (peDsMangleFor && !tt_mem_writable(peDsMangleFor, sizeof(*peDsMangleFor))) return FALSE;
     std::u16string rdn = tt_acp_to_u16(std::string(pszRDN, cchRDN));
@@ -2898,10 +2890,10 @@ static WINAPI BOOL tt_DsIsMangledRdnValueA(const char *pszRdn, DWORD cRdn, DWORD
 
 static WINAPI BOOL tt_DsIsMangledDnW(const WCHAR *pszDn, DWORD eDesired)
 {
-    std::u16string dn;
-    if (!pszDn || !read_wstr_u16(pszDn, dn, 4096) || dn.empty()) return FALSE;
+    size_t dn_len = 0;
+    if (!pszDn || !tt_peek_len(pszDn, &dn_len) || dn_len == 0 || dn_len > UINT32_MAX) return FALSE;
     const WCHAR *p = pszDn;
-    DWORD rem = (DWORD)dn.size();
+    DWORD rem = (DWORD)dn_len;
     while (rem > 0) {
         const WCHAR *k = nullptr, *v = nullptr;
         DWORD kl = 0, vl = 0;
@@ -4100,8 +4092,6 @@ static WINAPI void tt_LsaApLogonTerminated(void *logon_id)
     if (!tt_probe_read_range(logon_id, sizeof(luid), &pst)) return;
     memcpy(&luid, logon_id, sizeof(luid));
     tt::ScopedLock lk(g_ntlm_session_mu);
-    if (g_ntlm_terminated_logons.size() >= 1024u)
-        g_ntlm_terminated_logons.clear();
     g_ntlm_terminated_logons.insert(luid);
 }
 

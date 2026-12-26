@@ -15972,3 +15972,16 @@ src/oleaut32_ext.cpp                 ^test_p130_wrtal_1440\b
 src/fusion.cpp                       ^test_p130_wrtal_1440\b
 src/p3_zero_empty.cpp                ^test_p130_wrtal_1440\b
 src/clipboard.cpp                    ^test_p130_wrtal_1440\b
+# SIB-ALIM-16/19/20 subsystem table & buffer cap removal (w1440-alim-subsys-tbl)
+src/xaudio2_voice.cpp       ^(xaudio2|test_alim_subtbl_1440)\b
+src/gamingtcui.cpp          ^test_alim_subtbl_1440\b
+src/kbdlayout.cpp           ^(keyboard|test_alim_subtbl_1440)\b
+src/ntdll_proc_rtl.cpp      ^(ntdll_wave2_529|test_alim_subtbl_1440)\b
+src/ntdll_propset.cpp       ^(ntdll_wave6_534|test_alim_subtbl_1440)\b
+src/p2_security_ext.cpp     ^(p2_sec_439|test_alim_subtbl_1440)\b
+src/profile.cpp             ^(kernelext|test_alim_subtbl_1440)\b
+src/shlwapi_ext.cpp         ^(shlwapi|test_alim_subtbl_1440)\b
+src/wpcap.cpp               ^(p4_other_460|test_alim_subtbl_1440)\b
+src/propsheet.cpp           ^(comctl32|test_alim_subtbl_1440)\b
+src/wmiutils.cpp            ^test_alim_subtbl_1440\b
+tests/test_alim_subtbl_1440.c ^test_alim_subtbl_1440\b

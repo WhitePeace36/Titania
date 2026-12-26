@@ -20,10 +20,12 @@
 #include <xkbcommon/xkbcommon.h>
 #include <unicode/unorm2.h>
 #include <array>
+#include <limits.h>
 #include <new>
 #include <pthread.h>
 #include <string.h>
 #include <stdlib.h>
+#include <vector>
 
 /* evdev -> (US virtual key, scan code, extended) for the keys of a PC keyboard */
 struct KeyDef { uint16_t evdev; uint8_t vk, scan, ext; };
@@ -121,9 +123,8 @@ struct Layout {
 
 static pthread_mutex_t kbd_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct xkb_context *ctx;
-#define MAX_LAYOUTS 16
-static Layout *layouts[MAX_LAYOUTS];
-static int nlayouts;
+static Layout **layouts;
+static int nlayouts, caplayouts;
 static HANDLE active_hkl;          /* the process's active layout (Windows: per thread) */
 static uint32_t last_group = ~0u;  /* the compositor's group last seen: only a change switches layouts */
 
@@ -206,7 +207,14 @@ static void assign_hkl(Layout *l)
 static bool add(Layout *l)
 {
     if (!l) return false;
-    if (nlayouts == MAX_LAYOUTS) { free_layout(l); return false; }
+    if (nlayouts == caplayouts) {
+        if (caplayouts > INT_MAX / 2) { free_layout(l); return false; }
+        int ncap = caplayouts ? caplayouts * 2 : 16;
+        Layout **nl = (Layout **)realloc(layouts, (size_t)ncap * sizeof(*nl));
+        if (!nl) { free_layout(l); return false; }
+        layouts = nl;
+        caplayouts = ncap;
+    }
     assign_hkl(l);
     layouts[nlayouts++] = l;
     return true;
@@ -273,11 +281,10 @@ static void install_keymap_locked(struct xkb_keymap *km)
     for (int i = 0; i < nlayouts; i++) { if (layouts[i]->compositor) free_layout(layouts[i]); else layouts[j++] = layouts[i]; }
     nlayouts = j;
     xkb_layout_index_t ng = xkb_keymap_num_layouts(km);
-    if (ng > 8) ng = 8;
-    uint16_t langs[8] = { 0 }, klids[8] = { 0 };
+    std::vector<uint16_t> langs(ng, 0), klids(ng, 0);
     char hdr[128] = "";
     char *text = xkb_keymap_get_as_string(km, XKB_KEYMAP_FORMAT_TEXT_V1);
-    parse_symbols(text, langs, klids, (int)ng, hdr, sizeof hdr);
+    parse_symbols(text, langs.data(), klids.data(), (int)ng, hdr, sizeof hdr);
     free(text);
     if (__builtin_expect(tt_debug >= 1, 0)) log_keymap_hdr(hdr, ng);
     Layout *first = nullptr;
@@ -568,7 +575,8 @@ UINT tt_kbd_map_vk(HANDLE hkl, UINT code, UINT type)
 HANDLE tt_kbd_active(void) { KbdLock g; ensure_locked(); return active_hkl ? active_hkl : (HANDLE)(uintptr_t)0x04090409; }
 int tt_kbd_list(int n, HANDLE *out)
 {
-    HANDLE snap[MAX_LAYOUTS];
+    HANDLE sbuf[16];
+    HANDLE *snap = sbuf;
     int total = 0;
     {
         KbdLock g;
@@ -578,18 +586,31 @@ int tt_kbd_list(int n, HANDLE *out)
             total = 1;
         } else {
             total = nlayouts;
+            if (total > 16) {
+                snap = (HANDLE *)malloc((size_t)total * sizeof(HANDLE));
+                if (!snap) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+            }
             for (int i = 0; i < total; i++) snap[i] = layouts[i]->hkl;
         }
     }
-    if (n == 0 || !out) return total;
-    if (n < 0) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    int c = n < total ? n : total;
-    if (!tt_mem_writable(out, (size_t)c * sizeof(HANDLE))) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return 0;
+    int ret = total;
+    if (n != 0 && out) {
+        if (n < 0) {
+            tt_set_last_error(ERROR_NOACCESS);
+            ret = 0;
+        } else {
+            int c = n < total ? n : total;
+            if (!tt_mem_writable(out, (size_t)c * sizeof(HANDLE))) {
+                tt_set_last_error(ERROR_NOACCESS);
+                ret = 0;
+            } else {
+                for (int i = 0; i < c; i++) out[i] = snap[i];
+                ret = c;
+            }
+        }
     }
-    for (int i = 0; i < c; i++) out[i] = snap[i];
-    return c;
+    if (snap != sbuf) free(snap);
+    return ret;
 }
 bool tt_kbd_name(HANDLE hkl, WCHAR out[9])
 {
@@ -626,7 +647,7 @@ HANDLE tt_kbd_load(const WCHAR *klid_str, UINT flags)
     if (!l) {
         const LangCode *e = entry_of_klid(id);
         if (!ctx) ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-        if (!e || !ctx || nlayouts == MAX_LAYOUTS) return nullptr;
+        if (!e || !ctx) return nullptr;
         struct xkb_rule_names names = { nullptr, "pc105", e->code, nullptr, nullptr };
         struct xkb_keymap *km = xkb_keymap_new_from_names(ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
         if (!km) return nullptr;

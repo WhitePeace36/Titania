@@ -49,16 +49,13 @@ bool valid_hstring_array(const HSTRING *arr, size_t count)
     if (!count) return true;
     if (!arr || count > SIZE_MAX / sizeof(HSTRING)) return false;
     if (!tt_mem_readable(arr, count * sizeof(HSTRING))) return false;
-    size_t check = count < 4096 ? count : 4096;
-    for (size_t i = 0; i < check; i++) {
+    for (size_t i = 0; i < count; i++) {
         HSTRING h = nullptr;
         memcpy(&h, arr + i, sizeof(HSTRING));
         if (!valid_hstring(h)) return false;
     }
     return true;
 }
-
-constexpr size_t MAX_PENDING_UI = 4096;
 
 HRESULT enqueue_ui(const pending_ui &item)
 {
@@ -67,7 +64,6 @@ HRESULT enqueue_ui(const pending_ui &item)
         g_pending = new (std::nothrow) std::deque<pending_ui>();
         if (!g_pending) return E_OUTOFMEMORY;
     }
-    if (g_pending->size() >= MAX_PENDING_UI) return E_OUTOFMEMORY;
     g_pending->push_back(item);
     return S_OK;
 }
@@ -95,9 +91,9 @@ static WINAPI HRESULT tt_ProcessPendingGameUI(BOOL waitForCompletion)
     {
         tt::ScopedLock l(g_ui_lock);
         if (!g_pending || g_pending->empty()) return S_OK;
-        budget = waitForCompletion ? 4096 : g_pending->size();
+        budget = g_pending->size();
     }
-    for (size_t done = 0; done < budget; done++) {
+    for (size_t done = 0; waitForCompletion || done < budget; done++) {
         pending_ui item{};
         {
             tt::ScopedLock l(g_ui_lock);

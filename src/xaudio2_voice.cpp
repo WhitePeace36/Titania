@@ -307,8 +307,7 @@ public:
     }
     HRESULT WINAPI SetEffectParameters(UINT32 i, const void *p, UINT32 size, UINT32 opset) override
     {
-        constexpr UINT32 MAX_FX_PARAMS = 16u * 1024u * 1024u;
-        if (size > MAX_FX_PARAMS || (size && (!p || !tt_mem_readable(p, size)))) return XAUDIO2_E_INVALID_CALL;
+        if (size && (!p || !tt_mem_readable(p, size))) return XAUDIO2_E_INVALID_CALL;
         BYTE sbuf[XAUDIO2_MAX_AUDIO_CHANNELS * sizeof(float)];
         std::vector<BYTE> lbig;
         if (opset != XAUDIO2_COMMIT_NOW && size) {

@@ -5,6 +5,8 @@
 #include "wmi_internal.h"
 #include "fingerprint.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -19,6 +21,19 @@ using namespace ttwmi;
 namespace {
 
 TT_GUID(IID_IMarshal_, 0x00000003, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+
+static bool read_wstr_unbounded(const WCHAR *p, std::u16string &out)
+{
+    out.clear();
+    if (!p) return false;
+    size_t len = 0;
+    if (!tt_peek_len(p, &len)) return false;
+    size_t bytes = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    out.resize(len);
+    if (len && !tt_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
+    return true;
+}
 
 static HRESULT copy_out_u16(const std::u16string &s, ULONG *len, LPWSTR buf)
 {
@@ -307,7 +322,7 @@ public:
             return WBEM_E_INVALID_PARAMETER;
 
         std::u16string s;
-        if (!tt_read_guest_wstr(path, s)) return WBEM_E_INVALID_PARAMETER;
+        if (!read_wstr_unbounded(path, s)) return WBEM_E_INVALID_PARAMETER;
         bool accept_all = (mode & WBEMPATH_CREATE_ACCEPT_ALL) != 0;
         bool accept_rel = (mode & WBEMPATH_CREATE_ACCEPT_RELATIVE) != 0;
         bool accept_abs = (mode & WBEMPATH_CREATE_ACCEPT_ABSOLUTE) != 0;
@@ -477,7 +492,7 @@ public:
     HRESULT WINAPI SetServer(LPCWSTR name) override
     {
         std::u16string s;
-        if (name && !tt_read_guest_wstr(name, s)) return WBEM_E_INVALID_PARAMETER;
+        if (name && !read_wstr_unbounded(name, s)) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         if (!name) { server_.clear(); has_server_ = false; }
         else { server_ = std::move(s); has_server_ = true; }
@@ -508,7 +523,7 @@ public:
     HRESULT WINAPI SetNamespaceAt(ULONG idx, LPCWSTR name) override
     {
         std::u16string s;
-        if (!name || !tt_read_guest_wstr(name, s) || s.empty()) return WBEM_E_INVALID_PARAMETER;
+        if (!name || !read_wstr_unbounded(name, s) || s.empty()) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         if (idx > namespaces_.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
         if (idx == namespaces_.size()) namespaces_.push_back(std::move(s));
@@ -557,7 +572,7 @@ public:
     HRESULT WINAPI SetScope(ULONG idx, LPWSTR cls) override
     {
         std::u16string s;
-        if (!cls || !tt_read_guest_wstr(cls, s) || s.empty()) return WBEM_E_INVALID_PARAMETER;
+        if (!cls || !read_wstr_unbounded(cls, s) || s.empty()) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         if (idx > scopes_.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
         path_scope sc; sc.cls = std::move(s);
@@ -570,7 +585,7 @@ public:
     HRESULT WINAPI SetScopeFromText(ULONG idx, LPWSTR text) override
     {
         std::u16string s;
-        if (!text || !tt_read_guest_wstr(text, s) || s.empty()) return WBEM_E_INVALID_PARAMETER;
+        if (!text || !read_wstr_unbounded(text, s) || s.empty()) return WBEM_E_INVALID_PARAMETER;
         path_scope sc;
         size_t sep = s.find_first_of(u".=");
         if (sep == std::u16string::npos) sc.cls = s;
@@ -636,7 +651,7 @@ public:
     HRESULT WINAPI SetClassName(LPCWSTR name) override
     {
         std::u16string s;
-        if (!name || !tt_read_guest_wstr(name, s)) return WBEM_E_INVALID_PARAMETER;
+        if (!name || !read_wstr_unbounded(name, s)) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         cls_ = std::move(s);
         pthread_mutex_unlock(&lock_);
@@ -663,7 +678,7 @@ public:
     HRESULT WINAPI CreateClassPart(LONG flags, LPCWSTR name) override
     {
         std::u16string s;
-        if (flags != 0 || !name || !tt_read_guest_wstr(name, s) || s.empty()) return WBEM_E_INVALID_PARAMETER;
+        if (flags != 0 || !name || !read_wstr_unbounded(name, s) || s.empty()) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         cls_ = std::move(s);
         keys_.clear();
@@ -686,8 +701,8 @@ public:
     BOOL WINAPI IsRelative(LPWSTR machine, LPWSTR ns) override
     {
         std::u16string mach_s, ns_s;
-        if (machine && !tt_read_guest_wstr(machine, mach_s)) return FALSE;
-        if (ns && !tt_read_guest_wstr(ns, ns_s)) return FALSE;
+        if (machine && !read_wstr_unbounded(machine, mach_s)) return FALSE;
+        if (ns && !read_wstr_unbounded(ns, ns_s)) return FALSE;
         for (char16_t &c : ns_s) if (c == u'/') c = u'\\';
         pthread_mutex_lock(&lock_);
         bool ok = true;
@@ -706,8 +721,8 @@ public:
     {
         (void)flags;
         std::u16string mach_s, ns_s;
-        if (machine && !tt_read_guest_wstr(machine, mach_s)) return FALSE;
-        if (ns && !tt_read_guest_wstr(ns, ns_s)) return FALSE;
+        if (machine && !read_wstr_unbounded(machine, mach_s)) return FALSE;
+        if (ns && !read_wstr_unbounded(ns, ns_s)) return FALSE;
         for (char16_t &c : ns_s) if (c == u'/') c = u'\\';
         pthread_mutex_lock(&lock_);
         bool ok = true;
@@ -730,7 +745,7 @@ public:
     {
         if (!machine) return TRUE;
         std::u16string m;
-        if (!tt_read_guest_wstr(machine, m)) return FALSE;
+        if (!read_wstr_unbounded(machine, m)) return FALSE;
         if (m.empty() || m == u"." || ieq_u16(m, u"localhost")) return TRUE;
         std::u16string host = u16(tt_fp::computer_name());
         return ieq_u16(m, host) ? TRUE : FALSE;
@@ -739,7 +754,7 @@ public:
     BOOL WINAPI IsSameClassName(LPCWSTR cls) override
     {
         std::u16string s;
-        if (!cls || !tt_read_guest_wstr(cls, s)) return FALSE;
+        if (!cls || !read_wstr_unbounded(cls, s)) return FALSE;
         pthread_mutex_lock(&lock_);
         bool same = !cls_.empty() && ieq_u16(cls_, s);
         pthread_mutex_unlock(&lock_);
@@ -779,11 +794,11 @@ HRESULT WINAPI PathKeyList::SetKey(LPCWSTR name, ULONG flags, ULONG cim_type, vo
 {
     if (flags != 0 || !val) return WBEM_E_INVALID_PARAMETER;
     path_key k;
-    if (name && !tt_read_guest_wstr(name, k.name)) return WBEM_E_INVALID_PARAMETER;
+    if (name && !read_wstr_unbounded(name, k.name)) return WBEM_E_INVALID_PARAMETER;
     k.cim = cim_type;
     switch (cim_type) {
     case CIM_STRING: case CIM_DATETIME: case CIM_REFERENCE:
-        if (!tt_read_guest_wstr((const WCHAR *)val, k.str_val)) return WBEM_E_INVALID_PARAMETER;
+        if (!read_wstr_unbounded((const WCHAR *)val, k.str_val)) return WBEM_E_INVALID_PARAMETER;
         k.quoted = true;
         break;
     case CIM_BOOLEAN: {
@@ -853,7 +868,7 @@ HRESULT WINAPI PathKeyList::SetKey2(LPCWSTR name, ULONG flags, ULONG cim_type, V
 {
     if (flags != 0 || !val || !tt_mem_readable(val, sizeof(VARIANT))) return WBEM_E_INVALID_PARAMETER;
     path_key k;
-    if (name && !tt_read_guest_wstr(name, k.name)) return WBEM_E_INVALID_PARAMETER;
+    if (name && !read_wstr_unbounded(name, k.name)) return WBEM_E_INVALID_PARAMETER;
     VARIANT snap;
     memcpy(&snap, val, sizeof snap);
     for (int depth = 0; snap.vt == (VT_VARIANT | VT_BYREF); depth++) {
@@ -874,7 +889,7 @@ HRESULT WINAPI PathKeyList::SetKey2(LPCWSTR name, ULONG flags, ULONG cim_type, V
         BSTR bs = snap.bstrVal;
         if (byref && !read_byref(&bs)) return WBEM_E_INVALID_PARAMETER;
         k.cim = cim_type ? cim_type : (ULONG)CIM_STRING;
-        if (bs && !tt_read_guest_wstr(bs, k.str_val)) return WBEM_E_INVALID_PARAMETER;
+        if (bs && !read_wstr_unbounded(bs, k.str_val)) return WBEM_E_INVALID_PARAMETER;
         k.quoted = true;
         break;
     }
@@ -1039,7 +1054,7 @@ HRESULT WINAPI PathKeyList::GetKey2(ULONG idx, ULONG flags, ULONG *name_len, LPW
 HRESULT WINAPI PathKeyList::RemoveKey(LPCWSTR name, ULONG flags)
 {
     std::u16string key;
-    if (flags != 0 || !name || !tt_read_guest_wstr(name, key)) return WBEM_E_INVALID_PARAMETER;
+    if (flags != 0 || !name || !read_wstr_unbounded(name, key)) return WBEM_E_INVALID_PARAMETER;
     lock();
     auto *ks = keys_locked();
     if (!ks) { unlock(); return WBEM_E_FAILED; }

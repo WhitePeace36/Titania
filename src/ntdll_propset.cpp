@@ -18,7 +18,9 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
+#include "util/peek_len.h"
 #include <algorithm>
+#include <limits.h>
 #include <map>
 #include <pthread.h>
 #include <stdint.h>
@@ -184,9 +186,25 @@ const char PROP_B32[] = "abcdefghijklmnopqrstuvwxyz012345";
 const WCHAR SUMMARY_NAME[] = { 5, 'S','u','m','m','a','r','y','I','n','f','o','r','m','a','t','i','o','n', 0 };
 const WCHAR DOCSUM_NAME[]  = { 5, 'D','o','c','u','m','e','n','t','S','u','m','m','a','r','y','I','n','f','o','r','m','a','t','i','o','n', 0 };
 
-constexpr size_t MAX_PROP_BYTES = 16u << 20;
-constexpr size_t MAX_PROP_WCHARS = 8u << 20;
-constexpr ULONG  MAX_PROP_BATCH = 65536u;
+bool probe_cstr_len(const char *s, size_t *out)
+{
+    size_t len = 0;
+    NTSTATUS pst = 0;
+    if (!s || !tt_peek_len(s, &len)) return false;
+    if (!tt_probe_read_range(s, len + 1, &pst)) return false;
+    *out = len;
+    return true;
+}
+
+bool probe_wstr_len(const WCHAR *s, size_t *out)
+{
+    size_t len = 0, bytes = 0;
+    NTSTATUS pst = 0;
+    if (!s || !tt_peek_len(s, &len)) return false;
+    if (!tt::checked_mul(len + 1, sizeof(WCHAR), &bytes) || !tt_probe_read_range(s, bytes, &pst)) return false;
+    *out = len;
+    return true;
+}
 
 #define API(var, dll, name, ...) \
     typedef __VA_ARGS__; \
@@ -249,8 +267,9 @@ bool probe_bstr_wlen(const WCHAR *bstr, UINT *out_wlen)
                            &byte_len, &pst))
         return false;
     UINT wlen = byte_len / 2u;
-    if (wlen > MAX_PROP_WCHARS) return false;
-    if (wlen > 0 && !tt_probe_read_range(bstr, (size_t)wlen * sizeof(WCHAR), &pst))
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)wlen, sizeof(WCHAR), &bytes)) return false;
+    if (bytes > 0 && !tt_probe_read_range(bstr, bytes, &pst))
         return false;
     *out_wlen = wlen;
     return true;
@@ -297,7 +316,7 @@ bool pv_clone(const PROPVARIANT_ &src, PROPVARIANT_ &dst)
     case VT_LPSTR_: {
         if (!src.pszVal) return true;
         size_t len = 0;
-        if (!tt_safe_cstrnlen(src.pszVal, MAX_PROP_BYTES, &len)) return false;
+        if (!probe_cstr_len(src.pszVal, &len)) return false;
         auto *p = static_cast<char *>(tt_heap_alloc(len + 1, false));
         if (!p) return false;
         memcpy(p, src.pszVal, len);
@@ -307,9 +326,9 @@ bool pv_clone(const PROPVARIANT_ &src, PROPVARIANT_ &dst)
     }
     case VT_LPWSTR_: {
         if (!src.pwszVal) return true;
-        size_t len = 0;
-        if (!tt_safe_wcsnlen(src.pwszVal, MAX_PROP_WCHARS, &len)) return false;
-        auto *p = static_cast<WCHAR *>(tt_heap_alloc((len + 1) * sizeof(WCHAR), false));
+        size_t len = 0, bytes = 0;
+        if (!probe_wstr_len(src.pwszVal, &len) || !tt::checked_mul(len + 1, sizeof(WCHAR), &bytes)) return false;
+        auto *p = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
         if (!p) return false;
         memcpy(p, src.pwszVal, len * sizeof(WCHAR));
         p[len] = 0;
@@ -317,7 +336,6 @@ bool pv_clone(const PROPVARIANT_ &src, PROPVARIANT_ &dst)
         return true;
     }
     case VT_BLOB_: {
-        if (src.blob.cb > MAX_PROP_BYTES) return false;
         dst.blob.cb = src.blob.cb;
         if (src.blob.cb == 0) return true;
         if (!src.blob.p || !tt_probe_read_range(src.blob.p, src.blob.cb, &pst)) return false;
@@ -524,7 +542,7 @@ static WINAPI ULONG tt_PropertyLengthAsVariant(const SERIALIZEDPROPERTYVALUE_ *p
         if (rem < 4) return 0;
         DWORD n = 0;
         memcpy(&n, d, 4);
-        if (n > rem - 4u || n > MAX_PROP_BYTES) return 0;
+        if (n > rem - 4u) return 0;
         uint64_t total = (uint64_t)base + (uint64_t)n;
         return total <= 0x7FFFFFFFull ? (ULONG)total : 0;
     }
@@ -532,7 +550,7 @@ static WINAPI ULONG tt_PropertyLengthAsVariant(const SERIALIZEDPROPERTYVALUE_ *p
         if (rem < 4) return 0;
         DWORD n = 0;
         memcpy(&n, d, 4);
-        if (n > MAX_PROP_WCHARS || (uint64_t)n * 2ull > (uint64_t)(rem - 4u)) return 0;
+        if ((uint64_t)n * 2ull > (uint64_t)(rem - 4u)) return 0;
         uint64_t total = (uint64_t)base + (uint64_t)n * 2ull;
         return total <= 0x7FFFFFFFull ? (ULONG)total : 0;
     }
@@ -592,7 +610,7 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
         if (!tt_probe_read_range(d, 4, &pst)) { pvar->vt = VT_EMPTY_; return FALSE; }
         DWORD n = 0;
         memcpy(&n, d, 4);
-        if (n > MAX_PROP_BYTES || (n && !tt_probe_read_range(d + 4, n, &pst))) {
+        if (n && !tt_probe_read_range(d + 4, n, &pst)) {
             pvar->vt = VT_EMPTY_;
             return FALSE;
         }
@@ -624,18 +642,20 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
         if (!tt_probe_read_range(d, 4, &pst)) { pvar->vt = VT_EMPTY_; return FALSE; }
         DWORD n = 0;
         memcpy(&n, d, 4);
-        if (n > MAX_PROP_WCHARS || (n && !tt_probe_read_range(d + 4, (size_t)n * sizeof(WCHAR), &pst))) {
+        size_t total_b = 0;
+        uint64_t alloc_b64 = (uint64_t)(n ? n : 1u) * (uint64_t)sizeof(WCHAR);
+        if (alloc_b64 > UINT32_MAX || !tt::checked_mul((size_t)n, sizeof(WCHAR), &total_b) ||
+            (total_b && !tt_probe_read_range(d + 4, total_b, &pst))) {
             pvar->vt = VT_EMPTY_;
             return FALSE;
         }
-        ULONG alloc_bytes = (n ? n : 1u) * (ULONG)sizeof(WCHAR);
+        ULONG alloc_bytes = (ULONG)alloc_b64;
         auto *s = static_cast<WCHAR *>(pma_alloc(pma, alloc_bytes));
         USHORT empty_vt = VT_EMPTY_;
         if (!s || !tt_mem_writable(s, alloc_bytes)) {
             (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
             return FALSE;
         }
-        size_t total_b = (size_t)n * sizeof(WCHAR);
         BYTE tmp[1024];
         for (size_t off = 0; off < total_b; ) {
             size_t ch = std::min<size_t>(sizeof(tmp), total_b - off);
@@ -657,7 +677,7 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
         if (!tt_probe_read_range(d, 4, &pst)) { pvar->vt = VT_EMPTY_; return FALSE; }
         DWORD n = 0;
         memcpy(&n, d, 4);
-        if (n > MAX_PROP_BYTES || (n && !tt_probe_read_range(d + 4, n, &pst))) {
+        if (n && !tt_probe_read_range(d + 4, n, &pst)) {
             pvar->vt = VT_EMPTY_;
             return FALSE;
         }
@@ -687,7 +707,7 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
         if (!tt_probe_read_range(d, 4, &pst)) { pvar->vt = VT_EMPTY_; return FALSE; }
         DWORD n = 0;
         memcpy(&n, d, 4);
-        if (n > MAX_PROP_BYTES || (n && !tt_probe_read_range(d + 4, n, &pst))) {
+        if (n && !tt_probe_read_range(d + 4, n, &pst)) {
             pvar->vt = VT_EMPTY_;
             return FALSE;
         }
@@ -703,6 +723,7 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
             if (!pvar->pwszVal) { pvar->vt = VT_EMPTY_; return FALSE; }
             return TRUE;
         }
+        if (n > (DWORD)INT_MAX) { pvar->vt = VT_EMPTY_; return FALSE; }
         UINT cp = CodePage ? (UINT)CodePage : 0u;
         int slen = (int)n;
         if (slen > 0 && d[4 + slen - 1] == 0) slen--;
@@ -722,12 +743,17 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
         if (!mb2wc) { pvar->vt = VT_EMPTY_; return FALSE; }
         int wn = mb2wc(cp, 0, reinterpret_cast<const char *>(d + 4), slen, nullptr, 0);
         if (wn <= 0) { pvar->vt = VT_EMPTY_; return FALSE; }
-        std::vector<WCHAR> tmp((size_t)wn + 1, 0);
-        if (mb2wc(cp, 0, reinterpret_cast<const char *>(d + 4), slen, tmp.data(), wn) <= 0) {
+        size_t wbytes = 0;
+        if (!tt::checked_mul((size_t)wn + 1u, sizeof(WCHAR), &wbytes)) { pvar->vt = VT_EMPTY_; return FALSE; }
+        WCHAR *tmp = static_cast<WCHAR *>(calloc(1, wbytes));
+        if (!tmp) { pvar->vt = VT_EMPTY_; return FALSE; }
+        if (mb2wc(cp, 0, reinterpret_cast<const char *>(d + 4), slen, tmp, wn) <= 0) {
+            free(tmp);
             pvar->vt = VT_EMPTY_;
             return FALSE;
         }
-        pvar->pwszVal = tt_SysAllocStringLen(tmp.data(), (UINT)wn);
+        pvar->pwszVal = tt_SysAllocStringLen(tmp, (UINT)wn);
+        free(tmp);
         if (!pvar->pwszVal) { pvar->vt = VT_EMPTY_; return FALSE; }
         return TRUE;
     }
@@ -772,7 +798,7 @@ static WINAPI SERIALIZEDPROPERTYVALUE_ *tt_RtlConvertVariantToProperty(
         break;
     case VT_LPSTR_: {
         if (v.pszVal) {
-            if (!tt_safe_cstrnlen(v.pszVal, MAX_PROP_BYTES, &str_len)) return nullptr;
+            if (!probe_cstr_len(v.pszVal, &str_len)) return nullptr;
             uint64_t n = (uint64_t)str_len + 1ull;
             need += 4ull + ((n + 3ull) & ~3ull);
         } else {
@@ -782,8 +808,9 @@ static WINAPI SERIALIZEDPROPERTYVALUE_ *tt_RtlConvertVariantToProperty(
     }
     case VT_LPWSTR_: {
         if (v.pwszVal) {
-            if (!tt_safe_wcsnlen(v.pwszVal, MAX_PROP_WCHARS, &str_len)) return nullptr;
+            if (!probe_wstr_len(v.pwszVal, &str_len)) return nullptr;
             uint64_t n = (uint64_t)str_len + 1ull;
+            if (n > (0x7FFFFFFFull / 2ull)) return nullptr;
             need += 4ull + (((n * 2ull) + 3ull) & ~3ull);
         } else {
             need += 4ull;
@@ -791,7 +818,6 @@ static WINAPI SERIALIZEDPROPERTYVALUE_ *tt_RtlConvertVariantToProperty(
         break;
     }
     case VT_BLOB_: {
-        if (v.blob.cb > MAX_PROP_BYTES) return nullptr;
         if (v.blob.cb > 0 && (!v.blob.p || !tt_probe_read_range(v.blob.p, v.blob.cb, &pst))) return nullptr;
         need += 4ull + (((uint64_t)v.blob.cb + 3ull) & ~3ull);
         break;
@@ -803,6 +829,7 @@ static WINAPI SERIALIZEDPROPERTYVALUE_ *tt_RtlConvertVariantToProperty(
                 uint64_t bytes = ((uint64_t)bstr_wlen + 1ull) * 2ull;
                 need += 4ull + ((bytes + 3ull) & ~3ull);
             } else {
+                if (bstr_wlen > (UINT)INT_MAX) return nullptr;
                 UINT cp = CodePage ? (UINT)CodePage : 0u;
                 struct KeepLastError {
                     bool ok;
@@ -818,7 +845,6 @@ static WINAPI SERIALIZEDPROPERTYVALUE_ *tt_RtlConvertVariantToProperty(
                 bstr_mb.assign((size_t)mb + 1, 0);
                 if (mb > 0) wc2mb(cp, 0, v.pwszVal, (int)bstr_wlen, bstr_mb.data(), mb, nullptr, nullptr);
                 uint64_t bytes = (uint64_t)bstr_mb.size();
-                if (bytes > MAX_PROP_BYTES) return nullptr;
                 need += 4ull + ((bytes + 3ull) & ~3ull);
             }
         } else {
@@ -1007,12 +1033,16 @@ static WINAPI NTSTATUS tt_RtlSetProperties(void *np, ULONG cprop, const PROPSPEC
                                            ULONG propidNameFirst, ULONG *rgpropid, const PROPVARIANT_ *rgpropvar)
 {
     NTSTATUS pst = 0;
-    if (cprop > MAX_PROP_BATCH) return ST_INVALID_PARAMETER;
     if (cprop > 0 && (!rgpspec || !rgpropvar)) return ST_INVALID_PARAMETER;
     if (cprop > 0) {
-        if (!tt_probe_read_range(rgpspec, (size_t)cprop * sizeof(PROPSPEC_), &pst)) return pst;
-        if (!tt_probe_read_range(rgpropvar, (size_t)cprop * sizeof(PROPVARIANT_), &pst)) return pst;
-        if (rgpropid && !tt_probe_write_range(rgpropid, (size_t)cprop * sizeof(ULONG), &pst)) return pst;
+        size_t b1 = 0, b2 = 0, b3 = 0;
+        if (!tt::checked_mul((size_t)cprop, sizeof(PROPSPEC_), &b1) ||
+            !tt::checked_mul((size_t)cprop, sizeof(PROPVARIANT_), &b2) ||
+            !tt::checked_mul((size_t)cprop, sizeof(ULONG), &b3))
+            return ST_INVALID_PARAMETER;
+        if (!tt_probe_read_range(rgpspec, b1, &pst)) return pst;
+        if (!tt_probe_read_range(rgpropvar, b2, &pst)) return pst;
+        if (rgpropid && !tt_probe_write_range(rgpropid, b3, &pst)) return pst;
     }
 
     struct SetItem {
@@ -1040,7 +1070,7 @@ static WINAPI NTSTATUS tt_RtlSetProperties(void *np, ULONG cprop, const PROPSPEC
         } else if (spec.ulKind == PRSPEC_LPWSTR_) {
             if (!spec.lpwstr) { item.err = ST_INVALID_PARAMETER; items.push_back(std::move(item)); break; }
             size_t wlen = 0;
-            if (!tt_safe_wcsnlen(spec.lpwstr, 4096, &wlen)) { item.err = ST_ACCESS_VIOLATION; items.push_back(std::move(item)); break; }
+            if (!probe_wstr_len(spec.lpwstr, &wlen)) { item.err = ST_ACCESS_VIOLATION; items.push_back(std::move(item)); break; }
             item.name.assign(reinterpret_cast<const char16_t *>(spec.lpwstr), wlen);
         } else {
             item.err = ST_INVALID_PARAMETER;
@@ -1121,12 +1151,16 @@ static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSP
         ULONG z = 0;
         memcpy(pcpropFound, &z, sizeof(z));
     }
-    if (cprop > MAX_PROP_BATCH) return ST_INVALID_PARAMETER;
     if (cprop > 0 && (!rgpspec || !rgpropvar)) return ST_INVALID_PARAMETER;
     if (cprop > 0) {
-        if (!tt_probe_read_range(rgpspec, (size_t)cprop * sizeof(PROPSPEC_), &pst)) return pst;
-        if (!tt_probe_write_range(rgpropvar, (size_t)cprop * sizeof(PROPVARIANT_), &pst)) return pst;
-        if (rgpropid && !tt_probe_write_range(rgpropid, (size_t)cprop * sizeof(ULONG), &pst)) return pst;
+        size_t b1 = 0, b2 = 0, b3 = 0;
+        if (!tt::checked_mul((size_t)cprop, sizeof(PROPSPEC_), &b1) ||
+            !tt::checked_mul((size_t)cprop, sizeof(PROPVARIANT_), &b2) ||
+            !tt::checked_mul((size_t)cprop, sizeof(ULONG), &b3))
+            return ST_INVALID_PARAMETER;
+        if (!tt_probe_read_range(rgpspec, b1, &pst)) return pst;
+        if (!tt_probe_write_range(rgpropvar, b2, &pst)) return pst;
+        if (rgpropid && !tt_probe_write_range(rgpropid, b3, &pst)) return pst;
     }
 
     struct QueryReq {
@@ -1147,7 +1181,7 @@ static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSP
         } else if (spec.ulKind == PRSPEC_LPWSTR_) {
             if (!spec.lpwstr) { q.err = ST_INVALID_PARAMETER; reqs.push_back(std::move(q)); break; }
             size_t wlen = 0;
-            if (!tt_safe_wcsnlen(spec.lpwstr, 4096, &wlen)) { q.err = ST_ACCESS_VIOLATION; reqs.push_back(std::move(q)); break; }
+            if (!probe_wstr_len(spec.lpwstr, &wlen)) { q.err = ST_ACCESS_VIOLATION; reqs.push_back(std::move(q)); break; }
             q.name.assign(reinterpret_cast<const char16_t *>(spec.lpwstr), wlen);
         } else {
             q.err = ST_INVALID_PARAMETER;
@@ -1306,8 +1340,10 @@ static WINAPI NTSTATUS tt_RtlEnumerateProperties(void *np, ULONG Flags, ULONG *p
     ULONG key = 0, want = 0;
     if (!tt_probe_read_val(pkey, &key, &pst) || !tt_probe_write_range(pkey, sizeof(ULONG), &pst)) return pst;
     if (!tt_probe_read_val(pcprop, &want, &pst) || !tt_probe_write_range(pcprop, sizeof(ULONG), &pst)) return pst;
-    if (want > MAX_PROP_BATCH) return ST_INVALID_PARAMETER;
-    if (want > 0 && rgstat && !tt_probe_write_range(rgstat, (size_t)want * sizeof(STATPROPSTG_), &pst)) return pst;
+    size_t stat_b = 0;
+    if (want > 0 && rgstat && (!tt::checked_mul((size_t)want, sizeof(STATPROPSTG_), &stat_b) ||
+                               !tt_probe_write_range(rgstat, stat_b, &pst)))
+        return pst ? pst : ST_INVALID_PARAMETER;
 
     struct EnumSnap {
         ULONG propid = 0;
@@ -1371,11 +1407,14 @@ static WINAPI NTSTATUS tt_RtlSetPropertyNames(void *np, ULONG cprop, const ULONG
                                               const WCHAR *const *rglpwstrName)
 {
     NTSTATUS pst = 0;
-    if (cprop > MAX_PROP_BATCH) return ST_INVALID_PARAMETER;
     if (cprop > 0 && (!rgpropid || !rglpwstrName)) return ST_INVALID_PARAMETER;
     if (cprop > 0) {
-        if (!tt_probe_read_range(rgpropid, (size_t)cprop * sizeof(ULONG), &pst)) return pst;
-        if (!tt_probe_read_range(rglpwstrName, (size_t)cprop * sizeof(WCHAR *), &pst)) return pst;
+        size_t b1 = 0, b2 = 0;
+        if (!tt::checked_mul((size_t)cprop, sizeof(ULONG), &b1) ||
+            !tt::checked_mul((size_t)cprop, sizeof(WCHAR *), &b2))
+            return ST_INVALID_PARAMETER;
+        if (!tt_probe_read_range(rgpropid, b1, &pst)) return pst;
+        if (!tt_probe_read_range(rglpwstrName, b2, &pst)) return pst;
     }
 
     struct NameItem {
@@ -1395,7 +1434,7 @@ static WINAPI NTSTATUS tt_RtlSetPropertyNames(void *np, ULONG cprop, const ULONG
             item.erase = true;
         } else {
             size_t wlen = 0;
-            if (!tt_safe_wcsnlen(ws, 4096, &wlen)) {
+            if (!probe_wstr_len(ws, &wlen)) {
                 item.err = ST_ACCESS_VIOLATION;
                 items.push_back(std::move(item));
                 break;
@@ -1420,11 +1459,14 @@ static WINAPI NTSTATUS tt_RtlSetPropertyNames(void *np, ULONG cprop, const ULONG
 static WINAPI NTSTATUS tt_RtlQueryPropertyNames(void *np, ULONG cprop, const ULONG *rgpropid, WCHAR **rglpwstrName)
 {
     NTSTATUS pst = 0;
-    if (cprop > MAX_PROP_BATCH) return ST_INVALID_PARAMETER;
     if (cprop > 0 && (!rgpropid || !rglpwstrName)) return ST_INVALID_PARAMETER;
     if (cprop > 0) {
-        if (!tt_probe_read_range(rgpropid, (size_t)cprop * sizeof(ULONG), &pst)) return pst;
-        if (!tt_probe_write_range(rglpwstrName, (size_t)cprop * sizeof(WCHAR *), &pst)) return pst;
+        size_t b1 = 0, b2 = 0;
+        if (!tt::checked_mul((size_t)cprop, sizeof(ULONG), &b1) ||
+            !tt::checked_mul((size_t)cprop, sizeof(WCHAR *), &b2))
+            return ST_INVALID_PARAMETER;
+        if (!tt_probe_read_range(rgpropid, b1, &pst)) return pst;
+        if (!tt_probe_write_range(rglpwstrName, b2, &pst)) return pst;
     }
 
     std::vector<ULONG> pids(cprop);
@@ -1522,7 +1564,6 @@ static WINAPI NTSTATUS tt_RtlStartRXact(RTL_RXACT_CONTEXT_ *Context)
     {
         tt::ScopedLock l(g_rxact_lock);
         if (g_rxacts.count(Context)) return ST_RXACT_INVALID_STATE;
-        if (g_rxacts.size() >= 4096) return ST_NO_MEMORY;
     }
     RTL_RXACT_LOG_ *log = static_cast<RTL_RXACT_LOG_ *>(tt_heap_alloc(sizeof(RTL_RXACT_LOG_), true));
     if (!log) return ST_NO_MEMORY;
@@ -1533,7 +1574,6 @@ static WINAPI NTSTATUS tt_RtlStartRXact(RTL_RXACT_CONTEXT_ *Context)
     {
         tt::ScopedLock l(g_rxact_lock);
         if (g_rxacts.count(Context)) st = ST_RXACT_INVALID_STATE;
-        else if (g_rxacts.size() >= 4096) st = ST_NO_MEMORY;
         else g_rxacts.emplace(Context, RxactState{ Context, true, log, {} });
     }
     if (st != ST_SUCCESS) {
@@ -1552,7 +1592,6 @@ static NTSTATUS rxact_add_common(RTL_RXACT_CONTEXT_ *Context, ULONG Operation,
     NTSTATUS pst = 0;
     if (!Context) return ST_INVALID_PARAMETER;
     if (Operation < RXACT_OP_DELETE || Operation > RXACT_OP_SET_ATTR) return ST_INVALID_PARAMETER;
-    if (NewKeyValueLength > MAX_PROP_BYTES) return ST_INVALID_PARAMETER;
 
     /* Windows/ReactOS callers pass INVALID_HANDLE_VALUE (-1) to indicate no pre-opened handle. */
     if (KeyHandle == (HANDLE)(LONG_PTR)-1) KeyHandle = nullptr;

@@ -145,7 +145,7 @@ std::u16string res_string(HINSTANCE inst, const void *s, bool ansi)
 }
 
 /* bounded, fault-safe sizing of an in-memory dialog template (DLGTEMPLATE or DLGTEMPLATEEX) */
-constexpr size_t MAX_TEMPLATE_BYTES_ = 1u << 20;
+constexpr size_t MAX_TEMPLATE_BYTES_ = SIZE_MAX;
 bool skip_sz(const BYTE *t, size_t off, size_t limit, size_t *out_off)
 {
     if (off > limit || limit - off < 2 || !tt_mem_readable(t + off, 2)) return false;
@@ -222,7 +222,7 @@ std::u16string template_caption(const BYTE *t, size_t limit = MAX_TEMPLATE_BYTES
     if (limit < off || !tt_mem_readable(t, off)) return u"";
     if (!skip_sz(t, off, limit, &off) || !skip_sz(t, off, limit, &off)) return u"";
     std::u16string out;
-    while (off + 2 <= limit && tt_mem_readable(t + off, 2)) {
+    while (off <= limit && limit - off >= 2 && tt_mem_readable(t + off, 2)) {
         WORD ch = 0;
         memcpy(&ch, t + off, 2);
         if (!ch) break;
@@ -259,7 +259,7 @@ std::shared_ptr<page> create_page(const PROPSHEETPAGE_ *src, bool ansi)
     if (!src || !tt_mem_readable(src, sizeof(DWORD))) return nullptr;
     DWORD sz = 0;
     memcpy(&sz, src, sizeof sz);
-    if (sz < PSP_V1_SIZE_ || sz > 65536 || !tt_mem_readable(src, sz)) return nullptr;
+    if (sz < PSP_V1_SIZE_ || !tt_mem_readable(src, sz)) return nullptr;
     auto pg = try_shared<page>();
     if (!pg) return nullptr;
     pg->ansi = ansi;
@@ -298,7 +298,7 @@ std::shared_ptr<page> resolve_page_handle(void *h, bool sheet_ansi)
     if (!h || !tt_mem_readable(h, PSP_V1_SIZE_)) return nullptr;
     DWORD sz = 0;
     memcpy(&sz, h, sizeof sz);
-    if (sz < PSP_V1_SIZE_ || sz > 4096 || !tt_mem_readable(h, sz)) return nullptr;
+    if (sz < PSP_V1_SIZE_ || !tt_mem_readable(h, sz)) return nullptr;
     auto pg = create_page((const PROPSHEETPAGE_ *)h, sheet_ansi);
     if (!pg) return nullptr;
     if (!page_template(pg.get())) { destroy_page(pg.get()); return nullptr; }
