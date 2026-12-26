@@ -1893,7 +1893,8 @@ class EndpointPairFactory final : public tt::IActivationFactory {
             ComBox<IHostName> rbox = retain_com(rh);
             if (rh && !rbox) { l_undo.end(); ComBox<IHostName>::release_holder(lnode); return E_OUTOFMEMORY; }
             l_undo.end();
-            auto *obj = new (std::nothrow) EndpointPairObj(ComBox<IHostName>(lnode), ls, std::move(rbox), rs);
+            ComBox<IHostName> lbox_owned(lnode);
+            auto *obj = new (std::nothrow) EndpointPairObj(std::move(lbox_owned), ls, std::move(rbox), rs);
             if (!obj) return E_OUTOFMEMORY;
             if (!tt_poke(out, static_cast<IEndpointPair *>(obj))) { obj->Release(); return E_POINTER; }
             return S_OK;

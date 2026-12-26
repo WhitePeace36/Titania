@@ -1939,6 +1939,9 @@ struct StorageItemObj final : IStorageItem_ws {
             if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
             *op = nullptr;
             if (!dst || option < 0 || option > 2) return E_INVALIDARG;
+            tt::CallRefs self_refs;
+            p->AddRef();
+            self_refs.hold(p);
             std::u16string dst_dir;
             if (!ws_extract_storage_item_path(dst, dst_dir)) return E_INVALIDARG;
             std::u16string src_path, desired;
@@ -1965,8 +1968,10 @@ struct StorageItemObj final : IStorageItem_ws {
                     DWORD e = tt_get_last_error();
                     hr = hr_from_win32(e ? e : 2);
                 }
-                *op = new (std::nothrow) CompletedWsAsyncAction(hr);
-                return *op ? S_OK : E_OUTOFMEMORY;
+                auto *res = new (std::nothrow) CompletedWsAsyncAction(hr);
+                if (!res) return E_OUTOFMEMORY;
+                if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+                return S_OK;
             }
             auto cp = tt_copy_file_over;
             if (cp && cp((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), option == 1 ? FALSE : TRUE)) {
@@ -1978,15 +1983,19 @@ struct StorageItemObj final : IStorageItem_ws {
                 }
                 auto *nf = new (std::nothrow) StorageItemObj(std::move(dst_path), a, cr);
                 if (!nf) return E_OUTOFMEMORY;
-                *op = new (std::nothrow) CompletedOpenReadOp(nf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
+                auto *res = new (std::nothrow) CompletedOpenReadOp(nf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
                     u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
                 nf->Release();
-                return *op ? S_OK : E_OUTOFMEMORY;
+                if (!res) return E_OUTOFMEMORY;
+                if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+                return S_OK;
             }
             DWORD e = tt_get_last_error();
-            *op = new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(e ? e : 2), IID_IAsyncOp_StorageFile_ws,
+            auto *res = new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(e ? e : 2), IID_IAsyncOp_StorageFile_ws,
                 u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
-            return *op ? S_OK : E_OUTOFMEMORY;
+            if (!res) return E_OUTOFMEMORY;
+            if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+            return S_OK;
         }
         HRESULT WINAPI CopyOverloadDefaultNameAndOptions(IStorageFolder_ws *dst, tt::IInspectable **op) override { return copy_or_move(dst, nullptr, 2, false, op); }
         HRESULT WINAPI CopyOverloadDefaultOptions(IStorageFolder_ws *dst, HSTRING n, tt::IInspectable **op) override { return copy_or_move(dst, n, 2, false, op); }
@@ -1995,14 +2004,19 @@ struct StorageItemObj final : IStorageItem_ws {
         {
             if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
             *op = nullptr;
+            tt::CallRefs self_refs;
+            p->AddRef();
+            self_refs.hold(p);
             std::u16string dst_path, src_path;
             if (!ws_extract_storage_item_path(dst, dst_path)) return E_INVALIDARG;
             { tt::ScopedLock lk(p->mu); src_path = p->path; }
             auto cp = tt_copy_file_over;
             HRESULT hr = (cp && cp((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), FALSE))
                 ? S_OK : hr_from_win32(tt_get_last_error() ? tt_get_last_error() : 2);
-            *op = new (std::nothrow) CompletedWsAsyncAction(hr);
-            return *op ? S_OK : E_OUTOFMEMORY;
+            auto *res = new (std::nothrow) CompletedWsAsyncAction(hr);
+            if (!res) return E_OUTOFMEMORY;
+            if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+            return S_OK;
         }
         HRESULT WINAPI MoveOverloadDefaultNameAndOptions(IStorageFolder_ws *dst, tt::IInspectable **op) override { return copy_or_move(dst, nullptr, 2, true, op); }
         HRESULT WINAPI MoveOverloadDefaultOptions(IStorageFolder_ws *dst, HSTRING n, tt::IInspectable **op) override { return copy_or_move(dst, n, 2, true, op); }
@@ -2011,6 +2025,9 @@ struct StorageItemObj final : IStorageItem_ws {
         {
             if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
             *op = nullptr;
+            tt::CallRefs self_refs;
+            p->AddRef();
+            self_refs.hold(p);
             std::u16string dst_path, src_path;
             if (!ws_extract_storage_item_path(dst, dst_path)) return E_INVALIDARG;
             { tt::ScopedLock lk(p->mu); src_path = p->path; }
@@ -2024,8 +2041,10 @@ struct StorageItemObj final : IStorageItem_ws {
             } else {
                 hr = hr_from_win32(tt_get_last_error() ? tt_get_last_error() : 2);
             }
-            *op = new (std::nothrow) CompletedWsAsyncAction(hr);
-            return *op ? S_OK : E_OUTOFMEMORY;
+            auto *res = new (std::nothrow) CompletedWsAsyncAction(hr);
+            if (!res) return E_OUTOFMEMORY;
+            if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+            return S_OK;
         }
     };
 

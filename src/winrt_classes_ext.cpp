@@ -10225,15 +10225,6 @@ HRESULT GraphicsCaptureSessionImpl::close_session()
     bool join_portal = false;
     pthread_t pth{};
     pid_t me = tt_current() ? tt_current()->tid : 0;
-    tt::UnwindUndo close_undo(nullptr, [](void *p) {
-        auto *self = static_cast<GraphicsCaptureSessionImpl *>(p);
-        if (!self) return;
-        tt_mutex_lock_plain(&self->mu_);
-        self->closing_ = false;
-        self->closing_tid_ = 0;
-        pthread_cond_broadcast(&self->close_cv_);
-        tt_mutex_unlock_plain(&self->mu_);
-    }, /*at_end=*/true);
     {
         tt::ScopedLock l(mu_);
         while (closing_ && !tt_process_only_exiter()) {
@@ -10250,7 +10241,6 @@ HRESULT GraphicsCaptureSessionImpl::close_session()
         started_ = false;
         closing_ = true;
         closing_tid_ = me;
-        close_undo.held(this);
         if (portal_cancel_fd_ >= 0) {
             uint64_t one = 1;
             while (write(portal_cancel_fd_, &one, sizeof one) < 0 && errno == EINTR) {}
@@ -10275,9 +10265,10 @@ HRESULT GraphicsCaptureSessionImpl::close_session()
     if (!sp.empty()) tt_portal_screencast_close(sp);
     {
         tt::ScopedLock l(mu_);
-        closing_ = false;
-        closing_tid_ = 0;
-        close_undo.end();
+        if (closing_tid_ == me) {
+            closing_ = false;
+            closing_tid_ = 0;
+        }
         pthread_cond_broadcast(&close_cv_);
     }
     return S_OK;

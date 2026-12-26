@@ -1035,7 +1035,7 @@ HRESULT WINAPI TypeInfoImpl::GetTypeAttr(TYPEATTR **out)
                 a->cbAlignment = sizeof(void *);
             } else if (avt == VT_USERDEFINED) {
                 static __thread int alias_depth = 0;
-                tt_undo_left();
+                tt_undo_left_below();
                 if (alias_depth < 16) {
                     int saved_depth = 0;
                     tt::UnwindUndo depth_undo(

@@ -4129,7 +4129,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         }
         f.params.reserve((size_t)flocal.cParams);
         for (int i = 0; i < flocal.cParams; i++) {
-            CtlParam p;
+            CtlParam &p = f.params.emplace_back();
             if (!CtlTypeDesc::from_td(&fs->elems[(size_t)i].tdesc, p.td)) { fs_u.end(); delete fs; return E_POINTER; }
             p.flags = fs->elems[(size_t)i].paramdesc.wParamFlags;
             if ((p.flags & 0x20 /* PARAMFLAG_FHASDEFAULT */) && fs->elems[(size_t)i].paramdesc.pparamdescex) {
@@ -4150,19 +4150,21 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
                 p.defval = std::move(ov);
                 p.has_default = true;
             }
-            f.params.push_back(std::move(p));
         }
+        HRESULT res = S_OK;
         {
             tt::ScopedLock l(lock);
-            if (index > funcs.size()) { fs_u.end(); delete fs; return (HRESULT)0x8002802B; /* TYPE_E_ELEMENTNOTFOUND */ }
-            if (funcs.size() >= 0xFFFFu) { fs_u.end(); delete fs; return E_OUTOFMEMORY; }
-            if (index == funcs.size()) funcs.push_back(std::move(f));
-            else funcs.insert(funcs.begin() + index, std::move(f));
-            layout_dirty = true;
+            if (index > funcs.size()) res = (HRESULT)0x8002802B; /* TYPE_E_ELEMENTNOTFOUND */
+            else if (funcs.size() >= 0xFFFFu) res = E_OUTOFMEMORY;
+            else {
+                if (index == funcs.size()) funcs.push_back(std::move(f));
+                else funcs.insert(funcs.begin() + index, std::move(f));
+                layout_dirty = true;
+            }
         }
         fs_u.end();
         delete fs;
-        return S_OK;
+        return res;
     }
     HRESULT WINAPI AddImplType(UINT index, HREFTYPE href) override
     {

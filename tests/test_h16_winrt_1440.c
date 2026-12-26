@@ -134,6 +134,8 @@ struct MockObj {
     int qi_has_match;
     int qi_always_self;
     void *protect_on_qi;
+    ICreateTypeInfo2 *reenter_align_on_release;
+    int reenter_align_done;
 };
 
 static HRESULT WINAPI mock_qi(MockObj *self, REFIID riid, void **out)
@@ -177,7 +179,14 @@ static ULONG WINAPI mock_addref(MockObj *self)
 
 static ULONG WINAPI mock_release(MockObj *self)
 {
-    return (ULONG)InterlockedDecrement(&self->refs);
+    LONG r = InterlockedDecrement(&self->refs);
+    if (self->reenter_align_on_release) {
+        ICreateTypeInfo2 *ti = self->reenter_align_on_release;
+        self->reenter_align_on_release = NULL;
+        HRESULT hr = ICreateTypeInfo2_SetAlignment(ti, 4);
+        if (SUCCEEDED(hr)) self->reenter_align_done = 1;
+    }
+    return (ULONG)r;
 }
 
 static HRESULT WINAPI mock_slot3_invoke(MockObj *self, void *a, void *b, void *c, void *d)
@@ -528,6 +537,49 @@ static void test_windows_storage(void *page)
                 CHECK(hr == E_POINTER && mei.protect_on_clone == NULL,
                       "WS: EnumShellItemsObj::Clone unmapped out -> E_POINTER (hr=0x%lx)", (unsigned long)hr);
                 esi->lpVtbl->Release(esi);
+            }
+        }
+    }
+
+    /* 1f. StorageItemObj::FileTearOff::CopyAndReplaceAsync SelfPin + unmapped *op */
+    if (hWs && fnWcs && fnWds) {
+        typedef HRESULT (WINAPI *PFN_CreateStgItemFromPath)(LPCWSTR, DWORD, REFIID, void **);
+        typedef struct {
+            HRESULT (WINAPI *QI)(void *, REFIID, void **);
+            ULONG   (WINAPI *AddRef)(void *);
+            ULONG   (WINAPI *Release)(void *);
+            void *iids, *name, *trust;
+            void *get_FileType, *get_ContentType, *OpenAsync, *OpenTransactedWriteAsync;
+            void *Copy1, *Copy2, *Copy3;
+            HRESULT (WINAPI *CopyAndReplaceAsync)(void *, void *, void **);
+        } WsFileVtbl;
+        static const GUID IID_IStorageFile_ = { 0xfa3f6186, 0x4214, 0x428c, { 0xa6, 0x4c, 0x14, 0xc9, 0xac, 0x73, 0x15, 0xea } };
+        static const GUID IID_IStorageItem_ = { 0x4207a996, 0xca2f, 0x42f7, { 0xbd, 0xe8, 0x8b, 0x10, 0x45, 0x7a, 0x7f, 0x30 } };
+        PFN_CreateStgItemFromPath fnCsi = (PFN_CreateStgItemFromPath)GetProcAddress(hWs, "CreateStorageItemFromPath_FullTrustCaller");
+        if (fnCsi) {
+            WCHAR td[MAX_PATH], src_file[MAX_PATH];
+            GetTempPathW(MAX_PATH, td);
+            wsprintfW(src_file, L"%sh16_ws_src_%lu.txt", td, (unsigned long)GetCurrentProcessId());
+            HANDLE hf = CreateFileW(src_file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hf != INVALID_HANDLE_VALUE) {
+                DWORD nw = 0; WriteFile(hf, "hi", 2, &nw, NULL); CloseHandle(hf);
+                struct { WsFileVtbl *lpVtbl; } *sf = NULL;
+                HRESULT hr = fnCsi(src_file, 0, &IID_IStorageFile_, (void **)&sf);
+                CHECK(SUCCEEDED(hr) && sf != NULL, "WS: CreateStorageItemFromPath ok (hr=0x%lx)", (unsigned long)hr);
+                if (sf) {
+                    MockObj dst;
+                    init_mock(&dst);
+                    dst.qi_has_match = 1; dst.qi_match = IID_IStorageItem_;
+                    dst.str_to_return = (HSTRING_)1;
+                    dst.drop_on_slot12 = (IUnknown *)sf;
+                    dst.protect_on_slot12 = page;
+                    protect_rw(page);
+                    hr = sf->lpVtbl->CopyAndReplaceAsync(sf, &dst, (void **)page);
+                    protect_rw(page);
+                    CHECK(hr == E_POINTER && dst.drop_on_slot12 == NULL && dst.protect_on_slot12 == NULL,
+                          "WS: FileTearOff::CopyAndReplaceAsync SelfPin + unmapped op -> E_POINTER (hr=0x%lx)", (unsigned long)hr);
+                }
+                DeleteFileW(src_file);
             }
         }
     }
@@ -1321,11 +1373,19 @@ static void test_oleaut32_ext(void)
                     } else {
                         CHECK(p0.refs == 1, "OAExt: AddFuncDesc SEH unwind released p0 (refs=%ld)", (long)p0.refs);
                     }
+                    /* Out-of-bounds AddFuncDesc(99, &fd): delete fs runs OFF lock so re-entrant Release->SetAlignment never deadlocks! */
+                    init_mock(&p0);
+                    p0.reenter_align_on_release = cti2;
+                    fd.cParams = 1;
+                    HRESULT hr = ICreateTypeInfo2_AddFuncDesc(cti2, 99, &fd);
+                    CHECK(hr == TYPE_E_ELEMENTNOTFOUND && p0.reenter_align_done == 1 && p0.refs == 1,
+                          "OAExt: AddFuncDesc OOB releases off-lock (hr=0x%lx reenter=%d refs=%ld)",
+                          (unsigned long)hr, p0.reenter_align_done, (long)p0.refs);
                     /* Now SelfPin on AddFuncDesc */
                     init_mock(&p0);
                     p0.drop_on_addref = (IUnknown *)cti2;
                     fd.cParams = 1;
-                    HRESULT hr = ICreateTypeInfo2_AddFuncDesc(cti2, 0, &fd);
+                    hr = ICreateTypeInfo2_AddFuncDesc(cti2, 0, &fd);
                     CHECK(SUCCEEDED(hr) && p0.drop_on_addref == NULL,
                           "OAExt: CreateTypeInfo2::AddFuncDesc SelfPin (hr=0x%lx)", (unsigned long)hr);
                 }
@@ -1462,19 +1522,43 @@ static void test_oleaut32_typelib(void *page)
     CHECK(hr == E_INVALIDARG && g_dcf_page == NULL,
           "TLB: DispCallFunc unmapped res -> E_INVALIDARG (hr=0x%lx)", (unsigned long)hr);
 
-    /* 8b. TypeInfoImpl::GetDocumentation with unmapped output pointer -> E_POINTER (no host SIGSEGV) */
+    /* 8b. TypeInfoImpl::GetDocumentation with unmapped output pointer + cross-arch TKIND_ALIAS GetTypeAttr */
     WCHAR tmp_dir[MAX_PATH], tlb_path[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp_dir);
     wsprintfW(tlb_path, L"%sh16_tlb_doc_%lu.tlb", tmp_dir, (unsigned long)GetCurrentProcessId());
     ICreateTypeLib2 *ctl = NULL;
-    if (SUCCEEDED(CreateTypeLib2(SYS_WIN32, tlb_path, &ctl)) && ctl) {
+#ifdef _WIN64
+    SYSKIND xarch = SYS_WIN32;
+#else
+    SYSKIND xarch = SYS_WIN64;
+#endif
+    if (SUCCEEDED(CreateTypeLib2(xarch, tlb_path, &ctl)) && ctl) {
         ICreateTypeLib2_SetName(ctl, (LPOLESTR)L"H16DocLib");
-        ICreateTypeInfo *cti = NULL;
-        if (SUCCEEDED(ICreateTypeLib2_CreateTypeInfo(ctl, (LPOLESTR)L"IDocTest", TKIND_DISPATCH, &cti)) && cti) {
+        ICreateTypeInfo *cti = NULL, *cti_al = NULL;
+        ITypeInfo *rec_ti = NULL;
+        if (SUCCEEDED(ICreateTypeLib2_CreateTypeInfo(ctl, (LPOLESTR)L"DocRec", TKIND_RECORD, &cti)) && cti) {
             ICreateTypeInfo_SetDocString(cti, (LPOLESTR)L"Test doc");
+            VARDESC vd;
+            memset(&vd, 0, sizeof(vd));
+            vd.memid = 1; vd.varkind = VAR_PERINSTANCE; vd.elemdescVar.tdesc.vt = VT_I4;
+            ICreateTypeInfo_AddVarDesc(cti, 0, &vd);
             ICreateTypeInfo_LayOut(cti);
+            ICreateTypeInfo_QueryInterface(cti, &IID_ITypeInfo, (void **)&rec_ti);
             ICreateTypeInfo_Release(cti);
         }
+        if (rec_ti && SUCCEEDED(ICreateTypeLib2_CreateTypeInfo(ctl, (LPOLESTR)L"DocAlias", TKIND_ALIAS, &cti_al)) && cti_al) {
+            HREFTYPE href = 0;
+            if (SUCCEEDED(ICreateTypeInfo_AddRefTypeInfo(cti_al, rec_ti, &href))) {
+                TYPEDESC td;
+                memset(&td, 0, sizeof(td));
+                td.vt = VT_USERDEFINED;
+                td.hreftype = href;
+                ICreateTypeInfo_SetTypeDescAlias(cti_al, &td);
+            }
+            ICreateTypeInfo_LayOut(cti_al);
+            ICreateTypeInfo_Release(cti_al);
+        }
+        if (rec_ti) ITypeInfo_Release(rec_ti);
         hr = ICreateTypeLib2_SaveAllChanges(ctl);
         ICreateTypeLib2_Release(ctl);
         if (SUCCEEDED(hr)) {
@@ -1491,6 +1575,21 @@ static void test_oleaut32_typelib(void *page)
                           (unsigned long)hr, (void *)nm);
                     if (nm) SysFreeString(nm);
                     ITypeInfo_Release(ti);
+                }
+                /* Cross-arch TKIND_ALIAS (VT_USERDEFINED) GetTypeAttr: tt_undo_left_below preserves a_undo & self_undo */
+                ITypeInfo *al_ti = NULL;
+                if (SUCCEEDED(ITypeLib_GetTypeInfo(tl, 1, &al_ti)) && al_ti) {
+                    TYPEATTR *ta = NULL;
+                    hr = ITypeInfo_GetTypeAttr(al_ti, &ta);
+                    CHECK(hr == S_OK && ta != NULL && ta->typekind == TKIND_ALIAS && ta->cbSizeInstance == 4,
+                          "TLB: cross-arch TKIND_ALIAS GetTypeAttr ok (hr=0x%lx ta=%p kind=%d sz=%lu)",
+                          (unsigned long)hr, (void *)ta, ta ? (int)ta->typekind : -1, ta ? (unsigned long)ta->cbSizeInstance : 0UL);
+                    if (ta) ITypeInfo_ReleaseTypeAttr(al_ti, ta);
+                    /* Verify refcount stayed intact (no double-Release) */
+                    ITypeInfo_AddRef(al_ti);
+                    ULONG r = ITypeInfo_Release(al_ti);
+                    CHECK(r >= 1, "TLB: cross-arch TKIND_ALIAS refcount intact (r=%lu)", (unsigned long)r);
+                    ITypeInfo_Release(al_ti);
                 }
                 ITypeLib_Release(tl);
             }
