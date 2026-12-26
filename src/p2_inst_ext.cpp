@@ -25,8 +25,10 @@
 #include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/filetime.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/com_slots.h"
+#include "util/unwind_undo.h"
 #include "com.h"
 #include "util/k32_alloc.h"
 
@@ -4114,160 +4116,198 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
         size_t stream_sz = 0;
         const uint8_t *stream_ptr = nullptr;
     };
-    std::vector<InputSpec> inputs(input_count);
-    constexpr uint64_t MAX_PA19_FILE_SZ = 256ull * 1024ull * 1024ull;
-    for (uint8_t i = 0; i < input_count; i++) {
-        int64_t delta = rd.svli();
-        int64_t osz = 0;
-        if (rd.err || __builtin_add_overflow((int64_t)patched_size, delta, &osz) ||
-            osz < 0 || (uint64_t)osz > MAX_PA19_FILE_SZ)
-            return ERR_PATCH_CORRUPT_;
-        inputs[i].old_sz = (size_t)osz;
-        inputs[i].old_crc = rd.u32();
-        uint8_t n_ig = rd.u8();
-        int64_t ig_off = 0;
-        for (uint8_t k = 0; k < n_ig; k++) {
-            int64_t d_ig = rd.svli();
-            uint64_t ig_len = rd.uvli();
-            if (rd.err || __builtin_add_overflow(ig_off, d_ig, &ig_off) ||
-                ig_off < 0 || (uint64_t)ig_off > (uint64_t)osz ||
-                ig_len > (uint64_t)osz - (uint64_t)ig_off)
-                return ERR_PATCH_CORRUPT_;
-            inputs[i].ignores.push_back({ (ULONG)ig_off, (ULONG)ig_len });
-            if (ig_len > (uint64_t)INT64_MAX || __builtin_add_overflow(ig_off, (int64_t)ig_len, &ig_off))
-                return ERR_PATCH_CORRUPT_;
-        }
-        uint8_t n_ret = rd.u8();
-        int64_t r_old = 0;
-        for (uint8_t k = 0; k < n_ret; k++) {
-            int64_t d_old = rd.svli();
-            int64_t r_new_delta = rd.svli();
-            uint64_t r_len = rd.uvli();
-            int64_t r_new = 0;
-            if (rd.err || __builtin_add_overflow(r_old, d_old, &r_old) ||
-                __builtin_add_overflow(r_old, r_new_delta, &r_new) ||
-                r_old < 0 || (uint64_t)r_old > (uint64_t)osz ||
-                r_len > (uint64_t)osz - (uint64_t)r_old ||
-                r_new < 0 || (uint64_t)r_new > patched_size ||
-                r_len > patched_size - (uint64_t)r_new)
-                return ERR_PATCH_CORRUPT_;
-            inputs[i].retains.push_back({ (ULONG)r_old, (ULONG)r_len, (ULONG)r_new });
-            if (r_len > (uint64_t)INT64_MAX || __builtin_add_overflow(r_old, (int64_t)r_len, &r_old))
-                return ERR_PATCH_CORRUPT_;
-        }
-        (void)rd.uvli(); /* unknown_count */
-        if (options & PATCH_OPT_INTERLEAVE_) {
-            uint64_t ic = rd.uvli();
-            if (rd.err || ic > 65536) return ERR_PATCH_CORRUPT_;
-            for (uint64_t k = 0; k + 1 < ic * 3; k++) (void)rd.uvli();
-        }
-        uint64_t ssz = rd.uvli();
-        if (rd.err || (!test_only && ssz > (uint64_t)(rd.end - rd.p))) return ERR_PATCH_CORRUPT_;
-        inputs[i].stream_sz = (size_t)ssz;
-    }
-    if (!test_only) {
-        for (uint8_t i = 0; i < input_count; i++) {
-            if (inputs[i].stream_sz > (size_t)(rd.end - rd.p)) return ERR_PATCH_CORRUPT_;
-            inputs[i].stream_ptr = rd.p;
-            rd.p += inputs[i].stream_sz;
-        }
-    }
+    struct Pa19DecodeWork {
+        std::vector<PATCH_IGNORE_RANGE_> ignores;
+        std::vector<PATCH_RETAIN_RANGE_> retains;
+        const uint8_t *stream_ptr = nullptr;
+        size_t stream_sz = 0;
+        std::unique_ptr<uint8_t[]> old_norm;
+        std::unique_ptr<uint8_t[]> out;
+        Pa19Lzxd dec;
+    };
 
     auto write_out_buf = [&](const uint8_t *src_data, size_t src_sz) -> DWORD {
-        uint8_t *dst_buf = *new_buf_ptr;
+        uint8_t *dst_buf = nullptr;
+        if (!tt_peek_copy(&dst_buf, new_buf_ptr, sizeof(dst_buf))) return ERROR_INVALID_PARAMETER;
         if (!dst_buf) {
             typedef void *(WINAPI *valloc_t)(void *, SIZE_T, DWORD, DWORD);
             auto pVAlloc = lookup_api<valloc_t>("kernel32", "VirtualAlloc");
             dst_buf = pVAlloc ? (uint8_t *)pVAlloc(nullptr, src_sz ? src_sz : 1, 0x3000, 0x04) : nullptr;
             if (!dst_buf) return ERROR_NOT_ENOUGH_MEMORY;
-            *new_buf_ptr = dst_buf;
+            if (!tt_poke(new_buf_ptr, dst_buf)) {
+                if (auto pVf = lookup_api<BOOL (WINAPI *)(void *, SIZE_T, DWORD)>("kernel32", "VirtualFree"))
+                    pVf(dst_buf, 0, 0x8000);
+                return ERROR_INVALID_PARAMETER;
+            }
         } else {
             if (new_buf_size < src_sz) return ERROR_INSUFFICIENT_BUFFER;
             if (src_sz > 0 && !tt_mem_writable(dst_buf, src_sz)) return ERROR_INVALID_PARAMETER;
         }
-        if (src_sz > 0) memcpy(dst_buf, src_data, src_sz);
-        if (new_size_out) *new_size_out = (ULONG)src_sz;
-        if (new_time_out && (options & PATCH_OPT_NO_TIMESTAMP_))
-            tt_ft100_store(tt_unix_sec_to_ft100(timestamp), new_time_out);
+        if (src_sz > 0 && !tt_poke_copy(dst_buf, src_data, src_sz)) return ERROR_INVALID_PARAMETER;
+        if (new_size_out) (void)tt_poke(new_size_out, (ULONG)src_sz);
+        if (new_time_out && (options & PATCH_OPT_NO_TIMESTAMP_)) {
+            FILETIME_ ft{};
+            tt_ft100_store(tt_unix_sec_to_ft100(timestamp), &ft);
+            (void)tt_poke_copy(new_time_out, &ft, sizeof(ft));
+        }
         return ERROR_SUCCESS;
     };
 
-    /* Check if old file is already identical to patched target */
-    if (old_size == patched_size && tt_crc32(old_buf, old_size) == patched_crc) {
-        if (new_size_out) *new_size_out = (ULONG)patched_size;
-        if (new_time_out && (options & PATCH_OPT_NO_TIMESTAMP_))
-            tt_ft100_store(tt_unix_sec_to_ft100(timestamp), new_time_out);
-        if (apply_flags & APPLY_OPT_FAIL_IF_EXACT_) return ERR_PATCH_NOT_NECESSARY_;
+    Pa19DecodeWork *work = nullptr;
+    {
+        std::vector<InputSpec> inputs(input_count);
+        constexpr uint64_t MAX_PA19_FILE_SZ = 256ull * 1024ull * 1024ull;
+        for (uint8_t i = 0; i < input_count; i++) {
+            int64_t delta = rd.svli();
+            int64_t osz = 0;
+            if (rd.err || __builtin_add_overflow((int64_t)patched_size, delta, &osz) ||
+                osz < 0 || (uint64_t)osz > MAX_PA19_FILE_SZ)
+                return ERR_PATCH_CORRUPT_;
+            inputs[i].old_sz = (size_t)osz;
+            inputs[i].old_crc = rd.u32();
+            uint8_t n_ig = rd.u8();
+            int64_t ig_off = 0;
+            for (uint8_t k = 0; k < n_ig; k++) {
+                int64_t d_ig = rd.svli();
+                uint64_t ig_len = rd.uvli();
+                if (rd.err || __builtin_add_overflow(ig_off, d_ig, &ig_off) ||
+                    ig_off < 0 || (uint64_t)ig_off > (uint64_t)osz ||
+                    ig_len > (uint64_t)osz - (uint64_t)ig_off)
+                    return ERR_PATCH_CORRUPT_;
+                inputs[i].ignores.push_back({ (ULONG)ig_off, (ULONG)ig_len });
+                if (ig_len > (uint64_t)INT64_MAX || __builtin_add_overflow(ig_off, (int64_t)ig_len, &ig_off))
+                    return ERR_PATCH_CORRUPT_;
+            }
+            uint8_t n_ret = rd.u8();
+            int64_t r_old = 0;
+            for (uint8_t k = 0; k < n_ret; k++) {
+                int64_t d_old = rd.svli();
+                int64_t r_new_delta = rd.svli();
+                uint64_t r_len = rd.uvli();
+                int64_t r_new = 0;
+                if (rd.err || __builtin_add_overflow(r_old, d_old, &r_old) ||
+                    __builtin_add_overflow(r_old, r_new_delta, &r_new) ||
+                    r_old < 0 || (uint64_t)r_old > (uint64_t)osz ||
+                    r_len > (uint64_t)osz - (uint64_t)r_old ||
+                    r_new < 0 || (uint64_t)r_new > patched_size ||
+                    r_len > patched_size - (uint64_t)r_new)
+                    return ERR_PATCH_CORRUPT_;
+                inputs[i].retains.push_back({ (ULONG)r_old, (ULONG)r_len, (ULONG)r_new });
+                if (r_len > (uint64_t)INT64_MAX || __builtin_add_overflow(r_old, (int64_t)r_len, &r_old))
+                    return ERR_PATCH_CORRUPT_;
+            }
+            (void)rd.uvli(); /* unknown_count */
+            if (options & PATCH_OPT_INTERLEAVE_) {
+                uint64_t ic = rd.uvli();
+                if (rd.err || ic > 65536) return ERR_PATCH_CORRUPT_;
+                for (uint64_t k = 0; k + 1 < ic * 3; k++) (void)rd.uvli();
+            }
+            uint64_t ssz = rd.uvli();
+            if (rd.err || (!test_only && ssz > (uint64_t)(rd.end - rd.p))) return ERR_PATCH_CORRUPT_;
+            inputs[i].stream_sz = (size_t)ssz;
+        }
+        if (!test_only) {
+            for (uint8_t i = 0; i < input_count; i++) {
+                if (inputs[i].stream_sz > (size_t)(rd.end - rd.p)) return ERR_PATCH_CORRUPT_;
+                inputs[i].stream_ptr = rd.p;
+                rd.p += inputs[i].stream_sz;
+            }
+        }
+
+        /* Check if old file is already identical to patched target */
+        if (old_size == patched_size && tt_crc32(old_buf, old_size) == patched_crc) {
+            if (new_size_out) (void)tt_poke(new_size_out, (ULONG)patched_size);
+            if (new_time_out && (options & PATCH_OPT_NO_TIMESTAMP_)) {
+                FILETIME_ ft{};
+                tt_ft100_store(tt_unix_sec_to_ft100(timestamp), &ft);
+                (void)tt_poke_copy(new_time_out, &ft, sizeof(ft));
+            }
+            if (apply_flags & APPLY_OPT_FAIL_IF_EXACT_) return ERR_PATCH_NOT_NECESSARY_;
+            if (test_only) return ERROR_SUCCESS;
+            return write_out_buf(old_buf, old_size);
+        }
+
+        int matched = -1;
+        for (uint8_t i = 0; i < input_count; i++) {
+            if (inputs[i].old_sz != old_size) continue;
+            std::vector<PATCH_IGNORE_RANGE_> zero_ranges = inputs[i].ignores;
+            for (const auto &rr : inputs[i].retains)
+                zero_ranges.push_back({ rr.OffsetInOldFile, rr.LengthInBytes });
+            uint32_t c = crc32_with_ignores(old_buf, old_size, zero_ranges);
+            if (c == inputs[i].old_crc) { matched = (int)i; break; }
+        }
+        if (matched < 0) return ERR_PATCH_WRONG_FILE_;
+
+        if (new_size_out) (void)tt_poke(new_size_out, (ULONG)patched_size);
+        if (new_time_out && (options & PATCH_OPT_NO_TIMESTAMP_)) {
+            FILETIME_ ft{};
+            tt_ft100_store(tt_unix_sec_to_ft100(timestamp), &ft);
+            (void)tt_poke_copy(new_time_out, &ft, sizeof(ft));
+        }
         if (test_only) return ERROR_SUCCESS;
-        return write_out_buf(old_buf, old_size);
+
+        work = new (std::nothrow) Pa19DecodeWork();
+        if (!work) return ERROR_NOT_ENOUGH_MEMORY;
+        work->ignores = std::move(inputs[matched].ignores);
+        work->retains = std::move(inputs[matched].retains);
+        work->stream_ptr = inputs[matched].stream_ptr;
+        work->stream_sz = inputs[matched].stream_sz;
     }
 
-    int matched = -1;
-    for (uint8_t i = 0; i < input_count; i++) {
-        if (inputs[i].old_sz != old_size) continue;
-        std::vector<PATCH_IGNORE_RANGE_> zero_ranges = inputs[i].ignores;
-        for (const auto &rr : inputs[i].retains)
-            zero_ranges.push_back({ rr.OffsetInOldFile, rr.LengthInBytes });
-        uint32_t c = crc32_with_ignores(old_buf, old_size, zero_ranges);
-        if (c == inputs[i].old_crc) { matched = (int)i; break; }
-    }
-    if (matched < 0) return ERR_PATCH_WRONG_FILE_;
-
-    if (new_size_out) *new_size_out = (ULONG)patched_size;
-    if (new_time_out && (options & PATCH_OPT_NO_TIMESTAMP_))
-        tt_ft100_store(tt_unix_sec_to_ft100(timestamp), new_time_out);
-    if (test_only) return ERROR_SUCCESS;
+    tt::UnwindUndo work_undo(work, [](void *p) { delete static_cast<Pa19DecodeWork *>(p); }, true);
+    auto finish = [&](DWORD code) -> DWORD {
+        work_undo.end();
+        delete work;
+        return code;
+    };
 
     /* Prepare normalized old buffer (ignores + retains zeroed) for LZXD reference window */
-    std::unique_ptr<uint8_t[]> old_norm;
     if (old_buf && old_size > 0) {
-        old_norm.reset(new (std::nothrow) uint8_t[old_size]);
-        if (!old_norm) return ERROR_NOT_ENOUGH_MEMORY;
-        memcpy(old_norm.get(), old_buf, old_size);
-        for (const auto &ig : inputs[matched].ignores) {
+        work->old_norm.reset(new (std::nothrow) uint8_t[old_size]);
+        if (!work->old_norm) return finish(ERROR_NOT_ENOUGH_MEMORY);
+        memcpy(work->old_norm.get(), old_buf, old_size);
+        for (const auto &ig : work->ignores) {
             if (ig.OffsetInOldFile < old_size)
-                memset(old_norm.get() + ig.OffsetInOldFile, 0, std::min<size_t>(ig.LengthInBytes, old_size - ig.OffsetInOldFile));
+                memset(work->old_norm.get() + ig.OffsetInOldFile, 0, std::min<size_t>(ig.LengthInBytes, old_size - ig.OffsetInOldFile));
         }
-        for (const auto &rr : inputs[matched].retains) {
+        for (const auto &rr : work->retains) {
             if (rr.OffsetInOldFile < old_size)
-                memset(old_norm.get() + rr.OffsetInOldFile, 0, std::min<size_t>(rr.LengthInBytes, old_size - rr.OffsetInOldFile));
+                memset(work->old_norm.get() + rr.OffsetInOldFile, 0, std::min<size_t>(rr.LengthInBytes, old_size - rr.OffsetInOldFile));
         }
     }
 
     /* Determine LZX window size (PA19 minimum is 128 KiB = 1<<17, 34 position slots) */
     size_t combined = 0;
     if (!tt::checked_add((size_t)old_size, (size_t)patched_size, &combined))
-        return ERR_PATCH_DECODE_FAILURE_;
+        return finish(ERR_PATCH_DECODE_FAILURE_);
     uint32_t win_bits = 17;
     while ((1ull << win_bits) < combined && win_bits < ((options & PATCH_OPT_USE_LZX_LARGE_) ? 25u : 23u))
         win_bits++;
 
-    std::unique_ptr<uint8_t[]> out;
     if (patched_size > 0) {
-        out.reset(new (std::nothrow) uint8_t[(size_t)patched_size]);
-        if (!out) return ERROR_NOT_ENOUGH_MEMORY;
+        work->out.reset(new (std::nothrow) uint8_t[(size_t)patched_size]);
+        if (!work->out) return finish(ERROR_NOT_ENOUGH_MEMORY);
     }
-    Pa19Lzxd dec;
     bool cancelled = false, oom = false;
-    if (!dec.decode(inputs[matched].stream_ptr, inputs[matched].stream_sz,
-                    old_norm.get(), old_norm ? old_size : 0,
-                    out.get(), (size_t)patched_size, win_bits, cb, cb_ctx, cancelled, oom)) {
-        return oom ? ERROR_NOT_ENOUGH_MEMORY : (cancelled ? ERROR_CANCELLED_ : ERR_PATCH_DECODE_FAILURE_);
+    if (!work->dec.decode(work->stream_ptr, work->stream_sz,
+                          work->old_norm.get(), work->old_norm ? old_size : 0,
+                          work->out.get(), (size_t)patched_size, win_bits, cb, cb_ctx, cancelled, oom)) {
+        return finish(oom ? ERROR_NOT_ENOUGH_MEMORY : (cancelled ? ERROR_CANCELLED_ : ERR_PATCH_DECODE_FAILURE_));
     }
 
-    if (tt_crc32(out.get(), (size_t)patched_size) != patched_crc)
-        return ERR_PATCH_DECODE_FAILURE_;
+    if (tt_crc32(work->out.get(), (size_t)patched_size) != patched_crc)
+        return finish(ERR_PATCH_DECODE_FAILURE_);
 
     /* Copy retain ranges from original old file into decoded output */
-    for (const auto &rr : inputs[matched].retains) {
-        if (rr.LengthInBytes > 0 && old_buf && out &&
+    for (const auto &rr : work->retains) {
+        if (rr.LengthInBytes > 0 && old_buf && work->out &&
             rr.OffsetInOldFile <= old_size && rr.LengthInBytes <= old_size - rr.OffsetInOldFile &&
             rr.OffsetInNewFile <= (size_t)patched_size && rr.LengthInBytes <= (size_t)patched_size - rr.OffsetInNewFile) {
-            memcpy(out.get() + rr.OffsetInNewFile, old_buf + rr.OffsetInOldFile, rr.LengthInBytes);
+            memcpy(work->out.get() + rr.OffsetInNewFile, old_buf + rr.OffsetInOldFile, rr.LengthInBytes);
         }
     }
 
-    return write_out_buf(out.get(), (size_t)patched_size);
+    return finish(write_out_buf(work->out.get(), (size_t)patched_size));
 }
 
 /* the file to write as ApplyPatchToFile opens it, before it looks at the patch: 0 or the error (win26100 sweep176
@@ -4286,37 +4326,44 @@ static DWORD patch_target_error(const u16str &new_w, const u16str *old_w)
     return same ? 32 /* ERROR_SHARING_VIOLATION */ : 0;
 }
 
-static BOOL apply_pa19_files(const u16str &patch_w, const u16str *old_w, const u16str *new_w,
-                             ULONG apply_flags, patch_progress_cb_t cb, void *cb_ctx, bool test_only)
-{
+struct Pa19FileWork {
+    u16str patch_w, old_w, new_w;
+    bool has_old = false, has_new = false;
     std::vector<uint8_t> patch_data, old_data;
+};
+
+static BOOL apply_pa19_files_work(Pa19FileWork *fw, ULONG apply_flags,
+                                  patch_progress_cb_t cb, void *cb_ctx, bool test_only)
+{
+    tt::UnwindUndo undo(fw, [](void *p) { delete static_cast<Pa19FileWork *>(p); }, true);
+    auto finish = [&](BOOL ok, DWORD err) -> BOOL {
+        undo.end();
+        delete fw;
+        tt_set_last_error(err);
+        return ok;
+    };
+    const u16str &patch_w = fw->patch_w;
+    const u16str *old_w = fw->has_old ? &fw->old_w : nullptr;
+    const u16str *new_w = fw->has_new ? &fw->new_w : nullptr;
     DWORD open_err = 3 /* ERROR_PATH_NOT_FOUND */;
-    if (patch_w.empty() || !read_all_unix(win_to_unix_u16(patch_w), patch_data, 256u * 1024u * 1024u, &open_err)) {
-        tt_set_last_error(open_err);
-        return FALSE;
-    }
+    if (patch_w.empty() || !read_all_unix(win_to_unix_u16(patch_w), fw->patch_data, 256u * 1024u * 1024u, &open_err))
+        return finish(FALSE, open_err);
     if (old_w && !old_w->empty()) {
         open_err = 3 /* ERROR_PATH_NOT_FOUND */;
-        if (!read_all_unix(win_to_unix_u16(*old_w), old_data, 256u * 1024u * 1024u, &open_err)) {
-            tt_set_last_error(open_err);
-            return FALSE;
-        }
+        if (!read_all_unix(win_to_unix_u16(*old_w), fw->old_data, 256u * 1024u * 1024u, &open_err))
+            return finish(FALSE, open_err);
     }
     const bool writes = !test_only && new_w && !new_w->empty();
     struct stat ps;   /* the patch: win26100 sweep191 q1440.patch.ApplyPatchToFileW.held_share_0.* */
-    if (!test_only && !stat(win_to_unix_u16(patch_w).c_str(), &ps) && tt_share_check(ps.st_dev, ps.st_ino, 1 /* FILE_READ_DATA */, 7)) {
-        tt_set_last_error(32 /* ERROR_SHARING_VIOLATION */);
-        return FALSE;
-    }
-    if (DWORD e = writes ? patch_target_error(*new_w, old_w) : 0) {
-        tt_set_last_error(e);
-        return FALSE;
-    }
+    if (!test_only && !stat(win_to_unix_u16(patch_w).c_str(), &ps) && tt_share_check(ps.st_dev, ps.st_ino, 1 /* FILE_READ_DATA */, 7))
+        return finish(FALSE, 32 /* ERROR_SHARING_VIOLATION */);
+    if (DWORD e = writes ? patch_target_error(*new_w, old_w) : 0)
+        return finish(FALSE, e);
     uint8_t *out_ptr = nullptr;
     ULONG out_sz = 0;
-    DWORD err = writes && patch_data.empty() ? 487 /* ERROR_INVALID_ADDRESS (as recorded) */ :
-                apply_pa19_buffers(patch_data.data(), (ULONG)patch_data.size(),
-                                   old_data.empty() ? nullptr : old_data.data(), (ULONG)old_data.size(),
+    DWORD err = writes && fw->patch_data.empty() ? 487 /* ERROR_INVALID_ADDRESS (as recorded) */ :
+                apply_pa19_buffers(fw->patch_data.data(), (ULONG)fw->patch_data.size(),
+                                   fw->old_data.empty() ? nullptr : fw->old_data.data(), (ULONG)fw->old_data.size(),
                                    test_only ? nullptr : &out_ptr, 0, &out_sz, nullptr,
                                    apply_flags, cb, cb_ctx, test_only);
     if (err != ERROR_SUCCESS) {
@@ -4325,8 +4372,7 @@ static BOOL apply_pa19_files(const u16str &patch_w, const u16str *old_w, const u
             auto del = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
             if (del && !del((const WCHAR *)new_w->c_str()) && tt_get_last_error() != ERROR_FILE_NOT_FOUND) err = tt_get_last_error();
         }
-        tt_set_last_error(err);
-        return FALSE;
+        return finish(FALSE, err);
     }
     if (!test_only) {
         if (!writes) {
@@ -4334,57 +4380,55 @@ static BOOL apply_pa19_files(const u16str &patch_w, const u16str *old_w, const u
                 if (auto pVf = lookup_api<BOOL (WINAPI *)(void *, SIZE_T, DWORD)>("kernel32", "VirtualFree"))
                     pVf(out_ptr, 0, 0x8000);
             }
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return FALSE;
+            return finish(FALSE, ERROR_INVALID_PARAMETER);
         }
         DWORD werr = tt_save_replace(win_to_unix_u16(*new_w).c_str(), out_ptr, out_sz);
         if (out_ptr) {
             if (auto pVf = lookup_api<BOOL (WINAPI *)(void *, SIZE_T, DWORD)>("kernel32", "VirtualFree"))
                 pVf(out_ptr, 0, 0x8000);
         }
-        if (werr) {
-            tt_set_last_error(werr == 32 /* ERROR_SHARING_VIOLATION */ ? werr : ERROR_WRITE_FAULT_);
-            return FALSE;
-        }
+        if (werr)
+            return finish(FALSE, werr == 32 /* ERROR_SHARING_VIOLATION */ ? werr : ERROR_WRITE_FAULT_);
     }
-    tt_set_last_error(0);
-    return TRUE;
+    return finish(TRUE, 0);
 }
 
 static BOOL apply_pa19_handles(HANDLE h_patch, HANDLE h_old, HANDLE h_new,
                                ULONG apply_flags, patch_progress_cb_t cb, void *cb_ctx, bool test_only)
 {
-    std::vector<uint8_t> patch_data, old_data;
-    if (!read_all_win_handle(h_patch, patch_data)) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
+    struct HandleBufs { std::vector<uint8_t> patch_data, old_data; };
+    HandleBufs *hb = new (std::nothrow) HandleBufs();
+    if (!hb) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo undo(hb, [](void *p) { delete static_cast<HandleBufs *>(p); }, true);
+    auto finish = [&](BOOL ok, DWORD err) -> BOOL {
+        undo.end();
+        delete hb;
+        tt_set_last_error(err);
+        return ok;
+    };
+    if (!read_all_win_handle(h_patch, hb->patch_data))
+        return finish(FALSE, ERROR_INVALID_HANDLE);
     if (h_old && h_old != (HANDLE)(intptr_t)-1) {
-        if (!read_all_win_handle(h_old, old_data)) {
-            tt_set_last_error(ERROR_INVALID_HANDLE);
-            return FALSE;
-        }
+        if (!read_all_win_handle(h_old, hb->old_data))
+            return finish(FALSE, ERROR_INVALID_HANDLE);
     }
     uint8_t *out_ptr = nullptr;
     ULONG out_sz = 0;
-    DWORD err = apply_pa19_buffers(patch_data.data(), (ULONG)patch_data.size(),
-                                   old_data.empty() ? nullptr : old_data.data(), (ULONG)old_data.size(),
+    DWORD err = apply_pa19_buffers(hb->patch_data.data(), (ULONG)hb->patch_data.size(),
+                                   hb->old_data.empty() ? nullptr : hb->old_data.data(), (ULONG)hb->old_data.size(),
                                    test_only ? nullptr : &out_ptr, 0, &out_sz, nullptr,
                                    apply_flags, cb, cb_ctx, test_only);
-    if (err != ERROR_SUCCESS) {
-        tt_set_last_error(err);
-        return FALSE;
-    }
+    if (err != ERROR_SUCCESS)
+        return finish(FALSE, err);
     if (!test_only) {
         bool ok = write_all_win_handle(h_new, out_ptr, out_sz);
         if (out_ptr) {
             if (auto pVf = lookup_api<BOOL (WINAPI *)(void *, SIZE_T, DWORD)>("kernel32", "VirtualFree"))
                 pVf(out_ptr, 0, 0x8000);
         }
-        if (!ok) { tt_set_last_error(ERROR_WRITE_FAULT_); return FALSE; }
+        if (!ok) return finish(FALSE, ERROR_WRITE_FAULT_);
     }
-    tt_set_last_error(0);
-    return TRUE;
+    return finish(TRUE, 0);
 }
 
 /* PE + ignore-range normalization for NormalizeFileForPatchSignature & GetFilePatchSignature* */
@@ -4506,21 +4550,46 @@ static bool compute_patch_sig_hex(const uint8_t *raw_buf, ULONG fsize, ULONG fla
     return true;
 }
 
+static Pa19FileWork *make_pa19_file_work_a(const char *patch, const char *old_f, const char *new_f, bool need_new)
+{
+    std::string pa, oa, na;
+    if (!patch || !probe_astr(patch, pa)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return nullptr; }
+    if (old_f && !probe_astr(old_f, oa)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return nullptr; }
+    if (need_new && (!new_f || !probe_astr(new_f, na))) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return nullptr; }
+    auto *fw = new (std::nothrow) Pa19FileWork();
+    if (!fw) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    fw->patch_w = ansi_to_u16(pa);
+    if (old_f) { fw->old_w = ansi_to_u16(oa); fw->has_old = true; }
+    if (need_new) { fw->new_w = ansi_to_u16(na); fw->has_new = true; }
+    return fw;
+}
+
+static Pa19FileWork *make_pa19_file_work_w(const WCHAR *patch, const WCHAR *old_f, const WCHAR *new_f, bool need_new)
+{
+    auto *fw = new (std::nothrow) Pa19FileWork();
+    if (!fw) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (!patch || !probe_wstr(patch, fw->patch_w) ||
+        (old_f && !probe_wstr(old_f, fw->old_w)) ||
+        (need_new && (!new_f || !probe_wstr(new_f, fw->new_w)))) {
+        delete fw;
+        tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
+        return nullptr;
+    }
+    fw->has_old = old_f != nullptr;
+    fw->has_new = need_new;
+    return fw;
+}
+
 static WINAPI BOOL tt_TestApplyPatchToFileA(const char *patch, const char *old_f, ULONG flags)
 {
-    std::string pa, oa;
-    if (!patch || !probe_astr(patch, pa)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
-    if (old_f && !probe_astr(old_f, oa)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
-    u16str pw = ansi_to_u16(pa), ow = old_f ? ansi_to_u16(oa) : u16str();
-    return apply_pa19_files(pw, old_f ? &ow : nullptr, nullptr, flags, nullptr, nullptr, true);
+    Pa19FileWork *fw = make_pa19_file_work_a(patch, old_f, nullptr, false);
+    return fw ? apply_pa19_files_work(fw, flags, nullptr, nullptr, true) : FALSE;
 }
 
 static WINAPI BOOL tt_TestApplyPatchToFileW(const WCHAR *patch, const WCHAR *old_f, ULONG flags)
 {
-    u16str pw, ow;
-    if (!patch || !probe_wstr(patch, pw)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
-    if (old_f && !probe_wstr(old_f, ow)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
-    return apply_pa19_files(pw, old_f ? &ow : nullptr, nullptr, flags, nullptr, nullptr, true);
+    Pa19FileWork *fw = make_pa19_file_work_w(patch, old_f, nullptr, false);
+    return fw ? apply_pa19_files_work(fw, flags, nullptr, nullptr, true) : FALSE;
 }
 
 static WINAPI BOOL tt_TestApplyPatchToFileByHandles(HANDLE h_patch, HANDLE h_old, ULONG flags)
@@ -4539,12 +4608,8 @@ static WINAPI BOOL tt_TestApplyPatchToFileByBuffers(BYTE *patch_buf, ULONG patch
 static WINAPI BOOL tt_ApplyPatchToFileExA(const char *patch, const char *old_f, const char *new_f, ULONG flags,
                                           patch_progress_cb_t cb, void *ctx)
 {
-    std::string pa, oa, na;
-    if (!patch || !probe_astr(patch, pa)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
-    if (old_f && !probe_astr(old_f, oa)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
-    if (!new_f || !probe_astr(new_f, na)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
-    u16str pw = ansi_to_u16(pa), ow = old_f ? ansi_to_u16(oa) : u16str(), nw = ansi_to_u16(na);
-    return apply_pa19_files(pw, old_f ? &ow : nullptr, &nw, flags, cb, ctx, false);
+    Pa19FileWork *fw = make_pa19_file_work_a(patch, old_f, new_f, true);
+    return fw ? apply_pa19_files_work(fw, flags, cb, ctx, false) : FALSE;
 }
 
 static WINAPI BOOL tt_ApplyPatchToFileA(const char *patch, const char *old_f, const char *new_f, ULONG flags)
@@ -4555,11 +4620,8 @@ static WINAPI BOOL tt_ApplyPatchToFileA(const char *patch, const char *old_f, co
 static WINAPI BOOL tt_ApplyPatchToFileExW(const WCHAR *patch, const WCHAR *old_f, const WCHAR *new_f, ULONG flags,
                                           patch_progress_cb_t cb, void *ctx)
 {
-    u16str pw, ow, nw;
-    if (!patch || !probe_wstr(patch, pw)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
-    if (old_f && !probe_wstr(old_f, ow)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
-    if (!new_f || !probe_wstr(new_f, nw)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
-    return apply_pa19_files(pw, old_f ? &ow : nullptr, &nw, flags, cb, ctx, false);
+    Pa19FileWork *fw = make_pa19_file_work_w(patch, old_f, new_f, true);
+    return fw ? apply_pa19_files_work(fw, flags, cb, ctx, false) : FALSE;
 }
 
 static WINAPI BOOL tt_ApplyPatchToFileW(const WCHAR *patch, const WCHAR *old_f, const WCHAR *new_f, ULONG flags)

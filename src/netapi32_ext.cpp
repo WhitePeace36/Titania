@@ -361,7 +361,37 @@ DWORD path_canonicalize_impl(LPCWSTR path, LPWSTR outbuf, DWORD outbuf_len, LPCW
     if (!read_guest_wstr(path, p, 4096) || !read_guest_wstr(prefix, pre, 4096))
         return ERROR_NOACCESS;
     if (p.empty()) return ERROR_INVALID_NAME;
-    std::u16string combined = pre.empty() ? p : (pre + u"\\" + p);
+    std::u16string combined;
+    auto is_sep = [](char16_t c) { return c == '\\' || c == '/'; };
+    bool p_unc = p.size() >= 2 && is_sep(p[0]) && is_sep(p[1]);
+    bool p_drive = p.size() >= 2 && is_ascii_alpha(p[0]) && p[1] == ':';
+    bool p_root_rel = !p_unc && is_sep(p[0]);
+    if (pre.empty() || p_unc || (p_drive && p.size() >= 3 && is_sep(p[2]))) {
+        combined = p;
+    } else if (p_drive) {
+        /* Drive-relative (e.g. "C:foo"): combine only when prefix is on the same drive. */
+        if (pre.size() >= 2 && is_ascii_alpha(pre[0]) && pre[1] == ':' &&
+            ((pre[0] & ~0x20) == (p[0] & ~0x20)))
+            combined = pre + u"\\" + p.substr(2);
+        else
+            combined = p;
+    } else if (p_root_rel) {
+        if (pre.size() >= 2 && is_ascii_alpha(pre[0]) && pre[1] == ':') {
+            combined = pre.substr(0, 2) + p;
+        } else if (pre.size() >= 2 && is_sep(pre[0]) && is_sep(pre[1])) {
+            std::u16string pn = pre;
+            for (char16_t &c : pn) if (c == '/') c = '\\';
+            size_t s1 = pn.find(u'\\', 2);
+            size_t s2 = (s1 != std::u16string::npos) ? pn.find(u'\\', s1 + 1) : std::u16string::npos;
+            std::u16string unc_root = (s1 == std::u16string::npos) ? pn
+                                    : (s2 == std::u16string::npos ? pn : pn.substr(0, s2));
+            combined = unc_root + p;
+        } else {
+            combined = p;
+        }
+    } else {
+        combined = pre + u"\\" + p;
+    }
     std::u16string canon;
     if (!canonicalize_path_string(combined, canon)) return ERROR_INVALID_NAME;
     bool ok = false;

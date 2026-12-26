@@ -14932,3 +14932,12 @@ src/mshtml_style.cpp                 ^test_h15l_dom_1440\b
 src/mshtml_script.cpp                ^test_h15l_dom_1440\b
 src/mshtml_activex.cpp               ^test_h15l_dom_1440\b
 tests/test_h15l_dom_1440.c           ^test_h15l_dom_1440\b
+src/mpr.cpp                          ^test_h15m_net_1440\b
+src/rasapi32.cpp                     ^test_h15m_net_1440\b
+src/esent.cpp                        ^test_h15m_net_1440\b
+src/mapi32.cpp                       ^test_h15m_net_1440\b
+src/fwpuclnt.cpp                     ^test_h15m_net_1440\b
+src/netapi32.cpp                     ^test_h15m_net_1440\b
+src/netapi32_ext.cpp                 ^test_h15m_net_1440\b
+src/p2_inst_ext.cpp                  ^test_h15m_net_1440\b
+tests/test_h15m_net_1440.c           ^test_h15m_net_1440\b

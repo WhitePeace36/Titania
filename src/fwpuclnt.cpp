@@ -10,6 +10,7 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/read_once.h"
@@ -1086,7 +1087,7 @@ AllocTracker &alloc_tracker()
 void *fwp_alloc(size_t sz)
 {
     size_t actual = sz ? sz : 16;
-    void *p = calloc(1, actual);
+    void *p = tt_heap_alloc(actual, true);
     if (!p) return nullptr;
     AllocTracker &t = alloc_tracker();
     tt::ScopedLock g(t.lock);
@@ -1104,7 +1105,7 @@ void fwp_free(void *p)
         auto it = t.live.find(p);
         if (it != t.live.end()) { t.live.erase(it); owned = true; }
     }
-    if (owned) free(p);
+    if (owned) tt_heap_free(p);
 }
 
 /* Two-pass flat arena writer: pass 1 (buf == nullptr) computes size; pass 2 writes into one block of `cap` bytes.
@@ -2357,7 +2358,8 @@ template <class VecFn>
 DWORD generic_enum_next(HANDLE engineHandle, HANDLE enumHandle, EnumKind expected_kind,
                         UINT32 numEntriesRequested, void ***entries, UINT32 *numEntriesReturned, VecFn &&fn)
 {
-    if (!entries || !numEntriesReturned) return FWP_E_NULL_POINTER_;
+    if (DWORD e = probe_write_out(entries)) return e;
+    if (DWORD e = probe_write_out(numEntriesReturned)) return e;
     *entries = nullptr;
     *numEntriesReturned = 0;
     void **batch = nullptr;
@@ -2372,8 +2374,10 @@ DWORD generic_enum_next(HANDLE engineHandle, HANDLE enumHandle, EnumKind expecte
         if (DWORD err = fn(it->second, numEntriesRequested, &batch, &got)) return err;
     }
     /* program memory is written only after the engine lock is released (a fault there cannot leave it held) */
-    *entries = batch;
-    *numEntriesReturned = got;
+    if (!tt_poke(entries, batch) || !tt_poke(numEntriesReturned, got)) {
+        if (batch) fwp_free(batch);
+        return FWP_E_INVALID_PARAMETER_;
+    }
     return 0;
 }
 
@@ -2395,6 +2399,8 @@ DWORD generic_enum_destroy(HANDLE engineHandle, HANDLE enumHandle, EnumKind expe
 template <class Out, class Fn>
 DWORD get_object(HANDLE engineHandle, Out **out, Fn &&find_and_marshal)
 {
+    if (DWORD e = probe_write_out(out)) return e;
+    *out = nullptr;
     Out *res = nullptr;
     {
         FwpEngine &eng = engine();
@@ -2402,7 +2408,10 @@ DWORD get_object(HANDLE engineHandle, Out **out, Fn &&find_and_marshal)
         if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         if (DWORD err = find_and_marshal(eng, eng.read_db_locked(engineHandle), &res)) return err;
     }
-    *out = res;
+    if (!tt_poke(out, res)) {
+        if (res) fwp_free(res);
+        return FWP_E_INVALID_PARAMETER_;
+    }
     return 0;
 }
 
@@ -2411,6 +2420,8 @@ DWORD get_object(HANDLE engineHandle, Out **out, Fn &&find_and_marshal)
 template <class Fill>
 DWORD create_enum(HANDLE engineHandle, EnumKind kind, HANDLE *enumHandle, Fill &&fill)
 {
+    if (DWORD e = probe_write_out(enumHandle)) return e;
+    *enumHandle = nullptr;
     HANDLE h;
     {
         FwpEngine &eng = engine();
@@ -2423,7 +2434,12 @@ DWORD create_enum(HANDLE engineHandle, EnumKind kind, HANDLE *enumHandle, Fill &
         h = eng.alloc_handle_locked();
         eng.enums.emplace(h, std::move(er));
     }
-    *enumHandle = h;
+    if (!tt_poke(enumHandle, h)) {
+        FwpEngine &eng = engine();
+        tt::ScopedLock g(eng.lock);
+        eng.enums.erase(h);
+        return FWP_E_INVALID_PARAMETER_;
+    }
     return 0;
 }
 
@@ -2915,9 +2931,12 @@ void sub_cb_done_locked(FwpEngine &eng, ActiveSubCb *rec)
 void dispatch_notifs(std::vector<DispatchedNotif> &notifs)
 {
     if (notifs.empty()) return;
+    auto *q = new (std::nothrow) std::vector<DispatchedNotif>(std::move(notifs));
+    if (!q) { notifs.clear(); return; }
+    tt::UnwindUndo q_unwind(q, [](void *p) { delete static_cast<std::vector<DispatchedNotif> *>(p); }, true);
     FwpEngine &eng = engine();
     auto self = std::this_thread::get_id();
-    for (auto &n : notifs) {
+    for (auto &n : *q) {
         ActiveSubCb *rec = nullptr;
         void *cb = nullptr;
         void *ctx = nullptr;
@@ -2940,7 +2959,7 @@ void dispatch_notifs(std::vector<DispatchedNotif> &notifs)
             }
         }
         if (!rec) continue;
-        {
+        if (tt_code_callable(cb)) {
             tt::AppCall app;
             switch (n.ch.kind) {
             case SUB_CALLOUT: {
@@ -2977,6 +2996,8 @@ void dispatch_notifs(std::vector<DispatchedNotif> &notifs)
         }
         delete rec;
     }
+    q_unwind.end();
+    delete q;
 }
 
 void drain_sub_locked(FwpEngine &eng, const FwpSubPtr &sub)
@@ -3079,6 +3100,7 @@ DWORD generic_subscribe(HANDLE engineHandle, SubKind kind, UINT32 flags, SubTemp
     if (DWORD e = probe_write_out(changeHandle)) return e;
     *changeHandle = nullptr;
     if (!callback) return FWP_E_NULL_POINTER_;
+    if (!tt_code_callable(callback)) return FWP_E_INVALID_PARAMETER_;
     if (flags & ~(FWPM_SUBSCRIPTION_FLAG_NOTIFY_ON_ADD_ | FWPM_SUBSCRIPTION_FLAG_NOTIFY_ON_DELETE_))
         return FWP_E_INVALID_FLAGS_;
 
@@ -3156,9 +3178,11 @@ extern "C" {
 
 static WINAPI void tt_FwpmFreeMemory0(void **p)
 {
-    if (!p || !*p) return;
-    fwp_free(*p);
-    *p = nullptr;
+    if (!p || !tt_mem_writable(p, sizeof(*p))) return;
+    void *ptr = nullptr;
+    if (!tt_peek_copy(&ptr, p, sizeof(ptr)) || !ptr) return;
+    fwp_free(ptr);
+    (void)tt_poke(p, (void *)nullptr);
 }
 
 static WINAPI DWORD tt_FwpmEngineOpen0(const WCHAR *serverName, UINT32 authnService, void *authIdentity,
@@ -3347,28 +3371,29 @@ static WINAPI DWORD tt_FwpmTransactionAbort0(HANDLE engineHandle)
 /* ---- Providers ---- */
 static WINAPI DWORD tt_FwpmProviderAdd0(HANDLE engineHandle, const FWPM_PROVIDER0_W *provider, void *sd)
 {
-    if (!provider) return FWP_E_NULL_POINTER_;
-    FWPM_PROVIDER0_W own; tt_read_once(own, provider); provider = &own;   /* the size that was checked is the one used */
-    if (!provider->displayData.name || !provider->displayData.name[0]) return FWP_E_NULL_DISPLAY_NAME_;
-    if (provider->providerData.size > 0 && !provider->providerData.data) return FWP_E_NULL_POINTER_;
-    if (provider->providerData.size > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
+    FWPM_PROVIDER0_W own{};
+    if (DWORD e = probe_read_struct(provider, own)) return e;
+    provider = &own;
+    if (!provider->displayData.name) return FWP_E_NULL_DISPLAY_NAME_;
 
     ProviderRec rec;
+    DWORD serr = 0;
+    if (!probe_read_wstr(provider->displayData.name, rec.name, serr)) return serr;
+    if (rec.name.empty()) return FWP_E_NULL_DISPLAY_NAME_;
+    rec.has_name = true;
+    if (provider->displayData.description) {
+        if (!probe_read_wstr(provider->displayData.description, rec.desc, serr)) return serr;
+        rec.has_desc = true;
+    }
+    if (DWORD e = probe_read_bytes(provider->providerData.data, provider->providerData.size, rec.provider_data))
+        return e;
+    if (provider->serviceName) {
+        if (!probe_read_wstr(provider->serviceName, rec.service_name, serr)) return serr;
+        rec.has_svc = true;
+    }
     if (DWORD err = read_sd_in(sd, rec.sd)) return err;
     rec.key = provider->providerKey;
-    rec.has_name = true;
-    rec.name.assign((const char16_t *)provider->displayData.name, tt_wcslen(provider->displayData.name));
-    if (provider->displayData.description) {
-        rec.has_desc = true;
-        rec.desc.assign((const char16_t *)provider->displayData.description, tt_wcslen(provider->displayData.description));
-    }
     rec.flags = provider->flags;
-    if (provider->providerData.size > 0)
-        rec.provider_data.assign(provider->providerData.data, provider->providerData.data + provider->providerData.size);
-    if (provider->serviceName) {
-        rec.has_svc = true;
-        rec.service_name.assign((const char16_t *)provider->serviceName, tt_wcslen(provider->serviceName));
-    }
 
     std::vector<DispatchedNotif> notifs;
     {
@@ -3392,8 +3417,8 @@ static WINAPI DWORD tt_FwpmProviderAdd0(HANDLE engineHandle, const FWPM_PROVIDER
 
 static WINAPI DWORD tt_FwpmProviderDeleteByKey0(HANDLE engineHandle, const GUID *key)
 {
-    if (!key) return FWP_E_NULL_POINTER_;
-    GUID k; memcpy(&k, key, sizeof k);
+    GUID k{};
+    if (DWORD e = probe_read_struct(key, k)) return e;
     std::vector<DispatchedNotif> notifs;
     {
         FwpEngine &eng = engine();
@@ -3424,10 +3449,10 @@ static WINAPI DWORD tt_FwpmProviderDeleteByKey0(HANDLE engineHandle, const GUID 
 
 static WINAPI DWORD tt_FwpmProviderGetByKey0(HANDLE engineHandle, const GUID *key, FWPM_PROVIDER0_W **provider)
 {
-    if (!provider) return FWP_E_NULL_POINTER_;
+    if (DWORD e = probe_write_out(provider)) return e;
     *provider = nullptr;
-    if (!key) return FWP_E_NULL_POINTER_;
-    GUID k; memcpy(&k, key, sizeof k);
+    GUID k{};
+    if (DWORD e = probe_read_struct(key, k)) return e;
     return get_object(engineHandle, provider, [&](FwpEngine &, const DbSnapshot &db, FWPM_PROVIDER0_W **res) -> DWORD {
         const ProviderRec *p = find_provider(db, k);
         return p ? marshal_single(*p, res, write_provider) : FWP_E_PROVIDER_NOT_FOUND_;
@@ -3436,9 +3461,12 @@ static WINAPI DWORD tt_FwpmProviderGetByKey0(HANDLE engineHandle, const GUID *ke
 
 static WINAPI DWORD tt_FwpmProviderCreateEnumHandle0(HANDLE engineHandle, const FWPM_PROVIDER_ENUM_TEMPLATE0_W *tmpl, HANDLE *enumHandle)
 {
-    (void)tmpl;
-    if (!enumHandle) return FWP_E_NULL_POINTER_;
+    if (DWORD e = probe_write_out(enumHandle)) return e;
     *enumHandle = nullptr;
+    if (tmpl) {
+        FWPM_PROVIDER_ENUM_TEMPLATE0_W own{};
+        if (DWORD e = probe_read_struct(tmpl, own)) return e;
+    }
     return create_enum(engineHandle, ENUM_PROVIDER, enumHandle, [](FwpEngine &, const DbSnapshot &db, EnumRec &er) {
         er.providers = db.providers;
     });
@@ -3466,25 +3494,29 @@ static WINAPI DWORD tt_FwpmProviderDestroyEnumHandle0(HANDLE engineHandle, HANDL
 /* ---- SubLayers ---- */
 static WINAPI DWORD tt_FwpmSubLayerAdd0(HANDLE engineHandle, const FWPM_SUBLAYER0_W *subLayer, void *sd)
 {
-    if (!subLayer) return FWP_E_NULL_POINTER_;
-    FWPM_SUBLAYER0_W own; tt_read_once(own, subLayer); subLayer = &own;   /* the size that was checked is the one used */
-    if (!subLayer->displayData.name || !subLayer->displayData.name[0]) return FWP_E_NULL_DISPLAY_NAME_;
-    if (subLayer->providerData.size > 0 && !subLayer->providerData.data) return FWP_E_NULL_POINTER_;
-    if (subLayer->providerData.size > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
+    FWPM_SUBLAYER0_W own{};
+    if (DWORD e = probe_read_struct(subLayer, own)) return e;
+    subLayer = &own;
+    if (!subLayer->displayData.name) return FWP_E_NULL_DISPLAY_NAME_;
 
     SubLayerRec rec;
+    DWORD serr = 0;
+    if (!probe_read_wstr(subLayer->displayData.name, rec.name, serr)) return serr;
+    if (rec.name.empty()) return FWP_E_NULL_DISPLAY_NAME_;
+    rec.has_name = true;
+    if (subLayer->displayData.description) {
+        if (!probe_read_wstr(subLayer->displayData.description, rec.desc, serr)) return serr;
+        rec.has_desc = true;
+    }
+    if (DWORD e = probe_read_bytes(subLayer->providerData.data, subLayer->providerData.size, rec.provider_data))
+        return e;
+    if (subLayer->providerKey) {
+        if (DWORD e = probe_read_struct(subLayer->providerKey, rec.provider_key)) return e;
+        rec.has_provider = true;
+    }
     if (DWORD err = read_sd_in(sd, rec.sd)) return err;
     rec.key = subLayer->subLayerKey;
-    rec.has_name = true;
-    rec.name.assign((const char16_t *)subLayer->displayData.name, tt_wcslen(subLayer->displayData.name));
-    if (subLayer->displayData.description) {
-        rec.has_desc = true;
-        rec.desc.assign((const char16_t *)subLayer->displayData.description, tt_wcslen(subLayer->displayData.description));
-    }
     rec.flags = subLayer->flags;
-    if (subLayer->providerKey) { rec.has_provider = true; memcpy(&rec.provider_key, subLayer->providerKey, sizeof(GUID)); }
-    if (subLayer->providerData.size > 0)
-        rec.provider_data.assign(subLayer->providerData.data, subLayer->providerData.data + subLayer->providerData.size);
     rec.weight = subLayer->weight;
 
     std::vector<DispatchedNotif> notifs;
@@ -3514,8 +3546,8 @@ static WINAPI DWORD tt_FwpmSubLayerAdd0(HANDLE engineHandle, const FWPM_SUBLAYER
 
 static WINAPI DWORD tt_FwpmSubLayerDeleteByKey0(HANDLE engineHandle, const GUID *key)
 {
-    if (!key) return FWP_E_NULL_POINTER_;
-    GUID k; memcpy(&k, key, sizeof k);
+    GUID k{};
+    if (DWORD e = probe_read_struct(key, k)) return e;
     std::vector<DispatchedNotif> notifs;
     {
         FwpEngine &eng = engine();
@@ -3544,10 +3576,10 @@ static WINAPI DWORD tt_FwpmSubLayerDeleteByKey0(HANDLE engineHandle, const GUID 
 
 static WINAPI DWORD tt_FwpmSubLayerGetByKey0(HANDLE engineHandle, const GUID *key, FWPM_SUBLAYER0_W **subLayer)
 {
-    if (!subLayer) return FWP_E_NULL_POINTER_;
+    if (DWORD e = probe_write_out(subLayer)) return e;
     *subLayer = nullptr;
-    if (!key) return FWP_E_NULL_POINTER_;
-    GUID k; memcpy(&k, key, sizeof k);
+    GUID k{};
+    if (DWORD e = probe_read_struct(key, k)) return e;
     return get_object(engineHandle, subLayer, [&](FwpEngine &, const DbSnapshot &db, FWPM_SUBLAYER0_W **res) -> DWORD {
         for (const auto &sl : db.sublayers)
             if (sl.key == k) return marshal_single(sl, res, write_sublayer);
@@ -3557,11 +3589,18 @@ static WINAPI DWORD tt_FwpmSubLayerGetByKey0(HANDLE engineHandle, const GUID *ke
 
 static WINAPI DWORD tt_FwpmSubLayerCreateEnumHandle0(HANDLE engineHandle, const FWPM_SUBLAYER_ENUM_TEMPLATE0_W *tmpl, HANDLE *enumHandle)
 {
-    if (!enumHandle) return FWP_E_NULL_POINTER_;
+    if (DWORD e = probe_write_out(enumHandle)) return e;
     *enumHandle = nullptr;
-    bool filt_prov = tmpl && tmpl->providerKey;
+    bool filt_prov = false;
     GUID prov = ZERO_GUID;
-    if (filt_prov) memcpy(&prov, tmpl->providerKey, sizeof prov);
+    if (tmpl) {
+        FWPM_SUBLAYER_ENUM_TEMPLATE0_W own{};
+        if (DWORD e = probe_read_struct(tmpl, own)) return e;
+        if (own.providerKey) {
+            if (DWORD e = probe_read_struct(own.providerKey, prov)) return e;
+            filt_prov = true;
+        }
+    }
     return create_enum(engineHandle, ENUM_SUBLAYER, enumHandle, [&](FwpEngine &, const DbSnapshot &db, EnumRec &er) {
         for (const auto &sl : db.sublayers) {
             if (filt_prov && (!sl.has_provider || !(sl.provider_key == prov))) continue;
@@ -3592,26 +3631,31 @@ static WINAPI DWORD tt_FwpmSubLayerDestroyEnumHandle0(HANDLE engineHandle, HANDL
 /* ---- Callouts ---- */
 static WINAPI DWORD tt_FwpmCalloutAdd0(HANDLE engineHandle, const FWPM_CALLOUT0_W *callout, void *sd, UINT32 *id)
 {
-    if (!callout) return FWP_E_NULL_POINTER_;
-    FWPM_CALLOUT0_W own; tt_read_once(own, callout); callout = &own;   /* the size that was checked is the one used */
-    if (!callout->displayData.name || !callout->displayData.name[0]) return FWP_E_NULL_DISPLAY_NAME_;
+    FWPM_CALLOUT0_W own{};
+    if (DWORD e = probe_read_struct(callout, own)) return e;
+    callout = &own;
+    if (id) { if (DWORD e = probe_write_out(id)) return e; }
+    if (!callout->displayData.name) return FWP_E_NULL_DISPLAY_NAME_;
     if (is_zero_guid(callout->applicableLayer)) return FWP_E_LAYER_NOT_FOUND_;
-    if (callout->providerData.size > 0 && !callout->providerData.data) return FWP_E_NULL_POINTER_;
-    if (callout->providerData.size > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
 
     CalloutRec rec;
+    DWORD serr = 0;
+    if (!probe_read_wstr(callout->displayData.name, rec.name, serr)) return serr;
+    if (rec.name.empty()) return FWP_E_NULL_DISPLAY_NAME_;
+    rec.has_name = true;
+    if (callout->displayData.description) {
+        if (!probe_read_wstr(callout->displayData.description, rec.desc, serr)) return serr;
+        rec.has_desc = true;
+    }
+    if (DWORD e = probe_read_bytes(callout->providerData.data, callout->providerData.size, rec.provider_data))
+        return e;
+    if (callout->providerKey) {
+        if (DWORD e = probe_read_struct(callout->providerKey, rec.provider_key)) return e;
+        rec.has_provider = true;
+    }
     if (DWORD err = read_sd_in(sd, rec.sd)) return err;
     rec.key = callout->calloutKey;
-    rec.has_name = true;
-    rec.name.assign((const char16_t *)callout->displayData.name, tt_wcslen(callout->displayData.name));
-    if (callout->displayData.description) {
-        rec.has_desc = true;
-        rec.desc.assign((const char16_t *)callout->displayData.description, tt_wcslen(callout->displayData.description));
-    }
     rec.flags = callout->flags;
-    if (callout->providerKey) { rec.has_provider = true; memcpy(&rec.provider_key, callout->providerKey, sizeof(GUID)); }
-    if (callout->providerData.size > 0)
-        rec.provider_data.assign(callout->providerData.data, callout->providerData.data + callout->providerData.size);
     rec.applicable_layer = callout->applicableLayer;
 
     UINT32 assigned;
@@ -3638,7 +3682,7 @@ static WINAPI DWORD tt_FwpmCalloutAdd0(HANDLE engineHandle, const FWPM_CALLOUT0_
         db.callouts.push_back(std::move(rec));
         eng.record_change_locked(engineHandle, ch, notifs);
     }
-    if (id) memcpy(id, &assigned, sizeof assigned);
+    if (id) (void)tt_poke_copy(id, &assigned, sizeof(assigned));
     dispatch_notifs(notifs);
     return 0;
 }
@@ -3672,8 +3716,8 @@ static WINAPI DWORD tt_FwpmCalloutDeleteById0(HANDLE engineHandle, UINT32 id)
 
 static WINAPI DWORD tt_FwpmCalloutDeleteByKey0(HANDLE engineHandle, const GUID *key)
 {
-    if (!key) return FWP_E_NULL_POINTER_;
-    GUID k; memcpy(&k, key, sizeof k);
+    GUID k{};
+    if (DWORD e = probe_read_struct(key, k)) return e;
     std::vector<DispatchedNotif> notifs;
     {
         FwpEngine &eng = engine();
@@ -3701,7 +3745,7 @@ static WINAPI DWORD tt_FwpmCalloutDeleteByKey0(HANDLE engineHandle, const GUID *
 
 static WINAPI DWORD tt_FwpmCalloutGetById0(HANDLE engineHandle, UINT32 id, FWPM_CALLOUT0_W **callout)
 {
-    if (!callout) return FWP_E_NULL_POINTER_;
+    if (DWORD e = probe_write_out(callout)) return e;
     *callout = nullptr;
     return get_object(engineHandle, callout, [&](FwpEngine &, const DbSnapshot &db, FWPM_CALLOUT0_W **res) -> DWORD {
         for (const auto &c : db.callouts)
@@ -3712,10 +3756,10 @@ static WINAPI DWORD tt_FwpmCalloutGetById0(HANDLE engineHandle, UINT32 id, FWPM_
 
 static WINAPI DWORD tt_FwpmCalloutGetByKey0(HANDLE engineHandle, const GUID *key, FWPM_CALLOUT0_W **callout)
 {
-    if (!callout) return FWP_E_NULL_POINTER_;
+    if (DWORD e = probe_write_out(callout)) return e;
     *callout = nullptr;
-    if (!key) return FWP_E_NULL_POINTER_;
-    GUID k; memcpy(&k, key, sizeof k);
+    GUID k{};
+    if (DWORD e = probe_read_struct(key, k)) return e;
     return get_object(engineHandle, callout, [&](FwpEngine &, const DbSnapshot &db, FWPM_CALLOUT0_W **res) -> DWORD {
         for (const auto &c : db.callouts)
             if (c.key == k) return marshal_single(c, res, write_callout);
@@ -3725,13 +3769,19 @@ static WINAPI DWORD tt_FwpmCalloutGetByKey0(HANDLE engineHandle, const GUID *key
 
 static WINAPI DWORD tt_FwpmCalloutCreateEnumHandle0(HANDLE engineHandle, const FWPM_CALLOUT_ENUM_TEMPLATE0_W *tmpl, HANDLE *enumHandle)
 {
-    if (!enumHandle) return FWP_E_NULL_POINTER_;
+    if (DWORD e = probe_write_out(enumHandle)) return e;
     *enumHandle = nullptr;
-    bool filt_prov = tmpl && tmpl->providerKey;
-    GUID prov = ZERO_GUID;
-    if (filt_prov) memcpy(&prov, tmpl->providerKey, sizeof prov);
-    bool filt_layer = tmpl && !is_zero_guid(tmpl->layerKey);
-    GUID layer = filt_layer ? tmpl->layerKey : ZERO_GUID;
+    bool filt_prov = false, filt_layer = false;
+    GUID prov = ZERO_GUID, layer = ZERO_GUID;
+    if (tmpl) {
+        FWPM_CALLOUT_ENUM_TEMPLATE0_W own{};
+        if (DWORD e = probe_read_struct(tmpl, own)) return e;
+        if (own.providerKey) {
+            if (DWORD e = probe_read_struct(own.providerKey, prov)) return e;
+            filt_prov = true;
+        }
+        if (!is_zero_guid(own.layerKey)) { filt_layer = true; layer = own.layerKey; }
+    }
     return create_enum(engineHandle, ENUM_CALLOUT, enumHandle, [&](FwpEngine &, const DbSnapshot &db, EnumRec &er) {
         for (const auto &c : db.callouts) {
             if (filt_prov && (!c.has_provider || !(c.provider_key == prov))) continue;
@@ -3799,31 +3849,36 @@ bool is_refused_builtin_callout(const GUID &g)
 /* ---- Filters ---- */
 static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W *filter, void *sd, UINT64 *id)
 {
-    if (!filter) return FWP_E_NULL_POINTER_;
-    FWPM_FILTER0_W own; tt_read_once(own, filter); filter = &own;   /* the size that was checked is the one used */
-    if (!filter->displayData.name || !filter->displayData.name[0]) return FWP_E_NULL_DISPLAY_NAME_;
+    FWPM_FILTER0_W own{};
+    if (DWORD e = probe_read_struct(filter, own)) return e;
+    filter = &own;
+    if (id) { if (DWORD e = probe_write_out(id)) return e; }
+    if (!filter->displayData.name) return FWP_E_NULL_DISPLAY_NAME_;
     if (is_zero_guid(filter->layerKey)) return FWP_E_LAYER_NOT_FOUND_;
     if (!valid_action_type(filter->action.type)) return FWP_E_INVALID_ACTION_TYPE_;
     if ((filter->action.type & FWP_ACTION_FLAG_CALLOUT_) && is_zero_guid(filter->action.calloutKey))
         return FWP_E_CALLOUT_NOT_FOUND_;
     if (filter->numFilterConditions > 0 && !filter->filterCondition) return FWP_E_NULL_POINTER_;
     if (filter->numFilterConditions > 65536) return FWP_E_INVALID_PARAMETER_;
-    if (filter->providerData.size > 0 && !filter->providerData.data) return FWP_E_NULL_POINTER_;
-    if (filter->providerData.size > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
 
     FilterRec rec;
+    DWORD serr = 0;
+    if (!probe_read_wstr(filter->displayData.name, rec.name, serr)) return serr;
+    if (rec.name.empty()) return FWP_E_NULL_DISPLAY_NAME_;
+    rec.has_name = true;
+    if (filter->displayData.description) {
+        if (!probe_read_wstr(filter->displayData.description, rec.desc, serr)) return serr;
+        rec.has_desc = true;
+    }
+    if (DWORD e = probe_read_bytes(filter->providerData.data, filter->providerData.size, rec.provider_data))
+        return e;
+    if (filter->providerKey) {
+        if (DWORD e = probe_read_struct(filter->providerKey, rec.provider_key)) return e;
+        rec.has_provider = true;
+    }
     if (DWORD sd_err = read_sd_in(sd, rec.sd)) return sd_err;
     rec.key = filter->filterKey;
-    rec.has_name = true;
-    rec.name.assign((const char16_t *)filter->displayData.name, tt_wcslen(filter->displayData.name));
-    if (filter->displayData.description) {
-        rec.has_desc = true;
-        rec.desc.assign((const char16_t *)filter->displayData.description, tt_wcslen(filter->displayData.description));
-    }
     rec.flags = filter->flags;
-    if (filter->providerKey) { rec.has_provider = true; memcpy(&rec.provider_key, filter->providerKey, sizeof(GUID)); }
-    if (filter->providerData.size > 0)
-        rec.provider_data.assign(filter->providerData.data, filter->providerData.data + filter->providerData.size);
     rec.layer_key = filter->layerKey;
     rec.sublayer_key = is_zero_guid(filter->subLayerKey) ? FWPM_SUBLAYER_UNIVERSAL_GUID : filter->subLayerKey;
     rec.action_type = filter->action.type;
@@ -3841,9 +3896,8 @@ static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W 
         rec.weight.scalar = filter->weight.uint8;
         rec.effective_weight = ((UINT64)filter->weight.uint8 << 60) | 0x0800000000000000ULL;
     } else if (filter->weight.type == FWP_UINT64_) {
-        if (!filter->weight.uint64) return FWP_E_NULL_POINTER_;
         UINT64 w = 0;
-        memcpy(&w, filter->weight.uint64, sizeof w);
+        if (DWORD e = probe_read_struct(filter->weight.uint64, w)) return e;
         rec.weight.type = FWP_UINT64_;
         rec.weight.scalar = w;
         rec.effective_weight = w;
@@ -3857,11 +3911,13 @@ static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W 
     size_t payload = rec.provider_data.size();
     rec.conditions.reserve(filter->numFilterConditions);
     for (UINT32 i = 0; i < filter->numFilterConditions; i++) {
+        FWPM_FILTER_CONDITION0_W fc{};
+        if (DWORD e = probe_read_struct(&filter->filterCondition[i], fc)) return e;
         ConditionRec cr;
-        cr.field_key = filter->filterCondition[i].fieldKey;
-        cr.match_type = filter->filterCondition[i].matchType;
+        cr.field_key = fc.fieldKey;
+        cr.match_type = fc.matchType;
         if (cr.match_type >= 13u) return FWP_E_INVALID_PARAMETER_;
-        if (!copy_cond_value_in(filter->filterCondition[i].conditionValue, cr.value, err)) return err;
+        if (!copy_cond_value_in(fc.conditionValue, cr.value, err)) return err;
         payload += value_payload(cr.value);
         if (payload > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
         rec.conditions.push_back(std::move(cr));
@@ -3916,7 +3972,7 @@ static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W 
         db.filters.push_back(std::move(rec));
         eng.record_change_locked(engineHandle, ch, notifs);
     }
-    if (id) memcpy(id, &assigned, sizeof assigned);
+    if (id) (void)tt_poke_copy(id, &assigned, sizeof(assigned));
     dispatch_notifs(notifs);
     return 0;
 }
@@ -3948,8 +4004,8 @@ static WINAPI DWORD tt_FwpmFilterDeleteById0(HANDLE engineHandle, UINT64 id)
 
 static WINAPI DWORD tt_FwpmFilterDeleteByKey0(HANDLE engineHandle, const GUID *key)
 {
-    if (!key) return FWP_E_NULL_POINTER_;
-    GUID k; memcpy(&k, key, sizeof k);
+    GUID k{};
+    if (DWORD e = probe_read_struct(key, k)) return e;
     std::vector<DispatchedNotif> notifs;
     {
         FwpEngine &eng = engine();
@@ -3975,7 +4031,7 @@ static WINAPI DWORD tt_FwpmFilterDeleteByKey0(HANDLE engineHandle, const GUID *k
 
 static WINAPI DWORD tt_FwpmFilterGetById0(HANDLE engineHandle, UINT64 id, FWPM_FILTER0_W **filter)
 {
-    if (!filter) return FWP_E_NULL_POINTER_;
+    if (DWORD e = probe_write_out(filter)) return e;
     *filter = nullptr;
     return get_object(engineHandle, filter, [&](FwpEngine &, const DbSnapshot &db, FWPM_FILTER0_W **res) -> DWORD {
         for (const auto &f : db.filters)
@@ -3986,10 +4042,10 @@ static WINAPI DWORD tt_FwpmFilterGetById0(HANDLE engineHandle, UINT64 id, FWPM_F
 
 static WINAPI DWORD tt_FwpmFilterGetByKey0(HANDLE engineHandle, const GUID *key, FWPM_FILTER0_W **filter)
 {
-    if (!filter) return FWP_E_NULL_POINTER_;
+    if (DWORD e = probe_write_out(filter)) return e;
     *filter = nullptr;
-    if (!key) return FWP_E_NULL_POINTER_;
-    GUID k; memcpy(&k, key, sizeof k);
+    GUID k{};
+    if (DWORD e = probe_read_struct(key, k)) return e;
     return get_object(engineHandle, filter, [&](FwpEngine &, const DbSnapshot &db, FWPM_FILTER0_W **res) -> DWORD {
         for (const auto &f : db.filters)
             if (f.key == k) return marshal_single(f, res, write_filter);
@@ -3999,20 +4055,28 @@ static WINAPI DWORD tt_FwpmFilterGetByKey0(HANDLE engineHandle, const GUID *key,
 
 static WINAPI DWORD tt_FwpmFilterCreateEnumHandle0(HANDLE engineHandle, const FWPM_FILTER_ENUM_TEMPLATE0_W *tmpl, HANDLE *enumHandle)
 {
-    if (!enumHandle) return FWP_E_NULL_POINTER_;
+    if (DWORD e = probe_write_out(enumHandle)) return e;
     *enumHandle = nullptr;
-    if (tmpl && tmpl->enumType >= 2u) return FWP_E_INVALID_PARAMETER_;
-    if (tmpl && tmpl->numFilterConditions > 0 && !tmpl->filterCondition) return FWP_E_NULL_POINTER_;
-    bool filt_prov = tmpl && tmpl->providerKey;
-    GUID prov = ZERO_GUID;
-    if (filt_prov) memcpy(&prov, tmpl->providerKey, sizeof prov);
-    bool filt_layer = tmpl && !is_zero_guid(tmpl->layerKey);
-    GUID layer = filt_layer ? tmpl->layerKey : ZERO_GUID;
-    UINT32 action_mask = tmpl ? tmpl->actionMask : 0;
-    bool filt_callout = tmpl && tmpl->calloutKey;
-    GUID callout = ZERO_GUID;
-    if (filt_callout) memcpy(&callout, tmpl->calloutKey, sizeof callout);
-    UINT32 flags = tmpl ? tmpl->flags : 0;
+    bool filt_prov = false, filt_layer = false, filt_callout = false;
+    GUID prov = ZERO_GUID, layer = ZERO_GUID, callout = ZERO_GUID;
+    UINT32 action_mask = 0, flags = 0;
+    if (tmpl) {
+        FWPM_FILTER_ENUM_TEMPLATE0_W own{};
+        if (DWORD e = probe_read_struct(tmpl, own)) return e;
+        if (own.enumType >= 2u) return FWP_E_INVALID_PARAMETER_;
+        if (own.numFilterConditions > 0 && !own.filterCondition) return FWP_E_NULL_POINTER_;
+        if (own.providerKey) {
+            if (DWORD e = probe_read_struct(own.providerKey, prov)) return e;
+            filt_prov = true;
+        }
+        if (!is_zero_guid(own.layerKey)) { filt_layer = true; layer = own.layerKey; }
+        action_mask = own.actionMask;
+        if (own.calloutKey) {
+            if (DWORD e = probe_read_struct(own.calloutKey, callout)) return e;
+            filt_callout = true;
+        }
+        flags = own.flags;
+    }
 
     return create_enum(engineHandle, ENUM_FILTER, enumHandle, [&](FwpEngine &, const DbSnapshot &db, EnumRec &er) {
         for (const auto &f : db.filters) {
@@ -4052,10 +4116,10 @@ static WINAPI DWORD tt_FwpmFilterDestroyEnumHandle0(HANDLE engineHandle, HANDLE 
 /* ---- Layers ---- */
 static WINAPI DWORD tt_FwpmLayerGetByKey0(HANDLE engineHandle, const GUID *key, FWPM_LAYER0_W **layer)
 {
-    if (!layer) return FWP_E_NULL_POINTER_;
+    if (DWORD e = probe_write_out(layer)) return e;
     *layer = nullptr;
-    if (!key) return FWP_E_NULL_POINTER_;
-    GUID k; memcpy(&k, key, sizeof k);
+    GUID k{};
+    if (DWORD e = probe_read_struct(key, k)) return e;
     return get_object(engineHandle, layer, [&](FwpEngine &eng, const DbSnapshot &, FWPM_LAYER0_W **res) -> DWORD {
         for (const auto &l : eng.layers)
             if (l.key == k) return marshal_single(l, res, write_layer);
@@ -4065,7 +4129,7 @@ static WINAPI DWORD tt_FwpmLayerGetByKey0(HANDLE engineHandle, const GUID *key, 
 
 static WINAPI DWORD tt_FwpmLayerGetById0(HANDLE engineHandle, UINT16 id, FWPM_LAYER0_W **layer)
 {
-    if (!layer) return FWP_E_NULL_POINTER_;
+    if (DWORD e = probe_write_out(layer)) return e;
     *layer = nullptr;
     return get_object(engineHandle, layer, [&](FwpEngine &eng, const DbSnapshot &, FWPM_LAYER0_W **res) -> DWORD {
         for (const auto &l : eng.layers)
@@ -4076,9 +4140,12 @@ static WINAPI DWORD tt_FwpmLayerGetById0(HANDLE engineHandle, UINT16 id, FWPM_LA
 
 static WINAPI DWORD tt_FwpmLayerCreateEnumHandle0(HANDLE engineHandle, const FWPM_LAYER_ENUM_TEMPLATE0_W *tmpl, HANDLE *enumHandle)
 {
-    (void)tmpl;
-    if (!enumHandle) return FWP_E_NULL_POINTER_;
+    if (DWORD e = probe_write_out(enumHandle)) return e;
     *enumHandle = nullptr;
+    if (tmpl) {
+        FWPM_LAYER_ENUM_TEMPLATE0_W own{};
+        if (DWORD e = probe_read_struct(tmpl, own)) return e;
+    }
     return create_enum(engineHandle, ENUM_LAYER, enumHandle, [](FwpEngine &eng, const DbSnapshot &, EnumRec &er) {
         er.layers = eng.layers;
     });
@@ -4106,9 +4173,12 @@ static WINAPI DWORD tt_FwpmLayerDestroyEnumHandle0(HANDLE engineHandle, HANDLE e
 /* ---- Sessions ---- */
 static WINAPI DWORD tt_FwpmSessionCreateEnumHandle0(HANDLE engineHandle, const FWPM_SESSION_ENUM_TEMPLATE0_W *tmpl, HANDLE *enumHandle)
 {
-    (void)tmpl;
-    if (!enumHandle) return FWP_E_NULL_POINTER_;
+    if (DWORD e = probe_write_out(enumHandle)) return e;
     *enumHandle = nullptr;
+    if (tmpl) {
+        FWPM_SESSION_ENUM_TEMPLATE0_W own{};
+        if (DWORD e = probe_read_struct(tmpl, own)) return e;
+    }
     return create_enum(engineHandle, ENUM_SESSION, enumHandle, [](FwpEngine &eng, const DbSnapshot &, EnumRec &er) {
         for (const auto &kv : eng.sessions) er.sessions.push_back(kv.second);
     });
@@ -4136,10 +4206,12 @@ static WINAPI DWORD tt_FwpmSessionDestroyEnumHandle0(HANDLE engineHandle, HANDLE
 /* ---- FwpmGetAppIdFromFileName0 ---- */
 static WINAPI DWORD tt_FwpmGetAppIdFromFileName0(const WCHAR *fileName, FWP_BYTE_BLOB_W **appId)
 {
-    if (!appId) return FWP_E_NULL_POINTER_;
+    if (DWORD e = probe_write_out(appId)) return e;
     *appId = nullptr;
-    if (!fileName) return FWP_E_NULL_POINTER_;
-    if (!fileName[0]) return 3 /* ERROR_PATH_NOT_FOUND */;
+    std::u16string full;
+    DWORD ferr = 0;
+    if (!probe_read_wstr(fileName, full, ferr)) return ferr;
+    if (full.empty()) return 3 /* ERROR_PATH_NOT_FOUND */;
 
     typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
     typedef DWORD (WINAPI *gle_t)(void);
@@ -4161,13 +4233,16 @@ static WINAPI DWORD tt_FwpmGetAppIdFromFileName0(const WCHAR *fileName, FWP_BYTE
         if (attr & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) return 5 /* ERROR_ACCESS_DENIED */;
     }
 
-    std::u16string full((const char16_t *)fileName, tt_wcslen(fileName));
     if (gfpn) {
         DWORD need = gfpn(fileName, 0, nullptr, nullptr);
         if (need > 0 && need < 32768) {
-            std::vector<WCHAR> buf(need + 1);
-            DWORD got = gfpn(fileName, (DWORD)buf.size(), buf.data(), nullptr);
-            if (got > 0 && got < buf.size()) full.assign((const char16_t *)buf.data(), got);
+            WCHAR stack_buf[512];
+            WCHAR *gbuf = (need + 1 <= 512) ? stack_buf : (WCHAR *)tt_heap_alloc((need + 1) * sizeof(WCHAR), false);
+            if (gbuf) {
+                DWORD got = gfpn(fileName, need + 1, gbuf, nullptr);
+                if (got > 0 && got < need + 1) full.assign((const char16_t *)gbuf, got);
+                if (gbuf != stack_buf) tt_heap_free(gbuf);
+            }
         }
     }
     for (char16_t &c : full) if (c == '/') c = '\\';
@@ -4611,7 +4686,7 @@ static WINAPI DWORD tt_FwpmProviderContextAdd0(HANDLE engineHandle, const FWPM_P
         db.provider_contexts.push_back(std::move(rec));
         eng.record_change_locked(engineHandle, ch, notifs);
     }
-    if (id) memcpy(id, &assigned, sizeof assigned);
+    if (id) (void)tt_poke_copy(id, &assigned, sizeof(assigned));
     dispatch_notifs(notifs);
     return 0;
 }
@@ -6157,7 +6232,8 @@ static WINAPI DWORD tt_IPsecSaContextEnum1(HANDLE eng, HANDLE eh, UINT32 req, vo
     tt::ScopedLock g(e.lock);
     if (!e.find_session_locked(eng)) return FwpEngine::invalid_engine_err(eng);
     auto it = e.enums.find(eh);
-    if (it == e.enums.end() || it->second.engine != eng) return FWP_E_INVALID_ENUMERATOR_;
+    if (it == e.enums.end() || it->second.engine != eng || it->second.kind != ENUM_IPSEC_SA_CONTEXT)
+        return FWP_E_INVALID_ENUMERATOR_;
     return 0;
 }
 static WINAPI DWORD tt_IPsecSaContextGetById1(HANDLE eng, UINT64 id, void **out)

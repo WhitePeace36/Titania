@@ -1054,6 +1054,7 @@ struct UseRec {
     DWORD          asg_type = USE_DISKDEV_;
     DWORD          refcount = 1;
     DWORD          usecount = 1;
+    ULONG          flags = 0;
 };
 
 struct SchedJobRec {
@@ -2356,6 +2357,7 @@ static DWORD pack_use_info(const std::vector<UseRec> &list, DWORD level, DWORD p
     case 0: elem_sz = sizeof(USE_INFO_0_); break;
     case 1: elem_sz = sizeof(USE_INFO_1_); break;
     case 2: elem_sz = sizeof(USE_INFO_2_); break;
+    case 3: elem_sz = sizeof(USE_INFO_3_); break;
     default: return ERR_INVALID_LEVEL_;
     }
     if (list.empty()) {
@@ -2402,7 +2404,7 @@ static DWORD pack_use_info(const std::vector<UseRec> &list, DWORD level, DWORD p
             d->ui1_asg_type = u.asg_type;
             d->ui1_refcount = u.refcount;
             d->ui1_usecount = u.usecount;
-        } else {
+        } else if (level == 2) {
             auto *d = (USE_INFO_2_ *)ep;
             d->ui2_local      = wloc;
             d->ui2_remote     = wrem;
@@ -2413,6 +2415,18 @@ static DWORD pack_use_info(const std::vector<UseRec> &list, DWORD level, DWORD p
             d->ui2_usecount   = u.usecount;
             d->ui2_username   = fb.put_str(u.username);
             d->ui2_domainname = fb.put_str(u.domainname);
+        } else {
+            auto *d = (USE_INFO_3_ *)ep;
+            d->ui3_ui2.ui2_local      = wloc;
+            d->ui3_ui2.ui2_remote     = wrem;
+            d->ui3_ui2.ui2_password   = nullptr;
+            d->ui3_ui2.ui2_status     = u.status;
+            d->ui3_ui2.ui2_asg_type   = u.asg_type;
+            d->ui3_ui2.ui2_refcount   = u.refcount;
+            d->ui3_ui2.ui2_usecount   = u.usecount;
+            d->ui3_ui2.ui2_username   = fb.put_str(u.username);
+            d->ui3_ui2.ui2_domainname = fb.put_str(u.domainname);
+            d->ui3_flags              = u.flags;
         }
     }
     *bufptr = fb.base;
@@ -2432,26 +2446,33 @@ static WINAPI DWORD tt_NetUseAdd(LPCWSTR servername, DWORD level, LPBYTE buf, LP
     size_t sz = (level == 1) ? sizeof(USE_INFO_1_) : (level == 2 ? sizeof(USE_INFO_2_) : sizeof(USE_INFO_3_));
     if (!tt_mem_readable(buf, sz)) return ERROR_NOACCESS;
 
-    auto *u1 = (const USE_INFO_1_ *)buf;
+    USE_INFO_1_ u1{};
+    memcpy(&u1, buf, sizeof(u1));
     UseRec rec;
-    if (!read_guest_wstr(u1->ui1_local, rec.local, 64) ||
-        !read_guest_wstr(u1->ui1_remote, rec.remote, 1024) ||
-        !probe_guest_wstr(u1->ui1_password, 256))
+    if (!read_guest_wstr(u1.ui1_local, rec.local, 64) ||
+        !read_guest_wstr(u1.ui1_remote, rec.remote, 1024) ||
+        !probe_guest_wstr(u1.ui1_password, 256))
         return ERROR_NOACCESS;
     if (rec.remote.empty()) {
         if (parm_err) *parm_err = 2; /* USE_REMOTE_PARMNUM */
         return ERROR_INVALID_PARAMETER;
     }
-    rec.asg_type = (u1->ui1_asg_type == USE_WILDCARD_) ? USE_DISKDEV_ : u1->ui1_asg_type;
+    rec.asg_type = (u1.ui1_asg_type == USE_WILDCARD_) ? USE_DISKDEV_ : u1.ui1_asg_type;
     rec.username = local_user_u16();
     rec.domainname = local_computer_u16();
     if (level >= 2) {
-        auto *u2 = (const USE_INFO_2_ *)buf;
+        USE_INFO_2_ u2{};
+        memcpy(&u2, buf, sizeof(u2));
         std::u16string un, dn;
-        if (!read_guest_wstr(u2->ui2_username, un, 256) || !read_guest_wstr(u2->ui2_domainname, dn, 256))
+        if (!read_guest_wstr(u2.ui2_username, un, 256) || !read_guest_wstr(u2.ui2_domainname, dn, 256))
             return ERROR_NOACCESS;
         if (!un.empty()) rec.username = un;
         if (!dn.empty()) rec.domainname = dn;
+        if (level == 3) {
+            USE_INFO_3_ u3{};
+            memcpy(&u3, buf, sizeof(u3));
+            rec.flags = u3.ui3_flags;
+        }
     }
     if (!rec.local.empty()) rec.local = upper_u16(rec.local);
 
@@ -3357,9 +3378,10 @@ static WINAPI DWORD tt_NetUserSetInfo(LPCWSTR servername, LPCWSTR username, DWOR
     switch (level) {
     case 0: {
         if (!tt_mem_readable(buf, sizeof(USER_INFO_0_))) { parse_err = ERROR_NOACCESS; break; }
-        const auto *u0 = (const USER_INFO_0_ *)buf;
-        if (!u0->usri0_name || !read_guest_wstr(u0->usri0_name, nn, 256)) {
-            parse_err = u0->usri0_name ? (DWORD)ERROR_NOACCESS : (DWORD)NERR_BadUsername_;
+        USER_INFO_0_ u0{};
+        memcpy(&u0, buf, sizeof(u0));
+        if (!u0.usri0_name || !read_guest_wstr(u0.usri0_name, nn, 256)) {
+            parse_err = u0.usri0_name ? (DWORD)ERROR_NOACCESS : (DWORD)NERR_BadUsername_;
             break;
         }
         if (!valid_account_name(nn, 20)) parse_err = NERR_BadUsername_;
@@ -3371,23 +3393,25 @@ static WINAPI DWORD tt_NetUserSetInfo(LPCWSTR servername, LPCWSTR username, DWOR
                   : (level == 3) ? sizeof(USER_INFO_3_)
                                  : sizeof(USER_INFO_4_);
         if (!tt_mem_readable(buf, sz)) { parse_err = ERROR_NOACCESS; break; }
-        const auto *u1 = (const USER_INFO_1_ *)buf;
-        priv_val = u1->usri1_priv;
-        flags_val = u1->usri1_flags;
-        if (u1->usri1_password) {
+        USER_INFO_1_ u1{};
+        memcpy(&u1, buf, sizeof(u1));
+        priv_val = u1.usri1_priv;
+        flags_val = u1.usri1_flags;
+        if (u1.usri1_password) {
             has_pw = true;
-            if (!read_guest_wstr(u1->usri1_password, pw, 256)) { parse_err = ERROR_NOACCESS; break; }
+            if (!read_guest_wstr(u1.usri1_password, pw, 256)) { parse_err = ERROR_NOACCESS; break; }
         }
-        if (!read_guest_wstr(u1->usri1_home_dir, hd, 1024) ||
-            !read_guest_wstr(u1->usri1_comment, cmt, 1024) ||
-            !read_guest_wstr(u1->usri1_script_path, sp, 1024)) {
+        if (!read_guest_wstr(u1.usri1_home_dir, hd, 1024) ||
+            !read_guest_wstr(u1.usri1_comment, cmt, 1024) ||
+            !read_guest_wstr(u1.usri1_script_path, sp, 1024)) {
             parse_err = ERROR_NOACCESS;
             break;
         }
         if (level >= 2) {
-            const auto *u2 = (const USER_INFO_2_ *)buf;
-            if (!read_guest_wstr(u2->usri2_full_name, fn, 512) ||
-                !read_guest_wstr(u2->usri2_usr_comment, ucmt, 1024)) {
+            USER_INFO_2_ u2{};
+            memcpy(&u2, buf, sizeof(u2));
+            if (!read_guest_wstr(u2.usri2_full_name, fn, 512) ||
+                !read_guest_wstr(u2.usri2_usr_comment, ucmt, 1024)) {
                 parse_err = ERROR_NOACCESS;
                 break;
             }
@@ -3861,21 +3885,23 @@ static WINAPI DWORD tt_NetGroupAdd(LPCWSTR servername, DWORD level, LPBYTE buf, 
     default: return ERR_INVALID_LEVEL_;
     }
     if (!tt_mem_readable(buf, sz)) return ERROR_NOACCESS;
-    const auto *g0 = (const GROUP_INFO_0_ *)buf;
+    GROUP_INFO_0_ g0{};
+    memcpy(&g0, buf, sizeof(g0));
     std::u16string gname, cmt;
-    if (!g0->grpi0_name || !read_guest_wstr(g0->grpi0_name, gname, 256))
-        return g0->grpi0_name ? ERROR_NOACCESS : ERROR_INVALID_NAME;
+    if (!g0.grpi0_name || !read_guest_wstr(g0.grpi0_name, gname, 256))
+        return g0.grpi0_name ? ERROR_NOACCESS : ERROR_INVALID_NAME;
     if (!valid_account_name(gname, 20)) {
         if (parm_err) *parm_err = 1;
         return ERROR_INVALID_NAME;
     }
     if (level >= 1) {
-        const auto *g1 = (const GROUP_INFO_1_ *)buf;
-        if (!read_guest_wstr(g1->grpi1_comment, cmt, 1024)) return ERROR_NOACCESS;
+        GROUP_INFO_1_ g1{};
+        memcpy(&g1, buf, sizeof(g1));
+        if (!read_guest_wstr(g1.grpi1_comment, cmt, 1024)) return ERROR_NOACCESS;
     }
     DWORD attrs = 0;
-    if (level == 2) attrs = ((const GROUP_INFO_2_ *)buf)->grpi2_attributes;
-    else if (level == 3) attrs = ((const GROUP_INFO_3_ *)buf)->grpi3_attributes;
+    if (level == 2) { GROUP_INFO_2_ g2{}; memcpy(&g2, buf, sizeof(g2)); attrs = g2.grpi2_attributes; }
+    else if (level == 3) { GROUP_INFO_3_ g3{}; memcpy(&g3, buf, sizeof(g3)); attrs = g3.grpi3_attributes; }
     auto &st = net_state();
     tt::ScopedLock lk(st.mu);
     st.ensure_init_locked();
@@ -4017,9 +4043,10 @@ static WINAPI DWORD tt_NetGroupSetInfo(LPCWSTR servername, LPCWSTR groupname, DW
         if (!tt_mem_readable(buf, sizeof(GROUP_INFO_0_))) {
             parse_err = ERROR_NOACCESS;
         } else {
-            const auto *g0 = (const GROUP_INFO_0_ *)buf;
-            if (!g0->grpi0_name || !read_guest_wstr(g0->grpi0_name, nn, 256))
-                parse_err = g0->grpi0_name ? (DWORD)ERROR_NOACCESS : (DWORD)ERROR_INVALID_NAME;
+            GROUP_INFO_0_ g0{};
+            memcpy(&g0, buf, sizeof(g0));
+            if (!g0.grpi0_name || !read_guest_wstr(g0.grpi0_name, nn, 256))
+                parse_err = g0.grpi0_name ? (DWORD)ERROR_NOACCESS : (DWORD)ERROR_INVALID_NAME;
             else if (!valid_account_name(nn, 20))
                 parse_err = ERROR_INVALID_NAME;
         }
@@ -4028,9 +4055,10 @@ static WINAPI DWORD tt_NetGroupSetInfo(LPCWSTR servername, LPCWSTR groupname, DW
         if (!tt_mem_readable(buf, sz)) {
             parse_err = ERROR_NOACCESS;
         } else {
-            const auto *g1 = (const GROUP_INFO_1_ *)buf;
-            if (!read_guest_wstr(g1->grpi1_comment, cmt, 1024)) parse_err = ERROR_NOACCESS;
-            else if (level == 2) attr_val = ((const GROUP_INFO_2_ *)buf)->grpi2_attributes;
+            GROUP_INFO_1_ g1{};
+            memcpy(&g1, buf, sizeof(g1));
+            if (!read_guest_wstr(g1.grpi1_comment, cmt, 1024)) parse_err = ERROR_NOACCESS;
+            else if (level == 2) { GROUP_INFO_2_ g2{}; memcpy(&g2, buf, sizeof(g2)); attr_val = g2.grpi2_attributes; }
         }
     } else if (level == 1002) {
         if (!tt_mem_readable(buf, sizeof(LPWSTR))) {
@@ -5817,7 +5845,7 @@ static WINAPI DWORD tt_NetShareSetInfo(LPCWSTR server, LPCWSTR netname, DWORD le
 
     DWORD parse_err = NERR_Success_;
     std::u16string rem_str;
-    DWORD max_uses_val = 0, perm_val = 0;
+    DWORD max_uses_val = 0, perm_val = 0, flags_val = 0;
     if (level == 1004) {
         if (!tt_mem_readable(buf, sizeof(LPWSTR))) {
             parse_err = ERROR_NOACCESS;
@@ -5834,16 +5862,21 @@ static WINAPI DWORD tt_NetShareSetInfo(LPCWSTR server, LPCWSTR netname, DWORD le
         if (!tt_mem_readable(buf, sz)) {
             parse_err = ERROR_NOACCESS;
         } else {
-            const auto *s1 = (const SHARE_INFO_1_ *)buf;
-            if (!read_guest_wstr(s1->shi1_remark, rem_str, 1024)) {
+            SHARE_INFO_1_ s1{};
+            memcpy(&s1, buf, sizeof(s1));
+            if (!read_guest_wstr(s1.shi1_remark, rem_str, 1024)) {
                 parse_err = ERROR_NOACCESS;
             } else if (level >= 2) {
-                const auto *s2 = (const SHARE_INFO_2_ *)buf;
-                perm_val = s2->shi2_permissions;
-                max_uses_val = s2->shi2_max_uses;
+                SHARE_INFO_2_ s2{};
+                memcpy(&s2, buf, sizeof(s2));
+                perm_val = s2.shi2_permissions;
+                max_uses_val = s2.shi2_max_uses;
             }
         }
-    } else if (level == 1005 || level == 1501) {
+    } else if (level == 1005) {
+        if (!tt_mem_readable(buf, sizeof(SHARE_INFO_1005_))) parse_err = ERROR_NOACCESS;
+        else { SHARE_INFO_1005_ s1005{}; memcpy(&s1005, buf, sizeof(s1005)); flags_val = s1005.shi1005_flags; }
+    } else if (level == 1501) {
         if (!tt_mem_readable(buf, sizeof(DWORD))) parse_err = ERROR_NOACCESS;
     } else {
         parse_err = ERR_INVALID_LEVEL_;
@@ -5858,6 +5891,10 @@ static WINAPI DWORD tt_NetShareSetInfo(LPCWSTR server, LPCWSTR netname, DWORD le
 
     if (level == 1004) {
         s->remark = std::move(rem_str);
+        return NERR_Success_;
+    }
+    if (level == 1005) {
+        s->flags = flags_val;
         return NERR_Success_;
     }
     if (level == 1006) {

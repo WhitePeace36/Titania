@@ -33,6 +33,7 @@
  */
 #include "rasapi32_pbk.h"
 #include <arpa/inet.h>
+#include <climits>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -526,13 +527,16 @@ link_info read_link(const std::vector<pbk::line> &l, int i)
     return r;
 }
 /* writes link i (from 0; one past the last adds it) as Windows lays it out; keys rasapi32 does not know stay */
-void write_link(std::vector<pbk::line> &l, int i, const link_info &d)
+void write_link(std::vector<pbk::line> &l, size_t idx, const link_info &d)
 {
+    if (idx > (size_t)INT_MAX) return;
+    int i = (int)idx;
     pbk::span lk = pbk::link_block(l, i);
     if (lk.b == lk.e) {
         l.push_back({ "MEDIA", "rastapi" });
         l.push_back({ "Port", "" });
         lk = pbk::link_block(l, i);
+        if (lk.b == lk.e) return;
     }
     pbk::span dev = pbk::device_block(l, lk);
     pbk::set(l, { lk.b, dev.b }, "Device", d.dev_name);
@@ -542,6 +546,7 @@ void write_link(std::vector<pbk::line> &l, int i, const link_info &d)
     else l[dev.b].value = d.dev_type;
     for (size_t j = 0;; j++) {
         dev = pbk::device_block(l, pbk::link_block(l, i));
+        if (dev.b >= dev.e) break;
         std::vector<pbk::span> g = pbk::phone_groups(l, dev);
         if (j >= d.phones.size()) {   /* numbers that are gone, from the last */
             for (size_t k = g.size(); k-- > j;) l.erase(l.begin() + (ptrdiff_t)g[k].b, l.begin() + (ptrdiff_t)g[k].e);
@@ -552,8 +557,10 @@ void write_link(std::vector<pbk::line> &l, int i, const link_info &d)
             if (g.empty())
                 while (at < dev.e && !pbk::key_is(l[at].key, "LastSelectedPhone") && !pbk::key_is(l[at].key, "PromoteAlternates") &&
                        !pbk::key_is(l[at].key, "TryNextAlternateOnFail")) at++;
+            if (at > l.size()) break;
             l.insert(l.begin() + (ptrdiff_t)at, pbk::line{ "PhoneNumber", "" });
             g = pbk::phone_groups(l, pbk::device_block(l, pbk::link_block(l, i)));
+            if (j >= g.size()) break;
         }
         const phone &p = d.phones[j];
         l[g[j].b].value = p.number;
@@ -563,13 +570,14 @@ void write_link(std::vector<pbk::line> &l, int i, const link_info &d)
         };
         for (const auto &k : keys) {
             g = pbk::phone_groups(l, pbk::device_block(l, pbk::link_block(l, i)));
+            if (j >= g.size()) break;
             if (k.second.empty() && pbk::get(l, g[j], k.first)) continue;   /* keeps a comment the file has */
             if (!strcmp(k.first, "Comment") || !strcmp(k.first, "FriendlyName")) { if (!pbk::get(l, g[j], k.first)) pbk::set(l, g[j], k.first, ""); continue; }
             pbk::set(l, g[j], k.first, k.second);
         }
     }
     dev = pbk::device_block(l, pbk::link_block(l, i));
-    if (!pbk::get(l, dev, "LastSelectedPhone")) pbk::set(l, dev, "LastSelectedPhone", "0");
+    if (dev.b < dev.e && !pbk::get(l, dev, "LastSelectedPhone")) pbk::set(l, dev, "LastSelectedPhone", "0");
 }
 
 /* the alternate numbers of a RASENTRY / RASSUBENTRY: consecutive strings after the structure, ending with an empty one */
@@ -1071,8 +1079,10 @@ static WINAPI DWORD tt_RasGetLinkStatistics(HANDLE h, DWORD sub, ras_stats *s) {
 static WINAPI DWORD tt_RasGetProjectionInfoW(HANDLE h, DWORD proj, void *buf, DWORD *cb)
 {
     if (!h) return ERROR_INVALID_HANDLE;
-    if (!cb) return ERROR_INVALID_PARAMETER;
-    if (buf && *cb == 0) return ERROR_INVALID_SIZE;
+    if (!cb || !writable(cb, sizeof *cb)) return ERROR_INVALID_PARAMETER;
+    DWORD need = 0;
+    if (!tt_peek_copy(&need, cb, sizeof need)) return ERROR_INVALID_PARAMETER;
+    if (buf && need == 0) return ERROR_INVALID_SIZE;
     if (proj != 0x8021u && proj != 0x803Fu && proj != 0x802Bu && proj != 0x8057u && proj != 0xC021u && proj != 0x8029u)
         return ERROR_INVALID_PARAMETER;
     return ERROR_INVALID_HANDLE;
@@ -1371,9 +1381,9 @@ static DWORD delete_subentry(const wstr &book, const wstr &entry, DWORD sub)
     return change_entry(book, entry, [&](pbk::file &f, int s) -> DWORD {
         std::vector<pbk::line> &l = f.lines(s);
         int n = pbk::link_count(l);
-        if (!sub || (int)sub > n) return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
+        if (!sub || n < 0 || (uint64_t)sub > (uint64_t)n) return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
         if (n == 1) return ERROR_INVALID_PARAMETER;   /* the entry's only device */
-        pbk::span lk = pbk::link_block(l, (int)sub - 1);
+        pbk::span lk = pbk::link_block(l, (int)(sub - 1));
         l.erase(l.begin() + (ptrdiff_t)lk.b, l.begin() + (ptrdiff_t)lk.e);
         return 0;
     });
@@ -1400,12 +1410,12 @@ template <typename C> static DWORD set_subentry_props(const C *book, const C *en
     return change_entry(wb, we, [&](pbk::file &f, int s) -> DWORD {
         std::vector<pbk::line> &l = f.lines(s);
         int n = pbk::link_count(l);
-        if ((int)sub > n + 1) return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
-        phone ph = (int)sub <= n ? (read_link(l, (int)sub - 1).phones.empty() ? phone() : read_link(l, (int)sub - 1).phones[0]) : phone();
+        if (n < 0 || (uint64_t)sub > (uint64_t)n + 1u) return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
+        phone ph = (uint64_t)sub <= (uint64_t)n ? (read_link(l, (int)(sub - 1)).phones.empty() ? phone() : read_link(l, (int)(sub - 1)).phones[0]) : phone();
         ph.number = u8_of(p->szLocalPhoneNumber, MAX_PHONE + 1);
         lk.phones.push_back(ph);
         for (const std::string &a : alts) { ph.number = a; lk.phones.push_back(ph); }
-        write_link(l, (int)sub - 1, lk);
+        write_link(l, (size_t)(sub - 1), lk);
         return 0;
     });
 }
@@ -1420,8 +1430,9 @@ template <typename C> static DWORD get_subentry_props(const C *book, const C *en
     found f;
     if (DWORD r = find_entry(wb, we, &f)) return r;
     std::vector<pbk::line> l = f.lines();
-    if (!sub || (int)sub > pbk::link_count(l)) return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
-    link_info lk = read_link(l, (int)sub - 1);
+    int n = pbk::link_count(l);
+    if (!sub || n < 0 || (uint64_t)sub > (uint64_t)n) return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
+    link_info lk = read_link(l, (int)(sub - 1));
     std::vector<std::string> alts;
     for (size_t i = 1; i < lk.phones.size(); i++) alts.push_back(lk.phones[i].number);
     size_t extra = alternates_size<C>(alts);

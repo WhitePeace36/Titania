@@ -4,9 +4,11 @@
  * universal/remote name resolution, provider/network info, and per-thread extended error state.
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
+#include "util/unwind_undo.h"
 #include "fingerprint.h"
 #include <algorithm>
 #include <cctype>
@@ -295,6 +297,7 @@ static DWORD write_out_astr(const std::u16string &val_u16, LPSTR buf, LPDWORD cc
 
 /* ---- Thread-safe WNet state (connections, enums, per-thread extended errors) ---- */
 struct WNetConn {
+    uint64_t       id = 0;
     std::u16string local_name;  /* normalized uppercase "X:" or empty */
     std::u16string remote_name;
     std::u16string comment;
@@ -329,6 +332,7 @@ struct WNetExtError {
 struct MprState {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::vector<WNetConn> conns;
+    uint64_t next_conn_id = 1;
     uintptr_t next_enum_id = 0x4D500001u;
     std::unordered_map<HANDLE, WNetEnumState> enums;
     std::unordered_map<void *, DWORD> nps_notifies;
@@ -437,44 +441,92 @@ static DWORD add_connection_core(const std::u16string &local_in, const std::u16s
         local = upper_u16(local);
     }
 
-    auto &st = mpr_state();
-    tt::ScopedLock lk(st.mu);
-
-    DWORD rflags = 0;
-    if (local.empty() && (flags & CONNECT_REDIRECT_)) {
-        local = st.pick_free_drive_locked();
-        if (local.empty()) return wnet_ret(WN_ALREADY_CONNECTED_);
-        rflags = CONNECT_LOCALDRIVE_;
+    DWORD cap = 0;
+    if (accessName) {
+        if (!bufSize || !tt_mem_writable(bufSize, sizeof(DWORD)) || !tt_peek_copy(&cap, bufSize, sizeof(DWORD)))
+            return wnet_ret(WN_BAD_POINTER_);
+        if (cap == 0) return wnet_ret(WN_BAD_VALUE_);
     }
+    if (result_out && !tt_mem_writable(result_out, sizeof(DWORD)))
+        return wnet_ret(WN_BAD_POINTER_);
 
-    if (!local.empty()) {
-        if (st.find_by_local_locked(local)) return wnet_ret(WN_ALREADY_CONNECTED_);
-        if (local.size() == 2 && local[1] == ':' && local[0] >= 'A' && local[0] <= 'Z') {
-            DWORD mask = logical_drives_mask();
-            if (mask & (1u << (local[0] - 'A'))) return wnet_ret(WN_ALREADY_CONNECTED_);
+    auto &st = mpr_state();
+    DWORD rflags = 0;
+    std::u16string assigned_w;
+    std::string assigned_a;
+    DWORD need_more = 0;
+    uint64_t added_id = 0;
+    {
+        tt::ScopedLock lk(st.mu);
+
+        if (local.empty() && (flags & CONNECT_REDIRECT_)) {
+            local = st.pick_free_drive_locked();
+            if (local.empty()) return wnet_ret(WN_ALREADY_CONNECTED_);
+            rflags = CONNECT_LOCALDRIVE_;
+        }
+
+        if (!local.empty()) {
+            if (st.find_by_local_locked(local)) return wnet_ret(WN_ALREADY_CONNECTED_);
+            if (local.size() == 2 && local[1] == ':' && local[0] >= 'A' && local[0] <= 'Z') {
+                DWORD mask = logical_drives_mask();
+                if (mask & (1u << (local[0] - 'A'))) return wnet_ret(WN_ALREADY_CONNECTED_);
+            }
+        }
+
+        if (accessName) {
+            const std::u16string &assigned = local.empty() ? remote_in : local;
+            if (out_is_wide) {
+                DWORD need = (DWORD)(assigned.size() + 1);
+                if (cap < need) { need_more = need; }
+                else assigned_w = assigned;
+            } else {
+                assigned_a = tt_u16_to_acp(assigned);
+                DWORD need = (DWORD)(assigned_a.size() + 1);
+                if (cap < need) { need_more = need; }
+            }
+        }
+
+        if (!need_more) {
+            WNetConn c;
+            c.id          = st.next_conn_id++;
+            c.local_name  = local;
+            c.remote_name = remote_in;
+            c.comment     = comment_in;
+            c.provider    = provider_in.empty() ? default_provider_u16() : provider_in;
+            c.username    = username_in.empty() ? tt_utf8_to_u16(tt_user_name()) : username_in;
+            c.type        = (res_type == RESOURCETYPE_ANY_) ? RESOURCETYPE_DISK_ : res_type;
+            c.persistent  = (flags & CONNECT_UPDATE_PROFILE_) != 0;
+            added_id = c.id;
+            st.conns.push_back(std::move(c));
         }
     }
 
-    /* Validate and populate caller's accessName buffer BEFORE committing the connection. */
-    if (accessName) {
-        if (bufSize && *bufSize == 0) return wnet_ret(WN_BAD_VALUE_);
-        const std::u16string &assigned = local.empty() ? remote_in : local;
-        DWORD werr = out_is_wide
-            ? write_out_wstr(assigned, (LPWSTR)accessName, bufSize)
-            : write_out_astr(assigned, (LPSTR)accessName, bufSize);
-        if (werr != WN_NO_ERROR_) return werr;
+    if (need_more) {
+        if (!tt_poke(bufSize, need_more)) return wnet_ret(WN_BAD_POINTER_);
+        return wnet_ret(WN_MORE_DATA_);
     }
 
-    WNetConn c;
-    c.local_name  = local;
-    c.remote_name = remote_in;
-    c.comment     = comment_in;
-    c.provider    = provider_in.empty() ? default_provider_u16() : provider_in;
-    c.username    = username_in.empty() ? tt_utf8_to_u16(tt_user_name()) : username_in;
-    c.type        = (res_type == RESOURCETYPE_ANY_) ? RESOURCETYPE_DISK_ : res_type;
-    c.persistent  = (flags & CONNECT_UPDATE_PROFILE_) != 0;
-    st.conns.push_back(std::move(c));
-    if (result_out) *result_out = rflags;
+    bool write_ok = true;
+    if (accessName) {
+        if (out_is_wide) {
+            size_t bytes = 0;
+            if (!tt::checked_mul(assigned_w.size() + 1, sizeof(WCHAR), &bytes) ||
+                !tt_poke_copy(accessName, assigned_w.c_str(), bytes))
+                write_ok = false;
+        } else {
+            if (!tt_poke_copy(accessName, assigned_a.c_str(), assigned_a.size() + 1))
+                write_ok = false;
+        }
+    }
+    if (write_ok && result_out && !tt_poke(result_out, rflags))
+        write_ok = false;
+    if (!write_ok) {
+        tt::ScopedLock lk(st.mu);
+        for (auto it = st.conns.begin(); it != st.conns.end(); ++it) {
+            if (it->id == added_id) { st.conns.erase(it); break; }
+        }
+        return wnet_ret(WN_BAD_POINTER_);
+    }
     return WN_NO_ERROR_;
 }
 
@@ -2030,11 +2082,14 @@ static WINAPI DWORD tt_PwdGetPasswordStatusW(LPCWSTR lpProvider, DWORD dwIndex, 
     if (!status || !tt_mem_writable(status, sizeof(*status))) return wnet_ret(WN_BAD_POINTER_);
     std::u16string prov;
     if (!read_guest_wstr(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
-    auto &st = mpr_state();
-    tt::ScopedLock lk(st.mu);
-    auto it = st.pwd_status.find(pwd_status_key(prov, dwIndex));
-    *status = (it != st.pwd_status.end()) ? it->second : 0u;
-    return WN_NO_ERROR_;
+    DWORD val = 0;
+    {
+        auto &st = mpr_state();
+        tt::ScopedLock lk(st.mu);
+        auto it = st.pwd_status.find(pwd_status_key(prov, dwIndex));
+        val = (it != st.pwd_status.end()) ? it->second : 0u;
+    }
+    return tt_poke(status, val) ? WN_NO_ERROR_ : wnet_ret(WN_BAD_POINTER_);
 }
 
 static WINAPI DWORD tt_PwdGetPasswordStatusA(LPCSTR lpProvider, DWORD dwIndex, LPDWORD status)
@@ -2042,11 +2097,14 @@ static WINAPI DWORD tt_PwdGetPasswordStatusA(LPCSTR lpProvider, DWORD dwIndex, L
     if (!status || !tt_mem_writable(status, sizeof(*status))) return wnet_ret(WN_BAD_POINTER_);
     std::u16string prov;
     if (!read_guest_astr_as_u16(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
-    auto &st = mpr_state();
-    tt::ScopedLock lk(st.mu);
-    auto it = st.pwd_status.find(pwd_status_key(prov, dwIndex));
-    *status = (it != st.pwd_status.end()) ? it->second : 0u;
-    return WN_NO_ERROR_;
+    DWORD val = 0;
+    {
+        auto &st = mpr_state();
+        tt::ScopedLock lk(st.mu);
+        auto it = st.pwd_status.find(pwd_status_key(prov, dwIndex));
+        val = (it != st.pwd_status.end()) ? it->second : 0u;
+    }
+    return tt_poke(status, val) ? WN_NO_ERROR_ : wnet_ret(WN_BAD_POINTER_);
 }
 
 static WINAPI DWORD tt_PwdSetPasswordStatusW(LPCWSTR lpProvider, DWORD dwIndex, DWORD status)
@@ -2241,18 +2299,35 @@ using ENUMPASSWORDPROC_ = BOOL (WINAPI *)(PASSWORD_CACHE_ENTRY_ *, DWORD);
 static WINAPI UINT tt_WNetEnumCachedPasswords(LPSTR pbPrefix, WORD cbPrefix, BYTE nType,
                                               ENUMPASSWORDPROC_ enumPasswordProc, DWORD param)
 {
-    if (!enumPasswordProc) return wnet_ret(WN_BAD_POINTER_);
+    if (!enumPasswordProc || !tt_code_callable((const void *)enumPasswordProc))
+        return wnet_ret(WN_BAD_POINTER_);
     if (cbPrefix > 0 && (!pbPrefix || !tt_mem_readable(pbPrefix, cbPrefix))) return wnet_ret(WN_BAD_POINTER_);
-    std::string prefix;
-    if (cbPrefix > 0) prefix.assign(pbPrefix, cbPrefix);
 
     struct SnapEntry {
         std::string res;
         std::vector<uint8_t> pw;
         BYTE type;
     };
-    std::vector<SnapEntry> snap;
+    struct EnumPwState {
+        std::vector<SnapEntry> snap;
+        void *pce = nullptr;
+        size_t pce_sz = 0;
+        ~EnumPwState() {
+            if (pce) {
+                explicit_bzero(pce, pce_sz);
+                tt_heap_free(pce);
+            }
+            for (auto &e : snap) {
+                if (!e.pw.empty()) explicit_bzero(e.pw.data(), e.pw.size());
+                if (!e.res.empty()) explicit_bzero(&e.res[0], e.res.size());
+            }
+        }
+    };
+    EnumPwState *state = new (std::nothrow) EnumPwState();
+    if (!state) return wnet_ret(WN_OUT_OF_MEMORY_);
     {
+        std::string prefix;
+        if (cbPrefix > 0) prefix.assign(pbPrefix, cbPrefix);
         auto &st = mpr_state();
         tt::ScopedLock lk(st.mu);
         for (const auto &kv : st.pw_cache) {
@@ -2262,16 +2337,20 @@ static WINAPI UINT tt_WNetEnumCachedPasswords(LPSTR pbPrefix, WORD cbPrefix, BYT
             std::string res = kv.first.substr(2);
             if (cbPrefix > 0 && (res.size() < cbPrefix || memcmp(res.data(), prefix.data(), cbPrefix) != 0))
                 continue;
-            snap.push_back(SnapEntry{ std::move(res), kv.second, etype });
+            state->snap.push_back(SnapEntry{ std::move(res), kv.second, etype });
         }
     }
 
+    tt::UnwindUndo undo(state, [](void *p) { delete static_cast<EnumPwState *>(p); }, true);
     BYTE idx = 0;
-    for (auto &e : snap) {
+    for (auto &e : state->snap) {
         size_t total = offsetof(PASSWORD_CACHE_ENTRY_, abResource) + e.res.size() + e.pw.size();
         if (total > 0xFFFFu) continue;
-        std::vector<BYTE> buf(total, 0);
-        auto *pce = (PASSWORD_CACHE_ENTRY_ *)buf.data();
+        void *mem = tt_heap_alloc(total, true);
+        if (!mem) break;
+        state->pce = mem;
+        state->pce_sz = total;
+        auto *pce = (PASSWORD_CACHE_ENTRY_ *)mem;
         pce->cbEntry = (WORD)total;
         pce->cbResource = (WORD)e.res.size();
         pce->cbPassword = (WORD)e.pw.size();
@@ -2279,14 +2358,17 @@ static WINAPI UINT tt_WNetEnumCachedPasswords(LPSTR pbPrefix, WORD cbPrefix, BYT
         pce->nType = e.type;
         if (!e.res.empty()) memcpy(pce->abResource, e.res.data(), e.res.size());
         if (!e.pw.empty()) memcpy(pce->abResource + e.res.size(), e.pw.data(), e.pw.size());
-        BOOL cont = enumPasswordProc(pce, param);
-        explicit_bzero(buf.data(), buf.size());
-        if (!e.pw.empty()) explicit_bzero(e.pw.data(), e.pw.size());
+        BOOL cont;
+        { tt::AppCall app; cont = enumPasswordProc(pce, param); }
+        state->pce = nullptr;
+        state->pce_sz = 0;
+        explicit_bzero(mem, total);
+        tt_heap_free(mem);
+        if (!e.pw.empty()) { explicit_bzero(e.pw.data(), e.pw.size()); e.pw.clear(); }
         if (!cont) break;
     }
-    for (auto &e : snap) {
-        if (!e.pw.empty()) explicit_bzero(e.pw.data(), e.pw.size());
-    }
+    undo.end();
+    delete state;
     return WN_NO_ERROR_;
 }
 
@@ -2503,17 +2585,28 @@ static WINAPI void tt_WNetSetLastErrorA(DWORD err, LPSTR lpError, LPSTR lpProvid
     }
     g_tl_ext_error = std::move(ex);
 }
+static DWORD provider_type_for_name(const std::u16string &prov, LPDWORD lpNetType)
+{
+    DWORD nt = 0;
+    if (ieq_u16(prov, default_provider_u16())) nt = WNNC_NET_LANMAN_;
+    else if (ieq_u16(prov, u"Web Client Network")) nt = WNNC_NET_DAV_;
+    else if (ieq_u16(prov, u"Microsoft Terminal Services")) nt = WNNC_NET_TERMSRV_;
+    if (!tt_poke(lpNetType, nt)) return wnet_ret(WN_BAD_POINTER_);
+    return nt ? WN_NO_ERROR_ : wnet_ret(WN_NO_NETWORK_);
+}
 static WINAPI DWORD tt_WNetGetProviderTypeW(LPCWSTR lpProvider, LPDWORD lpNetType)
 {
     if (!lpProvider || !lpNetType || !tt_mem_writable(lpNetType, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
-    *lpNetType = 0;
-    return wnet_ret(WN_NO_NETWORK_);
+    std::u16string prov;
+    if (!read_guest_wstr(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
+    return provider_type_for_name(prov, lpNetType);
 }
 static WINAPI DWORD tt_WNetGetProviderTypeA(LPCSTR lpProvider, LPDWORD lpNetType)
 {
     if (!lpProvider || !lpNetType || !tt_mem_writable(lpNetType, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
-    *lpNetType = 0;
-    return wnet_ret(WN_NO_NETWORK_);
+    std::u16string prov;
+    if (!read_guest_astr_as_u16(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
+    return provider_type_for_name(prov, lpNetType);
 }
 static WINAPI DWORD tt_WNetDirectoryNotifyW(HWND hwnd, LPWSTR lpDir, DWORD dwOper)
 {
