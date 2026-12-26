@@ -259,8 +259,22 @@ public:
     {
         if (!tt_probe_com_iface(p, 5, true)) return E_INVALIDARG;
         if (!fi().has_pal) return WINCODEC_ERR_PALETTEUNAVAILABLE;
-        tt::AppCall app;
-        return p->InitializeCustom(fi().pal.data(), (UINT)fi().pal.size());
+        const auto &pal = fi().pal;
+        UINT cnt = (UINT)pal.size();
+        WICColor *gpal = nullptr;
+        if (cnt) {
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)cnt, sizeof(WICColor), &bytes)) return E_OUTOFMEMORY;
+            gpal = (WICColor *)tt_heap_alloc(bytes, false);
+            if (!gpal) return E_OUTOFMEMORY;
+            memcpy(gpal, pal.data(), bytes);
+        }
+        tt::UnwindUndo gpal_undo(gpal, [](void *x) { if (x) tt_heap_free(x); });
+        HRESULT hr;
+        { tt::AppCall app; hr = p->InitializeCustom(gpal, cnt); }
+        gpal_undo.end();
+        if (gpal) tt_heap_free(gpal);
+        return hr;
     }
     HRESULT WINAPI CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE *buf) override;
     HRESULT WINAPI GetMetadataQueryReader(IWICMetadataQueryReader_ **r) override;
@@ -357,15 +371,14 @@ public:
         if (FAILED(hr)) { { tt::AppCall app; s->Seek((int64_t)saved, 0, &np); } return hr; }
         if (!wic_codec_matches(codec, head, got)) {
             { tt::AppCall app; s->Seek((int64_t)saved, 0, &np); }
-            *caps = 0;
-            return S_OK;
+            return tt_poke(caps, (DWORD)0) ? S_OK : E_INVALIDARG;
         }
         auto *tmp = new (std::nothrow) std::shared_ptr<wic_bytes>();
         if (!tmp) return E_OUTOFMEMORY;
         tt::UnwindUndo tmp_undo(tmp, [](void *p) { delete (std::shared_ptr<wic_bytes> *)p; });
         hr = wic_stream_bytes(s, *tmp, true);
         { tt::AppCall app; s->Seek((int64_t)saved, 0, &np); }
-        if (FAILED(hr)) { tmp_undo.end(); delete tmp; *caps = 0; return S_OK; }
+        if (FAILED(hr)) { tmp_undo.end(); delete tmp; return tt_poke(caps, (DWORD)0) ? S_OK : E_INVALIDARG; }
         DWORD out_caps = 0;
         bool raced = false;
         bool adopted = false;
@@ -394,9 +407,8 @@ public:
         delete tmp;
         if (!adopted) { tt::AppCall app; s->Release(); }
         if (raced) return WINCODEC_ERR_WRONGSTATE;
-        if (FAILED(hr)) { *caps = 0; return S_OK; }
-        *caps = out_caps;
-        return S_OK;
+        if (FAILED(hr)) return tt_poke(caps, (DWORD)0) ? S_OK : E_INVALIDARG;
+        return tt_poke(caps, out_caps) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI Initialize(IStream_ *s, DWORD opt) override
     {
@@ -451,14 +463,30 @@ public:
     {
         if (be->is_dds()) return WINCODEC_ERR_PALETTEUNAVAILABLE;
         if (!tt_probe_com_iface(p, 5, true)) return E_INVALIDARG;
-        std::vector<WICColor> c;
+        WICColor *gpal = nullptr;
+        UINT cnt = 0;
         {
-            tt::ScopedLock l(lock);
-            if (!init) return (*codec->clsid == CLSID_WICGifDecoder) ? WINCODEC_ERR_WRONGSTATE : WINCODEC_ERR_PALETTEUNAVAILABLE;
-            if (!be->global_palette(c)) return WINCODEC_ERR_PALETTEUNAVAILABLE;
+            std::vector<WICColor> c;
+            {
+                tt::ScopedLock l(lock);
+                if (!init) return (*codec->clsid == CLSID_WICGifDecoder) ? WINCODEC_ERR_WRONGSTATE : WINCODEC_ERR_PALETTEUNAVAILABLE;
+                if (!be->global_palette(c)) return WINCODEC_ERR_PALETTEUNAVAILABLE;
+            }
+            cnt = (UINT)c.size();
+            if (cnt) {
+                size_t bytes = 0;
+                if (!tt::checked_mul((size_t)cnt, sizeof(WICColor), &bytes)) return E_OUTOFMEMORY;
+                gpal = (WICColor *)tt_heap_alloc(bytes, false);
+                if (!gpal) return E_OUTOFMEMORY;
+                memcpy(gpal, c.data(), bytes);
+            }
         }
-        tt::AppCall app;
-        return p->InitializeCustom(c.data(), (UINT)c.size());
+        tt::UnwindUndo gpal_undo(gpal, [](void *x) { if (x) tt_heap_free(x); });
+        HRESULT hr;
+        { tt::AppCall app; hr = p->InitializeCustom(gpal, cnt); }
+        gpal_undo.end();
+        if (gpal) tt_heap_free(gpal);
+        return hr;
     }
     HRESULT WINAPI GetMetadataQueryReader(IWICMetadataQueryReader_ **r) override
     {
@@ -579,15 +607,31 @@ HRESULT WINAPI Frame::GetColorContexts(UINT count, IWICColorContext_ **ctx, UINT
 {
     if (!actual || !tt_mem_writable(actual, sizeof(*actual))) return E_INVALIDARG;
     if (*dec->codec->container == GUID_ContainerFormatBmp) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
-    std::vector<BYTE> icc;
-    bool has = dec->be->icc_profile(index, icc);
-    *actual = has ? 1 : 0;
-    if (!has || !ctx || !count) return S_OK;
-    if (!tt_mem_readable(ctx, sizeof(*ctx))) return E_INVALIDARG;
-    IWICColorContext_ *c0 = ctx[0];
-    if (!tt_probe_com_iface(c0, 5, true)) return E_INVALIDARG;
-    tt::AppCall app;
-    return c0->InitializeFromMemory(icc.data(), (UINT)icc.size());
+    BYTE *gicc = nullptr;
+    UINT icc_sz = 0;
+    IWICColorContext_ *c0 = nullptr;
+    {
+        std::vector<BYTE> icc;
+        bool has = dec->be->icc_profile(index, icc);
+        *actual = has ? 1 : 0;
+        if (!has || !ctx || !count) return S_OK;
+        if (!tt_mem_readable(ctx, sizeof(*ctx))) return E_INVALIDARG;
+        c0 = ctx[0];
+        if (!tt_probe_com_iface(c0, 5, true)) return E_INVALIDARG;
+        if (icc.size() > UINT32_MAX) return E_OUTOFMEMORY;
+        icc_sz = (UINT)icc.size();
+        if (icc_sz) {
+            gicc = (BYTE *)tt_heap_alloc(icc_sz, false);
+            if (!gicc) return E_OUTOFMEMORY;
+            memcpy(gicc, icc.data(), icc_sz);
+        }
+    }
+    tt::UnwindUndo gicc_undo(gicc, [](void *x) { if (x) tt_heap_free(x); });
+    HRESULT hr;
+    { tt::AppCall app; hr = c0->InitializeFromMemory(gicc, icc_sz); }
+    gicc_undo.end();
+    if (gicc) tt_heap_free(gicc);
+    return hr;
 }
 HRESULT WINAPI Frame::GetThumbnail(IWICBitmapSource_ **t)
 {
@@ -1337,10 +1381,20 @@ public:
     HRESULT WINAPI Next(ULONG n, tt::IUnknown **out, ULONG *fetched) override
     {
         if (!out || (n > 1 && !fetched)) return E_INVALIDARG;
+        if (fetched && !tt_mem_writable(fetched, sizeof(*fetched))) return E_INVALIDARG;
+        size_t out_bytes = 0;
+        if (n && (!tt::checked_mul((size_t)n, sizeof(*out), &out_bytes) || !tt_mem_writable(out, out_bytes))) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IEnumUnknown_ *>(this));
         ULONG k = 0;
-        for (; k < n && pos < items.size(); k++, pos++) { { tt::AppCall app; items[pos]->AddRef(); } out[k] = items[pos]; }
-        if (fetched) *fetched = k;
+        for (; k < n && pos < items.size(); k++, pos++) {
+            tt::IUnknown *u = items[pos];
+            { tt::AppCall app; u->AddRef(); }
+            if (!tt_poke(out + k, u)) {
+                tt::com_release_safe(u);
+                return E_INVALIDARG;
+            }
+        }
+        if (fetched && !tt_poke(fetched, k)) return E_INVALIDARG;
         return k == n ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override
@@ -1365,8 +1419,12 @@ public:
             e->items.push_back(u);
         }
         e->pos = pos;
+        if (!tt_poke(out, static_cast<IEnumUnknown_ *>(e))) {
+            e_undo.end();
+            e->Release();
+            return E_INVALIDARG;
+        }
         e_undo.end();
-        *out = e;
         return S_OK;
     }
 };
@@ -1502,10 +1560,11 @@ public:
         if (FAILED(hr)) return hr;
         const wic_pf *spf = wic_pf_find(g);
         if (!spf) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
-        wic_buf px; UINT w, h, st; std::vector<WICColor> spal;
+        wic_buf px; UINT w, h, st;
         if (spf == f->pf) {
+            std::vector<WICColor> spal;
             if (FAILED(hr = wic_read_source(s, spf, px, w, h, st, &spal, &r))) return hr;
-            if ((f->pf->flags & PF_INDEXED) && !f->has_pal) { f->pal = spal; f->has_pal = !spal.empty(); }
+            if ((f->pf->flags & PF_INDEXED) && !f->has_pal) { f->pal = std::move(spal); f->has_pal = !f->pal.empty(); }
         } else {
             if ((f->pf->flags & PF_INDEXED) && !f->has_pal) {
                 wic_buf bgra; UINT bw, bh, bst;

@@ -2459,27 +2459,57 @@ class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com
 
     tt_shdocvw_com::IShellFolder_sd *bind_target_folder()
     {
-        std::vector<BYTE> tpidl, rpidl;
-        std::u16string pn;
+        void *g_pidl = nullptr;
+        WCHAR *g_pn = nullptr;
+        bool have_empty_pidl = false;
         {
-            tt::ScopedLock lk(mu_);
-            tpidl = target_pidl_;
-            rpidl = pidl_;
-            pn = target_parsing_name_;
+            std::vector<BYTE> tpidl, rpidl;
+            std::u16string pn;
+            {
+                tt::ScopedLock lk(mu_);
+                tpidl = target_pidl_;
+                rpidl = pidl_;
+                pn = target_parsing_name_;
+            }
+            const std::vector<BYTE> &use_pidl = !tpidl.empty() ? tpidl : rpidl;
+            if (use_pidl.size() > 2) {
+                g_pidl = tt_heap_alloc(use_pidl.size(), false);
+                if (!g_pidl) return nullptr;
+                memcpy(g_pidl, use_pidl.data(), use_pidl.size());
+            } else {
+                have_empty_pidl = !use_pidl.empty();
+                if (!pn.empty()) {
+                    size_t bytes = 0;
+                    if (!tt::checked_mul(pn.size() + 1u, sizeof(WCHAR), &bytes)) return nullptr;
+                    g_pn = (WCHAR *)tt_heap_alloc(bytes, false);
+                    if (!g_pn) return nullptr;
+                    memcpy(g_pn, pn.data(), pn.size() * sizeof(WCHAR));
+                    g_pn[pn.size()] = 0;
+                }
+            }
         }
+        tt::CallRefs refs;
+        if (g_pidl) refs.hold(g_pidl, tt_heap_free);
+        if (g_pn) refs.hold(g_pn, tt_heap_free);
+        if (!g_pidl && !g_pn && !have_empty_pidl) return nullptr;
         typedef HRESULT (WINAPI *sgdf_t)(tt_shdocvw_com::IShellFolder_sd **);
         auto fn_df = (sgdf_t)tt_builtin_lookup("shell32", "SHGetDesktopFolder");
         if (!fn_df) return nullptr;
         tt_shdocvw_com::IShellFolder_sd *desk = nullptr;
         if (fn_df(&desk) < 0 || !desk) return nullptr;
-        tt::CallRefs refs;
         refs.hold(desk, release_sf);
-        const std::vector<BYTE> &use_pidl = !tpidl.empty() ? tpidl : rpidl;
-        if (use_pidl.size() > 2) {
+        GUID *g_iid = nullptr;
+        if (g_pidl || g_pn) {
+            g_iid = (GUID *)tt_heap_alloc(sizeof(GUID), false);
+            if (!g_iid) return nullptr;
+            *g_iid = IID_IShellFolder_sd_;
+            refs.hold(g_iid, tt_heap_free);
+        }
+        if (g_pidl) {
             if (!tt_probe_com_slots(desk, { 5 }, false)) return nullptr;
             tt_shdocvw_com::IShellFolder_sd *sub = nullptr;
             HRESULT hr;
-            { tt::AppCall app; hr = desk->BindToObject(use_pidl.data(), nullptr, IID_IShellFolder_sd_, (void **)&sub); }
+            { tt::AppCall app; hr = desk->BindToObject(g_pidl, nullptr, *g_iid, (void **)&sub); }
             if (hr >= 0 && sub) {
                 refs.hold(sub, release_sf);
                 refs.undo(desk);
@@ -2488,20 +2518,17 @@ class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com
             }
             return nullptr;
         }
-        if (!pn.empty()) {
+        if (g_pn) {
             if (tt_probe_com_slots(desk, { 3 }, false)) {
                 void *parsed = nullptr;
-                std::vector<WCHAR> wbuf(pn.size() + 1);
-                memcpy(wbuf.data(), pn.data(), pn.size() * sizeof(WCHAR));
-                wbuf[pn.size()] = 0;
                 HRESULT hr;
-                { tt::AppCall app; hr = desk->ParseDisplayName(nullptr, nullptr, wbuf.data(), nullptr, &parsed, nullptr); }
+                { tt::AppCall app; hr = desk->ParseDisplayName(nullptr, nullptr, g_pn, nullptr, &parsed, nullptr); }
                 if (hr >= 0 && parsed) {
                     refs.hold(parsed, [](void *p) { tt_CoTaskMemFree(p); });
                     tt_shdocvw_com::IShellFolder_sd *sub = nullptr;
                     if (tt_probe_com_slots(desk, { 5 }, false)) {
                         tt::AppCall app;
-                        hr = desk->BindToObject(parsed, nullptr, IID_IShellFolder_sd_, (void **)&sub);
+                        hr = desk->BindToObject(parsed, nullptr, *g_iid, (void **)&sub);
                     } else {
                         hr = E_FAIL;
                     }
@@ -2516,7 +2543,7 @@ class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com
                 }
             }
         }
-        if (!use_pidl.empty()) {
+        if (have_empty_pidl) {
             refs.give(desk);
             return desk; /* empty desktop PIDL (2-byte terminator) */
         }
@@ -2726,31 +2753,33 @@ static WINAPI HRESULT tt_shdocvw_DllGetClassObject(const GUID *rclsid, const GUI
         !tt_mem_writable(ppv, sizeof(void *)))
         return E_INVALIDARG;
     *ppv = nullptr;
+    GUID clsid = *rclsid;
+    GUID iid = *riid;
 
     /* On Win11 26100, CLSID_InternetShortcut is hosted in ieframe.dll and shdocvw!DllGetClassObject
      * returns HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) (0x80070002). CoCreateInstance still succeeds
      * via TT_COM_CLASS(shdocvw_internet_shortcut). */
-    if (*rclsid == CLSID_InternetShortcut_) return (HRESULT)0x80070002;
+    if (clsid == CLSID_InternetShortcut_) return (HRESULT)0x80070002;
 
-    if (*rclsid == CLSID_URLSearchHook_) {
+    if (clsid == CLSID_URLSearchHook_) {
         UrlSearchHookFactory *cf = new (std::nothrow) UrlSearchHookFactory();
         if (!cf) return E_OUTOFMEMORY;
-        HRESULT hr = cf->QueryInterface(*riid, ppv);
+        HRESULT hr = cf->QueryInterface(iid, ppv);
         cf->Release();
         return hr;
     }
 
-    if (is_folder_shortcut_clsid(*rclsid)) {
+    if (is_folder_shortcut_clsid(clsid)) {
         FolderShortcutFactory *cf = new (std::nothrow) FolderShortcutFactory();
         if (!cf) return E_OUTOFMEMORY;
-        HRESULT hr = cf->QueryInterface(*riid, ppv);
+        HRESULT hr = cf->QueryInterface(iid, ppv);
         cf->Release();
         return hr;
     }
 
-    if (*rclsid == CLSID_WebBrowser_ || *rclsid == CLSID_WebBrowser_V1_ ||
-        *rclsid == CLSID_InternetExplorer_ || *rclsid == CLSID_CUrlHistory_ ||
-        *rclsid == CLSID_TaskbarList_) {
+    if (clsid == CLSID_WebBrowser_ || clsid == CLSID_WebBrowser_V1_ ||
+        clsid == CLSID_InternetExplorer_ || clsid == CLSID_CUrlHistory_ ||
+        clsid == CLSID_TaskbarList_) {
         typedef BOOL (WINAPI *gmhew_fn)(DWORD, LPCWSTR, HMODULE *);
         typedef BOOL (WINAPI *fl_fn)(HMODULE);
         static void *gmhe_s, *gp_s, *fl_s;
@@ -2773,9 +2802,9 @@ static WINAPI HRESULT tt_shdocvw_DllGetClassObject(const GUID *rclsid, const GUI
             fl(h);
             if (SUCCEEDED(hr)) return hr;
         }
-        if (*rclsid == CLSID_WebBrowser_ || *rclsid == CLSID_WebBrowser_V1_) {
+        if (clsid == CLSID_WebBrowser_ || clsid == CLSID_WebBrowser_V1_) {
             HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
-            return tt_com_builtin_class_object(*rclsid, *riid, ppv);
+            return tt_com_builtin_class_object(clsid, iid, ppv);
         }
     }
 

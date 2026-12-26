@@ -15777,3 +15777,13 @@ src/listview.cpp                     ^test_p128_postio_1440\b
 src/toolbar.cpp                      ^test_p128_postio_1440\b
 src/winspool.cpp                     ^test_p128_postio_1440\b
 tests/test_p128_postio_1440.c        ^test_p128_postio_1440\b
+# test_p128_sibtail_1440: Push 128 Sibling Tail (SIB-H16CB2-15/17/18/19, SIB-H16IO-8/22/23)
+src/wic_codecs.cpp                   ^test_p128_sibtail_1440\b
+src/shelllink.cpp                    ^test_p128_sibtail_1440\b
+src/p2_launcher_ui_classes.cpp       ^test_p128_sibtail_1440\b
+src/shdocvw.cpp                      ^test_p128_sibtail_1440\b
+src/shell32_fs.cpp                   ^test_p128_sibtail_1440\b
+src/dplay.cpp                        ^test_p128_sibtail_1440\b
+src/msvfw32.cpp                      ^test_p128_sibtail_1440\b
+src/xmllite.cpp                      ^test_p128_sibtail_1440\b
+tests/test_p128_sibtail_1440.c       ^test_p128_sibtail_1440\b

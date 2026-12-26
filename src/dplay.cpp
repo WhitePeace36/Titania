@@ -24,10 +24,14 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/io_threads.h"
+#include "util/plain_lock.h"
 #include "util/poll_eintr.h"
 #include "util/str_conv.h"
 #include "util/unwind_undo.h"
 #include "com.h"
+
+extern bool tt_process_only_exiter(void); /* process_thread.cpp */
 #include <unordered_set>
 #include <algorithm>
 #include <memory>
@@ -1791,18 +1795,37 @@ struct DP4Obj {
     pthread_t          enum_thread = {};
     bool               enum_thread_valid = false;
     bool               enum_joining = false;
+    static void undo_enum_join(void *p) {
+        if (!p) return;
+        auto *s = static_cast<DP4Obj *>(p);
+        tt::PlainLock el(s->enum_mtx);
+        s->enum_joining = false;
+        if (!s->enum_thread_valid) s->enum_running.store(false, std::memory_order_release);
+        pthread_cond_broadcast(&s->enum_cv);
+    }
+    static void undo_recv_join(void *p) {
+        if (!p) return;
+        auto *s = static_cast<DP4Obj *>(p);
+        tt::PlainLock rl(s->recv_mtx);
+        s->recv_joining = false;
+        if (!s->recv_thread_valid) s->recv_active.store(false, std::memory_order_release);
+        pthread_cond_broadcast(&s->recv_cv);
+    }
     void stop_async_enum() {
         pthread_t th = {};
         bool join = false;
+        tt::UnwindUndo join_undo(nullptr, undo_enum_join, /*at_end=*/true);
         {
             tt::ScopedLock el(enum_mtx);
             enum_stop.store(true, std::memory_order_release);
-            while (enum_joining) pthread_cond_wait(&enum_cv, &enum_mtx);
+            while (enum_joining && !tt_process_only_exiter()) tt_cond_wait_look(&enum_cv, &enum_mtx);
+            if (enum_joining) return;
             if (enum_thread_valid) {
                 th = enum_thread;
                 enum_thread_valid = false;
                 enum_joining = true;
                 join = true;
+                join_undo.held(this);
             }
         }
         if (join) pthread_join(th, nullptr);
@@ -1810,6 +1833,7 @@ struct DP4Obj {
             tt::ScopedLock el(enum_mtx);
             if (join) {
                 enum_joining = false;
+                join_undo.end();
                 pthread_cond_broadcast(&enum_cv);
             }
             if (!enum_thread_valid && !enum_joining)
@@ -1819,6 +1843,7 @@ struct DP4Obj {
     void stop_recv_thread() {
         pthread_t th = {};
         bool join = false;
+        tt::UnwindUndo join_undo(nullptr, undo_recv_join, /*at_end=*/true);
         {
             tt::ScopedLock rl(recv_mtx);
             recv_stop.store(true, std::memory_order_release);
@@ -1827,12 +1852,14 @@ struct DP4Obj {
                 ssize_t r = write(wake_pipe[1], &b, 1);
                 (void)r;
             }
-            while (recv_joining) pthread_cond_wait(&recv_cv, &recv_mtx);
+            while (recv_joining && !tt_process_only_exiter()) tt_cond_wait_look(&recv_cv, &recv_mtx);
+            if (recv_joining) return;
             if (recv_thread_valid) {
                 th = recv_thread;
                 recv_thread_valid = false;
                 recv_joining = true;
                 join = true;
+                join_undo.held(this);
             }
         }
         if (join) pthread_join(th, nullptr);
@@ -1840,6 +1867,7 @@ struct DP4Obj {
             tt::ScopedLock rl(recv_mtx);
             if (join) {
                 recv_joining = false;
+                join_undo.end();
                 pthread_cond_broadcast(&recv_cv);
             }
             if (!recv_thread_valid && !recv_joining) {
@@ -2669,24 +2697,31 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
         pthread_t old_th = {};
         bool join_old = false;
         {
-            tt::ScopedLock el(s->enum_mtx);
-            while (s->enum_joining) pthread_cond_wait(&s->enum_cv, &s->enum_mtx);
-            if (!s->enum_running.load(std::memory_order_acquire) && s->enum_thread_valid) {
-                old_th = s->enum_thread;
-                s->enum_thread_valid = false;
-                s->enum_joining = true;
-                join_old = true;
+            tt::UnwindUndo join_undo(nullptr, DP4Obj::undo_enum_join, /*at_end=*/true);
+            {
+                tt::ScopedLock el(s->enum_mtx);
+                while (s->enum_joining && !tt_process_only_exiter()) tt_cond_wait_look(&s->enum_cv, &s->enum_mtx);
+                if (s->enum_joining) return (HRESULT)0x80004004u /* E_ABORT */;
+                if (!s->enum_running.load(std::memory_order_acquire) && s->enum_thread_valid) {
+                    old_th = s->enum_thread;
+                    s->enum_thread_valid = false;
+                    s->enum_joining = true;
+                    join_old = true;
+                    join_undo.held(s);
+                }
             }
-        }
-        if (join_old) {
-            pthread_join(old_th, nullptr);
-            tt::ScopedLock el(s->enum_mtx);
-            s->enum_joining = false;
-            pthread_cond_broadcast(&s->enum_cv);
+            if (join_old) {
+                pthread_join(old_th, nullptr);
+                tt::ScopedLock el(s->enum_mtx);
+                s->enum_joining = false;
+                join_undo.end();
+                pthread_cond_broadcast(&s->enum_cv);
+            }
         }
         {
             tt::ScopedLock el(s->enum_mtx);
-            while (s->enum_joining) pthread_cond_wait(&s->enum_cv, &s->enum_mtx);
+            while (s->enum_joining && !tt_process_only_exiter()) tt_cond_wait_look(&s->enum_cv, &s->enum_mtx);
+            if (s->enum_joining) return (HRESULT)0x80004004u /* E_ABORT */;
             if (!s->enum_running.load(std::memory_order_acquire) && !s->enum_thread_valid) {
                 s->enum_stop.store(false, std::memory_order_release);
                 DWORD period_ms = (timeout && timeout >= 50 && timeout <= 200) ? timeout : 80;
@@ -3764,10 +3799,12 @@ static HRESULT dp4_open_join_wire(DP4Obj *s, const DP4Obj::CachedSession &cs, co
     for (;;) {
         pthread_t old_th = {};
         bool need_join = false;
+        tt::UnwindUndo join_undo(nullptr, DP4Obj::undo_recv_join, /*at_end=*/true);
         {
             tt::ScopedLock rl(s->recv_mtx);
             if (s->recv_joining) {
-                while (s->recv_joining) pthread_cond_wait(&s->recv_cv, &s->recv_mtx);
+                while (s->recv_joining && !tt_process_only_exiter()) tt_cond_wait_look(&s->recv_cv, &s->recv_mtx);
+                if (s->recv_joining) return fail_cleanup((HRESULT)0x80004004u /* E_ABORT */);
                 continue;
             }
             if (s->recv_thread_valid) {
@@ -3781,6 +3818,7 @@ static HRESULT dp4_open_join_wire(DP4Obj *s, const DP4Obj::CachedSession &cs, co
                 s->recv_thread_valid = false;
                 s->recv_joining = true;
                 need_join = true;
+                join_undo.held(s);
             } else {
                 if (s->wake_pipe[0] >= 0) { close(s->wake_pipe[0]); s->wake_pipe[0] = -1; }
                 if (s->wake_pipe[1] >= 0) { close(s->wake_pipe[1]); s->wake_pipe[1] = -1; }
@@ -3815,6 +3853,7 @@ static HRESULT dp4_open_join_wire(DP4Obj *s, const DP4Obj::CachedSession &cs, co
             pthread_join(old_th, nullptr);
             tt::ScopedLock rl(s->recv_mtx);
             s->recv_joining = false;
+            join_undo.end();
             if (!s->recv_thread_valid) s->recv_active.store(false, std::memory_order_release);
             pthread_cond_broadcast(&s->recv_cv);
         }

@@ -674,9 +674,10 @@ HRESULT WINAPI ResolveLink::ResolveShellLink(tt::IUnknown *punk, HWND hwnd, DWOR
     if (!tt_probe_com_slots(punk, {})) return E_INVALIDARG;
     IShellLinkW_ *sl = nullptr;
     HRESULT hr;
+    GUID iid_sl = IID_IShellLinkW_;
     {
         tt::AppCall app;
-        hr = punk->QueryInterface(IID_IShellLinkW_, (void **)&sl);
+        hr = punk->QueryInterface(iid_sl, (void **)&sl);
     }
     if (hr < 0 || !sl) return hr < 0 ? hr : E_NOINTERFACE;
     if (!tt_probe_com_slots(sl, { 19 })) {
@@ -789,7 +790,7 @@ struct LinkBuf {
     static void drop(void *x)
     {
         auto *b = static_cast<LinkBuf *>(x);
-        free(b->data);
+        if (b->data) tt_heap_free(b->data);
         delete b;
     }
 };
@@ -809,8 +810,12 @@ struct LinkReader {
         if (need > lb->cap) {
             size_t ncap = lb->cap ? lb->cap : 512;
             while (ncap < need) ncap = ncap > LIMIT / 2 ? LIMIT : ncap * 2;
-            uint8_t *p = (uint8_t *)realloc(lb->data, ncap);
+            uint8_t *p = (uint8_t *)tt_heap_alloc(ncap, false);
             if (!p) { hr = E_OUTOFMEMORY; return false; }
+            if (lb->data) {
+                if (lb->size) memcpy(p, lb->data, lb->size);
+                tt_heap_free(lb->data);
+            }
             lb->data = p;
             lb->cap = ncap;
         }
@@ -892,7 +897,7 @@ HRESULT WINAPI PersistStream::Save(IStream_ *s, BOOL clear_dirty)
         sz = img.size();
         if (sz > UINT32_MAX) return E_FAIL;
         if (sz) {
-            buf = (uint8_t *)malloc(sz);
+            buf = (uint8_t *)tt_heap_alloc(sz, false);
             if (!buf) return E_OUTOFMEMORY;
             memcpy(buf, img.data(), sz);
         }
@@ -900,11 +905,11 @@ HRESULT WINAPI PersistStream::Save(IStream_ *s, BOOL clear_dirty)
     ULONG put = 0;
     HRESULT hr;
     {
-        tt::UnwindUndo undo_buf(buf, free);
+        tt::UnwindUndo undo_buf(buf, [](void *p) { if (p) tt_heap_free(p); });
         { tt::AppCall app; hr = s->Write(buf, (ULONG)sz, &put); }
         undo_buf.end();
     }
-    free(buf);
+    if (buf) tt_heap_free(buf);
     if (hr < 0) return hr;
     if (put != (ULONG)sz) return (HRESULT)0x8003001D /* STG_E_WRITEFAULT */;
     if (clear_dirty) {

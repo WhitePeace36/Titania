@@ -254,7 +254,8 @@ public:
             if (!tt_probe_com_slots(pmkToLeft, { 8 })) return E_INVALIDARG;
             IClassActivator_fs *act = nullptr;
             HRESULT hr;
-            { tt::AppCall app; hr = pmkToLeft->BindToObject(pbc, nullptr, IID_IClassActivator_fs, (void **)&act); }
+            GUID act_iid = IID_IClassActivator_fs;
+            { tt::AppCall app; hr = pmkToLeft->BindToObject(pbc, nullptr, act_iid, (void **)&act); }
             if (hr < 0) return hr;
             if (!act) return E_FAIL;
             if (!tt_probe_com_slots(act, { 2, 3 })) {
@@ -1409,26 +1410,35 @@ static WINAPI HRESULT tt_SHPropStgCreate(IPropertySetStorage_s32 *psstg, const G
     }
 
     if (hr < 0) return hr;
-    if (stg && puCodePage) {
-        if (!tt_probe_com_slots(stg, { 3 })) {
+    if (stg) {
+        tt::UnwindUndo undo_stg(stg, [](void *x) { tt::com_release_safe(static_cast<IPropertyStorage_s32 *>(x)); });
+        if (puCodePage) {
+            if (!tt_probe_com_slots(stg, { 3 })) {
+                undo_stg.end();
+                tt::com_release_safe(stg);
+                return E_INVALIDARG;
+            }
+            PROPSPEC_s32 spec = { 1 /* PRSPEC_PROPID */, { 1 /* PID_CODEPAGE */ } };
+            PROPVARIANT pv = {};
+            HRESULT rhr;
+            { tt::AppCall app; rhr = stg->ReadMultiple(1, &spec, &pv); }
+            UINT cp = (rhr == S_OK && pv.vt == VT_I2) ? (UINT)(USHORT)pv.boolVal : 1200u /* CP_WINUNICODE */;
+            clear_propvar_fs(&pv);
+            if (!tt_poke(puCodePage, cp)) {
+                undo_stg.end();
+                tt::com_release_safe(stg);
+                return E_INVALIDARG;
+            }
+        }
+        if (!tt_poke(ppstg, stg)) {
+            undo_stg.end();
             tt::com_release_safe(stg);
             return E_INVALIDARG;
         }
-        PROPSPEC_s32 spec = { 1 /* PRSPEC_PROPID */, { 1 /* PID_CODEPAGE */ } };
-        PROPVARIANT pv = {};
-        HRESULT rhr;
-        {
-            tt::UnwindUndo undo_stg(stg, [](void *x) { tt::com_release_safe(static_cast<IPropertyStorage_s32 *>(x)); });
-            { tt::AppCall app; rhr = stg->ReadMultiple(1, &spec, &pv); }
-            if (rhr == S_OK && pv.vt == VT_I2)
-                *puCodePage = (UINT)(USHORT)pv.boolVal;
-            else
-                *puCodePage = 1200; /* CP_WINUNICODE */
-            clear_propvar_fs(&pv);
-            undo_stg.end();
-        }
+        undo_stg.end();
+    } else if (!tt_poke(ppstg, stg)) {
+        return E_INVALIDARG;
     }
-    *ppstg = stg;
     return hr;
 }
 
@@ -1453,8 +1463,8 @@ static WINAPI HRESULT tt_SHPropStgReadMultiple(IPropertyStorage_s32 *pps, UINT u
     }
     if (cpspec > 0) {
         size_t vbytes = 0;
-        if (tt::checked_mul((size_t)cpspec, sizeof(PROPVARIANT), &vbytes) && tt_mem_writable(rgvar, vbytes))
-            memset(rgvar, 0, vbytes);
+        if (tt::checked_mul((size_t)cpspec, sizeof(PROPVARIANT), &vbytes))
+            tt_poke_zero(rgvar, vbytes);
     }
     { tt::AppCall app; hr = pps->ReadMultiple(cpspec, rgpspec, rgvar); }
     return hr;
@@ -1480,7 +1490,7 @@ static WINAPI HRESULT tt_SHPropStgWriteMultiple(IPropertyStorage_s32 *pps, UINT 
         if (rhr == S_OK && pv.vt == VT_I2)
             cp = (UINT)(USHORT)pv.boolVal;
         clear_propvar_fs(&pv);
-        if (puCodePage) *puCodePage = cp;
+        if (puCodePage && !tt_poke(puCodePage, cp)) return E_INVALIDARG;
     }
     { tt::AppCall app; hr = pps->WriteMultiple(cpspec, rgpspec, rgvar, propidNameFirst); }
     return hr;

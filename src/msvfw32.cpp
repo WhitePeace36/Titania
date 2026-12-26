@@ -2540,27 +2540,37 @@ static WINAPI BOOL tt_ICInfo(DWORD fccType, DWORD fccHandler, ICINFO_ *lpicinfo)
             LRESULT r = 0;
             { tt::AppCall app; r = it.fn(0, nullptr, ICM_GETINFO_, (LPARAM)lpicinfo, (LPARAM)sizeof(*lpicinfo)); }
             if (r <= 0) return FALSE;
-            if (!lpicinfo->fccType) lpicinfo->fccType = it.match_type;
-            if (!lpicinfo->fccHandler) lpicinfo->fccHandler = it.match_handler;
+            uint32_t ft_cur = 0, fh_cur = 0;
+            if (!tt_peek_u32(&lpicinfo->fccType, &ft_cur)) return FALSE;
+            if (!ft_cur && !tt_poke(&lpicinfo->fccType, it.match_type)) return FALSE;
+            if (!tt_peek_u32(&lpicinfo->fccHandler, &fh_cur)) return FALSE;
+            if (!fh_cur && !tt_poke(&lpicinfo->fccHandler, it.match_handler)) return FALSE;
             return TRUE;
         }
         *lpicinfo = it.info;
         return TRUE;
     };
 
+    InfoItem chosen{};
+    bool found = false;
     if (by_index) {
         DWORD idx = 0;
         for (const auto &s : snap) {
             if (!s.enumerable) continue;
-            if (idx++ == fccHandler) return emit_item(s);
+            if (idx++ == fccHandler) { chosen = s; found = true; break; }
         }
-        return FALSE;
+        snap.clear();
+        snap.shrink_to_fit();
+        return found ? emit_item(chosen) : FALSE;
     }
 
     DWORD fh = fourcc_lower(fccHandler);
     for (const auto &s : snap) {
-        if (s.match_handler == fh) return emit_item(s);
+        if (s.match_handler == fh) { chosen = s; found = true; break; }
     }
+    snap.clear();
+    snap.shrink_to_fit();
+    if (found) return emit_item(chosen);
 
     /* Check registry / system.ini Drivers32 for direct FourCC lookup */
     std::u16string path;
@@ -3376,8 +3386,6 @@ static BOOL drawdib_begin_locked(DrawDibState *dd, HDC hdc, int dxDst, int dyDst
     if (dyDst == -1) dyDst = dySrc;
     if (dxSrc < 0 || dySrc < 0 || dxDst < 0 || dyDst < 0) return FALSE;
 
-    std::vector<uint8_t> new_bi_in(bi_snap.begin(), bi_snap.begin() + (ptrdiff_t)in_hdr_sz);
-
     std::vector<uint8_t> new_bi_out;
     HANDLE new_hic = nullptr;
     bool new_hic_begun = false;
@@ -3386,7 +3394,7 @@ static BOOL drawdib_begin_locked(DrawDibState *dd, HDC hdc, int dxDst, int dyDst
     if (lpbi->biCompression == BI_RGB_ || lpbi->biCompression == BI_BITFIELDS_) {
         size_t img_bytes = 0;
         if (!dib_image_bytes(lpbi, &img_bytes)) return FALSE;
-        new_bi_out = new_bi_in;
+        new_bi_out.assign(bi_snap.begin(), bi_snap.begin() + (ptrdiff_t)in_hdr_sz);
         if (lpbi->biBitCount <= 8) new_pal = create_palette_from_dib(lpbi);
     } else {
         /* a codec whose only output has 8 bits writes its colours too (bug: behind a bare header on our stack) */
@@ -3413,6 +3421,8 @@ static BOOL drawdib_begin_locked(DrawDibState *dd, HDC hdc, int dxDst, int dyDst
         new_bi_out.assign(out_raw, out_raw + copy_n);
         hic_refs.give(new_hic);
     }
+
+    std::vector<uint8_t> new_bi_in(bi_snap.begin(), bi_snap.begin() + (ptrdiff_t)in_hdr_sz);
 
     *out_old_hic = dd->hic;
     *out_old_hic_begun = dd->hic_begun;

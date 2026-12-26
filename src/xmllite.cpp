@@ -1352,8 +1352,9 @@ public:
             obj->AddRef();
             refs.hold(obj, [](void *p) { static_cast<XmlReaderInputObj *>(p)->Release(); });
             IStream_xl *stm = nullptr;
+            GUID iid_stm = IID_IStream_xl;
             HRESULT shr;
-            { tt::AppCall app; shr = inner->QueryInterface(IID_IStream_xl, (void **)&stm); }
+            { tt::AppCall app; shr = inner->QueryInterface(iid_stm, (void **)&stm); }
             ISequentialStream_xl *new_stm = nullptr;
             if (SUCCEEDED(shr) && stm) {
                 if (!tt_probe_com_iface(stm, 4, true)) {
@@ -1363,7 +1364,8 @@ public:
                 }
                 new_stm = stm;
             } else {
-                { tt::AppCall app; shr = inner->QueryInterface(IID_ISequentialStream_xl, (void **)&new_stm); }
+                GUID iid_seq = IID_ISequentialStream_xl;
+                { tt::AppCall app; shr = inner->QueryInterface(iid_seq, (void **)&new_stm); }
                 if (SUCCEEDED(shr) && new_stm) {
                     if (!tt_probe_com_iface(new_stm, 4, true)) {
                         if (tt_probe_com_iface(new_stm, 3, true)) { tt::AppCall app; new_stm->Release(); }
@@ -1388,16 +1390,18 @@ public:
 
         /* Probe IID_IXmlReaderInput on foreign inputs for Win11 QI-order parity without downcasting. */
         tt::IUnknown *ri = nullptr;
+        GUID iid_ri = IID_IXmlReaderInput_;
         HRESULT qhr;
-        { tt::AppCall app; qhr = input->QueryInterface(IID_IXmlReaderInput_, (void **)&ri); }
+        { tt::AppCall app; qhr = input->QueryInterface(iid_ri, (void **)&ri); }
         if (SUCCEEDED(qhr) && ri && !XmlReaderInputObj::is_live(ri) && tt_probe_com_iface(ri, 3, true)) {
             tt::AppCall app;
             ri->Release();
         }
 
         IStream_xl *stm = nullptr;
+        GUID iid_stm = IID_IStream_xl;
         HRESULT shr;
-        { tt::AppCall app; shr = input->QueryInterface(IID_IStream_xl, (void **)&stm); }
+        { tt::AppCall app; shr = input->QueryInterface(iid_stm, (void **)&stm); }
         ISequentialStream_xl *new_stm = nullptr;
         if (SUCCEEDED(shr) && stm) {
             if (!tt_probe_com_iface(stm, 4, true)) {
@@ -1407,7 +1411,8 @@ public:
             }
             new_stm = stm;
         } else {
-            { tt::AppCall app; shr = input->QueryInterface(IID_ISequentialStream_xl, (void **)&new_stm); }
+            GUID iid_seq = IID_ISequentialStream_xl;
+            { tt::AppCall app; shr = input->QueryInterface(iid_seq, (void **)&new_stm); }
             if (SUCCEEDED(shr) && new_stm) {
                 if (!tt_probe_com_iface(new_stm, 4, true)) {
                     if (tt_probe_com_iface(new_stm, 3, true)) { tt::AppCall app; new_stm->Release(); }
@@ -2725,8 +2730,9 @@ public:
             obj->AddRef();
             refs.hold(obj, [](void *p) { static_cast<XmlWriterOutputObj *>(p)->Release(); });
             IStream_xl *stm = nullptr;
+            GUID iid_stm = IID_IStream_xl;
             HRESULT shr;
-            { tt::AppCall app; shr = inner->QueryInterface(IID_IStream_xl, (void **)&stm); }
+            { tt::AppCall app; shr = inner->QueryInterface(iid_stm, (void **)&stm); }
             ISequentialStream_xl *new_stm = nullptr;
             if (SUCCEEDED(shr) && stm) {
                 if (!tt_probe_com_slots(stm, {4})) {
@@ -2736,7 +2742,8 @@ public:
                 }
                 new_stm = stm;
             } else {
-                { tt::AppCall app; shr = inner->QueryInterface(IID_ISequentialStream_xl, (void **)&new_stm); }
+                GUID iid_seq = IID_ISequentialStream_xl;
+                { tt::AppCall app; shr = inner->QueryInterface(iid_seq, (void **)&new_stm); }
                 if (SUCCEEDED(shr) && new_stm) {
                     if (!tt_probe_com_slots(new_stm, {4})) {
                         if (tt_probe_com_iface(new_stm, 3, true)) { tt::AppCall app; new_stm->Release(); }
@@ -2756,16 +2763,18 @@ public:
 
         /* Probe IID_IXmlWriterOutput on foreign outputs without downcasting or releasing spoofed live refs. */
         tt::IUnknown *wo = nullptr;
+        GUID iid_wo = IID_IXmlWriterOutput_;
         HRESULT qhr;
-        { tt::AppCall app; qhr = pOutput->QueryInterface(IID_IXmlWriterOutput_, (void **)&wo); }
+        { tt::AppCall app; qhr = pOutput->QueryInterface(iid_wo, (void **)&wo); }
         if (SUCCEEDED(qhr) && wo && !XmlWriterOutputObj::is_live(wo) && tt_probe_com_iface(wo, 3, true)) {
             tt::AppCall app;
             wo->Release();
         }
 
         IStream_xl *stm = nullptr;
+        GUID iid_stm = IID_IStream_xl;
         HRESULT shr;
-        { tt::AppCall app; shr = pOutput->QueryInterface(IID_IStream_xl, (void **)&stm); }
+        { tt::AppCall app; shr = pOutput->QueryInterface(iid_stm, (void **)&stm); }
         ISequentialStream_xl *new_stm = nullptr;
         if (SUCCEEDED(shr) && stm) {
             if (!tt_probe_com_slots(stm, {4})) {
@@ -2774,7 +2783,8 @@ public:
             }
             new_stm = stm;
         } else {
-            { tt::AppCall app; shr = pOutput->QueryInterface(IID_ISequentialStream_xl, (void **)&new_stm); }
+            GUID iid_seq = IID_ISequentialStream_xl;
+            { tt::AppCall app; shr = pOutput->QueryInterface(iid_seq, (void **)&new_stm); }
             if (SUCCEEDED(shr) && new_stm) {
                 if (!tt_probe_com_slots(new_stm, {4})) {
                     if (tt_probe_com_iface(new_stm, 3, true)) { tt::AppCall app; new_stm->Release(); }

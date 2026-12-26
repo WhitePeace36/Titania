@@ -5445,16 +5445,20 @@ public:
         static EnumShellItemsImpl *create(const std::vector<IShellItem_ *> &src, size_t pos = 0)
         {
             tt::CallRefs refs;
-            std::vector<IShellItem_ *> copy;
-            copy.reserve(src.size());
+            auto *copy = new (std::nothrow) std::vector<IShellItem_ *>();
+            if (!copy) return nullptr;
+            tt::UnwindUndo copy_undo(copy, [](void *p) { delete static_cast<std::vector<IShellItem_ *> *>(p); });
+            copy->reserve(src.size());
             for (IShellItem_ *it : src) {
                 if (it && guest_com_ok(it, 3)) {
                     guest_addref(it);
                     refs.hold(it, guest_release_cb);
-                    copy.push_back(it);
+                    copy->push_back(it);
                 }
             }
-            auto *en = new (std::nothrow) EnumShellItemsImpl(std::move(copy), pos);
+            auto *en = new (std::nothrow) EnumShellItemsImpl(std::move(*copy), pos);
+            copy_undo.end();
+            delete copy;
             if (!en) return nullptr;
             for (IShellItem_ *it : en->items_) refs.give(it);
             return en;
@@ -5556,6 +5560,7 @@ public:
         static constexpr GUID kBHID_EnumItems = { 0x94f60519, 0x2850, 0x4924, { 0xaa, 0x5a, 0xd1, 0x5e, 0x84, 0x86, 0x80, 0x39 } };
         static constexpr GUID kBHID_PropertyStore = { 0x0384e1a4, 0x1523, 0x439c, { 0xa4, 0xc8, 0xab, 0x91, 0x10, 0x52, 0xf5, 0x86 } };
         if (bid == kBHID_EnumItems) {
+            SelfPin self_pin(this);
             auto *en = EnumShellItemsImpl::create(items_);
             if (!en) return E_OUTOFMEMORY;
             HRESULT hr = en->QueryInterface(rid, ppv);
@@ -5592,16 +5597,27 @@ public:
     {
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (i >= items_.size()) return E_INVALIDARG;
-        if (!guest_com_ok(items_[i], 3)) return E_POINTER;
-        guest_addref(items_[i]);
-        *out = items_[i];
+        IShellItem_ *it = items_[i];
+        if (!guest_com_ok(it, 3)) return E_POINTER;
+        SelfPin self_pin(this);
+        guest_addref(it);
+        if (!tt_poke(out, it)) {
+            guest_release(it);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI EnumItems(void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
-        *out = EnumShellItemsImpl::create(items_);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        SelfPin self_pin(this);
+        auto *en = EnumShellItemsImpl::create(items_);
+        if (!en) return E_OUTOFMEMORY;
+        if (!tt_poke(out, static_cast<void *>(en))) {
+            en->Release();
+            return E_POINTER;
+        }
+        return S_OK;
     }
 };
 
@@ -5639,7 +5655,7 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
                 tt::AppCall app;
                 hr = dh->OnDragEnter(nullptr, nullptr, TRUE, grfKeyState, pdwEffect);
             } else {
-                *pdwEffect = 0;
+                if (!tt_poke(pdwEffect, (DWORD)0)) return E_POINTER;
             }
             return hr;
         }
@@ -5653,7 +5669,7 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
                 tt::AppCall app;
                 hr = dh->OnDragOver(nullptr, nullptr, grfKeyState, pdwEffect);
             } else {
-                *pdwEffect = 0;
+                if (!tt_poke(pdwEffect, (DWORD)0)) return E_POINTER;
             }
             return hr;
         }
@@ -5678,7 +5694,7 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
                 tt::AppCall app;
                 hr = dh->OnDrop(nullptr, nullptr, 0, grfKeyState, pdwEffect);
             } else {
-                *pdwEffect = 0;
+                if (!tt_poke(pdwEffect, (DWORD)0)) return E_POINTER;
             }
             return hr;
         }
@@ -14807,23 +14823,51 @@ class VirtualShellFolderImpl final : public IShellFolder2_vsf {
             if (!pPropBag) return E_INVALIDARG;
             if (!guest_com_ok(pPropBag, 4)) return E_POINTER;
             SelfPin self_pin(owner_);
-            VARIANT *vp = static_cast<VARIANT *>(tt_heap_alloc(sizeof(VARIANT), true));
-            if (!vp) return E_OUTOFMEMORY;
-            vp->vt = 8 /* VT_BSTR */;
-            auto vp_drop = [](void *p) {
-                VARIANT *v = static_cast<VARIANT *>(p);
-                VARIANT local = *v;
-                tt_heap_free(v);
+            struct LoadStage {
+                VARIANT v;
+                WCHAR target[7];
+                GUID iid_sf;
+            };
+            auto *st = static_cast<LoadStage *>(tt_heap_alloc(sizeof(LoadStage), true));
+            if (!st) return E_OUTOFMEMORY;
+            st->v.vt = 8 /* VT_BSTR */;
+            static const WCHAR kTarget[] = { 'T','a','r','g','e','t',0 };
+            memcpy(st->target, kTarget, sizeof(kTarget));
+            st->iid_sf = IID_IShellFolder_;
+            auto st_drop = [](void *p) {
+                auto *s = static_cast<LoadStage *>(p);
+                VARIANT local = s->v;
+                tt_heap_free(s);
                 tt::AppCall app;
                 tt_VariantClear(&local);
             };
-            tt::UnwindUndo vp_undo(vp, vp_drop);
-            static const WCHAR kTarget[] = { 'T','a','r','g','e','t',0 };
+            tt::UnwindUndo st_undo(st, st_drop);
             HRESULT hr;
-            { tt::AppCall app; hr = pPropBag->Read(kTarget, vp, pErrorLog); }
-            if (hr >= 0 && vp->vt == 8 && vp->bstrVal) {
-                std::u16string path;
-                if (tt_read_guest_wstr(vp->bstrVal, path)) {
+            { tt::AppCall app; hr = pPropBag->Read(st->target, &st->v, pErrorLog); }
+            HRESULT ret = S_OK;
+            if (hr >= 0 && st->v.vt == 8 && st->v.bstrVal) {
+                WCHAR *gpath = nullptr;
+                size_t plen = 0;
+                bool read_ok = false;
+                {
+                    std::u16string tmp_path;
+                    if (tt_read_guest_wstr(st->v.bstrVal, tmp_path)) {
+                        read_ok = true;
+                        plen = tmp_path.size();
+                        size_t bytes = 0;
+                        if (tt::checked_mul(plen + 1u, sizeof(WCHAR), &bytes)) {
+                            gpath = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+                            if (gpath) {
+                                if (plen) memcpy(gpath, tmp_path.data(), plen * sizeof(WCHAR));
+                                gpath[plen] = 0;
+                            }
+                        }
+                    }
+                }
+                if (read_ok && !gpath) {
+                    ret = E_OUTOFMEMORY;
+                } else if (gpath) {
+                    tt::UnwindUndo gpath_undo(gpath, tt_heap_free);
                     IShellFolder_ *tsf = nullptr;
                     GuestRef tsf_g;
                     auto sgdf = lookup_api<HRESULT (WINAPI *)(void **)>("shell32", "SHGetDesktopFolder");
@@ -14833,11 +14877,11 @@ class VirtualShellFolderImpl final : public IShellFolder2_vsf {
                         void *pidl = nullptr;
                         HRESULT phr = E_FAIL;
                         if (tt_probe_com_slots(desk, { 3, 5 })) {
-                            { tt::AppCall app; phr = desk->ParseDisplayName(nullptr, nullptr, (WCHAR *)path.c_str(), nullptr, &pidl, nullptr); }
+                            { tt::AppCall app; phr = desk->ParseDisplayName(nullptr, nullptr, gpath, nullptr, &pidl, nullptr); }
                             if (phr == S_OK && pidl) {
                                 PidlGuard pidl_g(pidl);
                                 HRESULT bhr;
-                                { tt::AppCall app; bhr = desk->BindToObject(pidl, nullptr, IID_IShellFolder_, (void **)&tsf); }
+                                { tt::AppCall app; bhr = desk->BindToObject(pidl, nullptr, st->iid_sf, (void **)&tsf); }
                                 if (bhr >= 0 && tsf) tsf_g.reset(tsf);
                                 else tsf = nullptr;
                             }
@@ -14846,17 +14890,20 @@ class VirtualShellFolderImpl final : public IShellFolder2_vsf {
                     if (tsf && !guest_com_ok(tsf, 3)) { tsf_g.reset(nullptr); tsf = nullptr; }
                     ComBox *nb = tsf ? new (std::nothrow) ComBox(tsf) : nullptr;
                     if (nb) tsf_g.release();
+                    std::u16string path_copy(reinterpret_cast<const char16_t *>(gpath), plen);
+                    gpath_undo.end();
+                    tt_heap_free(gpath);
                     pthread_mutex_lock(&owner_->mu_);
-                    owner_->target_path_ = std::move(path);
+                    owner_->target_path_ = std::move(path_copy);
                     ComBox *old = owner_->target_sf_box_;
                     owner_->target_sf_box_ = nb;
                     pthread_mutex_unlock(&owner_->mu_);
                     if (old) old->unpin();
                 }
             }
-            vp_undo.end();
-            vp_drop(vp);
-            return S_OK;
+            st_undo.end();
+            st_drop(st);
+            return ret;
         }
         HRESULT WINAPI Save(IPropertyBag_vsf *, BOOL, BOOL) override { return S_OK; }
     };
@@ -15042,7 +15089,7 @@ public:
             return tsf->GetAttributesOf(n, apidl, rgf);
         }
         if (!tt_probe_write_obj(rgf)) return E_POINTER;
-        *rgf = 0;
+        if (!tt_poke(rgf, (ULONG)0)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetUIObjectOf(HWND hwnd, UINT n, const void **apidl, const GUID &riid, UINT *res, void **ppv) override
