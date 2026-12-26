@@ -3725,11 +3725,13 @@ public:
                 if (app_box) app_box->retain();
             }
         }
+        tt::CallRefs refs;
+        if (read_hr >= 0) {
+            refs.hold(r.smp);
+            if (app_box) refs.hold(app_box, [](void *x) { static_cast<AllocBox *>(x)->release(); });
+        }
         if (set_sout && stream_out && !tt_poke_copy(stream_out, &stream, sizeof(*stream_out))) return E_POINTER;
         if (read_hr < 0) return read_hr;
-        tt::CallRefs refs;
-        refs.hold(r.smp);
-        if (app_box) refs.hold(app_box, [](void *x) { static_cast<AllocBox *>(x)->release(); });
         IWMReaderAllocatorEx_ *app = app_box ? app_box->p : nullptr;
         Allocator a{ alloc, app };
         INSSBuffer_ *out_buf = nullptr;

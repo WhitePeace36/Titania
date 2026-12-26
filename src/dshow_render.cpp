@@ -5237,12 +5237,14 @@ public:
                     if (ds) { r_->ds_inflight_++; ds_undo.held(r_); }
                 }
                 if (!ds) return VFW_E_NOT_CONNECTED;
-                if (tt_probe_com_slots(ds, { 1 }, false)) { tt::AppCall app; ds->AddRef(); }
+                bool ok = tt_probe_com_slots(ds, { 1 }, false);
+                if (ok) { tt::AppCall app; ds->AddRef(); }
                 {
                     tt::ScopedLock l(r_->dev_lock_);
                     ds_undo.end();
                     if (--r_->ds_inflight_ == 0) pthread_cond_broadcast(&r_->ds_inflight_cv_);
                 }
+                if (!ok) return E_FAIL;
             }
             if (!tt_poke(pp, (void *)ds)) { tt::com_release_safe(ds); return E_POINTER; }
             return S_OK;
@@ -5269,12 +5271,14 @@ public:
                     if (buf) { r_->ds_inflight_++; ds_undo.held(r_); }
                 }
                 if (!buf) return VFW_E_NOT_CONNECTED;
-                if (tt_probe_com_slots(buf, { 1 }, false)) { tt::AppCall app; buf->AddRef(); }
+                bool ok = tt_probe_com_slots(buf, { 1 }, false);
+                if (ok) { tt::AppCall app; buf->AddRef(); }
                 {
                     tt::ScopedLock l(r_->dev_lock_);
                     ds_undo.end();
                     if (--r_->ds_inflight_ == 0) pthread_cond_broadcast(&r_->ds_inflight_cv_);
                 }
+                if (!ok) return E_FAIL;
             }
             if (!tt_poke(pp, (void *)buf)) { tt::com_release_safe(buf); return E_POINTER; }
             return S_OK;

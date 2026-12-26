@@ -706,7 +706,6 @@ class StreamByteStream final : public tt::Com<StreamByteStream, IMFByteStream_> 
      * (Begin)Read calls read the same bytes twice. Recursive like Windows' critical section. Taken before lock_. */
     pthread_mutex_t io_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     IStream_ *s_;
-    static inline void *own_vtbl_;
     QWORD pos_ = 0;
     bool closed_ = false;
     bool is_closed() const { return __atomic_load_n(&closed_, __ATOMIC_ACQUIRE); }
@@ -758,7 +757,6 @@ class StreamByteStream final : public tt::Com<StreamByteStream, IMFByteStream_> 
 public:
     explicit StreamByteStream(IStream_ *s) : s_(s)
     {
-        __atomic_store_n(&own_vtbl_, *(void **)static_cast<IMFByteStream_ *>(this), __ATOMIC_RELEASE);
         tt::ScopedLock l(g_sbs_live_lock);
         g_live_stream_bs.insert(static_cast<const IMFByteStream_ *>(this));
     }
@@ -1685,7 +1683,7 @@ public:
         return S_OK;
     }
     HRESULT WINAPI RequestSample(tt::IUnknown *token) override;
-    void shutdown() { queue_->Shutdown(); }
+    void shutdown() { shutdown_queue(); }
 };
 
 class MediaSource final : public EventGen<MediaSource, IOrigin> {
@@ -2078,7 +2076,6 @@ public:
         if (old) { tt::AppCall app; old->Release(); }
         return S_OK;
     }
-    HRESULT WINAPI GetEvent(DWORD flags, IMFMediaEvent_ **ev) override { return queue_->GetEvent(flags, ev); }
     HRESULT WINAPI GetCharacteristics(DWORD *caps) override
     {
         if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
@@ -2253,7 +2250,7 @@ public:
             tt::UnwindLock l(lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
             state_ = SHUTDOWN;
-            queue_->Shutdown();
+            shutdown_queue();
             for (auto *s : streams_) {
                 s->clear();
                 s->shutdown();

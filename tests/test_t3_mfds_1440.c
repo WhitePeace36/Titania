@@ -86,6 +86,10 @@ static const GUID T_IID_IWMWriter            = { 0x96406bd4, 0x2b2b, 0x11d3, { 0
 static const GUID T_IID_IWMWriterFileSink    = { 0x96406be5, 0x2b2b, 0x11d3, { 0xb3,0x6b,0x00,0xc0,0x4f,0x61,0x08,0xff } };
 static const GUID T_GUID_NULL                = { 0, 0, 0, { 0,0,0,0,0,0,0,0 } };
 static const GUID T_CLSID_CResampler         = { 0xf447b69e, 0x1884, 0x4a7e, { 0x80,0x55,0x34,0x6f,0x74,0xd6,0xed,0xb3 } };
+static const GUID T_CLSID_AsyncReader        = { 0xe436ebb5, 0x524f, 0x11ce, { 0x9f,0x53,0x00,0x20,0xaf,0x0b,0xa7,0x70 } };
+static const GUID T_CLSID_TtFFmpegSplitter   = { 0x7d1d4b62, 0x3c6e, 0x4f0a, { 0x9b,0x51,0x0e,0x2f,0x6a,0x77,0x42,0x01 } };
+static const GUID T_IID_IAMDirectSound       = { 0x546f4260, 0xd53e, 0x11cf, { 0xb3,0xf0,0x00,0xaa,0x00,0x37,0x61,0xc5 } };
+static const GUID T_IID_IMFSampleGrabberCb2  = { 0xca86aa50, 0xc46e, 0x429e, { 0xab,0x27,0x16,0xd6,0xac,0x68,0x44,0xcb } };
 
 /* Minimal IAMMultiMediaStream / IDirectDrawMediaStream / IFilterInfo / WMVCore vtables */
 typedef struct T_IAMMultiMediaStream T_IAMMultiMediaStream;
@@ -788,6 +792,325 @@ static void test_sib_h15p6_24_mft_null_lock(void)
     IMFTransform_Release(mft);
 }
 
+/* ==================================================================
+ * 6. Review follow-up pins:
+ *    - create_grabber ActivateObject SEH unwind (no type/cb ref leak)
+ *    - SplitFilter::Run self_pin across Commit() re-entrant Release
+ *    - IAMDirectSound GetDirectSoundInterface/GetSecondaryBufferInterface
+ * ================================================================== */
+typedef struct {
+    IMFSampleGrabberSinkCallback iface;
+    volatile LONG ref;
+    int raise_qi_cb2;
+} SehGrabCb;
+static HRESULT WINAPI sgc_qi(IMFSampleGrabberSinkCallback *t, REFIID r, void **o)
+{
+    SehGrabCb *c = (SehGrabCb *)t;
+    if (c->raise_qi_cb2 && IsEqualIID(r, &T_IID_IMFSampleGrabberCb2))
+        RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IMFClockStateSink) ||
+        IsEqualIID(r, &IID_IMFSampleGrabberSinkCallback)) {
+        *o = t; InterlockedIncrement(&c->ref); return S_OK;
+    }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI sgc_addref(IMFSampleGrabberSinkCallback *t) { return (ULONG)InterlockedIncrement(&((SehGrabCb *)t)->ref); }
+static ULONG WINAPI sgc_release(IMFSampleGrabberSinkCallback *t) { return (ULONG)InterlockedDecrement(&((SehGrabCb *)t)->ref); }
+static HRESULT WINAPI sgc_cs1(IMFSampleGrabberSinkCallback *t, MFTIME a, LONGLONG b) { (void)t; (void)a; (void)b; return S_OK; }
+static HRESULT WINAPI sgc_cs2(IMFSampleGrabberSinkCallback *t, MFTIME a) { (void)t; (void)a; return S_OK; }
+static HRESULT WINAPI sgc_cs3(IMFSampleGrabberSinkCallback *t, MFTIME a, float b) { (void)t; (void)a; (void)b; return S_OK; }
+static HRESULT WINAPI sgc_setclk(IMFSampleGrabberSinkCallback *t, IMFPresentationClock *c) { (void)t; (void)c; return S_OK; }
+static HRESULT WINAPI sgc_proc(IMFSampleGrabberSinkCallback *t, REFGUID g, DWORD f, LONGLONG ts, LONGLONG d, const BYTE *b, DWORD sz)
+{ (void)t; (void)g; (void)f; (void)ts; (void)d; (void)b; (void)sz; return S_OK; }
+static HRESULT WINAPI sgc_shut(IMFSampleGrabberSinkCallback *t) { (void)t; return S_OK; }
+static IMFSampleGrabberSinkCallbackVtbl g_sgc_vtbl = {
+    sgc_qi, sgc_addref, sgc_release, sgc_cs1, sgc_cs2, sgc_cs2, sgc_cs2, sgc_cs3, sgc_setclk, sgc_proc, sgc_shut
+};
+
+typedef struct {
+    IMemAllocator alloc;
+    IPin pin;
+    IMemInputPin mip;
+    volatile LONG ref;
+    IBaseFilter *drop_target;
+} DropCommitPin;
+
+static DropCommitPin *dcp_from_pin(IPin *p) { return (DropCommitPin *)((BYTE *)p - offsetof(DropCommitPin, pin)); }
+static DropCommitPin *dcp_from_mip(IMemInputPin *m) { return (DropCommitPin *)((BYTE *)m - offsetof(DropCommitPin, mip)); }
+
+static HRESULT WINAPI dcp_a_qi(IMemAllocator *t, REFIID r, void **o)
+{
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IMemAllocator)) { *o = t; InterlockedIncrement(&((DropCommitPin *)t)->ref); return S_OK; }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI dcp_a_addref(IMemAllocator *t) { return (ULONG)InterlockedIncrement(&((DropCommitPin *)t)->ref); }
+static ULONG WINAPI dcp_a_release(IMemAllocator *t) { return (ULONG)InterlockedDecrement(&((DropCommitPin *)t)->ref); }
+static HRESULT WINAPI dcp_a_setprop(IMemAllocator *t, ALLOCATOR_PROPERTIES *req, ALLOCATOR_PROPERTIES *act)
+{ (void)t; if (act && req) *act = *req; return S_OK; }
+static HRESULT WINAPI dcp_a_getprop(IMemAllocator *t, ALLOCATOR_PROPERTIES *p) { (void)t; if (p) memset(p, 0, sizeof(*p)); return S_OK; }
+static HRESULT WINAPI dcp_a_commit(IMemAllocator *t)
+{
+    DropCommitPin *d = (DropCommitPin *)t;
+    if (d->drop_target) {
+        IBaseFilter *f = d->drop_target;
+        d->drop_target = NULL;
+        IBaseFilter_Release(f);   /* drops caller's last ref to Splitter during Splitter::Run -> Pause -> Commit! */
+    }
+    return E_FAIL;
+}
+static HRESULT WINAPI dcp_a_decommit(IMemAllocator *t) { (void)t; return S_OK; }
+static HRESULT WINAPI dcp_a_getbuf(IMemAllocator *t, IMediaSample **s, REFERENCE_TIME *a, REFERENCE_TIME *b, DWORD f)
+{ (void)t; (void)s; (void)a; (void)b; (void)f; return E_FAIL; }
+static HRESULT WINAPI dcp_a_relbuf(IMemAllocator *t, IMediaSample *s) { (void)t; (void)s; return S_OK; }
+static IMemAllocatorVtbl g_dcp_alloc_vtbl = {
+    dcp_a_qi, dcp_a_addref, dcp_a_release, dcp_a_setprop, dcp_a_getprop, dcp_a_commit, dcp_a_decommit, dcp_a_getbuf, dcp_a_relbuf
+};
+
+static HRESULT WINAPI dcp_p_qi(IPin *t, REFIID r, void **o)
+{
+    DropCommitPin *d = dcp_from_pin(t);
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IPin)) { *o = &d->pin; InterlockedIncrement(&d->ref); return S_OK; }
+    if (IsEqualIID(r, &IID_IMemInputPin)) { *o = &d->mip; InterlockedIncrement(&d->ref); return S_OK; }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI dcp_p_addref(IPin *t) { return (ULONG)InterlockedIncrement(&dcp_from_pin(t)->ref); }
+static ULONG WINAPI dcp_p_release(IPin *t) { return (ULONG)InterlockedDecrement(&dcp_from_pin(t)->ref); }
+static HRESULT WINAPI dcp_p_conn(IPin *t, IPin *p, const AM_MEDIA_TYPE *m) { (void)t; (void)p; (void)m; return E_NOTIMPL; }
+static HRESULT WINAPI dcp_p_rconn(IPin *t, IPin *p, const AM_MEDIA_TYPE *m) { (void)t; (void)p; (void)m; return S_OK; }
+static HRESULT WINAPI dcp_p_disc(IPin *t) { (void)t; return S_OK; }
+static HRESULT WINAPI dcp_p_cto(IPin *t, IPin **p) { (void)t; *p = NULL; return VFW_E_NOT_CONNECTED; }
+static HRESULT WINAPI dcp_p_cmt(IPin *t, AM_MEDIA_TYPE *m) { (void)t; (void)m; return VFW_E_NOT_CONNECTED; }
+static HRESULT WINAPI dcp_p_qinfo(IPin *t, PIN_INFO *i) { (void)t; memset(i, 0, sizeof(*i)); i->dir = PINDIR_INPUT; return S_OK; }
+static HRESULT WINAPI dcp_p_qdir(IPin *t, PIN_DIRECTION *d) { (void)t; *d = PINDIR_INPUT; return S_OK; }
+static HRESULT WINAPI dcp_p_qid(IPin *t, LPWSTR *id) { (void)t; *id = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI dcp_p_qa(IPin *t, const AM_MEDIA_TYPE *m) { (void)t; (void)m; return S_OK; }
+static HRESULT WINAPI dcp_p_emt(IPin *t, IEnumMediaTypes **e) { (void)t; *e = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI dcp_p_qic(IPin *t, IPin **p, ULONG *n) { (void)t; (void)p; (void)n; return E_NOTIMPL; }
+static HRESULT WINAPI dcp_p_eos(IPin *t) { (void)t; return S_OK; }
+static HRESULT WINAPI dcp_p_bf(IPin *t) { (void)t; return S_OK; }
+static HRESULT WINAPI dcp_p_ef(IPin *t) { (void)t; return S_OK; }
+static HRESULT WINAPI dcp_p_ns(IPin *t, REFERENCE_TIME a, REFERENCE_TIME b, double r) { (void)t; (void)a; (void)b; (void)r; return S_OK; }
+static IPinVtbl g_dcp_pin_vtbl = {
+    dcp_p_qi, dcp_p_addref, dcp_p_release, dcp_p_conn, dcp_p_rconn, dcp_p_disc, dcp_p_cto,
+    dcp_p_cmt, dcp_p_qinfo, dcp_p_qdir, dcp_p_qid, dcp_p_qa, dcp_p_emt, dcp_p_qic,
+    dcp_p_eos, dcp_p_bf, dcp_p_ef, dcp_p_ns
+};
+
+static HRESULT WINAPI dcp_m_qi(IMemInputPin *t, REFIID r, void **o) { return dcp_p_qi(&dcp_from_mip(t)->pin, r, o); }
+static ULONG WINAPI dcp_m_addref(IMemInputPin *t) { return (ULONG)InterlockedIncrement(&dcp_from_mip(t)->ref); }
+static ULONG WINAPI dcp_m_release(IMemInputPin *t) { return (ULONG)InterlockedDecrement(&dcp_from_mip(t)->ref); }
+static HRESULT WINAPI dcp_m_geta(IMemInputPin *t, IMemAllocator **a)
+{
+    DropCommitPin *d = dcp_from_mip(t);
+    *a = &d->alloc;
+    InterlockedIncrement(&d->ref);
+    return S_OK;
+}
+static HRESULT WINAPI dcp_m_notifa(IMemInputPin *t, IMemAllocator *a, BOOL ro) { (void)t; (void)a; (void)ro; return S_OK; }
+static HRESULT WINAPI dcp_m_getreq(IMemInputPin *t, ALLOCATOR_PROPERTIES *p) { (void)t; if (p) memset(p, 0, sizeof(*p)); return E_NOTIMPL; }
+static HRESULT WINAPI dcp_m_recv(IMemInputPin *t, IMediaSample *s) { (void)t; (void)s; return S_OK; }
+static HRESULT WINAPI dcp_m_recvm(IMemInputPin *t, IMediaSample **s, LONG n, LONG *p) { (void)t; (void)s; (void)n; if (p) *p = 0; return S_OK; }
+static HRESULT WINAPI dcp_m_rblock(IMemInputPin *t) { (void)t; return S_FALSE; }
+static IMemInputPinVtbl g_dcp_mip_vtbl = {
+    dcp_m_qi, dcp_m_addref, dcp_m_release, dcp_m_geta, dcp_m_notifa, dcp_m_getreq, dcp_m_recv, dcp_m_recvm, dcp_m_rblock
+};
+
+typedef struct T_IAMDirectSound T_IAMDirectSound;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(T_IAMDirectSound *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(T_IAMDirectSound *);
+    ULONG   (WINAPI *Release)(T_IAMDirectSound *);
+    HRESULT (WINAPI *GetDirectSoundInterface)(T_IAMDirectSound *, void **);
+    HRESULT (WINAPI *GetPrimaryBufferInterface)(T_IAMDirectSound *, void **);
+    HRESULT (WINAPI *GetSecondaryBufferInterface)(T_IAMDirectSound *, void **);
+    HRESULT (WINAPI *ReleaseDirectSoundInterface)(T_IAMDirectSound *, void *);
+    HRESULT (WINAPI *ReleasePrimaryBufferInterface)(T_IAMDirectSound *, void *);
+    HRESULT (WINAPI *ReleaseSecondaryBufferInterface)(T_IAMDirectSound *, void *);
+} T_IAMDirectSoundVtbl;
+struct T_IAMDirectSound { const T_IAMDirectSoundVtbl *lpVtbl; };
+
+static const GUID T_IID_IWMSyncReader2 = { 0xfaed3d21, 0x1b6b, 0x4af7, { 0x8c, 0xb6, 0x3e, 0x18, 0x9b, 0xbc, 0x18, 0x7b } };
+
+typedef struct T_IWMAllocEx T_IWMAllocEx;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(T_IWMAllocEx *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(T_IWMAllocEx *);
+    ULONG   (WINAPI *Release)(T_IWMAllocEx *);
+    HRESULT (WINAPI *AllocateForStreamEx)(T_IWMAllocEx *, WORD, DWORD, void **, DWORD, ULONGLONG, ULONGLONG, void *);
+    HRESULT (WINAPI *AllocateForOutputEx)(T_IWMAllocEx *, DWORD, DWORD, void **, DWORD, ULONGLONG, ULONGLONG, void *);
+} T_IWMAllocExVtbl;
+struct T_IWMAllocEx { const T_IWMAllocExVtbl *lpVtbl; volatile LONG ref; };
+
+static HRESULT WINAPI wm_a_qi(T_IWMAllocEx *t, REFIID r, void **o)
+{
+    if (IsEqualIID(r, &IID_IUnknown)) { *o = t; InterlockedIncrement(&t->ref); return S_OK; }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI wm_a_addref(T_IWMAllocEx *t) { return (ULONG)InterlockedIncrement(&t->ref); }
+static ULONG WINAPI wm_a_release(T_IWMAllocEx *t) { return (ULONG)InterlockedDecrement(&t->ref); }
+static HRESULT WINAPI wm_a_stream(T_IWMAllocEx *t, WORD s, DWORD sz, void **b, DWORD f, ULONGLONG ts, ULONGLONG d, void *c)
+{ (void)t; (void)s; (void)sz; (void)b; (void)f; (void)ts; (void)d; (void)c; return E_NOTIMPL; }
+static HRESULT WINAPI wm_a_out(T_IWMAllocEx *t, DWORD o, DWORD sz, void **b, DWORD f, ULONGLONG ts, ULONGLONG d, void *c)
+{ (void)t; (void)o; (void)sz; (void)b; (void)f; (void)ts; (void)d; (void)c; return E_NOTIMPL; }
+static const T_IWMAllocExVtbl g_wm_alloc_vtbl = { wm_a_qi, wm_a_addref, wm_a_release, wm_a_stream, wm_a_out };
+
+typedef struct T_IWMSyncReader2 T_IWMSyncReader2;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(T_IWMSyncReader2 *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(T_IWMSyncReader2 *);
+    ULONG   (WINAPI *Release)(T_IWMSyncReader2 *);
+    HRESULT (WINAPI *Open)(T_IWMSyncReader2 *, const WCHAR *);
+    HRESULT (WINAPI *Close)(T_IWMSyncReader2 *);
+    void   *pad1[2]; /* SetRange, SetRangeByFrame */
+    HRESULT (WINAPI *GetNextSample)(T_IWMSyncReader2 *, WORD, void **, ULONGLONG *, ULONGLONG *, DWORD *, DWORD *, WORD *);
+    void   *pad2[18]; /* 16 remaining IWMSyncReader slots + SetRangeByTimecode + SetRangeByFrameEx */
+    HRESULT (WINAPI *SetAllocateForOutput)(T_IWMSyncReader2 *, DWORD, T_IWMAllocEx *);
+} T_IWMSyncReader2Vtbl;
+struct T_IWMSyncReader2 { const T_IWMSyncReader2Vtbl *lpVtbl; };
+
+static void test_rev_followups(void)
+{
+    /* 6A. create_grabber ActivateObject SEH unwind inside QI(IMFSampleGrabberSinkCallback2) */
+    IMFMediaType *mt = NULL;
+    MFCreateMediaType(&mt);
+    IMFMediaType_SetGUID(mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+    IMFMediaType_SetGUID(mt, &MF_MT_SUBTYPE, &MFAudioFormat_PCM);
+    SehGrabCb gcb = { { &g_sgc_vtbl }, 1, 0 };
+    IMFActivate *act = NULL;
+    HRESULT hr = MFCreateSampleGrabberSinkActivate(mt, &gcb.iface, &act);
+    CHECK(hr == S_OK && act != NULL, "MFCreateSampleGrabberSinkActivate hr=%#lx", (unsigned long)hr);
+    if (act) {
+        LONG cb_before = gcb.ref;
+        gcb.raise_qi_cb2 = 1;
+        IMFMediaSink *sink = NULL;
+        DWORD code = 0;
+        RUN_GUARDED(code, hr = IMFActivate_ActivateObject(act, &IID_IMFMediaSink, (void **)&sink));
+        gcb.raise_qi_cb2 = 0;
+        CHECK(code == TEST_SEH_CODE && sink == NULL, "rev#1: create_grabber SEH caught (code=%#lx)", (unsigned long)code);
+        CHECK(gcb.ref == cb_before, "rev#1: create_grabber SEH must not leak cb ref (%ld != %ld)", (long)gcb.ref, (long)cb_before);
+        IMFActivate_Release(act);
+    }
+    IMFMediaType_Release(mt);
+    CHECK(gcb.ref == 1, "rev#1: grabber cb ref balanced (%ld)", (long)gcb.ref);
+
+    /* 6B. SplitFilter::Run self_pin across Commit() re-entrant Release */
+    WCHAR wav_path[MAX_PATH];
+    GetTempPathW(MAX_PATH, wav_path);
+    lstrcatW(wav_path, L"t3_mfds_split_run.wav");
+    HANDLE hf = CreateFileW(wav_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf != INVALID_HANDLE_VALUE) {
+        BYTE wav[44 + 64];
+        memset(wav, 0, sizeof(wav));
+        memcpy(wav, "RIFF", 4);
+        *(DWORD *)(wav + 4) = 36 + 64;
+        memcpy(wav + 8, "WAVEfmt ", 8);
+        *(DWORD *)(wav + 16) = 16;
+        *(WORD *)(wav + 20) = 1;       /* PCM */
+        *(WORD *)(wav + 22) = 1;       /* 1 ch */
+        *(DWORD *)(wav + 24) = 8000;   /* 8 kHz */
+        *(DWORD *)(wav + 28) = 16000;  /* avg bytes/sec */
+        *(WORD *)(wav + 32) = 2;       /* block align */
+        *(WORD *)(wav + 34) = 16;      /* 16-bit */
+        memcpy(wav + 36, "data", 4);
+        *(DWORD *)(wav + 40) = 64;
+        DWORD wr = 0;
+        WriteFile(hf, wav, sizeof(wav), &wr, NULL);
+        CloseHandle(hf);
+
+        IBaseFilter *src = NULL, *spl = NULL;
+        IFileSourceFilter *fsf = NULL;
+        if (CoCreateInstance(&T_CLSID_AsyncReader, NULL, CLSCTX_INPROC_SERVER, &IID_IBaseFilter, (void **)&src) == S_OK &&
+            IBaseFilter_QueryInterface(src, &IID_IFileSourceFilter, (void **)&fsf) == S_OK &&
+            IFileSourceFilter_Load(fsf, wav_path, NULL) == S_OK &&
+            CoCreateInstance(&T_CLSID_TtFFmpegSplitter, NULL, CLSCTX_INPROC_SERVER, &IID_IBaseFilter, (void **)&spl) == S_OK) {
+            IEnumPins *ep_src = NULL, *ep_spl = NULL;
+            IPin *src_out = NULL, *spl_in = NULL, *spl_out = NULL;
+            if (IBaseFilter_EnumPins(src, &ep_src) == S_OK) { IEnumPins_Next(ep_src, 1, &src_out, NULL); IEnumPins_Release(ep_src); }
+            if (IBaseFilter_EnumPins(spl, &ep_spl) == S_OK) { IEnumPins_Next(ep_spl, 1, &spl_in, NULL); IEnumPins_Release(ep_spl); }
+            if (src_out && spl_in && IPin_Connect(src_out, spl_in, NULL) == S_OK) {
+                IEnumPins *ep2 = NULL;
+                if (IBaseFilter_EnumPins(spl, &ep2) == S_OK) {
+                    IPin *p = NULL;
+                    while (IEnumPins_Next(ep2, 1, &p, NULL) == S_OK) {
+                        PIN_DIRECTION dir = PINDIR_INPUT;
+                        IPin_QueryDirection(p, &dir);
+                        if (dir == PINDIR_OUTPUT && !spl_out) spl_out = p;
+                        else IPin_Release(p);
+                    }
+                    IEnumPins_Release(ep2);
+                }
+                if (spl_out) {
+                    DropCommitPin dcp = { { &g_dcp_alloc_vtbl }, { &g_dcp_pin_vtbl }, { &g_dcp_mip_vtbl }, 1, NULL };
+                    if (IPin_Connect(spl_out, &dcp.pin, NULL) == S_OK) {
+                        IPin_Release(spl_out); spl_out = NULL;
+                        IPin_Release(spl_in); spl_in = NULL;
+                        IPin_Release(src_out); src_out = NULL;
+                        IBaseFilter_Release(src); src = NULL;
+                        IFileSourceFilter_Release(fsf); fsf = NULL;
+                        /* Only `spl` holds the last ref to Splitter now; Commit() drops it mid-Run()! */
+                        dcp.drop_target = spl;
+                        DWORD code = 0;
+                        RUN_GUARDED(code, hr = IBaseFilter_Run(spl, 0));
+                        CHECK(code == 0 && dcp.drop_target == NULL, "rev#4: SplitFilter::Run self-pin survived Commit Release (hr=%#lx code=%#lx)", (unsigned long)hr, (unsigned long)code);
+                        spl = NULL;
+                    }
+                }
+            }
+            if (spl_out) IPin_Release(spl_out);
+            if (spl_in) IPin_Release(spl_in);
+            if (src_out) IPin_Release(src_out);
+            if (spl) IBaseFilter_Release(spl);
+        }
+        if (fsf) IFileSourceFilter_Release(fsf);
+        if (src) IBaseFilter_Release(src);
+
+        /* 6D. SyncReader::GetNextSample stream_out poke failure must not leak app_box/r.smp */
+        HMODULE hwmv = LoadLibraryA("wmvcore.dll");
+        if (hwmv) {
+            typedef HRESULT (WINAPI *pWMCreateSyncReader_t)(IUnknown *, DWORD, void **);
+            pWMCreateSyncReader_t pCreate = (pWMCreateSyncReader_t)(void *)GetProcAddress(hwmv, "WMCreateSyncReader");
+            if (pCreate) {
+                T_IWMSyncReader2 *sr = NULL, *sr2 = NULL;
+                if (pCreate(NULL, 0, (void **)&sr) == S_OK && sr) {
+                    if (sr->lpVtbl->QueryInterface(sr, &T_IID_IWMSyncReader2, (void **)&sr2) == S_OK && sr2) {
+                        if (sr2->lpVtbl->Open(sr2, wav_path) == S_OK) {
+                            T_IWMAllocEx alloc = { &g_wm_alloc_vtbl, 1 };
+                            CHECK(sr2->lpVtbl->SetAllocateForOutput(sr2, 0, &alloc) == S_OK, "rev#3: SetAllocateForOutput");
+                            void *bad_page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+                            if (bad_page) {
+                                void *smp = NULL;
+                                ULONGLONG ts = 0, dur = 0;
+                                DWORD flags = 0, code = 0;
+                                RUN_GUARDED(code, hr = sr2->lpVtbl->GetNextSample(sr2, 1, &smp, &ts, &dur, &flags, NULL, (WORD *)bad_page));
+                                CHECK(code == 0 && hr == E_POINTER && smp == NULL,
+                                      "rev#3: GetNextSample stream_out PAGE_NOACCESS hr=%#lx code=%#lx", (unsigned long)hr, (unsigned long)code);
+                                VirtualFree(bad_page, 0, MEM_RELEASE);
+                            }
+                            sr2->lpVtbl->Close(sr2);
+                            CHECK(alloc.ref == 1, "rev#3: SyncReader::GetNextSample must not leak app_box (%ld)", (long)alloc.ref);
+                        }
+                        sr2->lpVtbl->Release(sr2);
+                    }
+                    sr->lpVtbl->Release(sr);
+                }
+            }
+            FreeLibrary(hwmv);
+        }
+        DeleteFileW(wav_path);
+    }
+
+    /* 6C. AudioRenderer IAMDirectSound sanity (not connected & NULL out-ptr) */
+    T_IAMDirectSound *amds = NULL;
+    hr = CoCreateInstance(&T_CLSID_DSoundRender, NULL, CLSCTX_INPROC_SERVER, &T_IID_IAMDirectSound, (void **)&amds);
+    if (hr == S_OK && amds) {
+        void *p = (void *)(uintptr_t)0xdead;
+        CHECK(amds->lpVtbl->GetDirectSoundInterface(amds, NULL) == E_POINTER, "rev#5: AmDSound NULL");
+        CHECK(amds->lpVtbl->GetDirectSoundInterface(amds, &p) == VFW_E_NOT_CONNECTED && p == NULL, "rev#5: AmDSound disconnected");
+        CHECK(amds->lpVtbl->GetSecondaryBufferInterface(amds, &p) == VFW_E_NOT_CONNECTED && p == NULL, "rev#5: AmDSound buf disconnected");
+        amds->lpVtbl->Release(amds);
+    }
+}
+
 int main(void)
 {
     PVOID veh = AddVectoredExceptionHandler(1, test_veh);
@@ -799,6 +1122,7 @@ int main(void)
     test_sib_h15p5_10_quartz_filterinfo();
     test_sib_h15p5_15_ctor_addref_seh();
     test_sib_h15p6_24_mft_null_lock();
+    test_rev_followups();
 
     MFShutdown();
     CoUninitialize();

@@ -1159,6 +1159,9 @@ public:
     }
     HRESULT WINAPI Run(REFERENCE_TIME start) override
     {
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         tt::UnwindLock sl(state_lock_);
         bool from_stop = false;
         uint32_t gen = 0;

@@ -3289,7 +3289,7 @@ public:
         static const GUID null = {};
         if (tt_mf_create_media_event(MESessionTopologyStatus, null, S_OK, &pv, &e) >= 0 && e) {
             e->SetUINT32(MF_EVENT_TOPOLOGY_STATUS, status);
-            queue_->QueueEvent(e);
+            queue_event(e);
             e->Release();
         }
     }
@@ -4335,14 +4335,14 @@ public:
                 e->SetUINT64(MF_EVENT_START_PRESENTATION_TIME, (UINT64)start_pos_);
                 e->SetUINT64(MF_EVENT_PRESENTATION_TIME_OFFSET, 0);
                 e->SetUINT64(MF_EVENT_START_PRESENTATION_TIME_AT_OUTPUT_, (UINT64)start_pos_);
-                queue_->QueueEvent(e);
+                queue_event(e);
                 e->Release();
             }
         }
         e = nullptr;
         if (tt_mf_create_media_event(MESessionStarted, null, status, nullptr, &e) >= 0 && e) {
             e->SetUINT64(MF_EVENT_PRESENTATION_TIME_OFFSET, 0);
-            queue_->QueueEvent(e);
+            queue_event(e);
             e->Release();
         }
         for (auto &b : branches_) pump(b);
@@ -4628,7 +4628,7 @@ public:
                     DWORD caps = 0; GetSessionCapabilities(&caps);
                     e->SetUINT32(MF_EVENT_SESSIONCAPS, caps);
                     e->SetUINT32(MF_EVENT_SESSIONCAPS_DELTA, caps);
-                    queue_->QueueEvent(e);
+                    queue_event(e);
                     e->Release();
                 }
             }
@@ -4970,7 +4970,7 @@ public:
                 wait_drain = true;
             }
         }
-        queue_->Shutdown();
+        shutdown_queue();
         if (wait_drain) {
             tt::ScopedLock l(lock_);
             while (!shutdown_done_ && draining_ && !tt_process_only_exiter()) pthread_cond_wait(&drain_cond_, &lock_);

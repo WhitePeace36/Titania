@@ -452,7 +452,8 @@ protected:
 public:
     EventGen() { tt_mf_create_event_queue(&queue_); }
     ~EventGen() { if (queue_) { queue_->Shutdown(); queue_->Release(); } }
-    bool event_queue_ok() const { return queue_ != nullptr; }
+    void shutdown_queue() { if (queue_) queue_->Shutdown(); }
+    HRESULT queue_event(IMFMediaEvent_ *e) { return queue_ ? queue_->QueueEvent(e) : E_OUTOFMEMORY; }
     HRESULT WINAPI GetEvent(DWORD flags, IMFMediaEvent_ **ev) override { return queue_ ? queue_->GetEvent(flags, ev) : E_OUTOFMEMORY; }
     HRESULT WINAPI BeginGetEvent(IMFAsyncCallback_ *cb, tt::IUnknown *state) override { return queue_ ? queue_->BeginGetEvent(cb, state) : E_OUTOFMEMORY; }
     HRESULT WINAPI EndGetEvent(IMFAsyncResult_ *result, IMFMediaEvent_ **ev) override { return queue_ ? queue_->EndGetEvent(result, ev) : E_OUTOFMEMORY; }

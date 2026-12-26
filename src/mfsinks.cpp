@@ -105,7 +105,7 @@ public:
     explicit operator bool() const { return b_ && b_->ptr; }
     void reset() { if (b_) { ComBox<T> *t = b_; b_ = nullptr; t->drop(); } }
     ComBox<T> *take_box() { ComBox<T> *t = b_; b_ = nullptr; return t; }
-    void attach_box(ComBox<T> *b) { reset(); b_ = b; }
+    static ComRef from_box(ComBox<T> *b) { ComRef r; r.b_ = b; return r; }
     T *export_ref() const { T *p = get(); if (p) { tt::AppCall app; p->AddRef(); } return p; }
 };
 }   /* namespace */
@@ -506,13 +506,11 @@ public:
     }
     void device_removed()
     {
-        static const GUID null = {};
-        stream_.queue()->QueueEventParamVar(MEAudioSessionDeviceRemoved, null, S_OK, nullptr);
+        stream_.event(MEAudioSessionDeviceRemoved);
     }
     void marker_done(Item &i, HRESULT status)
     {
-        static const GUID null = {};
-        stream_.queue()->QueueEventParamVar(MEStreamSinkMarker, null, status, &i.context);
+        stream_.event(MEStreamSinkMarker, status, &i.context);
         prop_clear(&i.context);
     }
     void drop_items(std::deque<Item> &dropped, HRESULT marker_status, bool emit_markers = true)
@@ -955,8 +953,8 @@ public:
         }
         refs.hold(this, [](void *p) {
             auto *s = static_cast<Sink *>(p);
-            s->stream_.queue()->Shutdown();
-            s->events_.queue()->Shutdown();
+            s->stream_.shutdown_queue();
+            s->events_.shutdown_queue();
         });
         for (auto &i : dropped)
             if (i.sample) refs.hold(i.sample, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
@@ -1811,10 +1809,12 @@ public:
     bool ignore_clock_ = false;
     LONGLONG offset_ = 0;
     GUID major_ = {};
-    /* Adopts pre-retained type_/cb_/cb2_ prepared off-ctor so guest SEH unwind never leaks `this` or earlier refs. */
-    Grabber(IMFMediaType_ *t, ComRef<IMFSampleGrabberSinkCallback_> cb, ComRef<IMFSampleGrabberSinkCallback2_> cb2,
+    /* Adopts pre-retained type_/cb_/cb2_ boxes prepared off-ctor so guest SEH unwind never leaks `this` or earlier refs. */
+    Grabber(IMFMediaType_ *t, ComBox<IMFSampleGrabberSinkCallback_> *cb_box, ComBox<IMFSampleGrabberSinkCallback2_> *cb2_box,
             bool ignore_clock, LONGLONG offset, const GUID &major)
-        : type_(t), cb_(std::move(cb)), cb2_(std::move(cb2)), ignore_clock_(ignore_clock), offset_(offset), major_(major) {}
+        : type_(t), cb_(ComRef<IMFSampleGrabberSinkCallback_>::from_box(cb_box)),
+          cb2_(ComRef<IMFSampleGrabberSinkCallback2_>::from_box(cb2_box)),
+          ignore_clock_(ignore_clock), offset_(offset), major_(major) {}
     ~Grabber() { { tt::AppCall app; type_->Release(); } cb_.reset(); cb2_.reset(); pthread_mutex_destroy(&cb_lock_); }
     ComRef<IMFSampleGrabberSinkCallback_> acquire_cb()
     {
@@ -1910,36 +1910,42 @@ public:
 HRESULT create_grabber(IMFAttributes_ *attrs, IMFMediaSink_ **out)
 {
     SinkActivate *act = static_cast<SinkActivate *>(attrs);
-    ComRef<IMFMediaType_> t = act->grabber_type_;
-    ComRef<IMFSampleGrabberSinkCallback_> cb = act->grabber_cb_;
-    if (!t || !cb || !tt_probe_com_iface(t.get(), 3, true) || !tt_probe_com_iface(cb.get(), 3, true))
-        return E_UNEXPECTED_;
     tt::CallRefs refs;
-    IMFMediaType_ *raw_t = t.get();
+    ComBox<IMFMediaType_> *t_box = nullptr;
+    ComBox<IMFSampleGrabberSinkCallback_> *cb_box = nullptr;
+    {
+        ComRef<IMFMediaType_> t = act->grabber_type_;
+        ComRef<IMFSampleGrabberSinkCallback_> cb = act->grabber_cb_;
+        t_box = t.take_box();
+        cb_box = cb.take_box();
+    }
+    if (t_box) refs.hold(t_box, [](void *p) { static_cast<ComBox<IMFMediaType_> *>(p)->drop(); });
+    if (cb_box) refs.hold(cb_box, [](void *p) { static_cast<ComBox<IMFSampleGrabberSinkCallback_> *>(p)->drop(); });
+    if (!t_box || !cb_box || !tt_probe_com_iface(t_box->ptr, 3, true) || !tt_probe_com_iface(cb_box->ptr, 3, true))
+        return E_UNEXPECTED_;
+    IMFMediaType_ *raw_t = t_box->ptr;
     { tt::AppCall app; raw_t->AddRef(); }
     refs.hold(raw_t, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
-    ComRef<IMFSampleGrabberSinkCallback_> gcb;
-    ComRef<IMFSampleGrabberSinkCallback2_> gcb2;
-    if (tt_probe_com_iface(cb.get(), 3, true)) {
-        if (!ComRef<IMFSampleGrabberSinkCallback_>::retain(cb.get(), gcb)) return E_OUTOFMEMORY;
-        auto *b1 = gcb.take_box();
+    ComBox<IMFSampleGrabberSinkCallback_> *b1 = nullptr;
+    ComBox<IMFSampleGrabberSinkCallback2_> *b2 = nullptr;
+    {
+        ComRef<IMFSampleGrabberSinkCallback_> gcb;
+        if (!ComRef<IMFSampleGrabberSinkCallback_>::retain(cb_box->ptr, gcb)) return E_OUTOFMEMORY;
+        b1 = gcb.take_box();
         refs.hold(b1, [](void *p) { static_cast<ComBox<IMFSampleGrabberSinkCallback_> *>(p)->drop(); });
         IMFSampleGrabberSinkCallback2_ *c2 = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = cb.get()->QueryInterface(IID_IMFSampleGrabberSinkCallback2, (void **)&c2); }
+        { tt::AppCall app; qhr = cb_box->ptr->QueryInterface(IID_IMFSampleGrabberSinkCallback2, (void **)&c2); }
         if (qhr >= 0 && c2 && tt_probe_com_iface(c2, 12, true)) {
+            ComRef<IMFSampleGrabberSinkCallback2_> gcb2;
             if (ComRef<IMFSampleGrabberSinkCallback2_>::adopt(c2, gcb2)) {
-                auto *b2 = gcb2.take_box();
+                b2 = gcb2.take_box();
                 refs.hold(b2, [](void *p) { static_cast<ComBox<IMFSampleGrabberSinkCallback2_> *>(p)->drop(); });
-                gcb2.attach_box(b2);
-            } else {
-                tt::com_release_safe(c2);
             }
         } else if (qhr >= 0 && c2 && tt_probe_com_iface(c2, 3, true)) {
             tt::AppCall app;
             c2->Release();
         }
-        gcb.attach_box(b1);
     }
     bool ignore_clock = false;
     UINT v = 0;
@@ -1949,25 +1955,15 @@ HRESULT create_grabber(IMFAttributes_ *attrs, IMFMediaSink_ **out)
     if (attrs && attrs->GetUINT64(MF_SAMPLEGRABBERSINK_SAMPLE_TIME_OFFSET, &off) >= 0) offset = (LONGLONG)off;
     GUID major = {};
     { tt::AppCall app; raw_t->GetGUID(MF_MT_MAJOR_TYPE, &major); }
-    auto *b2_box = gcb2.take_box();
-    auto *b1_box = gcb.take_box();
-    ComRef<IMFSampleGrabberSinkCallback_> adopt_cb;
-    ComRef<IMFSampleGrabberSinkCallback2_> adopt_cb2;
-    if (b1_box) adopt_cb.attach_box(b1_box);
-    if (b2_box) adopt_cb2.attach_box(b2_box);
-    Grabber *g = new (std::nothrow) Grabber(raw_t, std::move(adopt_cb), std::move(adopt_cb2), ignore_clock, offset, major);
-    if (!g) {
-        /* Grabber failed to allocate: adopt_cb/adopt_cb2 are still owned by refs, detach before locals drop */
-        (void)adopt_cb.take_box();
-        (void)adopt_cb2.take_box();
-        return E_OUTOFMEMORY;
-    }
-    if (b2_box) refs.give(b2_box);
-    if (b1_box) refs.give(b1_box);
+    Grabber *g = new (std::nothrow) Grabber(raw_t, b1, b2, ignore_clock, offset, major);
+    if (!g) return E_OUTOFMEMORY;
+    if (b2) refs.give(b2);
+    if (b1) refs.give(b1);
     refs.give(raw_t);
     Sink *s = new (std::nothrow) Sink(g);
     if (!s) { delete g; return E_OUTOFMEMORY; }
-    s->current_ = t;
+    s->current_ = ComRef<IMFMediaType_>::from_box(t_box);
+    refs.give(t_box);
     *out = s;
     return S_OK;
 }
