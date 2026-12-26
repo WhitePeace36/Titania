@@ -12,6 +12,7 @@
 #include "titania.h"
 #include "util/ascii.h"
 #include "util/file_url.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
 #include "util/com_box.h"
@@ -1718,12 +1719,24 @@ struct WsInspectableIterObj final : IIterator_Inspectable_ws {
     {
         if (!cur || !tt_mem_writable(cur, sizeof(*cur))) return E_POINTER;
         *cur = nullptr;
+        tt::UnwindUndo self_undo(static_cast<IIterator_Inspectable_ws *>(this), [](void *p) { static_cast<IIterator_Inspectable_ws *>(p)->Release(); });
+        AddRef();
         size_t i = 0;
         { tt::ScopedLock lk(mu); i = idx; }
-        if (i >= items.size()) return (HRESULT)0x8000000Bu /* E_BOUNDS */;
-        if (items[i]) { tt::AppCall app; items[i]->AddRef(); }
-        *cur = items[i];
-        return S_OK;
+        HRESULT hr = S_OK;
+        if (i >= items.size()) {
+            hr = (HRESULT)0x8000000Bu /* E_BOUNDS */;
+        } else {
+            tt::IInspectable *elem = items[i];
+            if (elem) { tt::AppCall app; elem->AddRef(); }
+            if (!tt_poke(cur, elem)) {
+                if (elem) { tt::AppCall app; elem->Release(); }
+                hr = E_POINTER;
+            }
+        }
+        self_undo.end();
+        Release();
+        return hr;
     }
     HRESULT WINAPI get_HasCurrent(uint8_t *has) override
     {
@@ -1801,9 +1814,18 @@ struct WsInspectableVecViewObj final : IVectorView_Inspectable_ws {
         if (!item || !tt_mem_writable(item, sizeof(*item))) return E_POINTER;
         *item = nullptr;
         if (index >= items.size()) return (HRESULT)0x8000000Bu /* E_BOUNDS */;
-        if (items[index]) { tt::AppCall app; items[index]->AddRef(); }
-        *item = items[index];
-        return S_OK;
+        tt::UnwindUndo self_undo(static_cast<IVectorView_Inspectable_ws *>(this), [](void *p) { static_cast<IVectorView_Inspectable_ws *>(p)->Release(); });
+        AddRef();
+        tt::IInspectable *elem = items[index];
+        if (elem) { tt::AppCall app; elem->AddRef(); }
+        HRESULT hr = S_OK;
+        if (!tt_poke(item, elem)) {
+            if (elem) { tt::AppCall app; elem->Release(); }
+            hr = E_POINTER;
+        }
+        self_undo.end();
+        Release();
+        return hr;
     }
     HRESULT WINAPI get_Size(uint32_t *sz) override
     {

@@ -95,6 +95,17 @@ static inline F lookup_api(const char *dll, const char *name)
     return (F)tt_builtin_lookup(dll, name);
 }
 
+struct SelfPin {
+    tt::IUnknown *u;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit SelfPin(tt::IUnknown *x)
+        : u(x), undo(x, [](void *p) { if (p) ((tt::IUnknown *)p)->Release(); })
+    { if (u) u->AddRef(); }
+    __attribute__((always_inline)) ~SelfPin() { undo.end(); if (u) u->Release(); }
+    SelfPin(const SelfPin &) = delete;
+    SelfPin &operator=(const SelfPin &) = delete;
+};
+
 /* Thread-safe agile COM pointer holder: NEVER calls AddRef/Release while holding mu_ (M4) */
 template <class T>
 class AgileComPtr {
@@ -867,6 +878,7 @@ public:
     {
         if (!handler) return E_POINTER;
         if (!tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IAsyncAction_ *>(this));
         { tt::AppCall app; handler->AddRef(); }
         int32_t st = 0;
         bool already_done = false;
@@ -918,13 +930,19 @@ public:
         if (!h) return S_OK;
         refs.hold(this, drain_deferred_handler);
         { tt::AppCall app; h->AddRef(); }
-        *handler = h;
+        tt::UnwindUndo h_undo(h, [](void *p) { tt::com_release_safe(static_cast<IAsyncActionCompletedHandler_ *>(p)); });
         {
             tt::ScopedLock l(mu_);
             if (active_users_ > 0) active_users_--;
             user_undo.end();
         }
         refs.undo(this);
+        if (!tt_poke(handler, h)) {
+            h_undo.end();
+            tt::com_release_safe(h);
+            return E_POINTER;
+        }
+        h_undo.end();
         return S_OK;
     }
     HRESULT WINAPI GetResults() override
@@ -3002,6 +3020,7 @@ public:
         *sz = 0;
         if (type_ != PT_InspectableArray) return TYPE_E_TYPEMISMATCH_;
         if (obj_count_ == 0) return S_OK;
+        SelfPin self_pin(static_cast<IPropertyValue_ *>(this));
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)obj_count_, sizeof(void *), &bytes)) return E_OUTOFMEMORY;
         auto **dst = (tt::IInspectable **)tt_CoTaskMemAlloc(bytes);
@@ -3017,10 +3036,12 @@ public:
             }
             dst[i] = el;
         }
+        if (!tt_poke(sz, obj_count_) || !tt_poke(v, dst)) {
+            tt_poke(sz, 0u);
+            return E_POINTER;
+        }
         for (uint32_t i = 0; i < obj_count_; ++i) if (obj_arr_[i]) refs.give(obj_arr_[i]);
         refs.give(dst);
-        *sz = obj_count_;
-        *v = dst;
         return S_OK;
     }
     HRESULT WINAPI GetGuidArray(uint32_t *sz, GUID **v) override { return copy_pod_array(PT_GuidArray, sz, v); }
@@ -4527,6 +4548,7 @@ class CoreComponentInputSourceImpl final : public ICoreInputSourceBase_ {
         HRESULT WINAPI SetInputSource(tt::IUnknown *value) override
         {
             if (value && !tt_probe_com_iface(value, 3, true)) return E_INVALIDARG;
+            SelfPin self_pin(static_cast<ICoreInputSourceBase_ *>(outer));
             if (value) { tt::AppCall app; value->AddRef(); }
             tt::IUnknown *old = nullptr;
             {
@@ -4615,13 +4637,29 @@ public:
     {
         if (!tt_probe_write_obj(cookie)) return E_POINTER;
         if (!handler || !tt_probe_com_iface(handler, 3, true)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<ICoreInputSourceBase_ *>(this));
         int64_t tok = next_event_token();
         { tt::AppCall app; handler->AddRef(); }
         {
             tt::ScopedLock lk(mu_);
             handlers_.push_back({ tok, handler });
         }
-        cookie->value = tok;
+        EventRegistrationToken out_tok = { tok };
+        if (!tt_poke_copy(cookie, &out_tok, sizeof(out_tok))) {
+            tt::IUnknown *drop = nullptr;
+            {
+                tt::ScopedLock lk(mu_);
+                for (size_t i = 0; i < handlers_.size(); i++) {
+                    if (handlers_[i].first == tok) {
+                        drop = handlers_[i].second;
+                        handlers_.erase(handlers_.begin() + (ptrdiff_t)i);
+                        break;
+                    }
+                }
+            }
+            if (drop) { tt::AppCall app; drop->Release(); }
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI remove_InputEnabled(EventRegistrationToken cookie) override
@@ -4935,7 +4973,12 @@ public:
     HRESULT WINAPI get_Content(tt::IInspectable **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-        if (content_) { { tt::AppCall app; content_->AddRef(); } *v = content_; }
+        SelfPin self_pin(static_cast<IToastNotification_ *>(this));
+        tt::IInspectable *c = content_;
+        if (c) {
+            { tt::AppCall app; c->AddRef(); }
+            if (!tt_poke(v, c)) { tt::com_release_safe(c); return E_POINTER; }
+        }
         return S_OK;
     }
     HRESULT WINAPI put_ExpirationTime(tt::IInspectable *v) override
@@ -5474,6 +5517,7 @@ public:
         if (v && !tt_probe_com_iface(v, 13, true)) return E_INVALIDARG;
         std::u16string k;
         if (!read_hstring_u16(name, k)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IJsonObject_ *>(this));
         if (v) { tt::AppCall app; v->AddRef(); }
         IJsonValue_ *to_rel = nullptr;
         bool full = false;
@@ -9050,6 +9094,7 @@ public:
         if (!tt_probe_write_obj(t)) return E_POINTER;
         t->value = 0;
         if (!h || !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IBluetoothLEAdvertisementWatcher_ *>(this));
         int64_t tok = next_event_token();
         auto *sh = reinterpret_cast<IAdvWatcherStoppedHandler_ *>(h);
         if (!tt::com_addref_safe(sh)) return E_INVALIDARG;
@@ -9059,7 +9104,18 @@ public:
             tt::ScopedLock l(mu_);
             stopped_handlers_.push_back(slot);
         }
-        t->value = tok;
+        EventRegistrationToken out_tok = { tok };
+        if (!tt_poke_copy(t, &out_tok, sizeof(out_tok))) {
+            StoppedSlot *old = nullptr;
+            {
+                tt::ScopedLock l(mu_);
+                for (auto it = stopped_handlers_.begin(); it != stopped_handlers_.end(); ++it) {
+                    if ((*it)->tok == tok) { old = *it; stopped_handlers_.erase(it); break; }
+                }
+            }
+            if (old) old->drop();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI remove_Stopped(EventRegistrationToken t) override
@@ -9589,10 +9645,22 @@ public:
     {
         if (!tt_probe_write_obj(t)) return E_POINTER;
         if (!h || !tt_probe_com_iface(h, 3, true)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IGraphicsCaptureItem_ *>(this));
         int64_t tok = next_event_token();
         { tt::AppCall app; h->AddRef(); }
         { tt::ScopedLock l(mu_); closed_handlers_.push_back({ tok, h }); }
-        t->value = tok;
+        EventRegistrationToken out_tok = { tok };
+        if (!tt_poke_copy(t, &out_tok, sizeof(out_tok))) {
+            tt::IUnknown *drop = nullptr;
+            {
+                tt::ScopedLock l(mu_);
+                for (auto it = closed_handlers_.begin(); it != closed_handlers_.end(); ++it) {
+                    if (it->first == tok) { drop = it->second; closed_handlers_.erase(it); break; }
+                }
+            }
+            if (drop) { tt::AppCall app; drop->Release(); }
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI remove_Closed(EventRegistrationToken t) override
@@ -10967,11 +11035,16 @@ public:
     HRESULT WINAPI get_Current(tt::IInspectable **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+        SelfPin self_pin(static_cast<IIterator_<tt::IInspectable *> *>(this));
         size_t i = 0;
         { tt::ScopedLock l(mu_); i = idx_; }
         if (i >= items_.size()) return E_BOUNDS;
-        if (items_[i]) { tt::AppCall app; items_[i]->AddRef(); }
-        *v = items_[i];
+        tt::IInspectable *el = items_[i];
+        if (el) { tt::AppCall app; el->AddRef(); }
+        if (!tt_poke(v, el)) {
+            if (el) tt::com_release_safe(el);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI get_HasCurrent(uint8_t *v) override
@@ -11015,8 +11088,11 @@ class InspectableVectorViewImpl final : public IVectorView_<tt::IInspectable *> 
         HRESULT WINAPI First(IIterator_<tt::IInspectable *> **first) override
         {
             if (!tt_probe_out_ptr((void **)first)) return E_POINTER;
-            *first = InspectableVectorIteratorImpl::make(outer->itor_iid_, outer->items_);
-            return *first ? S_OK : E_OUTOFMEMORY;
+            SelfPin self_pin(static_cast<IVectorView_<tt::IInspectable *> *>(outer));
+            auto *it = InspectableVectorIteratorImpl::make(outer->itor_iid_, outer->items_);
+            if (!it) return E_OUTOFMEMORY;
+            if (!tt_poke(first, static_cast<IIterator_<tt::IInspectable *> *>(it))) { it->Release(); return E_POINTER; }
+            return S_OK;
         }
     } iter_;
     ~InspectableVectorViewImpl()
@@ -11049,8 +11125,13 @@ public:
     {
         if (!tt_probe_out_ptr((void **)val)) return E_POINTER;
         if (idx >= items_.size()) return E_BOUNDS;
-        if (items_[idx]) { tt::AppCall app; items_[idx]->AddRef(); }
-        *val = items_[idx];
+        SelfPin self_pin(static_cast<IVectorView_<tt::IInspectable *> *>(this));
+        tt::IInspectable *el = items_[idx];
+        if (el) { tt::AppCall app; el->AddRef(); }
+        if (!tt_poke(val, el)) {
+            if (el) tt::com_release_safe(el);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI get_Size(uint32_t *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; *val = (uint32_t)items_.size(); return S_OK; }
@@ -13908,6 +13989,7 @@ class ConstraintVectorImpl final : public IVector_<tt::IInspectable *> {
     /* AddRef'd copy of items_[start, start + cap) */
     std::vector<tt::IInspectable *> snapshot(size_t start, size_t cap)
     {
+        SelfPin self_pin(static_cast<IVector_<tt::IInspectable *> *>(this));
         std::vector<tt::IInspectable *> snap;
         {
             tt::ScopedLock l(mu_);
@@ -13985,6 +14067,7 @@ public:
     HRESULT WINAPI SetAt(uint32_t idx, tt::IInspectable *item) override
     {
         if (item && !tt_probe_com_iface(item, 3, true)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IVector_<tt::IInspectable *> *>(this));
         if (item) { tt::AppCall app; item->AddRef(); }
         tt::IInspectable *old = nullptr;
         bool oob = false;
@@ -14000,6 +14083,7 @@ public:
     HRESULT WINAPI InsertAt(uint32_t idx, tt::IInspectable *item) override
     {
         if (item && !tt_probe_com_iface(item, 3, true)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IVector_<tt::IInspectable *> *>(this));
         if (item) { tt::AppCall app; item->AddRef(); }
         bool oob = false, full = false;
         {
@@ -14028,6 +14112,7 @@ public:
     HRESULT WINAPI Append(tt::IInspectable *item) override
     {
         if (item && !tt_probe_com_iface(item, 3, true)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IVector_<tt::IInspectable *> *>(this));
         if (item) { tt::AppCall app; item->AddRef(); }
         bool full = false;
         {
@@ -14075,6 +14160,7 @@ public:
     HRESULT WINAPI ReplaceAll(uint32_t count, tt::IInspectable *const *items) override
     {
         if (count > kMaxCollectionItems) return E_OUTOFMEMORY;
+        SelfPin self_pin(static_cast<IVector_<tt::IInspectable *> *>(this));
         tt::CallRefs refs;
         tt::IInspectable **snap = nullptr;
         if (count > 0) {
@@ -16613,6 +16699,7 @@ public:
         *v = 0;
         if (!other) return S_OK;
         if (!tt_probe_com_iface(other, 18, true)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IUriRuntimeClass_ *>(this));
         HSTRING hs = nullptr;
         std::u16string os;
         HRESULT hr = E_FAIL;
@@ -16625,14 +16712,16 @@ public:
         if (hr >= 0) {
             if (ha) { read_hstring_u16(ha, oa); tt_hstring_delete(ha); }
             if (!abs_.empty() || !oa.empty()) {
-                *v = (strip_frag(oa) == strip_frag(abs_)) ? 1 : 0;
+                uint8_t eq = (strip_frag(oa) == strip_frag(abs_)) ? 1 : 0;
+                return tt_poke_copy(v, &eq, sizeof(eq)) ? S_OK : E_POINTER;
             } else {
                 HSTRING hd = nullptr;
                 std::u16string od;
                 { tt::AppCall app; hr = other->get_DisplayUri(&hd); }
                 if (hr >= 0) {
                     if (hd) { read_hstring_u16(hd, od); tt_hstring_delete(hd); }
-                    *v = (strip_frag(od) == strip_frag(disp_)) ? 1 : 0;
+                    uint8_t eq = (strip_frag(od) == strip_frag(disp_)) ? 1 : 0;
+                    return tt_poke_copy(v, &eq, sizeof(eq)) ? S_OK : E_POINTER;
                 }
             }
         }
@@ -16918,6 +17007,7 @@ public:
         if (!tt_probe_write_obj(cookie)) return E_POINTER;
         cookie->value = 0;
         if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IMemoryBufferReference_ *>(this));
         { tt::AppCall app; handler->AddRef(); }
         bool already_closed = false;
         int64_t tok = 0;
@@ -16934,7 +17024,18 @@ public:
             { tt::AppCall app; handler->Release(); }
             return S_OK;
         }
-        cookie->value = tok;
+        EventRegistrationToken out_tok = { tok };
+        if (!tt_poke_copy(cookie, &out_tok, sizeof(out_tok))) {
+            tt::IUnknown *drop = nullptr;
+            {
+                tt::ScopedLock l(mu_);
+                for (auto it = handlers_.begin(); it != handlers_.end(); ++it) {
+                    if (it->first == tok) { drop = it->second; handlers_.erase(it); break; }
+                }
+            }
+            if (drop) { tt::AppCall app; drop->Release(); }
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI remove_Closed(EventRegistrationToken cookie) override
@@ -17507,6 +17608,7 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
             if (!tt_probe_write_obj(token)) return E_POINTER;
             token->value = 0;
             if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
+            SelfPin self_pin(static_cast<IMap_S_<Val> *>(outer));
             if (!tt::com_addref_safe(handler)) return E_INVALIDARG;
             auto *box = new (std::nothrow) ComRefBox<IMapChangedEventHandler_Raw_>(handler);
             if (!box) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
@@ -17516,7 +17618,18 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
                 tok = outer->next_tok_++;
                 outer->handlers_.push_back({ tok, box });
             }
-            token->value = tok;
+            EventRegistrationToken out_tok = { tok };
+            if (!tt_poke_copy(token, &out_tok, sizeof(out_tok))) {
+                ComRefBox<IMapChangedEventHandler_Raw_> *drop = nullptr;
+                {
+                    tt::ScopedLock l(outer->mu_);
+                    for (auto it = outer->handlers_.begin(); it != outer->handlers_.end(); ++it) {
+                        if (it->first == tok) { drop = it->second; outer->handlers_.erase(it); break; }
+                    }
+                }
+                if (drop) drop->drop();
+                return E_POINTER;
+            }
             return S_OK;
         }
         HRESULT WINAPI remove_MapChanged(EventRegistrationToken token) override
@@ -20175,6 +20288,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
         {
             if (!tt_probe_out_ptr((void **)o)) return E_POINTER;
             if (!file || !tt_probe_com_iface(file, 3, true)) return E_INVALIDARG;
+            SelfPin self_pin(static_cast<IXmlDocument_dom_ *>(outer));
             IStorageItem_pm_ *si = nullptr;
             HRESULT hr = E_NOINTERFACE;
             { tt::AppCall app; hr = file->QueryInterface(IID_IStorageItem_pm_, (void **)&si); }
@@ -20200,8 +20314,10 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             std::string utf8 = tt_u16_to_utf8(xml);
             const DWORD err = tt_save_file((const WCHAR *)path.c_str(), utf8.data(), utf8.size(), 1 /* FILE_SHARE_READ */);
             const HRESULT res_hr = err ? pm_hr_from_win32(err) : S_OK;
-            *o = new (std::nothrow) CompletedAsyncAction(res_hr);
-            return *o ? S_OK : E_OUTOFMEMORY;
+            auto *act = new (std::nothrow) CompletedAsyncAction(res_hr);
+            if (!act) return E_OUTOFMEMORY;
+            if (!tt_poke(o, static_cast<tt::IInspectable *>(act))) { act->Release(); return E_POINTER; }
+            return S_OK;
         }
     } io_;
     struct SerTearOff final : IXmlNodeSerializer_dom_ {

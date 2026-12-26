@@ -2033,15 +2033,53 @@ static WINAPI HRESULT tt_CoDisconnectContext(DWORD dwTimeout)
 {
     (void)dwTimeout;
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED_;
-    std::vector<tt::IUnknown *> to_disconnect;
+    struct DisconnectBatch {
+        std::vector<tt::IUnknown *> objs;
+        size_t idx = 0;
+        tt::IUnknown *cur = nullptr;
+    };
+    auto *batch = new (std::nothrow) DisconnectBatch();
+    if (!batch) {
+        std::vector<tt::IUnknown *> to_disconnect;
+        {
+            tt::ScopedLock l(g_state_lock);
+            to_disconnect.swap(g_context_objects);
+        }
+        for (tt::IUnknown *o : to_disconnect) {
+            tt_com_safe_disconnect_object(o);
+            tt_com_safe_release(o);
+        }
+        return S_OK;
+    }
     {
         tt::ScopedLock l(g_state_lock);
-        to_disconnect.swap(g_context_objects);
+        batch->objs.swap(g_context_objects);
     }
-    for (tt::IUnknown *o : to_disconnect) {
+    if (batch->objs.empty()) { delete batch; return S_OK; }
+    tt::UnwindUndo batch_undo(batch, [](void *p) {
+        auto *b = static_cast<DisconnectBatch *>(p);
+        if (tt::IUnknown *c = b->cur) {
+            b->cur = nullptr;
+            tt_com_safe_release(c);
+        }
+        while (b->idx < b->objs.size()) {
+            tt::IUnknown *o = b->objs[b->idx++];
+            b->cur = o;
+            tt_com_safe_disconnect_object(o);
+            b->cur = nullptr;
+            tt_com_safe_release(o);
+        }
+        delete b;
+    });
+    while (batch->idx < batch->objs.size()) {
+        tt::IUnknown *o = batch->objs[batch->idx++];
+        batch->cur = o;
         tt_com_safe_disconnect_object(o);
+        batch->cur = nullptr;
         tt_com_safe_release(o);
     }
+    batch_undo.end();
+    delete batch;
     return S_OK;
 }
 
@@ -2763,14 +2801,32 @@ static WINAPI HRESULT tt_GetFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC ***pppFuncD
         }
         guard->count = i + 1;
     }
-    fd_undo.end();
-    delete guard;
-
     {
         tt::ScopedLock l(g_state_lock);
         g_funcdesc_allocs.push_back({ arr, nfuncs });
     }
-    *pppFuncDescs = arr;
+    if (!tt_poke(pppFuncDescs, arr)) {
+        {
+            tt::ScopedLock l(g_state_lock);
+            for (size_t i = 0; i < g_funcdesc_allocs.size(); i++) {
+                if (g_funcdesc_allocs[i].arr == arr) {
+                    g_funcdesc_allocs.erase(g_funcdesc_allocs.begin() + (long)i);
+                    break;
+                }
+            }
+        }
+        for (ULONG j = 0; j < nfuncs; j++) {
+            FUNCDESC *fd = arr[j];
+            arr[j] = nullptr;
+            if (fd && tt_probe_com_iface(pTypeInfo, 21, true)) { tt::AppCall app; pTypeInfo->ReleaseFuncDesc(fd); }
+        }
+        fd_undo.end();
+        tt_CoTaskMemFree(arr);
+        delete guard;
+        return E_POINTER;
+    }
+    fd_undo.end();
+    delete guard;
     return S_OK;
 }
 

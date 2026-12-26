@@ -17,6 +17,7 @@
 #include "fingerprint.h"
 #include "orpc.h"
 #include "util/com_box.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/unwind_undo.h"
 #include <arpa/inet.h>
@@ -1334,8 +1335,19 @@ public:
     {
         if (!out_ok(v)) return E_POINTER;
         *v = nullptr;
-        if (usage_) { { tt::AppCall app; usage_->ptr->AddRef(); } *v = usage_->ptr; }
-        return S_OK;
+        if (!usage_) return S_OK;
+        tt::UnwindUndo self_undo(static_cast<IDataPlanStatus *>(this), [](void *p) { static_cast<IDataPlanStatus *>(p)->Release(); });
+        AddRef();
+        IInspectable *u = usage_->ptr;
+        { tt::AppCall app; u->AddRef(); }
+        HRESULT hr = S_OK;
+        if (!tt_poke(v, u)) {
+            { tt::AppCall app; u->Release(); }
+            hr = E_POINTER;
+        }
+        self_undo.end();
+        Release();
+        return hr;
     }
     HRESULT WINAPI get_DataLimitInMegabytes(IReference_T<UINT32> **v) override
     {
@@ -1648,17 +1660,23 @@ public:
         *eq = 0;
         if (!other) return S_OK;
         if (!tt_probe_com_iface(other, 11, true)) return E_INVALIDARG;
+        tt::UnwindUndo self_undo(static_cast<IHostName *>(this), [](void *p) { static_cast<IHostName *>(p)->Release(); });
+        AddRef();
         int32_t otype = -1;
         HRESULT hr;
         { tt::AppCall app; hr = other->get_Type(&otype); }
-        if (hr < 0) return hr;
-        if (otype != host_.type) return S_OK;
-        HSTRING ocanon = nullptr;
-        { tt::AppCall app; hr = other->get_CanonicalName(&ocanon); }
-        if (hr < 0) return hr;
-        *eq = (hstr_to_u16(ocanon) == host_.canonical) ? 1 : 0;
-        tt_hstring_delete(ocanon);
-        return S_OK;
+        if (hr >= 0 && otype == host_.type) {
+            HSTRING ocanon = nullptr;
+            { tt::AppCall app; hr = other->get_CanonicalName(&ocanon); }
+            if (hr >= 0) {
+                BYTE same = (hstr_to_u16(ocanon) == host_.canonical) ? 1 : 0;
+                tt_hstring_delete(ocanon);
+                hr = tt_poke_copy(eq, &same, sizeof(same)) ? S_OK : E_POINTER;
+            }
+        }
+        self_undo.end();
+        Release();
+        return hr;
     }
 };
 

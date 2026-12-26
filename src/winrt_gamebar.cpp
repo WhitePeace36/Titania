@@ -6,6 +6,7 @@
  * are always FALSE while event handlers are tracked with proper token/refcount semantics.
  */
 #include "winrt.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include <new>
 #include <pthread.h>
@@ -91,7 +92,21 @@ class GameBarFactory final : public tt::IActivationFactory {
             list.push_back({ id, handler });
         }
         EventRegistrationToken out = { id };
-        memcpy(token, &out, sizeof out);
+        if (!tt_poke_copy(token, &out, sizeof out)) {
+            tt::IUnknown *drop = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                for (size_t i = 0; i < list.size(); i++) {
+                    if (list[i].token == id) {
+                        drop = list[i].handler;
+                        list.erase(list.begin() + (ptrdiff_t)i);
+                        break;
+                    }
+                }
+            }
+            if (drop) { tt::AppCall app; drop->Release(); }
+            return E_POINTER;
+        }
         return S_OK;
     }
 

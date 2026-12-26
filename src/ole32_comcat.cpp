@@ -11,6 +11,7 @@
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
 #include "util/reg_list.h"
+#include "util/unwind_undo.h"
 #include <string>
 #include <vector>
 #include <new>
@@ -299,8 +300,14 @@ public:
     }
     HRESULT WINAPI Wait(DWORD flags, DWORD ms) override
     {
+        tt::UnwindUndo self_undo(static_cast<ISynchronize *>(this), [](void *p) { static_cast<ISynchronize *>(p)->Release(); });
+        AddRef();
+        HANDLE h = h_;
         DWORD index;
-        return ((HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *))tt_builtin_lookup("ole32", "CoWaitForMultipleHandles"))(flags, ms, 1, &h_, &index);
+        HRESULT hr = ((HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *))tt_builtin_lookup("ole32", "CoWaitForMultipleHandles"))(flags, ms, 1, &h, &index);
+        self_undo.end();
+        Release();
+        return hr;
     }
     HRESULT WINAPI Signal() override { return call("SetEvent") ? S_OK : E_FAIL; }
     HRESULT WINAPI Reset() override { return call("ResetEvent") ? S_OK : E_FAIL; }

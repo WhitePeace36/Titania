@@ -49,6 +49,17 @@ WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *src, LCID lci
 
 namespace {
 
+struct SelfPin {
+    tt::IUnknown *u;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit SelfPin(tt::IUnknown *x)
+        : u(x), undo(x, [](void *p) { if (p) ((tt::IUnknown *)p)->Release(); })
+    { if (u) u->AddRef(); }
+    __attribute__((always_inline)) ~SelfPin() { undo.end(); if (u) u->Release(); }
+    SelfPin(const SelfPin &) = delete;
+    SelfPin &operator=(const SelfPin &) = delete;
+};
+
 template <class F> F ext_api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 
 struct SYSTEMTIME_ { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; };
@@ -1667,6 +1678,7 @@ struct OleFontImpl final : IFont_ {
     {
         if (!other) return E_POINTER;
         if (!tt_probe_com_iface(other, 18, true)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IFont_ *>(this));
         BSTR oname = nullptr; CY_ osz = {}; SHORT ow = 0, oc = 0; BOOL oi = 0, ou = 0, os = 0;
         HRESULT hr;
         { tt::AppCall app; hr = other->get_Name(&oname); }
@@ -1674,9 +1686,11 @@ struct OleFontImpl final : IFont_ {
         std::basic_string<WCHAR> oname_str;
         if (oname) {
             size_t olen = 0;
-            if (!tt_safe_cwcsnlen(oname, 32768, &olen)) return S_FALSE;
-            oname_str.assign(oname, olen);
-            tt_SysFreeString(oname);
+            bool ok_name = tt_safe_cwcsnlen(oname, 32768, &olen);
+            if (ok_name) oname_str.assign(oname, olen);
+            if ((uintptr_t)oname >= 4 && tt_mem_readable((const uint8_t *)oname - 4, 4))
+                tt_SysFreeString(oname);
+            if (!ok_name) return S_FALSE;
         }
         {
             tt::AppCall app;
@@ -1781,6 +1795,7 @@ HRESULT WINAPI FontPoint::Advise(tt::IUnknown *sink, DWORD *cookie)
 {
     if (!sink || !cookie || !tt_mem_writable(cookie, sizeof(DWORD))) return E_POINTER;
     if (!tt_probe_com_iface(sink, 3, true)) return E_POINTER;
+    SelfPin self_pin(static_cast<IFont_ *>(o));
     *cookie = 0;
     tt::IUnknown *s = nullptr;
     HRESULT qhr;
@@ -2758,27 +2773,41 @@ static const struct { const char16_t *name; VARTYPE vt; } font_props[7] = {
 HRESULT WINAPI OleFontPropBagTearOff::Load(tt::IUnknown *pPropBag, tt::IUnknown *pErrorLog)
 {
     if (!pPropBag || !tt_probe_com_iface(pPropBag, 4, true)) return E_POINTER;
+    SelfPin self_pin(static_cast<IFont_ *>(o));
+    struct VarPair { VARIANT v, t; };
+    VarPair *vp = new (std::nothrow) VarPair;
+    if (!vp) return E_OUTOFMEMORY;
+    tt_VariantInit(&vp->v);
+    tt_VariantInit(&vp->t);
+    tt::UnwindUndo vp_undo(vp, [](void *p) {
+        auto *x = static_cast<VarPair *>(p);
+        tt_VariantClear(&x->t);
+        tt_VariantClear(&x->v);
+        delete x;
+    });
+    HRESULT ret = S_OK;
     for (int i = 0; i < 7; i++) {
-        VARIANT v, t;
-        tt_VariantInit(&v); tt_VariantInit(&t);
         HRESULT hr;
-        { tt::AppCall app; hr = ((tt_oleaut_com::IPropertyBag_font *)pPropBag)->Read((const WCHAR *)font_props[i].name, &v, pErrorLog); }
-        if (hr == E_INVALIDARG) continue;   /* a property the bag does not have keeps its value */
-        if (hr < 0) return hr;
-        hr = tt_VariantChangeTypeEx(&t, &v, 0x0409, 0, font_props[i].vt);
+        { tt::AppCall app; hr = ((tt_oleaut_com::IPropertyBag_font *)pPropBag)->Read((const WCHAR *)font_props[i].name, &vp->v, pErrorLog); }
+        if (hr == E_INVALIDARG) { tt_VariantClear(&vp->v); continue; }   /* a property the bag does not have keeps its value */
+        if (hr < 0) { tt_VariantClear(&vp->v); ret = hr; break; }
+        hr = tt_VariantChangeTypeEx(&vp->t, &vp->v, 0x0409, 0, font_props[i].vt);
         if (hr >= 0) switch (i) {
-            case 0: hr = o->put_Name(t.bstrVal); break;
-            case 1: hr = o->put_Size(t.cyVal); break;
-            case 2: hr = o->put_Charset(t.iVal); break;
-            case 3: hr = o->put_Weight(t.iVal); break;
-            case 4: hr = o->put_Underline(t.boolVal); break;
-            case 5: hr = o->put_Italic(t.boolVal); break;
-            case 6: hr = o->put_Strikethrough(t.boolVal); break;
+            case 0: hr = o->put_Name(vp->t.bstrVal); break;
+            case 1: hr = o->put_Size(vp->t.cyVal); break;
+            case 2: hr = o->put_Charset(vp->t.iVal); break;
+            case 3: hr = o->put_Weight(vp->t.iVal); break;
+            case 4: hr = o->put_Underline(vp->t.boolVal); break;
+            case 5: hr = o->put_Italic(vp->t.boolVal); break;
+            case 6: hr = o->put_Strikethrough(vp->t.boolVal); break;
         }
-        tt_VariantClear(&v); tt_VariantClear(&t);
-        if (hr < 0) return hr;
+        tt_VariantClear(&vp->t);
+        tt_VariantClear(&vp->v);
+        if (hr < 0) { ret = hr; break; }
     }
-    return S_OK;
+    vp_undo.end();
+    delete vp;
+    return ret;
 }
 HRESULT WINAPI OleFontPropBagTearOff::Save(tt::IUnknown *pPropBag, BOOL, BOOL)
 {
@@ -4115,6 +4144,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     }
     HRESULT WINAPI AddImplType(UINT index, HREFTYPE href) override
     {
+        SelfPin self_pin(static_cast<ICreateTypeInfo2_ *>(this));
         bool mark_disp = false;
         int my_kind = 0;
         {
@@ -5765,6 +5795,7 @@ struct CtlScaledTypeInfo final : ITypeInfo {
     {
         if (!out) return E_INVALIDARG;
         if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        SelfPin self_pin(static_cast<ITypeInfo *>(this));
         if (!tt_probe_com_slots(inner, { 3 }, false)) { *out = nullptr; return E_FAIL; }
         HRESULT hr;
         { tt::AppCall app; hr = inner->GetTypeAttr(out); }
@@ -5785,6 +5816,7 @@ struct CtlScaledTypeInfo final : ITypeInfo {
     {
         if (!out) return E_INVALIDARG;
         if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        SelfPin self_pin(static_cast<ITypeInfo *>(this));
         if (!tt_probe_com_slots(inner, { 5 }, false)) { *out = nullptr; return E_FAIL; }
         HRESULT hr;
         { tt::AppCall app; hr = inner->GetFuncDesc(i, out); }

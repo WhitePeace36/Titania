@@ -7200,6 +7200,7 @@ run "test_h16c_med_1440 wav_stack (Hunt-16 P2A H16C-1: WavSourceReader::open sta
 run "test_h16j_crt_1440 (Hunt-16 P4D CRT/DbgHelp/WinUSB/Cabinet/LZ/PowrProf/CfgMgr32/PDH/Spawn: H16J-1/3..12/14/15 + SIB-H16SA-13)" "TEST_H16J_CRT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16j_crt_1440.exe
 run "test_nw_perf_crt_1440 (New World hot-path leaf prologue elimination: CRT ctype/case/stricmp/wcsicmp/fenv, ntdll CRT, Sleep/CS/SRW/QPC)" "TEST_NW_PERF_CRT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_nw_perf_crt_1440.exe
 run "test_nw_perf_crt_1440 frame_trace (Sleep(0)/SleepEx fast-path & late_active gate under TITANIA_FRAME_TRACE=1)" "TEST_NW_PERF_CRT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_FRAME_TRACE=1 prlimit --core=1 ../titania test_nw_perf_crt_1440.exe
+run "test_h16g_com2_1440 (Hunt-16 P4A COM/WinRT/OLE Worker 2: H16G-12/14/15/16/17/18/19/22 SelfPin, SEH, tt_poke, 8K frame)" "TEST_H16G_COM2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16g_com2_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

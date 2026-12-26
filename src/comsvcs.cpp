@@ -411,16 +411,19 @@ struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_>
     HRESULT WINAPI AsynchronousCall(IServiceCall_ *pIServiceCall) override
     {
         if (!pIServiceCall || !tt_probe_com_slots(pIServiceCall, {3}, true)) return E_INVALIDARG;
+        tt::UnwindUndo self_undo(static_cast<IServiceActivity_ *>(this), [](void *p) { static_cast<IServiceActivity_ *>(p)->Release(); });
+        AddRef();
         auto quwi = COMSVCS_API("kernel32", QueueUserWorkItem, BOOL, DWORD (WINAPI *)(void *), void *, ULONG);
-        if (!quwi) return E_FAIL;
+        if (!quwi) { self_undo.end(); Release(); return E_FAIL; }
         auto *item = new (std::nothrow) AsyncWorkItem{ this, pIServiceCall, nullptr, false };
-        if (!item) return E_OUTOFMEMORY;
+        if (!item) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
         {
             tt::UnwindUndo undo_item(item, [](void *p) { delete static_cast<AsyncWorkItem *>(p); });
             { tt::AppCall app; pIServiceCall->AddRef(); }
             undo_item.end();
         }
-        AddRef();
+        /* Transfer self_undo's ref directly to the queued AsyncWorkItem. */
+        self_undo.end();
         __atomic_add_fetch(&g_mta_queued_items, 1, __ATOMIC_RELAXED);
         if (!quwi(async_worker, item, 0)) {
             __atomic_sub_fetch(&g_mta_queued_items, 1, __ATOMIC_RELAXED);
@@ -468,16 +471,19 @@ HRESULT WINAPI MtsActivityTearOff::SynchronousCall(IMTSCall_ *pCall)
 HRESULT WINAPI MtsActivityTearOff::AsyncCall(IMTSCall_ *pCall)
 {
     if (!pCall || !tt_probe_com_slots(pCall, {3}, true)) return E_INVALIDARG;
+    tt::UnwindUndo self_undo(static_cast<IServiceActivity_ *>(parent_), [](void *p) { static_cast<IServiceActivity_ *>(p)->Release(); });
+    parent_->AddRef();
     auto quwi = COMSVCS_API("kernel32", QueueUserWorkItem, BOOL, DWORD (WINAPI *)(void *), void *, ULONG);
-    if (!quwi) return E_FAIL;
+    if (!quwi) { self_undo.end(); parent_->Release(); return E_FAIL; }
     auto *item = new (std::nothrow) AsyncWorkItem{ parent_, nullptr, pCall, false };
-    if (!item) return E_OUTOFMEMORY;
+    if (!item) { self_undo.end(); parent_->Release(); return E_OUTOFMEMORY; }
     {
         tt::UnwindUndo undo_item(item, [](void *p) { delete static_cast<AsyncWorkItem *>(p); });
         { tt::AppCall app; pCall->AddRef(); }
         undo_item.end();
     }
-    parent_->AddRef();
+    /* Transfer self_undo's ref directly to the queued AsyncWorkItem. */
+    self_undo.end();
     __atomic_add_fetch(&g_mta_queued_items, 1, __ATOMIC_RELAXED);
     if (!quwi(ServiceActivityObj::async_worker, item, 0)) {
         __atomic_sub_fetch(&g_mta_queued_items, 1, __ATOMIC_RELAXED);

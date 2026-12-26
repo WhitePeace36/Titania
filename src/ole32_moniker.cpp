@@ -15,6 +15,7 @@
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
@@ -1841,9 +1842,9 @@ class PointerMoniker final : public IMoniker {
     tt::IUnknown *obj_ = nullptr;
     Marshal marshal_{ this };
 public:
+    /* Takes pre-retained ownership of o (no guest AddRef inside new ctor). */
     explicit PointerMoniker(tt::IUnknown *o = nullptr) : obj_(o)
     {
-        if (obj_) { tt::AppCall app; obj_->AddRef(); }
         auto &lm = MonikerLiveMap<PointerMoniker>::instance();
         lm.add(static_cast<IMoniker *>(this), this);
         lm.add(static_cast<IMarshal_m *>(&marshal_), this);
@@ -1883,14 +1884,19 @@ public:
         if (*piid == IID_IMarshal_m) { AddRef(); *out = static_cast<IMarshal_m *>(&marshal_); return S_OK; }
         return E_NOINTERFACE;
     }
-    HRESULT WINAPI GetClassID(GUID *id) override { if (!id) return E_POINTER; *id = CLSID_PointerMoniker; return S_OK; }
+    HRESULT WINAPI GetClassID(GUID *id) override
+    {
+        if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
+        *id = CLSID_PointerMoniker;
+        return S_OK;
+    }
     HRESULT WINAPI IsDirty() override { return S_FALSE; }
     HRESULT WINAPI Load(void *) override { return E_NOTIMPL; }
     HRESULT WINAPI Save(void *, BOOL) override { return E_NOTIMPL; }
     HRESULT WINAPI GetSizeMax(ULONGLONG *) override { return E_NOTIMPL; }
     HRESULT WINAPI BindToObject(IBindCtx *, IMoniker *, const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (!obj_) return (HRESULT)0x8000FFFF;   /* E_UNEXPECTED */
         tt::AppCall app;
@@ -1899,12 +1905,12 @@ public:
     HRESULT WINAPI BindToStorage(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override { return BindToObject(bc, left, iid, out); }
     HRESULT WINAPI Reduce(IBindCtx *, DWORD, IMoniker **, IMoniker **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         AddRef(); *out = this; return MK_S_REDUCED_TO_SELF;
     }
     HRESULT WINAPI ComposeWith(IMoniker *right, BOOL only_if_not_generic, IMoniker **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (!right) return E_INVALIDARG;
         if (sys_of(right) == MKSYS_ANTIMONIKER) {
@@ -1918,6 +1924,7 @@ public:
     HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         return E_NOTIMPL;
     }
@@ -1928,13 +1935,23 @@ public:
         auto p = ours<PointerMoniker>(other);
         return p && p->obj_ == obj_ ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI Hash(DWORD *out) override { if (!out) return E_POINTER; *out = (DWORD)(uintptr_t)obj_; return S_OK; }
+    HRESULT WINAPI Hash(DWORD *out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = (DWORD)(uintptr_t)obj_;
+        return S_OK;
+    }
     HRESULT WINAPI IsRunning(IBindCtx *, IMoniker *, IMoniker *) override { return obj_ ? S_OK : S_FALSE; }
     HRESULT WINAPI GetTimeOfLastChange(IBindCtx *, IMoniker *, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI Inverse(IMoniker **out) override { if (!out) return E_POINTER; return anti_create(1, out); }
+    HRESULT WINAPI Inverse(IMoniker **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        return anti_create(1, out);
+    }
     HRESULT WINAPI CommonPrefixWith(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (!other) return E_INVALIDARG;
         if (IsEqual(other) == S_OK) { AddRef(); *out = this; return MK_S_US; }
@@ -1943,6 +1960,7 @@ public:
     HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (!other) return E_INVALIDARG;
         return E_NOTIMPL;
@@ -1950,24 +1968,47 @@ public:
     HRESULT WINAPI GetDisplayName(IBindCtx *bc, IMoniker *, WCHAR **out) override
     {
         if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (!bc) return E_INVALIDARG;
         return E_NOTIMPL;
     }
     HRESULT WINAPI ParseDisplayName(IBindCtx *bc, IMoniker *, WCHAR *name, ULONG *eaten, IMoniker **out) override
     {
-        if (!out || !eaten) return E_POINTER;
+        if (!out || !eaten || !tt_mem_writable(out, sizeof(*out)) || !tt_mem_writable(eaten, sizeof(*eaten)))
+            return E_POINTER;
         *out = nullptr; *eaten = 0;
-        if (!obj_) return (HRESULT)0x8000FFFF;
-        IParseDisplayName *pdn = nullptr;
-        HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = obj_->QueryInterface(IID_IParseDisplayName, (void **)&pdn); }
-        if (hr < 0 || !pdn) return hr < 0 ? hr : E_NOINTERFACE;
-        if (!tt_probe_com_iface(pdn, 4, true)) { if (tt_probe_com_iface(pdn, 3, true)) { tt::AppCall app; pdn->Release(); } return E_INVALIDARG; }
-        { tt::AppCall app; hr = pdn->ParseDisplayName(bc, name, eaten, out); pdn->Release(); }
+        tt::UnwindUndo self_undo(static_cast<IMoniker *>(this), [](void *p) { static_cast<IMoniker *>(p)->Release(); });
+        AddRef();
+        tt::IUnknown *o = obj_;
+        HRESULT hr = (HRESULT)0x8000FFFF;
+        if (o) {
+            IParseDisplayName *pdn = nullptr;
+            hr = E_NOINTERFACE;
+            { tt::AppCall app; hr = o->QueryInterface(IID_IParseDisplayName, (void **)&pdn); }
+            if (hr >= 0 && pdn) {
+                if (!tt_probe_com_iface(pdn, 4, true)) {
+                    if (tt_probe_com_iface(pdn, 3, true)) { tt::AppCall app; pdn->Release(); }
+                    hr = E_INVALIDARG;
+                } else {
+                    tt::CallRefs refs;
+                    refs.hold(pdn, [](void *p) { tt::com_release_safe(static_cast<IParseDisplayName *>(p)); });
+                    { tt::AppCall app; hr = pdn->ParseDisplayName(bc, name, eaten, out); }
+                }
+            } else if (hr >= 0) {
+                hr = E_NOINTERFACE;
+            }
+        }
+        self_undo.end();
+        Release();
         return hr;
     }
-    HRESULT WINAPI IsSystemMoniker(DWORD *out) override { if (!out) return E_POINTER; *out = MKSYS_POINTERMONIKER; return S_OK; }
+    HRESULT WINAPI IsSystemMoniker(DWORD *out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = MKSYS_POINTERMONIKER;
+        return S_OK;
+    }
 };
 
 static WINAPI HRESULT tt_CreatePointerMoniker(tt::IUnknown *obj, IMoniker **out)
@@ -1976,8 +2017,17 @@ static WINAPI HRESULT tt_CreatePointerMoniker(tt::IUnknown *obj, IMoniker **out)
     if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (obj && !tt_probe_com_iface(obj, 3, true)) return E_POINTER;
-    *out = new (std::nothrow) PointerMoniker(obj);
-    return *out ? S_OK : E_OUTOFMEMORY;
+    if (obj) { tt::AppCall app; obj->AddRef(); }
+    PointerMoniker *m = new (std::nothrow) PointerMoniker(obj);
+    if (!m) {
+        if (obj) { tt::AppCall app; obj->Release(); }
+        return E_OUTOFMEMORY;
+    }
+    if (!tt_poke(out, static_cast<IMoniker *>(m))) {
+        m->Release();
+        return E_POINTER;
+    }
+    return S_OK;
 }
 static HRESULT make_pointer_moniker(const GUID &iid, void **out)
 {
@@ -1997,7 +2047,12 @@ static WINAPI HRESULT tt_CreateGenericComposite(IMoniker *first, IMoniker *rest,
     if (first && !tt_probe_com_iface(first, 12, true)) return E_POINTER;
     if (rest && !tt_probe_com_iface(rest, 3, true)) return E_POINTER;
     if (!first && !rest) return S_OK;
-    if (!first || !rest) { *out = first ? first : rest; { tt::AppCall app; (*out)->AddRef(); } return S_OK; }
+    if (!first || !rest) {
+        IMoniker *m = first ? first : rest;
+        { tt::AppCall app; m->AddRef(); }
+        if (!tt_poke(out, m)) { tt::AppCall app; m->Release(); return E_POINTER; }
+        return S_OK;
+    }
     return make_composite(first, rest, out);
 }
 

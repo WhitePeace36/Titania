@@ -28,6 +28,7 @@
 #include "util/unwind_undo.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/win_id.h"
 extern "C" void tt_com_safe_release(void *);
@@ -1226,7 +1227,10 @@ static WINAPI BOOL tt_InternalCCGetClassInformationFromKey(DDECLASSINFO_ *lpDdeI
     if (pinned && punk) {
         refs.hold((void *)(uintptr_t)key, drain_removed_dde);
         bool alive = probe_com_obj(punk, 3);
-        if (alive) { tt::AppCall app; punk->AddRef(); }
+        if (alive) {
+            { tt::AppCall app; punk->AddRef(); }
+            refs.hold(punk, [](void *p) { tt_com_safe_release(p); });
+        }
         tt::IUnknown *drop = nullptr;
         {
             tt::ScopedLock l(g_state_lock);
@@ -1252,7 +1256,8 @@ static WINAPI BOOL tt_InternalCCGetClassInformationFromKey(DDECLASSINFO_ *lpDdeI
     out.dwThreadId        = tid;
     out.dwRegistrationKey = key;
     out.punk              = in.fClaimFactory ? punk : nullptr;
-    *lpDdeInfo = out;
+    if (!tt_poke_copy(lpDdeInfo, &out, sizeof(out))) return FALSE;
+    if (out.punk) refs.give(out.punk);
     return TRUE;
 }
 
@@ -1297,7 +1302,10 @@ static WINAPI BOOL tt_InternalCCGetClassInformationForDde(const GUID *rclsid, DD
         if (pinned && punk) {
             refs.hold((void *)(uintptr_t)key, drain_removed_dde);
             bool alive = probe_com_obj(punk, 3);
-            if (alive) { tt::AppCall app; punk->AddRef(); }
+            if (alive) {
+                { tt::AppCall app; punk->AddRef(); }
+                refs.hold(punk, [](void *p) { tt_com_safe_release(p); });
+            }
             tt::IUnknown *drop = nullptr;
             {
                 tt::ScopedLock l(g_state_lock);
@@ -1322,7 +1330,8 @@ static WINAPI BOOL tt_InternalCCGetClassInformationForDde(const GUID *rclsid, DD
         out.dwThreadId        = tid;
         out.dwRegistrationKey = key;
         out.punk              = in.fClaimFactory ? punk : nullptr;
-        *lpDdeInfo = out;
+        if (!tt_poke_copy(lpDdeInfo, &out, sizeof(out))) return FALSE;
+        if (out.punk) refs.give(out.punk);
         return TRUE;
     }
 
@@ -1333,6 +1342,7 @@ static WINAPI BOOL tt_InternalCCGetClassInformationForDde(const GUID *rclsid, DD
     if (get_co(&gclsid, mask, nullptr, &IID_IUnknown, (void **)&cf) < 0 || !probe_com_obj(cf, 3))
         return FALSE;
 
+    refs.hold(cf, [](void *p) { tt_com_safe_release(p); });
     DDECLASSINFO_ out = in;
     out.dwContext         = (mask & CLSCTX_LOCAL_SERVER_) ? CLSCTX_LOCAL_SERVER_ : (mask & CLSCTX_INPROC_SERVER_ ? CLSCTX_INPROC_SERVER_ : mask);
     out.dwFlags           = 0;
@@ -1341,10 +1351,11 @@ static WINAPI BOOL tt_InternalCCGetClassInformationForDde(const GUID *rclsid, DD
     if (in.fClaimFactory) {
         out.punk = cf;
     } else {
-        { tt::AppCall app; cf->Release(); }
+        refs.undo(cf);
         out.punk = nullptr;
     }
-    *lpDdeInfo = out;
+    if (!tt_poke_copy(lpDdeInfo, &out, sizeof(out))) return FALSE;
+    if (out.punk) refs.give(out.punk);
     return TRUE;
 }
 
@@ -1437,7 +1448,29 @@ static WINAPI HRESULT tt_InternalMarshalObjRef(OBJREF_ *objref, const GUID *riid
     out.u_objref.u_standard.std.ipid        = ipid;
     out.u_objref.u_standard.saResAddr.wNumEntries     = 0;
     out.u_objref.u_standard.saResAddr.wSecurityOffset = 0;
-    memcpy(objref, &out, OBJREF_STANDARD_SIZE_);
+    if (!tt_poke_copy(objref, &out, OBJREF_STANDARD_SIZE_)) {
+        tt::IUnknown *drop_itf = nullptr;
+        orpc::ObjRef drop_rem{};
+        bool do_drop_rem = false;
+        {
+            tt::ScopedLock l(g_state_lock);
+            for (size_t i = 0; i < g_objref_table.size(); i++) {
+                auto &ent = g_objref_table[i];
+                if (ent.removed) continue;
+                if (ent.oxid != oxid || ent.oid != oid || !(ent.ipid == ipid)) continue;
+                ent.removed = true;
+                if (ent.in_use == 0) {
+                    if (!(ent.mshlflags & MSHLFLAGS_TABLEWEAK_)) drop_itf = ent.itf;
+                    if (ent.has_remote) { drop_rem = ent.remote_ref; do_drop_rem = true; }
+                    g_objref_table.erase(g_objref_table.begin() + (long)i);
+                }
+                break;
+            }
+        }
+        if (do_drop_rem) orpc::drop_ref(drop_rem);
+        if (drop_itf) tt_com_safe_release(drop_itf);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -1517,7 +1550,7 @@ static WINAPI HRESULT tt_InternalUnmarshalObjRef(OBJREF_ *objref, void **ppv, BO
         hr = itf->QueryInterface(hdr.iid, ppv);
     }
     refs.undo(itf);
-    if (hr < 0) *ppv = nullptr;
+    if (hr < 0) tt_poke(ppv, (void *)nullptr);
     return hr;
 }
 
@@ -1788,7 +1821,7 @@ static WINAPI HRESULT tt_InternalDoATClassCreate(LPFNGETCLASSOBJECT_ pfn, const 
     /* Pass validated guest pointers directly so guest pfn never sees host stack addresses */
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = pfn(rclsid, riid, (void **)ppunk); }
-    if (hr < 0) *ppunk = nullptr;
+    if (hr < 0) tt_poke(ppunk, (tt::IUnknown *)nullptr);
     return hr;
 }
 

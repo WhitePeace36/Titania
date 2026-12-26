@@ -678,7 +678,7 @@ static bool read_file(const std::string &path, std::string &out)
     if (st.st_size <= 0 || (uint64_t)st.st_size > (16u << 20)) { close(fd); return false; }
     out.clear();
     out.reserve((size_t)st.st_size);
-    char buf[8192];
+    char buf[2048];
     for (;;) {
         ssize_t n;
         do { n = read(fd, buf, sizeof buf); } while (n < 0 && errno == EINTR);

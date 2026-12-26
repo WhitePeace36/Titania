@@ -15,8 +15,10 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
+#include "util/try_shared.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
@@ -1562,6 +1564,23 @@ public:
 };
 
 class PropSetStg final : public IPropertySetStorage_ {
+    struct SelfPin {
+        PropSetStg *s;
+        bool pinned = false;
+        tt::UnwindUndo undo;
+        __attribute__((always_inline)) explicit SelfPin(PropSetStg *x)
+            : s(x), undo(nullptr, [](void *p) { if (p) static_cast<PropSetStg *>(p)->Release(); })
+        {
+            if (s && s->stg && tt_probe_com_slots(s->stg, {1, 2}, false)) {
+                s->AddRef();
+                pinned = true;
+                undo.held(s);
+            }
+        }
+        __attribute__((always_inline)) ~SelfPin() { undo.end(); if (pinned) s->Release(); }
+        SelfPin(const SelfPin &) = delete;
+        SelfPin &operator=(const SelfPin &) = delete;
+    };
 public:
     IStorage *stg;
     explicit PropSetStg(IStorage *s) : stg(s) {}
@@ -1584,7 +1603,11 @@ public:
         const GUID *piid = tt_refiid_ptr(iid);
         GUID giid{};
         if (!tt_probe_read_guid(piid, &giid)) return E_POINTER;
-        if (giid == IID_IPropertySetStorage) { AddRef(); *out = this; return S_OK; }
+        if (giid == IID_IPropertySetStorage) {
+            AddRef();
+            if (!tt_poke(out, static_cast<void *>(this))) { Release(); return E_POINTER; }
+            return S_OK;
+        }
         if (!stg || !tt_probe_com_slots(stg, {0}, false)) return E_POINTER;
         tt::CallOut app;
         return stg->QueryInterface(giid, out);   /* the storage's identity */
@@ -1604,6 +1627,7 @@ public:
         if ((mode & 0x70) != STGM_SHARE_EXCLUSIVE || (mode & 3) != STGM_READWRITE || (mode & ~(0x73u | STGM_CREATE | STGM_TRANSACTED | STGM_DIRECT)))
             return cfb::STG_E_INVALIDFLAG;
         if (!stg) return E_POINTER;
+        SelfPin self_pin(this);
         ustr name = fmtid_name(fmtid);
         DWORD sm = STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
         HRESULT hr;
@@ -1639,8 +1663,14 @@ public:
                 sub_u.end();
                 tt::com_release_safe(sub);
                 sub = nullptr;
-                p_u.end();
-                *out = p;
+                if (p && !tt_poke(out, static_cast<IPropertyStorage_ *>(p))) {
+                    p_u.end();
+                    p->Release();
+                    p = nullptr;
+                    hr = E_POINTER;
+                } else {
+                    p_u.end();
+                }
             } else if (hr >= 0) {
                 hr = E_FAIL;
             }
@@ -1684,9 +1714,15 @@ public:
         tt::UnwindUndo p_u(p, unwind_release_unk);
         s_u.end();
         tt::com_release_safe(s);
+        if (p && !tt_poke(out, static_cast<IPropertyStorage_ *>(p))) {
+            p_u.end();
+            p->Release();
+            p = nullptr;
+            hr = E_POINTER;
+        } else {
+            p_u.end();
+        }
         if (!p && !keep && tt_probe_com_slots(stg, {12}, false)) { tt::CallOut app; stg->DestroyElement((const WCHAR *)name.c_str()); }   /* no set that is not one */
-        p_u.end();
-        *out = p;
         return p ? S_OK : hr;
     }
     HRESULT WINAPI Open(const GUID *pfmtid, DWORD mode, IPropertyStorage_ **out) override
@@ -1699,6 +1735,7 @@ public:
         if (!tt_probe_read_guid(pfmtid, &fmtid)) return E_POINTER;
         if ((mode & 0x70) != STGM_SHARE_EXCLUSIVE || (mode & ~(0x73u | STGM_TRANSACTED | STGM_DIRECT))) return cfb::STG_E_INVALIDFLAG;
         if (!stg || !tt_probe_com_slots(stg, {4}, false)) return E_POINTER;
+        SelfPin self_pin(this);
         ustr name = fmtid_name(fmtid);
         DWORD sm = (mode & 3) | STGM_SHARE_EXCLUSIVE;
         IStream *s = nullptr;
@@ -1741,8 +1778,8 @@ public:
         if (sub) { sub_u.end(); tt::com_release_safe(sub); }
         if (!p) return E_OUTOFMEMORY;
         if ((hr = p->load()) < 0 || !p->found) { p_u.end(); p->Release(); return hr < 0 ? hr : cfb::STG_E_FILENOTFOUND; }
+        if (!tt_poke(out, static_cast<IPropertyStorage_ *>(p))) { p_u.end(); p->Release(); return E_POINTER; }
         p_u.end();
-        *out = p;
         return S_OK;
     }
     HRESULT WINAPI Delete(const GUID *pfmtid) override
@@ -1751,6 +1788,7 @@ public:
         GUID fmtid{};
         if (!tt_probe_read_guid(pfmtid, &fmtid)) return E_POINTER;
         if (!stg) return E_POINTER;
+        SelfPin self_pin(this);
         ustr name = fmtid_name(fmtid);
         IStream *s = nullptr;
         HRESULT hr = cfb::STG_E_FILENOTFOUND;
@@ -1790,14 +1828,16 @@ public:
         if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (!stg || !tt_probe_com_slots(stg, {11}, false)) return E_POINTER;
+        SelfPin self_pin(this);
         IEnumSTATSTG *e = nullptr;
         HRESULT hr;
         { tt::CallOut app; hr = stg->EnumElements(0, nullptr, 0, &e); }
         if (hr < 0 || !e) return hr < 0 ? hr : E_FAIL;
         tt::UnwindUndo e_u(e, unwind_release_unk);
         if (!tt_probe_com_slots(e, {2, 3}, false)) { e_u.end(); tt::com_release_safe(e); return E_POINTER; }
-        auto items = try_shared<std::vector<STATPROPSETSTG_>>();
-        if (!items) { e_u.end(); tt::com_release_safe(e); return E_OUTOFMEMORY; }
+        auto *raw_items = new (std::nothrow) std::vector<STATPROPSETSTG_>();
+        if (!raw_items) { e_u.end(); tt::com_release_safe(e); return E_OUTOFMEMORY; }
+        tt::UnwindUndo items_u(raw_items, [](void *p) { delete static_cast<std::vector<STATPROPSETSTG_> *>(p); });
         STATSTG st;
         ULONG got;
         for (;;) {
@@ -1825,14 +1865,20 @@ public:
                 s.ctime = st.ctime;
                 s.atime = st.atime;
             }
-            items->push_back(s);   /* the user-defined section rides in the document summary stream: Windows lists only the stream */
+            raw_items->push_back(s);   /* the user-defined section rides in the document summary stream: Windows lists only the stream */
         }
         e_u.end();
         tt::com_release_safe(e);
+        items_u.end();
+        auto items = tt::try_wrap_shared<std::vector<STATPROPSETSTG_>>(raw_items);
+        if (!items) return E_OUTOFMEMORY;
         SetEnum *se = new (std::nothrow) SetEnum();
         if (!se) return E_OUTOFMEMORY;
-        se->items = items;
-        *out = se;
+        se->items = std::move(items);
+        if (!tt_poke(out, static_cast<IEnumSTATPROPSETSTG_ *>(se))) {
+            se->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 };

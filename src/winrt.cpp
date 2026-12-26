@@ -333,7 +333,20 @@ struct RestrictedError final : IErrorInfo_ {
         memcpy(&g, piid, sizeof g);
         if (g == IID_IUnknown || g == IID_IErrorInfo_ || g == IID_IAgileObject) { AddRef(); *out = static_cast<IErrorInfo_ *>(this); return S_OK; }
         if (g == IID_IRestrictedErrorInfo_) {
-            if (app) { { tt::AppCall call; app->AddRef(); } *out = app; return S_OK; }
+            if (app) {
+                tt::UnwindUndo self_undo(static_cast<IErrorInfo_ *>(this), [](void *p) { static_cast<IErrorInfo_ *>(p)->Release(); });
+                AddRef();
+                IRestrictedErrorInfo_ *a = app;
+                HRESULT hr = E_NOINTERFACE;
+                if (tt_probe_com_iface(a, 3, true)) {
+                    { tt::AppCall call; a->AddRef(); }
+                    if (tt_poke(out, static_cast<void *>(a))) hr = S_OK;
+                    else { tt_com_safe_release(a); hr = E_POINTER; }
+                }
+                self_undo.end();
+                Release();
+                return hr;
+            }
             AddRef(); *out = &tear; return S_OK;
         }
         return E_NOINTERFACE;
@@ -355,13 +368,31 @@ struct RestrictedError final : IErrorInfo_ {
     {
         if (!d || !tt_mem_writable(d, sizeof *d)) return E_INVALIDARG;
         if (app) {   /* the program's restricted error: its own description */
-            BSTR_ x = nullptr, r = nullptr, sid = nullptr; HRESULT e = 0;
-            HRESULT h;
-            { tt::AppCall call; h = app->GetErrorDetails(&x, &e, &r, &sid); }
-            if (h != S_OK) { *d = nullptr; return h; }
-            if (r && tt_mem_readable(r, sizeof(WCHAR)) && *(const WCHAR *)r) { tt_SysFreeString(x); *d = r; } else { tt_SysFreeString(r); *d = x; }
-            tt_SysFreeString(sid);
-            return S_OK;
+            tt::UnwindUndo self_undo(static_cast<IErrorInfo_ *>(this), [](void *p) { static_cast<IErrorInfo_ *>(p)->Release(); });
+            AddRef();
+            IRestrictedErrorInfo_ *a = app;
+            HRESULT ret = E_FAIL;
+            if (!tt_probe_com_iface(a, 5, true)) {
+                tt_poke(d, (BSTR_)nullptr);
+            } else {
+                BSTR_ x = nullptr, r = nullptr, sid = nullptr; HRESULT e = 0;
+                HRESULT h;
+                { tt::AppCall call; h = a->GetErrorDetails(&x, &e, &r, &sid); }
+                if (h != S_OK) {
+                    tt_poke(d, (BSTR_)nullptr);
+                    ret = h;
+                } else {
+                    BSTR_ res = nullptr;
+                    if (r && tt_mem_readable(r, sizeof(WCHAR)) && *(const WCHAR *)r) { tt_SysFreeString(x); res = r; }
+                    else { tt_SysFreeString(r); res = x; }
+                    tt_SysFreeString(sid);
+                    if (tt_poke(d, res)) ret = S_OK;
+                    else { tt_SysFreeString(res); ret = E_POINTER; }
+                }
+            }
+            self_undo.end();
+            Release();
+            return ret;
         }
         *d = bstr(restricted.empty() ? desc : restricted);
         return S_OK;
@@ -486,18 +517,27 @@ static WINAPI HRESULT tt_GetRestrictedErrorInfo(IRestrictedErrorInfo_ **out)
     *out = nullptr;
     tt::IUnknown *u = nullptr;
     if (api<HRESULT (WINAPI *)(ULONG, tt::IUnknown **)>("ole32", "GetErrorInfo")(0, &u) != S_OK || !u) return S_FALSE;
+    if (!tt_probe_com_iface(u, 3, true)) return S_FALSE;
     HRESULT hr;
+    IRestrictedErrorInfo_ *ri = nullptr;
     tt::UnwindUndo u_undo(u, tt_com_safe_release);
-    { tt::AppCall call; hr = u->QueryInterface(IID_IRestrictedErrorInfo_, (void **)out); }
-    if (hr != S_OK || !*out) {
-        *out = nullptr;
+    { tt::AppCall call; hr = u->QueryInterface(IID_IRestrictedErrorInfo_, (void **)&ri); }
+    if (hr != S_OK || !ri) {
+        tt_poke(out, (IRestrictedErrorInfo_ *)nullptr);
         set_error_slot(u);
         u_undo.end();
         tt_com_safe_release(u);
         return S_FALSE;
     }
+    tt::UnwindUndo ri_undo(ri, tt_com_safe_release);
     u_undo.end();
     tt_com_safe_release(u);
+    if (!tt_poke(out, ri)) {
+        ri_undo.end();
+        tt_com_safe_release(ri);
+        return E_POINTER;
+    }
+    ri_undo.end();
     return S_OK;
 }
 /* RoOriginateLanguageException: originates the error as RoOriginateError does and keeps the language
@@ -559,8 +599,18 @@ static WINAPI HRESULT tt_RoRegisterForApartmentShutdown(IApartmentShutdown_ *cb,
         tt_com_safe_release(cb);
         return E_OUTOFMEMORY;
     }
-    *id = apartment_id(apt);
-    *cookie = c;
+    uint64_t aid = apartment_id(apt);
+    if (!tt_poke_copy(id, &aid, sizeof(aid)) || !tt_poke(cookie, c)) {
+        IApartmentShutdown_ *drop = nullptr;
+        {
+            tt::ScopedLock l(reg_lock);
+            if (shutdowns)
+                for (size_t i = 0; i < shutdowns->size(); i++)
+                    if ((*shutdowns)[i].cookie == c) { drop = (*shutdowns)[i].cb; shutdowns->erase(shutdowns->begin() + (long)i); break; }
+        }
+        if (drop) tt_com_safe_release(drop);
+        return E_POINTER;
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_RoUnregisterForApartmentShutdown(void *cookie)

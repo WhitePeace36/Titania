@@ -2671,11 +2671,27 @@ public:
         if (!ev || !cookie) return E_INVALIDARG;
         if (!tt_probe_write_obj(cookie)) return E_POINTER;
         if (!tt_probe_com_iface(ev, 10, true)) return E_INVALIDARG;
+        tt::UnwindUndo self_undo(static_cast<I *>(this), [](void *p) { static_cast<I *>(p)->Release(); });
+        AddRef();
         DWORD c = next_cookie_++;
         { tt::AppCall app; ev->AddRef(); }
         events_.push_back({ c, ev });
-        *cookie = c;
-        return S_OK;
+        HRESULT hr = S_OK;
+        if (!tt_poke(cookie, c)) {
+            IFileDialogEvents_ *drop = nullptr;
+            for (size_t i = 0; i < events_.size(); i++) {
+                if (events_[i].first == c) {
+                    drop = events_[i].second;
+                    events_.erase(events_.begin() + (long)i);
+                    break;
+                }
+            }
+            if (drop) { tt::AppCall app; drop->Release(); }
+            hr = E_POINTER;
+        }
+        self_undo.end();
+        Release();
+        return hr;
     }
     HRESULT WINAPI Unadvise(DWORD cookie) override
     {
