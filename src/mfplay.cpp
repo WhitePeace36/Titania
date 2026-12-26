@@ -332,9 +332,9 @@ public:
     {
         out.reset();
         if (!p) return true;
-        ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
-        if (!b) return false;
         { tt::AppCall app; p->AddRef(); }
+        ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
+        if (!b) { tt::com_release_safe(p); return false; }
         out.b_ = b;
         return true;
     }
@@ -400,7 +400,7 @@ public:
         : data_off_(data_off), data_size_(data_size),
           rate_(rate), avg_bps_(avg_bps), block_align_(block_align), duration_(duration)
     {
-        ComRef<IMFByteStream_>::retain(bs, bs_);
+        ComRef<IMFByteStream_>::adopt(bs, bs_);
         ComRef<IMFPresentationDescriptor_>::retain(pd, pd_);
         ComRef<IMFMediaEventQueue_>::retain(queue_, qref_);
         stream_ = new (std::nothrow) WaveMediaStream(this, sd);
@@ -807,10 +807,15 @@ HRESULT try_open_wave_source(IMFByteStream_ *bs, IMFMediaSource_ **out)
     LONGLONG dur = frames_to_100ns(data_size / (uint64_t)ba, rate);
     pd->SetUINT64(MF_PD_DURATION, (ULONGLONG)(dur > 0 ? dur : 0));
 
+    tt::CallRefs refs;
+    refs.hold(sd);
+    refs.hold(pd);
+    { tt::AppCall app; bs->AddRef(); }
+    refs.hold(bs, [](void *p) { tt::com_release_safe(static_cast<IMFByteStream_ *>(p)); });
+
     WaveMediaSource *ws = new (std::nothrow) WaveMediaSource(bs, pd, sd, data_off, data_size, rate, avg_bps, ba, dur);
-    pd->Release();
-    sd->Release();
-    if (!ws || !ws->stream_) {
+    if (ws) refs.give(bs);
+    if (!ws || !ws->bs_ || !ws->stream_) {
         if (ws) ws->Release();
         return E_OUTOFMEMORY;
     }
@@ -845,7 +850,6 @@ public:
     static constexpr DWORD kMaxStreamSinks = 1024u;
     std::unique_ptr<ComRef<tt::IUnknown>[]> stream_sinks_;
     DWORD stream_sink_count_ = 0;
-    bool init_ok_ = true;
     ComRef<IPropertyStore_mfp> metadata_;
 
     bool try_addref()
@@ -871,8 +875,8 @@ public:
     }
     void grab_ref() { AddRef(); }
 
-    MediaItem(MediaPlayer *p, const WCHAR *url, tt::IUnknown *orig_obj, IMFMediaSource_ *src,
-              IMFPresentationDescriptor_ *pd, DWORD_PTR user_data);
+    MediaItem(MediaPlayer *p, const WCHAR *url, DWORD_PTR user_data);
+    bool init(tt::IUnknown *orig_obj, IMFMediaSource_ *src, IMFPresentationDescriptor_ *pd);
     ~MediaItem();
 
     /* Returns an owning reference to our live MediaItem, or nullptr (never calls guest QI). */
@@ -1462,9 +1466,11 @@ public:
             return hr < 0 ? hr : (pd ? E_INVALIDARG : E_FAIL);
         }
         refs.hold(pd, [](void *p) { tt::com_release_safe(static_cast<IMFPresentationDescriptor_ *>(p)); });
-        MediaItem *mi = new (std::nothrow) MediaItem(this, url, obj, src, pd, user_data);
+        MediaItem *mi = new (std::nothrow) MediaItem(this, url, user_data);
         if (!mi) return E_OUTOFMEMORY;
-        if (!mi->init_ok_) { mi->Release(); return E_OUTOFMEMORY; }
+        refs.hold(mi, [](void *p) { static_cast<MediaItem *>(p)->Release(); });
+        if (!mi->init(obj, src, pd)) return E_OUTOFMEMORY;
+        refs.give(mi);
         *out = mi;
         return S_OK;
     }
@@ -2910,15 +2916,19 @@ HRESULT WINAPI SessionCallback::Invoke(IMFAsyncResult_ *r)
 }
 
 /* ---- MediaItem methods ---- */
-MediaItem::MediaItem(MediaPlayer *p, const WCHAR *url, tt::IUnknown *orig_obj, IMFMediaSource_ *src,
-                     IMFPresentationDescriptor_ *pd, DWORD_PTR user_data)
+MediaItem::MediaItem(MediaPlayer *p, const WCHAR *url, DWORD_PTR user_data)
     : player_(p), user_data_(user_data)
 {
     player_->ref();
     if (url) { url_.assign((const char16_t *)url); has_url_ = true; }
-    ComRef<tt::IUnknown>::retain(orig_obj, orig_obj_);
-    ComRef<IMFMediaSource_>::retain(src, source_);
-    ComRef<IMFPresentationDescriptor_>::retain(pd, pd_);
+}
+
+bool MediaItem::init(tt::IUnknown *orig_obj, IMFMediaSource_ *src, IMFPresentationDescriptor_ *pd)
+{
+    if (!ComRef<tt::IUnknown>::retain(orig_obj, orig_obj_) ||
+        !ComRef<IMFMediaSource_>::retain(src, source_) ||
+        !ComRef<IMFPresentationDescriptor_>::retain(pd, pd_))
+        return false;
 
     DWORD caps = 0;
     if (source_) {
@@ -2942,14 +2952,11 @@ MediaItem::MediaItem(MediaPlayer *p, const WCHAR *url, tt::IUnknown *orig_obj, I
         if (n > kMaxStreamSinks) n = kMaxStreamSinks;
         if (n > 0) {
             stream_sinks_.reset(new (std::nothrow) ComRef<tt::IUnknown>[n]);
-            if (!stream_sinks_) {
-                init_ok_ = false;
-            } else {
-                stream_sink_count_ = n;
-            }
+            if (!stream_sinks_) return false;
+            stream_sink_count_ = n;
         }
         tt::CallRefs refs;
-        for (DWORD i = 0; init_ok_ && i < n; i++) {
+        for (DWORD i = 0; i < n; i++) {
             BOOL sel = FALSE;
             IMFStreamDescriptor_ *sd = nullptr;
             HRESULT shr;
@@ -2996,6 +3003,7 @@ MediaItem::MediaItem(MediaPlayer *p, const WCHAR *url, tt::IUnknown *orig_obj, I
     }
     tt::ScopedLock l(media_item_live_lock);
     live_media_items.insert(static_cast<IMFPMediaItem_ *>(this));
+    return true;
 }
 
 MediaItem::~MediaItem()

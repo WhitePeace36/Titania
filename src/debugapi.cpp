@@ -2474,7 +2474,7 @@ static WINAPI NTSTATUS tt_NtWaitForDebugEvent(HANDLE dbg_handle, BOOLEAN alertab
     DBGUI_WAIT_STATE_CHANGE_ out = {};
     NTSTATUS st = wait_dbg_obj(dr.get(), d, end_100ns, has_timeout, alertable != 0, nullptr, false, &out);
     if (st == DBG_ST_TIMEOUT && has_timeout && to > 0) tt_kuser_reach(to);
-    if (st == DBG_ST_SUCCESS) memcpy(state, &out, sizeof out);
+    if (st == DBG_ST_SUCCESS && !tt_poke_copy(state, &out, sizeof out)) return DBG_ST_ACC_VIOL;
     return st;
 }
 

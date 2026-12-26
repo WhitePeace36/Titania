@@ -605,7 +605,7 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
         if (!fin) {
             wake_engine(c);
             if (is_ex) return TRUE;
-            if (out) *out = 0;
+            if (out) (void)tt_poke(out, (DWORD)0);
             tt_set_last_error(ERROR_IO_PENDING);
             return FALSE;
         }
@@ -614,12 +614,13 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
         comm_apc_t apc = op->apc;
         tt_thread *apc_th = op->apc_th;
         delete op;
-        if (out) *out = n;
         if (st >= 0xC0000000) {
+            if (out && !tt_poke(out, n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
             tt_set_last_error(st == 0xC0000005u ? ERROR_NOACCESS :
                               st == 0xC0000185u ? ERROR_IO_DEVICE_ : ERROR_OPERATION_ABORTED_);
             return FALSE;
         }
+        if (out && !tt_poke(out, n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         if (apc) tt_complete_io_apc(apc_th, apc, ov, st, n);
         else tt_overlapped_complete(o, ov, st, n, true);
         return TRUE;
@@ -632,13 +633,13 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
     comm_apc_t apc = op->apc;
     tt_thread *apc_th = op->apc_th;
     delete op;
-    if (out) *out = n;
     if (st >= 0xC0000000) {
-        if (out) *out = 0;
+        if (out && !tt_poke(out, (DWORD)0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         tt_set_last_error(st == 0xC0000005u ? ERROR_NOACCESS :
                           st == 0xC0000185u ? ERROR_IO_DEVICE_ : ERROR_OPERATION_ABORTED_);
         return FALSE;
     }
+    if (out && !tt_poke(out, n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (apc) tt_complete_io_apc(apc_th, apc, ov, st, n);
     else if (ov) tt_overlapped_complete(o, ov, st, n, true);
     return TRUE;

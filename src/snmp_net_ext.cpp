@@ -291,9 +291,7 @@ static bool read_wstr_wsd(const WCHAR *p, std::u16string &out, size_t maxc = 204
 
 static bool com_ptr_readable(const void *p)
 {
-    if (!p || !tt_mem_readable(p, sizeof(void *))) return false;
-    const void *vtbl = *(const void *const *)p;
-    return vtbl && tt_mem_readable(vtbl, 3 * sizeof(void *));
+    return tt_probe_com_iface(p, 3, true);
 }
 
 class WsdXmlContextImpl final : public IWSDXMLContextObj {

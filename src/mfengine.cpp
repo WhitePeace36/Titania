@@ -1559,10 +1559,12 @@ public:
         { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; }
         if (!elements) return E_POINTER;
         if (!tt_probe_com_iface(elements, 6, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        ref();
+        refs.hold(this, unwind_worker_ref);
         DWORD n = 0;
         { tt::AppCall app; n = elements->GetLength(); }
         if (n > 1024) n = 1024;
-        tt::CallRefs refs;
         for (DWORD i = 0; i < n; i++) {
             BSTR url = nullptr, type = nullptr;
             HRESULT uhr;
@@ -1586,6 +1588,7 @@ public:
             refs.undo(url);
         }
         tt::ScopedLock l(lock_);   /* nothing playable: the "no source" error */
+        if (shutdown_) return MF_E_SHUTDOWN;
         net_ = NET_NO_SOURCE; err_code_ = ERR_SRC_NOT_SUPPORTED; err_ext_ = MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
         cmds_.push_back({ C_LOAD, ++gen_, 0, nullptr });   /* reports the error from the worker */
         url_.clear(); have_url_ = false;

@@ -15172,3 +15172,9 @@ src/gdiplus_draw.cpp                 ^test_h15_cln_b_1440\b
 src/wic_codecs.cpp                   ^test_h15_cln_b_1440\b
 src/dsound_fx.cpp                    ^test_h15_cln_b_1440\b
 tests/test_h15_cln_b_1440.c          ^test_h15_cln_b_1440\b
+src/debugapi.cpp                     ^test_h15_cln_c_1440\b
+src/comm.cpp                         ^test_h15_cln_c_1440\b
+src/snmp_net_ext.cpp                 ^test_h15_cln_c_1440\b
+src/mfengine.cpp                     ^test_h15_cln_c_1440\b
+src/mfplay.cpp                       ^test_h15_cln_c_1440\b
+tests/test_h15_cln_c_1440.c          ^test_h15_cln_c_1440\b
