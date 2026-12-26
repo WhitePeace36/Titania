@@ -1528,12 +1528,6 @@ static WINAPI void *tt_WlanAllocateMemory(DWORD dwMemorySize)
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return nullptr;
     }
-#if !TT_64
-    if (dwMemorySize > (256u << 20)) {
-        tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
-        return nullptr;
-    }
-#endif
     void *p = wlan_alloc(dwMemorySize);
     if (!p) tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
     return p;

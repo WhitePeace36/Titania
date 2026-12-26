@@ -10,6 +10,7 @@
 #include "com.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <cstdlib>
@@ -171,7 +172,7 @@ struct XpsPrintJobState {
     bool            doc_started = false;
     bool            doc_closed = false;
     bool            ticket_closed = false;
-    std::vector<BYTE> ticket_buf;
+    tt::TryBuf      ticket_buf;
 
     void add_ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
 
@@ -313,20 +314,14 @@ struct XpsPrintJobStreamObj final : tt::Com<XpsPrintJobStreamObj, IXpsPrintJobSt
         HANDLE ep = nullptr;
         DWORD total_written = 0;
         if (is_ticket_) {
-            constexpr ULONG kMaxTicket = 16u * 1024u * 1024u;
-            if (cb > kMaxTicket) return E_OUTOFMEMORY;
-            std::vector<BYTE> host_buf;
-            if (cb > 0) {
-                const BYTE *b = (const BYTE *)pv;
-                host_buf.assign(b, b + cb);
-            }
+            tt::Malloc<BYTE> host_buf(cb ? (BYTE *)malloc(cb) : nullptr);
+            if (cb && !host_buf) return E_OUTOFMEMORY;
+            if (cb && !tt_peek_copy(host_buf.get(), pv, cb)) return STG_E_INVALIDPOINTER_;
             {
                 tt::ScopedLock g(st_->mu);
                 if (st_->status.completion == XPS_JOB_CANCELLED_) return HR_CANCELLED_;
                 if (st_->ticket_closed) return HR_INVALID_HANDLE_;
-                if (st_->ticket_buf.size() > (size_t)(kMaxTicket - cb)) return E_OUTOFMEMORY;
-                if (!host_buf.empty())
-                    st_->ticket_buf.insert(st_->ticket_buf.end(), host_buf.begin(), host_buf.end());
+                if (cb && !st_->ticket_buf.append(host_buf.get(), cb)) return E_OUTOFMEMORY;
                 ep = st_->ev_progress;
             }
             total_written = cb;
@@ -516,9 +511,40 @@ struct XpsOMPackageTargetObj final : tt::Com<XpsOMPackageTargetObj, IXpsOMPackag
 /* ================================================================== xpssvcs COM stream/pipeline objects */
 
 struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
-    pthread_mutex_t   mu_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<BYTE> data_;
-    ULONGLONG         pos_ = 0;
+    struct FallibleBuf {
+        BYTE  *p = nullptr;
+        size_t len = 0;
+        size_t cap = 0;
+        ~FallibleBuf() { free(p); }
+        bool resize(size_t n)
+        {
+            if (n > cap) {
+                size_t c = n;
+                if (cap && cap <= SIZE_MAX - cap / 2 && n < cap + cap / 2) c = cap + cap / 2;
+                BYTE *q = (BYTE *)realloc(p, c);
+                if (!q && c > n) q = (BYTE *)realloc(p, c = n);
+                if (!q) return false;
+                p = q;
+                cap = c;
+            }
+            if (n > len) memset(p + len, 0, n - len);
+            len = n;
+            return true;
+        }
+        bool copy_from(const FallibleBuf &o)
+        {
+            if (!o.len) { len = 0; return true; }
+            BYTE *q = (BYTE *)malloc(o.len);
+            if (!q) return false;
+            memcpy(q, o.p, o.len);
+            free(p);
+            p = q; len = o.len; cap = o.len;
+            return true;
+        }
+    };
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    FallibleBuf     data_;
+    ULONGLONG       pos_ = 0;
 
     ~SeekableBufferStream() { pthread_mutex_destroy(&mu_); }
 
@@ -543,19 +569,24 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
             *pcbRead = 0;
         }
         if (cb > 0 && (!pv || !tt_mem_writable(pv, cb))) return STG_E_INVALIDPOINTER_;
-        std::vector<BYTE> tmp;
+        BYTE *raw = nullptr;
+        ULONG got = 0;
         {
             tt::ScopedLock g(mu_);
-            ULONGLONG avail = pos_ < data_.size() ? (data_.size() - pos_) : 0;
+            ULONGLONG avail = pos_ < data_.len ? (data_.len - pos_) : 0;
             ULONG n = (ULONG)std::min<ULONGLONG>(cb, avail);
             if (n > 0) {
-                tmp.assign(data_.begin() + (size_t)pos_, data_.begin() + (size_t)pos_ + n);
+                raw = (BYTE *)malloc(n);
+                if (!raw) return E_OUTOFMEMORY;
+                memcpy(raw, data_.p + (size_t)pos_, n);
                 pos_ += n;
+                got = n;
             }
         }
-        if (!tmp.empty()) memcpy(pv, tmp.data(), tmp.size());
-        if (pcbRead) *pcbRead = (ULONG)tmp.size();
-        return tmp.size() == cb ? S_OK : S_FALSE;
+        tt::Malloc<BYTE> tmp(raw);
+        if (got && !tt_poke_copy(pv, tmp.get(), got)) return STG_E_INVALIDPOINTER_;
+        if (pcbRead) *pcbRead = got;
+        return got == cb ? S_OK : S_FALSE;
     }
 
     HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override
@@ -565,19 +596,16 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
             *pcbWritten = 0;
         }
         if (cb > 0 && (!pv || !tt_mem_readable(pv, cb))) return STG_E_INVALIDPOINTER_;
-        constexpr ULONGLONG kMaxBuf = 256ull * 1024ull * 1024ull;
-        if (cb > kMaxBuf) return E_OUTOFMEMORY;
-        std::vector<BYTE> tmp;
-        if (cb > 0) {
-            const BYTE *b = (const BYTE *)pv;
-            tmp.assign(b, b + cb);
-        }
+        tt::Malloc<BYTE> tmp(cb ? (BYTE *)malloc(cb) : nullptr);
+        if (cb && !tmp) return E_OUTOFMEMORY;
+        if (cb && !tt_peek_copy(tmp.get(), pv, cb)) return STG_E_INVALIDPOINTER_;
         {
             tt::ScopedLock g(mu_);
-            if (pos_ > kMaxBuf || cb > kMaxBuf - pos_) return E_OUTOFMEMORY;
-            ULONGLONG end = pos_ + cb;
-            if (end > data_.size()) data_.resize((size_t)end, 0);
-            if (!tmp.empty()) memcpy(data_.data() + pos_, tmp.data(), tmp.size());
+            ULONGLONG end = 0;
+            if (__builtin_add_overflow(pos_, (ULONGLONG)cb, &end) || end > (ULONGLONG)SIZE_MAX)
+                return E_OUTOFMEMORY;
+            if (end > data_.len && !data_.resize((size_t)end)) return E_OUTOFMEMORY;
+            if (cb) memcpy(data_.p + (size_t)pos_, tmp.get(), cb);
             pos_ = end;
         }
         if (pcbWritten) *pcbWritten = cb;
@@ -594,7 +622,7 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
             LONGLONG base = 0;
             if (dwOrigin == 0 /* STREAM_SEEK_SET */) base = 0;
             else if (dwOrigin == 1 /* STREAM_SEEK_CUR */) base = (LONGLONG)pos_;
-            else if (dwOrigin == 2 /* STREAM_SEEK_END */) base = (LONGLONG)data_.size();
+            else if (dwOrigin == 2 /* STREAM_SEEK_END */) base = (LONGLONG)data_.len;
             else return STG_E_INVALIDFUNCTION_;
             LONGLONG next = 0;
             if (__builtin_add_overflow(base, dlibMove, &next) || next < 0) return STG_E_SEEKERROR_;
@@ -607,9 +635,9 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
 
     HRESULT WINAPI SetSize(ULONGLONG libNewSize) override
     {
-        if (libNewSize > 256ull * 1024ull * 1024ull) return E_OUTOFMEMORY;
+        if (libNewSize > (ULONGLONG)SIZE_MAX) return E_OUTOFMEMORY;
         tt::ScopedLock g(mu_);
-        data_.resize((size_t)libNewSize, 0);
+        if (!data_.resize((size_t)libNewSize)) return E_OUTOFMEMORY;
         return S_OK;
     }
 
@@ -628,12 +656,12 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
         BYTE *chunk = nullptr;
         {
             tt::ScopedLock g(mu_);
-            ULONGLONG avail = pos_ < data_.size() ? (data_.size() - pos_) : 0;
+            ULONGLONG avail = pos_ < data_.len ? (data_.len - pos_) : 0;
             n = (size_t)std::min<ULONGLONG>(cb, std::min<ULONGLONG>(avail, 0xFFFFFFFFu));
             if (n) {
                 chunk = (BYTE *)tt_heap_alloc(n, false);
                 if (!chunk) return E_OUTOFMEMORY;
-                memcpy(chunk, data_.data() + (size_t)pos_, n);
+                memcpy(chunk, data_.p + (size_t)pos_, n);
                 pos_ += n;
             }
         }
@@ -666,7 +694,7 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
         ULONGLONG sz = 0;
         {
             tt::ScopedLock g(mu_);
-            sz = data_.size();
+            sz = data_.len;
         }
         STATSTG_xps_ st = {};
         st.type = 2 /* STGTY_STREAM */;
@@ -683,7 +711,10 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
         if (!c) return E_OUTOFMEMORY;
         {
             tt::ScopedLock g(mu_);
-            c->data_ = data_;
+            if (!c->data_.copy_from(data_)) {
+                c->Release();
+                return E_OUTOFMEMORY;
+            }
             c->pos_ = pos_;
         }
         *ppstm = static_cast<IStream_ *>(c);

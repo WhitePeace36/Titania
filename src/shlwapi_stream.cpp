@@ -512,7 +512,6 @@ static WINAPI HRESULT tt_SHReadDataBlockList(IStream_ *s, DBH **list)
     if (*list) { tt_LocalFree(*list); *list = nullptr; }
     /* the items are laid out as SHAddDataBlock would (containers for odd sizes, ~0 signatures
      * dropped) in one fallible buffer and allocated once at the end: linear in the item count */
-    constexpr size_t kMaxDataBlockListBytes = 0x10000000u; /* 256 MiB cap (matches WrapperStream) */
     tt::CallRefs refs;
     auto *out = new (std::nothrow) tt::TryBuf();
     if (!out) return E_OUTOFMEMORY;
@@ -552,7 +551,7 @@ static WINAPI HRESULT tt_SHReadDataBlockList(IStream_ *s, DBH **list)
         DWORD slot = size & 3 ? ((size + 3) & ~3u) + (DWORD)sizeof(DBH) : size;
         size_t next_sz = 0, with_term = 0;
         if (!tt::checked_add(out->size(), (size_t)slot, &next_sz) ||
-            !tt::checked_add(next_sz, (size_t)4, &with_term) || with_term > kMaxDataBlockListBytes) {
+            !tt::checked_add(next_sz, (size_t)4, &with_term)) {
             hr = E_OUTOFMEMORY; break;
         }
         if (slot != size) {
@@ -565,13 +564,16 @@ static WINAPI HRESULT tt_SHReadDataBlockList(IStream_ *s, DBH **list)
             if (!out->append(item, size)) { hr = E_OUTOFMEMORY; break; }
         }
     }
-    if (hr != E_OUTOFMEMORY && out->size() && out->size() <= kMaxDataBlockListBytes - 4) {
-        if (DBH *l = (DBH *)tt_LocalAlloc(0x40 /* LMEM_ZEROINIT */, out->size() + 4)) {
-            memcpy(l, out->data(), out->size());
-            if (!tt_poke(list, l)) {
-                tt_LocalFree(l);
-                return E_POINTER;
-            }
+    if (hr != E_OUTOFMEMORY && out->size()) {
+        size_t alloc_sz = 0;
+        if (tt::checked_add(out->size(), (size_t)4, &alloc_sz)) {
+            if (DBH *l = (DBH *)tt_LocalAlloc(0x40 /* LMEM_ZEROINIT */, alloc_sz)) {
+                memcpy(l, out->data(), out->size());
+                if (!tt_poke(list, l)) {
+                    tt_LocalFree(l);
+                    return E_POINTER;
+                }
+            } else if (SUCCEEDED(hr)) hr = E_OUTOFMEMORY;
         } else if (SUCCEEDED(hr)) hr = E_OUTOFMEMORY;
     }
     return hr;

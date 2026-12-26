@@ -1038,11 +1038,11 @@ static void test_h13p3_and_17_coremessaging(void)
         CHECK(fn_share(mb, &mb2) == S_OK && mb2 == mb, "H13P-17 blob share");
         CHECK(fn_rel(mb2) == S_OK && fn_rel(mb) == S_OK, "H13P-17 blob release");
         mb = NULL;
-        CHECK(fn_blob(payload, 65u * 1024u * 1024u, &mb) == E_OUTOFMEMORY && mb == NULL, "H13P-17 blob >64MiB");
+        CHECK(fn_blob(payload, 65u * 1024u * 1024u, &mb) == E_INVALIDARG && mb == NULL, "H13P-17 blob unreadable 65MiB");
         CHECK(fn_str(L"hi", 2, &mb) == S_OK && mb != NULL, "H13P-17 str create");
         if (mb) CHECK(fn_rel(mb) == S_OK, "H13P-17 str release");
         mb = NULL;
-        CHECK(fn_str(L"hi", 33u * 1024u * 1024u, &mb) == E_OUTOFMEMORY && mb == NULL, "H13P-17 str >32M wchar");
+        CHECK(fn_str(L"hi", 33u * 1024u * 1024u, &mb) == E_INVALIDARG && mb == NULL, "H13P-17 str unreadable 33M wchar");
     }
 }
 

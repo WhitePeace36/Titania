@@ -443,7 +443,7 @@ static void test_h12t12_dpa(void)
     BOOL mr = g_dpa.DPA_Merge(&fake_huge, d2, 2 /* DPAM_NORMAL, unsorted */, dpa_cmp_normal, dpa_merge_normal, 0);
     CHECK(mr == FALSE, "DPA_Merge must return FALSE when DPA_Sort fails, got %d", mr);
 
-    /* 4. DPA_SaveStream bounded/fallible alloc: cnt > (1 << 24) returns E_OUTOFMEMORY */
+    /* 4. DPA_SaveStream uncapped >16M items: fallible alloc + SEH unwind (SIB-ALIM-13) */
     struct MockStream ms = { &g_ms_vtbl, { 0 }, 0, 0 };
     int huge_cnt = (1 << 24) + 1;
     size_t huge_bytes = (size_t)huge_cnt * sizeof(void *);
@@ -451,8 +451,10 @@ static void test_h12t12_dpa(void)
     CHECK(sparse_ptrs != NULL, "VirtualAlloc sparse_ptrs (%lu bytes)", (unsigned long)huge_bytes);
     if (sparse_ptrs) {
         TEST_DPA big_dpa = { huge_cnt, sparse_ptrs, GetProcessHeap(), 8, huge_cnt };
-        HRESULT shr = g_dpa.DPA_SaveStream(&big_dpa, dpa_stream_raise, &ms, NULL);
-        CHECK(shr == E_OUTOFMEMORY, "DPA_SaveStream >16M items got hr=0x%lx want E_OUTOFMEMORY", (unsigned long)shr);
+        struct save_call_arg big_sa = { &big_dpa, &ms };
+        ctx.code = 0;
+        CHECK(seh_call(call_dpa_save_raise, &big_sa, &ctx) == 1 && ctx.code == 0xE0001215u,
+              "DPA_SaveStream >16M items must enter callback and unwind cleanly");
         VirtualFree(sparse_ptrs, 0, MEM_RELEASE);
     }
 

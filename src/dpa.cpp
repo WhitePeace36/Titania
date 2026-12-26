@@ -240,21 +240,17 @@ bool dpa_reserve(DPA *d, int n)
 {
     if (!d || !tt_mem_writable(d, sizeof(*d)) || !d->heap || d->count < 0 || d->max < 0 || d->count > d->max || n < 0)
         return false;
-    if (n > (1 << 24)) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return false;
-    }
     if (n <= d->max) {
         size_t need = 0;
         if (n > 0 && (!d->ptrs || !tt::checked_mul((size_t)n, sizeof(void *), &need) || !tt_mem_writable(d->ptrs, need)))
             return false;
         return true;
     }
-    int grow = (d->grow > 0 && d->grow <= (1 << 20)) ? d->grow : 8;
+    int grow = d->grow > 0 ? d->grow : 8;
     int rem = 0, nmax = 0;
     size_t bytes = 0;
     if (!tt::checked_add(n, grow - 1, &rem)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
-    if (!tt::checked_mul(rem / grow, grow, &nmax) || nmax < n || nmax > (1 << 24)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    if (!tt::checked_mul(rem / grow, grow, &nmax) || nmax < n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     if (!tt::checked_mul((size_t)nmax, sizeof(void *), &bytes)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     void **p = (void **)heap_realloc(d->heap, d->ptrs, bytes);
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
@@ -321,7 +317,7 @@ static WINAPI int tt_DPA_GetPtrIndex(DPA *d, const void *p)
 }
 static WINAPI BOOL tt_DPA_SetPtr(DPA *d, int i, void *p)
 {
-    if (!d || !tt_mem_writable(d, sizeof(*d)) || i < 0 || i == INT_MAX || i >= (1 << 24)) return FALSE;
+    if (!d || !tt_mem_writable(d, sizeof(*d)) || i < 0 || i == INT_MAX) return FALSE;
     if (d->count < 0 || d->max < 0) return FALSE;
     if (i >= d->count) {   /* grows the array, the gap is zeroed */
         if (!dpa_reserve(d, i + 1)) return FALSE;
@@ -371,7 +367,7 @@ static WINAPI BOOL tt_DPA_Sort(DPA *d, dpa_compare_t cmp, LPARAM lp)
     if (cnt <= 1) return TRUE;
     void **src_ptrs = d->ptrs;
     size_t bytes = 0;
-    if (!src_ptrs || cnt > (1 << 24) || !tt::checked_mul((size_t)cnt, sizeof(void *), &bytes)) return FALSE;
+    if (!src_ptrs || !tt::checked_mul((size_t)cnt, sizeof(void *), &bytes)) return FALSE;
     void **tmp = (void **)malloc(bytes);
     if (!tmp) return FALSE;
     struct FreeGuard { void *p; ~FreeGuard() { free(p); } } tmp_guard{ tmp };
@@ -577,22 +573,19 @@ static WINAPI HRESULT tt_DPA_LoadStream(DPA **phdpa, dpa_stream_t pfn, void *pst
         { tt::AppCall app; vtbl.Seek(stm, (int64_t)start_pos, 0 /* STREAM_SEEK_SET */, nullptr); }
         return E_OUTOFMEMORY;
     }
-    if (hdr.dwItems > 0 && !dpa_reserve(d, (int)hdr.dwItems)) {
-        tt_DPA_Destroy(d);
-        { tt::AppCall app; vtbl.Seek(stm, (int64_t)start_pos, 0 /* STREAM_SEEK_SET */, nullptr); }
-        return E_OUTOFMEMORY;
-    }
-
     tt::UnwindUndo dpa_undo(d, [](void *p) { tt_DPA_Destroy((DPA *)p); });
     int count = d->count;
-    void **ptrs = d->ptrs;
     HRESULT res = S_OK;
     for (DWORD i = 0; i < hdr.dwItems; i++) {
         DPASTREAMINFO_ info = { count, nullptr };
         HRESULT cb_hr;
         { tt::AppCall app; cb_hr = pfn(&info, pstream, inst); }
         if (cb_hr == S_OK) {
-            ptrs[count++] = info.pvItem;
+            if (count == d->max && !dpa_reserve(d, count + 1)) {
+                res = E_OUTOFMEMORY;
+                break;
+            }
+            d->ptrs[count++] = info.pvItem;
             d->count = count;
         } else if (cb_hr == S_FALSE) {
             res = S_FALSE;
@@ -602,6 +595,11 @@ static WINAPI HRESULT tt_DPA_LoadStream(DPA **phdpa, dpa_stream_t pfn, void *pst
         }
     }
     dpa_undo.end();
+    if (res == E_OUTOFMEMORY) {
+        tt_DPA_Destroy(d);
+        { tt::AppCall app; vtbl.Seek(stm, (int64_t)start_pos, 0 /* STREAM_SEEK_SET */, nullptr); }
+        return E_OUTOFMEMORY;
+    }
     if (!tt_poke(phdpa, d)) {
         tt_DPA_Destroy(d);
         return E_INVALIDARG;
@@ -621,7 +619,6 @@ static WINAPI HRESULT tt_DPA_SaveStream(DPA *d, dpa_stream_t pfn, void *pstream,
     if (cnt < 0 || (cnt > 0 && (!ptrs || !tt::checked_mul((size_t)cnt, sizeof(void *), &bytes) ||
         !tt_mem_readable(ptrs, bytes))))
         return E_INVALIDARG;
-    if (cnt > (1 << 24)) return E_OUTOFMEMORY;
     dpa_IStreamVtbl vtbl{};
     if (!snapshot_dpa_stream_vtbl(pstream, &vtbl)) return E_INVALIDARG;
     dpa_IStream *stm = (dpa_IStream *)pstream;

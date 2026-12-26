@@ -25,6 +25,7 @@
 #include "util/acp_cut.h"
 #include "util/guest_copy.h"
 #include "util/k32_alloc.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "xwindow.h"
@@ -1407,10 +1408,6 @@ static BOOL set_comp(void *himc, DWORD index, const void *comp, DWORD clen, cons
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (index == SCS_SETSTR && (clen > (1u << 20) || rlen > (1u << 20))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
     BOOL dr = call_ime_set_comp(himc, index, comp, clen, read, rlen, ansi);
     if (dr != -1) return dr;
     if (index != SCS_SETSTR) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1437,7 +1434,8 @@ static WINAPI BOOL tt_ImmNotifyIME(void *himc, DWORD action, DWORD index, DWORD 
     imc_ref c = ctx_of(himc);
     if (!c) return FALSE;
     imc_unwind_guard c_guard(c);
-    if (notify_active_ime(himc, action, index, value) != -1) return TRUE;
+    BOOL dr = notify_active_ime(himc, action, index, value);
+    if (dr != -1) return dr;
     if (action != NI_COMPOSITIONSTR) return action == 0x10 /* NI_OPENCANDIDATE */ || action == 0x11 || action == 0x12 || action == 0x13 ? TRUE : FALSE;
     HWND h = owner_of(c.get());
     bool had_result = false;
@@ -1553,10 +1551,9 @@ struct CANDIDATELIST_HDR_ {
 };
 static_assert(sizeof(CANDIDATELIST_HDR_) == 24, "CANDIDATELIST header ABI size");
 
-static constexpr DWORD kMaxCandImcc = 16u << 20;
-static bool snapshot_cand_info(void *himc, std::vector<uint8_t> *out)
+static bool snapshot_cand_info(void *himc, tt::TryBuf *out)
 {
-    out->clear();
+    *out = tt::TryBuf();
     imc_ref c = ctx_of(himc);
     if (!c) return false;
     HANDLE h = nullptr;
@@ -1570,48 +1567,50 @@ static bool snapshot_cand_info(void *himc, std::vector<uint8_t> *out)
     if (!p) return false;
     DWORD sz = tt_ImmGetIMCCSize(h);
     uint8_t *tmp = nullptr;
-    bool ok = (sz >= sizeof(CANDIDATEINFO_IMM_) && sz <= kMaxCandImcc && tt_mem_readable(p, sz));
+    bool ok = (sz >= sizeof(CANDIDATEINFO_IMM_) && tt_mem_readable(p, sz));
     if (ok) {
         tmp = (uint8_t *)malloc(sz);
         ok = (tmp != nullptr) && tt_peek_copy(tmp, p, sz);
     }
     tt_ImmUnlockIMCC(h);
-    if (ok) out->assign(tmp, tmp + sz);
+    if (ok) ok = out->append(tmp, sz);
     free(tmp);
     return ok;
 }
 
-static bool build_cand_list(const std::vector<uint8_t> &raw, DWORD index, bool want_wide,
-                            bool src_wide, std::vector<uint8_t> *out)
+static bool build_cand_list(const tt::TryBuf &raw, DWORD index, bool want_wide,
+                            bool src_wide, tt::TryBuf *out)
 {
-    out->clear();
+    *out = tt::TryBuf();
     if (raw.size() < sizeof(CANDIDATEINFO_IMM_)) return false;
+    const uint8_t *rdata = (const uint8_t *)raw.data();
     CANDIDATEINFO_IMM_ ci{};
-    memcpy(&ci, raw.data(), sizeof(ci));
+    memcpy(&ci, rdata, sizeof(ci));
     if (index >= ci.dwCount || index >= 32u) return false;
     DWORD off = ci.dwOffset[index];
     if (off < sizeof(CANDIDATEINFO_IMM_) || off >= raw.size() || raw.size() - off < sizeof(CANDIDATELIST_HDR_))
         return false;
     CANDIDATELIST_HDR_ cl{};
-    memcpy(&cl, raw.data() + off, sizeof(cl));
+    memcpy(&cl, rdata + off, sizeof(cl));
     if (cl.dwSize < sizeof(CANDIDATELIST_HDR_) || cl.dwSize > raw.size() - off) return false;
     if (cl.dwCount > (cl.dwSize - sizeof(CANDIDATELIST_HDR_)) / sizeof(DWORD)) return false;
 
-    const uint8_t *base = raw.data() + off;
-    if (want_wide == src_wide) {
-        out->assign(base, base + cl.dwSize);
-        return true;
-    }
+    const uint8_t *base = rdata + off;
+    if (want_wide == src_wide) return out->append(base, cl.dwSize);
 
     size_t slots = cl.dwCount ? (size_t)cl.dwCount : 1u;
-    size_t hdr_bytes = sizeof(CANDIDATELIST_HDR_) + slots * sizeof(DWORD);
-    if (hdr_bytes > kMaxCandImcc) return false;
-    out->assign(hdr_bytes, 0);
+    size_t slots_bytes = 0, hdr_bytes = 0;
+    if (!tt::checked_mul(slots, sizeof(DWORD), &slots_bytes) ||
+        !tt::checked_add(sizeof(CANDIDATELIST_HDR_), slots_bytes, &hdr_bytes) ||
+        hdr_bytes > UINT32_MAX)
+        return false;
+    tt::Malloc<uint8_t> hdr_zero((uint8_t *)calloc(1, hdr_bytes));
+    if (!hdr_zero || !out->append(hdr_zero.get(), hdr_bytes)) return false;
     for (DWORD i = 0; i < cl.dwCount; ++i) {
         DWORD src_off = 0;
         memcpy(&src_off, base + sizeof(CANDIDATELIST_HDR_) + (size_t)i * sizeof(DWORD), sizeof(DWORD));
         DWORD dst_off = (DWORD)out->size();
-        memcpy(out->data() + sizeof(CANDIDATELIST_HDR_) + (size_t)i * sizeof(DWORD), &dst_off, sizeof(DWORD));
+        memcpy(const_cast<char *>(out->data()) + sizeof(CANDIDATELIST_HDR_) + (size_t)i * sizeof(DWORD), &dst_off, sizeof(DWORD));
         if (src_wide) {
             std::u16string ws;
             if (src_off < cl.dwSize) {
@@ -1626,12 +1625,15 @@ static bool build_cand_list(const std::vector<uint8_t> &raw, DWORD index, bool w
             }
             std::string as = ws.empty() ? std::string() : to_acp(ws);
             size_t add = 0;
-            if (!tt::checked_add(as.size(), (size_t)1, &add) || add > (size_t)kMaxCandImcc - out->size()) {
-                out->clear();
+            if (!tt::checked_add(as.size(), (size_t)1, &add) || add > (size_t)UINT32_MAX - out->size()) {
+                *out = tt::TryBuf();
                 return false;
             }
-            out->insert(out->end(), (const uint8_t *)as.data(), (const uint8_t *)as.data() + as.size());
-            out->push_back(0);
+            static const uint8_t z1 = 0;
+            if ((as.size() && !out->append(as.data(), as.size())) || !out->append(&z1, 1)) {
+                *out = tt::TryBuf();
+                return false;
+            }
         } else {
             std::string as;
             if (src_off < cl.dwSize) {
@@ -1642,22 +1644,25 @@ static bool build_cand_list(const std::vector<uint8_t> &raw, DWORD index, bool w
             std::u16string ws = as.empty() ? std::u16string() : from_acp(as.data(), (int)as.size());
             size_t wb = 0, add = 0;
             if (!tt::checked_mul(ws.size(), sizeof(char16_t), &wb) ||
-                !tt::checked_add(wb, (size_t)2, &add) || add > (size_t)kMaxCandImcc - out->size()) {
-                out->clear();
+                !tt::checked_add(wb, (size_t)2, &add) || add > (size_t)UINT32_MAX - out->size()) {
+                *out = tt::TryBuf();
                 return false;
             }
-            if (wb) out->insert(out->end(), (const uint8_t *)ws.data(), (const uint8_t *)ws.data() + wb);
-            out->push_back(0); out->push_back(0);
+            static const uint8_t z2[2] = { 0, 0 };
+            if ((wb && !out->append(ws.data(), wb)) || !out->append(z2, 2)) {
+                *out = tt::TryBuf();
+                return false;
+            }
         }
     }
     cl.dwSize = (DWORD)out->size();
-    memcpy(out->data(), &cl, sizeof(cl));
+    memcpy(const_cast<char *>(out->data()), &cl, sizeof(cl));
     return true;
 }
 
 static DWORD candidate_list(void *himc, DWORD index, void *buf, DWORD len, bool want_wide)
 {
-    std::vector<uint8_t> raw, out;
+    tt::TryBuf raw, out;
     if (!snapshot_cand_info(himc, &raw)) return 0;
     if (!build_cand_list(raw, index, want_wide, active_ime_is_unicode(), &out)) return 0;
     DWORD need = (DWORD)out.size();
@@ -1676,7 +1681,7 @@ static DWORD candidate_list_count(void *himc, DWORD *count, bool want_wide)
 {
     if (!count || !tt_mem_writable(count, sizeof(DWORD))) return 0;
     *count = 0;
-    std::vector<uint8_t> raw;
+    tt::TryBuf raw;
     if (!snapshot_cand_info(himc, &raw)) return 0;
     CANDIDATEINFO_IMM_ ci{};
     memcpy(&ci, raw.data(), sizeof(ci));
@@ -1684,7 +1689,7 @@ static DWORD candidate_list_count(void *himc, DWORD *count, bool want_wide)
     bool src_wide = active_ime_is_unicode();
     DWORD total = (DWORD)sizeof(CANDIDATEINFO_IMM_);
     for (DWORD i = 0; i < ci.dwCount; ++i) {
-        std::vector<uint8_t> one;
+        tt::TryBuf one;
         if (build_cand_list(raw, i, want_wide, src_wide, &one)) {
             if (!tt::checked_add(total, (DWORD)one.size(), &total)) return 0;
         } else if (want_wide != src_wide) {
@@ -3210,12 +3215,12 @@ static WORD read_ime_lang_id(LPCWSTR path)
     if (gvis && gvi && vqv) {
         DWORD dummy = 0;
         DWORD sz = gvis(path, &dummy);
-        if (sz > 0 && sz <= (4u << 20)) {
-            std::vector<uint8_t> buf(sz);
-            if (gvi(path, 0, sz, buf.data())) {
+        if (sz > 0) {
+            tt::Malloc<uint8_t> buf((uint8_t *)malloc(sz));
+            if (buf && gvi(path, 0, sz, buf.get())) {
                 void *tr = nullptr;
                 UINT tr_len = 0;
-                if (vqv(buf.data(), (LPCWSTR)u"\\VarFileInfo\\Translation", &tr, &tr_len) && tr && tr_len >= 4) {
+                if (vqv(buf.get(), (LPCWSTR)u"\\VarFileInfo\\Translation", &tr, &tr_len) && tr && tr_len >= 4) {
                     WORD w0 = 0;
                     memcpy(&w0, tr, sizeof(WORD));
                     if (w0) lang = w0;
@@ -3700,7 +3705,6 @@ static WINAPI BOOL tt_ImmLoadIME(void *hkl)
 
 static WINAPI HANDLE tt_ImmCreateIMCC(DWORD dwSize)
 {
-    if (dwSize > (256u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     return tt_GlobalAlloc(0x0042u /* GHND = GMEM_MOVEABLE | GMEM_ZEROINIT */, dwSize < 4u ? 4u : dwSize);
 }
 
@@ -3927,16 +3931,14 @@ static WINAPI BOOL tt_ImmGenerateMessage(void *himc)
     }
     c.reset();
     if (!n || !hmsg || !hwnd || !tt_window_get(hwnd)) return TRUE;
-    constexpr DWORD kMaxGenMsgs = 65536u;
     TRANSMSG_ *msgs = nullptr;
     DWORD count = 0;
     if (void *p = tt_ImmLockIMCC(hmsg)) {
         DWORD sz = tt_ImmGetIMCCSize(hmsg);
         DWORD max_n = sz / (DWORD)sizeof(TRANSMSG_);
         if (n > max_n) n = max_n;
-        if (n > kMaxGenMsgs) n = kMaxGenMsgs;
-        size_t bytes = (size_t)n * sizeof(TRANSMSG_);
-        if (n && tt_mem_readable(p, bytes)) {
+        size_t bytes = 0;
+        if (n && tt::checked_mul((size_t)n, sizeof(TRANSMSG_), &bytes) && tt_mem_readable(p, bytes)) {
             msgs = (TRANSMSG_ *)malloc(bytes);
             if (msgs && tt_peek_copy(msgs, p, bytes)) count = n;
             else { free(msgs); msgs = nullptr; }

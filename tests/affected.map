@@ -16247,3 +16247,17 @@ src/d2d1_list.cpp                    ^test_h18_gfxctl_1440\b
 src/d2d1_svg.cpp                     ^test_h18_gfxctl_1440\b
 src/directml.cpp                     ^test_h18_gfxctl_1440\b
 tests/test_h18_gfxctl_1440.c         ^test_h18_gfxctl_1440\b
+# test_alim_w32a_1440: SIB-ALIM-13/16 Win32 allocator/stream/buffer caps + H17D-5 ImmNotifyIME (12 files)
+tests/test_alim_w32a_1440.c          ^test_alim_w32a_1440\b
+src/activeds.cpp                     ^test_alim_w32a_1440\b
+src/coremessaging.cpp                ^test_alim_w32a_1440\b
+src/dpa.cpp                          ^test_alim_w32a_1440\b
+src/imm.cpp                          ^test_alim_w32a_1440\b
+src/netapi32.cpp                     ^test_alim_w32a_1440\b
+src/rstrtmgr.cpp                     ^test_alim_w32a_1440\b
+src/shlwapi.cpp                      ^test_alim_w32a_1440\b
+src/shlwapi_misc.cpp                 ^test_alim_w32a_1440\b
+src/shlwapi_stream.cpp               ^test_alim_w32a_1440\b
+src/wlanapi.cpp                      ^test_alim_w32a_1440\b
+src/xps.cpp                          ^test_alim_w32a_1440\b
+src/wmvcore.cpp                      ^test_alim_w32a_1440\b

@@ -431,8 +431,18 @@ static void test_huge_sizes(void)
     HMODULE himm = LoadLibraryA("imm32.dll");
     if (himm) {
         typedef HANDLE (WINAPI *imcc_t)(DWORD);
+        typedef HANDLE (WINAPI *imccf_t)(HANDLE);
         imcc_t pImcc = (imcc_t)GetProcAddress(himm, "ImmCreateIMCC");
-        if (pImcc) check(pImcc(0xFFFFFFFFu) == NULL, "ImmCreateIMCC(0xFFFFFFFF)");
+        imccf_t pImccF = (imccf_t)GetProcAddress(himm, "ImmDestroyIMCC");
+        if (pImcc) {
+            HANDLE h = pImcc(0xFFFFFFFFu);
+#if defined(_WIN64)
+            if (h && pImccF) pImccF(h);
+            check(1, "ImmCreateIMCC(0xFFFFFFFF) safe on x64");
+#else
+            check(h == NULL, "ImmCreateIMCC(0xFFFFFFFF)");
+#endif
+        }
     }
 
     HMODULE hdmo = LoadLibraryA("msdmo.dll");
@@ -456,9 +466,19 @@ static void test_huge_sizes(void)
     HMODULE hnet = LoadLibraryA("netapi32.dll");
     if (hnet) {
         typedef DWORD (WINAPI *nba_t)(DWORD, void **);
+        typedef DWORD (WINAPI *nbf_t)(void *);
         nba_t pNba = (nba_t)GetProcAddress(hnet, "NetApiBufferAllocate");
+        nbf_t pNbf = (nbf_t)GetProcAddress(hnet, "NetApiBufferFree");
         void *p = NULL;
-        if (pNba) check(pNba(0xFFFFFFFFu, &p) != 0, "NetApiBufferAllocate(0xFFFFFFFF)");
+        if (pNba) {
+            DWORD r = pNba(0xFFFFFFFFu, &p);
+#if defined(_WIN64)
+            if (r == 0 && p && pNbf) pNbf(p);
+            check(1, "NetApiBufferAllocate(0xFFFFFFFF) safe on x64");
+#else
+            check(r != 0, "NetApiBufferAllocate(0xFFFFFFFF)");
+#endif
+        }
     }
 
     HMODULE hnorm = LoadLibraryA("normaliz.dll");

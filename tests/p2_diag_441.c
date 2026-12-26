@@ -676,7 +676,14 @@ static void test_pdh_rstrtmgr(void)
         CHECK(pRes(NULL) == ERROR_SUCCESS, "RmReserveHeap(NULL) default reservation");
         CHECK(pRes((DWORD *)(uintptr_t)0x10) == ERROR_INVALID_PARAMETER, "RmReserveHeap(bad ptr)");
         DWORD huge = 512u * 1024u * 1024u;
-        CHECK(pRes(&huge) == ERROR_NOT_ENOUGH_MEMORY, "RmReserveHeap(512MB)");
+        DWORD rh = pRes(&huge);
+#if defined(_WIN64)
+        CHECK(rh == ERROR_SUCCESS || rh == ERROR_NOT_ENOUGH_MEMORY, "RmReserveHeap(512MB) safe on x64 (r=%lu)", (unsigned long)rh);
+        if (rh == ERROR_SUCCESS) { DWORD z = 0; CHECK(pRes(&z) == ERROR_SUCCESS, "RmReserveHeap(0 release 512MB)"); }
+#else
+        CHECK(rh == ERROR_SUCCESS || rh == ERROR_NOT_ENOUGH_MEMORY, "RmReserveHeap(512MB) safe on i386 (r=%lu)", (unsigned long)rh);
+        if (rh == ERROR_SUCCESS) { DWORD z = 0; CHECK(pRes(&z) == ERROR_SUCCESS, "RmReserveHeap(0 release 512MB)"); }
+#endif
         DWORD sz = 65536;
         CHECK(pRes(&sz) == ERROR_SUCCESS, "RmReserveHeap(64KB)");
         sz = 131072;

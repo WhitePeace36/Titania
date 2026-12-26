@@ -5361,7 +5361,7 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
         }
         AVPacket *pkt = av.av_packet_alloc();
         if (!pkt) return E_OUTOFMEMORY;
-        if (av.av_new_packet(pkt, (int)len) < 0) { av.av_packet_free(&pkt); return E_OUTOFMEMORY; }
+        if (len > (DWORD)INT_MAX || av.av_new_packet(pkt, (int)len) < 0) { av.av_packet_free(&pkt); return E_OUTOFMEMORY; }
         if (len && data) memcpy(pkt->data, data, len);
         pkt->stream_index = ms.av_idx;
         int64_t pts = av.av_rescale_q((int64_t)ts, { 1, 10000000 }, st->time_base);
@@ -5389,9 +5389,7 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
         if (len && (!buf || !tt_mem_readable(buf, len))) return E_POINTER;
 #ifdef TT_HAVE_FFMPEG
         tt::TryBuf snap;
-        if (len) {
-            if (len > 64u * 1024u * 1024u || !snap.append(buf, len)) return E_OUTOFMEMORY;
-        }
+        if (len && !snap.append(buf, len)) return E_OUTOFMEMORY;
 #endif
         {
             tt::ScopedLock l(core_.lock);
@@ -6022,7 +6020,6 @@ public:
     {
         if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
         *pp = nullptr;
-        if (sz > 64u * 1024u * 1024u) return E_OUTOFMEMORY;
         auto *b = new (std::nothrow) Buffer(sz);
         if (!b || !b->ok()) { if (b) b->Release(); return E_OUTOFMEMORY; }   /* M2: the payload malloc too */
         *pp = b;

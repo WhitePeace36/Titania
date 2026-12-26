@@ -1281,15 +1281,12 @@ static DWORD  rm_reserved_heap_bytes = 0;
 static WINAPI DWORD tt_RmReserveHeap(DWORD *pSize)
 {
     constexpr DWORD kDefaultReserve = 64u * 1024u;
-    constexpr DWORD kMaxReserve = 256u * 1024u * 1024u;
     DWORD req = kDefaultReserve;
     if (pSize) {
         if (!tt_mem_readable(pSize, sizeof(DWORD)))
             return RM_ERR_INVALID_PARAMETER;
         memcpy(&req, pSize, sizeof(req));
     }
-    if (req > kMaxReserve)
-        return RM_ERR_NOT_ENOUGH_MEMORY;
 
     tt::ScopedLock lock(rm_lock);
     if (req == 0) {

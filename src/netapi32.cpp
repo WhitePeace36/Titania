@@ -1306,7 +1306,6 @@ static WINAPI DWORD tt_NetApiBufferAllocate(DWORD ByteCount, LPVOID *Buffer)
     if (!Buffer) return ERROR_INVALID_PARAMETER;
     if (!tt_mem_writable(Buffer, sizeof(LPVOID))) return ERROR_NOACCESS;
     *Buffer = nullptr;
-    if (ByteCount > (256u << 20)) return ERROR_NOT_ENOUGH_MEMORY;
     void *p = tt_heap_alloc(ByteCount, true);
     if (!p) return ERROR_NOT_ENOUGH_MEMORY;
     *Buffer = p;
@@ -1331,7 +1330,6 @@ static WINAPI DWORD tt_NetApiBufferReallocate(LPVOID OldBuffer, DWORD NewByteCou
         *NewBuffer = nullptr;
         return NERR_Success_;
     }
-    if (NewByteCount > (256u << 20)) return ERROR_NOT_ENOUGH_MEMORY;
     void *p = tt_heap_realloc(OldBuffer, NewByteCount, true);
     if (!p) return ERROR_NOT_ENOUGH_MEMORY;
     *NewBuffer = p;

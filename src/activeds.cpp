@@ -19,6 +19,7 @@
 #include "util/call_refs.h"
 #include "util/wipe.h"
 #include "util/sid.h"
+#include "util/try_alloc.h"
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
 #include <atomic>
@@ -541,9 +542,6 @@ void copy_trunc(WCHAR *dst, size_t n, const WCHAR *src)
 /* AllocADsMem: zeroed LocalAlloc memory (FreeADsMem, or LocalFree) */
 static WINAPI void *tt_AllocADsMem(DWORD cb)
 {
-#if !TT_64
-    if (cb > (256u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-#endif
     return tt_local_alloc(cb, true);
 }
 static WINAPI BOOL tt_FreeADsMem(void *p)
@@ -555,9 +553,6 @@ static WINAPI BOOL tt_FreeADsMem(void *p)
 static WINAPI void *tt_ReallocADsMem(void *old, DWORD cb_old, DWORD cb_new)
 {
     DWORD copy_n = cb_old < cb_new ? cb_old : cb_new;
-#if !TT_64
-    if (cb_new > (256u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-#endif
     if (old && copy_n && !tt_mem_readable(old, copy_n)) return nullptr;
     void *n = tt_AllocADsMem(cb_new);
     if (!n) return nullptr;
@@ -567,12 +562,19 @@ static WINAPI void *tt_ReallocADsMem(void *old, DWORD cb_old, DWORD cb_new)
 static WINAPI WCHAR *tt_AllocADsStr(const WCHAR *s)
 {
     if (!s) return nullptr;
-    std::u16string snap;
-    if (!tt_read_guest_wstr(s, snap, 0x10000000u)) return nullptr;
-    size_t n = (snap.size() + 1) * sizeof(WCHAR);
-    if (n > UINT32_MAX) return nullptr;
+    size_t slen = 0, chars = 0, n = 0;
+    if (!tt_safe_cwcsnlen(s, (size_t)(UINT32_MAX / sizeof(WCHAR)), &slen)) return nullptr;
+    if (!tt::checked_add(slen, (size_t)1, &chars) || !tt::checked_mul(chars, sizeof(WCHAR), &n) || n > UINT32_MAX) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     WCHAR *r = (WCHAR *)tt_AllocADsMem((DWORD)n);
-    if (r) memcpy(r, snap.c_str(), n);
+    if (!r) return nullptr;
+    if (slen && !tt_peek_copy(r, s, slen * sizeof(WCHAR))) {
+        tt_FreeADsMem(r);
+        return nullptr;
+    }
+    r[slen] = 0;
     return r;
 }
 static WINAPI BOOL tt_FreeADsStr(WCHAR *s) { return s ? tt_FreeADsMem(s) : FALSE; }
@@ -629,12 +631,17 @@ static WINAPI HRESULT tt_ADsGetLastError(DWORD *err, WCHAR *text, DWORD text_len
 static WINAPI HRESULT tt_ADsEncodeBinaryData(const BYTE *src, DWORD len, WCHAR **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out)) || (len && (!src || !tt_mem_readable(src, len)))) return E_ADS_BAD_PARAMETER;
-    if (len > 0x10000000) return E_OUTOFMEMORY;
-    WCHAR *r = (WCHAR *)tt_AllocADsMem((len * 3 + 1) * sizeof(WCHAR));
+    size_t chars = 0, bytes = 0;
+    if (!tt::checked_mul((size_t)len, (size_t)3, &chars) ||
+        !tt::checked_add(chars, (size_t)1, &chars) ||
+        !tt::checked_mul(chars, sizeof(WCHAR), &bytes) ||
+        bytes > UINT32_MAX)
+        return E_OUTOFMEMORY;
+    WCHAR *r = (WCHAR *)tt_AllocADsMem((DWORD)bytes);
     if (!r) return E_OUTOFMEMORY;
     static const char hex[] = "0123456789abcdef";
-    for (DWORD i = 0; i < len; i++) { r[i * 3] = '\\'; r[i * 3 + 1] = (WCHAR)hex[src[i] >> 4]; r[i * 3 + 2] = (WCHAR)hex[src[i] & 15]; }
-    r[len * 3] = 0;
+    for (size_t i = 0; i < (size_t)len; i++) { r[i * 3] = '\\'; r[i * 3 + 1] = (WCHAR)hex[src[i] >> 4]; r[i * 3 + 2] = (WCHAR)hex[src[i] & 15]; }
+    r[(size_t)len * 3] = 0;
     *out = r;
     return S_OK;
 }
@@ -653,28 +660,34 @@ static WINAPI HRESULT tt_ADsDecodeBinaryData(const WCHAR *src, BYTE **out, ULONG
         return E_ADS_BAD_PARAMETER;
     *out = nullptr;
     *out_len = 0;
-    std::u16string text;
-    if (!tt_read_guest_wstr(src, text, 1024 * 1024)) return E_ADS_BAD_PARAMETER;
-    std::vector<BYTE> decoded;
-    decoded.reserve(text.size());
-    for (size_t i = 0; i < text.size(); i++) {
-        WCHAR c = (WCHAR)text[i];
+    if (!src) return E_ADS_BAD_PARAMETER;
+    size_t slen = 0;
+    if (!tt_safe_cwcsnlen(src, SIZE_MAX / sizeof(WCHAR), &slen)) return E_ADS_BAD_PARAMETER;
+    tt::Malloc<WCHAR> snap(slen ? (WCHAR *)malloc(slen * sizeof(WCHAR)) : nullptr);
+    if (slen && !snap) return E_OUTOFMEMORY;
+    if (slen && !tt_peek_copy(snap.get(), src, slen * sizeof(WCHAR))) return E_ADS_BAD_PARAMETER;
+    tt::TryBuf decoded;
+    for (size_t i = 0; i < slen; i++) {
+        WCHAR c = snap[i];
+        BYTE b = 0;
         if (c == '\\') {
-            if (i + 2 >= text.size()) return E_ADS_BAD_PARAMETER;
-            int hi = hex_nibble((WCHAR)text[i + 1]);
-            int lo = hex_nibble((WCHAR)text[i + 2]);
+            if (i + 2 >= slen) return E_ADS_BAD_PARAMETER;
+            int hi = hex_nibble(snap[i + 1]);
+            int lo = hex_nibble(snap[i + 2]);
             if (hi < 0 || lo < 0) return E_ADS_BAD_PARAMETER;
-            decoded.push_back((BYTE)((hi << 4) | lo));
+            b = (BYTE)((hi << 4) | lo);
             i += 2;
         } else {
             if (c > 0xFF) return E_ADS_BAD_PARAMETER;
-            decoded.push_back((BYTE)c);
+            b = (BYTE)c;
         }
+        if (!decoded.append(&b, 1)) return E_OUTOFMEMORY;
     }
-    DWORD alloc_sz = (DWORD)(decoded.empty() ? 1 : decoded.size());
+    if (decoded.size() > UINT32_MAX) return E_OUTOFMEMORY;
+    DWORD alloc_sz = (DWORD)(decoded.size() == 0 ? 1 : decoded.size());
     BYTE *buf = (BYTE *)tt_AllocADsMem(alloc_sz);
     if (!buf) return E_OUTOFMEMORY;
-    if (!decoded.empty()) memcpy(buf, decoded.data(), decoded.size());
+    if (decoded.size()) memcpy(buf, decoded.data(), decoded.size());
     *out = buf;
     *out_len = (ULONG)decoded.size();
     return S_OK;
@@ -788,9 +801,11 @@ static WINAPI HRESULT tt_PropVariantToAdsType(VARIANT_ *vars, DWORD count, ADSVA
     if (!count) return S_OK;
     if (!vars || (uint64_t)count > (uint64_t)SIZE_MAX / sizeof(VARIANT_) || !tt_mem_readable(vars, (size_t)count * sizeof(VARIANT_)))
         return E_ADS_BAD_PARAMETER;
-    if ((uint64_t)count > 0x1000000u) return E_OUTOFMEMORY;
+    size_t arr_bytes = 0;
+    if (!tt::checked_mul((size_t)count, sizeof(ADSVALUE_), &arr_bytes) || arr_bytes > UINT32_MAX)
+        return E_OUTOFMEMORY;
 
-    ADSVALUE_ *arr = (ADSVALUE_ *)tt_AllocADsMem(count * (DWORD)sizeof(ADSVALUE_));
+    ADSVALUE_ *arr = (ADSVALUE_ *)tt_AllocADsMem((DWORD)arr_bytes);
     if (!arr) return E_OUTOFMEMORY;
 
     for (DWORD i = 0; i < count; i++) {
@@ -846,7 +861,7 @@ static WINAPI HRESULT tt_PropVariantToAdsType(VARIANT_ *vars, DWORD count, ADSVA
                 tt_AdsFreeAdsValues(arr, i); tt_FreeADsMem(arr); return E_ADS_BAD_PARAMETER;
             }
             int64_t diff = (int64_t)ub - (int64_t)lb + 1;
-            if (diff < 0 || diff > 0x10000000LL) {
+            if (diff < 0 || (uint64_t)diff > (uint64_t)UINT32_MAX) {
                 tt_AdsFreeAdsValues(arr, i); tt_FreeADsMem(arr); return E_ADS_BAD_PARAMETER;
             }
             DWORD n = (DWORD)diff;

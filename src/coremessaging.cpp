@@ -2502,7 +2502,6 @@ static WINAPI HRESULT tt_MsgBlobCreateShared(const void *data, DWORD size, void 
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (size > 64u * 1024u * 1024u) return E_OUTOFMEMORY;
     if (size && (!data || !tt_mem_readable(data, size))) return E_INVALIDARG;
     tt::Malloc<BYTE> buf(size ? (BYTE *)malloc(size) : nullptr);
     if (size && !buf) return E_OUTOFMEMORY;
@@ -2565,14 +2564,16 @@ static WINAPI HRESULT tt_MsgStringCreateShared(const WCHAR *str, DWORD cch, void
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (cch > 32u * 1024u * 1024u) return E_OUTOFMEMORY;
-    size_t bytes = (size_t)cch * sizeof(WCHAR);
+    size_t bytes = 0, total = 0;
+    if (!tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) ||
+        !tt::checked_add(bytes, sizeof(WCHAR), &total))
+        return E_OUTOFMEMORY;
     if (bytes && (!str || !tt_mem_readable(str, bytes))) return E_INVALIDARG;
-    tt::Malloc<BYTE> buf((BYTE *)malloc(bytes + sizeof(WCHAR)));
+    tt::Malloc<BYTE> buf((BYTE *)malloc(total));
     if (!buf) return E_OUTOFMEMORY;
     if (bytes && !tt_peek_copy(buf.get(), str, bytes)) return E_INVALIDARG;
     memset(buf.get() + bytes, 0, sizeof(WCHAR));
-    auto *b = new (std::nothrow) MsgSharedBuf(buf.get(), bytes + sizeof(WCHAR));
+    auto *b = new (std::nothrow) MsgSharedBuf(buf.get(), total);
     if (!b) return E_OUTOFMEMORY;
     buf.release();
     pthread_mutex_lock(&g_msg_lock);

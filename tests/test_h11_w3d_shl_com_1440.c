@@ -474,17 +474,17 @@ static void test_h11w15_buffers(HMODULE shl)
             IStream_Release(ms);
         }
 
-        /* Over-256 MiB stream: must cleanly cap & return E_OUTOFMEMORY with list == NULL (no 4 GiB throw/abort) */
+        /* Over-256 MiB stream: must succeed dynamically via TryBuf without artificial 256 MiB cap (SIB-ALIM-13) */
         HugeBlockStream hbs;
         memset(&hbs, 0, sizeof(hbs));
         hbs.lpVtbl = &g_hbs_vtbl;
         hbs.refs = 1;
         hbs.block_size = 0xfffc; /* 65532 bytes */
-        hbs.num_blocks = 4097;   /* ~256.05 MiB > 0x10000000u cap */
+        hbs.num_blocks = 4097;   /* ~256.05 MiB */
         DBH_t *huge_list = NULL;
         HRESULT hr = fnReadList((IStream *)&hbs, &huge_list);
-        CHECK(hr == E_OUTOFMEMORY && huge_list == NULL,
-              "SHReadDataBlockList >256 MiB cap: hr=0x%lx list=%p", (unsigned long)hr, (void *)huge_list);
+        CHECK(hr == S_OK && huge_list != NULL,
+              "SHReadDataBlockList >256 MiB uncapped: hr=0x%lx list=%p", (unsigned long)hr, (void *)huge_list);
         if (huge_list) fnFreeList(huge_list);
 
         /* Review R1 #2: SEH unwind out of s->Read must free TryBuf out & scratch via CallRefs (no leak) */

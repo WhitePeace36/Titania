@@ -124,10 +124,10 @@ DWORD WINAPI thread_main(void *p)
 /* SHAllocShared: a block of memory (optionally initialised) another process can map with SHLockShared */
 static WINAPI HANDLE tt_SHAllocShared(const void *data, DWORD size, DWORD pid)
 {
-    if (size > (256u << 20)) return nullptr;
     if (data && size && !tt_mem_readable(data, size)) return nullptr;
+    uint64_t total = (uint64_t)size + (uint64_t)sizeof(SharedHeader);
     HANDLE m = K32(CreateFileMappingW, HANDLE, HANDLE, void *, DWORD, DWORD, DWORD, const WCHAR *)(
-        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE_, 0, size + (DWORD)sizeof(SharedHeader), nullptr);
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE_, (DWORD)(total >> 32), (DWORD)(total & 0xFFFFFFFFu), nullptr);
     if (!m) return nullptr;
     SharedHeader *h = (SharedHeader *)K32(MapViewOfFile, void *, HANDLE, DWORD, DWORD, DWORD, size_t)(m, FILE_MAP_ALL_ACCESS_, 0, 0, 0);
     if (!h) { K32(CloseHandle, BOOL, HANDLE)(m); return nullptr; }
