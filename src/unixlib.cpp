@@ -30,6 +30,7 @@
 #include "stack_room.h"
 #include "titania.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/host_name.h"
 #include "module_lookup.h"
 #include "util/unwind_undo.h"
@@ -55,7 +56,7 @@ namespace {
 
 constexpr NTSTATUS ST_SUCCESS = 0, ST_DLL_NOT_FOUND = (NTSTATUS)0xC0000135, ST_INVALID_INFO_CLASS = (NTSTATUS)0xC0000003,
     ST_INFO_LENGTH_MISMATCH = (NTSTATUS)0xC0000004, ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D, ST_NOT_IMPLEMENTED = (NTSTATUS)0xC0000002,
-    ST_NO_CALLBACK_ACTIVE = (NTSTATUS)0xC0000258, ST_NO_MEMORY = (NTSTATUS)0xC0000017;
+    ST_NO_CALLBACK_ACTIVE = (NTSTATUS)0xC0000258, ST_NO_MEMORY = (NTSTATUS)0xC0000017, ST_ACCESS_VIOLATION = (NTSTATUS)0xC0000005;
 
 typedef NTSTATUS (*unixlib_entry_t)(void *args);   /* Linux ABI */
 struct unixlib { std::string path; void *so; const unixlib_entry_t *funcs; };
@@ -263,7 +264,12 @@ static NTSTATUS WINAPI unix_call_dispatcher(UINT64 handle, unsigned int code, vo
     const bool known = is_valid_unixlib_table(table);
     unixlib_entry_t fn = nullptr;
     NTSTATUS pst = 0;
-    if (!tt_probe_read_val(&table[code], &fn, &pst)) return known ? pst : ST_INVALID_PARAMETER;
+    /* Known unixlib tables live in dlopen()'d host .so mappings (> 0x7FFEFFFF on non-LAA i386): read unclamped. */
+    if (known) {
+        if (!tt_peek_copy(&fn, &table[code], sizeof fn)) return ST_ACCESS_VIOLATION;
+    } else if (!tt_probe_read_val(&table[code], &fn, &pst)) {
+        return ST_INVALID_PARAMETER;
+    }
     if (!fn) return known ? ST_NOT_IMPLEMENTED : ST_INVALID_PARAMETER;
     if (!known && !tt_code_executable((const void *)fn)) return ST_INVALID_PARAMETER;
     uintptr_t sp = (uintptr_t)&handle;

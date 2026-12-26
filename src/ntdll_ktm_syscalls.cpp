@@ -667,9 +667,16 @@ static int journal_write(const std::vector<CommitTodo> &todo, std::string &path)
     snprintf(tag, sizeof tag, "%016llx.log", (unsigned long long)r);
     std::string fin = dir + tag;
     std::string tmp = fin + ".new";
-    int fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int fd;
+    do {
+        fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) return -1;
-    if (flock(fd, LOCK_EX | LOCK_NB) || !tt_write_all_fd(fd, all.data(), all.size())) {
+    int fl;
+    do {
+        fl = flock(fd, LOCK_EX | LOCK_NB);
+    } while (fl < 0 && errno == EINTR);
+    if (fl || !tt_write_all_fd(fd, all.data(), all.size())) {
         close(fd);
         unlink(tmp.c_str());
         return -1;
@@ -912,11 +919,18 @@ static void tx_recover(void)
     }
     closedir(d);
     for (const std::string &p : logs) {
-        const int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        int fd;
+        do {
+            fd = open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        } while (fd < 0 && errno == EINTR);
         if (fd < 0) continue;
         struct stat st{};
         std::vector<uint8_t> log;
-        if (!flock(fd, LOCK_EX | LOCK_NB) && !fstat(fd, &st) && st.st_nlink &&
+        int fl;
+        do {
+            fl = flock(fd, LOCK_EX | LOCK_NB);
+        } while (fl < 0 && errno == EINTR);
+        if (!fl && !fstat(fd, &st) && st.st_nlink &&
             tt_read_regular_file(p.c_str(), log, 64u << 20) && carry_on(log))
             (void)unlink(p.c_str());
         close(fd);

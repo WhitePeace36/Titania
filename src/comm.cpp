@@ -144,7 +144,7 @@ struct tt_comm {
     bool modem_started = false, modem_stop = false, modem_exited = false, modem_wait_ok = true, modem_want = false;
     bool gone = false;       /* the device hung up and all it sent is read: nothing more comes from it (engine only) */
     bool hup = false;        /* POLLHUP seen while the input ring was full; stop polling fd until space opens */
-    std::vector<uint8_t> ring; size_t head = 0, count = 0;
+    uint8_t *ring = nullptr; size_t ring_cap = 0, head = 0, count = 0;
     DWORD out_queue = 0;
     COMMTIMEOUTS_ to = {};
     DCB_ kept = {};          /* the fields termios cannot hold */
@@ -158,6 +158,7 @@ struct tt_comm {
     comm_op *wait = nullptr;
     std::vector<comm_op *> done_ovl;   /* finished overlapped operations to complete outside the lock */
     tt_completing completing;          /* complete_overlapped() calls (barrier for cancel/purge/close) */
+    ~tt_comm() { free(ring); }
 };
 
 namespace {
@@ -194,12 +195,12 @@ void record(tt_comm *c, DWORD ev)
 size_t ring_take(tt_comm *c, uint8_t *dst, size_t n, bool *fault = nullptr)
 {
     if (fault) *fault = false;
-    size_t k = n < c->count ? n : c->count, cap = c->ring.size();
+    size_t k = n < c->count ? n : c->count, cap = c->ring_cap;
     if (k && cap) {
         size_t first = cap - c->head;
         if (first > k) first = k;
-        if (!tt_poke_copy(dst, c->ring.data() + c->head, first) ||
-            (k > first && !tt_poke_copy(dst + first, c->ring.data(), k - first))) {
+        if (!tt_poke_copy(dst, c->ring + c->head, first) ||
+            (k > first && !tt_poke_copy(dst + first, c->ring, k - first))) {
             if (fault) *fault = true;
             return 0;
         }
@@ -212,7 +213,7 @@ size_t ring_take(tt_comm *c, uint8_t *dst, size_t n, bool *fault = nullptr)
 /* lock held: read what the device has into the input queue */
 void pull(tt_comm *c)
 {
-    size_t cap = c->ring.size();
+    size_t cap = c->ring_cap;
     while (c->count < cap) {
         uint8_t tmp[1024];
         size_t want = cap - c->count; if (want > sizeof tmp) want = sizeof tmp;
@@ -268,7 +269,7 @@ void poll_status(tt_comm *c)
 uint64_t service(tt_comm *c)
 {
     pull(c);
-    if (c->hup && c->count < c->ring.size()) c->gone = true;
+    if (c->hup && c->count < c->ring_cap) c->gone = true;
     poll_status(c);
     uint64_t now = now_ms(), next = 0;
     auto later = [&](uint64_t t) { if (t && (!next || t < next)) next = t; };
@@ -279,7 +280,7 @@ uint64_t service(tt_comm *c)
         bool fault = false;
         size_t got = ring_take(c, op->buf + op->done, op->n - op->done, &fault);
         if (fault) { op->done = 0; c->reads.pop_front(); finish(c, op, 0xC0000005u /* STATUS_ACCESS_VIOLATION */); continue; }
-        if (got) { op->done += (DWORD)got; op->last_byte = now; pull(c); if (c->hup && c->count < c->ring.size()) c->gone = true; }
+        if (got) { op->done += (DWORD)got; op->last_byte = now; pull(c); if (c->hup && c->count < c->ring_cap) c->gone = true; }
         bool end = op->done == op->n;
         DWORD st = 0;
         if (!end && op->queued_ends && !op->started && op->done) end = true;
@@ -412,9 +413,9 @@ void *engine(void *arg)
             else { uint64_t rem = next - now; timeout = rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem; }
         }
         if (watch && (timeout < 0 || timeout > 10)) timeout = 10;   /* error counters and TX drain have no poll readiness */
-        const bool poll_dev = !c->gone && !(c->hup && c->count >= c->ring.size());
+        const bool poll_dev = !c->gone && !(c->hup && c->count >= c->ring_cap);
         struct pollfd pf[2] = { { c->wake, POLLIN, 0 }, { poll_dev ? c->fd : -1, 0, 0 } };
-        if (poll_dev && c->count < c->ring.size()) pf[1].events |= POLLIN;
+        if (poll_dev && c->count < c->ring_cap) pf[1].events |= POLLIN;
         if (poll_dev && !c->writes.empty()) pf[1].events |= POLLOUT;
         pthread_mutex_unlock(&c->m);
         int r = poll(pf, 2, timeout);
@@ -426,7 +427,7 @@ void *engine(void *arg)
          * once drained or while the ring is full (wake_engine re-checks when a read/purge makes room) */
         if (r > 0 && (pf[1].revents & POLLHUP)) {
             pull(c);
-            if (c->count < c->ring.size()) c->gone = true;
+            if (c->count < c->ring_cap) c->gone = true;
             else c->hup = true;
         }
     }
@@ -671,14 +672,17 @@ HANDLE tt_comm_open(const char *wpath, DWORD access, DWORD flags)
     t.c_cc[K_VMIN] = 0; t.c_cc[K_VTIME] = 0;
     if ((t.c_cflag & CBAUD) != BOTHER) { t.c_cflag = (t.c_cflag & ~(tcflag_t)CBAUD) | BOTHER; t.c_ispeed = t.c_ospeed; }   /* c_ospeed is valid on Linux >= 2.6.20 */
     comm_ioctl(fd, TCSETS2_, &t);
+    uint8_t *ring_buf = (uint8_t *)malloc(DEFAULT_RXQUEUE);
+    if (!ring_buf) { comm_ioctl(fd, TIOCNXCL); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     tt_object *o = tt_object_new(TT_OBJ_FILE);
-    if (!o) { comm_ioctl(fd, TIOCNXCL); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    if (!o) { free(ring_buf); comm_ioctl(fd, TIOCNXCL); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     tt_comm *c = new (std::nothrow) tt_comm();
-    if (!c) { tt_object_release(o); comm_ioctl(fd, TIOCNXCL); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    if (!c) { free(ring_buf); tt_object_release(o); comm_ioctl(fd, TIOCNXCL); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     c->fd = fd;
     pthread_cond_init(&c->c, NULL);
     pthread_cond_init(&c->modem_cv, NULL);
-    c->ring.resize(DEFAULT_RXQUEUE);
+    c->ring = ring_buf;
+    c->ring_cap = DEFAULT_RXQUEUE;
     c->kept.fBinary = 1; c->kept.fDtrControl = 1; c->kept.fRtsControl = 1; c->kept.fTXContinueOnXoff = 1;
     c->kept.XonLim = 2048; c->kept.XoffLim = 512;
     struct stat st;
@@ -975,18 +979,35 @@ static WINAPI BOOL tt_SetupComm(HANDLE h, DWORD in, DWORD out)
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
     if (in > MAX_QUEUE || out > MAX_QUEUE) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    bool grew = false;
+    bool need_grow = false;
     {
         tt::ScopedLock l(c->m);
-        if (in > c->ring.size()) {   /* the queue only grows; its contents stay */
-            std::vector<uint8_t> n(in);
+        need_grow = (in > c->ring_cap);
+    }
+    uint8_t *nbuf = nullptr;
+    if (need_grow) {
+        nbuf = (uint8_t *)malloc(in);
+        if (!nbuf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    }
+    bool grew = false;
+    uint8_t *old_ring = nullptr;
+    {
+        tt::ScopedLock l(c->m);
+        if (in > c->ring_cap && nbuf) {   /* the queue only grows; its contents stay */
             size_t k = c->count;
-            ring_take(c, n.data(), k);
-            c->ring.swap(n); c->head = 0; c->count = k;
+            ring_take(c, nbuf, k);
+            old_ring = c->ring;
+            c->ring = nbuf;
+            c->ring_cap = in;
+            c->head = 0;
+            c->count = k;
+            nbuf = nullptr;
             grew = true;
         }
         c->out_queue = out;
     }
+    free(old_ring);
+    free(nbuf);
     if (grew) wake_engine(c);
     return TRUE;
 }
@@ -1008,7 +1029,7 @@ static WINAPI BOOL tt_GetCommProperties(HANDLE h, COMMPROP_ *p)
     p->wSettableData = 0x0F;               /* DATABITS_5 .. DATABITS_8 */
     p->wSettableStopParity = 0x1F07;       /* STOPBITS_10/15/20, PARITY_NONE/ODD/EVEN/MARK/SPACE */
     DWORD out_q = 0, rx_q = 0;
-    { tt::ScopedLock l(c->m); out_q = c->out_queue; rx_q = (DWORD)c->ring.size(); }
+    { tt::ScopedLock l(c->m); out_q = c->out_queue; rx_q = (DWORD)c->ring_cap; }
     p->dwCurrentTxQueue = out_q;
     p->dwCurrentRxQueue = rx_q;
     return TRUE;

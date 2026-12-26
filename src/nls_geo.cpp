@@ -7,6 +7,7 @@
  */
 #include "titania.h"
 #include "nls.h"
+#include "util/code_ptr.h"
 #define U_SHOW_CPLUSPLUS_API 0
 #include <unicode/ucurr.h>
 #include <unicode/uloc.h>
@@ -248,12 +249,14 @@ WINAPI int tt_GetGeoInfoEx(const WCHAR *location, DWORD type, WCHAR *buf, int le
 /* the ids of a class whose parent is parent (0: any); only the direct children, as on Windows */
 WINAPI BOOL tt_EnumSystemGeoID(DWORD cls, LONG parent, BOOL (WINAPI *proc)(LONG))
 {
-    if (!proc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_code_callable((const void *)proc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (cls != GEOCLASS_NATION && cls != GEOCLASS_REGION && cls != GEOCLASS_ALL) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     for (const geo &g : geos) {
         if (cls != GEOCLASS_ALL && g.cls != cls) continue;
         if (parent && g.parent != parent) continue;
-        if (!proc(g.id)) break;
+        BOOL cont;
+        { tt::AppCall app; cont = proc(g.id); }
+        if (!cont) break;
     }
     return TRUE;
 }

@@ -17,8 +17,10 @@
  */
 #include "nls.h"
 #include "util/cache_file.h"
+#include "util/code_ptr.h"
 #include "util/fnv1a.h"
 #include "util/tls_pointer.h"
+#include "util/unwind_undo.h"
 #include <initializer_list>
 #include <unordered_map>
 #define U_SHOW_CPLUSPLUS_API 0
@@ -2531,37 +2533,57 @@ template <class F> static BOOL enum_lcids(bool proc, DWORD flags, F fn)
 }
 static WINAPI BOOL tt_EnumSystemLocalesW(LOCALE_ENUMPROCW_ proc, DWORD flags)
 {
-    return enum_lcids(proc != nullptr, flags, [&](DWORD id) {
-        char a[16]; WCHAR w[16]; snprintf(a, sizeof a, "%08x", (unsigned)id); widen(a, w, 16);
-        return proc(w) != 0;
+    if (!tt_code_callable((const void *)proc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    struct WBuf16 { WCHAR w[16]; };
+    tt::GuestScratch<WBuf16> sc;
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo sc_u(sc.heap ? (void *)sc.ptr : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+    return enum_lcids(true, flags, [&](DWORD id) {
+        char a[16]; snprintf(a, sizeof a, "%08x", (unsigned)id); widen(a, sc->w, 16);
+        tt::AppCall app;
+        return proc(sc->w) != 0;
     });
 }
 static WINAPI BOOL tt_EnumSystemLocalesA(LOCALE_ENUMPROCA_ proc, DWORD flags)
 {
-    return enum_lcids(proc != nullptr, flags, [&](DWORD id) {
-        char a[16]; snprintf(a, sizeof a, "%08x", (unsigned)id);
-        return proc(a) != 0;
+    if (!tt_code_callable((const void *)proc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    struct ABuf16 { char a[16]; };
+    tt::GuestScratch<ABuf16> sc;
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo sc_u(sc.heap ? (void *)sc.ptr : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+    return enum_lcids(true, flags, [&](DWORD id) {
+        snprintf(sc->a, sizeof sc->a, "%08x", (unsigned)id);
+        tt::AppCall app;
+        return proc(sc->a) != 0;
     });
 }
 /* LOCALE_ALL 0, LOCALE_WINDOWS 1, LOCALE_SUPPLEMENTAL 2, LOCALE_ALTERNATE_SORTS 4, LOCALE_NEUTRALDATA 0x10, LOCALE_SPECIFICDATA 0x20;
  * alternate sorts ("de-DE_phoneb") come with LOCALE_ALTERNATE_SORTS alone, in LOCALE_ALL too */
 static WINAPI BOOL tt_EnumSystemLocalesEx(LOCALE_ENUMPROCEX_ proc, DWORD flags, LPARAM lp, void *reserved)
 {
-    if (!proc || reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_code_callable((const void *)proc) || reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (flags & ~0x3Fu) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    struct NameBuf { WCHAR n[86]; };
+    tt::GuestScratch<NameBuf> sc;
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo sc_u(sc.heap ? (void *)sc.ptr : nullptr, [](void *p) { if (p) tt_heap_free(p); });
     bool neutrals = !(flags & 0x30) || (flags & 0x10), specifics = !(flags & 0x30) || (flags & 0x20);
-    struct C { LOCALE_ENUMPROCEX_ p; LPARAM lp; bool stop; } c = { proc, lp, false };
+    struct C { LOCALE_ENUMPROCEX_ p; LPARAM lp; WCHAR *buf; bool stop; } c = { proc, lp, sc->n, false };
     if (flags != 4) each_locale(neutrals, specifics, [](const tt_nls_locale *l, void *x) -> bool {
         C *c = (C *)x;
-        WCHAR n[86]; memcpy(n, l->name, sizeof n);
-        c->stop = !c->p(n, 1 | (l->neutral ? 0x10 : 0x20), c->lp);
+        memcpy(c->buf, l->name, sizeof(l->name));
+        BOOL cont;
+        { tt::AppCall app; cont = c->p(c->buf, 1 | (l->neutral ? 0x10 : 0x20), c->lp); }
+        c->stop = !cont;
         return !c->stop;
     }, &c);
     if (!flags || (flags & 4)) for (DWORD id : alt_sort_lcids) {
         const tt_nls_locale *l = c.stop ? nullptr : tt_nls_from_lcid(id);
         if (!l) continue;
-        WCHAR n[86]; memcpy(n, l->name, sizeof n);
-        c.stop = !proc(n, 4, lp);
+        memcpy(sc->n, l->name, sizeof(l->name));
+        BOOL cont;
+        { tt::AppCall app; cont = proc(sc->n, 4, lp); }
+        c.stop = !cont;
     }
     return TRUE;
 }
@@ -2854,6 +2876,14 @@ int locale_calendars(const tt_nls_locale *L, DWORD *ids)
     if (!L->invariant && ieq(L->name, (const WCHAR *)u"en-US")) ids[n++] = CAL_GREGORIAN_US;
     return n;
 }
+struct WBuf512 { WCHAR s[512]; };
+struct ABuf512 { char s[512]; };
+static inline void fill_a_buf(char (&s)[512], const WCHAR *w, unsigned cp)
+{
+    if (tt_utf16_to_mb(cp, w, -1, s, sizeof s) <= 0) s[0] = 0;
+    s[sizeof s - 1] = 0;
+}
+
 /* walks (value, calendar) pairs; fn returns false to stop */
 template <class F> BOOL enum_calendar(const tt_nls_locale *L, DWORD calid, DWORD type, F fn)
 {
@@ -2863,12 +2893,31 @@ template <class F> BOOL enum_calendar(const tt_nls_locale *L, DWORD calid, DWORD
     else if (valid_calid(calid)) { ids[0] = calid; n = 1; }
     else { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     for (int i = 0; i < n; i++) {
-        ustr v; DWORD num = 0; bool numeric;
-        if (!cal_value(L, ids[i], type & 0xFFFF, (type & RETURN_GENITIVE) != 0, &v, &num, &numeric)) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
-        if ((type & RETURN_NUMBER) && !numeric) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
-        std::vector<WCHAR> w(v.size() + 1);
-        memcpy(w.data(), v.data(), v.size() * sizeof(WCHAR)); w[v.size()] = 0;
-        if (!fn(w.data(), ids[i])) break;
+        tt::GuestScratch<WBuf512> sc;
+        WCHAR *dyn = nullptr, *dst = nullptr;
+        {
+            /* Drop host ustr before calling into guest callback (SEH unwind safety). */
+            ustr v; DWORD num = 0; bool numeric;
+            if (!cal_value(L, ids[i], type & 0xFFFF, (type & RETURN_GENITIVE) != 0, &v, &num, &numeric)) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+            if ((type & RETURN_NUMBER) && !numeric) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+            if (v.size() < 512) {
+                if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                dst = sc->s;
+            } else {
+                if (sc.heap) { tt_heap_free(sc.ptr); sc.ptr = nullptr; sc.heap = false; }
+                dyn = (WCHAR *)tt_heap_alloc((v.size() + 1) * sizeof(WCHAR), false);
+                if (!dyn) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                dst = dyn;
+            }
+            memcpy(dst, v.data(), v.size() * sizeof(WCHAR));
+            dst[v.size()] = 0;
+        }
+        void *heap_p = dyn ? (void *)dyn : (sc.heap ? (void *)sc.ptr : nullptr);
+        tt::UnwindUndo sc_u(heap_p, [](void *p) { if (p) tt_heap_free(p); });
+        bool cont = fn(dst, ids[i]);
+        sc_u.end();
+        if (dyn) tt_heap_free(dyn);
+        if (!cont) break;
     }
     return TRUE;
 }
@@ -2897,21 +2946,32 @@ template <class F> BOOL enum_formats(const tt_nls_locale *L, bool proc, bool tim
         if (flags & ~(TIME_NOSECONDS | USE_CP_ACP)) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
         lt = (flags & TIME_NOSECONDS) ? 0x79 : 0x1003;
     } else if (!date_format_type(flags, &lt)) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
-    WCHAR ov[256];
-    if (tt_nls_info(L, lt, ov, 256) > 0) {
-        fn(ov);
-        return TRUE;
+    tt::GuestScratch<WBuf512> sc;
+    WCHAR *dyn = nullptr, *dst = nullptr;
+    if (sc && tt_nls_info(L, lt, sc->s, 256) > 0) {
+        dst = sc->s;
+    } else {
+        const WCHAR *v = info_value(L, lt, false);
+        if (!v) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+        size_t n = tt_wcslen(v);
+        if (n < 512) {
+            if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            dst = sc->s;
+        } else {
+            if (sc.heap) { tt_heap_free(sc.ptr); sc.ptr = nullptr; sc.heap = false; }
+            dyn = (WCHAR *)tt_heap_alloc((n + 1) * sizeof(WCHAR), false);
+            if (!dyn) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            dst = dyn;
+        }
+        memcpy(dst, v, (n + 1) * sizeof(WCHAR));
     }
-    const WCHAR *v = info_value(L, lt, false);
-    if (!v) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
-    size_t n = tt_wcslen(v);
-    std::vector<WCHAR> w(n + 1);
-    memcpy(w.data(), v, (n + 1) * sizeof(WCHAR));
-    fn(w.data());
+    void *heap_p = dyn ? (void *)dyn : (sc.heap ? (void *)sc.ptr : nullptr);
+    tt::UnwindUndo sc_u(heap_p, [](void *p) { if (p) tt_heap_free(p); });
+    fn(dst);
+    sc_u.end();
+    if (dyn) tt_heap_free(dyn);
     return TRUE;
 }
-/* an Enum*A callback's string in the locale's ANSI code page (locale_acp) */
-struct a_buf { char s[512]; a_buf(const WCHAR *w, unsigned cp) { if (tt_utf16_to_mb(cp, w, -1, s, sizeof s) < 0) s[sizeof s - 1] = 0; } };
 
 /* language groups (LGRPID_*): current Windows has all of them installed */
 const char *const lgrp_names[] = { nullptr, "Western Europe and United States", "Central Europe", "Baltic", "Greek", "Cyrillic",
@@ -2933,37 +2993,49 @@ static WINAPI int tt_GetCalendarInfoA(DWORD lcid, DWORD calid, DWORD type, char 
 { return calendar_info_a(lcid_or_fail(lcid), calid, type, buf, len, value); }
 static WINAPI BOOL tt_EnumCalendarInfoW(CALINFO_ENUMPROCW_ p, DWORD lcid, DWORD calid, DWORD type)
 {
-    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return enum_calendar(lcid_or_fail(lcid), calid, type, [&](WCHAR *s, DWORD) { return p(s) != 0; });
+    if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return enum_calendar(lcid_or_fail(lcid), calid, type, [&](WCHAR *s, DWORD) { tt::AppCall app; return p(s) != 0; });
 }
 static WINAPI BOOL tt_EnumCalendarInfoA(CALINFO_ENUMPROCA_ p, DWORD lcid, DWORD calid, DWORD type)
 {
-    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     const tt_nls_locale *L = lcid_or_fail(lcid);
-    unsigned cp = L ? locale_acp(L, type) : 0;
+    if (!L) return FALSE;
+    tt::GuestScratch<ABuf512> sc;
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo sc_u(sc.heap ? (void *)sc.ptr : nullptr, [](void *x) { if (x) tt_heap_free(x); });
+    unsigned cp = locale_acp(L, type);
     return enum_calendar(L, calid, type, [&](WCHAR *s, DWORD) {
-        a_buf a(s, cp); return p(a.s) != 0;
+        fill_a_buf(sc->s, s, cp);
+        tt::AppCall app;
+        return p(sc->s) != 0;
     });
 }
 static WINAPI BOOL tt_EnumCalendarInfoExW(CALINFO_ENUMPROCEXW_ p, DWORD lcid, DWORD calid, DWORD type)
 {
-    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return enum_calendar(lcid_or_fail(lcid), calid, type, [&](WCHAR *s, DWORD c) { return p(s, c) != 0; });
+    if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return enum_calendar(lcid_or_fail(lcid), calid, type, [&](WCHAR *s, DWORD c) { tt::AppCall app; return p(s, c) != 0; });
 }
 static WINAPI BOOL tt_EnumCalendarInfoExA(CALINFO_ENUMPROCEXA_ p, DWORD lcid, DWORD calid, DWORD type)
 {
-    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     const tt_nls_locale *L = lcid_or_fail(lcid);
-    unsigned cp = L ? locale_acp(L, type) : 0;
+    if (!L) return FALSE;
+    tt::GuestScratch<ABuf512> sc;
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo sc_u(sc.heap ? (void *)sc.ptr : nullptr, [](void *x) { if (x) tt_heap_free(x); });
+    unsigned cp = locale_acp(L, type);
     return enum_calendar(L, calid, type, [&](WCHAR *s, DWORD c) {
-        a_buf a(s, cp); return p(a.s, c) != 0;
+        fill_a_buf(sc->s, s, cp);
+        tt::AppCall app;
+        return p(sc->s, c) != 0;
     });
 }
 static WINAPI BOOL tt_EnumCalendarInfoExEx(CALINFO_ENUMPROCEXEX_ p, const WCHAR *loc, DWORD calid, const WCHAR *reserved, DWORD type, LPARAM lp)
 {
     (void)reserved;
-    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return enum_calendar(name_or_fail(loc), calid, type, [&](WCHAR *s, DWORD c) { return p(s, c, nullptr, lp) != 0; });
+    if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return enum_calendar(name_or_fail(loc), calid, type, [&](WCHAR *s, DWORD c) { tt::AppCall app; return p(s, c, nullptr, lp) != 0; });
 }
 
 typedef BOOL (WINAPI *DATEFMT_ENUMPROCW_)(WCHAR *);
@@ -2973,35 +3045,65 @@ typedef BOOL (WINAPI *DATEFMT_ENUMPROCEXA_)(char *, DWORD);
 typedef BOOL (WINAPI *DATEFMT_ENUMPROCEXEX_)(WCHAR *, DWORD, LPARAM);
 typedef BOOL (WINAPI *TIMEFMT_ENUMPROCEX_)(WCHAR *, LPARAM);
 static WINAPI BOOL tt_EnumDateFormatsW(DATEFMT_ENUMPROCW_ p, DWORD lcid, DWORD flags)
-{ return enum_formats(p ? lcid_or_fail(lcid) : nullptr, p, false, flags, [&](WCHAR *s) { p(s); }); }
+{
+    if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return enum_formats(lcid_or_fail(lcid), true, false, flags, [&](WCHAR *s) { tt::AppCall app; p(s); });
+}
 static WINAPI BOOL tt_EnumDateFormatsA(DATEFMT_ENUMPROCA_ p, DWORD lcid, DWORD flags)
 {
-    const tt_nls_locale *L = p ? lcid_or_fail(lcid) : nullptr;
-    unsigned cp = L ? locale_acp(L, flags) : 0;
-    return enum_formats(L, p, false, flags, [&](WCHAR *s) { a_buf a(s, cp); p(a.s); });
+    if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    const tt_nls_locale *L = lcid_or_fail(lcid);
+    if (!L) return FALSE;
+    tt::GuestScratch<ABuf512> sc;
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo sc_u(sc.heap ? (void *)sc.ptr : nullptr, [](void *x) { if (x) tt_heap_free(x); });
+    unsigned cp = locale_acp(L, flags);
+    return enum_formats(L, true, false, flags, [&](WCHAR *s) { fill_a_buf(sc->s, s, cp); tt::AppCall app; p(sc->s); });
 }
 static WINAPI BOOL tt_EnumDateFormatsExW(DATEFMT_ENUMPROCEXW_ p, DWORD lcid, DWORD flags)
-{ return enum_formats(p ? lcid_or_fail(lcid) : nullptr, p, false, flags, [&](WCHAR *s) { p(s, CAL_GREGORIAN); }); }
+{
+    if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return enum_formats(lcid_or_fail(lcid), true, false, flags, [&](WCHAR *s) { tt::AppCall app; p(s, CAL_GREGORIAN); });
+}
 static WINAPI BOOL tt_EnumDateFormatsExA(DATEFMT_ENUMPROCEXA_ p, DWORD lcid, DWORD flags)
 {
-    const tt_nls_locale *L = p ? lcid_or_fail(lcid) : nullptr;
-    unsigned cp = L ? locale_acp(L, flags) : 0;
-    return enum_formats(L, p, false, flags, [&](WCHAR *s) { a_buf a(s, cp); p(a.s, CAL_GREGORIAN); });
+    if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    const tt_nls_locale *L = lcid_or_fail(lcid);
+    if (!L) return FALSE;
+    tt::GuestScratch<ABuf512> sc;
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo sc_u(sc.heap ? (void *)sc.ptr : nullptr, [](void *x) { if (x) tt_heap_free(x); });
+    unsigned cp = locale_acp(L, flags);
+    return enum_formats(L, true, false, flags, [&](WCHAR *s) { fill_a_buf(sc->s, s, cp); tt::AppCall app; p(sc->s, CAL_GREGORIAN); });
 }
 static WINAPI BOOL tt_EnumDateFormatsExEx(DATEFMT_ENUMPROCEXEX_ p, const WCHAR *loc, DWORD flags, LPARAM lp)
-{ return enum_formats(p ? name_or_fail(loc) : nullptr, p, false, flags, [&](WCHAR *s) { p(s, CAL_GREGORIAN, lp); }); }
+{
+    if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return enum_formats(name_or_fail(loc), true, false, flags, [&](WCHAR *s) { tt::AppCall app; p(s, CAL_GREGORIAN, lp); });
+}
 static WINAPI BOOL tt_EnumTimeFormatsW(DATEFMT_ENUMPROCW_ p, DWORD lcid, DWORD flags)
-{ return enum_formats(p ? lcid_or_fail(lcid) : nullptr, p, true, flags, [&](WCHAR *s) { p(s); }); }
+{
+    if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return enum_formats(lcid_or_fail(lcid), true, true, flags, [&](WCHAR *s) { tt::AppCall app; p(s); });
+}
 static WINAPI BOOL tt_EnumTimeFormatsA(DATEFMT_ENUMPROCA_ p, DWORD lcid, DWORD flags)
 {
     /* the A form has no TIME_NOSECONDS: ERROR_INVALID_FLAGS, before the callback check (Windows) */
     if (flags & ~USE_CP_ACP) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
-    const tt_nls_locale *L = p ? lcid_or_fail(lcid) : nullptr;
-    unsigned cp = L ? locale_acp(L, flags) : 0;
-    return enum_formats(L, p, true, flags, [&](WCHAR *s) { a_buf a(s, cp); p(a.s); });
+    if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    const tt_nls_locale *L = lcid_or_fail(lcid);
+    if (!L) return FALSE;
+    tt::GuestScratch<ABuf512> sc;
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo sc_u(sc.heap ? (void *)sc.ptr : nullptr, [](void *x) { if (x) tt_heap_free(x); });
+    unsigned cp = locale_acp(L, flags);
+    return enum_formats(L, true, true, flags, [&](WCHAR *s) { fill_a_buf(sc->s, s, cp); tt::AppCall app; p(sc->s); });
 }
 static WINAPI BOOL tt_EnumTimeFormatsEx(TIMEFMT_ENUMPROCEX_ p, const WCHAR *loc, DWORD flags, LPARAM lp)
-{ return enum_formats(p ? name_or_fail(loc) : nullptr, p, true, flags, [&](WCHAR *s) { p(s, lp); }); }
+{
+    if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return enum_formats(name_or_fail(loc), true, true, flags, [&](WCHAR *s) { tt::AppCall app; p(s, lp); });
+}
 
 static WINAPI BOOL tt_IsValidLanguageGroup(DWORD id, DWORD flags)
 {
@@ -3022,16 +3124,28 @@ template <class F> static BOOL enum_lgrps(bool proc, DWORD flags, F fn)
 }
 static WINAPI BOOL tt_EnumSystemLanguageGroupsW(LANGUAGEGROUP_ENUMPROCW_ p, DWORD flags, LONG_PTR lp)
 {
-    return enum_lgrps(p, flags, [&](DWORD i, const char *id, const char *name) {
-        WCHAR wid[8], wn[64]; widen(id, wid, 8); widen(name, wn, 64);
-        return p(i, wid, wn, LGRPID_INSTALLED, lp) != 0;
+    if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    struct LGrpW { WCHAR wid[8], wn[64]; };
+    tt::GuestScratch<LGrpW> sc;
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo sc_u(sc.heap ? (void *)sc.ptr : nullptr, [](void *x) { if (x) tt_heap_free(x); });
+    return enum_lgrps(true, flags, [&](DWORD i, const char *id, const char *name) {
+        widen(id, sc->wid, 8); widen(name, sc->wn, 64);
+        tt::AppCall app;
+        return p(i, sc->wid, sc->wn, LGRPID_INSTALLED, lp) != 0;
     });
 }
 static WINAPI BOOL tt_EnumSystemLanguageGroupsA(LANGUAGEGROUP_ENUMPROCA_ p, DWORD flags, LONG_PTR lp)
 {
-    return enum_lgrps(p, flags, [&](DWORD i, const char *id, const char *name) {
-        char aid[8], an[64]; snprintf(aid, sizeof aid, "%s", id); snprintf(an, sizeof an, "%s", name);
-        return p(i, aid, an, LGRPID_INSTALLED, lp) != 0;
+    if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    struct LGrpA { char aid[8], an[64]; };
+    tt::GuestScratch<LGrpA> sc;
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo sc_u(sc.heap ? (void *)sc.ptr : nullptr, [](void *x) { if (x) tt_heap_free(x); });
+    return enum_lgrps(true, flags, [&](DWORD i, const char *id, const char *name) {
+        snprintf(sc->aid, sizeof sc->aid, "%s", id); snprintf(sc->an, sizeof sc->an, "%s", name);
+        tt::AppCall app;
+        return p(i, sc->aid, sc->an, LGRPID_INSTALLED, lp) != 0;
     });
 }
 

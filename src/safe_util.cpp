@@ -72,7 +72,9 @@ bool tt_write_file_atomic(const char *path, const void *data, size_t n, unsigned
         snprintf(sfx, sizeof sfx, ".tt-tmp.%016llx", static_cast<unsigned long long>(random_u64()));
         if (base_len <= 220) tmp = std::string(path) + sfx;
         else tmp = std::string(path, dir_len) + sfx;
-        fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, create_mode);
+        do {
+            fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, create_mode);
+        } while (fd < 0 && errno == EINTR);
         if (fd >= 0) break;
         if (errno != EEXIST) return false;
     }

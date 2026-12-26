@@ -779,6 +779,8 @@ static WINAPI NTSTATUS tt_RtlFindMessage(HMODULE hmod, ULONG type, ULONG lang, U
     constexpr NTSTATUS ST_RES_LANG      = (NTSTATUS)0xC0000204;
 
     if (!ret) return ST_INVALID_PARAM;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(ret, sizeof(*ret), &pst)) return pst;
     if (!hmod) return ST_RES_DATA;
     /* type is a 16-bit integer resource type ID (e.g. RT_MESSAGETABLE = 11); values > 0xFFFF
      * cannot be integer IDs and must never be passed as string pointers into LdrFindResource_U. */

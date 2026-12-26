@@ -13,6 +13,8 @@
 #include "titania.h"
 #include "crt_refuse.h"
 #include "crt_x87.h"
+#include "util/code_ptr.h"
+#include "util/unwind_undo.h"
 #include <math.h>
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
@@ -452,17 +454,22 @@ static CDECL int tt__fpieee_flt(ULONG code, fpieee_exc_ptrs *ep, fpieee_handler_
     case 0xC0000093u: bit = 0x02; break; /* STATUS_FLOAT_UNDERFLOW */
     default: return 0; /* EXCEPTION_CONTINUE_SEARCH */
     }
-    if (!ep || !handler || !tt_mem_readable(ep, sizeof(fpieee_exc_ptrs))) return 0;
+    if (!ep || !tt_code_callable((const void *)handler) || !tt_mem_readable(ep, sizeof(fpieee_exc_ptrs))) return 0;
     fpieee_exc_ptrs ptrs;
     memcpy(&ptrs, ep, sizeof ptrs);
     if (!ptrs.ExceptionRecord || !tt_mem_readable(ptrs.ExceptionRecord, sizeof(fpieee_exc_rec))) return 0;
     fpieee_exc_rec er;
     memcpy(&er, ptrs.ExceptionRecord, sizeof er);
     if (er.NumberParameters >= 1 && er.ExceptionInformation[0] >= 0x10000u &&
-        tt_mem_readable((void *)er.ExceptionInformation[0], sizeof(fpieee_record))) {
+        tt_mem_writable((void *)er.ExceptionInformation[0], sizeof(fpieee_record))) {
+        tt::AppCall app;
         return handler((fpieee_record *)er.ExceptionInformation[0]);
     }
-    fpieee_record rec = {};
+    tt::GuestScratch<fpieee_record> sc;
+    if (!sc) return 0;
+    tt::UnwindUndo sc_u(sc.heap ? (void *)sc.ptr : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+    fpieee_record &rec = *sc.get();
+    memset(&rec, 0, sizeof rec);
     unsigned cw = tt__control87(0, 0);
     unsigned sw = tt__statusfp();
     unsigned rc = (cw & MCW_RC) >> 8;
@@ -475,6 +482,7 @@ static CDECL int tt__fpieee_flt(ULONG code, fpieee_exc_ptrs *ep, fpieee_handler_
     rec.enable = enable;
     rec.status = status | bit;
     rec.cause = bit;
+    tt::AppCall app;
     return handler(&rec);
 }
 /* ---- Dinkumware / UCRT internal IEEE-754 math primitives (_d*, _fd*, _ld* + _o_*) ---- */

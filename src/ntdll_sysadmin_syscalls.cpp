@@ -675,12 +675,19 @@ NTSTATUS copy_temp_to_handle(const std::u16string &tmp, HANDLE file)
     std::vector<char> b(65536);
     DWORD got = 0, put = 0;
     NTSTATUS st = ST_OK;
-    while (rf(h, b.data(), (DWORD)b.size(), &got, nullptr) && got)
+    for (;;) {
+        if (!rf(h, b.data(), (DWORD)b.size(), &got, nullptr)) {
+            DWORD err = tt_get_last_error();
+            st = err ? reg_error_status((LONG)err) : ST_UNSUCCESSFUL;
+            break;
+        }
+        if (!got) break;
         if (!wf(file, b.data(), got, &put, nullptr) || put != got) {
             DWORD err = tt_get_last_error();
             st = err ? reg_error_status((LONG)err) : ST_UNSUCCESSFUL;
             break;
         }
+    }
     if (h_ref) tt_handle_close_if(h, h_ref.get());
     return st;
 }
@@ -1316,6 +1323,7 @@ void state_change_destroy(void *p) { delete (StateChangeObj *)p; }
 
 struct CpuPartitionObj {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    uint32_t refs = 1;
     ULONG id = 0;
     ULONG flags = 0;
     ULONG64 affinity = 0;
@@ -1323,12 +1331,35 @@ struct CpuPartitionObj {
     std::vector<BYTE> sd;   /* the creator's (every open makes an object of its own) */
     ~CpuPartitionObj() { pthread_mutex_destroy(&mu); }
 };
-void cpu_part_destroy(void *p) { delete (std::shared_ptr<CpuPartitionObj> *)p; }
 
 pthread_mutex_t g_cpu_part_mu = PTHREAD_MUTEX_INITIALIZER;
 ULONG g_cpu_part_next_id = 1;
-struct CpuPartEntry { std::u16string name; std::weak_ptr<CpuPartitionObj> obj; };
-std::vector<CpuPartEntry> g_cpu_parts;
+std::vector<CpuPartitionObj *> g_cpu_parts;
+
+void cpu_part_release(CpuPartitionObj *cp)
+{
+    if (!cp) return;
+    pthread_mutex_lock(&g_cpu_part_mu);
+    if (--cp->refs == 0) {
+        if (!cp->name.empty()) {
+            for (size_t i = 0; i < g_cpu_parts.size(); ++i) {
+                if (g_cpu_parts[i] == cp) {
+                    g_cpu_parts.erase(g_cpu_parts.begin() + (ptrdiff_t)i);
+                    break;
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_cpu_part_mu);
+        delete cp;
+        return;
+    }
+    pthread_mutex_unlock(&g_cpu_part_mu);
+}
+void cpu_part_destroy(void *p) { cpu_part_release((CpuPartitionObj *)p); }
+struct CpuPartRef {
+    CpuPartitionObj *p = nullptr;
+    ~CpuPartRef() { cpu_part_release(p); }
+};
 
 struct IoRingObj {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1513,19 +1544,8 @@ static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const 
         return (NTSTATUS)0xC0000061;
     const bool ci = (attrs & 0x40u /* OBJ_CASE_INSENSITIVE */) != 0;
 
-    pthread_mutex_lock(&g_cpu_part_mu);
-    g_cpu_parts.erase(std::remove_if(g_cpu_parts.begin(), g_cpu_parts.end(),
-        [](const CpuPartEntry &e) { return e.obj.expired(); }), g_cpu_parts.end());
-    if (!name.empty()) {
-        for (const auto &e : g_cpu_parts) {
-            if (u16_eq(e.name, name, ci) && !e.obj.expired()) {
-                pthread_mutex_unlock(&g_cpu_part_mu);
-                return ST_OBJECT_NAME_COLLISION;
-            }
-        }
-    }
-    auto cp = std::make_shared<CpuPartitionObj>();
-    cp->id = g_cpu_part_next_id++;
+    auto *cp = new (std::nothrow) CpuPartitionObj();
+    if (!cp) return ST_NO_MEMORY;
     cp->name = name;
     cp->sd = sd;
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
@@ -1533,16 +1553,30 @@ static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const 
     cp->affinity = (n >= 64) ? ~0ULL : ((1ULL << n) - 1ULL);
 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    if (!o) { pthread_mutex_unlock(&g_cpu_part_mu); return ST_NO_MEMORY; }
+    if (!o) { delete cp; return ST_NO_MEMORY; }
     o->u.custom.kind = KIND_CPU_PARTITION;
-    auto *holder = new (std::nothrow) std::shared_ptr<CpuPartitionObj>(cp);
-    if (!holder) { tt_object_release(o); pthread_mutex_unlock(&g_cpu_part_mu); return ST_NO_MEMORY; }
-    o->u.custom.data = holder;
+    o->u.custom.data = cp;
     o->u.custom.destroy = cpu_part_destroy;
     if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
+
+    pthread_mutex_lock(&g_cpu_part_mu);
+    if (!name.empty()) {
+        for (const CpuPartitionObj *e : g_cpu_parts) {
+            if (u16_eq(e->name, name, ci)) {
+                pthread_mutex_unlock(&g_cpu_part_mu);
+                tt_object_release(o);
+                return ST_OBJECT_NAME_COLLISION;
+            }
+        }
+    }
+    cp->id = g_cpu_part_next_id++;
     HANDLE h = tt_handle_alloc_access(o, map_rw_access(access) | (access & 0x01000000u));
-    if (!h) { tt_object_release(o); pthread_mutex_unlock(&g_cpu_part_mu); return ST_NO_MEMORY; }
-    if (!name.empty()) g_cpu_parts.push_back({ name, cp });
+    if (!h) {
+        pthread_mutex_unlock(&g_cpu_part_mu);
+        tt_object_release(o);
+        return ST_NO_MEMORY;
+    }
+    if (!name.empty()) g_cpu_parts.push_back(cp);
     pthread_mutex_unlock(&g_cpu_part_mu);
     if (attrs & 0x02u /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
@@ -1559,30 +1593,32 @@ static WINAPI NTSTATUS tt_NtOpenCpuPartition(HANDLE *out, DWORD access, const vo
     if (name.empty()) return ST_INVALID_PARAMETER;
     const bool ci = (attrs & 0x40u /* OBJ_CASE_INSENSITIVE */) != 0;
 
+    CpuPartRef found;
     pthread_mutex_lock(&g_cpu_part_mu);
-    g_cpu_parts.erase(std::remove_if(g_cpu_parts.begin(), g_cpu_parts.end(),
-        [](const CpuPartEntry &e) { return e.obj.expired(); }), g_cpu_parts.end());
-    std::shared_ptr<CpuPartitionObj> found;
-    for (const auto &e : g_cpu_parts) {
-        if (u16_eq(e.name, name, ci)) { found = e.obj.lock(); if (found) break; }
+    for (CpuPartitionObj *e : g_cpu_parts) {
+        if (u16_eq(e->name, name, ci)) {
+            e->refs++;
+            found.p = e;
+            break;
+        }
     }
     pthread_mutex_unlock(&g_cpu_part_mu);
-    if (!found) return ST_OBJECT_PATH_NOT_FOUND;
+    if (!found.p) return ST_OBJECT_PATH_NOT_FOUND;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
     DWORD mapped = map_rw_access(access) | (access & 0x01000000u);
     if (mapped == 0x00800000u || (access & ~0xF31F0003u)) return ST_ACCESS_DENIED;
     DWORD rights = 0;
-    if (!found->sd.empty() && tt_sd_buf_access_check(found->sd, TT_OBJ_CUSTOM, KIND_CPU_PARTITION, access, &rights)) return ST_ACCESS_DENIED;
+    if (!found.p->sd.empty() && tt_sd_buf_access_check(found.p->sd, TT_OBJ_CUSTOM, KIND_CPU_PARTITION, access, &rights)) return ST_ACCESS_DENIED;
     if ((access & 0x02000000u /* MAXIMUM_ALLOWED */) && rights) mapped = rights;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return ST_NO_MEMORY;
     o->u.custom.kind = KIND_CPU_PARTITION;
-    auto *holder = new (std::nothrow) std::shared_ptr<CpuPartitionObj>(found);
-    if (!holder) { tt_object_release(o); return ST_NO_MEMORY; }
-    o->u.custom.data = holder;
+    o->u.custom.data = found.p;
     o->u.custom.destroy = cpu_part_destroy;
-    if (!found->sd.empty()) tt_object_sd_set_raw(o, found->sd.data(), found->sd.size());
+    found.p = nullptr;
+    if (!((CpuPartitionObj *)o->u.custom.data)->sd.empty())
+        tt_object_sd_set_raw(o, ((CpuPartitionObj *)o->u.custom.data)->sd.data(), ((CpuPartitionObj *)o->u.custom.data)->sd.size());
     HANDLE h = tt_handle_alloc_access(o, mapped);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     if (attrs & 0x02u /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
@@ -1602,7 +1638,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationCpuPartition(HANDLE h, ULONG cls, vo
     if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != KIND_CPU_PARTITION || !r->u.custom.data)
         return ST_OBJECT_TYPE_MISMATCH;
     if (acc && !(acc & 0x0001u /* CPU_PARTITION_QUERY */)) return ST_ACCESS_DENIED;
-    auto cp = *(std::shared_ptr<CpuPartitionObj> *)r->u.custom.data;
+    auto *cp = (CpuPartitionObj *)r->u.custom.data;
     if (cls > 4u) return ST_INVALID_INFO_CLASS;
 
     ULONG need = (cls == 0) ? (ULONG)sizeof(ULONG64) : (ULONG)(sizeof(ULONG) * 2);
@@ -1633,7 +1669,7 @@ static WINAPI NTSTATUS tt_NtSetInformationCpuPartition(HANDLE h, ULONG cls, void
         return ST_OBJECT_TYPE_MISMATCH;
     if (acc && !(acc & 0x0002u /* CPU_PARTITION_SET */)) return ST_ACCESS_DENIED;
     if (cls > 4u) return ST_INVALID_INFO_CLASS;
-    auto cp = *(std::shared_ptr<CpuPartitionObj> *)r->u.custom.data;
+    auto *cp = (CpuPartitionObj *)r->u.custom.data;
     ULONG64 aff = 0;
     ULONG fl = 0;
     bool set_aff = (cls == 0 && buf && len >= sizeof(ULONG64));

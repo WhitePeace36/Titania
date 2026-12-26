@@ -14671,3 +14671,15 @@ src/setupapi_inf.cpp                 ^test_h14_sibs6n_1440\b
 src/toolbar.cpp                      ^test_h14_sibs6n_1440\b
 src/process_env.cpp                  ^test_h14_sibs6n_1440\b
 tests/test_h14_sibs6n_1440.c         ^test_h14_sibs6n_1440\b
+# test_h14_p6c_core_1440: Hunt-14 P6C core/NLS/CRT/OLE1/sysadmin/formatmsg/KTM/comm fixes
+src/unixlib.cpp                      ^test_h14_p6c_core_1440\b
+src/nls.cpp                          ^test_h14_p6c_core_1440\b
+src/nls_geo.cpp                      ^test_h14_p6c_core_1440\b
+src/msvcrt_fenv.cpp                  ^test_h14_p6c_core_1440\b
+src/ole32_ole1.cpp                   ^test_h14_p6c_core_1440\b
+src/ntdll_sysadmin_syscalls.cpp      ^test_h14_p6c_core_1440\b
+src/formatmsg.cpp                    ^test_h14_p6c_core_1440\b
+src/safe_util.cpp                    ^test_h14_p6c_core_1440\b
+src/ntdll_ktm_syscalls.cpp           ^test_h14_p6c_core_1440\b
+src/comm.cpp                         ^test_h14_p6c_core_1440\b
+tests/test_h14_p6c_core_1440.c       ^test_h14_p6c_core_1440\b
