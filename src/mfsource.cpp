@@ -1241,10 +1241,10 @@ public:
         auto *e = events_; events_ = nullptr;
         auto *p = propstore_; propstore_ = nullptr;
         auto *s = stream_; stream_ = nullptr;
-        if (a) tt::com_release_safe(a);
-        if (e) tt::com_release_safe(e);
-        if (p) tt::com_release_safe(p);
-        if (s) tt::com_release_safe(s);
+        if (a && probe_com_slot(a, 2)) tt::com_release_safe(a);
+        if (e && probe_com_slot(e, 2)) tt::com_release_safe(e);
+        if (p && probe_com_slot(p, 2)) tt::com_release_safe(p);
+        if (s && probe_com_slot(s, 2)) tt::com_release_safe(s);
     }
     bool is_closed() const { return __atomic_load_n(&closed_, __ATOMIC_ACQUIRE); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1334,10 +1334,10 @@ static T *wrapper_qi_opt(IMFByteStream_ *stream, const GUID &iid, size_t slots, 
     HRESULT qhr;
     { tt::AppCall app; qhr = stream->QueryInterface(iid, (void **)&p); }
     if (qhr < 0 || !p || !tt_probe_com_iface(p, slots, true)) {
-        if (qhr >= 0 && p) tt::com_release_safe(p);
+        if (qhr >= 0 && p && probe_com_slot(p, 2)) tt::com_release_safe(p);
         return nullptr;
     }
-    refs.hold(p);
+    refs.hold(p, [](void *x) { auto *q = static_cast<T *>(x); if (probe_com_slot(q, 2)) tt::com_release_safe(q); });
     return p;
 }
 
@@ -1348,7 +1348,7 @@ static WINAPI HRESULT tt_MFCreateMFByteStreamWrapper(IMFByteStream_ *stream, IMF
     if (!tt_probe_com_iface(stream, 18, true)) return E_INVALIDARG;
     tt::CallRefs refs;
     { tt::AppCall app; stream->AddRef(); }
-    refs.hold(stream);
+    refs.hold(stream, [](void *x) { auto *q = static_cast<IMFByteStream_ *>(x); if (probe_com_slot(q, 2)) tt::com_release_safe(q); });
     IMFAttributes_ *attrs = wrapper_qi_opt<IMFAttributes_>(stream, IID_IMFAttributes, 33, refs);
     IMFMediaEventGenerator_ *events = wrapper_qi_opt<IMFMediaEventGenerator_>(stream, IID_IMFMediaEventGenerator, 7, refs);
     IPropertyStore_bs *propstore = wrapper_qi_opt<IPropertyStore_bs>(stream, IID_IPropertyStore_mf, 8, refs);

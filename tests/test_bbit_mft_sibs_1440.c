@@ -854,6 +854,27 @@ static DWORD WINAPI prot_flip_thread(void *p)
     return 0;
 }
 
+typedef struct {
+    IInternetZoneManager *zm;
+    const GUID *key;
+    HRESULT hr0;
+    HRESULT hr8k;
+} FreshStackPolArgs;
+
+static DWORD WINAPI fresh_stack_set_policy_thread(void *p)
+{
+    FreshStackPolArgs *a = (FreshStackPolArgs *)p;
+    /* Fresh thread with 4 KiB initial stack commit: an unprobed 64 KiB stack frame in
+     * SetZoneCustomPolicy would jump past PAGE_GUARD into uncommitted stack and SIGSEGV! */
+    a->hr0 = IInternetZoneManager_SetZoneCustomPolicy(a->zm, URLZONE_INTERNET, a->key, NULL, 0, 0);
+    BYTE *buf = (BYTE *)HeapAlloc(GetProcessHeap(), 0, 8192);
+    if (!buf) { a->hr8k = E_OUTOFMEMORY; return 0; }
+    for (int i = 0; i < 8192; i++) buf[i] = (BYTE)(i ^ 0x5A);
+    a->hr8k = IInternetZoneManager_SetZoneCustomPolicy(a->zm, URLZONE_INTERNET, a->key, buf, 8192, 0);
+    HeapFree(GetProcessHeap(), 0, buf);
+    return 0;
+}
+
 static void test_urlmon_siblings(void)
 {
     g_step = "urlmon_sibs";
@@ -896,6 +917,26 @@ static void test_urlmon_siblings(void)
               got != NULL && got_sz == sizeof(small_in) && memcmp(got, small_in, sizeof(small_in)) == 0,
               "GetZoneCustomPolicy round-trip mismatch");
         if (got) CoTaskMemFree(got);
+
+        /* R1 #1 regression: fresh thread with minimal 4 KiB initial stack commit must not skip PAGE_GUARD */
+        {
+            static const GUID kPolFresh = { 0xdeadbeef, 0x1440, 0x4001, { 0x80, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x08 } };
+            FreshStackPolArgs fa = { zm, &kPolFresh, E_FAIL, E_FAIL };
+            HANDLE ft = CreateThread(NULL, 4096, fresh_stack_set_policy_thread, &fa, 0, NULL);
+            CHECK(ft != NULL, "CreateThread fresh_stack_set_policy");
+            if (ft) {
+                CHECK(WaitForSingleObject(ft, 2000) == WAIT_OBJECT_0, "fresh stack thread hung/crashed");
+                CloseHandle(ft);
+            }
+            CHECK(fa.hr0 == S_OK && fa.hr8k == S_OK, "fresh stack SetZoneCustomPolicy hr0=0x%08lx hr8k=0x%08lx",
+                  (unsigned long)fa.hr0, (unsigned long)fa.hr8k);
+            BYTE *g8 = NULL;
+            DWORD g8_sz = 0;
+            CHECK(IInternetZoneManager_GetZoneCustomPolicy(zm, URLZONE_INTERNET, &kPolFresh, &g8, &g8_sz, 0) == S_OK &&
+                  g8 != NULL && g8_sz == 8192 && g8[0] == 0x5A && g8[8191] == (BYTE)(8191 ^ 0x5A),
+                  "fresh stack 8 KiB GetZoneCustomPolicy round-trip mismatch");
+            if (g8) CoTaskMemFree(g8);
+        }
         IInternetZoneManager_Release(zm);
     }
 
@@ -968,12 +1009,31 @@ static ULONG WINAPI sent_release(IUnknown *i)
 }
 static IUnknownVtbl g_sent_vtbl = { sent_qi, sent_addref, sent_release };
 
+typedef struct {
+    void **lpVtbl;
+    LONG refs;
+    LONG rel_calls;
+} FakeFullAttrs;
+
+static void *g_fattrs_vtbl[33];
+static BYTE g_nx_dummy[16];
+static HRESULT WINAPI fattrs_qi(void *i, REFIID iid, void **out) { (void)i;(void)iid; if (out) *out = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI fattrs_addref(void *i) { return (ULONG)InterlockedIncrement(&((FakeFullAttrs *)i)->refs); }
+static ULONG WINAPI fattrs_release(void *i)
+{
+    FakeFullAttrs *a = (FakeFullAttrs *)i;
+    InterlockedIncrement(&a->rel_calls);
+    return (ULONG)InterlockedDecrement(&a->refs);
+}
+static HRESULT WINAPI fattrs_stub(void *i) { (void)i; return E_NOTIMPL; }
+
 /* Bad interface with only 3 vtable slots (passes IUnknown probe, fails 33-slot IMFAttributes probe) */
 typedef struct {
     IMFByteStream iface;
     LONG refs;
-    int mode; /* 0: QI returns E_NOINTERFACE with dirty *out; 1: QI(IMFAttributes) returns S_OK with short vtable whose Release raises SEH */
+    int mode; /* 0: dirty *out on E_NOINTERFACE; 1: S_OK short vtable whose Release raises SEH; 2: S_OK full attrs, then QI(Events) corrupts attrs vtable[2] to NX and raises SEH */
     SentinelObj *dirty;
+    FakeFullAttrs *fattrs;
 } HostileBS;
 
 static HRESULT WINAPI hbs_qi(IMFByteStream *i, REFIID iid, void **out)
@@ -992,6 +1052,19 @@ static HRESULT WINAPI hbs_qi(IMFByteStream *i, REFIID iid, void **out)
         /* Returns S_OK with a 3-slot vtable object (fails 33-slot IMFAttributes probe) whose Release raises SEH */
         *out = &b->dirty->iface;
         return S_OK;
+    }
+    if (b->mode == 2 && b->fattrs) {
+        if (IsEqualGUID(iid, &IID_IMFAttributes)) {
+            InterlockedIncrement(&b->fattrs->refs);
+            *out = b->fattrs;
+            return S_OK;
+        }
+        if (IsEqualGUID(iid, &IID_IMFMediaEventGenerator)) {
+            /* Corrupt attrs vtable slot 2 to readable non-executable data, then raise SEH so
+             * CallRefs unwinds: com_release_safe must skip the NX slot cleanly without DEP AV! */
+            b->fattrs->lpVtbl[2] = (void *)g_nx_dummy;
+            RaiseException(0xE0001441u, 0, 0, NULL);
+        }
     }
     *out = NULL;
     return E_NOINTERFACE;
@@ -1073,7 +1146,7 @@ static void test_mfsource_siblings(void)
     g_step = "sib_com8_mfsource";
     {
         SentinelObj dirty = { { &g_sent_vtbl }, 0, 0 };
-        HostileBS hbs = { { &g_hbs_vtbl }, 1, 0, &dirty };
+        HostileBS hbs = { { &g_hbs_vtbl }, 1, 0, &dirty, NULL };
         IMFByteStream *wrap = NULL;
         HRESULT hr = fn_MFCreateMFByteStreamWrapper(&hbs.iface, &wrap);
         CHECK(hr == S_OK && wrap != NULL, "MFCreateMFByteStreamWrapper dirty-QI hr=0x%08lx", (unsigned long)hr);
@@ -1091,13 +1164,30 @@ static void test_mfsource_siblings(void)
         /* Mode 1: QI(IMFAttributes) returns S_OK with invalid short vtable whose Release raises SEH;
          * must unwind cleanly without double-Release and without leaking HostileBS refcount */
         SentinelObj bad = { { &g_sent_vtbl }, 0, 1 };
-        HostileBS hbs = { { &g_hbs_vtbl }, 1, 1, &bad };
+        HostileBS hbs = { { &g_hbs_vtbl }, 1, 1, &bad, NULL };
         WrapCallArgs args = { &hbs.iface, NULL, S_OK };
         struct seh_node sn = { 0, 0 };
         int caught = bbit_seh_call(call_create_wrapper, &args, &sn);
         CHECK(caught == 1 && sn.code == 0xE0001440u, "expected SEH unwind from bad attrs Release (caught=%d code=0x%lx)", caught, (unsigned long)sn.code);
         CHECK(bad.rel_calls == 1, "bad attrs Release called %ld times (want 1, no double-Release)", (long)bad.rel_calls);
         CHECK(hbs.refs == 1, "HostileBS refcount after SEH unwind=%ld (want 1)", (long)hbs.refs);
+    }
+    {
+        /* R1 #2 regression: CallRefs unwind must use tt::com_release_safe (AppCall + tt_code_callable):
+         * if attrs vtable[2] becomes NX before a subsequent QI raises SEH, unwind skips NX jump cleanly
+         * and still releases HostileBS cleanly without DEP AV. */
+        for (int i = 0; i < 33; i++) g_fattrs_vtbl[i] = (void *)fattrs_stub;
+        g_fattrs_vtbl[0] = (void *)fattrs_qi;
+        g_fattrs_vtbl[1] = (void *)fattrs_addref;
+        g_fattrs_vtbl[2] = (void *)fattrs_release;
+        FakeFullAttrs fattrs = { g_fattrs_vtbl, 1, 0 };
+        HostileBS hbs = { { &g_hbs_vtbl }, 1, 2, NULL, &fattrs };
+        WrapCallArgs args = { &hbs.iface, NULL, S_OK };
+        struct seh_node sn = { 0, 0 };
+        int caught = bbit_seh_call(call_create_wrapper, &args, &sn);
+        CHECK(caught == 1 && sn.code == 0xE0001441u, "R1 #2 NX unwind caught=%d code=0x%lx (want 0xE0001441)", caught, (unsigned long)sn.code);
+        CHECK(fattrs.rel_calls == 0, "R1 #2 NX attrs Release should not have run");
+        CHECK(hbs.refs == 1, "R1 #2 HostileBS refcount after NX unwind=%ld (want 1)", (long)hbs.refs);
     }
 
     /* 6B: SIB-IO-4: MediaSource::open must not hang on FIFO URL */

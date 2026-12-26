@@ -4775,8 +4775,8 @@ public:
         if (!tt_peek_copy(&k, guidKey, sizeof k)) return E_POINTER;
         tt::TryBuf data;
         if (cbPolicy) {
-            /* Stage in 64 KiB fault-safe chunks to avoid double-allocating 16 MiB and survive concurrent unmaps */
-            BYTE chunk[65536];
+            /* Stage in 2 KiB fault-safe chunks (< 4 KiB guard page) to avoid large unprobed stack frames and survive concurrent unmaps */
+            BYTE chunk[2048];
             DWORD off = 0;
             while (off < cbPolicy) {
                 DWORD n = cbPolicy - off < sizeof(chunk) ? cbPolicy - off : (DWORD)sizeof(chunk);
