@@ -3449,7 +3449,7 @@ static ustr extract_icon(Package *p, const ustr &icon)
     make_dirs(dir);
     std::string u = unix_path(path);
     rb_file(path);
-    if (u.empty() || !write_whole(u, b->data.data(), b->data.size())) return ustr();
+    if (u.empty() || !prepare_overwrite_msi(path) || !write_whole(u, b->data.data(), b->data.size())) return ustr();
     return path;
 }
 
@@ -3496,7 +3496,8 @@ static UINT act_shortcuts(Package *p, bool remove)
             ustr ic = extract_icon(pp, icon);
             rb_note_shortcut(lnk);
             rb_file(lnk);
-            if (!save_shortcut(lnk, target, args, desc, wk, ic, idx == NULLINT ? 0 : idx, show == NULLINT ? 0 : show, hot == NULLINT ? 0 : (WORD)hot))
+            if (!prepare_overwrite_msi(lnk) ||
+                !save_shortcut(lnk, target, args, desc, wk, ic, idx == NULLINT ? 0 : idx, show == NULLINT ? 0 : show, hot == NULLINT ? 0 : (WORD)hot))
                 pp->log("Shortcut: could not save %s", u8(lnk).c_str());
             else pp->log("Shortcut: %s -> %s", u8(lnk).c_str(), u8(target).c_str());
             return (UINT)ERROR_SUCCESS;

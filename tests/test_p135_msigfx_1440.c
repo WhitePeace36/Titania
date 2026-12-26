@@ -158,6 +158,7 @@ static BOOL build_test_msi(const WCHAR *msi_path, const WCHAR *prod_guid, const 
     r |= msi_sql(db, L"CREATE TABLE `InstallExecuteSequence` (`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT PRIMARY KEY `Action`)");
     if (dup_name)
         r |= msi_sql(db, L"CREATE TABLE `DuplicateFile` (`FileKey` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NULL, `File_` CHAR(72) NOT NULL, `DestName` CHAR(255), `DestFolder` CHAR(72) PRIMARY KEY `FileKey`)");
+    r |= msi_sql(db, L"CREATE TABLE `Shortcut` (`Shortcut` CHAR(72) NOT NULL, `Directory_` CHAR(72) NOT NULL, `Name` CHAR(128) NOT NULL, `Component_` CHAR(72) NOT NULL, `Target` CHAR(72) NOT NULL, `Arguments` CHAR(255), `Description` CHAR(255), `Hotkey` SHORT, `Icon_` CHAR(72), `IconIndex` SHORT, `ShowCmd` SHORT, `WkDir` CHAR(72) PRIMARY KEY `Shortcut`)");
 
     WCHAR q[1024];
     swprintf(q, 1024, L"INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '%ls')", prod_guid);
@@ -179,6 +180,7 @@ static BOOL build_test_msi(const WCHAR *msi_path, const WCHAR *prod_guid, const 
         swprintf(q, 1024, L"INSERT INTO `DuplicateFile` (`FileKey`, `Component_`, `File_`, `DestName`, `DestFolder`) VALUES ('Dup1', 'Comp1', 'File1', '%ls', 'INSTDIR')", dup_name);
         r |= msi_sql(db, q);
     }
+    r |= msi_sql(db, L"INSERT INTO `Shortcut` (`Shortcut`, `Directory_`, `Name`, `Component_`, `Target`, `Arguments`, `Description`, `Hotkey`, `Icon_`, `IconIndex`, `ShowCmd`, `WkDir`) VALUES ('Sc1', 'INSTDIR', 'p135link', 'Comp1', 'Main', '', 'P135Link', 0, '', 0, 1, 'INSTDIR')");
     r |= msi_sql(db, L"INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('CostInitialize', '', 800)");
     r |= msi_sql(db, L"INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('FileCost', '', 900)");
     r |= msi_sql(db, L"INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('CostFinalize', '', 1000)");
@@ -186,6 +188,7 @@ static BOOL build_test_msi(const WCHAR *msi_path, const WCHAR *prod_guid, const 
     r |= msi_sql(db, L"INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('InstallFiles', '', 4000)");
     if (dup_name)
         r |= msi_sql(db, L"INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('DuplicateFiles', '', 4210)");
+    r |= msi_sql(db, L"INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('CreateShortcuts', '', 4500)");
     r |= msi_sql(db, L"INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('InstallFinalize', '', 6600)");
     r |= pMsiDatabaseCommit(db);
     pMsiCloseHandle(db);
@@ -219,11 +222,12 @@ static void test_msi_dxs12(void)
     CreateDirectoryW(instdir, NULL);
     CreateDirectoryW(hostdir, NULL);
 
-    WCHAR srcfile[MAX_PATH], msi1[MAX_PATH], target[MAX_PATH], dup_tgt[MAX_PATH], sentinel[MAX_PATH], cmd[512];
+    WCHAR srcfile[MAX_PATH], msi1[MAX_PATH], target[MAX_PATH], dup_tgt[MAX_PATH], lnk_tgt[MAX_PATH], sentinel[MAX_PATH], cmd[512];
     swprintf(srcfile, MAX_PATH, L"%ls\\payload.txt", srcdir);
     swprintf(msi1, MAX_PATH, L"%ls\\pkg1.msi", srcdir);
     swprintf(target, MAX_PATH, L"%ls\\payload.txt", instdir);
     swprintf(dup_tgt, MAX_PATH, L"%ls\\dup.txt", instdir);
+    swprintf(lnk_tgt, MAX_PATH, L"%ls\\p135link.lnk", instdir);
     swprintf(sentinel, MAX_PATH, L"%ls\\host_sentinel.txt", hostdir);
 
     CHECK(write_file_str(srcfile, "MSI_NEW_DATA"), "write payload src");
@@ -231,12 +235,14 @@ static void test_msi_dxs12(void)
     CHECK(build_test_msi(msi1, L"{A1350001-1440-4000-8000-000000000001}", L"{B1350001-1440-4000-8000-000000000001}",
                          L"payload.txt", L"dup.txt"), "build pkg1.msi");
 
-    /* 1a: DXS-1 leaf symlink pointing outside drive_c -> must unlink symlink & install regular file, leaving sentinel untouched */
+    /* 1a: DXS-1 leaf symlink pointing outside drive_c -> must unlink symlink & install regular file/shortcut, leaving sentinel untouched */
     DeleteFileW(target);
     DeleteFileW(dup_tgt);
+    DeleteFileW(lnk_tgt);
     BOOL sl1 = CreateSymbolicLinkW(target, sentinel, 0);
     BOOL sl2 = CreateSymbolicLinkW(dup_tgt, sentinel, 0);
-    CHECK(sl1 && sl2, "CreateSymbolicLinkW leaf symlinks err=%lu", (unsigned long)GetLastError());
+    BOOL sl3 = CreateSymbolicLinkW(lnk_tgt, sentinel, 0);
+    CHECK(sl1 && sl2 && sl3, "CreateSymbolicLinkW leaf symlinks err=%lu", (unsigned long)GetLastError());
     swprintf(cmd, 512, L"INSTDIR=%ls", instdir);
     UINT ur = pMsiInstallProductW(msi1, cmd);
     CHECK(ur == ERROR_SUCCESS, "MSI install over leaf symlink failed: %u", ur);
@@ -250,6 +256,9 @@ static void test_msi_dxs12(void)
     DWORD attr = GetFileAttributesW(target);
     CHECK(attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_REPARSE_POINT),
           "target is still a symlink attr=%#lx", (unsigned long)attr);
+    DWORD lattr = GetFileAttributesW(lnk_tgt);
+    CHECK(lattr != INVALID_FILE_ATTRIBUTES && !(lattr & FILE_ATTRIBUTE_REPARSE_POINT),
+          "shortcut is still a symlink attr=%#lx", (unsigned long)lattr);
 
     /* 1b: DXS-1 dangling leaf symlink -> must unlink & install */
     DeleteFileW(target);
@@ -264,16 +273,20 @@ static void test_msi_dxs12(void)
     CHECK(GetFileAttributesW(missing_host) == INVALID_FILE_ATTRIBUTES,
           "dangling target was created outside drive_c!");
 
-    /* 1c: DXS-2 read-only regular file target (and DuplicateFile read-only target) -> must clear READONLY & overwrite */
+    /* 1c: DXS-2 read-only regular file target (and DuplicateFile + Shortcut read-only targets) -> must clear READONLY & overwrite */
     CHECK(write_file_str(srcfile, "MSI_RO_OVERW"), "rewrite payload src");
     CHECK(SetFileAttributesW(target, FILE_ATTRIBUTE_READONLY), "set target readonly");
     CHECK(SetFileAttributesW(dup_tgt, FILE_ATTRIBUTE_READONLY), "set dup_tgt readonly");
+    CHECK(SetFileAttributesW(lnk_tgt, FILE_ATTRIBUTE_READONLY), "set lnk_tgt readonly");
     ur = pMsiInstallProductW(msi1, cmd);
     CHECK(ur == ERROR_SUCCESS, "MSI install over readonly targets failed: %u", ur);
     CHECK(read_file_str(target, buf, sizeof buf) && strcmp(buf, "MSI_RO_OVERW") == 0,
           "target after readonly overwrite: '%s'", buf);
     CHECK(read_file_str(dup_tgt, buf, sizeof buf) && strcmp(buf, "MSI_RO_OVERW") == 0,
           "dup_tgt after readonly overwrite: '%s'", buf);
+    lattr = GetFileAttributesW(lnk_tgt);
+    CHECK(lattr != INVALID_FILE_ATTRIBUTES && !(lattr & FILE_ATTRIBUTE_READONLY),
+          "shortcut readonly bit not cleared after overwrite attr=%#lx", (unsigned long)lattr);
 
     /* 1d: Security negative test: escaping directory symlink must be rejected */
     WCHAR escdir[MAX_PATH], esc_out[MAX_PATH];
@@ -303,6 +316,8 @@ static void test_msi_dxs12(void)
     /* Cleanup */
     RemoveDirectoryW(dirlink);
     RemoveDirectoryW(escdir);
+    SetFileAttributesW(lnk_tgt, FILE_ATTRIBUTE_NORMAL);
+    DeleteFileW(lnk_tgt);
     SetFileAttributesW(dup_tgt, FILE_ATTRIBUTE_NORMAL);
     DeleteFileW(dup_tgt);
     DeleteFileW(srcfile);
@@ -412,6 +427,7 @@ static const GUID IID_ID2D1Transform_L     = { 0xef1a287d, 0x342a, 0x4f76, { 0x8
 static const GUID IID_IWICBitmapLock_L     = { 0x00000123, 0xa8f2, 0x4877, { 0xba, 0x0a, 0xfd, 0x2b, 0x66, 0x45, 0xfb, 0x94 } };
 static const GUID CLSID_P135OuterFx        = { 0x1350cafe, 0x1440, 0x4000, { 0x80, 0x01, 0x11, 0x22, 0x33, 0x44, 0x55, 0x01 } };
 static const GUID CLSID_P135ThrowFx        = { 0x1350cafe, 0x1440, 0x4000, { 0x80, 0x01, 0x11, 0x22, 0x33, 0x44, 0x55, 0x02 } };
+static const GUID CLSID_D2D1Composite_L    = { 0x48fc9f51, 0xf6ac, 0x48f1, { 0x8b, 0x58, 0x3b, 0x28, 0xac, 0x46, 0xf7, 0x6d } };
 
 typedef struct {
     void **vtbl;
@@ -579,14 +595,25 @@ static void test_d2d1_effect_and_target(void)
     if (SUCCEEDED(hr) && d2dev) hr = ID2D1Device_CreateDeviceContext(d2dev, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &dc);
     CHECK(SUCCEEDED(hr) && dc, "CreateDeviceContext hr=%#lx", (unsigned long)hr);
     if (dc) {
-        /* 3a: H18F-12 d2d1_target.cpp CreateSharedBitmap IID_IWICBitmapLock stack IID */
+        /* 3a: H18F-12 d2d1_target.cpp CreateSharedBitmap IID_IWICBitmapLock + CreateDxgiSurfaceRenderTarget stack IIDs */
         MockWicLock mwl = { g_mwl_vtbl, 1, 0 };
         ID2D1Bitmap *sbmp = NULL;
         hr = ID2D1RenderTarget_CreateSharedBitmap((ID2D1RenderTarget *)dc, &IID_IWICBitmapLock_L, &mwl, NULL, &sbmp);
         CHECK(hr == E_INVALIDARG && sbmp == NULL && mwl.qi_calls == 1,
               "CreateSharedBitmap IWICBitmapLock hr=%#lx calls=%d", (unsigned long)hr, mwl.qi_calls);
 
-        /* 3b: Register outer & inner custom effects */
+        MockWicLock msurf = { g_mwl_vtbl, 1, 0 };
+        D2D1_RENDER_TARGET_PROPERTIES rtp;
+        memset(&rtp, 0, sizeof rtp);
+        rtp.type = D2D1_RENDER_TARGET_TYPE_DEFAULT;
+        rtp.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        rtp.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+        ID2D1RenderTarget *dxgi_rt = NULL;
+        hr = ID2D1Factory_CreateDxgiSurfaceRenderTarget((ID2D1Factory *)fac, (IDXGISurface *)&msurf, &rtp, &dxgi_rt);
+        CHECK(hr == E_INVALIDARG && dxgi_rt == NULL && msurf.qi_calls == 1,
+              "CreateDxgiSurfaceRenderTarget stack IID hr=%#lx calls=%d", (unsigned long)hr, msurf.qi_calls);
+
+        /* 3b: Register outer & inner custom effects (outer allows unbounded SetInputCount for OOM test) */
         static const WCHAR xml[] =
             L"<?xml version='1.0'?>"
             L"<Effect>"
@@ -594,7 +621,7 @@ static void test_d2d1_effect_and_target(void)
             L"  <Property name='Author' type='string' value='Test'/>"
             L"  <Property name='Category' type='string' value='Test'/>"
             L"  <Property name='Description' type='string' value='Test'/>"
-            L"  <Inputs><Input name='Source'/></Inputs>"
+            L"  <Inputs minimum='0' maximum='4294967295'><Input name='Source'/></Inputs>"
             L"</Effect>";
         CHECK(SUCCEEDED(ID2D1Factory1_RegisterEffectFromString(fac, &CLSID_P135OuterFx, xml, NULL, 0, p135_outer_factory)), "Reg OuterFx");
         CHECK(SUCCEEDED(ID2D1Factory1_RegisterEffectFromString(fac, &CLSID_P135ThrowFx, xml, NULL, 0, p135_throw_factory)), "Reg ThrowFx");
@@ -663,7 +690,26 @@ static void test_d2d1_effect_and_target(void)
                 IUnknown_Release((IUnknown *)pt_fx);
             }
 
-            /* 3c: H18F-14 GetEffectRequiredInputRectangles with n = 65537 (> 65536 cap in d2d1_target.cpp:3103) */
+            /* 3c: H18F-14 SetInputCount OOM safety (no -fno-exceptions abort) on both CustomEffect & built-in Effect */
+            UINT32 orig_custom_in = ((UINT32 (WINAPI *)(void *))SLOT(outer_fx, 17))(outer_fx);
+            hr = ((HRESULT (WINAPI *)(void *, UINT32))SLOT(outer_fx, 15))(outer_fx, 0xFFFFFFFFu);
+            CHECK(hr == E_OUTOFMEMORY && ((UINT32 (WINAPI *)(void *))SLOT(outer_fx, 17))(outer_fx) == orig_custom_in,
+                  "CustomEffect::SetInputCount(0xFFFFFFFF) hr=%#lx cnt=%u", (unsigned long)hr,
+                  ((UINT32 (WINAPI *)(void *))SLOT(outer_fx, 17))(outer_fx));
+
+            ID2D1Effect *comp_fx = NULL;
+            if (SUCCEEDED(ID2D1DeviceContext_CreateEffect(dc, &CLSID_D2D1Composite_L, &comp_fx)) && comp_fx) {
+                UINT32 orig_comp_in = ((UINT32 (WINAPI *)(void *))SLOT(comp_fx, 17))(comp_fx);
+                hr = ((HRESULT (WINAPI *)(void *, UINT32))SLOT(comp_fx, 15))(comp_fx, 0xFFFFFFFFu);
+                CHECK(hr == E_OUTOFMEMORY && ((UINT32 (WINAPI *)(void *))SLOT(comp_fx, 17))(comp_fx) == orig_comp_in,
+                      "Effect::SetInputCount(0xFFFFFFFF) hr=%#lx cnt=%u", (unsigned long)hr,
+                      ((UINT32 (WINAPI *)(void *))SLOT(comp_fx, 17))(comp_fx));
+                IUnknown_Release((IUnknown *)comp_fx);
+            } else {
+                CHECK(0, "CreateEffect(CLSID_D2D1Composite) failed");
+            }
+
+            /* 3d: H18F-14 GetEffectRequiredInputRectangles with n = 65537 (> 65536 cap in d2d1_target.cpp:3103) */
             UINT32 big_n = 65537;
             D2D1_EFFECT_INPUT_DESCRIPTION *inds = (D2D1_EFFECT_INPUT_DESCRIPTION *)calloc(big_n, sizeof(*inds));
             D2D1_RECT_F *reqs = (D2D1_RECT_F *)calloc(big_n, sizeof(*reqs));

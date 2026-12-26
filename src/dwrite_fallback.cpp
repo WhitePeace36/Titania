@@ -38,11 +38,32 @@ bool ieq(const char16_t *a, const char16_t *b, size_t n)
     return true;
 }
 /* a mapping for "zh-Hant" also serves "zh-Hant-TW" */
-bool locale_fits(const ws &mapping, const ws &text)
+bool locale_fits(const char16_t *map_p, size_t n, const ws &text)
 {
-    size_t n = mapping.size();
-    return n <= text.size() && ieq(mapping.data(), text.data(), n) && (n == text.size() || text[n] == u'-');
+    return n <= text.size() && ieq(map_p, text.data(), n) && (n == text.size() || text[n] == u'-');
 }
+struct U16Buf {
+    std::unique_ptr<char16_t[]> p;
+    size_t n = 0;
+    bool empty() const { return n == 0; }
+    size_t size() const { return n; }
+    const char16_t *data() const { return p.get(); }
+    const WCHAR *wstr() const { return p ? (const WCHAR *)p.get() : (const WCHAR *)u""; }
+    bool peek_from(const WCHAR *src, size_t len, bool *bad_mem)
+    {
+        *bad_mem = false;
+        if (!len) { p.reset(); n = 0; return true; }
+        size_t bytes = 0;
+        if (!tt::checked_mul(len, sizeof(char16_t), &bytes) || len == SIZE_MAX) return false;
+        auto buf = tt::try_make_unique<char16_t[]>(len + 1);
+        if (!buf) return false;
+        if (!tt_peek_copy(buf.get(), src, bytes)) { *bad_mem = true; return false; }
+        buf[len] = 0;
+        p = std::move(buf);
+        n = len;
+        return true;
+    }
+};
 
 struct CollPtr {
     IDWriteFontCollection *p_ = nullptr;
@@ -66,9 +87,10 @@ struct Mapping {
     bool system = false;              /* the system fallback; the rest is unused then */
     std::unique_ptr<DWRITE_UNICODE_RANGE_[]> ranges;
     UINT32 range_count = 0;
-    std::vector<ws> families;
+    std::unique_ptr<U16Buf[]> families;
+    UINT32 family_count = 0;
     CollPtr coll;                     /* null: the system collection */
-    ws locale, base_family;           /* empty: any */
+    U16Buf locale, base_family;       /* empty: any */
     FLOAT scale = 1;
     bool covers(UINT32 cp) const
     {
@@ -234,7 +256,7 @@ struct Mapper {
             f = dwrite_system_font(c.a, weight, style);
             if (f) refs.hold(f, com_release_app);
         } else {
-            f = family_font(maps[c.a]->coll.get(), (const WCHAR *)maps[c.a]->families[c.b].c_str(), weight, style, stretch, refs);
+            f = family_font(maps[c.a]->coll.get(), maps[c.a]->families[c.b].wstr(), weight, style, stretch, refs);
         }
         opened.emplace_back(c, OpenFont(f, refs));
         return opened.back().second;
@@ -253,10 +275,10 @@ struct Mapper {
                 if (shows(open({ Choice::SYSTEM, i }), c, true)) return { Choice::SYSTEM, i };
                 continue;
             }
-            if (!map.covers(cp) || (!map.locale.empty() && !locale_fits(map.locale, locale)) ||
+            if (!map.covers(cp) || (!map.locale.empty() && !locale_fits(map.locale.data(), map.locale.size(), locale)) ||
                 (!map.base_family.empty() && (map.base_family.size() != base_family.size() || !ieq(map.base_family.data(), base_family.data(), base_family.size()))))
                 continue;
-            for (size_t f = 0; f < map.families.size(); f++) {
+            for (UINT32 f = 0; f < map.family_count; f++) {
                 Choice now{ Choice::MAPPED, (int)m, (int)f };
                 if (shows(open(now), c, whole)) return now;
             }
@@ -457,43 +479,28 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
         if (!raw) return E_OUTOFMEMORY;
         std::unique_ptr<Mapping> guard(raw);
         Mapping &m = *raw;
-        auto fam_probe = tt::try_make_unique<ws[]>(family_count);
-        if (!fam_probe) return E_OUTOFMEMORY;
-        fam_probe.reset();
-        m.families.reserve(family_count);
+        m.families = tt::try_make_unique<U16Buf[]>(family_count);
+        if (!m.families) return E_OUTOFMEMORY;
+        m.family_count = family_count;
         for (UINT32 i = 0; i < family_count; i++) {
             const WCHAR *fam = nullptr;
             tt_read_once(fam, families + i);
-            size_t flen = 0, fbytes = 0;
-            if (!fam || !tt_peek_len(fam, &flen) || !tt::checked_mul(flen, sizeof(char16_t), &fbytes)) return E_INVALIDARG;
-            if (flen) {
-                auto ftmp = tt::try_make_unique<char16_t[]>(flen);
-                if (!ftmp) return E_OUTOFMEMORY;
-                if (!tt_peek_copy(ftmp.get(), fam, fbytes)) return E_INVALIDARG;
-                m.families.emplace_back(ftmp.get(), flen);
-            } else {
-                m.families.emplace_back();
-            }
+            size_t flen = 0;
+            if (!fam || !tt_peek_len(fam, &flen)) return E_INVALIDARG;
+            bool bad_mem = false;
+            if (!m.families[i].peek_from(fam, flen, &bad_mem)) return bad_mem ? E_INVALIDARG : E_OUTOFMEMORY;
         }
         m.ranges.reset(new (std::nothrow) DWRITE_UNICODE_RANGE_[range_count]);
         if (!m.ranges) return E_OUTOFMEMORY;
         memcpy(m.ranges.get(), ranges, rcb);   /* one that ends before it starts covers nothing */
         m.range_count = range_count;
         if (locale && loc_len) {
-            size_t lbytes = 0;
-            if (!tt::checked_mul(loc_len, sizeof(char16_t), &lbytes)) return E_OUTOFMEMORY;
-            auto ltmp = tt::try_make_unique<char16_t[]>(loc_len);
-            if (!ltmp) return E_OUTOFMEMORY;
-            if (!tt_peek_copy(ltmp.get(), locale, lbytes)) return E_INVALIDARG;
-            m.locale.assign(ltmp.get(), loc_len);
+            bool bad_mem = false;
+            if (!m.locale.peek_from(locale, loc_len, &bad_mem)) return bad_mem ? E_INVALIDARG : E_OUTOFMEMORY;
         }
         if (base_family && base_len) {
-            size_t bbytes = 0;
-            if (!tt::checked_mul(base_len, sizeof(char16_t), &bbytes)) return E_OUTOFMEMORY;
-            auto btmp = tt::try_make_unique<char16_t[]>(base_len);
-            if (!btmp) return E_OUTOFMEMORY;
-            if (!tt_peek_copy(btmp.get(), base_family, bbytes)) return E_INVALIDARG;
-            m.base_family.assign(btmp.get(), base_len);
+            bool bad_mem = false;
+            if (!m.base_family.peek_from(base_family, base_len, &bad_mem)) return bad_mem ? E_INVALIDARG : E_OUTOFMEMORY;
         }
         m.scale = scale;
         SelfPin<FallbackBuilder> self_pin(this);

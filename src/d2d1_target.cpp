@@ -3980,7 +3980,8 @@ HRESULT WINAPI Factory::CreateDxgiSurfaceRenderTarget(tt::IUnknown *surface, con
     ComPin pin(static_cast<ID2D1Factory1 *>(this));
     void *tex = nullptr;
     HRESULT qhr;
-    { tt::AppCall ac; qhr = d3d::qi(surface, IID_ID3D11Texture2D_, &tex); }
+    GUID iid_tex = IID_ID3D11Texture2D_;
+    { tt::AppCall ac; qhr = d3d::qi(surface, iid_tex, &tex); }
     if (FAILED(qhr) || !tex) return E_INVALIDARG;
     tt::UnwindUndo tex_undo(tex, safe_guest_rel);
     if (!tt_probe_com_iface(tex, 11, true)) { tex_undo.end(); safe_guest_rel(tex); return E_INVALIDARG; }

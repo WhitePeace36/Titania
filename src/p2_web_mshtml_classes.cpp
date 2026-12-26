@@ -4383,8 +4383,12 @@ public:
             if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
             if (!tt::com_outer_slot_ok(outer_, 0)) return E_FAIL;
             GUID giid{}; memcpy(&giid, piid, sizeof(GUID));
-            HRESULT hr;
-            { tt::AppCall app; hr = outer_->QueryInterface(giid, ppv); }
+            void *res = nullptr;
+            HRESULT hr = guest_qi_m(outer_, giid, &res);
+            if (hr >= 0 && !tt_poke(ppv, res)) {
+                if (res) com_rel_m(res);
+                return E_POINTER;
+            }
             return hr;
         }
         return inner_qi(riid, ppv);

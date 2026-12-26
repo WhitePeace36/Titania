@@ -929,8 +929,39 @@ std::shared_ptr<FaceData> open_custom_stream_face(IDWriteFontFileLoader *ldr, co
     return std::move(hold->d);
 }
 
+struct FontKey {
+    std::unique_ptr<uint8_t[]> p;
+    size_t n = 0;
+    const uint8_t *data() const { return p.get(); }
+    uint8_t *mut_data() { return p.get(); }
+    size_t size() const { return n; }
+    bool empty() const { return n == 0; }
+    bool alloc(size_t sz)
+    {
+        if (!sz) { p.reset(); n = 0; return true; }
+        auto b = tt::try_make_unique<uint8_t[]>(sz);
+        if (!b) return false;
+        p = std::move(b);
+        n = sz;
+        return true;
+    }
+    bool copy_from(const void *src, size_t sz)
+    {
+        if (!alloc(sz)) return false;
+        if (sz) memcpy(p.get(), src, sz);
+        return true;
+    }
+    bool peek_from(const void *src, size_t sz, bool *bad_mem)
+    {
+        *bad_mem = false;
+        if (!alloc(sz)) return false;
+        if (sz && !tt_peek_copy(p.get(), src, sz)) { p.reset(); n = 0; *bad_mem = true; return false; }
+        return true;
+    }
+};
+
 struct FontFile final : tt::LiveCom<FontFile, IDWriteFontFile> {
-    std::vector<uint8_t> key;
+    FontKey key;
     CallOutPtr<IDWriteFontFileLoader> loader;    /* null: the local loader */
     std::string unix_path;                       /* local files */
     std::shared_ptr<MemBlob> mem_pin; /* keeps GdiMemLoader entry alive */
@@ -1019,10 +1050,10 @@ IDWriteFontFile *local_file(const std::string &unix_path)
     f->unix_path = unix_path;
     char *w = tt_unix_to_win(unix_path.c_str());
     ws wp = W(w); free(w);
-    f->key.resize(8 + (wp.size() + 1) * 2);
+    if (!f->key.alloc(8 + (wp.size() + 1) * 2)) { f->Release(); return NULL; }
     int64_t t = file_time(st);
-    memcpy(f->key.data(), &t, 8);
-    memcpy(f->key.data() + 8, wp.c_str(), (wp.size() + 1) * 2);
+    memcpy(f->key.mut_data(), &t, 8);
+    memcpy(f->key.mut_data() + 8, wp.c_str(), (wp.size() + 1) * 2);
     { tt::ScopedWrLock l(local_stream_cache_lock); local_paths()[wp] = unix_path; }
     f->publish();
     return f;
@@ -3248,8 +3279,7 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
                             }
                         }
                         uint32_t id = gdi_mem_loader.add(data, pref_id);
-                        ff->key.resize(sizeof id);
-                        memcpy(ff->key.data(), &id, sizeof id);
+                        if (!ff->key.copy_from(&id, sizeof id)) { ff->Release(); return E_OUTOFMEMORY; }
                         ff->loader = CallOutPtr<IDWriteFontFileLoader>(&gdi_mem_loader);
                         ff->mem_pin = std::move(data);
                         ff->publish();
@@ -3538,9 +3568,9 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         struct stat st;
         if (!up.empty() && stat(up.c_str(), &st) == 0) ff->unix_path = up;
         for (char16_t &c : norm) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-        ff->key.resize(8 + (norm.size() + 1) * 2);
-        memcpy(ff->key.data(), t, 8);
-        memcpy(ff->key.data() + 8, norm.c_str(), (norm.size() + 1) * 2);
+        if (!ff->key.alloc(8 + (norm.size() + 1) * 2)) { ff->Release(); return E_OUTOFMEMORY; }
+        memcpy(ff->key.mut_data(), t, 8);
+        memcpy(ff->key.mut_data() + 8, norm.c_str(), (norm.size() + 1) * 2);
         ff->publish();
         *f = ff;
         return S_OK;
@@ -3562,11 +3592,11 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         auto *file = new (std::nothrow) FontFile();
         if (!file) return E_OUTOFMEMORY;
         if (size) {
-            auto probe = tt::try_make_unique<uint8_t[]>(size);
-            if (!probe) { file->Release(); return E_OUTOFMEMORY; }
-            memcpy(probe.get(), key, size);
-            probe.reset();
-            file->key.assign((const uint8_t *)key, (const uint8_t *)key + size);
+            bool bad_mem = false;
+            if (!file->key.peek_from(key, size, &bad_mem)) {
+                file->Release();
+                return bad_mem ? E_INVALIDARG : E_OUTOFMEMORY;
+            }
         }
         {
             tt::UnwindUndo file_undo(file, [](void *p) { ((FontFile *)p)->Release(); });
@@ -4172,7 +4202,7 @@ IDWriteFontFile *dwrite_clone_font_file(IDWriteFontFile *src, const std::string 
     auto *nf = new (std::nothrow) FontFile();
     if (!nf) return NULL;
     if (auto ff = as_font_file(src)) {
-        nf->key = ff->key;
+        if (!nf->key.copy_from(ff->key.data(), ff->key.size())) { nf->Release(); return NULL; }
         nf->loader = ff->loader;
         nf->unix_path = ff->unix_path;
         nf->mem_pin = ff->mem_pin;
@@ -4185,8 +4215,12 @@ IDWriteFontFile *dwrite_clone_font_file(IDWriteFontFile *src, const std::string 
         HRESULT hr;
         { tt::CallOut app; hr = src->GetReferenceKey(&k, &ks); }
         if (!FAILED(hr) && k && ks && tt_mem_readable(k, ks)) {
-            auto probe = tt::try_make_unique<uint8_t[]>(ks);
-            if (probe) { probe.reset(); nf->key.assign((const uint8_t *)k, (const uint8_t *)k + ks); }
+            bool bad_mem = false;
+            if (!nf->key.peek_from(k, ks, &bad_mem) && !bad_mem) {
+                nf_undo.end();
+                nf->Release();
+                return NULL;
+            }
         }
         IDWriteFontFileLoader *ldr = NULL;
         { tt::CallOut app; hr = src->GetLoader(&ldr); }

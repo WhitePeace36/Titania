@@ -11,10 +11,12 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <unistd.h>
 
 namespace d2d {
 /* ---- the table ---- */
@@ -165,11 +167,77 @@ static void set_value(Entry &e, const Prop &p, int which)
         for (int i = 0; i < cols; i++) e.f[i * cols + i] = 1;
     }
 }
+static bool d2d_bytes_fit_ram(size_t bytes)
+{
+    if (bytes < (64u << 20)) return true;
+    uint64_t avail = 0;
+    if (FILE *f = fopen("/proc/meminfo", "r")) {
+        char line[128];
+        while (fgets(line, sizeof line, f)) {
+            if (!strncmp(line, "MemAvailable:", 13)) {
+                avail = strtoull(line + 13, nullptr, 10) * 1024ULL;
+                break;
+            }
+        }
+        fclose(f);
+    }
+    if (!avail) {
+        long pages = sysconf(_SC_PHYS_PAGES), psize = sysconf(_SC_PAGE_SIZE);
+        if (pages > 0 && psize > 0) avail = (uint64_t)pages * (uint64_t)psize;
+    }
+    return !avail || (uint64_t)bytes <= avail;
+}
+static bool try_build_input_names(const std::vector<std::string> &names, UINT32 n, std::string &out, size_t extra_probe = 0)
+{
+    size_t len = 0;
+    if (n > 1) len = (size_t)n - 1;   /* '|' separators */
+    UINT32 named = (UINT32)std::min<size_t>(n, names.size());
+    for (UINT32 i = 0; i < named; i++) {
+        if (!tt::checked_add(len, names[i].size(), &len)) return false;
+    }
+    if (n > named) {
+        size_t rem = (size_t)(n - named), src_bytes = 0;
+        if (!tt::checked_mul(rem, (size_t)6 /* "Source" */, &src_bytes) || !tt::checked_add(len, src_bytes, &len)) return false;
+        uint64_t lo = 0, hi = 10;
+        for (size_t digs = 1; lo < (uint64_t)n; digs++) {
+            if (hi > (uint64_t)named) {
+                uint64_t a = lo > (uint64_t)named ? lo : (uint64_t)named;
+                uint64_t b = hi < (uint64_t)n ? hi : (uint64_t)n;
+                if (b > a) {
+                    size_t dbytes = 0;
+                    if (b - a > SIZE_MAX || !tt::checked_mul((size_t)(b - a), digs, &dbytes) || !tt::checked_add(len, dbytes, &len))
+                        return false;
+                }
+            }
+            if (hi > (uint64_t)UINT32_MAX) break;
+            lo = hi;
+            hi *= 10;
+        }
+    }
+    size_t need = 0, probe_sz = 0;
+    if (!tt::checked_add(len, (size_t)64, &need) || !tt::checked_add(need, extra_probe, &probe_sz)) return false;
+    if (!d2d_bytes_fit_ram(probe_sz)) return false;
+    void *probe = malloc(probe_sz);
+    if (!probe) return false;
+    free(probe);
+    out.clear();
+    out.reserve(len);
+    for (UINT32 i = 0; i < n; i++) {
+        if (i) out.push_back('|');
+        if (i < names.size()) {
+            out += names[i];
+        } else {
+            char buf[24];
+            int k = snprintf(buf, sizeof buf, "Source%u", i);
+            if (k > 0) out.append(buf, (size_t)k);
+        }
+    }
+    return true;
+}
 static std::string input_names(const EffectDesc &d, UINT32 n)
 {
     std::string s;
-    std::vector<std::string> names = split(d.input_names);
-    for (UINT32 i = 0; i < n; i++) s += (i ? "|" : "") + (i < names.size() ? names[i] : "Source" + std::to_string(i));
+    try_build_input_names(split(d.input_names), n, s);
     return s;
 }
 /* the properties of a new effect, at their defaults */
@@ -515,26 +583,35 @@ void Effect::SetInput(UINT32 i, ID2D1Image *img, BOOL invalidate)
 }
 HRESULT Effect::SetInputCount(UINT32 n)
 {
+    if (n < desc.min || n > desc.max) return E_INVALIDARG;
+    size_t need_in = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(ID2D1Image *), &need_in)) return E_OUTOFMEMORY;
+    std::string in_list;
+    if (!try_build_input_names(split(desc.input_names), n, in_list, need_in)) return E_OUTOFMEMORY;
     SelfPin self_pin(static_cast<ID2D1Effect *>(this));
-    std::vector<ID2D1Image *> gone;
+    std::unique_ptr<ID2D1Image *[]> gone;
+    size_t gone_n = 0;
     {
         FLock l(dev->factory);
-        if (n < desc.min || n > desc.max) return E_INVALIDARG;
         if (frozen) return D2DERR_WRONG_STATE;
-        if (n > inputs.size()) {
-            size_t need = 0;
-            if (!tt::checked_mul((size_t)n, sizeof(ID2D1Image *), &need)) return E_OUTOFMEMORY;
-            auto probe = tt::try_make_unique<ID2D1Image *[]>(n);
-            if (!probe) return E_OUTOFMEMORY;
+        if (n > inputs.capacity()) {
+            void *p = malloc(need_in);
+            if (!p) return E_OUTOFMEMORY;
+            free(p);
+            inputs.reserve(n);
         }
-        for (size_t i = n; i < inputs.size(); i++) if (inputs[i]) gone.push_back(inputs[i]);
+        if (n < inputs.size()) {
+            gone = tt::try_make_unique<ID2D1Image *[]>(inputs.size() - n);
+            if (!gone) return E_OUTOFMEMORY;
+            for (size_t i = n; i < inputs.size(); i++) if (inputs[i]) gone[gone_n++] = inputs[i];
+        }
         if (n != inputs.size()) { dirty_all = true; dirty.clear(); }
         inputs.resize(n);
         Entry *e = find(P_INPUTS);
         e->u[0] = n;
-        e->list = input_names(desc, n);
+        e->list = std::move(in_list);
     }
-    for (ID2D1Image *i : gone) i->Release();
+    for (size_t i = 0; i < gone_n; i++) gone[i]->Release();
     return S_OK;
 }
 void Effect::GetInput(UINT32 i, ID2D1Image **img)
@@ -1944,14 +2021,27 @@ public:
         explicit ImgRef(ID2D1Image *p) : img(p) {}
         ~ImgRef() { if (img) { tt::AppCall ac; img->Release(); } }
     };
-    std::vector<std::shared_ptr<ImgRef>> inputs;
+    struct InputArray {
+        std::unique_ptr<std::shared_ptr<ImgRef>[]> p;
+        size_t n = 0;
+        size_t size() const { return n; }
+        bool empty() const { return n == 0; }
+        void clear() { p.reset(); n = 0; }
+        std::shared_ptr<ImgRef> &operator[](size_t i) { return p[i]; }
+        const std::shared_ptr<ImgRef> &operator[](size_t i) const { return p[i]; }
+    };
+    InputArray inputs;
     std::vector<D2D1_RECT_F> dirty;
     bool dirty_all = true;
     UINT32 pending_change = 1u /* D2D1_CHANGE_TYPE_PROPERTIES */;
 
     CustomEffect(Device *d, std::shared_ptr<CustomEffectDesc> cd, ID2D1EffectImpl_ *im, EffectContextImpl *ec, TransformGraphImpl *gr)
-        : dev(d), desc(std::move(cd)), impl(im), ectx(ec), graph(gr), inputs(desc->input_names_vec.size())
+        : dev(d), desc(std::move(cd)), impl(im), ectx(ec), graph(gr)
     {
+        if (!desc->input_names_vec.empty()) {
+            inputs.p = tt::try_make_unique<std::shared_ptr<ImgRef>[]>(desc->input_names_vec.size());
+            if (inputs.p) inputs.n = desc->input_names_vec.size();
+        }
         output.e = this;
         dev->AddRef();
         own = (UINT32)desc->props.size();
@@ -2229,26 +2319,27 @@ public:
         if (n < desc->min_inputs || n > desc->max_inputs) return E_INVALIDARG;
         size_t need_in = 0;
         if (!tt::checked_mul((size_t)n, sizeof(std::shared_ptr<ImgRef>), &need_in)) return E_OUTOFMEMORY;
+        std::string in_list;
+        if (!try_build_input_names(desc->input_names_vec, n, in_list, need_in)) return E_OUTOFMEMORY;
+        InputArray next_in;
+        if (n) {
+            next_in.p = tt::try_make_unique<std::shared_ptr<ImgRef>[]>(n);
+            if (!next_in.p) return E_OUTOFMEMORY;
+            next_in.n = n;
+        }
         SelfPin self_pin(static_cast<ID2D1Effect *>(this));
-        std::vector<std::shared_ptr<ImgRef>> gone;
         TransformGraphImpl *ng = new (std::nothrow) TransformGraphImpl(dev, n);
         if (!ng) return E_OUTOFMEMORY;
+        InputArray gone;
         TransformGraphImpl *old_g = nullptr;
         {
             FLock l(dev->factory);
-            if (n > inputs.size()) {
-                auto probe = tt::try_make_unique<void *[]>(n);
-                if (!probe) { ng->Release(); return E_OUTOFMEMORY; }
-            }
-            for (size_t i = n; i < inputs.size(); i++) if (inputs[i]) gone.push_back(std::move(inputs[i]));
-            inputs.resize(n);
+            size_t keep = std::min<size_t>(n, inputs.size());
+            for (size_t i = 0; i < keep; i++) next_in[i] = std::move(inputs[i]);
+            gone = std::move(inputs);
+            inputs = std::move(next_in);
             if (Entry *e = find(P_INPUTS)) {
                 e->u[0] = n;
-                std::string in_list;
-                for (UINT32 i = 0; i < n; i++) {
-                    if (i) in_list.push_back('|');
-                    in_list += i < desc->input_names_vec.size() ? desc->input_names_vec[i] : "Source" + std::to_string(i);
-                }
                 e->list = std::move(in_list);
             }
             dirty_all = true;
@@ -2652,12 +2743,22 @@ HRESULT custom_effect_bounds(const EffectHost &h, tt::IUnknown *o, D2D1_RECT_F *
         if (n && !in_opaque) { r_undo.end(); tt_heap_free(in_rects); return E_OUTOFMEMORY; }
         tt::UnwindUndo o_undo(in_opaque, [](void *x) { if (x) tt_heap_free(x); });
         if (n) {
-            auto *inputs_box = new (std::nothrow) std::vector<std::shared_ptr<CustomEffect::ImgRef>>();
+            auto *inputs_box = new (std::nothrow) CustomEffect::InputArray();
             if (!inputs_box) { o_undo.end(); tt_heap_free(in_opaque); r_undo.end(); tt_heap_free(in_rects); return E_OUTOFMEMORY; }
-            std::unique_ptr<std::vector<std::shared_ptr<CustomEffect::ImgRef>>> inputs_own(inputs_box);
-            tt::UnwindUndo in_undo(inputs_box, [](void *p) { delete static_cast<std::vector<std::shared_ptr<CustomEffect::ImgRef>> *>(p); });
-            { FLock l(ce->dev->factory); *inputs_box = ce->inputs; }
-            for (UINT32 i = 0; i < n && i < inputs_box->size(); i++) {
+            std::unique_ptr<CustomEffect::InputArray> inputs_own(inputs_box);
+            tt::UnwindUndo in_undo(inputs_box, [](void *p) { delete static_cast<CustomEffect::InputArray *>(p); });
+            UINT32 copy_n = 0;
+            {
+                FLock l(ce->dev->factory);
+                copy_n = (UINT32)std::min<size_t>(n, ce->inputs.size());
+                if (copy_n) {
+                    inputs_box->p = tt::try_make_unique<std::shared_ptr<CustomEffect::ImgRef>[]>(copy_n);
+                    if (!inputs_box->p) { in_undo.end(); inputs_own.reset(); o_undo.end(); tt_heap_free(in_opaque); r_undo.end(); tt_heap_free(in_rects); return E_OUTOFMEMORY; }
+                    inputs_box->n = copy_n;
+                    for (UINT32 i = 0; i < copy_n; i++) inputs_box->p[i] = ce->inputs[i];
+                }
+            }
+            for (UINT32 i = 0; i < copy_n; i++) {
                 ID2D1Image *in_img = (*inputs_box)[i] ? (*inputs_box)[i]->img : nullptr;
                 HRESULT hr = custom_input_rectl(h, in_img, &in_rects[i]);
                 if (FAILED(hr)) { in_undo.end(); inputs_own.reset(); o_undo.end(); tt_heap_free(in_opaque); r_undo.end(); tt_heap_free(in_rects); return hr; }

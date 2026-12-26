@@ -105,7 +105,16 @@ struct Xform {
     /* translate: x y z; scale: x y z, centre x y z; rotate: angle, axis x y z, centre x y z; skew: angle x y, -,
      * centre x y z; matrix: m[row][column]. A 2D object leaves the defaults in the rest. */
     Val p[16];
-    std::vector<Xform *> members;   /* a group's, in the order they apply; referenced */
+    struct Members {
+        std::unique_ptr<Xform *[]> data;
+        UINT count = 0;
+        Xform **begin() { return data.get(); }
+        Xform **end() { return data.get() + count; }
+        Xform *const *begin() const { return data.get(); }
+        Xform *const *end() const { return data.get() + count; }
+        bool empty() const { return count == 0; }
+        UINT size() const { return count; }
+    } members;   /* a group's, in the order they apply; referenced */
     int depth = 0;               /* of groups within groups */
     uint64_t seen = 0;           /* the snapshot m and moves are of */
     M44 m; bool moves = false;   /* moves: something is animated, here or in a member; m is then its state without */
@@ -299,7 +308,7 @@ HRESULT core_xform_group(Core *c, tt::IUnknown **in, UINT n, bool d3, void **out
         for (UINT j = 0; j < count; j++) raw[j]->self->Release();
         return E_OUTOFMEMORY;
     }
-    g->members.assign(raw.get(), raw.get() + count); g->depth = depth;
+    g->members.data = std::move(raw); g->members.count = count; g->depth = depth;
     g->publish();
     *out = static_cast<IDCompTransform *>(g);
     return S_OK;

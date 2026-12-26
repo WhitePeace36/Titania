@@ -415,6 +415,7 @@ static constexpr size_t DISP_SHM_HDR_SZ = offsetof(disp_shm_table, mon);
 static std::vector<disp_shm_mon> disp_local;
 static uint8_t *disp_shm_base = nullptr;
 static size_t disp_shm_cap = 0;
+static size_t disp_shm_map_bytes = 0;
 static bool disp_shm_inited = false;
 static int disp_shm_fd = -1;
 static uint32_t disp_my_tag = 0;
@@ -495,11 +496,12 @@ static bool disp_shm_remap_locked(size_t min_slots)
     if (fstat(disp_shm_fd, &st) == 0 && st.st_size > 0 && (uint64_t)st.st_size > (uint64_t)bytes &&
         (uint64_t)st.st_size <= (uint64_t)SIZE_MAX)
         bytes = (size_t)st.st_size;
-    if (!tt_fd_fill(disp_shm_fd, (off_t)bytes)) return false;
+    if (!tt_fd_fill(disp_shm_fd, bytes)) return false;
     void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, disp_shm_fd, 0);
     if (p == MAP_FAILED) return false;
-    if (disp_shm_base) munmap(disp_shm_base, DISP_SHM_HDR_SZ + disp_shm_cap * sizeof(disp_shm_mon));
+    if (disp_shm_base) munmap(disp_shm_base, disp_shm_map_bytes);
     disp_shm_base = static_cast<uint8_t *>(p);
+    disp_shm_map_bytes = bytes;
     disp_shm_cap = (bytes - DISP_SHM_HDR_SZ) / sizeof(disp_shm_mon);
     return true;
 }
