@@ -1,6 +1,7 @@
 /* xaudio2_fx.cpp: the builtin XAPOs, xapofx, X3DAudio and the exports (split from xaudio2.cpp) */
 #include "xaudio2_internal.h"
 #include "util/com_alloc.h"
+#include "util/read_once.h"
 #include <cfloat>
 #include <new>
 
@@ -58,12 +59,12 @@ public:
     {
         if (!f || !tt_mem_readable(f, sizeof(WAVEFORMATEX))) return false;
         WAVEFORMATEX w = {};
-        memcpy(&w, f, sizeof(w));
+        tt_read_once(w, f);
         if (w.wBitsPerSample != 32) return false;
         if (w.wFormatTag == 3) { if (snap) *snap = w; return true; }
         if (w.wFormatTag != 0xFFFE || w.cbSize < 22 || !tt_mem_readable(f, sizeof(WAVEFORMATEXTENSIBLE))) return false;
         WAVEFORMATEXTENSIBLE ext = {};
-        memcpy(&ext, f, sizeof(ext));
+        tt_read_once(ext, f);
         if (ext.SubFormat != KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_) return false;
         if (snap) *snap = w;
         return true;
@@ -85,21 +86,28 @@ public:
     {
         if (nin != 1 || nout != 1 || !in || !out || !tt_mem_readable(in, sizeof(*in)) || !tt_mem_readable(out, sizeof(*out))) return E_INVALIDARG;
         XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS in_s = {}, out_s = {};
-        memcpy(&in_s, in, sizeof(in_s));
-        memcpy(&out_s, out, sizeof(out_s));
+        tt_read_once(in_s, in);
+        tt_read_once(out_s, out);
         WAVEFORMATEX wi = {}, wo = {};
         if (!float_fmt(in_s.pFormat, &wi) || !float_fmt(out_s.pFormat, &wo)) return E_INVALIDARG;
         if (wi.nSamplesPerSec != wo.nSamplesPerSec) return E_INVALIDARG;
+        if (wi.nSamplesPerSec < XAUDIO2_MIN_SAMPLE_RATE || wi.nSamplesPerSec > XAUDIO2_MAX_SAMPLE_RATE) return E_INVALIDARG;
         UINT32 ich = wi.nChannels, och = wo.nChannels;
         if (ich < 1 || ich > XAUDIO2_MAX_AUDIO_CHANNELS || och < 1 || och > XAUDIO2_MAX_AUDIO_CHANNELS) return E_INVALIDARG;
         if ((flags_ & XAPO_FLAG_CHANNELS_MUST_MATCH) && ich != och) return E_INVALIDARG;
+        UINT32 old_in = in_ch_, old_out = out_ch_, old_rate = rate_, old_max = max_frames_;
+        bool old_locked = locked_;
         in_ch_ = ich; out_ch_ = och; rate_ = wi.nSamplesPerSec; max_frames_ = in_s.MaxFrameCount;
+        if (!static_cast<D *>(this)->locked()) {
+            in_ch_ = old_in; out_ch_ = old_out; rate_ = old_rate; max_frames_ = old_max;
+            locked_ = old_locked;
+            return E_OUTOFMEMORY;
+        }
         locked_ = true;
-        static_cast<D *>(this)->locked();
         return S_OK;
     }
     void WINAPI UnlockForProcess() override { locked_ = false; }
-    void WINAPI Reset() override { static_cast<D *>(this)->locked(); }
+    void WINAPI Reset() override { (void)static_cast<D *>(this)->locked(); }
     UINT32 WINAPI CalcInputFrames(UINT32 n) override { return n; }
     UINT32 WINAPI CalcOutputFrames(UINT32 n) override { return n; }
 };
@@ -153,12 +161,13 @@ public:
         if (*piid == IID_IXAPOParameters) { auto *p = new (std::nothrow) XapoParams<VolumeMeter>(this); if (!p) { *out = nullptr; return E_OUTOFMEMORY; } *out = static_cast<IXAPOParameters *>(p); return S_OK; }
         return qi(*piid, out, { &IID_IXAPO });
     }
-    void locked()
+    bool locked()
     {
         for (UINT32 c = 0; c < XAUDIO2_MAX_AUDIO_CHANNELS; c++) {
             __atomic_store_n(&peak_[c], 0u, __ATOMIC_RELAXED);
             __atomic_store_n(&rms_[c], 0u, __ATOMIC_RELAXED);
         }
+        return true;
     }
     static WINAPI __attribute__((noinline, cold)) void copy_or_zero(void *dst, const void *src, size_t bytes)
     {
@@ -167,21 +176,37 @@ public:
     }
     void WINAPI TT_NOSP Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override
     {
-        if (!in) return;
+        if (!in || !probe_r(in, sizeof(*in))) return;
+        if (out && !probe_w(out, sizeof(*out))) return;
+        XAPO_PROCESS_BUFFER_PARAMETERS in_s = {};
+        tt_read_once(in_s, in);
+        XAPO_PROCESS_BUFFER_PARAMETERS out_s = {};
+        if (out) tt_read_once(out_s, out);
+        const bool silent = (in_s.BufferFlags == 0 /* XAPO_BUFFER_SILENT */) || !in_s.pBuffer;
         size_t samples = 0, bytes = 0;
-        if (!tt::checked_mul((size_t)in->ValidFrameCount, (size_t)in_ch_, &samples) ||
+        if (!tt::checked_mul((size_t)in_s.ValidFrameCount, (size_t)in_ch_, &samples) ||
             !tt::checked_mul(samples, sizeof(float), &bytes))
             return;
-        if (__builtin_expect(out && out->pBuffer && out->pBuffer != in->pBuffer && bytes, 0))
-            copy_or_zero(out->pBuffer, in->pBuffer, bytes);
-        if (out) { out->ValidFrameCount = in->ValidFrameCount; out->BufferFlags = in->BufferFlags; }
-        if (!enabled || !in->pBuffer) return;
-        const float *s = (const float *)in->pBuffer;
-        UINT32 n = in->ValidFrameCount, ch = in_ch_;
+        if (!silent && bytes && !probe_r(in_s.pBuffer, bytes)) return;
+        if (__builtin_expect(out && out_s.pBuffer && out_s.pBuffer != in_s.pBuffer && bytes, 0)) {
+            if (!probe_w(out_s.pBuffer, bytes)) return;
+            copy_or_zero(out_s.pBuffer, silent ? nullptr : in_s.pBuffer, bytes);
+        }
+        if (out) { out->ValidFrameCount = in_s.ValidFrameCount; out->BufferFlags = in_s.BufferFlags; }
+        if (!enabled) return;
+        UINT32 n = in_s.ValidFrameCount, ch = in_ch_;
+        if (silent || !n) {
+            for (UINT32 c = 0; c < ch; c++) {
+                __atomic_store_n(&peak_[c], 0u, __ATOMIC_RELAXED);
+                __atomic_store_n(&rms_[c], 0u, __ATOMIC_RELAXED);
+            }
+            return;
+        }
+        const float *s = (const float *)in_s.pBuffer;
         for (UINT32 c = 0; c < ch; c++) {
             float pk = 0; double e = 0;
             for (UINT32 i = 0; i < n; i++) { float x = fabsf(s[(size_t)i * ch + c]); if (x > pk) pk = x; e += (double)x * x; }
-            float rv = n ? (float)sqrt_d(e / n) : 0.0f;
+            float rv = (float)sqrt_d(e / n);
             __atomic_store_n(&peak_[c], f2u(pk), __ATOMIC_RELAXED);
             __atomic_store_n(&rms_[c], f2u(rv), __ATOMIC_RELAXED);
         }
@@ -211,19 +236,30 @@ public:
  * are allocated once in locked() so set_params/tune/render never allocate or clear live tails. */
 class Reverb final : public XapoBase<Reverb> {
     struct Ring {
-        std::vector<float> d;
         float *p = nullptr;
-        size_t mask = 0, w = 0, len = 1;
+        size_t cap = 0, mask = 0, w = 0, len = 1;
         float store = 0.0f;
-        void alloc(size_t max_len)
+        Ring() = default;
+        ~Ring() { free(p); }
+        Ring(const Ring &) = delete;
+        Ring &operator=(const Ring &) = delete;
+        bool alloc(size_t max_len)
         {
-            size_t cap = next_pow2(max_len + 2);
-            d.assign(cap, 0.0f);
-            p = d.data();
+            size_t need = next_pow2(max_len + 2);
+            if (need != cap) {
+                float *q = (float *)calloc(need, sizeof(float));
+                if (!q) return false;
+                free(p);
+                p = q;
+                cap = need;
+            } else if (p) {
+                memset(p, 0, cap * sizeof(float));
+            }
             mask = cap - 1;
             w = 0;
             len = max_len ? max_len : 1;
             store = 0.0f;
+            return true;
         }
     };
     struct Shelf1 {
@@ -378,7 +414,7 @@ public:
         if (*piid == IID_IXAPOParameters) { auto *p = new (std::nothrow) XapoParams<Reverb>(this); if (!p) { *out = nullptr; return E_OUTOFMEMORY; } *out = static_cast<IXAPOParameters *>(p); return S_OK; }
         return qi(*piid, out, { &IID_IXAPO });
     }
-    void locked()
+    bool locked()
     {
         {
             tt::ScopedLock l(lock_);
@@ -393,14 +429,16 @@ public:
         size_t pre_max = (size_t)(rate * 0.45f) + 8;   /* 300ms ReflectionsDelay + 85ms ReverbDelay + early taps */
         size_t out_max = (size_t)(rate * 0.006f) + 4;  /* 5ms RearDelay / SideDelay */
         for (int s = 0; s < 2; s++) {
-            pre_[s].alloc(pre_max);
-            early_ap_[s].alloc((size_t)(eaps[s] * scale) + 1);
-            out_d_[s].alloc(out_max);
-            for (int k = 0; k < 8; k++) comb_[s][k].alloc((size_t)((lens[k] + s * 23) * scale) + 1);
-            for (int k = 0; k < 4; k++) ap_[s][k].alloc((size_t)((aps[k] + s * 23) * scale) + 1);
+            if (!pre_[s].alloc(pre_max) ||
+                !early_ap_[s].alloc((size_t)(eaps[s] * scale) + 1) ||
+                !out_d_[s].alloc(out_max))
+                return false;
+            for (int k = 0; k < 8; k++) if (!comb_[s][k].alloc((size_t)((lens[k] + s * 23) * scale) + 1)) return false;
+            for (int k = 0; k < 4; k++) if (!ap_[s][k].alloc((size_t)((aps[k] + s * 23) * scale) + 1)) return false;
             rf_[s].z = low_eq_[s].z = high_eq_[s].z = 0.0f;
         }
         tune();
+        return true;
     }
     WINAPI __attribute__((noinline, cold)) void sync_params_slow()
     {
@@ -624,15 +662,16 @@ public:
         memcpy(p, &v, sizeof v);
     }
     bool idle() { return false; }   /* the effect leaves the samples as they are */
-    void locked()
+    bool locked()
     {
         {
             tt::ScopedLock l(lock_);
             p_ = pending_;
             __atomic_store_n(&dirty_, false, __ATOMIC_RELEASE);
         }
-        static_cast<D *>(this)->reset_state();
+        if (!static_cast<D *>(this)->reset_state()) return false;
         static_cast<D *>(this)->tune();
+        return true;
     }
     WINAPI __attribute__((noinline, cold)) void sync_params_slow()
     {
@@ -685,7 +724,7 @@ public:
 };
 
 class FXEq final : public FxXapo<FXEq, FXEQ_PARAMETERS> {
-    struct Band { float b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0; std::vector<float> z1, z2; } band_[4];
+    struct Band { float b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0; float z1[XAUDIO2_MAX_AUDIO_CHANNELS] = {}, z2[XAUDIO2_MAX_AUDIO_CHANNELS] = {}; } band_[4];
 public:
     explicit FXEq(const GUID &c) : FxXapo(c, "FXEQ", { 100, 1, 1, 800, 1, 1, 2000, 1, 1, 10000, 1, 1 }) {}
     void clamp(FXEQ_PARAMETERS &p) const
@@ -699,7 +738,7 @@ public:
         for (const Band &b : band_) if (!flat(b)) return false;
         return true;
     }
-    void reset_state() { for (Band &b : band_) { b.z1.assign(in_ch_, 0.0f); b.z2.assign(in_ch_, 0.0f); } }
+    bool reset_state() { for (Band &b : band_) { memset(b.z1, 0, sizeof(b.z1)); memset(b.z2, 0, sizeof(b.z2)); } return true; }
     void tune()   /* peaking filters: gain (linear), bandwidth in octaves */
     {
         const float *f = &p_.FrequencyCenter0;
@@ -715,8 +754,8 @@ public:
     {
         for (Band &b : band_) {
             if (flat(b)) continue;
-            float *z1p = b.z1.data(), *z2p = b.z2.data();
-            UINT32 lim = ch < b.z1.size() ? ch : (UINT32)b.z1.size();
+            float *z1p = b.z1, *z2p = b.z2;
+            UINT32 lim = ch < XAUDIO2_MAX_AUDIO_CHANNELS ? ch : XAUDIO2_MAX_AUDIO_CHANNELS;
             for (UINT32 c = 0; c < lim; c++) {
                 float z1 = z1p[c], z2 = z2p[c];
                 for (UINT32 i = 0; i < n; i++) {
@@ -733,11 +772,13 @@ public:
 };
 
 class FXEcho final : public FxXapo<FXEcho, FXECHO_PARAMETERS> {
-    std::vector<float> line_;
+    float *line_ = nullptr;
+    size_t line_cap_ = 0;
     size_t pos_ = 0, len_ = 1;
     float max_delay_ = 2000;   /* ms, FXECHO_INITDATA */
 public:
     explicit FXEcho(const GUID &c) : FxXapo(c, "FXEcho", { 0.5f, 0.5f, 500 }) {}
+    ~FXEcho() { free(line_); }
     HRESULT WINAPI Initialize(const void *data, UINT32 size) override
     {
         if (!data) return S_OK;
@@ -754,12 +795,30 @@ public:
         return S_OK;
     }
     void clamp(FXECHO_PARAMETERS &p) const { p.WetDryMix = clampf(p.WetDryMix, 0, 1); p.Feedback = clampf(p.Feedback, 0, 1); p.Delay = clampf(p.Delay, 1, max_delay_); }
-    void reset_state() { len_ = (size_t)((rate_ ? rate_ : 48000) * max_delay_ / 1000) + 2; line_.assign(len_ * in_ch_, 0.0f); pos_ = 0; }
+    bool reset_state()
+    {
+        size_t new_len = (size_t)((double)(rate_ ? rate_ : 48000) * max_delay_ / 1000.0) + 2;
+        size_t need = 0;
+        if (!tt::checked_mul(new_len, (size_t)in_ch_, &need) || !need) return false;
+        if (need != line_cap_) {
+            float *q = (float *)calloc(need, sizeof(float));
+            if (!q) return false;
+            free(line_);
+            line_ = q;
+            line_cap_ = need;
+        } else if (line_) {
+            memset(line_, 0, need * sizeof(float));
+        }
+        len_ = new_len;
+        pos_ = 0;
+        return true;
+    }
     void tune() {}
     void WINAPI TT_NOSP __attribute__((noinline)) run(float *x, UINT32 n, UINT32 ch, bool)
     {
-        if (line_.size() < len_ * ch) return;
-        float *lp = line_.data();
+        size_t need = 0;
+        if (!line_ || !tt::checked_mul(len_, (size_t)ch, &need) || line_cap_ < need) return;
+        float *lp = line_;
         size_t d = (size_t)(p_.Delay * (rate_ ? rate_ : 48000) / 1000 + 0.5f);
         if (d < 1) d = 1;
         if (d >= len_) d = len_ - 1;
@@ -788,7 +847,7 @@ public:
         p.Release = p.Release < 1 ? 1 : p.Release > 20 ? 20 : p.Release;
         p.Loudness = p.Loudness < 1 ? 1 : p.Loudness > 1800 ? 1800 : p.Loudness;
     }
-    void reset_state() { gr_ = 1; }
+    bool reset_state() { gr_ = 1; return true; }
     void tune()
     {
         gain_ = p_.Loudness / 1000.0f;
@@ -811,53 +870,77 @@ public:
 /* a small reverberator: 4 damped combs into 2 all-passes per channel; the room size sets the decay,
  * the diffusion the all-pass gain; the reverb adds to the dry signal */
 class FXReverbFx final : public FxXapo<FXReverbFx, FXREVERB_PARAMETERS> {
-    struct Line { std::vector<float> d; size_t i = 0; float lp = 0; };
-    std::vector<Line> comb_, ap_;   /* 4 / 2 per channel */
+    struct Line {
+        float *d = nullptr;
+        size_t len = 0, i = 0;
+        float lp = 0;
+        Line() = default;
+        ~Line() { free(d); }
+        Line(const Line &) = delete;
+        Line &operator=(const Line &) = delete;
+        bool alloc(size_t n)
+        {
+            if (n != len) {
+                float *q = (float *)calloc(n, sizeof(float));
+                if (!q) return false;
+                free(d);
+                d = q;
+                len = n;
+            } else if (d) {
+                memset(d, 0, n * sizeof(float));
+            }
+            i = 0; lp = 0;
+            return true;
+        }
+    };
+    Line comb_[4 * XAUDIO2_MAX_AUDIO_CHANNELS], ap_[2 * XAUDIO2_MAX_AUDIO_CHANNELS];   /* 4 / 2 per channel */
+    UINT32 alloc_ch_ = 0;
     float fb_[4] = {}, apg_ = 0.5f;
 public:
     explicit FXReverbFx(const GUID &c) : FxXapo(c, "FXReverb", { 0.9f, 0.6f }) {}
     void clamp(FXREVERB_PARAMETERS &p) const { p.Diffusion = clampf(p.Diffusion, 0, 1); p.RoomSize = clampf(p.RoomSize, 0.0001f, 1); }
-    void reset_state()
+    bool reset_state()
     {
         static const unsigned cl[4] = { 1557, 1617, 1491, 1422 }, al[2] = { 225, 556 };
-        float sc = (rate_ ? rate_ : 48000) / 44100.0f;
-        comb_.assign(4 * in_ch_, Line());
-        ap_.assign(2 * in_ch_, Line());
+        double sc = (double)(rate_ ? rate_ : 48000) / 44100.0;
+        if (in_ch_ > XAUDIO2_MAX_AUDIO_CHANNELS) return false;
         for (UINT32 c = 0; c < in_ch_; c++) {
-            for (int k = 0; k < 4; k++) comb_[c * 4 + k].d.assign((size_t)((cl[k] + 23 * (c & 1)) * sc) + 1, 0.0f);
-            for (int k = 0; k < 2; k++) ap_[c * 2 + k].d.assign((size_t)((al[k] + 23 * (c & 1)) * sc) + 1, 0.0f);
+            for (int k = 0; k < 4; k++) if (!comb_[c * 4 + k].alloc((size_t)((cl[k] + 23 * (c & 1)) * sc) + 1)) return false;
+            for (int k = 0; k < 2; k++) if (!ap_[c * 2 + k].alloc((size_t)((al[k] + 23 * (c & 1)) * sc) + 1)) return false;
         }
+        alloc_ch_ = in_ch_;
+        return true;
     }
     void tune()
     {
         float rt = 0.1f + 3.9f * p_.RoomSize, rate = (float)(rate_ ? rate_ : 48000);
-        for (int k = 0; k < 4 && k < (int)comb_.size(); k++) fb_[k] = powf(10.0f, -3.0f * comb_[k].d.size() / (rt * rate));
+        for (int k = 0; k < 4 && alloc_ch_ > 0; k++) fb_[k] = powf(10.0f, -3.0f * comb_[k].len / (rt * rate));
         apg_ = 0.2f + 0.5f * p_.Diffusion;
     }
     void WINAPI TT_NOSP __attribute__((noinline)) run(float *x, UINT32 n, UINT32 ch, bool)
     {
-        if (comb_.size() < 4 * ch || ap_.size() < 2 * ch) return;
-        Line *cp = comb_.data(), *ap = ap_.data();
+        if (alloc_ch_ < ch) return;
+        Line *cp = comb_, *ap = ap_;
         for (UINT32 i = 0; i < n; i++)
             for (UINT32 c = 0; c < ch; c++) {
                 float v = x[i * ch + c], sv = finite_in(v), acc = 0;
                 for (int k = 0; k < 4; k++) {
                     Line &l = cp[c * 4 + k];
-                    float *ld = l.d.data();
+                    float *ld = l.d;
                     float y = ld[l.i];
                     l.lp = y * 0.8f + l.lp * 0.2f;
                     ld[l.i] = sv + l.lp * fb_[k];
-                    if (++l.i == l.d.size()) l.i = 0;
+                    if (++l.i == l.len) l.i = 0;
                     acc += y;
                 }
                 acc *= 0.25f;
                 for (int k = 0; k < 2; k++) {
                     Line &a = ap[c * 2 + k];
-                    float *ad = a.d.data();
+                    float *ad = a.d;
                     float b = ad[a.i];
                     ad[a.i] = acc + apg_ * b;
                     acc = b - apg_ * (acc + apg_ * b);
-                    if (++a.i == a.d.size()) a.i = 0;
+                    if (++a.i == a.len) a.i = 0;
                 }
                 x[i * ch + c] = v + acc;
             }
@@ -1024,60 +1107,72 @@ static CDECL __attribute__((no_stack_protector)) void tt_X3DAudioCalculate(const
     if (!tt_mem_readable(handle, sizeof(X3DHandle)) || !tt_mem_readable(l, sizeof(*l)) ||
         !tt_mem_readable(e, sizeof(*e)) || !tt_mem_writable(dsp, sizeof(*dsp))) return;
     X3DHandle h;
-    memcpy(&h, handle, sizeof h);
-    X3DVEC front = norm(l->OrientFront), top = norm(l->OrientTop), right = cross(top, front);   /* left-handed */
-    X3DVEC d = sub(e->Position, l->Position);
-    float dist = len(d), scaler = e->CurveDistanceScaler > 0 ? e->CurveDistanceScaler : 1.0f, nd = dist / scaler;
+    X3DAUDIO_LISTENER ls;
+    X3DAUDIO_EMITTER es;
+    X3DAUDIO_DSP_SETTINGS ds;
+    tt_read_once(h, handle);
+    tt_read_once(ls, l);
+    tt_read_once(es, e);
+    tt_read_once(ds, dsp);
+    const UINT32 dst_ch = ds.DstChannelCount;
+    float *const mat = ds.pMatrixCoefficients;
+    float *const delays = ds.pDelayTimes;
+    X3DVEC front = norm(ls.OrientFront), top = norm(ls.OrientTop), right = cross(top, front);   /* left-handed */
+    X3DVEC d = sub(es.Position, ls.Position);
+    float dist = len(d), scaler = es.CurveDistanceScaler > 0 ? es.CurveDistanceScaler : 1.0f, nd = dist / scaler;
     dsp->EmitterToListenerDistance = dist;
     static const X3DAUDIO_DISTANCE_CURVE_POINT lpf_direct[] = { { 0, 1.0f }, { 1, 0.75f } }, lpf_reverb[] = { { 0, 0.75f }, { 1, 0.75f } },
                                                reverb[] = { { 0, 1.0f }, { 1, 0.0f } };
     float att;
-    if (x3d_curve_ok(e->pVolumeCurve)) att = curve(e->pVolumeCurve, nd, nullptr, 0);
+    if (x3d_curve_ok(es.pVolumeCurve)) att = curve(es.pVolumeCurve, nd, nullptr, 0);
     else att = nd <= 1.0f ? 1.0f : 1.0f / nd;   /* inverse square law (intensity), as amplitude */
     /* listener and emitter cones */
     X3DVEC to_listener = norm(scale(d, -1.0f)), to_emitter = norm(d);
     float cone_vol = 1, cone_lpf = 1, cone_rev = 1;
-    if (e->pCone && tt_mem_readable(e->pCone, sizeof(*e->pCone)) && dist > 0) {
-        float a = acos_(clamp(dot(norm(e->OrientFront), to_listener), -1, 1));
-        cone_vol *= cone_value(e->pCone, a, e->pCone->InnerVolume, e->pCone->OuterVolume);
-        cone_lpf *= cone_value(e->pCone, a, e->pCone->InnerLPF, e->pCone->OuterLPF);
-        cone_rev *= cone_value(e->pCone, a, e->pCone->InnerReverb, e->pCone->OuterReverb);
+    if (es.pCone && tt_mem_readable(es.pCone, sizeof(*es.pCone)) && dist > 0) {
+        X3DAUDIO_CONE ec;
+        tt_read_once(ec, es.pCone);
+        float a = acos_(clamp(dot(norm(es.OrientFront), to_listener), -1, 1));
+        cone_vol *= cone_value(&ec, a, ec.InnerVolume, ec.OuterVolume);
+        cone_lpf *= cone_value(&ec, a, ec.InnerLPF, ec.OuterLPF);
+        cone_rev *= cone_value(&ec, a, ec.InnerReverb, ec.OuterReverb);
     }
-    if (l->pCone && tt_mem_readable(l->pCone, sizeof(*l->pCone)) && dist > 0) {
+    if (ls.pCone && tt_mem_readable(ls.pCone, sizeof(*ls.pCone)) && dist > 0) {
+        X3DAUDIO_CONE lc;
+        tt_read_once(lc, ls.pCone);
         float a = acos_(clamp(dot(front, to_emitter), -1, 1));
-        cone_vol *= cone_value(l->pCone, a, l->pCone->InnerVolume, l->pCone->OuterVolume);
-        cone_lpf *= cone_value(l->pCone, a, l->pCone->InnerLPF, l->pCone->OuterLPF);
-        cone_rev *= cone_value(l->pCone, a, l->pCone->InnerReverb, l->pCone->OuterReverb);
+        cone_vol *= cone_value(&lc, a, lc.InnerVolume, lc.OuterVolume);
+        cone_lpf *= cone_value(&lc, a, lc.InnerLPF, lc.OuterLPF);
+        cone_rev *= cone_value(&lc, a, lc.InnerReverb, lc.OuterReverb);
     }
-    if (flags & X3D_MATRIX && dsp->pMatrixCoefficients) {
+    if (flags & X3D_MATRIX && mat) {
         float az[18]; bool lfe[18], skip[18];
-        UINT32 n = speakers(h.mask, az, lfe), src = e->ChannelCount ? e->ChannelCount : 1;
+        UINT32 n = speakers(h.mask, az, lfe), src = es.ChannelCount ? es.ChannelCount : 1;
         size_t mat_elems = 0, mat_bytes = 0;
-        if (src <= XAUDIO2_MAX_AUDIO_CHANNELS && dsp->DstChannelCount <= XAUDIO2_MAX_AUDIO_CHANNELS &&
-            tt::checked_mul((size_t)src, (size_t)dsp->DstChannelCount, &mat_elems) &&
+        if (src <= XAUDIO2_MAX_AUDIO_CHANNELS && dst_ch <= XAUDIO2_MAX_AUDIO_CHANNELS &&
+            tt::checked_mul((size_t)src, (size_t)dst_ch, &mat_elems) &&
             tt::checked_mul(mat_elems, sizeof(float), &mat_bytes) &&
-            tt_mem_writable(dsp->pMatrixCoefficients, mat_bytes)) {
+            tt_mem_writable(mat, mat_bytes)) {
             for (UINT32 i = 0; i < n; i++) skip[i] = lfe[i] || ((flags & X3D_ZEROCENTER) && az[i] == 0 && (h.mask & 4) && i == (h.mask & 1) + (h.mask >> 1 & 1));
-            float *m = dsp->pMatrixCoefficients;
-            memset(m, 0, mat_bytes);
-            float lfe_gain = x3d_curve_ok(e->pLFECurve) ? curve(e->pLFECurve, nd, nullptr, 0) : att;
-            X3DVEC etop = norm(e->OrientTop), efront = norm(e->OrientFront), eright = cross(etop, efront);
-            bool az_ok = e->pChannelAzimuths && tt_mem_readable(e->pChannelAzimuths, (size_t)src * sizeof(float));
+            memset(mat, 0, mat_bytes);
+            float lfe_gain = x3d_curve_ok(es.pLFECurve) ? curve(es.pLFECurve, nd, nullptr, 0) : att;
+            X3DVEC etop = norm(es.OrientTop), efront = norm(es.OrientFront), eright = cross(etop, efront);
+            bool az_ok = es.pChannelAzimuths && tt_mem_readable(es.pChannelAzimuths, (size_t)src * sizeof(float));
             for (UINT32 s = 0; s < src; s++) {
                 X3DVEC p = d;
                 if (src > 1) {   /* multichannel emitters: channels on a circle around the emitter */
-                    float ca = az_ok ? e->pChannelAzimuths[s] : 0, sn, cs;
+                    float ca = az_ok ? es.pChannelAzimuths[s] : 0, sn, cs;
                     sincos_(ca, &sn, &cs);
-                    p = { d.x + (eright.x * sn + efront.x * cs) * e->ChannelRadius, d.y + (eright.y * sn + efront.y * cs) * e->ChannelRadius,
-                          d.z + (eright.z * sn + efront.z * cs) * e->ChannelRadius };
-                    if (az_ok && e->pChannelAzimuths[s] == 2 * X3D_PI) {   /* X3DAUDIO_2PI: an LFE channel */
-                        for (UINT32 k = 0; k < n && k < dsp->DstChannelCount; k++) if (lfe[k]) m[(size_t)k * src + s] = lfe_gain;
+                    p = { d.x + (eright.x * sn + efront.x * cs) * es.ChannelRadius, d.y + (eright.y * sn + efront.y * cs) * es.ChannelRadius,
+                          d.z + (eright.z * sn + efront.z * cs) * es.ChannelRadius };
+                    if (az_ok && ca == 2 * X3D_PI) {   /* X3DAUDIO_2PI: an LFE channel */
+                        for (UINT32 k = 0; k < n && k < dst_ch; k++) if (lfe[k]) mat[(size_t)k * src + s] = lfe_gain;
                         continue;
                     }
                 }
                 float tmp[18] = {}, x = dot(p, right), z = dot(p, front), pl = len(p);
                 float a = atan2_(x, z), gain = att * cone_vol;
-                float inner = e->InnerRadius > 0 && pl < e->InnerRadius ? 1.0f - pl / e->InnerRadius : 0.0f;   /* inside: spread over all speakers */
+                float inner = es.InnerRadius > 0 && pl < es.InnerRadius ? 1.0f - pl / es.InnerRadius : 0.0f;   /* inside: spread over all speakers */
                 if (pl > 1e-6f) pan(a, az, skip, n, gain * (1.0f - inner), tmp);
                 else inner = 1.0f;
                 if (inner > 0) {
@@ -1085,35 +1180,35 @@ static CDECL __attribute__((no_stack_protector)) void tt_X3DAudioCalculate(const
                     for (UINT32 k = 0; k < n; k++) cnt += !skip[k];
                     for (UINT32 k = 0; k < n; k++) if (!skip[k]) tmp[k] += gain * inner / sqrt_((float)(cnt ? cnt : 1));
                 }
-                for (UINT32 k = 0; k < n && k < dsp->DstChannelCount; k++) {
+                for (UINT32 k = 0; k < n && k < dst_ch; k++) {
                     if (lfe[k] && (flags & X3D_REDIRECT_TO_LFE)) tmp[k] = lfe_gain;
-                    m[(size_t)k * src + s] = tmp[k];
+                    mat[(size_t)k * src + s] = tmp[k];
                 }
             }
         }
     }
-    if (flags & X3D_DELAY && dsp->pDelayTimes && dsp->DstChannelCount <= XAUDIO2_MAX_AUDIO_CHANNELS &&
-        tt_mem_writable(dsp->pDelayTimes, (size_t)dsp->DstChannelCount * sizeof(float))) {   /* interaural delay, stereo only */
-        for (UINT32 i = 0; i < dsp->DstChannelCount; i++) dsp->pDelayTimes[i] = 0;
-        if (h.mask == 3 && dist > 0 && dsp->DstChannelCount >= 2 && h.speed_of_sound > 0.0f) {
+    if (flags & X3D_DELAY && delays && dst_ch <= XAUDIO2_MAX_AUDIO_CHANNELS &&
+        tt_mem_writable(delays, (size_t)dst_ch * sizeof(float))) {   /* interaural delay, stereo only */
+        for (UINT32 i = 0; i < dst_ch; i++) delays[i] = 0;
+        if (h.mask == 3 && dist > 0 && dst_ch >= 2 && h.speed_of_sound > 0.0f) {
             float x = dot(d, right) / dist, itd = 1000.0f * 0.0875f * fabsf(x) / h.speed_of_sound;
-            dsp->pDelayTimes[x > 0 ? 0 : 1] = isfinite(itd) ? itd : 0.0f;   /* the ear away from the source hears it later */
+            delays[x > 0 ? 0 : 1] = isfinite(itd) ? itd : 0.0f;   /* the ear away from the source hears it later */
         }
     }
-    if (flags & X3D_LPF_DIRECT) dsp->LPFDirectCoefficient = curve(x3d_curve_ok(e->pLPFDirectCurve) ? e->pLPFDirectCurve : nullptr, nd, lpf_direct, 2) * cone_lpf;
-    if (flags & X3D_LPF_REVERB) dsp->LPFReverbCoefficient = curve(x3d_curve_ok(e->pLPFReverbCurve) ? e->pLPFReverbCurve : nullptr, nd, lpf_reverb, 2) * cone_lpf;
-    if (flags & X3D_REVERB) dsp->ReverbLevel = curve(x3d_curve_ok(e->pReverbCurve) ? e->pReverbCurve : nullptr, nd, reverb, 2) * cone_rev;
+    if (flags & X3D_LPF_DIRECT) dsp->LPFDirectCoefficient = curve(x3d_curve_ok(es.pLPFDirectCurve) ? es.pLPFDirectCurve : nullptr, nd, lpf_direct, 2) * cone_lpf;
+    if (flags & X3D_LPF_REVERB) dsp->LPFReverbCoefficient = curve(x3d_curve_ok(es.pLPFReverbCurve) ? es.pLPFReverbCurve : nullptr, nd, lpf_reverb, 2) * cone_lpf;
+    if (flags & X3D_REVERB) dsp->ReverbLevel = curve(x3d_curve_ok(es.pReverbCurve) ? es.pReverbCurve : nullptr, nd, reverb, 2) * cone_rev;
     if (flags & X3D_DOPPLER) {
         float c = h.speed_of_sound;
-        float ds = e->DopplerScaler >= 0.0f ? e->DopplerScaler : 0.0f;
+        float ds_val = es.DopplerScaler >= 0.0f ? es.DopplerScaler : 0.0f;
         float ve = 0.0f, vl = 0.0f;
         if (dist > 0.0f) {
-            ve = dot(e->Velocity, to_listener);
-            vl = dot(l->Velocity, to_listener);
+            ve = dot(es.Velocity, to_listener);
+            vl = dot(ls.Velocity, to_listener);
         }
         dsp->EmitterVelocityComponent = ve;
         dsp->ListenerVelocityComponent = vl;
-        if (ds == 0.0f || !isfinite(ds) || !(c > 0.0f)) {
+        if (ds_val == 0.0f || !isfinite(ds_val) || !(c > 0.0f)) {
             dsp->DopplerFactor = 1.0f;
         } else {
             uint32_t cb;
@@ -1121,13 +1216,13 @@ static CDECL __attribute__((no_stack_protector)) void tt_X3DAudioCalculate(const
             memcpy(&cb, &c, sizeof cb);
             cb--;
             memcpy(&c_lo, &cb, sizeof cb);
-            float sve = ve * ds, svl = vl * ds;
+            float sve = ve * ds_val, svl = vl * ds_val;
             sve = !isfinite(sve) ? (sve > 0.0f ? c_lo : sve < 0.0f ? -c : 0.0f) : clamp(sve, -c, c_lo);
             svl = !isfinite(svl) ? (svl > 0.0f ? c : svl < 0.0f ? -c : 0.0f) : clamp(svl, -c, c);
             dsp->DopplerFactor = (c - svl) / (c - sve);
         }
     }
-    if (flags & X3D_EMITTER_ANGLE) dsp->EmitterToListenerAngle = dist > 0 ? acos_(clamp(dot(norm(e->OrientFront), to_listener), -1, 1)) : 0;
+    if (flags & X3D_EMITTER_ANGLE) dsp->EmitterToListenerAngle = dist > 0 ? acos_(clamp(dot(norm(es.OrientFront), to_listener), -1, 1)) : 0;
 }
 
 /* ------------------------------------------------------------------ exports */

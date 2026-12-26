@@ -56,6 +56,7 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/muldiv64.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <sched.h>
 #include <new>
@@ -1662,7 +1663,7 @@ struct BufferConfigDmObj final : tt::Com<BufferConfigDmObj, IDirectMusicObject_d
 
 struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<BYTE> data;
+    tt::TryBuf data;
     DMUS_OBJECTDESC_ds desc = {};
     bool dirty = false;
 
@@ -1700,41 +1701,61 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
     {
         if (!stm || !tt_probe_com_iface(stm, 4, true)) return E_POINTER;
         constexpr size_t MAX_CFG_BYTES = 16u * 1024u * 1024u;
-        std::vector<BYTE> loaded;
+        auto *loaded = new (std::nothrow) tt::TryBuf();
+        if (!loaded) return E_OUTOFMEMORY;
+        tt::UnwindUndo drop_loaded(loaded, [](void *p) { delete (tt::TryBuf *)p; }, true);
         BYTE buf[4096];
+        HRESULT out_hr = S_OK;
         for (;;) {
             ULONG got = 0;
             HRESULT hr;
             { tt::AppCall app; hr = stm->Read(buf, sizeof(buf), &got); }
-            if (hr < 0) return hr;
+            if (hr < 0) { out_hr = hr; break; }
             if (!got) break;
-            if (got > sizeof(buf) || loaded.size() > MAX_CFG_BYTES - got) return E_OUTOFMEMORY;
-            loaded.insert(loaded.end(), buf, buf + got);
+            if (got > sizeof(buf) || loaded->size() > MAX_CFG_BYTES - got || !loaded->append(buf, got)) {
+                out_hr = E_OUTOFMEMORY;
+                break;
+            }
             if (hr == S_FALSE) break;
         }
-        tt::ScopedLock l(lock);
-        data.swap(loaded);
-        dirty = false;
-        desc.dwValidData |= DMUS_OBJ_LOADED_;
-        return S_OK;
+        if (out_hr == S_OK) {
+            tt::ScopedLock l(lock);
+            data.swap(*loaded);
+            dirty = false;
+            desc.dwValidData |= DMUS_OBJ_LOADED_;
+        }
+        drop_loaded.end();
+        delete loaded;
+        return out_hr;
     }
     HRESULT WINAPI Save(IStream_ds *stm, BOOL clear_dirty) override
     {
         if (!stm || !tt_probe_com_iface(stm, 5, true)) return E_POINTER;
-        std::vector<BYTE> snap;
-        { tt::ScopedLock l(lock); snap = data; }
+        auto *snap = new (std::nothrow) tt::TryBuf();
+        if (!snap) return E_OUTOFMEMORY;
+        {
+            tt::ScopedLock l(lock);
+            if (!snap->append(data.data(), data.size())) {
+                delete snap;
+                return E_OUTOFMEMORY;
+            }
+        }
+        tt::UnwindUndo drop_snap(snap, [](void *p) { delete (tt::TryBuf *)p; }, true);
         size_t off = 0;
-        while (off < snap.size()) {
-            ULONG chunk = (ULONG)(snap.size() - off > 65536 ? 65536 : snap.size() - off);
+        HRESULT out_hr = S_OK;
+        while (off < snap->size()) {
+            ULONG chunk = (ULONG)(snap->size() - off > 65536 ? 65536 : snap->size() - off);
             ULONG wrote = 0;
             HRESULT hr;
-            { tt::AppCall app; hr = stm->Write(snap.data() + off, chunk, &wrote); }
-            if (hr < 0) return hr;
-            if (!wrote || wrote > chunk) return (HRESULT)0x80030070;   /* STG_E_MEDIUMFULL */
+            { tt::AppCall app; hr = stm->Write(snap->data() + off, chunk, &wrote); }
+            if (hr < 0) { out_hr = hr; break; }
+            if (!wrote || wrote > chunk) { out_hr = (HRESULT)0x80030070; break; }   /* STG_E_MEDIUMFULL */
             off += wrote;
         }
-        if (clear_dirty) { tt::ScopedLock l(lock); dirty = false; }
-        return S_OK;
+        drop_snap.end();
+        delete snap;
+        if (out_hr == S_OK && clear_dirty) { tt::ScopedLock l(lock); dirty = false; }
+        return out_hr;
     }
     HRESULT WINAPI GetSizeMax(uint64_t *size) override
     {

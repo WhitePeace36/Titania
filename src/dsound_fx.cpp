@@ -4,6 +4,7 @@
 #include "util/com_alloc.h"
 #include "util/com_slots.h"
 #include "util/call_refs.h"
+#include "util/read_once.h"
 #include "util/unwind_lock.h"
 #include <atomic>
 #include <new>
@@ -630,22 +631,28 @@ struct DmoState {
         return nullptr;
     }
     /* whether wf is a format the effects take (Waves reverb: no 8-bit) */
-    bool acceptable(const DMO_MEDIA_TYPE *mt) const
+    bool acceptable(const DMO_MEDIA_TYPE *mt, WAVEFORMATEX *out = nullptr) const
     {
-        if (mt->majortype != MEDIATYPE_Audio_ || (mt->subtype != MEDIASUBTYPE_PCM_ && mt->subtype != MEDIASUBTYPE_IEEE_FLOAT_) ||
-            mt->formattype != FORMAT_WaveFormatEx_ || !mt->pbFormat || mt->cbFormat < sizeof(WAVEFORMATEX))
+        if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return false;
+        DMO_MEDIA_TYPE m = {};
+        tt_read_once(m, mt);
+        if (m.majortype != MEDIATYPE_Audio_ || (m.subtype != MEDIASUBTYPE_PCM_ && m.subtype != MEDIASUBTYPE_IEEE_FLOAT_) ||
+            m.formattype != FORMAT_WaveFormatEx_ || !m.pbFormat || m.cbFormat < sizeof(WAVEFORMATEX) ||
+            !tt_mem_readable(m.pbFormat, sizeof(WAVEFORMATEX)))
             return false;
-        const WAVEFORMATEX *f = (const WAVEFORMATEX *)mt->pbFormat;
-        if (f->wFormatTag == 1 /* PCM */) { if (f->wBitsPerSample != 8 && f->wBitsPerSample != 16) return false; }
-        else if (f->wFormatTag == 3 /* IEEE float */) { if (f->wBitsPerSample != 32) return false; }
+        WAVEFORMATEX f = {};
+        tt_read_once(f, m.pbFormat);
+        if (f.wFormatTag == 1 /* PCM */) { if (f.wBitsPerSample != 8 && f.wBitsPerSample != 16) return false; }
+        else if (f.wFormatTag == 3 /* IEEE float */) { if (f.wBitsPerSample != 32) return false; }
         else return false;
-        if (f->nChannels != 1 && f->nChannels != 2) return false;
-        if (!f->nSamplesPerSec || f->nSamplesPerSec > DSBFREQUENCY_MAX) return false;
+        if (f.nChannels != 1 && f.nChannels != 2) return false;
+        if (!f.nSamplesPerSec || f.nSamplesPerSec > DSBFREQUENCY_MAX) return false;
         /* bug: an nBlockAlign of 0 was taken and ProcessOutput divided by it */
-        if (f->nBlockAlign != f->nChannels * f->wBitsPerSample / 8 ||
-            (uint64_t)f->nAvgBytesPerSec != (uint64_t)f->nSamplesPerSec * f->nBlockAlign)
+        if (f.nBlockAlign != f.nChannels * f.wBitsPerSample / 8 ||
+            (uint64_t)f.nAvgBytesPerSec != (uint64_t)f.nSamplesPerSec * f.nBlockAlign)
             return false;
-        if (clsid == GUID_DSFX_WAVES_REVERB && f->wBitsPerSample == 8) return false;   /* documented: no 8-bit PCM */
+        if (clsid == GUID_DSFX_WAVES_REVERB && f.wBitsPerSample == 8) return false;   /* documented: no 8-bit PCM */
+        if (out) *out = f;
         return true;
     }
     static HRESULT fill(DMO_MEDIA_TYPE *mt, const WAVEFORMATEX &f)
@@ -795,10 +802,9 @@ public:
             if (old_held) { tt::AppCall a; old_held->Release(); }
             return S_OK;
         }
-        if (!mt) return E_POINTER;
-        if (!st->acceptable(mt)) return DMO_E_TYPE_NOT_ACCEPTED;
-        WAVEFORMATEX f;
-        memcpy(&f, mt->pbFormat, sizeof f);
+        if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
+        WAVEFORMATEX f = {};
+        if (!st->acceptable(mt, &f)) return DMO_E_TYPE_NOT_ACCEPTED;
         f.cbSize = 0;
         IMediaBuffer *old_held = nullptr;
         {
@@ -823,10 +829,9 @@ public:
             st->out_set = false; st->out = {};
             return S_OK;
         }
-        if (!mt) return E_POINTER;
-        if (!st->acceptable(mt)) return DMO_E_TYPE_NOT_ACCEPTED;
-        WAVEFORMATEX f;
-        memcpy(&f, mt->pbFormat, sizeof f);
+        if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
+        WAVEFORMATEX f = {};
+        if (!st->acceptable(mt, &f)) return DMO_E_TYPE_NOT_ACCEPTED;
         tt::ScopedLock l(st->m);
         /* in place: the output is the input format exactly */
         if (!st->in_set || f.wFormatTag != st->in.wFormatTag || f.nChannels != st->in.nChannels || f.nSamplesPerSec != st->in.nSamplesPerSec ||

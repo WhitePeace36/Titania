@@ -22,6 +22,7 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/plain_lock.h"
 #include "util/unwind_undo.h"
 #include "winrt.h"
 #include "winmm_int.h"
@@ -426,13 +427,15 @@ enum : UINT {
 struct MidiOpenDesc { HANDLE hMidi; DWORD_PTR callback, instance, devnode; };
 
 struct DrvMidi {
-    static constexpr DWORD MAGIC = 0x6D6F6464;
-    static constexpr DWORD CLOSING = 0x6D6F6463;
-    DWORD magic = MAGIC;
-    HANDLE out = nullptr;   /* winmm's midiOut handle */
-    MidiOpenDesc desc;
-    DWORD flags;
+    DrvMidi *next = nullptr;   /* intrusive registry under g_drv_midi_lock */
+    HANDLE out = nullptr;      /* winmm's midiOut/midiIn handle */
+    MidiOpenDesc desc = {};
+    DWORD flags = 0;
+    unsigned refs = 1;         /* 1 for open handle + 1 per in-flight call */
+    bool closing = false;
 };
+pthread_mutex_t g_drv_midi_lock = PTHREAD_MUTEX_INITIALIZER;
+DrvMidi *g_drv_midi_head = nullptr;
 
 /* DriverCallback for the program's MIDIOPENDESC */
 void WINAPI drv_midi_cb(HANDLE, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2)
@@ -458,11 +461,65 @@ void WINAPI drv_midi_cb(HANDLE, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PT
     }
 }
 
-DrvMidi *drv_midi(DWORD_PTR user)
+void drv_midi_register(DrvMidi *m)
 {
-    if (!user || !tt_mem_readable((const void *)user, sizeof(DrvMidi))) return nullptr;
-    DrvMidi *m = (DrvMidi *)user;
-    return __atomic_load_n(&m->magic, __ATOMIC_ACQUIRE) == DrvMidi::MAGIC ? m : nullptr;
+    tt::ScopedLock l(g_drv_midi_lock);
+    m->refs = 2;   /* 1 open-handle ref + 1 caller ref while OPEN runs */
+    m->next = g_drv_midi_head;
+    g_drv_midi_head = m;
+}
+DrvMidi *drv_midi_acquire(DWORD_PTR user, bool for_close)
+{
+    if (!user) return nullptr;
+    DrvMidi *want = (DrvMidi *)user;
+    tt::ScopedLock l(g_drv_midi_lock);
+    for (DrvMidi *m = g_drv_midi_head; m; m = m->next) {
+        if (m == want) {
+            if (m->closing) return nullptr;
+            if (for_close) m->closing = true;
+            m->refs++;
+            return m;
+        }
+    }
+    return nullptr;
+}
+void drv_midi_release(void *p)
+{
+    DrvMidi *m = (DrvMidi *)p;
+    bool del = false;
+    {
+        tt::PlainLock l(g_drv_midi_lock);
+        del = (--m->refs == 0);
+    }
+    if (del) delete m;
+}
+void drv_midi_drop_open(void *p)
+{
+    DrvMidi *m = (DrvMidi *)p;
+    bool del = false;
+    {
+        tt::PlainLock l(g_drv_midi_lock);
+        for (DrvMidi **pp = &g_drv_midi_head; *pp; pp = &(*pp)->next) {
+            if (*pp == m) {
+                *pp = m->next;
+                m->next = nullptr;
+                m->refs--;   /* drop open-handle ref */
+                break;
+            }
+        }
+        del = (--m->refs == 0);   /* drop caller ref */
+    }
+    if (del) delete m;
+}
+void drv_midi_unclose(DrvMidi *m)
+{
+    bool del = false;
+    {
+        tt::ScopedLock l(g_drv_midi_lock);
+        m->closing = false;
+        del = (--m->refs == 0);
+    }
+    if (del) delete m;
 }
 
 } // namespace
@@ -497,35 +554,45 @@ static WINAPI DWORD tt_midMessage(UINT dev, UINT msg, DWORD_PTR user, DWORD_PTR 
         if (dev >= api<UINT (WINAPI *)(void)>("winmm", "midiInGetNumDevs")()) return MMSYSERR_BADDEVICEID_;
         DrvMidi *m = new (std::nothrow) DrvMidi;
         if (!m) return MMSYSERR_NOMEM_;
-        m->desc = *d;
+        memcpy(&m->desc, d, sizeof(m->desc));
         m->flags = (DWORD)p2;
+        drv_midi_register(m);
+        tt::UnwindUndo m_undo(m, drv_midi_release, true);
         *(DWORD_PTR *)user = (DWORD_PTR)m;
         DWORD r = api<UINT (WINAPI *)(HANDLE *, UINT, DWORD_PTR, DWORD_PTR, DWORD)>("winmm", "midiInOpen")(
             &m->out, dev, (DWORD_PTR)drv_midi_cb, (DWORD_PTR)m, CALLBACK_FUNCTION_ | (DWORD)(p2 & ~(DWORD_PTR)CALLBACK_TYPEMASK_));
-        if (r) { *(DWORD_PTR *)user = 0; m->magic = 0; delete m; }
+        m_undo.end();
+        if (r) { *(DWORD_PTR *)user = 0; drv_midi_drop_open(m); }
+        else drv_midi_release(m);
         return r;
     }
     case MIDM_PREPARE: case MIDM_UNPREPARE: return MMSYSERR_NOTSUPPORTED_;
     default: break;
     }
-    DrvMidi *m = drv_midi(user);
-    if (!m) return msg >= MIDM_CLOSE && msg <= MIDM_RESET ? MMSYSERR_INVALHANDLE_ : MMSYSERR_NOTSUPPORTED_;
-    switch (msg) {
-    case MIDM_CLOSE: {
-        DWORD expected = DrvMidi::MAGIC;
-        if (!__atomic_compare_exchange_n(&m->magic, &expected, DrvMidi::CLOSING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            return MMSYSERR_INVALHANDLE_;
-        DWORD r = api<UINT (WINAPI *)(HANDLE)>("winmm", "midiInClose")(m->out);
-        if (!r) { __atomic_store_n(&m->magic, 0u, __ATOMIC_RELEASE); delete m; }
-        else __atomic_store_n(&m->magic, DrvMidi::MAGIC, __ATOMIC_RELEASE);
+    if (msg < MIDM_CLOSE || msg > MIDM_RESET) return MMSYSERR_NOTSUPPORTED_;
+    DrvMidi *m = drv_midi_acquire(user, msg == MIDM_CLOSE);
+    if (!m) return MMSYSERR_INVALHANDLE_;
+    HANDLE out = __atomic_load_n(&m->out, __ATOMIC_ACQUIRE);
+    if (msg == MIDM_CLOSE) {
+        tt::UnwindUndo m_undo(m, drv_midi_drop_open, true);
+        DWORD r = api<UINT (WINAPI *)(HANDLE)>("winmm", "midiInClose")(out);
+        m_undo.end();
+        if (!r) drv_midi_drop_open(m);
+        else drv_midi_unclose(m);
         return r;
     }
-    case MIDM_ADDBUFFER: return api<UINT (WINAPI *)(HANDLE, void *, UINT)>("winmm", "midiInAddBuffer")(m->out, (void *)p1, (UINT)p2);
-    case MIDM_START: return api<UINT (WINAPI *)(HANDLE)>("winmm", "midiInStart")(m->out);
-    case MIDM_STOP: return api<UINT (WINAPI *)(HANDLE)>("winmm", "midiInStop")(m->out);
-    case MIDM_RESET: return api<UINT (WINAPI *)(HANDLE)>("winmm", "midiInReset")(m->out);
-    default: return MMSYSERR_NOTSUPPORTED_;
+    tt::UnwindUndo m_undo(m, drv_midi_release, true);
+    DWORD r = MMSYSERR_NOTSUPPORTED_;
+    switch (msg) {
+    case MIDM_ADDBUFFER: r = api<UINT (WINAPI *)(HANDLE, void *, UINT)>("winmm", "midiInAddBuffer")(out, (void *)p1, (UINT)p2); break;
+    case MIDM_START: r = api<UINT (WINAPI *)(HANDLE)>("winmm", "midiInStart")(out); break;
+    case MIDM_STOP: r = api<UINT (WINAPI *)(HANDLE)>("winmm", "midiInStop")(out); break;
+    case MIDM_RESET: r = api<UINT (WINAPI *)(HANDLE)>("winmm", "midiInReset")(out); break;
+    default: break;
     }
+    m_undo.end();
+    drv_midi_release(m);
+    return r;
 }
 static WINAPI DWORD tt_modMessage(UINT dev, UINT msg, DWORD_PTR user, DWORD_PTR p1, DWORD_PTR p2)
 {
@@ -544,35 +611,45 @@ static WINAPI DWORD tt_modMessage(UINT dev, UINT msg, DWORD_PTR user, DWORD_PTR 
         if (!m) return MMSYSERR_NOMEM_;
         memcpy(&m->desc, d, sizeof(m->desc));
         m->flags = (DWORD)p2;
+        drv_midi_register(m);
+        tt::UnwindUndo m_undo(m, drv_midi_release, true);
         /* stored before winmm's MOM_OPEN arrives: the program may send from its callback */
         *(DWORD_PTR *)user = (DWORD_PTR)m;
         DWORD r = api<UINT (WINAPI *)(HANDLE *, UINT, DWORD_PTR, DWORD_PTR, DWORD)>("winmm", "midiOutOpen")(
             &m->out, dev, (DWORD_PTR)drv_midi_cb, (DWORD_PTR)m, CALLBACK_FUNCTION_ | (DWORD)(p2 & ~(DWORD_PTR)CALLBACK_TYPEMASK_));
-        if (r) { *(DWORD_PTR *)user = 0; m->magic = 0; delete m; }
+        m_undo.end();
+        if (r) { *(DWORD_PTR *)user = 0; drv_midi_drop_open(m); }
+        else drv_midi_release(m);
         return r;
     }
     case MODM_PREPARE: case MODM_UNPREPARE: return MMSYSERR_NOTSUPPORTED_;   /* winmm prepares the headers itself */
     default: break;
     }
-    DrvMidi *m = drv_midi(user);
-    if (!m) return msg >= MODM_CLOSE && msg <= MODM_SETVOLUME ? MMSYSERR_INVALHANDLE_ : MMSYSERR_NOTSUPPORTED_;
-    switch (msg) {
-    case MODM_CLOSE: {
-        DWORD expected = DrvMidi::MAGIC;
-        if (!__atomic_compare_exchange_n(&m->magic, &expected, DrvMidi::CLOSING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            return MMSYSERR_INVALHANDLE_;
-        DWORD r = api<UINT (WINAPI *)(HANDLE)>("winmm", "midiOutClose")(m->out);   /* MOM_CLOSE goes out from here */
-        if (!r) { __atomic_store_n(&m->magic, 0u, __ATOMIC_RELEASE); delete m; }
-        else __atomic_store_n(&m->magic, DrvMidi::MAGIC, __ATOMIC_RELEASE);
+    if (msg < MODM_CLOSE || msg > MODM_SETVOLUME) return MMSYSERR_NOTSUPPORTED_;
+    DrvMidi *m = drv_midi_acquire(user, msg == MODM_CLOSE);
+    if (!m) return MMSYSERR_INVALHANDLE_;
+    HANDLE out = __atomic_load_n(&m->out, __ATOMIC_ACQUIRE);
+    if (msg == MODM_CLOSE) {
+        tt::UnwindUndo m_undo(m, drv_midi_drop_open, true);
+        DWORD r = api<UINT (WINAPI *)(HANDLE)>("winmm", "midiOutClose")(out);   /* MOM_CLOSE goes out from here */
+        m_undo.end();
+        if (!r) drv_midi_drop_open(m);
+        else drv_midi_unclose(m);
         return r;
     }
-    case MODM_DATA: return api<UINT (WINAPI *)(HANDLE, DWORD)>("winmm", "midiOutShortMsg")(m->out, (DWORD)p1);
-    case MODM_LONGDATA: return api<UINT (WINAPI *)(HANDLE, void *, UINT)>("winmm", "midiOutLongMsg")(m->out, (void *)p1, (UINT)p2);
-    case MODM_RESET: return api<UINT (WINAPI *)(HANDLE)>("winmm", "midiOutReset")(m->out);
-    case MODM_GETVOLUME: return api<UINT (WINAPI *)(HANDLE, DWORD *)>("winmm", "midiOutGetVolume")(m->out, (DWORD *)p1);
-    case MODM_SETVOLUME: return api<UINT (WINAPI *)(HANDLE, DWORD)>("winmm", "midiOutSetVolume")(m->out, (DWORD)p1);
-    default: return MMSYSERR_NOTSUPPORTED_;
+    tt::UnwindUndo m_undo(m, drv_midi_release, true);
+    DWORD r = MMSYSERR_NOTSUPPORTED_;
+    switch (msg) {
+    case MODM_DATA: r = api<UINT (WINAPI *)(HANDLE, DWORD)>("winmm", "midiOutShortMsg")(out, (DWORD)p1); break;
+    case MODM_LONGDATA: r = api<UINT (WINAPI *)(HANDLE, void *, UINT)>("winmm", "midiOutLongMsg")(out, (void *)p1, (UINT)p2); break;
+    case MODM_RESET: r = api<UINT (WINAPI *)(HANDLE)>("winmm", "midiOutReset")(out); break;
+    case MODM_GETVOLUME: r = api<UINT (WINAPI *)(HANDLE, DWORD *)>("winmm", "midiOutGetVolume")(out, (DWORD *)p1); break;
+    case MODM_SETVOLUME: r = api<UINT (WINAPI *)(HANDLE, DWORD)>("winmm", "midiOutSetVolume")(out, (DWORD)p1); break;
+    default: break;
     }
+    m_undo.end();
+    drv_midi_release(m);
+    return r;
 }
 
 static WINAPI HRESULT tt_mmdevapi_ord_stub(void) { return E_NOTIMPL; }

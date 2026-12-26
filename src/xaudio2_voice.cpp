@@ -111,7 +111,7 @@ HRESULT set_sends(Engine *e, Voice *v, const XAUDIO2_VOICE_SENDS *sends, std::ve
     std::vector<Send> ns;
     if (!sends) {   /* default: the mastering voice */
         if (v->kind == MASTER) return S_OK;
-        if (!e->master) return XAUDIO2_E_INVALID_CALL;
+        if (!e->master || e->master->dead) return XAUDIO2_E_INVALID_CALL;
         ns.push_back({ e->master, 0, {} });
     } else {
         if (!tt_mem_readable(sends, sizeof *sends)) return XAUDIO2_E_INVALID_CALL;
@@ -128,7 +128,7 @@ HRESULT set_sends(Engine *e, Voice *v, const XAUDIO2_VOICE_SENDS *sends, std::ve
             XAUDIO2_SEND_DESCRIPTOR sd = {};
             memcpy(&sd, &vs.pSends[i], sizeof sd);
             Voice *d = e->find(sd.pOutputVoice);
-            if (!d || d == v || d->kind == SOURCE) return XAUDIO2_E_INVALID_CALL;
+            if (!d || d->dead || d == v || d->kind == SOURCE) return XAUDIO2_E_INVALID_CALL;
             /* 2.8+: only to a later processing stage */
             if (v->kind == SUBMIX && d->kind == SUBMIX && d->stage <= v->stage)
                 return XAUDIO2_E_INVALID_CALL;
@@ -494,10 +494,19 @@ public:
             /* Mark dead first so the engine skips further callbacks/effects/processing, while keeping v in
              * en->voices until wait_idle finishes so downstream/master voices cannot be destroyed while v's
              * unlocked DSP is still writing to their input buffers. */
+            IXAudio2VoiceCallback *saved_cb = v->cb;
+            bool saved_started = v->started;
             v->dead = true;
             v->cb = nullptr;
             v->started = false;
             en->wait_idle(v, true, true, true);
+            if (!en->voices.contains(v)) return;
+            if (en->used_as_output(v) || (v->kind == MASTER && en->has_other_voices(v))) {
+                v->dead = false;
+                v->cb = saved_cb;
+                v->started = saved_started;
+                return;
+            }
             if (!v->fx.empty() && __atomic_load_n(&en->fx_busy, __ATOMIC_ACQUIRE) != v)
                 old_fx.swap(v->fx);
             en->destroy_locked(v, false, old_fx, old_clients);   /* frees this object too, unless in_pass defers to doomed */
@@ -948,7 +957,7 @@ public:
             {
                 EngineHold l(e->lock);
                 if (!sends) {
-                    if (e->master) fx_rate = e->master->in_rate;
+                    if (e->master && !e->master->dead) fx_rate = e->master->in_rate;
                 } else if (first_dst) {
                     if (Voice *d = e->find(first_dst)) fx_rate = d->in_rate;
                 }
@@ -962,6 +971,7 @@ public:
             UINT32 relock_rate = 0;
             {
                 EngineHold l(e->lock);
+                if (e->master && e->master->dead) { hr = XAUDIO2_E_INVALID_CALL; break; }
                 v->out_ch = out_ch;
                 hr = set_sends(e, v, sends);
                 if (hr != S_OK) break;
@@ -1012,9 +1022,9 @@ public:
         IXAudio2SubmixVoice *impl = nullptr;
         {
             EngineHold l(e->lock);
-            Voice *v = new (std::nothrow) Voice();
+            Voice *v = (e->master && e->master->dead) ? nullptr : new (std::nothrow) Voice();
             if (!v) {
-                hr = E_OUTOFMEMORY;
+                hr = (e->master && e->master->dead) ? XAUDIO2_E_INVALID_CALL : E_OUTOFMEMORY;
             } else {
                 v->kind = SUBMIX; v->e = e; v->flags = flags; v->stage = stage;
                 v->in_ch = ch; v->out_ch = out_ch; v->in_rate = rate; v->in_mask = default_mask(ch);

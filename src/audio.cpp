@@ -1627,6 +1627,9 @@ public:
         if (closest) *closest = nullptr;   /* bug: left untouched on E_POINTER */
         if (!wf || (mode == AUDCLNT_SHAREMODE_SHARED && !closest)) return E_POINTER;
         if (mode != AUDCLNT_SHAREMODE_SHARED && mode != 1 /* EXCLUSIVE */) return E_INVALIDARG;
+        WAVEFORMATEXTENSIBLE wx = {};
+        if (!snap_waveformat(wf, &wx)) return E_POINTER;
+        wf = &wx.Format;
         /* more than stereo without WAVE_FORMAT_EXTENSIBLE: not supported here, E_INVALIDARG from
          * Initialize (Windows; Wine's render.c test_formats) */
         if ((wf->wFormatTag == 1 || wf->wFormatTag == 3) && wf->nChannels > 2) return AUDCLNT_E_UNSUPPORTED_FORMAT;
@@ -1773,6 +1776,19 @@ public:
         if (!min || !max) return E_POINTER;
         *min = MIN_PERIOD; *max = 20000000;
         return S_OK;
+    }
+    static bool snap_waveformat(const WAVEFORMATEX *wf, WAVEFORMATEXTENSIBLE *out)
+    {
+        memset(out, 0, sizeof(*out));
+        if (!wf || !tt_peek_copy(&out->Format, wf, 16 /* PCMWAVEFORMAT */)) return false;
+        if (out->Format.wFormatTag == 0xFFFE) {
+            if (!tt_peek_copy(&out->Format.cbSize, &wf->cbSize, sizeof(out->Format.cbSize))) return false;
+            if (out->Format.cbSize >= 22)
+                return tt_peek_copy((BYTE *)out + sizeof(WAVEFORMATEX),
+                                    (const BYTE *)wf + sizeof(WAVEFORMATEX),
+                                    sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX));
+        }
+        return true;
     }
     static bool probe_waveformat(const WAVEFORMATEX *wf, WAVEFORMATEXTENSIBLE *out)
     {
@@ -2007,21 +2023,24 @@ public:
 private:
     HRESULT init(int mode, DWORD flags, REFERENCE_TIME dur, REFERENCE_TIME period, const WAVEFORMATEX *wf, const GUID *session, bool explicit_period = false)
     {
+        WAVEFORMATEXTENSIBLE wx = {};
+        bool have_wf = false;
         auto fail = [&](HRESULT hr, const char *why) -> HRESULT {
             TT_TRACE("audio: Initialize failed (%s) hr=0x%08x mode=%d flags=0x%x rate=%u ch=%u bits=%u tag=0x%x\n", why, (unsigned)hr, mode,
-                     (unsigned)flags, wf ? (unsigned)wf->nSamplesPerSec : 0u, wf ? (unsigned)wf->nChannels : 0u,
-                     wf ? (unsigned)wf->wBitsPerSample : 0u, wf ? (unsigned)wf->wFormatTag : 0u);
+                     (unsigned)flags, have_wf ? (unsigned)wx.Format.nSamplesPerSec : 0u, have_wf ? (unsigned)wx.Format.nChannels : 0u,
+                     have_wf ? (unsigned)wx.Format.wBitsPerSample : 0u, have_wf ? (unsigned)wx.Format.wFormatTag : 0u);
             return hr;
         };
         if (!wf) return fail(E_POINTER, "null wf");
         if (mode != AUDCLNT_SHAREMODE_SHARED && mode != 1 /* EXCLUSIVE */) return fail(E_INVALIDARG, "bad mode");   /* bug: initialized as exclusive */
         if (flags & ~AUDCLNT_FLAGS_KNOWN) return fail(E_INVALIDARG, "unknown flags");
         if (mode != AUDCLNT_SHAREMODE_SHARED && (flags & 0x80000000u /* AUTOCONVERTPCM */)) return fail(E_INVALIDARG, "exclusive autoconvert");
-        if (HRESULT hr = validate_format(wf)) return fail(hr, "validate_format");   /* bug: malformed formats were accepted */
-        WAVEFORMATEXTENSIBLE wx = {};   /* the program's memory is read before lock_ */
-        memcpy(&wx, wf, wf->wFormatTag == 0xFFFE ? sizeof wx : 16 /* PCMWAVEFORMAT */);
+        if (!snap_waveformat(wf, &wx)) return fail(E_POINTER, "unreadable wf");   /* single snapshot before validation and lock_ */
+        have_wf = true;
         wf = &wx.Format;
-        const GUID sess = session ? *session : GUID_NULL_;
+        if (HRESULT hr = validate_format(wf)) return fail(hr, "validate_format");   /* bug: malformed formats were accepted */
+        GUID sess = GUID_NULL_;
+        if (session && !tt_peek_copy(&sess, session, sizeof(sess))) return fail(E_POINTER, "unreadable session");
         if (be.impl) be.impl->ensure_connected();
         ClientGuard l(lock_);
         if (initialized_) return fail(AUDCLNT_E_ALREADY_INITIALIZED, "already initialized");
@@ -4438,7 +4457,8 @@ class SpatialAudioStream final : public tt::Com<SpatialAudioStream, ISpatialAudi
     SpatialStreamState *st_;
     ISpatialAudioObjectRenderStreamNotify *notify_;
     ClientLock submit_lock_;
-    std::vector<float> mix_buf_;
+    float *mix_buf_ = nullptr;
+    size_t mix_cap_ = 0;
 
     static inline float sqrt_s(float v) { return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(v))); }
     static inline void zero_floats(float *dst, size_t n)
@@ -4553,13 +4573,32 @@ class SpatialAudioStream final : public tt::Com<SpatialAudioStream, ISpatialAudi
             dst[2 * i + 1] += s * gR;
         }
     }
-    WINAPI __attribute__((noinline, cold)) void grow_mix_buf(size_t samples) { mix_buf_.resize(samples); }
+    WINAPI __attribute__((noinline, cold)) bool grow_mix_buf(size_t samples)
+    {
+        size_t bytes = 0;
+        if (!tt::checked_mul(samples, sizeof(float), &bytes)) return false;
+        float *p = (float *)realloc(mix_buf_, bytes);
+        if (!p) return false;
+        mix_buf_ = p;
+        mix_cap_ = samples;
+        return true;
+    }
 
 public:
     SpatialAudioStream(AudioClient *ac, SpatialStreamState *st, ISpatialAudioObjectRenderStreamNotify *notify)
-        : ac_(ac), st_(st), notify_(notify), mix_buf_((size_t)st->max_frames * st->out_ch, 0.0f)
+        : ac_(ac), st_(st), notify_(notify)
     {
     }
+    bool init_mix_buf()
+    {
+        size_t samples = 0;
+        if (!tt::checked_mul((size_t)st_->max_frames, (size_t)st_->out_ch, &samples)) return false;
+        if (!samples) return true;
+        if (!grow_mix_buf(samples)) return false;
+        zero_floats(mix_buf_, samples);
+        return true;
+    }
+    void set_notify(ISpatialAudioObjectRenderStreamNotify *n) { notify_ = n; }
     ~SpatialAudioStream()
     {
         {
@@ -4573,11 +4612,15 @@ public:
             st_->active_dyn = 0;
             st_->active_static_mask = 0;
         }
+        free(mix_buf_);
+        mix_buf_ = nullptr;
+        mix_cap_ = 0;
         if (ac_) { ac_->Stop(); ac_->Release(); ac_ = nullptr; }
+        st_->release();
+        st_ = nullptr;
         ISpatialAudioObjectRenderStreamNotify *n = notify_;
         notify_ = nullptr;
         if (n) { tt::AppCall app; n->Release(); }
-        st_->release();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -4661,7 +4704,7 @@ public:
             ch = st_->out_ch;
             mask = st_->out_mask;
             samples = (size_t)frames * ch;
-            if (__builtin_expect(mix_buf_.size() < samples, 0)) grow_mix_buf(samples);
+            if (__builtin_expect(mix_cap_ < samples, 0) && !grow_mix_buf(samples)) return E_OUTOFMEMORY;
             size_t keep = 0, nobjs = st_->objects.size();
             SpatialAudioObject **objs = st_->objects.data();
             for (size_t oi = 0; oi < nobjs; oi++) {
@@ -4670,10 +4713,10 @@ public:
                     UINT32 mix_n = o->eos_ ? (o->eos_frames_ < frames ? o->eos_frames_ : frames) : frames;
                     if (mix_n > 0 && samples > 0) {
                         if (!any_audio) {
-                            zero_floats(mix_buf_.data(), samples);
+                            zero_floats(mix_buf_, samples);
                             any_audio = true;
                         }
-                        mix_object(o, mix_n, ch, mask, mix_buf_.data());
+                        mix_object(o, mix_n, ch, mask, mix_buf_);
                     }
                 }
                 if (o->eos_ || !o->updated_) {
@@ -4695,7 +4738,7 @@ public:
         }
         /* Clamp reusable mix buffer off st_->lock and submit to the underlying WASAPI AudioClient */
         if (any_audio) {
-            float *mp = mix_buf_.data();
+            float *mp = mix_buf_;
             for (size_t i = 0; i < samples; i++) {
                 float s = mp[i];
                 mp[i] = !(s >= -1.0f) ? (s < -1.0f ? -1.0f : 0.0f) : (s > 1.0f ? 1.0f : s);
@@ -4712,7 +4755,7 @@ public:
                 HRESULT ghr = ac_->get_buffer(n, &dst);
                 if (ghr == AUDCLNT_E_DEVICE_INVALIDATED) return AUDCLNT_E_DEVICE_INVALIDATED;
                 if (ghr == S_OK && dst) {
-                    if (any_audio) copy_floats((float *)dst, mix_buf_.data(), (size_t)n * ch);
+                    if (any_audio) copy_floats((float *)dst, mix_buf_, (size_t)n * ch);
                     HRESULT rhr = ac_->release_buffer(n, any_audio ? 0 : AUDCLNT_BUFFERFLAGS_SILENT);
                     if (rhr == AUDCLNT_E_DEVICE_INVALIDATED) return AUDCLNT_E_DEVICE_INVALIDATED;
                 }
@@ -4905,13 +4948,21 @@ public:
         st->cur_frames = st->max_frames;
         st->out_ch = out_ch;
         st->out_mask = out_mask;
-        if (ap.NotifyObject) { tt::AppCall app; ap.NotifyObject->AddRef(); }
-        auto *stream = new (std::nothrow) SpatialAudioStream(ac, st, ap.NotifyObject);
+        auto *stream = new (std::nothrow) SpatialAudioStream(ac, st, nullptr);
         if (!stream) {
-            if (ap.NotifyObject) { tt::AppCall app; ap.NotifyObject->Release(); }
             st->release();
             ac->Release();
             return E_OUTOFMEMORY;
+        }
+        if (!stream->init_mix_buf()) {
+            stream->Release();
+            return E_OUTOFMEMORY;
+        }
+        if (ap.NotifyObject) {
+            tt::UnwindUndo stream_undo(stream, [](void *p) { ((SpatialAudioStream *)p)->Release(); });
+            { tt::AppCall app; ap.NotifyObject->AddRef(); }
+            stream_undo.end();
+            stream->set_notify(ap.NotifyObject);
         }
         hr = stream->QueryInterface(target_iid, out);
         stream->Release();

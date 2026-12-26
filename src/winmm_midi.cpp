@@ -39,6 +39,7 @@
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
 #include "util/known_wait.h"
+#include "util/unwind_undo.h"
 #include "mmcss.h"
 #include "winmm_int.h"
 #include "midi_synth.h"
@@ -1047,7 +1048,11 @@ DWORD WINAPI player(void *arg)
                 send_long(s->out, tmp.get(), len, when);
             } else if (s->out->kind == PORT_VIRTUAL) {
                 pthread_mutex_unlock(&s->lock);
-                deliver_virtual_long(tmp.get(), len);
+                uint8_t *raw = tmp.release();
+                tt::UnwindUndo tmp_undo(raw, [](void *p) { delete[] (uint8_t *)p; }, true);
+                deliver_virtual_long(raw, len);
+                tmp_undo.end();
+                delete[] raw;
                 pthread_mutex_lock(&s->lock);
             } else {
                 alsa_send_bytes(s->out, tmp.get(), len);
@@ -1073,10 +1078,11 @@ DWORD WINAPI player(void *arg)
         if (o->alsa_enc) { alsa.p_snd_midi_event_free(o->alsa_enc); o->alsa_enc = nullptr; }
         if (o->alsa_seq) { alsa.p_snd_seq_close(o->alsa_seq); o->alsa_seq = nullptr; }
         bool was_synth = o->kind == PORT_SYNTH;
-        callback(o, MOM_CLOSE, 0);
+        CbInfo cb = { (HANDLE)o, o->cb_type, o->cb, o->inst };
         tt::kill_magic(o->magic);
         delete o;
         if (was_synth) synth_release();
+        fire_cb(cb, MOM_CLOSE, 0);
     }
     return 0;
 }
@@ -1237,10 +1243,11 @@ MMRESULT close_handle(HANDLE h, bool is_stream = false)
     if (o->alsa_enc) { alsa.p_snd_midi_event_free(o->alsa_enc); o->alsa_enc = nullptr; }
     if (o->alsa_seq) { alsa.p_snd_seq_close(o->alsa_seq); o->alsa_seq = nullptr; }
     bool was_synth = o->kind == PORT_SYNTH;
-    callback(o, MOM_CLOSE, 0);
+    CbInfo cb = { (HANDLE)o, o->cb_type, o->cb, o->inst };
     tt::kill_magic(o->magic);
     delete o;
     if (was_synth) synth_release();
+    fire_cb(cb, MOM_CLOSE, 0);
     return MMSYSERR_NOERROR;
 }
 
@@ -1690,7 +1697,15 @@ static WINAPI MMRESULT tt_midiOutLongMsg(HANDLE h, MIDIHDR_ *hdr, UINT size)
             alsa_send_bytes(o, copy.get(), buflen);
         }
     }
-    if (is_virtual) deliver_virtual_long(copy.get(), buflen);
+    if (is_virtual) {
+        uint8_t *raw = copy.release();
+        tt::UnwindUndo copy_undo(raw, [](void *p) { delete[] (uint8_t *)p; }, true);
+        deliver_virtual_long(raw, buflen);
+        copy_undo.end();
+        delete[] raw;
+    } else {
+        copy.reset();
+    }
     hdr->dwFlags = (hdr->dwFlags & ~MHDR_INQUEUE) | (r ? 0 : MHDR_DONE);
     if (r) return r;
     fire_cb(cb, MOM_DONE, (DWORD_PTR)hdr);
