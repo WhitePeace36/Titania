@@ -1752,6 +1752,7 @@ std::vector<tt::IUnknown *> FontPoint::snapshot()
             refs.hold(b->p, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         }
     }
+    for (SinkBox *b : boxes) refs.undo(b);
     for (tt::IUnknown *u : v) refs.give(u);
     return v;
 }
@@ -4328,7 +4329,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
 HRESULT WINAPI CreateTypeInfoView::QueryInterface(const GUID &iid, void **out) { return parent->QueryInterface(iid, out); }
 ULONG WINAPI CreateTypeInfoView::AddRef() { return parent->AddRef(); }
 ULONG WINAPI CreateTypeInfoView::Release() { return parent->Release(); }
-static void ctl_td_layout(CreateTypeInfoView *view, int syskind, const CtlTypeDesc &td, ULONG *out_size, WORD *out_align, int depth = 0)
+[[gnu::noinline]] static void ctl_td_layout(CreateTypeInfoView *view, int syskind, const CtlTypeDesc &td, ULONG *out_size, WORD *out_align, int depth = 0)
 {
     ULONG ptr_sz = (syskind == 3 /* SYS_WIN64 */) ? 8u : 4u;
     *out_size = 0; *out_align = 0;

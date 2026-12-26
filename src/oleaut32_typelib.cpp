@@ -1498,21 +1498,23 @@ HRESULT WINAPI TypeCompImpl::Bind(WCHAR *name, ULONG h, WORD flags, ITypeInfo **
     if (bc.ok && ti->kind == TKIND_INTERFACE && !ti->t->impls.empty()) {   /* inherited */
         HREFTYPE href; ITypeInfo *b = nullptr; ITypeComp *c = nullptr;
         if (ti->GetRefTypeOfImplType(0, &href) >= 0 && ti->GetRefTypeInfo(href, &b) >= 0 && b) {
+            tt::UnwindUndo c_undo(nullptr, tlb_com_rel);
             HRESULT hr = E_FAIL;
             {
                 tt::UnwindUndo b_undo(static_cast<void *>(b), tlb_com_rel);
                 if (tt_probe_com_slots(b, { 4 })) { tt::AppCall app; hr = b->GetTypeComp(&c); }
+                if (hr >= 0 && c) c_undo.held(static_cast<void *>(c));
                 b_undo.end();
                 tt::com_release_safe(b);
             }
             if (hr >= 0 && c) {
-                tt::UnwindUndo c_undo(static_cast<void *>(c), tlb_com_rel);
                 if (tt_probe_com_slots(c, { 3 })) { tt::AppCall app; hr = c->Bind(name, h, flags, ti_out, kind, bp); }
                 else hr = E_FAIL;
                 c_undo.end();
                 tt::com_release_safe(c);
                 return hr;
             }
+            c_undo.end();
         }
     }
     return S_OK;

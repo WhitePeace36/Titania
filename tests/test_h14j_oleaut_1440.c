@@ -907,6 +907,9 @@ typedef struct FakeNotifySink {
     int seh_on_changed;
     int seh_on_release;
     IFont *drop_font;
+    IConnectionPoint *unadv_cp;
+    DWORD unadv_ck;
+    int unadv_on_addref_nth;
 } FakeNotifySink;
 static HRESULT WINAPI fns_qi(IPropertyNotifySink *This, REFIID r, void **o)
 {
@@ -916,12 +919,24 @@ static HRESULT WINAPI fns_qi(IPropertyNotifySink *This, REFIID r, void **o)
     }
     *o = NULL; return E_NOINTERFACE;
 }
-static ULONG WINAPI fns_ar(IPropertyNotifySink *T) { return (ULONG)InterlockedIncrement(&((FakeNotifySink *)T)->addrefs); }
+static ULONG WINAPI fns_ar(IPropertyNotifySink *T)
+{
+    FakeNotifySink *s = (FakeNotifySink *)T;
+    LONG n = InterlockedIncrement(&s->addrefs);
+    if (s->unadv_on_addref_nth && n == s->unadv_on_addref_nth && s->unadv_cp) {
+        IConnectionPoint *cp = s->unadv_cp;
+        DWORD ck = s->unadv_ck;
+        s->unadv_cp = NULL;
+        s->seh_on_release = 1;
+        IConnectionPoint_Unadvise(cp, ck);
+    }
+    return (ULONG)n;
+}
 static ULONG WINAPI fns_rel(IPropertyNotifySink *T)
 {
     FakeNotifySink *s = (FakeNotifySink *)T;
     InterlockedIncrement(&s->releases);
-    if (s->seh_on_release) RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    if (s->seh_on_release) { s->seh_on_release = 0; RaiseException(TEST_SEH_CODE, 0, 0, NULL); }
     return 1;
 }
 static HRESULT WINAPI fns_onchanged(IPropertyNotifySink *T, DISPID id)
@@ -984,8 +999,8 @@ static void test_h14j15_and_h14j37_font_propframe(void)
         }
         CHECK(cp != NULL, "H14J-15/37: FindConnectionPoint");
         if (cp) {
-            FakeNotifySink s1 = { &g_fns_vt, 0, 0, 1, 0, NULL };
-            FakeNotifySink s2 = { &g_fns_vt, 0, 0, 0, 0, NULL };
+            FakeNotifySink s1 = { &g_fns_vt, 0, 0, 1, 0, NULL, NULL, 0, 0 };
+            FakeNotifySink s2 = { &g_fns_vt, 0, 0, 0, 0, NULL, NULL, 0, 0 };
             DWORD ck1 = 0, ck2 = 0;
             IConnectionPoint_Advise(cp, (IUnknown *)&s1, &ck1);
             IConnectionPoint_Advise(cp, (IUnknown *)&s2, &ck2);
@@ -996,6 +1011,21 @@ static void test_h14j15_and_h14j37_font_propframe(void)
             CHECK(s1.addrefs - s1.releases == 1 && s2.addrefs - s2.releases == 1,
                   "H14J-37: changed SEH leaked sink ref s1(%ld/%ld) s2(%ld/%ld)",
                   s1.addrefs, s1.releases, s2.addrefs, s2.releases);
+
+            /* R1-#3: FontPoint::snapshot re-entrant Unadvise in AddRef + SEH in SinkBox::unpin Release must NOT leak s2 */
+            FakeNotifySink s3 = { &g_fns_vt, 0, 0, 0, 0, NULL, NULL, 0, 0 };
+            DWORD ck3 = 0;
+            IConnectionPoint_Advise(cp, (IUnknown *)&s3, &ck3);
+            s1.seh_on_changed = 0;
+            s3.unadv_cp = cp;
+            s3.unadv_ck = ck3;
+            s3.unadv_on_addref_nth = s3.addrefs + 1;
+            sn.asked = 0; sn.code = 0;
+            caught = seh_call(font_put_bold_call, font, &sn);
+            CHECK(caught && sn.code == TEST_SEH_CODE, "R1-#3: snapshot unpin SEH caught=%d", caught);
+            CHECK(s1.addrefs - s1.releases == 1 && s2.addrefs - s2.releases == 1 && s3.addrefs == s3.releases,
+                  "R1-#3: snapshot unpin SEH leaked sink refs s1(%ld/%ld) s2(%ld/%ld) s3(%ld/%ld)",
+                  s1.addrefs, s1.releases, s2.addrefs, s2.releases, s3.addrefs, s3.releases);
 
             /* H14J-15: FontPoint::SinkBox::unpin SEH + NX vtable */
             s1.seh_on_release = 1;
@@ -1135,6 +1165,20 @@ static void test_h14j32_base_depth_seh(void)
             h14j32_invoke(&okctx);
             CHECK(okctx.hr == S_OK && okctx.res.vt == VT_I4 && okctx.res.lVal == 42,
                   "H14J-32: base_depth wedged! hr=0x%08lx val=%ld", (unsigned long)okctx.hr, (long)okctx.res.lVal);
+            /* R1-#2: exercise TypeCompImpl::Bind inherited lookup (b_undo + c_undo) */
+            ITypeComp *tc = NULL;
+            if (ITypeInfo_GetTypeComp(tder, &tc) == S_OK && tc) {
+                ITypeInfo *bti = NULL;
+                DESCKIND dk = DESCKIND_NONE;
+                BINDPTR bp; memset(&bp, 0, sizeof bp);
+                ULONG h = LHashValOfNameSys(sizeof(void *) == 8 ? SYS_WIN64 : SYS_WIN32, 0, L"Ping");
+                hr = ITypeComp_Bind(tc, (LPOLESTR)L"Ping", h, INVOKE_FUNC, &bti, &dk, &bp);
+                CHECK(hr == S_OK && dk == DESCKIND_FUNCDESC && bti != NULL && bp.lpfuncdesc != NULL,
+                      "R1-#2: TypeCompImpl::Bind inherited hr=0x%08lx dk=%d", (unsigned long)hr, (int)dk);
+                if (bti && bp.lpfuncdesc) ITypeInfo_ReleaseFuncDesc(bti, bp.lpfuncdesc);
+                if (bti) ITypeInfo_Release(bti);
+                ITypeComp_Release(tc);
+            }
             ITypeInfo_Release(tder);
         }
         ITypeLib_Release(tl);
@@ -1143,7 +1187,8 @@ static void test_h14j32_base_depth_seh(void)
 }
 
 /* ================================================================== 9. H14J-33 + H14J-10 (#12, #13) + H14J-37 (RecordInfo, SaveAllChanges) */
-typedef struct FakeTI {
+typedef struct FakeTI FakeTI;
+struct FakeTI {
     const ITypeInfoVtbl *lpVtbl;
     volatile LONG addrefs;
     volatile LONG releases;
@@ -1158,7 +1203,9 @@ typedef struct FakeTI {
     int seh_on_doc;
     int seh_on_getta;
     int seh_on_getnames;
-} FakeTI;
+    int seh_on_rta_nth;
+    FakeTI *ref_ti;
+};
 static HRESULT WINAPI fti_qi(ITypeInfo *T, REFIID r, void **o)
 {
     if (IsEqualIID(r, &kIID_IUnknown) || IsEqualIID(r, &kIID_ITypeInfo)) {
@@ -1213,12 +1260,29 @@ static HRESULT WINAPI fti_gdoc(ITypeInfo *T, MEMBERID m, BSTR *nm, BSTR *dc, DWO
 }
 static HRESULT WINAPI fti_gdle(ITypeInfo *T, MEMBERID m, INVOKEKIND ik, BSTR *d, BSTR *n, WORD *o)
 { (void)T; (void)m; (void)ik; (void)d; (void)n; (void)o; return E_NOTIMPL; }
-static HRESULT WINAPI fti_grti(ITypeInfo *T, HREFTYPE h, ITypeInfo **o) { (void)T; (void)h; *o = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI fti_grti(ITypeInfo *T, HREFTYPE h, ITypeInfo **o)
+{
+    (void)h;
+    FakeTI *f = (FakeTI *)T;
+    if (f->ref_ti) {
+        InterlockedIncrement(&f->ref_ti->addrefs);
+        *o = (ITypeInfo *)f->ref_ti;
+        return S_OK;
+    }
+    *o = NULL;
+    return E_NOTIMPL;
+}
 static HRESULT WINAPI fti_ao(ITypeInfo *T, MEMBERID m, INVOKEKIND ik, PVOID *p) { (void)T; (void)m; (void)ik; *p = NULL; return E_NOTIMPL; }
 static HRESULT WINAPI fti_ci(ITypeInfo *T, IUnknown *u, REFIID r, PVOID *o) { (void)T; (void)u; (void)r; *o = NULL; return E_NOTIMPL; }
 static HRESULT WINAPI fti_gm(ITypeInfo *T, MEMBERID m, BSTR *o) { (void)T; (void)m; *o = NULL; return E_NOTIMPL; }
 static HRESULT WINAPI fti_gctl(ITypeInfo *T, ITypeLib **tl, UINT *i) { (void)T; *tl = NULL; *i = 0; return E_NOTIMPL; }
-static void WINAPI fti_rta(ITypeInfo *T, TYPEATTR *a) { (void)a; InterlockedIncrement(&((FakeTI *)T)->ta_rels); }
+static void WINAPI fti_rta(ITypeInfo *T, TYPEATTR *a)
+{
+    (void)a;
+    FakeTI *f = (FakeTI *)T;
+    LONG n = InterlockedIncrement(&f->ta_rels);
+    if (f->seh_on_rta_nth && n == f->seh_on_rta_nth) RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+}
 static void WINAPI fti_rfd(ITypeInfo *T, FUNCDESC *f) { (void)T; (void)f; }
 static void WINAPI fti_rvd(ITypeInfo *T, VARDESC *v) { (void)v; InterlockedIncrement(&((FakeTI *)T)->vd_rels); }
 static const ITypeInfoVtbl g_fti_vt = {
@@ -1370,6 +1434,25 @@ static void test_h14j33_and_record_and_savectl(void)
     CHECK((rec_ti.addrefs - a0) == (rec_ti.releases - r0) && (rec_ti.vd_gets - vg0) == (rec_ti.vd_rels - vr0),
           "H14J-37 RecordInfo::make SEH leaked ti(%ld/%ld) or vd(%ld/%ld)",
           rec_ti.addrefs - a0, rec_ti.releases - r0, rec_ti.vd_gets - vg0, rec_ti.vd_rels - vr0);
+
+    /* R1-#1: field_vt nested TKIND_RECORD *sub must be released on SEH in ref->ReleaseTypeAttr */
+    FakeTI inner_ti, outer_ti;
+    memset(&inner_ti, 0, sizeof inner_ti);
+    memset(&outer_ti, 0, sizeof outer_ti);
+    inner_ti.lpVtbl = &g_fti_vt;
+    inner_ti.ta.guid = kLibG; inner_ti.ta.typekind = TKIND_RECORD; inner_ti.ta.cbSizeInstance = 4; inner_ti.ta.cVars = 0;
+    inner_ti.seh_on_rta_nth = 2; /* 1st ReleaseTypeAttr is inside make(inner); 2nd is inside field_vt after make() returns *sub */
+    outer_ti.lpVtbl = &g_fti_vt;
+    outer_ti.ta.guid = kItfG; outer_ti.ta.typekind = TKIND_RECORD; outer_ti.ta.cbSizeInstance = 4; outer_ti.ta.cVars = 1;
+    outer_ti.vd.varkind = VAR_PERINSTANCE; outer_ti.vd.oInst = 0;
+    outer_ti.vd.elemdescVar.tdesc.vt = VT_USERDEFINED; outer_ti.vd.elemdescVar.tdesc.hreftype = 1;
+    outer_ti.ref_ti = &inner_ti;
+    sn.asked = 0; sn.code = 0;
+    caught = seh_call(get_rec_call, &outer_ti, &sn);
+    CHECK(caught && sn.code == TEST_SEH_CODE, "R1-#1: field_vt nested sub SEH caught=%d", caught);
+    CHECK(inner_ti.addrefs == inner_ti.releases && outer_ti.addrefs == outer_ti.releases && outer_ti.vd_gets == outer_ti.vd_rels,
+          "R1-#1: field_vt nested sub leaked inner(%ld/%ld) outer(%ld/%ld) vd(%ld/%ld)",
+          inner_ti.addrefs, inner_ti.releases, outer_ti.addrefs, outer_ti.releases, outer_ti.vd_gets, outer_ti.vd_rels);
 
     /* H14J-37: CreateTypeLib2Impl::SaveAllChanges SnapGuard pin leak on SEH */
     WCHAR tmpdir[MAX_PATH], tlbpath[MAX_PATH];

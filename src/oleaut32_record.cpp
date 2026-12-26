@@ -401,7 +401,11 @@ HRESULT field_vt(Build &b, ITypeInfo *owner, const TYPEDESC &td, VARTYPE *vt, UL
     case TKIND_COCLASS: *vt = VT_UNKNOWN; *sz = sizeof(void *); break;
     case TKIND_RECORD:
         if (!sub) { *vt = VT_RECORD; *sz = a->cbSizeInstance; }
-        else if ((hr = make(b, ref, sub, depth + 1)) >= 0) { *vt = VT_RECORD; { tt::AppCall app; (*sub)->GetSize(sz); } }
+        else if ((hr = make(b, ref, sub, depth + 1)) >= 0) {
+            if (*sub) b.subs.push_back(*sub);
+            *vt = VT_RECORD;
+            { tt::AppCall app; (*sub)->GetSize(sz); }
+        }
         break;
     case TKIND_UNION: *vt = VT_CARRAY; *sz = a->cbSizeInstance; break;   /* plain bytes */
     default: hr = DISP_E_BADVARTYPE; break;
@@ -484,7 +488,6 @@ HRESULT make(Build &b, ITypeInfo *ti, IRecordInfo **out, int depth)
             RecordInfo::Field f{};
             f.off = vd->oInst;
             hr = field_vt(b, ti, vd->elemdescVar.tdesc, &f.vt, &f.size, &f.sub, depth);
-            if (f.sub) b.subs.push_back(f.sub);
             if (hr >= 0 && (f.off > r->size || f.size > r->size - f.off)) hr = TYPE_E_CANTLOADLIBRARY;   /* inside the record */
             BSTR nm = nullptr; UINT got = 0;
             HRESULT nhr = E_FAIL;
