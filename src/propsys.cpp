@@ -3941,7 +3941,11 @@ public:
             return hr;
         }
         pv_clear(ppropvar);
-        return tt_poke_copy(ppropvar, &dst, sizeof dst) ? S_OK : E_POINTER_;
+        if (!tt_poke_copy(ppropvar, &dst, sizeof dst)) {
+            pv_clear(&dst);
+            return E_POINTER_;
+        }
+        return S_OK;
     }
     HRESULT WINAPI FormatForDisplay(const PROPVARIANT *propvar, DWORD pdfFlags, WCHAR **ppszDisplay) override
     {

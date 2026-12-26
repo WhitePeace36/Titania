@@ -735,6 +735,49 @@ static void test_h16g_6_rpcproxy(void)
     HRESULT hr = pConnect((IRpcStubBuffer *)sb, &srv.iface);
     CHECK(hr == S_OK, "H16G-6: CStdStubBuffer_Connect SelfPin hr=0x%lx", (unsigned long)hr);
     CHECK(g_stub_released == 1, "H16G-6: stub freed cleanly after Connect finished (released=%d)", g_stub_released);
+
+    /* R1 #2: CreateProxy tt_poke rollback (aggregated outer protects itf page -> E_POINTER, releases outer & factory ref) */
+    typedef HRESULT (WINAPI *pfn_NdrDllGetClassObject)(REFCLSID, REFIID, void **, const ProxyFileInfo **, const CLSID *, CStdPSFactoryBuffer *);
+    pfn_NdrDllGetClassObject pGco = (pfn_NdrDllGetClassObject)GetProcAddress(rpc, "NdrDllGetClassObject");
+    if (pGco) {
+        static const GUID IID_H16_Proxy = { 0x16160004, 0x1440, 0x4000, { 0x80, 0x04, 0, 0, 0, 0, 0, 4 } };
+        struct { void *info; const GUID *piid; void *v[3]; } pvtbl = { NULL, &IID_H16_Proxy, { NULL, NULL, NULL } };
+        CInterfaceStubVtbl svtbl;
+        memset(&svtbl, 0, sizeof(svtbl));
+        svtbl.header.piid = &IID_H16_Proxy;
+        svtbl.header.DispatchTableCount = 3;
+        svtbl.Vtbl.Release = custom_stub_rel;
+        void *pvl[1] = { &pvtbl };
+        CInterfaceStubVtbl *svl[1] = { &svtbl };
+        const char *names[1] = { "IH16Proxy" };
+        ProxyFileInfo pfi;
+        memset(&pfi, 0, sizeof(pfi));
+        pfi.pProxyVtblList = (const PCInterfaceProxyVtblList *)pvl;
+        pfi.pStubVtblList = (const PCInterfaceStubVtblList *)svl;
+        pfi.pNamesArray = names;
+        pfi.TableSize = 1;
+        pfi.TableVersion = 2;
+        const ProxyFileInfo *pfl[2] = { &pfi, NULL };
+        CStdPSFactoryBuffer psf_buf;
+        memset(&psf_buf, 0, sizeof(psf_buf));
+        IPSFactoryBuffer *psf = NULL;
+        hr = pGco(&IID_H16_Proxy, &IID_IPSFactoryBuffer, (void **)&psf, pfl, &IID_H16_Proxy, &psf_buf);
+        CHECK(hr == S_OK && psf != NULL, "H16G-6: NdrDllGetClassObject hr=0x%lx", (unsigned long)hr);
+        if (psf) {
+            void *page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (page) {
+                HookUnk outer = { { &g_hu_vtbl }, 1, NULL, NULL, 0, 0, page };
+                IRpcProxyBuffer *pbuf = (IRpcProxyBuffer *)(uintptr_t)0x5555;
+                LONG refs_before = psf_buf.RefCount;
+                hr = IPSFactoryBuffer_CreateProxy(psf, &outer.iface, &IID_H16_Proxy, &pbuf, (void **)page);
+                CHECK(hr == E_POINTER && pbuf == NULL, "H16G-6: CreateProxy tt_poke rollback hr=0x%lx pbuf=%p", (unsigned long)hr, (void *)pbuf);
+                CHECK(outer.refs == 1 && outer.release_calls == 1, "H16G-6: CreateProxy rollback released outer (refs=%lu rels=%d)", (unsigned long)outer.refs, outer.release_calls);
+                CHECK(psf_buf.RefCount == refs_before, "H16G-6: CreateProxy rollback released factory ref (%ld vs %ld)", (long)psf_buf.RefCount, (long)refs_before);
+                VirtualFree(page, 0, MEM_RELEASE);
+            }
+            IPSFactoryBuffer_Release(psf);
+        }
+    }
 }
 
 /* ================================================================== H16G-7: oleaut32_record SelfPin + probes + SEH */
@@ -759,6 +802,10 @@ static void rec_call_fn(void *p)
         VARIANT v; VariantInit(&v);
         v.vt = VT_UNKNOWN; v.punkVal = NULL;
         c->hr = IRecordInfo_PutField(c->ri, INVOKE_PROPERTYPUT, c->rec, L"u", &v);
+    } else if (c->op == 8) {
+        VARIANT v; VariantInit(&v);
+        v.vt = VT_UNKNOWN; v.punkVal = NULL;
+        c->hr = IRecordInfo_PutFieldNoCopy(c->ri, INVOKE_PROPERTYPUT, c->rec, L"u", &v);
     }
 }
 
@@ -878,7 +925,7 @@ static void test_h16g_7_recordinfo(void)
         VirtualFree(page, 0, MEM_RELEASE);
     }
 
-    /* (c) SEH unwind inside PutField clear_field */
+    /* (c) SEH unwind inside PutField and PutFieldNoCopy (R1 #1) clear_field */
     {
         HookUnk hu_throw = { { &g_hu_vtbl }, 1, NULL, NULL, 0, 0, NULL };
         VARIANT v; VariantInit(&v);
@@ -889,6 +936,14 @@ static void test_h16g_7_recordinfo(void)
         struct seh_node sn = { 0 };
         int caught = h16g_seh_call(rec_call_fn, &c, &sn);
         CHECK(caught && sn.code == TEST_SEH_CODE, "H16G-7: PutField SEH unwind caught=%d", caught);
+
+        /* PutFieldNoCopy moved==true SEH unwind must not NULL-deref free_var_undo(nullptr) */
+        IRecordInfo_PutField(ri, INVOKE_PROPERTYPUT, rec, L"u", &v);
+        hu_throw.throw_on_release = 1;
+        c.op = 8;
+        memset(&sn, 0, sizeof(sn));
+        caught = h16g_seh_call(rec_call_fn, &c, &sn);
+        CHECK(caught && sn.code == TEST_SEH_CODE, "H16G-7: PutFieldNoCopy SEH unwind caught=%d code=0x%lx", caught, (unsigned long)sn.code);
     }
 
     /* (d) RecordClear SelfPin: guest Release drops last external ref on IRecordInfo */

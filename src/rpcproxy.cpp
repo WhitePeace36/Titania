@@ -865,10 +865,16 @@ static WINAPI HRESULT psf_create_stub(IPSFactoryBuffer_ *This, const GUID &iid, 
     s->pPSFactory = This;
     This->lpVtbl->AddRef(This);
     if (!tt_poke(out, (IRpcStubBuffer_ *)s)) {
+        auto rel_stub = [](void *x) {
+            auto *sb = static_cast<CStdStubBuffer_ *>(x);
+            if (rpc_probe_slot((IRpcStubBuffer_ *)sb, 2)) { tt::AppCall app; ((IRpcStubBuffer_ *)sb)->lpVtbl->Release((IRpcStubBuffer_ *)sb); }
+            else tt_rpc_ndr_cstd_buf_Release((IRpcStubBuffer_ *)sb, sb->pPSFactory);
+        };
+        tt::UnwindUndo s_rel_u(s, rel_stub);
         if (rpc_probe_slot((IRpcStubBuffer_ *)s, 4)) { tt::AppCall app; ((IRpcStubBuffer_ *)s)->lpVtbl->Disconnect((IRpcStubBuffer_ *)s); }
         else tt_rpc_cstd_buf_Disconnect((IRpcStubBuffer_ *)s);
-        if (rpc_probe_slot((IRpcStubBuffer_ *)s, 2)) { tt::AppCall app; ((IRpcStubBuffer_ *)s)->lpVtbl->Release((IRpcStubBuffer_ *)s); }
-        else tt_rpc_ndr_cstd_buf_Release((IRpcStubBuffer_ *)s, This);
+        s_rel_u.end();
+        rel_stub(s);
         return E_POINTER;
     }
     return S_OK;
@@ -959,7 +965,9 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
     }
     if (!tt_poke(proxy, (void *)p) || !tt_poke(itf, (void *)&p->PVtbl)) {
         tt_poke(proxy, (void *)nullptr);
-        if (proxy_is_agg(p) && tt::com_outer_slot_ok(p->outer, 2)) { tt::AppCall app; p->outer->Release(); }
+        tt::UnwindUndo rel_u(p, [](void *x) { proxy_release(x); });
+        proxy_outer_release(p);
+        rel_u.end();
         proxy_release(p);
         return E_POINTER;
     }

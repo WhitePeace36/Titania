@@ -72,6 +72,7 @@ static bool copy_guest_bytes(void *dst, const void *src, size_t n)
 
 static void free_var_undo(void *p)
 {
+    if (!p) return;
     auto *vp = static_cast<VARIANT *>(p);
     VARIANT tmp = *vp;
     delete vp;
@@ -102,7 +103,7 @@ public:
         auto *h = static_cast<RecHold *>(p);
         IRecordInfo *sub = h->sub; void *r = h->r;
         delete h;
-        if (r && sub && tt_probe_com_iface(sub, 16, true)) { tt::AppCall app; sub->RecordDestroy(r); }
+        if (r && sub && tt_probe_com_iface(sub, 19, true)) { tt::AppCall app; sub->RecordDestroy(r); }
     }
     struct Field { std::basic_string<WCHAR> name; ULONG off, size; VARTYPE vt; IRecordInfo *sub; };
     std::atomic<LONG> ref{1};
@@ -307,7 +308,7 @@ public:
             return tt_VariantCopy(v, (const VARIANT *)p);
         }
         if (f->vt == VT_RECORD) {
-            if (!f->sub || !tt_probe_com_iface(f->sub, 16, true)) return E_FAIL;
+            if (!f->sub || !tt_probe_com_iface(f->sub, 19, true)) return E_FAIL;
             auto *rh = new (std::nothrow) RecHold{ f->sub, nullptr };
             if (!rh) return E_OUTOFMEMORY;
             tt::UnwindUndo rh_u(rh, free_rec_hold);
@@ -317,10 +318,10 @@ public:
             VARIANT out_v; tt_VariantInit(&out_v);
             out_v.rec.pvRecord = rh->r; out_v.rec.pRecInfo = (tt::IUnknown *)f->sub; out_v.vt = VT_RECORD;
             if (!tt_poke_copy(v, &out_v, sizeof out_v)) {
+                tt::com_release_safe(f->sub);
                 void *r = rh->r;
                 rh_u.end(); delete rh;
-                tt::com_release_safe(f->sub);
-                if (r && tt_probe_com_iface(f->sub, 16, true)) { tt::AppCall app; f->sub->RecordDestroy(r); }
+                if (r && tt_probe_com_iface(f->sub, 19, true)) { tt::AppCall app; f->sub->RecordDestroy(r); }
                 return E_POINTER;
             }
             rh_u.end();
@@ -424,14 +425,13 @@ public:
         VARIANT *t = new (std::nothrow) VARIANT;
         if (!t) return E_OUTOFMEMORY;
         tt_VariantInit(t);
-        tt::UnwindUndo t_u(moved ? nullptr : t, free_var_undo);
-        tt::UnwindUndo t_mem_u(moved ? t : nullptr, [](void *x) { delete static_cast<VARIANT *>(x); });
+        tt::UnwindUndo t_u(t, moved ? [](void *x) { delete static_cast<VARIANT *>(x); } : free_var_undo);
         if (moved) *t = v_snap;
         else if (src->vt == f->vt && (f->vt & VT_ARRAY)) {
-            if ((hr = sa_copy(src->parray, (void **)&t->parray)) < 0) { t_mem_u.end(); t_u.end(); delete t; return hr; }
+            if ((hr = sa_copy(src->parray, (void **)&t->parray)) < 0) { t_u.end(); delete t; return hr; }
             t->vt = f->vt;
         } else if ((hr = tt_VariantChangeType(t, src, 0, f->vt)) < 0) {
-            t_mem_u.end(); t_u.end(); delete t; return hr;
+            t_u.end(); delete t; return hr;
         }
         clear_field(*f, p);
         bool wrote = false;
@@ -441,7 +441,6 @@ public:
         } else {
             wrote = tt_poke_copy(p, &t->llVal, f->size);
         }
-        t_mem_u.end();
         t_u.end();
         if (!wrote) {
             if (!moved) free_var_undo(t); else delete t;
