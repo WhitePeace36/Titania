@@ -252,6 +252,8 @@ typedef struct {
     int qi_bscex_guest_hits;
     int gbi_called;
     int gbi_bi_guest;
+    IUnknown *proxy_unk;
+    ULONG rc_in_gbi;
     int oda_called;
     int oda_stg_guest;
 } GuestBsc;
@@ -283,6 +285,7 @@ static HRESULT WINAPI gbsc_gbi(IBindStatusCallback *s, DWORD *f, BINDINFO *bi)
     GuestBsc *b = (GuestBsc *)s;
     b->gbi_called++;
     b->gbi_bi_guest = is_guest_heap_block(bi);
+    if (b->proxy_unk) b->rc_in_gbi = probe_com_refcount(b->proxy_unk);
     if (f) *f = 0;
     if (bi && bi->cbSize >= sizeof(BINDINFO)) bi->dwBindVerb = BINDVERB_GET;
     return S_OK;
@@ -300,7 +303,7 @@ static IBindStatusCallbackVtbl g_gbsc_vtbl = {
     gbsc_qi, gbsc_ar, gbsc_rel, gbsc_start, gbsc_prio, gbsc_low, gbsc_prog, gbsc_stop, gbsc_gbi, gbsc_data, gbsc_obj
 };
 
-struct bsc_mta_arg { IStream *stm; HRESULT hr_unm; HRESULT hr_gbi; HRESULT hr_oda; };
+struct bsc_mta_arg { IStream *stm; GuestBsc *bsc; HRESULT hr_unm; HRESULT hr_gbi; HRESULT hr_oda; };
 static DWORD WINAPI bsc_mta_thread(void *p)
 {
     struct bsc_mta_arg *a = (struct bsc_mta_arg *)p;
@@ -308,11 +311,13 @@ static DWORD WINAPI bsc_mta_thread(void *p)
     IBindStatusCallback *px = NULL;
     a->hr_unm = CoGetInterfaceAndReleaseStream(a->stm, &IID_IBindStatusCallback, (void **)&px);
     if (SUCCEEDED(a->hr_unm) && px) {
+        a->bsc->proxy_unk = (IUnknown *)px;
         DWORD bindf = 0;
         BINDINFO bi;
         memset(&bi, 0, sizeof bi);
         bi.cbSize = sizeof bi;
         a->hr_gbi = IBindStatusCallback_GetBindInfo(px, &bindf, &bi);
+        a->bsc->proxy_unk = NULL;
         FORMATETC fe;
         STGMEDIUM sm;
         memset(&fe, 0, sizeof fe);
@@ -370,13 +375,13 @@ static void test_urlmon_sib_h17ib5(void)
     }
 
     /* 1b: BscMarshalProxy::call_get_bind_info + wrap + OnDataAvailable guest staging */
-    GuestBsc bsc = { &g_gbsc_vtbl, 1, 0, 0, 0, 0, 0, 0, 0 };
+    GuestBsc bsc = { &g_gbsc_vtbl, 1, 0, 0, 0, 0, 0, NULL, 0, 0, 0 };
     IStream *stm = NULL;
     hr = CoMarshalInterThreadInterfaceInStream(&IID_IBindStatusCallback, (IUnknown *)&bsc, &stm);
     CHECK(hr == S_OK && stm != NULL, "CoMarshalInterThreadInterfaceInStream BSC hr=0x%lx", (unsigned long)hr);
     if (stm) {
         bsc.check_qi = 1;
-        struct bsc_mta_arg arg = { stm, E_FAIL, E_FAIL, E_FAIL };
+        struct bsc_mta_arg arg = { stm, &bsc, E_FAIL, E_FAIL, E_FAIL };
         HANDLE th = CreateThread(NULL, 0, bsc_mta_thread, &arg, 0, NULL);
         CHECK(th != NULL, "CreateThread MTA BSC");
         if (th) {
@@ -390,6 +395,7 @@ static void test_urlmon_sib_h17ib5(void)
               "BscMarshalProxy QI riid/ppv must be guest heap (bsc=%d bscex=%d)",
               bsc.qi_bsc_guest_hits, bsc.qi_bscex_guest_hits);
         CHECK(bsc.gbi_called == 1 && bsc.gbi_bi_guest == 1, "SIB-H17IB-5 BscMarshalProxy stub_bi must be guest heap");
+        CHECK(bsc.rc_in_gbi >= 2, "R1-2 BscMarshalProxy::call_get_bind_info missing SelfPin (rc=%lu)", (unsigned long)bsc.rc_in_gbi);
         CHECK(bsc.oda_called == 1 && bsc.oda_stg_guest == 1, "BscMarshalProxy OnDataAvailable STGMEDIUM must be guest heap");
     }
 }
@@ -526,12 +532,18 @@ typedef struct {
     LONG ref;
     int qi_guest;
     int setclass_guest;
+    int getclass_guest;
+    int fail_qi_with_garbage;
 } MockMtBag;
 
 static HRESULT WINAPI mtb_qi(void *s, REFIID iid, void **o)
 {
     MockMtBag *b = (MockMtBag *)s;
     b->qi_guest = is_guest_mem_ptr(iid) && is_guest_mem_ptr(o);
+    if (b->fail_qi_with_garbage) {
+        *o = (void *)(uintptr_t)0xdeadbeefu;
+        return E_NOINTERFACE;
+    }
     if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &kIID_MediaTypeClassBag)) {
         InterlockedIncrement(&b->ref); *o = s; return S_OK;
     }
@@ -545,7 +557,13 @@ static HRESULT WINAPI mtb_setclass(void *s, const char *type, const GUID *clsid)
     b->setclass_guest = is_guest_mem_ptr(type) && is_guest_mem_ptr(clsid);
     return S_OK;
 }
-static HRESULT WINAPI mtb_getclass(void *s, const char *type, GUID *clsid) { (void)s; (void)type; (void)clsid; return E_FAIL; }
+static HRESULT WINAPI mtb_getclass(void *s, const char *type, GUID *clsid)
+{
+    MockMtBag *b = (MockMtBag *)s;
+    b->getclass_guest = is_guest_mem_ptr(type) && is_guest_mem_ptr(clsid);
+    if (clsid) *clsid = kCLSID_P133Proto;
+    return S_OK;
+}
 static void *g_mtb_vtbl[] = { (void *)mtb_qi, (void *)mtb_ar, (void *)mtb_rel, (void *)mtb_setclass, (void *)mtb_getclass };
 
 typedef struct {
@@ -655,12 +673,14 @@ static void test_urlmon_h17h2_h17h13(void)
     if (uri) IUri_Release(uri);
     if (mk) IMoniker_Release(mk);
 
-    /* 2c: H17H-13 RegisterMediaTypeClass guest-heap ppunk/riid/ppv/pclsid */
+    /* 2c: H17H-13 RegisterMediaTypeClass & R1-4 FindMediaTypeClass guest-heap staging + QI HR check */
     typedef HRESULT (WINAPI *fn_regmtc)(IBindCtx *, UINT, const char *const *, const GUID *, DWORD);
+    typedef HRESULT (WINAPI *fn_findmtc)(IBindCtx *, const char *, GUID *, DWORD);
     fn_regmtc pRegMtc = um ? (fn_regmtc)GetProcAddress(um, "RegisterMediaTypeClass") : NULL;
-    CHECK(pRegMtc != NULL, "GetProcAddress RegisterMediaTypeClass");
-    if (pRegMtc) {
-        MockMtBag bag = { g_mtb_vtbl, 1, 0, 0 };
+    fn_findmtc pFindMtc = um ? (fn_findmtc)GetProcAddress(um, "FindMediaTypeClass") : NULL;
+    CHECK(pRegMtc != NULL && pFindMtc != NULL, "GetProcAddress RegisterMediaTypeClass/FindMediaTypeClass");
+    if (pRegMtc && pFindMtc) {
+        MockMtBag bag = { g_mtb_vtbl, 1, 0, 0, 0, 0 };
         MockMtBc bc = { &g_mbc_vtbl, 1, &bag, 0 };
         const char *mtypes[1] = { "application/x-p133-test" };
         GUID clsid = kCLSID_P133Proto;
@@ -670,6 +690,24 @@ static void test_urlmon_h17h2_h17h13(void)
         CHECK(bag.qi_guest == 1, "H17H-13 RegisterMediaTypeClass bag QI riid/ppv must be guest memory");
         CHECK(bag.setclass_guest == 1, "H17H-13 RegisterMediaTypeClass SetClass type/pclsid must be guest memory");
         CHECK(bag.ref == 1, "H17H-13 RegisterMediaTypeClass bag ref=%ld", (long)bag.ref);
+
+        /* R1-4a: RegisterMediaTypeClass must check QI HRESULT (ignore garbage *ppv on E_NOINTERFACE) */
+        bag.fail_qi_with_garbage = 1;
+        hr = pRegMtc((IBindCtx *)&bc, 1, mtypes, &clsid, 0);
+        CHECK(hr == E_NOTIMPL, "R1-4 RegisterMediaTypeClass failing QI with garbage ppv must not crash (hr=0x%lx)", (unsigned long)hr);
+        CHECK(bag.ref == 1, "R1-4 RegisterMediaTypeClass failing QI bag ref=%ld", (long)bag.ref);
+
+        /* R1-4b: FindMediaTypeClass guest-heap ppunk/riid/ppv/pclsid */
+        bag.fail_qi_with_garbage = 0;
+        bag.qi_guest = 0;
+        bag.getclass_guest = 0;
+        bc.gop_guest = 0;
+        GUID found = { 0 };
+        hr = pFindMtc((IBindCtx *)&bc, "application/x-p133-test", &found, 0);
+        CHECK(hr == S_OK && IsEqualGUID(&found, &kCLSID_P133Proto), "R1-4 FindMediaTypeClass hr=0x%lx", (unsigned long)hr);
+        CHECK(bc.gop_guest == 1 && bag.qi_guest == 1 && bag.getclass_guest == 1,
+              "R1-4 FindMediaTypeClass guest ptrs gop=%d qi=%d gc=%d", bc.gop_guest, bag.qi_guest, bag.getclass_guest);
+        CHECK(bag.ref == 1, "R1-4 FindMediaTypeClass bag ref=%ld", (long)bag.ref);
     }
 }
 
@@ -790,13 +828,16 @@ typedef struct {
     LONG ref;
     int qi_guest;
     int ext_guest;
+    int corrupt_iid;
 } P133RangeAcp;
 
 static HRESULT WINAPI pra_qi(void *s, REFIID iid, void **o)
 {
     P133RangeAcp *r = (P133RangeAcp *)s;
     r->qi_guest = is_guest_mem_ptr(iid) && is_guest_mem_ptr(o);
-    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_ITfRange) || IsEqualIID(iid, &IID_ITfRangeACP)) {
+    int match = IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_ITfRange) || IsEqualIID(iid, &IID_ITfRangeACP);
+    if (r->corrupt_iid && iid) memset((void *)iid, 0, sizeof(GUID));
+    if (match) {
         InterlockedIncrement(&r->ref); *o = s; return S_OK;
     }
     *o = NULL; return E_NOINTERFACE;
@@ -879,17 +920,19 @@ static HRESULT WINAPI pes_do(ITfEditSession *s, TfEditCookie ec)
     CHECK(e->acp->getsel_guest == 1, "H17H-1 GetSelection tmp/fetched must be guest memory");
     if (sel.range) ITfRange_Release(sel.range);
 
-    /* SetSelection */
-    P133RangeAcp ra = { g_pra_vtbl, 1, 0, 0 };
-    TF_SELECTION sset;
-    memset(&sset, 0, sizeof sset);
-    sset.range = (ITfRange *)&ra;
-    hr = ITfContext_SetSelection(e->ctx, ec, 1, &sset);
+    /* SetSelection (2 entries: entry 0 mutates *iid to test R1-5 loop re-init of hdr->iid) */
+    P133RangeAcp ra0 = { g_pra_vtbl, 1, 0, 0, 1 };
+    P133RangeAcp ra1 = { g_pra_vtbl, 1, 0, 0, 0 };
+    TF_SELECTION sset[2];
+    memset(sset, 0, sizeof sset);
+    sset[0].range = (ITfRange *)&ra0;
+    sset[1].range = (ITfRange *)&ra1;
+    hr = ITfContext_SetSelection(e->ctx, ec, 2, sset);
     CHECK(hr == S_OK, "SetSelection hr=0x%lx", (unsigned long)hr);
-    CHECK(ra.qi_guest == 1, "H17H-1 SetSelection range QI riid/ppv must be guest memory");
-    CHECK(ra.ext_guest == 1, "H17H-1 SetSelection range GetExtent args must be guest memory");
+    CHECK(ra0.qi_guest == 1 && ra1.qi_guest == 1, "H17H-1 SetSelection range QI riid/ppv must be guest memory");
+    CHECK(ra0.ext_guest == 1 && ra1.ext_guest == 1, "H17H-1/R1-5 SetSelection range GetExtent args & loop IID re-init (ext0=%d ext1=%d)", ra0.ext_guest, ra1.ext_guest);
     CHECK(e->acp->setsel_guest == 1, "H17H-1 SetSelection pSelection must be guest memory");
-    CHECK(ra.ref == 1, "H17H-1 SetSelection range ref=%ld", (long)ra.ref);
+    CHECK(ra0.ref == 1 && ra1.ref == 1, "H17H-1 SetSelection range ref=%ld/%ld", (long)ra0.ref, (long)ra1.ref);
     return S_OK;
 }
 static ITfEditSessionVtbl g_pes_vtbl = { pes_qi, pes_ar, pes_rel, pes_do };
@@ -1004,6 +1047,7 @@ typedef struct {
     IUnknown *ax_ips;
     void *protect_fi;
     ULONG rc_in_getwnd;
+    int qi_ips_guest;
     int hwnd_ptr_guest;
     int getwnd_called;
 } DocHostSite;
@@ -1019,6 +1063,7 @@ static HRESULT WINAPI dh_qi(void *self, REFIID iid, void **o)
         InterlockedIncrement(&d->ref); *o = &d->cs_vtbl; return S_OK;
     }
     if (IsEqualIID(iid, &IID_IOleInPlaceSite) || IsEqualIID(iid, &IID_IOleWindow)) {
+        if (d->ax_ips) d->qi_ips_guest = is_guest_heap_block(iid) && is_guest_mem_ptr(o);
         InterlockedIncrement(&d->ref); *o = &d->ips_vtbl; return S_OK;
     }
     *o = NULL; return E_NOINTERFACE;
@@ -1039,7 +1084,7 @@ static HRESULT WINAPI dh_ips_getwnd(IOleInPlaceSite *s, HWND *phwnd)
 {
     DocHostSite *d = doc_from_ips(s);
     d->getwnd_called++;
-    d->hwnd_ptr_guest = is_guest_heap_block(phwnd);
+    d->hwnd_ptr_guest = is_guest_mem_ptr(phwnd) && ((uintptr_t)phwnd < (uintptr_t)&d - 0x10000 || (uintptr_t)phwnd > (uintptr_t)&d + 0x10000);
     if (d->ax_ips) d->rc_in_getwnd = probe_com_refcount(d->ax_ips);
     if (d->protect_fi) {
         DWORD old = 0;
@@ -1068,7 +1113,7 @@ static void test_mshtml_activex_h17h5(void)
     hr = CoCreateInstance(&kCLSID_HTMLDocument_t, NULL, CLSCTX_INPROC_SERVER, &IID_IHTMLDocument2, (void **)&doc);
     CHECK(hr == S_OK && doc != NULL, "CoCreateInstance HTMLDocument hr=0x%lx", (unsigned long)hr);
     if (doc) {
-        DocHostSite host = { &g_dh_cs_vtbl, &g_dh_ips_vtbl, 1, NULL, NULL, 0, 0, 0 };
+        DocHostSite host = { &g_dh_cs_vtbl, &g_dh_ips_vtbl, 1, NULL, NULL, 0, 0, 0, 0 };
         IOleObject *doc_ole = NULL;
         if (SUCCEEDED(IHTMLDocument2_QueryInterface(doc, &IID_IOleObject, (void **)&doc_ole)) && doc_ole) {
             IOleObject_SetClientSite(doc_ole, (IOleClientSite *)&host.cs_vtbl);
@@ -1106,6 +1151,7 @@ static void test_mshtml_activex_h17h5(void)
                     RECT rc_pos = { 0 }, rc_clip = { 0 };
                     hr = IOleInPlaceSite_GetWindowContext(ips, &frame, &docw, &rc_pos, &rc_clip, (OLEINPLACEFRAMEINFO *)fi_page);
                     CHECK(host.getwnd_called == 1, "H17H-5 doc GetWindow called=%d", host.getwnd_called);
+                    CHECK(host.qi_ips_guest == 1, "R1-1 GetWindowContext host_get_client_site QI riid/ppv must be guest heap");
                     CHECK(host.rc_in_getwnd > base_rc, "H17H-5 GetWindowContext missing SelfPin (base=%lu in=%lu)",
                           (unsigned long)base_rc, (unsigned long)host.rc_in_getwnd);
                     CHECK(host.hwnd_ptr_guest == 1, "H17H-5 GetWindowContext phwnd must be guest memory");
@@ -1194,6 +1240,9 @@ typedef struct {
     void **vtbl;
     LONG ref;
     MockOleWin *ow;
+    IUnknown *prov_unk;
+    ULONG rc_in_putval;
+    ULONG rc_in_qi_ow;
     int qi_ow_guest;
     BSTR seen_bstr;
     int raise_on_putval;
@@ -1203,7 +1252,8 @@ static HRESULT WINAPI macc_qi(void *s, REFIID iid, void **o)
 {
     P133MockAcc *a = (P133MockAcc *)s;
     if (IsEqualIID(iid, &IID_IOleWindow)) {
-        a->qi_ow_guest = is_guest_mem_ptr(iid) && is_guest_mem_ptr(o);
+        if (a->prov_unk) a->rc_in_qi_ow = probe_com_refcount(a->prov_unk);
+        a->qi_ow_guest = is_guest_heap_block(iid) && is_guest_mem_ptr(o);
         if (a->ow) { InterlockedIncrement(&a->ow->ref); *o = a->ow; return S_OK; }
     }
     if (IsEqualIID(iid, &IID_IUnknown)) { InterlockedIncrement(&a->ref); *o = s; return S_OK; }
@@ -1214,6 +1264,7 @@ static ULONG WINAPI macc_rel(void *s) { return (ULONG)InterlockedDecrement(&((P1
 static HRESULT WINAPI macc_putval(void *s, VARIANT cid, BSTR val)
 {
     P133MockAcc *a = (P133MockAcc *)s; (void)cid;
+    if (a->prov_unk) a->rc_in_putval = probe_com_refcount(a->prov_unk);
     a->seen_bstr = val;
     if (a->raise_on_putval) RaiseException(TEST_EXC, 0, 0, NULL);
     return S_OK;
@@ -1256,17 +1307,19 @@ static void test_uia_h17h12(void)
     if (!pPFIA) return;
 
     MockOleWin ow = { g_mow_vtbl, 1, 0, 0 };
-    P133MockAcc macc = { g_macc_vtbl, 1, &ow, 0, NULL, 1 };
+    P133MockAcc macc = { g_macc_vtbl, 1, &ow, NULL, 0, 0, 0, NULL, 1 };
     IUnknown *prov = NULL;
     HRESULT hr = pPFIA(&macc, 0, 0, (void **)&prov);
     CHECK(hr == S_OK && prov != NULL, "UiaProviderFromIAccessible hr=0x%lx", (unsigned long)hr);
     if (!prov) return;
+    macc.prov_unk = prov;
 
-    /* 5a: H17H-12 LegacyAccTearOff::SetValue SEH BSTR unwind (large 1 MiB string -> VirtualAlloc freed on unwind) */
+    /* 5a: H17H-12 LegacyAccTearOff::SetValue SEH BSTR unwind + R1-3 UiaSelfPin */
     void *leg = NULL;
     hr = IUnknown_QueryInterface(prov, &kIID_ILegacyIAccessibleProvider_t, &leg);
     CHECK(hr == S_OK && leg != NULL, "QI ILegacyIAccessibleProvider hr=0x%lx", (unsigned long)hr);
     if (leg) {
+        ULONG base_rc = probe_com_refcount(prov);
         size_t nchars = 524288u; /* 1 MiB WCHAR string -> large heap block -> VirtualFree on tt_SysFreeString */
         WCHAR *big = (WCHAR *)VirtualAlloc(NULL, (nchars + 1) * sizeof(WCHAR), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         CHECK(big != NULL, "VirtualAlloc big string");
@@ -1277,6 +1330,8 @@ static void test_uia_h17h12(void)
             SehNote sn;
             int caught = seh_call(run_uia_setval, &sa, &sn);
             CHECK(caught && sn.code == TEST_EXC, "H17H-12 SetValue SEH caught");
+            CHECK(macc.rc_in_putval > base_rc, "R1-3 LegacyAccTearOff::SetValue missing UiaSelfPin (base=%lu in=%lu)",
+                  (unsigned long)base_rc, (unsigned long)macc.rc_in_putval);
             CHECK(macc.seen_bstr != NULL, "H17H-12 put_accValue received BSTR");
             if (macc.seen_bstr) {
                 MEMORY_BASIC_INFORMATION mbi;
@@ -1290,18 +1345,21 @@ static void test_uia_h17h12(void)
         IUnknown_Release((IUnknown *)leg);
     }
 
-    /* 5b: get_HostRawElementProvider guest-heap QI/GetWindow + SEH unwind of IOleWindow */
+    /* 5b: get_HostRawElementProvider guest-heap QI/GetWindow + R1-3 UiaSelfPin + SEH unwind of IOleWindow */
     void *raw = NULL;
     hr = IUnknown_QueryInterface(prov, &kIID_IRawElementProviderSimple_t, &raw);
     CHECK(hr == S_OK && raw != NULL, "QI IRawElementProviderSimple hr=0x%lx", (unsigned long)hr);
     if (raw) {
+        ULONG base_rc = probe_com_refcount(prov);
         ow.raise_on_getwnd = 1;
         struct uia_host_arg ha = { raw, NULL };
         SehNote sn;
         int caught = seh_call(run_uia_host, &ha, &sn);
         CHECK(caught && sn.code == TEST_EXC, "get_HostRawElementProvider SEH caught");
-        CHECK(macc.qi_ow_guest == 1, "get_HostRawElementProvider QI riid/ppv must be guest memory");
-        CHECK(ow.getwnd_ptr_guest == 1, "get_HostRawElementProvider GetWindow phwnd must be guest memory");
+        CHECK(macc.rc_in_qi_ow > base_rc, "R1-3 get_HostRawElementProvider missing UiaSelfPin (base=%lu in=%lu)",
+              (unsigned long)base_rc, (unsigned long)macc.rc_in_qi_ow);
+        CHECK(macc.qi_ow_guest == 1, "get_HostRawElementProvider QI riid/ppv must be guest heap");
+        CHECK(ow.getwnd_ptr_guest == 1, "get_HostRawElementProvider GetWindow phwnd must be guest heap");
         CHECK(ow.ref == 1, "get_HostRawElementProvider SEH unwind leaked IOleWindow ref=%ld", (long)ow.ref);
         IUnknown_Release((IUnknown *)raw);
     }

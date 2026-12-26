@@ -12849,9 +12849,12 @@ static WINAPI HRESULT tt_RegisterMediaTypeClass(ttcom::IBindCtx *pBC, UINT ctype
         if (SUCCEEDED(ghr) && st->unk) {
             tt::IUnknown *unk = st->unk;
             refs.hold(unk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-            if (tt_probe_com_slots(unk, { 0 }, false)) { tt::AppCall app; unk->QueryInterface(st->iid, &st->bag); }
-            bag = static_cast<IMediaTypeClassBag_ *>(st->bag);
-            if (bag) refs.hold(bag, [](void *p) { tt::com_release_safe(static_cast<IMediaTypeClassBag_ *>(p)); });
+            HRESULT qhr = E_NOINTERFACE;
+            if (tt_probe_com_slots(unk, { 0 }, false)) { tt::AppCall app; qhr = unk->QueryInterface(st->iid, &st->bag); }
+            if (SUCCEEDED(qhr) && st->bag) {
+                bag = static_cast<IMediaTypeClassBag_ *>(st->bag);
+                refs.hold(bag, [](void *p) { tt::com_release_safe(static_cast<IMediaTypeClassBag_ *>(p)); });
+            }
             refs.undo(unk);
         }
         if (!bag) {
@@ -12899,28 +12902,32 @@ static WINAPI HRESULT tt_FindMediaTypeClass(ttcom::IBindCtx *pBC, const char *sz
     std::string low = to_lower_ascii_str(type_s);
     if (pBC) {
         if (!tt_probe_com_slots(pBC, { 10 }, false)) return E_POINTER;
-        GuestBuf gkey, glow;
+        GuestBuf gkey, glow, gstage;
         WCHAR *key_w = gkey.set_w_lit(u"_TT_MEDIA_TYPE_CLASSES_");
         char *low_a = glow.set_a(low);
-        if (!key_w || !low_a) return E_OUTOFMEMORY_;
+        struct FindStage { GUID iid; tt::IUnknown *unk; void *bag; GUID g; };
+        auto *st = static_cast<FindStage *>(gstage.alloc(sizeof(FindStage)));
+        if (!key_w || !low_a || !st) return E_OUTOFMEMORY_;
+        memset(st, 0, sizeof(*st));
+        st->iid = IID_IMediaTypeClassBag_;
         std::string().swap(type_s);
         std::string().swap(low);
-        tt::IUnknown *unk = nullptr;
         HRESULT ghr;
-        { tt::AppCall app; ghr = pBC->GetObjectParam(key_w, &unk); }
-        if (SUCCEEDED(ghr) && unk) {
+        { tt::AppCall app; ghr = pBC->GetObjectParam(key_w, &st->unk); }
+        if (SUCCEEDED(ghr) && st->unk) {
+            tt::IUnknown *unk = st->unk;
             auto rel_unk = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
             tt::CallRefs refs;
             refs.hold(unk, rel_unk);
-            IMediaTypeClassBag_ *bag = nullptr;
             HRESULT qhr = E_NOINTERFACE;
-            if (tt_probe_com_slots(unk, { 0 }, false)) { tt::AppCall app; qhr = unk->QueryInterface(IID_IMediaTypeClassBag_, (void **)&bag); }
-            if (SUCCEEDED(qhr) && bag) {
+            if (tt_probe_com_slots(unk, { 0 }, false)) { tt::AppCall app; qhr = unk->QueryInterface(st->iid, &st->bag); }
+            if (SUCCEEDED(qhr) && st->bag) {
+                auto *bag = static_cast<IMediaTypeClassBag_ *>(st->bag);
                 refs.hold(bag, rel_unk);
-                GUID g = {};
                 HRESULT hr = E_FAIL_;
-                if (tt_probe_com_slots(bag, { 4 }, false)) { tt::AppCall app; hr = bag->GetClass(low_a, &g); }
+                if (tt_probe_com_slots(bag, { 4 }, false)) { tt::AppCall app; hr = bag->GetClass(low_a, &st->g); }
                 if (SUCCEEDED(hr)) {
+                    GUID g = st->g;
                     if (!tt_poke_copy(pclsID, &g, sizeof g)) return E_POINTER;
                     return S_OK;
                 }
@@ -14307,9 +14314,11 @@ class BscMarshalProxy final : public IBindStatusCallbackEx_ {
         const bool has_extra = (copy_sz >= offsetof(BINDINFO_, szExtraInfo) + sizeof(WCHAR *));
         const bool has_verb  = (copy_sz >= offsetof(BINDINFO_, szCustomVerb) + sizeof(WCHAR *));
 
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         auto *stub_bi = static_cast<BINDINFO_ *>(tt_heap_alloc(sizeof(BINDINFO_), true));
         if (!stub_bi) return E_OUTOFMEMORY_;
-        tt::CallRefs refs;
         refs.hold(stub_bi, [](void *p) {
             auto *b = static_cast<BINDINFO_ *>(p);
             STGMEDIUM_ med = b->stgmedData;
@@ -14339,9 +14348,11 @@ class BscMarshalProxy final : public IBindStatusCallbackEx_ {
             BINDINFO_ out_bi = orig;
             out_bi.cbSize       = orig.cbSize;
             out_bi.szExtraInfo  = has_extra ? dup_co_wstr_safe(stub_bi->szExtraInfo) : nullptr;
+            if (out_bi.szExtraInfo) refs.hold(out_bi.szExtraInfo, [](void *p) { tt_CoTaskMemFree(p); });
             out_bi.grfBindInfoF = stub_bi->grfBindInfoF;
             out_bi.dwBindVerb   = stub_bi->dwBindVerb;
             out_bi.szCustomVerb = has_verb ? dup_co_wstr_safe(stub_bi->szCustomVerb) : nullptr;
+            if (out_bi.szCustomVerb) refs.hold(out_bi.szCustomVerb, [](void *p) { tt_CoTaskMemFree(p); });
             out_bi.cbstgmedData = stub_bi->cbstgmedData;
             out_bi.dwOptions      = stub_bi->dwOptions;
             out_bi.dwOptionsFlags = stub_bi->dwOptionsFlags;
@@ -14360,14 +14371,14 @@ class BscMarshalProxy final : public IBindStatusCallbackEx_ {
                 out_bi.stgmedData.h = nullptr;
             }
             if (!tt_poke_copy(pbindinfo, &out_bi, copy_sz)) {
-                if (out_bi.szExtraInfo) tt_CoTaskMemFree(out_bi.szExtraInfo);
-                if (out_bi.szCustomVerb) tt_CoTaskMemFree(out_bi.szCustomVerb);
                 if (out_bi.stgmedData.tymed != TYMED_NULL_) {
                     if (auto rsm = api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium"))
                         rsm(&out_bi.stgmedData);
                 }
                 return E_POINTER;
             }
+            if (out_bi.szExtraInfo) refs.give(out_bi.szExtraInfo);
+            if (out_bi.szCustomVerb) refs.give(out_bi.szCustomVerb);
         }
         return hr;
     }

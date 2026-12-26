@@ -2605,7 +2605,6 @@ public:
         auto *hdr = reinterpret_cast<SetSelHdr *>(raw_st);
         size_t arr_off = (sizeof(SetSelHdr) + alignof(TS_SELECTION_ACP_) - 1u) & ~(alignof(TS_SELECTION_ACP_) - 1u);
         auto *tmp = reinterpret_cast<TS_SELECTION_ACP_ *>(raw_st + arr_off);
-        hdr->iid = IID_ITfRangeACP_;
         auto *acp_h = acp.release_holder();
         tt::UnwindUndo acp_guard(acp_h, ComBox<ITextStoreACP_>::unref_holder);
         HRESULT hr = S_OK;
@@ -2613,6 +2612,7 @@ public:
             LONG start = 0, len = 0;
             if (sel_snap[i].range) {
                 if (!tt_probe_com_iface(sel_snap[i].range, 3, true)) { hr = E_INVALIDARG; goto done; }
+                hdr->iid = IID_ITfRangeACP_;
                 hdr->q = nullptr;
                 HRESULT qhr = E_NOINTERFACE;
                 {

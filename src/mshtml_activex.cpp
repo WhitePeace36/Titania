@@ -843,21 +843,24 @@ class AxPluginSite final : public IOleClientSite_ax {
             HWND h = nullptr;
             if (auto *dh = s_->lock_doc()) {
                 tt::UnwindUndo dh_u(dh, [](void *p) { static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); });
-                IOleWindow_ax *cwin = nullptr;
-                if (dh->host_get_client_site(IID_IOleInPlaceSite_ax, reinterpret_cast<void **>(&cwin)) >= 0 && cwin) {
+                struct GwcStage { GUID iid; void *cwin; HWND h; };
+                auto *st = static_cast<GwcStage *>(tt_heap_alloc(sizeof(GwcStage), true));
+                if (!st) { dh_u.end(); dh->host_release_inner(); return E_OUTOFMEMORY; }
+                tt::UnwindUndo st_u(st, tt_heap_free);
+                st->iid = IID_IOleInPlaceSite_ax;
+                if (dh->host_get_client_site(st->iid, &st->cwin) >= 0 && st->cwin) {
+                    auto *cwin = static_cast<IOleWindow_ax *>(st->cwin);
                     tt::UnwindUndo cw_u(cwin, [](void *p) { auto *u = static_cast<IOleWindow_ax *>(p); ax_safe_release(u); });
                     if (tt_probe_com_iface(cwin, 5, true)) {
-                        auto *gh = static_cast<HWND *>(tt_heap_alloc(sizeof(HWND), true));
-                        if (!gh) { cw_u.end(); ax_safe_release(cwin); dh_u.end(); dh->host_release_inner(); return E_OUTOFMEMORY; }
-                        tt::UnwindUndo gh_u(gh, tt_heap_free);
-                        { tt::AppCall app; cwin->GetWindow(gh); }
-                        h = *gh;
-                        gh_u.end();
-                        tt_heap_free(gh);
+                        tt::AppCall app;
+                        cwin->GetWindow(&st->h);
                     }
+                    h = st->h;
                     cw_u.end();
                     ax_safe_release(cwin);
                 }
+                st_u.end();
+                tt_heap_free(st);
                 if (!h) h = dh->host_get_doc_hwnd();
                 dh_u.end();
                 dh->host_release_inner();
@@ -1010,16 +1013,25 @@ class AxPluginSite final : public IOleClientSite_ax {
                     static_cast<tt::IUnknown *>(win)->Release();
                 }
             } else {
-                IServiceProvider_ax *csp = nullptr;
-                if (h->host_get_client_site(IID_IServiceProvider_ax, reinterpret_cast<void **>(&csp)) >= 0 && csp) {
+                struct SpStage { GUID iid_sp; void *csp; GUID gsvc; GUID giid; };
+                auto *st = static_cast<SpStage *>(tt_heap_alloc(sizeof(SpStage), true));
+                if (!st) { h_u.end(); h->host_release_inner(); return E_OUTOFMEMORY; }
+                tt::UnwindUndo st_u(st, tt_heap_free);
+                st->iid_sp = IID_IServiceProvider_ax;
+                st->gsvc = gsvc;
+                st->giid = giid;
+                if (h->host_get_client_site(st->iid_sp, &st->csp) >= 0 && st->csp) {
+                    auto *csp = static_cast<IServiceProvider_ax *>(st->csp);
                     tt::UnwindUndo csp_u(csp, [](void *p) { auto *u = static_cast<IServiceProvider_ax *>(p); ax_safe_release(u); });
                     if (tt_probe_com_iface(csp, 4, true)) {
                         tt::AppCall app;
-                        hr = csp->QueryService(gsvc, giid, ppv);
+                        hr = csp->QueryService(st->gsvc, st->giid, ppv);
                     }
                     csp_u.end();
                     ax_safe_release(csp);
                 }
+                st_u.end();
+                tt_heap_free(st);
                 if (hr < 0) hr = h->host_query_service(gsvc, giid, ppv);
             }
             h_u.end();
