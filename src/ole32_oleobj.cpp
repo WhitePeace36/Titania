@@ -16,6 +16,7 @@
 #include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/peek_len.h"
 #include <string.h>
 
 using namespace tt_stg;
@@ -94,8 +95,9 @@ DWORD misc_status(tt::IUnknown *obj, IOleObject **ole)
     *ole = nullptr;
     if (!tt_probe_com_slots(obj, {0}, false)) return 0;
     DWORD st = 0;
+    GUID giid = IID_IOleObject;
     HRESULT hr;
-    { tt::AppCall app; hr = obj->QueryInterface(IID_IOleObject, (void **)ole); }
+    { tt::AppCall app; hr = obj->QueryInterface(giid, (void **)ole); }
     if (hr < 0 || !*ole) { *ole = nullptr; return 0; }
     tt::CallRefs refs;
     refs.hold(*ole, safe_rel);
@@ -115,8 +117,9 @@ HRESULT setup_cache(tt::IUnknown *obj, DWORD render, FORMATETC_ *fmt)
     HRESULT hr = api<HRESULT (WINAPI *)(tt::IUnknown *)>("ole32", "OleRun")(obj);
     if (hr < 0) return hr;
     IOleCache *c = nullptr;
+    GUID giid = IID_IOleCache;
     HRESULT qhr;
-    { tt::AppCall app; qhr = obj->QueryInterface(IID_IOleCache, (void **)&c); }
+    { tt::AppCall app; qhr = obj->QueryInterface(giid, (void **)&c); }
     if (qhr < 0 || !c) return S_OK;   /* an object without a cache draws itself */
     tt::CallRefs refs;
     refs.hold(c, safe_rel);
@@ -132,9 +135,10 @@ HRESULT make_object(const GUID &clsid, bool load, IStorage *stg, tt::IUnknown *s
 {
     *obj_out = nullptr;
     tt::IUnknown *obj = nullptr;
-    HRESULT hr = create(clsid, IID_IUnknown, (void **)&obj);
+    GUID gunk = IID_IUnknown;
+    HRESULT hr = create(clsid, gunk, (void **)&obj);
     /* a stored object whose class is not here: the default handler shows its cached picture; without any class: an error */
-    if (hr < 0 && load && !(clsid == GUID{})) hr = api<HRESULT (WINAPI *)(const GUID *, void *, const GUID *, void **)>("ole32", "OleCreateDefaultHandler")(&clsid, nullptr, &IID_IUnknown, (void **)&obj);
+    if (hr < 0 && load && !(clsid == GUID{})) hr = api<HRESULT (WINAPI *)(const GUID *, void *, const GUID *, void **)>("ole32", "OleCreateDefaultHandler")(&clsid, nullptr, &gunk, (void **)&obj);
     if (hr < 0) return hr;
     if (!obj) return (HRESULT)0x8000FFFF;
     tt::CallRefs refs;
@@ -143,7 +147,8 @@ HRESULT make_object(const GUID &clsid, bool load, IStorage *stg, tt::IUnknown *s
     if (site && !tt_probe_com_iface(site, 3, false)) return E_POINTER;
     if (!load) {
         if (!tt_probe_com_slots(stg, {15}, false)) return E_POINTER;
-        { tt::AppCall app; stg->SetClass(clsid); }   /* what OleLoad goes by */
+        GUID gclsid = clsid;
+        { tt::AppCall app; stg->SetClass(gclsid); }   /* what OleLoad goes by */
     }
     IOleObject *ole = nullptr;
     DWORD misc = site ? misc_status(obj, &ole) : 0;
@@ -151,7 +156,8 @@ HRESULT make_object(const GUID &clsid, bool load, IStorage *stg, tt::IUnknown *s
     bool site_first = ole && (misc & OLEMISC_SETCLIENTSITEFIRST);
     if (site_first && tt_probe_com_slots(ole, {3}, false)) { tt::AppCall app; ole->SetClientSite(site); }
     IPersistStorage *ps = nullptr;
-    { tt::AppCall app; hr = obj->QueryInterface(IID_IPersistStorage, (void **)&ps); }
+    GUID giid_ps = IID_IPersistStorage;
+    { tt::AppCall app; hr = obj->QueryInterface(giid_ps, (void **)&ps); }
     if (hr >= 0) {
         if (!ps) {
             hr = E_NOINTERFACE;
@@ -241,7 +247,7 @@ static WINAPI HRESULT tt_OleCreateFromFile(const GUID *clsid, const WCHAR *file,
     if (render > OLERENDER_ASIS) return E_INVALIDARG;
     if (!tt_probe_read_guid(iid, &req_iid)) return E_POINTER;
     size_t flen = 0;
-    if (!tt_safe_cwcsnlen(file, 32768, &flen)) return E_POINTER;
+    if (!tt_peek_len(file, &flen)) return E_POINTER;
     if (!tt_probe_com_slots(stg, {15}, false)) return E_POINTER;
     typedef HRESULT (WINAPI *gcf_t)(const WCHAR *, GUID *);
     GUID c;
@@ -270,7 +276,8 @@ static WINAPI HRESULT tt_OleCreateFromFile(const GUID *clsid, const WCHAR *file,
     tt::CallRefs refs;
     refs.hold(obj, safe_rel);
     IPersistFile *pf = nullptr;
-    { tt::AppCall app; hr = obj->QueryInterface(IID_IPersistFile, (void **)&pf); }
+    GUID giid_pf = IID_IPersistFile;
+    { tt::AppCall app; hr = obj->QueryInterface(giid_pf, (void **)&pf); }
     if (hr >= 0) {
         if (!pf) {
             hr = E_NOINTERFACE;

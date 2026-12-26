@@ -498,7 +498,7 @@ static void test_h12t15_qmgr(void)
         CHECK(big != NULL, "VirtualAlloc(big BITS buf)");
         if (big) {
             hr = job->vt->AddFileSet(job, over, (BG_FILE_INFO_T *)big);
-            CHECK(hr == E_OUTOFMEMORY, "H12T-15: AddFileSet(65537) hr=0x%lx (expected E_OUTOFMEMORY)", (unsigned long)hr);
+            CHECK(hr == E_INVALIDARG, "H12T-15: AddFileSet(65537, zeroed) hr=0x%lx (expected E_INVALIDARG)", (unsigned long)hr);
             VirtualFree(big, 0, MEM_RELEASE);
         }
 

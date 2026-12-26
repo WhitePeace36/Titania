@@ -537,7 +537,6 @@ struct Build {
     std::vector<IRecordInfo *> subs;
     std::vector<RecordInfo *> recs;
     std::vector<ITypeInfo *> refs;
-    size_t fields = 0;
     ~Build()
     {
         while (!vars.empty()) {
@@ -554,7 +553,6 @@ struct Build {
         for (auto &d : done) d.second->Release();
     }
 };
-constexpr size_t MAX_FIELDS = 1u << 20;
 HRESULT make(Build &b, ITypeInfo *ti, IRecordInfo **out, int depth);
 /* the vt a field of type td is stored as; *sub: a nested record's IRecordInfo (sub null: only the vt and size, for
  * array elements, so a hostile library's records of arrays of themselves cost one level each) */
@@ -684,7 +682,6 @@ HRESULT make(Build &b, ITypeInfo *ti, IRecordInfo **out, int depth)
     { tt::AppCall app; ti->ReleaseTypeAttr(a); }
     { tt::AppCall app; ti->AddRef(); }
     r->ti = ti;
-    if ((b.fields += nvars) > MAX_FIELDS) { b.recs.pop_back(); r->Release(); return TYPE_E_CANTLOADLIBRARY; }
     if (tt_probe_com_slots(ti, { 12 }, false)) {
         BSTR doc_name = nullptr;
         HRESULT dhr;

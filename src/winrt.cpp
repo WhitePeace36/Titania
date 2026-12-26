@@ -12,7 +12,9 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/oleaut_decl.h"
+#include <algorithm>
 #include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
 #include <new>
@@ -222,20 +224,31 @@ static WINAPI HRESULT tt_RoRegisterActivationFactories(HSTRING *ids, get_factory
     if (!cookie || !tt_mem_writable(cookie, sizeof *cookie)) return E_POINTER;
     *cookie = nullptr;
     if (!n || !ids || !fns) return E_INVALIDARG;
-    if (n > 65536u || !tt_mem_readable(ids, (size_t)n * sizeof(HSTRING)) || !tt_mem_readable(fns, (size_t)n * sizeof(get_factory_t)))
+    size_t id_bytes = 0, fn_bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(HSTRING), &id_bytes) ||
+        !tt::checked_mul((size_t)n, sizeof(get_factory_t), &fn_bytes) ||
+        !tt_mem_readable(ids, id_bytes) || !tt_mem_readable(fns, fn_bytes))
         return E_INVALIDARG;
-    std::vector<std::u16string> names;
-    std::vector<get_factory_t> fn_copy(n);
-    names.reserve(n);
+    std::unique_ptr<std::u16string[]> names(new (std::nothrow) std::u16string[n]);
+    std::unique_ptr<get_factory_t[]> fn_copy(new (std::nothrow) get_factory_t[n]);
+    std::unique_ptr<uint32_t[]> order(new (std::nothrow) uint32_t[n]);
+    if (!names || !fn_copy || !order) return E_OUTOFMEMORY;
     for (uint32_t i = 0; i < n; i++) {
-        if (!ids[i] || !fns[i] || !tt_code_callable((const void *)fns[i])) return E_INVALIDARG;
+        HSTRING h = nullptr;
+        get_factory_t f = nullptr;
+        if (!tt_peek_copy(&h, &ids[i], sizeof(h)) || !tt_peek_copy(&f, &fns[i], sizeof(f)) ||
+            !h || !f || !tt_code_callable((const void *)f))
+            return E_INVALIDARG;
         uint32_t slen = 0;
-        const WCHAR *sbuf = tt_hstring_buffer(ids[i], &slen);
+        const WCHAR *sbuf = tt_hstring_buffer(h, &slen);
         if (!sbuf || !slen) return E_INVALIDARG;
-        std::u16string nm((const char16_t *)sbuf, slen);
-        for (const auto &prev : names) if (prev == nm) return (HRESULT)0x800401FC; /* CO_E_OBJISREG */
-        names.push_back(std::move(nm));
-        fn_copy[i] = fns[i];
+        names[i].assign((const char16_t *)sbuf, slen);
+        fn_copy[i] = f;
+        order[i] = i;
+    }
+    std::sort(order.get(), order.get() + n, [&](uint32_t a, uint32_t b) { return names[a] < names[b]; });
+    for (uint32_t i = 1; i < n; i++) {
+        if (names[order[i - 1]] == names[order[i]]) return (HRESULT)0x800401FC; /* CO_E_OBJISREG */
     }
     long apt = tt_com_apartment();
     if (apt < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
@@ -246,8 +259,10 @@ static WINAPI HRESULT tt_RoRegisterActivationFactories(HSTRING *ids, get_factory
             registered = new (std::nothrow) std::vector<reg_factory>;
             if (!registered) return E_OUTOFMEMORY;
         }
-        for (uint32_t i = 0; i < n; i++) {
-            for (auto &r : *registered) if (r.name == names[i]) return (HRESULT)0x800401FC;   /* CO_E_OBJISREG: already registered */
+        for (const auto &r : *registered) {
+            uint32_t *it = std::lower_bound(order.get(), order.get() + n, r.name,
+                                            [&](uint32_t idx, const std::u16string &val) { return names[idx] < val; });
+            if (it != order.get() + n && names[*it] == r.name) return (HRESULT)0x800401FC;   /* CO_E_OBJISREG: already registered */
         }
         c = new_cookie();
         for (uint32_t i = 0; i < n; i++) registered->push_back({ std::move(names[i]), fn_copy[i], c, apt });
@@ -490,8 +505,9 @@ static WINAPI HRESULT tt_SetRestrictedErrorInfo(IRestrictedErrorInfo_ *e)
     if (!e) { set_error_slot(nullptr); return S_OK; }
     if (!tt_probe_com_iface(e, 5, true)) return E_INVALIDARG;
     void *ei = nullptr;
+    GUID giid = IID_IErrorInfo_;
     HRESULT qh;
-    { tt::AppCall call; qh = e->QueryInterface(IID_IErrorInfo_, &ei); }
+    { tt::AppCall call; qh = e->QueryInterface(giid, &ei); }
     if (qh == S_OK && ei) {
         tt::UnwindUndo ei_undo(ei, tt_com_safe_release);
         set_error_slot((tt::IUnknown *)ei);
@@ -521,7 +537,8 @@ static WINAPI HRESULT tt_GetRestrictedErrorInfo(IRestrictedErrorInfo_ **out)
     HRESULT hr;
     IRestrictedErrorInfo_ *ri = nullptr;
     tt::UnwindUndo u_undo(u, tt_com_safe_release);
-    { tt::AppCall call; hr = u->QueryInterface(IID_IRestrictedErrorInfo_, (void **)&ri); }
+    GUID giid = IID_IRestrictedErrorInfo_;
+    { tt::AppCall call; hr = u->QueryInterface(giid, (void **)&ri); }
     if (hr != S_OK || !ri) {
         tt_poke(out, (IRestrictedErrorInfo_ *)nullptr);
         set_error_slot(u);

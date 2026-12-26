@@ -126,7 +126,7 @@ constexpr DWORD WDT_INPROC_CALL_   = 0x48746457u;
 constexpr DWORD WDT_INPROC64_CALL_ = 0x50746457u;
 constexpr DWORD MSHCTX_INPROC_     = 3u;
 constexpr DWORD USER_MARSHAL_SIG_  = 0x55535243u; /* 'USRC' */
-constexpr DWORD HSTRING_MAX_CHARS_ = 16u << 20;   /* 16M WCHARs = 32 MiB cap */
+constexpr DWORD HSTRING_MAX_CHARS_ = 0x7FFFFFF0u / sizeof(WCHAR); /* Win11 HSTRING length limit */
 
 /* Matches src/session.cpp's hstr header layout (HSTRING_HEADER is flags..buf: 24B x64 / 20B i386) */
 struct hstr_hdr_ {
@@ -427,10 +427,12 @@ static WINAPI BOOL tt_combase_ndr_find_iface(const ProxyFileInfo_ **list, const 
     GUID target_iid;
     if (!list || !riid || !tt_probe_read_val(riid, &target_iid, &st)) return FALSE;
 
-    constexpr size_t k_max_files = 4096;
-    for (size_t fi = 0; fi < k_max_files; fi++) {
+    for (size_t fi = 0; ; fi++) {
+        size_t off = 0;
+        uintptr_t entry = 0;
+        if (!tt::checked_mul(fi, sizeof(*list), &off) || !tt::checked_add((uintptr_t)list, off, &entry)) break;
         const ProxyFileInfo_ *f = nullptr;
-        if (!tt_probe_read_val(&list[fi], &f, &st) || !f) break;
+        if (!tt_probe_read_val((const ProxyFileInfo_ *const *)entry, &f, &st) || !f) break;
         ProxyFileInfo_ info;
         if (!tt_probe_read_val(f, &info, &st)) return FALSE;
         if (info.pIIDLookupRtn) {

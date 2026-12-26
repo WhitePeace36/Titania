@@ -24,6 +24,8 @@
 #include "util/flock_ns.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "util/guid.h"
 #include "util/io_threads.h"
 #include "util/random.h"
@@ -42,6 +44,7 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <string_view>
 #include <vector>
 extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 
@@ -297,11 +300,15 @@ static inline F api(const char *dll, const char *name)
     return (F)tt_builtin_lookup(dll, name);
 }
 
-static bool probe_u16(LPCWSTR s, std::u16string &out, size_t max_chars = 32768)
+static bool probe_u16(LPCWSTR s, std::u16string &out, size_t max_chars = 0)
 {
     if (!s) return false;
     size_t n = 0;
-    if (!tt_safe_cwcsnlen(s, max_chars, &n) || n >= max_chars) return false;
+    if (max_chars) {
+        if (!tt_safe_cwcsnlen(s, max_chars, &n) || n >= max_chars) return false;
+    } else {
+        if (!tt_peek_len(s, &n)) return false;
+    }
     out.assign((const char16_t *)s, n);
     return true;
 }
@@ -483,19 +490,19 @@ struct JobData {
 static pthread_mutex_t g_jobs_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<std::shared_ptr<JobData>> g_jobs;
 
-static void bits_append_u32(std::vector<uint8_t> &b, uint32_t v)
+static bool bits_append_u32(tt::TryBuf &b, uint32_t v)
 {
-    uint8_t t[4]; tt_wr32_le(t, v); b.insert(b.end(), t, t + 4);
+    uint8_t t[4]; tt_wr32_le(t, v); return b.append(t, 4);
 }
-static void bits_append_u64(std::vector<uint8_t> &b, uint64_t v)
+static bool bits_append_u64(tt::TryBuf &b, uint64_t v)
 {
-    uint8_t t[8]; tt_wr64_le(t, v); b.insert(b.end(), t, t + 8);
+    uint8_t t[8]; tt_wr64_le(t, v); return b.append(t, 8);
 }
-static void bits_append_u16s(std::vector<uint8_t> &b, const std::u16string &s)
+static bool bits_append_u16s(tt::TryBuf &b, const std::u16string &s)
 {
     std::string u8 = tt_u16_to_utf8(s);
-    bits_append_u32(b, (uint32_t)u8.size());
-    b.insert(b.end(), (const uint8_t *)u8.data(), (const uint8_t *)u8.data() + u8.size());
+    if (u8.size() > 0xFFFFFFFFu) return false;
+    return bits_append_u32(b, (uint32_t)u8.size()) && b.append(u8.data(), u8.size());
 }
 static bool bits_take_u32(const uint8_t *&p, const uint8_t *end, uint32_t *out)
 {
@@ -510,7 +517,7 @@ static bool bits_take_u64(const uint8_t *&p, const uint8_t *end, uint64_t *out)
 static bool bits_take_u16s(const uint8_t *&p, const uint8_t *end, std::u16string *out)
 {
     uint32_t len = 0;
-    if (!bits_take_u32(p, end, &len) || len > 1024u * 1024u || (size_t)(end - p) < len) return false;
+    if (!bits_take_u32(p, end, &len) || (size_t)(end - p) < len) return false;
     *out = tt_utf8_to_u16((const char *)p, len);
     p += len;
     return true;
@@ -524,81 +531,81 @@ static const std::string &bits_boot_id()
     return id;
 }
 
-static void bits_serialize_job_locked(const JobData &job, std::vector<uint8_t> &buf)
+static bool bits_serialize_job_locked(const JobData &job, tt::TryBuf &buf)
 {
-    buf.clear();
-    buf.reserve(512);
-    buf.insert(buf.end(), { 'T', 'T', 'B', 'J' });
-    bits_append_u32(buf, 2u); /* version */
-    bits_append_u32(buf, 0u); /* crc32 placeholder at offset 8 */
-    bits_append_u32(buf, job.owner_pid);
+    buf = tt::TryBuf();
     const std::string &bid = bits_boot_id();
-    bits_append_u32(buf, (uint32_t)bid.size());
-    buf.insert(buf.end(), (const uint8_t *)bid.data(), (const uint8_t *)bid.data() + bid.size());
-    bits_append_u32(buf, job.type);
-    bits_append_u32(buf, job.state);
-    bits_append_u32(buf, job.priority);
-    bits_append_u32(buf, job.notify_flags);
-    bits_append_u32(buf, job.min_retry_delay);
-    bits_append_u32(buf, job.no_progress_timeout);
-    bits_append_u32(buf, job.proxy_usage);
-    bits_append_u32(buf, job.acl_flags);
-    bits_append_u32(buf, job.peer_caching_flags);
-    bits_append_u32(buf, job.max_download_time);
-    bits_append_u32(buf, job.cost_flags);
-    buf.insert(buf.end(), (const uint8_t *)&job.notification_clsid, (const uint8_t *)&job.notification_clsid + sizeof(GUID));
-    bits_append_u32(buf, (uint32_t)job.dynamic_content);
-    bits_append_u32(buf, (uint32_t)job.high_performance);
-    bits_append_u64(buf, job.max_download_size);
-    bits_append_u32(buf, job.use_stored_credentials);
-    bits_append_u32(buf, job.min_notification_interval_ms);
-    bits_append_u32(buf, (uint32_t)job.on_demand_mode);
-    bits_append_u32(buf, job.times.CreationTime.dwLowDateTime);
-    bits_append_u32(buf, job.times.CreationTime.dwHighDateTime);
-    bits_append_u32(buf, job.times.ModificationTime.dwLowDateTime);
-    bits_append_u32(buf, job.times.ModificationTime.dwHighDateTime);
-    bits_append_u32(buf, job.times.TransferCompletionTime.dwLowDateTime);
-    bits_append_u32(buf, job.times.TransferCompletionTime.dwHighDateTime);
-    bits_append_u32(buf, (uint32_t)job.error.code);
-    bits_append_u32(buf, job.error.context);
-    bits_append_u32(buf, job.error.transient ? 1u : 0u);
-    bits_append_u32(buf, job.error_count);
     uint32_t err_idx = 0xFFFFFFFFu;
     for (size_t i = 0; i < job.files.size(); i++)
         if (job.files[i] == job.error_file) { err_idx = (uint32_t)i; break; }
-    bits_append_u32(buf, err_idx);
-    bits_append_u64(buf, job.reply_bytes_total);
-    bits_append_u64(buf, job.reply_bytes_transferred);
-    bits_append_u32(buf, (job.reply_ready ? 1u : 0u) | (job.reply_auto ? 2u : 0u));
-    bits_append_u16s(buf, job.display_name);
-    bits_append_u16s(buf, job.description);
-    bits_append_u16s(buf, job.proxy_list);
-    bits_append_u16s(buf, job.proxy_bypass);
-    bits_append_u16s(buf, job.notify_prog);
-    bits_append_u16s(buf, job.notify_params);
-    bits_append_u16s(buf, job.reply_file);
-    bits_append_u16s(buf, job.reply_tmp);
-    bits_append_u32(buf, (uint32_t)job.files.size());
-    for (const auto &f : job.files) {
-        bits_append_u16s(buf, f->remote_url);
-        bits_append_u16s(buf, f->local_name);
-        bits_append_u16s(buf, f->tmp);
-        bits_append_u16s(buf, f->etag);
-        bits_append_u16s(buf, f->date);
-        bits_append_u16s(buf, f->upload_session_id);
-        bits_append_u64(buf, f->bytes_total);
-        bits_append_u64(buf, f->bytes_transferred);
-        bits_append_u32(buf, f->completed ? 1u : 0u);
-        bits_append_u32(buf, (uint32_t)f->ranges.size());
-        for (const auto &r : f->ranges) {
-            bits_append_u64(buf, r.InitialOffset);
-            bits_append_u64(buf, r.Length);
-        }
+    bool ok = buf.append("TTBJ", 4) &&
+              bits_append_u32(buf, 2u) && /* version */
+              bits_append_u32(buf, 0u) && /* crc32 placeholder at offset 8 */
+              bits_append_u32(buf, job.owner_pid) &&
+              bits_append_u32(buf, (uint32_t)bid.size()) &&
+              buf.append(bid.data(), bid.size()) &&
+              bits_append_u32(buf, job.type) &&
+              bits_append_u32(buf, job.state) &&
+              bits_append_u32(buf, job.priority) &&
+              bits_append_u32(buf, job.notify_flags) &&
+              bits_append_u32(buf, job.min_retry_delay) &&
+              bits_append_u32(buf, job.no_progress_timeout) &&
+              bits_append_u32(buf, job.proxy_usage) &&
+              bits_append_u32(buf, job.acl_flags) &&
+              bits_append_u32(buf, job.peer_caching_flags) &&
+              bits_append_u32(buf, job.max_download_time) &&
+              bits_append_u32(buf, job.cost_flags) &&
+              buf.append(&job.notification_clsid, sizeof(GUID)) &&
+              bits_append_u32(buf, (uint32_t)job.dynamic_content) &&
+              bits_append_u32(buf, (uint32_t)job.high_performance) &&
+              bits_append_u64(buf, job.max_download_size) &&
+              bits_append_u32(buf, job.use_stored_credentials) &&
+              bits_append_u32(buf, job.min_notification_interval_ms) &&
+              bits_append_u32(buf, (uint32_t)job.on_demand_mode) &&
+              bits_append_u32(buf, job.times.CreationTime.dwLowDateTime) &&
+              bits_append_u32(buf, job.times.CreationTime.dwHighDateTime) &&
+              bits_append_u32(buf, job.times.ModificationTime.dwLowDateTime) &&
+              bits_append_u32(buf, job.times.ModificationTime.dwHighDateTime) &&
+              bits_append_u32(buf, job.times.TransferCompletionTime.dwLowDateTime) &&
+              bits_append_u32(buf, job.times.TransferCompletionTime.dwHighDateTime) &&
+              bits_append_u32(buf, (uint32_t)job.error.code) &&
+              bits_append_u32(buf, job.error.context) &&
+              bits_append_u32(buf, job.error.transient ? 1u : 0u) &&
+              bits_append_u32(buf, job.error_count) &&
+              bits_append_u32(buf, err_idx) &&
+              bits_append_u64(buf, job.reply_bytes_total) &&
+              bits_append_u64(buf, job.reply_bytes_transferred) &&
+              bits_append_u32(buf, (job.reply_ready ? 1u : 0u) | (job.reply_auto ? 2u : 0u)) &&
+              bits_append_u16s(buf, job.display_name) &&
+              bits_append_u16s(buf, job.description) &&
+              bits_append_u16s(buf, job.proxy_list) &&
+              bits_append_u16s(buf, job.proxy_bypass) &&
+              bits_append_u16s(buf, job.notify_prog) &&
+              bits_append_u16s(buf, job.notify_params) &&
+              bits_append_u16s(buf, job.reply_file) &&
+              bits_append_u16s(buf, job.reply_tmp) &&
+              (job.files.size() <= 0xFFFFFFFFu) &&
+              bits_append_u32(buf, (uint32_t)job.files.size());
+    for (size_t i = 0; ok && i < job.files.size(); i++) {
+        const auto &f = job.files[i];
+        ok = bits_append_u16s(buf, f->remote_url) &&
+             bits_append_u16s(buf, f->local_name) &&
+             bits_append_u16s(buf, f->tmp) &&
+             bits_append_u16s(buf, f->etag) &&
+             bits_append_u16s(buf, f->date) &&
+             bits_append_u16s(buf, f->upload_session_id) &&
+             bits_append_u64(buf, f->bytes_total) &&
+             bits_append_u64(buf, f->bytes_transferred) &&
+             bits_append_u32(buf, f->completed ? 1u : 0u) &&
+             bits_append_u32(buf, (uint32_t)f->ranges.size());
+        for (size_t r = 0; ok && r < f->ranges.size(); r++)
+            ok = bits_append_u64(buf, f->ranges[r].InitialOffset) && bits_append_u64(buf, f->ranges[r].Length);
     }
     /* Optional trailing revision preserves existing v2 header offsets. */
-    bits_append_u64(buf, job.rev);
-    uint32_t crc = tt_crc32(buf.data() + 12, buf.size() - 12);
-    tt_wr32_le(buf.data() + 8, crc);
+    if (!ok || !bits_append_u64(buf, job.rev) || buf.size() < 12) return false;
+    uint32_t crc = tt_crc32(reinterpret_cast<const uint8_t *>(buf.data()) + 12, buf.size() - 12);
+    tt_wr32_le(const_cast<uint8_t *>(reinterpret_cast<const uint8_t *>(buf.data())) + 8, crc);
+    return true;
 }
 
 static void bits_set_stat_locked(JobData &job, const struct stat &st)
@@ -668,7 +675,7 @@ static void bits_merge_from_disk_locked(JobData &dst, const JobData &src, bool k
     }
 }
 
-static bool bits_write_job_file_locked(const std::string &dir, const GUID &id, const std::vector<uint8_t> &buf,
+static bool bits_write_job_file_locked(const std::string &dir, const GUID &id, const tt::TryBuf &buf,
                                        struct stat *out_st = nullptr)
 {
     static uint64_t tmp_seq = 0;
@@ -710,7 +717,7 @@ static bool bits_persist_job_data(JobData &job, bool claim_owner)
     JobData disk;
     bool disk_owner_dead = false, disk_missing = false;
     bool has_disk = bits_read_job_file(final_p, id, disk, &disk_owner_dead, &disk_missing);
-    std::vector<uint8_t> buf;
+    tt::TryBuf buf;
     JobData staged;
     uint64_t next_rev = 0;
     bool merged_disk = false;
@@ -733,7 +740,7 @@ static bool bits_persist_job_data(JobData &job, bool claim_owner)
                 staged.owner_pid = my_pid;
             next_rev = std::max<uint64_t>(staged.rev, has_disk ? disk.rev : 0) + 1u;
             staged.rev = next_rev;
-            bits_serialize_job_locked(staged, buf);
+            if (!bits_serialize_job_locked(staged, buf)) return false;
         }
     }
     if (terminal)
@@ -772,7 +779,7 @@ static HRESULT bits_mutate_job(JobData &job, Fn &&fn, bool claim_owner = false)
         std::string final_p = dir + "/" + tt_guid_format_a(id, false, false) + ".job";
         has_disk = bits_read_job_file(final_p, id, disk, &disk_owner_dead, &disk_missing);
     }
-    std::vector<uint8_t> buf;
+    tt::TryBuf buf;
     JobData staged;
     uint64_t next_rev = 0;
     HRESULT hr = S_OK;
@@ -812,7 +819,7 @@ static HRESULT bits_mutate_job(JobData &job, Fn &&fn, bool claim_owner = false)
             }
             return hr;
         }
-        bits_serialize_job_locked(staged, buf);
+        if (!bits_serialize_job_locked(staged, buf)) return E_OUTOFMEMORY;
     }
     struct stat st{};
     if (!bits_write_job_file_locked(dir, id, buf, &st)) return E_FAIL;
@@ -898,32 +905,23 @@ static bool bits_read_job_file(const std::string &full, const GUID &id, JobData 
         if (missing_out && errno == ENOENT) *missing_out = true;
         return false;
     }
-    constexpr size_t kMaxJobBytes = 4u * 1024u * 1024u;
-    if (st.st_size <= 0 || (uint64_t)st.st_size > kMaxJobBytes) { close(fd); return false; }
-    std::vector<uint8_t> content;
-    content.reserve((size_t)st.st_size);
-    uint8_t chunk[8192];
+    if (st.st_size <= 0) { close(fd); return false; }
+    tt::TryBuf content;
+    uint8_t chunk[65536];
     for (;;) {
-        size_t room = kMaxJobBytes - content.size();
-        if (room == 0) {
-            uint8_t extra;
-            ssize_t r = tt_read_some_fd(fd, &extra, 1);
-            if (r != 0) { close(fd); return false; }
-            break;
-        }
-        ssize_t r = tt_read_some_fd(fd, chunk, room < sizeof(chunk) ? room : sizeof(chunk));
+        ssize_t r = tt_read_some_fd(fd, chunk, sizeof(chunk));
         if (r < 0) { close(fd); return false; }
         if (r == 0) break;
-        content.insert(content.end(), chunk, chunk + r);
+        if (!content.append(chunk, (size_t)r)) { close(fd); return false; }
     }
     close(fd);
-    if (content.empty()) return false;
+    if (!content.size()) return false;
     /* Stamp the exact fstat of the fd we read (no stat-after-read TOCTOU), for both v2 and v1. */
     bits_set_stat_locked(out, st);
     out.ever_persisted = true;
     if (content.size() >= 12 && memcmp(content.data(), "TTBJ", 4) == 0) {
-        const uint8_t *p = (const uint8_t *)content.data() + 4;
-        const uint8_t *end = (const uint8_t *)content.data() + content.size();
+        const uint8_t *p = reinterpret_cast<const uint8_t *>(content.data()) + 4;
+        const uint8_t *end = reinterpret_cast<const uint8_t *>(content.data()) + content.size();
         uint32_t ver = 0, crc = 0;
         if (!bits_take_u32(p, end, &ver) || ver != 2u || !bits_take_u32(p, end, &crc)) return false;
         if (tt_crc32(p, (size_t)(end - p)) != crc) return false;
@@ -970,9 +968,9 @@ static bool bits_read_job_file(const std::string &full, const GUID &id, JobData 
             !bits_take_u16s(p, end, &out.proxy_list) || !bits_take_u16s(p, end, &out.proxy_bypass) ||
             !bits_take_u16s(p, end, &out.notify_prog) || !bits_take_u16s(p, end, &out.notify_params) ||
             !bits_take_u16s(p, end, &out.reply_file) || !bits_take_u16s(p, end, &out.reply_tmp)) return false;
-        if (!bits_take_u32(p, end, &nf) || nf > 4096) return false;
+        /* Minimum wire bytes per serialized FileData entry: 6*4B string lengths + 2*8B sizes + 2*4B flags/nr = 48B */
+        if (!bits_take_u32(p, end, &nf) || (uint64_t)nf > (uint64_t)(end - p) / 48ull) return false;
         out.files.clear();
-        out.files.reserve(nf);
         for (uint32_t i = 0; i < nf; i++) {
             auto f = tt::try_make_shared<FileData>();
             if (!f) return false;
@@ -996,12 +994,12 @@ static bool bits_read_job_file(const std::string &full, const GUID &id, JobData 
         return p == end;
     }
     /* Legacy v1 fallback: "<type>\n<display_name>" */
-    std::string legacy((const char *)content.data(), content.size());
+    std::string_view legacy(content.data(), content.size());
     size_t nl = legacy.find('\n');
     DWORD ty = 0;
-    std::string nm;
-    if (nl != std::string::npos) {
-        std::string ty_s = legacy.substr(0, nl);
+    std::string_view nm;
+    if (nl != std::string_view::npos) {
+        std::string ty_s(legacy.substr(0, nl));
         char *ep = nullptr;
         unsigned long v = strtoul(ty_s.c_str(), &ep, 10);
         if (ty_s.empty() || !ep || *ep != '\0' || v > 2ul) return false;
@@ -1012,7 +1010,7 @@ static bool bits_read_job_file(const std::string &full, const GUID &id, JobData 
     }
     out.id = id;
     out.type = ty;
-    out.display_name = tt_utf8_to_u16(nm);
+    out.display_name = tt_utf8_to_u16(nm.data(), nm.size());
     return true;
 }
 
@@ -1258,14 +1256,12 @@ public:
         return qi(*p, out, { &IID_IBackgroundCopyJob_, &IID_IBackgroundCopyJob2_, &IID_IBackgroundCopyJob3_,
                              &IID_IBackgroundCopyJob4_, &IID_IBackgroundCopyJob5_ });
     }
-    static constexpr ULONG kMaxBitsFileSet_ = 65536u;
     HRESULT WINAPI AddFileSet(ULONG cFileCount, BG_FILE_INFO_ *pFileSet) override
     {
         if (cFileCount == 0) return S_OK;
         size_t bytes = 0;
         if (!pFileSet || !tt::checked_mul((size_t)cFileCount, sizeof(*pFileSet), &bytes) || !tt_mem_readable(pFileSet, bytes))
             return E_INVALIDARG;
-        if (cFileCount > kMaxBitsFileSet_) return E_OUTOFMEMORY;
         struct Entry { std::u16string remote, local; };
         std::unique_ptr<Entry[]> entries(new (std::nothrow) Entry[cFileCount]);
         if (!entries) return E_OUTOFMEMORY;
@@ -1277,18 +1273,19 @@ public:
                 return E_INVALIDARG;
         }
         return bits_mutate_job(*data_, [&](JobData &j) -> HRESULT {
-            if (j.files.size() > kMaxBitsFileSet_ || cFileCount > kMaxBitsFileSet_ - j.files.size())
+            size_t total_files = 0;
+            if (!tt::checked_add(j.files.size(), (size_t)cFileCount, &total_files) || total_files > 0xFFFFFFFFu)
                 return E_OUTOFMEMORY;
-            std::vector<std::shared_ptr<FileData>> added;
-            added.reserve(cFileCount);
+            std::unique_ptr<std::shared_ptr<FileData>[]> added(new (std::nothrow) std::shared_ptr<FileData>[cFileCount]);
+            if (!added) return E_OUTOFMEMORY;
             for (ULONG i = 0; i < cFileCount; i++) {
                 auto f = tt::try_make_shared<FileData>();
                 if (!f) return E_OUTOFMEMORY;
                 f->remote_url = entries[i].remote;
                 f->local_name = entries[i].local;
-                added.push_back(std::move(f));
+                added[i] = std::move(f);
             }
-            for (auto &f : added) j.files.push_back(std::move(f));
+            for (ULONG i = 0; i < cFileCount; i++) j.files.push_back(std::move(added[i]));
             return S_OK;
         });
     }
@@ -2725,8 +2722,9 @@ static HRESULT WINAPI call_interface(void *p)
     IBackgroundCopyCallback_ *cb = nullptr;
     HRESULT hr = E_NOINTERFACE;
     if (pin->iface && tt_probe_com_slots(pin->iface->p, { 0 }, false)) {
+        GUID giid = IID_IBackgroundCopyCallback_;
         tt::AppCall app;
-        hr = pin->iface->p->QueryInterface(IID_IBackgroundCopyCallback_, (void **)&cb);
+        hr = pin->iface->p->QueryInterface(giid, (void **)&cb);
     }
     if (hr >= 0 && !tt_probe_com_iface(cb, 6, true)) hr = E_NOINTERFACE;
     if (hr >= 0) {
@@ -3158,8 +3156,8 @@ static std::vector<std::shared_ptr<JobData>> snapshot_all_jobs()
             fresh.owner_pid = my_pid;
             fresh.state = BG_JOB_STATE_QUEUED_;
             fresh.rev++;
-            std::vector<uint8_t> buf;
-            bits_serialize_job_locked(fresh, buf);
+            tt::TryBuf buf;
+            if (!bits_serialize_job_locked(fresh, buf)) continue;
             struct stat st{};
             if (!bits_write_job_file_locked(dir, id, buf, &st)) continue;
             bits_set_stat_locked(fresh, st);

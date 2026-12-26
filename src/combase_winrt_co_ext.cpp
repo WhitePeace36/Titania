@@ -37,6 +37,8 @@
 #include "util/com_box.h"
 #include "util/oleaut_decl.h"
 #include "util/win_id.h"
+#include "util/fd_io.h"
+#include "util/try_alloc.h"
 #include "oaidl.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -1224,9 +1226,10 @@ bool same_com_identity(tt::IUnknown *a, tt::IUnknown *b)
     void *ia = nullptr, *ib = nullptr;
     HRESULT ha, hb;
     tt::CallRefs refs;
-    { tt::AppCall app; ha = a->QueryInterface(IID_IUnknown, &ia); }
+    GUID giid_unk = IID_IUnknown;
+    { tt::AppCall app; ha = a->QueryInterface(giid_unk, &ia); }
     if (ha >= 0 && probe_com_obj(ia)) refs.hold(ia, [](void *p) { tt_com_safe_release(p); });
-    { tt::AppCall app; hb = b->QueryInterface(IID_IUnknown, &ib); }
+    { tt::AppCall app; hb = b->QueryInterface(giid_unk, &ib); }
     if (hb >= 0 && probe_com_obj(ib)) refs.hold(ib, [](void *p) { tt_com_safe_release(p); });
     return (ha >= 0 && hb >= 0 && ia == ib);
 }
@@ -1994,8 +1997,9 @@ static WINAPI HRESULT tt_CoCancelCall(DWORD dwThreadId, ULONG ulTimeout)
     tt::CallRefs refs;
     refs.hold(obj, [](void *p) { tt_com_safe_release(p); });
     ICancelMethodCalls_ *cmc = nullptr;
+    GUID giid_cmc = IID_ICancelMethodCalls_;
     HRESULT hr;
-    { tt::AppCall app; hr = obj->QueryInterface(IID_ICancelMethodCalls_, (void **)&cmc); }
+    { tt::AppCall app; hr = obj->QueryInterface(giid_cmc, (void **)&cmc); }
     refs.undo(obj);
     if (hr >= 0 && tt_probe_com_iface(cmc, 3, true))
         refs.hold(cmc, [](void *p) { tt_com_safe_release(p); });
@@ -2028,8 +2032,9 @@ static WINAPI HRESULT tt_CoTestCancel(void)
         tt::CallRefs refs;
         refs.hold(obj, [](void *p) { tt_com_safe_release(p); });
         ICancelMethodCalls_ *cmc = nullptr;
+        GUID giid_cmc = IID_ICancelMethodCalls_;
         HRESULT hr;
-        { tt::AppCall app; hr = obj->QueryInterface(IID_ICancelMethodCalls_, (void **)&cmc); }
+        { tt::AppCall app; hr = obj->QueryInterface(giid_cmc, (void **)&cmc); }
         refs.undo(obj);
         if (hr >= 0 && tt_probe_com_iface(cmc, 3, true))
             refs.hold(cmc, [](void *p) { tt_com_safe_release(p); });
@@ -2422,16 +2427,15 @@ static HRESULT read_pe_machine(const WCHAR *pwszFile, USHORT *pMachine)
     struct stat fst{};
     if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) { close(fd); return HR_ERROR_BAD_EXE_FORMAT_; }
     BYTE dos[64] = {};
-    ssize_t r;
-    do { r = pread(fd, dos, sizeof(dos), 0); } while (r < 0 && errno == EINTR);
-    if (r != (ssize_t)sizeof(dos) || dos[0] != 'M' || dos[1] != 'Z') { close(fd); return HR_ERROR_BAD_EXE_FORMAT_; }
+    if (!tt_pread_all(fd, dos, sizeof(dos), 0) || dos[0] != 'M' || dos[1] != 'Z') { close(fd); return HR_ERROR_BAD_EXE_FORMAT_; }
     uint32_t pe_off = 0;
     memcpy(&pe_off, dos + 60, sizeof(pe_off));
-    if (pe_off > 0x10000000u) { close(fd); return HR_ERROR_BAD_EXE_FORMAT_; }
+    /* PE spec IMAGE_DOS_HEADER::e_lfanew is a signed 32-bit LONG */
+    if ((int32_t)pe_off < 0) { close(fd); return HR_ERROR_BAD_EXE_FORMAT_; }
     BYTE pe_hdr[6] = {};
-    do { r = pread(fd, pe_hdr, sizeof(pe_hdr), (off_t)pe_off); } while (r < 0 && errno == EINTR);
+    bool pe_ok = tt_pread_all(fd, pe_hdr, sizeof(pe_hdr), (uint64_t)pe_off);
     close(fd);
-    if (r != (ssize_t)sizeof(pe_hdr) || pe_hdr[0] != 'P' || pe_hdr[1] != 'E' || pe_hdr[2] != 0 || pe_hdr[3] != 0)
+    if (!pe_ok || pe_hdr[0] != 'P' || pe_hdr[1] != 'E' || pe_hdr[2] != 0 || pe_hdr[3] != 0)
         return HR_ERROR_BAD_EXE_FORMAT_;
     memcpy(pMachine, pe_hdr + 4, sizeof(USHORT));
     return S_OK;
@@ -3017,9 +3021,9 @@ namespace {
 struct ConsoleHandleReg_ { ULONG_PTR cookie; HANDLE hIn, hOut, hErr; };
 struct RacTokenReg_ { uint64_t cookie; HANDLE token; };
 pthread_mutex_t g_cb26_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<ConsoleHandleReg_> g_console_regs;
-std::vector<void *> g_devcat_regs;
-std::vector<RacTokenReg_> g_rac_regs;
+tt::TryBuf g_console_regs;
+tt::TryBuf g_devcat_regs;
+tt::TryBuf g_rac_regs;
 uint64_t g_cb26_seq = 1;
 thread_local int g_tls_outgoing_call_state = 0;
 }
@@ -3031,11 +3035,11 @@ static WINAPI HRESULT tt_CoRegisterConsoleHandles(HANDLE hStdIn, HANDLE hStdOut,
     *pdwCookie = 0;
     ULONG_PTR c = (ULONG_PTR)__atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
     if (!c) c = (ULONG_PTR)__atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
+    ConsoleHandleReg_ rec{ c, hStdIn, hStdOut, hStdErr };
     pthread_mutex_lock(&g_cb26_lock);
-    if (g_console_regs.size() < 4096) g_console_regs.push_back({ c, hStdIn, hStdOut, hStdErr });
-    else c = 0;
+    bool ok = g_console_regs.append(&rec, sizeof(rec));
     pthread_mutex_unlock(&g_cb26_lock);
-    if (!c) return E_OUTOFMEMORY;
+    if (!ok) return E_OUTOFMEMORY;
     *pdwCookie = c;
     return S_OK;
 }
@@ -3044,8 +3048,15 @@ static WINAPI HRESULT tt_CoRevokeConsoleHandles(ULONG_PTR dwCookie)
     if (!dwCookie) return E_INVALIDARG;
     bool found = false;
     pthread_mutex_lock(&g_cb26_lock);
-    for (size_t i = 0; i < g_console_regs.size(); i++) {
-        if (g_console_regs[i].cookie == dwCookie) { g_console_regs.erase(g_console_regs.begin() + (long)i); found = true; break; }
+    size_t n = g_console_regs.size() / sizeof(ConsoleHandleReg_);
+    auto *p = const_cast<ConsoleHandleReg_ *>(reinterpret_cast<const ConsoleHandleReg_ *>(g_console_regs.data()));
+    for (size_t i = 0; i < n; i++) {
+        if (p[i].cookie == dwCookie) {
+            if (i != 0) p[i] = p[0];
+            g_console_regs.drop_front(sizeof(ConsoleHandleReg_));
+            found = true;
+            break;
+        }
     }
     pthread_mutex_unlock(&g_cb26_lock);
     return found ? S_OK : E_INVALIDARG;
@@ -3060,10 +3071,9 @@ static WINAPI HRESULT tt_CoRegisterDeviceCatalog(const WCHAR *deviceInstanceId, 
     void *tok = (void *)(uintptr_t)__atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
     if (!tok) tok = (void *)(uintptr_t)__atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_cb26_lock);
-    if (g_devcat_regs.size() < 4096) g_devcat_regs.push_back(tok);
-    else tok = nullptr;
+    bool ok = g_devcat_regs.append(&tok, sizeof(tok));
     pthread_mutex_unlock(&g_cb26_lock);
-    if (!tok) return E_OUTOFMEMORY;
+    if (!ok) return E_OUTOFMEMORY;
     *cookie = tok;
     return S_OK;
 }
@@ -3072,8 +3082,15 @@ static WINAPI HRESULT tt_CoRevokeDeviceCatalog(void *cookie)
     if (!cookie) return E_INVALIDARG;
     bool found = false;
     pthread_mutex_lock(&g_cb26_lock);
-    for (size_t i = 0; i < g_devcat_regs.size(); i++) {
-        if (g_devcat_regs[i] == cookie) { g_devcat_regs.erase(g_devcat_regs.begin() + (long)i); found = true; break; }
+    size_t n = g_devcat_regs.size() / sizeof(void *);
+    auto *p = const_cast<void **>(reinterpret_cast<void *const *>(g_devcat_regs.data()));
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] == cookie) {
+            if (i != 0) p[i] = p[0];
+            g_devcat_regs.drop_front(sizeof(void *));
+            found = true;
+            break;
+        }
     }
     pthread_mutex_unlock(&g_cb26_lock);
     return found ? S_OK : E_INVALIDARG;
@@ -3086,11 +3103,11 @@ static WINAPI HRESULT tt_CoRegisterRacActivationToken(HANDLE hToken, uint64_t *p
     if (!hToken) return E_INVALIDARG;
     uint64_t c = __atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
     if (!c) c = __atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
+    RacTokenReg_ rec{ c, hToken };
     pthread_mutex_lock(&g_cb26_lock);
-    if (g_rac_regs.size() < 4096) g_rac_regs.push_back({ c, hToken });
-    else c = 0;
+    bool ok = g_rac_regs.append(&rec, sizeof(rec));
     pthread_mutex_unlock(&g_cb26_lock);
-    if (!c) return E_OUTOFMEMORY;
+    if (!ok) return E_OUTOFMEMORY;
     *pCookie = c;
     return S_OK;
 }
@@ -3099,8 +3116,15 @@ static WINAPI HRESULT tt_CoRevokeRacActivationToken(uint64_t cookie)
     if (!cookie) return E_INVALIDARG;
     bool found = false;
     pthread_mutex_lock(&g_cb26_lock);
-    for (size_t i = 0; i < g_rac_regs.size(); i++) {
-        if (g_rac_regs[i].cookie == cookie) { g_rac_regs.erase(g_rac_regs.begin() + (long)i); found = true; break; }
+    size_t n = g_rac_regs.size() / sizeof(RacTokenReg_);
+    auto *p = const_cast<RacTokenReg_ *>(reinterpret_cast<const RacTokenReg_ *>(g_rac_regs.data()));
+    for (size_t i = 0; i < n; i++) {
+        if (p[i].cookie == cookie) {
+            if (i != 0) p[i] = p[0];
+            g_rac_regs.drop_front(sizeof(RacTokenReg_));
+            found = true;
+            break;
+        }
     }
     pthread_mutex_unlock(&g_cb26_lock);
     return found ? S_OK : E_INVALIDARG;

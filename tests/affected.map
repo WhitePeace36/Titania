@@ -16261,3 +16261,15 @@ src/shlwapi_stream.cpp               ^test_alim_w32a_1440\b
 src/wlanapi.cpp                      ^test_alim_w32a_1440\b
 src/xps.cpp                          ^test_alim_w32a_1440\b
 src/wmvcore.cpp                      ^test_alim_w32a_1440\b
+# test_h18_oleiid_1440: Bug Hunt 18 H18E-3 stack IIDs + H18E-12 OLE/COM/WinRT/BITS artificial limits
+src/combase_winrt_co_ext.cpp         ^test_h18_oleiid_1440\b
+src/marshal.cpp                      ^test_h18_oleiid_1440\b
+src/ole32_oleobj.cpp                 ^test_h18_oleiid_1440\b
+src/oleaut32.cpp                     ^test_h18_oleiid_1440\b
+src/oleaut32_record.cpp              ^test_h18_oleiid_1440\b
+src/oleaut32_typelib.cpp             ^test_h18_oleiid_1440\b
+src/qmgr.cpp                         ^test_h18_oleiid_1440\b
+src/winrt.cpp                        ^test_h18_oleiid_1440\b
+src/combase_proxy_ext.cpp            ^test_h18_oleiid_1440\b
+src/util/com_identity.h              ^test_h18_oleiid_1440\b
+tests/test_h18_oleiid_1440.c         ^test_h18_oleiid_1440\b

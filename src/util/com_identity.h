@@ -15,8 +15,9 @@ inline IUnknown *com_identity(IUnknown *p)
 {
     if (!p || !tt_probe_com_slots(p, { 0 }, false)) return nullptr;
     IUnknown *id = nullptr;
+    GUID giid = IID_IUnknown;
     HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = p->QueryInterface(IID_IUnknown, (void **)&id); }
+    { tt::AppCall app; hr = p->QueryInterface(giid, (void **)&id); }
     if (hr < 0 || !id) return nullptr;
     tt::com_release_safe(id);
     return id;

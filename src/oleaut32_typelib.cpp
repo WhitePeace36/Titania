@@ -29,10 +29,13 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
 #include <sys/stat.h>
 #include <deque>
+#include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -110,7 +113,7 @@ struct Lib {
     std::deque<TYPEDESC> tds;                  /* type descriptions (stable addresses) */
     std::deque<std::vector<uint8_t>> blobs;    /* ARRAYDESCs */
     std::deque<std::basic_string<WCHAR>> strs;
-    std::vector<uint8_t> d;                    /* the file: import tables, custom data */
+    tt::TryBuf d;                              /* the file: import tables, custom data */
     int32_t seg_off[15]{}, seg_len[15]{};
 };
 
@@ -120,15 +123,18 @@ enum { S_TYPEINFO, S_IMPINFO, S_IMPFILES, S_REFTAB, S_GUIDHASH, S_GUID, S_NAMEHA
 struct Reader {
     Lib &L;
     bool bad = false;
+    bool oom = false;
     /* parsed type descriptions by offset / 8 (review 110-2 F7: one lookup each, not a scan): the copy, how many
      * levels it has below it (counted against MAX_DEPTH wherever it is reused), 0 unseen / 1 being read / 2 read */
     struct Memo { TYPEDESC *td; uint8_t state, height; };
-    std::vector<Memo> memo;
+    std::unique_ptr<Memo[]> memo;
+    size_t memo_len = 0;
     explicit Reader(Lib &l) : L(l) {}
+    const uint8_t *bytes() const { return reinterpret_cast<const uint8_t *>(L.d.data()); }
     size_t n() const { return L.d.size(); }
     bool in(int64_t off, int64_t len) const { return off >= 0 && len >= 0 && (uint64_t)off <= n() && (uint64_t)len <= n() - (uint64_t)off; }
-    int32_t i32(size_t off) const { int32_t v = 0; if (in((int64_t)off, 4)) memcpy(&v, &L.d[off], 4); return v; }
-    uint16_t u16(size_t off) const { uint16_t v = 0; if (in((int64_t)off, 2)) memcpy(&v, &L.d[off], 2); return v; }
+    int32_t i32(size_t off) const { int32_t v = 0; if (in((int64_t)off, 4)) memcpy(&v, bytes() + off, 4); return v; }
+    uint16_t u16(size_t off) const { uint16_t v = 0; if (in((int64_t)off, 2)) memcpy(&v, bytes() + off, 2); return v; }
     /* off..off+len inside segment s */
     bool seg(int s, int64_t off, int64_t len) const
     {
@@ -159,10 +165,10 @@ struct Reader {
         if (off == -1) return nullptr;
         if (!seg(S_NAME, off, 12)) { bad = true; return nullptr; }
         size_t at = (size_t)L.seg_off[S_NAME] + (size_t)off;
-        size_t len = L.d[at + 8];
+        size_t len = bytes()[at + 8];
         if (!seg(S_NAME, (int64_t)off + 12, (int64_t)len)) { bad = true; return nullptr; }
         last_hash = u16(at + 10);
-        return keep((const char *)(L.d.data() + at + 12), len);
+        return keep((const char *)(bytes() + at + 12), len);
     }
     const WCHAR *string(int32_t off)
     {
@@ -170,12 +176,12 @@ struct Reader {
         if (!seg(S_STRING, off, 2)) { bad = true; return nullptr; }
         size_t at = (size_t)L.seg_off[S_STRING] + (size_t)off, len = u16(at);
         if (!seg(S_STRING, (int64_t)off + 2, (int64_t)len)) { bad = true; return nullptr; }
-        return keep((const char *)(L.d.data() + at + 2), len);
+        return keep((const char *)(bytes() + at + 2), len);
     }
     bool guid(int32_t off, GUID *g) const
     {
         if (!seg(S_GUID, off, 16)) return false;
-        memcpy(g, &L.d[(size_t)L.seg_off[S_GUID] + (size_t)off], 16);
+        memcpy(g, bytes() + (size_t)L.seg_off[S_GUID] + (size_t)off, 16);
         return true;
     }
     TYPEDESC *keep_td(const TYPEDESC &t) { L.tds.push_back(t); return &L.tds.back(); }
@@ -190,8 +196,14 @@ struct Reader {
             return true;
         }
         if (depth > MAX_DEPTH || v % 8 || !seg(S_TYPEDESC, v, 8)) return false;
-        if (memo.empty()) memo.resize((size_t)L.seg_len[S_TYPEDESC] / 8 + 1, Memo{ nullptr, 0, 0 });
+        if (!memo) {
+            size_t cnt = (size_t)L.seg_len[S_TYPEDESC] / 8 + 1;
+            memo.reset(new (std::nothrow) Memo[cnt]());
+            if (!memo) { oom = true; return false; }
+            memo_len = cnt;
+        }
         size_t mi = (size_t)v / 8, at = (size_t)L.seg_off[S_TYPEDESC] + (size_t)v;
+        if (mi >= memo_len) return false;
         if (memo[mi].state == 1) return false;   /* a cycle: broken */
         if (memo[mi].state == 2) {
             /* too deep where it is used again: height is how far below it its deepest description lies, exactly
@@ -274,7 +286,7 @@ struct Reader {
             if (len < 0) return true;   /* a NULL string */
             if (!seg(S_CUSTDATA, (int64_t)v + 6, len)) return false;
             /* converted here, not kept: value() also runs on a shared library from any thread (review 110-2 F8) */
-            std::basic_string<WCHAR> w = widen((const char *)(L.d.data() + at + 6), (size_t)len);
+            std::basic_string<WCHAR> w = widen((const char *)(bytes() + at + 6), (size_t)len);
             out->bstrVal = tt_SysAllocStringLen(w.c_str(), (UINT)tt_wcslen(w.c_str()));
             return true;
         }
@@ -282,7 +294,7 @@ struct Reader {
         }
         if (!seg(S_CUSTDATA, (int64_t)v + 2, sz)) return false;
         out->vt = vt;
-        if (sz) memcpy(&out->llVal, &L.d[at + 2], (size_t)sz);
+        if (sz) memcpy(&out->llVal, bytes() + at + 2, (size_t)sz);
         return true;
     }
     bool type(int idx, Type &t);
@@ -444,36 +456,45 @@ bool Reader::parse()
 }
 
 /* ------------------------------------------------------------------ files */
-/* the largest real type libraries (Office, VB) are a few MB; the cap also bounds the TYPEDESC memo (2x its segment),
- * so a crafted huge library fails with TYPE_E_CANTLOADLIBRARY instead of aborting an i386 process on bad_alloc */
-constexpr size_t MAX_TLB_BYTES = 32u << 20;
-HRESULT read_file(const WCHAR *path, std::vector<uint8_t> &out)
+HRESULT read_file(const WCHAR *path, tt::TryBuf &out)
 {
+    out = tt::TryBuf();
     char *u = tt_w2u(path, -1);
     char *unix_path = u ? tt_win_to_unix(u) : nullptr;
     free(u);
     if (!unix_path) return TYPE_E_CANTLOADLIBRARY;
-    bool ok = tt_read_regular_file(unix_path, out, MAX_TLB_BYTES) && !out.empty();
+    struct stat st{};
+    int fd = tt_open_regular_ro(unix_path, &st, false);
     free(unix_path);
-    return ok ? S_OK : TYPE_E_CANTLOADLIBRARY;
+    if (fd < 0) return TYPE_E_CANTLOADLIBRARY;
+    uint8_t chunk[65536];
+    for (;;) {
+        ssize_t r = tt_read_some_fd(fd, chunk, sizeof(chunk));
+        if (r < 0) { close(fd); out = tt::TryBuf(); return TYPE_E_CANTLOADLIBRARY; }
+        if (r == 0) break;
+        if (!out.append(chunk, (size_t)r)) { close(fd); out = tt::TryBuf(); return E_OUTOFMEMORY; }
+    }
+    close(fd);
+    return out.size() ? S_OK : TYPE_E_CANTLOADLIBRARY;
 }
 /* the TYPELIB resource res of a PE file */
-HRESULT read_resource(const WCHAR *path, int res, std::vector<uint8_t> &out)
+HRESULT read_resource(const WCHAR *path, int res, tt::TryBuf &out)
 {
     typedef HMODULE (WINAPI *ll_t)(const WCHAR *, HANDLE, DWORD);
     HMODULE m = fn<ll_t>("kernel32", "LoadLibraryExW")(path, nullptr, 0x22 /* AS_DATAFILE | AS_IMAGE_RESOURCE */);
-    out.clear();
+    out = tt::TryBuf();
     if (!m) return TYPE_E_CANTLOADLIBRARY;
     static const WCHAR type[] = { 'T', 'Y', 'P', 'E', 'L', 'I', 'B', 0 };
     void *r = fn<void *(WINAPI *)(HMODULE, const WCHAR *, const WCHAR *)>("kernel32", "FindResourceW")(m, (const WCHAR *)(uintptr_t)res, type);
+    HRESULT hr = TYPE_E_CANTLOADLIBRARY;
     if (r) {
         DWORD sz = fn<DWORD (WINAPI *)(HMODULE, void *)>("kernel32", "SizeofResource")(m, r);
         void *h = fn<void *(WINAPI *)(HMODULE, void *)>("kernel32", "LoadResource")(m, r);
         const uint8_t *p = (const uint8_t *)fn<void *(WINAPI *)(void *)>("kernel32", "LockResource")(h);
-        if (p && sz && sz <= MAX_TLB_BYTES) out.assign(p, p + sz);
+        if (p && sz) hr = out.append(p, sz) ? S_OK : E_OUTOFMEMORY;
     }
     fn<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary")(m);
-    return out.empty() ? TYPE_E_CANTLOADLIBRARY : S_OK;
+    return hr;
 }
 } // namespace
 
@@ -2068,12 +2089,13 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
     if (ti->kind == TKIND_DISPATCH || f->funckind == FUNC_DISPATCH) {   /* a dispinterface: through the object's IDispatch */
         if (!inst || !tt_probe_com_iface(inst, 3, true)) return DISP_E_MEMBERNOTFOUND;
         IDispatch *d = nullptr;
+        GUID giid_disp = IID_IDispatch_;
         HRESULT qhr;
-        { tt::AppCall app; qhr = ((tt::IUnknown *)inst)->QueryInterface(IID_IDispatch_, (void **)&d); }
+        { tt::AppCall app; qhr = ((tt::IUnknown *)inst)->QueryInterface(giid_disp, (void **)&d); }
         if (qhr < 0 || !d) return DISP_E_MEMBERNOTFOUND;
         tt::UnwindUndo d_undo(static_cast<void *>(d), tlb_com_rel);
         if (!tt_probe_com_iface(d, 7, true)) { d_undo.end(); tt::com_release_safe(d); return E_INVALIDARG; }
-        static const GUID null_iid{};
+        GUID null_iid{};
         HRESULT hr;
         { tt::AppCall app; hr = d->Invoke(id, null_iid, 0, wflags, dp, res, ei, argerr); }
         d_undo.end();
@@ -2116,8 +2138,9 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
                 obj.punkVal = nullptr; obj.vt = VT_EMPTY;
                 if (tt_probe_com_iface(unk, 3, true)) {
                     tt::UnwindUndo unk_undo(static_cast<void *>(unk), tlb_com_rel);
+                    GUID giid_disp = IID_IDispatch_;
                     HRESULT qhr;
-                    { tt::AppCall app; qhr = unk->QueryInterface(IID_IDispatch_, (void **)&sub); }
+                    { tt::AppCall app; qhr = unk->QueryInterface(giid_disp, (void **)&sub); }
                     if (qhr < 0) sub = nullptr;
                     tt::UnwindUndo sub_undo(static_cast<void *>(sub), tlb_com_rel);
                     unk_undo.end();
@@ -2131,7 +2154,7 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
             if (!sub) return DISP_E_NOTACOLLECTION;
             tt::UnwindUndo sub_undo(static_cast<void *>(sub), tlb_com_rel);
             if (!tt_probe_com_iface(sub, 7, true)) { sub_undo.end(); tt::com_release_safe(sub); return E_INVALIDARG; }
-            static const GUID null_iid{};
+            GUID null_iid{};
             LCID call_lcid = ti->lib && ti->lib->L.lcid ? ti->lib->L.lcid : 0;
             HRESULT dhr;
             { tt::AppCall app; dhr = sub->Invoke(0 /* DISPID_VALUE */, null_iid, call_lcid, wflags, dp, res, ei, argerr); }
@@ -2340,7 +2363,7 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
                         }
                         tt_poke(wb_slot, (tt::IUnknown *)nullptr);
                         if (cell) {
-                            const GUID &back_iid = s.iface_want_disp ? IID_IDispatch_ : IID_IUnknown;
+                            GUID back_iid = s.iface_want_disp ? IID_IDispatch_ : IID_IUnknown;
                             tt::IUnknown *wb = nullptr;
                             HRESULT qhr = E_FAIL;
                             if (tt_probe_com_slots(cell, { 0 })) {
@@ -2396,7 +2419,7 @@ bool find_file(const WCHAR *name, WCHAR *out, DWORD n)
     DWORD a = fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW")(out);
     return a != 0xFFFFFFFFu && !(a & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */);
 }
-HRESULT file_bytes(const WCHAR *path, int res, std::vector<uint8_t> &d)
+HRESULT file_bytes(const WCHAR *path, int res, tt::TryBuf &d)
 {
     char *u = tt_w2u(path, -1);
     char *unix_path = u ? tt_win_to_unix(u) : nullptr;
@@ -2531,8 +2554,8 @@ HRESULT tt_load_typelib(const WCHAR *file, DWORD regkind, ITypeLib **out)
         HRESULT hr = file_bytes(full, res, tl->L.d);
         Reader rd(tl->L);
         if (hr >= 0 && !rd.parse()) {
-            hr = TYPE_E_CANTLOADLIBRARY;
-            TT_TRACE("oleaut32: %s is no type library Titania can read\n", tt::U8(full).c_str());
+            hr = rd.oom ? E_OUTOFMEMORY : TYPE_E_CANTLOADLIBRARY;
+            if (!rd.oom) TT_TRACE("oleaut32: %s is no type library Titania can read\n", tt::U8(full).c_str());
         }
         if (hr < 0) { delete tl; return hr; }
         tl->L.flags |= 0x8 /* LIBFLAG_FHASDISKIMAGE */;
@@ -2606,12 +2629,11 @@ template <class F> void each_oa_interface(ITypeLib *tl, F f)
     if (!tt_probe_com_slots(tl, { 3, 4 }, false)) return;
     UINT n = 0;
     { tt::AppCall app; n = tl->GetTypeInfoCount(); }
-    constexpr UINT MAX_TYPEINFOS = 65536u;
-    if (n > MAX_TYPEINFOS) n = MAX_TYPEINFOS;
     for (UINT i = 0; i < n; i++) {
         ITypeInfo *ti = nullptr; TYPEATTR *a = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = tl->GetTypeInfo(i, &ti); }
+        if (hr == TYPE_E_ELEMENTNOTFOUND) break;
         if (hr < 0 || !ti) continue;
         tt::UnwindUndo ti_undo(static_cast<void *>(ti), tlb_com_rel);
         if (tt_probe_com_iface(ti, 20, true)) {
@@ -2628,7 +2650,7 @@ template <class F> void each_oa_interface(ITypeLib *tl, F f)
                     { tt::AppCall app; dhr = ti->GetDocumentation(MEMBERID_NIL, &nm, nullptr, nullptr, nullptr); }
                     if (dhr < 0) nm = nullptr;
                     size_t nlen = 0;
-                    const WCHAR *safe_nm = (nm && tt_safe_cwcsnlen(nm, 65536, &nlen)) ? nm : nullptr;
+                    const WCHAR *safe_nm = (nm && tt_peek_len(nm, &nlen)) ? nm : nullptr;
                     f(iid, const_cast<BSTR>(safe_nm), tk == TKIND_DISPATCH && !(wf & TYPEFLAG_FDUAL));
                     if (nm) tt_SysFreeString(nm);
                 }
@@ -2666,8 +2688,8 @@ HRESULT register_typelib(ITypeLib *tl, const WCHAR *path, const WCHAR *helpdir, 
     { tt::AppCall app; dhr = tl->GetDocumentation(-1, &name, &doc, nullptr, nullptr); }
     if (dhr < 0) { name = nullptr; doc = nullptr; }
     size_t dlen = 0, nlen = 0;
-    const WCHAR *safe_doc = (doc && tt_safe_cwcsnlen(doc, 65536, &dlen)) ? doc : nullptr;
-    const WCHAR *safe_name = (name && tt_safe_cwcsnlen(name, 65536, &nlen)) ? name : nullptr;
+    const WCHAR *safe_doc = (doc && tt_peek_len(doc, &dlen)) ? doc : nullptr;
+    const WCHAR *safe_name = (name && tt_peek_len(name, &nlen)) ? name : nullptr;
     bool ok = true;
     snprintf(key, sizeof key, "TypeLib\\%s\\%s", lib, ver);
     ok &= r.set(key, nullptr, safe_doc && *safe_doc ? safe_doc : safe_name);
@@ -3101,8 +3123,9 @@ public:
         if (server) {
             if (!probe_iunk(server)) return E_INVALIDARG;
             void *obj = nullptr;
+            GUID giid = iid_;
             HRESULT hr;
-            { tt::AppCall app; hr = server->QueryInterface(iid_, &obj); }
+            { tt::AppCall app; hr = server->QueryInterface(giid, &obj); }
             if (hr >= 0 && obj && probe_iunk(obj)) {
                 next = tt::ComBoxNode<tt::IUnknown>::adopt(static_cast<tt::IUnknown *>(obj));
             } else {

@@ -788,7 +788,7 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
     if (s.vt == VT_DISPATCH && vt != VT_UNKNOWN) {   /* an object converts through its value property (DISPID_VALUE) */
         VARIANT v; tt_VariantInit(&v);
         DISPPARAMS dp = {};
-        static const GUID iid_null = {};
+        GUID iid_null = {};
         IDispatch *disp = s.pdispVal;
         s.pdispVal = nullptr; s.vt = VT_EMPTY;
         bool have_disp = false;
@@ -946,7 +946,8 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
                 s.punkVal = nullptr; s.vt = VT_EMPTY;
                 {
                     tt::UnwindUndo punk_undo(static_cast<void *>(punk), [](void *p) { variant_unk_release_ms(static_cast<IUnknown *>(p)); });
-                    { tt::AppCall app; hr = punk->QueryInterface(vt == VT_DISPATCH ? IID_IDispatch_ : IID_IUnknown_, (void **)&r.punkVal); }
+                    GUID giid = (vt == VT_DISPATCH) ? IID_IDispatch_ : IID_IUnknown_;
+                    { tt::AppCall app; hr = punk->QueryInterface(giid, (void **)&r.punkVal); }
                     punk_undo.end();
                 }
                 if (hr >= 0 && r.punkVal) {
