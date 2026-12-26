@@ -14360,3 +14360,10 @@ src/msxml_http.cpp                   ^test_h14l_webxml_1440\b
 src/xmllite.cpp                      ^test_h14l_webxml_1440\b
 src/websocket.cpp                    ^test_h14l_webxml_1440\b
 tests/test_h14l_webxml_1440.c        ^test_h14l_webxml_1440\b
+
+# test_h14_p111f_1440: Hunt-14 Push 111 freed files (dshow_base, dnsapi, rpcrt4_ext, combase_winrt_co_ext)
+src/dshow_base.cpp                   ^test_h14_p111f_1440\b
+src/dnsapi.cpp                       ^test_h14_p111f_1440\b
+src/rpcrt4_ext.cpp                   ^test_h14_p111f_1440\b
+src/combase_winrt_co_ext.cpp         ^test_h14_p111f_1440\b
+tests/test_h14_p111f_1440.c          ^test_h14_p111f_1440\b

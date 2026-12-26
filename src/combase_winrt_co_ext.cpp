@@ -1035,15 +1035,17 @@ static void unpin_cancel_count_only(void *p)
 {
     uintptr_t pin_id = (uintptr_t)p;
     if (!pin_id) return;
-    tt::ScopedLock l(g_state_lock);
+    tt_mutex_lock_plain(&g_state_lock);
     for (auto it = g_cancel_threads.begin(); it != g_cancel_threads.end(); ++it) {
         auto &st = it->second.stack;
         for (size_t i = 0; i < st.size(); i++) {
             if (st[i].pin_id != pin_id) continue;
             if (st[i].in_use > 0) st[i].in_use--;
+            tt_mutex_unlock_plain(&g_state_lock);
             return;
         }
     }
+    tt_mutex_unlock_plain(&g_state_lock);
 }
 
 static void drain_popped_cancel(void *p)
@@ -1216,15 +1218,12 @@ bool same_com_identity(tt::IUnknown *a, tt::IUnknown *b)
     if (!a || !b) return false;
     void *ia = nullptr, *ib = nullptr;
     HRESULT ha, hb;
-    {
-        tt::AppCall app;
-        ha = a->QueryInterface(IID_IUnknown, &ia);
-        hb = b->QueryInterface(IID_IUnknown, &ib);
-    }
-    bool eq = (ha >= 0 && hb >= 0 && ia == ib);
-    if (ha >= 0 && probe_com_obj(ia)) { tt::AppCall app; ((tt::IUnknown *)ia)->Release(); }
-    if (hb >= 0 && probe_com_obj(ib)) { tt::AppCall app; ((tt::IUnknown *)ib)->Release(); }
-    return eq;
+    tt::CallRefs refs;
+    { tt::AppCall app; ha = a->QueryInterface(IID_IUnknown, &ia); }
+    if (ha >= 0 && probe_com_obj(ia)) refs.hold(ia, [](void *p) { tt_com_safe_release(p); });
+    { tt::AppCall app; hb = b->QueryInterface(IID_IUnknown, &ib); }
+    if (hb >= 0 && probe_com_obj(ib)) refs.hold(ib, [](void *p) { tt_com_safe_release(p); });
+    return (ha >= 0 && hb >= 0 && ia == ib);
 }
 
 /* ---- Hardened bounded-depth PROPVARIANT clearer (for FreePropVariantArrayWorker) ---- */
@@ -1277,9 +1276,9 @@ HRESULT pv_clear_safe(PV_ *p, int depth, const void **active, int active_n)
 
     PV_ cur{};
     memcpy(&cur, p, sizeof(cur));
+    memset(p, 0, sizeof(PV_)); /* Clear caller slot before guest Release/SafeArrayDestroy (SEH/re-entry UAF guard) */
     USHORT vt = cur.vt;
     if ((vt & 0x2000u /* VT_ARRAY */) && (vt & 0x1000u /* VT_VECTOR */)) {
-        memset(p, 0, sizeof(PV_));
         return DISP_E_BADVARTYPE_;
     }
 
@@ -1290,17 +1289,14 @@ HRESULT pv_clear_safe(PV_ *p, int depth, const void **active, int active_n)
         USHORT base = (USHORT)(vt & ~0x1000u);
         size_t es = pv_elem_size(base);
         if (!es) {
-            memset(p, 0, sizeof(PV_));
             return DISP_E_BADVARTYPE_;
         }
         if (cur.ca.n > 0) {
             if (!cur.ca.p || (size_t)cur.ca.n > SIZE_MAX / es) {
-                memset(p, 0, sizeof(PV_));
                 return E_INVALIDARG;
             }
             size_t total = (size_t)cur.ca.n * es;
             if (!tt_probe_write_range(cur.ca.p, total, &st)) {
-                memset(p, 0, sizeof(PV_));
                 return E_INVALIDARG;
             }
             /* Reject cyclic/overlapping vector buffers that alias any active PROPVARIANT on the stack
@@ -1311,7 +1307,6 @@ HRESULT pv_clear_safe(PV_ *p, int depth, const void **active, int active_n)
                 uintptr_t a_lo = (uintptr_t)active[k];
                 uintptr_t a_hi = a_lo + sizeof(PV_);
                 if (v_lo < a_hi && a_lo < v_hi) {
-                    memset(p, 0, sizeof(PV_));
                     return DISP_E_BADVARTYPE_;
                 }
             }
@@ -1341,7 +1336,6 @@ HRESULT pv_clear_safe(PV_ *p, int depth, const void **active, int active_n)
     } else if ((vt & 0x2000u /* VT_ARRAY */) && !(vt & 0x4000u /* VT_BYREF */)) {
         if (cur.parray) {
             if (!tt_probe_read_range(cur.parray, sizeof(void *), &st)) {
-                memset(p, 0, sizeof(PV_));
                 return E_INVALIDARG;
             }
             auto sa_fn = cb_api<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayDestroy");
@@ -1403,7 +1397,6 @@ HRESULT pv_clear_safe(PV_ *p, int depth, const void **active, int active_n)
         }
     }
 
-    memset(p, 0, sizeof(PV_));
     return ret;
 }
 
@@ -1591,13 +1584,15 @@ static WINAPI HRESULT tt_RoGetMatchingRestrictedErrorInfo(HRESULT hrIn, void **p
                 HRESULT cur_hr = S_OK;
                 HRESULT qh;
                 { tt::AppCall app; qh = cur->GetErrorDetails(&d, &cur_hr, &r, &sid); }
-                tt_SysFreeString(d); tt_SysFreeString(r); tt_SysFreeString(sid);
-                if (qh >= 0 && cur_hr == hrIn) {
-                    /* Preserve the matching error info in the thread slot (SetRestrictedErrorInfo AddRefs) */
-                    if (set_rei) set_rei(cur);
-                    cur_undo.end();
-                    *ppRestrictedErrorInfo = cur;
-                    return S_OK;
+                if (qh >= 0) {
+                    tt_SysFreeString(d); tt_SysFreeString(r); tt_SysFreeString(sid);
+                    if (cur_hr == hrIn) {
+                        /* Preserve the matching error info in the thread slot (SetRestrictedErrorInfo AddRefs) */
+                        if (set_rei) set_rei(cur);
+                        cur_undo.end();
+                        *ppRestrictedErrorInfo = cur;
+                        return S_OK;
+                    }
                 }
                 cur_undo.end();
                 tt_com_safe_release(cur);
@@ -1967,12 +1962,10 @@ static WINAPI HRESULT tt_CoGetCancelObject(DWORD dwThreadId, const GUID *iid, vo
     uint64_t serial = serial_for_tid(dwThreadId);
     tt::IUnknown *obj = acquire_top_cancel_obj(serial, nullptr, nullptr);
     if (!obj) return E_NOINTERFACE;
+    tt::CallRefs refs;
+    refs.hold(obj, [](void *p) { tt_com_safe_release(p); });
     HRESULT hr;
-    {
-        tt::AppCall app;
-        hr = obj->QueryInterface(giid, ppUnk);
-        obj->Release();
-    }
+    { tt::AppCall app; hr = obj->QueryInterface(giid, ppUnk); }
     return hr;
 }
 
@@ -1983,23 +1976,18 @@ static WINAPI HRESULT tt_CoCancelCall(DWORD dwThreadId, ULONG ulTimeout)
     tt::IUnknown *obj = acquire_top_cancel_obj(serial, &entry_id, nullptr);
     if (!obj) return CO_E_CANCEL_DISABLED_;
 
+    tt::CallRefs refs;
+    refs.hold(obj, [](void *p) { tt_com_safe_release(p); });
     ICancelMethodCalls_ *cmc = nullptr;
     HRESULT hr;
-    {
-        tt::AppCall app;
-        hr = obj->QueryInterface(IID_ICancelMethodCalls_, (void **)&cmc);
-        obj->Release();
-    }
-    if (hr < 0 || !tt_probe_com_iface(cmc, 5, true)) {
-        if (hr >= 0 && tt_probe_com_iface(cmc, 3, true)) { tt::AppCall app; cmc->Release(); }
-        return E_NOINTERFACE;
-    }
+    { tt::AppCall app; hr = obj->QueryInterface(IID_ICancelMethodCalls_, (void **)&cmc); }
+    refs.undo(obj);
+    if (hr >= 0 && tt_probe_com_iface(cmc, 3, true))
+        refs.hold(cmc, [](void *p) { tt_com_safe_release(p); });
+    if (hr < 0 || !tt_probe_com_iface(cmc, 5, true)) return E_NOINTERFACE;
 
-    {
-        tt::AppCall app;
-        hr = cmc->Cancel(ulTimeout);
-        cmc->Release();
-    }
+    { tt::AppCall app; hr = cmc->Cancel(ulTimeout); }
+    refs.undo(cmc);
     if (hr >= 0) {
         tt::ScopedLock l(g_state_lock);
         auto it = g_cancel_threads.find(serial);
@@ -2022,20 +2010,18 @@ static WINAPI HRESULT tt_CoTestCancel(void)
     bool entry_canceled = false;
     tt::IUnknown *obj = acquire_top_cancel_obj(serial, nullptr, &entry_canceled);
     if (obj) {
+        tt::CallRefs refs;
+        refs.hold(obj, [](void *p) { tt_com_safe_release(p); });
         ICancelMethodCalls_ *cmc = nullptr;
         HRESULT hr;
-        {
-            tt::AppCall app;
-            hr = obj->QueryInterface(IID_ICancelMethodCalls_, (void **)&cmc);
-            obj->Release();
-        }
+        { tt::AppCall app; hr = obj->QueryInterface(IID_ICancelMethodCalls_, (void **)&cmc); }
+        refs.undo(obj);
+        if (hr >= 0 && tt_probe_com_iface(cmc, 3, true))
+            refs.hold(cmc, [](void *p) { tt_com_safe_release(p); });
         if (hr >= 0 && tt_probe_com_iface(cmc, 5, true)) {
             tt::AppCall app;
-            hr = cmc->TestCancel();
-            cmc->Release();
-            return hr;
+            return cmc->TestCancel();
         }
-        if (hr >= 0 && tt_probe_com_iface(cmc, 3, true)) { tt::AppCall app; cmc->Release(); }
         return entry_canceled ? RPC_E_CALL_CANCELED_ : RPC_S_CALLPENDING_;
     }
     return RPC_S_CALLPENDING_;

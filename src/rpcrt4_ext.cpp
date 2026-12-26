@@ -11,6 +11,8 @@
  *  - Low-level I_Rpc* transport/memory/async/status/window/UUID helpers
  */
 #include "ndr.h"
+#include "util/call_refs.h"
+#include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/unwind_undo.h"
@@ -186,12 +188,12 @@ DWORD WINAPI async_recv_worker(void *p)
     tt::UnwindUndo notify_undo(nullptr, [](void *arg) {
         AsyncCall *c = (AsyncCall *)arg;
         if (!c) return;
-        {
-            tt::ScopedLock l(c->lock);
-            c->notifying = false;
-            pthread_cond_broadcast(&c->cv);
-        }
-        async_call_unref(c);
+        tt_mutex_lock_plain(&c->lock);
+        c->notifying = false;
+        pthread_cond_broadcast(&c->cv);
+        bool del = (--c->refs == 0);
+        tt_mutex_unlock_plain(&c->lock);
+        if (del) delete c;
     }, true);
     uint8_t *rbuf = nullptr;
     uint32_t rlen = 0;
@@ -444,8 +446,7 @@ DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uin
     if (ac->notif_type == 2 /* RpcNotificationTypeApc */ && ac->notif_u.APC.NotificationRoutine) {
         HANDLE h_proc = (HANDLE)(LONG_PTR)-1;
         HANDLE src = ac->notif_u.APC.hThread ? ac->notif_u.APC.hThread : (HANDLE)(LONG_PTR)-2;
-        auto dup_fn = api<BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD)>("kernel32", "DuplicateHandle");
-        if (!dup_fn || !dup_fn(h_proc, src, h_proc, &ac->apc_thread, 0x0010 /* THREAD_SET_CONTEXT */, FALSE, 0)) {
+        if (!tt_duplicate_handle_internal(h_proc, src, h_proc, &ac->apc_thread, 0x0010 /* THREAD_SET_CONTEXT */, FALSE, 0)) {
             delete ac;
             return RPC_S_INVALID_ARG;
         }
@@ -1734,18 +1735,36 @@ static WINAPI void tt_RpcSsEnableAllocate(void)
 static WINAPI void tt_RpcSsDisableAllocate(void)
 {
     auto st = rpcss_cur();
-    std::unordered_set<void *> local_allocs;
+    void **ptrs = nullptr;
+    size_t n = 0;
     void (WINAPI *fn)(void *) = nullptr;
     {
         tt::ScopedLock l(st->mu);
-        local_allocs.swap(st->allocs);
+        n = st->allocs.size();
+        if (n) {
+            ptrs = (void **)malloc(n * sizeof(void *));
+            if (ptrs) {
+                size_t i = 0;
+                for (void *p : st->allocs) ptrs[i++] = p;
+            } else {
+                n = 0;
+            }
+        }
+        st->allocs.clear();
         fn = st->free_fn;
         st->enabled = false;
     }
-    for (void *p : local_allocs) {
-        if (fn) fn(p);
-        else tt_heap_free(p);
+    if (!ptrs) return;
+    tt::UnwindUndo arr_undo(ptrs, free);
+    for (size_t i = 0; i < n; i++) {
+        if (fn) {
+            if (tt_code_callable((const void *)fn)) { tt::AppCall app; fn(ptrs[i]); }
+        } else {
+            tt_heap_free(ptrs[i]);
+        }
     }
+    arr_undo.end();
+    free(ptrs);
 }
 static WINAPI void *tt_RpcSsAllocate(SIZE_T sz)
 {
@@ -1755,7 +1774,14 @@ static WINAPI void *tt_RpcSsAllocate(SIZE_T sz)
         tt::ScopedLock l(st->mu);
         af = st->alloc_fn;
     }
-    void *p = af ? af(sz) : tt_heap_alloc(sz ? sz : 1, false);
+    void *p = nullptr;
+    if (af) {
+        if (!tt_code_callable((const void *)af)) return nullptr;
+        tt::AppCall app;
+        p = af(sz);
+    } else {
+        p = tt_heap_alloc(sz ? sz : 1, false);
+    }
     if (p) {
         tt::ScopedLock l(st->mu);
         if (st->enabled) st->allocs.insert(p);
@@ -1772,8 +1798,11 @@ static WINAPI void tt_RpcSsFree(void *p)
         st->allocs.erase(p);
         ff = st->free_fn;
     }
-    if (ff) ff(p);
-    else tt_heap_free(p);
+    if (ff) {
+        if (tt_code_callable((const void *)ff)) { tt::AppCall app; ff(p); }
+    } else {
+        tt_heap_free(p);
+    }
 }
 static WINAPI void *tt_RpcSsGetThreadHandle(void) { return rpcss_cur().get(); }
 static WINAPI void tt_RpcSsSetThreadHandle(void *id)
@@ -2424,10 +2453,11 @@ static WINAPI HRESULT tt_NdrpCreateProxy(const GUID *riid, void *outer, void **p
     if (pv_ok) *pv = nullptr;
     if (!proxy_ok || !pv_ok) return (HRESULT)0x80004003u /* E_POINTER */;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return (HRESULT)0x80070057u;
+    GUID iid = *riid;
     GUID clsid{};
     auto pGetPS = api<HRESULT (WINAPI *)(const GUID &, GUID *)>("ole32", "CoGetPSClsid");
     if (!pGetPS) return (HRESULT)0x80004002u;
-    HRESULT hr = pGetPS(*riid, &clsid);
+    HRESULT hr = pGetPS(iid, &clsid);
     if (hr < 0) return hr;
     static const GUID IID_IPSFactoryBuffer_ = { 0xD5F569D0, 0x593B, 0x101A, { 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A } };
     ttrpc_ext_com::IPSF_ *psf = nullptr;
@@ -2435,15 +2465,18 @@ static WINAPI HRESULT tt_NdrpCreateProxy(const GUID *riid, void *outer, void **p
     if (!pGetCO) return (HRESULT)0x80004002u;
     hr = pGetCO(clsid, 1, nullptr, IID_IPSFactoryBuffer_, (void **)&psf);
     if (hr < 0 || !psf) return hr < 0 ? hr : (HRESULT)0x80004002u;
+    tt::CallRefs refs;
+    refs.hold(psf, [](void *p) {
+        if (tt_probe_com_slots(p, {2}, false)) {
+            tt::AppCall app;
+            ((ttrpc_ext_com::IPSF_ *)p)->Release();
+        }
+    });
     if (tt_probe_com_slots(psf, {3}, false)) {
         tt::AppCall app;
-        hr = psf->CreateProxy(outer, *riid, proxy, pv);
+        hr = psf->CreateProxy(outer, iid, proxy, pv);
     } else {
         hr = E_FAIL;
-    }
-    if (tt_probe_com_slots(psf, {2}, false)) {
-        tt::AppCall app;
-        psf->Release();
     }
     return hr;
 }
@@ -2452,10 +2485,11 @@ static WINAPI HRESULT tt_rpc_ndr_create_sbuf(const GUID *riid, void *server, voi
     if (!stub || !tt_mem_writable(stub, sizeof(void *))) return (HRESULT)0x80004003u /* E_POINTER */;
     *stub = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return (HRESULT)0x80070057u;
+    GUID iid = *riid;
     GUID clsid{};
     auto pGetPS = api<HRESULT (WINAPI *)(const GUID &, GUID *)>("ole32", "CoGetPSClsid");
     if (!pGetPS) return (HRESULT)0x80004002u;
-    HRESULT hr = pGetPS(*riid, &clsid);
+    HRESULT hr = pGetPS(iid, &clsid);
     if (hr < 0) return hr;
     static const GUID IID_IPSFactoryBuffer_ = { 0xD5F569D0, 0x593B, 0x101A, { 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A } };
     ttrpc_ext_com::IPSF_ *psf = nullptr;
@@ -2463,15 +2497,18 @@ static WINAPI HRESULT tt_rpc_ndr_create_sbuf(const GUID *riid, void *server, voi
     if (!pGetCO) return (HRESULT)0x80004002u;
     hr = pGetCO(clsid, 1, nullptr, IID_IPSFactoryBuffer_, (void **)&psf);
     if (hr < 0 || !psf) return hr < 0 ? hr : (HRESULT)0x80004002u;
+    tt::CallRefs refs;
+    refs.hold(psf, [](void *p) {
+        if (tt_probe_com_slots(p, {2}, false)) {
+            tt::AppCall app;
+            ((ttrpc_ext_com::IPSF_ *)p)->Release();
+        }
+    });
     if (tt_probe_com_slots(psf, {4}, false)) {
         tt::AppCall app;
-        hr = psf->CreateStub(*riid, server, stub);
+        hr = psf->CreateStub(iid, server, stub);
     } else {
         hr = E_FAIL;
-    }
-    if (tt_probe_com_slots(psf, {2}, false)) {
-        tt::AppCall app;
-        psf->Release();
     }
     return hr;
 }
