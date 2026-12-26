@@ -1693,6 +1693,9 @@ HRESULT svg_create_document(Factory *f, tt::IUnknown *stream, D2D1_SIZE_F vp, tt
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!(vp.width > 0 && vp.height > 0) || !isfinite(vp.width) || !isfinite(vp.height)) return E_INVALIDARG;   /* Win11: {0,0} too */
+    tt::UnwindUndo f_undo(f, [](void *p) { factory_release((Factory *)p); });
+    factory_addref(f);
+    struct FPinEnd { Factory *f; tt::UnwindUndo &u; ~FPinEnd() { u.end(); factory_release(f); } } f_end{ f, f_undo };
     auto *xml = new (std::nothrow) tt::TryBuf();
     if (!xml) return E_OUTOFMEMORY;
     tt::UnwindUndo xml_undo(xml, [](void *p) { delete (tt::TryBuf *)p; });

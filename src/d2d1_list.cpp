@@ -833,8 +833,10 @@ HRESULT list_bounds(CommandList *l, const Mat &world, float dpix, float dpiy, D2
     const Mat base[2] = { world, mul(Mat{ 96 / dpix, 0, 0, 96 / dpiy, 0, 0 }, world) };
     auto *p = new (std::nothrow) Measure(base, dpix, dpiy, l->dev->factory);
     if (!p) return E_OUTOFMEMORY;
+    tt::UnwindUndo p_undo(p, [](void *x) { ((Measure *)x)->Release(); });
     HRESULT hr = stream_internal(l, p);
     if (SUCCEEDED(hr)) *out = p->acc.left < p->acc.right ? p->acc : D2D1_RECT_F{ 0, 0, 0, 0 };
+    p_undo.end();
     p->Release();
     return hr;
 }

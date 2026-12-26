@@ -846,6 +846,9 @@ HRESULT color_context_from_wic(Factory *f, IWICColorContext_ *wic, ID2D1ColorCon
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!wic || !tt_probe_com_iface(wic, 9, true)) return E_INVALIDARG;
+    tt::UnwindUndo f_undo(f, [](void *x) { ((Factory *)x)->Release(); });
+    f->AddRef();
+    struct FPinEnd { Factory *f; tt::UnwindUndo &u; ~FPinEnd() { u.end(); f->Release(); } } f_end{ f, f_undo };
     DWORD type = 0;
     HRESULT hr;
     { tt::AppCall ac; hr = wic->GetType(&type); }
@@ -1240,14 +1243,15 @@ HRESULT WINAPI Factory::CreateGdiMetafile(tt::IUnknown *stream, tt::IUnknown **o
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!stream || !safe_com_vtable(stream)) return E_INVALIDARG;
+    tt::CallRefs self_ref;
+    AddRef();
+    self_ref.hold(static_cast<ID2D1Factory1 *>(this));
     FallibleVec<BYTE> raw;
     HRESULT read_hr = S_OK;
     {
         auto *raw_heap = new (std::nothrow) FallibleVec<BYTE>();
         if (!raw_heap) return E_OUTOFMEMORY;
         tt::CallRefs refs;
-        AddRef();
-        refs.hold(static_cast<ID2D1Factory1 *>(this));
         refs.hold(raw_heap, [](void *p) { delete (FallibleVec<BYTE> *)p; });
         {
             tt::AppCall ac;

@@ -516,6 +516,9 @@ struct ImageSource final : Com<ImageSource, ID2D1ImageSourceFromWic> {
     /* Decodes off FLock (dropping FLock if caller already holds it) so guest WIC callbacks never deadlock FLock. */
     HRESULT ensure()
     {
+        tt::UnwindUndo self_undo(static_cast<ID2D1ImageSourceFromWic *>(this), [](void *p) { ((ID2D1ImageSourceFromWic *)p)->Release(); });
+        AddRef();
+        struct SelfEnd { ID2D1ImageSourceFromWic *self; tt::UnwindUndo &u; ~SelfEnd() { u.end(); self->Release(); } } self_end{ static_cast<ID2D1ImageSourceFromWic *>(this), self_undo };
         {
             FLock l(dev->factory);
             if (cache) return S_OK;

@@ -442,6 +442,7 @@ public:
     {
         if (s && !tt_probe_com_slots(s, { 3, 5 })) return E_INVALIDARG;
         if (pv && !tt_mem_readable(pv, sizeof(*pv))) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IWICMetadataWriter_ *>(this));
         persist_opts = opts;
         vendor = pv ? *pv : GUID_VendorMicrosoft;
         clear_items();
@@ -450,8 +451,9 @@ public:
             init_defaults();
             return S_OK;
         }
-        struct StreamDrop { IStream_ *p = nullptr; ~StreamDrop() { if (p) tt::com_release_safe(p); } } drop_old;
-        drop_old.p = stream;
+        IStream_ *old_stream = stream;
+        tt::UnwindUndo old_undo(old_stream, [](void *p) { if (p) tt::com_release_safe((IStream_ *)p); });
+        struct StreamDrop { IStream_ *p; tt::UnwindUndo &u; ~StreamDrop() { u.end(); if (p) tt::com_release_safe(p); } } drop_old{ old_stream, old_undo };
         if (opts & 0x00000004u /* WICPersistOptionNoCacheStream */) {
             stream = nullptr;
         } else {
@@ -461,20 +463,25 @@ public:
         load_pos = 0;
         { tt::AppCall app; (void)s->Seek(0, 1, &load_pos); }
         /* Read from current stream position up to 16 MiB cap (untrusted input) */
-        tt::TryBuf buf;
+        auto *buf_heap = new (std::nothrow) tt::TryBuf();
+        if (!buf_heap) return E_OUTOFMEMORY;
+        tt::UnwindUndo buf_undo(buf_heap, [](void *p) { delete (tt::TryBuf *)p; });
         BYTE tmp[4096];
         constexpr size_t kMaxMetaBytes = 16u << 20;
         for (;;) {
             ULONG got = 0;
             HRESULT hr;
             { tt::AppCall app; hr = s->Read(tmp, sizeof tmp, &got); }
-            if (FAILED(hr)) return hr;
+            if (FAILED(hr)) { buf_undo.end(); delete buf_heap; return hr; }
             if (!got) break;
             if (got > sizeof tmp) got = sizeof tmp;
-            size_t take = std::min<size_t>(got, kMaxMetaBytes - buf.size());
-            if (!buf.append(tmp, take)) return E_OUTOFMEMORY;
-            if (buf.size() >= kMaxMetaBytes || hr == S_FALSE) break;
+            size_t take = std::min<size_t>(got, kMaxMetaBytes - buf_heap->size());
+            if (!buf_heap->append(tmp, take)) { buf_undo.end(); delete buf_heap; return E_OUTOFMEMORY; }
+            if (buf_heap->size() >= kMaxMetaBytes || hr == S_FALSE) break;
         }
+        tt::TryBuf buf = std::move(*buf_heap);
+        buf_undo.end();
+        delete buf_heap;
         const BYTE *p = (const BYTE *)buf.data(); size_t n = buf.size();
         auto be32 = [](const BYTE *q) -> uint32_t { return ((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16) | ((uint32_t)q[2] << 8) | q[3]; };
         auto be16 = [](const BYTE *q) -> uint16_t { return (uint16_t)(((uint16_t)q[0] << 8) | q[1]); };
@@ -824,9 +831,10 @@ public:
                         if (!val) { sub_undo.end(); tt::com_release_safe(sub); return S_OK; }
                         if (items_gen == gen && k < items.size() && items[k].value.vt == VT_UNKNOWN && items[k].value.punkVal == unk) {
                             PROPVARIANT mv = items[k].value;
+                            HRESULT chr = wic_pv_copy(val, &mv);
                             sub_undo.end();
                             tt::com_release_safe(sub);
-                            return wic_pv_copy(val, &mv);
+                            return chr;
                         }
                         memset(val, 0, sizeof *val);
                         val->vt = VT_UNKNOWN;
@@ -1412,6 +1420,7 @@ public:
     HRESULT WINAPI GetMetadataByName(const WCHAR *wname, PROPVARIANT *out) override
     {
         if (!wname) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IWICMetadataQueryReader_ *>(this));
         const char16_t *p = (const char16_t *)wname;
         if (*p != '/') return WINCODEC_ERR_PROPERTYNOTSUPPORTED;
         IWICMetadataReader_ *cur = nullptr;
@@ -1876,6 +1885,7 @@ public:
     {
         if (!name || !v) return E_INVALIDARG;
         if (name[0] != '/') return WINCODEC_ERR_PROPERTYNOTSUPPORTED;
+        SelfPin self_pin(static_cast<IWICMetadataQueryWriter_ *>(this));
         if (block_writer) {
             const char16_t *p = (const char16_t *)name + 1;
             QElem e;
@@ -1961,13 +1971,14 @@ public:
         HRESULT hr = wic_pv_copy(&c, v);
         if (FAILED(hr)) return hr;
         for (auto &i : items)
-            if (!wcsicmp_((const WCHAR *)i.first.c_str(), name)) { wic_pv_clear(&i.second); i.second = c; return S_OK; }
+            if (!wcsicmp_((const WCHAR *)i.first.c_str(), name)) { PROPVARIANT old = i.second; i.second = c; wic_pv_clear(&old); return S_OK; }
         items.push_back({ std::u16string((const char16_t *)name), c });
         return S_OK;
     }
     HRESULT WINAPI RemoveMetadataByName(const WCHAR *name) override
     {
         if (!name) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IWICMetadataQueryWriter_ *>(this));
         if (block_writer) {
             const char16_t *p = (const char16_t *)name;
             if (*p != '/') return WINCODEC_ERR_PROPERTYNOTSUPPORTED;

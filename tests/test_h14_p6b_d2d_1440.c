@@ -47,6 +47,7 @@ static int g_pass = 0, g_fail = 0;
 #define WINCODEC_ERR_BADHEADER_VAL ((HRESULT)0x88982F61u)
 
 DEFINE_GUID(IID_ID2D1Factory1_L,      0xbb12d362, 0xdaee, 0x4b9a, 0xaa, 0x1d, 0x14, 0xba, 0x40, 0x1c, 0xfa, 0x1f);
+DEFINE_GUID(IID_ID2D1DeviceContext2_L, 0x394ea6a3, 0x0c34, 0x4321, 0x95, 0x0b, 0x6c, 0xa2, 0x0f, 0x0b, 0xe6, 0xc7);
 DEFINE_GUID(IID_IWICComponentFactory_L, 0x412d0c3a, 0x9650, 0x44fa, 0xaf, 0x5b, 0xdd, 0x2a, 0x06, 0xc8, 0xe8, 0xfb);
 DEFINE_GUID(CLSID_CustomFxTest_L,     0x77141440, 0x1234, 0x4567, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67);
 DEFINE_GUID(IID_ID2D1EffectImpl_L,    0xa248fd3f, 0x3e6c, 0x4e63, 0x9f, 0x03, 0x7f, 0x68, 0xec, 0xc9, 0x1d, 0xb9);
@@ -483,6 +484,119 @@ static IWICMetadataReaderVtbl g_mmr_vtbl = {
     mmr_qi, mmr_ar, mmr_rel, mmr_getfmt, mmr_getinfo, mmr_getcnt, mmr_getbyidx, mmr_getval, mmr_getenum
 };
 
+/* R1 #2: custom reader whose Release() re-entrantly removes items[0] from parent */
+typedef struct RelRemoveReader {
+    IWICMetadataReader iface;
+    LONG refs;
+    IWICMetadataWriter *parent;
+    int armed;
+    int removed;
+    int addref_after_remove;
+} RelRemoveReader;
+
+static HRESULT STDMETHODCALLTYPE rrr_qi(IWICMetadataReader *r, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IWICMetadataReader)) {
+        InterlockedIncrement(&((RelRemoveReader *)r)->refs); *out = r; return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE rrr_ar(IWICMetadataReader *r)
+{
+    RelRemoveReader *x = (RelRemoveReader *)r;
+    if (x->removed) x->addref_after_remove = 1;
+    return (ULONG)InterlockedIncrement(&x->refs);
+}
+static ULONG STDMETHODCALLTYPE rrr_rel(IWICMetadataReader *r)
+{
+    RelRemoveReader *x = (RelRemoveReader *)r;
+    ULONG n = (ULONG)InterlockedDecrement(&x->refs);
+    if (x->armed && x->parent) {
+        x->armed = 0;
+        IWICMetadataWriter_RemoveValueByIndex(x->parent, 0);
+        x->removed = 1;
+    }
+    return n;
+}
+static HRESULT STDMETHODCALLTYPE rrr_getfmt(IWICMetadataReader *r, GUID *f)
+{
+    RelRemoveReader *x = (RelRemoveReader *)r;
+    x->armed = 1;
+    if (f) *f = GUID_MetaSubFmt_L;
+    return S_OK;
+}
+static IWICMetadataReaderVtbl g_rrr_vtbl = {
+    rrr_qi, rrr_ar, rrr_rel, rrr_getfmt, mmr_getinfo, mmr_getcnt, mmr_getbyidx, mmr_getval, mmr_getenum
+};
+
+/* R1 #3/#4: custom IWICMetadataWriter for FrameEncodeBlockWriter::GetEnumerator & BlockWriterEnum::Next/Clone */
+typedef struct SelfRelMetaWriter {
+    IWICMetadataWriter iface;
+    LONG refs;
+    IWICMetadataBlockWriter *bw_remove;
+    IUnknown *drop_target;
+    ULONG rem_after_release;
+    int armed;
+    int removed;
+    int addref_after_remove;
+} SelfRelMetaWriter;
+
+static HRESULT STDMETHODCALLTYPE srmw_qi(IWICMetadataWriter *w, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IWICMetadataReader) || IsEqualIID(iid, &IID_IWICMetadataWriter)) {
+        InterlockedIncrement(&((SelfRelMetaWriter *)w)->refs); *out = w; return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE srmw_ar(IWICMetadataWriter *w)
+{
+    SelfRelMetaWriter *x = (SelfRelMetaWriter *)w;
+    if (x->removed) x->addref_after_remove = 1;
+    if (x->armed) {
+        x->armed = 0;
+        if (x->bw_remove) {
+            IWICMetadataBlockWriter *bw = x->bw_remove;
+            x->bw_remove = NULL;
+            IWICMetadataBlockWriter_RemoveWriterByIndex(bw, 1);
+        }
+        if (x->drop_target) {
+            IUnknown *t = x->drop_target;
+            x->drop_target = NULL;
+            x->rem_after_release = IUnknown_Release(t);
+        }
+    }
+    return (ULONG)InterlockedIncrement(&x->refs);
+}
+static ULONG STDMETHODCALLTYPE srmw_rel(IWICMetadataWriter *w)
+{
+    SelfRelMetaWriter *x = (SelfRelMetaWriter *)w;
+    ULONG n = (ULONG)InterlockedDecrement(&x->refs);
+    if (n == 1) x->removed = 1; /* dropped back to caller's base ref */
+    return n;
+}
+static HRESULT STDMETHODCALLTYPE srmw_getfmt(IWICMetadataWriter *w, GUID *f) { (void)w; if (f) *f = GUID_MetadataFormatChunktEXt; return S_OK; }
+static HRESULT STDMETHODCALLTYPE srmw_getinfo(IWICMetadataWriter *w, IWICMetadataHandlerInfo **o) { (void)w; if (o) *o = NULL; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE srmw_getcnt(IWICMetadataWriter *w, UINT *c) { (void)w; if (c) *c = 0; return S_OK; }
+static HRESULT STDMETHODCALLTYPE srmw_getbyidx(IWICMetadataWriter *w, UINT i, PROPVARIANT *s, PROPVARIANT *id, PROPVARIANT *v)
+{ (void)w; (void)i; (void)s; (void)id; (void)v; return E_INVALIDARG; }
+static HRESULT STDMETHODCALLTYPE srmw_getval(IWICMetadataWriter *w, const PROPVARIANT *s, const PROPVARIANT *id, PROPVARIANT *v)
+{ (void)w; (void)s; (void)id; (void)v; return WINCODEC_ERR_PROPERTYNOTFOUND; }
+static HRESULT STDMETHODCALLTYPE srmw_getenum(IWICMetadataWriter *w, IWICEnumMetadataItem **e) { (void)w; if (e) *e = NULL; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE srmw_setval(IWICMetadataWriter *w, const PROPVARIANT *s, const PROPVARIANT *id, const PROPVARIANT *v)
+{ (void)w; (void)s; (void)id; (void)v; return S_OK; }
+static HRESULT STDMETHODCALLTYPE srmw_setbyidx(IWICMetadataWriter *w, UINT i, const PROPVARIANT *s, const PROPVARIANT *id, const PROPVARIANT *v)
+{ (void)w; (void)i; (void)s; (void)id; (void)v; return S_OK; }
+static HRESULT STDMETHODCALLTYPE srmw_remval(IWICMetadataWriter *w, const PROPVARIANT *s, const PROPVARIANT *id)
+{ (void)w; (void)s; (void)id; return S_OK; }
+static HRESULT STDMETHODCALLTYPE srmw_rembyidx(IWICMetadataWriter *w, UINT i) { (void)w; (void)i; return S_OK; }
+
+static IWICMetadataWriterVtbl g_srmw_vtbl = {
+    srmw_qi, srmw_ar, srmw_rel, srmw_getfmt, srmw_getinfo, srmw_getcnt, srmw_getbyidx, srmw_getval, srmw_getenum,
+    srmw_setval, srmw_setbyidx, srmw_remval, srmw_rembyidx
+};
+
 static void test_h14p6b_4_meta(IWICComponentFactory *cf)
 {
     IWICMetadataWriter *mw = NULL;
@@ -519,6 +633,33 @@ static void test_h14p6b_4_meta(IWICComponentFactory *cf)
     CHECK(hr == WINCODEC_ERR_PROPERTYNOTFOUND || hr == S_OK,
           "H14P6B-4 RemoveValue survived shrink hr=%#lx", (unsigned long)hr);
     REL(mw);
+
+    /* R1 #2: MetaReader::GetValue where sub->Release() re-entrantly removes items[0] */
+    mw = NULL;
+    if (SUCCEEDED(IWICComponentFactory_CreateMetadataWriter(cf, &GUID_MetadataFormatIfd, NULL, 0, &mw)) && mw) {
+        RelRemoveReader rrr = { { &g_rrr_vtbl }, 1, mw, 0, 0, 0 };
+        PROPVARIANT sid = {}, sv = {};
+        sid.vt = VT_UI2; sid.uiVal = 9;
+        sv.vt = VT_UNKNOWN; sv.punkVal = (IUnknown *)&rrr.iface;
+        IWICMetadataWriter_SetValue(mw, NULL, &sid, &sv);
+        PROPVARIANT qout2 = {};
+        hr = IWICMetadataWriter_GetValue(mw, NULL, &qid, &qout2);
+        CHECK(hr == S_OK && qout2.vt == VT_UNKNOWN && qout2.punkVal != NULL,
+              "R1-2 GetValue copied before sub->Release() hr=%#lx", (unsigned long)hr);
+        CHECK(rrr.removed == 1 && rrr.addref_after_remove == 0,
+              "R1-2 no AddRef after Release removed item: removed=%d bad=%d", rrr.removed, rrr.addref_after_remove);
+        if (qout2.vt == VT_UNKNOWN && qout2.punkVal) IUnknown_Release(qout2.punkVal);
+        /* Also test R1 #6: IPersistStream::Load (MetaReader::load_stream) self-pin */
+        IPersistStream *ps = NULL;
+        if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)mw, &IID_IPersistStream, (void **)&ps)) && ps) {
+            static const BYTE txt[12] = { 'k', 'e', 'y', 0, 'v', 'a', 'l', 0, 0, 0, 0, 0 };
+            SelfRelStream st = { { &g_srm_vtbl }, 1, (IUnknown *)ps, 0, 0, 0, txt, 8, 0 };
+            hr = IPersistStream_Load(ps, &st.iface);
+            CHECK(hr == S_OK, "R1-6 MetaReader::load_stream hr=%#lx", (unsigned long)hr);
+            CHECK(st.rem_after_release >= 2, "R1-6 MetaReader::load_stream self-pin held: rem=%lu", (unsigned long)st.rem_after_release);
+        }
+        REL(mw);
+    }
 }
 
 /* =====================================================================
@@ -674,6 +815,82 @@ static void test_h14p6b_10_11_d2d(ID2D1Factory1 *f1, ID2D1DeviceContext *dc, ID2
     void *dummy_f = NULL;
     hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, (const IID *)BAD_PTR, NULL, &dummy_f);
     CHECK(hr == E_INVALIDARG, "H14P6B-11 D2D1CreateFactory(BAD_PTR iid) hr=%#lx", (unsigned long)hr);
+
+    /* R1 #7: list_bounds (GetImageLocalBounds on CommandList) SEH unwind must not leak Measure/DC */
+    ID2D1CommandList *lb_cl = NULL;
+    ID2D1SolidColorBrush *lb_br = NULL;
+    ID2D1RenderTarget_CreateSolidColorBrush((ID2D1RenderTarget *)dc, &white, NULL, &lb_br);
+    if (SUCCEEDED(ID2D1DeviceContext_CreateCommandList(dc, &lb_cl)) && lb_cl && lb_br) {
+        typedef HRESULT (WINAPI *pClClose)(ID2D1CommandList *);
+        ff.throw_outline = 0;
+        ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)lb_cl);
+        ID2D1RenderTarget_BeginDraw((ID2D1RenderTarget *)dc);
+        ID2D1RenderTarget_DrawGlyphRun((ID2D1RenderTarget *)dc, org, &gr, (ID2D1Brush *)lb_br, DWRITE_MEASURING_MODE_NATURAL);
+        ID2D1RenderTarget_EndDraw((ID2D1RenderTarget *)dc, NULL, NULL);
+        ((pClClose)SLOT(lb_cl, 5))(lb_cl);
+        ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)target_bmp);
+        ff.throw_outline = 1;
+        ULONG cl_rc0 = get_refcount(lb_cl);
+        g_veh_code = 0;
+        if (setjmp(g_veh_jmp) == 0) {
+            g_veh_armed = 1;
+            ID2D1DeviceContext_GetImageLocalBounds(dc, (ID2D1Image *)lb_cl, &bounds);
+            g_veh_armed = 0;
+        }
+        ULONG cl_rc1 = get_refcount(lb_cl);
+        CHECK(g_veh_code == TEST_SEH_CODE, "R1-7 list_bounds SEH caught");
+        CHECK(cl_rc1 == cl_rc0, "R1-7 list_bounds SEH no CommandList ref leak: %lu vs %lu",
+              (unsigned long)cl_rc0, (unsigned long)cl_rc1);
+    }
+    REL(lb_cl);
+    REL(lb_br);
+
+    /* R1 #1: Factory::CreateGdiMetafile must hold Factory self-pin past inner stream read block */
+    {
+        ID2D1Factory1 *mf_fac = NULL;
+        if (SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &IID_ID2D1Factory1_L, NULL, (void **)&mf_fac)) && mf_fac) {
+            /* Minimal valid EMF: 88B EMR_HEADER + 20B EMR_EOF = 108 bytes */
+            BYTE emf[108];
+            memset(emf, 0, sizeof emf);
+            /* EMR_HEADER: type=1, size=88, sig=" EMF" at +40, nBytes=108 at +48, nRecords=2 at +52 */
+            emf[0] = 1; emf[4] = 88;
+            emf[40] = ' '; emf[41] = 'E'; emf[42] = 'M'; emf[43] = 'F';
+            emf[48] = 108; emf[52] = 2;
+            /* EMR_EOF at +88: type=14, size=20 */
+            emf[88] = 14; emf[92] = 20; emf[104] = 20;
+            SelfRelStream st = { { &g_srm_vtbl }, 1, (IUnknown *)mf_fac, 0, 0, 0, emf, sizeof emf, 0 };
+            IUnknown *gmf = NULL;
+            /* ID2D1Factory1::CreateGdiMetafile is slot 23 on ID2D1Factory1 */
+            typedef HRESULT (WINAPI *pCreateGdiMetafile)(ID2D1Factory1 *, IStream *, IUnknown **);
+            HRESULT mhr = ((pCreateGdiMetafile)SLOT(mf_fac, 23))(mf_fac, &st.iface, &gmf);
+            CHECK(mhr == S_OK && gmf != NULL, "R1-1 CreateGdiMetafile survived Factory release hr=%#lx", (unsigned long)mhr);
+            CHECK(st.rem_after_release >= 1, "R1-1 CreateGdiMetafile Factory self-pin held: rem=%lu", (unsigned long)st.rem_after_release);
+            REL(gmf);
+        }
+    }
+
+    /* R1 #5: ImageSource::EnsureCached (ensure()) self-pin across WIC callback */
+    {
+        IUnknown *dc2 = NULL;
+        if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)dc, &IID_ID2D1DeviceContext2_L, (void **)&dc2)) && dc2) {
+            SelfRelSource sr = { { &g_src_vtbl }, 1, NULL, 0, 0 };
+            IUnknown *imgsrc = NULL;
+            /* ID2D1DeviceContext2::CreateImageSourceFromWic is slot 104 (DC1:92..94, DC2:95..104) */
+            /* Wait: verify via slot index: DC(92) + DC1(2: CreateFilledGeometryRealization, CreateStrokedGeometryRealization, DrawGeometryRealization = 3 -> 95)
+             * DC2: CreateInk(95), CreateInkStyle(96), CreateGradientMesh(97), CreateImageSourceFromWic(98) */
+            typedef HRESULT (WINAPI *pCreateImgSrcWic)(IUnknown *, IWICBitmapSource *, UINT32, UINT32, IUnknown **);
+            HRESULT ihr = ((pCreateImgSrcWic)SLOT(dc2, 98))(dc2, &sr.iface, 2 /* CACHE_ON_DEMAND */, 1 /* PREMULTIPLIED */, &imgsrc);
+            if (SUCCEEDED(ihr) && imgsrc) {
+                sr.target = imgsrc;
+                /* ID2D1ImageSourceFromWic::EnsureCached is slot 6 (IUnknown 0..2, Resource::GetFactory 3, OfferResources 4, TryReclaimResources 5, EnsureCached 6) */
+                typedef HRESULT (WINAPI *pEnsureCached)(IUnknown *, const D2D1_RECT_U *);
+                HRESULT ehr = ((pEnsureCached)SLOT(imgsrc, 6))(imgsrc, NULL);
+                CHECK(ehr == S_OK, "R1-5 ImageSource::EnsureCached survived self-release hr=%#lx", (unsigned long)ehr);
+                CHECK(sr.rem_after_release >= 1, "R1-5 ImageSource::ensure self-pin held: rem=%lu", (unsigned long)sr.rem_after_release);
+            }
+            REL(dc2);
+        }
+    }
     (void)f1;
 }
 
@@ -743,6 +960,58 @@ static void test_h14p6b_12_png_text_and_seh(IWICImagingFactory *wf)
                   (unsigned long)rc_before, (unsigned long)rc_after);
             REL(fe);
         }
+        REL(enc);
+    }
+
+    /* R1 #3 & #4: FrameEncodeBlockWriter::GetEnumerator live loop + BlockWriterEnum::Next/Clone self-pin */
+    enc = NULL;
+    if (SUCCEEDED(IWICImagingFactory_CreateEncoder(wf, &GUID_ContainerFormatPng, NULL, &enc)) && enc) {
+        IStream *mem = NULL;
+        CreateStreamOnHGlobal(NULL, TRUE, &mem);
+        IWICBitmapEncoder_Initialize(enc, mem, WICBitmapEncoderNoCache);
+        IWICBitmapFrameEncode *fe = NULL;
+        if (SUCCEEDED(IWICBitmapEncoder_CreateNewFrame(enc, &fe, NULL)) && fe) {
+            IWICBitmapFrameEncode_Initialize(fe, NULL);
+            IWICMetadataBlockWriter *bw = NULL;
+            if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)fe, &IID_IWICMetadataBlockWriter, (void **)&bw)) && bw) {
+                SelfRelMetaWriter w0 = { { &g_srmw_vtbl }, 1, bw, NULL, 0, 0, 0, 0 };
+                SelfRelMetaWriter w1 = { { &g_srmw_vtbl }, 1, NULL, NULL, 0, 0, 0, 0 };
+                IWICMetadataBlockWriter_AddWriter(bw, &w0.iface);
+                IWICMetadataBlockWriter_AddWriter(bw, &w1.iface);
+                /* Arm w0 so GetEnumerator's AddRef on w0 removes w1 from bw mid-loop */
+                w0.armed = 1;
+                IEnumUnknown *eu = NULL;
+                hr = IWICMetadataBlockWriter_GetEnumerator(bw, &eu);
+                CHECK(hr == S_OK && eu != NULL, "R1-3 BlockWriter GetEnumerator survived re-entrant remove hr=%#lx", (unsigned long)hr);
+                CHECK(w1.removed == 1 && w1.addref_after_remove == 0,
+                      "R1-3 GetEnumerator did not AddRef removed w1: removed=%d bad=%d", w1.removed, w1.addref_after_remove);
+                if (eu) {
+                    /* R1 #4a: BlockWriterEnum::Clone self-pin */
+                    w0.drop_target = (IUnknown *)eu;
+                    w0.rem_after_release = 0;
+                    w0.armed = 1;
+                    IEnumUnknown *eu_clone = NULL;
+                    hr = IEnumUnknown_Clone(eu, &eu_clone);
+                    CHECK(hr == S_OK && eu_clone != NULL, "R1-4 BlockWriterEnum::Clone survived self-release hr=%#lx", (unsigned long)hr);
+                    CHECK(w0.rem_after_release >= 1, "R1-4 BlockWriterEnum::Clone self-pin held: rem=%lu", (unsigned long)w0.rem_after_release);
+                    /* R1 #4b: BlockWriterEnum::Next self-pin on eu_clone */
+                    if (eu_clone) {
+                        w0.drop_target = (IUnknown *)eu_clone;
+                        w0.rem_after_release = 0;
+                        w0.armed = 1;
+                        IUnknown *got_item = NULL;
+                        ULONG fetched = 0;
+                        hr = IEnumUnknown_Next(eu_clone, 1, &got_item, &fetched);
+                        CHECK(hr == S_OK && fetched == 1, "R1-4 BlockWriterEnum::Next survived self-release hr=%#lx", (unsigned long)hr);
+                        CHECK(w0.rem_after_release >= 1, "R1-4 BlockWriterEnum::Next self-pin held: rem=%lu", (unsigned long)w0.rem_after_release);
+                        REL(got_item);
+                    }
+                }
+                REL(bw);
+            }
+            REL(fe);
+        }
+        REL(mem);
         REL(enc);
     }
 }

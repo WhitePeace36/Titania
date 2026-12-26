@@ -1333,6 +1333,7 @@ public:
     HRESULT WINAPI Next(ULONG n, tt::IUnknown **out, ULONG *fetched) override
     {
         if (!out || (n > 1 && !fetched)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IEnumUnknown_ *>(this));
         ULONG k = 0;
         for (; k < n && pos < items.size(); k++, pos++) { { tt::AppCall app; items[pos]->AddRef(); } out[k] = items[pos]; }
         if (fetched) *fetched = k;
@@ -1350,10 +1351,17 @@ public:
     {
         if (!out) return E_INVALIDARG;
         *out = nullptr;
+        SelfPin self_pin(static_cast<IEnumUnknown_ *>(this));
         BlockWriterEnum *e = new (std::nothrow) BlockWriterEnum();
         if (!e) return E_OUTOFMEMORY;
-        for (auto *u : items) { { tt::AppCall app; u->AddRef(); } e->items.push_back(u); }
+        tt::UnwindUndo e_undo(e, [](void *p) { ((BlockWriterEnum *)p)->Release(); });
+        for (size_t i = 0; i < items.size(); i++) {
+            tt::IUnknown *u = items[i];
+            { tt::AppCall app; u->AddRef(); }
+            e->items.push_back(u);
+        }
         e->pos = 0;
+        e_undo.end();
         *out = e;
         return S_OK;
     }
@@ -1902,9 +1910,14 @@ HRESULT WINAPI FrameEncodeBlockWriter::GetEnumerator(IEnumUnknown_ **e)
     SelfPin self_pin(static_cast<IWICBitmapFrameEncode_ *>(fe));
     BlockWriterEnum *en = new (std::nothrow) BlockWriterEnum();
     if (!en) return E_OUTOFMEMORY;
-    std::vector<IWICMetadataWriter_ *> snap = fe->f->meta_writers;
-    en->items.reserve(snap.size());
-    for (auto *w : snap) { { tt::AppCall app; w->AddRef(); } en->items.push_back(w); }
+    tt::UnwindUndo en_undo(en, [](void *p) { ((BlockWriterEnum *)p)->Release(); });
+    en->items.reserve(std::min<size_t>(fe->f->meta_writers.size(), kMaxMetaBlocks));
+    for (size_t i = 0; i < fe->f->meta_writers.size() && en->items.size() < kMaxMetaBlocks; i++) {
+        IWICMetadataWriter_ *w = fe->f->meta_writers[i];
+        { tt::AppCall app; w->AddRef(); }
+        en->items.push_back(w);
+    }
+    en_undo.end();
     *e = en;
     return S_OK;
 }

@@ -3220,6 +3220,9 @@ template <class I> struct DCFront : RTFront<I> {
      * places it). Both are copied into textures of the image's pixel box; the result replaces that box. */
     void WINAPI BlendImage(ID2D1Image *img, UINT32 mode, const D2D1_POINT_2F *offset, const D2D1_RECT_F *rect, UINT32 interp) override
     {
+        tt::CallRefs self_ref;
+        this->AddRef();
+        self_ref.hold(static_cast<I *>(this));
         D2D1_POINT_2F ov; D2D1_RECT_F rv;
         if (!this->probe_opt(offset, ov, offset) || !this->probe_opt(rect, rv, rect)) { RTL; r->set_error(E_INVALIDARG); return; }
         if (!img || mode > 25 /* D2D1_BLEND_MODE_DIVISION */ || interp > 5) { RTL; r->set_error(E_INVALIDARG); return; }
@@ -3663,6 +3666,8 @@ template <class F> HRESULT RT::on_texture(Bitmap *t, F draw)
         scratch->core.pool_max = 4;   /* its size changes with every texture */
         scratch->publish();
     }
+    ComPin self_pin(self);
+    ComPin scratch_pin(static_cast<ID2D1DeviceContext7 *>(scratch));
     RT &s = scratch->core;
     s.set_target(t);
     s.outer = this;
