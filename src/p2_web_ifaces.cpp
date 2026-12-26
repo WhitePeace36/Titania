@@ -5779,6 +5779,7 @@ HRESULT tt_p2_web_find_schema_decl(xmlDocPtr xsd_doc, const char *target_ns,
     *out = nullptr;
     if (!xsd_doc || !local_name) return E_INVALIDARG_;
     auto model = build_som_model(xsd_doc, target_ns);
+    if (!model) return E_OUTOFMEMORY_;
     if (is_attr) {
         for (auto &a : model->attributes) {
             if (a->name == local_name) {

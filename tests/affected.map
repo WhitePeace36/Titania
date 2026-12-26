@@ -14941,3 +14941,7 @@ src/netapi32.cpp                     ^test_h15m_net_1440\b
 src/netapi32_ext.cpp                 ^test_h15m_net_1440\b
 src/p2_inst_ext.cpp                  ^test_h15m_net_1440\b
 tests/test_h15m_net_1440.c           ^test_h15m_net_1440\b
+src/p2_web_mshtml_classes.cpp        ^test_h15l_scr_1440\b
+src/p2_web_script_classes.cpp        ^test_h15l_scr_1440\b
+src/p2_web_ifaces.cpp                ^test_h15l_scr_1440\b
+tests/test_h15l_scr_1440.c           ^test_h15l_scr_1440\b
