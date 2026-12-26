@@ -6915,6 +6915,7 @@ while time.time() < end and not os.path.exists(f\"{d}/done\"):
 run "test_h14e_tpiocp_1440 (Hunt-14E core threadpool/IOCP/sync/comm: H14E-1/2/5/6/7/8/10 + comm.cpp:545)" "TEST_H14E_TPIOCP_1440 OK" sh -c 'exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 python3 -I ../../tests/serial_loop.py "$TITANIA_PREFIX/dosdevices/com7" ../titania test_h14e_tpiocp_1440.exe'
 run "test_h14_oomgfx_1440 (SIB-OOM-7/8 & guest-probe/NX hardening in WIC & Direct2D)" "TEST_H14_OOMGFX_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_oomgfx_1440.exe
 run "test_h14_oomcry_1440 (Hunt-14 crypto/cert OOM, callback NX, TOCTOU & probe fixes: SIB-OOM-6/8, LT-C1-05..08, LT-C2-03, SIB-IO-9)" "TEST_H14_OOMCRY_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_oomcry_1440.exe
+run "test_h14_dplaymm_1440 (Hunt-14 LT-C2-05/07: enforce tt_code_callable + AppCall in opencl, d3drm, mm_drivers, mmio, msacm, msacm_choose, msvfw32, amd_adl)" "TEST_H14_DPLAYMM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=builtin TITANIA_DLLOVERRIDES=ddraw=b TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_dplaymm_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -17,6 +17,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/mpeg_audio.h"
 #include "acm.h"
@@ -1403,7 +1404,7 @@ static void WINAPI tt_midimap_modmCallback(HANDLE hmo, UINT wMsg, DWORD_PTR dwIn
     /* DriverCallback takes DCB_* in bits 0..2, whereas MODM_OPEN passes CALLBACK_* in bits 16..18. */
     DWORD dcb_type = (st.cb_flags & 0x00070000u) >> 16;
     if (dcb_type == 0) return;
-    if (dcb_type == 3u /* DCB_FUNCTION */ && !tt_mem_readable((void *)st.client_cb, 1)) return;
+    if (dcb_type == 3u /* DCB_FUNCTION */ && !tt_code_callable((const void *)st.client_cb)) return;
     auto drv_cb = wmm_fn<BOOL (WINAPI *)(DWORD_PTR, DWORD, HANDLE, DWORD, DWORD_PTR, DWORD_PTR, DWORD_PTR)>("DriverCallback");
     if (drv_cb)
         drv_cb(st.client_cb, dcb_type, st.hmidi_client ? st.hmidi_client : st.hmo,

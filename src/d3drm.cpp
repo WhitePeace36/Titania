@@ -4,6 +4,7 @@
  * devices, viewports, wraps, animations, and typed object arrays).
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/com_box.h"
 #include "util/fd_io.h"
 #include "util/file_save.h"
@@ -477,7 +478,7 @@ struct ObjState {
     {
         std::vector<DestroyCb> cbs;
         { tt::ScopedLock l(mu); cbs.swap(destroy_cbs); }
-        for (auto &c : cbs) { tt::AppCall app; c.cb(iface, c.ctx); }
+        for (auto &c : cbs) if (tt_code_callable((const void *)c.cb)) { tt::AppCall app; c.cb(iface, c.ctx); }
     }
     HRESULT set_name(const char *s)
     {
@@ -2720,7 +2721,7 @@ public:
                         if (mn.size() >= 8) mat->SetSpecular((D3DVALUE)mn[5], (D3DVALUE)mn[6], (D3DVALUE)mn[7]);
                         if (mn.size() >= 11) mat->SetEmissive((D3DVALUE)mn[8], (D3DVALUE)mn[9], (D3DVALUE)mn[10]);
                         lm.mat = mat;
-                        if (tex_cb) {
+                        if (tt_code_callable((const void *)tex_cb)) {
                             for (const auto &tc : mc.children) {
                                 if (!tc.is_ref && strcasecmp(tc.type.c_str(), "TextureFilename") == 0 && !tc.strs.empty()) {
                                     std::string tname = tc.strs[0];
@@ -3986,7 +3987,7 @@ public:
             xform_[3][2] += vel_.z * delta;
             cbs = move_cbs_;
         }
-        for (auto &c : cbs) { tt::AppCall app; c.cb(c.v3 ? (void *)&i3 : (void *)&i2, c.ctx, delta); }
+        for (auto &c : cbs) if (tt_code_callable((const void *)c.cb)) { tt::AppCall app; c.cb(c.v3 ? (void *)&i3 : (void *)&i2, c.ctx, delta); }
         {
             tt::ScopedLock l(g_d3drm_lock);
             for (auto *k : children_) {
@@ -4845,7 +4846,7 @@ class D3DRM_D3DDevice1 final {
 
     HRESULT enum_tex_formats(void *cb_p, void *ctx, bool pf_only)
     {
-        if (!cb_p || !tt_mem_readable(cb_p, 1)) return E_INVALIDARG;
+        if (!tt_code_callable(cb_p)) return E_INVALIDARG;
         static constexpr DDPixelFormat_ fmts[] = {
             { sizeof(DDPixelFormat_), 0x40u,        0, 32, 0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0 },
             { sizeof(DDPixelFormat_), 0x41u,        0, 32, 0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0xFF000000u },
@@ -7354,7 +7355,7 @@ public:
                     mb->addref();
                     named.push_back({ node.name, &mb->i2 });
                 }
-                if (want_mb && load_cb) {
+                if (want_mb && tt_code_callable((const void *)load_cb)) {
                     tt::IUnknown *obj = tt_guid_eq(*want_mb, IID_IDirect3DRMMeshBuilder3_) ? (tt::IUnknown *)&mb->i3 : (tt::IUnknown *)&mb->i2;
                     { tt::AppCall app; load_cb(obj, want_mb, load_arg); }
                 }
@@ -7368,7 +7369,7 @@ public:
                     D3DRMFrame *pf = D3DRMFrame::from_unknown(parent_frame);
                     if (pf) { pf->add_child(&fr->i2); pf->release(); }
                 }
-                if (want_fr && load_cb) {
+                if (want_fr && tt_code_callable((const void *)load_cb)) {
                     tt::IUnknown *obj = tt_guid_eq(*want_fr, IID_IDirect3DRMFrame3_) ? (tt::IUnknown *)&fr->i3 : (tt::IUnknown *)&fr->i2;
                     { tt::AppCall app; load_cb(obj, want_fr, load_arg); }
                 }

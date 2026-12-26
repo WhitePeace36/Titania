@@ -18,6 +18,7 @@
  */
 #include "amd_gpu.h"
 #include "display.h"
+#include "util/code_ptr.h"
 #include "util/guest_probe.h"
 #include "util/unwind_undo.h"
 #include <dirent.h>
@@ -192,7 +193,7 @@ struct Held {
 /* Invoke the program's ADL_MAIN_MALLOC_CALLBACK off-lock inside tt::AppCall and verify the returned buffer is writable. */
 static void *adl_call_alloc(adl_malloc_t fn, size_t bytes)
 {
-    if (!fn || !bytes || bytes > (size_t)INT_MAX) return nullptr;
+    if (!tt_code_callable((const void *)fn) || !bytes || bytes > (size_t)INT_MAX) return nullptr;
     void *p;
     { tt::AppCall app; p = fn((int)bytes); }
     if (!p || !tt_mem_writable(p, bytes)) return nullptr;
@@ -211,7 +212,7 @@ static bool valid_adapter(ADLContextImpl *c, int i) { return i >= 0 && (size_t)i
 static CDECL int tt_ADL2_Main_Control_Create(adl_malloc_t alloc, int enum_connected, void **out)
 {
     (void)enum_connected;   /* every adapter is connected */
-    if (!alloc) return ADL_ERR_INVALID_CALLBACK;
+    if (!tt_code_callable((const void *)alloc)) return ADL_ERR_INVALID_CALLBACK;
     if (!out) return ADL_ERR_NULL_POINTER;
     if (!tt_mem_writable(out, sizeof *out)) return ADL_ERR_INVALID_PARAM;
     ADLContextImpl *c = build(alloc);
@@ -248,7 +249,7 @@ static CDECL int tt_ADL2_Main_Control_Destroy(void *handle)
 static CDECL int tt_ADL_Main_Control_Create(adl_malloc_t alloc, int enum_connected)
 {
     (void)enum_connected;
-    if (!alloc) return ADL_ERR_INVALID_CALLBACK;
+    if (!tt_code_callable((const void *)alloc)) return ADL_ERR_INVALID_CALLBACK;
     {
         tt::ScopedLock l(adl_lock);
         if (adl_default) { adl_default->alloc = alloc; return ADL_OK; }

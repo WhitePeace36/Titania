@@ -11,6 +11,7 @@
  * Also: PlaySoundA, sndPlaySoundA/W (on top of PlaySoundW) and the GetClassLong(Ptr)A/W family.
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/unwind_undo.h"
 #include "util/ascii.h"
 #include "util/close_error.h"
@@ -215,7 +216,12 @@ static FOURCC name_proc(const WCHAR *name)
     for (int i = 0; i < 4 && dot + 1 + i < plus; i++) { WCHAR ch = dot[1 + i]; c[i] = (char)(ch < 128 ? tt_ascii_toupper(ch) : '?'); }
     return FCC(c[0], c[1], c[2], c[3]);
 }
-static LRESULT send(mmio *m, UINT msg, LPARAM a, LPARAM b) { return m->proc((char *)&m->info, msg, a, b); }
+static LRESULT send(mmio *m, UINT msg, LPARAM a, LPARAM b)
+{
+    if (!tt_code_callable((const void *)m->proc)) return -1;
+    tt::AppCall app;
+    return m->proc((char *)&m->info, msg, a, b);
+}
 /* Called with m->mu held: releases m->mu across the external MMIOPROC call and merges back its state updates. */
 static LRESULT send_locked(mmio *m, UINT msg, LPARAM a, LPARAM b)
 {
@@ -223,7 +229,8 @@ static LRESULT send_locked(mmio *m, UINT msg, LPARAM a, LPARAM b)
     MMIOINFO_ snap = before;
     IOPROC proc = m->proc;
     pthread_mutex_unlock(&m->mu);
-    LRESULT r = proc((char *)&snap, msg, a, b);
+    LRESULT r = -1;
+    if (tt_code_callable((const void *)proc)) { tt::AppCall app; r = proc((char *)&snap, msg, a, b); }
     pthread_mutex_lock(&m->mu);
     if (snap.lDiskOffset != before.lDiskOffset) m->info.lDiskOffset = snap.lDiskOffset;
     for (int i = 0; i < 3; i++)
@@ -1050,7 +1057,7 @@ static WINAPI void *tt_mmioInstallIOProc16(FOURCC f, void *proc, DWORD flags)
     if (f == 0 || (flags & ~kAllowed) != 0) return nullptr;
     DWORD op = flags & (MMIO_INSTALLPROC | MMIO_REMOVEPROC | MMIO_FINDPROC);
     if (op == 0) return nullptr;
-    if (op == MMIO_INSTALLPROC && (!proc || !tt_mem_readable(proc, 1))) return nullptr;
+    if (op == MMIO_INSTALLPROC && !tt_code_callable(proc)) return nullptr;
     return install_proc(f, (IOPROC)proc, flags, false);
 }
 /* user-defined messages (MMIOM_USER and up) to the file's I/O procedure */
@@ -1085,7 +1092,8 @@ static LRESULT rename_proc(const WCHAR *wfrom, const WCHAR *wto, const char *afr
     if (wide == wide_call) { a = wide ? (LPARAM)wfrom : (LPARAM)afrom; b = wide ? (LPARAM)wto : (LPARAM)ato; }
     else if (wide) { a = (LPARAM)(c1 = afrom ? tt_acp2w(afrom, -1) : nullptr); b = (LPARAM)(c2 = ato ? tt_acp2w(ato, -1) : nullptr); }
     else { a = (LPARAM)(c1 = wfrom ? tt_w2acp(wfrom, -1) : nullptr); b = (LPARAM)(c2 = wto ? tt_w2acp(wto, -1) : nullptr); }
-    LRESULT r = proc((char *)&mi, MMIOM_RENAME, a, b);
+    LRESULT r = -1;
+    if (tt_code_callable((const void *)proc)) { tt::AppCall app; r = proc((char *)&mi, MMIOM_RENAME, a, b); }
     free(c1); free(c2);
     proc_release(ent);
     return r;

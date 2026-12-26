@@ -20,6 +20,7 @@
  *     automatic ICM decompression for compressed DIBs.
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/dib.h"
 #include "util/str_conv.h"
 #include "util/k32_alloc.h"
@@ -1913,10 +1914,10 @@ static void teardown_hic(HicEntry *e)
             auto close_drv = lookup_api<LRESULT (WINAPI *)(HANDLE, LPARAM, LPARAM)>("winmm", "CloseDriver");
             if (close_drv) close_drv(e->hdrv, 0, 0);
         }
-    } else if (e->proc) {
+    } else if (e->proc && tt_code_callable((const void *)e->proc)) {
         { tt::AppCall app; e->proc(e->drv_id, e->h, DRV_CLOSE_, 0, 0); }
-        { tt::AppCall app; e->proc(0, e->h, DRV_DISABLE_, 0, 0); }
-        { tt::AppCall app; e->proc(0, e->h, DRV_FREE_, 0, 0); }
+        if (tt_code_callable((const void *)e->proc)) { tt::AppCall app; e->proc(0, e->h, DRV_DISABLE_, 0, 0); }
+        if (tt_code_callable((const void *)e->proc)) { tt::AppCall app; e->proc(0, e->h, DRV_FREE_, 0, 0); }
     }
     undo_entry.end();
     free_hic_entry(e);
@@ -1927,7 +1928,7 @@ static void teardown_hic(HicEntry *e)
 static HANDLE open_with_proc(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVERPROC_ proc,
                              HMODULE mod, const std::u16string &drv_name)
 {
-    if (!proc) return nullptr;
+    if (!tt_code_callable((const void *)proc)) return nullptr;
     auto *e = new (std::nothrow) HicEntry();
     if (!e) return nullptr;
     e->fccType = fccType;
@@ -1951,7 +1952,7 @@ static HANDLE open_with_proc(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVER
     /* Call driver lifecycle callbacks with g_ic_lock DROPPED */
     LRESULT loaded = 0;
     { tt::AppCall app; loaded = proc(0, h, DRV_LOAD_, 0, 0); }
-    if (!loaded) {
+    if (!loaded || !tt_code_callable((const void *)proc)) {
         undo_entry.end();
         free_hic_entry(e);
         return nullptr;
@@ -1965,10 +1966,13 @@ static HANDLE open_with_proc(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVER
     ico.dwVersion = ICVERSION_;
     ico.dwFlags = wMode;
     DWORD_PTR drv_id = 0;
-    { tt::AppCall app; drv_id = (DWORD_PTR)proc(0, h, DRV_OPEN_, 0, (LPARAM)&ico); }
+    if (tt_code_callable((const void *)proc)) {
+        tt::AppCall app;
+        drv_id = (DWORD_PTR)proc(0, h, DRV_OPEN_, 0, (LPARAM)&ico);
+    }
     if (!drv_id) {
-        { tt::AppCall app; proc(0, h, DRV_DISABLE_, 0, 0); }
-        { tt::AppCall app; proc(0, h, DRV_FREE_, 0, 0); }
+        if (tt_code_callable((const void *)proc)) { tt::AppCall app; proc(0, h, DRV_DISABLE_, 0, 0); }
+        if (tt_code_callable((const void *)proc)) { tt::AppCall app; proc(0, h, DRV_FREE_, 0, 0); }
         undo_entry.end();
         free_hic_entry(e);
         return nullptr;
@@ -2051,7 +2055,6 @@ static WINAPI HANDLE tt_ICOpen(DWORD fccType, DWORD fccHandler, UINT wMode);
 static WINAPI HANDLE tt_ICOpenFunction(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVERPROC_ lpfnHandler);
 static WINAPI LRESULT tt_ICClose(HANDLE hic);
 static WINAPI LRESULT tt_ICSendMessage(HANDLE hic, UINT msg, DWORD_PTR dw1, DWORD_PTR dw2);
-static bool is_exec_ptr(const void *p);
 
 static WINAPI BOOL tt_ICInfo(DWORD fccType, DWORD fccHandler, ICINFO_ *lpicinfo);
 static WINAPI HANDLE tt_ICLocate(DWORD fccType, DWORD fccHandler, BITMAPINFOHEADER_ *lpbiIn, BITMAPINFOHEADER_ *lpbiOut, WORD wFlags);
@@ -2467,7 +2470,7 @@ static WINAPI BOOL tt_ICInfo(DWORD fccType, DWORD fccHandler, ICINFO_ *lpicinfo)
 
     auto emit_item = [&](const InfoItem &it) -> BOOL {
         if (it.fn) {
-            if (!is_exec_ptr((const void *)it.fn)) return FALSE;
+            if (!tt_code_callable((const void *)it.fn)) return FALSE;
             LRESULT r = 0;
             { tt::AppCall app; r = it.fn(0, nullptr, ICM_GETINFO_, (LPARAM)lpicinfo, (LPARAM)sizeof(*lpicinfo)); }
             if (r <= 0) return FALSE;
@@ -2506,29 +2509,9 @@ static WINAPI BOOL tt_ICInfo(DWORD fccType, DWORD fccHandler, ICINFO_ *lpicinfo)
     return FALSE;
 }
 
-static bool is_exec_ptr(const void *p)
-{
-    if (!p) return false;
-    struct MBI_ { void *BaseAddress; void *AllocationBase; DWORD AllocationProtect;
-#if TT_64
-        DWORD Alignment1;
-#endif
-        SIZE_T RegionSize; DWORD State; DWORD Protect; DWORD Type;
-#if TT_64
-        DWORD Alignment2;
-#endif
-    };
-    MBI_ mbi{};
-    DWORD err = 0;
-    if (tt_virtual_query(p, &mbi, sizeof(mbi), &err) < sizeof(mbi)) return false;
-    return mbi.State == 0x1000u /* MEM_COMMIT */ &&
-           (mbi.Protect & 0xF0u /* PAGE_EXECUTE* */) != 0 &&
-           !(mbi.Protect & 0x100u /* PAGE_GUARD */);
-}
-
 static WINAPI HANDLE tt_ICOpenFunction(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVERPROC_ lpfnHandler)
 {
-    if (!is_exec_ptr((const void *)lpfnHandler)) return nullptr;
+    if (!tt_code_callable((const void *)lpfnHandler)) return nullptr;
     return open_with_proc(fourcc_lower(fccType), fourcc_lower(fccHandler), wMode, lpfnHandler, nullptr, {});
 }
 
@@ -2565,7 +2548,7 @@ static WINAPI HANDLE tt_ICOpen(DWORD fccType, DWORD fccHandler, UINT wMode)
     }
     if (has_inst) {
         if (found.flags & ICINSTALL_FUNCTION_) {
-            if (!is_exec_ptr((const void *)found.proc)) return nullptr;
+            if (!tt_code_callable((const void *)found.proc)) return nullptr;
             return open_with_proc(ft, fh, wMode, found.proc, nullptr, {});
         }
         if (found.flags & ICINSTALL_DRIVER_) {
@@ -2643,7 +2626,8 @@ static WINAPI LRESULT tt_ICSendMessage(HANDLE hic, UINT msg, DWORD_PTR dw1, DWOR
     if (hdrv) {
         auto send_drv = lookup_api<LRESULT (WINAPI *)(HANDLE, UINT, LPARAM, LPARAM)>("winmm", "SendDriverMessage");
         if (send_drv) r = send_drv(hdrv, msg, (LPARAM)dw1, (LPARAM)dw2);
-    } else if (proc) {
+    } else if (proc && tt_code_callable((const void *)proc)) {
+        tt::AppCall app;
         r = proc(drv_id, hic, msg, (LPARAM)dw1, (LPARAM)dw2);
     }
 

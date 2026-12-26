@@ -8,6 +8,7 @@
  * as Windows does when no driver offers a filter.
  */
 #include "ui.h"
+#include "util/code_ptr.h"
 #include "util/k32_alloc.h"
 #include <climits>
 #include <cstdint>
@@ -236,7 +237,10 @@ INT_PTR WINAPI choose_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         SetPropW_(d, (const WCHAR *)u"tt_acmchoose", (HANDLE)s);
         init(d, *s);
         /* the hook sees WM_INITDIALOG after the lists are filled, with lCustData (as for the common dialogs) */
-        if (s->c->fdwStyle & S_HOOK) return (INT_PTR)s->c->pfnHook(d, msg, wp, s->c->lCustData);
+        if ((s->c->fdwStyle & S_HOOK) && tt_code_callable((const void *)s->c->pfnHook)) {
+            tt::AppCall app;
+            return (INT_PTR)s->c->pfnHook(d, msg, wp, s->c->lCustData);
+        }
         return TRUE;
     }
     if (!s) return FALSE;
@@ -244,11 +248,16 @@ INT_PTR WINAPI choose_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         /* remove in WM_NCDESTROY (not WM_DESTROY) so hooks still receive WM_DESTROY, child teardown and WM_NCDESTROY */
         UI("user32", RemovePropW, HANDLE (WINAPI *)(HWND, const WCHAR *));
         RemovePropW_(d, (const WCHAR *)u"tt_acmchoose");
-        if (s->c->fdwStyle & S_HOOK) s->c->pfnHook(d, msg, wp, lp);
+        if ((s->c->fdwStyle & S_HOOK) && tt_code_callable((const void *)s->c->pfnHook)) {
+            tt::AppCall app;
+            s->c->pfnHook(d, msg, wp, lp);
+        }
         return FALSE;
     }
-    if (s->c->fdwStyle & S_HOOK) {
-        if (UINT r = s->c->pfnHook(d, msg, wp, lp)) return (INT_PTR)r;
+    if ((s->c->fdwStyle & S_HOOK) && tt_code_callable((const void *)s->c->pfnHook)) {
+        UINT r = 0;
+        { tt::AppCall app; r = s->c->pfnHook(d, msg, wp, lp); }
+        if (r) return (INT_PTR)r;
     }
     if (msg != WM_COMMAND_) return FALSE;
     switch (UI_LOWORD(wp)) {
@@ -317,7 +326,7 @@ MMRESULT check(const void *p, DWORD size)
 }
 template <class C> MMRESULT check_tail(const CHOOSE<C> *c)
 {
-    if ((c->fdwStyle & S_HOOK) && (!c->pfnHook || !tt_mem_readable((const void *)c->pfnHook, 1))) return INVALPARAM;
+    if ((c->fdwStyle & S_HOOK) && !tt_code_callable((const void *)c->pfnHook)) return INVALPARAM;
     if ((c->fdwStyle & S_TEMPLATEHANDLE) && !c->hInstance) return INVALHANDLE;
     if ((c->fdwStyle & S_TEMPLATE) && !(c->fdwStyle & S_TEMPLATEHANDLE) && (!c->hInstance || !c->pszTemplateName)) return INVALHANDLE;
     return NOERROR_;

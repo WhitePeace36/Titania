@@ -14104,3 +14104,13 @@ src/crypto_ssl.inc                   ^test_h14_oomcry_1440\b
 src/msasn1.cpp                       ^test_h14_oomcry_1440\b
 src/wintrust_cat.cpp                 ^test_h14_oomcry_1440\b
 tests/test_h14_oomcry_1440.c         ^test_h14_oomcry_1440\b
+# test_h14_dplaymm_1440: Hunt-14 LT-C2-05/07 tt_code_callable + AppCall across media/compute/ADL
+src/opencl.cpp                       ^test_h14_dplaymm_1440\b
+src/d3drm.cpp                        ^test_h14_dplaymm_1440\b
+src/mm_drivers.cpp                   ^test_h14_dplaymm_1440\b
+src/mmio.cpp                         ^test_h14_dplaymm_1440\b
+src/msacm.cpp                        ^test_h14_dplaymm_1440\b
+src/msacm_choose.cpp                 ^test_h14_dplaymm_1440\b
+src/msvfw32.cpp                      ^test_h14_dplaymm_1440\b
+src/amd_adl.cpp                      ^test_h14_dplaymm_1440\b
+tests/test_h14_dplaymm_1440.c        ^test_h14_dplaymm_1440\b

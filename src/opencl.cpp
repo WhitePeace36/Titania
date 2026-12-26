@@ -20,6 +20,7 @@
  *     pointer-sized.
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/guest_probe.h"
 #include <atomic>
 #include <dlfcn.h>
@@ -913,7 +914,7 @@ static void host_ctx_notify_tramp(const char *errinfo, const void *private_info,
         auto it = cl_ctx_notify_cbs.find(id);
         if (it != cl_ctx_notify_cbs.end()) rec = it->second;
     }
-    if (rec.guest_fn && tt_mem_readable(rec.guest_fn, 1)) {
+    if (tt_code_callable(rec.guest_fn)) {
         tt_ensure_thread();
         tt::AppCall app;
         ((win_cl_context_notify_fn)rec.guest_fn)(errinfo, private_info, cb, rec.guest_user);
@@ -950,7 +951,7 @@ static void attach_ctx_notify_track(cl_context ctx, uintptr_t notify_id)
 static void host_program_notify_tramp(cl_program program, void *user_data)
 {
     CallbackRecord rec = {};
-    if (take_oneshot_cb((uintptr_t)user_data, &rec) && rec.guest_fn && tt_mem_readable(rec.guest_fn, 1)) {
+    if (take_oneshot_cb((uintptr_t)user_data, &rec) && tt_code_callable(rec.guest_fn)) {
         tt_ensure_thread();
         tt::AppCall app;
         ((win_cl_program_notify_fn)rec.guest_fn)(program, rec.guest_user);
@@ -960,7 +961,7 @@ static void host_program_notify_tramp(cl_program program, void *user_data)
 static void host_mem_dtor_tramp(cl_mem memobj, void *user_data)
 {
     CallbackRecord rec = {};
-    if (take_oneshot_cb((uintptr_t)user_data, &rec) && rec.guest_fn && tt_mem_readable(rec.guest_fn, 1)) {
+    if (take_oneshot_cb((uintptr_t)user_data, &rec) && tt_code_callable(rec.guest_fn)) {
         tt_ensure_thread();
         tt::AppCall app;
         ((win_cl_mem_dtor_fn)rec.guest_fn)(memobj, rec.guest_user);
@@ -970,7 +971,7 @@ static void host_mem_dtor_tramp(cl_mem memobj, void *user_data)
 static void host_event_cb_tramp(cl_event event, cl_int status, void *user_data)
 {
     CallbackRecord rec = {};
-    if (take_oneshot_cb((uintptr_t)user_data, &rec) && rec.guest_fn && tt_mem_readable(rec.guest_fn, 1)) {
+    if (take_oneshot_cb((uintptr_t)user_data, &rec) && tt_code_callable(rec.guest_fn)) {
         tt_ensure_thread();
         tt::AppCall app;
         ((win_cl_event_cb_fn)rec.guest_fn)(event, status, rec.guest_user);
@@ -980,7 +981,7 @@ static void host_event_cb_tramp(cl_event event, cl_int status, void *user_data)
 static void host_ctx_dtor_tramp(cl_context ctx, void *user_data)
 {
     CallbackRecord rec = {};
-    if (take_oneshot_cb((uintptr_t)user_data, &rec) && rec.guest_fn && tt_mem_readable(rec.guest_fn, 1)) {
+    if (take_oneshot_cb((uintptr_t)user_data, &rec) && tt_code_callable(rec.guest_fn)) {
         tt_ensure_thread();
         tt::AppCall app;
         ((win_cl_ctx_dtor_fn)rec.guest_fn)(ctx, rec.guest_user);
@@ -990,7 +991,7 @@ static void host_ctx_dtor_tramp(cl_context ctx, void *user_data)
 static void host_svm_free_tramp(cl_command_queue queue, cl_uint num_svm_pointers, void *svm_pointers[], void *user_data)
 {
     CallbackRecord rec = {};
-    if (take_oneshot_cb((uintptr_t)user_data, &rec) && rec.guest_fn && tt_mem_readable(rec.guest_fn, 1)) {
+    if (take_oneshot_cb((uintptr_t)user_data, &rec) && tt_code_callable(rec.guest_fn)) {
         tt_ensure_thread();
         tt::AppCall app;
         ((win_cl_svm_free_fn)rec.guest_fn)(queue, num_svm_pointers, svm_pointers, rec.guest_user);
@@ -1009,7 +1010,7 @@ static void host_native_kernel_tramp(void *wrapped_args)
     NativeKernelHeader hdr = {};
     memcpy(&hdr, wrapped_args, sizeof(hdr));
     CallbackRecord rec = {};
-    if (take_oneshot_cb((uintptr_t)hdr.cb_id, &rec) && rec.guest_fn && tt_mem_readable(rec.guest_fn, 1)) {
+    if (take_oneshot_cb((uintptr_t)hdr.cb_id, &rec) && tt_code_callable(rec.guest_fn)) {
         void *user_args = hdr.orig_cb_args ? ((uint8_t *)wrapped_args + sizeof(NativeKernelHeader)) : nullptr;
         tt_ensure_thread();
         tt::AppCall app;
@@ -2866,7 +2867,7 @@ static WINAPI cl_int tt_clEnqueueNativeKernel(cl_command_queue command_queue, wi
                                               cl_event *event)
 {
     if (!probe_wait_list(num_events_in_wait_list, event_wait_list, event)) return CL_INVALID_EVENT_WAIT_LIST;
-    if (!user_func || !tt_mem_readable((const void *)user_func, 1)) return CL_INVALID_VALUE;
+    if (!tt_code_callable((const void *)user_func)) return CL_INVALID_VALUE;
     if ((!args && (cb_args > 0 || num_mem_objects > 0)) || (args && cb_args == 0)) return CL_INVALID_VALUE;
     if (num_mem_objects > 0 && (!mem_list || !args_mem_loc)) return CL_INVALID_VALUE;
     if (num_mem_objects == 0 && (mem_list || args_mem_loc)) return CL_INVALID_VALUE;
