@@ -6,6 +6,7 @@
 #include "mshtml_internal.h"
 #include "util/ascii.h"
 #include "util/str_conv.h"
+#include "util/unwind_undo.h"
 
 #include <pthread.h>
 #include <cmath>
@@ -2017,7 +2018,15 @@ class HtmlStyleObj final : public IHTMLStyle_s {
             if (it != store_->expandos_.end()) exp = it->second;
         }
         pthread_mutex_unlock(&store_->mu_);
-        if (exp) return tt_VariantCopy(val, &exp->v);
+        if (exp) {
+            auto *eh = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(exp));
+            if (!eh) return E_OUTOFMEMORY;
+            tt::UnwindUndo eh_u(eh, [](void *p) { delete static_cast<std::shared_ptr<VariantBox> *>(p); });
+            HRESULT hr = tt_VariantCopy(val, &(*eh)->v);
+            eh_u.end();
+            delete eh;
+            return hr;
+        }
         val->vt = VT_BSTR;
         if (!found) { val->bstrVal = nullptr; return S_OK; }
         BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(sval.c_str()), (UINT)sval.size());
@@ -2102,14 +2111,18 @@ class HtmlStyleObj final : public IHTMLStyle_s {
                 return E_INVALIDARG;
             BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(nm.c_str()), (UINT)nm.size());
             if (!bnm) return E_OUTOFMEMORY;
+            tt::UnwindUndo bnm_u(bnm, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
             HRESULT hr = core_set_attribute(bnm, pdp->rgvarg[0], 0);
+            bnm_u.end();
             tt_SysFreeString(bnm);
             return hr;
         }
         if ((wFlags & 2) && pvarRes) {
             BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(nm.c_str()), (UINT)nm.size());
             if (!bnm) return E_OUTOFMEMORY;
+            tt::UnwindUndo bnm_u(bnm, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
             HRESULT hr = core_get_attribute(bnm, 0, pvarRes);
+            bnm_u.end();
             tt_SysFreeString(bnm);
             return hr;
         }

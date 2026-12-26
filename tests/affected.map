@@ -14921,3 +14921,14 @@ src/ntdll_ktm_syscalls.cpp           ^test_h15n_a_1440\b
 src/resutils.cpp                     ^test_h15n_a_1440\b
 src/hnetcfg.cpp                      ^test_h15n_a_1440\b
 tests/test_h15n_a_1440.c             ^test_h15n_a_1440\b
+
+# test_h15l_dom_1440: Hunt-15 P5B MSHTML DOM/ActiveX/Script/XHR (H15L-3/4/21/22/23/24/25/32)
+src/mshtml_dom.cpp                   ^test_h15l_dom_1440\b
+src/mshtml_doc.cpp                   ^test_h15l_dom_1440\b
+src/mshtml_location.cpp              ^test_h15l_dom_1440\b
+src/mshtml_events.cpp                ^test_h15l_dom_1440\b
+src/mshtml_xhr.cpp                   ^test_h15l_dom_1440\b
+src/mshtml_style.cpp                 ^test_h15l_dom_1440\b
+src/mshtml_script.cpp                ^test_h15l_dom_1440\b
+src/mshtml_activex.cpp               ^test_h15l_dom_1440\b
+tests/test_h15l_dom_1440.c           ^test_h15l_dom_1440\b

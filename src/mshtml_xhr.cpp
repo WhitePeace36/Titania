@@ -531,14 +531,18 @@ static LRESULT WINAPI mshtml_msg_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
     if (msg == WM_MSHTML_DOC_READY && lp) {
         if (auto *host = acquire_live_doc_host((uintptr_t)lp)) {
+            tt::UnwindUndo h_u(host, [](void *p) { static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); });
             host->host_fire_readystate_notify();
+            h_u.end();
             host->host_release_inner();
         }
         return 0;
     }
     if (msg == WM_MSHTML_UPDATE_UI && lp) {
         if (auto *host = acquire_live_doc_host((uintptr_t)lp)) {
+            tt::UnwindUndo h_u(host, [](void *p) { static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); });
             host->host_fire_update_ui(wp);
+            h_u.end();
             host->host_release_inner();
         }
         return 0;
@@ -706,15 +710,15 @@ static void deliver_mshtml_timer(HWND hwnd, LONG id)
 static void deliver_mshtml_post_msg(MshtmlPostedMsg *m)
 {
     if (!m) return;
-    uintptr_t token = m->doc_token;
-    std::u16string data = std::move(m->data);
-    std::u16string origin = std::move(m->origin);
-    tt::ComBox<IDispatch> src = std::move(m->source);
-    delete m;
-    if (auto *host = acquire_live_doc_host(token)) {
-        host->host_dispatch_window_message(data, origin, src.get());
+    tt::UnwindUndo m_u(m, [](void *p) { delete static_cast<MshtmlPostedMsg *>(p); });
+    if (auto *host = acquire_live_doc_host(m->doc_token)) {
+        tt::UnwindUndo h_u(host, [](void *p) { static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); });
+        host->host_dispatch_window_message(m->data, m->origin, m->source.get());
+        h_u.end();
         host->host_release_inner();
     }
+    m_u.end();
+    delete m;
 }
 
 HRESULT tt_mshtml_window_set_timer(uintptr_t doc_token, IDispatch *cb, LONG msec, bool is_interval, LONG *out_id)
@@ -871,12 +875,16 @@ void tt_mshtml_window_post_storage(uintptr_t doc_token, bool is_local,
     tt_mshtml_post_task([](void *p) {
         auto *s = static_cast<StorageJob *>(p);
         if (!s) return;
+        tt::UnwindUndo s_u(s, [](void *q) { delete static_cast<StorageJob *>(q); });
         if (auto *h = acquire_live_doc_host(s->tok)) {
+            tt::UnwindUndo h_u(h, [](void *q) { static_cast<IMshtmlDocumentHost *>(q)->host_release_inner(); });
             h->host_dispatch_storage_event(s->is_local, s->has_key, s->key,
                                            s->has_old, s->old_val, s->has_new, s->new_val,
                                            s->url, s->area.get());
+            h_u.end();
             h->host_release_inner();
         }
+        s_u.end();
         delete s;
     }, j, [](void *p) { delete static_cast<StorageJob *>(p); });
 }
@@ -1088,7 +1096,30 @@ static std::string resolve_xhr_url(const std::u16string &base_u16, const std::u1
     return tt_u16_to_utf8(req_u16);
 }
 
-static HRESULT extract_body_bytes(const VARIANT &in, std::string &out, bool *is_text)
+static HRESULT append_bstr_utf8_x(BSTR b, tt::TryBuf &out, size_t max_units)
+{
+    if (!b) return S_OK;
+    size_t len = 0;
+    if (!tt_safe_cwcsnlen(reinterpret_cast<const WCHAR *>(b), max_units, &len)) return E_INVALIDARG;
+    size_t off = 0;
+    while (off < len) {
+        size_t take = len - off;
+        if (take > 4096) take = 4096;
+        WCHAR wbuf[4096];
+        memcpy(wbuf, b + off, take * sizeof(WCHAR));
+        /* Keep surrogate pairs intact across chunk boundaries */
+        if (take > 1 && off + take < len && wbuf[take - 1] >= 0xD800 && wbuf[take - 1] <= 0xDBFF)
+            take--;
+        char u8[4096 * 3 + 4];
+        int n = tt_utf16_to_utf8(wbuf, (int)take, u8, (int)sizeof(u8));
+        if (n < 0) return E_FAIL;
+        if (n > 0 && !out.append(u8, (size_t)n)) return E_OUTOFMEMORY;
+        off += take;
+    }
+    return S_OK;
+}
+
+static HRESULT extract_body_bytes(const VARIANT &in, tt::TryBuf &out, bool *is_text)
 {
     if (is_text) *is_text = false;
     VARIANT v = in;
@@ -1102,9 +1133,8 @@ static HRESULT extract_body_bytes(const VARIANT &in, std::string &out, bool *is_
     case VT_ERROR:
         return S_OK;
     case VT_BSTR: {
-        std::u16string u16;
-        if (v.bstrVal && !read_bstr_x(v.bstrVal, u16, 16u * 1024u * 1024u)) return E_INVALIDARG;
-        out = tt_u16_to_utf8(u16);
+        HRESULT hr = append_bstr_utf8_x(v.bstrVal, out, 16u * 1024u * 1024u);
+        if (hr < 0) return hr;
         if (is_text) *is_text = true;
         return S_OK;
     }
@@ -1119,7 +1149,7 @@ static HRESULT extract_body_bytes(const VARIANT &in, std::string &out, bool *is_
             if (n > 64u * 1024u * 1024u) return E_OUTOFMEMORY;
             if (n > 0) {
                 if (!sa.pvData || !tt_mem_readable(sa.pvData, n)) return E_INVALIDARG;
-                out.assign(static_cast<const char *>(sa.pvData), n);
+                if (!out.append(sa.pvData, n)) return E_OUTOFMEMORY;
             }
         }
         return S_OK;
@@ -1127,10 +1157,9 @@ static HRESULT extract_body_bytes(const VARIANT &in, std::string &out, bool *is_
         VARIANT c;
         tt_VariantInit(&c);
         if (tt_VariantChangeType(&c, &v, 0, VT_BSTR) < 0) return E_INVALIDARG;
-        std::u16string u16;
-        if (c.bstrVal) read_bstr_x(c.bstrVal, u16, 16u * 1024u * 1024u);
+        HRESULT hr = append_bstr_utf8_x(c.bstrVal, out, 16u * 1024u * 1024u);
         tt_VariantClear(&c);
-        out = tt_u16_to_utf8(u16);
+        if (hr < 0) return hr;
         if (is_text) *is_text = true;
         return S_OK;
     }
@@ -1212,16 +1241,22 @@ static HRESULT get_handler_var(pthread_mutex_t &mu, const tt::ComBox<IDispatch> 
 {
     if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER;
     tt_VariantInit(p);
-    tt::ComBox<IDispatch> snap;
-    { tt::ScopedLock l(mu); snap = slot; }
-    IDispatch *d = snap.get();
+    auto *sh = new (std::nothrow) tt::ComBox<IDispatch>();
+    if (!sh) return E_OUTOFMEMORY;
+    tt::UnwindUndo sh_u(sh, [](void *q) { delete static_cast<tt::ComBox<IDispatch> *>(q); });
+    { tt::ScopedLock l(mu); *sh = slot; }
+    IDispatch *d = sh->get();
     if (!d) {
+        sh_u.end();
+        delete sh;
         p->vt = VT_NULL;
         return S_OK;
     }
     tt::com_addref_safe(d);
     p->vt = VT_DISPATCH;
     p->pdispVal = d;
+    sh_u.end();
+    delete sh;
     return S_OK;
 }
 
@@ -1553,22 +1588,30 @@ public:
 
     void on_async_msg(WPARAM wp)
     {
+        tt::UnwindUndo self_u(this, [](void *p) { static_cast<HtmlXhrObj *>(p)->Release(); });
         if (wp == 1) {
+            self_u.end();
             Release();
             return;
         }
         if (wp == 2) {
-            tt::ComBox<IDispatch> h;
-            bool fire = false;
-            {
-                tt::ScopedLock l(mu_);
-                if (pending_timeout_) {
-                    pending_timeout_ = false;
-                    h = ontimeout_;
-                    fire = true;
+            auto *hh = new (std::nothrow) tt::ComBox<IDispatch>();
+            if (hh) {
+                tt::UnwindUndo hh_u(hh, [](void *p) { delete static_cast<tt::ComBox<IDispatch> *>(p); });
+                bool fire = false;
+                {
+                    tt::ScopedLock l(mu_);
+                    if (pending_timeout_) {
+                        pending_timeout_ = false;
+                        *hh = ontimeout_;
+                        fire = true;
+                    }
                 }
+                if (fire && hh->get()) invoke_mshtml_event_handler(hh->get(), static_cast<IDispatch *>(this));
+                hh_u.end();
+                delete hh;
             }
-            if (fire && h.get()) invoke_mshtml_event_handler(h.get(), static_cast<IDispatch *>(this));
+            self_u.end();
             Release();
             return;
         }
@@ -1583,6 +1626,7 @@ public:
             }
             fire_readystatechange_now();
         }
+        self_u.end();
         Release();
     }
 
@@ -1963,19 +2007,21 @@ public:
             as = async_mode_;
         }
 
-        std::string body_data;
+        auto *body_data = new (std::nothrow) tt::TryBuf();
+        if (!body_data) return E_OUTOFMEMORY;
+        tt::UnwindUndo body_u(body_data, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         bool body_is_text = false;
-        HRESULT bhr = extract_body_bytes(varBody, body_data, &body_is_text);
-        if (bhr < 0) return bhr;
+        HRESULT bhr = extract_body_bytes(varBody, *body_data, &body_is_text);
+        if (bhr < 0) { body_u.end(); delete body_data; return bhr; }
 
         /* Win11/IE11 fires onreadystatechange(OPENED=1) at start of send() */
         fire_readystatechange_now();
 
         HWND w = as ? mshtml_thread_window() : nullptr;
-        if (as && !w) return E_OUTOFMEMORY;
+        if (as && !w) { body_u.end(); delete body_data; return E_OUTOFMEMORY; }
 
         tt_http_req *r = new (std::nothrow) tt_http_req();
-        if (!r) return E_OUTOFMEMORY;
+        if (!r) { body_u.end(); delete body_data; return E_OUTOFMEMORY; }
 
         /* Snapshot request config & claim in_flight_ under mu_, then start HTTP off-lock. */
         unsigned my_gen = 0;
@@ -1983,7 +2029,7 @@ public:
             bool need_wnd = false;
             {
                 tt::ScopedLock l(mu_);
-                if (ready_state_ != 1 || in_flight_) { delete r; return E_FAIL; }
+                if (ready_state_ != 1 || in_flight_) { delete r; body_u.end(); delete body_data; return E_FAIL; }
                 as = async_mode_;
                 if (as && !w) {
                     need_wnd = true;
@@ -2005,7 +2051,7 @@ public:
             }
             if (need_wnd) {
                 w = mshtml_thread_window();
-                if (!w) { delete r; return E_OUTOFMEMORY; }
+                if (!w) { delete r; body_u.end(); delete body_data; return E_OUTOFMEMORY; }
             }
         }
 
@@ -2013,12 +2059,12 @@ public:
             for (const auto &p : r->headers) if (!strcasecmp(p.first.c_str(), nm)) return true;
             return false;
         };
-        if (body_is_text && !body_data.empty() && !has_hdr("Content-Type"))
+        if (body_is_text && body_data->size() > 0 && !has_hdr("Content-Type"))
             r->headers.push_back({ "Content-Type", "text/plain;charset=UTF-8" });
         r->agent = "Mozilla/4.0 (compatible; MSIE 8.0; Windows NT 10.0)";
         r->decompress = true;
-        if (!body_data.empty() || r->method == "POST" || r->method == "PUT") {
-            r->upload_total = body_data.size();
+        if (body_data->size() > 0 || r->method == "POST" || r->method == "PUT") {
+            r->upload_total = body_data->size();
             if (!r->upload_total) r->headers.push_back({ "Content-Length", "0" });
         }
 
@@ -2028,9 +2074,14 @@ public:
                 if (gen_ == my_gen) in_flight_ = false;
             }
             delete r;
+            body_u.end();
+            delete body_data;
             return (HRESULT)0x800C0005u /* INET_E_RESOURCE_NOT_FOUND */;
         }
-        if (!body_data.empty()) tt_http_write(r, body_data.data(), body_data.size());
+        if (body_data->size() > 0) tt_http_write(r, body_data->data(), body_data->size());
+        body_u.end();
+        delete body_data;
+        body_data = nullptr;
 
         {
             tt::ScopedLock l(mu_);
@@ -2508,18 +2559,25 @@ public:
                 if (sniffed && ctmf) ctmf(sniffed);
             }
         }
-        tt::ComBox<IDispatch> h;
-        bool still_live = false;
-        {
-            tt::ScopedLock l(mu_);
-            still_live = (gen_ == ev_gen);
-            if (still_live) {
-                if (ev_outcome == XDR_MSG_LOAD) h = onload_;
-                else if (ev_outcome == XDR_MSG_TIMEOUT) h = ontimeout_;
-                else h = onerror_;
+        tt::UnwindUndo self_u(this, [](void *p) { static_cast<HtmlXdrObj *>(p)->Release(); });
+        auto *hh = new (std::nothrow) tt::ComBox<IDispatch>();
+        if (hh) {
+            tt::UnwindUndo hh_u(hh, [](void *p) { delete static_cast<tt::ComBox<IDispatch> *>(p); });
+            bool still_live = false;
+            {
+                tt::ScopedLock l(mu_);
+                still_live = (gen_ == ev_gen);
+                if (still_live) {
+                    if (ev_outcome == XDR_MSG_LOAD) *hh = onload_;
+                    else if (ev_outcome == XDR_MSG_TIMEOUT) *hh = ontimeout_;
+                    else *hh = onerror_;
+                }
             }
+            if (still_live && hh->get()) invoke_mshtml_event_handler(hh->get(), static_cast<IDispatch *>(this));
+            hh_u.end();
+            delete hh;
         }
-        if (still_live && h.get()) invoke_mshtml_event_handler(h.get(), static_cast<IDispatch *>(this));
+        self_u.end();
         Release();
     }
 
@@ -2654,7 +2712,7 @@ public:
     HRESULT WINAPI send(VARIANT varBody) override
     {
         SelfPin<HtmlXdrObj> pin(this);
-        std::string body_data;
+        tt::TryBuf body_data;
         bool body_is_text = false;
         HRESULT bhr = extract_body_bytes(varBody, body_data, &body_is_text);
         if (bhr < 0) return bhr;
@@ -2690,7 +2748,7 @@ public:
         r->agent = "Mozilla/4.0 (compatible; MSIE 8.0; Windows NT 10.0)";
         if (!origin_hdr.empty()) r->headers.push_back({ "Origin", std::move(origin_hdr) });
         r->decompress = true;
-        if (!body_data.empty() && r->method == "POST") {
+        if (body_data.size() > 0 && r->method == "POST") {
             r->headers.push_back({ "Content-Type", "text/plain;charset=UTF-8" });
             r->upload_total = body_data.size();
         }
@@ -2702,7 +2760,7 @@ public:
             delete r;
             return (HRESULT)0x800C0005u;
         }
-        if (!body_data.empty() && r->method == "POST") tt_http_write(r, body_data.data(), body_data.size());
+        if (body_data.size() > 0 && r->method == "POST") tt_http_write(r, body_data.data(), body_data.size());
 
         tt::ScopedLock l(mu_);
         if (gen_ != my_gen) {

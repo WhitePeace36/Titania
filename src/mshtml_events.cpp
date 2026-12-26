@@ -417,6 +417,33 @@ static HRESULT qi_com_box(const tt::ComBox<tt::IUnknown> &box, const GUID &iid, 
     return S_OK;
 }
 
+static HRESULT qi_com_box_locked(pthread_mutex_t &mu, const tt::ComBox<tt::IUnknown> &slot, const GUID &iid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    auto *bh = new (std::nothrow) tt::ComBox<tt::IUnknown>();
+    if (!bh) return E_OUTOFMEMORY;
+    tt::UnwindUndo bh_u(bh, [](void *p) { delete static_cast<tt::ComBox<tt::IUnknown> *>(p); });
+    pthread_mutex_lock(&mu);
+    *bh = slot;
+    pthread_mutex_unlock(&mu);
+    HRESULT hr = qi_com_box(*bh, iid, ppv);
+    bh_u.end();
+    delete bh;
+    return hr;
+}
+
+static HRESULT copy_variant_box_ev(std::shared_ptr<VariantBox> &&box, VARIANT *out)
+{
+    auto *bh = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(box));
+    if (!bh) return E_OUTOFMEMORY;
+    tt::UnwindUndo bh_u(bh, [](void *p) { delete static_cast<std::shared_ptr<VariantBox> *>(p); });
+    HRESULT hr = tt_VariantCopy(out, &(*bh)->v);
+    bh_u.end();
+    delete bh;
+    return hr;
+}
+
 static tt::ComBox<tt::IUnknown> box_from_guest(void *unk)
 {
     if (!unk || !tt_probe_com_iface(unk)) return {};
@@ -490,7 +517,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
             auto it = o_->d_->expandos.find(tt_u16_ascii_lower(nm));
             if (it != o_->d_->expandos.end()) found = it->second;
             pthread_mutex_unlock(&o_->d_->mu_);
-            if (found) return tt_VariantCopy(val, &found->v);
+            if (found) return copy_variant_box_ev(std::move(found), val);
             val->vt = VT_NULL;
             return S_OK;
         }
@@ -510,13 +537,13 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
         HRESULT WINAPI put_propertyName(BSTR v) override { std::u16string s; if (!read_bstr_ev(v, s)) return E_INVALIDARG; pthread_mutex_lock(&o_->d_->mu_); o_->d_->property_name = std::move(s); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_propertyName(BSTR *p) override { pthread_mutex_lock(&o_->d_->mu_); std::u16string s = o_->d_->property_name; pthread_mutex_unlock(&o_->d_->mu_); return mshtml_alloc_bstr_opt(s, !s.empty(), p); }
         HRESULT WINAPI putref_bookmarks(void *v) override { auto nb = box_from_guest(v); tt::ComBox<tt::IUnknown> ob; pthread_mutex_lock(&o_->d_->mu_); ob = std::move(o_->d_->bookmarks); o_->d_->bookmarks = std::move(nb); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_bookmarks(void **p) override { pthread_mutex_lock(&o_->d_->mu_); auto b = o_->d_->bookmarks; pthread_mutex_unlock(&o_->d_->mu_); return qi_com_box(b, IID_IUnknown, p); }
+        HRESULT WINAPI get_bookmarks(void **p) override { return qi_com_box_locked(o_->d_->mu_, o_->d_->bookmarks, IID_IUnknown, p); }
         HRESULT WINAPI putref_recordset(IDispatch *v) override { auto nb = box_from_guest(v); tt::ComBox<tt::IUnknown> ob; pthread_mutex_lock(&o_->d_->mu_); ob = std::move(o_->d_->recordset); o_->d_->recordset = std::move(nb); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_recordset(IDispatch **p) override { pthread_mutex_lock(&o_->d_->mu_); auto b = o_->d_->recordset; pthread_mutex_unlock(&o_->d_->mu_); return qi_com_box(b, IID_IDispatch_ev, reinterpret_cast<void **>(p)); }
+        HRESULT WINAPI get_recordset(IDispatch **p) override { return qi_com_box_locked(o_->d_->mu_, o_->d_->recordset, IID_IDispatch_ev, reinterpret_cast<void **>(p)); }
         HRESULT WINAPI put_dataFld(BSTR v) override { std::u16string s; if (!read_bstr_ev(v, s)) return E_INVALIDARG; pthread_mutex_lock(&o_->d_->mu_); o_->d_->data_fld = std::move(s); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_dataFld(BSTR *p) override { pthread_mutex_lock(&o_->d_->mu_); std::u16string s = o_->d_->data_fld; pthread_mutex_unlock(&o_->d_->mu_); return mshtml_alloc_bstr_opt(s, !s.empty(), p); }
         HRESULT WINAPI putref_boundElements(void *v) override { auto nb = box_from_guest(v); tt::ComBox<tt::IUnknown> ob; pthread_mutex_lock(&o_->d_->mu_); ob = std::move(o_->d_->bound_elements); o_->d_->bound_elements = std::move(nb); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_boundElements(void **p) override { pthread_mutex_lock(&o_->d_->mu_); auto b = o_->d_->bound_elements; pthread_mutex_unlock(&o_->d_->mu_); return qi_com_box(b, IID_IUnknown, p); }
+        HRESULT WINAPI get_boundElements(void **p) override { return qi_com_box_locked(o_->d_->mu_, o_->d_->bound_elements, IID_IUnknown, p); }
         HRESULT WINAPI put_repeat(VARIANT_BOOL v) override { pthread_mutex_lock(&o_->d_->mu_); o_->d_->repeat = (v != VARIANT_FALSE); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_repeat(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->repeat) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
         HRESULT WINAPI put_srcUrn(BSTR v) override { std::u16string s; if (!read_bstr_ev(v, s)) return E_INVALIDARG; pthread_mutex_lock(&o_->d_->mu_); o_->d_->src_urn = std::move(s); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
@@ -628,7 +655,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
         HRESULT WINAPI get_url(BSTR *p) override { pthread_mutex_lock(&o_->d_->mu_); std::u16string s = o_->d_->storage_url; bool h = o_->d_->has_storage_url; pthread_mutex_unlock(&o_->d_->mu_); return mshtml_alloc_bstr_opt(s, h, p); }
         HRESULT WINAPI put_data(BSTR v) override { std::u16string s; if (!read_bstr_ev(v, s)) return E_INVALIDARG; pthread_mutex_lock(&o_->d_->mu_); o_->d_->msg_data = std::move(s); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_data(BSTR *p) override { pthread_mutex_lock(&o_->d_->mu_); std::u16string s = o_->d_->msg_data; pthread_mutex_unlock(&o_->d_->mu_); return mshtml_alloc_bstr_opt(s, !s.empty(), p); }
-        HRESULT WINAPI get_source(IDispatch **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&o_->d_->mu_); s = o_->d_->msg_source; pthread_mutex_unlock(&o_->d_->mu_); return qi_com_box(s, IID_IDispatch_ev, reinterpret_cast<void **>(p)); }
+        HRESULT WINAPI get_source(IDispatch **p) override { return qi_com_box_locked(o_->d_->mu_, o_->d_->msg_source, IID_IDispatch_ev, reinterpret_cast<void **>(p)); }
         HRESULT WINAPI put_origin(BSTR) override { return kDispEMember_ev; }
         HRESULT WINAPI get_origin(BSTR *p) override { pthread_mutex_lock(&o_->d_->mu_); std::u16string s = o_->d_->msg_origin; pthread_mutex_unlock(&o_->d_->mu_); return mshtml_alloc_bstr_opt(s, !s.empty(), p); }
         HRESULT WINAPI put_issession(VARIANT_BOOL v) override { pthread_mutex_lock(&o_->d_->mu_); o_->d_->is_session = (v != VARIANT_FALSE); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
@@ -701,11 +728,7 @@ public:
     }
     HRESULT WINAPI get_srcElement(void **p) override
     {
-        tt::ComBox<tt::IUnknown> snap;
-        pthread_mutex_lock(&d_->mu_);
-        snap = d_->src_elem;
-        pthread_mutex_unlock(&d_->mu_);
-        return qi_com_box(snap, IID_IHTMLElement_ev, p);
+        return qi_com_box_locked(d_->mu_, d_->src_elem, IID_IHTMLElement_ev, p);
     }
     HRESULT WINAPI get_altKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->alt_key) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI get_ctrlKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->ctrl_key) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
@@ -731,7 +754,7 @@ public:
         snap = d_->return_val;
         bool ie9 = d_->ie9_mode;
         pthread_mutex_unlock(&d_->mu_);
-        if (snap) return tt_VariantCopy(p, &snap->v);
+        if (snap) return copy_variant_box_ev(std::move(snap), p);
         if (ie9) { p->vt = VT_BOOL; p->boolVal = VARIANT_TRUE; }
         return S_OK;
     }
@@ -752,8 +775,8 @@ public:
         *p = cb ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
     }
-    HRESULT WINAPI get_fromElement(void **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&d_->mu_); s = d_->from_elem; pthread_mutex_unlock(&d_->mu_); return qi_com_box(s, IID_IHTMLElement_ev, p); }
-    HRESULT WINAPI get_toElement(void **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&d_->mu_); s = d_->to_elem; pthread_mutex_unlock(&d_->mu_); return qi_com_box(s, IID_IHTMLElement_ev, p); }
+    HRESULT WINAPI get_fromElement(void **p) override { return qi_com_box_locked(d_->mu_, d_->from_elem, IID_IHTMLElement_ev, p); }
+    HRESULT WINAPI get_toElement(void **p) override { return qi_com_box_locked(d_->mu_, d_->to_elem, IID_IHTMLElement_ev, p); }
     HRESULT WINAPI put_keyCode(LONG v) override { pthread_mutex_lock(&d_->mu_); d_->key_code = v; pthread_mutex_unlock(&d_->mu_); return S_OK; }
     HRESULT WINAPI get_keyCode(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->key_code); return S_OK; }
     HRESULT WINAPI get_button(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->button); return S_OK; }
@@ -768,7 +791,7 @@ public:
     HRESULT WINAPI get_offsetY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->offset_y); return S_OK; }
     HRESULT WINAPI get_screenX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->screen_x); return S_OK; }
     HRESULT WINAPI get_screenY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->screen_y); return S_OK; }
-    HRESULT WINAPI get_srcFilter(IDispatch **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&d_->mu_); s = d_->src_filter; pthread_mutex_unlock(&d_->mu_); return qi_com_box(s, IID_IDispatch_ev, reinterpret_cast<void **>(p)); }
+    HRESULT WINAPI get_srcFilter(IDispatch **p) override { return qi_com_box_locked(d_->mu_, d_->src_filter, IID_IDispatch_ev, reinterpret_cast<void **>(p)); }
 };
 
 /* ---- DomEventObj (IDOMEvent + selective subtype interfaces; does NOT QI for IHTMLEventObj) ---- */
@@ -823,7 +846,7 @@ class DomEventObj final : public IDOMEvent_ev {
         HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return o_->GetTypeInfo(i, l, t); }
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *ids) override { return o_->GetIDsOfNames(r, n, c, l, ids); }
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, res, ei, ae); }
-        HRESULT WINAPI get_view(void **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&o_->d_->mu_); s = o_->d_->view; pthread_mutex_unlock(&o_->d_->mu_); return qi_com_box(s, IID_IHTMLWindow2_ev, p); }
+        HRESULT WINAPI get_view(void **p) override { return qi_com_box_locked(o_->d_->mu_, o_->d_->view, IID_IHTMLWindow2_ev, p); }
         HRESULT WINAPI get_detail(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->detail); return S_OK; }
         HRESULT WINAPI initUIEvent(BSTR evType, VARIANT_BOOL canBubble, VARIANT_BOOL cancelable, void *view, LONG detail) override
         {
@@ -858,7 +881,7 @@ class DomEventObj final : public IDOMEvent_ev {
         HRESULT WINAPI get_altKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->alt_key) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
         HRESULT WINAPI get_metaKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->meta_key) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
         HRESULT WINAPI get_button(USHORT *p) override { if (!p || !tt_mem_writable(p, sizeof(USHORT))) return E_POINTER; *p = (USHORT)tt::locked_copy(o_->d_->mu_, o_->d_->button); return S_OK; }
-        HRESULT WINAPI get_relatedTarget(void **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&o_->d_->mu_); s = o_->d_->related_target; pthread_mutex_unlock(&o_->d_->mu_); return qi_com_box(s, IID_IEventTarget_ev, p); }
+        HRESULT WINAPI get_relatedTarget(void **p) override { return qi_com_box_locked(o_->d_->mu_, o_->d_->related_target, IID_IEventTarget_ev, p); }
         HRESULT WINAPI initMouseEvent(BSTR evType, VARIANT_BOOL canBubble, VARIANT_BOOL cancelable,
                                       void *viewArg, LONG detailArg, LONG sx, LONG sy, LONG cx, LONG cy,
                                       VARIANT_BOOL ctrl, VARIANT_BOOL alt, VARIANT_BOOL shift, VARIANT_BOOL meta,
@@ -895,8 +918,8 @@ class DomEventObj final : public IDOMEvent_ev {
             return S_OK;
         }
         HRESULT WINAPI get_buttons(USHORT *p) override { if (!p || !tt_mem_writable(p, sizeof(USHORT))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->buttons); return S_OK; }
-        HRESULT WINAPI get_fromElement(void **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&o_->d_->mu_); s = o_->d_->from_elem; pthread_mutex_unlock(&o_->d_->mu_); return qi_com_box(s, IID_IHTMLElement_ev, p); }
-        HRESULT WINAPI get_toElement(void **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&o_->d_->mu_); s = o_->d_->to_elem; pthread_mutex_unlock(&o_->d_->mu_); return qi_com_box(s, IID_IHTMLElement_ev, p); }
+        HRESULT WINAPI get_fromElement(void **p) override { return qi_com_box_locked(o_->d_->mu_, o_->d_->from_elem, IID_IHTMLElement_ev, p); }
+        HRESULT WINAPI get_toElement(void **p) override { return qi_com_box_locked(o_->d_->mu_, o_->d_->to_elem, IID_IHTMLElement_ev, p); }
         HRESULT WINAPI get_x(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->x); return S_OK; }
         HRESULT WINAPI get_y(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->y); return S_OK; }
         HRESULT WINAPI get_offsetX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->offset_x); return S_OK; }
@@ -972,7 +995,7 @@ class DomEventObj final : public IDOMEvent_ev {
             pthread_mutex_lock(&o_->d_->mu_);
             snap = o_->d_->custom_detail;
             pthread_mutex_unlock(&o_->d_->mu_);
-            if (snap) return tt_VariantCopy(p, &snap->v);
+            if (snap) return copy_variant_box_ev(std::move(snap), p);
             return S_OK;
         }
         HRESULT WINAPI initCustomEvent(BSTR evType, VARIANT_BOOL canBubble, VARIANT_BOOL cancelable, VARIANT *detail) override
@@ -1005,7 +1028,7 @@ class DomEventObj final : public IDOMEvent_ev {
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, res, ei, ae); }
         HRESULT WINAPI get_data(BSTR *p) override { pthread_mutex_lock(&o_->d_->mu_); std::u16string s = o_->d_->msg_data; pthread_mutex_unlock(&o_->d_->mu_); return mshtml_alloc_bstr(s, p); }
         HRESULT WINAPI get_origin(BSTR *p) override { pthread_mutex_lock(&o_->d_->mu_); std::u16string s = o_->d_->msg_origin; bool h = o_->d_->has_msg_origin; pthread_mutex_unlock(&o_->d_->mu_); return mshtml_alloc_bstr_opt(s, h, p); }
-        HRESULT WINAPI get_source(void **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&o_->d_->mu_); s = o_->d_->msg_source; pthread_mutex_unlock(&o_->d_->mu_); return qi_com_box(s, IID_IHTMLWindow2_ev, p); }
+        HRESULT WINAPI get_source(void **p) override { return qi_com_box_locked(o_->d_->mu_, o_->d_->msg_source, IID_IHTMLWindow2_ev, p); }
         HRESULT WINAPI initMessageEvent(BSTR evType, VARIANT_BOOL canBubble, VARIANT_BOOL cancelable,
                                         BSTR data, BSTR origin, BSTR lastId, void *source) override
         {
@@ -1040,7 +1063,7 @@ class DomEventObj final : public IDOMEvent_ev {
         HRESULT WINAPI get_oldValue(BSTR *p) override { pthread_mutex_lock(&o_->d_->mu_); std::u16string s = o_->d_->storage_old; bool h = o_->d_->has_storage_old; pthread_mutex_unlock(&o_->d_->mu_); return mshtml_alloc_bstr_opt(s, h, p); }
         HRESULT WINAPI get_newValue(BSTR *p) override { pthread_mutex_lock(&o_->d_->mu_); std::u16string s = o_->d_->storage_new; bool h = o_->d_->has_storage_new; pthread_mutex_unlock(&o_->d_->mu_); return mshtml_alloc_bstr_opt(s, h, p); }
         HRESULT WINAPI get_url(BSTR *p) override { pthread_mutex_lock(&o_->d_->mu_); std::u16string s = o_->d_->storage_url; bool h = o_->d_->has_storage_url; pthread_mutex_unlock(&o_->d_->mu_); return mshtml_alloc_bstr_opt(s, h, p); }
-        HRESULT WINAPI get_storageArea(void **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&o_->d_->mu_); s = o_->d_->storage_area; pthread_mutex_unlock(&o_->d_->mu_); return qi_com_box(s, IID_IDispatch_ev, p); }
+        HRESULT WINAPI get_storageArea(void **p) override { return qi_com_box_locked(o_->d_->mu_, o_->d_->storage_area, IID_IDispatch_ev, p); }
         HRESULT WINAPI initStorageEvent(BSTR evType, VARIANT_BOOL canBubble, VARIANT_BOOL cancelable,
                                         BSTR keyArg, BSTR oldArg, BSTR newArg, BSTR urlArg, void *area) override
         {
@@ -1175,10 +1198,10 @@ public:
 
     HRESULT WINAPI get_bubbles(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->bubbles) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI get_cancelable(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->cancelable) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
-    HRESULT WINAPI get_currentTarget(void **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&d_->mu_); s = d_->current_target; pthread_mutex_unlock(&d_->mu_); return qi_com_box(s, IID_IEventTarget_ev, p); }
+    HRESULT WINAPI get_currentTarget(void **p) override { return qi_com_box_locked(d_->mu_, d_->current_target, IID_IEventTarget_ev, p); }
     HRESULT WINAPI get_defaultPrevented(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->default_prevented) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI get_eventPhase(USHORT *p) override { if (!p || !tt_mem_writable(p, sizeof(USHORT))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->event_phase); return S_OK; }
-    HRESULT WINAPI get_target(void **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&d_->mu_); s = d_->target; pthread_mutex_unlock(&d_->mu_); return qi_com_box(s, IID_IEventTarget_ev, p); }
+    HRESULT WINAPI get_target(void **p) override { return qi_com_box_locked(d_->mu_, d_->target, IID_IEventTarget_ev, p); }
     HRESULT WINAPI get_timeStamp(ULONGLONG *p) override { if (!p || !tt_mem_writable(p, sizeof(ULONGLONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->time_stamp); return S_OK; }
     HRESULT WINAPI get_type(BSTR *p) override { pthread_mutex_lock(&d_->mu_); std::u16string s = d_->type; bool h = d_->has_type; pthread_mutex_unlock(&d_->mu_); return mshtml_alloc_bstr_opt(s, h, p); }
     HRESULT WINAPI initEvent(BSTR evType, VARIANT_BOOL canBubble, VARIANT_BOOL cancelable) override
@@ -1240,7 +1263,7 @@ public:
         *p = cb ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
     }
-    HRESULT WINAPI get_srcElement(void **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&d_->mu_); s = d_->src_elem; pthread_mutex_unlock(&d_->mu_); return qi_com_box(s, IID_IHTMLElement_ev, p); }
+    HRESULT WINAPI get_srcElement(void **p) override { return qi_com_box_locked(d_->mu_, d_->src_elem, IID_IHTMLElement_ev, p); }
 };
 
 /* ---- EventTargetStore ---- */
@@ -1468,7 +1491,7 @@ HRESULT tt_mshtml_ev_get_on(const std::shared_ptr<EventTargetStore> &st, const s
     if (it != st->on_handlers_.end()) snap = it->second;
     pthread_mutex_unlock(&st->mu_);
     if (!snap) { out->vt = VT_NULL; return S_OK; }
-    return tt_VariantCopy(out, &snap->v);
+    return copy_variant_box_ev(std::move(snap), out);
 }
 
 HRESULT tt_mshtml_ev_attach(const std::shared_ptr<EventTargetStore> &st, BSTR ev_name,

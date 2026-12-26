@@ -1596,6 +1596,13 @@ public:
             t_.reset();
         }
     }
+    void lock_or(const DomNode *o, const std::shared_ptr<DomTree> &fallback)
+    {
+        if (o) { lock(o); return; }
+        unlock();
+        t_ = fallback;
+        if (t_) pthread_mutex_lock(&t_->mu_);
+    }
     void unlock()
     {
         if (t_) {
@@ -1609,6 +1616,56 @@ public:
     explicit operator bool() const { return t_ != nullptr; }
     DomTreeLock(const DomTreeLock &) = delete;
     DomTreeLock &operator=(const DomTreeLock &) = delete;
+};
+
+/* RAII lock for two DomNode/DomAttr owners that may live in different DomTrees (or the same).
+ * Locks both trees in deterministic address order and retries on concurrent rebind. */
+class DualDomTreeLock {
+    std::shared_ptr<DomTree> ta_, tb_;
+    pthread_mutex_t *m1_ = nullptr, *m2_ = nullptr;
+public:
+    DualDomTreeLock() = default;
+    template <typename A, typename B>
+    DualDomTreeLock(const A *a, const B *b) { lock(a, b); }
+    ~DualDomTreeLock() { unlock(); }
+    template <typename A, typename B>
+    void lock(const A *a, const B *b)
+    {
+        unlock();
+        for (;;) {
+            ta_ = a ? a->load_tree() : nullptr;
+            tb_ = b ? b->load_tree() : nullptr;
+            if (!ta_ && !tb_) break;
+            if (ta_ == tb_ || !tb_) {
+                m1_ = &ta_->mu_;
+                m2_ = nullptr;
+            } else if (!ta_) {
+                m1_ = &tb_->mu_;
+                m2_ = nullptr;
+            } else {
+                m1_ = &ta_->mu_;
+                m2_ = &tb_->mu_;
+                if (m1_ > m2_) std::swap(m1_, m2_);
+            }
+            pthread_mutex_lock(m1_);
+            if (m2_) pthread_mutex_lock(m2_);
+            if ((!a || a->load_tree() == ta_) && (!b || b->load_tree() == tb_)) break;
+            if (m2_) pthread_mutex_unlock(m2_);
+            pthread_mutex_unlock(m1_);
+            m1_ = m2_ = nullptr;
+            ta_.reset(); tb_.reset();
+        }
+    }
+    void unlock()
+    {
+        if (m2_) { pthread_mutex_unlock(m2_); m2_ = nullptr; }
+        if (m1_) { pthread_mutex_unlock(m1_); m1_ = nullptr; }
+        ta_.reset(); tb_.reset();
+    }
+    DomTree *tree_a() const { return ta_.get(); }
+    DomTree *tree_b() const { return tb_.get(); }
+    DualDomTreeLock(const DualDomTreeLock &) = delete;
+    DualDomTreeLock &operator=(const DualDomTreeLock &) = delete;
 };
 
 static DomNode *create_node_locked(const std::shared_ptr<DomTree> &tree, DomNodeType type,
@@ -2161,6 +2218,7 @@ public:
     {
         auto *t = static_cast<EvTask *>(ctx);
         if (!t) return;
+        tt::UnwindUndo u(t, async_fire_ev_cancel);
         if (t->mark_complete) {
             DomTreeLock _tlk(t->n);
             t->n->img_complete_ = true;
@@ -2168,6 +2226,7 @@ public:
             _tlk.unlock();
         }
         t->n->dispatch_simple_event(t->ev, EventKind::Event, false, false);
+        u.end();
         t->n->Release();
         delete t;
     }
@@ -2257,6 +2316,11 @@ public:
         tt_mshtml_fetch_url_async(src, true, [](bool ok, tt::TryBuf body, void *p) {
             auto *c = static_cast<ImgFetchCtx *>(p);
             if (!c) return;
+            tt::UnwindUndo c_u(c, [](void *q) {
+                auto *x = static_cast<ImgFetchCtx *>(q);
+                if (x->n) x->n->Release();
+                delete x;
+            });
             ok = ok && is_picture(body);
             DomTreeLock _tlk(c->n);
             c->n->img_failed_ = !ok;
@@ -2270,6 +2334,7 @@ public:
             } else {
                 c->n->dispatch_simple_event(u"error", EventKind::Event, false, false);
             }
+            c_u.end();
             c->n->Release();
             delete c;
         }, fctx, [](void *p) {
@@ -2296,7 +2361,13 @@ public:
         tt_mshtml_fetch_url_async(href, false, [](bool ok, tt::TryBuf, void *p) {
             auto *c = static_cast<LinkFetchCtx *>(p);
             if (!c) return;
+            tt::UnwindUndo c_u(c, [](void *q) {
+                auto *x = static_cast<LinkFetchCtx *>(q);
+                if (x->n) x->n->Release();
+                delete x;
+            });
             c->n->dispatch_simple_event(ok ? u"load" : u"error", EventKind::Event, false, false);
+            c_u.end();
             c->n->Release();
             delete c;
         }, fctx, [](void *p) {
@@ -2309,20 +2380,26 @@ public:
 
     void trigger_iframe_load()
     {
-        struct FrameStep { DomNode *n; int step; };
+        struct FrameStep { DomNode *n; int step; std::shared_ptr<tt::IUnknown> doc; };
         add_ref();
-        auto *st = new (std::nothrow) FrameStep{ this, 0 };
+        auto *st = new (std::nothrow) FrameStep{ this, 0, {} };
         if (!st) { Release(); return; }
         tt_mshtml_post_task([](void *p) {
             auto *s = static_cast<FrameStep *>(p);
             if (!s) return;
+            tt::UnwindUndo s_u(s, [](void *q) {
+                auto *x = static_cast<FrameStep *>(q);
+                if (x->n) x->n->Release();
+                delete x;
+            });
             DomNode *n = s->n;
             /* Ensure content_doc_ exists */
             DomTreeLock _tlk(n);
-            auto doc = n->content_doc_;
-            IMshtmlDocumentHost *h = doc ? nullptr : _tlk->try_lock_host_locked();
+            s->doc = n->content_doc_;
+            IMshtmlDocumentHost *h = s->doc ? nullptr : _tlk->try_lock_host_locked();
             _tlk.unlock();
-            if (!doc && h) {
+            if (!s->doc && h) {
+                tt::UnwindUndo h_u(h, [](void *q) { static_cast<IMshtmlDocumentHost *>(q)->host_release_inner(); });
                 void *sub = nullptr;
                 if (h->host_create_subdoc(&sub) >= 0 && sub) {
                     auto *u = static_cast<tt::IUnknown *>(sub);
@@ -2333,31 +2410,33 @@ public:
                         auto sp = std::shared_ptr<tt::IUnknown>(u, [](tt::IUnknown *q){ if (q) q->Release(); }, DomPreallocAlloc<char>(sp_cb));
                         DomTreeLock _tlk(n);
                         if (!n->content_doc_) n->content_doc_ = sp;
-                        doc = n->content_doc_;
+                        s->doc = n->content_doc_;
                         _tlk.unlock();
                     }
                 }
+                h_u.end();
                 h->host_release_inner();
             }
             /* Step 1: loading */
             _tlk.lock(n);
             n->ready_state_ = u"loading";
             _tlk.unlock();
-            if (doc) tt_mshtml_doc_set_readystate(doc.get(), u"loading", false);
+            if (s->doc) tt_mshtml_doc_set_readystate(s->doc.get(), u"loading", false);
             n->dispatch_simple_event(u"readystatechange", EventKind::Event, false, false);
             /* Step 2: interactive */
             _tlk.lock(n);
             n->ready_state_ = u"interactive";
             _tlk.unlock();
-            if (doc) tt_mshtml_doc_set_readystate(doc.get(), u"interactive", true);
+            if (s->doc) tt_mshtml_doc_set_readystate(s->doc.get(), u"interactive", true);
             n->dispatch_simple_event(u"readystatechange", EventKind::Event, false, false);
             /* Step 3: complete + load */
             _tlk.lock(n);
             n->ready_state_ = u"complete";
             _tlk.unlock();
-            if (doc) tt_mshtml_doc_set_readystate(doc.get(), u"complete", true);
+            if (s->doc) tt_mshtml_doc_set_readystate(s->doc.get(), u"complete", true);
             n->dispatch_simple_event(u"readystatechange", EventKind::Event, false, false);
             n->dispatch_simple_event(u"load", EventKind::Event, false, false);
+            s_u.end();
             n->Release();
             delete s;
         }, st, [](void *p) {
@@ -3037,30 +3116,37 @@ public:
         }
         HRESULT WINAPI click() override
         {
-            bool not_cancelled = n_->dispatch_simple_event(u"click", EventKind::MouseEvent, true, true);
+            DomNode *self = n_;
+            tt::UnwindUndo self_u(self, [](void *p) { static_cast<DomNode *>(p)->Release(); });
+            self->add_ref();
+            bool not_cancelled = self->dispatch_simple_event(u"click", EventKind::MouseEvent, true, true);
             if (not_cancelled) {
                 /* Default action for submit input/button: dispatch submit on ancestor FORM */
                 DomNode *form = nullptr;
-                DomTreeLock _tlk(n_);
+                DomTreeLock _tlk(self);
                 bool is_submit = false;
-                if (n_->name_ == u"INPUT") {
+                if (self->name_ == u"INPUT") {
                     std::u16string ty;
-                    if (n_->get_attr_locked(u"type", ty) && (eq_ci_u16(ty, u"submit") || eq_ci_u16(ty, u"image")))
+                    if (self->get_attr_locked(u"type", ty) && (eq_ci_u16(ty, u"submit") || eq_ci_u16(ty, u"image")))
                         is_submit = true;
-                } else if (n_->name_ == u"BUTTON") {
+                } else if (self->name_ == u"BUTTON") {
                     std::u16string ty;
-                    if (!n_->get_attr_locked(u"type", ty) || eq_ci_u16(ty, u"submit")) is_submit = true;
+                    if (!self->get_attr_locked(u"type", ty) || eq_ci_u16(ty, u"submit")) is_submit = true;
                 }
                 if (is_submit) {
-                    form = n_->find_ancestor_tag_locked(u"FORM");
+                    form = self->find_ancestor_tag_locked(u"FORM");
                     if (form && !form->try_addref()) form = nullptr;
                 }
                 _tlk.unlock();
                 if (form) {
+                    tt::UnwindUndo form_u(form, [](void *p) { static_cast<DomNode *>(p)->Release(); });
                     form->dispatch_simple_event(u"submit", EventKind::Event, true, true);
+                    form_u.end();
                     form->Release();
                 }
             }
+            self_u.end();
+            self->Release();
             return S_OK;
         }
         HRESULT WINAPI get_filters(void **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
@@ -3253,7 +3339,8 @@ public:
         {
             DomNode *src = downcast_node(mergeThis);
             if (!src) return E_INVALIDARG;
-            DomTreeLock _tlk(n_);
+            if (src == n_) { src->Release(); return S_OK; }
+            DualDomTreeLock _tlk(n_, src);
             for (DomAttr *a : src->attrs_) {
                 std::u16string lo = to_lower_u16(a->name_locked());
                 if (lo == u"id" || lo == u"name") continue;
@@ -5152,7 +5239,9 @@ public:
         if (par && !par->try_addref()) par = nullptr;
         _tlk.unlock();
         if (!par) return E_INVALIDARG;
+        tt::UnwindUndo par_u(par, [](void *p) { static_cast<DomNode *>(p)->Release(); });
         HRESULT hr = par->replaceChild(replacement, this, out);
+        par_u.end();
         par->Release();
         return hr;
     }
@@ -5436,8 +5525,14 @@ HRESULT WINAPI DomNode::GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, 
     _tlk.unlock();
     if (found_id != -1) { ids[0] = found_id; return S_OK; }
     if (ax) {
+        auto *axh = new (std::nothrow) std::shared_ptr<IActiveXObjectHost>(std::move(ax));
+        if (!axh) return E_OUTOFMEMORY;
+        tt::UnwindUndo ax_u(axh, [](void *p) { delete static_cast<std::shared_ptr<IActiveXObjectHost> *>(p); });
         DISPID ax_id = -1;
-        if (ax->forward_get_dispid(nm, 0, &ax_id) >= 0) {
+        HRESULT ahr = (*axh)->forward_get_dispid(nm, 0, &ax_id);
+        ax_u.end();
+        delete axh;
+        if (ahr >= 0) {
             ids[0] = ax_id;
             return S_OK;
         }
@@ -5457,7 +5552,14 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
     if (id >= kAxDispidBase && id <= kAxDispidMax) {
         std::shared_ptr<IActiveXObjectHost> ax;
         { DomTreeLock _tlk(this); ax = ax_host_; }
-        return ax ? ax->forward_invoke(id, lcid, flags, dp, res, ei, nullptr) : kDispEMember;
+        if (!ax) return kDispEMember;
+        auto *axh = new (std::nothrow) std::shared_ptr<IActiveXObjectHost>(std::move(ax));
+        if (!axh) return E_OUTOFMEMORY;
+        tt::UnwindUndo ax_u(axh, [](void *p) { delete static_cast<std::shared_ptr<IActiveXObjectHost> *>(p); });
+        HRESULT hr = (*axh)->forward_invoke(id, lcid, flags, dp, res, ei, nullptr);
+        ax_u.end();
+        delete axh;
+        return hr;
     }
     const bool is_get = (flags & 2) != 0;
     const bool is_put = (flags & 4) != 0 || (flags & 8) != 0;
@@ -5511,7 +5613,13 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             }
             if (!found) return kDispEMember;
             if (!box) { tt_VariantInit(res); return S_OK; }
-            return tt_VariantCopy(res, &box->v);
+            auto *bh = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(box));
+            if (!bh) return E_OUTOFMEMORY;
+            tt::UnwindUndo bh_u(bh, [](void *p) { delete static_cast<std::shared_ptr<VariantBox> *>(p); });
+            HRESULT hr = tt_VariantCopy(res, &(*bh)->v);
+            bh_u.end();
+            delete bh;
+            return hr;
         }
         if (is_put && dp && tt_mem_readable(dp, sizeof(DISPPARAMS)) && dp->cArgs >= 1 &&
             dp->rgvarg && tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) {
@@ -5558,9 +5666,11 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             IHTMLDOMNode_d *nc = nullptr;
             if (u && tt_probe_com_iface(u, 3, true)) { tt::AppCall app; u->QueryInterface(IID_IHTMLDOMNode_d, reinterpret_cast<void **>(&nc)); }
             if (!nc) return E_INVALIDARG;
+            tt::UnwindUndo nc_u(nc, [](void *p) { tt::com_release_safe(static_cast<IHTMLDOMNode_d *>(p)); });
             IHTMLDOMNode_d *out_n = nullptr;
             HRESULT hr = appendChild(nc, &out_n);
-            nc->Release();
+            nc_u.end();
+            tt::com_release_safe(nc);
             if (hr >= 0 && res) {
                 if (out_n) { res->vt = VT_DISPATCH; res->pdispVal = out_n; }
                 else res->vt = VT_NULL;
@@ -5576,9 +5686,11 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             IHTMLDOMNode_d *oc = nullptr;
             if (u && tt_probe_com_iface(u, 3, true)) { tt::AppCall app; u->QueryInterface(IID_IHTMLDOMNode_d, reinterpret_cast<void **>(&oc)); }
             if (!oc) return E_INVALIDARG;
+            tt::UnwindUndo oc_u(oc, [](void *p) { tt::com_release_safe(static_cast<IHTMLDOMNode_d *>(p)); });
             IHTMLDOMNode_d *out_n = nullptr;
             HRESULT hr = removeChild(oc, &out_n);
-            oc->Release();
+            oc_u.end();
+            tt::com_release_safe(oc);
             if (hr >= 0 && res) {
                 if (out_n) { res->vt = VT_DISPATCH; res->pdispVal = out_n; }
                 else res->vt = VT_NULL;
@@ -5591,7 +5703,9 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             std::u16string nm;
             if (!variant_to_u16(args[sdp.cArgs - 1], nm)) return E_INVALIDARG;
             BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(nm.c_str()), (UINT)nm.size());
+            tt::UnwindUndo bnm_u(bnm, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
             HRESULT hr = elem_.setAttribute(bnm, args[sdp.cArgs - 2], 0);
+            bnm_u.end();
             if (bnm) tt_SysFreeString(bnm);
             return hr;
         }
@@ -5601,7 +5715,9 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             std::u16string nm;
             if (!variant_to_u16(args[sdp.cArgs - 1], nm)) return E_INVALIDARG;
             BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(nm.c_str()), (UINT)nm.size());
+            tt::UnwindUndo bnm_u(bnm, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
             HRESULT hr = elem_.getAttribute(bnm, 0, res);
+            bnm_u.end();
             if (bnm) tt_SysFreeString(bnm);
             return hr;
         }
@@ -5664,8 +5780,10 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             const VARIANT &vf = args[sdp.cArgs - 2];
             IDispatch *fn = (vf.vt == VT_DISPATCH) ? vf.pdispVal : nullptr;
             BSTR bev = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(ev.c_str()), (UINT)ev.size());
+            tt::UnwindUndo bev_u(bev, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
             VARIANT_BOOL ok = VARIANT_FALSE;
             HRESULT hr = elem2_.attachEvent(bev, fn, &ok);
+            bev_u.end();
             if (bev) tt_SysFreeString(bev);
             if (hr >= 0 && res) { res->vt = VT_BOOL; res->boolVal = ok; }
             return hr;
@@ -5678,7 +5796,9 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             const VARIANT &vf = args[sdp.cArgs - 2];
             IDispatch *fn = (vf.vt == VT_DISPATCH) ? vf.pdispVal : nullptr;
             BSTR bev = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(ev.c_str()), (UINT)ev.size());
+            tt::UnwindUndo bev_u(bev, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
             HRESULT hr = elem2_.detachEvent(bev, fn);
+            bev_u.end();
             if (bev) tt_SysFreeString(bev);
             return hr;
         }
@@ -5689,8 +5809,10 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             if (!variant_to_u16(args[sdp.cArgs - 1], ev)) return E_INVALIDARG;
             VARIANT *ev_obj = (sdp.cArgs >= 2) ? &args[sdp.cArgs - 2] : nullptr;
             BSTR bev = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(ev.c_str()), (UINT)ev.size());
+            tt::UnwindUndo bev_u(bev, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
             VARIANT_BOOL ok = VARIANT_FALSE;
             HRESULT hr = elem3_.fireEvent(bev, ev_obj, &ok);
+            bev_u.end();
             if (bev) tt_SysFreeString(bev);
             if (hr >= 0 && res) { res->vt = VT_BOOL; res->boolVal = ok; }
             return hr;
@@ -5709,8 +5831,10 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
                     cap = VARIANT_TRUE;
             }
             BSTR bev = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(ev.c_str()), (UINT)ev.size());
+            tt::UnwindUndo bev_u(bev, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
             HRESULT hr = (id == 53) ? event_target_.addEventListener(bev, fn, cap)
                                     : event_target_.removeEventListener(bev, fn, cap);
+            bev_u.end();
             if (bev) tt_SysFreeString(bev);
             return hr;
         }
@@ -5735,9 +5859,11 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
                             : ((vc.vt == VT_UNKNOWN) ? vc.punkVal : nullptr);
             IHTMLElement_d *ch = nullptr;
             if (u && tt_probe_com_iface(u, 3, true)) { tt::AppCall app; u->QueryInterface(IID_IHTMLElement_d, reinterpret_cast<void **>(&ch)); }
+            tt::UnwindUndo ch_u(ch, [](void *p) { if (p) tt::com_release_safe(static_cast<IHTMLElement_d *>(p)); });
             VARIANT_BOOL ok = VARIANT_FALSE;
             HRESULT hr = elem_.contains(ch, &ok);
-            if (ch) ch->Release();
+            ch_u.end();
+            if (ch) tt::com_release_safe(ch);
             if (hr >= 0 && res) { res->vt = VT_BOOL; res->boolVal = ok; }
             return hr;
         }
@@ -5835,7 +5961,17 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
         case 37: {
             std::shared_ptr<IActiveXObjectHost> ax;
             { DomTreeLock _tlk(this); ax = ax_host_; }
-            if (ax) { IDispatch *d = nullptr; hr = ax->get_object(&d); if (hr >= 0 && d) { res->vt = VT_DISPATCH; res->pdispVal = d; } return hr; }
+            if (ax) {
+                auto *axh = new (std::nothrow) std::shared_ptr<IActiveXObjectHost>(std::move(ax));
+                if (!axh) return E_OUTOFMEMORY;
+                tt::UnwindUndo ax_u(axh, [](void *p) { delete static_cast<std::shared_ptr<IActiveXObjectHost> *>(p); });
+                IDispatch *d = nullptr;
+                hr = (*axh)->get_object(&d);
+                ax_u.end();
+                delete axh;
+                if (hr >= 0 && d) { res->vt = VT_DISPATCH; res->pdispVal = d; }
+                return hr;
+            }
             return kDispEMember;
         }
         case 39: hr = elem_get_inner_text(&b); break;
@@ -5935,6 +6071,7 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             if (!variant_to_u16(dp->rgvarg[0], s)) return kDispEType;
             BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(s.c_str()), (UINT)s.size());
             if (!b) return E_OUTOFMEMORY;
+            tt::UnwindUndo b_u(b, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
             HRESULT hr = kDispEMember;
             switch (id) {
             case 1:  hr = elem_.put_innerHTML(b); break;
@@ -5959,6 +6096,7 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             case 40: hr = set_attr_bstr(u"language", b); break;
             default: break;
             }
+            b_u.end();
             tt_SysFreeString(b);
             if (hr != kDispEMember) return hr;
         }
@@ -6028,8 +6166,14 @@ HRESULT WINAPI DomNode::DispExSub::InvokeEx(DISPID id, LCID lcid, WORD wFlags, D
     if (id >= kAxDispidBase && id <= kAxDispidMax) {
         std::shared_ptr<IActiveXObjectHost> ax;
         { DomTreeLock _tlk(n_); ax = n_->ax_host_; }
-        if (ax) return ax->forward_invoke(id, lcid, wFlags, pdp, pvarRes, pei, pspCaller);
-        return kDispEMember;
+        if (!ax) return kDispEMember;
+        auto *axh = new (std::nothrow) std::shared_ptr<IActiveXObjectHost>(std::move(ax));
+        if (!axh) return E_OUTOFMEMORY;
+        tt::UnwindUndo ax_u(axh, [](void *p) { delete static_cast<std::shared_ptr<IActiveXObjectHost> *>(p); });
+        HRESULT hr = (*axh)->forward_invoke(id, lcid, wFlags, pdp, pvarRes, pei, pspCaller);
+        ax_u.end();
+        delete axh;
+        return hr;
     }
     static const GUID kNull = {};
     return n_->Invoke(id, kNull, lcid, wFlags, pdp, pvarRes, pei, nullptr);
@@ -6284,9 +6428,9 @@ public:
     HRESULT WINAPI get_length(LONG *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
-        pthread_mutex_lock(&tree_->mu_);
+        DomTreeLock _tlk(parent_);
         LONG n = parent_ ? (LONG)parent_->children_.size() : 0;
-        pthread_mutex_unlock(&tree_->mu_);
+        _tlk.unlock();
         *p = n;
         return S_OK;
     }
@@ -6295,11 +6439,11 @@ public:
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         *p = nullptr;
         std::vector<IDispatch *> snap;
-        pthread_mutex_lock(&tree_->mu_);
+        DomTreeLock _tlk(parent_);
         if (parent_) {
             for (DomNode *ch : parent_->children_) { ch->add_ref(); snap.push_back(ch); }
         }
-        pthread_mutex_unlock(&tree_->mu_);
+        _tlk.unlock();
         auto *e = new (std::nothrow) DomEnumVariant(std::move(snap));
         if (!e) { for (IDispatch *d : snap) d->Release(); return E_OUTOFMEMORY; }
         *p = e;
@@ -6311,12 +6455,12 @@ public:
         *ppItem = nullptr;
         if (index < 0) return E_INVALIDARG;
         DomNode *ch = nullptr;
-        pthread_mutex_lock(&tree_->mu_);
+        DomTreeLock _tlk(parent_);
         if (parent_ && (size_t)index < parent_->children_.size()) {
             ch = parent_->children_[(size_t)index];
             ch->add_ref();
         }
-        pthread_mutex_unlock(&tree_->mu_);
+        _tlk.unlock();
         if (!ch) return E_INVALIDARG;
         if (!tt_poke(ppItem, static_cast<IDispatch *>(ch))) { ch->Release(); return E_POINTER; }
         return S_OK;
@@ -6632,11 +6776,12 @@ public:
     HRESULT WINAPI get_length(LONG *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
-        pthread_mutex_lock(&tree_->mu_);
+        DomTreeLock _tlk;
+        _tlk.lock_or(scope_, tree_);
         std::vector<DomNode *> items;
         collect_locked(items);
         LONG n = (LONG)items.size();
-        pthread_mutex_unlock(&tree_->mu_);
+        _tlk.unlock();
         *p = n;
         return S_OK;
     }
@@ -6645,11 +6790,12 @@ public:
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         *p = nullptr;
         std::vector<IDispatch *> snap;
-        pthread_mutex_lock(&tree_->mu_);
+        DomTreeLock _tlk;
+        _tlk.lock_or(scope_, tree_);
         std::vector<DomNode *> items;
         collect_locked(items);
         for (DomNode *el : items) { el->add_ref(); snap.push_back(static_cast<IHTMLElement_d *>(&el->elem_)); }
-        pthread_mutex_unlock(&tree_->mu_);
+        _tlk.unlock();
         auto *e = new (std::nothrow) DomEnumVariant(std::move(snap));
         if (!e) { for (IDispatch *d : snap) d->Release(); return E_OUTOFMEMORY; }
         *p = e;
@@ -6663,14 +6809,15 @@ public:
         if (variant_to_long(name, num_idx)) {
             if (num_idx < 0) return E_INVALIDARG;
             DomNode *el = nullptr;
-            pthread_mutex_lock(&tree_->mu_);
+            DomTreeLock _tlk;
+            _tlk.lock_or(scope_, tree_);
             std::vector<DomNode *> items;
             collect_locked(items);
             if ((size_t)num_idx < items.size()) {
                 el = items[(size_t)num_idx];
                 el->add_ref();
             }
-            pthread_mutex_unlock(&tree_->mu_);
+            _tlk.unlock();
             if (el && !tt_poke(pdisp, static_cast<IDispatch *>(static_cast<IHTMLElement_d *>(&el->elem_)))) {
                 el->Release();
                 return E_POINTER;
@@ -6684,7 +6831,10 @@ public:
             if (has_sub && sub_idx < 0) return E_INVALIDARG;
             DomNode *got_el = nullptr;
             bool want_sub = false;
-            pthread_mutex_lock(&tree_->mu_);
+            std::shared_ptr<DomTree> cur_tree;
+            DomTreeLock _tlk;
+            _tlk.lock_or(scope_, tree_);
+            cur_tree = _tlk.ptr();
             std::vector<DomNode *> items, matched;
             collect_locked(items);
             for (DomNode *el : items) {
@@ -6706,14 +6856,14 @@ public:
                     want_sub = true;
                 }
             }
-            pthread_mutex_unlock(&tree_->mu_);
+            _tlk.unlock();
             if (got_el) {
                 if (!tt_poke(pdisp, static_cast<IDispatch *>(static_cast<IHTMLElement_d *>(&got_el->elem_)))) {
                     got_el->Release();
                     return E_POINTER;
                 }
             } else if (want_sub) {
-                auto *sub = new (std::nothrow) DomElemCollection(tree_, scope_, 103, key);
+                auto *sub = new (std::nothrow) DomElemCollection(cur_tree ? cur_tree : tree_, scope_, 103, key);
                 if (sub && !tt_poke(pdisp, static_cast<IDispatch *>(sub))) {
                     sub->Release();
                     return E_POINTER;
@@ -6766,9 +6916,9 @@ class DomAttrCollection final : public IHTMLAttributeCollection_d {
             if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = nullptr; }
             std::u16string nm;
             if (!read_bstr_d(name, nm) || nm.empty()) return E_INVALIDARG;
-            pthread_mutex_lock(&c_->tree_->mu_);
+            DomTreeLock _tlk(c_->owner_);
             DomAttr *removed = c_->owner_->remove_attr_locked(nm);
-            pthread_mutex_unlock(&c_->tree_->mu_);
+            _tlk.unlock();
             if (!removed) return S_OK;
             if (out) *out = removed;
             else removed->Release();
@@ -6795,21 +6945,21 @@ class DomAttrCollection final : public IHTMLAttributeCollection_d {
             *out = nullptr;
             if (index < 0) return E_INVALIDARG;
             DomAttr *a = nullptr;
-            pthread_mutex_lock(&c_->tree_->mu_);
+            DomTreeLock _tlk(c_->owner_);
             if ((size_t)index < c_->owner_->attrs_.size()) {
                 a = c_->owner_->attrs_[(size_t)index];
                 a->add_ref();
             }
-            pthread_mutex_unlock(&c_->tree_->mu_);
+            _tlk.unlock();
             if (a && !tt_poke(out, static_cast<IHTMLDOMAttribute_d *>(a))) { a->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI get_length(LONG *p) override
         {
             if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
-            pthread_mutex_lock(&c_->tree_->mu_);
+            DomTreeLock _tlk(c_->owner_);
             LONG n = (LONG)c_->owner_->attrs_.size();
-            pthread_mutex_unlock(&c_->tree_->mu_);
+            _tlk.unlock();
             *p = n;
             return S_OK;
         }
@@ -6911,12 +7061,12 @@ class DomAttrCollection final : public IHTMLAttributeCollection_d {
             *p = nullptr;
             std::u16string out;
             bool ok = false;
-            pthread_mutex_lock(&c_->tree_->mu_);
+            DomTreeLock _tlk(c_->owner_);
             if (id >= 0x200000) {
                 size_t slot = (size_t)(id - 0x200000);
                 if (slot < c_->disp_names_.size()) {
                     const std::u16string &nm = c_->disp_names_[slot];
-                    if (c_->tree_->document_mode_ >= 9.0f || c_->owner_->find_attr_locked(nm) != nullptr || DomNode::is_std_attr_name(nm))
+                    if ((_tlk && _tlk->document_mode_ >= 9.0f) || c_->owner_->find_attr_locked(nm) != nullptr || DomNode::is_std_attr_name(nm))
                         out = nm;
                     ok = true;
                 }
@@ -6927,7 +7077,7 @@ class DomAttrCollection final : public IHTMLAttributeCollection_d {
                     ok = true;
                 }
             }
-            pthread_mutex_unlock(&c_->tree_->mu_);
+            _tlk.unlock();
             if (!ok) return kDispEMember;
             return mshtml_alloc_bstr(out, p);
         }
@@ -6995,7 +7145,7 @@ public:
         }
         /* Named attribute lookup for IDispatchEx (returns IHTMLDOMAttribute via Invoke) */
         DISPID found_id = -1;
-        pthread_mutex_lock(&tree_->mu_);
+        DomTreeLock _tlk(owner_);
         bool exists = (owner_->find_attr_locked(nm) != nullptr) || DomNode::is_std_attr_name(nm);
         if (exists) {
             std::u16string low = tt_u16_ascii_lower(nm);
@@ -7006,7 +7156,7 @@ public:
             if (slot == disp_names_.size()) disp_names_.push_back(std::move(low));
             found_id = (DISPID)(0x200000 + slot);
         }
-        pthread_mutex_unlock(&tree_->mu_);
+        _tlk.unlock();
         if (found_id != -1) { ids[0] = found_id; return S_OK; }
         return kDispEUnknown;
     }
@@ -7016,9 +7166,9 @@ public:
         if (id >= 0x200000 && (flags & 2)) {
             size_t slot = (size_t)(id - 0x200000);
             std::u16string nm;
-            pthread_mutex_lock(&tree_->mu_);
+            DomTreeLock _tlk(owner_);
             if (slot < disp_names_.size()) nm = disp_names_[slot];
-            pthread_mutex_unlock(&tree_->mu_);
+            _tlk.unlock();
             if (nm.empty()) return kDispEMember;
             BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(nm.c_str()), (UINT)nm.size());
             IHTMLDOMAttribute_d *a = nullptr;
@@ -7094,11 +7244,11 @@ public:
     HRESULT WINAPI get_length(LONG *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
-        pthread_mutex_lock(&tree_->mu_);
+        DomTreeLock _tlk(owner_);
         std::vector<std::u16string> extra;
         collect_unspecified_builtins_locked(extra);
         LONG n = (LONG)(owner_->attrs_.size() + extra.size());
-        pthread_mutex_unlock(&tree_->mu_);
+        _tlk.unlock();
         *p = n;
         return S_OK;
     }
@@ -7107,15 +7257,16 @@ public:
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         *p = nullptr;
         std::vector<IDispatch *> snap;
-        pthread_mutex_lock(&tree_->mu_);
+        DomTreeLock _tlk(owner_);
         for (DomAttr *a : owner_->attrs_) { a->add_ref(); snap.push_back(a); }
         std::vector<std::u16string> extra;
         collect_unspecified_builtins_locked(extra);
+        const auto &cur_tree = _tlk.ptr() ? _tlk.ptr() : tree_;
         for (const auto &bn : extra) {
-            auto *na = new (std::nothrow) DomAttr(tree_, bn, u"", false, false);
+            auto *na = new (std::nothrow) DomAttr(cur_tree, bn, u"", false, false);
             if (na) snap.push_back(na);
         }
-        pthread_mutex_unlock(&tree_->mu_);
+        _tlk.unlock();
         auto *e = new (std::nothrow) DomEnumVariant(std::move(snap));
         if (!e) { for (IDispatch *d : snap) d->Release(); return E_OUTOFMEMORY; }
         *p = e;
@@ -7132,7 +7283,7 @@ public:
             if (idx < 0) return E_INVALIDARG;
             DomAttr *got = nullptr;
             bool out_of_range = false;
-            pthread_mutex_lock(&tree_->mu_);
+            DomTreeLock _tlk(owner_);
             if ((size_t)idx < owner_->attrs_.size()) {
                 got = owner_->attrs_[(size_t)idx];
                 got->add_ref();
@@ -7141,12 +7292,13 @@ public:
                 collect_unspecified_builtins_locked(extra);
                 size_t bi = (size_t)idx - owner_->attrs_.size();
                 if (bi < extra.size()) {
-                    got = new (std::nothrow) DomAttr(tree_, extra[bi], u"", false, false);
+                    const auto &cur_tree = _tlk.ptr() ? _tlk.ptr() : tree_;
+                    got = new (std::nothrow) DomAttr(cur_tree, extra[bi], u"", false, false);
                 } else {
                     out_of_range = true;
                 }
             }
-            pthread_mutex_unlock(&tree_->mu_);
+            _tlk.unlock();
             if (out_of_range) return E_INVALIDARG;
             if (!got) return E_OUTOFMEMORY;
             if (!tt_poke(pdisp, static_cast<IDispatch *>(got))) { got->Release(); return E_POINTER; }
@@ -7402,6 +7554,7 @@ public:
 class DomRangeObj final : public IHTMLDOMRange_d {
     LONG refs_ = 1;
     std::shared_ptr<DomTree> tree_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     DomNode *start_node_ = nullptr; /* AddRef'd */
     LONG start_off_ = 0;
     DomNode *end_node_ = nullptr;   /* AddRef'd */
@@ -7412,6 +7565,7 @@ class DomRangeObj final : public IHTMLDOMRange_d {
     {
         if (start_node_) start_node_->Release();
         if (end_node_) end_node_->Release();
+        pthread_mutex_destroy(&mu_);
     }
 
     static LONG max_offset_locked(DomNode *n)
@@ -7422,23 +7576,22 @@ class DomRangeObj final : public IHTMLDOMRange_d {
         return (LONG)n->children_.size();
     }
 
-    HRESULT node_to_doc_or_self_unlock(DomNode *n, IHTMLDOMNode_d **out)
+    static HRESULT node_to_doc_or_self(DomNode *n, IHTMLDOMNode_d **out)
     {
         if (!n) {
-            pthread_mutex_unlock(&tree_->mu_);
             *out = nullptr;
             return S_OK;
         }
         if (n->type_ == DOM_NODE_DOCUMENT) {
-            IMshtmlDocumentHost *h = tree_->try_lock_host_locked();
-            pthread_mutex_unlock(&tree_->mu_);
+            DomTreeLock _tlk(n);
+            IMshtmlDocumentHost *h = _tlk ? _tlk->try_lock_host_locked() : nullptr;
+            _tlk.unlock();
+            n->Release();
             if (!h) return S_OK;
             HRESULT hr = h->host_qi_doc(IID_IHTMLDOMNode_d, reinterpret_cast<void **>(out));
             h->host_release_inner();
             return hr;
         }
-        n->add_ref();
-        pthread_mutex_unlock(&tree_->mu_);
         if (!tt_poke(out, static_cast<IHTMLDOMNode_d *>(n))) { n->Release(); return E_POINTER; }
         return S_OK;
     }
@@ -7488,34 +7641,40 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         *p = nullptr;
-        pthread_mutex_lock(&tree_->mu_);
-        return node_to_doc_or_self_unlock(start_node_, p);
+        DomNode *sn = nullptr;
+        pthread_mutex_lock(&mu_);
+        sn = start_node_; if (sn) sn->add_ref();
+        pthread_mutex_unlock(&mu_);
+        return node_to_doc_or_self(sn, p);
     }
     HRESULT WINAPI get_startOffset(LONG *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
-        *p = tt::locked_copy(tree_->mu_, start_off_);
+        *p = tt::locked_copy(mu_, start_off_);
         return S_OK;
     }
     HRESULT WINAPI get_endContainer(IHTMLDOMNode_d **p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         *p = nullptr;
-        pthread_mutex_lock(&tree_->mu_);
-        return node_to_doc_or_self_unlock(end_node_, p);
+        DomNode *en = nullptr;
+        pthread_mutex_lock(&mu_);
+        en = end_node_; if (en) en->add_ref();
+        pthread_mutex_unlock(&mu_);
+        return node_to_doc_or_self(en, p);
     }
     HRESULT WINAPI get_endOffset(LONG *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
-        *p = tt::locked_copy(tree_->mu_, end_off_);
+        *p = tt::locked_copy(mu_, end_off_);
         return S_OK;
     }
     HRESULT WINAPI get_collapsed(VARIANT_BOOL *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
-        pthread_mutex_lock(&tree_->mu_);
+        pthread_mutex_lock(&mu_);
         bool c = (start_node_ == end_node_ && start_off_ == end_off_);
-        pthread_mutex_unlock(&tree_->mu_);
+        pthread_mutex_unlock(&mu_);
         *p = c ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
     }
@@ -7523,31 +7682,45 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         *p = nullptr;
-        pthread_mutex_lock(&tree_->mu_);
+        DomNode *sn = nullptr, *en = nullptr;
+        pthread_mutex_lock(&mu_);
+        sn = start_node_; if (sn) sn->add_ref();
+        en = end_node_;   if (en) en->add_ref();
+        pthread_mutex_unlock(&mu_);
         DomNode *lca = nullptr;
-        if (start_node_ == end_node_) lca = start_node_;
-        else if (start_node_ && end_node_) {
-            std::vector<DomNode *> ca, cb;
-            for (DomNode *x = start_node_; x && ca.size() <= kMaxDomDepth; x = x->parent_) ca.push_back(x);
-            for (DomNode *x = end_node_;   x && cb.size() <= kMaxDomDepth; x = x->parent_) cb.push_back(x);
-            size_t ia = ca.size(), ib = cb.size();
-            while (ia > 0 && ib > 0 && ca[ia - 1] == cb[ib - 1]) { lca = ca[ia - 1]; ia--; ib--; }
+        if (sn == en) {
+            lca = sn;
+            if (lca) lca->add_ref();
+        } else if (sn && en) {
+            DualDomTreeLock _tlk(sn, en);
+            if (_tlk.tree_a() == _tlk.tree_b()) {
+                std::vector<DomNode *> ca, cb;
+                for (DomNode *x = sn; x && ca.size() <= kMaxDomDepth; x = x->parent_) ca.push_back(x);
+                for (DomNode *x = en; x && cb.size() <= kMaxDomDepth; x = x->parent_) cb.push_back(x);
+                size_t ia = ca.size(), ib = cb.size();
+                while (ia > 0 && ib > 0 && ca[ia - 1] == cb[ib - 1]) { lca = ca[ia - 1]; ia--; ib--; }
+                if (lca) lca->add_ref();
+            }
+            _tlk.unlock();
         }
-        return node_to_doc_or_self_unlock(lca, p);
+        if (sn) sn->Release();
+        if (en) en->Release();
+        return node_to_doc_or_self(lca, p);
     }
     HRESULT WINAPI setStart(IDispatch *refNode, LONG offset) override
     {
         DomNode *n = DomNode::downcast_node(refNode);
         if (!n) return E_INVALIDARG;
+        DomTreeLock _tlk(n);
+        LONG max_off = max_offset_locked(n);
+        _tlk.unlock();
+        if (offset < 0 || offset > max_off) { n->Release(); return E_INVALIDARG; }
         DomNode *old_s = nullptr;
-        pthread_mutex_lock(&tree_->mu_);
-        if (offset < 0 || offset > max_offset_locked(n)) {
-            pthread_mutex_unlock(&tree_->mu_); n->Release(); return E_INVALIDARG;
-        }
+        pthread_mutex_lock(&mu_);
         old_s = start_node_;
         start_node_ = n; /* transfer downcast ref */
         start_off_ = offset;
-        pthread_mutex_unlock(&tree_->mu_);
+        pthread_mutex_unlock(&mu_);
         if (old_s) old_s->Release();
         return S_OK;
     }
@@ -7555,33 +7728,37 @@ public:
     {
         DomNode *n = DomNode::downcast_node(refNode);
         if (!n) return E_INVALIDARG;
+        DomTreeLock _tlk(n);
+        LONG max_off = max_offset_locked(n);
+        _tlk.unlock();
+        if (offset < 0 || offset > max_off) { n->Release(); return E_INVALIDARG; }
         DomNode *old_e = nullptr;
-        pthread_mutex_lock(&tree_->mu_);
-        if (offset < 0 || offset > max_offset_locked(n)) {
-            pthread_mutex_unlock(&tree_->mu_); n->Release(); return E_INVALIDARG;
-        }
+        pthread_mutex_lock(&mu_);
         old_e = end_node_;
         end_node_ = n;
         end_off_ = offset;
-        pthread_mutex_unlock(&tree_->mu_);
+        pthread_mutex_unlock(&mu_);
         if (old_e) old_e->Release();
         return S_OK;
     }
     HRESULT WINAPI setStartBefore(IDispatch *refNode) override
     {
         DomNode *n = DomNode::downcast_node(refNode);
-        if (!n || n->load_tree() != tree_) { if (n) n->Release(); return E_INVALIDARG; }
-        DomNode *old_s = nullptr;
-        pthread_mutex_lock(&tree_->mu_);
+        if (!n) return E_INVALIDARG;
+        DomTreeLock _tlk(n);
+        if (_tlk.ptr() != tree_) { _tlk.unlock(); n->Release(); return E_INVALIDARG; }
         DomNode *par = n->parent_;
-        if (!par || !par->try_addref()) { pthread_mutex_unlock(&tree_->mu_); n->Release(); return E_INVALIDARG; }
+        if (!par || !par->try_addref()) { _tlk.unlock(); n->Release(); return E_INVALIDARG; }
         auto &sibs = par->children_;
         auto it = std::find(sibs.begin(), sibs.end(), n);
         LONG idx = (it != sibs.end()) ? (LONG)(it - sibs.begin()) : 0;
+        _tlk.unlock();
+        DomNode *old_s = nullptr;
+        pthread_mutex_lock(&mu_);
         old_s = start_node_;
         start_node_ = par;
         start_off_ = idx;
-        pthread_mutex_unlock(&tree_->mu_);
+        pthread_mutex_unlock(&mu_);
         if (old_s) old_s->Release();
         n->Release();
         return S_OK;
@@ -7589,18 +7766,21 @@ public:
     HRESULT WINAPI setStartAfter(IDispatch *refNode) override
     {
         DomNode *n = DomNode::downcast_node(refNode);
-        if (!n || n->load_tree() != tree_) { if (n) n->Release(); return E_INVALIDARG; }
-        DomNode *old_s = nullptr;
-        pthread_mutex_lock(&tree_->mu_);
+        if (!n) return E_INVALIDARG;
+        DomTreeLock _tlk(n);
+        if (_tlk.ptr() != tree_) { _tlk.unlock(); n->Release(); return E_INVALIDARG; }
         DomNode *par = n->parent_;
-        if (!par || !par->try_addref()) { pthread_mutex_unlock(&tree_->mu_); n->Release(); return E_INVALIDARG; }
+        if (!par || !par->try_addref()) { _tlk.unlock(); n->Release(); return E_INVALIDARG; }
         auto &sibs = par->children_;
         auto it = std::find(sibs.begin(), sibs.end(), n);
         LONG idx = (it != sibs.end()) ? (LONG)(it - sibs.begin()) + 1 : 0;
+        _tlk.unlock();
+        DomNode *old_s = nullptr;
+        pthread_mutex_lock(&mu_);
         old_s = start_node_;
         start_node_ = par;
         start_off_ = idx;
-        pthread_mutex_unlock(&tree_->mu_);
+        pthread_mutex_unlock(&mu_);
         if (old_s) old_s->Release();
         n->Release();
         return S_OK;
@@ -7608,18 +7788,21 @@ public:
     HRESULT WINAPI setEndBefore(IDispatch *refNode) override
     {
         DomNode *n = DomNode::downcast_node(refNode);
-        if (!n || n->load_tree() != tree_) { if (n) n->Release(); return E_INVALIDARG; }
-        DomNode *old_e = nullptr;
-        pthread_mutex_lock(&tree_->mu_);
+        if (!n) return E_INVALIDARG;
+        DomTreeLock _tlk(n);
+        if (_tlk.ptr() != tree_) { _tlk.unlock(); n->Release(); return E_INVALIDARG; }
         DomNode *par = n->parent_;
-        if (!par || !par->try_addref()) { pthread_mutex_unlock(&tree_->mu_); n->Release(); return E_INVALIDARG; }
+        if (!par || !par->try_addref()) { _tlk.unlock(); n->Release(); return E_INVALIDARG; }
         auto &sibs = par->children_;
         auto it = std::find(sibs.begin(), sibs.end(), n);
         LONG idx = (it != sibs.end()) ? (LONG)(it - sibs.begin()) : 0;
+        _tlk.unlock();
+        DomNode *old_e = nullptr;
+        pthread_mutex_lock(&mu_);
         old_e = end_node_;
         end_node_ = par;
         end_off_ = idx;
-        pthread_mutex_unlock(&tree_->mu_);
+        pthread_mutex_unlock(&mu_);
         if (old_e) old_e->Release();
         n->Release();
         return S_OK;
@@ -7627,18 +7810,21 @@ public:
     HRESULT WINAPI setEndAfter(IDispatch *refNode) override
     {
         DomNode *n = DomNode::downcast_node(refNode);
-        if (!n || n->load_tree() != tree_) { if (n) n->Release(); return E_INVALIDARG; }
-        DomNode *old_e = nullptr;
-        pthread_mutex_lock(&tree_->mu_);
+        if (!n) return E_INVALIDARG;
+        DomTreeLock _tlk(n);
+        if (_tlk.ptr() != tree_) { _tlk.unlock(); n->Release(); return E_INVALIDARG; }
         DomNode *par = n->parent_;
-        if (!par || !par->try_addref()) { pthread_mutex_unlock(&tree_->mu_); n->Release(); return E_INVALIDARG; }
+        if (!par || !par->try_addref()) { _tlk.unlock(); n->Release(); return E_INVALIDARG; }
         auto &sibs = par->children_;
         auto it = std::find(sibs.begin(), sibs.end(), n);
         LONG idx = (it != sibs.end()) ? (LONG)(it - sibs.begin()) + 1 : 0;
+        _tlk.unlock();
+        DomNode *old_e = nullptr;
+        pthread_mutex_lock(&mu_);
         old_e = end_node_;
         end_node_ = par;
         end_off_ = idx;
-        pthread_mutex_unlock(&tree_->mu_);
+        pthread_mutex_unlock(&mu_);
         if (old_e) old_e->Release();
         n->Release();
         return S_OK;
@@ -7646,7 +7832,7 @@ public:
     HRESULT WINAPI collapse(VARIANT_BOOL toStart) override
     {
         DomNode *drop = nullptr;
-        pthread_mutex_lock(&tree_->mu_);
+        pthread_mutex_lock(&mu_);
         if (toStart != VARIANT_FALSE) {
             drop = end_node_;
             end_node_ = start_node_; if (end_node_) end_node_->add_ref();
@@ -7656,7 +7842,7 @@ public:
             start_node_ = end_node_; if (start_node_) start_node_->add_ref();
             start_off_ = end_off_;
         }
-        pthread_mutex_unlock(&tree_->mu_);
+        pthread_mutex_unlock(&mu_);
         if (drop) drop->Release();
         return S_OK;
     }
@@ -7670,14 +7856,17 @@ public:
     {
         DomNode *n = DomNode::downcast_node(refNode);
         if (!n) return E_INVALIDARG;
+        DomTreeLock _tlk(n);
+        LONG max_off = max_offset_locked(n);
+        _tlk.unlock();
         DomNode *os = nullptr, *oe = nullptr;
-        pthread_mutex_lock(&tree_->mu_);
+        pthread_mutex_lock(&mu_);
         os = start_node_; oe = end_node_;
         start_node_ = n; start_node_->add_ref();
         end_node_ = n;   end_node_->add_ref();
         start_off_ = 0;
-        end_off_ = max_offset_locked(n);
-        pthread_mutex_unlock(&tree_->mu_);
+        end_off_ = max_off;
+        pthread_mutex_unlock(&mu_);
         if (os) os->Release();
         if (oe) oe->Release();
         n->Release();
@@ -7707,13 +7896,17 @@ public:
     {
         DomNode *nc = DomNode::downcast_node(newNode);
         if (!nc) return E_INVALIDARG;
-        pthread_mutex_lock(&tree_->mu_);
+        tt::UnwindUndo nc_u(nc, [](void *p) { static_cast<DomNode *>(p)->Release(); });
+        pthread_mutex_lock(&mu_);
         DomNode *target = start_node_;
         if (target) target->add_ref();
-        pthread_mutex_unlock(&tree_->mu_);
-        if (!target) { nc->Release(); return E_FAIL; }
+        pthread_mutex_unlock(&mu_);
+        if (!target) { nc_u.end(); nc->Release(); return E_FAIL; }
+        tt::UnwindUndo t_u(target, [](void *p) { static_cast<DomNode *>(p)->Release(); });
         HRESULT hr = target->appendChild(nc, nullptr);
+        t_u.end();
         target->Release();
+        nc_u.end();
         nc->Release();
         return hr;
     }
@@ -7724,14 +7917,19 @@ public:
         *out = nullptr;
         auto *r = new (std::nothrow) DomRangeObj(tree_);
         if (!r) return E_OUTOFMEMORY;
-        DomNode *os = nullptr, *oe = nullptr;
-        pthread_mutex_lock(&tree_->mu_);
-        os = r->start_node_; oe = r->end_node_;
-        r->start_node_ = start_node_; if (r->start_node_) r->start_node_->add_ref();
-        r->end_node_ = end_node_;     if (r->end_node_) r->end_node_->add_ref();
-        r->start_off_ = start_off_;
-        r->end_off_ = end_off_;
-        pthread_mutex_unlock(&tree_->mu_);
+        DomNode *sn = nullptr, *en = nullptr;
+        LONG so = 0, eo = 0;
+        pthread_mutex_lock(&mu_);
+        sn = start_node_; if (sn) sn->add_ref();
+        en = end_node_;   if (en) en->add_ref();
+        so = start_off_;
+        eo = end_off_;
+        pthread_mutex_unlock(&mu_);
+        DomNode *os = r->start_node_, *oe = r->end_node_;
+        r->start_node_ = sn;
+        r->end_node_ = en;
+        r->start_off_ = so;
+        r->end_off_ = eo;
         if (os) os->Release();
         if (oe) oe->Release();
         *out = r;
@@ -7741,29 +7939,39 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
         *p = nullptr;
-        pthread_mutex_lock(&tree_->mu_);
+        DomNode *sn = nullptr, *en = nullptr;
+        LONG so = 0, eo = 0;
+        pthread_mutex_lock(&mu_);
+        sn = start_node_; if (sn) sn->add_ref();
+        en = end_node_;   if (en) en->add_ref();
+        so = start_off_;
+        eo = end_off_;
+        pthread_mutex_unlock(&mu_);
         std::u16string s;
-        if (start_node_ && start_node_ == end_node_) {
-            if (start_node_->type_ == DOM_NODE_TEXT) {
-                size_t a = (size_t)std::max<LONG>(0, std::min<LONG>(start_off_, (LONG)start_node_->data_.size()));
-                size_t b = (size_t)std::max<LONG>(0, std::min<LONG>(end_off_, (LONG)start_node_->data_.size()));
-                if (b > a) s = start_node_->data_.substr(a, b - a);
+        if (sn && sn == en) {
+            DomTreeLock _tlk(sn);
+            if (sn->type_ == DOM_NODE_TEXT) {
+                size_t a = (size_t)std::max<LONG>(0, std::min<LONG>(so, (LONG)sn->data_.size()));
+                size_t b = (size_t)std::max<LONG>(0, std::min<LONG>(eo, (LONG)sn->data_.size()));
+                if (b > a) s = sn->data_.substr(a, b - a);
             } else {
-                for (LONG i = start_off_; i < end_off_ && i < (LONG)start_node_->children_.size(); i++)
-                    s += collect_text_locked(start_node_->children_[(size_t)i]);
+                for (LONG i = so; i < eo && i < (LONG)sn->children_.size(); i++)
+                    s += collect_text_locked(sn->children_[(size_t)i]);
             }
+            _tlk.unlock();
         }
-        pthread_mutex_unlock(&tree_->mu_);
+        if (sn) sn->Release();
+        if (en) en->Release();
         return mshtml_alloc_bstr(s, p);
     }
     HRESULT WINAPI detach() override
     {
         DomNode *os = nullptr, *oe = nullptr;
-        pthread_mutex_lock(&tree_->mu_);
+        pthread_mutex_lock(&mu_);
         detached_ = true;
         os = start_node_; start_node_ = nullptr;
         oe = end_node_;   end_node_ = nullptr;
-        pthread_mutex_unlock(&tree_->mu_);
+        pthread_mutex_unlock(&mu_);
         if (os) os->Release();
         if (oe) oe->Release();
         return S_OK;
@@ -7939,6 +8147,7 @@ static constexpr GUID IID_IOleCommandTarget_dom = { 0xB722BCCB, 0x4E68, 0x101B, 
 class HtmlTxtRangeObj final : public IHTMLTxtRange_d {
     LONG refs_ = 1;
     std::shared_ptr<DomTree> tree_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     DomNode *scope_ = nullptr;
     size_t start_ = 0;
     size_t end_ = 0;
@@ -7968,17 +8177,43 @@ class HtmlTxtRangeObj final : public IHTMLTxtRange_d {
     };
     CmdTargetSub cmd_target_{ this };
 
-    size_t cur_end_locked(size_t n) const
+    struct Snap {
+        DomNode *sc = nullptr;
+        size_t s = 0, e = 0;
+        bool fe = false;
+        size_t cur_start(size_t n) const { return s > n ? n : s; }
+        size_t cur_end(size_t n) const { return fe ? n : (e > n ? n : e); }
+    };
+    Snap snapshot_self()
     {
-        if (full_end_) return n;
-        return end_ > n ? n : end_;
+        Snap r;
+        pthread_mutex_lock(&mu_);
+        r.sc = scope_; if (r.sc) r.sc->add_ref();
+        r.s = start_; r.e = end_; r.fe = full_end_;
+        pthread_mutex_unlock(&mu_);
+        return r;
     }
-    size_t cur_start_locked(size_t n) const
+    void snapshot_pair(HtmlTxtRangeObj *o, Snap &a, Snap &b)
     {
-        return start_ > n ? n : start_;
+        if (o == this) {
+            a = snapshot_self();
+            b = a;
+            if (b.sc) b.sc->add_ref();
+            return;
+        }
+        pthread_mutex_t *m1 = &mu_, *m2 = &o->mu_;
+        if (m1 > m2) std::swap(m1, m2);
+        pthread_mutex_lock(m1);
+        pthread_mutex_lock(m2);
+        a.sc = scope_; if (a.sc) a.sc->add_ref();
+        a.s = start_; a.e = end_; a.fe = full_end_;
+        b.sc = o->scope_; if (b.sc) b.sc->add_ref();
+        b.s = o->start_; b.e = o->end_; b.fe = o->full_end_;
+        pthread_mutex_unlock(m2);
+        pthread_mutex_unlock(m1);
     }
 
-    ~HtmlTxtRangeObj() { if (scope_) scope_->Release(); }
+    ~HtmlTxtRangeObj() { if (scope_) scope_->Release(); pthread_mutex_destroy(&mu_); }
 
 public:
     HtmlTxtRangeObj(std::shared_ptr<DomTree> tree, DomNode *scope, bool collapsed_at_start = false)
@@ -7988,12 +8223,12 @@ public:
         if (collapsed_at_start) {
             start_ = 0; end_ = 0; full_end_ = false;
         } else if (scope_) {
-            pthread_mutex_lock(&tree_->mu_);
+            DomTreeLock _tlk(scope_);
             auto u = get_scope_units_locked(scope_);
             start_ = 0;
             end_ = u.size();
             full_end_ = true;
-            pthread_mutex_unlock(&tree_->mu_);
+            _tlk.unlock();
         }
     }
     HtmlTxtRangeObj(std::shared_ptr<DomTree> tree, DomNode *scope, size_t s, size_t e, bool fe)
@@ -8034,21 +8269,27 @@ public:
     }
     HRESULT WINAPI get_htmlText(BSTR *p) override
     {
-        pthread_mutex_lock(&tree_->mu_);
-        std::u16string s = scope_ ? serialize_children_locked(scope_, tree_->standards_mode_) : std::u16string();
-        pthread_mutex_unlock(&tree_->mu_);
+        Snap sn = snapshot_self();
+        std::u16string s;
+        if (sn.sc) {
+            DomTreeLock _tlk(sn.sc);
+            s = serialize_children_locked(sn.sc, _tlk ? _tlk->standards_mode_ : false);
+            _tlk.unlock();
+            sn.sc->Release();
+        }
         return mshtml_alloc_bstr(s, p);
     }
     HRESULT WINAPI put_text(BSTR v) override
     {
         std::u16string repl;
         if (!read_bstr_d(v, repl)) return E_INVALIDARG;
-        if (!scope_) return S_OK;
+        Snap sn = snapshot_self();
+        if (!sn.sc) return S_OK;
         std::vector<DomNode *> drop;
-        pthread_mutex_lock(&tree_->mu_);
-        auto units = get_scope_units_locked(scope_);
-        size_t s = cur_start_locked(units.size());
-        size_t e = cur_end_locked(units.size());
+        DomTreeLock _tlk(sn.sc);
+        auto units = get_scope_units_locked(sn.sc);
+        size_t s = sn.cur_start(units.size());
+        size_t e = sn.cur_end(units.size());
         if (e < s) e = s;
         std::vector<TxtUnit> ins;
         for (char16_t c : repl) ins.push_back({ std::u16string(1, c), false, c == u' ' });
@@ -8057,11 +8298,16 @@ public:
         next.insert(next.end(), units.begin(), units.begin() + (long)s);
         next.insert(next.end(), ins.begin(), ins.end());
         next.insert(next.end(), units.begin() + (long)e, units.end());
-        write_units_back_to_scope_locked(tree_, scope_, next, drop);
-        start_ = s + ins.size();
-        end_ = start_;
-        full_end_ = false;
-        pthread_mutex_unlock(&tree_->mu_);
+        write_units_back_to_scope_locked(_tlk.ptr(), sn.sc, next, drop);
+        _tlk.unlock();
+        pthread_mutex_lock(&mu_);
+        if (scope_ == sn.sc) {
+            start_ = s + ins.size();
+            end_ = start_;
+            full_end_ = false;
+        }
+        pthread_mutex_unlock(&mu_);
+        sn.sc->Release();
         for (DomNode *d : drop) d->Release();
         return S_OK;
     }
@@ -8069,29 +8315,35 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
         *p = nullptr;
-        if (!scope_) return S_OK;
-        pthread_mutex_lock(&tree_->mu_);
-        auto units = get_scope_units_locked(scope_);
-        size_t s = cur_start_locked(units.size());
-        size_t e = cur_end_locked(units.size());
+        Snap sn = snapshot_self();
+        if (!sn.sc) return S_OK;
+        DomTreeLock _tlk(sn.sc);
+        auto units = get_scope_units_locked(sn.sc);
+        size_t s = sn.cur_start(units.size());
+        size_t e = sn.cur_end(units.size());
         std::u16string out = units_slice_to_text(units, s, e);
-        pthread_mutex_unlock(&tree_->mu_);
+        _tlk.unlock();
+        sn.sc->Release();
         return mshtml_alloc_bstr_opt(out, !out.empty(), p);
     }
     HRESULT WINAPI parentElement(void **p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         *p = nullptr;
-        if (scope_ && scope_->type_ == DOM_NODE_ELEMENT) { scope_->AddRef(); *p = static_cast<IHTMLElement_d *>(&scope_->elem_); }
+        Snap sn = snapshot_self();
+        if (sn.sc) {
+            if (sn.sc->type_ == DOM_NODE_ELEMENT) *p = static_cast<IHTMLElement_d *>(&sn.sc->elem_);
+            else sn.sc->Release();
+        }
         return S_OK;
     }
     HRESULT WINAPI duplicate(IHTMLTxtRange_d **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        pthread_mutex_lock(&tree_->mu_);
-        size_t s = start_, e = end_; bool fe = full_end_;
-        pthread_mutex_unlock(&tree_->mu_);
-        *out = new (std::nothrow) HtmlTxtRangeObj(tree_, scope_, s, e, fe);
+        Snap sn = snapshot_self();
+        auto t = sn.sc ? sn.sc->load_tree() : tree_;
+        *out = new (std::nothrow) HtmlTxtRangeObj(t ? t : tree_, sn.sc, sn.s, sn.e, sn.fe);
+        if (sn.sc) sn.sc->Release();
         return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI inRange(IHTMLTxtRange_d *other, VARIANT_BOOL *p) override
@@ -8100,12 +8352,19 @@ public:
         *p = VARIANT_FALSE;
         HtmlTxtRangeObj *o = downcast(other);
         if (!o) return E_INVALIDARG;
-        pthread_mutex_lock(&tree_->mu_);
-        size_t n = scope_ ? get_scope_units_locked(scope_).size() : 0;
-        size_t s1 = cur_start_locked(n), e1 = cur_end_locked(n);
-        size_t s2 = o->cur_start_locked(n), e2 = o->cur_end_locked(n);
-        bool in = (scope_ == o->scope_ && s1 <= s2 && e2 <= e1);
-        pthread_mutex_unlock(&tree_->mu_);
+        Snap a, b;
+        snapshot_pair(o, a, b);
+        size_t n = 0;
+        if (a.sc) {
+            DomTreeLock _tlk(a.sc);
+            n = get_scope_units_locked(a.sc).size();
+            _tlk.unlock();
+        }
+        size_t s1 = a.cur_start(n), e1 = a.cur_end(n);
+        size_t s2 = b.cur_start(n), e2 = b.cur_end(n);
+        bool in = (a.sc == b.sc && s1 <= s2 && e2 <= e1);
+        if (a.sc) a.sc->Release();
+        if (b.sc) b.sc->Release();
         o->Release();
         *p = in ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
@@ -8116,10 +8375,17 @@ public:
         *p = VARIANT_FALSE;
         HtmlTxtRangeObj *o = downcast(other);
         if (!o) return E_INVALIDARG;
-        pthread_mutex_lock(&tree_->mu_);
-        size_t n = scope_ ? get_scope_units_locked(scope_).size() : 0;
-        bool eq = (scope_ == o->scope_ && cur_start_locked(n) == o->cur_start_locked(n) && cur_end_locked(n) == o->cur_end_locked(n));
-        pthread_mutex_unlock(&tree_->mu_);
+        Snap a, b;
+        snapshot_pair(o, a, b);
+        size_t n = 0;
+        if (a.sc) {
+            DomTreeLock _tlk(a.sc);
+            n = get_scope_units_locked(a.sc).size();
+            _tlk.unlock();
+        }
+        bool eq = (a.sc == b.sc && a.cur_start(n) == b.cur_start(n) && a.cur_end(n) == b.cur_end(n));
+        if (a.sc) a.sc->Release();
+        if (b.sc) b.sc->Release();
         o->Release();
         *p = eq ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
@@ -8127,12 +8393,19 @@ public:
     HRESULT WINAPI scrollIntoView(VARIANT_BOOL) override { return S_OK; }
     HRESULT WINAPI collapse(VARIANT_BOOL start_flag) override
     {
-        pthread_mutex_lock(&tree_->mu_);
-        size_t n = scope_ ? get_scope_units_locked(scope_).size() : 0;
-        size_t s = cur_start_locked(n), e = cur_end_locked(n);
+        Snap sn = snapshot_self();
+        size_t n = 0;
+        if (sn.sc) {
+            DomTreeLock _tlk(sn.sc);
+            n = get_scope_units_locked(sn.sc).size();
+            _tlk.unlock();
+            sn.sc->Release();
+        }
+        size_t s = sn.cur_start(n), e = sn.cur_end(n);
+        pthread_mutex_lock(&mu_);
         if (start_flag) { end_ = s; } else { start_ = e; end_ = e; }
         full_end_ = false;
-        pthread_mutex_unlock(&tree_->mu_);
+        pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI expand(BSTR unit_bstr, VARIANT_BOOL *p) override
@@ -8141,20 +8414,27 @@ public:
         *p = VARIANT_FALSE;
         std::u16string unit;
         if (!read_bstr_d(unit_bstr, unit)) return E_INVALIDARG;
-        pthread_mutex_lock(&tree_->mu_);
-        auto units = get_scope_units_locked(scope_);
+        Snap sn = snapshot_self();
+        std::vector<TxtUnit> units;
+        if (sn.sc) {
+            DomTreeLock _tlk(sn.sc);
+            units = get_scope_units_locked(sn.sc);
+            _tlk.unlock();
+            sn.sc->Release();
+        }
         size_t n = units.size();
-        size_t old_s = cur_start_locked(n), old_e = cur_end_locked(n);
+        size_t old_s = sn.cur_start(n), old_e = sn.cur_end(n);
         size_t ns = old_s, ne = old_e;
+        bool nfe = sn.fe;
         bool changed = false;
         if (tt_u16_ascii_ieq(unit, "textedit")) {
             ns = 0; ne = n;
-            full_end_ = true;
+            nfe = true;
             changed = true;
         } else if (tt_u16_ascii_ieq(unit, "character")) {
-            if (ns < n) { ne = ns + 1; changed = (ns != old_s || ne != old_e); full_end_ = false; }
+            if (ns < n) { ne = ns + 1; changed = (ns != old_s || ne != old_e); nfe = false; }
         } else if (tt_u16_ascii_ieq(unit, "word")) {
-            full_end_ = false;
+            nfe = false;
             size_t pos = old_s;
             if (pos < n) {
                 /* Find word containing pos (including trailing spaces up to next word/break) */
@@ -8177,11 +8457,11 @@ public:
                 changed = (ns != old_s || ne != old_e);
             }
         } else {
-            pthread_mutex_unlock(&tree_->mu_);
             return E_INVALIDARG;
         }
-        start_ = ns; end_ = ne;
-        pthread_mutex_unlock(&tree_->mu_);
+        pthread_mutex_lock(&mu_);
+        start_ = ns; end_ = ne; full_end_ = nfe;
+        pthread_mutex_unlock(&mu_);
         *p = changed ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
     }
@@ -8233,12 +8513,19 @@ public:
         *p = 0;
         std::u16string unit;
         if (!read_bstr_d(unit_bstr, unit)) return E_INVALIDARG;
-        pthread_mutex_lock(&tree_->mu_);
-        auto units = get_scope_units_locked(scope_);
-        size_t pos = cur_start_locked(units.size());
+        Snap sn = snapshot_self();
+        std::vector<TxtUnit> units;
+        if (sn.sc) {
+            DomTreeLock _tlk(sn.sc);
+            units = get_scope_units_locked(sn.sc);
+            _tlk.unlock();
+            sn.sc->Release();
+        }
+        size_t pos = sn.cur_start(units.size());
         LONG moved = step_pos(units, pos, unit, count);
+        pthread_mutex_lock(&mu_);
         start_ = pos; end_ = pos; full_end_ = false;
-        pthread_mutex_unlock(&tree_->mu_);
+        pthread_mutex_unlock(&mu_);
         *p = moved;
         return S_OK;
     }
@@ -8248,14 +8535,22 @@ public:
         *p = 0;
         std::u16string unit;
         if (!read_bstr_d(unit_bstr, unit)) return E_INVALIDARG;
-        pthread_mutex_lock(&tree_->mu_);
-        auto units = get_scope_units_locked(scope_);
-        size_t s = cur_start_locked(units.size());
-        size_t e = cur_end_locked(units.size());
+        Snap sn = snapshot_self();
+        std::vector<TxtUnit> units;
+        if (sn.sc) {
+            DomTreeLock _tlk(sn.sc);
+            units = get_scope_units_locked(sn.sc);
+            _tlk.unlock();
+            sn.sc->Release();
+        }
+        size_t s = sn.cur_start(units.size());
+        size_t e = sn.cur_end(units.size());
+        bool nfe = sn.fe;
         LONG moved = step_pos(units, s, unit, count);
-        if (s > e) { e = s; full_end_ = false; }
-        start_ = s; end_ = e;
-        pthread_mutex_unlock(&tree_->mu_);
+        if (s > e) { e = s; nfe = false; }
+        pthread_mutex_lock(&mu_);
+        start_ = s; end_ = e; full_end_ = nfe;
+        pthread_mutex_unlock(&mu_);
         *p = moved;
         return S_OK;
     }
@@ -8265,41 +8560,52 @@ public:
         *p = 0;
         std::u16string unit;
         if (!read_bstr_d(unit_bstr, unit)) return E_INVALIDARG;
-        pthread_mutex_lock(&tree_->mu_);
-        auto units = get_scope_units_locked(scope_);
-        size_t s = cur_start_locked(units.size());
-        size_t e = cur_end_locked(units.size());
+        Snap sn = snapshot_self();
+        std::vector<TxtUnit> units;
+        if (sn.sc) {
+            DomTreeLock _tlk(sn.sc);
+            units = get_scope_units_locked(sn.sc);
+            _tlk.unlock();
+            sn.sc->Release();
+        }
+        size_t s = sn.cur_start(units.size());
+        size_t e = sn.cur_end(units.size());
         LONG moved = step_pos(units, e, unit, count);
         if (e < s) s = e;
+        pthread_mutex_lock(&mu_);
         start_ = s; end_ = e; full_end_ = false;
-        pthread_mutex_unlock(&tree_->mu_);
+        pthread_mutex_unlock(&mu_);
         *p = moved;
         return S_OK;
     }
     HRESULT WINAPI select() override
     {
-        pthread_mutex_lock(&tree_->mu_);
-        size_t n = scope_ ? get_scope_units_locked(scope_).size() : 0;
-        size_t s = cur_start_locked(n), e = cur_end_locked(n);
-        tree_->selection_type_ = (e > s) ? u"Text" : u"None";
-        pthread_mutex_unlock(&tree_->mu_);
+        Snap sn = snapshot_self();
+        DomTreeLock _tlk;
+        _tlk.lock_or(sn.sc, tree_);
+        size_t n = sn.sc ? get_scope_units_locked(sn.sc).size() : 0;
+        size_t s = sn.cur_start(n), e = sn.cur_end(n);
+        if (_tlk) _tlk->selection_type_ = (e > s) ? u"Text" : u"None";
+        _tlk.unlock();
+        if (sn.sc) sn.sc->Release();
         return S_OK;
     }
     HRESULT WINAPI pasteHTML(BSTR html_bstr) override
     {
         std::u16string html;
         if (!read_bstr_d(html_bstr, html)) return E_INVALIDARG;
-        if (!scope_) return S_OK;
+        Snap sn = snapshot_self();
+        if (!sn.sc) return S_OK;
         std::vector<DomNode *> drop;
-        pthread_mutex_lock(&tree_->mu_);
-        auto units = get_scope_units_locked(scope_);
-        size_t s = cur_start_locked(units.size());
-        size_t e = cur_end_locked(units.size());
+        DomTreeLock _tlk(sn.sc);
+        auto units = get_scope_units_locked(sn.sc);
+        size_t s = sn.cur_start(units.size());
+        size_t e = sn.cur_end(units.size());
         if (e < s) e = s;
-        DomNode *tmp = create_node_locked(tree_, DOM_NODE_DOCUMENT_FRAGMENT, u"#document-fragment");
+        DomNode *tmp = create_node_locked(_tlk.ptr(), DOM_NODE_DOCUMENT_FRAGMENT, u"#document-fragment");
         std::vector<TxtUnit> ins;
         if (tmp) {
-            parse_html_into_parent_locked(tree_, tmp, html, false);
+            parse_html_into_parent_locked(_tlk.ptr(), tmp, html, false);
             ins = get_scope_units_locked(tmp);
             drop.push_back(tmp);
         }
@@ -8308,11 +8614,16 @@ public:
         next.insert(next.end(), units.begin(), units.begin() + (long)s);
         next.insert(next.end(), ins.begin(), ins.end());
         next.insert(next.end(), units.begin() + (long)e, units.end());
-        write_units_back_to_scope_locked(tree_, scope_, next, drop);
-        start_ = s + ins.size();
-        end_ = start_;
-        full_end_ = false;
-        pthread_mutex_unlock(&tree_->mu_);
+        write_units_back_to_scope_locked(_tlk.ptr(), sn.sc, next, drop);
+        _tlk.unlock();
+        pthread_mutex_lock(&mu_);
+        if (scope_ == sn.sc) {
+            start_ = s + ins.size();
+            end_ = start_;
+            full_end_ = false;
+        }
+        pthread_mutex_unlock(&mu_);
+        sn.sc->Release();
         for (DomNode *d : drop) d->Release();
         return S_OK;
     }
@@ -8320,12 +8631,14 @@ public:
     {
         DomNode *n = DomNode::downcast_node(static_cast<tt::IUnknown *>(el));
         if (!n) return E_INVALIDARG;
-        pthread_mutex_lock(&tree_->mu_);
+        DomTreeLock _tlk(n);
+        size_t len = get_scope_units_locked(n).size();
+        _tlk.unlock();
+        pthread_mutex_lock(&mu_);
         DomNode *old = scope_;
         scope_ = n;
-        auto u = get_scope_units_locked(scope_);
-        start_ = 0; end_ = u.size(); full_end_ = true;
-        pthread_mutex_unlock(&tree_->mu_);
+        start_ = 0; end_ = len; full_end_ = true;
+        pthread_mutex_unlock(&mu_);
         if (old) old->Release();
         return S_OK;
     }
@@ -8341,17 +8654,25 @@ public:
         else return E_INVALIDARG;
         HtmlTxtRangeObj *o = downcast(other);
         if (!o) return E_INVALIDARG;
-        pthread_mutex_lock(&tree_->mu_);
-        size_t n = scope_ ? get_scope_units_locked(scope_).size() : 0;
-        size_t s1 = cur_start_locked(n), e1 = cur_end_locked(n);
-        size_t s2 = o->cur_start_locked(n), e2 = o->cur_end_locked(n);
-        full_end_ = false;
+        Snap a, b;
+        snapshot_pair(o, a, b);
+        size_t n = 0;
+        if (a.sc) {
+            DomTreeLock _tlk(a.sc);
+            n = get_scope_units_locked(a.sc).size();
+            _tlk.unlock();
+        }
+        size_t s1 = a.cur_start(n), e1 = a.cur_end(n);
+        size_t s2 = b.cur_start(n), e2 = b.cur_end(n);
         if (mode == 1) { s1 = s2; if (s1 > e1) std::swap(s1, e1); }
         else if (mode == 2) { s1 = e2; if (s1 > e1) std::swap(s1, e1); }
         else if (mode == 3) { e1 = s2; if (e1 < s1) std::swap(s1, e1); }
         else if (mode == 4) { e1 = e2; if (e1 < s1) std::swap(s1, e1); }
-        start_ = s1; end_ = e1;
-        pthread_mutex_unlock(&tree_->mu_);
+        pthread_mutex_lock(&mu_);
+        start_ = s1; end_ = e1; full_end_ = false;
+        pthread_mutex_unlock(&mu_);
+        if (a.sc) a.sc->Release();
+        if (b.sc) b.sc->Release();
         o->Release();
         return S_OK;
     }
@@ -8369,11 +8690,18 @@ public:
         else return E_INVALIDARG;
         HtmlTxtRangeObj *o = downcast(other);
         if (!o) return E_INVALIDARG;
-        pthread_mutex_lock(&tree_->mu_);
-        size_t n = scope_ ? get_scope_units_locked(scope_).size() : 0;
-        size_t a = (mode <= 2) ? cur_start_locked(n) : cur_end_locked(n);
-        size_t b = (mode == 1 || mode == 3) ? o->cur_start_locked(n) : o->cur_end_locked(n);
-        pthread_mutex_unlock(&tree_->mu_);
+        Snap a_sn, b_sn;
+        snapshot_pair(o, a_sn, b_sn);
+        size_t n = 0;
+        if (a_sn.sc) {
+            DomTreeLock _tlk(a_sn.sc);
+            n = get_scope_units_locked(a_sn.sc).size();
+            _tlk.unlock();
+        }
+        size_t a = (mode <= 2) ? a_sn.cur_start(n) : a_sn.cur_end(n);
+        size_t b = (mode == 1 || mode == 3) ? b_sn.cur_start(n) : b_sn.cur_end(n);
+        if (a_sn.sc) a_sn.sc->Release();
+        if (b_sn.sc) b_sn.sc->Release();
         o->Release();
         *p = (a < b) ? -1 : ((a > b) ? 1 : 0);
         return S_OK;
@@ -9062,21 +9390,27 @@ struct HtmlSelectSub final : ITypedElemSub, IHTMLSelectElement_d {
     {
         DomNode *el = DomNode::downcast_node(element);
         if (!el) return E_INVALIDARG;
+        tt::UnwindUndo el_u(el, [](void *p) { static_cast<DomNode *>(p)->Release(); });
         LONG bidx = -1;
         VARIANT ref; tt_VariantInit(&ref);
+        DomNode *ref_node = nullptr;
         if (variant_to_long(before, bidx)) {
             DomTreeLock _tlk(n_);
             std::vector<DomNode *> opts;
             collect_options_locked(opts);
             if (bidx >= 0 && (size_t)bidx < opts.size()) {
                 opts[(size_t)bidx]->add_ref();
+                ref_node = opts[(size_t)bidx];
                 ref.vt = VT_DISPATCH;
-                ref.pdispVal = opts[(size_t)bidx];
+                ref.pdispVal = ref_node;
             }
             _tlk.unlock();
         }
+        tt::UnwindUndo ref_u(ref_node, [](void *p) { if (p) static_cast<DomNode *>(p)->Release(); });
         HRESULT hr = n_->insertBefore(el, ref, nullptr);
+        ref_u.end();
         tt_VariantClear(&ref);
+        el_u.end();
         el->Release();
         return hr;
     }
@@ -11473,8 +11807,9 @@ static HRESULT query_selector_on_scope(const std::shared_ptr<DomTree> &tree, Dom
     *ppv = nullptr;
     if (!tree || trim_u16(sel).empty()) return E_INVALIDARG;
     std::vector<DomNode *> matches;
-    pthread_mutex_lock(&tree->mu_);
-    DomNode *root = scope ? scope : tree->root_;
+    DomTreeLock _tlk;
+    _tlk.lock_or(scope, tree);
+    DomNode *root = scope ? scope : (_tlk ? _tlk->root_ : nullptr);
     if (root) {
         std::vector<DomNode *> stack;
         for (size_t i = root->children_.size(); i > 0; i--) stack.push_back(root->children_[i - 1]);
@@ -11488,7 +11823,7 @@ static HRESULT query_selector_on_scope(const std::shared_ptr<DomTree> &tree, Dom
             for (size_t i = cur->children_.size(); i > 0; i--) stack.push_back(cur->children_[i - 1]);
         }
     }
-    pthread_mutex_unlock(&tree->mu_);
+    _tlk.unlock();
     if (!all) {
         if (!matches.empty()) *ppv = static_cast<IHTMLElement_d *>(&matches[0]->elem_);
         return S_OK;
@@ -11822,9 +12157,9 @@ public:
         if (sel.empty()) return E_INVALIDARG;
         std::vector<std::pair<std::u16string, std::u16string>> rules;
         if (owner_) {
-            pthread_mutex_lock(&tree_->mu_);
+            DomTreeLock _tlk(owner_);
             std::u16string css = collect_text_locked(owner_);
-            pthread_mutex_unlock(&tree_->mu_);
+            _tlk.unlock();
             size_t pos = 0;
             while (pos < css.size()) {
                 size_t lb = css.find(u'{', pos);
@@ -11852,9 +12187,9 @@ public:
     HRESULT WINAPI removeRule(LONG lIndex) override
     {
         if (!owner_ || lIndex < 0) return E_INVALIDARG;
-        pthread_mutex_lock(&tree_->mu_);
+        DomTreeLock _tlk(owner_);
         std::u16string css = collect_text_locked(owner_);
-        pthread_mutex_unlock(&tree_->mu_);
+        _tlk.unlock();
         std::vector<std::pair<std::u16string, std::u16string>> rules;
         size_t pos = 0;
         while (pos < css.size()) {
@@ -11887,9 +12222,9 @@ public:
     HRESULT WINAPI get_cssText(BSTR *p) override
     {
         if (!owner_) return mshtml_alloc_bstr_opt(u"", false, p);
-        pthread_mutex_lock(&tree_->mu_);
+        DomTreeLock _tlk(owner_);
         std::u16string s = collect_text_locked(owner_);
-        pthread_mutex_unlock(&tree_->mu_);
+        _tlk.unlock();
         return mshtml_alloc_bstr_opt(s, !s.empty(), p);
     }
     HRESULT WINAPI get_rules(IHTMLStyleSheetRulesCol_d **p) override
@@ -11897,10 +12232,12 @@ public:
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         *p = nullptr;
         std::vector<std::pair<std::u16string, std::u16string>> rules;
+        bool ie9 = false;
         if (owner_) {
-            pthread_mutex_lock(&tree_->mu_);
+            DomTreeLock _tlk(owner_);
             std::u16string css = collect_text_locked(owner_);
-            pthread_mutex_unlock(&tree_->mu_);
+            ie9 = _tlk && (_tlk->document_mode_ >= 9.0f);
+            _tlk.unlock();
             size_t pos = 0;
             while (pos < css.size()) {
                 size_t lb = css.find(u'{', pos);
@@ -11911,8 +12248,9 @@ public:
                 if (!sel.empty()) rules.emplace_back(std::move(sel), trim_u16(css.substr(lb + 1, rb - lb - 1)));
                 pos = rb + 1;
             }
+        } else {
+            ie9 = tree_ && tt_mshtml_dom_get_document_mode(tree_) >= 9.0f;
         }
-        bool ie9 = tree_ && tt_mshtml_dom_get_document_mode(tree_) >= 9.0f;
         *p = new (std::nothrow) HtmlStyleSheetRulesColObj(std::move(rules), ie9);
         return *p ? S_OK : E_OUTOFMEMORY;
     }
@@ -12338,12 +12676,10 @@ static void run_collected_nodes(std::vector<DomNode *> &nodes)
 
 void DomNode::activate_subtree_objects_and_scripts()
 {
-    std::shared_ptr<DomTree> t = load_tree();
-    if (!t) return;
     std::vector<DomNode *> nodes;
-    pthread_mutex_lock(&t->mu_);
-    collect_objects_and_scripts_locked(this, nodes);
-    pthread_mutex_unlock(&t->mu_);
+    DomTreeLock _tlk(this);
+    if (_tlk) collect_objects_and_scripts_locked(this, nodes);
+    _tlk.unlock();
     run_collected_nodes(nodes);
 }
 
@@ -12375,6 +12711,9 @@ void tt_mshtml_dom_fire_body_onload(const std::shared_ptr<DomTree> &tree)
         if (body) body->Release();
         return;
     }
+    tt::CallRefs refs;
+    refs.hold(host, [](void *p) { static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); });
+    if (body) refs.hold(body);
     bool ie9 = tt_mshtml_dom_get_document_mode(tree) >= 9.0f;
     void *win = nullptr;
     std::vector<EventChainNode> chain;
@@ -12383,19 +12722,20 @@ void tt_mshtml_dom_fire_body_onload(const std::shared_ptr<DomTree> &tree)
                                         &DomNode::node_get_inline_event_attr, body });
     }
     if (host->host_get_parent_window(&win) >= 0 && win) {
+        refs.hold(static_cast<tt::IUnknown *>(win));
         chain.push_back(EventChainNode{ tt_mshtml_window_event_store(win), tt_mshtml_window_raw_dispatch(win), false });
     }
     if (!chain.empty()) {
-        auto ev = tt_mshtml_make_event_data(u"load", EventKind::Event, false, false, true);
-        if (ev) {
-            tt::IUnknown *tgt = body ? static_cast<tt::IUnknown *>(&body->elem_) : static_cast<tt::IUnknown *>(win);
-            tt_mshtml_event_set_src_and_target(ev, tgt, tgt);
-            tt_mshtml_dispatch_event(ev, chain, host, false, ie9);
+        auto *evp = new (std::nothrow) std::shared_ptr<EventData>(tt_mshtml_make_event_data(u"load", EventKind::Event, false, false, true));
+        if (evp) {
+            refs.hold(evp, [](void *p) { delete static_cast<std::shared_ptr<EventData> *>(p); });
+            if (*evp) {
+                tt::IUnknown *tgt = body ? static_cast<tt::IUnknown *>(&body->elem_) : static_cast<tt::IUnknown *>(win);
+                tt_mshtml_event_set_src_and_target(*evp, tgt, tgt);
+                tt_mshtml_dispatch_event(*evp, chain, host, false, ie9);
+            }
         }
     }
-    if (win) static_cast<tt::IUnknown *>(win)->Release();
-    if (body) body->Release();
-    host->host_release_inner();
 }
 
 static void *mshtml_dom_own_fbase()
@@ -12528,11 +12868,23 @@ HRESULT tt_mshtml_dom_bind_activex_event(const std::shared_ptr<DomTree> &tree, c
     }
     pthread_mutex_unlock(&tree->mu_);
     if (!n) return E_FAIL;
+    tt::UnwindUndo n_u(n, [](void *p) { static_cast<DomNode *>(p)->Release(); });
     if (!ax && n->name_ == u"OBJECT") {
         n->ensure_object_activex(false);
-        pthread_mutex_lock(&tree->mu_); ax = n->ax_host_; pthread_mutex_unlock(&tree->mu_);
+        DomTreeLock _tlk(n);
+        ax = n->ax_host_;
+        _tlk.unlock();
     }
-    HRESULT hr = ax ? ax->bind_event(event_name, handler) : E_NOINTERFACE;
+    HRESULT hr = E_NOINTERFACE;
+    if (ax) {
+        auto *axh = new (std::nothrow) std::shared_ptr<IActiveXObjectHost>(std::move(ax));
+        if (!axh) { n_u.end(); n->Release(); return E_OUTOFMEMORY; }
+        tt::UnwindUndo ax_u(axh, [](void *p) { delete static_cast<std::shared_ptr<IActiveXObjectHost> *>(p); });
+        hr = (*axh)->bind_event(event_name, handler);
+        ax_u.end();
+        delete axh;
+    }
+    n_u.end();
     n->Release();
     return hr;
 }

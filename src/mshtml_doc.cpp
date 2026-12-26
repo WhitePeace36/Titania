@@ -627,10 +627,25 @@ static std::shared_ptr<tt::IUnknown> wrap_guest_unk(tt::IUnknown *u)
     if (!u || !tt_probe_com_slots(u, {})) return {};
     void *cb = malloc(64);
     if (!cb) return {};
+    tt::UnwindUndo cb_u(cb, free);
     { tt::AppCall app; u->AddRef(); }
+    cb_u.end();
     return std::shared_ptr<tt::IUnknown>(u, [](tt::IUnknown *p) {
         safe_guest_release_dc(p);
     }, DocPreallocAlloc<char>(cb));
+}
+
+static HRESULT addref_guest_sp_dc(std::shared_ptr<tt::IUnknown> &&sp, tt::IUnknown **out)
+{
+    auto *kh = new (std::nothrow) std::shared_ptr<tt::IUnknown>(std::move(sp));
+    if (!kh) return E_OUTOFMEMORY;
+    tt::UnwindUndo kh_u(kh, [](void *p) { delete static_cast<std::shared_ptr<tt::IUnknown> *>(p); });
+    tt::IUnknown *raw = kh->get();
+    { tt::AppCall app; raw->AddRef(); }
+    *out = raw;
+    kh_u.end();
+    delete kh;
+    return S_OK;
 }
 
 /* ================================================================== DocExtensionsImpl */
@@ -944,7 +959,9 @@ public:
             if (e_->host_->host_get_parent_window(&win_raw) >= 0 && win_raw) {
                 chain.push_back(EventChainNode{ e_->host_->host_win_event_store(), static_cast<IDispatch *>(win_raw), false });
             }
+            tt::UnwindUndo win_u(win_raw, [](void *x) { if (x) safe_guest_release_dc(static_cast<tt::IUnknown *>(x)); });
             HRESULT hr = tt_mshtml_dispatch_dom_event_on_chain(chain, evt, e_->host_, ie9, p);
+            win_u.end();
             if (win_raw) safe_guest_release_dc(static_cast<tt::IUnknown *>(win_raw));
             return hr;
         }
@@ -975,6 +992,7 @@ public:
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override
         {
             if (id >= kDocExpandoBase) {
+                UnwindHostPinDc pin(e_->host_);
                 if (vr && !tt_mem_writable(vr, sizeof(VARIANT))) return E_POINTER;
                 if (vr) tt_VariantInit(vr);
                 size_t idx = (size_t)(id - kDocExpandoBase);
@@ -1009,15 +1027,27 @@ public:
                 if (!ok) return kDispEMember_dc;
                 if (is_call && !is_get && box && box->v.vt == VT_DISPATCH && box->v.pdispVal &&
                     tt_probe_com_iface(box->v.pdispVal, 7, true)) {
+                    auto *bh = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(box));
+                    if (!bh) return E_OUTOFMEMORY;
+                    tt::UnwindUndo bh_u(bh, [](void *p) { delete static_cast<std::shared_ptr<VariantBox> *>(p); });
                     DISPPARAMS empty{};
                     DISPPARAMS *use_dp = (dp && tt_mem_readable(dp, sizeof(DISPPARAMS))) ? dp : &empty;
                     static const GUID kNull{};
-                    tt::AppCall app;
-                    return box->v.pdispVal->Invoke(0, kNull, l, 1 /* DISPATCH_METHOD */, use_dp, vr, ei, ae);
+                    HRESULT hr;
+                    { tt::AppCall app; hr = (*bh)->v.pdispVal->Invoke(0, kNull, l, 1 /* DISPATCH_METHOD */, use_dp, vr, ei, ae); }
+                    bh_u.end();
+                    delete bh;
+                    return hr;
                 }
                 if (vr) {
                     if (!box) { tt_VariantInit(vr); return S_OK; }
-                    return tt_VariantCopy(vr, &box->v);
+                    auto *bh = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(box));
+                    if (!bh) return E_OUTOFMEMORY;
+                    tt::UnwindUndo bh_u(bh, [](void *p) { delete static_cast<std::shared_ptr<VariantBox> *>(p); });
+                    HRESULT hr = tt_VariantCopy(vr, &(*bh)->v);
+                    bh_u.end();
+                    delete bh;
+                    return hr;
                 }
                 return S_OK;
             }
@@ -1241,7 +1271,7 @@ public:
             if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
             *pp = nullptr;
             pthread_mutex_lock(&e_->mu_); auto k = e_->browse_ctx_; pthread_mutex_unlock(&e_->mu_);
-            if (k) { { tt::AppCall app; k->AddRef(); } *pp = k.get(); }
+            if (k) return addref_guest_sp_dc(std::move(k), pp);
             return S_OK;
         }
         HRESULT WINAPI Navigate(DWORD, const WCHAR *loc) override
@@ -1282,7 +1312,7 @@ public:
             if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
             *pp = nullptr;
             pthread_mutex_lock(&e_->mu_); auto k = e_->inplace_site_; pthread_mutex_unlock(&e_->mu_);
-            if (k) { { tt::AppCall app; k->AddRef(); } *pp = k.get(); return S_OK; }
+            if (k) return addref_guest_sp_dc(std::move(k), pp);
             static constexpr GUID IID_IOleInPlaceSite_l = { 0x00000119, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
             if (e_->host_->host_get_client_site(IID_IOleInPlaceSite_l, reinterpret_cast<void **>(pp)) >= 0 && *pp)
                 return S_OK;
@@ -1464,7 +1494,7 @@ public:
             pthread_mutex_unlock(&e_->mu_);
             if (pAsp) *pAsp = a;
             if (pAdvf) *pAdvf = f;
-            if (ppSink) { *ppSink = nullptr; if (k) { { tt::AppCall app; k->AddRef(); } *ppSink = k.get(); } }
+            if (ppSink) { *ppSink = nullptr; if (k) return addref_guest_sp_dc(std::move(k), ppSink); }
             return S_OK;
         }
         HRESULT WINAPI GetExtent(DWORD, LONG, void *, SIZE_dc *sz) override
@@ -1901,9 +1931,10 @@ public:
         *ppv = nullptr;
         pthread_mutex_lock(&mu_); auto k = ui_handler_; pthread_mutex_unlock(&mu_);
         if (!k) return E_FAIL;
-        { tt::AppCall app; k->AddRef(); }
-        *ppv = k.get();
-        return S_OK;
+        tt::IUnknown *raw = nullptr;
+        HRESULT hr = addref_guest_sp_dc(std::move(k), &raw);
+        if (hr >= 0) *ppv = raw;
+        return hr;
     }
 
     void post_set_title() override
@@ -1935,13 +1966,18 @@ public:
 
     void fire_view_change() override
     {
+        UnwindHostPinDc pin(host_);
         std::shared_ptr<tt::IUnknown> sink;
         pthread_mutex_lock(&mu_);
         sink = view_adv_sink_;
         pthread_mutex_unlock(&mu_);
         if (!sink || !tt_probe_com_iface(sink.get(), 5, true)) return;
-        tt::AppCall app;
-        static_cast<IAdviseSink_dc *>(sink.get())->OnViewChange(1 /* DVASPECT_CONTENT */, -1);
+        auto *sh = new (std::nothrow) std::shared_ptr<tt::IUnknown>(std::move(sink));
+        if (!sh) return;
+        tt::UnwindUndo sh_u(sh, [](void *p) { delete static_cast<std::shared_ptr<tt::IUnknown> *>(p); });
+        { tt::AppCall app; static_cast<IAdviseSink_dc *>(sh->get())->OnViewChange(1 /* DVASPECT_CONTENT */, -1); }
+        sh_u.end();
+        delete sh;
     }
 
     HRESULT activate_me() override

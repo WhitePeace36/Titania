@@ -387,6 +387,7 @@ class MshtmlActiveScriptSite final : public IActiveScriptSite_s {
             }
             auto *h = s_->lock_host();
             if (!h) return E_NOINTERFACE;
+            tt::UnwindUndo h_u(h, [](void *p) { static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); });
             HRESULT hr = E_NOINTERFACE;
             if (gsvc == IID_IInternetHostSecurityManager_s) {
                 hr = h->host_get_security_manager(ppv);
@@ -400,6 +401,7 @@ class MshtmlActiveScriptSite final : public IActiveScriptSite_s {
             } else {
                 hr = h->host_query_service(gsvc, giid, ppv);
             }
+            h_u.end();
             h->host_release_inner();
             return hr;
         }
@@ -674,6 +676,23 @@ class ScriptHostImpl final : public IScriptHost {
             close_engine(entry);
             return E_OUTOFMEMORY;
         }
+        auto *eh = new (std::nothrow) std::shared_ptr<EngineEntry>(std::move(entry));
+        if (!eh) {
+            close_engine(entry);
+            return E_OUTOFMEMORY;
+        }
+        tt::UnwindUndo eh_u(eh, [](void *p) {
+            auto *ep = static_cast<std::shared_ptr<EngineEntry> *>(p);
+            if (*ep && (*ep)->site) (*ep)->site->detach();
+            close_engine(*ep);
+            delete ep;
+        });
+        tt::CallRefs refs;
+        auto safe_rel = [](void *p) {
+            auto *u = static_cast<tt::IUnknown *>(p);
+            safe_release_com(u);
+        };
+        EngineEntry *ep = eh->get();
 
         /* 1. IObjectSafety (exact Trident sequence) */
         IObjectSafety_s *safety = nullptr;
@@ -682,92 +701,111 @@ class ScriptHostImpl final : public IScriptHost {
             if (as->QueryInterface(IID_IObjectSafety_s, reinterpret_cast<void **>(&safety)) < 0)
                 safety = nullptr;
         }
-        if (safety && tt_probe_com_iface(safety, 5, true)) {
-            DWORD sup = 0, ena = 0;
-            { tt::AppCall app; safety->GetInterfaceSafetyOptions(IID_IDispatch_s, &sup, &ena); }
-            DWORD want = kSafeForUntrustedData | kSafeForUntrustedCaller | kIfaceUsesDispEx | kIfaceUsesSecurityManager;
-            { tt::AppCall app; safety->SetInterfaceSafetyOptions(IID_IDispatch_s, want, want); }
+        if (safety) {
+            refs.hold(safety, safe_rel);
+            if (tt_probe_com_iface(safety, 5, true)) {
+                DWORD sup = 0, ena = 0;
+                { tt::AppCall app; safety->GetInterfaceSafetyOptions(IID_IDispatch_s, &sup, &ena); }
+                DWORD want = kSafeForUntrustedData | kSafeForUntrustedCaller | kIfaceUsesDispEx | kIfaceUsesSecurityManager;
+                { tt::AppCall app; safety->SetInterfaceSafetyOptions(IID_IDispatch_s, want, want); }
+            }
+            refs.undo(safety);
         }
-        safe_release_com(safety);
 
         /* 2. IActiveScriptProperty */
         {
             tt::AppCall app;
-            if (as->QueryInterface(IID_IActiveScriptProperty_s, reinterpret_cast<void **>(&entry->prop)) < 0)
-                entry->prop = nullptr;
+            if (as->QueryInterface(IID_IActiveScriptProperty_s, reinterpret_cast<void **>(&ep->prop)) < 0)
+                ep->prop = nullptr;
         }
-        if (entry->prop && tt_probe_com_iface(entry->prop, 5, true)) {
+        if (ep->prop && tt_probe_com_iface(ep->prop, 5, true)) {
             float mode = host_->host_get_document_mode();
             VARIANT ver{};
             tt_VariantInit(&ver);
             ver.vt = VT_I4;
             ver.lVal = (mode >= 9.0f) ? 2 : 1; /* SCRIPTLANGUAGEVERSION_5_8 / 5_7 */
-            { tt::AppCall app; entry->prop->SetProperty(kScriptPropInvokeVersioning, nullptr, &ver); }
+            { tt::AppCall app; ep->prop->SetProperty(kScriptPropInvokeVersioning, nullptr, &ver); }
 
             VARIANT trid{};
             tt_VariantInit(&trid);
             trid.vt = VT_BOOL;
             trid.boolVal = VARIANT_TRUE;
-            { tt::AppCall app; entry->prop->SetProperty(kScriptPropHackTridentEvSink, nullptr, &trid); }
+            { tt::AppCall app; ep->prop->SetProperty(kScriptPropHackTridentEvSink, nullptr, &trid); }
         } else {
-            safe_release_com(entry->prop);
+            safe_release_com(ep->prop);
         }
 
         /* 3. IActiveScriptParse & IActiveScriptParseProcedure2 & IActiveScriptGC */
         {
             tt::AppCall app;
-            hr = as->QueryInterface(IID_IActiveScriptParse_s, reinterpret_cast<void **>(&entry->parse));
+            hr = as->QueryInterface(IID_IActiveScriptParse_s, reinterpret_cast<void **>(&ep->parse));
         }
-        if (hr < 0 || !entry->parse || !tt_probe_com_iface(entry->parse, 6, true)) {
-            close_engine(entry);
+        if (hr < 0 || !ep->parse || !tt_probe_com_iface(ep->parse, 6, true)) {
+            eh_u.end();
+            close_engine(*eh);
+            delete eh;
             return (hr < 0) ? hr : E_NOINTERFACE;
         }
         {
             tt::AppCall app;
-            if (as->QueryInterface(IID_IActiveScriptParseProcedure2_s, reinterpret_cast<void **>(&entry->parse_proc)) < 0)
-                entry->parse_proc = nullptr;
+            if (as->QueryInterface(IID_IActiveScriptParseProcedure2_s, reinterpret_cast<void **>(&ep->parse_proc)) < 0)
+                ep->parse_proc = nullptr;
         }
-        if (entry->parse_proc && !tt_probe_com_iface(entry->parse_proc, 4, true))
-            safe_release_com(entry->parse_proc);
+        if (ep->parse_proc && !tt_probe_com_iface(ep->parse_proc, 4, true))
+            safe_release_com(ep->parse_proc);
 
         {
             tt::AppCall app;
-            if (as->QueryInterface(IID_IActiveScriptGC_s, reinterpret_cast<void **>(&entry->gc)) < 0)
-                entry->gc = nullptr;
+            if (as->QueryInterface(IID_IActiveScriptGC_s, reinterpret_cast<void **>(&ep->gc)) < 0)
+                ep->gc = nullptr;
         }
-        if (entry->gc && !tt_probe_com_iface(entry->gc, 4, true))
-            safe_release_com(entry->gc);
+        if (ep->gc && !tt_probe_com_iface(ep->gc, 4, true))
+            safe_release_com(ep->gc);
 
         /* 4. InitNew -> SetScriptSite -> GetScriptState -> SetScriptState(STARTED) -> AddNamedItem("window") */
         {
             tt::AppCall app;
-            hr = entry->parse->InitNew();
+            hr = ep->parse->InitNew();
         }
         if (hr < 0) {
-            close_engine(entry);
+            eh_u.end();
+            close_engine(*eh);
+            delete eh;
             return hr;
         }
 
         {
             tt::AppCall app;
-            hr = as->SetScriptSite(entry->site);
+            hr = as->SetScriptSite(ep->site);
         }
         if (hr < 0) {
-            close_engine(entry);
+            eh_u.end();
+            close_engine(*eh);
+            delete eh;
             return hr;
         }
 
         bool is_first_engine = false;
-        std::vector<std::shared_ptr<EngineEntry>> existing;
+        auto *existing = new (std::nothrow) std::vector<std::shared_ptr<EngineEntry>>();
+        if (!existing) {
+            eh_u.end();
+            close_engine(*eh);
+            delete eh;
+            return E_OUTOFMEMORY;
+        }
+        refs.hold(existing, [](void *p) { delete static_cast<std::vector<std::shared_ptr<EngineEntry>> *>(p); });
         {
             tt::ScopedLock l(mu_);
             if (closed_) {
                 l.unlock();
-                close_engine(entry);
+                refs.undo(existing);
+                eh_u.end();
+                close_engine(*eh);
+                delete eh;
                 return E_FAIL;
             }
             is_first_engine = engines_.empty();
-            existing = engines_;
+            *existing = engines_;
         }
 
         DWORD st = 0;
@@ -783,35 +821,39 @@ class ScriptHostImpl final : public IScriptHost {
             hr = as->AddNamedItem(kWindow, kScriptItemIsVisible | kScriptItemIsSource | kScriptItemGlobalMembers);
         }
         if (hr < 0) {
-            close_engine(entry);
+            refs.undo(existing);
+            eh_u.end();
+            close_engine(*eh);
+            delete eh;
             return hr;
         }
 
         /* ABBREVIATE_GLOBALNAME_RESOLUTION: TRUE when single engine, FALSE across all engines when >1 */
         if (is_first_engine) {
-            if (entry->prop) {
+            if (ep->prop) {
                 VARIANT v{};
                 tt_VariantInit(&v);
                 v.vt = VT_BOOL;
                 v.boolVal = VARIANT_TRUE;
-                { tt::AppCall app; entry->prop->SetProperty(kScriptPropAbbrevGlobalRes, nullptr, &v); }
-                __atomic_store_n(&entry->abbrev_true, true, __ATOMIC_RELEASE);
+                { tt::AppCall app; ep->prop->SetProperty(kScriptPropAbbrevGlobalRes, nullptr, &v); }
+                __atomic_store_n(&ep->abbrev_true, true, __ATOMIC_RELEASE);
             }
         } else {
             VARIANT vf{};
             tt_VariantInit(&vf);
             vf.vt = VT_BOOL;
             vf.boolVal = VARIANT_FALSE;
-            for (const auto &ex : existing) {
+            for (const auto &ex : *existing) {
                 if (ex && ex->prop && __atomic_exchange_n(&ex->abbrev_true, false, __ATOMIC_ACQ_REL)) {
                     { tt::AppCall app; ex->prop->SetProperty(kScriptPropAbbrevGlobalRes, nullptr, &vf); }
                 }
             }
-            if (entry->prop) {
-                { tt::AppCall app; entry->prop->SetProperty(kScriptPropAbbrevGlobalRes, nullptr, &vf); }
-                __atomic_store_n(&entry->abbrev_true, false, __ATOMIC_RELEASE);
+            if (ep->prop) {
+                { tt::AppCall app; ep->prop->SetProperty(kScriptPropAbbrevGlobalRes, nullptr, &vf); }
+                __atomic_store_n(&ep->abbrev_true, false, __ATOMIC_RELEASE);
             }
         }
+        refs.undo(existing);
 
         /* Cache script global dispatch (if engine provides one) */
         IDispatch *sd = nullptr;
@@ -823,26 +865,30 @@ class ScriptHostImpl final : public IScriptHost {
             tt::AppCall app;
             if (as->GetScriptDispatch(nullptr, &sd) < 0) sd = nullptr;
         }
-        if (sd && tt_probe_com_iface(sd, 7, true)) {
-            auto box = scr_make_shared_nothrow<ScriptDispBox>();
-            if (box) {
-                box->disp = sd;
-                IDispatchEx_s *sdx = nullptr;
-                {
-                    tt::AppCall app;
-                    if (sd->QueryInterface(IID_IDispatchEx_s, reinterpret_cast<void **>(&sdx)) >= 0 &&
-                        sdx && tt_probe_com_iface(sdx, 15, true)) {
-                        box->dispex = sdx;
-                    } else {
-                        safe_release_com(sdx);
+        if (sd) {
+            refs.hold(sd, safe_rel);
+            if (tt_probe_com_iface(sd, 7, true)) {
+                auto box = scr_make_shared_nothrow<ScriptDispBox>();
+                if (box) {
+                    box->disp = sd;
+                    refs.give(sd);
+                    ep->disp_box = std::move(box);
+                    IDispatchEx_s *sdx = nullptr;
+                    {
+                        tt::AppCall app;
+                        if (sd->QueryInterface(IID_IDispatchEx_s, reinterpret_cast<void **>(&sdx)) >= 0 &&
+                            sdx && tt_probe_com_iface(sdx, 15, true)) {
+                            ep->disp_box->dispex = sdx;
+                        } else {
+                            safe_release_com(sdx);
+                        }
                     }
+                } else {
+                    refs.undo(sd);
                 }
-                entry->disp_box = std::move(box);
             } else {
-                safe_release_com(sd);
+                refs.undo(sd);
             }
-        } else {
-            safe_release_com(sd);
         }
 
         std::shared_ptr<EngineEntry> winner;
@@ -850,7 +896,9 @@ class ScriptHostImpl final : public IScriptHost {
             tt::ScopedLock l(mu_);
             if (closed_) {
                 l.unlock();
-                close_engine(entry);
+                eh_u.end();
+                close_engine(*eh);
+                delete eh;
                 return E_FAIL;
             }
             for (const auto &ex : engines_) {
@@ -860,13 +908,15 @@ class ScriptHostImpl final : public IScriptHost {
                 }
             }
             if (!winner) {
-                engines_.push_back(entry);
-                winner = entry;
+                engines_.push_back(*eh);
+                winner = *eh;
             }
         }
-        if (winner.get() != entry.get()) {
-            close_engine(entry);
+        eh_u.end();
+        if (winner.get() != ep) {
+            close_engine(*eh);
         }
+        delete eh;
         out = std::move(winner);
         return S_OK;
     }
@@ -897,6 +947,11 @@ class ScriptHostImpl final : public IScriptHost {
             if (closed_ || e->disp_box) return;
         }
         static const WCHAR kWindow[] = { 'w','i','n','d','o','w',0 };
+        tt::CallRefs refs;
+        auto safe_rel = [](void *p) {
+            auto *u = static_cast<tt::IUnknown *>(p);
+            safe_release_com(u);
+        };
         IDispatch *sd = nullptr;
         {
             tt::AppCall app;
@@ -906,35 +961,37 @@ class ScriptHostImpl final : public IScriptHost {
             tt::AppCall app;
             if (e->as->GetScriptDispatch(nullptr, &sd) < 0) sd = nullptr;
         }
-        if (sd && tt_probe_com_iface(sd, 7, true)) {
-            auto box = scr_make_shared_nothrow<ScriptDispBox>();
-            if (box) {
-                box->disp = sd;
+        if (sd) {
+            refs.hold(sd, safe_rel);
+            if (tt_probe_com_iface(sd, 7, true)) {
                 IDispatchEx_s *sdx = nullptr;
                 {
                     tt::AppCall app;
                     if (sd->QueryInterface(IID_IDispatchEx_s, reinterpret_cast<void **>(&sdx)) >= 0 &&
                         sdx && tt_probe_com_iface(sdx, 15, true)) {
-                        box->dispex = sdx;
+                        refs.hold(sdx, safe_rel);
                     } else {
                         safe_release_com(sdx);
+                        sdx = nullptr;
                     }
                 }
-                std::shared_ptr<ScriptDispBox> discard;
-                {
-                    tt::ScopedLock l(mu_);
-                    if (!closed_ && !e->disp_box) {
-                        e->disp_box = std::move(box);
-                    } else {
-                        discard = std::move(box);
+                auto box = scr_make_shared_nothrow<ScriptDispBox>();
+                if (box) {
+                    box->disp = sd;
+                    refs.give(sd);
+                    if (sdx) { box->dispex = sdx; refs.give(sdx); }
+                    std::shared_ptr<ScriptDispBox> discard;
+                    {
+                        tt::ScopedLock l(mu_);
+                        if (!closed_ && !e->disp_box) {
+                            e->disp_box = std::move(box);
+                        } else {
+                            discard = std::move(box);
+                        }
                     }
+                    /* discard destroyed off-lock */
                 }
-                /* discard destroyed off-lock */
-            } else {
-                safe_release_com(sd);
             }
-        } else {
-            safe_release_com(sd);
         }
     }
 

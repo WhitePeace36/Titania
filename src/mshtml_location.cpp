@@ -1848,6 +1848,7 @@ public:
         hr = static_cast<tt::IUnknown *>(raw)->QueryInterface(IID_IHTMLOptionElement_m, reinterpret_cast<void **>(&opt));
         static_cast<tt::IUnknown *>(raw)->Release();
         if (hr < 0 || !opt) return hr < 0 ? hr : E_NOINTERFACE;
+        tt::UnwindUndo opt_u(opt, [](void *p) { static_cast<IHTMLOptionElement_min *>(p)->Release(); });
         if (text.vt != VT_EMPTY && text.vt != VT_ERROR) {
             VARIANT s{}; tt_VariantInit(&s);
             if (tt_VariantChangeType(&s, &text, 0, VT_BSTR) >= 0) { opt->put_text(s.bstrVal); tt_VariantClear(&s); }
@@ -1864,6 +1865,7 @@ public:
             VARIANT b{}; tt_VariantInit(&b);
             if (tt_VariantChangeType(&b, &selected, 0, VT_BOOL) >= 0) { opt->put_selected(b.boolVal); tt_VariantClear(&b); }
         }
+        opt_u.end();
         *optelem = opt;
         return S_OK;
     }
@@ -1929,6 +1931,7 @@ public:
         hr = static_cast<tt::IUnknown *>(raw)->QueryInterface(IID_IHTMLImgElement_m, reinterpret_cast<void **>(&img));
         static_cast<tt::IUnknown *>(raw)->Release();
         if (hr < 0 || !img) return hr < 0 ? hr : E_NOINTERFACE;
+        tt::UnwindUndo img_u(img, [](void *p) { static_cast<IHTMLImgElement_min *>(p)->Release(); });
         if (width.vt != VT_EMPTY && width.vt != VT_ERROR) {
             VARIANT iv{}; tt_VariantInit(&iv);
             if (tt_VariantChangeType(&iv, &width, 0, VT_I4) >= 0) { img->put_width(iv.lVal); tt_VariantClear(&iv); }
@@ -1937,6 +1940,7 @@ public:
             VARIANT iv{}; tt_VariantInit(&iv);
             if (tt_VariantChangeType(&iv, &height, 0, VT_I4) >= 0) { img->put_height(iv.lVal); tt_VariantClear(&iv); }
         }
+        img_u.end();
         *elem = img;
         return S_OK;
     }
@@ -2255,9 +2259,11 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         }
         /* 3. Script engine global namespace (e.g. functions/vars declared in <script>) */
         if (auto *h = lock_host()) {
+            tt::UnwindUndo h_u(h, [](void *p) { static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); });
             DISPID sid = -1;
             HRESULT shr = h->host_script_get_dispid(nm, grfdex, &sid);
             if (shr >= 0 && sid >= kWinScriptBase && sid <= kWinScriptMax) {
+                h_u.end();
                 h->host_release_inner();
                 *pid = sid;
                 return S_OK;
@@ -2266,6 +2272,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (!ensure) {
                 IDispatch *el = nullptr;
                 HRESULT ehr = h->host_get_named_element(nm, &el);
+                h_u.end();
                 h->host_release_inner();
                 if (ehr >= 0 && el) {
                     el->Release();
@@ -2289,6 +2296,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                     if (nid != -1) { *pid = nid; return S_OK; }
                 }
             } else {
+                h_u.end();
                 h->host_release_inner();
             }
         }
@@ -2318,8 +2326,28 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         return DISP_E_UNKNOWNNAME;
     }
 
+    public:
+    struct WinSelfPin {
+        HtmlWindowObj *o_;
+        tt::UnwindUndo undo_;
+        __attribute__((always_inline)) explicit WinSelfPin(HtmlWindowObj *o)
+            : o_(o), undo_(o, [](void *p) { static_cast<HtmlWindowObj *>(p)->Release(); })
+        {
+            o_->AddRef();
+        }
+        __attribute__((always_inline)) ~WinSelfPin()
+        {
+            undo_.end();
+            o_->Release();
+        }
+        WinSelfPin(const WinSelfPin &) = delete;
+        WinSelfPin &operator=(const WinSelfPin &) = delete;
+    };
+    private:
+
     HRESULT window_invoke_ex(DISPID id, LCID lcid, WORD flags, DISPPARAMS *pdp, VARIANT *res, EXCEPINFO *pei, void *pspCaller)
     {
+        WinSelfPin self_pin(this);
         if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
         const bool is_get = (flags & 2 /* DISPATCH_PROPERTYGET */) != 0;
         const bool is_put = (flags & 4 /* DISPATCH_PROPERTYPUT */) != 0 || (flags & 8 /* DISPATCH_PROPERTYPUTREF */) != 0;
@@ -2329,7 +2357,9 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         if (id >= kWinScriptBase && id <= kWinScriptMax) {
             auto *h = lock_host();
             if (!h) return DISP_E_MEMBERNOTFOUND;
+            tt::UnwindUndo h_u(h, [](void *p) { static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); });
             HRESULT hr = h->host_script_invoke(id, lcid, flags, pdp, res, pei, pspCaller);
+            h_u.end();
             h->host_release_inner();
             return hr;
         }
@@ -2399,15 +2429,27 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (!ok) return DISP_E_MEMBERNOTFOUND;
             if (is_call && !is_get && box && box->v.vt == VT_DISPATCH && box->v.pdispVal &&
                 tt_probe_com_iface(box->v.pdispVal, 7, true)) {
+                auto *bh = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(box));
+                if (!bh) return E_OUTOFMEMORY;
+                tt::UnwindUndo bh_u(bh, [](void *p) { delete static_cast<std::shared_ptr<VariantBox> *>(p); });
                 DISPPARAMS empty{};
                 DISPPARAMS *use_dp = (pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS))) ? pdp : &empty;
                 static const GUID kNull{};
-                tt::AppCall app;
-                return box->v.pdispVal->Invoke(0, kNull, lcid, 1 /* DISPATCH_METHOD */, use_dp, res, pei, nullptr);
+                HRESULT hr;
+                { tt::AppCall app; hr = (*bh)->v.pdispVal->Invoke(0, kNull, lcid, 1 /* DISPATCH_METHOD */, use_dp, res, pei, nullptr); }
+                bh_u.end();
+                delete bh;
+                return hr;
             }
             if (res) {
                 if (!box) { tt_VariantInit(res); return S_OK; }
-                return tt_VariantCopy(res, &box->v);
+                auto *bh = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(box));
+                if (!bh) return E_OUTOFMEMORY;
+                tt::UnwindUndo bh_u(bh, [](void *p) { delete static_cast<std::shared_ptr<VariantBox> *>(p); });
+                HRESULT hr = tt_VariantCopy(res, &(*bh)->v);
+                bh_u.end();
+                delete bh;
+                return hr;
             }
             return S_OK;
         }
@@ -2416,7 +2458,12 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         if (id == 1170 && is_call) return invoke_post_message(pdp, pspCaller);
         if (id == 1171 && (is_call || is_get)) {
             if (is_call) {
-                if (auto *h = lock_host()) { h->host_script_collect_garbage(); h->host_release_inner(); }
+                if (auto *h = lock_host()) {
+                    tt::UnwindUndo h_u(h, [](void *p) { static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); });
+                    h->host_script_collect_garbage();
+                    h_u.end();
+                    h->host_release_inner();
+                }
                 return S_OK;
             }
         }
@@ -2427,10 +2474,12 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (!variant_to_u16_win(args[sdp.cArgs - 1], code)) return E_INVALIDARG;
             if (sdp.cArgs >= 2) variant_to_u16_win(args[sdp.cArgs - 2], lang);
             BSTR bc = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(code.c_str()), (UINT)code.size());
+            tt::UnwindUndo bc_u(bc, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
             BSTR bl = lang.empty() ? nullptr : tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(lang.c_str()), (UINT)lang.size());
+            tt::UnwindUndo bl_u(bl, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
             HRESULT hr = execScript(bc, bl, res);
-            if (bc) tt_SysFreeString(bc);
-            if (bl) tt_SysFreeString(bl);
+            bl_u.end(); if (bl) tt_SysFreeString(bl);
+            bc_u.end(); if (bc) tt_SysFreeString(bc);
             return hr;
         }
         if ((id == 1181 || id == 1183) && is_call) { /* setTimeout / setInterval */
@@ -2466,7 +2515,9 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                 std::u16string u;
                 if (variant_to_u16_win(args[sdp.cArgs - 1], u)) {
                     BSTR bu = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(u.c_str()), (UINT)u.size());
+                    tt::UnwindUndo bu_u(bu, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
                     HRESULT hr = navigate(bu);
+                    bu_u.end();
                     if (bu) tt_SysFreeString(bu);
                     return hr;
                 }
@@ -2486,8 +2537,10 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             IDispatch *cb = (args[sdp.cArgs - 2].vt == VT_DISPATCH) ? args[sdp.cArgs - 2].pdispVal : nullptr;
             VARIANT_BOOL cap = (sdp.cArgs >= 3 && args[sdp.cArgs - 3].vt == VT_BOOL) ? args[sdp.cArgs - 3].boolVal : VARIANT_FALSE;
             BSTR bt = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(type.c_str()), (UINT)type.size());
+            tt::UnwindUndo bt_u(bt, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
             HRESULT hr = (id == 1194) ? event_target_.addEventListener(bt, cb, cap)
                                       : event_target_.removeEventListener(bt, cb, cap);
+            bt_u.end();
             if (bt) tt_SysFreeString(bt);
             return hr;
         }
@@ -2498,8 +2551,10 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (!variant_to_u16_win(args[sdp.cArgs - 1], ev)) return E_INVALIDARG;
             IDispatch *cb = (args[sdp.cArgs - 2].vt == VT_DISPATCH) ? args[sdp.cArgs - 2].pdispVal : nullptr;
             BSTR be = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(ev.c_str()), (UINT)ev.size());
+            tt::UnwindUndo be_u(be, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
             VARIANT_BOOL ok_vb = VARIANT_FALSE;
             HRESULT hr = (id == 1197) ? win3_.attachEvent(be, cb, &ok_vb) : win3_.detachEvent(be, cb);
+            be_u.end();
             if (be) tt_SysFreeString(be);
             if (id == 1197 && hr >= 0 && res) { res->vt = VT_BOOL; res->boolVal = ok_vb; }
             return hr;
@@ -2527,9 +2582,13 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                 if (variant_to_u16_win(v, u)) {
                     void *loc = nullptr;
                     if (get_location(&loc) >= 0 && loc) {
+                        tt::UnwindUndo loc_u(loc, [](void *p) { static_cast<IHTMLLocation_m *>(p)->Release(); });
                         BSTR bu = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(u.c_str()), (UINT)u.size());
+                        tt::UnwindUndo bu_u(bu, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
                         static_cast<IHTMLLocation_m *>(loc)->put_href(bu);
+                        bu_u.end();
                         if (bu) tt_SysFreeString(bu);
+                        loc_u.end();
                         static_cast<IHTMLLocation_m *>(loc)->Release();
                     }
                     return S_OK;
@@ -2691,7 +2750,9 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (id >= kWinScriptBase && id <= kWinScriptMax) {
                 auto *h = o_->lock_host();
                 if (!h) return DISP_E_MEMBERNOTFOUND;
+                tt::UnwindUndo h_u(h, [](void *x) { static_cast<IMshtmlDocumentHost *>(x)->host_release_inner(); });
                 HRESULT hr = h->host_script_get_member_name(id, p);
+                h_u.end();
                 h->host_release_inner();
                 return hr;
             }
@@ -2849,7 +2910,9 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (gsvc == IID_IActiveScriptSite_l) return E_NOINTERFACE;
             auto *h = o_->lock_host();
             if (!h) return E_NOINTERFACE;
+            tt::UnwindUndo h_u(h, [](void *x) { static_cast<IMshtmlDocumentHost *>(x)->host_release_inner(); });
             HRESULT hr = h->host_query_service(gsvc, giid, ppv);
+            h_u.end();
             h->host_release_inner();
             return hr;
         }
@@ -3002,7 +3065,15 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                 tt::ScopedLock l(o_->mu_);
                 box = o_->custom_perf_;
             }
-            if (box) return tt_VariantCopy(p, &box->v);
+            if (box) {
+                auto *bh = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(box));
+                if (!bh) return E_OUTOFMEMORY;
+                tt::UnwindUndo bh_u(bh, [](void *q) { delete static_cast<std::shared_ptr<VariantBox> *>(q); });
+                HRESULT hr = tt_VariantCopy(p, &(*bh)->v);
+                bh_u.end();
+                delete bh;
+                return hr;
+            }
             HtmlPerformanceObj *perf = o_->ensure_performance();
             if (!perf) return E_OUTOFMEMORY;
             p->vt = VT_DISPATCH;
@@ -3045,15 +3116,18 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         }
         HRESULT WINAPI dispatchEvent(void *evt, VARIANT_BOOL *pfResult) override
         {
+            WinSelfPin self_pin(o_);
             auto *h = o_->lock_host();
             if (!h) {
                 if (pfResult && tt_mem_writable(pfResult, sizeof(VARIANT_BOOL))) *pfResult = VARIANT_TRUE;
                 return E_FAIL;
             }
+            tt::UnwindUndo h_u(h, [](void *x) { static_cast<IMshtmlDocumentHost *>(x)->host_release_inner(); });
             bool ie9 = h->host_get_document_mode() >= 9.0f;
             std::vector<EventChainNode> chain;
             chain.push_back(EventChainNode{ o_->ev_store_, static_cast<IDispatch *>(o_), false });
             HRESULT hr = tt_mshtml_dispatch_dom_event_on_chain(chain, evt, h, ie9, pfResult);
+            h_u.end();
             h->host_release_inner();
             return hr;
         }
@@ -3194,6 +3268,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (url && !tt_read_guest_wstr(url, u, 65536)) return E_INVALIDARG;
             auto *h = o_->lock_host();
             if (!h) return E_FAIL;
+            tt::UnwindUndo h_u(h, [](void *x) { static_cast<IMshtmlDocumentHost *>(x)->host_release_inner(); });
             bool is_js = (u.size() >= 11 && tt_u16_ascii_ieq(u.substr(0, 11), "javascript:"));
             if (is_js) {
                 std::u16string js_code = u.substr(11);
@@ -3202,6 +3277,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                 h->host_set_url(u);
             }
             h->host_post_nav_ready(is_js);
+            h_u.end();
             h->host_release_inner();
             return S_OK;
         }
@@ -3557,12 +3633,14 @@ public:
         if (!s.empty()) {
             auto *h = lock_host();
             if (h) {
+                tt::UnwindUndo h_u(h, [](void *x) { static_cast<IMshtmlDocumentHost *>(x)->host_release_inner(); });
                 if (s.size() >= 11 && tt_u16_ascii_ieq(s.substr(0, 11), "javascript:")) {
                     std::u16string js_code = s.substr(11);
                     if (!js_code.empty()) h->host_exec_script(js_code, u"javascript", nullptr, false);
                 } else {
                     h->host_set_url(tt_mshtml_parse_url(s).href);
                 }
+                h_u.end();
                 h->host_release_inner();
             }
         }
@@ -3664,7 +3742,9 @@ public:
         if (language && !read_bstr_safe(language, lang)) return E_INVALIDARG;
         auto *h = lock_host();
         if (!h) return E_FAIL;
+        tt::UnwindUndo h_u(h, [](void *x) { static_cast<IMshtmlDocumentHost *>(x)->host_release_inner(); });
         HRESULT hr = h->host_exec_script(code, lang, pvarRet, false);
+        h_u.end();
         h->host_release_inner();
         return hr;
     }
@@ -3731,9 +3811,8 @@ void tt_mshtml_window_deliver_message(void *win, const std::u16string &data,
 {
     if (!win) return;
     auto *obj = static_cast<HtmlWindowObj *>(static_cast<IHTMLWindow2_m *>(win));
-    obj->AddRef();
+    HtmlWindowObj::WinSelfPin pin(obj);
     obj->deliver_message(data, origin, source_win);
-    obj->Release();
 }
 
 std::shared_ptr<EventTargetStore> tt_mshtml_window_event_store(void *win)
