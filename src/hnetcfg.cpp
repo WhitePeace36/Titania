@@ -503,6 +503,7 @@ struct OptStr {
  * stored values pass capture_value_variant() first, so they hold plain values only (no interface pointers,
  * records or by-reference pointers) and copying/clearing them never runs program code. */
 struct OwnedVariant {
+    mutable std::atomic<uint32_t> refs{1};
     VARIANT v;
     OwnedVariant() { tt_VariantInit(&v); }
     ~OwnedVariant() { tt_VariantClear(&v); }
@@ -523,7 +524,37 @@ struct OwnedVariant {
 
 /* Stored firewall VARIANT properties are immutable once captured and shared between the state and its
  * snapshots: copying one under a lock is a reference count, the deep copy for the caller happens unlocked. */
-using SharedVariant = std::shared_ptr<const OwnedVariant>;
+struct SharedVariant {
+    const OwnedVariant *p = nullptr;
+    SharedVariant() = default;
+    SharedVariant(std::nullptr_t) {}
+    explicit SharedVariant(const OwnedVariant *raw) : p(raw) {}
+    SharedVariant(const SharedVariant &o) : p(o.p) { if (p) p->refs.fetch_add(1, std::memory_order_relaxed); }
+    SharedVariant(SharedVariant &&o) noexcept : p(o.p) { o.p = nullptr; }
+    ~SharedVariant() { reset(); }
+    SharedVariant &operator=(const SharedVariant &o)
+    {
+        if (p != o.p) {
+            if (o.p) o.p->refs.fetch_add(1, std::memory_order_relaxed);
+            reset(o.p);
+        }
+        return *this;
+    }
+    SharedVariant &operator=(SharedVariant &&o) noexcept
+    {
+        if (this != &o) { const OwnedVariant *n = o.p; o.p = nullptr; reset(n); }
+        return *this;
+    }
+    void reset(const OwnedVariant *raw = nullptr)
+    {
+        const OwnedVariant *old = p;
+        p = raw;
+        if (old && old->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete old;
+    }
+    void swap(SharedVariant &o) noexcept { std::swap(p, o.p); }
+    const OwnedVariant *operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+};
 
 /* VARTYPEs that are plain values: copying or clearing them never calls into program code */
 bool plain_scalar_vt(VARTYPE vt)
@@ -579,7 +610,9 @@ HRESULT capture_value_variant(const VARIANT &src, SharedVariant &out)
     if (hr < 0) return hr;
     if (!plain_value_variant(tmp.v)) return E_INVALIDARG;
     if (tmp.v.vt == VT_EMPTY) { out.reset(); return S_OK; }
-    out = std::make_shared<const OwnedVariant>(std::move(tmp));
+    const OwnedVariant *ov = new (std::nothrow) OwnedVariant(std::move(tmp));
+    if (!ov) return E_OUTOFMEMORY;
+    out.reset(ov);
     return S_OK;
 }
 

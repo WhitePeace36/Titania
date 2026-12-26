@@ -158,6 +158,7 @@ static constexpr DWORD DDHAL_DRIVER_HANDLED_    = 1u;
 static constexpr HRESULT DD_OK_                 = (HRESULT)0x00000000;
 static constexpr HRESULT DDERR_GENERIC_         = (HRESULT)0x80004005;
 static constexpr HRESULT DDERR_INVALIDPARAMS_   = (HRESULT)0x80070057;
+static constexpr HRESULT DDERR_OUTOFMEMORY_     = (HRESULT)0x8007000E;
 static constexpr HRESULT DDERR_UNSUPPORTED_     = (HRESULT)0x80004001;
 static constexpr HRESULT DDERR_SURFACEBUSY_     = (HRESULT)0x887601AE;
 static constexpr HRESULT DDERR_NOTLOCKED_       = (HRESULT)0x88760248;
@@ -409,7 +410,8 @@ static HANDLE alloc_dd_handle()
 static WINAPI HANDLE tt_OsThunkDdCreateDirectDrawObject(HDC hdc)
 {
     if (!hdc) return nullptr;
-    auto obj = std::make_unique<DdThkObj>();
+    std::unique_ptr<DdThkObj> obj(new (std::nothrow) DdThkObj());
+    if (!obj) return nullptr;
     obj->hdc = hdc;
     HANDLE h = alloc_dd_handle();
     pthread_mutex_lock(&g_ddthk_mu);
@@ -506,7 +508,11 @@ static WINAPI HANDLE tt_OsThunkDdCreateSurfaceObject(HANDLE hDirectDrawLocal, HA
         pthread_mutex_unlock(&g_ddthk_mu);
         return hSurface;
     }
-    auto surf = std::make_unique<DdThkSurface>();
+    std::unique_ptr<DdThkSurface> surf(new (std::nothrow) DdThkSurface());
+    if (!surf) {
+        pthread_mutex_unlock(&g_ddthk_mu);
+        return nullptr;
+    }
     surf->dd = hDirectDrawLocal;
     surf->pixels.resize(64 * 64 * 4, 0);
     surf->width = 64;
@@ -571,7 +577,12 @@ static WINAPI DWORD tt_OsThunkDdCreateSurface(HANDLE hDirectDraw, HANDLE *hSurfa
         pthread_mutex_unlock(&g_ddthk_mu);
         return DDHAL_DRIVER_NOTHANDLED_;
     }
-    auto surf = std::make_unique<DdThkSurface>();
+    std::unique_ptr<DdThkSurface> surf(new (std::nothrow) DdThkSurface());
+    if (!surf) {
+        pthread_mutex_unlock(&g_ddthk_mu);
+        puCreateSurfaceData->ddRVal = DDERR_OUTOFMEMORY_;
+        return DDHAL_DRIVER_HANDLED_;
+    }
     surf->dd = hDirectDraw;
     surf->width = w;
     surf->height = h;
@@ -1086,7 +1097,12 @@ static WINAPI DWORD tt_OsThunkD3dContextCreate(HANDLE hDirectDrawLocal, HANDLE h
         pthread_mutex_unlock(&g_ddthk_mu);
         return DDHAL_DRIVER_NOTHANDLED_;
     }
-    auto ctx = std::make_unique<DdThkContext>();
+    std::unique_ptr<DdThkContext> ctx(new (std::nothrow) DdThkContext());
+    if (!ctx) {
+        pthread_mutex_unlock(&g_ddthk_mu);
+        pdcci->ddrval = DDERR_OUTOFMEMORY_;
+        return DDHAL_DRIVER_HANDLED_;
+    }
     ctx->dd = hDirectDrawLocal;
     ctx->color_surf = hSurfColor;
     ctx->z_surf = hSurfZ;
@@ -1333,7 +1349,12 @@ static WINAPI HANDLE tt_OsThunkDdCreateMoComp(HANDLE hDirectDraw, DD_CREATEMOCOM
         puData->ddRVal = DDERR_INVALIDPARAMS_;
         return nullptr;
     }
-    auto mc = std::make_unique<DdThkMoComp>();
+    std::unique_ptr<DdThkMoComp> mc(new (std::nothrow) DdThkMoComp());
+    if (!mc) {
+        pthread_mutex_unlock(&g_ddthk_mu);
+        puData->ddRVal = DDERR_OUTOFMEMORY_;
+        return nullptr;
+    }
     mc->dd = hDirectDraw;
     if (has_guid) mc->guid = g;
     HANDLE h = alloc_dd_handle();
@@ -3060,7 +3081,35 @@ static HRESULT copy_cstr_out(const std::string &src, char *dst, DWORD size)
     return S_OK_;
 }
 
+template <class T>
+struct CifRefPtr {
+    T *p = nullptr;
+    CifRefPtr() = default;
+    CifRefPtr(std::nullptr_t) {}
+    explicit CifRefPtr(T *raw) : p(raw) {}
+    CifRefPtr(const CifRefPtr &o) : p(o.p) { if (p) p->refs.fetch_add(1, std::memory_order_relaxed); }
+    CifRefPtr(CifRefPtr &&o) noexcept : p(o.p) { o.p = nullptr; }
+    ~CifRefPtr() { reset(); }
+    CifRefPtr &operator=(const CifRefPtr &o) {
+        if (p != o.p) { if (o.p) o.p->refs.fetch_add(1, std::memory_order_relaxed); reset(o.p); }
+        return *this;
+    }
+    CifRefPtr &operator=(CifRefPtr &&o) noexcept {
+        if (this != &o) { T *n = o.p; o.p = nullptr; reset(n); }
+        return *this;
+    }
+    void reset(T *raw = nullptr) {
+        T *old = p;
+        p = raw;
+        if (old && old->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete old;
+    }
+    T *operator->() const { return p; }
+    T &operator*() const { return *p; }
+    explicit operator bool() const { return p != nullptr; }
+};
+
 struct CifCompData {
+    std::atomic<uint32_t> refs{1};
     std::string id, guid, desc, details, url, locale;
     DWORD ver_hi = 1, ver_lo = 0, dl_size = 0, inst_size = 0;
     DWORD queue_state = 0, priority = 0;
@@ -3068,9 +3117,9 @@ struct CifCompData {
 
 class CifComponentObj final : public ICifComponent_ {
     std::atomic<ULONG> ref_{1};
-    std::shared_ptr<CifCompData> d_;
+    CifRefPtr<CifCompData> d_;
 public:
-    explicit CifComponentObj(std::shared_ptr<CifCompData> d) : d_(std::move(d)) {}
+    explicit CifComponentObj(CifRefPtr<CifCompData> d) : d_(std::move(d)) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
         const GUID *id = tt_refiid_ptr(riid);
@@ -3148,10 +3197,10 @@ public:
 
 class EnumCifComponentsObj final : public IEnumCifComponents_ {
     std::atomic<ULONG> ref_{1};
-    std::vector<std::shared_ptr<CifCompData>> items_;
+    std::vector<CifRefPtr<CifCompData>> items_;
     std::atomic<size_t> idx_{0};
 public:
-    explicit EnumCifComponentsObj(std::vector<std::shared_ptr<CifCompData>> items) : items_(std::move(items)) {}
+    explicit EnumCifComponentsObj(std::vector<CifRefPtr<CifCompData>> items) : items_(std::move(items)) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
         const GUID *id = tt_refiid_ptr(riid);
@@ -3191,7 +3240,7 @@ class CifFileObj final : public ICifRWFile_ {
     std::string path_;
     std::string desc_;
     bool rw_ = false;
-    std::map<std::string, std::shared_ptr<CifCompData>> comps_;
+    std::map<std::string, CifRefPtr<CifCompData>> comps_;
 public:
     CifFileObj(std::string path, bool rw) : path_(std::move(path)), rw_(rw) {
         std::vector<uint8_t> raw;
@@ -3212,9 +3261,11 @@ public:
                     sec = line.substr(1, line.size() - 2);
                     std::string slo = str_lower(sec);
                     if (slo != "version" && slo != "strings" && !sec.empty() && !comps_.count(slo)) {
-                        auto c = std::make_shared<CifCompData>();
-                        c->id = sec;
-                        comps_[slo] = c;
+                        CifRefPtr<CifCompData> c(new (std::nothrow) CifCompData());
+                        if (c) {
+                            c->id = sec;
+                            comps_[slo] = std::move(c);
+                        }
                     }
                     continue;
                 }
@@ -3263,7 +3314,7 @@ public:
     HRESULT WINAPI EnumComponents(IEnumCifComponents_ **out, DWORD, void *) override {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
         pthread_mutex_lock(&mu_);
-        std::vector<std::shared_ptr<CifCompData>> v;
+        std::vector<CifRefPtr<CifCompData>> v;
         for (const auto &kv : comps_) v.push_back(kv.second);
         pthread_mutex_unlock(&mu_);
         *out = new (std::nothrow) EnumCifComponentsObj(std::move(v));
@@ -3276,7 +3327,7 @@ public:
         if (!read_cstr(id, s, 256) || s.empty()) return E_INVALIDARG_;
         pthread_mutex_lock(&mu_);
         auto it = comps_.find(str_lower(s));
-        auto sp = (it != comps_.end()) ? it->second : nullptr;
+        CifRefPtr<CifCompData> sp = (it != comps_.end()) ? it->second : CifRefPtr<CifCompData>();
         pthread_mutex_unlock(&mu_);
         if (!sp) return E_FAIL_;
         *p = new (std::nothrow) CifComponentObj(std::move(sp));
@@ -3320,7 +3371,8 @@ public:
         *p = nullptr;
         std::string s;
         if (!read_cstr(id, s, 256) || s.empty()) return E_INVALIDARG_;
-        auto c = std::make_shared<CifCompData>();
+        CifRefPtr<CifCompData> c(new (std::nothrow) CifCompData());
+        if (!c) return E_OUTOFMEMORY_;
         c->id = s;
         pthread_mutex_lock(&mu_);
         comps_[str_lower(s)] = c;
@@ -3366,6 +3418,7 @@ public:
 };
 
 struct InstallCbRef {
+    std::atomic<uint32_t> refs{1};
     void *cb = nullptr;
     explicit InstallCbRef(void *p) : cb(p) {}
     ~InstallCbRef() {
@@ -3392,7 +3445,7 @@ class InstallEngineObj final : public IInstallEngine2_ {
     char install_drive_ = 'C';
     DWORD options_ = 0;
     HWND hwnd_ = nullptr;
-    std::shared_ptr<InstallCbRef> cb_ref_;
+    CifRefPtr<InstallCbRef> cb_ref_;
     CifFileObj *cif_ = nullptr;
     std::map<std::string, DWORD> actions_;
 public:
@@ -3435,12 +3488,12 @@ public:
     HRESULT WINAPI InstallComponents(DWORD) override {
         struct InstallGuard {
             InstallEngineObj *self;
-            std::shared_ptr<InstallCbRef> holder;
+            CifRefPtr<InstallCbRef> holder;
         };
         auto finish_install = [](void *p) {
             auto *g = static_cast<InstallGuard *>(p);
             InstallEngineObj *self = g->self;
-            std::shared_ptr<InstallCbRef> holder = std::move(g->holder);
+            CifRefPtr<InstallCbRef> holder = std::move(g->holder);
             delete g;
             pthread_mutex_lock(&self->mu_);
             self->status_ = 1 /* ENGINESTATUS_READY */;
@@ -3522,8 +3575,8 @@ public:
             ((ULONG (WINAPI *)(void *))fn_rel)(cb);
             return E_OUTOFMEMORY_;
         }
-        std::shared_ptr<InstallCbRef> nref(raw);
-        std::shared_ptr<InstallCbRef> old;
+        CifRefPtr<InstallCbRef> nref(raw);
+        CifRefPtr<InstallCbRef> old;
         pthread_mutex_lock(&mu_);
         old = std::move(cb_ref_);
         cb_ref_ = std::move(nref);
@@ -3532,7 +3585,7 @@ public:
         return S_OK_;
     }
     HRESULT WINAPI UnregisterInstallEngineCallback() override {
-        std::shared_ptr<InstallCbRef> old;
+        CifRefPtr<InstallCbRef> old;
         pthread_mutex_lock(&mu_);
         old = std::move(cb_ref_);
         pthread_mutex_unlock(&mu_);

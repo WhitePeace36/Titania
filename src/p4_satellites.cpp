@@ -3101,11 +3101,28 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     std::atomic<ULONG> ref_{1};
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<uint8_t> raw_;
-    using BodyHold = std::shared_ptr<MimeBodyImpl>;
-    static BodyHold adopt_body(MimeBodyImpl *b) {
-        if (!b) return nullptr;
-        return BodyHold(b, [](MimeBodyImpl *p) { if (p) p->Release(); });
-    }
+    struct BodyHold {
+        MimeBodyImpl *p = nullptr;
+        BodyHold() = default;
+        BodyHold(std::nullptr_t) {}
+        explicit BodyHold(MimeBodyImpl *raw) : p(raw) {}
+        BodyHold(const BodyHold &o) : p(o.p) { if (p) p->AddRef(); }
+        BodyHold(BodyHold &&o) noexcept : p(o.p) { o.p = nullptr; }
+        ~BodyHold() { reset(); }
+        BodyHold &operator=(const BodyHold &o) {
+            if (p != o.p) { if (o.p) o.p->AddRef(); reset(o.p); }
+            return *this;
+        }
+        BodyHold &operator=(BodyHold &&o) noexcept {
+            if (this != &o) { MimeBodyImpl *n = o.p; o.p = nullptr; reset(n); }
+            return *this;
+        }
+        void reset(MimeBodyImpl *raw = nullptr) { MimeBodyImpl *old = p; p = raw; if (old) old->Release(); }
+        MimeBodyImpl *get() const { return p; }
+        MimeBodyImpl *operator->() const { return p; }
+        explicit operator bool() const { return p != nullptr; }
+    };
+    static BodyHold adopt_body(MimeBodyImpl *b) { return BodyHold(b); }
     std::vector<BodyHold> bodies_;
     std::unordered_map<DWORD, MimeOptionVal> options_;
     uintptr_t next_body_h_ = 2;
@@ -4909,6 +4926,7 @@ struct RANDOM_NUMBER_GENERATOR_ {
  * on, and the last of them frees it (bug: a Finish during a Sum freed the memory under it). */
 enum KrbCtxKind : uint8_t { KRB_CTX_CRC32 = 1, KRB_CTX_MD5 = 2, KRB_CTX_HMAC = 3, KRB_CTX_AES = 4, KRB_CTX_RC4 = 5 };
 struct KrbCtx {
+    std::atomic<uint32_t> refs{1};
     const KrbCtxKind kind;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* one Sum or Finalize at a time */
     uint32_t crc = 0;
@@ -4924,16 +4942,44 @@ struct KrbCtx {
     KrbCtx(const KrbCtx &) = delete;
     KrbCtx &operator=(const KrbCtx &) = delete;
 };
+struct KrbCtxPtr {
+    KrbCtx *p = nullptr;
+    KrbCtxPtr() = default;
+    KrbCtxPtr(std::nullptr_t) {}
+    explicit KrbCtxPtr(KrbCtx *raw) : p(raw) {}
+    KrbCtxPtr(const KrbCtxPtr &o) : p(o.p) { if (p) p->refs.fetch_add(1, std::memory_order_relaxed); }
+    KrbCtxPtr(KrbCtxPtr &&o) noexcept : p(o.p) { o.p = nullptr; }
+    ~KrbCtxPtr() { reset(); }
+    KrbCtxPtr &operator=(const KrbCtxPtr &o)
+    {
+        if (p != o.p) { if (o.p) o.p->refs.fetch_add(1, std::memory_order_relaxed); reset(o.p); }
+        return *this;
+    }
+    KrbCtxPtr &operator=(KrbCtxPtr &&o) noexcept
+    {
+        if (this != &o) { KrbCtx *n = o.p; o.p = nullptr; reset(n); }
+        return *this;
+    }
+    void reset(KrbCtx *raw = nullptr)
+    {
+        KrbCtx *old = p;
+        p = raw;
+        if (old && old->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete old;
+    }
+    KrbCtx *get() const { return p; }
+    KrbCtx *operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+};
 static pthread_mutex_t g_krb_ctx_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<void *, std::shared_ptr<KrbCtx>> g_krb_ctxs;
-static NTSTATUS krb_ctx_new(std::shared_ptr<KrbCtx> c, void **ctx)
+static std::unordered_map<void *, KrbCtxPtr> g_krb_ctxs;
+static NTSTATUS krb_ctx_new(KrbCtxPtr c, void **ctx)
 {
     void *p = c.get();
     { tt::ScopedLock l(g_krb_ctx_lock); g_krb_ctxs[p] = std::move(c); }
     *ctx = p;
     return STATUS_SUCCESS;
 }
-static std::shared_ptr<KrbCtx> krb_ctx_get(void *p, KrbCtxKind k)
+static KrbCtxPtr krb_ctx_get(void *p, KrbCtxKind k)
 {
     tt::ScopedLock l(g_krb_ctx_lock);
     auto it = g_krb_ctxs.find(p);
@@ -4945,7 +4991,7 @@ template <KrbCtxKind K> static WINAPI NTSTATUS krb_finish(void **ctx)
     void *p = *ctx;
     if (!p) return STATUS_SUCCESS;
     {
-        std::shared_ptr<KrbCtx> gone;   /* (freed after the lock) */
+        KrbCtxPtr gone;   /* (freed after the lock) */
         tt::ScopedLock l(g_krb_ctx_lock);
         auto it = g_krb_ctxs.find(p);
         if (it == g_krb_ctxs.end() || it->second->kind != K) return STATUS_INVALID_PARAMETER;
@@ -4958,7 +5004,7 @@ template <KrbCtxKind K> static WINAPI NTSTATUS krb_finish(void **ctx)
 /* a checksum over the program's data, copied piece by piece: nothing under the lock may fault */
 template <KrbCtxKind K> static WINAPI NTSTATUS krb_sum(void *ctx, ULONG cb, const BYTE *data)
 {
-    std::shared_ptr<KrbCtx> c = krb_ctx_get(ctx, K);
+    KrbCtxPtr c = krb_ctx_get(ctx, K);
     if (!c || (cb && (!data || !tt_mem_readable(data, cb)))) return STATUS_INVALID_PARAMETER;
     uint8_t part[8192];
     tt::ScopedLock l(c->lock);
@@ -4976,11 +5022,13 @@ template <KrbCtxKind K> static WINAPI NTSTATUS krb_sum(void *ctx, ULONG cb, cons
 static WINAPI NTSTATUS krb_crc32_init(ULONG, void **ctx)
 {
     if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
-    return krb_ctx_new(std::make_shared<KrbCtx>(KRB_CTX_CRC32), ctx);
+    KrbCtxPtr c(new (std::nothrow) KrbCtx(KRB_CTX_CRC32));
+    if (!c) return (NTSTATUS)0xC0000017;
+    return krb_ctx_new(std::move(c), ctx);
 }
 static WINAPI NTSTATUS krb_crc32_final(void *ctx, BYTE *out)
 {
-    std::shared_ptr<KrbCtx> c = krb_ctx_get(ctx, KRB_CTX_CRC32);
+    KrbCtxPtr c = krb_ctx_get(ctx, KRB_CTX_CRC32);
     if (!c || !out) return STATUS_INVALID_PARAMETER;
     tt::ScopedLock l(c->lock);
     return tt_poke_copy(out, &c->crc, 4) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
@@ -4990,7 +5038,8 @@ static WINAPI NTSTATUS krb_crc32_final(void *ctx, BYTE *out)
 static WINAPI NTSTATUS krb_md5_init(ULONG, void **ctx)
 {
     if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
-    auto c = std::make_shared<KrbCtx>(KRB_CTX_MD5);
+    KrbCtxPtr c(new (std::nothrow) KrbCtx(KRB_CTX_MD5));
+    if (!c) return (NTSTATUS)0xC0000017;
     c->md = EVP_MD_CTX_new();
     if (!c->md) return (NTSTATUS)0xC0000017;
     if (EVP_DigestInit_ex(c->md, EVP_md5(), nullptr) != 1) return (NTSTATUS)0xC0000001;
@@ -4998,7 +5047,7 @@ static WINAPI NTSTATUS krb_md5_init(ULONG, void **ctx)
 }
 static WINAPI NTSTATUS krb_md5_final(void *ctx, BYTE *out)
 {
-    std::shared_ptr<KrbCtx> c = krb_ctx_get(ctx, KRB_CTX_MD5);
+    KrbCtxPtr c = krb_ctx_get(ctx, KRB_CTX_MD5);
     if (!c || !out || !tt_mem_writable(out, 16)) return STATUS_INVALID_PARAMETER;
     uint8_t digest[16];
     unsigned int len = 16;
@@ -5019,7 +5068,8 @@ static WINAPI NTSTATUS krb_hmac_init_ex2(const BYTE *key, ULONG key_len, ULONG, 
     } else if (key_len > 0) {
         memcpy(k0, key, key_len);
     }
-    auto c = std::make_shared<KrbCtx>(KRB_CTX_HMAC);
+    KrbCtxPtr c(new (std::nothrow) KrbCtx(KRB_CTX_HMAC));
+    if (!c) { OPENSSL_cleanse(k0, sizeof(k0)); return (NTSTATUS)0xC0000017; }
     c->md = EVP_MD_CTX_new();
     uint8_t ipad[64];
     for (int i = 0; i < 64; i++) {
@@ -5035,7 +5085,7 @@ static WINAPI NTSTATUS krb_hmac_init_ex2(const BYTE *key, ULONG key_len, ULONG, 
 static WINAPI NTSTATUS krb_hmac_init(ULONG f, void **ctx) { return krb_hmac_init_ex2(nullptr, 0, f, 0, ctx); }
 static WINAPI NTSTATUS krb_hmac_final(void *ctx, BYTE *out)
 {
-    std::shared_ptr<KrbCtx> c = krb_ctx_get(ctx, KRB_CTX_HMAC);
+    KrbCtxPtr c = krb_ctx_get(ctx, KRB_CTX_HMAC);
     if (!c || !out || !tt_mem_writable(out, 12)) return STATUS_INVALID_PARAMETER;
     EVP_MD_CTX *icopy = EVP_MD_CTX_new();
     EVP_MD_CTX *outer = EVP_MD_CTX_new();
@@ -5077,7 +5127,7 @@ struct KrbAesCtx {
 /* the key of an AES or RC4 context: a copy, so that a fault in the program's buffers leaves nothing held */
 static bool krb_key_get(void *ctx, KrbCtxKind k, uint8_t *key, size_t cap, ULONG *len)
 {
-    std::shared_ptr<KrbCtx> c = krb_ctx_get(ctx, k);
+    KrbCtxPtr c = krb_ctx_get(ctx, k);
     if (!c || c->key_len > cap) return false;
     memcpy(key, c->key, *len = c->key_len);
     return true;
@@ -5087,7 +5137,8 @@ static WINAPI NTSTATUS krb_aes_init(const BYTE *key, ULONG key_len, ULONG, void 
     if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
     if (!key || (key_len != 16 && key_len != 32) || !tt_mem_readable(key, key_len))
         return STATUS_INVALID_PARAMETER;
-    auto c = std::make_shared<KrbCtx>(KRB_CTX_AES);
+    KrbCtxPtr c(new (std::nothrow) KrbCtx(KRB_CTX_AES));
+    if (!c) return (NTSTATUS)0xC0000017;
     if (!tt_peek_copy(c->key, key, key_len)) return STATUS_INVALID_PARAMETER;
     c->key_len = key_len;
     return krb_ctx_new(std::move(c), ctx);
@@ -5199,7 +5250,8 @@ static WINAPI NTSTATUS krb_rc4_init(const BYTE *key, ULONG key_len, ULONG, void 
     if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
     if (!key || key_len == 0 || key_len > 256 || !tt_mem_readable(key, key_len))
         return STATUS_INVALID_PARAMETER;
-    auto c = std::make_shared<KrbCtx>(KRB_CTX_RC4);
+    KrbCtxPtr c(new (std::nothrow) KrbCtx(KRB_CTX_RC4));
+    if (!c) return (NTSTATUS)0xC0000017;
     if (!tt_peek_copy(c->key, key, key_len)) return STATUS_INVALID_PARAMETER;
     c->key_len = key_len;
     return krb_ctx_new(std::move(c), ctx);

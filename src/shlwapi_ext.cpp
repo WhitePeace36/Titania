@@ -289,10 +289,13 @@ const InverseCmapTables &inverse_cmap()
 
 /* ------------------------------------------------------------------ SHCreateStreamWrapper */
 struct WrapperStreamBuf {
+    std::atomic<uint32_t> refs{1};
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     BYTE *data = nullptr;
     size_t len = 0, cap = 0;
     ~WrapperStreamBuf() { free(data); pthread_mutex_destroy(&mu); }
+    void addref() { refs.fetch_add(1, std::memory_order_relaxed); }
+    void release() { if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this; }
     bool resize(size_t n)
     {
         if (n > cap) {
@@ -313,14 +316,13 @@ struct WrapperStreamBuf {
 
 struct WrapperStream final : IStream_ {
     std::atomic<LONG> refs{1};
-    std::shared_ptr<WrapperStreamBuf> shared;
+    WrapperStreamBuf *shared;
     pthread_mutex_t pos_mu = PTHREAD_MUTEX_INITIALIZER;
     uint64_t pos = 0;
 
-    WrapperStream() : shared(std::make_shared<WrapperStreamBuf>()) {}
-    WrapperStream(std::shared_ptr<WrapperStreamBuf> buf, uint64_t start_pos)
-        : shared(std::move(buf)), pos(start_pos) {}
-    ~WrapperStream() { pthread_mutex_destroy(&pos_mu); }
+    WrapperStream(WrapperStreamBuf *buf, uint64_t start_pos)
+        : shared(buf), pos(start_pos) { shared->addref(); }
+    ~WrapperStream() { shared->release(); pthread_mutex_destroy(&pos_mu); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1042,7 +1044,10 @@ static WINAPI HRESULT tt_SHCreateStreamWrapper(BYTE *lpbData, DWORD dwDataLen, D
     if (dwReserved != 0) return E_INVALIDARG;
     if (dwDataLen > 0x10000000u) return E_OUTOFMEMORY;
     if (dwDataLen > 0 && (!lpbData || !tt_mem_readable(lpbData, dwDataLen))) return E_INVALIDARG;
-    auto *s = new (std::nothrow) WrapperStream();
+    auto *buf = new (std::nothrow) WrapperStreamBuf();
+    if (!buf) return E_OUTOFMEMORY;
+    auto *s = new (std::nothrow) WrapperStream(buf, 0);
+    buf->release();
     if (!s) return E_OUTOFMEMORY;
     if (dwDataLen > 0) {
         if (!s->shared->resize(dwDataLen)) { s->Release(); return E_OUTOFMEMORY; }

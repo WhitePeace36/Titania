@@ -225,11 +225,11 @@ static void test_async_and_lru_callbacks(void)
               GetLastError() == ERROR_INVALID_PARAMETER,
               "CryptSetAsyncParam rejects unmapped pfnFree");
 
-        /* Unmapped-after-registration safety: valid page freed before CryptCloseAsyncHandle */
-        void *tmp_page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        /* Unmapped-after-registration safety: valid executable page freed before CryptCloseAsyncHandle */
+        void *tmp_page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
         CHECK(tmp_page != NULL, "VirtualAlloc temp page for async");
         if (tmp_page) {
-            CHECK(pSetAsync(ha, "1.2.3.1177.unmap", &v1, tmp_page), "CryptSetAsyncParam accepts readable page");
+            CHECK(pSetAsync(ha, "1.2.3.1177.unmap", &v1, tmp_page), "CryptSetAsyncParam accepts executable page");
             VirtualFree(tmp_page, 0, MEM_RELEASE);
         }
 
@@ -266,7 +266,7 @@ static void test_async_and_lru_callbacks(void)
               "I_CryptCreateLruCache rejects unmapped pfnOnRemoval");
 
         /* Unmap-before-destroy safety for lru_destroy_entry */
-        void *tmp_page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        void *tmp_page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
         CHECK(tmp_page != NULL, "VirtualAlloc temp page for lru");
         if (tmp_page) {
             LRU_CFG_LOCAL ucfg;

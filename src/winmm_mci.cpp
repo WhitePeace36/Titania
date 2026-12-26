@@ -359,6 +359,7 @@ struct AvSource : Source {
 
 /* decoded BGRA32 frame shared between the video decoder, player thread, and WM_PAINT */
 struct VideoSurface {
+    std::atomic<uint32_t> refs{1};
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     int w = 0, h = 0;
     RECT src_rc = {}, dest_rc = {};
@@ -368,8 +369,36 @@ struct VideoSurface {
     ~VideoSurface() { pthread_mutex_destroy(&mu); }
 };
 
+struct VideoSurfacePtr {
+    VideoSurface *p = nullptr;
+    VideoSurfacePtr() = default;
+    VideoSurfacePtr(std::nullptr_t) {}
+    explicit VideoSurfacePtr(VideoSurface *raw) : p(raw) {}
+    VideoSurfacePtr(const VideoSurfacePtr &o) : p(o.p) { if (p) p->refs.fetch_add(1, std::memory_order_relaxed); }
+    VideoSurfacePtr(VideoSurfacePtr &&o) noexcept : p(o.p) { o.p = nullptr; }
+    ~VideoSurfacePtr() { reset(); }
+    VideoSurfacePtr &operator=(const VideoSurfacePtr &o)
+    {
+        if (p != o.p) { if (o.p) o.p->refs.fetch_add(1, std::memory_order_relaxed); reset(o.p); }
+        return *this;
+    }
+    VideoSurfacePtr &operator=(VideoSurfacePtr &&o) noexcept
+    {
+        if (this != &o) { VideoSurface *n = o.p; o.p = nullptr; reset(n); }
+        return *this;
+    }
+    void reset(VideoSurface *raw = nullptr)
+    {
+        VideoSurface *old = p;
+        p = raw;
+        if (old && old->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete old;
+    }
+    VideoSurface *operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+};
+
 pthread_mutex_t g_vid_map_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<HWND, std::shared_ptr<VideoSurface>> g_vid_surfaces;
+std::unordered_map<HWND, VideoSurfacePtr> g_vid_surfaces;
 pthread_mutex_t g_vid_cls_lock = PTHREAD_MUTEX_INITIALIZER;
 bool g_vid_cls_reg = false;
 const WCHAR kMciVideoCls[] = { 'T','i','t','a','n','i','a','M','c','i','V','i','d','e','o', 0 };
@@ -383,7 +412,7 @@ struct MCI_WNDCLASSEXW {
     const WCHAR *lpszMenuName, *lpszClassName; HANDLE hIconSm;
 };
 
-void draw_video_to_dc(HDC hdc, HWND hwnd, const std::shared_ptr<VideoSurface> &surf)
+void draw_video_to_dc(HDC hdc, HWND hwnd, const VideoSurfacePtr &surf)
 {
     if (!hdc || !surf) return;
     int fw = 0, fh = 0;
@@ -427,7 +456,7 @@ void draw_video_to_dc(HDC hdc, HWND hwnd, const std::shared_ptr<VideoSurface> &s
 WINAPI LONG_PTR mci_video_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == 0x0014 /* WM_ERASEBKGND */) {
-        std::shared_ptr<VideoSurface> surf;
+        VideoSurfacePtr surf;
         { tt::ScopedLock l(g_vid_map_lock); auto it = g_vid_surfaces.find(hwnd); if (it != g_vid_surfaces.end()) surf = it->second; }
         if (surf) {
             tt::ScopedLock l(surf->mu);
@@ -439,7 +468,7 @@ WINAPI LONG_PTR mci_video_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (bp && ep) {
             MCI_PAINTSTRUCT ps{};
             HDC dc = bp(hwnd, &ps);
-            std::shared_ptr<VideoSurface> surf;
+            VideoSurfacePtr surf;
             { tt::ScopedLock l(g_vid_map_lock); auto it = g_vid_surfaces.find(hwnd); if (it != g_vid_surfaces.end()) surf = it->second; }
             if (dc && surf) draw_video_to_dc(dc, hwnd, surf);
             ep(hwnd, &ps);
@@ -472,14 +501,14 @@ const WCHAR *ensure_mci_video_class()
     return kMciVideoCls;
 }
 
-void bind_video_surface(HWND hwnd, const std::shared_ptr<VideoSurface> &surf)
+void bind_video_surface(HWND hwnd, const VideoSurfacePtr &surf)
 {
     if (!hwnd || !surf) return;
     tt::ScopedLock l(g_vid_map_lock);
     g_vid_surfaces[hwnd] = surf;
 }
 
-void blit_video_hwnd(HWND hwnd, const std::shared_ptr<VideoSurface> &surf)
+void blit_video_hwnd(HWND hwnd, const VideoSurfacePtr &surf)
 {
     if (!hwnd || !surf) return;
     auto gdc = (HDC (WINAPI *)(HWND))tt_builtin_lookup("user32", "GetDC");
@@ -507,7 +536,7 @@ struct VideoDec {
     double cur_ms = -1e9;
     uint8_t *scratch = nullptr;
     size_t scratch_sz = 0;
-    std::shared_ptr<VideoSurface> surf;
+    VideoSurfacePtr surf;
 
     ~VideoDec()
     {
@@ -520,7 +549,7 @@ struct VideoDec {
         pthread_mutex_destroy(&mu);
     }
 
-    bool open(const char *upath, const std::shared_ptr<VideoSurface> &s)
+    bool open(const char *upath, const VideoSurfacePtr &s)
     {
         surf = s;
         if (tt_av_open(upath, nullptr, &fc, &io) != S_OK) return false;
@@ -702,7 +731,7 @@ struct Device {
     bool video_shown = false, has_dest_rc = false;
     RECT src_rc = {}, dest_rc = {};
 #ifdef TT_HAVE_FFMPEG
-    std::shared_ptr<VideoSurface> video_surf;
+    VideoSurfacePtr video_surf;
     VideoDec *vdec = nullptr;
 #endif
 
@@ -856,7 +885,8 @@ MCIERROR load_media(Device *d)
         if (cp->codec_type == AVMEDIA_TYPE_AUDIO && a->si < 0) a->si = (int)i;
     }
     if (d->video_w > 0 && d->video_h > 0) {
-        auto surf = std::make_shared<VideoSurface>();
+        VideoSurfacePtr surf(new (std::nothrow) VideoSurface());
+        if (!surf) { delete a; return MCIERR_OUT_OF_MEMORY; }
         VideoDec *vd = new (std::nothrow) VideoDec;
         if (vd && vd->open(upath_keep.c_str(), surf)) {
             d->video_surf = surf;

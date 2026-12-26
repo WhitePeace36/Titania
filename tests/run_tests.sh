@@ -6969,6 +6969,7 @@ run "test_h14_sib_rem_1440 (Hunt-14 remaining siblings: SIB-H14B-1/10, SIB-H14D-
 run "test_h14_sib_p0_1440 (Hunt-14 Push-114 Sibling P0/P1/P2: SIB-P6-1/2/3/5/7/13/14/15/17/18/19/21/26, SIB-H14A-1/4, H14K-COMCTL-IML-UW)" "TEST_H14_SIB_P0_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_sib_p0_1440.exe
 run "test_h14_sibs6n_1440 (Hunt-14 SIB-P6-13/14 NT/KBase/OLE32/MSI/RPC/SetupAPI/Toolbar/Env non-throwing allocs)" "TEST_H14_SIBS6N_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_sibs6n_1440.exe
 run "test_h14_p6c_core_1440 (Hunt-14 P6C core/NLS/CRT/OLE1/sysadmin/formatmsg/KTM/comm: H14P6C-1/8/9/10/11/14/15/16 + IoRing Win11 parity)" "TEST_H14_P6C_CORE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_p6c_core_1440.exe
+run "test_h14_p115s6_1440 (Hunt-14 Push 115 S6 nothrow/intrusive refcounts across fwpuclnt, hnetcfg, shlwapi_ext, winmm_mci, p2_inst_ext, p3_zero_empty, p4_satellites, p3_nobuiltin_c, mshtml_internal)" "TEST_H14_P115S6_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_p115s6_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

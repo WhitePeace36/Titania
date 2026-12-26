@@ -2334,8 +2334,28 @@ static int g_tib;
 enum { T_BASE = 4, T_LIMIT = 8, T_ALLOC = 0xE0C, CO_REGS = 4 };
 __attribute__((naked, noinline)) static void co_switch(void **save, void *to) { __asm__("pushl %ebp\n\tpushl %ebx\n\tpushl %esi\n\tpushl %edi\n\tmovl 20(%esp), %eax\n\tmovl 24(%esp), %ecx\n\tmovl %esp, (%eax)\n\tmovl %ecx, %esp\n\tpopl %edi\n\tpopl %esi\n\tpopl %ebx\n\tpopl %ebp\n\tret"); }
 #else
-enum { T_BASE = 8, T_LIMIT = 16, T_ALLOC = 0x1478, CO_REGS = 8 };
-__attribute__((naked, noinline)) static void co_switch(void **save, void *to) { __asm__("pushq %rbp\n\tpushq %rbx\n\tpushq %rsi\n\tpushq %rdi\n\tpushq %r12\n\tpushq %r13\n\tpushq %r14\n\tpushq %r15\n\tmovq %rsp, (%rcx)\n\tmovq %rdx, %rsp\n\tpopq %r15\n\tpopq %r14\n\tpopq %r13\n\tpopq %r12\n\tpopq %rdi\n\tpopq %rsi\n\tpopq %rbx\n\tpopq %rbp\n\tret"); }
+enum { T_BASE = 8, T_LIMIT = 16, T_ALLOC = 0x1478, CO_REGS = 28 };
+__attribute__((naked, noinline)) static void co_switch(void **save, void *to) {
+    __asm__(
+        "pushq %rbp\n\tpushq %rbx\n\tpushq %rsi\n\tpushq %rdi\n\t"
+        "pushq %r12\n\tpushq %r13\n\tpushq %r14\n\tpushq %r15\n\t"
+        "subq $160, %rsp\n\t"
+        "movups %xmm6, 0(%rsp)\n\tmovups %xmm7, 16(%rsp)\n\t"
+        "movups %xmm8, 32(%rsp)\n\tmovups %xmm9, 48(%rsp)\n\t"
+        "movups %xmm10, 64(%rsp)\n\tmovups %xmm11, 80(%rsp)\n\t"
+        "movups %xmm12, 96(%rsp)\n\tmovups %xmm13, 112(%rsp)\n\t"
+        "movups %xmm14, 128(%rsp)\n\tmovups %xmm15, 144(%rsp)\n\t"
+        "movq %rsp, (%rcx)\n\t"
+        "movq %rdx, %rsp\n\t"
+        "movups 144(%rsp), %xmm15\n\tmovups 128(%rsp), %xmm14\n\t"
+        "movups 112(%rsp), %xmm13\n\tmovups 96(%rsp), %xmm12\n\t"
+        "movups 80(%rsp), %xmm11\n\tmovups 64(%rsp), %xmm10\n\t"
+        "movups 48(%rsp), %xmm9\n\tmovups 32(%rsp), %xmm8\n\t"
+        "movups 16(%rsp), %xmm7\n\tmovups 0(%rsp), %xmm6\n\t"
+        "addq $160, %rsp\n\t"
+        "popq %r15\n\tpopq %r14\n\tpopq %r13\n\tpopq %r12\n\t"
+        "popq %rdi\n\tpopq %rsi\n\tpopq %rbx\n\tpopq %rbp\n\tret");
+}
 #endif
 static __attribute__((noinline)) void co_go(int to)   /* 1: to the coroutine, 0: back */
 {
@@ -2350,7 +2370,7 @@ static __attribute__((noinline)) void co_go(int to)   /* 1: to the coroutine, 0:
 }
 static void *co_make_on(char *s, void (*f)(void))
 {
-    void **t = (void **)(s + 0x3F000) - CO_REGS - (CO_REGS == 8 ? 4 : 2);   /* (the function starts at 16 n - 4 or - 8) */
+    void **t = (void **)(s + 0x3F000) - CO_REGS - (sizeof *t == 8 ? 4 : 2);   /* (the function starts at 16 n - 4 or - 8) */
     memset(t, 0, CO_REGS * sizeof *t);
     t[CO_REGS] = (void *)f;
     g_co[1].sp = t; g_co[1].base = s + 0x40000; g_co[1].limit = g_co[1].alloc = s; g_co[1].seh = (void *)-1;

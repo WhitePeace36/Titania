@@ -797,7 +797,13 @@ static WINAPI HANDLE tt_WIMCreateFile(const WCHAR *path, DWORD desired_access, D
     int fl = fcntl(fd, F_GETFL);
     if (fl >= 0 && (fl & O_NONBLOCK)) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
 
-    auto obj = std::make_unique<WimHandleObj>();
+    std::unique_ptr<WimHandleObj> obj(new (std::nothrow) WimHandleObj());
+    if (!obj) {
+        close(fd);
+        if (newly_created) unlink(upath.c_str());
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     obj->path = pw;
     obj->unix_path = upath;
     obj->fd = fd;
@@ -2267,6 +2273,7 @@ struct AtJobRecord {
 };
 
 struct MsTaskRecord {
+    std::atomic<uint32_t> refs{1};
     u16str name;
     u16str cur_file;
     bool dirty = false;
@@ -2289,10 +2296,38 @@ struct MsTaskRecord {
     std::vector<TASK_TRIGGER_> triggers;
 };
 
+struct MsTaskRecPtr {
+    MsTaskRecord *p = nullptr;
+    MsTaskRecPtr() = default;
+    MsTaskRecPtr(std::nullptr_t) {}
+    explicit MsTaskRecPtr(MsTaskRecord *raw) : p(raw) {}
+    MsTaskRecPtr(const MsTaskRecPtr &o) : p(o.p) { if (p) p->refs.fetch_add(1, std::memory_order_relaxed); }
+    MsTaskRecPtr(MsTaskRecPtr &&o) noexcept : p(o.p) { o.p = nullptr; }
+    ~MsTaskRecPtr() { reset(); }
+    MsTaskRecPtr &operator=(const MsTaskRecPtr &o)
+    {
+        if (p != o.p) { if (o.p) o.p->refs.fetch_add(1, std::memory_order_relaxed); reset(o.p); }
+        return *this;
+    }
+    MsTaskRecPtr &operator=(MsTaskRecPtr &&o) noexcept
+    {
+        if (this != &o) { MsTaskRecord *n = o.p; o.p = nullptr; reset(n); }
+        return *this;
+    }
+    void reset(MsTaskRecord *raw = nullptr)
+    {
+        MsTaskRecord *old = p;
+        p = raw;
+        if (old && old->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete old;
+    }
+    MsTaskRecord *operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+};
+
 pthread_mutex_t mstask_lock = PTHREAD_MUTEX_INITIALIZER;
 std::map<DWORD, AtJobRecord> at_jobs;
 DWORD next_at_job_id = 1;
-std::map<u16str, std::shared_ptr<MsTaskRecord>> mstask_store;
+std::map<u16str, MsTaskRecPtr> mstask_store;
 std::atomic<LONG> mstask_dll_refs{0};
 
 static u16str mstask_strip_job_ext(const u16str &in)
@@ -2630,9 +2665,9 @@ static bool mstask_trigger_next_run(const TASK_TRIGGER_ &tr, uint64_t now_ft, ui
 
 struct MsTaskTriggerImpl final : tt::Com<MsTaskTriggerImpl, ITaskTrigger_> {
     ITask_ *owner_ = nullptr;
-    std::shared_ptr<MsTaskRecord> rec_;
+    MsTaskRecPtr rec_;
     WORD idx_ = 0;
-    MsTaskTriggerImpl(ITask_ *owner, std::shared_ptr<MsTaskRecord> r, WORD i)
+    MsTaskTriggerImpl(ITask_ *owner, MsTaskRecPtr r, WORD i)
         : owner_(owner), rec_(std::move(r)), idx_(i)
     {
         if (owner_) owner_->AddRef();
@@ -2865,7 +2900,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     }
 
     LONG live_refs_ = 1;
-    std::shared_ptr<MsTaskRecord> rec_;
+    MsTaskRecPtr rec_;
     PersistFileTearOff pf_{ this };
 
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
@@ -2894,7 +2929,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         return ti->try_addref() ? ti : nullptr;
     }
 
-    explicit MsTaskImpl(std::shared_ptr<MsTaskRecord> r) : rec_(std::move(r))
+    explicit MsTaskImpl(MsTaskRecPtr r) : rec_(std::move(r))
     {
         mstask_dll_refs++;
         tt::ScopedLock l(live_lock());
@@ -3287,20 +3322,23 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
             mstask_store.erase(key);
             return (HRESULT)0x80070002u /* ERROR_FILE_NOT_FOUND */;
         }
-        std::shared_ptr<MsTaskRecord> rec;
+        MsTaskRecPtr rec;
         {
             tt::ScopedLock l(mstask_lock);
             auto it = mstask_store.find(key);
             if (it != mstask_store.end()) {
                 rec = it->second;
             } else {
-                rec = std::make_shared<MsTaskRecord>();
-                rec->name = mstask_strip_job_ext(w);
-                rec->cur_file = path;
-                rec->saved = true;
-                mstask_store[key] = rec;
+                rec.reset(new (std::nothrow) MsTaskRecord());
+                if (rec) {
+                    rec->name = mstask_strip_job_ext(w);
+                    rec->cur_file = path;
+                    rec->saved = true;
+                    mstask_store[key] = rec;
+                }
             }
         }
+        if (!rec) { *pp = nullptr; return E_OUTOFMEMORY; }
         auto *t = new (std::nothrow) MsTaskImpl(std::move(rec));
         if (!t) { *pp = nullptr; return E_OUTOFMEMORY; }
         HRESULT hr = t->QueryInterface(riid, (void **)pp);
@@ -3342,7 +3380,8 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
             tt::ScopedLock l(mstask_lock);
             mstask_store.erase(key);
         }
-        auto rec = std::make_shared<MsTaskRecord>();
+        MsTaskRecPtr rec(new (std::nothrow) MsTaskRecord());
+        if (!rec) return E_OUTOFMEMORY;
         rec->name = mstask_strip_job_ext(w);
         rec->cur_file = std::move(path);
         rec->dirty = false;
@@ -3359,7 +3398,7 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
         if (!probe_wstr(name, w) || !mstask_valid_name(w) || !tt_probe_com_iface(item, 3, true)) return E_INVALIDARG;
         MsTaskImpl *ti = MsTaskImpl::try_acquire(item);
         if (!ti) return E_INVALIDARG;
-        std::shared_ptr<MsTaskRecord> rec = ti->rec_;
+        MsTaskRecPtr rec = ti->rec_;
         ti->Release();
         u16str key = mstask_canonical_name(w);
         u16str path = mstask_job_path(w);

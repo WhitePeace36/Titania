@@ -3780,6 +3780,7 @@ static WINAPI JsErrorCode tt_JsInitializeJITServer(HANDLE processHandle, void *s
 
 struct MemProtectHeapObj {
     static constexpr uint32_t kMagic = 0x4D504850u; /* 'MPHP' */
+    std::atomic<uint32_t> refs{1};
     uint32_t magic = kMagic;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     DWORD flags = 0;
@@ -3799,9 +3800,38 @@ struct MemProtectHeapObj {
     }
 };
 
+struct MphPtr {
+    MemProtectHeapObj *p = nullptr;
+    MphPtr() = default;
+    MphPtr(std::nullptr_t) {}
+    explicit MphPtr(MemProtectHeapObj *raw) : p(raw) {}
+    MphPtr(const MphPtr &o) : p(o.p) { if (p) p->refs.fetch_add(1, std::memory_order_relaxed); }
+    MphPtr(MphPtr &&o) noexcept : p(o.p) { o.p = nullptr; }
+    ~MphPtr() { reset(); }
+    MphPtr &operator=(const MphPtr &o)
+    {
+        if (p != o.p) { if (o.p) o.p->refs.fetch_add(1, std::memory_order_relaxed); reset(o.p); }
+        return *this;
+    }
+    MphPtr &operator=(MphPtr &&o) noexcept
+    {
+        if (this != &o) { MemProtectHeapObj *n = o.p; o.p = nullptr; reset(n); }
+        return *this;
+    }
+    void reset(MemProtectHeapObj *raw = nullptr)
+    {
+        MemProtectHeapObj *old = p;
+        p = raw;
+        if (old && old->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete old;
+    }
+    MemProtectHeapObj *get() const { return p; }
+    MemProtectHeapObj *operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+};
+
 struct MemProtectRegistry {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    std::unordered_map<HANDLE, std::shared_ptr<MemProtectHeapObj>> heaps;
+    std::unordered_map<HANDLE, MphPtr> heaps;
     ~MemProtectRegistry() { pthread_mutex_destroy(&mu); }
 };
 
@@ -3811,7 +3841,7 @@ static MemProtectRegistry &mph_reg()
     return *r;
 }
 
-static std::shared_ptr<MemProtectHeapObj> get_mph(HANDLE h)
+static MphPtr get_mph(HANDLE h)
 {
     if (!h) return nullptr;
     MemProtectRegistry &r = mph_reg();
@@ -3826,7 +3856,7 @@ static WINAPI HRESULT tt_MemProtectHeapCreate(HANDLE *phHeap, DWORD flags)
 {
     if (!phHeap || !tt_mem_writable(phHeap, sizeof(*phHeap))) return E_POINTER;
     *phHeap = nullptr;
-    auto h = std::shared_ptr<MemProtectHeapObj>(new (std::nothrow) MemProtectHeapObj());
+    MphPtr h(new (std::nothrow) MemProtectHeapObj());
     if (!h) return E_OUTOFMEMORY;
     h->flags = flags;
     HANDLE handle = (HANDLE)h.get();
@@ -3841,7 +3871,7 @@ static WINAPI HRESULT tt_MemProtectHeapCreate(HANDLE *phHeap, DWORD flags)
 
 static WINAPI BOOL tt_MemProtectHeapDestroy(HANDLE hHeap)
 {
-    std::shared_ptr<MemProtectHeapObj> h;
+    MphPtr h;
     {
         MemProtectRegistry &r = mph_reg();
         tt::ScopedLock lk(r.mu);

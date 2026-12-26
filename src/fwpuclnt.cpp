@@ -1837,13 +1837,36 @@ struct SubTemplateRec {
     UINT32 pc_type = FWPM_PROVIDER_CONTEXT_TYPE_MAX_;
 };
 
+struct FwpRefCount {
+    std::atomic<uint32_t> n{1};
+    FwpRefCount() = default;
+    FwpRefCount(const FwpRefCount &) : n(1) {}
+    FwpRefCount &operator=(const FwpRefCount &) { return *this; }
+};
 struct SubscriptionRec;
+struct FwpSubPtr {
+    SubscriptionRec *p = nullptr;
+    FwpSubPtr() = default;
+    FwpSubPtr(std::nullptr_t) {}
+    explicit FwpSubPtr(SubscriptionRec *raw) : p(raw) {}
+    inline FwpSubPtr(const FwpSubPtr &o);
+    FwpSubPtr(FwpSubPtr &&o) noexcept : p(o.p) { o.p = nullptr; }
+    inline ~FwpSubPtr();
+    inline FwpSubPtr &operator=(const FwpSubPtr &o);
+    inline FwpSubPtr &operator=(FwpSubPtr &&o) noexcept;
+    inline void reset(SubscriptionRec *raw = nullptr);
+    SubscriptionRec *get() const { return p; }
+    SubscriptionRec *operator->() const { return p; }
+    SubscriptionRec &operator*() const { return *p; }
+    explicit operator bool() const { return p != nullptr; }
+};
 struct ActiveSubCb {
-    std::shared_ptr<SubscriptionRec> sub;
+    FwpSubPtr sub;
     std::thread::id tid;
 };
 
 struct SubscriptionRec {
+    FwpRefCount refs;
     HANDLE handle = nullptr;
     HANDLE engine = nullptr;
     GUID session_key = {};
@@ -1855,6 +1878,11 @@ struct SubscriptionRec {
     bool unsubscribed = false;
     std::vector<ActiveSubCb *> active_cbs;
 };
+inline FwpSubPtr::FwpSubPtr(const FwpSubPtr &o) : p(o.p) { if (p) p->refs.n.fetch_add(1, std::memory_order_relaxed); }
+inline FwpSubPtr::~FwpSubPtr() { reset(); }
+inline FwpSubPtr &FwpSubPtr::operator=(const FwpSubPtr &o) { if (p != o.p) { if (o.p) o.p->refs.n.fetch_add(1, std::memory_order_relaxed); reset(o.p); } return *this; }
+inline FwpSubPtr &FwpSubPtr::operator=(FwpSubPtr &&o) noexcept { if (this != &o) { SubscriptionRec *n = o.p; o.p = nullptr; reset(n); } return *this; }
+inline void FwpSubPtr::reset(SubscriptionRec *raw) { SubscriptionRec *old = p; p = raw; if (old && old->refs.n.fetch_sub(1, std::memory_order_acq_rel) == 1) delete old; }
 
 struct PendingChange {
     SubKind kind = SUB_FILTER;
@@ -1872,7 +1900,7 @@ struct PendingChange {
 };
 
 struct DispatchedNotif {
-    std::shared_ptr<SubscriptionRec> sub;
+    FwpSubPtr sub;
     PendingChange ch;
 };
 
@@ -2008,7 +2036,7 @@ struct FwpEngine {
     std::vector<PendingChange> txn_pending_changes;
     HANDLE active_write_txn = nullptr;
     std::unordered_map<HANDLE, EnumRec> enums;
-    std::unordered_map<HANDLE, std::shared_ptr<SubscriptionRec>> subs;
+    std::unordered_map<HANDLE, FwpSubPtr> subs;
     DbSnapshot db;
     std::vector<LayerRec> layers;
 
@@ -2951,7 +2979,7 @@ void dispatch_notifs(std::vector<DispatchedNotif> &notifs)
     }
 }
 
-void drain_sub_locked(FwpEngine &eng, const std::shared_ptr<SubscriptionRec> &sub)
+void drain_sub_locked(FwpEngine &eng, const FwpSubPtr &sub)
 {
     auto self = std::this_thread::get_id();
     for (;;) {
@@ -3060,7 +3088,8 @@ DWORD generic_subscribe(HANDLE engineHandle, SubKind kind, UINT32 flags, SubTemp
         tt::ScopedLock g(eng.lock);
         SessionRec *s = eng.find_session_locked(engineHandle);
         if (!s) return FwpEngine::invalid_engine_err(engineHandle);
-        auto sub = std::make_shared<SubscriptionRec>();
+        FwpSubPtr sub(new (std::nothrow) SubscriptionRec());
+        if (!sub) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
         h = eng.alloc_handle_locked();
         sub->handle = h;
         sub->engine = engineHandle;
@@ -3086,7 +3115,7 @@ DWORD generic_unsubscribe(HANDLE engineHandle, HANDLE changeHandle, SubKind expe
     auto it = eng.subs.find(changeHandle);
     if (it == eng.subs.end() || it->second->engine != engineHandle || it->second->kind != expected_kind)
         return FWP_E_NOT_FOUND_;
-    std::shared_ptr<SubscriptionRec> sub = it->second;
+    FwpSubPtr sub = it->second;
     sub->unsubscribed = true;
     eng.subs.erase(it);
     drain_sub_locked(eng, sub);
@@ -3211,7 +3240,7 @@ static WINAPI DWORD tt_FwpmEngineClose0(HANDLE engineHandle)
         }
 
         /* Remove and drain any subscriptions owned by this session */
-        std::vector<std::shared_ptr<SubscriptionRec>> closing_subs;
+        std::vector<FwpSubPtr> closing_subs;
         for (auto sbit = eng.subs.begin(); sbit != eng.subs.end(); ) {
             if (sbit->second->engine == engineHandle) {
                 sbit->second->unsubscribed = true;

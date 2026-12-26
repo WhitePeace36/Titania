@@ -8,6 +8,8 @@
 #include "util/oleaut_decl.h"
 #include "util/try_alloc.h"
 
+#include <cstddef>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -483,6 +485,25 @@ static inline HRESULT mshtml_alloc_bstr_opt(const std::u16string &s, bool presen
     return S_OK;
 }
 
+/* Preallocated control-block allocator so std::allocate_shared never calls throwing ::operator new on OOM. */
+template <class T, size_t Cap>
+struct VariantBoxAlloc {
+    using value_type = T;
+    template <class U> struct rebind { using other = VariantBoxAlloc<U, Cap>; };
+    void *pre = nullptr;
+    explicit VariantBoxAlloc(void *p) noexcept : pre(p) {}
+    template <class U> VariantBoxAlloc(const VariantBoxAlloc<U, Cap> &o) noexcept : pre(o.pre) {}
+    T *allocate(size_t n) noexcept
+    {
+        static_assert(sizeof(T) <= Cap && alignof(T) <= alignof(std::max_align_t), "VariantBoxAlloc block too small");
+        if (n == 1 && pre) { void *p = pre; pre = nullptr; return static_cast<T *>(p); }
+        return static_cast<T *>(malloc(n * sizeof(T)));
+    }
+    void deallocate(T *p, size_t) noexcept { free(p); }
+    template <class U> bool operator==(const VariantBoxAlloc<U, Cap> &) const noexcept { return true; }
+    template <class U> bool operator!=(const VariantBoxAlloc<U, Cap> &) const noexcept { return false; }
+};
+
 /* Refcounted VARIANT box so VariantCopy/VariantClear always run off-lock (never invoking guest COM under mutex). */
 struct VariantBox {
     VARIANT v{};
@@ -490,8 +511,10 @@ struct VariantBox {
     ~VariantBox() { tt_VariantClear(&v); }
     static std::shared_ptr<VariantBox> copy_from(const VARIANT &src, HRESULT *out_hr = nullptr)
     {
-        auto b = std::shared_ptr<VariantBox>(new (std::nothrow) VariantBox());
-        if (!b) { if (out_hr) *out_hr = E_OUTOFMEMORY; return nullptr; }
+        static constexpr size_t kBlk = sizeof(VariantBox) + 64;
+        void *mem = malloc(kBlk);
+        if (!mem) { if (out_hr) *out_hr = E_OUTOFMEMORY; return nullptr; }
+        auto b = std::allocate_shared<VariantBox>(VariantBoxAlloc<VariantBox, kBlk>(mem));
         HRESULT hr = tt_VariantCopy(&b->v, &src);
         if (out_hr) *out_hr = hr;
         if (hr < 0) return nullptr;

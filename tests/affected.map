@@ -14683,3 +14683,14 @@ src/safe_util.cpp                    ^test_h14_p6c_core_1440\b
 src/ntdll_ktm_syscalls.cpp           ^test_h14_p6c_core_1440\b
 src/comm.cpp                         ^test_h14_p6c_core_1440\b
 tests/test_h14_p6c_core_1440.c       ^test_h14_p6c_core_1440\b
+# test_h14_p115s6_1440: Hunt-14 Push 115 S6 nothrow/intrusive refcounts + preallocated shared_ptr
+src/fwpuclnt.cpp                     ^test_h14_p115s6_1440\b
+src/hnetcfg.cpp                      ^test_h14_p115s6_1440\b
+src/shlwapi_ext.cpp                  ^test_h14_p115s6_1440\b
+src/winmm_mci.cpp                    ^test_h14_p115s6_1440\b
+src/p2_inst_ext.cpp                  ^test_h14_p115s6_1440\b
+src/p3_zero_empty.cpp                ^test_h14_p115s6_1440\b
+src/p4_satellites.cpp                ^test_h14_p115s6_1440\b
+src/p3_nobuiltin_c.cpp               ^test_h14_p115s6_1440\b
+src/mshtml_internal.h                ^test_h14_p115s6_1440\b
+tests/test_h14_p115s6_1440.c         ^test_h14_p115s6_1440\b
