@@ -681,6 +681,200 @@ static void test_dxw5_and_dxw6_vscroll_pgdn(HWND parent)
     DestroyWindow(ed);
 }
 
+/* ---- R1-1: layout() re-entrancy safety when page WM_SIZE mutates s->pages or destroys sheet ---- */
+static int g_r1_size_mode = 0;
+static int g_r1_size_hits = 0;
+static const DLGTEMPLATE *g_r1_extra_tmpl = NULL;
+
+static INT_PTR CALLBACK r1_reentrant_page_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    (void)w; (void)l;
+    if (m == WM_INITDIALOG) return TRUE;
+    if (m == WM_SIZE && g_r1_size_mode) {
+        int mode = g_r1_size_mode;
+        g_r1_size_mode = 0;
+        g_r1_size_hits++;
+        HWND sheet = GetParent(h);
+        if (mode == 1) {
+            /* Add 16 pages to force s->pages std::vector reallocation mid-layout */
+            for (int k = 0; k < 16; k++) {
+                PROPSHEETPAGEW np;
+                memset(&np, 0, sizeof np);
+                np.dwSize = sizeof np;
+                np.dwFlags = PSP_DLGINDIRECT;
+                np.pResource = g_r1_extra_tmpl;
+                np.pfnDlgProc = noop_dlg_proc;
+                HPROPSHEETPAGE hp = CreatePropertySheetPageW(&np);
+                if (hp) SendMessageW(sheet, PSM_ADDPAGE, 0, (LPARAM)hp);
+            }
+        } else if (mode == 2) {
+            DestroyWindow(sheet);
+        }
+    }
+    return FALSE;
+}
+
+static void test_r1_review_regressions(HWND host)
+{
+    /* R1-1a: PSM_RECALCPAGESIZES where page WM_SIZE reallocates s->pages via PSM_ADDPAGE */
+    static BYTE t_r1[512], t_r1_big[512];
+    g_r1_extra_tmpl = build_page_tmpl(t_r1, sizeof t_r1, 160, 100, 8, L"MS Shell Dlg", 0x0082, 0, 5, 5, 50, 12, 701);
+    const DLGTEMPLATE *dt_r1_big = build_page_tmpl(t_r1_big, sizeof t_r1_big, 240, 150, 8, L"MS Shell Dlg", 0x0082, 0, 5, 5, 50, 12, 704);
+
+    PROPSHEETPAGEW psp[2];
+    memset(psp, 0, sizeof psp);
+    for (int i = 0; i < 2; i++) {
+        psp[i].dwSize = sizeof psp[i];
+        psp[i].dwFlags = PSP_DLGINDIRECT | PSP_PREMATURE;
+        psp[i].pResource = g_r1_extra_tmpl;
+        psp[i].pfnDlgProc = r1_reentrant_page_proc;
+    }
+    PROPSHEETHEADERW psh;
+    memset(&psh, 0, sizeof psh);
+    psh.dwSize = sizeof psh;
+    psh.dwFlags = PSH_PROPSHEETPAGE | PSH_MODELESS | PSH_WIZARD97;
+    psh.nPages = 2;
+    psh.ppsp = psp;
+
+    PROPSHEETPAGEW big_psp;
+    memset(&big_psp, 0, sizeof big_psp);
+    big_psp.dwSize = sizeof big_psp;
+    big_psp.dwFlags = PSP_DLGINDIRECT;
+    big_psp.pResource = dt_r1_big;
+    big_psp.pfnDlgProc = noop_dlg_proc;
+
+    g_r1_size_mode = 0;
+    g_r1_size_hits = 0;
+    HWND sheet = (HWND)PropertySheetW(&psh);
+    CHECK(sheet != NULL, "R1-1a sheet creation failed");
+    if (sheet) {
+        HPROPSHEETPAGE hb = CreatePropertySheetPageW(&big_psp);
+        CHECK(hb && SendMessageW(sheet, PSM_ADDPAGE, 0, (LPARAM)hb), "R1-1a add bigger page failed");
+        g_r1_size_mode = 1;
+        SendMessageW(sheet, PSM_RECALCPAGESIZES, 0, 0);
+        CHECK(g_r1_size_hits == 1, "R1-1a: WM_SIZE re-entrancy hook did not fire");
+        CHECK(IsWindow(sheet), "R1-1a: sheet unexpectedly destroyed");
+        DestroyWindow(sheet);
+    }
+
+    /* R1-1b: PSM_RECALCPAGESIZES where page WM_SIZE destroys the sheet mid-loop */
+    g_r1_size_mode = 0;
+    g_r1_size_hits = 0;
+    sheet = (HWND)PropertySheetW(&psh);
+    CHECK(sheet != NULL, "R1-1b sheet creation failed");
+    if (sheet) {
+        HPROPSHEETPAGE hb = CreatePropertySheetPageW(&big_psp);
+        CHECK(hb && SendMessageW(sheet, PSM_ADDPAGE, 0, (LPARAM)hb), "R1-1b add bigger page failed");
+        g_r1_size_mode = 2;
+        SendMessageW(sheet, PSM_RECALCPAGESIZES, 0, 0);
+        CHECK(g_r1_size_hits == 1 && !IsWindow(sheet), "R1-1b: sheet destroy in WM_SIZE did not complete cleanly");
+    }
+
+    /* R1-2: Surrogate pair preservation across narrow soft word-wrap widths (including fit == 1) */
+    if (host) {
+        HWND ed = CreateWindowExW(0, L"Edit", L"",
+            WS_CHILD | WS_VISIBLE | ES_MULTILINE | WS_VSCROLL | ES_READONLY,
+            0, 0, 20, 80, host, (HMENU)702, NULL, NULL);
+        CHECK(ed != NULL, "R1-2 Edit creation failed");
+        if (ed) {
+            SendMessageW(ed, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), FALSE);
+            /* Repeated UTF-16 surrogate pairs U+1F600 (0xD83D 0xDE00) */
+            WCHAR surr[33];
+            for (int i = 0; i < 16; i++) { surr[i * 2] = 0xD83D; surr[i * 2 + 1] = 0xDE00; }
+            surr[32] = 0;
+            SendMessageW(ed, WM_SETTEXT, 0, (LPARAM)surr);
+            int splits = 0, bad_recon = 0;
+            for (int w = 4; w <= 36; w += 2) {
+                MoveWindow(ed, 0, 0, w, 80, TRUE);
+                int lc = (int)SendMessageW(ed, EM_GETLINECOUNT, 0, 0);
+                WCHAR recon[64];
+                int rpos = 0;
+                for (int l = 0; l < lc; l++) {
+                    WCHAR line[64];
+                    *(WORD *)line = 63;
+                    int got = (int)SendMessageW(ed, EM_GETLINE, (WPARAM)l, (LPARAM)line);
+                    if (got > 0 && (line[0] & 0xFC00) == 0xDC00) splits++;
+                    if (got > 0 && (line[got - 1] & 0xFC00) == 0xD800) splits++;
+                    if (rpos + got < 64) { memcpy(recon + rpos, line, (size_t)got * sizeof(WCHAR)); rpos += got; }
+                }
+                recon[rpos] = 0;
+                if (wcscmp(recon, surr) != 0) bad_recon++;
+            }
+            CHECK(splits == 0, "R1-2: soft-wrap split %d UTF-16 surrogate pairs across lines", splits);
+            CHECK(bad_recon == 0, "R1-2: surrogate pair reconstruction failed on %d widths", bad_recon);
+            DestroyWindow(ed);
+        }
+    }
+
+    /* R1-3a: DS_SETFONT with point == 0x7FFF and empty face L"" uses DEFAULT_GUI_FONT (matches MapDialogRect) */
+    static BYTE t_7fff[512];
+    const DLGTEMPLATE *dt_7fff = build_page_tmpl(t_7fff, sizeof t_7fff,
+        200, 120, 0x7FFF, L"", 0x0082, 0, 5, 5, 50, 12, 703);
+    PROPSHEETPAGEW p7;
+    memset(&p7, 0, sizeof p7);
+    p7.dwSize = sizeof p7;
+    p7.dwFlags = PSP_DLGINDIRECT | PSP_HIDEHEADER;
+    p7.pResource = dt_7fff;
+    p7.pfnDlgProc = noop_dlg_proc;
+    PROPSHEETHEADERW h7;
+    memset(&h7, 0, sizeof h7);
+    h7.dwSize = sizeof h7;
+    h7.dwFlags = PSH_PROPSHEETPAGE | PSH_MODELESS | PSH_WIZARD97;
+    h7.nPages = 1;
+    h7.ppsp = &p7;
+    sheet = (HWND)PropertySheetW(&h7);
+    CHECK(sheet != NULL, "R1-3a 0x7FFF empty-face sheet creation failed");
+    if (sheet) {
+        HWND p0 = (HWND)SendMessageW(sheet, PSM_GETCURRENTPAGEHWND, 0, 0);
+        CHECK(p0 != NULL, "R1-3a page0 missing");
+        if (p0) {
+            RECT p0c, exp = { 0, 0, 200, 120 };
+            GetClientRect(p0, &p0c);
+            MapDialogRect(p0, &exp);
+            CHECK(p0c.right == exp.right && p0c.bottom == exp.bottom,
+                  "R1-3a: 0x7FFF empty-face page size (%ldx%ld) != MapDialogRect (%ldx%ld)",
+                  (long)p0c.right, (long)p0c.bottom, (long)exp.right, (long)exp.bottom);
+        }
+        DestroyWindow(sheet);
+    }
+
+    /* R1-3b: Unterminated DS_SETFONT face string abutting PAGE_NOACCESS does not crash or hang */
+    BYTE *guard = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(guard != NULL, "R1-3b VirtualAlloc failed");
+    if (guard) {
+        DWORD old_prot = 0;
+        VirtualProtect(guard + 4096, 4096, PAGE_NOACCESS, &old_prot);
+        /* Place DLGTEMPLATE (18B) + menu(2B)+cls(2B)+title(2B)+point(2B)+unterminated face(6B) = 32B right before guard */
+        BYTE *tp = guard + 4096 - 32;
+        memset(tp, 0, 32);
+        DLGTEMPLATE *t = (DLGTEMPLATE *)tp;
+        t->style = WS_CHILD | DS_SETFONT;
+        t->cx = 100; t->cy = 60;
+        WORD *pw = (WORD *)(t + 1);
+        pw[0] = 0; pw[1] = 0; pw[2] = 0; /* menu, cls, title */
+        pw[3] = 8;                        /* point */
+        pw[4] = L'A'; pw[5] = L'B'; pw[6] = L'C'; /* unterminated, hits PAGE_NOACCESS at guard+4096 */
+
+        PROPSHEETPAGEW pb;
+        memset(&pb, 0, sizeof pb);
+        pb.dwSize = sizeof pb;
+        pb.dwFlags = PSP_DLGINDIRECT;
+        pb.pResource = t;
+        pb.pfnDlgProc = noop_dlg_proc;
+        PROPSHEETHEADERW hb;
+        memset(&hb, 0, sizeof hb);
+        hb.dwSize = sizeof hb;
+        hb.dwFlags = PSH_PROPSHEETPAGE | PSH_MODELESS;
+        hb.nPages = 1;
+        hb.ppsp = &pb;
+        HWND bad_sheet = (HWND)PropertySheetW(&hb);
+        /* Must fail cleanly (or return empty/closed sheet) without faulting */
+        if (bad_sheet && IsWindow(bad_sheet)) DestroyWindow(bad_sheet);
+        CHECK(1, "R1-3b survived unterminated face string before PAGE_NOACCESS");
+        VirtualFree(guard, 0, MEM_RELEASE);
+    }
+}
+
 int main(void)
 {
     InitCommonControls();
@@ -695,9 +889,10 @@ int main(void)
     if (host) {
         test_dxw3_wordwrap(host);
         test_dxw5_and_dxw6_vscroll_pgdn(host);
-        DestroyWindow(host);
     }
     test_dxw4_parentdc_clip();
+    test_r1_review_regressions(host);
+    if (host) DestroyWindow(host);
 
     if (g_fails == 0) {
         printf("TEST_DXSETUP_DLG_1440 OK\n");

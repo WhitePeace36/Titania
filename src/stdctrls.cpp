@@ -1331,12 +1331,13 @@ void wrap_range(HWND h, edit *e, size_t from, size_t end, int ww, gdi *gd)
                 if (max_cw > 0 && (int64_t)rem * max_cw <= ww) break;
                 size_t lo = 0, hi = std::min(rem, std::max<size_t>(1, (size_t)ww / (size_t)ave_cw));
                 if (g.width(t.c_str() + cur, (int)hi) <= ww) {
-                    lo = hi;
-                    while (hi < rem && g.width(t.c_str() + cur, (int)hi) <= ww) {
+                    for (;;) {
                         lo = hi;
+                        if (hi == rem) break;
                         hi = std::min(rem, hi * 2);
+                        if (g.width(t.c_str() + cur, (int)hi) > ww) break;
                     }
-                    if (hi == rem && g.width(t.c_str() + cur, (int)rem) <= ww) break;
+                    if (lo == rem) break;
                 }
                 while (lo + 1 < hi) {
                     size_t mid = lo + (hi - lo) / 2;
@@ -1344,8 +1345,11 @@ void wrap_range(HWND h, edit *e, size_t from, size_t end, int ww, gdi *gd)
                     else hi = mid;
                 }
                 size_t fit = lo;
-                if (fit == 0) fit = (rem >= 2 && (t[cur] & 0xFC00) == 0xD800 && (t[cur + 1] & 0xFC00) == 0xDC00) ? 2 : 1;
-                else if (fit > 1 && fit < rem && (t[cur + fit - 1] & 0xFC00) == 0xD800 && (t[cur + fit] & 0xFC00) == 0xDC00) fit--;
+                auto is_pair = [&](size_t i) {
+                    return i + 1 < rem && (t[cur + i] & 0xFC00) == 0xD800 && (t[cur + i + 1] & 0xFC00) == 0xDC00;
+                };
+                if (fit == 0 || (fit == 1 && is_pair(0))) fit = is_pair(0) ? 2 : 1;
+                else if (fit > 1 && is_pair(fit - 1)) fit--;
                 size_t brk = fit;
                 if (fit < rem && (t[cur + fit] == u' ' || t[cur + fit] == u'\t')) {
                     size_t sp = fit;
@@ -1498,7 +1502,7 @@ void caret_update(HWND h, edit *e)
     measure m(h, e);
     int lh = m.g.line_height(), x, y = 0;
     if (multiline(h)) {
-        const auto &ls = ensure_lines(h, e);
+        const auto &ls = ensure_lines(h, e, &m.g);
         int l = line_of(ls, e->caret);
         x = 1 + e->lmargin + x_of(m.g, e, h, ls[l], e->caret);
         y = (l - e->top_line) * lh;
@@ -2123,7 +2127,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         measure mm(h, e);
         int x = (short)LOWORD_(lp), y = (short)HIWORD_(lp), pos;
         if (multiline(h)) {
-            const auto &ls = ensure_lines(h, e);
+            const auto &ls = ensure_lines(h, e, &mm.g);
             int l = e->top_line + (y < 0 ? 0 : y / mm.g.line_height());
             if (l >= (int)ls.size()) l = (int)ls.size() - 1;
             pos = char_at(mm.g, e, h, ls[l], line_end(e->text, ls, l), x - 1 - e->lmargin);
@@ -2411,7 +2415,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         measure mm(h, e);
         int y0 = e->has_fmt_rect ? e->fmt_rect.top : ((style_of(h) & 0x00800000u /* WS_BORDER */) ? 1 : 0);
         if (!multiline(h)) return MAKELONG_(text_origin(h, e, mm.g) + x_of(mm.g, e, h, 0, pos), y0);
-        const auto &ls = ensure_lines(h, e);
+        const auto &ls = ensure_lines(h, e, &mm.g);
         int l = line_of(ls, pos);
         int x0 = e->has_fmt_rect ? e->fmt_rect.left : 1;
         return MAKELONG_(x0 + e->lmargin + x_of(mm.g, e, h, ls[l], pos), y0 + (l - e->top_line) * mm.g.line_height());
@@ -2420,7 +2424,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         measure mm(h, e);
         int x = (short)LOWORD_(lp), y = (short)HIWORD_(lp);
         if (!multiline(h)) return MAKELONG_(char_at(mm.g, e, h, 0, (int)e->text.size(), x - text_origin(h, e, mm.g)), 0);
-        const auto &ls = ensure_lines(h, e);
+        const auto &ls = ensure_lines(h, e, &mm.g);
         int l = e->top_line + (y < 0 ? 0 : y / mm.g.line_height());
         if (l >= (int)ls.size()) l = (int)ls.size() - 1;
         return MAKELONG_(char_at(mm.g, e, h, ls[l], line_end(e->text, ls, l), x - 1 - e->lmargin), l);

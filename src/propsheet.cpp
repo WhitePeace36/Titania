@@ -242,7 +242,9 @@ struct page_font {
 bool template_font(const BYTE *t, size_t limit, page_font *out)
 {
     *out = {};
-    if (!t || limit < 18 || !tt_mem_readable(t, 4)) return false;
+    if (!t || !limit) return false;
+    limit = std::min(limit, (size_t)(~(uintptr_t)0 - (uintptr_t)t));
+    if (limit < 18 || !tt_mem_readable(t, 4)) return false;
     WORD w0 = 0, w1 = 0;
     memcpy(&w0, t, 2); memcpy(&w1, t + 2, 2);
     bool ex = (w0 == 1 && w1 == 0xFFFF);
@@ -261,13 +263,14 @@ bool template_font(const BYTE *t, size_t limit, page_font *out)
         out->italic = (BYTE)(ic & 0xFF); out->charset = (BYTE)(ic >> 8);
         off += 4;
     }
+    bool nul = false;
     while (off <= limit && limit - off >= 2 && tt_mem_readable(t + off, 2)) {
         WORD ch = 0; memcpy(&ch, t + off, 2);
-        if (!ch) break;
+        if (!ch) { nul = true; break; }
         out->face.push_back((char16_t)ch);
         off += 2;
     }
-    out->has_font = !out->face.empty();
+    out->has_font = nul && (!out->face.empty() || out->point == 0x7FFF);
     return out->has_font;
 }
 void template_base_units(const BYTE *t, size_t limit, int *xbase, int *ybase)
@@ -660,13 +663,15 @@ HWND create_page_window(sheet *s, int i)
     s->pages[(size_t)k].hwnd = h;
     if (s->wizard97 && (pg->p()->dwFlags & PSP_HIDEHEADER) && (s->flags & PSH_WATERMARK) && s->watermark) {
         UI("user32", SetPropW, BOOL (WINAPI *)(HWND, const WCHAR *, HANDLE));
+        UI("user32", IsWindowUnicode, BOOL (WINAPI *)(HWND));
         UI("user32", SetWindowLongPtrW, LONG_PTR (WINAPI *)(HWND, int, LONG_PTR));
         UI("user32", SetWindowLongPtrA, LONG_PTR (WINAPI *)(HWND, int, LONG_PTR));
-        LONG_PTR orig = pg->ansi ? SetWindowLongPtrA_(h, -4 /* GWLP_WNDPROC */, (LONG_PTR)ext_page_proc)
-                                 : SetWindowLongPtrW_(h, -4 /* GWLP_WNDPROC */, (LONG_PTR)ext_page_proc);
+        bool page_ansi = IsWindowUnicode_ ? !IsWindowUnicode_(h) : pg->ansi;
+        LONG_PTR orig = page_ansi ? SetWindowLongPtrA_(h, -4 /* GWLP_WNDPROC */, (LONG_PTR)ext_page_proc)
+                                  : SetWindowLongPtrW_(h, -4 /* GWLP_WNDPROC */, (LONG_PTR)ext_page_proc);
         if (orig && tt_builtin_thunk_target((const void *)orig) != (const void *)ext_page_proc) {
             SetPropW_(h, (const WCHAR *)u"PropSheetExtOrigProc", (HANDLE)orig);
-            if (pg->ansi) SetPropW_(h, (const WCHAR *)u"PropSheetExtAnsi", (HANDLE)1);
+            if (page_ansi) SetPropW_(h, (const WCHAR *)u"PropSheetExtAnsi", (HANDLE)1);
         }
     }
     if (comctl_v6_active() && !s->wizard) {
@@ -963,11 +968,21 @@ void layout(sheet *s)
         x = pr.left + ((pr.right - pr.left) - (wr.right - wr.left)) / 2; y = pr.top + ((pr.bottom - pr.top) - (wr.bottom - wr.top)) / 2;
     }
     set_window_pos(s->hwnd, nullptr, x, y, wr.right - wr.left, wr.bottom - wr.top, 0x0014);
+    if (s->dead) return;
+    /* Snapshot page windows before set_window_pos: guest WM_SIZE/WM_WINDOWPOSCHANGED may mutate s->pages or destroy s. */
+    struct page_snap { HWND h; bool ext; };
+    std::vector<page_snap> snap;
+    snap.reserve(s->pages.size());
     for (sheet_page &sp : s->pages) {
-        if (!sp.hwnd) continue;
+        if (sp.hwnd) snap.push_back({ sp.hwnd, (bool)(s->wizard97 && (sp.pg->p()->dwFlags & PSP_HIDEHEADER)) });
+    }
+    UI("user32", IsWindow, BOOL (WINAPI *)(HWND));
+    for (const page_snap &ps : snap) {
+        if (s->dead) return;
+        if (IsWindow_ && !IsWindow_(ps.h)) continue;
         RECT pr = s->page_rect;
-        if (s->wizard97 && (sp.pg->p()->dwFlags & PSP_HIDEHEADER)) pr.top = 0;
-        set_window_pos(sp.hwnd, nullptr, pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top, 0x0014);
+        if (ps.ext) pr.top = 0;
+        set_window_pos(ps.h, nullptr, pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top, 0x0014);
     }
 }
 
