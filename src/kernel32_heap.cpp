@@ -1,11 +1,16 @@
 /* kernel32_heap.cpp: the process heap, HeapAlloc & co, Local/Global memory (split from kernel32.cpp) */
 #include "kernel32_internal.h"
+#include "util/code_ptr.h"
 #include "util/far_call.h"
 #include "util/guest_copy.h"
 #include "util/guest_raise.h"
 #include "util/k32_alloc.h"
 #include "util/proc_numbers.h"
+#include "util/unwind_undo.h"
 #include "util/wow64_mirror.h"
+#include <limits.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
 #include <unordered_map>
 
 /* ------------------------------------------------------------------ heap */
@@ -250,6 +255,7 @@ struct xheap {
     bool is_process;
     bool external_base;                /* caller supplied HeapBase: do not VirtualFree on destroy */
     bool lfh_on;                       /* private heap: HeapQueryInformation says LFH (asked for, or lfh_auto_note) */
+    uint32_t offlock;                  /* bits 0..30: active off-lock ops pinning h against xheap_destroy; bit 31: XH_DYING */
     xseg *dead_segs;                   /* empty extra segments unlinked under h->lock, VirtualFree'd after unlock */
     lfh_slab *dead_lfh_slabs;          /* unlinked empty LFH slabs queued under h->lock, VirtualFree'd after unlock */
     size_t keep;
@@ -271,6 +277,10 @@ struct xheap {
     xchunk *bins[XNBINS];
     xchunk *fast[64];                  /* freed small chunks by size (16-byte classes): still "in use", magic 0 */
 };
+static constexpr uint32_t XH_DYING = 0x80000000u;
+struct xh_commit_pin { xheap *h; pthread_t tid; bool destroyed; xh_commit_pin *next; };
+static pthread_mutex_t xh_pin_lock = PTHREAD_MUTEX_INITIALIZER;
+static xh_commit_pin *xh_pins_head;
 static_assert(offsetof(xheap, lfh) / 64 == offsetof(xheap, gen) / 64 && offsetof(xheap, is_process) / 64 == offsetof(xheap, gen) / 64, "what every call reads of a private heap: one cache line");
 static const size_t XW = sizeof(size_t);
 static const size_t XALIGN = 2 * sizeof(void *);
@@ -735,7 +745,41 @@ static inline bool is_process_heap_handle(HANDLE h)
  * whole, and without a HeapLock holder it serialises like any other.
  * The frame of that call (heap_noser_call), 0: none; a jump out of it ends it (tt_seh_frames_left, seh.cpp). */
 __thread uintptr_t tt_heap_noser;
-enum xh_held { XH_LOCK = 1, XH_INNER = 2 };
+enum xh_held { XH_NONE = 0, XH_LOCK = 1, XH_INNER = 2 };
+static __attribute__((noinline, cold)) void xh_offlock_wake(xheap *h)
+{
+    syscall(SYS_futex, &h->offlock, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+}
+static inline bool xh_offlock_try_enter(xheap *h)
+{
+    uint32_t cur = __atomic_load_n(&h->offlock, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (cur & XH_DYING) return false;
+        if (__atomic_compare_exchange_n(&h->offlock, &cur, cur + 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return true;
+    }
+}
+static inline void xh_offlock_leave(xheap *h)
+{
+    uint32_t prev = __atomic_fetch_sub(&h->offlock, 1u, __ATOMIC_ACQ_REL);
+    if (__builtin_expect(prev & XH_DYING, 0)) xh_offlock_wake(h);
+}
+static __attribute__((noinline, cold)) void xh_commit_undo(void *p)
+{
+    auto *pin = (xh_commit_pin *)p;
+    if (!pin) return;
+    xheap *h = NULL;
+    bool destroyed = false;
+    pthread_mutex_lock(&xh_pin_lock);
+    for (xh_commit_pin **pp = &xh_pins_head; *pp; pp = &(*pp)->next) {
+        if (*pp == pin) { *pp = pin->next; break; }
+    }
+    h = pin->h;
+    destroyed = pin->destroyed;
+    pthread_mutex_unlock(&xh_pin_lock);
+    free(pin);
+    if (!destroyed && h) xh_offlock_leave(h);
+}
 static const unsigned XTB_WAITS = 64;
 static __attribute__((noinline, cold)) void xh_wait(xheap *h)
 {
@@ -963,10 +1007,57 @@ static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held)
             void *addr = xh_seg_base(s, h) + old_size;
             SIZE_T csz = delta;
             xheap::commit_routine_t fn = h->commit_routine;
+            xh_commit_pin *pin = (xh_commit_pin *)calloc(1, sizeof *pin);
+            if (!pin) continue;
+            tt::UnwindUndo undo(nullptr, xh_commit_undo, true);
+            pthread_mutex_lock(&xh_pin_lock);
+            bool pinned = xh_offlock_try_enter(h);
+            if (pinned) {
+                pin->h = h;
+                pin->tid = pthread_self();
+                pin->next = xh_pins_head;
+                xh_pins_head = pin;
+                undo.held(pin);
+            }
+            pthread_mutex_unlock(&xh_pin_lock);
+            if (!pinned) {
+                free(pin);
+                xh_leave(h, held);
+                held = XH_NONE;
+                return NULL;
+            }
             xh_leave(h, held);
-            NTSTATUS cst;
-            { tt::AppCall app; cst = fn((void *)h, &addr, &csz); }
+            NTSTATUS cst = (NTSTATUS)0xC0000005u; /* STATUS_ACCESS_VIOLATION */
+            if (tt_code_callable((const void *)fn)) {
+                tt::AppCall app;
+                cst = fn((void *)h, &addr, &csz);
+            }
+            bool destroyed = false;
+            pthread_mutex_lock(&xh_pin_lock);
+            undo.end();
+            for (xh_commit_pin **pp = &xh_pins_head; *pp; pp = &(*pp)->next) {
+                if (*pp == pin) { *pp = pin->next; break; }
+            }
+            destroyed = pin->destroyed;
+            pthread_mutex_unlock(&xh_pin_lock);
+            free(pin);
+            if (destroyed) {
+                held = XH_NONE;
+                return NULL;
+            }
+            if (__atomic_load_n(&h->offlock, __ATOMIC_ACQUIRE) & XH_DYING) {
+                xh_offlock_leave(h);
+                held = XH_NONE;
+                return NULL;
+            }
             held = xh_enter(h);
+            if (__atomic_load_n(&h->offlock, __ATOMIC_ACQUIRE) & XH_DYING) {
+                xh_leave(h, held);
+                xh_offlock_leave(h);
+                held = XH_NONE;
+                return NULL;
+            }
+            xh_offlock_leave(h);
             if (cst < 0) continue;
             if (s->size != old_size) {
                 /* Another thread committed while h->lock was dropped: re-check seg0 from scratch. */
@@ -1089,14 +1180,30 @@ static xchunk *xh_fit(xheap *h, unsigned b, size_t need, size_t looks);
 static xchunk *xh_grow(xheap *h, size_t need, bool *fresh, xh_held &held)
 {
     const unsigned had = h->nsegs;
+    if (!xh_offlock_try_enter(h)) { xh_leave(h, held); held = XH_NONE; return NULL; }
     xh_leave(h, held);
     xseg *s = xh_map_seg(h, need, fresh);
+    if (__atomic_load_n(&h->offlock, __ATOMIC_ACQUIRE) & XH_DYING) {
+        xh_offlock_leave(h);
+        if (s) xh_free_dead(s);
+        held = XH_NONE;
+        return NULL;
+    }
     held = xh_enter(h);
+    if (__atomic_load_n(&h->offlock, __ATOMIC_ACQUIRE) & XH_DYING) {
+        xh_leave(h, held);
+        xh_offlock_leave(h);
+        if (s) xh_free_dead(s);
+        held = XH_NONE;
+        return NULL;
+    }
+    xh_offlock_leave(h);
     if (h->nsegs != had) {   /* another thread was quicker: is there room now? (bug: 32 threads had a segment of up to 16 MB each) */
         const unsigned b = xh_bin(need);
         xchunk *c = need < XFAST_MAX ? h->bins[b] : xh_fit(h, b, need, (size_t)-1);
         if (int nb; !c && (nb = xh_next_bin(h, b + 1)) >= 0) c = h->bins[nb];
         if (!c) c = xh_grow_commit(h, need, held);
+        if (held == XH_NONE) { if (s) xh_free_dead(s); return NULL; }
         if (c) {
             if (s) { s->next = h->dead_segs; h->dead_segs = s; }
             *fresh = false;
@@ -1470,7 +1577,9 @@ search:
     if (!c && h->fast_room != h->fast_max) { xh_consolidate(h); goto search; }
     if (!c && xtb_drain(h)) goto search;
     if (!c) { c = xh_grow_commit(h, need, taken); from_bin = XNBINS; }
+    if (taken == XH_NONE) return NULL;
     if (!c) c = xh_grow(h, need, &fresh, taken);
+    if (taken == XH_NONE) return NULL;
     if (!c) { xh_leave(h, taken); return NULL; }
     size_t free_sz = 0;
     if (!xh_can_take(c, need, &free_sz) || !xh_unlink(h, c)) {
@@ -1479,6 +1588,7 @@ search:
             if (++retries <= 64) goto search;
         }
         c = xh_grow(h, need, &fresh, taken);
+        if (taken == XH_NONE) return NULL;
         if (!c || !xh_can_take(c, need, &free_sz) || !xh_unlink(h, c)) { xh_leave(h, taken); return NULL; }
     }
     if (h->spare && c == xh_first(h->spare, h)) h->spare = NULL;   /* the spare is in use again */
@@ -1920,13 +2030,16 @@ static bool xh_resize_in_place(void *p, size_t n, bool commit, int *hdr_fault_ou
             (void)xh_set_inuse_safe(c, new_csz, n, h, true);
             xh_set_fence(xh_fence(seg, h), XH_PINUSE);
             /* the pages go when the lock is free (bug: every large allocation of the process waited for them). Another thread that
-             * wrongly frees or resizes the block meanwhile finds none here */
+             * wrongly frees or resizes the block meanwhile finds none here; offlock pins h/seg against concurrent HeapDestroy */
+            if (!xh_offlock_try_enter(h)) { xh_leave(h, taken); return false; }
             (void)tt_poke<true>(&xh_vblk(c)->magic, (size_t)0);
             xh_leave(h, taken);
             if (__builtin_expect(xh_map_pause, 0)) usleep(xh_map_pause * 1000);
             if (reserved < old_reserved) tt_virtual_free(base + reserved, old_reserved - reserved, MEM_RELEASE);
             if (const size_t end = std::min(old_commit, reserved); end > new_commit) tt_virtual_free(base + new_commit, end - new_commit, MEM_DECOMMIT);
-            __atomic_store_n(&xh_vblk(c)->magic, xheap_magic(p), __ATOMIC_RELEASE);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            (void)tt_poke<true>(&xh_vblk(c)->magic, xheap_magic(p));
+            xh_offlock_leave(h);
             return true;
         }
         (void)xh_set_user_size_safe(p, n);
@@ -3318,7 +3431,7 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
             if (!tt_virtual_alloc(ext_base, init_commit, MEM_COMMIT, xh_prot(flags), &cerr)) return NULL;
         }
         h = (xheap *)ext_base;
-        memset(h, 0, XHEAP_HDR);
+        if (!tt_poke_zero(h, XHEAP_HDR)) return NULL;
     } else if (init_commit == sz) {
         h = (xheap *)xh_map(sz, MEM_RESERVE | MEM_COMMIT, xh_prot(flags));
     } else {
@@ -3452,11 +3565,38 @@ static bool xheap_destroy(HANDLE hh)
         return false;
     }
     __atomic_store_n(&h->sig, (size_t)0, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&h->offlock, XH_DYING, __ATOMIC_ACQ_REL);
     if (h->prev_heap) h->prev_heap->next_heap = h->next_heap; else heaps_first = h->next_heap;
     if (h->next_heap) h->next_heap->prev_heap = h->prev_heap; else heaps_last = h->prev_heap;
     __atomic_store_n(&heaps_live, heaps_live - 1, __ATOMIC_RELAXED);
     heap_meta_purge_heap(hh, &tag_ptrs_to_free);
     pthread_mutex_unlock(&heaps_lock);
+    uint32_t my_pins = 0;
+    pthread_t me = pthread_self();
+    pthread_mutex_lock(&xh_pin_lock);
+    for (xh_commit_pin *p = xh_pins_head; p; p = p->next)
+        if (p->h == h && pthread_equal(p->tid, me)) my_pins++;
+    pthread_mutex_unlock(&xh_pin_lock);
+    if (!my_pins) {
+        if (!__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_lock(&h->lock);
+            pthread_mutex_unlock(&h->lock);
+        } else {
+            pthread_mutex_lock(&h->inner);
+            pthread_mutex_unlock(&h->inner);
+        }
+    }
+    for (;;) {
+        uint32_t cur = __atomic_load_n(&h->offlock, __ATOMIC_ACQUIRE);
+        if ((cur & ~XH_DYING) <= my_pins) break;
+        syscall(SYS_futex, &h->offlock, FUTEX_WAIT_PRIVATE, cur, NULL, NULL, 0);
+    }
+    if (my_pins) {
+        pthread_mutex_lock(&xh_pin_lock);
+        for (xh_commit_pin *p = xh_pins_head; p; p = p->next)
+            if (p->h == h && pthread_equal(p->tid, me)) p->destroyed = true;
+        pthread_mutex_unlock(&xh_pin_lock);
+    }
     xh_free_dead(h->seg0.next);
     xh_free_dead(h->dead_segs);
     xh_kept_drop(h->gen);
@@ -4996,7 +5136,7 @@ static WINAPI HANDLE tt_RtlCreateHeap(ULONG flags, void *base, SIZE_T reserve, S
             if (!reserve && p.InitialReserve) reserve = p.InitialReserve;
         }
     }
-    if (commit_fn && !base) return nullptr;   /* Win11: CommitRoutine requires caller-supplied HeapBase */
+    if (commit_fn && (!base || !tt_code_callable((const void *)commit_fn))) return nullptr;   /* Win11: CommitRoutine requires caller-supplied HeapBase & callable target */
     /* HEAP_GROWABLE (or no ReserveSize): ReserveSize is only the first reservation, the heap grows past it.
      * HeapCreate(i, m) is RtlCreateHeap(m ? 0 : HEAP_GROWABLE, NULL, m, i). Bug: a growable heap with a
      * ReserveSize was made fixed, so its allocations failed once it was full (AoE3DE crashed at start). */

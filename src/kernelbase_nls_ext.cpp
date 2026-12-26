@@ -315,10 +315,6 @@ struct CAL_NODE_KB4 {
 };
 
 static pthread_mutex_t g_nodes_lock = PTHREAD_MUTEX_INITIALIZER;
-constexpr size_t MAX_CP_NODES  = 256;
-constexpr size_t MAX_LOC_NODES = 512;
-constexpr size_t MAX_CAL_NODES = 128;
-constexpr size_t MAX_CAL_STRS  = 256;
 static std::unordered_map<UINT, CP_HASH_NODE_KB4 *> g_cp_nodes;
 static std::unordered_map<std::u16string, LOC_HASH_NODE_KB4 *> g_loc_nodes;
 static std::unordered_map<uint64_t, CAL_NODE_KB4 *> g_cal_nodes;
@@ -336,7 +332,6 @@ static WCHAR *intern_guest_wstr(const std::u16string &s)
         tt::ScopedLock lk(g_nodes_lock);
         auto it = g_cal_strings.find(s);
         if (it != g_cal_strings.end()) return it->second;
-        if (g_cal_strings.size() >= MAX_CAL_STRS) return nullptr;
     }
     size_t bytes = (s.size() + 1) * sizeof(WCHAR);
     WCHAR *g = (WCHAR *)tt_heap_alloc(bytes, true);
@@ -348,7 +343,7 @@ static WCHAR *intern_guest_wstr(const std::u16string &s)
         tt::ScopedLock lk(g_nodes_lock);
         auto it = g_cal_strings.find(s);
         if (it != g_cal_strings.end()) res = it->second;
-        else if (g_cal_strings.size() < MAX_CAL_STRS) { g_cal_strings.emplace(s, g); res = g; g = nullptr; }
+        else { g_cal_strings.emplace(s, g); res = g; g = nullptr; }
     }
     if (g) tt_heap_free(g);
     return res;
@@ -378,40 +373,26 @@ static const tt_nls_locale *locale_from_hash_node(void *node, bool *valid_out = 
     return l;
 }
 
-/* Bounded MUI string cache + opaque generation-tagged handles */
-constexpr uint32_t MUI_CACHE_TAG_KB4 = 0x00C40000u;
-constexpr size_t MAX_MUI_CACHE_HANDLES = 64;
-constexpr size_t MAX_MUI_CACHE_ENTRIES = 512;
-constexpr size_t MAX_MUI_STR_CHARS     = 2048;
-
-struct MuiCacheHandleSlot {
-    bool active = false;
-    uint8_t gen = 0;
-    HANDLE handle = nullptr;
-};
+/* Unbounded MUI string cache + opaque handles */
+constexpr uint32_t MUI_CACHE_BASE_KB4 = 0x01C40000u;
 
 static pthread_mutex_t g_mui_cache_lock = PTHREAD_MUTEX_INITIALIZER;
-static MuiCacheHandleSlot g_mui_handle_slots[MAX_MUI_CACHE_HANDLES];
+static uint32_t g_mui_handle_count = 0u;
 static std::unordered_map<std::u16string, std::u16string> g_mui_cache_map;
-static std::deque<std::u16string> g_mui_cache_order;
 
 static bool is_valid_mui_cache_handle(HANDLE h)
 {
     uintptr_t raw = (uintptr_t)h;
-    if (!raw || raw > 0x7FFFFFFFu) return false;
-    uint32_t v = (uint32_t)raw;
-    if ((v & 0x00FF0003u) != MUI_CACHE_TAG_KB4) return false;
-    size_t idx = (v >> 2) & 0x3FFFu;
-    if (idx >= MAX_MUI_CACHE_HANDLES) return false;
+    if (raw < MUI_CACHE_BASE_KB4 || raw > 0x7FFFFFFCu || (raw & 3u) != 0u) return false;
+    uint32_t idx = ((uint32_t)raw - MUI_CACHE_BASE_KB4) >> 2;
     tt::ScopedLock lk(g_mui_cache_lock);
-    return g_mui_handle_slots[idx].active && g_mui_handle_slots[idx].handle == h;
+    return idx < g_mui_handle_count;
 }
 
 static void clear_mui_string_cache()
 {
     tt::ScopedLock lk(g_mui_cache_lock);
     g_mui_cache_map.clear();
-    g_mui_cache_order.clear();
 }
 
 /* ============================================================================
@@ -1162,7 +1143,7 @@ static WINAPI BOOL tt_LoadStringByReference(DWORD Flags, const WCHAR *Language, 
 
     DWORD perr = 0;
     std::u16string src, lang_str, dir_str;
-    if (!probe_copy_wstr(SourceString, src, 4096, &perr)) {
+    if (!probe_copy_wstr(SourceString, src, 32768, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }
@@ -1170,7 +1151,7 @@ static WINAPI BOOL tt_LoadStringByReference(DWORD Flags, const WCHAR *Language, 
         tt_set_last_error(perr);
         return FALSE;
     }
-    if (Directory && !probe_copy_wstr(Directory, dir_str, 4096, &perr)) {
+    if (Directory && !probe_copy_wstr(Directory, dir_str, 32768, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }
@@ -1357,7 +1338,7 @@ static WINAPI DWORD tt_GetConsoleAliasesW(WCHAR *lpAliasBuffer, DWORD AliasBuffe
     }
     std::u16string exe;
     DWORD perr = 0;
-    if (!probe_copy_wstr(lpExeName, exe, 4096, &perr)) {
+    if (!probe_copy_wstr(lpExeName, exe, 32768, &perr)) {
         tt_set_last_error(perr);
         return 0;
     }
@@ -1400,7 +1381,7 @@ static WINAPI DWORD tt_GetConsoleAliasesA(char *lpAliasBuffer, DWORD AliasBuffer
     }
     std::string exea;
     DWORD perr = 0;
-    if (!probe_copy_astr(lpExeName, exea, 4096, &perr)) {
+    if (!probe_copy_astr(lpExeName, exea, 32768, &perr)) {
         tt_set_last_error(perr);
         return 0;
     }
@@ -1667,10 +1648,6 @@ static WINAPI void *tt_GetCPHashNode(UINT CodePage)
         tt::ScopedLock lk(g_nodes_lock);
         auto it = g_cp_nodes.find(cp);
         if (it != g_cp_nodes.end()) return it->second;
-        if (g_cp_nodes.size() >= MAX_CP_NODES) {
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return nullptr;
-        }
     }
     CP_HASH_NODE_KB4 *node = (CP_HASH_NODE_KB4 *)tt_heap_alloc(sizeof(CP_HASH_NODE_KB4), true);
     if (!node) {
@@ -1688,7 +1665,7 @@ static WINAPI void *tt_GetCPHashNode(UINT CodePage)
         tt::ScopedLock lk(g_nodes_lock);
         auto it = g_cp_nodes.find(cp);
         if (it != g_cp_nodes.end()) res = it->second;
-        else if (g_cp_nodes.size() < MAX_CP_NODES) { g_cp_nodes.emplace(cp, node); res = node; node = nullptr; }
+        else { g_cp_nodes.emplace(cp, node); res = node; node = nullptr; }
     }
     if (node) tt_heap_free(node);
     if (!res) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -1807,10 +1784,6 @@ static WINAPI void *tt_GetNamedLocaleHashNode(const WCHAR *lpLocaleName, DWORD d
         tt::ScopedLock lk(g_nodes_lock);
         auto it = g_loc_nodes.find(key);
         if (it != g_loc_nodes.end()) return it->second;
-        if (g_loc_nodes.size() >= MAX_LOC_NODES) {
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return nullptr;
-        }
     }
     LOC_HASH_NODE_KB4 *node = (LOC_HASH_NODE_KB4 *)tt_heap_alloc(sizeof(LOC_HASH_NODE_KB4), true);
     if (!node) {
@@ -1830,7 +1803,7 @@ static WINAPI void *tt_GetNamedLocaleHashNode(const WCHAR *lpLocaleName, DWORD d
         tt::ScopedLock lk(g_nodes_lock);
         auto it = g_loc_nodes.find(key);
         if (it != g_loc_nodes.end()) res = it->second;
-        else if (g_loc_nodes.size() < MAX_LOC_NODES) { g_loc_nodes.emplace(std::move(key), node); res = node; node = nullptr; }
+        else { g_loc_nodes.emplace(std::move(key), node); res = node; node = nullptr; }
     }
     if (node) tt_heap_free(node);
     if (!res) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -1941,10 +1914,6 @@ static WINAPI void *tt_GetCalendar(void *pLocaleHashNode, DWORD CalId)
         tt::ScopedLock lk(g_nodes_lock);
         auto it = g_cal_nodes.find(key);
         if (it != g_cal_nodes.end()) return it->second;
-        if (g_cal_nodes.size() >= MAX_CAL_NODES) {
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return nullptr;
-        }
     }
     CAL_NODE_KB4 *node = (CAL_NODE_KB4 *)tt_heap_alloc(sizeof(CAL_NODE_KB4), true);
     if (!node) {
@@ -1959,7 +1928,7 @@ static WINAPI void *tt_GetCalendar(void *pLocaleHashNode, DWORD CalId)
         tt::ScopedLock lk(g_nodes_lock);
         auto it = g_cal_nodes.find(key);
         if (it != g_cal_nodes.end()) res = it->second;
-        else if (g_cal_nodes.size() < MAX_CAL_NODES) { g_cal_nodes.emplace(key, node); res = node; node = nullptr; }
+        else { g_cal_nodes.emplace(key, node); res = node; node = nullptr; }
     }
     if (node) tt_heap_free(node);
     if (!res) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -2570,8 +2539,8 @@ static WINAPI HRESULT tt_SHLoadIndirectStringInternal(const WCHAR *pszSource, WC
 
     DWORD perr = 0;
     std::u16string src, dir;
-    if (!probe_copy_wstr(pszSource, src, 4096, &perr)) return hr_from_win32_kb4(perr);
-    if (pszDirectory && !probe_copy_wstr(pszDirectory, dir, 4096, &perr)) return hr_from_win32_kb4(perr);
+    if (!probe_copy_wstr(pszSource, src, 32768, &perr)) return hr_from_win32_kb4(perr);
+    if (pszDirectory && !probe_copy_wstr(pszDirectory, dir, 32768, &perr)) return hr_from_win32_kb4(perr);
 
     std::u16string resolved;
     DWORD rerr = 0;
@@ -2595,20 +2564,13 @@ static WINAPI HANDLE tt__OpenMuiStringCache(DWORD dwFlags)
 {
     (void)dwFlags;
     tt::ScopedLock lk(g_mui_cache_lock);
-    /* Return an existing active handle if present, or allocate a generation-tagged handle */
-    for (size_t i = 0; i < MAX_MUI_CACHE_HANDLES; i++) {
-        if (!g_mui_handle_slots[i].active) {
-            uint8_t gen = (uint8_t)((g_mui_handle_slots[i].gen + 1u) & 0x7Fu);
-            if (!gen) gen = 1;
-            HANDLE h = (HANDLE)(uintptr_t)(MUI_CACHE_TAG_KB4 | ((uint32_t)gen << 24) | ((uint32_t)i << 2));
-            g_mui_handle_slots[i].active = true;
-            g_mui_handle_slots[i].gen    = gen;
-            g_mui_handle_slots[i].handle = h;
-            return h;
-        }
+    constexpr uint32_t max_idx = (0x7FFFFFFCu - MUI_CACHE_BASE_KB4) >> 2;
+    if (g_mui_handle_count >= max_idx) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
     }
-    /* Reuse slot 0 handle cleanly if caller opens repeatedly without close */
-    return g_mui_handle_slots[0].handle;
+    uint32_t idx = g_mui_handle_count++;
+    return (HANDLE)(uintptr_t)(MUI_CACHE_BASE_KB4 + (idx << 2));
 }
 
 static WINAPI BOOL tt__AddMUIStringToCache(HANDLE hCache, const WCHAR *pszKey, const WCHAR *pszValue)
@@ -2623,8 +2585,8 @@ static WINAPI BOOL tt__AddMUIStringToCache(HANDLE hCache, const WCHAR *pszKey, c
     }
     DWORD perr = 0;
     std::u16string key, val;
-    if (!probe_copy_wstr(pszKey, key, MAX_MUI_STR_CHARS, &perr) ||
-        !probe_copy_wstr(pszValue, val, MAX_MUI_STR_CHARS, &perr)) {
+    if (!probe_copy_wstr(pszKey, key, SIZE_MAX, &perr) ||
+        !probe_copy_wstr(pszValue, val, SIZE_MAX, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }
@@ -2634,19 +2596,7 @@ static WINAPI BOOL tt__AddMUIStringToCache(HANDLE hCache, const WCHAR *pszKey, c
     }
     std::u16string klow = to_lower_ascii(key);
     tt::ScopedLock lk(g_mui_cache_lock);
-    auto it = g_mui_cache_map.find(klow);
-    if (it != g_mui_cache_map.end()) {
-        it->second = std::move(val);
-        auto o = std::find(g_mui_cache_order.begin(), g_mui_cache_order.end(), klow);   /* LRU: most recent last */
-        if (o != g_mui_cache_order.end()) std::rotate(o, o + 1, g_mui_cache_order.end());
-        return TRUE;
-    }
-    while (g_mui_cache_map.size() >= MAX_MUI_CACHE_ENTRIES && !g_mui_cache_order.empty()) {
-        g_mui_cache_map.erase(g_mui_cache_order.front());
-        g_mui_cache_order.pop_front();
-    }
-    g_mui_cache_order.push_back(klow);
-    g_mui_cache_map.emplace(std::move(klow), std::move(val));
+    g_mui_cache_map[std::move(klow)] = std::move(val);
     return TRUE;
 }
 
@@ -2672,7 +2622,7 @@ static WINAPI BOOL tt__GetMUIStringFromCache(HANDLE hCache, const WCHAR *pszKey,
     }
     DWORD perr = 0;
     std::u16string key;
-    if (!probe_copy_wstr(pszKey, key, MAX_MUI_STR_CHARS, &perr)) {
+    if (!probe_copy_wstr(pszKey, key, SIZE_MAX, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }
@@ -2690,8 +2640,6 @@ static WINAPI BOOL tt__GetMUIStringFromCache(HANDLE hCache, const WCHAR *pszKey,
             return FALSE;
         }
         val = it->second;
-        auto o = std::find(g_mui_cache_order.begin(), g_mui_cache_order.end(), it->first);
-        if (o != g_mui_cache_order.end()) std::rotate(o, o + 1, g_mui_cache_order.end());
     }
 
     DWORD need = (DWORD)val.size() + 1u;
@@ -2827,7 +2775,7 @@ namespace {
 using HRESULT_W705 = LONG;
 static constexpr DWORD ERR_GEN_FAILURE_W705 = 31u;
 
-static bool kb_read_wstr_w705(const WCHAR *s, std::u16string &out, size_t max_cch = 4096)
+static bool kb_read_wstr_w705(const WCHAR *s, std::u16string &out, size_t max_cch = 32768)
 {
     return tt_read_guest_wstr(s, out, max_cch);
 }

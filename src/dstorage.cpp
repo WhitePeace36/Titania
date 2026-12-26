@@ -2447,7 +2447,7 @@ public:
 
         std::string name;
         if (snap.Name) {
-            if (!tt_probe_copy_astr(snap.Name, name, 256)) return E_POINTER;
+            if (!tt_probe_copy_astr(snap.Name, name, 32768)) return E_POINTER;
         }
 
         DsQueue *q = new (std::nothrow) DsQueue(snap, std::move(name), &custom_q_, static_cast<IDStorageFactory *>(this));
@@ -2515,7 +2515,7 @@ public:
         if (capacity == 0) return E_INVALIDARG;
         if (name) {
             std::string nm;
-            if (!tt_probe_copy_astr(name, nm, 256)) return E_POINTER;
+            if (!tt_probe_copy_astr(name, nm, 32768)) return E_POINTER;
         }
         DsStatusArray *sa = DsStatusArray::create(capacity);
         if (!sa) return E_OUTOFMEMORY;

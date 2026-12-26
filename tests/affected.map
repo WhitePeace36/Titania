@@ -16184,3 +16184,12 @@ tests/test_h18_nettp_1440.c   ^test_h18_nettp_1440\b
 src/file.cpp                         ^test_h18_filesync_1440\b
 src/sync.cpp                         ^test_h18_filesync_1440\b
 tests/test_h18_filesync_1440.c       ^test_h18_filesync_1440\b
+# test_p131_k32m_1440: Push 131 kernel32_heap H17E-6/SIB-H16HC-5/SIB-H16CB2-3 + proclist BBIT-PRE-5 + SIB-ALIM-19/20
+src/kernel32_heap.cpp                ^test_p131_k32m_1440\b
+src/proclist.cpp                     ^test_p131_k32m_1440\b
+src/dstorage.cpp                     ^test_p131_k32m_1440\b
+src/kernelbase_state_ext.cpp         ^test_p131_k32m_1440\b
+src/kernelbase_appmodel_ext.cpp      ^test_p131_k32m_1440\b
+src/kernelbase_internal_ext.cpp      ^test_p131_k32m_1440\b
+src/kernelbase_nls_ext.cpp           ^test_p131_k32m_1440\b
+tests/test_p131_k32m_1440.c          ^test_p131_k32m_1440\b

@@ -54,6 +54,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "nt_internal.h"
 
 #include <algorithm>
@@ -126,16 +127,8 @@ constexpr int KIND_PCW_REG_      = 0x50435752; /* 'PCWR' */
 constexpr int KIND_PCW_QUERY_    = 0x50435751; /* 'PCWQ' */
 constexpr int KIND_PCW_NOTIFIER_ = 0x5043574E; /* 'PCWN' */
 
-/* Bounds on internal tables / caches */
-constexpr size_t MAX_PCW_REGISTRATIONS_   = 512u;
-constexpr size_t MAX_PCW_QUERIES_         = 512u;
-constexpr size_t MAX_PCW_QUERY_ITEMS_     = 256u;
-constexpr size_t MAX_PCW_NOTIFIERS_       = 512u;
-constexpr size_t MAX_PCW_NOTIF_QUEUE_     = 256u;
-constexpr size_t MAX_PCW_PAYLOAD_BYTES_   = 65536u;
-constexpr size_t MAX_APPCOMPAT_CACHE_     = 512u;
-constexpr size_t MAX_TRACKED_ALLOCS_      = 4096u;
-constexpr size_t MAX_DLLONEXIT_SLOTS_     = 65536u;
+/* Self-relative SD architectural max (2x 64 KiB ACLs + header + SIDs, matching util/sd_tail.h) */
+constexpr size_t MAX_SD_BYTES_KB5        = 0x20100u;
 constexpr DWORD  PIPE_ATTR_INTERNAL_EV_   = 0x50455654u; /* 'PEVT': invisible to Win32 attr_type 0..2 */
 
 struct SECURITY_ATTRIBUTES_KB5 {
@@ -287,7 +280,6 @@ static WINAPI DWORD tt_DsWriteNgcKeyW(LPCWSTR domain_controller, LPCWSTR account
     if (tmp.empty()) return ERR_INVALID_PARAMETER_;
     if (cb_key > 0u) {
         if (!pb_key) return ERR_INVALID_PARAMETER_;
-        if (cb_key > MAX_PCW_PAYLOAD_BYTES_) return ERR_INVALID_PARAMETER_;
         if (!tt_probe_read(pb_key, cb_key)) return ERR_NOACCESS_;
     }
     return ERR_NO_SUCH_DOMAIN_;
@@ -325,7 +317,7 @@ struct PcwQueryObj {
 
 struct PcwNotifPacket {
     ULONG id = 0u;
-    std::vector<uint8_t> payload;
+    tt::TryBuf payload;
 };
 
 struct PcwNotifierObj {
@@ -445,7 +437,7 @@ static bool probe_copy_security_descriptor(const void *sd, std::vector<uint8_t> 
         size_t total = sizeof(SD_REL_HDR);
         auto check_sid_off = [&](DWORD off) -> bool {
             if (!off) return true;
-            if (off < sizeof(SD_REL_HDR) || off > MAX_PCW_PAYLOAD_BYTES_ - 8u) {
+            if (off < sizeof(SD_REL_HDR) || off > MAX_SD_BYTES_KB5 - 8u) {
                 *st_out = ST_INVALID_PARAMETER_;
                 return false;
             }
@@ -457,7 +449,7 @@ static bool probe_copy_security_descriptor(const void *sd, std::vector<uint8_t> 
                 return false;
             }
             size_t slen = 8u + (size_t)sh[1] * 4u;
-            if ((size_t)off + slen > MAX_PCW_PAYLOAD_BYTES_) {
+            if ((size_t)off + slen > MAX_SD_BYTES_KB5) {
                 *st_out = ST_INVALID_PARAMETER_;
                 return false;
             }
@@ -466,7 +458,7 @@ static bool probe_copy_security_descriptor(const void *sd, std::vector<uint8_t> 
         };
         auto check_acl_off = [&](DWORD off) -> bool {
             if (!off) return true;
-            if (off < sizeof(SD_REL_HDR) || off > MAX_PCW_PAYLOAD_BYTES_ - 8u) {
+            if (off < sizeof(SD_REL_HDR) || off > MAX_SD_BYTES_KB5 - 8u) {
                 *st_out = ST_INVALID_PARAMETER_;
                 return false;
             }
@@ -475,7 +467,7 @@ static bool probe_copy_security_descriptor(const void *sd, std::vector<uint8_t> 
             memcpy(ah, (const uint8_t *)sd + off, sizeof(ah));
             WORD acl_sz = 0u;
             memcpy(&acl_sz, ah + 2, sizeof(acl_sz));
-            if (acl_sz < 8u || (size_t)off + (size_t)acl_sz > MAX_PCW_PAYLOAD_BYTES_) {
+            if (acl_sz < 8u || (size_t)off + (size_t)acl_sz > MAX_SD_BYTES_KB5) {
                 *st_out = ST_INVALID_PARAMETER_;
                 return false;
             }
@@ -540,7 +532,7 @@ static bool probe_copy_security_descriptor(const void *sd, std::vector<uint8_t> 
         memcpy(ah, p, sizeof(ah));
         WORD acl_sz = 0u;
         memcpy(&acl_sz, ah + 2, sizeof(acl_sz));
-        if (acl_sz < 8u || acl_sz > MAX_PCW_PAYLOAD_BYTES_) { *st_out = ST_INVALID_PARAMETER_; return false; }
+        if (acl_sz < 8u) { *st_out = ST_INVALID_PARAMETER_; return false; }
         if (!tt_probe_read_range(p, acl_sz, st_out)) return false;
         dst.resize(acl_sz);
         memcpy(dst.data(), p, acl_sz);
@@ -554,7 +546,7 @@ static bool probe_copy_security_descriptor(const void *sd, std::vector<uint8_t> 
     }
 
     size_t total = sizeof(SD_REL_HDR) + owner_b.size() + group_b.size() + sacl_b.size() + dacl_b.size();
-    if (total > MAX_PCW_PAYLOAD_BYTES_) {
+    if (total > MAX_SD_BYTES_KB5) {
         *st_out = ST_INVALID_PARAMETER_;
         return false;
     }
@@ -604,10 +596,6 @@ static WINAPI NTSTATUS tt_PcwRegisterCounterSet(HANDLE *ph_reg, const UNICODE_ST
 
     {
         tt::ScopedLock lk(g_pcw_mu);
-        if (g_pcw_reg_count >= MAX_PCW_REGISTRATIONS_) {
-            delete reg;
-            return ST_INSUFFICIENT_RESOURCES_;
-        }
         if (g_pcw_regs_by_name.count(key)) {
             delete reg;
             return ST_OBJECT_NAME_COLLISION_;
@@ -660,7 +648,6 @@ static WINAPI NTSTATUS tt_PcwCreateQuery(HANDLE *ph_query, const void *reserved)
 
     {
         tt::ScopedLock lk(g_pcw_mu);
-        if (g_pcw_query_count >= MAX_PCW_QUERIES_) return ST_INSUFFICIENT_RESOURCES_;
         g_pcw_query_count++;
     }
     auto *q = new (std::nothrow) PcwQueryObj();
@@ -711,7 +698,6 @@ static WINAPI NTSTATUS tt_PcwAddQueryItem(HANDLE h_query, ULONG id,
     for (const auto &it : q->items) {
         if (it.id == id) return ST_OBJECT_NAME_COLLISION_;
     }
-    if (q->items.size() >= MAX_PCW_QUERY_ITEMS_) return ST_INSUFFICIENT_RESOURCES_;
     PcwQueryItem item;
     item.id = id;
     item.machine = std::move(mach);
@@ -847,7 +833,6 @@ static WINAPI NTSTATUS tt_PcwCreateNotifier(HANDLE *ph_notifier, const UNICODE_S
 
     {
         tt::ScopedLock lk(g_pcw_mu);
-        if (g_pcw_notifier_count >= MAX_PCW_NOTIFIERS_) return ST_INSUFFICIENT_RESOURCES_;
         g_pcw_notifier_count++;
     }
     auto *n = new (std::nothrow) PcwNotifierObj();
@@ -911,7 +896,6 @@ static WINAPI NTSTATUS tt_PcwSendNotification(HANDLE h_notifier, ULONG notif_id,
     NTSTATUS st = ST_SUCCESS_;
     if (bytes_returned && !tt_probe_write_range(bytes_returned, sizeof(*bytes_returned), &st))
         return st;
-    if (in_size > MAX_PCW_PAYLOAD_BYTES_) return ST_INVALID_PARAMETER_;
     if (in_size > 0u) {
         if (!in_buf) return ST_INVALID_PARAMETER_;
         if (!tt_probe_read_range(in_buf, in_size, &st)) return st;
@@ -924,13 +908,11 @@ static WINAPI NTSTATUS tt_PcwSendNotification(HANDLE h_notifier, ULONG notif_id,
     PcwNotifPacket pkt;
     pkt.id = notif_id;
     if (in_size > 0u) {
-        pkt.payload.resize(in_size);
-        memcpy(pkt.payload.data(), in_buf, in_size);
+        if (!pkt.payload.append(in_buf, in_size)) return ST_INSUFFICIENT_RESOURCES_;
     }
 
     {
         tt::ScopedLock lk(g_pcw_mu);
-        if (n->pending.size() >= MAX_PCW_NOTIF_QUEUE_) return ST_INSUFFICIENT_RESOURCES_;
         n->pending.push_back(std::move(pkt));
     }
     if (bytes_returned) *bytes_returned = 0u;
@@ -952,7 +934,6 @@ static WINAPI NTSTATUS tt_PcwSendStatelessNotification(const UNICODE_STRING *cou
     if (cs.empty()) return ST_INVALID_PARAMETER_;
     if (bytes_returned && !tt_probe_write_range(bytes_returned, sizeof(*bytes_returned), &st))
         return st;
-    if (in_size > MAX_PCW_PAYLOAD_BYTES_) return ST_INVALID_PARAMETER_;
     if (in_size > 0u) {
         if (!in_buf) return ST_INVALID_PARAMETER_;
         if (!tt_probe_read_range(in_buf, in_size, &st)) return st;
@@ -1004,7 +985,7 @@ static WINAPI NTSTATUS tt_PcwReadNotificationData(HANDLE h_notifier, void *buffe
             } else {
                 pkt = std::move(n->pending.front());
                 n->pending.pop_front();
-                if (n->in_flight.size() < MAX_PCW_NOTIF_QUEUE_) n->in_flight.insert(pkt.id);
+                n->in_flight.insert(pkt.id);
             }
         }
     }
@@ -1015,7 +996,7 @@ static WINAPI NTSTATUS tt_PcwReadNotificationData(HANDLE h_notifier, void *buffe
     }
 
     if (!tt_poke_copy(buffer, &pkt.id, sizeof(ULONG)) ||
-        (!pkt.payload.empty() && !tt_poke_copy((uint8_t *)buffer + sizeof(ULONG), pkt.payload.data(), pkt.payload.size())) ||
+        (pkt.payload.size() > 0u && !tt_poke_copy((uint8_t *)buffer + sizeof(ULONG), pkt.payload.data(), pkt.payload.size())) ||
         (bytes_returned && !tt_poke(bytes_returned, (ULONG)need))) {
         return ST_ACCESS_VIOLATION_;
     }
@@ -1033,7 +1014,6 @@ static WINAPI NTSTATUS tt_PcwCompleteNotification(HANDLE h_notifier, ULONG notif
     if (!n) return ST_INVALID_HANDLE_;
 
     NTSTATUS st = ST_SUCCESS_;
-    if (out_size > MAX_PCW_PAYLOAD_BYTES_) return ST_INVALID_PARAMETER_;
     if (out_size > 0u) {
         if (!out_buf) return ST_INVALID_PARAMETER_;
         if (!tt_probe_read_range(out_buf, out_size, &st)) return st;
@@ -1583,11 +1563,6 @@ static WINAPI BOOL tt_BaseUpdateAppcompatCache(LPCWSTR app_name, HANDLE file_han
         return TRUE;
     }
     if (!g_ac_cache.count(key)) {
-        while (g_ac_cache.size() >= MAX_APPCOMPAT_CACHE_ && !g_ac_order.empty()) {
-            std::u16string oldest = std::move(g_ac_order.front());
-            g_ac_order.pop_front();
-            g_ac_cache.erase(oldest);
-        }
         g_ac_order.push_back(key);
     } else {
         auto o = std::find(g_ac_order.begin(), g_ac_order.end(), key);
@@ -1646,7 +1621,7 @@ static WINAPI ULONG_PTR tt_BaseDllMapResourceIdW(LPCWSTR lp_id)
 {
     if ((uintptr_t)lp_id < 0x10000u) return (ULONG_PTR)lp_id;
     std::u16string s;
-    if (!tt_probe_copy_wstr(lp_id, s, 4096)) {
+    if (!tt_probe_copy_wstr(lp_id, s, 32768)) {
         tt_set_last_error(ERR_NOACCESS_);
         return (ULONG_PTR)-1;
     }
@@ -1663,13 +1638,6 @@ static WINAPI ULONG_PTR tt_BaseDllMapResourceIdW(LPCWSTR lp_id)
 
     std::u16string up = to_upper_u16(s);
     size_t bytes = (up.size() + 1u) * sizeof(WCHAR);
-    {
-        tt::ScopedLock lk(g_res_path_mu);
-        if (g_res_id_allocs.size() >= MAX_TRACKED_ALLOCS_) {
-            tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
-            return (ULONG_PTR)-1;
-        }
-    }
     WCHAR *buf = (WCHAR *)tt_heap_alloc(bytes, false);
     if (!buf) {
         tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
@@ -1677,16 +1645,9 @@ static WINAPI ULONG_PTR tt_BaseDllMapResourceIdW(LPCWSTR lp_id)
     }
     if (!up.empty()) memcpy(buf, up.data(), up.size() * sizeof(WCHAR));
     buf[up.size()] = 0;
-    bool full = false;
     {
         tt::ScopedLock lk(g_res_path_mu);
-        if (g_res_id_allocs.size() >= MAX_TRACKED_ALLOCS_) full = true;
-        else g_res_id_allocs.insert(buf);
-    }
-    if (full) {
-        tt_heap_free(buf);
-        tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
-        return (ULONG_PTR)-1;
+        g_res_id_allocs.insert(buf);
     }
     return (ULONG_PTR)buf;
 }
@@ -1706,13 +1667,6 @@ static WINAPI void tt_BaseDllFreeResourceId(ULONG_PTR id)
 
 static WCHAR *alloc_tracked_guest_wstr(const std::u16string &s)
 {
-    {
-        tt::ScopedLock lk(g_res_path_mu);
-        if (g_path_allocs.size() >= MAX_TRACKED_ALLOCS_) {
-            tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
-            return nullptr;
-        }
-    }
     WCHAR *buf = (WCHAR *)tt_heap_alloc((s.size() + 1u) * sizeof(WCHAR), false);
     if (!buf) {
         tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
@@ -1720,16 +1674,9 @@ static WCHAR *alloc_tracked_guest_wstr(const std::u16string &s)
     }
     if (!s.empty()) memcpy(buf, s.data(), s.size() * sizeof(WCHAR));
     buf[s.size()] = 0;
-    bool full = false;
     {
         tt::ScopedLock lk(g_res_path_mu);
-        if (g_path_allocs.size() >= MAX_TRACKED_ALLOCS_) full = true;
-        else g_path_allocs.insert(buf);
-    }
-    if (full) {
-        tt_heap_free(buf);
-        tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
-        return nullptr;
+        g_path_allocs.insert(buf);
     }
     return buf;
 }
@@ -1751,19 +1698,23 @@ static std::u16string query_current_exe_dir()
     auto fn = cached_fn<DWORD (WINAPI *)(HMODULE, LPWSTR, DWORD)>(
         &s_gmfn, "kernel32", "GetModuleFileNameW");
     if (!fn) return u"C:\\Windows\\System32";
-    constexpr DWORD cap = 1024u;
-    WCHAR *scratch = (WCHAR *)tt_heap_alloc(cap * sizeof(WCHAR), true);
-    if (!scratch) return u"C:\\Windows\\System32";
-    DWORD n = 0u;
-    {
-        SaveLastError save_le;
-        n = fn(nullptr, scratch, cap);
-    }
     std::u16string full;
-    if (n > 0u && n < cap) {
-        full.assign((const char16_t *)scratch, n);
+    for (DWORD cap = 1024u; cap <= 32768u; cap *= 2u) {
+        WCHAR *scratch = (WCHAR *)tt_heap_alloc(cap * sizeof(WCHAR), true);
+        if (!scratch) return u"C:\\Windows\\System32";
+        DWORD n = 0u;
+        {
+            SaveLastError save_le;
+            n = fn(nullptr, scratch, cap);
+        }
+        if (n > 0u && n < cap) {
+            full.assign((const char16_t *)scratch, n);
+            tt_heap_free(scratch);
+            break;
+        }
+        tt_heap_free(scratch);
+        if (n == 0u || cap == 32768u) break;
     }
-    tt_heap_free(scratch);
     if (full.empty()) return u"C:\\Windows\\System32";
     size_t slash = full.find_last_of(u"\\/");
     return slash != std::u16string::npos ? full.substr(0u, slash) : full;
@@ -1774,7 +1725,7 @@ static WINAPI WCHAR *tt_BaseGetProcessDllPath(LPCWSTR lp_path, const void *reser
     (void)reserved;
     std::u16string extra;
     if (lp_path) {
-        if (!tt_probe_copy_wstr(lp_path, extra, 4096)) {
+        if (!tt_probe_copy_wstr(lp_path, extra, 32768)) {
             tt_set_last_error(ERR_NOACCESS_);
             return nullptr;
         }
@@ -1799,7 +1750,7 @@ static WINAPI WCHAR *tt_BaseGetProcessExePath(LPCWSTR lp_name)
 {
     if (lp_name) {
         std::u16string tmp;
-        if (!tt_probe_copy_wstr(lp_name, tmp, 4096)) {
+        if (!tt_probe_copy_wstr(lp_name, tmp, 32768)) {
             tt_set_last_error(ERR_NOACCESS_);
             return nullptr;
         }
@@ -2363,7 +2314,7 @@ static CDECL kb5_onexit_fn tt___dllonexit3(kb5_onexit_fn fn, kb5_onexit_fn **beg
         if ((b == nullptr) == (e == nullptr) &&
             (!b || (e >= b && (((uintptr_t)e - (uintptr_t)b) % sizeof(*b)) == 0u))) {
             size_t n = b ? (size_t)(e - b) : 0u;
-            if (n < MAX_DLLONEXIT_SLOTS_ && n < SIZE_MAX / sizeof(*b)) {
+            if (n < SIZE_MAX / sizeof(*b) - 1u) {
                 kb5_onexit_fn *t = (kb5_onexit_fn *)tt_heap_realloc(b, (n + 1u) * sizeof(*t), false);
                 if (t) {
                     t[n] = fn;

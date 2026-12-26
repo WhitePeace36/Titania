@@ -36,6 +36,7 @@
 #include <string>
 #include <time.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -181,7 +182,7 @@ static bool precheck_wstr_buf(WCHAR *buf, UINT32 *cch_inout, DWORD *err_out)
 
 /* =========================================================================
  * Opaque Generation-Tagged Handle Codec (ZERO raw host heap pointers!)
- * Layout: [31:24] tag (0xA1..0xC1) | [23:12] gen (1..4095) | [11:0] slot
+ * Layout: [31:24] tag (0xA1..0xC1) | [23:20] gen (1..15) | [19:0] slot (0..1M-1)
  * ========================================================================= */
 constexpr uint8_t TAG_STATE_KB3      = 0xA1;
 constexpr uint8_t TAG_CONTAINER_KB3  = 0xA2;
@@ -192,14 +193,15 @@ constexpr uint8_t TAG_SUB_KB3        = 0xA6;
 constexpr uint8_t TAG_BEM_REF_KB3    = 0xB1;
 constexpr uint8_t TAG_BEM_CTR_KB3    = 0xB2;
 constexpr uint8_t TAG_GP_CRITSEC_KB3 = 0xC1;
+constexpr uint32_t KB3_SLOT_MASK     = 0xFFFFFu;
 
-static inline HANDLE encode_handle(uint8_t tag, uint16_t gen, uint16_t slot)
+static inline HANDLE encode_handle(uint8_t tag, uint16_t gen, uint32_t slot)
 {
-    uint32_t raw = ((uint32_t)tag << 24) | (((uint32_t)gen & 0xFFFu) << 12) | ((uint32_t)slot & 0xFFFu);
+    uint32_t raw = ((uint32_t)tag << 24) | (((uint32_t)gen & 0xFu) << 20) | (slot & KB3_SLOT_MASK);
     return (HANDLE)(uintptr_t)raw;
 }
 
-static inline bool decode_handle(HANDLE h, uint8_t expected_tag, uint16_t &gen_out, uint16_t &slot_out)
+static inline bool decode_handle(HANDLE h, uint8_t expected_tag, uint16_t &gen_out, uint32_t &slot_out)
 {
     uintptr_t v = (uintptr_t)h;
     if (v == 0) return false;
@@ -208,17 +210,17 @@ static inline bool decode_handle(HANDLE h, uint8_t expected_tag, uint16_t &gen_o
 #endif
     uint32_t raw = (uint32_t)v;
     if ((uint8_t)(raw >> 24) != expected_tag) return false;
-    uint16_t gen = (uint16_t)((raw >> 12) & 0xFFFu);
+    uint16_t gen = (uint16_t)((raw >> 20) & 0xFu);
     if (gen == 0) return false;
     gen_out = gen;
-    slot_out = (uint16_t)(raw & 0xFFFu);
+    slot_out = raw & KB3_SLOT_MASK;
     return true;
 }
 
 static inline uint16_t next_gen(uint16_t g)
 {
     uint16_t ng = (uint16_t)(g + 1u);
-    if (ng > 0xFFFu || ng == 0) ng = 1;
+    if (ng > 0xFu || ng == 0) ng = 1;
     return ng;
 }
 
@@ -226,21 +228,8 @@ static inline uint16_t next_gen(uint16_t g)
  * GROUP 1: State Repository & Roaming (52 exports)
  * ========================================================================= */
 
-constexpr size_t MAX_STATE_REPOS_KB3      = 256;
-constexpr size_t MAX_STATE_HANDLES_KB3    = 1024;
-constexpr size_t MAX_CTR_HANDLES_KB3      = 2048;
-constexpr size_t MAX_ATOM_HANDLES_KB3     = 1024;
-constexpr size_t MAX_LOCK_HANDLES_KB3     = 512;
-constexpr size_t MAX_NOTIFY_HANDLES_KB3   = 512;
-constexpr size_t MAX_SUB_HANDLES_KB3      = 512;
-constexpr size_t MAX_CONTAINERS_PER_REPO  = 1024;
-constexpr size_t MAX_VALUES_PER_NODE      = 512;
-constexpr size_t MAX_CHILDREN_PER_NODE    = 128;
-constexpr size_t MAX_ATOMS_PER_NODE       = 256;
-constexpr size_t MAX_LOCKS_PER_REPO       = 256;
-constexpr size_t MAX_NOTIFIES_PER_REPO    = 256;
+/* Win11 ApplicationDataContainer specification limits */
 constexpr uint32_t MAX_CONTAINER_DEPTH    = 32;
-constexpr size_t MAX_VALUE_BYTES_KB3      = 65536;
 constexpr size_t MAX_NAME_CHARS_KB3       = 255;
 
 /* Flat-buffer enumeration item layout (all Name pointers reside inside caller's buf) */
@@ -358,20 +347,19 @@ static inline pthread_cond_t *state_lock_cv(void)
     return &g_state_lock_cv;
 }
 static std::unordered_map<std::u16string, std::shared_ptr<StateRepo>> g_state_repos;
-static std::deque<std::u16string> g_state_repo_order;
 
 static std::vector<StateHandleSlot>     g_state_handles;
-static std::vector<uint16_t>            g_state_free;
+static std::vector<uint32_t>            g_state_free;
 static std::vector<ContainerHandleSlot> g_ctr_handles;
-static std::vector<uint16_t>            g_ctr_free;
+static std::vector<uint32_t>            g_ctr_free;
 static std::vector<AtomHandleSlot>      g_atom_handles;
-static std::vector<uint16_t>            g_atom_free;
+static std::vector<uint32_t>            g_atom_free;
 static std::vector<LockHandleSlot>      g_lock_handles;
-static std::vector<uint16_t>            g_lock_free;
+static std::vector<uint32_t>            g_lock_free;
 static std::vector<NotifyHandleSlot>    g_notify_handles;
-static std::vector<uint16_t>            g_notify_free;
+static std::vector<uint32_t>            g_notify_free;
 static std::vector<SubHandleSlot>       g_sub_handles;
-static std::vector<uint16_t>            g_sub_free;
+static std::vector<uint32_t>            g_sub_free;
 
 static std::u16string get_default_packages_base()
 {
@@ -444,29 +432,7 @@ static std::shared_ptr<StateRepo> get_or_create_repo_locked(const std::u16string
 {
     std::u16string key = fold_ascii_lower(user_sid) + u"|" + fold_ascii_lower(pkg_family);
     auto it = g_state_repos.find(key);
-    if (it != g_state_repos.end()) {
-        auto o = std::find(g_state_repo_order.begin(), g_state_repo_order.end(), key);   /* LRU: most recent last */
-        if (o != g_state_repo_order.end()) std::rotate(o, o + 1, g_state_repo_order.end());
-        return it->second;
-    }
-
-    if (g_state_repos.size() >= MAX_STATE_REPOS_KB3) {
-        /* Evict oldest idle repo (no live handle referencing it) */
-        for (auto oit = g_state_repo_order.begin(); oit != g_state_repo_order.end(); ) {
-            auto rit = g_state_repos.find(*oit);
-            if (rit == g_state_repos.end()) {
-                oit = g_state_repo_order.erase(oit);
-                continue;
-            }
-            if (rit->second.use_count() == 1) {
-                g_state_repos.erase(rit);
-                oit = g_state_repo_order.erase(oit);
-                break;
-            }
-            ++oit;
-        }
-        if (g_state_repos.size() >= MAX_STATE_REPOS_KB3) return nullptr;
-    }
+    if (it != g_state_repos.end()) return it->second;
 
     auto repo = try_shared<StateRepo>();
     if (!repo) return nullptr;
@@ -474,15 +440,14 @@ static std::shared_ptr<StateRepo> get_or_create_repo_locked(const std::u16string
     repo->user_sid = user_sid;
     repo->pkg_family = pkg_family;
     g_state_repos.emplace(key, repo);
-    g_state_repo_order.push_back(key);
     return repo;
 }
 
 template <typename SlotT>
-static bool alloc_slot_locked(std::vector<SlotT> &vec, std::vector<uint16_t> &free_slots, size_t max_cap, uint16_t &slot_out, uint16_t &gen_out)
+static bool alloc_slot_locked(std::vector<SlotT> &vec, std::vector<uint32_t> &free_slots, uint32_t &slot_out, uint16_t &gen_out)
 {
     if (!free_slots.empty()) {
-        uint16_t i = free_slots.back();
+        uint32_t i = free_slots.back();
         free_slots.pop_back();
         vec[i].gen = next_gen(vec[i].gen);
         vec[i].active = true;
@@ -490,27 +455,28 @@ static bool alloc_slot_locked(std::vector<SlotT> &vec, std::vector<uint16_t> &fr
         gen_out = vec[i].gen;
         return true;
     }
-    if (vec.size() >= max_cap) return false;
+    if (vec.size() > KB3_SLOT_MASK) return false;
     SlotT s{};
     s.active = true;
     s.gen = 1;
-    slot_out = (uint16_t)vec.size();
+    slot_out = (uint32_t)vec.size();
     gen_out = s.gen;
     vec.push_back(std::move(s));
     return true;
 }
 
 template <typename SlotT>
-static void free_slot_locked(std::vector<SlotT> &vec, std::vector<uint16_t> &free_slots, SlotT *slot)
+static void free_slot_locked(std::vector<SlotT> &vec, std::vector<uint32_t> &free_slots, SlotT *slot)
 {
     slot->active = false;
-    free_slots.push_back((uint16_t)(slot - vec.data()));
+    free_slots.push_back((uint32_t)(slot - vec.data()));
 }
 
 template <typename SlotT>
 static SlotT *lookup_slot_locked(std::vector<SlotT> &vec, HANDLE h, uint8_t tag)
 {
-    uint16_t gen = 0, slot = 0;
+    uint16_t gen = 0;
+    uint32_t slot = 0;
     if (!decode_handle(h, tag, gen, slot)) return nullptr;
     if (slot >= vec.size()) return nullptr;
     SlotT &s = vec[slot];
@@ -526,8 +492,9 @@ static HANDLE open_state_impl(const std::u16string &user_sid, const std::u16stri
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
         return nullptr;
     }
-    uint16_t slot = 0, gen = 0;
-    if (!alloc_slot_locked(g_state_handles, g_state_free, MAX_STATE_HANDLES_KB3, slot, gen)) {
+    uint32_t slot = 0;
+    uint16_t gen = 0;
+    if (!alloc_slot_locked(g_state_handles, g_state_free, slot, gen)) {
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
         return nullptr;
     }
@@ -544,7 +511,6 @@ static std::shared_ptr<StateContainerNode> get_root_container_locked(StateRepo &
         return it->second;
     }
     if (!create) return nullptr;
-    if (repo.total_containers >= MAX_CONTAINERS_PER_REPO) return nullptr;
     auto node = try_shared<StateContainerNode>();
     if (!node) return nullptr;
     node->orig_name = u"";
@@ -1064,10 +1030,6 @@ static HANDLE open_or_create_subpath_locked(std::shared_ptr<StateRepo> repo,
                 *err_out = ERR_INVALID_PARAMETER_KB3;
                 return nullptr;
             }
-            if (cur->children.size() >= MAX_CHILDREN_PER_NODE || repo->total_containers >= MAX_CONTAINERS_PER_REPO) {
-                *err_out = ERR_OUTOFMEMORY_KB3;
-                return nullptr;
-            }
             auto child = try_shared<StateContainerNode>();
             if (!child) {
                 *err_out = ERR_OUTOFMEMORY_KB3;
@@ -1085,8 +1047,9 @@ static HANDLE open_or_create_subpath_locked(std::shared_ptr<StateRepo> repo,
         *err_out = ERR_ALREADY_EXISTS_KB3;
         return nullptr;
     }
-    uint16_t hslot = 0, hgen = 0;
-    if (!alloc_slot_locked(g_ctr_handles, g_ctr_free, MAX_CTR_HANDLES_KB3, hslot, hgen)) {
+    uint32_t hslot = 0;
+    uint16_t hgen = 0;
+    if (!alloc_slot_locked(g_ctr_handles, g_ctr_free, hslot, hgen)) {
         *err_out = ERR_OUTOFMEMORY_KB3;
         return nullptr;
     }
@@ -1251,8 +1214,9 @@ static WINAPI HANDLE tt_DuplicateStateContainerHandle(HANDLE container)
     auto node = src->node;
     DWORD loc = src->location;
     bool cnew = src->created_new;
-    uint16_t hslot = 0, hgen = 0;
-    if (!alloc_slot_locked(g_ctr_handles, g_ctr_free, MAX_CTR_HANDLES_KB3, hslot, hgen)) {
+    uint32_t hslot = 0;
+    uint16_t hgen = 0;
+    if (!alloc_slot_locked(g_ctr_handles, g_ctr_free, hslot, hgen)) {
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
         return nullptr;
     }
@@ -1316,10 +1280,6 @@ static WINAPI BOOL tt_WriteStateContainerValue(HANDLE container, const WCHAR *na
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
-    if (data_size > MAX_VALUE_BYTES_KB3) {
-        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
-        return FALSE;
-    }
     if (data_size > 0 && !data) {
         tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
         return FALSE;
@@ -1340,11 +1300,6 @@ static WINAPI BOOL tt_WriteStateContainerValue(HANDLE container, const WCHAR *na
         return FALSE;
     }
     std::u16string key = fold_ascii_lower(vname);
-    auto it = slot->node->values.find(key);
-    if (it == slot->node->values.end() && slot->node->values.size() >= MAX_VALUES_PER_NODE) {
-        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
-        return FALSE;
-    }
     StateValue sv;
     sv.orig_name = std::move(vname);
     sv.type = value_type;
@@ -1561,8 +1516,9 @@ static WINAPI HANDLE tt_CreateStateAtom(HANDLE container, const WCHAR *name)
     }
     auto repo = cslot->repo;
     auto parent = cslot->node;
-    uint16_t slot = 0, gen = 0;
-    if (!alloc_slot_locked(g_atom_handles, g_atom_free, MAX_ATOM_HANDLES_KB3, slot, gen)) {
+    uint32_t slot = 0;
+    uint16_t gen = 0;
+    if (!alloc_slot_locked(g_atom_handles, g_atom_free, slot, gen)) {
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
         return nullptr;
     }
@@ -1596,8 +1552,9 @@ static WINAPI HANDLE tt_OpenStateAtom(HANDLE container, const WCHAR *name)
     auto parent = cslot->node;
     auto orig_name = ait->second.orig_name;
     auto vals = ait->second.values;
-    uint16_t slot = 0, gen = 0;
-    if (!alloc_slot_locked(g_atom_handles, g_atom_free, MAX_ATOM_HANDLES_KB3, slot, gen)) {
+    uint32_t slot = 0;
+    uint16_t gen = 0;
+    if (!alloc_slot_locked(g_atom_handles, g_atom_free, slot, gen)) {
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
         return nullptr;
     }
@@ -1633,11 +1590,6 @@ static WINAPI BOOL tt_CommitStateAtom(HANDLE atom)
         return FALSE;
     }
     std::u16string key = fold_ascii_lower(slot->name);
-    auto it = slot->parent->atoms.find(key);
-    if (it == slot->parent->atoms.end() && slot->parent->atoms.size() >= MAX_ATOMS_PER_NODE) {
-        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
-        return FALSE;
-    }
     StateAtomData data;
     data.orig_name = slot->name;
     data.values = slot->staged;
@@ -1654,7 +1606,7 @@ static WINAPI BOOL tt_WriteStateAtomValue(HANDLE atom, const WCHAR *name,
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
-    if (data_size > MAX_VALUE_BYTES_KB3 || (data_size > 0 && !data)) {
+    if (data_size > 0 && !data) {
         tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
@@ -1674,10 +1626,6 @@ static WINAPI BOOL tt_WriteStateAtomValue(HANDLE atom, const WCHAR *name,
         return FALSE;
     }
     std::u16string key = fold_ascii_lower(vname);
-    if (slot->staged.find(key) == slot->staged.end() && slot->staged.size() >= MAX_VALUES_PER_NODE) {
-        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
-        return FALSE;
-    }
     StateValue sv;
     sv.orig_name = std::move(vname);
     sv.type = value_type;
@@ -1867,11 +1815,6 @@ static WINAPI BOOL tt_RegisterStateLock(HANDLE state, const WCHAR *name)
         return FALSE;
     }
     std::u16string key = fold_ascii_lower(lname);
-    if (sslot->repo->registered_locks.find(key) == sslot->repo->registered_locks.end() &&
-        sslot->repo->registered_locks.size() >= MAX_LOCKS_PER_REPO) {
-        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
-        return FALSE;
-    }
     sslot->repo->registered_locks[key] = true;
     return TRUE;
 }
@@ -1914,13 +1857,9 @@ static WINAPI HANDLE tt_CreateStateLock(HANDLE state, const WCHAR *name)
         return nullptr;
     }
     std::u16string key = fold_ascii_lower(lname);
-    if (sslot->repo->active_locks.find(key) == sslot->repo->active_locks.end() &&
-        sslot->repo->active_locks.size() >= MAX_LOCKS_PER_REPO) {
-        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
-        return nullptr;
-    }
-    uint16_t slot = 0, gen = 0;
-    if (!alloc_slot_locked(g_lock_handles, g_lock_free, MAX_LOCK_HANDLES_KB3, slot, gen)) {
+    uint32_t slot = 0;
+    uint16_t gen = 0;
+    if (!alloc_slot_locked(g_lock_handles, g_lock_free, slot, gen)) {
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
         return nullptr;
     }
@@ -2063,11 +2002,6 @@ static WINAPI BOOL tt_RegisterStateChangeNotification(HANDLE state, const WCHAR 
         return FALSE;
     }
     std::u16string key = fold_ascii_lower(nname);
-    if (sslot->repo->notifications.find(key) == sslot->repo->notifications.end() &&
-        sslot->repo->notifications.size() >= MAX_NOTIFIES_PER_REPO) {
-        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
-        return FALSE;
-    }
     sslot->repo->notifications.emplace(key, 0ULL);
     return TRUE;
 }
@@ -2139,15 +2073,10 @@ static WINAPI HANDLE tt_CreateStateChangeNotification(HANDLE state, const WCHAR 
         return nullptr;
     }
     std::u16string key = fold_ascii_lower(nname);
-    if (sslot->repo->notifications.find(key) == sslot->repo->notifications.end()) {
-        if (sslot->repo->notifications.size() >= MAX_NOTIFIES_PER_REPO) {
-            tt_set_last_error(ERR_OUTOFMEMORY_KB3);
-            return nullptr;
-        }
-        sslot->repo->notifications.emplace(key, 0ULL);
-    }
-    uint16_t slot = 0, gen = 0;
-    if (!alloc_slot_locked(g_notify_handles, g_notify_free, MAX_NOTIFY_HANDLES_KB3, slot, gen)) {
+    sslot->repo->notifications.emplace(key, 0ULL);
+    uint32_t slot = 0;
+    uint16_t gen = 0;
+    if (!alloc_slot_locked(g_notify_handles, g_notify_free, slot, gen)) {
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
         return nullptr;
     }
@@ -2193,8 +2122,9 @@ static WINAPI BOOL tt_SubscribeStateChangeNotification(HANDLE notify, void *call
     }
     auto repo = nslot->repo;
     auto nkey = nslot->name_key;
-    uint16_t slot = 0, gen = 0;
-    if (!alloc_slot_locked(g_sub_handles, g_sub_free, MAX_SUB_HANDLES_KB3, slot, gen)) {
+    uint32_t slot = 0;
+    uint16_t gen = 0;
+    if (!alloc_slot_locked(g_sub_handles, g_sub_free, slot, gen)) {
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
         return FALSE;
     }
@@ -2267,9 +2197,6 @@ static WINAPI BOOL tt_PublishStateChangeNotification(HANDLE notify)
 
 typedef void (WINAPI *BEM_FREE_CB_KB3)(void *interface_instance);
 
-constexpr size_t MAX_BEM_REFS_KB3      = 1024;
-constexpr size_t MAX_BEM_CONTRACTS_KB3 = 512;
-
 struct BemRefTarget {
     GUID iid = {};
     void *iface = nullptr;
@@ -2294,9 +2221,9 @@ struct BemContractSlot {
 
 static pthread_mutex_t g_bem_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<BemRefSlot>      g_bem_refs;
-static std::vector<uint16_t>        g_bem_refs_free;
+static std::vector<uint32_t>        g_bem_refs_free;
 static std::vector<BemContractSlot> g_bem_contracts;
-static std::vector<uint16_t>        g_bem_contracts_free;
+static std::vector<uint32_t>        g_bem_contracts_free;
 
 static WINAPI HRESULT tt_BemCreateReference(const GUID *iid, void *interface_instance,
                                             BEM_FREE_CB_KB3 free_callback, void **reference)
@@ -2319,8 +2246,9 @@ static WINAPI HRESULT tt_BemCreateReference(const GUID *iid, void *interface_ins
     target->refs = 1;
 
     tt::ScopedLock lk(g_bem_mu);
-    uint16_t slot = 0, gen = 0;
-    if (!alloc_slot_locked(g_bem_refs, g_bem_refs_free, MAX_BEM_REFS_KB3, slot, gen)) return HR_E_OUTOFMEM_KB3;
+    uint32_t slot = 0;
+    uint16_t gen = 0;
+    if (!alloc_slot_locked(g_bem_refs, g_bem_refs_free, slot, gen)) return HR_E_OUTOFMEM_KB3;
     g_bem_refs[slot].target = std::move(target);
     void *h = (void *)encode_handle(TAG_BEM_REF_KB3, gen, slot);
     lk.unlock();
@@ -2341,8 +2269,9 @@ static WINAPI HRESULT tt_BemCopyReference(void *reference, void **copied_referen
     auto *src = lookup_slot_locked(g_bem_refs, (HANDLE)reference, TAG_BEM_REF_KB3);
     if (!src || !src->target) return HR_E_INVALID_KB3;
     auto target = src->target;
-    uint16_t slot = 0, gen = 0;
-    if (!alloc_slot_locked(g_bem_refs, g_bem_refs_free, MAX_BEM_REFS_KB3, slot, gen)) return HR_E_OUTOFMEM_KB3;
+    uint32_t slot = 0;
+    uint16_t gen = 0;
+    if (!alloc_slot_locked(g_bem_refs, g_bem_refs_free, slot, gen)) return HR_E_OUTOFMEM_KB3;
     target->refs++;
     g_bem_refs[slot].target = std::move(target);
     void *h = (void *)encode_handle(TAG_BEM_REF_KB3, gen, slot);
@@ -2387,7 +2316,7 @@ static WINAPI HRESULT tt_BemCreateContractFrom(const WCHAR *dll_path, const GUID
 
     std::u16string path;
     DWORD err = 0;
-    if (!tt_probe_copy_wstr_err(dll_path, path, 4096, &err))
+    if (!tt_probe_copy_wstr_err(dll_path, path, 32768, &err))
         return err == ERR_NOACCESS_KB3 ? HR_E_POINTER_KB3 : HR_E_INVALID_KB3;
     if (path.empty()) return HR_E_INVALID_KB3;
     GUID eid = {};
@@ -2395,8 +2324,9 @@ static WINAPI HRESULT tt_BemCreateContractFrom(const WCHAR *dll_path, const GUID
     if (!tt_probe_read(contract_desc, sizeof(DWORD))) return HR_E_POINTER_KB3;
 
     tt::ScopedLock lk(g_bem_mu);
-    uint16_t slot = 0, gen = 0;
-    if (!alloc_slot_locked(g_bem_contracts, g_bem_contracts_free, MAX_BEM_CONTRACTS_KB3, slot, gen)) return HR_E_OUTOFMEM_KB3;
+    uint32_t slot = 0;
+    uint16_t gen = 0;
+    if (!alloc_slot_locked(g_bem_contracts, g_bem_contracts_free, slot, gen)) return HR_E_OUTOFMEM_KB3;
     g_bem_contracts[slot].dll_path = std::move(path);
     g_bem_contracts[slot].extension_id = eid;
     g_bem_contracts[slot].contract_desc = contract_desc;
@@ -2427,9 +2357,6 @@ static WINAPI void tt_BemFreeContract(void *contract)
 constexpr ULONG STM_MAGIC_KB3         = 0x53544D31u; /* 'STM1' */
 constexpr ULONG STM_FLAG_EXT_FLAT_KB3 = 0x00000001u;
 constexpr ULONG STM_DEF_CHUNK_KB3     = 4096u;
-constexpr ULONG STM_MAX_CHUNK_KB3     = 16u * 1024u * 1024u;
-constexpr ULONG STM_MAX_STREAM_KB3    = 64u * 1024u * 1024u;
-constexpr ULONG STM_MAX_WALK_KB3      = 4096u;
 
 struct STM_CHUNK_KB3 {
     STM_CHUNK_KB3 *Next;      /* guest heap pointer (tt_heap_alloc) */
@@ -2474,8 +2401,8 @@ static bool stm_validate(STM_STREAM_KB3 *s, NTSTATUS *st_out)
 
 static STM_CHUNK_KB3 *stm_alloc_chunk(ULONG payload_cap)
 {
-    if (payload_cap > STM_MAX_STREAM_KB3) return nullptr;
-    size_t alloc_sz = sizeof(STM_CHUNK_KB3) + (size_t)payload_cap;
+    size_t alloc_sz = 0;
+    if (!tt::checked_add(sizeof(STM_CHUNK_KB3), (size_t)payload_cap, &alloc_sz)) return nullptr;
     STM_CHUNK_KB3 *c = (STM_CHUNK_KB3 *)tt_heap_alloc(alloc_sz, true);
     if (!c) return nullptr;
     c->Next = nullptr;
@@ -2487,13 +2414,13 @@ static STM_CHUNK_KB3 *stm_alloc_chunk(ULONG payload_cap)
 
 static void stm_free_chunks(STM_CHUNK_KB3 *head)
 {
+    std::unordered_set<const void *> seen;
     STM_CHUNK_KB3 *cur = head;
-    for (ULONG i = 0; cur && i < STM_MAX_WALK_KB3; i++) {
+    while (cur && seen.insert(cur).second) {
         STM_CHUNK_KB3 hdr = {};
         if (!tt_probe_read_val(cur, &hdr)) break;
         STM_CHUNK_KB3 *next = hdr.Next;
         tt_heap_free_checked(cur);
-        if (next == cur) break;
         cur = next;
     }
 }
@@ -2518,8 +2445,10 @@ static bool stm_copy_out(const STM_STREAM_KB3 *s, uint8_t *dst, ULONG dst_cap)
             copied += n;
         }
     }
+    std::unordered_set<const void *> seen;
     STM_CHUNK_KB3 *cur = s->Head;
-    for (ULONG i = 0; cur && copied < s->TotalSize && i < STM_MAX_WALK_KB3; i++) {
+    while (cur && copied < s->TotalSize) {
+        if (!seen.insert(cur).second) return false;
         STM_CHUNK_KB3 hdr = {};
         if (!tt_probe_read_val(cur, &hdr)) return false;
         ULONG take = std::min(hdr.Used, s->TotalSize - copied);
@@ -2545,7 +2474,7 @@ static void *stm_reserve_impl(STM_STREAM_KB3 *s, ULONG size, ULONG alignment, NT
         }
         align = alignment;
     }
-    ULONG max_sz = (s->MaxSize && s->MaxSize <= STM_MAX_STREAM_KB3) ? s->MaxSize : STM_MAX_STREAM_KB3;
+    ULONG max_sz = s->MaxSize ? s->MaxSize : UINT32_MAX;
     uint64_t pad = (align - (s->TotalSize % align)) % align;
     uint64_t need_total = (uint64_t)s->TotalSize + pad + (uint64_t)size;
     if (need_total > (uint64_t)max_sz) {
@@ -2607,7 +2536,7 @@ static void *stm_reserve_impl(STM_STREAM_KB3 *s, ULONG size, ULONG alignment, NT
             *st_out = ST_ACCESS_VIOLATION_KB3;
             return nullptr;
         }
-        if (hdr.Capacity > STM_MAX_STREAM_KB3 || hdr.Used > hdr.Capacity) {
+        if (hdr.Used > hdr.Capacity) {
             *st_out = ST_INVALID_PARAM_KB3;
             return nullptr;
         }
@@ -2630,7 +2559,6 @@ static void *stm_reserve_impl(STM_STREAM_KB3 *s, ULONG size, ULONG alignment, NT
     ULONG def_chunk = s->ChunkSize ? s->ChunkSize : STM_DEF_CHUNK_KB3;
     ULONG need_chunk = (ULONG)(pad + size);
     ULONG cap = std::max(def_chunk, need_chunk);
-    if (cap > STM_MAX_STREAM_KB3) cap = need_chunk;
     STM_CHUNK_KB3 *nc = stm_alloc_chunk(cap);
     if (!nc) {
         *st_out = ST_INSUFFICIENT_RES_KB3;
@@ -2658,8 +2586,8 @@ static WINAPI NTSTATUS tt_StmInitialize(STM_STREAM_KB3 *stream, void *flat_buf,
     if (flat_buf && flat_size > 0 && !tt_probe_write(flat_buf, flat_size)) return ST_ACCESS_VIOLATION_KB3;
     if (!flat_buf && flat_size > 0) return ST_INVALID_PARAM_KB3;
 
-    ULONG cs = chunk_size ? std::min(chunk_size, STM_MAX_CHUNK_KB3) : STM_DEF_CHUNK_KB3;
-    ULONG ms = max_size ? std::min(max_size, STM_MAX_STREAM_KB3) : STM_MAX_STREAM_KB3;
+    ULONG cs = chunk_size ? chunk_size : STM_DEF_CHUNK_KB3;
+    ULONG ms = max_size;
     STM_STREAM_KB3 init = {};
     init.Magic      = STM_MAGIC_KB3;
     init.TotalSize  = 0;
@@ -2693,8 +2621,7 @@ static WINAPI void *tt_StmAllocateFlat(STM_STREAM_KB3 *stream, ULONG size)
         tt_set_last_error(st == ST_ACCESS_VIOLATION_KB3 ? ERR_NOACCESS_KB3 : ERR_INVALID_PARAMETER_KB3);
         return nullptr;
     }
-    ULONG max_sz = (stream->MaxSize && stream->MaxSize <= STM_MAX_STREAM_KB3) ? stream->MaxSize : STM_MAX_STREAM_KB3;
-    if (size > max_sz) {
+    if (stream->MaxSize && size > stream->MaxSize) {
         tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
         return nullptr;
     }
@@ -2775,7 +2702,7 @@ static WINAPI NTSTATUS tt_StmCoalesceChunks(STM_STREAM_KB3 *stream, void *dest_b
 
     /* Internal coalesce into a single guest-heap FlatBuffer */
     if (!stream->Head) return ST_OK_KB3;
-    if (stream->TotalSize > STM_MAX_STREAM_KB3) return ST_BUFFER_OVERFLOW_KB3;
+    if (stream->MaxSize && stream->TotalSize > stream->MaxSize) return ST_BUFFER_OVERFLOW_KB3;
     size_t alloc_sz = stream->TotalSize ? (size_t)stream->TotalSize : 1u;
     void *flat = tt_heap_alloc(alloc_sz, true);
     if (!flat) return ST_INSUFFICIENT_RES_KB3;
@@ -2811,7 +2738,8 @@ static WINAPI NTSTATUS tt_StmReduceSize(STM_STREAM_KB3 *stream, ULONG new_size)
     STM_CHUNK_KB3 *cur = stream->Head;
     STM_CHUNK_KB3 *new_tail = nullptr;
     STM_CHUNK_KB3 *to_free = nullptr;
-    for (ULONG i = 0; cur && i < STM_MAX_WALK_KB3; i++) {
+    std::unordered_set<const void *> seen;
+    while (cur && seen.insert(cur).second) {
         STM_CHUNK_KB3 hdr = {};
         if (!tt_probe_read_val(cur, &hdr)) return ST_ACCESS_VIOLATION_KB3;
         if (keep == 0) {
@@ -2990,11 +2918,6 @@ static WINAPI LONG tt_QuirkIsEnabledForPackage4(HANDLE user_token, const WCHAR *
  * GROUP 5: Group Policy Internal (22 exports, userenv.h / gpapi ABI)
  * ========================================================================= */
 
-constexpr size_t MAX_GP_CRITSECS_KB3  = 256;
-constexpr size_t MAX_GP_NOTIFIES_KB3  = 256;
-constexpr size_t MAX_GP_SYNCSIDS_KB3  = 128;
-constexpr size_t MAX_GPO_FREE_WALK    = 256;
-
 struct GROUP_POLICY_OBJECTA_KB3 {
     DWORD  dwOptions;
     DWORD  dwVersion;
@@ -3050,10 +2973,9 @@ static pthread_cond_t g_gp_cs_cv = PTHREAD_COND_INITIALIZER;
 static uint64_t g_gp_owner[2] = { 0, 0 }; /* [0] = user, [1] = machine */
 static uint32_t g_gp_depth[2] = { 0, 0 };
 static std::vector<GpCritSecSlot> g_gp_critsecs;
-static std::vector<uint16_t> g_gp_critsecs_free;
+static std::vector<uint32_t> g_gp_critsecs_free;
 static std::vector<GpNotifyEntry> g_gp_notifies;
 static std::unordered_map<std::u16string, bool> g_gp_force_sync;
-static std::deque<std::u16string> g_gp_force_sync_order;
 
 static void signal_gp_events(bool machine)
 {
@@ -3114,8 +3036,9 @@ static WINAPI HANDLE tt_EnterCriticalPolicySectionInternal(BOOL machine)
     tt::ScopedLock lk(g_gp_mu);
     while (!(g_gp_depth[idx] == 0 || g_gp_owner[idx] == me))
         pthread_cond_wait(&g_gp_cs_cv, &g_gp_mu);
-    uint16_t slot = 0, gen = 0;
-    if (!alloc_slot_locked(g_gp_critsecs, g_gp_critsecs_free, MAX_GP_CRITSECS_KB3, slot, gen)) {
+    uint32_t slot = 0;
+    uint16_t gen = 0;
+    if (!alloc_slot_locked(g_gp_critsecs, g_gp_critsecs_free, slot, gen)) {
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
         return nullptr;
     }
@@ -3166,13 +3089,6 @@ static WINAPI DWORD tt_ForceSyncFgPolicyInternal(const WCHAR *user_sid)
         else key = fold_ascii_lower(key);
     }
     tt::ScopedLock lk(g_gp_mu);
-    if (g_gp_force_sync.find(key) == g_gp_force_sync.end()) {
-        if (g_gp_force_sync.size() >= MAX_GP_SYNCSIDS_KB3 && !g_gp_force_sync_order.empty()) {
-            g_gp_force_sync.erase(g_gp_force_sync_order.front());
-            g_gp_force_sync_order.pop_front();
-        }
-        g_gp_force_sync_order.push_back(key);
-    }
     g_gp_force_sync[key] = true;
     return ERROR_SUCCESS;
 }
@@ -3180,8 +3096,9 @@ static WINAPI DWORD tt_ForceSyncFgPolicyInternal(const WCHAR *user_sid)
 static WINAPI BOOL tt_FreeGPOListInternalA(void *gpo_list)
 {
     if (!gpo_list) return TRUE;
+    std::unordered_set<const void *> seen;
     GROUP_POLICY_OBJECTA_KB3 *cur = (GROUP_POLICY_OBJECTA_KB3 *)gpo_list;
-    for (size_t i = 0; cur && i < MAX_GPO_FREE_WALK; i++) {
+    while (cur && seen.insert(cur).second) {
         GROUP_POLICY_OBJECTA_KB3 node = {};
         if (!tt_probe_read_val(cur, &node)) {
             tt_set_last_error(ERR_NOACCESS_KB3);
@@ -3193,7 +3110,6 @@ static WINAPI BOOL tt_FreeGPOListInternalA(void *gpo_list)
         if (node.lpExtensions)  tt_heap_free_checked(node.lpExtensions);
         if (node.lpLink)        tt_heap_free_checked(node.lpLink);
         tt_heap_free_checked(cur);
-        if (node.pNext == cur) break;
         cur = node.pNext;
     }
     return TRUE;
@@ -3202,8 +3118,9 @@ static WINAPI BOOL tt_FreeGPOListInternalA(void *gpo_list)
 static WINAPI BOOL tt_FreeGPOListInternalW(void *gpo_list)
 {
     if (!gpo_list) return TRUE;
+    std::unordered_set<const void *> seen;
     GROUP_POLICY_OBJECTW_KB3 *cur = (GROUP_POLICY_OBJECTW_KB3 *)gpo_list;
-    for (size_t i = 0; cur && i < MAX_GPO_FREE_WALK; i++) {
+    while (cur && seen.insert(cur).second) {
         GROUP_POLICY_OBJECTW_KB3 node = {};
         if (!tt_probe_read_val(cur, &node)) {
             tt_set_last_error(ERR_NOACCESS_KB3);
@@ -3215,7 +3132,6 @@ static WINAPI BOOL tt_FreeGPOListInternalW(void *gpo_list)
         if (node.lpExtensions)  tt_heap_free_checked(node.lpExtensions);
         if (node.lpLink)        tt_heap_free_checked(node.lpLink);
         tt_heap_free_checked(cur);
-        if (node.pNext == cur) break;
         cur = node.pNext;
     }
     return TRUE;
@@ -3467,26 +3383,7 @@ static WINAPI BOOL tt_RegisterGPNotificationInternal(HANDLE event_handle, BOOL m
             ++it;
         }
         if (!updated) {
-            if (g_gp_notifies.size() >= MAX_GP_NOTIFIES_KB3) {
-                /* Prune closed or recycled event handles */
-                for (auto it = g_gp_notifies.begin(); it != g_gp_notifies.end(); ) {
-                    tt_object *live = tt_handle_get(it->ev, TT_OBJ_EVENT);
-                    if (live != it->obj) {
-                        if (live) to_release.push_back(live);
-                        if (it->obj) to_release.push_back(it->obj);
-                        it = g_gp_notifies.erase(it);
-                    } else {
-                        if (live) to_release.push_back(live);
-                        ++it;
-                    }
-                }
-            }
-            if (g_gp_notifies.size() >= MAX_GP_NOTIFIES_KB3) {
-                to_release.push_back(o);
-                ok = false;
-            } else {
-                g_gp_notifies.push_back({ event_handle, o, machine != FALSE });
-            }
+            g_gp_notifies.push_back({ event_handle, o, machine != FALSE });
         }
     }
     for (tt_object *r : to_release) tt_object_release(r);
@@ -3658,7 +3555,7 @@ namespace {
 
 using HRESULT_W705 = LONG;
 
-static bool st_read_wstr_w705(const WCHAR *s, std::u16string &out, size_t max_cch = 2048)
+static bool st_read_wstr_w705(const WCHAR *s, std::u16string &out, size_t max_cch = 32768)
 {
     return tt_read_guest_wstr(s, out, max_cch);
 }
