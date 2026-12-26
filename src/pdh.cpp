@@ -381,21 +381,17 @@ PDH_STATUS copy_multistr_out_w(const std::vector<std::string> &items, WCHAR *buf
 }
 
 /* ---- Local machine & time helpers ---- */
-std::string local_hostname()
-{
-    char h[256] = {};
-    if (gethostname(h, sizeof(h) - 1) == 0 && h[0]) return h;
-    return "LOCALHOST";
-}
-
 bool is_local_machine(const std::string &m)
 {
     if (m.empty()) return true;
     const char *p = m.c_str();
     if (p[0] == '\\' && p[1] == '\\') p += 2;
     if (!*p || !strcmp(p, ".") || !strcasecmp(p, "localhost")) return true;
-    std::string host = local_hostname();
-    return !strcasecmp(p, host.c_str());
+    std::string cn = tt_fp::computer_name();
+    if (!cn.empty() && !strcasecmp(p, cn.c_str())) return true;
+    std::string dn = tt_fp::dns_host_name();
+    if (!dn.empty() && !strcasecmp(p, dn.c_str())) return true;
+    return false;
 }
 
 LONGLONG now_filetime_100ns()
@@ -2703,20 +2699,30 @@ static WINAPI PDH_STATUS tt_PdhCollectQueryDataEx(void *hq, DWORD interval_sec, 
         } else {
             st = collect_query_locked(q, nullptr);
             if (st == PDH_CSTATUS_VALID_DATA_) {
-                old_ev = q->bg_event_obj;
-                q->bg_event_obj = ev_obj;
-                if (ev_obj) {
-                    __atomic_add_fetch(&ev_obj->refs, 1, __ATOMIC_RELAXED);
-                    imm_ev = ev_obj;
-                }
-                q->bg_interval_sec = interval_sec;
-                q->bg_gen++;
                 if (interval_sec > 0 && !q->has_bg) {
                     q->stop_bg = false;
-                    if (pthread_create(&q->bg_thread, nullptr, bg_collect_thread_fn, q) == 0)
+                    pthread_attr_t attr;
+                    pthread_attr_init(&attr);
+                    pthread_attr_setstacksize(&attr, 128 << 10);
+                    int rc = pthread_create(&q->bg_thread, &attr, bg_collect_thread_fn, q);
+                    pthread_attr_destroy(&attr);
+                    if (rc == 0) {
                         q->has_bg = true;
-                } else if (q->has_bg) {
-                    pthread_cond_signal(&q->bg_cond);
+                    } else {
+                        old_ev = ev_obj;
+                        st = (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+                    }
+                }
+                if (st == PDH_CSTATUS_VALID_DATA_) {
+                    old_ev = q->bg_event_obj;
+                    q->bg_event_obj = ev_obj;
+                    if (ev_obj) {
+                        __atomic_add_fetch(&ev_obj->refs, 1, __ATOMIC_RELAXED);
+                        imm_ev = ev_obj;
+                    }
+                    q->bg_interval_sec = interval_sec;
+                    q->bg_gen++;
+                    if (q->has_bg) pthread_cond_signal(&q->bg_cond);
                 }
             } else {
                 old_ev = ev_obj;

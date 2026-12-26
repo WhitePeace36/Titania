@@ -357,9 +357,16 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
     return assigned;
 }
 
+int refuse_null(uint64_t opt)
+{
+    if (opt & SCANF_NO_FLOAT) { errno = EINVAL; return EOF_; }
+    crt_refuse<CRT_SHARED>();
+    return EOF_;
+}
+
 template <class C> int scan_string(const C *s, size_t n, const C *fmt, const void *va, bool wide_fn, uint64_t opt, void *loc = nullptr)
 {
-    if (!s || !fmt) { errno = EINVAL; return EOF_; }
+    if (!s || !fmt) return refuse_null(opt);
     str_src<C> in{ s, n };
     args_cursor ap{ (const uint8_t *)va };
     return scan(in, fmt, ap, wide_fn, opt, loc);
@@ -367,7 +374,7 @@ template <class C> int scan_string(const C *s, size_t n, const C *fmt, const voi
 /* one lock for the whole scan, as the UCRT (bug: one for each character, so two threads got each other's digits) */
 template <class Src, class C> int scan_stream(void *f, const C *fmt, const void *va, bool wide_fn, uint64_t opt, void *loc)
 {
-    if (!f || !fmt) { errno = EINVAL; return EOF_; }
+    if (!f || !fmt) return refuse_null(opt);
     auto run = [&]() { Src in{ f }; args_cursor ap{ (const uint8_t *)va }; return scan(in, fmt, ap, wide_fn, opt, loc); };
     return tt_crt_with_stream(f, [](void *r) { return (*(decltype(run) *)r)(); }, &run);
 }
@@ -426,14 +433,14 @@ static CDECL int tt__wscanf_l(const WCHAR *fmt, void *loc, ...) { tt_va_list ap;
 static CDECL int tt__wscanf_s_l(const WCHAR *fmt, void *loc, ...) { tt_va_list ap; tt_va_start(ap, loc); int r = tt___stdio_common_vfwscanf(SCANF_LEGACY_WIDE | SCANF_SECURECRT | SCANF_MSVCRT, crt_stdin(), fmt, loc, (const void *)ap); tt_va_end(ap); return r; }
 static int scan_con(const char *fmt, const void *va, uint64_t opt, void *loc = nullptr)
 {
-    if (!fmt) { errno = EINVAL; return EOF_; }
+    if (!fmt) return refuse_null(opt);
     con_src in{};
     args_cursor ap{ (const uint8_t *)va };
     return scan(in, fmt, ap, false, opt, loc);
 }
 static int scan_wcon(const WCHAR *fmt, const void *va, uint64_t opt, void *loc = nullptr)
 {
-    if (!fmt) { errno = EINVAL; return EOF_; }
+    if (!fmt) return refuse_null(opt);
     wcon_src in{};
     args_cursor ap{ (const uint8_t *)va };
     return scan(in, fmt, ap, true, opt | SCANF_LEGACY_WIDE, loc);
@@ -453,7 +460,7 @@ static CDECL int tt___conio_common_vcscanf(uint64_t opt, const char *fmt, void *
 }
 static CDECL int tt___conio_common_vcwscanf(uint64_t opt, const WCHAR *fmt, void *loc, const void *va)
 {
-    if (!fmt) { errno = EINVAL; return EOF_; }
+    if (!fmt) return refuse_null(opt);
     wcon_src in{};
     args_cursor ap{ (const uint8_t *)va };
     return scan(in, fmt, ap, true, opt, loc);

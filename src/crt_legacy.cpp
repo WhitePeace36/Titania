@@ -316,13 +316,25 @@ void dbg_report_output(int report_type, const char *msg)
     if (mode & DBG_MODE_WNDW) tt_log("msvcrtd report(%d): %s", report_type, msg);
 }
 
+bool call_alloc_hook(int alloc_type, void *user_data, size_t size, int block_type,
+                     LONG req, const unsigned char *filename, int linenumber)
+{
+    crt_alloc_hook_t hook = __atomic_load_n(&dbg_alloc_hook, __ATOMIC_ACQUIRE);
+    if (!hook || !tt_code_callable((const void *)hook)) return true;
+    int ok = 1;
+    { tt::AppCall app; ok = hook(alloc_type, user_data, size, block_type, req, filename, linenumber); }
+    return ok != 0;
+}
+
 void dbg_report_emit(int report_type, const char *msg)
 {
     if (!msg) return;
     crt_report_hook_t hook = __atomic_load_n(&dbg_report_hook, __ATOMIC_ACQUIRE);
-    if (hook) {
+    if (hook && tt_code_callable((const void *)hook)) {
         int retval = 0;
-        if (hook(report_type, (char *)msg, &retval)) return;
+        int handled = 0;
+        { tt::AppCall app; handled = hook(report_type, (char *)msg, &retval); }
+        if (handled) return;
     }
     dbg_report_output(report_type, msg);
 }
@@ -381,8 +393,7 @@ void *dbg_malloc_impl(size_t size, int block_type, const char *filename, int lin
     LONG brk = __atomic_load_n(&crt_break_alloc, __ATOMIC_RELAXED);
     if (brk != -1 && req == brk) dbg_trigger_break();
 
-    crt_alloc_hook_t hook = __atomic_load_n(&dbg_alloc_hook, __ATOMIC_ACQUIRE);
-    if (hook && !hook(DBG_HOOK_ALLOC, nullptr, size, block_type, req, (const unsigned char *)filename, linenumber))
+    if (!call_alloc_hook(DBG_HOOK_ALLOC, nullptr, size, block_type, req, (const unsigned char *)filename, linenumber))
         return nullptr;
 
     void *p = tt_heap_alloc(size ? size : 1, false);
@@ -399,8 +410,7 @@ void *dbg_calloc_impl(size_t num, size_t size, int block_type, const char *filen
     LONG brk = __atomic_load_n(&crt_break_alloc, __ATOMIC_RELAXED);
     if (brk != -1 && req == brk) dbg_trigger_break();
 
-    crt_alloc_hook_t hook = __atomic_load_n(&dbg_alloc_hook, __ATOMIC_ACQUIRE);
-    if (hook && !hook(DBG_HOOK_ALLOC, nullptr, total, block_type, req, (const unsigned char *)filename, linenumber))
+    if (!call_alloc_hook(DBG_HOOK_ALLOC, nullptr, total, block_type, req, (const unsigned char *)filename, linenumber))
         return nullptr;
 
     void *p = tt_heap_alloc(total ? total : 1, true);
@@ -413,8 +423,7 @@ void *dbg_realloc_impl(void *user_data, size_t new_size, int block_type, const c
 {
     if (!user_data) return dbg_malloc_impl(new_size, block_type, filename, linenumber);
     if (new_size == 0) {
-        crt_alloc_hook_t hook = __atomic_load_n(&dbg_alloc_hook, __ATOMIC_ACQUIRE);
-        if (hook && !hook(DBG_HOOK_FREE, user_data, 0, block_type, 0, (const unsigned char *)filename, linenumber))
+        if (!call_alloc_hook(DBG_HOOK_FREE, user_data, 0, block_type, 0, (const unsigned char *)filename, linenumber))
             return nullptr;
         dbg_record_remove(user_data);
         tt_heap_free(user_data);
@@ -424,8 +433,7 @@ void *dbg_realloc_impl(void *user_data, size_t new_size, int block_type, const c
     LONG brk = __atomic_load_n(&crt_break_alloc, __ATOMIC_RELAXED);
     if (brk != -1 && req == brk) dbg_trigger_break();
 
-    crt_alloc_hook_t hook = __atomic_load_n(&dbg_alloc_hook, __ATOMIC_ACQUIRE);
-    if (hook && !hook(DBG_HOOK_REALLOC, user_data, new_size, block_type, req, (const unsigned char *)filename, linenumber))
+    if (!call_alloc_hook(DBG_HOOK_REALLOC, user_data, new_size, block_type, req, (const unsigned char *)filename, linenumber))
         return nullptr;
 
     /* Snapshot request_num before realloc so if user_data is relocated and reused by another thread
@@ -475,8 +483,7 @@ void *dbg_expand_impl(void *user_data, size_t new_size, int block_type, const ch
     LONG brk = __atomic_load_n(&crt_break_alloc, __ATOMIC_RELAXED);
     if (brk != -1 && req == brk) dbg_trigger_break();
 
-    crt_alloc_hook_t hook = __atomic_load_n(&dbg_alloc_hook, __ATOMIC_ACQUIRE);
-    if (hook && !hook(DBG_HOOK_REALLOC, user_data, new_size, block_type, req, (const unsigned char *)filename, linenumber))
+    if (!call_alloc_hook(DBG_HOOK_REALLOC, user_data, new_size, block_type, req, (const unsigned char *)filename, linenumber))
         return nullptr;
 
     size_t alloc_sz = new_size ? new_size : 1;
@@ -505,8 +512,7 @@ void *dbg_expand_impl(void *user_data, size_t new_size, int block_type, const ch
 void dbg_free_impl(void *user_data, int block_type)
 {
     if (!user_data) return;
-    crt_alloc_hook_t hook = __atomic_load_n(&dbg_alloc_hook, __ATOMIC_ACQUIRE);
-    if (hook && !hook(DBG_HOOK_FREE, user_data, 0, block_type, 0, nullptr, 0)) return;
+    if (!call_alloc_hook(DBG_HOOK_FREE, user_data, 0, block_type, 0, nullptr, 0)) return;
     dbg_record_remove(user_data);
     tt_heap_free(user_data);
 }
@@ -971,14 +977,10 @@ static CDECL void *tt__CrtSetReportFile(int report_type, void *report_file)
     return old;
 }
 
-static CDECL int tt__CrtDbgReportV(int report_type, const char *filename, int linenumber,
-                                   const char *module_name, const char *format, void *ap)
+[[gnu::noinline]] static void dbg_format_report(char *full, size_t full_sz, const char *filename,
+                                                int linenumber, const char *module_name,
+                                                const char *format, void *ap)
 {
-    if (report_type < 0 || report_type >= DBG_REPORT_ERRCNT) {
-        tt_crt_invalid_parameter();
-        errno = EINVAL;
-        return -1;
-    }
     char body[2048];
     body[0] = 0;
     if (format) {
@@ -988,20 +990,33 @@ static CDECL int tt__CrtDbgReportV(int report_type, const char *filename, int li
             body[(n >= 0 && (size_t)n < sizeof(body)) ? (size_t)n : (sizeof(body) - 1)] = 0;
         }
     }
-    char full[2560];
     bool has_mod = module_name && *module_name;
     if (filename && *filename)
-        snprintf(full, sizeof(full), "%s(%d) : %s%s%s", filename, linenumber,
+        snprintf(full, full_sz, "%s(%d) : %s%s%s", filename, linenumber,
                  has_mod ? module_name : "", has_mod ? ": " : "", body);
     else if (has_mod)
-        snprintf(full, sizeof(full), "%s: %s", module_name, body);
+        snprintf(full, full_sz, "%s: %s", module_name, body);
     else
-        snprintf(full, sizeof(full), "%s", body);
+        snprintf(full, full_sz, "%s", body);
+}
+
+static CDECL int tt__CrtDbgReportV(int report_type, const char *filename, int linenumber,
+                                   const char *module_name, const char *format, void *ap)
+{
+    if (report_type < 0 || report_type >= DBG_REPORT_ERRCNT) {
+        tt_crt_invalid_parameter();
+        errno = EINVAL;
+        return -1;
+    }
+    char full[2560];
+    dbg_format_report(full, sizeof(full), filename, linenumber, module_name, format, ap);
 
     crt_report_hook_t hook = __atomic_load_n(&dbg_report_hook, __ATOMIC_ACQUIRE);
-    if (hook) {
+    if (hook && tt_code_callable((const void *)hook)) {
         int retval = 0;
-        if (hook(report_type, full, &retval)) return retval;
+        int handled = 0;
+        { tt::AppCall app; handled = hook(report_type, full, &retval); }
+        if (handled) return retval;
     }
     dbg_report_output(report_type, full);
     return 0;
@@ -1235,6 +1250,7 @@ static CDECL void tt__CrtMemDumpAllObjectsSince(const crt_mem_state *state)
     }
     pthread_mutex_unlock(&dbg_heap_lock);
 
+    tt::UnwindUndo items_undo(items, free);
     crt_dump_client_t dump_fn = __atomic_load_n(&dbg_dump_client, __ATOMIC_ACQUIRE);
     for (size_t i = 0; i < n; i++) {
         const dump_item &it = items[i];
@@ -1251,9 +1267,13 @@ static CDECL void tt__CrtMemDumpAllObjectsSince(const crt_mem_state *state)
                      (long)it.rec.request_num, it.ptr, it.rec.size);
         }
         dbg_report_emit(DBG_REPORT_WARN, line);
-        if (dump_fn && dbg_block_bucket(it.rec.block_type) == DBG_CLIENT_BLOCK)
+        if (dump_fn && dbg_block_bucket(it.rec.block_type) == DBG_CLIENT_BLOCK &&
+            tt_code_callable((const void *)dump_fn)) {
+            tt::AppCall app;
             dump_fn(it.ptr, it.rec.size);
+        }
     }
+    items_undo.end();
     free(items);
 }
 

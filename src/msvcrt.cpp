@@ -259,9 +259,14 @@ static double crt_math_error(int type, const char *name, double arg1, double arg
 {
     ms_math_exception ex = { type, (char *)name, arg1, arg2, retval };
     matherr_fn fn = __atomic_load_n(&crt_matherr_func, __ATOMIC_ACQUIRE);
-    if (fn && fn(&ex)) {
-        errno = saved_errno;
-        return ex.retval;
+    bool callable = fn && tt_code_callable((const void *)fn);
+    if (callable) {
+        int handled = 0;
+        { tt::AppCall app; handled = fn(&ex); }
+        if (handled) {
+            errno = saved_errno;
+            return ex.retval;
+        }
     }
     switch (type) {
     case 1: /* _DOMAIN */ errno = EDOM; break;
@@ -269,7 +274,7 @@ static double crt_math_error(int type, const char *name, double arg1, double arg
     case 3: /* _OVERFLOW */ errno = ERANGE; break;
     /* _UNDERFLOW: reported to the handler only; x64 UCRT pow sets ERANGE when the program has no handler (Win11
      * 26100: pow(2, -1075) ERANGE; with a handler that returns 0 errno stays, Wine's ucrtbase misc.c) */
-    case 4: errno = underflow_erange && !fn ? ERANGE : saved_errno; break;
+    case 4: errno = underflow_erange && !callable ? ERANGE : saved_errno; break;
     default: break;
     }
     return ex.retval;
@@ -286,7 +291,10 @@ static CDECL void tt__amsg_exit(int n)
 {
     tt_log("CRT runtime error R60%02d\n", n);
     void (CDECL *fn)(int) = __atomic_load_n(&crt_aexit_rtn, __ATOMIC_ACQUIRE);
-    if (fn) fn(255);
+    if (fn && tt_code_callable((const void *)fn)) {
+        if (tt_code_is_titania((const void *)fn)) fn(255);
+        else { tt::AppCall app; fn(255); }
+    }
     tt_exit_process(255);
 }
 static CDECL char ***tt___p__environ(void) { if (!crt_environ) env_init(false); return &crt_environ; }   /* UCRT programs come here for every use of environ */

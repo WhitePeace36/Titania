@@ -35,6 +35,7 @@
  */
 #include "titania.h"
 #include "util/close_error.h"
+#include "util/guest_copy.h"
 #include <ctype.h>
 #include <string.h>
 #include <string>
@@ -282,10 +283,49 @@ fail:
     ofs->nErrCode = (WORD)tt_get_last_error();
     return HFILE_ERROR_;
 }
+static bool probe_copy_astr(const char *s, std::string &out)
+{
+    size_t n = 0;
+    if (!tt_safe_cstrnlen(s, 32768, &n) || n >= 32768) return false;
+    out.resize(n);
+    if (n && !tt_peek_copy(out.data(), s, n)) return false;
+    return true;
+}
+static bool probe_copy_wstr(const WCHAR *s, std::u16string &out)
+{
+    size_t n = 0;
+    if (!tt_safe_cwcsnlen(s, 32768, &n) || n >= 32768) return false;
+    out.resize(n);
+    if (n && !tt_peek_copy(out.data(), s, n * sizeof(WCHAR))) return false;
+    return true;
+}
 static WINAPI int tt_OpenFile(const char *name, OFSTRUCT_ *ofs, UINT mode)
 {
     if (!ofs) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return HFILE_ERROR_; }
-    return open_file(name ? wide_name(name) : std::u16string(), ofs, mode);
+    OFSTRUCT_ local_ofs{};
+    if (!tt_mem_writable(ofs, sizeof(*ofs)) || !tt_peek_copy(&local_ofs, ofs, sizeof local_ofs)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return HFILE_ERROR_;
+    }
+    std::u16string want;
+    if (name && !(mode & OF_REOPEN)) {
+        std::string s;
+        if (!probe_copy_astr(name, s)) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            local_ofs.nErrCode = 998;
+            (void)tt_poke_copy(ofs, &local_ofs, sizeof local_ofs);
+            return HFILE_ERROR_;
+        }
+        want = wide_name(s.c_str());
+    }
+    int r = open_file(std::move(want), &local_ofs, mode);
+    if (!tt_poke_copy(ofs, &local_ofs, sizeof local_ofs)) {
+        if (r != HFILE_ERROR_ && !(mode & (OF_PARSE | OF_DELETE | OF_EXIST)))
+            api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(H(r));
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return HFILE_ERROR_;
+    }
+    return r;
 }
 
 /* ------------------------------------------------------------------ LZ */
@@ -341,7 +381,7 @@ static WINAPI int tt_LZRead(int h, char *buf, int n)
     if (n < 0) return LZERROR_BADVALUE;
     if (n == 0) { LZLock g; return lz_read(h, nullptr, 0); }
     if (!buf || !tt_mem_writable(buf, (size_t)n)) return LZERROR_BADVALUE;
-    static constexpr int CHUNK = 8192;
+    static constexpr int CHUNK = 2048;
     char tmp[CHUNK];
     int total = 0;
     while (total < n) {
@@ -351,7 +391,7 @@ static WINAPI int tt_LZRead(int h, char *buf, int n)
         { LZLock g; r = lz_read(h, tmp, want); }
         if (r < 0) return total > 0 ? total : r;
         if (r > 0) {
-            memcpy(buf + total, tmp, (size_t)r);
+            if (!tt_poke_copy(buf + total, tmp, (size_t)r)) return LZERROR_BADVALUE;
             total += r;
         }
         if (r < want) break;
@@ -453,10 +493,26 @@ static std::u16string packed_name(std::u16string m)
 }
 static int lz_open(const std::u16string &fn, OFSTRUCT_ *ofs, WORD mode)
 {
-    BYTE cbytes = ofs->cBytes;
-    int fd = open_file(fn, ofs, mode);
-    if (fd == HFILE_ERROR_ && ofs->nErrCode == ERROR_FILE_NOT_FOUND_ && !(mode & OF_CREATE)) fd = open_file(packed_name(fn), ofs, mode);
-    if (fd == HFILE_ERROR_) { ofs->cBytes = cbytes; return LZERROR_BADINHANDLE; }
+    OFSTRUCT_ local_ofs{};
+    if (!tt_mem_writable(ofs, sizeof(*ofs)) || !tt_peek_copy(&local_ofs, ofs, sizeof local_ofs)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return LZERROR_BADINHANDLE;
+    }
+    BYTE cbytes = local_ofs.cBytes;
+    int fd = open_file(fn, &local_ofs, mode);
+    if (fd == HFILE_ERROR_ && local_ofs.nErrCode == ERROR_FILE_NOT_FOUND_ && !(mode & OF_CREATE))
+        fd = open_file(packed_name(fn), &local_ofs, mode);
+    if (fd == HFILE_ERROR_) {
+        local_ofs.cBytes = cbytes;
+        (void)tt_poke_copy(ofs, &local_ofs, sizeof local_ofs);
+        return LZERROR_BADINHANDLE;
+    }
+    if (!tt_poke_copy(ofs, &local_ofs, sizeof local_ofs)) {
+        if (!(mode & (OF_PARSE | OF_DELETE | OF_EXIST)))
+            api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(H(fd));
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return LZERROR_BADINHANDLE;
+    }
     if (mode & (OF_DELETE | OF_EXIST)) return 0;   /* (OpenFile: 1) */
     if ((mode & ~OF_SHARE_MASK) != OF_READ) return fd;
     int lz = tt_LZInit(fd);
@@ -465,12 +521,16 @@ static int lz_open(const std::u16string &fn, OFSTRUCT_ *ofs, WORD mode)
 static WINAPI int tt_LZOpenFileA(const char *fn, OFSTRUCT_ *ofs, WORD mode)
 {
     if (!fn || !ofs) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return LZERROR_BADINHANDLE; }
-    return lz_open(wide_name(fn), ofs, mode);
+    std::string s;
+    if (!probe_copy_astr(fn, s)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return LZERROR_BADINHANDLE; }
+    return lz_open(wide_name(s.c_str()), ofs, mode);
 }
 static WINAPI int tt_LZOpenFileW(const WCHAR *fn, OFSTRUCT_ *ofs, WORD mode)
 {
     if (!fn || !ofs) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return LZERROR_BADINHANDLE; }
-    return lz_open((const char16_t *)fn, ofs, mode);
+    std::u16string w;
+    if (!probe_copy_wstr(fn, w)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return LZERROR_BADINHANDLE; }
+    return lz_open(w, ofs, mode);
 }
 static void apply_expanded_char(std::u16string &name, char last)
 {
@@ -503,19 +563,36 @@ static int expanded_name(std::u16string &name)
 static WINAPI int tt_GetExpandedNameA(const char *in, char *out)
 {
     if (!in || !out) { tt_set_last_error(13 /* ERROR_INVALID_DATA */); return LZERROR_BADVALUE; }
-    std::u16string name = wide_name(in);
+    std::string s;
+    if (!probe_copy_astr(in, s) || !tt_mem_writable(out, 1)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return LZERROR_BADVALUE;
+    }
+    std::u16string name = wide_name(s.c_str());
     int r = expanded_name(name);
     if (r < 0) return r;
     tt::A8 a((const WCHAR *)name.c_str(), -1, tt_file_cp());
     if (!a) return LZERROR_GLOBALLOC;
-    memcpy(out, a.c_str(), strlen(a) + 1);
+    if (!tt_poke_copy(out, a.c_str(), strlen(a) + 1)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return LZERROR_BADVALUE;
+    }
     return r;
 }
 static WINAPI int tt_GetExpandedNameW(const WCHAR *in, WCHAR *out)
 {
     if (!in || !out) return LZERROR_BADVALUE;
-    std::u16string name((const char16_t *)in);
-    if (expanded_name(name) > 0) memcpy(out, name.c_str(), (name.size() + 1) * sizeof(WCHAR));
+    std::u16string name;
+    if (!probe_copy_wstr(in, name) || !tt_mem_writable(out, sizeof(WCHAR))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return LZERROR_BADVALUE;
+    }
+    if (expanded_name(name) > 0) {
+        if (!tt_poke_copy(out, name.c_str(), (name.size() + 1) * sizeof(WCHAR))) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return LZERROR_BADVALUE;
+        }
+    }
     return 0; /* Win NT/10/11 GetExpandedNameW returns 0 */
 }
 static WINAPI int tt_LZCreateFileW(const WCHAR *name, DWORD access, DWORD share, DWORD disp, WCHAR *out_name)
@@ -559,12 +636,11 @@ static WINAPI int tt_LZCreateFileW(const WCHAR *name, DWORD access, DWORD share,
         std::u16string exp = opened;
         if (packed_szdd) apply_expanded_char(exp, last);
         size_t bytes = (exp.size() + 1u) * sizeof(WCHAR);
-        if (!tt_mem_writable(out_name, bytes)) {
+        if (!tt_poke_copy(out_name, exp.c_str(), bytes)) {
             tt_LZClose(lz);
             tt_set_last_error(998 /* ERROR_NOACCESS */);
             return LZERROR_BADVALUE;
         }
-        memcpy(out_name, exp.c_str(), bytes);
     }
     return lz;
 }

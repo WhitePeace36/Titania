@@ -7,6 +7,7 @@
  * symbol functions forward to dbghelp.dll via src/loader.cpp.
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/handle_rights.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
@@ -1214,7 +1215,7 @@ static WINAPI BOOL tt_ImageGetDigestStream(HANDLE FileHandle, DWORD DigestLevel,
     uint64_t fsize = 0;
     if (!acquire_file_fd(FileHandle, false, st->ref, fd, fsize)) return FALSE;
 
-    if (!DigestFunction) return fail(ERROR_INVALID_PARAMETER);
+    if (!DigestFunction || !tt_code_callable((const void *)DigestFunction)) return fail(ERROR_INVALID_PARAMETER);
 
     PeInfo &pe = st->pe;
     if (!parse_pe_fd(fd, fsize, pe, true))
@@ -1905,6 +1906,8 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
         tt_set_last_nt_error((NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */);
         return FALSE;
     }
+    if (StatusRoutine && !tt_code_callable((const void *)StatusRoutine))
+        return fail(ERROR_INVALID_PARAMETER);
     if (!tt_mem_readable(ImageName, 1)) return FALSE;
     struct BindState {
         std::string img_name, dll_path, dll_name, resolved_dll, func_name;

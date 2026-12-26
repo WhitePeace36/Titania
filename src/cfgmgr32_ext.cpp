@@ -29,6 +29,7 @@
 #include "util/unwind_undo.h"
 #include "util/code_ptr.h"
 #include "util/ascii.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/sized_read.h"
@@ -3604,42 +3605,48 @@ static void WINAPI dq_worker_cb(void *tp_instance, void *data)
         tt::ScopedLock l(ctx->mu);
         ctx->worker_tid = tt_current() ? tt_current()->tid : 0;
     }
-    std::vector<OwnedDevObject> found;
-    collect_matching_objects(ctx->type, ctx->flags, ctx->req_keys, ctx->filters,
-                             ctx->has_restrict_ids ? &ctx->restrict_ids : nullptr, found);
+    {
+        auto *found = new (std::nothrow) std::vector<OwnedDevObject>();
+        struct FoundGuard { std::vector<OwnedDevObject> *p; ~FoundGuard() { delete p; } } found_guard{ found };
+        tt::UnwindUndo found_undo(found, [](void *p) { delete (std::vector<OwnedDevObject> *)p; }, true);
+        if (found) {
+            collect_matching_objects(ctx->type, ctx->flags, ctx->req_keys, ctx->filters,
+                                     ctx->has_restrict_ids ? &ctx->restrict_ids : nullptr, *found);
 
-    for (const auto &obj : found) {
-        {
-            tt::ScopedLock l(ctx->mu);
-            if (ctx->state == DQ_STATE_CLOSED) break;
-        }
-        const DEVPROPERTY_ *props = nullptr;
-        ULONG plen = 0;
-        {
-            tt::NoSuspend ns;
-            if (!materialize_props(obj.props, &props, &plen)) continue;
-            tt::ScopedLock l(ctx->mu);
-            ctx->active_props = props;
-            ctx->active_props_len = plen;
-        }
-        DEV_QUERY_RESULT_ACTION_DATA_ act{};
-        act.Action = DQ_ACTION_ADD;
-        act.Data.DeviceObject.ObjectType = obj.type;
-        act.Data.DeviceObject.pszObjectId = (const WCHAR *)obj.id.c_str();
-        act.Data.DeviceObject.cPropertyCount = plen;
-        act.Data.DeviceObject.pProperties = props;
-        if (tt_code_callable((const void *)ctx->callback)) {
-            tt::AppCall ac;
-            ctx->callback((HANDLE)ctx, ctx->user_data, &act);
-        }
-        {
-            tt::NoSuspend ns;
-            {
-                tt::ScopedLock l(ctx->mu);
-                ctx->active_props = nullptr;
-                ctx->active_props_len = 0;
+            for (const auto &obj : *found) {
+                {
+                    tt::ScopedLock l(ctx->mu);
+                    if (ctx->state == DQ_STATE_CLOSED) break;
+                }
+                const DEVPROPERTY_ *props = nullptr;
+                ULONG plen = 0;
+                {
+                    tt::NoSuspend ns;
+                    if (!materialize_props(obj.props, &props, &plen)) continue;
+                    tt::ScopedLock l(ctx->mu);
+                    ctx->active_props = props;
+                    ctx->active_props_len = plen;
+                }
+                DEV_QUERY_RESULT_ACTION_DATA_ act{};
+                act.Action = DQ_ACTION_ADD;
+                act.Data.DeviceObject.ObjectType = obj.type;
+                act.Data.DeviceObject.pszObjectId = (const WCHAR *)obj.id.c_str();
+                act.Data.DeviceObject.cPropertyCount = plen;
+                act.Data.DeviceObject.pProperties = props;
+                if (tt_code_callable((const void *)ctx->callback)) {
+                    tt::AppCall ac;
+                    ctx->callback((HANDLE)ctx, ctx->user_data, &act);
+                }
+                {
+                    tt::NoSuspend ns;
+                    {
+                        tt::ScopedLock l(ctx->mu);
+                        ctx->active_props = nullptr;
+                        ctx->active_props_len = 0;
+                    }
+                    free_materialized_props(plen, props);
+                }
             }
-            free_materialized_props(plen, props);
         }
     }
 
@@ -3883,39 +3890,53 @@ static WINAPI HRESULT tt_SwDeviceCreate(const WCHAR *enumerator, const WCHAR *pa
 {
     if (!out_handle || !tt_mem_writable(out_handle, sizeof(*out_handle))) return E_INVALIDARG;
     *out_handle = nullptr;
-    std::u16string en, par;
-    if (!enumerator || !probe_read_wstr(enumerator, 256, en) || en.empty()) return E_INVALIDARG;
-    if (!parent_id || !probe_read_wstr(parent_id, 512, par) || par.empty()) return E_INVALIDARG;
-    if (!create_info || !tt_mem_readable(create_info, sizeof(ULONG))) return E_INVALIDARG;
-    if (callback && !tt_code_callable(callback)) return E_INVALIDARG;
-    std::vector<StoredDevProp> staged;
-    if (!stage_dev_props_from_guest(prop_count, props, staged)) return E_INVALIDARG;
-
-    SwDeviceEntry e;
-    e.enumerator = en;
     HANDLE h = nullptr;
+    std::u16string *inst_box = nullptr;
     {
-        tt::ScopedLock l(g_sw_lock);
-        h = (HANDLE)(g_sw_next++);
-        char suffix[32];
-        snprintf(suffix, sizeof suffix, "%u", (unsigned)(g_sw_seq++));
-        e.instance_id = u"SWD\\" + en + u"\\TT_";
-        for (const char *p = suffix; *p; p++) e.instance_id.push_back((char16_t)(unsigned char)*p);
-        g_sw_devices[h] = e;
-    }
-    if (!staged.empty()) {
-        std::u16string id_low = u16_lower_ascii(e.instance_id);
-        tt::ScopedLock l(g_dq_lock);
-        for (const auto &sp : staged) {
-            set_custom_prop_locked(3 /* DevObjectTypeDevice */, id_low, sp.key, sp.store, sp.locale, sp.type,
-                                   sp.data.empty() ? nullptr : sp.data.data(), (ULONG)sp.data.size());
+        std::u16string en, par;
+        if (!enumerator || !probe_read_wstr(enumerator, 256, en) || en.empty()) return E_INVALIDARG;
+        if (!parent_id || !probe_read_wstr(parent_id, 512, par) || par.empty()) return E_INVALIDARG;
+        if (!create_info || !tt_mem_readable(create_info, sizeof(ULONG))) return E_INVALIDARG;
+        if (callback && !tt_code_callable(callback)) return E_INVALIDARG;
+        std::vector<StoredDevProp> staged;
+        if (!stage_dev_props_from_guest(prop_count, props, staged)) return E_INVALIDARG;
+
+        if (callback) {
+            inst_box = new (std::nothrow) std::u16string();
+            if (!inst_box) return E_OUTOFMEMORY;
         }
+        SwDeviceEntry e;
+        e.enumerator = std::move(en);
+        {
+            tt::ScopedLock l(g_sw_lock);
+            h = (HANDLE)(g_sw_next++);
+            char suffix[32];
+            snprintf(suffix, sizeof suffix, "%u", (unsigned)(g_sw_seq++));
+            e.instance_id = u"SWD\\" + e.enumerator + u"\\TT_";
+            for (const char *p = suffix; *p; p++) e.instance_id.push_back((char16_t)(unsigned char)*p);
+            g_sw_devices[h] = e;
+        }
+        if (!staged.empty()) {
+            std::u16string id_low = u16_lower_ascii(e.instance_id);
+            tt::ScopedLock l(g_dq_lock);
+            for (const auto &sp : staged) {
+                set_custom_prop_locked(3 /* DevObjectTypeDevice */, id_low, sp.key, sp.store, sp.locale, sp.type,
+                                       sp.data.empty() ? nullptr : sp.data.data(), (ULONG)sp.data.size());
+            }
+        }
+        if (inst_box) *inst_box = std::move(e.instance_id);
     }
-    *out_handle = h;
+    struct InstGuard { std::u16string *p; ~InstGuard() { delete p; } } inst_guard{ inst_box };
+    if (!tt_poke(out_handle, h)) {
+        tt::ScopedLock l(g_sw_lock);
+        g_sw_devices.erase(h);
+        return E_INVALIDARG;
+    }
     if (callback && tt_code_callable(callback)) {
+        tt::UnwindUndo undo(inst_box, [](void *p) { delete (std::u16string *)p; });
         typedef void (WINAPI *sw_cb_t)(HANDLE, HRESULT, void *, const WCHAR *);
         tt::AppCall ac;
-        ((sw_cb_t)callback)(h, S_OK, context, (const WCHAR *)e.instance_id.c_str());
+        ((sw_cb_t)callback)(h, S_OK, context, (const WCHAR *)inst_box->c_str());
     }
     return S_OK;
 }

@@ -7304,7 +7304,7 @@ static DWORD map_and_sum(const char *unix_path, DWORD *header_sum, DWORD *check_
         return 1;
     }
     /* Stream via read() so concurrent disk truncation never causes SIGBUS and large files need no huge allocation */
-    uint8_t buf[16384], dos[0x40] = {}, pe_sig[4] = {}, cs_raw[4] = {};
+    uint8_t buf[2048], dos[0x40] = {}, pe_sig[4] = {}, cs_raw[4] = {};
     uint64_t pe_off = 0, cs_off = 0, off = 0;
     bool have_dos = false, want_pe = false;
     uint32_t sig_mask = 0, cs_mask = 0, sum = 0;

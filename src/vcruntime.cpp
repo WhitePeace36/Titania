@@ -11,7 +11,9 @@
  */
 #include "titania.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/peek_len.h"
+#include "util/unwind_undo.h"
 #ifdef __x86_64__
 #include "cxx_throw.h"
 #endif
@@ -1495,14 +1497,26 @@ static CDECL char *tt___unDNameEx(char *buf, const char *mangled, int len, void 
     (void)freef; (void)getparam;
     if (!mangled) return nullptr;
     if (mangled[0] == '?' && mangled[1] == '\0') return nullptr;
-    std::string n = undecorate_symbol(mangled, flags);
     if (!buf) {
-        if (!alloc) return nullptr;
-        buf = (char *)alloc(n.size() + 1);
+        if (!alloc || !tt_code_callable((const void *)alloc)) return nullptr;
+        auto *box = new (std::nothrow) std::string(undecorate_symbol(mangled, flags));
+        if (!box) return nullptr;
+        struct BoxGuard { std::string *p; ~BoxGuard() { delete p; } } guard{ box };
+        {
+            tt::UnwindUndo undo(box, [](void *p) { delete (std::string *)p; });
+            if (tt_code_is_titania((const void *)alloc)) {
+                buf = (char *)alloc(box->size() + 1);
+            } else {
+                tt::AppCall app;
+                buf = (char *)alloc(box->size() + 1);
+            }
+        }
         if (!buf) return nullptr;
-        len = (int)n.size() + 1;
+        if (!tt_poke_copy(buf, box->c_str(), box->size() + 1)) return nullptr;
+        return buf;
     }
     if (len <= 0) return nullptr;
+    std::string n = undecorate_symbol(mangled, flags);
     snprintf(buf, (size_t)len, "%s", n.c_str());
     return buf;
 }

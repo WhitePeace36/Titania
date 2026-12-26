@@ -102,18 +102,27 @@ struct Model {
 
 /* ---- adaptive canonical Huffman codes ---- */
 
+struct HuffScratch {
+    uint32_t key[MAX_OFF];
+    uint32_t w[MAX_OFF];
+    uint16_t parent[MAX_OFF];
+    uint8_t depth[MAX_OFF];
+};
+
 struct Huff {
     unsigned n = 0, rebuild_freq = 0, until = 0;
+    HuffScratch *sc = nullptr;
     uint32_t freq[MAX_OFF];
     uint8_t len[MAX_OFF];
     uint16_t code[MAX_OFF];
     uint16_t count[MAX_CW + 1];            /* codewords per length */
     uint16_t sorted[MAX_OFF];              /* symbols by (length, symbol) */
 
-    void init(unsigned nsyms, unsigned freq_period)
+    void init(unsigned nsyms, unsigned freq_period, HuffScratch *scratch)
     {
         n = nsyms;
         rebuild_freq = freq_period;
+        sc = scratch;
         for (unsigned s = 0; s < n; s++) freq[s] = 1;
         build();
     }
@@ -143,12 +152,12 @@ void Huff::build()
     }
     /* leaves by (frequency, symbol); every frequency is >= 1, so every symbol takes part */
     /* frequencies stay far below 2^22: at most a rebuild period plus the halved remainder */
-    uint32_t key[MAX_OFF];
+    uint32_t *key = sc->key;
     for (unsigned s = 0; s < n; s++) key[s] = (freq[s] << 10) | s;
     std::sort(key, key + n);
     /* two-queue Huffman tree (leaves before internal nodes on equal weight), internal nodes only */
-    uint32_t w[MAX_OFF];
-    uint16_t parent[MAX_OFF];
+    uint32_t *w = sc->w;
+    uint16_t *parent = sc->parent;
     unsigned i = 0, b = 0;
     for (unsigned e = 0; e < n - 1; e++) {
         uint32_t sum = 0;
@@ -160,7 +169,7 @@ void Huff::build()
     }
     /* codeword counts per length from internal-node depths (root = n - 2), capped at 15 bits */
     unsigned cnt[MAX_CW + 2] = {};
-    uint8_t depth[MAX_OFF];
+    uint8_t *depth = sc->depth;
     cnt[1] = 2;
     depth[n - 2] = 0;
     for (int node = (int)n - 3; node >= 0; node--) {
@@ -189,15 +198,16 @@ void Huff::build()
 }
 
 struct Codes {
+    HuffScratch scratch;
     Huff lit, lz_off, length, delta_off, power;
     explicit Codes(size_t block)
     {
         unsigned off_syms = num_offset_slots(block);
-        lit.init(NUM_LIT, 1024);
-        lz_off.init(off_syms, 1024);
-        length.init(NUM_LEN, 512);
-        delta_off.init(off_syms, 1024);
-        power.init(NUM_POW, 512);
+        lit.init(NUM_LIT, 1024, &scratch);
+        lz_off.init(off_syms, 1024, &scratch);
+        length.init(NUM_LEN, 512, &scratch);
+        delta_off.init(off_syms, 1024, &scratch);
+        power.init(NUM_POW, 512, &scratch);
     }
 };
 

@@ -11,6 +11,7 @@
 #include "util/file_save.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include "util/win_path.h"
 #include <fcntl.h>
@@ -2710,7 +2711,7 @@ BOOL create_comp_obj(DWORD algorithm, COMPRESS_ALLOCATION_ROUTINES_ *routines, v
         }
     }
 
-    std::shared_ptr<CompObj> obj(new (std::nothrow) CompObj());
+    auto obj = tt::try_make_shared<CompObj>();
     if (!obj) {
         if (scratch && ffn && tt_code_callable((const void *)ffn)) {
             tt::AppCall ac;

@@ -702,12 +702,35 @@ static CDECL int tt___FrameUnwindFilter(EXCEPTION_POINTERS *ep)
 }
 static CDECL void *tt___GetPlatformExceptionInfo(int *bad_alloc)
 {
-    if (bad_alloc) *bad_alloc = 0;
+    if (bad_alloc && !tt_poke(bad_alloc, 0)) return NULL;
     EXCEPTION_RECORD *cur_rec = current_rec();
-    if (!cur_rec || !bad_alloc || !is_cxx(cur_rec) || !cur_rec->ExceptionInformation[2]) return NULL;
-    const cxx_exception_type *t = (const cxx_exception_type *)cur_rec->ExceptionInformation[2];
-    for (UINT i = 0; i < t->type_info_table->count; i++)
-        if (!strcmp(t->type_info_table->info[i]->type_info->mangled, ".?AVbad_alloc@std@@")) *bad_alloc = 1;
+    EXCEPTION_RECORD rec = {};
+    if (!cur_rec || !bad_alloc || !tt_peek_copy(&rec, cur_rec, sizeof rec) ||
+        !is_cxx(&rec) || !rec.ExceptionInformation[2])
+        return NULL;
+    cxx_exception_type ev = {};
+    if (!tt_peek_copy(&ev, (const void *)rec.ExceptionInformation[2], sizeof ev) || !ev.type_info_table)
+        return NULL;
+    UINT count = 0;
+    if (!tt_peek_copy(&count, &ev.type_info_table->count, sizeof count) || count > 4096)
+        return NULL;
+    static constexpr char kBadAlloc[] = ".?AVbad_alloc@std@@";
+    for (UINT i = 0; i < count; i++) {
+        const cxx_type_info *ti = NULL;
+        if (!tt_peek_copy(&ti, &ev.type_info_table->info[i], sizeof ti) || !ti) continue;
+        cxx_type_info tv = {};
+        if (!tt_peek_copy(&tv, ti, sizeof tv) || !tv.type_info) continue;
+        size_t mlen = 0;
+        if (tt_safe_cstrnlen(tv.type_info->mangled, sizeof(kBadAlloc), &mlen) &&
+            mlen == sizeof(kBadAlloc) - 1) {
+            char buf[sizeof(kBadAlloc)];
+            if (tt_peek_copy(buf, tv.type_info->mangled, sizeof(kBadAlloc)) &&
+                memcmp(buf, kBadAlloc, sizeof(kBadAlloc)) == 0) {
+                (void)tt_poke(bad_alloc, 1);
+                break;
+            }
+        }
+    }
     return NULL;
 }
 /* longjmp out of frames with C++ objects or __finally blocks (bug: longjmp only dropped the registration

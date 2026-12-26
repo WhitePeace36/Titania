@@ -7197,6 +7197,7 @@ run "test_h16c_aud_1440 (Hunt-16 P2A Gaming Audio: H16C-1/3/5/6/7/8/9/10/11/12/1
 run "test_h16b_d2d_1440 (Hunt-16 P1B D2D1/DComp/D3D10/D3DCompiler: H16B-3..6/8/9/11/12 ComPin, UnwindUndo, tt_poke, StateBlockMask, SetConstantBuffer, Curve COW, rounded-rect clamp)" "TEST_H16B_D2D_1440 OK" env -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16b_d2d_1440.exe
 run "test_h16c_med_1440 (Hunt-16 P2A Media: mfdxgi/mfreader/dshow/qedit SelfPin, tt_mf_d3d11_write map probe/unmap, mfav/ComRef/dshow/qedit COM probes & AppCall, post-AppCall writes)" "TEST_H16C_MED_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16c_med_1440.exe
 run "test_h16c_med_1440 wav_stack (Hunt-16 P2A H16C-1: WavSourceReader::open stack frame < 4 KiB guard page)" "TEST_H16C_MED_1440 WAV_STACK OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_FFMPEG=0 prlimit --core=1 ../titania test_h16c_med_1440.exe wav_stack
+run "test_h16j_crt_1440 (Hunt-16 P4D CRT/DbgHelp/WinUSB/Cabinet/LZ/PowrProf/CfgMgr32/PDH/Spawn: H16J-1/3..12/14/15 + SIB-H16SA-13)" "TEST_H16J_CRT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16j_crt_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

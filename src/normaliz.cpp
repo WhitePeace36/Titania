@@ -36,7 +36,6 @@ static const UNormalizer2 *form_instance(int form)
     return U_SUCCESS(e) ? inst : nullptr;
 }
 static bool ascii(const WCHAR *s, int n) { for (int i = 0; i < n; i++) if (s[i] >= 0x80) return false; return true; }
-static int str_len(const WCHAR *s, int n) { return n < 0 ? (int)tt_wcslen(s) : n; }
 
 /* the size a query returns: Windows does not normalize to find out, it estimates (three code units per
  * source unit for C/D, eighteen for KC/KD; above 64, max(64, n + n/8)) -- programs allocate that much */
@@ -133,9 +132,23 @@ static int normalize(int form, const WCHAR *src, int n, WCHAR *dst, int dstlen, 
 static WINAPI int tt_NormalizeString(int form, const WCHAR *src, int srclen, WCHAR *dst, int dstlen)
 {
     if (!valid_form(form) || !src || srclen < -1 || dstlen < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
-    int n = srclen < 0 ? (int)tt_wcslen(src) + 1 : srclen;
+    int n = 0;
+    if (srclen < 0) {
+        size_t slen = 0;
+        if (!tt_safe_cwcsnlen(src, (size_t)INT_MAX, &slen)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+        if (slen >= (size_t)INT_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+        n = (int)slen + 1;
+    } else {
+        n = srclen;
+        if (n > 0) {
+            if ((size_t)n > SIZE_MAX / sizeof(WCHAR)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+            if (!tt_mem_readable(src, (size_t)n * sizeof(WCHAR))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+        }
+    }
     if (!n) { tt_set_last_error(0); return 0; }
     if (!dstlen || !dst) { tt_set_last_error(0); return estimate(form, n); }
+    if ((size_t)dstlen > SIZE_MAX / sizeof(WCHAR)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    if (!tt_mem_writable(dst, (size_t)dstlen * sizeof(WCHAR))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
     DWORD err;
     int out = normalize(form, src, n, dst, dstlen, &err, srclen < 0);
     if (err) { tt_set_last_error(err); return -out; }
@@ -180,7 +193,19 @@ static WINAPI NTSTATUS tt_RtlNormalizeString(ULONG form, const WCHAR *src, int s
 static WINAPI BOOL tt_IsNormalizedString(int form, const WCHAR *src, int srclen)
 {
     if (!src || srclen < -1 || !valid_form(form)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    int n = str_len(src, srclen);
+    int n = 0;
+    if (srclen < 0) {
+        size_t slen = 0;
+        if (!tt_safe_cwcsnlen(src, (size_t)INT_MAX, &slen)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        if (slen >= (size_t)INT_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        n = (int)slen;
+    } else {
+        n = srclen;
+        if (n > 0) {
+            if ((size_t)n > SIZE_MAX / sizeof(WCHAR)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+            if (!tt_mem_readable(src, (size_t)n * sizeof(WCHAR))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        }
+    }
     if (ascii(src, n)) return TRUE;
     for (int i = 0; i < n; i++) {
         if (src[i] >= 0xD800 && src[i] < 0xDC00) {

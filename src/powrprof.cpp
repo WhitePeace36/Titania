@@ -23,6 +23,7 @@
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/k32_alloc.h"
+#include "util/unwind_undo.h"
 #include "com.h"
 #include <dirent.h>
 #include <unistd.h>
@@ -438,7 +439,8 @@ struct PwrExtState {
 };
 static PwrExtState &pwr_ext()
 {
-    static PwrExtState *s = new PwrExtState();
+    alignas(PwrExtState) static unsigned char buf[sizeof(PwrExtState)];
+    static PwrExtState *s = new (buf) PwrExtState();
     return *s;
 }
 static inline bool pwr_peek_guid(const GUID *g, GUID *out)
@@ -985,22 +987,29 @@ static WINAPI BOOLEAN tt_WriteProcessorPwrScheme(UINT uiID, MACHINE_PROCESSOR_PO
 static WINAPI BOOLEAN tt_EnumPwrSchemes(PWRSCHEMESENUMPROC_ lpfn, LPARAM lParam)
 {
     if (!lpfn || !tt_code_callable((const void *)lpfn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::vector<LegacyScheme> snapshot;
+    struct EnumSchemesBox {
+        std::vector<LegacyScheme> snapshot;
+        std::vector<WCHAR> name, desc;
+    };
+    auto *box = new (std::nothrow) EnumSchemesBox();
+    if (!box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    struct BoxGuard { EnumSchemesBox *p; ~BoxGuard() { delete p; } } guard{ box };
+    tt::UnwindUndo undo(box, [](void *p) { delete (EnumSchemesBox *)p; });
     {
         tt::ScopedLock lk(g_pwr_lock);
         init_power_state_locked();
-        for (const auto &kv : g_legacy_schemes) snapshot.push_back(kv.second);
+        for (const auto &kv : g_legacy_schemes) box->snapshot.push_back(kv.second);
     }
-    for (auto &s : snapshot) {
-        std::vector<WCHAR> name(s.name.begin(), s.name.end()); name.push_back(0);
-        std::vector<WCHAR> desc(s.desc.begin(), s.desc.end()); desc.push_back(0);
+    for (auto &s : box->snapshot) {
+        box->name.assign(s.name.begin(), s.name.end()); box->name.push_back(0);
+        box->desc.assign(s.desc.begin(), s.desc.end()); box->desc.push_back(0);
         POWER_POLICY_ pol = s.policy;
         BOOLEAN cont;
         if (!tt_code_callable((const void *)lpfn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         {
             tt::AppCall app;
-            cont = lpfn(s.id, (DWORD)(name.size() * sizeof(WCHAR)), name.data(),
-                        (DWORD)(desc.size() * sizeof(WCHAR)), desc.data(), &pol, lParam);
+            cont = lpfn(s.id, (DWORD)(box->name.size() * sizeof(WCHAR)), box->name.data(),
+                        (DWORD)(box->desc.size() * sizeof(WCHAR)), box->desc.data(), &pol, lParam);
         }
         if (!cont) break;
     }
@@ -1226,15 +1235,15 @@ static WINAPI DWORD tt_PowerUnregisterSuspendResumeNotification(HANDLE h)
 
 static WINAPI DWORD tt_PowerSettingRegisterNotification(const GUID *setting, DWORD flags, HANDLE recipient, HANDLE *reg_handle)
 {
-    if (!setting || !tt_mem_readable(setting, sizeof(*setting)) || !recipient || !reg_handle ||
+    GUID g{};
+    if (!setting || !tt_peek_copy(&g, setting, sizeof g) || !recipient || !reg_handle ||
         !tt_mem_writable(reg_handle, sizeof(*reg_handle)) || flags > 2)
         return ERROR_INVALID_PARAMETER;
     if (flags == 1 /* DEVICE_NOTIFY_SERVICE_HANDLE */)
         return 1083u /* ERROR_SERVICE_NOT_IN_EXE */;
     tt_power_subscribe sub = {};
     if (flags == 2 /* DEVICE_NOTIFY_CALLBACK */) {
-        if (!tt_mem_readable(recipient, sizeof sub)) return ERROR_INVALID_PARAMETER;
-        memcpy(&sub, recipient, sizeof sub);
+        if (!tt_peek_copy(&sub, recipient, sizeof sub)) return ERROR_INVALID_PARAMETER;
         if (!sub.cb || !tt_code_callable((const void *)sub.cb)) return ERROR_INVALID_PARAMETER;
     }
     auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 2, tt_power_new_id() };
@@ -1244,8 +1253,16 @@ static WINAPI DWORD tt_PowerSettingRegisterNotification(const GUID *setting, DWO
         g_live_pwr_notify.insert(e);
     }
     const uint32_t id = e->listener;
-    *reg_handle = (HANDLE)e;   /* (`e` is not used from here on, as above) */
-    if (flags == 2) tt_power_listen(id, setting, nullptr, nullptr, &sub);
+    if (!tt_poke(reg_handle, (HANDLE)e)) {
+        {
+            tt::ScopedLock lk(g_pwr_lock);
+            g_live_pwr_notify.erase(e);
+        }
+        tt::kill_magic(e->magic);
+        delete e;
+        return ERROR_INVALID_PARAMETER;
+    }
+    if (flags == 2) tt_power_listen(id, &g, nullptr, nullptr, &sub);
     return ERROR_SUCCESS;
 }
 

@@ -162,7 +162,7 @@ constexpr DWORD STILL_ACTIVE_ = 259;
 namespace {
 typedef std::u16string ws;
 ws W(const WCHAR *s) { return s ? ws((const char16_t *)s) : ws(); }
-ws Wu(const char *s) { WCHAR *w = tt_u2w(s, -1); ws r((const char16_t *)w); free(w); return r; }
+ws Wu(const char *s) { WCHAR *w = tt_u2w(s, -1); if (!w) return ws(); ws r((const char16_t *)w); free(w); return r; }
 long futex(uint32_t *a, int op, uint32_t v, const struct timespec *ts = NULL) { return syscall(SYS_futex, a, op, v, ts, NULL, 0); }   /* shared (not PRIVATE): crosses processes */
 int pidfd_open(pid_t pid) { return (int)syscall(SYS_pidfd_open, pid, 0); }
 int pidfd_kill(int fd, int sig) { return (int)syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0); }
@@ -2450,9 +2450,10 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
      * symlinks, matching tt_unix_to_win) before tt_anticheat_launcher, eos_bootstrapper auto-cwd,
      * and posix_spawn_file_actions_addchdir_np(&fa, opt.cwd) so a child chdir never breaks exec. */
     if (!opt.exe.empty() && opt.exe[0] != '/') {
-        char cwd[PATH_MAX];
-        if (getcwd(cwd, sizeof cwd)) {
+        char *cwd = getcwd(NULL, 0);
+        if (cwd) {
             std::string base = cwd;
+            free(cwd);
             if (base.empty() || base.back() != '/') base += '/';
             opt.exe = base + opt.exe;
         }
@@ -2480,8 +2481,8 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
         static const char16_t var[] = u"PROTON_ORIG_LAUNCHER_NAME=";
         static const char16_t host_var[] = u"TITANIA_ORIG_LAUNCHER_HOST=";
         extern bool tt_in_belauncher;
-        char sb[PATH_MAX];
-        std::string stub = tt_prefix_path(sb, sizeof sb, NULL, "drive_c/windows/system32/belauncher.exe");
+        std::string sb(PATH_MAX, '\0');
+        std::string stub = tt_prefix_path(sb.data(), sb.size(), NULL, "drive_c/windows/system32/belauncher.exe");
         char *orig = tt_in_belauncher ? NULL : tt_unix_to_win(opt.exe.c_str());
         extern bool tt_belauncher_install(const char *prefix);   /* builtin_programs.cpp: the stub, only here */
         if (orig) tt_belauncher_install(tt_prefix);   /* its result is not the condition: another thread may be writing it */
@@ -2996,7 +2997,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
         envp.push_back(spawn_exe_env);
     }
     envp.push_back(NULL);
-    char self[PATH_MAX];
+    std::string self_buf(PATH_MAX, '\0');
     char arg0[] = "titania";
     char *argv[] = { arg0, (char *)opt.exe.c_str(), NULL };
     pid_t pid;
@@ -3018,7 +3019,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     }
     pthread_mutex_lock(&child_il_lock);
     const uint64_t created = spawn_times(sh)->created = tt_now_ft100();
-    int r = posix_spawn(&pid, tt_runtime_exec(self), &fa, use_sattr ? &sattr : NULL, argv, envp.data());
+    int r = posix_spawn(&pid, tt_runtime_exec(self_buf.data()), &fa, use_sattr ? &sattr : NULL, argv, envp.data());
     if (!r) child_il_record_locked(pid, child_il);
     pthread_mutex_unlock(&child_il_lock);
     if (use_sattr) posix_spawnattr_destroy(&sattr);

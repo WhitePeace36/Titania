@@ -15302,3 +15302,21 @@ src/mf_dxva_ifaces.h                 ^test_h16c_med_1440\b
 src/dshow_base.cpp                   ^test_h16c_med_1440\b
 src/qedit.cpp                        ^test_h16c_med_1440\b
 tests/test_h16c_med_1440.c           ^test_h16c_med_1440\b
+# test_h16j_crt_1440: Hunt-16 P4D CRT/DbgHelp/WinUSB/Cabinet/LZ/PowrProf/CfgMgr32/PDH/Spawn + SIB-H16SA-13
+src/cabinet.cpp                      ^test_h16j_crt_1440\b
+src/winusb.cpp                       ^test_h16j_crt_1440\b
+src/crt_legacy.cpp                   ^test_h16j_crt_1440\b
+src/vcruntime.cpp                    ^test_h16j_crt_1440\b
+src/msvcrt.cpp                       ^test_h16j_crt_1440\b
+src/msvcrt_scanf.cpp                 ^test_h16j_crt_1440\b
+src/msvcrt_eh32.cpp                  ^test_h16j_crt_1440\b
+src/lzexpand.cpp                     ^test_h16j_crt_1440\b
+src/lzms.cpp                         ^test_h16j_crt_1440\b
+src/normaliz.cpp                     ^test_h16j_crt_1440\b
+src/imagehlp.cpp                     ^test_h16j_crt_1440\b
+src/powrprof.cpp                     ^test_h16j_crt_1440\b
+src/cfgmgr32_ext.cpp                 ^test_h16j_crt_1440\b
+src/pdh.cpp                          ^test_h16j_crt_1440\b
+src/dbghelp.cpp                      ^test_h16j_crt_1440\b
+src/spawn.cpp                        ^test_h16j_crt_1440\b
+tests/test_h16j_crt_1440.c           ^test_h16j_crt_1440\b
