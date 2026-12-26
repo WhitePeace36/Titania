@@ -2712,13 +2712,15 @@ public:
     HRESULT WINAPI send(VARIANT varBody) override
     {
         SelfPin<HtmlXdrObj> pin(this);
-        tt::TryBuf body_data;
+        auto *body_data = new (std::nothrow) tt::TryBuf();
+        if (!body_data) return E_OUTOFMEMORY;
+        tt::UnwindUndo body_u(body_data, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         bool body_is_text = false;
-        HRESULT bhr = extract_body_bytes(varBody, body_data, &body_is_text);
-        if (bhr < 0) return bhr;
+        HRESULT bhr = extract_body_bytes(varBody, *body_data, &body_is_text);
+        if (bhr < 0) { body_u.end(); delete body_data; return bhr; }
 
         HWND w = mshtml_thread_window();
-        if (!w) return E_OUTOFMEMORY;
+        if (!w) { body_u.end(); delete body_data; return E_OUTOFMEMORY; }
 
         std::string origin_hdr;
         if (host_) {
@@ -2728,12 +2730,12 @@ public:
         }
 
         tt_http_req *r = new (std::nothrow) tt_http_req();
-        if (!r) return E_OUTOFMEMORY;
+        if (!r) { body_u.end(); delete body_data; return E_OUTOFMEMORY; }
 
         unsigned my_gen = 0;
         {
             tt::ScopedLock l(mu_);
-            if (!opened_ || in_flight_) { delete r; return E_FAIL; }
+            if (!opened_ || in_flight_) { delete r; body_u.end(); delete body_data; return E_FAIL; }
             r->method = method_;
             r->url = url_;
             if (timeout_ms_ > 0) {
@@ -2748,9 +2750,9 @@ public:
         r->agent = "Mozilla/4.0 (compatible; MSIE 8.0; Windows NT 10.0)";
         if (!origin_hdr.empty()) r->headers.push_back({ "Origin", std::move(origin_hdr) });
         r->decompress = true;
-        if (body_data.size() > 0 && r->method == "POST") {
+        if (body_data->size() > 0 && r->method == "POST") {
             r->headers.push_back({ "Content-Type", "text/plain;charset=UTF-8" });
-            r->upload_total = body_data.size();
+            r->upload_total = body_data->size();
         }
         if (!tt_http_start(r)) {
             {
@@ -2758,9 +2760,14 @@ public:
                 if (gen_ == my_gen) in_flight_ = false;
             }
             delete r;
+            body_u.end();
+            delete body_data;
             return (HRESULT)0x800C0005u;
         }
-        if (body_data.size() > 0 && r->method == "POST") tt_http_write(r, body_data.data(), body_data.size());
+        if (body_data->size() > 0 && r->method == "POST") tt_http_write(r, body_data->data(), body_data->size());
+        body_u.end();
+        delete body_data;
+        body_data = nullptr;
 
         tt::ScopedLock l(mu_);
         if (gen_ != my_gen) {

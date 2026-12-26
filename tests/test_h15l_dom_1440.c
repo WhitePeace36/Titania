@@ -750,6 +750,7 @@ static HRESULT WINAPI mcf_lock(IClassFactory *i, BOOL f) { (void)i;(void)f; retu
 /* Mock ActiveScript engine that throws SEH inside AddNamedItem AFTER SetScriptSite */
 static volatile LONG g_scr_live = 0;
 static volatile LONG g_scr_closed = 0;
+static int g_scr_fail_ani_throw_close = 0;
 static IUnknown *g_scr_captured_site = NULL;
 
 typedef struct {
@@ -784,10 +785,18 @@ static HRESULT WINAPI ms_sss(void *self, IUnknown *site)
 }
 static HRESULT WINAPI ms_gss(void *self, DWORD *st) { (void)self; if (st) *st = 1; return S_OK; }
 static HRESULT WINAPI ms_setss(void *self, DWORD st) { (void)self; (void)st; return S_OK; }
-static HRESULT WINAPI ms_close(void *self) { (void)self; InterlockedIncrement(&g_scr_closed); return S_OK; }
+static HRESULT WINAPI ms_close(void *self)
+{
+    (void)self;
+    InterlockedIncrement(&g_scr_closed);
+    if (g_scr_fail_ani_throw_close)
+        RaiseException(0xE0015025u, 0, 0, NULL);
+    return S_OK;
+}
 static HRESULT WINAPI ms_ani(void *self, LPCOLESTR nm, DWORD fl)
 {
     (void)self;(void)nm;(void)fl;
+    if (g_scr_fail_ani_throw_close) return E_FAIL;
     RaiseException(0xE0015024u, 0, 0, NULL);
     return S_OK;
 }
@@ -990,6 +999,37 @@ static void test_h15l_21_22_23(void)
             g_scr_captured_site = NULL;
         }
     }
+
+    /* H15L-23 (Script R1): SEH unwind inside close_engine() must still detach site before Close() and delete EngineEntry */
+    g_scr_live = 0; g_scr_closed = 0; g_scr_fail_ani_throw_close = 1;
+    IHTMLDocument2 *sdoc2 = load_doc_html("<html><body></body></html>");
+    if (sdoc2) {
+        IHTMLWindow2 *win = NULL;
+        IHTMLDocument2_get_parentWindow(sdoc2, &win);
+        if (win) {
+            struct h15l23_exec_arg ea = { win, SysAllocString(L"1+1"), SysAllocString(L"H15LMockScript") };
+            struct seh_node sn = { 0, 0 };
+            int caught = seh_run(h15l23_do_exec, &ea, &sn);
+            CHECK(caught == 1 && sn.code == 0xE0015025u, "H15L-23(Scr-close): SEH caught in close_engine (caught=%d code=%lx)",
+                  caught, (unsigned long)sn.code);
+            CHECK(g_scr_live == 0, "H15L-23(Scr-close): MockScript must not leak when Close() unwinds (live=%ld)", (long)g_scr_live);
+            SysFreeString(ea.code); SysFreeString(ea.lang);
+            IHTMLWindow2_Release(win);
+        }
+        IHTMLDocument2_Release(sdoc2);
+        if (g_scr_captured_site) {
+            IServiceProvider *sp = NULL;
+            if (SUCCEEDED(IUnknown_QueryInterface(g_scr_captured_site, &IID_IServiceProvider, (void **)&sp)) && sp) {
+                void *out = NULL;
+                HRESULT hr = IServiceProvider_QueryService(sp, &IID_IHTMLWindow2, &IID_IHTMLWindow2, &out);
+                CHECK(hr == E_NOINTERFACE && out == NULL, "H15L-23(Scr-close): site detached before Close() unwinds (hr=%lx)", (unsigned long)hr);
+                IServiceProvider_Release(sp);
+            }
+            IUnknown_Release(g_scr_captured_site);
+            g_scr_captured_site = NULL;
+        }
+    }
+    g_scr_fail_ani_throw_close = 0;
 
     RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Classes\\H15LMockScript\\CLSID");
     RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Classes\\H15LMockScript");

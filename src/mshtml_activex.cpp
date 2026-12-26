@@ -1299,10 +1299,9 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
         ::ITypeInfo *co_ti = nullptr;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = pci->GetClassInfo(&co_ti); }
+        if (co_ti) refs.hold(co_ti, safe_rel);
         refs.undo(pci);
-        if (hr < 0 || !co_ti) { ax_safe_release(co_ti); return false; }
-        refs.hold(co_ti, safe_rel);
-        if (!tt_probe_com_iface(co_ti, 21, true)) return false;
+        if (hr < 0 || !co_ti || !tt_probe_com_iface(co_ti, 21, true)) return false;
 
         /* Inspect coclass TYPEATTR to find IMPLTYPEFLAG_FDEFAULT | IMPLTYPEFLAG_FSOURCE */
         ::TYPEATTR *ta = nullptr;
@@ -1310,7 +1309,8 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
         ::ITypeInfo *src_ti = nullptr;
         if (hr >= 0 && ta) {
             auto *tg = new (std::nothrow) TaGuard{ co_ti, ta };
-            if (tg) refs.hold(tg, rel_ta);
+            if (!tg) { { tt::AppCall app; co_ti->ReleaseTypeAttr(ta); } return false; }
+            refs.hold(tg, rel_ta);
             if (tt_mem_readable(ta, sizeof(::TYPEATTR))) {
                 WORD n = ta->cImplTypes;
                 for (WORD i = 0; i < n; i++) {
@@ -1320,17 +1320,17 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
                         DWORD href = 0;
                         { tt::AppCall app; hr = co_ti->GetRefTypeOfImplType(i, &href); }
                         if (hr >= 0) {
-                            tt::AppCall app;
-                            if (co_ti->GetRefTypeInfo(href, &src_ti) < 0) src_ti = nullptr;
+                            HRESULT ghr;
+                            { tt::AppCall app; ghr = co_ti->GetRefTypeInfo(href, &src_ti); }
+                            if (src_ti) refs.hold(src_ti, safe_rel);
+                            if (ghr < 0) src_ti = nullptr;
                         }
                         break;
                     }
                 }
             }
-            if (tg) refs.undo(tg);
-            else { tt::AppCall app; co_ti->ReleaseTypeAttr(ta); }
+            refs.undo(tg);
         }
-        if (src_ti) refs.hold(src_ti, safe_rel);
         refs.undo(co_ti);
         if (!src_ti || !tt_probe_com_iface(src_ti, 21, true)) return false;
 
@@ -1340,7 +1340,8 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
         { tt::AppCall app; hr = src_ti->GetTypeAttr(&sta); }
         if (hr >= 0 && sta) {
             auto *stg = new (std::nothrow) TaGuard{ src_ti, sta };
-            if (stg) refs.hold(stg, rel_ta);
+            if (!stg) { { tt::AppCall app; src_ti->ReleaseTypeAttr(sta); } return false; }
+            refs.hold(stg, rel_ta);
             if (tt_mem_readable(sta, sizeof(::TYPEATTR))) {
                 src_iid = sta->guid;
                 WORD nf = sta->cFuncs;
@@ -1349,7 +1350,8 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
                     { tt::AppCall app; hr = src_ti->GetFuncDesc(i, &fd); }
                     if (hr >= 0 && fd) {
                         auto *fdg = new (std::nothrow) FdGuard{ src_ti, fd };
-                        if (fdg) refs.hold(fdg, rel_fd);
+                        if (!fdg) { { tt::AppCall app; src_ti->ReleaseFuncDesc(fd); } return false; }
+                        refs.hold(fdg, rel_fd);
                         if (tt_mem_readable(fd, sizeof(::FUNCDESC))) {
                             BSTR fnm = nullptr;
                             UINT got = 0;
@@ -1363,13 +1365,11 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
                                 tt_SysFreeString(fnm);
                             }
                         }
-                        if (fdg) refs.undo(fdg);
-                        else { tt::AppCall app; src_ti->ReleaseFuncDesc(fd); }
+                        refs.undo(fdg);
                     }
                 }
             }
-            if (stg) refs.undo(stg);
-            else { tt::AppCall app; src_ti->ReleaseTypeAttr(sta); }
+            refs.undo(stg);
         }
         refs.undo(src_ti);
 
@@ -1389,10 +1389,9 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
         }
         IConnectionPoint_ax *cp = nullptr;
         { tt::AppCall app; hr = cpc->FindConnectionPoint(src_iid, &cp); }
+        if (cp) refs.hold(cp, safe_rel);
         refs.undo(cpc);
-        if (hr < 0 || !cp) { ax_safe_release(cp); return false; }
-        refs.hold(cp, safe_rel);
-        if (!tt_probe_com_iface(cp, 7, true)) return false;
+        if (hr < 0 || !cp || !tt_probe_com_iface(cp, 7, true)) return false;
 
         auto *raw_sink = new (std::nothrow) AxEventSink(src_iid);
         if (!raw_sink) return false;
@@ -1400,21 +1399,21 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
         DWORD cookie = 0;
         { tt::AppCall app; hr = cp->Advise(raw_sink, &cookie); }
         if (hr < 0) return false;
-        raw_sink->AddRef();
         std::shared_ptr<AxEventSink> sink(raw_sink, [](AxEventSink *p) { if (p) p->Release(); });
-        refs.undo(raw_sink);
+        refs.give(raw_sink);
         bool installed = false;
         {
             tt::ScopedLock l(mu_);
             if (!closed_ && !has_ev_sink_) {
                 ev_source_iid_ = src_iid;
                 ev_cookie_ = cookie;
-                ev_sink_ = sink;
+                ev_sink_ = std::move(sink);
                 ev_name_to_dispid_ = std::move(local_map);
                 has_ev_sink_ = true;
                 installed = true;
             }
         }
+        sink.reset();
         if (!installed) {
             tt::AppCall app;
             cp->Unadvise(cookie);

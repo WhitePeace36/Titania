@@ -632,6 +632,7 @@ class ScriptHostImpl final : public IScriptHost {
     {
         if (!e) return;
         if (__atomic_exchange_n(&e->closed_called, true, __ATOMIC_ACQ_REL)) return;
+        if (e->site) e->site->detach();
         if (e->as && tt_probe_com_iface(e->as, 8, true)) {
             if (__atomic_load_n(&e->connected, __ATOMIC_ACQUIRE)) {
                 tt::AppCall app;
@@ -642,7 +643,6 @@ class ScriptHostImpl final : public IScriptHost {
                 e->as->Close();
             }
         }
-        if (e->site) e->site->detach();
     }
 
     HRESULT create_engine_for_clsid(const GUID &clsid, std::shared_ptr<EngineEntry> &out)
@@ -681,13 +681,12 @@ class ScriptHostImpl final : public IScriptHost {
             close_engine(entry);
             return E_OUTOFMEMORY;
         }
-        tt::UnwindUndo eh_u(eh, [](void *p) {
-            auto *ep = static_cast<std::shared_ptr<EngineEntry> *>(p);
-            if (*ep && (*ep)->site) (*ep)->site->detach();
-            close_engine(*ep);
-            delete ep;
-        });
         tt::CallRefs refs;
+        auto del_eh = [](void *p) { delete static_cast<std::shared_ptr<EngineEntry> *>(p); };
+        refs.hold(eh, del_eh);
+        tt::UnwindUndo eh_u(eh, [](void *p) {
+            close_engine(*static_cast<std::shared_ptr<EngineEntry> *>(p));
+        });
         auto safe_rel = [](void *p) {
             auto *u = static_cast<tt::IUnknown *>(p);
             safe_release_com(u);
@@ -743,7 +742,6 @@ class ScriptHostImpl final : public IScriptHost {
         if (hr < 0 || !ep->parse || !tt_probe_com_iface(ep->parse, 6, true)) {
             eh_u.end();
             close_engine(*eh);
-            delete eh;
             return (hr < 0) ? hr : E_NOINTERFACE;
         }
         {
@@ -770,7 +768,6 @@ class ScriptHostImpl final : public IScriptHost {
         if (hr < 0) {
             eh_u.end();
             close_engine(*eh);
-            delete eh;
             return hr;
         }
 
@@ -781,7 +778,6 @@ class ScriptHostImpl final : public IScriptHost {
         if (hr < 0) {
             eh_u.end();
             close_engine(*eh);
-            delete eh;
             return hr;
         }
 
@@ -790,7 +786,6 @@ class ScriptHostImpl final : public IScriptHost {
         if (!existing) {
             eh_u.end();
             close_engine(*eh);
-            delete eh;
             return E_OUTOFMEMORY;
         }
         refs.hold(existing, [](void *p) { delete static_cast<std::vector<std::shared_ptr<EngineEntry>> *>(p); });
@@ -801,7 +796,6 @@ class ScriptHostImpl final : public IScriptHost {
                 refs.undo(existing);
                 eh_u.end();
                 close_engine(*eh);
-                delete eh;
                 return E_FAIL;
             }
             is_first_engine = engines_.empty();
@@ -824,7 +818,6 @@ class ScriptHostImpl final : public IScriptHost {
             refs.undo(existing);
             eh_u.end();
             close_engine(*eh);
-            delete eh;
             return hr;
         }
 
@@ -892,18 +885,19 @@ class ScriptHostImpl final : public IScriptHost {
         }
 
         std::shared_ptr<EngineEntry> winner;
+        bool is_loser = false;
         {
             tt::ScopedLock l(mu_);
             if (closed_) {
                 l.unlock();
                 eh_u.end();
                 close_engine(*eh);
-                delete eh;
                 return E_FAIL;
             }
             for (const auto &ex : engines_) {
                 if (ex && ex->clsid == clsid) {
                     winner = ex;
+                    is_loser = true;
                     break;
                 }
             }
@@ -913,11 +907,15 @@ class ScriptHostImpl final : public IScriptHost {
             }
         }
         eh_u.end();
-        if (winner.get() != ep) {
+        if (is_loser) {
+            auto *wh = new (std::nothrow) std::shared_ptr<EngineEntry>(std::move(winner));
+            if (wh) refs.hold(wh, del_eh);
             close_engine(*eh);
+            if (!wh) return E_OUTOFMEMORY;
+            out = std::move(*wh);
+        } else {
+            out = std::move(winner);
         }
-        delete eh;
-        out = std::move(winner);
         return S_OK;
     }
 
